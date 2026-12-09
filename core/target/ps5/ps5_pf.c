@@ -18,7 +18,9 @@
 #define PF_BANKS 2u
 #define PF_PATHS 256u
 #define PF_TASKS 4096u
-#define PF_TID_SLOTS (2u * (PF_RECORDS + (unsigned)PF_MAX_LINES))
+/* Endpoint snapshots close first; keep their rows plus the prior profiler allowance. */
+#define PF_CLOSED_ROWS (PF_TASKS + 1u + (unsigned)PF_MAX_LINES)
+#define PF_TID_SLOTS (2u * (PF_RECORDS + PF_CLOSED_ROWS))
 #define PF_BATCH_LINES 25u
 #define PF_BATCH_MS 20u
 #define PF_LINE_BARE 960u
@@ -38,6 +40,8 @@ _Static_assert(PF_MAX_LINES >= 2, "PF needs room for win and clock metadata");
 _Static_assert((PF_CPU_RESERVED + PF_TASKS + 1u) * 80u <
                (PF_MAX_LINES - 2u) * (PF_PACK_RAW - 80u),
                "core CPU records must fit the PF output budget");
+_Static_assert(PF_EVENT_RECORDS + PF_CPU_RESERVED == PF_RECORDS &&
+               PF_CLOSED_ROWS >= PF_TASKS + 1u, "PF admission and endpoint capacities");
 
 extern unsigned long long lkl_pf_guest_tsc_mult(void);
 extern void lkl_pf_guest_clocks(unsigned long long out[2]);
@@ -133,15 +137,15 @@ static struct {
     struct pf_bank *bank;
     uint64_t w, base;
     unsigned n, path_safe;
-    struct lkl_pf_record row[PF_MAX_LINES];
+    struct lkl_pf_record row[PF_CLOSED_ROWS];
     struct lkl_snap_task tasks[PF_TASKS];
     struct pf_tid {
         uint32_t tid, task, identity;
     } tids[PF_TID_SLOTS];
-    unsigned tid_order[PF_RECORDS + PF_MAX_LINES];
+    unsigned tid_order[PF_RECORDS + PF_CLOSED_ROWS];
     unsigned ntids;
     unsigned base_drops[PF_KIND_LIMIT], drops[PF_KIND_LIMIT];
-    unsigned order[2][PF_RECORDS + PF_MAX_LINES];
+    unsigned order[2][PF_RECORDS + PF_CLOSED_ROWS];
     unsigned line_end[PF_MAX_LINES];
     unsigned char packed[PF_PACK_RAW];
     char line[PF_LINE_SIZE];
@@ -441,6 +445,8 @@ lkl_pf_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
     struct pf_bank *bank = NULL;
     uint64_t w;
     int i = -1;
+    if (!t0)
+        t0 = t1;
 
     if (pf_sample_window(t0, &w)) {
         bank = pf_bank_for(w);
@@ -530,7 +536,7 @@ void
 lkl_pf_closed_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
                   uint64_t a, uint64_t b, uint64_t c)
 {
-    if (dump.n == PF_MAX_LINES) {
+    if (dump.n == PF_CLOSED_ROWS) {
         dump.base_drops[kind < PF_KIND_LIMIT ? kind : 0]++;
         return;
     }

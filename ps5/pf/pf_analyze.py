@@ -2930,6 +2930,11 @@ def print_text(report):
                   + (f"; drops by kind {h['drops_by_kind']}" if h['drops_by_kind'] else ''))
             if h['dropped']:
                 print(f"  {layer} retained analysis only through {h['retained_t1']} ns (core timeline)")
+        counts = window.get('thread_cpu_records', {})
+        drops = window.get('thread_cpu_dropped', {})
+        print(f"Window {wid} native CPU samples (retained/dropped): " +
+              ', '.join(f'{layer}={counts.get(layer, 0)}/{drops.get(layer, 0)}'
+                        for layer in LAYERS))
         if window['delivery_incomplete']:
             print(f'Window {wid}: excluded from frame budgets (incomplete delivery)')
         if window['geometry_mismatch']:
@@ -3099,18 +3104,28 @@ def main():
                     warnings[f'missing {layer} window header'] += 1
                 elif quality[layer]['mismatch']:
                     warnings[f'{layer} window record count mismatch'] += 1
+            cpu_counts = Counter(r.layer for r in win.records if r.kind == 'THR_CPU')
+            cpu_drops = {layer: quality.get(layer, {}).get('drops_by_kind', {}).get('THR_CPU', 0)
+                         for layer in LAYERS}
             data = dict(window=win.id, quality=quality, clocks=win.clocks,
                         core_schema='packed' if win.packed_core else 'legacy' if 'core' in quality else None,
                         delivery_incomplete=missing, geometry_mismatch=mismatched,
                         clock_unavailable=win.unanchored,
                         host_clocks=win.host_clocks, paths=win.paths, threads=win.threads,
                         native_threads=win.host_threads,
-                        host_telemetry=host_telemetry(win.records))
+                        host_telemetry=host_telemetry(win.records),
+                        thread_cpu_records={layer: cpu_counts[layer] for layer in LAYERS},
+                        thread_cpu_dropped=cpu_drops)
             if args.json:
                 data['timeline'] = records_json(win.records)
             window_info.append(data)
             if not window_frames:
                 continue
+            for layer in LAYERS:
+                if not cpu_counts[layer]:
+                    warnings[f'{layer} scored window lacks THR_CPU samples'] += 1
+                if cpu_drops[layer]:
+                    warnings[f'{layer} scored window dropped THR_CPU samples'] += 1
             gpu = GpuIndex(index)
             gpu.conn_bridge = vtest_bridge(gpu)
             host = collect_host(index)
