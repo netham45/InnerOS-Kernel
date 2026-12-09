@@ -510,6 +510,8 @@ pf_note_task(unsigned tid, unsigned task)
         dump.tids[i].task = task + 1;
 }
 
+static int pf_wait(unsigned ms);
+
 static void
 pf_thread_snapshot(const unsigned *order, unsigned count)
 {
@@ -517,8 +519,11 @@ pf_thread_snapshot(const unsigned *order, unsigned count)
 
     dump.ntids = 0;
     lkl_host_memset(dump.tids, 0, sizeof(dump.tids));
-    for (unsigned i = 0; i < count; ++i)
+    for (unsigned i = 0; i < count; ++i) {
         pf_note_tid(pf_row_at(order[i])->tid);
+        if ((i & 4095u) == 4095u && !pf_wait(1))
+            return;
+    }
     if (!dump.ntids)
         return;
 
@@ -526,12 +531,17 @@ pf_thread_snapshot(const unsigned *order, unsigned count)
         const struct lkl_pf_record *r = pf_row_at(order[i]);
         unsigned btid;
 
-        if (r->kind != PF_ID_THR || !r->tid)
+        if (r->kind != PF_ID_THR || !r->tid) {
+            if ((i & 4095u) == 4095u && !pf_wait(1))
+                return;
             continue;
+        }
         dump.tids[pf_tid_slot(r->tid)].identity = order[i] + 1;
         btid = pf_tid_slot((unsigned)(r->a >> 32));
         if (dump.tids[btid].tid)
             dump.tids[btid].identity = order[i] + 1;
+        if ((i & 4095u) == 4095u && !pf_wait(1))
+            return;
     }
     /* Supplement capture-time identities with the live endpoint snapshot. */
     lkl_host_memset(dump.tasks, 0, sizeof(dump.tasks));
@@ -757,6 +767,8 @@ pf_sort(unsigned n, uint64_t nominal_start)
             dump.base = t;
         if (t > last)
             last = t;
+        if ((i & 4095u) == 4095u && !pf_wait(1))
+            return NULL;
     }
     /* Stable radix sort of indices, not 48-byte records. Only visit bytes
      * that vary after rebasing on the oldest start stamp. */
@@ -765,16 +777,22 @@ pf_sort(unsigned n, uint64_t nominal_start)
         unsigned *tmp;
 
         lkl_host_memset(buckets, 0, sizeof(buckets));
-        for (unsigned i = 0; i < n; ++i)
+        for (unsigned i = 0; i < n; ++i) {
             buckets[(unsigned char)((pf_row_at(src[i])->t0 - dump.base) >> shift)]++;
+            if ((i & 4095u) == 4095u && !pf_wait(1))
+                return NULL;
+        }
         for (unsigned i = 0; i < 256; ++i) {
             unsigned count = buckets[i];
 
             buckets[i] = pos;
             pos += count;
         }
-        for (unsigned i = 0; i < n; ++i)
+        for (unsigned i = 0; i < n; ++i) {
             dst[buckets[(unsigned char)((pf_row_at(src[i])->t0 - dump.base) >> shift)]++] = src[i];
+            if ((i & 4095u) == 4095u && !pf_wait(1))
+                return NULL;
+        }
         tmp = src;
         src = dst;
         dst = tmp;
@@ -806,6 +824,8 @@ pf_pack_plan(const unsigned *order, unsigned rows, unsigned budget, unsigned *li
             if (bytes + len > PF_PACK_RAW)
                 break;
             pos++;
+            if ((pos & 4095u) == 0 && !pf_wait(1))
+                return 0;
             bytes += len;
             last = r->t0;
         }
@@ -949,6 +969,8 @@ pf_collect(struct pf_bank *bank)
             if (bank->prefix == i)
                 bank->prefix++;
         }
+        if ((i & 4095u) == 4095u && !pf_wait(1))
+            return 0;
     }
     if (total > limit)
         for (unsigned i = 0; i < PF_KIND_LIMIT; ++i) {
@@ -981,7 +1003,11 @@ pf_dump(struct pf_bank *bank, struct pf_output *out)
     for (unsigned i = 0; i < dump.n; ++i)
         dump.order[0][nrows++] = PF_RECORDS + i;
     order = pf_sort(nrows, t0);
+    if (!order || __atomic_load_n(&pf.stop, __ATOMIC_ACQUIRE))
+        return;
     pf_thread_snapshot(order, nrows);
+    if (__atomic_load_n(&pf.stop, __ATOMIC_ACQUIRE))
+        return;
     for (unsigned i = 0; i < PF_PATHS; ++i) {
         unsigned len = __atomic_load_n(&bank->path[i].len, __ATOMIC_ACQUIRE);
 
@@ -1012,6 +1038,8 @@ pf_dump(struct pf_bank *bank, struct pf_output *out)
             unsigned kind = pf_row_at(order[i])->kind;
 
             dump.drops[kind < PF_KIND_LIMIT ? kind : 0]++;
+            if ((i & 4095u) == 4095u && !pf_wait(1))
+                return;
         }
         more = pf_drop_size();
         if (more <= extra || extra == budget - 2)
@@ -1144,7 +1172,8 @@ pf_coordinator(void *unused)
 {
     uint64_t now, w;
 
-    (void)unused;
+    if (!ps5_pf_priority("coordinator", 767))
+        return;
     while (lkl_ld32(&lkl_keep.state) == LKL_STATE_BOOTING)
         if (!pf_wait(1))
             return;
@@ -1169,6 +1198,8 @@ pf_coordinator(void *unused)
         if (!pf_bank_available(bank, start) || pf_tsc() >= end) {
             __atomic_fetch_add(&pf.skipped, 1, __ATOMIC_RELAXED);
             ++w;
+            if (!pf_wait(1))
+                return;
             continue;
         }
         pf_open(bank, w);
@@ -1191,7 +1222,8 @@ pf_printer(void *unused)
 
     (void)unused;
     lkl_host_memset(&out, 0, sizeof(out));
-    ps5_pf_priority("printer", 767);
+    if (!ps5_pf_priority("printer", 767))
+        return;
     while (!__atomic_load_n(&pf.stop, __ATOMIC_ACQUIRE)) {
         unsigned wake = __atomic_load_n(&pf.wake, __ATOMIC_ACQUIRE);
         struct pf_bank *next = NULL;
@@ -1212,6 +1244,8 @@ pf_printer(void *unused)
         pf_dump(next, &out);
         next->released_tsc = pf_tsc();
         __atomic_store_n(&next->phase, PF_BANK_PRINTED, __ATOMIC_RELEASE);
+        if (!pf_wait(1))
+            return;
     }
 }
 

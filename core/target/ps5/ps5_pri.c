@@ -158,28 +158,36 @@ td_lockword(void *td)
 #endif
 
 #if LKL_TARGET_PF
-void
+static unsigned pf_priority_disabled;
+
+static int pf_priority_failed(void)
+{
+    if (!__atomic_exchange_n(&pf_priority_disabled, 1, __ATOMIC_RELAXED))
+        lkl_printf("pf core disabled reason=priority\n");
+    return 0;
+}
+int
 ps5_pf_priority(const char *role, unsigned priority)
 {
     void *td = lkl_host_curthread();
     struct ps5_pri p;
 
-    if (td == NULL || sched_prio_fn == NULL || !ps5_fw(PS5_FW_PS5_FUNC_SCHED_PRIO)) {
-        lkl_printf("ps5: pf %s priority unavailable\n", role);
-        return;
-    }
+    if (td == NULL || sched_prio_fn == NULL || ki == NULL ||
+        !ps5_fw(PS5_FW_PS5_FUNC_SCHED_PRIO))
+        return pf_priority_failed();
     ki->thread_lock_flags_(td, 0, "lkl-pf", 0);
     ps5_pri_read(td, &p);
-    /* Keep a priority lent by the host and never touch a firmware-capped
-     * thread. Lower numerical values run first; the requested value is exact. */
     if (p.flag >= 0 && p.pri != priority &&
         !(*(const volatile unsigned *)((const char *)td + PS5_TD_FLAGS) &
           ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT)))
         sched_prio_fn(td, priority);
     ps5_pri_read(td, &p);
     ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl-pf", 0);
+    if (p.pri != priority)
+        return pf_priority_failed();
     lkl_printf("ps5: pf %s priority=%u base=%u class=%u requested=%u\n",
                role, p.pri, p.base, p.cls, priority);
+    return 1;
 }
 #endif
 

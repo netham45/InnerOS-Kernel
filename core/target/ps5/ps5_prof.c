@@ -167,6 +167,7 @@ static uint64_t pf_scan_sleep(uint64_t started)
         sleep = 1000000;
     return finished + sleep;
 }
+#endif
 
 static lkl_u64 prof_tsc(void)
 {
@@ -1172,6 +1173,9 @@ void lkl_pf_cpu_closed(uint64_t w, const struct lkl_pf_record *rows, unsigned co
         lkl_u64 vma[3];
         uint64_t hash;
         unsigned int j;
+        if ((i & 4095u) == 4095u &&
+            lkl_host_wait_ms(&P.stop, 0, 1) != 2)
+            return;
 
         if ((r->kind != LKL_PF_CPU_PC_ENTRY && r->kind != LKL_PF_CPU_PC_TRAP &&
              (r->kind != LKL_PF_CPU_PC || !(r->b & 1))) || !tgid || !r->a)
@@ -1232,7 +1236,8 @@ static void sampler(void *unused)
 
     (void)unused;
 #if defined(LKL_PF) && LKL_PF
-    ps5_pf_priority("sampler", 730);
+    if (!ps5_pf_priority("sampler", 767))
+        return;
 #endif
     P.last_ns = OPS->time();
     P.last_tsc = prof_tsc();
@@ -1324,6 +1329,17 @@ static void sampler(void *unused)
             P.last_dump_ns = now;
             P.dumps++;
             ps5_prof_dump();
+#if defined(LKL_PF) && LKL_PF
+            /* Legacy formatting is also sampler work: charge it to the
+             * duty limit and sleep before the next scan. */
+            pf_next = pf_scan_sleep(now);
+            {
+                uint64_t after = lkl_pf_now_ns();
+                uint64_t delay = pf_next > after ? pf_next - after : 1000000;
+                if (host_wait_ne_timed(&P.stop, 0, delay > 1000000 ? delay : 1000000) != 2)
+                    break;
+            }
+#endif
         }
         if (now - win.start_ns >= WINDOW_NS) {
             window_emit();
