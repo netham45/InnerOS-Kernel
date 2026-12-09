@@ -38,6 +38,7 @@ extern void lkl_pf_guest_clocks(unsigned long long out[2]);
 extern int lkl_pf_group_target(uint32_t tgid);
 extern struct lkl_ktask *vec_ktask_of(void *td);
 extern uint64_t lkl_pf_sampler_overruns(void);
+extern uint64_t lkl_pf_sampler_stretched_ticks(void);
 extern void lkl_pf_mem_window(uint32_t btid);
 
 enum {
@@ -95,6 +96,7 @@ struct pf_bank {
     uint64_t w, start_ns, end_ns, released_tsc, clock_host_ns, clock_tsc;
     unsigned long long clocks[2];
     uint64_t sampler_overruns;
+    uint64_t sampler_stretched_ticks;
     uint64_t sampled_at;
     unsigned thinned;
     unsigned phase, total, path_total, prefix;
@@ -911,10 +913,11 @@ pf_print_summary(struct pf_output *out, const struct pf_bank *bank, unsigned kep
     uint64_t skipped = __atomic_exchange_n(&pf.skipped, 0, __ATOMIC_RELAXED);
     uint64_t tsc0 = bank->w * PF_PERIOD_TSC;
     unsigned n = (unsigned)host_snprintf(dump.line, sizeof(dump.line),
-            "\npf core win w=%llu t0=%llu t1=%llu tsc0=%llu tsc1=%llu base=%llu recs=%u dropped=%u skipped=%llu sampler_overruns=%llu sampled=%u sampled_at=%llu thinned=%u drop=",
+            "\npf core win w=%llu t0=%llu t1=%llu tsc0=%llu tsc1=%llu base=%llu recs=%u dropped=%u skipped=%llu sampler_overruns=%llu stretched=%llu sampled=%u sampled_at=%llu thinned=%u drop=",
             LU(bank->w), LU(bank->start_ns), LU(bank->end_ns),
             LU(tsc0), LU(tsc0 + PF_WINDOW_TSC), LU(dump.base), kept, dropped, LU(skipped),
-            LU(bank->sampler_overruns), PF_THIN_FACTOR, LU(bank->sampled_at),
+            LU(bank->sampler_overruns), LU(bank->sampler_stretched_ticks),
+            PF_THIN_FACTOR, LU(bank->sampled_at),
             __atomic_load_n(&bank->thinned, __ATOMIC_RELAXED));
 
     n += pf_drop_chunk(dump.line + n, PF_DROP_FIRST, &kind);
@@ -1096,6 +1099,7 @@ pf_close(struct pf_bank *bank)
     bank->clock_host_ns = h0 + (h1 - h0) / 2;
     bank->clock_tsc = tsc0 + (tsc1 - tsc0) / 2;
     bank->sampler_overruns = lkl_pf_sampler_overruns();
+    bank->sampler_stretched_ticks = lkl_pf_sampler_stretched_ticks();
     __atomic_store_n(&bank->phase, PF_BANK_READY, __ATOMIC_RELEASE);
     pf_signal_printer();
 }

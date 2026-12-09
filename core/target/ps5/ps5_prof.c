@@ -139,13 +139,34 @@ static struct {
     lkl_u32 dumps;
 } P;
 #if defined(LKL_PF) && LKL_PF
-static lkl_u64 pf_overruns;
+static lkl_u64 pf_overruns, pf_stretched_ticks;
 
 lkl_u64 lkl_pf_sampler_overruns(void)
 {
     return __atomic_exchange_n(&pf_overruns, 0, __ATOMIC_RELAXED);
 }
-#endif
+
+lkl_u64 lkl_pf_sampler_stretched_ticks(void)
+{
+    return __atomic_exchange_n(&pf_stretched_ticks, 0, __ATOMIC_RELAXED);
+}
+
+/* A scan must never monopolize a native CPU. Sleep four times the entire
+ * scan duration (including legacy sampling), or one millisecond if longer. */
+static uint64_t pf_scan_sleep(uint64_t started)
+{
+    uint64_t finished = lkl_pf_now_ns();
+    uint64_t elapsed = finished > started ? finished - started : 0;
+    uint64_t sleep = elapsed > UINT64_MAX / 4 ? UINT64_MAX : elapsed * 4;
+
+    if (elapsed >= 1000000)
+        __atomic_fetch_add(&pf_overruns, elapsed / 1000000, __ATOMIC_RELAXED);
+    if (sleep > 1000000)
+        __atomic_fetch_add(&pf_stretched_ticks, 1, __ATOMIC_RELAXED);
+    if (sleep < 1000000)
+        sleep = 1000000;
+    return finished + sleep;
+}
 
 static lkl_u64 prof_tsc(void)
 {
@@ -1220,14 +1241,23 @@ static void sampler(void *unused)
     while (!__atomic_load_n(&P.stop, __ATOMIC_ACQUIRE)) {
         lkl_u64 now;
 #if defined(LKL_PF) && LKL_PF
+        uint64_t pf_tick = 0;
+        uint64_t tsc = prof_tsc();
+        uint64_t phase = tsc % PF_PERIOD_TSC;
         int r;
 
-        if (pf_active) {
+        if (!pf_active && phase >= PF_WINDOW_TSC) {
+            uint64_t ticks = PF_PERIOD_TSC - phase;
+            uint64_t delay = ticks * 1000000ULL / PF_TSC_KHZ;
+
+            r = host_wait_ne_timed(&P.stop, 0, delay > 1000000 ? delay : 1000000);
+        } else if (pf_active) {
             uint64_t t = lkl_pf_now_ns();
 
             if (t >= pf_next) {
-                __atomic_fetch_add(&pf_overruns,
-                    (t - pf_next) / 1000000 + 1, __ATOMIC_RELAXED);
+                if (pf_next && t >= pf_next + 1000000)
+                    __atomic_fetch_add(&pf_overruns, (t - pf_next) / 1000000,
+                                       __ATOMIC_RELAXED);
                 pf_next = t + 1000000;
             }
             r = host_wait_ne_timed(&P.stop, 0, pf_next - t);
@@ -1247,32 +1277,25 @@ static void sampler(void *unused)
             uint64_t tick = lkl_pf_now_ns();
             int active = lkl_pf_on(tick);
 
-            if (active || pf_active) {
-                uint64_t finished;
-
-                /* Drop expired ticks rather than replaying them. Always
-                 * sleep after a slow scan: even an overrun cannot spin at
-                 * higher priority than the guest vCPUs. */
-                if (pf_active && pf_next && tick >= pf_next + 1000000)
-                    __atomic_fetch_add(&pf_overruns,
-                        (tick - pf_next) / 1000000, __ATOMIC_RELAXED);
-                pf_next = tick + 1000000;
-                pf_sample(tick, active);
-                finished = lkl_pf_now_ns();
-                if (finished >= pf_next) {
-                    __atomic_fetch_add(&pf_overruns,
-                        (finished - pf_next) / 1000000 + 1, __ATOMIC_RELAXED);
-                    pf_next = finished + 1000000;
-                }
+            if (active) {
+                pf_tick = tick;
+                pf_sample(tick, 1);
+            } else if (pf_active) {
+                /* Clear the kernel PC poll request once; do not walk native
+                 * endpoints outside the capture window. */
+                pf_sample(tick, 0);
             }
             pf_active = active;
-            if (!LKL_TARGET_PROF_SAMPLER || tick < legacy_next)
+            if (active && (!LKL_TARGET_PROF_SAMPLER || tick < legacy_next)) {
+                pf_next = pf_scan_sleep(pf_tick);
                 continue;
-            legacy_next = tick + (uint64_t)wait_ms * 1000000;
+            }
+            if (active)
+                legacy_next = tick + (uint64_t)wait_ms * 1000000;
         }
+        if (pf_active) {
 #endif
 #ifdef LKL_SMP
-        {
             unsigned cpu, ncpus = lkl_ncpus();
 
             for (cpu = 0; cpu < ncpus; cpu++) {
@@ -1280,18 +1303,17 @@ static void sampler(void *unused)
                     drain_holder_samples(cpu);
                 take_sample(cpu);
             }
-        }
 #else
-        if (LKL_TARGET_PROF_STACKS)
-            drain_holder_samples();
-        take_sample();
+            if (LKL_TARGET_PROF_STACKS)
+                drain_holder_samples();
+            take_sample();
+#endif
+#if defined(LKL_PF) && LKL_PF
+            pf_next = pf_scan_sleep(pf_tick);
+            continue;
+        }
 #endif
         now = OPS->time();
-#if defined(LKL_PF) && LKL_PF
-        /* Don't let legacy text dumps delay the timed PC work. */
-        if (pf_active)
-            continue;
-#endif
         if (now - P.last_dump_ns >= LKL_TARGET_STATS_PERIOD_NS) {
             lkl_u64 tsc = prof_tsc(), dns = now - P.last_ns;
 
@@ -1319,6 +1341,7 @@ int lkl_target_prof_start(void)
     P.stop = 0;
 #if defined(LKL_PF) && LKL_PF
     __atomic_store_n(&pf_overruns, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&pf_stretched_ticks, 0, __ATOMIC_RELAXED);
 #endif
 #ifdef LKL_SMP
     lkl_zero(P.smp_seen, sizeof(P.smp_seen));

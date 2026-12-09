@@ -160,6 +160,7 @@ class Window:
                             sampled=h.get('sampled', 1), sampled_at=h.get('sampled_at', 0),
                             thinned=h.get('thinned', 0),
                             sampler_overruns=h.get('sampler_overruns', 0),
+                            stretched=h.get('stretched', 0),
                             estimated_kind_counts=expanded_counts(
                                 (r for r in self.records if r.layer == layer), h),
                             drops_by_kind=dict(self.drops[layer]))
@@ -305,8 +306,9 @@ def read_run(path, kinds, numbers):
                     header['sampled_at'] = number(kv.get('sampled_at', '0'))
                     header['thinned'] = number(kv.get('thinned', '0'))
                     header['sampler_overruns'] = number(kv.get('sampler_overruns', '0'))
+                    header['stretched'] = number(kv.get('stretched', '0'))
                     if header['sampled'] not in (1, 4) or any(
-                            header[k] < 0 for k in ('sampled_at', 'thinned', 'sampler_overruns')):
+                            header[k] < 0 for k in ('sampled_at', 'thinned', 'sampler_overruns', 'stretched')):
                         raise ValueError('invalid sampling metadata')
                     if not 0 <= header['base'] <= U64 or header['skipped'] < 0:
                         raise ValueError('invalid window base/skip count')

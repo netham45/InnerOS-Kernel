@@ -79,8 +79,25 @@ def sample_pid(text):
 
 PF = re.compile(r"^pf (core|gpud|comp) ([^ ]+)(?= )")
 PACKED = re.compile(r"^pfb (core|gpud|comp) w=(\d+) n=([1-9]\d*) ([A-Za-z0-9+/]+={0,2})$")
-WIN = re.compile(r"^w=(\d+) t0=\d+ t1=\d+(?: base=\d+)? recs=(\d+) dropped=(\d+)(?: .*)?$")
+WIN_FIELD = re.compile(r"([a-z][a-z0-9_]*)=(\S*)")
+WIN_REQUIRED = ("w", "t0", "t1", "recs", "dropped")
+WIN_OPTIONAL_NUMERIC = ("base", "tsc0", "tsc1")
 RECORD = re.compile(r"^w=(\d+) t=\d+ d=\d+ tid=\d+ a=\d+ b=\d+ c=\d+$")
+
+
+def window_header(payload):
+    fields = {}
+    for token in payload.split():
+        match = WIN_FIELD.fullmatch(token)
+        if match is None or match[1] in fields:
+            return None
+        fields[match[1]] = match[2]
+    if ("tsc0" in fields) != ("tsc1" in fields):
+        return None
+    numeric = (*WIN_REQUIRED, *(key for key in WIN_OPTIONAL_NUMERIC if key in fields))
+    if any(not re.fullmatch(r"[0-9]+", fields.get(key, "")) for key in numeric):
+        return None
+    return int(fields["w"]), int(fields["recs"]), int(fields["dropped"])
 
 
 class Delivery:
@@ -113,8 +130,8 @@ class Delivery:
         layer, kind = match.groups()
         self.lines[layer] += 1
         payload = text[match.end():].lstrip()
-        if kind == "win" and (header := WIN.fullmatch(payload)):
-            wid, recs, dropped = map(int, header.groups())
+        if kind == "win" and (header := window_header(payload)) is not None:
+            wid, recs, dropped = header
             key = (layer, wid)
             if key in self.headers:
                 self.errors["duplicate window header"] += 1
