@@ -23,12 +23,17 @@ enum {
 #include "lkl_pf_kinds_sys.h"
 #undef PF_KIND
 };
+struct vec_pf_user {
+    u64 t0, t1, user_ns, rip;
+    u32 tid, btid;
+};
 
 struct vec_pf_call {
     struct lkl_pf_sys_stages stages;
-    u64 enter, call_enter, ext_end;
+    struct vec_pf_user user;
+    u64 enter, call_enter, ext_end, args[3];
     u32 nr, tid, flags;
-    int done;
+    int done, has_args;
 };
 
 struct vec_pf_result {
@@ -349,6 +354,8 @@ static struct kt_slot {
     struct vec_pf_call *pf_call;
     struct vec_pf_result pf_done;
     u64 pf_fetch, pf_user;
+    struct vec_pf_user pf_user_pending;
+    u32 pf_bundle_seq;
     u32 pf_uticks;
 #endif
 } kt_table[KT_SLOTS];                                   /* pointer and published TID, read atomically */
@@ -410,6 +417,8 @@ lkl_vec_ktask_set_native(struct lkl_ktask *kt, void *td, void *proc)
 #if defined(LKL_PF) && LKL_PF
         slot->pf_call = NULL;
         slot->pf_done.vec_exit = slot->pf_fetch = slot->pf_user = 0;
+        slot->pf_user_pending.t0 = 0;
+        slot->pf_bundle_seq = 0;
 #endif
         __atomic_store_n(&slot->tid, kt->native.tid, __ATOMIC_RELEASE);
     }
@@ -453,6 +462,14 @@ vec_pf_same_window(u64 start, u64 end)
 }
 
 static void
+vec_pf_emit_user(const struct vec_pf_user *user)
+{
+    if (user->t0)
+        lkl_pf_rec(SYS_USER, user->tid, user->t0, user->t1,
+                   user->btid, user->user_ns, user->rip);
+}
+
+static void
 vec_pf_user_enter(struct kt_slot *slot, void *td, void *tf, u32 tid, u64 now)
 {
     u64 start = slot->pf_user, user_ns = ~(u64)0;
@@ -460,9 +477,23 @@ vec_pf_user_enter(struct kt_slot *slot, void *td, void *tf, u32 tid, u64 now)
     slot->pf_user = 0;
     if (!vec_pf_same_window(start, now))
         return;
-    if (VK->thread_td_uticks != LKL_KABI_ABSENT && VK->k_UTICK_NS)
-        user_ns = (u64)(u32)(FLD32(td, VK->thread_td_uticks) - slot->pf_uticks) * VK->k_UTICK_NS;
-    lkl_pf_rec(SYS_USER, tid, start, now, slot->tid, user_ns, TF64(tf, tf_rip));
+    if (VK->thread_td_uticks != LKL_KABI_ABSENT && VK->k_UTICK_NS) {
+        u32 ticks = FLD32(td, VK->thread_td_uticks);
+
+        if (ticks >= slot->pf_uticks)
+            user_ns = (u64)(ticks - slot->pf_uticks) * VK->k_UTICK_NS;
+    }
+    /* The next syscall decides whether its short user interval and its
+     * args/stages/call are all admitted. Long intervals remain lossless. */
+    vec_pf_emit_user(&slot->pf_user_pending);
+    slot->pf_user_pending = (struct vec_pf_user) {
+        .t0 = start, .t1 = now, .user_ns = user_ns,
+        .rip = TF64(tf, tf_rip), .tid = tid, .btid = slot->tid,
+    };
+    if (now - start >= 1000000) {
+        vec_pf_emit_user(&slot->pf_user_pending);
+        slot->pf_user_pending.t0 = 0;
+    }
 }
 
 static void
@@ -548,6 +579,8 @@ vec_pf_begin(struct vec_pf_call *p, struct lkl_ktask *kt, void *td,
     p->enter = 0;
     p->ext_end = 0;
     p->done = 0;
+    p->has_args = 0;
+    p->user.t0 = 0;
     p->tid = kt->linux_tid;
     p->nr = nr;
     p->flags = flags;
@@ -571,12 +604,19 @@ vec_pf_begin(struct vec_pf_call *p, struct lkl_ktask *kt, void *td,
         }
         slot->pf_fetch = 0;
         slot->pf_call = p;
+        p->user = slot->pf_user_pending;
+        slot->pf_user_pending.t0 = 0;
     }
-    now = p->call_enter;
-    if (flags & LKL_TRACE_FLAG_IA32)
-        lkl_pf_rec(SYS_ARGS, p->tid, now, now, (u32)regs->rbx, (u32)regs->rcx, (u32)regs->rdx);
-    else
-        lkl_pf_rec(SYS_ARGS, p->tid, now, now, regs->rdi, regs->rsi, regs->rdx);
+    p->has_args = 1;
+    if (flags & LKL_TRACE_FLAG_IA32) {
+        p->args[0] = (u32)regs->rbx;
+        p->args[1] = (u32)regs->rcx;
+        p->args[2] = (u32)regs->rdx;
+    } else {
+        p->args[0] = regs->rdi;
+        p->args[1] = regs->rsi;
+        p->args[2] = regs->rdx;
+    }
 }
 
 static long
@@ -636,22 +676,36 @@ vec_pf_complete(struct vec_pf_call *p, void *td, u64 result, u32 flags, int left
         u32 pre = p->flags & 0x40 ? vec_pf_ns32(p->enter - enter) : ~0u;
         u32 result_flags = p->flags | flags;
 
+        int keep = !p->enter || !slot ||
+            lkl_pf_sample_bundle(enter, now, ++slot->pf_bundle_seq,
+                                 (long long)result < 0 ||
+                                 (result_flags & LKL_TRACE_FLAG_NORETURN));
+
         if (p->enter) {
             if (p->ext_end && p->ext_end <= now)
                 lkl_pf_sys_duration(&p->stages, LKL_PF_SYS_VEC_POST, now - p->ext_end);
             result_flags |= p->stages.flags;
-            if (p->ext_end)
-                lkl_pf_rec(SYS_STAGES, p->tid, enter, now, p->stages.words[0],
-                           p->stages.words[1], p->stages.words[2]);
+            if (keep) {
+                vec_pf_emit_user(&p->user);
+                if (p->has_args)
+                    lkl_pf_rec(SYS_ARGS, p->tid, enter, enter,
+                               p->args[0], p->args[1], p->args[2]);
+                if (p->ext_end)
+                    lkl_pf_rec(SYS_STAGES, p->tid, enter, now, p->stages.words[0],
+                               p->stages.words[1], p->stages.words[2]);
+            } else {
+                lkl_pf_sample_drop(enter, 1 + p->has_args +
+                                   (p->ext_end != 0) + (p->user.t0 != 0));
+            }
         }
         /* The paired retval callback can refine the end on native fetch
          * routes. Trap routes without native fetch publish here. */
-        if (active && !left && slot && (p->flags & 0x40) && lkl_pf_target_for(kt)) {
+        if (keep && active && !left && slot && (p->flags & 0x40) && lkl_pf_target_for(kt)) {
             slot->pf_done = (struct vec_pf_result) {
                 .enter = enter, .vec_exit = now, .result = result,
                 .tid = p->tid, .nr = p->nr, .flags = result_flags, .native_pre = pre,
             };
-        } else {
+        } else if (keep) {
             vec_pf_trace_syscall(p->tid, enter, now, p->nr, result, result_flags, pre, ~0u);
         }
         if (active && !left && slot)

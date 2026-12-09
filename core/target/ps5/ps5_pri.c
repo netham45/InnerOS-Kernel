@@ -159,22 +159,27 @@ td_lockword(void *td)
 
 #if LKL_TARGET_PF
 void
-ps5_pf_background(void)
+ps5_pf_priority(const char *role, unsigned priority)
 {
     void *td = lkl_host_curthread();
     struct ps5_pri p;
 
-    if (td == NULL || sched_prio_fn == NULL || !ps5_fw(PS5_FW_PS5_FUNC_SCHED_PRIO))
+    if (td == NULL || sched_prio_fn == NULL || !ps5_fw(PS5_FW_PS5_FUNC_SCHED_PRIO)) {
+        lkl_printf("ps5: pf %s priority unavailable\n", role);
         return;
+    }
     ki->thread_lock_flags_(td, 0, "lkl-pf", 0);
     ps5_pri_read(td, &p);
-    /* 767 is the lowest accepted PS5 RT priority, below the release's
-     * guest threads at 740. Don't alter priorities lent by the host. */
-    if (p.flag >= 0 && p.base < 767 &&
+    /* Keep a priority lent by the host and never touch a firmware-capped
+     * thread. Lower numerical values run first; the requested value is exact. */
+    if (p.flag >= 0 && p.pri != priority &&
         !(*(const volatile unsigned *)((const char *)td + PS5_TD_FLAGS) &
           ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT)))
-        sched_prio_fn(td, 767);
+        sched_prio_fn(td, priority);
+    ps5_pri_read(td, &p);
     ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl-pf", 0);
+    lkl_printf("ps5: pf %s priority=%u base=%u class=%u requested=%u\n",
+               role, p.pri, p.base, p.cls, priority);
 }
 #endif
 

@@ -138,6 +138,14 @@ static struct {
 #endif
     lkl_u32 dumps;
 } P;
+#if defined(LKL_PF) && LKL_PF
+static lkl_u64 pf_overruns;
+
+lkl_u64 lkl_pf_sampler_overruns(void)
+{
+    return __atomic_exchange_n(&pf_overruns, 0, __ATOMIC_RELAXED);
+}
+#endif
 
 static lkl_u64 prof_tsc(void)
 {
@@ -1202,6 +1210,9 @@ static void sampler(void *unused)
 #endif
 
     (void)unused;
+#if defined(LKL_PF) && LKL_PF
+    ps5_pf_priority("sampler", 730);
+#endif
     P.last_ns = OPS->time();
     P.last_tsc = prof_tsc();
     P.last_dump_ns = P.last_ns;
@@ -1214,7 +1225,12 @@ static void sampler(void *unused)
         if (pf_active) {
             uint64_t t = lkl_pf_now_ns();
 
-            r = host_wait_ne_timed(&P.stop, 0, t < pf_next ? pf_next - t : 0);
+            if (t >= pf_next) {
+                __atomic_fetch_add(&pf_overruns,
+                    (t - pf_next) / 1000000 + 1, __ATOMIC_RELAXED);
+                pf_next = t + 1000000;
+            }
+            r = host_wait_ne_timed(&P.stop, 0, pf_next - t);
         } else {
             r = lkl_host_wait_ms(&P.stop, 0, wait_ms);
         }
@@ -1232,8 +1248,22 @@ static void sampler(void *unused)
             int active = lkl_pf_on(tick);
 
             if (active || pf_active) {
+                uint64_t finished;
+
+                /* Drop expired ticks rather than replaying them. Always
+                 * sleep after a slow scan: even an overrun cannot spin at
+                 * higher priority than the guest vCPUs. */
+                if (pf_active && pf_next && tick >= pf_next + 1000000)
+                    __atomic_fetch_add(&pf_overruns,
+                        (tick - pf_next) / 1000000, __ATOMIC_RELAXED);
                 pf_next = tick + 1000000;
                 pf_sample(tick, active);
+                finished = lkl_pf_now_ns();
+                if (finished >= pf_next) {
+                    __atomic_fetch_add(&pf_overruns,
+                        (finished - pf_next) / 1000000 + 1, __ATOMIC_RELAXED);
+                    pf_next = finished + 1000000;
+                }
             }
             pf_active = active;
             if (!LKL_TARGET_PROF_SAMPLER || tick < legacy_next)
@@ -1287,6 +1317,9 @@ int lkl_target_prof_start(void)
     P.base = (lkl_u64)(unsigned long)&lkl_cpu_get;
     P.tsc_khz = 1599000ull;
     P.stop = 0;
+#if defined(LKL_PF) && LKL_PF
+    __atomic_store_n(&pf_overruns, 0, __ATOMIC_RELAXED);
+#endif
 #ifdef LKL_SMP
     lkl_zero(P.smp_seen, sizeof(P.smp_seen));
     lkl_zero(P.smp_missed, sizeof(P.smp_missed));

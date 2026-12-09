@@ -112,6 +112,10 @@ int lkl_pf_current_target(void);
  * A sampled span may begin before the window or end after it. */
 void lkl_pf_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
                 uint64_t a, uint64_t b, uint64_t c);
+/* Lossless until bank half-full, then keep one complete short syscall
+ * bundle in four. The owning endpoint supplies its per-thread ordinal. */
+int lkl_pf_sample_bundle(uint64_t t0, uint64_t t1, unsigned ordinal, int error);
+void lkl_pf_sample_drop(uint64_t t, unsigned count);
 /* Intern a NUL-terminated path in t's window; 0 means unavailable. */
 uint64_t lkl_pf_path(uint64_t t, const char *path);
 

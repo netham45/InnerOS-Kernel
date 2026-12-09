@@ -10,6 +10,9 @@
 #if LKL_TARGET_PF
 
 #define PF_RECORDS 131072u
+#define PF_THIN_AT (PF_RECORDS / 2u)
+#define PF_THIN_FACTOR 4u
+#define PF_KEEP_LONG_NS 1000000ULL
 #define PF_BANKS 2u
 #define PF_PATHS 256u
 #define PF_TASKS 4096u
@@ -22,7 +25,7 @@
 #define PF_PACK_RAW ((PF_LINE_BARE - 40u) / 4u * 3u)
 #define PF_PATH_PART ((PF_LINE_BARE - 96u) / 3u)
 #define PF_KIND_LIMIT 0x700u
-#define PF_DROP_FIRST (PF_LINE_BARE - 256u)
+#define PF_DROP_FIRST (PF_LINE_BARE - 512u) /* room for sampling/overrun metadata */
 #define PF_DROP_NEXT (PF_LINE_BARE - 56u)
 #define NS_PER_MS 1000000ULL
 #define LU(x) ((unsigned long long)(x))
@@ -34,6 +37,7 @@ extern unsigned long long lkl_pf_guest_tsc_mult(void);
 extern void lkl_pf_guest_clocks(unsigned long long out[2]);
 extern int lkl_pf_group_target(uint32_t tgid);
 extern struct lkl_ktask *vec_ktask_of(void *td);
+extern uint64_t lkl_pf_sampler_overruns(void);
 extern void lkl_pf_mem_window(uint32_t btid);
 
 enum {
@@ -90,6 +94,9 @@ struct pf_bank {
     struct pf_path path[PF_PATHS];
     uint64_t w, start_ns, end_ns, released_tsc, clock_host_ns, clock_tsc;
     unsigned long long clocks[2];
+    uint64_t sampler_overruns;
+    uint64_t sampled_at;
+    unsigned thinned;
     unsigned phase, total, path_total, prefix;
 };
 
@@ -255,6 +262,72 @@ lkl_pf_on(uint64_t t)
         (__atomic_load_n(&pf_bank_for(w)->records.tickets, __ATOMIC_RELAXED) &
          ~PF_COUNT_MASK) == PF_EPOCH(w);
 }
+/* The first half of a bank is lossless; publish the onset for the analyzer. */
+static int
+pf_thinning(struct pf_bank *bank, uint64_t w)
+{
+    uint64_t state = __atomic_load_n(&bank->records.tickets, __ATOMIC_RELAXED);
+    uint64_t at = 0;
+
+    if ((state & ~PF_COUNT_MASK) != PF_EPOCH(w) ||
+        (state & PF_COUNT_MASK) < PF_THIN_AT)
+        return 0;
+    if (!__atomic_load_n(&bank->sampled_at, __ATOMIC_RELAXED))
+        __atomic_compare_exchange_n(&bank->sampled_at, &at, lkl_pf_now_ns(), 0,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    return 1;
+}
+
+/* Stable per-thread/per-span selection; joined WAIT_OUT/PATH share a key. */
+static int
+pf_thin_keep(uint32_t tid, uint64_t t0, uint64_t t1)
+{
+    uint64_t x = t0 ^ (t1 << 17) ^ ((uint64_t)tid << 32);
+
+    x ^= x >> 30;
+    x *= UINT64_C(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    x *= UINT64_C(0x94d049bb133111eb);
+    return ((x ^ (x >> 31)) & (PF_THIN_FACTOR - 1)) == 0;
+}
+
+static int
+pf_thin_record(struct pf_bank *bank, uint64_t w, uint32_t kind, uint32_t tid,
+               uint64_t t0, uint64_t t1)
+{
+    if ((kind != PF_ID_TOKEN_SPAN && kind != PF_ID_WAIT_OUT &&
+         kind != PF_ID_WAIT_PATH) || t1 < t0 || t1 - t0 >= PF_KEEP_LONG_NS ||
+        !pf_thinning(bank, w) ||
+        t0 < __atomic_load_n(&bank->sampled_at, __ATOMIC_RELAXED) ||
+        pf_thin_keep(tid, t0, t1))
+        return 0;
+    __atomic_fetch_add(&bank->thinned, 1, __ATOMIC_RELAXED);
+    return 1;
+}
+
+int
+lkl_pf_sample_bundle(uint64_t t0, uint64_t t1, unsigned ordinal, int error)
+{
+    uint64_t w;
+    struct pf_bank *bank;
+
+    if (error || (t1 >= t0 && t1 - t0 >= PF_KEEP_LONG_NS))
+        return 1;
+    if (!pf_sample_window(t0, &w) && !pf_sample_window(t1, &w))
+        return 1;
+    bank = pf_bank_for(w);
+    return !pf_thinning(bank, w) || (ordinal & (PF_THIN_FACTOR - 1)) == 0;
+}
+
+void
+lkl_pf_sample_drop(uint64_t t, unsigned count)
+{
+    uint64_t w;
+
+    if (pf_sample_window(t, &w))
+        __atomic_fetch_add(&pf_bank_for(w)->thinned, count, __ATOMIC_RELAXED);
+}
+
 
 static int
 pf_claim(struct pf_admission *a, uint64_t w)
@@ -295,10 +368,14 @@ lkl_pf_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
         t0 = t1;
     if (pf_sample_window(t0, &w)) {
         bank = pf_bank_for(w);
+        if (pf_thin_record(bank, w, kind, tid, t0, t1))
+            return;
         i = pf_claim(&bank->records, w);
     }
     if (i < 0 && t1 > t0 && pf_sample_window(t1, &w)) {
         bank = pf_bank_for(w);
+        if (pf_thin_record(bank, w, kind, tid, t0, t1))
+            return;
         i = pf_claim(&bank->records, w);
     }
     if (i < 0)
@@ -834,9 +911,11 @@ pf_print_summary(struct pf_output *out, const struct pf_bank *bank, unsigned kep
     uint64_t skipped = __atomic_exchange_n(&pf.skipped, 0, __ATOMIC_RELAXED);
     uint64_t tsc0 = bank->w * PF_PERIOD_TSC;
     unsigned n = (unsigned)host_snprintf(dump.line, sizeof(dump.line),
-            "\npf core win w=%llu t0=%llu t1=%llu tsc0=%llu tsc1=%llu base=%llu recs=%u dropped=%u skipped=%llu drop=",
+            "\npf core win w=%llu t0=%llu t1=%llu tsc0=%llu tsc1=%llu base=%llu recs=%u dropped=%u skipped=%llu sampler_overruns=%llu sampled=%u sampled_at=%llu thinned=%u drop=",
             LU(bank->w), LU(bank->start_ns), LU(bank->end_ns),
-            LU(tsc0), LU(tsc0 + PF_WINDOW_TSC), LU(dump.base), kept, dropped, LU(skipped));
+            LU(tsc0), LU(tsc0 + PF_WINDOW_TSC), LU(dump.base), kept, dropped, LU(skipped),
+            LU(bank->sampler_overruns), PF_THIN_FACTOR, LU(bank->sampled_at),
+            __atomic_load_n(&bank->thinned, __ATOMIC_RELAXED));
 
     n += pf_drop_chunk(dump.line + n, PF_DROP_FIRST, &kind);
     dump.line[n++] = '\n';
@@ -972,6 +1051,8 @@ pf_open(struct pf_bank *bank, uint64_t w)
     bank->end_ns = pf_scale_ns(start + PF_WINDOW_TSC, mult) + bias;
     lkl_host_memset(bank->ready, 0, sizeof(bank->ready));
     lkl_host_memset(bank->overflow, 0, sizeof(bank->overflow));
+    __atomic_store_n(&bank->sampled_at, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&bank->thinned, 0, __ATOMIC_RELAXED);
     for (unsigned i = 0; i < PF_PATHS; ++i) {
         bank->path[i].hash = 0;
         bank->path[i].len = 0;
@@ -1014,6 +1095,7 @@ pf_close(struct pf_bank *bank)
     h1 = lkl_pf_now_ns();
     bank->clock_host_ns = h0 + (h1 - h0) / 2;
     bank->clock_tsc = tsc0 + (tsc1 - tsc0) / 2;
+    bank->sampler_overruns = lkl_pf_sampler_overruns();
     __atomic_store_n(&bank->phase, PF_BANK_READY, __ATOMIC_RELEASE);
     pf_signal_printer();
 }
@@ -1105,7 +1187,7 @@ pf_printer(void *unused)
 
     (void)unused;
     lkl_host_memset(&out, 0, sizeof(out));
-    ps5_pf_background();
+    ps5_pf_priority("printer", 767);
     while (!__atomic_load_n(&pf.stop, __ATOMIC_ACQUIRE)) {
         unsigned wake = __atomic_load_n(&pf.wake, __ATOMIC_ACQUIRE);
         struct pf_bank *next = NULL;

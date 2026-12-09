@@ -8,6 +8,8 @@ older logs can be read without game timing, but independently phased windows
 are not paired across layers.
 All interval arithmetic stays in integer ns until output. Missing observations
 are never interpreted as zero, and event spans are not presumed to be CPU time.
+After core bank changeover, short thinned event counts and packed stage sums
+are statistical fourfold estimates; retained long/error spans remain exact.
 """
 
 import argparse
@@ -36,6 +38,11 @@ U64 = (1 << 64) - 1
 LAYERS = ('core', 'gpud', 'comp')
 WINDOW_GEOMETRY_TOLERANCE_NS = NS_US
 TSC_HZ = 1_596_300_000
+# The core admits complete short bundles one in four only after half the bank.
+# Never extrapolate long/error spans, lossless CPU samples, faults or GPU work.
+THINNED_KINDS = frozenset(('SYS_CALL', 'SYS_ARGS', 'SYS_STAGES', 'SYS_USER',
+                           'TOKEN_SPAN', 'WAIT_OUT', 'WAIT_PATH'))
+THIN_LONG_NS = NS_MS
 PF_ENVELOPE = re.compile(r'(?:^|\s)(pfb?) (core|gpud|comp)(?:[ \t]+|$)')
 PFB_BODY = re.compile(r'w=(\d+) n=(\d+) ([A-Za-z0-9+/=]+)')
 PF_FIELD = re.compile(r'(?:^|\s)([a-z][a-z_0-9]*)=')
@@ -96,6 +103,30 @@ class Record:
         return dict(layer=self.layer, kind=self.kind, t=self.t, d=self.end - self.t,
                     tid=self.tid, a=self.a, b=self.b, c=self.c)
 
+def sample_weight(record, header, calls=None):
+    """Statistical expansion of a short event after core bank changeover."""
+    if record.layer != 'core' or record.kind not in THINNED_KINDS:
+        return 1
+    if record.kind in ('SYS_ARGS', 'SYS_STAGES') and calls is not None:
+        return calls.get((record.tid, record.t), 1)
+    if (not header or not header.get('sampled_at') or
+            record.end < header['sampled_at'] or record.end - record.t >= THIN_LONG_NS):
+        return 1
+    if record.kind == 'SYS_CALL' and (
+            (record.b & U64) >= (1 << 63) or ((record.a >> 32) & 2)):
+        return 1  # Errors and no-return syscalls are lossless.
+    return header['sampled']
+
+
+def expanded_counts(records, header):
+    records = list(records)
+    calls = {(r.tid, r.t): sample_weight(r, header)
+             for r in records if r.layer == 'core' and r.kind == 'SYS_CALL'}
+    counts = Counter()
+    for record in records:
+        counts[record.kind] += sample_weight(record, header, calls)
+    return dict(counts)
+
 
 @dataclass
 class Window:
@@ -126,6 +157,11 @@ class Window:
                             tsc0=h.get('tsc0'), tsc1=h.get('tsc1'),
                             aligned_t0=h['aligned_t0'], aligned_t1=h['aligned_t1'],
                             retained_t1=h['retained_t1'], skipped=h['skipped'],
+                            sampled=h.get('sampled', 1), sampled_at=h.get('sampled_at', 0),
+                            thinned=h.get('thinned', 0),
+                            sampler_overruns=h.get('sampler_overruns', 0),
+                            estimated_kind_counts=expanded_counts(
+                                (r for r in self.records if r.layer == layer), h),
                             drops_by_kind=dict(self.drops[layer]))
                 for layer, h in sorted(self.layer_headers.items())}
 
@@ -265,6 +301,13 @@ def read_run(path, kinds, numbers):
                         raise ValueError('invalid window bounds/counters')
                     header['base'] = number(kv.get('base', str(header['t0'])))
                     header['skipped'] = number(kv.get('skipped', '0'))
+                    header['sampled'] = number(kv.get('sampled', '1'))
+                    header['sampled_at'] = number(kv.get('sampled_at', '0'))
+                    header['thinned'] = number(kv.get('thinned', '0'))
+                    header['sampler_overruns'] = number(kv.get('sampler_overruns', '0'))
+                    if header['sampled'] not in (1, 4) or any(
+                            header[k] < 0 for k in ('sampled_at', 'thinned', 'sampler_overruns')):
+                        raise ValueError('invalid sampling metadata')
                     if not 0 <= header['base'] <= U64 or header['skipped'] < 0:
                         raise ValueError('invalid window base/skip count')
                     if 'tsc0' in kv or 'tsc1' in kv:
@@ -1471,7 +1514,7 @@ def frame_stage_totals(frame, syscalls, faults):
                 # Stage positions are not on the wire. At frame boundaries
                 # prorate the inclusive duration instead of inventing a span.
                 value = duration * (hi - lo) // (end - start) if end > start else duration
-                totals[f'{prefix}.{name}'] += value
+                totals[f'{prefix}.{name}'] += value * row.get('sample_weight', 1)
     return {key: milliseconds(value) for key, value in sorted(totals.items())}
 
 
@@ -1487,6 +1530,7 @@ def guest_frame(index, frame, waits, tokens, host, symbolizer):
     entries = defaultdict(list)
     packed = index.win.packed_core
     syscall_stages = {(r.tid, r.t): r for r in index.kind['SYS_STAGES']}
+    core_header = index.win.layer_headers.get('core')
     syscall_args = {(r.tid, r.t): r for r in index.kind['SYS_ARGS']} if packed else {}
     fault_stages = {(r.tid, r.t, r.end): r for r in index.kind['MEM_FAULT_STAGES']}
     for r in sorted(index.kind['PC_ENTRY'] + index.kind['PC_TRAP'], key=lambda r: r.t):
@@ -1496,6 +1540,7 @@ def guest_frame(index, frame, waits, tokens, host, symbolizer):
             continue
         spans = []
         hist_user, hist_kernel, pc_quality, counts = Counter(), Counter(), Counter(), Counter()
+        estimated_counts = Counter()
         hist_entry = Counter()
         user_ns = handler_ns = 0
         user_observed = handler_observed = False
@@ -1509,6 +1554,7 @@ def guest_frame(index, frame, waits, tokens, host, symbolizer):
         for r in records:
             if r.layer != 'core' or not overlaps(r, frame):
                 continue
+            estimated_counts[r.kind] += sample_weight(r, core_header)
             if r.kind == 'PC':
                 flags = r.b
                 if flags & 0x1f != 0x13:
@@ -1537,9 +1583,11 @@ def guest_frame(index, frame, waits, tokens, host, symbolizer):
                 hist_kernel[symbolizer.kernel_label(r.a, r.c, offset=False)] += 1
             elif r.kind == 'SYS_USER':
                 counts[r.kind] += 1
-                if r.b != U64 and r.end > r.t:
+                # Legacy unsigned uticks subtraction wrapped on a counter reset.
+                # A statclock tick can exceed a short wall span, but not by >10 ms.
+                if r.b != U64 and r.end > r.t and r.b <= r.end - r.t + 10 * NS_MS:
                     lo, hi = clipped(r.t, r.end, frame)
-                    user_ns += r.b * (hi - lo) // (r.end - r.t)
+                    user_ns += sample_weight(r, core_header) * r.b * (hi - lo) // (r.end - r.t)
                     user_observed = True
             elif r.kind in NATIVE_WAIT_KINDS:
                 counts[r.kind] += 1
@@ -1552,6 +1600,7 @@ def guest_frame(index, frame, waits, tokens, host, symbolizer):
             elif packed and r.kind == 'SYS_CALL':
                 counts[r.kind] += 1
                 call = sys_call_details(r, syscall_stages.get((tid, r.t)), syscall_args.get((tid, r.t)))
+                call['sample_weight'] = sample_weight(r, core_header)
                 syscalls.append(call)
                 add_span(spans, 'syscall', r.t, r.end, r.kind)
                 if (futex := call.get('futex')) is not None:
@@ -1560,17 +1609,17 @@ def guest_frame(index, frame, waits, tokens, host, symbolizer):
                     add_span(spans, 'futex', r.t, r.end, r.kind)
                     add_span(spans, 'futex.' + futex['operation'], r.t, r.end, r.kind)
                     if frame.start < r.end <= frame.end:
-                        futex_calls[f"{call['name']}:{futex['operation']}"] += 1
+                        futex_calls[f"{call['name']}:{futex['operation']}"] += call['sample_weight']
                         if futex['eagain']:
                             futex_calls['result:EAGAIN'] += 1
                         if futex['disposition'] is not None:
-                            futex_calls['fast:' + futex['disposition']] += 1
+                            futex_calls['fast:' + futex['disposition']] += call['sample_weight']
                         if 'wake_count' in futex:
-                            futex_calls['waiters_woken'] += futex['wake_count']
+                            futex_calls['waiters_woken'] += call['sample_weight'] * futex['wake_count']
                 running = call['timings_ns'].get('handler_running')
                 if running is not None and r.end > r.t:
                     lo, hi = clipped(r.t, r.end, frame)
-                    handler_ns += running * (hi - lo) // (r.end - r.t)
+                    handler_ns += call['sample_weight'] * running * (hi - lo) // (r.end - r.t)
                     handler_observed = True
             elif r.kind == 'FUTEX_KEY':
                 counts[r.kind] += 1
@@ -1646,7 +1695,8 @@ def guest_frame(index, frame, waits, tokens, host, symbolizer):
                 not any(k.startswith(('SYS_', 'FUTEX_', 'DRM_', 'MEM_FAULT', 'HOST_')) for k in counts)):
             continue
         row = dict(**index.win.threads.get(tid, {}), spans_ms=span_ms(spans, frame),
-                   event_counts=dict(counts), point_observations=sorted(zero_or_missing),
+                   event_counts=dict(counts), estimated_event_counts=dict(estimated_counts),
+                   point_observations=sorted(zero_or_missing),
                    waits=waits_out, token_waits=token_out, user_pc=dict(hist_user.most_common()),
                    native_waits=native_waits,
                    futex_completions=dict(futex_calls), futex_keys=futex_keys,
@@ -2548,7 +2598,8 @@ def per_frame(index, gpu, host_data, waits, tokens, frame, game, symbolizer):
                 guest_threads=guest, host_cpu=host, commands=commands, guest_virtqueues=guest_vq,
                 frontend=frontend,
                 blocks=block, present=present, gpu=utilization, stages_ms=metrics,
-                critical_path=critical_path(frame, path), event_counts=dict(Counter(r.kind for r in active)))
+                critical_path=critical_path(frame, path), event_counts=dict(Counter(r.kind for r in active)),
+                estimated_event_counts=expanded_counts(active, index.win.layer_headers.get('core')))
 
 
 def summary(report_frames, target_ms):
@@ -2618,6 +2669,9 @@ def print_text(report):
             print(f"Window {wid} {layer}: {h['received']}/{h['declared']} records, "
                   f"{h['dropped']} dropped, {h['skipped']} skipped windows; [{h['t0']},{h['t1']}) ns"
                   + cycles
+                  + (f"; sampled 1/{h['sampled']} from {h['sampled_at']} ns, "
+                     f"{h['thinned']} intentionally omitted, {h['sampler_overruns']} PC overruns"
+                     if h['sampled_at'] else '')
                   + (f"; drops by kind {h['drops_by_kind']}" if h['drops_by_kind'] else ''))
             if h['dropped']:
                 print(f"  {layer} retained analysis only through {h['retained_t1']} ns (core timeline)")
@@ -2644,11 +2698,15 @@ def print_text(report):
             if row.get('event_counts'):
                 print('    Calls/events: ' + ', '.join(f'{k}={v}' for k, v in
                                                       sorted(row['event_counts'].items())))
+            if row.get('estimated_event_counts') != row.get('event_counts'):
+                print('    Expanded calls/events (statistical): ' + ', '.join(
+                    f'{k}={v}' for k, v in sorted(row['estimated_event_counts'].items())))
             if row.get('futex_completions'):
                 print('    Futex completions: ' + ', '.join(f'{k}={v}' for k, v in
                                                             sorted(row['futex_completions'].items())))
             if row.get('packed_stage_ms'):
-                print('    Packed stages (inclusive; prorated at frame edges; saturated values are lower bounds): '
+                print('    Packed stages (inclusive; thinned short calls expanded statistically; '
+                      'prorated at frame edges; saturated values are lower bounds): '
                       + ms_text(row['packed_stage_ms']))
             if row.get('user_pc') or row.get('kernel_pc') or row.get('pc_quality'):
                 print(f"    PCs: {short_hist(row['user_pc'])}; kernel: {short_hist(row['kernel_pc'])}; "
