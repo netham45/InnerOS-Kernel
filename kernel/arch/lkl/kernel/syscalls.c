@@ -115,6 +115,13 @@ out:
  * leaves an RCU-watching rq->curr for outside threads borrowing the token.
  */
 static struct task_struct *idle_host_tasks[NR_CPUS];
+static u64 idle_host_schedule_passes[NR_CPUS];
+
+u64 lkl_cpu_carrier_passes(unsigned int cpu)
+{
+	return cpu < NR_CPUS ? READ_ONCE(idle_host_schedule_passes[cpu]) : 0;
+}
+
 
 static int idle_host_task_loop(void *arg)
 {
@@ -138,6 +145,8 @@ static int idle_host_task_loop(void *arg)
 		if (!lkl_cpu_stopping()) {
 			lkl_cpu_poll_irqs();
 			if (lkl_sched_needs_pass() || need_resched()) {
+				WRITE_ONCE(idle_host_schedule_passes[cpu],
+					   READ_ONCE(idle_host_schedule_passes[cpu]) + 1);
 				schedule();
 				continue;
 			}

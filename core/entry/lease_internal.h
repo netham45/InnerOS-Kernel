@@ -25,6 +25,24 @@ struct k_peek {
 _Static_assert(sizeof(struct k_holdhist) == 8 + 2 * 8 * HIST_KINDS * HIST_BUCKETS + 5 * 8, "holdhist mirror");
 _Static_assert(sizeof(struct k_peek) == 160, "peek mirror");
 
+#if defined(LKL_PF) && LKL_PF && LKL_SMP && LKL_TARGET_ID == 2
+/* Mirror of the asynchronous holder stack ring in asm/cpu_acct.h. */
+#define LEASE_STACK_DEPTH 10u
+#define LEASE_STACK_RING 64u
+struct k_lease_stack_entry {
+    lkl_u64 tsc, pc[LEASE_STACK_DEPTH];
+    lkl_u32 key, n;
+    char comm[16];
+};
+struct k_lease_stack_ring {
+    lkl_u64 version, requested, taken, missed, wr;
+    struct k_lease_stack_entry ring[LEASE_STACK_RING];
+};
+_Static_assert(sizeof(struct k_lease_stack_entry) == 112 &&
+               sizeof(struct k_lease_stack_ring) == 40 + LEASE_STACK_RING * 112,
+               "holder stack ring mirror");
+#endif
+
 int lkl_cpu_lease_peek(struct k_peek *out);
 int lkl_cpu_lease_peek_cpu(int cpu, struct k_peek *out);
 #if LKL_SMP

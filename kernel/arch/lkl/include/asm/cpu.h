@@ -42,6 +42,7 @@ unsigned long lkl_cpu_events_take(int cpu);
 struct task_struct;
 void lkl_cpu_register_idle_host(int cpu, struct task_struct *task);
 #ifdef CONFIG_LKL_SMP
+u64 lkl_cpu_carrier_passes(unsigned int cpu); /* idle carrier's schedule() calls */
 int lkl_cpu_self_host(void);
 void lkl_cpu_idle_release(int cpu);
 void lkl_cpu_finalize_count(void);
