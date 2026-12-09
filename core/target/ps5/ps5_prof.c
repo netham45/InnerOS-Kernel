@@ -1157,7 +1157,8 @@ void ps5_prof_dump(void)
 #if defined(LKL_PF) && LKL_PF
 /* Run in the PF printer after the window closes, so VMA, file and path
  * traversal never run on the vector or guest-kernel poll paths. */
-void lkl_pf_cpu_closed(uint64_t w, const struct lkl_pf_record *rows, unsigned count)
+void lkl_pf_cpu_closed(uint64_t w, const struct lkl_pf_record *rows, unsigned count,
+                       unsigned *stop)
 {
     static char path[PF_PATH_MAX];
     static struct {
@@ -1173,8 +1174,8 @@ void lkl_pf_cpu_closed(uint64_t w, const struct lkl_pf_record *rows, unsigned co
         lkl_u64 vma[3];
         uint64_t hash;
         unsigned int j;
-        if ((i & 4095u) == 4095u &&
-            lkl_host_wait_ms(&P.stop, 0, 1) != 2)
+        if (__atomic_load_n(stop, __ATOMIC_ACQUIRE) ||
+            ((i & 4095u) == 4095u && lkl_host_wait_ms(stop, 0, 1) != 2))
             return;
 
         if ((r->kind != LKL_PF_CPU_PC_ENTRY && r->kind != LKL_PF_CPU_PC_TRAP &&
@@ -1183,9 +1184,15 @@ void lkl_pf_cpu_closed(uint64_t w, const struct lkl_pf_record *rows, unsigned co
         for (j = 0; j < n; j++)
             if (seen[j].tgid == tgid && r->a >= seen[j].start && r->a < seen[j].end)
                 break;
-        if (j != n || lkl_pf_resolve_user_pc(r->tid, (unsigned long)r->a,
-                                             path, sizeof(path), vma))
+        if (j != n)
             continue;
+        if (__atomic_load_n(stop, __ATOMIC_ACQUIRE))
+            return;
+        if (lkl_pf_resolve_user_pc(r->tid, (unsigned long)r->a,
+                                   path, sizeof(path), vma))
+            continue;
+        if (__atomic_load_n(stop, __ATOMIC_ACQUIRE))
+            return;
         hash = path[0] ? lkl_pf_closed_path(r->t0, path) : 0;
         lkl_pf_closed_rec(LKL_PF_CPU_VMA, tgid, r->t0, r->t0, vma[0], vma[1], vma[2]);
         if (hash)

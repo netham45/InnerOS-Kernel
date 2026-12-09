@@ -123,7 +123,8 @@ uint64_t lkl_pf_path(uint64_t t, const char *path);
 void lkl_pf_closed_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
                        uint64_t a, uint64_t b, uint64_t c);
 uint64_t lkl_pf_closed_path(uint64_t t, const char *path);
-void lkl_pf_cpu_closed(uint64_t w, const struct lkl_pf_record *rows, unsigned count);
+void lkl_pf_cpu_closed(uint64_t w, const struct lkl_pf_record *rows, unsigned count,
+                       unsigned *stop);
 #else
 static inline uint64_t lkl_pf_now_ns(void) { return 0; }
 static inline uint64_t lkl_pf_tsc_ns(uint64_t tsc) { return 0; }

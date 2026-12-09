@@ -999,7 +999,9 @@ pf_dump(struct pf_bank *bank, struct pf_output *out)
     dump.n = 0;
     nrows = pf_collect(bank);
     dump.path_safe = __atomic_load_n(&bank->paths.finished, __ATOMIC_ACQUIRE) == bank->path_total;
-    lkl_pf_cpu_closed(bank->w, bank->row, bank->prefix);
+    if (__atomic_load_n(&pf.stop, __ATOMIC_ACQUIRE))
+        return;
+    lkl_pf_cpu_closed(bank->w, bank->row, bank->prefix, &pf.stop);
     for (unsigned i = 0; i < dump.n; ++i)
         dump.order[0][nrows++] = PF_RECORDS + i;
     order = pf_sort(nrows, t0);
