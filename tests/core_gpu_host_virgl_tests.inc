@@ -921,6 +921,36 @@ static void test_zc_present(void)
     check_baseline("zc-present");
 }
 
+/* KWin may choose a mode larger than GET_DISPLAY_INFO and scan out a cropped
+ * VirGL resource. The viewport still follows the rectangle, without a CPU
+ * pixel copy or a restriction to the advertised display dimensions. */
+static void test_scanout_large_rect(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    const struct srect crop = {32, 16, 4096, 2160};
+    u64 copied;
+
+    gc.flags = LKL_GPU_F_VIRGL;
+    gc.sc_w = 3840; gc.sc_h = 2160; gc.sc_hz = 60;
+    srv_reset();
+    __atomic_store_n(&gpu_zc_present, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.scanout_support, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(c_ctx_create(11, 2) == VR_OK);
+    CHECK(virgl_create_flags(210, SF_XRGB, 4128, 2176, 0) == VR_OK);
+    copied = gs().sc_copy_bytes;
+    CHECK(sc_set_scanout(0, 210, crop) == VR_OK);
+    CHECK(srv_count(-1, 0x10B) == 1 && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
+    CHECK(sc_set_scanout(0, 210, crop) == VR_OK); /* unchanged rebind */
+    CHECK(sc_flush(210, crop) == VR_OK && gs().sc_copy_bytes == copied);
+    CHECK(sc_set_scanout(0, 0, crop) == VR_OK);
+    CHECK(c_res(VC_UNREF, 0, 210) == VR_OK);
+    CHECK(c_ctx_destroy(11) == VR_OK);
+    gpu_down();
+    check_baseline("scanout_large_rect");
+}
+
 /* The zero-copy presentation over the real Wayland presenter (docs/PS5_ZERO_COPY_PRESENT.md): the core binds the compositor's private ps5_zc_scanout global, hands it the server's exported image
  * (create_image: handle, size, the opaque descriptor words), shows each frame with present(seq) + wl_surface.commit (NO wl_buffer attach, no pixels), answers the guest's flush on done(seq), and
  * destroys the image on UNREF.  A refused import (failed) unbinds the scanout and releases the image; a compositor that never answers a present does not hang the guest. */

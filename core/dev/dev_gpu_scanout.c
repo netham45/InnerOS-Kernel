@@ -11,8 +11,8 @@
  *   TRANSFER_TO_HOST_2D           validated only (rect inside the resource, offset == y * stride + x * 4 as every Linux driver sends it, the span inside the backing, a backing
  *                                 exists).  The pixels are NOT copied here: the guest's backing is the resource, and RESOURCE_FLUSH reads the damaged rectangle from it.  (A guest that
  *                                 rewrites the backing between its transfer and its flush shows the newer pixels: stock drivers wait for the flip event first.)
- *   SET_SCANOUT                   scanout_id 0; resource 0 unbinds; otherwise the rect (inside the resource, w * h <= GPU_SC_MAX_PIXELS) becomes the surface size; a size change resizes
- *                                 the presenter's buffers (every held flush completes first).
+ *   SET_SCANOUT                   scanout_id 0; resource 0 unbinds; otherwise the rect inside the resource becomes the surface size, regardless of the advertised
+ *                                 mode or the resource's full size; a size change resizes the presenter's buffers (every held flush completes first).
  *   SET_SCANOUT_BLOB              scanout 0; a host Venus SHM blob is exported as a pinned sampled image; any failed export refuses the bind, and no path copies blob rows.
  *   RESOURCE_FLUSH                a flush of the bound resource that intersects the scanout rect queues behind the frame in flight: all queued flushes merge into ONE frame (damage = their
  *                                 union) that is presented when the previous frame's callback arrived and a buffer is free; every merged flush completes at that frame's callback (fenced
@@ -1697,6 +1697,21 @@ do_transfer(struct gpu_dev *g, struct gpu_job *j)
     reply(g, j, VGPU_RESP_OK_NODATA);
 }
 
+/* Keep diagnosis on the failure path: the DRM error line only prints the
+ * response type, not the request. The bound is per device so a later launch
+ * gets a fresh window even if an earlier guest issued bad modesets. */
+static void
+sc_log_set_reject(struct gpu_dev *g, const struct vgpu_set_scanout *c,
+                  const struct gpu_res *r, const char *check, int detail)
+{
+    if (g->sc.reject_log_count++ >= 32u)
+        return;
+    lkl_printf("ps5: gpu SET_SCANOUT rejected check=%s detail=%d scanout=%u resource=%u resource_size=%ux%u format=%u rect=%u,%u+%ux%u\n",
+               check, detail, c->scanout_id, c->resource_id,
+               r != NULL ? r->w : 0, r != NULL ? r->h : 0,
+               r != NULL ? r->fmt : 0, c->r.x, c->r.y, c->r.w, c->r.h);
+}
+
 static void
 do_set_scanout(struct gpu_dev *g, struct gpu_job *j)
 {
@@ -1704,14 +1719,20 @@ do_set_scanout(struct gpu_dev *g, struct gpu_job *j)
     struct vgpu_set_scanout c;
     struct gpu_res *r;
     int e;
+    u32 got;
 
-    if (jr(j, 0, &c, sizeof(c)) < sizeof(c)) {
+    got = jr(j, 0, &c, sizeof(c));
+    if (got < sizeof(c)) {
+        dev_memset(&c, 0, sizeof(c));
+        (void)jr(j, 0, &c, got);
+        sc_log_set_reject(g, &c, NULL, "short-request", (int)got);
         gpu_trace_sc_bind(g, GPU_SC_KIND_REJECTED, j->hdr.ctx_id, 0, 0, 0, GPU_SC_BIND_RECT);
         GST_ADD(g, malformed, 1);
         reply(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
         return;
     }
     if (c.scanout_id != 0 || sc->cfg_w == 0) {
+        sc_log_set_reject(g, &c, gpu_res_find(g, c.resource_id), "scanout-id", 0);
         gpu_trace_sc_bind(g, GPU_SC_KIND_REJECTED, c.resource_id, 0, c.r.w, c.r.h, GPU_SC_BIND_SCANOUT);
         reply(g, j, VGPU_RESP_ERR_INVALID_SCANOUT_ID);
         return;
@@ -1738,11 +1759,18 @@ do_set_scanout(struct gpu_dev *g, struct gpu_job *j)
         }
     }
     if (r == NULL) {
+        const struct gpu_res *bad = gpu_res_find(g, c.resource_id);
+        const char *check = bad == NULL ? "resource-id" :
+                            bad->kind == GRK_3D && !gpu_virgl_scanout_fmt(bad->fmt) ?
+                            "unsupported-format" : "resource-kind-or-owner";
+
+        sc_log_set_reject(g, &c, bad, check, 0);
         gpu_trace_sc_bind(g, GPU_SC_KIND_REJECTED, c.resource_id, 0, c.r.w, c.r.h, GPU_SC_BIND_RESOURCE);
         reply(g, j, VGPU_RESP_ERR_INVALID_RESOURCE_ID);
         return;
     }
-    if (!rect_inside(&c.r, r->w, r->h) || (u64)c.r.w * c.r.h > GPU_SC_MAX_PIXELS) {
+    if (!rect_inside(&c.r, r->w, r->h)) {
+        sc_log_set_reject(g, &c, r, rect_empty(&c.r) ? "empty-rectangle" : "rect-outside-resource", 0);
         gpu_trace_sc_bind(g, r->kind == GRK_3D ? GPU_SC_KIND_3D : GPU_SC_KIND_2D,
                           r->id, r->fmt, c.r.w, c.r.h, GPU_SC_BIND_RECT);
         reply(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
@@ -1750,6 +1778,7 @@ do_set_scanout(struct gpu_dev *g, struct gpu_job *j)
     }
     if (sc->pres != NULL && sc->pres->img_only &&
         !__atomic_load_n(&gpu_zc_present, __ATOMIC_RELAXED)) {
+        sc_log_set_reject(g, &c, r, "zero-copy-disabled", 0);
         lkl_printf("ps5: gpu scanout res=%u refused: zero-copy presenter disabled (never copied)\n", r->id);
         GPU_IO_ERR(g);
         reply(g, j, VGPU_RESP_ERR_UNSPEC);
@@ -1762,6 +1791,7 @@ do_set_scanout(struct gpu_dev *g, struct gpu_job *j)
     sc_unbind(g);
     e = sc_prepare_size(g, c.r.w, c.r.h);
     if (e != 0) {
+        sc_log_set_reject(g, &c, r, "presenter-resize", e);
         gpu_trace_sc_bind(g, r->kind == GRK_3D ? GPU_SC_KIND_3D : GPU_SC_KIND_2D,
                           r->id, r->fmt, c.r.w, c.r.h, GPU_SC_BIND_MEMORY);
         reply(g, j, VGPU_RESP_ERR_OUT_OF_MEMORY);
@@ -1775,6 +1805,7 @@ do_set_scanout(struct gpu_dev *g, struct gpu_job *j)
     if (__atomic_load_n(&gpu_zc_present, __ATOMIC_RELAXED)) {
         e = sc_zc_bind(g, r);
         if (e != 0) {
+            sc_log_set_reject(g, &c, r, "image-export-or-import", e);
             gpu_trace_sc_bind(g, r->kind == GRK_3D ? GPU_SC_KIND_3D : GPU_SC_KIND_2D,
                               r->id, r->fmt, c.r.w, c.r.h, GPU_SC_BIND_RESOURCE);
             sc_unbind(g);
@@ -2110,6 +2141,15 @@ sc_handle(struct gpu_dev *g, struct gpu_job *j)
     default:                            return 0;
     }
     if (g->sc.cfg_w == 0) {                         /* num_scanouts 0: a driver must not use these (2D needs a scanout-less device too in stock QEMU, but none exists here) */
+        if (j->hdr.type == VGPU_CMD_SET_SCANOUT) {
+            struct vgpu_set_scanout c;
+            u32 got;
+
+            dev_memset(&c, 0, sizeof(c));
+            got = jr(j, 0, &c, sizeof(c));
+            sc_log_set_reject(g, &c, gpu_res_find(g, c.resource_id),
+                              "no-scanout", (int)got);
+        }
         reply(g, j, VGPU_RESP_ERR_UNSPEC);
         return 1;
     }

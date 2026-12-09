@@ -624,7 +624,7 @@ granule_map_slots(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
         const lkl_u64 off = slots->offsets[i];
 
         if ((n & ~7u) || (n && !(n & LKL_MM_PROT_READ)) ||
-            (!!n != (off != ~(lkl_u64)0)) || (n && (off & (PAGE_SZ - 1))))
+            (n && (off == ~(lkl_u64)0 || (off & (PAGE_SZ - 1)))))
             return -E_INVAL;
         acc[i] = (unsigned char)n;
         any_w |= n & LKL_MM_PROT_WRITE;

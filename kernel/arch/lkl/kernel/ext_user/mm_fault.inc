@@ -566,11 +566,13 @@ static int lkl_kernel_lookup_quartet(struct mm_struct *mm,
 			pages[i] = pte_page(pte);
 			get_page(pages[i]);
 		}
-		slot_offsets[i] = physical - memory_start;
 		access[i] = lkl_kernel_fault_prot(lkl_kernel_pte_prot(pte),
 			vma->vm_flags & VM_READ, vma->vm_flags & VM_WRITE,
 			vma->vm_flags & VM_EXEC,
 			slot == (address & PAGE_MASK) ? write_fault : true);
+		/* A present PROT_NONE neighbour still participates in the owner
+		 * check, but MAP_SLOTS must not try to map its inaccessible frame. */
+		slot_offsets[i] = access[i] ? physical - memory_start : U64_MAX;
 		prot |= access[i];
 		candidate = pfn >= i ? pfn - i : ~0UL;
 		if (present == 1)

@@ -58,6 +58,11 @@ SET_SCANOUT (VirGL/2D) uses the anchor export; SET_SCANOUT_BLOB (Venus)
 uses its owning context's `SCANOUT_BLOB_EXPORT` and remembers the exact
 layout/crop and context generation in the image cache. Both bind via
 `sc_zc_bind`; when gpud or the presenter refuses, the guest bind fails.
+The ordinary `SET_SCANOUT` (0x103) validates the requested rectangle against
+the resource bounds, not the advertised display mode or a 3840×2160 pixel
+ceiling. A different-size mode or a cropped resource enters the existing
+zero-copy export/import route; a genuine export/import failure is reported
+as such, never disguised as a bad rectangle.
 RESOURCE_FLUSH snapshots prior writer fences and waits for their GPU
 completion before `image_ready`, then holds the flush through the
 compositor's `done`. Unref and cache eviction release the core ticket;

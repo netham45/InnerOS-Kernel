@@ -921,6 +921,7 @@ struct gpu_scanout {
     int rb_idx;
     struct gpu_job *tl0_head, *tl0_tail;    /* fenced commands without ring info complete in order (the driver signals every smaller fence of the timeline) */
     int headless;                   /* the headless presenter (lkl_dev_gpu_display works only there) */
+    u32 reject_log_count;          /* first 32 SET_SCANOUT refusals per device, with full decoded wire payload */
     int started;                    /* sc_start ran (the worker finished its open): presenter timers run only then */
     /* test presenter */
     struct { u8 *buf[GPU_SC_NBUF]; u64 due_ms; int pending; u32 size; u64 img[GPU_ZC_CACHE]; u32 img_seq[GPU_ZC_CACHE], img_pending[GPU_ZC_CACHE]; u64 img_due[GPU_ZC_CACHE]; u32 img_imports, img_releases; } tp;   /* img*: the zero-copy route of the test presenter */

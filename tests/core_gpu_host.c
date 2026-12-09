@@ -247,6 +247,7 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "pci_lifecycle") == 0) RUN(test_pci_lifecycle);
     if (only == NULL || strcmp(only, "scanout") == 0) RUN(test_scanout);
     if (only == NULL || strcmp(only, "scanout_rect") == 0) RUN(test_scanout_rect);
+    if (only == NULL || strcmp(only, "scanout_large_rect") == 0) RUN(test_scanout_large_rect);
     if (only == NULL || strcmp(only, "scanout_hotplug") == 0) RUN(test_scanout_hotplug);
     if (only == NULL || strcmp(only, "scanout_hostile") == 0) RUN(test_scanout_hostile);
     if (only == NULL || strcmp(only, "scanout_off") == 0) RUN(test_scanout_off);

@@ -2069,6 +2069,11 @@ static void test_map_slots(void)
     const unsigned long long hole = ~0ull;
     const unsigned long long first[4] = { 8ull * 4096, 23ull * 4096,
                                            hole, hole };
+    /* A present PROT_NONE neighbour has a PTE/PFN but zero access; its
+     * physical offset is irrelevant and must not invalidate MAP_SLOTS. */
+    const unsigned long long present_protnone[4] = { 8ull * 4096,
+                                                      23ull * 4096,
+                                                      27ull * 4096, hole };
     const unsigned long long changed[4] = { 8ull * 4096, 31ull * 4096,
                                              hole, hole };
     const unsigned long long four[4] = { 9ull * 4096, 30ull * 4096,
@@ -2087,7 +2092,7 @@ static void test_map_slots(void)
     CHECK(m_enter(pm, GV(3), &descs[0], 0, 0, 0) == 0 &&
           n_zero_noop > 0 && pm->resident == 0 &&
           walk(pm, GV(3), 0) == NULL);
-    CHECK(mm_map_slots(mm, 0, GV(3), first, NIB(R, R, 0, 0)) == 0);
+    CHECK(mm_map_slots(mm, 0, GV(3), present_protnone, NIB(R, R, 0, 0)) == 0);
     CHECK(pm->resident == 1 && lkl_mm_vmproj_resident(vp[0]) == 4);
     CHECK(n_dark_enter >= 4 && n_dark_nested > 0);
     CHECK(ps5_pte_read(pm, GV(3), pte, NULL) == 0 &&
@@ -3256,7 +3261,7 @@ static void rp_line(char *line)
         if (sscanf(m, " %llx", &mm) != 1 || !(p = rp_proc_of(mm, 0)) || !p->attached)
             return;
         bind_arena(p->vm);
-        if (lkl_mm_ops.release(p->vp, mm) != 0 || p->vm->pmap.resident != 0 || p->vm->refs != 1)
+        if (lkl_mm_ops.release(p->vp, mm) != 0 || p->vm->pmap.resident != 0 || p->vm->refs != 2)
             if (rp_mismatch++ < 20)
                 fprintf(stderr, "replay mismatch (release, mm %llx): resident=%ld refs=%ld\n", mm, p->vm->pmap.resident, p->vm->refs);
         p->attached = 0;
@@ -3330,7 +3335,7 @@ static long rp_replay_file(const char *path, unsigned long long max_ram_bytes)
         if (p->attached) {
             bind_arena(p->vm);
             (void)lkl_mm_ops.release(p->vp, p->mm_id);
-            CHECK(p->vm->pmap.resident == 0 && p->vm->refs == 1);
+            CHECK(p->vm->pmap.resident == 0 && p->vm->refs == 2);
         }
     }
     allow_scratch = 0;
@@ -3339,6 +3344,8 @@ static long rp_replay_file(const char *path, unsigned long long max_ram_bytes)
     free(big);
     for (k = 0; k < rp_nprocs; k++) {
         free(rp_procs[k].tab);
+        CHECK(lkl_mm_vmproj_destroy(rp_procs[k].vp) == 0);
+        CHECK(rp_procs[k].vm->refs == 1);
         free_vm(rp_procs[k].vm);
     }
     return rp_ops_total;
@@ -4246,7 +4253,7 @@ static void test_ptres(void)
     CHECK(lkl_mm_ptres_quiesce() == 2 && vm[0]->pmap.domain == 0 && vm[1]->pmap.domain == 0 && vm[0]->pmap.resident == 0);
     CHECK(mm_release_all(mm) == 0);
     for (g = 0; g < 2; g++)
-        CHECK(vm[g]->refs == 1);
+        CHECK(vm[g]->refs == 2);                                /* release revokes entries; destroy drops the vmspace reference */
     /* the reserve's pages come back when their users are gone: refill the chain, remove */
     {
         unsigned char *r2 = ptres_rec();
@@ -4259,6 +4266,10 @@ static void test_ptres(void)
     }
     (void)plan2; (void)e;
     CHECK(VIOLATIONS() == 0);
+    for (g = 0; g < 2; g++) {
+        CHECK(lkl_mm_vmproj_destroy(vp[g]) == 0);
+        CHECK(vm[g]->refs == 1);
+    }
     for (g = 0; g < 2; g++)
         free_vm(vm[g]);
     free(mm);
