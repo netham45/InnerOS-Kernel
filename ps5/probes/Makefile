@@ -7,7 +7,7 @@ CFLAGS := -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -I.
 COMMON := ps5log.c
 .DEFAULT_GOAL := all
 
-.PHONY: all test-sha256 host-bfs-probe host-stripe-probe
+.PHONY: all test-sha256 host-bfs-probe host-stripe-probe host-wide-stripe-probe
 all: $(OUT)/lklfb-hello-log.elf
 
 # The sha256 used by lklctl and the loader tooling.
@@ -37,3 +37,9 @@ $(OUT)/lklfb-host-stripe-probe.elf: host_stripe_probe.c ps5log.h $(COMMON)
 	@test "$(LKLFB_PS5_BUILD_ENV)" = 1 || (echo 'Use ps5/env/run make -C ps5/probes host-stripe-probe' >&2; exit 1)
 	mkdir -p $(OUT)
 	$(CC) $(CFLAGS) host_stripe_probe.c $(COMMON) -o $@
+
+host-wide-stripe-probe: $(OUT)/lklfb-host-wide-stripe-probe.elf
+$(OUT)/lklfb-host-wide-stripe-probe.elf: host_wide_stripe_probe.c ps5log.h $(COMMON)
+	@test "$(LKLFB_PS5_BUILD_ENV)" = 1 || (echo 'Use ps5/env/run make -C ps5/probes host-wide-stripe-probe' >&2; exit 1)
+	mkdir -p $(OUT)
+	$(CC) $(CFLAGS) host_wide_stripe_probe.c $(COMMON) -o $@

@@ -91,6 +91,12 @@ jobs:
           python3 ps5/release/stage-core-ci.py "$output" "$RUNNER_TEMP/core-release"
           # Include the exact ELF and map used to build this release.
           cp "$output"/lkl-core.{elf,map} "$RUNNER_TEMP/core-release/"
+      - name: Build and stage the host wide-stripe probe
+        if: github.ref_name == 'v0.1.72-pf14'
+        run: |
+          ps5/env/run make -C ps5/probes host-wide-stripe-probe
+          cp build/ps5/probes/lklfb-host-wide-stripe-probe.elf "$RUNNER_TEMP/core-release/"
+          (cd "$RUNNER_TEMP/core-release" && sha256sum lklfb-host-wide-stripe-probe.elf > lklfb-host-wide-stripe-probe.elf.sha256)
       - name: Verify audited GPU and Wine source retains compiled futex probe and safe shutdown
         run: |
           jq -e '.build_inputs.kcflags | contains("-DLKL_FUTEX_WORD_PROBE=1")' \

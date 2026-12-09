@@ -193,6 +193,12 @@ int lkl_host_irq_src_alloc(void (*fn)(void *), void *arg, void (*release)(void *
     pthread_mutex_unlock(&g_irq_m);
     return -LKL_ENOMEM;
 }
+void lkl_host_irq_src_set_class(int src, int source_class)
+{
+    assert(src >= 0 && src < IRQ_SLOTS &&
+           (source_class == LKL_IRQ_SRC_BLOCK ||
+            source_class == LKL_IRQ_SRC_NETWORK));
+}
 void lkl_host_irq_src_free(int src)
 {
     void (*rel)(void *); void *arg;
@@ -277,6 +283,8 @@ static _Atomic long g_event_seq; static long g_ev_write_start[8], g_ev_write_end
 static _Atomic int g_ev_n_write, g_ev_n_fsync;
 static _Atomic int g_write_delay_us;
 static _Atomic int g_write_delay_all_us;                /* every write sleeps this long (concurrency tests) */
+static _Atomic int g_host_writes_active, g_host_writes_peak;
+static _Atomic int g_host_reads_active, g_host_reads_peak;
 static _Atomic int g_read_delay_all_us;                 /* continuous short-read pressure */
 static _Atomic long g_write_gate_off, g_read_gate_off;     /* hold a host call at this offset; -2 holds all, -1 disables */
 static _Atomic int g_read_gate_min_bytes;                /* optional: block only bulk host reads */
@@ -329,6 +337,20 @@ static int mock_io(void *td, int fd, struct mock_uio *u, off_t off, int is_write
         t_write_slot = n;
         if (n < 8) g_ev_write_start[n] = evstart;
     }
+    if (is_write) {
+        int active = atomic_fetch_add(&g_host_writes_active, 1) + 1;
+        int peak = atomic_load(&g_host_writes_peak);
+        while (peak < active &&
+               !atomic_compare_exchange_weak(&g_host_writes_peak, &peak, active))
+            ;
+    }
+    if (!is_write) {
+        int active = atomic_fetch_add(&g_host_reads_active, 1) + 1;
+        int peak = atomic_load(&g_host_reads_peak);
+        while (peak < active &&
+               !atomic_compare_exchange_weak(&g_host_reads_peak, &peak, active))
+            ;
+    }
     if (is_write) { int d = atomic_exchange(&g_write_delay_us, 0); if (d) usleep(d); d = atomic_load(&g_write_delay_all_us); if (d) usleep(d); }
     else { int d = atomic_load(&g_read_delay_all_us); if (d) usleep(d); }
     for (int i = 0; i < 3000; i++) {
@@ -340,6 +362,10 @@ static int mock_io(void *td, int fd, struct mock_uio *u, off_t off, int is_write
             break;
         usleep(1000);
     }
+    if (is_write)
+        atomic_fetch_sub(&g_host_writes_active, 1);
+    if (!is_write)
+        atomic_fetch_sub(&g_host_reads_active, 1);
     budget = atomic_load(&g_max_chunk) ? (size_t)atomic_load(&g_max_chunk) : (size_t)-1;
     if (budget > (size_t)u->uio_resid) budget = (size_t)u->uio_resid;
     while (budget > 0 && u->uio_iovcnt > 0) {
@@ -583,6 +609,10 @@ static void reset_mocks(void)
     atomic_store(&g_max_chunk, 0); atomic_store(&g_read_calls, 0); atomic_store(&g_write_calls, 0); atomic_store(&g_fsync_calls, 0);
     atomic_store(&g_max_write_iovs, 0);
     atomic_store(&g_fdrop_count, 0); atomic_store(&g_close_count, 0); atomic_store(&g_close_in_worker, 0); atomic_store(&g_close_wrong_td, 0); atomic_store(&g_install_wrong_td, 0); atomic_store(&g_finstall_count, 0);
+    atomic_store(&g_host_writes_active, 0);
+    atomic_store(&g_host_writes_peak, 0);
+    atomic_store(&g_host_reads_active, 0);
+    atomic_store(&g_host_reads_peak, 0);
     atomic_store(&g_bad_td, 0); atomic_store(&g_segflg_bad, 0); atomic_store(&g_write_delay_us, 0); atomic_store(&g_log_events, 0);
     atomic_store(&g_read_delay_all_us, 0);
     atomic_store(&g_write_gate_off, -1);
@@ -2693,6 +2723,136 @@ static void t_striped_part_writers_and_short_read(void)
     }
 }
 
+/* A wide parent holds all sixteen parts through the last host call.  The
+ * FLUSH and its younger write must wait; one failing piece fails the parent. */
+static void t_wide_stripe_fanout(void)
+{
+    struct drv d;
+    lkl_s32 fds[16];
+    struct lkl_boot_stripe_set sets[2] = {
+        { .size = 512u << 10, .part_count = 8, .stripe_bytes = 65536, .fds = fds },
+        { .size = 512u << 10, .part_count = 8, .stripe_bytes = 65536, .fds = fds + 8 },
+    };
+    struct lkl_boot_disk disk = {
+        .fd = 4, .flags = LKL_BOOT_F_DISK_STRIPED,
+        .size = 1u << 20, .stripe_sets = sets, .stripe_set_count = 2,
+    };
+    struct blkreq wide, flush, younger, read, failed, many[24];
+    char path[] = "/tmp/lkl-stripe-wide-XXXXXX";
+    uint32_t meg = 1u << 20, small = 4096;
+    uint8_t *payload, *tail, *readback;
+    void *data;
+    long until;
+    int id = -1;
+
+    reset_mocks();
+    for (int i = 0; i < 16; ++i) {
+        int fd = mkstemp(path);
+        CHECK(fd >= 0);
+        CHECK_EQ(unlink(path), 0);
+        CHECK_EQ(ftruncate(fd, 65536), 0);
+        g_files[4 + i] = (struct mock_file){ .real_fd = fd, .refs = 1 };
+        fds[i] = 4 + i;
+        memcpy(path, "/tmp/lkl-stripe-wide-XXXXXX", sizeof(path));
+    }
+    CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
+    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 2, &id), 0);
+    drv_probe(&d, 0, 2, 1024);
+    payload = arena_alloc(meg);
+    tail = arena_alloc(small);
+    readback = arena_alloc(meg);
+    memset(payload, 0x6a, meg);
+    memset(tail, 0x79, small);
+    if (getenv("DEV_BLK_FANOUT_BENCH")) {
+        long begin, elapsed;
+
+        atomic_store(&g_write_delay_all_us, 5500);
+        data = payload;
+        wide = blk_submit(&d, 1, 0, 1, &data, &meg, 0);
+        begin = now_ms();
+        drv_notify(&d, 0);
+        CHECK(drv_wait_used(&d, 0, 1, 5000));
+        elapsed = now_ms() - begin;
+        CHECK_EQ(*wide.status, 0);
+        printf("wide-stripe 1MiB write 16 parts: %ld ms %.2f MiB/s, host_peak=%d\n",
+               elapsed, elapsed ? 1000. / elapsed : 0., atomic_load(&g_host_writes_peak));
+        atomic_store(&g_write_delay_all_us, 0);
+        goto teardown;
+    }
+    atomic_store(&g_write_gate_off, -2);
+    data = payload;
+    wide = blk_submit(&d, 1, 0, 1, &data, &meg, 0);
+    drv_notify(&d, 0);
+    until = now_ms() + 1500;
+    while (atomic_load(&g_write_calls) < 16 && now_ms() < until)
+        usleep(1000);
+    CHECK_EQ(g_write_calls, 16);
+    CHECK_EQ(g_host_writes_active, 16);
+    CHECK_EQ(g_host_writes_peak, 16);
+    CHECK_EQ(*wide.status, 0xaa);
+    flush = blk_submit(&d, 4, 0, 0, NULL, NULL, 0);
+    data = tail;
+    younger = blk_submit(&d, 1, 0, 1, &data, &small, 0);
+    drv_notify(&d, 0);
+    CHECK_EQ(g_fsync_calls, 0);
+    CHECK_EQ(g_write_calls, 16);
+    atomic_store(&g_write_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, 3, 5000));
+    CHECK_EQ(*wide.status, 0);
+    CHECK_EQ(*flush.status, 0);
+    CHECK_EQ(*younger.status, 0);
+    CHECK_EQ(g_fsync_calls, 16);
+    CHECK_EQ(pread(g_files[4].real_fd, readback, small, 0), small);
+    CHECK(memcmp(readback, tail, small) == 0);
+    CHECK_EQ(pread(g_files[19].real_fd, readback, 65536, 0), 65536);
+    CHECK(memcmp(readback, payload + 15 * 65536, 65536) == 0);
+
+    atomic_store(&g_read_gate_off, -2);
+    data = readback;
+    read = blk_submit(&d, 0, 0, 1, &data, &meg, 1);
+    drv_notify(&d, 0);
+    until = now_ms() + 1500;
+    while (atomic_load(&g_read_calls) < 16 && now_ms() < until)
+        usleep(1000);
+    CHECK_EQ(g_host_reads_active, 16);
+    CHECK_EQ(g_host_reads_peak, 16);
+    CHECK_EQ(*read.status, 0xaa);
+    atomic_store(&g_read_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, 4, 5000));
+    CHECK_EQ(*read.status, 0);
+    CHECK(memcmp(readback, tail, small) == 0);
+    CHECK(memcmp(readback + small, payload + small, meg - small) == 0);
+
+    g_inj_write = (struct inject){ .err = EIO, .skip = 7, .count = 1 };
+    data = payload;
+    failed = blk_submit(&d, 1, 0, 1, &data, &meg, 0);
+    drv_notify(&d, 0);
+    CHECK(drv_wait_used(&d, 0, 5, 5000));
+    CHECK_EQ(*failed.status, 1);
+    CHECK_EQ(g_inj_write.count, 0);
+
+    atomic_store(&g_host_writes_peak, 0);
+    atomic_store(&g_write_delay_all_us, 10000);
+    for (int i = 0; i < 24; ++i) {
+        data = payload + i * small;
+        many[i] = blk_submit(&d, 1, (uint64_t)(i % 16) * 128 +
+                             (uint64_t)(i / 16) * 8, 1, &data, &small, 0);
+    }
+    drv_notify(&d, 0);
+    CHECK(drv_wait_used(&d, 0, 29, 5000));
+    CHECK(atomic_load(&g_host_writes_peak) >= 8);
+    for (int i = 0; i < 24; ++i)
+        CHECK_EQ(*many[i].status, 0);
+    atomic_store(&g_write_delay_all_us, 0);
+teardown:
+    end();
+    for (int i = 0; i < 16; ++i) {
+        CHECK_EQ(g_files[4 + i].refs, 1);
+        close(g_files[4 + i].real_fd);
+        g_files[4 + i].real_fd = -1;
+    }
+}
+
 #include "dev_vpci_host.inc"                                  /* the virtio-PCI transport (dev_vpci.c) tests */
 
 int main(void)
@@ -2708,8 +2868,12 @@ int main(void)
     dev_test_curthread = mock_curthread;
     g_irq_thread_run = 1;
     pthread_create(&g_irq_thread, NULL, irq_thread, NULL);
-
+    if (getenv("DEV_BLK_FANOUT_ONLY") || getenv("DEV_BLK_FANOUT_BENCH")) {
+        t_wide_stripe_fanout();
+        goto finish;
+    }
     t_striped_sets();
+    t_wide_stripe_fanout();
     t_striped_part_writers_and_short_read();
     t_disjoint_writes_run_together();
     t_block_event_idx();
@@ -2777,6 +2941,7 @@ int main(void)
     t_vpci_coexist();
 
 #endif
+finish:
 
     pthread_mutex_lock(&g_irq_m); g_irq_thread_run = 0; pthread_cond_signal(&g_irq_c); pthread_mutex_unlock(&g_irq_m);
     pthread_join(g_irq_thread, NULL);
