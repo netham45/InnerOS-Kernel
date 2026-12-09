@@ -2,17 +2,19 @@
  * lease.c - the CPU-lease watchdog (plan section 5, containment item 6).
  *
  * Counting is the LKL kernel's own always-on cpu_acct (every completed hold: kind, cycles histogram, longest hold, its
- * task key; plus a lock-free peek at the hold in progress: owner, age, call site, current task, host op in flight).  This
- * file only (1) reports those through SNAPSHOT (LKL_SNAP_LEASE), and (2) when BOOT's knob lease_watchdog_ms is non-zero,
- * runs one sampler kthread that peeks every few milliseconds and declares the core DEAD (LKL_HOST_DEAD_WATCHDOG) when a
+ * task key; plus a lock-free peek at the hold in progress: owner, age, call site, current task, host op in flight).
+ * This file reports those through SNAPSHOT (LKL_SNAP_LEASE) and, when BOOT's lease_watchdog_ms is non-zero,
+ * runs a sampler kthread that declares the core DEAD (LKL_HOST_DEAD_WATCHDOG) when a
  * single hold has kept its holder ON A CPU longer than the threshold (a spinning / livelocked holder), or has lasted longer than the
  * wall bound max(20 x threshold, 30 s) whatever the holder did (a holder asleep for ever: a deadlock).  The on-CPU time is sampled: at
  * every sample the holder's host thread state is read (lkl_host_thread_runstate: TDS_RUNNING = on a CPU) and the interval since the
  * previous sample (capped at two sampling periods, so a sampler that was itself starved credits nothing it did not observe) is charged
  * to the hold's on-CPU time only when the holder is running.  A holder that is runnable but not running (host CPU contention) or asleep
  * in the host (vm_wait under memory pressure, a page-in) accrues wall time only: that is a loaded host, not a wedged core.
- * DEAD is the only action: the watchdog kills nothing, and with the knob off (default) no thread exists and nothing here runs outside a
- * SNAPSHOT call.  No printing.
+ * The watchdog kills nothing. PF-enabled PS5 SMP builds also use this sampler with the watchdog knob off:
+ * holds over 250 ms emit bounded holder diagnostics, including sampled native CPU/runnable/blocked time,
+ * carrier passes, and a guest stack from the holder's next poll point (or an explicit unavailable marker).
+ * Other builds with the knob off create no thread and do no sampling outside SNAPSHOT.
  */
 #include "lkl_keep.h"
 #include "lkl_host.h"
@@ -53,7 +55,7 @@ extern void lkl_cpu_acct_bind_snapshot(struct lkl_snap_lease_bind_acct *out);
 
 static struct {
     lkl_u32 stop;                   /* word the sampler sleeps on */
-    lkl_u32 threshold_ms;           /* 0 = no sampler */
+    lkl_u32 threshold_ms;           /* 0 = watchdog off; PF PS5 may still sample */
     lkl_u32 flags;                  /* LKL_LEASE_F_ARMED | TRIPPED (atomic) */
     lkl_u64 tid;
     lkl_u64 samples, trips, max_live_held_ms;
@@ -93,7 +95,6 @@ struct lease_diag_hold {
     _Bool stack_requested, stack_reported;
 };
 static struct lease_diag_hold lease_diag[LKL_SNAP_LEASE_MAX_CPUS];
-static lkl_u64 lease_diag_rate[LKL_SNAP_LEASE_MAX_CPUS];
 static struct k_lease_stack_ring lease_diag_stack;
 
 static void lease_diag_pcs(unsigned int cpu, lkl_u64 owner, int pid,
@@ -117,6 +118,20 @@ static void lease_diag_pcs(unsigned int cpu, lkl_u64 owner, int pid,
                    (unsigned long long)(i + 4 < n && pc[i + 4] ? pc[i + 4] - base : 0));
 }
 
+static _Bool lease_diag_stack_take(unsigned int cpu, struct lease_diag_hold *d)
+{
+    const struct k_lease_stack_entry *s;
+
+    if (!d->stack_requested ||
+        lkl_cpu_samples_snapshot_cpu(cpu, d->stack_seen, &lease_diag_stack) != 0 ||
+        lease_diag_stack.wr <= d->stack_seen)
+        return 0;
+    s = &lease_diag_stack.ring[(lease_diag_stack.wr - 1) % LEASE_STACK_RING];
+    lease_diag_pcs(cpu, d->owner, d->pid, s->pc, s->n);
+    d->stack_reported = 1;
+    return 1;
+}
+
 static void lease_diag_sample(unsigned int cpu, const struct k_peek *p)
 {
     struct lease_diag_hold *d = &lease_diag[cpu];
@@ -125,8 +140,10 @@ static void lease_diag_sample(unsigned int cpu, const struct k_peek *p)
     int state;
 
     if (!p->owner || p->owner != d->owner || p->held_ms < d->last_held_ms) {
-        if (d->stack_requested && !d->stack_reported) {
-            lkl_cpu_sample_missed_cpu(cpu);
+        if (d->last_report_ns && !d->stack_reported &&
+            !lease_diag_stack_take(cpu, d)) {
+            if (d->stack_requested && !LKL_TARGET_PROF_STACKS)
+                lkl_cpu_sample_missed_cpu(cpu);
             lease_diag_pcs(cpu, d->owner, d->pid, 0, 0);
         }
         lkl_zero(d, sizeof(*d));
@@ -139,44 +156,52 @@ static void lease_diag_sample(unsigned int cpu, const struct k_peek *p)
     delta = d->last_ns && now > d->last_ns ? now - d->last_ns : 0;
     if (delta > LEASE_DIAG_SAMPLE_NS)
         delta = LEASE_DIAG_SAMPLE_NS;
-    if (state == RUNSTATE_ON_CPU)
+    if (state == (int)LKL_TARGET_TDS_RUNNING)
         d->cpu_ns += delta;
-    else if (state == 2 || state == 3) /* CAN_RUN / RUNQ: native-descheduled */
+    else if (state == (int)ps5_fw(PS5_FW_PS5_CONST_RUNSTATE_CAN_RUN) ||
+             state == (int)ps5_fw(PS5_FW_PS5_CONST_RUNSTATE_RUNQ))
         d->runnable_ns += delta;
-    else if (state == 1)              /* inhibited in the native kernel */
+    else if (state == (int)ps5_fw(PS5_FW_PS5_CONST_RUNSTATE_INHIB))
         d->blocked_ns += delta;
     d->last_ns = now;
     d->last_held_ms = p->held_ms;
 
-    if (d->stack_requested && !d->stack_reported &&
-        lkl_cpu_samples_snapshot_cpu(cpu, d->stack_seen, &lease_diag_stack) == 0 &&
-        lease_diag_stack.wr > d->stack_seen) {
-        const struct k_lease_stack_entry *s =
-            &lease_diag_stack.ring[(lease_diag_stack.wr - 1) % LEASE_STACK_RING];
-
-        lease_diag_pcs(cpu, p->owner, d->pid, s->pc, s->n);
-        d->stack_reported = 1;
+    if (!d->stack_reported)
+        (void)lease_diag_stack_take(cpu, d);
+    if (d->last_report_ns && !d->stack_reported) {
+        if (!d->stack_requested && state == (int)LKL_TARGET_TDS_RUNNING &&
+            lkl_cpu_samples_snapshot_cpu(cpu, ~0ull, &lease_diag_stack) == 0) {
+            d->stack_seen = lease_diag_stack.wr;
+            d->stack_requested = lkl_cpu_sample_request_cpu(cpu, (unsigned long)p->owner);
+        }
+        if (now - d->last_report_ns >= 100000000ull) {
+            if (d->stack_requested && !LKL_TARGET_PROF_STACKS)
+                lkl_cpu_sample_missed_cpu(cpu);
+            lease_diag_pcs(cpu, p->owner, d->pid, 0, 0);
+            d->stack_reported = 1;
+        }
     }
     if (p->held_ms < LEASE_DIAG_MS ||
-        (lease_diag_rate[cpu] && now - lease_diag_rate[cpu] < LEASE_DIAG_RATE_NS) ||
         (d->last_report_ns && now - d->last_report_ns < LEASE_DIAG_RATE_NS))
         return;
-    lease_diag_rate[cpu] = d->last_report_ns = now;
+    d->last_report_ns = now;
     unknown = p->held_ms * 1000000ull;
     delta = d->cpu_ns + d->runnable_ns + d->blocked_ns;
     unknown = unknown > delta ? unknown - delta : 0;
-    lkl_printf("ps5: lease-long cpu=%u owner=%llx pid=%d comm=%.16s held_ms=%llu on_ms=%llu desched_ms=%llu blocked_ms=%llu unknown_ms=%llu pass=%llu st=%d\n",
+    lkl_printf("ps5: lease-long cpu=%u owner=%llx pid=%d comm=%.16s held_ms=%llu pass=%llu st=%d\n",
                cpu, (unsigned long long)p->owner, p->cur_pid, p->cur_comm,
                (unsigned long long)p->held_ms,
+               (unsigned long long)(passes - d->pass_start), state);
+    lkl_printf("ps5: lease-long-time cpu=%u owner=%llx on_ms=%llu desched_ms=%llu blocked_ms=%llu unknown_ms=%llu\n",
+               cpu, (unsigned long long)p->owner,
                (unsigned long long)(d->cpu_ns / 1000000ull),
                (unsigned long long)(d->runnable_ns / 1000000ull),
                (unsigned long long)(d->blocked_ns / 1000000ull),
-               (unsigned long long)(unknown / 1000000ull),
-               (unsigned long long)(passes - d->pass_start), state);
+               (unsigned long long)(unknown / 1000000ull));
     d->pid = p->cur_pid;
     if (d->stack_requested || d->stack_reported)
         return;
-    if (state == RUNSTATE_ON_CPU) {
+    if (state == (int)LKL_TARGET_TDS_RUNNING) {
         if (lkl_cpu_samples_snapshot_cpu(cpu, ~0ull, &lease_diag_stack) == 0) {
             d->stack_seen = lease_diag_stack.wr;
             d->stack_requested = lkl_cpu_sample_request_cpu(cpu, (unsigned long)p->owner);
@@ -188,12 +213,10 @@ static void lease_diag_sample(unsigned int cpu, const struct k_peek *p)
             (lkl_u64)(unsigned long)__core_text_start,
             (lkl_u64)(unsigned long)__core_code_end, pc, LEASE_STACK_DEPTH);
 
-        lease_diag_pcs(cpu, p->owner, p->cur_pid, pc, n);
-        d->stack_reported = 1;
-    }
-    if (!d->stack_requested && !d->stack_reported) {
-        lease_diag_pcs(cpu, p->owner, p->cur_pid, 0, 0);
-        d->stack_reported = 1;
+        if (n) {
+            lease_diag_pcs(cpu, p->owner, p->cur_pid, pc, n);
+            d->stack_reported = 1;
+        }
     }
 }
 #endif
@@ -334,13 +357,16 @@ int lkl_core_lease_start(lkl_u32 threshold_ms)
 #endif
 #if LEASE_DIAG_ENABLED
     lkl_zero(lease_diag, sizeof(lease_diag));
-    lkl_zero(lease_diag_rate, sizeof(lease_diag_rate));
     lkl_cpu_sample_configure((unsigned long)__core_text_start,
                              (unsigned long)__core_code_end);
 #endif
     __atomic_store_n(&wd.flags, threshold_ms ? LKL_LEASE_F_ARMED : 0, __ATOMIC_RELEASE);
     wd.tid = OPS->thread_create(sampler, (void *)0);
     if (wd.tid == 0) {
+#if LEASE_DIAG_ENABLED
+        if (!LKL_TARGET_PROF_STACKS)
+            lkl_cpu_sample_configure(0, 0);
+#endif
         __atomic_store_n(&wd.flags, 0, __ATOMIC_RELEASE);
         wd.threshold_ms = 0;
         return LKL_ENOMEM;
