@@ -1489,6 +1489,14 @@ def collect_host(index):
              for r in index.kind['HCPU_NAME_TAIL']}
     for r in index.kind['HCPU_NAME']:
         names[r.tid] = dict(pid=r.a, name=thread_name(r.b, r.c, tails.get((r.tid, r.t, r.a), b'')))
+    process_names = {r.tid: thread_name(r.a, r.b)
+                     for r in index.kind['HCPU_PROCESS_NAME'] if r.tid}
+    processes = defaultdict(list)
+    for r in index.kind['HCPU_PROCESS']:
+        if r.tid:
+            processes[r.tid].append((r.t, r.a, r.b, r.c))
+    for track in processes.values():
+        track.sort()
     for kind in ('HCPU_PACK', 'HCPU_RUN', 'HCPU_WIDE'):
         for r in index.kind[kind]:
             if kind == 'HCPU_WIDE':
@@ -1517,11 +1525,11 @@ def collect_host(index):
                 lastcpu, oncpu = (data >> 3) & 31, (data >> 8) & 31
                 samples[tid].append((before, t, data & 7, lastcpu, oncpu,
                                      (data >> 13) & 255, runtime_us * NS_US))
-    return samples, names
+    return samples, names, processes, process_names
 
 
 def host_frame(frame, index, host, tokens):
-    samples, names = host
+    samples, names, processes, process_names = host
     rows = {}
     cpus = defaultdict(lambda: defaultdict(int))
     for btid, track in samples.items():
@@ -1561,9 +1569,21 @@ def host_frame(frame, index, host, tokens):
                               state_samples=dict(states), priority_samples=dict(priority))
     cpu_rows = {cpu: {tid: milliseconds(ns) for tid, ns in sorted(work.items())}
                 for cpu, work in sorted(cpus.items())}
-    return dict(threads=rows, runtime_by_last_or_observed_cpu_ms=cpu_rows,
-                note='Runtime deltas prorated at frame boundaries; CPU and blocked/runnable states '
-                     'sampled, not resident for the entire delta. Shared-CPU occupancy is not proof of a preemptor.')
+    process_rows = {}
+    for pid, track in processes.items():
+        runtime_ns = 0
+        for (before, start_us, _, _), (end, end_us, _, _) in zip(track, track[1:]):
+            lo, hi = clipped(before, end, frame)
+            if lo < hi and end > before and end_us >= start_us:
+                runtime_ns += (end_us - start_us) * NS_US * (hi - lo) // (end - before)
+        if runtime_ns:
+            process_rows[pid] = dict(name=process_names.get(pid), runtime_ms=milliseconds(runtime_ns),
+                                     basis='process ki_runtime; not additive with per-thread on_cpu_ms')
+    return dict(threads=rows, processes=process_rows,
+                runtime_by_last_or_observed_cpu_ms=cpu_rows,
+                note='Runtime deltas prorated at frame boundaries; process ki_runtime is separate '
+                     'from sampled thread CPU. CPU and blocked/runnable states sampled, not '
+                     'resident for the entire delta. Shared-CPU occupancy is not proof of a preemptor.')
 
 
 NATIVE_WAIT_KINDS = ('HOST_MUTEX_WAIT', 'HOST_WORD_WAIT', 'HOST_SLEEP', 'HOST_BSD_MUTEX')
@@ -2589,6 +2609,22 @@ def host_telemetry(records):
         report.update(cpu_celsius=signed64(r.a) if r.a != U64 else None,
                       soc_celsius=signed64(r.b) if r.b != U64 else None,
                       cpu_thermal_error=r.c & U32, soc_thermal_error=r.c >> 32)
+    if process_records := [r for r in records if r.kind == 'HCPU_PROCESS']:
+        process_names = {r.tid: thread_name(r.a, r.b)
+                         for r in records if r.kind == 'HCPU_PROCESS_NAME' and r.tid}
+        processes = defaultdict(list)
+        for r in process_records:
+            if r.tid:
+                processes[r.tid].append(r)
+        report['processes'] = {}
+        for pid, track in sorted(processes.items()):
+            track.sort(key=lambda r: r.t)
+            first, last = track[0], track[-1]
+            report['processes'][pid] = dict(
+                name=process_names.get(pid), parent_pid=last.c,
+                num_threads=last.b, runtime_us=last.a,
+                runtime_delta_us=last.a - first.a if len(track) > 1 and last.a >= first.a else None,
+                samples=len(track))
     return report
 
 
