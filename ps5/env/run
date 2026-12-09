@@ -67,7 +67,7 @@ fi
     exit 1
 }
 args=(
-    run --rm --network=host --userns=keep-id --user "$(id -u):$(id -g)"
+    run --rm --network=host --user "$(id -u):$(id -g)"
     --volume "$root:$root:rw" --workdir "$workdir"
     --volume "$sdk:$sdk:ro"
     --env "HOME=$root/build/ps5/home"
@@ -82,5 +82,8 @@ args=(
     --env "PS5_DIAG_NO_WORLD_SOURCE=${PS5_DIAG_NO_WORLD_SOURCE:-0}"
     --env "PS5_DIAG_LIBC_OPERANDS=${PS5_DIAG_LIBC_OPERANDS:-0}"
 )
+# Root is already mapped to uid/gid 0. keep-id needlessly adds a user
+# namespace that prevents sysfs mounts with host networking under WSL.
+if (( EUID != 0 )); then args+=(--userns=keep-id); fi
 if [[ -t 0 && -t 1 ]]; then args+=(-it); fi
 exec podman "${args[@]}" "$image" "$@"

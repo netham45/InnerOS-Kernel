@@ -94,7 +94,14 @@ jobs:
       - name: Build and stage the host wide-stripe probe
         if: github.ref_name == 'v0.1.72-pf14'
         run: |
-          ps5/env/run make -C ps5/probes host-wide-stripe-probe
+          sdk_name=$(jq -r .name ps5/sdk.lock.json)
+          sdk_tag=$(jq -r .tag ps5/sdk.lock.json)
+          sdk_url=$(jq -r .url ps5/sdk.lock.json)
+          sdk_sha=$(jq -r .sha256 ps5/sdk.lock.json)
+          sdk_archive="$RUNNER_TEMP/$sdk_name-$sdk_tag.zip"
+          python3 tools/source_cache.py "$sdk_archive" "$sdk_name-$sdk_tag.zip" "$sdk_sha" "$sdk_url"
+          unzip -q "$sdk_archive" -d "$RUNNER_TEMP/pf14-sdk"
+          LKLFB_PS5_SDK="$RUNNER_TEMP/pf14-sdk/$sdk_name" ps5/env/run make -C ps5/probes host-wide-stripe-probe
           cp build/ps5/probes/lklfb-host-wide-stripe-probe.elf "$RUNNER_TEMP/core-release/"
           (cd "$RUNNER_TEMP/core-release" && sha256sum lklfb-host-wide-stripe-probe.elf > lklfb-host-wide-stripe-probe.elf.sha256)
       - name: Verify audited GPU and Wine source retains compiled futex probe and safe shutdown
