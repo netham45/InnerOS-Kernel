@@ -2977,6 +2977,9 @@ def print_text(report):
                 text = ', '.join(f"{labels[tid].get('name', '?')}[{tid}]={ms:.3f}"
                                  for tid, ms in occupied)
                 print(f'  Host CPU {cpu} runtime estimate (ms): {text}')
+        for tid, row in frame['host_cpu']['reported_threads'].items():
+            print(f"  Native thread {tid} {row['role']}: CPU={row['cpu_ms']:.3f} ms "
+                  f"over {row['observed_ms']:.3f} ms ({row['samples']} samples)")
         for job in frame['commands']:
             text = ', '.join(f"{d['label']}={d['ms']:.3f}" for d in job['spans'])
             opcode = f"{job['opcode']:#x}" if job['opcode'] is not None else '?'
@@ -3022,6 +3025,11 @@ def print_text(report):
     print(f"  {agg['note']}")
 
 
+def complete_layers(quality):
+    """Scored scanouts require all three independently delivered PF streams."""
+    return all(layer in quality and not quality[layer]['mismatch'] for layer in LAYERS)
+
+
 def main():
     kernel = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
@@ -3063,7 +3071,7 @@ def main():
         if args.radv_calibration_start:
             reanchor_radv_calibration(ordered, warnings)
         qualities = [win.quality() for win in ordered]
-        incomplete = [any(layer['mismatch'] for layer in quality.values()) for quality in qualities]
+        incomplete = [not complete_layers(quality) for quality in qualities]
         geometry = [geometry_mismatch(quality) for quality in qualities]
         indexes = [None if missing or mismatched or win.unanchored else WindowIndex(win)
                    for win, missing, mismatched in zip(ordered, incomplete, geometry)]

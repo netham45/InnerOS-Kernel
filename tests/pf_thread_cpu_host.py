@@ -50,6 +50,24 @@ class ThreadCPUFrameTests(unittest.TestCase):
                                         start_truncated=4, end_truncated=5,
                                         missing_start_baseline=1))
 
+    def test_scored_window_requires_all_thread_cpu_sources(self):
+        complete = {layer: {'mismatch': False} for layer in pf.LAYERS}
+        self.assertTrue(pf.complete_layers(complete))
+        self.assertFalse(pf.complete_layers({k: v for k, v in complete.items() if k != 'gpud'}))
+        self.assertFalse(pf.complete_layers({**complete, 'core': {'mismatch': True}}))
+
+    def test_scored_window_keeps_cpu_when_ordinary_events_are_dropped(self):
+        quality = {layer: {'mismatch': False, 'dropped': 200_000} for layer in pf.LAYERS}
+        self.assertTrue(pf.complete_layers(quality))
+        records = [pf.Record(layer, 'THR_CPU', 9, 1_000_000, 2_000_000,
+                             42, role, 700_000, 10_000_000)
+                   for layer, role in (('core', 257), ('comp', 1), ('gpud', 8))]
+        frame = pf.Frame(9, 1, 1_000_000, 2_000_000, None)
+        measured = pf.host_frame(frame, pf.WindowIndex(pf.Window(9, records=records)),
+                                 ({}, {}, {}, {}), {})['reported_threads']
+        self.assertEqual({key: row['cpu_ms'] for key, row in measured.items()},
+                         {'comp:42': 0.7, 'core:42': 0.7, 'gpud:42': 0.7})
+
 
 
 class NetworkPFTests(unittest.TestCase):
