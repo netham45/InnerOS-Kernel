@@ -73,7 +73,7 @@ diff --git a/loader_reinit1060.inc b/loader_reinit1060.inc
 +#endif
    return verify_phase3_permissions(&g, rp->journal_address, rp->journal_pages, rp->pmap, final ? 1 : 0) ? -1 : 0;
  }
-@@ -311,38 +376,38 @@
+@@ -311,38 +376,57 @@
 -/*
 - * Layout gate of the local sync (checked BEFORE FINI, nothing touched): a page whose published leaf is NX today (data) and X in the new blob's segment map would carry stale NX
 - * translations on CPUs other than the pinned one, which the local flush cannot reach.  core/build/blob-ps5.lds fixes the code region so this never happens between builds of the
@@ -85,50 +85,80 @@ diff --git a/loader_reinit1060.inc b/loader_reinit1060.inc
 + * new final words after copying makes the next reload compare against this one.
 + * FINALIZED resumes may have published only some leaves before interruption;
 + * flush the entire image then, regardless of the journal's final words. */
-+static int rp_collect_role_changes(reinit_prod_t *rp, int finalized)
++static int rp_collect_role_changes(reinit_prod_t *rp, const phase2_router_global_t *g, int finalized)
  {
  #ifdef PHASE3_SEGMENT_PERMISSIONS
 -  unsigned n = 0;
 -  *first = 0;
-+  if (rp->journal_pages > sizeof(rp->role_changes) * 8)
+-  for (uint64_t i = 0; i < rp->journal_pages; ++i) {
+-    phase3_code_page_entry_t entry;
+-    uint64_t changed, want;
++  enum { RP_JOURNAL_CHUNK_ENTRIES = 128 };
++  phase3_code_page_entry_t entries[RP_JOURNAL_CHUNK_ENTRIES];
++  const uint64_t header_bytes = PHASE3_JOURNAL_OFFSET + offsetof(phase3_code_journal_t, entries);
++  if (rp->journal_pages != g->code_size / 0x1000 ||
++      rp->journal_pages > sizeof(rp->role_changes) * 8 ||
++      g->state_size < header_bytes ||
++      rp->journal_pages > (g->state_size - header_bytes) / sizeof(entries[0]) ||
++      g->state_address > UINT64_MAX - g->state_size ||
++      rp->journal_address != g->state_address + PHASE3_JOURNAL_OFFSET)
 +    return -1;
 +  rp->role_count = 0;
 +  memset(rp->role_changes, 0, sizeof(rp->role_changes));
-   for (uint64_t i = 0; i < rp->journal_pages; ++i) {
-     phase3_code_page_entry_t entry;
-     uint64_t changed, want;
-     if (kernel_copyout(rp->journal_address + offsetof(phase3_code_journal_t, entries) + i * sizeof(entry), &entry, sizeof(entry)))
--      return ~0u;
++  for (uint64_t first = 0; first < rp->journal_pages;) {
++    const uint64_t remaining = rp->journal_pages - first;
++    const size_t count = remaining < RP_JOURNAL_CHUNK_ENTRIES ? (size_t)remaining : RP_JOURNAL_CHUNK_ENTRIES;
++    const uint64_t address = rp->journal_address + offsetof(phase3_code_journal_t, entries) + first * sizeof(entries[0]);
++    int rc;
++    if (p3phase(rp->client, "layout-journal-begin", first, address))
 +      return -1;
-     changed = (entry.original | FW1060_PAGE_WRITABLE) & ~(FW1060_PAGE_NX | FW1060_PAGE_XOTEXT);
-     want = loader_segment_final_leaf(rp->blob, i, changed);
++    rc = kernel_copyout(address, entries, count * sizeof(entries[0]));
++    if (p3phase(rp->client, "layout-journal-end", first, (uint64_t)(int64_t)rc) || rc)
++      return -1;
++    for (size_t offset = 0; offset < count; ++offset) {
++      const uint64_t i = first + offset;
++      const phase3_code_page_entry_t *entry = &entries[offset];
++      uint64_t changed, want;
+-    if (kernel_copyout(rp->journal_address + offsetof(phase3_code_journal_t, entries) + i * sizeof(entry), &entry, sizeof(entry)))
+-      return ~0u;
+-    changed = (entry.original | FW1060_PAGE_WRITABLE) & ~(FW1060_PAGE_NX | FW1060_PAGE_XOTEXT);
+-    want = loader_segment_final_leaf(rp->blob, i, changed);
++      changed = (entry->original | FW1060_PAGE_WRITABLE) & ~(FW1060_PAGE_NX | FW1060_PAGE_XOTEXT);
++      want = loader_segment_final_leaf(rp->blob, i, changed);
 -    if ((entry.final & FW1060_PAGE_NX) && !(want & FW1060_PAGE_NX)) {
  #ifdef PHASE3_LAYOUT_PAD
 -      if (loader_segment_page_is_zero(rp->blob, i)) {     /* padding: kept NX by rp_retarget_journal, never fetched from */
-+    if ((entry.final & FW1060_PAGE_NX) && !(want & FW1060_PAGE_NX) && loader_segment_page_is_zero(rp->blob, i)) {
-+      want = entry.final; /* Exactly the same zero-page rule as reinit_retarget_journal. */
-         ++g_pad_kept;
-         if (!g_pad_first)
-           g_pad_first = i;
+-        ++g_pad_kept;
+-        if (!g_pad_first)
+-          g_pad_first = i;
++      if ((entry->final & FW1060_PAGE_NX) && !(want & FW1060_PAGE_NX) && loader_segment_page_is_zero(rp->blob, i)) {
++        want = entry->final; /* Exactly the same zero-page rule as reinit_retarget_journal. */
++        ++g_pad_kept;
++        if (!g_pad_first)
++          g_pad_first = i;
 -        continue;
 -      }
-+    }
++      }
  #endif
 -      if (!n)
 -        *first = i;
 -      ++n;
-+    if (i && (finalized || ((entry.final ^ want) & (FW1060_PAGE_NX | FW1060_PAGE_WRITABLE)) != 0)) {
-+      rp->role_changes[i >> 3] |= (uint8_t)(1u << (i & 7));
-+      ++rp->role_count;
-     }
-   }
++      if (i && (finalized || ((entry->final ^ want) & (FW1060_PAGE_NX | FW1060_PAGE_WRITABLE)) != 0)) {
++        rp->role_changes[i >> 3] |= (uint8_t)(1u << (i & 7));
++        ++rp->role_count;
++      }
+-    }
+-  }
++    }
++    first += count;
++  }
 -  return n;
 +  return 0;
  #else
 -  (void)rp;
 -  *first = 0;
 -  return 0;     /* stock loader: every code page is RX before and after */
-+  (void)rp; (void)finalized;
++  (void)rp; (void)g; (void)finalized;
 +  return 0;
  #endif
  }
@@ -136,7 +166,7 @@ diff --git a/loader_reinit1060.inc b/loader_reinit1060.inc
    {
 -    uint64_t first = 0;
 -    unsigned bad = rp_nx_to_x_pages(&rp, &first);
-+    int bad = rp_collect_role_changes(&rp, m.state == PHASE3_MODULE_FINALIZED);
++    int bad = rp_collect_role_changes(&rp, &g, m.state == PHASE3_MODULE_FINALIZED);
  #ifdef PHASE3_LAYOUT_PAD
      (void)p3phase(client, "layout-pad-nx", g_pad_kept, g_pad_first);   /* a = zero padding pages kept NX (not granted X), b = journal index of the first */
  #endif
