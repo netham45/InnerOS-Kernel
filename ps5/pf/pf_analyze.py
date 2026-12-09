@@ -2849,8 +2849,70 @@ def short_hist(hist):
     return ', '.join(f'{label}:{n}' for label, n in list(hist.items())[:8]) or 'unavailable'
 
 
+def net_report(windows):
+    """Socket/IRQ accounting from completed core windows only; never infer missing records."""
+    records = [r for w in windows if 'core' in w.layer_headers
+               for r in w.records if r.layer == 'core']
+    calls = [r for r in records if r.kind == 'NET_CALL']
+    tokens = [r for r in records if r.kind == 'TOKEN_SPAN']
+    polls = [r for r in records if r.kind == 'NET_POLL']
+    queues = [r for r in records if r.kind == 'NET_QUEUE']
+    execs = [r for r in records if r.kind == 'NET_EXEC']
+    def percentile(rows, percent):
+        values = sorted(r.end - r.t for r in rows)
+        return values[min(len(values) - 1, ceil(len(values) * percent / 100) - 1)] if values else None
+    by_op = defaultdict(list)
+    for r in calls:
+        by_op[r.b & 255].append(r)
+    held = sum(max(0, min(t.end, c.end) - max(t.t, c.t))
+               for c in calls for t in tokens if t.tid == c.tid and t.t < c.end and c.t < t.end)
+    total = sum(c.end - c.t for c in calls)
+    defer = defaultdict(list)
+    defer_inside = defaultdict(list)
+    defer_outside = defaultdict(list)
+    for r in records:
+        if r.kind == 'IRQ_DEFER':
+            defer[r.a].append(r)
+            (defer_inside if any(c.t < r.end and r.t < c.end for c in calls)
+             else defer_outside)[r.a].append(r)
+    seconds = defaultdict(lambda: dict(socket_bytes=0, blk_requests=0, blk_latency_ns=0))
+    blk_start = {r.a: r.t for r in records if r.kind == 'MEM_BLK_QUEUE'}
+    for r in records:
+        second = seconds[r.t // NS_S]
+        if r.kind == 'NET_CALL' and (r.b & 255) in (10, 11) and not (r.c & (1 << 31)):
+            second['socket_bytes'] += r.c & U32
+        elif r.kind == 'MEM_BLK_COMPLETE' and r.a in blk_start:
+            second['blk_requests'] += 1
+            second['blk_latency_ns'] += max(0, r.t - blk_start[r.a])
+    return dict(calls={op: dict(count=len(rows), p50_ns=percentile(rows, 50),
+                                p99_ns=percentile(rows, 99)) for op, rows in sorted(by_op.items())},
+                token_held_share=held / total if total else None,
+                queue_p99_ns=percentile(queues, 99),
+                exec_p99_ns=percentile(execs, 99),
+                poll_cache_hit_ratio=sum(bool(r.c & (1 << 32)) for r in polls) / len(polls) if polls else None,
+                irq_defer_p99_ns={cpu: percentile(rows, 99) for cpu, rows in defer.items()},
+                irq_defer_inside_p99_ns={cpu: percentile(rows, 99)
+                                        for cpu, rows in defer_inside.items()},
+                irq_defer_outside_p99_ns={cpu: percentile(rows, 99)
+                                         for cpu, rows in defer_outside.items()},
+                seconds=dict(sorted(seconds.items())))
+
+
 def print_text(report):
     alignment = report['alignment']
+    if report['net']['calls']:
+        net = report['net']
+        print(f"NET: token held share={net['token_held_share']}; "
+              f"queue p99={net['queue_p99_ns']} ns; exec p99={net['exec_p99_ns']} ns; "
+              f"poll cache hit={net['poll_cache_hit_ratio']}")
+        for op, row in net['calls'].items():
+            print(f"  op {op}: n={row['count']} p50={row['p50_ns']} ns p99={row['p99_ns']} ns")
+        print(f"  IRQ defer p99 per CPU: {net['irq_defer_p99_ns']}; "
+              f"during net: {net['irq_defer_inside_p99_ns']}; "
+              f"outside: {net['irq_defer_outside_p99_ns']}")
+        for second, row in net['seconds'].items():
+            print(f"  second {second}: socket bytes={row['socket_bytes']} "
+                  f"blk completions={row['blk_requests']} blk latency ns={row['blk_latency_ns']}")
     print(f"Alignment: {alignment['matched']} game frames; clock={alignment['clock']}; "
           f"candidates={','.join(alignment['candidates'])}")
     for warning, count in sorted(report['warnings'].items()):
@@ -3050,7 +3112,8 @@ def main():
                 frames.append(per_frame(index, gpu, host, waits, tokens, frame,
                                         aligned.get((frame.window, frame.id)), symbols))
         report = dict(alignment=alignment, warnings=warnings, kinds=names, windows=window_info,
-                      frames=frames, summary=summary(frames, args.target_ms))
+                      frames=frames, summary=summary(frames, args.target_ms),
+                      net=net_report(ordered))
     except (OSError, ValueError, csv.Error) as exc:
         parser.exit(2, f'{parser.prog}: {exc}\n')
     if args.json:

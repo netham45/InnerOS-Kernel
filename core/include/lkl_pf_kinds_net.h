@@ -1,0 +1,11 @@
+/* Host-socket and device-interrupt spans. Timestamps are monotonic ns. */
+PF_KIND(NET_CALL, 0x700, "a=socket handle; b=op low8 | requested bytes high56; c=signed result low32 | parked bit62 | entry CPU bits40-47 | return CPU bits48-55")
+PF_KIND(NET_PARK, 0x701, "a=socket handle; b=put-to-get-request ns low32 | get-request-to-acquire ns high32; c=token CPU before low8 | after bits8-15")
+PF_KIND(NET_QUEUE, 0x702, "a=socket handle; b=operation; c=shard low16 | enqueue depth bits16-47; span enqueue to worker pickup")
+PF_KIND(NET_EXEC, 0x703, "a=socket handle; b=operation low8 | native call count high32; c=signed result low32 | transferred bytes high32; span worker execution")
+PF_KIND(NET_POLL, 0x704, "a=socket handle; b=requested events; c=signed result low32 | cache-hit bit32")
+PF_KIND(NET_UPCALL, 0x705, "a=socket slot; b=receive 0 / send 1; c=raised-edge bit0 | generation bits1-32")
+PF_KIND(NET_IRQ, 0x706, "a=ready-map words; b=sockets woken; c=CPU")
+PF_KIND(NET_COPY, 0x707, "a=socket handle; b=bytes copied or pinned; c=pages low32 | path bits32-33 (0 bounce, 1 pin, 2 kernel iovec)")
+PF_KIND(IRQ_DEFER, 0x708, "a=CPU; b=pending age ns; c=owner kind low32 | IRQ source high32")
+PF_KIND(IRQ_PUMP, 0x709, "a=source; b=raise-to-dispatch ns; c=pump index")

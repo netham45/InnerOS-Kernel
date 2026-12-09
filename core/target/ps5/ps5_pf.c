@@ -24,7 +24,7 @@
 /* Leave room for the largest decimal window number, count and envelope. */
 #define PF_PACK_RAW ((PF_LINE_BARE - 40u) / 4u * 3u)
 #define PF_PATH_PART ((PF_LINE_BARE - 96u) / 3u)
-#define PF_KIND_LIMIT 0x700u
+#define PF_KIND_LIMIT 0x70au
 #define PF_DROP_FIRST (PF_LINE_BARE - 512u) /* room for sampling/overrun metadata */
 #define PF_DROP_NEXT (PF_LINE_BARE - 56u)
 #define NS_PER_MS 1000000ULL
@@ -63,6 +63,7 @@ enum {
 #if __has_include("lkl_pf_kinds_mem.h")
 #include "lkl_pf_kinds_mem.h"
 #endif
+#include "lkl_pf_kinds_net.h"
 #undef PF_KIND
 };
 

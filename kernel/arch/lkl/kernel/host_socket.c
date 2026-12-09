@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/file.h>
+#include <asm/cpu.h>
 #include <asm/cpu_acct.h>
+#include <asm/lkl_pf.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
@@ -105,17 +107,76 @@ static void host_trace_call(int operation, struct lkl_host_socket_request *reque
 }
 #endif
 
+static void host_call_record(int operation, struct lkl_host_socket_request *request,
+			    int result, u64 begin, int cpu_in, bool parked)
+{
+#if defined(LKL_PF) && LKL_PF
+	u64 end;
+
+	if (!begin)
+		return;
+	end = lkl_pf_now_ns();
+	lkl_pf_rec(0x700, lkl_pf_gtid(), begin, end, request->handle,
+		   ((u64)request->length << 8) | (operation & 255),
+		   (u32)result | ((u64)parked << 62) |
+		   ((u64)(cpu_in & 255) << 40) |
+		   ((u64)(lkl_cpu_self() & 255) << 48));
+#else
+	(void)operation; (void)request; (void)result;
+	(void)begin; (void)cpu_in; (void)parked;
+#endif
+}
+
 static int host_call(int operation, struct lkl_host_socket_request *request)
 {
 	int result;
+	u64 start = lkl_pf_active() && lkl_pf_target() ? lkl_pf_now_ns() : 0;
+	int cpu_in = start ? lkl_cpu_self() : 0;
 
 	if (!lkl_ops->host_socket)
 		return -EAFNOSUPPORT;
-	result = LKL_CPU_HOSTOP(100, lkl_ops->host_socket(lkl_ops->host_socket_opaque, operation, request));	/* ph 100: the socket bridge (the slow-slice host op) */
+	result = LKL_CPU_HOSTOP(100, lkl_ops->host_socket(lkl_ops->host_socket_opaque, operation, request));
+	host_call_record(operation, request, result, start, cpu_in, false);
 #ifdef HOST_SOCKET_TRACE
 	host_trace_call(operation, request, result);
 #endif
 	return result;
+}
+
+/* Sleepable proto_ops callers opt in; cork and orphan workers do not park. */
+static int host_call_park(int operation, struct lkl_host_socket_request *request)
+{
+#ifdef CONFIG_LKL_SMP
+	struct lkl_hostop_park state;
+	u64 start = lkl_pf_active() && lkl_pf_target() ? lkl_pf_now_ns() : 0;
+	u64 put = 0, request_time = 0, acquired = 0;
+	int cpu_in = start ? lkl_cpu_self() : 0;
+	int result;
+
+	if (!lkl_ops->host_socket)
+		return -EAFNOSUPPORT;
+	if (task_is_running(current) && READ_ONCE(current->thread.ext_user_parked))
+		might_sleep();
+	if (!lkl_cpu_hostop_release(&state))
+		return host_call(operation, request);
+	put = start ? lkl_pf_now_ns() : 0;
+	result = lkl_ops->host_socket(lkl_ops->host_socket_opaque, operation, request);
+	request_time = put ? lkl_pf_now_ns() : 0;
+	lkl_cpu_hostop_reacquire(&state);
+	acquired = put ? lkl_pf_now_ns() : 0;
+	if (put)
+		lkl_pf_rec(0x701, lkl_pf_gtid(), put, acquired, request->handle,
+			   (u32)(request_time - put) |
+			   ((u64)(u32)(acquired - request_time) << 32),
+			   (cpu_in & 255) | ((u64)(lkl_cpu_self() & 255) << 8));
+	host_call_record(operation, request, result, start, cpu_in, true);
+#ifdef HOST_SOCKET_TRACE
+	host_trace_call(operation, request, result);
+#endif
+	return result;
+#else
+	return host_call(operation, request);
+#endif
 }
 
 #ifdef HOST_SOCKET_TRACE
@@ -197,14 +258,14 @@ static void host_names_refresh(struct lkl_host_sock *socket)
 	request.handle = socket->handle;
 	request.address = (struct sockaddr *)&local;
 	request.address_length = sizeof(local);
-	if (host_call(LKL_HOST_SOCKET_GETSOCKNAME, &request))
+	if (host_call_park(LKL_HOST_SOCKET_GETSOCKNAME, &request))
 		memset(&local, 0, sizeof(local));
 	host_name_store(&socket->inet.sk, &local, false);
 	memset(&request, 0, sizeof(request));
 	request.handle = socket->handle;
 	request.address = (struct sockaddr *)&peer;
 	request.address_length = sizeof(peer);
-	if (host_call(LKL_HOST_SOCKET_GETPEERNAME, &request))
+	if (host_call_park(LKL_HOST_SOCKET_GETPEERNAME, &request))
 		memset(&peer, 0, sizeof(peer));
 	host_name_store(&socket->inet.sk, &peer, true);
 }
@@ -316,7 +377,7 @@ static void host_probe_fin(struct lkl_host_sock *socket)
 	struct lkl_host_socket_request poll = { .handle = socket->handle, .events = LKL_HOST_SOCKET_READABLE };
 
 	if (socket->inet.sk.sk_type == SOCK_STREAM && READ_ONCE(socket->inet.sk.sk_state) == TCP_ESTABLISHED)
-		host_learn_fin(socket, host_call(LKL_HOST_SOCKET_POLL, &poll));
+		host_learn_fin(socket, host_call_park(LKL_HOST_SOCKET_POLL, &poll));
 	host_state_heal(socket);
 }
 
@@ -380,9 +441,13 @@ static int host_ready(struct socket *sock, int events)
 		.events = events,
 	};
 	int result;
+	u64 start = lkl_pf_active() && lkl_pf_target() ? lkl_pf_now_ns() : 0;
 
 	host_sync_reuse(sock);
-	result = host_call(LKL_HOST_SOCKET_POLL, &request);
+	result = host_call_park(LKL_HOST_SOCKET_POLL, &request);
+	if (start)
+		lkl_pf_rec(0x704, lkl_pf_gtid(), start, lkl_pf_now_ns(),
+			   request.handle, events, (u32)result);
 	host_learn_fin(host_sk(sock), result);
 	host_state_heal(host_sk(sock));		/* self-healing: every observation re-derives the mirror from the two facts */
 	return result;
@@ -440,7 +505,7 @@ static int host_send_loop(struct socket *sock, struct lkl_host_socket_request *r
 	int result;
 
 	for (unsigned int rounds = 0;;) {
-		result = host_call(LKL_HOST_SOCKET_SENDMSG, request);
+		result = host_call_park(LKL_HOST_SOCKET_SENDMSG, request);
 		if (result != -EAGAIN || !timeo)
 			break;
 		result = host_wait(sock, LKL_HOST_SOCKET_WRITABLE, &timeo);
@@ -449,7 +514,7 @@ static int host_send_loop(struct socket *sock, struct lkl_host_socket_request *r
 		if (result & (LKL_HOST_SOCKET_HANGUP | LKL_HOST_SOCKET_ERROR)) {
 			int ready = result;
 
-			result = host_call(LKL_HOST_SOCKET_SENDMSG, request);
+			result = host_call_park(LKL_HOST_SOCKET_SENDMSG, request);
 			if (result == -EAGAIN)
 				result = ready & LKL_HOST_SOCKET_HANGUP ? -EPIPE : -ECONNRESET;
 			break;
@@ -574,6 +639,9 @@ static irqreturn_t host_socket_interrupt(int irq, void *opaque)
 {
 	u64 words = xchg(&host_ready_map.words, 0);
 	unsigned long flags;
+	u64 started = lkl_pf_active() && lkl_pf_target() ? lkl_pf_now_ns() : 0;
+	u64 initial_words = words;
+	unsigned int woken = 0;
 
 	if (!words)
 		return IRQ_HANDLED;
@@ -595,6 +663,7 @@ static irqreturn_t host_socket_interrupt(int irq, void *opaque)
 			slots &= slots - 1;
 			if (!socket)
 				continue;
+			woken++;
 			wq = rcu_dereference_protected(socket->inet.sk.sk_wq,
 				lockdep_is_held(&host_sockets_lock));
 			if (skwq_has_sleeper(wq))
@@ -604,6 +673,9 @@ static irqreturn_t host_socket_interrupt(int irq, void *opaque)
 		}
 	}
 	spin_unlock_irqrestore(&host_sockets_lock, flags);
+	if (started)
+		lkl_pf_rec(0x706, lkl_pf_gtid(), started, lkl_pf_now_ns(),
+			   hweight64(initial_words), woken, lkl_cpu_self());
 	return IRQ_HANDLED;
 }
 
@@ -774,14 +846,14 @@ static int host_release_impl(struct socket *sock)
 			.option_length = sizeof(linger),
 		};
 
-		(void)host_call(LKL_HOST_SOCKET_SETSOCKOPT, &abort);
+		(void)host_call_park(LKL_HOST_SOCKET_SETSOCKOPT, &abort);
 	}
 	host_unpublish(socket);
 	if (orphaned) {
 		schedule_delayed_work(&orphaned->work, 0);
 		result = 0;
 	} else {
-		result = host_call(LKL_HOST_SOCKET_CLOSE, &request);
+		result = host_call_park(LKL_HOST_SOCKET_CLOSE, &request);
 	}
 drop_sock:
 	sock_orphan(sk);
@@ -859,13 +931,13 @@ static void host_sync_buffers(struct socket *sock)
 	if ((sk->sk_userlocks & SOCK_SNDBUF_LOCK) && READ_ONCE(socket->sndbuf_synced) != (value = READ_ONCE(sk->sk_sndbuf))) {
 		struct lkl_host_socket_request request = { .handle = socket->handle, .level = SOL_SOCKET, .option_name = SO_SNDBUF, .option = &value, .option_length = sizeof(value) };
 
-		(void)host_call(LKL_HOST_SOCKET_SETSOCKOPT, &request);
+		(void)host_call_park(LKL_HOST_SOCKET_SETSOCKOPT, &request);
 		WRITE_ONCE(socket->sndbuf_synced, value);
 	}
 	if ((sk->sk_userlocks & SOCK_RCVBUF_LOCK) && READ_ONCE(socket->rcvbuf_synced) != (value = READ_ONCE(sk->sk_rcvbuf))) {
 		struct lkl_host_socket_request request = { .handle = socket->handle, .level = SOL_SOCKET, .option_name = SO_RCVBUF, .option = &value, .option_length = sizeof(value) };
 
-		(void)host_call(LKL_HOST_SOCKET_SETSOCKOPT, &request);
+		(void)host_call_park(LKL_HOST_SOCKET_SETSOCKOPT, &request);
 		WRITE_ONCE(socket->rcvbuf_synced, value);
 	}
 }
@@ -893,7 +965,7 @@ static void host_sync_reuse(struct socket *sock)
 
 		if (!(diff & (1U << host_sync_table[i].bit)))
 			continue;
-		if (!host_call(LKL_HOST_SOCKET_SETSOCKOPT, &request))
+		if (!host_call_park(LKL_HOST_SOCKET_SETSOCKOPT, &request))
 			socket->reuse_synced ^= 1U << host_sync_table[i].bit;
 	}
 }
@@ -1143,7 +1215,7 @@ static int host_dhcp_bind(struct socket *sock, struct sockaddr *addr, int len)
 	host_unpublish(host);
 	smp_store_release(&host->dhcp, local);
 	wake_up_interruptible_all(&sock->wq.wait);
-	(void)host_call(LKL_HOST_SOCKET_CLOSE, &close);
+	(void)host_call_park(LKL_HOST_SOCKET_CLOSE, &close);
 out:
 	mutex_unlock(&host->cork_lock);
 	return err;
@@ -1172,7 +1244,7 @@ static int host_bind_impl(struct socket *sock, struct sockaddr *address, int len
 	if (result)
 		return result;
 	host_sync_reuse(sock);
-	result = host_call(LKL_HOST_SOCKET_BIND, &request);
+	result = host_call_park(LKL_HOST_SOCKET_BIND, &request);
 
 	if (!result)
 		host_names_stale(host_sk(sock));
@@ -1234,7 +1306,7 @@ static int host_connect_impl(struct socket *sock, struct sockaddr *address,
 	if (result)
 		return result;
 	host_sync_reuse(sock);
-	result = host_call(LKL_HOST_SOCKET_CONNECT, &request);
+	result = host_call_park(LKL_HOST_SOCKET_CONNECT, &request);
 	/*
 	 * A non-blocking TCP connect() never returns 0 on Linux (tcp_v4_connect only sends the SYN; the handshake completes in softirq, the caller sees -EINPROGRESS and
 	 * POLLOUT), even on loopback.  The host often finishes the handshake inside the call and says 0 (2-27 % of loopback connects): Wine's wineserver takes 0 for "connected, no
@@ -1256,7 +1328,7 @@ static int host_connect_impl(struct socket *sock, struct sockaddr *address,
 			ready = -EINPROGRESS;		/* inet_stream_connect(): the SO_SNDTIMEO budget ran out, the connection attempt goes on */
 		result = ready < 0 ? ready : 0;
 		if (!result) {
-			result = host_call(LKL_HOST_SOCKET_GET_ERROR, &request);
+			result = host_call_park(LKL_HOST_SOCKET_GET_ERROR, &request);
 			if (!result)
 				result = error ? -error :
 					(ready & (LKL_HOST_SOCKET_ERROR |
@@ -1289,7 +1361,7 @@ static int host_listen_impl(struct socket *sock, int backlog)
 	int result;
 
 	host_sync_reuse(sock);
-	result = host_call(LKL_HOST_SOCKET_LISTEN, &request);
+	result = host_call_park(LKL_HOST_SOCKET_LISTEN, &request);
 	if (!result) {
 		WRITE_ONCE(sock->sk->sk_max_ack_backlog, backlog);
 		WRITE_ONCE(sock->sk->sk_state, TCP_LISTEN);
@@ -1311,7 +1383,7 @@ static int host_accept_impl(struct socket *sock, struct socket *newsock,
 	long timeo = sock_rcvtimeo(sock->sk, argument->flags & O_NONBLOCK);
 
 	for (unsigned int rounds = 0;;) {
-		result = host_call(LKL_HOST_SOCKET_ACCEPT, &request);
+		result = host_call_park(LKL_HOST_SOCKET_ACCEPT, &request);
 		if (result != -EAGAIN || (argument->flags & O_NONBLOCK))
 			break;
 		result = host_wait(sock, LKL_HOST_SOCKET_READABLE, &timeo);
@@ -1332,7 +1404,7 @@ static int host_accept_impl(struct socket *sock, struct socket *newsock,
 		host_sk(sock)->protocol, request.result_handle, 0);
 	if (result) {
 		request.handle = request.result_handle;
-		(void)host_call(LKL_HOST_SOCKET_CLOSE, &request);
+		(void)host_call_park(LKL_HOST_SOCKET_CLOSE, &request);
 		return result;
 	}
 	newsock->ops = sock->ops;
@@ -1369,7 +1441,7 @@ static int host_getname_impl(struct socket *sock, struct sockaddr *address, int 
 
 	if (local)
 		return local->ops->getname(local, address, peer);
-	result = host_call(peer ? LKL_HOST_SOCKET_GETPEERNAME :
+	result = host_call_park(peer ? LKL_HOST_SOCKET_GETPEERNAME :
 			   LKL_HOST_SOCKET_GETSOCKNAME, &request);
 	return result ? result : request.address_length;
 }
@@ -1403,7 +1475,7 @@ static __poll_t host_poll_impl(struct file *file, struct socket *sock,
 
 		request.option = &error;
 		request.option_length = sizeof(error);
-		if (!host_call(LKL_HOST_SOCKET_GET_ERROR, &request) && error) {
+		if (!host_call_park(LKL_HOST_SOCKET_GET_ERROR, &request) && error) {
 			WRITE_ONCE(sock->sk->sk_err, error);
 			sock->state = SS_UNCONNECTED;
 		}
@@ -1460,7 +1532,7 @@ static int host_shutdown_impl(struct socket *sock, int how)
 		}
 		mutex_unlock(&socket->cork_lock);
 	}
-	result = deferred ? 0 : host_call(LKL_HOST_SOCKET_SHUTDOWN, &request);
+	result = deferred ? 0 : host_call_park(LKL_HOST_SOCKET_SHUTDOWN, &request);
 	if (!result && how >= SHUT_RD && how <= SHUT_RDWR) {
 		WRITE_ONCE(sock->sk->sk_shutdown, sock->sk->sk_shutdown | (how + 1));
 		host_state_update(socket);
@@ -1531,7 +1603,7 @@ static int host_setsockopt(struct socket *sock, int level, int option,
 			return -EFAULT;
 		request.option = &val;
 		request.option_length = sizeof(val);
-		return host_call(LKL_HOST_SOCKET_SETSOCKOPT, &request);
+		return host_call_park(LKL_HOST_SOCKET_SETSOCKOPT, &request);
 	}
 	if ((level == IPPROTO_IP && option == IP_UNICAST_IF) ||
 	    (level == IPPROTO_IPV6 && option == IPV6_UNICAST_IF)) {
@@ -1562,7 +1634,7 @@ static int host_setsockopt(struct socket *sock, int level, int option,
 		return -EFAULT;
 	}
 	request.option = buffer;
-	result = host_call(LKL_HOST_SOCKET_SETSOCKOPT, &request);
+	result = host_call_park(LKL_HOST_SOCKET_SETSOCKOPT, &request);
 	if (!result && length >= sizeof(val)) {
 		memcpy(&val, buffer, sizeof(val));
 		if (level == IPPROTO_IP && option == IP_TOS && sock->type == SOCK_DGRAM)
@@ -1740,7 +1812,7 @@ static int host_getsockopt(struct socket *sock, int level, int option,
 			return -EINVAL;
 		request.option = &value_ms;
 		request.option_length = min_t(int, length, sizeof(value_ms));
-		result = host_call(LKL_HOST_SOCKET_GETSOCKOPT, &request);
+		result = host_call_park(LKL_HOST_SOCKET_GETSOCKOPT, &request);
 		if (result)
 			return result;
 		return copy_to_user(value, &value_ms, request.option_length) ||
@@ -1756,7 +1828,7 @@ static int host_getsockopt(struct socket *sock, int level, int option,
 		return -ENOMEM;
 	request.option = buffer;
 	request.option_length = length;
-	result = host_call(LKL_HOST_SOCKET_GETSOCKOPT, &request);
+	result = host_call_park(LKL_HOST_SOCKET_GETSOCKOPT, &request);
 	if (!result && ((request.option_length &&
 		copy_to_user(value, buffer, request.option_length)) ||
 		put_user(request.option_length, user_length)))
@@ -1807,7 +1879,7 @@ static int host_option_call(struct lkl_host_sock *socket, int operation, int lev
 		.option_length = sizeof(*value),
 	};
 
-	return host_call(operation, &request);
+	return host_call_park(operation, &request);
 }
 
 static int host_cmsg_apply(struct socket *sock, struct msghdr *message, struct host_cmsg_undo *undo)
@@ -1953,10 +2025,17 @@ static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
 		request.address = socket->cork_alen ? (struct sockaddr *)&socket->cork_addr : (dgram ? message->msg_name : NULL);
 		request.address_length = socket->cork_alen ? socket->cork_alen : (dgram ? message->msg_namelen : 0);
 	}
-	if (!copy_from_iter_full(buffer + held, length, &message->msg_iter)) {
-		kvfree(buffer);
-		result = -EFAULT;
-		goto out;
+	{
+		u64 copy_start = lkl_pf_active() && lkl_pf_target() ? lkl_pf_now_ns() : 0;
+
+		if (!copy_from_iter_full(buffer + held, length, &message->msg_iter)) {
+			kvfree(buffer);
+			result = -EFAULT;
+			goto out;
+		}
+		if (copy_start)
+			lkl_pf_rec(0x707, lkl_pf_gtid(), copy_start, lkl_pf_now_ns(),
+				   request.handle, length, 0);
 	}
 	iov_iter_revert(&message->msg_iter, length);
 	/* a stream's held bytes go first: keep sending until at least one byte of THIS call went out (the partial-write contract), else the caller would see 0 */
@@ -2015,7 +2094,7 @@ static int host_wait_peek(struct socket *sock, size_t needed, long *timeo)
 		if (result < 0 || (result & (LKL_HOST_SOCKET_ERROR |
 		    LKL_HOST_SOCKET_HANGUP | EPOLLRDHUP)))
 			break;
-		result = host_call(LKL_HOST_SOCKET_IOCTL, &request);
+		result = host_call_park(LKL_HOST_SOCKET_IOCTL, &request);
 		if (result < 0 || (available >= 0 && (size_t)available >= needed))
 			break;
 		if (signal_pending(current)) {
@@ -2076,7 +2155,7 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 	for (unsigned int rounds = 0;;) {
 		request.buffer = (char *)buffer + (peek ? 0 : received);
 		request.length = length - (peek ? 0 : received);
-		result = host_call(LKL_HOST_SOCKET_RECVMSG, &request);
+		result = host_call_park(LKL_HOST_SOCKET_RECVMSG, &request);
 		if (result > 0) {
 			received = peek ? result : received + result;
 			if (!waitall || received >= length || (peek && (flags & MSG_DONTWAIT)))
@@ -2121,9 +2200,12 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 	}
 	if (result > 0) {
 		size_t available = min_t(size_t, result, length);
-		size_t copied = copy_to_iter(buffer, available,
-			&message->msg_iter);
+		u64 copy_start = lkl_pf_active() && lkl_pf_target() ? lkl_pf_now_ns() : 0;
+		size_t copied = copy_to_iter(buffer, available, &message->msg_iter);
 
+		if (copy_start)
+			lkl_pf_rec(0x707, lkl_pf_gtid(), copy_start, lkl_pf_now_ns(),
+				   request.handle, copied, 0);
 		if (copied != available)
 			result = copied ? copied : -EFAULT;
 	}
@@ -2229,7 +2311,7 @@ static int host_ioctl(struct socket *sock, unsigned int command,
 	if (command != SIOCINQ)
 		return -ENOIOCTLCMD;
 	request.option = &value;
-	result = host_call(LKL_HOST_SOCKET_IOCTL, &request);
+	result = host_call_park(LKL_HOST_SOCKET_IOCTL, &request);
 	if (result)
 		return result;
 	return put_user(value, (int __user *)argument);
@@ -2376,7 +2458,7 @@ int lkl_host_socket_create(struct net *net, int family, int type, int protocol,
 		.type = type,
 		.protocol = protocol,
 	};
-	int result = host_call(LKL_HOST_SOCKET_CREATE, &request);
+	int result = host_call_park(LKL_HOST_SOCKET_CREATE, &request);
 
 	if (result)
 		return result;
@@ -2385,7 +2467,7 @@ int lkl_host_socket_create(struct net *net, int family, int type, int protocol,
 		kern);
 	if (result) {
 		request.handle = request.result_handle;
-		(void)host_call(LKL_HOST_SOCKET_CLOSE, &request);
+		(void)host_call_park(LKL_HOST_SOCKET_CLOSE, &request);
 		sock->ops = NULL;
 	}
 	return result;

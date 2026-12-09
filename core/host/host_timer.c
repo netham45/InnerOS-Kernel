@@ -19,6 +19,11 @@
 #include "lkl_mw.h"
 #include "lkl_ft.h"
 #include "lkl_pf.h"
+enum {
+#define PF_KIND(name, id, desc) PF_##name = id,
+#include "lkl_pf_kinds_net.h"
+#undef PF_KIND
+};
 
 #define IRQ_STOP_BIT (1ull << 63)
 #define IRQ_NSLOTS   63u
@@ -145,7 +150,7 @@ lkl_host_irq_src_free(int src)
 void
 lkl_host_irq_raise(int src)
 {
-    if (LKL_TARGET_PROF_MW && src >= 0 && (u32)src < IRQ_NSLOTS && !host_cold() && !(H_LOAD(&irq_pending) & (1ull << src)))
+    if ((LKL_TARGET_PROF_MW || lkl_pf_active()) && src >= 0 && (u32)src < IRQ_NSLOTS && !host_cold() && !(H_LOAD(&irq_pending) & (1ull << src)))
         H_STORE(&irq_stamp[src], host_op_time());
     H_OR(&irq_pending, 1ull << src);
     host_wake_all(&irq_pending);
@@ -230,6 +235,13 @@ host_irq_main(void *unused)
             w &= w - 1;
             if (!slot_get(s))
                 continue;
+            if (lkl_pf_active()) {
+                u64 raised = H_LOAD(&irq_stamp[b]), now = lkl_pf_now_ns();
+
+                if (raised && now >= raised && lkl_pf_on(raised))
+                    lkl_pf_rec(PF_IRQ_PUMP, lkl_pf_btid(), raised, now,
+                               b, now - raised, 0);
+            }
             {
                 lkl_u64 ft0 = lkl_ft_tsc();
 

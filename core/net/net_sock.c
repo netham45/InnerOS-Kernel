@@ -15,6 +15,7 @@
 #include "lkl_host.h"
 #include "lkl_ft.h"
 #include "lkl_mw.h"
+#include "lkl_pf.h"
 #include "lkl_target.h"
 #include "net_icmp.h"
 
@@ -91,6 +92,7 @@ struct net_call {
     struct lkl_host_socket_request *req;
     int result;
     struct lkl_sem *done;
+    lkl_u64 queued_ns;
 };
 
 static struct {
@@ -341,6 +343,12 @@ net_upcall(void *so, void *arg, int waitflag)
 
     (void)so;
     (void)waitflag;
+    if (lkl_pf_active()) {
+        lkl_u64 now = lkl_pf_now_ns();
+
+        if (lkl_pf_on(now))
+            lkl_pf_rec(0x705, lkl_pf_btid(), now, now, slot, 0, 0);
+    }
     if (ready != NULL) {
         __atomic_fetch_or(&ready->slots[word], 1ull << (slot % SOCK_CHUNK), __ATOMIC_RELAXED);
         /* If a drain took the slot bit early, the new summary bit can be
@@ -1907,9 +1915,20 @@ net_main(void *unused)
             lkl_mw_found(&mw, &N.kick);              /* a call found after a timed-out idle wait with the kick word unmoved: the caller's wake never came */
             struct lkl_sem *done = c->done;
             lkl_u64 ft0 = lkl_ft_tsc();
+            lkl_u64 exec_ns = lkl_pf_active() ? lkl_pf_now_ns() : 0;
             int ft_op = c->op;                    /* c is the caller's stack object once the semaphore is up */
+            if (c->queued_ns && lkl_pf_on(c->queued_ns))
+                lkl_pf_rec(0x702, lkl_pf_btid(), c->queued_ns, exec_ns,
+                           c->req->handle, (lkl_u32)c->op, 0);
 
             c->result = net_exec(c->op, c->req);
+            if (exec_ns && lkl_pf_on(exec_ns)) {
+                lkl_u64 finish_ns = lkl_pf_now_ns();
+                lkl_pf_rec(0x703, lkl_pf_btid(), exec_ns, finish_ns,
+                           c->req->handle, (lkl_u32)c->op,
+                           (lkl_u32)c->result |
+                           ((lkl_u64)(c->result > 0 ? c->result : 0) << 32));
+            }
             net_ft_end(ft_op, ft0);
             OPS->sem_up(done);                    /* c is the caller's stack object from here on */
             if (N.timeouts != NULL && (++batch & 31u) == 0)
@@ -1965,7 +1984,7 @@ lkl_net_host_socket(void *opaque, int op, struct lkl_host_socket_request *r)
     c.next = NULL;
     c.op = op;
     c.req = r;
-    c.result = 0;
+    c.queued_ns = lkl_pf_active() ? lkl_pf_now_ns() : 0;
     c.done = OPS->sem_alloc(0);
     if (c.done == NULL)
         return -LX_ENOMEM;

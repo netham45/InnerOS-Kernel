@@ -63,6 +63,14 @@ int lkl_cpu_get_task(unsigned long site);
 bool lkl_cpu_can_block(void);
 void lkl_cpu_put_blocked(void);
 int lkl_cpu_resume_detached(struct task_struct *p, int pinned_cpu);
+struct lkl_hostop_park {
+	struct task_struct *task;
+	int pinned_cpu;
+	unsigned int acct_hint;
+	u16 acct_key;
+};
+bool lkl_cpu_hostop_release(struct lkl_hostop_park *state);
+void lkl_cpu_hostop_reacquire(struct lkl_hostop_park *state);
 void lkl_cpu_yield_detached(struct task_struct *p);
 void lkl_irq_enable_for_release(int cpu);
 void lkl_thread_wait_blocked(struct task_struct *p, int pinned_cpu);

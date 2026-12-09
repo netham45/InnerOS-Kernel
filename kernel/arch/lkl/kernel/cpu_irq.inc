@@ -691,8 +691,20 @@ unsigned long lkl_cpu_events_take(int nr)
 		u64 stamp = xchg(&cpu->irq_pend_tsc, 0);
 		u64 now = lkl_cpu_acct_tsc();
 
-		if (stamp && now >= (stamp & ~7ULL))
+		if (stamp && now >= (stamp & ~7ULL)) {
 			lkl_cpu_acct_irq_defer(cpu, stamp & 7, now - (stamp & ~7ULL));
+#if defined(LKL_PF) && LKL_PF
+			if (lkl_pf_active() && lkl_pf_target()) {
+				u64 start = lkl_pf_tsc_ns(stamp & ~7ULL);
+				u64 end = lkl_pf_tsc_ns(now);
+
+				if (lkl_pf_on(start))
+					lkl_pf_rec(0x708, lkl_pf_gtid(), start, end,
+						   nr, end - start,
+						   (u32)cpu->acct_hint | ((stamp & 7ULL) << 32));
+			}
+#endif
+		}
 	}
 	return events;
 }

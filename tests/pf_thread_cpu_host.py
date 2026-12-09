@@ -51,5 +51,31 @@ class ThreadCPUFrameTests(unittest.TestCase):
                                         missing_start_baseline=1))
 
 
+
+class NetworkPFTests(unittest.TestCase):
+    def test_net_call_token_queue_poll_irq_and_disk_breakdown(self):
+        def row(kind, start, end, tid=42, a=0, b=0, c=0):
+            return pf.Record('core', kind, 7, start, end, tid, a, b, c)
+
+        records = [
+            row('NET_CALL', 100, 200, a=3, b=10, c=20),
+            row('TOKEN_SPAN', 100, 125),
+            row('NET_QUEUE', 100, 140),
+            row('NET_EXEC', 140, 180),
+            row('NET_POLL', 130, 130, c=1 << 32),
+            row('IRQ_DEFER', 130, 145, a=1),
+            row('IRQ_DEFER', 210, 245, a=1),
+            row('MEM_BLK_QUEUE', 110, 110, a=9),
+            row('MEM_BLK_COMPLETE', 160, 160, a=9),
+        ]
+        report = pf.net_report([pf.Window(7, records=records, layer_headers={'core': {'t0': 0, 't1': pf.NS_S}})])
+        self.assertEqual(report['calls'][10], dict(count=1, p50_ns=100, p99_ns=100))
+        self.assertEqual(report['token_held_share'], .25)
+        self.assertEqual((report['queue_p99_ns'], report['exec_p99_ns']), (40, 40))
+        self.assertEqual(report['poll_cache_hit_ratio'], 1)
+        self.assertEqual(report['irq_defer_inside_p99_ns'], {1: 15})
+        self.assertEqual(report['irq_defer_outside_p99_ns'], {1: 35})
+        self.assertEqual(report['seconds'][0], dict(socket_bytes=20, blk_requests=1, blk_latency_ns=50))
+
 if __name__ == '__main__':
     unittest.main()

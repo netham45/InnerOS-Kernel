@@ -9,7 +9,7 @@
 #if defined(LKL_PF) && LKL_PF
 enum pf_token_origin { PF_TOKEN_NEW, PF_TOKEN_RESUME, PF_TOKEN_TRY, PF_TOKEN_BOOT, PF_TOKEN_IDLE, PF_TOKEN_BATON };
 enum pf_token_queue { PF_TOKEN_ANY = 1, PF_TOKEN_TARGET, PF_TOKEN_ADVISORY, PF_TOKEN_CTL, PF_TOKEN_CARRIER };
-enum pf_token_release { PF_TOKEN_FINAL, PF_TOKEN_BLOCK, PF_TOKEN_SWITCH, PF_TOKEN_STOP = 4 };
+enum pf_token_release { PF_TOKEN_FINAL, PF_TOKEN_BLOCK, PF_TOKEN_SWITCH, PF_TOKEN_HOSTOP = 3, PF_TOKEN_STOP = 4 };
 
 struct pf_token_span {
 	u64 request, acquire;
@@ -1202,7 +1202,7 @@ static void lkl_cpu_release(struct lkl_cpu *cpu, struct task_struct *detached)
 	__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
 }
 
-static void lkl_cpu_put_internal(bool release_control)
+static void lkl_cpu_put_internal(bool release_control, unsigned int reason)
 {
 	lkl_thread_t self = lkl_ops->thread_self();
 	int nr = lkl_cpu_find(self);
@@ -1262,7 +1262,7 @@ static void lkl_cpu_put_internal(bool release_control)
 	}
 	lkl_cpu_check_carrier(cpu);
 	lkl_cpu_acct_hold_end(cpu);
-	pf_token_release(cpu->id, PF_TOKEN_FINAL);
+	pf_token_release(cpu->id, reason);
 	lkl_thread_token_leave();
 	lkl_cpu_release(cpu, detached);
 	if (drop_control)
@@ -1271,12 +1271,12 @@ static void lkl_cpu_put_internal(bool release_control)
 
 void lkl_cpu_put(void)
 {
-	lkl_cpu_put_internal(true);
+	lkl_cpu_put_internal(true, 0);
 }
 
 void lkl_cpu_put_for_bind(void)
 {
-	lkl_cpu_put_internal(false);
+	lkl_cpu_put_internal(false, 0);
 }
 
 bool lkl_cpu_can_block(void)
@@ -1325,28 +1325,50 @@ int lkl_cpu_resume_detached(struct task_struct *p, int pinned_cpu)
 	return ret;
 }
 
-void lkl_cpu_yield_detached(struct task_struct *p)
+bool lkl_cpu_hostop_release(struct lkl_hostop_park *state)
 {
 	struct lkl_cpu *cpu = lkl_cpu_this();
-	int pinned_cpu;
-	unsigned int hint;
-	u16 key;
+	struct task_struct *p = current;
 
-	if (cpu->count != 1 ||
-	    (!lkl_cpu_any_sleepers() && !READ_ONCE(cpu->target_sleepers)))
-		return;
+	/* A waitqueue can mark current TASK_INTERRUPTIBLE before its readiness
+	 * probe. Keep the token until that probe completes: publishing on_cpu=0
+	 * for a not-yet-scheduled sleeper lets an IRQ wake race its direct block.
+	 */
+	if (!cpu || !READ_ONCE(p->thread.ext_user_parked) ||
+	    lkl_thread_detached_task(cpu->id) != p ||
+	    !task_is_running(p) || !lkl_cpu_can_block() ||
+	    irqs_disabled() || in_interrupt())
+		return false;
+	state->task = p;
+	state->pinned_cpu = p->migration_disabled ? cpu->id : -1;
+	state->acct_hint = cpu->acct_hint;
+	state->acct_key = p->thread.acct_key;
+	lkl_cpu_put_internal(false, 3);
+	return true;
+}
 
-	pinned_cpu = p->migration_disabled ? cpu->id : -1;
-	hint = cpu->acct_hint;
-	key = p->thread.acct_key;
-	lkl_cpu_put_for_bind();
-	if (lkl_cpu_resume_detached(p, pinned_cpu) < 0) {
+void lkl_cpu_hostop_reacquire(struct lkl_hostop_park *state)
+{
+	if (lkl_cpu_resume_detached(state->task, state->pinned_cpu) < 0) {
 		lkl_ops->thread_exit();
 		unreachable();
 	}
-	if (hint)
-		lkl_cpu_acct_hint(hint - 1);
-	p->thread.acct_key = key;
+	if (state->acct_hint)
+		lkl_cpu_acct_hint(state->acct_hint - 1);
+	state->task->thread.acct_key = state->acct_key;
+}
+
+void lkl_cpu_yield_detached(struct task_struct *p)
+{
+	struct lkl_cpu *cpu = lkl_cpu_this();
+	struct lkl_hostop_park state;
+
+	if (p != current || cpu->count != 1 ||
+	    (!lkl_cpu_any_sleepers() && !READ_ONCE(cpu->target_sleepers)))
+		return;
+	if (unlikely(!lkl_cpu_hostop_release(&state)))
+		return;
+	lkl_cpu_hostop_reacquire(&state);
 }
 #else
 
