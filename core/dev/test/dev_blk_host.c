@@ -270,7 +270,7 @@ struct mock_file { int real_fd; int refs; };
 
 #define KFD_BASE 100
 static struct mock_file *g_kproc_table[32];       /* the kproc "lkl" descriptor table */
-static struct mock_file g_files[24];
+static struct mock_file g_files[36];
 static _Atomic int g_fdrop_count, g_close_count, g_close_in_worker, g_finstall_count, g_bad_td, g_segflg_bad;
 static int g_fget_err, g_finstall_err;
 
@@ -286,6 +286,7 @@ static _Atomic int g_write_delay_all_us;                /* every write sleeps th
 static _Atomic int g_host_writes_active, g_host_writes_peak;
 static _Atomic int g_host_reads_active, g_host_reads_peak;
 static _Atomic int g_read_delay_all_us;                 /* continuous short-read pressure */
+static _Atomic int g_write_gate_strict, g_write_gate_entered;
 static _Atomic long g_write_gate_off, g_read_gate_off;     /* hold a host call at this offset; -2 holds all, -1 disables */
 static _Atomic int g_read_gate_min_bytes;                /* optional: block only bulk host reads */
 static _Atomic int g_log_events;
@@ -353,13 +354,15 @@ static int mock_io(void *td, int fd, struct mock_uio *u, off_t off, int is_write
     }
     if (is_write) { int d = atomic_exchange(&g_write_delay_us, 0); if (d) usleep(d); d = atomic_load(&g_write_delay_all_us); if (d) usleep(d); }
     else { int d = atomic_load(&g_read_delay_all_us); if (d) usleep(d); }
-    for (int i = 0; i < 3000; i++) {
+    for (int i = 0; i < 3000 || (is_write && atomic_load(&g_write_gate_strict)); i++) {
         long gate = atomic_load(is_write ? &g_write_gate_off : &g_read_gate_off);
 
         if (!is_write && u->uio_resid < atomic_load(&g_read_gate_min_bytes))
             break;
         if (gate != off && gate != -2)
             break;
+        if (is_write && i == 0)
+            atomic_fetch_add(&g_write_gate_entered, 1);
         usleep(1000);
     }
     if (is_write)
@@ -417,7 +420,7 @@ static int mock_fget(void *td, int fd, const void *rights, void **fpp)
 {
     (void)td; (void)rights;
     if (g_fget_err) return g_fget_err;
-    if (fd < 0 || fd >= 24 || g_files[fd].real_fd < 0) return 9;
+    if (fd < 0 || fd >= 36 || g_files[fd].real_fd < 0) return 9;
     g_files[fd].refs++; *fpp = &g_files[fd]; return 0;
 }
 static int mock_finstall(void *td, void *fp, int *fd, int flags, void *fcaps)
@@ -613,6 +616,8 @@ static void reset_mocks(void)
     atomic_store(&g_host_writes_peak, 0);
     atomic_store(&g_host_reads_active, 0);
     atomic_store(&g_host_reads_peak, 0);
+    atomic_store(&g_write_gate_strict, 0);
+    atomic_store(&g_write_gate_entered, 0);
     atomic_store(&g_bad_td, 0); atomic_store(&g_segflg_bad, 0); atomic_store(&g_write_delay_us, 0); atomic_store(&g_log_events, 0);
     atomic_store(&g_read_delay_all_us, 0);
     atomic_store(&g_write_gate_off, -1);
@@ -2649,8 +2654,8 @@ static void t_striped_part_writers_and_short_read(void)
             CHECK_EQ(*other[i].status, 0);
         CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);
     }
-    /* A two-file head owns both parts before its first host call. A younger
-     * cross-VQ write to its second part and the following FLUSH must wait. */
+    /* A two-file head starts both host calls together. A younger write
+     * overlapping its second part and the following FLUSH must still wait. */
     {
         struct blkreq first, later, flush;
         uint8_t *newer = arena_alloc(len);
@@ -2660,21 +2665,31 @@ static void t_striped_part_writers_and_short_read(void)
         uint8_t got;
 
         memset(newer, 0x82, len);
+        atomic_store(&g_write_gate_entered, 0);
+        atomic_store(&g_write_gate_strict, 1);
         atomic_store(&g_write_gate_off, 65536 - 2048);
         data = payload;
         first = blk_submit_q(&d, 0, 1, (65536 - 2048) / 512, 1, &data, &len, 0);
         drv_notify(&d, 0);
         until = now_ms() + 1500;
-        while (atomic_load(&g_write_calls) < calls + 1 && now_ms() < until)
+        while (atomic_load(&g_write_gate_entered) == 0 && now_ms() < until)
             usleep(1000);
-        CHECK_EQ(g_write_calls, calls + 1);
+        CHECK_EQ(g_write_gate_entered, 1);
         data = newer;
         later = blk_submit_q(&d, 1, 1, 65536 / 512, 1, &data, &len, 0);
         flush = blk_submit_q(&d, 1, 4, 0, 0, NULL, NULL, 0);
         drv_notify(&d, 1);
         usleep(20000);
-        CHECK_EQ(g_write_calls, calls + 1);
+        CHECK(atomic_load(&g_write_calls) <= calls + 2);
+#ifndef WB_TESTS
+        CHECK_EQ(*later.status, 0xaa);
+#endif
+        CHECK_EQ(*flush.status, 0xaa);
+#ifndef WB_TESTS
+        CHECK_EQ(*first.status, 0xaa);
+#endif
         atomic_store(&g_write_gate_off, -1);
+        atomic_store(&g_write_gate_strict, 0);
         CHECK(drv_wait_used(&d, 0, used0 + 1, 5000));
         CHECK(drv_wait_used(&d, 1, used1 + 2, 5000));
         CHECK_EQ(*first.status, 0);
@@ -2853,13 +2868,87 @@ teardown:
     }
 }
 
+/* Even when all wide parents have more stripe pieces ready, an idle worker
+ * must take a disjoint short read before another bulk host call. */
+static void t_wide_stripes_preserve_short_read(void)
+{
+    struct drv d;
+    lkl_s32 fds[32];
+    struct lkl_boot_stripe_set sets[4];
+    struct lkl_boot_disk disk = {
+        .fd = 4, .flags = LKL_BOOT_F_DISK_STRIPED,
+        .size = 8u << 20, .stripe_sets = sets, .stripe_set_count = 4,
+    };
+    struct blkreq writes[3], read;
+    char path[] = "/tmp/lkl-stripe-priority-XXXXXX";
+    uint32_t lengths[3] = { 2u << 20, 2u << 20, 1u << 20 }, small = 4096;
+    uint8_t *payload, *returned;
+    void *data;
+    int id = -1;
+    long until;
+
+    reset_mocks();
+    for (int s = 0; s < 4; ++s)
+        sets[s] = (struct lkl_boot_stripe_set){
+            .size = 2u << 20, .part_count = 8,
+            .stripe_bytes = 65536, .fds = fds + 8 * s,
+        };
+    for (int i = 0; i < 32; ++i) {
+        int fd = mkstemp(path);
+        CHECK(fd >= 0);
+        CHECK_EQ(unlink(path), 0);
+        CHECK_EQ(ftruncate(fd, 256u << 10), 0);
+        g_files[4 + i] = (struct mock_file){ .real_fd = fd, .refs = 1 };
+        fds[i] = 4 + i;
+        memcpy(path, "/tmp/lkl-stripe-priority-XXXXXX", sizeof(path));
+    }
+    CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
+    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 1, &id), 0);
+    drv_probe(&d, 0, 1, 1024);
+    payload = arena_alloc(2u << 20);
+    returned = arena_alloc(small);
+    memset(payload, 0x5c, 2u << 20);
+    atomic_store(&g_write_delay_all_us, 100000);
+    for (int i = 0; i < 3; ++i) {
+        uint64_t sector = i == 0 ? (1u << 20) / 512 :
+                          i == 1 ? (4u << 20) / 512 : (6u << 20) / 512;
+        data = payload;
+        writes[i] = blk_submit(&d, 1, sector, 1, &data, &lengths[i], 0);
+    }
+    drv_notify(&d, 0);
+    until = now_ms() + 1500;
+    while (atomic_load(&g_write_calls) < 24 && now_ms() < until)
+        usleep(1000);
+    CHECK(atomic_load(&g_write_calls) >= 24);
+    data = returned;
+    read = blk_submit(&d, 0, (7u << 20) / 512, 1, &data, &small, 1);
+    drv_notify(&d, 0);
+    until = now_ms() + 1500;
+    while (*read.status == 0xaa && now_ms() < until)
+        usleep(1000);
+    CHECK_EQ(*read.status, 0);
+    CHECK_EQ(returned[0], 0);
+    CHECK(*writes[0].status == 0xaa || *writes[1].status == 0xaa ||
+          *writes[2].status == 0xaa);
+    CHECK(drv_wait_used(&d, 0, 4, 5000));
+    for (int i = 0; i < 3; ++i)
+        CHECK_EQ(*writes[i].status, 0);
+    atomic_store(&g_write_delay_all_us, 0);
+    end();
+    for (int i = 0; i < 32; ++i) {
+        CHECK_EQ(g_files[4 + i].refs, 1);
+        close(g_files[4 + i].real_fd);
+        g_files[4 + i].real_fd = -1;
+    }
+}
+
 #include "dev_vpci_host.inc"                                  /* the virtio-PCI transport (dev_vpci.c) tests */
 
 int main(void)
 {
     int fd = mkstemp(g_path); assert(fd >= 0); close(fd);
     g_arena = aligned_alloc(4096, ARENA_BYTES);
-    for (int i = 0; i < 24; i++) g_files[i].real_fd = -1;
+    for (int i = 0; i < 36; i++) g_files[i].real_fd = -1;
     fill_tables();
     g_ops.mem_alloc = mock_mem_alloc; g_ops.mem_free = mock_mem_free;
     g_ops.sem_alloc = mock_sem_alloc; g_ops.sem_free = mock_sem_free; g_ops.sem_up = mock_sem_up; g_ops.sem_down = mock_sem_down;
@@ -2868,12 +2957,19 @@ int main(void)
     dev_test_curthread = mock_curthread;
     g_irq_thread_run = 1;
     pthread_create(&g_irq_thread, NULL, irq_thread, NULL);
+    if (getenv("DEV_BLK_STRIPE_GATE_ONLY")) {
+        t_striped_part_writers_and_short_read();
+        goto finish;
+    }
     if (getenv("DEV_BLK_FANOUT_ONLY") || getenv("DEV_BLK_FANOUT_BENCH")) {
         t_wide_stripe_fanout();
+        if (!getenv("DEV_BLK_FANOUT_BENCH"))
+            t_wide_stripes_preserve_short_read();
         goto finish;
     }
     t_striped_sets();
     t_wide_stripe_fanout();
+    t_wide_stripes_preserve_short_read();
     t_striped_part_writers_and_short_read();
     t_disjoint_writes_run_together();
     t_block_event_idx();

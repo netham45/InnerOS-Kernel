@@ -1581,10 +1581,16 @@ blk_worker(void *arg)
             blk_done(b);
             continue;
         }
+        job = !lkl_host_is_dead() && b->fanouts != NULL &&
+              b->writes.first != NULL && b->read_streak >= BLK_READ_BURST ?
+              blk_pick_write(b, 0) : NULL;
+        if (job == NULL && !lkl_host_is_dead() && b->fanouts != NULL &&
+            b->small_reads.first != NULL)
+            job = blk_pick_read(b, 1);
         /* A piece worker borrows an idle lane, not another scheduler slot.
          * Its parent retains the part reservations and is the only completion. */
         struct blk_piece piece;
-        if (blk_piece_take(b, &piece)) {
+        if (job == NULL && blk_piece_take(b, &piece)) {
             lkl_host_hlock_unlock(b->lock);
             st = blk_piece_run(worker, &piece);
             blk_piece_finish(b, &piece, st);
@@ -1597,7 +1603,8 @@ blk_worker(void *arg)
         int pending_writes = b->writes.first != NULL;
         lkl_u64 pick_start = lkl_ft_tsc(), pick_cycles;
 #endif
-        job = pick_runnable(b, lkl_host_is_dead());
+        if (job == NULL)
+            job = pick_runnable(b, lkl_host_is_dead());
 #if DEV_BLK_PROFILE
         pick_cycles = lkl_ft_tsc() - pick_start;
         if (pending_writes) {
