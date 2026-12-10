@@ -104,8 +104,6 @@ static struct lkl_rootfs_cfg rootfs_cfg;     /* BOOT_F_MOUNT_ROOT: kernel copies
 static char cmdline[CMDLINE_MAX];
 static lkl_u32 boot_vcpus;                 /* the CPUs the guest reports (see the cmdline build in boot_body) */
 static char ucmd[USER_CMDLINE_MAX];
-static char log_chunk[LOG_CHUNK];
-static volatile lkl_u32 log_lock;
 
 /* A timed-out HALT body may remain in native code. Keep its host and Linux
  * objects pinned until its thread has actually left the guarded body. */
@@ -1863,6 +1861,23 @@ int lkl_core_halt(void *td, lkl_u32 timeout_ms)
         lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);
         return LKL_EBUSY;
     }
+    if (linux_halt && lkl_ld32(&lkl_keep.net_up)) {
+        lkl_u32 net_timeout_ms = timeout_ms ? timeout_ms : 10000;
+
+        lkl_net_stats(&net_saved);
+        net_saved_valid = 1;
+        while (lkl_ld32(&lkl_keep.net_up)) {
+            if (lkl_net_halt_prepare() == 0) {
+                lkl_st32(&lkl_keep.net_up, 0);
+                break;
+            }
+            if (!teardown_left(start_ns, net_timeout_ms)) {
+                lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);
+                return LKL_EBUSY; /* Linux's HALT would free the in-flight buffers */
+            }
+            lki->pause_sbt("lklnet", SBT_10MS, 0, 0);
+        }
+    }
     e = halt_body_bounded(td, (void *)(unsigned long)linux_halt,
                           start_ns && timeout_ms ? teardown_left(start_ns, timeout_ms) : timeout_ms);
     if (e == LKL_EOWNERDEAD) {
@@ -1949,6 +1964,7 @@ int lkl_core_halt_boot(lkl_u32 timeout_ms)
 int lkl_core_log_read(void *arg, unsigned cf)
 {
     struct lkl_ctl_log_read_args a;
+    char log_chunk[LOG_CHUNK];
     lkl_u64 cursor;
     lkl_u32 have, total = 0, lost_total = 0;
     int e;
@@ -1971,8 +1987,6 @@ int lkl_core_log_read(void *arg, unsigned cf)
         return LKL_EINVAL;     /* a drain chunk is one 512-byte block of whole entries */
     if (a.buf_len && !a.buf)
         return cf == LKL_CALL_KERNEL ? LKL_EINVAL : LKL_EFAULT;
-    if (!lkl_cas32(&log_lock, 0, 1))
-        return LKL_EBUSY;
     cursor = a.cursor;
     while (a.buf_len - total >= LOG_CHUNK) {
         lkl_u32 lost = 0, nbytes;
@@ -1984,7 +1998,7 @@ int lkl_core_log_read(void *arg, unsigned cf)
 #else
         nbytes = lkl_host_log_read(&cursor, log_chunk, LOG_CHUNK, &lost);
 #endif
-        lost_total += lost;
+        lost_total = lost > 0xffffffffu - lost_total ? 0xffffffffu : lost_total + lost;
         if (nbytes == 0)
             break;
         e = c_out_buf(cf, log_chunk, (lkl_u8 *)a.buf + total, nbytes);
@@ -1992,7 +2006,6 @@ int lkl_core_log_read(void *arg, unsigned cf)
             break;
         total += nbytes;
     }
-    lkl_st32(&log_lock, 0);
     if (e)
         return e;
     a.cursor = cursor;

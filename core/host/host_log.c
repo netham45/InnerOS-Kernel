@@ -86,6 +86,12 @@ host_test_log_lose_slot(void)           /* tests: a producer that reserved a slo
 {
     (void)__atomic_fetch_add(&lkl_core_log.head, 1, __ATOMIC_RELAXED);
 }
+#if LKL_TARGET_PF
+void host_test_pf_log_advance(u64 count)
+{
+    __atomic_fetch_add(&pf_log.head, count, __ATOMIC_RELAXED);
+}
+#endif
 #endif
 
 static lkl_u32
@@ -145,7 +151,8 @@ log_read(u64 *head_ptr, struct lkl_log_entry *entries, u32 capacity,
     }
     *cursor = cur;
     if (lost_bytes != NULL)
-        *lost_bytes = (u32)(lost * LKL_LOG_PAYLOAD);
+        *lost_bytes = lost > 0xffffffffu / LKL_LOG_PAYLOAD ?
+            0xffffffffu : (u32)(lost * LKL_LOG_PAYLOAD);
     return out;
 }
 

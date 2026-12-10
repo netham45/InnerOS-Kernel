@@ -44,6 +44,11 @@
  * lkl_host_init() done. 0 or a FreeBSD errno. */
 int lkl_net_init(const lkl_u8 guest_ipv4[4]);
 
+/* Bare K1: stop native admission and cancel calls that have not started,
+ * then join executing calls before Linux's own HALT frees guest memory.
+ * Retry EBUSY while preserving guest RAM, exactly as lkl_net_fini(). */
+int lkl_net_halt_prepare(void);
+
 /* HALT/RESET: join every worker (the last closes all sockets in their shared
  * descriptor table), then release the irq source. 0 or LKL_EBUSY. */
 int lkl_net_fini(void);

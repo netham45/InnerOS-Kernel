@@ -35,6 +35,8 @@
 #include "snap_kernel_internal.h"
 
 int lkl_blob_ctl(void *td, unsigned op, void *arg, unsigned callflags);
+extern int (*test_copyout_hook)(const void *src, void *dst, unsigned long n);
+int lkl_core_log_read(void *arg, unsigned cf);
 
 /* ---- shared with core_entry_host.c ---------------------------------------- */
 extern int checks, failures;
@@ -539,6 +541,7 @@ void lkl_dev_gpu_stats(struct lkl_gpu_stats *out) { unsigned char *p = (unsigned
 static unsigned char m_net_ipv4[4];
 int lkl_net_init(const lkl_u8 ip[4]) { T("netinit"); memcpy(m_net_ipv4, ip, 4); return m_net_init_err; }
 int lkl_net_fini(void) { if (m_net_fini_busy > 0) { m_net_fini_busy--; return LKL_EBUSY; } T("nfini"); return 0; }
+int lkl_net_halt_prepare(void) { return lkl_net_fini(); }
 int lkl_net_host_socket(void *o, int op, struct lkl_host_socket_request *r) { (void)o; (void)op; (void)r; return 0; }
 static struct lkl_net_stats m_net_stats;
 void lkl_net_stats(struct lkl_net_stats *o) { *o = m_net_stats; o->sockets_live = m_net_live; }
@@ -1920,7 +1923,7 @@ static void test_boot_net(void)
     m_net_fini_busy = 2;                                         /* requests in flight: retried while draining */
     trace[0] = 0;
     CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
-    CHECK(strcmp(trace, "halt,clean,dnu,nfini,dfini,cfini,mrel,hfini,") == 0);
+    CHECK(strcmp(trace, "nfini,halt,clean,dnu,dfini,cfini,mrel,hfini,") == 0);
     CHECK_EQ(lkl_keep.net_up, 0);
     CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
 
@@ -1940,6 +1943,49 @@ static void test_boot_net(void)
     k1_fresh(); mocks_reset(); b = good_boot();
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
     CHECK(strstr(trace, "dnet") == NULL);
+}
+
+/* A running native socket call must return before K1 Linux cleanup recycles
+ * the guest iovec pages. m_net_fini_busy models two incomplete joins. */
+static void test_k1_net_halt_drain(void)
+{
+    struct lkl_ctl_boot_args b;
+    struct lkl_ctl_halt_args h = { sizeof(h), 0, 50, 0 };
+
+    k1_fresh(); mocks_reset(); b = good_boot(); b.netdev = 1;
+    CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
+    m_nkthread = 1;
+    m_net_fini_busy = 2;
+    trace[0] = 0;
+    CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
+    CHECK_EQ(m_net_fini_busy, 0);
+    CHECK(trace_in_order("nfini,halt,clean,dnu,dfini,cfini,mrel"));
+    CHECK_EQ(lkl_keep.net_up, 0);
+    CHECK_EQ(m_ram_wired, 0);
+}
+
+/* A native recv stalled forever must not let Linux's halt release its pages:
+ * this HALT times out, leaves RAM wired and is retried through DEAD cleanup. */
+static void test_k1_net_halt_busy_bound(void)
+{
+    struct lkl_ctl_boot_args b;
+    struct lkl_ctl_halt_args h = { sizeof(h), 0, 30, 0 };
+    lkl_u64 started;
+
+    k1_fresh(); mocks_reset(); b = good_boot(); b.netdev = 1;
+    CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
+    m_nkthread = 1;
+    m_net_fini_busy = 1000000;
+    trace[0] = 0;
+    started = mock_time();
+    CHECK_EQ(ctlk(LKL_CTL_HALT, &h), LKL_EBUSY);
+    CHECK(mock_time() - started < 500000000ull);
+    CHECK(!has("halt") && !has("clean") && !has("mrel"));
+    CHECK_EQ(lkl_keep.net_up, 1);
+    CHECK_EQ(m_ram_wired, 1 << 20);
+    m_net_fini_busy = 0;
+    CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
+    CHECK_EQ(m_ram_wired, 0);
 }
 
 /*
@@ -2909,6 +2955,28 @@ static void test_parked_blocks_unload(void)
     CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
 }
 
+static void *reentrant_log_buf;
+static int reentrant_log_result = -1, reentrant_log_calls;
+
+static int reentrant_log_copyout(const void *src, void *dst, unsigned long n)
+{
+    struct lkl_ctl_log_read_args inner = { .size = sizeof(inner) };
+
+    (void)src; (void)n;
+    if (dst == reentrant_log_buf) {
+        test_copyout_hook = NULL;
+        reentrant_log_calls++;
+        reentrant_log_result = lkl_core_log_read(&inner, LKL_CALL_KERNEL);
+    }
+    return 0;
+}
+
+static int fault_log_copyout(const void *src, void *dst, unsigned long n)
+{
+    (void)src; (void)n;
+    return dst == reentrant_log_buf ? LKL_EFAULT : 0;
+}
+
 static void test_sync_dead_and_log(void)
 {
     struct lkl_ctl_boot_args b = good_boot();
@@ -2956,6 +3024,41 @@ static void test_sync_dead_and_log(void)
         a.buf = buf; a.buf_len = 1100;
         CHECK_EQ(lkl_ctl_entry(k1_td(), &u), 0);                 /* user-pointer path through copyin/copyout */
     }
+    /* A user copyout may fault and reenter the control path; LOG_READ must
+     * not hold its scratch-buffer lock across that copy. */
+    {
+        struct lkl_sys_ctl_args u = { LKL_CTL_LOG_READ, 0, &a };
+
+        a.buf = buf; a.buf_len = sizeof(buf);
+        log_entries_left = 1;
+        reentrant_log_buf = buf;
+        reentrant_log_result = -1;
+        reentrant_log_calls = 0;
+        test_copyout_hook = reentrant_log_copyout;
+        CHECK_EQ(lkl_ctl_entry(k1_td(), &u), 0);
+        test_copyout_hook = NULL;
+        CHECK_EQ(reentrant_log_calls, 1);
+        CHECK_EQ(reentrant_log_result, 0);
+    }
+    /* A failed user copyout propagates EFAULT and cannot poison a later drain. */
+    {
+        struct lkl_sys_ctl_args u = { LKL_CTL_LOG_READ, 0, &a };
+
+        log_entries_left = 1;
+        test_copyout_hook = fault_log_copyout;
+        CHECK_EQ(lkl_ctl_entry(k1_td(), &u), LKL_EFAULT);
+        test_copyout_hook = NULL;
+        log_entries_left = 1;
+        CHECK_EQ(lkl_ctl_entry(k1_td(), &u), 0);
+    }
+    /* LOG_READ remains usable after HALT tears down PF's worker threads. */
+    m_is_dead = 0;
+    lkl_st32(&lkl_keep.state, LKL_STATE_HALTED);
+    log_entries_left = 1;
+    a.buf = buf;
+    a.buf_len = sizeof(buf);
+    CHECK_EQ(ctlk(LKL_CTL_LOG_READ, &a), 0);
+    CHECK_EQ(a.out_len, 130);
     /* before INIT the log is not served */
     memset(&lkl_keep, 0, offsetof(struct lkl_keep, ctl_mem));
     CHECK_EQ(ctlk(LKL_CTL_LOG_READ, &a), LKL_ENXIO);
@@ -3178,6 +3281,12 @@ static void test_teardown_refusals(void)
     CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
 }
 
+void k1_net_halt_only(void)
+{
+    test_k1_net_halt_drain();
+    test_k1_net_halt_busy_bound();
+}
+
 void k1_log_only(void)
 {
     test_sync_dead_and_log();
@@ -3203,6 +3312,8 @@ void k1_run(void)
     test_ctl_lease_budget();
     test_k6_user_time();
     test_boot_net();
+    test_k1_net_halt_drain();
+    test_k1_net_halt_busy_bound();
     test_ctl_state_op_matrix();
     test_ctl_state_op_matrix();
     test_bridge_input_op();

@@ -128,7 +128,7 @@ static struct {
     lkl_thread_t tids[64];
     unsigned nworkers;
     lkl_u32 active_workers;
-    lkl_u32 up, stop, inflight;
+    lkl_u32 up, stop, inflight, cancel_unstarted;
 #ifdef LKL_HOST_TEST
     lkl_u64 dead_seen;                           /* bit per worker: DEAD cleanup reached */
 #endif
@@ -2189,7 +2189,9 @@ net_main(void *unused)
             lkl_u64 ft0 = lkl_ft_tsc();
             lkl_u64 exec_ns = lkl_pf_active() ? lkl_pf_now_ns() : 0;
             int ft_op = c->op;
-            if (!__atomic_load_n(&c->abandoned, __ATOMIC_ACQUIRE)) {
+            if (__atomic_load_n(&N.cancel_unstarted, __ATOMIC_ACQUIRE)) {
+                c->result = -LX_EAFNOSUPPORT;
+            } else if (!__atomic_load_n(&c->abandoned, __ATOMIC_ACQUIRE)) {
                 if (c->queued_ns && lkl_pf_on(c->queued_ns))
                     lkl_pf_rec(0x702, lkl_pf_btid(), c->queued_ns, exec_ns,
                                c->req.handle, (lkl_u32)c->op, 0);
@@ -2636,6 +2638,58 @@ net_call_records_free(void)
     }
 }
 
+static lkl_u64
+net_close_admission(void)
+{
+    lkl_u64 gate = __atomic_load_n(&net_call_admission, __ATOMIC_ACQUIRE);
+
+    while ((gate & 1) &&
+           !__atomic_compare_exchange_n(&net_call_admission, &gate,
+                                        gate & ~1ull, 0, __ATOMIC_SEQ_CST,
+                                        __ATOMIC_ACQUIRE))
+        ;
+    return gate;
+}
+
+static void
+net_cancel_queued(void)
+{
+    struct net_call *c;
+
+    lkl_host_hlock_lock(N.qlock);
+    c = N.qhead;
+    N.qhead = N.qtail = NULL;
+    lkl_host_hlock_unlock(N.qlock);
+    while (c != NULL) {
+        struct net_call *next = c->next;
+
+        c->result = -LX_EAFNOSUPPORT;
+        if (!__atomic_load_n(&c->abandoned, __ATOMIC_ACQUIRE))
+            OPS->sem_up(c->done);
+        c = next; /* sem_up permits the previous caller to reuse its record */
+    }
+}
+
+/* Bare K1 HALT frees Linux memory inside lkl_sys_halt, before core teardown.
+ * Keep Linux alive while rejecting new admissions, canceling unstarted calls
+ * without dereferencing guest buffers, and joining the executing workers.
+ * The ordinary fini owns socket/upcall cleanup; EBUSY leaves all RAM pinned. */
+int
+lkl_net_halt_prepare(void)
+{
+    int rc;
+
+    if (N.qlock == NULL)
+        return 0;
+    (void)net_close_admission();
+    __atomic_store_n(&N.cancel_unstarted, 1, __ATOMIC_RELEASE);
+    net_cancel_queued();
+    rc = lkl_net_fini();
+    if (rc != 0)
+        net_kick_all();
+    return rc;
+}
+
 /*
  * Fails closed: the native sockets and their readiness upcalls (net_upcall points into the blob) must be gone before the core may finish.  The lkl-net
  * thread closes them (their descriptors live in its process); if any remain after it exited, nobody can close them any more, so fini refuses and stays
@@ -2648,13 +2702,7 @@ lkl_net_fini(void)
     if (N.qlock == NULL)
         return 0;
     {
-        lkl_u64 gate = __atomic_load_n(&net_call_admission, __ATOMIC_ACQUIRE);
-
-        while ((gate & 1) &&
-               !__atomic_compare_exchange_n(&net_call_admission, &gate,
-                                            gate & ~1ull, 0, __ATOMIC_SEQ_CST,
-                                            __ATOMIC_ACQUIRE))
-            ;
+        lkl_u64 gate = net_close_admission();
         __atomic_store_n(&N.stop, 1, __ATOMIC_RELEASE);
         if (gate & 0xfffffffeull)
             return LKL_EBUSY;

@@ -163,9 +163,14 @@ static int fake_copyin(const void *u, void *k, unsigned long n)
     memcpy(k, u, n);
     return 0;
 }
+int (*test_copyout_hook)(const void *src, void *dst, unsigned long n);
 static int fake_copyout(const void *k, void *u, unsigned long n)
 {
     if ((unsigned long)u < 4096) return LKL_EFAULT;
+    if (test_copyout_hook) {
+        int e = test_copyout_hook(k, u, n);
+        if (e) return e;
+    }
     memcpy(u, k, n);
     return 0;
 }
@@ -737,10 +742,16 @@ void k1_fresh(void) { fresh(); if (init_ok() != 0) { failures++; printf("FAIL k1
 void k1_run(void);
 void k1_log_only(void);
 void k1_mocks_init(void);
+void k1_net_halt_only(void);
 
-int main(void)
+int main(int argc, char **argv)
 {
     k1_mocks_init();
+    if (argc == 2 && strcmp(argv[1], "k1-net-halt") == 0) {
+        k1_net_halt_only();
+        printf("core_entry_host: %d checks, %d failures\n", checks, failures);
+        return failures ? 1 : 0;
+    }
 #ifdef LKL_TEST_LOG_ONLY
     k1_log_only();
 #else

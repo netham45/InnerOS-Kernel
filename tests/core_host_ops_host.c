@@ -1398,6 +1398,10 @@ static void test_log(void)
 }
 
 #if LKL_TARGET_PF
+typedef uint16_t u16;
+typedef uint64_t u64;
+#include "host_log_layout.h"
+extern void host_test_pf_log_advance(lkl_u64 count);
 static void test_pf_log_isolation(void)
 {
     char pf_line[960], buf[16384];
@@ -1424,6 +1428,29 @@ static void test_pf_log_isolation(void)
             n = lkl_host_pf_log_read(&pf_cursor, buf, sizeof(buf), &lost);
             CHECK(lost == 0);
         } while (n != 0);
+    }
+    /* A cursor retained across sessions cannot address outside this ring;
+     * a lapped cursor resumes at the oldest retained entry. */
+    {
+        lkl_u64 future = UINT64_MAX, ancient = 0;
+        char bounded[LKL_LOG_PAYLOAD + 2u];
+
+        n = lkl_host_pf_log_read(&future, buf, sizeof(buf), &lost);
+        CHECK(n == 0 && future == pf_cursor && lost == 0);
+        memset(bounded, 0x5a, sizeof(bounded));
+        n = lkl_host_pf_log_read(&ancient, bounded + 1, LKL_LOG_PAYLOAD, &lost);
+        CHECK(n <= LKL_LOG_PAYLOAD && lost > 0 && ancient <= pf_cursor);
+        CHECK(bounded[0] == 0x5a && bounded[sizeof(bounded) - 1] == 0x5a);
+    }
+    /* More than 4 GiB of old PF fragments are reported as saturated loss,
+     * never wrapped to a small or zero byte count. */
+    host_test_pf_log_advance((lkl_u64)UINT32_MAX / LKL_LOG_PAYLOAD + 1u);
+    lkl_host_pf_log_write("tail\n", 5);
+    {
+        lkl_u64 ancient = 0;
+
+        (void)lkl_host_pf_log_read(&ancient, buf, sizeof(buf), &lost);
+        CHECK(lost == UINT32_MAX);
     }
 }
 #endif

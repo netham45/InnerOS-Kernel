@@ -171,6 +171,7 @@ static void upcall(struct fsock *s)
  * destination sockaddr and the ICMP bytes), g_raw_block holds a send inside kern_sendit, g_raw_send_err fails it. */
 static int g_raw_err, g_raw_calls, g_raw_block, g_raw_send_err;
 static int g_user_send_block, g_user_send_entered;
+static int g_user_recv_block, g_user_recv_entered;
 static int g_bulk_block_port, g_bulk_block, g_bulk_entered;
 static struct { unsigned char sa[16]; unsigned len; unsigned char data[1600]; } g_raw_sent[256];
 static int g_raw_nsent;
@@ -519,6 +520,11 @@ static int m_soreceive(void *sov, void **psa, void *uiov, void **mp0, void **ctl
     if (ctl) *ctl = NULL;
     if (u->segflg != 1 || u->rw != 0 || !(*flagsp & 0x80)) abort();
     if (*flagsp & FB_MSG_WAITALL) abort(); /* worker must never enter FreeBSD's blocking WAITALL inner loop */
+    if (__atomic_load_n(&g_user_recv_block, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&g_user_recv_entered, 1, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&g_user_recv_block, __ATOMIC_ACQUIRE))
+            usleep(500);
+    }
     pthread_mutex_lock(&fmu);
     if (*flagsp & 1) {                                                        /* FB_MSG_OOB */
         if (!s->urgent) { pthread_mutex_unlock(&fmu); return 35; }          /* EWOULDBLOCK */
@@ -1621,7 +1627,7 @@ static void test_admission_fini_race(void)
 static unsigned char dead_send_addr[16];
 struct dead_call {
     unsigned long socket;
-    int send;
+    int send, recv, result;
     int entry_result;
     int pause_forget, unwound, release_forget;
 };
@@ -1631,9 +1637,12 @@ static void dead_call_body(void *arg)
     struct dead_call *c = arg;
 
     if (c->send)
-        (void)do_send(c->socket, "dead", 4, dead_send_addr);
-    else
-        (void)do_poll(c->socket, LKL_HOST_SOCKET_READABLE);
+        c->result = do_send(c->socket, "dead", 4, dead_send_addr);
+    else if (c->recv) {
+        char byte;
+        c->result = do_recv(c->socket, &byte, 1, 0, NULL, NULL, NULL);
+    } else
+        c->result = do_poll(c->socket, LKL_HOST_SOCKET_READABLE);
 }
 
 static void *dead_caller(void *arg)
@@ -1750,6 +1759,46 @@ static void test_dead_direct_inflight(void)
     pthread_join(thread, NULL);
     lkl_host_dead_clear();
 }
+/* Bare K1 must stop only the network before Linux HALT: a native recv may
+ * still hold a guest buffer, while a second same-socket call sits in queue.
+ * Cancel the latter without reading its guest pages; bound a blocked native
+ * caller instead of freeing RAM while it still runs. */
+static void test_k1_native_recv_halt(void)
+{
+    pthread_t native, queued_thread;
+    struct dead_call running = { .recv = 1 }, queued = { 0 };
+    long long started;
+
+    CHECK(lkl_net_init(NULL) == 0);
+    running.socket = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+    queued.socket = running.socket;
+    CHECK(running.socket != 0);
+    __atomic_store_n(&g_user_recv_entered, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_user_recv_block, 1, __ATOMIC_RELEASE);
+    CHECK(pthread_create(&native, NULL, dead_caller, &running) == 0);
+    for (int i = 0; i < 3000 &&
+         !__atomic_load_n(&g_user_recv_entered, __ATOMIC_ACQUIRE); i++)
+        usleep(1000);
+    CHECK(__atomic_load_n(&g_user_recv_entered, __ATOMIC_ACQUIRE));
+    CHECK(pthread_create(&queued_thread, NULL, dead_caller, &queued) == 0);
+    for (int i = 0; i < 3000 && net_test_queued_calls() == 0; i++)
+        usleep(1000);
+    CHECK(net_test_queued_calls() == 1);
+    started = now_ns();
+    CHECK(lkl_net_halt_prepare() == LKL_EBUSY);
+    CHECK(now_ns() - started < 500000000ll);
+    pthread_join(queued_thread, NULL);
+    CHECK(queued.entry_result == LKL_HOST_ENTRY_NORMAL &&
+          queued.result == -LX_EAFNOSUPPORT);
+    CHECK(do_poll(running.socket, LKL_HOST_SOCKET_READABLE) == -LX_EAFNOSUPPORT);
+    CHECK(net_test_inflight() == 1 && fds_live == 1 && upcalls_set != 0);
+    __atomic_store_n(&g_user_recv_block, 0, __ATOMIC_RELEASE);
+    pthread_join(native, NULL);
+    CHECK(running.entry_result == LKL_HOST_ENTRY_NORMAL);
+    CHECK(lkl_net_halt_prepare() == 0);
+    CHECK(fds_live == 0 && fsocks_live == 0 && upcalls_set == 0);
+}
+
 /* STOP must sleep when the only queued call belongs to an occupied strand;
  * otherwise every idle worker spins until the direct caller returns. */
 static void test_stop_busy_strand(void)
@@ -2926,7 +2975,7 @@ static void test_irq_pump_halt(void)
     __atomic_store_n(&irq_halt_release, 1, __ATOMIC_RELEASE);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     struct lkl_host_cfg cfg = { 0, 0, 0, 0 };
     struct lkl_net_stats st;
@@ -2971,6 +3020,14 @@ int main(void)
     kabi.sizeof_sockaddr_in = 16; kabi.sizeof_sockaddr_in6 = 28; kabi.sizeof_sockaddr_storage = 128;
     lkl_core_imports = ki;
     lkl_core_kabi = kabi;
+    if (argc == 2 && strcmp(argv[1], "k1_native_recv_halt") == 0) {
+        CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
+        CHECK(lkl_host_irq_configure(4) == 0);
+        test_k1_native_recv_halt();
+        printf("{\"test\":\"k1_native_recv_halt\",\"checks\":%d,\"failures\":%d}\n", g_checks, g_fail);
+        fflush(stdout);
+        _exit(g_fail ? 1 : 0);
+    }
 
     test_xlate();
     CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
@@ -3016,6 +3073,7 @@ int main(void)
     test_admission_fini_race();
     test_dead_queued_and_running();
     test_dead_direct_inflight();
+    test_k1_native_recv_halt();
     test_stop_busy_strand();
 
 

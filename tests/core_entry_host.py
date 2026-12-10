@@ -24,6 +24,8 @@ def main():
     parser.add_argument('--pf-lease', action='store_true', help='exercise PS5 PF long-hold telemetry with host mocks (requires --smp)')
     parser.add_argument('--pf-stacks', action='store_true', help='also enable the legacy profiling stack requester')
     parser.add_argument('--log-only', action='store_true', help='exercise LOG_READ control validation only')
+    parser.add_argument('--k1-net-halt', action='store_true', help='run only the K1 native-net HALT ordering regression')
+    parser.add_argument('--asan', action='store_true', help='instrument the host fixture with ASan/UBSan')
     parser.add_argument('output', nargs='?', type=Path)
     args = parser.parse_args()
     if args.pf_lease and not args.smp:
@@ -32,6 +34,8 @@ def main():
         parser.error('--pf-stacks requires --pf-lease')
     if args.log_only and (args.smp or args.pf_lease):
         parser.error('--log-only cannot be combined with SMP/PF lease')
+    if args.k1_net_halt and (args.smp or args.pf_lease or args.log_only):
+        parser.error('--k1-net-halt requires the ordinary non-PF K1 fixture')
     cc = os.environ.get('CORE_CC', 'gcc')
     with tempfile.TemporaryDirectory(prefix='core-entry-host-') as tmp:
         exe = str(Path(tmp) / 'core_entry_host')
@@ -45,6 +49,8 @@ def main():
                *[str(ROOT / 'core/vec' / s) for s in VEC_SOURCES],
                str(ROOT / 'core/host/host_ft.c'), str(ROOT / 'core/host/host_mw.c'),
                str(ROOT / 'tests/core_entry_host.c'), str(ROOT / 'tests/core_entry_k1_host.c'), '-pthread', '-o', exe]
+        if args.asan:
+            cmd[1:1] = ['-fsanitize=address,undefined', '-fno-omit-frame-pointer']
         if args.pf_lease:
             cmd = [cc, '-O1', '-g', '-std=gnu11', '-fno-builtin', '-fvisibility=hidden',
                    '-DLKL_CORE_TEST=1', '-DLKL_SMP=1', '-DLKL_PF=1',
@@ -63,7 +69,7 @@ def main():
         if build.returncode == 0:
             started = time.time()
             try:
-                run = subprocess.run([exe], capture_output=True, text=True, timeout=120)
+                run = subprocess.run([exe] + (['k1-net-halt'] if args.k1_net_halt else []), capture_output=True, text=True, timeout=120)
                 record.update(exit=run.returncode, timed_out=False, output=run.stdout + run.stderr)
             except subprocess.TimeoutExpired as e:
                 record.update(exit=None, timed_out=True, output=(e.stdout or b'').decode(errors='replace'))

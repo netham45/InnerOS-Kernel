@@ -344,6 +344,8 @@ lkl_pf_on(uint64_t t)
         (__atomic_load_n(&pf_bank_for(w)->records.tickets, __ATOMIC_RELAXED) &
          ~PF_COUNT_MASK) == PF_EPOCH(w);
 }
+static int pf_claim(struct pf_admission *a, uint64_t w);
+
 /* The first half of a bank is lossless; publish the onset for the analyzer. */
 static int
 pf_thinning(struct pf_bank *bank, uint64_t w)
@@ -377,14 +379,20 @@ static int
 pf_thin_record(struct pf_bank *bank, uint64_t w, uint32_t kind, uint32_t tid,
                uint64_t t0, uint64_t t1)
 {
+    int drop = 0;
+
     if ((kind != PF_ID_TOKEN_SPAN && kind != PF_ID_WAIT_OUT &&
          kind != PF_ID_WAIT_PATH) || t1 < t0 || t1 - t0 >= PF_KEEP_LONG_NS ||
-        !pf_thinning(bank, w) ||
-        t0 < __atomic_load_n(&bank->sampled_at, __ATOMIC_RELAXED) ||
-        pf_thin_keep(tid, t0, t1))
+        pf_claim(&bank->paths, w) < 0)
         return 0;
-    __atomic_fetch_add(&bank->thinned, 1, __ATOMIC_RELAXED);
-    return 1;
+    if (pf_thinning(bank, w) &&
+        t0 >= __atomic_load_n(&bank->sampled_at, __ATOMIC_RELAXED) &&
+        !pf_thin_keep(tid, t0, t1)) {
+        __atomic_fetch_add(&bank->thinned, 1, __ATOMIC_RELAXED);
+        drop = 1;
+    }
+    __atomic_fetch_add(&bank->paths.finished, 1, __ATOMIC_RELEASE);
+    return drop;
 }
 
 int
@@ -392,22 +400,33 @@ lkl_pf_sample_bundle(uint64_t t0, uint64_t t1, unsigned ordinal, int error)
 {
     uint64_t w;
     struct pf_bank *bank;
+    int keep;
 
     if (error || (t1 >= t0 && t1 - t0 >= PF_KEEP_LONG_NS))
         return 1;
     if (!pf_sample_window(t0, &w) && !pf_sample_window(t1, &w))
         return 1;
     bank = pf_bank_for(w);
-    return !pf_thinning(bank, w) || (ordinal & (PF_THIN_FACTOR - 1)) == 0;
+    if (pf_claim(&bank->paths, w) < 0)
+        return 1;
+    keep = !pf_thinning(bank, w) || (ordinal & (PF_THIN_FACTOR - 1)) == 0;
+    __atomic_fetch_add(&bank->paths.finished, 1, __ATOMIC_RELEASE);
+    return keep;
 }
 
 void
 lkl_pf_sample_drop(uint64_t t, unsigned count)
 {
     uint64_t w;
+    struct pf_bank *bank;
 
-    if (pf_sample_window(t, &w))
-        __atomic_fetch_add(&pf_bank_for(w)->thinned, count, __ATOMIC_RELAXED);
+    if (!pf_sample_window(t, &w))
+        return;
+    bank = pf_bank_for(w);
+    if (pf_claim(&bank->paths, w) < 0)
+        return;
+    __atomic_fetch_add(&bank->thinned, count, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&bank->paths.finished, 1, __ATOMIC_RELEASE);
 }
 
 
