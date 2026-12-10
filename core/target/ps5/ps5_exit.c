@@ -4,7 +4,6 @@
 #include "ps5_exit.h"
 #include "ps5_fw.h"
 #include "lkl_keep.h"
-#include "lkl_kabi.h"
 #include "lkl_kimports.h"
 #include "lkl_host.h"
 #include "ps5_ram.h"
@@ -12,7 +11,6 @@
 #include <stddef.h>
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
-extern struct lkl_kabi lkl_core_kabi;
 extern int ps5_halt_bounded(void *td, unsigned timeout_ms);          /* ps5_stage.c, shared with FINI */
 extern int ps5_exit_halt_needed(void);                                 /* ps5_stage.c: like ps5_halt_needed(), but a core that never booted stays as it is */
 extern volatile void *ps5_teardown_td;                                /* ps5_adapt.c: this thread's bounded sleeps are not interruptible */
@@ -27,7 +25,6 @@ static struct {
     unsigned bound;
     unsigned armed;
     unsigned trace_seq;
-    unsigned trace_error;
     unsigned inside;                    /* threads currently inside the handler body */
     unsigned ran;
     int last_errno;
@@ -92,67 +89,17 @@ static void *curthread(void)
 #endif
 }
 
-/* A separate kernel open for every stage works on both the exiting controller's
- * thread and the device-finalizer's kproc thread (their fd tables differ).
- * Never hold a descriptor across a teardown boundary.  A failed trace is
- * diagnostic only: it must not strand the donor's process_exit handler. */
+/* These records go through the core printf ring and its TCP collector.
+ * No filesystem call is safe once the controller is in process_exit. */
 void ps5_exit_trace_step(unsigned step, int detail)
 {
 #ifndef PS5_HOST_TEST
-    static const char path[] = "/data/inneros/native/log/exit-steps.bin";
-    struct {
-        unsigned magic, sequence, stage;
-        int detail;
-        unsigned state, reserved;
-        ps5_u64 tsc;
-    } record;
-    struct { const void *base; unsigned long len; } iov;
-    unsigned long long uio[16] = {0};
-    const struct lkl_kabi *k = &lkl_core_kabi;
-    void *td;
-    unsigned seq;
-    int fd, e;
-
     if (!__atomic_load_n(&ex.inside, __ATOMIC_ACQUIRE))
         return;
-    seq = __atomic_fetch_add(&ex.trace_seq, 1u, __ATOMIC_RELAXED);
-    td = curthread();
-    if (td == NULL || k->sizeof_uio == 0 || k->sizeof_uio > sizeof(uio) ||
-        k->uio_uio_iov == LKL_KABI_ABSENT || k->uio_uio_iovcnt == LKL_KABI_ABSENT ||
-        k->uio_uio_offset == LKL_KABI_ABSENT || k->uio_uio_resid == LKL_KABI_ABSENT ||
-        k->uio_uio_segflg == LKL_KABI_ABSENT || k->uio_uio_td == LKL_KABI_ABSENT ||
-        lkl_core_imports.kern_openat == NULL || lkl_core_imports.kern_pwritev == NULL ||
-        lkl_core_imports.kern_fsync == NULL || lkl_core_imports.kern_close == NULL)
-        return;
-    e = lkl_core_imports.kern_openat(td, -100, path, (int)k->k_UIO_SYSSPACE,
-                                     seq == 0 ? 0x601 : 0x201, 0600); /* O_WRONLY|O_CREAT, first record O_TRUNC */
-    if (e != 0)
-        goto failed;
-    fd = (int)*(const long *)((const char *)td + k->thread_td_retval);
-    record.magic = 0x58454b4c;       /* "LKEX" in little endian */
-    record.sequence = seq;
-    record.stage = step;
-    record.detail = detail;
-    record.state = lkl_ld32(&lkl_keep.state);
-    record.reserved = 0;
-    record.tsc = __builtin_ia32_rdtsc();
-    iov.base = &record;
-    iov.len = sizeof(record);
-    *(const void **)((char *)uio + k->uio_uio_iov) = &iov;
-    *(int *)((char *)uio + k->uio_uio_iovcnt) = 1;
-    *(ps5_u64 *)((char *)uio + k->uio_uio_offset) = (ps5_u64)seq * sizeof(record);
-    *(ps5_u64 *)((char *)uio + k->uio_uio_resid) = sizeof(record);
-    *(int *)((char *)uio + k->uio_uio_segflg) = (int)k->k_UIO_SYSSPACE;
-    *(void **)((char *)uio + k->uio_uio_td) = td;
-    e = lkl_core_imports.kern_pwritev(td, fd, uio, (ps5_u64)seq * sizeof(record));
-    if (e == 0 && *(ps5_u64 *)((char *)uio + k->uio_uio_resid) != 0)
-        e = 5;                      /* EIO: never claim a partial record was flushed */
-    if (e == 0)
-        e = lkl_core_imports.kern_fsync(td, fd, 0);
-    (void)lkl_core_imports.kern_close(td, fd);
-failed:
-    if (e != 0 && __atomic_exchange_n(&ex.trace_error, 1u, __ATOMIC_RELAXED) == 0)
-        lkl_printf("ps5: process_exit: durable trace failed at step %u errno %d\n", step, e);
+    unsigned seq = __atomic_fetch_add(&ex.trace_seq, 1u, __ATOMIC_RELAXED);
+    lkl_printf("ps5: exit-step seq=%u step=%u detail=%d state=%u tsc=%llu\n",
+               seq, step, detail, lkl_ld32(&lkl_keep.state),
+               (unsigned long long)__builtin_ia32_rdtsc());
 #else
     (void)step;
     (void)detail;
@@ -250,7 +197,6 @@ int ps5_exit_bind(const struct ps5_bases *b, void *td)
             return 2;
         ex.ran = 0;
         ex.trace_seq = 0;
-        ex.trace_error = 0;
         ex.last_errno = 0;
         __atomic_store_n(&ex.armed, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&ex.controller, proc, __ATOMIC_RELEASE);
@@ -263,7 +209,6 @@ int ps5_exit_bind(const struct ps5_bases *b, void *td)
     ex.ran = 0;
     ex.last_errno = 0;
     ex.trace_seq = 0;
-    ex.trace_error = 0;
     tag = env->reg(event_name, ps5_exit_handler, event_meta, &ex, PS5_EXIT_PRIORITY);
     if (tag == NULL) {
         ex.controller = NULL;

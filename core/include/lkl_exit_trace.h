@@ -1,5 +1,5 @@
-/* Durable PS5 forced-exit trace stage numbers.  Each 32-byte record in
- * /data/inneros/native/log/exit-steps.bin is fsynced before the next stage. */
+/* PS5 forced-exit trace stage numbers, emitted into the core log ring and
+ * forwarded over TCP rather than written on the exiting controller's disk. */
 #ifndef LKL_EXIT_TRACE_H
 #define LKL_EXIT_TRACE_H
 
