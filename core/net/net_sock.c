@@ -1286,7 +1286,7 @@ op_recv(struct net_sock *s, struct lkl_host_socket_request *r)
     if (trunc)
         flags &= ~FB_MSG_TRUNC;
     zero(uiob, sizeof(uiob));
-    *(void **)(uiob + KB->uio_uio_iov) = r->iov != NULL ? r->iov : &iov;
+    *(void **)(uiob + KB->uio_uio_iov) = r->iov != NULL ? (void *)r->iov : (void *)&iov;
     *(int *)(uiob + KB->uio_uio_iovcnt) = r->iov != NULL ? (int)r->iovcnt : 1;
     *(long long *)(uiob + KB->uio_uio_offset) = 0;
     *(long *)(uiob + KB->uio_uio_resid) = (long)cap;
