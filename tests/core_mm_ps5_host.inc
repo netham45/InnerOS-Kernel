@@ -4206,7 +4206,7 @@ static void test_dmap_wb(void)
     }
     /* an entry that is neither UC nor write-back (write-through) is not ours to switch: refused */
     *slot_lvl(pm, dva + G, 1) = (PA + G) | base | (1ull << 3);
-    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && lkl_target_ram_direct(2 * G, &kva) == -1 && *slot_lvl(pm, dva, 1) == e0);
+    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && lkl_target_ram_direct(2 * G - (96ull << 20), &kva) == -1 && *slot_lvl(pm, dva, 1) == e0);
     CHECK(ps5_ram_return() == 0);
     *slot_lvl(pm, dva + G, 1) = e1;
     /* already write-back: nothing to switch, nothing to restore, no flush */
@@ -5046,6 +5046,12 @@ int main(int argc, char **argv)
     lkl_core_imports = ki;
     lkl_core_kabi = kabi;
     CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
+    /* The fail-closed pool guard needs a readable Sony model even for the
+     * suite's initial host RAM reservation. */
+    fake_text = calloc(1, 0x3b00000);
+    ps5_ptpool_bind((unsigned long long)(uintptr_t)fake_text);
+    pool_setup(4096, 3879);
+    bind_model();
     lkl_core_host_ops.shmem_init(RAM_BYTES);
     CHECK(lkl_core_host_ops.shmem_mmap((void *)0x50000000, 0, RAM_BYTES, LKL_PROT_READ | LKL_PROT_WRITE) != NULL);
     CHECK(lkl_ram_nframes == RAM_BYTES / 4096);
@@ -5058,7 +5064,6 @@ int main(int argc, char **argv)
         lkl_ram_frame[i].pa = RAM_PA + (unsigned long long)i * 4096;
         lkl_ram_frame[i].page = &descs[i / 4];
     }
-    bind_model();
     if (argc == 2 && strcmp(argv[1], "--pt-pressure") == 0) {
         bind_donation_model();
         ps5_ram_set_bound_check(test_bound_yes);

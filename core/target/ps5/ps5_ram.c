@@ -2287,6 +2287,8 @@ void ps5_ram_exit_cleanup(int halt_errno)
     ps5_exit_trace_step(PS5_EX_EXPORTS_END, 0);
     ps5_ram_quiesce_reset();
     ps5_dmem_drop_all();                     /* the controller is gone: the kernel frees its direct memory right after this handler */
+    if (halt_errno == 0)
+        (void)ps5_ram_ptres_release();          /* never return the donated pages while Sony still holds reserve nodes */
     ps5_exit_trace_step(PS5_EX_DMEM_END, 0);
     dmap_wb_restore();                       /* a crash or kill: the kernel frees the donor's direct memory right after this handler whatever HALT said, so the DMAP alias goes back to UC NOW (a guest that did not stop is already declared DEAD); the TABLE stays when HALT failed */
     ps5_exit_trace_step(PS5_EX_DMAP_END, 0);
