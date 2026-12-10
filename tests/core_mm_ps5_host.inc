@@ -4240,7 +4240,7 @@ static void test_host_mem_dmap(void)
     ktree = pm;
     memset(kmodel.hdr, 0, sizeof(kmodel.hdr));
     *(unsigned long long *)(kmodel.hdr + 0x20) = (unsigned long long)(uintptr_t)pm->pml4;
-    pool_setup(0, 0);
+    pool_setup(4096, 3879);
     memset(&td, 0, sizeof(td));
     td.proc = &pr;
     for (i = 0; i < DON_SIZE; i += 16384)
@@ -4537,6 +4537,7 @@ static void test_leaf_projection(void)
     struct spmap *pm;
     struct ps5_raw rr = { st_alloc, st_unwire, st_free, st_zero, st_qenter, st_qremove, st_sleep };
     lkl_u32 c[4], c0[4];
+    struct ps5_ptres_plan reserve_plan;
     unsigned long i;
     unsigned long long granule = 0;
 
@@ -4548,6 +4549,9 @@ static void test_leaf_projection(void)
     lkl_ram_nframes = 2048;
     ps5_ram_bind((unsigned long long)(unsigned long)fake_text), ps5_ptpool_bind((unsigned long long)(unsigned long)fake_text);
     pool_setup(4096, PS5_PTPOOL_FLOOR + 2000);
+    CHECK(ps5_ptres_plan(0x700000000ull, 4ull << 20, &reserve_plan) == 0);
+    memset(fake_text + 0x39afd90ull + (unsigned long long)PS5_PT_EXT_DOMAIN * 0x68, 0, 0x68);
+    CHECK(ps5_ptres_install(&reserve_plan) == 0);
     ps5_adapt_bind(&rr);
     st_next = 0;
     allow_scratch = 1;
@@ -4620,6 +4624,7 @@ static void test_leaf_projection(void)
     CHECK(mm_map2m(mm, LB, 0, R | W) == 0 && mm_map2m(mm, LB + MB2, 512, R) == 0);
     CHECK(mm_release_all(mm) == 0 && pm->resident == 0 && VIOLATIONS() == 0 && v_leak == 0);
     CHECK(mm_map2m(mm, LB, 0, R) == 0 || 1);
+    CHECK(lkl_mm_vmproj_destroy(vp[0]) == 0 && ps5_ptres_remove() == 0);
     allow_scratch = 0;
     lkl_ram_frame = saved;
     lkl_ram_nframes = saved_n;

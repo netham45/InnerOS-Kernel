@@ -84,7 +84,7 @@ def main():
             except subprocess.TimeoutExpired as e:
                 rc, out, err, timed_out = -9, e.stdout or "", e.stderr or "", True
             runs.append({"exit": rc, "timed_out": timed_out, "seconds": round(time.time() - t0, 2),
-                         "stdout": out.strip().splitlines() if a.fault_bench else out.strip().splitlines()[-1:], "stderr_tail": err.strip().splitlines()[-5:]})
+                         "stdout": out.strip().splitlines() if a.fault_bench else out.strip().splitlines()[-1:], "stderr_tail": err.strip().splitlines()[-80:]})
     rec = {"test": "core_mm_host" + ("_ps5" if a.ps5 else ""), "build_exit": b.returncode, "build_stderr": b.stderr[-12000:], "runs": runs,
            "ok": b.returncode == 0 and bool(runs) and all(r["exit"] == 0 and not r["timed_out"] for r in runs)}
     with open(os.path.join(OUT, "result_ps5.json" if a.ps5 else "result.json"), "w") as f:
