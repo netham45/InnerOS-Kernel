@@ -104,6 +104,8 @@ virgl_anchor_open(struct gpu_dev *g)
     if (e == 0)
         e = vt_probe_submit_status(g, &g->virgl_anchor);
     if (e == 0)
+        e = vt_probe_transfer_status(g, &g->virgl_anchor);
+    if (e == 0)
         e = vt_probe_retirement(g, &g->virgl_anchor);
     if (e == 0)
         e = vt_get_capset_id(g, &g->virgl_anchor, 1, buf, sizeof(buf), &len);
@@ -1426,6 +1428,11 @@ virgl_transfer(struct gpu_dev *g, struct gpu_job *j, int readback)
             }
     }
     dev_free(data);
+    if ((e == GB_EINVAL || e == GB_ENOMEM) && watch_arm(g, c) == 0) {
+        job_err(g, j, e == GB_ENOMEM ? VGPU_RESP_ERR_OUT_OF_MEMORY :
+                VGPU_RESP_ERR_INVALID_PARAMETER);
+        return;
+    }
     if (e != 0 || watch_arm(g, c) != 0) {
         GPU_IO_ERR(g);
         ctx_lose(g, c);
@@ -1474,6 +1481,8 @@ gpu_virgl_readback_connect(struct gpu_dev *g, struct vt_conn *c)
         GST_ADD(g, connects, 1);                     /* counted like the anchor's and the writers' connections: the VM proof of one persistent reader reads it */
     if (e == 0)
         e = vt_handshake(g, c);
+    if (e == 0)
+        e = vt_probe_transfer_status(g, c);
     if (e == 0)
         e = vt_get_capset_id(g, c, 1, cap, sizeof(cap), &len);
     if (e == 0) {

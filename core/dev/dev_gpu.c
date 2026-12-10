@@ -1783,6 +1783,8 @@ do_ctx_create(struct gpu_dev *g, struct gpu_job *j)
     if (e == 0 && c->capset_id != GPU_CAPSET_ID)
         e = vt_probe_submit_status(g, &c->c);
     if (e == 0 && c->capset_id != GPU_CAPSET_ID)
+        e = vt_probe_transfer_status(g, &c->c);
+    if (e == 0 && c->capset_id != GPU_CAPSET_ID)
         e = vt_probe_retirement(g, &c->c);
     if (e == 0)
         GPU_CREATE_STAGE(capset);

@@ -311,6 +311,7 @@ _Static_assert(sizeof(struct vgpu_hdr) == 24 && sizeof(struct vgpu_ctx_create) =
 #define VT_CMD_STAGING_RELEASE   0x108u /* [global id, offset lo, hi, bytes] -> [errno]; after TO_HOST sync wait */
 #define VT_CMD_SUBMIT_STATUS     0x109u /* optional after virgl SUBMIT_CMD2: only on GET_PARAM(0x10A2) valid=1,value=1 */
 #define VT_PARAM_SUBMIT_STATUS  0x10A2u /* GET_PARAM: valid=1,value=1 gates ordered SUBMIT_STATUS (0x109) */
+#define VT_PARAM_TRANSFER_STATUS 0x10A6u /* GET_PARAM opts this connection into one status word after each GET/PUT; GET bytes follow only on success */
 #define GPU_VIRGL_SUBMIT_REJECTED 0x10000 /* local per-command renderer error, never a wire errno */
 #define GPU_VIRGL_SUBMIT_PENDING  0x10001 /* local: the stream is sent up to a point and waits for its SUBMIT_STATUS reply (async status); never a wire errno */
 #define VT_PARAM_MAX_TIMELINE_COUNT 1u
@@ -429,6 +430,7 @@ struct vt_conn {
     u64 probe_deadline_ms;           /* absolute capset 1/2 BOOT probe cutoff; zero on normal connections */
     int long_wait;                  /* set once CONTEXT_INIT went out: from then on a step waits up to gpu_long_wait_ms (not cfg.io_timeout_ms) while the connection is alive */
     int submit_status_supported;    /* opt-in 0x109: probed once after handshake on a virgl connection */
+    int transfer_status_supported;  /* per-connection GET/PUT status, required for virgl sockets */
     struct vt_fixed fixed;
     int (*settle)(struct gpu_dev *g, struct vt_conn *c);     /* legacy synchronous caller: finish the ordered transaction before touching its wire */
 #if LKL_PF
@@ -509,6 +511,7 @@ int  vt_res_unref(struct gpu_dev *g, struct vt_conn *c, u32 res_id);
 int  vt_ping(struct gpu_dev *g, struct vt_conn *c);
 int  vt_probe_import(struct gpu_dev *g, struct vt_conn *c, int *supported);  /* GET_PARAM(RESOURCE_IMPORT); *supported = 1 only when the server says so AND the m_get2 import exists */
 int  vt_probe_submit_status(struct gpu_dev *g, struct vt_conn *c); /* old-server EOF/timeout reconnects without querying 0x109 */
+int  vt_probe_transfer_status(struct gpu_dev *g, struct vt_conn *c);
 /* RESOURCE_IMPORT: sends `fd` (a descriptor of the kproc table; it stays ours) with the command; *status = the server's errno (0 = imported).  A nonzero RETURN means the connection broke. */
 int  vt_res_import(struct gpu_dev *g, struct vt_conn *c, u32 res_id, u64 size, int fd, u32 *status);
 struct vt_virgl_layout {

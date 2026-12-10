@@ -855,6 +855,23 @@ vt_probe_submit_status(struct gpu_dev *g, struct vt_conn *c)
     return e;
 }
 
+int
+vt_probe_transfer_status(struct gpu_dev *g, struct vt_conn *c)
+{
+    u32 param = VT_PARAM_TRANSFER_STATUS, words = 0, r[2];
+    int e = vt_send_cmd(g, c, VT_CMD_GET_PARAM, &param, 1);
+
+    if (e == 0)
+        e = vt_reply(g, c, VT_CMD_GET_PARAM, 2, &words);
+    if (e == 0 && words != 2)
+        e = GB_EPROTO;
+    if (e == 0)
+        e = vt_recv(g, c, r, sizeof(r));
+    if (e == 0)
+        c->transfer_status_supported = r[0] == 1 && r[1] == 1;
+    return e == 0 && !c->transfer_status_supported ? GB_EPROTO : e;
+}
+
 /* ONE data byte carrying SCM_RIGHTS for `fd` of OUR table, in its own message (FreeBSD control layout: u32 len, int level, int type, the ints at offset 16).  kern_sendit consumes
  * the control mbuf whatever the outcome, so every attempt builds a new one. */
 static int
@@ -1669,6 +1686,14 @@ vt_virgl_xfer(struct gpu_dev *g, struct vt_conn *c, const struct vgpu_xfer_3d *c
 
     if (e == 0 && !readback)
         e = vt_send(g, c, data, bytes);
+    if (e == 0 && c->transfer_status_supported) {
+        u32 status;
+        e = vt_recv(g, c, &status, sizeof(status));
+        if (e == 0 && status > 4095)
+            e = GB_EPROTO;
+        if (e == 0 && status)
+            return status;
+    }
     if (e == 0 && readback)
         e = vt_recv(g, c, data, bytes);
     return e;
