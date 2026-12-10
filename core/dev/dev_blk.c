@@ -1198,8 +1198,15 @@ blk_piece_take(struct dev_blk *b, struct blk_piece *piece)
             continue;
         part = b->be.part_at(b->be.ctx, j->io.sector * 512 + j->fan_next_byte,
                              &available);
-        if (part >= b->be.stripe_parts || available == 0 ||
-            b->part_queues[part].piece_owner != NULL)
+        if (part >= b->be.stripe_parts || available == 0) {
+            /* Bad geometry must fail the parent, not leave it waiting for a
+             * stripe which can never be taken. Already issued pieces drain. */
+            if (j->fan_error == DEV_BLK_STATUS_OK)
+                j->fan_error = DEV_BLK_STATUS_IOERR;
+            j->fan_next_byte = j->fan_bytes;
+            continue;
+        }
+        if (b->part_queues[part].piece_owner != NULL)
             continue;
         piece->job = j;
         piece->part = part;
@@ -1569,7 +1576,7 @@ blk_worker(void *arg)
             blk_done(b);
             continue;
         }
-        if (b->close_req == 1) {
+        if (b->close_req == 1 && b->readers == 0 && b->writers == 0) {
             lkl_mw_found(&mw, &b->kick);
             b->close_req = 2;
             lkl_host_hlock_unlock(b->lock);
@@ -1751,21 +1758,31 @@ blk_worker(void *arg)
                 }
             }
 #endif
-            u64 first_available;
-            u32 first_part;
+            u64 first_available = 0;
+            u64 offset = job->io.sector * 512;
+            u32 length = job->is_read ? job->read_bytes : job->write_bytes;
+            u32 first_part = 0;
 
-            lkl_host_hlock_lock(b->lock);
-            first_part = b->be.part_at != NULL ?
-                         b->be.part_at(b->be.ctx, job->io.sector * 512, &first_available) : 0;
-            lkl_host_hlock_unlock(b->lock);
-            if (b->be.part_at != NULL &&
-                first_part < b->be.stripe_parts && first_available != 0 &&
-                first_available < (job->is_read ? job->read_bytes : job->write_bytes) &&
-                !(b->swap_cache && job->is_read))
-                st = blk_fanout(worker, job);
-            else
-                st = b->swap_cache && job->is_read ?
-                     blk_swap_read(worker, job) : blk_backend_request(b, job, &job->io);
+            /* The backend rejects an invalid whole request before touching
+             * any guest buffer. Never split one into a valid first stripe and
+             * an impossible next stripe (nor call part_at past capacity). */
+            if (job->io.sector > (0x7fffffffffffffffull >> 9) ||
+                offset > b->be.capacity || length > b->be.capacity - offset) {
+                st = blk_backend_request(b, job, &job->io);
+            } else {
+                if (b->be.part_at != NULL) {
+                    lkl_host_hlock_lock(b->lock);
+                    first_part = b->be.part_at(b->be.ctx, offset, &first_available);
+                    lkl_host_hlock_unlock(b->lock);
+                }
+                if (b->be.part_at != NULL &&
+                    first_part < b->be.stripe_parts && first_available != 0 &&
+                    first_available < length && !(b->swap_cache && job->is_read))
+                    st = blk_fanout(worker, job);
+                else
+                    st = b->swap_cache && job->is_read ?
+                         blk_swap_read(worker, job) : blk_backend_request(b, job, &job->io);
+            }
         }
         ft_done = lkl_ft_tsc();
         if (b->part_writer != NULL && !job->is_read && !job->is_flush) {
@@ -2078,7 +2095,14 @@ blk_shutdown(struct dev_vdev *dev)
             lkl_printf("ps5: blk wb drained: live_left=%u written_bytes=%llu of cached_bytes=%llu (%llu at begin) deferred_write_errors=%u waited_ms<=%u -> %s\n", live1, (unsigned long long)wbytes1,
                        (unsigned long long)cbytes, (unsigned long long)wbytes0, errs, waited + 100, live1 == 0 && errs == 0 && wbytes1 == cbytes ? "OK" : "INCOMPLETE");
         }
+        /* Stop admission before requesting close: an in-flight stripe still
+         * owns its guest destination and backend descriptors until its parent
+         * has observed every piece's completion. */
         lkl_host_hlock_lock(b->lock);
+        b->stopping = 1;
+        blk_drop_queue(b, &b->small_reads);
+        blk_drop_queue(b, &b->reads);
+        blk_drop_queue(b, &b->writes);
         b->close_req = 1;
         lkl_host_hlock_unlock(b->lock);
         blk_kick(b);
@@ -2086,9 +2110,6 @@ blk_shutdown(struct dev_vdev *dev)
     }
     lkl_host_hlock_lock(b->lock);
     b->stopping = 1;
-    blk_drop_queue(b, &b->small_reads); /* stop cannot dispatch a new guest page fault */
-    blk_drop_queue(b, &b->reads);        /* drop queued work: the guest is gone */
-    blk_drop_queue(b, &b->writes);
     lkl_host_hlock_unlock(b->lock);
     blk_kick(b);
     for (i = 0; i < n; i++) {

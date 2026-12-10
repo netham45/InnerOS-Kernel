@@ -2743,6 +2743,219 @@ static void t_striped_part_writers_and_short_read(void)
     }
 }
 
+/* Keep a fanned-out read in kern_preadv while HALT tears down the device.
+ * Closing the part descriptors before its pieces finish causes EBADF and can
+ * race guest DMA with the backend's destruction. */
+static void *release_halted_read(void *unused)
+{
+    (void)unused;
+    usleep(100000);
+    CHECK_EQ(g_close_count, 0);
+    CHECK(atomic_load(&g_host_reads_active) > 0);
+    atomic_store(&g_read_gate_off, -1);
+    return NULL;
+}
+
+static void t_halt_during_fanned_read(void)
+{
+    enum { PARTS = 8, STRIPE = 65536, SPAN = PARTS * STRIPE };
+    struct drv d;
+    lkl_s32 fds[PARTS];
+    struct lkl_boot_stripe_set set = {
+        .size = SPAN, .part_count = PARTS, .stripe_bytes = STRIPE, .fds = fds,
+    };
+    struct lkl_boot_disk disk = {
+        .fd = 4, .flags = LKL_BOOT_F_DISK_STRIPED,
+        .size = SPAN, .stripe_sets = &set, .stripe_set_count = 1,
+    };
+    char path[] = "/tmp/lkl-stripe-halt-XXXXXX";
+    pthread_t release;
+    struct blkreq r;
+    uint32_t bytes = SPAN;
+    void *dst;
+    int id = -1;
+    long until;
+
+    reset_mocks();
+    for (int i = 0; i < PARTS; i++) {
+        int fd = mkstemp(path);
+        CHECK(fd >= 0);
+        CHECK_EQ(unlink(path), 0);
+        CHECK_EQ(ftruncate(fd, STRIPE), 0);
+        g_files[4 + i] = (struct mock_file){ .real_fd = fd, .refs = 1 };
+        fds[i] = 4 + i;
+        memcpy(path, "/tmp/lkl-stripe-halt-XXXXXX", sizeof(path));
+    }
+    CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
+    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 1, &id), 0);
+    drv_probe(&d, 0, 1, 1024);
+    dst = arena_alloc(SPAN);
+    atomic_store(&g_read_gate_off, -2);
+    r = blk_submit(&d, 0, 0, 1, &dst, &bytes, 1);
+    drv_notify(&d, 0);
+    until = now_ms() + 1500;
+    while (atomic_load(&g_host_reads_active) < PARTS && now_ms() < until)
+        usleep(1000);
+    CHECK_EQ(g_host_reads_active, PARTS);
+    CHECK_EQ(*r.status, 0xaa);
+    /* The younger overlapping write is queued behind this read. Keep it
+     * above the write-back max request so both harness builds leave its
+     * transport head outstanding until DEAD cancels it. */
+    void *cancel_src = arena_alloc(2 * STRIPE);
+    uint32_t cancel_bytes = 2 * STRIPE;
+    memset(cancel_src, 0x5d, cancel_bytes);
+    struct blkreq cancelled = blk_submit(&d, 1, 0, 1, &cancel_src, &cancel_bytes, 0);
+    drv_notify(&d, 0);
+    CHECK_EQ(*cancelled.status, 0xaa);
+    CHECK_EQ(g_write_calls, 0);
+    atomic_store(&g_dead, 1);
+    CHECK_EQ(pthread_create(&release, NULL, release_halted_read, NULL), 0);
+    end();
+    CHECK_EQ(pthread_join(release, NULL), 0);
+    CHECK_EQ(g_host_reads_active, 0);
+    CHECK_EQ(g_close_count, PARTS);
+    CHECK_EQ(*r.status, 0);
+    CHECK_EQ(__atomic_load_n(&d.q[0].used->idx, __ATOMIC_ACQUIRE), 1);
+    CHECK_EQ(*cancelled.status, 0xaa);
+    CHECK_EQ(g_write_calls, 0);
+    uint8_t original[4096];
+    CHECK_EQ(pread(g_files[4].real_fd, original, sizeof(original), 0), sizeof(original));
+    for (size_t j = 0; j < sizeof(original); j++)
+        CHECK_EQ(original[j], 0);
+    atomic_store(&g_dead, 0);
+    for (int i = 0; i < PARTS; i++) {
+        CHECK_EQ(g_files[4 + i].refs, 1);
+        close(g_files[4 + i].real_fd);
+        g_files[4 + i].real_fd = -1;
+    }
+}
+
+/* Parallel reads of separate guest buffers share physical stripes. A failed
+ * piece or EOF must not shift the next piece into the wrong guest offset. */
+static void t_concurrent_fanned_reads(void)
+{
+    enum { PARTS = 8, STRIPE = 65536, SPAN = 2 * PARTS * STRIPE,
+           READS = 24, BYTES = 2 * STRIPE };
+    struct drv d;
+    lkl_s32 fds[PARTS];
+    struct lkl_boot_stripe_set set = {
+        .size = SPAN, .part_count = PARTS, .stripe_bytes = STRIPE, .fds = fds,
+    };
+    struct lkl_boot_disk disk = {
+        .fd = 4, .flags = LKL_BOOT_F_DISK_STRIPED,
+        .size = SPAN, .stripe_sets = &set, .stripe_set_count = 1,
+    };
+    struct blkreq requests[READS], past_end, eof, failed;
+    uint8_t *buffers[READS], *invalid, *tail, *bad;
+    char path[] = "/tmp/lkl-stripe-read-XXXXXX";
+    uint32_t lengths[2] = { 3 * STRIPE / 2, STRIPE / 2 }, bytes = BYTES;
+    int id = -1;
+
+    reset_mocks();
+    for (int p = 0; p < PARTS; p++) {
+        uint8_t stripe[STRIPE];
+        int fd = mkstemp(path);
+        CHECK(fd >= 0);
+        CHECK_EQ(unlink(path), 0);
+        for (int block = 0; block < 2; block++) {
+            for (int j = 0; j < STRIPE; j++)
+                stripe[j] = pat((size_t)(block * PARTS + p) * STRIPE + j);
+            CHECK_EQ(pwrite(fd, stripe, STRIPE, block * STRIPE), STRIPE);
+        }
+        g_files[4 + p] = (struct mock_file){ .real_fd = fd, .refs = 1 };
+        fds[p] = 4 + p;
+        memcpy(path, "/tmp/lkl-stripe-read-XXXXXX", sizeof(path));
+    }
+    CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
+    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 1, &id), 0);
+    drv_probe(&d, 0, 1, 1024);
+    atomic_store(&g_read_delay_all_us, 1500);
+    for (int i = 0; i < READS; i++) {
+        void *iov[2];
+        buffers[i] = arena_alloc(BYTES + 64);
+        memset(buffers[i], 0xa5, BYTES + 64);
+        iov[0] = buffers[i] + 32;
+        iov[1] = buffers[i] + 32 + lengths[0];
+        requests[i] = blk_submit(&d, 0, (uint64_t)(i % 15) * STRIPE / 512,
+                                 2, iov, lengths, 1);
+    }
+    drv_notify(&d, 0);
+    CHECK(drv_wait_used(&d, 0, READS, 5000));
+    CHECK(atomic_load(&g_host_reads_peak) >= 2);
+    for (int i = 0; i < READS; i++) {
+        size_t start = (size_t)(i % 15) * STRIPE;
+        CHECK_EQ(*requests[i].status, 0);
+        int match = 1;
+        for (size_t j = 0; j < BYTES; j++)
+            if (buffers[i][32 + j] != pat(start + j)) {
+                match = 0;
+                break;
+            }
+        CHECK(match);
+        for (int j = 0; j < 32; j++) {
+            CHECK_EQ(buffers[i][j], 0xa5);
+            CHECK_EQ(buffers[i][32 + BYTES + j], 0xa5);
+        }
+    }
+    /* Crossing the advertised end used to finish its first stripe, then
+     * spin forever because part_at(capacity) returns no next piece. */
+    invalid = arena_alloc(BYTES + 64);
+    memset(invalid, 0xa5, BYTES + 64);
+    void *dst = invalid + 32;
+    past_end = blk_submit(&d, 0, (uint64_t)(SPAN - STRIPE) / 512,
+                          1, &dst, &bytes, 1);
+    drv_notify(&d, 0);
+    CHECK(drv_wait_used(&d, 0, READS + 1, 1000));
+    CHECK_EQ(*past_end.status, 1);
+    int unchanged = 1;
+    for (size_t j = 0; j < BYTES + 64; j++)
+        if (invalid[j] != 0xa5) {
+            unchanged = 0;
+            break;
+        }
+    CHECK(unchanged);
+
+    /* EOF halfway into the later stripe: the two guest iovecs cross its
+     * boundary, but only the first half of that stripe receives host data. */
+    CHECK_EQ(ftruncate(g_files[4].real_fd, STRIPE + STRIPE / 2), 0);
+    tail = arena_alloc(BYTES + 64);
+    memset(tail, 0xa5, BYTES + 64);
+    void *eof_iov[2] = { tail + 32, tail + 32 + lengths[0] };
+    eof = blk_submit(&d, 0, (uint64_t)7 * STRIPE / 512,
+                     2, eof_iov, lengths, 1);
+    drv_notify(&d, 0);
+    CHECK(drv_wait_used(&d, 0, READS + 2, 5000));
+    CHECK_EQ(*eof.status, 1);
+    for (size_t j = 0; j < STRIPE; j++)
+        CHECK_EQ(tail[32 + j], pat(7 * STRIPE + j));
+    for (size_t j = 0; j < STRIPE / 2; j++)
+        CHECK_EQ(tail[32 + STRIPE + j], pat(8 * STRIPE + j));
+    for (size_t j = STRIPE + STRIPE / 2; j < BYTES + 32; j++)
+        CHECK_EQ(tail[32 + j], 0xa5);
+
+    bad = arena_alloc(BYTES + 64);
+    memset(bad, 0xa5, BYTES + 64);
+    dst = bad + 32;
+    g_inj_read = (struct inject){ .err = EIO, .count = 1 };
+    failed = blk_submit(&d, 0, 0, 1, &dst, &bytes, 1);
+    drv_notify(&d, 0);
+    CHECK(drv_wait_used(&d, 0, READS + 3, 5000));
+    CHECK_EQ(*failed.status, 1);
+    CHECK_EQ(__atomic_load_n(&d.q[0].used->idx, __ATOMIC_ACQUIRE), READS + 3);
+    for (int j = 0; j < 32; j++) {
+        CHECK_EQ(bad[j], 0xa5);
+        CHECK_EQ(bad[32 + BYTES + j], 0xa5);
+    }
+    atomic_store(&g_read_delay_all_us, 0);
+    end();
+    for (int p = 0; p < PARTS; p++) {
+        CHECK_EQ(g_files[4 + p].refs, 1);
+        close(g_files[4 + p].real_fd);
+        g_files[4 + p].real_fd = -1;
+    }
+}
+
+
 /* A wide parent holds all sixteen parts through the last host call.  The
  * FLUSH and its younger write must wait; one failing piece fails the parent. */
 static void t_wide_stripe_fanout(void)
@@ -3016,9 +3229,28 @@ int main(void)
             t_wide_stripes_preserve_short_read();
         goto finish;
     }
+    if (getenv("DEV_BLK_FANOUT_HALT_ONLY")) {
+        t_halt_during_fanned_read();
+        goto finish;
+    }
+    if (getenv("DEV_BLK_FANOUT_STRESS_ONLY")) {
+        t_concurrent_fanned_reads();
+        goto finish;
+    }
+#ifdef WB_TESTS
+    if (getenv("DEV_BLK_WB_DRAIN_ONLY")) {
+        t_wb_drain_on_shutdown(0, 0);
+        t_wb_drain_on_shutdown(1, 0);
+        t_wb_drain_on_shutdown(0, 1);
+        t_wb_drain_on_shutdown(1, 1);
+        goto finish;
+    }
+#endif
     t_striped_sets();
     t_wide_stripe_fanout();
     t_wide_stripes_preserve_short_read();
+    t_halt_during_fanned_read();
+    t_concurrent_fanned_reads();
     t_striped_part_writers_and_short_read();
     t_disjoint_writes_run_together();
     t_block_event_idx();
