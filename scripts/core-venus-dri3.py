@@ -221,7 +221,7 @@ def main():
     def follow(opts, names):
         return (f'mkdir -p {SERVER}; '
                 f'daemon -f -p {SERVER}/gpud.pid -o {SERVER}/gpud.log env '
-                f'PS5WL_GPUD_TEST_VIRGL=1 PS5WL_VENUS_LINEAR={0 if args.plain_venus_only else 1} EGL_PLATFORM=surfaceless '
+                f'PS5WL_GPUD_TEST_VIRGL=1 EGL_PLATFORM=surfaceless '
                 'MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink LIBGL_ALWAYS_SOFTWARE=true '
                 f'VK_DRIVER_FILES={ICD} '
                 f'{PEER} {SERVER}/gpu-0 {SERVER}/render; '
