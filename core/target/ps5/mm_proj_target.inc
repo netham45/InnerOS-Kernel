@@ -437,7 +437,12 @@ leaf_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
             goto ineligible;
     }
     (void)ps5_pt_need_split(vp->pmap, va, LEAF_BYTES, 1, &upper);
-    if (!ps5_ptres_active() || !ptx_upper_claim(vp, upper)) {
+    if (!ps5_ptres_active()) {
+        ps5_ptres_exhausted();
+        shortage_note();
+        return -E_AGAIN;
+    }
+    if (!ptx_upper_claim(vp, upper)) {
         shortage_note();
         return -E_AGAIN;
     }
