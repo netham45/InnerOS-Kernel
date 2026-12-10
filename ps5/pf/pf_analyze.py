@@ -2249,7 +2249,7 @@ def frontend_spans(records, source, base_rank=20):
         elif r.kind == 'RADV_GPU_LATE':
             add_span(spans, 'radv.gpu', r.b, r.c, source, base_rank + 4)
         elif r.kind not in ('VIRGL_RING_NESTED_CMD', 'VIRGL_INLINE_NESTED_CMD',
-                            'VIRGL_FENCE_WAIT', 'VIRGL_LOCK_SUMMARY',
+                            'VIRGL_FENCE_WAIT', 'VIRGL_LOCK_SUMMARY', 'VIRGL_LANE_DRAIN',
                             'VIRGL_RING_CMD_SUMMARY', 'VIRGL_RING_NESTED_CMD_SUMMARY'):
             # WaitForFences wall is inclusive of GPU execution; retain it in
             # the timeline, but don't call it CPU service on the path.
@@ -2609,7 +2609,7 @@ def clipped_frontend(gpu, frame):
     rows = [r for k, records in index.kind.items() if k.startswith(('GPUD_', 'VIRGL_', 'RADV_'))
             for r in records if overlaps(r, frame) and k not in
             ('RADV_GPU_LATE', 'VIRGL_LOCK_SUMMARY', 'VIRGL_RING_CMD_SUMMARY',
-             'VIRGL_RING_NESTED_CMD_SUMMARY')]
+             'VIRGL_RING_NESTED_CMD_SUMMARY', 'VIRGL_LANE_DRAIN')]
     for r in index.kind['RADV_GPU_LATE']:
         if r.b < frame.end and r.c > frame.start:
             rows.append(r)
@@ -2633,8 +2633,21 @@ def clipped_frontend(gpu, frame):
     return dict(counts=counts, venus_opcodes=dict(opcodes), venus_ring_bytes=dict(ring_bytes),
                 cpu_ms={k: milliseconds(v) for k, v in cpu.items()}, stages_ms=span_ms(spans, frame),
                 note='Timed by overlap with this scanout interval, not application-frame ownership. '
-                     'Window-wide VIRGL lock and short ring-command summaries appear in quality, '
-                     'not frame counts or stages. Stage wall spans overlap and must not be added.'), spans
+                     'Window-wide VIRGL lock, sampled lane drains and short ring-command summaries '
+                     'appear in window quality, not frame counts or stages. '
+                     'Stage wall spans overlap and must not be added.'), spans
+
+def sampled_lane_drains(records, gpud_quality):
+    """Statistical window total only: never charge sampled drains to a frame."""
+    lane = [r for r in records if r.layer == 'gpud' and r.kind == 'VIRGL_LANE_DRAIN']
+    reliable = bool(lane) and gpud_quality is not None and gpud_quality['dropped'] == 0
+    return dict(samples=len(lane), sampling_stride=64,
+                estimated_count=sum(r.c for r in lane) if reliable else None,
+                estimated_ms=milliseconds(sum((r.end - r.t) * r.c for r in lane))
+                if reliable else None,
+                note='statistical window estimate, not frame-owned or additive; '
+                     'unavailable when no sample or gpud dropped records')
+
 
 
 def guest_queues(gpu, frame):
@@ -2935,6 +2948,10 @@ def print_text(report):
         print(f"Window {wid} native CPU samples (retained/dropped): " +
               ', '.join(f'{layer}={counts.get(layer, 0)}/{drops.get(layer, 0)}'
                         for layer in LAYERS))
+        lane = window['lane_drain']
+        if lane['samples']:
+            print(f"Window {wid} sampled gpud lane drains: {lane['samples']} / 64, "
+                  f"estimated total={lane['estimated_ms']} ms; {lane['note']}")
         if window['delivery_incomplete']:
             print(f'Window {wid}: excluded from frame budgets (incomplete delivery)')
         if window['geometry_mismatch']:
@@ -3116,6 +3133,7 @@ def main():
                         host_telemetry=host_telemetry(win.records),
                         thread_cpu_records={layer: cpu_counts[layer] for layer in LAYERS},
                         thread_cpu_dropped=cpu_drops)
+            data['lane_drain'] = sampled_lane_drains(win.records, quality.get('gpud'))
             if args.json:
                 data['timeline'] = records_json(win.records)
             window_info.append(data)
