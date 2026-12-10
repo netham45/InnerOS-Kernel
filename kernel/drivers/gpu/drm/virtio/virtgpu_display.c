@@ -252,18 +252,6 @@ virtio_gpu_framebuffer_init(struct drm_device *dev,
 	return 0;
 }
 
-static void virtio_gpu_crtc_mode_set_nofb(struct drm_crtc *crtc)
-{
-	struct drm_device *dev = crtc->dev;
-	struct virtio_gpu_device *vgdev = dev->dev_private;
-	struct virtio_gpu_output *output = drm_crtc_to_virtio_gpu_output(crtc);
-
-	virtio_gpu_cmd_set_scanout(vgdev, output->index, 0,
-				   crtc->mode.hdisplay,
-				   crtc->mode.vdisplay, 0, 0);
-	virtio_gpu_notify(vgdev);
-}
-
 static void virtio_gpu_crtc_atomic_enable(struct drm_crtc *crtc,
 					  struct drm_atomic_state *state)
 {
@@ -282,11 +270,6 @@ static void virtio_gpu_crtc_atomic_disable(struct drm_crtc *crtc,
 	virtio_gpu_notify(vgdev);
 }
 
-static int virtio_gpu_crtc_atomic_check(struct drm_crtc *crtc,
-					struct drm_atomic_state *state)
-{
-	return 0;
-}
 
 /*
  * LKL L4: the device completed the flush of a commit: send its page-flip event.  Runs from the fence's signal path (virtio_gpu_fence_event_process, fence driver
@@ -294,9 +277,10 @@ static int virtio_gpu_crtc_atomic_check(struct drm_crtc *crtc,
  */
 static void virtio_gpu_flip_done(struct dma_fence *fence, struct dma_fence_cb *cb)
 {
-	struct virtio_gpu_output *output = container_of(cb, struct virtio_gpu_output, flip_cb);
-	struct drm_crtc *crtc = &output->crtc;
-	struct drm_pending_vblank_event *event;
+	struct virtio_gpu_fence *flip = container_of(cb, struct virtio_gpu_fence, flip_cb);
+	struct drm_crtc *crtc = flip->flip_crtc;
+	struct virtio_gpu_output *output = drm_crtc_to_virtio_gpu_output(crtc);
+	struct drm_pending_vblank_event *event = flip->flip_event;
 	u64 now_ns = ktime_get_ns();
 	u64 period = ktime_to_ns(output->vblank_period);
 	struct virtio_gpu_device *vgdev = crtc->dev->dev_private;
@@ -305,8 +289,6 @@ static void virtio_gpu_flip_done(struct dma_fence *fence, struct dma_fence_cb *c
 	unsigned long flags;
 
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
-	event = output->flip_event;
-	output->flip_event = NULL;
 	if (event) {
 		ktime_t counted_time;
 		u64 count = drm_crtc_vblank_count_and_time(crtc, &counted_time);
@@ -349,31 +331,23 @@ static void virtio_gpu_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct virtio_gpu_fence *fence = output->flip_fence;
 
 	/*
-	 * The primary plane issued a fenced flush for this commit (virtgpu_plane.c): take over the page-flip event.  The atomic core requires the driver to
-	 * have consumed crtc_state->event by hw_done, which this does; the commit's flip_done completes when the event is sent, so the next commit on this
-	 * crtc waits for the frame: that is the pacing.  One commit per crtc is in flight, so one event slot is enough.
+	 * The primary plane issued a fenced flush for this commit. The event
+	 * belongs to that fence, not to a shared output slot: even after a
+	 * stalled commit, a later flip cannot steal or discard its event.
+	 * A commit without a fence uses the software vblank below.
 	 */
 	output->flip_fence = NULL;
 	if (fence) {
-		if (crtc_state->event && !WARN_ON(output->flip_event)) {
-			output->flip_event = crtc_state->event;
+		if (crtc_state->event) {
+			fence->flip_crtc = crtc;
+			fence->flip_event = crtc_state->event;
 			crtc_state->event = NULL;
-			if (dma_fence_add_callback(&fence->f, &output->flip_cb,
+			if (dma_fence_add_callback(&fence->f, &fence->flip_cb,
 						   virtio_gpu_flip_done))
-				virtio_gpu_flip_done(&fence->f, &output->flip_cb);
+				virtio_gpu_flip_done(&fence->f, &fence->flip_cb);
 		} else {
 			dma_fence_put(&fence->f);
 		}
-	}
-
-	/*
-	 * virtio-gpu can't do modeset and plane update operations
-	 * independent from each other.  So the actual modeset happens
-	 * in the plane update callback, and here we just check
-	 * whenever we must force the modeset.
-	 */
-	if (drm_atomic_crtc_needs_modeset(crtc_state)) {
-		output->needs_modeset = true;
 	}
 
 	/*
@@ -392,8 +366,6 @@ static void virtio_gpu_crtc_atomic_flush(struct drm_crtc *crtc,
 }
 
 static const struct drm_crtc_helper_funcs virtio_gpu_crtc_helper_funcs = {
-	.mode_set_nofb = virtio_gpu_crtc_mode_set_nofb,
-	.atomic_check  = virtio_gpu_crtc_atomic_check,
 	.atomic_flush  = virtio_gpu_crtc_atomic_flush,
 	.atomic_enable = virtio_gpu_crtc_atomic_enable,
 	.atomic_disable = virtio_gpu_crtc_atomic_disable,
@@ -646,9 +618,31 @@ static const struct drm_mode_config_helper_funcs virtio_gpu_mode_config_helpers 
 	.atomic_commit_tail = virtio_gpu_commit_tail,
 };
 
+static int virtio_gpu_atomic_check(struct drm_device *dev,
+				   struct drm_atomic_state *state)
+{
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *old_state, *new_state;
+	int i, ret;
+
+	/* Add unchanged primary planes before the helper checks plane
+	 * visibility and source/destination rectangles. The disable unbound
+	 * the scanout, so an off/on transition needs a full plane replay. */
+	for_each_oldnew_crtc_in_state(state, crtc, old_state, new_state, i) {
+		if (!new_state->active ||
+		    (old_state->active && !drm_atomic_crtc_needs_modeset(new_state)))
+			continue;
+		ret = drm_atomic_add_affected_planes(state, crtc);
+		if (ret)
+			return ret;
+	}
+
+	return drm_atomic_helper_check(dev, state);
+}
+
 static const struct drm_mode_config_funcs virtio_gpu_mode_funcs = {
 	.fb_create = virtio_gpu_user_framebuffer_create,
-	.atomic_check = drm_atomic_helper_check,
+	.atomic_check = virtio_gpu_atomic_check,
 #if defined(LKL_PF) && LKL_PF
 	.atomic_commit = virtio_gpu_pf_commit,
 #else

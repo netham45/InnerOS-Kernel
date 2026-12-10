@@ -51,10 +51,10 @@ static u32 wl_trace_left = WL_TRACE_MAX;
 #define WL_RX_CAP           65536u
 #define WL_MSG_MAX          4096u
 #define WL_TX_CAP           4096u
-#define WL_ZC_TIMEOUT_MS    2000u   /* retire an unanswered present and retry its cached image on the next flush */
 #define WL_BACKOFF_MIN_MS   500u
 #define WL_BACKOFF_MAX_MS   5000u
 #define WL_HANDSHAKE_MS     5000u
+#define WL_ZC_TIMEOUT_MS   2000u       /* image retirement, independent of the guest flip fence deadline */
 #define WL_SENDBUF          (256 * 1024)
 #define WL_FMT_ARGB8888     0u
 #define WL_M_WAITOK         0x0002
@@ -1574,7 +1574,8 @@ wl_zc_tick(struct gpu_dev *g, struct wl_pres *w, u64 now)
         if (z->seq != 0 && now >= z->deadline) {
             u32 seq = z->seq;
 
-            lkl_printf("ps5: gpu scanout: compositor did not complete frame %u within %u ms; retrying on next flush\n", seq, (unsigned)WL_ZC_TIMEOUT_MS);
+            lkl_printf("ps5: gpu scanout: compositor did not complete frame %u within %u ms; retrying on next flush\n",
+                       seq, WL_ZC_TIMEOUT_MS);
             GPU_IO_ERR(g);
             GPIPE_NOTE(GPN_ZC_TIMEOUT);
             GPU_PF_POINT(GPU_FRAME_STAGE, z->pf_frame, GPF_FRAME_TIMEOUT, seq);

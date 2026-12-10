@@ -941,6 +941,16 @@ job_resp(struct gpu_dev *g, struct gpu_job *j, u32 type, const void *payload, u3
         r.ctx_id = j->hdr.ctx_id;
         r.ring_idx = j->hdr.ring_idx;
     }
+    if (j->hdr.type == VGPU_CMD_RESOURCE_FLUSH && (j->hdr.flags & VGPU_FLAG_FENCE)) {
+        GPU_PF_POINT(GPU_FLUSH_FENCE_ANSWER, j->hdr.fence_id, j->pf_id,
+                     gpu_pf_pair(j->hdr.flags, type));
+        if (g->sc.boot_fences_logged < 8) {
+            g->sc.boot_fences_logged++;
+            lkl_printf("ps5: gpu boot flush fence id=%llu ctx=%u ring=%u flags=0x%x response=0x%x\n",
+                       (unsigned long long)j->hdr.fence_id, j->hdr.ctx_id,
+                       j->hdr.ring_idx, j->hdr.flags, type);
+        }
+    }
     if (j->in_bytes >= sizeof(r)) {
         w = jw(j, 0, &r, sizeof(r));
         if (plen != 0)

@@ -3501,6 +3501,261 @@ static void test_unref_destroy_create_overtake(void)
     check_baseline("unref-destroy-create-overtake");
 }
 
+/* Six Venus contexts are destroyed together while two live VirGL peers
+ * submit and hold imported resources. The peer CLOSEs join the back of the
+ * burst; after every response all eight slots are reused with new IDs.
+ * Thousands of real socket handshakes make this an opt-in stress gate. */
+static void test_ctx_destroy_burst(void)
+{
+    enum { N = 8, VENUS = 6, ROUNDS = 2048 };
+    struct gcfg gc = GC_DEFAULT;
+    struct vreq submits[N], destroys[N], early_unref;
+    u32 ids[N], order[VENUS], seed = 0x5eedd00du, used, round, i;
+    u32 marker = as_stream_marker(7);
+    const char *count = getenv("CORE_GPU_CTX_CHURN_ROUNDS");
+    u64 parked0 = __atomic_load_n(&gpu_as.peer_deferred, __ATOMIC_ACQUIRE);
+    u64 drained0 = __atomic_load_n(&gpu_as.drained, __ATOMIC_ACQUIRE);
+    u32 rounds = count != NULL ? (u32)strtoul(count, NULL, 10) : ROUNDS;
+
+    virgl_up(&gc);
+#if LKL_TARGET_DMEM_POOL
+    dmem_reset();
+    gc.region = 1ull << 24;
+#endif
+    __atomic_store_n(&S.import_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.fence_auto, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gpu_async_status, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    for (i = 0; i < N; i++) {
+        ids[i] = 100 + i;
+        CHECK(c_ctx_create(ids[i], i < VENUS ? 4 : 2) == VR_OK);
+    }
+    for (round = 0; round < rounds; round++) {
+        u32 blob = 10000 + 2 * round, texture = blob + 1, mi;
+        unsigned long stale_sock, stale_bell;
+        struct lkl_win_stats ws;
+        u64 stale_events;
+
+        CHECK(virgl_create(texture, SF_XRGB, 16, 8) == VR_OK);
+        CHECK(c_res(VC_ATTACH, ids[6], texture) == VR_OK);
+        CHECK(c_res(VC_ATTACH, ids[7], texture) == VR_OK);
+        CHECK(blob_srv_id(ids[0], blob, 7, 4096) != 0);
+        CHECK(c_res(VC_ATTACH, ids[1], blob) == VR_OK);
+        CHECK(c_res(VC_ATTACH, ids[2], blob) == VR_OK);
+        CHECK(c_res(VC_ATTACH, ids[6], blob) == VR_OK);
+        CHECK(c_res(VC_ATTACH, ids[7], blob) == VR_OK);
+        CHECK(c_map(blob, 0x1000, &mi) == VR_MAP_INFO);
+#if LKL_TARGET_DMEM_POOL
+        CHECK(c_blob(ids[0], 100000 + round, 2, 1, 0, 4096, 0) == VR_OK);
+        CHECK(c_map(100000 + round, 0x4000, NULL) == VR_MAP_INFO && dp.refs == 1);
+#endif
+        stale_sock = __atomic_load_n(&kq_ctx_stale_sock, __ATOMIC_ACQUIRE);
+        /* The Venus rings remain fenced while their contexts close. One
+         * VirGL status is delayed periodically to force peer-park/replay. */
+        if (round % 256u == 0)
+            srv_misbehave(MB_DELAY, 0x109, 1);
+        for (i = 0; i < N; i++) {
+            u64 fence = (u64)round * N + i + 1;
+
+            submits[i] = c_submit_post(ids[i], 0, VF_FENCE | VF_RING, fence,
+                                       &marker, sizeof(marker), sizeof(marker), 1);
+            CHECK(submits[i].head >= 0);
+        }
+        if (round % 256u == 0) {
+            struct { struct vh h; u32 id, pad; } un;
+
+            mkh(&un.h, VC_UNREF, 0, 0, 0, 0);
+            un.id = texture; un.pad = 0;
+            early_unref = vg_post(&un, sizeof(un), NULL, 0, sizeof(struct vh));
+            CHECK(early_unref.head >= 0);
+        }
+        for (i = 0; i < VENUS; i++)
+            order[i] = i;
+        for (i = VENUS - 1; i > 0; i--) {
+            u32 j, tmp;
+
+            seed = seed * 1664525u + 1013904223u;
+            j = seed % (i + 1);
+            tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+        }
+        for (i = 0; i < N; i++) {
+            struct vh h;
+
+            mkh(&h, VC_CTX_DESTROY, 0, 0, ids[i < VENUS ? order[i] : i], 0);
+            destroys[i] = vg_post(&h, sizeof(h), NULL, 0, sizeof(h));
+            CHECK(destroys[i].head >= 0);
+        }
+        for (i = 0; i < N; i++) {
+            CHECK(vg_wait(&submits[i], &used, 8000) == 0);
+            CHECK(resp_type(&submits[i]) == VR_UNSPEC || resp_type(&submits[i]) == VR_OK);
+            CHECK(vg_wait(&destroys[i], &used, 8000) == 0 && resp_type(&destroys[i]) == VR_OK);
+        }
+        if (round % 256u == 0)
+            CHECK(vg_wait(&early_unref, &used, 8000) == 0 && resp_type(&early_unref) == VR_OK);
+        stale_bell = __atomic_load_n(&kq_ctx_stale_bell, __ATOMIC_ACQUIRE);
+        if (round % 64u == 0)
+            CHECK(stale_bell != 0 && GPU_CK_KIND(stale_bell) == GPU_CK_BELL &&
+                  GPU_CK_CTX(stale_bell) == 0);
+        if (round % 64u == 0) {
+            stale_events = gs().stale_events;
+            __atomic_store_n(&kq_ctx_inject, stale_sock, __ATOMIC_RELEASE);
+            kq_poke_all();
+            CHECK(WAIT_STAT(stale_events, stale_events + 1, 1000));
+        }
+#if LKL_TARGET_DMEM_POOL
+        CHECK(dp.refs == 1);                 /* Venus CLOSE did not return its mapped pool slice */
+        CHECK(c_res(VC_UNREF, 0, 100000 + round) == VR_OK && dp.refs == 0);
+        __atomic_store_n(&S.dmem_next, 0, __ATOMIC_SEQ_CST);
+#endif
+        CHECK(c_res(VC_UNREF, 0, blob) == VR_OK);
+        if (round % 256u != 0)
+            CHECK(c_res(VC_UNREF, 0, texture) == VR_OK);
+        lkl_win_stats_get(&ws);
+        CHECK(ws.slots_live == 0);
+        CHECK(gs().imports_live == 0 && gs().fences_pending == 0 && gs().ctx_live == 0);
+        /* Do not let a new ID inherit any old socket, ring, importer bitmap
+         * or queued event when the slot is reused immediately. */
+        for (i = 0; i < N; i++) {
+            ids[i] = 100 + (round + 1) * N + i;
+            CHECK(c_ctx_create(ids[i], i < VENUS ? 4 : 2) == VR_OK);
+        }
+        if (round % 64u == 0) {
+            stale_events = gs().stale_events;
+            __atomic_store_n(&kq_ctx_inject, stale_bell, __ATOMIC_RELEASE);
+            kq_poke_all();
+            CHECK(WAIT_STAT(stale_events, stale_events + 1, 1000));
+        }
+        CHECK(gs().ctx_live == N && gs().ctx_lost_live == 0);
+        if (g_fail)
+            break;
+    }
+    CHECK(__atomic_load_n(&gpu_as.peer_deferred, __ATOMIC_ACQUIRE) > parked0);
+    CHECK(__atomic_load_n(&gpu_as.drained, __ATOMIC_ACQUIRE) > drained0);
+    for (i = 0; i < N; i++)
+        CHECK(c_ctx_destroy(ids[i]) == VR_OK);
+    CHECK(gs().ctx_live == 0 && gs().ctx_lost_live == 0);
+    __atomic_store_n(&gpu_async_status, LKL_GPU_ASYNC_STATUS, __ATOMIC_SEQ_CST);
+    gpu_down();
+    check_baseline("ctx-destroy-burst");
+}
+
+/* Match the observed clean Venus burst: the six small contexts finish their
+ * own submits before destroy, but two unrelated VirGL contexts keep submitting
+ * on their separate sockets while the Venus slots are torn down and reused.
+ * No pending Venus fence, peer-park, or retirement proof is involved. */
+static void test_ctx_destroy_clean(void)
+{
+    enum { VENUS = 6, N = VENUS + 2, ROUNDS = 2048 };
+    struct gcfg gc = GC_DEFAULT;
+    struct vreq peer[2], destroys[VENUS];
+    u32 ids[VENUS], order[VENUS], seed = 0xc0ffee07u, round, i, used;
+    u32 marker = as_stream_marker(7), peer_ids[2] = {70000, 70001};
+    const char *count = getenv("CORE_GPU_CTX_CHURN_ROUNDS");
+    u32 rounds = count != NULL ? (u32)strtoul(count, NULL, 10) : ROUNDS;
+    u64 parked0 = __atomic_load_n(&gpu_as.peer_deferred, __ATOMIC_ACQUIRE);
+    u64 drained0 = __atomic_load_n(&gpu_as.drained, __ATOMIC_ACQUIRE);
+
+    virgl_up(&gc);
+#if LKL_TARGET_DMEM_POOL
+    dmem_reset();
+#endif
+    gc.region = 1ull << 24;
+    __atomic_store_n(&S.import_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.stream_delay_ms, 2, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gpu_async_status, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    for (i = 0; i < VENUS; i++) {
+        ids[i] = 500 + i;
+        CHECK(c_ctx_create(ids[i], 4) == VR_OK);
+    }
+    for (i = 0; i < 2; i++)
+        CHECK(c_ctx_create(peer_ids[i], 2) == VR_OK);
+    for (round = 0; round < rounds; round++) {
+        u32 blob = 50000 + round, mi;
+        unsigned long old_sock;
+        u64 old_stale;
+        struct lkl_win_stats ws;
+
+        CHECK(blob_srv_id(ids[0], blob, 7, 4096) != 0);
+        CHECK(c_res(VC_ATTACH, ids[1], blob) == VR_OK);
+        CHECK(c_map(blob, 0x1000, &mi) == VR_MAP_INFO);
+#if LKL_TARGET_DMEM_POOL
+        CHECK(c_blob(ids[0], 100000 + round, 2, 1, 0, 4096, 0) == VR_OK);
+        CHECK(c_map(100000 + round, 0x4000, NULL) == VR_MAP_INFO && dp.refs == 1);
+#endif
+        for (i = 0; i < VENUS; i++)
+            CHECK(c_submit(ids[i], 0, 0, &marker, sizeof(marker)) == VR_OK);
+        CHECK(gs().fences_pending == 0 && gs().ctx_live == N);
+        old_sock = __atomic_load_n(&kq_ctx_stale_sock, __ATOMIC_ACQUIRE);
+        CHECK(old_sock != 0 && GPU_CK_KIND(old_sock) == GPU_CK_SOCK && GPU_CK_CTX(old_sock) == 0);
+        for (i = 0; i < 2; i++) {
+            peer[i] = c_submit_post(peer_ids[i], 0, 0, 0, &marker, sizeof(marker), sizeof(marker), 1);
+            CHECK(peer[i].head >= 0);
+        }
+        for (i = 0; i < VENUS; i++)
+            order[i] = i;
+        for (i = VENUS - 1; i > 0; i--) {
+            u32 j, tmp;
+
+            seed = seed * 1664525u + 1013904223u;
+            j = seed % (i + 1);
+            tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+        }
+        for (i = 0; i < VENUS; i++) {
+            struct vh h;
+
+            mkh(&h, VC_CTX_DESTROY, 0, 0, ids[order[i]], 0);
+            destroys[i] = vg_post(&h, sizeof(h), NULL, 0, sizeof(h));
+            CHECK(destroys[i].head >= 0);
+        }
+        for (i = 0; i < VENUS; i++)
+            CHECK(vg_wait(&destroys[i], &used, 8000) == 0 && resp_type(&destroys[i]) == VR_OK);
+        CHECK(gs().ctx_live == 2 && gs().fences_pending == 0 && gs().imports_live == 0);
+        for (i = 0; i < 2; i++)
+            CHECK(vg_wait(&peer[i], &used, 8000) == 0 && resp_type(&peer[i]) == VR_OK);
+#if LKL_TARGET_DMEM_POOL
+        CHECK(dp.refs == 1);
+        CHECK(c_res(VC_UNREF, 0, 100000 + round) == VR_OK && dp.refs == 0);
+        __atomic_store_n(&S.dmem_next, 0, __ATOMIC_SEQ_CST);
+#endif
+        CHECK(c_res(VC_UNREF, 0, blob) == VR_OK);
+        lkl_win_stats_get(&ws);
+        CHECK(ws.slots_live == 0);
+        if (round % 64u == 0) {
+            old_stale = gs().stale_events;
+            __atomic_store_n(&kq_ctx_inject, old_sock, __ATOMIC_RELEASE);
+            kq_poke_all();
+            CHECK(WAIT_STAT(stale_events, old_stale + 1, 1000));
+        }
+        for (i = 0; i < VENUS; i++) {
+            ids[i] = 500 + (round + 1) * VENUS + i;
+            CHECK(c_ctx_create(ids[i], 4) == VR_OK);
+        }
+        if (round % 64u == 0) {
+            unsigned long new_sock = __atomic_load_n(&kq_ctx_stale_sock, __ATOMIC_ACQUIRE);
+
+            CHECK(new_sock != 0 && GPU_CK_CTX(new_sock) == 0 && GPU_CK_GEN(new_sock) != GPU_CK_GEN(old_sock));
+            old_stale = gs().stale_events;
+            __atomic_store_n(&kq_ctx_inject, old_sock, __ATOMIC_RELEASE);
+            kq_poke_all();
+            CHECK(WAIT_STAT(stale_events, old_stale + 1, 1000));
+        }
+        CHECK(gs().ctx_live == N && gs().ctx_lost_live == 0);
+        if (g_fail)
+            break;
+    }
+    CHECK(__atomic_load_n(&gpu_as.peer_deferred, __ATOMIC_ACQUIRE) == parked0);
+    CHECK(__atomic_load_n(&gpu_as.drained, __ATOMIC_ACQUIRE) == drained0);
+    for (i = 0; i < VENUS; i++)
+        CHECK(c_ctx_destroy(ids[i]) == VR_OK);
+    for (i = 0; i < 2; i++)
+        CHECK(c_ctx_destroy(peer_ids[i]) == VR_OK);
+    __atomic_store_n(&S.stream_delay_ms, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gpu_async_status, LKL_GPU_ASYNC_STATUS, __ATOMIC_SEQ_CST);
+    gpu_down();
+    check_baseline("ctx-destroy-clean");
+}
+
 /* The owner must certify that the last native alias is unmapped, including
  * when an importer replies late. */
 static void test_unref_inplace_waits_for_server(void)

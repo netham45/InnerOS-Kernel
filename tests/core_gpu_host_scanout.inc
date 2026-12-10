@@ -451,6 +451,35 @@ static void test_scanout_rect(void)
     check_baseline("scanout_rect");
 }
 
+/* A noisy earlier launch cannot exhaust the payload logger for the next one. */
+static void test_scanout_reject_capture(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    struct srect full = { 0, 0, 64, 48 }, bad = { 60, 0, 8, 48 };
+    lkl_u64 cur = 0;
+    lkl_u32 n, lost;
+    char buf[512];
+    unsigned i;
+
+    gc.sc_w = 64; gc.sc_h = 48;
+    srv_reset();
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(sc_create(1, SF_XRGB, 64, 48) == VR_OK);
+    for (i = 0; i < 33; i++)
+        CHECK(sc_set_scanout(0, 1, bad) == VR_BAD_PARAM);
+    CHECK(sc_set_scanout(0, 1, full) == VR_OK);
+    do {
+        n = lkl_host_log_read(&cur, buf, sizeof(buf) - 1, &lost);
+    } while (n != 0);
+    CHECK(sc_set_scanout(0, 1, bad) == VR_BAD_PARAM);
+    n = lkl_host_log_read(&cur, buf, sizeof(buf) - 1, &lost);
+    buf[n] = '\0';
+    CHECK(lost == 0 && strstr(buf, "gpu SET_SCANOUT rejected check=rect-outside-resource response=0x1205") != NULL);
+    CHECK(strstr(buf, "resource=1 resource_size=64x48 format=2 rect=60,0+8x48") != NULL);
+    gpu_down();
+    check_baseline("scanout-reject-capture");
+}
+
 /* The connector goes away and comes back: GET_DISPLAY_INFO follows, the DISPLAY event and the config interrupt are raised, held flushes complete. */
 static void test_scanout_hotplug(void)
 {
@@ -594,6 +623,53 @@ static void test_scanout_off(void)
     CHECK(lkl_dev_gpu_display(0, 0, 0) == LKL_EINVAL);
     gpu_down();
     check_baseline("scanout_off");
+}
+
+/* The presenter accepted a frame but never supplied its callback. Both the
+ * committed flip and its queued successor must echo their fences with errors
+ * within the advertised frame deadline; a late callback cannot signal the
+ * successor or poison the next successful presentation. */
+static void test_scanout_frame_timeout(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    const struct srect full = { 0, 0, 64, 48 };
+    struct vreq first, queued, stalled, next;
+    struct vh h;
+    u8 *img;
+    long long start, answered;
+
+    srv_reset();
+    gc.sc_w = 64; gc.sc_h = 48; gc.sc_hz = 50;
+    CHECK(gpu_up(&gc) == 0);
+    img = ram_alloc(64 * 48 * 4, 4096);
+    sc_pixels(img, 64, full, 7);
+    CHECK(sc_create(1, SF_XRGB, 64, 48) == VR_OK);
+    CHECK(sc_attach(1, img, 64 * 48 * 4, NULL, 0) == VR_OK);
+    CHECK(sc_set_scanout(0, 1, full) == VR_OK);
+    __atomic_store_n(&gpu_test_frame_swallow, 1, __ATOMIC_RELAXED);
+    start = now_ns();
+    first = sc_flush_post(1, full, VF_FENCE | VF_RING, 101);
+    queued = sc_flush_post(1, full, VF_FENCE | VF_RING, 102);
+    sleep_ms(30);
+    CHECK(!vq_done(0, first.head) && !vq_done(0, queued.head));
+    CHECK(sc_wait(&first, &h, &answered, 1000) == VR_UNSPEC);
+    CHECK((h.flags & (VF_FENCE | VF_RING)) == (VF_FENCE | VF_RING) && h.fence == 101);
+    CHECK(answered - start >= 90ll * 1000000ll && answered - start < 1000ll * 1000000ll);
+    CHECK(sc_wait(&queued, &h, NULL, 1000) == VR_UNSPEC);
+    CHECK((h.flags & (VF_FENCE | VF_RING)) == (VF_FENCE | VF_RING) && h.fence == 102);
+    CHECK(gs().fences_pending == 0 && gs().sc_frames == 1);
+    /* Still swallow callbacks: recovery must attempt another presentation
+     * rather than timing out queued flips forever behind the old infl_idx. */
+    stalled = sc_flush_post(1, full, VF_FENCE | VF_RING, 103);
+    CHECK(sc_wait(&stalled, &h, NULL, 1000) == VR_UNSPEC && h.fence == 103);
+    CHECK(gs().sc_frames >= 2);
+    __atomic_store_n(&gpu_test_frame_swallow, 0, __ATOMIC_RELAXED);
+    next = sc_flush_post(1, full, VF_FENCE | VF_RING, 104);
+    CHECK(sc_wait(&next, &h, NULL, 1000) == VR_OK);
+    CHECK((h.flags & (VF_FENCE | VF_RING)) == (VF_FENCE | VF_RING) && h.fence == 104);
+    CHECK(c_simple(VC_UNREF, 0, 1, 0) == VR_OK);
+    gpu_down();
+    check_baseline("scanout_frame_timeout");
 }
 
 /* ---- SET_SCANOUT_BLOB: a host-3D blob as the scanout (Venus / GBM framebuffers) ------------------------------------------------------------------- */

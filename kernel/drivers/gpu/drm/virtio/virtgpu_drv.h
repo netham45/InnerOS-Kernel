@@ -156,6 +156,11 @@ struct virtio_gpu_fence {
 	struct virtio_gpu_fence_event *e;
 	struct virtio_gpu_fence_driver *drv;
 	struct list_head node;
+	/* Each scanout fence owns its event and callback. A stalled flip must
+	 * never let a later fence complete (or lose) the wrong commit. */
+	struct drm_crtc *flip_crtc;
+	struct drm_pending_vblank_event *flip_event;
+	struct dma_fence_cb flip_cb;
 };
 
 struct virtio_gpu_vbuffer {
@@ -186,14 +191,11 @@ struct virtio_gpu_output {
 	const struct drm_edid *drm_edid;
 	int cur_x;
 	int cur_y;
-	bool needs_modeset;
-	/* The render-flush fence signals early to release the compositor's
-	 * framebuffer. Its event carries VideoOut's true vblank-grid timestamp. */
+	/* The current plane update's flush fence; atomic_flush transfers the
+	 * commit's event to that fence until the core answers the flush. */
 	struct virtio_gpu_fence *flip_fence;
 	/* LKL: the dma-fence context of this output's flush (flip) fences, separate from the device-wide context every render / transfer / create fence uses (virtgpu_plane.c, docs/PS5_FENCE_TIMELINES.md) */
 	uint64_t flip_fence_ctx;
-	struct drm_pending_vblank_event *flip_event;
-	struct dma_fence_cb flip_cb;
 	/* VideoOut phase supplied through private virtio config ABI v1; the timer
 	 * counts real-grid vblanks independently of render/flush completion. */
 	struct hrtimer vblank_timer;

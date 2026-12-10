@@ -1173,7 +1173,7 @@ static void test_wl_frame_timeout(void)
     struct vreq q;
     struct vh h;
     long long t0, t1;
-    int imports;
+    int imports, io0;
 
     srv_reset();
     __atomic_store_n(&gpu_zc_present, 1, __ATOMIC_SEQ_CST);
@@ -1191,15 +1191,38 @@ static void test_wl_frame_timeout(void)
     CHECK(c_res(VC_ATTACH, 11, 1) == VR_OK);
     CHECK(sc_set_scanout(0, 1, full) == VR_OK);
     imports = srv_count(-1, 0x10B);
+    io0 = (int)gs().io_errors;
     wm_set(&WM.zc_swallow, 1);
     t0 = now_ns();
     q = sc_flush_post(1, full, VF_FENCE, 3);
     CHECK(sc_wait(&q, &h, &t1, 6000) == VR_UNSPEC && h.fence == 3);
-    CHECK(t1 - t0 >= 1800ll * 1000000ll && t1 - t0 < 5000ll * 1000000ll);
+    CHECK(t1 - t0 >= 60ll * 1000000ll && t1 - t0 < 1000ll * 1000000ll);
     CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
+    /* The guest's fence expires in eight periods; the compositor image is
+     * still alive and can answer late without re-import or an IO error. */
+    CHECK(wm_count(WMK_ZCIMG, 1) == 0 && wm_count(WMK_ZCMGR, 0) == 1);
+    CHECK((int)gs().io_errors == io0);
     wm_set(&WM.zc_swallow, 0);
     q = sc_flush_post(1, full, VF_FENCE, 4);
+    pthread_mutex_lock(&WM.mu);
+    for (int i = 0; i < 8; i++)
+        if (WM.zci[i].pend != 0)
+            WM.zci[i].due = now_ns() + 25ll * 1000000ll;
+    pthread_mutex_unlock(&WM.mu);
     CHECK(sc_wait(&q, &h, NULL, 4000) == VR_OK && h.fence == 4);
+    CHECK(wm_count(WMK_ZCMGR, 0) == 1 && wm_count(WMK_ZCIMG, 1) == 0 &&
+          srv_count(-1, 0x10B) == imports && (int)gs().io_errors == io0);
+    /* A genuinely dead compositor image still retires at its separate
+     * long deadline, and the cached export can then be re-imported. */
+    wm_set(&WM.zc_swallow, 1);
+    q = sc_flush_post(1, full, VF_FENCE, 5);
+    CHECK(sc_wait(&q, &h, NULL, 1000) == VR_UNSPEC && h.fence == 5);
+    CHECK(wm_count(WMK_ZCIMG, 1) == 0);
+    CHECK(WM_WAIT(wm_count(WMK_ZCIMG, 1) == 1, 3000));
+    CHECK((int)gs().io_errors == io0 + 1);
+    wm_set(&WM.zc_swallow, 0);
+    q = sc_flush_post(1, full, VF_FENCE, 6);
+    CHECK(sc_wait(&q, &h, NULL, 1000) == VR_OK && h.fence == 6);
     CHECK(wm_count(WMK_ZCMGR, 0) == 2 && srv_count(-1, 0x10B) == imports);
     CHECK(c_ctx_destroy(11) == VR_OK);
     wl_down_all();

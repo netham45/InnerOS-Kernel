@@ -54,3 +54,4 @@ PF_KIND(GPU_FRAME_IMAGE, 0x436, "a=local frame ID; b=presenter image handle; c=w
 PF_KIND(GPU_FRAME_WRITER, 0x437, "a=flush job; b=writer core ctx; c=writer ring 0 sync value")
 PF_KIND(GPU_FRAME_GATE_BEGIN, 0x438, "a=head flush job; b=reason bit (same as GPU_FRAME_GATE); c=resource")
 PF_KIND(GPU_FRAME_ROUTE, 0x439, "a=local frame ID; b=resource:new route (same enum as GPU_FRAME_LAUNCH); c=0")
+PF_KIND(GPU_FLUSH_FENCE_ANSWER, 0x43a, "a=guest flush fence ID; b=core flush job; c=flags:response type (emitted at actual virtqueue answer)")

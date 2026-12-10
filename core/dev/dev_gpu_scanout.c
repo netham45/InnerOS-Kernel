@@ -16,8 +16,10 @@
  *   SET_SCANOUT_BLOB              scanout 0; a host Venus SHM blob is exported as a pinned sampled image; any failed export refuses the bind, and no path copies blob rows.
  *   RESOURCE_FLUSH                a flush of the bound resource that intersects the scanout rect queues behind the frame in flight: all queued flushes merge into ONE frame (damage = their
  *                                 union) that is presented when the previous frame's callback arrived and a buffer is free; every merged flush completes at that frame's callback (fenced
- *                                 flushes: the fence signals then; the driver's page-flip event follows, kernel patch L4).  A flush of another resource, or one that misses the scanout, completes
- *                                 at once.  While the presenter is disconnected nothing is held: flushes complete at once and held ones complete when it disconnects.
+ *                                 flushes: the fence signals then; the driver's page-flip event follows, kernel patch L4). A presenter that misses the callback cannot hold a flush beyond
+ *                                 eight advertised frame periods: it completes with an error, never pretending that an unshown frame was presented. A flush waiting for a GPU writer fence
+ *                                 is exempt: the writer, not a missing presenter callback, gates it, so a hung writer can still reach DRM's ten-second commit timeout.
+ *                                 A flush of another resource, or one that misses the scanout, completes at once. While the presenter is disconnected nothing is held.
  *   UPDATE_CURSOR / MOVE_CURSOR   cursorq; a 64x64 (or smaller) ARGB image is read from the backing at UPDATE time; nothing is answered.
  *   fenced order                  fences without ring info are one dma-fence timeline: the driver signals every smaller fence when a larger one arrives.  A fenced command that would
  *                                 complete while an EARLIER fenced flush still waits is held behind it (sc_defer_fenced); ring fences (Venus contexts) are unaffected.
@@ -473,6 +475,8 @@ sc_complete_all(struct gpu_dev *g)
     GPIPE_NOTE(GPN_DROPPED);
     sc->rb_epoch++;                             /* invalidate a detached frame without touching its socket/buffer */
     sc->wait_writers = 0;
+    sc->wait_due_ms = 0;
+    sc->infl_due_ms = 0;
     sc->guest_fallback = 0;
 }
 
@@ -501,6 +505,7 @@ sc_reset_buffers(struct gpu_scanout *sc)
         dev_memset(&sc->owed[i], 0, sizeof(sc->owed[i]));
     }
     sc->shown = -1;
+    sc->infl_due_ms = 0;
     sc->infl_idx = -1;
     sc->last_src = 0;
 }
@@ -733,6 +738,8 @@ sc_present(struct gpu_dev *g, int idx, const struct vgpu_rect *dmg,
         sc->guest_fallback = 0;
         sc->wait_writers = 0;
     }
+    sc->wait_due_ms = 0;
+    sc->infl_due_ms = gpu_now_ms() + sc->pace_ms * GPU_SC_FRAME_WAIT_PERIODS;
     sc->infl_idx = idx;
 }
 
@@ -1133,6 +1140,8 @@ sc_zc_pump(struct gpu_dev *g, struct gpu_res *r, int src_ok)
     sc->infl_tail = sc->wait_tail;
     sc->infl_idx = 0;
     sc->wait_head = sc->wait_tail = NULL;
+    sc->wait_due_ms = 0;
+    sc->infl_due_ms = gpu_now_ms() + sc->pace_ms * GPU_SC_FRAME_WAIT_PERIODS;
     dev_memset(&sc->wait_dmg, 0, sizeof(sc->wait_dmg));
 }
 
@@ -1143,6 +1152,7 @@ gpu_sc_img_done(struct gpu_dev *g, u64 handle, u32 seq)
 
     if (!sc->zc || handle != sc->img_handle || seq != sc->img_seq || sc->infl_idx < 0)
         return;                                         /* a stale answer (rebound / replaced image) */
+    sc->infl_due_ms = 0;
     GTL(GTL_FRAME_DONE, 0);
     GPU_PF_DO(sc_pf_end(sc, GPF_FRAME_CALLBACK));
     GPIPE_DONE(g);
@@ -1159,6 +1169,7 @@ gpu_sc_img_timeout(struct gpu_dev *g, u64 handle, u32 seq)
 
     if (!sc->zc || handle != sc->img_handle || seq != sc->img_seq || sc->infl_idx < 0)
         return;
+    sc->infl_due_ms = 0;
     GPU_PF_DO(sc_pf_end(sc, GPF_FRAME_DROP));
     GPIPE_NOTE(GPN_DROPPED);
     for (j = sc->infl_head; j != NULL; j = j->snext)
@@ -1425,6 +1436,9 @@ gpu_sc_frame_done(struct gpu_dev *g)
      * guest job, or repeated same-size rebinding leaks every busy buffer. */
     if (sc->infl_idx < 0)
         return;
+    sc->infl_due_ms = 0;
+    sc->frame_misses = 0;
+    sc->frame_reset_logged = 0;
     GTL(GTL_FRAME_DONE, 0);
     GPU_PF_DO(sc_pf_end(sc, GPF_FRAME_CALLBACK));
     GPIPE_DONE(g);
@@ -1473,6 +1487,8 @@ gpu_sc_connection(struct gpu_dev *g, int connected, u32 w, u32 h)
         __atomic_store_n(&sc->connected, 0, __ATOMIC_RELEASE);
         sc_complete_all(g);                         /* nothing waits on a vanished display */
         sc_reset_buffers(sc);
+        sc->frame_misses = 0;
+        sc->frame_reset_logged = 0;
     } else {
         __atomic_store_n(&sc->connected, 1, __ATOMIC_RELEASE);
     }
@@ -1698,8 +1714,8 @@ do_transfer(struct gpu_dev *g, struct gpu_job *j)
 }
 
 /* Keep diagnosis on the failure path: the DRM error line only prints the
- * response type, not the request. The bound is per device so a later launch
- * gets a fresh window even if an earlier guest issued bad modesets. */
+ * response type, not the request. Bound consecutive failures, but a successful
+ * modeset starts a fresh diagnostic window for the next game launch. */
 static void
 sc_log_set_reject(struct gpu_dev *g, const struct vgpu_set_scanout *c,
                   const struct gpu_res *r, const char *check, u32 response,
@@ -1741,6 +1757,7 @@ do_set_scanout(struct gpu_dev *g, struct gpu_job *j)
     if (c.resource_id == 0) {
         gpu_trace_sc_bind(g, GPU_SC_KIND_NONE, 0, 0, 0, 0, GPU_SC_BIND_OK);
         sc_unbind(g);
+        sc->reject_log_count = 0;
         sc_rb_retire(g);                            /* the scanout is disabled: the readback connection ends (a plain rebind to another resource keeps it) */
         reply(g, j, VGPU_RESP_OK_NODATA);
         return;
@@ -1789,6 +1806,7 @@ do_set_scanout(struct gpu_dev *g, struct gpu_job *j)
         return;
     }
     if (sc->bound == r->id && !sc->src_blob && sc->r.x == c.r.x && sc->r.y == c.r.y && sc->r.w == c.r.w && sc->r.h == c.r.h) {
+        sc->reject_log_count = 0;
         reply(g, j, VGPU_RESP_OK_NODATA);
         return;
     }
@@ -1817,6 +1835,7 @@ do_set_scanout(struct gpu_dev *g, struct gpu_job *j)
             return;
         }
     }
+    sc->reject_log_count = 0;
     reply(g, j, VGPU_RESP_OK_NODATA);
 }
 
@@ -2018,8 +2037,10 @@ do_flush(struct gpu_dev *g, struct gpu_job *j)
     if (r->kind == GRK_2D && g->config[12] == 3 &&
         g->virgl_anchor.fd >= 0 && r->ctx_gen != g->virgl_anchor_gen && sc_res_imported(g, r))
         (void)gpu_virgl_mirror_create(g, r);
-    if (sc->wait_head == NULL)
+    if (sc->wait_head == NULL) {
         sc->guest_fallback = 0;
+        sc->wait_due_ms = gpu_now_ms() + sc->pace_ms * GPU_SC_FRAME_WAIT_PERIODS;
+    }
     j->resp_type = VGPU_RESP_OK_NODATA;
     j->plen = 0;
     j->tl0_ready = 0;
@@ -2220,6 +2241,7 @@ tp_present(struct gpu_scanout *sc, u32 idx, const struct vgpu_rect *damage)
 
 #ifdef LKL_DEV_TEST
 u32 gpu_test_img_refuse;
+u32 gpu_test_frame_swallow;
 #endif
 static int
 tp_img_slot(struct gpu_scanout *sc, u64 handle)
@@ -2310,6 +2332,10 @@ tp_tick(struct gpu_scanout *sc, u64 now)
     }
     if (!sc->tp.pending || now < sc->tp.due_ms)
         return;
+#ifdef LKL_DEV_TEST
+    if (__atomic_load_n(&gpu_test_frame_swallow, __ATOMIC_RELAXED))
+        return;
+#endif
     sc->tp.pending = 0;
     if (sc->shown >= 0)
         gpu_sc_buf_release(sc->g, (u32)sc->shown);  /* the compositor released the previous buffer when it took the new one */
@@ -2421,19 +2447,92 @@ u64
 sc_deadline_ms(struct gpu_dev *g)
 {
     struct gpu_scanout *sc = &g->sc;
+    u64 d;
 
-    return sc->started && sc->pres != NULL && sc->pres->deadline_ms != NULL ? sc->pres->deadline_ms(sc) : 0;
+    if (!sc->started || sc->pres == NULL)
+        return 0;
+    d = sc->pres->deadline_ms != NULL ? sc->pres->deadline_ms(sc) : 0;
+    if (sc->infl_idx >= 0 && sc->infl_due_ms &&
+        (d == 0 || sc->infl_due_ms < d))
+        d = sc->infl_due_ms;
+    if (sc->wait_head != NULL && sc->wait_due_ms &&
+        (!sc->wait_writers || (sc->infl_idx >= 0 && !sc->infl_due_ms)) &&
+        (d == 0 || sc->wait_due_ms < d))
+        d = sc->wait_due_ms;
+    return d;
+}
+
+/* The non-image presenter is headless today: clearing its pending synthetic
+ * callback invalidates the old frame before the buffer slots are reused.
+ * Never reuse a real presenter's buffer without first invalidating its old
+ * callback, or a late callback could complete the next guest flip. */
+static void
+sc_frame_missed(struct gpu_dev *g)
+{
+    struct gpu_scanout *sc = &g->sc;
+
+    if (!sc->headless || sc->infl_idx < 0 || ++sc->frame_misses < 2)
+        return;
+    sc->frame_misses = 0;
+    if (!sc->frame_reset_logged) {
+        lkl_printf("ps5: gpu scanout: frame callback missing twice; resetting presenter buffers\n");
+        sc->frame_reset_logged = 1;
+    }
+    sc->tp.pending = 0;
+    sc_reset_buffers(sc);
+    sc_pump(g);
 }
 
 void
 sc_tick(struct gpu_dev *g)
 {
     struct gpu_scanout *sc = &g->sc;
+    struct gpu_job *j;
+    u64 now, presenter_due;
 
-    if (sc->started && sc->pres != NULL && sc->pres->tick != NULL && sc->pres->deadline_ms(sc) != 0) {
+    if (!sc->started || sc->pres == NULL)
+        return;
+    presenter_due = sc->pres->deadline_ms != NULL ? sc->pres->deadline_ms(sc) : 0;
+    if (!presenter_due && (!sc->infl_due_ms || sc->infl_idx < 0) &&
+        (!sc->wait_due_ms || sc->wait_head == NULL ||
+         (sc->wait_writers && (sc->infl_idx < 0 || sc->infl_due_ms))))
+        return;
+    now = gpu_now_ms();
+    if (sc->pres->tick != NULL && presenter_due) {
         lkl_u64 ft0 = lkl_ft_tsc();
 
-        sc->pres->tick(sc, gpu_now_ms());
-        LKL_FT_END("gpu.tick", ft0);                /* the presenter's timer work (frame callback timeout, headless pacing) */
+        sc->pres->tick(sc, now);
+        LKL_FT_END("gpu.tick", ft0);
+    }
+    /* Give the presenter its due callback first. A missed callback cannot
+     * keep either the committed flush or the next queued flip until DRM's
+     * ten-second commit timeout. Error replies still echo the flip fence. */
+    if (sc->infl_idx >= 0 && sc->infl_due_ms && now >= sc->infl_due_ms) {
+        sc->infl_due_ms = 0;
+        if (sc->zc) {
+            gpu_sc_img_timeout(g, sc->img_handle, sc->img_seq);
+        } else {
+            GPU_PF_DO(sc_pf_end(sc, GPF_FRAME_TIMEOUT));
+            GPIPE_NOTE(GPN_DROPPED);
+            for (j = sc->infl_head; j != NULL; j = j->snext)
+                j->resp_type = VGPU_RESP_ERR_UNSPEC;
+            list_complete(g, &sc->infl_head, &sc->infl_tail);
+            sc_frame_missed(g);
+            /* Leave the old slot reserved until its callback or a bounded
+             * presenter reset invalidates that callback before reuse. */
+        }
+    }
+    if (sc->wait_head != NULL && sc->wait_due_ms &&
+        (!sc->wait_writers || (sc->infl_idx >= 0 && !sc->infl_due_ms)) &&
+        now >= sc->wait_due_ms) {
+        GPU_PF_DO(sc_pf_gates(sc, 0));
+        GPIPE_NOTE(GPN_DROPPED);
+        for (j = sc->wait_head; j != NULL; j = j->snext)
+            j->resp_type = VGPU_RESP_ERR_UNSPEC;
+        list_complete(g, &sc->wait_head, &sc->wait_tail);
+        dev_memset(&sc->wait_dmg, 0, sizeof(sc->wait_dmg));
+        sc->wait_due_ms = 0;
+        sc->wait_writers = 0;
+        sc_frame_missed(g);
     }
 }

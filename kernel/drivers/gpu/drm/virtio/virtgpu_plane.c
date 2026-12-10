@@ -202,8 +202,10 @@ static void virtio_gpu_primary_plane_update(struct drm_plane *plane,
 	struct drm_device *dev = plane->dev;
 	struct virtio_gpu_device *vgdev = dev->dev_private;
 	struct virtio_gpu_output *output = NULL;
+	struct drm_crtc_state *crtc_state;
 	struct virtio_gpu_object *bo;
 	struct drm_rect rect;
+	bool rebind;
 
 	if (plane->state->crtc)
 		output = drm_crtc_to_virtio_gpu_output(plane->state->crtc);
@@ -222,8 +224,18 @@ static void virtio_gpu_primary_plane_update(struct drm_plane *plane,
 		return;
 	}
 
-	if (!drm_atomic_helper_damage_merged(old_state, plane->state, &rect))
+	crtc_state = drm_atomic_get_new_crtc_state(state, plane->state->crtc);
+	rebind = crtc_state &&
+		(!drm_atomic_get_old_crtc_state(state, plane->state->crtc)->active ||
+		 drm_atomic_crtc_needs_modeset(crtc_state));
+	if (rebind) {
+		rect.x1 = plane->state->src_x >> 16;
+		rect.y1 = plane->state->src_y >> 16;
+		rect.x2 = rect.x1 + (plane->state->src_w >> 16);
+		rect.y2 = rect.y1 + (plane->state->src_h >> 16);
+	} else if (!drm_atomic_helper_damage_merged(old_state, plane->state, &rect)) {
 		return;
+	}
 
 	bo = gem_to_virtio_gpu_obj(plane->state->fb->obj[0]);
 	if (bo->dumb)
@@ -234,8 +246,7 @@ static void virtio_gpu_primary_plane_update(struct drm_plane *plane,
 	    plane->state->src_h != old_state->src_h ||
 	    plane->state->src_x != old_state->src_x ||
 	    plane->state->src_y != old_state->src_y ||
-	    output->needs_modeset) {
-		output->needs_modeset = false;
+	    rebind) {
 		DRM_DEBUG("handle 0x%x, crtc %dx%d+%d+%d, src %dx%d+%d+%d\n",
 			  bo->hw_res_handle,
 			  plane->state->crtc_w, plane->state->crtc_h,

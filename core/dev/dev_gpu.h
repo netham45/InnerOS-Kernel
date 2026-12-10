@@ -689,6 +689,7 @@ struct gpu_ring {
 #endif
 #ifdef LKL_DEV_TEST
 extern u32 gpu_test_img_refuse;                  /* host tests: the test presenter refuses the next image imports */
+extern u32 gpu_test_frame_swallow;              /* host tests: omit the headless frame callback */
 #endif
 /* Every io_errors increment names its source (bounded ring lines, PS5 trace builds): "ps5: gpu io_error #n at file:line" so a counter without a ctx_lost can be attributed (g43 io_err=4). */
 #if LKL_TARGET_GPU_CTX_TRACE
@@ -849,6 +850,10 @@ struct gpu_pres_ops {
     int img_only; /* this presenter has no SHM scanout buffers or upload route */
 };
 
+/* A missing presenter callback cannot hold a guest flip through DRM's 10 s
+ * commit timeout. Both scanout and Wayland use the advertised frame period. */
+#define GPU_SC_FRAME_WAIT_PERIODS 8u
+
 struct gpu_scanout {
     struct gpu_dev *g;
     u32 cfg_w, cfg_h, pace_ms;      /* the advertised mode (num_scanouts == 1 iff cfg_w != 0) and the test presenter's frame interval */
@@ -891,8 +896,12 @@ struct gpu_scanout {
     int shown;                      /* buffer the compositor shows now, -1 none */
     struct gpu_job *infl_head, *infl_tail;  /* flushes committed, waiting for their frame callback */
     int infl_idx;
+    u64 infl_due_ms;               /* callback deadline for the committed frame, 0 when none */
+    u8 frame_misses;               /* consecutive missing non-image callbacks */
+    u8 frame_reset_logged;         /* one recovery log until a successful callback */
     struct gpu_job *wait_head, *wait_tail;  /* flushes merged into the next frame */
     struct vgpu_rect wait_dmg;
+    u64 wait_due_ms;               /* oldest queued flush's deadline, including a stalled presenter */
     u64 wait_writer_seq[GPU_CTX_TABLE]; /* ring-0 fence submitted BEFORE each merged flush, never later work */
     u32 wait_writer_gen[GPU_CTX_TABLE]; /* a reused context slot cannot hold or release an old frame */
     int wait_writers;
@@ -921,7 +930,8 @@ struct gpu_scanout {
     int rb_idx;
     struct gpu_job *tl0_head, *tl0_tail;    /* fenced commands without ring info complete in order (the driver signals every smaller fence of the timeline) */
     int headless;                   /* the headless presenter (lkl_dev_gpu_display works only there) */
-    u32 reject_log_count;          /* first 32 SET_SCANOUT refusals per device, with full decoded wire payload */
+    u32 reject_log_count;          /* first 32 consecutive SET_SCANOUT refusals; reset on successful modeset */
+    u32 boot_fences_logged;        /* bounded boot diagnostics even before PF sampling starts */
     int started;                    /* sc_start ran (the worker finished its open): presenter timers run only then */
     /* test presenter */
     struct { u8 *buf[GPU_SC_NBUF]; u64 due_ms; int pending; u32 size; u64 img[GPU_ZC_CACHE]; u32 img_seq[GPU_ZC_CACHE], img_pending[GPU_ZC_CACHE]; u64 img_due[GPU_ZC_CACHE]; u32 img_imports, img_releases; } tp;   /* img*: the zero-copy route of the test presenter */

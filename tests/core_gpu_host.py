@@ -3,7 +3,7 @@
 (core/bridge/window.c) and the real core/host layer against mocked FreeBSD imports, a guest virtio driver and an in-process mock vtest-4 server.
 
 Writes build/core-gpu-host/result.json with the real exit status, timed_out and the program's JSON summary line.
-Usage: tests/core_gpu_host.py [--repeat N] [--tsan] [--timeout S] [--only NAME]
+Usage: tests/core_gpu_host.py [--repeat N] [--tsan | --asan] [--timeout S] [--only NAME]
 """
 import argparse, json, os, subprocess, sys, time
 
@@ -13,12 +13,13 @@ HOST = os.path.join(ROOT, "core", "host")
 DEV = os.path.join(ROOT, "core", "dev")
 HOST_SRC = ["host.c", "host_wait.c", "host_mw.c", "host_sem.c", "host_mutex.c", "host_dead.c", "host_thread.c",
             "host_tls.c", "host_timer.c", "host_mem.c", "host_log.c", "host_str.c", "host_ops.c", "host_stack.c", "host_obj.c", "host_ft.c", "host_jmp.S"]
-DEV_SRC = ["dev_env.c", "dev_errno.c", "dev_iomem.c", "dev_virtio.c", "dev_vpci.c", "dev_blk.c", "dev_blk_file.c", "dev_net.c", "dev_net_nic.c", "dev_gpu.c", "dev_gpu_scanout.c", "dev_gpu_wl.c", "dev_gpu_vtest.c", "dev_input.c", "dev_snd.c", "dev_snd_pa.c"]
+DEV_SRC = ["dev_env.c", "dev_errno.c", "dev_iomem.c", "dev_virtio.c", "dev_vpci.c", "dev_balloon.c", "dev_blk.c", "dev_blk_file.c", "dev_net.c", "dev_net_nic.c", "dev_gpu.c", "dev_gpu_scanout.c", "dev_gpu_wl.c", "dev_gpu_vtest.c", "dev_input.c", "dev_snd.c", "dev_snd_pa.c"]
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--repeat", type=int, default=1)
+    ap.add_argument("--asan", action="store_true", help="build with ASan and UBSan for context teardown stress")
     ap.add_argument("--tsan", action="store_true")
     ap.add_argument("--blob-trace", action="store_true", help="build with LKL_GPU_BLOB_TRACE=1 (the refused-blob ring lines)")
     ap.add_argument("--region-stats", action="store_true", help="build with LKL_GPU_REGION_STATS=1 (the host-visible region occupancy ring lines)")
@@ -35,7 +36,7 @@ def main():
     ap.add_argument("--only", default=None)
     a = ap.parse_args()
     os.makedirs(OUT, exist_ok=True)
-    exe = os.path.join(OUT, "core_gpu_host" + ("_tsan" if a.tsan else "") + ("_ctx_trace" if a.ctx_trace else ""))
+    exe = os.path.join(OUT, "core_gpu_host" + ("_tsan" if a.tsan else "") + ("_asan" if a.asan else "") + ("_ctx_trace" if a.ctx_trace else ""))
     cc = ["gcc", "-O1", "-g", "-pthread", "-Wall", "-Wextra", "-DLKL_HOST_TEST", "-DLKL_DEV_TEST", "-DLKL_CORE_TEST=1", "-DLKL_TARGET_GUEST_POINTER=1", "-std=gnu11",
           "-I" + os.path.join(ROOT, "core", "bridge"), "-I" + DEV, "-I" + HOST, "-I" + os.path.join(ROOT, "core", "include"),
           "-I" + os.path.join(ROOT, "kernel", "arch", "lkl", "include")]
@@ -71,6 +72,8 @@ def main():
         exe += "_restrace"
     if a.tsan:
         cc.append("-fsanitize=thread")
+    if a.asan:
+        cc += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
     cc += [os.path.join(ROOT, "tests", "core_gpu_host.c")] + [os.path.join(HOST, s) for s in HOST_SRC] + [os.path.join(DEV, s) for s in DEV_SRC]
     cc += [os.path.join(ROOT, "core", "bridge", "window.c"), "-o", exe]
     b = subprocess.run(cc, capture_output=True, text=True)

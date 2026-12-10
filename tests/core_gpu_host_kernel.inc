@@ -51,6 +51,10 @@ static int kq_old_write, kq_old_write_refused;
 static int kq_tx_short_next, kq_tx_fd = -1, kq_tx_paused;
 static int kq_tx_kq = -1;
 static unsigned long kq_tx_cookie, kq_injected_cookie;
+/* Preserve the pre-destroy slot-0 cookies: the test can deliver a kqueue
+ * result after the registration has been removed and its fd reused. */
+static unsigned long kq_ctx_stale_sock, kq_ctx_stale_bell, kq_ctx_inject;
+static int kq_ctx_kq = -1;
 
 static void kq_poke(struct mkq *q) { char c = 1; ssize_t r = write(q->wfd, &c, 1); (void)r; }
 
@@ -148,6 +152,15 @@ static int m_kq_op(void *td, int op, int kqfd, int fd, void *udata, struct lkl_k
             __atomic_store_n(&kq_tx_kq, kqfd, __ATOMIC_RELEASE);
             __atomic_store_n(&kq_tx_cookie, (unsigned long)udata, __ATOMIC_RELEASE);
         }
+        if (udata != NULL && GPU_CK_CTX((u64)(unsigned long)udata) == 0) {
+            u32 kind = GPU_CK_KIND((u64)(unsigned long)udata);
+
+            if (kind == GPU_CK_SOCK || kind == GPU_CK_BELL) {
+                __atomic_store_n(&kq_ctx_kq, kqfd, __ATOMIC_RELEASE);
+                __atomic_store_n(kind == GPU_CK_SOCK ? &kq_ctx_stale_sock : &kq_ctx_stale_bell,
+                                 (unsigned long)udata, __ATOMIC_RELEASE);
+            }
+        }
         pthread_mutex_unlock(&q->mu);
         kq_poke(q);
         return 0;
@@ -185,6 +198,14 @@ static int m_kq_op(void *td, int op, int kqfd, int fd, void *udata, struct lkl_k
             int n, nr, pr, got = 0;
             long long left;
 
+            if (kqfd == __atomic_load_n(&kq_ctx_kq, __ATOMIC_ACQUIRE)) {
+                unsigned long cookie = __atomic_exchange_n(&kq_ctx_inject, 0, __ATOMIC_ACQ_REL);
+
+                if (cookie != 0) {
+                    ready[0] = (struct lkl_kq_event){ .udata = (void *)cookie, .flags = LKL_KQ_EV_EOF };
+                    return 1;
+                }
+            }
             if (kqfd == __atomic_load_n(&kq_tx_kq, __ATOMIC_ACQUIRE)) {
                 unsigned long cookie = __atomic_exchange_n(&kq_injected_cookie, 0, __ATOMIC_ACQ_REL);
 
