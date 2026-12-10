@@ -4429,7 +4429,7 @@ static void test_ptres(void)
     CHECK(*(unsigned long long *)(rec + 0x20) == *(unsigned long long *)(rec + 0x28) && ptres_chain() == plan.pages && ps5_ptres_free() == plan.pages);
     CHECK(((unsigned char *)*(unsigned long long *)(rec + 0x28))[0x2c] == 0 && ps5_ptres_install(&plan) == 16);
     ps5_ptres_stats_get(&rs);
-    CHECK(rs.installs >= 1 && rs.pages == plan.pages);
+    CHECK(rs.installs >= 1 && rs.pages == plan.pages && rs.min_free == plan.pages);
     /* Sony's allocator takes pages (distinct, inside the run, 4 KiB aligned); room() counts need + slack from the head */
     for (i = 0; i < 64; i++) {
         pops[i] = ptres_pop(&pa);
@@ -4438,7 +4438,7 @@ static void test_ptres(void)
     CHECK(ps5_ptres_free() == plan.pages - 64);
     CHECK(ps5_ptres_room(plan.pages - 64 - PS5_PTRES_SLACK) == 1 && ps5_ptres_room(plan.pages - 64 - PS5_PTRES_SLACK + 1) == 0 && ps5_ptres_room(0) == 1);
     ps5_ptres_stats_get(&rs);
-    CHECK(rs.room_refused >= 1 && rs.room_checks >= 3);
+    CHECK(rs.room_refused >= 1 && rs.room_checks >= 3 && rs.min_free == plan.pages - 64);
     /* removal refuses while pages are out, changes NOTHING, and succeeds when they are back (Sony's free is an unvalidated push) */
     CHECK(ps5_ptres_remove() == 16 && ps5_ptres_active() && (*(unsigned *)(rec + 0x60) & 1) == 1 && ps5_ptres_free() == plan.pages - 64);
     for (i = 0; i < 64; i++)
@@ -4450,6 +4450,8 @@ static void test_ptres(void)
         CHECK(memcmp(rec + 0x20, zero, sizeof(zero)) == 0 && *(unsigned long long *)(rec + 0x18) == 4);                      /* the record is empty again, the mutex untouched */
     }
     CHECK(ps5_ptres_remove() == 0 && ps5_ptres_install(&plan) == 0 && ps5_ptres_free() == plan.pages);                      /* and reusable */
+    ps5_ptres_stats_get(&rs);
+    CHECK(rs.min_free == plan.pages);                      /* a new BOOT starts its own low watermark */
     /* a record Sony (or an earlier owner) already uses is not ours */
     CHECK(ps5_ptres_remove() == 0);
     *(unsigned long long *)(rec + 0x28) = 0x1000;
@@ -4476,6 +4478,8 @@ static void test_ptres(void)
         for (k = 0; k + PS5_PTRES_SLACK < left; k++)
             CHECK(ptres_pop(NULL) != 0);
         CHECK(ps5_ptres_free() == PS5_PTRES_SLACK && !ps5_ptres_room(1) && ps5_ptres_room(0));
+        ps5_ptres_stats_get(&rs);
+        CHECK(rs.min_free == PS5_PTRES_SLACK);
         pool_setup(4096, PS5_PTPOOL_FLOOR + 2000);
         CHECK(mm_map_g(mm, 0, GV(0) + (8ull << 20), 4, NIB(R, R, R, R), R) == -11 && vm[0]->pmap.domain == (signed char)PS5_PT_EXT_DOMAIN);
         pool_setup(4096, PS5_PTPOOL_FLOOR_EXT);

@@ -579,6 +579,8 @@ int ps5_ptres_install(const struct ps5_ptres_plan *plan)
         X.pages_pa = plan->pages_pa;
         X.pages = plan->pages;
         __atomic_store_n(&X.st.pages, plan->pages, __ATOMIC_RELAXED);
+        __atomic_store_n(&X.st.last_free, plan->pages, __ATOMIC_RELAXED);
+        __atomic_store_n(&X.st.min_free, plan->pages, __ATOMIC_RELAXED);
         __atomic_add_fetch(&X.st.installs, 1, __ATOMIC_RELAXED);
         X.closing = 0;
         __atomic_store_n(&X.installed, 1, __ATOMIC_RELEASE);
@@ -591,6 +593,7 @@ int ps5_ptres_install(const struct ps5_ptres_plan *plan)
         X.pages_pa = plan->pages_pa;
         X.pages = plan->pages;
         X.st.pages = plan->pages;
+        X.st.last_free = X.st.min_free = plan->pages;
         X.st.installs++;
         __atomic_store_n(&X.installed, 1, __ATOMIC_RELEASE);
 #endif
@@ -602,7 +605,6 @@ int ps5_ptres_install(const struct ps5_ptres_plan *plan)
 int ps5_ptres_active(void)
 {
     return __atomic_load_n(&X.installed, __ATOMIC_ACQUIRE);
-
 }
 void ps5_ptres_exhausted(void)
 {
@@ -656,6 +658,11 @@ int ps5_ptres_room(ps5_u32 need)
     r->mtx_unlock((char *)(unsigned long)rec + PS5_PT_POOL_LOCK, 0, 0, 0);
     if (n >= want)
         return 1;
+    /* A refusal saw fewer valid nodes than the requested headroom; retain
+     * its low watermark even if pages return before the next stats sample. */
+    ps5_u32 low = __atomic_load_n(&X.st.min_free, __ATOMIC_RELAXED);
+    while (n < low && !__atomic_compare_exchange_n(&X.st.min_free, &low, n, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
     __atomic_add_fetch(&X.st.room_refused, 1, __ATOMIC_RELAXED);
     return 0;
 }

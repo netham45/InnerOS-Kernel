@@ -447,6 +447,8 @@ leaf_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
     if (ps5_ptpool_allow(upper) != 0) {
 #endif
         ptx_upper_unclaim(vp, upper);
+        if (upper)
+            ps5_ptpool_upper_refused();
         shortage_note();
         return -E_AGAIN;
     }
@@ -608,6 +610,8 @@ granule_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
         if (ps5_ptpool_claim(upper)) {
             ps5_ptres_drop(pt);
             ptx_upper_unclaim(vp, upper);
+            if (upper)
+                ps5_ptpool_upper_refused();
             shortage_note();
             return -E_AGAIN;
         }
@@ -633,6 +637,8 @@ granule_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
         ptx_set_domain(vp->pmap, PS5_PT_EXT_DOMAIN);
         if (ps5_ptpool_allow(upper) != 0) {
             ptx_upper_unclaim(vp, upper);
+            if (upper)
+                ps5_ptpool_upper_refused();
             shortage_note();
             return -E_AGAIN;
         }
@@ -804,6 +810,8 @@ granule_map_slots(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
         if (ps5_ptpool_claim(upper)) {
             ps5_ptres_drop(pt);
             ptx_upper_unclaim(vp, upper);
+            if (upper)
+                ps5_ptpool_upper_refused();
             shortage_note();
             return slots_refused(SLOTS_PTPOOL, -E_AGAIN, slots, 4, -1);
         }
@@ -824,6 +832,8 @@ granule_map_slots(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
         ptx_set_domain(vp->pmap, PS5_PT_EXT_DOMAIN);
         if (ps5_ptpool_allow(upper)) {
             ptx_upper_unclaim(vp, upper);
+            if (upper)
+                ps5_ptpool_upper_refused();
             shortage_note();
             return slots_refused(SLOTS_PTPOOL, -E_AGAIN, slots, 4, -1);
         }
