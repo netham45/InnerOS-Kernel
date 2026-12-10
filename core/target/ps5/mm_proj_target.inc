@@ -746,8 +746,15 @@ granule_map_slots(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
         if (e)
             return slots_refused(SLOTS_ENTER, -E_NOMEM, slots, 4, -1);
     }
-    if (same && ps5_pte_set_frames(vp->pmap, va, pa, acc) < 0)
-        return slots_refused(SLOTS_SET_FRAMES, -E_NOMEM, slots, 4, -1);
+    if (same) {
+        /* Another projector can replace this pmap group after our read:
+         * never let a stale MAP_SLOTS rewrite its new owner's frames. */
+        e = ps5_pte_set_if_frames_unmanaged(vp->pmap, va, pa, acc);
+        if (e == -E_EXIST || e == -E_NOENT || e == -E_2BIG)
+            return slots_refused(SLOTS_SET_FRAMES, -E_AGAIN, slots, 4, -1);
+        if (e < 0)
+            return slots_refused(SLOTS_SET_FRAMES, e, slots, 4, -1);
+    }
     if (any_w)
         STAT_ADD(map_rw, 1);
     else

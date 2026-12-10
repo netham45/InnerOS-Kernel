@@ -212,7 +212,7 @@ int ps5_pte_set_frames(void *pmap, ps5_u64 va, const ps5_u64 pa[4],
 
 
 /* mode 0: access = want[i]; mode 1: access = old & want[0] */
-static int edit(void *pmap, ps5_u64 va, unsigned slot_mask, const unsigned char want[4], unsigned allowed, int mode, const ps5_u64 *frames, unsigned *accessible)
+static int edit(void *pmap, ps5_u64 va, unsigned slot_mask, const unsigned char want[4], unsigned allowed, int mode, const ps5_u64 *frames, int unmanaged, unsigned *accessible)
 {
     const struct ps5_mm_raw *r = ps5_mm_raw_get();
     volatile ps5_u64 *g;
@@ -245,11 +245,16 @@ static int edit(void *pmap, ps5_u64 va, unsigned slot_mask, const unsigned char 
         goto out;
     }
     if (frames) {
-        for (i = 0; i < 4; i++)
-            if ((__atomic_load_n((volatile pte_t_ *)&g[i], __ATOMIC_RELAXED) & PS5_PTE_FRAME) != frames[i]) {
+        const ps5_u64 managed = unmanaged ? ps5_fw(PS5_FW_PS5_CONST_PTE_MANAGED) : 0;
+
+        for (i = 0; i < 4; i++) {
+            const ps5_u64 pte = __atomic_load_n((volatile pte_t_ *)&g[i], __ATOMIC_RELAXED);
+
+            if ((pte & PS5_PTE_FRAME) != frames[i] || (pte & managed)) {
                 err = -E_EXIST;
                 goto out;
             }
+        }
     }
     for (i = 0; i < 4; i++) {
         if (slot_mask & (1u << i)) {
@@ -292,7 +297,7 @@ out:
 
 int ps5_pte_set(void *pmap, ps5_u64 va, unsigned slot_mask, const unsigned char want[4], unsigned *accessible)
 {
-    return edit(pmap, va, slot_mask, want, 0, 0, 0, accessible);
+    return edit(pmap, va, slot_mask, want, 0, 0, 0, 0, accessible);
 }
 /* The common re-fault into a mapped 16 KiB owner needs only one pmap lock
  * and one page-table walk: compare all four frames before changing access. */
@@ -301,15 +306,23 @@ int ps5_pte_set_if_frames(void *pmap, ps5_u64 va, const ps5_u64 pa[4],
 {
     if (!pa || !want)
         return -E_INVAL;
-    return edit(pmap, va, 0xf, want, 0, 0, pa, 0);
+    return edit(pmap, va, 0xf, want, 0, 0, pa, 0, 0);
 }
 
+
+int ps5_pte_set_if_frames_unmanaged(void *pmap, ps5_u64 va,
+                                     const ps5_u64 pa[4], const unsigned char want[4])
+{
+    if (!pa || !want)
+        return -E_INVAL;
+    return edit(pmap, va, 0xf, want, 0, 0, pa, 1, 0);
+}
 
 int ps5_pte_restrict(void *pmap, ps5_u64 va, unsigned slot_mask, unsigned allowed, unsigned *accessible)
 {
     unsigned char unused[4] = { 0, 0, 0, 0 };
 
-    return edit(pmap, va, slot_mask, unused, allowed, 1, 0, accessible);
+    return edit(pmap, va, slot_mask, unused, allowed, 1, 0, 0, accessible);
 }
 
 /* ---- 2 MiB leaves ----------------------------------------------------------------------------------------------------------------------------------------- */

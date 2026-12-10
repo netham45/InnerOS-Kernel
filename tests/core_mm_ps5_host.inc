@@ -188,6 +188,7 @@ static struct spmap *pm_of_word(void *word)
 }
 static unsigned char *fake_text;
 static long n_poollock;
+static void (*after_pmap_unlock)(struct spmap *);
 static int in_fake_text(void *word)
 {
     return fake_text != NULL && (unsigned char *)word >= fake_text && (unsigned char *)word < fake_text + 0x3b00000;
@@ -229,6 +230,12 @@ static void m_unlock(void *word, int o, const char *f, int l)
     if (--pm->held == 0)
         pm->lockword = 4;                           /* Sony's unowned word is 4 */
     pthread_mutex_unlock(&pm->mu);
+    if (after_pmap_unlock) {
+        void (*callback)(struct spmap *) = after_pmap_unlock;
+
+        after_pmap_unlock = NULL;
+        callback(pm);
+    }
 }
 static int holds(struct spmap *pm)
 {
@@ -2207,6 +2214,13 @@ static void ra_free(void *d)
 
     mock_page_block_free(&mpages[sd->pa >> 12], 4);
 }
+/* Another projector can replace the same vmspace's group between the
+ * frame snapshot and its access edit. The old snapshot must not restore it. */
+static void replace_slot_group_after_unlock(struct spmap *pm)
+{
+    CHECK(m_enter(pm, GV(3), &descs[12], R, 0, 0) == 0);
+}
+
 static void test_map_slots(void)
 {
     struct mproc pr[1];
@@ -2259,6 +2273,14 @@ static void test_map_slots(void)
           value == RAM_PA + first[1]);
     CHECK(hw_access(pm, SV(3, 2)) == 0 &&
           hw_access(pm, SV(3, 3)) == 0);
+    after_pmap_unlock = replace_slot_group_after_unlock;
+    CHECK(mm_map_slots(mm, 0, GV(3), first, NIB(R, R, 0, 0)) == -11);
+    CHECK(after_pmap_unlock == NULL &&
+          hw_pa(pm, SV(3, 0)) == descs[12].pa &&
+          hw_pa(pm, SV(3, 1)) == descs[12].pa + 4096);
+    CHECK(mm_map_slots(mm, 0, GV(3), first, NIB(R, R, 0, 0)) == 0);
+    CHECK(hw_pa(pm, SV(3, 0)) == RAM_PA + first[0] &&
+          hw_pa(pm, SV(3, 1)) == RAM_PA + first[1]);
     touch_all(pm, GV(3), 2 * 4096);
     removed = n_remove;
     CHECK(mm_map_slots(mm, 0, GV(3), changed, NIB(R, R | W, 0, 0)) == 0);

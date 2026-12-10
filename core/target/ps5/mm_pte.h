@@ -65,6 +65,11 @@ int ps5_pte_set(void *pmap, ps5_u64 va, unsigned slot_mask, const unsigned char 
  * edits a slot; comparison and edit share one pmap lock. */
 int ps5_pte_set_if_frames(void *pmap, ps5_u64 va, const ps5_u64 pa[4],
                           const unsigned char want[4]);
+/* Independent-frame MAP_SLOTS may reuse only an unmanaged group: a managed
+ * Sony entry's PV must be removed before rewriting its access. */
+int ps5_pte_set_if_frames_unmanaged(void *pmap, ps5_u64 va,
+                                     const ps5_u64 pa[4], const unsigned char want[4]);
+
 
 /* For every i in slot_mask: access(i) &= allowed (never an upgrade); a result without READ becomes a hole. Same returns as ps5_pte_set. */
 int ps5_pte_restrict(void *pmap, ps5_u64 va, unsigned slot_mask, unsigned allowed, unsigned *accessible);
