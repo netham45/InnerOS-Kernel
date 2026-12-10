@@ -105,6 +105,16 @@ static void ptx_upper_reconcile(struct lkl_vmproj *vp, lkl_u64 va, lkl_u64 bytes
         ptx_upper_unclaim(vp, released);
     }
 }
+/* Sony may allocate one upper table before an enter fails. Refund only those
+ * still absent; retain charges for any table the failing enter left behind. */
+static void ptx_upper_failed(struct lkl_vmproj *vp, lkl_u64 va, lkl_u64 bytes, int leaf, ps5_u32 claimed)
+{
+    ps5_u32 missing;
+
+    (void)ps5_pt_need_split(vp->pmap, va, bytes, leaf, &missing);
+    ptx_upper_unclaim(vp, missing < claimed ? missing : claimed);
+}
+
 
 
 
@@ -446,12 +456,15 @@ leaf_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
 #ifdef LKL_SMP
         ps5_ptpool_drop(upper);
 #endif
-        if (err)
+        if (err) {
+            ptx_upper_failed(vp, va, LEAF_BYTES, 1, upper);
             return -E_NOMEM;
+        }
     }
     if (ps5_pde_probe(vp->pmap, va, &e) != 0 || (e & PS5_PTE_SEEN) == 0 || (e & PS5_PTE_PS) == 0 || (e & PS5_PTE_U) == 0 || (e & ps5_leaf_2m_frame) != pa0 ||
         ((e & PS5_PTE_RW) != 0) != ((prot & LKL_MM_PROT_WRITE) != 0) || ((e & PS5_PTE_NX) == 0) != ((prot & LKL_MM_PROT_EXEC) != 0)) {
         (void)ps5_mm_remove(vp->pmap, va, va + LEAF_BYTES);              /* not the entry we asked for: never leave it mapped */
+        ptx_upper_failed(vp, va, LEAF_BYTES, 1, upper);
         goto ineligible;
     }
     LEAF_ADD(0, 1);
@@ -603,8 +616,10 @@ granule_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
             ps5_ram_enter_pa(vp->pmap, o->address, pa4[0], LKL_MM_PROT_READ, 0);
         ps5_ptpool_drop(upper);
         ps5_ptres_drop(pt);
-        if (e != 0)
+        if (e != 0) {
+            ptx_upper_failed(vp, o->address, G_BYTES, 0, upper);
             return -E_NOMEM;
+        }
 #else
         if (!ps5_ptres_active() || (pt && !ps5_ptres_room(pt))) {
             ps5_ptres_exhausted();
@@ -623,8 +638,10 @@ granule_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
         }
         e = page != 0 ? ps5_mm_enter(vp->pmap, o->address, page, LKL_MM_PROT_READ, 0) :
             ps5_ram_enter_pa(vp->pmap, o->address, pa4[0], LKL_MM_PROT_READ, 0);
-        if (e != 0)
+        if (e != 0) {
+            ptx_upper_failed(vp, o->address, G_BYTES, 0, upper);
             return -E_NOMEM;
+        }
 #endif
     }
     if (!owner_ok && ps5_pte_set(vp->pmap, o->address, 0xf, acc, NULL) < 0)
@@ -812,8 +829,10 @@ granule_map_slots(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
         }
         e = granule_enter_slots(vp->pmap, va, desc, pa, acc);
 #endif
-        if (e)
+        if (e) {
+            ptx_upper_failed(vp, va, G_BYTES, 0, upper);
             return slots_refused(SLOTS_ENTER, -E_NOMEM, slots, 4, -1);
+        }
     }
     if (same) {
         /* Another projector can replace this pmap group after our read:

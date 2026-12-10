@@ -591,6 +591,9 @@ mm_release(void *opaque, lkl_u64 mm_id)
             granule_remove_all(vp);
         else
             KI->pmap_remove(vp->pmap, 0, USER_MAX);
+#ifdef MM_PROJ_TARGET_HOOKS
+        ptx_upper_release(vp);       /* pmap_remove emptied the guest's upper tables */
+#endif
         vp->pmap = NULL;
         __atomic_store_n(&vp->state, ST_RELEASED, __ATOMIC_RELEASE);
         STAT_ADD(releases, 1);
