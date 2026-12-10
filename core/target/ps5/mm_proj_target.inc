@@ -425,7 +425,6 @@ static int
 granule_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
 {
     unsigned char acc[G_SLOTS];
-    ps5_u64 pte[G_SLOTS];
     unsigned i, any_w = 0, accessible = 0, owner_ok = 0, window = 0;
     lkl_u64 idx, pa4[G_SLOTS];
     void *page;
@@ -506,15 +505,16 @@ granule_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
         shortage_note();
         return -E_AGAIN;
     }
-    if (ps5_pte_read(vp->pmap, o->address, pte, NULL) == 0) {
-        owner_ok = 1;
-        for (i = 0; i < G_SLOTS; i++)
-            if ((pte[i] & PS5_PTE_FRAME) != pa4[i])
-                owner_ok = 0;
-        if (!owner_ok && ps5_mm_remove(vp->pmap, o->address, o->address + G_BYTES) != 0)
+    e = ps5_pte_set_if_frames(vp->pmap, o->address, pa4, acc);
+    if (e >= 0) {
+        owner_ok = 1;             /* already installed and edited under one pmap lock */
+    } else if (e == -E_EXIST) {
+        if (ps5_mm_remove(vp->pmap, o->address, o->address + G_BYTES) != 0)
             return -E_INVAL;
-    } else {
-        drop_leaf_at(vp, o->address & ~(LEAF_BYTES - 1));                /* a 2 MiB leaf over this group (Linux split the huge page): pmap_enter would demote it inside Sony */
+    } else if (e == -E_2BIG) {
+        drop_leaf_at(vp, o->address & ~(LEAF_BYTES - 1));
+    } else if (e != -E_NOENT) {
+        return e;
     }
     if (!owner_ok) {
         /* Sony's pmap_enter PANICS when its page-table pool is empty: back off before it can.  With the private reserve installed the PT-level pages come from it (the pmap's domain byte), the PDP/PD pages
@@ -563,8 +563,7 @@ granule_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
             return -E_NOMEM;
 #endif
     }
-    e = ps5_pte_set(vp->pmap, o->address, 0xf, acc, NULL);
-    if (e < 0)
+    if (!owner_ok && ps5_pte_set(vp->pmap, o->address, 0xf, acc, NULL) < 0)
         return -E_NOMEM;                                         /* the granule vanished under us: the vmspace is going away */
     if (any_w)
         STAT_ADD(map_rw, 1);

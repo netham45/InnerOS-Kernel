@@ -58,6 +58,13 @@ int ps5_pte_set_frames(void *pmap, ps5_u64 va, const ps5_u64 pa[4],
 /* Set slot i of the group to want[i] for every i in slot_mask.  Returns the number of PTEs changed (>= 0) or -ENOENT/-EINVAL; *accessible (optional) = the accessible
  * mask after the edit (0 means the group holds no accessible slot: the caller may remove it). */
 int ps5_pte_set(void *pmap, ps5_u64 va, unsigned slot_mask, const unsigned char want[4], unsigned *accessible);
+/* As set(), but only if the existing group's four frames equal pa[].
+ * -ENOENT means an empty group, -E2BIG a native 2 MiB PDE leaf,
+ * -EEXIST another owner or a removable dark scaffold, -EOPNOTSUPP an
+ * unsupported 1 GiB PDP leaf or malformed nonremovable group. No mismatch
+ * edits a slot; comparison and edit share one pmap lock. */
+int ps5_pte_set_if_frames(void *pmap, ps5_u64 va, const ps5_u64 pa[4],
+                          const unsigned char want[4]);
 
 /* For every i in slot_mask: access(i) &= allowed (never an upgrade); a result without READ becomes a hole. Same returns as ps5_pte_set. */
 int ps5_pte_restrict(void *pmap, ps5_u64 va, unsigned slot_mask, unsigned allowed, unsigned *accessible);

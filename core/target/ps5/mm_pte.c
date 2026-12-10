@@ -22,7 +22,10 @@ void ps5_pte_fw_bind(void)
 }
 
 #define E_NOENT 2
+#define E_2BIG 7
+#define E_OPNOTSUPP 95
 #define E_INVAL 22
+#define E_EXIST 17
 
 typedef ps5_u64 __attribute__((may_alias)) pte_t_;
 
@@ -59,11 +62,13 @@ static int present(ps5_u64 e)
     return (e & PS5_PTE_SEEN) != 0;
 }
 
-volatile ps5_u64 *ps5_pte_locate(void *pmap, ps5_u64 va)
+static volatile ps5_u64 *pte_locate(void *pmap, ps5_u64 va, int *leaf)
 {
     const struct ps5_mm_raw *r = ps5_mm_raw_get();
     volatile ps5_u64 *pml4, *pdp, *pd, *pt;
     ps5_u64 e;
+    if (leaf)
+        *leaf = 0;
 
     if (pmap == 0 || (va & (PS5_GROUP_BYTES - 1)) != 0 || (va >> 47) != 0)
         return 0;
@@ -75,15 +80,30 @@ volatile ps5_u64 *ps5_pte_locate(void *pmap, ps5_u64 va)
         return 0;
     pdp = (volatile ps5_u64 *)r->dmap(e & PS5_PTE_FRAME);
     e = pdp[(va >> 30) & 0x1ff];
-    if (!present(e) || (e & PS5_PTE_PS))
+    if (!present(e))
         return 0;
+    if (e & PS5_PTE_PS) {
+        if (leaf)
+            *leaf = 2;             /* 1 GiB PDP leaf: cannot drop 2 MiB of it */
+        return 0;
+    }
     pd = (volatile ps5_u64 *)r->dmap(e & PS5_PTE_FRAME);
     e = pd[(va >> 21) & 0x1ff];
-    if (!present(e) || (e & PS5_PTE_PS))
+    if (!present(e))
         return 0;
+    if (e & PS5_PTE_PS) {
+        if (leaf)
+            *leaf = 1;             /* 2 MiB PDE leaf */
+        return 0;
+    }
     pt = (volatile ps5_u64 *)r->dmap(e & PS5_PTE_FRAME);
     return &pt[(va >> 12) & 0x1fc];
 }
+volatile ps5_u64 *ps5_pte_locate(void *pmap, ps5_u64 va)
+{
+    return pte_locate(pmap, va, 0);
+}
+
 
 static void lock(void *pmap)
 {
@@ -192,20 +212,44 @@ int ps5_pte_set_frames(void *pmap, ps5_u64 va, const ps5_u64 pa[4],
 
 
 /* mode 0: access = want[i]; mode 1: access = old & want[0] */
-static int edit(void *pmap, ps5_u64 va, unsigned slot_mask, const unsigned char want[4], unsigned allowed, int mode, unsigned *accessible)
+static int edit(void *pmap, ps5_u64 va, unsigned slot_mask, const unsigned char want[4], unsigned allowed, int mode, const ps5_u64 *frames, unsigned *accessible)
 {
     const struct ps5_mm_raw *r = ps5_mm_raw_get();
     volatile ps5_u64 *g;
     unsigned i, changed = 0, nchanged = 0, after = 0;
-    int err = 0;
+    int err = 0, leaf = 0;
 
     if (pmap == 0 || (va & (PS5_GROUP_BYTES - 1)) != 0 || (slot_mask & ~0xfu) != 0)
         return -E_INVAL;
     lock(pmap);
-    g = ps5_pte_locate(pmap, va);
-    if (g == 0 || (g[0] & PS5_PTE_V) == 0) {
-        err = -E_NOENT;
+    g = frames ? pte_locate(pmap, va, &leaf) : ps5_pte_locate(pmap, va);
+    if (!g) {
+        err = leaf == 2 ? -E_OPNOTSUPP : leaf ? -E_2BIG : -E_NOENT;
         goto out;
+    }
+    if (!(g[0] & PS5_PTE_V)) {
+        err = -E_NOENT;
+        if (frames) {
+            /* A dark accounted scaffold is removable, not absent: never
+             * enter over it. A group whose PTE0 lacks Sony's removal marker
+             * must not be handed to pmap_remove either. */
+            if (g[0] & PS5_PTE_SEEN)
+                err = -E_EXIST;
+            else
+                for (i = 0; i < 4; i++)
+                    if (__atomic_load_n((volatile pte_t_ *)&g[i], __ATOMIC_RELAXED)) {
+                        err = -E_OPNOTSUPP;
+                        break;
+                    }
+        }
+        goto out;
+    }
+    if (frames) {
+        for (i = 0; i < 4; i++)
+            if ((__atomic_load_n((volatile pte_t_ *)&g[i], __ATOMIC_RELAXED) & PS5_PTE_FRAME) != frames[i]) {
+                err = -E_EXIST;
+                goto out;
+            }
     }
     for (i = 0; i < 4; i++) {
         if (slot_mask & (1u << i)) {
@@ -237,7 +281,8 @@ static int edit(void *pmap, ps5_u64 va, unsigned slot_mask, const unsigned char 
         r->invalidate_page(pmap, va);
         ps5_mm_stat_edit(nchanged, 1);
     }
-    after = accessible_mask(g);
+    if (accessible)
+        after = accessible_mask(g);
 out:
     unlock(pmap);
     if (accessible)
@@ -247,14 +292,24 @@ out:
 
 int ps5_pte_set(void *pmap, ps5_u64 va, unsigned slot_mask, const unsigned char want[4], unsigned *accessible)
 {
-    return edit(pmap, va, slot_mask, want, 0, 0, accessible);
+    return edit(pmap, va, slot_mask, want, 0, 0, 0, accessible);
 }
+/* The common re-fault into a mapped 16 KiB owner needs only one pmap lock
+ * and one page-table walk: compare all four frames before changing access. */
+int ps5_pte_set_if_frames(void *pmap, ps5_u64 va, const ps5_u64 pa[4],
+                          const unsigned char want[4])
+{
+    if (!pa || !want)
+        return -E_INVAL;
+    return edit(pmap, va, 0xf, want, 0, 0, pa, 0);
+}
+
 
 int ps5_pte_restrict(void *pmap, ps5_u64 va, unsigned slot_mask, unsigned allowed, unsigned *accessible)
 {
     unsigned char unused[4] = { 0, 0, 0, 0 };
 
-    return edit(pmap, va, slot_mask, unused, allowed, 1, accessible);
+    return edit(pmap, va, slot_mask, unused, allowed, 1, 0, accessible);
 }
 
 /* ---- 2 MiB leaves ----------------------------------------------------------------------------------------------------------------------------------------- */

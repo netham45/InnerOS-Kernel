@@ -50,6 +50,24 @@ the dynamic per-CPU vmalloc path that exposed this invariant.
 The kernel and core projectors implement the following paths:
 
 1. **Projection (K1).** With quartets on, `LKL_EXT_USER_PROJECT_GRANULE` is 16 KiB. A fault holds `mmap_lock` read and `projection_lock`, samples four PTEs under one PTL, computes access from each PTE/VMA and pins present RAM pages through the native call. A contiguous, aligned group emits the 48-byte MAP fast path; any other layout emits MAP_SLOTS with four offsets and exact per-slot access. The core's native editor cannot expose a stale PA because PTE/notifier revocations run synchronously before Linux replaces or frees its frame. No shared folio moves to repair a granule. Fault-around and sequential prefault are disabled for quartets.
+
+For a later MAP of the same physical owner, `ps5_pte_set_if_frames()` compares
+the four existing frames and edits the requested slot accesses under one Sony
+pmap mutex hold and one page-table walk. That walk also distinguishes an
+absent group from a 2 MiB leaf: only the leaf requires a separate probe/removal.
+It rejects a foreign 1 GiB PDP leaf, which cannot be removed in 2 MiB pieces,
+and removes a non-present dark scaffold before entering a live replacement.
+A different owner likewise removes the old granule before replacement.
+PTE changes retain the original single-slot or whole-group TLB invalidation;
+no cached permission is reused.
+`python3 tests/core_mm_host.py --ps5 --fault-bench` separately times
+old/new absent-group classification and the old two-lock read-then-edit
+sequence against the fused edit in the host Sony model. It checks 2 MiB
+leaf replacement, 1 GiB leaf refusal, dark-scaffold replacement, mixed-slot
+protection, revocation and independent frames.
+The quartet anonymous-fault allocator already installs four PTEs on the first
+eligible fault; a four-faults-per-granule claim does not apply to that path.
+
 2. **Anonymous placement (K2).** Before an ordinary anonymous fault allocates a page, a managed private-anonymous, non-uffd VMA whose whole granule is `pte_none` gets one zeroed order-2 buddy allocation. It is split into four independent base folios; each slot of that same VMA is charged and mapped, and unused slots are freed immediately. A failed group allocation or a racing neighbour uses Linux's ordinary one-page path, then MAP_SLOTS if needed. Managed quartet mms never install the shared zero page.
 3. **Special mappings (K6).** The canonical vvar page occupies slot 0 of a split aligned order-2 allocation. Initial vvar/vDSO VMAs use 16 KiB-congruent addresses and physically aligned image storage. Relocated normal RAM pages can use MAP_SLOTS; unowned special PFNs without managed lifetime remain unsupported.
 4. **Diagnostics.** `/proc/lkl_quartet` records classification and projection counters. `shared_mixed` counts projections that actually encounter both shared and private Linux PTEs in a granule; it is not a SIGBUS count. `quartet_shared_rehome` exercises 13 address spaces and 26 fault workers on a growing shared cache file. Its fragmented mode punches/refills a mapped sibling and checks data visibility through every process; physical frame identity is deliberately not required for independent MAP_SLOTS entries. `QUARTET_FILE_CACHE=1` covers ordinary file-cache readahead; `QUARTET_SHARED_SWAP=1` covers partial and whole-file shmem swap-in; the mixed shared/private fixed-address fixture covers the Wine KUSER_SHARED_DATA layout. `projection_lock` serializes native installs/revokes, and detach drains checked installs before native vmspace teardown.
