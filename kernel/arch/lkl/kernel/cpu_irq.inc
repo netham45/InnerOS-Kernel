@@ -711,27 +711,51 @@ unsigned long lkl_cpu_events_take(int nr)
 
 int lkl_cpu_try_run_irq(int irq)
 {
-	struct lkl_cpu *cpu;
-	int ret;
+	unsigned long targets = lkl_irq_target_mask(irq);
+	struct lkl_cpu *cpu = NULL;
+	unsigned int count = lkl_ncpus();
+	int preferred = irq % count, queued = -1, ret = 0;
+	int pass, offset;
 
-	/* A free CPU0 or a recursive CPU0 entry can deliver directly. */
+	/* Prefer idle carriers, then any available token. A held token only
+	 * receives a deferred IRQ if every eligible free token was tried. */
 	PF_TOKEN_STAMP(pf_request);
-	ret = __cpu_try_get_lock(1, LKL_CPU_PROBE, 0, true, 0, &cpu);
-	if (!ret || ret == -EAGAIN) {
-		__cpu_try_get_unlock(ret, 1);
-		lkl_irq_queue(0, irq);
-		return 0;
-	}
-	if (ret == 1 && cpu->count == 1)
-		cpu->acct_hint = LKL_CPU_ACCT_HOLD_IRQ + 1;
-	if (ret > 0)
-		pf_token_acquired(0, cpu->count, PF_TOKEN_TRY, 0, NULL,
-				  pf_request, cpu->acct_start);
-	__cpu_try_get_unlock(ret, 1);
-	if (ret > 0 && cpu->count == 1)
-		lkl_cpu_enter(cpu);
+	for (pass = 0; pass < 2; pass++) {
+		for (offset = 0; offset < count; offset++) {
+			int nr = (preferred + offset) % count;
 
-	return ret;
+			if (!(targets & BIT(nr)) || !cpu_online(nr))
+				continue;
+			if (queued < 0)
+				queued = nr;
+			if (!pass &&
+			    (READ_ONCE(lkl_cpus[nr].carrier_wake) &
+			     (LKL_IDLE_WAITING | LKL_IDLE_CREDIT |
+			      LKL_IDLE_CANCELLED)) != LKL_IDLE_WAITING)
+				continue;
+			ret = __cpu_try_get_lock(1, LKL_CPU_PROBE, nr, true,
+						 0, &cpu);
+			if (ret > 0) {
+				if (cpu->count == 1)
+					cpu->acct_hint = LKL_CPU_ACCT_HOLD_IRQ + 1;
+				pf_token_acquired(nr, cpu->count, PF_TOKEN_TRY, 0,
+						  NULL, pf_request, cpu->acct_start);
+				__cpu_try_get_unlock(ret, 1);
+				if (cpu->count == 1)
+					lkl_cpu_enter(cpu);
+				return ret;
+			}
+			__cpu_try_get_unlock(ret, 1);
+			if (ret == -2 || ret == -1)
+				return ret;
+			if (ret == -EAGAIN)
+				goto defer;
+		}
+	}
+defer:
+	if (queued >= 0)
+		lkl_irq_queue(queued, irq);
+	return queued >= 0 ? 0 : -EINVAL;
 }
 
 

@@ -31,8 +31,10 @@
  * must be refused as a VERSION mismatch, not by an incidental size check.  tests/core_kabi_pin_host.py pins (version, sizeof) and fails when the size changes
  * under an unchanged version.  History: 9 -> 10: LKL_KABI_CONSTS gained LDT_MAX (sizeof 752 -> 760).  10 -> 11 (same sizeof 760): `reserved[0]` became
  * `capabilities` (reserved[15] keeps the size), and thread.td_sa and fork_req.fr_flags2 moved from the required to the optional offsets (field names and the
- * generated field set are unchanged; their position in the table moved, so a v10 loader/blob pair is refused as a version mismatch). */
-#define LKL_KABI_VERSION       11u
+ * generated field set are unchanged; their position in the table moved, so a v10 loader/blob pair is refused as a version mismatch).
+ * 11 -> 12: required socket/sockbuf readiness offsets and optional socket.so_rerror (sizeof 760 -> 808).
+ * 12 -> 13: required socket.so_oobmark so urgent readiness always reaches native poll (sizeof 808 -> 816). */
+#define LKL_KABI_VERSION       13u
 /* "LKLKABI\0" little-endian */
 #define LKL_KABI_MAGIC         0x004942414B4C4B4CULL
 #define LKL_KABI_ABSENT        0xffffffffu
@@ -75,6 +77,10 @@
     X(fork_req, fr_flags) X(fork_req, fr_pages) X(fork_req, fr_pidp) X(fork_req, fr_procp) \
     /* struct file: the object behind a descriptor (socket for DTYPE_SOCKET) */ \
     X(file, f_data) \
+    /* Sockbuf read under its lock; Sony offsets come from native poll. */ \
+    X(socket, so_rcv) X(socket, so_snd) X(socket, so_state) X(socket, so_error) X(socket, so_oobmark) \
+    X(sockbuf, sb_state) X(sockbuf, sb_flags) X(sockbuf, sb_acc) X(sockbuf, sb_ccc) \
+    X(sockbuf, sb_mbcnt) X(sockbuf, sb_hiwat) X(sockbuf, sb_lowat) X(sockbuf, sb_mbmax) \
     /* struct uio (kern_preadv/kern_pwritev argument) */ \
     X(uio, uio_iov) X(uio, uio_iovcnt) X(uio, uio_offset) X(uio, uio_resid) \
     X(uio, uio_segflg) X(uio, uio_rw) X(uio, uio_td) \
@@ -109,7 +115,8 @@
     X(proc, p_handler)  /* PS5 per-process handler handle (Q1); native: ABSENT */ \
     X(mbuf, m_next) X(mbuf, m_data) X(mbuf, m_len)  /* walk the control mbuf chain soreceive returns (IP_RECVDSTADDR/TTL); ABSENT (or no m_freem import) = no ancillary data */ \
     X(thread, td_sa)  /* embedded struct syscall_args in struct thread (11.4, 14.4); ABSENT only with LKL_KABI_CAP_STACK_SYSCALL_ARGS (the target keeps the syscall arguments in a stack-local struct: FreeBSD 11.0); the core never dereferences an absent one */ \
-    X(fork_req, fr_flags2)  /* 11.4 and 14.4 struct fork_req; ABSENT on 11.0; no core consumer (the core only creates processes with fr_flags2 == 0 where the field exists) */
+    X(fork_req, fr_flags2)  /* 11.4 and 14.4 struct fork_req; ABSENT on 11.0 */ \
+    X(socket, so_rerror) /* FreeBSD 14 deferred receive error; absent on 11 and PS5 */
 
 /* S(struct_tag): sizeof(struct struct_tag) -> field sizeof_<tag>. */
 #define LKL_KABI_SIZES(X) \

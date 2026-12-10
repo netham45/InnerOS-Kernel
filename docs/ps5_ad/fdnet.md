@@ -21,6 +21,7 @@ Notation: `dis A-B` = `build/ps5core-work/kdis.py A B` over `~/ps5_kernel/kernel
 | `kern_shutdown` | **adapted** | lookup `0x5556b0`, `soshutdown` `0x5324c0`, `fdrop` (not the `(td,args*)` body: ENOTCONN is kept) |
 | `kern_setsockopt` / `kern_getsockopt` | **adapted** | lookup `0x5556b0` + option engines `0x532790` / `0x533780` with a kernel-segment option record |
 | `kern_sendit` | **adapted** | lookup `0x5556b0` + `sosend` `0x530ac0` with a kernel uio (the tail of the Sony `0x557b00` rebuilt) |
+| `sosend` | **adapted, fd-free** | scanned `0x530ac0(so, to, uio, top, control, flags, td)`; shares the Sony partial-result/flag cleanup with `kern_sendit`, without looking up a descriptor in the caller's process |
 | `soupcall_set` / `soupcall_clear` / `solisten_upcall_set` | **adapted, routed thunk + records** (`upcall.md`) | no Sony setter: fields under the sockbuf mutex; clear `0x534cc0`; the handler travels in a record behind ONE routed CFI thunk |
 | `kern_recvit` | **refused** | none (see below) |
 
@@ -93,6 +94,7 @@ than 0/1; `kern_sendit` with the Sony-only message flag `0x40000000` (control mb
   success: `td+0x408 = len - resid` (`0x557f94-0x557f9b`); a partial transfer (resid != len) with `ERESTART`(-1)/`EINTR`(4)/`EWOULDBLOCK`(35) is success; **Sony errno 167** with a partial transfer: if `[so+0x10] & 0x800000` then `[so+0x10] |= 0x10000`, success (`0x558016-0x558039`);
   EPIPE (32), partial or not, unless `so+8 & 0x800` (SO_NOSIGPIPE) or `flags & 0x20000` (MSG_NOSIGNAL) (`0x557fae-0x557fbf`): `mtx_lock([td+8]+0x148)`, `tdsignal(td, 13)` `0x5877a0`, `mtx_unlock` (`0x557fc3-0x558003`, proc mutex word at `proc+0x148`, plan 4.2 "Signals");
   every path clears bit 7 of the byte at `so+0x12` (`and byte [so+0x12],0x7f`, `0x557f97`, `0x558052`; it is the same bit as `so+0x10 & 0x800000`, hence the order above), then drops the file (inline decrement = `fdrop` for a socket).
+* `ps5_ki_sosend` is the fd-free import used by direct guest calling-thread sends; `kern_sendit` calls the same helper. It preserves Sony errno 167's partial-send flag and clears `so+0x12` on every return. The caller owns the `so` reference through the socket's `fp`; direct calls supply a `UIO_SYSSPACE` uio and `MSG_DONTWAIT | MSG_NOSIGNAL`, and never use the guest process's fd table. The scanned `ps5.func.fdnet_sosend` recipe is shared with the existing adapter; no literal firmware address is added.
 * `control` is consumed on every path: freed by the adapter on the lookup / resid / refusal exits (the Sony body does it at `0x557dcc`, `0x557eea`), otherwise by `sosend` (the Sony tail never frees it after the call). `core/bridge/bridge.c:663` and `core/dev/*` rely on this.
 * Message flags: the Sony body rejects a flag word with `0x40000000` unless all other bits lie in `0x40320080` (`0x557b28-0x557b3b`): a Sony-only flag with its own mask; the adapter refuses it (the core passes `MSG_DONTWAIT | MSG_NOSIGNAL`). Everything else goes to `sosend` untouched, as in the body.
 * Not reproduced: the KTRACE hooks (`0x557e00`, `0x557ea3` call `0xb033b0`, observability only).

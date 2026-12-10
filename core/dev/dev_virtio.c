@@ -5,9 +5,8 @@
  *   - no pthreads: the block device's completions come from I/O worker
  *     kthreads, serialized per queue by a host mutex (used_lock);
  *   - the interrupt is never raised from the completing thread: it sets
- *     int_status and lkl_host_irq_raise()s the device's irq source, whose fn
- *     runs lkl_trigger_irq() on the lkl-irq kthread (the only thread that takes
- *     the CPU lease for it);
+ *     int_status and lkl_host_irq_raise()s the device's source, whose owning
+ *     IRQ pump delivers it on any eligible free guest CPU;
  *   - guest-supplied ring and descriptor addresses are validated against the
  *     LKL RAM window (a bad one is a core bug: host panic op -> DEAD), because
  *     the addresses become kernel pointers handed to BSD I/O.
@@ -1229,6 +1228,10 @@ virtio_setup(struct dev_vdev *dev, u32 nqueues, u32 num_max, const char *pci_nam
         dev->irq_src = -1;
         goto fail;
     }
+    if (dev->device_id == DEV_VIRTIO_ID_BLOCK)
+        lkl_host_irq_src_set_class(dev->irq_src, LKL_IRQ_SRC_BLOCK);
+    else if (dev->device_id == DEV_VIRTIO_ID_NET)
+        lkl_host_irq_src_set_class(dev->irq_src, LKL_IRQ_SRC_NETWORK);
     DEV_ATOMIC_ADD(&dev_stats.nirq_src, 1);
     if (pci) {
         dev->base = dev_iomem_register(dev, DEV_VPCI_BAR0_SIZE, &dev_vpci_iomem_ops);

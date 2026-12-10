@@ -17,16 +17,21 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--tsan", action="store_true")
+    ap.add_argument("--asan", action="store_true")
     ap.add_argument("--icmp", type=int, choices=(0, 1), default=1, help="LKL_TARGET_NET_ICMP of the build under test (default-off knob: 0 builds the layer without the ICMP echo proxy)")
     ap.add_argument("--timeout", type=int, default=150)
     a = ap.parse_args()
+    if a.asan and a.tsan:
+        ap.error("--asan and --tsan cannot be combined")
     os.makedirs(OUT, exist_ok=True)
-    exe = os.path.join(OUT, "core_net_host" + ("_tsan" if a.tsan else "") + ("" if a.icmp else "_noicmp"))
+    exe = os.path.join(OUT, "core_net_host" + ("_tsan" if a.tsan else "_asan" if a.asan else "") + ("" if a.icmp else "_noicmp"))
     cc = ["gcc", "-O1", "-g", "-pthread", "-Wall", "-Wextra", "-DLKL_HOST_TEST", "-DLKL_CORE_TEST=1", "-DLKL_TARGET_NET_ICMP=%d" % a.icmp, "-std=gnu11", "-I" + os.path.join(ROOT, "core", "net"),
           "-I" + HOST, "-I" + os.path.join(ROOT, "core", "include"),
           "-I" + os.path.join(ROOT, "kernel", "arch", "lkl", "include")]
     if a.tsan:
         cc.append("-fsanitize=thread")
+    if a.asan:
+        cc.extend(("-fsanitize=address,undefined", "-fno-omit-frame-pointer"))
     cc += [os.path.join(ROOT, "tests", "core_net_host.c")] + [os.path.join(HOST, s) for s in SRC] + [os.path.join(ROOT, "core", "net", "net_xlate.c"), os.path.join(ROOT, "core", "net", "net_sock.c"), os.path.join(ROOT, "core", "net", "net_selftest.c")] + ["-o", exe]
     b = subprocess.run(cc, capture_output=True, text=True)
     runs = []

@@ -20128,6 +20128,40 @@
       "notes": ""
     },
     {
+      "id": "ps5.off.socket.so_error",
+      "kind": "off",
+      "space": "none",
+      "value": "0x76",
+      "struct": "socket",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_tables.c",
+          "line": 334,
+          "symbol": "socket_so_error"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Native sopoll compares the socket's error halfword before declaring receive and send readiness."
+    },
+    {
+      "id": "ps5.off.socket.so_oobmark",
+      "kind": "off",
+      "space": "none",
+      "value": "0x80",
+      "struct": "socket",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_tables.c",
+          "line": 335,
+          "symbol": "socket_so_oobmark"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Native sopoll tests this out-of-band mark before checking the receive sockbuf at-mark state."
+    },
+    {
       "id": "ps5.off.socket.so_options",
       "kind": "off",
       "space": "none",
@@ -20177,6 +20211,108 @@
       "origin": "fb",
       "boot_variant": false,
       "notes": ""
+    },
+    {
+      "id": "ps5.off.socket.so_rcv_lowat",
+      "kind": "off",
+      "space": "none",
+      "value": "0x16c",
+      "struct": "socket",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_tables.c",
+          "line": 341,
+          "symbol": "sockbuf_sb_lowat"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Native sopoll compares so_rcv.sb_acc with this low-water threshold."
+    },
+    {
+      "id": "ps5.off.socket.so_snd_ccc",
+      "kind": "off",
+      "space": "none",
+      "value": "0x298",
+      "struct": "socket",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_tables.c",
+          "line": 338,
+          "symbol": "sockbuf_sb_ccc"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Native sopoll subtracts the claimed send-byte count from the high-water mark."
+    },
+    {
+      "id": "ps5.off.socket.so_snd_hiwat",
+      "kind": "off",
+      "space": "none",
+      "value": "0x29c",
+      "struct": "socket",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_tables.c",
+          "line": 340,
+          "symbol": "sockbuf_sb_hiwat"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Native sopoll computes send space from this high-water mark."
+    },
+    {
+      "id": "ps5.off.socket.so_snd_lowat",
+      "kind": "off",
+      "space": "none",
+      "value": "0x2b4",
+      "struct": "socket",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_tables.c",
+          "line": 341,
+          "symbol": "sockbuf_sb_lowat"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Native sopoll compares minimum send-space against this low-water mark."
+    },
+    {
+      "id": "ps5.off.socket.so_snd_mbcnt",
+      "kind": "off",
+      "space": "none",
+      "value": "0x2a0",
+      "struct": "socket",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_tables.c",
+          "line": 339,
+          "symbol": "sockbuf_sb_mbcnt"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Native sopoll subtracts mbuf usage from the mbuf limit."
+    },
+    {
+      "id": "ps5.off.socket.so_snd_mbmax",
+      "kind": "off",
+      "space": "none",
+      "value": "0x2ac",
+      "struct": "socket",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_tables.c",
+          "line": 342,
+          "symbol": "sockbuf_sb_mbmax"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Native sopoll computes mbuf-limited send space from this limit."
     },
     {
       "id": "ps5.off.sockopt.dir",

@@ -17,6 +17,7 @@
 #include <linux/list.h>
 #include <linux/ipv6.h>
 #include <linux/mutex.h>
+#include <linux/spinlock.h>
 #include <linux/socket.h>
 #include <linux/workqueue.h>
 #include <net/inet_sock.h>
@@ -48,6 +49,13 @@ struct lkl_host_sock {
 	bool recv_origdst;		/* IP_RECVORIGDSTADDR / IPV6_RECVORIGDSTADDR */
 	unsigned long flags;		/* LKL_HS_* */
 	int sndbuf_synced, rcvbuf_synced;	/* SO_SNDBUF / SO_RCVBUF values the host socket was last told (0 = none); see host_sync_buffers */
+	/* Protected by ready_lock; generations live in the guest-owned IRQ map. */
+	spinlock_t ready_lock;
+	u32 seen_rcv_gen, seen_snd_gen;
+	u32 irq_rcv_gen, irq_snd_gen;
+	u32 ready_epoch;
+	unsigned int ready_mask;
+	bool ready_valid;
 	unsigned int reuse_synced;	/* bit0 SO_REUSEADDR, bit1 SO_REUSEPORT: what the host socket was last told (see host_sync_reuse) */
 	/*
 	 * Data held back by MSG_MORE / TCP_CORK / UDP_CORK (Linux holds it in the socket's write queue; the FreeBSD socket has no cork that matches, and the core

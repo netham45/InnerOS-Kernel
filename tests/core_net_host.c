@@ -13,6 +13,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -32,6 +33,8 @@
 #include "lkl_target.h"
 extern int net_test_skip_close_all;
 extern void net_test_abandon(void);
+extern void (*net_test_admission_hook)(void);
+extern lkl_u32 net_test_inflight(void);
 
 static int g_checks, g_fail;
 #define CHECK(cond) do { g_checks++; if (!(cond)) { g_fail++; \
@@ -58,14 +61,28 @@ static int wait_for(int (*pred)(void), int timeout_ms)
 }
 
 #include "core_host_mock.h"
+static struct lkl_sem *(*real_sem_alloc)(int);
+static unsigned sem_alloc_calls;
+
+static struct lkl_sem *count_sem_alloc(int value)
+{
+    __atomic_add_fetch(&sem_alloc_calls, 1, __ATOMIC_RELAXED);
+    return real_sem_alloc(value);
+}
+
 
 /* ---- fake FreeBSD sockets ----------------------------------------------------- */
 
 #define QCAP 65536
 #define MAXFD (LKL_HOST_SOCKET_SLOTS + 16)
 enum { S_NEW, S_BOUND, S_LISTEN, S_CONN, S_CLOSED };
+struct m_sockbuf {
+    unsigned short state, flags;
+    unsigned int acc, ccc, mbcnt, hiwat, lowat, mbmax;
+};
 struct fsock {
     int type, fam, state, nonblock, so_error;
+    unsigned long so_oobmark;            /* 0 until an out-of-band byte arrives */
     struct fsock *connect_to;                /* slow_connect: the listener this socket is still connecting to */
     unsigned char addr[128];
     unsigned alen;
@@ -83,6 +100,7 @@ struct fsock {
     int dgconn;                          /* datagram socket connected: a send with an explicit destination is EISCONN (FreeBSD) */
     struct { int level, name, val; } sopts[16];      /* options the core forwarded (last value per level/name) */
     int nsopts;
+    struct m_sockbuf rcv, snd;
 };
 struct ffile { struct fsock *so; int refs; };          /* f_data at offset 0 */
 struct muio { void *iov; int iovcnt; long long offset; long resid; int segflg; int rw; void *td; };
@@ -101,6 +119,8 @@ static struct fsock *fs_new(int fam, int type)
     struct fsock *s = calloc(1, sizeof(*s));
 
     s->fam = fam; s->type = type; s->q = malloc(QCAP); s->refs_open = 1;
+    s->rcv.lowat = s->snd.lowat = 1;
+    s->snd.hiwat = s->snd.mbmax = QCAP;
     __atomic_add_fetch(&fsocks_live, 1, __ATOMIC_RELAXED);
     return s;
 }
@@ -126,15 +146,29 @@ static int fd_install(struct fsock *s, struct ffile **fpp)
 }
 static void upcall(struct fsock *s)
 {
-    int (*r)(void *, void *, int) = s->up_rcv, (*w)(void *, void *, int) = s->up_snd;
+    int (*r)(void *, void *, int), (*w)(void *, void *, int);
+    void *ra, *wa;
 
-    if (r) r(s, s->up_rcv_arg, 2);
-    if (w) w(s, s->up_snd_arg, 2);
+    pthread_mutex_lock(&fmu);
+    s->rcv.acc = s->qlen;
+    s->rcv.state = s->peer_gone || s->shut_rd ? 0x20 : 0;
+    s->so_oobmark = s->urgent ? 1 : 0;
+    s->snd.state = s->shut_wr ? 0x10 : 0;
+    s->snd.ccc = s->snd.mbcnt = s->peer ? s->peer->qlen : 0;
+    r = __atomic_load_n(&s->up_rcv, __ATOMIC_ACQUIRE);
+    w = __atomic_load_n(&s->up_snd, __ATOMIC_ACQUIRE);
+    ra = __atomic_load_n(&s->up_rcv_arg, __ATOMIC_ACQUIRE);
+    wa = __atomic_load_n(&s->up_snd_arg, __ATOMIC_ACQUIRE);
+    if (r) r(s, ra, 2);
+    if (w) w(s, wa, 2);
+    pthread_mutex_unlock(&fmu);
 }
 
 /* The proxy's raw ICMP socket (core/net/net_icmp.inc): SOCK_RAW/IPPROTO_ICMP creation can be made to fail (g_raw_err = FreeBSD errno, e.g. 1 EPERM), the packets sent through it are captured (the
  * destination sockaddr and the ICMP bytes), g_raw_block holds a send inside kern_sendit, g_raw_send_err fails it. */
 static int g_raw_err, g_raw_calls, g_raw_block, g_raw_send_err;
+static int g_user_send_block, g_user_send_entered;
+static int g_bulk_block_port, g_bulk_block, g_bulk_entered;
 static struct { unsigned char sa[16]; unsigned len; unsigned char data[1600]; } g_raw_sent[256];
 static int g_raw_nsent;
 static int g_socket_err;
@@ -337,14 +371,63 @@ static struct fsock *find_dgram(const unsigned char *sa)
     return NULL;
 }
 struct fmsg { void *name; unsigned namelen, p0; struct { void *b; unsigned long l; } *iov; int iovlen, p1; void *ctl; unsigned ctll; int flags; };
-static int m_sendit(void *td, int fd, void *mhv, int flags, void *ctl, int seg)
+struct mock_iov { void *b; unsigned long l; };
+static unsigned long mock_iov_length(const struct mock_iov *iov, int count)
+{
+    unsigned long n = 0;
+    for (int i = 0; i < count; i++) n += iov[i].l;
+    return n;
+}
+static void mock_iov_pull(void *dst, const struct mock_iov *iov, int count, unsigned long n)
+{
+    for (int i = 0; i < count && n; i++) {
+        unsigned long len = iov[i].l < n ? iov[i].l : n;
+        memcpy(dst, iov[i].b, len);
+        dst = (char *)dst + len;
+        n -= len;
+    }
+    if (n) abort();
+}
+static void mock_iov_push(const struct mock_iov *iov, int count, const void *src, unsigned long n)
+{
+    for (int i = 0; i < count && n; i++) {
+        unsigned long len = iov[i].l < n ? iov[i].l : n;
+        memcpy(iov[i].b, src, len);
+        src = (const char *)src + len;
+        n -= len;
+    }
+    if (n) abort();
+}
+static int mock_iov_in_region(const struct lkl_host_iovec *iov, unsigned count,
+                              const void *region, size_t region_size)
+{
+    for (unsigned i = 0; i < count; i++) {
+        uintptr_t begin = (uintptr_t)iov[i].base, start = (uintptr_t)region;
+        if (begin < start || begin - start > region_size ||
+            iov[i].len > region_size - (begin - start))
+            return 0;
+    }
+    return 1;
+}
+static int m_sendit_core(void *td, struct fsock *s, void *mhv, int flags, void *ctl, int seg)
 {
     struct fmsg *m = mhv;
-    struct fsock *s = fdt[fd]->so, *dst = NULL;
-    unsigned long len = m->iov[0].l;
+    struct fsock *dst = NULL;
+    unsigned long len = mock_iov_length((const struct mock_iov *)m->iov, m->iovlen);
     struct fsock *notify = NULL;
     (void)ctl;
     if (seg != 1 || !(flags & 0x80) || !(flags & 0x20000)) abort();       /* SYSSPACE, DONTWAIT, NOSIGNAL always set */
+    if (s->type == 2 && __atomic_load_n(&g_bulk_block, __ATOMIC_ACQUIRE) &&
+        port_of(s->addr) == g_bulk_block_port) {
+        __atomic_store_n(&g_bulk_entered, 1, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&g_bulk_block, __ATOMIC_ACQUIRE))
+            usleep(500);
+    }
+    if (s->type == 2 && __atomic_load_n(&g_user_send_block, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&g_user_send_entered, 1, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&g_user_send_block, __ATOMIC_ACQUIRE))
+            usleep(500);
+    }
     pthread_mutex_lock(&fmu);
     if (s->type == 1) {
         if (s->state != S_CONN || s->shut_wr) { pthread_mutex_unlock(&fmu); return 32; }
@@ -358,7 +441,7 @@ static int m_sendit(void *td, int fd, void *mhv, int flags, void *ctl, int seg)
         dst = s->peer;
         if (!dst) { pthread_mutex_unlock(&fmu); return 32; }                /* EPIPE */
         if (dst->qlen + len > QCAP) { len = QCAP - dst->qlen; if (!len) { pthread_mutex_unlock(&fmu); return 35; } }
-        memcpy(dst->q + dst->qlen, m->iov[0].b, len);
+        mock_iov_pull(dst->q + dst->qlen, (const struct mock_iov *)m->iov, m->iovlen, len);
         dst->qlen += (unsigned)len;
         notify = dst;
     } else if (s->type == 3) {                                                 /* raw ICMP: capture, optionally hold or fail */
@@ -371,7 +454,8 @@ static int m_sendit(void *td, int fd, void *mhv, int flags, void *ctl, int seg)
         k = __atomic_load_n(&g_raw_nsent, __ATOMIC_SEQ_CST) % 256;           /* one sender (the lkl-net thread): fill the slot, then publish it */
         memcpy(g_raw_sent[k].sa, m->name, 16);
         g_raw_sent[k].len = (unsigned)len;
-        memcpy(g_raw_sent[k].data, m->iov[0].b, len < sizeof(g_raw_sent[k].data) ? len : sizeof(g_raw_sent[k].data));
+        mock_iov_pull(g_raw_sent[k].data, (const struct mock_iov *)m->iov, m->iovlen,
+                      len < sizeof(g_raw_sent[k].data) ? len : sizeof(g_raw_sent[k].data));
         __atomic_add_fetch(&g_raw_nsent, 1, __ATOMIC_SEQ_CST);
         td_of(td)->retval[0] = (long)len;
         return 0;
@@ -387,7 +471,7 @@ static int m_sendit(void *td, int fd, void *mhv, int flags, void *ctl, int seg)
         memset(dst->q + dst->qlen + 4, 0, 28);
         memcpy(dst->q + dst->qlen + 4, s->addr, s->alen);
         if (g_force_src[0]) memcpy(dst->q + dst->qlen + 4 + 4, g_force_src, 4);
-        memcpy(dst->q + dst->qlen + 32, m->iov[0].b, len);
+        mock_iov_pull(dst->q + dst->qlen + 32, (const struct mock_iov *)m->iov, m->iovlen, len);
         dst->qlen += 32 + (unsigned)len;
         notify = dst;
     }
@@ -396,12 +480,38 @@ static int m_sendit(void *td, int fd, void *mhv, int flags, void *ctl, int seg)
     if (notify) upcall(notify);
     return 0;
 }
+static int m_sendit(void *td, int fd, void *mhv, int flags, void *ctl, int seg)
+{
+    return m_sendit_core(td, fdt[fd]->so, mhv, flags, ctl, seg);
+}
+static __thread int *direct_call_seen;
+static int m_sosend(void *sov, void *to, void *uiov, void *top, void *ctl, int flags, void *td)
+{
+    struct muio *u = uiov;
+    struct fmsg msg = { .name = to, .namelen = to ? *(unsigned char *)to : 0,
+                        .iov = u->iov, .iovlen = u->iovcnt };
+    int e;
+
+    (void)top;
+    if (u->segflg != 1 || u->rw != 1 || u->td != td)
+        abort();
+    if (direct_call_seen != NULL)
+        ++*direct_call_seen;
+    e = m_sendit_core(td, sov, &msg, flags, ctl, u->segflg);
+    if (e == 0)
+        u->resid -= td_of(td)->retval[0];
+    return e;
+}
+
+static __thread int *direct_recv_seen;
 static int m_soreceive(void *sov, void **psa, void *uiov, void **mp0, void **ctl, int *flagsp)
 {
     struct fsock *s = sov;
     struct muio *u = uiov;
-    struct { void *b; unsigned long l; } *iov = u->iov;
-    unsigned long want = iov[0].l, n;
+    struct mock_iov *iov = u->iov;
+    unsigned long want = u->resid, n;
+    if (direct_recv_seen != NULL)
+        ++*direct_recv_seen;
     (void)mp0;
     if (ctl) *ctl = NULL;
     if (u->segflg != 1 || u->rw != 0 || !(*flagsp & 0x80)) abort();
@@ -410,7 +520,7 @@ static int m_soreceive(void *sov, void **psa, void *uiov, void **mp0, void **ctl
     if (*flagsp & 1) {                                                        /* FB_MSG_OOB */
         if (!s->urgent) { pthread_mutex_unlock(&fmu); return 35; }          /* EWOULDBLOCK */
         if (!(*flagsp & 2)) s->urgent = 0;                                 /* MSG_PEEK leaves it */
-        *(unsigned char *)iov[0].b = 'U';
+        mock_iov_push(iov, u->iovcnt, "U", 1);
         u->resid -= 1;
         pthread_mutex_unlock(&fmu);
         return 0;
@@ -434,7 +544,7 @@ static int m_soreceive(void *sov, void **psa, void *uiov, void **mp0, void **ctl
             return eof ? 0 : 35;
         }
         n = want < s->qlen ? want : s->qlen;
-        memcpy(iov[0].b, s->q, n);
+        mock_iov_push(iov, u->iovcnt, s->q, n);
         if (!(*flagsp & 2)) {                                        /* MSG_PEEK leaves the data queued */
             memmove(s->q, s->q + n, s->qlen - n);
             s->qlen -= (unsigned)n;
@@ -454,7 +564,7 @@ static int m_soreceive(void *sov, void **psa, void *uiov, void **mp0, void **ctl
         memcpy(&len, s->q, 4);
         memcpy(sa, s->q + 4, 28);
         n = len < want ? len : want;
-        memcpy(iov[0].b, s->q + 32, n);
+        mock_iov_push(iov, u->iovcnt, s->q + 32, n);
         rec = 32 + len;
         if (!(*flagsp & 2)) {                                            /* MSG_PEEK leaves the datagram queued */
             memmove(s->q, s->q + rec, s->qlen - rec);
@@ -490,8 +600,13 @@ static void m_soupcall_set(void *so, int which, int (*f)(void *, void *, int), v
     if (which != 0 && which != 1) abort();                   /* 14.4 enum sb_which: SO_RCV 0, SO_SND 1 */
     if (s->state == S_LISTEN) abort();                      /* 14.4: sockbuf upcalls on a listener corrupt sol_lock */
     pthread_mutex_lock(&fmu);
-    if (which == 0) { s->up_rcv = f; s->up_rcv_arg = arg; }
-    else { s->up_snd = f; s->up_snd_arg = arg; }
+    if (which == 0) {
+        __atomic_store_n(&s->up_rcv_arg, arg, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->up_rcv, f, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&s->up_snd_arg, arg, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->up_snd, f, __ATOMIC_RELEASE);
+    }
     __atomic_add_fetch(&upcalls_set, 1, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&fmu);
 }
@@ -500,7 +615,10 @@ static void m_soupcall_clear(void *so, int which)
     struct fsock *s = so;
     if (s->state == S_LISTEN) abort();
     pthread_mutex_lock(&fmu);
-    if (which == 0) s->up_rcv = NULL; else s->up_snd = NULL;
+    if (which == 0)
+        __atomic_store_n(&s->up_rcv, NULL, __ATOMIC_RELEASE);
+    else
+        __atomic_store_n(&s->up_snd, NULL, __ATOMIC_RELEASE);
     __atomic_sub_fetch(&upcalls_set, 1, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&fmu);
 }
@@ -509,9 +627,9 @@ static void m_solisten_upcall_set(void *so, int (*f)(void *, void *, int), void 
     struct fsock *s = so;
     if (s->state != S_LISTEN) abort();
     pthread_mutex_lock(&fmu);
-    s->up_rcv = f;
-    s->up_rcv_arg = arg;
-    s->up_snd = NULL;
+    __atomic_store_n(&s->up_rcv_arg, arg, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->up_rcv, f, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->up_snd, NULL, __ATOMIC_RELEASE);
     if (f) __atomic_add_fetch(&upcalls_set, 1, __ATOMIC_RELAXED); else __atomic_sub_fetch(&upcalls_set, 1, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&fmu);
 }
@@ -537,7 +655,7 @@ static int m_fdrop(void *fp, void *td)
 static int g_host_ip_on_v6_einval;       /* FreeBSD: an IP-level option on a v6-only socket is EINVAL */
 static long g_sopt_calls;
 static int g_sopt_fail_name = -1, g_sopt_fail_errno;          /* fault injection: the host refuses this option with this errno */
-static int g_fwd_level = -1, g_fwd_name = -1, g_fwd_val = -1;      /* the last option handed to the fake host */
+static _Atomic int g_fwd_level = -1, g_fwd_name = -1, g_fwd_val = -1; /* last option handed to the fake host */
 static int m_setsockopt(void *td, int fd, int level, int name, const void *val, int seg, unsigned sz)
 {
     (void)td; (void)sz;
@@ -638,13 +756,22 @@ static int m_ioctl(void *td, int fd, unsigned long com, void *data)
 }
 static void m_free_soname(void *sa) { free(sa); }
 
-static int irq_calls, irq_last, irq_on_anchor;
+static int irq_calls, irq_last, irq_off_anchor;
+static int irq_overlap_on, irq_overlap_active, irq_overlap_both;
 static int up_ctr;
 static struct lkl_host_socket_ready ready_map;
 static unsigned int ready_count[LKL_HOST_SOCKET_SLOTS], ready_expect, ready_base;
 
 int lkl_trigger_irq(int irq)
 {
+    if (__atomic_load_n(&irq_overlap_on, __ATOMIC_ACQUIRE)) {
+        int active = __atomic_add_fetch(&irq_overlap_active, 1, __ATOMIC_SEQ_CST);
+
+        if (active >= 2)
+            __atomic_store_n(&irq_overlap_both, 1, __ATOMIC_RELEASE);
+        for (int i = 0; i < 2000 && !__atomic_load_n(&irq_overlap_both, __ATOMIC_ACQUIRE); i++)
+            usleep(100);
+    }
     unsigned long long words = __atomic_exchange_n(&ready_map.words, 0, __ATOMIC_ACQ_REL);
 
     while (words) {
@@ -659,10 +786,12 @@ int lkl_trigger_irq(int irq)
             slots &= slots - 1;
         }
     }
-    irq_last = irq;
-    if (host_test_curthread() == lkl_host_anchor_td())
-        __atomic_add_fetch(&irq_on_anchor, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&irq_last, irq, __ATOMIC_RELEASE);
+    if (host_test_curthread() != lkl_host_anchor_td())
+        __atomic_add_fetch(&irq_off_anchor, 1, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&irq_calls, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&irq_overlap_on, __ATOMIC_ACQUIRE))
+        __atomic_sub_fetch(&irq_overlap_active, 1, __ATOMIC_SEQ_CST);
     return 0;
 }
 
@@ -1035,6 +1164,57 @@ static void test_poll_emul(void)
     a2 = do_accept(srv, &e);
     CHECK(a2 != 0 && e == 0);
     a2so = last_accept_so;
+    /* Distinct sockbuf callbacks must advance only their own generation. */
+    {
+        unsigned int slot = (unsigned int)a2 - 1;
+        unsigned int rcv = __atomic_load_n(&ready_map.rcv_gen[slot], __ATOMIC_ACQUIRE);
+        unsigned int snd = __atomic_load_n(&ready_map.snd_gen[slot], __ATOMIC_ACQUIRE);
+
+        CHECK(a2so->up_rcv != NULL && a2so->up_snd != NULL);
+        a2so->up_rcv(a2so, a2so->up_rcv_arg, 0);
+        CHECK(__atomic_load_n(&ready_map.rcv_gen[slot], __ATOMIC_ACQUIRE) == rcv + 1);
+        CHECK(__atomic_load_n(&ready_map.snd_gen[slot], __ATOMIC_ACQUIRE) == snd);
+        a2so->up_snd(a2so, a2so->up_snd_arg, 0);
+        CHECK(__atomic_load_n(&ready_map.rcv_gen[slot], __ATOMIC_ACQUIRE) == rcv + 1);
+        CHECK(__atomic_load_n(&ready_map.snd_gen[slot], __ATOMIC_ACQUIRE) == snd + 1);
+        CHECK(__atomic_load_n(&ready_map.rcv_mask[slot], __ATOMIC_ACQUIRE) == 0);
+        CHECK(__atomic_load_n(&ready_map.snd_mask[slot], __ATOMIC_ACQUIRE) == W);
+        a2so->rcv.acc = 3;
+        a2so->up_rcv(a2so, a2so->up_rcv_arg, 0);
+        CHECK(__atomic_load_n(&ready_map.rcv_mask[slot], __ATOMIC_ACQUIRE) == R);
+        a2so->rcv.acc = 0;
+        a2so->rcv.state = 0x20;
+        a2so->up_rcv(a2so, a2so->up_rcv_arg, 0);
+        CHECK(__atomic_load_n(&ready_map.rcv_mask[slot], __ATOMIC_ACQUIRE) &
+              LKL_HOST_SOCKET_READY_UNKNOWN);
+        a2so->rcv.state = 0;
+        a2so->snd.flags = 0x1000;                     /* SB_STOP zeros sbspace */
+        a2so->up_snd(a2so, a2so->up_snd_arg, 0);
+        CHECK(__atomic_load_n(&ready_map.snd_mask[slot], __ATOMIC_ACQUIRE) == 0);
+        a2so->snd.flags = 0;
+        a2so->snd.ccc = a2so->snd.mbcnt = QCAP;
+        a2so->up_snd(a2so, a2so->up_snd_arg, 0);
+        CHECK(__atomic_load_n(&ready_map.snd_mask[slot], __ATOMIC_ACQUIRE) == 0);
+        a2so->snd.ccc = a2so->snd.mbcnt = 0;
+        a2so->so_error = 54;
+        a2so->up_snd(a2so, a2so->up_snd_arg, 0);
+        CHECK((__atomic_load_n(&ready_map.snd_mask[slot], __ATOMIC_ACQUIRE) &
+               (LKL_HOST_SOCKET_ERROR | LKL_HOST_SOCKET_READY_UNKNOWN)) ==
+              (LKL_HOST_SOCKET_ERROR | LKL_HOST_SOCKET_READY_UNKNOWN));
+        a2so->so_error = 0;
+        a2so->up_snd(a2so, a2so->up_snd_arg, 0);
+        CHECK(__atomic_load_n(&ready_map.snd_mask[slot], __ATOMIC_ACQUIRE) == W);
+        /* A disagreeing PS5 signature scan marks lowat ABSENT.  Neither
+         * upcall direction may read the invalid native offset. */
+        lkl_core_kabi.sockbuf_sb_lowat = LKL_KABI_ABSENT;
+        a2so->up_rcv(a2so, a2so->up_rcv_arg, 0);
+        a2so->up_snd(a2so, a2so->up_snd_arg, 0);
+        CHECK(__atomic_load_n(&ready_map.rcv_mask[slot], __ATOMIC_ACQUIRE) ==
+              LKL_HOST_SOCKET_READY_UNKNOWN);
+        CHECK(__atomic_load_n(&ready_map.snd_mask[slot], __ATOMIC_ACQUIRE) ==
+              LKL_HOST_SOCKET_READY_UNKNOWN);
+        lkl_core_kabi.sockbuf_sb_lowat = offsetof(struct m_sockbuf, lowat);
+    }
     CHECK(do_poll(srv, R) == 0);
     CHECK(do_accept(srv, &e) == 0 && e == -LX_EAGAIN);
 
@@ -1163,7 +1343,8 @@ static void test_stream(void)
     e = do_connect(cli, ga);
     CHECK(e == -LX_EINPROGRESS);                                        /* nonblocking connect, like the user-space host */
     CHECK(wait_for(irq_pred_calls, 2000));                              /* the upcall raised lkl-irq which ran lkl_trigger_irq */
-    CHECK(irq_last == 7 && irq_on_anchor > 0);                          /* on the lkl-irq kthread, with the registered irq */
+    CHECK(__atomic_load_n(&irq_last, __ATOMIC_ACQUIRE) == 7 &&
+          __atomic_load_n(&irq_off_anchor, __ATOMIC_ACQUIRE) > 0);        /* net IRQ belongs to a non-anchor pump */
     CHECK(do_poll(srv, LKL_HOST_SOCKET_READABLE) == LKL_HOST_SOCKET_READABLE);        /* listener readable: pending accept */
     CHECK((do_poll(cli, LKL_HOST_SOCKET_WRITABLE) & LKL_HOST_SOCKET_WRITABLE) != 0);
     {
@@ -1176,6 +1357,33 @@ static void test_stream(void)
     acc = do_accept(srv, &e);
     CHECK(acc != 0 && e == 0);
     CHECK(do_poll(srv, LKL_HOST_SOCKET_READABLE) == 0);                 /* backlog consumed */
+    {
+        unsigned char *region = aligned_alloc(4096, 16384);
+        struct lkl_host_iovec sendv[2], recvv[2];
+        struct lkl_host_socket_request io;
+
+        CHECK(region != NULL);
+        if (region != NULL) {
+            memset(region + 7, 'A', 4089);
+            memset(region + 4096, 'B', 2000);
+            sendv[0] = (struct lkl_host_iovec){ region + 7, 4089 };
+            sendv[1] = (struct lkl_host_iovec){ region + 4096, 2000 };
+            recvv[0] = (struct lkl_host_iovec){ region + 8192 + 3, 4093 };
+            recvv[1] = (struct lkl_host_iovec){ region + 12288, 1996 };
+            CHECK(mock_iov_in_region(sendv, 2, region, 16384));
+            CHECK(mock_iov_in_region(recvv, 2, region, 16384));
+            CHECK(!mock_iov_in_region(&(struct lkl_host_iovec){ region + 16383, 2 },
+                                      1, region, 16384)); /* reject a segment past the mapped region */
+            io = (struct lkl_host_socket_request){ .handle = cli, .iov = sendv, .iovcnt = 2, .length = 6089 };
+            CHECK(call(LKL_HOST_SOCKET_SENDMSG, &io) == 6089);
+            io = (struct lkl_host_socket_request){ .handle = acc, .iov = recvv, .iovcnt = 2, .length = 6089 };
+            CHECK(call(LKL_HOST_SOCKET_RECVMSG, &io) == 6089);
+            CHECK(!memcmp(region + 8192 + 3, region + 7, 4089) &&
+                  !memcmp(region + 8192 + 3 + 4089, region + 4096, 4) &&
+                  !memcmp(region + 12288, region + 4100, 1996));
+            free(region);
+        }
+    }
 
     CHECK(do_recv(acc, buf, sizeof(buf), 0, NULL, NULL, NULL) == -LX_EAGAIN);
     CHECK(do_send(cli, "hello", 5, NULL) == 5);
@@ -1226,6 +1434,8 @@ static void test_stream(void)
 
         CHECK(do_poll(acc, LKL_HOST_SOCKET_READABLE | 0x2) == 0);                       /* nothing urgent yet */
         CHECK(call(LKL_HOST_SOCKET_SENDMSG, &ou) == 1);
+        CHECK(__atomic_load_n(&ready_map.rcv_mask[(unsigned int)acc - 1], __ATOMIC_ACQUIRE) &
+              LKL_HOST_SOCKET_READY_UNKNOWN); /* urgent data must go through native POLLPRI */
         CHECK((do_poll(acc, LKL_HOST_SOCKET_READABLE | 0x2) & 0x2) != 0);               /* POLLPRI */
         CHECK((do_poll(acc, LKL_HOST_SOCKET_READABLE) & 0x2) == 0);                     /* not asked for: not answered */
         CHECK(do_recv(acc, &b1, 1, LX_MSG_OOB | LX_MSG_PEEK, NULL, NULL, NULL) == 1);
@@ -1346,6 +1556,188 @@ static void test_stream(void)
     }
     CHECK(fds_live == fds_before);                                       /* every descriptor was closed */
 }
+
+static void test_cached_completion_sem(void)
+{
+    unsigned long socket = mksock(LX_AF_INET, LX_SOCK_STREAM);
+    unsigned before = __atomic_load_n(&sem_alloc_calls, __ATOMIC_RELAXED);
+
+    CHECK(socket != 0);
+    for (int i = 0; i < 16; i++)
+        CHECK(do_poll(socket, LKL_HOST_SOCKET_READABLE) >= 0);
+    CHECK(__atomic_load_n(&sem_alloc_calls, __ATOMIC_RELAXED) == before);
+    CHECK(do_close(socket) == 0);
+}
+static int admission_paused, admission_resume;
+
+static void hold_admitted_caller(void)
+{
+    __atomic_store_n(&admission_paused, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&admission_resume, __ATOMIC_ACQUIRE))
+        usleep(500);
+}
+
+struct admission_call {
+    unsigned long socket;
+    int result;
+};
+
+static void *admission_caller(void *arg)
+{
+    struct admission_call *c = arg;
+
+    c->result = do_poll(c->socket, LKL_HOST_SOCKET_READABLE);
+    return NULL;
+}
+
+static void test_admission_fini_race(void)
+{
+    pthread_t thread;
+    struct admission_call c;
+
+    CHECK(lkl_net_init(NULL) == 0);
+    c.socket = mksock(LX_AF_INET, LX_SOCK_STREAM);
+    c.result = -1;
+    CHECK(c.socket != 0);
+    __atomic_store_n(&admission_paused, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&admission_resume, 0, __ATOMIC_RELEASE);
+    net_test_admission_hook = hold_admitted_caller;
+    CHECK(pthread_create(&thread, NULL, admission_caller, &c) == 0);
+    for (int i = 0; i < 3000 &&
+         !__atomic_load_n(&admission_paused, __ATOMIC_ACQUIRE); i++)
+        usleep(1000);
+    CHECK(__atomic_load_n(&admission_paused, __ATOMIC_ACQUIRE));
+    CHECK(lkl_net_fini() == LKL_EBUSY);
+    __atomic_store_n(&admission_resume, 1, __ATOMIC_RELEASE);
+    pthread_join(thread, NULL);
+    CHECK(c.result >= 0);
+    CHECK(lkl_net_fini() == 0);
+    net_test_admission_hook = NULL;
+    CHECK(fds_live == 0 && fsocks_live == 0 && upcalls_set == 0);
+}
+static unsigned char dead_send_addr[16];
+struct dead_call {
+    unsigned long socket;
+    int send;
+    int entry_result;
+    int pause_forget, unwound, release_forget;
+};
+
+static void dead_call_body(void *arg)
+{
+    struct dead_call *c = arg;
+
+    if (c->send)
+        (void)do_send(c->socket, "dead", 4, dead_send_addr);
+    else
+        (void)do_poll(c->socket, LKL_HOST_SOCKET_READABLE);
+}
+
+static void *dead_caller(void *arg)
+{
+    struct dead_call *c = arg;
+    struct lkl_host_entry frame;
+
+    c->entry_result = lkl_host_entry_run(&frame, dead_call_body, c);
+    if (c->pause_forget) {
+        __atomic_store_n(&c->unwound, 1, __ATOMIC_RELEASE);
+        while (!__atomic_load_n(&c->release_forget, __ATOMIC_ACQUIRE))
+            usleep(500);
+    }
+    lkl_host_thread_forget();
+    return NULL;
+}
+
+static void test_dead_queued_and_running(void)
+{
+    pthread_t send_thread, queued_thread;
+    struct dead_call running = { .pause_forget = 1 }, queued = { .pause_forget = 1 };
+    unsigned long independent;
+    long long t0;
+
+    unsigned char worker_peer[16];
+    CHECK(lkl_net_init(NULL) == 0);
+    running.socket = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+    independent = mksock(LX_AF_INET, LX_SOCK_STREAM);
+    queued.socket = running.socket;           /* same strand: a second call must remain queued even with spare workers */
+    running.send = 1;
+    CHECK(running.socket != 0 && independent != 0);
+    gaddr4(dead_send_addr, 10003, 127, 0, 0, 1);
+    /* Keep this specific DEAD fixture on the existing fd-based worker path:
+     * a connected UDP send to a different destination reconnects around the
+     * call.  Its blocked worker must remain abandonable by both callers. */
+    gaddr4(worker_peer, 10004, 127, 0, 0, 1);
+    CHECK(do_connect(running.socket, worker_peer) == 0);
+    __atomic_store_n(&g_user_send_entered, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_user_send_block, 1, __ATOMIC_RELEASE);
+    CHECK(pthread_create(&send_thread, NULL, dead_caller, &running) == 0);
+    for (int i = 0; i < 3000 &&
+         !__atomic_load_n(&g_user_send_entered, __ATOMIC_ACQUIRE); i++)
+        usleep(1000);
+    CHECK(__atomic_load_n(&g_user_send_entered, __ATOMIC_ACQUIRE));
+    t0 = now_ns();
+    CHECK(do_poll(independent, LKL_HOST_SOCKET_READABLE) >= 0);
+    CHECK(now_ns() - t0 < 500000000ll);         /* a stalled bulk socket cannot hold an unrelated strand */
+    CHECK(do_close(independent) == 0);
+    CHECK(pthread_create(&queued_thread, NULL, dead_caller, &queued) == 0);
+    for (int i = 0; i < 3000 && net_test_inflight() < 2; i++)
+        usleep(1000);
+    CHECK(net_test_inflight() == 2);
+    lkl_host_dead_nounwind(LKL_HOST_DEAD_HALT);
+    /* Neither thread may release its host TLS record yet. A bare sem_down
+     * unwinds without a destructor and used to strand both admissions. */
+    for (int i = 0; i < 3000 && (!__atomic_load_n(&running.unwound, __ATOMIC_ACQUIRE) ||
+                                 !__atomic_load_n(&queued.unwound, __ATOMIC_ACQUIRE)); i++)
+        usleep(1000);
+    CHECK(__atomic_load_n(&running.unwound, __ATOMIC_ACQUIRE) &&
+          __atomic_load_n(&queued.unwound, __ATOMIC_ACQUIRE));
+    CHECK(running.entry_result == LKL_HOST_ENTRY_DEAD &&
+          queued.entry_result == LKL_HOST_ENTRY_DEAD);
+    CHECK(net_test_inflight() == 0);  /* DEAD callback ran before TLS teardown */
+    CHECK(lkl_net_fini() == LKL_EBUSY); /* native worker still blocked */
+    __atomic_store_n(&g_user_send_block, 0, __ATOMIC_RELEASE);
+    CHECK(lkl_net_fini() == 0);        /* the worker drains while callers are paused */
+    CHECK(fds_live == 0 && fsocks_live == 0 && upcalls_set == 0);
+    __atomic_store_n(&running.release_forget, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&queued.release_forget, 1, __ATOMIC_RELEASE);
+    pthread_join(send_thread, NULL);
+    pthread_join(queued_thread, NULL);
+    lkl_host_dead_clear();
+}
+/* The direct caller owns busy until its nonblocking native operation returns.
+ * Force an artificial native hold and trigger DEAD in the overlap: once the
+ * hold is released, TLS unwinding or normal completion must free the slot,
+ * drain admission and allow FINI.  The worker-abandonment test above still
+ * proves callers unwind BEFORE a blocked worker is released. */
+static void test_dead_direct_inflight(void)
+{
+    pthread_t thread;
+    struct dead_call running = { .send = 1 };
+
+    CHECK(lkl_net_init(NULL) == 0);
+    running.socket = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+    CHECK(running.socket != 0);
+    gaddr4(dead_send_addr, 10003, 127, 0, 0, 1);
+    __atomic_store_n(&g_user_send_entered, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_user_send_block, 1, __ATOMIC_RELEASE);
+    CHECK(pthread_create(&thread, NULL, dead_caller, &running) == 0);
+    for (int i = 0; i < 3000 &&
+         !__atomic_load_n(&g_user_send_entered, __ATOMIC_ACQUIRE); i++)
+        usleep(1000);
+    CHECK(__atomic_load_n(&g_user_send_entered, __ATOMIC_ACQUIRE));
+    CHECK(net_test_inflight() == 1);
+    lkl_host_dead_nounwind(LKL_HOST_DEAD_HALT);
+    __atomic_store_n(&g_user_send_block, 0, __ATOMIC_RELEASE);
+    pthread_join(thread, NULL);
+    CHECK(running.entry_result == LKL_HOST_ENTRY_DEAD);
+    CHECK(net_test_inflight() == 0);
+    CHECK(lkl_net_fini() == 0);
+    CHECK(fds_live == 0 && fsocks_live == 0 && upcalls_set == 0);
+    lkl_host_dead_clear();
+}
+
+
+
 
 /* No route on the host (an IPv6 destination with no IPv6 default route): connect() must fail IMMEDIATELY with the Linux errno, never sit in a pending connect
  * (the guest's applications fall back to IPv4 only after the AAAA attempt fails).  TCP and UDP, blocking handle, and the socket stays usable for IPv4. */
@@ -1823,6 +2215,153 @@ static void test_concurrent(void)
     CHECK(do_close(srvc.srv) == 0);
 }
 
+struct strand_load {
+    pthread_barrier_t *start;
+    unsigned id;
+    unsigned failures;
+};
+
+static void *strand_load_thread(void *opaque)
+{
+    struct strand_load *w = opaque;
+    unsigned long sockets[64] = { 0 };
+    unsigned char addr[16];
+
+    pthread_barrier_wait(w->start);
+    for (unsigned i = 0; i < 64; i++) {
+        sockets[i] = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+        if (sockets[i] == 0) {
+            w->failures++;
+            continue;
+        }
+        gaddr4(addr, 10000 + w->id * 64 + i, 127, 0, 0, 1);
+        if (do_bind(sockets[i], addr, sizeof(addr)) != 0)
+            w->failures++;
+    }
+    for (unsigned i = 0; i < 64; i++) {
+        if (sockets[i] == 0)
+            continue;
+        for (unsigned j = 0; j < 8; j++)
+            if (do_poll(sockets[i], LKL_HOST_SOCKET_READABLE) < 0)
+                w->failures++;
+        if (do_close(sockets[i]) != 0)
+            w->failures++;
+    }
+    return NULL;
+}
+
+static void test_strand_pool(void)
+{
+    pthread_t threads[8];
+    struct strand_load callers[8] = { 0 };
+    pthread_barrier_t start;
+
+    CHECK(pthread_barrier_init(&start, NULL, 8) == 0);
+    for (unsigned i = 0; i < 8; i++) {
+        callers[i].start = &start;
+        callers[i].id = i;
+        CHECK(pthread_create(&threads[i], NULL, strand_load_thread, &callers[i]) == 0);
+    }
+    for (unsigned i = 0; i < 8; i++) {
+        pthread_join(threads[i], NULL);
+        CHECK(callers[i].failures == 0);
+    }
+    CHECK(pthread_barrier_destroy(&start) == 0);
+    CHECK(fsocks_live == 0 && fds_live == 0 && upcalls_set == 0);
+}
+/* A blocked native call occupies only its socket. Another socket completes
+ * before release, while later calls on the blocked socket preserve FIFO. */
+struct isolated_send {
+    unsigned long socket;
+    char payload;
+    unsigned char dst[16];
+    int result, done, native_direct;
+};
+
+static void *isolated_send_thread(void *opaque)
+{
+    struct isolated_send *s = opaque;
+    direct_call_seen = &s->native_direct;
+
+    s->result = do_send(s->socket, &s->payload, 1, s->dst);
+    direct_call_seen = NULL;
+    __atomic_store_n(&s->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static int bulk_entered(void)
+{
+    return __atomic_load_n(&g_bulk_entered, __ATOMIC_ACQUIRE);
+}
+static struct isolated_send fast_send;
+
+static int fast_done(void)
+{
+    return __atomic_load_n(&fast_send.done, __ATOMIC_ACQUIRE);
+}
+
+static void test_socket_isolation(void)
+{
+    unsigned long bulk = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+    unsigned long fast = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+    unsigned long sink = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+    struct isolated_send slow_send = { .socket = bulk, .payload = 'A' };
+    struct isolated_send later_send = { .socket = bulk, .payload = 'B' };
+    pthread_t slow_thread, later_thread, fast_thread;
+    unsigned char addr[16];
+    char arrivals[3] = { 0 };
+    int direct_receives = 0;
+    CHECK(bulk && fast && sink);
+    if (!bulk || !fast || !sink)
+        return;
+    gaddr4(addr, 40123, 127, 0, 0, 1);
+    CHECK(do_bind(bulk, addr, sizeof(addr)) == 0);
+    gaddr4(addr, 40124, 127, 0, 0, 1);
+    CHECK(do_bind(fast, addr, sizeof(addr)) == 0);
+    gaddr4(addr, 40125, 127, 0, 0, 1);
+    CHECK(do_bind(sink, addr, sizeof(addr)) == 0);
+    gaddr4(slow_send.dst, 40125, 127, 0, 0, 1);
+    gaddr4(later_send.dst, 40125, 127, 0, 0, 1);
+    fast_send = (struct isolated_send){ .socket = fast, .payload = 'C' };
+    gaddr4(fast_send.dst, 40125, 127, 0, 0, 1);
+    g_bulk_block_port = 40123;
+    __atomic_store_n(&g_bulk_entered, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_bulk_block, 1, __ATOMIC_RELEASE);
+    CHECK(pthread_create(&slow_thread, NULL, isolated_send_thread, &slow_send) == 0);
+    CHECK(wait_for(bulk_entered, 2000));
+    CHECK(pthread_create(&later_thread, NULL, isolated_send_thread, &later_send) == 0);
+    CHECK(pthread_create(&fast_thread, NULL, isolated_send_thread, &fast_send) == 0);
+    CHECK(wait_for(fast_done, 1000));
+    CHECK(__atomic_load_n(&fast_send.done, __ATOMIC_ACQUIRE) &&
+          fast_send.result == 1 &&
+          !__atomic_load_n(&slow_send.done, __ATOMIC_ACQUIRE) &&
+          !__atomic_load_n(&later_send.done, __ATOMIC_ACQUIRE));
+    __atomic_store_n(&g_bulk_block, 0, __ATOMIC_RELEASE);
+    pthread_join(fast_thread, NULL);
+    pthread_join(slow_thread, NULL);
+    pthread_join(later_thread, NULL);
+    CHECK(slow_send.result == 1 && later_send.result == 1);
+    CHECK(slow_send.native_direct == 1 && fast_send.native_direct == 1 &&
+          later_send.native_direct == 0);
+    for (int i = 0; i < 3; i++)
+        CHECK(do_recv(sink, arrivals + i, 1, 0, NULL, NULL, NULL) == 1);
+    CHECK(arrivals[0] == 'C' && arrivals[1] == 'A' && arrivals[2] == 'B');
+    CHECK(do_send(fast, &fast_send.payload, 1, fast_send.dst) == 1);
+    direct_recv_seen = &direct_receives;
+    CHECK(do_recv(sink, arrivals, 1, 0, NULL, NULL, NULL) == 1);
+    direct_recv_seen = NULL;
+    CHECK(direct_receives == 1 && arrivals[0] == 'C');
+    {
+        struct lkl_host_socket_request invalid = {
+            .handle = fast, .address = addr, .address_length = 129,
+            .buffer = &fast_send.payload, .length = 1
+        };
+        CHECK(call(LKL_HOST_SOCKET_SENDMSG, &invalid) == -LX_EINVAL);
+    }
+    CHECK(do_close(bulk) == 0 && do_close(fast) == 0 && do_close(sink) == 0);
+}
+
+
 #if LKL_TARGET_NET_ICMP
 /* ---- the ICMP echo proxy (core/net/net_icmp.inc, LKL_TARGET_NET_ICMP) ---------------------------------------------------------------------------------------------------- */
 extern void net_test_icmp_times(unsigned long long lifetime_ns, unsigned long long retry_ns);
@@ -2092,7 +2631,7 @@ static void test_icmp(void)
     __atomic_store_n(&g_raw_err, 1, __ATOMIC_SEQ_CST);                                                                 /* EPERM */
     n = icmp_msg(m, 8, 0x400, 1, 56);
     CHECK(lkl_net_icmp_echo(far, m, n) == 0);                                      /* accepted into the ring: the failure is found by the lkl-net thread */
-    WAITC(ics().sock_fail == 1);
+    WAITC(ics().sock_fail == 1 && ics().sock_state == 2 && ics().drop_nosock == 1 && RAWC == 1);
     s = ics();
     CHECK(s.sock_fail == 1 && s.sock_errno == 1 && s.sock_state == 2 && s.drop_nosock == 1 && s.sent == 0 && RAWC == 1);
     for (i = 0; i < 500; i++)                                                      /* a guest pinging in a loop: fail fast, no queueing, no new socket() */
@@ -2193,6 +2732,141 @@ static void test_poll_before_connect(void)
     CHECK(do_close(srv) == 0);
 }
 
+/* An unclassified source, such as virtio-GPU, must progress while a block
+ * callback owns pump 0. Network has its own pump at the opposite end. */
+static unsigned irq_route_block_entered, irq_route_block_released, irq_route_others;
+
+static void irq_route_block(void *arg)
+{
+    (void)arg;
+    __atomic_store_n(&irq_route_block_entered, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&irq_route_block_released, __ATOMIC_ACQUIRE))
+        usleep(100);
+    __atomic_store_n(&irq_route_block_entered, 2, __ATOMIC_RELEASE);
+}
+
+static void irq_route_other(void *arg)
+{
+    (void)arg;
+    __atomic_add_fetch(&irq_route_others, 1, __ATOMIC_RELEASE);
+}
+
+static int irq_route_block_started(void)
+{
+    return __atomic_load_n(&irq_route_block_entered, __ATOMIC_ACQUIRE) == 1;
+}
+
+static int irq_route_block_done(void)
+{
+    return __atomic_load_n(&irq_route_block_entered, __ATOMIC_ACQUIRE) == 2;
+}
+
+static int irq_route_others_done(void)
+{
+    return __atomic_load_n(&irq_route_others, __ATOMIC_ACQUIRE) == 2;
+}
+
+static void test_irq_source_routing(void)
+{
+    int blk = lkl_host_irq_src_alloc(irq_route_block, NULL, NULL);
+    int gpu = lkl_host_irq_src_alloc(irq_route_other, NULL, NULL);
+    int net = lkl_host_irq_src_alloc(irq_route_other, NULL, NULL);
+
+    CHECK(blk >= 0 && gpu >= 0 && net >= 0);
+    if (blk < 0 || gpu < 0 || net < 0)
+        return;
+    lkl_host_irq_src_set_class(blk, LKL_IRQ_SRC_BLOCK);
+    lkl_host_irq_src_set_class(net, LKL_IRQ_SRC_NETWORK);
+    lkl_host_irq_raise(blk);
+    CHECK(wait_for(irq_route_block_started, 1000));
+    lkl_host_irq_raise(gpu);
+    lkl_host_irq_raise(net);
+    CHECK(wait_for(irq_route_others_done, 1000));
+    CHECK(irq_route_block_started());
+    __atomic_store_n(&irq_route_block_released, 1, __ATOMIC_RELEASE);
+    CHECK(wait_for(irq_route_block_done, 1000));
+    lkl_host_irq_src_free(blk);
+    lkl_host_irq_src_free(gpu);
+    lkl_host_irq_src_free(net);
+}
+
+static unsigned irq_halt_entered, irq_halt_release;
+static unsigned irq_halt_cpu_slot[63];
+static int irq_halt_cpu[4], irq_halt_num_cpu, irq_halt_seen_cpu[4], irq_halt_affinity_error;
+
+static void irq_halt_hold(void *arg)
+{
+    unsigned slot = *(unsigned *)arg;
+    cpu_set_t affinity;
+
+    CPU_ZERO(&affinity);
+    CPU_SET(irq_halt_cpu[slot % irq_halt_num_cpu], &affinity);
+    if (pthread_setaffinity_np(pthread_self(), sizeof(affinity), &affinity))
+        __atomic_store_n(&irq_halt_affinity_error, 1, __ATOMIC_RELEASE);
+    irq_halt_seen_cpu[slot] = sched_getcpu();
+    __atomic_add_fetch(&irq_halt_entered, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&irq_halt_entered, __ATOMIC_ACQUIRE) != 4)
+        usleep(100);
+    (void)lkl_trigger_irq(7); /* same guest IRQ from four simultaneously active pumps */
+    while (!__atomic_load_n(&irq_halt_release, __ATOMIC_ACQUIRE))
+        usleep(500);
+}
+
+static void test_irq_pump_halt(void)
+{
+    int ids[63], chosen[4] = { -1, -1, -1, -1 };
+    unsigned count = 0, ready = 0, cpu_count = 0;
+    int irq_calls_before = __atomic_load_n(&irq_calls, __ATOMIC_ACQUIRE);
+    cpu_set_t allowed;
+
+    CPU_ZERO(&allowed);
+    CHECK(sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+    for (int cpu = 0; cpu < CPU_SETSIZE && cpu_count < 4; cpu++)
+        if (CPU_ISSET(cpu, &allowed))
+            irq_halt_cpu[cpu_count++] = cpu;
+    CHECK(cpu_count >= 2);
+    irq_halt_num_cpu = cpu_count;
+    for (; count < 63 && ready != 4; count++) {
+        irq_halt_cpu_slot[count] = 0;
+        int id = lkl_host_irq_src_alloc(irq_halt_hold, &irq_halt_cpu_slot[count], NULL);
+        if (id < 0)
+            break;
+        irq_halt_cpu_slot[count] = id % 4;
+        ids[count] = id;
+        if (chosen[id % 4] < 0) {
+            chosen[id % 4] = id;
+            ready++;
+        }
+    }
+    CHECK(ready == 4 && lkl_host_irq_pump_count() == 4);
+    __atomic_store_n(&irq_halt_entered, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&irq_halt_release, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&irq_overlap_on, 1, __ATOMIC_RELEASE);
+    if (ready == 4) {
+        lkl_host_irq_src_set_class(chosen[0], LKL_IRQ_SRC_BLOCK);
+        lkl_host_irq_src_set_class(chosen[3], LKL_IRQ_SRC_NETWORK);
+        for (unsigned i = 0; i < 4; i++)
+            lkl_host_irq_raise(chosen[i]);
+    }
+    for (unsigned i = 0; i < 3000 &&
+         __atomic_load_n(&irq_halt_entered, __ATOMIC_ACQUIRE) < 4; i++)
+        usleep(1000);
+    CHECK(__atomic_load_n(&irq_halt_entered, __ATOMIC_ACQUIRE) == 4);
+    for (unsigned i = 0; i < 3000 &&
+         __atomic_load_n(&irq_calls, __ATOMIC_ACQUIRE) < irq_calls_before + 4; i++)
+        usleep(1000);
+    CHECK(__atomic_load_n(&irq_calls, __ATOMIC_ACQUIRE) == irq_calls_before + 4);
+    CHECK(__atomic_load_n(&irq_overlap_both, __ATOMIC_ACQUIRE));
+    __atomic_store_n(&irq_overlap_on, 0, __ATOMIC_RELEASE);
+    CHECK(!__atomic_load_n(&irq_halt_affinity_error, __ATOMIC_ACQUIRE));
+    CHECK(irq_halt_seen_cpu[0] != irq_halt_seen_cpu[1]);
+    lkl_host_dead_nounwind(LKL_HOST_DEAD_HALT);
+    CHECK(lkl_host_fini() == LKL_EBUSY);       /* all pumps are still executing their callback */
+    for (unsigned i = 0; i < count; i++)
+        lkl_host_irq_src_free(ids[i]);
+    __atomic_store_n(&irq_halt_release, 1, __ATOMIC_RELEASE);
+}
+
 int main(void)
 {
     struct lkl_host_cfg cfg = { 0, 0, 0, 0 };
@@ -2204,10 +2878,24 @@ int main(void)
     setup_mock();
     ki.kern_socket = (void *)m_socket; ki.kern_close = (void *)m_close; ki.kern_bindat = (void *)m_bindat;
     ki.kern_listen = (void *)m_listen; ki.kern_connectat = (void *)m_connectat; ki.kern_accept = (void *)m_accept;
-    ki.kern_sendit = (void *)m_sendit; ki.soreceive = (void *)m_soreceive; ki.m_freem = (void *)m_m_freem; ki.sopoll = (void *)m_sopoll;
+    ki.kern_sendit = (void *)m_sendit; ki.sosend = (void *)m_sosend; ki.soreceive = (void *)m_soreceive; ki.m_freem = (void *)m_m_freem; ki.sopoll = (void *)m_sopoll;
     ki.soupcall_set = (void *)m_soupcall_set; ki.soupcall_clear = (void *)m_soupcall_clear;
     ki.solisten_upcall_set = (void *)m_solisten_upcall_set;
     kabi.k_SO_RCV = 0; kabi.k_SO_SND = 1;
+    kabi.socket_so_rcv = offsetof(struct fsock, rcv);
+    kabi.socket_so_snd = offsetof(struct fsock, snd);
+    kabi.socket_so_error = offsetof(struct fsock, so_error);
+    kabi.socket_so_state = offsetof(struct fsock, state);
+    kabi.socket_so_oobmark = offsetof(struct fsock, so_oobmark);
+    kabi.socket_so_rerror = LKL_KABI_ABSENT;
+    kabi.sockbuf_sb_state = offsetof(struct m_sockbuf, state);
+    kabi.sockbuf_sb_flags = offsetof(struct m_sockbuf, flags);
+    kabi.sockbuf_sb_acc = offsetof(struct m_sockbuf, acc);
+    kabi.sockbuf_sb_ccc = offsetof(struct m_sockbuf, ccc);
+    kabi.sockbuf_sb_mbcnt = offsetof(struct m_sockbuf, mbcnt);
+    kabi.sockbuf_sb_hiwat = offsetof(struct m_sockbuf, hiwat);
+    kabi.sockbuf_sb_lowat = offsetof(struct m_sockbuf, lowat);
+    kabi.sockbuf_sb_mbmax = offsetof(struct m_sockbuf, mbmax);
     ki.fget = (void *)m_fget; ki.fdrop = (void *)m_fdrop; ki.kern_setsockopt = (void *)m_setsockopt;
     ki.kern_getsockopt = (void *)m_getsockopt; ki.kern_shutdown = (void *)m_shutdown;
     ki.kern_getsockname = (void *)m_getsockname; ki.kern_getpeername = (void *)m_getpeername;
@@ -2227,13 +2915,19 @@ int main(void)
 
     test_xlate();
     CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
+    CHECK(lkl_host_irq_configure(4) == 0);
+    CHECK(lkl_host_irq_pump_count() == 4);
+    real_sem_alloc = lkl_core_host_ops.sem_alloc;
+    lkl_core_host_ops.sem_alloc = count_sem_alloc;
     live_before = MOCK_LIVE();
     CHECK(lkl_net_host_socket(NULL, LKL_HOST_SOCKET_CREATE, &reg) == -LX_EAFNOSUPPORT);      /* not initialised: no network */
     CHECK(lkl_net_init(NULL) == 0);
     CHECK(lkl_net_init(NULL) == LKL_EALREADY);
     CHECK(lkl_net_host_socket(NULL, LKL_HOST_SOCKET_REGISTER_IRQ, &reg) == 0);
+    test_irq_source_routing();
     CHECK(lkl_core_host_ops.thread_self != NULL);
     test_stream();
+    test_cached_completion_sem();
     test_bind_ports();
     test_tcp_user_timeout();
     test_poll_emul();
@@ -2243,6 +2937,8 @@ int main(void)
     test_unreachable_fails_fast();
     test_v4mapped_dual_stack();
     test_concurrent();
+    test_strand_pool();
+    test_socket_isolation();
     test_ready_slots();
     test_socket_capacity();
     lkl_net_stats(&st);
@@ -2258,6 +2954,10 @@ int main(void)
     CHECK(lkl_net_fini() == 0);
     CHECK(fds_live == 0 && fsocks_live == 0 && upcalls_set == 0);
     CHECK(lkl_net_host_socket(NULL, LKL_HOST_SOCKET_CREATE, &reg) == -LX_EAFNOSUPPORT);
+    test_admission_fini_race();
+    test_dead_queued_and_running();
+    test_dead_direct_inflight();
+
 
     /* HALT with live processes flags the core DEAD (lkl_host_dead_nounwind) BEFORE lkl_net_fini.  The idle lkl-net thread is asleep in a host wait that
      * DEAD wakes and unwinds; it must still close every socket it owns (the descriptors live in ITS process: nobody else can close them), clear their
@@ -2337,8 +3037,16 @@ int main(void)
 #if LKL_TARGET_NET_ICMP
     test_icmp();
 #endif
+    test_irq_pump_halt();
     for (i = 0; i < 20 && lkl_host_fini() != 0; i++)
         sleep_ms(10);
+    CHECK(i < 20);
+    {
+        struct lkl_host_stats hs;
+
+        lkl_host_stats(&hs);
+        CHECK(hs.nkthread == 0);
+    }
     {
         struct lkl_ctl_test_net_args na;
 

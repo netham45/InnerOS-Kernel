@@ -19,10 +19,11 @@
  *                   indicated sockets; POLL still probes native readiness.
  *   errno         = FreeBSD errno -> Linux errno; sockaddr/option/flag tables
  *
- * Execution.  Descriptors live in ONE process's table, so every kern_* call is
- * executed by one kthread ("lkl-net", kproc lkl) that serves requests from any
- * LKL thread (the user-space host serializes on one lock the same way).  The
- * caller sleeps on a host semaphore until its request is done; DEAD wakes it.
+ * Execution. Descriptors live in one kproc's fd table. The bridge has at
+ * least one native worker per guest CPU, sharing a FIFO of eligible calls.
+ * Each socket has one running call at a time; a worker skips calls for busy
+ * sockets instead of blocking independent latency-sensitive sockets behind
+ * them. Callers wait on cached per-thread completion semaphores.
  *
  * Plug-in: after lkl_net_init() set lkl_core_host_ops.host_socket =
  * lkl_net_host_socket. REGISTER_IRQ publishes the guest's ready bitmap to
@@ -38,13 +39,13 @@
 #include "lkl_core_abi.h"
 #include "uapi/asm/host_ops.h"
 
-/* BOOT: awake/sleepable context, creates the
- * lkl-net kthread and the irq source.  Needs lkl_host_init() done.
- * 0 or a FreeBSD errno. */
+/* BOOT: awake/sleepable context, creates a worker per guest CPU (the number
+ * already installed by lkl_host_irq_configure) and the irq source. Needs
+ * lkl_host_init() done. 0 or a FreeBSD errno. */
 int lkl_net_init(const lkl_u8 guest_ipv4[4]);
 
-/* HALT/RESET: stop the kthread (it closes every socket from its own table),
- * release the irq source.  0 or LKL_EBUSY if requests are in flight. */
+/* HALT/RESET: join every worker (the last closes all sockets in their shared
+ * descriptor table), then release the irq source. 0 or LKL_EBUSY. */
 int lkl_net_fini(void);
 
 /* lkl_host_operations.host_socket */

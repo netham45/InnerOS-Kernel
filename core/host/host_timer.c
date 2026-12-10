@@ -27,28 +27,32 @@ enum {
 
 #define IRQ_STOP_BIT (1ull << 63)
 #define IRQ_NSLOTS   63u
+#define IRQ_PUMPS_MAX 64u
 
 struct irq_slot {
     u32 inuse;                  /* 0 free, 1 allocated */
     u32 refs;                   /* owner ref + dispatch refs */
     u32 live;
-    u32 pad;
+    u32 pump;                 /* source owner: one pending bit in this pump */
     void (*fn)(void *);
     void *arg;
     void (*release)(void *);
 };
 
 static struct irq_slot irq_slots[IRQ_NSLOTS];
-static u64 irq_pending;
+static u64 irq_pending[IRQ_PUMPS_MAX];
+static u32 irq_pumps = 1;
 static u32 g_ncallout;
-static u64 irq_stamp[IRQ_NSLOTS];       /* host_op_time() of the raise that set the source's pending bit (stamped BEFORE the bit is set, kept while it stays set): the delay to its dispatch */
+static u64 irq_stamp[IRQ_NSLOTS];       /* time of the raise that set the source's pending bit */
 
 /* The age of the oldest raise the lkl-irq thread has not taken yet, 0 when none is pending.  A lock-free diagnostic for the periodic dump: the thread sleeps untimed, so a lost wake
  * shows only as a pending bit that stays old. */
 lkl_u64
 lkl_host_irq_oldest_pending_ns(void)
 {
-    u64 w = H_LOAD(&irq_pending) & ~IRQ_STOP_BIT, now, oldest = 0;
+    u64 w = 0, now, oldest = 0;
+    for (u32 pump = 0; pump < H_LOAD(&irq_pumps); pump++)
+        w |= H_LOAD(&irq_pending[pump]) & ~IRQ_STOP_BIT;
 
     if (!LKL_TARGET_PROF_MW || w == 0 || host_cold())
         return 0;
@@ -78,7 +82,11 @@ host_ncallout(void)
 u64
 lkl_host_irq_pending(void)
 {
-    return H_LOAD(&irq_pending) & ~IRQ_STOP_BIT;
+    u64 pending = 0;
+
+    for (u32 pump = 0; pump < H_LOAD(&irq_pumps); pump++)
+        pending |= H_LOAD(&irq_pending[pump]) & ~IRQ_STOP_BIT;
+    return pending;
 }
 
 int
@@ -98,12 +106,54 @@ lkl_host_irq_src_alloc(void (*fn)(void *), void *arg, void (*release)(void *))
         s->fn = fn;
         s->arg = arg;
         s->release = release;
+        /* Pump 0 is reserved for block and the last pump for network.
+         * Unclassified devices (including GPU) use the remaining pumps. */
+        u32 pumps = H_LOAD(&irq_pumps);
+        s->pump = pumps > 2 ? 1 + i % (pumps - 2) : pumps - 1;
         H_STORE(&s->live, 1);
         H_STORE(&s->refs, 1);
         return (int)i;
     }
     return -LKL_ENOMEM;
 }
+void
+lkl_host_irq_src_set_class(int src, int source_class)
+{
+    struct irq_slot *s;
+    u32 pumps;
+
+    if (src < 0 || (u32)src >= IRQ_NSLOTS)
+        return;
+    s = &irq_slots[src];
+    pumps = H_LOAD(&irq_pumps);
+    if (source_class == LKL_IRQ_SRC_BLOCK)
+        s->pump = 0;
+    else if (source_class == LKL_IRQ_SRC_NETWORK)
+        s->pump = pumps - 1;
+}
+
+u32
+lkl_host_irq_pump_count(void)
+{
+    return H_LOAD(&irq_pumps);
+}
+
+int
+lkl_host_irq_configure(u32 ncpus)
+{
+    u32 i;
+
+    if (ncpus == 0 || ncpus > IRQ_PUMPS_MAX)
+        return LKL_EINVAL;
+    for (i = H_LOAD(&irq_pumps); i < ncpus; i++) {
+        if (!host_thread_create_named(host_irq_main, (void *)(unsigned long)i,
+                                      "lkl-irq"))
+            return LKL_ENOMEM;
+        H_STORE(&irq_pumps, i + 1);
+    }
+    return 0;
+}
+
 
 static int
 slot_get(struct irq_slot *s)
@@ -143,24 +193,28 @@ lkl_host_irq_src_free(int src)
         return;
     s = &irq_slots[src];
     H_STORE(&s->live, 0);
-    H_AND(&irq_pending, ~(1ull << src));
+    H_AND(&irq_pending[s->pump], ~(1ull << src));
     slot_put(s);
 }
 
 void
 lkl_host_irq_raise(int src)
 {
-    if ((LKL_TARGET_PROF_MW || lkl_pf_active()) && src >= 0 && (u32)src < IRQ_NSLOTS && !host_cold() && !(H_LOAD(&irq_pending) & (1ull << src)))
+    if ((LKL_TARGET_PROF_MW || lkl_pf_active()) && src >= 0 &&
+        (u32)src < IRQ_NSLOTS && !host_cold() &&
+        !(H_LOAD(&irq_pending[irq_slots[src].pump]) & (1ull << src)))
         H_STORE(&irq_stamp[src], host_op_time());
-    H_OR(&irq_pending, 1ull << src);
-    host_wake_all(&irq_pending);
+    H_OR(&irq_pending[irq_slots[src].pump], 1ull << src);
+    host_wake_all(&irq_pending[irq_slots[src].pump]);
 }
 
 void
 host_irq_stop(void)
 {
-    H_OR(&irq_pending, IRQ_STOP_BIT);
-    host_wake_all(&irq_pending);
+    for (u32 pump = 0; pump < H_LOAD(&irq_pumps); pump++) {
+        H_OR(&irq_pending[pump], IRQ_STOP_BIT);
+        host_wake_all(&irq_pending[pump]);
+    }
 }
 
 int
@@ -170,7 +224,9 @@ host_irq_init(void)
 
     for (i = 0; i < IRQ_NSLOTS; i++)
         irq_slots[i].inuse = 0;
-    H_STORE(&irq_pending, 0);
+    for (i = 0; i < IRQ_PUMPS_MAX; i++)
+        H_STORE(&irq_pending[i], 0);
+    H_STORE(&irq_pumps, 1);
     H_STORE(&g_ncallout, 0);
     return 0;
 }
@@ -195,23 +251,25 @@ irq_dispatch_one(void *p)
 void
 host_irq_main(void *unused)
 {
-    (void)unused;
+    u32 pump = (u32)(unsigned long)unused;
+    u64 *pending = &irq_pending[pump];
+
     host_op_thread_detach();            /* never lingers for a join: fini waits on the counter */
     for (;;) {
         lkl_pf_thread_cpu_tick(LKL_PF_NATIVE_IRQ_PUMP);
-        u64 w = H_XCHG(&irq_pending, 0);
+        u64 w = H_XCHG(pending, 0);
         int stop = (w & IRQ_STOP_BIT) != 0;
 
         w &= ~IRQ_STOP_BIT;
         if (host_is_dead())
             w = 0;
         if (w == 0 && !stop) {
-            struct host_wb *b = host_wb_for(&irq_pending);
+            struct host_wb *b = host_wb_for(pending);
 
             /* not DEAD-aware on purpose: dead or alive, sleep until an event or stop */
-            host_wb_enter(b, NULL, &irq_pending);
-            if (H_LOAD(&irq_pending) == 0)
-                host_wb_sleep(b, &irq_pending);
+            host_wb_enter(b, NULL, pending);
+            if (H_LOAD(pending) == 0)
+                host_wb_sleep(b, pending);
             host_wb_leave(b, NULL);
             continue;
         }
@@ -240,7 +298,7 @@ host_irq_main(void *unused)
 
                 if (raised && now >= raised && lkl_pf_on(raised))
                     lkl_pf_rec(PF_IRQ_PUMP, lkl_pf_btid(), raised, now,
-                               b, now - raised, 0);
+                               b, now - raised, pump);
             }
             {
                 lkl_u64 ft0 = lkl_ft_tsc();

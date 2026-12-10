@@ -223,13 +223,8 @@ sem_try_fast(struct lkl_sem *s, u64 *state)
     return 0;
 }
 
-#ifdef LKL_SMP
 static void
 host_sem_down(struct lkl_sem *s, void (*cancel)(void))
-#else
-void
-host_op_sem_down(struct lkl_sem *s)
-#endif
 {
     u64 state = H_LOAD(&s->state);
     struct host_wb *b;
@@ -243,10 +238,10 @@ host_op_sem_down(struct lkl_sem *s)
     b = host_wb_for(s);
     r = host_rec_self();
     host_wb_enter(b, r, s);             /* L held; r->waiting = s (the DEAD walker's key) */
-    r->wchan = &r->granted;             /* set under L before any sleep: the DEAD walker reads it under L */
+    H_STORE(&r->wchan, &r->granted);    /* set under L before any sleep: the DEAD walker reads it under L */
     state = H_LOAD(&s->state);
     if (sem_try_fast(s, &state)) {
-        r->wchan = NULL;
+        H_STORE(&r->wchan, NULL);
         host_wb_leave(b, r);
         return;
     }
@@ -264,14 +259,12 @@ host_op_sem_down(struct lkl_sem *s)
         if (host_is_dead()) {
             sem_dequeue(s, r);
             H_SUB(&s->state, SEM_WAITER);
-            r->wchan = NULL;
+            H_STORE(&r->wchan, NULL);
             host_wb_leave(b, r);
-#ifdef LKL_SMP
-            /* Callers may retire a higher-level wait only after the
-             * host semaphore no longer holds its bucket lock. */
+            /* The waiter and bucket lock are gone. DEAD skips TLS
+             * destructors, so retire higher-level admission here. */
             if (cancel != NULL)
                 cancel();
-#endif
             host_dead_unwind();
         }
         lkl_prof(LKL_PROF_DOWN_SLEEP, (u64)(unsigned long)s, 0);
@@ -283,7 +276,7 @@ host_op_sem_down(struct lkl_sem *s)
     if (site != ~0u)
         lkl_mw_wait_done(site, host_op_time() - t0, 0);
     H_STORE(&r->granted, 0);
-    r->wchan = NULL;
+    H_STORE(&r->wchan, NULL);
     host_wb_leave(b, r);
     lkl_prof(LKL_PROF_DOWN_END, (u64)(unsigned long)s, 0);
 }
@@ -303,7 +296,7 @@ host_op_sem_down_carrier(struct lkl_sem *s, enum lkl_carrier_wait mode)
     b = host_wb_for(s);
     r = host_rec_self();
     host_wb_enter(b, r, s);
-    r->wchan = &r->granted;
+    H_STORE(&r->wchan, &r->granted);
     H_STORE(&r->granted, 0);
     sem_enqueue(s, r);
     H_ADD(&s->state, SEM_WAITER);
@@ -323,10 +316,11 @@ host_op_sem_down_carrier(struct lkl_sem *s, enum lkl_carrier_wait mode)
         sem_dequeue(s, r);
         H_SUB(&s->state, SEM_WAITER);
     }
-    r->wchan = NULL;
+    H_STORE(&r->wchan, NULL);
     host_wb_leave(b, r);
     return granted;
 }
+#endif
 
 void
 host_op_sem_down(struct lkl_sem *s)
@@ -339,4 +333,3 @@ host_op_sem_down_cleanup(struct lkl_sem *s, void (*cancel)(void))
 {
     host_sem_down(s, cancel);
 }
-#endif

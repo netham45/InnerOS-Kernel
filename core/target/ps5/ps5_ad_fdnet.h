@@ -50,8 +50,7 @@ void ps5_ad_fdnet_bind(const struct ps5_bases *b);
 void ps5_ad_fdnet_bind_raw(const struct ps5_fdnet_raw *raw);
 /* The table currently bound (tests check ps5_ad_fdnet_bind() against text + raw offsets). */
 void ps5_ad_fdnet_raw_get(struct ps5_fdnet_raw *out);
-/* Stores the adapters into the kimports table (fget, kern_openat, kern_fsync, kern_socket, kern_listen, kern_accept, kern_sendit, kern_recvit,
- * kern_setsockopt, kern_getsockopt, kern_shutdown, soupcall_set, soupcall_clear, solisten_upcall_set). */
+/* Stores the fdnet adapters, including fd-free sosend, into the kimports table. */
 void ps5_ad_fdnet_install(struct lkl_kimports *imp);
 
 /* 1 when `func` is a CFI thunk of the socket-upcall table (0x924528-0x924540: ((func - table) ror 3) <= 0xa4); the setters apply it to the ROUTED thunk before they store it. */
@@ -71,6 +70,7 @@ int ps5_ki_kern_socket(void *td, int domain, int type, int protocol);
 int ps5_ki_kern_listen(void *td, int s, int backlog);
 int ps5_ki_kern_accept(void *td, int s, void **name, unsigned int *namelen, void **fp);
 int ps5_ki_kern_sendit(void *td, int s, void *msghdr, int flags, void *control, int segflg);
+int ps5_ki_sosend(void *so, void *to, void *uio, void *top, void *control, int flags, void *td);
 int ps5_ki_kern_recvit(void *td, int s, void *msghdr, int fromseg, void **controlp);
 int ps5_ki_kern_setsockopt(void *td, int s, int level, int name, const void *val, int valseg, unsigned int valsize);
 int ps5_ki_kern_getsockopt(void *td, int s, int level, int name, void *val, int valseg, unsigned int *valsize);

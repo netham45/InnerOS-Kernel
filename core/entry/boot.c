@@ -543,7 +543,7 @@ int lkl_core_teardown(lkl_u32 timeout_ms)
         for (;;) {
             host_rec_for_each(reap_one, (void *)0);
             lkl_host_stats(&hs);
-            if (hs.nkthread <= 1)       /* only the anchor */
+            if (hs.nkthread <= lkl_host_irq_pump_count()) /* the IRQ pumps remain until host_thread_fini */
                 break;
             if (!teardown_left(start_ns, timeout_ms)) {
                 TEARDOWN_BUSY("kthreads", hs.nkthread, hs.nparked);
@@ -1307,6 +1307,11 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     if (e)
         goto early_teardown;
 #endif
+    /* Dispatch each native IRQ source on its own pump shard, with at least
+     * one pump per configured guest CPU before devices allocate sources. */
+    e = lkl_host_irq_configure(bargs.ncpus ? bargs.ncpus : 1);
+    if (e)
+        goto early_teardown;
     *step = 12;                         /* LKL RAM: reserved here so running out of memory is a clean BOOT failure (ENOMEM), not a DEAD half-started kernel */
     e = lkl_host_ram_reserve(bargs.ram_bytes);
     if (e)

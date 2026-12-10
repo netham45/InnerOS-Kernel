@@ -272,7 +272,7 @@ host_rec_release(struct host_rec *r)
 #endif
     r->unwind_inhibit = 0;              /* a record is reused by a later thread (same td, or the first free one): no inhibit/budget of the previous owner */
     H_STORE(&r->ctl_budget_ms, 0);
-    r->wchan = NULL;
+    H_STORE(&r->wchan, NULL);
     r->stack_base = r->stack_size = 0;
     r->paint_base = r->paint_size = 0;
     H_STORE(&r->waiting, (const void *)0);

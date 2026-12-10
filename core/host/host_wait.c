@@ -594,12 +594,16 @@ wake_rec(struct host_rec *r, void *unused)
     if (chan != NULL) {
         /* r->wchan (set by the sleeper under this bucket before it sleeps) is the channel it really waits on: the sem FIFO sleeps on its own record. */
         struct host_wb *b = host_wb_for(chan);
+        const void *target;
 
         host_wb_lock(b);
+        target = H_LOAD(&r->wchan);
+        if (target == NULL)
+            target = chan;
 #if defined(LKL_PF) && LKL_PF
-        pf_wait_wake(b->pf_waiters, r->wchan != NULL ? r->wchan : chan, 2);
+        pf_wait_wake(b->pf_waiters, target, 2);
 #endif
-        HK(wakeup)(r->wchan != NULL ? r->wchan : chan);
+        HK(wakeup)(target);
         host_wb_unlock(b);
     }
 }
@@ -752,4 +756,10 @@ void
 lkl_host_wake(const void *word)
 {
     host_wake_all(word);
+}
+
+void
+lkl_host_wake_one(const void *word)
+{
+    host_wake_one(word);
 }

@@ -69,6 +69,8 @@ static int trace_in_order(const char *names)
 }
 
 struct lkl_host_operations lkl_core_host_ops;
+int lkl_host_irq_configure(lkl_u32 ncpus) { (void)ncpus; return 0; }
+lkl_u32 lkl_host_irq_pump_count(void) { return 1; }
 #ifdef LKL_SMP
 static unsigned m_smp_host_registrations;
 int lkl_host_register_smp_ops(void)

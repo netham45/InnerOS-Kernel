@@ -326,6 +326,25 @@ void ps5_tables_build(const struct ps5_bases *b, struct lkl_kimports *imp, struc
 #define X(s, f, id) abi->s##_##f = ps5_fw(id);
     PS5_FW_KABI_OFFSET_FIELDS(X)
 #undef X
+    /* Source fields are independently witnessed in the scanned sopoll()
+     * implementation, except sb_acc and sb_state, already scanned for iface. */
+    abi->socket_so_rcv = ps5_fw(PS5_FW_PS5_OFF_SB_RCV_OFF);
+    abi->socket_so_snd = ps5_fw(PS5_FW_PS5_OFF_SB_SND_OFF);
+    abi->socket_so_state = ps5_fw(PS5_FW_PS5_OFF_SOCKET_FLAGS10);
+    abi->socket_so_error = ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_ERROR);
+    abi->socket_so_oobmark = ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_OOBMARK);
+    abi->sockbuf_sb_state = ps5_fw(PS5_FW_HELPERS_SOCKET_SO_SND_STATE) - abi->socket_so_snd;
+    abi->sockbuf_sb_flags = ps5_fw(PS5_FW_PS5_OFF_SOCKBUF_FLAGS);
+    abi->sockbuf_sb_acc = ps5_fw(PS5_FW_HELPERS_SOCKET_SO_RCV_CC) - abi->socket_so_rcv;
+    abi->sockbuf_sb_ccc = ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_SND_CCC) - abi->socket_so_snd;
+    abi->sockbuf_sb_mbcnt = ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_SND_MBCNT) - abi->socket_so_snd;
+    abi->sockbuf_sb_hiwat = ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_SND_HIWAT) - abi->socket_so_snd;
+    abi->sockbuf_sb_lowat = ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_SND_LOWAT) - abi->socket_so_snd;
+    abi->sockbuf_sb_mbmax = ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_SND_MBMAX) - abi->socket_so_snd;
+    if (ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_RCV_LOWAT) - abi->socket_so_rcv !=
+        abi->sockbuf_sb_lowat)
+        abi->sockbuf_sb_lowat = LKL_KABI_ABSENT;
+    abi->socket_so_rerror = LKL_KABI_ABSENT;
     abi->sysentvec_sv_thread_detach = ps5_fw(PS5_FW_KABI_OFFSET_SYSENTVEC_SV_THREAD_DETACH);
     abi->syscall_args_narg = ps5_fw(PS5_FW_KABI_OFFSET_SYSCALL_ARGS_NARG);
     abi->thread_td_rb_list = ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_RB_LIST);

@@ -14,6 +14,7 @@ int lkl_cpu_get(void);
 int lkl_cpu_try_get(void);
 void lkl_cpu_put(void);
 int lkl_cpu_try_run_irq(int irq);
+unsigned long lkl_irq_target_mask(int irq);
 int lkl_cpu_init(void);
 void lkl_cpu_abort_init(void);
 void lkl_cpu_shutdown(void);

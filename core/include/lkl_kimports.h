@@ -24,7 +24,7 @@
 
 #include "lkl_core_abi.h"
 
-#define LKL_KIMPORTS_VERSION   5u
+#define LKL_KIMPORTS_VERSION   6u
 /* "LKLKIMP\0" little-endian */
 #define LKL_KIMPORTS_MAGIC     0x00504D494B4C4B4CULL
 
@@ -238,6 +238,10 @@ struct lkl_kimports {
     int   (*kern_ioctl)(lki_ptr td, int fd, unsigned long com, void *data);            /* kernel-space data (FIONREAD) */
     int   (*sopoll)(lki_ptr so, int events, lki_ptr active_cred, lki_ptr td);
     int   (*soreceive)(lki_ptr so, lki_ptr *psa, lki_ptr uio, lki_ptr *mp0, lki_ptr *controlp, int *flagsp);
+    /* v6: fd-free socket send; the endpoint's native thread may use the held
+     * socket after dropping the guest CPU token, without the kproc fd table. */
+    int   (*sosend)(lki_ptr so, lki_ptr to, lki_ptr uio, lki_ptr top,
+                    lki_ptr control, int flags, lki_ptr td);
     /* OPTIONAL (v4): `void m_freem(struct mbuf *)`, both tiers.  With the kabi mbuf_m_next/m_data/m_len it lets core/net take the
      * ancillary data soreceive returns (IP_RECVDSTADDR = the real destination address, IP_RECVTTL/IPV6_HOPLIMIT) and free the
      * control mbuf chain.  NULL (or any of the three mbuf offsets ABSENT): receive asks for no control data and the guest's
@@ -426,7 +430,7 @@ struct lkl_kimports {
     X(kern_close) X(kern_preadv) X(kern_pwritev) X(kern_fsync) X(fget) X(finstall) X(cap_rights_init_) \
     X(fdrop) X(kern_socket) X(kern_bindat) X(kern_connectat) X(kern_listen) X(kern_accept) X(kern_sendit) \
     X(kern_recvit) X(kern_setsockopt) X(kern_getsockopt) X(kern_shutdown) X(kern_getsockname) \
-    X(kern_getpeername) X(free_soname) X(kern_ioctl) X(sopoll) X(soreceive) X(soupcall_set) X(soupcall_clear) \
+    X(kern_getpeername) X(free_soname) X(kern_ioctl) X(sopoll) X(soreceive) X(sosend) X(soupcall_set) X(soupcall_clear) \
     X(solisten_upcall_set)
 
 #define LKI_COUNT_(f) + 1

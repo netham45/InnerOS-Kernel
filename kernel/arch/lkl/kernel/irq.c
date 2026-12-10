@@ -225,6 +225,34 @@ static struct irq_info {
 } irqs[NR_IRQS];
 
 #ifdef CONFIG_LKL_SMP
+/* Read by native IRQ producers without entering Linux. Zero means the
+ * default affinity of all online vCPUs. */
+static unsigned long irq_target_masks[NR_IRQS];
+static struct irq_chip lkl_irq_chip;
+
+unsigned long lkl_irq_target_mask(int irq)
+{
+	unsigned long online = READ_ONCE(*cpumask_bits(cpu_online_mask));
+	unsigned long mask = READ_ONCE(irq_target_masks[irq]) & online;
+
+	return mask ? mask : online;
+}
+
+static int lkl_irq_set_affinity(struct irq_data *data,
+				const struct cpumask *mask, bool force)
+{
+	unsigned long targets = *cpumask_bits(mask) &
+		READ_ONCE(*cpumask_bits(cpu_online_mask));
+
+	(void)force;
+	if (!targets)
+		return -EINVAL;
+	WRITE_ONCE(irq_target_masks[data->irq], targets);
+	return IRQ_SET_MASK_OK;
+}
+#endif
+
+#ifdef CONFIG_LKL_SMP
 static arch_spinlock_t irq_slots_lock = __ARCH_SPIN_LOCK_UNLOCKED;
 
 static void lock_irq_slots(void)
@@ -304,7 +332,7 @@ int lkl_trigger_irq(int irq)
 	 */
 #ifdef CONFIG_LKL_SMP
 	if (!this_irq_cpu()->enabled) {
-		lkl_irq_queue(0, irq);
+		lkl_irq_queue(lkl_cpu_self(), irq);
 #else
 	if (!irqs_enabled) {
 		set_irq_pending(irq);
@@ -521,7 +549,7 @@ int lkl_get_free_irq(const char *user)
 	unlock_irq_slots();
 #ifdef CONFIG_LKL_SMP
 	if (ret >= 0 && lkl_is_running())
-		irq_set_chip_and_handler(ret, &dummy_irq_chip, handle_simple_irq);
+		irq_set_chip_and_handler(ret, &lkl_irq_chip, handle_edge_irq);
 #endif
 
 	return ret;
@@ -560,8 +588,8 @@ int lkl_get_free_irq_block(const char *user, int nr_irqs)
 #ifdef CONFIG_LKL_SMP
 	if (ret >= 0 && lkl_is_running())
 		for (j = 0; j < nr_irqs; j++)
-			irq_set_chip_and_handler(ret + j, &dummy_irq_chip,
-						 handle_simple_irq);
+			irq_set_chip_and_handler(ret + j, &lkl_irq_chip,
+						 handle_edge_irq);
 #endif
 	return ret;
 }
@@ -579,6 +607,9 @@ void lkl_put_irq(int i, const char *user)
 	}
 
 	irqs[i].user = NULL;
+#ifdef CONFIG_LKL_SMP
+	WRITE_ONCE(irq_target_masks[i], 0);
+#endif
 	unlock_irq_slots();
 }
 
@@ -767,8 +798,17 @@ void init_IRQ(void)
 {
 	int i;
 
+#ifdef CONFIG_LKL_SMP
+	lkl_irq_chip = dummy_irq_chip;
+	lkl_irq_chip.name = "lkl";
+	lkl_irq_chip.irq_set_affinity = lkl_irq_set_affinity;
+#endif
 	for (i = 0; i < NR_IRQS; i++)
+#ifdef CONFIG_LKL_SMP
+		irq_set_chip_and_handler(i, &lkl_irq_chip, handle_edge_irq);
+#else
 		irq_set_chip_and_handler(i, &dummy_irq_chip, handle_simple_irq);
+#endif
 
 	pr_info("InnerOS: IRQs initialized\n");
 }

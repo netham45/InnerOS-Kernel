@@ -5,6 +5,7 @@ epoll_wait05 check (v16.3 host sockets).  Raw libc calls so bad lengths / pointe
 import ctypes
 import errno
 import os
+import mmap
 import select
 import signal
 import socket
@@ -206,6 +207,89 @@ def send_cases():
     expect('sendto(udp): unconnected, salen 3 is EINVAL', call(libc.sendto, un.fileno(), data, 10, 0, to, 3), errno.EINVAL)
 
 
+def pinned_pages_cases():
+    """Three bytes in three disjoint pages need three pin slots, not two."""
+    srv, sender, receiver = connected_pair(socket.SOCK_DGRAM)
+    source = [mmap.mmap(-1, mmap.PAGESIZE) for _ in range(3)]
+    target = [mmap.mmap(-1, mmap.PAGESIZE) for _ in range(3)]
+    try:
+        receiver.settimeout(2)
+        for i, page in enumerate(source):
+            page[0] = ord('A') + i
+        sent = sender.sendmsg([memoryview(page)[:1] for page in source])
+        check('pages: three one-byte sends across distinct pages', sent == 3, f'sent={sent}')
+        received, _, _, _ = receiver.recvmsg_into([memoryview(page)[:1] for page in target])
+        check('pages: three one-byte receives across distinct pages',
+              received == 3 and bytes(page[0] for page in target) == b'ABC',
+              f'received={received} bytes={bytes(page[0] for page in target)!r}')
+    finally:
+        sender.close()
+        srv.close()
+        for page in source + target:
+            page.close()
+
+def native_segment_limit_cases():
+    """1024 legal guest iovecs straddle pages and become 2048 native segments."""
+    count, page = 1024, mmap.PAGESIZE
+    span, total = page * 2, count * 2
+    source = mmap.mmap(-1, count * span)
+    target = mmap.mmap(-1, count * span)
+    sendv = [memoryview(source)[i * span + page - 1:i * span + page + 1]
+             for i in range(count)]
+    recvv = [memoryview(target)[i * span + page - 1:i * span + page + 1]
+             for i in range(count)]
+
+    def remaining(views, used):
+        index, offset = divmod(used, 2)
+        return [views[index][offset:]] + views[index + 1:]
+
+    try:
+        for i, view in enumerate(sendv):
+            view[:] = bytes((i & 255, (i + 1) & 255))
+        for kind, label in ((socket.SOCK_STREAM, 'stream'),
+                            (socket.SOCK_DGRAM, 'datagram')):
+            for view in recvv:
+                view[:] = b'\0\0'
+            srv, sender, receiver = connected_pair(kind)
+            try:
+                sender.settimeout(2)
+                receiver.settimeout(2)
+                sent = 0
+                if kind == socket.SOCK_STREAM:
+                    while sent < total:
+                        n = sender.sendmsg(remaining(sendv, sent))
+                        if not n:
+                            break
+                        sent += n
+                else:
+                    sent = sender.sendmsg(sendv)
+                check(f'segments: {label} 1024 straddled iovecs send',
+                      sent == total, f'sent={sent}')
+                received = 0
+                if kind == socket.SOCK_STREAM:
+                    while received < total:
+                        n, _, _, _ = receiver.recvmsg_into(remaining(recvv, received))
+                        if not n:
+                            break
+                        received += n
+                else:
+                    received, _, _, _ = receiver.recvmsg_into(recvv)
+                check(f'segments: {label} 1024 straddled iovecs receive',
+                      received == total and b''.join(sendv) == b''.join(recvv),
+                      f'received={received}')
+            finally:
+                sender.close()
+                receiver.close()
+                srv.close()
+    finally:
+        sendv.clear()
+        del view
+        recvv.clear()
+        source.close()
+        target.close()
+
+
+
 def drain(sock, want, kind):
     """Bytes (stream) / one datagram length (dgram) readable right now, retrying briefly for delivery; 0 if nothing arrives."""
     deadline = time.time() + 1.0
@@ -262,9 +346,10 @@ def epoll_cases():
 
 
 def main():
-    only = sys.argv[1:] or ['bind', 'connect', 'accept', 'getsockopt', 'send', 'more', 'epoll']
-    for name, fn in (('bind', bind_cases), ('connect', connect_cases), ('accept', accept_cases), ('getsockopt', getsockopt_cases), ('send', send_cases),
-                     ('more', more_cases), ('epoll', epoll_cases)):
+    only = sys.argv[1:] or ['bind', 'connect', 'accept', 'getsockopt', 'send', 'more', 'epoll', 'pages', 'segments']
+    for name, fn in (('bind', bind_cases), ('connect', connect_cases), ('accept', accept_cases), ('getsockopt', getsockopt_cases),
+                     ('send', send_cases), ('more', more_cases), ('epoll', epoll_cases), ('pages', pinned_pages_cases),
+                     ('segments', native_segment_limit_cases)):
         if name in only:
             print('==', name, flush=True)
             fn()

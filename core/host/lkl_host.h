@@ -57,6 +57,9 @@ extern struct lkl_host_operations lkl_core_host_ops;
 #ifdef LKL_SMP
 int lkl_host_register_smp_ops(void);
 #endif
+/* Host-side wait used by core subsystems: on DEAD the semaphore unlinks the
+ * waiter first, then invokes cancel before unwinding the caller's entry. */
+void host_op_sem_down_cleanup(struct lkl_sem *sem, void (*cancel)(void));
 
 /* ---- DEAD state (plan 5, failure containment) ----------------------------- */
 
@@ -172,15 +175,15 @@ unsigned lkl_host_thread_stack_scan(void *td, lkl_u64 lo, lkl_u64 hi, lkl_u64 *o
  * (see host_thread.c, "Leavers"); LKL_EBUSY after timeout_ms.  Callable after lkl_host_fini; trivially 0 where the target does not track. */
 int lkl_host_leavers_gone(lkl_u32 timeout_ms);
 
-/* ---- irq sources (timer upcall -> lkl-irq kthread) --------------------------- */
-
-/* A source is a (fn,arg) pair run on the lkl-irq kthread (which may take the
- * CPU lease).  raise() is the ONLY thing callout / soupcall / bufdone context
- * may do: it sets a pending bit and wakes the kthread; it never takes the
- * lease and never sleeps (it takes one MTX_DEF wait-bucket mutex).
- * release(arg), if non-NULL, runs after src_free() once fn can no longer be
- * running (on whichever thread drops the last reference). */
+/* Each IRQ source has one pump owner. There is one pump per guest CPU.
+ * Native callbacks only set their source bit and wake that pump; they never
+ * take a guest CPU token. A source's final release waits for dispatch refs. */
+#define LKL_IRQ_SRC_BLOCK   1
+#define LKL_IRQ_SRC_NETWORK 2
+int  lkl_host_irq_configure(lkl_u32 ncpus);
+lkl_u32 lkl_host_irq_pump_count(void);
 int  lkl_host_irq_src_alloc(void (*fn)(void *), void *arg, void (*release)(void *)); /* src id >= 0 or -LKL_ENOMEM */
+void lkl_host_irq_src_set_class(int src, int source_class);
 void lkl_host_irq_src_free(int src);
 void lkl_host_irq_raise(int src);
 
@@ -200,6 +203,8 @@ int  lkl_host_wait_ms_intr(lkl_u32 *word, lkl_u32 val, lkl_u32 timeout_ms);
 void lkl_host_ctl_budget_set(lkl_u32 ms);
 lkl_u32 lkl_host_ctl_budget(void);
 void lkl_host_wake(const void *word);
+/* Wake one worker on a shared wait word; teardown still wakes all. */
+void lkl_host_wake_one(const void *word);
 
 /* ---- memory (LKL RAM: 16 KiB blocks split into 4 KiB frames) ------------------ */
 

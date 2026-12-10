@@ -99,7 +99,7 @@ lkl_net_icmp_echo(const lkl_u8 dst[4], const lkl_u8 *icmp, lkl_u32 len)
             ic->head++;
             lkl_host_hlock_unlock(ic->lock);
             IC_ADD(req);
-            net_kick();
+            net_kick_all();             /* the ICMP proxy runs only on worker 0 */
         }
     }
     __atomic_sub_fetch(&ic_prod_busy, 1, __ATOMIC_SEQ_CST);
@@ -123,7 +123,7 @@ icmp_irq_fn(void *unused)                               /* lkl-irq kthread */
 {
     (void)unused;
     IC_ADD(wake);
-    net_kick();
+    net_kick_all();
 }
 
 static void
@@ -316,7 +316,7 @@ icmp_drain(struct net_icmp *ic)
         resid = *(long *)(uiob + KB->uio_uio_resid);
         icmp_take(ic, ic->rx, (lkl_u32)((long)ICMP_RX_BUF - resid));
     }
-    net_kick();                                          /* budget used up: more may be queued */
+    net_kick_all();                                      /* budget used up: more may be queued */
 }
 
 /* One pass of the lkl-net thread: pending requests out, replies in, stale entries forgotten. */

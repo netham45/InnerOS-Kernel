@@ -688,9 +688,9 @@ host_thread_fini(void)
         return 0;
     /* A thread that was just joined still has to release its record and leave
      * (nkthread drops after the join returns): give those transients a moment. */
-    for (n = 0; n < 100 && H_LOAD(&g_nkthread) > 1; n++)
+    for (n = 0; n < 100 && H_LOAD(&g_nkthread) > lkl_host_irq_pump_count(); n++)
         (void)HK(pause_sbt)("lklfini", HOST_SBT_1MS, 0, 0);
-    if (H_LOAD(&g_nkthread) > 1)
+    if (H_LOAD(&g_nkthread) > lkl_host_irq_pump_count())
         return LKL_EBUSY;
     host_timers_free_all();             /* HALT/DEAD may leave armed clock events behind */
     host_irq_stop();

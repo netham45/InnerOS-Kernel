@@ -314,6 +314,7 @@ static void typecheck(struct lkl_kimports *k)
 {
     k->fget = ps5_ki_fget; k->kern_openat = ps5_ki_kern_openat; k->kern_fsync = ps5_ki_kern_fsync; k->kern_socket = ps5_ki_kern_socket;
     k->kern_listen = ps5_ki_kern_listen; k->kern_accept = ps5_ki_kern_accept; k->kern_sendit = ps5_ki_kern_sendit; k->kern_recvit = ps5_ki_kern_recvit;
+    k->sosend = ps5_ki_sosend;
     k->kern_setsockopt = ps5_ki_kern_setsockopt; k->kern_getsockopt = ps5_ki_kern_getsockopt; k->kern_shutdown = ps5_ki_kern_shutdown;
     k->soupcall_set = ps5_ki_soupcall_set; k->soupcall_clear = ps5_ki_soupcall_clear; k->solisten_upcall_set = ps5_ki_solisten_upcall_set;
 }
@@ -363,6 +364,7 @@ static void test_bind_install(void)
     CHECK(*(unsigned long long *)(void *)&k->kern_listen == (unsigned long long)ps5_ki_kern_listen);
     CHECK(*(unsigned long long *)(void *)&k->kern_accept == (unsigned long long)ps5_ki_kern_accept);
     CHECK(*(unsigned long long *)(void *)&k->kern_sendit == (unsigned long long)ps5_ki_kern_sendit);
+    CHECK(*(unsigned long long *)(void *)&k->sosend == (unsigned long long)ps5_ki_sosend);
     CHECK(*(unsigned long long *)(void *)&k->kern_recvit == (unsigned long long)ps5_ki_kern_recvit);
     CHECK(*(unsigned long long *)(void *)&k->kern_setsockopt == (unsigned long long)ps5_ki_kern_setsockopt);
     CHECK(*(unsigned long long *)(void *)&k->kern_getsockopt == (unsigned long long)ps5_ki_kern_getsockopt);
@@ -598,13 +600,16 @@ static void test_sendit(void)
     sosend_err = 54; sosend_consume = 0; TD_RET = 77;
     e = ps5_ki_kern_sendit(TD, 5, &m, 0, NULL, 1);                 /* nothing sent: the error */
     CHECK(e == 54 && TD_RET == 77 && (soA[0x12] & 0x80) == 0 && files_balanced() && n_sig == 0);
-    sosend_err = 35;
-    e = ps5_ki_kern_sendit(TD, 5, &m, 0x80, NULL, 1);              /* EWOULDBLOCK with nothing sent stays an error */
-    CHECK(e == 35 && TD_RET == 77 && files_balanced());
     {
-        static const int soft[3] = { 35, 4, -1 };               /* EWOULDBLOCK, EINTR, ERESTART with a partial transfer: success */
+        static const int soft[3] = { 35, 4, -1 };               /* EWOULDBLOCK, EINTR, ERESTART */
         int k;
 
+        for (k = 0; k < 3; k++) {
+            sendcase_reset();
+            sosend_err = soft[k]; sosend_consume = 0; TD_RET = 77;
+            e = ps5_ki_kern_sendit(TD, 5, &m, 0x80, NULL, 1);
+            CHECK(e == soft[k] && TD_RET == 77 && files_balanced()); /* no progress: retain the error */
+        }
         for (k = 0; k < 3; k++) {
             sendcase_reset();
             sosend_err = soft[k]; sosend_consume = 3; TD_RET = 0;
@@ -687,6 +692,36 @@ static void test_sendit(void)
     CHECK(e == 22 && n_sosend == 0 && n_getsock == 0 && n_freem == 1 && control_live == 2);
     CHECK(viol == 0);
 }
+static void test_sosend_direct(void)
+{
+    struct { unsigned long long iov, iovcnt, offset, resid;
+             unsigned segflg, rw; unsigned long long td; } uio = {0};
+    struct iov iov[2] = { {0x1000, 5}, {0x2000, 11} };
+    int e;
+
+    sendcase_reset();
+    uio.iov = (unsigned long long)(void *)iov;
+    uio.iovcnt = 2;
+    uio.resid = 16;
+    uio.segflg = 1;
+    uio.rw = 1;
+    uio.td = (unsigned long long)(void *)TD;
+    sosend_consume = 16;
+    e = ps5_ki_sosend(soA, NULL, &uio, NULL, NULL, 0x80 | 0x20000, TD);
+    CHECK(e == 0 && uio.resid == 0 && n_sosend == 1 && n_getsock == 0 &&
+          n_fdrop == 0 && last_send.iovcnt == 2 && last_send.iov == uio.iov &&
+          (soA[0x12] & 0x80) == 0);
+    sendcase_reset();
+    uio.resid = 16;
+    sosend_err = 167;
+    sosend_consume = 2;
+    sosend_sets_flag12 = 0;
+    *(unsigned *)(soA + 0x10) = 0x800000;
+    e = ps5_ki_sosend(soA, NULL, &uio, NULL, NULL, 0x80 | 0x20000, TD);
+    CHECK(e == 0 && uio.resid == 14 && n_sosend == 1 && n_getsock == 0 &&
+          n_fdrop == 0 && *(unsigned *)(soA + 0x10) == 0x010000);
+}
+
 
 static void test_recvit(void)
 {
@@ -1536,6 +1571,7 @@ int main(int argc, char **argv)
     test_shutdown();
     test_setopt();
     test_sendit();
+    test_sosend_direct();
     test_recvit();
     test_upcalls();
     test_blk_path();

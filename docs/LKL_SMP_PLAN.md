@@ -167,6 +167,10 @@ Binding rules (AGENTS.md):
   - If the target token is free, the `lkl-irq` kthread takes that token. If it is held, the IRQ is marked pending on that vCPU.
   - Default affinity: spread virtio-blk, host-socket, net and gpu IRQs over vCPUs. The timer IRQ is per-vCPU (§2.5).
   - One `lkl-irq` kthread (`host_timer.c:164-227`) becomes a serialisation point at higher K. Plan one irq thread per vCPU at K ≥ 4.
+  - Implementation: S3 uses an edge-triggered device IRQ handler for concurrent replay and one host pump per vCPU (block on pump 0, net on the last, other devices on non-block pumps). S4 uses at least one network worker per vCPU with per-socket ordering. S7 executes fd-free socket sends and receives on the calling thread when that socket has no earlier queued work; the existing workers handle earlier calls and fd-based connected-datagram destination changes. All paths are unconditional.
+  - The BOOT path configures all IRQ pumps before devices allocate sources or network workers; HALT permits exactly those persistent pumps until `host_thread_fini` stops them. Counting only the original anchor makes a four-pump HALT time out before it can issue the stop.
+  - Exact socket readiness must return `READY_UNKNOWN` when a scanned sockbuf offset is absent; it must not read through the sentinel. Pinned socket page lists use the iterator's page count, not byte length (three one-byte iovecs can live on three pages). A direct socket call that returns after HALT releases socket ownership and admission before unwinding its native caller.
+  - A queued socket caller waiting on its per-thread completion semaphore must retire admission via the semaphore's DEAD cleanup callback after the host waiter is unlinked; host TLS teardown does not call destructors. The worker retains the call record until it finishes. Pinned stream page lists stop at FreeBSD's 1024-native-segment limit and return a partial byte count; an oversized expanded datagram uses the existing bounce path to preserve message atomicity.
 
 ### 2.5 Timers, clock events, NO_HZ
 

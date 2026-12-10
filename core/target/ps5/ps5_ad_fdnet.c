@@ -182,6 +182,7 @@ void ps5_ad_fdnet_install(struct lkl_kimports *imp)
     U64(imp->kern_listen) = (ps5_u64)ps5_ki_kern_listen;
     U64(imp->kern_accept) = (ps5_u64)ps5_ki_kern_accept;
     U64(imp->kern_sendit) = (ps5_u64)ps5_ki_kern_sendit;
+    U64(imp->sosend) = (ps5_u64)ps5_ki_sosend;
     U64(imp->kern_recvit) = (ps5_u64)ps5_ki_kern_recvit;
     U64(imp->kern_setsockopt) = (ps5_u64)ps5_ki_kern_setsockopt;
     U64(imp->kern_getsockopt) = (ps5_u64)ps5_ki_kern_getsockopt;
@@ -379,6 +380,26 @@ int ps5_ki_kern_getsockopt(void *td, int s, int level, int name, void *val, int 
 
 /* ---- send / receive ---- */
 
+/* Direct endpoint sends use the same Sony sosend entry discovered for
+ * kern_sendit.  Preserve its partial-send bit and per-call flag cleanup
+ * without looking up an fd in the caller's (non-kproc) descriptor table. */
+int ps5_ki_sosend(void *so, void *to, void *uio, void *top,
+                  void *control, int flags, void *td)
+{
+    ps5_u64 before = FIELD64(uio, PS5_FW_KABI_OFFSET_UIO_UIO_RESID);
+    int err = raw.sosend(so, to, uio, top, control, flags, td);
+
+    if (err == E_SONY167 && FIELD64(uio, PS5_FW_KABI_OFFSET_UIO_UIO_RESID) != before) {
+        ps5_u32 f = *(volatile ps5_u32 *)((char *)so + SO_FLAGS10);
+
+        if ((f & ps5_fw(PS5_FW_PS5_CONST_SOCKET_SEND_GATE)) != 0)
+            *(volatile ps5_u32 *)((char *)so + SO_FLAGS10) = f | ps5_fw(PS5_FW_PS5_CONST_SOCKET_SEND_SETFLAG);
+        err = 0;
+    }
+    *(volatile ps5_u8 *)((char *)so + SO_FLAGS12) &= ps5_fw(PS5_FW_PS5_CONST_SOCKET_SEND_CLEAR_MASK);
+    return err;
+}
+
 /* kern_sendit over sosend with a caller-chosen segment: the Sony 0x557b00 is `sendit` (it copies name/control in from user memory and hardcodes UIO_USERSPACE,
  * dis 0x557e3e-0x557e59), so the tail of its body is rebuilt here: lookup (0x557dbd), uio (0x557e3a-0x557ea0), sosend (0x557f1b-0x557f3d), result mapping
  * (0x557f42-0x558056), SIGPIPE (0x557fa7-0x558003), drop.  `control` is consumed on every path (the Sony body frees it on the two early exits itself,
@@ -428,18 +449,12 @@ int ps5_ki_kern_sendit(void *td, int s, void *msghdr, int flags, void *control, 
     FIELD32(uio, PS5_FW_KABI_OFFSET_UIO_UIO_SEGFLG) = (ps5_u32)segflg;
     FIELD32(uio, PS5_FW_KABI_OFFSET_UIO_UIO_RW) = UIO_WRITE_RW;
     FIELD64(uio, PS5_FW_KABI_OFFSET_UIO_UIO_TD) = (ps5_u64)td;
-    err = raw.sosend(so, (void *)mp->name, uio, 0, control, flags, td);
+    err = ps5_ki_sosend(so, (void *)mp->name, uio, 0, control, flags, td);
     if (err != 0) {
         int partial = FIELD64(uio, PS5_FW_KABI_OFFSET_UIO_UIO_RESID) != len;
 
         if (partial && (err == E_RESTART || err == E_INTR || err == E_AGAIN)) {
             err = 0;                                    /* jump table 0x1589cb4: entries -1, 4, 35 -> 0x557f86 */
-        } else if (partial && err == E_SONY167) {
-            ps5_u32 f = *(volatile ps5_u32 *)((char *)so + SO_FLAGS10);
-
-            if ((f & ps5_fw(PS5_FW_PS5_CONST_SOCKET_SEND_GATE)) != 0)
-                *(volatile ps5_u32 *)((char *)so + SO_FLAGS10) = f | ps5_fw(PS5_FW_PS5_CONST_SOCKET_SEND_SETFLAG);      /* dis 0x558016-0x558039 */
-            err = 0;
         } else if (err == E_PIPE && (*(volatile ps5_u32 *)((char *)so + SO_OPTIONS) & SO_NOSIGPIPE_BIT) == 0 && (flags & MSG_NOSIGNAL_BIT) == 0) {
             char *proc = *(char *volatile *)((char *)td + TD_PROC);        /* dis 0x557fa7-0x558003 */
 
@@ -449,7 +464,6 @@ int ps5_ki_kern_sendit(void *td, int s, void *msghdr, int flags, void *control, 
             PS5_STAT_INC(stats.sigpipe);
         }
     }
-    *(volatile ps5_u8 *)((char *)so + SO_FLAGS12) &= ps5_fw(PS5_FW_PS5_CONST_SOCKET_SEND_CLEAR_MASK);              /* dis 0x557f97 (success) and 0x558052 (error): cleared on every path */
     if (err == 0)
         retval_set(td, len - FIELD64(uio, PS5_FW_KABI_OFFSET_UIO_UIO_RESID));
     (void)raw.fdrop(fp, td);

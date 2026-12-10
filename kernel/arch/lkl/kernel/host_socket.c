@@ -24,6 +24,7 @@
 #include <linux/sockios.h>
 #include <linux/uaccess.h>
 #include <linux/uio.h>
+#include <linux/mm.h>
 #include <net/sock.h>
 #include <net/ip.h>
 #include <net/route.h>
@@ -50,6 +51,7 @@
 #endif
 
 #define HOST_IO_BYTES (64U * 1024U)
+#define HOST_STREAM_BYTES (1024U * 1024U)
 #define HOST_OPTION_BYTES 256U
 
 static LIST_HEAD(host_sockets);
@@ -434,22 +436,125 @@ void lkl_host_snapshot_put(struct lkl_host_snapshot *snapshot)
 
 static void host_sync_reuse(struct socket *sock);
 
+/* A completed call can consume the last byte or fill the last send slot. */
+static void host_ready_used(struct socket *sock, int direction, u32 generation,
+			    int result)
+{
+	struct lkl_host_sock *socket = host_sk(sock);
+	unsigned int slot = host_slot(socket->handle);
+	unsigned long flags;
+
+	if (result < 0 && result != -EAGAIN)
+		return;
+	spin_lock_irqsave(&socket->ready_lock, flags);
+	socket->ready_epoch++;
+	if (socket->ready_valid) {
+		if (result >= 0) {
+			socket->ready_valid = false;
+		} else if (direction == LKL_HOST_SOCKET_READABLE ?
+			   socket->seen_rcv_gen == generation &&
+			   smp_load_acquire(&host_ready_map.rcv_gen[slot]) == generation :
+			   socket->seen_snd_gen == generation &&
+			   smp_load_acquire(&host_ready_map.snd_gen[slot]) == generation) {
+			socket->ready_mask &= ~direction;
+		}
+	}
+	spin_unlock_irqrestore(&socket->ready_lock, flags);
+}
+
+static u32 host_ready_generation(struct socket *sock, int direction)
+{
+	unsigned int slot = host_slot(host_sk(sock)->handle);
+
+	return direction == LKL_HOST_SOCKET_READABLE ?
+		smp_load_acquire(&host_ready_map.rcv_gen[slot]) :
+		smp_load_acquire(&host_ready_map.snd_gen[slot]);
+}
+
 static int host_ready(struct socket *sock, int events)
 {
+	struct lkl_host_sock *socket = host_sk(sock);
+	unsigned int slot = host_slot(socket->handle);
 	struct lkl_host_socket_request request = {
-		.handle = host_sk(sock)->handle,
-		.events = events,
+		.handle = socket->handle,
+		.events = LKL_HOST_SOCKET_READABLE | LKL_HOST_SOCKET_WRITABLE |
+			LKL_HOST_SOCKET_ERROR | LKL_HOST_SOCKET_HANGUP |
+			(sock->type == SOCK_STREAM ? EPOLLPRI : 0),
 	};
+	bool cacheable = sock->type == SOCK_DGRAM ||
+		(sock->type == SOCK_STREAM && sock->state == SS_CONNECTED &&
+		 READ_ONCE(sock->sk->sk_state) != TCP_SYN_SENT &&
+		 READ_ONCE(sock->sk->sk_state) != TCP_LISTEN);
+	unsigned long flags;
+	u32 rcv_gen, snd_gen, epoch;
 	int result;
 	u64 start = lkl_pf_active() && lkl_pf_target() ? lkl_pf_now_ns() : 0;
 
 	host_sync_reuse(sock);
-	result = host_call_park(LKL_HOST_SOCKET_POLL, &request);
-	if (start)
-		lkl_pf_rec(0x704, lkl_pf_gtid(), start, lkl_pf_now_ns(),
-			   request.handle, events, (u32)result);
-	host_learn_fin(host_sk(sock), result);
-	host_state_heal(host_sk(sock));		/* self-healing: every observation re-derives the mirror from the two facts */
+	rcv_gen = smp_load_acquire(&host_ready_map.rcv_gen[slot]);
+	snd_gen = smp_load_acquire(&host_ready_map.snd_gen[slot]);
+	spin_lock_irqsave(&socket->ready_lock, flags);
+	epoch = socket->ready_epoch;
+	if (cacheable && socket->ready_valid) {
+		if (socket->seen_rcv_gen != rcv_gen) {
+			u32 mask = smp_load_acquire(&host_ready_map.rcv_mask[slot]);
+
+			if (!(mask & LKL_HOST_SOCKET_READY_UNKNOWN) &&
+			    smp_load_acquire(&host_ready_map.rcv_gen[slot]) == rcv_gen) {
+				socket->ready_mask =
+					(socket->ready_mask & ~LKL_HOST_SOCKET_READABLE) |
+					(mask & LKL_HOST_SOCKET_READABLE);
+				socket->seen_rcv_gen = rcv_gen;
+			}
+		}
+		if (socket->seen_snd_gen != snd_gen) {
+			u32 mask = smp_load_acquire(&host_ready_map.snd_mask[slot]);
+
+			if (!(mask & LKL_HOST_SOCKET_READY_UNKNOWN) &&
+			    smp_load_acquire(&host_ready_map.snd_gen[slot]) == snd_gen) {
+				socket->ready_mask =
+					(socket->ready_mask & ~LKL_HOST_SOCKET_WRITABLE) |
+					(mask & LKL_HOST_SOCKET_WRITABLE);
+				socket->seen_snd_gen = snd_gen;
+			}
+		}
+	}
+	if (cacheable && socket->ready_valid &&
+	    socket->seen_rcv_gen == rcv_gen && socket->seen_snd_gen == snd_gen &&
+	    smp_load_acquire(&host_ready_map.rcv_gen[slot]) == rcv_gen &&
+	    smp_load_acquire(&host_ready_map.snd_gen[slot]) == snd_gen) {
+		result = socket->ready_mask;
+		spin_unlock_irqrestore(&socket->ready_lock, flags);
+		if (start)
+			lkl_pf_rec(0x704, lkl_pf_gtid(), start, lkl_pf_now_ns(),
+				   request.handle, events, (u32)result | BIT_ULL(32));
+	} else {
+		spin_unlock_irqrestore(&socket->ready_lock, flags);
+		if (!cacheable)
+			request.events = events;
+		result = host_call_park(LKL_HOST_SOCKET_POLL, &request);
+		if (cacheable) {
+			spin_lock_irqsave(&socket->ready_lock, flags);
+			if (result >= 0 && socket->ready_epoch == epoch &&
+			    !(result & (LKL_HOST_SOCKET_ERROR | LKL_HOST_SOCKET_HANGUP |
+					 EPOLLPRI | EPOLLRDHUP)) &&
+			    smp_load_acquire(&host_ready_map.rcv_gen[slot]) == rcv_gen &&
+			    smp_load_acquire(&host_ready_map.snd_gen[slot]) == snd_gen) {
+				socket->seen_rcv_gen = rcv_gen;
+				socket->seen_snd_gen = snd_gen;
+				socket->ready_mask = result;
+				socket->ready_valid = true;
+			} else {
+				socket->ready_valid = false;
+			}
+			spin_unlock_irqrestore(&socket->ready_lock, flags);
+		}
+		if (start)
+			lkl_pf_rec(0x704, lkl_pf_gtid(), start, lkl_pf_now_ns(),
+				   request.handle, events, (u32)result);
+	}
+	host_learn_fin(socket, result);
+	host_state_heal(socket);
 	return result;
 }
 
@@ -505,7 +610,10 @@ static int host_send_loop(struct socket *sock, struct lkl_host_socket_request *r
 	int result;
 
 	for (unsigned int rounds = 0;;) {
+		u32 gen = host_ready_generation(sock, LKL_HOST_SOCKET_WRITABLE);
+
 		result = host_call_park(LKL_HOST_SOCKET_SENDMSG, request);
+		host_ready_used(sock, LKL_HOST_SOCKET_WRITABLE, gen, result);
 		if (result != -EAGAIN || !timeo)
 			break;
 		result = host_wait(sock, LKL_HOST_SOCKET_WRITABLE, &timeo);
@@ -514,7 +622,10 @@ static int host_send_loop(struct socket *sock, struct lkl_host_socket_request *r
 		if (result & (LKL_HOST_SOCKET_HANGUP | LKL_HOST_SOCKET_ERROR)) {
 			int ready = result;
 
+			u32 gen = host_ready_generation(sock, LKL_HOST_SOCKET_WRITABLE);
+
 			result = host_call_park(LKL_HOST_SOCKET_SENDMSG, request);
+			host_ready_used(sock, LKL_HOST_SOCKET_WRITABLE, gen, result);
 			if (result == -EAGAIN)
 				result = ready & LKL_HOST_SOCKET_HANGUP ? -EPIPE : -ECONNRESET;
 			break;
@@ -657,19 +768,31 @@ static irqreturn_t host_socket_interrupt(int irq, void *opaque)
 
 		words &= words - 1;
 		while (slots) {
-			struct lkl_host_sock *socket = host_slots[word * 64 + __ffs64(slots)];
+			unsigned int slot = word * 64 + __ffs64(slots);
+			struct lkl_host_sock *socket = host_slots[slot];
 			struct socket_wq *wq;
+			u32 rcv_gen, snd_gen;
+			unsigned int events = 0;
 
 			slots &= slots - 1;
 			if (!socket)
+				continue;
+			rcv_gen = smp_load_acquire(&host_ready_map.rcv_gen[slot]);
+			snd_gen = smp_load_acquire(&host_ready_map.snd_gen[slot]);
+			if (rcv_gen != socket->irq_rcv_gen)
+				events |= EPOLLIN | EPOLLRDNORM | EPOLLPRI |
+					EPOLLRDHUP | EPOLLERR | EPOLLHUP;
+			if (snd_gen != socket->irq_snd_gen)
+				events |= EPOLLOUT | EPOLLWRNORM | EPOLLERR | EPOLLHUP;
+			socket->irq_rcv_gen = rcv_gen;
+			socket->irq_snd_gen = snd_gen;
+			if (!events)
 				continue;
 			woken++;
 			wq = rcu_dereference_protected(socket->inet.sk.sk_wq,
 				lockdep_is_held(&host_sockets_lock));
 			if (skwq_has_sleeper(wq))
-				wake_up_interruptible_poll(&wq->wait, EPOLLIN | EPOLLOUT |
-					EPOLLPRI | EPOLLRDHUP | EPOLLERR | EPOLLHUP |
-					EPOLLRDNORM | EPOLLWRNORM);
+				wake_up_interruptible_poll(&wq->wait, events);
 		}
 	}
 	spin_unlock_irqrestore(&host_sockets_lock, flags);
@@ -743,12 +866,15 @@ static int host_attach(struct net *net, struct socket *sock, int family,
 	set_bit(SOCK_CUSTOM_SOCKOPT, &sock->flags);		/* SOL_SOCKET options go through host_setsockopt (see there) */
 	mutex_init(&host_sk(sock)->cork_lock);
 	INIT_DELAYED_WORK(&host_sk(sock)->cork_work, host_cork_timer);
+	spin_lock_init(&host_sk(sock)->ready_lock);
 	sk->sk_family = family;
 	sk->sk_protocol = protocol;
 	socket = host_sk(sock);
 	socket->handle = handle;
 	socket->family = family;
 	socket->protocol = protocol;
+	socket->irq_rcv_gen = smp_load_acquire(&host_ready_map.rcv_gen[slot]);
+	socket->irq_snd_gen = smp_load_acquire(&host_ready_map.snd_gen[slot]);
 	/* The views below (and sock_diag) read these under RCU or a reference: free through an RCU grace period, publish the mirror before the list. */
 	sock_set_flag(sk, SOCK_RCU_FREE);
 	sk->sk_state = TCP_CLOSE;
@@ -1945,6 +2071,108 @@ static int host_cork_append(struct socket *sock, struct msghdr *message, size_t 
 	socket->cork_len += length;
 	return length;
 }
+/* The native uio consumes kernel addresses, not user addresses.  Extracting
+ * pages pins writable user destinations (and resolves COW) before the CPU is
+ * released to the native operation.  kvec/bvec pages need no extra reference:
+ * their owner remains on this calling thread until the operation returns.
+ */
+#define HOST_NATIVE_IOV_MAX 1024u	/* FreeBSD UIO_MAXIOV, after guest iovecs expand into pages */
+struct host_pinned_io {
+	struct page **pages;
+	struct lkl_host_iovec *iov;
+	unsigned int npages, niov;
+	size_t length;
+	bool user;
+};
+
+static void host_unpin_io(struct host_pinned_io *pin, bool dirty)
+{
+	if (pin->user && pin->npages)
+		unpin_user_pages_dirty_lock(pin->pages, pin->npages, dirty);
+	kvfree(pin->pages);
+}
+
+static bool host_pin_supported(const struct iov_iter *iter)
+{
+	return user_backed_iter(iter) || iov_iter_is_kvec(iter) ||
+	       iov_iter_is_bvec(iter);
+}
+
+static ssize_t host_pin_io(struct iov_iter *iter, size_t maxlen,
+			  unsigned int maxpages, struct host_pinned_io *pin)
+{
+	size_t advanced = 0;
+	ssize_t got = 0;
+
+	/* A stream may span more native segments than FreeBSD accepts. Return
+	 * a pinned prefix; the guest advances its iterator by the bytes sent. */
+	maxpages = min(maxpages, HOST_NATIVE_IOV_MAX);
+	/* A three-byte iterator may span three distinct one-byte pages; byte
+	 * length alone cannot bound its page count. */
+	if (!maxpages)
+		return -EFAULT;
+
+	pin->pages = kvcalloc(maxpages, sizeof(*pin->pages) +
+			     sizeof(*pin->iov), GFP_KERNEL);
+	if (!pin->pages)
+		return -ENOMEM;
+	pin->iov = (struct lkl_host_iovec *)(pin->pages + maxpages);
+	pin->user = user_backed_iter(iter);
+	while (advanced < maxlen && pin->npages < maxpages) {
+		struct page **tail = pin->pages + pin->npages;
+		size_t off, remain;
+		unsigned int count, j;
+
+		got = iov_iter_extract_pages(iter, &tail, maxlen - advanced,
+					     maxpages - pin->npages, 0, &off);
+		if (got <= 0)
+			break;
+		advanced += got;
+		count = DIV_ROUND_UP(off + got, PAGE_SIZE);
+		remain = got;
+		for (j = 0; j < count; j++) {
+			void *base = page_address(tail[j]);
+			size_t bytes = min_t(size_t, remain, PAGE_SIZE - off);
+
+			if (unlikely(!base)) {
+				pin->npages += count;
+				iov_iter_revert(iter, advanced);
+				host_unpin_io(pin, false);
+				pin->pages = NULL;
+				return -EFAULT;
+			}
+			pin->iov[pin->niov].base = (char *)base + off;
+			pin->iov[pin->niov++].len = bytes;
+			remain -= bytes;
+			off = 0;
+		}
+		pin->npages += count;
+		pin->length += got;
+	}
+	iov_iter_revert(iter, advanced);
+	if (pin->length)
+		return pin->length; /* first later fault: deliver the pinned prefix */
+	host_unpin_io(pin, false);
+	pin->pages = NULL;
+	return got < 0 ? got : -EFAULT;
+}
+
+static void host_iov_consume(struct lkl_host_socket_request *request, size_t n)
+{
+	while (n && request->iovcnt) {
+		struct lkl_host_iovec *iov = request->iov;
+
+		if (n < iov->len) {
+			iov->base = (char *)iov->base + n;
+			iov->len -= n;
+			return;
+		}
+		n -= iov->len;
+		request->iov++;
+		request->iovcnt--;
+	}
+}
+
 
 static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
 	size_t total)
@@ -1952,7 +2180,9 @@ static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
 	struct lkl_host_sock *socket = host_sk(sock);
 	int flags = message->msg_flags;
 	bool dgram = sock->type == SOCK_DGRAM, locked = false;
-	size_t length = min_t(size_t, total, HOST_IO_BYTES);
+	size_t length = min_t(size_t, total,
+		dgram || !host_pin_supported(&message->msg_iter) ?
+		HOST_IO_BYTES : HOST_STREAM_BYTES);
 	struct lkl_host_socket_request request = {
 		.handle = socket->handle,
 		.address = dgram ? message->msg_name : NULL,		/* tcp_sendmsg ignores the destination of a connected socket */
@@ -1962,7 +2192,10 @@ static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
 	size_t held = 0, sent = 0, size;
 	struct host_cmsg_undo undo[4];
 	int cmsgs = 0;
-	void *buffer;
+	struct host_pinned_io pin = {};
+	void *buffer = NULL;
+	bool pinned = false, pin_capable;
+	unsigned int page_count = 0;
 	int result;
 	struct socket *local = host_dhcp(sock);
 
@@ -1993,6 +2226,8 @@ static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
 		locked = true;
 		held = socket->cork_len;
 	}
+	if (held)
+		length = min_t(size_t, length, HOST_IO_BYTES);
 	if (locked && length && ((flags & MSG_MORE) || socket->cork_on) &&
 	    (dgram ? held + length <= HOST_IO_BYTES : held + length < HOST_IO_BYTES)) {
 		if (dgram && !held && !message->msg_name && sock->state != SS_CONNECTED)
@@ -2015,37 +2250,64 @@ static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
 			goto out;
 	}
 	size = held + length;
-	buffer = kvmalloc(max_t(size_t, size, 1), GFP_KERNEL);		/* a zero-length datagram is a datagram (node's test-dgram-send-empty-*): the host gets a valid pointer and length 0 */
-	if (!buffer) {
-		result = -ENOMEM;
-		goto out;
-	}
-	if (held) {
-		memcpy(buffer, socket->cork_buf, held);
-		request.address = socket->cork_alen ? (struct sockaddr *)&socket->cork_addr : (dgram ? message->msg_name : NULL);
-		request.address_length = socket->cork_alen ? socket->cork_alen : (dgram ? message->msg_namelen : 0);
-	}
-	{
-		u64 copy_start = lkl_pf_active() && lkl_pf_target() ? lkl_pf_now_ns() : 0;
+	pin_capable = !held && length && host_pin_supported(&message->msg_iter);
+	if (pin_capable)
+		page_count = iov_iter_npages(&message->msg_iter, length);
+	/* A datagram must remain atomic: bounce it if its pages exceed the
+	 * native uio limit; splitting is valid only for a stream. */
+	if (pin_capable && (!dgram || page_count <= HOST_NATIVE_IOV_MAX)) {
+		ssize_t extracted = host_pin_io(&message->msg_iter, length, page_count, &pin);
 
-		if (!copy_from_iter_full(buffer + held, length, &message->msg_iter)) {
-			kvfree(buffer);
+		if (extracted < 0) {
+			result = extracted;
+			goto out;
+		}
+		if (dgram && extracted != length) {
+			host_unpin_io(&pin, false);
 			result = -EFAULT;
 			goto out;
 		}
-		if (copy_start)
-			lkl_pf_rec(0x707, lkl_pf_gtid(), copy_start, lkl_pf_now_ns(),
-				   request.handle, length, 0);
+		length = extracted;
+		size = length;
+		request.iov = pin.iov;
+		request.iovcnt = pin.niov;
+		pinned = true;
+	} else {
+		buffer = kvmalloc(max_t(size_t, size, 1), GFP_KERNEL);	/* zero-length datagrams still need a valid pointer */
+		if (!buffer) {
+			result = -ENOMEM;
+			goto out;
+		}
+		if (held) {
+			memcpy(buffer, socket->cork_buf, held);
+			request.address = socket->cork_alen ? (struct sockaddr *)&socket->cork_addr : (dgram ? message->msg_name : NULL);
+			request.address_length = socket->cork_alen ? socket->cork_alen : (dgram ? message->msg_namelen : 0);
+		}
+		{
+			u64 copy_start = lkl_pf_active() && lkl_pf_target() ? lkl_pf_now_ns() : 0;
+
+			if (!copy_from_iter_full((char *)buffer + held, length, &message->msg_iter)) {
+				kvfree(buffer);
+				result = -EFAULT;
+				goto out;
+			}
+			if (copy_start)
+				lkl_pf_rec(0x707, lkl_pf_gtid(), copy_start, lkl_pf_now_ns(),
+					   request.handle, length, 0);
+		}
+		iov_iter_revert(&message->msg_iter, length);
 	}
-	iov_iter_revert(&message->msg_iter, length);
 	/* a stream's held bytes go first: keep sending until at least one byte of THIS call went out (the partial-write contract), else the caller would see 0 */
 	cmsgs = host_cmsg_apply(sock, message, undo);
 	do {
-		request.buffer = buffer + sent;
+		request.buffer = pinned ? NULL : (char *)buffer + sent;
 		request.length = size - sent;
 		result = host_send_loop(sock, &request, sock_sndtimeo(sock->sk, flags & MSG_DONTWAIT));
-		if (result > 0)
+		if (result > 0) {
+			if (pinned)
+				host_iov_consume(&request, result);
 			sent += result;
+		}
 	} while (!dgram && result > 0 && sent < held + (length ? 1 : 0));
 	host_cmsg_restore(sock, undo, cmsgs);
 	if (sent > 0)
@@ -2067,6 +2329,8 @@ static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
 			iov_iter_advance(&message->msg_iter, result);
 	}
 	kvfree(buffer);
+	if (pinned)
+		host_unpin_io(&pin, false);
 out:
 	if (locked)
 		mutex_unlock(&socket->cork_lock);
@@ -2128,8 +2392,14 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 		.tos = -1,
 		.traffic_class = -1,
 	};
-	size_t length = min_t(size_t, total, HOST_IO_BYTES);
-	void *buffer;
+	size_t length = min_t(size_t, total,
+		sock->type == SOCK_DGRAM || (flags & (MSG_TRUNC | MSG_ERRQUEUE)) ||
+		!host_pin_supported(&message->msg_iter) ?
+		HOST_IO_BYTES : HOST_STREAM_BYTES);
+	struct host_pinned_io pin = {};
+	void *buffer = NULL;
+	bool pinned = false, pin_capable;
+	unsigned int page_count = 0;
 	long timeo;
 	int result;
 	size_t received = 0;
@@ -2146,16 +2416,40 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 		return 0;
 	if (length && fault_in_iov_iter_writeable(&message->msg_iter, length))
 		return -EFAULT;
-	buffer = kvmalloc(length, GFP_KERNEL);
-	if (!buffer)
-		return -ENOMEM;
+	pin_capable = length && !(flags & (MSG_TRUNC | MSG_ERRQUEUE)) &&
+		host_pin_supported(&message->msg_iter);
+	if (pin_capable)
+		page_count = iov_iter_npages(&message->msg_iter, length);
+	if (pin_capable && (sock->type != SOCK_DGRAM ||
+			    page_count <= HOST_NATIVE_IOV_MAX)) {
+		ssize_t extracted = host_pin_io(&message->msg_iter, length, page_count, &pin);
+
+		if (extracted < 0)
+			return extracted;
+		if (sock->type == SOCK_DGRAM && extracted != length) {
+			host_unpin_io(&pin, false);
+			return -EFAULT;
+		}
+		length = extracted;
+		request.iov = pin.iov;
+		request.iovcnt = pin.niov;
+		pinned = true;
+	} else {
+		buffer = kvmalloc(length, GFP_KERNEL);
+		if (!buffer)
+			return -ENOMEM;
+	}
 	request.buffer = buffer;
 	request.length = length;
 	timeo = sock_rcvtimeo(sock->sk, flags & MSG_DONTWAIT);
 	for (unsigned int rounds = 0;;) {
-		request.buffer = (char *)buffer + (peek ? 0 : received);
+		u32 gen = host_ready_generation(sock, LKL_HOST_SOCKET_READABLE);
+
+		request.buffer = pinned ? NULL : (char *)buffer + (peek ? 0 : received);
 		request.length = length - (peek ? 0 : received);
 		result = host_call_park(LKL_HOST_SOCKET_RECVMSG, &request);
+		if (!(flags & MSG_ERRQUEUE))
+			host_ready_used(sock, LKL_HOST_SOCKET_READABLE, gen, result);
 		if (result > 0) {
 			received = peek ? result : received + result;
 			if (!waitall || received >= length || (peek && (flags & MSG_DONTWAIT)))
@@ -2165,6 +2459,8 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 				if (result < 0 || (result & (LKL_HOST_SOCKET_ERROR |
 				    LKL_HOST_SOCKET_HANGUP | EPOLLRDHUP)))
 					break;
+			} else if (pinned) {
+				host_iov_consume(&request, result);
 			}
 			continue;
 		}
@@ -2200,14 +2496,19 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 	}
 	if (result > 0) {
 		size_t available = min_t(size_t, result, length);
-		u64 copy_start = lkl_pf_active() && lkl_pf_target() ? lkl_pf_now_ns() : 0;
-		size_t copied = copy_to_iter(buffer, available, &message->msg_iter);
 
-		if (copy_start)
-			lkl_pf_rec(0x707, lkl_pf_gtid(), copy_start, lkl_pf_now_ns(),
-				   request.handle, copied, 0);
-		if (copied != available)
-			result = copied ? copied : -EFAULT;
+		if (pinned) {
+			iov_iter_advance(&message->msg_iter, available);
+		} else {
+			u64 copy_start = lkl_pf_active() && lkl_pf_target() ? lkl_pf_now_ns() : 0;
+			size_t copied = copy_to_iter(buffer, available, &message->msg_iter);
+
+			if (copy_start)
+				lkl_pf_rec(0x707, lkl_pf_gtid(), copy_start, lkl_pf_now_ns(),
+					   request.handle, copied, 0);
+			if (copied != available)
+				result = copied ? copied : -EFAULT;
+		}
 	}
 	if (result >= 0) {
 		message->msg_namelen = request.address_length;
@@ -2292,6 +2593,8 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 				&request.traffic_class);
 	}
 	kvfree(buffer);
+	if (pinned)
+		host_unpin_io(&pin, result > 0);
 	return result;
 }
 

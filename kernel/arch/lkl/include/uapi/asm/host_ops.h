@@ -191,16 +191,27 @@ enum lkl_host_socket_event {
 
 #define LKL_HOST_SOCKET_SLOTS		4096
 #define LKL_HOST_SOCKET_READY_WORDS	(LKL_HOST_SOCKET_SLOTS / 64)
+#define LKL_HOST_SOCKET_READY_UNKNOWN	0x80000000U
 
 /*
- * REGISTER_IRQ passes this guest-owned map in request.buffer. A handle's low
- * 32 bits are its one-based slot. Native upcalls set the slot bit, then the
- * bit for its word; the guest exchanges words and the indicated slots with
- * zero. A bit is a poll hint, not a readiness result or a socket reference.
+ * REGISTER_IRQ passes this guest-owned map in request.buffer. Native upcalls
+ * advance a direction's generation before setting the one-based handle's
+ * slot bit and word bit. The guest exchanges both bitmaps with zero and uses
+ * generations to identify the waking direction and invalidate cached polls.
+ * A bit is a poll hint, not a socket reference.
  */
 struct lkl_host_socket_ready {
 	unsigned long long slots[LKL_HOST_SOCKET_READY_WORDS];
 	unsigned long long words;
+	unsigned int rcv_gen[LKL_HOST_SOCKET_SLOTS];
+	unsigned int snd_gen[LKL_HOST_SOCKET_SLOTS];
+	unsigned int rcv_mask[LKL_HOST_SOCKET_SLOTS];
+	unsigned int snd_mask[LKL_HOST_SOCKET_SLOTS];
+};
+
+struct lkl_host_iovec {
+	void *base;
+	unsigned long len;
 };
 
 struct lkl_host_socket_request {
@@ -222,6 +233,8 @@ struct lkl_host_socket_request {
 	unsigned int address_length;
 	void *buffer;
 	unsigned long length;
+	struct lkl_host_iovec *iov;	/* kernel-addressable page list, or NULL for buffer */
+	unsigned int iovcnt;
 	void *option;
 	unsigned int option_length;
 	void *local_address;
@@ -476,7 +489,7 @@ struct lkl_host_operations {
 #endif
 };
 
-#define LKL_SMP_HOST_OPS_VERSION 9U
+#define LKL_SMP_HOST_OPS_VERSION 10U
 
 /* First member of every native record installed in td_emuldata. */
 struct thread_info;

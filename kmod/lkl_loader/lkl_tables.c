@@ -856,6 +856,11 @@ enum native_optional_offsets {
 	native_optional_thread_td_rb_inact = __offsetof(struct thread, td_rb_inact),
 	native_optional_thread_td_uticks = __offsetof(struct thread, td_uticks),
 	native_optional_proc_p_handler = LKL_KABI_ABSENT,
+#if __FreeBSD_version >= 1400000
+	native_optional_socket_so_rerror = __offsetof(struct socket, so_rerror),
+#else
+	native_optional_socket_so_rerror = LKL_KABI_ABSENT,
+#endif
 	native_optional_mbuf_m_next = __offsetof(struct mbuf, m_next),
 	native_optional_mbuf_m_data = __offsetof(struct mbuf, m_data),
 	native_optional_mbuf_m_len = __offsetof(struct mbuf, m_len),
@@ -964,6 +969,7 @@ lkl_native_tables(struct lkl_kimports *i, struct lkl_kabi *k)
 	BIND(kern_ioctl, kern_ioctl);
 	BIND(sopoll, sopoll);
 	BIND(soreceive, soreceive);
+	BIND(sosend, sosend);
 	BIND(m_freem, m_freem);
 	/* Shared-memory window imports (lkl_kimports.h, all OPTIONAL): uipc_shm.c shm_map/shm_unmap, pmap_kextract and m_get2 are global text with one signature on 14.4, 11.4 and 11.0. */
 	BIND(shm_map, shm_map);
