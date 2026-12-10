@@ -1373,6 +1373,20 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     e = lkl_dev_init(lki, kab, &lkl_core_host_ops);
     if (e)
         goto early_teardown;
+    *step = 5;                          /* disks */
+    for (i = 0; i < bargs.ndisks; i++) {
+        lkl_u32 nqueues = 1;
+#ifdef LKL_SMP
+        if (bargs.ncpus > 1)
+            nqueues = bargs.ncpus;
+#endif
+        e = boot_add_file_disk(td, &bargs.disks[i], cf, nqueues, &id);
+        if (e && (bargs.disks[i].flags & LKL_BOOT_F_DISK_SWAP))
+            e = lkl_core_swap_error(i, "open", (unsigned)e);
+        if (e)
+            goto early_teardown;
+    }
+    /* After the disks: rootfs.c finds disk N at virtio-mmio.N (vd<a+N>). */
 #if LKL_TARGET_RAM_DONATION
     /* Only retained donated RAM has authenticated SDK allocation offsets.
      * The device binds stock Linux; GPU GET remains capability-gated until
@@ -1388,19 +1402,6 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
         }
     }
 #endif
-    *step = 5;                          /* disks */
-    for (i = 0; i < bargs.ndisks; i++) {
-        lkl_u32 nqueues = 1;
-#ifdef LKL_SMP
-        if (bargs.ncpus > 1)
-            nqueues = bargs.ncpus;
-#endif
-        e = boot_add_file_disk(td, &bargs.disks[i], cf, nqueues, &id);
-        if (e && (bargs.disks[i].flags & LKL_BOOT_F_DISK_SWAP))
-            e = lkl_core_swap_error(i, "open", (unsigned)e);
-        if (e)
-            goto early_teardown;
-    }
     if (bargs.gpu_name[0] != 0) {
         struct lkl_gpu_cfg gcfg;
         unsigned k;
