@@ -41,6 +41,7 @@ struct srv_res { int used; u32 id; int fd; u64 size; int imported; };
 struct srv_conn {
     int used, fd, alive, created, version_ok, ctx_inited, id;
     u32 capset_id, last_submit_status;
+    int transfer_status_enabled;                 /* GET_PARAM(0x10A6): raw status precedes every GET/PUT result */
     int renderer_in_error;                       /* vrend marks its own GL context sticky on decode error */
     pthread_t th;
     u32 nsync;
@@ -88,6 +89,7 @@ static struct {
     int submit_status_support;                   /* GET_PARAM(0x10A2) valid=1 value=1; old servers answer invalid */
     int submit_status_probe_drop;                /* old server closes once on unknown 0x10A2; client must reconnect */
     int submit_status_reply_errno;               /* one raw gpud-framed 0x109 reply override; -1 uses renderer result */
+    int transfer_reply_errno;                    /* one GET error after layout validation; socket stays connected */
     int submit_status_reply_fault;               /* one raw reply: 1 wrong command id; 2 zero payload words */
     int runs_status;                             /* force this status in the ATTACH_RUNS reply of the chunk with index runs_status_at (0 = the server's own checks) */
     u32 runs_status_at;
@@ -437,6 +439,10 @@ static void *srv_conn_main(void *arg)
                         r[0] = 1;
                         r[1] = 1;
                     } else if (p[0] == 0x10A2 && __atomic_load_n(&S.submit_status_support, __ATOMIC_RELAXED)) {
+                        r[0] = 1;
+                        r[1] = 1;
+                    } else if (p[0] == 0x10A6) {
+                        c->transfer_status_enabled = 1;
                         r[0] = 1;
                         r[1] = 1;
                     } else if (p[0] == 0x10A5 && !__atomic_load_n(&S.retire_missing, __ATOMIC_RELAXED)) {

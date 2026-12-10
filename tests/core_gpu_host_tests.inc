@@ -37,6 +37,7 @@ static void srv_reset(void)
     __atomic_store_n(&S.submit_status_probe_drop, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.submit_status_reply_errno, -1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.submit_status_reply_fault, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.transfer_reply_errno, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.stream_delay_ms, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.stream_exec, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.runs_status, 0, __ATOMIC_SEQ_CST);

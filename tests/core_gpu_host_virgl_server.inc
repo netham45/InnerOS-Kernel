@@ -705,11 +705,23 @@ static int srv_virgl_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
         srv_virgl_layout_locked(c, request, l);
         r = srv_virgl_find_locked(p[0]);
         pthread_mutex_unlock(&S.mu);
-        if (l[0] || !r || l[1] != p[10])
-            return 0;
+        if (l[0] || !r || l[1] != p[10]) {
+            u32 error = EINVAL;
+            return c->transfer_status_enabled &&
+                   srv_send_all(c->fd, &error, sizeof(error)) == 0;
+        }
+        if (cmd == 4) {
+            u32 error = (u32)__atomic_exchange_n(&S.transfer_reply_errno, 0, __ATOMIC_SEQ_CST);
+            if (error)
+                return c->transfer_status_enabled &&
+                       srv_send_all(c->fd, &error, sizeof(error)) == 0;
+        }
         data = calloc(1, p[10]);
-        if (!data)
-            return 0;
+        if (!data) {
+            u32 error = ENOMEM;
+            return c->transfer_status_enabled &&
+                   srv_send_all(c->fd, &error, sizeof(error)) == 0;
+        }
         if (cmd == 5 && srv_recv_all(c->fd, data, p[10]) != 0) {
             free(data);
             return 0;
@@ -745,7 +757,11 @@ static int srv_virgl_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
             usleep((useconds_t)__atomic_load_n(&S.rb_delay_ms, __ATOMIC_ACQUIRE) * 1000u);
             __atomic_sub_fetch(&S.rb_active, 1, __ATOMIC_RELEASE);
         }
-        if (cmd == 4)
+        if (c->transfer_status_enabled) {
+            u32 success = 0;
+            status = (u32)srv_send_all(c->fd, &success, sizeof(success));
+        }
+        if (cmd == 4 && status == 0)
             status = (u32)srv_send_all(c->fd, data, p[10]);
         free(data);
         return status == 0;

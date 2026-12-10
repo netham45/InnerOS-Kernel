@@ -214,6 +214,14 @@ static void test_virgl_dual(void)
     memset(img, 0x71, SC_W * SC_H * 4);
     CHECK(virgl_xfer(VC_GET_3D, 13, 40, all, 0, SC_W * 4, SC_W * SC_H * 4) == VR_OK);
     CHECK(memcmp(img, want, SC_W * SC_H * 4) == 0);
+    /* A renderer refusal following a successful layout query must not
+     * consume pixel bytes or destroy the live guest context. */
+    __atomic_store_n(&S.transfer_reply_errno, EINVAL, __ATOMIC_SEQ_CST);
+    memset(img, 0x71, SC_W * SC_H * 4);
+    CHECK(virgl_xfer(VC_GET_3D, 13, 40, all, 0, SC_W * 4, SC_W * SC_H * 4) == VR_BAD_PARAM);
+    CHECK(img[0] == 0x71 && img[SC_W * SC_H * 4 - 1] == 0x71);
+    CHECK(virgl_xfer(VC_GET_3D, 13, 40, all, 0, SC_W * 4, SC_W * SC_H * 4) == VR_OK);
+    CHECK(memcmp(img, want, SC_W * SC_H * 4) == 0);
     /* Explicit offset/stride and pathological boxes never write outside the
      * RAM backing, including when a peer lies about a transfer's layout. */
     for (i = 0; i < 128; i++) {
