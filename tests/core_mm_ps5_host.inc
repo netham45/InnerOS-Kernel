@@ -3051,6 +3051,7 @@ static void test_ptpool(void)
     struct mm_model *mm;
     unsigned long long v = 0x00005f0000000000ull, v2 = 0x00005f8000000000ull;
     long walks0;
+    struct ps5_ptres_plan reserve_plan;
 
     bind_arena(vm);
     if (!fake_text)
@@ -3067,8 +3068,11 @@ static void test_ptpool(void)
     pool_setup(2000, 1500);
     *(unsigned long long *)(fake_text + 0x39afd90ull + 0x30) = 0x1000;                   /* a second node array we do not know: a lower bound */
     CHECK(ps5_ptpool_read(&p) == 0 && p.unsure == 1 && p.free == 1500);
+    CHECK(ps5_ptpool_allow(1) == 12);                                                     /* uncertain list bounds fail closed */
     pool_setup(0, 0);
-    CHECK(ps5_ptpool_read(&p) == 6 && ps5_ptpool_allow(5) == 0);                             /* unreadable struct: the guard is OFF (and says so), never a block */
+    CHECK(ps5_ptpool_read(&p) == 6 && ps5_ptpool_allow(5) == 12);                        /* unreadable pool refuses */
+    ps5_ptpool_stats_get(&st1);
+    CHECK(st1.guard_unreadable >= 2 && lkl_target_kva_precheck(1ull << 30) == -1);
 
     /* the exact need of a mapping, from the live tree */
     CHECK(ps5_pt_need(pm, v, 1ull << 20, 0) == 3);                                           /* PDP + PD + PT in a brand-new 512 GiB region */
@@ -3186,25 +3190,30 @@ static void test_ptpool(void)
             }
             CHECK(free_n >= PS5_PTPOOL_FLOOR && grown > 0);
         }
-        pool_setup(0, 0);                                                                    /* unreadable pool struct: the guard is OFF */
-        CHECK(lkl_target_kva_precheck(12 * G) == 0);
+        pool_setup(0, 0);                                                                    /* unreadable pool refuses kernel growth */
+        CHECK(lkl_target_kva_precheck(12 * G) == -1);
     }
 
-    /* the projector backs off BEFORE pmap_enter (the real one panics): a MAP needing new page-table pages is -EAGAIN while the pool is at its floor, one inside existing tables still goes through */
+    /* Without a reserve, the projector must not consume Sony's PT pages. */
     mm = new_mm(13, 1, pvm, pr, vp);
     bind_arena(pvm[0]);
-    pool_setup(2000, PS5_PTPOOL_FLOOR + 2);                                                  /* the path to GV(2) needs 3 pages */
-    walks0 = (long)st1.walks;
-    CHECK(mm_map_g(mm, 0, GV(2), 8, NIB(R, R, R, R), R) != 0 && pvm[0]->pmap.resident == 0 && pr[0].vm == pvm[0]);
-    pool_setup(2000, PS5_PTPOOL_FLOOR + 3);
+    pool_setup(2000, PS5_PTPOOL_FLOOR + 100);
+    CHECK(mm_map_g(mm, 0, GV(2), 8, NIB(R, R, R, R), R) == -11 && pvm[0]->pmap.resident == 0);
+    CHECK(ps5_ptres_plan(0x700000000ull, 4ull << 20, &reserve_plan) == 0);
+    memset(fake_text + 0x39afd90ull + (unsigned long long)PS5_PT_EXT_DOMAIN * 0x68, 0, 0x68);
+    CHECK(ps5_ptres_install(&reserve_plan) == 0);
+    pool_setup(2000, PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN + 1);
+    CHECK(mm_map_g(mm, 0, GV(2), 8, NIB(R, R, R, R), R) == -11 && pvm[0]->pmap.resident == 0);
+    pool_setup(2000, PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN + 2);
     CHECK(mm_map_g(mm, 0, GV(2), 8, NIB(R, R, R, R), R) == 0 && pvm[0]->pmap.resident == 1);
-    pool_setup(2000, PS5_PTPOOL_FLOOR);                                                      /* exactly at the floor: nothing new may be taken, existing tables are free to use */
+    pool_setup(2000, PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN);
     ps5_ptpool_stats_get(&st0);
     CHECK(mm_map_g(mm, 0, GV(3), 12, NIB(R, R, R, R), R) == 0 && pvm[0]->pmap.resident == 2);
     ps5_ptpool_stats_get(&st1);
-    CHECK(st1.walks == st0.walks);                                                           /* need 0: the pool was not even read */
+    CHECK(st1.walks == st0.walks);                       /* existing tables need no domain-0 allocation */
     (void)walks0;
     CHECK(mm_release_all(mm) == 0 && pvm[0]->pmap.resident == 0);
+    CHECK(ps5_ptres_remove() == 0);
     bind_arena(vm);                                                                          /* the model DMAP serves one live pmap at a time */
 
     /* the kernel arena: exact need over the (empty) kernel PML4 of the model; refusals leave nothing mapped */
@@ -3764,10 +3773,10 @@ static void test_kernel_views(void)
         CHECK(lkl_target_ram_direct(SZ, &kva) == 1);                                  /* not requested: use the arena */
         CHECK(ps5_ram_return() == 0);
         kview_donate(vm, v, PA, SZ, LKL_RAM_F_DMAP, 0);
-        CHECK(lkl_target_ram_direct(SZ, &kva) == -1);                                 /* DMAP not covering it (empty tables): refused */
+        CHECK(lkl_target_ram_direct(SZ, &kva) == -12);                                /* no slack: refused before the DMAP walk */
         for (i = 0; i < SZ; i += 2ull << 20)                                          /* the kernel's DMAP: 2 MiB leaves, writable, write-back, linear */
             *slot_lvl(pm, dva + i, 2) = (PA + i) | 1ull | 2ull | (1ull << 7) | 0x20ull | 0x40ull | (1ull << 63);
-        CHECK(lkl_target_ram_direct(SZ, &kva) == 0 && kva == dva);
+        CHECK(lkl_target_ram_direct(SZ, &kva) == -12);                                 /* no slack: mandatory reserve */
         CHECK(lkl_target_ram_direct(SZ + 16384, &kva) == -1);                         /* more than donated */
         memset(&a, 0, sizeof(a));
         a.size = sizeof(a);
@@ -3776,17 +3785,17 @@ static void test_kernel_views(void)
         CHECK(lkl_target_ram_ctl(&td, &a) == 0);                                      /* read-only: nothing mapped, nothing taken */
         CHECK(a.taken == 0 && kmodel.n == 0);
         *slot_lvl(pm, dva + (6ull << 20), 2) |= 1ull << 12;                           /* PAT alone (index 4 = write-back): still covered (the d0g finding) */
-        CHECK(lkl_target_ram_direct(SZ, &kva) == 0 && lkl_target_ram_ctl(&td, &a) == 0);
+        CHECK(lkl_target_ram_direct(SZ, &kva) == -12 && lkl_target_ram_ctl(&td, &a) == 0);
         *slot_lvl(pm, dva + (6ull << 20), 2) &= ~(1ull << 12);
         *slot_lvl(pm, dva + (6ull << 20), 2) |= 1ull << 3;                            /* PWT on one leaf: not write-back */
-        CHECK(lkl_target_ram_direct(SZ, &kva) == -1 && lkl_target_ram_ctl(&td, &a) == 22);
+        CHECK(lkl_target_ram_direct(SZ, &kva) == -12 && lkl_target_ram_ctl(&td, &a) == 22);
         *slot_lvl(pm, dva + (6ull << 20), 2) &= ~(1ull << 3);
         *slot_lvl(pm, dva + (6ull << 20), 2) &= ~2ull;                                /* read-only leaf */
-        CHECK(lkl_target_ram_direct(SZ, &kva) == -1);
+        CHECK(lkl_target_ram_direct(SZ, &kva) == -12);
         *slot_lvl(pm, dva + (6ull << 20), 2) = (PA + (6ull << 20) + 0x200000) | 1ull | 2ull | (1ull << 7);   /* not linear */
-        CHECK(lkl_target_ram_direct(SZ, &kva) == -1);
+        CHECK(lkl_target_ram_direct(SZ, &kva) == -12);
         *slot_lvl(pm, dva + (6ull << 20), 2) = (PA + (6ull << 20)) | 1ull | 2ull | (1ull << 7);
-        CHECK(lkl_target_ram_direct(SZ, &kva) == 0);
+        CHECK(lkl_target_ram_direct(SZ, &kva) == -12);
         CHECK(ps5_ram_return() == 0);
         /* two runs that are not physically adjacent cannot be one RAM */
         for (i = 0; i < SZ; i += 16384) {
@@ -4106,7 +4115,7 @@ static void test_dmap_wb(void)
     fl0 = k_cache_flushes;
     inv0 = k_invalidates;
     /* UC DMAP, a run of two whole aligned GiB: both leaves are switched, translations dropped, caches flushed once */
-    CHECK(lkl_target_ram_direct(2 * G, &kva) == 0 && kva == dva);
+    CHECK(lkl_target_ram_direct(2 * G - (96ull << 20), &kva) == 0 && kva == dva);
     CHECK(*slot_lvl(pm, dva, 1) == (e0 & ~UC) && *slot_lvl(pm, dva + G, 1) == (e1 & ~UC) && *slot_lvl(pm, dva + 2 * G, 1) == ((PA + 2 * G) | base | UC));
     CHECK(k_cache_flushes == fl0 + 1 && k_invalidates == inv0 + 2);
     CHECK(ps5_ram_audit() > 0);                                                                  /* switched and not restored: the audit says so */
@@ -4118,13 +4127,13 @@ static void test_dmap_wb(void)
     ps5_ram_stats_get(&rs);
     CHECK(rs.taken == 0 && ps5_ram_audit() == 0);
     /* a crash after the switch: the process-exit cleanup restores before it returns the table */
-    CHECK(lkl_target_ram_direct(2 * G, &kva) == 0 && *slot_lvl(pm, dva, 1) == (e0 & ~UC));
+    CHECK(lkl_target_ram_direct(2 * G - (96ull << 20), &kva) == 0 && *slot_lvl(pm, dva, 1) == (e0 & ~UC));
     ps5_ram_exit_cleanup(0);
     CHECK(*slot_lvl(pm, dva, 1) == e0 && *slot_lvl(pm, dva + G, 1) == e1 && ps5_ram_audit() == 0);
     ps5_ram_stats_get(&rs);
     CHECK(rs.nruns == 0 && rs.total == 0);                                                       /* the table went back with it */
     /* a failed HALT leaves everything as it is (the guest may still run) */
-    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && lkl_target_ram_direct(2 * G, &kva) == 0);
+    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && lkl_target_ram_direct(2 * G - (96ull << 20), &kva) == 0);
     fl0 = k_cache_flushes;
     ps5_ram_exit_cleanup(16);
     CHECK(*slot_lvl(pm, dva, 1) == e0 && *slot_lvl(pm, dva + G, 1) == e1 && k_cache_flushes == fl0 + 1);   /* the donor is exiting: the kernel frees its memory right after, so the DMAP is back to UC even though HALT failed */
@@ -4134,7 +4143,7 @@ static void test_dmap_wb(void)
     lkl_target_ram_revoke();                                                                     /* idempotent */
     CHECK(*slot_lvl(pm, dva, 1) == e0 && k_cache_flushes == fl0 + 1 && ps5_ram_return() == 0);
     /* switched entries and the claim given back WITHOUT the restore (a broken release path): RETURN still refuses, the run stays with the core until the restore ran */
-    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && lkl_target_ram_direct(2 * G, &kva) == 0);
+    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && lkl_target_ram_direct(2 * G - (96ull << 20), &kva) == 0);
     CHECK(ps5_ram_return() != 0);
     lkl_target_ram_revoke();
     CHECK(ps5_ram_return() == 0 && *slot_lvl(pm, dva, 1) == e0);
@@ -4143,7 +4152,7 @@ static void test_dmap_wb(void)
     a.ext[0].va = v + (16ull << 20);
     a.ext[0].len = G - (16ull << 20);
     CHECK(lkl_target_ram_ctl(&td, &a) == 0);
-    CHECK(lkl_target_ram_direct(G - (16ull << 20), &kva) == -1 && *slot_lvl(pm, dva, 1) == e0 && k_cache_flushes == fl0);
+    CHECK(lkl_target_ram_direct(G - (16ull << 20), &kva) == -12 && *slot_lvl(pm, dva, 1) == e0 && k_cache_flushes == fl0);
     CHECK(ps5_ram_return() == 0);
     /* a whole-GiB run that is bigger than BOOT's RAM only switches the GiB BOOT needs */
     a.ext[0].va = v;
@@ -4156,6 +4165,7 @@ static void test_dmap_wb(void)
         unsigned long long node, pa1;
 
         CHECK(ps5_ptres_active() == 1);
+        CHECK(lkl_target_ram_direct(G - (96ull << 20), &kva) == -12);                      /* a second active reserve is forbidden */
         ps5_ptres_stats_get(&prs);
         CHECK(prs.pages > 23000 && *(unsigned *)(rec9 + 0x50) == prs.pages && (*(unsigned *)(rec9 + 0x60) & 1) == 1);
         pa1 = *(unsigned long long *)(rec9 + 0x40);
@@ -4171,15 +4181,28 @@ static void test_dmap_wb(void)
     }
     lkl_target_ram_revoke();
     CHECK(ps5_ram_return() == 0 && *slot_lvl(pm, dva, 1) == e0);
-    {   /* the desktop sequence after a reserve session (m3az): the record is back to its empty state byte for byte, and a donation with NO slack (BOOT RAM == the donation) boots exactly as before: no reserve, DMAP switched, restored */
+    {   /* no slack is a BOOT failure: no reserve and no WB switch. */
         unsigned char *rec9 = fake_text + 0x39afd90ull + (unsigned long long)PS5_PT_EXT_DOMAIN * 0x68;
         unsigned char zero[0x68 - 0x20] = { 0 };
-
+        fl0 = k_cache_flushes;
         CHECK(ps5_ptres_active() == 0 && memcmp(rec9 + 0x20, zero, sizeof(zero)) == 0);
-        CHECK(lkl_target_ram_ctl(&td, &a) == 0 && lkl_target_ram_direct(2 * G, &kva) == 0 && kva == dva && ps5_ptres_active() == 0 && memcmp(rec9 + 0x20, zero, sizeof(zero)) == 0);
-        CHECK(*slot_lvl(pm, dva, 1) == (e0 & ~UC) && *slot_lvl(pm, dva + G, 1) == (e1 & ~UC));
-        lkl_target_ram_revoke();
-        CHECK(ps5_ram_return() == 0 && *slot_lvl(pm, dva, 1) == e0 && *slot_lvl(pm, dva + G, 1) == e1 && memcmp(rec9 + 0x20, zero, sizeof(zero)) == 0);
+        CHECK(lkl_target_ram_ctl(&td, &a) == 0 && lkl_target_ram_direct(2 * G, &kva) == -12 && ps5_ptres_active() == 0);
+        CHECK(*slot_lvl(pm, dva, 1) == e0 && *slot_lvl(pm, dva + G, 1) == e1 && k_cache_flushes == fl0);
+        CHECK(ps5_ram_return() == 0 && memcmp(rec9 + 0x20, zero, sizeof(zero)) == 0);
+    }
+    {   /* sufficient slack below the policy minimum and a used domain both fail without leaving WB switched. */
+        unsigned char *rec9 = fake_text + 0x39afd90ull + (unsigned long long)PS5_PT_EXT_DOMAIN * 0x68;
+        CHECK(lkl_target_ram_ctl(&td, &a) == 0 && lkl_target_ram_direct(2 * G - (64ull << 20), &kva) == -12);
+        CHECK(*slot_lvl(pm, dva, 1) == e0 && ps5_ram_return() == 0);
+        CHECK(lkl_target_ram_ctl(&td, &a) == 0);
+        *(unsigned long long *)(rec9 + 0x28) = 0x1000;
+        fl0 = k_cache_flushes;
+        inv0 = k_invalidates;
+        CHECK(lkl_target_ram_direct(2 * G - (96ull << 20), &kva) == -12 && !ps5_ptres_active());
+        CHECK(*slot_lvl(pm, dva, 1) == e0 && *slot_lvl(pm, dva + G, 1) == e1);
+        CHECK(k_cache_flushes == fl0 + 2 && k_invalidates == inv0 + 4);
+        *(unsigned long long *)(rec9 + 0x28) = 0;
+        CHECK(ps5_ram_return() == 0);
     }
     /* an entry that is neither UC nor write-back (write-through) is not ours to switch: refused */
     *slot_lvl(pm, dva + G, 1) = (PA + G) | base | (1ull << 3);
@@ -4190,7 +4213,7 @@ static void test_dmap_wb(void)
     *slot_lvl(pm, dva, 1) = e0 & ~UC;
     *slot_lvl(pm, dva + G, 1) = e1 & ~UC;
     fl0 = k_cache_flushes;
-    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && lkl_target_ram_direct(2 * G, &kva) == 0 && k_cache_flushes == fl0);
+    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && lkl_target_ram_direct(2 * G - (96ull << 20), &kva) == 0 && k_cache_flushes == fl0);
     lkl_target_ram_revoke();
     CHECK(k_cache_flushes == fl0 && ps5_ram_return() == 0 && ps5_ram_audit() == 0);
     ktree = NULL;
@@ -4203,7 +4226,7 @@ static void test_host_mem_dmap(void)
 {
     struct mvm *vm = new_vm();
     struct spmap *pm = &vm->pmap;
-    const unsigned long long v = 0x00006f0000000000ull, PA = 0x600000000ull, SZ = 16ull << 20, dva = DMAP_FAKE_BASE + PA;
+    const unsigned long long v = 0x00006f0000000000ull, PA = 0x600000000ull, SZ = 16ull << 20, DON_SIZE = SZ + (96ull << 20), dva = DMAP_FAKE_BASE + PA;
     struct { char pad[8]; void *proc; char pad2[0x400]; } td;
     struct mproc pr = { vm };
     struct lkl_ctl_ram_args a;
@@ -4220,16 +4243,16 @@ static void test_host_mem_dmap(void)
     pool_setup(0, 0);
     memset(&td, 0, sizeof(td));
     td.proc = &pr;
-    for (i = 0; i < SZ; i += 16384)
+    for (i = 0; i < DON_SIZE; i += 16384)
         donor_4k(pm, v + i, PA + i, 1, F_PLAIN);
-    for (i = 0; i < SZ; i += 2ull << 20)
+    for (i = 0; i < DON_SIZE; i += 2ull << 20)
         *slot_lvl(pm, dva + i, 2) = (PA + i) | 1ull | 2ull | (1ull << 7) | 0x20ull | 0x40ull | (1ull << 63);
     memset(&a, 0, sizeof(a));
     a.size = sizeof(a);
     a.cmd = LKL_RAM_DONATE;
     a.count = 1;
     a.ext[0].va = v;
-    a.ext[0].len = SZ;
+    a.ext[0].len = DON_SIZE;
     a.ext[0].sdk_offset = 0x50000000;
     a.ext[0].sdk_valid = 1;
     a.flags = LKL_RAM_F_DMAP;
@@ -4273,7 +4296,7 @@ static void test_host_mem_dmap(void)
     ps5_ram_stats_get(&rs);
     CHECK(rs.taken == 0 && ps5_ram_return() == 0 && lkl_ram_frame == NULL);
     /* the same donation WITHOUT the DMAP flag: the ordinary arena, window behind the RAM, vmalloc_base answers 0 (Linux's own formula) */
-    for (i = 0; i < SZ; i += 16384)
+    for (i = 0; i < DON_SIZE; i += 16384)
         donor_4k(pm, v + i, PA + i, 1, F_PLAIN);
     a.flags = 0;
     CHECK(lkl_target_ram_ctl(&td, &a) == 0);
@@ -4288,7 +4311,7 @@ static void test_host_mem_dmap(void)
     ps5_ram_stats_get(&rs);
     CHECK(rs.taken == 0 && ps5_ram_return() == 0);
     /* BOOT asks the pool BEFORE kva_alloc (a KVA extension pre-creates PT pages invisible to the map guard): a pool that cannot take the window refuses the reserve at step 7 with nothing leaked and no kva_alloc made; a healthy pool boots */
-    for (i = 0; i < SZ; i += 16384)
+    for (i = 0; i < DON_SIZE; i += 16384)
         donor_4k(pm, v + i, PA + i, 1, F_PLAIN);
     a.flags = 0;
     CHECK(lkl_target_ram_ctl(&td, &a) == 0);
@@ -4359,6 +4382,8 @@ static unsigned long long ptres_chain(void)
     return n;
 }
 
+extern lkl_u32 lkl_mm_test_upper_charge(lkl_u32 n);
+
 static void test_ptres(void)
 {
     const unsigned long long PA = 0x700000000ull;
@@ -4394,7 +4419,7 @@ static void test_ptres(void)
     ps5_ptres_stats_get(&rs);
     CHECK(ps5_ptres_install(&plan) == 0 && ps5_ptres_active() && n_poollock == 0);
     {   /* while the reserve is installed the domain-0 floor drops to PS5_PTPOOL_FLOOR_EXT (the guest then takes only PDP/PD pages from it); without it the old floor applies */
-        pool_setup(4096, PS5_PTPOOL_FLOOR_EXT + 5);
+        pool_setup(4096, PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN + 5);
         CHECK(ps5_ptpool_allow(5) == 0 && ps5_ptpool_allow(6) == 12);
         CHECK(PS5_PTPOOL_FLOOR_EXT < PS5_PTPOOL_FLOOR);
         pool_setup(4096, PS5_PTPOOL_FLOOR + 2000);
@@ -4430,12 +4455,21 @@ static void test_ptres(void)
     *(unsigned long long *)(rec + 0x28) = 0x1000;
     CHECK(ps5_ptres_install(&plan) == 16 && !ps5_ptres_active());
     *(unsigned long long *)(rec + 0x28) = 0;
-    /* the projector: attach points the pmap at the reserve's domain; a MAP that finds room keeps it, one that does not goes back to domain 0 and the legacy floor decides; quiesce empties everything */
+    /* the projector never points a guest mapping at domain 0 when private PT pages are exhausted. */
     CHECK(ps5_ptres_install(&plan) == 0);
     mm = new_mm(77, 2, vm, pr, vp);
     CHECK(vm[0]->pmap.domain == (signed char)PS5_PT_EXT_DOMAIN && vm[1]->pmap.domain == (signed char)PS5_PT_EXT_DOMAIN);
     bind_arena(vm[0]);
     CHECK(mm_map_g(mm, 0, GV(0), 0, NIB(R, R, R | W, 0), R | W) == 0 && vm[0]->pmap.domain == (signed char)PS5_PT_EXT_DOMAIN && vm[0]->pmap.resident == 1);
+    {   /* a missing upper table must stay inside the counted domain-0 budget. */
+        struct ps5_ptpool_stats before, after;
+        lkl_u32 charged = lkl_mm_test_upper_charge(~0u);
+        ps5_ptpool_stats_get(&before);
+        CHECK(mm_map_g(mm, 0, GV(0) - (1ull << 39), 4, NIB(R, R, R, R), R) == -11);
+        ps5_ptpool_stats_get(&after);
+        CHECK(after.upper_refused == before.upper_refused + 1 && vm[0]->pmap.domain == (signed char)PS5_PT_EXT_DOMAIN);
+        (void)lkl_mm_test_upper_charge(charged);
+    }
     {   /* take the reserve down to the slack: a MAP that needs a PT page no longer fits it */
         unsigned long long left = ps5_ptres_free(), k;
 
@@ -4443,10 +4477,11 @@ static void test_ptres(void)
             CHECK(ptres_pop(NULL) != 0);
         CHECK(ps5_ptres_free() == PS5_PTRES_SLACK && !ps5_ptres_room(1) && ps5_ptres_room(0));
         pool_setup(4096, PS5_PTPOOL_FLOOR + 2000);
-        CHECK(mm_map_g(mm, 0, GV(0) + (8ull << 20), 4, NIB(R, R, R, R), R) == 0 && vm[0]->pmap.domain == 0);                                   /* fell back to Sony's pool (it has room above the floor) */
+        CHECK(mm_map_g(mm, 0, GV(0) + (8ull << 20), 4, NIB(R, R, R, R), R) == -11 && vm[0]->pmap.domain == (signed char)PS5_PT_EXT_DOMAIN);
         pool_setup(4096, PS5_PTPOOL_FLOOR_EXT);
-        CHECK(mm_map_g(mm, 0, GV(9) + (64ull << 20), 8, NIB(R, R, R, R), R) == -11);                                           /* ... and its floor still refuses: EAGAIN, nothing installed */
-        pool_setup(4096, PS5_PTPOOL_FLOOR + 2000);
+        CHECK(mm_map_g(mm, 0, GV(9) + (64ull << 20), 8, NIB(R, R, R, R), R) == -11);
+        { struct ps5_ptpool_stats counters; ps5_ptpool_stats_get(&counters);
+          CHECK(counters.domain0_fallback == 0 && counters.reserve_exhausted >= 1); }
         CHECK(ps5_ptres_remove() == 16);
     }
     CHECK(lkl_mm_ptres_quiesce() == 2 && vm[0]->pmap.domain == 0 && vm[1]->pmap.domain == 0 && vm[0]->pmap.resident == 0);
@@ -4648,9 +4683,8 @@ static void test_dmap_12g(void)
     for (i = 0; i < 12; i++)
         CHECK(*slot_lvl(pm, dva + i * G, 1) == e[i]);
     CHECK(ps5_ram_return() == 0 && ps5_ram_audit() == 0);
-    /* BOOT RAM == the donation: no slack, no reserve (the m3az/4 GiB shape) */
-    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && lkl_target_ram_direct(12 * G, &kva) == 0 && ps5_ptres_active() == 0);
-    lkl_target_ram_revoke();
+    /* BOOT RAM == donation: no slack, so mandatory reserve refuses without switching DMAP. */
+    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && lkl_target_ram_direct(12 * G, &kva) == -12 && ps5_ptres_active() == 0);
     CHECK(ps5_ram_return() == 0);
     ktree = NULL;
     CHECK(VIOLATIONS() == 0);
@@ -5020,6 +5054,18 @@ int main(int argc, char **argv)
         lkl_ram_frame[i].page = &descs[i / 4];
     }
     bind_model();
+    if (argc == 2 && strcmp(argv[1], "--pt-pressure") == 0) {
+        bind_donation_model();
+        ps5_ram_set_bound_check(test_bound_yes);
+        test_ptpool();
+        test_dmap_wb();
+        test_ptres();
+        test_dmap_12g();
+        test_boot_failure_cleanup_11g();
+        test_leaf_projection();
+        CHECK(VIOLATIONS() == 0);
+        goto finish;
+    }
     if (argc == 2 && strcmp(argv[1], "--host-mem-dmap") == 0) {
         bind_donation_model();
         ps5_ram_set_bound_check(test_bound_yes);

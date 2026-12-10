@@ -1684,7 +1684,11 @@ projected:
 			result = LKL_EXT_USER_RESUME;
 			goto out;
 		}
-		error = -ENOMEM;
+		/* Native PT capacity is guest-owned pressure. After bounded host naps,
+		 * hand it to Linux's normal OOM selection instead of SIGBUS-looping. */
+		pagefault_out_of_memory();
+		result = LKL_EXT_USER_RESUME;
+		goto out;
 	}
 	if (!error)
 		current->thread.map_shortage_retries = 0;

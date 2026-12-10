@@ -24,7 +24,7 @@ ps5_u32 ps5_pt_ext_domain, ps5_pmap_domain, ps5_pt_pool_enabled, ps5_pt_pool_quo
 static ps5_u32 pt_node_domain_off;
 static ps5_u32 X_pages(void);
 static ps5_u32 unreadable_logged;
-static struct ps5_ptpool_stats st = { 0, 0, 0, 0, 0xffffffffu, 0 };
+static struct ps5_ptpool_stats st = { .min_free = 0xffffffffu };
 static struct ptpool_check_slot {
     ps5_u32 checks, walks, granted_pages;
     char pad[64];
@@ -198,6 +198,41 @@ ps5_u32 ps5_pt_need_split(void *pmap, ps5_u64 va, ps5_u64 bytes, int leaf, ps5_u
     return need;
 }
 
+ps5_u32 ps5_pt_upper_present(void *pmap, ps5_u64 va, ps5_u64 bytes)
+{
+    const struct ps5_mm_raw *r = ps5_mm_raw_get();
+    volatile ps5_u64 *pml4, *pdp;
+    ps5_u64 a, end, prev = ~0ull, e;
+    ps5_u32 n = 0;
+
+    if (!pmap || !bytes || va + bytes < va)
+        return 0;
+#ifdef LKL_SMP
+    r->mtx_lock((char *)pmap + PS5_PMAP_LOCK_WORD, 0, 0, 0);
+#endif
+    pml4 = *(volatile ps5_u64 *const *)((char *)pmap + PS5_PMAP_PML4);
+    if (pml4) {
+        end = va + bytes;
+        for (a = va & ~(GIB - 1); a < end; a += GIB) {
+            e = ld64((ps5_u64)(unsigned long)&pml4[(a >> 39) & 0x1ff]);
+            if (!present(e))
+                continue;
+            if (prev != (a >> 39)) {
+                n++;
+                prev = a >> 39;
+            }
+            pdp = (volatile ps5_u64 *)r->dmap(e & PS5_PTE_FRAME);
+            e = ld64((ps5_u64)(unsigned long)&pdp[(a >> 30) & 0x1ff]);
+            if (present(e) && !(e & PS5_PTE_PS))
+                n++;
+        }
+    }
+#ifdef LKL_SMP
+    r->mtx_unlock((char *)pmap + PS5_PMAP_LOCK_WORD, 0, 0, 0);
+#endif
+    return n;
+}
+
 ps5_u32 ps5_pt_need(void *pmap, ps5_u64 va, ps5_u64 bytes, int leaf)
 {
     ps5_u32 up, pt = ps5_pt_need_split(pmap, va, bytes, leaf, &up);
@@ -259,16 +294,17 @@ int ps5_ptpool_allow(ps5_u32 need)
     POOL_ADD(checks, 1);
     if (need == 0)
         return 0;
-    if (ps5_ptpool_read(&p) != 0) {
+    if (ps5_ptpool_read(&p) != 0 || p.unsure) {
+        __atomic_add_fetch(&st.guard_unreadable, 1, __ATOMIC_RELAXED);
         if (!__atomic_exchange_n(&unreadable_logged, 1, __ATOMIC_RELAXED))
-            lkl_printf("ps5: ptpool: the pool struct is not readable (unbound or not as surveyed): the guard is OFF\n");
-        return 0;
+            lkl_printf("ps5: ptpool: pool unreadable or uncertain: guard refusing allocations\n");
+        return 12;
     }
     const ps5_u32 floor =
 #ifdef LKL_SMP
         !kva_growth &&
 #endif
-        ps5_ptres_active() ? PS5_PTPOOL_FLOOR_EXT : PS5_PTPOOL_FLOOR;
+        ps5_ptres_active() ? PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN : PS5_PTPOOL_FLOOR;
 #ifdef LKL_SMP
     if (p.free < floor || p.free - floor < pending) {
 #else
@@ -279,7 +315,7 @@ int ps5_ptpool_allow(ps5_u32 need)
         /* A guest retrying a refused mapping refuses thousands of times (console g18, 3072 MiB: 4459 lines overwrote 2443 older ring lines, BOOT and halt included): the first
          * PS5_PTPOOL_LOG_FIRST refusals and then every PS5_PTPOOL_LOG_EVERY-th are logged, with the running count. */
         if (n <= PS5_PTPOOL_LOG_FIRST || n % PS5_PTPOOL_LOG_EVERY == 0)
-            lkl_printf("ps5: ptpool refused %u page(s) (refusal #%u): free=%u capacity=%u%s floor=%u\n", need, n, p.free, p.capacity, p.unsure ? " (partial count)" : "", (unsigned)PS5_PTPOOL_FLOOR);
+            lkl_printf("ps5: ptpool refused %u page(s) (refusal #%u): free=%u capacity=%u floor=%u\n", need, n, p.free, p.capacity, floor);
         note_level(p.free);
         return 12;
     }
@@ -375,6 +411,8 @@ void lkl_target_stats_line(void)
         ps5_ptpool_stats_get(&p);
         lkl_printf("ps5: stats: ptpool last_free=%u min_free=%u checks=%u refused=%u granted=%u walks=%u\n",
                    p.last_free, p.min_free, p.checks, p.refused, p.granted_pages, p.walks);
+        lkl_printf("ps5: stats: ptguard domain0_fallback=%u unreadable=%u reserve_eagain=%u upper_refused=%u\n",
+                   p.domain0_fallback, p.guard_unreadable, p.reserve_exhausted, p.upper_refused);
     }
     lkl_printf("ps5: stats: mm attached=%llu live=%llu map_rw=%llu map_ro=%llu unmap=%llu/%llu prot=%llu shortage=%llu naps=%llu err=%llu\n", (unsigned long long)ms.attached,
                (unsigned long long)ms.vmproj_live, (unsigned long long)ms.map_rw, (unsigned long long)ms.map_ro, (unsigned long long)ms.unmap_calls, (unsigned long long)ms.unmap_pages,
@@ -386,12 +424,13 @@ void lkl_target_stats_line(void)
         if (lc[0] != 0 || lc[1] != 0 || lc[2] != 0 || lc[3] != 0)      /* only once a 2 MiB leaf was ever asked for: map2m installed / refused ineligible / dropped whole / windows cleared first */
             lkl_printf("ps5: stats: leaf map2m=%u ineligible=%u dropped=%u cleared=%u\n", lc[0], lc[1], lc[2], lc[3]);
     }
-    if (ps5_ptres_active()) {   /* the private PT reserve: free pages now, and how often the projector asked it for room (a MAP that needs PT-level pages asks once) and was refused */
+    if (ps5_ptres_active()) {
         struct ps5_ptres_stats rs;
         const ps5_u32 f = ps5_ptres_free();
 
         ps5_ptres_stats_get(&rs);
-        lkl_printf("ps5: stats: ptres pages=%u free=%u in_use=%u room_checks=%u room_refused=%u installs=%u\n", rs.pages, f, rs.pages - f, rs.room_checks, rs.room_refused, rs.installs);
+        lkl_printf("ps5: stats: ptres pages=%u free=%u min_free=%u in_use=%u room_checks=%u room_refused=%u installs=%u\n",
+                   rs.pages, f, rs.min_free, rs.pages - f, rs.room_checks, rs.room_refused, rs.installs);
     }
     if (ps5_lease_stats_line != 0)
         ps5_lease_stats_line();
@@ -419,8 +458,10 @@ int lkl_target_kva_precheck(unsigned long long bytes)
     if (bytes == 0)
         return 0;
     need = (bytes / LEAF_2M) * PS5_KVA_GROWTH_PERMILLE / 1000 + PS5_KVA_GROWTH_FIXED;
-    if (ps5_ptpool_read(&p) != 0)
-        return 0;
+    if (ps5_ptpool_read(&p) != 0 || p.unsure) {
+        __atomic_add_fetch(&st.guard_unreadable, 1, __ATOMIC_RELAXED);
+        return -1;
+    }
     if ((ps5_u64)p.free < need + PS5_PTPOOL_FLOOR) {
         __atomic_add_fetch(&st.refused, 1, __ATOMIC_RELAXED);
         if (__atomic_add_fetch(&logged, 1, __ATOMIC_RELAXED) <= PS5_PTPOOL_LOG_FIRST)
@@ -459,7 +500,7 @@ static struct {
     ps5_u64 nodes_va, pages_pa;
     ps5_u32 pages;
     struct ps5_ptres_stats st;
-} X;
+} X = { .st = { .min_free = 0xffffffffu } };
 
 ps5_u64 ps5_ptres_want(ps5_u64 ram_bytes)
 {
@@ -561,7 +602,18 @@ int ps5_ptres_install(const struct ps5_ptres_plan *plan)
 int ps5_ptres_active(void)
 {
     return __atomic_load_n(&X.installed, __ATOMIC_ACQUIRE);
+
 }
+void ps5_ptres_exhausted(void)
+{
+    __atomic_add_fetch(&st.reserve_exhausted, 1, __ATOMIC_RELAXED);
+}
+
+void ps5_ptpool_upper_refused(void)
+{
+    __atomic_add_fetch(&st.upper_refused, 1, __ATOMIC_RELAXED);
+}
+
 
 #ifdef LKL_SMP
 static int ptres_room(ps5_u32 need, int claim)
@@ -677,6 +729,10 @@ ps5_u32 ps5_ptres_free(void)
         return 0xffffffffu;
     n = ext_walk();
     __atomic_store_n(&X.st.last_free, n, __ATOMIC_RELAXED);
+    ps5_u32 old = __atomic_load_n(&X.st.min_free, __ATOMIC_RELAXED);
+
+    while (n < old && !__atomic_compare_exchange_n(&X.st.min_free, &old, n, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
     return n;
 }
 

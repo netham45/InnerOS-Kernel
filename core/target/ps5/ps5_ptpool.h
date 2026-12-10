@@ -12,7 +12,7 @@
  *
  * The guard reads the free count by walking the list under the pool's own mutex (bounded by the node count; every node pointer is checked to lie inside the node array), computes EXACTLY how many
  * pages a mapping would need by walking the target pmap (a missing level = one page, a 2 MiB leaf needs no PT page), and refuses when `free - need` would fall below PS5_PTPOOL_FLOOR.  The refusal
- * is an errno to the caller (BOOT fails, a donation or export is refused, a guest MAP gets -EAGAIN and then SIGBUS), never a panic.
+ * is an errno to the caller (BOOT fails, guest MAP retries then invokes guest OOM), never a panic.
  */
 #ifndef PS5_PTPOOL_H
 #define PS5_PTPOOL_H
@@ -52,6 +52,7 @@ struct ps5_ptpool_stats {
     ps5_u32 granted_pages;                /* sum of the page needs the guard let through (an upper bound of what the core took) */
     ps5_u32 min_free;                     /* lowest free count any walk saw (0xffffffff: no walk yet) */
     ps5_u32 last_free;
+    ps5_u32 guard_unreadable, upper_refused, reserve_exhausted, domain0_fallback;
 };
 
 /* ---- the private PT reserve (docs/PS5_PT_CAPACITY_DESIGN.md L0) -----------------------------------------------------------------------------------------
@@ -70,8 +71,9 @@ extern ps5_u32 ps5_pt_ext_domain, ps5_pmap_domain, ps5_pt_pool_enabled, ps5_pt_p
 #define PS5_PT_POOL_RESERVED ps5_pt_pool_reserved
 #define PS5_PT_POOL_PA ps5_pt_pool_pa
 #define PS5_PTPOOL_FLOOR_EXT   512u      /* the floor of domain 0 while the reserve is installed: the guest then takes only PDP/PD pages from it (~5 per process; the four table-allocation sites hard-code domain 0 for pindex > 0x3ffffff, so those levels cannot be served by the reserve without patching kernel text) */
+#define PS5_PTPOOL_UPPER_MARGIN 256u /* extra domain-0 headroom while guest upper tables grow */
 #define PS5_PTRES_FLOOR_BYTES  (96ull << 20)    /* user decision: size the page tables for 32 GiB of 4 KiB mappings whatever the RAM size: 16384 PT pages + PD/PDP and headroom = 96 MiB (24.5k pages) */
-#define PS5_PTRES_SLACK        64u       /* pages the reserve keeps free: a guest MAP that would leave fewer asks for Sony's own pool instead */
+#define PS5_PTRES_SLACK        64u       /* minimum free private PT pages (no domain-0 fallback) */
 #define PS5_PTRES_MIN_BYTES    (4ull << 20)    /* a reserve smaller than this is not worth installing */
 #define PS5_PTRES_MAX_BYTES    (1ull << 30)
 
@@ -87,6 +89,7 @@ struct ps5_ptres_stats {
     ps5_u32 pages;          /* of the current reserve (0 = none) */
     ps5_u32 room_checks, room_refused;
     ps5_u32 last_free;      /* free pages at the last full walk (sample lines / remove) */
+    ps5_u32 min_free;       /* lowest observed reserve free count (0xffffffff: no sample yet) */
 };
 
 /* Policy size of a reserve for a guest of `ram_bytes`: max(1/64 of it (1.56 %), PS5_PTRES_FLOOR_BYTES = 96 MiB: enough PT pages for 32 GiB of 4 KiB mappings), at most PS5_PTRES_MAX_BYTES, 16 KiB multiple.  Pure. */
@@ -99,6 +102,8 @@ int ps5_ptres_install(const struct ps5_ptres_plan *plan);
 int ps5_ptres_active(void);
 /* 1 = the reserve has at least need + PS5_PTRES_SLACK free pages (a walk bounded by that many nodes); 0 = no reserve or not enough.  Counts a refusal when a reserve exists. */
 int ps5_ptres_room(ps5_u32 need);
+void ps5_ptres_exhausted(void);
+void ps5_ptpool_upper_refused(void);
 /* Number of free pages in the reserve (full walk under the record's mutex; samples and removal only).  ~0u when there is no reserve. */
 ps5_u32 ps5_ptres_free(void);
 /* Empty the record: every page must be back on the list (the caller released every pmap that allocated from it first).  0 = the record is empty again; 16 = pages are still in use, NOTHING changed except
@@ -113,6 +118,9 @@ int ps5_ptpool_read(struct ps5_ptpool *out);
 /* Count missing PDP/PD/PT pages for [va, va+bytes) in `pmap`. With leaf != 0, whole 2 MiB ranges use large leaves; only partial ranges need PT pages. Existing large entries need nothing.
  * SMP walks under the native pmap lock; UP is lockless. The floor covers native allocations after the observation. */
 ps5_u32 ps5_pt_need(void *pmap, ps5_u64 va, ps5_u64 bytes, int leaf);
+/* Count present PDP/PD pages covering a user range (one PDP per 512 GiB,
+ * one PD per GiB); release upper-table charges when mappings are removed. */
+ps5_u32 ps5_pt_upper_present(void *pmap, ps5_u64 va, ps5_u64 bytes);
 /* The same count, split by the pool domain it comes from: the return value is the PT-level pages (allocated from the domain in pmap+0x280: the private reserve when the pmap points at it), *upper the PDP + PD pages (always domain 0: the sites
  * 0x8e82ac / 0x8e93dc / 0x8f91dc / 0x8e53ad select the pmap domain only for pindex <= 0x3ffffff, the PD/PDP pindex ranges start at 0x4000000 and take edi = 0). */
 ps5_u32 ps5_pt_need_split(void *pmap, ps5_u64 va, ps5_u64 bytes, int leaf, ps5_u32 *upper);

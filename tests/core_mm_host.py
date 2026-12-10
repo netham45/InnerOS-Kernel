@@ -25,6 +25,7 @@ def main():
     ap.add_argument("--donation", action="store_true", help="run only the PS5 donor/SDK offset registry fixture")
     ap.add_argument("--fault-bench", action="store_true", help="PS5: benchmark four projected slot writes into one native owner")
     ap.add_argument("--host-mem-dmap", action="store_true", help="PS5: donated host RAM release with pinned GPU loan")
+    ap.add_argument("--pt-pressure", action="store_true", help="PS5: page-table reserve, pool and projection pressure cases")
     a = ap.parse_args()
     if a.dmem and not a.ps5:
         ap.error("--dmem requires --ps5")
@@ -72,6 +73,8 @@ def main():
             cmd.append("--fault-bench")
         if a.host_mem_dmap:
             cmd.append("--host-mem-dmap")
+        if a.pt_pressure:
+            cmd.append("--pt-pressure")
         for _ in range(a.repeat):
             t0 = time.time()
             timed_out = False

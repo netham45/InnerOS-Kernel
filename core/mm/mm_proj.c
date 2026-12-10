@@ -120,6 +120,9 @@ struct lkl_vmproj {
 #if defined(LKL_SMP) && LKL_TARGET_RAM_DONATION
     lkl_u32 ptx_registered;
 #endif
+#if LKL_TARGET_RAM_DONATION
+    lkl_u32 upper_charged;            /* conservative upper-table charge until this pmap is destroyed */
+#endif
 };
 
 static struct mm_counter_slot {

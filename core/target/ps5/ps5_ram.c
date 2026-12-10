@@ -1285,7 +1285,7 @@ static void dmap_wb_restore(void)
 }
 
 /* host_mem hook: 1 = the donation does not ask for the DMAP view (use the arena), 0 = RAM [*kva, +bytes) is the DMAP address of the donated frames (nothing to map, nothing to unmap),
- * -1 = the DMAP view was asked for but cannot be honoured (not one contiguous run set, or the DMAP does not cover it): BOOT must fail. */
+ * negative = the DMAP view was asked for but cannot be honoured: BOOT must fail (ENOMEM when the mandatory page-table reserve is unavailable). */
 int lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva)
 {
     ps5_u64 need = ((ps5_u64)bytes + PS5_GROUP_BYTES - 1) & ~(PS5_GROUP_BYTES - 1), have = 0, expect, res_bytes, res_pa, cover;
@@ -1314,46 +1314,42 @@ int lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva)
     }
     if (have < need)
         return -1;
-    /* The private page-table reserve (ps5_ptpool.h, docs/PS5_PT_CAPACITY_DESIGN.md L0) is carved from the donation's slack: the bytes of the contiguous span that follow the guest's RAM.  It is part of the DMAP view
-     * (so of the write-back switch below): page-table pages are written through the DMAP and walked by the hardware, so the run must not be an uncached alias. */
-    res_bytes = 0;
-    if (have > need) {
-        const ps5_u64 slack = (have - need) & ~(PS5_GROUP_BYTES - 1), want = ps5_ptres_want(need);
-
-        res_bytes = slack < want ? slack : want;
-        if (res_bytes < PS5_PTRES_MIN_BYTES)
-            res_bytes = 0;
-        if (res_bytes != 0 && ps5_ptres_active()) {
-            lkl_printf("ps5: ram direct: a page-table reserve is already installed\n");
-            res_bytes = 0;
-        }
+    /* The private page-table reserve follows the guest RAM in the contiguous donation.
+     * It must be write-back through the DMAP before its pages become hardware tables. */
+    res_bytes = ps5_ptres_want(need);
+    if (have - need < res_bytes || ps5_ptres_active()) {
+        lkl_printf("ps5: ram direct: mandatory page-table reserve unavailable (slack %llx, need %llx, active %d)\n",
+                   have - need, res_bytes, ps5_ptres_active());
+        return -12;
     }
-    res_pa = S.runs[0].pa + ((need + PS5_GROUP_BYTES - 1) & ~(PS5_GROUP_BYTES - 1));
-    cover = need + (res_bytes != 0 ? (res_pa - S.runs[0].pa - need) + res_bytes : 0);
+    res_pa = S.runs[0].pa + need;
+    cover = need + res_bytes;
     ok = dmap_cover(S.runs[0].pa, cover, &why, &where);
     lkl_printf("ps5: ram direct: %llx bytes at pa %llx (+%llx bytes page-table reserve): DMAP %s (why %u at %llx)\n", need, S.runs[0].pa, res_bytes, ok ? "covers it" : "DOES NOT cover it", why, where);
     if (!ok) {
         /* UC DMAP (why CACHE): switch whole 1 GiB leaves to write-back for the guest's lifetime, when the donated run covers them */
         ps5_u64 gib = (cover + LEAF_1G - 1) & ~(LEAF_1G - 1);
 
-        if (why == PS5_RAM_WHY_CACHE && have < gib && res_bytes != 0) {      /* the reserve does not fit the last whole GiB: the guest alone decides */
-            res_bytes = 0;
-            cover = need;
-            gib = (need + LEAF_1G - 1) & ~(LEAF_1G - 1);
+        if (have < gib) {
+            lkl_printf("ps5: ram direct: mandatory reserve needs a whole write-back GiB\n");
+            return -12;
         }
-        if (why != PS5_RAM_WHY_CACHE || have < gib || dmap_wb_switch(S.runs[0].pa, gib) != 0) {
+        if (why != PS5_RAM_WHY_CACHE || dmap_wb_switch(S.runs[0].pa, gib) != 0) {
             lkl_printf("ps5: ram direct: no write-back switch possible (needs a run of whole, 1 GiB-aligned GiB of UC DMAP leaves)\n");
             return -1;
         }
     }
-    if (res_bytes != 0) {
+    {
         struct ps5_ptres_plan plan;
         int pe = ps5_ptres_plan(res_pa, res_bytes, &plan);
 
         if (pe == 0)
             pe = ps5_ptres_install(&plan);
-        if (pe != 0)
-            lkl_printf("ps5: ptres: not installed (errno %d): the guest uses Sony's page-table pool and its floor\n", pe);
+        if (pe != 0) {
+            lkl_printf("ps5: ptres: mandatory reserve installation failed (errno %d)\n", pe);
+            dmap_wb_restore();
+            return -12;
+        }
     }
     *kva = (ps5_u64)(unsigned long)ps5_mm_raw_get()->dmap(S.runs[0].pa);
     return 0;
