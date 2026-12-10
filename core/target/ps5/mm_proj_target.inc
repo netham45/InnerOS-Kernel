@@ -50,10 +50,11 @@ static void granule_remove_all(struct lkl_vmproj *vp);
  */
 #define MM_PROJ_TARGET_HOOKS 1
 #define PTX_MAX 4096u
-/* A native pmap can populate arbitrary 1 GiB regions of the 128 TiB user
- * half. Charging every missing PDP/PD page caps their aggregate cost rather
- * than assuming dense placement (8 upper pages per 128 active endpoints).
- * Charges are conservatively held until the pmap is emptied on destruction. */
+/* The user half has 256 512 GiB PML4 slots. Four upper-table charges per
+ * slot cap PDP/PD domain-0 demand at 1024 even with sparse native mappings.
+ * Dense 2880 MiB donated RAM needs one PDP plus three PD pages per pmap;
+ * sparse mappings beyond this aggregate budget stay inside guest OOM.
+ * Refund charges when native removal releases those tables. */
 #define PTX_UPPER_QUOTA 1024u
 static lkl_u32 ptx_upper_charged;
 #if defined(LKL_CORE_TEST) && LKL_CORE_TEST
