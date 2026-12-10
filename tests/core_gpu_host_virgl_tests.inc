@@ -1029,6 +1029,44 @@ static void test_wl_zc(void)
     check_baseline("wl-zc");
 }
 
+/* If native allocation fails during image destruction, the Wayland socket
+ * must close: otherwise its compositor keeps a live mapping after UNREF. */
+static void test_wl_zc_release_oom(void)
+{
+    enum { W = 1024, H = 768 };
+    struct gcfg gc = GC_DEFAULT;
+    const struct srect full = { 0, 0, W, H };
+
+    srv_reset();
+    __atomic_store_n(&gpu_zc_present, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.scanout_support, 1, __ATOMIC_SEQ_CST);
+    CHECK(wm_start() == 0);
+    pthread_mutex_lock(&WM.mu);
+    WM.zc_global = 1;
+    pthread_mutex_unlock(&WM.mu);
+    gc.flags = LKL_GPU_F_VIRGL;
+    gc.sc_w = 640; gc.sc_h = 480;
+    CHECK(wl_up(&gc) == 0);
+    CHECK(WM_WAIT(wl_connected(W, H), 5000));
+    CHECK(c_ctx_create(11, 2) == VR_OK);
+    CHECK(virgl_create_flags(212, SF_XRGB, W, H, 0) == VR_OK &&
+          c_res(VC_ATTACH, 11, 212) == VR_OK);
+    CHECK(sc_set_scanout(0, 212, full) == VR_OK);
+    CHECK(WM_WAIT(wm_count(WMK_ZCMGR, 0) == 1, 2000));
+    __atomic_store_n(&g_fail_wl_tx_alloc, 1, __ATOMIC_SEQ_CST);
+    CHECK(c_res(VC_UNREF, 0, 212) == VR_OK);
+    CHECK(__atomic_load_n(&g_fail_wl_tx_alloc, __ATOMIC_SEQ_CST) == 0);
+    CHECK(WM_WAIT(wm_conns() >= 2, 3000)); /* old connection dropped all images */
+    CHECK(wm_count(WMK_ZCIMG, 1) == 0);
+    CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 0);
+    CHECK(c_ctx_destroy(11) == VR_OK);
+    wl_down_all();
+    wm_stop();
+    check_baseline("wl-zc-release-oom");
+}
+
 /* A rotating guest framebuffer set is exported and imported once per image,
  * with at least eight cached entries and adaptive growth past that floor. */
 static void test_zc_cache(void)

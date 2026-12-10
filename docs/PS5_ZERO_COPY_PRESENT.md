@@ -83,6 +83,10 @@ One fd-less private global `ps5_zc_scanout` (version 1) on the existing Wayland 
   height = the scanout rect. Compositor errors come back asynchronously as `failed`.
 * `ps5_zc_image.present(u32 seq, int x, int y, int w, int h)`: the image holds the final frame `seq` (GPU fences retired); damage in scanout coordinates; the core then sends `wl_surface.commit` (no attach, no
   frame callback on this route). One frame in flight: no second present before `done`. `destroy` after the core's SCANOUT_RELEASE.
+  If the core cannot allocate a `destroy` request or sending it fails, it closes
+  the Wayland connection instead, so the compositor cannot retain an image
+  object indefinitely. Backing retirement still depends on gpud's independent
+  image-reference proof. Reconnect reimports retained cached tickets.
 * events: `done(u32 seq)`: the flip of frame seq (or a later one) completed on the display (the core answers the guest's flush); `failed(u32 reason /* errno */)`: terminal, the core unbinds the scanout, releases the
   image and fails the pending flushes (`ps5: gpu scanout import refused by the compositor`).
 * Core behaviour: a flush is NEVER completed without a real flip acknowledgement: a present that is not answered within 2 s (WL_ZC_TIMEOUT_MS) declares the image lost (ring line `scanout image lost`, io_errors++): the scanout is unbound, the pending flushes FAIL, the image is released and destroyed; the guest rebinds. A reconnect re-imports the exported image (the server still

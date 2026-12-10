@@ -1546,13 +1546,20 @@ wlp_img_release(struct gpu_scanout *sc, u64 handle)
         return;
     if (z->id != 0) {
         t = w->state == WS_READY ? dev_alloc(sizeof(*t)) : NULL;
-        if (t != NULL) {
-            tx_begin(t, z->id, WLZI_DESTROY);
-            tx_end(t);
-            if (wl_flush(g, w, t) != 0)
-                wl_down(g, w);
-            dev_free(t);
+        if (t == NULL) {
+            /* The compositor still owns a native image mapping. If the
+             * destroy cannot be sent, closing its client destroys it. */
+            wl_down(g, w);
+            return;
         }
+        tx_begin(t, z->id, WLZI_DESTROY);
+        tx_end(t);
+        if (wl_flush(g, w, t) != 0) {
+            dev_free(t);
+            wl_down(g, w);
+            return;
+        }
+        dev_free(t);
         w->kind[z->id] = WK_DEAD;                   /* the id is free once the server's delete_id arrives */
     }
     dev_memset(z, 0, sizeof(*z));

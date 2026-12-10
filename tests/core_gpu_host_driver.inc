@@ -716,10 +716,15 @@ static void (*real_mem_free)(void *);
 static struct lkl_mutex *(*real_mutex_alloc)(int);
 static void (*real_mutex_free)(struct lkl_mutex *);
 static long g_dev_live;
+static int g_fail_wl_tx_alloc;
 static void *w_mem_alloc(unsigned long n)
 {
-    void *p = real_mem_alloc(n);
+    void *p;
 
+    if (n == 4096u + 3u * sizeof(u32) + sizeof(int) &&
+        __atomic_exchange_n(&g_fail_wl_tx_alloc, 0, __ATOMIC_SEQ_CST))
+        return NULL;
+    p = real_mem_alloc(n);
     if (p != NULL)
         __atomic_add_fetch(&g_dev_live, 1, __ATOMIC_SEQ_CST);
     return p;
