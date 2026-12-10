@@ -5,9 +5,13 @@ from dataclasses import dataclass
 from itertools import permutations, product
 from pathlib import Path
 import re
+import os
+import subprocess
+import tempfile
 
 
 SOURCE = Path(__file__).resolve().parents[1] / 'kernel/arch/lkl/kernel/cpu_lease.inc'
+IRQ_SOURCE = SOURCE.with_name('cpu_irq.inc')
 ADVICE, STRICT = 'advice', 'strict'
 
 
@@ -442,6 +446,90 @@ def terminal_and_pi(make):
     assert m.probe('high') == 0
 
 
+def irq_sharding_contended():
+    source = IRQ_SOURCE.read_text()
+    start = source.index('int lkl_cpu_try_run_irq(int irq)')
+    end = source.index('\n}\n', start) + 2
+    # Compile the actual SMP IRQ selection function with deterministic host
+    # lease-lock probes.  A regex or a duplicate Python queue model can pass
+    # while the C function still defers to the busy preferred CPU.
+    fixture = r'''
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdio.h>
+#define BIT(n) (1UL << (n))
+#define READ_ONCE(x) (x)
+#define LKL_IDLE_WAITING 1
+#define LKL_IDLE_CREDIT 2
+#define LKL_IDLE_CANCELLED 4
+#define LKL_CPU_PROBE 1
+#define LKL_CPU_ACCT_HOLD_IRQ 1
+#define PF_TOKEN_TRY 1
+#define PF_TOKEN_STAMP(name) unsigned long name = 0
+#define pf_token_acquired(nr, count, kind, flags, extra, request, start) ((void)(request))
+struct lkl_cpu { int carrier_wake, count, acct_hint; unsigned long acct_start; };
+static struct lkl_cpu lkl_cpus[4];
+static int online[4], slots, idle, queued, probes[4], lock_contended;
+static unsigned long eligible;
+static unsigned long lkl_irq_target_mask(int irq) { (void)irq; return eligible; }
+static unsigned lkl_ncpus(void) { return (unsigned)slots; }
+static int cpu_online(int nr) { return online[nr]; }
+static int __cpu_try_get_lock(int n, int wake, int nr, bool nowait,
+                              unsigned long deadline, struct lkl_cpu **cpu)
+{
+    (void)n; (void)wake; (void)nowait; (void)deadline;
+    probes[nr]++;
+    if (nr == idle && lock_contended) return -EAGAIN;
+    if (nr != idle) return -EBUSY;
+    *cpu = &lkl_cpus[nr];
+    return 2;
+}
+static void __cpu_try_get_unlock(int ret, int n) { (void)ret; (void)n; }
+static void lkl_cpu_enter(struct lkl_cpu *cpu) { (void)cpu; }
+static void lkl_irq_queue(int nr, int irq) { (void)irq; queued = nr; }
+''' + source[start:end] + r'''
+int main(void)
+{
+    unsigned cases = 0;
+    slots = 4;
+    for (int preferred = 0; preferred < slots; preferred++)
+        for (idle = 0; idle < slots; idle++) {
+            if (idle == preferred) continue;
+            eligible = (1UL << slots) - 1;
+            for (int nr = 0; nr < slots; nr++) {
+                online[nr] = 1;
+                lkl_cpus[nr].carrier_wake = nr == idle ? LKL_IDLE_WAITING : 0;
+                lkl_cpus[nr].count = 1;
+                probes[nr] = 0;
+            }
+            lock_contended = 1;
+            queued = -1;
+            if (lkl_cpu_try_run_irq(preferred) != 0 || queued != idle ||
+                probes[idle] != 1 || probes[preferred] != 0) {
+                fprintf(stderr, "idle contention: preferred=%d idle=%d queued=%d\n",
+                        preferred, idle, queued);
+                return 1;
+            }
+            cases++;
+            lock_contended = 0;
+            queued = -1;
+            if (lkl_cpu_try_run_irq(preferred) <= 0 || queued != -1) return 2;
+            cases++;
+        }
+    printf("irq idle-candidate contention: %u real-function cases OK\n", cases);
+    return 0;
+}
+'''
+    with tempfile.TemporaryDirectory(prefix='irq-routing-') as td:
+        src, exe = Path(td) / 'irq.c', Path(td) / 'irq'
+        src.write_text(fixture)
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall',
+                        '-Wextra', '-Werror', '-Wno-sign-compare',
+                        str(src), '-o', str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+
+
 def selftest():
     source = SOURCE.read_text()
     retries, cadence = (int(re.search(rf'#define LKL_CPU_ADVISORY_{key} (\d+)U', source)[1])
@@ -451,6 +539,8 @@ def selftest():
                        ('static int lkl_cpu_get_locked(', 'static int __cpu_try_get_lock(')):
         body = source[source.index(start):source.index(end)]
         assert body.index('lkl_cpu_deadline_expired') < body.index('lkl_cpu_abort_reservation') < body.index('lkl_cpu_commit_hold')
+    irq_sharding_contended()
+    print('irq idle-candidate contention: OK')
     for case in (rearm_races, physical_posts, strict_fallback, pinned_rq_carrier,
                  ctl_deadline, terminal_and_pi):
         case(lambda size: Lease(size, retries, cadence))

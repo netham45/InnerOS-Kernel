@@ -129,6 +129,9 @@ static struct {
     unsigned nworkers;
     lkl_u32 active_workers;
     lkl_u32 up, stop, inflight;
+#ifdef LKL_HOST_TEST
+    lkl_u64 dead_seen;                           /* bit per worker: DEAD cleanup reached */
+#endif
     struct lkl_net_stats st;
     struct {                                     /* stall diagnostics, counters only (printed by lkl_net_dump on SNAPF_THREADS) */
         lkl_u64 irq_fn, irq_skip, trigger, trigger_err;
@@ -386,8 +389,9 @@ static lkl_u32
 net_sockbuf_mask(void *so, const struct net_sock *s, int snd)
 {
     char *sock = so;
-    /* The scan may disprove the shared receive/send low-watermark offset.
-     * Unknown layout requires the native poll; never dereference ABSENT. */
+    /* A boot-time sopoll displacement mismatch disables every exact upcall
+     * read.  Re-probe through the native socket operations; never dereference
+     * an absent field. */
     if (KB->sockbuf_sb_lowat == LKL_KABI_ABSENT)
         return LKL_HOST_SOCKET_READY_UNKNOWN;
     char *sb = sock + (snd ? KB->socket_so_snd : KB->socket_so_rcv);
@@ -2071,6 +2075,30 @@ void net_test_abandon(void);
 /* A test barrier between admission and queueing exercises teardown's race. */
 void (*net_test_admission_hook)(void);
 lkl_u32 net_test_inflight(void) { return __atomic_load_n(&N.inflight, __ATOMIC_ACQUIRE); }
+lkl_u32 net_test_queued_calls(void)
+{
+    lkl_u32 count = 0;
+    struct net_call *c;
+
+    lkl_host_hlock_lock(N.qlock);
+    for (c = N.qhead; c != NULL; c = c->next)
+        count++;
+    lkl_host_hlock_unlock(N.qlock);
+    return count;
+}
+int net_test_dead_all_workers_seen(void)
+{
+    unsigned n = N.nworkers;
+    lkl_u64 mask = n == 64 ? ~0ull : (1ull << n) - 1ull;
+
+    return n != 0 && (__atomic_load_n(&N.dead_seen, __ATOMIC_ACQUIRE) & mask) == mask;
+}
+/* Counts stopped-worker passes with a queue blocked by an in-flight strand. */
+static lkl_u32 net_test_stop_busy_loops;
+lkl_u32 net_test_stop_busy_count(void)
+{
+    return __atomic_load_n(&net_test_stop_busy_loops, __ATOMIC_RELAXED);
+}
 #endif
 
 /* The word moves before its wake; only the worker needed for an ordinary
@@ -2153,7 +2181,7 @@ net_main(void *unused)
     for (;;) {
         struct net_call *c;
         unsigned batch = 0;
-        lkl_u32 seen;
+        lkl_u32 seen = 0;
 
         while (!lkl_host_is_dead() && (c = pop_call(&seen)) != NULL) {
             lkl_mw_found(&mw, &N.kick);              /* a call found after a timed-out idle wait with the kick word unmoved: the caller's wake never came */
@@ -2185,8 +2213,20 @@ net_main(void *unused)
             if (worker == 0 && (++batch & 31u) == 0)
                 (void)timeout_pump(0);
         }
-        if (lkl_host_is_dead())
-            break;
+        if (lkl_host_is_dead()) {
+#ifdef LKL_HOST_TEST
+            __atomic_fetch_or(&N.dead_seen, 1ull << worker, __ATOMIC_RELEASE);
+#endif
+            /* DEAD callers may still be inside a direct native send.  The
+             * final worker must keep every socket and upcall alive until
+             * their admissions drain; queued callers unwind separately. */
+            if (!(__atomic_load_n(&net_call_admission, __ATOMIC_ACQUIRE) &
+                  0xfffffffeull))
+                break;
+            seen = __atomic_load_n(&N.kick, __ATOMIC_SEQ_CST);
+            (void)lkl_mw_wait_ms_teardown(&mw, &N.kick, seen, NET_IDLE_MS);
+            continue;
+        }
 #if LKL_TARGET_NET_ICMP
         if (worker == 0)
             icmp_pump();                             /* the ICMP proxy belongs to worker 0 */
@@ -2199,8 +2239,10 @@ net_main(void *unused)
                 !(__atomic_load_n(&net_call_admission, __ATOMIC_ACQUIRE) &
                   0xfffffffeull))
                 break;
+#ifdef LKL_HOST_TEST
             if (c != NULL)
-                continue;
+                __atomic_add_fetch(&net_test_stop_busy_loops, 1, __ATOMIC_RELAXED);
+#endif
         }
         (void)lkl_mw_wait_ms_teardown(&mw, &N.kick, seen,
                                      worker == 0 ? timeout_pump(NET_IDLE_MS) : NET_IDLE_MS);

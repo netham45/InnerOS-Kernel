@@ -414,7 +414,8 @@ host_hlocks_release_owned(void *td)
 
         if (l == NULL)
             continue;
-        w = *(volatile unsigned long *)(l + host_kabi->mtx_mtx_lock);
+        w = __atomic_load_n((unsigned long *)(l + host_kabi->mtx_mtx_lock),
+                            __ATOMIC_ACQUIRE);
         if ((w & ~7ul) == (unsigned long)td)                /* MTX_RECURSED|MTX_CONTESTED|MTX_DESTROYED are the low bits of the lock word */
             HK(mtx_unlock_flags_)(l + host_kabi->mtx_mtx_lock, 0, "lkl-hlock", 0);
     }

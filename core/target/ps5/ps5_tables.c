@@ -10,6 +10,7 @@
  *            stage 3 (BOOT) is refused while ps5_tables_refused() is not empty for the names BOOT needs.
  *   NULL     optional imports without a proven address (the core degrades, the plan keeps them NULL on the PS5).
  */
+#include <stddef.h>
 #include "lkl_host.h"
 #include "ps5_tables.h"
 #include "ps5_fw.h"
@@ -38,6 +39,141 @@ void ps5_sig_scratch_install(void);
 
 typedef ps5_u64 __attribute__((may_alias)) ps5_u64a;
 #define U64(p) (*(ps5_u64a *)&(p))
+/* The same sopoll instruction signatures used by the firmware discovery
+ * recipes (ps5/fw/recipes/layout_other.json).  A scanned table value is
+ * trusted by the upcall fast path only when its live instruction displacement
+ * still agrees at BIND.  Any mismatch disables the whole readiness layout. */
+#define SOPOLL_ERROR "66 41 83 7c 24 [u8:field] 00 74 03 41 89 c6"
+#define SOPOLL_RECEIVE "41 8b 8c 24 [u32:acc] 41 3b 8c 24 [u32:lowat] 73 11"
+#define SOPOLL_SEND "41 8b 8c 24 [u32:hiwat] 41 8b 94 24 [u32:mbmax] 41 2b 8c 24 [u32:ccc] 41 2b 94 24 [u32:mbcnt] 39 d1"
+#define SOPOLL_LOWAT "49 63 94 24 [u32:lowat] 48 39 d1 7d 16"
+#define SOPOLL_OOB "49 83 bc 24 [u32:field] 00 75 0b 41 f6 84 24 [u32:state] 40"
+
+struct ready_sig {
+    ps5_u8 bytes[64], exact[64];
+    unsigned at[8], width[8], length, fields;
+};
+
+static int ready_hex(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Only exact bytes and u8/u32 displacement captures are used by these
+ * five recipes.  This bounded parser follows fwscan's pattern syntax without
+ * bringing its heap-allocated JSON/discovery engine into the core blob. */
+static int ready_sig_compile(const char *text, struct ready_sig *sig)
+{
+    lkl_zero(sig, sizeof(*sig));
+    while (*text) {
+        unsigned width;
+        int hi, lo;
+
+        if (*text == ' ') { text++; continue; }
+        if (sig->length >= sizeof(sig->bytes))
+            return 0;
+        if (*text == '[') {
+            if (text[1] == 'u' && text[2] == '8' && text[3] == ':')
+                width = 1, text += 4;
+            else if (text[1] == 'u' && text[2] == '3' &&
+                     text[3] == '2' && text[4] == ':')
+                width = 4, text += 5;
+            else
+                return 0;
+            if (sig->fields == 8 || sig->length + width > sizeof(sig->bytes) ||
+                *text == ']')
+                return 0;
+            sig->at[sig->fields] = sig->length;
+            sig->width[sig->fields++] = width;
+            while (*text && *text != ']')
+                text++;
+            if (*text++ != ']')
+                return 0;
+            sig->length += width;
+        } else {
+            hi = ready_hex(text[0]);
+            if (hi < 0 || !text[1] || (lo = ready_hex(text[1])) < 0)
+                return 0;
+            sig->bytes[sig->length] = (ps5_u8)(hi * 16 + lo);
+            sig->exact[sig->length++] = 1;
+            text += 2;
+        }
+        if (*text && *text != ' ')
+            return 0;
+    }
+    return sig->length != 0;
+}
+
+static int ready_sig_matches(const ps5_u8 *code, ps5_u64 mapped_length,
+                             const char *pattern, const ps5_u32 *expected,
+                             unsigned nvalues)
+{
+    struct ready_sig sig;
+    unsigned matches = 0;
+
+    if (mapped_length < 512 || !ready_sig_compile(pattern, &sig) ||
+        sig.fields != nvalues || sig.length > 512)
+        return 0;
+    for (unsigned at = 0; at <= 512 - sig.length; at++) {
+        unsigned j;
+
+        for (j = 0; j < sig.length; j++)
+            if (sig.exact[j] && code[at + j] != sig.bytes[j])
+                break;
+        if (j != sig.length)
+            continue;
+        if (++matches > 1)
+            return 0;
+        for (j = 0; j < nvalues; j++) {
+            ps5_u32 value = 0;
+
+            for (unsigned byte = 0; byte < sig.width[j]; byte++)
+                value |= (ps5_u32)code[at + sig.at[j] + byte] << (byte * 8);
+            if (value != expected[j])
+                return 0;
+        }
+    }
+    return matches == 1;
+}
+
+int ps5_tables_verify_ready_layout(struct lkl_kabi *abi, const ps5_u8 *sopoll,
+                                    ps5_u64 mapped_length)
+{
+    ps5_u32 snd = abi->socket_so_snd, rcv = abi->socket_so_rcv;
+    int valid = abi->sockbuf_sb_lowat != LKL_KABI_ABSENT &&
+        snd < 0x1000 && rcv < 0x1000 &&
+        abi->sockbuf_sb_state < 0x1000 && abi->sockbuf_sb_acc < 0x1000 &&
+        abi->sockbuf_sb_lowat < 0x1000 && abi->sockbuf_sb_hiwat < 0x1000 &&
+        abi->sockbuf_sb_mbmax < 0x1000 && abi->sockbuf_sb_ccc < 0x1000 &&
+        abi->sockbuf_sb_mbcnt < 0x1000 && abi->socket_so_error < 0x100 &&
+        abi->socket_so_oobmark < 0x100 && sopoll != NULL && mapped_length >= 512;
+
+    if (valid) {
+        const ps5_u32 error[] = { abi->socket_so_error };
+        const ps5_u32 receive[] = { rcv + abi->sockbuf_sb_acc,
+                                     rcv + abi->sockbuf_sb_lowat };
+        const ps5_u32 send[] = { snd + abi->sockbuf_sb_hiwat,
+                                  snd + abi->sockbuf_sb_mbmax,
+                                  snd + abi->sockbuf_sb_ccc,
+                                  snd + abi->sockbuf_sb_mbcnt };
+        const ps5_u32 lowat[] = { snd + abi->sockbuf_sb_lowat };
+        const ps5_u32 oob[] = { abi->socket_so_oobmark,
+                                rcv + abi->sockbuf_sb_state };
+
+        valid = ready_sig_matches(sopoll, mapped_length, SOPOLL_ERROR, error, 1) &&
+                ready_sig_matches(sopoll, mapped_length, SOPOLL_RECEIVE, receive, 2) &&
+                ready_sig_matches(sopoll, mapped_length, SOPOLL_SEND, send, 4) &&
+                ready_sig_matches(sopoll, mapped_length, SOPOLL_LOWAT, lowat, 1) &&
+                ready_sig_matches(sopoll, mapped_length, SOPOLL_OOB, oob, 2);
+    }
+    if (!valid)
+        abi->sockbuf_sb_lowat = LKL_KABI_ABSENT;
+    return valid;
+}
+
 
 
 /* ---------------------------------------------------------------- adapters */
@@ -131,6 +267,7 @@ static int is_adapter(ps5_u64 v)
            v == (ps5_u64)ps5_ki_kern_accept ||
            v == (ps5_u64)ps5_ki_kern_sendit ||
            v == (ps5_u64)ps5_ki_kern_recvit ||
+           v == (ps5_u64)ps5_ki_sosend ||
            v == (ps5_u64)ps5_ki_kern_setsockopt ||
            v == (ps5_u64)ps5_ki_kern_getsockopt ||
            v == (ps5_u64)ps5_ki_kern_shutdown ||
@@ -326,8 +463,9 @@ void ps5_tables_build(const struct ps5_bases *b, struct lkl_kimports *imp, struc
 #define X(s, f, id) abi->s##_##f = ps5_fw(id);
     PS5_FW_KABI_OFFSET_FIELDS(X)
 #undef X
-    /* Source fields are independently witnessed in the scanned sopoll()
-     * implementation, except sb_acc and sb_state, already scanned for iface. */
+    /* Firmware-table fields are provisional until BIND cross-checks the
+     * live native sopoll displacements.  Any disagreement disables the
+     * readiness cache's direct native-field reads. */
     abi->socket_so_rcv = ps5_fw(PS5_FW_PS5_OFF_SB_RCV_OFF);
     abi->socket_so_snd = ps5_fw(PS5_FW_PS5_OFF_SB_SND_OFF);
     abi->socket_so_state = ps5_fw(PS5_FW_PS5_OFF_SOCKET_FLAGS10);

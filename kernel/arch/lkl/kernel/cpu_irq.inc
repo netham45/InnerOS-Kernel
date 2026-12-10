@@ -748,8 +748,14 @@ int lkl_cpu_try_run_irq(int irq)
 			__cpu_try_get_unlock(ret, 1);
 			if (ret == -2 || ret == -1)
 				return ret;
-			if (ret == -EAGAIN)
+			if (ret == -EAGAIN) {
+				/* We observed this eligible CPU idle before the
+				 * global lease-lock probe lost contention.  Queue
+				 * there, not on the busy preferred CPU. */
+				if (!pass)
+					queued = nr;
 				goto defer;
+			}
 		}
 	}
 defer:

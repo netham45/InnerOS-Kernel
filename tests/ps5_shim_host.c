@@ -27,6 +27,7 @@ int ps5_dispatch(const struct ps5_module_ctx *ctx, unsigned op, void *td, const 
 
 #include "lkl_keep.h"
 #include "lkl_host.h"
+#include "lkl_balloon.h"
 #include "ps5_tables.h"
 #include "ps5_fw_golden.h"
 
@@ -60,6 +61,18 @@ extern struct lkl_log_ring lkl_core_log;
 void *ps5_host_curthread;                      /* %gs:0 stand-in for ps5_adapt.c */
 extern int ps5_stub_called;                     /* tests/ps5_shim_stubs.c: bumped by every stub of BOOT/host/process code */
 #define stub_called ps5_stub_called
+/* Stage-1/2 link the real PS5 RAM and ctl code, but never start a guest or
+ * register a virtio balloon. Keep both references typed and detect any call. */
+struct lkl_host_operations lkl_core_host_ops = {
+    .mem_alloc = malloc,
+    .mem_free = free,
+};
+int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
+{
+    (void)td; (void)a;
+    stub_called++;
+    return LKL_ENOSYS;
+}
 void lkl_core_sync_dead(void) {}
 void lkl_core_ctl_mark(int on) { (void)on; }
 void lkl_core_counts(struct lkl_core_counts *c)         /* the real one sums the host layer's registrations; here the test sets them */
@@ -515,7 +528,7 @@ static void test_tables(void)
 #undef X
     printf("info: required=%u raw=%u adapted=%u refused=%u optional bound=%u null=%u\n", required, st.raw, st.adapted, st.refused, st.optional_bound, st.optional_null);
     CHECK_EQ(st.raw + st.adapted + st.refused, required);
-    CHECK_EQ(st.adapted, 36);       /* kmem_malloc, free_soname, page_block_alloc/free, pmap_qenter/qremove, pause_sbt, kern_wait6, vm_map_remove */
+    CHECK_EQ(st.adapted, 37);       /* includes the fd-free sosend wrapper */
     /* kabi: proven values, hand-decided values with their documented reasons, ABSENT where the survey says absent */
     CHECK_EQ(abi.thread_td_proc, 8);
     CHECK_EQ(abi.proc_p_sysent, 0xa00);
@@ -536,6 +549,8 @@ static void test_tables(void)
     CHECK_EQ(abi.target_flags, LKL_KABI_T_PS5);
     CHECK_EQ(abi.k_SYSENT_FLAGS_SIZE, 4);
     CHECK_EQ(ps5_tables_refusal_calls(), 0);
+    abi.sockbuf_sb_lowat = LKL_KABI_ABSENT;
+    CHECK_EQ(lkl_tables_validate(&imp, &abi), 0); /* native poll is the safe fallback */
 }
 
 static void test_bind_and_init(void)
@@ -1909,6 +1924,73 @@ static void test_ladder_stage(void)
 }
 #endif
 
+/* The stage scans a real mapped sopoll body, not the sparse fake text image.
+ * Model the five discovery instruction windows and then disprove one offset;
+ * an absent/mismatched layout must be rejected before any native field read. */
+static void fixture_u32(unsigned char *p, unsigned value)
+{
+    for (unsigned i = 0; i < 4; i++)
+        p[i] = (unsigned char)(value >> (i * 8));
+}
+
+static void test_sopoll_fixture(void)
+{
+    const struct ps5_bases b = { TEXT_BASE, TEXT_BASE };
+    struct lkl_kimports imp;
+    struct lkl_kabi abi;
+    struct ps5_table_stats stats;
+    ps5_u64 off = ps5_fw(PS5_FW_KIMPORTS_SOPOLL);
+    unsigned char *page = mmap((void *)(unsigned long)(TEXT_BASE + (off & ~0xfffull)),
+                               0x1000, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    unsigned char *body;
+    unsigned snd = (unsigned)ps5_fw(PS5_FW_PS5_OFF_SB_SND_OFF);
+    unsigned rcv = (unsigned)ps5_fw(PS5_FW_PS5_OFF_SB_RCV_OFF);
+    static const unsigned char er[] =
+        { 0x66, 0x41, 0x83, 0x7c, 0x24, 0, 0, 0x74, 0x03, 0x41, 0x89, 0xc6 };
+    static const unsigned char rec[] =
+        { 0x41, 0x8b, 0x8c, 0x24, 0, 0, 0, 0, 0x41, 0x3b, 0x8c, 0x24, 0, 0, 0, 0, 0x73, 0x11 };
+    static const unsigned char send[] =
+        { 0x41, 0x8b, 0x8c, 0x24, 0, 0, 0, 0, 0x41, 0x8b, 0x94, 0x24, 0, 0, 0, 0,
+          0x41, 0x2b, 0x8c, 0x24, 0, 0, 0, 0, 0x41, 0x2b, 0x94, 0x24, 0, 0, 0, 0, 0x39, 0xd1 };
+    static const unsigned char lowat[] =
+        { 0x49, 0x63, 0x94, 0x24, 0, 0, 0, 0, 0x48, 0x39, 0xd1, 0x7d, 0x16 };
+    static const unsigned char oob[] =
+        { 0x49, 0x83, 0xbc, 0x24, 0, 0, 0, 0, 0, 0x75, 0x0b, 0x41, 0xf6, 0x84, 0x24, 0, 0, 0, 0, 0x40 };
+
+    CHECK(page != MAP_FAILED);
+    if (page == MAP_FAILED)
+        return;
+    body = page + (off & 0xfff);
+    CHECK((off & 0xfff) + 512 <= 0x1000);
+    memcpy(body + 16, er, sizeof(er));
+    body[16 + 5] = (unsigned char)ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_ERROR);
+    memcpy(body + 80, rec, sizeof(rec));
+    fixture_u32(body + 80 + 4, (unsigned)ps5_fw(PS5_FW_HELPERS_SOCKET_SO_RCV_CC));
+    fixture_u32(body + 80 + 12, (unsigned)ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_RCV_LOWAT));
+    memcpy(body + 144, send, sizeof(send));
+    fixture_u32(body + 144 + 4, (unsigned)ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_SND_HIWAT));
+    fixture_u32(body + 144 + 12, (unsigned)ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_SND_MBMAX));
+    fixture_u32(body + 144 + 20, (unsigned)ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_SND_CCC));
+    fixture_u32(body + 144 + 28, (unsigned)ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_SND_MBCNT));
+    memcpy(body + 208, lowat, sizeof(lowat));
+    fixture_u32(body + 208 + 4, (unsigned)ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_SND_LOWAT));
+    memcpy(body + 272, oob, sizeof(oob));
+    fixture_u32(body + 272 + 4, (unsigned)ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_OOBMARK));
+    fixture_u32(body + 272 + 15,
+                rcv + (unsigned)ps5_fw(PS5_FW_HELPERS_SOCKET_SO_SND_STATE) - snd);
+    ps5_tables_build(&b, &imp, &abi, &stats);
+    CHECK_EQ(ps5_tables_verify_ready_layout(&abi, (const ps5_u8 *)1, 0), 0);
+    CHECK_EQ(abi.sockbuf_sb_lowat, LKL_KABI_ABSENT);
+    ps5_tables_build(&b, &imp, &abi, &stats);
+    CHECK_EQ(ps5_tables_verify_ready_layout(&abi, body, 512), 1);
+    body[144 + 20] ^= 1;
+    ps5_tables_build(&b, &imp, &abi, &stats);
+    CHECK_EQ(ps5_tables_verify_ready_layout(&abi, body, 512), 0);
+    CHECK_EQ(abi.sockbuf_sb_lowat, LKL_KABI_ABSENT);
+    body[144 + 20] ^= 1;
+}
+
 int main(void)
 {
     if (ps5_fw_bind_golden()) {
@@ -1925,6 +2007,7 @@ int main(void)
     test_ps5_init();
     test_args_stage();
     test_tables();
+    test_sopoll_fixture();
     test_bind_and_init();
     test_init_refusal();
     test_fini();

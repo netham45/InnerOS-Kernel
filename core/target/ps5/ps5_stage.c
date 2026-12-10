@@ -848,6 +848,16 @@ int ps5_stage_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, cons
     lkl_printf("ps5: stage %u/%u text=%llx base=%llx image=%llx state=%u\n", req, (unsigned)PS5_CORE_STAGE_MAX,
                bases.text, ctx->module_base, ctx->image_size, st.state);
     ps5_tables_build(&bases, &ps5_imports, &ps5_kabi, &ps5_stats);
+    {
+        ps5_u64 off = ps5_fw(PS5_FW_KIMPORTS_SOPOLL);
+        ps5_u64 text_bytes = ps5_fw(PS5_FW_PS5_CONST_KERNEL_TEXT_BYTES);
+        ps5_u64 available = off <= text_bytes ? text_bytes - off : 0;
+        const ps5_u8 *code = available >= 512 && bases.text <= ~(ps5_u64)0 - off ?
+            (const ps5_u8 *)(ps5_u64)(bases.text + off) : NULL;
+
+        if (!ps5_tables_verify_ready_layout(&ps5_kabi, code, code ? available : 0))
+            lkl_printf("ps5: sopoll readiness layout mismatch; using native poll\n");
+    }
     lkl_printf("ps5: tables raw=%u adapted=%u refused=%u optional=%u/%u\n", ps5_stats.raw, ps5_stats.adapted,
                ps5_stats.refused, ps5_stats.optional_bound, ps5_stats.optional_bound + ps5_stats.optional_null);
     e = lkl_tables_validate(&ps5_imports, &ps5_kabi);

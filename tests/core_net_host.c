@@ -35,6 +35,9 @@ extern int net_test_skip_close_all;
 extern void net_test_abandon(void);
 extern void (*net_test_admission_hook)(void);
 extern lkl_u32 net_test_inflight(void);
+extern lkl_u32 net_test_stop_busy_count(void);
+extern lkl_u32 net_test_queued_calls(void);
+extern int net_test_dead_all_workers_seen(void);
 
 static int g_checks, g_fail;
 #define CHECK(cond) do { g_checks++; if (!(cond)) { g_fail++; \
@@ -1712,7 +1715,7 @@ static void test_dead_queued_and_running(void)
 static void test_dead_direct_inflight(void)
 {
     pthread_t thread;
-    struct dead_call running = { .send = 1 };
+    struct dead_call running = { .send = 1, .pause_forget = 1 };
 
     CHECK(lkl_net_init(NULL) == 0);
     running.socket = mksock(LX_AF_INET, LX_SOCK_DGRAM);
@@ -1727,13 +1730,66 @@ static void test_dead_direct_inflight(void)
     CHECK(__atomic_load_n(&g_user_send_entered, __ATOMIC_ACQUIRE));
     CHECK(net_test_inflight() == 1);
     lkl_host_dead_nounwind(LKL_HOST_DEAD_HALT);
+    /* Every worker must have reached DEAD cleanup while the direct native
+     * call remains held; only then does retained fd/upcall state prove that
+     * even the last exiting worker could not close the socket too early. */
+    for (int i = 0; i < 3000 && !net_test_dead_all_workers_seen(); i++)
+        usleep(1000);
+    CHECK(net_test_dead_all_workers_seen());
+    CHECK(net_test_inflight() == 1);
+    CHECK(fds_live == 1 && fsocks_live == 1 && upcalls_set != 0);
+    CHECK(lkl_net_fini() == LKL_EBUSY);
     __atomic_store_n(&g_user_send_block, 0, __ATOMIC_RELEASE);
-    pthread_join(thread, NULL);
-    CHECK(running.entry_result == LKL_HOST_ENTRY_DEAD);
-    CHECK(net_test_inflight() == 0);
+    for (int i = 0; i < 3000 && !__atomic_load_n(&running.unwound, __ATOMIC_ACQUIRE); i++)
+        usleep(1000);
+    CHECK(__atomic_load_n(&running.unwound, __ATOMIC_ACQUIRE));
+    CHECK(running.entry_result == LKL_HOST_ENTRY_DEAD && net_test_inflight() == 0);
     CHECK(lkl_net_fini() == 0);
     CHECK(fds_live == 0 && fsocks_live == 0 && upcalls_set == 0);
+    __atomic_store_n(&running.release_forget, 1, __ATOMIC_RELEASE);
+    pthread_join(thread, NULL);
     lkl_host_dead_clear();
+}
+/* STOP must sleep when the only queued call belongs to an occupied strand;
+ * otherwise every idle worker spins until the direct caller returns. */
+static void test_stop_busy_strand(void)
+{
+    pthread_t first, second;
+    struct dead_call running = { .send = 1 }, queued = { .send = 1 };
+    lkl_u32 before;
+
+    CHECK(lkl_net_init(NULL) == 0);
+    running.socket = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+    queued.socket = running.socket;
+    CHECK(running.socket != 0);
+    gaddr4(dead_send_addr, 10003, 127, 0, 0, 1);
+    __atomic_store_n(&g_user_send_entered, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_user_send_block, 1, __ATOMIC_RELEASE);
+    CHECK(pthread_create(&first, NULL, dead_caller, &running) == 0);
+    for (int i = 0; i < 3000 &&
+         !__atomic_load_n(&g_user_send_entered, __ATOMIC_ACQUIRE); i++)
+        usleep(1000);
+    CHECK(__atomic_load_n(&g_user_send_entered, __ATOMIC_ACQUIRE));
+    CHECK(pthread_create(&second, NULL, dead_caller, &queued) == 0);
+    for (int i = 0; i < 3000 && net_test_inflight() < 2; i++)
+        usleep(1000);
+    CHECK(net_test_inflight() == 2);
+    for (int i = 0; i < 3000 && net_test_queued_calls() == 0; i++)
+        usleep(1000);
+    CHECK(net_test_queued_calls() != 0);
+    before = net_test_stop_busy_count();
+    CHECK(lkl_net_fini() == LKL_EBUSY);
+    for (int i = 0; i < 3000 && net_test_stop_busy_count() == before; i++)
+        usleep(1000);
+    CHECK(net_test_stop_busy_count() > before);
+    before = net_test_stop_busy_count();
+    usleep(50000);
+    CHECK(net_test_stop_busy_count() - before < 32);
+    __atomic_store_n(&g_user_send_block, 0, __ATOMIC_RELEASE);
+    pthread_join(first, NULL);
+    pthread_join(second, NULL);
+    CHECK(lkl_net_fini() == 0);
+    CHECK(fds_live == 0 && fsocks_live == 0 && upcalls_set == 0);
 }
 
 
@@ -2336,6 +2392,9 @@ static void test_socket_isolation(void)
           fast_send.result == 1 &&
           !__atomic_load_n(&slow_send.done, __ATOMIC_ACQUIRE) &&
           !__atomic_load_n(&later_send.done, __ATOMIC_ACQUIRE));
+    for (int i = 0; i < 3000 && net_test_queued_calls() == 0; i++)
+        usleep(1000);
+    CHECK(net_test_queued_calls() != 0);
     __atomic_store_n(&g_bulk_block, 0, __ATOMIC_RELEASE);
     pthread_join(fast_thread, NULL);
     pthread_join(slow_thread, NULL);
@@ -2957,6 +3016,7 @@ int main(void)
     test_admission_fini_race();
     test_dead_queued_and_running();
     test_dead_direct_inflight();
+    test_stop_busy_strand();
 
 
     /* HALT with live processes flags the core DEAD (lkl_host_dead_nounwind) BEFORE lkl_net_fini.  The idle lkl-net thread is asleep in a host wait that

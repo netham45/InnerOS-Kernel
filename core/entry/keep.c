@@ -70,8 +70,14 @@ int lkl_tables_validate(const struct lkl_kimports *imp, const struct lkl_kabi *k
         }
     }
 
-    /* Every non-optional offset and size must be present and sane. */
-#define X(s, f) if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }
+    /* sb_lowat occupies its original ABI slot, but exact readiness is
+     * optional: a failed PS5 sopoll scan must use native poll, not fail INIT.
+     * The offsetof comparison is constant-folded for every offset below. */
+#define X(s, f) if (kb->s##_##f >= KABI_STRUCT_LIMIT && \
+    (kb->s##_##f != LKL_KABI_ABSENT || \
+     __builtin_offsetof(struct lkl_kabi, s##_##f) != \
+     __builtin_offsetof(struct lkl_kabi, sockbuf_sb_lowat))) { \
+    lkl_keep.init_why_str = "kabi." #s "_" #f; return LKL_REJECT(1); }
     LKL_KABI_OFFSETS(X)
 #undef X
 #define X(s) if (kb->sizeof_##s == 0 || kb->sizeof_##s >= KABI_STRUCT_LIMIT) { lkl_keep.init_why_str = "kabi.sizeof_" #s; return LKL_REJECT(1); }

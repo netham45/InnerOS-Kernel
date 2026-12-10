@@ -112,6 +112,86 @@ static void raw_item(const char *group, const char *field, uint64_t n)
     snprintf(key, sizeof(key), "%s.%s", group, field);
     import_item(key, n);
 }
+#ifndef PS5_FW_BASELINE
+/* Build a live sopoll body from the same instruction-byte grammar as the
+ * discovery recipes.  Flip each captured displacement independently: any
+ * one disagreement must disable both upcall directions without touching a
+ * native socket at the wrong offset. */
+static void test_sopoll_layout(const struct lkl_kabi *abi)
+{
+    const struct {
+        const char *pattern;
+        ps5_u32 value[4];
+        unsigned n;
+    } cases[] = {
+        { SOPOLL_ERROR, { abi->socket_so_error }, 1 },
+        { SOPOLL_RECEIVE, { abi->socket_so_rcv + abi->sockbuf_sb_acc,
+                            abi->socket_so_rcv + abi->sockbuf_sb_lowat }, 2 },
+        { SOPOLL_SEND, { abi->socket_so_snd + abi->sockbuf_sb_hiwat,
+                         abi->socket_so_snd + abi->sockbuf_sb_mbmax,
+                         abi->socket_so_snd + abi->sockbuf_sb_ccc,
+                         abi->socket_so_snd + abi->sockbuf_sb_mbcnt }, 4 },
+        { SOPOLL_LOWAT, { abi->socket_so_snd + abi->sockbuf_sb_lowat }, 1 },
+        { SOPOLL_OOB, { abi->socket_so_oobmark,
+                        abi->socket_so_rcv + abi->sockbuf_sb_state }, 2 }
+    };
+    ps5_u8 code[512] = { 0 };
+    struct ready_sig sig[sizeof(cases) / sizeof(cases[0])];
+    struct lkl_kabi verify;
+
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        unsigned at = 16 + 64 * i;
+
+        if (!ready_sig_compile(cases[i].pattern, &sig[i]) ||
+            sig[i].fields != cases[i].n || sig[i].length > 64) {
+            fputs("sopoll fixture pattern invalid\n", stderr);
+            exit(1);
+        }
+        for (unsigned byte = 0; byte < sig[i].length; byte++)
+            code[at + byte] = sig[i].bytes[byte];
+        for (unsigned field = 0; field < cases[i].n; field++) {
+            unsigned cap = at + sig[i].at[field];
+            ps5_u32 value = cases[i].value[field];
+
+            for (unsigned byte = 0; byte < sig[i].width[field]; byte++)
+                code[cap + byte] = (ps5_u8)(value >> (byte * 8));
+        }
+    }
+    verify = *abi;
+    if (!ps5_tables_verify_ready_layout(&verify, code, sizeof(code)) ||
+        verify.sockbuf_sb_lowat != abi->sockbuf_sb_lowat) {
+        fputs("matching sopoll layout rejected\n", stderr);
+        exit(1);
+    }
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        for (unsigned field = 0; field < cases[i].n; field++) {
+            unsigned cap = 16 + 64 * i + sig[i].at[field];
+
+            code[cap] ^= 1;
+            verify = *abi;
+            if (ps5_tables_verify_ready_layout(&verify, code, sizeof(code)) ||
+                verify.sockbuf_sb_lowat != LKL_KABI_ABSENT) {
+                fprintf(stderr, "mismatched sopoll field %u/%u accepted\n", i, field);
+                exit(1);
+            }
+            code[cap] ^= 1;
+        }
+    verify = *abi;
+    code[16] ^= 1;  /* a missing signature must also disable fast readiness */
+    if (ps5_tables_verify_ready_layout(&verify, code, sizeof(code)) ||
+        verify.sockbuf_sb_lowat != LKL_KABI_ABSENT) {
+        fputs("missing sopoll signature accepted\n", stderr);
+        exit(1);
+    }
+    verify = *abi;
+    if (ps5_tables_verify_ready_layout(&verify, (const ps5_u8 *)1, 0) ||
+        verify.sockbuf_sb_lowat != LKL_KABI_ABSENT) {
+        fputs("unmapped sopoll body was read\n", stderr);
+        exit(1);
+    }
+}
+#endif
+
 int main(void)
 {
     const struct ps5_bases b = { HOST_TEXT_BASE, HOST_TEXT_BASE };
@@ -131,6 +211,9 @@ int main(void)
     *(int *)(page + (FW_STATHZ & 0xfff)) = 1000;
     *(int *)(ldt + 0x18) = 1024;
     ps5_tables_build(&b, &imp, &abi, &stats);
+#ifndef PS5_FW_BASELINE
+    test_sopoll_layout(&abi);
+#endif
     printf("{\"baseline_commit\":\"%s\",\"text_base\":\"0x%" PRIx64 "\",\"data_base\":\"0x%" PRIx64 "\",\"host_text_base\":\"0x%" PRIx64 "\",", BASELINE_COMMIT, TEXT_BASE, TEXT_BASE, HOST_TEXT_BASE);
     printf("\"kimports\":{");emitted=0;
     item("magic", imp.magic);item("version", imp.version);item("size", imp.size);

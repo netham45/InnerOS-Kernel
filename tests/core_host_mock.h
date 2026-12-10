@@ -88,14 +88,14 @@ static void mock_mtx_lock(void *m, int o, const char *f, int l)
 
     (void)o; (void)f; (void)l;
     pthread_mutex_lock(&w->mu);
-    w->owner = (unsigned long)&tls_td;
+    __atomic_store_n(&w->owner, (unsigned long)&tls_td, __ATOMIC_RELEASE);
 }
 static void mock_mtx_unlock(void *m, int o, const char *f, int l)
 {
     struct mock_lw *w = m;
 
     (void)o; (void)f; (void)l;
-    w->owner = 0;
+    __atomic_store_n(&w->owner, 0, __ATOMIC_RELEASE);
     if (slow_unlock_armed) {
         long d0 = __atomic_load_n(&mock_destroy_n, __ATOMIC_SEQ_CST);
 

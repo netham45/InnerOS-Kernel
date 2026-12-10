@@ -20,6 +20,13 @@ CC = os.environ.get('CORE_CC', 'gcc')
 GEN = ROOT / 'tools/ps5-fw-table-gen.py'
 REG = ROOT / 'ps5/fw/registry.json'
 REF = ROOT / 'ps5/fw/filled_state_1060.json'
+SOPOLL_RECIPES = {
+    'ERROR': 'ps5.off.socket.so_error',
+    'RECEIVE': 'ps5.off.socket.so_rcv_lowat',
+    'SEND': 'ps5.off.socket.so_snd_ccc',
+    'LOWAT': 'ps5.off.socket.so_snd_lowat',
+    'OOB': 'ps5.off.socket.so_oobmark',
+}
 
 
 
@@ -76,15 +83,29 @@ int lkl_printf(const char *s, ...) { (void)s; return 0; }
         baseline = run(exe, env=env)
         assert baseline == run(exe, env=env), 'archived baseline nondeterministic'
         assert json.loads(baseline)['baseline_commit'] == BASELINE_COMMIT
-        REF.write_text(baseline)
+        return baseline
+
+
+
+def check_sopoll_recipe_parity():
+    source = (ROOT/'core/target/ps5/ps5_tables.c').read_text()
+    patterns = dict(re.findall(r'^#define SOPOLL_(\w+) "([^"]+)"$', source, re.M))
+    recipes = json.loads((ROOT/'ps5/fw/recipes/layout_other.json').read_text())
+    by_id = {entry['id']: entry for entry in recipes['recipes']}
+    assert set(patterns) == set(SOPOLL_RECIPES)
+    for name, rid in SOPOLL_RECIPES.items():
+        assert patterns[name] == by_id[rid]['trunk'][1]['bytes'], rid
 
 
 
 def main():
+    check_sopoll_recipe_parity()
     with tempfile.TemporaryDirectory(prefix='ps5-fw-table-') as td:
         tmp = Path(td)
         if '--regen-baseline' in sys.argv:
-            regenerate_baseline(tmp)
+            regenerate_baseline(tmp)  # prove the archived source still emits the historical state
+            print('PASS: pinned pre-network baseline reproduced')
+            return
         hdr, golden, second = tmp / 'ids.h', tmp / 'golden.bin', tmp / 'ids2.h'
         snapshot = tmp / 'registry.json'
         snapshot.write_bytes(REG.read_bytes())
@@ -210,7 +231,11 @@ int main(int argc,char **argv) {
             'firmware': '0x10600006', 'soc_id': '0x00840f80',
             'build': '10.60', 'masked_text_sha256': 'a'*64,
             'recipes_sha256': 'b'*64, 'id_set_sha256': digest,
-            'kimports_version': 5, 'kabi_version': 11, 'table_schema': 1,
+            'kimports_version': int(re.search(r'#define LKL_KIMPORTS_VERSION\s+(\d+)u',
+                                               (ROOT/'core/include/lkl_kimports.h').read_text())[1]),
+            'kabi_version': int(re.search(r'#define LKL_KABI_VERSION\s+(\d+)u',
+                                          (ROOT/'core/include/lkl_kabi.h').read_text())[1]),
+            'table_schema': 1,
         }
         compact = lambda x: json.dumps(x, separators=(',', ':'))
         entry = {'schema': 1,
