@@ -18,6 +18,10 @@
 #include "lkl_keep.h"
 #include "lkl_host.h"
 #include "lkl_dev.h"
+#if LKL_TARGET_RAM_DONATION
+#include "lkl_balloon.h"
+#include "ps5_ram.h"
+#endif
 #include "lkl_fault.h"
 #include "lkl_mm.h"
 #include "lkl_net.h"
@@ -49,6 +53,39 @@ extern long lkl_test_k1_shutdown_mounts(void);
 #endif
 extern int lkl_set_initrd(const void *data, unsigned long size);
 extern int lkl_module_meta_install(void *unused);
+#if LKL_TARGET_RAM_DONATION
+static int balloon_owner_check(void *ctx, lkl_u64 frame, int inflate)
+{
+    (void)ctx;
+    return ps5_ram_balloon_check(frame, inflate);
+}
+static int balloon_owner_page(void *ctx, lkl_u64 frame, int inflate)
+{
+    (void)ctx;
+    return ps5_ram_balloon_page(frame, inflate);
+}
+static int balloon_owner_get(void *ctx, lkl_u64 requested, lkl_u64 *off,
+                             lkl_u64 *epoch, lkl_u64 *sdk, lkl_u64 *pa)
+{
+    (void)ctx;
+    return ps5_ram_balloon_get(requested, off, epoch, sdk, pa);
+}
+static int balloon_owner_put(void *ctx, lkl_u64 off, lkl_u64 epoch)
+{
+    (void)ctx;
+    return ps5_ram_balloon_put(off, epoch);
+}
+static int balloon_owner_bound(void *ctx, void *td)
+{
+    (void)ctx;
+    return ps5_ram_balloon_bound(td);
+}
+static const struct lkl_balloon_owner ps5_balloon_owner = {
+    .check = balloon_owner_check, .page = balloon_owner_page,
+    .get = balloon_owner_get, .put = balloon_owner_put,
+    .bound = balloon_owner_bound,
+};
+#endif
 
 #define INIT_MAX_ARGS   32
 #define INIT_ARG_BYTES  4096
@@ -505,6 +542,15 @@ int lkl_core_teardown(lkl_u32 timeout_ms)
         }
         lki->pause_sbt("lklbridge", SBT_10MS, 0, 0);
     }
+#if LKL_TARGET_RAM_DONATION
+    if (lkl_ld32(&lkl_keep.host_up)) {
+        ps5_ram_balloon_quiesce_begin();
+        if (ps5_ram_balloon_lent_count() != 0) {
+            TEARDOWN_BUSY("gpu-balloon", ps5_ram_balloon_lent_count(), 0);
+            return LKL_EBUSY; /* gpud retires/unmaps and PUTs before device shutdown */
+        }
+    }
+#endif
     /* A device finalizer can join a worker stuck in a native/Sony wait.
      * Leave both its thread and backing objects intact across a timeout. */
     if (lkl_ld32(&lkl_keep.dev_up)) {
@@ -598,7 +644,11 @@ int lkl_core_teardown(lkl_u32 timeout_ms)
             TEARDOWN_BUSY("host-anchor", 0, 0);
             return LKL_EBUSY;
         }
-        lkl_host_mem_release();
+        e = lkl_host_mem_release();
+        if (e) {
+            TEARDOWN_BUSY("ram-release", (lkl_u32)e, 0);
+            return e;
+        }
         e = lkl_host_fini();
         if (e) {
             TEARDOWN_BUSY("host_fini", (lkl_u32)e, 0);
@@ -1325,6 +1375,21 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     e = lkl_dev_init(lki, kab, &lkl_core_host_ops);
     if (e)
         goto early_teardown;
+#if LKL_TARGET_RAM_DONATION
+    /* Only retained donated RAM has authenticated SDK allocation offsets.
+     * The device binds stock Linux; GPU GET remains capability-gated until
+     * the native GPU map/revoke proof succeeds. */
+    {
+        struct ps5_ram_stats ram_stats;
+        ps5_ram_stats_get(&ram_stats);
+        if (ram_stats.taken == (lkl_u64)lkl_ram_nframes * 4096u &&
+            ps5_ram_balloon_available()) {
+            e = lkl_dev_balloon_add(&ps5_balloon_owner, lkl_ram_nframes, (int *)0);
+            if (e)
+                goto early_teardown;
+        }
+    }
+#endif
     *step = 5;                          /* disks */
     for (i = 0; i < bargs.ndisks; i++) {
         lkl_u32 nqueues = 1;

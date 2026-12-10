@@ -174,10 +174,14 @@ static unsigned donor_extents(struct ps5_ram_extent *x)
 
     x[n].va = DONOR_VA;
     x[n].len = (ps5_u64)D.nchunks * CHUNK_BYTES;
+    x[n].sdk_offset = 0;
+    x[n].sdk_valid = 0; /* kernel-allocator test frames have no SDK direct-memory offset */
     n++;
     if (D.big != 0) {
         x[n].va = DONOR_VA2;
         x[n].len = 2ull << 20;
+        x[n].sdk_offset = 0;
+        x[n].sdk_valid = 0;
         n++;
     }
     return n;
@@ -283,7 +287,10 @@ ps5_u32 ps5_ram_selftest(void *td, ps5_u32 p_vmspace, ps5_u32 vm_pmap)
         }
         lkl_core_imports.kva_free(kraw, expect + (2ull << 20));
     }
-    lkl_target_ram_give_back();
+    e = lkl_target_ram_give_back();
+    CHECK(e == 0, "give_back requires no GPU loans");
+    if (e != 0)
+        return PS5_MEMSELF_CHECK | (failed_first << 8) | (checks << 16);
     CHECK(ps5_ram_return() == 0, "return after give_back");
     ps5_ram_stats_get(&st);
     CHECK(st.nruns == 0 && st.total == 0 && st.taken == 0, "table empty");

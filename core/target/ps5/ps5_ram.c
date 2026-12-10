@@ -55,6 +55,7 @@ static ps5_u32 domain_count, domain_recs, resident_count_per_large_page;
 
 static struct {
     struct ps5_ram_run runs[PS5_RAM_MAX_RUNS];
+    struct { ps5_u64 sdk_offset; ps5_u32 valid; } sdk[PS5_RAM_MAX_RUNS];
     unsigned n;
     ps5_u64 total, taken;
     ps5_u64 text;
@@ -70,6 +71,20 @@ static struct {
     void (*donor_free)(void);
     void *dproc;                             /* the process whose DMAP-mode donation this is: its process_exit handler must be bound (see donor_bound) */
 } S;
+struct balloon_group {
+    ps5_u32 epoch;
+    ps5_u8 inflated;             /* one bit for each 4 KiB guest frame */
+    ps5_u8 lent;                 /* GPU has an exclusive, epoch-bound pin */
+    ps5_u32 next, prev;         /* intrusive list of GPU loans, indices + 1 */
+};
+static struct balloon_group *balloon;
+static struct lkl_ram_frame *balloon_frames; /* exact frame table populated by the successful RAM claim */
+static ps5_u64 balloon_groups;
+static ps5_u32 balloon_epoch;
+static unsigned balloon_lent;
+static ps5_u64 balloon_cursor;
+static ps5_u32 balloon_loan_head;
+static unsigned balloon_draining;
 ps5_u32 ps5_ram_desc_bytes(void) { return desc_bytes; }
 
 #define XHASH 16384u                                 /* buckets of the (pmap, va) -> slot index (a power of two) */
@@ -156,6 +171,16 @@ static int donor_bound(void *proc)
 {
     return proc != 0 && bound_check != 0 && bound_check(proc) != 0;
 }
+int ps5_ram_balloon_bound(void *td)
+{
+    void *proc;
+
+    if (td == 0)
+        return 0;
+    proc = *(void *const *)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC));
+    return donor_bound(proc);
+}
+
 
 static void lock(void)
 {
@@ -382,11 +407,13 @@ struct collect {
     struct ps5_ram_run run[PS5_RAM_MAX_RUNS];
     unsigned n;
     ps5_u64 bytes;
+    struct { ps5_u64 sdk_offset; ps5_u32 valid; } sdk[PS5_RAM_MAX_RUNS];
+    unsigned boundary;
 };
 
 static int collect_add(struct collect *c, ps5_u64 pa, ps5_u64 bytes)
 {
-    if (c->n != 0 && c->run[c->n - 1].pa + c->run[c->n - 1].bytes == pa) {
+    if (c->n != 0 && c->n != c->boundary && c->run[c->n - 1].pa + c->run[c->n - 1].bytes == pa) {
         c->run[c->n - 1].bytes += bytes;
     } else {
         if (c->n == PS5_RAM_MAX_RUNS)
@@ -446,7 +473,9 @@ int ps5_ram_donate(void *pmap, const struct ps5_ram_extent *ext, unsigned count,
     }
     for (i = 0; i < count; i++)
         if ((ext[i].va & (PS5_GROUP_BYTES - 1)) != 0 || (ext[i].len & (PS5_GROUP_BYTES - 1)) != 0 || ext[i].len == 0 || ext[i].va + ext[i].len < ext[i].va ||
-            ext[i].va + ext[i].len > USER_END) {
+            ext[i].va + ext[i].len > USER_END || ext[i].sdk_valid > 1 ||
+            (ext[i].sdk_valid && ((ext[i].sdk_offset & (PS5_GROUP_BYTES - 1)) != 0 ||
+             ext[i].sdk_offset + ext[i].len < ext[i].sdk_offset || ext[i].sdk_offset + ext[i].len > (1ull << 63)))) {
             PS5_STAT_INC(S.st.refused);
             why_set(ext[i].va, PS5_RAM_WHY_ARGS);
             return E_INVAL;
@@ -471,8 +500,19 @@ int ps5_ram_donate(void *pmap, const struct ps5_ram_extent *ext, unsigned count,
     }
     c.n = 0;
     c.bytes = 0;
-    for (i = 0; i < count && why == 0; i++)
+    c.boundary = 0;
+    for (i = 0; i < count && why == 0; i++) {
+        unsigned start = c.n, k;
+        ps5_u64 offset = ext[i].sdk_offset;
+
+        c.boundary = start; /* never merge separate SDK allocations */
         why = collect_extent(pmap, &ext[i], &c);
+        for (k = start; k < c.n; k++) {
+            c.sdk[k].sdk_offset = offset;
+            c.sdk[k].valid = (ps5_u32)ext[i].sdk_valid;
+            offset += c.run[k].bytes;
+        }
+    }
     lock();                                  /* the table commit (short, no sleeping call inside) */
     if (why == 0 && S.taken != 0)
         why = why_set(0, PS5_RAM_WHY_BUSY);
@@ -489,6 +529,16 @@ int ps5_ram_donate(void *pmap, const struct ps5_ram_extent *ext, unsigned count,
         for (j = 0; why == 0 && j < i; j++)
             if (c.run[i].pa < c.run[j].pa + c.run[j].bytes && c.run[i].pa + c.run[i].bytes > c.run[j].pa)
                 why = why_set(c.run[i].pa, PS5_RAM_WHY_OVERLAP);
+        if (c.sdk[i].valid) {
+            for (j = 0; why == 0 && j < S.n; j++)
+                if (S.sdk[j].valid && c.sdk[i].sdk_offset < S.sdk[j].sdk_offset + S.runs[j].bytes &&
+                    c.sdk[i].sdk_offset + c.run[i].bytes > S.sdk[j].sdk_offset)
+                    why = why_set(c.run[i].pa, PS5_RAM_WHY_OVERLAP);
+            for (j = 0; why == 0 && j < i; j++)
+                if (c.sdk[j].valid && c.sdk[i].sdk_offset < c.sdk[j].sdk_offset + c.run[j].bytes &&
+                    c.sdk[i].sdk_offset + c.run[i].bytes > c.sdk[j].sdk_offset)
+                    why = why_set(c.run[i].pa, PS5_RAM_WHY_OVERLAP);
+        }
     }
     if (why != 0) {
         PS5_STAT_INC(S.st.refused);
@@ -500,10 +550,13 @@ int ps5_ram_donate(void *pmap, const struct ps5_ram_extent *ext, unsigned count,
             S.nhist = 0;
             S.hist_lost = 0;
         }
-        for (i = 0; i < c.n; i++)
+        for (i = 0; i < c.n; i++) {
             S.runs[S.n + i] = c.run[i];
+            S.sdk[S.n + i].sdk_offset = c.sdk[i].sdk_offset;
+            S.sdk[S.n + i].valid = c.sdk[i].valid;
+            S.total += c.run[i].bytes;
+        }
         S.n += c.n;
-        S.total += c.bytes;
         S.mode = (flags_in & PS5_RAM_F_DMAP) ? 2u : (flags_in & PS5_RAM_F_KLEAVES) ? 1u : 0u;
         PS5_STAT_INC(S.st.donations);
         lkl_printf("ps5: ram donated %llx bytes in %u runs (table: %u runs, %llx bytes)\n", c.bytes, c.n, S.n, S.total);
@@ -534,7 +587,7 @@ int ps5_ram_return(void)
     xlock();                            /* exclude a donated RAMMAP checking the donation */
 #endif
     lock();
-    if (S.taken != 0 || dmap_wb_switched() != 0 || ps5_ptres_active() || ps5_ram_exports_live() != 0) {          /* the guest still holds the RAM, its DMAP entries are still switched to write-back, or Sony's pool still lists our page-table pages: the run must not go back to the system like that */
+    if (S.taken != 0 || balloon_lent != 0 || dmap_wb_switched() != 0 || ps5_ptres_active() || ps5_ram_exports_live() != 0) {
         e = E_BUSY;
     } else {
         S.n = 0;
@@ -547,6 +600,205 @@ int ps5_ram_return(void)
     xunlock();
 #endif
     return e;
+}
+
+static int sdk_lookup_locked(ps5_u64 guest_off, ps5_u64 *sdk_offset, ps5_u64 *pa)
+{
+    ps5_u64 frame, physical;
+    unsigned i, k;
+
+    if (balloon_frames == 0 || guest_off >= S.taken ||
+        S.taken - guest_off < PS5_GROUP_BYTES)
+        return E_INVAL;
+    frame = guest_off / PS5_SLOT_BYTES;
+    physical = balloon_frames[frame].pa;
+    if ((physical & (PS5_GROUP_BYTES - 1)) != 0)
+        return E_INVAL;
+    for (k = 0; k < 4; k++)
+        if (balloon_frames[frame + k].page != 0 ||
+            balloon_frames[frame + k].pa != physical + k * PS5_SLOT_BYTES)
+            return E_INVAL;
+    for (i = 0; i < S.n; i++)
+        if (S.sdk[i].valid && physical >= S.runs[i].pa &&
+            physical - S.runs[i].pa <= S.runs[i].bytes - PS5_GROUP_BYTES) {
+            *sdk_offset = S.sdk[i].sdk_offset + physical - S.runs[i].pa;
+            *pa = physical;
+            return 0;
+        }
+    return E_INVAL;
+}
+
+int ps5_ram_sdk_lookup(ps5_u64 guest_off, ps5_u64 *sdk_offset, ps5_u64 *pa)
+{
+    int result;
+
+    if ((guest_off & (PS5_GROUP_BYTES - 1)) != 0 || sdk_offset == 0 || pa == 0)
+        return E_INVAL;
+    lock();
+    result = sdk_lookup_locked(guest_off, sdk_offset, pa);
+    unlock();
+    return result;
+}
+
+
+int ps5_ram_balloon_available(void)
+{
+    int available;
+
+    lock();
+    available = S.taken != 0 && balloon != 0 && balloon_frames != 0;
+    unlock();
+    return available;
+}
+
+static int balloon_page_check_locked(ps5_u64 frame_index, int inflate)
+{
+    struct balloon_group *g;
+    ps5_u8 mask;
+
+    if (inflate != 0 && inflate != 1)
+        return E_INVAL;
+    if (S.taken == 0 || frame_index >= S.taken / PS5_SLOT_BYTES)
+        return E_INVAL;
+    if (balloon == 0)
+        return E_NOTSUP; /* no authenticated SDK allocation backs this guest */
+    g = &balloon[frame_index / 4];
+    mask = (ps5_u8)(1u << (frame_index & 3));
+    if (inflate)
+        return (g->inflated & mask) ? E_EXIST : 0;
+    if (!(g->inflated & mask))
+        return E_INVAL;
+    return g->lent ? E_BUSY : 0;
+}
+
+int ps5_ram_balloon_check(ps5_u64 frame_index, int inflate)
+{
+    int result;
+
+    lock();
+    result = balloon_page_check_locked(frame_index, inflate);
+    unlock();
+    return result;
+}
+
+int ps5_ram_balloon_page(ps5_u64 frame_index, int inflate)
+{
+    int result;
+
+    lock();
+    result = balloon_page_check_locked(frame_index, inflate);
+    if (result == 0) {
+        struct balloon_group *g = &balloon[frame_index / 4];
+        ps5_u8 bit = (ps5_u8)(1u << (frame_index & 3));
+
+        if (inflate)
+            g->inflated |= bit;
+        else
+            g->inflated &= (ps5_u8)~bit;
+    }
+    unlock();
+    return result;
+}
+
+void ps5_ram_balloon_quiesce_begin(void)
+{
+    lock();
+    balloon_draining = 1;
+    unlock();
+}
+void lkl_target_ram_quiesce_begin(void)
+{
+    ps5_ram_balloon_quiesce_begin();
+}
+
+
+int ps5_ram_balloon_get(ps5_u64 requested_off, ps5_u64 *guest_off, ps5_u64 *epoch,
+                        ps5_u64 *sdk_offset, ps5_u64 *pa)
+{
+    ps5_u64 i, start, count, chosen = ~(ps5_u64)0;
+    int result = E_BUSY;
+
+    if (guest_off == 0 || epoch == 0 || sdk_offset == 0 || pa == 0 ||
+        (requested_off != ~(ps5_u64)0 && (requested_off & (PS5_GROUP_BYTES - 1)) != 0))
+        return E_INVAL;
+    lock();
+    count = balloon_groups;
+    start = requested_off == ~(ps5_u64)0 ? balloon_cursor : requested_off / PS5_GROUP_BYTES;
+    if (!balloon_draining && balloon != 0 && count != 0 && start < count) {
+        ps5_u64 tries = requested_off == ~(ps5_u64)0 ? count : 1;
+        for (i = 0; i < tries; i++) {
+            ps5_u64 at = (start + i) % count;
+            if (balloon[at].inflated == 15 && !balloon[at].lent &&
+                sdk_lookup_locked(at * PS5_GROUP_BYTES, sdk_offset, pa) == 0) {
+                chosen = at;
+                break;
+            }
+        }
+    }
+    if (chosen != ~(ps5_u64)0 && balloon_epoch != 0xffffffffu) {
+        struct balloon_group *g = &balloon[chosen];
+        g->lent = 1;
+        g->epoch = ++balloon_epoch; /* never recycle an epoch within this core */
+        g->next = balloon_loan_head;
+        g->prev = 0;
+        if (balloon_loan_head != 0)
+            balloon[balloon_loan_head - 1].prev = (ps5_u32)chosen + 1;
+        balloon_loan_head = (ps5_u32)chosen + 1;
+        balloon_lent++;
+        balloon_cursor = chosen + 1 == count ? 0 : chosen + 1;
+        *guest_off = chosen * PS5_GROUP_BYTES;
+        *epoch = g->epoch;
+        result = 0;
+    }
+    unlock();
+    return result;
+}
+
+int ps5_ram_balloon_put(ps5_u64 guest_off, ps5_u64 epoch)
+{
+    int result = E_INVAL;
+
+    if ((guest_off & (PS5_GROUP_BYTES - 1)) != 0 || epoch == 0 || epoch > 0xffffffffu)
+        return E_INVAL;
+    lock();
+    if (balloon != 0 && guest_off / PS5_GROUP_BYTES < balloon_groups) {
+        struct balloon_group *g = &balloon[guest_off / PS5_GROUP_BYTES];
+        if (g->lent && g->epoch == epoch) {
+            if (g->prev != 0)
+                balloon[g->prev - 1].next = g->next;
+            else
+                balloon_loan_head = g->next;
+            if (g->next != 0)
+                balloon[g->next - 1].prev = g->prev;
+            g->next = g->prev = 0;
+            g->lent = 0;
+            balloon_lent--;
+            result = 0;
+        }
+    }
+    unlock();
+    return result;
+}
+
+ps5_u64 ps5_ram_balloon_reclaim_off(void)
+{
+    ps5_u64 off;
+
+    lock();
+    off = balloon_loan_head == 0 ? ~(ps5_u64)0 :
+          ((ps5_u64)balloon_loan_head - 1) * PS5_GROUP_BYTES;
+    unlock();
+    return off;
+}
+
+unsigned ps5_ram_balloon_lent_count(void)
+{
+    unsigned count;
+
+    lock();
+    count = balloon_lent;
+    unlock();
+    return count;
 }
 
 const struct ps5_ram_run *ps5_ram_runs(unsigned *n)
@@ -591,23 +843,53 @@ int lkl_target_ram_have(unsigned long bytes)
 int lkl_target_ram_take(unsigned long bytes, struct lkl_ram_frame *f, unsigned long nframes)
 {
     ps5_u64 want = ((ps5_u64)bytes + PS5_GROUP_BYTES - 1) & ~(PS5_GROUP_BYTES - 1), left, i;
+    const ps5_u64 groups = want / PS5_GROUP_BYTES;
+    struct balloon_group *fresh = 0;
+    int sdk_needed;
     unsigned r;
 
+    if (groups == 0 || groups > 0xffffffffu)
+        return -1;
+    lock();
+    for (r = 0; r < S.n && !S.sdk[r].valid; r++)
+        ;
+    sdk_needed = r != S.n;
+    unlock();
+    if (sdk_needed) {
+        fresh = lkl_core_host_ops.mem_alloc(groups * sizeof(*fresh));
+        if (fresh == 0)
+            return -1;
+        for (i = 0; i < groups; i++) {
+            fresh[i].epoch = 0;
+            fresh[i].inflated = fresh[i].lent = 0;
+            fresh[i].next = fresh[i].prev = 0;
+        }
+    }
 #ifdef LKL_SMP
     xlock();
-    if (xcount != 0) {                  /* no donated mapping may persist into BOOT */
+    if (xcount != 0) {
         xunlock();
+        if (fresh != 0)
+            lkl_core_host_ops.mem_free(fresh);
         return -1;
     }
 #endif
     lock();
-    if (S.taken != 0 || want > S.total || (ps5_u64)nframes * PS5_SLOT_BYTES != want || f == 0) {
+    for (r = 0; r < S.n && !S.sdk[r].valid; r++)
+        ;
+    if (S.taken != 0 || balloon != 0 || (r != S.n) != sdk_needed ||
+        want > S.total || (ps5_u64)nframes * PS5_SLOT_BYTES != want || f == 0) {
         unlock();
 #ifdef LKL_SMP
         xunlock();
 #endif
+        if (fresh != 0)
+            lkl_core_host_ops.mem_free(fresh);
         return -1;
     }
+    balloon = fresh;
+    balloon_groups = fresh != 0 ? groups : 0;
+    balloon_draining = 0;
 #ifdef LKL_SMP
     /* Publishing taken freezes the run table until BOOT gives it back.
      * Filling millions of frames does not need the spin or export lock. */
@@ -626,10 +908,14 @@ int lkl_target_ram_take(unsigned long bytes, struct lkl_ram_frame *f, unsigned l
         }
         left -= take;
     }
+#ifdef LKL_SMP
+    lock();
+#endif
+    balloon_frames = fresh != 0 ? f : 0; /* exact frame table; only SDK-backed donations may lend */
 #ifndef LKL_SMP
     S.taken = want;
-    unlock();
 #endif
+    unlock();
     return 0;
 }
 
@@ -1073,13 +1359,29 @@ int lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva)
     return 0;
 }
 
-void lkl_target_ram_give_back(void)
+int lkl_target_ram_give_back(void)
 {
+    struct balloon_group *old;
+
     lock();
+    if (balloon_lent != 0) {
+        unlock();
+        return E_BUSY;
+    }
     S.taken = 0;
+    old = balloon;
+    balloon = 0;
+    balloon_frames = 0;
+    balloon_groups = 0;
+    balloon_cursor = 0;
+    balloon_loan_head = 0;
+    balloon_draining = 1;
     unlock();
+    if (old != 0)
+        lkl_core_host_ops.mem_free(old);
     kleaf_forget();
     ps5_ptpool_sample("ram given back");
+    return 0;
 }
 
 /* ---- the scratch descriptor ------------------------------------------------------------------------------------------------------------------- */
@@ -1209,8 +1511,10 @@ static int ram_arena_step(unsigned step)
             lkl_target_ram_unmap(AR.base, want);
             lkl_core_imports.kva_free(AR.raw, want + (2ull << 20));
             AR.raw = 0;
-            lkl_target_ram_give_back();
-            AR.claimed = 0;
+            if (lkl_target_ram_give_back() == 0)
+                AR.claimed = 0;
+            else
+                e = E_BUSY;
         } else {
             AR.mapped = 1;
         }
@@ -1252,13 +1556,17 @@ static int ram_arena_step(unsigned step)
     case LKL_RAM_ARENA_UNMAP:
         if (!AR.mapped)
             return E_INVAL;
+        if (balloon_lent != 0)
+            return E_BUSY;
         lkl_target_ram_unmap(AR.base, AR.bytes);
         lkl_core_imports.kva_free(AR.raw, AR.bytes + (2ull << 20));
         AR.mapped = 0;
         AR.raw = 0;
-        if (AR.claimed)
-            lkl_target_ram_give_back();
-        AR.claimed = 0;
+        if (AR.claimed) {
+            e = lkl_target_ram_give_back();
+            if (e == 0)
+                AR.claimed = 0;
+        }
         break;
     default:
         return E_INVAL;
@@ -1294,8 +1602,17 @@ int lkl_target_ram_ctl(void *td, struct lkl_ctl_ram_args *a)
         for (i = 0; i < a->count; i++) {
             ext[i].va = a->ext[i].va;
             ext[i].len = a->ext[i].len;
+            ext[i].sdk_offset = a->ext[i].sdk_offset;
+            ext[i].sdk_valid = a->ext[i].sdk_valid;
         }
         proc = *(void *const *)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC));
+        for (i = 0; i < a->count; i++)
+            if (ext[i].sdk_valid && !donor_bound(proc)) {
+                e = E_ACCES;
+                break;
+            }
+        if (e != 0)
+            break;
         if ((a->flags & LKL_RAM_F_DMAP) != 0 && !donor_bound(proc)) {
             lkl_printf("ps5: ram donate: DMAP mode refused: the donor is not BOUND (attach with FLAG_BIND: its process_exit handler restores the DMAP before the kernel frees the donated memory)\n");
             e = E_ACCES;
@@ -1765,6 +2082,8 @@ void ps5_ram_quiesce_reset(void)
 int lkl_target_ram_quiesce(void)
 {
     unsigned n;
+    if (ps5_ram_balloon_lent_count() != 0)
+        return LKL_EBUSY; /* neither HALT nor donor return can outrun a GPU mapping */
 
 #ifdef LKL_SMP
     unsigned state, report = 0;

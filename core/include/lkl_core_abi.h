@@ -22,7 +22,7 @@ typedef signed long long   lkl_s64;
 _Static_assert(sizeof(void *) == 8, "LKL core ABI is LP64 only");
 _Static_assert(sizeof(lkl_u64) == 8 && sizeof(lkl_u32) == 4, "type widths");
 
-#define LKL_CORE_ABI_VERSION   1u
+#define LKL_CORE_ABI_VERSION   2u
 
 /* "LKLCORE\0" / "LKLINIT\0" as little-endian u64 */
 #define LKL_BLOB_MAGIC         0x0045524F434C4B4CULL
@@ -174,7 +174,8 @@ enum lkl_ctl_op {
     LKL_CTL_RAM        = 17,    /* struct lkl_ctl_ram_args: donate / return / query guest RAM that comes from physical memory the caller (the foreground app) owns (LKL_TARGET_RAM_DONATION targets; ENOSYS elsewhere) */
     LKL_CTL_RAMMAP     = 18,    /* struct lkl_ctl_rammap_args: map guest RAM frames into the CALLER's own address space (zero-copy export to the foreground app); LKL_TARGET_RAM_DONATION targets, ENOSYS elsewhere */
     LKL_CTL_DMEMPOOL   = 19,    /* struct lkl_ctl_dmempool_args: export a range of the CALLER's direct memory as a physical-run POOL the guest's host-visible blobs may be backed by (LKL_TARGET_DMEM_POOL targets, ENOSYS elsewhere) */
-    LKL_CTL_OP_MAX     = 20,
+    LKL_CTL_BALLOON   = 20,    /* struct lkl_ctl_balloon_args: bound donor's GPU loan protocol */
+    LKL_CTL_OP_MAX     = 21,
     /* 0x1000.. reserved for test-only ops; present only when the blob has
      * LKL_BLOB_F_CORE_TEST (built with LKL_CORE_TEST=1, default 0). */
     LKL_CTL_TEST_BASE  = 0x1000
@@ -264,7 +265,8 @@ struct lkl_ctl_prepare_args {
 
 /* --- RAM (LKL_CTL_RAM) -----------------------------------------------
  * DONATE: the caller's own virtual extents (16 KiB aligned, lengths multiples of 16 KiB, at most LKL_RAM_MAX_EXTENTS) hold direct memory the caller allocated and mapped; the core
- *         accepts them all or none (errno), records the physical runs and takes the guest's RAM from them at BOOT.  Only before BOOT.  flags must be 0.
+ *         accepts them all or none (errno), records the physical runs and takes the guest's RAM from them at BOOT.  Only before BOOT. The bound donor supplies the original SDK
+ *         allocation offset (not a hardware PA); unregistered test donations have sdk_valid=0 and cannot resolve SDK GPU mappings.
  * RETURN: forget every donated run (EBUSY while a booted guest holds the RAM; HALT releases it first).
  * QUERY:  counters only.  Outputs are filled for every command. */
 #define LKL_RAM_DONATE        1u
@@ -284,6 +286,8 @@ struct lkl_ctl_prepare_args {
 struct lkl_ram_extent {
     lkl_u64 va;
     lkl_u64 len;
+    lkl_u64 sdk_offset;           /* original direct allocation offset, never a hardware PA */
+    lkl_u64 sdk_valid;            /* only the donor controller that allocated this extent sets 1 */
 };
 struct lkl_ctl_ram_args {
     lkl_u32 size;
@@ -298,6 +302,29 @@ struct lkl_ctl_ram_args {
     lkl_u64 why_va;                 /* out: where */
     lkl_u64 pte[8];                 /* out (PROBE): the raw entry of VA i */
     lkl_u32 lvl[8];                 /* out (PROBE): 12 / 21 / 30, or 0 when not mapped */
+};
+
+/* A balloon GET transfers one fully inflated 16 KiB donated guest group to
+ * the bound donor; PUT is legal only after GPU retirement and SDK unmap.
+ * TARGET is a pressure demand measured in 4 KiB Linux balloon pages.
+ * QUERY reports the group whose pending deflate needs a PUT; UINT64_MAX
+ * means none.  GET with guest_off=UINT64_MAX chooses any free group. */
+#define LKL_BALLOON_TARGET 1u
+#define LKL_BALLOON_GET    2u
+#define LKL_BALLOON_PUT    3u
+#define LKL_BALLOON_QUERY  4u
+struct lkl_ctl_balloon_args {
+    lkl_u32 size;
+    lkl_u32 cmd;
+    lkl_u32 flags;                /* must be zero */
+    lkl_u32 pad;                  /* must be zero */
+    lkl_u64 target_pages;        /* TARGET in; QUERY out */
+    lkl_u64 guest_off;           /* GET out (or UINT64_MAX in); PUT in */
+    lkl_u64 sdk_offset;          /* GET out: original donor SDK allocation offset */
+    lkl_u64 pa;                  /* GET out: verified physical address, not an SDK offset */
+    lkl_u64 epoch;               /* GET out; PUT in */
+    lkl_u64 reclaim_off;         /* QUERY out: UINT64_MAX when no deflate needs return */
+    lkl_u64 actual_pages;        /* QUERY out: driver's reported actual */
 };
 
 /* --- RAMMAP (LKL_CTL_RAMMAP) -----------------------------------------

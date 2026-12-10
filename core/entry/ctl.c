@@ -19,6 +19,7 @@
 #include "lkl_ft.h"
 #include "lkl_lease.h"
 #include "lkl_target.h"
+#include "lkl_balloon.h"
 #if LKL_TARGET_DMEM_POOL
 #include "window.h"
 #endif
@@ -258,6 +259,25 @@ static int op_dmempool(void *td, void *arg, unsigned cf)
         e = LKL_EFAULT;
     return e;
 #endif
+}
+
+static int op_balloon(void *td, void *arg, unsigned cf)
+{
+    struct lkl_ctl_balloon_args a;
+    int e;
+
+    if (!LKL_TARGET_RAM_DONATION)
+        return LKL_ENOSYS;
+    e = get_args(cf, arg, &a, sizeof(a));
+    if (e)
+        return e;
+    if (a.cmd < LKL_BALLOON_TARGET || a.cmd > LKL_BALLOON_QUERY ||
+        a.flags != 0 || a.pad != 0)
+        return LKL_EINVAL;
+    e = lkl_dev_balloon_ctl(td, &a);
+    if (c_out(cf, &a, arg, sizeof(a)) != 0 && e == 0)
+        e = LKL_EFAULT;
+    return e;
 }
 
 #if LKL_CORE_TEST
@@ -512,6 +532,7 @@ static int route(void *td, unsigned op, void *arg, unsigned cf)
     case LKL_CTL_RAM:      return op_ram(td, arg, cf);
     case LKL_CTL_RAMMAP:   return op_rammap(td, arg, cf);
     case LKL_CTL_DMEMPOOL: return op_dmempool(td, arg, cf);
+    case LKL_CTL_BALLOON:  return op_balloon(td, arg, cf);
     case LKL_CTL_LOG_READ: return lkl_core_log_read(arg, cf);
     case LKL_CTL_SPAWN:    return lkl_core_spawn(td, arg, cf);
     case LKL_CTL_WAIT:     return lkl_core_wait(td, arg, cf);

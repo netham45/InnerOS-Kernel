@@ -86,6 +86,7 @@ void  dev_iomem_reset(void);
 /* ---- virtio transport (dev_virtio.c) ------------------------------------------ */
 #define DEV_VIRTIO_ID_NET    1
 #define DEV_VIRTIO_ID_BLOCK  2
+#define DEV_VIRTIO_ID_BALLOON 5
 #define DEV_VIRTIO_ID_GPU    16
 #define DEV_VIRTIO_ID_INPUT  18
 
@@ -368,6 +369,7 @@ int  dev_blk_file_open(void *boot_td, const struct lkl_boot_disk *disk,
 
 /* ---- net (dev_net.c) ---------------------------------------------------------------- */
 void dev_net_fini(void);
+void dev_balloon_fini(void);
 
 /* ---- gpu (dev_gpu.c) ------------------------------------------------------------------ */
 void dev_gpu_fini(void);

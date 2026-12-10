@@ -1,8 +1,10 @@
 /*
  * ps5wl_donate.h - the foreground app's side of the RAM donation (docs/PS5_FULL_SYSTEM_RAM_DESIGN.md 1-2, 8-10; Ps5Mem).  The app allocates direct memory with the normal API (so the budget
- * accounting stays true), maps it into ITS OWN address space, donates the virtual extents to the core (LKL_CTL_RAM / DONATE through syscall 210), unmaps its own view (no second cacheable
- * alias; unmapping does not free direct memory), and after the guest is halted takes the memory back (RAM_RETURN) and releases it.  Every platform call goes through a small ops table, so the
- * logic (ordering, rollback, accounting) is host-tested with a fake allocator and a fake core (tests/ps5_app_donate_host.c); the app binds the real sceKernel* entries.
+ * accounting stays true), maps it into ITS OWN address space and donates {VA, length, original SDK allocation offset} to the core (LKL_CTL_RAM / DONATE
+ * through syscall 210). The core records PA and SDK offset separately. The app unmaps its own view (no second cacheable alias; unmapping does not free
+ * direct memory), and after the guest is halted takes the memory back (RAM_RETURN) and releases it.
+ * Every platform call goes through a small ops table, so ordering, rollback and accounting are host-tested with a fake allocator and core
+ * (tests/ps5_app_donate_host.c); the app binds the real sceKernel* entries.
  *
  * Contract for ps5wl's session code (the same library is meant to be reused): call alloc -> donate -> [BOOT ... HALT] -> give_back; any failure returns a negative errno with every
  * allocation of this donation already released (nothing leaks); the only state is struct ps5wl_donation.  Never call release/give_back while a guest still runs on the memory.

@@ -41,7 +41,7 @@ lkl_core_relocate:
 	movabsq	$0x0045524F434C4B4C, %rcx	/* LKL_BLOB_MAGIC */
 	cmpq	%rcx, H_MAGIC(%rdi)
 	jne	.Lreloc_ret
-	cmpl	$1, H_VERSION(%rdi)		/* LKL_CORE_ABI_VERSION */
+	cmpl	$2, H_VERSION(%rdi)		/* LKL_CORE_ABI_VERSION */
 	jne	.Lreloc_ret
 	testq	$BLOB_ALIGN_MASK, %rdi
 	jnz	.Lreloc_ret

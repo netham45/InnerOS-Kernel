@@ -198,6 +198,7 @@ irq_site(const struct dev_vdev *dev)
     case DEV_VIRTIO_ID_BLOCK: return LKL_MW_SITE("irq.ack.blk");
     case DEV_VIRTIO_ID_GPU:   return LKL_MW_SITE("irq.ack.gpu");
     case DEV_VIRTIO_ID_INPUT: return LKL_MW_SITE("irq.ack.input");
+    case DEV_VIRTIO_ID_BALLOON: return LKL_MW_SITE("irq.ack.balloon");
     case 25:                  return LKL_MW_SITE("irq.ack.snd");        /* VIRTIO_ID_SOUND */
     default:                  return LKL_MW_SITE("irq.ack.virtio");
     }
@@ -514,8 +515,8 @@ process_one(struct dev_vdev *dev, int qidx)
                    gpu_pf_pair(item->req.total_len - pf_writable, pf_writable),
                    gpu_pf_pair(pf_header.flags, pf_header.ring_idx));
     });
-    /* Only the block device owns asynchronous requests.  Reserve the head
-     * before publishing the job: a worker may complete it immediately. */
+    /* An asynchronous device reserves the head before publishing the job:
+     * its worker may complete it immediately. */
     if (q->used_lock != NULL)
         SET_LAST_AVAIL(q, LAST_AVAIL(q) + 1);
     result = dev->ops->enqueue(dev, qidx, &item->req);
@@ -835,10 +836,13 @@ virtio_write_unlocked(void *data, int offset, void *res, int size)
 
     if (offset >= MMIO_CONFIG) {
         offset -= MMIO_CONFIG;
-        if (offset + size >= dev->config_len)
+        if (offset + size > dev->config_len)
             return -LKL_EINVAL;
-        /* virtio-gpu exposes only events_clear as driver-writable.  Its
-         * num_capsets byte is updated by the renderer worker. */
+        /* Only the driver-owned actual field of virtio-balloon and GPU's
+         * events_clear may be written through config space. */
+        if (dev->device_id == DEV_VIRTIO_ID_BALLOON &&
+            (offset < 4 || offset + size > 8))
+            return -LKL_EINVAL;
         if (dev->device_id == DEV_VIRTIO_ID_GPU &&
             (offset < 4 || offset + size > 8))
             return -LKL_EINVAL;

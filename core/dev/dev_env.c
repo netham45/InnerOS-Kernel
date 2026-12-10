@@ -133,6 +133,7 @@ lkl_dev_fini(void)
         return;
     dev_blk_fini();
     dev_net_fini();
+    dev_balloon_fini();
     dev_gpu_fini();
     dev_input_fini();
     dev_snd_fini();

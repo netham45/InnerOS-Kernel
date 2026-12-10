@@ -466,7 +466,7 @@ struct vused { uint16_t flags, idx; struct vused_elem ring[]; };
 
 struct drv {
     uintptr_t base; int irq; int size;
-    struct { struct vdesc *desc; struct vavail *avail; struct vused *used; uint16_t num, next_desc, avail_idx; } q[2];
+    struct { struct vdesc *desc; struct vavail *avail; struct vused *used; uint16_t num, next_desc, avail_idx; } q[3];
     uint32_t id;
 };
 
@@ -2987,6 +2987,7 @@ static void t_wide_stripes_preserve_short_read(void)
 }
 
 #include "dev_vpci_host.inc"                                  /* the virtio-PCI transport (dev_vpci.c) tests */
+#include "dev_balloon_host.inc"
 
 int main(void)
 {
@@ -3001,6 +3002,10 @@ int main(void)
     dev_test_curthread = mock_curthread;
     g_irq_thread_run = 1;
     pthread_create(&g_irq_thread, NULL, irq_thread, NULL);
+    if (getenv("DEV_BALLOON_ONLY")) {
+        t_balloon_protocol();
+        goto finish;
+    }
     if (getenv("DEV_BLK_STRIPE_GATE_ONLY")) {
         t_striped_part_writers_and_short_read();
         goto finish;

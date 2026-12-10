@@ -28,6 +28,8 @@
 struct ps5_ram_extent {
     ps5_u64 va;
     ps5_u64 len;
+    ps5_u64 sdk_offset;
+    ps5_u64 sdk_valid;
 };
 
 struct ps5_ram_run {
@@ -75,6 +77,24 @@ int ps5_ram_kernel_owns(ps5_u64 pa, ps5_u64 bytes);
 #define PS5_DESC_BYTES 256u /* storage capacity, not a firmware descriptor size */
 ps5_u32 ps5_ram_desc_bytes(void);
 int ps5_ram_scratch_desc(void *out, ps5_u64 pa);
+/* Resolve recorded metadata for a reserved 16 KiB guest group. Not a lend or GPU grant. */
+int ps5_ram_sdk_lookup(ps5_u64 guest_off, ps5_u64 *sdk_offset, ps5_u64 *pa);
+/* Balloon ownership: frame_index is relative to lkl_ram_frame, in 4 KiB units.
+ * Four adjacent frames form one indivisible SDK-mappable 16 KiB group.
+ * The owner bitmap is allocated at guest RAM claim, before Linux starts: page()
+ * cannot fail an inflate for lack of memory after a successful check().
+ * Deflation while lent returns EBUSY; the virtqueue must wait until PUT. */
+int ps5_ram_balloon_available(void); /* SDK-backed guest RAM claimed and tracker allocated */
+int ps5_ram_balloon_check(ps5_u64 frame_index, int inflate);
+int ps5_ram_balloon_page(ps5_u64 frame_index, int inflate);
+int ps5_ram_balloon_get(ps5_u64 requested_off, ps5_u64 *guest_off, ps5_u64 *epoch,
+                        ps5_u64 *sdk_offset, ps5_u64 *pa);
+int ps5_ram_balloon_put(ps5_u64 guest_off, ps5_u64 epoch);
+/* HALT stops new GETs before device teardown; persists across EBUSY retries. */
+void ps5_ram_balloon_quiesce_begin(void);
+ps5_u64 ps5_ram_balloon_reclaim_off(void); /* UINT64_MAX when none */
+unsigned ps5_ram_balloon_lent_count(void);
+int ps5_ram_balloon_bound(void *td);
 /* pmap_enter of the 16 KiB group at physical `pa` into a user pmap through the scratch descriptor (same prot semantics as ps5_mm_enter). */
 int ps5_ram_enter_pa(void *pmap, ps5_u64 va, ps5_u64 pa, ps5_u32 prot, ps5_u32 flags);
 

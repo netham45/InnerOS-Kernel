@@ -678,7 +678,7 @@ iface_run_inline(const char *id, struct iface_context *ctx)
     LAYOUT("inline.core.entry.blob_header.c.layout_assert.a539ee481de9",
         __builtin_offsetof(struct lkl_blob_header, relocated_base) == 152, "H_RELOCATED");
     LAYOUT("inline.core.entry.blob_header.c.layout_assert.a6aa521dbcd0",
-        LKL_BLOB_ALIGN == 16384u && LKL_CORE_ABI_VERSION == 1u, "entry.S constants");
+        LKL_BLOB_ALIGN == 16384u && LKL_CORE_ABI_VERSION == 2u, "entry.S constants");
     LAYOUT("inline.core.entry.blob_header.c.layout_assert.aabace2d1672",
         __builtin_offsetof(struct lkl_blob_header, magic) == 0, "H_MAGIC");
     LAYOUT("inline.core.entry.blob_header.c.layout_assert.c63c83f7531a",

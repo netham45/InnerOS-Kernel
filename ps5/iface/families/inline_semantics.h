@@ -27,7 +27,7 @@ _Static_assert(__builtin_offsetof(struct lkl_blob_header, reloc_count) == 120, "
 _Static_assert(LKL_BLOB_MAGIC == 0x0045524F434C4B4CULL, "entry.S magic");
 _Static_assert(__builtin_offsetof(struct lkl_blob_header, version) == 8, "H_VERSION");
 _Static_assert(__builtin_offsetof(struct lkl_blob_header, relocated_base) == 152, "H_RELOCATED");
-_Static_assert(LKL_BLOB_ALIGN == 16384u && LKL_CORE_ABI_VERSION == 1u, "entry.S constants");
+_Static_assert(LKL_BLOB_ALIGN == 16384u && LKL_CORE_ABI_VERSION == 2u, "entry.S constants");
 _Static_assert(__builtin_offsetof(struct lkl_blob_header, magic) == 0, "H_MAGIC");
 _Static_assert(__builtin_offsetof(struct lkl_blob_header, total_size) == 40, "H_TOTAL_SIZE");
 _Static_assert(sizeof(struct lkl_blob_header) <= 512, "entry.S HDR_MIN is 512");

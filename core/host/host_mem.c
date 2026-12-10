@@ -524,15 +524,22 @@ host_op_munmap(void *addr, unsigned long size)
     return 0;
 }
 
-void
+int
 lkl_host_mem_release(void)
 {
     u64 i, run_start = 0, run_len = 0, npages;
 
     if (host_cold())
-        return;                         /* no host layer: nothing was reserved through it (the imports needed to release are gone) */
+        return 0;
+    if (LKL_TARGET_RAM_DONATION && ram_donated) {
+        lkl_target_ram_quiesce_begin();
+        if (lkl_target_ram_quiesce() != 0)
+            return LKL_EBUSY; /* retain every mapping, KVA and frame record */
+    }
     if (LKL_TARGET_RAM_DONATION)
-        lkl_target_ram_revoke();        /* nothing outside the core may still map the frames when they go back */
+        lkl_target_ram_revoke();
+    if (ram_donated && lkl_target_ram_give_back() != 0)
+        return LKL_EBUSY;
 
     if (resv_base != 0 && map_bits != NULL) {
         npages = resv_size / PAGE_SZ;
@@ -575,7 +582,6 @@ lkl_host_mem_release(void)
     if (ram_donated) {
         if (resv_raw != 0)
             HK(kva_free)(resv_raw, resv_size + DONATED_KVA_ALIGN);
-        lkl_target_ram_give_back();
         ram_donated_v = 0;
         resv_raw = 0;
         ram_kva = 0;
@@ -591,6 +597,7 @@ lkl_host_mem_release(void)
     resv_raw = resv_base = resv_size = ram_size = 0;
     ram_mapped = 0;
     ram_failed = 0;
+    return 0;
 }
 
 /*

@@ -13,7 +13,7 @@
 #define PS5_RING_HEADER_BYTES       0x130            /* sizeof(struct lkl_blob_header); read at least the first 0x200 */
 #define PS5_RING_HDR_MAGIC          0x0045524F434C4B4CULL   /* "LKLCORE\0" at +0 */
 #define PS5_RING_HDR_MAGIC_OFF      0x00
-#define PS5_RING_HDR_VERSION_OFF    0x08             /* u32, LKL_CORE_ABI_VERSION == 1 */
+#define PS5_RING_HDR_VERSION_OFF    0x08             /* u32, LKL_CORE_ABI_VERSION == 2 */
 #define PS5_RING_HDR_IMAGE_SIZE_OFF 0x20             /* u64 */
 #define PS5_RING_HDR_TOTAL_SIZE_OFF 0x28             /* u64: bytes the core uses from module_base (ring lies inside) */
 #define PS5_RING_HDR_LOG_OFF        0xc0             /* u64: image offset of struct lkl_log_ring */

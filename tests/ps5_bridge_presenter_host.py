@@ -16,7 +16,7 @@ ADAPTER = ('ps5_fw.c mm_pte.c ps5_tables.c ps5_adapt.c ps5_ad_wait.c ps5_ad_fdne
            'ps5_ad_signal.c ps5_sig_scratch.c ps5_ad_fpu.c '
            'ps5_ad_thread1.c ps5_ad_thread2.c ps5_mm_adapt.c ps5_ram.c ps5_ptpool.c ps5_mem.c ps5_pri.c').split()
 DEV = ('dev_gpu.c dev_gpu_scanout.c dev_gpu_wl.c dev_gpu_vtest.c dev_env.c dev_errno.c '
-       'dev_iomem.c dev_virtio.c dev_vpci.c dev_blk.c dev_blk_file.c dev_net.c dev_net_nic.c '
+       'dev_iomem.c dev_virtio.c dev_vpci.c dev_balloon.c dev_blk.c dev_blk_file.c dev_net.c dev_net_nic.c '
        'dev_input.c dev_snd.c dev_snd_pa.c').split()
 SRC = ([ROOT / 'tests/ps5_bridge_presenter_host.c'] +
        [ROOT / 'core/host' / f for f in HOST] +

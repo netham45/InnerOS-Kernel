@@ -159,7 +159,8 @@ static int f_ctl(unsigned op, void *args)
             int k, found = -1;
             for (k = 0; k < nfa; k++)
                 if (fa[k].mapped && (uint64_t)(uintptr_t)fa[k].va == a->ext[i].va &&
-                    fa[k].len == a->ext[i].len)
+                    fa[k].len == a->ext[i].len &&
+                    a->ext[i].sdk_valid == 1 && a->ext[i].sdk_offset == (uint64_t)fa[k].phys)
                     found = k;
             if (found < 0) { e = -EFAULT; break; }
             if (fa[found].donated) { e = -EEXIST; break; }
@@ -340,6 +341,8 @@ int main(void)
         CHECK(f_map(&alias, d.ext[0].len, d.ext[0].phys, PS5WL_DMEM_ALIGN) == 0);
         a.ext[0].va = (uint64_t)(uintptr_t)alias;
         a.ext[0].len = d.ext[0].len;
+        a.ext[0].sdk_offset = (uint64_t)d.ext[0].phys;
+        a.ext[0].sdk_valid = 1;
         CHECK(f_ctl(LKL_CTL_RAM, &a) == -EEXIST &&
               core_total == (3072ull << 20) && core_runs == 12);
         CHECK(f_unmap(alias, d.ext[0].len) == 0);

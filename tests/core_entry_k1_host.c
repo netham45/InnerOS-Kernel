@@ -318,7 +318,7 @@ int lkl_host_fini(void)
     if (!m_fini_err) { m_nkthread = 0; m_is_dead = 0; }
     return m_fini_err;
 }
-void lkl_host_mem_release(void) { T("mrel"); m_ram_wired = 0; }
+int lkl_host_mem_release(void) { T("mrel"); m_ram_wired = 0; return 0; }
 lkl_u32 lkl_host_stack_abandon(void) { T("abandon"); m_stack_abandoned = 1; return m_ntask_stack; }
 int lkl_host_ram_reserve(lkl_u64 bytes) { (void)bytes; return m_ram_reserve_err; }
 void lkl_host_stats(struct lkl_host_stats *o)

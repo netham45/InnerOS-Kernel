@@ -75,7 +75,7 @@ CORE_SOURCES += core/host/host_selftest.c
 CORE_SOURCES += core/host/host_ft.c
 CORE_SOURCES += core/host/host_mw.c
 CORE_SOURCES += core/dev/dev_env.c core/dev/dev_errno.c core/dev/dev_iomem.c \
-	core/dev/dev_virtio.c core/dev/dev_vpci.c core/dev/dev_blk.c core/dev/dev_blk_file.c core/dev/dev_net.c core/dev/dev_net_nic.c core/dev/dev_gpu.c core/dev/dev_gpu_scanout.c core/dev/dev_gpu_wl.c core/dev/dev_gpu_vtest.c core/dev/dev_input.c core/dev/dev_snd.c core/dev/dev_snd_pa.c
+	core/dev/dev_virtio.c core/dev/dev_vpci.c core/dev/dev_balloon.c core/dev/dev_blk.c core/dev/dev_blk_file.c core/dev/dev_net.c core/dev/dev_net_nic.c core/dev/dev_gpu.c core/dev/dev_gpu_scanout.c core/dev/dev_gpu_wl.c core/dev/dev_gpu_vtest.c core/dev/dev_input.c core/dev/dev_snd.c core/dev/dev_snd_pa.c
 CORE_SOURCES += core/entry/boot.c core/entry/module_meta.c core/entry/fault.c core/entry/test_k1.c core/entry/rootfs.c
 CORE_SOURCES += core/entry/shutdown.c
 CORE_SOURCES += core/entry/lease.c core/entry/snap_kernel.c core/entry/guard.c

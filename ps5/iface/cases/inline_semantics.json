@@ -176,7 +176,7 @@
       "compile_local": {
         "operation": "compile_local_assert",
         "abi": "amd64_lp64",
-        "declaration": "_Static_assert(LKL_BLOB_ALIGN == 16384u && LKL_CORE_ABI_VERSION == 1u, \"entry.S constants\")",
+        "declaration": "_Static_assert(LKL_BLOB_ALIGN == 16384u && LKL_CORE_ABI_VERSION == 2u, \"entry.S constants\")",
         "expected": true
       },
       "macro": "PS5_CASE_DATA_INLINE_CORE_ENTRY_BLOB_HEADER_C_LAYOUT_ASSERT_A6AA521DBCD0",

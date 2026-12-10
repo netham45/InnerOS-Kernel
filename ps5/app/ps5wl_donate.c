@@ -260,6 +260,8 @@ static int donate_windows(const struct ps5wl_dmem_ops *ops, struct ps5wl_donatio
         a.count = 1;
         a.ext[0].va = (uint64_t)(uintptr_t)d->window_va;
         a.ext[0].len = len;
+        a.ext[0].sdk_offset = (uint64_t)d->ext[i].phys;
+        a.ext[0].sdk_valid = 1;
         rc = ops->ctl(LKL_CTL_RAM, &a);
         ops->log("ps5wl_donate: window %u/%u DONATE rc=%d donated=%llx nruns=%u why=%u",
                  i + 1, d->n, rc, (unsigned long long)a.donated, a.nruns, a.why);
@@ -317,6 +319,8 @@ int ps5wl_donation_donate_ex(const struct ps5wl_dmem_ops *ops, struct ps5wl_dona
     for (i = 0; i < d->n; i++) {
         a.ext[i].va = (uint64_t)(uintptr_t)d->ext[i].va;
         a.ext[i].len = d->ext[i].len;
+        a.ext[i].sdk_offset = (uint64_t)d->ext[i].phys;
+        a.ext[i].sdk_valid = 1;
     }
     e = ops->ctl(LKL_CTL_RAM, &a);
     ops->log("ps5wl_donate: LKL_CTL_RAM DONATE rc=%d donated=%llx nruns=%u why=%u at %llx", e, (unsigned long long)a.donated, a.nruns, a.why, (unsigned long long)a.why_va);
