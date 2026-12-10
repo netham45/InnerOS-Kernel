@@ -262,41 +262,6 @@ lkl_host_thread_runstate(void *td)
     return (int)H_LOAD((volatile u32 *)((char *)td + host_kabi->thread_td_state));
 }
 
-/* The saved kernel stack of a thread that is NOT running (the profiler's view of a blocked or preempted lease holder): up to `max` words of the first 4 KiB above the saved
- * stack pointer that point into [lo, hi) (the blob's code: probable return addresses), innermost first, adjacent duplicates dropped.  Bounded by the thread's own kernel stack
- * [td_kstack, td_kstack + td_kstack_pages * LKL_TARGET_KSTACK_UNIT), so a wrong saved pointer reads nothing.  PS5 10.60 facts (kernel_1060.bin): cpu_switch at 0x24b3c0 loads pcb = [td + 0x3f8] and saves r15 r14 r13 r12 rbp rsp rbx rip at pcb + 0, 8, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38; td_kstack at td + 0x470, td_kstack_pages (u32) at td + 0x478, one page = 16 KiB, pcb = kstack + (pages << 14) - round64(fpu area) - 0x1c0 (docs/ps5_ad/thread2.md).  The saved
- * context of a running thread is stale: refuse it.  pcb_rsp is at offset 0x28 of the amd64 struct pcb (r15 r14 r13 r12 rbp rsp rbx rip, 8 bytes each: FreeBSD 11 and 14). */
-unsigned
-lkl_host_thread_stack_scan(void *td, lkl_u64 lo, lkl_u64 hi, lkl_u64 *out, unsigned max)
-{
-    unsigned long pcb, kstack, top, rsp, end, w;
-    u32 pages;
-    unsigned n = 0;
-
-    if (td == NULL || host_kabi == NULL || ((unsigned long)td & 7ul) != 0 || max == 0 || lo >= hi || out == NULL)
-        return 0;
-    if (H_LOAD((volatile u32 *)((char *)td + host_kabi->thread_td_state)) == LKL_TARGET_TDS_RUNNING)
-        return 0;
-    pcb = H_LOAD((volatile unsigned long *)((char *)td + host_kabi->thread_td_pcb));
-    kstack = H_LOAD((volatile unsigned long *)((char *)td + host_kabi->thread_td_kstack));
-    pages = H_LOAD((volatile u32 *)((char *)td + host_kabi->thread_td_kstack_pages));
-    if (pcb == 0 || kstack == 0 || (kstack & 7ul) != 0 || pages == 0 || pages > 64)
-        return 0;
-    top = kstack + (unsigned long)pages * (unsigned long)LKL_TARGET_KSTACK_UNIT;      /* one kernel-stack 'page' is LKL_TARGET_KSTACK_UNIT bytes: 16 KiB on the PS5 (shift 14, docs/ps5_ad/thread2.md), 4 KiB on FreeBSD */
-    if (pcb < kstack || pcb + 0x40ul > top || (pcb & 7ul) != 0)
-        return 0;
-    rsp = H_LOAD((volatile unsigned long *)(pcb + LKL_TARGET_PCB_RSP_OFF));
-    if (rsp < kstack || rsp >= top || (rsp & 7ul) != 0)
-        return 0;
-    end = rsp + 4096ul < top ? rsp + 4096ul : top;
-    for (w = rsp; w + 8ul <= end && n < max; w += 8ul) {
-        unsigned long v = H_LOAD((volatile unsigned long *)w);
-
-        if (v >= lo && v < hi && (n == 0 || out[n - 1] != v))
-            out[n++] = v;
-    }
-    return n;
-}
 
 static void
 run_body(void *p)

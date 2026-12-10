@@ -9,9 +9,9 @@
  *       Q  the holder is runnable but not running (preempted by FreeBSD: host CPU contention),
  *       B  the holder is asleep in the host (INHIBITED: a host wait / page-in / vm_wait while holding the lease),
  *       O  anything else.
- *     Each non-free sample is folded under (class, task comm, syscall key / LKL_CPU_ACCT_KEY_*, host op phase, call stack).  The stack of a Q/B holder is read from its saved
- *     kernel stack (lkl_host_thread_stack_scan); the stack of an R holder is taken BY THE HOLDER at its next poll point (kernel lkl_cpu_sample_request: a request not taken within one
- *     period counts as `nopoll`: the holder ran that long without reaching a poll point).  Addresses are printed relative to lkl_cpu_get (resolve with `nm lkl-core.elf`).
+ *     Each non-free sample is folded under (class, task comm, syscall key / LKL_CPU_ACCT_KEY_*, host op phase, call stack).  The stack is taken BY THE HOLDER at its next poll point
+ *     (kernel lkl_cpu_sample_request): remote saved stacks are not safe to scan while a native thread can exit and free its kernel stack.  A request not taken within one
+ *     period counts as `nopoll`. Addresses are printed relative to lkl_cpu_get (resolve with `nm lkl-core.elf`).
  *     Folded stacks are kept per 60 s WINDOW and the window's top entries are emitted when it closes, so early-versus-late in a session is comparable.
  *
  *  2. Every LKL_TARGET_STATS_PERIOD_NS it prints the accumulated numbers that need no lease: per-syscall timing (lkl_vec_sysstats), the per-key slice maxima and slow slices with the
@@ -243,8 +243,7 @@ static void take_sample(void)
 {
     struct k_peek p;
     int rs;
-    lkl_u64 pcs[SMP_DEPTH] = { 0 };
-    lkl_u32 n, key;
+    lkl_u32 key;
     char cls;
     char comm[16];
     lkl_u32 i;
@@ -317,11 +316,15 @@ static void take_sample(void)
 #endif
         win.o++;
     }
-    n = 0;
-    /* A kernel stack of a thread asleep for 10 s or more may be swapped out (unmapped); the hold's age bounds how long the holder's current sleep can have lasted, so only young holds are scanned. */
-    if (LKL_TARGET_PROF_STACKS && (cls == 'Q' || cls == 'B') && p.held_ms < 5000)
-        n = lkl_host_thread_stack_scan((void *)(unsigned long)p.owner, (lkl_u64)(unsigned long)__core_text_start, (lkl_u64)(unsigned long)__core_code_end, pcs, SMP_DEPTH);
-    fold_add(cls, comm, key, (lkl_u32)p.hostop_ph, pcs, n);
+    /* The owner can exit and free its native kstack after the peek. Request
+     * a cooperative sample instead of touching its saved PCB/stack. */
+    if (LKL_TARGET_PROF_STACKS && (cls == 'Q' || cls == 'B'))
+#ifdef LKL_SMP
+        (void)lkl_cpu_sample_request_cpu(cpu, (unsigned long)p.owner);
+#else
+        (void)lkl_cpu_sample_request();
+#endif
+    fold_add(cls, comm, key, (lkl_u32)p.hostop_ph, (const lkl_u64 *)0, 0);
 }
 
 /* Stack samples the holder took itself (class R with a stack, 'r' rows). */

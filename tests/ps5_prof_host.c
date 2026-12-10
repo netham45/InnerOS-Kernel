@@ -10,6 +10,41 @@
 struct lkl_keep lkl_keep;
 struct lkl_host_operations lkl_core_host_ops;
 static lkl_u64 now_ns;
+#if defined(LKL_PF) && LKL_PF
+static unsigned pf_requests[2], pf_proc_samples;
+static unsigned long pf_owner[2];
+uint64_t lkl_pf_now_ns(void) { return now_ns; }
+int lkl_pf_on(uint64_t t) { (void)t; return 1; }
+uint64_t lkl_pf_window(uint64_t t) { return t / 1000000000ull; }
+void lkl_proc_pf_sample(uint64_t tick) { (void)tick; pf_proc_samples++; }
+void lkl_pf_kpc_request(unsigned int nr, unsigned long owner)
+{
+    pf_requests[nr]++;
+    pf_owner[nr] = owner;
+}
+int lkl_pf_resolve_user_pc(lkl_u32 tid, unsigned long pc, char *buf,
+                           unsigned int len, lkl_u64 out[3])
+{
+    (void)tid; (void)pc; (void)buf; (void)len; (void)out;
+    return -1;
+}
+uint64_t lkl_pf_closed_path(uint64_t t, const char *path) { (void)t; (void)path; return 0; }
+void lkl_pf_closed_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
+                       uint64_t a, uint64_t b, uint64_t c)
+{
+    (void)kind; (void)tid; (void)t0; (void)t1; (void)a; (void)b; (void)c;
+}
+int ps5_pf_priority(const char *role, unsigned priority)
+{
+    (void)role; (void)priority;
+    return 1;
+}
+int host_wait_ne_timed(lkl_u32 *word, lkl_u32 val, lkl_u64 ns)
+{
+    (void)word; (void)val; (void)ns;
+    return 2;
+}
+#endif
 static long long mock_time(void) { return (long long)now_ns; }
 char __core_text_start[4096], __core_code_end[1];
 static int records, partial, longest;
@@ -38,8 +73,7 @@ int lkl_printf(const char *fmt, ...)
 
 static unsigned long long big = 1;
 static struct k_peek mock_peek;
-static int mock_runstate = 4, mock_scan_n = 0, req_calls, missed_calls;
-static lkl_u64 mock_scan[SMP_DEPTH];
+static int mock_runstate = 4, req_calls, missed_calls;
 int lkl_cpu_lease_peek(struct k_peek *o) { *o = mock_peek; return 0; }
 #ifdef LKL_SMP
 static struct k_peek token_peek[2];
@@ -70,14 +104,6 @@ void ps5_pri_rescue_tick_cpu(unsigned cpu, void *td, char cls, unsigned long lon
 }
 #endif
 int lkl_host_thread_runstate(void *td) { (void)td; return mock_runstate; }
-unsigned lkl_host_thread_stack_scan(void *td, lkl_u64 lo, lkl_u64 hi, lkl_u64 *out, unsigned max)
-{
-    unsigned i;
-    (void)td; (void)lo; (void)hi;
-    for (i = 0; i < (unsigned)mock_scan_n && i < max; i++)
-        out[i] = mock_scan[i];
-    return i;
-}
 _Bool lkl_cpu_sample_request(void) { req_calls++; return 1; }
 void lkl_cpu_sample_missed(void) { missed_calls++; }
 void lkl_cpu_sample_configure(unsigned long a, unsigned long b) { (void)a; (void)b; }
@@ -312,13 +338,37 @@ int main(void)
     if (ps5_fw_bind_golden() != 0)
         return 2;
     lkl_u32 i;
-#ifndef LKL_SMP
-    lkl_u64 pcs[3] = { 0x1000, 0x2000, 0x3000 };
-
-#endif
 
     P.base = 0x100000; P.tsc_khz = 1599000;
     lkl_keep.state = LKL_STATE_RUNNING;
+#if defined(LKL_PF) && LKL_PF
+#ifdef LKL_SMP
+    token_peek[0].owner = 0x111;
+    token_peek[1].owner = 0x222;
+    mock_runstate = RUNSTATE_RUNNING;
+    pf_sample(100, 1);
+    CHECK(pf_requests[0] == 1 && pf_requests[1] == 1 &&
+          pf_owner[0] == 0x111 && pf_owner[1] == 0x222 &&
+          pf_proc_samples == 1);
+    mock_runstate = RUNSTATE_INHIB;
+    pf_sample(200, 1);
+    CHECK(pf_owner[0] == 0 && pf_owner[1] == 0 && pf_proc_samples == 2);
+    pf_sample(300, 0);
+    CHECK(pf_owner[0] == 0 && pf_owner[1] == 0 && pf_proc_samples == 2);
+    token_peek[0].owner = token_peek[1].owner = 0;
+#else
+    peek(0x111, "owner", 202, 0, 0);
+    mock_runstate = RUNSTATE_RUNNING;
+    pf_sample(100, 1);
+    CHECK(pf_requests[0] == 1 && pf_owner[0] == 0x111 && pf_proc_samples == 1);
+    mock_runstate = RUNSTATE_INHIB;
+    pf_sample(200, 1);
+    CHECK(pf_owner[0] == 0 && pf_proc_samples == 2);
+    pf_sample(300, 0);
+    CHECK(pf_owner[0] == 0 && pf_proc_samples == 2);
+#endif
+    mock_runstate = RUNSTATE_RUNNING;
+#endif
 #ifdef LKL_SMP
     take_sample(0);                         /* free token never requests a stack */
     token_peek[0].owner = 0x100;
@@ -358,13 +408,14 @@ int main(void)
     mock_runstate = 4;
     for (i = 0; i < 20; i++) take_sample();
     CHECK(win.r == 20 && req_calls == 20 && missed_calls == 30);             /* every tick withdraws the previous request (the mock never takes one) */
-    mock_runstate = 1; mock_scan_n = 3; memcpy(mock_scan, pcs, sizeof(pcs));
+    mock_runstate = 1;
     for (i = 0; i < 7; i++) take_sample();
-    mock_runstate = 3; mock_scan_n = 0;
+    mock_runstate = 3;
     for (i = 0; i < 4; i++) take_sample();
     mock_runstate = 0;
     take_sample();
     CHECK(win.b == 7 && win.q == 4 && win.o == 1 && win.waiters_sum == 3 * 32);
+    CHECK(req_calls == 31); /* Q/B ask the holder, never scan its unpinned native stack */
     {   /* the holder-taken stack samples: class r rows */
         memset(&mock_smp, 0, sizeof(mock_smp));
         mock_smp.version = 1; mock_smp.wr = 5; mock_smp.missed = 17;

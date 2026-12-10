@@ -201,22 +201,12 @@ static void lease_diag_sample(unsigned int cpu, const struct k_peek *p)
     d->pid = p->cur_pid;
     if (d->stack_requested || d->stack_reported)
         return;
-    if (state == (int)LKL_TARGET_TDS_RUNNING) {
-        if (lkl_cpu_samples_snapshot_cpu(cpu, ~0ull, &lease_diag_stack) == 0) {
-            d->stack_seen = lease_diag_stack.wr;
-            d->stack_requested = lkl_cpu_sample_request_cpu(cpu, (unsigned long)p->owner);
-        }
-    } else if (p->held_ms < 5000) {
-        lkl_u64 pc[LEASE_STACK_DEPTH];
-        unsigned int n = lkl_host_thread_stack_scan(
-            (void *)(unsigned long)p->owner,
-            (lkl_u64)(unsigned long)__core_text_start,
-            (lkl_u64)(unsigned long)__core_code_end, pc, LEASE_STACK_DEPTH);
-
-        if (n) {
-            lease_diag_pcs(cpu, p->owner, p->cur_pid, pc, n);
-            d->stack_reported = 1;
-        }
+    if (lkl_cpu_samples_snapshot_cpu(cpu, ~0ull, &lease_diag_stack) == 0) {
+        d->stack_seen = lease_diag_stack.wr;
+        /* The owner may be asleep or descheduled; a saved native kstack
+         * is not pinned by the lease peek and may disappear on exit.
+         * Ask the holder to sample itself if it reaches another poll. */
+        d->stack_requested = lkl_cpu_sample_request_cpu(cpu, (unsigned long)p->owner);
     }
 }
 #endif

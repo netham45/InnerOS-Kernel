@@ -1423,6 +1423,10 @@ static int __cpu_try_get_lock(int n, bool woken)
 		lkl_ident_open = true;
 	}
 	cpu.owner = self;
+#if defined(LKL_PF) && LKL_PF
+	if (cpu.count == 0)
+		lkl_cpu_pf_task_snapshot();
+#endif
 	cpu.count++;
 	LKL_CPU_TRACE(1, self);
 
@@ -1470,6 +1474,14 @@ void lkl_cpu_change_owner(lkl_thread_t owner)
 	cpu.hold_start_ns = lkl_ops->time();
 #endif
 	cpu.owner = owner;
+#if defined(LKL_PF) && LKL_PF
+	/* The new owner has not yet reached a poll; do not attribute the old
+	 * holder's cached task to it. */
+	WRITE_ONCE(cpu.pf_owner_pid, 0);
+	WRITE_ONCE(cpu.pf_owner_state, 0);
+	WRITE_ONCE(cpu.pf_owner_key, 0);
+	WRITE_ONCE(cpu.pf_owner_comm[0], 0);
+#endif
 	LKL_CPU_TRACE(3, owner);
 	lkl_ops->mutex_unlock(cpu.lock);
 }

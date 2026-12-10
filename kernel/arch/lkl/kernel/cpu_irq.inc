@@ -189,10 +189,12 @@ void lkl_cpu_hostop_end(void)
 
 int lkl_cpu_lease_peek(struct lkl_cpu_lease_peek *out)
 {
-	struct thread_info *ti;
-	struct task_struct *task;
 	unsigned int i;
 	u64 start;
+#if !(defined(LKL_PF) && LKL_PF)
+	struct thread_info *ti;
+	struct task_struct *task;
+#endif
 
 	if (!out)
 		return -EINVAL;
@@ -225,6 +227,17 @@ int lkl_cpu_lease_peek(struct lkl_cpu_lease_peek *out)
 		out->hostop_ms = hs && now > hs ?
 			lkl_tsc_cycles_to_ns(now - hs) / 1000000 : 0;
 	}
+#if defined(LKL_PF) && LKL_PF
+	/* A lock-free peek cannot pin a remote thread_info or task: the owner
+	 * may drop the lease and exit before either pointer is dereferenced. */
+	if (out->owner) {
+		out->cur_pid = READ_ONCE(cpu.pf_owner_pid);
+		out->cur_state = READ_ONCE(cpu.pf_owner_state);
+		out->cur_key = READ_ONCE(cpu.pf_owner_key);
+		for (i = 0; i < sizeof(out->cur_comm) - 1; i++)
+			out->cur_comm[i] = READ_ONCE(cpu.pf_owner_comm[i]);
+	}
+#else
 	ti = READ_ONCE(_current_thread_info);
 	task = ti ? READ_ONCE(ti->task) : NULL;
 	if (task) {
@@ -234,6 +247,7 @@ int lkl_cpu_lease_peek(struct lkl_cpu_lease_peek *out)
 		for (i = 0; i < sizeof(out->cur_comm) - 1; i++)
 			out->cur_comm[i] = READ_ONCE(task->comm[i]);
 	}
+#endif
 	return 0;
 }
 
@@ -293,8 +307,15 @@ static void pf_poll_sample(unsigned int nr, unsigned long pc)
 	unsigned long owner = READ_ONCE(pf_poll_owner[nr]);
 	u64 now;
 
-	if (likely(!owner) || owner != lkl_ops->thread_self())
+	/* A pending request may outlive a handoff or the exiting native
+	 * owner. Do not read guest current unless this thread still owns nr. */
+	if (likely(!owner) || owner != lkl_ops->thread_self() ||
+	    lkl_cpu_owner(nr) != owner)
 		return;
+#ifndef CONFIG_LKL_SMP
+	if (lkl_cpu_self() == 0)
+		lkl_cpu_pf_task_snapshot();
+#endif
 	now = lkl_pf_now_ns();
 	if (!lkl_pf_on(now) ||
 	    cmpxchg_relaxed(&pf_poll_owner[nr], owner, 0) != owner)

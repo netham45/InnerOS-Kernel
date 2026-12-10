@@ -379,6 +379,12 @@ struct lkl_cpu {
 	int owner_pid;
 	char owner_comm[16];
 	unsigned long owner_work_func;
+#if defined(LKL_PF) && LKL_PF
+	/* Published by the holder, never followed through a remote task pointer. */
+	int pf_owner_pid;
+	unsigned int pf_owner_state, pf_owner_key;
+	char pf_owner_comm[16];
+#endif
 	/*
 	 * Always-on lease accounting (see lkl_cpu_acct_hold_begin()): TSC of
 	 * the current hold's outermost acquisition, and the hold kind + 1
@@ -397,6 +403,30 @@ struct lkl_cpu {
 	/* semaphore used for shutdown */
 	struct lkl_sem *shutdown_sem;
 } cpu;
+
+#if defined(LKL_PF) && LKL_PF
+/* Only the lease holder calls this: its own task cannot exit underneath it.
+ * Readers outside the lease may see mixed fields, but never a dangling task. */
+static void lkl_cpu_pf_task_snapshot(void)
+{
+	struct thread_info *ti = current_thread_info();
+	struct task_struct *task = ti ? READ_ONCE(ti->task) : NULL;
+	size_t i;
+
+	if (!task) {
+		WRITE_ONCE(cpu.pf_owner_pid, 0);
+		WRITE_ONCE(cpu.pf_owner_state, 0);
+		WRITE_ONCE(cpu.pf_owner_key, 0);
+		WRITE_ONCE(cpu.pf_owner_comm[0], 0);
+		return;
+	}
+	WRITE_ONCE(cpu.pf_owner_pid, READ_ONCE(task->pid));
+	WRITE_ONCE(cpu.pf_owner_state, READ_ONCE(task->__state));
+	WRITE_ONCE(cpu.pf_owner_key, READ_ONCE(task->thread.acct_key));
+	for (i = 0; i < sizeof(cpu.pf_owner_comm); i++)
+		WRITE_ONCE(cpu.pf_owner_comm[i], READ_ONCE(task->comm[i]));
+}
+#endif
 
 static struct lkl_cpu_acct_mn cpu_acct_mn = { .version = 1 };
 

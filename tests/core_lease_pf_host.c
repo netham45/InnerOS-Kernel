@@ -9,7 +9,7 @@
 
 static lkl_u64 now_ns, passes;
 static int native_state = 4, snapshot_busy, request_busy, pending_request;
-static unsigned requests, cancellations, scans;
+static unsigned requests, cancellations;
 static struct k_lease_stack_ring sample_ring;
 static char output[16384];
 static size_t output_len;
@@ -73,17 +73,6 @@ int lkl_cpu_samples_snapshot_cpu(unsigned int cpu, lkl_u64 seen,
             sample_ring.ring[(sample_ring.wr - 1) % LEASE_STACK_RING];
     return 0;
 }
-unsigned lkl_host_thread_stack_scan(void *td, lkl_u64 lo, lkl_u64 hi,
-                                     lkl_u64 *out, unsigned max)
-{
-    (void)td; (void)hi;
-    scans++;
-    if (max < 2)
-        return 0;
-    out[0] = lo + 16;
-    out[1] = lo + 32;
-    return 2;
-}
 
 static unsigned occurrences(const char *needle)
 {
@@ -113,7 +102,7 @@ static void reset(void)
     passes = 5;
     native_state = 4;
     snapshot_busy = request_busy = pending_request = 0;
-    requests = cancellations = scans = 0;
+    requests = cancellations = 0;
 }
 static void sample(struct k_peek p, lkl_u64 delta_ns)
 {
@@ -161,8 +150,14 @@ int main(void)
     sample(holder(0x66, 100), 0);
     sample(holder(0x66, 4900), 10000000);
     CHECK(strstr(output, "desched_ms=10 blocked_ms=0") != NULL);
-    CHECK(scans == 1 && strstr(output, "pcs=10,20,0,0,0") != NULL);
-    CHECK(requests == 0);
+    CHECK(requests == 1 && occurrences("lease-long-stack") == 0);
+    pending_request = 0; /* owner resumes and samples its own stack */
+    sample_ring.ring[0].n = 2;
+    sample_ring.ring[0].pc[0] = (lkl_u64)(unsigned long)__core_text_start + 16;
+    sample_ring.ring[0].pc[1] = (lkl_u64)(unsigned long)__core_text_start + 32;
+    sample_ring.wr = 1;
+    sample(holder(0x66, 4910), 10000000);
+    CHECK(strstr(output, "pcs=10,20,0,0,0") != NULL);
 
     reset();
     native_state = 1; /* firmware INHIBITED */

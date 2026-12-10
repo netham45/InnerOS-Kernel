@@ -28,6 +28,12 @@ class Prof(unittest.TestCase):
     def test_prof_smp(self):
         self.run_prof('-DLKL_SMP=1')
 
+    def test_prof_pf(self):
+        self.run_prof('-DLKL_PF=1')
+
+    def test_prof_pf_smp(self):
+        self.run_prof('-DLKL_PF=1', '-DLKL_SMP=1')
+
     def test_blob_flags_compile(self):
         subprocess.run(['gcc', '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror', '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-fPIC', '-mno-red-zone', '-mno-mmx', '-mno-sse', '-mno-sse2', '-mno-avx',
                         '-msoft-float', '-DLKL_CORE_TEST=0', '-DLKL_TARGET_PS5=1', '-DLKL_PROF_GROUPS=63', '-DLKL_SWTRACE=1', '-DLKL_EPT_PROBE=1', *INC, '-c', 'core/target/ps5/ps5_prof.c', '-o', '/dev/null'], check=True, cwd=ROOT)

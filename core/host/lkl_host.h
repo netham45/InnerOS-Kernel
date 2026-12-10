@@ -170,7 +170,6 @@ void lkl_target_ps5_cpu_policy(int game);
  * and 14.4), or -1 when @td is not a plausible thread / the host layer is down.  A lock-free read of one int through the kabi offset thread_td_state: struct thread memory is
  * UMA_ZONE_NOFREE on every tier, so a thread that exits meanwhile is still readable (the value is then stale, never a fault); no kernel symbol, no import. */
 int lkl_host_thread_runstate(void *td);
-unsigned lkl_host_thread_stack_scan(void *td, lkl_u64 lo, lkl_u64 hi, lkl_u64 *out, unsigned max);   /* host_thread.c: probable code addresses in the saved kernel stack of a NOT running thread (the profiler) */
 /* LKL_TARGET_TRACK_LEAVERS targets (the PS5 finalizer): 0 once every kthread that ever ran in this host layer has left the blob's text for good
  * (see host_thread.c, "Leavers"); LKL_EBUSY after timeout_ms.  Callable after lkl_host_fini; trivially 0 where the target does not track. */
 int lkl_host_leavers_gone(lkl_u32 timeout_ms);
