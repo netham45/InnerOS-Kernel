@@ -235,7 +235,7 @@ int lkl_target_pt_claim_kva(unsigned long long kva, unsigned long long bytes, in
 void lkl_target_pt_drop_kva(unsigned pages);
 #endif
 int  lkl_target_kva_precheck(unsigned long long bytes);                                                 /* LKL_TARGET_RAM_DONATION: called BEFORE kva_alloc(bytes): would growing the kernel KVA by up to `bytes` (the kernel pre-creates a page-table page per 2 MiB of new KVA) drain the page-table pool below its floor? 0 ok, -1 refuse (BOOT fails with ENOMEM, step 7) */
-int  lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva);                                 /* LKL_TARGET_RAM_DONATION: 1 = use the arena, 0 = RAM is the DMAP view at *kva (nothing to map), -1 = the DMAP view was asked for and cannot be honoured */
+int  lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva);                                 /* LKL_TARGET_RAM_DONATION: 1 = use arena, 0 = DMAP RAM at *kva, negative = refuse BOOT (-ENOMEM when the mandatory private PT reserve is unavailable) */
 void lkl_target_ram_quiesce_begin(void);                                                               /* reject new GPU GETs before checking outstanding loans */
 int lkl_target_ram_quiesce(void);                                                                      /* 0 = the guest's RAM may be released; EBUSY = an app that holds mappings of it has not quiesced yet (HALT waits, bounded, then returns EBUSY) */
 void lkl_target_ram_revoke(void);                                                                       /* the guest's RAM is about to be released: remove every mapping of it outside the core (exports into the app's pmap) */

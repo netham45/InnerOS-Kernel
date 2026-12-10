@@ -4608,7 +4608,7 @@ static void test_leaf_projection(void)
     CHECK(mm_map_g(mm, 0, LB + 0x10000, 4, 0, R) == 0 && leaf_pde(pm, LB) == 0 && hw_access(pm, LB + 0x10000) == R && hw_access(pm, LB + 0x20000) == 0 && pm->resident == 1 && VIOLATIONS() == 0);
     CHECK(mm_revoke(mm, LKL_MM_PROJECT_UNMAP, LB, MB2, 0) == 0 && pm->resident == 0);
     /* the pool: a leaf needs the PDP/PD pages it lacks from Sony's pool and is refused (EAGAIN, nothing installed) below the floor; shortage injection likewise */
-    pool_setup(4096, PS5_PTPOOL_FLOOR);
+    pool_setup(4096, PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN);
     CHECK(mm_map2m(mm, LB + (3ull << 30), 0, R | W) == -11 && leaf_pde(pm, LB + (3ull << 30)) == 0);
     pool_setup(4096, PS5_PTPOOL_FLOOR + 2000);
     lkl_mm_test_shortage(1);
