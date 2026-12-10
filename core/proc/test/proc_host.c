@@ -28,6 +28,9 @@
 #include "../mm/lkl_mm.h"
 #include "mock_bsd.h"
 #include "proc_internal.h"
+#ifdef PROC_TEST_PF_EXIT_RACE
+#include "lkl_pf.h"
+#endif
 
 static int g_failed, g_checks;
 #define CHECK(c) do { g_checks++; if (!(c)) { g_failed++; fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -1002,7 +1005,15 @@ int lkl_external_task_fast_recheck(void *t) { (void)t; return -11; }
 int lkl_external_task_fast_ident(void *t, unsigned int nr, unsigned long long *r) { (void)t; (void)nr; (void)r; return 1; }   /* identity table: never reached while it is not enabled */
 void lkl_external_ident_enable(int on) { (void)on; }
 int lkl_external_task_fast_futex_wake(void *t, unsigned long a, unsigned long long *r) { (void)t; (void)a; (void)r; return 1; }
-int lkl_host_thread_runstate(void *td) { (void)td; return 1; }
+int lkl_host_thread_runstate(void *td)
+{
+    (void)td;
+#ifdef PROC_TEST_PF_EXIT_RACE
+    return LKL_TARGET_TDS_RUNNING;
+#else
+    return 1;
+#endif
+}
 int lkl_external_task_phase(void *t, unsigned long long *s) { (void)t; if (s) *s = 0; return 4; }          /* proc_core.c lkl_proc_ept_probe (profiler endpoint probe) */
 void lkl_external_futex_fast_enable(int on) { (void)on; }
 int lkl_external_futex_fast_supported(void) { return 1; }
@@ -3664,6 +3675,156 @@ static void t_native_vm_retry(void)
 }
 #endif
 
+#ifdef PROC_TEST_PF_EXIT_RACE
+/* The real PF endpoint walker runs on a raw sampler thread. Pause after
+ * resolving td_emuldata, let the endpoint exit and unlink, then resume its
+ * ktask read while tdfind still holds the native process mutex. */
+static pthread_mutex_t pf_sample_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pf_sample_c = PTHREAD_COND_INITIALIZER;
+static void *pf_sample_td;
+static int pf_sample_entered, pf_sample_resume;
+extern void lkl_proc_pf_sample(uint64_t tick);
+
+uint64_t lkl_pf_now_ns(void) { return 1; }
+uint64_t lkl_pf_tsc_ns(uint64_t tsc) { (void)tsc; return 1; }
+uint32_t lkl_pf_btid(void) { return 0; }
+void lkl_pf_thread_cpu_tick(unsigned role) { (void)role; }
+uint32_t lkl_pf_td_tid(unsigned long td) { (void)td; return 0; }
+int lkl_pf_active(void) { return 0; }
+int lkl_pf_on(uint64_t t) { (void)t; return 1; }
+uint64_t lkl_pf_window(uint64_t t) { (void)t; return 0; }
+int lkl_pf_target_for(const struct lkl_ktask *kt) { (void)kt; return 0; }
+long lkl_ext_user_syscall_pf(void *task, struct lkl_vec_regs *regs,
+                             struct lkl_pf_sys_stages *pf)
+{ (void)pf; return lkl_ext_user_syscall(task, regs); }
+long lkl_ext_user_page_fault_pf(void *task, lkl_u64 address, lkl_u32 error_code,
+                                struct lkl_vec_regs *regs, struct lkl_pf_fault *pf)
+{ (void)pf; return lkl_ext_user_page_fault(task, address, error_code, regs); }
+int lkl_pf_target_td(void *td) { (void)td; return 0; }
+int lkl_pf_current_target(void) { return 0; }
+void lkl_pf_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
+                uint64_t a, uint64_t b, uint64_t c)
+{ (void)kind; (void)tid; (void)t0; (void)t1; (void)a; (void)b; (void)c; }
+int lkl_pf_sample_bundle(uint64_t t0, uint64_t t1, unsigned ordinal, int error)
+{ (void)t0; (void)t1; (void)ordinal; (void)error; return 1; }
+void lkl_pf_sample_drop(uint64_t t, unsigned count) { (void)t; (void)count; }
+uint64_t lkl_pf_path(uint64_t t, const char *path)
+{ (void)t; (void)path; return 0; }
+
+void proc_test_pf_after_ktask(void *td)
+{
+    if (td != pf_sample_td)
+        return;
+    pthread_mutex_lock(&pf_sample_m);
+    pf_sample_entered = 1;
+    pthread_cond_broadcast(&pf_sample_c);
+    while (!pf_sample_resume)
+        pthread_cond_wait(&pf_sample_c, &pf_sample_m);
+    pthread_mutex_unlock(&pf_sample_m);
+}
+
+static atomic_int pf_snapshot_stop, pf_snapshot_passes;
+
+static void *pf_snapshot_main(void *unused)
+{
+    struct lkl_snap_task tasks[32];
+
+    (void)unused;
+    while (!atomic_load(&pf_snapshot_stop)) {
+        lkl_proc_snapshot_tasks(tasks, 32);
+        atomic_fetch_add(&pf_snapshot_passes, 1);
+        usleep(1000);
+    }
+    return NULL;
+}
+
+static void *pf_sample_main(void *unused)
+{
+    (void)unused;
+    lkl_proc_pf_sample(lkl_pf_now_ns());
+    return NULL;
+}
+
+static void t_pf_exit_race(void)
+{
+    struct mproc *init = start_init(), *child;
+    struct lkl_eproc *pr;
+    struct lkl_endpoint *ep = NULL;
+    unsigned long long child_tid = 0;
+    struct ucmd exit_cmd;
+    pthread_t sample;
+
+    user_cmd(init, 56, 0, &child_tid);
+    child = mp_by_lpid_wait((int)child_tid);
+    CHECK(child != NULL);
+    if (!child)
+        return;
+    pf_sample_td = &child->t;
+    CHECK_EQ(pthread_create(&sample, NULL, pf_sample_main, NULL), 0);
+    pthread_mutex_lock(&pf_sample_m);
+    for (int i = 0; i < 5000 && !pf_sample_entered; i++) {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_nsec += 1000000;
+        if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
+        pthread_cond_timedwait(&pf_sample_c, &pf_sample_m, &until);
+    }
+    CHECK(pf_sample_entered);
+    pthread_mutex_unlock(&pf_sample_m);
+    proc_lock();
+    for (pr = proc_g.live; pr && !ep; pr = pr->next)
+        for (struct lkl_endpoint *candidate = pr->eps; candidate; candidate = candidate->enext)
+            if (candidate->td == &child->t) { ep = candidate; break; }
+    CHECK(ep != NULL);
+    if (ep)
+        CHECK_EQ(__atomic_load_n(&ep->refs, __ATOMIC_ACQUIRE), 2);
+    proc_unlock();
+    ucmd_start(&exit_cmd, child, 231, 0);
+    for (int i = 0; i < 5000; i++) {
+        int linked = 0;
+        proc_lock();
+        for (pr = proc_g.live; pr; pr = pr->next)
+            for (struct lkl_endpoint *candidate = pr->eps; candidate; candidate = candidate->enext)
+                linked |= candidate->td == &child->t;
+        proc_unlock();
+        if (!linked) break;
+        usleep(1000);
+    }
+    usleep(10000); /* old walker: endpoint_exit has freed kt despite tdfind's proc mutex */
+    pthread_mutex_lock(&pf_sample_m);
+    pf_sample_resume = 1;
+    pthread_cond_broadcast(&pf_sample_c);
+    pthread_mutex_unlock(&pf_sample_m);
+    pthread_join(sample, NULL);
+    ucmd_join(&exit_cmd);
+    wait_reaped(1);
+    /* Window-open and printer snapshots run on raw host threads while
+     * successive children exit; exercise the real two-phase core snapshot
+     * with its endpoint pins and checked guest handle queries. */
+    atomic_store(&pf_snapshot_stop, 0);
+    atomic_store(&pf_snapshot_passes, 0);
+    CHECK_EQ(pthread_create(&sample, NULL, pf_snapshot_main, NULL), 0);
+    for (int i = 0; i < 32; i++) {
+        unsigned long long pid = 0;
+        struct mproc *next;
+
+        user_cmd(init, 56, 0, &pid);
+        next = mp_by_lpid_wait((int)pid);
+        CHECK(next != NULL);
+        if (next)
+            user_cmd(next, 231, 0, NULL);
+        wait_reaped(1);
+    }
+    atomic_store(&pf_snapshot_stop, 1);
+    pthread_join(sample, NULL);
+    CHECK(atomic_load(&pf_snapshot_passes) > 0);
+    user_cmd(init, 231, 0, NULL);
+    wait_reaped(0);
+    CHECK_EQ(lkl_proc_fini(), 0);
+    CHECK_EQ(g_mem_out, 0);
+}
+#endif
+
 int main(void)
 {
     mock_fill_kabi(&lkl_core_kabi);
@@ -3710,6 +3871,16 @@ int main(void)
     CHECK_EQ(lkl_vec_linux64_finish((uint8_t *)&g_linux_vec, (uint8_t *)g_linux_table, 600), 0);
     g_cfg.host_ops = &g_hops; g_cfg.linux64_vec = &g_linux_vec; g_cfg.proc_vec_inc = vec_inc; g_cfg.proc_vec_dec = vec_dec;
     g_boot_td.td_ucred = (void *)0xC0DE; g_cfg.boot_td = &g_boot_td; g_cfg.on_pid1_exit = on_pid1_exit;
+#ifdef PROC_TEST_PF_EXIT_RACE
+    t_pf_exit_race();
+    for (int i = 0; i < 5000 && (atomic_load(&g_user_threads) != 0 || atomic_load(&g_kthreads_live) != 0); i++) usleep(1000);
+    CHECK_EQ(atomic_load(&g_user_threads), 0);
+    CHECK_EQ(atomic_load(&g_kthreads_live), 0);
+    if (atomic_load(&g_user_threads) == 0 && atomic_load(&g_kthreads_live) == 0)
+        arena_free_all();
+    printf("core/proc PF exit race: %d checks, %d failed\n", g_checks, g_failed);
+    return g_failed ? 1 : 0;
+#endif
     (void)g_spawn_td_storage;
 #ifdef PROC_RETRY_TEST_ONLY
     t_native_vm_retry();

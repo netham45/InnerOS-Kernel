@@ -138,7 +138,10 @@ lkl_proc_ept_probe(struct lkl_ept_probe *out)
 void
 lkl_proc_pf_sample(uint64_t tick)
 {
-    static struct lkl_native_thread targets[LKL_EPT_PROBE_MAX];
+    static struct {
+        struct lkl_native_thread native;
+        struct lkl_endpoint *ep;
+    } targets[LKL_EPT_PROBE_MAX];
     const u32 running = LKL_TARGET_TDS_RUNNING;
     struct lkl_eproc *pr;
     struct lkl_endpoint *ep;
@@ -155,18 +158,19 @@ lkl_proc_pf_sample(uint64_t tick)
             if (td == NULL || ep->magic != LKL_EP_MAGIC ||
                 (u32)lkl_host_thread_runstate(td) != running)
                 continue;
-            targets[n].td = ep->kt.native.td;
-            targets[n].tid = ep->kt.native.tid;
-            targets[n].pid = ep->kt.native.pid;
-            targets[n].cookie = ep->kt.native.cookie;
+            targets[n].native = ep->kt.native;
+            targets[n].ep = ep;
+            __atomic_add_fetch(&ep->refs, 1, __ATOMIC_ACQ_REL);
             n++;
         }
     proc_unlock();
 
-    /* Pin only the running candidates before reading their native stacks.
-     * Do not nest the registry lock with tdfind or any append. */
+    /* The registry pins its links, not the endpoints after proc_unlock().
+     * A dying native thread can unlink and free its ktask while tdfind
+     * still holds the native process mutex. Pin candidates under the
+     * registry lock, then use tdfind without nesting the two locks. */
     for (i = 0; i < n; i++) {
-        const struct lkl_native_thread *id = &targets[i];
+        const struct lkl_native_thread *id = &targets[i].native;
         void *p, *tf, *td;
         struct lkl_ktask *kt;
         u64 rip = 0, rsp = 0, last_rip = 0, last_rsp = 0, stamp, flags = 0;
@@ -175,9 +179,13 @@ lkl_proc_pf_sample(uint64_t tick)
         uint64_t t;
 
         if (id->tid == 0 || !(p = vec_native_lock(id)))
-            continue;
+            goto done;
         td = id->td;
         kt = vec_ktask_of(td);
+#ifdef PROC_TEST_PF_EXIT_RACE
+        extern void proc_test_pf_after_ktask(void *td);
+        proc_test_pf_after_ktask(td);
+#endif
         if (!vec_usable(kt) || kt->linux_tid <= 0)
             goto unlock;
         cpu = __atomic_load_n(&FLD32(td, VK->thread_td_oncpu), __ATOMIC_RELAXED);
@@ -231,6 +239,8 @@ unlock:
                        flags | ((u64)(cpu + 1) << 8), ((u64)id->tid << 32) | tgid);
             lkl_pf_rec(LKL_PF_CPU_PC_STATE, tid, t, t, flags & 1 ? rsp : 0, last_rip, last_rsp);
         }
+done:
+        proc_ep_put(targets[i].ep);
     }
 }
 #endif

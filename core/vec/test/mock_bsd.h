@@ -75,6 +75,15 @@ struct vm_page { char pad[56]; uint64_t phys_addr; };
 struct pcpu { void *pc_curthread; int pc_cpuid; };
 struct fork_req { int fr_flags, fr_pages; int *fr_pidp; struct proc **fr_procp; int *fr_pd_fd; int fr_pd_flags; void *fr_pd_fcaps; int fr_flags2; };
 struct file { void *f_pad[4]; void *f_data; };
+struct sockbuf {
+    unsigned sb_state, sb_flags;
+    void *sb_acc;
+    unsigned sb_ccc, sb_mbcnt, sb_hiwat, sb_lowat, sb_mbmax;
+};
+struct socket {
+    struct sockbuf so_rcv, so_snd;
+    unsigned so_state, so_error, so_oobmark;
+};
 struct msghdr { char m[48]; };
 struct iovec { void *iov_base; size_t iov_len; };
 struct sockaddr_in { char s[16]; };
