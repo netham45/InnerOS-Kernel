@@ -3215,11 +3215,11 @@ static void test_ptpool(void)
     CHECK(ps5_ptres_plan(0x700000000ull, 4ull << 20, &reserve_plan) == 0);
     memset(fake_text + 0x39afd90ull + (unsigned long long)PS5_PT_EXT_DOMAIN * 0x68, 0, 0x68);
     CHECK(ps5_ptres_install(&reserve_plan) == 0);
-    pool_setup(2000, PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN + 1);
+    pool_setup(2000, PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN + PS5_PTPOOL_UPPER_HEADROOM + 1);
     CHECK(mm_map_g(mm, 0, GV(2), 8, NIB(R, R, R, R), R) == -11 && pvm[0]->pmap.resident == 0);
-    pool_setup(2000, PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN + 2);
+    pool_setup(2000, PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN + PS5_PTPOOL_UPPER_HEADROOM + 2);
     CHECK(mm_map_g(mm, 0, GV(2), 8, NIB(R, R, R, R), R) == 0 && pvm[0]->pmap.resident == 1);
-    pool_setup(2000, PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN);
+    pool_setup(2000, PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN + PS5_PTPOOL_UPPER_HEADROOM);
     ps5_ptpool_stats_get(&st0);
     CHECK(mm_map_g(mm, 0, GV(3), 12, NIB(R, R, R, R), R) == 0 && pvm[0]->pmap.resident == 2);
     ps5_ptpool_stats_get(&st1);
