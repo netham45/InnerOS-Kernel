@@ -67,8 +67,11 @@ def loader():
         collector = AckCollector(HOST, path, connect_window=2, connect_interval=1,
                                  connect_timeout=1, silence=120, follow=True)
         collector.start()
+        connected = False
         while collector.is_alive() and not stop.wait(1):
-            pass
+            if collector.connected and not connected:
+                connected = True
+                record(9634, state="connected", attempt=attempts, data_bytes=path.stat().st_size)
         if collector.is_alive():
             collector.cancel()
         collector.join()
@@ -99,8 +102,19 @@ def main():
                                       COOKIE, str(RUN), LOGIN], stdout=out, stderr=out)
             record(9640, state="starting", pid=child.pid,
                    data_bytes=(RUN / "manager-ws.log").stat().st_size if (RUN / "manager-ws.log").exists() else 0)
+            connected = False
+            attempts = 0
             while child.poll() is None and not stop.wait(1):
-                pass
+                ready = (RUN / "native-ready.json").exists()
+                if ready != connected:
+                    connected = ready
+                    record(9640, state="connected" if ready else "retrying",
+                           data_bytes=(RUN / "manager-ws.log").stat().st_size)
+                elif not ready:
+                    attempts += 1
+                    if attempts % 5 == 0:
+                        record(9640, state="retrying", attempt=attempts,
+                               data_bytes=(RUN / "manager-ws.log").stat().st_size)
             if child.poll() is None:
                 child.terminate()
             result = child.wait()

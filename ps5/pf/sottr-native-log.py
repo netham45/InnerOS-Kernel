@@ -162,7 +162,7 @@ def reauthenticate(manager, login, cookie_path):
     request = Request(f"{manager.scheme}://{manager.netloc}/api/login",
                       data=login.read_bytes(),
                       headers={"X-InnerOS": "1", "Content-Type": "application/json"})
-    with urlopen(request, timeout=6) as response:
+    with urlopen(request, timeout=2) as response:
         cookies = SimpleCookie()
         for header in response.headers.get_all("Set-Cookie", []):
             cookies.load(header)
@@ -289,8 +289,8 @@ def main():
                         raise ValueError("manager cookie not found and no login JSON provided")
                     try:
                         reauthenticate(args.manager, args.login, args.cookie)
-                    except (OSError, HTTPError, ValueError):
-                        print("manager login unavailable; retrying", flush=True)
+                    except (OSError, HTTPError, ValueError) as error:
+                        print(f"manager login unavailable ({type(error).__name__}); retrying", flush=True)
                         time.sleep(1)
                     continue
                 # A new manager process starts its sequence over; asking from
