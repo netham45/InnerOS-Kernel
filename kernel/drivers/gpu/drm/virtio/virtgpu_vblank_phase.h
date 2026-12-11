@@ -23,6 +23,13 @@ static inline u64 virtio_gpu_vblank_rearm(u64 phase, u64 last_counted, u64 perio
 	return phase + (virtio_gpu_vblank_should_count(phase, last_counted, period) ?
 			0 : period);
 }
+/* A VideoOut notification may arrive just before every timer expiry. Never
+ * postpone an already armed IRQ on rephase: otherwise repeated notifications
+ * can starve DRM's armed page-flip events indefinitely. */
+static inline u64 virtio_gpu_vblank_advance(u64 expiry, u64 candidate)
+{
+	return expiry && expiry <= candidate ? expiry : candidate;
+}
 
 /* Capture the armed slot before hrtimer_forward_now() skips overdue slots.
  * A worker can also have rearmed the next (future) expiry while the old

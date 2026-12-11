@@ -166,9 +166,14 @@ void virtio_gpu_vblank_phase_update(struct virtio_gpu_device *vgdev, u64 stamp)
 			pf_drm_mark(LKL_PF_DRM_VBLANK_PHASE, (u64)error, stamp, phase);
 		}
 #endif
-		hrtimer_start(&output->vblank_timer,
-			      ns_to_ktime(virtio_gpu_vblank_rearm(phase,
-			      output->vblank_counted_ns, period)), HRTIMER_MODE_ABS);
+		{
+			u64 armed = ktime_to_ns(hrtimer_get_expires(&output->vblank_timer));
+			u64 next = virtio_gpu_vblank_rearm(phase, output->vblank_counted_ns, period);
+
+			next = virtio_gpu_vblank_advance(armed, next);
+			if (next != armed)
+				hrtimer_start(&output->vblank_timer, ns_to_ktime(next), HRTIMER_MODE_ABS);
+		}
 		spin_unlock_irqrestore(&output->vblank_phase_lock, flags);
 	}
 }

@@ -22,6 +22,22 @@ int main(void)
     assert(virtio_gpu_vblank_rearm(anchor + v, anchor + v, v) == anchor + 2 * v);
     assert(virtio_gpu_vblank_rearm(anchor + v + 300000, anchor + v, v) ==
            anchor + 2 * v + 300000);
+    /* Continuous VideoOut notifications must not move a pending timer
+     * farther into the future and starve a no-flush commit's flip event. */
+    assert(virtio_gpu_vblank_advance(0, anchor + v) == anchor + v);
+    assert(virtio_gpu_vblank_advance(anchor + v, anchor + 2 * v) == anchor + v);
+    assert(virtio_gpu_vblank_advance(anchor + 2 * v, anchor + v) == anchor + v);
+    {
+        u64 expiry = anchor + v;
+        for (u64 slot = 1; slot < 120; ++slot) {
+            u64 notification = anchor + slot * v - 1000;
+            u64 proposed = virtio_gpu_vblank_rearm(
+                virtio_gpu_vblank_last(anchor, notification, v), anchor + (slot - 1) * v, v);
+            expiry = virtio_gpu_vblank_advance(expiry, proposed);
+            assert(expiry <= anchor + slot * v);
+            expiry = anchor + (slot + 1) * v; /* timer fired; callback rearmed */
+        }
+    }
     /* The callback may run after N+1 even though N was armed. One precise
      * timestamp lets pinned drm_update_vblank_count() advance all elapsed
      * periods in one call (max_vblank_count=0, framedur_ns=period). */
