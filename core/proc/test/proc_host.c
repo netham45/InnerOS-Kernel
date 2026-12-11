@@ -955,6 +955,7 @@ static void (*g_exec_hook)(const char *path);
 static _Atomic int c_umh_prepare, c_umh_exec_done; static _Atomic int g_umh_prepare_rc;
 static const struct lkl_et_umh_ops *g_umh_ops; static _Atomic int g_umh_regs;
 static _Atomic int g_umh_done_n; static int g_umh_rv[32]; static struct lkl_umh_req *g_umh_req[32];
+int lkl_ext_user_umip_ldt(void *task) { (void)task; return 0; }
 int lkl_ext_user_register_umh_ops(const struct lkl_et_umh_ops *ops) { g_umh_ops = ops; if (ops) atomic_fetch_add(&g_umh_regs, 1); return 0; }
 long lkl_ext_user_exec(void *h, const char *path, const char *const argv[], const char *const envp[]);
 long lkl_umh_exec(void *h, struct lkl_umh_req *req, const char *const argv[], const char *const envp[])
