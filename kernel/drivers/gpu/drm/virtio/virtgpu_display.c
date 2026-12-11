@@ -63,12 +63,18 @@
  * still releases KWin immediately, but its presentation timestamp is the
  * latest actual point on that grid rather than the flush-answer time. */
 
+/* Bounded boot trace: distinguish an unarmed commit, a disabled vblank,
+ * and an armed event whose timer never delivers. Console is network-forwarded. */
+static atomic_t virtio_gpu_flip_trace = ATOMIC_INIT(0);
+static atomic_t virtio_gpu_vblank_trace = ATOMIC_INIT(0);
+static atomic_t virtio_gpu_vblank_state_trace = ATOMIC_INIT(0);
+
 static enum hrtimer_restart virtio_gpu_vblank_simulate(struct hrtimer *timer)
 {
 	struct virtio_gpu_output *output = container_of(timer, struct virtio_gpu_output, vblank_timer);
 	unsigned long flags;
 	u64 first, latest, period;
-	bool deliver;
+	bool deliver, handled = false;
 
 	spin_lock_irqsave(&output->vblank_delivery_lock, flags);
 	spin_lock(&output->vblank_phase_lock);
@@ -93,7 +99,13 @@ static enum hrtimer_restart virtio_gpu_vblank_simulate(struct hrtimer *timer)
 	}
 	spin_unlock(&output->vblank_phase_lock);
 	if (deliver)
-		drm_crtc_handle_vblank(&output->crtc);
+		handled = drm_crtc_handle_vblank(&output->crtc);
+	if (atomic_inc_return(&virtio_gpu_vblank_trace) <= 32)
+		pr_info("virtgpu-vblank irq crtc=%d deliver=%d handled=%d first=%llu latest=%llu counted=%llu period=%llu enabled=%d timer=%d\n",
+			output->index, deliver, handled, first, latest,
+			output->vblank_counted_ns, period,
+			READ_ONCE(drm_crtc_vblank_crtc(&output->crtc)->enabled),
+			READ_ONCE(output->vblank_timer_on));
 	spin_unlock_irqrestore(&output->vblank_delivery_lock, flags);
 	return READ_ONCE(output->vblank_timer_on) ? HRTIMER_RESTART : HRTIMER_NORESTART;
 }
@@ -118,6 +130,10 @@ static int virtio_gpu_enable_vblank(struct drm_crtc *crtc)
 	WRITE_ONCE(output->vblank_timer_on, true);
 	hrtimer_start(&output->vblank_timer, ns_to_ktime((phase ? phase : now_ns) + period), HRTIMER_MODE_ABS);
 	spin_unlock_irqrestore(&output->vblank_phase_lock, flags);
+	if (atomic_inc_return(&virtio_gpu_vblank_state_trace) <= 32)
+		pr_info("virtgpu-vblank enable crtc=%d now=%llu period=%llu expiry=%llu\n",
+			output->index, now_ns, period,
+			(u64)ktime_to_ns(hrtimer_get_expires(&output->vblank_timer)));
 	return 0;
 }
 
@@ -134,6 +150,9 @@ static void virtio_gpu_disable_vblank(struct drm_crtc *crtc)
 	 * RESTART, its next invocation observes timer_on=false and stops
 	 * without issuing a vblank; teardown cancels synchronously. */
 	hrtimer_try_to_cancel(&output->vblank_timer);
+	if (atomic_inc_return(&virtio_gpu_vblank_state_trace) <= 32)
+		pr_info("virtgpu-vblank disable crtc=%d now=%llu\n",
+			output->index, ktime_get_ns());
 }
 
 void virtio_gpu_vblank_phase_update(struct virtio_gpu_device *vgdev, u64 stamp)
@@ -293,6 +312,9 @@ static void virtio_gpu_flip_done(struct dma_fence *fence, struct dma_fence_cb *c
 	u64 phase = virtio_gpu_vblank_last(stamp, now_ns, period);
 	unsigned long flags;
 
+	if (atomic_read(&virtio_gpu_flip_trace) <= 32)
+		pr_info("virtgpu-flip fence crtc=%d event=%d now=%llu\n",
+			output->index, !!event, now_ns);
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
 	if (event) {
 		ktime_t counted_time;
@@ -334,6 +356,10 @@ static void virtio_gpu_crtc_atomic_flush(struct drm_crtc *crtc,
 									  crtc);
 	struct virtio_gpu_output *output = drm_crtc_to_virtio_gpu_output(crtc);
 	struct virtio_gpu_fence *fence = output->flip_fence;
+	bool had_event = !!crtc_state->event;
+	bool had_fence = !!fence;
+	char path = 'n';
+	int trace = atomic_inc_return(&virtio_gpu_flip_trace);
 
 	/*
 	 * The primary plane issued a fenced flush for this commit. The event
@@ -347,6 +373,7 @@ static void virtio_gpu_crtc_atomic_flush(struct drm_crtc *crtc,
 			fence->flip_crtc = crtc;
 			fence->flip_event = crtc_state->event;
 			crtc_state->event = NULL;
+			path = 'f';
 			if (dma_fence_add_callback(&fence->f, &fence->flip_cb,
 						   virtio_gpu_flip_done))
 				virtio_gpu_flip_done(&fence->f, &fence->flip_cb);
@@ -360,14 +387,25 @@ static void virtio_gpu_crtc_atomic_flush(struct drm_crtc *crtc,
 	 * arms its event for the next timer vblank or sends it if unavailable.
 	 */
 	if (crtc_state->event) {
+		path = 'a';
 		spin_lock_irq(&crtc->dev->event_lock);
-		if (drm_crtc_vblank_get(crtc) != 0)
+		if (drm_crtc_vblank_get(crtc) != 0) {
 			drm_crtc_send_vblank_event(crtc, crtc_state->event);
-		else
+			path = 'i';
+		} else {
 			drm_crtc_arm_vblank_event(crtc, crtc_state->event);
+			path = 'v';
+		}
 		crtc_state->event = NULL;
 		spin_unlock_irq(&crtc->dev->event_lock);
 	}
+	if (trace <= 32)
+		pr_info("virtgpu-flip commit=%d crtc=%d active=%d fence=%d event=%d path=%c enabled=%d timer=%d expiry=%llu now=%llu vblank_irqs=%d\n",
+			trace, output->index, crtc_state->active, had_fence, had_event,
+			path, READ_ONCE(drm_crtc_vblank_crtc(crtc)->enabled),
+			READ_ONCE(output->vblank_timer_on),
+			(u64)ktime_to_ns(hrtimer_get_expires(&output->vblank_timer)),
+			ktime_get_ns(), atomic_read(&virtio_gpu_vblank_trace));
 }
 
 static const struct drm_crtc_helper_funcs virtio_gpu_crtc_helper_funcs = {
