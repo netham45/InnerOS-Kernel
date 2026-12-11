@@ -254,12 +254,42 @@ lkl_host_anchor_td(void)
     return g_anchor_td;
 }
 
+
+void *
+lkl_host_thread_pin(void *td)
+{
+    u32 tid;
+    void *locked;
+
+    if (!td || !host_kabi || !host_ki || !HK(tdfind))
+        return NULL;
+    tid = host_rec_tid_for_td(td);
+    if (!tid || !(locked = HK(tdfind)((int)tid, -1)))
+        return NULL;
+    if (locked == td && *(u32 *)((char *)locked + host_kabi->thread_td_tid) == tid)
+        return *(void **)((char *)locked + host_kabi->thread_td_proc);
+    lkl_host_thread_unpin(*(void **)((char *)locked + host_kabi->thread_td_proc));
+    return NULL;
+}
+
+void
+lkl_host_thread_unpin(void *proc)
+{
+    void *lock = (char *)proc + host_kabi->proc_p_mtx + host_kabi->mtx_mtx_lock;
+    HK(mtx_unlock_flags_)(lock, 0, "lkl-prof", 0);
+}
+
 int
 lkl_host_thread_runstate(void *td)
 {
-    if (td == NULL || host_kabi == NULL || ((unsigned long)td & 7ul) != 0)
+    void *proc = lkl_host_thread_pin(td);
+    int state;
+
+    if (!proc)
         return -1;
-    return (int)H_LOAD((volatile u32 *)((char *)td + host_kabi->thread_td_state));
+    state = (int)H_LOAD((volatile u32 *)((char *)td + host_kabi->thread_td_state));
+    lkl_host_thread_unpin(proc);
+    return state;
 }
 
 
@@ -707,10 +737,12 @@ static void
 each_one(struct host_rec *r, void *a)
 {
     const struct each_arg *e = a;
-    void *td = H_LOAD(&r->td);
+    void *td = H_LOAD(&r->td), *proc;
 
-    if (td != NULL)
-        e->fn(td, H_LOAD(&r->name), (H_LOAD(&r->flags) & HOST_REC_KTHREAD) != 0, e->arg);
+    if (td == NULL || !(proc = lkl_host_thread_pin(td)))
+        return;
+    e->fn(td, H_LOAD(&r->name), (H_LOAD(&r->flags) & HOST_REC_KTHREAD) != 0, e->arg);
+    lkl_host_thread_unpin(proc);
 }
 
 void

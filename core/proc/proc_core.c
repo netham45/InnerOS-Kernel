@@ -91,8 +91,9 @@ proc_unlock(void)
     VI->mtx_unlock_flags_((u8 *)proc_g.lock + VK->mtx_mtx_lock, 0, "lkl", 0);
 }
 
-/* Profiler (ps5_prof.c, `ps5: ept`): a lock-protected, lock-free-per-field look at every live endpoint thread.  The run state is one plain load of the BSD thread (the thread may exit
- * right after: only a number is read, never dereferenced beyond that load, and the endpoint record is alive while g.lock is held). */
+/* Profiler endpoint metadata is registry-protected, but native td state
+ * is not: the endpoint can outlive its exiting native thread. Report only
+ * the registry-owned and guest-published fields here. */
 void
 lkl_proc_ept_probe(struct lkl_ept_probe *out)
 {
@@ -111,7 +112,6 @@ lkl_proc_ept_probe(struct lkl_ept_probe *out)
             if (ep->td == NULL || ep->magic != LKL_EP_MAGIC)
                 continue;
             out->e[n].pid = ep->linux_pid;
-            out->e[n].state = (lkl_u32)lkl_host_thread_runstate(ep->td);
             out->e[n].in_entry = __atomic_load_n(&ep->kt.in_entry, __ATOMIC_RELAXED);
             out->e[n].entries = __atomic_load_n(&ep->kt.ept_entries, __ATOMIC_RELAXED);
             out->e[n].nr = ep->kt.ept_nr;
@@ -133,10 +133,10 @@ lkl_proc_ept_probe(struct lkl_ept_probe *out)
 
 #if defined(LKL_PF) && LKL_PF
 /*
- * PS5 has no bound rendezvous/frame callback. td_frame is the last
- * saved user state, not the live register set. The frame ends at td_pcb
- * (ps5_ad_thread2.h); check this before dereferencing it. A changed
- * frame is an IRQ-sample inference, not proof of the entry reason.
+ * PS5 has no bound rendezvous/frame callback. Cross-thread td_frame is a
+ * mutable saved stack pointer; a process mutex cannot make its trapframe a
+ * live CPU register snapshot. Keep the pinned endpoint's self-reported
+ * entry PC, and omit the speculative native trapframe/RSP sample.
  */
 void
 lkl_proc_pf_sample(uint64_t tick)
@@ -158,8 +158,7 @@ lkl_proc_pf_sample(uint64_t tick)
         for (ep = pr->eps; ep != NULL && n < LKL_EPT_PROBE_MAX; ep = ep->enext) {
             void *td = ep->td;
 
-            if (td == NULL || ep->magic != LKL_EP_MAGIC ||
-                (u32)lkl_host_thread_runstate(td) != running)
+            if (td == NULL || ep->magic != LKL_EP_MAGIC)
                 continue;
             targets[n].native = ep->kt.native;
             targets[n].ep = ep;
@@ -174,9 +173,9 @@ lkl_proc_pf_sample(uint64_t tick)
      * registry lock, then use tdfind without nesting the two locks. */
     for (i = 0; i < n; i++) {
         const struct lkl_native_thread *id = &targets[i].native;
-        void *p, *tf, *td;
+        void *p, *td;
         struct lkl_ktask *kt;
-        u64 rip = 0, rsp = 0, last_rip = 0, last_rsp = 0, stamp, flags = 0;
+        u64 last_rip = 0, last_rsp = 0, stamp, flags = 0;
         u32 tid = 0, tgid = 0;
         unsigned int cpu;
         uint64_t t;
@@ -193,7 +192,7 @@ lkl_proc_pf_sample(uint64_t tick)
             goto unlock;
         cpu = __atomic_load_n(&FLD32(td, VK->thread_td_oncpu), __ATOMIC_RELAXED);
         if (cpu >= LKL_TARGET_PS5_ALL_CPUS || (sampled & (1u << cpu)) ||
-            (u32)lkl_host_thread_runstate(td) != running)
+            __atomic_load_n(&FLD32(td, VK->thread_td_state), __ATOMIC_RELAXED) != running)
             goto unlock;
         t = lkl_pf_now_ns();
         if (!lkl_pf_on(t) || lkl_pf_window(t) != lkl_pf_window(tick))
@@ -203,44 +202,28 @@ lkl_proc_pf_sample(uint64_t tick)
         if (__atomic_load_n(&kt->in_entry, __ATOMIC_ACQUIRE))
             flags |= 8;
         stamp = __atomic_load_n(&kt->pf_entry_stamp, __ATOMIC_ACQUIRE);
-        tf = __atomic_load_n(&TD_FRAME(td), __ATOMIC_RELAXED);
-        if (tf != NULL && (unsigned long)tf + VK->sizeof_trapframe == (unsigned long)TD_PCB(td) &&
-            __atomic_load_n(&TF64(tf, tf_cs), __ATOMIC_RELAXED) == 0x43 &&
-            __atomic_load_n(&TF64(tf, tf_ss), __ATOMIC_RELAXED) == 0x3b) {
-            rip = __atomic_load_n(&TF64(tf, tf_rip), __ATOMIC_RELAXED);
-            rsp = __atomic_load_n(&TF64(tf, tf_rsp), __ATOMIC_RELAXED);
-            if (rip && rip < LKL_VEC_TASK_SIZE && rsp < LKL_VEC_TASK_SIZE &&
-                rip == __atomic_load_n(&TF64(tf, tf_rip), __ATOMIC_RELAXED) &&
-                rsp == __atomic_load_n(&TF64(tf, tf_rsp), __ATOMIC_RELAXED) &&
-                tf == __atomic_load_n(&TD_FRAME(td), __ATOMIC_RELAXED) &&
-                __atomic_load_n(&TF64(tf, tf_cs), __ATOMIC_RELAXED) == 0x43 &&
-                __atomic_load_n(&TF64(tf, tf_ss), __ATOMIC_RELAXED) == 0x3b)
-                flags |= 1;
-        }
         if (stamp && stamp <= t && lkl_pf_window(stamp) == lkl_pf_window(t)) {
             last_rip = __atomic_load_n(&kt->pf_entry_rip, __ATOMIC_RELAXED);
             last_rsp = __atomic_load_n(&kt->pf_entry_rsp, __ATOMIC_RELAXED);
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (stamp == __atomic_load_n(&kt->pf_entry_stamp, __ATOMIC_ACQUIRE)) {
                 flags |= 16;
-                if (flags & 1)
-                    flags |= rip == last_rip && rsp == last_rsp ? 4 : 2;
             } else {
                 last_rip = last_rsp = 0;
             }
         }
         if (__atomic_load_n(&kt->in_entry, __ATOMIC_ACQUIRE))
             flags |= 8;
-        if ((u32)lkl_host_thread_runstate(td) != running ||
+        if (__atomic_load_n(&FLD32(td, VK->thread_td_state), __ATOMIC_RELAXED) != running ||
             __atomic_load_n(&FLD32(td, VK->thread_td_oncpu), __ATOMIC_RELAXED) != cpu)
             tid = 0;
 unlock:
         proc_punlock(p);
         if (tid != 0) {
             sampled |= 1u << cpu;
-            lkl_pf_rec(LKL_PF_CPU_PC, tid, t, t, flags & 1 ? rip : 0,
+            lkl_pf_rec(LKL_PF_CPU_PC, tid, t, t, 0,
                        flags | ((u64)(cpu + 1) << 8), ((u64)id->tid << 32) | tgid);
-            lkl_pf_rec(LKL_PF_CPU_PC_STATE, tid, t, t, flags & 1 ? rsp : 0, last_rip, last_rsp);
+            lkl_pf_rec(LKL_PF_CPU_PC_STATE, tid, t, t, 0, last_rip, last_rsp);
         }
 done:
         proc_ep_put(targets[i].ep);

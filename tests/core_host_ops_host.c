@@ -1186,23 +1186,18 @@ static void test_time(void)
 }
 
 /* --- string ops --- */
-/* lkl_host_thread_runstate (the lease watchdog's on-CPU question): the holder's td_state through the kabi offset, -1 for no / misaligned handle or no host layer */
+/* Without tdfind this host fixture cannot pin a native td; an unavailable
+ * state is safer than the old unguarded read (the PF poison fixture covers
+ * the pinned path, including thread reuse). */
 static void test_runstate(void)
 {
     struct mock_td *td = lkl_host_curthread();
-    char raw[64] __attribute__((aligned(8)));
 
     CHECK(td != NULL);
-    td->state = 4;                                              /* TDS_RUNNING */
-    CHECK(lkl_host_thread_runstate(td) == 4);
-    td->state = 3;                                              /* TDS_RUNQ: runnable, not running */
-    CHECK(lkl_host_thread_runstate(td) == 3);
-    td->state = 1;                                              /* TDS_INHIBITED: asleep */
-    CHECK(lkl_host_thread_runstate(td) == 1);
-    td->state = 0;
+    td->state = 4;
+    CHECK(lkl_host_thread_runstate(td) == -1);
     CHECK(lkl_host_thread_runstate(NULL) == -1);
-    CHECK(lkl_host_thread_runstate((char *)td + 4) == -1);      /* a handle is a struct thread address: 8-byte aligned */
-    (void)raw;
+    CHECK(lkl_host_thread_runstate((char *)td + 4) == -1);
 }
 
 static void test_str(void)

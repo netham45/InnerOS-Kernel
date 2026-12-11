@@ -25,6 +25,8 @@ int lkl_printf(const char *fmt, ...)
     return (int)n;
 }
 void lkl_host_threads_each(void (*fn)(void *, const char *, int, void *), void *arg) { (void)fn; (void)arg; }
+void *lkl_host_thread_pin(void *td) { return td; }
+void lkl_host_thread_unpin(void *proc) { (void)proc; }
 struct lkl_host_operations lkl_core_host_ops;
 #ifdef SMP_RESCUE_TEST
 static void *owners[LKL_BOOT_MAX_CPUS];

@@ -125,3 +125,109 @@ with tempfile.TemporaryDirectory(prefix='core-pf-safe-') as directory:
                     '-fsanitize=address,undefined', str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
 print(f'core_pf_safe_host: passed (producer={banks * records * 48}, static_bound={static_bound})')
+
+# Compile the real host owner-lookup path against a poison-after-exit native
+# model. A stale td is deliberately non-dereferenceable; only tdfind can
+# return a live, PROC_LOCK-protected thread. Reuse the pointer with new tids
+# to exercise both disappearance and ABA churn.
+HOST_TLS = ROOT.joinpath('core/host/host_tls.c').read_text()
+HOST_THREAD = ROOT.joinpath('core/host/host_thread.c').read_text()
+
+
+def routine(source, name):
+    start = re.search(r'(?m)^(?:static )?(?:u32|int|void \*|void)\n' + name + r'\(', source).start()
+    opening = source.index('{', start)
+    depth = 0
+    for pos in range(opening, len(source)):
+        if source[pos] == '{':
+            depth += 1
+        elif source[pos] == '}':
+            depth -= 1
+            if depth == 0:
+                return source[start:pos + 1]
+    raise AssertionError(f'unterminated {name}')
+
+
+poison_fixture = r'''
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+typedef uint32_t u32;
+#define H_LOAD(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define HK(n) (host_ki->n)
+struct mock_proc { char pad[16]; uintptr_t lock; };
+struct mock_td { u32 tid, state; struct mock_proc *proc; };
+struct host_rec { struct host_rec *next; void *td; u32 tid; };
+struct kabi {
+    size_t thread_td_proc, thread_td_tid, thread_td_state;
+    size_t proc_p_mtx, mtx_mtx_lock;
+};
+struct kimports {
+    void *(*tdfind)(int, int);
+    void (*mtx_unlock_flags_)(void *, int, const char *, int);
+};
+static struct kabi offsets = {
+    offsetof(struct mock_td, proc), offsetof(struct mock_td, tid),
+    offsetof(struct mock_td, state), offsetof(struct mock_proc, lock), 0
+};
+static struct kimports imports;
+static struct kabi *host_kabi = &offsets;
+static struct kimports *host_ki = &imports;
+static struct host_rec rec;
+static struct mock_proc process;
+static struct mock_td native;
+static int locked, unlocks, poisoned;
+static struct host_rec *rec_tab[1];
+static unsigned rec_hash(void *td) { (void)td; return 0; }
+static void *mock_find(int tid, int pid) {
+    assert(pid == -1 && !locked);
+    if (poisoned || (u32)tid != native.tid)
+        return NULL;
+    locked = 1;
+    return &native;
+}
+static void mock_unlock(void *word, int flags, const char *file, int line) {
+    (void)flags; (void)file; (void)line;
+    assert(word == &process.lock && locked);
+    locked = 0;
+    unlocks++;
+}
+''' + routine(HOST_TLS, 'host_rec_tid_for_td') + '\n' + \
+    'void lkl_host_thread_unpin(void *proc);\n' + \
+    routine(HOST_THREAD, 'lkl_host_thread_pin') + '\n' + \
+    routine(HOST_THREAD, 'lkl_host_thread_unpin') + '\n' + \
+    routine(HOST_THREAD, 'lkl_host_thread_runstate') + r'''
+int main(void) {
+    imports.tdfind = mock_find;
+    imports.mtx_unlock_flags_ = mock_unlock;
+    rec_tab[0] = &rec;
+    native.proc = &process;
+    native.state = 4;
+    for (unsigned i = 1; i <= 10000; ++i) {
+        /* The sampler sees a pointer from a lease before the thread exits.
+         * Never dereference this poisoned address unless mock_find pins it. */
+        void *old = (void *)(uintptr_t)(0x100000 + i * 16);
+        rec.tid = i;
+        rec.td = old;
+        native.tid = i;
+        poisoned = 1;
+        assert(lkl_host_thread_runstate(old) == -1 && !locked);
+        poisoned = 0;
+        assert(lkl_host_thread_runstate(old) == -1 && !locked);
+        /* The registry token alone is not sufficient: td identity mismatch. */
+        rec.td = &native;
+        assert(lkl_host_thread_runstate(&native) == 4 && !locked);
+        rec.td = NULL;
+        assert(lkl_host_thread_runstate(&native) == -1 && !locked);
+    }
+    assert(unlocks == 10000);
+    return 0;
+}
+'''
+with tempfile.TemporaryDirectory(prefix='core-pf-poison-') as directory:
+    source = Path(directory) / 'poison.c'
+    binary = Path(directory) / 'poison'
+    source.write_text(poison_fixture)
+    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=address,undefined', str(source), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)

@@ -3,16 +3,12 @@
  *
  * One sampler kthread (a SLEEPING timed wait every LKL_TARGET_PROFILE_SAMPLE_MS, never a spin; it takes neither the lease nor a lock) does two jobs:
  *
- *  1. Statistical sampling of the CPU lease.  At every tick it peeks the lease (lock-free) and classifies the moment:
- *       F  lease free,
- *       R  the holder's host thread is RUNNING on a CPU,
- *       Q  the holder is runnable but not running (preempted by FreeBSD: host CPU contention),
- *       B  the holder is asleep in the host (INHIBITED: a host wait / page-in / vm_wait while holding the lease),
- *       O  anything else.
- *     Each non-free sample is folded under (class, task comm, syscall key / LKL_CPU_ACCT_KEY_*, host op phase, call stack).  The stack is taken BY THE HOLDER at its next poll point
- *     (kernel lkl_cpu_sample_request): remote saved stacks are not safe to scan while a native thread can exit and free its kernel stack.  A request not taken within one
- *     period counts as `nopoll`. Addresses are printed relative to lkl_cpu_get (resolve with `nm lkl-core.elf`).
- *     Folded stacks are kept per 60 s WINDOW and the window's top entries are emitted when it closes, so early-versus-late in a session is comparable.
+ *  1. Statistical sampling of the CPU lease. The holder's native state is
+ *     read only through tdfind/PROC_LOCK, after resolving a self-published
+ *     thread identity. A retired owner is O (unknown), never dereferenced.
+ *     Classify R (on CPU), Q (runnable), B (blocked) and O (unknown);
+ *     fold under class, task comm, syscall key, host phase and cooperative
+ *     holder-taken stack. No foreign stack or saved frame is scanned.
  *
  *  2. Every LKL_TARGET_STATS_PERIOD_NS it prints the accumulated numbers that need no lease: per-syscall timing (lkl_vec_sysstats), the per-key slice maxima and slow slices with the
  *     host op inside them (kernel cpu_acct keystat), the function-level phase timers (cpu_acct phases), the PERF phase sums and the native fault split.
@@ -273,14 +269,17 @@ static void take_sample(void)
         win.free_n++;
         return;
     }
+    /* Resolve a self-published native tid and read state under
+     * tdfind/PROC_LOCK; a retired lease owner has unknown state. */
     rs = lkl_host_thread_runstate((void *)(unsigned long)p.owner);
-    cls = rs == RUNSTATE_RUNNING ? 'R' : rs == RUNSTATE_INHIB ? 'B' : ((unsigned)rs == PS5_RUNSTATE_CAN_RUN || (unsigned)rs == PS5_RUNSTATE_RUNQ) ? 'Q' : 'O';
+    cls = rs == RUNSTATE_RUNNING ? 'R' : rs == RUNSTATE_INHIB ? 'B' :
+        ((unsigned)rs == PS5_RUNSTATE_CAN_RUN || (unsigned)rs == PS5_RUNSTATE_RUNQ) ? 'Q' : 'O';
     if (rs >= 0)
-        ps5_pri_note_owner((void *)(unsigned long)p.owner, cls);        /* the owner's td_priority tuple by sample class (ps5_pri.c) */
+        ps5_pri_note_owner((void *)(unsigned long)p.owner, cls);
 #ifdef LKL_SMP
     ps5_pri_rescue_tick_cpu(cpu, (void *)(unsigned long)p.owner, cls, LU(p.held_ms));
 #else
-    ps5_pri_rescue_tick((void *)(unsigned long)p.owner, cls, (unsigned long long)p.held_ms);          /* the holder-rescue policy (LKL_PRI_RESCUE, default off: a no-op) */
+    ps5_pri_rescue_tick((void *)(unsigned long)p.owner, cls, (unsigned long long)p.held_ms);
 #endif
     for (i = 0; i < 16; i++)
         comm[i] = p.cur_comm[i];
@@ -291,34 +290,23 @@ static void take_sample(void)
 #ifdef LKL_SMP
         token_win[cpu].running++;
 #endif
-        fold_add('R', comm, key, (lkl_u32)p.hostop_ph, (const lkl_u64 *)0, 0);       /* who runs, with or without a stack */
-        if (LKL_TARGET_PROF_STACKS)
-#ifdef LKL_SMP
-            (void)lkl_cpu_sample_request_cpu(cpu, (unsigned long)p.owner);
-#else
-            (void)lkl_cpu_sample_request();     /* the holder answers at its next poll point; the next tick finds it or counts it missed */
-#endif
-        return;
-    }
-    if (cls == 'Q') {
+    } else if (cls == 'Q') {
+        win.q++;
 #ifdef LKL_SMP
         token_win[cpu].runnable++;
 #endif
-        win.q++;
     } else if (cls == 'B') {
+        win.b++;
 #ifdef LKL_SMP
         token_win[cpu].blocked++;
 #endif
-        win.b++;
     } else {
+        win.o++;
 #ifdef LKL_SMP
         token_win[cpu].other++;
 #endif
-        win.o++;
     }
-    /* The owner can exit and free its native kstack after the peek. Request
-     * a cooperative sample instead of touching its saved PCB/stack. */
-    if (LKL_TARGET_PROF_STACKS && (cls == 'Q' || cls == 'B'))
+    if (LKL_TARGET_PROF_STACKS && cls != 'O')
 #ifdef LKL_SMP
         (void)lkl_cpu_sample_request_cpu(cpu, (unsigned long)p.owner);
 #else
@@ -327,7 +315,7 @@ static void take_sample(void)
     fold_add(cls, comm, key, (lkl_u32)p.hostop_ph, (const lkl_u64 *)0, 0);
 }
 
-/* Stack samples the holder took itself (class R with a stack, 'r' rows). */
+/* Stack samples taken by the holder itself ('r' rows). */
 #ifdef LKL_SMP
 static void drain_holder_samples(unsigned cpu)
 #else
@@ -909,54 +897,22 @@ static void dump_swtrace(void)
 }
 
 /*
- * Native state of the guest's endpoint threads (default off, -DLKL_EPT_PROBE=1): `LKL_EPT_SAMPLES` looks LKL_EPT_GAP_MS apart at every live endpoint thread.  An endpoint that is NOT in an entry
- * (the guest's own code runs natively on its thread) and whose BSD thread is runnable or running in most samples burns a PS5 core in user space: `ps5: ept spin <comm>:<pid> hits=<n>/<samples> st=<last
- * TDS state>`.  A thread asleep in the host kernel (TDS_INHIBITED, 1) outside an entry waits for something native (a host-visible mapping, a futex of its own): `ps5: ept asleep`, listed for the
- * most frequent ones.  Summary: `ps5: ept n=<threads> in_entry=<k> st0..st4=<threads per TDS state>`.
+ * Endpoint metadata is copied under the core registry lock. Native td
+ * state is deliberately absent: neither that lock nor an endpoint ref pins
+ * an exiting FreeBSD thread. Preserve the guest entry/idle/phase diagnostics.
  */
-#define LKL_EPT_SAMPLES 8u
-#define LKL_EPT_GAP_MS 5u
 #define LKL_EPT_IDLE_MS 2000ull
 static void dump_ept(void)
 {
     static struct lkl_ept_probe pr;
-    static lkl_s32 pid[LKL_EPT_PROBE_MAX];
-    static char comm[LKL_EPT_PROBE_MAX][16];
-    static lkl_u8 spin[LKL_EPT_PROBE_MAX], asleep[LKL_EPT_PROBE_MAX], last[LKL_EPT_PROBE_MAX];
-    static lkl_u32 gap_word;
-    lkl_u32 n = 0, s, i, j, ie = 0, st[6] = { 0, 0, 0, 0, 0, 0 }, shown = 0;
+    lkl_u32 i, ie = 0;
 
     if (!LKL_TARGET_EPT_PROBE)
         return;
-    for (s = 0; s < LKL_EPT_SAMPLES; s++) {
-        lkl_proc_ept_probe(&pr);
-        for (i = 0; i < pr.n; i++) {
-            for (j = 0; j < n && pid[j] != pr.e[i].pid; j++)
-                ;
-            if (j == n) {
-                if (n >= LKL_EPT_PROBE_MAX)
-                    continue;
-                pid[n] = pr.e[i].pid;
-                for (j = 0; j < 16; j++)
-                    comm[n][j] = pr.e[i].comm[j];
-                j = n;
-                spin[n] = asleep[n] = 0;
-                n++;
-            }
-            last[j] = (lkl_u8)pr.e[i].state;
-            if (!pr.e[i].in_entry && pr.e[i].state >= PS5_RUNSTATE_CAN_RUN && pr.e[i].state <= (unsigned)RUNSTATE_RUNNING)
-                spin[j]++;
-            else if (!pr.e[i].in_entry && pr.e[i].state == (unsigned)RUNSTATE_INHIB)
-                asleep[j]++;
-            if (s == LKL_EPT_SAMPLES - 1) {
-                ie += pr.e[i].in_entry ? 1u : 0u;
-                st[pr.e[i].state > 5 ? 5 : pr.e[i].state]++;
-            }
-        }
-        if (s + 1 < LKL_EPT_SAMPLES)
-            (void)lkl_host_wait_ms(&gap_word, 0, LKL_EPT_GAP_MS);
-    }
-    lkl_printf("ps5: ept n=%u in_entry=%u st0=%u st1=%u st2=%u st3=%u st4=%u st5+=%u samples=%u\n", pr.n, ie, st[0], st[1], st[2], st[3], st[4], st[5], LKL_EPT_SAMPLES);
+    lkl_proc_ept_probe(&pr);
+    for (i = 0; i < pr.n; i++)
+        ie += pr.e[i].in_entry ? 1u : 0u;
+    lkl_printf("ps5: ept n=%u in_entry=%u state=unavailable\n", pr.n, ie);
     {   /* an entry that waits for the lease (phase 1) or for its bind (phase 2) for more than LKL_EPT_IDLE_MS: the lease is never held that long (max slice 200 ms): a lost wake */
         lkl_u64 now = prof_tsc();
         lkl_u32 stuck_shown = 0;
@@ -966,7 +922,7 @@ static void dump_ept(void)
             lkl_u64 ms = e->phase_tsc && now > e->phase_tsc ? (now - e->phase_tsc) / 1599000ull : 0;
 
             if ((e->phase == 1 || e->phase == 2) && ms >= LKL_EPT_IDLE_MS) {
-                lkl_printf("ps5: ept stuck %.15s:%d phase=%u(%s) ms=%llu st=%u\n", e->comm, (int)e->pid, e->phase, e->phase == 1 ? "lkl_cpu_get" : "bind", LU(ms), e->state);
+                lkl_printf("ps5: ept stuck %.15s:%d phase=%u(%s) ms=%llu\n", e->comm, (int)e->pid, e->phase, e->phase == 1 ? "lkl_cpu_get" : "bind", LU(ms));
                 stuck_shown++;
             }
         }
@@ -981,16 +937,11 @@ static void dump_ept(void)
 
             if (e->in_entry || e->entries == 0 || ms < LKL_EPT_IDLE_MS)
                 continue;
-            lkl_printf("ps5: ept idle %.15s:%d st=%u ms=%llu entries=%llu last=%llu(%llx %llx %llx)%s\n", e->comm, (int)e->pid, e->state, LU(ms), LU(e->entries), LU(e->nr), LU(e->a0), LU(e->a1),
+            lkl_printf("ps5: ept idle %.15s:%d ms=%llu entries=%llu last=%llu(%llx %llx %llx)%s\n", e->comm, (int)e->pid, LU(ms), LU(e->entries), LU(e->nr), LU(e->a0), LU(e->a1),
                        LU(e->a2), e->fast ? " fast" : "");
             idle_shown++;
         }
     }
-    for (j = 0; j < n && shown < 6; j++)
-        if (spin[j] >= LKL_EPT_SAMPLES - 2) {
-            lkl_printf("ps5: ept spin %.15s:%d hits=%u/%u st=%u\n", comm[j], (int)pid[j], (unsigned)spin[j], LKL_EPT_SAMPLES, (unsigned)last[j]);
-            shown++;
-        }
 }
 
 /*
@@ -1216,7 +1167,6 @@ static void pf_sample(uint64_t tick, int active)
     for (cpu = 0; cpu < ncpus; cpu++) {
         struct k_peek p;
         unsigned long owner = 0;
-
         if (active && lkl_cpu_lease_peek_cpu((int)cpu, &p) == 0 && p.owner &&
             lkl_host_thread_runstate((void *)(unsigned long)p.owner) == RUNSTATE_RUNNING)
             owner = (unsigned long)p.owner;

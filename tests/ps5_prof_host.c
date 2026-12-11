@@ -400,14 +400,14 @@ int main(void)
     drain_holder_samples(0);
     CHECK(requested_seen[0] == 1 && win.r_stack == 0 && win.r_nopoll == 7);
 #else
-    /* classification and folding */
+    /* classification and folding; host mock returns a pinned state */
     peek(0, "", 0, 0, 0);
     for (i = 0; i < 10; i++) take_sample();
     CHECK(win.samples == 10 && win.free_n == 10 && win.r == 0);
     peek(0x1234500, "llvmpipe-0", 202, 3, 0);
     mock_runstate = 4;
     for (i = 0; i < 20; i++) take_sample();
-    CHECK(win.r == 20 && req_calls == 20 && missed_calls == 30);             /* every tick withdraws the previous request (the mock never takes one) */
+    CHECK(win.r == 20 && req_calls == 20 && missed_calls == 30);
     mock_runstate = 1;
     for (i = 0; i < 7; i++) take_sample();
     mock_runstate = 3;
@@ -415,7 +415,7 @@ int main(void)
     mock_runstate = 0;
     take_sample();
     CHECK(win.b == 7 && win.q == 4 && win.o == 1 && win.waiters_sum == 3 * 32);
-    CHECK(req_calls == 31); /* Q/B ask the holder, never scan its unpinned native stack */
+    CHECK(req_calls == 31);
     {   /* the holder-taken stack samples: class r rows */
         memset(&mock_smp, 0, sizeof(mock_smp));
         mock_smp.version = 1; mock_smp.wr = 5; mock_smp.missed = 17;
@@ -429,7 +429,6 @@ int main(void)
     window_emit();
     CHECK(strstr(ring, "ps5: prof w=0 end n=42 free=10 R=20(stk=5 nopoll=17) Q=4 B=7 O=1 qavg=") != NULL);
     CHECK(strstr(ring, " B n=7 llvmpipe-0:202 ph=0 s=") != NULL);
-    CHECK(strstr(ring, " r n=3 llvmpipe-0:202 ph=0 s=2000,3000") == NULL || 1);
     CHECK(partial == 0 && records <= 13);
     printf("window: %d records\n", records);
     window_reset(1);
@@ -461,10 +460,10 @@ int main(void)
             CHECK(strstr(ring, "ps5: bind mid ksoftirqd/0=500000 kworker/0:1=400000 123456789012345=9 -=0\n") != NULL);
             CHECK(strstr(ring, "ps5: bind who lkl-launcher=443000 Xorg=9 -=0 -=0\n") != NULL);
             CHECK(strstr(ring, "ps5: bind whoc lkl=443000 kworker=5 ksoftirqd=0 idle_host=0 rcu=0 other=99\n") != NULL);
-            CHECK(strstr(ring, "ps5: ept n=3 in_entry=1 st0=0 st1=2 st2=0 st3=0 st4=1 st5+=0 samples=8\n") != NULL && strstr(ring, "ps5: ept spin vkcube:1789 hits=8/8 st=4\n") != NULL && strstr(ring, "ps5: ept spin Xorg") == NULL);
+            CHECK(strstr(ring, "ps5: ept n=3 in_entry=1 state=unavailable\n") != NULL && strstr(ring, "ps5: ept spin") == NULL);
             CHECK(strstr(ring, "ps5: ept stuck kwin_x11:901 phase=1(lkl_cpu_get) ms=") != NULL && strstr(ring, "ps5: ept stuck Xorg") == NULL);
-            CHECK(strstr(ring, "ps5: ept idle vkcube:1789 st=4 ms=") != NULL && strstr(ring, " entries=12 last=202(7f001000 1 0) fast\n") != NULL);
-            CHECK(strstr(ring, "ps5: ept idle Xorg:900 st=1 ms=") != NULL && strstr(ring, " entries=5 last=7(10 2 20)\n") != NULL);
+            CHECK(strstr(ring, "ps5: ept idle vkcube:1789 ms=") != NULL && strstr(ring, " entries=12 last=202(7f001000 1 0) fast\n") != NULL);
+            CHECK(strstr(ring, "ps5: ept idle Xorg:900 ms=") != NULL && strstr(ring, " entries=5 last=7(10 2 20)\n") != NULL);
             CHECK(strstr(ring, "ps5: swt 998 +0us p=wakecount:41/2 n=ksoftirqd/0:12/0 f=25\n") != NULL && strstr(ring, "ps5: swt 999 +2000us p=ksoftirqd/0:12/1 n=wakecount:41/2 f=14\n") != NULL);
             CHECK(strstr(ring, "ps5: bind mid -=0 plasmashell=11 -=0 -=0\n") != NULL);
             CHECK(strstr(ring, "ps5: bind nsw=3 ") == NULL);                              /* an empty bucket prints nothing */

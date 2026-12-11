@@ -24,6 +24,8 @@ int lkl_printf(const char *fmt, ...)
     return (int)n;
 }
 void lkl_host_threads_each(void (*fn)(void *, const char *, int, void *), void *arg) { (void)fn; (void)arg; }
+void *lkl_host_thread_pin(void *td) { return td; }
+void lkl_host_thread_unpin(void *proc) { (void)proc; }
 
 struct td { unsigned char b[0x700]; };
 static struct td *mk(unsigned pri, unsigned base, unsigned user, int flag, unsigned tdflags)

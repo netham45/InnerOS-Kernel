@@ -165,11 +165,14 @@ void *lkl_host_anchor_td(void);
 void lkl_target_ps5_cpu_policy(int game);
 #endif
 
-/* The scheduler state of a host thread (the lease watchdog's question: is the holder on a CPU?).  @td is a holder's thread handle (the lease owner id == its struct thread
- * address).  Returns the FreeBSD td_state (TDS_INACTIVE 0, INHIBITED 1 = asleep, CAN_RUN 2, RUNQ 3 = runnable but not running, RUNNING 4 = on a CPU: the same enum on 11.0, 11.4
- * and 14.4), or -1 when @td is not a plausible thread / the host layer is down.  A lock-free read of one int through the kabi offset thread_td_state: struct thread memory is
- * UMA_ZONE_NOFREE on every tier, so a thread that exits meanwhile is still readable (the value is then stale, never a fault); no kernel symbol, no import. */
+/* Resolve a self-published native TID by identity (never dereference the
+ * passed owner token), then tdfind/PROC_LOCK the matching live thread. -1 if
+ * it retired; otherwise its state while pinned. */
 int lkl_host_thread_runstate(void *td);
+/* The same native pin for consumers reading additional td fields.
+ * NULL means retired; the returned proc lock must always be released. */
+void *lkl_host_thread_pin(void *td);
+void lkl_host_thread_unpin(void *proc);
 /* LKL_TARGET_TRACK_LEAVERS targets (the PS5 finalizer): 0 once every kthread that ever ran in this host layer has left the blob's text for good
  * (see host_thread.c, "Leavers"); LKL_EBUSY after timeout_ms.  Callable after lkl_host_fini; trivially 0 where the target does not track. */
 int lkl_host_leavers_gone(lkl_u32 timeout_ms);

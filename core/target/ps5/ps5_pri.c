@@ -1,11 +1,10 @@
 /*
  * ps5_pri.c - thread priority on the PS5 (docs/PS5_LEASE_HOLDER_PREEMPTION.md section 5).
  *
- * 1. Snapshot (always on in the profiling blob, read-only): the scheduler fields (td_priority, td_base_pri, td_pri_class, td_user_pri, the 0x5a8 word) of
- *      - every LKL kthread, one `ps5: pri thr` line each (every 60 s),
- *      - the endpoint threads that used LKL, a tuple histogram `ps5: pri ept`,
- *      - the lease owner at every sampler tick, by sample class (`ps5: pri own`: which priority the holder had while running / preempted / blocked).
- *    Plain loads of struct thread memory (UMA_ZONE_NOFREE: a thread that exits meanwhile is still readable); no kernel call, no lock.
+ * 1. Snapshot (always on in the profiling blob, read-only): native scheduler
+ *    fields of live LKL threads and sampled lease owners, resolved through
+ *    the host record's native TID and pinned with tdfind/PROC_LOCK for the
+ *    entire read. Retired threads are omitted.
  *
  * 2. Policy (default off, -DLKL_PRI_ELEVATE=<prio>, e.g. 400; the PS5 user scale is 256 best .. 767, default 700; lower is better) through Sony's own entries, the caller holding
  *    thread_lock(td): lkl_host_pri_hook applies
@@ -503,9 +502,9 @@ ps5_pri_rescue_tick_cpu(unsigned cpu, void *td, char cls, unsigned long long hel
 {
     struct ps5_pri p;
     unsigned st;
-    struct lkl_ktask *kt;
     unsigned long long *counter;
     const volatile unsigned char *t = td;
+    void *proc;
 
     (void)held_ms;
     if (cls != 'Q' || td == NULL || sched_lend_fn == NULL) {
@@ -525,13 +524,20 @@ ps5_pri_rescue_tick_cpu(unsigned cpu, void *td, char cls, unsigned long long hel
         __atomic_fetch_add(&rs.busy, 1, __ATOMIC_RELAXED);
         return;
     }
-    if (vec_ktask_of(td) == NULL || ps5_prof_owner_now_cpu(cpu) != td) {
+    proc = lkl_host_thread_pin(td);
+    if (!proc) {
         __atomic_fetch_add(&rs.stale, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    if (ps5_prof_owner_now_cpu(cpu) != td) {
+        __atomic_fetch_add(&rs.stale, 1, __ATOMIC_RELAXED);
+        lkl_host_thread_unpin(proc);
         return;
     }
     st = *(const volatile unsigned *)(t + PS5_TD_STATE);
     if (st < PS5_RUNSTATE_CAN_RUN || st > PS5_RUNSTATE_RUNQ) {
         __atomic_fetch_add(&rs.running, 1, __ATOMIC_RELAXED);
+        lkl_host_thread_unpin(proc);
         return;
     }
 
@@ -546,11 +552,8 @@ ps5_pri_rescue_tick_cpu(unsigned cpu, void *td, char cls, unsigned long long hel
         counter = &rs.refused;
     else if (p.pri <= (unsigned)LKL_PRI_RESCUE)
         counter = &rs.better;
-    else if (rescue_slot(td) >= 0 ||
-             ((kt = vec_ktask_of(td)) != NULL && __atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED)))
+    else if (rescue_slot(td) >= 0)
         counter = &rs.borrowed;
-    else if (kt == NULL)
-        counter = &rs.stale;
     else if (*(const volatile unsigned *)(t + PS5_TD_FLAGS) & ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT))
         counter = &rs.borrowed;
     else {
@@ -559,6 +562,7 @@ ps5_pri_rescue_tick_cpu(unsigned cpu, void *td, char cls, unsigned long long hel
         counter = &rs.lent;
     }
     ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+    lkl_host_thread_unpin(proc);
     __atomic_fetch_add(counter, 1, __ATOMIC_RELAXED);
 }
 #else
@@ -569,6 +573,7 @@ ps5_pri_rescue_tick(void *td, char cls, unsigned long long held_ms)
 {
     struct ps5_pri p;
     unsigned st;
+    void *proc;
 
     (void)held_ms;
     if (cls != 'Q' || td == NULL || sched_lend_fn == NULL) {
@@ -588,33 +593,44 @@ ps5_pri_rescue_tick(void *td, char cls, unsigned long long held_ms)
         rq.run = 0;                                              /* counted once per RESCUE_TICKS of the same holder */
         return;
     }
+    proc = lkl_host_thread_pin(td);
+    if (!proc) {
+        __atomic_fetch_add(&rs.stale, 1, __ATOMIC_RELAXED);
+        rq.run = 0;
+        return;
+    }
     ps5_pri_read(td, &p);
     if ((unsigned)p.flag >> 31) {
         __atomic_fetch_add(&rs.refused, 1, __ATOMIC_RELAXED);
         rq.run = 0;                                              /* counted once per RESCUE_TICKS of the same holder */
+        lkl_host_thread_unpin(proc);
         return;
     }
     if (p.pri <= (unsigned)LKL_PRI_RESCUE) {
         __atomic_fetch_add(&rs.better, 1, __ATOMIC_RELAXED);
         rq.run = 0;                                              /* counted once per RESCUE_TICKS of the same holder */
+        lkl_host_thread_unpin(proc);
         return;
     }
     if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT)) { /* the kernel lends to it already (turnstile) */
         __atomic_fetch_add(&rs.borrowed, 1, __ATOMIC_RELAXED);
         rq.run = 0;                                              /* counted once per RESCUE_TICKS of the same holder */
+        lkl_host_thread_unpin(proc);
         return;
     }
-    /* Lifetime (FableReview-2 B6): td was sampled up to 100 ms ago.  Before the thread lock is taken it must still be a registered endpoint, still the lease owner right now, and (lock-free) still runnable: a thread
-     * that exited meanwhile is none of these, and thread_lock on a dead td could spin on a lock that is never released.  The state is checked again under the lock. */
-    if (vec_ktask_of(td) == NULL || ps5_prof_owner_now() != td) {
+    /* The owner pointer is validated by tdfind/PROC_LOCK before any native
+     * read or thread_lock; the lease identity is checked again under lock. */
+    if (ps5_prof_owner_now() != td) {
         __atomic_fetch_add(&rs.stale, 1, __ATOMIC_RELAXED);
         rq.run = 0;
+        lkl_host_thread_unpin(proc);
         return;
     }
     st = *(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_STATE);
     if (st != PS5_RUNSTATE_CAN_RUN && st != PS5_RUNSTATE_RUNQ) {
         __atomic_fetch_add(&rs.running, 1, __ATOMIC_RELAXED);
         rq.run = 0;
+        lkl_host_thread_unpin(proc);
         return;
     }
     ki->thread_lock_flags_(td, 0, "lkl", 0);
@@ -627,6 +643,7 @@ ps5_pri_rescue_tick(void *td, char cls, unsigned long long held_ms)
         __atomic_fetch_add(&rs.running, 1, __ATOMIC_RELAXED);
     }
     ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+    lkl_host_thread_unpin(proc);
     rq.run = 0;
 }
 #endif
@@ -930,8 +947,12 @@ ps5_pri_note_owner(void *td, char cls)
 {
     struct ps5_pri p;
     unsigned i;
+    void *proc = lkl_host_thread_pin(td);
 
+    if (!proc)
+        return;
     ps5_pri_read(td, &p);
+    lkl_host_thread_unpin(proc);
     for (i = 0; i < OWN; i++)
         if ((own[i].r | own[i].q | own[i].b | own[i].o) == 0 || (own[i].pri == p.pri && own[i].base == p.base && own[i].cls == p.cls))
             break;

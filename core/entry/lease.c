@@ -5,15 +5,12 @@
  * task key; plus a lock-free peek at the hold in progress: owner, age, call site, current task, host op in flight).
  * This file reports those through SNAPSHOT (LKL_SNAP_LEASE) and, when BOOT's lease_watchdog_ms is non-zero,
  * runs a sampler kthread that declares the core DEAD (LKL_HOST_DEAD_WATCHDOG) when a
- * single hold has kept its holder ON A CPU longer than the threshold (a spinning / livelocked holder), or has lasted longer than the
- * wall bound max(20 x threshold, 30 s) whatever the holder did (a holder asleep for ever: a deadlock).  The on-CPU time is sampled: at
- * every sample the holder's host thread state is read (lkl_host_thread_runstate: TDS_RUNNING = on a CPU) and the interval since the
- * previous sample (capped at two sampling periods, so a sampler that was itself starved credits nothing it did not observe) is charged
- * to the hold's on-CPU time only when the holder is running.  A holder that is runnable but not running (host CPU contention) or asleep
- * in the host (vm_wait under memory pressure, a page-in) accrues wall time only: that is a loaded host, not a wedged core.
- * The watchdog kills nothing. PF-enabled PS5 SMP builds also use this sampler with the watchdog knob off:
- * holds over 250 ms emit bounded holder diagnostics, including sampled native CPU/runnable/blocked time,
- * carrier passes, and a guest stack from the holder's next poll point (or an explicit unavailable marker).
+ * single hold has kept its holder ON A CPU longer than the threshold, or has
+ * exceeded wall bound max(20 x threshold, 30 s). Native state sampling uses
+ * tdfind/PROC_LOCK to pin the holder before every read; an owner that exited
+ * before lookup receives no CPU credit, never a stale native dereference.
+ * PF-enabled PS5 SMP builds also sample with watchdog off: long holds emit
+ * bounded diagnostics and cooperative holder stacks.
  * Other builds with the knob off create no thread and do no sampling outside SNAPSHOT.
  */
 #include "lkl_keep.h"
@@ -46,7 +43,7 @@ extern void lkl_cpu_acct_bind_snapshot(struct lkl_snap_lease_bind_acct *out);
 #endif
 
 #define SAMPLE_MS 10u
-#define RUNSTATE_ON_CPU 4            /* FreeBSD TDS_RUNNING (identical enum on 11.0, 11.4 and 14.4) */
+#define RUNSTATE_ON_CPU 4
 #if defined(LKL_PF) && LKL_PF && LKL_SMP && LKL_TARGET_ID == 2
 #define LEASE_DIAG_ENABLED 1
 #else
@@ -83,8 +80,7 @@ static int tripped_by(lkl_u64 held_ms, lkl_u64 prev_ms, lkl_u64 cpu_ms, lkl_u32 
 }
 
 #if LEASE_DIAG_ENABLED
-/* This sampler observes native states, not Linux's current task. Missed
- * sampling intervals remain unclassified instead of being called CPU time. */
+/* Native state reads pin the owner through tdfind/PROC_LOCK. */
 #define LEASE_DIAG_MS 250u
 #define LEASE_DIAG_RATE_NS 1000000000ull
 #define LEASE_DIAG_SAMPLE_NS (2ull * SAMPLE_MS * 1000000ull)
@@ -152,10 +148,10 @@ static void lease_diag_sample(unsigned int cpu, const struct k_peek *p)
         d->owner = p->owner;
         d->pass_start = passes;
     }
-    state = lkl_host_thread_runstate((void *)(unsigned long)p->owner);
     delta = d->last_ns && now > d->last_ns ? now - d->last_ns : 0;
     if (delta > LEASE_DIAG_SAMPLE_NS)
         delta = LEASE_DIAG_SAMPLE_NS;
+    state = lkl_host_thread_runstate((void *)(unsigned long)p->owner);
     if (state == (int)LKL_TARGET_TDS_RUNNING)
         d->cpu_ns += delta;
     else if (state == (int)ps5_fw(PS5_FW_PS5_CONST_RUNSTATE_CAN_RUN) ||

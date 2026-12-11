@@ -177,6 +177,7 @@ struct host_rec {
 
 struct host_rec *host_rec_find(void *td);          /* lock-free; td must be a live native thread */
 struct host_rec *host_rec_find_kthread(void *td);  /* join handle lookup; does not dereference td */
+u32 host_rec_tid_for_td(void *td);           /* identity only, never dereferences td */
 struct host_rec *host_rec_self(void);             /* find or create for curthread (may sleep) */
 void host_rec_release(struct host_rec *r);         /* td = NULL, slots cleared */
 void host_rec_free_all(void);

@@ -143,6 +143,18 @@ host_rec_find_kthread(void *td)
             return r;
     return NULL;
 }
+/* Resolve a published identity without dereferencing the foreign td.
+ * The caller must still pin that tid with tdfind before native reads. */
+u32
+host_rec_tid_for_td(void *td)
+{
+    struct host_rec *r;
+
+    for (r = H_LOAD(&rec_tab[rec_hash(td)]); r != NULL; r = r->next)
+        if (H_LOAD(&r->td) == td)
+            return H_LOAD(&r->tid);
+    return 0;
+}
 
 #if defined(LKL_SMP) && defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
 struct lkl_td_rec *
