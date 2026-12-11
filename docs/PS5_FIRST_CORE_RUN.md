@@ -379,9 +379,11 @@ Fix that must cover (b) whatever (a) is: (1) the session refuses to BOOT a root 
 `profiling.core_rec`, `profiling.core_prof` and `profiling.core_coord` settings
 default to true and are forwarded as a comma-separated `pf=core_rec,core_prof,core_coord`
 BOOT option. An absent `pf=` enables all three; `pf=` alone disables all.
-`core_rec` gates record admission, `core_prof` gates the 1 kHz/125 ms
-task sampler and endpoint CPU snapshots, and `core_coord` starts the window
-coordinator; the dedicated printer writes only to the PF ring consumed over
+`core_rec` gates record admission. `core_prof` gates the task sampler and
+endpoint CPU snapshots: PF sampling is nominally 1 kHz during each 125 ms
+capture window, and the PF sampler parks between windows. The separate
+legacy profile sampler's configured period is 2 ms. `core_coord` starts the
+window coordinator; the dedicated printer writes only to the PF ring consumed over
 the existing TCP log relay. PF native workers request priority 767 (strictly
 below guest priority 740). The two producer banks now contain 256 × 48-byte
 records each (24,576 bytes total instead of 12,582,912); each bank recycles
