@@ -100,6 +100,17 @@ unsigned long lkl_ext_user_task_size(void)
 	return lkl_ext_user_task_size_of(current);
 }
 
+int lkl_ext_user_umip_ldt(struct lkl_external_task *handle)
+{
+	struct task_struct *task = lkl_ext_user_task_struct_unbound(handle);
+	struct mm_struct *mm = task ? READ_ONCE(task->mm) : NULL;
+
+	/* The caller pins its own bound task; a concurrent modify_ldt may
+	 * replace the table, but reading its publication serial needs no
+	 * dereference of the table being replaced. */
+	return mm && READ_ONCE(mm->context.ldt_serial) != 0;
+}
+
 void lkl_set_personality(bool compat)
 {
 	current->thread.ia32_process = compat;

@@ -81,7 +81,7 @@ CORE_SOURCES += core/entry/shutdown.c
 CORE_SOURCES += core/entry/lease.c core/entry/snap_kernel.c core/entry/guard.c
 CORE_SOURCES += core/host/host_stack.c core/host/host_obj.c
 CORE_SOURCES += core/vec/vec_regs.c core/vec/vec_syscall.c core/vec/vec_build.c \
-	core/vec/vec_dispatch.c core/vec/vec_trap.c core/vec/vec_sig.c core/vec/vec_fast.c core/vec/vec_trace.c core/vec/vec_segemu.c
+	core/vec/vec_dispatch.c core/vec/vec_trap.c core/vec/vec_sig.c core/vec/vec_fast.c core/vec/vec_trace.c core/vec/vec_segemu.c core/vec/vec_umip.c
 CORE_SOURCES += core/mm/mm_proj.c core/mm/mm_selftest.c
 CORE_SOURCES += core/proc/proc_core.c core/proc/proc_start.c core/proc/proc_exit.c \
 	core/proc/proc_spawn.c core/proc/proc_umh.c core/proc/proc_xstate.c core/proc/proc_thread.c \

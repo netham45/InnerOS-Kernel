@@ -134,6 +134,8 @@ lkl_sv_sendsig(void *catcher, void *ksi, void *mask)
                 return;                         /* the thread left */
             if (sr == 1)
                 goto resumed;                   /* completed: the registers are written back, the signal is consumed */
+            if (vec_umip_try(td, kt, tf))
+                goto resumed;                   /* UMIP instruction completed without a Linux signal */
         }
         lkl_vec_regs_from_tf(tf, TD_PCB(td), (u64)-1, &c.regs);
         if (kt->ia32_process && c.regs.cs == VK->k_UCODESEL)

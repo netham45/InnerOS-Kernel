@@ -97,8 +97,22 @@ long lkl_ext_user_fault(void *task, int sig, int code, lkl_u64 a, lkl_u32 t, lkl
 static struct { int calls; void *task; struct lkl_vec_segemu rq; long ret; void (*mutate)(struct lkl_vec_regs *); } g_segemu;
 long lkl_ext_user_segemu(void *task, const struct lkl_vec_segemu *rq, struct lkl_vec_regs *r)
 { g_segemu.calls++; g_segemu.task = task; g_segemu.rq = *rq; if (g_segemu.ret == 0 && g_segemu.mutate) g_segemu.mutate(r); return g_segemu.ret; }
+static int g_ldt_present;
+int lkl_ext_user_umip_ldt(void *task) { CHECK(task == (void *)0x1234); return g_ldt_present; }
 unsigned long long vec_test_kernel_base;
 static struct { uint64_t base; size_t len; uint8_t bytes[64]; } g_umem[4];
+static int g_copyout_calls;
+static int m_copyout(const void *kaddr, void *uaddr, unsigned long len)
+{
+    uint64_t a = (uint64_t)(uintptr_t)uaddr;
+    g_copyout_calls++;
+    for (unsigned i = 0; i < 4; i++)
+        if (g_umem[i].len && a >= g_umem[i].base && a + len <= g_umem[i].base + g_umem[i].len) {
+            memcpy(g_umem[i].bytes + (a - g_umem[i].base), kaddr, len);
+            return 0;
+        }
+    return 14;
+}
 static int g_copyin_calls;
 static int m_copyin(const void *uaddr, void *kaddr, unsigned long len)
 {
@@ -109,7 +123,7 @@ static int m_copyin(const void *uaddr, void *kaddr, unsigned long len)
     memset(kaddr, 0x48, len > 1 ? 1 : len); if (len > 1) ((uint8_t *)kaddr)[1] = 0xcf;    /* a failed copyin may leave partial data: here it is a valid `iretq`, so a caller that ignores EFAULT is caught */
     return 14;     /* EFAULT */
 }
-static void umem_clear(void) { memset(g_umem, 0, sizeof(g_umem)); g_copyin_calls = 0; memset(&g_segemu, 0, sizeof(g_segemu)); }
+static void umem_clear(void) { memset(g_umem, 0, sizeof(g_umem)); g_copyin_calls = g_copyout_calls = 0; memset(&g_segemu, 0, sizeof(g_segemu)); g_ldt_present = 0; }
 static void umem_insn(unsigned slot, uint64_t base, const void *bytes, size_t len)    /* the instruction followed by readable padding, as in a real text page */
 { uint8_t b[32]; memset(b, 0x90, sizeof(b)); memcpy(b, bytes, len); g_umem[slot].base = base; g_umem[slot].len = sizeof(b); memcpy(g_umem[slot].bytes, b, sizeof(b)); }
 static void umem_put(unsigned slot, uint64_t base, const void *bytes, size_t len) { g_umem[slot].base = base; g_umem[slot].len = len; memcpy(g_umem[slot].bytes, bytes, len); }
@@ -197,6 +211,76 @@ static void setup_frame(void)
 /* ---- tests ----------------------------------------------------------------------------------------- */
 static void mk_ksi(ksiginfo_t *k, int sig, int code, int trapno, uint64_t addr);
 int vec_entry_is_int80(const void *tf);
+static void t_umip(void)
+{
+    ksiginfo_t k;
+    static const uint8_t smsw_ecx[] = { 0x0f, 0x01, 0xe1 };
+    static const uint8_t smsw_cx[] = { 0x66, 0x0f, 0x01, 0xe1 };
+    static const uint8_t smsw_rcx[] = { 0x48, 0x0f, 0x01, 0xe1 };
+    static const uint8_t smsw_mem[] = { 0x0f, 0x01, 0x20 };
+    static const uint8_t sgdt_mem[] = { 0x0f, 0x01, 0x00 };
+    static const uint8_t sidt_mem[] = { 0x0f, 0x01, 0x08 };
+    static const uint8_t sldt_ax[] = { 0x66, 0x0f, 0x00, 0xc0 };
+    static const uint8_t str_ax[] = { 0x66, 0x0f, 0x00, 0xc8 };
+    static const uint8_t sgdt_16addr[] = { 0x67, 0x0f, 0x01, 0x00 };
+    static const uint8_t bad[] = { 0x0f, 0x01, 0xf0 };
+    static const uint8_t gdt64[] = { 0, 0, 0, 0, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff };
+    static const uint8_t idt64[] = { 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+
+    reset_world(); setup_frame(); umem_clear(); umem_insn(0, 0x401000, smsw_ecx, sizeof(smsw_ecx));
+    g_tf.tf_err = 0; g_tf.tf_rcx = 0x140000000ull; mk_ksi(&k, 11, 1, 9, 0); lkl_sv_sendsig(NULL, &k, NULL);
+    CHECK_EQ(g_tf.tf_rcx, 0x180050033ull); CHECK_EQ(g_tf.tf_rip, 0x401003); CHECK_EQ(g_ext[E_FAULT].calls, 0);
+    CHECK(strcmp(g_lockevents, "spPS") == 0);
+
+    reset_world(); setup_frame(); umem_clear(); umem_insn(0, 0x401000, smsw_cx, sizeof(smsw_cx));
+    g_tf.tf_err = 0; g_tf.tf_rcx = 0x123456789abcdeffull; mk_ksi(&k, 10, 3, 9, 0); lkl_sv_sendsig(NULL, &k, NULL);
+    CHECK_EQ(g_tf.tf_rcx, 0x123456789abc0033ull); CHECK_EQ(g_tf.tf_rip, 0x401004);
+    reset_world(); setup_frame(); umem_clear(); umem_insn(0, 0x401000, smsw_rcx, sizeof(smsw_rcx));
+    g_tf.tf_err = 0; g_tf.tf_rcx = (uint64_t)-1; mk_ksi(&k, 11, 1, 9, 0); lkl_sv_sendsig(NULL, &k, NULL);
+    CHECK_EQ(g_tf.tf_rcx, 0x80050033ull); CHECK_EQ(g_tf.tf_rip, 0x401004);
+
+    reset_world(); setup_frame(); umem_clear(); umem_insn(0, 0x401000, sgdt_mem, sizeof(sgdt_mem));
+    umem_put(1, 0x20001000, gdt64, sizeof(gdt64)); g_tf.tf_rax = 0x20001000; g_tf.tf_err = 0;
+    mk_ksi(&k, 11, 1, 9, 0); lkl_sv_sendsig(NULL, &k, NULL);
+    CHECK_EQ(g_copyout_calls, 1); CHECK(memcmp(g_umem[1].bytes, gdt64, 10) == 0); CHECK_EQ(g_tf.tf_rip, 0x401003);
+    reset_world(); setup_frame(); umem_clear(); umem_insn(0, 0x401000, sidt_mem, sizeof(sidt_mem));
+    umem_put(1, 0x20001000, gdt64, sizeof(gdt64)); g_tf.tf_rax = 0x20001000; g_tf.tf_err = 0;
+    mk_ksi(&k, 11, 1, 9, 0); lkl_sv_sendsig(NULL, &k, NULL);
+    CHECK_EQ(g_copyout_calls, 1); CHECK(memcmp(g_umem[1].bytes, idt64, 10) == 0);
+    reset_world(); setup_frame(); umem_clear(); umem_insn(0, 0x401000, smsw_mem, sizeof(smsw_mem));
+    umem_put(1, 0x20001000, gdt64, sizeof(gdt64)); g_tf.tf_rax = 0x20001000; g_tf.tf_err = 0;
+    mk_ksi(&k, 11, 1, 9, 0); lkl_sv_sendsig(NULL, &k, NULL);
+    CHECK_EQ(g_copyout_calls, 1); CHECK_EQ(g_umem[1].bytes[0], 0x33); CHECK_EQ(g_umem[1].bytes[1], 0x00);
+    CHECK_EQ(g_umem[1].bytes[2], 0); /* only two bytes were written */
+
+    reset_world(); setup_frame(); umem_clear(); umem_insn(0, 0x401000, sldt_ax, sizeof(sldt_ax));
+    g_ldt_present = 1; g_tf.tf_err = 0; g_tf.tf_rax = (uint64_t)-1;
+    mk_ksi(&k, 11, 1, 9, 0); lkl_sv_sendsig(NULL, &k, NULL);
+    CHECK_EQ(g_tf.tf_rax, 0xffffffffffffff50ull); CHECK_EQ(g_ext[E_FAULT].calls, 0);
+    reset_world(); setup_frame(); umem_clear(); umem_insn(0, 0x401000, str_ax, sizeof(str_ax));
+    g_tf.tf_err = 0; g_tf.tf_rax = (uint64_t)-1;
+    mk_ksi(&k, 11, 1, 9, 0); lkl_sv_sendsig(NULL, &k, NULL);
+    CHECK_EQ(g_tf.tf_rax, 0xffffffffffffff40ull);
+
+    /* Compat-mode SGDT writes six bytes; address-size override uses 16-bit BX+SI. */
+    reset_world(); setup_frame(); umem_clear(); umem_insn(0, 0x401000, sgdt_16addr, sizeof(sgdt_16addr));
+    umem_put(1, 0x1234, gdt64, sizeof(gdt64)); g_tf.tf_cs = 0x87; g_tf.tf_err = 0;
+    g_tf.tf_rbx = 0x1200; g_tf.tf_rsi = 0x34; mk_ksi(&k, 11, 1, 9, 0); lkl_sv_sendsig(NULL, &k, NULL);
+    CHECK_EQ(g_copyout_calls, 1); CHECK_EQ(g_tf.tf_rip, 0x401004);
+    CHECK_EQ(g_umem[1].bytes[2], 0); CHECK_EQ(g_umem[1].bytes[3], 0); CHECK_EQ(g_umem[1].bytes[4], 0xfe);
+
+    /* Wrong trap/error, non-UMIP bytes, and a bad destination keep the original fault. */
+    reset_world(); setup_frame(); umem_clear(); umem_insn(0, 0x401000, smsw_ecx, sizeof(smsw_ecx));
+    g_tf.tf_err = 1; mk_ksi(&k, 11, 1, 9, 0); lkl_sv_sendsig(NULL, &k, NULL);
+    CHECK_EQ(g_ext[E_FAULT].calls, 1); CHECK_EQ(g_tf.tf_rip, 0x401000);
+    reset_world(); setup_frame(); umem_clear(); umem_insn(0, 0x401000, bad, sizeof(bad));
+    g_tf.tf_err = 0; mk_ksi(&k, 11, 1, 9, 0); lkl_sv_sendsig(NULL, &k, NULL);
+    CHECK_EQ(g_ext[E_FAULT].calls, 1);
+    reset_world(); setup_frame(); umem_clear(); umem_insn(0, 0x401000, sgdt_mem, sizeof(sgdt_mem));
+    g_tf.tf_err = 0; g_tf.tf_rax = 0x20001000;
+    mk_ksi(&k, 11, 1, 9, 0); lkl_sv_sendsig(NULL, &k, NULL);
+    CHECK_EQ(g_copyout_calls, 1); CHECK_EQ(g_ext[E_FAULT].calls, 1); CHECK_EQ(g_tf.tf_rip, 0x401000);
+}
 static void mut_segemu_ok(struct lkl_vec_regs *r) { r->rip = 0x1234; r->cs = 0x87; r->fs = 0x97; r->fs_base = 0x20001020; }
 
 static void t_segemu32(void)
@@ -2190,6 +2274,7 @@ int main(void)
     lkl_core_imports.mtx_lock_flags_ = (void *)m_mtx_lock; lkl_core_imports.mtx_unlock_flags_ = (void *)m_mtx_unlock;
     lkl_core_imports.tdfind = m_tdfind;
     lkl_core_imports.copyin = (void *)m_copyin;
+    lkl_core_imports.copyout = (void *)m_copyout;
     vec_test_curthread = curthread_mock;
     (void)m_lock;
     t_finish();
@@ -2222,6 +2307,7 @@ int main(void)
     t_sendsig();
     t_segemu();
     t_segemu32();
+    t_umip();
     t_ia32_gdt();
     t_int80();
     t_int80_trap();

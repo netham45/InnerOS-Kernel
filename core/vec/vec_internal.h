@@ -198,6 +198,9 @@ int vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c) VEC_HIDDEN;
 /* User #GP in 64-bit mode (vec_segemu.c): decode the single faulting instruction, complete it for Linux's selectors 0x23/0x63.  0 = not handled (the normal fault
  * path follows), 1 = handled (resume), 2 = the thread left.  Locks dropped, sleepable. */
 int vec_segemu_try(void *td, struct lkl_ktask *kt, void *tf) VEC_HIDDEN;
+/* User #GP(0) on a UMIP-protected instruction: emulate the dummy Linux
+ * result in the native trapframe before the fault is forwarded. */
+int vec_umip_try(void *td, struct lkl_ktask *kt, void *tf) VEC_HIDDEN;
 /* A user `int $0x80` that arrived as a #GP (PS5 10.60: the IDT gate is DPL 0, no ia32 stub): served as the i386 ABI.  0 = not that fault, 1 = served, 2 = the thread left. */
 int vec_int80_trap_try(void *td, struct lkl_ktask *kt, void *tf) VEC_HIDDEN;
 int vec_int80(void *td, struct lkl_ktask *kt, void *tf) VEC_HIDDEN;

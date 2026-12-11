@@ -604,6 +604,8 @@ struct lkl_ext_user_segemu {
 	u64 value;
 };
 long lkl_ext_user_segemu(struct lkl_external_task *task, const struct lkl_ext_user_segemu *rq, struct lkl_ext_user_regs *regs);
+/* Linux's user-mode SLDT emulation: whether this task's mm has an LDT. */
+int lkl_ext_user_umip_ldt(struct lkl_external_task *task);
 
 /*
  * Usermode helpers (kernel/kernel/umh.c, docs/KERNEL_LKL_KPI.md "Usermode helpers").  The core registers launch ops; call_usermodehelper then hands every helper to

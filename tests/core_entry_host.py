@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(os.environ.get('CORE_ENTRY_ROOT') or Path(__file__).resolve().parents[1])     # CORE_ENTRY_ROOT: a snapshot with one deliberate defect (tests/core_teardown_mutation.py)
 SOURCES = ['entry.S', 'blob_header.c', 'keep.c', 'vec.c', 'ctl.c', 'reset.c', 'boot.c', 'fault.c', 'test_k1.c', 'rootfs.c', 'shutdown.c', 'lease.c', 'snap_kernel.c', 'guard.c']
-VEC_SOURCES = ['vec_regs.c', 'vec_syscall.c', 'vec_build.c', 'vec_dispatch.c', 'vec_trap.c', 'vec_sig.c', 'vec_fast.c', 'vec_trace.c', 'vec_segemu.c']
+VEC_SOURCES = ['vec_regs.c', 'vec_syscall.c', 'vec_build.c', 'vec_dispatch.c', 'vec_trap.c', 'vec_sig.c', 'vec_fast.c', 'vec_trace.c', 'vec_segemu.c', 'vec_umip.c']
 
 
 def main():

@@ -31,6 +31,8 @@ long lkl_ext_user_page_fault(void *task, lkl_u64 address, lkl_u32 error_code, st
 /* Segment emulation (struct lkl_ext_user_segemu, kernel/arch/lkl/include/asm/ext_user.h): the core decoded one faulting instruction, Linux completes it for its own selector
  * numbers 0x23 / 0x63 or declines (LKL_EXT_USER_SEGEMU_DECLINED, nothing changed). */
 long lkl_ext_user_segemu(void *task, const struct lkl_vec_segemu *rq, struct lkl_vec_regs *regs);
+/* Linux's SLDT dummy is 0x50 only when this mm has an LDT. */
+int lkl_ext_user_umip_ldt(void *task);
 /* Entry ABI transport tag; never reachable from an ordinary x86-64 syscall. */
 #define LKL_NR_PRIVATE_BASE 0x10000ull
 #define LKL_NR_IA32_TAG     0x100000000ull
