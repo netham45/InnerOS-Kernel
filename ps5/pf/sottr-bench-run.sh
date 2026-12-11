@@ -884,7 +884,7 @@ host_main() {
         fi
     }
     native_start() {
-        python3 "$runner_dir/sottr-native-log.py" "$manager" "$cookie" "$out" 9>&- > "$out/native-status.log" 2>&1 &
+        python3 "$runner_dir/sottr-native-log.py" "$manager" "$cookie" "$out" "$login" 9>&- > "$out/native-status.log" 2>&1 &
         native_pid=$!
         local ready_deadline
         monoclock; ready_deadline=$((tick + 10))

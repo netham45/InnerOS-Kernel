@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host regression: a live collector publishes both logs before shutdown."""
+from email.message import Message
 import importlib.util
 import pathlib
 import signal
@@ -64,6 +65,47 @@ def test_write_through():
             signal.signal(signal.SIGINT, original_int)
 
 
+
+def test_authentication_refresh():
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        cookie = root / "cookie"
+        login = root / "login.json"
+        cookie.write_text("inneros=expired\n")
+        login.write_text('{"token":"example"}')
+        attempts = []
+
+        def fake_pull(capture, _manager, session, _start):
+            attempts.append(session)
+            if session == "expired":
+                raise collector.AuthExpired("expired")
+            yield None
+            capture.stop()
+
+        def fake_login(request, timeout):
+            assert timeout == 6 and request.data == login.read_bytes()
+            headers = Message()
+            headers.add_header("Set-Cookie", "inneros=renewed; Path=/")
+            return type("Response", (), {"__enter__": lambda self: self,
+                                          "__exit__": lambda self, *args: None,
+                                          "headers": headers})()
+
+        original_pull, original_urlopen, original_argv = collector.Capture.pull, collector.urlopen, sys.argv
+        original_term, original_int = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
+        try:
+            collector.Capture.pull = fake_pull
+            collector.urlopen = fake_login
+            sys.argv = [str(SCRIPT), "http://localhost:9640", str(cookie), str(root), str(login)]
+            collector.main()
+            assert attempts == ["expired", "renewed"]
+            assert cookie.read_text() == "inneros=renewed\n"
+        finally:
+            collector.Capture.pull = original_pull
+            collector.urlopen = original_urlopen
+            sys.argv = original_argv
+            signal.signal(signal.SIGTERM, original_term)
+            signal.signal(signal.SIGINT, original_int)
 if __name__ == "__main__":
     test_write_through()
-    print("sottr-native-log write-through: PASS")
+    test_authentication_refresh()
+    print("sottr-native-log write-through and re-authentication: PASS")

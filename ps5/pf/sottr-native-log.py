@@ -3,6 +3,7 @@
 import argparse
 import base64
 from collections import Counter
+from http.cookies import SimpleCookie
 from contextlib import closing
 import json
 import os
@@ -13,6 +14,8 @@ import socket
 import ssl
 import time
 from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 
 SAMPLE = re.compile(r"\bps5: guestpc tsc=[0-9a-f]+ pid=([0-9]+) tid=[0-9]+ pc=[0-9a-f]+\b")
 SECRET = re.compile(r"access code|login code|pairing code|authorization token", re.I)
@@ -151,6 +154,26 @@ class Delivery:
         return dict(lines=dict(self.lines), bytes=self.size, errors=dict(self.errors), windows=windows)
 
 
+class AuthExpired(OSError):
+    pass
+
+
+def reauthenticate(manager, login, cookie_path):
+    request = Request(f"{manager.scheme}://{manager.netloc}/api/login",
+                      data=login.read_bytes(),
+                      headers={"X-InnerOS": "1", "Content-Type": "application/json"})
+    with urlopen(request, timeout=6) as response:
+        cookies = SimpleCookie()
+        for header in response.headers.get_all("Set-Cookie", []):
+            cookies.load(header)
+        if "inneros" not in cookies:
+            raise OSError("manager login returned no session cookie")
+        value = cookies["inneros"].value
+    pending = cookie_path.with_suffix(".tmp")
+    pending.write_text(f"inneros={value}\n")
+    pending.replace(cookie_path)
+
+
 class Capture:
     def __init__(self, ready):
         self.ready = ready
@@ -183,6 +206,8 @@ class Capture:
                                   f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
                                   f"Origin: {origin}\r\nCookie: inneros={cookie}\r\n\r\n").encode())
                     status = stream.readline().split(b" ", 2)
+                    if len(status) >= 2 and status[1] in (b"401", b"403"):
+                        raise AuthExpired("manager session expired")
                     if len(status) < 2 or status[1] != b"101":
                         raise OSError("native log WebSocket upgrade denied")
                     while (header := stream.readline()) != b"\r\n":
@@ -219,6 +244,7 @@ def main():
     parser.add_argument("manager", type=urlsplit)
     parser.add_argument("cookie", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("login", type=Path, nargs="?", help="manager login JSON for automatic re-authentication")
     args = parser.parse_args()
     os.umask(0o077)
     seq = 0
@@ -246,6 +272,16 @@ def main():
                         try:
                             event = next(events)
                         except StopIteration:
+                            break
+                        except AuthExpired:
+                            if args.login is not None:
+                                try:
+                                    reauthenticate(args.manager, args.login, args.cookie)
+                                    print("manager session renewed", flush=True)
+                                except (OSError, HTTPError, ValueError):
+                                    print("manager re-authentication failed", flush=True)
+                            else:
+                                print("manager session expired; no login JSON provided", flush=True)
                             break
                         except (OSError, ValueError) as error:
                             # Do not print cookie bytes or response bodies.
