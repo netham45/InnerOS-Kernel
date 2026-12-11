@@ -124,7 +124,6 @@ with tempfile.TemporaryDirectory(prefix='core-pf-safe-') as directory:
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
-print(f'core_pf_safe_host: passed (producer={banks * records * 48}, static_bound={static_bound})')
 
 # Compile the real host owner-lookup path against a poison-after-exit native
 # model. A stale td is deliberately non-dereferenceable; only tdfind can
@@ -220,7 +219,7 @@ int main(void) {
         rec.td = NULL;
         assert(lkl_host_thread_runstate(&native) == -1 && !locked);
     }
-    assert(unlocks == 10000);
+    assert(unlocks == 20000);
     return 0;
 }
 '''
@@ -231,3 +230,4 @@ with tempfile.TemporaryDirectory(prefix='core-pf-poison-') as directory:
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+print(f'core_pf_safe_host: passed (producer={banks * records * 48}, static_bound={static_bound}, poisoned=10000)')
