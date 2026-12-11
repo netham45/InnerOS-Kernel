@@ -37,6 +37,7 @@
 int lkl_blob_ctl(void *td, unsigned op, void *arg, unsigned callflags);
 extern int (*test_copyout_hook)(const void *src, void *dst, unsigned long n);
 int lkl_core_log_read(void *arg, unsigned cf);
+int lkl_core_teardown(lkl_u32 timeout_ms);
 
 /* ---- shared with core_entry_host.c ---------------------------------------- */
 extern int checks, failures;
@@ -2036,6 +2037,10 @@ static void test_concurrent_dead_halt(void)
     pthread_mutex_unlock(&fini_lock);
     CHECK_EQ(ctlk(LKL_CTL_HALT, &h), LKL_EBUSY);
     CHECK_EQ(fini_calls, 1);                       /* second DEAD HALT never entered a finalizer */
+    /* Loader FINI enters this same teardown boundary; it must not run a
+     * second finalizer while the controller's DEAD HALT owns it. */
+    CHECK_EQ(lkl_core_teardown(1000), LKL_EBUSY);
+    CHECK_EQ(fini_calls, 1);
     pthread_mutex_lock(&fini_lock);
     fini_release = 1;
     pthread_cond_broadcast(&fini_changed);
