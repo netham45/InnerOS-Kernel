@@ -112,6 +112,7 @@ lkl_proc_ept_probe(struct lkl_ept_probe *out)
             if (ep->td == NULL || ep->magic != LKL_EP_MAGIC)
                 continue;
             out->e[n].pid = ep->linux_pid;
+            out->e[n].state = (lkl_u32)-1; /* native state unavailable here */
             out->e[n].in_entry = __atomic_load_n(&ep->kt.in_entry, __ATOMIC_RELAXED);
             out->e[n].entries = __atomic_load_n(&ep->kt.ept_entries, __ATOMIC_RELAXED);
             out->e[n].nr = ep->kt.ept_nr;
