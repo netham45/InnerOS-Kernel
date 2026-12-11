@@ -26,6 +26,7 @@
 #include "lkl_vec.h"
 
 extern struct lkl_ktask *vec_ktask_of(void *td);      /* core/vec/vec_dispatch.c: the registered endpoint record of a td, NULL for any other thread */
+extern int vec_ktask_registered(void *td); /* requires native PROC_LOCK; no ktask dereference */
 
 #ifndef LKL_PRI_ELEVATE
 #define LKL_PRI_ELEVATE 0
@@ -529,7 +530,7 @@ ps5_pri_rescue_tick_cpu(unsigned cpu, void *td, char cls, unsigned long long hel
         __atomic_fetch_add(&rs.stale, 1, __ATOMIC_RELAXED);
         return;
     }
-    if (ps5_prof_owner_now_cpu(cpu) != td) {
+    if (!vec_ktask_registered(td) || ps5_prof_owner_now_cpu(cpu) != td) {
         __atomic_fetch_add(&rs.stale, 1, __ATOMIC_RELAXED);
         lkl_host_thread_unpin(proc);
         return;
@@ -546,7 +547,7 @@ ps5_pri_rescue_tick_cpu(unsigned cpu, void *td, char cls, unsigned long long hel
     ps5_pri_read(td, &p);
     if (st != PS5_RUNSTATE_CAN_RUN && st != PS5_RUNSTATE_RUNQ)
         counter = &rs.running;
-    else if (ps5_prof_owner_now_cpu(cpu) != td)
+    else if (!vec_ktask_registered(td) || ps5_prof_owner_now_cpu(cpu) != td)
         counter = &rs.stale;
     else if (p.flag < 0)
         counter = &rs.refused;
@@ -620,7 +621,7 @@ ps5_pri_rescue_tick(void *td, char cls, unsigned long long held_ms)
     }
     /* The owner pointer is validated by tdfind/PROC_LOCK before any native
      * read or thread_lock; the lease identity is checked again under lock. */
-    if (ps5_prof_owner_now() != td) {
+    if (!vec_ktask_registered(td) || ps5_prof_owner_now() != td) {
         __atomic_fetch_add(&rs.stale, 1, __ATOMIC_RELAXED);
         rq.run = 0;
         lkl_host_thread_unpin(proc);
@@ -635,7 +636,8 @@ ps5_pri_rescue_tick(void *td, char cls, unsigned long long held_ms)
     }
     ki->thread_lock_flags_(td, 0, "lkl", 0);
     st = *(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_STATE);
-    if (st == PS5_RUNSTATE_CAN_RUN || st == PS5_RUNSTATE_RUNQ) { /* still runnable and not on a CPU, now that the thread is locked */
+    if ((st == PS5_RUNSTATE_CAN_RUN || st == PS5_RUNSTATE_RUNQ) &&
+        vec_ktask_registered(td)) {
         sched_lend_fn(td, (unsigned)LKL_PRI_RESCUE);
         __atomic_store_n(&rescued, td, __ATOMIC_RELEASE);
         __atomic_fetch_add(&rs.lent, 1, __ATOMIC_RELAXED);

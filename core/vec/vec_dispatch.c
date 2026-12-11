@@ -435,6 +435,24 @@ lkl_vec_ktask_unregister(struct lkl_ktask *kt)
     }
 }
 
+/* Caller holds the native proc mutex. Membership check must not dereference
+ * the ktask: unregister may free it before this foreign observer runs. */
+int
+vec_ktask_registered(void *td)
+{
+    struct lkl_ktask *kt;
+    struct kt_slot *slot;
+    u32 tid;
+
+    if (!td)
+        return 0;
+    kt = (struct lkl_ktask *)FLDPTR(td, VK->thread_td_emuldata);
+    if (!kt || kt == KT_TOMB || !(slot = kt_find(kt)))
+        return 0;
+    tid = FLD32(td, VK->thread_td_tid);
+    return tid && __atomic_load_n(&slot->tid, __ATOMIC_ACQUIRE) == tid &&
+        __atomic_load_n(&slot->kt, __ATOMIC_ACQUIRE) == kt;
+}
 struct lkl_ktask *
 vec_ktask_of(void *td)
 {

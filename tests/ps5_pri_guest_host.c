@@ -50,6 +50,7 @@ struct lkl_ktask *vec_ktask_of(void *td)
             return &g_kt[i];
     return NULL;
 }
+int vec_ktask_registered(void *td) { return vec_ktask_of(td) != NULL; }
 static void unreg(void *td) { int i; for (i = 0; i < 32; i++) if (g_ktd[i] == td) g_ktd[i] = NULL; }
 
 struct td { unsigned char b[0x700]; };
