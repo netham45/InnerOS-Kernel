@@ -712,7 +712,8 @@ PY
 run_on_kvmhost() {
     local checkout deploy command var receipt=build/ps5/console-upload-receipts.json
     local -a connection=(-o BatchMode=yes -o ConnectTimeout=6 kvmhost) settings=() files=(
-        ps5/console.py ps5/pf/sottr-bench-run.sh ps5/pf/sottr-ftrace-capture.sh ps5/pf/sottr-ftrace-analyze.py
+        ps5/console.py ps5/loader_ack_collector.py ps5/pf/sottr-bench-run.sh
+        ps5/pf/collect-session.py ps5/pf/sottr-ftrace-capture.sh ps5/pf/sottr-ftrace-analyze.py
         ps5/pf/sottr-native-log.py ps5/pf/sottr-steam-state.py)
     checkout=$(realpath -- "$(dirname -- "$(realpath -- "$0")")/../..")
     if [[ -f "$checkout/$receipt" ]]; then files+=("$receipt"); fi
@@ -884,8 +885,7 @@ host_main() {
         fi
     }
     native_start() {
-        python3 "$runner_dir/sottr-native-log.py" "$manager" "$cookie" "$out" "$login" 9>&- > "$out/native-status.log" 2>&1 &
-        native_pid=$!
+        # The supervisor already connected to the early ports before launch.
         local ready_deadline
         monoclock; ready_deadline=$((tick + 10))
         until [[ -s "$out/native-ready.json" ]]; do
@@ -1161,6 +1161,10 @@ PY
         exit "$status"
     }
     trap 'host_exit "$?"' ERR EXIT
+    python3 "$runner_dir/collect-session.py" "${PS5_HOST:-192.168.3.211}" "$out" "$cookie" "$login" \
+        > "$out/collector-status.log" 2>&1 &
+    native_pid=$!
+    log "COLLECTORS_STARTED pid=$native_pid dir=$out"
 
     if [[ -n "$bundle" ]]; then
         host_stage manager-launch

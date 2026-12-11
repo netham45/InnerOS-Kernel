@@ -44,11 +44,11 @@ def _durable_append(path, data, created):
 class AckCollector(threading.Thread):
     """Connect (bounded retries), acknowledge every marker, stop at PHASE3_RESULT, EOF, error or silence."""
 
-    def __init__(self, host, log_path, *, port=PORT, connect_window=120.0, connect_interval=2.0, silence=120.0, follow=False):
+    def __init__(self, host, log_path, *, port=PORT, connect_window=120.0, connect_interval=2.0, connect_timeout=15.0, silence=120.0, follow=False):
         super().__init__(daemon=True, name='loader-ack-collector')
         self.host, self.port = host, port
         self.log_path = Path(log_path)
-        self.connect_window, self.connect_interval, self.silence = connect_window, connect_interval, silence
+        self.connect_window, self.connect_interval, self.connect_timeout, self.silence = connect_window, connect_interval, connect_timeout, silence
         self.follow = follow   # keep reading after PHASE3_RESULT (the InnerOS manager keeps forwarding its log)
         self.markers = []
         self.ring_header = None
@@ -61,6 +61,7 @@ class AckCollector(threading.Thread):
         self.loader_pid = None
         self.outcome = None       # 'result' | 'eof' | 'silence' | 'never-connected' | 'error'
         self.error = None
+        self.connected = False
         self.last_marker_at = None
         self._cancel = threading.Event()
         self._tw_restored = set()      # which of the two restore markers were seen since the temporary route last opened
@@ -97,7 +98,7 @@ class AckCollector(threading.Thread):
         deadline = time.monotonic() + self.connect_window
         while not self._cancel.is_set():
             try:
-                return socket.create_connection((self.host, self.port), timeout=15)
+                return socket.create_connection((self.host, self.port), timeout=self.connect_timeout)
             except OSError as error:
                 if time.monotonic() + self.connect_interval > deadline:
                     self.error = f'{type(error).__name__}: {error}'
@@ -111,6 +112,7 @@ class AckCollector(threading.Thread):
             if conn is None:
                 self.outcome = 'cancelled' if self._cancel.is_set() else 'never-connected'
                 return
+            self.connected = True
             self._log('CONNECTED')
             self.last_marker_at = time.monotonic()
             conn.settimeout(1.0)
@@ -183,7 +185,9 @@ class AckCollector(threading.Thread):
                 self.outcome = 'cancelled'
 
     def summary(self):
-        return {'outcome': self.outcome, 'error': self.error, 'markers': len(self.markers),
+        return {'outcome': self.outcome, 'error': self.error, 'connected': self.connected,
+                'log_bytes': self.log_path.stat().st_size if self.log_path.exists() else 0,
+                'markers': len(self.markers),
                 'last_marker': self.markers[-1] if self.markers else None, 'temp_window_open': self._tw_open,
                 'loader_status': self.loader_status, 'loader_pid': self.loader_pid,
                 'result_line': self.result_line, 'log': str(self.log_path),

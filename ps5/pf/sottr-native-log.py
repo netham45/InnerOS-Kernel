@@ -2,7 +2,7 @@
 """Capture authenticated InnerOS logs, including unmodified per-frame records."""
 import argparse
 import base64
-from collections import Counter
+from collections import Counter, deque
 from http.cookies import SimpleCookie
 from contextlib import closing
 import json
@@ -193,7 +193,7 @@ class Capture:
     def pull(self, manager, cookie, start):
         host, port = manager.hostname, manager.port
         key = base64.b64encode(os.urandom(16)).decode()
-        with socket.create_connection((host, port), timeout=3) as raw:
+        with socket.create_connection((host, port), timeout=1) as raw:
             conn = ssl.create_default_context().wrap_socket(raw, server_hostname=host) if manager.scheme == "https" else raw
             self.connection = conn
             try:
@@ -248,6 +248,25 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     seq = 0
+    seen = set()
+    recent = []
+    # A restarted collector may replay the manager's ring. Keep the tail of
+    # the existing log so reconnects do not duplicate PF windows.
+    previous = args.output / "manager-ws.log"
+    if previous.exists():
+        with previous.open("rb") as stream:
+            stream.seek(max(0, stream.seek(0, os.SEEK_END) - (1 << 20)))
+            if stream.tell():
+                stream.readline()
+            for raw in stream:
+                try:
+                    row = json.loads(raw)
+                    if "seq" in row:
+                        recent.append((row["seq"], row["ms"]))
+                except (ValueError, KeyError):
+                    continue
+    recent = deque(recent[-16384:])
+    seen.update(recent)
     delivery = Delivery()
     capture = Capture(args.output / "native-ready.json")
     signal.signal(signal.SIGTERM, capture.stop)
@@ -260,14 +279,22 @@ def main():
         # Each completed WebSocket event reaches the PC page cache before its
         # sequence is acknowledged. A console crash never waits for 256 KiB
         # of future events or for a graceful collector shutdown.
-        with (args.output / "manager-ws.log").open("x", encoding="utf-8", buffering=1) as out, \
-                pf_path.open("x", encoding="utf-8", buffering=1) as pf:
+        with (args.output / "manager-ws.log").open("a", encoding="utf-8", buffering=1) as out, \
+                pf_path.open("a", encoding="utf-8", buffering=1) as pf:
             while not capture.stopping:
+                if not args.cookie.exists() and args.login is not None:
+                    try:
+                        reauthenticate(args.manager, args.login, args.cookie)
+                    except (OSError, HTTPError, ValueError):
+                        time.sleep(1)
+                        continue
                 cookies = args.cookie.read_text()
                 cookie = re.search(r"\binneros\s+(\S+)", cookies) or re.search(r"\binneros=([^;\s]+)", cookies)
                 if not cookie:
                     raise ValueError("manager cookie not found")
-                with closing(capture.pull(args.manager, cookie[1], seq)) as events:
+                # A new manager process starts its sequence over; asking from
+                # zero also recovers the entire still-buffered ring on reconnect.
+                with closing(capture.pull(args.manager, cookie[1], 0)) as events:
                     while True:
                         try:
                             event = next(events)
@@ -288,8 +315,7 @@ def main():
                             print(type(error).__name__, flush=True)
                             break
                         if event is None:
-                            if not capture.ready.exists():
-                                publish(capture.ready, {"connected": True})
+                            publish(capture.ready, {"connected": True, "utc": time.time()})
                             continue
                         if event.get("gap"):
                             delivery.errors["manager replay gap"] += 1
@@ -297,10 +323,15 @@ def main():
                             seq = event["from"]
                             continue
                         number = event["seq"]
-                        if number < seq:
+                        identity = (number, event["ms"])
+                        if identity in seen:
                             continue
-                        if seq and number != seq:
+                        if seq and number > seq:
                             delivery.errors["manager sequence discontinuity"] += 1
+                        seen.add(identity)
+                        recent.append(identity)
+                        if len(recent) > 16384:
+                            seen.discard(recent.popleft())
                         text = event["text"]
                         profiling = text.startswith(("pf core ", "pf comp ", "pf gpud ",
                                                      "pfb ", "pf transport: "))
@@ -331,6 +362,7 @@ def main():
                             if not proof.exists():
                                 publish(proof, event)
                                 print(f"GUESTPC_SAMPLE pid={pid} seq={event.get('seq')}", flush=True)
+                capture.ready.unlink(missing_ok=True)
                 if not capture.stopping:
                     time.sleep(0.25)
             for dest in (out, pf):
@@ -340,6 +372,7 @@ def main():
         delivery.errors["collector failed"] += 1
         raise
     finally:
+        capture.ready.unlink(missing_ok=True)
         publish(args.output / "pf-delivery.json", delivery.report())
 
 

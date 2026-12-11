@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Collect PS5 boot/session streams into separate durable files from before launch.
+
+Usage: collect-session.py HOST RUN_DIR COOKIE_FILE LOGIN_JSON
+Only one collector may own loader TCP 9634. Stop any previous 9634 collector
+before starting this process; the other ps5log ports permit multiple clients.
+"""
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from loader_ack_collector import AckCollector  # noqa: E402
+
+HOST, RUN, COOKIE, LOGIN = sys.argv[1:]
+RUN = Path(RUN)
+SCRIPT = Path(__file__).with_name("sottr-native-log.py")
+stop = threading.Event()
+child = None
+
+
+def record(name, **fields):
+    # Status is distinct from raw stream data: a refused attempt can never
+    # overwrite or be mistaken for proof that the stream was empty.
+    row = dict(utc=time.time(), port=name, **fields)
+    with (RUN / f"status-{name}.jsonl").open("a", encoding="utf-8", buffering=1) as dest:
+        dest.write(json.dumps(row, separators=(",", ":")) + "\n")
+
+
+def stream(port):
+    path = RUN / f"logs-{port}.log"
+    attempts = 0
+    with path.open("ab", buffering=0) as dest:
+        while not stop.is_set():
+            attempts += 1
+            try:
+                with socket.create_connection((HOST, port), timeout=1) as conn:
+                    record(port, state="connected", attempt=attempts, data_bytes=path.stat().st_size)
+                    conn.settimeout(2)
+                    while not stop.is_set():
+                        try:
+                            data = conn.recv(65536)
+                        except socket.timeout:
+                            continue
+                        if not data:
+                            break
+                        dest.write(data)
+                    record(port, state="disconnected", data_bytes=path.stat().st_size)
+            except OSError as error:
+                if attempts == 1 or attempts % 30 == 0:
+                    record(port, state="retrying", attempt=attempts,
+                           error=f"{type(error).__name__}: {error}", data_bytes=path.stat().st_size)
+            stop.wait(1)
+
+
+def loader():
+    path = RUN / "loader-ack-9634.log"
+    attempts = 0
+    while not stop.is_set():
+        attempts += 1
+        collector = AckCollector(HOST, path, connect_window=2, connect_interval=1,
+                                 connect_timeout=1, silence=120, follow=True)
+        collector.start()
+        while collector.is_alive() and not stop.wait(1):
+            pass
+        if collector.is_alive():
+            collector.cancel()
+        collector.join()
+        summary = collector.summary()
+        summary.update(attempt=attempts, data_bytes=path.stat().st_size if path.exists() else 0)
+        record(9634, **summary)
+        stop.wait(1)
+
+
+def shutdown(*_):
+    stop.set()
+    if child is not None:
+        child.terminate()
+
+
+def main():
+    global child
+    os.umask(0o077)
+    RUN.mkdir(parents=True, exist_ok=True)
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+    for port in (9645, 9530):
+        threading.Thread(target=stream, args=(port,), daemon=True).start()
+    threading.Thread(target=loader, daemon=True).start()
+    while not stop.is_set():
+        with (RUN / "native-status.log").open("ab", buffering=0) as out:
+            child = subprocess.Popen([sys.executable, str(SCRIPT), f"http://{HOST}:9640",
+                                      COOKIE, str(RUN), LOGIN], stdout=out, stderr=out)
+            record(9640, state="starting", pid=child.pid,
+                   data_bytes=(RUN / "manager-ws.log").stat().st_size if (RUN / "manager-ws.log").exists() else 0)
+            while child.poll() is None and not stop.wait(1):
+                pass
+            if child.poll() is None:
+                child.terminate()
+            result = child.wait()
+            child = None
+            record(9640, state="stopped", exit_code=result,
+                   data_bytes=(RUN / "manager-ws.log").stat().st_size if (RUN / "manager-ws.log").exists() else 0)
+        stop.wait(1)
+
+
+if __name__ == "__main__":
+    main()
