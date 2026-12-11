@@ -17,8 +17,10 @@ static int fails;
 
 static char ring[1 << 16];
 static int longest, partial;
+static int snapshot_locked;
 int lkl_printf(const char *fmt, ...)
 {
+    CHECK(!snapshot_locked);
     va_list ap;
     char rec[1024];
     size_t l;
@@ -94,7 +96,7 @@ static void reset(void)
 
 /* snapshot table for lkl_host_threads_each */
 static struct { void *td; const char *name; int kt; } thr[64]; static int nthr;
-void lkl_host_threads_each(void (*fn)(void *, const char *, int, void *), void *arg) { for (int i = 0; i < nthr; i++) fn(thr[i].td, thr[i].name, thr[i].kt, arg); }
+void lkl_host_threads_each(void (*fn)(void *, const char *, int, void *), void *arg) { for (int i = 0; i < nthr; i++) { snapshot_locked = 1; fn(thr[i].td, thr[i].name, thr[i].kt, arg); snapshot_locked = 0; } }
 void *lkl_host_thread_pin(void *td) { return td; }
 void lkl_host_thread_unpin(void *proc) { (void)proc; }
 

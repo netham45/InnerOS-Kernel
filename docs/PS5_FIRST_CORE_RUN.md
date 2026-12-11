@@ -396,6 +396,9 @@ state and the derived spin classification. The separate legacy profile
 sampler's configured period is 2 ms.
 PF semaphore grants use the waiter's own target decision recorded under
 the semaphore bucket; the granting thread never reads a foreign td or ktask.
+The priority thread snapshot copies bounded names and priority tuples while
+each native process is pinned, releases `PROC_LOCK`, then prints the lines;
+logging must not run under that native mutex.
 `core_coord` starts the window coordinator; the dedicated printer writes only to the PF ring consumed over
 the existing TCP log relay. PF native workers request priority 767 (strictly
 below guest priority 740). The two producer banks now contain 256 × 48-byte

@@ -258,9 +258,12 @@ int lkl_host_mem_release(void);
  * the thread finished its body and lingers asleep until LKL joins/detaches it. */
 void lkl_host_threads_dump(unsigned long base);
 
-/* Every thread that has used the host layer (lock-free walk of the thread records): fn(td, name, kthread, arg); name is NULL for a thread that never named itself, kthread = 1 for an LKL
- * kthread (kproc "lkl"), 0 for any other thread that used LKL (a guest endpoint or a launcher).  A record released while it is read is skipped (td == NULL).  The PS5 priority snapshot
- * (core/target/ps5/ps5_pri.c) and nothing else uses it. */
+/* Every thread that has used the host layer (lock-free walk of the thread
+ * records): fn(td, name, kthread, arg); name is NULL for unnamed threads.
+ * A released record is skipped. Each callback runs with that thread's
+ * PROC_LOCK held, so it must only copy/read native fields: do not log, sleep,
+ * allocate, re-pin the same proc, or retain td/name after the callback.
+ * The PS5 priority snapshot is the sole consumer. */
 void lkl_host_threads_each(void (*fn)(void *td, const char *name, int kthread, void *arg), void *arg);
 
 /* Thread priority policy hook: NULL (every tier) = no policy.  A target that has one installs it before any LKL kthread or endpoint runs (the PS5 INIT, LKL_PRI_ELEVATE != 0).  Called on the

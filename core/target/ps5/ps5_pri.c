@@ -980,9 +980,11 @@ ps5_pri_note_owner(void *td, char cls)
 #define TUP 6u
 struct snap {
     unsigned thr_shown, thr_total;
+    struct { struct ps5_pri pri; char name[16]; } thr[24];
     unsigned ept_total;
 #if LKL_PRI_EPT_NAMES
     unsigned ept_named;
+    struct { struct ps5_pri pri; char name[16]; int tid; } ept[32];
 #endif
     struct { unsigned short pri, base, cls, user; int neg; unsigned n; } t[TUP];
     unsigned ept_other;
@@ -999,24 +1001,29 @@ snap_one(void *td, const char *name, int kthread, void *arg)
     if (kthread) {
         s->thr_total++;
         if (s->thr_shown < 24u) {
-            s->thr_shown++;
-            lkl_printf("ps5: pri thr %.15s pri=%u base=%u cls=%u user=%u f=%x\n", name != NULL ? name : "?", p.pri, p.base, p.cls, p.user, (unsigned)p.flag);
+            unsigned k;
+            unsigned at = s->thr_shown++;
+            const char *src = name != NULL ? name : "?";
+
+            s->thr[at].pri = p;
+            for (k = 0; k < 15u && src[k] != 0; k++)
+                s->thr[at].name[k] = src[k];
+            s->thr[at].name[k] = 0;
         }
         return;
     }
     s->ept_total++;
 #if LKL_PRI_EPT_NAMES
-    if ((p.base != 700 || p.user != 700 || p.pri != 700) && s->ept_named < 32u) {      /* WHICH threads are not at the default user priority (the 255 group of the K/L/M rings): tid + name (td fields only, like the rest of the snapshot) */
+    if ((p.base != 700 || p.user != 700 || p.pri != 700) && s->ept_named < 32u) {
         const volatile char *nm = (const volatile char *)td + PS5_TD_NAME;
-        char buf[16];
+        unsigned at = s->ept_named++;
         unsigned k;
 
+        s->ept[at].pri = p;
+        s->ept[at].tid = *(const volatile int *)((const volatile unsigned char *)td + PS5_TD_TID);
         for (k = 0; k < 15u && nm[k] != 0; k++)
-            buf[k] = nm[k] >= 32 && nm[k] < 127 ? nm[k] : '?';
-        buf[k] = 0;
-        s->ept_named++;
-        lkl_printf("ps5: pri ept1 tid=%d name=%s pri=%u base=%u cls=%u user=%u f=%x\n", *(const volatile int *)((const volatile unsigned char *)td + PS5_TD_TID), buf, p.pri, p.base, p.cls, p.user,
-                   (unsigned)p.flag);
+            s->ept[at].name[k] = nm[k] >= 32 && nm[k] < 127 ? nm[k] : '?';
+        s->ept[at].name[k] = 0;
     }
 #endif
     for (i = 0; i < TUP; i++)
@@ -1116,6 +1123,20 @@ ps5_pri_dump(void)
         for (i = 0; i < sizeof(s); i++)
             ((char *)&s)[i] = 0;
         lkl_host_threads_each(snap_one, &s);
+        /* The iterator pins each native proc; do not print under PROC_LOCK. */
+        for (i = 0; i < s.thr_shown; i++) {
+            const struct ps5_pri *p = &s.thr[i].pri;
+            lkl_printf("ps5: pri thr %.15s pri=%u base=%u cls=%u user=%u f=%x\n",
+                       s.thr[i].name, p->pri, p->base, p->cls, p->user, (unsigned)p->flag);
+        }
+#if LKL_PRI_EPT_NAMES
+        for (i = 0; i < s.ept_named; i++) {
+            const struct ps5_pri *p = &s.ept[i].pri;
+            lkl_printf("ps5: pri ept1 tid=%d name=%s pri=%u base=%u cls=%u user=%u f=%x\n",
+                       s.ept[i].tid, s.ept[i].name, p->pri, p->base, p->cls, p->user,
+                       (unsigned)p->flag);
+        }
+#endif
         lkl_printf("ps5: pri thr total=%u shown=%u ept total=%u\n", s.thr_total, s.thr_shown, s.ept_total);
         for (i = 0; i < TUP && s.t[i].n != 0; i++) {
             /* one ept tuple per line: pri/base/cls/user[neg]: n */
