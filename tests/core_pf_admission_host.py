@@ -34,6 +34,9 @@ fixture = r'''
 #define PF_CLOSED (UINT64_C(1) << 31)
 #define PF_COUNT_MASK (PF_CLOSED - 1)
 #define PF_EPOCH(w) (((w) + 1) << 32)
+#define LKL_PF_CORE_REC 1u
+static unsigned enabled = 1;
+static int lkl_pf_core_enabled(unsigned bit) { return !!(enabled & bit); }
 struct pf_admission { uint64_t tickets; unsigned finished; };
 struct pf_bank { struct pf_admission paths; unsigned thinned; };
 static struct pf_bank bank;
@@ -46,6 +49,10 @@ int main(void)
     lkl_pf_sample_drop(7, 2);
     assert(bank.thinned == 2 && bank.paths.finished == 1);
     assert((bank.paths.tickets & PF_COUNT_MASK) == 1);
+    enabled = 0;
+    lkl_pf_sample_drop(7, 5);
+    assert(bank.thinned == 2 && bank.paths.finished == 1);
+    enabled = 1;
 
     /* A producer delayed until the same bank is recycled must not alter it. */
     bank.paths.tickets = PF_EPOCH(UINT64_C(9));
