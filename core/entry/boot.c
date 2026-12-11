@@ -1924,6 +1924,9 @@ int lkl_core_halt(void *td, lkl_u32 timeout_ms)
     }
     if (linux_halt && lkl_ld32(&lkl_keep.net_up)) {
         lkl_u32 net_timeout_ms = timeout_ms ? timeout_ms : 10000;
+        /* pause_sbt normally waits 10 ms, but an early return must not turn
+         * a bounded HALT into millions of native net-fini retries. */
+        lkl_u32 net_attempts = net_timeout_ms / 10 + (net_timeout_ms % 10 != 0);
 
         lkl_net_stats(&net_saved);
         net_saved_valid = 1;
@@ -1932,7 +1935,7 @@ int lkl_core_halt(void *td, lkl_u32 timeout_ms)
                 lkl_st32(&lkl_keep.net_up, 0);
                 break;
             }
-            if (!teardown_left(start_ns, net_timeout_ms)) {
+            if (--net_attempts == 0 || !teardown_left(start_ns, net_timeout_ms)) {
                 lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);
                 return LKL_EBUSY; /* Linux's HALT would free the in-flight buffers */
             }
