@@ -7,10 +7,10 @@ typedef uint64_t u64;
 #include "../kernel/drivers/gpu/drm/virtio/virtgpu_vblank_phase.h"
 
 /* Model the DRM atomic helper's synthetic flip_done event while exercising
- * the driver's actual phase helpers. A disabled vblank sends immediately;
- * an enabled source must fire its timer before the 10-second helper wait. */
+ * the driver's actual phase helpers. A failed drm_crtc_vblank_get sends
+ * immediately; successful acquisition requires a timer IRQ. */
 struct flip_commit {
-    int enabled;
+    int vblank_get_ok;
     int timer_running;
     int event_present;
     int armed;
@@ -23,7 +23,7 @@ static void flush_without_frame(struct flip_commit *commit)
 {
     if (!commit->event_present)
         return;
-    if (!commit->enabled) {
+    if (!commit->vblank_get_ok) {
         commit->done = 1;
         return;
     }
@@ -41,7 +41,7 @@ static void timer_vblank(struct flip_commit *commit, u64 now, u64 period)
     if (first <= latest &&
         virtio_gpu_vblank_should_count(latest, commit->last_counted, period)) {
         commit->last_counted = latest;
-        if (commit->enabled && commit->armed) {
+        if (commit->vblank_get_ok && commit->armed) {
             commit->armed = 0;
             commit->done = 1;
         }
@@ -51,16 +51,16 @@ static void timer_vblank(struct flip_commit *commit, u64 now, u64 period)
 static void test_flip_completion_paths(u64 anchor, u64 period)
 {
     struct flip_commit active = {1, 1, 1, 0, 0, anchor, anchor + period};
-    struct flip_commit disabled = {0, 0, 1, 0, 0, anchor, anchor + period};
+    struct flip_commit get_failed = {0, 0, 1, 0, 0, anchor, anchor + period};
     struct flip_commit no_irq = {1, 0, 1, 0, 0, anchor, anchor + period};
     struct flip_commit no_event = {1, 1, 0, 0, 0, anchor, anchor + period};
 
     flush_without_frame(&active);
-    flush_without_frame(&disabled);
+    flush_without_frame(&get_failed);
     flush_without_frame(&no_irq);
     flush_without_frame(&no_event);
     assert(active.armed && !active.done);
-    assert(disabled.done && !disabled.armed);
+    assert(get_failed.done && !get_failed.armed);
     assert(no_irq.armed && !no_irq.done);
     assert(!no_event.armed && !no_event.done);
     timer_vblank(&active, anchor + period, period);
