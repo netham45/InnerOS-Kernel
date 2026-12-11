@@ -109,7 +109,7 @@ endif
 
 LKL_ENTRY_POINTS += \
 	lkl_ext_user_syscall lkl_ext_user_resume lkl_ext_user_fault \
-	lkl_ext_user_ia32_task lkl_ext_user_vdso32_entry \
+	lkl_ext_user_ia32_task lkl_ext_user_umip_ldt lkl_ext_user_vdso32_entry \
 	lkl_ext_user_syscall_fused lkl_ext_user_stop \
 	lkl_ext_user_set_xstate lkl_ext_user_get_xstate \
 	lkl_ext_user_take_signal_events lkl_ext_user_register_projection_ops \
