@@ -18,6 +18,26 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from loader_ack_collector import AckCollector  # noqa: E402
 
+if len(sys.argv) == 3 and sys.argv[1] == "--status":
+    root = Path(sys.argv[2])
+    for port, name in ((9634, "loader-ack-9634.log"), (9640, "manager-ws.log"),
+                       (9645, "logs-9645.log"), (9530, "logs-9530.log")):
+        status = root / f"status-{port}.jsonl"
+        row = {}
+        if status.exists():
+            with status.open("rb") as source:
+                source.seek(max(0, source.seek(0, os.SEEK_END) - 8192))
+                if source.tell():
+                    source.readline()
+                for raw in source:
+                    row = json.loads(raw)
+        data = root / name
+        row["current_data_bytes"] = data.stat().st_size if data.exists() else 0
+        row["status_age_seconds"] = round(time.time() - row["utc"], 1) if "utc" in row else None
+        print(json.dumps(row, sort_keys=True))
+    sys.exit(0)
+
+
 HOST, RUN, COOKIE, LOGIN = sys.argv[1:]
 RUN = Path(RUN)
 SCRIPT = Path(__file__).with_name("sottr-native-log.py")
@@ -42,15 +62,24 @@ def stream(port):
             try:
                 with socket.create_connection((HOST, port), timeout=1) as conn:
                     record(port, state="connected", attempt=attempts, data_bytes=path.stat().st_size)
-                    conn.settimeout(2)
+                    conn.settimeout(1)
+                    last_data = 0
+                    last_report = time.monotonic()
                     while not stop.is_set():
                         try:
                             data = conn.recv(65536)
                         except socket.timeout:
-                            continue
-                        if not data:
+                            data = None
+                        if data == b"":
                             break
-                        dest.write(data)
+                        if data:
+                            dest.write(data)
+                            last_data = time.monotonic()
+                        now = time.monotonic()
+                        if now - last_report >= 5:
+                            record(port, state="receiving" if last_data > last_report else "connected-idle",
+                                   data_bytes=path.stat().st_size)
+                            last_report = now
                     record(port, state="disconnected", data_bytes=path.stat().st_size)
             except OSError as error:
                 if attempts == 1 or attempts % 30 == 0:
@@ -64,14 +93,22 @@ def loader():
     attempts = 0
     while not stop.is_set():
         attempts += 1
-        collector = AckCollector(HOST, path, connect_window=2, connect_interval=1,
+        collector = AckCollector(HOST, path, connect_window=1, connect_interval=1,
                                  connect_timeout=1, silence=120, follow=True)
         collector.start()
         connected = False
+        last_size = 0
+        last_report = time.monotonic()
         while collector.is_alive() and not stop.wait(1):
+            size = path.stat().st_size if path.exists() else 0
             if collector.connected and not connected:
                 connected = True
-                record(9634, state="connected", attempt=attempts, data_bytes=path.stat().st_size)
+                record(9634, state="connected", attempt=attempts, data_bytes=size)
+            if connected and time.monotonic() - last_report >= 5:
+                record(9634, state="receiving" if size > last_size else "connected-idle",
+                       data_bytes=size)
+                last_size = size
+                last_report = time.monotonic()
         if collector.is_alive():
             collector.cancel()
         collector.join()
@@ -103,18 +140,20 @@ def main():
             record(9640, state="starting", pid=child.pid,
                    data_bytes=(RUN / "manager-ws.log").stat().st_size if (RUN / "manager-ws.log").exists() else 0)
             connected = False
+            last_size = 0
             attempts = 0
             while child.poll() is None and not stop.wait(1):
                 ready = (RUN / "native-ready.json").exists()
+                log = RUN / "manager-ws.log"
+                size = log.stat().st_size if log.exists() else 0
                 if ready != connected:
                     connected = ready
-                    record(9640, state="connected" if ready else "retrying",
-                           data_bytes=(RUN / "manager-ws.log").stat().st_size)
-                elif not ready:
-                    attempts += 1
-                    if attempts % 5 == 0:
-                        record(9640, state="retrying", attempt=attempts,
-                               data_bytes=(RUN / "manager-ws.log").stat().st_size)
+                    record(9640, state="connected" if ready else "retrying", data_bytes=size)
+                attempts += 1
+                if attempts % 5 == 0:
+                    record(9640, state=("receiving" if size > last_size else "connected-idle") if ready else "retrying",
+                           attempt=attempts, data_bytes=size)
+                    last_size = size
             if child.poll() is None:
                 child.terminate()
             result = child.wait()
