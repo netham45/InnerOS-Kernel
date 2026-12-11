@@ -3043,11 +3043,9 @@ static void test_rammap_ptfloor(void)
     CHECK(lkl_target_rammap_ctl(&td, &a) == 0 && a.nmaps == 1 && pm->resident == 64);
     a.cmd = LKL_RAMMAP_UNMAP;
     CHECK(lkl_target_rammap_ctl(&td, &a) == 0 && a.nmaps == 0 && pm->resident == 0);
-    pool_setup(0, 0);                                             /* unreadable struct: guard OFF, the mapping proceeds */
+    pool_setup(0, 0);                                             /* unreadable pool: fail closed rather than spend unproven Sony PT pages */
     a.cmd = LKL_RAMMAP_MAP;
-    CHECK(lkl_target_rammap_ctl(&td, &a) == 0 && a.nmaps == 1);
-    a.cmd = LKL_RAMMAP_UNMAP;
-    CHECK(lkl_target_rammap_ctl(&td, &a) == 0 && a.nmaps == 0 && pm->resident == 0 && vm->refs == 1 && v_leak == 0);
+    CHECK(lkl_target_rammap_ctl(&td, &a) == 12 && a.nmaps == 0);
     CHECK(VIOLATIONS() == 0);
     free_vm(vm);
 }
@@ -3598,7 +3596,7 @@ static void test_leaf_policy_and_arena_steps(void)
     memset(kmodel.hdr, 0, sizeof(kmodel.hdr));
     *(unsigned long long *)(kmodel.hdr + 0x20) = (unsigned long long)(uintptr_t)kpml4;
     ps5_ram_set_probe(k_present);
-    pool_setup(0, 0);                                                         /* guard off: this test is about the mapping shapes */
+    pool_setup(4096, PS5_PTPOOL_FLOOR + 2000);                   /* enough upper tables: exercise mapping shapes, not a pool refusal */
     /* a 64 MiB physical run, 2 MiB aligned, as the real direct memory delivered it */
     {
         unsigned long long i;
@@ -3695,7 +3693,7 @@ static void test_kernel_views(void)
     ktree = pm;
     memset(kmodel.hdr, 0, sizeof(kmodel.hdr));
     *(unsigned long long *)(kmodel.hdr + 0x20) = (unsigned long long)(uintptr_t)pm->pml4;
-    pool_setup(0, 0);
+    pool_setup(4096, PS5_PTPOOL_FLOOR + 2000);
     ps5_ram_set_probe(NULL);
 
     /* default view: 4 KiB groups only (no PDE leaf is ever created; removal goes through pmap_remove) */
@@ -5066,6 +5064,7 @@ static void baseline_reserve_install(void)
     struct ps5_ptres_plan plan;
 
     ps5_ram_bind((unsigned long long)(uintptr_t)fake_text);
+    pool_setup(4096, PS5_PTPOOL_FLOOR + 2000);
     CHECK(ps5_ptres_plan(0x700000000ull, 4ull << 20, &plan) == 0);
     memset(fake_text + 0x39afd90ull + (unsigned long long)PS5_PT_EXT_DOMAIN * 0x68, 0, 0x68);
     CHECK(ps5_ptres_install(&plan) == 0);
