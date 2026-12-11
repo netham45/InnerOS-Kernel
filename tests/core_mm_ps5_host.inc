@@ -5061,6 +5061,16 @@ static void bench_fault_projection(void)
     free(mm);
 }
 
+static void baseline_reserve_install(void)
+{
+    struct ps5_ptres_plan plan;
+
+    ps5_ram_bind((unsigned long long)(uintptr_t)fake_text);
+    CHECK(ps5_ptres_plan(0x700000000ull, 4ull << 20, &plan) == 0);
+    memset(fake_text + 0x39afd90ull + (unsigned long long)PS5_PT_EXT_DOMAIN * 0x68, 0, 0x68);
+    CHECK(ps5_ptres_install(&plan) == 0);
+}
+
 int main(int argc, char **argv)
 {
     struct lkl_host_cfg cfg = { 0, 0, 0, 0 };
@@ -5172,15 +5182,8 @@ int main(int argc, char **argv)
     test_hole_encoding_vs_remove();
     test_pte_api();
     test_ad_race();
-    {   /* Projection requires private PT backing even in the baseline
-         * fixtures; the Sony pool supplies upper tables only. */
-        struct ps5_ptres_plan reserve_plan;
-
-        ps5_ram_bind((unsigned long long)(uintptr_t)fake_text);
-        CHECK(ps5_ptres_plan(0x700000000ull, 4ull << 20, &reserve_plan) == 0);
-        memset(fake_text + 0x39afd90ull + (unsigned long long)PS5_PT_EXT_DOMAIN * 0x68, 0, 0x68);
-        CHECK(ps5_ptres_install(&reserve_plan) == 0);
-    }
+    /* Projection requires private PT backing; Sony supplies upper tables. */
+    baseline_reserve_install();
     test_map_unmap_protect();
     test_map_slots();
     test_rejections();
@@ -5189,11 +5192,11 @@ int main(int argc, char **argv)
     test_console_selftest();
     test_console_projtest();
     test_console_g0probe();
-    CHECK(ps5_ram_ptres_release() == 0);   /* donation/ptpool tests build their own reserve */
-    ps5_ram_set_bound_check(test_bound_yes);                                    /* the DMAP tests donate as a BOUND donor; test_dmap_wb checks the refusal */
+    CHECK(ps5_ram_ptres_release() == 0);
     test_donation();
     test_ram_ctl();
     test_dmem_pool();
+    baseline_reserve_install();
     test_donated_projection();
     test_ram_selftest();
     test_rammap();
@@ -5203,6 +5206,7 @@ int main(int argc, char **argv)
     test_rammap_donated();
     test_f5_audit();
     test_window_projection();
+    CHECK(ps5_ram_ptres_release() == 0);   /* ptpool shortage cases start without a reserve */
     test_ptpool();
     test_rammap_ptfloor();
     test_ram_selftest_with_pool();
@@ -5216,8 +5220,10 @@ int main(int argc, char **argv)
     test_leaf_projection();
     test_trace_replay();
     test_release_race();
+    baseline_reserve_install();
     for (i = 0; i < 40; i++)
         model_test(0x5eed0000ull + i * 7919, 400);
+    CHECK(ps5_ram_ptres_release() == 0);
     CHECK(VIOLATIONS() == 0);
 
     test_host_mem_dmap();
