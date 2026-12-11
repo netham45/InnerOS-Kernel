@@ -304,7 +304,7 @@ int ps5_ptpool_allow(ps5_u32 need)
 #ifdef LKL_SMP
         !kva_growth &&
 #endif
-        ps5_ptres_active() ? PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN : PS5_PTPOOL_FLOOR;
+        ps5_ptres_active() ? PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN + PS5_PTPOOL_UPPER_HEADROOM : PS5_PTPOOL_FLOOR;
 #ifdef LKL_SMP
     if (p.free < floor || p.free - floor < pending) {
 #else

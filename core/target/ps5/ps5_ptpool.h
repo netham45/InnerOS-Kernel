@@ -72,6 +72,7 @@ extern ps5_u32 ps5_pt_ext_domain, ps5_pmap_domain, ps5_pt_pool_enabled, ps5_pt_p
 #define PS5_PT_POOL_PA ps5_pt_pool_pa
 #define PS5_PTPOOL_FLOOR_EXT   512u      /* the floor of domain 0 while the reserve is installed: the guest then takes only PDP/PD pages from it (~5 per process; the four table-allocation sites hard-code domain 0 for pindex > 0x3ffffff, so those levels cannot be served by the reserve without patching kernel text) */
 #define PS5_PTPOOL_UPPER_MARGIN 256u /* extra domain-0 headroom while guest upper tables grow */
+#define PS5_PTPOOL_UPPER_HEADROOM 32u /* in-flight Sony upper tables not represented by our pending claims */
 #define PS5_PTRES_FLOOR_BYTES  (96ull << 20)    /* user decision: size the page tables for 32 GiB of 4 KiB mappings whatever the RAM size: 16384 PT pages + PD/PDP and headroom = 96 MiB (24.5k pages) */
 #define PS5_PTRES_SLACK        64u       /* minimum free private PT pages (no domain-0 fallback) */
 #define PS5_PTRES_MIN_BYTES    (4ull << 20)    /* a reserve smaller than this is not worth installing */

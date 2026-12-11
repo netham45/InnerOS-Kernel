@@ -4433,7 +4433,7 @@ static void test_ptres(void)
     ps5_ptres_stats_get(&rs);
     CHECK(ps5_ptres_install(&plan) == 0 && ps5_ptres_active() && n_poollock == 0);
     {   /* while the reserve is installed the domain-0 floor drops to PS5_PTPOOL_FLOOR_EXT (the guest then takes only PDP/PD pages from it); without it the old floor applies */
-        pool_setup(4096, PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN + 5);
+        pool_setup(4096, PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN + PS5_PTPOOL_UPPER_HEADROOM + 5);
         CHECK(ps5_ptpool_allow(5) == 0 && ps5_ptpool_allow(6) == 12);
         CHECK(PS5_PTPOOL_FLOOR_EXT < PS5_PTPOOL_FLOOR);
         pool_setup(4096, PS5_PTPOOL_FLOOR + 2000);
@@ -4510,12 +4510,12 @@ static void test_ptres(void)
         const unsigned long long far = GV(0) + (1ull << 39);
 
         ps5_ptpool_stats_get(&before);
-        pool_setup(4096, PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN + 1);
+        pool_setup(4096, PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN + PS5_PTPOOL_UPPER_HEADROOM + 1);
         CHECK(mm_map_g(mm, 0, far, 4, NIB(R, R, R, R), R) == -11);
         CHECK(vm[0]->pmap.resident == 0);
         ps5_ptpool_stats_get(&after);
         CHECK(after.upper_refused == before.upper_refused + 1);
-        pool_setup(4096, PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN + 8);
+        pool_setup(4096, PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN + PS5_PTPOOL_UPPER_HEADROOM + 8);
         CHECK(mm_map_g(mm, 0, far, 4, NIB(R, R, R, R), R) == 0);
         pool_setup(4096, PS5_PTPOOL_FLOOR + 2000);
     }
@@ -4529,6 +4529,7 @@ static void test_ptres(void)
         CHECK(rs.min_free == PS5_PTRES_SLACK);
         pool_setup(4096, PS5_PTPOOL_FLOOR + 2000);
         CHECK(mm_map_g(mm, 0, GV(0) + (8ull << 20), 4, NIB(R, R, R, R), R) == -11 && vm[0]->pmap.domain == (signed char)PS5_PT_EXT_DOMAIN);
+        CHECK(vm[0]->pmap.resident == 0);             /* reserve pressure evicted the other window before refusing */
         pool_setup(4096, PS5_PTPOOL_FLOOR_EXT);
         CHECK(mm_map_g(mm, 0, GV(9) + (64ull << 20), 8, NIB(R, R, R, R), R) == -11);
         { struct ps5_ptpool_stats counters; ps5_ptpool_stats_get(&counters);
