@@ -291,7 +291,8 @@ lkl_pf_target_for(const struct lkl_ktask *kt)
 int
 lkl_pf_target_td(void *td)
 {
-    return td && lkl_ld32(&lkl_keep.state) == LKL_STATE_RUNNING &&
+    return td && td == host_curthread() &&
+        lkl_ld32(&lkl_keep.state) == LKL_STATE_RUNNING &&
         lkl_pf_target_for(vec_ktask_of(td));
 }
 

@@ -160,6 +160,9 @@ struct host_rec {
     const void *wchan;                   /* channel the sleep really waits on when it is not `waiting` (sem FIFO: this record's own `granted`); read and written under the wait bucket of `waiting` */
     struct host_rec *wnext, *wprev;      /* sem FIFO queue links (under the sem's wait bucket) */
     u32 granted;                         /* sem FIFO: a unit was handed to this waiter (under the bucket; the waiter reads it under the same bucket) */
+#if defined(LKL_PF) && LKL_PF
+    u32 pf_target;                      /* waiter's own target decision, under its semaphore bucket */
+#endif
     unsigned long stack_base, stack_size;   /* thread_stack() override */
     unsigned long paint_base, paint_size;   /* painted kernel stack (KTHREAD, STACK_PAINT) */
     u32 flags;                           /* HOST_REC_* (atomic) */

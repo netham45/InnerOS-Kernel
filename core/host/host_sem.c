@@ -150,7 +150,7 @@ sem_dispatch(struct lkl_sem *s)
         sem_dequeue(s, h);
         H_STORE(&h->granted, 1);
 #if defined(LKL_PF) && LKL_PF
-        if (s->pf_token && lkl_pf_active() && lkl_pf_target_td(H_LOAD(&h->td))) {
+        if (s->pf_token && H_LOAD(&h->pf_target)) {
             u64 now = lkl_pf_now_ns();
 
             lkl_pf_rec(PF_SEM_GRANT, H_LOAD(&h->tid), now, now,
@@ -245,6 +245,12 @@ host_sem_down(struct lkl_sem *s, void (*cancel)(void))
         host_wb_leave(b, r);
         return;
     }
+#if defined(LKL_PF) && LKL_PF
+    /* Classify on the waiting thread itself, while its endpoint and ktask
+     * are live. The releaser must never dereference a foreign td/ktask. */
+    H_STORE(&r->pf_target, s->pf_token && lkl_pf_active() &&
+            lkl_pf_current_target());
+#endif
     H_STORE(&r->granted, 0);
     sem_enqueue(s, r);
     H_ADD(&s->state, SEM_WAITER);

@@ -7,6 +7,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 REC = (ROOT / 'core/target/ps5/ps5_pf.c').read_text()
+SEM = (ROOT / 'core/host/host_sem.c').read_text()
 BOOT = (ROOT / 'core/entry/boot.c').read_text()
 RECIPE = (ROOT / 'ps5/app/ps5wl_boot_core.c').read_text()
 LOG = (ROOT / 'core/host/host_log_layout.h').read_text()
@@ -54,6 +55,8 @@ assert banks * records * 48 <= 24 * 1024  # old: 2 * 131072 * 48 = 12,582,912
 assert log_entries * 128 <= 256 * 1024  # old PF log: 2 MiB
 assert 'pf_stream(bank, 0)' in REC and 'pf_stream(bank, 1)' in REC
 assert 'pf_claim_ring(&bank->records' in REC
+assert 'lkl_pf_target_td(H_LOAD(&h->td))' not in SEM
+assert 'H_LOAD(&h->pf_target)' in SEM and 'lkl_pf_current_target()' in SEM
 assert 'priority != 767u' in ROOT.joinpath('core/target/ps5/ps5_pri.c').read_text()
 assert 'sizeof(pf) + sizeof(dump) + sizeof(cpu_snapshot)' in REC
 # Conservative static storage bound includes snapshots, path tables, resolver,
