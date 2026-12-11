@@ -67,6 +67,56 @@ class ThreadCPUFrameTests(unittest.TestCase):
                                  ({}, {}, {}, {}), {})['reported_threads']
         self.assertEqual({key: row['cpu_ms'] for key, row in measured.items()},
                          {'comp:42': 0.7, 'core:42': 0.7, 'gpud:42': 0.7})
+    def test_streamed_core_batches_use_absolute_timestamps(self):
+        import base64
+
+        def varint(value):
+            out = bytearray()
+            while value >= 128:
+                out.append((value & 127) | 128)
+                value >>= 7
+            out.append(value)
+            return out
+
+        rows = ((300, 20, 0x100, 42, 11, 12, 13),
+                (100, 10, 0x104, 7, 21, 22, 23))
+        packed = base64.b64encode(b''.join(
+            varint(value) for row in rows for value in row)).decode()
+        match = pf.PFB_BODY.fullmatch(f'w=7 n=2 abs {packed}')
+        self.assertEqual(match.groups(), ('7', '2', 'abs', packed))
+        decoded = pf.decode_packed('core', 7, 2, packed, 0,
+                                   {0x100: 'PC', 0x104: 'PC_ENTRY'}, absolute=True)
+        self.assertEqual([(row.t, row.end, row.kind) for row in decoded],
+                         [(300, 320, 'PC'), (100, 110, 'PC_ENTRY')])
+    def test_streaming_layers_before_window_headers_are_complete(self):
+        import tempfile
+
+        names = {'core': {'PC'}, 'gpud': {'NET_CALL'}, 'comp': {'COMP_PRESENT'}}
+        numbers = {'core': {0x100: 'PC'}, 'gpud': {2: 'NET_CALL'},
+                   'comp': {3: 'COMP_PRESENT'}}
+        fixture = (
+            'pf gpud 2 w=7 t=120 d=10 tid=2 a=1 b=2 c=3\n'
+            'pf comp 3 w=7 t=130 d=10 tid=3 a=1 b=2 c=3\n'
+            'pf core 256 w=7 t=140 d=10 tid=4 a=1 b=2 c=3\n'
+            'pf comp win w=7 t0=100 t1=200 recs=1 dropped=0 stream=1 drop=-\n'
+            'pf core win w=7 t0=100 t1=200 recs=1 dropped=0 stream=1 drop=-\n'
+            'pf gpud win w=7 t0=100 t1=200 recs=1 dropped=0 stream=1 drop=-\n'
+        )
+        with tempfile.TemporaryDirectory(prefix='pf-stream-') as directory:
+            path = Path(directory) / 'capture.log'
+            path.write_text(fixture)
+            windows, warnings = pf.read_run(path, names, numbers)
+        self.assertFalse(warnings)
+        win = windows[7]
+        pf.normalize_windows([win], warnings)
+        quality = win.quality()
+        self.assertTrue(pf.complete_layers(quality))
+        self.assertTrue(all(row['stream'] == 1 and row['received'] == 1 and
+                            row['dropped'] == 0 for row in quality.values()))
+        self.assertEqual({row.kind for row in win.records},
+                         {'PC', 'NET_CALL', 'COMP_PRESENT'})
+
+
 
 
 

@@ -44,7 +44,7 @@ THINNED_KINDS = frozenset(('SYS_CALL', 'SYS_ARGS', 'SYS_STAGES', 'SYS_USER',
                            'TOKEN_SPAN', 'WAIT_OUT', 'WAIT_PATH'))
 THIN_LONG_NS = NS_MS
 PF_ENVELOPE = re.compile(r'(?:^|\s)(pfb?) (core|gpud|comp)(?:[ \t]+|$)')
-PFB_BODY = re.compile(r'w=(\d+) n=(\d+) ([A-Za-z0-9+/=]+)')
+PFB_BODY = re.compile(r'w=(\d+) n=(\d+) (?:(abs) )?([A-Za-z0-9+/=]+)')
 PF_FIELD = re.compile(r'(?:^|\s)([a-z][a-z_0-9]*)=')
 KIND_LINE = re.compile(
     r'\bPF_KIND\s*\(\s*(\w+)\s*,\s*(0x[\da-fA-F]+|\d+)\s*,\s*"([^"\n]*)"\s*\)')
@@ -194,6 +194,7 @@ class Window:
                             tsc0=h.get('tsc0'), tsc1=h.get('tsc1'),
                             aligned_t0=h['aligned_t0'], aligned_t1=h['aligned_t1'],
                             retained_t1=h['retained_t1'], skipped=h['skipped'],
+                            stream=h.get('stream', 0),
                             sampled=h.get('sampled', 1), sampled_at=h.get('sampled_at', 0),
                             thinned=h.get('thinned', 0),
                             sampler_overruns=h.get('sampler_overruns', 0),
@@ -225,7 +226,7 @@ def unpack_varint(data, pos):
     raise ValueError('unterminated ULEB128')
 
 
-def decode_packed(layer, wid, n, payload, base, kinds):
+def decode_packed(layer, wid, n, payload, base, kinds, absolute=False):
     try:
         data = base64.b64decode(payload, validate=True)
     except binascii.Error as exc:
@@ -240,7 +241,7 @@ def decode_packed(layer, wid, n, payload, base, kinds):
             value, pos = unpack_varint(data, pos)
             vals.append(value)
         delta, duration, kind_id, tid, a, b, c = vals
-        last += delta
+        last = delta if absolute else last + delta
         if kind_id > U32 or tid > U32 or last + duration > U64:
             raise ValueError('record outside unsigned wire range')
         kind = kinds.get(kind_id, f'UNKNOWN_{kind_id:#x}')
@@ -310,8 +311,8 @@ def read_run(path, kinds, numbers):
             if wire == 'pfb':
                 pfb = PFB_BODY.fullmatch(body.rstrip())
                 if pfb:
-                    w, n, data = pfb.groups()
-                    packed.append((layer, int(w), int(n), data))
+                    w, n, absolute, data = pfb.groups()
+                    packed.append((layer, int(w), int(n), data, bool(absolute)))
                 else:
                     warnings['invalid pfb line'] += 1
                 continue
@@ -345,8 +346,9 @@ def read_run(path, kinds, numbers):
                     header['sampled_at'] = number(kv.get('sampled_at', '0'))
                     header['thinned'] = number(kv.get('thinned', '0'))
                     header['sampler_overruns'] = number(kv.get('sampler_overruns', '0'))
+                    header['stream'] = number(kv.get('stream', '0'))
                     header['stretched'] = number(kv.get('stretched', '0'))
-                    if header['sampled'] not in (1, 4) or any(
+                    if header['sampled'] not in (1, 4) or header['stream'] not in (0, 1) or any(
                             header[k] < 0 for k in ('sampled_at', 'thinned', 'sampler_overruns', 'stretched')):
                         raise ValueError('invalid sampling metadata')
                     if not 0 <= header['base'] <= U64 or header['skipped'] < 0:
@@ -402,7 +404,7 @@ def read_run(path, kinds, numbers):
             windows[wid].paths[key] = unquote(''.join(chunks[i] for i in range(1, count + 1)))
         else:
             warnings['incomplete path metadata'] += 1
-    for layer, wid, n, payload in packed:
+    for layer, wid, n, payload, absolute in packed:
         win = windows.get(wid)
         header = win.layer_headers.get(layer) if win else None
         if header is None:
@@ -410,7 +412,8 @@ def read_run(path, kinds, numbers):
             continue
         try:
             schema = legacy_core if layer == 'core' and not win.packed_core else numbers[layer]
-            win.records.extend(decode_packed(layer, wid, n, payload, header['base'], schema))
+            win.records.extend(decode_packed(layer, wid, n, payload,
+                                             header['base'], schema, absolute))
         except ValueError as exc:
             warnings[f'invalid {layer} pfb: {exc}'] += 1
     for win in windows.values():

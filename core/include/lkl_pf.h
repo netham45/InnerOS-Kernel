@@ -104,6 +104,11 @@ enum lkl_pf_role {
 
 #if defined(LKL_PF) && LKL_PF
 uint64_t lkl_pf_now_ns(void);
+/* Core BOOT pf= allow-list; absent means all three subsystems. */
+#define LKL_PF_CORE_REC   1u
+#define LKL_PF_CORE_PROF  2u
+#define LKL_PF_CORE_COORD 4u
+int lkl_pf_core_enabled(unsigned bit);
 uint64_t lkl_pf_tsc_ns(uint64_t tsc);
 uint32_t lkl_pf_btid(void);
 /* Samples the current FreeBSD thread's CPU clock at most once per active ms. */
@@ -124,8 +129,8 @@ int lkl_pf_current_target(void);
  * A sampled span may begin before the window or end after it. */
 void lkl_pf_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
                 uint64_t a, uint64_t b, uint64_t c);
-/* Lossless until bank half-full, then keep one complete short syscall
- * bundle in four. The owning endpoint supplies its per-thread ordinal. */
+/* Stream until the small producer ring fills; overflow is counted per kind.
+ * Short-bundle sampling remains available as a last resort. */
 int lkl_pf_sample_bundle(uint64_t t0, uint64_t t1, unsigned ordinal, int error);
 void lkl_pf_sample_drop(uint64_t t, unsigned count);
 /* Intern a NUL-terminated path in t's window; 0 means unavailable. */

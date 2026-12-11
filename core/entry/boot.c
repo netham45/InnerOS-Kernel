@@ -104,6 +104,61 @@ static struct lkl_rootfs_cfg rootfs_cfg;     /* BOOT_F_MOUNT_ROOT: kernel copies
 static char cmdline[CMDLINE_MAX];
 static lkl_u32 boot_vcpus;                 /* the CPUs the guest reports (see the cmdline build in boot_body) */
 static char ucmd[USER_CMDLINE_MAX];
+/* pf= is a core BOOT option, not a Linux kernel option. Absence enables all
+ * compiled-in PF sources; the empty list deliberately enables none. */
+#define PF_CORE_REC   1u
+#define PF_CORE_PROF  2u
+#define PF_CORE_COORD 4u
+static unsigned pf_core_mask = PF_CORE_REC | PF_CORE_PROF | PF_CORE_COORD;
+
+static int pf_parse_cmdline(const char *line, unsigned *mask)
+{
+    const char *p = line;
+    *mask = PF_CORE_REC | PF_CORE_PROF | PF_CORE_COORD;
+    while (*p) {
+        const char *end, *name;
+        unsigned bit = 0;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (!*p)
+            break;
+        end = p;
+        while (*end && *end != ' ' && *end != '\t')
+            end++;
+        if (end - p < 3 || p[0] != 'p' || p[1] != 'f' || p[2] != '=') {
+            p = end;
+            continue;
+        }
+        *mask = 0;
+        name = p + 3;
+        while (name < end) {
+            const char *next = name;
+            while (next < end && *next != ',')
+                next++;
+            if (next - name == 8 && !__builtin_memcmp(name, "core_rec", 8))
+                bit = PF_CORE_REC;
+            else if (next - name == 9 && !__builtin_memcmp(name, "core_prof", 9))
+                bit = PF_CORE_PROF;
+            else if (next - name == 10 && !__builtin_memcmp(name, "core_coord", 10))
+                bit = PF_CORE_COORD;
+            else
+                return LKL_EINVAL;
+            *mask |= bit;
+            name = next == end ? end : next + 1;
+            if (name == end && next != end)
+                return LKL_EINVAL;
+        }
+        p = end;
+    }
+    return 0;
+}
+
+#if LKL_TARGET_PF
+int lkl_pf_core_enabled(unsigned bit)
+{
+    return (pf_core_mask & bit) != 0;
+}
+#endif
 
 /* A timed-out HALT body may remain in native code. Keep its host and Linux
  * objects pinned until its thread has actually left the guarded body. */
@@ -1235,6 +1290,8 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     }
     if (!e)
         e = c_in_str(cf, ucmd, bargs.cmdline, sizeof(ucmd));
+    if (!e)
+        e = pf_parse_cmdline(ucmd, &pf_core_mask);
 #if LKL_TARGET_FIXED_CPU_SET
     if (!e && cmdline_has_cpu_override())
         e = LKL_EINVAL;
@@ -1616,12 +1673,15 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
         lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);
         return e;
     }
-    if (LKL_TARGET_PROF_SAMPLER || LKL_TARGET_PF)
-        (void)lkl_target_prof_start();                          /* the profile sampler thread (PS5: core/target/ps5/ps5_prof.c); failing to start it is not a BOOT failure */
+    if ((LKL_TARGET_PF && (pf_core_mask & PF_CORE_PROF)) ||
+        (!LKL_TARGET_PF && LKL_TARGET_PROF_SAMPLER))
+        (void)lkl_target_prof_start();
 #if LKL_TARGET_PF
-    e = lkl_pf_start();
-    if (e)
-        host_log_printf("core: PF printer unavailable err=%d\n", e);
+    if (pf_core_mask & (PF_CORE_REC | PF_CORE_COORD)) {
+        e = lkl_pf_start();
+        if (e)
+            host_log_printf("core: PF recorder unavailable err=%d\n", e);
+    }
 #endif
     if (!lkl_state_cas(LKL_STATE_BOOTING, LKL_STATE_RUNNING))
         return LKL_EOWNERDEAD;

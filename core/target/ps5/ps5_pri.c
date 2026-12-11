@@ -171,6 +171,10 @@ ps5_pf_priority(const char *role, unsigned priority)
 {
     void *td = lkl_host_curthread();
     struct ps5_pri p;
+    /* 767 is Sony's lowest realtime priority, below the guest's 740:
+     * reject any PF caller that would outrank a guest endpoint. */
+    if (priority != 767u)
+        return pf_priority_failed();
 
     if (td == NULL || sched_prio_fn == NULL || ki == NULL ||
         !ps5_fw(PS5_FW_PS5_FUNC_SCHED_PRIO))

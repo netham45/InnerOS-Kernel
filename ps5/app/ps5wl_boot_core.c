@@ -741,6 +741,42 @@ static int boot_core_smp(void)
     return hdr[1] == LKL_SNAP_LEASE_VERSION &&
            a.out_len > __builtin_offsetof(struct lkl_snap_lease, cpu_acct);
 }
+/* Preserve the launcher-provided allow-list verbatim for frontend sources,
+ * but forward only core names into the kernel BOOT command line. */
+static int core_pf_arg(char *out, size_t capacity, const char *enabled)
+{
+    static const char *const names[] = {"core_rec", "core_prof", "core_coord"};
+    size_t used = 0;
+
+    if (!enabled)
+        return 0;
+    if (capacity < 4)
+        return -E2BIG;
+    memcpy(out, " pf=", 4);
+    used = 4;
+    for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        const char *p = enabled;
+        size_t len = strlen(names[i]);
+        while (*p) {
+            const char *end = strchr(p, ',');
+            if (!end)
+                end = p + strlen(p);
+            if ((size_t)(end - p) == len && !memcmp(p, names[i], len)) {
+                if (used + len + 2 > capacity)
+                    return -E2BIG;
+                if (used != 4)
+                    out[used++] = ',';
+                memcpy(out + used, names[i], len);
+                used += len;
+                break;
+            }
+            p = *end ? end + 1 : end;
+        }
+    }
+    out[used] = 0;
+    return (int)used;
+}
+
 
 int ps5wl_session_boot_core(unsigned donated_mib)
 {
@@ -773,11 +809,25 @@ int ps5wl_session_boot_core(unsigned donated_mib)
     memset(&boot_args, 0, sizeof(boot_args));
     boot_args.size = sizeof(boot_args);
     boot_args.cmdline = base_cmdline;
-    if (config.cmdline_extra && *config.cmdline_extra) {
-        if (strlen(config.cmdline_extra) > RECIPE_CMDLINE_MAX - sizeof(base_cmdline))
-            return -E2BIG;
-        snprintf(cmdline_buf, sizeof(cmdline_buf), "%s %s", base_cmdline, config.cmdline_extra);
-        boot_args.cmdline = cmdline_buf;
+    {
+        size_t n = strlen(base_cmdline);
+        int added;
+
+        memcpy(cmdline_buf, base_cmdline, n + 1);
+        if (config.cmdline_extra && *config.cmdline_extra) {
+            size_t extra = strlen(config.cmdline_extra);
+            if (n + extra + 2 > sizeof(cmdline_buf))
+                return -E2BIG;
+            cmdline_buf[n++] = ' ';
+            memcpy(cmdline_buf + n, config.cmdline_extra, extra + 1);
+            n += extra;
+        }
+        added = core_pf_arg(cmdline_buf + n, sizeof(cmdline_buf) - n,
+                            getenv("INNEROS_PF"));
+        if (added < 0)
+            return added;
+        if (added || n != strlen(base_cmdline))
+            boot_args.cmdline = cmdline_buf;
     }
     boot_args.ndisks = config.ndisks ? config.ndisks : 1;
     boot_args.root_disk = config.root_disk;

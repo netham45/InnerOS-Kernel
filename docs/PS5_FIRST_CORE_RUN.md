@@ -373,6 +373,24 @@ Fix that must cover (b) whatever (a) is: (1) the session refuses to BOOT a root 
 
 **Follow-up (Main's plan 2026-11-21):** (4) done: `tests/core_mm_ps5_host.inc test_boot_failure_cleanup_11g` (called after `test_dmap_12g`; `python3 tests/core_mm_host.py --ps5`: 773471 checks, 0 failures): the console's real donation (11 whole GiB as the DMAP, 11072 MiB of guest RAM, hosted page-table reserve) after every way a failed BOOT can give the RAM up: a refused switch (leaf 7 write-through: nothing moves, no flush, the table is returnable), then for each of revoke / donor exit with HALT ok / exit with HALT failed + release / exit + late revoke: all 11 entries switched to write-back with one flush and 11 invalidates, restored exactly once (one more flush, 22 invalidates total), repeating revoke and exit cleanup changes nothing, the reserve record is byte-for-byte empty and the table is returned.  Profiler stack reads, PS5 disassembly check (`~/ps5_kernel/kernel_1060.bin`): `cpu_switch` (0x24b3c0) loads `pcb = [td + 0x3f8]` and saves r15 r14 r13 r12 rbp rsp rbx rip at pcb + 0x00, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38: **pcb_rsp = 0x28 is confirmed**; td_kstack = td + 0x470 and td_kstack_pages (u32) = td + 0x478 come from the thread2 adapter (docs/ps5_ad/thread2.md, disassembly-derived) with one kernel-stack page = 16 KiB (shift 14) and pcb = kstack + (pages << 14) - fpu area - 0x1c0.  The first version of `lkl_host_thread_stack_scan` bounded the stack as pages * 4 KiB, i.e. a quarter of the real stack: the pcb (near the stack top) always failed the bound check, so it could never have read a stack (it was safe but useless); it now uses `pages * LKL_TARGET_KSTACK_UNIT` (16 KiB on the PS5), still never larger than the thread's own stack.
 
+### Bounded PF capture (2026-12-10)
+
+`LKL_PF=1` compiles PF into the release core by default. The manager's
+`profiling.core_rec`, `profiling.core_prof` and `profiling.core_coord` settings
+default to true and are forwarded as a comma-separated `pf=core_rec,core_prof,core_coord`
+BOOT option. An absent `pf=` enables all three; `pf=` alone disables all.
+`core_rec` gates record admission, `core_prof` gates the 1 kHz/125 ms
+task sampler and endpoint CPU snapshots, and `core_coord` starts the window
+coordinator; the dedicated printer writes only to the PF ring consumed over
+the existing TCP log relay. PF native workers request priority 767 (strictly
+below guest priority 740). The two producer banks now contain 256 × 48-byte
+records each (24,576 bytes total instead of 12,582,912); each bank recycles
+slots as the printer streams packed absolute-timestamp `pfb` lines. A full
+ring drops the arriving record with its kind counted in the window header.
+The bounded PF transport ring is 256 KiB rather than 2 MiB and LOG_READ
+reports laps. `ps5/pf/pf_analyze.py` accepts records before their final
+window header (`stream=1`), including all frontend streams.
+
 ## Profiling groups and the crash ladder (m3br crashed twice; second time with the verified root)
 
 The current release still uses mask 63 for futex/workqueue aggregates (bit 1),

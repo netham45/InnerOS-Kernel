@@ -9,7 +9,7 @@
 
 #define LKL_LOG_ENTRIES 2048u
 #define LKL_LOG_PAYLOAD 118u
-#define LKL_PF_LOG_ENTRIES 16384u
+#define LKL_PF_LOG_ENTRIES 2048u
 
 struct lkl_log_entry {
     u64 seq;
@@ -24,8 +24,8 @@ struct lkl_log_ring {
     struct lkl_log_entry e[LKL_LOG_ENTRIES];
 };
 
-/* PF's 960-byte records have their own 2 MiB ring; ordinary kernel and core
- * text cannot be lapped by a profiler burst. */
+/* PF data streams to the controller over its dedicated TCP relay. This
+ * bounded 256 KiB ring reports lapped entries through LOG_READ. */
 struct lkl_pf_log_ring {
     u64 head;
     struct lkl_log_entry e[LKL_PF_LOG_ENTRIES];

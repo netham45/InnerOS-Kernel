@@ -1,4 +1,4 @@
-/* PS5 per-frame capture: one boundary coordinator, one low-priority printer. */
+/* PS5 per-frame capture: bounded producer rings drained into the PF log/TCP channel. */
 #include "host_internal.h"
 #include "host_ops_decl.h"
 #include "lkl_keep.h"
@@ -9,16 +9,16 @@
 
 #if LKL_TARGET_PF
 
-#define PF_RECORDS 131072u
-#define PF_CPU_RESERVED 8192u
+#define PF_RECORDS 256u
+#define PF_CPU_RESERVED 64u
 #define PF_EVENT_RECORDS (PF_RECORDS - PF_CPU_RESERVED)
-#define PF_THIN_AT (PF_RECORDS / 2u)
+#define PF_THIN_AT PF_COUNT_MASK /* ring recycling, never thin solely by ticket count */
 #define PF_THIN_FACTOR 4u
 #define PF_KEEP_LONG_NS 1000000ULL
 #define PF_BANKS 2u
-#define PF_PATHS 256u
+#define PF_PATHS 64u
 #define PF_TASKS 4096u
-/* Endpoint snapshots close first; keep their rows plus the prior profiler allowance. */
+/* Endpoint snapshots close first; keep their rows plus the profiler allowance. */
 #define PF_CLOSED_ROWS (PF_TASKS + 1u + (unsigned)PF_MAX_LINES)
 #define PF_TID_SLOTS (2u * (PF_RECORDS + PF_CLOSED_ROWS))
 #define PF_BATCH_LINES 25u
@@ -37,9 +37,8 @@
 
 _Static_assert(PF_WINDOW_TSC > 0 && PF_WINDOW_TSC < PF_PERIOD_TSC, "PF window geometry");
 _Static_assert(PF_MAX_LINES >= 2, "PF needs room for win and clock metadata");
-_Static_assert((PF_CPU_RESERVED + PF_TASKS + 1u) * 80u <
-               (PF_MAX_LINES - 2u) * (PF_PACK_RAW - 80u),
-               "core CPU records must fit the PF output budget");
+_Static_assert(PF_RECORDS <= 256u && PF_BANKS * PF_RECORDS * 48u <= 24576u,
+               "PF producer banks must stay in KiB-scale native memory");
 _Static_assert(PF_EVENT_RECORDS + PF_CPU_RESERVED == PF_RECORDS &&
                PF_CLOSED_ROWS >= PF_TASKS + 1u, "PF admission and endpoint capacities");
 
@@ -116,6 +115,9 @@ struct pf_bank {
     uint64_t sampled_at;
     unsigned thinned;
     unsigned phase, total, cpu_total, path_total, prefix, cpu_prefix;
+    unsigned consumed, cpu_consumed, streamed;
+    struct lkl_pf_record cpu_pc[PF_MAX_LINES];
+    unsigned cpu_pc_count;
     /* Endpoint CPU samples are native-TID keyed, not process ki_runtime. */
     struct pf_cpu_stamp cpu_start[2 * PF_TASKS], cpu_end[PF_TASKS];
     uint64_t cpu_start_ns, cpu_end_ns;
@@ -320,7 +322,8 @@ lkl_pf_active(void)
 {
     uint64_t armed = __atomic_load_n(&pf.armed_start_plus1, __ATOMIC_ACQUIRE);
 
-    return armed && __builtin_ia32_rdtsc() - (armed - 1) < PF_WINDOW_TSC;
+    return lkl_pf_core_enabled(LKL_PF_CORE_REC) && armed &&
+        __builtin_ia32_rdtsc() - (armed - 1) < PF_WINDOW_TSC;
 }
 
 static inline int
@@ -342,11 +345,13 @@ lkl_pf_on(uint64_t t)
 
     return pf_sample_window(t, &w) &&
         (__atomic_load_n(&pf_bank_for(w)->records.tickets, __ATOMIC_RELAXED) &
-         ~PF_COUNT_MASK) == PF_EPOCH(w);
+         ~PF_COUNT_MASK) == PF_EPOCH(w) &&
+        lkl_pf_core_enabled(LKL_PF_CORE_PROF);
 }
+static void pf_signal_printer(void);
 static int pf_claim(struct pf_admission *a, uint64_t w);
 
-/* The first half of a bank is lossless; publish the onset for the analyzer. */
+/* Ring recycling replaces the former half-bank sampling threshold. */
 static int
 pf_thinning(struct pf_bank *bank, uint64_t w)
 {
@@ -443,6 +448,21 @@ pf_claim(struct pf_admission *a, uint64_t w)
                                           __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
     return (int)(state & PF_COUNT_MASK);
 }
+static int
+pf_claim_ring(struct pf_admission *a, unsigned *consumed, unsigned capacity,
+              uint64_t w)
+{
+    uint64_t state = __atomic_load_n(&a->tickets, __ATOMIC_RELAXED);
+    do {
+        if ((state & ~PF_COUNT_MASK) != PF_EPOCH(w) ||
+            (state & PF_COUNT_MASK) -
+                __atomic_load_n(consumed, __ATOMIC_ACQUIRE) >= capacity)
+            return -1;
+    } while (!__atomic_compare_exchange_n(&a->tickets, &state, state + 1, 1,
+                                          __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
+    return (int)(state & PF_COUNT_MASK);
+}
+
 
 static inline __attribute__((always_inline)) void
 pf_store_row(struct lkl_pf_record *row, uint32_t kind, uint32_t tid, uint64_t t0,
@@ -463,6 +483,8 @@ lkl_pf_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
 {
     struct pf_bank *bank = NULL;
     uint64_t w;
+    if (!lkl_pf_core_enabled(LKL_PF_CORE_REC))
+        return;
     int i = -1;
     if (!t0)
         t0 = t1;
@@ -471,27 +493,33 @@ lkl_pf_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
         bank = pf_bank_for(w);
         if (kind != PF_ID_THR_CPU && pf_thin_record(bank, w, kind, tid, t0, t1))
             return;
-        i = pf_claim(kind == PF_ID_THR_CPU ? &bank->cpu_records : &bank->records, w);
+        i = kind == PF_ID_THR_CPU ?
+            pf_claim_ring(&bank->cpu_records, &bank->cpu_consumed, PF_CPU_RESERVED, w) :
+            pf_claim_ring(&bank->records, &bank->consumed, PF_EVENT_RECORDS, w);
     }
     if (i < 0 && t1 > t0 && pf_sample_window(t1, &w)) {
         bank = pf_bank_for(w);
         if (kind != PF_ID_THR_CPU && pf_thin_record(bank, w, kind, tid, t0, t1))
             return;
-        i = pf_claim(kind == PF_ID_THR_CPU ? &bank->cpu_records : &bank->records, w);
+        i = kind == PF_ID_THR_CPU ?
+            pf_claim_ring(&bank->cpu_records, &bank->cpu_consumed, PF_CPU_RESERVED, w) :
+            pf_claim_ring(&bank->records, &bank->consumed, PF_EVENT_RECORDS, w);
     }
-    if (i < 0)
+    if (i < 0) {
+        if (bank && (__atomic_load_n(&bank->records.tickets, __ATOMIC_RELAXED) &
+                     ~PF_COUNT_MASK) == PF_EPOCH(w))
+            __atomic_fetch_add(&bank->overflow[kind < PF_KIND_LIMIT ? kind : 0],
+                               1, __ATOMIC_RELAXED);
         return;
+    }
     const int cpu = kind == PF_ID_THR_CPU;
-    if ((unsigned)i >= (cpu ? PF_CPU_RESERVED : PF_EVENT_RECORDS)) {
-        __atomic_fetch_add(&bank->overflow[kind < PF_KIND_LIMIT ? kind : 0], 1,
-                           __ATOMIC_RELAXED);
-        __atomic_fetch_add(cpu ? &bank->cpu_records.finished : &bank->records.finished,
-                           1, __ATOMIC_RELEASE);
-        return;
-    }
-    unsigned slot = (cpu ? PF_EVENT_RECORDS : 0) + (unsigned)i;
+    const unsigned cap = cpu ? PF_CPU_RESERVED : PF_EVENT_RECORDS;
+    unsigned slot = (cpu ? PF_EVENT_RECORDS : 0) + (unsigned)i % cap;
     pf_store_row(&bank->row[slot], kind, tid, t0, t1, a, b, c);
     __atomic_store_n(&bank->ready[slot], 1, __ATOMIC_RELEASE);
+    if ((unsigned)i == __atomic_load_n(cpu ? &bank->cpu_consumed :
+                                       &bank->consumed, __ATOMIC_ACQUIRE))
+        pf_signal_printer();
 }
 
 static uint64_t
@@ -1003,6 +1031,63 @@ pf_base64(char *dst, const unsigned char *src, unsigned len)
     }
     return n;
 }
+/* The printer drains the fixed rings during the active window. Absolute
+ * timestamps make a batch independent of writer completion order and of the
+ * final window header, which arrives only after the coordinator closes it. */
+static unsigned
+pf_stream(struct pf_bank *bank, int cpu)
+{
+    struct pf_admission *admit = cpu ? &bank->cpu_records : &bank->records;
+    unsigned *cursor = cpu ? &bank->cpu_consumed : &bank->consumed;
+    const unsigned capacity = cpu ? PF_CPU_RESERVED : PF_EVENT_RECORDS;
+    const unsigned offset = cpu ? PF_EVENT_RECORDS : 0;
+    unsigned first = __atomic_load_n(cursor, __ATOMIC_RELAXED), count = 0;
+    unsigned char *p = dump.packed;
+    unsigned claimed = (unsigned)(__atomic_load_n(&admit->tickets, __ATOMIC_ACQUIRE) &
+                                  PF_COUNT_MASK);
+
+    while (first + count < claimed) {
+        unsigned slot = offset + (first + count) % capacity;
+        const struct lkl_pf_record *r = &bank->row[slot];
+        unsigned size;
+
+        if (!__atomic_load_n(&bank->ready[slot], __ATOMIC_ACQUIRE))
+            break;
+        size = pf_vlen(r->t0) + pf_vlen(r->t1 - r->t0) +
+               pf_vlen(r->kind) + pf_vlen(r->tid) +
+               pf_vlen(r->a) + pf_vlen(r->b) + pf_vlen(r->c);
+        if ((unsigned)(p - dump.packed) + size > PF_PACK_RAW)
+            break;
+        p = pf_put_varint(p, r->t0);
+        p = pf_put_varint(p, r->t1 - r->t0);
+        p = pf_put_varint(p, r->kind);
+        p = pf_put_varint(p, r->tid);
+        p = pf_put_varint(p, r->a);
+        p = pf_put_varint(p, r->b);
+        p = pf_put_varint(p, r->c);
+        if (!cpu && (r->kind == PF_ID_PC_ENTRY ||
+                     r->kind == PF_ID_PC_TRAP ||
+                     r->kind == PF_ID_PC) &&
+            bank->cpu_pc_count < PF_MAX_LINES)
+            bank->cpu_pc[bank->cpu_pc_count++] = *r;
+        count++;
+    }
+    if (!count)
+        return 0;
+    unsigned n = (unsigned)host_snprintf(dump.line, sizeof(dump.line),
+                                         "\npfb core w=%llu n=%u abs ",
+                                         LU(bank->w), count);
+    n += pf_base64(dump.line + n, dump.packed, (unsigned)(p - dump.packed));
+    dump.line[n++] = '\n';
+    lkl_host_pf_log_write(dump.line, (int)n);
+    for (unsigned i = 0; i < count; ++i)
+        __atomic_store_n(&bank->ready[offset + (first + i) % capacity], 0,
+                         __ATOMIC_RELAXED);
+    bank->streamed += count;
+    __atomic_store_n(cursor, first + count, __ATOMIC_RELEASE);
+    return count;
+}
+
 
 static int
 pf_print_pack(struct pf_output *out, const unsigned *order, unsigned first, unsigned end)
@@ -1073,7 +1158,7 @@ pf_print_summary(struct pf_output *out, const struct pf_bank *bank, unsigned kep
     uint64_t skipped = __atomic_exchange_n(&pf.skipped, 0, __ATOMIC_RELAXED);
     uint64_t tsc0 = bank->w * PF_PERIOD_TSC;
     unsigned n = (unsigned)host_snprintf(dump.line, sizeof(dump.line),
-            "\npf core win w=%llu t0=%llu t1=%llu tsc0=%llu tsc1=%llu base=%llu recs=%u dropped=%u skipped=%llu sampler_overruns=%llu stretched=%llu sampled=%u sampled_at=%llu thinned=%u drop=",
+            "\npf core win w=%llu t0=%llu t1=%llu tsc0=%llu tsc1=%llu base=%llu recs=%u dropped=%u skipped=%llu sampler_overruns=%llu stretched=%llu stream=1 sampled=%u sampled_at=%llu thinned=%u drop=",
             LU(bank->w), LU(bank->start_ns), LU(bank->end_ns),
             LU(tsc0), LU(tsc0 + PF_WINDOW_TSC), LU(dump.base), kept, dropped, LU(skipped),
             LU(bank->sampler_overruns), LU(bank->sampler_stretched_ticks),
@@ -1098,34 +1183,10 @@ pf_print_summary(struct pf_output *out, const struct pf_bank *bank, unsigned kep
 static unsigned
 pf_collect(struct pf_bank *bank)
 {
-    unsigned total = bank->total, cpu_total = bank->cpu_total;
-    unsigned limit = total < PF_EVENT_RECORDS ? total : PF_EVENT_RECORDS;
-    unsigned cpu_limit = cpu_total < PF_CPU_RESERVED ? cpu_total : PF_CPU_RESERVED;
-    unsigned n = 0, named = 0;
-
     lkl_host_memset(dump.base_drops, 0, sizeof(dump.base_drops));
-    bank->prefix = 0;
-    bank->cpu_prefix = 0;
-    for (unsigned i = 0; i < limit + cpu_limit; ++i) {
-        unsigned slot = i < limit ? i : PF_EVENT_RECORDS + i - limit;
-        if (__atomic_load_n(&bank->ready[slot], __ATOMIC_ACQUIRE)) {
-            dump.order[0][n++] = slot;
-            if (i < limit && bank->prefix == i)
-                bank->prefix++;
-            if (i >= limit && bank->cpu_prefix == i - limit)
-                bank->cpu_prefix++;
-        }
-        if ((i & 4095u) == 4095u && !pf_wait(1))
-            return 0;
-    }
-    if (total > limit || cpu_total > cpu_limit)
-        for (unsigned i = 0; i < PF_KIND_LIMIT; ++i) {
-            dump.base_drops[i] = __atomic_load_n(&bank->overflow[i], __ATOMIC_RELAXED);
-            named += dump.base_drops[i];
-        }
-    /* Delayed producers have no readable kind until they publish. */
-    dump.base_drops[PF_ID_INFRA_UNKNOWN] += total + cpu_total - n - named;
-    return n;
+    for (unsigned i = 0; i < PF_KIND_LIMIT; ++i)
+        dump.base_drops[i] = __atomic_load_n(&bank->overflow[i], __ATOMIC_RELAXED);
+    return 0;
 }
 
 static void
@@ -1211,8 +1272,10 @@ pf_dump(struct pf_bank *bank, struct pf_output *out)
     dump.path_safe = __atomic_load_n(&bank->paths.finished, __ATOMIC_ACQUIRE) == bank->path_total;
     if (__atomic_load_n(&pf.stop, __ATOMIC_ACQUIRE))
         return;
-    pf_cpu_closed(bank);
-    lkl_pf_cpu_closed(bank->w, bank->row, bank->prefix, &pf.stop);
+    if (lkl_pf_core_enabled(LKL_PF_CORE_PROF))
+        pf_cpu_closed(bank);
+    if (lkl_pf_core_enabled(LKL_PF_CORE_PROF))
+        lkl_pf_cpu_closed(bank->w, bank->cpu_pc, bank->cpu_pc_count, &pf.stop);
     for (unsigned i = 0; i < dump.n; ++i)
         dump.order[0][nrows++] = PF_RECORDS + i;
     order = pf_sort(nrows, t0);
@@ -1275,7 +1338,7 @@ pf_dump(struct pf_bank *bank, struct pf_output *out)
     dropped = 0;
     for (unsigned i = 0; i < PF_KIND_LIMIT; ++i)
         dropped += dump.drops[i];
-    if (!pf_print_summary(out, bank, nprint, dropped, extra) ||
+    if (!pf_print_summary(out, bank, nprint + bank->streamed, dropped, extra) ||
         !pf_print(out, "pf core clock w=%llu host_ns=%llu tsc=%llu guest_mono_ns=%llu guest_real_ns=%llu\n",
                   LU(bank->w), LU(bank->clock_host_ns), LU(bank->clock_tsc), bank->clocks[0], bank->clocks[1]))
         return;
@@ -1310,6 +1373,7 @@ pf_open(struct pf_bank *bank, uint64_t w)
     lkl_host_memset(bank->overflow, 0, sizeof(bank->overflow));
     __atomic_store_n(&bank->sampled_at, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&bank->thinned, 0, __ATOMIC_RELAXED);
+    bank->consumed = bank->cpu_consumed = bank->streamed = bank->cpu_pc_count = 0;
     for (unsigned i = 0; i < PF_PATHS; ++i) {
         bank->path[i].hash = 0;
         bank->path[i].len = 0;
@@ -1365,19 +1429,9 @@ pf_close(struct pf_bank *bank)
 static int
 pf_drained(struct pf_bank *bank)
 {
-    unsigned limit = bank->total < PF_EVENT_RECORDS ? bank->total : PF_EVENT_RECORDS;
-    unsigned cpu_limit = bank->cpu_total < PF_CPU_RESERVED ?
-        bank->cpu_total : PF_CPU_RESERVED;
-
-    while (bank->prefix < limit && __atomic_load_n(&bank->ready[bank->prefix], __ATOMIC_ACQUIRE))
-        bank->prefix++;
-    while (bank->cpu_prefix < cpu_limit &&
-           __atomic_load_n(&bank->ready[PF_EVENT_RECORDS + bank->cpu_prefix], __ATOMIC_ACQUIRE))
-        bank->cpu_prefix++;
-    return bank->prefix == limit && bank->cpu_prefix == cpu_limit &&
-        __atomic_load_n(&bank->records.finished, __ATOMIC_ACQUIRE) == bank->total - limit &&
-        __atomic_load_n(&bank->cpu_records.finished, __ATOMIC_ACQUIRE) ==
-            bank->cpu_total - cpu_limit &&
+    unsigned total = bank->total, cpu_total = bank->cpu_total;
+    return __atomic_load_n(&bank->consumed, __ATOMIC_ACQUIRE) == total &&
+        __atomic_load_n(&bank->cpu_consumed, __ATOMIC_ACQUIRE) == cpu_total &&
         __atomic_load_n(&bank->paths.finished, __ATOMIC_ACQUIRE) == bank->path_total;
 }
 
@@ -1445,12 +1499,14 @@ pf_coordinator(void *unused)
             return;
         lkl_pf_thread_cpu_tick(LKL_PF_NATIVE_COORDINATOR);
         now = pf_tsc();
-        pf_cpu_capture(bank, 0);
-        if (now < end)
+        if (lkl_pf_core_enabled(LKL_PF_CORE_PROF))
+            pf_cpu_capture(bank, 0);
+        if (now < end && lkl_pf_core_enabled(LKL_PF_CORE_REC))
             lkl_pf_mem_window(lkl_pf_btid());
         if (!pf_wait_until(end) || !pf_running())
             return;
-        pf_cpu_capture(bank, 1);
+        if (lkl_pf_core_enabled(LKL_PF_CORE_PROF))
+            pf_cpu_capture(bank, 1);
         pf_close(bank);
         ++w;
     }
@@ -1469,25 +1525,27 @@ pf_printer(void *unused)
         lkl_pf_thread_cpu_tick(LKL_PF_NATIVE_PRINTER);
         unsigned wake = __atomic_load_n(&pf.wake, __ATOMIC_ACQUIRE);
         struct pf_bank *next = NULL;
+        unsigned streamed = 0;
 
         for (unsigned i = 0; i < PF_BANKS; ++i) {
             struct pf_bank *bank = &pf.bank[i];
-
-            if (__atomic_load_n(&bank->phase, __ATOMIC_ACQUIRE) == PF_BANK_READY &&
+            unsigned phase = __atomic_load_n(&bank->phase, __ATOMIC_ACQUIRE);
+            if (phase == PF_BANK_OPEN || phase == PF_BANK_READY) {
+                streamed += pf_stream(bank, 0);
+                streamed += pf_stream(bank, 1);
+            }
+            if (phase == PF_BANK_READY && pf_drained(bank) &&
                 (!next || bank->w < next->w))
                 next = bank;
         }
-        if (!next) {
-            if (lkl_host_wait_ms(&pf.wake, wake, 1000) == 1)
-                return;
-            continue;
-        }
-        __atomic_store_n(&next->phase, PF_BANK_DRAINING, __ATOMIC_RELAXED);
-        pf_dump(next, &out);
-        next->released_tsc = pf_tsc();
-        __atomic_store_n(&next->phase, PF_BANK_PRINTED, __ATOMIC_RELEASE);
-        if (!pf_wait(1))
+        if (next) {
+            __atomic_store_n(&next->phase, PF_BANK_DRAINING, __ATOMIC_RELAXED);
+            pf_dump(next, &out);
+            next->released_tsc = pf_tsc();
+            __atomic_store_n(&next->phase, PF_BANK_PRINTED, __ATOMIC_RELEASE);
+        } else if (!streamed && lkl_host_wait_ms(&pf.wake, wake, 1) == 1) {
             return;
+        }
     }
 }
 
@@ -1529,9 +1587,22 @@ lkl_pf_stop(void)
         bank->cpu_total = pf_seal(&bank->cpu_records);
         bank->path_total = pf_seal(&bank->paths);
     }
-    for (unsigned i = 0; i < PF_BANKS; ++i)
-        if (!pf_drained(&pf.bank[i]))
+    for (unsigned i = 0; i < PF_BANKS; ++i) {
+        struct pf_bank *bank = &pf.bank[i];
+        /* A stopped printer cannot consume a reservation that raced with
+         * HALT. Keep the allocation pinned until its producer published. */
+        for (unsigned n = bank->consumed; n < bank->total; ++n)
+            if (!__atomic_load_n(&bank->ready[n % PF_EVENT_RECORDS], __ATOMIC_ACQUIRE))
+                return LKL_EBUSY;
+        for (unsigned n = bank->cpu_consumed; n < bank->cpu_total; ++n)
+            if (!__atomic_load_n(&bank->ready[PF_EVENT_RECORDS +
+                                              n % PF_CPU_RESERVED], __ATOMIC_ACQUIRE))
+                return LKL_EBUSY;
+        if (__atomic_load_n(&bank->paths.finished, __ATOMIC_ACQUIRE) != bank->path_total)
             return LKL_EBUSY;
+        __atomic_store_n(&bank->consumed, bank->total, __ATOMIC_RELEASE);
+        __atomic_store_n(&bank->cpu_consumed, bank->cpu_total, __ATOMIC_RELEASE);
+    }
     host_kfree(pf.allocation);
     pf.allocation = NULL;
     for (unsigned i = 0; i < PF_BANKS; ++i)
@@ -1554,9 +1625,9 @@ lkl_pf_start(void)
     __atomic_store_n(&pf.stop, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&pf.skipped, 0, __ATOMIC_RELAXED);
     pf.printer = host_thread_create_named(pf_printer, NULL, "lkl-pf");
-    if (pf.printer)
+    if (pf.printer && lkl_pf_core_enabled(LKL_PF_CORE_COORD))
         pf.coordinator = host_thread_create_named(pf_coordinator, NULL, "lkl-pf-clock");
-    if (pf.coordinator)
+    if (pf.printer && (!lkl_pf_core_enabled(LKL_PF_CORE_COORD) || pf.coordinator))
         return 0;
     (void)lkl_pf_stop();
     return LKL_ENOMEM;
