@@ -233,4 +233,76 @@ with tempfile.TemporaryDirectory(prefix='core-pf-poison-') as directory:
     subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+# Exercise the real PF grant dispatcher against a poisoned foreign td. The
+# waiter publishes its own target bit before the releaser touches the queue.
+sem_fixture = r'''
+#include <assert.h>
+#include <stdint.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef uint64_t lkl_u64;
+#define LKL_PF 1
+#define PF_SEM_GRANT 42
+#define SEM_COUNT_MASK 0xffffffffull
+#define SEM_WAITER (1ull << 32)
+#define LKL_TARGET_PROF_SEMUP 0
+#define LKL_PROF_UP_WAKE0 0
+#define H_LOAD(p) __atomic_load_n((p), __ATOMIC_SEQ_CST)
+#define H_STORE(p, v) __atomic_store_n((p), (v), __ATOMIC_SEQ_CST)
+#define LKL_FT_END(name, t) ((void)(t))
+#define lkl_prof(event, sem, state) ((void)0)
+struct host_rec {
+    struct host_rec *wnext, *wprev;
+    void *td;
+    u32 tid, granted, pf_target;
+};
+struct lkl_sem {
+    u64 state;
+    struct host_rec *qhead, *qtail;
+    int pf_token;
+};
+static unsigned records, wakes;
+static int h_cas64(u64 *ptr, u64 *expected, u64 next) {
+    return __atomic_compare_exchange_n(ptr, expected, next, 0,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+static u64 lkl_pf_now_ns(void) { return 123; }
+static u32 lkl_pf_btid(void) { return 9; }
+static lkl_u64 lkl_ft_tsc(void) { return 0; }
+static void lkl_pf_rec(u32 kind, u32 tid, u64 t0, u64 t1,
+                       uintptr_t sem, u32 btid, u32 extra) {
+    (void)sem; (void)extra;
+    assert(kind == PF_SEM_GRANT && tid && t0 == 123 && t1 == 123 && btid == 9);
+    records++;
+}
+static void host_wb_wakeup_chan(void *chan) {
+    (void)chan;
+    wakes++;
+}
+''' + routine(SEM, 'sem_dequeue') + '\n' + \
+    routine(SEM, 'sem_dispatch') + r'''
+int main(void) {
+    struct lkl_sem sem = { .pf_token = 1 };
+    struct host_rec waiter = { 0 };
+    for (unsigned i = 1; i <= 10000; ++i) {
+        waiter.td = (void *)(uintptr_t)(0x100000 + i * 16);
+        waiter.tid = i;
+        waiter.pf_target = i & 1;
+        waiter.granted = 0;
+        sem.state = SEM_WAITER + 1;
+        sem.qhead = sem.qtail = &waiter;
+        sem_dispatch(&sem);
+        assert(waiter.granted && !sem.qhead && !sem.qtail);
+        assert(sem.state == 0 && records == (i + 1) / 2 && wakes == i);
+    }
+    return 0;
+}
+'''
+with tempfile.TemporaryDirectory(prefix='core-pf-sem-') as directory:
+    source = Path(directory) / 'sem.c'
+    binary = Path(directory) / 'sem'
+    source.write_text(sem_fixture)
+    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=address,undefined', str(source), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)
 print(f'core_pf_safe_host: passed (producer={banks * records * 48}, static_bound={static_bound}, poisoned=10000)')
