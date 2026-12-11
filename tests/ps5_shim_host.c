@@ -633,6 +633,14 @@ static void test_fini(void)
     core_reset();
     kernel_reset();
     CHECK_EQ(run_stage(2), ST(2, 2, PS5_E_OK));
+    /* A guest endpoint still on the blob vector blocks loader re-init even
+     * if no process-exit controller was registered in this staged run. */
+    lkl_keep.life[LKL_LIFE_PROC_VEC] = 1;
+    uap[PS5_UAP_OP] = PS5_OP_FINI;
+    CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_FINI, td, uap), LKL_EBUSY);
+    CHECK_EQ(ps5_sealed, 0);
+    CHECK_EQ(lkl_keep.state, LKL_STATE_BOOTING);
+    lkl_keep.life[LKL_LIFE_PROC_VEC] = 0;
     /* BOOT and PREPARE cannot enter while FINI owns the gate.  A BOOT still
      * inside ctl must likewise make FINI refuse before its HALT/teardown. */
     lkl_keep.boot_fini_gate = 2;

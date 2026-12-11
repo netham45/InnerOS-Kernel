@@ -5172,6 +5172,15 @@ int main(int argc, char **argv)
     test_hole_encoding_vs_remove();
     test_pte_api();
     test_ad_race();
+    {   /* Projection requires private PT backing even in the baseline
+         * fixtures; the Sony pool supplies upper tables only. */
+        struct ps5_ptres_plan reserve_plan;
+
+        ps5_ram_bind((unsigned long long)(uintptr_t)fake_text);
+        CHECK(ps5_ptres_plan(0x700000000ull, 4ull << 20, &reserve_plan) == 0);
+        memset(fake_text + 0x39afd90ull + (unsigned long long)PS5_PT_EXT_DOMAIN * 0x68, 0, 0x68);
+        CHECK(ps5_ptres_install(&reserve_plan) == 0);
+    }
     test_map_unmap_protect();
     test_map_slots();
     test_rejections();
@@ -5180,6 +5189,7 @@ int main(int argc, char **argv)
     test_console_selftest();
     test_console_projtest();
     test_console_g0probe();
+    CHECK(ps5_ram_ptres_release() == 0);   /* donation/ptpool tests build their own reserve */
     ps5_ram_set_bound_check(test_bound_yes);                                    /* the DMAP tests donate as a BOUND donor; test_dmap_wb checks the refusal */
     test_donation();
     test_ram_ctl();
