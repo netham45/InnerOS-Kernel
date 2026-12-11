@@ -6,10 +6,77 @@
 typedef uint64_t u64;
 #include "../kernel/drivers/gpu/drm/virtio/virtgpu_vblank_phase.h"
 
+/* Model the DRM atomic helper's synthetic flip_done event while exercising
+ * the driver's actual phase helpers. A disabled vblank sends immediately;
+ * an enabled source must fire its timer before the 10-second helper wait. */
+struct flip_commit {
+    int enabled;
+    int timer_running;
+    int event_present;
+    int armed;
+    int done;
+    u64 last_counted;
+    u64 expiry;
+};
+
+static void flush_without_frame(struct flip_commit *commit)
+{
+    if (!commit->event_present)
+        return;
+    if (!commit->enabled) {
+        commit->done = 1;
+        return;
+    }
+    commit->armed = 1;
+}
+
+static void timer_vblank(struct flip_commit *commit, u64 now, u64 period)
+{
+    u64 first, latest;
+
+    if (!commit->timer_running)
+        return;
+    first = virtio_gpu_vblank_armed_phase(commit->expiry, now, period);
+    latest = virtio_gpu_vblank_last(commit->expiry, now, period);
+    if (first <= latest &&
+        virtio_gpu_vblank_should_count(latest, commit->last_counted, period)) {
+        commit->last_counted = latest;
+        if (commit->enabled && commit->armed) {
+            commit->armed = 0;
+            commit->done = 1;
+        }
+    }
+}
+
+static void test_flip_completion_paths(u64 anchor, u64 period)
+{
+    struct flip_commit active = {1, 1, 1, 0, 0, anchor, anchor + period};
+    struct flip_commit disabled = {0, 0, 1, 0, 0, anchor, anchor + period};
+    struct flip_commit no_irq = {1, 0, 1, 0, 0, anchor, anchor + period};
+    struct flip_commit no_event = {1, 1, 0, 0, 0, anchor, anchor + period};
+
+    flush_without_frame(&active);
+    flush_without_frame(&disabled);
+    flush_without_frame(&no_irq);
+    flush_without_frame(&no_event);
+    assert(active.armed && !active.done);
+    assert(disabled.done && !disabled.armed);
+    assert(no_irq.armed && !no_irq.done);
+    assert(!no_event.armed && !no_event.done);
+    timer_vblank(&active, anchor + period, period);
+    timer_vblank(&no_irq, anchor + period, period);
+    timer_vblank(&no_event, anchor + period, period);
+    assert(active.done && !active.armed);
+    /* These two states reproduce the 10-second flip_done wait when either
+     * the vblank timer doesn't run or setup didn't attach an event. */
+    assert(!no_irq.done && !no_event.done);
+}
+
 int main(void)
 {
     const u64 v = 16666667;
     const u64 anchor = 1000000000;
+    test_flip_completion_paths(anchor, v);
     assert(virtio_gpu_vblank_last(0, anchor, v) == 0);
     assert(virtio_gpu_vblank_last(anchor, anchor - 1, v) == 0);
     assert(virtio_gpu_vblank_should_count(anchor + v, anchor, v));
