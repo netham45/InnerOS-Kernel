@@ -5198,6 +5198,7 @@ int main(int argc, char **argv)
     test_dmem_pool();
     baseline_reserve_install();
     test_donated_projection();
+    CHECK(ps5_ram_ptres_release() == 0);   /* donor-only RAM tests must not retain the projector reserve */
     test_ram_selftest();
     test_rammap();
     test_rammap_quiesce();
@@ -5205,6 +5206,7 @@ int main(int argc, char **argv)
     test_rammap_slots();
     test_rammap_donated();
     test_f5_audit();
+    baseline_reserve_install();
     test_window_projection();
     CHECK(ps5_ram_ptres_release() == 0);   /* ptpool shortage cases start without a reserve */
     test_ptpool();
@@ -5214,7 +5216,9 @@ int main(int argc, char **argv)
     test_kernel_views();
     test_dmap_wb();
     test_ptres();
+    baseline_reserve_install();
     test_sparse_range_ops();
+    CHECK(ps5_ram_ptres_release() == 0);
     test_dmap_12g();
     test_boot_failure_cleanup_11g();
     test_leaf_projection();
