@@ -258,7 +258,7 @@ target_vp_destroying(struct lkl_vmproj *vp)
 /* Native mappings are disposable projections of Linux page tables. Evict
  * whole 1 GiB windows under genuine PT pressure so Sony can return their
  * PD pages (and an empty PDP), avoiding the window currently being mapped. */
-static int ptx_reclaim_mm(struct lkl_vmproj *vp, lkl_u64 avoid)
+static int ptx_reclaim_mm(struct lkl_vmproj *vp, lkl_u64 avoid, int reserve)
 {
     lkl_u64 cursor = vp->reclaim_cursor, end, window;
     unsigned pass;
@@ -275,13 +275,13 @@ static int ptx_reclaim_mm(struct lkl_vmproj *vp, lkl_u64 avoid)
             if (window == avoid)
                 continue;
             before = ps5_pt_upper_present(vp->pmap, window, 1ull << 30);
-            reserve_before = ps5_ptres_free();
+            reserve_before = reserve ? ps5_ptres_free() : 0;
             if (ps5_mm_remove(vp->pmap, window, cursor))
                 continue;
             after = ps5_pt_upper_present(vp->pmap, window, 1ull << 30);
             ptx_upper_reconcile(vp, window, 1ull << 30, before);
             vp->reclaim_cursor = cursor == USER_MAX ? 0 : cursor;
-            if (after < before || ps5_ptres_free() > reserve_before)
+            if (reserve ? ps5_ptres_free() > reserve_before : after < before)
                 return 1;
         }
         cursor = 0;
@@ -292,9 +292,9 @@ static int ptx_reclaim_mm(struct lkl_vmproj *vp, lkl_u64 avoid)
 #ifdef LKL_SMP
 int host_op_mutex_trylock(struct lkl_mutex *m);
 #endif
-static int ptx_reclaim(struct lkl_vmproj *current, lkl_u64 va)
+static int ptx_reclaim(struct lkl_vmproj *current, lkl_u64 va, int reserve)
 {
-    if (ptx_reclaim_mm(current, va & ~((1ull << 30) - 1)))
+    if (ptx_reclaim_mm(current, va & ~((1ull << 30) - 1), reserve))
         return 1;
 #ifdef LKL_SMP
     unsigned i, n;
@@ -316,7 +316,7 @@ static int ptx_reclaim(struct lkl_vmproj *current, lkl_u64 va)
         ptx_unlock();
         if (host_op_mutex_trylock(other->lock)) {
             if (other->state == ST_ATTACHED && other->pmap)
-                reclaimed = ptx_reclaim_mm(other, USER_MAX);
+                reclaimed = ptx_reclaim_mm(other, USER_MAX, reserve);
             OPS->mutex_unlock(other->lock);
         }
         ptx_lock();
@@ -336,11 +336,11 @@ static int ptx_reserve_claim(struct lkl_vmproj *vp, ps5_u32 pt, lkl_u64 va)
 #ifdef LKL_SMP
     if (ps5_ptres_claim(pt))
         return 1;
-    return ptx_reclaim(vp, va) && ps5_ptres_claim(pt);
+    return ptx_reclaim(vp, va, 1) && ps5_ptres_claim(pt);
 #else
     if (ps5_ptres_room(pt))
         return 1;
-    return ptx_reclaim(vp, va) && ps5_ptres_room(pt);
+    return ptx_reclaim(vp, va, 1) && ps5_ptres_room(pt);
 #endif
 }
 
@@ -349,12 +349,12 @@ static int ptx_pool_claim(struct lkl_vmproj *vp, ps5_u32 upper, lkl_u64 va)
 #ifdef LKL_SMP
     if (!ps5_ptpool_claim(upper))
         return 0;
-    if (upper && ptx_reclaim(vp, va))
+    if (upper && ptx_reclaim(vp, va, 0))
         return ps5_ptpool_claim(upper);
 #else
     if (!ps5_ptpool_allow(upper))
         return 0;
-    if (upper && ptx_reclaim(vp, va))
+    if (upper && ptx_reclaim(vp, va, 0))
         return ps5_ptpool_allow(upper);
 #endif
     return 12;
