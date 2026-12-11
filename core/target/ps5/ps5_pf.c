@@ -226,6 +226,11 @@ static struct pf_native_sample {
     uint32_t tid;
     void *td; /* distinguish a BSD TID reused by a new native thread */
 } native_cpu[PF_NATIVE_SLOTS];
+_Static_assert(sizeof(pf) + sizeof(dump) + sizeof(cpu_snapshot) +
+               sizeof(native_cpu) + PF_BANKS * PF_RECORDS *
+               sizeof(struct lkl_pf_record) < 5u * 1024u * 1024u,
+               "core PF native state exceeds its bounded footprint");
+
 
 void
 lkl_pf_thread_cpu_tick(unsigned role)
@@ -346,7 +351,8 @@ lkl_pf_on(uint64_t t)
     return pf_sample_window(t, &w) &&
         (__atomic_load_n(&pf_bank_for(w)->records.tickets, __ATOMIC_RELAXED) &
          ~PF_COUNT_MASK) == PF_EPOCH(w) &&
-        lkl_pf_core_enabled(LKL_PF_CORE_PROF);
+        (lkl_pf_core_enabled(LKL_PF_CORE_REC) ||
+         lkl_pf_core_enabled(LKL_PF_CORE_PROF));
 }
 static void pf_signal_printer(void);
 static int pf_claim(struct pf_admission *a, uint64_t w);
@@ -407,7 +413,8 @@ lkl_pf_sample_bundle(uint64_t t0, uint64_t t1, unsigned ordinal, int error)
     struct pf_bank *bank;
     int keep;
 
-    if (error || (t1 >= t0 && t1 - t0 >= PF_KEEP_LONG_NS))
+    if (!lkl_pf_core_enabled(LKL_PF_CORE_REC) ||
+        error || (t1 >= t0 && t1 - t0 >= PF_KEEP_LONG_NS))
         return 1;
     if (!pf_sample_window(t0, &w) && !pf_sample_window(t1, &w))
         return 1;
@@ -425,7 +432,7 @@ lkl_pf_sample_drop(uint64_t t, unsigned count)
     uint64_t w;
     struct pf_bank *bank;
 
-    if (!pf_sample_window(t, &w))
+    if (!lkl_pf_core_enabled(LKL_PF_CORE_REC) || !pf_sample_window(t, &w))
         return;
     bank = pf_bank_for(w);
     if (pf_claim(&bank->paths, w) < 0)
@@ -506,7 +513,9 @@ lkl_pf_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,
             pf_claim_ring(&bank->records, &bank->consumed, PF_EVENT_RECORDS, w);
     }
     if (i < 0) {
-        if (bank && (__atomic_load_n(&bank->records.tickets, __ATOMIC_RELAXED) &
+        if (bank && (__atomic_load_n(kind == PF_ID_THR_CPU ?
+                                     &bank->cpu_records.tickets : &bank->records.tickets,
+                                     __ATOMIC_RELAXED) &
                      ~PF_COUNT_MASK) == PF_EPOCH(w))
             __atomic_fetch_add(&bank->overflow[kind < PF_KIND_LIMIT ? kind : 0],
                                1, __ATOMIC_RELAXED);
@@ -569,6 +578,8 @@ lkl_pf_path(uint64_t t, const char *path)
     struct pf_bank *bank;
     uint64_t w, hash;
 
+    if (!lkl_pf_core_enabled(LKL_PF_CORE_REC))
+        return 0;
     if (!pf_sample_window(t, &w))
         return 0;
     bank = pf_bank_for(w);
@@ -1571,6 +1582,22 @@ lkl_pf_quiesce(void)
     return 0;
 }
 
+static void
+pf_abandon_record(struct pf_bank *bank, unsigned slot)
+{
+    uint32_t kind = bank->row[slot].kind;
+    char line[96];
+    int n;
+
+    if (kind >= PF_KIND_LIMIT)
+        kind = 0;
+    __atomic_fetch_add(&bank->overflow[kind], 1, __ATOMIC_RELAXED);
+    n = host_snprintf(line, sizeof(line), "\npf core drop w=%llu drop=%u:1\n",
+                      LU(bank->w), kind);
+    if (n > 0 && (unsigned)n < sizeof(line))
+        lkl_host_pf_log_write(line, n);
+}
+
 int
 lkl_pf_stop(void)
 {
@@ -1600,6 +1627,10 @@ lkl_pf_stop(void)
                 return LKL_EBUSY;
         if (__atomic_load_n(&bank->paths.finished, __ATOMIC_ACQUIRE) != bank->path_total)
             return LKL_EBUSY;
+        for (unsigned n = bank->consumed; n < bank->total; ++n)
+            pf_abandon_record(bank, n % PF_EVENT_RECORDS);
+        for (unsigned n = bank->cpu_consumed; n < bank->cpu_total; ++n)
+            pf_abandon_record(bank, PF_EVENT_RECORDS + n % PF_CPU_RESERVED);
         __atomic_store_n(&bank->consumed, bank->total, __ATOMIC_RELEASE);
         __atomic_store_n(&bank->cpu_consumed, bank->cpu_total, __ATOMIC_RELEASE);
     }

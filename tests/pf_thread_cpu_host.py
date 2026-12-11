@@ -89,17 +89,20 @@ class ThreadCPUFrameTests(unittest.TestCase):
         self.assertEqual([(row.t, row.end, row.kind) for row in decoded],
                          [(300, 320, 'PC'), (100, 110, 'PC_ENTRY')])
     def test_streaming_layers_before_window_headers_are_complete(self):
+        import base64
         import tempfile
 
         names = {'core': {'PC'}, 'gpud': {'NET_CALL'}, 'comp': {'COMP_PRESENT'}}
         numbers = {'core': {0x100: 'PC'}, 'gpud': {2: 'NET_CALL'},
                    'comp': {3: 'COMP_PRESENT'}}
+        core_packed = base64.b64encode(
+            bytes((0x8c, 0x01, 10, 0x80, 0x02, 4, 1, 2, 3))).decode()
         fixture = (
             'pf gpud 2 w=7 t=120 d=10 tid=2 a=1 b=2 c=3\n'
             'pf comp 3 w=7 t=130 d=10 tid=3 a=1 b=2 c=3\n'
-            'pf core 256 w=7 t=140 d=10 tid=4 a=1 b=2 c=3\n'
+            f'pfb core w=7 n=1 abs {core_packed}\n'
             'pf comp win w=7 t0=100 t1=200 recs=1 dropped=0 stream=1 drop=-\n'
-            'pf core win w=7 t0=100 t1=200 recs=1 dropped=0 stream=1 drop=-\n'
+            'pf core win w=7 t0=100 t1=200 tsc0=100 tsc1=200 recs=1 dropped=0 stream=1 drop=-\n'
             'pf gpud win w=7 t0=100 t1=200 recs=1 dropped=0 stream=1 drop=-\n'
         )
         with tempfile.TemporaryDirectory(prefix='pf-stream-') as directory:
@@ -108,6 +111,7 @@ class ThreadCPUFrameTests(unittest.TestCase):
             windows, warnings = pf.read_run(path, names, numbers)
         self.assertFalse(warnings)
         win = windows[7]
+        self.assertTrue(win.packed_core)
         pf.normalize_windows([win], warnings)
         quality = win.quality()
         self.assertTrue(pf.complete_layers(quality))

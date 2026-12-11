@@ -30,5 +30,7 @@ struct lkl_pf_log_ring {
     u64 head;
     struct lkl_log_entry e[LKL_PF_LOG_ENTRIES];
 };
+_Static_assert(sizeof(struct lkl_pf_log_ring) <= 256u * 1024u + 8u,
+               "PF transport must stay bounded");
 
 #endif

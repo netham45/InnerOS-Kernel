@@ -746,10 +746,30 @@ static int boot_core_smp(void)
 static int core_pf_arg(char *out, size_t capacity, const char *enabled)
 {
     static const char *const names[] = {"core_rec", "core_prof", "core_coord"};
+    static const char *const allowed[] = {
+        "core_rec", "core_prof", "core_coord", "comp",
+        "gpud", "radv", "venus", "hcpu",
+    };
     size_t used = 0;
 
     if (!enabled)
         return 0;
+    for (const char *p = enabled; *p;) {
+        const char *end = strchr(p, ',');
+        int known = 0;
+
+        if (!end)
+            end = p + strlen(p);
+        if (end == p || (*end && !end[1]))
+            return -EINVAL;
+        for (unsigned i = 0; i < sizeof(allowed) / sizeof(allowed[0]); ++i)
+            if ((size_t)(end - p) == strlen(allowed[i]) &&
+                !memcmp(p, allowed[i], (size_t)(end - p)))
+                known = 1;
+        if (!known)
+            return -EINVAL;
+        p = *end ? end + 1 : end;
+    }
     if (capacity < 4)
         return -E2BIG;
     memcpy(out, " pf=", 4);
