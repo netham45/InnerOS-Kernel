@@ -79,7 +79,7 @@ fixture = '''
 #define PF_CORE_COORD 4u
 ''' + function(BOOT, 'pf_parse_cmdline') + '\n' + function(RECIPE, 'core_pf_arg') + r'''
 #define PF_COUNT_MASK ((UINT64_C(1) << 31) - 1)
-#define PF_EPOCH(w) (((w) + 1) << 32)
+#define PF_EPOCH(w) (((uint64_t)(w) + 1) << 32)
 #define LKL_PF_CORE_REC 1u
 #define LKL_PF_CORE_PROF 2u
 static unsigned enabled;
