@@ -282,16 +282,17 @@ def main():
         with (args.output / "manager-ws.log").open("a", encoding="utf-8", buffering=1) as out, \
                 pf_path.open("a", encoding="utf-8", buffering=1) as pf:
             while not capture.stopping:
-                if not args.cookie.exists() and args.login is not None:
+                cookies = args.cookie.read_text() if args.cookie.exists() else ""
+                cookie = re.search(r"\binneros\s+(\S+)", cookies) or re.search(r"\binneros=([^;\s]+)", cookies)
+                if not cookie:
+                    if args.login is None:
+                        raise ValueError("manager cookie not found and no login JSON provided")
                     try:
                         reauthenticate(args.manager, args.login, args.cookie)
                     except (OSError, HTTPError, ValueError):
+                        print("manager login unavailable; retrying", flush=True)
                         time.sleep(1)
-                        continue
-                cookies = args.cookie.read_text()
-                cookie = re.search(r"\binneros\s+(\S+)", cookies) or re.search(r"\binneros=([^;\s]+)", cookies)
-                if not cookie:
-                    raise ValueError("manager cookie not found")
+                    continue
                 # A new manager process starts its sequence over; asking from
                 # zero also recovers the entire still-buffered ring on reconnect.
                 with closing(capture.pull(args.manager, cookie[1], 0)) as events:
