@@ -530,6 +530,19 @@ static void m_remove(void *pmap, unsigned long long sva, unsigned long long eva)
         k_remove(sva, eva);
         return;
     }
+    /* Real pmap_remove skips absent upper tables. Keep the host model sparse
+     * too: destroying hundreds of mm's must not scan 128 TiB in 2 MiB steps. */
+    if (eva - sva >= (2ull << 30)) {
+        unsigned long long cursor = sva, end, run;
+
+        while ((run = ps5_pde_next_run(pm, cursor, eva, &end)) != PS5_WINDOW_NONE) {
+            if (end > run + (1ull << 30))
+                end = run + (1ull << 30);
+            m_remove(pmap, run, end);
+            cursor = end;
+        }
+        return;
+    }
     pthread_mutex_lock(&pm->mu);
     if (pm->held && pthread_equal(pm->holder, pthread_self()))
         v_recursive++;
@@ -4382,7 +4395,8 @@ static unsigned long long ptres_chain(void)
     return n;
 }
 
-extern lkl_u32 lkl_mm_test_upper_charge(lkl_u32 n);
+/* The actual pool, not a process-count-derived upper-table quota, bounds
+ * sparse mappings from many independent address spaces. */
 
 static void test_ptres(void)
 {
@@ -4459,18 +4473,51 @@ static void test_ptres(void)
     *(unsigned long long *)(rec + 0x28) = 0;
     /* the projector never points a guest mapping at domain 0 when private PT pages are exhausted. */
     CHECK(ps5_ptres_install(&plan) == 0);
+    {
+        struct mm_model *many[200];
+        struct mvm *many_vm[200];
+        struct mproc many_pr[200];
+        struct lkl_vmproj *many_vp[200];
+        struct ps5_ptpool_stats before, after;
+        unsigned m, w;
+
+        ps5_ptpool_stats_get(&before);
+        for (m = 0; m < 200; m++) {
+            many[m] = new_mm(10000 + m, 1, &many_vm[m], &many_pr[m], &many_vp[m]);
+            bind_arena(many_vm[m]);
+            for (w = 0; w < 8; w++)
+                CHECK(mm_map_g(many[m], 0, GV(0) + ((unsigned long long)w << 30),
+                               4, NIB(R, R, R, R), R) == 0);
+        }
+        ps5_ptpool_stats_get(&after);
+        CHECK(after.upper_refused == before.upper_refused);
+        for (m = 0; m < 200; m++) {
+            bind_arena(many_vm[m]);
+            CHECK(mm_release_all(many[m]) == 0);
+            CHECK(lkl_mm_vmproj_destroy(many_vp[m]) == 0);
+            free_vm(many_vm[m]);
+            free(many[m]);
+        }
+    }
     mm = new_mm(77, 2, vm, pr, vp);
     CHECK(vm[0]->pmap.domain == (signed char)PS5_PT_EXT_DOMAIN && vm[1]->pmap.domain == (signed char)PS5_PT_EXT_DOMAIN);
     bind_arena(vm[0]);
     CHECK(mm_map_g(mm, 0, GV(0), 0, NIB(R, R, R | W, 0), R | W) == 0 && vm[0]->pmap.domain == (signed char)PS5_PT_EXT_DOMAIN && vm[0]->pmap.resident == 1);
-    {   /* a missing upper table must stay inside the counted domain-0 budget. */
+    {   /* Real floor pressure evicts an older native 1 GiB window first.
+         * Mock pool counts do not change when the mock pmap frees a table,
+         * so expose the freed pages before retrying admission. */
         struct ps5_ptpool_stats before, after;
-        lkl_u32 charged = lkl_mm_test_upper_charge(~0u);
+        const unsigned long long far = GV(0) + (1ull << 39);
+
         ps5_ptpool_stats_get(&before);
-        CHECK(mm_map_g(mm, 0, GV(0) - (1ull << 39), 4, NIB(R, R, R, R), R) == -11);
+        pool_setup(4096, PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN + 1);
+        CHECK(mm_map_g(mm, 0, far, 4, NIB(R, R, R, R), R) == -11);
+        CHECK(vm[0]->pmap.resident == 0);
         ps5_ptpool_stats_get(&after);
-        CHECK(after.upper_refused == before.upper_refused + 1 && vm[0]->pmap.domain == (signed char)PS5_PT_EXT_DOMAIN);
-        (void)lkl_mm_test_upper_charge(charged);
+        CHECK(after.upper_refused == before.upper_refused + 1);
+        pool_setup(4096, PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN + 8);
+        CHECK(mm_map_g(mm, 0, far, 4, NIB(R, R, R, R), R) == 0);
+        pool_setup(4096, PS5_PTPOOL_FLOOR + 2000);
     }
     {   /* take the reserve down to the slack: a MAP that needs a PT page no longer fits it */
         unsigned long long left = ps5_ptres_free(), k;

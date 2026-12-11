@@ -39,10 +39,23 @@
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG && defined(CONFIG_LKL_SMP)
 void lkl_cpu_relax_nap_sites(struct seq_file *m);
 #endif
-/* A native MAP that finds the host short of memory (the core's pmap_enter is PMAP_ENTER_NOSLEEP, so it never sleeps for a page under the lease) answers -EAGAIN: nothing native-visible was
- * created, the task is resumed and simply faults again after the core's backoff outside the lease.  LKL_MAP_SHORTAGE_RETRIES consecutive refusals (about a minute of 5 ms naps) end in
- * SIGBUS like any MAP that cannot be installed. */
+/* Allocation OOM and native page-table exhaustion both reach this handler
+ * without mmap_lock. pagefault_out_of_memory() only resolves memcg OOM; its
+ * global case merely logs and retries the same fault forever. */
 #define LKL_MAP_SHORTAGE_RETRIES 12000
+static bool lkl_fault_reclaim_or_oom(void)
+{
+	struct oom_control oc = { .gfp_mask = GFP_KERNEL };
+	bool victim;
+
+	if (mem_cgroup_oom_synchronize(true) || fatal_signal_pending(current))
+		return true;
+	if (!mutex_trylock(&oom_lock))
+		return true;	/* the other OOM selector owns this round */
+	victim = out_of_memory(&oc);
+	mutex_unlock(&oom_lock);
+	return victim;
+}
 static atomic_long_t lkl_kernel_map_shortage;	/* faults resumed for a retry after -EAGAIN (counter) */
 static atomic_long_t lkl_kernel_map_refused;	/* MAP ops the core refused (answered with SIGBUS); a counter for the census/diagnostics */
 #ifdef CONFIG_LKL_SMP
@@ -1580,8 +1593,11 @@ retry:
 
 		mmap_read_unlock(mm);
 		if (fault & VM_FAULT_OOM) {
-			pagefault_out_of_memory();
-			result = LKL_EXT_USER_RESUME;
+			if (lkl_fault_reclaim_or_oom())
+				result = LKL_EXT_USER_RESUME;
+			else
+				result = lkl_kernel_fault_signal(handle, SIGBUS,
+					BUS_ADRERR, address, error_code);
 		} else if (fault & (VM_FAULT_SIGBUS | VM_FAULT_HWPOISON |
 				    VM_FAULT_HWPOISON_LARGE)) {
 #ifdef CONFIG_LKL_EXT_USER_QUARTET
@@ -1684,10 +1700,15 @@ projected:
 			result = LKL_EXT_USER_RESUME;
 			goto out;
 		}
-		/* Native PT capacity is guest-owned pressure. After bounded host naps,
-		 * hand it to Linux's normal OOM selection instead of SIGBUS-looping. */
-		pagefault_out_of_memory();
-		result = LKL_EXT_USER_RESUME;
+		/* The projector has already reclaimed disposable native mappings.
+		 * If the real pool is still short, select a guest OOM victim. */
+		if (lkl_fault_reclaim_or_oom()) {
+			current->thread.map_shortage_retries = 0;
+			result = LKL_EXT_USER_RESUME;
+		} else {
+			result = lkl_kernel_fault_signal(handle, SIGBUS,
+				BUS_ADRERR, address, error_code);
+		}
 		goto out;
 	}
 	if (!error)

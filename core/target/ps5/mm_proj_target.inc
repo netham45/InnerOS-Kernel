@@ -50,50 +50,21 @@ static void granule_remove_all(struct lkl_vmproj *vp);
  */
 #define MM_PROJ_TARGET_HOOKS 1
 #define PTX_MAX 4096u
-/* The user half has 256 512 GiB PML4 slots. Four upper-table charges per
- * slot cap PDP/PD domain-0 demand at 1024 even with sparse native mappings.
- * Dense 2880 MiB donated RAM needs one PDP plus three PD pages per pmap;
- * sparse mappings beyond this aggregate budget stay inside guest OOM.
- * Refund charges when native removal releases those tables. */
-#define PTX_UPPER_QUOTA 1024u
-static lkl_u32 ptx_upper_charged;
-#if defined(LKL_CORE_TEST) && LKL_CORE_TEST
-lkl_u32 lkl_mm_test_upper_charge(lkl_u32 n)
+/* Domain-0 upper tables are guarded against the *actual* Sony pool below.
+ * A fixed aggregate quota cannot represent a workload with many pmaps:
+ * it refused BL4 mappings with almost 2,000 pool pages still free. */
+static void ptx_upper_claim(struct lkl_vmproj *vp, ps5_u32 n)
 {
-    return __atomic_exchange_n(&ptx_upper_charged, n, __ATOMIC_ACQ_REL);
-}
-#endif
-
-
-static int ptx_upper_claim(struct lkl_vmproj *vp, ps5_u32 n)
-{
-    lkl_u32 old = __atomic_load_n(&ptx_upper_charged, __ATOMIC_RELAXED);
-
-    while (n) {
-        if (old > PTX_UPPER_QUOTA || n > PTX_UPPER_QUOTA - old) {
-            ps5_ptpool_upper_refused();
-            return 0;
-        }
-        if (__atomic_compare_exchange_n(&ptx_upper_charged, &old, old + n, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-            vp->upper_charged += n;
-            break;
-        }
-    }
-    return 1;
+    vp->upper_charged += n;
 }
 static void ptx_upper_unclaim(struct lkl_vmproj *vp, ps5_u32 n)
 {
     vp->upper_charged -= n;
-    if (n)
-        __atomic_sub_fetch(&ptx_upper_charged, n, __ATOMIC_RELEASE);
 }
 
 static void ptx_upper_release(struct lkl_vmproj *vp)
 {
-    if (vp->upper_charged) {
-        __atomic_sub_fetch(&ptx_upper_charged, vp->upper_charged, __ATOMIC_RELEASE);
-        vp->upper_charged = 0;
-    }
+    vp->upper_charged = 0;
 }
 static void ptx_upper_reconcile(struct lkl_vmproj *vp, lkl_u64 va, lkl_u64 bytes, ps5_u32 before)
 {
@@ -284,6 +255,110 @@ target_vp_destroying(struct lkl_vmproj *vp)
         (void)lkl_host_wait_ms(&ptx_word, 0, 1);
     }
 }
+/* Native mappings are disposable projections of Linux page tables. Evict
+ * whole 1 GiB windows under genuine PT pressure so Sony can return their
+ * PD pages (and an empty PDP), avoiding the window currently being mapped. */
+static int ptx_reclaim_mm(struct lkl_vmproj *vp, lkl_u64 avoid)
+{
+    lkl_u64 cursor = vp->reclaim_cursor, end, window;
+    unsigned pass;
+
+    for (pass = 0; pass < 2; pass++) {
+        while (cursor < USER_MAX) {
+            lkl_u64 run = ps5_pde_next_run(vp->pmap, cursor, USER_MAX, &end);
+            ps5_u32 before, after, reserve_before;
+
+            if (run == PS5_WINDOW_NONE)
+                break;
+            window = run & ~((1ull << 30) - 1);
+            cursor = window + (1ull << 30);
+            if (window == avoid)
+                continue;
+            before = ps5_pt_upper_present(vp->pmap, window, 1ull << 30);
+            reserve_before = ps5_ptres_free();
+            if (ps5_mm_remove(vp->pmap, window, cursor))
+                continue;
+            after = ps5_pt_upper_present(vp->pmap, window, 1ull << 30);
+            ptx_upper_reconcile(vp, window, 1ull << 30, before);
+            vp->reclaim_cursor = cursor == USER_MAX ? 0 : cursor;
+            if (after < before || ps5_ptres_free() > reserve_before)
+                return 1;
+        }
+        cursor = 0;
+    }
+    return 0;
+}
+
+#ifdef LKL_SMP
+int host_op_mutex_trylock(struct lkl_mutex *m);
+#endif
+static int ptx_reclaim(struct lkl_vmproj *current, lkl_u64 va)
+{
+    if (ptx_reclaim_mm(current, va & ~((1ull << 30) - 1)))
+        return 1;
+#ifdef LKL_SMP
+    unsigned i, n;
+
+    ptx_lock();
+    n = ptx_n;
+    ptx_unlock();
+    for (i = 0; i < n; i++) {
+        struct lkl_vmproj *other;
+        int reclaimed = 0;
+
+        ptx_lock();
+        if (i >= ptx_n || !(other = ptx_tab[i].vp) || other == current ||
+            !other->upper_charged) {
+            ptx_unlock();
+            continue;
+        }
+        ptx_tab[i].busy++;
+        ptx_unlock();
+        if (host_op_mutex_trylock(other->lock)) {
+            if (other->state == ST_ATTACHED && other->pmap)
+                reclaimed = ptx_reclaim_mm(other, USER_MAX);
+            OPS->mutex_unlock(other->lock);
+        }
+        ptx_lock();
+        ptx_tab[i].busy--;
+        ptx_unlock();
+        if (reclaimed)
+            return 1;
+    }
+#endif
+    return 0;
+}
+
+static int ptx_reserve_claim(struct lkl_vmproj *vp, ps5_u32 pt, lkl_u64 va)
+{
+    if (!pt)
+        return 1;
+#ifdef LKL_SMP
+    if (ps5_ptres_claim(pt))
+        return 1;
+    return ptx_reclaim(vp, va) && ps5_ptres_claim(pt);
+#else
+    if (ps5_ptres_room(pt))
+        return 1;
+    return ptx_reclaim(vp, va) && ps5_ptres_room(pt);
+#endif
+}
+
+static int ptx_pool_claim(struct lkl_vmproj *vp, ps5_u32 upper, lkl_u64 va)
+{
+#ifdef LKL_SMP
+    if (!ps5_ptpool_claim(upper))
+        return 0;
+    if (upper && ptx_reclaim(vp, va))
+        return ps5_ptpool_claim(upper);
+#else
+    if (!ps5_ptpool_allow(upper))
+        return 0;
+    if (upper && ptx_reclaim(vp, va))
+        return ps5_ptpool_allow(upper);
+#endif
+    return 12;
+}
 
 /* Point every registered pmap back at Sony's pool and remove all their native entries (their reserve pages return to the record).  The caller has stopped the guest.  Returns the number of pmaps visited. */
 int lkl_mm_ptres_quiesce(void);
@@ -443,15 +518,8 @@ leaf_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
         shortage_note();
         return -E_AGAIN;
     }
-    if (!ptx_upper_claim(vp, upper)) {
-        shortage_note();
-        return -E_AGAIN;
-    }
-#ifdef LKL_SMP
-    if (ps5_ptpool_claim(upper) != 0) {
-#else
-    if (ps5_ptpool_allow(upper) != 0) {
-#endif
+    ptx_upper_claim(vp, upper);
+    if (ptx_pool_claim(vp, upper, va)) {
         ptx_upper_unclaim(vp, upper);
         if (upper)
             ps5_ptpool_upper_refused();
@@ -603,17 +671,13 @@ granule_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
          * domain 0; neither shortage permits changing a guest pmap to domain 0. */
         ps5_u32 upper, pt = ps5_pt_need_split(vp->pmap, o->address, G_BYTES, 0, &upper);
 #ifdef LKL_SMP
-        if (!vp->ptx_registered || !ps5_ptres_active() || (pt && !ps5_ptres_claim(pt))) {
+        if (!vp->ptx_registered || !ps5_ptres_active() || !ptx_reserve_claim(vp, pt, o->address)) {
             ps5_ptres_exhausted();
             shortage_note();
             return -E_AGAIN;
         }
-        if (!ptx_upper_claim(vp, upper)) {
-            ps5_ptres_drop(pt);
-            shortage_note();
-            return -E_AGAIN;
-        }
-        if (ps5_ptpool_claim(upper)) {
+        ptx_upper_claim(vp, upper);
+        if (ptx_pool_claim(vp, upper, o->address)) {
             ps5_ptres_drop(pt);
             ptx_upper_unclaim(vp, upper);
             if (upper)
@@ -631,17 +695,14 @@ granule_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
             return -E_NOMEM;
         }
 #else
-        if (!ps5_ptres_active() || (pt && !ps5_ptres_room(pt))) {
+        if (!ps5_ptres_active() || !ptx_reserve_claim(vp, pt, o->address)) {
             ps5_ptres_exhausted();
             shortage_note();
             return -E_AGAIN;
         }
-        if (!ptx_upper_claim(vp, upper)) {
-            shortage_note();
-            return -E_AGAIN;
-        }
+        ptx_upper_claim(vp, upper);
         ptx_set_domain(vp->pmap, PS5_PT_EXT_DOMAIN);
-        if (ps5_ptpool_allow(upper) != 0) {
+        if (ptx_pool_claim(vp, upper, o->address)) {
             ptx_upper_unclaim(vp, upper);
             if (upper)
                 ps5_ptpool_upper_refused();
@@ -803,17 +864,13 @@ granule_map_slots(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
         pt = ps5_pt_need_split(vp->pmap, va, G_BYTES, 0, &upper);
         /* Only upper-level pages come from domain 0. */
 #ifdef LKL_SMP
-        if (!vp->ptx_registered || !ps5_ptres_active() || (pt && !ps5_ptres_claim(pt))) {
+        if (!vp->ptx_registered || !ps5_ptres_active() || !ptx_reserve_claim(vp, pt, va)) {
             ps5_ptres_exhausted();
             shortage_note();
             return slots_refused(SLOTS_PTPOOL, -E_AGAIN, slots, 4, -1);
         }
-        if (!ptx_upper_claim(vp, upper)) {
-            ps5_ptres_drop(pt);
-            shortage_note();
-            return slots_refused(SLOTS_PTPOOL, -E_AGAIN, slots, 4, -1);
-        }
-        if (ps5_ptpool_claim(upper)) {
+        ptx_upper_claim(vp, upper);
+        if (ptx_pool_claim(vp, upper, va)) {
             ps5_ptres_drop(pt);
             ptx_upper_unclaim(vp, upper);
             if (upper)
@@ -826,17 +883,14 @@ granule_map_slots(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
         ps5_ptpool_drop(upper);
         ps5_ptres_drop(pt);
 #else
-        if (!ps5_ptres_active() || (pt && !ps5_ptres_room(pt))) {
+        if (!ps5_ptres_active() || !ptx_reserve_claim(vp, pt, va)) {
             ps5_ptres_exhausted();
             shortage_note();
             return slots_refused(SLOTS_PTPOOL, -E_AGAIN, slots, 4, -1);
         }
-        if (!ptx_upper_claim(vp, upper)) {
-            shortage_note();
-            return slots_refused(SLOTS_PTPOOL, -E_AGAIN, slots, 4, -1);
-        }
+        ptx_upper_claim(vp, upper);
         ptx_set_domain(vp->pmap, PS5_PT_EXT_DOMAIN);
-        if (ps5_ptpool_allow(upper)) {
+        if (ptx_pool_claim(vp, upper, va)) {
             ptx_upper_unclaim(vp, upper);
             if (upper)
                 ps5_ptpool_upper_refused();

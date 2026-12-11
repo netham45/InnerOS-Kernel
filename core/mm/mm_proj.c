@@ -122,6 +122,7 @@ struct lkl_vmproj {
 #endif
 #if LKL_TARGET_RAM_DONATION
     lkl_u32 upper_charged;            /* conservative upper-table charge until this pmap is destroyed */
+    lkl_u64 reclaim_cursor;          /* next projection window to consider under PT pressure */
 #endif
 };
 

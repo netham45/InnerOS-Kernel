@@ -27,6 +27,7 @@
 #include <linux/errno.h>
 #include <linux/fs.h>
 #include <linux/list.h>
+#include <linux/memcontrol.h>
 #include <linux/mm.h>
 #ifdef CONFIG_LKL_EXT_USER_THP
 #include <linux/huge_mm.h>
