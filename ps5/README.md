@@ -34,6 +34,27 @@ lines identify the store, key, compressed bytes and timing.
 
 `ps5/env/run make -C ps5/probes host-bfs-probe` builds an opt-in native `pwritev` diagnostic for the storage audit. The coordinator must use the approved, idle-console payload route; no core or guest image is needed. Attach the `ps5log` collector to TCP **9642** before the probe begins: it seeds two anonymous-by-unlink 32 MiB scratch files under `/data/inneros`, times equal-duration 4/64 KiB random positioned writes on one vs two vnodes with buffered vs explicitly requested direct fds, and checks post-`fsync` readback. The 52-second watchdog bounds the file workload. Unsupported direct calls are printed as such, not retried via the buffered path. Successful `O_DIRECT` flags and writes do not alone prove that BFS bypassed every cache. This observes userspace PS5 VFS service, not raw NVMe speed or the exact in-core `UIO_SYSSPACE` path.
 
+## Persistent PF session capture
+
+`ps5/pf/sottr-bench-run.sh` starts `collect-session.py` before launching the
+manager, and stops it during run cleanup. To collect an independently initiated
+session, start `python3 ps5/pf/collect-session.py PS5_IP RUN_DIR COOKIE_FILE LOGIN_JSON`
+on kvmhost **before** boot; use a new directory and keep this process running.
+Stop any other TCP 9634 collector first: that port accepts only one PC. Inspect
+`python3 ps5/pf/collect-session.py --status RUN_DIR` for each port's connection/
+retry state, last status age and durable byte count. Status JSONL files are
+separate from the payload logs; a recent `never-connected` entry does not erase
+earlier captured loader records.
+
+TCP 9645 starts with the manager's early `ps5log`; 9640 and authenticated
+`/ws/logs?from=0` become available after manager HTTP startup; 9634 is owned
+by the manager only when its PC-collector option is enabled outside loader
+steps, or by the loader during a step; 9530 opens with the compositor and
+allows an additional PC alongside the manager. Outputs are `logs-9645.log`,
+`manager-ws.log` (and filtered `pf.log`), `loader-ack-9634.log`, and
+`logs-9530.log`, respectively. All reconnect; the WebSocket replays from
+sequence zero and deduplicates old records on reconnect.
+
 ## Native interface-test module (10.60)
 
 `tools/lkl-ifacetest/ps5_catalog.py` joins the source-derived 697 runnable native per-interface IDs at this checkpoint (the sealed v16.2 inventory had 675) to the authoritative survey and `ps5/iface/ps5_bindings.json`. All 22 newly runnable IDs lack a matching older survey entry and remain unproven/NOT_IMPLEMENTED pending actual proof; none inherits native execution from v16.2. A proven raw address, offset, constant or prototype is **not** an executable result. Only the original explicit bindings and the reviewed families admitted by `ps5/iface/approved_families.json` execute; a compiled-only assertion is reported `STATIC_ONLY`, and a dangerous call is recorded `FORBIDDEN` without executing it. Other IDs return `NOT_IMPLEMENTED`, count as failures, and are never skips or passes. The typed table retains separate provenance, proof status and per-target operands for every retained native ID; four source-proved name collisions have no runnable case. `ps5/build_iface_module.py` generates the offsets used by the direct cases and
