@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 #include "lkl_keep.h"
 #include "lkl_ctl_test.h"
@@ -175,6 +176,21 @@ static int fake_copyout(const void *k, void *u, unsigned long n)
     return 0;
 }
 static void fake_fn(void) {}
+/* HALT deadlines are measured against a sleeping pause_sbt, not a no-op
+ * import: spinning through all mocked net-fini failures races the clock. */
+static int fake_pause_sbt(const char *wmesg, lki_sbt sbt, lki_sbt pr, int flags)
+{
+    struct timespec ts;
+
+    (void)wmesg; (void)pr; (void)flags;
+    if (sbt <= 0)
+        return 0;
+    ts.tv_sec = sbt >> 32;
+    ts.tv_nsec = ((lkl_u64)(sbt & 0xffffffffull) * 1000000000ull) >> 32;
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR)
+        ;
+    return 0;
+}
 static void *fake_malloc(unsigned long n, void *t, int f) { (void)t; (void)f; return calloc(1, n); }
 static void fake_free(void *p, void *t) { (void)t; free(p); }
 static int n_lock, n_unlock;
@@ -224,6 +240,7 @@ static void fill_tables(void)
     m->copyin = fake_copyin; m->copyout = fake_copyout;
     m->malloc = fake_malloc; m->free = fake_free;
     m->mtx_lock_flags_ = fake_lock; m->mtx_unlock_flags_ = fake_unlock;
+    m->pause_sbt = fake_pause_sbt;
     n_lock = n_unlock = 0;
     m->m_lkl = (void *)fake_fn;
 
