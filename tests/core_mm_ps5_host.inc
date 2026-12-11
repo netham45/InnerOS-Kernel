@@ -5218,9 +5218,9 @@ int main(int argc, char **argv)
     test_dmap_12g();
     test_boot_failure_cleanup_11g();
     test_leaf_projection();
+    baseline_reserve_install();
     test_trace_replay();
     test_release_race();
-    baseline_reserve_install();
     for (i = 0; i < 40; i++)
         model_test(0x5eed0000ull + i * 7919, 400);
     CHECK(ps5_ram_ptres_release() == 0);
