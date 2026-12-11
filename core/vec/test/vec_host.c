@@ -256,11 +256,11 @@ static void t_umip(void)
     reset_world(); setup_frame(); umem_clear(); umem_insn(0, 0x401000, sldt_ax, sizeof(sldt_ax));
     g_ldt_present = 1; g_tf.tf_err = 0; g_tf.tf_rax = (uint64_t)-1;
     mk_ksi(&k, 11, 1, 9, 0); lkl_sv_sendsig(NULL, &k, NULL);
-    CHECK_EQ(g_tf.tf_rax, 0xffffffffffffff50ull); CHECK_EQ(g_ext[E_FAULT].calls, 0);
+    CHECK_EQ(g_tf.tf_rax, 0xffffffffffff0050ull); CHECK_EQ(g_ext[E_FAULT].calls, 0);
     reset_world(); setup_frame(); umem_clear(); umem_insn(0, 0x401000, str_ax, sizeof(str_ax));
     g_tf.tf_err = 0; g_tf.tf_rax = (uint64_t)-1;
     mk_ksi(&k, 11, 1, 9, 0); lkl_sv_sendsig(NULL, &k, NULL);
-    CHECK_EQ(g_tf.tf_rax, 0xffffffffffffff40ull);
+    CHECK_EQ(g_tf.tf_rax, 0xffffffffffff0040ull);
 
     /* Compat-mode SGDT writes six bytes; address-size override uses 16-bit BX+SI. */
     reset_world(); setup_frame(); umem_clear(); umem_insn(0, 0x401000, sgdt_16addr, sizeof(sgdt_16addr));

@@ -424,6 +424,7 @@ unsigned long lkl_ext_user_vdso32_entry(void *t, unsigned int *cs32) { (void)t; 
 long lkl_ext_user_fault(void *t, int a, int b, unsigned long long c, unsigned d, void *e) { (void)t; (void)a; (void)b; (void)c; (void)d; (void)e; return 0; }
 long lkl_ext_user_page_fault(void *t, unsigned long long a, unsigned b, void *r) { (void)t; (void)a; (void)b; (void)r; return 0; }
 long lkl_ext_user_segemu(void *t, const void *q, void *r) { (void)t; (void)q; (void)r; return 100; }   /* LKL_EXT_USER_SEGEMU_DECLINED */
+int lkl_ext_user_umip_ldt(void *t) { (void)t; return 0; }
 int lkl_ext_user_vfork_wait(void *t) { (void)t; return 0; }
 int lkl_mm_selftest(void *td, void *a) { (void)td; (void)a; return LKL_ENOSYS; }      /* core/mm test op (HostOps): not exercised here */
 int lkl_external_task_sclat_get(void *t, unsigned long long *o) { (void)t; (void)o; return 0; }
