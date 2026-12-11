@@ -7,6 +7,9 @@
 #include "../vec/vec_fast.h"
 
 struct proc_global proc_g;
+/* HALT/DEAD callers may overlap. Only one may join workers and destroy
+ * proc_g's mutexes, semaphores and callout at a time. */
+static u32 proc_fini_active;
 #ifdef LKL_SMP
 /* Priority IRQ work can outlive a native endpoint. Close admission and
  * drain in-flight lookups before proc_fini frees the endpoint table lock. */
@@ -1918,8 +1921,8 @@ join_one(lkl_thread_t *tid)
     return 0;
 }
 
-int
-lkl_proc_fini(void)
+static int
+proc_fini_once(void)
 {
     struct handle_rec *r;
 
@@ -1998,6 +2001,20 @@ lkl_proc_fini(void)
     proc_g.init_handle = NULL;
     proc_g.ready = 0;
     return 0;
+
+}
+int
+lkl_proc_fini(void)
+{
+    u32 expected = 0;
+    int e;
+
+    if (!__atomic_compare_exchange_n(&proc_fini_active, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return LKL_EBUSY;
+    e = proc_fini_once();
+    __atomic_store_n(&proc_fini_active, 0, __ATOMIC_RELEASE);
+    return e;
 }
 
 void

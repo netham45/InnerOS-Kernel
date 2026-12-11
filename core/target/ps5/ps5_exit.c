@@ -226,6 +226,13 @@ int ps5_exit_bound(void)
 {
     return ex.bound;
 }
+/* A registered exit handler is not proof that its controller is gone. FINI
+ * must not stop a session until the handler has finished its own teardown. */
+int ps5_exit_controller_active(void)
+{
+    return __atomic_load_n(&ex.controller, __ATOMIC_ACQUIRE) != NULL ||
+           __atomic_load_n(&ex.inside, __ATOMIC_ACQUIRE) != 0;
+}
 
 unsigned ps5_exit_ran(void)
 {

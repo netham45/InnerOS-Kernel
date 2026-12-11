@@ -549,11 +549,28 @@ void lkl_net_stats(struct lkl_net_stats *o) { *o = m_net_stats; o->sockets_live 
 static int m_net_dumps;
 void lkl_net_dump(void) { m_net_dumps++; }                           /* core/net: stall counters into the ring (SNAPF_THREADS) */
 static int m_pinit_err, m_pfini_busy, m_pstart_err, m_pstart_dead;
+static pthread_mutex_t fini_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t fini_changed = PTHREAD_COND_INITIALIZER;
+static int fini_hold, fini_entered, fini_release, fini_calls;
 static struct lkl_proc_cfg m_pcfg;
 static char m_pstart_path[300], m_pstart_args[200];
 static unsigned m_task_total = 3;
 int lkl_proc_init(const struct lkl_proc_cfg *c) { T("pinit"); m_pcfg = *c; return m_pinit_err; }
-int lkl_proc_fini(void) { if (m_pfini_busy > 0) { m_pfini_busy--; return LKL_EBUSY; } T("pfini"); return 0; }
+int lkl_proc_fini(void)
+{
+    pthread_mutex_lock(&fini_lock);
+    fini_calls++;
+    if (fini_hold) {
+        fini_entered = 1;
+        pthread_cond_broadcast(&fini_changed);
+        while (!fini_release)
+            pthread_cond_wait(&fini_changed, &fini_lock);
+    }
+    pthread_mutex_unlock(&fini_lock);
+    if (m_pfini_busy > 0) { m_pfini_busy--; return LKL_EBUSY; }
+    T("pfini");
+    return 0;
+}
 void lkl_proc_wake_waiters(void) { T("pwake"); }
 int lkl_proc_start_init(const char *path, const char *const argv[], const char *const envp[], int *le)
 {
@@ -1989,6 +2006,46 @@ static void test_k1_net_halt_busy_bound(void)
     CHECK_EQ(m_ram_wired, 0);
 }
 
+static void *concurrent_dead_halt(void *arg)
+{
+    struct lkl_ctl_halt_args h = { sizeof(h), 0, 1000, 0 };
+    int *result = arg;
+
+    *result = ctlk(LKL_CTL_HALT, &h);
+    return NULL;
+}
+
+static void test_concurrent_dead_halt(void)
+{
+    struct lkl_ctl_boot_args b;
+    struct lkl_ctl_halt_args h = { sizeof(h), 0, 1000, 0 };
+    pthread_t first;
+    int result = -1;
+
+    k1_fresh(); mocks_reset(); b = good_boot(); b.init_path = "/sbin/init";
+    CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
+    lkl_core_set_dead(LKL_HOST_DEAD_CONTROLLER);
+    m_nkthread = 1;
+    pthread_mutex_lock(&fini_lock);
+    fini_hold = 1; fini_entered = fini_release = fini_calls = 0;
+    pthread_mutex_unlock(&fini_lock);
+    CHECK_EQ(pthread_create(&first, NULL, concurrent_dead_halt, &result), 0);
+    pthread_mutex_lock(&fini_lock);
+    while (!fini_entered)
+        pthread_cond_wait(&fini_changed, &fini_lock);
+    pthread_mutex_unlock(&fini_lock);
+    CHECK_EQ(ctlk(LKL_CTL_HALT, &h), LKL_EBUSY);
+    CHECK_EQ(fini_calls, 1);                       /* second DEAD HALT never entered a finalizer */
+    pthread_mutex_lock(&fini_lock);
+    fini_release = 1;
+    pthread_cond_broadcast(&fini_changed);
+    pthread_mutex_unlock(&fini_lock);
+    CHECK_EQ(pthread_join(first, NULL), 0);
+    CHECK_EQ(result, 0);
+    CHECK_EQ(fini_calls, 1);
+    fini_hold = 0;
+}
+
 /*
  * State x op matrix.  Every ctl op in every reachable state must return a plain errno (or 0) and touch nothing that only a successful BOOT creates:
  * the slot4 FreeBSD panic was `console read-out` / `snapshot` / `wait` in a loop after INIT and a BOOT that never started (cold core), which
@@ -3315,6 +3372,7 @@ void k1_run(void)
     test_boot_net();
     test_k1_net_halt_drain();
     test_k1_net_halt_busy_bound();
+    test_concurrent_dead_halt();
     test_ctl_state_op_matrix();
     test_ctl_state_op_matrix();
     test_bridge_input_op();

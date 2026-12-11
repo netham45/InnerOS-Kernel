@@ -2013,8 +2013,12 @@ int ps5_ram_ptres_release(void)
 #ifdef LKL_SMP
     ps5_ptres_close();                    /* no new private allocations before scanning registered pmaps */
 #endif
-    if (lkl_mm_ptres_quiesce != 0)
-        (void)lkl_mm_ptres_quiesce();
+    /* Without the projector's successful pmap walk, even an apparently full
+     * free list cannot prove no live pmap still references these pages. */
+    if (lkl_mm_ptres_quiesce == 0 || lkl_mm_ptres_quiesce() < 0) {
+        lkl_printf("ps5: ptres: pmap quiescence unproven; reserve remains registered\n");
+        return 16;
+    }
     e = ps5_ptres_remove();
     if (e != 0)
         lkl_printf("ps5: ptres: %u pages are still in use after the guest's pmaps were emptied: the reserve stays registered\n", ps5_ptres_free() == 0xffffffffu ? 0u : ps5_ptres_free());

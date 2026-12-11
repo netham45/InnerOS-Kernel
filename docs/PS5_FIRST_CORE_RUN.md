@@ -36,6 +36,13 @@ All runs: one boot each (one init per boot), then the user's hypervisor-defeat p
 `-DPHASE3_REINIT`) a milestone may be re-run in the same boot **after a successful FINI** (errno 0, `td_retval[0] == 0x0301060a1f`); a failed or ambiguous FINI means a
 reboot. Blob: `build/ps5core-*/lkl-core-ps5.blob` (64 MiB, `/data/module-loader/phase3_hello.blob` via `console.py loader-upload`).
 
+FINI refuses while a foreground controller or guest endpoint remains bound; the launcher
+must not initiate a loader re-arm until the compositor exits and its exit-handler HALT
+finishes. Concurrent HALT and DEAD drains admit only one teardown at a time (the other
+returns EBUSY and retries). The donated page-table reserve remains registered if pmap
+quiescence cannot be proven or any reserve page remains in use; memory is retained
+rather than freed under a possible live reference.
+
 ### M1 - hello (`PS5_CORE_STAGES=0`)
 
 Question: does the real core image (24 MB: Linux kernel, host layer, tables) load through the loader's validator, install into 64 MiB of kernel memory, publish, and

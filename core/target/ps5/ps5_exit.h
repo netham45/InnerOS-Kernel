@@ -42,6 +42,8 @@ int ps5_exit_bind(const struct ps5_bases *b, void *td);
 /* Unbind (FINI): 0 when no thread can be in or enter the handler any more (nothing bound counts); EBUSY (16) when it did not drain within `timeout_ms`, the entry is then dead and FINI may retry. */
 int ps5_exit_unbind(const struct ps5_bases *b, unsigned timeout_ms);
 int ps5_exit_bound(void);
+/* Nonzero while a controller is bound or its exit handler is still inside teardown. */
+int ps5_exit_controller_active(void);
 
 /* The teardown the handler runs (exposed for the host test): DEAD + bounded HALT with td.  Returns the HALT errno. */
 int ps5_exit_teardown(void *td);

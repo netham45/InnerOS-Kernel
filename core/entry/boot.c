@@ -510,7 +510,11 @@ static lkl_u32 teardown_left(lkl_u64 start_ns, lkl_u32 timeout_ms)
     return elapsed >= timeout_ms ? 0 : timeout_ms - (lkl_u32)elapsed;
 }
 
-int lkl_core_teardown(lkl_u32 timeout_ms)
+/* A stage HALT, controller process_exit DEAD drain, and RESET can all reach
+ * teardown. Its finalizers are retryable, not concurrently reentrant. */
+static volatile lkl_u32 teardown_active;
+
+static int teardown_once(lkl_u32 timeout_ms)
 {
     lkl_u64 start_ns = lkl_ld32(&lkl_keep.host_up) ?
         lkl_core_host_ops.time() : 0;
@@ -713,6 +717,17 @@ int lkl_core_teardown(lkl_u32 timeout_ms)
     }
     td_last_what = (const char *)0;     /* the next session's first refusal is a change again */
     return 0;
+}
+
+int lkl_core_teardown(lkl_u32 timeout_ms)
+{
+    int e;
+
+    if (!lkl_cas32(&teardown_active, 0, 1))
+        return LKL_EBUSY;
+    e = teardown_once(timeout_ms);
+    lkl_st32(&teardown_active, 0);
+    return e;
 }
 
 /* ------------------------------------------------------------------ *

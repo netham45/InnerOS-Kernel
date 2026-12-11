@@ -1369,6 +1369,14 @@ static void test_exit_bind(void)
     CHECK_EQ(feh.arg != NULL, 1);
     CHECK_EQ(ps5_exit_bound(), 1);
     CHECK_EQ(lkl_keep.state, LKL_STATE_RUNNING);                      /* KEEP: the guest runs on */
+    /* A loader re-init must not HALT a still-bound controller or its guest. */
+    uap[PS5_UAP_OP] = PS5_OP_FINI;
+    uap[PS5_UAP_MAGIC] = 0;
+    CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_FINI, td, uap), LKL_EBUSY);
+    CHECK_EQ(fake_halt_calls + fake_teardown_calls, 0);
+    CHECK_EQ(ps5_sealed, 0);
+    CHECK_EQ(ps5_exit_bound(), 1);
+    CHECK_EQ(lkl_keep.state, LKL_STATE_RUNNING);
     read_ring();
     CHECK(strstr(ring, "process_exit handler bound"));
     /* every process exit calls the handler: another process changes nothing */
@@ -1440,21 +1448,24 @@ static void test_exit_bind(void)
     CHECK_EQ(ps5_exit_bound(), 0);
     CHECK_EQ(ps5_sealed, 1);
 
-    /* bound but the controller never exited (detached app, or a loader that re-inits itself): FINI deregisters and waits for the list's runcount to drain */
+    /* A still-bound controller refuses FINI even if unrelated exits drain. */
     memset(&feh, 0, sizeof(feh));
     core_reset();
     kernel_reset();
     CHECK_EQ(run_stage(3 | bind | ((unsigned long long)PS5_STAGE_F_KEEP << PS5_STAGE_FLAG_SHIFT)), ST(3, 3, PS5_E_OK));
     uap[PS5_UAP_OP] = PS5_OP_FINI;
     uap[PS5_UAP_MAGIC] = 0;
-    feh.runcount = 2;                                                 /* two other process exits are mid-walk of the list: FINI waits until they leave */
+    feh.runcount = 2;
     feh.runcount_drop_after = 3;
+    CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_FINI, td, uap), LKL_EBUSY);
+    CHECK_EQ(feh.deregs, 0);
+    CHECK_EQ(feh.pauses, 0);
+    CHECK_EQ(ps5_exit_bound(), 1);
+    CHECK_EQ(ps5_sealed, 0);
+    feh.runcount = 0;
+    feh.fn(feh.arg, proc);
     CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_FINI, td, uap), 0);
     CHECK_EQ(feh.deregs, 1);
-    CHECK_EQ(feh.dead, 1);
-    CHECK(feh.pauses >= 3);
-    CHECK_EQ(feh.locked, 0);
-    CHECK_EQ(ps5_exit_bound(), 0);
     CHECK_EQ(ps5_sealed, 1);
 
     /* a handler that is still running (runcount never drops): FINI refuses with PS5_E_FINI_EXIT, seals nothing, and a retry after it drained succeeds */
@@ -1462,6 +1473,7 @@ static void test_exit_bind(void)
     core_reset();
     kernel_reset();
     CHECK_EQ(run_stage(3 | bind | ((unsigned long long)PS5_STAGE_F_KEEP << PS5_STAGE_FLAG_SHIFT)), ST(3, 3, PS5_E_OK));
+    feh.fn(feh.arg, proc);
     feh.runcount = 1;
     feh.runcount_drop_after = 0xffff;
     uap[PS5_UAP_OP] = PS5_OP_FINI;
@@ -1500,6 +1512,9 @@ static void test_exit_bind(void)
     CHECK_EQ(*(unsigned long long *)(proc + PS5_PROC_SYSENT), lkl_keep.ctl_vec);   /* the calling process carries the ctl vector */
     CHECK_EQ(lkl_keep.state, LKL_STATE_BOOTING);
     uap[PS5_UAP_OP] = PS5_OP_FINI;
+    CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_FINI, td, uap), LKL_EBUSY);
+    CHECK_EQ(ps5_exit_bound(), 1);
+    feh.fn(feh.arg, proc);
     uap[PS5_UAP_MAGIC] = 0;
     CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_FINI, td, uap), 0);
     CHECK_EQ(ps5_exit_bound(), 0);
@@ -1552,6 +1567,10 @@ static void test_exit_bind(void)
     fake_teardown_calls = 0;
     uap[PS5_UAP_OP] = PS5_OP_FINI;
     uap[PS5_UAP_MAGIC] = 0;
+    CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_FINI, td, uap), LKL_EBUSY);
+    CHECK_EQ(fake_teardown_calls, 0);
+    feh.fn(feh.arg, proc);
+    CHECK_EQ(fake_teardown_calls, 0);            /* unbooted exit leaves PREPARE for FINI */
     CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_FINI, td, uap), 0);           /* HALT of a prepared, unbooted core: the host layer is finalised */
     CHECK_EQ(fake_teardown_calls, 1);
     CHECK_EQ(ps5_sealed, 1);

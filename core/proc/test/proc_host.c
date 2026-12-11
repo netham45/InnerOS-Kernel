@@ -783,7 +783,22 @@ static lkl_thread_t op_thread_create(void (*f)(void *), void *a)
   if (pthread_create(&th, NULL, tramp_main, t)) { atomic_fetch_sub(&g_kthreads_live, 1); free(t); return 0; }
   if (lag) { while (!atomic_load(&started)) usleep(100); pthread_detach(th); }
   return (lkl_thread_t)th; }
-static int op_thread_join(lkl_thread_t t) { atomic_fetch_add(&g_kthreads_joined, 1); return pthread_join((pthread_t)t, NULL); }
+static pthread_mutex_t fini_join_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t fini_join_changed = PTHREAD_COND_INITIALIZER;
+static int fini_join_hold, fini_join_entered, fini_join_release;
+static int op_thread_join(lkl_thread_t t)
+{
+    pthread_mutex_lock(&fini_join_lock);
+    if (fini_join_hold) {
+        fini_join_entered = 1;
+        pthread_cond_broadcast(&fini_join_changed);
+        while (!fini_join_release)
+            pthread_cond_wait(&fini_join_changed, &fini_join_lock);
+    }
+    pthread_mutex_unlock(&fini_join_lock);
+    atomic_fetch_add(&g_kthreads_joined, 1);
+    return pthread_join((pthread_t)t, NULL);
+}
 static void op_panic(void) { abort(); }
 static struct lkl_host_operations g_hops;
 struct lkl_host_operations lkl_core_host_ops;
@@ -1593,6 +1608,40 @@ static void t_spawn_failures(void)
     CHECK_EQ(lkl_proc_fini(), 0);
     CHECK_EQ(g_mem_out, 0); CHECK_EQ(g_kthreads_live, 0);
     CHECK_EQ(c_stack_alloc, c_stack_free);
+}
+
+static void *fini_call(void *arg)
+{
+    int *result = arg;
+    *result = lkl_proc_fini();
+    return NULL;
+}
+
+static void t_concurrent_fini(void)
+{
+    pthread_t first;
+    int result = -1;
+
+    world_reset();
+    CHECK_EQ(lkl_proc_init(&g_cfg), 0);
+    pthread_mutex_lock(&fini_join_lock);
+    fini_join_hold = 1; fini_join_entered = fini_join_release = 0;
+    pthread_mutex_unlock(&fini_join_lock);
+    CHECK_EQ(pthread_create(&first, NULL, fini_call, &result), 0);
+    pthread_mutex_lock(&fini_join_lock);
+    while (!fini_join_entered)
+        pthread_cond_wait(&fini_join_changed, &fini_join_lock);
+    pthread_mutex_unlock(&fini_join_lock);
+    CHECK_EQ(lkl_proc_fini(), LKL_EBUSY);
+    pthread_mutex_lock(&fini_join_lock);
+    fini_join_release = 1;
+    pthread_cond_broadcast(&fini_join_changed);
+    pthread_mutex_unlock(&fini_join_lock);
+    CHECK_EQ(pthread_join(first, NULL), 0);
+    CHECK_EQ(result, 0);
+    CHECK_EQ(g_mem_out, 0);
+    CHECK_EQ(g_kthreads_live, 0);
+    fini_join_hold = 0;
 }
 
 static void t_guard_and_unsupported(void)
@@ -3903,6 +3952,7 @@ int main(void)
     t_trace_proc();
     t_spawn_failures();
     t_guard_and_unsupported();
+    t_concurrent_fini();
     t_threads();
     t_recycled_newborn();
     t_start_frames_end_lend();

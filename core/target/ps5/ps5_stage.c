@@ -1118,6 +1118,13 @@ static int fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, co
     wire_size = ps5_fw_le32(wire + 12);
     if (ps5_fw_validate(wire, wire_size))
         return PS5_E_FWTABLE;
+    /* Refuse before census/HALT: the loader may re-arm from a different
+     * process while the foreground app still owns this core. */
+    if (ps5_exit_controller_active() || lkl_ld32(&lkl_keep.life[LKL_LIFE_PROC_VEC]) != 0) {
+        lkl_printf("ps5: FINI refused: controller or guest is still bound; no HALT attempted\n");
+        set_result(td, 0, PS5_STATUS(PS5_CORE_STAGE_MAX, 0, 0, PS5_E_FINI_BUSY));
+        return LKL_EBUSY;
+    }
     FINI_STEP(1);
     if (lkl_ld32(&lkl_keep.reloc_state) == 0 || !ps5_saved_bases.text) {
         /* The core never ran (ARGS-only run, or a run that stopped before BIND): there is nothing to quiesce. */

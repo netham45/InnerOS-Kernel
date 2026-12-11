@@ -4188,6 +4188,8 @@ static void test_dmap_wb(void)
         *(unsigned long long *)(rec9 + 0x20) = *(unsigned long long *)node;
         lkl_target_ram_revoke();                                                                               /* the guest's release: the record cannot be emptied */
         CHECK(ps5_ptres_active() == 1 && ps5_ram_return() != 0 && ps5_ram_ptres_release() == 16);
+        CHECK(*(unsigned long long *)(rec9 + 0x40) == pa1);                                 /* fail closed: backing pages remain donated, not freed or reused */
+        CHECK(*(unsigned long long *)(rec9 + 0x20) != node);                                /* the referenced page stays off the free list */
         *(unsigned long long *)node = *(unsigned long long *)(rec9 + 0x20);                                    /* it comes back */
         *(unsigned long long *)(rec9 + 0x20) = node;
         CHECK(ps5_ram_ptres_release() == 0 && ps5_ptres_active() == 0);
