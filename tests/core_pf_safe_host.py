@@ -239,6 +239,7 @@ sem_fixture = r'''
 #include <assert.h>
 #include <stdint.h>
 typedef uint32_t u32;
+#include <stddef.h>
 typedef uint64_t u64;
 typedef uint64_t lkl_u64;
 #define LKL_PF 1
