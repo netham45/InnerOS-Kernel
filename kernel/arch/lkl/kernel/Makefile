@@ -9,5 +9,6 @@ obj-y = setup.o threads.o irq.o time.o syscalls.o external_tasks.o misc.o \
 obj-$(CONFIG_LKL_SMP) += smp.o
 obj-$(CONFIG_FUTEX) += futex_fast.o
 obj-y += wq_acct.o
+obj-y += wait_track.o
 obj-$(CONFIG_LKL_OBSERVABILITY) += observability.o observability_syscalls.o
 obj-y += ext_user/

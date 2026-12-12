@@ -231,6 +231,7 @@ void lkl_pf_wait_finish(struct task_struct *p)
 #ifdef CONFIG_LKL_HOST_FREEBSD_KERNEL
 #include <asm/cpu.h>
 #endif
+#include <asm/wait_track.h>	/* lkl_wait_track_add/del: the runnable-wait table read by the core's wake watchdog */
 
 #ifdef CONFIG_LKL_SMP
 #define WF_LKL_HOST_BIND	0x100	/* wake only on the caller's token */
@@ -2173,6 +2174,7 @@ void enqueue_task(struct rq *rq, struct task_struct *p, int flags)
 
 	if (!(flags & ENQUEUE_RESTORE)) {
 		sched_info_enqueue(rq, p);
+		lkl_wait_track_add(p);
 		psi_enqueue(p, flags & ENQUEUE_MIGRATED);
 	}
 
@@ -2200,6 +2202,7 @@ inline bool dequeue_task(struct rq *rq, struct task_struct *p, int flags)
 
 	if (!(flags & DEQUEUE_SAVE)) {
 		sched_info_dequeue(rq, p);
+		lkl_wait_track_del(p);
 		psi_dequeue(p, !(flags & DEQUEUE_SLEEP));
 	}
 
@@ -5523,6 +5526,13 @@ prepare_task_switch(struct rq *rq, struct task_struct *prev,
 {
 	kcov_prepare_switch(prev);
 	sched_info_switch(rq, prev, next);
+#ifdef CONFIG_SCHED_INFO
+	/* sched_info_switch(): prev departs (and is queued again when still runnable), next arrives. */
+	if (prev != rq->idle && task_is_running(prev))
+		lkl_wait_track_add(prev);
+	if (next != rq->idle)
+		lkl_wait_track_del(next);
+#endif
 	perf_event_task_sched_out(prev, next);
 	rseq_preempt(prev);
 	fire_sched_out_preempt_notifiers(prev, next);

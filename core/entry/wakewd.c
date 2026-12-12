@@ -42,7 +42,35 @@ static struct {
     struct lkl_host_wd_stats st;
     lkl_u64 base_ns, base_tsc, khz;
     lkl_u64 beat_ns;
+    lkl_u32 rq_tick;                    /* ticks since the last runnable-wait snapshot */
+    lkl_u64 rq_calls, rq_events, rq_over_seen, rq_max_age_ns, rq_dropped;
+    lkl_u32 rq_tracked, rq_over, rq_cursor;
 } ww;
+
+/* The kernel's runnable-wait table (kernel/arch/lkl/include/asm/wait_track.h, kernel/arch/lkl/kernel/wait_track.c): every task waiting on a guest runqueue for a CPU, lock-free, read
+ * here without a CPU token.  Layout mirrored; both sides assert the size. */
+#define WW_RQ_MAX 16
+struct k_wt_entry {
+    lkl_u32 pid, tgid, cpu, pad;
+    lkl_u64 age_tsc;
+    char comm[16];
+};
+struct k_wt_snap {
+    lkl_u32 version, count, slots, tracked, over, next;
+    lkl_u64 max_age_tsc, now_tsc, dropped;
+    struct k_wt_entry e[WW_RQ_MAX];
+};
+_Static_assert(sizeof(struct k_wt_snap) == 688, "kernel struct lkl_wait_track_snap layout");
+int lkl_wait_track_snapshot(struct k_wt_snap *out, lkl_u64 min_age_tsc, lkl_u32 start);
+
+/* Ladder memory of the runnable waits already reported (pid + the TSC at which it was queued identify one wait); a full cache re-reports, it never suppresses. */
+#define WW_RQ_SEEN 64u
+static struct {
+    lkl_u32 pid, level;
+    lkl_u64 queued_tsc;
+} ww_seen[WW_RQ_SEEN];
+static lkl_u32 ww_seen_next;
+static void ww_runq(lkl_u64 tsc_unused);
 
 static const char *const ww_kind[] = { "?", "word_lost", "timer_late", "mutex_lost", "sem_owed", "sem_granted" };
 
@@ -107,8 +135,74 @@ ww_tick(lkl_u64 now_ns, lkl_u64 tsc)
     sc.max_events = WW_EVENTS;
     sc.emit = ww_emit;
     lkl_host_wake_watch(&sc, &ww.st);
-    if (now_ns - ww.beat_ns >= WW_BEAT_NS)
+    if (++ww.rq_tick >= 4u) {                   /* once a second */
+        ww.rq_tick = 0;
+        ww_runq(tsc);
+    }
+    if (now_ns - ww.beat_ns >= WW_BEAT_NS) {
         ww_beat(now_ns);
+        lkl_printf("ps5: wakewd rq calls=%llu tracked=%u over=%u over_seen=%llu max_age_ms=%llu dropped=%llu ev=%llu\n", (unsigned long long)ww.rq_calls, ww.rq_tracked, ww.rq_over,
+                   (unsigned long long)ww.rq_over_seen, (unsigned long long)(ww.rq_max_age_ns / 1000000ull), (unsigned long long)ww.rq_dropped, (unsigned long long)ww.rq_events);
+    }
+}
+
+static void
+ww_runq(lkl_u64 tsc_unused)
+{
+    static struct k_wt_snap snap;
+    lkl_u32 round;
+
+    (void)tsc_unused;
+    ww.rq_calls++;
+    for (round = 0; round < 4; round++) {       /* up to four snapshots a second: more than 16 overdue tasks are walked through with the rotating cursor */
+        lkl_u32 i, j;
+
+        if (lkl_wait_track_snapshot(&snap, WW_MIN_MS * ww.khz, ww.rq_cursor) != 0)
+            return;
+        ww.rq_cursor = snap.next;               /* 0 once a snapshot did not fill its entries: the whole table was seen */
+        if (round == 0) {
+            ww.rq_tracked = snap.tracked;
+            ww.rq_over = snap.over;
+            ww.rq_dropped = snap.dropped;
+            ww.rq_max_age_ns = snap.max_age_tsc * 1000000ull / ww.khz;
+            ww.rq_over_seen += snap.over;
+        }
+        for (i = 0; i < snap.count && i < WW_RQ_MAX; i++) {
+            const struct k_wt_entry *e = &snap.e[i];
+            lkl_u64 age_ms = e->age_tsc / ww.khz, queued = snap.now_tsc - e->age_tsc, thr = WW_MIN_MS;
+            lkl_u32 level = 0, slot = WW_RQ_SEEN;
+
+            while (level < 14 && age_ms / 10 >= thr) {
+                thr *= 10;
+                level++;
+            }
+            for (j = 0; j < WW_RQ_SEEN; j++)
+                if (ww_seen[j].pid == e->pid && ww_seen[j].queued_tsc == queued) {
+                    slot = j;
+                    break;
+                }
+            if (slot == WW_RQ_SEEN) {           /* a wait not seen before (or evicted from the cache: it is then reported again, never suppressed) */
+                slot = ww_seen_next++ % WW_RQ_SEEN;
+                ww_seen[slot].pid = e->pid;
+                ww_seen[slot].queued_tsc = queued;
+                ww_seen[slot].level = 0;
+            } else if (ww_seen[slot].level >= level + 1u) {
+                continue;                       /* this step of this wait was reported already */
+            }
+            ww_seen[slot].level = level + 1u;
+            ww.rq_events++;
+            lkl_printf("ps5: wakewd runq_wait l=%u tid=%u %.15s cpu=%u age=%llu tgid=%u\n", level, e->pid, e->comm, e->cpu, (unsigned long long)age_ms, e->tgid);
+#if defined(LKL_PF) && LKL_PF
+            if (lkl_pf_active()) {
+                uint64_t now = lkl_pf_now_ns();
+
+                lkl_pf_rec(PF_WAKE_STUCK, e->pid, now - age_ms * 1000000ull, now, 6ull << 32 | level, 0, 0);
+            }
+#endif
+        }
+        if (ww.rq_cursor == 0)
+            break;
+    }
 }
 
 static void
@@ -131,6 +225,11 @@ lkl_core_wake_watch_start(void)
     __atomic_store_n(&ww.stop, 0, __ATOMIC_RELEASE);
     ww.st = (struct lkl_host_wd_stats){ 0 };
     ww.base_ns = ww.base_tsc = ww.khz = ww.beat_ns = 0;
+    ww.rq_tick = ww.rq_tracked = ww.rq_over = ww.rq_cursor = 0;
+    ww.rq_calls = ww.rq_events = ww.rq_over_seen = ww.rq_max_age_ns = ww.rq_dropped = 0;
+    for (ww_seen_next = 0; ww_seen_next < WW_RQ_SEEN; ww_seen_next++)
+        ww_seen[ww_seen_next].pid = 0, ww_seen[ww_seen_next].level = 0, ww_seen[ww_seen_next].queued_tsc = 0;
+    ww_seen_next = 0;
     ww.tid = OPS->thread_create(ww_thread, (void *)0);
     return ww.tid == 0 ? LKL_ENOMEM : 0;
 }

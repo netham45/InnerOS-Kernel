@@ -55,6 +55,18 @@ void lkl_host_wake_watch(const struct lkl_host_wd_scan *scan, struct lkl_host_wd
         scan->emit(&e, scan->arg);
     }
 }
+static struct k_wt_snap fake_snap[4];
+static int snap_calls;
+static lkl_u32 snap_starts[8];
+static lkl_u64 snap_min;
+int lkl_wait_track_snapshot(struct k_wt_snap *out, lkl_u64 min_age_tsc, lkl_u32 start)
+{
+    snap_starts[snap_calls < 8 ? snap_calls : 7] = start;
+    snap_min = min_age_tsc;
+    *out = fake_snap[snap_calls < 4 ? snap_calls : 3];
+    snap_calls++;
+    return 0;
+}
 static int runstate = 3;
 int lkl_host_thread_runstate(void *td) { (void)td; return runstate; }
 int lkl_host_wait_ms_teardown(lkl_u32 *word, lkl_u32 val, lkl_u32 ms) { (void)word; (void)val; (void)ms; return 2; }
@@ -173,6 +185,66 @@ int main(void)
     }
 #endif
 
+    /* runnable waits: ladder per wait (pid + queued stamp), no repeat of a reported step, a rotating cursor when more than one snapshot of entries is overdue */
+    {
+        const lkl_u64 khz = 3600000ull;
+        int k;
+
+        ww.khz = khz;
+        memset(fake_snap, 0, sizeof(fake_snap));
+        fake_snap[0].count = 2;
+        fake_snap[0].tracked = 7;
+        fake_snap[0].over = 2;
+        fake_snap[0].dropped = 3;
+        fake_snap[0].max_age_tsc = 2000ull * khz;
+        fake_snap[0].now_tsc = 1000000000000ull;
+        fake_snap[0].e[0] = (struct k_wt_entry){ .pid = 100, .tgid = 90, .cpu = 1, .age_tsc = 150ull * khz };
+        memcpy(fake_snap[0].e[0].comm, "kwin_wayland", 13);
+        fake_snap[0].e[1] = (struct k_wt_entry){ .pid = 101, .tgid = 90, .cpu = 2, .age_tsc = 2000ull * khz };
+        memcpy(fake_snap[0].e[1].comm, "QThread", 8);
+        reset_ring();
+        snap_calls = 0;
+        ww_runq(0);
+        CHECK(snap_calls == 1 && snap_starts[0] == 0 && snap_min == 100ull * khz);
+        CHECK(nrec == 2 && longest < 199);
+        CHECK(strstr(ring, "ps5: wakewd runq_wait l=0 tid=100 kwin_wayland cpu=1 age=150 tgid=90\n") != NULL);
+        CHECK(strstr(ring, "ps5: wakewd runq_wait l=1 tid=101 QThread cpu=2 age=2000 tgid=90\n") != NULL);
+        CHECK(ww.rq_tracked == 7 && ww.rq_over == 2 && ww.rq_dropped == 3 && ww.rq_max_age_ns == 2000000000ull && ww.rq_events == 2);
+        reset_ring();
+        snap_calls = 0;
+        ww_runq(0);
+        CHECK(nrec == 0);                                                 /* the same waits at the same steps: nothing again */
+        fake_snap[0].now_tsc += 1100ull * khz;                           /* 1.1 s later, the same queued stamps */
+        fake_snap[0].e[0].age_tsc += 1100ull * khz;
+        fake_snap[0].e[1].age_tsc += 1100ull * khz;
+        snap_calls = 0;
+        ww_runq(0);
+        CHECK(nrec == 1 && strstr(ring, "runq_wait l=1 tid=100 kwin_wayland cpu=1 age=1250 ") != NULL);   /* only the first wait reached its next step (1 s); the second is at 3.1 s: step 1 still */
+
+        /* more overdue tasks than one snapshot carries: the cursor handed back by the kernel is passed to the next snapshot of the same second */
+        memset(fake_snap, 0, sizeof(fake_snap));
+        fake_snap[0].count = 16;
+        fake_snap[0].over = 19;
+        fake_snap[0].next = 37;
+        fake_snap[0].now_tsc = 5000000000000ull;
+        fake_snap[1].count = 3;
+        fake_snap[1].over = 19;
+        fake_snap[1].next = 0;
+        fake_snap[1].now_tsc = 5000000000000ull;
+        for (k = 0; k < 16; k++)
+            fake_snap[0].e[k] = (struct k_wt_entry){ .pid = 500u + (lkl_u32)k, .age_tsc = 300ull * khz };
+        for (k = 0; k < 3; k++)
+            fake_snap[1].e[k] = (struct k_wt_entry){ .pid = 600u + (lkl_u32)k, .age_tsc = 300ull * khz };
+        reset_ring();
+        snap_calls = 0;
+        ww.rq_cursor = 0;
+        ww_runq(0);
+        CHECK(snap_calls == 2 && snap_starts[0] == 0 && snap_starts[1] == 37 && ww.rq_cursor == 0);
+        CHECK(nrec == 19 && strstr(ring, "tid=500 ") != NULL && strstr(ring, "tid=602 ") != NULL);
+        ww.rq_cursor = 0;
+        memset(fake_snap, 0, sizeof(fake_snap));
+        snap_calls = 0;
+    }
     /* heartbeat: every ten seconds, with the cumulative counters of the scan */
     emit_n = 0;
     reset_ring();
@@ -192,8 +264,9 @@ int main(void)
     t += 1500000000ull;
     tsc += 1500000000ull * 3600000ull / 1000000000ull * 1000ull;
     ww_tick(t, tsc);
-    CHECK(nrec == 1 && longest < 199);
+    CHECK(nrec == 2 && longest < 199);
     CHECK(strstr(ring, "ps5: wakewd ok scans=77 passes=3 armed=12 max_age_ms=31000 ev=5 deferred=1 word=1 timer=2 mutex=3 owed=4 granted=5\n") != NULL);
+    CHECK(strstr(ring, "ps5: wakewd rq calls=") != NULL && strstr(ring, " over_seen=") != NULL);
 
     printf("core_wakewd_host: %d checks, %d failures\n", checks, failures);
     return failures != 0;
