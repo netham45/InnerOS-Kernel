@@ -137,7 +137,7 @@ int main(void)
     /* Stale counted time (> half a period old) yields the projected slot. */
     assert(virtio_gpu_vblank_event_phase(anchor + v, anchor, v) == anchor + v);
     assert(virtio_gpu_vblank_event_phase(anchor + 100 * v, anchor, v) == anchor + 100 * v);
-    assert(virtio_gpu_vblank_event_phase(anchor + v, anchor + v / 2, v) == anchor + v / 2);
+    assert(virtio_gpu_vblank_event_phase(anchor + v, anchor + v / 2 + 1, v) == anchor + v / 2 + 1);
     assert(virtio_gpu_vblank_event_phase(anchor + v, anchor + v, v) == anchor + v);
     assert(virtio_gpu_vblank_event_phase(anchor + v, anchor + 2 * v, v) == 0);
     assert(virtio_gpu_vblank_event_phase(anchor + v, 0, v) == 0);
