@@ -1010,8 +1010,10 @@ static void test_wl_zc(void)
     WM.zc_swallow = 1;
     pthread_mutex_unlock(&WM.mu);
     q = sc_flush_post(210, full, VF_FENCE, 11);
+    t0 = now_ns();
     t1 = 0;
     CHECK(sc_wait(&q, &h, &t1, 6000) != VR_OK);
+    fprintf(stderr, "DIAG wl_zc swallow: answered after %lld ms, io_errors %d (io0 %d)\n", (t1 - t0) / 1000000ll, (int)gs().io_errors, io0);
     CHECK((int)gs().io_errors >= io0 + 1);
     CHECK(WM_WAIT(wm_count(WMK_ZCIMG, 1) == 1, 2000) && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
     pthread_mutex_lock(&WM.mu);
