@@ -69,6 +69,16 @@ int lkl_wait_track_snapshot(struct k_wt_snap *out, lkl_u64 min_age_tsc, lkl_u32 
 }
 static int runstate = 3;
 int lkl_host_thread_runstate(void *td) { (void)td; return runstate; }
+static int probe_gone;
+int lkl_host_thread_probe(void *td, struct lkl_host_td_probe *o)
+{
+    if (probe_gone || td == NULL)
+        return -1;
+    memset(o, 0, sizeof(*o));
+    o->state = 3; o->oncpu = 255; o->tid = (lkl_s32)(unsigned long)td; o->sel = 9; o->pri = 746; o->base = 746; o->cls = 2; o->user = 746;
+    strcpy(o->name, "thr");
+    return 0;
+}
 int lkl_host_wait_ms_teardown(lkl_u32 *word, lkl_u32 val, lkl_u32 ms) { (void)word; (void)val; (void)ms; return 2; }
 static int woke;
 void lkl_host_wake(const void *word) { (void)word; woke++; }
@@ -159,13 +169,26 @@ int main(void)
         t += 250000000ull;
         tsc += 250000000ull * 36ull / 10ull;
         ww_tick(t, tsc);
-        CHECK(nrec == 1 && longest < 199);
+        CHECK(nrec == (LKL_TARGET_TD_SCHED_PROBE && emit_kind == LKL_HOST_WD_SEM_GRANTED ? 3 : 1) && longest < 199);       /* SEM_GRANTED adds the recipient's and the waker's scheduler lines */
         CHECK(strstr(ring, "ps5: wakewd ") == ring);
         CHECK(strstr(ring, ww_kind[emit_kind]) == ring + strlen("ps5: wakewd "));
         CHECK(strstr(ring, " l=14 tid=4000000000 abcdefghijklmno obj=ffffffffffffffff ") != NULL);
         CHECK(strstr(ring, " sg=8888888888888/4000000000/7fffffffffff rs=") != NULL);
     }
     CHECK(strstr(ring, " rs=3\n") != NULL);                               /* SEM_GRANTED (the last kind): the host thread state is looked up */
+#if LKL_TARGET_TD_SCHED_PROBE
+    CHECK(strstr(ring, "ps5: wakewd-sched tid=4000000000 recip=7fffffffffff st=3 oncpu=255 sel=9 pri=746 base=746 cls=2 user=746 htid=") != NULL);
+    CHECK(strstr(ring, "ps5: wakewd-sched tid=4000000000 waker=7fffffffffff st=3 oncpu=255 sel=9 pri=746 base=746 cls=2 user=746 htid=") != NULL);
+    reset_ring();
+    emit_kind = LKL_HOST_WD_SEM_GRANTED;
+    probe_gone = 1;
+    t += 250000000ull;
+    tsc += 250000000ull * 36ull / 10ull;
+    ww_tick(t, tsc);
+    CHECK(strstr(ring, "ps5: wakewd-sched tid=4000000000 recip=7fffffffffff gone\n") != NULL);
+    CHECK(strstr(ring, "ps5: wakewd-sched tid=4000000000 waker=7fffffffffff gone\n") != NULL);
+    probe_gone = 0;
+#endif
     reset_ring();
     emit_kind = LKL_HOST_WD_WORD_LOST;
     t += 250000000ull;

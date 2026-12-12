@@ -128,6 +128,32 @@ static _Bool lease_diag_stack_take(unsigned int cpu, struct lease_diag_hold *d)
     return 1;
 }
 
+/* A long hold's owner as the host scheduler sees it, and every registered thread that is on a host CPU right now (once per LEASE_DIAG_RUNNING_NS: the walk pins each thread).
+ * Answers: is the owner queued behind a better thread (compare pri/cls with the running list), and is the running one on the CPU the owner last selected (sel)? */
+#define LEASE_DIAG_RUNNING_NS (2000000000ull)
+#define LEASE_DIAG_RUNNING_MAX 8u
+static void lease_diag_sched(unsigned int cpu, lkl_u64 owner, lkl_u64 now)
+{
+    static lkl_u64 last_running_ns;
+    static struct lkl_host_td_probe running[LEASE_DIAG_RUNNING_MAX];
+    struct lkl_host_td_probe o;
+    unsigned int i, n;
+
+    if (lkl_host_thread_probe((void *)(unsigned long)owner, &o) != 0)
+        lkl_printf("ps5: lease-long-sched cpu=%u owner=%llx gone\n", cpu, (unsigned long long)owner);
+    else
+        lkl_printf("ps5: lease-long-sched cpu=%u owner=%llx st=%d oncpu=%d sel=%d pri=%d base=%d cls=%d user=%d htid=%d %.15s\n", cpu, (unsigned long long)owner,
+                   o.state, o.oncpu, (int)o.sel, (int)o.pri, (int)o.base, (int)o.cls, (int)o.user, o.tid, o.name);
+    if (last_running_ns && now - last_running_ns < LEASE_DIAG_RUNNING_NS)
+        return;
+    last_running_ns = now;
+    n = lkl_host_threads_running(running, LEASE_DIAG_RUNNING_MAX);
+    lkl_printf("ps5: lease-long-running n=%u shown=%u\n", n, n < LEASE_DIAG_RUNNING_MAX ? n : LEASE_DIAG_RUNNING_MAX);
+    for (i = 0; i < n && i < LEASE_DIAG_RUNNING_MAX; i++)
+        lkl_printf("ps5: lease-long-running htid=%d oncpu=%d sel=%d pri=%d base=%d cls=%d user=%d %.15s\n", running[i].tid, running[i].oncpu, (int)running[i].sel,
+                   (int)running[i].pri, (int)running[i].base, (int)running[i].cls, (int)running[i].user, running[i].name);
+}
+
 static void lease_diag_sample(unsigned int cpu, const struct k_peek *p)
 {
     struct lease_diag_hold *d = &lease_diag[cpu];
@@ -194,6 +220,7 @@ static void lease_diag_sample(unsigned int cpu, const struct k_peek *p)
                (unsigned long long)(d->runnable_ns / 1000000ull),
                (unsigned long long)(d->blocked_ns / 1000000ull),
                (unsigned long long)(unknown / 1000000ull));
+    lease_diag_sched(cpu, p->owner, now);
     d->pid = p->cur_pid;
     if (d->stack_requested || d->stack_reported)
         return;

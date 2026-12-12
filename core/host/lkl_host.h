@@ -321,6 +321,21 @@ void lkl_host_wake_watch(const struct lkl_host_wd_scan *scan, struct lkl_host_wd
  * The PS5 priority snapshot is the sole consumer. */
 void lkl_host_threads_each(void (*fn)(void *td, const char *name, int kthread, void *arg), void *arg);
 
+/* Read-only scheduler probe of one native thread (stall diagnostics only: lease-long-sched, wakewd-sched).  state/oncpu/tid/name come from the kabi; pri/base/cls/user and sel come from the
+ * the target's LKL_TARGET_TD_*_OFF offsets (PS5 only) and are LKL_TD_PROBE_NONE elsewhere.  `sel` is the raw byte the scheduler keeps as the thread's
+ * selected CPU (PS5_SCHEDULER_RE.md section 5, td+0x602): td_lastcpu's offset is not known in the tree, so the raw field is reported under its own name.  oncpu is td_oncpu (the host CPU while
+ * state == 4, otherwise whatever the scheduler left there). */
+#define LKL_TD_PROBE_NONE 0xffffffffu
+struct lkl_host_td_probe {
+    lkl_s32 state, oncpu, tid;
+    lkl_u32 sel, pri, base, cls, user;
+    char name[16];
+};
+/* Pins the thread by identity (like lkl_host_thread_runstate); -1 when it retired, else 0 with *o filled. */
+int lkl_host_thread_probe(void *td, struct lkl_host_td_probe *o);
+/* The registered threads that are on a host CPU right now (td_state == 4): fills up to `max` entries, returns how many there were in total (may exceed max). */
+unsigned lkl_host_threads_running(struct lkl_host_td_probe *out, unsigned max);
+
 /* Thread priority policy hook: NULL (every tier) = no policy.  A target that has one installs it before any LKL kthread or endpoint runs (the PS5 INIT, LKL_PRI_ELEVATE != 0).  Called on the
  * thread itself: role LKL_PRI_ROLE_KTHREAD once at the start of every LKL kthread; LKL_PRI_ROLE_ENTRY at every endpoint entry that runs Linux (syscall / fault through vec_handle, before the
  * entry frame): returns 1 when it lent the thread a better priority, which the caller must end with LKL_PRI_ROLE_LEAVE after the frame returned (on every path that continues running the

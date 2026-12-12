@@ -293,6 +293,74 @@ lkl_host_thread_runstate(void *td)
 }
 
 
+/* One thread's scheduler fields, the caller holds its proc lock (lkl_host_thread_pin).  A field the kabi does not have stays LKL_TD_PROBE_NONE / -1. */
+static void
+td_probe_read(void *td, struct lkl_host_td_probe *o)
+{
+    const char *nm = host_kabi->thread_td_name != LKL_KABI_ABSENT ? (const char *)td + host_kabi->thread_td_name : NULL;
+    unsigned i;
+
+    o->state = (int)H_LOAD((volatile u32 *)((char *)td + host_kabi->thread_td_state));
+    o->oncpu = host_kabi->thread_td_oncpu != LKL_KABI_ABSENT ? (int)H_LOAD((volatile u32 *)((char *)td + host_kabi->thread_td_oncpu)) : -1;
+    o->tid = (int)H_LOAD((volatile u32 *)((char *)td + host_kabi->thread_td_tid));
+    o->sel = o->pri = o->base = o->cls = o->user = LKL_TD_PROBE_NONE;
+    for (i = 0; i < sizeof(o->name) - 1 && nm != NULL && nm[i] != 0; i++)
+        o->name[i] = nm[i] >= 32 && nm[i] < 127 ? nm[i] : '?';
+    o->name[i] = 0;
+#if LKL_TARGET_TD_SCHED_PROBE
+    o->pri = *(const volatile u16 *)((const char *)td + LKL_TARGET_TD_PRI_OFF);
+    o->base = *(const volatile u16 *)((const char *)td + LKL_TARGET_TD_BASE_OFF);
+    o->cls = *(const volatile u16 *)((const char *)td + LKL_TARGET_TD_CLASS_OFF);
+    o->user = *(const volatile u16 *)((const char *)td + LKL_TARGET_TD_USER_OFF);
+    o->sel = *(const volatile u8 *)((const char *)td + LKL_TARGET_TD_SELCPU_OFF);
+#endif
+}
+
+int
+lkl_host_thread_probe(void *td, struct lkl_host_td_probe *o)
+{
+    void *proc = lkl_host_thread_pin(td);
+
+    if (!proc)
+        return -1;
+    td_probe_read(td, o);
+    lkl_host_thread_unpin(proc);
+    return 0;
+}
+
+struct running_arg {
+    struct lkl_host_td_probe *out;
+    unsigned max, n;
+};
+
+static void
+running_one(void *td, const char *name, int kthread, void *arg)
+{
+    struct running_arg *a = arg;
+    struct lkl_host_td_probe p;
+
+    (void)name;
+    (void)kthread;
+    td_probe_read(td, &p);                      /* the iterator already holds this thread's proc lock */
+    if (p.state != (int)LKL_TARGET_TDS_RUNNING)
+        return;
+    if (a->n < a->max)
+        a->out[a->n] = p;
+    a->n++;
+}
+
+unsigned
+lkl_host_threads_running(struct lkl_host_td_probe *out, unsigned max)
+{
+    struct running_arg a;
+
+    a.out = out;
+    a.max = max;
+    a.n = 0;
+    lkl_host_threads_each(running_one, &a);
+    return a.n;
+}
+
 static void
 run_body(void *p)
 {

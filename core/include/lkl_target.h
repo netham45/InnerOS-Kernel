@@ -56,6 +56,12 @@
 #define LKL_TARGET_KSTACK_UNIT  16384
 #define LKL_TARGET_PCB_RSP_OFF ps5_fw(PS5_FW_PS5_OFF_HOST_PCB_RSP)
 #define LKL_TARGET_TDS_RUNNING ps5_fw(PS5_FW_HELPERS_THREAD_RUNNING_STATE)
+#define LKL_TARGET_TD_SCHED_PROBE 1               /* stall diagnostics read the td scheduler fields (lkl_host_thread_probe) */
+#define LKL_TARGET_TD_PRI_OFF   ps5_fw(PS5_FW_PS5_OFF_TD_PRIORITY)
+#define LKL_TARGET_TD_BASE_OFF  ps5_fw(PS5_FW_PS5_OFF_TD_BASE_PRI)
+#define LKL_TARGET_TD_CLASS_OFF ps5_fw(PS5_FW_PS5_OFF_TD_PRI_CLASS)
+#define LKL_TARGET_TD_USER_OFF  ps5_fw(PS5_FW_PS5_OFF_TD_USER_PRI)
+#define LKL_TARGET_TD_SELCPU_OFF 0x602u           /* raw byte: the scheduler's selected CPU (docs/PS5_SCHEDULER_RE.md section 5, kernel_1060 image); td_lastcpu's offset is not known in the tree */
 #define LKL_TARGET_KTHREAD_PAGES 8
 #define LKL_TARGET_VMALLOC_RESERVE (256ull << 20)   /* PS5: every 2 MiB of new kernel KVA costs the kernel one page-table page from a ~8000-page pool for the whole OS (ps5_ptpool.h): 128 pages, not 256 */
 #define LKL_TARGET_TRACK_LEAVERS 1
@@ -136,6 +142,7 @@
 #define LKL_TARGET_KSTACK_UNIT  4096
 #define LKL_TARGET_PCB_RSP_OFF 0x28
 #define LKL_TARGET_TDS_RUNNING 4
+#define LKL_TARGET_TD_SCHED_PROBE 0
 #define LKL_TARGET_KTHREAD_PAGES 32
 #define LKL_TARGET_VMALLOC_RESERVE (4ull << 30)
 #define LKL_TARGET_TRACK_LEAVERS 0

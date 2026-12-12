@@ -45,6 +45,30 @@ ps5_u64 ps5_fw(enum ps5_fw_id id)
 }
 lkl_u64 lkl_cpu_carrier_passes(unsigned int cpu) { (void)cpu; return passes; }
 int lkl_host_thread_runstate(void *td) { (void)td; return native_state; }
+static int probe_gone;
+static unsigned running_n = 2, running_calls;
+int lkl_host_thread_probe(void *td, struct lkl_host_td_probe *o)
+{
+    (void)td;
+    if (probe_gone)
+        return -1;
+    memset(o, 0, sizeof(*o));
+    o->state = 3; o->oncpu = 255; o->tid = 4242; o->sel = 7; o->pri = 746; o->base = 746; o->cls = 2; o->user = 746;
+    strcpy(o->name, "ownerthread");
+    return 0;
+}
+unsigned lkl_host_threads_running(struct lkl_host_td_probe *out, unsigned max)
+{
+    unsigned i;
+
+    running_calls++;
+    for (i = 0; i < running_n && i < max; i++) {
+        memset(&out[i], 0, sizeof(out[i]));
+        out[i].state = 4; out[i].oncpu = (lkl_s32)(7 + i); out[i].tid = 100 + (lkl_s32)i; out[i].sel = 7; out[i].pri = 719; out[i].base = 719; out[i].cls = 2; out[i].user = 719;
+        strcpy(out[i].name, i ? "second" : "gameoverlayui");
+    }
+    return running_n;
+}
 void lkl_cpu_sample_configure(unsigned long lo, unsigned long hi) { (void)lo; (void)hi; }
 _Bool lkl_cpu_sample_request_cpu(unsigned int cpu, unsigned long owner)
 {
@@ -125,6 +149,12 @@ int main(void)
     CHECK(strstr(output, "held_ms=300 pass=7 st=4") != NULL);
     CHECK(strstr(output, "on_ms=20 desched_ms=0 blocked_ms=0") != NULL);
     CHECK(occurrences("lease-long-stack") == 0);
+    /* The scheduler view: the owner's fields and the running threads (once per 2 s). */
+    CHECK(occurrences("ps5: lease-long-sched cpu=3 owner=55 st=3 oncpu=255 sel=7 pri=746 base=746 cls=2 user=746 htid=4242 ownerthread\n") == 1);
+    CHECK(occurrences("ps5: lease-long-running n=2 shown=2\n") == 1);
+    CHECK(strstr(output, "ps5: lease-long-running htid=100 oncpu=7 sel=7 pri=719 base=719 cls=2 user=719 gameoverlayui\n") != NULL);
+    CHECK(strstr(output, "ps5: lease-long-running htid=101 oncpu=8 sel=7 pri=719 base=719 cls=2 user=719 second\n") != NULL);
+    CHECK(running_calls == 1);
     snapshot_busy = 0;
     sample(holder(0x55, 310), 10000000);
     CHECK(requests == 1 && cancellations == 0);
@@ -140,6 +170,7 @@ int main(void)
     CHECK(occurrences("ps5: lease-long cpu=") == 1);
     sample(holder(0x55, 1300), 1000000000);
     CHECK(occurrences("ps5: lease-long cpu=") == 2);
+    CHECK(occurrences("lease-long-sched") == 2 && running_calls == 1);     /* the owner line follows every report; the running walk is rate limited to once per 2 s */
     CHECK(occurrences("lease-long-stack") == 1);
     p = holder(0, 0);
     sample(p, 10000000);
@@ -183,6 +214,13 @@ int main(void)
     CHECK(requests == 0 && cancellations == 0);
     CHECK(occurrences("lease-long-stack") == 1);
     CHECK(strstr(output, "unavailable") != NULL);
+
+    reset();
+    probe_gone = 1; /* the owner thread retired before the probe pinned it */
+    sample(holder(0xaa, 100), 0);
+    sample(holder(0xaa, 300), 10000000);
+    CHECK(strstr(output, "ps5: lease-long-sched cpu=3 owner=aa gone\n") != NULL);
+    probe_gone = 0;
     printf("core_lease_pf_host: %u checks, 0 failures\n", checks);
     return 0;
 }

@@ -74,6 +74,22 @@ static void ww_runq(lkl_u64 tsc_unused);
 
 static const char *const ww_kind[] = { "?", "word_lost", "timer_late", "mutex_lost", "sem_owed", "sem_granted" };
 
+#if LKL_TARGET_TD_SCHED_PROBE
+/* The scheduler state of one thread of a SEM_GRANTED finding (the recipient that never ran, the thread that granted to it): is it queued behind something better, and on which CPU? */
+static void
+ww_sched(const char *who, lkl_u32 tid, void *td)
+{
+    struct lkl_host_td_probe o;
+
+    if (td == NULL || lkl_host_thread_probe(td, &o) != 0) {
+        lkl_printf("ps5: wakewd-sched tid=%u %s=%llx gone\n", tid, who, (unsigned long long)(unsigned long)td);
+        return;
+    }
+    lkl_printf("ps5: wakewd-sched tid=%u %s=%llx st=%d oncpu=%d sel=%d pri=%d base=%d cls=%d user=%d htid=%d %.15s\n", tid, who, (unsigned long long)(unsigned long)td,
+               o.state, o.oncpu, (int)o.sel, (int)o.pri, (int)o.base, (int)o.cls, (int)o.user, o.tid, o.name);
+}
+#endif
+
 static void
 ww_emit(const struct lkl_host_wd_event *e, void *arg)
 {
@@ -86,6 +102,12 @@ ww_emit(const struct lkl_host_wd_event *e, void *arg)
                e->kind < 6 ? ww_kind[e->kind] : ww_kind[0], e->level, e->tid, e->name, (unsigned long long)e->obj,
                (unsigned long long)(e->age_ns / 1000000ull), (unsigned long long)e->a, (unsigned long long)e->b,
                (unsigned long long)(e->sig_age_ns / 1000000ull), e->sig_n, (unsigned long long)(unsigned long)e->sig_td, rs);
+#if LKL_TARGET_TD_SCHED_PROBE
+    if (e->kind == LKL_HOST_WD_SEM_GRANTED) {
+        ww_sched("recip", e->tid, e->td);
+        ww_sched("waker", e->tid, e->sig_td);
+    }
+#endif
 #if defined(LKL_PF) && LKL_PF
     if (lkl_pf_active()) {
         uint64_t now = lkl_pf_now_ns();
