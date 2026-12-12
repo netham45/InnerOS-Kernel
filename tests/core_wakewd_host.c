@@ -1,0 +1,200 @@
+/*
+ * Host test of the wake watchdog thread (core/entry/wakewd.c): start/stop lifecycle, TSC calibration, the per-tick budget it hands to lkl_host_wake_watch(), the exact
+ * `ps5: wakewd` line format and its length bound (a ring record is < 199 characters), the PF record and the ten-second heartbeat.  The scan itself is core/host/host_wait.c
+ * (tests/core_host_ops_host.c test_wake_watch); here it is a mock that feeds hand-made events and counters.
+ */
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../core/entry/wakewd.c"
+
+static int checks, failures;
+#define CHECK(c) do { checks++; if (!(c)) { failures++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+
+struct lkl_host_operations lkl_core_host_ops;
+
+static char ring[1 << 16];
+static int longest, nrec;
+int lkl_printf(const char *fmt, ...)
+{
+    va_list ap;
+    char rec[2048];
+    size_t l;
+
+    va_start(ap, fmt);
+    vsnprintf(rec, sizeof(rec), fmt, ap);
+    va_end(ap);
+    l = strlen(rec);
+    nrec++;
+    if ((int)l - 1 > longest)
+        longest = (int)l - 1;
+    if (strlen(ring) + l < sizeof(ring))
+        strcat(ring, rec);
+    return 0;
+}
+
+/* the scan mock */
+static int scans;
+static struct lkl_host_wd_scan last_scan;
+static int emit_n, emit_kind;
+static struct lkl_host_wd_stats fake_stats;
+static struct lkl_host_wd_event fake_event;
+void lkl_host_wake_watch(const struct lkl_host_wd_scan *scan, struct lkl_host_wd_stats *stats)
+{
+    int i;
+
+    scans++;
+    last_scan = *scan;
+    *stats = fake_stats;
+    for (i = 0; i < emit_n; i++) {
+        struct lkl_host_wd_event e = fake_event;
+
+        e.kind = (lkl_u32)emit_kind;
+        scan->emit(&e, scan->arg);
+    }
+}
+static int runstate = 3;
+int lkl_host_thread_runstate(void *td) { (void)td; return runstate; }
+int lkl_host_wait_ms_teardown(lkl_u32 *word, lkl_u32 val, lkl_u32 ms) { (void)word; (void)val; (void)ms; return 2; }
+static int woke;
+void lkl_host_wake(const void *word) { (void)word; woke++; }
+static int joins, join_rc;
+int lkl_host_thread_join_bounded(lkl_thread_t tid, lkl_u32 ms) { (void)tid; (void)ms; joins++; return join_rc; }
+static int creates, create_fail;
+static void (*created_fn)(void *);
+static lkl_thread_t mock_create(void (*f)(void *), void *arg)
+{
+    (void)arg;
+    creates++;
+    created_fn = f;
+    return create_fail ? 0 : 9;
+}
+#if defined(LKL_PF) && LKL_PF
+static int pf_on = 1, pf_recs;
+static uint32_t pf_kind;
+static uint64_t pf_a, pf_b, pf_c, pf_t0, pf_t1;
+int lkl_pf_active(void) { return pf_on; }
+uint64_t lkl_pf_now_ns(void) { return 5000000000ull; }
+void lkl_pf_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1, uint64_t a, uint64_t b, uint64_t c)
+{
+    (void)tid;
+    pf_recs++;
+    pf_kind = kind; pf_t0 = t0; pf_t1 = t1; pf_a = a; pf_b = b; pf_c = c;
+}
+#endif
+
+static void reset_ring(void) { ring[0] = 0; longest = 0; nrec = 0; }
+
+int main(void)
+{
+    lkl_u64 t = 1000000000ull, tsc = 1000;
+
+    lkl_core_host_ops.thread_create = mock_create;
+
+    /* lifecycle: start creates one thread, a second start is a no-op, stop joins, stop is idempotent, a failed join keeps the state for the retry */
+    CHECK(lkl_core_wake_watch_start() == 0 && creates == 1 && ww.tid == 9 && created_fn == ww_thread);
+    CHECK(lkl_core_wake_watch_start() == 0 && creates == 1);
+    join_rc = 1;
+    CHECK(lkl_core_wake_watch_stop() == LKL_EBUSY && ww.tid == 9 && ww.stop == 1 && woke == 1);
+    join_rc = 0;
+    CHECK(lkl_core_wake_watch_stop() == 0 && ww.tid == 0 && joins == 2);
+    CHECK(lkl_core_wake_watch_stop() == 0 && joins == 2);
+    create_fail = 1;
+    CHECK(lkl_core_wake_watch_start() == LKL_ENOMEM && ww.tid == 0);
+    create_fail = 0;
+    CHECK(lkl_core_wake_watch_start() == 0 && ww.stop == 0 && ww.base_ns == 0 && ww.khz == 0);
+
+    /* first tick: baseline only; second: calibrated, scan runs with the fixed budget */
+    ww_tick(t, tsc);
+    CHECK(scans == 0 && ww.base_ns == t);
+    t += 250000000ull;
+    tsc += 250000000ull * 3600000ull / 1000000ull / 1000ull * 1000ull;       /* 250 ms at 3.6 GHz */
+    ww_tick(t, tsc);
+    CHECK(scans == 1 && ww.khz == 3600000ull);
+    CHECK(last_scan.tsc_khz == 3600000ull && last_scan.now_ns == t && last_scan.min_ms == 100 && last_scan.confirm == 2);
+    CHECK(last_scan.max_records == 256 && last_scan.max_events == 16 && last_scan.emit != NULL);
+
+    /* a clock that did not advance calibrates nothing: no scan with a zero frequency */
+    ww.khz = 0;
+    ww.base_ns = t;
+    ww.base_tsc = tsc;
+    t += 250000000ull;
+    ww_tick(t, tsc);
+    CHECK(scans == 1 && ww.khz == 0);
+    ww.khz = 3600000ull;
+    ww.base_ns = t;
+    ww.base_tsc = tsc;
+
+    /* every kind: one line each, in the documented format, within the ring record bound even with the largest values */
+    memset(&fake_event, 0, sizeof(fake_event));
+    fake_event.tid = 4000000000u;
+    fake_event.td = (void *)0x7fffffffffffull;
+    fake_event.obj = 0xffffffffffffffffull;
+    fake_event.age_ns = 9999999999999ull * 1000000ull;
+    fake_event.a = fake_event.b = 0xffffffffffffffffull;
+    fake_event.sig_age_ns = 88888888888888ull * 1000000ull;
+    fake_event.sig_td = (void *)0x7fffffffffffull;
+    fake_event.sig_n = 4000000000u;
+    fake_event.sig_same_chan = 1;
+    fake_event.level = 14;
+    fake_event.confirms = 4000000000u;
+    memcpy(fake_event.name, "abcdefghijklmno", 16);
+    for (emit_kind = 1; emit_kind <= 5; emit_kind++) {
+        reset_ring();
+        emit_n = 1;
+        t += 250000000ull;
+        tsc += 250000000ull * 36ull / 10ull;
+        ww_tick(t, tsc);
+        CHECK(nrec == 1 && longest < 199);
+        CHECK(strstr(ring, "ps5: wakewd ") == ring);
+        CHECK(strstr(ring, ww_kind[emit_kind]) == ring + strlen("ps5: wakewd "));
+        CHECK(strstr(ring, " lvl=14 tid=4000000000 abcdefghijklmno obj=ffffffffffffffff ") != NULL);
+        CHECK(strstr(ring, " sig_n=4000000000 same=1 cf=4000000000 rs=") != NULL);
+    }
+    CHECK(strstr(ring, " rs=3\n") != NULL);                               /* SEM_GRANTED (the last kind): the host thread state is looked up */
+    reset_ring();
+    emit_kind = LKL_HOST_WD_WORD_LOST;
+    t += 250000000ull;
+    tsc += 250000000ull * 36ull / 10ull;
+    ww_tick(t, tsc);
+    CHECK(strstr(ring, " rs=-1\n") != NULL);                              /* other kinds do not touch the host thread */
+#if defined(LKL_PF) && LKL_PF
+    CHECK(pf_recs >= 6 && pf_kind == 0x216 && (pf_a >> 32) == 1 && (pf_a & 0xffffffffu) == 14 && pf_b == 0xffffffffffffffffull && pf_t1 == 5000000000ull);
+    pf_on = 0;
+    {
+        int before = pf_recs;
+
+        t += 250000000ull;
+        tsc += 250000000ull * 36ull / 10ull;
+        ww_tick(t, tsc);
+        CHECK(pf_recs == before);                                        /* PF off: the text line is still the lossless channel */
+    }
+#endif
+
+    /* heartbeat: every ten seconds, with the cumulative counters of the scan */
+    emit_n = 0;
+    reset_ring();
+    memset(&fake_stats, 0, sizeof(fake_stats));
+    fake_stats.scans = 77;
+    fake_stats.passes = 3;
+    fake_stats.armed_now = 12;
+    fake_stats.max_age_ns = 31000000000ull;
+    fake_stats.events = 5;
+    fake_stats.deferred = 1;
+    fake_stats.word_lost = 1; fake_stats.timer_late = 2; fake_stats.mutex_lost = 3; fake_stats.sem_owed = 4; fake_stats.sem_granted = 5;
+    ww.beat_ns = t;
+    t += 9000000000ull;
+    tsc += 9000000000ull * 3600000ull / 1000000000ull * 1000ull;
+    ww_tick(t, tsc);
+    CHECK(nrec == 0);
+    t += 1500000000ull;
+    tsc += 1500000000ull * 3600000ull / 1000000000ull * 1000ull;
+    ww_tick(t, tsc);
+    CHECK(nrec == 1 && longest < 199);
+    CHECK(strstr(ring, "ps5: wakewd ok scans=77 passes=3 armed=12 max_age_ms=31000 ev=5 deferred=1 word=1 timer=2 mutex=3 owed=4 granted=5\n") != NULL);
+
+    printf("core_wakewd_host: %d checks, %d failures\n", checks, failures);
+    return failures != 0;
+}

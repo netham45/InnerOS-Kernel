@@ -406,6 +406,13 @@
       ]
     },
     {
+      "name": "core_wakewd_host",
+      "command": [
+        "{python}",
+        "tests/core_wakewd_host.py"
+      ]
+    },
+    {
       "name": "core_k1_driver_host",
       "command": [
         "{python}",
