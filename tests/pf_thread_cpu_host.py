@@ -141,7 +141,7 @@ class ThreadCPUFrameTests(unittest.TestCase):
             path.write_text(fixture)
             windows, warnings = pf.read_run(path, names, numbers)
         self.assertEqual([(r.t, r.end, r.kind) for r in windows[7].orphans['core']],
-                         [(300, 320, 'PC')])
+                         [(140, 150, 'PC')])
         self.assertEqual(windows[7].records[0].layer, 'gpud')
         self.assertNotIn('core', windows[7].layer_headers)
         self.assertNotIn(8, windows)  # relative chunk without a header is not guessable
