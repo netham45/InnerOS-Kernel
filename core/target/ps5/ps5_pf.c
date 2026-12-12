@@ -29,6 +29,10 @@
  * paced rather than dumped at ring speed. */
 #define PF_BUDGET_BPS (256u * 1024u)
 #define PF_BUDGET_BURST (32 * 1024)
+/* The frontend relay ring is 256 lines whatever their length, and window
+ * metadata (thr, path) lines are ~100 bytes: charge every line at least this
+ * many bytes, so the line rate is bounded too (BPS/512 = 512 lines/s). */
+#define PF_LINE_COST_MIN 512u
 /* A closed bank must be shipped within this long; the remainder is evicted and
  * counted per kind so the bank is free before its next use. */
 #define PF_HOLD_MS 3000u
@@ -781,7 +785,7 @@ pf_tokens(void)
 static void
 pf_spend(unsigned bytes)
 {
-    pace.tokens -= bytes;
+    pace.tokens -= bytes < PF_LINE_COST_MIN ? PF_LINE_COST_MIN : bytes;
 }
 
 struct pf_output {
