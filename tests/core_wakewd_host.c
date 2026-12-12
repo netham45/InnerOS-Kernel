@@ -134,7 +134,7 @@ int main(void)
     fake_event.obj = 0xffffffffffffffffull;
     fake_event.age_ns = 9999999999999ull * 1000000ull;
     fake_event.a = fake_event.b = 0xffffffffffffffffull;
-    fake_event.sig_age_ns = 88888888888888ull * 1000000ull;
+    fake_event.sig_age_ns = 8888888888888ull * 1000000ull;
     fake_event.sig_td = (void *)0x7fffffffffffull;
     fake_event.sig_n = 4000000000u;
     fake_event.sig_same_chan = 1;
@@ -151,7 +151,7 @@ int main(void)
         CHECK(strstr(ring, "ps5: wakewd ") == ring);
         CHECK(strstr(ring, ww_kind[emit_kind]) == ring + strlen("ps5: wakewd "));
         CHECK(strstr(ring, " l=14 tid=4000000000 abcdefghijklmno obj=ffffffffffffffff ") != NULL);
-        CHECK(strstr(ring, " sg=88888888888888/4000000000/7fffffffffff rs=") != NULL);
+        CHECK(strstr(ring, " sg=8888888888888/4000000000/7fffffffffff rs=") != NULL);
     }
     CHECK(strstr(ring, " rs=3\n") != NULL);                               /* SEM_GRANTED (the last kind): the host thread state is looked up */
     reset_ring();
