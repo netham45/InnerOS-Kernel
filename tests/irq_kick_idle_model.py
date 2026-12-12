@@ -110,7 +110,10 @@ def steps(s, mutant=None):
     elif s.h == 2:
         n = s.copy(); n.owner = 0; n.h = 3; out.append(("H:release", n))
     elif s.h == 3:
-        n = s.copy(); maybe_wake_idle(n); n.h = 4; out.append(("H:release_notify", n))
+        n = s.copy()
+        if mutant != "handoff_no_drain":
+            maybe_wake_idle(n)
+        n.h = 4; out.append(("H:release_notify", n))
     return out
 
 
