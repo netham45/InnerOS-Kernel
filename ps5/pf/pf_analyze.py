@@ -3331,7 +3331,10 @@ def main():
     parser.add_argument('--crash', metavar='WINDOWS',
                         help='forensic digest of what was running in these windows instead of the '
                              'frame budget: last:N or comma-separated window ids; absolute core '
-                             'chunks of a window whose header never arrived are included')
+                             'chunks of a window whose header never arrived are included. '
+                             'RUN_LOG must be the raw "pf ..."/"pfb ..." lines of ONE session '
+                             '(unwrap manager-ws JSON text first); counts are partial, compare '
+                             'declared vs received per layer')
     parser.add_argument('--crash-top', type=int, default=6, help='rows per --crash table')
     args = parser.parse_args()
     for key in ('game_delay_ms', 'match_tolerance_ms', 'target_ms'):

@@ -120,6 +120,38 @@ class ThreadCPUFrameTests(unittest.TestCase):
         self.assertEqual({row.kind for row in win.records},
                          {'PC', 'NET_CALL', 'COMP_PRESENT'})
 
+    def test_headerless_absolute_core_chunks_survive_as_orphans(self):
+        import base64
+        import tempfile
+
+        names = {'core': {'PC', 'THR'}, 'gpud': {'NET_CALL'}, 'comp': {'COMP_PRESENT'}}
+        numbers = {'core': {0x100: 'PC', 0x001: 'THR'}, 'gpud': {2: 'NET_CALL'},
+                   'comp': {3: 'COMP_PRESENT'}}
+        core_packed = base64.b64encode(
+            bytes((0x8c, 0x01, 10, 0x80, 0x02, 4, 1, 2, 3))).decode()
+        fixture = (
+            'pf gpud 2 w=7 t=120 d=10 tid=2 a=1 b=2 c=3\n'
+            f'pfb core w=7 n=1 abs {core_packed}\n'
+            'pfb core w=7 n=1 abs !!notbase64!!\n'
+            f'pfb core w=8 n=1 {core_packed}\n'
+            'pf gpud win w=7 t0=100 t1=200 recs=1 dropped=0 stream=1 drop=-\n'
+        )
+        with tempfile.TemporaryDirectory(prefix='pf-orphan-') as directory:
+            path = Path(directory) / 'capture.log'
+            path.write_text(fixture)
+            windows, warnings = pf.read_run(path, names, numbers)
+        self.assertEqual([(r.t, r.end, r.kind) for r in windows[7].orphans['core']],
+                         [(300, 320, 'PC')])
+        self.assertEqual(windows[7].records[0].layer, 'gpud')
+        self.assertNotIn('core', windows[7].layer_headers)
+        self.assertNotIn(8, windows)  # relative chunk without a header is not guessable
+        self.assertEqual(warnings['core pfb without matching window header'], 3)
+        self.assertEqual(warnings['invalid core pfb: invalid base64'], 1)
+        pf.normalize_windows([windows[7]], warnings)
+        lines = []
+        pf.crash_report(windows, [7], out=lines.append)
+        self.assertIn('NO HEADER received=1', '\n'.join(lines))
+
 
 
 
