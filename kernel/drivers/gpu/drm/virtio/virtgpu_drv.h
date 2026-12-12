@@ -281,6 +281,10 @@ struct virtio_gpu_device {
 	atomic64_t vblank_phase_ns;
 	spinlock_t vblank_phase_work_lock; /* serialize config IRQ enqueue with stop */
 	bool vblank_phase_work_ready;
+	/* A display-info response must not run the hotplug helpers inside the ctrlq dequeue work: the client hotplug takes clientlist_mutex, which the
+	 * fbdev's blocking commit holds while it waits for a flush fence that only this very dequeue work can signal. */
+	struct work_struct hotplug_work;
+	bool hotplug_work_ready;
 
 	struct work_struct obj_free_work;
 	spinlock_t obj_free_lock;
@@ -430,6 +434,7 @@ void virtio_gpu_cursor_ack(struct virtqueue *vq);
 void virtio_gpu_dequeue_ctrl_func(struct work_struct *work);
 void virtio_gpu_dequeue_cursor_func(struct work_struct *work);
 void virtio_gpu_notify(struct virtio_gpu_device *vgdev);
+void virtio_gpu_hotplug_work(struct work_struct *work);
 
 int
 virtio_gpu_cmd_resource_assign_uuid(struct virtio_gpu_device *vgdev,

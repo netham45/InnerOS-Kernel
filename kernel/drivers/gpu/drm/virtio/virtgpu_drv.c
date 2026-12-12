@@ -111,6 +111,8 @@ static void virtio_gpu_vblank_phase_stop(struct virtio_gpu_device *vgdev)
 	WRITE_ONCE(vgdev->vblank_phase_work_ready, false);
 	spin_unlock_irqrestore(&vgdev->vblank_phase_work_lock, flags);
 	cancel_work_sync(&vgdev->vblank_phase_work);
+	WRITE_ONCE(vgdev->hotplug_work_ready, false);
+	cancel_work_sync(&vgdev->hotplug_work);
 }
 
 static int virtio_gpu_probe(struct virtio_device *vdev)
@@ -150,6 +152,8 @@ static int virtio_gpu_probe(struct virtio_device *vdev)
 
 		atomic64_set(&vgdev->vblank_phase_ns, 0);
 		INIT_WORK(&vgdev->vblank_phase_work, virtio_gpu_vblank_phase_work);
+		INIT_WORK(&vgdev->hotplug_work, virtio_gpu_hotplug_work);
+		WRITE_ONCE(vgdev->hotplug_work_ready, true);
 		spin_lock_init(&vgdev->vblank_phase_work_lock);
 		WRITE_ONCE(vgdev->vblank_phase_work_ready, true);
 		schedule_work(&vgdev->vblank_phase_work);

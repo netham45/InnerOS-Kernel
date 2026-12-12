@@ -808,6 +808,24 @@ static void virtio_gpu_cmd_get_display_info_cb(struct virtio_gpu_device *vgdev,
 	spin_unlock(&vgdev->display_info_lock);
 	wake_up(&vgdev->resp_wq);
 
+	/*
+	 * The ctrlq dequeue work signals the flush fences of every response behind this one. drm_kms_helper_hotplug_event() takes clientlist_mutex, which
+	 * drm_client_register() holds across the fbdev's blocking initial commit, and that commit waits for a flush fence that only this work can signal:
+	 * run the hotplug helpers from their own work item (before probe finished the work is not set up: nothing is registered yet and nothing can block).
+	 */
+	if (READ_ONCE(vgdev->hotplug_work_ready)) {
+		schedule_work(&vgdev->hotplug_work);
+		return;
+	}
+	if (!drm_helper_hpd_irq_event(vgdev->ddev))
+		drm_kms_helper_hotplug_event(vgdev->ddev);
+}
+
+void virtio_gpu_hotplug_work(struct work_struct *work)
+{
+	struct virtio_gpu_device *vgdev =
+		container_of(work, struct virtio_gpu_device, hotplug_work);
+
 	if (!drm_helper_hpd_irq_event(vgdev->ddev))
 		drm_kms_helper_hotplug_event(vgdev->ddev);
 }
