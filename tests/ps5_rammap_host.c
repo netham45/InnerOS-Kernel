@@ -221,7 +221,8 @@ int main(void)
         runs[i].off = (i + 1ull) * 0x10000ull;
         runs[i].len = 1;
     }
-    CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, NSEG, &res, iov) == -E2BIG); /* 70 runs cannot back a one-page resource */
+    CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, NSEG, &res, iov) == 0 && res.ncalls == 2); /* small valid sub-page runs stay legal */
+    CHECK(ps5wl_rammap_detach(&ops, &b, &res) == 0);
     CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, PS5WL_RAMMAP_MAX_RUNS + 1u, &res, iov) == -EINVAL); /* reject count before reading descriptors */
     runs[0].off = 0; runs[0].len = PS5WL_RAMMAP_MAX_BYTES + 0x4000;                    /* over the byte budget on its own */
     CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, 1, &res, iov) == -ENOMEM);

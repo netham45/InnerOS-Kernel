@@ -337,8 +337,6 @@ int ps5wl_rammap_attach(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_
             return -ENOMEM;
         backing_bytes += runs[i].len;
     }
-    if (nruns > (backing_bytes + 4095u) / 4096u)
-        return -E2BIG;
     seg = malloc(sizeof(*seg) * (size_t)nruns);
     segva = malloc(sizeof(*segva) * (size_t)nruns);
     if (seg == NULL || segva == NULL) {

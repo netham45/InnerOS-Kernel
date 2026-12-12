@@ -84,7 +84,7 @@ struct ps5wl_rammap_res {           /* what one attached resource holds (zero-in
 /*
  * Map the runs of ONE resource: the runs are rounded out to 16 KiB groups, runs that touch or overlap (in order) share a segment, segments are mapped read-write in calls of at most PS5WL_RAMMAP_CALL_SEGS, each call at the first free
  * VA of the arena. iov[i] (nruns entries, caller-owned) = the address of run i's first byte. Everything is checked BEFORE the first call: runs (len != 0, off + len <= ram_bytes,
- * overflow-safe, nruns <= ceil(backing bytes / 4 KiB) <= PS5WL_RAMMAP_MAX_RUNS), mapped bytes + b->bytes <= PS5WL_RAMMAP_MAX_BYTES and live maps + calls <=
+ * overflow-safe, nruns <= 1 GiB / 4 KiB, backing bytes <= 1 GiB), mapped bytes + b->bytes <= PS5WL_RAMMAP_MAX_BYTES and live maps + calls <=
  * PS5WL_RAMMAP_MAX_LIVE_MAPS (-ENOMEM). The segment table is allocated to the validated run count; each ctl call still has at most 64 segments. VA space and page tables
  * are checked per call. On failure, only calls whose rollback UNMAP fails stay charged and in `res` (live=1).
  * No returned iov is usable on failure.
