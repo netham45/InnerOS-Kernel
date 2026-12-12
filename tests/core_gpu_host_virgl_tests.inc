@@ -1963,6 +1963,22 @@ static void test_virgl_ctrlq_all_answered(void)
     CHECK(c_ctx_create(71, 2) == VR_OK);
     ctrlq_round(71, -1, 2, 4);
     CHECK(c_ctx_destroy(71) == VR_OK);
+    /* the watch that follows a finished stream cannot be armed: the context is lost, and the submit (not in any ring) is still answered */
+    CHECK(c_ctx_create(72, 2) == VR_OK);
+    {
+        struct vreq r[3];
+        u32 noop = 0, used;
+        int i;
+
+        for (i = 0; i < 3; i++)
+            r[i] = c_submit_post(72, 0, 0, 0, &noop, sizeof(noop), sizeof(noop), 1);
+        __atomic_store_n(&g_kq_add_fail, 1, __ATOMIC_SEQ_CST);
+        for (i = 0; i < 3; i++)
+            CHECK(vg_wait(&r[i], &used, 8000) == 0);
+        __atomic_store_n(&g_kq_add_fail, 0, __ATOMIC_SEQ_CST);
+    }
+    CHECK(ctrlq_outstanding() == 0);
+    CHECK(c_ctx_destroy(72) == VR_OK);
     CHECK(ctrlq_outstanding() == 0);
     gpu_down();
     check_baseline("virgl-ctrlq-all-answered");
