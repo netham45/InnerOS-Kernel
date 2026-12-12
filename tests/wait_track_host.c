@@ -59,13 +59,14 @@ static void test_basic(void)
     lkl_wait_track_add(&a);
     __atomic_store_n(&fake_tsc, 5000, __ATOMIC_RELAXED);
     lkl_wait_track_add(&b);
-    lkl_wait_track_add(&a);                             /* queued already: the older stamp (1000) stays */
+    __atomic_store_n(&fake_tsc, 3000, __ATOMIC_RELAXED);
+    lkl_wait_track_add(&a);                             /* queued already (a leftover): the stamp restarts at 3000 */
     __atomic_store_n(&fake_tsc, 9000, __ATOMIC_RELAXED);
-    CHECK(lkl_wait_track_snapshot(&s, 0, 0) == 0 && s.tracked == 2 && s.over == 2 && s.count == 2 && s.now_tsc == 9000 && s.max_age_tsc == 8000);
+    CHECK(lkl_wait_track_snapshot(&s, 0, 0) == 0 && s.tracked == 2 && s.over == 2 && s.count == 2 && s.now_tsc == 9000 && s.max_age_tsc == 6000);
     {
         int ia = s.e[0].pid == 1234 ? 0 : 1, ib = 1 - ia;
 
-        CHECK(s.e[ia].pid == 1234 && s.e[ia].tgid == 123 && s.e[ia].cpu == 3 && s.e[ia].age_tsc == 8000 && strcmp(s.e[ia].comm, "kwin_wayland") == 0);
+        CHECK(s.e[ia].pid == 1234 && s.e[ia].tgid == 123 && s.e[ia].cpu == 3 && s.e[ia].age_tsc == 6000 && strcmp(s.e[ia].comm, "kwin_wayland") == 0);
         CHECK(s.e[ib].pid == 77 && s.e[ib].age_tsc == 4000 && strcmp(s.e[ib].comm, "QThread") == 0);
     }
     CHECK(lkl_wait_track_snapshot(&s, 5000, 0) == 0 && s.tracked == 2 && s.over == 1 && s.count == 1 && s.e[0].pid == 1234);   /* threshold */
@@ -174,6 +175,37 @@ static void test_window_and_drop(void)
     CHECK(lkl_wait_track_snapshot(&s, 0, 0) == 0 && s.tracked == 0);
 }
 
+/* Refreshing one pid's leftover entry must not touch its probe-window neighbours, and a delete + other-pid add after it must land in a free slot, never on the refreshed one. */
+static void test_refresh_collision(void)
+{
+    struct lkl_wait_track_snap s;
+    struct task_struct t[3];
+    int pids[3], i, seen_a = 0, seen_b = 0, seen_c = 0;
+
+    CHECK(same_window(500, pids, 3) == 3);
+    for (i = 0; i < 3; i++)
+        t[i] = mk(pids[i], i == 0 ? "A" : i == 1 ? "B" : "C", i);
+    __atomic_store_n(&fake_tsc, 1000, __ATOMIC_RELAXED);
+    lkl_wait_track_add(&t[0]);
+    lkl_wait_track_add(&t[1]);
+    __atomic_store_n(&fake_tsc, 7000, __ATOMIC_RELAXED);
+    lkl_wait_track_add(&t[0]);                       /* refresh A (leftover) */
+    lkl_wait_track_del(&t[1]);                       /* B leaves */
+    lkl_wait_track_add(&t[2]);                       /* C reuses B's slot, not A's */
+    __atomic_store_n(&fake_tsc, 9000, __ATOMIC_RELAXED);
+    CHECK(lkl_wait_track_snapshot(&s, 0, 0) == 0 && s.tracked == 2 && s.count == 2);
+    for (i = 0; i < (int)s.count; i++) {
+        if (s.e[i].pid == (u32)pids[0]) { seen_a++; CHECK(strcmp(s.e[i].comm, "A") == 0 && s.e[i].age_tsc == 2000 && s.e[i].cpu == 0); }
+        if (s.e[i].pid == (u32)pids[2]) { seen_c++; CHECK(strcmp(s.e[i].comm, "C") == 0 && s.e[i].age_tsc == 2000 && s.e[i].cpu == 2); }
+        if (s.e[i].pid == (u32)pids[1])
+            seen_b++;
+    }
+    CHECK(seen_a == 1 && seen_c == 1 && seen_b == 0);
+    lkl_wait_track_del(&t[0]);
+    lkl_wait_track_del(&t[2]);
+    CHECK(lkl_wait_track_snapshot(&s, 0, 0) == 0 && s.tracked == 0);
+}
+
 static void test_rotation(void)
 {
     struct lkl_wait_track_snap s;
@@ -278,6 +310,7 @@ int main(void)
     test_sleep_after_wake();
     test_aba();
     test_window_and_drop();
+    test_refresh_collision();
     test_rotation();
     test_concurrent();
     printf("wait_track_host: %d checks, %d failures\n", checks, failures);

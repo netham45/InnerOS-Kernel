@@ -63,8 +63,12 @@ void lkl_wait_track_add(struct task_struct *p)
 
 		if (READ_ONCE(s->pid) == pid) {
 			/* Present already.  Every correct pairing deletes before it adds again, so this is a leftover of a path that stopped waiting without a delete: the task is
-			 * queued NOW, restart its stamp instead of reporting the age of a wait that ended long ago. */
+			 * queued NOW, restart its stamp instead of reporting the age of a wait that ended long ago.  Own the slot first (pid -> RESERVED): the sequence number only
+			 * excludes readers, and a concurrent del of this pid could free the slot for another pid's add while we rewrite it. */
+			if (cmpxchg(&s->pid, pid, LKL_WT_RESERVED) != pid)
+				break;			/* deleted under us: insert as a new entry below */
 			lkl_wt_fill(s, p);
+			smp_store_release(&s->pid, pid);
 			return;
 		}
 	}
