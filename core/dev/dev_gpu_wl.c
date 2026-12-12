@@ -36,6 +36,7 @@
 #include "dev_gpu.h"
 #include "lkl_target.h"
 #include "lkl_ft.h"
+#include "lkl_mw.h"
 
 extern int lkl_printf(const char *fmt, ...);
 
