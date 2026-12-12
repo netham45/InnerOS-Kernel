@@ -111,7 +111,7 @@ static void virtio_gpu_vblank_phase_stop(struct virtio_gpu_device *vgdev)
 	WRITE_ONCE(vgdev->vblank_phase_work_ready, false);
 	spin_unlock_irqrestore(&vgdev->vblank_phase_work_lock, flags);
 	cancel_work_sync(&vgdev->vblank_phase_work);
-	WRITE_ONCE(vgdev->hotplug_work_ready, false);
+	WRITE_ONCE(vgdev->hotplug_work_stopped, true);
 	cancel_work_sync(&vgdev->hotplug_work);
 }
 

@@ -813,6 +813,8 @@ static void virtio_gpu_cmd_get_display_info_cb(struct virtio_gpu_device *vgdev,
 	 * drm_client_register() holds across the fbdev's blocking initial commit, and that commit waits for a flush fence that only this work can signal:
 	 * run the hotplug helpers from their own work item (before probe finished the work is not set up: nothing is registered yet and nothing can block).
 	 */
+	if (READ_ONCE(vgdev->hotplug_work_stopped))
+		return;
 	if (READ_ONCE(vgdev->hotplug_work_ready)) {
 		schedule_work(&vgdev->hotplug_work);
 		return;

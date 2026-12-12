@@ -104,14 +104,14 @@ def steps(s, mutant=None):
         n = s.copy(); n.owner = 2; n.handoffs = 0; n.h = 1; out.append(("H:take token", n))
     elif s.h == 1:
         n = s.copy()
-        if n.events and mutant != "handoff_no_drain":
+        if n.events and mutant != "handoff_no_drain_no_notify":
             n.events = 0; n.ran += 1
         n.h = 2; out.append(("H:drain", n))
     elif s.h == 2:
         n = s.copy(); n.owner = 0; n.h = 3; out.append(("H:release", n))
     elif s.h == 3:
         n = s.copy()
-        if mutant != "handoff_no_drain":
+        if mutant != "handoff_no_drain_no_notify":
             maybe_wake_idle(n)
         n.h = 4; out.append(("H:release_notify", n))
     return out
@@ -147,7 +147,7 @@ def main():
             print("   ", " -> ".join(t))
         failed += bool(bad)
     # the model must be able to see a lost wake: each broken variant has to produce one
-    for mutant, handoffs in (("no_release_recheck", 0), ("handoff_no_drain", 1)):
+    for mutant, handoffs in (("no_release_recheck", 0), ("handoff_no_drain_no_notify", 1)):
         n, bad = explore(handoffs, mutant)
         print(f"mutant {mutant}: {len(bad)} lost-wake schedules ({n} states)")
         if not bad:

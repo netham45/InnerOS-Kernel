@@ -63,7 +63,8 @@ class SourceContract(unittest.TestCase):
         self.assertLess(probe.index("hotplug_work_ready, true"), probe.index("drm_dev_register"))
         self.assertLess(probe.index("hotplug_work_ready, true"), probe.index("drm_fbdev_shmem_setup"))
         stop = function(DRV, "virtio_gpu_vblank_phase_stop")
-        self.assertLess(stop.index("hotplug_work_ready, false"), stop.index("cancel_work_sync(&vgdev->hotplug_work)"))
+        self.assertLess(stop.index("hotplug_work_stopped, true"), stop.index("cancel_work_sync(&vgdev->hotplug_work)"))
+        self.assertNotIn("hotplug_work_ready, false", stop)
 
 
 class LockCycleModel(unittest.TestCase):

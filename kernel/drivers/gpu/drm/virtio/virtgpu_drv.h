@@ -285,6 +285,7 @@ struct virtio_gpu_device {
 	 * fbdev's blocking commit holds while it waits for a flush fence that only this very dequeue work can signal. */
 	struct work_struct hotplug_work;
 	bool hotplug_work_ready;
+	bool hotplug_work_stopped;	/* teardown: drop display-info hotplug events (never fall back to the inline path) */
 
 	struct work_struct obj_free_work;
 	spinlock_t obj_free_lock;
