@@ -3,6 +3,7 @@
 #define WT_STUB_LINUX_TYPES_H
 #include <stdint.h>
 #include <stddef.h>
+#include <stdbool.h>
 typedef uint32_t u32;
 typedef uint64_t u64;
 #endif

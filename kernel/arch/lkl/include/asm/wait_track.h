@@ -40,9 +40,11 @@ struct lkl_wait_track_snap {
 #ifdef CONFIG_SCHED_INFO
 void lkl_wait_track_add(struct task_struct *p);
 void lkl_wait_track_del(struct task_struct *p);
+void lkl_wait_track_switch(struct task_struct *prev, bool prev_waits, struct task_struct *next, bool next_is_idle);
 #else
 static inline void lkl_wait_track_add(struct task_struct *p) { }
 static inline void lkl_wait_track_del(struct task_struct *p) { }
+static inline void lkl_wait_track_switch(struct task_struct *prev, bool prev_waits, struct task_struct *next, bool next_is_idle) { }
 #endif
 
 /* Counts (tracked, over, max_age, dropped) always cover the whole table; entries are the overdue ones found in slots [start, end).  When all LKL_WAIT_TRACK_MAX entries are filled,

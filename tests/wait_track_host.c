@@ -77,6 +77,48 @@ static void test_basic(void)
     CHECK(lkl_wait_track_snapshot(&s, 0, 0) == 0 && s.tracked == 0);
 }
 
+/* The console false positive: a task is woken (enqueued: add), arrives on a CPU (switch: del), runs, and goes to sleep.  Every way it can stop being runnable must leave the table:
+ * the ordinary sleep (dequeue_task: del), the direct block (del before __block_task), and a native endpoint that was parked (TASK_RUNNING, off the runqueue) when it was switched out
+ * - the switch must not add it at all.  Also a leftover entry (a path that stopped waiting without a delete) is restarted, not aged, by the next add. */
+static void test_sleep_after_wake(void)
+{
+    struct lkl_wait_track_snap s;
+    struct task_struct sl = mk(259, "systemd-resolve", 2), other = mk(300, "kwin_wayland", 1), parked = mk(593, "accounts-daemon", 3), idle = mk(0, "swapper/1", 1);
+
+    /* wake -> arrive -> sleep (dequeue): gone */
+    __atomic_store_n(&fake_tsc, 1000, __ATOMIC_RELAXED);
+    lkl_wait_track_add(&sl);                                      /* enqueue_task */
+    lkl_wait_track_switch(&other, true, &sl, false);              /* prepare_task_switch: other is preempted and waits, sl arrives */
+    __atomic_store_n(&fake_tsc, 400000, __ATOMIC_RELAXED);
+    CHECK(lkl_wait_track_snapshot(&s, 0, 0) == 0 && s.tracked == 1 && s.e[0].pid == 300);   /* only the preempted task waits; the sleeper is not in the table */
+    lkl_wait_track_del(&sl);                                      /* sleeps: dequeue_task / direct block */
+    lkl_wait_track_switch(&sl, false, &other, false);             /* sl blocked (not running): it never enters; other arrives */
+    CHECK(lkl_wait_track_snapshot(&s, 0, 0) == 0 && s.tracked == 0 && s.over == 0);
+
+    /* a parked endpoint (TASK_RUNNING, off the rq) switched out: not added; its later direct block deletes nothing and leaves nothing */
+    lkl_wait_track_switch(&parked, false, &sl, false);
+    CHECK(lkl_wait_track_snapshot(&s, 0, 0) == 0 && s.tracked == 0);
+    lkl_wait_track_del(&parked);
+    CHECK(lkl_wait_track_snapshot(&s, 0, 0) == 0 && s.tracked == 0);
+
+    /* the idle task is never tracked, as prev or as next */
+    lkl_wait_track_switch(&idle, false, &other, false);
+    lkl_wait_track_switch(&other, true, &idle, true);
+    CHECK(lkl_wait_track_snapshot(&s, 0, 0) == 0 && s.tracked == 1 && s.e[0].pid == 300);
+    lkl_wait_track_del(&other);
+
+    /* leftover entry: restarted by the next add, so a later wait never inherits the age of an old one */
+    __atomic_store_n(&fake_tsc, 1000, __ATOMIC_RELAXED);
+    lkl_wait_track_add(&sl);
+    __atomic_store_n(&fake_tsc, 900000, __ATOMIC_RELAXED);
+    lkl_wait_track_add(&sl);                                      /* the first wait ended without a delete */
+    __atomic_store_n(&fake_tsc, 900100, __ATOMIC_RELAXED);
+    CHECK(lkl_wait_track_snapshot(&s, 0, 0) == 0 && s.tracked == 1 && s.e[0].age_tsc == 100 && s.over == 1);
+    CHECK(lkl_wait_track_snapshot(&s, 1000, 0) == 0 && s.tracked == 1 && s.over == 0);
+    lkl_wait_track_del(&sl);
+    CHECK(lkl_wait_track_snapshot(&s, 0, 0) == 0 && s.tracked == 0);
+}
+
 static void test_aba(void)
 {
     struct lkl_wait_track_snap s;
@@ -233,6 +275,7 @@ static void test_concurrent(void)
 int main(void)
 {
     test_basic();
+    test_sleep_after_wake();
     test_aba();
     test_window_and_drop();
     test_rotation();

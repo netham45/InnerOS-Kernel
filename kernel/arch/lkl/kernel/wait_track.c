@@ -34,6 +34,23 @@ static inline u32 lkl_wt_hash(u32 pid)
 	return (pid * 0x9E3779B1u) >> (32 - 9);	/* 9 bits = LKL_WT_SLOTS */
 }
 
+/* Rewrite the payload of a slot under the sequence protocol (odd while rewriting, even + release when stable).  The caller owns the slot: either it just reserved it, or the slot is
+ * this pid's and add/del of one pid are serialised by its runqueue lock. */
+static void lkl_wt_fill(struct lkl_wt_slot *s, struct task_struct *p)
+{
+	u32 seq = READ_ONCE(s->seq);
+	unsigned int c;
+
+	WRITE_ONCE(s->seq, seq + 1);
+	smp_wmb();
+	WRITE_ONCE(s->tgid, (u32)READ_ONCE(p->tgid));
+	WRITE_ONCE(s->cpu, (u32)task_cpu(p));
+	WRITE_ONCE(s->tsc, lkl_cpu_acct_tsc());
+	for (c = 0; c < sizeof(s->comm); c++)
+		WRITE_ONCE(s->comm[c], READ_ONCE(p->comm[c]));
+	smp_store_release(&s->seq, seq + 2);
+}
+
 void lkl_wait_track_add(struct task_struct *p)
 {
 	u32 pid = (u32)READ_ONCE(p->pid), h, i;
@@ -41,31 +58,36 @@ void lkl_wait_track_add(struct task_struct *p)
 	if (!pid)					/* idle tasks and the boot swapper */
 		return;
 	h = lkl_wt_hash(pid);
-	for (i = 0; i < LKL_WT_PROBE; i++)
-		if (READ_ONCE(lkl_wt[(h + i) & (LKL_WT_SLOTS - 1)].pid) == pid)
-			return;				/* queued already: keep the older stamp */
 	for (i = 0; i < LKL_WT_PROBE; i++) {
 		struct lkl_wt_slot *s = &lkl_wt[(h + i) & (LKL_WT_SLOTS - 1)];
-		unsigned int c;
+
+		if (READ_ONCE(s->pid) == pid) {
+			/* Present already.  Every correct pairing deletes before it adds again, so this is a leftover of a path that stopped waiting without a delete: the task is
+			 * queued NOW, restart its stamp instead of reporting the age of a wait that ended long ago. */
+			lkl_wt_fill(s, p);
+			return;
+		}
+	}
+	for (i = 0; i < LKL_WT_PROBE; i++) {
+		struct lkl_wt_slot *s = &lkl_wt[(h + i) & (LKL_WT_SLOTS - 1)];
 
 		if (READ_ONCE(s->pid) != 0 || cmpxchg(&s->pid, 0, LKL_WT_RESERVED) != 0)
 			continue;
-		{
-			u32 seq = READ_ONCE(s->seq);
-
-			WRITE_ONCE(s->seq, seq + 1);
-			smp_wmb();
-			WRITE_ONCE(s->tgid, (u32)READ_ONCE(p->tgid));
-			WRITE_ONCE(s->cpu, (u32)task_cpu(p));
-			WRITE_ONCE(s->tsc, lkl_cpu_acct_tsc());
-			for (c = 0; c < sizeof(s->comm); c++)
-				WRITE_ONCE(s->comm[c], READ_ONCE(p->comm[c]));
-			smp_store_release(&s->seq, seq + 2);
-		}
+		lkl_wt_fill(s, p);
 		smp_store_release(&s->pid, pid);
 		return;
 	}
 	atomic64_inc(&lkl_wt_dropped);
+}
+
+/* prepare_task_switch(): prev leaves the CPU, next arrives.  prev waits for a CPU only when it is still queued (on_rq) and runnable: a native endpoint that is "parked" (running
+ * outside Linux; SMP removes it from the runqueue but leaves it TASK_RUNNING) is neither, and must not enter the table. */
+void lkl_wait_track_switch(struct task_struct *prev, bool prev_waits, struct task_struct *next, bool next_is_idle)
+{
+	if (prev_waits)
+		lkl_wait_track_add(prev);
+	if (!next_is_idle)
+		lkl_wait_track_del(next);
 }
 
 void lkl_wait_track_del(struct task_struct *p)

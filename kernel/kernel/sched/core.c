@@ -5527,11 +5527,10 @@ prepare_task_switch(struct rq *rq, struct task_struct *prev,
 	kcov_prepare_switch(prev);
 	sched_info_switch(rq, prev, next);
 #ifdef CONFIG_SCHED_INFO
-	/* sched_info_switch(): prev departs (and is queued again when still runnable), next arrives. */
-	if (prev != rq->idle && task_is_running(prev))
-		lkl_wait_track_add(prev);
-	if (next != rq->idle)
-		lkl_wait_track_del(next);
+	/* sched_info_switch(): prev departs (and is queued again when still runnable), next arrives.  A native endpoint parked outside Linux is TASK_RUNNING but off the runqueue
+	 * (on_rq == 0): it waits for nobody, and the direct block below would never delete it. */
+	lkl_wait_track_switch(prev, prev != rq->idle && task_is_running(prev) && READ_ONCE(prev->on_rq) &&
+			      !READ_ONCE(prev->thread.ext_user_parked), next, next == rq->idle);
 #endif
 	perf_event_task_sched_out(prev, next);
 	rseq_preempt(prev);
@@ -7764,6 +7763,7 @@ static bool __sched lkl_try_direct_block(struct task_struct *p PF_SITE_DECL)
 	p->sched_contributes_to_load = (state & TASK_UNINTERRUPTIBLE) &&
 		!(state & (TASK_NOLOAD | TASK_FROZEN));
 	lkl_sched_unpark(p);
+	lkl_wait_track_del(p);		/* a direct block leaves the runqueue without dequeue_task() */
 	__block_task(rq, p);
 #ifdef CONFIG_PSI
 	if (!static_branch_likely(&psi_disabled)) {
