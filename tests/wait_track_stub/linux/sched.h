@@ -24,7 +24,8 @@ struct task_struct {
 #define cmpxchg(ptr, o, n) __sync_val_compare_and_swap((ptr), (o), (n))
 #define smp_load_acquire(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define smp_store_release(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
-#define smp_rmb() __atomic_thread_fence(__ATOMIC_ACQUIRE)
+static int wt_stub_fence_word;
+#define smp_rmb() ((void)__atomic_load_n(&wt_stub_fence_word, __ATOMIC_ACQUIRE))	/* every shared access in the tracker is atomic, so an acquire load stands in for the read barrier (and TSAN accepts it) */
 typedef struct { long long v; } atomic64_t;
 #define ATOMIC64_INIT(i) { (i) }
 #define atomic64_inc(a) ((void)__atomic_fetch_add(&(a)->v, 1, __ATOMIC_RELAXED))
