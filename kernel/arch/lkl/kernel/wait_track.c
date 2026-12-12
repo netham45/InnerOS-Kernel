@@ -121,6 +121,9 @@ lkl_wait_track_snapshot(struct lkl_wait_track_snap *out, u64 min_age_tsc, u32 st
 			e.cpu = READ_ONCE(s->cpu);
 			e.pad = 0;
 			tsc = READ_ONCE(s->tsc);
+#ifdef LKL_WAIT_TRACK_TEST_HOOK
+			LKL_WAIT_TRACK_TEST_HOOK(n);		/* host test only: a writer interleaves between the payload reads */
+#endif
 			for (c = 0; c < sizeof(e.comm); c++)
 				e.comm[c] = READ_ONCE(s->comm[c]);
 			smp_rmb();

@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+static void wt_test_hook(unsigned int n);
+#define LKL_WAIT_TRACK_TEST_HOOK(n) wt_test_hook(n)
 #include "../kernel/arch/lkl/kernel/wait_track.c"
 
 static int checks, failures;
@@ -25,6 +27,23 @@ static struct task_struct mk(int pid, const char *comm, int cpu)
     t.cpu = cpu;
     snprintf(t.comm, sizeof(t.comm), "%s", comm);
     return t;
+}
+
+/* ABA: between the snapshot's payload reads (after tsc, before comm) the same pid is deleted and queued again with another stamp, comm and cpu.  Without the per-slot sequence the
+ * snapshot would return the OLD stamp with the NEW comm (a mixed generation) because pid equality still holds; with it the slot is skipped and the next snapshot sees the new generation. */
+static struct task_struct *hook_victim, *hook_new;
+static int hook_fired;
+static u32 hook_seq_before, hook_seq_after;
+static void wt_test_hook(unsigned int n)
+{
+    if (!hook_victim || hook_fired)
+        return;
+    hook_fired = 1;
+    hook_seq_before = lkl_wt[n].seq;
+    lkl_wait_track_del(hook_victim);
+    __atomic_store_n(&fake_tsc, 3500, __ATOMIC_RELAXED);
+    lkl_wait_track_add(hook_new);
+    hook_seq_after = lkl_wt[n].seq;
 }
 
 static void test_basic(void)
@@ -55,6 +74,28 @@ static void test_basic(void)
     lkl_wait_track_del(&a);                             /* deleting twice is harmless */
     CHECK(lkl_wait_track_snapshot(&s, 0, 0) == 0 && s.tracked == 1 && s.e[0].pid == 77);
     lkl_wait_track_del(&b);
+    CHECK(lkl_wait_track_snapshot(&s, 0, 0) == 0 && s.tracked == 0);
+}
+
+static void test_aba(void)
+{
+    struct lkl_wait_track_snap s;
+    struct task_struct old = mk(4242, "oldcomm", 1), young = mk(4242, "newcomm", 5);
+
+    __atomic_store_n(&fake_tsc, 1000, __ATOMIC_RELAXED);
+    lkl_wait_track_add(&old);
+    __atomic_store_n(&fake_tsc, 3000, __ATOMIC_RELAXED);
+    hook_victim = &old;
+    hook_new = &young;
+    hook_fired = 0;
+    CHECK(lkl_wait_track_snapshot(&s, 0, 0) == 0);
+    hook_victim = NULL;
+    CHECK(hook_fired == 1 && hook_seq_after == hook_seq_before + 2);       /* the slot really was rewritten: same pid, next generation */
+    CHECK(s.count == 0 && s.tracked == 0);                                /* the torn candidate was dropped, not returned half old / half new */
+    __atomic_store_n(&fake_tsc, 5000, __ATOMIC_RELAXED);
+    CHECK(lkl_wait_track_snapshot(&s, 0, 0) == 0 && s.tracked == 1 && s.count == 1);
+    CHECK(s.e[0].pid == 4242 && s.e[0].cpu == 5 && s.e[0].tgid == 424 && strcmp(s.e[0].comm, "newcomm") == 0 && s.e[0].age_tsc == 5000 - 3500);   /* one coherent generation: the new stamp, comm and cpu */
+    lkl_wait_track_del(&young);
     CHECK(lkl_wait_track_snapshot(&s, 0, 0) == 0 && s.tracked == 0);
 }
 
@@ -192,6 +233,7 @@ static void test_concurrent(void)
 int main(void)
 {
     test_basic();
+    test_aba();
     test_window_and_drop();
     test_rotation();
     test_concurrent();
