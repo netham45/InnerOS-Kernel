@@ -6,6 +6,9 @@ missed wake.  Count it per wait site with the delay it cost, surface it in the p
 Files: `core/host/lkl_mw.h` + `core/host/host_mw.c` (counters, in `CORE_SOURCES` next to `host_ft.c`), `core/target/ps5/ps5_mw_stats.c` (`ps5_mw_stats_line()`, PS5 block of `core.mk`),
 host tests `tests/core_mw_host.{c,py}` and the additions to `tests/core_host_ops_host.c` / `tests/core_host_mock.h`.
 
+Sleeps that are still going (a lost wake that never ends in a timeout or a signal) and tasks that were woken onto a guest runqueue but never run are covered by the independent wake watchdog:
+docs/PS5_WAKE_WATCHDOG.md (`ps5: wakewd ...`).
+
 ## Counters (lkl_mw.h)
 
 One static table of `LKL_MW_SITES` (64) sites, all-zero at load (RESET zeroes it with every cached site id).  Hooks are O(1) atomic adds: no lock, no allocation, no printing, any thread
