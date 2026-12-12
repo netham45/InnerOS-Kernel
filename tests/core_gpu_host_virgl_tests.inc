@@ -4096,6 +4096,37 @@ static void test_retirement_fail_closed(void)
     }
 }
 
+/* A retirement whose proof is refused stays unanswered and keeps its resource pinned (test_retirement_fail_closed), but it must not take the rest of its context with it:
+ * the jobs that arrive for the same context afterwards (and the ones already parked behind it) are answered.  pf58: 87 requests of one context sat behind one refused UNREF. */
+static void test_retirement_held_does_not_block_context(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    struct { struct vh h; u32 id, pad; } un;
+    struct vreq held, behind[4];
+    u32 noop = 0, used;
+    int i;
+
+    gc.flags = LKL_GPU_F_VIRGL;
+    srv_reset();
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(c_ctx_create(61, 2) == VR_OK);
+    CHECK(virgl_create(7760, SF_XRGB, 16, 8) == VR_OK && c_res(VC_ATTACH, 61, 7760) == VR_OK);
+    __atomic_store_n(&S.retire_fault, 1, __ATOMIC_SEQ_CST);              /* REFUSED */
+    mkh(&un.h, VC_UNREF, 0, 0, 61, 0); un.id = 7760; un.pad = 0;
+    held = vg_post(&un, sizeof(un), NULL, 0, 24);
+    for (i = 0; i < 4; i++)
+        behind[i] = c_submit_post(61, 0, 0, 0, &noop, sizeof(noop), sizeof(noop), 1);
+    for (i = 0; i < 4; i++)
+        CHECK(vg_wait(&behind[i], &used, 3000) == 0 && resp_type(&behind[i]) == VR_OK);
+    CHECK(c_submit(61, 0, 0, &noop, sizeof(noop)) == VR_OK);
+    CHECK(!vq_done(0, held.head));                                       /* the pages are not returned without proof */
+    vq_reap(0);
+    CHECK((u16)(g_vq[0].avail_idx - g_vq[0].last_used) == 1);            /* only the refused UNREF is still owed */
+    gpu_down();
+    check_baseline("retirement-held-context");
+}
+
 /* Rank 5 of the performance review: a stream with several in-place transfers is ONE submit (the transfers read / write the guest pages when vrend runs them: nothing is done between them, so the stream is not
  * split), and the server's TRANSFER_LAYOUT answer, a function of (resource, level, box, strides), is asked once per shape (not once per transfer) and never survives the resource's UNREF. */
 static void test_inplace_stream_single_submit(void)

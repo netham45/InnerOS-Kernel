@@ -701,6 +701,14 @@ retire_tick(struct gpu_dev *g)
         } else {
             if (!j->ret_failed || j->ret_ops != 0)
                 retire_wake_before(g, now + GPU_RETIRE_RETRY_MS);
+            if (j->ret_failed && j->ret_ops == 0 && j->ret_head != NULL) {
+                /* The proof can never come: this job stays unanswered and its resource pinned (the guest must not get its pages back), but the jobs
+                 * parked behind it must not wait with it.  They run again; the ones that name the pinned resource park on it again (retire_depends). */
+                struct gpu_job *h = j->ret_head, *t = j->ret_tail;
+
+                j->ret_head = j->ret_tail = NULL;
+                replay_jobs(g, h, t);
+            }
             at = &j->ret_next;
         }
     }
@@ -780,6 +788,8 @@ retire_depends(struct gpu_dev *g, struct gpu_job *j)
     for (q = g->retire_head; dep == NULL && q != NULL; q = q->ret_next) {
         const struct gpu_res *qr = q->ret_res;
 
+        if (q->ret_failed && q->ret_ops == 0)
+            continue;                                /* held for good: only a job that names its resource waits (r->retiring above), never the rest of the context */
         if ((c != NULL && q->hdr.ctx_id == c->id && q->order < j->order) ||
             (c != NULL && qr != NULL && res_has_import(qr, ctx_slot(g, c)) &&
              (j->hdr.type == VGPU_CMD_SUBMIT_3D || j->hdr.type == VGPU_CMD_CTX_DESTROY)) ||

@@ -142,7 +142,7 @@ static void
 gpu_trace_outstanding(struct gpu_dev *g, u32 outst, const struct dev_vq_peek *pk)
 {
     struct gpu_job *hj;
-    u32 dq = 0, inq = 0, stp = 0, ringp = 0, vsj = 0, ci, ri;
+    u32 dq = 0, inq = 0, stp = 0, ringp = 0, vsj = 0, ret = 0, retf = 0, retp = 0, anc = 0, tl0 = 0, scw = 0, ci, ri;
 
     for (ci = 0; ci < GPU_CTX_TABLE; ci++) {
         struct gpu_ctx *hc = &g->ctx[ci];
@@ -161,8 +161,24 @@ gpu_trace_outstanding(struct gpu_dev *g, u32 outst, const struct dev_vq_peek *pk
     for (hj = g->in_head; hj != NULL; hj = hj->next)
         inq++;
     lkl_host_hlock_unlock(g->lock);
-    lkl_printf("ps5: gpu ctrlq outstanding=%u (avail=%u last_avail=%u used=%u) held: dq=%u status_pending=%u vs_jobs=%u ring_jobs=%u inbox=%u\n",
-               outst, pk->avail_idx, pk->last_avail, pk->used_idx, dq, stp, vsj, ringp, inq);
+    for (hj = g->retire_head; hj != NULL; hj = hj->ret_next) {      /* retirements waiting for their proof (or held for good) and the jobs parked behind them */
+        struct gpu_job *p;
+
+        ret++;
+        retf += hj->ret_failed;
+        for (p = hj->ret_head; p != NULL; p = p->next)
+            retp++;
+    }
+    for (hj = g->anchor_head; hj != NULL; hj = hj->next)
+        anc++;
+    for (hj = g->sc.tl0_head; hj != NULL; hj = hj->tnext)
+        tl0++;
+    for (hj = g->sc.wait_head; hj != NULL; hj = hj->snext)
+        scw++;
+    for (hj = g->sc.infl_head; hj != NULL; hj = hj->snext)
+        scw++;
+    lkl_printf("ps5: gpu ctrlq outstanding=%u (avail=%u last_avail=%u used=%u) held: dq=%u status_pending=%u vs_jobs=%u ring_jobs=%u inbox=%u retire=%u(held=%u) retire_parked=%u anchor_parked=%u tl0=%u sc=%u\n",
+               outst, pk->avail_idx, pk->last_avail, pk->used_idx, dq, stp, vsj, ringp, inq, ret, retf, retp, anc, tl0, scw);
 }
 
 static void
