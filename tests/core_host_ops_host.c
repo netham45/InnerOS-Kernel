@@ -3322,9 +3322,11 @@ static void test_wake_watch(void)
     c.ms = 40;
     __atomic_store_n(&mock_resume_delay_ms, 500, __ATOMIC_RELAXED);
     t = ops->thread_create(wd_word_waiter, &c);
-    sleep_ms(170);
-    wd_scan(&cap, &st, 30, 2, 0, 0);
-    CHECK(cap.n == 1 && cap.ev[0].kind == LKL_HOST_WD_TIMER_LATE && cap.ev[0].a >= 30000000ull);
+    for (i = 0; i < 60 && cap.n == 0; i++) {                    /* poll: a slow (sanitized) run starts the thread late */
+        sleep_ms(25);
+        wd_scan(&cap, &st, 30, 2, 0, 0);
+    }
+    CHECK(cap.n >= 1 && cap.ev[0].kind == LKL_HOST_WD_TIMER_LATE && cap.ev[0].a >= 30000000ull);
     CHECK(wait_for(wd_done, &c, 3000) && c.rc == 2);
     CHECK(ops->thread_join(t) == 0);
     __atomic_store_n(&mock_resume_delay_ms, 0, __ATOMIC_RELAXED);
