@@ -63,6 +63,12 @@ def stream(port):
                 with socket.create_connection((HOST, port), timeout=1) as conn:
                     record(port, state="connected", attempt=attempts, data_bytes=path.stat().st_size)
                     conn.settimeout(1)
+                    # A console reboot leaves this side half-open with no FIN;
+                    # keepalive detects the dead peer so the next session reconnects.
+                    conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 5)
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 2)
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 5)
                     last_data = 0
                     last_report = time.monotonic()
                     while not stop.is_set():
