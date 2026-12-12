@@ -738,7 +738,7 @@ static void *wm_main(void *unused)
                     WM.zci[si].pend = 0;
                     WM.zci[si].due = 0;
                     wm_ev(WM.zci[si].id, 0, 1, sq, 0, 0, 0);          /* ps5_zc_image.done(seq) */
-                    WM.zc_flip_due = WM.zci[si].fdue;                  /* the flip that shows it completes later */
+                    WM.zc_flip_due = WM.zci[si].fdue != 0 ? WM.zci[si].fdue : now_ns() + (long long)WM.zc_flip_ms * 1000000ll;   /* the flip that shows it completes later (a test that re-timed the done has no flip time) */
                 }
             if (WM.zc_flip_due != 0 && !WM.zc_novblank && WM.zcmgr_id != 0 && now_ns() >= WM.zc_flip_due) {
                 long long stamp = now_ns();
