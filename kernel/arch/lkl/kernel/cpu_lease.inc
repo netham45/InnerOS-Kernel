@@ -1111,6 +1111,8 @@ static struct lkl_cpu_posts lkl_cpu_clear_owner_locked(struct lkl_cpu *cpu,
 /* Called after the owner-clear CAS, still holding the old holder's pin.
  * No writes to owner-local accounting or thread state are allowed here.
  */
+static void lkl_cpu_wake_idle_mask(unsigned long targets);
+
 static void lkl_cpu_release_notify(struct lkl_cpu *cpu, struct lkl_cpu_posts posts)
 {
 	void (*notify)(void);
@@ -1139,8 +1141,16 @@ static void lkl_cpu_release_notify(struct lkl_cpu *cpu, struct lkl_cpu_posts pos
 		lkl_ops->sem_up(posts.hard);
 	if (posts.advisory)
 		lkl_ops->sem_up(cpu_advisory_sem);
-	if (!lkl_cpu_stopping())
+	if (!lkl_cpu_stopping()) {
 		lkl_cpu_maybe_wake_idle(cpu);
+		/*
+		 * Wakes this CPU's Linux code deferred (lkl_cpu_kick with sender >= 0) are normally posted at a flush point, but the put-time flush is
+		 * skipped with IRQs disabled / in an interrupt.  The token is gone now and no Linux lock of ours is held: post them here so a release can
+		 * never strand a target CPU's idle carrier (tests/irq_kick_idle_model.py, mutant deferred_never_flushed).
+		 */
+		if (READ_ONCE(cpu->deferred_idle_wakes))
+			lkl_cpu_wake_idle_mask(xchg(&cpu->deferred_idle_wakes, 0UL));
+	}
 }
 
 static void lkl_cpu_clear_owner_pinned(struct lkl_cpu *cpu, lkl_thread_t self,
