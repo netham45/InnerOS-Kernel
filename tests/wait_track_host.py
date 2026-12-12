@@ -26,7 +26,8 @@ class WaitTrack(unittest.TestCase):
                    '-Itests/wait_track_stub', '-Ikernel/arch/lkl/include', *extra, 'tests/wait_track_host.c', '-o', str(exe)]
             done = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stderr)
-            run = subprocess.run([str(exe)], cwd=ROOT, capture_output=True, text=True, timeout=120)
+            argv = ['setarch', '-R', str(exe)] if '-fsanitize=thread' in extra else [str(exe)]     # TSAN refuses some ASLR layouts
+            run = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True, timeout=120)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn(' 0 failures', run.stdout)
             print(run.stdout, end='')
