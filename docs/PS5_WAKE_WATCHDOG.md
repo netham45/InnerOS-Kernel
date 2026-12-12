@@ -37,8 +37,10 @@ ps5: wakewd ok scans=<n> passes=<n> armed=<n> max_age_ms=<n> ev=<n> deferred=<n>
 * `a`/`b`: WORD_LOST value slept on / value now; TIMER_LATE ns past the deadline; MUTEX_LOST lock state / owner; SEM_*: semaphore state (`count | waiters << 32`).
 * `sg=<ms>/<n>/<td>`: the last wake / up **addressed to this sleep** - how long ago (ms), how many were made, and the waking thread (`0/0/0`: none since the sleep began, i.e. the wake was never
   sent to this channel).  For a semaphore, the latest `up()` of the semaphore.  `l` is the ladder step (0 = 100 ms, 1 = 1 s ...).
-* The heartbeat (every 10 s) carries the cumulative counters: a run whose log has `ps5: wakewd ok ... word=0 timer=0 mutex=0 owed=0 granted=0` to the end delivered every host wake;
-  a log with no `wakewd` line at all means the watchdog did not run.
+* The heartbeat (every 10 s) carries the cumulative counters.  `word=0 timer=0 mutex=0 owed=0 granted=0` with `deferred=0` and growing `passes` means only: no sleep on a covered
+  host object (see "What is registered") was found with its predicate true for 100 ms in two visits.  It does **not** show that every wake was delivered: Linux futex / scheduler /
+  IPI / carrier-credit wakes are outside the covered set (the host semaphore under a task switch is inside it), a sleep shorter than the 100 ms threshold is never judged, and the sweep
+  is bounded.  A log with no `wakewd` line at all means the watchdog did not run.
 * PF builds also record `PF_WAKE_STUCK` (0x216): a = kind << 32 | level, b = object, c = age of the last addressed wake (us) << 32 | wakes addressed; the span is the sleep so far.
 
 ## Tests

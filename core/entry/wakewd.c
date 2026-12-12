@@ -4,8 +4,10 @@
  * One native kthread, independent of every guest token and of the guest's tick: it sleeps in a DEAD-agnostic timed wait (250 ms), so it keeps reporting while the guest is stalled,
  * while the core is DEAD and while teardown is stuck.  Each tick it calls lkl_host_wake_watch() (core/host/host_wait.c) with a fixed budget - a bounded number of thread records
  * visited, a bounded number of events emitted, nothing allocated - and prints every finding as one `ps5: wakewd` line (and, under a PF build, one PF_WAKE_STUCK record).  Every ten
- * seconds it prints a heartbeat with the cumulative counters, so a console log that shows `ps5: wakewd ok` lines with word=0 timer=0 mutex=0 owed=0 granted=0 has proved that every
- * host wake of the interval was delivered; a log without any `ps5: wakewd` line means the watchdog was not running.
+ * seconds it prints a heartbeat with the cumulative counters.  A heartbeat with word=0 timer=0 mutex=0 owed=0 granted=0 says only this: no sleep on a host semaphore, host mutex or
+ * word wait (the covered set in docs/PS5_WAKE_WATCHDOG.md) was found with its predicate true for 100 ms in two visits, in the records the bounded sweep reached (`passes` counts
+ * complete sweeps).  It says nothing about wakes that never reach those objects (Linux futex / scheduler / IPI paths) and nothing while `deferred` is non-zero.  A log without any
+ * `ps5: wakewd` line means the watchdog was not running.
  *
  * What a finding means is defined in core/host/lkl_host.h (LKL_HOST_WD_*).  The thread never takes the CPU lease and never calls into Linux.
  */
