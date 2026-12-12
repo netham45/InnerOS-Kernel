@@ -81,7 +81,7 @@ ww_sched(const char *who, lkl_u32 tid, void *td)
 {
     struct lkl_host_td_probe o;
 
-    if (td == NULL || lkl_host_thread_probe(td, &o) != 0) {
+    if (td == (void *)0 || lkl_host_thread_probe(td, &o) != 0) {
         lkl_printf("ps5: wakewd-sched tid=%u %s=%llx gone\n", tid, who, (unsigned long long)(unsigned long)td);
         return;
     }
