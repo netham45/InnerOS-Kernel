@@ -31,7 +31,7 @@ def function(source, name):
     while depth:
         depth += {"{": 1, "}": -1}.get(source[i], 0)
         i += 1
-    return source[match.end():i - 1]
+    return re.sub(r"/\*.*?\*/", "", source[match.end():i - 1], flags=re.S)
 
 
 class SourceContract(unittest.TestCase):
