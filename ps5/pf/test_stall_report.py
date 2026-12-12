@@ -19,6 +19,7 @@ LINES = [
     "[2200 ms] " + C + "ps5: frame-stall fence=901 img_seq=42 stage=recv age_ms=250 total_ms=260",
     "[2200 ms] " + C + "ps5: frame-stall fence=901 blocked: guest has not finished with the answer: ctrlq used_idx=1 (answer at 2) used_event=0 avail_idx=2 int_status=0x1 irq_unacked_ms=240 irq=11",
     "[2300 ms] " + C + "[ 12.345678] virtgpu-fence-stall fence=42 ctx=1 age_ms=300 ctrlq_work=pending-not-running ctrlq_run_ms=0",
+    "[2300 ms] " + C + "[ 12.345690] virtgpu-fence-stall ctrlq dequeue worker kworker/u33:2/4711 state=2 stack (running or blocked: read the top frame):",
     "[2300 ms] ps5wl-compositor: [x.c:1] guest-process: [ 12.34] bazzite kernel: virtgpu-fence-stall fence=42 ctx=1 age_ms=300 ctrlq_work=idle ctrlq_run_ms=0",
     "[2400 ms] ps5wl-compositor: frame-stall seq=42 handle=7f stage=present-not-composed age_ms=310 output_commit_seq=1 min_commit_seq=2 render_seq=3 active=1 render_inflight=0 waiting_on=a wl output",
     "[2450 ms] ps5wl-compositor: frame-stall videoout commit_seq=9 flip_seq=4 index=1 stage=flip age_ms=120 flip_deferred=0 done_outstanding=1 done_seq=3 render_point=5 waiting_on=x",
@@ -37,7 +38,7 @@ def test_each_emitter():
     ev = run(LINES)
     got = [(e["source"], e["kind"]) for e in ev]
     assert got == [("wakewd", "sem_granted"), ("runq_wait", "runq_wait"), ("irq-stuck", "irq_stuck"),
-                   ("frame-stall", "stall"), ("frame-stall", "blocked"), ("virtgpu", "stall"),
+                   ("frame-stall", "stall"), ("frame-stall", "blocked"), ("virtgpu", "stall"), ("virtgpu", "worker"),
                    ("compositor", "present"), ("compositor", "videoout"), ("wakewd", "word_lost")], got
     g = ev[0]
     assert (g["tid"], g["comm"], g["age_ms"]) == (412, "lkl-gpu", 130)
@@ -46,7 +47,8 @@ def test_each_emitter():
     assert (ev[3]["frame"], ev[3]["stage"], ev[3]["age_ms"]) == (42, "recv", 250)
     assert ev[4]["irq"] == 11
     assert (ev[5]["frame"], ev[5]["stage"]) == (42, "pending-not-running")
-    assert ev[6]["stage"] == "present-not-composed" and ev[6]["frame"] == 42
+    assert (ev[6]["comm"], ev[6]["tid"]) == ("kworker/u33:2", 4711)
+    assert ev[7]["stage"] == "present-not-composed" and ev[7]["frame"] == 42
 
 
 def test_episodes_and_filters():
@@ -54,10 +56,10 @@ def test_episodes_and_filters():
     eps = [sr.describe(e) for e in sr.episodes(ev)]
     assert len(eps) == 2
     e = eps[0]
-    assert e["n"] == 8 and e["first"]["source"] == "wakewd" and e["max_age"] == 310
+    assert e["n"] == 9 and e["first"]["source"] == "wakewd" and e["max_age"] == 310
     assert e["sources"] == ["compositor", "frame-stall", "irq-stuck", "runq_wait", "virtgpu", "wakewd"]
     assert "present-not-composed" in e["stuck"]
-    assert len(run(LINES, from_line=10)) == 3
+    assert len(run(LINES, from_line=11)) == 3
     assert len(run(LINES, since=5000)) == 1 and len(run(LINES, until=2000)) == 2
 
 
