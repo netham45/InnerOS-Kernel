@@ -325,6 +325,7 @@ static void test_blob_atomic_retry(void)
     slot[3].live = false;
     CHECK(walk(3, false, true, &m, &blob, &blocked));
     CHECK(!lkl_ext_user_window_resolve(&mm, 0, &m, false, false) && !m.address);
+    CHECK(walk(3, false, true, &m, &blob, &blocked));
     CHECK(!lkl_ext_user_window_resolve(&mm, 0, &m, false, true) && !m.address);
     slot[3].live = true;
     /* an unmanaged mm (generation 0) is never cached */
