@@ -21,8 +21,7 @@
 #define PS5WL_RAMMAP_MAX_BYTES      (1ull << 30)        /* per process: mapped bytes at any time (= the core's PS5_RAM_EXPORT_MAX_BYTES) */
 #define PS5WL_RAMMAP_MAX_LIVE_MAPS  32000u              /* RAMMAP calls (mappings) alive at once; the core has 32768 slots (4096 before hwgl13y: g44 Superposition hit 4000 live resources, 309 MB, at resource id 7157) */
 #define PS5WL_RAMMAP_CALL_SEGS      LKL_RAMMAP_MAX_SEGS /* 16 KiB-group segments per RAMMAP call */
-#define PS5WL_RAMMAP_MAX_SEGS       8192u               /* segments of one resource: more means a scattered backing -> -E2BIG */
-#define PS5WL_RAMMAP_MAX_RUNS       32768u              /* = GPU_BACKING_MAX of the core */
+#define PS5WL_RAMMAP_MAX_RUNS       (PS5WL_RAMMAP_MAX_BYTES / 4096u) /* 4 KiB guest pages in a maximum-sized resource; also GPU_BACKING_MAX */
 #define PS5WL_RAMMAP_ARENA_BYTES    (2ull << 30)        /* the VA arena all windows are packed into (virtual only; nothing is reserved until a call maps) */
 #define PS5WL_RAMMAP_GRANULES       (PS5WL_RAMMAP_ARENA_BYTES / 0x4000ull)
 #define PS5WL_RAMMAP_WINDOWS        (PS5WL_RAMMAP_ARENA_BYTES / 0x200000ull)
@@ -84,9 +83,10 @@ struct ps5wl_rammap_res {           /* what one attached resource holds (zero-in
 
 /*
  * Map the runs of ONE resource: the runs are rounded out to 16 KiB groups, runs that touch or overlap (in order) share a segment, segments are mapped read-write in calls of at most PS5WL_RAMMAP_CALL_SEGS, each call at the first free
- * VA of the arena.  iov[i] (nruns entries, caller-owned) = the address of run i's first byte.  Everything is checked BEFORE the first call: runs (len != 0, off + len <= ram_bytes,
- * overflow-safe, nruns <= PS5WL_RAMMAP_MAX_RUNS), segments <= PS5WL_RAMMAP_MAX_SEGS (-E2BIG), mapped bytes + b->bytes <= PS5WL_RAMMAP_MAX_BYTES and live maps + calls <=
- * PS5WL_RAMMAP_MAX_LIVE_MAPS (-ENOMEM). VA space and page tables are checked per call. On failure, only calls whose rollback UNMAP fails stay charged and in `res` (live=1).
+ * VA of the arena. iov[i] (nruns entries, caller-owned) = the address of run i's first byte. Everything is checked BEFORE the first call: runs (len != 0, off + len <= ram_bytes,
+ * overflow-safe, nruns <= ceil(backing bytes / 4 KiB) <= PS5WL_RAMMAP_MAX_RUNS), mapped bytes + b->bytes <= PS5WL_RAMMAP_MAX_BYTES and live maps + calls <=
+ * PS5WL_RAMMAP_MAX_LIVE_MAPS (-ENOMEM). The segment table is allocated to the validated run count; each ctl call still has at most 64 segments. VA space and page tables
+ * are checked per call. On failure, only calls whose rollback UNMAP fails stay charged and in `res` (live=1).
  * No returned iov is usable on failure.
  */
 int ps5wl_rammap_attach(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_budget *b, unsigned long long ram_bytes, const struct ps5wl_run *runs, unsigned nruns,

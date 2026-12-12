@@ -832,7 +832,7 @@ struct gpu_res {
 #define GPU_ZC_CACHE      32u      /* maximum distinct scanout images retained; active rotation grows from eight */
 #define GPU_SC_MAX_PIXELS (3840ull * 2160ull)
 #define GPU_SC_CURSOR_DIM 64u
-#define GPU_BACKING_MAX   32768u       /* entries of one RESOURCE_ATTACH_BACKING */
+#define GPU_BACKING_MAX   (GPU_VIRGL_RESOURCE_MAX / 4096u) /* descriptors of one max-sized, 4 KiB-fragmented resource */
 
 struct gpu_scanout;
 /* A presenter shows frames of the scanout.  Every call runs on the lkl-gpu worker.  The presenter owns the buffers (the core copies pixels into them) and tells the core

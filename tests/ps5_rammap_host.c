@@ -1,6 +1,6 @@
 /* ps5/app/ps5wl_rammap.c against a fake LKL_CTL_RAMMAP: a (sparse) memfd is the guest RAM, MAP = mmap(MAP_FIXED_NOREPLACE) of its pages at the caller's VA (segments back to back), UNMAP =
  * munmap.  Covers the one-16-KiB-segment self-test (nothing stays mapped, every failing ctl call, a lying alias), per-resource attach/detach (coalescing, per-run addresses, budget
- * accounting, all-or-nothing), and every refusal BEFORE the first ctl call (bad runs, too many segments, bytes and live-map budgets). */
+ * accounting, all-or-nothing), a 64 MiB fully fragmented resource, and every refusal BEFORE the first ctl call (bad runs, malformed counts, bytes and live-map budgets). */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdarg.h>
@@ -131,8 +131,8 @@ int main(void)
     struct ps5wl_rammap_selftest t;
     struct ps5wl_rammap_budget b = {0};
     struct ps5wl_rammap_res res;
-    struct ps5wl_run runs[PS5WL_RAMMAP_MAX_SEGS + 8];
-    void *iov[PS5WL_RAMMAP_MAX_SEGS + 8];
+    struct ps5wl_run runs[NSEG + 8];
+    void *iov[NSEG + 8];
     unsigned i;
     int n;
 
@@ -217,11 +217,12 @@ int main(void)
     runs[0].off = 8; runs[0].len = ~0ull;
     CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, 1, &res, iov) == -EINVAL);
     CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, 0, &res, iov) == -EINVAL && ps5wl_rammap_attach(&ops, &b, RAM, NULL, 1, &res, iov) == -EINVAL);
-    for (i = 0; i < PS5WL_RAMMAP_MAX_SEGS + 1; i++) {            /* 8193 scattered groups: more segments than the cap */
+    for (i = 0; i < NSEG; i++) {
         runs[i].off = (i + 1ull) * 0x10000ull;
-        runs[i].len = 0x4000;
+        runs[i].len = 1;
     }
-    CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, PS5WL_RAMMAP_MAX_SEGS + 1, &res, iov) == -E2BIG);
+    CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, NSEG, &res, iov) == -E2BIG); /* 70 runs cannot back a one-page resource */
+    CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, PS5WL_RAMMAP_MAX_RUNS + 1u, &res, iov) == -EINVAL); /* reject count before reading descriptors */
     runs[0].off = 0; runs[0].len = PS5WL_RAMMAP_MAX_BYTES + 0x4000;                    /* over the byte budget on its own */
     CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, 1, &res, iov) == -ENOMEM);
     b.bytes = PS5WL_RAMMAP_MAX_BYTES - 0x4000;                                         /* 16 KiB left, two groups wanted */
@@ -291,6 +292,36 @@ int main(void)
             b.busy[i >> 3] |= (unsigned char)(1u << (i & 7u));
         runs[0].off = 0x100000ull; runs[0].len = 0x1000;
         CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, 1, &rs[0], iov) == -ENOMEM && g_live == 0 && !rs[0].live);
+    }
+
+    /* 64 MiB of distinct 4 KiB guest pages: each lies in a different 16 KiB
+     * group, so 16384 segments require 256 ABI calls, not an 8192 cap. */
+    {
+        const unsigned pages = (64u * 1024u * 1024u) / 4096u;
+        struct ps5wl_run *frag = calloc(pages, sizeof(*frag));
+        void **addr = calloc(pages, sizeof(*addr));
+        CHECK(frag != NULL && addr != NULL);
+        if (frag && addr) {
+            reset();
+            memset(&b, 0, sizeof(b));
+            for (i = 0; i < pages; i++) {
+                frag[i].off = 0x100000ull + (unsigned long long)i * 0x8000ull;
+                frag[i].len = 4096;
+            }
+            fillat(frag[0].off, 16, 23);
+            fillat(frag[pages - 1].off, 16, 47);
+            CHECK(ps5wl_rammap_attach(&ops, &b, RAM, frag, pages, &res, addr) == 0 &&
+                  res.live && res.ncalls == 256 && res.bytes == 256ull * 1024u * 1024u &&
+                  b.maps == 256 && g_live == 256);
+            if (res.live) {
+                CHECK(same_as_file(addr[0], frag[0].off, 16) &&
+                      same_as_file(addr[pages - 1], frag[pages - 1].off, 16));
+                CHECK(ps5wl_rammap_detach(&ops, &b, &res) == 0 &&
+                      b.maps == 0 && b.bytes == 0 && g_live == 0);
+            }
+        }
+        free(addr);
+        free(frag);
     }
 
     /* ---- fail closed: a failed UNMAP never forgets a mapping ---- */

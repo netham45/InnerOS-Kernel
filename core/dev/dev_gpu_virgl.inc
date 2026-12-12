@@ -960,8 +960,8 @@ virgl_create(struct gpu_dev *g, struct gpu_job *j)
 }
 
 /* Backing descriptors are Linux-owned RAM (not native file descriptors).
- * The vtest server never sees those pointers: PUT/GET copy their bytes over
- * the socket.  Limit both the single request and the device-wide iov table. */
+ * The vtest server never sees those pointers: ATTACH_RUNS sends their frame
+ * offsets in bounded chunks. Staged servers use PUT/GET over the socket. */
 static int
 virgl_backing(struct gpu_dev *g, struct gpu_job *j, int attach)
 {

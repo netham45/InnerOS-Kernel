@@ -317,7 +317,7 @@ int ps5wl_rammap_attach(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_
                         struct ps5wl_rammap_res *res, void **iov)
 {
     struct lkl_rammap_seg *seg = NULL;
-    unsigned long long *segva = NULL, total = 0;
+    unsigned long long *segva = NULL, total = 0, backing_bytes = 0;
     unsigned nseg = 0, ncalls, i, c;
     int rc = 0;
 
@@ -326,8 +326,21 @@ int ps5wl_rammap_attach(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_
     memset(res, 0, sizeof(*res));
     if (ops->ctl == NULL || runs == NULL || iov == NULL || nruns == 0 || nruns > PS5WL_RAMMAP_MAX_RUNS || ram_bytes == 0)
         return -EINVAL;
-    seg = malloc(sizeof(*seg) * (size_t)(nruns < PS5WL_RAMMAP_MAX_SEGS + 1u ? nruns : PS5WL_RAMMAP_MAX_SEGS + 1u));
-    segva = malloc(sizeof(*segva) * (size_t)(nruns < PS5WL_RAMMAP_MAX_SEGS + 1u ? nruns : PS5WL_RAMMAP_MAX_SEGS + 1u));
+    /* The number of 4 KiB guest pages, not a fixed segment count, bounds a
+     * resource's descriptors. Validate before allocating any segment table. */
+    for (i = 0; i < nruns; i++) {
+        if (!runs[i].len || runs[i].off > ram_bytes ||
+            runs[i].len > ram_bytes - runs[i].off ||
+            runs[i].off + runs[i].len > ~0ull - (GROUP - 1))
+            return -EINVAL;
+        if (runs[i].len > PS5WL_RAMMAP_MAX_BYTES - backing_bytes)
+            return -ENOMEM;
+        backing_bytes += runs[i].len;
+    }
+    if (nruns > (backing_bytes + 4095u) / 4096u)
+        return -E2BIG;
+    seg = malloc(sizeof(*seg) * (size_t)nruns);
+    segva = malloc(sizeof(*segva) * (size_t)nruns);
     if (seg == NULL || segva == NULL) {
         rc = -ENOMEM;
         goto out;
@@ -336,20 +349,12 @@ int ps5wl_rammap_attach(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_
     for (i = 0; i < nruns; i++) {
         unsigned long long s, e2;
 
-        if (runs[i].len == 0 || runs[i].off > ram_bytes || runs[i].len > ram_bytes - runs[i].off) {
-            rc = -EINVAL;
-            goto out;
-        }
         s = runs[i].off & ~(GROUP - 1);
         e2 = (runs[i].off + runs[i].len + GROUP - 1) & ~(GROUP - 1);
         if (nseg != 0 && s >= seg[nseg - 1].frame_off && s <= seg[nseg - 1].frame_off + seg[nseg - 1].len) {
             if (e2 > seg[nseg - 1].frame_off + seg[nseg - 1].len)
                 seg[nseg - 1].len = e2 - seg[nseg - 1].frame_off;
         } else {
-            if (nseg == PS5WL_RAMMAP_MAX_SEGS) {
-                rc = -E2BIG;
-                goto out;
-            }
             seg[nseg].frame_off = s;
             seg[nseg].len = e2 - s;
             nseg++;
@@ -359,7 +364,8 @@ int ps5wl_rammap_attach(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_
     for (i = 0; i < nseg; i++)
         total += seg[i].len;
     ncalls = (nseg + PS5WL_RAMMAP_CALL_SEGS - 1u) / PS5WL_RAMMAP_CALL_SEGS;
-    if (total > PS5WL_RAMMAP_MAX_BYTES - b->bytes || b->bytes > PS5WL_RAMMAP_MAX_BYTES || b->maps + ncalls > PS5WL_RAMMAP_MAX_LIVE_MAPS) {
+    if (b->bytes > PS5WL_RAMMAP_MAX_BYTES || total > PS5WL_RAMMAP_MAX_BYTES - b->bytes ||
+        b->maps > PS5WL_RAMMAP_MAX_LIVE_MAPS || ncalls > PS5WL_RAMMAP_MAX_LIVE_MAPS - b->maps) {
         LOGF("ps5wl rammap: refuse attach: %u segments %llu bytes (live %llu bytes %u maps; budget %llu bytes %u maps)\n", nseg, total, b->bytes, b->maps,
              PS5WL_RAMMAP_MAX_BYTES, PS5WL_RAMMAP_MAX_LIVE_MAPS);
         rc = -ENOMEM;
