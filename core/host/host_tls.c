@@ -310,9 +310,9 @@ host_rec_for_each(void (*fn)(struct host_rec *, void *), void *arg)
             fn(r, arg);
 }
 
-/* Walk at most max_records records starting at (*bucket, *skip) - the chain index inside the bucket - with a persistent position: *bucket/*skip are advanced to the first
+/* Walk at most max_records records starting at position (bucket, skip) - skip is the chain index inside the bucket - with a persistent position: both are advanced to the first
  * record NOT visited.  New records are linked at the head of a chain and never unlinked, so resuming at an index can only revisit a record, never skip one.  One call covers the table
- * at most once (a call that comes full circle stops).  *wraps counts the times the walk passed the end of the table.  Returns the records visited. */
+ * at most once (a call that comes full circle stops).  wraps counts the times the walk passed the end of the table.  Returns the records visited. */
 u32
 host_rec_walk(u32 *bucket, u32 *skip, u32 max_records, void (*fn)(struct host_rec *, void *), void *arg, u32 *wraps)
 {
