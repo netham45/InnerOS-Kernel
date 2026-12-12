@@ -358,6 +358,7 @@ static void virtio_gpu_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct virtio_gpu_fence *fence = output->flip_fence;
 	bool had_event = !!crtc_state->event;
 	bool had_fence = !!fence;
+	u64 fid = fence ? fence->fence_id : 0;	/* the frame's sequence id: the core's frame tracker and every DRM_* pf record carry it */
 	char path = 'n';
 	int trace = atomic_inc_return(&virtio_gpu_flip_trace);
 
@@ -400,8 +401,8 @@ static void virtio_gpu_crtc_atomic_flush(struct drm_crtc *crtc,
 		spin_unlock_irq(&crtc->dev->event_lock);
 	}
 	if (trace <= 32)
-		pr_info("virtgpu-flip commit=%d crtc=%d active=%d fence=%d event=%d path=%c enabled=%d timer=%d expiry=%llu now=%llu vblank_irqs=%d\n",
-			trace, output->index, crtc_state->active, had_fence, had_event,
+		pr_info("virtgpu-flip commit=%d fid=%llu crtc=%d active=%d fence=%d event=%d path=%c enabled=%d timer=%d expiry=%llu now=%llu vblank_irqs=%d\n",
+			trace, fid, output->index, crtc_state->active, had_fence, had_event,
 			path, READ_ONCE(drm_crtc_vblank_crtc(crtc)->enabled),
 			READ_ONCE(output->vblank_timer_on),
 			(u64)ktime_to_ns(hrtimer_get_expires(&output->vblank_timer)),

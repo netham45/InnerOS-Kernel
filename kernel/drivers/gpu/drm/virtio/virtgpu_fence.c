@@ -23,6 +23,8 @@
  * WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include <linux/sched/debug.h>
+#include <linux/workqueue.h>
 #include <trace/events/dma_fence.h>
 
 #include "virtgpu_drv.h"
@@ -118,6 +120,10 @@ void virtio_gpu_fence_emit(struct virtio_gpu_device *vgdev,
 	fence->fence_id = fence->f.seqno = ++drv->current_fence_id;
 	dma_fence_get(&fence->f);
 	list_add_tail(&fence->node, &drv->fences);
+	fence->emit_ns = ktime_get_ns();
+	/* under drv->lock: teardown clears fence_wd_ready under the same lock before cancel_delayed_work_sync, so no enqueue can follow the cancel */
+	if (READ_ONCE(vgdev->fence_wd_ready))
+		queue_delayed_work(system_unbound_wq, &vgdev->fence_wd, msecs_to_jiffies(100));
 	spin_unlock_irqrestore(&drv->lock, irq_flags);
 
 	trace_dma_fence_emit(&fence->f);
@@ -181,4 +187,61 @@ void virtio_gpu_fence_event_process(struct virtio_gpu_device *vgdev,
 		break;
 	}
 	spin_unlock_irqrestore(&drv->lock, irq_flags);
+}
+
+#define VIRTIO_GPU_FENCE_STALL_NS	(100ULL * NSEC_PER_MSEC)
+
+/*
+ * Frame-chain stall watchdog.  A scanout flip fence (the guest's commit sequence: fence_id is the id the core tracks per frame) that is unsignalled for 100 ms is reported once, with the
+ * state of the ctrlq dequeue work that would signal it: "pending, not running" = the work was queued and no worker ran it (a lost wake in the workqueue / scheduler / IRQ chain),
+ * "running" = it is blocked somewhere (its stack follows), "idle" = the used ring was never drained (the interrupt never reached the driver).  Runs on system_unbound_wq so a stuck
+ * per-CPU worker pool cannot hide it.
+ */
+void virtio_gpu_fence_wd_func(struct work_struct *work)
+{
+	struct virtio_gpu_device *vgdev =
+		container_of(to_delayed_work(work), struct virtio_gpu_device, fence_wd);
+	struct virtio_gpu_fence_driver *drv = &vgdev->fence_drv;
+	struct { u64 id, ctx, age; } hit[4];
+	struct virtio_gpu_fence *f;
+	struct task_struct *task;
+	unsigned long flags;
+	unsigned int nhit = 0, i;
+	u64 now = ktime_get_ns();
+	bool live = false;
+
+	spin_lock_irqsave(&drv->lock, flags);
+	list_for_each_entry(f, &drv->fences, node) {
+		u64 age = now - f->emit_ns;
+
+		live = true;
+		if (!f->is_flip || f->stall_reported || age < VIRTIO_GPU_FENCE_STALL_NS || nhit == ARRAY_SIZE(hit))
+			continue;
+		f->stall_reported = true;
+		hit[nhit].id = f->fence_id;
+		hit[nhit].ctx = f->f.context;
+		hit[nhit].age = age;
+		nhit++;
+	}
+	spin_unlock_irqrestore(&drv->lock, flags);
+
+	if (nhit) {
+		unsigned int busy = work_busy(&vgdev->ctrlq.dequeue_work);
+		u64 run_ns = READ_ONCE(vgdev->ctrlq_run_ns);
+
+		for (i = 0; i < nhit; i++)
+			pr_warn("virtgpu-fence-stall fence=%llu ctx=%llu age_ms=%llu ctrlq_work=%s ctrlq_run_ms=%llu\n",
+				hit[i].id, hit[i].ctx, hit[i].age / NSEC_PER_MSEC,
+				(busy & WORK_BUSY_RUNNING) ? "running" : (busy & WORK_BUSY_PENDING) ? "pending-not-running" : "idle",
+				(busy & WORK_BUSY_RUNNING) && run_ns && now > run_ns ? (now - run_ns) / NSEC_PER_MSEC : 0);
+		rcu_read_lock();
+		task = READ_ONCE(vgdev->ctrlq_task);
+		if (task) {
+			pr_warn("virtgpu-fence-stall ctrlq dequeue worker %s/%d state=%u blocked at:\n", task->comm, task_pid_nr(task), READ_ONCE(task->__state));
+			sched_show_task(task);
+		}
+		rcu_read_unlock();
+	}
+	if (live && READ_ONCE(vgdev->fence_wd_ready))
+		queue_delayed_work(system_unbound_wq, &vgdev->fence_wd, msecs_to_jiffies(50));
 }

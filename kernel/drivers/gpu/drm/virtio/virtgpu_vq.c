@@ -295,6 +295,8 @@ void virtio_gpu_dequeue_ctrl_func(struct work_struct *work)
 #endif
 
 	INIT_LIST_HEAD(&reclaim_list);
+	WRITE_ONCE(vgdev->ctrlq_run_ns, ktime_get_ns());
+	WRITE_ONCE(vgdev->ctrlq_task, current);
 	spin_lock(&vgdev->ctrlq.qlock);
 	do {
 		virtqueue_disable_cb(vgdev->ctrlq.vq);
@@ -336,6 +338,7 @@ void virtio_gpu_dequeue_ctrl_func(struct work_struct *work)
 		list_del(&entry->list);
 		free_vbuf(vgdev, entry);
 	}
+	WRITE_ONCE(vgdev->ctrlq_task, NULL);
 #if defined(LKL_PF) && LKL_PF
 	if (pf_start)
 		pf_drm_end(LKL_PF_DRM_VQ_DEQUEUE, pf_start, vgdev->ctrlq.vq->index, 0, 0);

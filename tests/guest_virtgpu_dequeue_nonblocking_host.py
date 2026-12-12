@@ -124,5 +124,44 @@ class LockCycleModel(unittest.TestCase):
         self.assertTrue(r.get("hotplug_ran"))
 
 
+class FenceWatchdogContract(unittest.TestCase):
+    """The guest half of the per-frame stall watchdog (the core half is core_gpu_host `frame_stall_watch`)."""
+    FENCE = (DRIVER / "virtgpu_fence.c").read_text()
+    PLANE = (DRIVER / "virtgpu_plane.c").read_text()
+    DISPLAY = (DRIVER / "virtgpu_display.c").read_text()
+
+    def test_watchdog_reports_flip_fences_with_the_dequeue_work_state(self):
+        wd = function(self.FENCE, "virtio_gpu_fence_wd_func")
+        self.assertIn("is_flip", wd)
+        self.assertIn("stall_reported", wd)
+        self.assertIn("work_busy(&vgdev->ctrlq.dequeue_work)", wd)
+        self.assertIn("pending-not-running", wd)
+        self.assertIn("sched_show_task", wd)
+        self.assertIn("system_unbound_wq", wd)
+        self.assertLess(wd.index("spin_unlock_irqrestore(&drv->lock"), wd.index("pr_warn"), "never print under the fence lock")
+
+    def test_emit_stamps_and_arms_under_the_fence_lock_and_teardown_serializes(self):
+        emit = function(self.FENCE, "virtio_gpu_fence_emit")
+        self.assertLess(emit.index("emit_ns = ktime_get_ns()"), emit.index("queue_delayed_work"))
+        self.assertLess(emit.index("queue_delayed_work"), emit.index("spin_unlock_irqrestore(&drv->lock"))
+        stop = function(DRV, "virtio_gpu_vblank_phase_stop")
+        self.assertLess(stop.index("spin_lock_irqsave(&vgdev->fence_drv.lock"), stop.index("fence_wd_ready, false"))
+        self.assertLess(stop.index("fence_wd_ready, false"), stop.index("cancel_delayed_work_sync(&vgdev->fence_wd)"))
+        probe = function(DRV, "virtio_gpu_probe")
+        self.assertLess(probe.index("INIT_DELAYED_WORK(&vgdev->fence_wd"), probe.index("fence_wd_ready, true"))
+        self.assertLess(probe.index("fence_wd_ready, true"), probe.index("drm_dev_register"))
+
+    def test_flip_fences_are_marked_and_the_dequeue_worker_is_published(self):
+        self.assertIn("fence->is_flip = true", self.PLANE)
+        deq = function(VQ, "virtio_gpu_dequeue_ctrl_func")
+        self.assertLess(deq.index("ctrlq_task, current"), deq.index("virtio_gpu_fence_event_process"))
+        self.assertLess(deq.index("virtio_gpu_fence_event_process"), deq.index("ctrlq_task, NULL"))
+
+    def test_commit_trace_carries_the_frame_sequence_id(self):
+        flush = function(self.DISPLAY, "virtio_gpu_crtc_atomic_flush")
+        self.assertLess(flush.index("fid = fence ? fence->fence_id : 0"), flush.index("dma_fence_add_callback"))
+        self.assertIn("fid=%llu", flush)
+
+
 if __name__ == "__main__":
     unittest.main()

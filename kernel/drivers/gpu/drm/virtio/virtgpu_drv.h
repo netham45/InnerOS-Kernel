@@ -161,6 +161,10 @@ struct virtio_gpu_fence {
 	struct drm_crtc *flip_crtc;
 	struct drm_pending_vblank_event *flip_event;
 	struct dma_fence_cb flip_cb;
+	/* Stall watchdog: when the flush went out and whether it is a scanout flip (the frame chain); the watchdog reports a flip fence unsignalled for 100 ms once. */
+	u64 emit_ns;
+	bool is_flip;
+	bool stall_reported;
 };
 
 struct virtio_gpu_vbuffer {
@@ -287,6 +291,12 @@ struct virtio_gpu_device {
 	bool hotplug_work_ready;
 	bool hotplug_work_stopped;	/* teardown: drop display-info hotplug events (never fall back to the inline path) */
 	spinlock_t hotplug_work_lock;	/* serializes the stopped check + schedule_work with teardown */
+	/* Fence stall watchdog (virtgpu_fence.c): a flip fence unsignalled for 100 ms is reported once with the state of the ctrlq dequeue work (pending but never
+	 * started = a lost wake; running = where it is blocked, with its stack). Runs on system_unbound_wq, independent of the per-CPU pool the dequeue work uses. */
+	struct delayed_work fence_wd;
+	bool fence_wd_ready;
+	struct task_struct *ctrlq_task;	/* the task running virtio_gpu_dequeue_ctrl_func, NULL between runs */
+	u64 ctrlq_run_ns;		/* when that run started */
 
 	struct work_struct obj_free_work;
 	spinlock_t obj_free_lock;
@@ -437,6 +447,7 @@ void virtio_gpu_dequeue_ctrl_func(struct work_struct *work);
 void virtio_gpu_dequeue_cursor_func(struct work_struct *work);
 void virtio_gpu_notify(struct virtio_gpu_device *vgdev);
 void virtio_gpu_hotplug_work(struct work_struct *work);
+void virtio_gpu_fence_wd_func(struct work_struct *work);
 
 int
 virtio_gpu_cmd_resource_assign_uuid(struct virtio_gpu_device *vgdev,

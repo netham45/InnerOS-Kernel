@@ -115,6 +115,10 @@ static void virtio_gpu_vblank_phase_stop(struct virtio_gpu_device *vgdev)
 	WRITE_ONCE(vgdev->hotplug_work_stopped, true);
 	spin_unlock_irqrestore(&vgdev->hotplug_work_lock, flags);
 	cancel_work_sync(&vgdev->hotplug_work);
+	spin_lock_irqsave(&vgdev->fence_drv.lock, flags);
+	WRITE_ONCE(vgdev->fence_wd_ready, false);
+	spin_unlock_irqrestore(&vgdev->fence_drv.lock, flags);
+	cancel_delayed_work_sync(&vgdev->fence_wd);
 }
 
 static int virtio_gpu_probe(struct virtio_device *vdev)
@@ -157,6 +161,8 @@ static int virtio_gpu_probe(struct virtio_device *vdev)
 		INIT_WORK(&vgdev->hotplug_work, virtio_gpu_hotplug_work);
 		spin_lock_init(&vgdev->hotplug_work_lock);
 		WRITE_ONCE(vgdev->hotplug_work_ready, true);
+		INIT_DELAYED_WORK(&vgdev->fence_wd, virtio_gpu_fence_wd_func);
+		WRITE_ONCE(vgdev->fence_wd_ready, true);
 		spin_lock_init(&vgdev->vblank_phase_work_lock);
 		WRITE_ONCE(vgdev->vblank_phase_work_ready, true);
 		schedule_work(&vgdev->vblank_phase_work);

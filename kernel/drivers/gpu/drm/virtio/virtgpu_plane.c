@@ -186,6 +186,8 @@ static void virtio_gpu_resource_flush(struct drm_plane *plane,
 		 */
 		if (output && !output->flip_fence)
 			fence = virtio_gpu_fence_alloc(vgdev, output->flip_fence_ctx, 0);
+		if (fence)
+			fence->is_flip = true;
 		virtio_gpu_cmd_resource_flush(vgdev, bo->hw_res_handle, x, y,
 					      width, height, NULL, fence);
 		if (fence)
