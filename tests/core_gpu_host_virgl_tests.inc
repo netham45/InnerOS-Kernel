@@ -1970,11 +1970,12 @@ static void test_virgl_ctrlq_all_answered(void)
         u32 noop = 0, used;
         int i;
 
-        for (i = 0; i < 3; i++)
-            r[i] = c_submit_post(72, 0, 0, 0, &noop, sizeof(noop), sizeof(noop), 1);
         __atomic_store_n(&g_kq_add_fail, 1, __ATOMIC_SEQ_CST);
         for (i = 0; i < 3; i++)
+            r[i] = c_submit_post(72, 0, 0, 0, &noop, sizeof(noop), sizeof(noop), 1);
+        for (i = 0; i < 3; i++)
             CHECK(vg_wait(&r[i], &used, 8000) == 0);
+        CHECK(__atomic_load_n(&g_kq_add_fail, __ATOMIC_SEQ_CST) == 0);       /* the injected failure was hit */
         __atomic_store_n(&g_kq_add_fail, 0, __ATOMIC_SEQ_CST);
     }
     CHECK(ctrlq_outstanding() == 0);
