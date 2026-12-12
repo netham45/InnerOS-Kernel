@@ -37,6 +37,13 @@ struct lkl_wait_track_snap {
 	struct lkl_wait_track_entry e[LKL_WAIT_TRACK_MAX];
 };
 
+/* prepare_task_switch(): does `prev`, leaving the CPU, now wait for one?  Only a non-idle task that is runnable AND still on the runqueue AND not a parked native endpoint.  A parked
+ * endpoint stays TASK_RUNNING but is off the runqueue (on_rq == 0); counting it was the console false positive.  Used by kernel/sched/core.c and tested by tests/wait_track_host.c. */
+static inline bool lkl_wait_track_prev_waits(bool is_idle, bool running, int on_rq, bool parked)
+{
+	return !is_idle && running && on_rq != 0 && !parked;
+}
+
 #ifdef CONFIG_SCHED_INFO
 void lkl_wait_track_add(struct task_struct *p);
 void lkl_wait_track_del(struct task_struct *p);

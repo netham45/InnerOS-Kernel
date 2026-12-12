@@ -97,7 +97,13 @@ static void test_sleep_after_wake(void)
     CHECK(lkl_wait_track_snapshot(&s, 0, 0) == 0 && s.tracked == 0 && s.over == 0);
 
     /* a parked endpoint (TASK_RUNNING, off the rq) switched out: not added; its later direct block deletes nothing and leaves nothing */
-    lkl_wait_track_switch(&parked, false, &sl, false);
+    CHECK(!lkl_wait_track_prev_waits(false, true, 0, true));    /* parked: TASK_RUNNING, on_rq 0, flagged */
+    CHECK(!lkl_wait_track_prev_waits(false, true, 0, false));   /* TASK_RUNNING but dequeued (the leak): does not wait */
+    CHECK(!lkl_wait_track_prev_waits(false, true, 1, true));    /* flagged parked while still queued: still not a CPU waiter */
+    CHECK(!lkl_wait_track_prev_waits(true, true, 1, false));    /* idle */
+    CHECK(!lkl_wait_track_prev_waits(false, false, 1, false));  /* sleeping */
+    CHECK(lkl_wait_track_prev_waits(false, true, 1, false));    /* preempted and queued: waits */
+    lkl_wait_track_switch(&parked, lkl_wait_track_prev_waits(false, true, 0, true), &sl, false);
     CHECK(lkl_wait_track_snapshot(&s, 0, 0) == 0 && s.tracked == 0);
     lkl_wait_track_del(&parked);
     CHECK(lkl_wait_track_snapshot(&s, 0, 0) == 0 && s.tracked == 0);
