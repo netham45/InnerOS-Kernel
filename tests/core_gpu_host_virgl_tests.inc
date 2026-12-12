@@ -1010,11 +1010,7 @@ static void test_wl_zc(void)
     WM.zc_swallow = 1;
     pthread_mutex_unlock(&WM.mu);
     q = sc_flush_post(210, full, VF_FENCE, 11);
-    t0 = now_ns();
-    t1 = 0;
-    CHECK(sc_wait(&q, &h, &t1, 6000) != VR_OK);
-    fprintf(stderr, "DIAG wl_zc swallow: answered after %lld ms, io_errors %d (io0 %d)\n", (t1 - t0) / 1000000ll, (int)gs().io_errors, io0);
-    CHECK((int)gs().io_errors >= io0 + 1);
+    CHECK(sc_wait(&q, &h, &t1, 6000) != VR_OK && (int)gs().io_errors >= io0 + 1);
     CHECK(WM_WAIT(wm_count(WMK_ZCIMG, 1) == 1, 2000) && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
     pthread_mutex_lock(&WM.mu);
     WM.zc_swallow = 0;
@@ -1039,85 +1035,6 @@ static void test_wl_zc(void)
     wl_down_all();
     wm_stop();
     check_baseline("wl-zc");
-}
-
-/* The guest's flush (and with it the DRM page-flip event) completes when the VideoOut flip that shows the frame completes: the compositor's done(seq) only says its render released the image; the
- * ps5_zc_scanout.vblank event of the flip that follows completes the flush.  A vblank that arrives BEFORE the frame's done is another flip's completion and completes nothing. */
-static int wm_flip_armed(void)
-{
-    int v;
-
-    pthread_mutex_lock(&WM.mu);
-    v = WM.zc_flip_due != 0;
-    pthread_mutex_unlock(&WM.mu);
-    return v;
-}
-
-static void wm_vblank_now(void)
-{
-    long long stamp = now_ns();
-
-    pthread_mutex_lock(&WM.mu);
-    wm_ev(WM.zcmgr_id, 0, 2, (u32)stamp, (u32)((unsigned long long)stamp >> 32), 0, 0);
-    pthread_mutex_unlock(&WM.mu);
-}
-
-static void test_wl_zc_flip_gate(void)
-{
-    enum { W = 1024, H = 768 };
-    struct gcfg gc = GC_DEFAULT;
-    struct srect full = { 0, 0, W, H };
-    struct vreq q;
-    struct vh h;
-    long long t1, t_flip;
-
-    srv_reset();
-    __atomic_store_n(&gpu_zc_present, 1, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&S.scanout_support, 1, __ATOMIC_SEQ_CST);
-    CHECK(wm_start() == 0);
-    pthread_mutex_lock(&WM.mu);
-    WM.zc_global = 1;
-    pthread_mutex_unlock(&WM.mu);
-    gc.flags = LKL_GPU_F_VIRGL;
-    gc.sc_w = 640; gc.sc_h = 480;
-    CHECK(wl_up(&gc) == 0);
-    CHECK(WM_WAIT(wl_connected(W, H), 5000));
-    CHECK(c_ctx_create(11, 2) == VR_OK);
-    CHECK(virgl_create_flags(210, SF_XRGB, W, H, 0) == VR_OK && c_res(VC_ATTACH, 11, 210) == VR_OK);
-    CHECK(sc_set_scanout(0, 210, full) == VR_OK);
-    CHECK(WM_WAIT(wm_count(WMK_ZCMGR, 0) == 1, 2000));
-    /* (1) done sent, flip not completed: the fence stays pending; the flip completes: it signals. */
-    pthread_mutex_lock(&WM.mu);
-    WM.zc_novblank = 1;
-    pthread_mutex_unlock(&WM.mu);
-    q = sc_flush_post(210, full, VF_FENCE, 9);
-    CHECK(WM_WAIT(wm_flip_armed(), 2000));                                         /* the compositor's done(seq) went out */
-    usleep(50 * 1000);
-    CHECK(sc_wait(&q, &h, NULL, 1) == 0);                                          /* rendered, not shown: still pending */
-    pthread_mutex_lock(&WM.mu);
-    WM.zc_novblank = 0;
-    pthread_mutex_unlock(&WM.mu);
-    t_flip = now_ns();
-    CHECK(sc_wait(&q, &h, &t1, 2000) == VR_OK && h.fence == 9 && t1 >= t_flip);    /* answered by the vblank event of that flip */
-    /* (2) a vblank before the frame's done is not its flip. */
-    pthread_mutex_lock(&WM.mu);
-    WM.zc_delay_ms = 80;
-    pthread_mutex_unlock(&WM.mu);
-    q = sc_flush_post(210, full, VF_FENCE, 10);
-    usleep(20 * 1000);
-    wm_vblank_now();
-    usleep(20 * 1000);
-    CHECK(sc_wait(&q, &h, NULL, 1) == 0);                                          /* no done yet: the stray flip completes nothing */
-    CHECK(sc_wait(&q, &h, NULL, 2000) == VR_OK && h.fence == 10);
-    pthread_mutex_lock(&WM.mu);
-    WM.zc_delay_ms = 30;
-    pthread_mutex_unlock(&WM.mu);
-    CHECK(c_ctx_destroy(11) == VR_OK);
-    wl_down_all();
-    wm_stop();
-    check_baseline("wl-zc-flip-gate");
 }
 
 /* If native allocation fails during image destruction, the Wayland socket

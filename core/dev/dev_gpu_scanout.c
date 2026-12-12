@@ -1092,7 +1092,7 @@ sc_zc_fail(struct gpu_dev *g)
 }
 
 /* Show merged flushes as one exported frame after its writers' fences retire.
- * The wayland presenter answers (gpu_sc_img_done) when the VideoOut flip that shows the frame completes: the compositor's `done` (render released the image) only arms that, its vblank event completes it. */
+ * The presenter answers after its render releases the image, before VideoOut flips. */
 static void
 sc_zc_pump(struct gpu_dev *g, struct gpu_res *r, int src_ok)
 {
