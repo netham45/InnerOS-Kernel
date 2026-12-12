@@ -407,7 +407,20 @@ slots as the printer streams packed absolute-timestamp `pfb` lines. A full
 ring drops the arriving record with its kind counted in the window header.
 The bounded PF transport ring is 256 KiB rather than 2 MiB and LOG_READ
 reports laps. `ps5/pf/pf_analyze.py` accepts records before their final
-window header (`stream=1`), including all frontend streams.
+window header (`stream=1`), including all frontend streams (packed `pfb` lines).
+
+Per-frame layer table (`pf_analyze.py [--table-only] RUN.log [frametimes]`): frames
+are cut by one present-boundary family per capture, chosen with `--frame-boundary`
+(`auto` tries the guest virtio-gpu `DRM_RESOURCE_FLUSH`, then the guest
+`DRM_ATOMIC` commit that installs a framebuffer, then the core scanout callback;
+lifecycles are never mixed and the report names the source and the frame count of
+each family). Windows with a lossy gpud/comp stream are scored and marked `PART`
+with per-layer retained coverage; only a missing core header, geometry mismatch or
+missing clock anchors exclude a window. Columns are wall-clock unions per layer
+(target-process on-CPU with a PC-sample vkd3d/venus split, guest submit, ring/virtio
+transport, core device, gpud, RADV CPU, GPU, waits/paging, present); unobserved is
+`-`, never zero, and layers overlap. Target processes are the ones the core
+profiled (`pf_targets`); `--game-comm REGEX` narrows them.
 
 ## Profiling groups and the crash ladder (m3br crashed twice; second time with the verified root)
 
