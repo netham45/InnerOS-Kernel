@@ -690,6 +690,24 @@ static void test_fence_bell_catch_up(void)
     CHECK(gs().fences_completed == N && gs().fences_failed == 0);
     gpu_down();
     check_baseline("fence-bell-catch-up");
+
+    /* the fallback (no SYNC_READ): the wait goes on one fence at a time, every fence is still completed */
+    __atomic_store_n(&gpu_sync_read, 0, __ATOMIC_SEQ_CST);
+    srv_reset();
+    CHECK(gpu_up(&GC_DEFAULT) == 0);
+    CHECK(c_ctx_create(1, 4) == VR_OK);
+    w0 = gs().waits_armed;
+    for (i = 0; i < N; i++)
+        CHECK(fenced_post(1, 0, 71 + (u64)i, &a[i]) >= 0);
+    CHECK(WAIT_STAT(waits_armed, w0 + 1, 2000));
+    CHECK(WAIT_STAT32(fences_pending, N, 2000));
+    srv_signal(1, 1, N);
+    for (i = 0; i < N; i++)
+        CHECK(vg_wait(&a[i], &used, 4000) == 0 && expect_fence(&a[i], VR_OK, 71 + (u64)i, 1, 0));
+    CHECK(srv_count(1, 21) == 0 && srv_count(1, 23) == N);                                   /* one SYNC_WAIT per fence, no SYNC_READ */
+    __atomic_store_n(&gpu_sync_read, 1, __ATOMIC_SEQ_CST);
+    gpu_down();
+    check_baseline("fence-bell-no-sync-read");
 }
 
 static void test_fences(void)

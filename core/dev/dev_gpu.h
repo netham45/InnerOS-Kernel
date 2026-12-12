@@ -708,6 +708,7 @@ void gpu_io_err_note(struct gpu_dev *g, const char *file, unsigned line);
 #define GPU_IO_ERR(g) GST_ADD(g, io_errors, 1)
 #endif
 extern u32 gpu_zc_cache_max;
+extern u32 gpu_sync_read;                        /* 1 (default): a doorbell is followed by one SYNC_READ that completes every fence the sync already covers; 0: the wait goes on one fence at a time (bell_seq only) */
 u32 gpu_wl_scale_abs(u32 fixed, u32 extent);   /* pointer position (24.8) -> guest tablet absolute 0..32767, rounded up (dev_gpu_wl.c) */                      /* 1..GPU_ZC_CACHE: how many scanout images stay alive across rebinds (1 = the old drop-on-rebind behaviour) */
 extern u32 gpu_skipped_transfers;                /* virgl TRANSFER3D / COPY_TRANSFER3D commands replaced by nothing because their resource has no backing (zero-copy target) */
 extern u32 gpu_virgl_gate_ms;                    /* BOOT gate wait for a zero-copy server (GPU_VIRGL_GATE_MS; a variable so the host test can shorten it) */

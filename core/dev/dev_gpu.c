@@ -1747,13 +1747,15 @@ ring_wait(struct gpu_dev *g, struct gpu_ctx *c, u32 ring)
 
 /* The doorbell of the oldest fence fired.  With two or more fences still pending behind it, ask for the sync's current value (one round trip) instead of waiting for each
  * of them in turn (one round trip each): everything it already covers completes at once.  The wait stays on the oldest fence that is left. */
+u32 gpu_sync_read = 1;
+
 static int
 ring_catch_up(struct gpu_dev *g, struct gpu_ctx *c, u32 ring)
 {
     struct gpu_ring *r = &c->rings[ring];
     int e;
 
-    if (r->head == NULL || r->head->next == NULL || r->bell_fd >= 0 || vt_fixed_active(&c->c))
+    if (!__atomic_load_n(&gpu_sync_read, __ATOMIC_RELAXED) || r->head == NULL || r->head->next == NULL || r->bell_fd >= 0 || vt_fixed_active(&c->c))
         return ring_wait(g, c, ring);
     r->bell_seq = r->head->seq;
     e = vt_sync_read_start(g, &c->c, r->sync_id);
