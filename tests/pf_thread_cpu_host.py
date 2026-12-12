@@ -89,6 +89,24 @@ class ThreadCPUFrameTests(unittest.TestCase):
         self.assertEqual(row['user_pc'], {'/lib/libx.so+0x234': 2})
         self.assertEqual(row['pc_quality']['validated_self_report'], 2)
         self.assertEqual(row['pc_quality']['excluded'], 1)
+
+    def test_legacy_irq_inference_pc_still_deduplicates_unchanged_frames(self):
+        class Stub:
+            def user_label(self, path, offset):
+                return f'{path}+{offset:#x}'
+
+        c = 5 << 32 | 7
+        rows = [pf.Record('core', 'VMA', 1, 5, 5, 7, 0x1000, 0x2000, 0),
+                pf.Record('core', 'VMA_PATH', 1, 5, 5, 7, 0x1000, 0x2000, 0x9)]
+        for t in (100, 200):  # same RIP and PC_STATE: the second is a repeated interrupt frame
+            rows.append(pf.Record('core', 'PC', 1, t, t, 42, 0x1234, 0x13, c))
+            rows.append(pf.Record('core', 'PC_STATE', 1, t, t, 42, 0x7ff0, 0x1234, 0x7ff0))
+        win = pf.Window(1, records=rows, paths={0x9: '/lib/libx.so'})
+        row = pf.guest_frame(pf.WindowIndex(win), pf.Frame(1, 1, 0, 1000, None),
+                             {}, {}, {'threads': {}}, Stub())[42]
+        self.assertEqual(row['user_pc'], {'/lib/libx.so+0x234': 1})
+        self.assertEqual(row['pc_quality']['validated_irq_inference'], 1)
+        self.assertEqual(row['pc_quality']['duplicate_frame'], 1)
     def test_streamed_core_batches_use_absolute_timestamps(self):
         import base64
 
