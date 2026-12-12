@@ -142,6 +142,7 @@ static void
 gpu_trace_outstanding(struct gpu_dev *g, u32 outst, const struct dev_vq_peek *pk)
 {
     struct gpu_job *hj;
+    struct { u32 id, n; } dqc[4] = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
     u32 dq = 0, inq = 0, stp = 0, ringp = 0, vsj = 0, ret = 0, retf = 0, retp = 0, anc = 0, tl0 = 0, scw = 0, ci, ri;
 
     for (ci = 0; ci < GPU_CTX_TABLE; ci++) {
@@ -149,8 +150,17 @@ gpu_trace_outstanding(struct gpu_dev *g, u32 outst, const struct dev_vq_peek *pk
 
         if (hc->state != GC_LIVE)
             continue;
-        for (hj = hc->dq_head; hj != NULL; hj = hj->next)
+        for (hj = hc->dq_head; hj != NULL; hj = hj->next) {
+            u32 k;
+
             dq++;
+            for (k = 0; k < 4 && dqc[k].n != 0 && dqc[k].id != hj->hdr.ctx_id; k++)
+                ;
+            if (k < 4) {                            /* the owners of the first four distinct ids; later ids are only in the total */
+                dqc[k].id = hj->hdr.ctx_id;
+                dqc[k].n++;
+            }
+        }
         stp += vt_fixed_active(&hc->c);
         vsj += hc->vs.job != NULL ? 1u + hc->vs.nmore : 0u;
         for (ri = 0; hc->rings != NULL && ri < hc->max_rings; ri++)
@@ -177,8 +187,9 @@ gpu_trace_outstanding(struct gpu_dev *g, u32 outst, const struct dev_vq_peek *pk
         scw++;
     for (hj = g->sc.infl_head; hj != NULL; hj = hj->snext)
         scw++;
-    lkl_printf("ps5: gpu ctrlq outstanding=%u (avail=%u last_avail=%u used=%u) held: dq=%u status_pending=%u vs_jobs=%u ring_jobs=%u inbox=%u retire_pending=%u held_retirements=%u retire_parked=%u anchor_parked=%u tl0=%u sc=%u\n",
-               outst, pk->avail_idx, pk->last_avail, pk->used_idx, dq, stp, vsj, ringp, inq, ret, retf, retp, anc, tl0, scw);
+    lkl_printf("ps5: gpu ctrlq outstanding=%u (avail=%u last_avail=%u used=%u) held: dq=%u status_pending=%u vs_jobs=%u ring_jobs=%u inbox=%u retire_pending=%u held_retirements=%u retire_parked=%u anchor_parked=%u tl0=%u sc=%u dq_by_ctx=%u:%u,%u:%u,%u:%u,%u:%u\n",
+               outst, pk->avail_idx, pk->last_avail, pk->used_idx, dq, stp, vsj, ringp, inq, ret, retf, retp, anc, tl0, scw,
+               dqc[0].id, dqc[0].n, dqc[1].id, dqc[1].n, dqc[2].id, dqc[2].n, dqc[3].id, dqc[3].n);
 }
 
 static void
@@ -3854,8 +3865,11 @@ recheck:
             GPU_RT('p', j->hdr.ctx_id, j->hdr.type & 0xffu, pc->id);        /* parked in its own context's queue */
             return;
         }
-        if (pc != NULL && pc->state == GC_LIVE) {
-            /* The context has no status pending itself, but another context that shares a resource with it does: that stream (an earlier job of the guest's control queue) must have executed before anything of this
+        if (pc != NULL && pc->state == GC_LIVE && pc->capset_id != GPU_CAPSET_ID) {
+            /* (Venus contexts never wait here, nor does anyone wait for a Venus peer: Venus orders its work with explicit fences and rings, the guest does not lean on the control
+             * queue's order between a Venus context and any other.  A Venus stream may even be what the peer's status waits for: the host renderer blocks on a ring until a
+             * notify of ANOTHER context arrives, and that notify would sit here behind the very status that waits for it.)
+             * The context has no status pending itself, but another context that shares a resource with it does: that stream (an earlier job of the guest's control queue) must have executed before anything of this
              * context is sent (pre-p39 the worker blocked in every status, which gave this order for free).  The job waits in the PEER's queue, behind everything that arrived before it, and the worker goes on with the
              * unrelated contexts; ctx_replay_deferred puts it back at the front of the inbox when the peer's status is done. */
             u32 s, w;
@@ -3869,7 +3883,7 @@ recheck:
                     s = w * 64u + (u32)__builtin_ctzll(m);
                     m &= m - 1;
                     peer = &g->ctx[s];
-                    if (peer->state != GC_LIVE || peer->retire.job != NULL || !vt_fixed_active(&peer->c))
+                    if (peer->state != GC_LIVE || peer->retire.job != NULL || !vt_fixed_active(&peer->c) || peer->capset_id == GPU_CAPSET_ID)
                         continue;
                     GPU_PF_WAIT(j, gpu_pf_fixed_reason(peer, GPF_WAIT_PEER_STATUS), peer->id);
                     ctx_park_job(g, peer, j);

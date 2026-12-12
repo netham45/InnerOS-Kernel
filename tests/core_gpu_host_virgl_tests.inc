@@ -3310,6 +3310,36 @@ static void test_async_status_share_order(void)
     check_baseline("async-status-share-order");
 }
 
+/* A Venus context never waits for another context's pending SUBMIT_STATUS, even when they share a resource (a virgl pair keeps the control queue's order: test_async_status_share_order).
+ * pf61: Xwayland's status waited for a notify of Warframe's Venus context that sat deferred behind that very status. */
+static void test_async_status_venus_not_held(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    u32 ma = as_stream_marker(1), used, word = 0;
+    struct vreq qa;
+    long long t0;
+
+    virgl_up(&gc);
+    __atomic_store_n(&gpu_async_status, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.import_support, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0 && c_ctx_create(71, 2) == VR_OK && c_ctx_create(72, 4) == VR_OK);
+    CHECK(c_blob(72, 960, 2, 7, 1, 4096, 0) == VR_OK);
+    CHECK(c_res(VC_ATTACH, 71, 960) == VR_OK);                                           /* the two contexts share a resource */
+    CHECK(gs().imports_live == 1);
+    srv_misbehave(MB_DELAY, 0x109, 1);
+    t0 = now_ns();
+    qa = c_submit_post(71, 0, 0, 0, &ma, 4, 4, 1);
+    usleep(60000);                                                                     /* 71's status is on the wire, its reply 300 ms away */
+    CHECK(c_submit(72, 0, 0, &word, sizeof(word)) == VR_OK);
+    CHECK(now_ns() - t0 < 250000000ll);                                                /* the Venus context did not wait for it */
+    CHECK(vg_wait(&qa, &used, 5000) == 0 && resp_type(&qa) == VR_OK);
+    CHECK(gpu_as.failed == 0 && gs().ctx_lost == 0);
+    CHECK(c_ctx_destroy(71) == VR_OK && c_ctx_destroy(72) == VR_OK);
+    __atomic_store_n(&gpu_async_status, LKL_GPU_ASYNC_STATUS, __ATOMIC_SEQ_CST);
+    gpu_down();
+    check_baseline("async-status-venus-not-held");
+}
+
 /* Every fenced command of every context is answered, whatever mix the guest queues: ring-fenced submits of three contexts (two share the scanout framebuffers), fenced flushes with SET_SCANOUT rebinds in between,
  * fenced non-ring commands (they wait behind an earlier fenced flush: the timeline list), late statuses (300 ms) on some streams.  Nothing may stay unanswered (the guest's fence would never signal: the app sleeps in
  * the DRM wait for ever); a seeded pseudo-random program, several rounds. */
