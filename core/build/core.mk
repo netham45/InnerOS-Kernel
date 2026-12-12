@@ -79,6 +79,7 @@ CORE_SOURCES += core/dev/dev_env.c core/dev/dev_errno.c core/dev/dev_iomem.c \
 CORE_SOURCES += core/entry/boot.c core/entry/module_meta.c core/entry/fault.c core/entry/test_k1.c core/entry/rootfs.c
 CORE_SOURCES += core/entry/shutdown.c
 CORE_SOURCES += core/entry/lease.c core/entry/snap_kernel.c core/entry/guard.c
+CORE_SOURCES += core/entry/wakewd.c
 CORE_SOURCES += core/host/host_stack.c core/host/host_obj.c
 CORE_SOURCES += core/vec/vec_regs.c core/vec/vec_syscall.c core/vec/vec_build.c \
 	core/vec/vec_dispatch.c core/vec/vec_trap.c core/vec/vec_sig.c core/vec/vec_fast.c core/vec/vec_trace.c core/vec/vec_segemu.c core/vec/vec_umip.c

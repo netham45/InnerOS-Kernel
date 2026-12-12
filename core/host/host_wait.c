@@ -131,10 +131,76 @@ pf_wait_wake(const struct pf_wb_wait *waiters, const void *chan, unsigned mode)
 
 struct host_wb {
     char *mtx;                  /* struct mtx storage (sizeof_mtx bytes) */
+    struct host_rec *armed;     /* wake watchdog: the records asleep on a wake-protocol object of this bucket (under the bucket) */
+    u32 wake_n;                 /* wakes ever made on this bucket */
 #if defined(LKL_PF) && LKL_PF
     struct pf_wb_wait *pf_waiters;
 #endif
 };
+
+/* Bucket held: every armed sleeper of `chan` learns that (and who) woke it. */
+static inline void
+wb_stamp_wake(struct host_wb *b, const void *chan)
+{
+    struct host_rec *a;
+    u64 now = host_tsc() | 1u;
+    void *td = host_curthread();
+
+    H_STORE(&b->wake_n, b->wake_n + 1);
+    for (a = b->armed; a != NULL; a = a->wd_next)
+        if (a->wd_obj == chan) {
+            H_STORE(&a->wd_wake_tsc, now);
+            H_STORE(&a->wd_wake_td, td);
+            H_STORE(&a->wd_wake_n, a->wd_wake_n + 1);
+        }
+}
+
+static void
+wd_unlink(struct host_rec *r)
+{
+    *r->wd_prev = r->wd_next;
+    if (r->wd_next != NULL)
+        r->wd_next->wd_prev = r->wd_prev;
+    r->wd_next = NULL;
+    r->wd_prev = NULL;
+    r->wd_b = NULL;
+}
+
+void
+host_wd_arm(struct host_wb *b, struct host_rec *r, u32 kind, const void *obj, u64 val, u64 deadline_ns)
+{
+    if (r == NULL)
+        return;
+    if (r->wd_b != NULL) {              /* armed already (a sleep that loops without leaving): re-arm in place; a stale link into another bucket is never touched */
+        if (r->wd_b != b)
+            return;
+        wd_unlink(r);
+    }
+    H_STORE(&r->wd_kind, kind);
+    H_STORE(&r->wd_obj, obj);
+    H_STORE(&r->wd_val, val);
+    H_STORE(&r->wd_deadline_ns, deadline_ns);
+    H_STORE(&r->wd_wake_tsc, 0);
+    H_STORE(&r->wd_wake_td, (void *)0);
+    H_STORE(&r->wd_wake_n, 0);
+    r->wd_b = b;
+    r->wd_next = b->armed;
+    r->wd_prev = &b->armed;
+    if (b->armed != NULL)
+        b->armed->wd_prev = &r->wd_next;
+    b->armed = r;
+    H_STORE(&r->wd_tsc, host_tsc() | 1u);       /* publishes the descriptor */
+}
+
+void
+host_wd_disarm(struct host_wb *b, struct host_rec *r)
+{
+    if (r == NULL)
+        return;
+    H_STORE(&r->wd_tsc, 0);                     /* first: the watchdog re-validates it under this bucket */
+    if (r->wd_b == b)
+        wd_unlink(r);
+}
 
 static struct host_wb wb_tab[NBUCKET];
 static char *wb_mem;
@@ -213,8 +279,10 @@ host_wb_enter(struct host_wb *b, struct host_rec *r, const void *chan)
 void
 host_wb_leave(struct host_wb *b, struct host_rec *r)
 {
-    if (r != NULL)
+    if (r != NULL) {
+        host_wd_disarm(b, r);
         H_STORE(&r->waiting, (const void *)0);
+    }
     host_wb_unlock(b);
 }
 
@@ -324,6 +392,7 @@ host_wake_one(const void *chan)
     b = host_wb_for(chan);
 
     host_wb_lock(b);
+    wb_stamp_wake(b, chan);
 #if defined(LKL_PF) && LKL_PF
     pf_wait_wake(b->pf_waiters, chan, 0);
 #endif
@@ -341,6 +410,7 @@ host_wake_all(const void *chan)
     b = host_wb_for(chan);
 
     host_wb_lock(b);
+    wb_stamp_wake(b, chan);
 #if defined(LKL_PF) && LKL_PF
     pf_wait_wake(b->pf_waiters, chan, 1);
 #endif
@@ -459,6 +529,7 @@ host_wait_ne(u32 *word, u32 val)
             return 1;
         }
         PF_WORD_START(lkl_pf_now_ns());
+        host_wd_arm(b, r, HOST_WD_K_WORD32, word, val, 0);
         host_wb_sleep(b, word);
         host_wb_leave(b, r);
     }
@@ -484,6 +555,7 @@ host_wait_ne64(u64 *word, u64 val)
             return 1;
         }
         PF_WORD_START(lkl_pf_now_ns());
+        host_wd_arm(b, r, HOST_WD_K_WORD64, word, val, 0);
         host_wb_sleep(b, word);
         host_wb_leave(b, r);
     }
@@ -568,6 +640,7 @@ wait_ne_timed(u32 *word, u32 val, u64 timeout_ns, int ignore_dead, struct lkl_mw
         if (sbt == 0)
             sbt = 1;
         PF_WORD_START(now);
+        host_wd_arm(b, r, HOST_WD_K_WORD32, word, val, deadline);
         how = wb_sleep(b, word, sbt WB_PF_ARG(1));
         host_wb_leave(b, r);                            /* the loop re-tests the word and the deadline */
     }
@@ -670,6 +743,7 @@ wait_ms_intr(struct lkl_mw_w *w, lkl_u32 *word, lkl_u32 val, lkl_u32 timeout_ms)
             sbt = 1;
         H_ADD(&wb_nwaiters, 1);
         PF_WORD_START(now);
+        host_wd_arm(b, r, HOST_WD_K_WORD32, word, val, deadline);
 #if defined(LKL_PF) && LKL_PF
         target = lkl_pf_current_target();
         if (target)
@@ -763,4 +837,269 @@ void
 lkl_host_wake_one(const void *word)
 {
     host_wake_one(word);
+}
+
+/* ---- wake watchdog ------------------------------------------------------------------
+ *
+ * Every sleep on a wake-protocol object arms the sleeper's thread record (host_wd_arm: kind, object, the value a word sleep continues on, the deadline of a timed sleep, and
+ * wd_tsc LAST) and links it into its wait bucket's list of armed sleepers; a waker (host_wake_one/all, a sem grant) walks that list under the bucket and stamps every armed sleeper of
+ * its channel, so a sleep knows exactly when and by whom it was last woken - a wake of another channel that shares the bucket never counts.  The scan runs on its own native thread,
+ * never on a guest token or a guest tick, and needs neither the CPU lease nor a lock to find a candidate: it reads the arm descriptor with atomics and drops it if wd_tsc moved.  Only a
+ * sleeper that is already older than min_ms is looked at further, and then under the wait bucket of its object, which also keeps the object alive (every waiter leaves, and every object
+ * is freed, through that bucket).
+ *
+ * What counts as lost is a predicate, not a guess.  A word sleep ends when *word != val: if it is already true, the sleep is waiting for a wake that either never came or went to
+ * another channel.  A host mutex sleeper retries once woken: a FREE mutex with a sleeper is a lost unlock wake.  A semaphore waiter is queued only while no unit is available (every up()
+ * dispatches under the bucket): units and a queue together are a grant that was never made, and a record that was granted (and woken) but still has not run min_ms later is a wake the
+ * host did not deliver or a thread the host never scheduled.  A predicate that holds for one instant is a wake in flight (a store, then a wake a few ns later), so WORD_LOST /
+ * MUTEX_LOST / SEM_OWED must hold in `confirm` consecutive visits of the same sleep (wd_tsc identifies it).
+ *
+ * Bounded: one call visits at most scan->max_buckets of the 256 record-table buckets, from a cursor kept in the stats, and emits at most scan->max_events events.  A finding that
+ * exceeds the event budget is NOT marked reported (its ladder step is untouched) and is counted in stats->deferred: the next call reports it. */
+struct wd_ctx {
+    const struct lkl_host_wd_scan *sc;
+    struct lkl_host_wd_stats *st;
+    u64 now_tsc, min_cycles, min_ns;
+    u32 events_left;                    /* ~0u = unlimited */
+};
+
+static u64
+wd_ns(const struct wd_ctx *c, u64 cycles)
+{
+    u64 khz = c->sc->tsc_khz, per_s = khz * 1000ull;
+
+    return (cycles / per_s) * 1000000000ull + (cycles % per_s) * 1000000ull / khz;
+}
+
+/* The report ladder of one sleep keeps a nibble per class in wd_rep_level: reported steps + 1.  Step k is "age >= min * 10^k".  True when a new step was reached (and records it). */
+static int
+wd_ladder(struct host_rec *r, unsigned shift, u64 age_ns, u64 min_ns, u32 *step)
+{
+    u32 k = 0, have = (H_LOAD(&r->wd_rep_level) >> shift) & 0xfu;
+    u64 thr = min_ns;
+
+    if (age_ns < min_ns)
+        return 0;
+    while (k < 14 && age_ns / 10 >= thr) {
+        thr *= 10;
+        k++;
+    }
+    if (have >= k + 1)
+        return 0;
+    H_STORE(&r->wd_rep_level, (H_LOAD(&r->wd_rep_level) & ~(0xfu << shift)) | ((k + 1) << shift));
+    *step = k;
+    return 1;
+}
+
+/* The event budget, checked before the ladder is touched: a spent budget consumes nothing and the finding stays pending. */
+static int
+wd_budget(struct wd_ctx *c)
+{
+    if (c->events_left == 0) {
+        c->st->deferred++;
+        return 0;
+    }
+    return 1;
+}
+
+static void
+wd_emit(struct wd_ctx *c, struct host_rec *r, struct lkl_host_wd_event *ev, u32 kind, u64 age_ns)
+{
+    const char *nm = H_LOAD(&r->name);
+    unsigned i;
+
+    ev->kind = kind;
+    ev->tid = H_LOAD(&r->tid);
+    ev->td = H_LOAD(&r->td);
+    ev->age_ns = age_ns;
+    for (i = 0; nm != NULL && i < sizeof(ev->name) - 1 && nm[i] != '\0'; i++)
+        ev->name[i] = nm[i];
+    ev->name[i] = '\0';
+    c->st->events++;
+    if (c->events_left != ~0u)
+        c->events_left--;
+    switch (kind) {
+    case LKL_HOST_WD_WORD_LOST:   c->st->word_lost++; break;
+    case LKL_HOST_WD_TIMER_LATE:  c->st->timer_late++; break;
+    case LKL_HOST_WD_MUTEX_LOST:  c->st->mutex_lost++; break;
+    case LKL_HOST_WD_SEM_OWED:    c->st->sem_owed++; break;
+    case LKL_HOST_WD_SEM_GRANTED: c->st->sem_granted++; break;
+    default: break;
+    }
+    if (c->sc->emit != NULL)
+        c->sc->emit(ev, c->sc->arg);
+}
+
+static void
+wd_scan_one(struct host_rec *r, void *arg)
+{
+    struct wd_ctx *c = arg;
+    struct host_wb *b;
+    struct lkl_host_wd_event ev;
+    struct lkl_host_wd_event ev2;
+    u64 tsc = H_LOAD(&r->wd_tsc), val, deadline, grant, age, grant_age = 0, late_ns = 0, sig_tsc = 0;
+    const void *obj;
+    u32 kind, step = 0, sig_n = 0;
+    void *sig_td = NULL;
+    int lost = 0, want_late, want_grant;
+    u64 a = 0, bb = 0, age_ns;
+
+    if (tsc == 0 || H_LOAD(&r->td) == NULL)
+        return;
+    kind = H_LOAD(&r->wd_kind);
+    obj = H_LOAD(&r->wd_obj);
+    val = H_LOAD(&r->wd_val);
+    deadline = H_LOAD(&r->wd_deadline_ns);
+    grant = H_LOAD(&r->wd_grant_tsc);
+    if (H_LOAD(&r->wd_tsc) != tsc || obj == NULL)       /* re-armed or disarmed while we read it: not a sleep we can describe */
+        return;
+    age = c->now_tsc > tsc ? c->now_tsc - tsc : 0;
+    age_ns = wd_ns(c, age);
+    c->st->armed_now++;
+    c->st->armed_seen++;
+    if (age_ns > c->st->max_age_ns)
+        c->st->max_age_ns = age_ns;
+    if (H_LOAD(&r->wd_rep_tsc) != tsc) {                /* a new sleep: its ladder starts again */
+        H_STORE(&r->wd_rep_tsc, tsc);
+        H_STORE(&r->wd_rep_level, 0);
+        H_STORE(&r->wd_confirm, 0);
+    }
+    if (kind == HOST_WD_K_SEM && grant != 0 && c->now_tsc > grant)
+        grant_age = c->now_tsc - grant;
+    if (deadline != 0 && c->sc->now_ns > deadline)
+        late_ns = c->sc->now_ns - deadline;
+    want_late = late_ns >= c->min_ns;
+    want_grant = grant_age >= c->min_cycles;
+    if (age < c->min_cycles && !want_late && !want_grant) {
+        H_STORE(&r->wd_confirm, 0);
+        return;
+    }
+
+    b = host_wb_for(obj);
+    host_wb_lock(b);
+    if (H_LOAD(&r->wd_tsc) != tsc) {                    /* it woke while we waited for the bucket */
+        host_wb_unlock(b);
+        return;
+    }
+    switch (kind) {
+    case HOST_WD_K_WORD32:
+        a = (u32)val;
+        bb = H_LOAD((const u32 *)obj);
+        lost = bb != a;
+        break;
+    case HOST_WD_K_WORD64:
+        a = val;
+        bb = H_LOAD((const u64 *)obj);
+        lost = bb != a;
+        break;
+    case HOST_WD_K_MUTEX: {
+        u32 st;
+        void *owner;
+
+        host_mutex_wd_peek((struct lkl_mutex *)obj, &st, &owner);
+        a = st;
+        bb = (u64)(unsigned long)owner;
+        lost = st == 0;
+        break;
+    }
+    case HOST_WD_K_SEM: {
+        u64 st;
+        int queued;
+        u64 up_tsc;
+        u32 ups;
+
+        host_sem_wd_peek((struct lkl_sem *)obj, &st, &queued, &up_tsc, &sig_td, &ups);
+        a = st;
+        lost = (st & 0xffffffffull) != 0 && queued;     /* SEM_OWED */
+        sig_tsc = up_tsc;                               /* the latest up() of the semaphore: that is who last signalled a queued waiter */
+        sig_n = ups;
+        break;
+    }
+    default:
+        break;
+    }
+    if (kind != HOST_WD_K_SEM) {                        /* the wakes addressed to THIS sleep (exact: stamped by the waker under this bucket) */
+        sig_tsc = H_LOAD(&r->wd_wake_tsc);
+        sig_td = H_LOAD(&r->wd_wake_td);
+        sig_n = H_LOAD(&r->wd_wake_n);
+    } else if (H_LOAD(&r->wd_wake_n) != 0) {            /* granted: the grant itself is the wake */
+        sig_tsc = H_LOAD(&r->wd_wake_tsc);
+        sig_td = H_LOAD(&r->wd_wake_td);
+    }
+    host_wb_unlock(b);
+
+    ev.obj = (u64)(unsigned long)obj;
+    ev.a = a;
+    ev.b = bb;
+    ev.sig_age_ns = sig_tsc != 0 && c->now_tsc > sig_tsc ? wd_ns(c, c->now_tsc - sig_tsc) : 0;
+    ev.sig_td = sig_td;
+    ev.sig_n = sig_n;
+    ev.sig_same_chan = sig_tsc != 0;                    /* 1: a wake / up addressed to this sleep or semaphore exists; 0: none has been made since the sleep began */
+    ev.confirms = 0;
+
+    if (lost && age >= c->min_cycles) {
+        u32 n = H_LOAD(&r->wd_confirm) + 1;
+
+        H_STORE(&r->wd_confirm, n);
+        ev.confirms = n;
+        if (n >= (c->sc->confirm ? c->sc->confirm : 1u) && wd_budget(c) &&
+            wd_ladder(r, 0, age_ns, c->min_ns, &step)) {
+            ev.level = step;
+            wd_emit(c, r, &ev, kind == HOST_WD_K_SEM ? LKL_HOST_WD_SEM_OWED :
+                    kind == HOST_WD_K_MUTEX ? LKL_HOST_WD_MUTEX_LOST : LKL_HOST_WD_WORD_LOST,
+                    age_ns);
+        }
+    } else {
+        H_STORE(&r->wd_confirm, 0);
+    }
+    if (want_late && wd_budget(c) && wd_ladder(r, 4, late_ns, c->min_ns, &step)) {
+        ev2 = ev;
+        ev2.level = step;
+        ev2.a = late_ns;
+        ev2.b = 0;
+        wd_emit(c, r, &ev2, LKL_HOST_WD_TIMER_LATE, age_ns);
+    }
+    if (want_grant) {
+        u64 grant_ns = wd_ns(c, grant_age);
+
+        if (wd_budget(c) && wd_ladder(r, 8, grant_ns, c->min_ns, &step)) {
+            ev2 = ev;
+            ev2.level = step;
+            wd_emit(c, r, &ev2, LKL_HOST_WD_SEM_GRANTED, grant_ns);
+        }
+    }
+}
+
+void
+lkl_host_wake_watch(const struct lkl_host_wd_scan *scan, struct lkl_host_wd_stats *stats)
+{
+    struct wd_ctx c;
+    u32 wraps = 0;
+
+    if (scan == NULL || stats == NULL || scan->tsc_khz == 0 || host_cold())
+        return;
+    c.sc = scan;
+    c.st = stats;
+    c.now_tsc = host_tsc();
+    c.min_ns = (u64)scan->min_ms * 1000000ull;
+    c.min_cycles = (u64)scan->min_ms * scan->tsc_khz;
+    c.events_left = scan->max_events ? scan->max_events : ~0u;
+    stats->armed_now = 0;
+    stats->max_age_ns = 0;
+    (void)host_rec_walk(&stats->cursor, &stats->skip, scan->max_records ? scan->max_records : ~0u, wd_scan_one, &c, &wraps);
+    stats->passes += wraps;                             /* the walk passed the end of the table: a sweep is complete */
+    stats->scans++;
+}
+
+/* A record is being released: it must not stay linked in a bucket's armed list (the next waker would stamp recycled memory). */
+void
+host_wd_release(struct host_rec *r)
+{
+    struct host_wb *b = H_LOAD(&r->wd_b);
+
+    if (b == NULL || H_LOAD(&wb_mem) == NULL)
+        return;
+    host_wb_lock(b);
+    host_wd_disarm(b, r);
+    host_wb_unlock(b);
 }

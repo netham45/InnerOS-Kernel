@@ -537,6 +537,10 @@ static int teardown_once(lkl_u32 timeout_ms)
         TEARDOWN_BUSY("lease-sampler", 0, 0);
         return LKL_EBUSY;
     }
+    if (lkl_core_wake_watch_stop() != 0) {  /* same: a wedged watchdog thread still owns host objects */
+        TEARDOWN_BUSY("wake-watch", 0, 0);
+        return LKL_EBUSY;
+    }
     if ((LKL_TARGET_PROF_SAMPLER || LKL_TARGET_PF) && lkl_target_prof_stop() != 0) {
         TEARDOWN_BUSY("profile-sampler", 0, 0);
         return LKL_EBUSY;
@@ -1684,6 +1688,11 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
         lkl_vec_trace_start(tb, LKL_TRACE_RING_EVENTS);
     }
     e = lkl_core_lease_start(bargs.lease_watchdog_ms);      /* knob off (default): nothing starts */
+    if (e) {
+        lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);
+        return e;
+    }
+    e = lkl_core_wake_watch_start();                        /* always on: no knob; one sleeping kthread, no lease */
     if (e) {
         lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);
         return e;

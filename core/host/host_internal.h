@@ -126,6 +126,23 @@ int  host_wait_ne_timed_teardown(u32 *word, u32 val, u64 timeout_ns);   /* same,
 void host_wake_dead_sleepers(void);       /* DEAD: wake every sleeper once */
 u32  host_nwaiters(void);
 
+/* ---- wake watchdog (host_wait.c; public face lkl_host_wake_watch in lkl_host.h) -------- */
+#define HOST_WD_K_WORD32 1u
+#define HOST_WD_K_WORD64 2u
+#define HOST_WD_K_MUTEX  3u
+#define HOST_WD_K_SEM    4u
+static inline u64 host_tsc(void) { return __builtin_ia32_rdtsc(); }
+/* Arm / disarm the calling thread's sleep record for the wake watchdog, under the wait bucket `b` of `obj` (after host_wb_enter, before the sleep).  Arming links the record into
+ * the bucket's list of armed sleepers: a waker walks it and stamps every sleeper of its channel, so each sleep knows exactly who woke it last.  host_wb_leave() disarms. */
+void host_wd_arm(struct host_wb *b, struct host_rec *r, u32 kind, const void *obj, u64 val, u64 deadline_ns);
+void host_wd_disarm(struct host_wb *b, struct host_rec *r);
+/* Object peeks for the watchdog: called with the object's wait bucket held, for a waiter registered on it. */
+struct lkl_sem;
+struct lkl_mutex;
+void host_sem_wd_peek(struct lkl_sem *s, u64 *state, int *queued, u64 *last_up_tsc, void **last_up_td, u32 *ups);
+void host_mutex_wd_peek(struct lkl_mutex *m, u32 *state, void **owner);
+
+
 /* ---- host_obj.c: registry of host-op allocations --------------------------------------- */
 #define HOST_OBJ_SEM    1u
 #define HOST_OBJ_MUTEX  2u
@@ -160,6 +177,23 @@ struct host_rec {
     const void *wchan;                   /* channel the sleep really waits on when it is not `waiting` (sem FIFO: this record's own `granted`); read and written under the wait bucket of `waiting` */
     struct host_rec *wnext, *wprev;      /* sem FIFO queue links (under the sem's wait bucket) */
     u32 granted;                         /* sem FIFO: a unit was handed to this waiter (under the bucket; the waiter reads it under the same bucket) */
+    /* Wake watchdog (host_wait.c host_wd_scan): what this thread is asleep on and since when.  Written by the owner under the wait bucket of wd_obj with wd_tsc LAST
+     * (a release store: a nonzero wd_tsc publishes the rest), cleared by host_wb_leave; the watchdog thread reads them lock-free, takes the bucket and re-validates wd_tsc
+     * before it looks at the object.  wd_rep_* is private to the watchdog (the report ladder of one sleep): nothing is ever suppressed without a counter. */
+    u64 wd_tsc;                          /* TSC when the sleep was armed; 0 = not armed (not asleep on a wake-protocol object) */
+    const void *wd_obj;                  /* sem / mutex / word */
+    u64 wd_val;                          /* word waits: the value the sleep continues on (*wd_obj == wd_val) */
+    u64 wd_deadline_ns;                  /* host_op_time() ns at which a timed sleep ends (0 = untimed) */
+    u64 wd_grant_tsc;                    /* sem FIFO: TSC at which a unit was handed to this record (0 = none); under the bucket */
+    u32 wd_kind;                         /* HOST_WD_K_* */
+    u32 wd_rep_level;                    /* watchdog: report ladder step reached for wd_rep_tsc */
+    u64 wd_rep_tsc;                      /* watchdog: the wd_tsc the ladder belongs to */
+    u32 wd_confirm;                      /* watchdog: consecutive scans that saw the lost-wake predicate true for wd_rep_tsc */
+    struct host_rec *wd_next, **wd_prev; /* the armed-sleeper list of the bucket wd_b (under that bucket) */
+    struct host_wb *wd_b;
+    u64 wd_wake_tsc;                     /* the latest wake addressed to this very sleep (written by the waker, under the bucket); 0 = none yet */
+    void *wd_wake_td;                    /* ... and the thread that made it (identity only) */
+    u32 wd_wake_n;                       /* wakes addressed to this sleep */
 #if defined(LKL_PF) && LKL_PF
     u32 pf_target;                      /* waiter's own target decision, under its semaphore bucket */
 #endif
@@ -177,6 +211,9 @@ struct host_rec {
 #define HOST_REC_DONE      0x4u          /* fn finished; lingering until joined */
 #define HOST_REC_JOINED    0x8u
 #define HOST_REC_PARKED    0x10u         /* host_dead_unwind found no entry frame: parked for good (stats.nparked), a non-interruptible sleep */
+
+void host_wd_release(struct host_rec *r);         /* host_wait.c: unlink a released record from its bucket's armed list */
+u32  host_rec_walk(u32 *bucket, u32 *skip, u32 max_records, void (*fn)(struct host_rec *, void *), void *arg, u32 *wraps);   /* bounded lock-free walk with a persistent position */
 
 struct host_rec *host_rec_find(void *td);          /* lock-free; td must be a live native thread */
 struct host_rec *host_rec_find_kthread(void *td);  /* join handle lookup; does not dereference td */

@@ -8,6 +8,9 @@ int lkl_core_lease_start(lkl_u32 threshold_ms);
 /* Teardown / failed BOOT: stop and join the sampler. EBUSY leaves its
  * resources intact so the next DEAD HALT can retry. */
 int lkl_core_lease_stop(void);
+/* The wake watchdog thread (core/entry/wakewd.c): always on, started by BOOT after the lease sampler, stopped (and joined) first by teardown.  EBUSY: the join timed out. */
+int lkl_core_wake_watch_start(void);
+int lkl_core_wake_watch_stop(void);
 /* SNAPSHOT: core-owned counters (any state) ... */
 void lkl_core_lease_counters(struct lkl_snap_lease *out);
 /* ... and the kernel's hold histogram + live holder; run in a guarded entry, only while RUNNING. */

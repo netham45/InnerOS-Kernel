@@ -265,11 +265,15 @@ host_irq_main(void *unused)
             w = 0;
         if (w == 0 && !stop) {
             struct host_wb *b = host_wb_for(pending);
+            struct host_rec *wr = host_rec_find(host_curthread());     /* registered for the wake watchdog only: `waiting` stays unset, DEAD must not wake this thread */
 
             /* not DEAD-aware on purpose: dead or alive, sleep until an event or stop */
             host_wb_enter(b, NULL, pending);
-            if (H_LOAD(pending) == 0)
+            if (H_LOAD(pending) == 0) {
+                host_wd_arm(b, wr, HOST_WD_K_WORD64, pending, 0, 0);
                 host_wb_sleep(b, pending);
+                host_wd_disarm(b, wr);
+            }
             host_wb_leave(b, NULL);
             continue;
         }

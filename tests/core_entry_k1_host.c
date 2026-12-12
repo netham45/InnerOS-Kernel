@@ -107,6 +107,9 @@ int lkl_host_thread_join_bounded(lkl_thread_t tid, lkl_u32 ms)
     (void)ms;
     return lkl_core_host_ops.thread_join(tid);
 }
+/* core/entry/wakewd.c: the always-on wake watchdog thread.  The mock thread_create runs its body inline, so these tests do not link the real one (tests/core_wakewd_host.c drives it). */
+int lkl_core_wake_watch_start(void) { return 0; }
+int lkl_core_wake_watch_stop(void) { return 0; }
 int host_thread_fini(void) { return 0; }
 static void mock_thread_detach(void) { }
 static unsigned long long mock_time(void)

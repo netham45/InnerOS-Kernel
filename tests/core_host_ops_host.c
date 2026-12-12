@@ -3099,6 +3099,363 @@ static void test_ram_headroom(void)
 }
 #endif
 
+/* ---- wake watchdog (core/host/host_wait.c lkl_host_wake_watch; the thread around it is core/entry/wakewd.c) ----------------------------------------------------------------
+ *
+ * Every pathology below is INJECTED - a store without its wake, a unit added without its grant, an unlock without its wake, a woken thread that is kept away from its CPU - and
+ * each must be reported once per ladder step with the right kind and the right attribution; a healthy workload (the stress at the end) must report nothing. */
+struct wd_cap {
+    struct lkl_host_wd_event ev[64];
+    int n;
+};
+static void wd_cap_emit(const struct lkl_host_wd_event *e, void *arg)
+{
+    struct wd_cap *c = arg;
+
+    if (c->n < 64)
+        c->ev[c->n] = *e;
+    c->n++;
+}
+static unsigned long long wd_khz;
+static void wd_calibrate(void)
+{
+    long long t0 = now_ns();
+    unsigned long long c0 = __builtin_ia32_rdtsc();
+
+    sleep_ms(50);
+    wd_khz = (__builtin_ia32_rdtsc() - c0) * 1000000ull / (unsigned long long)(now_ns() - t0);
+}
+static void wd_scan(struct wd_cap *cap, struct lkl_host_wd_stats *st, unsigned min_ms, unsigned confirm, unsigned max_records, unsigned max_events)
+{
+    struct lkl_host_wd_scan sc;
+
+    memset(&sc, 0, sizeof(sc));
+    sc.now_ns = ops->time();
+    sc.tsc_khz = wd_khz;
+    sc.min_ms = min_ms;
+    sc.confirm = confirm;
+    sc.max_records = max_records;
+    sc.max_events = max_events;
+    sc.emit = wd_cap_emit;
+    sc.arg = cap;
+    lkl_host_wake_watch(&sc, st);
+}
+struct wd_wctx {
+    lkl_u32 w;
+    lkl_u32 ms;
+    int rc, done;
+    struct lkl_sem *s;
+    struct lkl_mutex *m;
+};
+static void wd_word_waiter(void *p)
+{
+    struct wd_wctx *c = p;
+
+    c->rc = lkl_host_wait_ms(&c->w, 0, c->ms);
+    __atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
+}
+static void wd_sem_waiter(void *p)
+{
+    struct wd_wctx *c = p;
+
+    ops->sem_down(c->s);
+    __atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
+}
+static void wd_mutex_waiter(void *p)
+{
+    struct wd_wctx *c = p;
+
+    ops->mutex_lock(c->m);
+    ops->mutex_unlock(c->m);
+    __atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
+}
+static int wd_done(void *p) { return __atomic_load_n(&((struct wd_wctx *)p)->done, __ATOMIC_ACQUIRE); }
+
+/* ping-pong / contention workload of the no-false-positive stress */
+struct wd_pp {
+    lkl_u32 turn;
+    struct lkl_sem *sa, *sb;
+    struct lkl_mutex *m;
+    long counter;
+    int n;
+};
+static void wd_pp_x(void *p)
+{
+    struct wd_pp *c = p;
+    int i;
+
+    for (i = 0; i < c->n; i++) {
+        while (lkl_host_wait_ms(&c->turn, 0, 2000) == 2)
+            ;
+        __atomic_store_n(&c->turn, 0, __ATOMIC_SEQ_CST);
+        lkl_host_wake(&c->turn);
+    }
+}
+static void wd_pp_y(void *p)
+{
+    struct wd_pp *c = p;
+    int i;
+
+    for (i = 0; i < c->n; i++) {
+        __atomic_store_n(&c->turn, 1, __ATOMIC_SEQ_CST);
+        lkl_host_wake(&c->turn);
+        while (lkl_host_wait_ms(&c->turn, 1, 2000) == 2)
+            ;
+    }
+}
+static void wd_pp_sa(void *p)
+{
+    struct wd_pp *c = p;
+    int i;
+
+    for (i = 0; i < c->n; i++) {
+        ops->sem_down(c->sa);
+        ops->sem_up(c->sb);
+    }
+}
+static void wd_pp_sb(void *p)
+{
+    struct wd_pp *c = p;
+    int i;
+
+    for (i = 0; i < c->n; i++) {
+        ops->sem_up(c->sa);
+        ops->sem_down(c->sb);
+    }
+}
+static void wd_pp_mx(void *p)
+{
+    struct wd_pp *c = p;
+    int i;
+
+    for (i = 0; i < c->n; i++) {
+        ops->mutex_lock(c->m);
+        c->counter++;
+        ops->mutex_unlock(c->m);
+    }
+}
+
+static void test_wake_watch(void)
+{
+    struct wd_cap cap;
+    struct lkl_host_wd_stats st;
+    struct wd_wctx c, cw[4];
+    lkl_thread_t t, tt[4];
+    unsigned long long u;
+    int i;
+
+    wd_calibrate();
+    CHECK(wd_khz > 100000ull);
+
+    /* healthy sleeper: a word that did not move is not a lost wake, whatever its age */
+    memset(&cap, 0, sizeof(cap));
+    memset(&st, 0, sizeof(st));
+    memset(&c, 0, sizeof(c));
+    c.ms = 20000;
+    t = ops->thread_create(wd_word_waiter, &c);
+    CHECK(t != 0);
+    sleep_ms(80);
+    wd_scan(&cap, &st, 30, 2, 0, 0);
+    wd_scan(&cap, &st, 30, 2, 0, 0);
+    CHECK(cap.n == 0 && st.events == 0);
+    CHECK(st.armed_now >= 1 && st.max_age_ns >= 60000000ull);   /* it is seen, and its age is right */
+
+    /* LOST WAKE: the producer stored the word and never woke the channel.  Reported once `confirm` scans saw it, once per ladder step, with "no wake addressed to this sleep" */
+    __atomic_store_n(&c.w, 1, __ATOMIC_SEQ_CST);
+    wd_scan(&cap, &st, 30, 2, 0, 0);
+    CHECK(cap.n == 0);                                          /* one sighting is a wake in flight */
+    wd_scan(&cap, &st, 30, 2, 0, 0);
+    CHECK(cap.n == 1 && st.word_lost == 1);
+    CHECK(cap.ev[0].kind == LKL_HOST_WD_WORD_LOST && cap.ev[0].a == 0 && cap.ev[0].b == 1 && cap.ev[0].confirms == 2);
+    CHECK(cap.ev[0].obj == (unsigned long long)(unsigned long)&c.w && cap.ev[0].td != NULL && cap.ev[0].tid != 0);
+    CHECK(cap.ev[0].sig_same_chan == 0 && cap.ev[0].sig_n == 0 && cap.ev[0].sig_age_ns == 0 && cap.ev[0].sig_td == NULL);
+    CHECK(cap.ev[0].age_ns >= 60000000ull && cap.ev[0].level == 0);
+    wd_scan(&cap, &st, 30, 2, 0, 0);
+    CHECK(cap.n == 1 && st.events == 1);                        /* the ladder: not again at the same step */
+    lkl_host_wake(&c.w);
+    CHECK(wait_for(wd_done, &c, 2000) && c.rc == 0);
+    CHECK(ops->thread_join(t) == 0);
+    wd_scan(&cap, &st, 30, 2, 0, 0);
+    CHECK(cap.n == 1);                                          /* the woken sleep is gone: nothing new (the lkl-irq pump's own idle sleep stays armed, healthy) */
+
+    /* a wake of ANOTHER channel is never attributed to the sleep */
+    {
+        static lkl_u32 other;
+
+        memset(&cap, 0, sizeof(cap));
+        memset(&c, 0, sizeof(c));
+        c.ms = 20000;
+        t = ops->thread_create(wd_word_waiter, &c);
+        sleep_ms(40);
+        __atomic_store_n(&c.w, 1, __ATOMIC_SEQ_CST);
+        lkl_host_wake(&other);
+        sleep_ms(50);
+        wd_scan(&cap, &st, 30, 2, 0, 0);
+        wd_scan(&cap, &st, 30, 2, 0, 0);
+        CHECK(cap.n == 1 && cap.ev[0].kind == LKL_HOST_WD_WORD_LOST);
+        CHECK(cap.ev[0].sig_same_chan == 0 && cap.ev[0].sig_n == 0 && cap.ev[0].sig_td == NULL);
+        lkl_host_wake(&c.w);
+        CHECK(wait_for(wd_done, &c, 2000));
+        CHECK(ops->thread_join(t) == 0);
+    }
+
+    /* WOKEN BUT NOT RUN: the wake was addressed to the sleep (attributed: who, how long ago) but the host thread never got a CPU */
+    memset(&cap, 0, sizeof(cap));
+    memset(&c, 0, sizeof(c));
+    c.ms = 20000;
+    t = ops->thread_create(wd_word_waiter, &c);
+    sleep_ms(40);
+    __atomic_store_n(&mock_resume_delay_ms, 500, __ATOMIC_RELAXED);
+    __atomic_store_n(&c.w, 1, __ATOMIC_SEQ_CST);
+    lkl_host_wake(&c.w);
+    sleep_ms(80);
+    wd_scan(&cap, &st, 30, 2, 0, 0);
+    wd_scan(&cap, &st, 30, 2, 0, 0);
+    CHECK(cap.n == 1 && cap.ev[0].kind == LKL_HOST_WD_WORD_LOST);
+    CHECK(cap.ev[0].sig_same_chan == 1 && cap.ev[0].sig_n == 1 && cap.ev[0].sig_td != NULL && cap.ev[0].sig_age_ns > 0 && cap.ev[0].sig_age_ns < 400000000ull);
+    CHECK(wait_for(wd_done, &c, 3000) && c.rc == 0);
+    CHECK(ops->thread_join(t) == 0);
+    __atomic_store_n(&mock_resume_delay_ms, 0, __ATOMIC_RELAXED);
+
+    /* LATE TIMER: a 40 ms timed sleep whose thread only runs 500 ms later */
+    memset(&cap, 0, sizeof(cap));
+    memset(&c, 0, sizeof(c));
+    c.ms = 40;
+    __atomic_store_n(&mock_resume_delay_ms, 500, __ATOMIC_RELAXED);
+    t = ops->thread_create(wd_word_waiter, &c);
+    sleep_ms(170);
+    wd_scan(&cap, &st, 30, 2, 0, 0);
+    CHECK(cap.n == 1 && cap.ev[0].kind == LKL_HOST_WD_TIMER_LATE && cap.ev[0].a >= 30000000ull);
+    CHECK(wait_for(wd_done, &c, 3000) && c.rc == 2);
+    CHECK(ops->thread_join(t) == 0);
+    __atomic_store_n(&mock_resume_delay_ms, 0, __ATOMIC_RELAXED);
+
+    /* SEM_OWED: units on a semaphore that has a queued waiter (an up() that raised the count and never granted) */
+    memset(&cap, 0, sizeof(cap));
+    memset(&c, 0, sizeof(c));
+    c.s = ops->sem_alloc(0);
+    t = ops->thread_create(wd_sem_waiter, &c);
+    CHECK(wait_until_waiters(c.s, 1));
+    sleep_ms(40);
+    wd_scan(&cap, &st, 30, 2, 0, 0);
+    CHECK(cap.n == 0);                                          /* a queued waiter on an empty semaphore is the normal idle state */
+    u = __atomic_add_fetch((unsigned long long *)(void *)c.s, 1, __ATOMIC_SEQ_CST);
+    CHECK((u & 0xffffffffull) == 1 && (u >> 32) == 1);
+    wd_scan(&cap, &st, 30, 2, 0, 0);
+    wd_scan(&cap, &st, 30, 2, 0, 0);
+    CHECK(cap.n == 1 && cap.ev[0].kind == LKL_HOST_WD_SEM_OWED && (cap.ev[0].a & 0xffffffffull) == 1 && (cap.ev[0].a >> 32) == 1);
+    CHECK(cap.ev[0].obj == (unsigned long long)(unsigned long)c.s && cap.ev[0].sig_same_chan == 0);   /* nobody ever up()ed it */
+    ops->sem_up(c.s);                                           /* the real up dispatches: the waiter is granted */
+    CHECK(wait_for(wd_done, &c, 2000));
+    CHECK(ops->thread_join(t) == 0);
+    ops->sem_free(c.s);
+
+    /* SEM_GRANTED: the unit was handed over and the waiter woken, but the thread never ran */
+    memset(&cap, 0, sizeof(cap));
+    memset(&c, 0, sizeof(c));
+    c.s = ops->sem_alloc(0);
+    t = ops->thread_create(wd_sem_waiter, &c);
+    CHECK(wait_until_waiters(c.s, 1));
+    sleep_ms(40);
+    __atomic_store_n(&mock_resume_delay_ms, 500, __ATOMIC_RELAXED);
+    ops->sem_up(c.s);
+    sleep_ms(90);
+    wd_scan(&cap, &st, 30, 2, 0, 0);
+    CHECK(cap.n == 1 && cap.ev[0].kind == LKL_HOST_WD_SEM_GRANTED);
+    CHECK(cap.ev[0].age_ns >= 30000000ull && cap.ev[0].sig_same_chan == 1 && cap.ev[0].sig_td != NULL && cap.ev[0].sig_n >= 1);
+    CHECK(wait_for(wd_done, &c, 3000));
+    CHECK(ops->thread_join(t) == 0);
+    __atomic_store_n(&mock_resume_delay_ms, 0, __ATOMIC_RELAXED);
+    ops->sem_free(c.s);
+
+    /* MUTEX_LOST: the owner released (state 0) and never woke the sleeper */
+    memset(&cap, 0, sizeof(cap));
+    memset(&c, 0, sizeof(c));
+    c.m = ops->mutex_alloc(0);
+    ops->mutex_lock(c.m);
+    t = ops->thread_create(wd_mutex_waiter, &c);
+    sleep_ms(80);
+    wd_scan(&cap, &st, 30, 2, 0, 0);
+    wd_scan(&cap, &st, 30, 2, 0, 0);
+    CHECK(cap.n == 0);                                          /* a contended mutex that is still held is healthy */
+    __atomic_store_n((lkl_u32 *)(void *)c.m, 0, __ATOMIC_SEQ_CST);       /* the unlock's store, without its wake */
+    wd_scan(&cap, &st, 30, 2, 0, 0);
+    wd_scan(&cap, &st, 30, 2, 0, 0);
+    CHECK(cap.n == 1 && cap.ev[0].kind == LKL_HOST_WD_MUTEX_LOST && cap.ev[0].a == 0 && cap.ev[0].sig_same_chan == 0);
+    lkl_host_wake_one(c.m);
+    CHECK(wait_for(wd_done, &c, 2000));
+    CHECK(ops->thread_join(t) == 0);
+    ops->mutex_free(c.m);
+
+    /* BOUNDED: an event budget defers, never drops; a record budget walks the table with a persistent cursor */
+    memset(&cap, 0, sizeof(cap));
+    memset(&st, 0, sizeof(st));
+    memset(cw, 0, sizeof(cw));
+    for (i = 0; i < 4; i++) {
+        cw[i].ms = 20000;
+        tt[i] = ops->thread_create(wd_word_waiter, &cw[i]);
+    }
+    sleep_ms(60);
+    for (i = 0; i < 4; i++)
+        __atomic_store_n(&cw[i].w, 1, __ATOMIC_SEQ_CST);
+    wd_scan(&cap, &st, 30, 1, 0, 2);
+    CHECK(cap.n == 2 && st.events == 2 && st.deferred >= 1);
+    wd_scan(&cap, &st, 30, 1, 0, 2);
+    CHECK(cap.n == 4 && st.events == 4 && st.word_lost == 4);
+    wd_scan(&cap, &st, 30, 1, 0, 2);
+    CHECK(cap.n == 4);                                          /* the 4 distinct sleeps were each reported exactly once */
+    {
+        int seen[4] = { 0 }, k;
+
+        for (k = 0; k < 4; k++)
+            for (i = 0; i < 4; i++)
+                if (cap.ev[k].obj == (unsigned long long)(unsigned long)&cw[i].w)
+                    seen[i]++;
+        for (i = 0; i < 4; i++)
+            CHECK(seen[i] == 1);
+    }
+    for (i = 0; i < 4; i++)
+        lkl_host_wake(&cw[i].w);
+    for (i = 0; i < 4; i++) {
+        CHECK(wait_for(wd_done, &cw[i], 2000));
+        CHECK(ops->thread_join(tt[i]) == 0);
+    }
+    memset(&st, 0, sizeof(st));
+    for (i = 0; i < 4000 && st.passes == 0; i++)
+        wd_scan(&cap, &st, 30, 2, 1, 1);                        /* one record per call */
+    CHECK(st.passes >= 1 && st.cursor < 256 && st.scans == (unsigned long long)i);
+
+    /* NO FALSE POSITIVE: a healthy handshake / semaphore / mutex workload, scanned continuously with the production thresholds, reports nothing */
+    {
+        struct wd_pp pp;
+        lkl_thread_t th[5];
+        long long t_end;
+
+        memset(&pp, 0, sizeof(pp));
+        pp.n = 6000;
+        pp.sa = ops->sem_alloc(0);
+        pp.sb = ops->sem_alloc(0);
+        pp.m = ops->mutex_alloc(0);
+        memset(&cap, 0, sizeof(cap));
+        memset(&st, 0, sizeof(st));
+        th[0] = ops->thread_create(wd_pp_x, &pp);
+        th[1] = ops->thread_create(wd_pp_y, &pp);
+        th[2] = ops->thread_create(wd_pp_sa, &pp);
+        th[3] = ops->thread_create(wd_pp_sb, &pp);
+        th[4] = ops->thread_create(wd_pp_mx, &pp);
+        t_end = now_ns() + 400000000ll;
+        while (now_ns() < t_end)
+            wd_scan(&cap, &st, 30, 1, 0, 0);                    /* min 30 ms, ONE sighting: the strictest setting; a healthy hand-off is far below it */
+        for (i = 0; i < 5; i++)
+            CHECK(th[i] != 0 && ops->thread_join(th[i]) == 0);
+        wd_scan(&cap, &st, 30, 1, 0, 0);
+        CHECK(cap.n == 0 && st.events == 0 && st.scans > 100);
+        CHECK(pp.counter == pp.n);
+        ops->sem_free(pp.sa);
+        ops->sem_free(pp.sb);
+        ops->mutex_free(pp.m);
+    }
+}
+
 int main(void)
 {
     struct lkl_host_cfg cfg = { 0, LKL_HOST_CFG_ALLOC_AUDIT, 0, 0 };
@@ -3164,6 +3521,7 @@ int main(void)
     test_jmp();
     test_longjmp_interrupt();
     test_sem();
+    test_wake_watch();
     test_sem_fifo();
     test_sem_free_after_down();
     test_mutex();

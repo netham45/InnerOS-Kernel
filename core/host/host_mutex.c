@@ -113,6 +113,8 @@ static void
 mutex_wait2(struct lkl_mutex *m, struct host_rec *r PF_MUTEX_DECL)
 {
     struct host_wb *b = host_wb_for(m);
+    /* The CPU transition mutex waits with r == NULL (no DEAD registration); the watchdog still wants its sleep: arm the thread's own record if it has one (lock-free lookup, never created here). */
+    struct host_rec *wr = r != NULL ? r : host_rec_find(host_curthread());
 
 #ifdef LKL_SMP
     /* The CPU transition mutex cannot call back into unwinding its owner. */
@@ -130,6 +132,7 @@ mutex_wait2(struct lkl_mutex *m, struct host_rec *r PF_MUTEX_DECL)
 #endif
             host_dead_unwind();
         }
+        host_wd_arm(b, wr, HOST_WD_K_MUTEX, m, 0, 0);
         if (LKL_TARGET_PROF_MW) {
             unsigned site = LKL_MW_SITE("host.mutex_wait");
             u64 t0 = host_op_time(), dt;
@@ -153,6 +156,8 @@ mutex_wait2(struct lkl_mutex *m, struct host_rec *r PF_MUTEX_DECL)
             host_wb_sleep(b, m);
         }
     }
+    if (r == NULL)
+        host_wd_disarm(b, wr);          /* host_wb_leave() disarms only a registered `r` */
     host_wb_leave(b, r);
     if (unwind && host_is_dead() && H_LOAD(&m->state) != 0) {
 #if defined(LKL_PF) && LKL_PF
@@ -160,6 +165,14 @@ mutex_wait2(struct lkl_mutex *m, struct host_rec *r PF_MUTEX_DECL)
 #endif
         host_dead_unwind();
     }
+}
+
+/* Under the wait bucket of `m`, for a waiter registered on it (so `m` is alive). */
+void
+host_mutex_wd_peek(struct lkl_mutex *m, u32 *state, void **owner)
+{
+    *state = H_LOAD(&m->state);
+    *owner = H_LOAD(&m->owner);
 }
 
 void

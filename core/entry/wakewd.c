@@ -1,0 +1,149 @@
+/*
+ * wakewd.c - the always-on wake watchdog (docs/PS5_WAKE_WATCHDOG.md).
+ *
+ * One native kthread, independent of every guest token and of the guest's tick: it sleeps in a DEAD-agnostic timed wait (250 ms), so it keeps reporting while the guest is stalled,
+ * while the core is DEAD and while teardown is stuck.  Each tick it calls lkl_host_wake_watch() (core/host/host_wait.c) with a fixed budget - a bounded number of thread records
+ * visited, a bounded number of events emitted, nothing allocated - and prints every finding as one `ps5: wakewd` line (and, under a PF build, one PF_WAKE_STUCK record).  Every ten
+ * seconds it prints a heartbeat with the cumulative counters, so a console log that shows `ps5: wakewd ok` lines with word=0 timer=0 mutex=0 owed=0 granted=0 has proved that every
+ * host wake of the interval was delivered; a log without any `ps5: wakewd` line means the watchdog was not running.
+ *
+ * What a finding means is defined in core/host/lkl_host.h (LKL_HOST_WD_*).  The thread never takes the CPU lease and never calls into Linux.
+ */
+#include "lkl_keep.h"
+#include "lkl_host.h"
+#include "lkl_target.h"
+
+#if defined(LKL_PF) && LKL_PF
+#include "lkl_pf.h"
+#define PF_KIND(name, id, desc) PF_##name = id,
+enum {
+#include "lkl_pf_kinds_wait.h"
+};
+#undef PF_KIND
+#endif
+
+#define OPS (&lkl_core_host_ops)
+
+extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
+
+#define WW_TICK_MS      250u            /* the scan period */
+#define WW_MIN_MS       100u            /* a lost-wake finding must be this old */
+#define WW_CONFIRM      2u              /* consecutive visits of the same sleep */
+#define WW_RECORDS      256u            /* thread records visited per tick (a bound on the work, not on the coverage: the cursor persists) */
+#define WW_EVENTS       16u             /* events per tick; the rest stays pending in the thread records */
+#define WW_BEAT_NS      10000000000ull  /* heartbeat period */
+#define WW_CAL_NS       1000000000ull   /* TSC calibration window */
+
+static struct {
+    lkl_u32 stop;                       /* the word the thread sleeps on */
+    lkl_u64 tid;
+    struct lkl_host_wd_stats st;
+    lkl_u64 base_ns, base_tsc, khz;
+    lkl_u64 beat_ns;
+} ww;
+
+static const char *const ww_kind[] = { "?", "word_lost", "timer_late", "mutex_lost", "sem_owed", "sem_granted" };
+
+static void
+ww_emit(const struct lkl_host_wd_event *e, void *arg)
+{
+    int rs = -1;
+
+    (void)arg;
+    if (e->kind == LKL_HOST_WD_SEM_GRANTED)
+        rs = lkl_host_thread_runstate(e->td);       /* 1 asleep (the wakeup(9) never ran it), 2/3 runnable (the host never scheduled it), 4 on a CPU */
+    lkl_printf("ps5: wakewd %s lvl=%u tid=%u %.15s obj=%llx age_ms=%llu a=%llx b=%llx sig_ms=%llu sig_td=%llx sig_n=%u same=%u cf=%u rs=%d\n",
+               e->kind < 6 ? ww_kind[e->kind] : ww_kind[0], e->level, e->tid, e->name, (unsigned long long)e->obj,
+               (unsigned long long)(e->age_ns / 1000000ull), (unsigned long long)e->a, (unsigned long long)e->b,
+               (unsigned long long)(e->sig_age_ns / 1000000ull), (unsigned long long)(unsigned long)e->sig_td, e->sig_n,
+               e->sig_same_chan, e->confirms, rs);
+#if defined(LKL_PF) && LKL_PF
+    if (lkl_pf_active()) {
+        uint64_t now = lkl_pf_now_ns();
+
+        lkl_pf_rec(PF_WAKE_STUCK, e->tid, now - e->age_ns, now, (uint64_t)e->kind << 32 | e->level, e->obj,
+                   (uint64_t)(e->sig_age_ns / 1000ull) << 32 | e->sig_n);
+    }
+#endif
+}
+
+static void
+ww_beat(lkl_u64 now_ns)
+{
+    const struct lkl_host_wd_stats *s = &ww.st;
+
+    ww.beat_ns = now_ns;
+    lkl_printf("ps5: wakewd ok scans=%llu passes=%llu armed=%u max_age_ms=%llu ev=%llu deferred=%llu word=%llu timer=%llu mutex=%llu owed=%llu granted=%llu\n",
+               (unsigned long long)s->scans, (unsigned long long)s->passes, s->armed_now, (unsigned long long)(s->max_age_ns / 1000000ull),
+               (unsigned long long)s->events, (unsigned long long)s->deferred, (unsigned long long)s->word_lost, (unsigned long long)s->timer_late,
+               (unsigned long long)s->mutex_lost, (unsigned long long)s->sem_owed, (unsigned long long)s->sem_granted);
+}
+
+/* One tick (the thread body without its sleep, so a host test can drive it with a clock of its own). */
+static void
+ww_tick(lkl_u64 now_ns, lkl_u64 tsc)
+{
+    struct lkl_host_wd_scan sc = { 0 };
+
+    if (ww.base_ns == 0) {
+        ww.base_ns = now_ns;
+        ww.base_tsc = tsc;
+        ww.beat_ns = now_ns;
+        return;
+    }
+    if (now_ns > ww.base_ns && now_ns - ww.base_ns >= (ww.khz ? WW_CAL_NS : WW_TICK_MS * 1000000ull / 2)) {
+        ww.khz = (tsc - ww.base_tsc) * 1000000ull / (now_ns - ww.base_ns);      /* cycles per ms; the window is short enough not to overflow */
+        ww.base_ns = now_ns;
+        ww.base_tsc = tsc;
+    }
+    if (ww.khz == 0)
+        return;
+    sc.now_ns = now_ns;
+    sc.tsc_khz = ww.khz;
+    sc.min_ms = WW_MIN_MS;
+    sc.confirm = WW_CONFIRM;
+    sc.max_records = WW_RECORDS;
+    sc.max_events = WW_EVENTS;
+    sc.emit = ww_emit;
+    lkl_host_wake_watch(&sc, &ww.st);
+    if (now_ns - ww.beat_ns >= WW_BEAT_NS)
+        ww_beat(now_ns);
+}
+
+static void
+ww_thread(void *unused)
+{
+    (void)unused;
+    while (!__atomic_load_n(&ww.stop, __ATOMIC_ACQUIRE)) {
+        /* DEAD does not interrupt a teardown wait: the watchdog outlives the core's death and still reports. */
+        if (lkl_host_wait_ms_teardown(&ww.stop, 0, WW_TICK_MS) == 0)
+            break;                                  /* the stop word moved */
+        ww_tick(OPS->time(), __builtin_ia32_rdtsc());
+    }
+}
+
+int
+lkl_core_wake_watch_start(void)
+{
+    if (ww.tid != 0)
+        return 0;
+    __atomic_store_n(&ww.stop, 0, __ATOMIC_RELEASE);
+    ww.st = (struct lkl_host_wd_stats){ 0 };
+    ww.base_ns = ww.base_tsc = ww.khz = ww.beat_ns = 0;
+    ww.tid = OPS->thread_create(ww_thread, (void *)0);
+    return ww.tid == 0 ? LKL_ENOMEM : 0;
+}
+
+/* Idempotent; a wedged thread must not trap the HALT syscall in its join (EBUSY keeps its static state for the retry). */
+int
+lkl_core_wake_watch_stop(void)
+{
+    if (ww.tid == 0)
+        return 0;
+    __atomic_store_n(&ww.stop, 1, __ATOMIC_RELEASE);
+    lkl_host_wake(&ww.stop);
+    if (lkl_host_thread_join_bounded(ww.tid, 100) != 0)
+        return LKL_EBUSY;
+    ww.tid = 0;
+    return 0;
+}

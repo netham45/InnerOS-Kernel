@@ -50,6 +50,9 @@ int host_wb_sleep_sem_sig(struct host_wb *b, const void *chan);
 struct lkl_sem {
     u64 state;
     struct host_rec *qhead, *qtail;     /* FIFO of waiters, under the wait bucket of the sem */
+    u64 wd_last_up_tsc;                 /* wake watchdog: TSC / thread of the latest up() (written before the unit is published, relaxed) */
+    void *wd_last_up_td;
+    u32 wd_ups;                         /* ups since alloc (atomic add) */
 #if defined(LKL_PF) && LKL_PF
     unsigned long long *pf_post_ns;      /* guest scheduler semaphore */
     int pf_token;                        /* native token queue, not a task semaphore */
@@ -95,6 +98,9 @@ host_op_sem_alloc(int count)
         return NULL;
     s->state = (u64)(unsigned int)count;
     s->qhead = s->qtail = NULL;
+    s->wd_last_up_tsc = 0;
+    s->wd_last_up_td = NULL;
+    s->wd_ups = 0;
 #if defined(LKL_PF) && LKL_PF
     s->pf_post_ns = NULL;
     s->pf_token = 0;
@@ -148,6 +154,10 @@ sem_dispatch(struct lkl_sem *s)
             continue;                   /* only an up() can have changed it (count grew): look again */
         h = s->qhead;
         sem_dequeue(s, h);
+        H_STORE(&h->wd_grant_tsc, host_tsc() | 1u);     /* before `granted`: a granted record always carries its grant time (watchdog SEM_GRANTED) */
+        H_STORE(&h->wd_wake_tsc, host_tsc() | 1u);
+        H_STORE(&h->wd_wake_td, host_curthread());
+        H_STORE(&h->wd_wake_n, h->wd_wake_n + 1);
         H_STORE(&h->granted, 1);
 #if defined(LKL_PF) && LKL_PF
         if (s->pf_token && H_LOAD(&h->pf_target)) {
@@ -170,6 +180,27 @@ sem_dispatch(struct lkl_sem *s)
     }
 }
 
+/* Wake watchdog: who posted last, and when.  Written BEFORE the unit is published (the semaphore may be freed the moment a consumer sees the unit), relaxed: a
+ * diagnostic that costs one rdtsc and three plain stores on the lock-free up. */
+static inline void
+sem_stamp_up(struct lkl_sem *s)
+{
+    __atomic_store_n(&s->wd_last_up_tsc, host_tsc() | 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->wd_last_up_td, host_curthread(), __ATOMIC_RELAXED);
+    __atomic_fetch_add(&s->wd_ups, 1, __ATOMIC_RELAXED);
+}
+
+/* Under the wait bucket of `s`, for a waiter registered on it (so `s` is alive): its state, whether anybody is queued, and the latest up(). */
+void
+host_sem_wd_peek(struct lkl_sem *s, u64 *state, int *queued, u64 *last_up_tsc, void **last_up_td, u32 *ups)
+{
+    *state = H_LOAD(&s->state);
+    *queued = s->qhead != NULL;
+    *last_up_tsc = __atomic_load_n(&s->wd_last_up_tsc, __ATOMIC_RELAXED);
+    *last_up_td = __atomic_load_n(&s->wd_last_up_td, __ATOMIC_RELAXED);
+    *ups = __atomic_load_n(&s->wd_ups, __ATOMIC_RELAXED);
+}
+
 /* The unit published by an up() can be consumed - and the semaphore freed by the consumer: the endpoint `done` pattern, sem_free right after sem_down
  * returns - while the up() is still running, so an up() may only touch `s` after publishing it while it holds the bucket lock it took BEFORE publishing:
  * every consumer of a queued semaphore needs that lock (a waiter leaves its sleep through it, a new waiter enters through it).  With nobody queued the
@@ -179,9 +210,11 @@ sem_dispatch(struct lkl_sem *s)
 void
 host_op_sem_up(struct lkl_sem *s)
 {
-    u64 state = H_LOAD(&s->state);
     struct host_wb *b;
     u64 old;
+    u64 state = H_LOAD(&s->state);
+
+    sem_stamp_up(s);
 
     lkl_prof(LKL_PROF_UP_BEGIN, (u64)(unsigned long)s, state);
     while (state < SEM_WAITER) {                    /* nobody queued: lock-free, `s` is not touched after the CAS */
@@ -255,6 +288,8 @@ host_sem_down(struct lkl_sem *s, void (*cancel)(void))
     sem_enqueue(s, r);
     H_ADD(&s->state, SEM_WAITER);
     sem_dispatch(s);                    /* a unit may have been added before we registered; we may be the head */
+    if (!H_LOAD(&r->granted))
+        host_wd_arm(b, r, HOST_WD_K_SEM, s, 0, 0);
     if (LKL_TARGET_PROF_MW && !H_LOAD(&r->granted)) {
         site = LKL_MW_SITE("host.sem_down");
         t0 = host_op_time();
@@ -282,6 +317,7 @@ host_sem_down(struct lkl_sem *s, void (*cancel)(void))
     if (site != ~0u)
         lkl_mw_wait_done(site, host_op_time() - t0, 0);
     H_STORE(&r->granted, 0);
+    H_STORE(&r->wd_grant_tsc, 0);
     H_STORE(&r->wchan, NULL);
     host_wb_leave(b, r);
     lkl_prof(LKL_PROF_DOWN_END, (u64)(unsigned long)s, 0);
@@ -307,6 +343,8 @@ host_op_sem_down_carrier(struct lkl_sem *s, enum lkl_carrier_wait mode)
     sem_enqueue(s, r);
     H_ADD(&s->state, SEM_WAITER);
     sem_dispatch(s);
+    if (!H_LOAD(&r->granted))
+        host_wd_arm(b, r, HOST_WD_K_SEM, s, 0, 0);
     if (mode == LKL_CARRIER_SLICE) {
         if (!H_LOAD(&r->granted))
             host_wb_sleep_slice(b, &r->granted);
@@ -318,6 +356,7 @@ host_op_sem_down_carrier(struct lkl_sem *s, enum lkl_carrier_wait mode)
     granted = H_LOAD(&r->granted);
     if (granted) {
         H_STORE(&r->granted, 0);
+        H_STORE(&r->wd_grant_tsc, 0);
     } else {
         sem_dequeue(s, r);
         H_SUB(&s->state, SEM_WAITER);

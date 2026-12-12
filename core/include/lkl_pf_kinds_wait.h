@@ -12,3 +12,4 @@ PF_KIND(HOST_SLEEP, 0x212, "a=BSD sleep channel; b=waiter BSD TID high32, native
 PF_KIND(HOST_BSD_MUTEX, 0x213, "a=BSD mutex lock word; b=waiter BSD TID high32; c=observed owner native thread pointer; span is contended acquire, not necessarily sleep")
 PF_KIND(HOST_WAIT_WAKE, 0x214, "a=native wait channel; b=waker BSD TID; c=wake mode (0 one,1 all,2 DEAD) low32, guest identity valid high32")
 PF_KIND(WAIT_PATH, 0x215, "a=block to wake ns low32, waker guest TID high32; b=post to sem return ns low32, sem return to token ns high32; c=sem low24, wake flags[35:24], wake path[39:36] (0 dequeue,1 direct,2 delayed,3 selected,15 missing), token to continuation in 16ns units[63:40]")
+PF_KIND(WAKE_STUCK, 0x216, "a=kind high32 (1 word_lost,2 timer_late,3 mutex_lost,4 sem_owed,5 sem_granted), ladder level low32; b=object; c=age of the last wake addressed to the sleep in us high32 (0 = none), wakes addressed low32; tid=waiter guest-or-BSD TID; span = the sleep so far")

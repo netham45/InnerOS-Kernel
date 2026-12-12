@@ -258,6 +258,61 @@ int lkl_host_mem_release(void);
  * the thread finished its body and lingers asleep until LKL joins/detaches it. */
 void lkl_host_threads_dump(unsigned long base);
 
+/* Wake watchdog (host_wait.c).  Every sleep on a wake-protocol object - a host semaphore, a host mutex, a word wait (lkl_host_wait_ms*, lkl_mw_wait_ms*, host_wait_ne*) - is
+ * registered in the sleeper's thread record while it lasts.  lkl_host_wake_watch() walks the records lock-free from ANY thread (it takes neither the CPU lease nor a guest token; it
+ * takes one wait bucket at a time, only for a sleeper that is already older than min_ms) and reports, through emit(), every sleep whose wake has demonstrably been lost.  One call is
+ * bounded (max_records thread records from a persistent cursor, max_events events); findings beyond the budget stay pending and are counted in stats.deferred:
+ *   WORD_LOST    asleep on a word although its predicate is already true (*word != the value it sleeps on) for min_ms, seen by `confirm` consecutive scans
+ *   TIMER_LATE   a timed sleep still asleep min_ms after its deadline (the timer wake never ran, or the thread was never scheduled)
+ *   MUTEX_LOST   asleep on a host mutex that is FREE
+ *   SEM_OWED     queued on a semaphore that holds units (the grant that is owed was never made)
+ *   SEM_GRANTED  a semaphore unit was handed to the sleeper (and wakeup() called) min_ms ago and the sleeper has not run since
+ * Each sleep is reported at ages min_ms, 10*min_ms, 100*min_ms ... (a ladder kept in the thread record): nothing is dropped, nothing repeats every scan.  emit() runs on the
+ * scanning thread with no host lock held and may log.  Counters are cumulative since load.  Every event names the last wake / up addressed to THIS sleep (who and how long ago;
+ * sig_same_chan = 0 means none was made since the sleep began) - a wake of another channel that shares the bucket is never reported. */
+#define LKL_HOST_WD_WORD_LOST   1u
+#define LKL_HOST_WD_TIMER_LATE  2u
+#define LKL_HOST_WD_MUTEX_LOST  3u
+#define LKL_HOST_WD_SEM_OWED    4u
+#define LKL_HOST_WD_SEM_GRANTED 5u
+struct lkl_host_wd_event {
+    lkl_u32 kind;
+    lkl_u32 tid;                 /* waiter's native tid (0 = unpublished) */
+    void *td;                    /* waiter's thread pointer: identity only, never dereference */
+    lkl_u64 obj;                 /* semaphore / mutex / word address */
+    lkl_u64 age_ns;              /* how long the sleep has lasted (SEM_GRANTED: since the grant) */
+    lkl_u64 a, b;                /* WORD_LOST: value slept on, value now; TIMER_LATE: ns past the deadline, 0; MUTEX_LOST: lock state, owner; SEM_*: sem state (count | waiters << 32), 0 */
+    lkl_u64 sig_age_ns;          /* age of the last wake / up addressed to this sleep (0 = none) */
+    void *sig_td;                /* the thread that made it (identity only) */
+    lkl_u32 sig_n;               /* wakes addressed to this sleep (word / mutex), or ups counted on the semaphore since it was allocated */
+    lkl_u32 sig_same_chan;       /* 1: a wake / up addressed to this sleep (or to this semaphore) exists; 0: none was made since the sleep began */
+    lkl_u32 level;               /* ladder step reported now (0 = min_ms) */
+    lkl_u32 confirms;            /* consecutive scans that saw it */
+    char name[16];               /* waiter's kthread name (empty for an endpoint) */
+};
+struct lkl_host_wd_stats {
+    lkl_u64 scans;               /* calls */
+    lkl_u64 passes;              /* completed sweeps of the whole record table */
+    lkl_u64 armed_seen;          /* armed sleeps looked at, summed over the calls */
+    lkl_u64 events;              /* emit() calls */
+    lkl_u64 deferred;            /* findings held back by the event budget (reported by a later call, never dropped) */
+    lkl_u64 word_lost, timer_late, mutex_lost, sem_owed, sem_granted;
+    lkl_u64 max_age_ns;          /* the oldest armed sleep of the last call */
+    lkl_u32 armed_now;           /* armed sleeps seen by the last call */
+    lkl_u32 cursor, skip;        /* persistent sweep position: record-table bucket and chain index inside it */
+};
+struct lkl_host_wd_scan {
+    lkl_u64 now_ns;              /* host time (the host_op_time clock) */
+    lkl_u64 tsc_khz;             /* TSC kHz: cycles to ns */
+    lkl_u32 min_ms;              /* report once a lost-wake sleep is this old (100) */
+    lkl_u32 confirm;             /* consecutive visits a predicate-true WORD_LOST/MUTEX_LOST/SEM_OWED must survive (2) */
+    lkl_u32 max_records;         /* thread records visited per call (0 = the whole table) */
+    lkl_u32 max_events;          /* events emitted per call (0 = unlimited) */
+    void (*emit)(const struct lkl_host_wd_event *e, void *arg);
+    void *arg;
+};
+void lkl_host_wake_watch(const struct lkl_host_wd_scan *scan, struct lkl_host_wd_stats *stats);
+
 /* Every thread that has used the host layer (lock-free walk of the thread
  * records): fn(td, name, kthread, arg); name is NULL for unnamed threads.
  * A released record is skipped. Each callback runs with that thread's

@@ -265,6 +265,7 @@ host_rec_release(struct host_rec *r)
 {
     unsigned int i;
 
+    host_wd_release(r);                 /* first: a record must not stay linked into a wait bucket's armed list when it is recycled */
     for (i = 0; i < HOST_TLS_KEYS; i++)
         __atomic_store_n(&r->tls[i], (void *)0, __ATOMIC_RELAXED);
     r->entry = NULL;
@@ -285,6 +286,11 @@ host_rec_release(struct host_rec *r)
     r->unwind_inhibit = 0;              /* a record is reused by a later thread (same td, or the first free one): no inhibit/budget of the previous owner */
     H_STORE(&r->ctl_budget_ms, 0);
     H_STORE(&r->wchan, NULL);
+    H_STORE(&r->wd_tsc, 0);             /* a released record is never "asleep": the watchdog reads these atomically and re-validates under the bucket */
+    H_STORE(&r->wd_grant_tsc, 0);
+    H_STORE(&r->wd_rep_tsc, 0);
+    H_STORE(&r->wd_rep_level, 0);
+    H_STORE(&r->wd_confirm, 0);
     r->stack_base = r->stack_size = 0;
     r->paint_base = r->paint_size = 0;
     H_STORE(&r->waiting, (const void *)0);
@@ -302,6 +308,42 @@ host_rec_for_each(void (*fn)(struct host_rec *, void *), void *arg)
     for (i = 0; i < REC_BUCKETS; i++)
         for (r = H_LOAD(&rec_tab[i]); r != NULL; r = r->next)
             fn(r, arg);
+}
+
+/* Walk at most max_records records starting at (*bucket, *skip) - the chain index inside the bucket - with a persistent position: *bucket/*skip are advanced to the first
+ * record NOT visited.  New records are linked at the head of a chain and never unlinked, so resuming at an index can only revisit a record, never skip one.  One call covers the table
+ * at most once (a call that comes full circle stops).  *wraps counts the times the walk passed the end of the table.  Returns the records visited. */
+u32
+host_rec_walk(u32 *bucket, u32 *skip, u32 max_records, void (*fn)(struct host_rec *, void *), void *arg, u32 *wraps)
+{
+    u32 b = *bucket % REC_BUCKETS, sk = *skip, visited = 0, advanced = 0;
+
+    for (;;) {
+        struct host_rec *r = H_LOAD(&rec_tab[b]);
+        u32 idx = 0;
+
+        for (; r != NULL; r = r->next, idx++) {
+            if (idx < sk)
+                continue;
+            if (visited >= max_records) {
+                *bucket = b;
+                *skip = idx;
+                return visited;
+            }
+            fn(r, arg);
+            visited++;
+        }
+        sk = 0;
+        if (++b == REC_BUCKETS) {
+            b = 0;
+            (*wraps)++;
+        }
+        if (++advanced >= REC_BUCKETS)
+            break;
+    }
+    *bucket = b;
+    *skip = 0;
+    return visited;
 }
 
 void

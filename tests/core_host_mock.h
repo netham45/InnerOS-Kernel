@@ -27,6 +27,9 @@ static void *mock_curthread(void) { if (tls_td.tid == 0) tls_td.tid = __atomic_a
 /* core/vec policy hooks (host layer calls them): see below for the definitions. */
 static int mock_sleep_pri_seen, mock_interrupted_calls, mock_kthread_enomem;
 static __thread int mock_endpoint, mock_eintr_once;
+/* Wake-watchdog tests: every sleeper that returns from mock_sleep (woken or timed out) first stays away from its interlock for this many ms - a host thread that was woken and
+ * never got a CPU (or whose timer ran late).  0 = off. */
+static volatile int mock_resume_delay_ms;
 /* Missed-wake tests: mock_eintr_word/val = a word the "producer" stores just before the next PCATCH sleep returns EINTR (the signal ends the sleep, the word had moved without a wake);
  * mock_eintr_late = the next PCATCH sleep that was woken is reported as EINTR instead of 0 (the wake was delivered, a signal got the credit). */
 static __thread int mock_eintr_late;
@@ -157,6 +160,8 @@ static int mock_sleep(const void *chan, void *lock, int pri, const char *wm, lon
         *pp = s.next;
     }
     pthread_mutex_unlock(&mock_mu);
+    if (__atomic_load_n(&mock_resume_delay_ms, __ATOMIC_RELAXED) > 0)
+        usleep((useconds_t)__atomic_load_n(&mock_resume_delay_ms, __ATOMIC_RELAXED) * 1000u);
     if (lock)
         mock_mtx_lock((char *)lock + MOCK_LOCK_OFF, 0, NULL, 0);
     pthread_cond_destroy(&s.cv);
