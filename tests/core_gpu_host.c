@@ -270,6 +270,7 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "virgl_backing_server_oom") == 0) RUN(test_virgl_backing_server_oom);
     if (only == NULL || strcmp(only, "virgl_submit_status_legacy") == 0) RUN(test_virgl_submit_status_legacy);
     if (only == NULL || strcmp(only, "virgl_submit_status_wire") == 0) RUN(test_virgl_submit_status_wire);
+    if (only == NULL || strcmp(only, "virgl_ctrlq_all_answered") == 0) RUN(test_virgl_ctrlq_all_answered);
     if (only == NULL || strcmp(only, "virgl_stream_status_abort") == 0) RUN(test_virgl_stream_status_abort);
     if (only == NULL || strcmp(only, "virgl_renderer_refusal") == 0) RUN(test_virgl_renderer_refusal);
     if (only == NULL || strcmp(only, "virgl_scanout_silent_frame") == 0) RUN(test_virgl_scanout_silent_frame);

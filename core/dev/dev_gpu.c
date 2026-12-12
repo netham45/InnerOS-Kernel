@@ -137,6 +137,34 @@ gpu_trace_response(struct gpu_dev *g, const struct gpu_job *j, u32 type)
     }
 }
 
+/* ctrlq outstanding = last_avail - used_idx: requests the core took and never completed.  The held-job counts say where they are (all zero = leaked). */
+static void
+gpu_trace_outstanding(struct gpu_dev *g, u32 outst, const struct dev_vq_peek *pk)
+{
+    struct gpu_job *hj;
+    u32 dq = 0, inq = 0, stp = 0, ringp = 0, vsj = 0, ci, ri;
+
+    for (ci = 0; ci < GPU_CTX_TABLE; ci++) {
+        struct gpu_ctx *hc = &g->ctx[ci];
+
+        if (hc->state != GC_LIVE)
+            continue;
+        for (hj = hc->dq_head; hj != NULL; hj = hj->next)
+            dq++;
+        stp += vt_fixed_active(&hc->c);
+        vsj += hc->vs.job != NULL ? 1u + hc->vs.nmore : 0u;
+        for (ri = 0; hc->rings != NULL && ri < hc->max_rings; ri++)
+            for (hj = hc->rings[ri].head; hj != NULL; hj = hj->next)
+                ringp++;
+    }
+    lkl_host_hlock_lock(g->lock);
+    for (hj = g->in_head; hj != NULL; hj = hj->next)
+        inq++;
+    lkl_host_hlock_unlock(g->lock);
+    lkl_printf("ps5: gpu ctrlq outstanding=%u (avail=%u last_avail=%u used=%u) held: dq=%u status_pending=%u vs_jobs=%u ring_jobs=%u inbox=%u\n",
+               outst, pk->avail_idx, pk->last_avail, pk->used_idx, dq, stp, vsj, ringp, inq);
+}
+
 static void
 gpu_trace_window(struct gpu_dev *g)
 {
@@ -147,6 +175,20 @@ gpu_trace_window(struct gpu_dev *g)
     if (now - in_win_ms >= GPU_CTX_TRACE_WINDOW_MS) {
         in_win_ms = now;
         dev_input_trace_window();
+    }
+    {                                               /* descriptors the guest still owes an answer for: reported even when nothing was answered (the window never opens then) */
+        static u64 out_win_ms;
+        struct dev_vq_peek pk;
+
+        if (now - out_win_ms >= GPU_CTX_TRACE_WINDOW_MS) {
+            out_win_ms = now;
+            if (dev_virtio_queue_peek(&g->dev, 0, &pk) == 0) {
+                u32 outst = (u16)(pk.last_avail - pk.used_idx);
+
+                if (outst != 0)
+                    gpu_trace_outstanding(g, outst, &pk);
+            }
+        }
     }
     if (g->trace_window_ms == 0 || now - g->trace_window_ms < GPU_CTX_TRACE_WINDOW_MS)
         return;
@@ -2306,7 +2348,10 @@ submit_finish_inner(struct gpu_dev *g, struct gpu_ctx *c, int e)
         return;
     }
     if ((fenced || c->capset_id != GPU_CAPSET_ID) && watch_arm(g, c) != 0) {
-        ctx_lose(g, c);
+        ctx_lose(g, c);                             /* fails the queued fences; the jobs not in a ring still owe their answer */
+        for (k = 0; k < n; k++)
+            if (!queued[k])
+                job_err(g, jobs[k], VGPU_RESP_ERR_UNSPEC);
         return;
     }
     for (k = 0; k < n; k++)

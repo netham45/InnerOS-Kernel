@@ -1917,6 +1917,57 @@ static void test_virgl_submit_status_wire(void)
     check_baseline("virgl-submit-status-wire");
 }
 
+/* Every request the core takes off the control queue is answered, whatever happens to the stream: a refused status, a broken status reply (context lost), submits
+ * batched behind each other.  A request dropped without dev_virtio_req_complete() leaves its descriptors with the core and the guest's ctrlq drains until every submit blocks in
+ * virtqueue_add_sgs.  After each round the driver's ring must show used == avail (no busy descriptor). */
+static int ctrlq_outstanding(void)
+{
+    int i, busy = 0;
+
+    vq_reap(0);
+    for (i = 0; i < VQ_NUM; i++)
+        busy += g_vq[0].busy[i];
+    return (int)(u16)(g_vq[0].avail_idx - g_vq[0].last_used) + busy;
+}
+
+static void ctrlq_round(u32 ctx, int errno_inj, int fault, int njobs)
+{
+    struct vreq r[8];
+    u32 noop = 0, used;
+    int i;
+
+    __atomic_store_n(&S.submit_status_reply_errno, errno_inj, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.submit_status_reply_fault, fault, __ATOMIC_SEQ_CST);
+    for (i = 0; i < njobs; i++)
+        r[i] = c_submit_post(ctx, 0, 0, 0, &noop, sizeof(noop), sizeof(noop), 1);
+    for (i = 0; i < njobs; i++)
+        CHECK(vg_wait(&r[i], &used, 8000) == 0);
+    CHECK(ctrlq_outstanding() == 0);
+}
+
+static void test_virgl_ctrlq_all_answered(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+
+    gc.flags = LKL_GPU_F_VIRGL;
+    srv_reset();
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(c_ctx_create(70, 2) == VR_OK);
+    ctrlq_round(70, 0, 0, 6);
+    ctrlq_round(70, EINVAL, 0, 1);
+    ctrlq_round(70, EINVAL, 0, 6);
+    ctrlq_round(70, ENOMEM, 0, 3);
+    ctrlq_round(70, -1, 1, 6);                      /* broken reply: the context is lost, every batched submit still answers */
+    CHECK(c_ctx_destroy(70) == VR_OK);
+    CHECK(c_ctx_create(71, 2) == VR_OK);
+    ctrlq_round(71, -1, 2, 4);
+    CHECK(c_ctx_destroy(71) == VR_OK);
+    CHECK(ctrlq_outstanding() == 0);
+    gpu_down();
+    check_baseline("virgl-ctrlq-all-answered");
+}
+
 /* The first one-way packet of a staged TRANSFER3D can fail before its PUSH.
  * Neither the remaining wire commands nor a PULL of stale server bytes can
  * execute after the ordered status reports a renderer refusal. */
