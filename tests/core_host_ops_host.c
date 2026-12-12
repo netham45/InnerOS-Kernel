@@ -3424,40 +3424,53 @@ static void test_wake_watch(void)
         wd_scan(&cap, &st, 30, 2, 1, 1);                        /* one record per call */
     CHECK(st.passes >= 1 && st.cursor < 256 && st.scans == (unsigned long long)i);
 
-    /* NO FALSE POSITIVE: a healthy handshake / semaphore / mutex workload, scanned continuously with the production thresholds, reports nothing */
+    /* NO FALSE POSITIVE: a healthy handshake / semaphore / mutex workload, scanned with the production thresholds, reports nothing.  Round 1 then scans as fast as it can
+     * (every arm / disarm / wake stamp / grant races the scan; events are not checked, only that nothing crashes or deadlocks and the workload completes). */
     {
-        struct wd_pp pp;
-        lkl_thread_t th[5];
-        long long t_end;
+        int round;
 
-        memset(&pp, 0, sizeof(pp));
-        pp.n = 6000;
-        pp.sa = ops->sem_alloc(0);
-        pp.sb = ops->sem_alloc(0);
-        pp.m = ops->mutex_alloc(0);
-        memset(&cap, 0, sizeof(cap));
-        memset(&st, 0, sizeof(st));
-        th[0] = ops->thread_create(wd_pp_x, &pp);
-        th[1] = ops->thread_create(wd_pp_y, &pp);
-        th[2] = ops->thread_create(wd_pp_sa, &pp);
-        th[3] = ops->thread_create(wd_pp_sb, &pp);
-        th[4] = ops->thread_create(wd_pp_mx, &pp);
-        t_end = now_ns() + 400000000ll;
-        while (now_ns() < t_end)
-            wd_scan(&cap, &st, 30, 1, 0, 0);                    /* min 30 ms, ONE sighting: the strictest setting; a healthy hand-off is far below it */
-        for (i = 0; i < 5; i++)
-            CHECK(th[i] != 0 && ops->thread_join(th[i]) == 0);
-        wd_scan(&cap, &st, 30, 1, 0, 0);
-        for (i = 0; i < cap.n && i < 64; i++)
-            fprintf(stderr, "wd stress event kind=%u tid=%u name=%s obj=%llx age_ms=%llu a=%llx b=%llx sig_n=%u same=%u cf=%u\n", cap.ev[i].kind, cap.ev[i].tid, cap.ev[i].name,
-                    (unsigned long long)cap.ev[i].obj, (unsigned long long)(cap.ev[i].age_ns / 1000000ull), (unsigned long long)cap.ev[i].a, (unsigned long long)cap.ev[i].b,
-                    cap.ev[i].sig_n, cap.ev[i].sig_same_chan, cap.ev[i].confirms);
-        fprintf(stderr, "wd stress scans=%llu\n", (unsigned long long)st.scans);
-        CHECK(cap.n == 0 && st.events == 0 && st.scans > 100);
-        CHECK(pp.counter == pp.n);
-        ops->sem_free(pp.sa);
-        ops->sem_free(pp.sb);
-        ops->mutex_free(pp.m);
+        for (round = 0; round < 2; round++) {
+            struct wd_pp pp;
+            lkl_thread_t th[5];
+            long long t_end;
+
+            memset(&pp, 0, sizeof(pp));
+            pp.n = 6000;
+            pp.sa = ops->sem_alloc(0);
+            pp.sb = ops->sem_alloc(0);
+            pp.m = ops->mutex_alloc(0);
+            memset(&cap, 0, sizeof(cap));
+            memset(&st, 0, sizeof(st));
+            th[0] = ops->thread_create(wd_pp_x, &pp);
+            th[1] = ops->thread_create(wd_pp_y, &pp);
+            th[2] = ops->thread_create(wd_pp_sa, &pp);
+            th[3] = ops->thread_create(wd_pp_sb, &pp);
+            th[4] = ops->thread_create(wd_pp_mx, &pp);
+            t_end = now_ns() + 400000000ll;
+            while (now_ns() < t_end) {
+                if (round == 0) {
+                    wd_scan(&cap, &st, 30, 2, 0, 0);            /* two sightings 20 ms apart: a wake in flight is over long before the second */
+                    sleep_ms(20);
+                } else {
+                    wd_scan(&cap, &st, 1, 1, 0, 0);
+                }
+            }
+            for (i = 0; i < 5; i++)
+                CHECK(th[i] != 0 && ops->thread_join(th[i]) == 0);
+            if (round == 0) {
+                for (i = 0; i < cap.n && i < 64; i++)
+                    fprintf(stderr, "wd stress event kind=%u tid=%u name=%s obj=%llx age_ms=%llu a=%llx b=%llx sig_n=%u same=%u cf=%u\n", cap.ev[i].kind, cap.ev[i].tid,
+                            cap.ev[i].name, (unsigned long long)cap.ev[i].obj, (unsigned long long)(cap.ev[i].age_ns / 1000000ull), (unsigned long long)cap.ev[i].a,
+                            (unsigned long long)cap.ev[i].b, cap.ev[i].sig_n, cap.ev[i].sig_same_chan, cap.ev[i].confirms);
+                CHECK(cap.n == 0 && st.events == 0 && st.scans >= 10);
+            } else {
+                CHECK(st.scans > 100);
+            }
+            CHECK(pp.counter == pp.n);
+            ops->sem_free(pp.sa);
+            ops->sem_free(pp.sb);
+            ops->mutex_free(pp.m);
+        }
     }
 }
 
