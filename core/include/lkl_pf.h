@@ -17,9 +17,10 @@
 #define PF_WINDOW_TSC (PF_WINDOW_MS * 1ULL * PF_TSC_KHZ)
 #define PF_PATH_MAX 4096 /* bytes including NUL */
 
-/* Boot default only; `pf_targets=` on the kernel command line replaces it. */
+/* Game-agnostic boot default (the compositor/Wine plumbing). The game processes come from
+ * `pf_targets=` on the kernel command line (INNEROS_PF_TARGETS), which replaces this list. */
 #ifndef PF_TARGET_COMMS
-#define PF_TARGET_COMMS "SOTTR.exe,Borderlands4.exe,wineserver,Xwayland,kwin_wayland"
+#define PF_TARGET_COMMS "wineserver,Xwayland,kwin_wayland"
 #endif
 
 #if defined(LKL_PF) && LKL_PF
