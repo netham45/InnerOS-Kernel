@@ -176,6 +176,7 @@ class Window:
     clocks: list = field(default_factory=list)
     host_clocks: dict = field(default_factory=lambda: defaultdict(list))
     drops: dict = field(default_factory=lambda: defaultdict(Counter))
+    orphans: dict = field(default_factory=dict)
     unanchored: bool = False
 
     @property
@@ -408,6 +409,18 @@ def read_run(path, kinds, numbers):
         win = windows.get(wid)
         header = win.layer_headers.get(layer) if win else None
         if header is None:
+            # A crash can land after a window's streamed chunks but before its
+            # header. Absolute chunks need no base, so keep them as orphans
+            # for crash forensics; they never enter the frame-budget path.
+            if absolute:
+                if win is None:
+                    win = windows.setdefault(wid, Window(wid))
+                try:
+                    schema = numbers[layer]
+                    win.orphans.setdefault(layer, []).extend(
+                        decode_packed(layer, wid, n, payload, 0, schema, True))
+                except ValueError as exc:
+                    warnings[f'invalid {layer} pfb: {exc}'] += 1
             warnings[f'{layer} pfb without matching window header'] += 1
             continue
         try:
