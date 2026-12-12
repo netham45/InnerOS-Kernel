@@ -3322,10 +3322,10 @@ static void test_async_status_venus_not_held(void)
     virgl_up(&gc);
     __atomic_store_n(&gpu_async_status, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.import_support, 1, __ATOMIC_SEQ_CST);
-    CHECK(gpu_up(&gc) == 0 && c_ctx_create(71, 2) == VR_OK && c_ctx_create(72, 4) == VR_OK);
-    CHECK(c_blob(72, 960, 2, 7, 1, 4096, 0) == VR_OK);
-    CHECK(c_res(VC_ATTACH, 71, 960) == VR_OK);                                           /* the two contexts share a resource */
-    CHECK(gs().imports_live == 1);
+    CHECK(gpu_up(&gc) == 0 && c_ctx_create(71, 2) == VR_OK && c_ctx_create(72, 4) == VR_OK && c_ctx_create(73, 4) == VR_OK);
+    CHECK(c_blob(73, 960, 2, 7, 1, 4096, 0) == VR_OK);                                   /* 73 owns it; an owner is not an importer */
+    CHECK(c_res(VC_ATTACH, 71, 960) == VR_OK && c_res(VC_ATTACH, 72, 960) == VR_OK);     /* 71 (virgl) and 72 (Venus) import it: they share a resource */
+    CHECK(gs().imports_live == 2);
     srv_misbehave(MB_DELAY, 0x109, 1);
     t0 = now_ns();
     qa = c_submit_post(71, 0, 0, 0, &ma, 4, 4, 1);
@@ -3334,7 +3334,7 @@ static void test_async_status_venus_not_held(void)
     CHECK(now_ns() - t0 < 250000000ll);                                                /* the Venus context did not wait for it */
     CHECK(vg_wait(&qa, &used, 5000) == 0 && resp_type(&qa) == VR_OK);
     CHECK(gpu_as.failed == 0 && gs().ctx_lost == 0);
-    CHECK(c_ctx_destroy(71) == VR_OK && c_ctx_destroy(72) == VR_OK);
+    CHECK(c_ctx_destroy(71) == VR_OK && c_ctx_destroy(72) == VR_OK && c_ctx_destroy(73) == VR_OK);
     __atomic_store_n(&gpu_async_status, LKL_GPU_ASYNC_STATUS, __ATOMIC_SEQ_CST);
     gpu_down();
     check_baseline("async-status-venus-not-held");
