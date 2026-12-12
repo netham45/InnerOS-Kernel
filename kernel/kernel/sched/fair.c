@@ -50,6 +50,10 @@
 #include <linux/rbtree_augmented.h>
 
 #include <asm/switch_to.h>
+#ifdef CONFIG_LKL_SMP
+#include <asm/cpu.h>
+#endif
+#line 53
 
 #include "sched.h"
 #include "stats.h"
@@ -5609,6 +5613,47 @@ static int dequeue_entities(struct rq *rq, struct sched_entity *se, int flags);
  * 3) pick the "last" process, for cache locality
  * 4) do not run the "skip" process, if something else is available
  */
+#ifdef CONFIG_LKL_SMP
+/*
+ * idle_host/N (the per-CPU idle carrier, arch/lkl syscalls.c) is always
+ * runnable.  Even as SCHED_IDLE, EEVDF eventually picks it again (lag and
+ * RUN_TO_PARITY), and each re-pick is a schedule() spin that holds the CPU's
+ * lease against real work.  It is the CPU's idle: it runs only when no other
+ * entity is queued.
+ */
+static inline bool lkl_se_is_carrier(struct sched_entity *se)
+{
+	return entity_is_task(se) && lkl_cpu_is_idle_host(task_of(se));
+}
+
+/* The entity pick_eevdf() would choose without the carrier: earliest eligible deadline, else the leftmost; the running one competes as there. */
+static struct sched_entity *lkl_pick_non_carrier(struct cfs_rq *cfs_rq)
+{
+	struct sched_entity *curr = cfs_rq->curr, *best = NULL, *any = NULL;
+	struct rb_node *node;
+
+	if (curr && (!curr->on_rq || lkl_se_is_carrier(curr)))
+		curr = NULL;
+	for (node = rb_first_cached(&cfs_rq->tasks_timeline); node; node = rb_next(node)) {
+		struct sched_entity *se = __node_2_se(node);
+
+		if (lkl_se_is_carrier(se))
+			continue;
+		if (!any)
+			any = se;
+		if (entity_eligible(cfs_rq, se)) {
+			best = se;
+			break;
+		}
+	}
+	if (!best)
+		best = any;
+	if (curr && (!best || (entity_eligible(cfs_rq, curr) && entity_before(curr, best))))
+		best = curr;
+	return best;
+}
+#endif
+
 static struct sched_entity *
 pick_next_entity(struct rq *rq, struct cfs_rq *cfs_rq)
 {
@@ -5623,6 +5668,15 @@ pick_next_entity(struct rq *rq, struct cfs_rq *cfs_rq)
 	}
 
 	struct sched_entity *se = pick_eevdf(cfs_rq);
+#ifdef CONFIG_LKL_SMP
+	/* The CPU's idle carrier never runs while anything else is runnable. */
+	if (unlikely(lkl_se_is_carrier(se)) && cfs_rq->nr_running > 1) {
+		struct sched_entity *other = lkl_pick_non_carrier(cfs_rq);
+
+		if (other)
+			se = other;
+	}
+#endif
 	if (se->sched_delayed) {
 		dequeue_entities(rq, se, DEQUEUE_SLEEP | DEQUEUE_DELAYED);
 		/*

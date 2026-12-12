@@ -60,7 +60,7 @@ def new_slice(e):
     e.deadline = e.v + SLICE_NS * NICE0 / e.weight
 
 
-def busy_vcpu(carrier_idle, total_ns=200_000_000):
+def busy_vcpu(carrier_idle, total_ns=200_000_000, exclusive=False):
     """A task that is always runnable (kcompactd0) next to the carrier.  Returns (carrier share, carrier passes, task wait ns)."""
     task = Ent('task', NICE0, False)
     carrier = Ent('idle_host', IDLE_W if carrier_idle else NICE0, carrier_idle)
@@ -76,7 +76,7 @@ def busy_vcpu(carrier_idle, total_ns=200_000_000):
             charge(carrier, PASS_NS)
             passes += 1
             protected = (now - slice_start) < SLICE_NS and carrier.v <= avg_v(ents)
-            nxt = pick(ents, carrier, protected)
+            nxt = task if exclusive else pick(ents, carrier, protected)
             if nxt is not carrier:
                 curr, slice_start = nxt, now
                 new_slice(curr)
@@ -86,7 +86,7 @@ def busy_vcpu(carrier_idle, total_ns=200_000_000):
             now += run
             charge(task, run)
             protected = (now - slice_start) < SLICE_NS and task.v <= avg_v(ents)
-            nxt = pick(ents, task, protected)
+            nxt = task if exclusive else pick(ents, task, protected)
             if nxt is not task:
                 curr, slice_start, wait_start = nxt, now, now
                 new_slice(curr)
@@ -115,16 +115,21 @@ def model_checks():
     fails = []
     share_n, passes_n, wait_n = busy_vcpu(False)
     share_i, passes_i, wait_i = busy_vcpu(True)
-    print('SCHED_NORMAL carrier: share=%.1f%% passes=%d max task wait=%d us' % (share_n * 100, passes_n, wait_n // 1000))
-    print('SCHED_IDLE   carrier: share=%.2f%% passes=%d max task wait=%d us' % (share_i * 100, passes_i, wait_i // 1000))
+    share_x, passes_x, wait_x = busy_vcpu(True, exclusive=True)
+    print('SCHED_NORMAL carrier              : share=%.1f%% passes=%d max task wait=%d us' % (share_n * 100, passes_n, wait_n // 1000))
+    print('SCHED_IDLE carrier (policy only)  : share=%.2f%% passes=%d max task wait=%d us' % (share_i * 100, passes_i, wait_i // 1000))
+    print('SCHED_IDLE + never-picked (fix)   : share=%.2f%% passes=%d max task wait=%d ns' % (share_x * 100, passes_x, wait_x))
     if not (share_n > 0.30 and passes_n > 100_000):
         fails.append('model does not reproduce the defect with a SCHED_NORMAL carrier (share %.2f passes %d)' % (share_n, passes_n))
     if not share_i < 0.01:
         fails.append('SCHED_IDLE carrier still takes %.2f%% of a busy vCPU' % (share_i * 100))
     if not passes_i * 50 < passes_n:
         fails.append('carrier pass count did not collapse (%d vs %d)' % (passes_i, passes_n))
-    if not wait_i < 100_000:
-        fails.append('runnable task waited %d ns behind the SCHED_IDLE carrier' % wait_i)
+    # the shipped rule (fair.c pick_next_entity): no pick, no slice, one pass to hand over
+    if share_x != 0 or passes_x != 1:
+        fails.append('carrier ran against runnable work: share %.4f, passes %d' % (share_x, passes_x))
+    if not wait_x <= PASS_NS:
+        fails.append('runnable task waited %d ns behind the carrier' % wait_x)
     lat_n, lat_i = wake_latency(False), wake_latency(True)
     print('wake latency behind a spinning carrier: SCHED_NORMAL=%d us, SCHED_IDLE=%d us' % (lat_n // 1000, lat_i // 1000))
     if lat_n < 1_000_000:
@@ -141,7 +146,7 @@ def source_checks():
     body = sysc[b:sysc.index('\n}\n', b)]
     if 'sched_setscheduler_nocheck(task, SCHED_IDLE' not in body:
         fails.append('lkl_create_idle_host does not set SCHED_IDLE')
-    if body.index('sched_setscheduler_nocheck') > body.rindex('return task;\n'):
+    if body.index('sched_setscheduler_nocheck') > body.rindex('return task;'):
         fails.append('SCHED_IDLE is set after the carrier is returned')
     thr = read_source(ROOT, 'kernel/arch/lkl/kernel/threads.c')
     if 'p->policy) == SCHED_IDLE && !lkl_cpu_is_idle_host(p)' not in thr:
@@ -152,6 +157,10 @@ def source_checks():
     core = read_source(ROOT, 'kernel/kernel/sched/core.c')
     if 'unlikely(need_resched() && lkl_cpu_is_idle_host(current))' not in core:
         fails.append('__schedule_loop lost the carrier single-pass exit')
+    if not ('lkl_se_is_carrier(se)) && cfs_rq->nr_running > 1' in fair and 'lkl_pick_non_carrier(cfs_rq)' in fair):
+        fails.append('pick_next_entity does not exclude the carrier while another entity is queued')
+    if 'if (lkl_se_is_carrier(se))\n\t\t\tcontinue;' not in fair:
+        fails.append('lkl_pick_non_carrier does not skip the carrier')
     return fails
 
 
