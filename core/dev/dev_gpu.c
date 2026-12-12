@@ -157,7 +157,7 @@ gpu_trace_outstanding(struct gpu_dev *g, u32 outst, const struct dev_vq_peek *pk
 
             for (hj = hc->dq_head; hj != NULL; hj = hj->next) {
                 qn++;
-                dqf += hj->hdr.ctx_id != 0 && hj->hdr.ctx_id != hc->id;     /* parked in ANOTHER context's queue (share / lifetime rules), not behind its own */
+                dqf += hj->hdr.ctx_id != hc->id;     /* parked in a queue that is not its own context's (ctx 0 = global commands: flushes, resource lifetime; or another context via the share rule) */
             }
             if (qn > dqo.n) {
                 dqo.id = hc->id;
