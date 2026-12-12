@@ -598,6 +598,9 @@ struct gpu_job {
     struct gpu_job *next;           /* inbox / free list / ring FIFO */
     u64 order;                      /* control queue order across deferred FIFOs */
     struct dev_vreq *req;
+#if LKL_CORE_TEST
+    u8 completed;                   /* host-test builds: dev_virtio_req_complete() was called for req */
+#endif
     struct vgpu_hdr hdr;            /* the request header (zero when it was too short to read) */
     struct dev_iovec *iov;          /* the whole chain in order: req->buf when it fits, else a heap copy (heap != 0) */
     u8 *wr;                         /* wr[i] = descriptor i is device-writable */
@@ -1073,6 +1076,9 @@ extern struct lkl_gpu_stats gpu_st;
 /* Renderer-error counters of the optional SUBMIT_STATUS (0x109): core-internal, deliberately NOT in struct lkl_gpu_stats (lkl_bridge_abi.h stays sealed); read by the ring lines and the host tests. */
 struct gpu_ss_counters { lkl_u64 submit_status_errors, ctx_renderer_error; };
 extern struct gpu_ss_counters gpu_ss;
+#if LKL_CORE_TEST
+extern unsigned long gpu_job_leaks;         /* host-test builds: jobs recycled with a request that was never completed while the device was running */
+#endif
 #define GSS_ADD(f, n) __atomic_add_fetch(&gpu_ss.f, (n), __ATOMIC_RELAXED)
 /* The asynchronous SUBMIT_STATUS counters (core-internal like gpu_ss; the host tests read them): submits started pending / completed / pending again (a stream with several in-place transfers) / settled by a send on the connection
  * (the safety net) / jobs deferred behind a pending status / pending statuses that gave up. */

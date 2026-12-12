@@ -683,9 +683,19 @@ job_get(struct gpu_dev *g)
     return j;
 }
 
+#if LKL_CORE_TEST
+unsigned long gpu_job_leaks;
+#endif
+
 static void
 job_put(struct gpu_dev *g, struct gpu_job *j)
 {
+#if LKL_CORE_TEST
+    if (j->req != NULL && !j->completed && !gpu_should_abort(g)) {
+        __atomic_add_fetch(&gpu_job_leaks, 1, __ATOMIC_RELAXED);
+        lkl_printf("ps5: gpu LEAK: job type=0x%x ctx=%u recycled without completing its request\n", j->hdr.type, j->hdr.ctx_id);
+    }
+#endif
     GPU_PF_DO(if (j->pf_id && !j->pf_answered) {
         GPU_PF_UNWAIT(j);
         GPU_PF_POINT(GPU_JOB_CANCEL, j->pf_id, 0, 0);
@@ -1132,6 +1142,9 @@ job_finish(struct gpu_dev *g, struct gpu_job *j, u32 used)
     lkl_u64 ft_enq = j->ft_enq;
 
     if (!gpu_should_abort(g)) {
+#if LKL_CORE_TEST
+        j->completed = 1;
+#endif
         GPIPE_RESULT(j);                           /* direct completions, including cursorq */
         GPU_PF_RESULT(j, 0);
         dev_virtio_req_complete(req, used);

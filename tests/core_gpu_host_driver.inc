@@ -756,6 +756,8 @@ static void check_baseline(const char *what)
     int fds;
 
     (void)what;
+    CHECK(__atomic_load_n(&gpu_job_leaks, __ATOMIC_SEQ_CST) == 0);          /* no request was ever recycled uncompleted */
+    __atomic_store_n(&gpu_job_leaks, 0, __ATOMIC_SEQ_CST);
     srv_stop();
     srv_kill_all();
     srv_release_keepalive();
