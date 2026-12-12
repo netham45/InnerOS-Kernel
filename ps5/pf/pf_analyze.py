@@ -2871,7 +2871,7 @@ def print_layer_table(report):
             v = get(f)
             cells.append(f'{"-":>11}' if v is None else f'{v:11.3f}')
         cov = f['coverage']
-        covtxt = '/'.join(f"{cov.get(l, 0) * 100:3.0f}" for l in LAYERS)
+        covtxt = '/'.join(' --' if cov.get(l) is None else f"{cov[l] * 100:3.0f}" for l in LAYERS)
         print(f"{str(f['window']) + '/' + str(f['scanout']):>12} " + ' '.join(cells) +
               f'  {covtxt}  ' + ('PART' if f['partial'] else 'full'))
 
@@ -3677,9 +3677,10 @@ def main():
                                    for layer, q in quality.items()}
                 row['partial'] = missing
                 row['coverage'] = {
-                    layer: round(max(0, min(frame.end, h['retained_t1']) - frame.start)
-                                 / (frame.end - frame.start), 4)
-                    for layer, h in win.layer_headers.items()}
+                    layer: None if layer not in win.layer_headers else round(
+                        max(0, min(frame.end, win.layer_headers[layer]['retained_t1']) - frame.start)
+                        / (frame.end - frame.start), 4)
+                    for layer in LAYERS}
                 frames.append(row)
         report = dict(alignment=alignment, warnings=warnings, kinds=names, windows=window_info,
                       boundary=dict(source=BOUNDARY_SOURCES.get(boundary), candidates={
