@@ -855,6 +855,11 @@ struct lkl_cpu_lease_peek {
 	 * the op when the site notes them; hostop_ms how long it has been in.
 	 */
 	u64 hostop_ph, hostop_ip, hostop_a, hostop_b, hostop_ms;
+	/*
+	 * Pending-IRQ watchdog: age of the oldest IRQ that was queued to this CPU (UP: cpu.irqs_pending) and not yet run, with the state the
+	 * wake depends on (SMP: the cpu->events word and carrier_wake bits; UP: zero).  Zero age = nothing pending.
+	 */
+	u64 irq_pend_ms, irq_events, irq_carrier;
 };
 /* cpu == -1: representative holder and aggregate queue/count/IRQ fields. */
 int lkl_cpu_lease_peek_cpu(int cpu, struct lkl_cpu_lease_peek *out);

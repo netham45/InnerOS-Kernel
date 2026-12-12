@@ -21,9 +21,10 @@ struct k_peek {
     lkl_u32 cur_state, cur_key, irq_flags;
     char cur_comm[16];
     lkl_u64 hostop_ph, hostop_ip, hostop_a, hostop_b, hostop_ms;
+    lkl_u64 irq_pend_ms, irq_events, irq_carrier;
 };
 _Static_assert(sizeof(struct k_holdhist) == 8 + 2 * 8 * HIST_KINDS * HIST_BUCKETS + 5 * 8, "holdhist mirror");
-_Static_assert(sizeof(struct k_peek) == 160, "peek mirror");
+_Static_assert(sizeof(struct k_peek) == 184, "peek mirror");
 
 #if defined(LKL_PF) && LKL_PF && LKL_SMP && LKL_TARGET_ID == 2
 /* Mirror of the asynchronous holder stack ring in asm/cpu_acct.h. */

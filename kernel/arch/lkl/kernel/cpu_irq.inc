@@ -63,6 +63,24 @@ static u32 lkl_cpu_peek_irq_flags(int nr)
 	return !!READ_ONCE(cpu->events) | ((softirqs & 0xffffu) << 8);
 }
 
+/* The oldest IRQ queued to @nr and not yet run (lkl_cpu_kick stamps irq_pend_tsc on the first, lkl_cpu_events_take clears it). */
+static void lkl_cpu_peek_irq_pend(int nr, struct lkl_cpu_lease_peek *out)
+{
+	struct lkl_cpu *cpu = &lkl_cpus[nr];
+	unsigned long events = READ_ONCE(cpu->events);
+	u64 stamp = READ_ONCE(cpu->irq_pend_tsc) & ~7ULL, now, ms;
+
+	if (!(events & LKL_CPU_EV_IRQ) || !stamp)
+		return;
+	now = lkl_cpu_acct_tsc();
+	ms = now > stamp ? lkl_tsc_cycles_to_ns(now - stamp) / 1000000 : 0;
+	if (ms >= out->irq_pend_ms) {
+		out->irq_pend_ms = ms;
+		out->irq_events = events;
+		out->irq_carrier = READ_ONCE(cpu->carrier_wake);
+	}
+}
+
 int lkl_cpu_lease_peek_cpu(int nr, struct lkl_cpu_lease_peek *out)
 {
 	struct lkl_cpu *cpu;
@@ -83,6 +101,7 @@ int lkl_cpu_lease_peek_cpu(int nr, struct lkl_cpu_lease_peek *out)
 			out->sleepers += READ_ONCE(lkl_cpus[i].target_sleepers);
 			out->handoffs += READ_ONCE(lkl_cpus[i].target_handoff);
 			out->irq_flags |= lkl_cpu_peek_irq_flags(i);
+			lkl_cpu_peek_irq_pend(i, out);
 			if (!lkl_cpu_owner(which) && lkl_cpu_owner(i))
 				which = i;
 		}
@@ -92,6 +111,7 @@ int lkl_cpu_lease_peek_cpu(int nr, struct lkl_cpu_lease_peek *out)
 		out->irq_flags = lkl_cpu_peek_irq_flags(which);
 		out->sleepers = READ_ONCE(lkl_cpus[which].target_sleepers);
 		out->handoffs += READ_ONCE(lkl_cpus[which].target_handoff);
+		lkl_cpu_peek_irq_pend(which, out);
 	}
 	cpu = &lkl_cpus[which];
 	acct = lkl_cpu_stats(cpu);
@@ -248,6 +268,12 @@ int lkl_cpu_lease_peek(struct lkl_cpu_lease_peek *out)
 			out->cur_comm[i] = READ_ONCE(task->comm[i]);
 	}
 #endif
+	if (READ_ONCE(cpu.irqs_pending)) {
+		u64 stamp = READ_ONCE(cpu.irq_pend_tsc), now = lkl_cpu_acct_tsc();
+
+		out->irq_pend_ms = stamp && now > stamp ?
+			lkl_tsc_cycles_to_ns(now - stamp) / 1000000 : 0;
+	}
 	return 0;
 }
 

@@ -116,7 +116,8 @@ static unsigned long long mock_time(void)
     return (unsigned long long)ts.tv_sec * 1000000000ull + ts.tv_nsec;
 }
 /* Lease watchdog mocks use the production snapshot layouts. */
-static unsigned m_peek_irq; static unsigned long long m_host_irq_pending;
+static unsigned m_peek_irq; static unsigned long long m_host_irq_pending, m_peek_irq_age;
+extern unsigned long long lease_irq_stuck_reports;
 unsigned long long lkl_host_irq_pending(void) { return m_host_irq_pending; }
 unsigned lkl_mm_shortage_backoff(void) { return 0; }
 void lkl_mm_test_shortage(unsigned n) { (void)n; }          /* core/mm: the fault-entry backoff (no host memory model here) */
@@ -145,6 +146,7 @@ int lkl_cpu_lease_peek_cpu(int cpu, struct k_peek *o)
     memset(o, 0, sizeof(*o)); o->version = 1;
     if (m_peek_i < m_peek_n) m_peek_i++;
     o->irq_flags = m_peek_irq;
+    o->irq_pend_ms = m_peek_irq_age;
     if (ms) { o->owner = 0x55; o->held_ms = ms; o->hold_hint = 1; o->pc = 0x1234; o->cur_pid = 42; strcpy(o->cur_comm, "systemd"); }
     return 0;
 }
@@ -1697,6 +1699,21 @@ static void test_k6_lease_watchdog(void)
     CHECK_EQ(sl.state, LKL_STATE_RUNNING); CHECK_EQ(sl.threshold_ms, 100); CHECK_EQ(sl.samples, 4); CHECK_EQ(sl.trips, 0);
     CHECK_EQ(sl.max_live_held_ms, 60); CHECK_EQ(sl.flags & LKL_LEASE_F_ARMED, LKL_LEASE_F_ARMED); CHECK_EQ(sl.flags & LKL_LEASE_F_TRIPPED, 0);
     m_nkthread = 1; CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0); CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
+
+    /* pending-IRQ watchdog: an IRQ queued >= 10 ms and not run is reported (once per CPU per second); a younger one is not */
+    for (i = 0; i < 2; i++) {
+        unsigned long long before;
+
+        k1_fresh(); mocks_reset(); b = good_boot(); b.lease_watchdog_ms = 100; m_defer_thread = 1;
+        memcpy(m_peek_seq, calm, sizeof(calm)); m_peek_n = 4; m_peek_i = 0; m_wait_timeouts = 4; m_wait_calls = 0;
+        m_peek_irq_age = i ? 3 : 12;
+        before = lease_irq_stuck_reports;
+        CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
+        m_def_fn(m_def_arg);
+        CHECK_EQ(lease_irq_stuck_reports - before, i ? 0u : 1u);
+        m_peek_irq_age = 0;
+        m_nkthread = 1; CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0); CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
+    }
 
     /* an isolated spike does not trip (needs the same hold seen twice, growing); the owner going free resets it */
     k1_fresh(); mocks_reset(); b = good_boot(); b.lease_watchdog_ms = 100; m_defer_thread = 1;

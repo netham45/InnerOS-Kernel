@@ -206,6 +206,29 @@ static void lease_diag_sample(unsigned int cpu, const struct k_peek *p)
     }
 }
 #endif
+/* Pending-IRQ watchdog: an IRQ queued to a CPU (the kernel stamps the first one) and still not run LEASE_IRQ_STUCK_MS later is the lost-wake signature (a queued IRQ must always end with some
+ * thread running it within microseconds).  One line per CPU per second, naming what the wake depends on: owner / sleepers / handoffs of the lease, the CPU's event word and carrier_wake bits
+ * (SMP: BIT0 waiting, BIT1 credit, BIT5 cancelled), irq_flags (bit 0 UP irqs_pending, bits 8.. softirq mask). */
+#define LEASE_IRQ_STUCK_MS 10u
+lkl_u64 lease_irq_stuck_reports;               /* reports printed since load (host tests) */
+static void lease_irq_watch(unsigned int cpu, const struct k_peek *p)
+{
+    static lkl_u64 last_ns[LKL_SNAP_LEASE_MAX_CPUS];
+    lkl_u64 now;
+
+    if (p->irq_pend_ms < LEASE_IRQ_STUCK_MS || cpu >= LKL_SNAP_LEASE_MAX_CPUS)
+        return;
+    now = OPS->time();
+    if (last_ns[cpu] && now - last_ns[cpu] < 1000000000ull)
+        return;
+    last_ns[cpu] = now;
+    __atomic_add_fetch(&lease_irq_stuck_reports, 1, __ATOMIC_RELAXED);
+    lkl_printf("ps5: irq-stuck cpu=%u age_ms=%llu owner=%llx count=%llu sleepers=%llu handoffs=%llu events=%llx carrier=%llx irq_flags=%x held_ms=%llu pid=%d comm=%.16s\n",
+               cpu, (unsigned long long)p->irq_pend_ms, (unsigned long long)p->owner, (unsigned long long)p->count,
+               (unsigned long long)p->sleepers, (unsigned long long)p->handoffs, (unsigned long long)p->irq_events,
+               (unsigned long long)p->irq_carrier, p->irq_flags, (unsigned long long)p->held_ms, p->cur_pid, p->cur_comm);
+}
+
 
 #if LKL_SMP
 static void lease_brief_from_peek(struct lkl_lease_brief *o, const struct k_peek *p)
@@ -236,6 +259,7 @@ static void sampler(void *unused)
             if (lkl_cpu_lease_peek_cpu(cpu, &p) != 0)
                 continue;
             __atomic_fetch_add(&wd.samples, 1, __ATOMIC_RELAXED);
+            lease_irq_watch(cpu, &p);
 #if LEASE_DIAG_ENABLED
             lease_diag_sample(cpu, &p);
 #endif
@@ -291,6 +315,7 @@ static void sampler(void *unused)
         if (lkl_cpu_lease_peek(&p) != 0)
             continue;
         __atomic_fetch_add(&wd.samples, 1, __ATOMIC_RELAXED);
+        lease_irq_watch(0, &p);
         if (p.owner == 0) {
             prev = 0;
             cpu_ms = 0;
