@@ -149,6 +149,17 @@ struct thread_struct {
 	bool ext_user_uaccess;
 	bool lkl_hostcall;	/* inside lkl_syscall(): the host passes kernel/host pointers (kernel/arch/lkl/kernel/ext_user/uaccess_policy.h) */
 	struct mm_struct *ext_user_atomic_miss_mm;	/* identity token (never dereferenced): the mm of this task's last failed atomic user access; its next sleeping access on that mm passes the barrier (uaccess_fair.h) */
+	/* uaccess.c: kernel addresses of virtio-gpu window pages that this task's sleepable accesses resolved, for its atomic retries (kaddr is never dereferenced unless mm_id and generation still match) */
+#define LKL_WINDOW_KADDR_SLOTS 4
+	struct lkl_window_kaddr {
+		struct mm_struct *mm;
+		u64 mm_id;
+		u64 generation;
+		unsigned long pfn;
+		void *kaddr;
+		bool writable;
+	} ext_user_window[LKL_WINDOW_KADDR_SLOTS];
+	unsigned int ext_user_window_next;
 #ifdef LKL_FUTEX_WORD_PROBE
 	/* Exact atomic get_user() value during one sampled futex_waitv. */
 	unsigned long futex_probe_addr;

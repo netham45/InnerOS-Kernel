@@ -134,6 +134,15 @@ static struct page ram_page;
 static bool pfn_valid(unsigned long pfn) { return pfn == 17; }
 static struct page *pte_page(pte_t pte) { (void)pte; return &ram_page; }
 static void get_page(struct page *p) { p->refs++; }
+/* current->thread: the real per-task window table (processor.h) */
+typedef uint64_t u64;
+static struct task { struct {
+#include "thread_window.h"
+} thread; } cur_task;
+#define current (&cur_task)
+static u64 test_generation = 1;	/* the mm's uaccess generation: bumped by every PTE clear/update and invalidation */
+static u64 lkl_ext_user_uaccess_generation(struct mm_struct *m) { (void)m; return test_generation; }
+static u64 lkl_ext_user_mm_identity_cpu_held(struct mm_struct *m) { (void)m; return 7; }
 
 #include "kernel_extract.h"
 
@@ -231,7 +240,7 @@ static void test_blob_copy(size_t off, size_t len, bool write)
         if (n > len - at) n = len - at;
         CHECK(walk(page, write, true, &mapped, &blob, &blocked));
         CHECK(mapped.pin.owner == LKL_WINDOW_PIN && mapped.page == NULL && !mapped.address);
-        CHECK(lkl_ext_user_window_resolve(&mapped, write, false));
+        CHECK(lkl_ext_user_window_resolve(&mm, page * PAGE_SIZE, &mapped, write, false));
         CHECK(mapped.pin.owner == LKL_WINDOW_PIN && mapped.address == slot[page].kva);
         if (mapped.address) {
             if (write) memcpy((uint8_t *)mapped.address + addr % PAGE_SIZE, expected + at, n);
@@ -240,6 +249,88 @@ static void test_blob_copy(size_t off, size_t len, bool write)
         mapped.pin.owner = NULL;		/* lkl_ext_user_unmap_page: nothing to unpin */
         at += n;
     }
+}
+/* One user access of the kernel's retry loops, on window page `page`: the atomic try, and on failure the sleepable fault-in (pagefault_enabled: get_user/fault_in_*) that resolves
+ * the page, then the atomic retry.  Returns how many tries it took, 0 = never succeeded (the livelock: generic_perform_write, pipe_write, futex_wait_setup). */
+static int atomic_with_faultin(size_t page, bool write, int max_tries)
+{
+    for (int tries = 1; tries <= max_tries; tries++) {
+        struct lkl_ext_user_page m = {0};
+        bool blocked, ok;
+        CHECK(walk(page, write, true, &m, &blob, &blocked));
+        ok = lkl_ext_user_window_resolve(&mm, page * PAGE_SIZE, &m, write, true);
+        if (ok) {
+            CHECK(m.pin.owner == LKL_WINDOW_PIN && m.address == slot[page].kva);
+            m.pin.owner = NULL;
+            return tries;
+        }
+        CHECK(m.pin.owner == NULL && !m.address);
+        CHECK(walk(page, write, true, &m, &blob, &blocked));
+        CHECK(lkl_ext_user_window_resolve(&mm, page * PAGE_SIZE, &m, write, false));
+        m.pin.owner = NULL;
+    }
+    return 0;
+}
+static void test_blob_atomic_retry(void)
+{
+    struct lkl_ext_user_page m = {0};
+    bool blocked;
+    int before;
+
+    /* the livelock: present page, atomic access, sleepable fault-in, atomic retry; the retry must succeed */
+    test_generation++;
+    CHECK(atomic_with_faultin(0, false, 2) == 2);
+    CHECK(atomic_with_faultin(0, true, 2) == 2);		/* a read-only cache entry does not serve a write: one more fault-in */
+    before = bridge_calls;
+    CHECK(atomic_with_faultin(0, false, 2) == 1);		/* now cached: no sleeping core call at all */
+    CHECK(atomic_with_faultin(0, true, 2) == 1);
+    CHECK(bridge_calls == before);
+    /* a read resolve never downgrades a writable entry */
+    CHECK(walk(0, false, true, &m, &blob, &blocked) && lkl_ext_user_window_resolve(&mm, 0, &m, false, false));
+    m.pin.owner = NULL;
+    CHECK(atomic_with_faultin(0, true, 2) == 1);
+    /* a buffer over two window pages (iov_iter chunk across a page boundary): the fault-in touches both, both stay usable */
+    test_generation++;
+    CHECK(atomic_with_faultin(0, false, 2) == 2 && atomic_with_faultin(1, false, 2) == 2);
+    CHECK(atomic_with_faultin(0, false, 1) == 1 && atomic_with_faultin(1, false, 1) == 1);
+    /* a zap/replace of the mapping (any PTE clear/update or invalidation bumps the generation) makes the entry unusable: never a stale kernel address */
+    test_generation++;
+    CHECK(walk(0, false, true, &m, &blob, &blocked));
+    before = bridge_calls;
+    CHECK(!lkl_ext_user_window_resolve(&mm, 0, &m, false, true) && m.pin.owner == NULL && !m.address && bridge_calls == before);
+    CHECK(atomic_with_faultin(0, false, 2) == 2);
+    /* a different mm (or reused mm address) never matches */
+    {
+        struct mm_struct other_mm;
+        CHECK(walk(0, false, true, &m, &blob, &blocked));
+        CHECK(!lkl_ext_user_window_resolve(&other_mm, 0, &m, false, true));
+    }
+    /* the slot was retired and its PFN reused: the generation moved, the old address is not served */
+    {
+        uint8_t *old = slot[2].kva, *fresh;
+        CHECK(!posix_memalign((void **)&fresh, PAGE_SIZE, PAGE_SIZE));
+        CHECK(atomic_with_faultin(2, false, 2) == 2);
+        test_generation++;
+        slot[2].kva = fresh;
+        CHECK(atomic_with_faultin(2, false, 2) == 2);		/* resolved again: the new address (atomic_with_faultin checks kva) */
+        slot[2].kva = old;
+        free(fresh);
+    }
+    /* more distinct pages than the table holds: the oldest entry is replaced, and only it */
+    test_generation++;
+    for (size_t pg = 0; pg < 4; pg++) CHECK(atomic_with_faultin(pg, false, 2) == 2);
+    for (size_t pg = 0; pg < 4; pg++) CHECK(atomic_with_faultin(pg, false, 1) == 1);
+    /* a page the core refuses (retired slot) never gets an entry: the atomic access keeps failing, nothing is served */
+    test_generation++;
+    slot[3].live = false;
+    CHECK(walk(3, false, true, &m, &blob, &blocked));
+    CHECK(!lkl_ext_user_window_resolve(&mm, 0, &m, false, false) && !m.address);
+    CHECK(!lkl_ext_user_window_resolve(&mm, 0, &m, false, true) && !m.address);
+    slot[3].live = true;
+    /* an unmanaged mm (generation 0) is never cached */
+    test_generation = 0;
+    CHECK(atomic_with_faultin(1, false, 3) == 0);
+    test_generation = 100;
 }
 static void test_blob(void)
 {
@@ -269,37 +360,39 @@ static void test_blob(void)
     CHECK(!memcmp(backing[0] + PAGE_SIZE - 8, backing[0] + PAGE_SIZE - 8, 8) && backing[1][0] != 0xa5);
     CHECK(!walk(0, false, false, &m, &blob, &blocked));		/* the futex/cmpxchg path (copy = false) never accepts PFNMAP */
     CHECK(m.pin.owner == NULL);
-    { /* atomic access: refused without calling the core (it sleeps) */
+    test_generation++;		/* the sleepable copies above cached their pages; start the atomic checks without an entry */
+    { /* atomic access without a resolved address: refused without calling the core (it sleeps) */
         int before = bridge_calls;
         CHECK(walk(0, false, true, &m, &blob, &blocked));
-        CHECK(!lkl_ext_user_window_resolve(&m, false, true));
+        CHECK(!lkl_ext_user_window_resolve(&mm, 0, &m, false, true));
         CHECK(m.pin.owner == NULL && !m.address && bridge_calls == before);
     }
+    test_blob_atomic_retry();
     /* a PFN that is not in the region is never sent to the core */
     mm.entries[0].pfn = 5;
     {
         int before = bridge_calls;
         CHECK(walk(0, false, true, &m, &blob, &blocked));
-        CHECK(!lkl_ext_user_window_resolve(&m, false, false) && m.pin.owner == NULL && bridge_calls == before);
+        CHECK(!lkl_ext_user_window_resolve(&mm, 0, &m, false, false) && m.pin.owner == NULL && bridge_calls == before);
     }
     blob_fault(0, true);
     /* retired/unknown slot (the blob was unmapped, the slot revoked): -EFAULT, nothing held */
     slot[2].live = false;
     CHECK(walk(2, false, true, &m, &blob, &blocked));
-    CHECK(!lkl_ext_user_window_resolve(&m, false, false) && m.pin.owner == NULL && !m.address);
+    CHECK(!lkl_ext_user_window_resolve(&mm, 0, &m, false, false) && m.pin.owner == NULL && !m.address);
     slot[2].live = true;
     /* a read-only object written: -EFAULT; read still works */
     slot[1].ro = true;
     CHECK(walk(1, true, true, &m, &blob, &blocked));
-    CHECK(!lkl_ext_user_window_resolve(&m, true, false) && m.pin.owner == NULL);
+    CHECK(!lkl_ext_user_window_resolve(&mm, 0, &m, true, false) && m.pin.owner == NULL);
     CHECK(walk(1, false, true, &m, &blob, &blocked));
-    CHECK(lkl_ext_user_window_resolve(&m, false, false) && m.address == slot[1].kva);
+    CHECK(lkl_ext_user_window_resolve(&mm, 0, &m, false, false) && m.address == slot[1].kva);
     m.pin.owner = NULL;
     slot[1].ro = false;
     /* no bridge / core down */
     bridge_fail = 1;
     CHECK(walk(3, false, true, &m, &blob, &blocked));
-    CHECK(!lkl_ext_user_window_resolve(&m, false, false) && m.pin.owner == NULL);
+    CHECK(!lkl_ext_user_window_resolve(&mm, 0, &m, false, false) && m.pin.owner == NULL);
     bridge_fail = 0;
     /* a not-present PTE (unmapped range) is not a window page: the walk finds nothing */
     mm.entries[4] = (pte_t){0};

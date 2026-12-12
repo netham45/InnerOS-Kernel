@@ -1612,6 +1612,8 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 #if defined(LKL_PF) && LKL_PF
 	p->thread.pf_seen_window = 0;
 #endif
+	memset(p->thread.ext_user_window, 0, sizeof(p->thread.ext_user_window));
+	p->thread.ext_user_window_next = 0;
 #ifdef CONFIG_LKL_SMP
 	p->thread.ext_user_parked = false;
 	p->thread.detached_since_ns = 0;

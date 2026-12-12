@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 HOST = (ROOT / 'kernel/arch/lkl/kernel/hostshm.c').read_text()
 VRAM = (ROOT / 'kernel/drivers/gpu/drm/virtio/virtgpu_vram.c').read_text()
 UA = (ROOT / 'kernel/arch/lkl/kernel/ext_user/uaccess.c').read_text()
+PROC = (ROOT / 'kernel/arch/lkl/include/asm/processor.h').read_text()
 
 
 def function(source, signature, start=0):
@@ -44,7 +45,9 @@ def main():
     sources.append(function(VRAM, 'bool lkl_virtgpu_blob_vma('))
     sources.append(function(HOST, 'static int hostshm_call('))
     sources.append(function(HOST, 'int lkl_hostshm_window_kaddr('))
-    sources.append(function(UA, '#ifdef CONFIG_LKL_SMP\nstatic bool lkl_ext_user_window_resolve('))
+    for name in ('static void lkl_ext_user_window_cache_store(', 'static void *lkl_ext_user_window_cache_load(',
+                 'static bool lkl_ext_user_window_resolve('):
+        sources.append(function(UA, name))
     walk_src = function(UA, 'static struct page *lkl_ext_user_walk_page(')
     sources.append(walk_src)
     map_page = function(UA, 'static int __lkl_ext_user_map_page(')
@@ -60,15 +63,18 @@ def main():
     for cache in (smp_cache, up_cache):
         assert 'if (mapped->pin.owner)' in cache and 'return (char *)mapped->address' in cache
     assert 'false, mapped))' in UA, 'futex must continue refusing PFNMAP'
-    for args in ('mapped, write, atomic', 'mm, address, mapped, write, atomic'):
-        resolve = f'lkl_ext_user_window_resolve({args})'
-        assert map_page.count(resolve) == 2, 'resolve after both PTE walks'
-        assert map_page.index(resolve) < map_page.index('handle_mm_fault(vma'), 'resolve before any fault-in'
+    resolve = 'lkl_ext_user_window_resolve(mm, address, mapped, write, atomic)'
+    assert map_page.count(resolve) == 2, 'resolve after both PTE walks'
+    assert map_page.index(resolve) < map_page.index('handle_mm_fault(vma'), 'resolve before any fault-in'
     assert 'LKL_WINDOW_PIN' in unmap and 'lkl_hostshm_user_unpin(&mapped->pin)' in unmap
     assert walk_src.index('lkl_virtgpu_blob_vma(vma)') > walk_src.index('lkl_hostshm_user_pin(') and 'copy && !execute' in walk_src[walk_src.index('lkl_hostshm_user_pin('):]
     with tempfile.TemporaryDirectory() as temp:
         tmp = Path(temp)
         (tmp / 'kernel_extract.h').write_text('\n\n'.join(sources) + '\n')
+        # the real per-task window table of thread_struct, for the test's `current`
+        begin = PROC.index('#define LKL_WINDOW_KADDR_SLOTS')
+        end = PROC.index('ext_user_window_next;', begin) + len('ext_user_window_next;')
+        (tmp / 'thread_window.h').write_text(PROC[begin:end] + '\n')
         exe = tmp / 'hostshm_uaccess_host'
         build = subprocess.run(['nice', '-n', '19', 'gcc', '-O1', '-std=gnu11',
                                 '-Wall', '-Wno-unused-parameter', '-pthread',

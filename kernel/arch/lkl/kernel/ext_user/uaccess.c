@@ -51,8 +51,9 @@ struct lkl_ext_user_page {
 /*
  * pin.owner value of a virtio-gpu host-visible-region (blob) page: VM_IO|VM_PFNMAP|VM_MIXEDMAP, the PFN is a window address and not a RAM page, so a copy goes through the page's
  * kernel address that the core resolves (lkl_hostshm_window_kaddr).  There is nothing to unpin: the caller holds the VMA's mmap_lock, the VMA holds the GEM object and the GEM
- * object holds the blob's window slot (the driver unmaps it only after the last VMA is gone).  An atomic access cannot hold the lock, so it never gets one (-EFAULT: the
- * caller retries sleepable, exactly as Linux does for a page that is not present).
+ * object holds the blob's window slot (the driver unmaps it only after the last VMA is gone).  An atomic access cannot hold the lock, so it never gets one: it may only
+ * use a kernel address the same task's sleepable access resolved earlier under the same mm generation (lkl_ext_user_window_cache_*); without one -EFAULT, and the
+ * caller's sleepable retry resolves it, so the atomic retry after it succeeds exactly as Linux expects for a page that was not present.
  */
 #define LKL_WINDOW_PIN ((struct lkl_hostshm *)1UL)
 
@@ -403,33 +404,84 @@ static struct page *lkl_ext_user_walk_page(struct mm_struct *mm,
 	return page;
 }
 
-/* After the PTE walk, outside the page-table lock: a blob page gets its kernel address from the core.  False: the access fails with -EFAULT and nothing is held. */
-#ifdef CONFIG_LKL_SMP
+/*
+ * The kernel address of a window page comes from the core, a host call that sleeps, so an ATOMIC access (pagefault_disable: futex, generic_perform_write,
+ * pipe_write, iov_iter) cannot ask for it.  Linux retries such an access atomically after a sleepable fault-in succeeded, so an atomic access that always failed
+ * would never finish (livelock).  The sleepable resolve therefore records pfn -> kaddr in a small per-task table; an atomic access of the same task uses an entry
+ * only while the mm's uaccess generation is the one the entry was resolved under.  Every PTE clear/update and invalidation of a managed mm bumps that generation
+ * (mm_pte_notifier.inc) before the VMA can go away and give its window slot back, so a zapped or replaced mapping never reaches a stale kernel address.  The
+ * generation is read BEFORE the core call: a zap during the call leaves the entry unusable.  A generation-less (unmanaged) mm is never cached.
+ */
+static void lkl_ext_user_window_cache_store(struct mm_struct *mm, u64 generation,
+					    unsigned long pfn, bool write, void *kaddr)
+{
+	struct lkl_window_kaddr *table = current->thread.ext_user_window;
+	unsigned int i, slot = current->thread.ext_user_window_next++ % LKL_WINDOW_KADDR_SLOTS;
+	u64 mm_id = lkl_ext_user_mm_identity_cpu_held(mm);
+
+	for (i = 0; i < LKL_WINDOW_KADDR_SLOTS; i++) {
+		if (table[i].mm == mm && table[i].mm_id == mm_id && table[i].pfn == pfn) {
+			write |= table[i].writable && table[i].generation == generation;
+			slot = i;
+			break;
+		}
+	}
+	table[slot] = (struct lkl_window_kaddr){ .mm = mm, .mm_id = mm_id, .generation = generation,
+						 .pfn = pfn, .kaddr = kaddr, .writable = write };
+}
+
+static void *lkl_ext_user_window_cache_load(struct mm_struct *mm, u64 generation,
+					    unsigned long pfn, bool write)
+{
+	struct lkl_window_kaddr *table = current->thread.ext_user_window;
+	u64 mm_id = lkl_ext_user_mm_identity_cpu_held(mm);
+	unsigned int i;
+
+	for (i = 0; i < LKL_WINDOW_KADDR_SLOTS; i++) {
+		if (table[i].kaddr && table[i].mm == mm && table[i].mm_id == mm_id &&
+		    table[i].generation == generation && table[i].pfn == pfn &&
+		    (!write || table[i].writable))
+			return table[i].kaddr;
+	}
+	return NULL;
+}
+
+/* After the PTE walk, outside the page-table lock: a blob page gets its kernel address from the core (sleepable access) or from the per-task table of
+ * addresses the core resolved earlier (atomic access).  False: the access fails with -EFAULT and nothing is held. */
 static bool lkl_ext_user_window_resolve(struct mm_struct *mm,
 					unsigned long address,
 					struct lkl_ext_user_page *mapped,
 					bool write, bool atomic)
-#else
-static bool lkl_ext_user_window_resolve(struct lkl_ext_user_page *mapped,
-					bool write, bool atomic)
-#endif
 {
+	u64 generation;
+
 	if (mapped->pin.owner != LKL_WINDOW_PIN)
 		return true;
 	mapped->pin.owner = NULL;
 	mapped->address = NULL;
-	if (atomic ||
-	    lkl_hostshm_window_kaddr(mapped->window_pfn, write, &mapped->address)) {
+	generation = lkl_ext_user_uaccess_generation(mm);
+	if (atomic) {
+		if (!generation)
+			return false;
+		mapped->address = lkl_ext_user_window_cache_load(mm, generation, mapped->window_pfn, write);
+		if (!mapped->address)
+			return false;
+	} else if (lkl_hostshm_window_kaddr(mapped->window_pfn, write, &mapped->address)) {
 		mapped->address = NULL;
 		return false;
 	}
 #ifdef CONFIG_LKL_SMP
 	/* The host lookup can sleep. A concurrent zap may have replaced the
-	 * PTE despite mmap_read_lock, so validate again before using its PFN. */
+	 * PTE despite mmap_read_lock, so validate again before using its PFN
+	 * (an atomic hit also against the generation it was resolved under). */
 	if (!lkl_ext_user_revalidate(mm, address, write, mapped->window_pfn,
-				     0, mapped))
+				     atomic ? generation : 0, mapped)) {
+		mapped->address = NULL;
 		return false;
+	}
 #endif
+	if (!atomic && generation && generation == lkl_ext_user_uaccess_generation(mm))
+		lkl_ext_user_window_cache_store(mm, generation, mapped->window_pfn, write, mapped->address);
 	mapped->pin.owner = LKL_WINDOW_PIN;
 	return true;
 }
@@ -485,11 +537,7 @@ retry_pin:
 		blocked = false;
 		goto retry_pin;
 	}
-#ifdef CONFIG_LKL_SMP
 	if (!lkl_ext_user_window_resolve(mm, address, mapped, write, atomic))
-#else
-	if (!lkl_ext_user_window_resolve(mapped, write, atomic))
-#endif
 		goto error;
 	if (!page && !mapped->pin.owner && fault) {
 		if (write)
@@ -563,11 +611,7 @@ retry_fault:
 			blocked = false;
 			goto retry_pin;
 		}
-#ifdef CONFIG_LKL_SMP
 		if (!lkl_ext_user_window_resolve(mm, address, mapped, write, atomic))
-#else
-		if (!lkl_ext_user_window_resolve(mapped, write, atomic))
-#endif
 			goto error;
 		/* A PFNMAP/MIXEDMAP page without a pinnable backing is not a
 		 * transient anonymous PTE; repeating its fault cannot help. */
