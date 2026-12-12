@@ -107,7 +107,7 @@ CORE_SOURCES += core/target/ps5/ps5_prof.c core/target/ps5/ps5_pri.c core/target
 ifneq ($(findstring -DLKL_PF=1,$(PS5_EXTRA_CFLAGS)),)
 CORE_SOURCES += core/target/ps5/ps5_pf.c
 endif
-CORE_SOURCES += core/target/ps5/ps5_stage.c core/target/ps5/ps5_tables.c core/target/ps5/ps5_adapt.c
+CORE_SOURCES += core/target/ps5/ps5_stage.c core/target/ps5/ps5_tables.c core/target/ps5/ps5_adapt.c core/target/ps5/ps5_ampr_diag.c
 CORE_PS5_PACK = --ps5-container $(CORE_BUILD)/lkl-core-ps5.blob
 CORE_LDS = core/build/blob-ps5.lds
 endif

@@ -19,6 +19,9 @@
 #include "lkl_ft.h"
 #include "lkl_lease.h"
 #include "lkl_target.h"
+#if LKL_TARGET_AMPR_DIAG
+#include "ps5_ampr_diag.h"
+#endif
 #include "lkl_balloon.h"
 #if LKL_TARGET_DMEM_POOL
 #include "window.h"
@@ -588,6 +591,13 @@ static int dispatch(void *td, unsigned op, void *arg, unsigned cf)
         lkl_u64 ft0 = lkl_ft_tsc();
 
         e = route(td, op, arg, cf);
+#if LKL_TARGET_AMPR_DIAG
+        if (cf == LKL_CALL_USER && e == 0 &&
+            (op == LKL_CTL_BOOT ||
+             (op != LKL_CTL_HALT && op != LKL_CTL_RESET &&
+              lkl_ld32(&lkl_keep.state) == LKL_STATE_RUNNING)))
+            ps5_ampr_diag_tick(td, op == LKL_CTL_BOOT);
+#endif
         ctl_ft_end(op, ft0);
         if (mark)
             lkl_core_ctl_mark(0);

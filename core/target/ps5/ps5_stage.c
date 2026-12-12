@@ -36,6 +36,7 @@
 #include "ps5_blkprobe.h"
 #include "ps5_ptpool.h"
 #include "ps5_ram.h"
+#include "ps5_ampr_diag.h"
 #include "lkl_target.h"
 
 /* The header's `align` field is the target's value (core/entry/blob_header.c).  The check lives here, in the PS5 target code, so that the portable core files gain no new inline contract. */
@@ -845,6 +846,7 @@ int ps5_stage_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, cons
         return finish(td, req, PS5_STAGE_ARGS, PS5_E_FWTABLE);
     ps5_cfi_bind_specs();
     ps5_saved_bases = bases;
+    ps5_ampr_diag_bind(&bases);
     lkl_printf("ps5: stage %u/%u text=%llx base=%llx image=%llx state=%u\n", req, (unsigned)PS5_CORE_STAGE_MAX,
                bases.text, ctx->module_base, ctx->image_size, st.state);
     ps5_tables_build(&bases, &ps5_imports, &ps5_kabi, &ps5_stats);
