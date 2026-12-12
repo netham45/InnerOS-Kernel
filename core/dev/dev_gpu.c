@@ -896,6 +896,162 @@ gpu_ft_done(u32 type, lkl_u64 enq)
 static void gpc_record(const struct gpu_job *j, u64 end);
 #endif
 
+/* ---- per-frame tracking and the stall watchdog ----------------------------------------------------------------------------------------------------
+ * One lossless record per guest flush fence (the fence id IS the guest's commit sequence: it is in the guest's virtgpu-flip trace and in every DRM_* pf record):
+ *   RECV     the flush reached the worker                    -> PRESENT  its merged frame went to the presenter (img_seq = present(seq), the compositor's COMP_ZC_RECV a=seq)
+ *   DONE     the presenter answered / the flush was dropped  -> ANSWER   used ring published + irq raised (used_idx recorded)
+ *   FIN      the guest drained the used ring past it and acknowledged the interrupt
+ * lkl_gpu_frame_watch() runs on an independent host thread (the lease sampler): a frame that sits >= 100 ms in one stage is reported ONCE, with what that stage waits on.
+ * "Drained" is the driver's EVENT_IDX used_event passing the answer: the guest worker took the entry; whether its callbacks and the fence signal ran is guest-side (virtgpu-fence-stall). */
+static const char *const gft_name[GFT_NSTAGE] = { "-", "RECV", "PRESENT", "DONE", "ANSWER", "FIN" };
+unsigned gpu_ft_reports;                    /* stalls reported since load (host tests) */
+unsigned gpu_ft_last_stage;
+unsigned long long gpu_ft_last_fence;
+extern int lkl_host_thread_runstate(void *td) __attribute__((weak));
+
+static inline int
+gft_flush(const struct gpu_job *j)
+{
+    return j->hdr.type == VGPU_CMD_RESOURCE_FLUSH && (j->hdr.flags & VGPU_FLAG_FENCE) != 0 && j->hdr.fence_id != 0;
+}
+
+static struct gpu_ftrack *
+gft_find(struct gpu_dev *g, u64 fence)
+{
+    struct gpu_ftrack *t = &g->ft[fence % GFT_SLOTS];
+
+    return __atomic_load_n(&t->fence, __ATOMIC_ACQUIRE) == fence ? t : NULL;
+}
+
+void
+gpu_ft_recv(struct gpu_dev *g, const struct gpu_job *j)
+{
+    struct gpu_ftrack *t;
+
+    if (!gft_flush(j))
+        return;
+    t = &g->ft[j->hdr.fence_id % GFT_SLOTS];
+    __atomic_store_n(&t->fence, 0, __ATOMIC_RELEASE);
+    dev_memset(t->t_ns, 0, sizeof(t->t_ns));
+    t->img_seq = 0;
+    t->reported = 0;
+    t->used_idx = 0;
+    t->t_ns[GFT_RECV] = lkl_mw_now();
+    t->stage = GFT_RECV;
+    __atomic_store_n(&t->fence, j->hdr.fence_id, __ATOMIC_RELEASE);
+}
+
+void
+gpu_ft_job(struct gpu_dev *g, const struct gpu_job *j, u32 stage, u32 seq)
+{
+    struct gpu_ftrack *t;
+
+    if (!gft_flush(j) || (t = gft_find(g, j->hdr.fence_id)) == NULL)
+        return;
+    t->t_ns[stage] = lkl_mw_now();
+    if (seq != 0)
+        t->img_seq = seq;
+    __atomic_store_n(&t->stage, stage, __ATOMIC_RELEASE);
+}
+
+void
+gpu_ft_list(struct gpu_dev *g, const struct gpu_job *head, u32 stage, u32 seq)
+{
+    for (; head != NULL; head = head->snext)
+        gpu_ft_job(g, head, stage, seq);
+}
+
+static void
+gft_answered(struct gpu_dev *g, const struct gpu_job *j)
+{
+    struct gpu_ftrack *t;
+    struct dev_vq_peek pk;
+
+    if (!gft_flush(j) || (t = gft_find(g, j->hdr.fence_id)) == NULL)
+        return;
+    if (dev_virtio_queue_peek(&g->dev, 0, &pk) == 0)
+        t->used_idx = pk.used_idx;
+    gpu_ft_job(g, j, GFT_ANSWER, 0);
+}
+
+static void
+gft_report(struct gpu_dev *g, const struct gpu_ftrack *t, u64 fence, u32 stage, u64 age_ms, u64 now)
+{
+    struct gpu_scanout *sc = &g->sc;
+    int rs = lkl_host_thread_runstate != NULL && g->worker_td != NULL ? lkl_host_thread_runstate(g->worker_td) : -1;
+    u64 hb = g->hb_ns;
+
+    lkl_printf("ps5: frame-stall fence=%llu img_seq=%u stage=%s age_ms=%llu total_ms=%llu\n", (unsigned long long)fence, t->img_seq, gft_name[stage],
+               (unsigned long long)age_ms, (unsigned long long)(t->t_ns[GFT_RECV] && now > t->t_ns[GFT_RECV] ? (now - t->t_ns[GFT_RECV]) / 1000000ull : 0));
+    switch (stage) {
+    case GFT_RECV:
+    case GFT_PRESENT:
+        lkl_printf("ps5: frame-stall fence=%llu blocked: scanout connected=%d bound=%u pending_flush=%d writers=%d infl_idx=%d infl_due_ms=%llu wait_due_ms=%llu rb_state=%u | lkl-gpu worker runstate=%d timed_kick_wait=%u last_pass_ms=%llu in_service=%d\n",
+                   (unsigned long long)fence, (int)sc->connected, (u32)sc->bound, sc->wait_head != NULL, (int)sc->wait_writers, (int)sc->infl_idx,
+                   (unsigned long long)sc->infl_due_ms, (unsigned long long)sc->wait_due_ms, (u32)__atomic_load_n(&sc->rb_state, __ATOMIC_RELAXED), rs,
+                   __atomic_load_n(&g->worker_wait, __ATOMIC_RELAXED), (unsigned long long)(hb && now > hb ? (now - hb) / 1000000ull : 0), g->in_service);
+        if (stage == GFT_PRESENT)
+            gpu_wl_stall_diag(g, now);
+        break;
+    case GFT_DONE:
+        lkl_printf("ps5: frame-stall fence=%llu blocked: completion order tl0_head_fence=%llu (a flush behind an earlier unanswered fenced job of the device-wide timeline)\n",
+                   (unsigned long long)fence, (unsigned long long)(sc->tl0_head != NULL ? sc->tl0_head->hdr.fence_id : 0));
+        break;
+    case GFT_ANSWER: {
+        struct dev_vq_peek pk;
+
+        if (dev_virtio_queue_peek(&g->dev, 0, &pk) == 0)
+            lkl_printf("ps5: frame-stall fence=%llu blocked: guest has not finished with the answer: ctrlq used_idx=%u (answer at %u) used_event=%u avail_idx=%u int_status=0x%x irq_unacked_ms=%llu irq=%d\n",
+                       (unsigned long long)fence, pk.used_idx, t->used_idx, pk.used_event, pk.avail_idx, pk.int_status,
+                       (unsigned long long)(pk.irq_pend_ns / 1000000ull), __atomic_load_n(&g->dev.irq, __ATOMIC_RELAXED));
+        break;
+    }
+    }
+}
+
+int
+lkl_gpu_frame_watch(u64 now)
+{
+    struct gpu_dev *g = gpu_dev0;
+    int guest = 0;
+    u32 i;
+
+    if (g == NULL || __atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE) || lkl_host_is_dead())
+        return 0;
+    if (now == 0)
+        now = lkl_mw_now();
+    for (i = 0; i < GFT_SLOTS; i++) {
+        struct gpu_ftrack *t = &g->ft[i];
+        u64 fence = __atomic_load_n(&t->fence, __ATOMIC_ACQUIRE), since;
+        u32 stage;
+
+        if (fence == 0)
+            continue;
+        stage = __atomic_load_n(&t->stage, __ATOMIC_ACQUIRE);
+        if (stage < GFT_RECV || stage >= GFT_FIN)
+            continue;
+        if (stage == GFT_ANSWER) {
+            struct dev_vq_peek pk;
+
+            if (dev_virtio_queue_peek(&g->dev, 0, &pk) == 0 && (u16)(pk.used_event - (u16)t->used_idx) < 0x8000u && pk.int_status == 0) {
+                t->stage = GFT_FIN;
+                continue;
+            }
+        }
+        since = t->t_ns[stage];
+        if (since == 0 || now < since || now - since < GFT_STALL_NS || (t->reported & (1u << stage)))
+            continue;
+        t->reported |= 1u << stage;
+        gpu_ft_reports++;
+        gpu_ft_last_stage = stage;
+        gpu_ft_last_fence = fence;
+        gft_report(g, t, fence, stage, (now - since) / 1000000ull, now);
+        if (stage == GFT_ANSWER)
+            guest = 1;
+    }
+    return guest;
+}
+
 /* The request is done: publish the used ring (never while the core is DEAD or the device stops: the guest is gone) and recycle the job. */
 void
 job_finish(struct gpu_dev *g, struct gpu_job *j, u32 used)
@@ -908,6 +1064,7 @@ job_finish(struct gpu_dev *g, struct gpu_job *j, u32 used)
         GPIPE_RESULT(j);                           /* direct completions, including cursorq */
         GPU_PF_RESULT(j, 0);
         dev_virtio_req_complete(req, used);
+        gft_answered(g, j);
         GPU_PF_DO({
             u64 t = gpu_pf_stamp();
 
@@ -4106,6 +4263,7 @@ gpu_worker(void *arg)
     for (;;) {
         GPU_PF_DO(lkl_pf_thread_cpu_tick(LKL_PF_NATIVE_GPU_WORKER));
         u32 seen = __atomic_load_n(&g->kick, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&g->hb_ns, lkl_mw_now(), __ATOMIC_RELAXED);
         struct gpu_evt ev;
         struct gpu_job *j;
         int stop, open;
@@ -4203,7 +4361,9 @@ gpu_worker(void *arg)
                 if (d < ms)
                     ms = (u32)d;
             }
+            __atomic_store_n(&g->worker_wait, 1, __ATOMIC_RELAXED);
             GPU_PF_IDLE((void)lkl_mw_wait_ms_teardown(&mw, &g->kick, seen, ms));
+            __atomic_store_n(&g->worker_wait, 0, __ATOMIC_RELAXED);
         }
     }
     __atomic_store_n(&g->worker_td, NULL, __ATOMIC_RELEASE);

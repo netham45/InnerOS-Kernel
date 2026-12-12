@@ -955,12 +955,28 @@ struct gpu_scanout {
 #define GPU_SC_BIND_MEMORY 5u
 #define GPU_SC_BIND_IO 6u
 
+/* Per-frame stages (a guest flush fence is the sequence id: the guest's commit -> this core -> presenter -> compositor -> flip -> guest event). */
+enum { GFT_RECV = 1, GFT_PRESENT = 2, GFT_DONE = 3, GFT_ANSWER = 4, GFT_FIN = 5, GFT_NSTAGE = 6 };
+#define GFT_SLOTS 64u
+#define GFT_STALL_NS 100000000ull
+struct gpu_ftrack {
+    u64 fence;                      /* 0 = free; stored last (release) */
+    u32 img_seq;                    /* the presenter's present(seq) this frame rode on (the compositor's COMP_ZC_RECV a=seq) */
+    u32 stage;
+    u32 reported;                   /* stage bits already reported by the watchdog */
+    u32 used_idx;                   /* ctrlq used index right after the answer */
+    u64 t_ns[GFT_NSTAGE];           /* lkl_mw_now() on entry to each stage */
+};
+
 struct gpu_dev {
     struct dev_vdev dev;            /* first member: dev_virtio's release frees the container */
     u8 config[32] __attribute__((aligned(8)));   /* virtio_gpu_config (16), private ABI v1 at 16, phase sequence at 20, vblank ns at 24 */
     struct lkl_gpu_cfg cfg;         /* validated copy: max_contexts, region_bytes and io_timeout_ms filled in */
     void *lock;                     /* lkl_host_hlock: inbox, free list, event queue and the flags below; every section is a few instructions */
     u32 kick, done;                 /* bumped (then lkl_host_wake) for every change the worker must look at / when the open request finished */
+    struct gpu_ftrack ft[GFT_SLOTS];    /* per-frame tracking records, slot = fence id % GFT_SLOTS */
+    u64 hb_ns;                      /* lkl_mw_now() at the top of every worker pass: how long ago the worker last ran */
+    u32 worker_wait;                /* 1 while the worker sits in its timed wait on the kick word (host_wait), 0 while it runs */
     int open_req;                   /* 0 none, 1 requested, 2 running, 3 done (BOOT waits for it) */
     int open_err;
     int stopping;
@@ -1112,6 +1128,12 @@ void gpu_sc_img_lost(struct gpu_dev *g, u64 handle);                 /* zero-cop
 void gpu_sc_frame_done(struct gpu_dev *g);                          /* the frame callback of the newest committed frame */
 void gpu_sc_buf_release(struct gpu_dev *g, u32 idx);                /* the compositor no longer reads buffer idx */
 void gpu_sc_connection(struct gpu_dev *g, int connected, u32 w, u32 h);   /* the outer display appeared / disappeared; raises the DISPLAY event */
+/* per-frame tracking (dev_gpu.c): one record per guest flush fence, lossless, carried through every core stage; the stall watchdog is lkl_gpu_frame_watch() */
+int  lkl_gpu_frame_watch(u64 now_ns);                               /* the lease sampler's host thread calls it every tick; nonzero: a stall sits in the guest-side stage (print the guest CPU state) */
+void gpu_ft_recv(struct gpu_dev *g, const struct gpu_job *j);
+void gpu_ft_job(struct gpu_dev *g, const struct gpu_job *j, u32 stage, u32 seq);
+void gpu_ft_list(struct gpu_dev *g, const struct gpu_job *head, u32 stage, u32 seq);
+void gpu_wl_stall_diag(struct gpu_dev *g, u64 now_ns);              /* dev_gpu_wl.c: the Wayland presenter's unanswered presents and connection state */
 /* the Wayland presenter (dev_gpu_wl.c) */
 extern const struct gpu_pres_ops wl_pres_ops;
 int  wl_attach(struct gpu_dev *g);                                  /* sc_init: allocate; the first tick connects */

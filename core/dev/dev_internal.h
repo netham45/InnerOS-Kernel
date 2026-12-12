@@ -191,6 +191,10 @@ int  dev_vpci_attach(struct dev_vdev *dev, const char *name);     /* claims the 
 void dev_vpci_detach(struct dev_vdev *dev);                       /* releases the slot and the PCI state of dev (idempotent) */
 void dev_vpci_reset(void);                                        /* registry reset: forget the slot owner */
 void dev_virtio_req_complete(struct dev_vreq *req, u32 len);
+/* Lock-free peek at a split ring for diagnostics (any thread; values may be torn): the used index the device published, the used_event the driver last wrote
+ * (EVENT_IDX: the driver's consumed count after its last get_buf / enable_cb), the avail index, the latched interrupt bits and how long the oldest unacknowledged raise has waited. */
+struct dev_vq_peek { u16 used_idx, used_event, avail_idx, last_avail; u32 int_status; u64 irq_pend_ns; };
+int dev_virtio_queue_peek(struct dev_vdev *dev, u32 qidx, struct dev_vq_peek *out);
 /* The device changed its config space: bumps the generation, latches the config-change interrupt (mmio INT_CONFIG / PCI ISR bit 1) and raises the device irq.
  * Any thread; harmless before the kernel bound the irq (the latch stays set and the driver reads the config when it starts). */
 void dev_virtio_config_changed(struct dev_vdev *dev);

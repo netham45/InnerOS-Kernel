@@ -1037,6 +1037,64 @@ static void test_wl_zc(void)
     check_baseline("wl-zc");
 }
 
+/* The per-frame stall watchdog: a flush whose present sits unanswered at the compositor for >= 100 ms is reported once, naming the PRESENT stage and carrying the guest's fence id
+ * (the sequence id) and the presenter's present(seq); a frame the compositor answers in time never is.  lkl_gpu_frame_watch() is the lease sampler's per-tick call. */
+extern unsigned gpu_ft_reports, gpu_ft_last_stage;
+extern unsigned long long gpu_ft_last_fence;
+
+static void test_frame_stall_watch(void)
+{
+    enum { W = 1024, H = 768 };
+    struct gcfg gc = GC_DEFAULT;
+    struct srect full = { 0, 0, W, H };
+    struct vreq q;
+    struct vh h;
+    unsigned r0;
+
+    srv_reset();
+    __atomic_store_n(&gpu_zc_present, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.scanout_support, 1, __ATOMIC_SEQ_CST);
+    CHECK(wm_start() == 0);
+    pthread_mutex_lock(&WM.mu);
+    WM.zc_global = 1;
+    pthread_mutex_unlock(&WM.mu);
+    gc.flags = LKL_GPU_F_VIRGL;
+    gc.sc_w = 640; gc.sc_h = 480;
+    CHECK(wl_up(&gc) == 0);
+    CHECK(WM_WAIT(wl_connected(W, H), 5000));
+    CHECK(c_ctx_create(11, 2) == VR_OK);
+    CHECK(virgl_create_flags(210, SF_XRGB, W, H, 0) == VR_OK && c_res(VC_ATTACH, 11, 210) == VR_OK);
+    CHECK(sc_set_scanout(0, 210, full) == VR_OK);
+    CHECK(WM_WAIT(wm_count(WMK_ZCMGR, 0) == 1, 2000));
+    /* answered in time (the mock answers after 30 ms): nothing to report */
+    r0 = gpu_ft_reports;
+    q = sc_flush_post(210, full, VF_FENCE, 21);
+    CHECK(sc_wait(&q, &h, NULL, 4000) == VR_OK && h.fence == 21);
+    (void)lkl_gpu_frame_watch(0);
+    CHECK(gpu_ft_reports == r0);
+    /* the compositor never answers: after 100 ms the frame is reported at PRESENT, once */
+    pthread_mutex_lock(&WM.mu);
+    WM.zc_swallow = 1;
+    pthread_mutex_unlock(&WM.mu);
+    q = sc_flush_post(210, full, VF_FENCE, 22);
+    usleep(112 * 1000);                                                            /* the core's own frame timeout is 8 periods (128 ms) */
+    (void)lkl_gpu_frame_watch(0);                                                  /* may also report fence 21's ANSWER stage when this mock driver never publishes used_event */
+    CHECK(gpu_ft_reports >= r0 + 1 && gpu_ft_last_fence == 22 && gpu_ft_last_stage == GFT_PRESENT);
+    r0 = gpu_ft_reports;
+    (void)lkl_gpu_frame_watch(0);
+    CHECK(gpu_ft_reports == r0);                                                   /* once per frame and stage */
+    (void)sc_wait(&q, &h, NULL, 6000);
+    pthread_mutex_lock(&WM.mu);
+    WM.zc_swallow = 0;
+    pthread_mutex_unlock(&WM.mu);
+    CHECK(c_ctx_destroy(11) == VR_OK);
+    wl_down_all();
+    wm_stop();
+    check_baseline("frame-stall-watch");
+}
+
 /* If native allocation fails during image destruction, the Wayland socket
  * must close: otherwise its compositor keeps a live mapping after UNREF. */
 static void test_wl_zc_release_oom(void)

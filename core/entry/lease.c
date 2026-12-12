@@ -231,6 +231,31 @@ static void lease_irq_watch(unsigned int cpu, const struct k_peek *p)
 #endif
 }
 
+/* The per-frame stall watchdog of the GPU device (dev_gpu.c) runs on this independent host thread, once per tick.  It returns nonzero when a frame sits in a guest-side stage (the core
+ * answered, the guest did not finish): then say what every guest CPU's token and idle carrier are doing, so a lost wake / blocked worker behind it is visible. */
+extern int lkl_gpu_frame_watch(lkl_u64 now) __attribute__((weak));
+static void lease_frame_watch(void)
+{
+    if (lkl_gpu_frame_watch == 0 || lkl_gpu_frame_watch(0) == 0)
+        return;
+#if LEASE_DIAG_ENABLED
+    {
+        unsigned int cpu, n = lkl_ncpus();
+
+        for (cpu = 0; cpu < n; cpu++) {
+            struct k_peek p;
+
+            if (lkl_cpu_lease_peek_cpu((int)cpu, &p) != 0)
+                continue;
+            lkl_printf("ps5: frame-stall guest cpu=%u owner=%llx pid=%d comm=%.16s held_ms=%llu count=%llu sleepers=%llu handoffs=%llu irq_pend_ms=%llu events=%llx carrier=%llx irq_flags=%x hostop_ph=%llu hostop_ms=%llu\n",
+                       cpu, (unsigned long long)p.owner, p.cur_pid, p.cur_comm, (unsigned long long)p.held_ms, (unsigned long long)p.count, (unsigned long long)p.sleepers,
+                       (unsigned long long)p.handoffs, (unsigned long long)p.irq_pend_ms, (unsigned long long)p.irq_events, (unsigned long long)p.irq_carrier, p.irq_flags,
+                       (unsigned long long)p.hostop_ph, (unsigned long long)p.hostop_ms);
+        }
+    }
+#endif
+}
+
 
 #if LKL_SMP
 static void lease_brief_from_peek(struct lkl_lease_brief *o, const struct k_peek *p)
@@ -253,6 +278,7 @@ static void sampler(void *unused)
 
         if (r != 2)                 /* stop requested, or the core is DEAD */
             break;
+        lease_frame_watch();
         for (unsigned int cpu = 0; cpu < ncpus; cpu++) {
             struct k_peek p;
             lkl_u64 cpu_ms = 0;
@@ -314,6 +340,7 @@ static void sampler(void *unused)
 
         if (r != 2)                 /* stop requested, or the core is DEAD */
             break;
+        lease_frame_watch();
         if (lkl_cpu_lease_peek(&p) != 0)
             continue;
         __atomic_fetch_add(&wd.samples, 1, __ATOMIC_RELAXED);

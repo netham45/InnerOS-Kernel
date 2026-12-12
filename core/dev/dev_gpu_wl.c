@@ -139,6 +139,7 @@ struct wl_pres {
     struct wl_zc_slot {
         u64 handle;
         u32 id, seq, tries;
+        u64 sent_ns;                /* lkl_mw_now() when present(seq) went out (frame watchdog) */
         u64 deadline, retry_at;
         struct vgpu_rect dmg;
 #if LKL_PF
@@ -1390,6 +1391,30 @@ wp(struct gpu_scanout *sc)
     return sc->pres_ctx;
 }
 
+/* The frame watchdog's view of the presenter (any thread, torn values are fine): connection state and every present the compositor has not answered, oldest first by slot. */
+void
+gpu_wl_stall_diag(struct gpu_dev *g, u64 now_ns)
+{
+    struct wl_pres *w;
+    u32 i;
+
+    if (g->sc.pres != &wl_pres_ops || (w = wp(&g->sc)) == NULL) {
+        lkl_printf("ps5: frame-stall  blocked: presenter is not the wayland one\n");
+        return;
+    }
+    lkl_printf("ps5: frame-stall  blocked: wayland presenter state=%u fd=%d rx_bytes=%u since_ms=%llu id_zc_mgr=%u (unanswered presents follow)\n",
+               w->state, w->c.fd, w->rxlen, (unsigned long long)w->state_since_ms, w->id_zc_mgr);
+    for (i = 0; i < GPU_ZC_CACHE; i++) {
+        const struct wl_zc_slot *z = &w->zc[i];
+        u32 seq = z->seq;
+
+        if (z->handle == 0 || seq == 0)
+            continue;
+        lkl_printf("ps5: frame-stall   present seq=%u handle=%llx object=%u tries=%u sent_ms_ago=%llu deadline_ms=%llu\n", seq, (unsigned long long)z->handle, z->id, z->tries,
+                   (unsigned long long)(z->sent_ns && now_ns > z->sent_ns ? (now_ns - z->sent_ns) / 1000000ull : 0), (unsigned long long)z->deadline);
+    }
+}
+
 /* The Wayland presenter exposes only imported GPU images. In particular,
  * resize never creates a wl_shm_pool or scanout wl_buffer. */
 static int
@@ -1508,6 +1533,7 @@ wlp_img_ready(struct gpu_scanout *sc, u64 handle, u32 seq, const struct vgpu_rec
     if (z->seq != 0)
         return GB_EAGAIN;                           /* one frame in flight PER IMAGE: this image's last present is not answered yet */
     z->seq = seq;
+    z->sent_ns = lkl_mw_now();
     GPU_PF_DO(z->pf_frame = sc->pf_frame);
     z->dmg = *dmg;
     z->tries = 0;

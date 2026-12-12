@@ -414,6 +414,29 @@ dev_virtio_req_complete(struct dev_vreq *req, u32 len)
     LKL_FT_END("virtio.complete", ft0);
 }
 
+int
+dev_virtio_queue_peek(struct dev_vdev *dev, u32 qidx, struct dev_vq_peek *out)
+{
+    struct dev_vq *q;
+    lkl_u64 t0, now;
+
+    if (dev == NULL || out == NULL || dev->queue == NULL || qidx >= dev->nqueues)
+        return -1;
+    q = &dev->queue[qidx];
+    dev_memset(out, 0, sizeof(*out));
+    if (!q->ready || q->avail == NULL || q->used == NULL)
+        return -1;
+    out->used_idx = get_used_idx(q);
+    out->used_event = get_used_event(q);
+    out->avail_idx = get_avail_idx(q);
+    out->last_avail = LAST_AVAIL(q);
+    out->int_status = __atomic_load_n(&dev->int_status, __ATOMIC_RELAXED);
+    t0 = __atomic_load_n(&dev->irq_t0, __ATOMIC_RELAXED);
+    now = lkl_mw_now();
+    out->irq_pend_ns = t0 != 0 && now >= t0 ? now - t0 : 0;
+    return 0;
+}
+
 /* ---- request assembly --------------------------------------------------------------- */
 
 static void

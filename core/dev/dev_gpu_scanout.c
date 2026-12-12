@@ -434,6 +434,7 @@ sc_defer_fenced(struct gpu_dev *g, struct gpu_job *j, u32 type, const void *payl
 static void
 flush_complete(struct gpu_dev *g, struct gpu_job *j)
 {
+    gpu_ft_job(g, j, GFT_DONE, 0);
     GPIPE_RESULT(j);
     GPU_PF_RESULT(j, j->resp_type);
     if (j->tl0_ready == 0 && sc_flush_on_tl0(j)) {                     /* a fenced flush of the device-wide timeline sits in the timeline list */
@@ -741,6 +742,7 @@ sc_present(struct gpu_dev *g, int idx, const struct vgpu_rect *dmg,
     sc->wait_due_ms = 0;
     sc->infl_due_ms = gpu_now_ms() + sc->pace_ms * GPU_SC_FRAME_WAIT_PERIODS;
     sc->infl_idx = idx;
+    gpu_ft_list(g, sc->infl_head, GFT_PRESENT, 0);
 }
 
 void
@@ -1142,6 +1144,7 @@ sc_zc_pump(struct gpu_dev *g, struct gpu_res *r, int src_ok)
     sc->wait_head = sc->wait_tail = NULL;
     sc->wait_due_ms = 0;
     sc->infl_due_ms = gpu_now_ms() + sc->pace_ms * GPU_SC_FRAME_WAIT_PERIODS;
+    gpu_ft_list(g, sc->infl_head, GFT_PRESENT, sc->img_seq);
     dev_memset(&sc->wait_dmg, 0, sizeof(sc->wait_dmg));
 }
 
@@ -2182,7 +2185,7 @@ sc_handle(struct gpu_dev *g, struct gpu_job *j)
     case VGPU_CMD_RESOURCE_CREATE_2D:   do_create_2d(g, j); break;
     case VGPU_CMD_SET_SCANOUT:          do_set_scanout(g, j); break;
     case VGPU_CMD_SET_SCANOUT_BLOB:     do_set_scanout_blob(g, j); break;
-    case VGPU_CMD_RESOURCE_FLUSH:       do_flush(g, j); break;
+    case VGPU_CMD_RESOURCE_FLUSH:       gpu_ft_recv(g, j); do_flush(g, j); break;
     case VGPU_CMD_TRANSFER_TO_HOST_2D:  do_transfer(g, j); break;
     case VGPU_CMD_ATTACH_BACKING:       do_attach_backing(g, j); break;
     case VGPU_CMD_DETACH_BACKING:       do_detach_backing(g, j); break;
