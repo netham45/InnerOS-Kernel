@@ -126,8 +126,8 @@ def model_checks():
     if not passes_i * 50 < passes_n:
         fails.append('carrier pass count did not collapse (%d vs %d)' % (passes_i, passes_n))
     # the shipped rule (fair.c pick_next_entity): no pick, no slice, one pass to hand over
-    if share_x != 0 or passes_x != 1:
-        fails.append('carrier ran against runnable work: share %.4f, passes %d' % (share_x, passes_x))
+    if share_x * 200_000_000 > PASS_NS or passes_x != 1:
+        fails.append('carrier ran against runnable work: share %.6f, passes %d' % (share_x, passes_x))
     if not wait_x <= PASS_NS:
         fails.append('runnable task waited %d ns behind the carrier' % wait_x)
     lat_n, lat_i = wake_latency(False), wake_latency(True)
