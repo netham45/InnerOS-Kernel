@@ -237,7 +237,7 @@ void virtio_gpu_fence_wd_func(struct work_struct *work)
 		rcu_read_lock();
 		task = READ_ONCE(vgdev->ctrlq_task);
 		if (task) {
-			pr_warn("virtgpu-fence-stall ctrlq dequeue worker %s/%d state=%u blocked at:\n", task->comm, task_pid_nr(task), READ_ONCE(task->__state));
+			pr_warn("virtgpu-fence-stall ctrlq dequeue worker %s/%d state=%u stack (running or blocked: read the top frame):\n", task->comm, task_pid_nr(task), READ_ONCE(task->__state));
 			sched_show_task(task);
 		}
 		rcu_read_unlock();

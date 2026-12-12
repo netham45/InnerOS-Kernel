@@ -905,6 +905,7 @@ static void gpc_record(const struct gpu_job *j, u64 end);
  * "Drained" is the driver's EVENT_IDX used_event passing the answer: the guest worker took the entry; whether its callbacks and the fence signal ran is guest-side (virtgpu-fence-stall). */
 static const char *const gft_name[GFT_NSTAGE] = { "-", "RECV", "PRESENT", "DONE", "ANSWER", "FIN" };
 unsigned gpu_ft_reports;                    /* stalls reported since load (host tests) */
+unsigned gpu_ft_overflows;                  /* unresolved records overwritten by a newer flush (the table is sized for 64 frames in flight; a guest cannot have more than a handful) */
 unsigned gpu_ft_last_stage;
 unsigned long long gpu_ft_last_fence;
 extern int lkl_host_thread_runstate(void *td) __attribute__((weak));
@@ -931,6 +932,8 @@ gpu_ft_recv(struct gpu_dev *g, const struct gpu_job *j)
     if (!gft_flush(j))
         return;
     t = &g->ft[j->hdr.fence_id % GFT_SLOTS];
+    if (t->fence != 0 && t->fence != j->hdr.fence_id && t->stage < GFT_ANSWER)
+        gpu_ft_overflows++;                     /* an older frame the core has not answered yet lost its record: >= GFT_SLOTS flush fences in flight */
     __atomic_store_n(&t->fence, 0, __ATOMIC_RELEASE);
     dev_memset(t->t_ns, 0, sizeof(t->t_ns));
     t->img_seq = 0;
@@ -1009,14 +1012,13 @@ gft_report(struct gpu_dev *g, const struct gpu_ftrack *t, u64 fence, u32 stage, 
     }
 }
 
-int
-lkl_gpu_frame_watch(u64 now)
+static int
+gft_watch(struct gpu_dev *g, u64 now)
 {
-    struct gpu_dev *g = gpu_dev0;
     int guest = 0;
     u32 i;
 
-    if (g == NULL || __atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE) || lkl_host_is_dead())
+    if (__atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE) || lkl_host_is_dead())
         return 0;
     if (now == 0)
         now = lkl_mw_now();
@@ -1050,6 +1052,33 @@ lkl_gpu_frame_watch(u64 now)
             guest = 1;
     }
     return guest;
+}
+
+/* The sampler thread's entry: it may only touch the device between gpu_ft_users++ and --, and teardown unpublishes gpu_dev0 and waits for the users to leave before it frees the device. */
+static unsigned gpu_ft_users;
+
+int
+lkl_gpu_frame_watch(u64 now)
+{
+    struct gpu_dev *g;
+    int guest = 0;
+
+    __atomic_add_fetch(&gpu_ft_users, 1, __ATOMIC_SEQ_CST);
+    g = __atomic_load_n(&gpu_dev0, __ATOMIC_SEQ_CST);
+    if (g != NULL)
+        guest = gft_watch(g, now);
+    __atomic_sub_fetch(&gpu_ft_users, 1, __ATOMIC_SEQ_CST);
+    return guest;
+}
+
+static void
+gft_detach(void)
+{
+    u32 spins = 0;
+
+    __atomic_store_n(&gpu_dev0, NULL, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&gpu_ft_users, __ATOMIC_SEQ_CST) != 0 && ++spins < 50000000u)
+        __builtin_ia32_pause();
 }
 
 /* The request is done: publish the used ring (never while the core is DEAD or the device stops: the guest is gone) and recycle the job. */
@@ -4698,7 +4727,7 @@ lkl_dev_gpu_add(const struct lkl_gpu_cfg *cfg, int *id_out)
     gpu_dev0 = g;
     g->worker = dev_ops->thread_create(gpu_worker, g);
     if (g->worker == 0) {
-        gpu_dev0 = NULL;
+        gft_detach();
         dev_virtio_cleanup(&g->dev);                /* frees g */
         return LKL_ENOMEM;
     }
@@ -4712,7 +4741,7 @@ lkl_dev_gpu_add(const struct lkl_gpu_cfg *cfg, int *id_out)
     (void)gpu_wait_open(g);
     err = g->open_err;
     if (err != 0) {
-        gpu_dev0 = NULL;
+        gft_detach();
         dev_virtio_cleanup(&g->dev);                /* shutdown joins the worker, which closes what it opened; release frees g */
         return err;
     }
@@ -4746,7 +4775,7 @@ dev_gpu_fini(void)
 
     if (g == NULL)
         return;
-    gpu_dev0 = NULL;
+    gft_detach();
     dev_virtio_cleanup(&g->dev);                    /* shutdown (the worker closes every descriptor), then release frees g */
 }
 
