@@ -55,7 +55,7 @@ def maybe_wake_idle(s):
     s.sem += 1
 
 
-def steps(s, fixed):
+def steps(s, mutant=None):
     """Yield (name, next state) for every thread that can take one atomic step."""
     out = []
     # P: lkl_irq_queue
@@ -81,7 +81,10 @@ def steps(s, fixed):
     elif s.i == 1:               # lock; WAITING set; owner cleared (one critical section under cpu_lock)
         n = s.copy(); n.cw |= WAITING; n.owner = 0; n.i = 2; out.append(("I:arm+release", n))
     elif s.i == 2:               # release_notify: recheck
-        n = s.copy(); maybe_wake_idle(n); n.i = 3; out.append(("I:release_notify", n))
+        n = s.copy()
+        if mutant != "no_release_recheck":
+            maybe_wake_idle(n)
+        n.i = 3; out.append(("I:release_notify", n))
     elif s.i == 3:               # sem_down
         if s.sem:
             n = s.copy(); n.sem -= 1; n.cw &= ~(CREDIT); n.i = 4; out.append(("I:wake", n))
@@ -101,10 +104,8 @@ def steps(s, fixed):
         n = s.copy(); n.owner = 2; n.handoffs = 0; n.h = 1; out.append(("H:take token", n))
     elif s.h == 1:
         n = s.copy()
-        if n.events:
+        if n.events and mutant != "handoff_no_drain":
             n.events = 0; n.ran += 1
-        if fixed:
-            pass
         n.h = 2; out.append(("H:drain", n))
     elif s.h == 2:
         n = s.copy(); n.owner = 0; n.h = 3; out.append(("H:release", n))
@@ -113,12 +114,12 @@ def steps(s, fixed):
     return out
 
 
-def explore(handoffs, fixed=False):
+def explore(handoffs, mutant=None):
     start = S(handoffs)
     seen, stack, bad = {start.key()}, [(start, [])], []
     while stack:
         s, trace = stack.pop()
-        nxt = steps(s, fixed)
+        nxt = steps(s, mutant)
         if not nxt:
             # every thread stopped or blocked: the carrier blocked in sem_down with events queued is the lost wake
             lost = s.events and s.i == 3 and s.sem == 0
@@ -142,6 +143,13 @@ def main():
         for t in bad[:3]:
             print("   ", " -> ".join(t))
         failed += bool(bad)
+    # the model must be able to see a lost wake: each broken variant has to produce one
+    for mutant, handoffs in (("no_release_recheck", 0), ("handoff_no_drain", 1)):
+        n, bad = explore(handoffs, mutant)
+        print(f"mutant {mutant}: {len(bad)} lost-wake schedules ({n} states)")
+        if not bad:
+            print("   MODEL BLIND: the mutant was not caught")
+            failed += 1
     return 1 if failed else 0
 
 
