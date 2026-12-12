@@ -54,7 +54,9 @@ static struct {
     int zc_global, zc_fail, zc_delay_ms, zc_swallow;      /* ps5_zc_scanout: advertise it (global 7); answer create_image with failed(22); done() delay; never answer a present */
     u32 zcmgr_id, zc_img, zc_pend;                         /* the manager / the LAST image object / its presented frame not yet answered */
     long long zc_due;                   /* ns */
-    struct { u32 id, pend; long long due; u64 handle; } zci[8];   /* due: ns */   /* every live image object: its pending present (one frame in flight per image) */
+    long long zc_flip_due;              /* ns: the vblank event of the flip that shows the frame whose done was sent last; 0 = none */
+    int zc_flip_ms, zc_novblank;        /* plain mode: the flip completes this long after done; 1: withhold the vblank events (the flip has not completed) */
+    struct { u32 id, pend; long long due, fdue; u64 handle; } zci[8];   /* due: ns; fdue: the flip that shows the frame completes (ns) */   /* every live image object: its pending present (one frame in flight per image) */
     int zc_eagain, zc_max_images;                          /* answer the next N create_image with failed(35); 0 = unlimited live images, else failed(35) when that many are live */
     u32 zc_bad_present;                                    /* presents on an image that already had one pending (a protocol violation of the core: must stay 0) */
     u8 rbuf[1 << 16];
@@ -500,6 +502,7 @@ static void wm_handle(u32 obj, u32 op, const u8 *a, u32 n)
             int si;
 
             long long due = WM.zc_swallow ? 0 : wm_due_ns(WM.zc_delay_ms);       /* once: the vblank model keeps state (the flip in flight) */
+            long long fdue = due == 0 ? 0 : WM.vb_period_us > 0 ? WM.vb_busy_until_ns + WM.vb_flip_us * 1000ll : due + (long long)WM.zc_flip_ms * 1000000ll;   /* the flip of this frame completes */
 
             WM.zc_pend = w[0];
             WM.zc_due = due;
@@ -509,6 +512,7 @@ static void wm_handle(u32 obj, u32 op, const u8 *a, u32 n)
                         WM.zc_bad_present++;
                     WM.zci[si].pend = w[0];
                     WM.zci[si].due = due;
+                    WM.zci[si].fdue = fdue;
                 }
         } else if (op == 1) {                /* destroy */
             int si;
@@ -629,6 +633,7 @@ static void wm_reset_conn(void)
     WM.late_cb = 0;
     WM.zcmgr_id = WM.zc_img = WM.zc_pend = 0;
     WM.zc_due = 0;
+    WM.zc_flip_due = 0;
     memset(WM.zci, 0, sizeof(WM.zci));
 }
 
@@ -733,7 +738,14 @@ static void *wm_main(void *unused)
                     WM.zci[si].pend = 0;
                     WM.zci[si].due = 0;
                     wm_ev(WM.zci[si].id, 0, 1, sq, 0, 0, 0);          /* ps5_zc_image.done(seq) */
+                    WM.zc_flip_due = WM.zci[si].fdue;                  /* the flip that shows it completes later */
                 }
+            if (WM.zc_flip_due != 0 && !WM.zc_novblank && WM.zcmgr_id != 0 && now_ns() >= WM.zc_flip_due) {
+                long long stamp = now_ns();
+
+                WM.zc_flip_due = 0;
+                wm_ev(WM.zcmgr_id, 0, 2, (u32)stamp, (u32)((unsigned long long)stamp >> 32), 0, 0);   /* ps5_zc_scanout.vblank(time): a VideoOut flip completed */
+            }
         }
         pthread_mutex_unlock(&WM.mu);
     }
@@ -766,6 +778,8 @@ static int wm_start(void)
     WM.zc_eagain = WM.zc_max_images = 0;
     WM.zc_bad_present = 0;
     WM.zc_delay_ms = 30;
+    WM.zc_flip_ms = 1;
+    WM.zc_novblank = 0;
     __atomic_store_n(&WM.vb_period_us, 0, __ATOMIC_RELAXED);
     WM.vb_lead_us = WM.vb_flip_us = WM.vb_render_us = WM.vb_t0_ns = WM.vb_busy_until_ns = 0;
     WM.cfd = -1;

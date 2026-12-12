@@ -138,7 +138,7 @@ struct wl_pres {
     u32 id_zc_mgr;                  /* ps5_zc_scanout global (zero-copy presentation; 0 = none) */
     struct wl_zc_slot {
         u64 handle;
-        u32 id, seq, tries;
+        u32 id, seq, tries, flip_sq;                /* flip_sq: the compositor's done for this frame arrived, its flip has not completed yet */
         u64 deadline, retry_at;
         struct vgpu_rect dmg;
 #if LKL_PF
@@ -958,6 +958,28 @@ set_mode(struct gpu_dev *g, struct wl_pres *w)
     gpu_sc_connection(g, 1, mw, mh);
 }
 
+/* A VideoOut flip completed on the host: every guest flush whose frame the compositor already rendered (ps5_zc_image.done) is shown now.  The compositor sends `done` before the flip it submitted
+ * completes and the vblank clock event after, on the same connection, so a vblank event that follows a done is that frame's flip: complete it (the guest's page-flip event follows the fence) and present
+ * the flushes that queued meanwhile. */
+static void
+wl_zc_flip_complete(struct gpu_dev *g, struct wl_pres *w)
+{
+    u32 i;
+
+    for (i = 0; i < GPU_ZC_CACHE; i++) {
+        struct wl_zc_slot *z = &w->zc[i];
+        u32 sq = z->flip_sq;
+
+        if (z->handle == 0 || sq == 0)
+            continue;
+        z->flip_sq = 0;
+        z->seq = 0;
+        z->tries = 0;
+        gpu_sc_img_done(g, z->handle, sq);
+        gpu_sc_img_idle(g);                         /* a flush held because THIS image was busy goes now */
+    }
+}
+
 /* One decoded event.  Returns 0, or a nonzero protocol error that ends the connection. */
 static int
 wl_event(struct gpu_dev *g, struct wl_pres *w, u32 obj, u32 op, struct wl_rd *r)
@@ -1248,7 +1270,7 @@ wl_event(struct gpu_dev *g, struct wl_pres *w, u32 obj, u32 op, struct wl_rd *r)
             return 0;
         }
     case WK_ZC_MGR:
-        if (op == 0) {                              /* vblank(time_lo, time_hi): guest CLOCK_MONOTONIC ns */
+        if (op == 0) {                              /* vblank(time_lo, time_hi): guest CLOCK_MONOTONIC ns; sent when a VideoOut flip completed */
             u64 stamp = rd32(r);
             stamp |= (u64)rd32(r) << 32;
             if (r->err) return GB_EPROTO;
@@ -1256,6 +1278,7 @@ wl_event(struct gpu_dev *g, struct wl_pres *w, u32 obj, u32 op, struct wl_rd *r)
                 wl_vblank_publish(g, stamp);
                 gpu_cfg_event(g, 0);                /* phase changed, not a display hotplug */
             }
+            wl_zc_flip_complete(g, w);
             return 0;
         }
         return GB_EPROTO;
@@ -1271,13 +1294,10 @@ wl_event(struct gpu_dev *g, struct wl_pres *w, u32 obj, u32 op, struct wl_rd *r)
 
             if (r->err)
                 return GB_EPROTO;
-            if (z->seq != 0 && seq >= z->seq) {     /* render released the presented image: answer its waiting flushes */
-                u32 sq = z->seq;
-
-                z->seq = 0;
-                z->tries = 0;
-                gpu_sc_img_done(g, z->handle, sq);
-                gpu_sc_img_idle(g);                 /* a flush held because THIS image was busy goes now */
+            if (z->seq != 0 && seq >= z->seq && z->flip_sq == 0) {
+                /* The compositor's render released the image, but the frame is not on the display yet: the guest's flip completes at the VideoOut flip (the vblank event that follows), not before.
+                 * The image stays busy (seq != 0) until then. */
+                z->flip_sq = z->seq;
             }
             return 0;
         }
@@ -1298,6 +1318,7 @@ wl_event(struct gpu_dev *g, struct wl_pres *w, u32 obj, u32 op, struct wl_rd *r)
             GPU_IO_ERR(g);
             lkl_printf("ps5: gpu scanout import refused by the compositor (reason %u, tries %u)\n", reason, z->tries);
             z->seq = 0;
+            z->flip_sq = 0;
             gpu_sc_img_lost(g, h);                  /* terminal for this image (releases it; the scanout is unbound when it was the bound one) */
             return 0;
         }
@@ -1587,6 +1608,7 @@ wl_zc_tick(struct gpu_dev *g, struct wl_pres *w, u64 now)
             GPIPE_NOTE(GPN_ZC_TIMEOUT);
             GPU_PF_POINT(GPU_FRAME_STAGE, z->pf_frame, GPF_FRAME_TIMEOUT, seq);
             z->seq = 0;
+            z->flip_sq = 0;
             z->retry_at = 0;
             if (z->id != 0) {
                 struct wl_tx *t = w->present_tx;
