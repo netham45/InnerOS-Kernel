@@ -49,6 +49,7 @@ enum {
 #undef PF_KIND
 };
 
+static inline void *vec_curthread(void);
 static inline void vec_pf_entry(struct lkl_ktask *kt, const void *tf, uint32_t kind, int syscall)
 {
     uint64_t t, req;
