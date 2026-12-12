@@ -23,7 +23,7 @@ static struct lkl_wt_slot {
 	u32 pid;
 	u32 tgid;
 	u32 cpu;
-	u32 pad;
+	u32 seq;			/* even = stable; add() makes it odd while it rewrites the fields: a reader that saw the same even value before and after has an untorn entry (pid equality alone cannot tell delete + re-add of the same pid) */
 	u64 tsc;
 	char comm[16];
 } lkl_wt[LKL_WT_SLOTS];
@@ -50,11 +50,18 @@ void lkl_wait_track_add(struct task_struct *p)
 
 		if (READ_ONCE(s->pid) != 0 || cmpxchg(&s->pid, 0, LKL_WT_RESERVED) != 0)
 			continue;
-		WRITE_ONCE(s->tgid, (u32)READ_ONCE(p->tgid));
-		WRITE_ONCE(s->cpu, (u32)task_cpu(p));
-		WRITE_ONCE(s->tsc, lkl_cpu_acct_tsc());
-		for (c = 0; c < sizeof(s->comm); c++)
-			WRITE_ONCE(s->comm[c], READ_ONCE(p->comm[c]));
+		{
+			u32 seq = READ_ONCE(s->seq);
+
+			WRITE_ONCE(s->seq, seq + 1);
+			smp_wmb();
+			WRITE_ONCE(s->tgid, (u32)READ_ONCE(p->tgid));
+			WRITE_ONCE(s->cpu, (u32)task_cpu(p));
+			WRITE_ONCE(s->tsc, lkl_cpu_acct_tsc());
+			for (c = 0; c < sizeof(s->comm); c++)
+				WRITE_ONCE(s->comm[c], READ_ONCE(p->comm[c]));
+			smp_store_release(&s->seq, seq + 2);
+		}
 		smp_store_release(&s->pid, pid);
 		return;
 	}
@@ -101,12 +108,13 @@ lkl_wait_track_snapshot(struct lkl_wait_track_snap *out, u64 min_age_tsc, u32 st
 		for (n = 0; n < LKL_WT_SLOTS; n++) {
 			struct lkl_wt_slot *s = &lkl_wt[n];
 			struct lkl_wait_track_entry e;
-			u32 pid;
+			u32 pid, seq;
 			u64 tsc, age;
 			unsigned int c;
 
 			pid = smp_load_acquire(&s->pid);
-			if (pid == 0 || pid == LKL_WT_RESERVED)
+			seq = smp_load_acquire(&s->seq);
+			if (pid == 0 || pid == LKL_WT_RESERVED || (seq & 1))
 				continue;
 			e.pid = pid;
 			e.tgid = READ_ONCE(s->tgid);
@@ -116,7 +124,7 @@ lkl_wait_track_snapshot(struct lkl_wait_track_snap *out, u64 min_age_tsc, u32 st
 			for (c = 0; c < sizeof(e.comm); c++)
 				e.comm[c] = READ_ONCE(s->comm[c]);
 			smp_rmb();
-			if (READ_ONCE(s->pid) != pid)	/* changed under us: skip, the next snapshot sees its successor */
+			if (READ_ONCE(s->pid) != pid || READ_ONCE(s->seq) != seq)	/* deleted, re-added or being rewritten under us: skip, the next snapshot sees its successor */
 				continue;
 			age = now > tsc ? now - tsc : 0;
 			e.age_tsc = age;

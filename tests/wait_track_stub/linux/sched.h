@@ -26,6 +26,7 @@ struct task_struct {
 #define smp_store_release(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 static int wt_stub_fence_word;
 #define smp_rmb() ((void)__atomic_load_n(&wt_stub_fence_word, __ATOMIC_ACQUIRE))	/* every shared access in the tracker is atomic, so an acquire load stands in for the read barrier (and TSAN accepts it) */
+#define smp_wmb() __atomic_store_n(&wt_stub_fence_word, 0, __ATOMIC_RELEASE)
 typedef struct { long long v; } atomic64_t;
 #define ATOMIC64_INIT(i) { (i) }
 #define atomic64_inc(a) ((void)__atomic_fetch_add(&(a)->v, 1, __ATOMIC_RELAXED))

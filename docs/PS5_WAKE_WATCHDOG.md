@@ -46,7 +46,7 @@ ps5: wakewd ok scans=<n> passes=<n> armed=<n> max_age_ms=<n> ev=<n> deferred=<n>
 ## Runnable waits (the guest side: a woken task that is not run)
 
 Everything above watches host sleeps.  A guest task that Linux woke onto a runqueue but that no CPU token ever runs (lost kick, carrier credit, token grant, IPI) never sleeps on a host
-object, so `kernel/arch/lkl/kernel/wait_track.c` keeps a static lock-free table of every task waiting on a runqueue (hooks in `enqueue_task` / `dequeue_task` / `prepare_task_switch`,
+object, so `kernel/arch/lkl/kernel/wait_track.c` keeps a static lock-free, best-effort bounded table (512 slots, each task probes 8; a full window counts in `dropped`) of the tasks waiting on a runqueue (hooks in `enqueue_task` / `dequeue_task` / `prepare_task_switch`,
 next to `sched_info`; CONFIG_SCHED_INFO, always on here through PSI / TASK_DELAY_ACCT).  `lkl_wait_track_snapshot()` reads only that table - no task pointer, no RCU, no CPU token - so
 the watchdog thread can read it while every guest CPU is idle or stuck (it does not "heal" the stall by taking a token).  Once a second (up to four snapshots, walking the table with the
 `next` cursor when more than 16 tasks are overdue) wakewd reports each task that has waited >= 100 ms on a runqueue, at 100 ms, 1 s, 10 s ...:
@@ -56,7 +56,7 @@ ps5: wakewd runq_wait l=<n> tid=<guest pid> <comm> cpu=<n> age=<ms> tgid=<n>
 ps5: wakewd rq calls=<n> tracked=<n> over=<n> over_seen=<n> max_age_ms=<n> dropped=<n> ev=<n>      (with every heartbeat)
 ```
 
-`tracked` = tasks on a runqueue now, `over` = of those, waiting >= 100 ms, `dropped` > 0 = tasks that found no free slot in their probe window (a coverage failure, never silent).  A
+`tracked` = tasks on a runqueue now, `over` = of those, waiting >= 100 ms, `dropped` > 0 = tasks that found no free slot in their probe window (a coverage failure, never silent): an empty `runq_wait` list is only a clean result when `dropped=0`.  Each slot carries a sequence number so a delete + re-add of the same pid cannot show a mixed entry.  A
 task that waits >= 100 ms on a runqueue while a CPU token is free is the "woken but never run" lost wake; the same line under heavy CPU load is plain scheduling latency, so read it with
 `ps5: irq-stuck` / the lease lines.  Waits that skip the runqueue (a direct-blocked endpoint woken through its host semaphore) are covered by SEM_GRANTED above.
 
