@@ -44,6 +44,15 @@ assert 'self-report' in KINDS or 'self-reported' in KINDS
 entry = function(VEC, 'vec_pf_entry')
 assert 'pf_sample_req' in entry and 'TF64(tf, tf_rip)' in entry
 
+# Raw pf51 console capture, window 5828 (kvmhost /root/pf/pf51/pf51.log): the
+# console core still ran the pre-fix sampler. Its PC row was a=0 b=0x810 (flags
+# 16, CPU 8) and its PC_STATE b held a RIP. The self-report encoding sets bits
+# 1 and 32 and a non-zero RIP, so the two can never be confused.
+OLD_PC = dict(a=0x0, b=0x810, c=0x190dd000003d7)
+OLD_PC_STATE = dict(a=0x0, b=0x7f882362f680, c=0x7fff13ad1738)
+assert OLD_PC['a'] == 0 and (OLD_PC['b'] & 33) != 33 and (OLD_PC['b'] & 1) == 0
+assert OLD_PC_STATE['a'] == 0
+
 pc_fixture = r'''
 #include <assert.h>
 #include <stdint.h>
@@ -183,6 +192,10 @@ int main(void)
         }
     }
     assert(sent <= (uint64_t)PF_BUDGET_BPS * 20 + PF_BUDGET_BURST + 1000);
+    /* pf51 capture: an unpaced core handed the frontend relay (256 x 1 KiB
+     * line ring) a whole window at once and lapped it. One burst plus one
+     * 50 ms pump read must stay well under half that ring. */
+    assert((PF_BUDGET_BURST + PF_BUDGET_BPS / 20) / 960 < 256 / 2);
     assert(sent >= (uint64_t)PF_BUDGET_BPS * 20 * 95 / 100);
 
     /* A long idle gap refills at most one burst. */
