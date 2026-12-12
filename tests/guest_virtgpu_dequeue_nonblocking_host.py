@@ -65,6 +65,10 @@ class SourceContract(unittest.TestCase):
         stop = function(DRV, "virtio_gpu_vblank_phase_stop")
         self.assertLess(stop.index("hotplug_work_stopped, true"), stop.index("cancel_work_sync(&vgdev->hotplug_work)"))
         self.assertNotIn("hotplug_work_ready, false", stop)
+        self.assertLess(stop.index("spin_lock_irqsave(&vgdev->hotplug_work_lock"), stop.index("hotplug_work_stopped, true"))
+        self.assertLess(probe.index("spin_lock_init(&vgdev->hotplug_work_lock"), probe.index("hotplug_work_ready, true"))
+        cb = function(VQ, "virtio_gpu_cmd_get_display_info_cb")
+        self.assertLess(cb.index("spin_lock_irqsave(&vgdev->hotplug_work_lock"), cb.index("schedule_work(&vgdev->hotplug_work)"))
 
 
 class LockCycleModel(unittest.TestCase):

@@ -813,10 +813,14 @@ static void virtio_gpu_cmd_get_display_info_cb(struct virtio_gpu_device *vgdev,
 	 * drm_client_register() holds across the fbdev's blocking initial commit, and that commit waits for a flush fence that only this work can signal:
 	 * run the hotplug helpers from their own work item (before probe finished the work is not set up: nothing is registered yet and nothing can block).
 	 */
-	if (READ_ONCE(vgdev->hotplug_work_stopped))
-		return;
 	if (READ_ONCE(vgdev->hotplug_work_ready)) {
-		schedule_work(&vgdev->hotplug_work);
+		unsigned long flags;
+
+		/* teardown sets stopped under this lock before it cancels the work: no enqueue can follow the cancel */
+		spin_lock_irqsave(&vgdev->hotplug_work_lock, flags);
+		if (!vgdev->hotplug_work_stopped)
+			schedule_work(&vgdev->hotplug_work);
+		spin_unlock_irqrestore(&vgdev->hotplug_work_lock, flags);
 		return;
 	}
 	if (!drm_helper_hpd_irq_event(vgdev->ddev))

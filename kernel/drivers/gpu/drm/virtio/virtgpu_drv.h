@@ -286,6 +286,7 @@ struct virtio_gpu_device {
 	struct work_struct hotplug_work;
 	bool hotplug_work_ready;
 	bool hotplug_work_stopped;	/* teardown: drop display-info hotplug events (never fall back to the inline path) */
+	spinlock_t hotplug_work_lock;	/* serializes the stopped check + schedule_work with teardown */
 
 	struct work_struct obj_free_work;
 	spinlock_t obj_free_lock;
