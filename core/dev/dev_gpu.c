@@ -1071,13 +1071,13 @@ lkl_gpu_frame_watch(u64 now)
     return guest;
 }
 
+/* Unpublish the device, then wait until no sampler call is inside it.  The wait has no bound on purpose: a timeout would let teardown free the device under a user.  The users run a few
+ * hundred instructions and take no lock (gft_watch only reads atomics and prints), so they always leave. */
 static void
 gft_detach(void)
 {
-    u32 spins = 0;
-
     __atomic_store_n(&gpu_dev0, NULL, __ATOMIC_SEQ_CST);
-    while (__atomic_load_n(&gpu_ft_users, __ATOMIC_SEQ_CST) != 0 && ++spins < 50000000u)
+    while (__atomic_load_n(&gpu_ft_users, __ATOMIC_SEQ_CST) != 0)
         __builtin_ia32_pause();
 }
 
