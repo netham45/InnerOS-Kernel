@@ -337,6 +337,10 @@ int ps5wl_rammap_attach(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_
             return -ENOMEM;
         backing_bytes += runs[i].len;
     }
+    /* Sub-page iovs occur in real renderer transfers; keep the two-run
+     * minimum while scaling the resource's admission bound with its bytes. */
+    if (nruns > (backing_bytes + 4095u) / 4096u && nruns > 2u)
+        return -E2BIG;
     seg = malloc(sizeof(*seg) * (size_t)nruns);
     segva = malloc(sizeof(*segva) * (size_t)nruns);
     if (seg == NULL || segva == NULL) {

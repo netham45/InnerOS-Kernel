@@ -5,6 +5,14 @@ resource size (`mmap(MAP_ANON)`), and every `TRANSFER3D` copies the bytes over t
 and shared maps are charged against a ~409 MiB flexible budget; the 66,355,200-byte staging mmap of a Superposition resource returns ENOMEM (`ps5: gpu virgl backing refuse ...
 reason=server status=12`, core quota passed). The guest backing already IS guest RAM, so the server can use those pages in place and hold no memory of its own.
 
+`RESOURCE_CREATE_BLOB` is a different path: HOST3D blobs import one SHM
+descriptor (or a Venus direct-memory pool slice), not a guest-memory backing
+list. Their size limits (256 MiB virgl HOST3D, 1 GiB Venus) do not constrain
+`RESOURCE_ATTACH_RUNS`; only ordinary 3D `RESOURCE_ATTACH_BACKING` entries
+become RAMMAP runs. Linux builds the virtio backing descriptor array from its
+scatterlist; the core reads that request and sends at most 128 runs per vtest
+message, while the gpud accumulates them until the last chunk.
+
 ## Guest RAM layout (facts, from `core/host/host_mem.c`, `core/mm/mm_proj.c`, `core/target/ps5/ps5_ram.c`)
 * Guest RAM is one contiguous range `[lkl_host_ram_base(), + lkl_host_ram_size())` in the core's address space. A virtio backing entry's address is inside it.
 * **Frame offset** = address - `lkl_host_ram_base()`. This is the `physical_offset` space of the memory projector and of `LKL_CTL_RAMMAP`. Frame index = offset / 4096.
@@ -13,7 +21,7 @@ reason=server status=12`, core quota passed). The guest backing already IS guest
 
 ## Translation: `LKL_CTL_RAMMAP` (op 18, already in the ABI; `core/include/lkl_core_abi.h`) and why it must be BOUNDED
 The calling thread's process receives frame ranges mapped back to back at a VA it names (16 KiB aligned, unmapped), read-only unless `LKL_RAMMAP_F_WRITE`; zero copy and coherent with the
-guest; at most 8 segments per call, all or nothing; 64 live mappings; every 16 KiB group must be one physically consecutive owner. HALT and process exit remove every mapping first.
+guest; at most 64 segments per call, all or nothing; 32768 live mappings; every 16 KiB group must be one physically consecutive owner. HALT and process exit remove every mapping first.
 * **Cost.** The pages are entered with 4 KiB PTEs into the CALLER's pmap, so every touched 2 MiB window costs one page-table page from Sony's pool (~3000 free, ~2600 after BOOT;
   an empty free list is a kernel panic, docs/PS5_PT_CAPACITY_DESIGN.md). Mapping all of an 11 GiB guest would need ~5632 pages: it can never succeed.
 * **Guard (read from source, host-tested by `test_rammap_ptfloor` in tests/core_mm_ps5_host.inc).** `ps5_ram_export_map` calls `ps5_ptpool_check(pmap, va, total, 0)` on the caller's pmap BEFORE
@@ -21,15 +29,15 @@ guest; at most 8 segments per call, all or nothing; 64 live mappings; every 16 K
   private PT reserve installed): no PTE, no table page, no vmspace reference kept, no export slot. Limits: the floor is a count of free nodes, not a reservation, and an unreadable pool struct turns
   the guard OFF (it says so once in the ring); the app cannot read the pool, so its own hard cap is the first line (below).
 * **Real backing shapes.** The resources that matter are few big contiguous runs: the 66,355,200-byte Superposition resource has 10-36 entries; the whole live set at that time was ~840
-  entries / 91 MB. The same run later showed ~384 MiB live in 2364 entries (many small resources): the windows are therefore PACKED (below), the core has 4096 export slots and 64 segments per call, and a resource that
-  does not fit the budget is REFUSED (the guest resource gets OUT_OF_MEMORY); there is no staging copy on the PS5 route.
+  entries / 91 MB. A later run had ~384 MiB live in 2364 entries (many small resources): the windows are therefore PACKED (below). The core has 32768 export slots and 64 segments per call; a resource
+  that does not fit the mapped-byte or page-table budget is REFUSED (the guest resource gets OUT_OF_MEMORY); there is no staging copy on the PS5 route.
 
 ## Wire protocol (private vtest commands next to 0x100-0x108)
 * `GET_PARAM(0x10A1)` -> reply `[valid, value]`: `valid=1, value=1` only if the server implements `ATTACH_RUNS` AND its start-up RAMMAP self-test passed. **On the PS5 target (`LKL_TARGET_GPU_STAGING=0`) every other answer (`valid=0`, an old server) makes the core CLOSE the anchor connection: virgl is not offered (`ps5: gpu virgl: the server cannot take guest RAM in place ...`); the loader/compositor must not BOOT a virgl guest without a passed self-test.** The FreeBSD tier (`LKL_TARGET_GPU_STAGING=1`) keeps the staging path for old servers. **Every shipped gpud answers valid=0 until the self-test has run on the console.** The core asks once per anchor connection (`virgl_anchor_open`) and logs
   `ps5: gpu virgl backing: in place (...)` or `staged (...)` (FreeBSD only).
 * `RESOURCE_ATTACH_RUNS` (0x10A): `[global id, total runs, start index, n]` + n runs of 3 words `(frame offset lo, frame offset hi, length)` -> `[errno]`. `n <= 128` per request; chunks are sent in
   index order from 0 and the first fixes `total`. The core has already bounded every run against the guest RAM size (and the 1 GiB per-resource cap and the entry limits); the server bounds
-  again (`len != 0`, `off + len <= ram_size`, overflow-safe, `total <= 1 GiB / 4 KiB`, `start ==` runs so far). Some legitimate runs cover less than 4 KiB, so `total` cannot be bounded by `backing bytes / 4 KiB`; the hard count cap is derived from the maximum supported resource size instead. **A nonzero errno is a REFUSAL of THAT resource: the server frees the partial table and, on the PS5 target, the core fails the guest's attach with `VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY` (ring line `gpu virgl backing refuse reason=runs-refused-staging`; no copy, no 0x104/0x106/0x107/0x108); on FreeBSD the resource goes through the staging path (`ATTACH_BACKING` + PUSH/PULL, subject to the staging quota)**; a transport failure fails the attach and drops the anchor. The server answers the
+  again (`len != 0`, `off + len <= ram_size`, overflow-safe, `total <= 1 GiB / 4 KiB`, `start ==` runs so far). At completion `total <= max(2, ceil(backing bytes / 4 KiB))`: the two-run minimum preserves legitimate tiny split transfers while the upper bound grows with the validated backing bytes. **A nonzero errno is a REFUSAL of THAT resource: the server frees the partial table and, on the PS5 target, the core fails the guest's attach with `VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY` (ring line `gpu virgl backing refuse reason=runs-refused-staging`; no copy, no 0x104/0x106/0x107/0x108); on FreeBSD the resource goes through the staging path (`ATTACH_BACKING` + PUSH/PULL, subject to the staging quota)**; a transport failure fails the attach and drops the anchor. The server answers the
   errno of the failing chunk; it maps the resource's runs when the LAST chunk arrives (the whole-resource view is needed to coalesce) and may refuse there (ENOMEM: budget).
 * With in-place backing the renderer's iov for the resource points into the mapped window: `TRANSFER3D` (TO_HOST and FROM_HOST) reads/writes guest pages directly; the core then sends **no**
   STAGING_PUSH / PULL / RELEASE and does not block the GPU worker on a sync for the transfer (the guest's own final fence follows the stream in order: vrend executes TRANSFER3D synchronously
@@ -48,7 +56,7 @@ guest; at most 8 segments per call, all or nothing; 64 live mappings; every 16 K
   VA arena (picked once, virtual only), so the page-table cost is the arena's touched footprint (live bytes / 2 MiB: ~192 pages for 384 MiB; 200 tiny scattered resources = 2 windows) instead of one window
   per scattered run. A RAMMAP call that fails `EEXIST` (something else of the process lives there) blocks those granules for good and the next free range is used. **Budget** (process-wide,
   `struct ps5wl_rammap_budget`, ~40 KB: allocate it): `PS5WL_RAMMAP_MAX_BYTES` 1 GiB (= the core's `PS5_RAM_EXPORT_MAX_BYTES`), `PS5WL_RAMMAP_MAX_LIVE_MAPS` 32000 (of the core's 32768 slots),
-  per-resource run count <= 1 GiB / 4 KiB (at most 262144, allowing sub-page entries), `PS5WL_RAMMAP_MAX_PT_PAGES` 512 touched arena windows; bytes/maps are checked BEFORE the first ctl call, the arena and page-table cap per call; the answer is -ENOMEM / -EINVAL (a refusal: the core
+  per-resource run count <= max(2, ceil(backing bytes / 4 KiB)) (at most 262144 for a 1 GiB backing), `PS5WL_RAMMAP_MAX_PT_PAGES` 512 touched arena windows; bytes/maps are checked BEFORE the first ctl call, the arena and page-table cap per call; the answer is -ENOMEM / -E2BIG (a refusal: the core
   fails THAT guest resource). The segment array is dynamically sized to the validated run count and maps in batches of 64 segments per fixed-size RAMMAP ABI call. All or nothing: a failing call unmaps the calls already made.
 * `ps5wl_rammap_detach(ops, &budget, &res)` at DETACH/UNREF/connection close: unmaps every call whole (never part of a window: a partial change would make Sony demote a leaf and allocate a
   page-table page) and gives the budget back.

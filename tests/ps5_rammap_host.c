@@ -221,7 +221,10 @@ int main(void)
         runs[i].off = (i + 1ull) * 0x10000ull;
         runs[i].len = 1;
     }
-    CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, NSEG, &res, iov) == 0 && res.ncalls == 2); /* small valid sub-page runs stay legal */
+    CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, NSEG, &res, iov) == -E2BIG); /* malformed count for 70 bytes */
+    runs[0].off = 0x200000; runs[0].len = 512;
+    runs[1].off = 0x300200; runs[1].len = 512;
+    CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, 2, &res, iov) == 0); /* two legitimate sub-page iovs */
     CHECK(ps5wl_rammap_detach(&ops, &b, &res) == 0);
     g_calls = 0;
     CHECK(ps5wl_rammap_attach(&ops, &b, RAM, runs, PS5WL_RAMMAP_MAX_RUNS + 1u, &res, iov) == -EINVAL); /* reject count before reading descriptors */
