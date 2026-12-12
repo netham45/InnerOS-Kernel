@@ -133,7 +133,11 @@ int main(void)
     assert(virtio_gpu_vblank_last(anchor, anchor + 600 * v + 9000000, v) == anchor + 600 * v);
     /* A flip before the timer uses DRM's previous counted grid slot, not
      * the newer VideoOut phase with the previous slot's sequence. */
-    assert(virtio_gpu_vblank_event_phase(anchor + v, anchor, v) == anchor);
+    assert(virtio_gpu_vblank_event_phase(anchor + v, anchor + v - v / 4, v) == anchor + v - v / 4);
+    /* Stale counted time (> half a period old) yields the projected slot. */
+    assert(virtio_gpu_vblank_event_phase(anchor + v, anchor, v) == anchor + v);
+    assert(virtio_gpu_vblank_event_phase(anchor + 100 * v, anchor, v) == anchor + 100 * v);
+    assert(virtio_gpu_vblank_event_phase(anchor + v, anchor + v / 2, v) == anchor + v / 2);
     assert(virtio_gpu_vblank_event_phase(anchor + v, anchor + v, v) == anchor + v);
     assert(virtio_gpu_vblank_event_phase(anchor + v, anchor + 2 * v, v) == 0);
     assert(virtio_gpu_vblank_event_phase(anchor + v, 0, v) == 0);

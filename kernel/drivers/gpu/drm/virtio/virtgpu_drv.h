@@ -160,6 +160,7 @@ struct virtio_gpu_fence {
 	 * never let a later fence complete (or lose) the wrong commit. */
 	struct drm_crtc *flip_crtc;
 	struct drm_pending_vblank_event *flip_event;
+	bool flip_vblank_ref;	/* drm_crtc_vblank_get() taken for flip_event */
 	struct dma_fence_cb flip_cb;
 	/* Stall watchdog: when the flush went out and whether it is a scanout flip (the frame chain); the watchdog reports a flip fence unsignalled for 100 ms once. */
 	u64 emit_ns;

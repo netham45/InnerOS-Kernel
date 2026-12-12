@@ -45,6 +45,13 @@ static inline u64 virtio_gpu_vblank_event_phase(u64 projected, u64 counted, u64 
 {
 	if (!projected || !counted || !period || counted > projected + period / 2)
 		return 0;
+	/* A counted time more than half a period behind the latest grid point
+	 * is stale (vblank was off or the timer lagged): report the projected
+	 * grid point. The caller pairs it with DRM's current count; the time
+	 * is still monotonic because it is the latest grid slot (<= now) and
+	 * every later counted vblank lands on that slot or a later one. */
+	if (counted + period / 2 < projected)
+		return projected;
 	return counted;
 }
 

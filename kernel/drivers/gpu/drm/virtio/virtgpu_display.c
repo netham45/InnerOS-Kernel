@@ -340,6 +340,10 @@ static void virtio_gpu_flip_done(struct dma_fence *fence, struct dma_fence_cb *c
 			drm_crtc_send_vblank_event(crtc, event);
 		}
 	}
+	if (flip->flip_vblank_ref) {
+		flip->flip_vblank_ref = false;
+		drm_crtc_vblank_put(crtc);
+	}
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 #if defined(LKL_PF) && LKL_PF
 	if (event && phase)
@@ -374,6 +378,9 @@ static void virtio_gpu_crtc_atomic_flush(struct drm_crtc *crtc,
 			fence->flip_crtc = crtc;
 			fence->flip_event = crtc_state->event;
 			crtc_state->event = NULL;
+			/* Keep the software vblank (and its counted time) running
+			 * while the event is in flight; flip_done drops the ref. */
+			fence->flip_vblank_ref = drm_crtc_vblank_get(crtc) == 0;
 			path = 'f';
 			if (dma_fence_add_callback(&fence->f, &fence->flip_cb,
 						   virtio_gpu_flip_done))
