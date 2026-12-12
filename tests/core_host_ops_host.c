@@ -3448,6 +3448,11 @@ static void test_wake_watch(void)
         for (i = 0; i < 5; i++)
             CHECK(th[i] != 0 && ops->thread_join(th[i]) == 0);
         wd_scan(&cap, &st, 30, 1, 0, 0);
+        for (i = 0; i < cap.n && i < 64; i++)
+            fprintf(stderr, "wd stress event kind=%u tid=%u name=%s obj=%llx age_ms=%llu a=%llx b=%llx sig_n=%u same=%u cf=%u\n", cap.ev[i].kind, cap.ev[i].tid, cap.ev[i].name,
+                    (unsigned long long)cap.ev[i].obj, (unsigned long long)(cap.ev[i].age_ns / 1000000ull), (unsigned long long)cap.ev[i].a, (unsigned long long)cap.ev[i].b,
+                    cap.ev[i].sig_n, cap.ev[i].sig_same_chan, cap.ev[i].confirms);
+        fprintf(stderr, "wd stress scans=%llu\n", (unsigned long long)st.scans);
         CHECK(cap.n == 0 && st.events == 0 && st.scans > 100);
         CHECK(pp.counter == pp.n);
         ops->sem_free(pp.sa);
