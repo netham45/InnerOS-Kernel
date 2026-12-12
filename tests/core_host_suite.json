@@ -594,6 +594,14 @@
       "scope": "Wake-path scheduling pass accounting selftest; host model only"
     },
     {
+      "name": "idle-carrier-sched-model",
+      "command": [
+        "{python}",
+        "tests/idle_carrier_sched_model.py"
+      ],
+      "scope": "idle_host/N is SCHED_IDLE: never competes with a runnable task, wake latency; EEVDF model plus source checks"
+    },
+    {
       "name": "test-analyze-boot-budget",
       "command": [
         "{python}",

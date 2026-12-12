@@ -383,7 +383,7 @@ void lkl_sched_host_priority_changed(struct task_struct *p)
 	 */
 	if (READ_ONCE(p->prio) < MAX_RT_PRIO)
 		priority = MAX_RT_PRIO - READ_ONCE(p->prio);
-	else if (READ_ONCE(p->policy) == SCHED_IDLE)
+	else if (READ_ONCE(p->policy) == SCHED_IDLE && !lkl_cpu_is_idle_host(p))
 		priority = 240;
 	else
 		priority = 220 + task_nice(p);

@@ -169,11 +169,28 @@ static int idle_host_task_loop(void *arg)
 struct task_struct *lkl_create_idle_host(unsigned int cpu)
 {
 	struct task_struct *task;
+	struct sched_param param = { .sched_priority = 0 };
+	int ret;
 
 	task = kthread_create_on_cpu(idle_host_task_loop, (void *)(unsigned long)cpu,
 				     cpu, "idle_host/%u");
-	if (!IS_ERR(task))
-		kthread_set_per_cpu(task, cpu);
+	if (IS_ERR(task))
+		return task;
+	/*
+	 * The carrier is the CPU's idle: it must never compete with a real
+	 * task. As a SCHED_NORMAL peer it took a fair share of every busy
+	 * vCPU spinning in schedule() (~4M passes/s, 250 ms holds) and hid
+	 * idle vCPUs from wake placement. SCHED_IDLE keeps it in the fair
+	 * class (its vruntime still passes the token) at weight 3: a runnable
+	 * task preempts it on wake and wins every pick; sched_idle_cpu()
+	 * reports the CPU idle.
+	 */
+	ret = sched_setscheduler_nocheck(task, SCHED_IDLE, &param);
+	if (ret) {
+		kthread_stop(task);
+		return ERR_PTR(ret);
+	}
+	kthread_set_per_cpu(task, cpu);
 	return task;
 }
 #else
