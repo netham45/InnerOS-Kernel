@@ -664,6 +664,34 @@ static int pos_in_order(int head)
     return -1;
 }
 
+/* N fences pending on one ring while the sync jumps past all of them: the one doorbell of the oldest completes every fence (one SYNC_READ), no wait per fence. */
+static void test_fence_bell_catch_up(void)
+{
+    enum { N = 6 };
+    struct vreq a[N];
+    u32 used;
+    u64 w0;
+    int i;
+
+    srv_reset();
+    CHECK(gpu_up(&GC_DEFAULT) == 0);
+    CHECK(c_ctx_create(1, 4) == VR_OK);
+    w0 = gs().waits_armed;
+    for (i = 0; i < N; i++)
+        CHECK(fenced_post(1, 0, 61 + (u64)i, &a[i]) >= 0);                                   /* sequences 1..N */
+    CHECK(WAIT_STAT(waits_armed, w0 + 1, 2000));
+    CHECK(WAIT_STAT32(fences_pending, N, 2000));
+    srv_signal(1, 1, N);                                                                      /* the sync is already past every fence when the first doorbell fires */
+    for (i = 0; i < N; i++)
+        CHECK(vg_wait(&a[i], &used, 4000) == 0 && expect_fence(&a[i], VR_OK, 61 + (u64)i, 1, 0));
+    CHECK(WAIT_STAT32(fences_pending, 0, 2000));
+    CHECK(srv_count(1, 23) == 1 && srv_count(1, 21) == 1);                                   /* one SYNC_WAIT, one SYNC_READ */
+    CHECK(gs().waits_armed == w0 + 1 && gs().doorbells_fired == 1);
+    CHECK(gs().fences_completed == N && gs().fences_failed == 0);
+    gpu_down();
+    check_baseline("fence-bell-catch-up");
+}
+
 static void test_fences(void)
 {
     struct vreq a[8], b[4];
@@ -712,12 +740,14 @@ static void test_fences(void)
             CHECK(!vq_done(0, a[i].head));
         srv_signal(1, 1, 2);                                                                  /* sync value 2: the wait for seq 2 fires */
         CHECK(vg_wait(&a[0], &used, 4000) == 0 && expect_fence(&a[0], VR_OK, 21, 1, 0));
-        CHECK(WAIT_STAT(waits_armed, w0 + 2, 2000));                                          /* re-armed for the next oldest (seq 3) */
+        CHECK(WAIT_STAT(waits_armed, w0 + 2, 2000));                                          /* the sync was read once (four fences were still pending), then re-armed for the next oldest (seq 3) */
+        CHECK(srv_count(1, 21) == 1);
         CHECK(!vq_done(0, a[1].head));
-        srv_signal(1, 1, 5);                                                                  /* seq 3, 4, 5 are reached: a chain of waits completes them one by one */
+        srv_signal(1, 1, 5);                                                                  /* seq 3, 4, 5 are reached: the bell of seq 3 completes it, one read of the sync completes 4 and 5 */
         for (i = 1; i < 4; i++)
             CHECK(vg_wait(&a[i], &used, 4000) == 0 && expect_fence(&a[i], VR_OK, 21 + (u64)i, 1, 0));
-        CHECK(WAIT_STAT(waits_armed, w0 + 5, 2000));                                          /* ... seq 3, 4, 5, then 6 */
+        CHECK(WAIT_STAT(waits_armed, w0 + 3, 2000));                                          /* ... only the wait for seq 6 is left */
+        CHECK(srv_count(1, 21) == 2);
         sleep_ms(30);
         CHECK(!vq_done(0, a[4].head));                                                        /* seq 6 is not reached yet */
         srv_signal(1, 1, 6);

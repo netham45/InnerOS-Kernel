@@ -298,6 +298,7 @@ _Static_assert(sizeof(struct vgpu_hdr) == 24 && sizeof(struct vgpu_ctx_create) =
 #define VT_CMD_CONTEXT_INIT       17u     /* [capset id], no reply */
 #define VT_CMD_RESOURCE_CREATE_BLOB 18u   /* Venus: [type, flags, size lo/hi, blob_id lo/hi]; virgl: same + guest resource id. Success [res id] + SHM fd; virgl refusal [0, errno] without fd. */
 #define VT_CMD_SYNC_CREATE        19u     /* [value lo, hi] -> reply [sync id] */
+#define VT_CMD_SYNC_READ          21u     /* [id] -> reply [value lo, hi] */
 #define VT_CMD_SYNC_WAIT          23u     /* [flags, timeout ms, (id, lo, hi)...] -> reply (no data) then one descriptor message (the doorbell) */
 #define VT_CMD_SUBMIT_CMD2        24u     /* [count, batches (8 words each), command words, sync triples]; no reply */
 #define VT_CMD_TRANSFER_GET      4u
@@ -498,6 +499,8 @@ int  vt_submit_next(struct gpu_dev *g, struct vt_conn *c, u32 ring, const struct
 int  vt_sync_wait(struct gpu_dev *g, struct vt_conn *c, u32 sync_id, u64 value, int *doorbell_fd);   /* *doorbell_fd: a descriptor in the kproc table */
 int  vt_sync_wait_start(struct gpu_dev *g, struct vt_conn *c, u32 sync_id, u64 value);
 int  vt_sync_wait_step(struct gpu_dev *g, struct vt_conn *c, int *fd);
+int  vt_sync_read_start(struct gpu_dev *g, struct vt_conn *c, u32 sync_id);
+int  vt_sync_read_step(struct gpu_dev *g, struct vt_conn *c, u64 *value);
 int  vt_blob_start(struct gpu_dev *g, struct vt_conn *c, u32 flags, u64 size, u64 blob_id, u32 virgl_res_id);
 struct vt_blob_reply {
     u32 res_id, peer_errno;

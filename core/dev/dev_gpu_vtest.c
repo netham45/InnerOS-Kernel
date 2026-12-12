@@ -1492,6 +1492,29 @@ vt_sync_wait_start(struct gpu_dev *g, struct vt_conn *c, u32 sync_id, u64 value)
     return vt_fixed_request(g, c, VT_CMD_SYNC_WAIT, req, 5, 0, vt_deadline(g, c));
 }
 
+/* The sync's current value: one ordered round trip that covers every fence already reached (the doorbell of the oldest fires; the rest need no wait of their own). */
+int
+vt_sync_read_start(struct gpu_dev *g, struct vt_conn *c, u32 sync_id)
+{
+    return vt_fixed_request(g, c, VT_CMD_SYNC_READ, &sync_id, 1, 2, vt_deadline(g, c));
+}
+
+int
+vt_sync_read_step(struct gpu_dev *g, struct vt_conn *c, u64 *value)
+{
+    const u32 *r = c->fixed.rx;
+    int e = vt_fixed_send_step(g, c, 0);
+
+    if (e == 0)
+        e = fixed_read_until(g, c, 16);
+    if (e != 0)
+        return e;
+    if (r[0] != 2 || r[1] != VT_CMD_SYNC_READ || c->nfds != 0)
+        return GB_EPROTO;
+    *value = r[2] | ((u64)r[3] << 32);
+    return 0;
+}
+
 int
 vt_sync_wait_step(struct gpu_dev *g, struct vt_conn *c, int *fd)
 {

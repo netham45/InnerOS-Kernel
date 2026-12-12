@@ -596,6 +596,18 @@ static void *srv_conn_main(void *arg)
                 }
                 break;
             }
+            case 21:                                    /* SYNC_READ: [id] -> reply [value lo, hi] */
+                ok = c->ctx_inited && n == 1 && p[0] >= 1 && p[0] <= c->nsync;
+                if (ok) {
+                    u32 v[2];
+
+                    pthread_mutex_lock(&S.mu);
+                    v[0] = (u32)c->syncv[p[0]];
+                    v[1] = (u32)(c->syncv[p[0]] >> 32);
+                    pthread_mutex_unlock(&S.mu);
+                    srv_reply(c, cmd, v, 2);
+                }
+                break;
             case 23: {                                  /* SYNC_WAIT: reply (no data) + a pipe read end as the doorbell */
                 int fds[2], k, nsend = 1, extra[8], ne = 0;
                 u32 i;

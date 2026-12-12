@@ -214,6 +214,7 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "quota") == 0) RUN(test_quota);
     if (only == NULL || strcmp(only, "submit") == 0) RUN(test_submit);
     if (only == NULL || strcmp(only, "fences") == 0) RUN(test_fences);
+    if (only == NULL || strcmp(only, "fence_bell_catch_up") == 0) RUN(test_fence_bell_catch_up);
     if (only == NULL || strcmp(only, "lost") == 0) RUN(test_lost);
     if (only == NULL || strcmp(only, "bell_data_eof") == 0) RUN(test_bell_data_eof);
     if (only == NULL || strcmp(only, "blobs") == 0) RUN(test_blobs);

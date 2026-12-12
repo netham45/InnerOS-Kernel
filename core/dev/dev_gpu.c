@@ -1673,14 +1673,29 @@ gpu_pf_rewait_start(struct gpu_ctx *c, u32 ring)
 
 /* Receive the fd, then arm the fence. Neither event alone proves the
  * other happened, and unrelated contexts can use the worker in between. */
+static int ring_wait(struct gpu_dev *g, struct gpu_ctx *c, u32 ring);
+
 static int
 ring_wait_progress(struct gpu_dev *g, struct gpu_ctx *c)
 {
     u32 ring = c->pending_wait_ring - 1u;
     struct gpu_ring *r = &c->rings[ring];
-    int fd, e = vt_sync_wait_step(g, &c->c, &fd);
+    int fd, e;
     u32 gen;
 
+    if (c->c.fixed.tx[1] == VT_CMD_SYNC_READ) {     /* the sync's current value: every fence it already covers completes now, then the wait goes on for the oldest that is left */
+        u64 value;
+
+        e = vt_sync_read_step(g, &c->c, &value);
+        if (e != 0)
+            return e;
+        c->pending_wait_ring = 0;
+        g->pending_sync_waits--;
+        vs_pending_clear(g, c);
+        ring_complete_upto(g, c, r, value, 0);
+        return ring_wait(g, c, ring);
+    }
+    e = vt_sync_wait_step(g, &c->c, &fd);
     if (e != 0)
         return e;
     GPU_PF_SPAN(GPU_BELL_FD, r->pf_wait_at, r->head->pf_id, gpu_pf_pair(c->id, r->sync_id), r->bell_seq);
@@ -1721,6 +1736,27 @@ ring_wait(struct gpu_dev *g, struct gpu_ctx *c, u32 ring)
     GPU_PF_DO(c->c.pf_job = r->head->pf_id);
     e = vt_sync_wait_start(g, &c->c, r->sync_id, r->bell_seq);
     GPU_PF_DO(c->c.pf_job = 0);
+    if (e != 0)
+        return e;
+    c->pending_wait_ring = ring + 1u;
+    g->pending_sync_waits++;
+    vs_pending_set(g, c);
+    e = ring_wait_progress(g, c);
+    return e == GB_EAGAIN ? 0 : e;
+}
+
+/* The doorbell of the oldest fence fired.  With two or more fences still pending behind it, ask for the sync's current value (one round trip) instead of waiting for each
+ * of them in turn (one round trip each): everything it already covers completes at once.  The wait stays on the oldest fence that is left. */
+static int
+ring_catch_up(struct gpu_dev *g, struct gpu_ctx *c, u32 ring)
+{
+    struct gpu_ring *r = &c->rings[ring];
+    int e;
+
+    if (r->head == NULL || r->head->next == NULL || r->bell_fd >= 0 || vt_fixed_active(&c->c))
+        return ring_wait(g, c, ring);
+    r->bell_seq = r->head->seq;
+    e = vt_sync_read_start(g, &c->c, r->sync_id);
     if (e != 0)
         return e;
     c->pending_wait_ring = ring + 1u;
@@ -3986,7 +4022,7 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
             int e;
 
             watch_pause(g, c);
-            e = ring_wait(g, c, ring);
+            e = ring_catch_up(g, c, ring);
             if (e == 0)
                 e = watch_arm(g, c);
             if (e != 0) {
