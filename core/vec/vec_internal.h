@@ -51,7 +51,7 @@ enum {
 
 static inline void vec_pf_entry(struct lkl_ktask *kt, const void *tf, uint32_t kind, int syscall)
 {
-    uint64_t t;
+    uint64_t t, req;
     u64 rip, rsp;
 
     if (!lkl_pf_active() || kt->linux_tid <= 0)
@@ -69,6 +69,22 @@ static inline void vec_pf_entry(struct lkl_ktask *kt, const void *tf, uint32_t k
     __atomic_store_n(&kt->pf_entry_rip, rip, __ATOMIC_RELAXED);
     __atomic_store_n(&kt->pf_entry_rsp, rsp, __ATOMIC_RELAXED);
     __atomic_store_n(&kt->pf_entry_stamp, t, __ATOMIC_RELEASE);
+    /* A sampler request is answered here, in the sampled thread's own context
+     * from its own trapframe: a valid user RIP with no cross-thread native
+     * read. Every guest thread answers, target or not. */
+    if (__atomic_load_n(&kt->pf_sample_req, __ATOMIC_RELAXED) &&
+        (req = __atomic_exchange_n(&kt->pf_sample_req, 0, __ATOMIC_ACQ_REL)) != 0 &&
+        t - req < 1000000000ULL) {
+        unsigned int cpu = __atomic_load_n(&FLD32(vec_curthread(), VK->thread_td_oncpu),
+                                           __ATOMIC_RELAXED);
+        u64 ids = (u64)kt->native.tid << 32 | (u32)kt->linux_tgid;
+
+        /* flags: 1 valid user RIP, 32 self-reported at an entry; CPU+1 in b[15:8] */
+        lkl_pf_rec(LKL_PF_CPU_PC, (u32)kt->linux_tid, t, t, rip,
+                   1u | 32u | ((u64)(cpu + 1) << 8), ids);
+        lkl_pf_rec(LKL_PF_CPU_PC_STATE, (u32)kt->linux_tid, t, t, rsp,
+                   t > req ? t - req : 0, 0);
+    }
     /* Filter the emitted events, not the baseline used by all-thread PC sampling. */
     if ((syscall && (++kt->pf_syscall_count & 7u)) || !lkl_pf_target_for(kt))
         return;

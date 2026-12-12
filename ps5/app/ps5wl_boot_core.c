@@ -797,6 +797,32 @@ static int core_pf_arg(char *out, size_t capacity, const char *enabled)
     return (int)used;
 }
 
+/* Runtime detailed-trace target list (guest task comm names), forwarded to the
+ * Linux kernel command line as pf_targets=. Unset keeps the kernel default. */
+static int core_pf_targets_arg(char *out, size_t capacity, const char *targets)
+{
+    static const char key[] = " pf_targets=";
+    size_t len;
+
+    if (!targets)
+        return 0;
+    len = strlen(targets);
+    if (len > 255)
+        return -E2BIG;
+    for (size_t i = 0; i < len; i++) {
+        char c = targets[i];
+
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == ','))
+            return -EINVAL;
+    }
+    if (capacity < sizeof(key) + len)
+        return -E2BIG;
+    memcpy(out, key, sizeof(key) - 1);
+    memcpy(out + sizeof(key) - 1, targets, len + 1);
+    return (int)(sizeof(key) - 1 + len);
+}
+
 
 int ps5wl_session_boot_core(unsigned donated_mib)
 {
@@ -846,6 +872,16 @@ int ps5wl_session_boot_core(unsigned donated_mib)
                             getenv("INNEROS_PF"));
         if (added < 0)
             return added;
+        n += (size_t)added;
+        {
+            int targets = core_pf_targets_arg(cmdline_buf + n, sizeof(cmdline_buf) - n,
+                                              getenv("INNEROS_PF_TARGETS"));
+            if (targets < 0)
+                return targets;
+            added += targets;
+            n += (size_t)targets;
+        }
+        n -= (size_t)added;
         if (added || n != strlen(base_cmdline))
             boot_args.cmdline = cmdline_buf;
     }

@@ -29,22 +29,37 @@ u32 lkl_pf_gtid(void)
  * TGID. Native entry code can read it without a lease or task reference. */
 static DECLARE_BITMAP(pf_target_groups, PID_MAX_LIMIT);
 
+/* Detailed-trace targets: the PF_TARGET_COMMS default, replaced at boot by
+ * `pf_targets=a,b,c` on the kernel command line (INNEROS_PF_TARGETS in the
+ * frontend). An empty value selects no target. */
+static char pf_targets[256] = PF_TARGET_COMMS;
+
+static int __init pf_targets_setup(char *str)
+{
+	strscpy(pf_targets, str, sizeof(pf_targets));
+	return 1;
+}
+__setup("pf_targets=", pf_targets_setup);
+
+/* task->comm holds at most TASK_COMM_LEN - 1 bytes, so a longer configured
+ * name (Borderlands4.exe) is compared by its truncated form. */
 static bool pf_target_comm(const char *comm)
 {
-	const char *name = PF_TARGET_COMMS;
+	const char *name = pf_targets;
+	size_t clen = strnlen(comm, TASK_COMM_LEN);
 
 	while (*name) {
-		const char *p = name, *c = comm;
+		size_t n = 0;
 
-		while (*p && *p != ',' && *p == *c) {
-			p++;
-			c++;
-		}
-		if (p != name && !*c && (!*p || *p == ','))
+		while (name[n] && name[n] != ',')
+			n++;
+		if (n > TASK_COMM_LEN - 1)
+			n = TASK_COMM_LEN - 1;
+		if (n && n == clen && !strncmp(comm, name, n))
 			return true;
-		while (*p && *p != ',')
-			p++;
-		name = p + (*p != 0);
+		while (*name && *name != ',')
+			name++;
+		name += (*name != 0);
 	}
 	return false;
 }

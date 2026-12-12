@@ -51,7 +51,8 @@ tasks = constant(REC, 'PF_TASKS')
 paths = constant(REC, 'PF_PATHS')
 lines = constant(ROOT.joinpath('core/include/lkl_pf.h').read_text(), 'PF_MAX_LINES')
 log_entries = constant(LOG, 'LKL_PF_LOG_ENTRIES')
-assert banks * records * 48 <= 24 * 1024  # old: 2 * 131072 * 48 = 12,582,912
+assert banks * records * 48 <= 2 * 1024 * 1024  # old: 2 * 131072 * 48 = 12,582,912
+assert records >= 8192  # a 125 ms window carries 8-15k records under load
 assert log_entries * 128 <= 256 * 1024  # old PF log: 2 MiB
 assert 'pf_stream(bank, 0)' in REC and 'pf_stream(bank, 1)' in REC
 assert 'pf_claim_ring(&bank->records' in REC
@@ -68,7 +69,7 @@ static_bound = (banks * (records * 48 + lines * 48 + records + 0x70a * 4 +
                 2 * (records + closed) * 12 +
                 3 * (records + closed) * 4 + lines * 4 +
                 8192 * 48 + lines * 24 + log_entries * 128 + 128 * 1024)
-assert static_bound < 5 * 1024 * 1024, static_bound
+assert static_bound < 8 * 1024 * 1024, static_bound
 
 fixture = '''
 #include <assert.h>
@@ -80,7 +81,7 @@ fixture = '''
 #define PF_CORE_REC 1u
 #define PF_CORE_PROF 2u
 #define PF_CORE_COORD 4u
-''' + function(BOOT, 'pf_parse_cmdline') + '\n' + function(RECIPE, 'core_pf_arg') + r'''
+''' + function(BOOT, 'pf_parse_cmdline') + '\n' + function(RECIPE, 'core_pf_arg') + '\n' + function(RECIPE, 'core_pf_targets_arg') + r'''
 #define PF_COUNT_MASK ((UINT64_C(1) << 31) - 1)
 #define PF_EPOCH(w) (((uint64_t)(w) + 1) << 32)
 #define LKL_PF_CORE_REC 1u
@@ -110,6 +111,13 @@ int main(void)
     assert(core_pf_arg(buf, sizeof(buf), "radv,core_coord,gpud,core_rec,venus") == 23);
     assert(!strcmp(buf, " pf=core_rec,core_coord"));
     assert(!pf_parse_cmdline(buf, &mask) && mask == 5);
+    assert(core_pf_targets_arg(buf, sizeof(buf), NULL) == 0);
+    assert(core_pf_targets_arg(buf, sizeof(buf), "Borderlands4.exe,wineserver") == 39);
+    assert(!strcmp(buf, " pf_targets=Borderlands4.exe,wineserver"));
+    assert(core_pf_targets_arg(buf, sizeof(buf), "a b") == -EINVAL);
+    assert(core_pf_targets_arg(buf, 8, "Borderlands4.exe") == -E2BIG);
+    /* pf_targets= is not the core pf= option */
+    assert(!pf_parse_cmdline("pf_targets=Borderlands4.exe", &mask) && mask == 7);
     bank.records.tickets = PF_EPOCH(7);
     enabled = LKL_PF_CORE_REC;
     assert(lkl_pf_on(7));

@@ -113,6 +113,7 @@ struct lkl_ktask {
     lkl_s32 linux_tgid, linux_tid;
 #if defined(LKL_PF) && LKL_PF
     lkl_u64 pf_entry_stamp, pf_entry_rip, pf_entry_rsp;   /* own endpoint writes; sampled remotely */
+    lkl_u64 pf_sample_req;      /* sampler stores the request tick (ns); the thread's own next entry/trap/signal self-reports its RIP and clears it */
     lkl_u32 pf_syscall_count;   /* owner-only; counts syscall entries in capture windows */
     lkl_u32 pf_global_tgid;   /* initial-namespace TGID for the PF target map */
 #endif

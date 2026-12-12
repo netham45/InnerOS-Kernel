@@ -134,10 +134,11 @@ lkl_proc_ept_probe(struct lkl_ept_probe *out)
 
 #if defined(LKL_PF) && LKL_PF
 /*
- * PS5 has no bound rendezvous/frame callback. Cross-thread td_frame is a
- * mutable saved stack pointer; a process mutex cannot make its trapframe a
- * live CPU register snapshot. Keep the pinned endpoint's self-reported
- * entry PC, and omit the speculative native trapframe/RSP sample.
+ * PS5 has no bound rendezvous/frame callback, and a cross-thread td_frame
+ * is a stale saved pointer, never a live register set. The sampler therefore
+ * reads no registers: for a pinned endpoint that is on CPU in user code it
+ * only stores a request tick in the ktask. The thread answers from its own
+ * next entry, trap or signal (vec_pf_entry) with its own RIP/RSP.
  */
 void
 lkl_proc_pf_sample(uint64_t tick)
@@ -176,8 +177,6 @@ lkl_proc_pf_sample(uint64_t tick)
         const struct lkl_native_thread *id = &targets[i].native;
         void *p, *td;
         struct lkl_ktask *kt;
-        u64 last_rip = 0, last_rsp = 0, stamp, flags = 0;
-        u32 tid = 0, tgid = 0;
         unsigned int cpu;
         uint64_t t;
 
@@ -198,34 +197,19 @@ lkl_proc_pf_sample(uint64_t tick)
         t = lkl_pf_now_ns();
         if (!lkl_pf_on(t) || lkl_pf_window(t) != lkl_pf_window(tick))
             goto unlock;
-        tid = (u32)kt->linux_tid;
-        tgid = (u32)kt->linux_tgid;
+        /* Inside an entry the thread is in Linux or blocked; only a thread in
+         * user mode answers at its next entry with a meaningful RIP. */
         if (__atomic_load_n(&kt->in_entry, __ATOMIC_ACQUIRE))
-            flags |= 8;
-        stamp = __atomic_load_n(&kt->pf_entry_stamp, __ATOMIC_ACQUIRE);
-        if (stamp && stamp <= t && lkl_pf_window(stamp) == lkl_pf_window(t)) {
-            last_rip = __atomic_load_n(&kt->pf_entry_rip, __ATOMIC_RELAXED);
-            last_rsp = __atomic_load_n(&kt->pf_entry_rsp, __ATOMIC_RELAXED);
-            __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            if (stamp == __atomic_load_n(&kt->pf_entry_stamp, __ATOMIC_ACQUIRE)) {
-                flags |= 16;
-            } else {
-                last_rip = last_rsp = 0;
-            }
+            goto unlock;
+        sampled |= 1u << cpu;
+        {
+            uint64_t none = 0;
+
+            (void)__atomic_compare_exchange_n(&kt->pf_sample_req, &none, t, 0,
+                                              __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         }
-        if (__atomic_load_n(&kt->in_entry, __ATOMIC_ACQUIRE))
-            flags |= 8;
-        if (__atomic_load_n(&FLD32(td, VK->thread_td_state), __ATOMIC_RELAXED) != running ||
-            __atomic_load_n(&FLD32(td, VK->thread_td_oncpu), __ATOMIC_RELAXED) != cpu)
-            tid = 0;
 unlock:
         proc_punlock(p);
-        if (tid != 0) {
-            sampled |= 1u << cpu;
-            lkl_pf_rec(LKL_PF_CPU_PC, tid, t, t, 0,
-                       flags | ((u64)(cpu + 1) << 8), ((u64)id->tid << 32) | tgid);
-            lkl_pf_rec(LKL_PF_CPU_PC_STATE, tid, t, t, 0, last_rip, last_rsp);
-        }
 done:
         proc_ep_put(targets[i].ep);
     }

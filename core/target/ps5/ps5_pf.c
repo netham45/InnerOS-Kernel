@@ -9,8 +9,11 @@
 
 #if LKL_TARGET_PF
 
-#define PF_RECORDS 256u
-#define PF_CPU_RESERVED 64u
+/* A 125 ms window carries 8-15k records under load. Rings hold a whole window
+ * until the paced printer has shipped it (PF_BUDGET_BPS), so a window arrives
+ * complete instead of being cut at 256 in-flight slots. */
+#define PF_RECORDS 16384u
+#define PF_CPU_RESERVED 1024u
 #define PF_EVENT_RECORDS (PF_RECORDS - PF_CPU_RESERVED)
 #define PF_THIN_AT PF_COUNT_MASK /* ring recycling, never thin solely by ticket count */
 #define PF_THIN_FACTOR 4u
@@ -21,8 +24,14 @@
 /* Endpoint snapshots close first; keep their rows plus the profiler allowance. */
 #define PF_CLOSED_ROWS (PF_TASKS + 1u + (unsigned)PF_MAX_LINES)
 #define PF_TID_SLOTS (2u * (PF_RECORDS + PF_CLOSED_ROWS))
-#define PF_BATCH_LINES 25u
-#define PF_BATCH_MS 20u
+/* Printer-side byte budget on the PF channel (wire bytes). The core log ring
+ * holds 256 KiB and the frontend relay drops a lagging client, so bursts are
+ * paced rather than dumped at ring speed. */
+#define PF_BUDGET_BPS (256u * 1024u)
+#define PF_BUDGET_BURST (32 * 1024)
+/* A closed bank must be shipped within this long; the remainder is evicted and
+ * counted per kind so the bank is free before its next use. */
+#define PF_HOLD_MS 3000u
 #define PF_LINE_BARE 960u
 #define PF_LINE_SIZE (PF_LINE_BARE + 3u) /* separator, text, LF, NUL */
 /* Leave room for the largest decimal window number, count and envelope. */
@@ -37,8 +46,8 @@
 
 _Static_assert(PF_WINDOW_TSC > 0 && PF_WINDOW_TSC < PF_PERIOD_TSC, "PF window geometry");
 _Static_assert(PF_MAX_LINES >= 2, "PF needs room for win and clock metadata");
-_Static_assert(PF_RECORDS <= 256u && PF_BANKS * PF_RECORDS * 48u <= 24576u,
-               "PF producer banks must stay in KiB-scale native memory");
+_Static_assert(PF_BANKS * PF_RECORDS * 48u <= 2u * 1024u * 1024u,
+               "PF producer banks must stay in bounded MiB-scale native memory");
 _Static_assert(PF_EVENT_RECORDS + PF_CPU_RESERVED == PF_RECORDS &&
                PF_CLOSED_ROWS >= PF_TASKS + 1u, "PF admission and endpoint capacities");
 
@@ -108,7 +117,7 @@ struct pf_bank {
     unsigned char ready[PF_RECORDS];
     unsigned overflow[PF_KIND_LIMIT];
     struct pf_path path[PF_PATHS];
-    uint64_t w, start_ns, end_ns, released_tsc, clock_host_ns, clock_tsc;
+    uint64_t w, start_ns, end_ns, released_tsc, ready_tsc, clock_host_ns, clock_tsc;
     unsigned long long clocks[2];
     uint64_t sampler_overruns;
     uint64_t sampler_stretched_ticks;
@@ -228,7 +237,7 @@ static struct pf_native_sample {
 } native_cpu[PF_NATIVE_SLOTS];
 _Static_assert(sizeof(pf) + sizeof(dump) + sizeof(cpu_snapshot) +
                sizeof(native_cpu) + PF_BANKS * PF_RECORDS *
-               sizeof(struct lkl_pf_record) < 5u * 1024u * 1024u,
+               sizeof(struct lkl_pf_record) < 8u * 1024u * 1024u,
                "core PF native state exceeds its bounded footprint");
 
 
@@ -738,6 +747,43 @@ pf_wait_inactive(void)
     return 0;
 }
 
+/* Printer-only token bucket over wire bytes: the PF channel is never driven
+ * faster than PF_BUDGET_BPS on average or PF_BUDGET_BURST at once. */
+static struct {
+    uint64_t last_tsc;
+    int64_t tokens;
+} pace;
+
+static int64_t
+pf_tokens(void)
+{
+    const uint64_t per_us = PF_TSC_KHZ / 1000u;
+    uint64_t now = pf_tsc();
+    uint64_t us;
+
+    if (!pace.last_tsc) {
+        pace.last_tsc = now;
+        pace.tokens = PF_BUDGET_BURST;
+        return pace.tokens;
+    }
+    us = now > pace.last_tsc ? (now - pace.last_tsc) / per_us : 0;
+    if (us) {
+        pace.last_tsc += us * per_us;
+        if (us > 1000000u)
+            us = 1000000u;
+        pace.tokens += (int64_t)(us * PF_BUDGET_BPS / 1000000u);
+        if (pace.tokens > PF_BUDGET_BURST)
+            pace.tokens = PF_BUDGET_BURST;
+    }
+    return pace.tokens;
+}
+
+static void
+pf_spend(unsigned bytes)
+{
+    pace.tokens -= bytes;
+}
+
 struct pf_output {
     unsigned lines;
 };
@@ -745,17 +791,18 @@ struct pf_output {
 static int
 pf_line(struct pf_output *out, unsigned n)
 {
-    if (out->lines == PF_BATCH_LINES) {
-        if (!pf_wait(PF_BATCH_MS))
-            return 0;
-        out->lines = 0;
-    }
     if (n > PF_LINE_BARE + 2)
         return 0;
     while (pf_wait_inactive()) {
         int wrote;
-        int critical = HK(critical_enter) && HK(critical_exit);
+        int critical;
 
+        if (pf_tokens() <= 0) {
+            if (!pf_wait(2))
+                return 0;
+            continue;
+        }
+        critical = HK(critical_enter) && HK(critical_exit);
         /* Don't let a deschedule between the idle check and the ring write
          * carry a line over the active boundary. No sleep under critical. */
         if (critical)
@@ -766,6 +813,7 @@ pf_line(struct pf_output *out, unsigned n)
         if (critical)
             HK(critical_exit)();
         if (wrote) {
+            pf_spend(n);
             out->lines++;
             return 1;
         }
@@ -1043,6 +1091,37 @@ pf_base64(char *dst, const unsigned char *src, unsigned len)
     }
     return n;
 }
+/* A closed bank that the budget could not ship in PF_HOLD_MS is evicted so its
+ * ring is free for the next window. Each row is counted under its own kind in
+ * bank->overflow, which pf_dump reports in the window's drop list. */
+static unsigned
+pf_discard(struct pf_bank *bank, int cpu)
+{
+    struct pf_admission *admit = cpu ? &bank->cpu_records : &bank->records;
+    unsigned *cursor = cpu ? &bank->cpu_consumed : &bank->consumed;
+    const unsigned capacity = cpu ? PF_CPU_RESERVED : PF_EVENT_RECORDS;
+    const unsigned offset = cpu ? PF_EVENT_RECORDS : 0;
+    unsigned first = __atomic_load_n(cursor, __ATOMIC_RELAXED), count = 0;
+    unsigned claimed = (unsigned)(__atomic_load_n(&admit->tickets, __ATOMIC_ACQUIRE) &
+                                  PF_COUNT_MASK);
+
+    while (first + count < claimed) {
+        unsigned slot = offset + (first + count) % capacity;
+        uint32_t kind;
+
+        if (!__atomic_load_n(&bank->ready[slot], __ATOMIC_ACQUIRE))
+            break;
+        kind = bank->row[slot].kind;
+        __atomic_fetch_add(&bank->overflow[kind < PF_KIND_LIMIT ? kind : 0], 1,
+                           __ATOMIC_RELAXED);
+        __atomic_store_n(&bank->ready[slot], 0, __ATOMIC_RELAXED);
+        count++;
+    }
+    if (count)
+        __atomic_store_n(cursor, first + count, __ATOMIC_RELEASE);
+    return count;
+}
+
 /* The printer drains the fixed rings during the active window. Absolute
  * timestamps make a batch independent of writer completion order and of the
  * final window header, which arrives only after the coordinator closes it. */
@@ -1058,6 +1137,12 @@ pf_stream(struct pf_bank *bank, int cpu)
     unsigned claimed = (unsigned)(__atomic_load_n(&admit->tickets, __ATOMIC_ACQUIRE) &
                                   PF_COUNT_MASK);
 
+    if (pf_tokens() <= 0) {
+        if (__atomic_load_n(&bank->phase, __ATOMIC_ACQUIRE) == PF_BANK_READY &&
+            pf_tsc() - bank->ready_tsc > (uint64_t)PF_HOLD_MS * PF_TSC_KHZ)
+            return pf_discard(bank, cpu);
+        return 0;
+    }
     while (first + count < claimed) {
         unsigned slot = offset + (first + count) % capacity;
         const struct lkl_pf_record *r = &bank->row[slot];
@@ -1092,6 +1177,7 @@ pf_stream(struct pf_bank *bank, int cpu)
     n += pf_base64(dump.line + n, dump.packed, (unsigned)(p - dump.packed));
     dump.line[n++] = '\n';
     lkl_host_pf_log_write(dump.line, (int)n);
+    pf_spend(n);
     for (unsigned i = 0; i < count; ++i)
         __atomic_store_n(&bank->ready[offset + (first + i) % capacity], 0,
                          __ATOMIC_RELAXED);
@@ -1434,6 +1520,7 @@ pf_close(struct pf_bank *bank)
     bank->clock_tsc = tsc0 + (tsc1 - tsc0) / 2;
     bank->sampler_overruns = lkl_pf_sampler_overruns();
     bank->sampler_stretched_ticks = lkl_pf_sampler_stretched_ticks();
+    bank->ready_tsc = pf_tsc();
     __atomic_store_n(&bank->phase, PF_BANK_READY, __ATOMIC_RELEASE);
     pf_signal_printer();
 }
