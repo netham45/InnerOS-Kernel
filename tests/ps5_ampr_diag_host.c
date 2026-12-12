@@ -53,7 +53,7 @@ int main(void)
     CHECK(p.gate == 1 && p.vm_state == 0 && p.gpu_slot == 0 && p.slot_words[0] == 0);
     put64(proc, 0x570, (ps5_u64)(unsigned long)vm);
     ps5_ampr_proc_snapshot(proc, 0xbc, 0, &p);
-    CHECK(p.vm_state == 0 && p.gpu_slot == 0);
+    CHECK(p.vm_state == 0x10300 && p.gpu_slot == 0);
     put64(vm, 0x148 + 2 * 8, 0);
     ps5_ampr_proc_snapshot(proc, 0xbc, 3, &p);
     CHECK(p.vm_state == 0x10300 && p.gpu_slot == 0 && p.slot_words[0] == 0);

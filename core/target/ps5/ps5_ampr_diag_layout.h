@@ -57,9 +57,11 @@ static inline void ps5_ampr_proc_snapshot(const void *proc, ps5_u32 pid_off,
     out->slot_words[2] = 0;
     out->vm = ps5_ampr_read64(proc, 0x570);
     vm = out->vm;
-    if (!ps5_ampr_kernel_ptr(vm) || !gpu_slot_index || gpu_slot_index > 8)
+    if (!ps5_ampr_kernel_ptr(vm))
         return;
     out->vm_state = ps5_ampr_read32((const void *)(ps5_u64)vm, 0x118);
+    if (!gpu_slot_index || gpu_slot_index > 8)
+        return;
     out->gpu_slot = ps5_ampr_read64((const void *)(ps5_u64)vm,
                                      0x148 + (gpu_slot_index - 1) * 8);
     slot = out->gpu_slot;
