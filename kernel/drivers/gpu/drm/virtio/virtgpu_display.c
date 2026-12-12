@@ -324,8 +324,11 @@ static void virtio_gpu_flip_done(struct dma_fence *fence, struct dma_fence_cb *c
 				ktime_to_ns(counted_time) > 0 ?
 				ktime_to_ns(counted_time) : 0, period);
 		if (phase) {
-			/* The counted DRM sequence and time belong to the same
-			 * grid slot, including when the fence beats the timer. */
+			/* The sequence is always DRM's current count, so it never
+			 * regresses. A stale counted time makes event_phase return
+			 * the projected grid slot: only the timestamp moves forward;
+			 * otherwise count and time share a grid slot, including
+			 * when the fence beats the timer. */
 			event->pipe = drm_crtc_index(crtc);
 			if (event->event.base.type == DRM_EVENT_CRTC_SEQUENCE) {
 				event->event.seq.sequence = count;
