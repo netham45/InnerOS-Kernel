@@ -1737,9 +1737,16 @@ def guest_frame(index, frame, waits, tokens, host, symbolizer):
             estimated_counts[r.kind] += sample_weight(r, core_header)
             if r.kind == 'PC':
                 flags = r.b
+                if flags & 33 == 33:
+                    # Self-reported at the thread's next entry/trap/signal; PC_STATE.b is
+                    # the report age, not a RIP, so no interrupt-frame duplicate key applies.
+                    label = symbolizer.user_label(*index.user_mapping(r))
+                    hist_user[label] += 1
+                    pc_quality['validated_self_report'] += 1
+                    continue
                 if flags & 0x1f != 0x13:
                     for flag, label in ((1, 'validated'), (4, 'stale_entry'), (8, 'in_entry'),
-                                        (16, 'baseline_known')):
+                                        (16, 'baseline_known'), (32, 'self_report')):
                         if flags & flag:
                             pc_quality[label] += 1
                     pc_quality['excluded'] += 1

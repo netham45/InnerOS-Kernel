@@ -67,6 +67,28 @@ class ThreadCPUFrameTests(unittest.TestCase):
                                  ({}, {}, {}, {}), {})['reported_threads']
         self.assertEqual({key: row['cpu_ms'] for key, row in measured.items()},
                          {'comp:42': 0.7, 'core:42': 0.7, 'gpud:42': 0.7})
+
+    def test_self_reported_pc_samples_are_validated_without_duplicate_suppression(self):
+        class Stub:
+            def user_label(self, path, offset):
+                return f'{path}+{offset:#x}'
+
+        tgid, btid = 7, 5
+        cpu = (3 + 1) << 8
+        rows = [pf.Record('core', 'VMA', 1, 5, 5, tgid, 0x1000, 0x2000, 0),
+                pf.Record('core', 'VMA_PATH', 1, 5, 5, tgid, 0x1000, 0x2000, 0x9)]
+        for t in (100, 200):  # identical RIP+RSP twice: must both count
+            rows.append(pf.Record('core', 'PC', 1, t, t, 42, 0x1234, 1 | 32 | cpu, btid << 32 | tgid))
+            rows.append(pf.Record('core', 'PC_STATE', 1, t, t, 42, 0x7ff0, 50, 0))
+        rows.append(pf.Record('core', 'PC', 1, 300, 300, 42, 0, 16, btid << 32 | tgid))  # invalid
+        win = pf.Window(1, records=rows, paths={0x9: '/lib/libx.so'})
+        index = pf.WindowIndex(win)
+        frame = pf.Frame(1, 1, 0, 1000, None)
+        threads = pf.guest_frame(index, frame, {}, {}, {'threads': {}}, Stub())
+        row = threads[42]
+        self.assertEqual(row['user_pc'], {'/lib/libx.so+0x234': 2})
+        self.assertEqual(row['pc_quality']['validated_self_report'], 2)
+        self.assertEqual(row['pc_quality']['excluded'], 1)
     def test_streamed_core_batches_use_absolute_timestamps(self):
         import base64
 
