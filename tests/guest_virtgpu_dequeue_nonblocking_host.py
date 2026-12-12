@@ -12,6 +12,7 @@ Run: python3 -m unittest discover -s tests -p guest_virtgpu_dequeue_nonblocking_
 from pathlib import Path
 import re
 import threading
+import time
 import unittest
 
 DRIVER = Path(__file__).resolve().parents[1] / "kernel/drivers/gpu/drm/virtio"
@@ -79,7 +80,7 @@ class LockCycleModel(unittest.TestCase):
         def commit():
             with clientlist:                       # drm_client_register()
                 commit_started.set()
-                result["fence"] = fence.wait(1.0)  # the blocking commit's flip_done wait (10 s in the kernel)
+                result["fence"] = fence.wait(0.3)  # the blocking commit's flip_done wait (10 s in the kernel)
 
         def dequeue():
             commit_started.wait()
@@ -87,8 +88,9 @@ class LockCycleModel(unittest.TestCase):
             if defer_hotplug:
                 hotplug_work.set()
             else:
-                got = clientlist.acquire(timeout=0.5)   # drm_client_dev_hotplug() inside the dequeue work
-                result["hotplug_blocked"] = not got
+                t0 = time.monotonic()
+                got = clientlist.acquire(timeout=1.0)   # drm_client_dev_hotplug() inside the dequeue work
+                result["waited"] = time.monotonic() - t0
                 if got:
                     clientlist.release()
             # response 2: the flush fence
@@ -108,7 +110,7 @@ class LockCycleModel(unittest.TestCase):
 
     def test_synchronous_hotplug_in_the_dequeue_work_stalls_the_fence(self):
         r = self.run_model(defer_hotplug=False)
-        self.assertTrue(r["hotplug_blocked"])
+        self.assertGreaterEqual(r["waited"], 0.25, "the dequeue work sat behind the commit's lock")
         self.assertFalse(r["fence"], "the commit gave up before its fence: the mutual wait")
 
     def test_deferred_hotplug_signals_the_fence_and_still_runs(self):
