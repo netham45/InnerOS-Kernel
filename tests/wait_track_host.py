@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Host test of the runnable-wait tracker (kernel/arch/lkl/kernel/wait_track.c against tests/wait_track_stub): table protocol, probe window, sweep cursor, concurrency.
 
-    python3 tests/wait_track_host.py [--tsan]
+    python3 tests/wait_track_host.py
+
+The --tsan variant (test_tsan) only shows that every shared access of the tracker is a defined atomic access: the stub's smp_rmb() is an acquire load of an unrelated word, which TSAN
+accepts but which does not model the read-before-validate barrier of the real kernel (a compiler barrier on x86 TSO).  The ordering argument is in wait_track.c, not in that run.
 """
 from pathlib import Path
 import argparse
