@@ -132,7 +132,7 @@ class ThreadCPUFrameTests(unittest.TestCase):
         fixture = (
             'pf gpud 2 w=7 t=120 d=10 tid=2 a=1 b=2 c=3\n'
             f'pfb core w=7 n=1 abs {core_packed}\n'
-            'pfb core w=7 n=1 abs !!notbase64!!\n'
+            'pfb core w=7 n=1 abs abc\n'
             f'pfb core w=8 n=1 {core_packed}\n'
             'pf gpud win w=7 t0=100 t1=200 recs=1 dropped=0 stream=1 drop=-\n'
         )
