@@ -145,6 +145,7 @@ def expanded_counts(records, header):
 def virgl_window_summaries(records):
     """Window totals are not intervals and must never be attributed to frames."""
     locks = defaultdict(lambda: dict(acquisitions=0, wait_ns=0, hold_ns=0))
+    gpud_locks = defaultdict(lambda: dict(acquisitions=0, wait_ns=0, hold_ns=0))
     commands = defaultdict(lambda: dict(commands=0, duration_ns=0))
     nested = defaultdict(lambda: dict(commands=0, duration_ns=0, inclusive_of_parent=True))
     for r in records:
@@ -157,11 +158,16 @@ def virgl_window_summaries(records):
             key = f'{r.a:#x}'
             commands[key]['commands'] += r.b
             commands[key]['duration_ns'] += r.c
+        elif r.kind == 'GPUD_LOCK_SUMMARY':
+            key = f'{r.a >> 32}:{r.a & U32}'  # lock class : connection
+            gpud_locks[key]['acquisitions'] += r.tid
+            gpud_locks[key]['wait_ns'] += r.b
+            gpud_locks[key]['hold_ns'] += r.c
         elif r.kind == 'VIRGL_RING_NESTED_CMD_SUMMARY':
             key = f'{r.a:#x}'
             nested[key]['commands'] += r.b
             nested[key]['duration_ns'] += r.c
-    return dict(locks=dict(locks), ring_commands=dict(commands),
+    return dict(locks=dict(locks), gpud_locks=dict(gpud_locks), ring_commands=dict(commands),
                 nested_ring_commands=dict(nested))
 
 
@@ -665,7 +671,6 @@ def clock_map(clocks, clock):
 
     return convert
 
-
 @dataclass(frozen=True)
 class Frame:
     window: int
@@ -673,6 +678,7 @@ class Frame:
     start: int
     end: int
     boundary: Record
+    source: str = 'core_scanout_callback'
 
 
 def interval_error(display_ns, game_ns, tolerance):
@@ -1106,7 +1112,41 @@ class WindowIndex:
         return '[unmapped]', r.a
 
 
-def sampled_frames(index):
+BOUNDARY_SOURCES = {
+    'flush': 'core_virtio_flush',
+    'atomic': 'core_drm_atomic',
+    'callback': 'core_scanout_callback',
+}
+
+
+def boundary_points(index, source, lo, hi, retained):
+    """(time, frame id, identity, record) for one explicit present-boundary source.
+
+    callback: GPU_FRAME_STAGE callback (stage 7) of a core scanout.
+    flush:    guest virtio-gpu RESOURCE_FLUSH; identity is (resource, control
+              queue sequence). The local scanout ID is linked only through the
+              wire fence shared with GPU_FRAME_MEMBER; otherwise it is negative.
+    atomic:   guest DRM atomic commit that installs a non-zero framebuffer on
+              at least one plane; identity is the commit cookie.
+    Sources are never substituted for one another's stages."""
+    def inside(r):
+        return lo <= r.t < hi and r.t <= retained
+    if source == 'callback':
+        return [(r.t, r.a, r.a, r) for r in index.kind['GPU_FRAME_STAGE']
+                if r.b == 7 and inside(r)]
+    if source == 'flush':
+        linked = {m.c: m.a for m in index.kind['GPU_FRAME_MEMBER'] if m.c}
+        return [(r.t, linked.get(r.c) or -(r.b + 1), (r.a, r.b), r)
+                for r in index.kind['DRM_RESOURCE_FLUSH'] if inside(r)]
+    if source == 'atomic':
+        installs = {r.a for r in index.kind['DRM_ATOMIC_PLANE'] if r.c & U32}
+        return [(r.t, -((r.a & 0x7fffffff) + 1), r.a, r)
+                for r in index.kind['DRM_ATOMIC'] if r.a in installs and inside(r)]
+    raise ValueError(f'unknown frame boundary source {source}')
+
+
+def sampled_frames(index, source):
+    """Frames between consecutive unique present events of ONE explicit source."""
     bounds = index.win.core_bounds
     if bounds is None:
         return []
@@ -1114,15 +1154,33 @@ def sampled_frames(index):
     headers = index.win.layer_headers.values()
     lo = max(lo, max(h['aligned_t0'] for h in headers))
     hi = min(hi, min(h['aligned_t1'] for h in headers))
-    retained = index.win.budget_end
-    callbacks = [r for r in index.kind['GPU_FRAME_STAGE'] if r.b == 7 and
-                 lo <= r.t < hi and r.t <= retained]
-    # A callback can complete a frame that started before the active window.
+    # Boundary events come from core; another layer's loss only lowers that
+    # layer's per-frame coverage (reported), it does not delete core's frames.
+    retained = index.win.layer_headers['core']['retained_t1']
+    # A present event can complete a frame that started before the active window.
     # It is a usable left boundary, but not a full measured interval itself.
-    ids = Counter(r.a for r in callbacks)
-    return [Frame(index.win.id, right.a, left.t, right.t, right)
-            for left, right in zip(callbacks, callbacks[1:])
-            if left.t < right.t and ids[left.a] == 1 and ids[right.a] == 1]
+    points = boundary_points(index, source, lo, hi, retained)
+    keys = Counter(p[2] for p in points)
+    return [Frame(index.win.id, right[1], left[0], right[0], right[3], BOUNDARY_SOURCES[source])
+            for left, right in zip(points, points[1:])
+            if left[0] < right[0] and keys[left[2]] == 1 and keys[right[2]] == 1]
+
+
+def choose_boundary(indexes, requested):
+    """One boundary family for the whole capture; frames of different lifecycles
+    (flush, atomic commit, scanout callback) are never mixed or substituted."""
+    live = [index for index in indexes if index is not None]
+    counts = {source: sum(len(sampled_frames(index, source)) for index in live)
+              for source in BOUNDARY_SOURCES}
+    if requested != 'auto':
+        return requested, counts
+    # Guest present first (flush, then atomic commit); the scanout callback is
+    # the compositor-side completion and is chosen only when no guest present
+    # event yields a frame interval.
+    for source in BOUNDARY_SOURCES:
+        if counts[source]:
+            return source, counts
+    return None, counts
 
 
 def overlaps(r, frame):
@@ -2631,7 +2689,7 @@ def clipped_frontend(gpu, frame):
     index = gpu.index
     rows = [r for k, records in index.kind.items() if k.startswith(('GPUD_', 'VIRGL_', 'RADV_'))
             for r in records if overlaps(r, frame) and k not in
-            ('RADV_GPU_LATE', 'VIRGL_LOCK_SUMMARY', 'VIRGL_RING_CMD_SUMMARY',
+            ('RADV_GPU_LATE', 'VIRGL_LOCK_SUMMARY', 'GPUD_LOCK_SUMMARY', 'VIRGL_RING_CMD_SUMMARY',
              'VIRGL_RING_NESTED_CMD_SUMMARY', 'VIRGL_LANE_DRAIN')]
     for r in index.kind['RADV_GPU_LATE']:
         if r.b < frame.end and r.c > frame.start:
@@ -2733,7 +2791,168 @@ def host_telemetry(records):
     return report
 
 
-def per_frame(index, gpu, host_data, waits, tokens, frame, game, symbolizer):
+# Per-frame layer table. Each layer is the wall-clock UNION of its span classes
+# inside the frame (first matching prefix wins), so a layer never double-counts
+# its own overlaps; layers overlap each other and must not be added together.
+LAYER_SPAN_PREFIXES = (
+    ('waits_paging', ('drm.exec_wait', 'core.wait.', 'blk.', 'mem.', 'mem_', 'fault')),
+    ('guest_submit', ('drm.exec', 'drm.ioctl', 'drm.atomic')),
+    ('transport', ('guest.vq', 'guest.virtqueue', 'core.inbox', 'core.doorbell', 'core.defer',
+                   'core.irq', 'core.used_publish', 'core.vq_lock', 'core.answer', 'drm.vq',
+                   'gpu_vtest_', 'gpu_bell', 'gpu_event')),
+    ('core_device', ('core.command_total', 'core.execution_observed', 'core.worker_job')),
+    ('gpu', ('radv.gpu',)),
+    ('radv_cpu', ('radv.',)),
+    ('gpud', ('gpud.', 'virgl.')),
+    ('present', ('present.',)),
+)
+VKD3D_PC = re.compile(r'vkd3d', re.I)
+VENUS_PC = re.compile(r'vulkan_virtio|vulkan_venus|virtio_icd|libvn_|venus', re.I)
+# Kinds the core emits only for threads of its pf_targets processes.
+TARGET_KINDS = frozenset(('SYS_CALL', 'SYS_USER', 'TOKEN_SPAN', 'WAIT_OUT', 'PC', 'PC_ENTRY'))
+
+
+def target_tgids(index, game_comm):
+    """Guest processes the core profiled (its runtime pf_targets), optionally narrowed."""
+    threads = index.win.threads
+    tgids = {threads[r.tid]['tgid'] for r in index.win.records
+             if r.layer == 'core' and r.kind in TARGET_KINDS and r.tid in threads}
+    if game_comm is None:
+        return tgids
+    return {tgid for tgid in tgids if any(game_comm.search(str(t.get('comm', '')))
+                                          for t in threads.values() if t['tgid'] == tgid)}
+
+
+LAYER_COLUMNS = (
+    ('frame', lambda f: f['scanout_ms']),
+    ('tgt_cpu', lambda f: (f['layers']['target'] or {}).get('cpu_ms')),
+    ('vkd3d', lambda f: (f['layers']['target'] or {}).get('vkd3d_ms')),
+    ('venus_enc', lambda f: (f['layers']['target'] or {}).get('venus_encode_ms')),
+    ('tgt_offcpu', lambda f: (f['layers']['target'] or {}).get('off_cpu_ms_max_thread')),
+    ('submit', lambda f: f['layers']['wall_union_ms']['guest_submit']),
+    ('transport', lambda f: f['layers']['wall_union_ms']['transport']),
+    ('core_dev', lambda f: f['layers']['wall_union_ms']['core_device']),
+    ('gpud', lambda f: f['layers']['wall_union_ms']['gpud']),
+    ('radv_cpu', lambda f: f['layers']['wall_union_ms']['radv_cpu']),
+    ('gpu', lambda f: f['layers']['wall_union_ms']['gpu']),
+    ('gpu_busy', lambda f: f['layers']['wall_union_ms']['gpu_busy_observed']),
+    ('wait_paging', lambda f: f['layers']['wall_union_ms']['waits_paging']),
+    ('present', lambda f: f['layers']['wall_union_ms']['present']),
+)
+
+
+def layer_summary(frames):
+    rows = {}
+    for name, get in LAYER_COLUMNS:
+        values = sorted(v for v in (get(f) for f in frames) if v is not None)
+        if values:
+            rows[name] = dict(n=len(values), p50_ms=round(statistics.median(values), 4),
+                              p95_ms=values[ceil(.95 * len(values)) - 1], max_ms=values[-1])
+    return rows
+
+
+def print_layer_table(report):
+    frames = report['frames']
+    b = report['boundary']
+    print(f"\nFrame boundary: {b['source'] or 'UNAVAILABLE'}; frames available per family: "
+          f"{b['candidates']}")
+    if not frames:
+        return
+    print('Per-frame layer breakdown, ms. Each cell is one layer\'s wall-clock union inside the '
+          'frame; layers overlap and are NOT additive. "-" = not observed (never zero). '
+          'tgt_* = threads of the core-profiled target processes (on-CPU; vkd3d/venus_enc split '
+          'by PC-sample share); tgt_offcpu = worst thread off-CPU wait; cov = share of the frame '
+          'covered by retained records core/gpud/comp; PART = a layer\'s window arrived incomplete.')
+    names = [n for n, _ in LAYER_COLUMNS]
+    print(f"{'window/id':>12} " + ' '.join(f'{n:>11}' for n in names) + '  cov c/g/p  delivery')
+    for f in frames:
+        cells = []
+        for _, get in LAYER_COLUMNS:
+            v = get(f)
+            cells.append(f'{"-":>11}' if v is None else f'{v:11.3f}')
+        cov = f['coverage']
+        covtxt = '/'.join(f"{cov.get(l, 0) * 100:3.0f}" for l in LAYERS)
+        print(f"{str(f['window']) + '/' + str(f['scanout']):>12} " + ' '.join(cells) +
+              f'  {covtxt}  ' + ('PART' if f['partial'] else 'full'))
+
+
+def print_layer_summary(report):
+    stats = layer_summary(report['frames'])
+    if not stats:
+        return
+    print('\nLayer summary over frames (p50/p95/max ms; n = frames where the layer was observed):')
+    for name, row in stats.items():
+        print(f"  {name:12} n={row['n']:5} p50={row['p50_ms']:9.3f} p95={row['p95_ms']:9.3f} "
+              f"max={row['max_ms']:9.3f}")
+
+
+
+
+def layer_spans_ms(spans, frame):
+    parts = defaultdict(list)
+    for span in spans:
+        for layer, prefixes in LAYER_SPAN_PREFIXES:
+            if span.label.startswith(prefixes):
+                lo, hi = clipped(span.start, span.end, frame)
+                if lo < hi:
+                    parts[layer].append((lo, hi))
+                break
+    return {layer: milliseconds(union_ns(parts[layer])) if parts[layer] else None
+            for layer, _ in LAYER_SPAN_PREFIXES}
+
+
+def game_layer(guest, tgids):
+    """Target-process threads: on-CPU time split by PC samples (statistical)."""
+    if not tgids:
+        return None
+    cpu = vkd3d = venus = unsplit = 0.0
+    pcs = off_cpu_max = 0
+    observed = []
+    for tid, row in guest.items():
+        if row.get('tgid') not in tgids:
+            continue
+        host = row.get('host_cpu') or {}
+        ms = host.get('on_cpu_ms')
+        if ms is None:
+            parts = [row.get(k) for k in ('user_statclock_ms', 'syscall_handler_running_ms')]
+            ms = sum(p for p in parts if p is not None) if any(p is not None for p in parts) else None
+        off = sum(v for k, v in row.get('spans_ms', {}).items() if k.startswith('off_cpu.'))
+        off_cpu_max = max(off_cpu_max, off)
+        if ms is None:
+            continue
+        observed.append(tid)
+        cpu += ms
+        labels = row.get('user_pc') or {}
+        total = sum(labels.values())
+        if str(row.get('comm', '')).startswith('vkd3d'):
+            vkd3d += ms
+        elif total:
+            pcs += total
+            vkd3d += ms * sum(n for k, n in labels.items() if VKD3D_PC.search(k)) / total
+            venus += ms * sum(n for k, n in labels.items() if VENUS_PC.search(k)) / total
+        else:
+            unsplit += ms
+    split = pcs > 0 or vkd3d > 0
+    return dict(tgids=sorted(tgids), threads_observed=len(observed), cpu_ms=round(cpu, 4),
+                vkd3d_ms=round(vkd3d, 4) if split else None,
+                venus_encode_ms=round(venus, 4) if split else None,
+                other_ms=round(cpu - vkd3d - venus - unsplit, 4) if split else None,
+                unsplit_ms=round(unsplit, 4),
+                pc_samples=pcs, off_cpu_ms_max_thread=round(off_cpu_max, 4),
+                basis='threads of processes the core profiled (pf_targets); on-CPU = HCPU sampled '
+                      'runtime (else statclock+handler); vkd3d/venus split by PC-sample share per '
+                      'thread (statistical, needs DSO names in VMA paths or --symbols); '
+                      'unsplit = no PC samples')
+
+
+def layer_breakdown(spans, frame, guest, tgids, utilization, frontend):
+    layers = layer_spans_ms(spans, frame)
+    layers['gpu_busy_observed'] = utilization.get('observed_busy_ms')
+    layers['venus_ring_bytes'] = sum(frontend['venus_ring_bytes'].values()) or None
+    return dict(target=game_layer(guest, tgids), wall_union_ms=layers)
+
+
+def per_frame(index, gpu, host_data, waits, tokens, frame, game, symbolizer, game_comm=None):
     present, present_spans, path = present_frame(gpu, frame)
     host = host_frame(frame, index, host_data, tokens)
     guest = guest_frame(index, frame, waits, tokens, host, symbolizer)
@@ -2821,7 +3040,10 @@ def per_frame(index, gpu, host_data, waits, tokens, frame, game, symbolizer):
             if link['tid'] in guest:
                 guest[link['tid']].setdefault('linked_storage', []).append(
                     dict(disk=row['disk'], sequence=row['sequence'], method=link['method']))
-    return dict(window=frame.window, scanout=frame.id, t0=frame.start, t1=frame.end,
+    layers = layer_breakdown(scope_spans + command_spans + block_spans + present_spans +
+                             guest_vq_spans + frontend_intervals, frame, guest,
+                             target_tgids(index, game_comm), utilization, frontend)
+    return dict(window=frame.window, scanout=frame.id, t0=frame.start, t1=frame.end, layers=layers,
                 scanout_ms=milliseconds(elapsed), game_frame=game.id if game else None,
                 game_ms=milliseconds(game.duration) if game else None,
                 guest_threads=guest, host_cpu=host, commands=commands, guest_virtqueues=guest_vq,
@@ -2934,7 +3156,7 @@ def net_report(windows):
                 seconds=dict(sorted(seconds.items())))
 
 
-def print_text(report):
+def print_text(report, table_only=False):
     alignment = report['alignment']
     if report['net']['calls']:
         net = report['net']
@@ -2976,16 +3198,23 @@ def print_text(report):
             print(f"Window {wid} sampled gpud lane drains: {lane['samples']} / 64, "
                   f"estimated total={lane['estimated_ms']} ms; {lane['note']}")
         if window['delivery_incomplete']:
-            print(f'Window {wid}: excluded from frame budgets (incomplete delivery)')
+            print(f'Window {wid}: scored with partial delivery; see per-frame coverage'
+                  if window['scored'] else
+                  f'Window {wid}: excluded from frame budgets (core window header missing)')
         if window['geometry_mismatch']:
             print(f'Window {wid}: excluded from frame budgets (layer window geometry disagrees)')
         if window['clock_unavailable']:
             print(f'Window {wid}: excluded from frame budgets (missing shared clock anchors)')
-    for frame in report['frames']:
+    print_layer_table(report)
+    for frame in ([] if table_only else report['frames']):
         wid = frame['window']
         game = (f"game #{frame['game_frame']} {frame['game_ms']:.3f} ms"
                 if frame['game_ms'] is not None else 'game alignment unavailable')
-        print(f"\nFrame {wid}/{frame['scanout']}: {frame['scanout_ms']:.3f} ms scanout, {game}")
+        print(f"\nFrame {wid}/{frame['scanout']}: {frame['scanout_ms']:.3f} ms "
+              f"({frame['boundary_source']}), {game}"
+              + ('; PARTIAL DELIVERY ' + str({k: v['received'] / v['declared'] if v['declared'] else 1
+                                              for k, v in frame['delivery'].items()})
+                 if frame['partial'] else ''))
         for tid, row in sorted(frame['guest_threads'].items()):
             host = row.get('host_cpu') or {}
             print(f"  Guest {tid} {row.get('comm', '?')}: " +
@@ -3052,6 +3281,7 @@ def print_text(report):
         for leg in reversed(frame['critical_path']['segments']):
             print(f"    {leg['ms']:8.3f}  {leg['label']} [{leg['source']}]")
     agg = report['summary']
+    print_layer_summary(report)
     print(f"\nSummary: {agg['sampled_frames']} sampled scanouts; {agg['aligned_game_frames']} aligned "
           f"game frames; target {agg['target_ms']:.3f} ms")
     for section in ('components', 'observed_critical_components'):
@@ -3315,6 +3545,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('run_log', type=Path)
     parser.add_argument('frametimes', type=Path, nargs='?', help='omit for a scanout-only report')
+    parser.add_argument('--frame-boundary', choices=('auto', *BOUNDARY_SOURCES), default='auto',
+                        help='present event that cuts frames: flush (guest virtio-gpu '
+                             'RESOURCE_FLUSH), atomic (guest DRM atomic commit installing a '
+                             'framebuffer) or callback (core scanout callback). auto picks the '
+                             'first family, in that order, that yields frames anywhere in the '
+                             'capture; one family is used for the whole capture')
+    parser.add_argument('--table-only', action='store_true',
+                        help='text mode: print only the per-frame layer table and summary')
+    parser.add_argument('--game-comm', type=re.compile, default=None, metavar='REGEX',
+                        help='narrow the target-process layer to processes with a thread comm '
+                             'matching REGEX; default is every process the core profiled')
     parser.add_argument('--kernel', type=Path, default=kernel, help='matching kernel source checkout')
     parser.add_argument('--frontend', type=Path, default=kernel.parent / 'InnerOS-Frontend',
                         help='matching frontend source checkout')
@@ -3368,11 +3609,15 @@ def main():
         qualities = [win.quality() for win in ordered]
         incomplete = [not complete_layers(quality) for quality in qualities]
         geometry = [geometry_mismatch(quality) for quality in qualities]
-        indexes = [None if missing or mismatched or win.unanchored else WindowIndex(win)
-                   for win, missing, mismatched in zip(ordered, incomplete, geometry)]
-        cuts = [sampled_frames(index) if index is not None else [] for index in indexes]
+        core_absent = ['core' not in quality for quality in qualities]
+        indexes = [None if absent or mismatched or win.unanchored else WindowIndex(win)
+                   for win, absent, mismatched in zip(ordered, core_absent, geometry)]
+        boundary, boundary_counts = choose_boundary(indexes, args.frame_boundary)
+        cuts = [sampled_frames(index, boundary) if index is not None and boundary else []
+                for index in indexes]
         if not any(cuts):
-            warnings['no complete sampled scanout interval in a fully delivered window'] += 1
+            warnings['no present-boundary frame interval (core virtio flush, DRM atomic commit or '
+                     'scanout callback) in any scorable window'] += 1
         symbols = Symbolizer(args.symbols, args.kernel_symbols, warnings)
         clocks = [clock for win in ordered for clock in win.clocks]
         if game:
@@ -3387,6 +3632,7 @@ def main():
         window_info = []
         for win, index, quality, missing, mismatched, window_frames in zip(
                 ordered, indexes, qualities, incomplete, geometry, cuts):
+            scored = index is not None
             if mismatched:
                 warnings['window geometry mismatch; use matching PF_PERIOD_MS and PF_WINDOW_MS'] += 1
             for layer in LAYERS:
@@ -3399,7 +3645,7 @@ def main():
                          for layer in LAYERS}
             data = dict(window=win.id, quality=quality, clocks=win.clocks,
                         core_schema='packed' if win.packed_core else 'legacy' if 'core' in quality else None,
-                        delivery_incomplete=missing, geometry_mismatch=mismatched,
+                        delivery_incomplete=missing, geometry_mismatch=mismatched, scored=scored,
                         clock_unavailable=win.unanchored,
                         host_clocks=win.host_clocks, paths=win.paths, threads=win.threads,
                         native_threads=win.host_threads,
@@ -3423,10 +3669,23 @@ def main():
             waits = collect_waits(index)
             tokens = collect_tokens(index)
             for frame in window_frames:
-                frames.append(per_frame(index, gpu, host, waits, tokens, frame,
-                                        aligned.get((frame.window, frame.id)), symbols))
+                row = per_frame(index, gpu, host, waits, tokens, frame,
+                                aligned.get((frame.window, frame.id)), symbols, args.game_comm)
+                row['boundary_source'] = frame.source
+                row['delivery'] = {layer: dict(received=q['received'], declared=q['declared'],
+                                               dropped=q['dropped'], complete=not q['mismatch'])
+                                   for layer, q in quality.items()}
+                row['partial'] = missing
+                row['coverage'] = {
+                    layer: round(max(0, min(frame.end, h['retained_t1']) - frame.start)
+                                 / (frame.end - frame.start), 4)
+                    for layer, h in win.layer_headers.items()}
+                frames.append(row)
         report = dict(alignment=alignment, warnings=warnings, kinds=names, windows=window_info,
+                      boundary=dict(source=BOUNDARY_SOURCES.get(boundary), candidates={
+                          BOUNDARY_SOURCES[k]: v for k, v in boundary_counts.items()}),
                       frames=frames, summary=summary(frames, args.target_ms),
+                      layer_summary=layer_summary(frames),
                       net=net_report(ordered))
     except (OSError, ValueError, csv.Error) as exc:
         parser.exit(2, f'{parser.prog}: {exc}\n')
@@ -3434,7 +3693,7 @@ def main():
         json.dump(report, sys.stdout, ensure_ascii=True, allow_nan=False)
         print()
     else:
-        print_text(report)
+        print_text(report, args.table_only)
 
 
 if __name__ == '__main__':

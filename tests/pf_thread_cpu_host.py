@@ -196,6 +196,99 @@ class ThreadCPUFrameTests(unittest.TestCase):
 
 
 
+class FrameBoundaryLayerTests(unittest.TestCase):
+    @staticmethod
+    def index(records):
+        from types import SimpleNamespace
+        kind = {}
+        for r in records:
+            kind.setdefault(r.kind, []).append(r)
+        header = dict(aligned_t0=0, aligned_t1=1000, retained_t1=1000)
+        win = SimpleNamespace(id=7, core_bounds=(0, 1000), budget_end=1000,
+                              layer_headers=dict(core=header, gpud=dict(header),
+                                                 comp=dict(header)))
+        return SimpleNamespace(win=win, kind=__import__('collections').defaultdict(list, kind))
+
+    @staticmethod
+    def rec(kind, t, a=0, b=0, c=0, tid=1):
+        return pf.Record('core', kind, 7, t, t, tid, a, b, c)
+
+    def test_flush_frames_link_scanout_by_wire_fence_and_never_mix_sources(self):
+        index = self.index([
+            self.rec('DRM_RESOURCE_FLUSH', 100, 578, 10, 0xa6d),
+            self.rec('GPU_FRAME_MEMBER', 120, 0x181, 5, 0xa6d),
+            self.rec('DRM_RESOURCE_FLUSH', 300, 597, 11, 0xa74),
+            self.rec('GPU_FRAME_STAGE', 400, 0x181, 7),
+            self.rec('GPU_FRAME_STAGE', 500, 0x182, 7)])
+        frames = pf.sampled_frames(index, 'flush')
+        self.assertEqual([(f.start, f.end, f.source) for f in frames],
+                         [(100, 300, 'core_virtio_flush')])
+        self.assertLess(frames[0].id, 0)  # unlinked closing flush: no scanout identity
+        callback = pf.sampled_frames(index, 'callback')
+        self.assertEqual([(f.start, f.end, f.id, f.source) for f in callback],
+                         [(400, 500, 0x182, 'core_scanout_callback')])
+        self.assertEqual(pf.choose_boundary([index], 'auto')[0], 'flush')
+        self.assertEqual(pf.choose_boundary([index], 'callback')[0], 'callback')
+
+    def test_atomic_needs_installed_framebuffer_and_missing_source_is_unavailable(self):
+        index = self.index([
+            self.rec('DRM_ATOMIC', 100, 0xaaaa), self.rec('DRM_ATOMIC_PLANE', 100, 0xaaaa, 32, 5),
+            self.rec('DRM_ATOMIC', 200, 0xbbbb), self.rec('DRM_ATOMIC_PLANE', 200, 0xbbbb, 32, 0),
+            self.rec('DRM_ATOMIC', 300, 0xcccc), self.rec('DRM_ATOMIC_PLANE', 300, 0xcccc, 32, 6)])
+        self.assertEqual([(f.start, f.end) for f in pf.sampled_frames(index, 'atomic')],
+                         [(100, 300)])
+        empty = self.index([self.rec('DRM_RESOURCE_FLUSH', 100, 1, 1, 1)])
+        self.assertEqual(pf.choose_boundary([empty], 'auto')[0], None)
+
+    def test_core_loss_limits_boundaries_but_other_layer_loss_only_lowers_coverage(self):
+        index = self.index([self.rec('DRM_RESOURCE_FLUSH', t, 1, t, t) for t in (100, 300, 700)])
+        index.win.layer_headers['gpud']['retained_t1'] = 150
+        self.assertEqual(len(pf.sampled_frames(index, 'flush')), 2)
+        index.win.layer_headers['core']['retained_t1'] = 400
+        self.assertEqual(len(pf.sampled_frames(index, 'flush')), 1)
+
+    def test_layer_union_does_not_double_count_and_unobserved_is_none(self):
+        ms_ = pf.NS_MS
+        frame = pf.Frame(7, 1, 0, 100 * ms_, None)
+        spans = [pf.Span('core.inbox', 0, 60 * ms_, 's'),
+                 pf.Span('core.irq_notify', 40 * ms_, 80 * ms_, 's'),
+                 pf.Span('gpud.vtest_dispatch', 10 * ms_, 20 * ms_, 's'),
+                 pf.Span('radv.gpu', 50 * ms_, 500 * ms_, 's')]
+        ms = pf.layer_spans_ms(spans, frame)
+        self.assertEqual((ms['transport'], ms['gpud'], ms['gpu']), (80.0, 10.0, 50.0))
+        self.assertIsNone(ms['waits_paging'])
+
+    def test_target_layer_splits_cpu_by_pc_share_only_with_pc_samples(self):
+        guest = {1: dict(tgid=9, comm='game', host_cpu=dict(on_cpu_ms=10.0),
+                         user_pc={'/x/libvkd3d-proton.so+0x1': 3, '/x/game.exe+0x2': 1}),
+                 2: dict(tgid=9, comm='vkd3d_queue', host_cpu=dict(on_cpu_ms=2.0)),
+                 3: dict(tgid=9, comm='other', host_cpu=dict(on_cpu_ms=4.0)),
+                 4: dict(tgid=8, comm='kwin', host_cpu=dict(on_cpu_ms=99.0))}
+        row = pf.game_layer(guest, {9})
+        self.assertEqual((row['cpu_ms'], row['vkd3d_ms'], row['unsplit_ms']), (16.0, 9.5, 4.0))
+        self.assertEqual(pf.game_layer({3: guest[3]}, {9})['vkd3d_ms'], None)
+        self.assertIsNone(pf.game_layer(guest, set()))
+
+    def test_gpud_lock_summary_is_a_window_total_and_packed_frontend_lines_decode(self):
+        import base64
+        rows = [(1_000, 5, 0x1026, 3, (4 << 32) | 9, 700, 900),
+                (2_000, 7, 0x1000, 11, 1, 2, 3)]
+        data = b''
+        for row in rows:
+            for word in row:
+                while word >= 0x80:
+                    data += bytes([(word & 0x7f) | 0x80])
+                    word >>= 7
+                data += bytes([word])
+        kinds = {0x1026: 'GPUD_LOCK_SUMMARY', 0x1000: 'GPUD_VTEST_READ'}
+        got = pf.decode_packed('gpud', 5, 2, base64.b64encode(data).decode(), 0, kinds, True)
+        self.assertEqual([(r.kind, r.t, r.end, r.tid) for r in got],
+                         [('GPUD_LOCK_SUMMARY', 1_000, 1_005, 3), ('GPUD_VTEST_READ', 2_000, 2_007, 11)])
+        summary = pf.virgl_window_summaries(got)
+        self.assertEqual(summary['gpud_locks'],
+                         {'4:9': dict(acquisitions=3, wait_ns=700, hold_ns=900)})
+
+
 class NetworkPFTests(unittest.TestCase):
     def test_net_call_token_queue_poll_irq_and_disk_breakdown(self):
         def row(kind, start, end, tid=42, a=0, b=0, c=0):
