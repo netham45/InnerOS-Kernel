@@ -9,26 +9,35 @@ and the guest kernel ring through the same relay, session_ps5.c:158), so the mat
 The "[sec.usec]" kernel stamp inside a guest-console line is the guest clock; the outer ms is when the relay
 delivered it (guest lines are batched, so their outer time is >= the true time).
 
-Emitter formats (exact printf strings), file:line in ~/lkl-freebsd unless noted:
-  wakewd       core/entry/wakewd.c:85   "ps5: wakewd %s l=%u tid=%u %.15s obj=%llx age=%llu a=%llx b=%llx sg=%llu/%u/%llx rs=%d"
-               kinds word_lost timer_late mutex_lost sem_owed sem_granted (ww_kind, wakewd.c:75); age = ms.
-               (the "ok" line :105 and "rq" line :144 are summaries, not events, and are ignored)
-  runq_wait    core/entry/wakewd.c:194  "ps5: wakewd runq_wait l=%u tid=%u %.15s cpu=%u age=%llu tgid=%u"
-               (kernel/arch/lkl wait_track.c feeds it through lkl_host_wd; wait_track has no printk of its own)
-  irq-stuck    core/entry/lease.c:227   "ps5: irq-stuck cpu=%u age_ms=%llu owner=%llx ... irq_flags=%x held_ms=%llu pid=%d comm=%.16s"
-               (no irq number in the format: irq = irq_flags is not an irq line; the report keeps cpu and leaves irq empty)
-  frame-stall  core/dev/dev_gpu.c:987   "ps5: frame-stall fence=%llu img_seq=%u stage=%s age_ms=%llu total_ms=%llu"
-               continuation lines "ps5: frame-stall fence=%llu blocked: ..." :992 :1000 :1007 (kind blocked; :1007 has irq=%d);
-               core/dev/dev_gpu_wl.c:1403 "ps5: frame-stall  blocked: presenter is not the wayland one" (no fence; ignored)
-  virtgpu      kernel/drivers/gpu/drm/virtio/virtgpu_fence.c (commit 03c036f57), pr_warn
-               "virtgpu-fence-stall fence=%llu ctx=%llu age_ms=%llu ctrlq_work=%s ctrlq_run_ms=%llu" (+81 in that diff)
-               and "virtgpu-fence-stall ctrlq dequeue worker %s/%d state=%u blocked at:" (kind worker).
-               REACHES 9530: guest printk -> ttyLKL0 console -> compositor guest-console relay -> "guest-console: [   s.us] virtgpu-fence-stall ..."
-               (also duplicated by the guest-process journald copy "bazzite kernel: ..."; those copies are skipped here).
-  compositor   ~/ps5_wayland commit 7e308a9b6, ps5log():
-               backend.c  "frame-stall videoout commit_seq=%u flip_seq=%llu index=%u stage=%s age_ms=%llu flip_deferred=%d ... waiting_on=%s"
-               zc_scanout.c "frame-stall seq=%u handle=%llx stage=%s age_ms=%llu output_commit_seq=%u ... waiting_on=%s"
-               (no "ps5: " prefix: that is how they differ from the core's frame-stall)
+Emitter formats (literal printf strings; file:line in ~/lkl-freebsd unless noted; ww_kind = word_lost timer_late mutex_lost sem_owed sem_granted):
+  core/entry/wakewd.c:85
+    "ps5: wakewd %s l=%u tid=%u %.15s obj=%llx age=%llu a=%llx b=%llx sg=%llu/%u/%llx rs=%d\\n"
+  core/entry/wakewd.c:194 (runq_wait; fed by kernel/arch/lkl/kernel/wait_track.c, which prints nothing itself)
+    "ps5: wakewd runq_wait l=%u tid=%u %.15s cpu=%u age=%llu tgid=%u\\n"
+  (wakewd.c:105 "ps5: wakewd ok ..." and :144 "ps5: wakewd rq ..." are summaries; ignored)
+  core/entry/lease.c:227 (no irq number exists in the format; irq stays empty, cpu is kept)
+    "ps5: irq-stuck cpu=%u age_ms=%llu owner=%llx count=%llu sleepers=%llu handoffs=%llu events=%llx carrier=%llx irq_flags=%x held_ms=%llu pid=%d comm=%.16s\\n"
+  core/dev/dev_gpu.c:987
+    "ps5: frame-stall fence=%llu img_seq=%u stage=%s age_ms=%llu total_ms=%llu\\n"
+  core/dev/dev_gpu.c:992
+    "ps5: frame-stall fence=%llu blocked: scanout connected=%d bound=%u pending_flush=%d writers=%d infl_idx=%d infl_due_ms=%llu wait_due_ms=%llu rb_state=%u | lkl-gpu worker runstate=%d timed_kick_wait=%u last_pass_ms=%llu in_service=%d\\n"
+  core/dev/dev_gpu.c:1000
+    "ps5: frame-stall fence=%llu blocked: completion order tl0_head_fence=%llu (a flush behind an earlier unanswered fenced job of the device-wide timeline)\\n"
+  core/dev/dev_gpu.c:1007 (the only emitter with an irq number)
+    "ps5: frame-stall fence=%llu blocked: guest has not finished with the answer: ctrlq used_idx=%u (answer at %u) used_event=%u avail_idx=%u int_status=0x%x irq_unacked_ms=%llu irq=%d\\n"
+  core/dev/dev_gpu_wl.c:1403 (no fence; ignored)
+    "ps5: frame-stall  blocked: presenter is not the wayland one\\n"
+  kernel/drivers/gpu/drm/virtio/virtgpu_fence.c:233 (commit 03c036f57, pr_warn)
+    "virtgpu-fence-stall fence=%llu ctx=%llu age_ms=%llu ctrlq_work=%s ctrlq_run_ms=%llu\\n"
+  kernel/drivers/gpu/drm/virtio/virtgpu_fence.c:240 (kind worker)
+    "virtgpu-fence-stall ctrlq dequeue worker %s/%d state=%u stack (running or blocked: read the top frame):\\n"
+    Reaches 9530: guest printk -> ttyLKL0 -> compositor guest-console relay (session_ps5.c:158); the guest-process
+    "bazzite kernel:" journald copies are skipped to avoid double counting.
+  ~/ps5_wayland commit 7e308a9b6, ps5log(), no "ps5: " prefix (that distinguishes them from the core's frame-stall):
+    compositor/src/backend/ps5/backend.c:872
+    "frame-stall videoout commit_seq=%u flip_seq=%llu index=%u stage=%s age_ms=%llu flip_deferred=%d done_outstanding=%d done_seq=%u render_point=%llu waiting_on=%s"
+    compositor/src/backend/ps5/zc_scanout.c:651
+    "frame-stall seq=%u handle=%llx stage=%s age_ms=%llu output_commit_seq=%u min_commit_seq=%u render_seq=%u active=%d render_inflight=%d waiting_on=%s"
 """
 import argparse
 import collections
