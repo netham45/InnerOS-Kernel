@@ -143,6 +143,8 @@ gpu_trace_outstanding(struct gpu_dev *g, u32 outst, const struct dev_vq_peek *pk
 {
     struct gpu_job *hj;
     struct { u32 id, n; } dqc[4] = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
+    struct { u32 id, n; } dqo = {0, 0};
+    u32 dqf = 0;
     u32 dq = 0, inq = 0, stp = 0, ringp = 0, vsj = 0, ret = 0, retf = 0, retp = 0, anc = 0, tl0 = 0, scw = 0, ci, ri;
 
     for (ci = 0; ci < GPU_CTX_TABLE; ci++) {
@@ -150,6 +152,18 @@ gpu_trace_outstanding(struct gpu_dev *g, u32 outst, const struct dev_vq_peek *pk
 
         if (hc->state != GC_LIVE)
             continue;
+        {
+            u32 qn = 0;
+
+            for (hj = hc->dq_head; hj != NULL; hj = hj->next) {
+                qn++;
+                dqf += hj->hdr.ctx_id != 0 && hj->hdr.ctx_id != hc->id;     /* parked in ANOTHER context's queue (share / lifetime rules), not behind its own */
+            }
+            if (qn > dqo.n) {
+                dqo.id = hc->id;
+                dqo.n = qn;
+            }
+        }
         for (hj = hc->dq_head; hj != NULL; hj = hj->next) {
             u32 k;
 
@@ -187,9 +201,9 @@ gpu_trace_outstanding(struct gpu_dev *g, u32 outst, const struct dev_vq_peek *pk
         scw++;
     for (hj = g->sc.infl_head; hj != NULL; hj = hj->snext)
         scw++;
-    lkl_printf("ps5: gpu ctrlq outstanding=%u (avail=%u last_avail=%u used=%u) held: dq=%u status_pending=%u vs_jobs=%u ring_jobs=%u inbox=%u retire_pending=%u held_retirements=%u retire_parked=%u anchor_parked=%u tl0=%u sc=%u dq_by_ctx=%u:%u,%u:%u,%u:%u,%u:%u\n",
+    lkl_printf("ps5: gpu ctrlq outstanding=%u (avail=%u last_avail=%u used=%u) held: dq=%u status_pending=%u vs_jobs=%u ring_jobs=%u inbox=%u retire_pending=%u held_retirements=%u retire_parked=%u anchor_parked=%u tl0=%u sc=%u dq_by_ctx=%u:%u,%u:%u,%u:%u,%u:%u dq_foreign=%u longest_queue_owner=%u:%u\n",
                outst, pk->avail_idx, pk->last_avail, pk->used_idx, dq, stp, vsj, ringp, inq, ret, retf, retp, anc, tl0, scw,
-               dqc[0].id, dqc[0].n, dqc[1].id, dqc[1].n, dqc[2].id, dqc[2].n, dqc[3].id, dqc[3].n);
+               dqc[0].id, dqc[0].n, dqc[1].id, dqc[1].n, dqc[2].id, dqc[2].n, dqc[3].id, dqc[3].n, dqf, dqo.id, dqo.n);
 }
 
 static void
