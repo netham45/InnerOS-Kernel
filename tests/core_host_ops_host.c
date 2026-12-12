@@ -3142,6 +3142,7 @@ static void wd_scan(struct wd_cap *cap, struct lkl_host_wd_stats *st, unsigned m
 struct wd_wctx {
     lkl_u32 w;
     lkl_u32 ms;
+    int delay_ms;                       /* this waiter's thread returns from its sleep this late (mock_resume_delay_tls_ms) */
     int rc, done;
     struct lkl_sem *s;
     struct lkl_mutex *m;
@@ -3150,14 +3151,18 @@ static void wd_word_waiter(void *p)
 {
     struct wd_wctx *c = p;
 
+    mock_resume_delay_tls_ms = c->delay_ms;
     c->rc = lkl_host_wait_ms(&c->w, 0, c->ms);
+    mock_resume_delay_tls_ms = 0;
     __atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
 }
 static void wd_sem_waiter(void *p)
 {
     struct wd_wctx *c = p;
 
+    mock_resume_delay_tls_ms = c->delay_ms;
     ops->sem_down(c->s);
+    mock_resume_delay_tls_ms = 0;
     __atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
 }
 static void wd_mutex_waiter(void *p)
@@ -3302,9 +3307,9 @@ static void test_wake_watch(void)
     memset(&cap, 0, sizeof(cap));
     memset(&c, 0, sizeof(c));
     c.ms = 20000;
+    c.delay_ms = 500;
     t = ops->thread_create(wd_word_waiter, &c);
     sleep_ms(40);
-    __atomic_store_n(&mock_resume_delay_ms, 500, __ATOMIC_RELAXED);
     __atomic_store_n(&c.w, 1, __ATOMIC_SEQ_CST);
     lkl_host_wake(&c.w);
     sleep_ms(80);
@@ -3314,13 +3319,13 @@ static void test_wake_watch(void)
     CHECK(cap.ev[0].sig_same_chan == 1 && cap.ev[0].sig_n == 1 && cap.ev[0].sig_td != NULL && cap.ev[0].sig_age_ns > 0 && cap.ev[0].sig_age_ns < 400000000ull);
     CHECK(wait_for(wd_done, &c, 3000) && c.rc == 0);
     CHECK(ops->thread_join(t) == 0);
-    __atomic_store_n(&mock_resume_delay_ms, 0, __ATOMIC_RELAXED);
+
 
     /* LATE TIMER: a 40 ms timed sleep whose thread only runs 500 ms later */
     memset(&cap, 0, sizeof(cap));
     memset(&c, 0, sizeof(c));
     c.ms = 40;
-    __atomic_store_n(&mock_resume_delay_ms, 500, __ATOMIC_RELAXED);
+    c.delay_ms = 500;
     t = ops->thread_create(wd_word_waiter, &c);
     for (i = 0; i < 60 && cap.n == 0; i++) {                    /* poll: a slow (sanitized) run starts the thread late */
         sleep_ms(25);
@@ -3329,7 +3334,7 @@ static void test_wake_watch(void)
     CHECK(cap.n >= 1 && cap.ev[0].kind == LKL_HOST_WD_TIMER_LATE && cap.ev[0].a >= 30000000ull);
     CHECK(wait_for(wd_done, &c, 3000) && c.rc == 2);
     CHECK(ops->thread_join(t) == 0);
-    __atomic_store_n(&mock_resume_delay_ms, 0, __ATOMIC_RELAXED);
+
 
     /* SEM_OWED: units on a semaphore that has a queued waiter (an up() that raised the count and never granted) */
     memset(&cap, 0, sizeof(cap));
@@ -3355,10 +3360,11 @@ static void test_wake_watch(void)
     memset(&cap, 0, sizeof(cap));
     memset(&c, 0, sizeof(c));
     c.s = ops->sem_alloc(0);
+    c.delay_ms = 500;
     t = ops->thread_create(wd_sem_waiter, &c);
     CHECK(wait_until_waiters(c.s, 1));
     sleep_ms(40);
-    __atomic_store_n(&mock_resume_delay_ms, 500, __ATOMIC_RELAXED);
+
     ops->sem_up(c.s);
     sleep_ms(90);
     wd_scan(&cap, &st, 30, 2, 0, 0);
@@ -3366,7 +3372,7 @@ static void test_wake_watch(void)
     CHECK(cap.ev[0].age_ns >= 30000000ull && cap.ev[0].sig_same_chan == 1 && cap.ev[0].sig_td != NULL && cap.ev[0].sig_n >= 1);
     CHECK(wait_for(wd_done, &c, 3000));
     CHECK(ops->thread_join(t) == 0);
-    __atomic_store_n(&mock_resume_delay_ms, 0, __ATOMIC_RELAXED);
+
     ops->sem_free(c.s);
 
     /* MUTEX_LOST: the owner released (state 0) and never woke the sleeper */
