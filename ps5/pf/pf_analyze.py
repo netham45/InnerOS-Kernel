@@ -3068,6 +3068,241 @@ def complete_layers(quality):
     return all(layer in quality and not quality[layer]['mismatch'] for layer in LAYERS)
 
 
+SYSCALL_NAMES = {
+    0: 'read', 1: 'write', 2: 'open', 3: 'close', 4: 'stat', 5: 'fstat', 7: 'poll',
+    8: 'lseek', 9: 'mmap', 10: 'mprotect', 11: 'munmap', 12: 'brk', 16: 'ioctl',
+    17: 'pread64', 18: 'pwrite64', 19: 'readv', 20: 'writev', 23: 'select',
+    24: 'sched_yield', 25: 'mremap', 28: 'madvise', 35: 'nanosleep', 39: 'getpid',
+    41: 'socket', 42: 'connect', 43: 'accept', 44: 'sendto', 45: 'recvfrom',
+    46: 'sendmsg', 47: 'recvmsg', 56: 'clone', 59: 'execve', 72: 'fcntl', 74: 'fsync',
+    89: 'readlink', 202: 'futex', 217: 'getdents64', 228: 'clock_gettime',
+    230: 'clock_nanosleep', 232: 'epoll_wait', 233: 'epoll_ctl', 257: 'openat',
+    262: 'newfstatat', 270: 'pselect6', 271: 'ppoll', 281: 'epoll_pwait',
+    290: 'eventfd2', 318: 'getrandom', 435: 'clone3', 441: 'epoll_pwait2',
+}
+# Layers carry these kinds as one-line spans; reported per window by total/max.
+CRASH_CORE_SPANS = ('MEM_FAULT', 'MEM_SWAP_FAULT', 'MEM_SWAP_READ', 'MEM_SWAP_WRITE',
+                    'MEM_RECLAIM', 'MEM_KSWAPD', 'MEM_BLK_QUEUE', 'GPU_VENUS_CMD',
+                    'GPU_JOB_ENQUEUE', 'GPU_RETIRE_HELD', 'GPU_WORKER', 'DRM_IOCTL',
+                    'DRM_ATOMIC', 'DRM_EXEC', 'HOST_MUTEX_WAIT', 'IRQ_PUMP', 'NET_CALL')
+CRASH_RADV = ('RADV_SUBMIT', 'RADV_GPU', 'RADV_GPU_LATE', 'RADV_GPU_MISSING', 'RADV_LOCK_WAIT',
+              'RADV_LOCK_HOLD', 'RADV_QUEUE_BACKLOG', 'RADV_DEP_WAIT', 'RADV_RING_WAIT',
+              'RADV_VK_SUBMIT', 'RADV_BO_ALLOC', 'RADV_COPY', 'RADV_FLUSH', 'RADV_KICK',
+              'RADV_COMPILE', 'RADV_CACHE')
+CRASH_VENUS = ('VIRGL_LOCK', 'VIRGL_RING_CMD', 'VIRGL_QUEUE_SUBMIT', 'VIRGL_VENUS_READ_LEASE',
+               'VIRGL_VENUS_GATE_WAIT', 'VIRGL_RING_SEQNO_WAIT', 'VIRGL_VQ_SEQNO_WAIT',
+               'VIRGL_FENCE_WAIT', 'VIRGL_LANE_DRAIN', 'GPUD_VTEST_READ', 'GPUD_VTEST_DISPATCH',
+               'GPUD_VTEST_REPLY', 'GPUD_LOCK', 'GPUD_SUBMIT_BATCH', 'GPUD_FENCE_WAKE',
+               'GPUD_FENCE_RETIRE', 'GPUD_WAIT_LATENCY', 'GPUD_FENCE_LATENCY',
+               'GPUD_BLOB_CREATE', 'GPUD_BLOB_MAP', 'GPUD_BLOB_IMPORT')
+GPUD_LOCK_CLASSES = '1 client,2 owner,3 idle,4 VirGL,5 blob,6 io,7 registry,8 fence,9 control,10 clients,11 venus metrics'
+
+
+def crash_window_ids(spec, windows):
+    """`last:N` selects the N newest windows; otherwise a comma list of ids."""
+    if spec.startswith('last:'):
+        count = int(spec[5:])
+        if count < 1:
+            raise ValueError('--crash last:N needs N >= 1')
+        return sorted(windows)[-count:]
+    ids = [int(x) for x in spec.split(',') if x]
+    missing = [i for i in ids if i not in windows]
+    if missing:
+        raise ValueError(f'--crash: no such window {missing}')
+    return ids
+
+
+def crash_report(windows, ids, topn=6, out=print):
+    """Forensic per-window digest of what was running; one block per window id.
+
+    Headerless core windows (crash before the header) are included through
+    Window.orphans. PC samples are ranked only when their valid bit is set.
+    """
+    guests = {}
+    for win in windows.values():
+        guests.update(win.threads)
+        for r in [*win.records, *(x for v in win.orphans.values() for x in v)]:
+            if r.layer == 'core' and r.kind == 'THR' and r.tid:
+                guests[r.tid] = dict(tgid=r.a & U32, btid=r.a >> 32, comm=thread_name(r.b, r.c))
+    by_btid = {v['btid']: (g, v) for g, v in guests.items()}
+
+    def gname(tid):
+        v = guests.get(tid)
+        return f'{v["comm"]}[g{tid}/tgid{v["tgid"]}]' if v else f'g{tid}?'
+
+    def bname(btid):
+        found = by_btid.get(btid)
+        return f'{found[1]["comm"]}[g{found[0]}/b{btid}]' if found else f'b{btid}?'
+
+    def table(title, rows):
+        if rows:
+            out(f'    {title}')
+            for row in rows[:topn]:
+                out(f'      {row}')
+
+    def spans(records, kind):
+        picked = [r for r in records if r.kind == kind]
+        if picked:
+            return (f'{kind}: n={len(picked)} total={sum(r.end - r.t for r in picked) / NS_MS:.2f}ms '
+                    f'max={max(r.end - r.t for r in picked) / NS_MS:.2f}ms')
+
+    for wid in ids:
+        win = windows[wid]
+        recs = defaultdict(list)
+        for r in win.records:
+            recs[r.layer].append(r)
+        for layer, rows in win.orphans.items():
+            recs[layer].extend(rows)
+        headers = win.layer_headers
+        out(f'=== window {wid}: headers={sorted(headers) or "none"} '
+            f'headerless-core-records={len(win.orphans.get("core", ()))} ===')
+        for layer in LAYERS:
+            header = headers.get(layer)
+            if header:
+                out(f'  [{layer}] declared={header["recs"]} received={len(recs[layer])} '
+                    f'dropped={header["dropped"]} t0={header["t0"]} '
+                    f'drops={dict(win.drops[layer]) or "-"}')
+            else:
+                out(f'  [{layer}] NO HEADER received={len(recs[layer])}')
+        core = recs['core']
+        counts = Counter(r.kind for r in core)
+        out('  core kinds: ' + ', '.join(f'{k}={v}' for k, v in counts.most_common(14)))
+        # core profiler
+        samples = [r for r in core if r.kind == 'PC']
+        valid = [r for r in samples if r.b & 1]
+        vmas = defaultdict(list)
+        for r in core:
+            if r.kind == 'VMA':
+                vmas[r.tid].append([r.a, r.b, r.c, None])
+        for r in core:
+            if r.kind == 'VMA_PATH':
+                for vma in vmas[r.tid]:
+                    if vma[0] == r.a and vma[1] == r.b:
+                        vma[3] = r.c
+
+        def where(tgid, rip):
+            for start, end, offset, path_hash in vmas.get(tgid, ()):
+                if start <= rip < end:
+                    path = win.paths.get(path_hash, 'anon' if not path_hash else f'hash{path_hash:#x}')
+                    return f'{path.rsplit("/", 1)[-1]}+{rip - start + offset:#x}'
+            return f'{rip:#x}'
+
+        out(f'  core_prof: PC samples={len(samples)} valid-RIP={len(valid)} '
+            f'PC_ENTRY={counts["PC_ENTRY"]} PC_TRAP={counts["PC_TRAP"]} KPC={counts["KPC"]}')
+        table('PC samples by thread (valid or not)',
+              [f'{n:5d} {bname(b)} tgid={t}' for (b, t), n in
+               Counter((r.c >> 32, r.c & U32) for r in samples).most_common()])
+        table('PC top RIPs (valid samples only)',
+              [f'{n:5d} tgid={t} {where(t, a)}' for (t, a), n in
+               Counter((r.c & U32, r.a) for r in valid).most_common()])
+        for kind in ('PC_ENTRY', 'PC_TRAP'):
+            table(f'{kind} top RIPs',
+                  [f'{n:5d} tgid={t} {where(t, a)}' for (t, a), n in
+                   Counter((r.c & U32, r.a) for r in core if r.kind == kind).most_common()])
+        table('KPC top guest-kernel poll callers',
+              [f'{n:5d} {a:#x}' for a, n in Counter(r.a for r in core if r.kind == 'KPC').most_common()])
+        # core recorder
+        calls = defaultdict(lambda: [0, 0, 0])
+        for r in core:
+            if r.kind == 'SYS_CALL':
+                e = calls[(r.tid, r.a & U32)]
+                e[0] += 1
+                e[1] += r.end - r.t
+                e[2] = max(e[2], r.end - r.t)
+        table('SYS_CALL by total time (thread, syscall)',
+              [f'{e[1] / NS_MS:8.2f}ms n={e[0]:5d} max={e[2] / NS_MS:7.2f}ms {gname(t)} '
+               f'{SYSCALL_NAMES.get(nr, nr)}' for (t, nr), e in sorted(calls.items(), key=lambda x: -x[1][1])])
+        blocks = defaultdict(lambda: [0, 0, 0])
+        for r in core:
+            if r.kind == 'WAIT_OUT':
+                e = blocks[(r.tid, (r.a >> 49) & 0x7fff)]
+                e[0] += 1
+                e[1] += r.end - r.t
+                e[2] = max(e[2], r.end - r.t)
+        table('WAIT_OUT by total time (thread, syscall)',
+              [f'{e[1] / NS_MS:8.2f}ms n={e[0]:5d} max={e[2] / NS_MS:7.2f}ms {gname(t)} '
+               f'{SYSCALL_NAMES.get(nr, nr)}' for (t, nr), e in sorted(blocks.items(), key=lambda x: -x[1][1])])
+        tokens = defaultdict(lambda: [0, 0, 0])
+        for r in core:
+            if r.kind == 'TOKEN_SPAN':
+                e = tokens[r.a >> 32]
+                e[0] += 1
+                e[1] += r.end - r.t
+                e[2] = max(e[2], r.end - r.t)
+        table('TOKEN_SPAN token/lease holders (BSD tid)',
+              [f'{e[1] / NS_MS:8.2f}ms n={e[0]:5d} max={e[2] / NS_MS:7.2f}ms {bname(b)}'
+               for b, e in sorted(tokens.items(), key=lambda x: -x[1][1])])
+        for kind in CRASH_CORE_SPANS:
+            line = spans(core, kind)
+            if line:
+                out(f'    core {line}')
+        longest = [r for r in core if r.end - r.t >= 50 * NS_MS and r.kind not in (
+            'THR_CPU_COVERAGE', 'THR_CPU', 'GPU_WORKER')]
+        table('core spans >= 50 ms',
+              [f'{(r.end - r.t) / NS_MS:8.1f}ms {r.kind} {gname(r.tid)} a={r.a:#x} b={r.b:#x} c={r.c:#x}'
+               for r in sorted(longest, key=lambda r: r.t)])
+        # native threads: core coordinator/printer/workers and frontend threads
+        for layer in LAYERS:
+            cpu = defaultdict(lambda: [0, 0])
+            for r in recs[layer]:
+                if r.kind == 'THR_CPU':
+                    e = cpu[(r.a, r.tid)]
+                    if r.b != U64:
+                        e[0] += r.b
+            names_ = {t: by_btid[t][1]['comm'] for _, t in cpu if t in by_btid}
+            table(f'THR_CPU {layer} native threads by CPU in window' +
+                  (' (core_coord = roles 261/262)' if layer == 'core' else ''),
+                  [f'{e[0] / NS_MS:8.2f}ms role={THREAD_ROLES.get(a, a)} bsdtid={t} {names_.get(t, "")}'
+                   for (a, t), e in sorted(cpu.items(), key=lambda x: -x[1][0])])
+        gpud, comp = recs['gpud'], recs['comp']
+        for layer in ('gpud', 'comp'):
+            out(f'  [{layer}] kinds: ' + ', '.join(
+                f'{k}={v}' for k, v in Counter(r.kind for r in recs[layer]).most_common(12)))
+        out('  radv: ' + ('; '.join(s for s in (spans(comp + gpud, k) for k in CRASH_RADV) if s) or 'none'))
+        out('  venus/gpud:')
+        for kind in CRASH_VENUS:
+            line = spans(gpud, kind)
+            if line:
+                out(f'    {line}')
+        locks = defaultdict(lambda: [0, 0, 0])
+        for r in gpud:
+            if r.kind == 'GPUD_LOCK':
+                e = locks[r.b >> 32]
+                e[0] += 1
+                e[1] += r.end - r.t
+                e[2] = max(e[2], r.end - r.t)
+        table(f'GPUD_LOCK hold by class ({GPUD_LOCK_CLASSES})',
+              [f'class {k}: n={e[0]} total={e[1] / NS_MS:.2f}ms max={e[2] / NS_MS:.2f}ms'
+               for k, e in sorted(locks.items())])
+        ring = defaultdict(lambda: [0, 0])
+        for r in gpud:
+            if r.kind == 'VIRGL_RING_CMD':
+                e = ring[r.c & U32]
+                e[0] += 1
+                e[1] += r.end - r.t
+            elif r.kind == 'VIRGL_RING_CMD_SUMMARY':
+                e = ring[r.a]
+                e[0] += r.b
+                e[1] += r.c
+        table('Venus ring commands by opcode',
+              [f'opcode {k}: n={e[0]} total={e[1] / NS_MS:.2f}ms'
+               for k, e in sorted(ring.items(), key=lambda x: -x[1][1])])
+        comp_spans = Counter()
+        for r in comp:
+            if r.kind.startswith('COMP_'):
+                comp_spans[r.kind] += r.end - r.t
+        table('comp spans by total', [f'{k}: {v / NS_MS:.2f}ms' for k, v in comp_spans.most_common()])
+        # hcpu
+        host = recs['gpud'] + recs['comp']
+        process_names = {r.tid: thread_name(r.a, r.b) for r in host if r.kind == 'HCPU_PROCESS_NAME'}
+        processes = [r for r in host if r.kind == 'HCPU_PROCESS']
+        hcpu = Counter(r.kind for r in host if r.kind.startswith('HCPU'))
+        out(f'  hcpu: {dict(hcpu) or "no HCPU records"}')
+        table('HCPU_PROCESS (pid, runtime us total, threads)',
+              [f'pid={r.tid} {process_names.get(r.tid, "?")} runtime={r.a / 1000:.0f}ms threads={r.b}'
+               for r in sorted(processes, key=lambda r: -r.a)])
+
+
 def main():
     kernel = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
@@ -3093,6 +3328,11 @@ def main():
     parser.add_argument('--json', action='store_true', help='emit structured report with full window timelines')
     parser.add_argument('--radv-calibration-start', action='store_true',
                         help='recover legacy RADV GPU timestamps calibrated at the CPU bracket midpoint')
+    parser.add_argument('--crash', metavar='WINDOWS',
+                        help='forensic digest of what was running in these windows instead of the '
+                             'frame budget: last:N or comma-separated window ids; absolute core '
+                             'chunks of a window whose header never arrived are included')
+    parser.add_argument('--crash-top', type=int, default=6, help='rows per --crash table')
     args = parser.parse_args()
     for key in ('game_delay_ms', 'match_tolerance_ms', 'target_ms'):
         value = getattr(args, key)
@@ -3101,6 +3341,13 @@ def main():
     try:
         names, numbers = read_kinds(args.kernel, args.frontend)
         windows, warnings = read_run(args.run_log, names, numbers)
+        if args.crash:
+            if args.json:
+                raise ValueError('--crash is text-only; drop --json')
+            if warnings:
+                print(f'warnings: {dict(warnings)}')
+            crash_report(windows, crash_window_ids(args.crash, windows), args.crash_top)
+            return
         game, absolute = read_frametimes(args.frametimes, args.game_unit) if args.frametimes else ([], False)
         if args.game_clock not in ('auto', 'relative') and not absolute:
             raise ValueError('--game-clock requires a timestamp column (or use relative)')
