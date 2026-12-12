@@ -698,6 +698,21 @@ retire_tick(struct gpu_dev *g)
             if (j->ret_next == NULL)
                 g->retire_tail = at;
             retire_finish(g, j);
+        } else if (j->ret_failed && j->ret_ops == 0 && j->ret_kind == VT_RET_REF) {
+            /* A refused importer-ref drop (CTX_DETACH_RESOURCE) releases no guest page: the resource, its backing and its owner's own proof are untouched, so the guest
+             * is answered (an error: no proof was obtained) instead of keeping a ctrlq slot for ever.  The import stays recorded, so the owner's UNREF still asks this context's
+             * ref for its proof before the pages go back. */
+            struct gpu_job *h = j->ret_head, *t = j->ret_tail;
+
+            *at = j->ret_next;
+            if (j->ret_next == NULL)
+                g->retire_tail = at;
+            if (j->ret_res != NULL && j->ret_res->retiring == j)
+                j->ret_res->retiring = NULL;
+            j->ret_head = j->ret_tail = NULL;
+            if (h != NULL)
+                replay_jobs(g, h, t);
+            job_err(g, j, VGPU_RESP_ERR_UNSPEC);
         } else {
             if (!j->ret_failed || j->ret_ops != 0)
                 retire_wake_before(g, now + GPU_RETIRE_RETRY_MS);

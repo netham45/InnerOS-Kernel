@@ -4127,6 +4127,36 @@ static void test_retirement_held_does_not_block_context(void)
     check_baseline("retirement-held-context");
 }
 
+/* A refused importer-ref drop (CTX_DETACH_RESOURCE) frees no guest page: the guest gets its answer (an error) and the other contexts' work is not held behind it. */
+static void test_retirement_refused_ref_drop_answered(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    struct vreq behind[3];
+    struct { struct vh h; u32 id, pad; } d;
+    struct vreq held;
+    u32 noop = 0, used;
+    int i;
+
+    gc.flags = LKL_GPU_F_VIRGL;
+    srv_reset();
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(c_ctx_create(64, 2) == VR_OK && c_ctx_create(65, 2) == VR_OK);
+    CHECK(virgl_create(7765, SF_XRGB, 16, 8) == VR_OK);
+    CHECK(c_res(VC_ATTACH, 64, 7765) == VR_OK && c_res(VC_ATTACH, 65, 7765) == VR_OK);
+    __atomic_store_n(&S.retire_fault, 1, __ATOMIC_SEQ_CST);              /* REFUSED */
+    mkh(&d.h, VC_DETACH, 0, 0, 65, 0); d.id = 7765; d.pad = 0;
+    held = vg_post(&d, sizeof(d), NULL, 0, 24);
+    for (i = 0; i < 3; i++)
+        behind[i] = c_submit_post(65, 0, 0, 0, &noop, sizeof(noop), sizeof(noop), 1);
+    CHECK(vg_wait(&held, &used, 3000) == 0 && resp_type(&held) != VR_OK);
+    for (i = 0; i < 3; i++)
+        CHECK(vg_wait(&behind[i], &used, 3000) == 0 && resp_type(&behind[i]) == VR_OK);
+    CHECK(ctrlq_outstanding() == 0);
+    gpu_down();
+    check_baseline("retirement-refused-ref-drop");
+}
+
 /* Rank 5 of the performance review: a stream with several in-place transfers is ONE submit (the transfers read / write the guest pages when vrend runs them: nothing is done between them, so the stream is not
  * split), and the server's TRANSFER_LAYOUT answer, a function of (resource, level, box, strides), is asked once per shape (not once per transfer) and never survives the resource's UNREF. */
 static void test_inplace_stream_single_submit(void)

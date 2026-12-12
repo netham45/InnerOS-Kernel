@@ -177,7 +177,7 @@ gpu_trace_outstanding(struct gpu_dev *g, u32 outst, const struct dev_vq_peek *pk
         scw++;
     for (hj = g->sc.infl_head; hj != NULL; hj = hj->snext)
         scw++;
-    lkl_printf("ps5: gpu ctrlq outstanding=%u (avail=%u last_avail=%u used=%u) held: dq=%u status_pending=%u vs_jobs=%u ring_jobs=%u inbox=%u retire=%u(held=%u) retire_parked=%u anchor_parked=%u tl0=%u sc=%u\n",
+    lkl_printf("ps5: gpu ctrlq outstanding=%u (avail=%u last_avail=%u used=%u) held: dq=%u status_pending=%u vs_jobs=%u ring_jobs=%u inbox=%u retire_pending=%u held_retirements=%u retire_parked=%u anchor_parked=%u tl0=%u sc=%u\n",
                outst, pk->avail_idx, pk->last_avail, pk->used_idx, dq, stp, vsj, ringp, inq, ret, retf, retp, anc, tl0, scw);
 }
 
