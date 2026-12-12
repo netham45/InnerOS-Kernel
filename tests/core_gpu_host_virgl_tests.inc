@@ -1085,7 +1085,7 @@ static void test_frame_stall_watch(void)
     r0 = gpu_ft_reports;
     (void)lkl_gpu_frame_watch(0);
     CHECK(gpu_ft_reports == r0);                                                   /* once per frame and stage */
-    (void)sc_wait(&q, &h, NULL, 6000);
+    CHECK(sc_wait(&q, &h, NULL, 6000) == VR_UNSPEC && h.fence == 22);                /* the core's 8-period frame timeout answers the guest with an error, echoing the fence */
     pthread_mutex_lock(&WM.mu);
     WM.zc_swallow = 0;
     pthread_mutex_unlock(&WM.mu);
