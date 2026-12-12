@@ -30,13 +30,13 @@ events; the rest stays pending in the records (`deferred=`), nothing is dropped.
 ## Lines
 
 ```
-ps5: wakewd <kind> lvl=<n> tid=<n> <name> obj=<addr> age_ms=<n> a=<hex> b=<hex> sig_ms=<n> sig_td=<td> sig_n=<n> same=<0|1> cf=<n> rs=<n>
+ps5: wakewd <kind> l=<n> tid=<n> <name> obj=<addr> age=<ms> a=<hex> b=<hex> sg=<ms>/<n>/<td> rs=<n>
 ps5: wakewd ok scans=<n> passes=<n> armed=<n> max_age_ms=<n> ev=<n> deferred=<n> word=<n> timer=<n> mutex=<n> owed=<n> granted=<n>
 ```
 
 * `a`/`b`: WORD_LOST value slept on / value now; TIMER_LATE ns past the deadline; MUTEX_LOST lock state / owner; SEM_*: semaphore state (`count | waiters << 32`).
-* `sig_ms`, `sig_td`, `sig_n`, `same`: the last wake / up **addressed to this sleep** (`same=0`: none since the sleep began) - who, how long ago, how many.  For a semaphore, the
-  latest `up()` of the semaphore.
+* `sg=<ms>/<n>/<td>`: the last wake / up **addressed to this sleep** - how long ago (ms), how many were made, and the waking thread (`0/0/0`: none since the sleep began, i.e. the wake was never
+  sent to this channel).  For a semaphore, the latest `up()` of the semaphore.  `l` is the ladder step (0 = 100 ms, 1 = 1 s ...).
 * The heartbeat (every 10 s) carries the cumulative counters: a run whose log has `ps5: wakewd ok ... word=0 timer=0 mutex=0 owed=0 granted=0` to the end delivered every host wake;
   a log with no `wakewd` line at all means the watchdog did not run.
 * PF builds also record `PF_WAKE_STUCK` (0x216): a = kind << 32 | level, b = object, c = age of the last addressed wake (us) << 32 | wakes addressed; the span is the sleep so far.

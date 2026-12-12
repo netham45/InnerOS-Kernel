@@ -52,11 +52,10 @@ ww_emit(const struct lkl_host_wd_event *e, void *arg)
     (void)arg;
     if (e->kind == LKL_HOST_WD_SEM_GRANTED)
         rs = lkl_host_thread_runstate(e->td);       /* 1 asleep (the wakeup(9) never ran it), 2/3 runnable (the host never scheduled it), 4 on a CPU */
-    lkl_printf("ps5: wakewd %s lvl=%u tid=%u %.15s obj=%llx age_ms=%llu a=%llx b=%llx sig_ms=%llu sig_td=%llx sig_n=%u same=%u cf=%u rs=%d\n",
+    lkl_printf("ps5: wakewd %s l=%u tid=%u %.15s obj=%llx age=%llu a=%llx b=%llx sg=%llu/%u/%llx rs=%d\n",
                e->kind < 6 ? ww_kind[e->kind] : ww_kind[0], e->level, e->tid, e->name, (unsigned long long)e->obj,
                (unsigned long long)(e->age_ns / 1000000ull), (unsigned long long)e->a, (unsigned long long)e->b,
-               (unsigned long long)(e->sig_age_ns / 1000000ull), (unsigned long long)(unsigned long)e->sig_td, e->sig_n,
-               e->sig_same_chan, e->confirms, rs);
+               (unsigned long long)(e->sig_age_ns / 1000000ull), e->sig_n, (unsigned long long)(unsigned long)e->sig_td, rs);
 #if defined(LKL_PF) && LKL_PF
     if (lkl_pf_active()) {
         uint64_t now = lkl_pf_now_ns();

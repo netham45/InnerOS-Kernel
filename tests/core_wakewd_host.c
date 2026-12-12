@@ -150,8 +150,8 @@ int main(void)
         CHECK(nrec == 1 && longest < 199);
         CHECK(strstr(ring, "ps5: wakewd ") == ring);
         CHECK(strstr(ring, ww_kind[emit_kind]) == ring + strlen("ps5: wakewd "));
-        CHECK(strstr(ring, " lvl=14 tid=4000000000 abcdefghijklmno obj=ffffffffffffffff ") != NULL);
-        CHECK(strstr(ring, " sig_n=4000000000 same=1 cf=4000000000 rs=") != NULL);
+        CHECK(strstr(ring, " l=14 tid=4000000000 abcdefghijklmno obj=ffffffffffffffff ") != NULL);
+        CHECK(strstr(ring, " sg=88888888888888/4000000000/7fffffffffff rs=") != NULL);
     }
     CHECK(strstr(ring, " rs=3\n") != NULL);                               /* SEM_GRANTED (the last kind): the host thread state is looked up */
     reset_ring();
