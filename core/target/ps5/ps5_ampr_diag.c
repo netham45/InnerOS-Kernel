@@ -104,7 +104,7 @@ void ps5_ampr_diag_tick(void *td, int boot)
         lki->mtx_unlock_flags_(ampr_lock, 0, "lkl", 0);
     }
 
-    lkl_printf("ps5: ampr pid=%u gate=%08x vm=%llx state=%08x slot[%u]=%llx slot_root=%llx,%llx,%llx ctx=%s\n",
+    lkl_printf("ps5: ampr pid=%u gate=%08x vm=%llx state=%08x slot[%u]=%llx slot_root=%llx,%llx,%llx ctx=%s wait_lock_sleep=held\n",
                p.pid, p.gate, p.vm, p.vm_state, p.gpu_slot_index, p.gpu_slot,
                p.slot_words[0], p.slot_words[1], p.slot_words[2],
                result == 1 ? "present" : result == 2 ? "busy" : result == 3 ? "bad-list" : "none");
