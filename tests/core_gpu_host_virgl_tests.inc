@@ -1963,23 +1963,28 @@ static void test_virgl_ctrlq_all_answered(void)
     CHECK(c_ctx_create(71, 2) == VR_OK);
     ctrlq_round(71, -1, 2, 4);
     CHECK(c_ctx_destroy(71) == VR_OK);
-    /* the watch that follows a finished stream cannot be armed: the context is lost, and the submit (not in any ring) is still answered */
-    CHECK(c_ctx_create(72, 2) == VR_OK);
-    {
+    /* the watch that follows a finished stream cannot be armed: the context is lost, and the submits (not in any ring) are still answered.  Synchronous status: the
+     * watch is armed once, at the end; asynchronous: the second arm (after the status reply) is the one that fails. */
+    for (int mode = 0; mode < 2; mode++) {
         struct vreq r[3];
         u32 noop = 0, used;
         int i;
 
+        CHECK(c_ctx_create(72 + (u32)mode, 2) == VR_OK);
+        __atomic_store_n(&gpu_async_status, mode, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_kq_add_skip, mode, __ATOMIC_SEQ_CST);
         __atomic_store_n(&g_kq_add_fail, 1, __ATOMIC_SEQ_CST);
         for (i = 0; i < 3; i++)
-            r[i] = c_submit_post(72, 0, 0, 0, &noop, sizeof(noop), sizeof(noop), 1);
+            r[i] = c_submit_post(72 + (u32)mode, 0, 0, 0, &noop, sizeof(noop), sizeof(noop), 1);
         for (i = 0; i < 3; i++)
             CHECK(vg_wait(&r[i], &used, 8000) == 0);
         CHECK(__atomic_load_n(&g_kq_add_fail, __ATOMIC_SEQ_CST) == 0);       /* the injected failure was hit */
         __atomic_store_n(&g_kq_add_fail, 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_kq_add_skip, 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&gpu_async_status, LKL_GPU_ASYNC_STATUS, __ATOMIC_SEQ_CST);
+        CHECK(ctrlq_outstanding() == 0);
+        CHECK(c_ctx_destroy(72 + (u32)mode) == VR_OK);
     }
-    CHECK(ctrlq_outstanding() == 0);
-    CHECK(c_ctx_destroy(72) == VR_OK);
     CHECK(ctrlq_outstanding() == 0);
     gpu_down();
     check_baseline("virgl-ctrlq-all-answered");

@@ -12,7 +12,7 @@ struct mmbuf { struct mmbuf *next; void *nextpkt; unsigned char *data; int len; 
 static pthread_mutex_t fmu = PTHREAD_MUTEX_INITIALIZER;
 static long files_live, mbufs_live, shm_maps_live, shm_calls;
 static int g_dirfd = -1;
-static int g_kq_add_fail;                                                                         /* test hook: the next N read-watch registrations fail with ENOMEM */
+static int g_kq_add_fail, g_kq_add_skip;                                                                         /* test hook: after g_kq_add_skip good ones, the next N read-watch registrations fail with ENOMEM */
 static int g_fail_bell, g_kq_create_fail, g_finstall_fail, g_irq_fail, g_running;      /* test hooks */
 
 /* the SHM registry: (dev, ino) of every object the mock server created as a "FreeBSD shared-memory object" */
@@ -124,7 +124,8 @@ static int m_kq_op(void *td, int op, int kqfd, int fd, void *udata, struct lkl_k
     switch (op) {
     case LKL_KQ_ADD_READ_ONESHOT:
     case LKL_KQ_ADD_WRITE_ONESHOT: {
-        if (op == LKL_KQ_ADD_READ_ONESHOT && __atomic_load_n(&g_kq_add_fail, __ATOMIC_SEQ_CST) > 0) {
+        if (op == LKL_KQ_ADD_READ_ONESHOT && __atomic_load_n(&g_kq_add_fail, __ATOMIC_SEQ_CST) > 0 &&
+            (__atomic_load_n(&g_kq_add_skip, __ATOMIC_SEQ_CST) <= 0 || __atomic_sub_fetch(&g_kq_add_skip, 1, __ATOMIC_SEQ_CST) < 0)) {
             __atomic_sub_fetch(&g_kq_add_fail, 1, __ATOMIC_SEQ_CST);
             return -12;
         }
