@@ -320,6 +320,31 @@ static void test_blob_atomic_retry(void)
     test_generation++;
     for (size_t pg = 0; pg < 4; pg++) CHECK(atomic_with_faultin(pg, false, 2) == 2);
     for (size_t pg = 0; pg < 4; pg++) CHECK(atomic_with_faultin(pg, false, 1) == 1);
+    /* an atomic chunk over more window pages than the table holds (many-segment iovec): the retry of page 0 misses once its entry was evicted, and the loop still
+     * progresses, because generic_perform_write restricts a zero-byte retry to the FIRST segment (iov_iter_single_seg_count), at most two pages */
+    test_generation++;
+    {
+        uint8_t *extra[4];
+        for (int i = 4; i < 8; i++) {
+            CHECK(!posix_memalign((void **)&extra[i - 4], PAGE_SIZE, PAGE_SIZE));
+            slot[i].kva = extra[i - 4]; slot[i].live = true;
+            blob_fault(i, true);
+        }
+        for (size_t pg = 0; pg < 6; pg++) {		/* fault_in_iov_iter_readable over the whole chunk: pages 0..5 */
+            CHECK(walk(pg, false, true, &m, &blob, &blocked));
+            CHECK(lkl_ext_user_window_resolve(&mm, pg * PAGE_SIZE, &m, false, false));
+            m.pin.owner = NULL;
+        }
+        CHECK(walk(0, false, true, &m, &blob, &blocked));
+        CHECK(!lkl_ext_user_window_resolve(&mm, 0, &m, false, true));		/* page 0 was evicted by the 4-entry table */
+        CHECK(atomic_with_faultin(0, false, 2) == 2);			/* first segment only: its fault-in is the retry's, so the retry succeeds */
+        CHECK(atomic_with_faultin(0, false, 1) == 1 && atomic_with_faultin(1, false, 2) <= 2);
+        for (int i = 4; i < 8; i++) {
+            slot[i].live = false;
+            mm.entries[i] = (pte_t){0};
+            free(extra[i - 4]);
+        }
+    }
     /* a page the core refuses (retired slot) never gets an entry: the atomic access keeps failing, nothing is served */
     test_generation++;
     slot[3].live = false;
