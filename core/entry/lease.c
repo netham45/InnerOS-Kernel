@@ -223,10 +223,12 @@ static void lease_irq_watch(unsigned int cpu, const struct k_peek *p)
         return;
     last_ns[cpu] = now;
     __atomic_add_fetch(&lease_irq_stuck_reports, 1, __ATOMIC_RELAXED);
+#if LEASE_DIAG_ENABLED
     lkl_printf("ps5: irq-stuck cpu=%u age_ms=%llu owner=%llx count=%llu sleepers=%llu handoffs=%llu events=%llx carrier=%llx irq_flags=%x held_ms=%llu pid=%d comm=%.16s\n",
                cpu, (unsigned long long)p->irq_pend_ms, (unsigned long long)p->owner, (unsigned long long)p->count,
                (unsigned long long)p->sleepers, (unsigned long long)p->handoffs, (unsigned long long)p->irq_events,
                (unsigned long long)p->irq_carrier, p->irq_flags, (unsigned long long)p->held_ms, p->cur_pid, p->cur_comm);
+#endif
 }
 
 
