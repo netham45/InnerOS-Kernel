@@ -53,7 +53,7 @@ static struct workqueue_struct *virtblk_wq;
  * REQ_FUA write is made durable by the host (pwritev + fsync of the touched part) instead of
  * costing a PREFLUSH/POSTFLUSH pair.
  */
-#define VIRTIO_BLK_F_INNEROS_FUA	40
+#define VIRTIO_BLK_F_INNEROS_FUA	63	/* device-specific range; must equal DEV_BLK_F_FUA */
 #define VIRTIO_BLK_T_INNEROS_FUA	(1U << 30)
 
 struct virtio_blk_vq {

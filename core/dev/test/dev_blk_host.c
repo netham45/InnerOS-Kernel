@@ -528,6 +528,11 @@ static int drv_setup_queue(struct drv *d, int qi, int qnum)
     return (int)mmio_r(d, 0x044);
 }
 
+/* Features the test driver declines, as a stock Linux virtio-blk declines the vendor FUA bit: every
+ * existing test then also proves the device grants FEATURES_OK without it (pf69 refused it and no
+ * writable disk probed).  The FUA test clears this to negotiate FUA. */
+static uint64_t g_drv_decline = 1ull << DEV_BLK_F_FUA;
+
 static void drv_probe(struct drv *d, int index, int nqueues, int qnum)
 {
     memset(d, 0, sizeof(*d));
@@ -543,6 +548,7 @@ static void drv_probe(struct drv *d, int index, int nqueues, int qnum)
     mmio_w(d, 0x014, 1); f |= (uint64_t)mmio_r(d, 0x010) << 32;
     CHECK(f & (1ull << 32));                               /* VERSION_1 */
     CHECK(f & (1ull << 29));                               /* EVENT_IDX */
+    f &= ~g_drv_decline;
     mmio_w(d, 0x024, 0); mmio_w(d, 0x020, (uint32_t)f);
     mmio_w(d, 0x024, 1); mmio_w(d, 0x020, (uint32_t)(f >> 32));
     mmio_w(d, 0x070, 1 | 2 | 8);                           /* + FEATURES_OK */
@@ -2576,9 +2582,11 @@ static void t_read_not_blocked_by_flush(void)
 static void t_fua_write_is_durable_when_acked(void)
 {
     struct drv d; struct blkreq r; uint8_t *buf; void *bb[1]; uint32_t bl[1] = { 4096 }; uint64_t f = 0;
+    g_drv_decline = 0;
     begin_flush_striped(&d);
+    g_drv_decline = 1ull << DEV_BLK_F_FUA;
     mmio_w(&d, 0x014, 1); f = (uint64_t)mmio_r(&d, 0x010) << 32; mmio_w(&d, 0x014, 0); f |= mmio_r(&d, 0x010);
-    CHECK(f & (1ull << 40));                                          /* FUA offered */
+    CHECK(f & (1ull << DEV_BLK_F_FUA));                               /* FUA offered */
     CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);            /* every part clean */
     fl_write_part(&d, 5, 0);                                          /* dirty, deliberately not synced */
     for (int i = 0; i < 2000 && atomic_load(&g_write_calls) < 1; i++) usleep(1000);   /* a write-back build answers early */

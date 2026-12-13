@@ -341,7 +341,7 @@ static int
 blk_check_features(struct dev_vdev *dev)
 {
     const u64 optional = (1ull << VIRTIO_BLK_F_SEG_MAX) | (1ull << VIRTIO_BLK_F_MQ) |
-                         (1ull << DEV_VIRTIO_F_INDIRECT_DESC);
+                         (1ull << DEV_VIRTIO_F_INDIRECT_DESC) | (1ull << DEV_BLK_F_FUA);
 
     return (dev->driver_features | (dev->device_features & optional)) == dev->device_features ? 0 : -LKL_EINVAL;
 }

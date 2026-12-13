@@ -231,8 +231,10 @@ void dev_virtio_registry_reset(void);
 #define DEV_BLK_TYPE_FLUSH      4
 #define DEV_BLK_TYPE_FLUSH_OUT  5
 /* Vendor extension (not in the virtio spec; the stock Linux driver never sets it): a guest that negotiated
- * DEV_BLK_F_FUA may OR this into a WRITE type to ask for "durable when acknowledged". */
-#define DEV_BLK_F_FUA           40
+ * DEV_BLK_F_FUA may OR this into a WRITE type to ask for "durable when acknowledged".  The bit is in the
+ * device-specific range 50..63 (24..41 are transport bits: 40 is VIRTIO_F_RING_RESET, which a guest's
+ * virtio core strips).  It is optional: a driver that declines it still gets FEATURES_OK. */
+#define DEV_BLK_F_FUA           63
 #define DEV_BLK_T_FUA           (1u << 30)
 #define DEV_BLK_STATUS_OK       0
 #define DEV_BLK_STATUS_IOERR    1
