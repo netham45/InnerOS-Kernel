@@ -53,17 +53,28 @@ static void granule_remove_all(struct lkl_vmproj *vp);
 /* Domain-0 upper tables are guarded against the *actual* Sony pool below.
  * A fixed aggregate quota cannot represent a workload with many pmaps:
  * it refused BL4 mappings with almost 2,000 pool pages still free. */
+/* Sum of every pmap's upper charge: the domain-0 pages the guest's native projections hold, for the
+ * ptpool stats line (what else drains Sony's pool is the remainder). */
+static ps5_u32 ptx_upper_total;
+ps5_u32 ps5_ptx_upper_total(void);
+ps5_u32 ps5_ptx_upper_total(void)
+{
+    return __atomic_load_n(&ptx_upper_total, __ATOMIC_RELAXED);
+}
 static void ptx_upper_claim(struct lkl_vmproj *vp, ps5_u32 n)
 {
     vp->upper_charged += n;
+    __atomic_add_fetch(&ptx_upper_total, n, __ATOMIC_RELAXED);
 }
 static void ptx_upper_unclaim(struct lkl_vmproj *vp, ps5_u32 n)
 {
     vp->upper_charged -= n;
+    __atomic_sub_fetch(&ptx_upper_total, n, __ATOMIC_RELAXED);
 }
 
 static void ptx_upper_release(struct lkl_vmproj *vp)
 {
+    __atomic_sub_fetch(&ptx_upper_total, vp->upper_charged, __ATOMIC_RELAXED);
     vp->upper_charged = 0;
 }
 static void ptx_upper_reconcile(struct lkl_vmproj *vp, lkl_u64 va, lkl_u64 bytes, ps5_u32 before)
@@ -292,10 +303,8 @@ static int ptx_reclaim_mm(struct lkl_vmproj *vp, lkl_u64 avoid, int reserve)
 #ifdef LKL_SMP
 int host_op_mutex_trylock(struct lkl_mutex *m);
 #endif
-static int ptx_reclaim(struct lkl_vmproj *current, lkl_u64 va, int reserve)
+static int ptx_reclaim_others(struct lkl_vmproj *current, int reserve)
 {
-    if (ptx_reclaim_mm(current, va & ~((1ull << 30) - 1), reserve))
-        return 1;
 #ifdef LKL_SMP
     unsigned i, n;
 
@@ -325,8 +334,26 @@ static int ptx_reclaim(struct lkl_vmproj *current, lkl_u64 va, int reserve)
         if (reclaimed)
             return 1;
     }
+#else
+    (void)current;
+    (void)reserve;
 #endif
     return 0;
+}
+
+static int ptx_reclaim(struct lkl_vmproj *current, lkl_u64 va, int reserve)
+{
+    if (ptx_reclaim_mm(current, va & ~((1ull << 30) - 1), reserve))
+        return 1;
+    return ptx_reclaim_others(current, reserve);
+}
+
+/* Kernel-VA growth (host thread stacks, shared-memory windows) draws on the same domain-0 pool as
+ * the guest's native upper tables: before such a claim is refused, evict another guest window. */
+int ps5_ptx_reclaim_any(void);
+int ps5_ptx_reclaim_any(void)
+{
+    return ptx_reclaim_others(NULL, 0);
 }
 
 static int ptx_reserve_claim(struct lkl_vmproj *vp, ps5_u32 pt, lkl_u64 va)

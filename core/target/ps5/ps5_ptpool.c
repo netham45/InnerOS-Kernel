@@ -350,15 +350,24 @@ int ps5_ptpool_claim(ps5_u32 need)
     return pool0_claim(need, 0);
 }
 
+extern int ps5_ptx_reclaim_any(void) __attribute__((weak));           /* mm_proj_target.inc: evict one other guest projection window */
+
 int lkl_target_kva_claim(unsigned long long bytes, unsigned *pages)
 {
     const ps5_u64 need = bytes == 0 ? 0 :
         (bytes / LEAF_2M) * PS5_KVA_GROWTH_PERMILLE / 1000 + PS5_KVA_GROWTH_FIXED;
+    int err, tries;
 
     if (need > 0xffffffffu)
         return 12;
     *pages = (ps5_u32)need;
-    return pool0_claim(*pages, 1);
+    /* Thread stacks and shared-memory windows used to fail outright here while guest projections
+     * (disposable: they refault) held the pool; the guest then OOM-killed steamwebhelper and Path of
+     * Exile 2's vkCreateInstance failed.  Evict guest windows until the claim fits or none is left. */
+    for (tries = 0; (err = pool0_claim(*pages, 1)) != 0 && tries < 64; tries++)
+        if (ps5_ptx_reclaim_any == 0 || !ps5_ptx_reclaim_any())
+            break;
+    return err;
 }
 
 void ps5_ptpool_drop(ps5_u32 need)
@@ -396,6 +405,7 @@ extern void ps5_lease_stats_line(void) __attribute__((weak));       /* ps5_lease
 extern void lkl_net_icmp_line(void) __attribute__((weak));          /* core/net/net_icmp.inc: the ICMP echo proxy counters (absent unless LKL_TARGET_NET_ICMP; silent until a counter moved) */
 extern void lkl_net_socket_line(void) __attribute__((weak));        /* socket-table occupancy and separate registry/native fd pressure */
 extern void lkl_proc_steps_line(void) __attribute__((weak));        /* core/proc/proc_start.c: LKL_PROC_STEPS counters (writes nothing while the knob is off; absent in host builds without core/proc) */
+extern ps5_u32 ps5_ptx_upper_total(void) __attribute__((weak));     /* mm_proj_target.inc: domain-0 upper tables held by guest projections */
 
 void lkl_target_stats_line(void)
 {
@@ -411,8 +421,9 @@ void lkl_target_stats_line(void)
         ps5_ptpool_stats_get(&p);
         lkl_printf("ps5: stats: ptpool last_free=%u min_free=%u checks=%u refused=%u granted=%u walks=%u\n",
                    p.last_free, p.min_free, p.checks, p.refused, p.granted_pages, p.walks);
-        lkl_printf("ps5: stats: ptguard domain0_fallback=%u unreadable=%u reserve_eagain=%u upper_refused=%u\n",
-                   p.domain0_fallback, p.guard_unreadable, p.reserve_exhausted, p.upper_refused);
+        lkl_printf("ps5: stats: ptguard domain0_fallback=%u unreadable=%u reserve_eagain=%u upper_refused=%u guest_upper=%u\n",
+                   p.domain0_fallback, p.guard_unreadable, p.reserve_exhausted, p.upper_refused,
+                   ps5_ptx_upper_total != 0 ? ps5_ptx_upper_total() : 0);
     }
     lkl_printf("ps5: stats: mm attached=%llu live=%llu map_rw=%llu map_ro=%llu unmap=%llu/%llu prot=%llu shortage=%llu naps=%llu err=%llu\n", (unsigned long long)ms.attached,
                (unsigned long long)ms.vmproj_live, (unsigned long long)ms.map_rw, (unsigned long long)ms.map_ro, (unsigned long long)ms.unmap_calls, (unsigned long long)ms.unmap_pages,
