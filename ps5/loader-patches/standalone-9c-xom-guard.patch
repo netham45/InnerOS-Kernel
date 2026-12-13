@@ -38,10 +38,10 @@ diff -urN a/loader_xom_guard1060.inc b/loader_xom_guard1060.inc
 +  return (*leaf&FW1060_PAGE_XOTEXT)!=0;
 +}
 +
-+static void loader_xom_report(const char *mark,uint64_t leaf,uint64_t va)
++static void loader_xom_report(const char *name,uint64_t leaf,uint64_t va)
 +{
-+  loader_preblob_flight(mark,leaf);
-+  LOADER_MARK(mark,leaf,va);
++  loader_preblob_flight(name,leaf);
++  LOADER_MARK(name,leaf,va);
 +}
 +
 +/* Run once, before any kernel_copyout of an address inside kernel text.  0 = text is readable; LOADER_XOM_STATUS_* otherwise (the caller reports and exits without touching text). */
