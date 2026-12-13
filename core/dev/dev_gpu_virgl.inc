@@ -406,7 +406,8 @@ retire_start_job(struct gpu_dev *g, struct gpu_job *j, struct gpu_res *r,
     j->ret_res = r;
     j->ret_slot = c != NULL ? ctx_slot(g, c) : GPU_CTX_TABLE;
     j->ret_gen = c != NULL ? c->gen : g->virgl_anchor_gen;
-    j->ret_deadline = gpu_now_ms() + g->cfg.io_timeout_ms;
+    j->ret_deadline = ~(u64)0;
+    j->ret_since = j->ret_logged = gpu_now_ms();
     *g->retire_tail = j;
     g->retire_tail = &j->ret_next;
     if (r != NULL) {
@@ -580,14 +581,10 @@ retire_advance(struct gpu_dev *g, struct gpu_job *j, u64 now, u32 *budget)
     int have_import = 0;
     u32 kind = j->ret_kind;
 
-    if (now >= j->ret_deadline) {
-        RETIRE_HOLD(j, 3, "proof deadline");
-        if (g->anchor_retire.job == j)
-            virgl_anchor_drop(g);
-        for (u32 s = 0; s < GPU_CTX_TABLE; s++)
-            if (g->ctx[s].retire.job == j)
-                ctx_lose(g, &g->ctx[s]);
-        return;
+    if (now - j->ret_logged >= 5000u) {                /* no deadline: a long wait stays visible */
+        j->ret_logged = now;
+        lkl_printf("ps5: gpu retire proof still waiting kind=%u res=%u waited_ms=%llu\n", j->ret_kind,
+                    r != NULL ? r->id : 0, (unsigned long long)(now - j->ret_since));
     }
     if (j->ret_failed) {
         /* A refusal poisons this resource, not other transactions on its
@@ -1835,13 +1832,13 @@ static int
 virgl_stream_wait(struct gpu_dev *g, struct gpu_ctx *c, u32 sync, u64 seq)
 {
     struct lkl_kq_event event;
-    u64 deadline;
+    u64 since, logged;
     void *td = dev_curthread();
     int fd = -1, n, e = vt_sync_wait(g, &c->c, sync, seq, &fd);
 
     if (e != 0)
         return e;
-    deadline = gpu_now_ms() + g->cfg.io_timeout_ms;
+    since = logged = gpu_now_ms();
     if (g->virgl_wait_kq < 0) {
         n = DK(kq_op)(td, LKL_KQ_CREATE, -1, -1, NULL, NULL, 0, 0);
         if (n < 0) {
@@ -1865,12 +1862,11 @@ virgl_stream_wait(struct gpu_dev *g, struct gpu_ctx *c, u32 sync, u64 seq)
             e = GB_ECANCELED;
             break;
         }
-        if (now >= deadline) {
-            GST_ADD(g, io_timeouts, 1);
-            e = GB_ETIMEDOUT;
-            break;
+        if (now - logged >= 5000u) {                /* no deadline: the wait ends on the doorbell, EOF, an error, stop or DEAD */
+            logged = now;
+            lkl_printf("ps5: gpu sync wait still pending ctx=%u waited_ms=%llu\n", c->id, (unsigned long long)(now - since));
         }
-        ms = (int)(deadline - now);
+        ms = GPU_SLICE_MS;
         n = DK(kq_op)(td, LKL_KQ_WAIT, g->virgl_wait_kq, -1, NULL, &event, 1, ms);
         if (n == -GB_EINTR)
             continue;

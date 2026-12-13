@@ -620,7 +620,8 @@ struct gpu_job {
     int deferred;                   /* it waited in its context's dq for a pending SUBMIT_STATUS and is handled again: its chain and header are already read, it is not counted twice */
     struct gpu_job *ret_next, *ret_head, *ret_tail;
     struct gpu_res *ret_res;
-    u64 ret_deadline;
+    u64 ret_deadline;               /* never expires (~0): a proof waits while its connection lives; EOF / error / stop / DEAD end it */
+    u64 ret_since, ret_logged;      /* gpu_now_ms() when queued / of the last progress line (one per 5 s) */
     u32 ret_kind, ret_slot, ret_gen, ret_ops;
     int ret_failed, ret_done;
 #if LKL_PF
