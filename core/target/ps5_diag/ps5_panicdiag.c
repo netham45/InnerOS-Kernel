@@ -48,10 +48,10 @@ struct pd_site {
 
 /* Order = install order (stubs first, so no patch ever points at an unwritten stub); removal runs it backwards. */
 static const struct pd_site pd_sites[] = {
-    { 0x24230u, 0x40u, 13u, 0xcc, { 0 },
+    { 0x24230u, 0x20u, 13u, 0xcc, { 0 },
       { 0x31, 0xc0, 0x48, 0x89, 0x05, 0xa7, 0x20, 0x89, 0x03, 0xfb, 0xf4, 0xeb, 0xfd },
       "park" },                              /* xor eax,eax; mov [rip+d],rax (owner lock 0x38b62e0 := 0); sti; hlt; jmp .-1 */
-    { 0x24260u, 0x40u, 4u, 0xcc, { 0 },
+    { 0x24260u, 0x20u, 4u, 0xcc, { 0 },
       { 0xfa, 0xf4, 0xeb, 0xfd },
       "dfpark" },                            /* cli; hlt; jmp .-1 */
     { 0x80333fu, 7u, 7u, 0, { 0xe8, 0x6c, 0xe4, 0xff, 0xff, 0x0f, 0x0b },

@@ -33,7 +33,7 @@ class PanicDiagHost(unittest.TestCase):
         for off, hexbytes in STOCK.items():
             self.assertEqual(img[off:off + len(hexbytes) // 2].hex(), hexbytes, hex(off))
         for hole in (0x24230, 0x24260):
-            self.assertEqual(img[hole:hole + 0x40], b'\xcc' * 0x40, hex(hole))
+            self.assertEqual(img[hole:hole + 0x20], b"\xcc" * 0x20, hex(hole))
 
 
 if __name__ == '__main__':

@@ -136,7 +136,7 @@ int main(void)
 
     /* 5. a stock mismatch at any site writes NOTHING */
     {
-        static const uint32_t bad[] = { 0x80333f + 2, 0xaff5e0 + 4, 0x802be0 + 12, 0x42ce46 + 1, 0x24230 + 0x3f, 0x24260 + 5 };
+        static const uint32_t bad[] = { 0x80333f + 2, 0xaff5e0 + 4, 0x802be0 + 12, 0x42ce46 + 1, 0x24230 + 0x1f, 0x24260 + 0x1f };
         for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
             fresh();
             image[bad[i]] ^= 0x55;
