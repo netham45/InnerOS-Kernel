@@ -16,7 +16,7 @@ extern int lkl_printf(const char *fmt, ...) PD_HIDDEN;
 #define PD_PANICBUF        0x38b5060ull      /* vpanic's vsnprintf buffer */
 #define PD_PANICBUF_LEN    0x100u
 #define PD_REC             0x38b53b8ull      /* Sony's static system-error record (written by 0x802f70 before systemdump) */
-#define PD_REC_END         0x38b5560ull
+#define PD_REC_END         0x38b5568ull      /* 54 qwords = nine lines of six */
 #define PD_OWNER           0x38b62e0ull      /* dump-owner lock word */
 #define PD_MSGBUFTRIGGER   0x33e9e38ull      /* msgbuftrigger: printf sets it only while panicstr is zero */
 #define PD_TEXT_BYTES      0xcc0000ull       /* kernel text size, for decoding code addresses in the record */

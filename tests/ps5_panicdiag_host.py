@@ -24,7 +24,8 @@ class PanicDiagHost(unittest.TestCase):
                             '-I', str(ROOT / 'core/target/ps5'), '-I', str(ROOT / 'core/include'), '-I', str(ROOT / 'core/entry'), '-I', str(ROOT / 'tests'),
                             str(ROOT / 'tests/ps5_panicdiag_host.c'), str(ROOT / 'core/target/ps5_diag/ps5_panicdiag.c'), str(ROOT / 'core/target/ps5/ps5_fw.c'),
                             '-o', str(binary)], check=True, timeout=120)
-            run = subprocess.run([str(binary)], check=True, timeout=30, capture_output=True, text=True, env={**os.environ, 'PS5_FW_GOLDEN_TABLE': str(golden)})
+            run = subprocess.run([str(binary)], timeout=30, capture_output=True, text=True, env={**os.environ, 'PS5_FW_GOLDEN_TABLE': str(golden)})
+            self.assertEqual(run.returncode, 0, run.stderr[-3000:])
             self.assertIn('ps5_panicdiag_host ok', run.stdout)
 
     @unittest.skipUnless(KERNEL.exists(), 'no kernel image')

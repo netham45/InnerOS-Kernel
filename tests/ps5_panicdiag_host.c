@@ -53,6 +53,8 @@ static void fresh(void)
     unsigned i;
     memset(image, 0x90, sizeof(image));
     memset(image + 0x24230, 0xcc, 0x80);
+    memset(image + 0x38b4000, 0, 0x4000);                      /* panicstr, panic buffer, crash record, owner word */
+    memset(image + 0x33e9000, 0, 0x1000);                      /* msgbuftrigger */
     for (i = 0; i < sizeof(stocks) / sizeof(stocks[0]); i++) put_hex(stocks[i].off, stocks[i].hex);
     logbuf[0] = 0;
     syncs = 0;
