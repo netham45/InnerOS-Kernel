@@ -4479,16 +4479,15 @@ static void test_async_status_failures(void)
     CHECK(c_submit(77, 0, 0, &mc, 4) == VR_OK);
     CHECK(c_ctx_destroy(76) == VR_OK && c_ctx_destroy(77) == VR_OK);
     /* the server closes the connection with the status pending */
+    __atomic_store_n(&S.hung_conn, 0, __ATOMIC_SEQ_CST);
     CHECK(c_ctx_create(78, 2) == VR_OK);
     srv_misbehave(MB_HANG, 0x109, 1);
     qa = c_submit_post(78, 0, 0, 0, &ma, 4, 4, 1);
     qb = c_submit_post(78, 0, 0, 0, &mb, 4, 4, 1);
-    for (i = 0; i < 300 && srv_count(-1, 0x109) < 4; i++)
+    for (i = 0; i < 300 && __atomic_load_n(&S.hung_conn, __ATOMIC_SEQ_CST) == 0; i++)
         usleep(10000);
-    l = srv_nth(-1, 0x109, 3);
-    CHECK(l != NULL);
-    if (l != NULL)
-        srv_kill_conn(l->conn);
+    CHECK(__atomic_load_n(&S.hung_conn, __ATOMIC_SEQ_CST) != 0);
+    srv_kill_conn(__atomic_load_n(&S.hung_conn, __ATOMIC_SEQ_CST) - 1);
     CHECK(vg_wait(&qa, &used, 5000) == 0 && resp_type(&qa) == VR_UNSPEC);
     CHECK(vg_wait(&qb, &used, 5000) == 0 && resp_type(&qb) != VR_OK);
     CHECK(gs().ctx_lost == 2);
