@@ -390,6 +390,11 @@ void ps5_ptpool_drop(ps5_u32 need)
 }
 #endif
 
+ps5_u32 ps5_ptpool_last_free(void)
+{
+    return __atomic_load_n(&st.last_free, __ATOMIC_RELAXED);
+}
+
 int ps5_ptpool_check(void *pmap, ps5_u64 va, ps5_u64 bytes, int leaf)
 {
     return ps5_ptpool_allow(ps5_pt_need(pmap, va, bytes, leaf));

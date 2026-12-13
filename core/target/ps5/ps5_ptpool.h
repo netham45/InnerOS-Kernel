@@ -138,6 +138,8 @@ ps5_u32 ps5_pt_need_split(void *pmap, ps5_u64 va, ps5_u64 bytes, int leaf, ps5_u
 
 /* 0 = the mapping may proceed, else 12 (ENOMEM) and a ring line.  need == 0 never walks the pool. */
 int ps5_ptpool_allow(ps5_u32 need);
+/* Free domain-0 pages at the last walk (no new walk). */
+ps5_u32 ps5_ptpool_last_free(void);
 /* ps5_pt_need + ps5_ptpool_allow. */
 int ps5_ptpool_check(void *pmap, ps5_u64 va, ps5_u64 bytes, int leaf);
 #ifdef LKL_SMP

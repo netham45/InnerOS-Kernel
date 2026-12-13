@@ -303,18 +303,21 @@ static int ptx_reclaim_mm(struct lkl_vmproj *vp, lkl_u64 avoid, int reserve)
 #ifdef LKL_SMP
 int host_op_mutex_trylock(struct lkl_mutex *m);
 #endif
+static unsigned ptx_reclaim_next;       /* round-robin start: every pmap gives windows in turn, not always the first one */
 static int ptx_reclaim_others(struct lkl_vmproj *current, int reserve)
 {
 #ifdef LKL_SMP
-    unsigned i, n;
+    unsigned i, k, n, start;
 
     ptx_lock();
     n = ptx_n;
     ptx_unlock();
-    for (i = 0; i < n; i++) {
+    start = n ? __atomic_fetch_add(&ptx_reclaim_next, 1, __ATOMIC_RELAXED) % n : 0;
+    for (k = 0; k < n; k++) {
         struct lkl_vmproj *other;
         int reclaimed = 0;
 
+        i = (start + k) % n;
         ptx_lock();
         if (i >= ptx_n || !(other = ptx_tab[i].vp) || other == current ||
             !other->upper_charged) {
@@ -371,19 +374,39 @@ static int ptx_reserve_claim(struct lkl_vmproj *vp, ps5_u32 pt, lkl_u64 va)
 #endif
 }
 
+/* Domain-0 upper tables (PD/PDP) cannot come from the private reserve.  Another process's windows go first (the faulting
+ * process is the one about to use its own again), up to PTX_UPPER_TRIES evictions before the guest is told to retry; and
+ * while the pool is below PTX_UPPER_SOFT a granted claim also evicts one idle window elsewhere, so a burst (a game
+ * starting) finds headroom instead of the floor.  Path of Exile 2 was OOM-killed with the guest holding ~1300 of them. */
+#define PTX_UPPER_TRIES 32
+#define PTX_UPPER_SOFT  1400u
+static int ptx_upper_reclaim(struct lkl_vmproj *vp, lkl_u64 va)
+{
+    return ptx_reclaim_others(vp, 0) || ptx_reclaim_mm(vp, va & ~((1ull << 30) - 1), 0);
+}
 static int ptx_pool_claim(struct lkl_vmproj *vp, ps5_u32 upper, lkl_u64 va)
 {
+    int tries;
+
 #ifdef LKL_SMP
-    if (!ps5_ptpool_claim(upper))
-        return 0;
-    if (upper && ptx_reclaim(vp, va, 0))
-        return ps5_ptpool_claim(upper);
+    if (!ps5_ptpool_claim(upper)) {
 #else
-    if (!ps5_ptpool_allow(upper))
-        return 0;
-    if (upper && ptx_reclaim(vp, va, 0))
-        return ps5_ptpool_allow(upper);
+    if (!ps5_ptpool_allow(upper)) {
 #endif
+        if (upper && ps5_ptpool_last_free() < PTX_UPPER_SOFT)
+            (void)ptx_reclaim_others(vp, 0);
+        return 0;
+    }
+    for (tries = 0; upper && tries < PTX_UPPER_TRIES; tries++) {
+        if (!ptx_upper_reclaim(vp, va))
+            break;
+#ifdef LKL_SMP
+        if (!ps5_ptpool_claim(upper))
+#else
+        if (!ps5_ptpool_allow(upper))
+#endif
+            return 0;
+    }
     return 12;
 }
 
