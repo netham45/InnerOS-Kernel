@@ -13,6 +13,8 @@
 static uint8_t image[IMAGE_BYTES], snapshot[IMAGE_BYTES];
 static char logbuf[1 << 16];
 static unsigned syncs;
+#undef assert
+#define assert(x) do { if (!(x)) { fprintf(stderr, "%s:%d: assertion failed: %s\nlog:\n%s\n", __FILE__, __LINE__, #x, logbuf); abort(); } } while (0)
 
 int lkl_printf(const char *fmt, ...) __attribute__((visibility("hidden")));
 int lkl_printf(const char *fmt, ...)
