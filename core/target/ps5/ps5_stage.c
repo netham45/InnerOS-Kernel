@@ -606,7 +606,7 @@ static int ps5_prepare_run(void *td, const struct ps5_bases *b, int routes)
             e = ps5_linux_vec_route(b, &detail);
         if (e)
             lkl_printf("ps5: PREPARE: vector routes failed: rc %d detail %llx\n", e, detail);
-        else if (ps5_panicdiag_install != 0)
+        else if (ps5_panicdiag_install)
             (void)ps5_panicdiag_install(b);     /* TEMPORARY diagnostic: 10.60 only, every failure is logged and leaves the kernel as it was */
     }
     return e;
@@ -1222,7 +1222,7 @@ static int fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, co
             return LKL_EBUSY;
         }
         FINI_STEP(11);
-        if (ps5_panicdiag_remove != 0)
+        if (ps5_panicdiag_remove)
             (void)ps5_panicdiag_remove(&ps5_saved_bases);   /* stock bytes back (the patch holds no pointer into the image, so a failure here is only logged) */
         left = ps5_cfi_remove_all(&ps5_saved_bases);
 

@@ -13,7 +13,9 @@
  * Neither stub points into the heap, so a patch left behind by a killed loader is harmless.  Installed from PREPARE after the CFI routes, removed (stock bytes verified) by FINI.
  * Every site is verified against the stock bytes BEFORE anything is written (any mismatch: nothing is written), and read back AFTER.
  *
- * The reader (ps5_panicdiag_poll, from the periodic `ps5: stats` hook) watches panicstr; once set it prints the panic text and Sony's crash record into the ring and sets msgbuftrigger.
+ * The reader (ps5_panicdiag_poll, called from the guest's timer programming, host_timer.c) watches panicstr; once it is set it puts the panic site, the panic text and Sony's crash record into the
+ * core log ring at once and again every 80 ms, and sets msgbuftrigger.  Surviving the panic is NOT a goal (user, 2026-12-13): the console is expected to die shortly after; the patches only buy the
+ * time for the text to get out.
  *
  * NOT for release builds.  The constants live here (outside core/target/ps5 and its firmware-literal lint) on purpose: they are 10.60 raw offsets, gated on firmware 0x10600006.
  */
@@ -27,9 +29,11 @@
 int ps5_panicdiag_install(const struct ps5_bases *b);
 /* Put the stock bytes back and verify.  0 = stock (or never installed), else the install-style code; a failure leaves the (heap-free) patch in place. */
 int ps5_panicdiag_remove(const struct ps5_bases *b);
-/* Report a panic once panicstr is set (cheap when it is not).  Called from the periodic stats hook; does nothing unless install succeeded. */
+/* Report a panic once panicstr is set (cheap when it is not).  Called from the guest's timer programming (host_timer.c); does nothing unless install succeeded. */
 void ps5_panicdiag_poll(void);
 /* Host tests replace the TLB/instruction sync (the default calls the kernel functions at text + firmware offset). */
 void ps5_panicdiag_set_sync(void (*sync)(ps5_u64 text));
+/* Host tests replace the emission clock (default: rdtsc). */
+void ps5_panicdiag_set_clock(ps5_u64 (*clock)(void));
 
 #endif

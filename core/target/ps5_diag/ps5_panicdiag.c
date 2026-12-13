@@ -36,8 +36,10 @@ extern int lkl_printf(const char *fmt, ...) PD_HIDDEN;
 #define PD_LBR_TO          0x38b5530ull
 
 #define PD_MAX_SITES       8u
-#define PD_REPORT_FULL     3u                /* full record dump on the first polls that see the panic, then every PD_REPORT_EVERY-th */
-#define PD_REPORT_EVERY    16u
+#define PD_REPORT_FULL     3u                /* full record dump on the first emissions, then every PD_REPORT_EVERY-th */
+#define PD_REPORT_EVERY    64u
+#define PD_EMIT_TSC        (80ull * 1596000ull)   /* 80 ms of the PS5 TSC (1.596 GHz, KNOWN_FACTS 32) between emissions */
+#define PD_TEXT_CHUNK      100u
 
 struct pd_site {
     ps5_u32 off, vlen, wlen;
@@ -257,9 +259,28 @@ static void pd_dump_record(void)
     }
 }
 
+/* The reader is called from the guest's timer programming (host_timer.c) and must be cheap until a panic exists: one load.  Once panicstr is set it emits at once and then every PD_EMIT_MS, because
+ * the panicking console is expected to die shortly after: the first line already carries the panic site (rip, rsp, rbp, rax) and the panic text follows; Sony's whole crash record is dumped on
+ * the first PD_REPORT_FULL emissions and every PD_REPORT_EVERY-th after that. */
+static ps5_u64 pd_now_tsc(void)
+{
+    ps5_u32 lo, hi;
+
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((ps5_u64)hi << 32) | lo;
+}
+
+static ps5_u64 (*pd_clock)(void) = pd_now_tsc;
+static ps5_u64 pd_last;
+
+void ps5_panicdiag_set_clock(ps5_u64 (*clock)(void))
+{
+    pd_clock = clock ? clock : pd_now_tsc;
+}
+
 void ps5_panicdiag_poll(void)
 {
-    ps5_u64 ps;
+    ps5_u64 ps, now;
     ps5_u32 seq;
     char text[PD_PANICBUF_LEN + 1];
     unsigned i;
@@ -269,6 +290,10 @@ void ps5_panicdiag_poll(void)
     ps = pd_rd(PD_PANICSTR);
     if (ps == 0)
         return;
+    now = pd_clock();
+    if (pd_polls != 0 && now - pd_last < PD_EMIT_TSC)
+        return;
+    pd_last = now;
     seq = __atomic_add_fetch(&pd_polls, 1, __ATOMIC_RELAXED);
     for (i = 0; i < PD_PANICBUF_LEN; i++) {
         const ps5_u8 c = pd_rd8(pd_text + PD_PANICBUF + i);
@@ -278,7 +303,16 @@ void ps5_panicdiag_poll(void)
         text[i] = (c >= 0x20 && c < 0x7f) ? (char)c : ' ';
     }
     text[i] = 0;
-    lkl_printf("ps5: panicdiag: PANIC n=%u panicstr=%llx text=\"%s\"\n", seq, ps, text);
+    lkl_printf("ps5: panicdiag: PANIC n=%u panicstr=%llx rip=%llx rsp=%llx rbp=%llx rax=%llx text=%llx\n", seq, ps, pd_rd(PD_RIP), pd_rd(PD_RSP), pd_rd(PD_RBP), pd_rd(PD_RAX), pd_text);
+    for (i = 0; text[i] != 0; i += PD_TEXT_CHUNK) {          /* lkl_printf formats into 200 bytes: the panic text goes out in chunks */
+        char chunk[PD_TEXT_CHUNK + 1];
+        unsigned k;
+
+        for (k = 0; k < PD_TEXT_CHUNK && text[i + k] != 0; k++)
+            chunk[k] = text[i + k];
+        chunk[k] = 0;
+        lkl_printf("ps5: panicdiag: PANIC n=%u msg[%u]=\"%s\"\n", seq, i, chunk);
+    }
     if (seq <= PD_REPORT_FULL || seq % PD_REPORT_EVERY == 0)
         pd_dump_record();
     /* printf sets msgbuftrigger only while panicstr == 0, so a reader blocked on the FreeBSD-style log device is never woken by anything printed after the panic: set it by hand. */

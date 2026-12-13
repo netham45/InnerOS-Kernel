@@ -29,6 +29,9 @@ int lkl_printf(const char *fmt, ...)
     return r;
 }
 
+static ps5_u64 fake_now;
+static ps5_u64 clock_stub(void) { return fake_now; }
+
 static void sync_stub(ps5_u64 text) { assert(text == (ps5_u64)(uintptr_t)image); ++syncs; }
 
 struct stock { uint32_t off; unsigned len; const char *hex; };
@@ -70,6 +73,7 @@ int main(void)
 
     assert(ps5_fw_bind_golden() == 0);
     ps5_panicdiag_set_sync(sync_stub);
+    ps5_panicdiag_set_clock(clock_stub);
 
     /* 1. install: patched bytes decode to the intended targets, everything else untouched, one sync pass at least */
     fresh();
@@ -110,14 +114,24 @@ int main(void)
         uint64_t rip = b.text + 0x42c000, rsp = 0xffffff8000001000ULL;
         memcpy(image + 0x38b5418, &rip, 8);
         memcpy(image + 0x38b53f8, &rsp, 8);
+        fake_now = 1000;
         ps5_panicdiag_poll();
         assert(strstr(logbuf, "ps5: panicdiag: PANIC n=1 "));
-        assert(strstr(logbuf, "text=\"page fault with control\""));     /* newline and control bytes become blanks */
+        assert(strstr(logbuf, "PANIC n=1 msg[0]=\"page fault with control\""));     /* newline and control bytes become blanks */
+        assert(strstr(logbuf, "rip=") && strstr(logbuf, "rsp=ffffff8000001000 "));   /* the site is on the FIRST line */
         assert(strstr(logbuf, "regs rip=") && strstr(logbuf, "rec+000 ") && strstr(logbuf, "text+42c000"));
         assert(image[0x33e9e38] == 1);                                   /* msgbuftrigger */
-        logbuf[0] = 0;
-        ps5_panicdiag_poll();
-        assert(strstr(logbuf, "PANIC n=2 ") && strstr(logbuf, "rec+000 "));
+        {   /* rate limit: nothing between emissions, the next one after 80 ms of TSC; the panic text is chunked */
+            logbuf[0] = 0;
+            fake_now += 1000;
+            ps5_panicdiag_poll();
+            assert(logbuf[0] == 0);
+            fake_now += 80ull * 1596000ull;
+            memset(image + 0x38b5060, 'A', 230);
+            image[0x38b5060 + 230] = 0;
+            ps5_panicdiag_poll();
+            assert(strstr(logbuf, "PANIC n=2 ") && strstr(logbuf, "msg[0]=") && strstr(logbuf, "msg[100]=") && strstr(logbuf, "msg[200]=") && strstr(logbuf, "rec+000 "));
+        }
     }
 
     /* 4. remove restores the stock bytes exactly; the reader goes quiet; removing twice is fine */

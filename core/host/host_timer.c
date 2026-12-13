@@ -441,10 +441,15 @@ timer_cancel(struct host_timer *t)
 /* The guest's tick programming is the periodic path: at most one caller per LKL_TARGET_STATS_PERIOD_NS emits the target's counters-only ring line (never from a fault path; a tickless idle guest emits nothing). */
 static u64 stats_due;
 
+extern void ps5_panicdiag_poll(void) __attribute__((weak));   /* core/target/ps5_diag: TEMPORARY 10.60 panic diagnostic (absent elsewhere); one load per call until panicstr is set */
+
 static void
 host_periodic_stats(u64 now)
 {
     u64 due = H_LOAD(&stats_due);
+
+    if (ps5_panicdiag_poll)
+        ps5_panicdiag_poll();
 
     if (now >= due && __atomic_compare_exchange_n(&stats_due, &due, now + LKL_TARGET_STATS_PERIOD_NS, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
         lkl_target_stats_line();

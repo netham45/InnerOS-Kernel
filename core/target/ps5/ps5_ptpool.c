@@ -11,7 +11,6 @@
 #include "lkl_mm_counter.h"
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
-extern void ps5_panicdiag_poll(void) __attribute__((weak));   /* core/target/ps5_diag (TEMPORARY panic diagnostic; absent in host builds that do not link it) */
 
 typedef ps5_u64 __attribute__((may_alias)) u64a;
 
@@ -430,8 +429,6 @@ void lkl_target_stats_line(void)
 {
     struct lkl_mm_stats ms;
 
-    if (ps5_panicdiag_poll != 0)
-        ps5_panicdiag_poll();       /* TEMPORARY diagnostic: reports a kernel panic (a no-op until panicstr is set) */
     memset_zero_stats(&ms);
     if (lkl_mm_stats != 0)
         lkl_mm_stats(&ms);
