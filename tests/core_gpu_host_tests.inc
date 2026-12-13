@@ -1715,8 +1715,8 @@ static void test_blob_isolation(void)
     check_baseline("blob-isolation");
 }
 
-/* gpu_long_wait_ms: after CONTEXT_INIT a connection waits for a slow server up to the long bound, not the 10 s step bound (the PS5's 12 s SUBMIT_CMD2 in front of the 0x109 status query lost the
- * context and gave the guest -ENODEV); the handshake keeps the short bound.  The legacy bound (long_ms = 0) is what every other test here runs. */
+/* After CONTEXT_INIT a connection has no step deadline: a slow server (the PS5's 12 s SUBMIT_CMD2 in front of the 0x109 status query, a gpud stall) never loses the context; the handshake keeps
+ * the io_timeout_ms bound. */
 static void test_long_wait(void)
 {
     struct gcfg gc = GC_DEFAULT;
@@ -1724,27 +1724,15 @@ static void test_long_wait(void)
 
     srv_reset();
     gc.io_ms = 100;
-    gc.long_ms = 5000;
     CHECK(gpu_up(&gc) == 0 && c_ctx_create(1, 4) == VR_OK);
-    srv_misbehave(MB_DELAY, 18, 1);                                         /* the CREATE_BLOB reply comes 300 ms late, three step bounds */
+    srv_misbehave(MB_DELAY, 18, 1);                                         /* the CREATE_BLOB reply comes 300 ms late, three io_timeout_ms */
     CHECK(c_blob(1, 1, 2, 3, 1, 4096, 0) == VR_OK);
     CHECK(gs().io_timeouts == 0 && gs().ctx_lost == 0 && gs().ctx_live == 1);
     CHECK(c_res(VC_UNREF, 0, 1) == VR_OK && c_ctx_destroy(1) == VR_OK);
     gpu_down();
     check_baseline("long-wait");
 
-    srv_reset();                                                            /* the same late reply with the legacy short bound: the context is lost */
-    gc.long_ms = 0;
-    CHECK(gpu_up(&gc) == 0 && c_ctx_create(1, 4) == VR_OK);
-    srv_misbehave(MB_DELAY, 18, 1);
-    CHECK(c_blob(1, 1, 2, 3, 1, 4096, 0) == VR_UNSPEC);
-    CHECK(gs().io_timeouts >= 1 && gs().ctx_lost == 1);
-    CHECK(c_ctx_destroy(1) == VR_OK);
-    gpu_down();
-    check_baseline("long-wait-legacy");
-
     srv_reset();                                                            /* the handshake is not stretched: a hung step is lost at the short bound even with a long wait */
-    gc.long_ms = 5000;
     CHECK(gpu_up(&gc) == 0);
     srv_misbehave(MB_HANG, 11, 1);
     t0 = now_ns();
@@ -1762,7 +1750,6 @@ static void test_fixed_wait_checkpoints(void)
     u8 stream[16] = {0};
 
     srv_reset();
-    gc.long_ms = 120000;
     CHECK(gpu_up(&gc) == 0);
     CHECK(c_ctx_create(1, 4) == VR_OK && c_ctx_create(2, 4) == VR_OK);
 

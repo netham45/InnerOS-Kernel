@@ -4456,7 +4456,6 @@ static void test_async_status_failures(void)
 
     virgl_up(&gc);
     gc.io_ms = 400;
-    gc.long_ms = 0;                                                                    /* the legacy step bound for the pending status too */
     __atomic_store_n(&gpu_async_status, 1, __ATOMIC_SEQ_CST);
     CHECK(gpu_up(&gc) == 0 && c_ctx_create(76, 2) == VR_OK && c_ctx_create(77, 2) == VR_OK);
     /* a renderer error status */
@@ -4880,7 +4879,6 @@ static void test_ctx_cancel_labels(void)
     CHECK(big != NULL);
     /* Receive cancellation in the still-synchronous context handshake. */
     srv_reset();
-    gc.long_ms = 60000;
     CHECK(gpu_up(&gc) == 0);
     srv_misbehave(MB_HANG, 11, 1);
     mkh(&create.h, VC_CTX_CREATE, 0, 0, 901, 0);
@@ -4917,7 +4915,6 @@ static void test_vtest_stall_line(void)
     struct vreq q;
 
     srv_reset();
-    gc.long_ms = 60000;
     CHECK(gpu_up(&gc) == 0 && c_ctx_create(931, 4) == VR_OK);
     srv_misbehave(MB_HANG, 23, 1);
     q = c_submit_post(931, 0, VF_FENCE | VF_RING, 5, d, 16, 16, 1);
@@ -5154,7 +5151,6 @@ static void reactor_fixed_round(int old)
     __atomic_store_n(&gpu_async_status, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&kq_old_write, old, __ATOMIC_RELEASE);
     gc.io_ms = 500;
-    gc.long_ms = 0;
     CHECK(gpu_up(&gc) == 0 && c_ctx_create(81, 2) == VR_OK && c_ctx_create(82, 2) == VR_OK);
     CHECK(virgl_create(4010, SF_XRGB, 16, 8) == VR_OK);
     __atomic_store_n(&S.fence_auto, 1, __ATOMIC_RELEASE);

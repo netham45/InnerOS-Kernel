@@ -499,7 +499,7 @@ static int wf_stat32(void) { struct lkl_gpu_stats s = gs(); u32 v; memcpy(&v, (c
 #define WAIT_STAT32(field, val, ms) (g_wait_off32 = (int)offsetof(struct lkl_gpu_stats, field), g_wait_val32 = (val), wait_for(wf_stat32, (ms)))
 
 /* ---- the device under test ---------------------------------------------------------------------------------------------------------------------------- */
-struct gcfg { u32 max_ctx; u64 region; u32 io_ms; u32 flags; int server; u32 sc_w, sc_h, sc_hz; int wl; u32 long_ms; };   /* long_ms: gpu_long_wait_ms of the run (0 = the legacy short step bound every older test relies on) */
+struct gcfg { u32 max_ctx; u64 region; u32 io_ms; u32 flags; int server; u32 sc_w, sc_h, sc_hz; int wl; };
 static char g_dir[64];
 #define T_RES_MAX 32768u                            /* GPU_RES_MAX of core/dev/dev_gpu.h */
 /* Each virgl scanout device adds one short-lived kproc reader.  host_tls.c
@@ -673,7 +673,6 @@ static int gpu_up(const struct gcfg *gc)
     cfg.dirfd = g_dirfd;
     cfg.max_contexts = gc->max_ctx;
     cfg.region_bytes = gc->region;
-    gpu_long_wait_ms = gc->long_ms;
     cfg.io_timeout_ms = gc->io_ms;
     cfg.scanout_w = gc->sc_w;
     cfg.scanout_h = gc->sc_h;
