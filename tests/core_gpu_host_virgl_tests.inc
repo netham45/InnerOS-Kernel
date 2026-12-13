@@ -1079,7 +1079,7 @@ static void test_wl_zc_venus_blob(void)
     CHECK(l != NULL && l->len == 10 && l->w != NULL && l->w[1] == W && l->w[2] == H && l->w[3] == 4 * W && l->w[5] == 2 &&
           l->w[8] == W && l->w[9] == H);
     CHECK(WM_WAIT(wm_count(WMK_ZCMGR, 0) == 1, 2000));
-    CHECK(wm_get(WMK_ZCMGR, 0, 0, &r) && r.w == 25 && r.a[1] == 0x7b0000u + l->w[0] && r.a[2] == 1);
+    CHECK(wm_get(WMK_ZCMGR, 0, 0, &r) && r.w == 23 && r.a[1] == 0x7b0000u + l->w[0] && r.a[2] == 1 && r.a[3] == W && r.a[4] == H);   /* handle lo/hi, size, the 23 opaque words after the handle */
     CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
     CHECK(gs().ctx_lost == s0.ctx_lost && gs().ctx_live == s0.ctx_live);
     /* the context still serves another blob afterwards */
