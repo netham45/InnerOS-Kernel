@@ -362,12 +362,12 @@ struct dev_blk_backend {
 };
 
 #define DEV_BLK_WORKERS 5               /* four bulk calls plus one reserved short-read worker */
-#define DEV_BLK_MAX_STRIPE_WORKERS 129u /* admitted writes cap at 128; one short-read lane */
-/* Concurrent host writers on one striped disk.  The PS5 /data probes measured 3-8 concurrent writers
+/* Concurrent host calls on one striped disk: workers, so writes, fan-out pieces of wide requests, flush
+ * pieces and the short-read lane together.  The PS5 /data probes measured 3-8 concurrent writers
  * (per-file serialisation; more in flight only adds latency at the ~30-66 MB/s BFS ceiling), and three of
  * the four no-precursor console crashes ended with 19-36 in-kernel pwritev calls in flight.  Never above
  * what was measured. */
-#define DEV_BLK_STRIPE_WRITERS 8u
+#define DEV_BLK_STRIPE_HOST_CALLS 8u
 #define DEV_BLK_QUEUE_DEPTH 1024              /* ring entries; each indirect request uses one */
 #define DEV_BLK_WB_JOBS 128                    /* cached writes retained after their ring entries have been returned */
 #define DEV_BLK_SWAP_WB_JOBS 512              /* swap-only bound; root keeps the original 128 */

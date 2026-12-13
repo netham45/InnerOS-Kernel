@@ -3180,24 +3180,27 @@ static void t_wide_stripe_fanout(void)
     wide = blk_submit(&d, 1, 0, 1, &data, &meg, 0);
     drv_notify(&d, 0);
     until = now_ms() + 1500;
-    while (atomic_load(&g_write_calls) < 16 && now_ms() < until)
+    while (atomic_load(&g_write_calls) < 8 && now_ms() < until)
         usleep(1000);
-    CHECK_EQ(g_write_calls, 16);
-    CHECK_EQ(g_host_writes_active, 16);
-    CHECK_EQ(g_host_writes_peak, 16);
+    usleep(50000);                                           /* the cap holds: no ninth host call starts */
+    CHECK_EQ(g_write_calls, 8);                              /* DEV_BLK_STRIPE_HOST_CALLS */
+    CHECK_EQ(g_host_writes_active, 8);
+    CHECK_EQ(g_host_writes_peak, 8);
     CHECK_EQ(*wide.status, 0xaa);
     flush = blk_submit(&d, 4, 0, 0, NULL, NULL, 0);
     data = tail;
     younger = blk_submit(&d, 1, 0, 1, &data, &small, 0);
     drv_notify(&d, 0);
     CHECK_EQ(g_fsync_calls, 0);
-    CHECK_EQ(g_write_calls, 16);
+    CHECK_EQ(g_write_calls, 8);
     atomic_store(&g_write_gate_off, -1);
     CHECK(drv_wait_used(&d, 0, 3, 5000));
     CHECK_EQ(*wide.status, 0);
     CHECK_EQ(*flush.status, 0);
     CHECK_EQ(*younger.status, 0);
     CHECK_EQ(g_fsync_calls, 16);
+    CHECK_EQ(g_write_calls, 17);                             /* all 16 pieces, then the younger write */
+    CHECK_EQ(g_host_writes_peak, 8);
     CHECK_EQ(pread(g_files[4].real_fd, readback, small, 0), small);
     CHECK(memcmp(readback, tail, small) == 0);
     CHECK_EQ(pread(g_files[19].real_fd, readback, 65536, 0), 65536);
@@ -3208,10 +3211,11 @@ static void t_wide_stripe_fanout(void)
     read = blk_submit(&d, 0, 0, 1, &data, &meg, 1);
     drv_notify(&d, 0);
     until = now_ms() + 1500;
-    while (atomic_load(&g_read_calls) < 16 && now_ms() < until)
+    while (atomic_load(&g_read_calls) < 8 && now_ms() < until)
         usleep(1000);
-    CHECK_EQ(g_host_reads_active, 16);
-    CHECK_EQ(g_host_reads_peak, 16);
+    usleep(50000);
+    CHECK_EQ(g_host_reads_active, 8);
+    CHECK_EQ(g_host_reads_peak, 8);
     CHECK_EQ(*read.status, 0xaa);
     atomic_store(&g_read_gate_off, -1);
     CHECK(drv_wait_used(&d, 0, 4, 5000));
