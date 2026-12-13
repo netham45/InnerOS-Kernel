@@ -75,3 +75,8 @@ Suggested order: 1 (measure), 4 + 5 (small, safe, cut flush tail and read stalls
 - pf `MEM_BLK_*` per-request spans (issue-to-ack per request type with FLUSH split from write) via `pf_analyze.py` `read_kinds`/`read_run`; the figures above are the core's own windowed histograms.
 - Guest virtqueue size, `max_sectors_kb`, `nr_requests`, filesystem mount options (commit interval, barrier) and who issues 630 KiB writes (Steam/ext4 writeback) - infer from guest config.
 - Whether the s68b crash correlates with the write storm (host pwritev 40 ms for sustained minutes while 4 MiB+ is outstanding): no PS5 dump available.
+
+## 6. Implemented (c65622c..)
+- **Correction to proposal 5:** reads were never gated by a FLUSH (`blk_read_blocked` ignores flush jobs, `blk_pick_read` has no barrier check); only writes were. The new host test `t_read_not_blocked_by_flush` pins that.
+- **Flush:** per-part `wgen`/`sgen` in `dev_blk_file.c` (`file_sync_part`): a part is fsynced only if a write completed since its last successful sync; the first flush after open syncs every part once. On striped disks the FLUSH job fans out one piece per part through the existing `blk_fanout` machinery, so idle workers run the fsyncs concurrently. The barrier is unchanged: a FLUSH starts only after every older write (including write-back ring entries) has finished and holds younger writes.
+- **FUA:** vendor feature bit 40 (`DEV_BLK_F_FUA`) and request flag `DEV_BLK_T_FUA` (1<<30) ORed into a WRITE. The write bypasses the ring and is pwritev + fsync of the touched parts only. **Inert until the guest virtio-blk driver is patched**: stock Linux virtio_blk has no FUA support (no `BLK_FEAT_FUA`, no spec feature bit), so it keeps sending PREFLUSH/POSTFLUSH, which are now cheap.
