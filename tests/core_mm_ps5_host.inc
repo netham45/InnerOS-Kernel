@@ -3102,6 +3102,11 @@ static void test_ptpool(void)
               *(unsigned long long *)(fake_text + 0x39afd90ull + 0x48) != 0);
         CHECK(ps5_ptpool_extend0() == 0 && ps5_ptpool_read(&p) == 0 && p.capacity == cap_ext);   /* a second session adds nothing */
         CHECK(ps5_ptpool_allow(1) == 0);
+        {
+            struct ps5_raw sr = { st_alloc, st_unwire, st_free, st_zero, st_qenter, st_qremove, st_sleep };
+
+            ps5_adapt_bind(&sr);                                 /* back to the allocator the rest of this fixture expects */
+        }
     }
     *(unsigned long long *)(fake_text + 0x39afd90ull + 0x30) = 0;
     *(unsigned *)(fake_text + 0x39afd90ull + 0x54) = 0;
