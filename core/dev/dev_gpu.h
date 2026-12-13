@@ -430,7 +430,7 @@ struct vt_conn {
     u32 nfds;
     int violation;                  /* more descriptors than the protocol allows arrived: the connection must be dropped */
     u64 probe_deadline_ms;           /* absolute capset 1/2 BOOT probe cutoff; zero on normal connections */
-    int long_wait;                  /* set once CONTEXT_INIT went out: from then on a step waits up to gpu_long_wait_ms (not cfg.io_timeout_ms) while the connection is alive */
+    int established;                /* set once CONTEXT_INIT went out: from then on a step has no deadline while the connection is alive (EOF / error / stop / DEAD still end it) */
     int submit_status_supported;    /* opt-in 0x109: probed once after handshake on a virgl connection */
     int transfer_status_supported;  /* per-connection GET/PUT status, required for virgl sockets */
     struct vt_fixed fixed;
@@ -462,15 +462,6 @@ static inline int vt_fixed_writing(const struct vt_conn *c) { return c->fixed.se
 } while (0)
 
 
-/* How long a step on a CONTEXT-INITIALISED connection (replies of SUBMIT_STATUS / transfers / blob creates / resource commands, and the sends of big submits) may wait for the render server while the connection
- * stays alive: the server runs one connection's commands in order and answers a status query only after the one-way SUBMIT_CMD2 before it, which took 3-12 s on the PS5 (Zink/RADV, shader compiles); the
- * old step bound (cfg.io_timeout_ms, 10 s by default) turned that into a lost context and the guest's -ENODEV.  The guest's own synchronous waits are 120 s (virtgpu_vq.c LKL_VIRTGPU_SYNC_WAIT), so the core
- * gives the server the same budget; EOF / an error / a stop or DEAD still end a step at once (every slice).  Connect / handshake / capset probes keep cfg.io_timeout_ms.  A variable so the host tests can
- * run the legacy short bound (gcfg.long_ms = 0). */
-#ifndef LKL_GPU_LONG_WAIT_MS
-#define LKL_GPU_LONG_WAIT_MS 120000u
-#endif
-extern u32 gpu_long_wait_ms;
 
 struct gpu_res;
 

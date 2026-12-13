@@ -63,17 +63,13 @@ vt_expired(struct gpu_dev *g, u64 deadline)
     return 0;
 }
 
-u32 gpu_long_wait_ms = LKL_GPU_LONG_WAIT_MS;
-
+/* The step's cutoff.  Connect / handshake / capset probes are bounded by cfg.io_timeout_ms (and the probe cutoff).  Once CONTEXT_INIT went out the connection is established and a
+ * step has NO deadline: GPU work takes as long as it takes, and a deadline here turned one stalled gpud into the loss of every context.  EOF, a socket error, a device stop or DEAD
+ * still end a step at once (checked every slice). */
 static u64
 vt_deadline(struct gpu_dev *g, const struct vt_conn *c)
 {
-    u32 bound = g->cfg.io_timeout_ms;
-    u64 deadline;
-
-    if (c->long_wait && bound < gpu_long_wait_ms)
-        bound = gpu_long_wait_ms;
-    deadline = vt_now_ms() + bound;
+    u64 deadline = c->established ? ~(u64)0 : vt_now_ms() + g->cfg.io_timeout_ms;
 
     return c->probe_deadline_ms && c->probe_deadline_ms < deadline ?
         c->probe_deadline_ms : deadline;
@@ -649,7 +645,7 @@ vt_context_init_id(struct gpu_dev *g, struct vt_conn *c, u32 id)
     int e = vt_send_cmd(g, c, VT_CMD_CONTEXT_INIT, &id, 1);
 
     if (e == 0)
-        c->long_wait = 1;                       /* handshake and probes are over: the rest of this connection's life waits for the server (gpu_long_wait_ms) */
+        c->established = 1;                     /* handshake and probes are over: the rest of this connection's life waits for the server without a deadline */
     return e;
 }
 
