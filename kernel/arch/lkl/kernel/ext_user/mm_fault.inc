@@ -1419,9 +1419,19 @@ int lkl_ext_user_project_page(struct lkl_external_task *handle, u64 address)
 	return error;
 }
 
+static atomic_long_t lkl_kernel_fault_signals;
+
 static long lkl_kernel_fault_signal(struct lkl_external_task *handle,
 	int signal, int code, u64 address, u32 error_code)
 {
+	const long n = atomic_long_inc_return(&lkl_kernel_fault_signals);
+
+	/* A task that retries the same refused access (Path of Exile 2: two threads spinning
+	 * in Wine's segv_handler, ~50k faults/s) shows up as a burst of identical lines: the
+	 * first 64 fault signals and then every 65536th are logged with their running count. */
+	if (n <= 64 || !(n & 0xffff))
+		pr_info("lkl fault signal #%ld: %s[%d] sig=%d code=%d addr=%#llx err=%#x\n",
+			n, current->comm, task_pid_nr(current), signal, code, address, error_code);
 	lkl_ext_user_set_sync_fault(handle, signal, code, address, 14, error_code);
 	return LKL_EXT_USER_RESUME;
 }
