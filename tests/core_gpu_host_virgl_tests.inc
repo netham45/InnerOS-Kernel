@@ -4471,10 +4471,8 @@ static void test_async_status_failures(void)
     CHECK(c_submit(77, 0, 0, &mc, 4) == VR_OK && now_ns() - t0 < 350000000ll);
     usleep(900000);                                                                    /* >> io_ms = 400 */
     CHECK(vg_wait(&qa, &used, 0) != 0 && gs().ctx_lost == 0 && gs().io_timeouts == 0);
-    l = srv_nth(-1, 0x109, srv_count(-1, 0x109) - 1);
-    CHECK(l != NULL);
-    if (l != NULL)
-        srv_kill_conn(l->conn);
+    CHECK(__atomic_load_n(&S.hung_conn, __ATOMIC_SEQ_CST) != 0);
+    srv_kill_conn(__atomic_load_n(&S.hung_conn, __ATOMIC_SEQ_CST) - 1);
     CHECK(vg_wait(&qa, &used, 5000) == 0 && resp_type(&qa) == VR_UNSPEC);
     CHECK(vg_wait(&qb, &used, 5000) == 0 && resp_type(&qb) != VR_OK);                  /* replayed to a lost context */
     CHECK(gs().ctx_lost == 1 && gs().io_timeouts == 0 && gpu_as.failed == 1);

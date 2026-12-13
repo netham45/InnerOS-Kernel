@@ -28,6 +28,7 @@ static void srv_reset(void)
     __atomic_store_n(&S.scanout_support, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.scanout_status, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.blob_export_status, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.hung_conn, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.scanout_live, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.retire_missing, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.retire_hold_kind, 0, __ATOMIC_SEQ_CST);

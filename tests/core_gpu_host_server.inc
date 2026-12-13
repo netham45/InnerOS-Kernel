@@ -80,6 +80,7 @@ static struct {
     int runs_support;                            /* GET_PARAM(0x10A1) answers 1 and RESOURCE_ATTACH_RUNS (0x10A) works: the fake renderer's iov is the test guest RAM itself */
     int scanout_support;                         /* GET_PARAM(0x10A4) answers 1 and SCANOUT_EXPORT (0x10B) / SCANOUT_RELEASE (0x10C) work (the zero-copy presentation) */
     int scanout_status;                          /* nonzero: the next SCANOUT_EXPORT answers this errno */
+    int hung_conn;                               /* the connection MB_HANG last silenced (+1; 0 = none) */
     int blob_export_status;                      /* nonzero: the next Venus SCANOUT_BLOB_EXPORT (0x111) answers this errno */
     int scanout_dumb_total, scanout_dumb_have;   /* the fake server's dumb-pages export in progress */
     u32 scanout_dumb_id;
@@ -396,6 +397,8 @@ static void *srv_conn_main(void *arg)
         }
         if (srv_mb(MB_HANG, (int)cmd)) {            /* never answer: wait until the connection is closed from our side */
             char b;
+
+            __atomic_store_n(&S.hung_conn, c->id + 1, __ATOMIC_SEQ_CST);
 
             while (recv(c->fd, &b, 1, 0) > 0)
                 ;
