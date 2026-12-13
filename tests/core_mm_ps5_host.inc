@@ -2199,14 +2199,14 @@ static void test_donated_projection(void)
 /* ---- the RAM donation console milestones (ps5_ram_selftest.c) against the model: the same code the stage flag runs -------------------------------------------- */
 static void *ra_alloc(void *obj, ps5_u64 pindex, int req, ps5_u64 npages, ps5_u64 low, ps5_u64 high, ps5_u64 align, ps5_u64 boundary, int memattr)
 {
-    static struct sdesc rdescs[4096];
+    static struct sdesc rdescs[8192];                     /* room for the 16 MiB domain-0 extension (1024 groups) besides the other fixtures */
     static unsigned next_desc;
     void *m;
     unsigned long long pa;
     ps5_u64 k;
 
     (void)obj; (void)pindex; (void)req; (void)low; (void)high; (void)boundary; (void)memattr;
-    if (npages == 0 || next_desc + npages > 4096)
+    if (npages == 0 || next_desc + npages > sizeof(rdescs) / sizeof(rdescs[0]))
         return NULL;
     if (align >= (2ull << 20))
         next_off = (next_off + align - 1) & ~(align - 1);
