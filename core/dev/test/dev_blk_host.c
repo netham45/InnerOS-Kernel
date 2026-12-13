@@ -2957,9 +2957,10 @@ static void t_halt_during_fanned_read(void)
     r = blk_submit(&d, 0, 0, 1, &dst, &bytes, 1);
     drv_notify(&d, 0);
     until = now_ms() + 1500;
-    while (atomic_load(&g_host_reads_active) < PARTS && now_ms() < until)
+    while (atomic_load(&g_host_reads_active) < PARTS - 1 && now_ms() < until)
         usleep(1000);
-    CHECK_EQ(g_host_reads_active, PARTS);
+    usleep(50000);
+    CHECK_EQ(g_host_reads_active, PARTS - 1);                /* the last lane stays free for short reads */
     CHECK_EQ(*r.status, 0xaa);
     /* The younger overlapping write is queued behind this read. Keep it
      * above the write-back max request so both harness builds leave its
