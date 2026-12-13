@@ -281,6 +281,9 @@ static _Atomic long g_read_calls, g_write_calls, g_fsync_calls;
 static _Atomic int g_max_write_iovs;
 static _Atomic long g_event_seq; static long g_ev_write_start[8], g_ev_write_end[8], g_ev_fsync[8];
 static _Atomic int g_ev_n_write, g_ev_n_fsync;
+static _Atomic int g_fsync_by_file[36];                 /* fsync calls per mock file (g_files index) */
+static _Atomic int g_fsync_delay_us, g_fsync_active, g_fsync_peak;
+static int g_ev_fsync_file[8];                          /* which mock file the n-th logged fsync hit */
 static _Atomic int g_write_delay_us;
 static _Atomic int g_write_delay_all_us;                /* every write sleeps this long (concurrency tests) */
 static _Atomic int g_host_writes_active, g_host_writes_peak;
@@ -402,9 +405,17 @@ static int mock_kern_fsync(void *td, int fd, _Bool full)
     (void)full; atomic_fetch_add(&g_fsync_calls, 1);
     if (f == NULL) return 9;
     if ((err = take_inject(&g_inj_fsync)) != 0) return err;
+    atomic_fetch_add(&g_fsync_by_file[f - g_files], 1);
     if (atomic_load(&g_log_events)) {
         int n = atomic_fetch_add(&g_ev_n_fsync, 1);
-        if (n < 8) g_ev_fsync[n] = atomic_fetch_add(&g_event_seq, 1);
+        if (n < 8) { g_ev_fsync[n] = atomic_fetch_add(&g_event_seq, 1); g_ev_fsync_file[n] = (int)(f - g_files); }
+    }
+    {
+        int active = atomic_fetch_add(&g_fsync_active, 1) + 1, peak = atomic_load(&g_fsync_peak);
+        while (peak < active && !atomic_compare_exchange_weak(&g_fsync_peak, &peak, active))
+            ;
+        int d = atomic_load(&g_fsync_delay_us); if (d) usleep(d);
+        atomic_fetch_sub(&g_fsync_active, 1);
     }
     return fsync(f->real_fd) == 0 ? 0 : errno;
 }
@@ -628,6 +639,7 @@ static void reset_mocks(void)
     atomic_store(&g_burst_observe_off, -1);
     atomic_store(&g_burst_reads_at_write, -1);
     atomic_store(&g_event_seq, 0); atomic_store(&g_ev_n_write, 0); atomic_store(&g_ev_n_fsync, 0); atomic_store(&g_trigger_count, 0);
+    memset((void *)g_fsync_by_file, 0, sizeof(g_fsync_by_file)); atomic_store(&g_fsync_delay_us, 0); atomic_store(&g_fsync_active, 0); atomic_store(&g_fsync_peak, 0);
     g_fget_err = g_finstall_err = 0; g_fail_thread_create = 0;
     memset(g_kproc_table, 0, sizeof(g_kproc_table));
     g_irq_free_next = 1; g_running = 0; g_arena_off = 0;
@@ -2453,6 +2465,147 @@ static void t_add_failures(void)
     end();
 }
 
+/* ---- flush by dirty part, concurrent part fsyncs, reads during a flush, FUA ------------------- */
+#define FL_PARTS 8
+static void begin_flush_striped(struct drv *d)
+{
+    lkl_s32 fds[FL_PARTS];
+    static struct lkl_boot_stripe_set set;
+    static struct lkl_boot_disk disk;
+    char path[] = "/tmp/lkl-stripe-flush-XXXXXX";
+    int id = -1;
+
+    reset_mocks();
+    for (int i = 0; i < FL_PARTS; i++) {
+        int fd = mkstemp(path);
+        CHECK(fd >= 0);
+        CHECK_EQ(unlink(path), 0);
+        CHECK_EQ(ftruncate(fd, 128u << 10), 0);
+        g_files[4 + i] = (struct mock_file){ .real_fd = fd, .refs = 1 };
+        fds[i] = 4 + i;
+        memcpy(path, "/tmp/lkl-stripe-flush-XXXXXX", sizeof(path));
+    }
+    set = (struct lkl_boot_stripe_set){ .size = 1u << 20, .part_count = FL_PARTS, .stripe_bytes = 65536, .fds = fds };
+    disk = (struct lkl_boot_disk){ .fd = 4, .flags = LKL_BOOT_F_DISK_STRIPED, .size = 1u << 20,
+                                   .stripe_sets = &set, .stripe_set_count = 1 };
+    CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
+    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 1, &id), 0);
+    drv_probe(d, 0, 1, 1024);
+}
+
+static int fl_total_fsyncs(void) { int n = 0; for (int i = 0; i < 36; i++) n += atomic_load(&g_fsync_by_file[i]); return n; }
+
+static void fl_write_part(struct drv *d, int part, int type_flags)
+{
+    struct blkreq r; uint8_t *buf = arena_alloc(4096); void *bb[1] = { buf }; uint32_t bl[1] = { 4096 };
+    memset(buf, 0x55 + part, 4096);
+    r = blk_submit(d, 1 | (uint32_t)type_flags, (uint64_t)part * 128, 1, bb, bl, 0);
+    drv_notify(d, 0);
+    for (int i = 0; i < 5000 && *r.status == 0xaa; i++) usleep(1000);
+    CHECK_EQ(*r.status, 0);
+}
+
+/* A FLUSH syncs only the parts written since their last sync: the first one syncs every part once (nothing is known about earlier
+ * writers), then only the written parts, then nothing at all. */
+static void t_flush_syncs_only_dirty_parts(void)
+{
+    struct drv d;
+    begin_flush_striped(&d);
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);
+    CHECK_EQ(fl_total_fsyncs(), FL_PARTS);
+    for (int i = 0; i < FL_PARTS; i++) CHECK_EQ(g_fsync_by_file[4 + i], 1);
+    fl_write_part(&d, 1, 0);
+    fl_write_part(&d, 5, 0);
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);
+    CHECK_EQ(fl_total_fsyncs(), FL_PARTS + 2);
+    CHECK_EQ(g_fsync_by_file[4 + 1], 2);
+    CHECK_EQ(g_fsync_by_file[4 + 5], 2);
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);          /* clean: no host call */
+    CHECK_EQ(fl_total_fsyncs(), FL_PARTS + 2);
+    atomic_store(&g_inj_fsync.err, 5); g_inj_fsync.count = 1;       /* a failed sync leaves the part dirty and is reported */
+    fl_write_part(&d, 2, 0);
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 1);
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);
+    CHECK_EQ(g_fsync_by_file[4 + 2], 3);
+    end();
+}
+
+/* The dirty parts of one FLUSH are synced concurrently on the writer pool. */
+static void t_flush_syncs_parts_concurrently(void)
+{
+    struct drv d; long t0, ms;
+    begin_flush_striped(&d);
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);
+    for (int i = 0; i < FL_PARTS; i++) fl_write_part(&d, i, 0);
+    atomic_store(&g_fsync_delay_us, 60000);
+    atomic_store(&g_fsync_peak, 0);
+    t0 = now_ms();
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);
+    ms = now_ms() - t0;
+    atomic_store(&g_fsync_delay_us, 0);
+    CHECK(atomic_load(&g_fsync_peak) >= 2);
+    CHECK(ms < FL_PARTS * 60 - 60);                                   /* serial would be 480 ms */
+    CHECK_EQ(fl_total_fsyncs(), 2 * FL_PARTS);
+    end();
+}
+
+/* A read is not held up by a FLUSH in progress (a flush orders writes only). */
+static void t_read_not_blocked_by_flush(void)
+{
+    struct drv d; struct blkreq f, r; uint8_t *buf; void *bb[1]; uint32_t bl[1] = { 4096 };
+    begin_flush_striped(&d);
+    fl_write_part(&d, 3, 0);
+    atomic_store(&g_fsync_delay_us, 400000);
+    f = blk_submit(&d, 4, 0, 0, NULL, NULL, 0);
+    drv_notify(&d, 0);
+    usleep(30000);                                                    /* the flush is inside its fsyncs */
+    CHECK_EQ(*f.status, 0xaa);
+    buf = arena_alloc(4096); bb[0] = buf;
+    r = blk_submit(&d, 0, 6 * 128, 1, bb, bl, 1);
+    drv_notify(&d, 0);
+    for (int i = 0; i < 200 && *r.status == 0xaa; i++) usleep(1000);
+    CHECK_EQ(*r.status, 0);                                           /* answered within 200 ms ... */
+    CHECK_EQ(*f.status, 0xaa);                                        /* ... while the flush still runs */
+    atomic_store(&g_fsync_delay_us, 0);
+    CHECK(drv_wait_used(&d, 0, 4, 5000));
+    CHECK_EQ(*f.status, 0);
+    end();
+}
+
+/* FUA: the write is durable when acknowledged (pwritev, then fsync of that part only); no flush, no other part touched. */
+static void t_fua_write_is_durable_when_acked(void)
+{
+    struct drv d; struct blkreq r; uint8_t *buf; void *bb[1]; uint32_t bl[1] = { 4096 }; uint64_t f = 0;
+    begin_flush_striped(&d);
+    mmio_w(&d, 0x014, 1); f = (uint64_t)mmio_r(&d, 0x010) << 32; mmio_w(&d, 0x014, 0); f |= mmio_r(&d, 0x010);
+    CHECK(f & (1ull << 40));                                          /* FUA offered */
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);            /* every part clean */
+    fl_write_part(&d, 5, 0);                                          /* dirty, deliberately not synced */
+    int base = fl_total_fsyncs();
+    atomic_store(&g_log_events, 1);
+    atomic_store(&g_ev_n_write, 0); atomic_store(&g_ev_n_fsync, 0); atomic_store(&g_event_seq, 0);
+    atomic_store(&g_fsync_delay_us, 150000);
+    buf = arena_alloc(4096); memset(buf, 0x77, 4096); bb[0] = buf;
+    r = blk_submit(&d, 1 | (1u << 30), 2 * 128, 1, bb, bl, 0);
+    drv_notify(&d, 0);
+    usleep(60000);
+    CHECK_EQ(*r.status, 0xaa);                                        /* not acknowledged before its fsync finished */
+    CHECK(drv_wait_used(&d, 0, 5, 5000));
+    CHECK_EQ(*r.status, 0);
+    atomic_store(&g_fsync_delay_us, 0);
+    CHECK_EQ(fl_total_fsyncs(), base + 1);                            /* one fsync, of part 2 only */
+    CHECK_EQ(g_fsync_by_file[4 + 2], 2);
+    CHECK_EQ(g_ev_n_write, 1); CHECK_EQ(g_ev_n_fsync, 1);
+    CHECK(g_ev_write_end[0] < g_ev_fsync[0]);                         /* pwritev, then fsync */
+    CHECK_EQ(g_ev_fsync_file[0], 4 + 2);
+    atomic_store(&g_log_events, 0);
+    uint8_t *got = file_bytes(0, 1); free(got);
+    CHECK_EQ(pread(g_files[4 + 2].real_fd, bl, 1, 0), 1);
+    CHECK_EQ(*(uint8_t *)bl, 0x77);
+    end();
+}
+
+
 static void t_striped_sets(void)
 {
     struct drv d;
@@ -3247,6 +3400,10 @@ int main(void)
     }
 #endif
     t_striped_sets();
+    t_flush_syncs_only_dirty_parts();
+    t_flush_syncs_parts_concurrently();
+    t_read_not_blocked_by_flush();
+    t_fua_write_is_durable_when_acked();
     t_wide_stripe_fanout();
     t_wide_stripes_preserve_short_read();
     t_halt_during_fanned_read();

@@ -30,6 +30,8 @@ extern int lkl_printf(const char *fmt, ...);
 struct file_part {
     void *fp;                    /* BOOT fget reference until installed */
     int kfd;                     /* descriptor in the kproc table */
+    u64 wgen;                    /* bumped after every completed write call (including a failed one: bytes may have landed) */
+    u64 sgen;                    /* highest wgen observed before a successful fsync started; wgen == sgen means nothing to sync */
 #if DEV_BLK_PROFILE
     struct dev_blk_part_write write;
 #endif
@@ -103,8 +105,8 @@ file_parts_line(void *ctx, u32 disk_unit)
 
 /* One transfer of `length` bytes at byte `offset`; returns 0 or a FreeBSD errno. */
 static int
-file_io(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 offset,
-        int is_write, int first_read)
+file_xfer(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 offset,
+          int is_write, int first_read)
 {
     unsigned long long uio_mem[FILE_UIO_BYTES / 8];
     struct dev_iovec scratch[DEV_VIRTIO_REQ_MAX_BUFS];
@@ -237,6 +239,47 @@ file_io(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 off
     return 0;
 }
 
+/* fsync one part unless nothing was written to it since its last successful sync. The generation is read
+ * before the fsync starts, so a write that completes meanwhile bumps wgen past it and stays dirty. */
+static int
+file_sync_part(struct file_ctx *c, u32 part)
+{
+    struct file_part *p = &c->part[part];
+    const u64 gen = __atomic_load_n(&p->wgen, __ATOMIC_SEQ_CST);
+    u64 seen = __atomic_load_n(&p->sgen, __ATOMIC_SEQ_CST);
+    int error;
+
+    if (gen == seen)
+        return 0;
+    do {
+        const lkl_u64 ft0 = lkl_ft_tsc();
+
+        error = DK(kern_fsync)(dev_curthread(), p->kfd, 1);
+        LKL_FT_END("blk.host_fsync", ft0);
+    } while (error == DEV_B_EINTR || error == DEV_B_ERESTART);
+    if (error == 0)
+        while (seen < gen &&
+               !__atomic_compare_exchange_n(&p->sgen, &seen, gen, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            ;
+    return error;
+}
+
+/* One transfer to one part. A write marks the part dirty once the host call is done; FUA then syncs that
+ * part alone before returning. */
+static int
+file_io(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 offset,
+        int is_write, int first_read)
+{
+    int error = file_xfer(c, r, part, length, offset, is_write, first_read);
+
+    if (is_write) {
+        (void)__atomic_add_fetch(&c->part[part].wgen, 1, __ATOMIC_SEQ_CST);
+        if (error == 0 && r->fua)
+            error = file_sync_part(c, part);
+    }
+    return error;
+}
+
 /* The scheduler calls this only for striped disks while holding its queue
  * lock. Geometry is immutable after BOOT; no kernel or host I/O is involved. */
 static u32
@@ -330,17 +373,17 @@ file_request(void *ctx, struct dev_blk_req *r)
     switch (r->type) {
     case DEV_BLK_TYPE_FLUSH:
     case DEV_BLK_TYPE_FLUSH_OUT:
+        if (r->flush_one) {             /* one piece of a striped flush; the scheduler issues one per part */
+            if (r->flush_part >= c->nparts)
+                return DEV_BLK_STATUS_IOERR;
+            error = file_sync_part(c, r->flush_part);
+            return error == 0 ? DEV_BLK_STATUS_OK : file_error_status(error);
+        }
         DEV_ATOMIC_ADD(&dev_stats.blk_flush_ops, 1);
         error = 0;
         for (u32 part = 0; part < c->nparts; part++) {
-            int one;
+            int one = file_sync_part(c, part);
 
-            do {
-                const lkl_u64 ft0 = lkl_ft_tsc();
-
-                one = DK(kern_fsync)(dev_curthread(), c->part[part].kfd, 1);
-                LKL_FT_END("blk.host_fsync", ft0);
-            } while (one == DEV_B_EINTR || one == DEV_B_ERESTART);
             if (one != 0 && error == 0)
                 error = one;          /* flush every shard even if one fails */
         }
@@ -528,6 +571,8 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
             int fd = set ? set->fds[p] : disk->fd;
 
             part->kfd = -1;
+            part->wgen = 1;             /* the first flush syncs every part once: earlier writers' pages are unknown */
+            part->sgen = 0;
             if (fd < 0 || (error = ki->fget(boot_td, fd, rights, &part->fp)) != 0) {
                 file_release(c);
                 return fd < 0 ? LKL_EINVAL : error;

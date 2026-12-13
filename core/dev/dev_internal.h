@@ -230,6 +230,10 @@ void dev_virtio_registry_reset(void);
 #define DEV_BLK_TYPE_WRITE      1
 #define DEV_BLK_TYPE_FLUSH      4
 #define DEV_BLK_TYPE_FLUSH_OUT  5
+/* Vendor extension (not in the virtio spec; the stock Linux driver never sets it): a guest that negotiated
+ * DEV_BLK_F_FUA may OR this into a WRITE type to ask for "durable when acknowledged". */
+#define DEV_BLK_F_FUA           40
+#define DEV_BLK_T_FUA           (1u << 30)
 #define DEV_BLK_STATUS_OK       0
 #define DEV_BLK_STATUS_IOERR    1
 #define DEV_BLK_STATUS_UNSUP    2
@@ -312,6 +316,9 @@ struct dev_blk_req {
     struct dev_iovec *buf;
     int count;
     int buf_owned;                       /* backend may consume/mutate these iovec entries */
+    int fua;                             /* a WRITE: durable (the touched parts fsynced) before the status is returned */
+    int flush_one;                       /* a FLUSH for flush_part only (a striped flush fans out one piece per part) */
+    u32 flush_part;
 #if DEV_BLK_PROFILE
     u64 read_issue_tsc, read_take_tsc;
     u8 read_writers_at_issue, read_writers_at_take;

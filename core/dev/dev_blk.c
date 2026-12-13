@@ -1048,7 +1048,8 @@ start_write:
                nx->admitted && !nx->publishing && nx->write_bytes != 0 &&
                nx->cached == j->cached && nx->epoch == j->epoch &&
                nx->sec_lo == tail->sec_hi &&
-               nx->io.prio == j->io.prio && nx->write_bytes <= limit - bytes) {
+               nx->io.prio == j->io.prio && nx->io.fua == j->io.fua &&
+               nx->write_bytes <= limit - bytes) {
             const unsigned extra = !nx->cached ? (unsigned)nx->io.count : (tail->wb_off + tail->write_bytes != nx->wb_off);
             u32 next_part = 0;
             if (b->part_writer != NULL &&
@@ -1196,6 +1197,13 @@ blk_piece_take(struct dev_blk *b, struct blk_piece *piece)
 
         if (j->fan_next_byte == j->fan_bytes)
             continue;
+        if (j->is_flush) {              /* one piece per part; the backend skips parts with nothing new to sync */
+            piece->job = j;
+            piece->part = (u32)j->fan_next_byte++;
+            piece->offset = piece->bytes = 0;
+            j->fan_inflight++;
+            return 1;
+        }
         part = b->be.part_at(b->be.ctx, j->io.sector * 512 + j->fan_next_byte,
                              &available);
         if (part >= b->be.stripe_parts || available == 0) {
@@ -1230,6 +1238,14 @@ blk_piece_run(struct blk_worker *worker, const struct blk_piece *piece)
     u64 skip = piece->offset, left = piece->bytes;
     int n = 0;
 
+    if (piece->job->is_flush) {
+        io.buf = NULL;
+        io.count = 0;
+        io.flush_one = 1;
+        io.flush_part = piece->part;
+        return b->be.request(b->be.ctx, &io);
+    }
+
     for (int i = 0; i < parent->count && left != 0; ++i) {
         u64 take = parent->buf[i].iov_len;
 
@@ -1262,7 +1278,8 @@ blk_piece_finish(struct dev_blk *b, const struct blk_piece *piece, int status)
     lkl_host_hlock_lock(b->lock);
     if (status != DEV_BLK_STATUS_OK && j->fan_error == DEV_BLK_STATUS_OK)
         j->fan_error = status;
-    b->part_queues[piece->part].piece_owner = NULL;
+    if (!j->is_flush)
+        b->part_queues[piece->part].piece_owner = NULL;
     j->fan_inflight--;
     lkl_host_hlock_unlock(b->lock);
     blk_kick(b);                        /* next stripe on this part or last-piece waiter */
@@ -1277,8 +1294,11 @@ blk_fanout(struct blk_worker *worker, struct blk_job *job)
     int finished, status;
 
     job->fan_bytes = 0;
-    for (int i = 0; i < job->io.count; ++i)
-        job->fan_bytes += job->io.buf[i].iov_len;
+    if (job->is_flush)
+        job->fan_bytes = b->be.stripe_parts;
+    else
+        for (int i = 0; i < job->io.count; ++i)
+            job->fan_bytes += job->io.buf[i].iov_len;
     job->fan_next_byte = 0;
     job->fan_inflight = 0;
     job->fan_error = DEV_BLK_STATUS_OK;
@@ -1448,7 +1468,7 @@ blk_write_batch(struct blk_worker *worker, struct blk_job *first, unsigned *requ
     struct dev_blk *b = worker->disk;
     struct dev_iovec *iov = worker->vec;
     struct dev_blk_req io = { .type = DEV_BLK_TYPE_WRITE, .prio = first->io.prio, .sector = first->sec_lo,
-                             .buf = iov, .buf_owned = 1 };
+                             .buf = iov, .buf_owned = 1, .fua = first->io.fua };
     const struct blk_job *prev = NULL;
 
     *requests = 0;
@@ -1729,7 +1749,8 @@ blk_worker(void *arg)
             werr = b->wb_err;
             b->wb_err = 0;
             lkl_host_hlock_unlock(b->lock);
-            st = blk_backend_request(b, job, &job->io);
+            st = b->part_queues != NULL ? blk_fanout(worker, job) :
+                 blk_backend_request(b, job, &job->io);
             if (werr && st == DEV_BLK_STATUS_OK)
                 st = DEV_BLK_STATUS_IOERR;  /* a deferred write was lost: do not claim durability */
         } else if (job->batch_next != NULL) {
@@ -1813,7 +1834,7 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
     u8 *t;
     u32 type, ft_depth, bytes = 0, write_bytes = 0, i;
     u32 live = 0;
-    int cacheable = 0;
+    int cacheable = 0, fua = 0;
 #if DEV_BLK_PROFILE
     lkl_u64 cached_enq = 0;
 #endif
@@ -1832,6 +1853,13 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
     if (req->buf[0].iov_len != sizeof(*h) || status.iov_len != 1)
         goto out;
     type = h->type;
+    if ((type & DEV_BLK_T_FUA) != 0) {
+        if ((type & ~DEV_BLK_T_FUA) != DEV_BLK_TYPE_WRITE ||
+            !(b->dev.driver_features & (1ull << DEV_BLK_F_FUA)))
+            goto unsupported;
+        type = DEV_BLK_TYPE_WRITE;
+        fua = 1;
+    }
     if (type != DEV_BLK_TYPE_READ && type != DEV_BLK_TYPE_WRITE &&
         type != DEV_BLK_TYPE_FLUSH && type != DEV_BLK_TYPE_FLUSH_OUT)
         goto unsupported;
@@ -1842,7 +1870,7 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
         if (bytes != 0 && (bytes & 511) == 0 && h->sector <= (0x7fffffffffffffffull >> 9) &&
             h->sector < b->be.capacity / 512 && bytes <= b->be.capacity - h->sector * 512)
             write_bytes = bytes;
-        cacheable = b->wb_buf != NULL && !b->be.read_only && write_bytes != 0 &&
+        cacheable = b->wb_buf != NULL && !b->be.read_only && !fua && write_bytes != 0 &&
                     (b->swap_cache ? write_bytes <= DEV_BLK_SWAP_WB_MAXREQ :
                      write_bytes <= DEV_BLK_WB_MAXREQ && req->buf_count <= DEV_VIRTIO_REQ_MAX_BUFS);
         if (cacheable) {
@@ -1874,6 +1902,9 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
     job->io.buf = req->buf_count <= DEV_VIRTIO_REQ_MAX_BUFS ? &req->buf[1] : NULL;
     job->io.count = req->buf_count - 2;
     job->io.buf_owned = 0;
+    job->io.fua = fua;
+    job->io.flush_one = 0;
+    job->io.flush_part = 0;
     job->is_read = type == DEV_BLK_TYPE_READ;
     job->is_flush = type == DEV_BLK_TYPE_FLUSH || type == DEV_BLK_TYPE_FLUSH_OUT;
     job->run_next = NULL;
@@ -2229,6 +2260,8 @@ dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
                              (1ull << DEV_VIRTIO_F_INDIRECT_DESC);
     if (be->read_only)
         b->dev.device_features |= 1ull << VIRTIO_BLK_F_RO;
+    else
+        b->dev.device_features |= 1ull << DEV_BLK_F_FUA;
     if (nqueues > 1) {
         b->dev.device_features |= 1ull << VIRTIO_BLK_F_MQ;
         *(u16 *)(b->config + BLK_CONFIG_NQUEUES) = (u16)nqueues;
