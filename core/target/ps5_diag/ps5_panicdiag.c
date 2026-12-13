@@ -104,7 +104,7 @@ static ps5_u8 pd_stock_byte(const struct pd_site *s, unsigned i)
     return s->fill ? s->fill : s->stock[i];
 }
 
-/* 1 = the site holds the stock bytes (patched = 0) or our patch followed by the untouched stock tail (patched = 1).  *bad = the first mismatching byte, *have/*want its values. */
+/* 1 = the site holds the stock bytes (patched = 0) or our patch followed by the untouched stock tail (patched = 1).  the first mismatching byte goes to bad, its values to have and want. */
 static int pd_match(ps5_u64 text, const struct pd_site *s, int patched, unsigned *bad, ps5_u8 *have, ps5_u8 *want)
 {
     unsigned i;
