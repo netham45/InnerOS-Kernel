@@ -2222,8 +2222,7 @@ dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
     b->admit_byte_limit = BLK_ADMIT_WRITE_BYTES;
     b->wb_job_limit = DEV_BLK_WB_JOBS;
     if (be->stripe_parts != 0) {
-        b->writer_limit = be->stripe_parts < DEV_BLK_MAX_STRIPE_WORKERS - 1 ?
-                          be->stripe_parts : DEV_BLK_MAX_STRIPE_WORKERS - 1;
+        b->writer_limit = be->stripe_parts < DEV_BLK_STRIPE_WRITERS ? be->stripe_parts : DEV_BLK_STRIPE_WRITERS;
         b->worker_limit = b->writer_limit + 1;
         b->part_writer = dev_alloc((unsigned long)be->stripe_parts * sizeof(*b->part_writer));
         if (b->part_writer == NULL) {
