@@ -1,0 +1,129 @@
+diff -urN a/loader_xom_guard1060.inc b/loader_xom_guard1060.inc
+--- a/loader_xom_guard1060.inc	1970-01-01 00:00:00.000000000 +0000
++++ b/loader_xom_guard1060.inc	2026-12-13 22:32:33.977697519 +0000
+@@ -0,0 +1,93 @@
++/* XOM guard (patch 9c-xom-guard): stop BEFORE the first kernel-text read when kernel text is still execute-only.
++ *
++ * Without the hypervisor defeat (byepervisor carrier + rest/resume), a kernel_copyout of a text address is a data read of an execute-only page: the hypervisor cannot handle it, injects #SX and the
++ * kernel panics at once (docs: local://xom-guard-review.md).  Nothing can catch that fault, so it is never provoked: the loader reads only the page-table LEAF of a few text pages (data: page tables are guest
++ * RAM) and requires XOTEXT (bit 58) to be clear.  The carrier clears that bit on every text page before rest mode (byepervisor hv_1060.c enable_kernel_text_writes), a console that skipped it keeps it set.
++ * The check is fail-closed: a leaf that cannot be read is treated like a set bit.  Only data addresses are read here. */
++#ifndef LOADER_XOM_GUARD1060_INC
++#define LOADER_XOM_GUARD1060_INC
++
++#define LOADER_XOM_STATUS_ACTIVE  75   /* text is still execute-only: the hypervisor defeat was not run this boot */
++#define LOADER_XOM_STATUS_UNKNOWN 76   /* the page-table walk itself failed: readability cannot be established */
++
++/* The kernel pmap, with the direct map set for find_mapping_leaf (the same reads loader_fw_table.c does for its identity scan).  0 = ok. */
++static int loader_xom_pmap(uint64_t *pmap_out)
++{
++  uint64_t proc=(uint64_t)kernel_get_proc(0),vmspace=0,pmap=0,pml4=0,cr3=0;
++  if(!g_loader_fw_table||!proc||
++     kernel_copyout(proc+ps5_fw_table_scalar(g_loader_fw_table,PS5_FW_KABI_OFFSET_PROC_P_VMSPACE),&vmspace,8)||!vmspace||
++     kernel_copyout(vmspace+ps5_fw_table_scalar(g_loader_fw_table,PS5_FW_HELPERS_VM_MAP_PMAP),&pmap,8)||!pmap||
++     kernel_copyout(pmap+ps5_fw_table_scalar(g_loader_fw_table,PS5_FW_PS5_OFF_PMAP_PM_PML4),&pml4,8)||
++     kernel_copyout(pmap+ps5_fw_table_scalar(g_loader_fw_table,PS5_FW_PS5_OFF_PMAP_PM_CR3),&cr3,8)||
++     !pml4||!cr3||pml4<cr3)return -1;
++  kdset_dmap_1060(pml4-cr3);
++  *pmap_out=pmap;
++  return 0;
++}
++
++/* 0 = the leaf of `va` is present and not execute-only (readable); 1 = XOTEXT set; -1 = cannot tell.  *leaf is the PTE/PDE value (0 when the walk failed). */
++static int loader_xom_leaf_state(uint64_t pmap,uint64_t va,uint64_t *leaf)
++{
++  uint64_t where=0;unsigned levels=0;
++  *leaf=0;
++  if(find_mapping_leaf(pmap,va,&where,leaf,&levels)||!(*leaf&FW1060_PAGE_PRESENT))return -1;
++  return (*leaf&FW1060_PAGE_XOTEXT)!=0;
++}
++
++static void loader_xom_report(const char *mark,uint64_t leaf,uint64_t va)
++{
++  loader_preblob_flight(mark,leaf);
++  LOADER_MARK(mark,leaf,va);
++}
++
++/* Run once, before any kernel_copyout of an address inside kernel text.  0 = text is readable; LOADER_XOM_STATUS_* otherwise (the caller reports and exits without touching text). */
++static int loader_xom_guard(int client)
++{
++  const uint64_t text=(uint64_t)KERNEL_ADDRESS_TEXT_BASE,bytes=p3_fw_value(PS5_FW_PS5_CONST_KERNEL_TEXT_BYTES);
++  uint64_t probe[4],pmap=0,leaf=0,first=0,bad=0;
++  unsigned n=0,i;
++  int state=0;
++  (void)client;
++  probe[n++]=text;                                                          /* first text page */
++  if(bytes>=0x2000)probe[n++]=(text+bytes-1)&~0xfffULL;                     /* last text page */
++  probe[n++]=text+g_fw1060_profile.cfi_pairs[0].thunk_offset;               /* the thunks and landings the bootstrap reads */
++  probe[n++]=text+g_fw1060_profile.temporary_thunk_offset;
++  if(loader_xom_pmap(&pmap)){
++    loader_xom_report("xom-guard-unreadable",0,text);
++    fprintf(stderr,"module-loader: cannot walk the kernel page tables; not touching kernel text\n");
++    notifyf("InnerOS loader: cannot check kernel text protection\nNothing was touched. Hypervisor defeat (byepervisor) not verified.");
++    return LOADER_XOM_STATUS_UNKNOWN;
++  }
++  for(i=0;i<n;++i){
++    state=loader_xom_leaf_state(pmap,probe[i],&leaf);
++    if(i==0)first=leaf;
++    if(state){bad=probe[i];break;}
++  }
++  if(!state){
++    loader_xom_report("xom-guard-ok",first,n);
++    return 0;
++  }
++  if(state<0){
++    loader_xom_report("xom-guard-unreadable",leaf,bad);
++    fprintf(stderr,"module-loader: kernel text leaf at %llx is not readable through the page tables; not touching kernel text\n",(unsigned long long)bad);
++    notifyf("InnerOS loader: cannot check kernel text protection\nNothing was touched. Hypervisor defeat (byepervisor) not verified.");
++    return LOADER_XOM_STATUS_UNKNOWN;
++  }
++  loader_xom_report("xom-guard-fail",leaf,bad);
++  fprintf(stderr,"module-loader: hypervisor defeat (byepervisor) not run this boot: kernel text is still execute-only (leaf %016llx at %llx); nothing was touched\n",
++          (unsigned long long)leaf,(unsigned long long)bad);
++  notifyf("InnerOS loader: hypervisor defeat (byepervisor) not run this boot\nKernel text is still execute-only. Nothing was touched.\nRun byepervisor, rest and resume the console, then start the loader again.");
++  return LOADER_XOM_STATUS_ACTIVE;
++}
++
++/* The same test for one address that is about to be read (the diagnostic read of the getpid function).  1 = readable. */
++static int loader_xom_text_ok(uint64_t va)
++{
++  uint64_t pmap=0,leaf=0;
++  if(loader_xom_pmap(&pmap)||loader_xom_leaf_state(pmap,va,&leaf)!=0){
++    loader_xom_report("xom-guard-fail-address",leaf,va);
++    return 0;
++  }
++  return 1;
++}
++#endif
+diff -urN a/phase3_runtime1060.c b/phase3_runtime1060.c
+--- a/phase3_runtime1060.c	2026-12-13 22:32:27.402573026 +0000
++++ b/phase3_runtime1060.c	2026-12-13 22:32:27.429573537 +0000
+@@ -28,6 +28,7 @@
+ extern void loader_preblob_flight(const char *, uint64_t);
+ #define PHASE3_INIT_ROUTER_OFFSET 0x000ULL
+ #include "loader_fw_locator1060.inc"
++#include "loader_xom_guard1060.inc"
+ #define PHASE3_HELLO_ROUTER_OFFSET 0x200ULL
+ 
+ static int p3phase(int client, const char *name, uint64_t a, uint64_t b)
+@@ -946,6 +947,11 @@
+   }
+   loader_preblob_flight("profile-preflight-end", 0);
+   LOADER_MARK("profile-preflight-end", 0, 0);
++  {
++    /* Patch 9c: BEFORE the first kernel-text read (the stock preflight and everything after it may read thunks, landings and the getpid function). */
++    const int xom=loader_xom_guard(client);
++    if(xom){status=xom;goto report;}
++  }
+   loader_preblob_flight("stock-preflight-begin", 0);
+   LOADER_MARK("stock-preflight-begin", 0, 0);
+   if(p3_stock_preflight(client)){status=13;goto report;}
+@@ -983,7 +989,7 @@
+       LOADER_MARK("diag-getpid-read-begin",tab+20*g_fw1060_profile.sysent_size+g_fw1060_profile.sy_call_offset,tab);
+       diag_rc=kernel_copyout(tab+20*g_fw1060_profile.sysent_size+g_fw1060_profile.sy_call_offset,&fn,8);
+       LOADER_MARK("diag-getpid-read-fn",fn,(uint64_t)(int64_t)diag_rc);
+-      if(!diag_rc&&fn){
++      if(!diag_rc&&fn&&loader_xom_text_ok(fn)){
+         LOADER_MARK("diag-getpid-text-read-begin",fn,fn+8);
+         (void)kernel_copyout(fn,&head,8);(void)kernel_copyout(fn+8,&head2,8);
+         (void)p3phase(client,"diag-getpid-sycall",fn,fn-KERNEL_ADDRESS_TEXT_BASE);

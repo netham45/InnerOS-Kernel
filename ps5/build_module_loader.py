@@ -57,6 +57,7 @@ PATCH_FILES = {
     '99zz-local-sync': 'standalone-99zz-local-sync.patch',          # patches apply in sorted-name order: this one LAST (after 92, 96, 99y, 99z: same files and functions)
     '9a-drop-dead-kdlsym': 'standalone-9a-drop-dead-kdlsym.patch',
     '9b-fw-table': 'standalone-9b-fw-table.patch',
+    '9c-xom-guard': 'standalone-9c-xom-guard.patch',                # applies AFTER 9b and 99z (it edits their preflight and diagnostic read)
 }
 RELEASE_CFLAGS = ('-O2', '-g0', '-DNDEBUG')
 KNOBS = {  # knob -> (required patch, extra cflags)
@@ -326,6 +327,10 @@ def build(args):
             raise SystemExit(f'70-session-mode needs {sorted(missing)}')
         if '20-iface-test-mode' in patch_names:
             raise SystemExit('70-session-mode contains the interface mode: do not apply 20-iface-test-mode with it')
+    if '9c-xom-guard' in patch_names:
+        missing = {'9b-fw-table', '99z-fresh-path-acks'} - set(patch_names)
+        if missing:
+            raise SystemExit(f'9c-xom-guard needs {sorted(missing)}')
     if '80-session-loop' in patch_names and '70-session-mode' not in patch_names:
         raise SystemExit('80-session-loop needs 70-session-mode')
     if 'PHASE3_SESSION_MODE' in {k.split('=')[0] for k in knobs}:
