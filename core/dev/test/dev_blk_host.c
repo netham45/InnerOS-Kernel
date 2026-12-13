@@ -1679,7 +1679,7 @@ static void t_flush_and_order(void)
     CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
     CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, &used), 0);
     CHECK_EQ(blk_do(&d, 5, 0, 0, NULL, NULL, 0, &used), 0);
-    CHECK_EQ(g_fsync_calls, 2);
+    CHECK_EQ(g_fsync_calls, 1);                 /* the first flush syncs the never-synced part; the second finds it clean */
     /* write A (slow), flush F, write B submitted back to back: A end < F < B start */
     atomic_store(&g_log_events, 1);
     atomic_store(&g_ev_n_write, 0); atomic_store(&g_ev_n_fsync, 0); atomic_store(&g_event_seq, 0);
