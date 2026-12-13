@@ -243,15 +243,20 @@ static int holds(struct spmap *pm)
 }
 /* the model DMAP: physical address -> page-table memory.  One live pmap per test phase (the tests that hold several rebind with bind_arena()). */
 static unsigned char *global_arena_for_dmap;
-static void *data_view(unsigned long long pa)         /* the model DMAP of mock RAM: a shared view of the memfd page (physical addresses below PT_PA_BASE are memfd offsets) */
+static void *data_view(unsigned long long pa)         /* the model DMAP of mock RAM: one linear shared view of the memfd (physical addresses below PT_PA_BASE are memfd offsets) */
 {
-    static void *views[1 << 14];
-    unsigned long long g = pa >> 14;
-    void **v = &views[g & ((1 << 14) - 1)];
+    static unsigned char *view;
 
-    if (*v == NULL || ((unsigned long long)(uintptr_t)*v & 0) != 0)
-        *v = mmap(NULL, 16384, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, (off_t)(g << 14));
-    return (char *)*v + (pa & 16383);
+    /* Linear, as the console's DMAP is: a run written across 16 KiB pages (the domain-0 extension's node array) stays in one
+     * mapping.  Pages past the memfd's current size are never touched (every PA comes from an allocation that grew it). */
+    if (view == NULL) {
+        void *v = mmap(NULL, (size_t)PT_PA_BASE, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, 0);
+
+        if (v == MAP_FAILED)
+            abort();
+        view = v;
+    }
+    return view + pa;
 }
 #define DMAP_FAKE_BASE 0x00004e0000000000ull
 static void *m_dmap2(unsigned long long pa)
