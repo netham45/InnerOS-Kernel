@@ -4,6 +4,7 @@
 #include "ps5_ptpool.h"
 #include "ps5_fw.h"
 #include "ps5_mm_adapt.h"
+#include "ps5_adapt.h"
 #include "mm_pte.h"
 #include "lkl_keep.h"
 #include "lkl_mm.h"
@@ -72,8 +73,8 @@ static ps5_u64 ld64(ps5_u64 addr)
 int ps5_ptpool_read(struct ps5_ptpool *out)
 {
     const struct ps5_mm_raw *r = ps5_mm_raw_get();
-    ps5_u64 pool, base, node, end;
-    ps5_u32 cap, n = 0;
+    ps5_u64 pool, base, node, end, base_b, end_b = 0;
+    ps5_u32 cap, cap_b = 0, n = 0;
 
     out->capacity = out->free = out->unsure = 0;
     if (text == 0 || r->mtx_lock == 0)
@@ -83,14 +84,26 @@ int ps5_ptpool_read(struct ps5_ptpool *out)
     base = ld64(pool + PS5_PT_POOL_NODES);
     if (!PS5_KPTR_OK(base) || cap == 0 || cap > (1u << 20))
         return 6;
-    out->capacity = cap;
     end = base + (ps5_u64)cap * PS5_PT_NODE_BYTES;
-    if (ld64(pool + PS5_PT_POOL_NODES_B) != 0)
-        out->unsure = 1;                                         /* a second node array that this walk does not know the extent of */
+    base_b = ld64(pool + PS5_PT_POOL_NODES_B);
+    if (base_b != 0) {                                           /* the second array (ps5_ptpool_extend0) */
+        cap_b = *(const volatile ps5_u32 *)(pool + PS5_PT_POOL_COUNT_B);
+        if (!PS5_KPTR_OK(base_b) || cap_b == 0 || cap_b > (1u << 20)) {
+            out->unsure = 1;
+            base_b = 0;
+            cap_b = 0;
+        } else {
+            end_b = base_b + (ps5_u64)cap_b * PS5_PT_NODE_BYTES;
+        }
+    }
+    out->capacity = cap + cap_b;
     r->mtx_lock((char *)(unsigned long)pool + PS5_PT_POOL_LOCK, 0, 0, 0);
     node = ld64(pool + PS5_PT_POOL_HEAD);
     while (node != 0) {
-        if (node < base || node >= end || ((node - base) % PS5_PT_NODE_BYTES) != 0 || n >= cap) {
+        const int in_a = node >= base && node < end && ((node - base) % PS5_PT_NODE_BYTES) == 0;
+        const int in_b = base_b != 0 && node >= base_b && node < end_b && ((node - base_b) % PS5_PT_NODE_BYTES) == 0;
+
+        if ((!in_a && !in_b) || n >= cap + cap_b) {
             out->unsure = 1;                                     /* stray pointer, foreign array or a cycle: stop, report what was counted */
             break;
         }
@@ -539,6 +552,74 @@ int ps5_ptres_plan(ps5_u64 pa, ps5_u64 bytes, struct ps5_ptres_plan *out)
     out->nodes_pa = pa;
     out->pages_pa = pa + nodes_bytes;
     out->pages = (ps5_u32)n;
+    return 0;
+}
+
+int ps5_ptpool_extend0(void)
+{
+    const struct ps5_mm_raw *r = ps5_mm_raw_get();
+    const ps5_u32 phys_off = (ps5_u32)ps5_fw(PS5_FW_KABI_OFFSET_VM_PAGE_PHYS_ADDR);
+    ps5_u64 pool, bytes, nodes = 0, last, i;
+    struct ps5_ptres_plan plan;
+    void *m = 0;
+    int err = 0;
+
+    if (text == 0 || r->mtx_lock == 0 || r->dmap == 0)
+        return 6;
+    pool = text + PS5_RAW_PT_POOL;
+    if (ld64(pool + PS5_PT_POOL_NODES_B) != 0) {                 /* installed by an earlier session of this boot: never twice */
+        lkl_printf("ps5: ptpool: domain 0 already has a second array (%u pages)\n",
+                   *(const volatile ps5_u32 *)(pool + PS5_PT_POOL_COUNT_B));
+        return 0;
+    }
+    /* Kernel-owned (not the donor's): it outlives the session that installs it, because Sony's own processes
+     * take pages from the shared LIFO list too and may still hold them when the guest is gone. */
+    for (bytes = PS5_PT0_EXT_MAX_BYTES; bytes >= PS5_PTRES_MIN_BYTES && m == 0; bytes >>= 1)
+        m = ps5_ki_page_block_alloc((unsigned long)(bytes >> 12), PS5_GROUP_BYTES);
+    if (m == 0)
+        return 12;
+    bytes <<= 1;                                                 /* the loop halved once past the size that succeeded */
+    err = ps5_ptres_plan(*(const volatile ps5_u64 *)((const char *)m + phys_off), bytes, &plan);
+    if (err == 0) {
+        nodes = (ps5_u64)(unsigned long)r->dmap(plan.nodes_pa);
+        if (!PS5_KPTR_OK(nodes))
+            err = 22;
+    }
+    if (err != 0) {
+        ps5_ki_page_block_free(m, (unsigned long)(bytes >> 12));
+        return err;
+    }
+    /* The chain is built before the record is touched: next pointers only, +0x2c = 0 (zero the page on demand), +0x2d = domain 0. */
+    for (i = 0; i < plan.pages; i++) {
+        volatile ps5_u64 *w = (volatile ps5_u64 *)(nodes + i * PS5_PT_NODE_BYTES);
+
+        w[0] = i + 1 < plan.pages ? nodes + (i + 1) * PS5_PT_NODE_BYTES : 0;
+        w[1] = w[2] = w[3] = w[4] = w[5] = 0;
+        ((volatile unsigned char *)w)[pt_node_domain_off] = 0;
+    }
+    last = nodes + (ps5_u64)(plan.pages - 1) * PS5_PT_NODE_BYTES;
+    r->mtx_lock((char *)(unsigned long)pool + PS5_PT_POOL_LOCK, 0, 0, 0);
+    if (ld64(pool + PS5_PT_POOL_NODES_B) != 0 || *(const volatile ps5_u32 *)(pool + PS5_PT_POOL_COUNT_B) != 0) {
+        err = 16;
+    } else {
+        /* The array is described first (the PA->node scans then know it), then its nodes go in front of the free list.
+         * The quota is left alone: Sony's vm_map reservations stay bounded as before, the guest uses the extra pages. */
+        *(volatile ps5_u64 *)(pool + PS5_PT_POOL_PA_B) = plan.pages_pa;
+        *(volatile ps5_u32 *)(pool + PS5_PT_POOL_COUNT_B) = plan.pages;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        *(volatile ps5_u64 *)(pool + PS5_PT_POOL_NODES_B) = nodes;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        *(volatile ps5_u64 *)last = ld64(pool + PS5_PT_POOL_HEAD);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        *(volatile ps5_u64 *)(pool + PS5_PT_POOL_HEAD) = nodes;
+    }
+    r->mtx_unlock((char *)(unsigned long)pool + PS5_PT_POOL_LOCK, 0, 0, 0);
+    if (err != 0) {
+        ps5_ki_page_block_free(m, (unsigned long)(bytes >> 12));
+        return err;
+    }
+    lkl_printf("ps5: ptpool: domain 0 extended by %u page-table pages (%llx bytes at pa %llx), permanent for this boot\n",
+               plan.pages, bytes, plan.res_pa);
     return 0;
 }
 

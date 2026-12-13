@@ -1351,6 +1351,12 @@ int lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva)
             return -12;
         }
     }
+    {   /* Upper tables (PD/PDP) only come from domain 0: give it a permanent second array, once per boot.  Best effort. */
+        int xe = ps5_ptpool_extend0();
+
+        if (xe != 0)
+            lkl_printf("ps5: ptpool: domain 0 extension not installed (errno %d)\n", xe);
+    }
     *kva = (ps5_u64)(unsigned long)ps5_mm_raw_get()->dmap(S.runs[0].pa);
     return 0;
 }

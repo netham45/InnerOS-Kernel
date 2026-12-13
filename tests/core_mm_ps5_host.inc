@@ -3080,6 +3080,24 @@ static void test_ptpool(void)
     *(unsigned long long *)(fake_text + 0x39afd90ull + 0x30) = 0x1000;                   /* a second node array we do not know: a lower bound */
     CHECK(ps5_ptpool_read(&p) == 0 && p.unsure == 1 && p.free == 1500);
     CHECK(ps5_ptpool_allow(1) == 12);                                                     /* uncertain list bounds fail closed */
+    /* the permanent domain-0 extension: a second array of kernel pages in front of the free list, counted by the walk, once per boot */
+    pool_setup(2000, 1500);
+    *(unsigned long long *)(fake_text + 0x39afd90ull + 0x30) = 0;
+    *(unsigned long long *)(fake_text + 0x39afd90ull + 0x48) = 0;
+    *(unsigned *)(fake_text + 0x39afd90ull + 0x54) = 0;
+    {
+        unsigned cap_ext;
+
+        CHECK(ps5_ptpool_extend0() == 0);
+        CHECK(ps5_ptpool_read(&p) == 0 && p.unsure == 0 && p.capacity > 2000 && p.free == 1500 + (p.capacity - 2000) && n_poollock == 0);
+        cap_ext = p.capacity;
+        CHECK(*(unsigned *)(fake_text + 0x39afd90ull + 0x54) == cap_ext - 2000 &&
+              *(unsigned long long *)(fake_text + 0x39afd90ull + 0x48) != 0);
+        CHECK(ps5_ptpool_extend0() == 0 && ps5_ptpool_read(&p) == 0 && p.capacity == cap_ext);   /* a second session adds nothing */
+        CHECK(ps5_ptpool_allow(1) == 0);
+    }
+    *(unsigned long long *)(fake_text + 0x39afd90ull + 0x30) = 0;
+    *(unsigned *)(fake_text + 0x39afd90ull + 0x54) = 0;
     pool_setup(0, 0);
     CHECK(ps5_ptpool_read(&p) == 6 && ps5_ptpool_allow(5) == 12);                        /* unreadable pool refuses */
     ps5_ptpool_stats_get(&st1);

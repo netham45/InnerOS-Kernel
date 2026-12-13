@@ -77,6 +77,16 @@ extern ps5_u32 ps5_pt_ext_domain, ps5_pmap_domain, ps5_pt_pool_enabled, ps5_pt_p
 #define PS5_PTRES_SLACK        64u       /* minimum free private PT pages (no domain-0 fallback) */
 #define PS5_PTRES_MIN_BYTES    (4ull << 20)    /* a reserve smaller than this is not worth installing */
 #define PS5_PTRES_MAX_BYTES    (1ull << 30)
+/* The second node array of a pool record (docs/PS5_PT_CAPACITY_DESIGN.md: +0x30 nodes2, +0x48 PA of array 2, +0x54 count2): 8 bytes after
+ * the array-1 PA, 4 after the array-1 count. */
+#define PS5_PT_POOL_PA_B    (PS5_PT_POOL_PA + 8u)
+#define PS5_PT_POOL_COUNT_B (PS5_PT_POOL_COUNT + 4u)
+#define PS5_PT0_EXT_MAX_BYTES (16ull << 20)   /* the permanent domain-0 extension: ~4000 more upper-table pages */
+/* Give Sony's domain-0 pool (where every PD/PDP page comes from) a permanent second array of kernel-owned, wired, physically
+ * contiguous pages (16 MiB, down to 4 MiB if that cannot be had).  Once per console boot: when the record already has a second
+ * array (an earlier session installed it) nothing is added.  Never removed: Sony's processes may hold its pages.  0, 6 (unbound),
+ * 12 (no contiguous run), 16 (the record has a second array that is not ours or changed under us). */
+int ps5_ptpool_extend0(void);
 
 struct ps5_ptres_plan {
     ps5_u64 res_pa;         /* physical start of the carved run */
