@@ -3087,8 +3087,11 @@ static void test_ptpool(void)
     *(unsigned *)(fake_text + 0x39afd90ull + 0x54) = 0;
     {
         unsigned cap_ext;
+        int xe = ps5_ptpool_extend0();
 
-        CHECK(ps5_ptpool_extend0() == 0);
+        if (xe != 0)
+            fprintf(stderr, "ps5_ptpool_extend0 = %d\n", xe);
+        CHECK(xe == 0);
         CHECK(ps5_ptpool_read(&p) == 0 && p.unsure == 0 && p.capacity > 2000 && p.free == 1500 + (p.capacity - 2000) && n_poollock == 0);
         cap_ext = p.capacity;
         CHECK(*(unsigned *)(fake_text + 0x39afd90ull + 0x54) == cap_ext - 2000 &&
