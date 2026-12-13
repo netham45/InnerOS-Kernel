@@ -1626,6 +1626,7 @@ static void test_server_hang(void)
     struct vreq q;
     u8 d[16] = { 0 };
     u32 used;
+    u64 to0;
 
     srv_reset();
     gc.io_ms = 300;
@@ -1637,17 +1638,24 @@ static void test_server_hang(void)
     CHECK(now_ns() - t0 > 250000000ll && now_ns() - t0 < 4000000000ll);
     CHECK(gs().io_timeouts >= 1 && gs().ctx_lost == 1);
     CHECK(c_ctx_destroy(1) == VR_OK);
-    /* ... and a SYNC_WAIT that is never answered */
+    /* ... and a SYNC_WAIT that is never answered: an established connection has NO deadline, it stays pending while the server lives, and the server closing ends it at once */
     CHECK(c_ctx_create(2, 4) == VR_OK);
     srv_misbehave(MB_HANG, 23, 1);
     t0 = now_ns();
+    to0 = gs().io_timeouts;
     q = c_submit_post(2, 0, VF_FENCE | VF_RING, 5, d, 16, 16, 1);
+    CHECK(srv_wait_count(-1, 23, 1, 2000));
+    usleep(1000000);                                                                    /* >> io_ms = 300 */
+    CHECK(vg_wait(&q, &used, 0) != 0 && gs().ctx_lost == 1 && gs().io_timeouts == to0);   /* still waiting, no timeout */
+    srv_kill_conn(srv_nth(-1, 23, 0)->conn);
     CHECK(vg_wait(&q, &used, 8000) == 0 && expect_fence(&q, VR_UNSPEC, 5, 2, 0));
-    CHECK(now_ns() - t0 > 250000000ll && now_ns() - t0 < 4000000000ll);
+    CHECK(now_ns() - t0 > 900000000ll && now_ns() - t0 < 4000000000ll);
+    CHECK(gs().io_timeouts == to0 && gs().ctx_lost == 2);
     CHECK(c_ctx_destroy(2) == VR_OK);
-    /* a blob create that is never answered */
+    /* a blob create that is never answered, then EOF */
     CHECK(c_ctx_create(3, 4) == VR_OK);
     srv_misbehave(MB_HANG, 18, 1);
+    srv_kill_later(18, 500);
     CHECK(c_blob(3, 1, 2, 3, 1, 4096, 0) == VR_UNSPEC);
     CHECK(c_ctx_destroy(3) == VR_OK);
     CHECK(WAIT_STAT32(native_fds, 2, 3000));
@@ -1767,10 +1775,12 @@ static void test_fixed_wait_checkpoints(void)
     srv_misbehave(MB_HANG, 23, 1);
     struct vreq stuck = c_submit_post(1, 0, VF_FENCE | VF_RING, 42, stream, 16, 16, 1);
     CHECK(srv_wait_count(1, 23, 2, 200));
-    __atomic_store_n(&gpu_test_clock_offset_s, 171, __ATOMIC_RELAXED);
+    __atomic_store_n(&gpu_test_clock_offset_s, 171, __ATOMIC_RELAXED);              /* far past any former bound: there is no deadline */
     CHECK(c_submit(2, 0, 0, stream, sizeof(stream)) == VR_OK);
-    CHECK(vg_wait(&stuck, NULL, 500) == 0 && expect_fence(&stuck, VR_UNSPEC, 42, 1, 0));
-    CHECK(gs().io_timeouts == 1 && gs().ctx_lost == 1 && gs().ctx_live == 1);
+    CHECK(vg_wait(&stuck, NULL, 300) != 0 && gs().io_timeouts == 0 && gs().ctx_lost == 0);
+    srv_kill_conn(1);                                                                 /* EOF ends the wait at once */
+    CHECK(vg_wait(&stuck, NULL, 2000) == 0 && expect_fence(&stuck, VR_UNSPEC, 42, 1, 0));
+    CHECK(gs().io_timeouts == 0 && gs().ctx_lost == 1 && gs().ctx_live == 1);
     CHECK(c_ctx_destroy(1) == VR_OK && c_ctx_destroy(2) == VR_OK);
     gpu_down();
     __atomic_store_n(&gpu_test_clock_offset_s, 0, __ATOMIC_RELAXED);

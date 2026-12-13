@@ -4443,7 +4443,7 @@ static void test_async_status_deferred_order(void)
     check_baseline("async-status-order");
 }
 
-/* The server answers the pending status with an error: the submit fails for that stream only (the context lives); a hang past the step bound loses ONLY that context, in time, while another context keeps being served;
+/* The server answers the pending status with an error: the submit fails for that stream only (the context lives); a hang never times out (the context waits while the connection lives; EOF loses ONLY that context) while another context keeps being served;
  * the server closing the connection while the status is pending fails the held submit and the jobs behind it. */
 static void test_async_status_failures(void)
 {
@@ -4462,17 +4462,22 @@ static void test_async_status_failures(void)
     __atomic_store_n(&S.submit_status_reply_errno, EINVAL, __ATOMIC_SEQ_CST);
     CHECK(c_submit(76, 0, 0, &ma, 4) == VR_BAD_PARAM && gs().ctx_lost == 0);
     CHECK(c_submit(76, 0, 0, &ma, 4) == VR_OK);
-    /* never answered: 76 is lost after the bound, 77 keeps working meanwhile */
+    /* never answered: there is no deadline, 76 waits (and 77 keeps working) until the server closes its connection */
     srv_misbehave(MB_HANG, 0x109, 1);
     t0 = now_ns();
     qa = c_submit_post(76, 0, 0, 0, &ma, 4, 4, 1);
     qb = c_submit_post(76, 0, 0, 0, &mb, 4, 4, 1);                                     /* deferred behind it */
     usleep(60000);
     CHECK(c_submit(77, 0, 0, &mc, 4) == VR_OK && now_ns() - t0 < 350000000ll);
+    usleep(900000);                                                                    /* >> io_ms = 400 */
+    CHECK(vg_wait(&qa, &used, 0) != 0 && gs().ctx_lost == 0 && gs().io_timeouts == 0);
+    l = srv_nth(-1, 0x109, srv_count(-1, 0x109) - 1);
+    CHECK(l != NULL);
+    if (l != NULL)
+        srv_kill_conn(l->conn);
     CHECK(vg_wait(&qa, &used, 5000) == 0 && resp_type(&qa) == VR_UNSPEC);
-    CHECK(now_ns() - t0 >= 380000000ll && now_ns() - t0 < 4000000000ll);
     CHECK(vg_wait(&qb, &used, 5000) == 0 && resp_type(&qb) != VR_OK);                  /* replayed to a lost context */
-    CHECK(gs().ctx_lost == 1 && gs().io_timeouts >= 1 && gpu_as.failed == 1);
+    CHECK(gs().ctx_lost == 1 && gs().io_timeouts == 0 && gpu_as.failed == 1);
     CHECK(c_submit(77, 0, 0, &mc, 4) == VR_OK);
     CHECK(c_ctx_destroy(76) == VR_OK && c_ctx_destroy(77) == VR_OK);
     /* the server closes the connection with the status pending */
@@ -5178,14 +5183,24 @@ static void reactor_fixed_round(int old)
         u64 stale = gs().stale_events, timeouts = gs().io_timeouts;
         struct vreq status;
 
-        /* No ready event ever arrives. The absolute TX deadline must remove
-         * the write watch and fail just this owner, even without another kick. */
+        /* No ready event ever arrives: with no step deadline the owner just waits while its connection lives,
+         * and the server closing the connection fails just this owner. */
         __atomic_store_n(&kq_tx_short_next, 1, __ATOMIC_RELEASE);
         status = c_submit_post(81, 0, 0, 0, &stream, 4, 4, 1);
         reactor_wait_for_tx_pause();
         CHECK(c_submit(82, 0, 0, &stream, 4) == VR_OK);
+        usleep(800000);                                                                /* >> io_ms = 500 */
+        CHECK(vg_wait(&status, &used, 0) != 0 && gs().io_timeouts == timeouts && gs().ctx_lost == 0);
+        {
+            const struct srv_log *l81 = srv_nth(-1, 0x101, 0);
+
+            CHECK(l81 != NULL);
+            if (l81 != NULL)
+                srv_kill_conn(l81->conn);
+        }
+        kq_poke_all();
         CHECK(vg_wait(&status, &used, 1400) == 0 && resp_type(&status) == VR_UNSPEC);
-        CHECK(gs().io_timeouts == timeouts + 1 && gs().ctx_lost == 1);
+        CHECK(gs().io_timeouts == timeouts && gs().ctx_lost == 1);
         cookie = __atomic_load_n(&kq_tx_cookie, __ATOMIC_ACQUIRE);
         kq_tx_release();
         CHECK(cookie != 0 && c_ctx_destroy(81) == VR_OK && c_ctx_create(83, 2) == VR_OK);

@@ -1187,6 +1187,35 @@ static void srv_kill_conn(int conn)
     pthread_mutex_unlock(&S.mu);
 }
 
+/* The server drops the connection that sent the next logged `cmd` `ms` later (EOF to a client stuck waiting for the reply). */
+struct srv_kill_arg { u32 cmd; int ms, have; };
+static void *srv_kill_later_main(void *p)
+{
+    struct srv_kill_arg a = *(struct srv_kill_arg *)p;
+    const struct srv_log *l;
+    int i;
+
+    free(p);
+    for (i = 0; i < 5000 && srv_count(-1, a.cmd) <= a.have; i++)
+        usleep(1000);
+    usleep((useconds_t)a.ms * 1000);
+    l = srv_nth(-1, a.cmd, a.have);
+    if (l != NULL)
+        srv_kill_conn(l->conn);
+    return NULL;
+}
+static void srv_kill_later(u32 cmd, int ms)
+{
+    struct srv_kill_arg *a = malloc(sizeof(*a));
+    pthread_t th;
+
+    a->cmd = cmd;
+    a->ms = ms;
+    a->have = srv_count(-1, cmd);
+    pthread_create(&th, NULL, srv_kill_later_main, a);
+    pthread_detach(th);
+}
+
 static int srv_pending_waits(int conn)
 {
     struct srv_conn *c;

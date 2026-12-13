@@ -1460,10 +1460,15 @@ vt_sync_create_step(struct gpu_dev *g, struct vt_conn *c, u32 *id)
     int e = vt_fixed_send_step(g, c, 0);
 
     if (e == 0)
-        e = fixed_read_until(g, c, 12);
+        e = fixed_read_until(g, c, 8);
     if (e != 0)
         return e;
-    if (r[0] != 1 || r[1] != VT_CMD_SYNC_CREATE || r[2] == 0 || c->nfds != 0)
+    if (r[0] != 1 || r[1] != VT_CMD_SYNC_CREATE)        /* a wrong header ends the step now: without a deadline, waiting for the body would never end */
+        return GB_EPROTO;
+    e = fixed_read_until(g, c, 12);
+    if (e != 0)
+        return e;
+    if (r[2] == 0 || c->nfds != 0)
         return GB_EPROTO;
     *id = r[2];
     return 0;
@@ -1505,10 +1510,15 @@ vt_sync_read_step(struct gpu_dev *g, struct vt_conn *c, u64 *value)
     int e = vt_fixed_send_step(g, c, 0);
 
     if (e == 0)
-        e = fixed_read_until(g, c, 16);
+        e = fixed_read_until(g, c, 8);
     if (e != 0)
         return e;
-    if (r[0] != 2 || r[1] != VT_CMD_SYNC_READ || c->nfds != 0)
+    if (r[0] != 2 || r[1] != VT_CMD_SYNC_READ)
+        return GB_EPROTO;
+    e = fixed_read_until(g, c, 16);
+    if (e != 0)
+        return e;
+    if (c->nfds != 0)
         return GB_EPROTO;
     *value = r[2] | ((u64)r[3] << 32);
     return 0;
