@@ -2776,7 +2776,7 @@ static void t_striped_part_writers_and_short_read(void)
     CHECK_EQ(pread(g_files[7].real_fd, check, half, 65536), half);
     CHECK(memcmp(check, c, half) == 0);
 #ifdef WB_TESTS
-    CHECK_EQ(g_fsync_calls, 16);
+    CHECK_EQ(g_fsync_calls, 10);          /* first flush: all 8 parts; second: only the two written since (files 6 and 7) */
 #else
     CHECK_EQ(g_fsync_calls, 8);
 #endif
