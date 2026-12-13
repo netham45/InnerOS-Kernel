@@ -3086,8 +3086,12 @@ static void test_ptpool(void)
     *(unsigned long long *)(fake_text + 0x39afd90ull + 0x48) = 0;
     *(unsigned *)(fake_text + 0x39afd90ull + 0x54) = 0;
     {
+        struct ps5_raw rr = { ra_alloc, st_unwire, ra_free, st_zero, st_qenter, st_qremove, st_sleep };
         unsigned cap_ext;
-        int xe = ps5_ptpool_extend0();
+        int xe;
+
+        ps5_adapt_bind(&rr);                                     /* contiguous runs of descriptors that carry their PA */
+        xe = ps5_ptpool_extend0();
 
         if (xe != 0)
             fprintf(stderr, "ps5_ptpool_extend0 = %d\n", xe);
