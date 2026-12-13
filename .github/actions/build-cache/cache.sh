@@ -39,13 +39,16 @@ tags_for() {
 }
 
 published_tag() {
-    local input=$1 tag
+    # Exact keys: the first writer wins.  Seeds (an object cache): the newest writer wins, so every compiling
+    # run's new objects reach the next build instead of the first snapshot of the day freezing the seed.
+    local input=$1 tag order=()
+    [[ -z $CACHE_SEED ]] || order=(-r)
     while IFS= read -r tag; do
         if [[ $tag == "$input" || ( $tag == "$input."* && ${tag#"$input."} =~ ^[a-f0-9]{16}$ ) ]]; then
             printf '%s\n' "$tag"
             return 0
         fi
-    done < <(LC_ALL=C sort <<< "$2")
+    done < <(LC_ALL=C sort "${order[@]}" <<< "$2")
     return 1
 }
 
@@ -66,11 +69,11 @@ prune() {
     family=$(sed -E 's/-[a-f0-9]{64}(-[0-9]{4}-[0-9]{2}-[0-9]{2})?$//' <<< "$key")
     [[ $family != "$key" ]] || return 0
     local api="users/$owner/packages/container/$package/versions"
-    versions=$(GH_TOKEN=$CACHE_TOKEN gh api --paginate --slurp "$api?per_page=100" | jq -r --arg family "$family-" '
+    versions=$(GH_TOKEN=$CACHE_TOKEN gh api --paginate --slurp "$api?per_page=100" | jq -r --arg family "$family-" --argjson seed "$([[ -n $CACHE_SEED ]] && echo true || echo false)" '
         add | map(select((.metadata.container.tags | length) == 1)
         | .tag = .metadata.container.tags[0] | select(.tag | startswith($family))
         | .key = (.tag | sub("\\.[a-f0-9]{16}$"; "")))
-        | group_by(.key) | map(sort_by(.tag))
+        | group_by(.key) | map(sort_by(.tag) | if $seed then reverse else . end)
         | sort_by(.[0].created_at) | reverse | to_entries[]
         | (if .key < 2 then .value[1:] else .value end)[] | .id') || return
     for id in $versions; do
@@ -156,7 +159,7 @@ case "$mode" in
             exit 0
         fi
         source_auth=("${auth_args[@]}")
-        if published_tag "$key" "$(tags_for "$registry")" >/dev/null; then
+        if [[ -z $CACHE_SEED ]] && published_tag "$key" "$(tags_for "$registry")" >/dev/null; then
             report already-present "$registry" "$key" "$bytes"
             exit 0
         fi

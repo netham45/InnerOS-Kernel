@@ -13,8 +13,11 @@ extra=()
 [[ ${CORE_DIAG:-0} != 1 ]] || extra+=(--env CORE_DIAG=1)
 [[ ${G0_PROBE:-0} != 1 ]] || extra+=(--env PS5_G0_PROBE=1)
 if [[ ${CACHE_COMPILE:-0} == 1 ]]; then
+    # Every LKL entry builds under entries/<key>/: CCACHE_BASEDIR/NOHASHDIR make objects reusable across keys,
+    # so an overlay edit recompiles only the files it changes (without them the seed hit 9%).
     extra+=(--env CORE_COMPILER_CACHE=ccache --env "CCACHE_DIR=$ccache_dir" --env CCACHE_COMPILERCHECK=content
-            --env CCACHE_MAXSIZE=400M --volume "$ccache_dir:$ccache_dir")
+            --env "CCACHE_BASEDIR=$HOME" --env CCACHE_NOHASHDIR=true
+            --env CCACHE_MAXSIZE=1500M --volume "$ccache_dir:$ccache_dir")
 fi
 run() {
     podman run --rm --userns=keep-id \

@@ -78,7 +78,7 @@ jobs:
           paths: '~/.cache/inneros-ccache/kernel-ps5'
           key: cc-v2-kernel-ps5-ubuntu24-${{ steps.kernel.outputs.toolchain }}-
           seed: 'true'
-          cap: 450000000
+          cap: 1200000000
       - name: Build the release blob in the pinned image
         env:
           CACHE_COMPILE: ${{ steps.kernel-cache.outputs.hit != 'true' && '1' || '0' }}
@@ -143,7 +143,7 @@ jobs:
           paths: '~/.cache/inneros-ccache/kernel-ps5'
           key: cc-v2-kernel-ps5-ubuntu24-${{ steps.kernel.outputs.toolchain }}-
           seed: 'true'
-          cap: 450000000
+          cap: 1200000000
           stats: ${{ runner.temp }}/kernel-ps5-ccache.stats
 
   loader:

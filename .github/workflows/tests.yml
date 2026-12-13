@@ -19,7 +19,9 @@ jobs:
       packages: write
     env:
       CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 400M
+      CCACHE_MAXSIZE: 1500M
+      CCACHE_BASEDIR: /home/runner
+      CCACHE_NOHASHDIR: 'true'
       CORE_COMPILER_CACHE: ccache
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -69,7 +71,7 @@ jobs:
           paths: ${{ env.CCACHE_DIR }}
           key: ${{ steps.compiler.outputs.key }}
           seed: 'true'
-          cap: 450000000
+          cap: 1200000000
       - name: Run snapshot-compatible host tests
         env:
           LKL_KERNEL_SRC: ${{ runner.temp }}/lkl-upstream
@@ -84,7 +86,7 @@ jobs:
           paths: ${{ env.CCACHE_DIR }}
           key: ${{ steps.compiler.outputs.key }}
           seed: 'true'
-          cap: 450000000
+          cap: 1200000000
           stats: ${{ runner.temp }}/kernel-host-ccache.stats
       - name: Upload sound host test failure details
         if: failure()
