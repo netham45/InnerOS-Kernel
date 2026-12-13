@@ -139,6 +139,7 @@ struct dev_blk {
     u32 nqueues, next_parked_q, next_write_q, posted, parked_jobs, admitted_jobs, admitted_bytes;
     u32 admit_job_limit, admit_byte_limit, wb_job_limit;
     u32 readers, bulk_readers, writers; /* active worker calls; one slot reserved for small reads */
+    u32 borrowers;                      /* idle workers running a fan-out piece (outside readers/writers) */
     u32 worker_limit, writer_limit;
     struct blk_job **part_writer;         /* [be.stripe_parts], protected by lock */
     struct blk_part_queue *part_queues;
@@ -1615,11 +1616,18 @@ blk_worker(void *arg)
             b->small_reads.first != NULL)
             job = blk_pick_read(b, 1);
         /* A piece worker borrows an idle lane, not another scheduler slot.
-         * Its parent retains the part reservations and is the only completion. */
+         * Its parent retains the part reservations and is the only completion.
+         * Borrowers never take the last lane: a short read still finds a worker
+         * while a wide write or a FLUSH fans out (DEV_BLK_STRIPE_HOST_CALLS). */
         struct blk_piece piece;
-        if (job == NULL && blk_piece_take(b, &piece)) {
+        if (job == NULL && b->readers + b->writers + b->borrowers + 1 < b->worker_limit &&
+            blk_piece_take(b, &piece)) {
+            b->borrowers++;
             lkl_host_hlock_unlock(b->lock);
             st = blk_piece_run(worker, &piece);
+            lkl_host_hlock_lock(b->lock);
+            b->borrowers--;
+            lkl_host_hlock_unlock(b->lock);
             blk_piece_finish(b, &piece, st);
             continue;
         }
