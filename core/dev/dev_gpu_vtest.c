@@ -529,12 +529,15 @@ fail:
 
 /* ---- commands ------------------------------------------------------------------------------------------------------------------------------------ */
 
+/* The largest fixed command payload: SCANOUT_BLOB_EXPORT's 10 words (res, w, h, stride, offset, format, rect). */
+#define VT_CMD_MAX_WORDS 10u
+
 static int
 vt_send_cmd(struct gpu_dev *g, struct vt_conn *c, u32 id, const u32 *payload, u32 words)
 {
-    u32 msg[2 + 8];
+    u32 msg[2 + VT_CMD_MAX_WORDS];
 
-    if (words > 8)
+    if (words > VT_CMD_MAX_WORDS)
         return GB_EINVAL;
     VT_TRACE_CMD(c, id);
     msg[0] = words;
