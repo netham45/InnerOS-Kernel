@@ -1558,7 +1558,7 @@ gpu_virgl_scanout_export_blob(struct gpu_dev *g, struct gpu_res *r,
 {
     struct gpu_ctx *c;
     u32 st = 0;
-    int e;
+    int e, local;
 
     if (r->ctx_slot >= GPU_CTX_TABLE || r->virgl_blob)
         return GB_EINVAL;
@@ -1571,11 +1571,16 @@ gpu_virgl_scanout_export_blob(struct gpu_dev *g, struct gpu_res *r,
                     sc->r.w, sc->r.h };
     watch_pause(g, c);
     e = vt_scanout_blob_export(g, &c->c, req, desc, n, &st);
-    if (e == 0)
+    local = e == GB_E2BIG;                          /* refused before anything was sent: fail this scanout only, never the context */
+    if (e == 0 || local)
         e = watch_arm(g, c);
     if (e != 0) {
         ctx_lose(g, c);
         return e;
+    }
+    if (local) {
+        GPU_IO_ERR(g);
+        return GB_EINVAL;
     }
     if (st != 0) {
         GPU_IO_ERR(g);
@@ -1612,7 +1617,7 @@ gpu_virgl_scanout_release_blob(struct gpu_dev *g, u32 slot, u32 gen, u64 handle)
     }
     watch_pause(g, c);
     e = vt_scanout_release(g, &c->c, handle, &st);
-    if (e == 0)
+    if (e == 0 || e == GB_E2BIG)                    /* a local refusal sent nothing: the connection (and the ticket, until it closes) stays */
         e = watch_arm(g, c);
     if (e != 0)
         ctx_lose(g, c);

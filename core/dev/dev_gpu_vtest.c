@@ -538,7 +538,7 @@ vt_send_cmd(struct gpu_dev *g, struct vt_conn *c, u32 id, const u32 *payload, u3
     u32 msg[2 + VT_CMD_MAX_WORDS];
 
     if (words > VT_CMD_MAX_WORDS)
-        return GB_EINVAL;
+        return GB_E2BIG;                                /* before any byte is sent: the connection is fine, only this command is refused */
     VT_TRACE_CMD(c, id);
     msg[0] = words;
     msg[1] = id;

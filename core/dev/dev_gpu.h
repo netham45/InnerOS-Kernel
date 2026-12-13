@@ -382,6 +382,7 @@ enum { VT_PROOF_DONE = 0, VT_PROOF_PENDING, VT_PROOF_REFUSED };
 #define GB_EPERM         1
 #define GB_ENOENT        2
 #define GB_EINTR         4
+#define GB_E2BIG         0x7f01      /* not a kernel errno: a local argument error: nothing was sent, the connection is untouched (vt_send_cmd) */
 #define GB_ENOMEM        12
 #define GB_EACCES        13
 #define GB_EEXIST        17

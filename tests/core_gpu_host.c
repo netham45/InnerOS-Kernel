@@ -349,6 +349,7 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "virgl_scanout_large_window") == 0) RUN(test_virgl_scanout_large_window);
     if (only == NULL || strcmp(only, "wl_basic") == 0) RUN(test_wl_basic);
     if (only == NULL || strcmp(only, "wl_zc") == 0) RUN(test_wl_zc);
+    if (only == NULL || strcmp(only, "wl_zc_venus_blob") == 0) RUN(test_wl_zc_venus_blob);
     if (only == NULL || strcmp(only, "frame_stall_watch") == 0) RUN(test_frame_stall_watch);
     if (only == NULL || strcmp(only, "wl_zc_release_oom") == 0) RUN(test_wl_zc_release_oom);
     if (only == NULL || strcmp(only, "wl_abs") == 0) RUN(test_wl_abs_exact);

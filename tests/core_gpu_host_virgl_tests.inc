@@ -1037,6 +1037,60 @@ static void test_wl_zc(void)
     check_baseline("wl-zc");
 }
 
+/* A Venus blob as the zero-copy scanout, end to end through the mock gpud: SCANOUT_BLOB_EXPORT must reach the server as exactly 10 words (a command wider than the
+ * local limit once failed here with EINVAL and the core LOST the game's context), a refusal by the server fails only that bind and leaves the context live, and a success
+ * hands the presenter the 25 descriptor words. */
+static void test_wl_zc_venus_blob(void)
+{
+    enum { W = 1024, H = 768 };
+    struct gcfg gc = GC_DEFAULT;
+    struct srect full = { 0, 0, W, H };
+    struct wm_req r;
+    const struct srv_log *l;
+    struct lkl_gpu_stats s0;
+
+    srv_reset();
+    __atomic_store_n(&gpu_zc_present, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.scanout_support, 1, __ATOMIC_SEQ_CST);
+    CHECK(wm_start() == 0);
+    pthread_mutex_lock(&WM.mu);
+    WM.zc_global = 1;
+    pthread_mutex_unlock(&WM.mu);
+    gc.flags = LKL_GPU_F_VIRGL;
+    gc.sc_w = 640; gc.sc_h = 480;
+    CHECK(wl_up(&gc) == 0);
+    CHECK(WM_WAIT(wl_connected(W, H), 5000));
+    CHECK(c_ctx_create(12, 4) == VR_OK);
+    CHECK(c_blob(12, 20, 2, 3, 0x00c0ffee12345678ull, (u64)W * H * 4, 0) == VR_OK);
+    CHECK(c_blob(12, 21, 2, 3, 0x00c0ffee12345679ull, (u64)W * H * 4, 0) == VR_OK);
+    s0 = gs();
+    /* a refusal (status != 0): that bind fails, the context stays live, and the same context binds afterwards */
+    __atomic_store_n(&S.blob_export_status, 22, __ATOMIC_SEQ_CST);
+    CHECK(sc_set_blob(20, full, W, H, 2, 4 * W, 0) == VR_UNSPEC);
+    CHECK(srv_count(-1, 0x111) == 1);
+    CHECK(gs().ctx_lost == s0.ctx_lost && gs().ctx_live == s0.ctx_live);
+    CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 0);
+    /* success: the request carried 10 words, the descriptor reached the presenter */
+    CHECK(sc_set_blob(20, full, W, H, 2, 4 * W, 0) == VR_OK);
+    CHECK(srv_count(-1, 0x111) == 2);
+    l = srv_nth(-1, 0x111, 1);
+    CHECK(l != NULL && l->len == 10 && l->w != NULL && l->w[1] == W && l->w[2] == H && l->w[3] == 4 * W && l->w[5] == 2 &&
+          l->w[8] == W && l->w[9] == H);
+    CHECK(WM_WAIT(wm_count(WMK_ZCMGR, 0) == 1, 2000));
+    CHECK(wm_get(WMK_ZCMGR, 0, 0, &r) && r.w == 25 && r.a[1] == 0x7b0000u + l->w[0] && r.a[2] == 1);
+    CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
+    CHECK(gs().ctx_lost == s0.ctx_lost && gs().ctx_live == s0.ctx_live);
+    /* the context still serves another blob afterwards */
+    CHECK(sc_set_blob(21, full, W, H, 2, 4 * W, 0) == VR_OK);
+    CHECK(gs().ctx_lost == s0.ctx_lost);
+    CHECK(c_ctx_destroy(12) == VR_OK);
+    wl_down_all();
+    wm_stop();
+    check_baseline("wl-zc-venus-blob");
+}
+
 /* The per-frame stall watchdog: a flush whose present sits unanswered at the compositor for >= 100 ms is reported once, naming the PRESENT stage and carrying the guest's fence id
  * (the sequence id) and the presenter's present(seq); a frame the compositor answers in time never is.  lkl_gpu_frame_watch() is the lease sampler's per-tick call. */
 extern unsigned gpu_ft_reports, gpu_ft_last_stage;

@@ -80,6 +80,7 @@ static struct {
     int runs_support;                            /* GET_PARAM(0x10A1) answers 1 and RESOURCE_ATTACH_RUNS (0x10A) works: the fake renderer's iov is the test guest RAM itself */
     int scanout_support;                         /* GET_PARAM(0x10A4) answers 1 and SCANOUT_EXPORT (0x10B) / SCANOUT_RELEASE (0x10C) work (the zero-copy presentation) */
     int scanout_status;                          /* nonzero: the next SCANOUT_EXPORT answers this errno */
+    int blob_export_status;                      /* nonzero: the next Venus SCANOUT_BLOB_EXPORT (0x111) answers this errno */
     int scanout_dumb_total, scanout_dumb_have;   /* the fake server's dumb-pages export in progress */
     u32 scanout_dumb_id;
     u32 scanout_dumb_w, scanout_dumb_h, scanout_dumb_stride, scanout_dumb_fmt;
@@ -851,6 +852,45 @@ static void *srv_conn_main(void *arg)
                 pthread_mutex_unlock(&S.mu);
                 break;
             }
+            case 0x111: {                               /* Venus SCANOUT_BLOB_EXPORT: 10 words -> [errno, N, handle lo, hi, ...] (25 descriptor words on success) */
+                u32 rep[27] = { 0, 25 }, st;
+
+                ok = c->ctx_inited && c->capset_id == 4 && n == 10 && p[0] != 0 &&
+                     __atomic_load_n(&S.scanout_support, __ATOMIC_RELAXED);
+                if (!ok)
+                    break;
+                st = (u32)__atomic_exchange_n(&S.blob_export_status, 0, __ATOMIC_SEQ_CST);
+                if (st != 0) {
+                    rep[0] = st;
+                    rep[1] = 0;
+                    srv_reply(c, cmd, rep, 2);
+                    break;
+                }
+                rep[2] = 0x7b0000u + p[0];              /* handle lo; hi = generation 1 */
+                rep[3] = 1;
+                rep[4] = p[1]; rep[5] = p[2]; rep[6] = 0x34325258;
+                pthread_mutex_lock(&S.mu);
+                srv_scanout_add_locked(c, p[0], rep[2]);
+                pthread_mutex_unlock(&S.mu);
+                srv_reply(c, cmd, rep, 27);
+                break;
+            }
+            case 0x10C:                                 /* SCANOUT_RELEASE on a Venus connection: a blob image's ticket */
+                if (c->capset_id != 4) {
+                    ok = srv_virgl_dispatch(c, cmd, p, n);
+                    break;
+                }
+                ok = n == 2 && __atomic_load_n(&S.scanout_support, __ATOMIC_RELAXED);
+                if (ok) {
+                    u32 st = 0;
+
+                    pthread_mutex_lock(&S.mu);
+                    if (p[1] != 1 || !srv_scanout_drop_locked(c, 0, p[0], 0))
+                        st = ENOENT;
+                    pthread_mutex_unlock(&S.mu);
+                    srv_reply(c, cmd, &st, 1);
+                }
+                break;
             default:
                 ok = srv_virgl_dispatch(c, cmd, p, n);
                 break;
