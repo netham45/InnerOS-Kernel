@@ -106,7 +106,8 @@
             "in": "data"
           },
           "bytes": "70 72 6f 63 74 72 65 65 00",
-          "take": "start"
+          "take": "start",
+          "referenced": true
         }
       ],
       "alternates": [],
@@ -1261,7 +1262,8 @@
             "in": "data"
           },
           "bytes": "61 6c 6c 70 72 6f 63 00",
-          "take": "start"
+          "take": "start",
+          "referenced": true
         },
         {
           "op": "xref_u64",

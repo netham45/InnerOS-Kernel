@@ -92,7 +92,7 @@ typedef struct {int kind;uint64_t n, route[4];const char *bytes;} Val;
 static int same(const Val *a,const Val *b){if(a->kind!=b->kind)return 0;if(a->kind==VAL_INT)return a->n==b->n;if(a->kind==VAL_BYTES)return !strcmp(a->bytes,b->bytes);for(int i=0;i<4;i++)if(a->route[i]!=b->route[i])return 0;return 1;}
 typedef struct {uint64_t target,source;} DataRef;
 typedef struct {Doc *d;int obj,state,status,recipe,registered;Val value;int *lststatus;size_t *matches;Val *lstvalue;int *unchecked;int nlists;const char *reason;} Rec;
-struct fwscan {const unsigned char *img,*pages;size_t size,text_end,data_start,page_count,page_size;uint64_t base;Doc **docs;int ndocs,dcap;Rec *rec;int nr,rcap,has_registry;unsigned char *refs,*owners,*multiple;size_t ref_len;DataRef *data_refs;size_t ndata,datacap;char **owned;int nowned,ownedcap;struct {char *key;uint64_t value;} *env;int nenv,envcap;char error[160];};
+struct fwscan {const unsigned char *img,*pages;size_t size,text_end,data_start,page_count,page_size;uint64_t base;Doc **docs;int ndocs,dcap;Rec *rec;int nr,rcap,has_registry;unsigned char *refs,*owners,*multiple;size_t ref_len;DataRef *data_refs;size_t ndata,datacap;char **owned;int nowned,ownedcap;struct {char *key;uint64_t value;} *env;int nenv,envcap;int referenced_only;char error[160];};
 static int fail(fwscan *f,const char *s){snprintf(f->error,sizeof(f->error),"%s",s);return -1;}
 int fwscan_env(fwscan *f,const char *key,uint64_t value){if(!key||(strcmp(key,"firmware")&&strcmp(key,"soc_id")))return fail(f,"invalid environment key");for(int i=0;i<f->nenv;i++)if(!strcmp(f->env[i].key,key)){f->env[i].value=value;return 0;}if(f->nenv==f->envcap){int cap=f->envcap?f->envcap*2:4;void *p=realloc(f->env,(size_t)cap*sizeof(*f->env));if(!p)return fail(f,"out of memory");f->env=p;f->envcap=cap;}size_t len=strlen(key)+1;char *copy=malloc(len);if(!copy)return fail(f,"out of memory");memcpy(copy,key,len);f->env[f->nenv].key=copy;f->env[f->nenv++].value=value;return 0;}
 static int own(fwscan *f,char *p){if(f->nowned==f->ownedcap){int cap=f->ownedcap?f->ownedcap*2:8;char **next=realloc(f->owned,(size_t)cap*sizeof(*next));if(!next){free(p);return fail(f,"out of memory");}f->owned=next;f->ownedcap=cap;}f->owned[f->nowned++]=p;return 0;}
@@ -142,10 +142,17 @@ static int scope(fwscan *f,Doc *d,int o,uint64_t current,uint64_t *a,uint64_t *b
     if(*a>f->size||len>f->size-*a)return 0;
     *b=*a+len;return 1;
 }
+static int is_ref(const fwscan *f,uint64_t raw);
+static int data_has(const fwscan *f,uint64_t target);
+/* A pattern with "referenced": true counts only matches whose start is the
+ * target of a code (RIP-relative/call) or data-pointer reference: a static
+ * string the kernel uses, not a runtime copy that happens to land in .data/.bss
+ * (process_dtor\0 matched twice in a live 10.60 snapshot, once in the dump). */
 static int candidate(const fwscan *f,const Pattern *p,uint64_t pos,uint64_t end,
                      const char *take,const uint64_t *table,uint64_t *value,size_t *count,Capture cap[512]){
     int nc=0;uint64_t finish=0;
     if(!matchat(f,p,0,pos,end,cap,&nc,&finish))return 0;
+    if(f->referenced_only&&!is_ref(f,pos)&&!data_has(f,pos))return 0;
     if(table){
         int j=0;for(;j<nc;j++)if(!strcmp(cap[j].name,"table"))break;
         if(j==nc||cap[j].value!=*table)return 0;
@@ -314,7 +321,7 @@ static int step(fwscan *f,Doc *d,int o,Val *v,size_t *matches,int depth){const c
         else if(n==8&&rawptr(f,y,&a))y=a;
         v->n=y;return LS_MATCH;}
     if(!strcmp(op,"table")){int r=lookup(f,field(d,o,"base"));if(r<0||f->rec[r].status!=1||f->rec[r].value.kind!=VAL_INT)return LS_DEP;uint64_t s,i,fieldoff;if(!numfield(d,o,"stride",&s)||!numfield(d,o,"index",&i)||!numfield(d,o,"field",&fieldoff)||(s&&i>UINT64_MAX/s))return LS_NOMATCH;x=s*i;if(UINT64_MAX-x<fieldoff||UINT64_MAX-f->rec[r].value.n<x+fieldoff||!get(f,f->rec[r].value.n+x+fieldoff,8,&y)||!rawptr(f,y,&a))return LS_NOMATCH;v->kind=VAL_INT;v->n=a;return LS_MATCH;}
-    if(!strcmp(op,"pattern")){const char *bytes=field(d,o,"bytes"),*take=field(d,o,"take");Pattern p;if(!bytes||!take||!pattern(bytes,&p)||!scope(f,d,prop(d,o,"scope"),v->n,&a,&b))return LS_NOMATCH;int result=scan(f,&p,a,b,take,&y,matches);if(result<0)return LS_NOMATCH;if(*matches!=1)return *matches?LS_AMBIG:LS_NOMATCH;n=1;if(prop(d,o,"align")>=0&&!numfield(d,o,"align",&n))return LS_NOMATCH;if(!n||y%n)return LS_NOMATCH;v->kind=VAL_INT;v->n=y;return LS_MATCH;}
+    if(!strcmp(op,"pattern")){const char *bytes=field(d,o,"bytes"),*take=field(d,o,"take");Pattern p;int referenced=boolfield(d,o,"referenced");if(!bytes||!take||referenced<0||!pattern(bytes,&p)||!scope(f,d,prop(d,o,"scope"),v->n,&a,&b))return LS_NOMATCH;if(referenced&&!references(f,f->ref_len?f->ref_len:32))return LS_NOMATCH;f->referenced_only=referenced;int result=scan(f,&p,a,b,take,&y,matches);f->referenced_only=0;if(result<0)return LS_NOMATCH;if(*matches!=1)return *matches?LS_AMBIG:LS_NOMATCH;n=1;if(prop(d,o,"align")>=0&&!numfield(d,o,"align",&n))return LS_NOMATCH;if(!n||y%n)return LS_NOMATCH;v->kind=VAL_INT;v->n=y;return LS_MATCH;}
     if(!strcmp(op,"cfi_return")){
         const char *bytes=field(d,o,"bytes");
         Pattern p;uint64_t table;

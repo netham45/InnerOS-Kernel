@@ -1298,7 +1298,8 @@
             "in": "data"
           },
           "bytes": "76 6d 20 70 61 67 65 00 70 61 67 65 5f",
-          "take": "start"
+          "take": "start",
+          "referenced": true
         }
       ],
       "alternates": [],
@@ -1319,7 +1320,8 @@
             "in": "data"
           },
           "bytes": "6b 65 72 6e 65 6c 20 61 72 65 6e 61 00 76 6d 73 61 76 65 00",
-          "take": "start"
+          "take": "start",
+          "referenced": true
         }
       ],
       "alternates": [],

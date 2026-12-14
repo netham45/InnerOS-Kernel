@@ -530,10 +530,12 @@ class CacheState(unittest.TestCase):
         ids = {r['id']: {'status': 'resolved', 'value': r['value']} for r in records}
         header = (self.source / 'core/target/ps5/ps5_fw_ids.h').read_text()
         id_hash = re.search(r'#define PS5_FW_ID_SET_SHA256 "([0-9a-f]{64})"', header).group(1)
+        kimports = int(re.search(r'#define LKL_KIMPORTS_VERSION\s+(\d+)u', (ROOT / 'core/include/lkl_kimports.h').read_text()).group(1))
+        kabi = int(re.search(r'#define LKL_KABI_VERSION\s+(\d+)u', (ROOT / 'core/include/lkl_kabi.h').read_text()).group(1))
         identity = {'firmware': CORPUS['firmware'], 'soc_id': CORPUS['soc_id'],
                     'build': 'r222754/releases/10.60', 'masked_text_sha256': '0' * 64,
                     'recipes_sha256': '1' * 64, 'id_set_sha256': id_hash,
-                    'kimports_version': 5, 'kabi_version': 11, 'table_schema': 1}
+                    'kimports_version': kimports, 'kabi_version': kabi, 'table_schema': 1}
         compact = lambda value: json.dumps(value, separators=(',', ':')).encode()
         encoded = compact(identity)
         key = hashlib.sha256(encoded).hexdigest()
