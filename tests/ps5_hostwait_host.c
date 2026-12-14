@@ -537,7 +537,7 @@ static void test_start_stop(void)
     ring_clear();
     CHECK(lkl_target_hostwait_start() == 0 && hwt.tid == 77 && lkl_hw_pub.on == 1 && created_fn == hw_thread);
     CHECK(hwt.env.text_lo == mock_text_base && hwt.env.text_hi == mock_text_base + 0xcc0000ull && hwt.env.kva_min == 0xffff800000000000ull);
-    CHECK(has_line("ps5: blk hostwait on tick_us=250 top=12 frames=6\n"));
+    CHECK(has_line("ps5: blk hostwait on tick_us=250 top=12 frames=8 skip=2\n"));
     CHECK(lkl_target_hostwait_start() == 0 && ring_lines == 1);                          /* idempotent */
     CHECK(lkl_target_hostwait_stop() == 0 && lkl_hw_pub.on == 0 && hwt.tid == 0 && hwt.stop == 1 && wakes == 1 && joins == 1);
     CHECK(lkl_target_hostwait_stop() == 0 && joins == 1);                                /* idempotent */
