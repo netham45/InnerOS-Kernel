@@ -99,15 +99,15 @@ static uint64_t TXT(unsigned off) { return (uint64_t)(uintptr_t)text + off; }
 /* every fake thread has its own pcb and frame chain inside the one fake kstack */
 static uint64_t ktop(void) { return (uint64_t)(uintptr_t)kstack_mem + KSTACK_BYTES; }
 static uint64_t pcb_addr(unsigned idx) { return ktop() - 0x200ull * (idx + 1u); }
-static uint64_t frame_addr(unsigned idx, unsigned i) { return ktop() - 0x8000ull - 0x300ull * (idx + 1u) + 0x60ull * i; }
+static uint64_t frame_addr(unsigned idx, unsigned i) { return ktop() - 0x8000ull - 0x300ull * (idx + 1u) + 0x40ull * i; }
 static unsigned char *P(uint64_t a) { return (unsigned char *)(uintptr_t)a; }
 
-/* a thread in `state` with a pcb at the top of its stack and a frame chain of `n` return addresses (text offsets given in ret[]) */
+/* a thread in `state` with a pcb at the top of its stack and a frame chain: the two scheduler frames every wait has (mi_switch, sleepq_wait) and then `n` return addresses (text offsets in ret[]) */
 static unsigned char *new_td(unsigned idx, uint32_t state, uint32_t inh, unsigned nframes, const unsigned *ret)
 {
     unsigned char *td = heap + idx * TD_BYTES;
     uint64_t pcb = pcb_addr(idx), fp = frame_addr(idx, 0);
-    unsigned i;
+    unsigned i, total = nframes + 2u;
 
     memset(td, 0, TD_BYTES);
     w32(td, O_STATE, state);
@@ -121,11 +121,11 @@ static unsigned char *new_td(unsigned idx, uint32_t state, uint32_t inh, unsigne
     w64(td, O_LOCKNAME, TXT(0x120));         /* "bfs_node_lock_long" */
     w64((unsigned char *)(uintptr_t)pcb, O_RBP, fp);
     w64((unsigned char *)(uintptr_t)pcb, O_RIP, TXT(0x40));
-    for (i = 0; i < nframes; i++) {
+    for (i = 0; i < total; i++) {
         unsigned char *f = P(frame_addr(idx, i));
 
-        w64(f, 0, i + 1 < nframes ? frame_addr(idx, i + 1) : 0);
-        w64(f, 8, TXT(ret[i]));
+        w64(f, 0, i + 1 < total ? frame_addr(idx, i + 1) : 0);
+        w64(f, 8, TXT(i < 2 ? 0x10u * (i + 1u) : ret[i - 2u]));
     }
     return td;
 }
@@ -170,14 +170,14 @@ static void test_walk_and_states(void)
     CHECK(hw_read_thread(&env, TD(td), LKL_HW_WRITE, &s) == HW_OK);
     CHECK(s.state == HW_ST_SLEEP && s.op == LKL_HW_WRITE && s.inhib == 2 && s.cpu == -1);
     CHECK(!strcmp(s.wmesg, "vmwait") && !strcmp(s.lock, "-") && s.wchan == 0xffffffff82a4c3d0ull);
-    CHECK(s.nframes == 4 && s.frame[0] == TXT(0x210) && s.frame[1] == TXT(0x330) && s.frame[2] == TXT(0x450) && s.frame[3] == TXT(0x570));
+    CHECK(s.nframes == 6 && s.frame[0] == TXT(0x10) && s.frame[1] == TXT(0x20) && s.frame[2] == TXT(0x210) && s.frame[3] == TXT(0x330) && s.frame[4] == TXT(0x450) && s.frame[5] == TXT(0x570));
     /* the walk stops at HW_FRAMES */
     td = new_td(1, 1, 2, 8, ret8);
-    CHECK(hw_read_thread(&env, TD(td), LKL_HW_READ, &s) == HW_OK && s.nframes == HW_FRAMES && s.frame[5] == TXT(0x60));
+    CHECK(hw_read_thread(&env, TD(td), LKL_HW_READ, &s) == HW_OK && s.nframes == HW_FRAMES && s.frame[HW_FRAMES - 1] == TXT(0x60));
     /* it stops at a return address outside the kernel text (the pointer is never followed) */
     td = new_td(2, 1, 2, 4, RET4);
     w64(P(frame_addr(2, 1)), 8, (uint64_t)(uintptr_t)guard_text);
-    CHECK(hw_read_thread(&env, TD(td), LKL_HW_READ, &s) == HW_OK && s.nframes == 1 && s.frame[0] == TXT(0x210));
+    CHECK(hw_read_thread(&env, TD(td), LKL_HW_READ, &s) == HW_OK && s.nframes == 1 && s.frame[0] == TXT(0x10));
     /* it stops at a frame pointer outside the thread's kstack (here: the guard page above it) and at a non-increasing one (a loop) */
     td = new_td(3, 1, 2, 4, RET4);
     w64(P(frame_addr(3, 1)), 0, (uint64_t)(uintptr_t)guard_kstack);
@@ -202,7 +202,7 @@ static void test_walk_and_states(void)
     CHECK(hw_read_thread(&env, TD(td), LKL_HW_WRITE, &s) == HW_OK && s.state == HW_ST_RUN && s.cpu == -1);
     /* runnable states */
     td = new_td(8, 2, 0, 2, RET4);
-    CHECK(hw_read_thread(&env, TD(td), LKL_HW_READ, &s) == HW_OK && s.state == HW_ST_CANRUN && s.nframes == 2);
+    CHECK(hw_read_thread(&env, TD(td), LKL_HW_READ, &s) == HW_OK && s.state == HW_ST_CANRUN && s.nframes == 4);
     w32(td, O_STATE, 3);
     CHECK(hw_read_thread(&env, TD(td), LKL_HW_READ, &s) == HW_OK && s.state == HW_ST_RUNQ);
     w32(td, O_STATE, 0);
@@ -356,7 +356,7 @@ static void test_histogram(void)
     for (i = 0; i < 300; i++) {
         struct hw_sample s;
         memset(&s, 0, sizeof(s));
-        s.op = LKL_HW_READ; s.state = HW_ST_SLEEP; s.nframes = 1; s.frame[0] = TXT(0x10 + i); s.wmesg[0] = 'w';
+        s.op = LKL_HW_READ; s.state = HW_ST_SLEEP; s.nframes = HW_SKIP + 1; s.frame[HW_SKIP] = TXT(0x10 + i); s.wmesg[0] = 'w';
         hw_account(&env, &s);
     }
     CHECK(hw.samples == HW_TAB && hw.full == 300 - HW_TAB);
@@ -376,7 +376,7 @@ static void test_histogram(void)
         memset(&s, 0, sizeof(s));
         s.op = LKL_HW_FSYNC; s.state = HW_ST_CANRUN; s.inhib = 0xffffffffu; s.cpu = -1; s.wchan = 0xffffffffffffffffull; s.nframes = 3;
         memcpy(s.wmesg, "wwwwwwww", 8); memcpy(s.lock, "llllllll", 8);
-        s.frame[0] = TXT(0xcbfff0); s.frame[1] = TXT(0xcbfff8); s.frame[2] = TXT(0xcbffff);
+        s.nframes = HW_SKIP + 3; s.frame[HW_SKIP] = TXT(0xcbfff0); s.frame[HW_SKIP + 1] = TXT(0xcbfff8); s.frame[HW_SKIP + 2] = TXT(0xcbffff);
         for (i = 0; i < 100; i++)
             hw_account(&env, &s);
         for (i = 0; i < HW_TAB; i++)

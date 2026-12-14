@@ -30,8 +30,13 @@
 #define PS5_HW_TDS_INHIB     ps5_fw(PS5_FW_PS5_CONST_RUNSTATE_INHIB)
 #define PS5_HW_KTEXT_BYTES   ps5_fw(PS5_FW_PS5_CONST_KERNEL_TEXT_BYTES)
 
-#define HW_FRAMES 6u            /* frames walked up the kernel stack */
+/* Frames walked up the kernel stack from the pcb's saved rbp: the first HW_SKIP are scheduler internals common to every wait (frame 0 = mi_switch, whose caller sched_switch is what
+ * cpu_switch saved; frame 1 = sleepq_wait / turnstile_wait, the function that called mi_switch), so the key and the printed f0..f2 are the following HW_KEY_FRAMES: for a sleep _sleep (or
+ * cv_wait..) and its callers, for a contended mutex mtx_lock_flags_ and its callers. */
+#define HW_SKIP 2u
 #define HW_KEY_FRAMES 3u        /* frames in the histogram key and the printed line */
+#define HW_FRAMES (HW_SKIP + 6u) /* frames walked: the skipped ones plus six useful */
+_Static_assert(HW_FRAMES >= HW_SKIP + HW_KEY_FRAMES, "the key frames must lie inside the walked frames");
 #define HW_NAME 8u              /* characters kept of a wait / lock name */
 
 /* One fully resolved environment: offsets, state values and the only memory ranges a sample may dereference. */

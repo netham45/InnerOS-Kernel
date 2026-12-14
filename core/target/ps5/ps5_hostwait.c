@@ -240,8 +240,8 @@ int hw_account(const struct hw_env *e, const struct hw_sample *s)
     lkl_u32 i, idx;
 
     (void)e;
-    for (i = 0; i < HW_KEY_FRAMES && i < s->nframes; i++)
-        key[i] = s->frame[i];
+    for (i = 0; i < HW_KEY_FRAMES; i++)
+        key[i] = s->frame[HW_SKIP + i];             /* zero beyond nframes */
     idx = (lkl_u32)ent_hash(s->op, s->state, s->cpu, wm, lk, key) & (HW_TAB - 1u);
     for (i = 0; i < HW_TAB; i++, idx = (idx + 1u) & (HW_TAB - 1u)) {
         struct hw_ent *t = &hw.e[idx];
@@ -267,7 +267,7 @@ int hw_account(const struct hw_env *e, const struct hw_sample *s)
         if (t->op != s->op || t->state != s->state || t->cpu != s->cpu || t->wmesg != wm || t->lock != lk)
             continue;
         for (j = 0; j < HW_KEY_FRAMES; j++)
-            if (t->frame[j] != key[j])
+            if (t->frame[HW_SKIP + j] != key[j])
                 break;
         if (j != HW_KEY_FRAMES)
             continue;
@@ -399,7 +399,7 @@ void hw_emit(const struct hw_env *e, lkl_u32 window, lkl_u32 ticks, lkl_u32 busy
             ws[1] = 0;
         }
         for (j = 0; j < HW_KEY_FRAMES; j++)
-            frame_str(e, j < t->nframes ? t->frame[j] : 0, f[j], sizeof(f[j]));
+            frame_str(e, t->frame[HW_SKIP + j], f[j], sizeof(f[j]));
         pct10 = (lkl_u32)((lkl_u64)t->n * 1000ull / hw.samples);
         lkl_printf("ps5: blk hostwait op=%s state=%s wmesg=%s lock=%s wchan=%s f0=%s f1=%s f2=%s n=%u pct=%u.%u inh=%x cpu=%d\n", hw_op_name[t->op], hw_state_name[t->state], wm, lk, ws,
                    f[0], f[1], f[2], t->n, pct10 / 10u, pct10 % 10u, t->inhib, (int)t->cpu);
@@ -526,7 +526,7 @@ int lkl_target_hostwait_start(void)
     if (hwt.tid == 0)
         return LKL_ENOMEM;
     __atomic_store_n(&lkl_hw_pub.on, 1, __ATOMIC_RELEASE);
-    lkl_printf("ps5: blk hostwait on tick_us=%llu top=%u frames=%u\n", LU(HW_TICK_NS / 1000ull), HW_TOP, HW_FRAMES);
+    lkl_printf("ps5: blk hostwait on tick_us=%llu top=%u frames=%u skip=%u\n", LU(HW_TICK_NS / 1000ull), HW_TOP, HW_FRAMES, HW_SKIP);
     return 0;
 }
 
