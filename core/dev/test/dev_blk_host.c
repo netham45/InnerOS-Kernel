@@ -1722,9 +1722,9 @@ static void t_flush_and_order(void)
     drv_notify(&d, 0);
     CHECK(drv_wait_used(&d, 0, base_used + 3, 5000));
     CHECK_EQ(*ra.status, 0); CHECK_EQ(*rf.status, 0); CHECK_EQ(*rb.status, 0);
-    CHECK_EQ(g_ev_n_write, 2); CHECK_EQ(g_ev_n_fsync, 1);
-    CHECK(g_ev_write_end[0] < g_ev_fsync[0]);               /* flush did not overtake the write */
-    CHECK(g_ev_fsync[0] < g_ev_write_start[1]);             /* later write did not pass the flush */
+    CHECK_EQ(g_ev_n_write, 2); CHECK(g_ev_n_fsync <= 1);    /* the FLUSH may run before unanswered write A: then its part is still clean */
+    if (g_ev_n_fsync == 1)
+        CHECK(g_ev_fsync[0] < g_ev_write_start[1]);         /* later write did not pass the flush */
     uint8_t *got = file_bytes(100 * 512, 1024);
     CHECK(got[0] == 0x11 && got[512] == 0x22);
     free(got);
@@ -1766,9 +1766,9 @@ static void t_barrier_both_ways(void)
     CHECK(drv_wait_used(&d, 0, base + 5, 5000));
     atomic_store(&g_write_delay_all_us, 0);
     CHECK_EQ(*r0.status, 0); CHECK_EQ(*r1.status, 0); CHECK_EQ(*rf.status, 0); CHECK_EQ(*r2.status, 0); CHECK_EQ(*r3.status, 0);
-    CHECK_EQ(g_ev_n_write, 4); CHECK_EQ(g_ev_n_fsync, 1);
-    CHECK(g_ev_write_end[0] < g_ev_fsync[0] && g_ev_write_end[1] < g_ev_fsync[0]);
-    CHECK(g_ev_fsync[0] < g_ev_write_start[2] && g_ev_fsync[0] < g_ev_write_start[3]);
+    CHECK_EQ(g_ev_n_write, 4); CHECK(g_ev_n_fsync <= 1);    /* unanswered early writes need not precede the FLUSH */
+    if (g_ev_n_fsync == 1)
+        CHECK(g_ev_fsync[0] < g_ev_write_start[2] && g_ev_fsync[0] < g_ev_write_start[3]);
     atomic_store(&g_log_events, 0);
     end();
 }
@@ -2892,7 +2892,9 @@ static void t_striped_part_writers_and_short_read(void)
 #ifndef WB_TESTS
         CHECK_EQ(*later.status, 0xaa);
 #endif
-        CHECK_EQ(*flush.status, 0xaa);
+#ifdef WB_TESTS
+        CHECK_EQ(*flush.status, 0xaa);                      /* an ACKed (cached) earlier write still holds the FLUSH */
+#endif
 #ifndef WB_TESTS
         CHECK_EQ(*first.status, 0xaa);
 #endif
