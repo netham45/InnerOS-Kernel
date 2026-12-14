@@ -96,13 +96,17 @@ static void *map_guarded(size_t bytes, unsigned char **guard)
 static void w32(unsigned char *td, unsigned off, uint32_t v) { memcpy(td + off, &v, 4); }
 static void w64(unsigned char *td, unsigned off, uint64_t v) { memcpy(td + off, &v, 8); }
 static uint64_t TXT(unsigned off) { return (uint64_t)(uintptr_t)text + off; }
+/* every fake thread has its own pcb and frame chain inside the one fake kstack */
+static uint64_t ktop(void) { return (uint64_t)(uintptr_t)kstack_mem + KSTACK_BYTES; }
+static uint64_t pcb_addr(unsigned idx) { return ktop() - 0x200ull * (idx + 1u); }
+static uint64_t frame_addr(unsigned idx, unsigned i) { return ktop() - 0x8000ull - 0x300ull * (idx + 1u) + 0x60ull * i; }
+static unsigned char *P(uint64_t a) { return (unsigned char *)(uintptr_t)a; }
 
 /* a thread in `state` with a pcb at the top of its stack and a frame chain of `n` return addresses (text offsets given in ret[]) */
 static unsigned char *new_td(unsigned idx, uint32_t state, uint32_t inh, unsigned nframes, const unsigned *ret)
 {
     unsigned char *td = heap + idx * TD_BYTES;
-    uint64_t top = (uint64_t)(uintptr_t)kstack_mem + KSTACK_BYTES;
-    uint64_t pcb = top - 0x400, fp = top - 0x1000;
+    uint64_t pcb = pcb_addr(idx), fp = frame_addr(idx, 0);
     unsigned i;
 
     memset(td, 0, TD_BYTES);
@@ -118,9 +122,9 @@ static unsigned char *new_td(unsigned idx, uint32_t state, uint32_t inh, unsigne
     w64((unsigned char *)(uintptr_t)pcb, O_RBP, fp);
     w64((unsigned char *)(uintptr_t)pcb, O_RIP, TXT(0x40));
     for (i = 0; i < nframes; i++) {
-        unsigned char *f = (unsigned char *)(uintptr_t)(fp + (uint64_t)i * 0x60);
+        unsigned char *f = P(frame_addr(idx, i));
 
-        w64(f, 0, i + 1 < nframes ? fp + (uint64_t)(i + 1) * 0x60 : 0);
+        w64(f, 0, i + 1 < nframes ? frame_addr(idx, i + 1) : 0);
         w64(f, 8, TXT(ret[i]));
     }
     return td;
@@ -172,18 +176,18 @@ static void test_walk_and_states(void)
     CHECK(hw_read_thread(&env, TD(td), LKL_HW_READ, &s) == HW_OK && s.nframes == HW_FRAMES && s.frame[5] == TXT(0x60));
     /* it stops at a return address outside the kernel text (the pointer is never followed) */
     td = new_td(2, 1, 2, 4, RET4);
-    w64((unsigned char *)(uintptr_t)((uint64_t)(uintptr_t)kstack_mem + KSTACK_BYTES - 0x1000 + 0x60), 8, (uint64_t)(uintptr_t)guard_text);
+    w64(P(frame_addr(2, 1)), 8, (uint64_t)(uintptr_t)guard_text);
     CHECK(hw_read_thread(&env, TD(td), LKL_HW_READ, &s) == HW_OK && s.nframes == 1 && s.frame[0] == TXT(0x210));
     /* it stops at a frame pointer outside the thread's kstack (here: the guard page above it) and at a non-increasing one (a loop) */
     td = new_td(3, 1, 2, 4, RET4);
-    w64((unsigned char *)(uintptr_t)((uint64_t)(uintptr_t)kstack_mem + KSTACK_BYTES - 0x1000 + 0x60), 0, (uint64_t)(uintptr_t)guard_kstack);
+    w64(P(frame_addr(3, 1)), 0, (uint64_t)(uintptr_t)guard_kstack);
     CHECK(hw_read_thread(&env, TD(td), LKL_HW_READ, &s) == HW_OK && s.nframes == 2);
     td = new_td(4, 1, 2, 4, RET4);
-    w64((unsigned char *)(uintptr_t)((uint64_t)(uintptr_t)kstack_mem + KSTACK_BYTES - 0x1000), 0, (uint64_t)(uintptr_t)kstack_mem + KSTACK_BYTES - 0x1000);
+    w64(P(frame_addr(4, 0)), 0, frame_addr(4, 0));
     CHECK(hw_read_thread(&env, TD(td), LKL_HW_READ, &s) == HW_OK && s.nframes == 1);
     /* a frame whose 16 bytes would cross the end of the stack is not read */
     td = new_td(5, 1, 2, 1, RET4);
-    w64((unsigned char *)(uintptr_t)((uint64_t)(uintptr_t)kstack_mem + KSTACK_BYTES - 0x400), O_RBP, (uint64_t)(uintptr_t)kstack_mem + KSTACK_BYTES - 8);
+    w64(P(pcb_addr(5)), O_RBP, ktop() - 8);
     CHECK(hw_read_thread(&env, TD(td), LKL_HW_READ, &s) == HW_OK && s.nframes == 0);
     /* blocked on a lock: the lock name, the turnstile as wchan, no wmesg */
     td = new_td(6, 1, 8, 4, RET4);
@@ -250,13 +254,13 @@ static void test_bounds(void)
     CHECK(hw_read_thread(&env, TD(td), LKL_HW_READ, &s) == HW_REJ_PCB);
     /* a pcb whose saved return address is not kernel text is not a switched-out pcb */
     td = new_td(13, 1, 2, 2, RET4);
-    w64((unsigned char *)(uintptr_t)((uint64_t)(uintptr_t)kstack_mem + KSTACK_BYTES - 0x400), O_RIP, 0x1234);
+    w64(P(pcb_addr(13)), O_RIP, 0x1234);
     CHECK(hw_read_thread(&env, TD(td), LKL_HW_READ, &s) == HW_REJ_RIP);
     /* a saved rbp that is not in the stack yields no frames, and nothing is read through it */
     td = new_td(14, 1, 2, 2, RET4);
-    w64((unsigned char *)(uintptr_t)((uint64_t)(uintptr_t)kstack_mem + KSTACK_BYTES - 0x400), O_RBP, (uint64_t)(uintptr_t)guard_kstack);
+    w64(P(pcb_addr(14)), O_RBP, (uint64_t)(uintptr_t)guard_kstack);
     CHECK(hw_read_thread(&env, TD(td), LKL_HW_READ, &s) == HW_OK && s.nframes == 0);
-    w64((unsigned char *)(uintptr_t)((uint64_t)(uintptr_t)kstack_mem + KSTACK_BYTES - 0x400), O_RBP, 0x20);
+    w64(P(pcb_addr(14)), O_RBP, 0x20);
     CHECK(hw_read_thread(&env, TD(td), LKL_HW_READ, &s) == HW_OK && s.nframes == 0);
 }
 

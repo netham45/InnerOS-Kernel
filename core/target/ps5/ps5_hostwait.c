@@ -17,11 +17,10 @@
 #include "lkl_keep.h"
 #include "lkl_host.h"
 #include "lkl_target.h"
-#include "lkl_pf.h"
 #include "lkl_hostwait.h"
-
 #if LKL_TARGET_PF
 
+#include "lkl_pf.h"
 #include "host_internal.h"
 #include "ps5_hostwait.h"
 #include "ps5_pri.h"
