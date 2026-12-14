@@ -56,6 +56,8 @@
     {"id":"ps5.const.shm_anon_path","deps":[],"trunk":[{"op":"const","value":"0x1"}],"alternates":[],"validators":[],"why":"FreeBSD SHM_ANON path sentinel is an API ABI token."},
     {"id":"ps5.const.shm_mode_0600","deps":[],"trunk":[{"op":"const","value":"0x180"}],"alternates":[],"validators":[],"why":"Unix file mode 0600 has decimal value 384 (0x180), independent of firmware."},
     {"id":"ps5.const.sigkill","deps":[],"trunk":[{"op":"const","value":"0x9"}],"alternates":[],"validators":[],"why":"FreeBSD SIGKILL signal number is a userspace ABI number."},
+    {"id":"ps5.const.tdi_lock","deps":["ps5.off.td_inhibitors"],"trunk":[{"op":"const","value":"0x8"}],"alternates":[],"validators":[],"why":"FreeBSD TDI_LOCK (blocked on a turnstile lock) is bit three of td_inhibitors; turnstile_wait ORs 8 into the inhibitor byte."},
+    {"id":"ps5.const.tdi_sleeping","deps":["ps5.off.td_inhibitors"],"trunk":[{"op":"const","value":"0x2"}],"alternates":[],"validators":[],"why":"FreeBSD TDI_SLEEPING (on a sleep queue) is bit one of td_inhibitors; sleepq_switch ORs 2 into the inhibitor byte."},
     {"id":"ps5.const.sigpipe_no","deps":[],"trunk":[{"op":"const","value":"0xd"}],"alternates":[],"validators":[],"why":"FreeBSD SIGPIPE signal number is a userspace ABI number."},
     {"id":"ps5.const.sigrtmax","deps":[],"trunk":[{"op":"const","value":"0x7e"}],"alternates":[],"validators":[],"why":"FreeBSD SIGRTMAX 126 is a userspace signal ABI limit."},
     {"id":"ps5.const.th1_eproclim","deps":[],"trunk":[{"op":"const","value":"0x43"}],"alternates":[],"validators":[],"why":"FreeBSD EPROCLIM errno 67 is the userspace ABI result for thread limit exhaustion."},

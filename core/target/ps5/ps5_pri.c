@@ -914,6 +914,13 @@ ps5_pri_bind(unsigned long long text_base, const struct lkl_kimports *imp)
 #endif
 }
 
+/* The kernel text base ps5_pri_bind was given (0 before it ran): the host-call wait sampler (ps5_hostwait.c) bounds its reads with it. */
+unsigned long long
+ps5_pri_text_base(void)
+{
+    return cpu_text_base;
+}
+
 #if LKL_PRI_RESCUE == 0
 #ifdef LKL_SMP
 void

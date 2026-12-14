@@ -106,10 +106,11 @@ enum lkl_pf_role {
 
 #if defined(LKL_PF) && LKL_PF
 uint64_t lkl_pf_now_ns(void);
-/* Core BOOT pf= allow-list; absent means all three subsystems. */
+/* Core BOOT pf= allow-list; absent means all four subsystems. */
 #define LKL_PF_CORE_REC   1u
 #define LKL_PF_CORE_PROF  2u
 #define LKL_PF_CORE_COORD 4u
+#define LKL_PF_CORE_HOSTWAIT 8u
 int lkl_pf_core_enabled(unsigned bit);
 uint64_t lkl_pf_tsc_ns(uint64_t tsc);
 uint32_t lkl_pf_btid(void);

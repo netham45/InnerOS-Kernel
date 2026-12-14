@@ -1065,6 +1065,66 @@
         }
       ],
       "why": "Independent accounting reset writes td_uticks to zero after accounting it; capture the zeroed field displacement."
+    },
+    {
+      "id": "h.layout_thread.check_ps5_off_host_pcb_rbp",
+      "deps": [
+        "kimports.cpu_fork_kthread_handler"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.cpu_fork_kthread_handler"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 4096
+          },
+          "bytes": "49 c7 46 [u8:d] 00 00 00 00 48 8b 83 ?? ?? 00 00 48 83 c0 f8 49 89 46 ?? 49 89 5e ?? 49 89 4e ??",
+          "take": "d"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x80"
+        }
+      ],
+      "why": "Independent store in kimports.cpu_fork_kthread_handler: the forked kthread's saved frame pointer is cleared at pcb+rbp just before its stack pointer, rbx and return address are seeded."
+    },
+    {
+      "id": "h.layout_thread.check_ps5_off_host_pcb_rip",
+      "deps": [
+        "kimports.cpu_fork_kthread_handler"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.cpu_fork_kthread_handler"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 4096
+          },
+          "bytes": "49 c7 46 ?? 00 00 00 00 48 8b 83 ?? ?? 00 00 48 83 c0 f8 49 89 46 ?? 49 89 5e ?? 49 89 4e [u8:d]",
+          "take": "d"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x80"
+        }
+      ],
+      "why": "Independent store in kimports.cpu_fork_kthread_handler: the forked kthread's return address (the fork trampoline) is the last of the four saved-register stores into the pcb."
     }
   ],
   "recipes": [
@@ -3481,6 +3541,286 @@
         }
       ],
       "why": "CPU thread copy uses the thread kernel-stack-pages field; the displacement/immediate is captured from this instruction in the resolved function, not fixed to firmware 10.60."
+    },
+    {
+      "id": "ps5.off.host_pcb_rbp",
+      "deps": [
+        "kimports.cpu_copy_thread",
+        "h.layout_thread.check_ps5_off_host_pcb_rbp"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.cpu_copy_thread"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 4096
+          },
+          "bytes": "49 c7 46 [u8:d] 00 00 00 00 48 8b 83 ?? ?? 00 00 48 83 c0 f8 49 89 46 ?? 49 89 5e ?? 49 89 4e ??",
+          "take": "d"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x80"
+        },
+        {
+          "v": "agree",
+          "id": "h.layout_thread.check_ps5_off_host_pcb_rbp"
+        }
+      ],
+      "why": "cpu_switch saves rbp at pcb+0x20, rsp at +0x28, rbx at +0x30 and its return address at +0x38; cpu_copy_thread seeds the same four slots for a new thread (rbp cleared, rsp, rbx, rip), so the cleared slot is the saved frame pointer the host-call wait sampler walks from."
+    },
+    {
+      "id": "ps5.off.host_pcb_rip",
+      "deps": [
+        "kimports.cpu_copy_thread",
+        "h.layout_thread.check_ps5_off_host_pcb_rip"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.cpu_copy_thread"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 4096
+          },
+          "bytes": "49 c7 46 ?? 00 00 00 00 48 8b 83 ?? ?? 00 00 48 83 c0 f8 49 89 46 ?? 49 89 5e ?? 49 89 4e [u8:d]",
+          "take": "d"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x80"
+        },
+        {
+          "v": "agree",
+          "id": "h.layout_thread.check_ps5_off_host_pcb_rip"
+        }
+      ],
+      "why": "cpu_copy_thread stores the new thread's return address (fork trampoline) in the last of the four pcb register slots, the slot cpu_switch fills with the switched-out thread's return address."
+    },
+    {
+      "id": "ps5.off.td_wchan",
+      "deps": [
+        "kimports._sleep"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports._sleep"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 1024
+          },
+          "bytes": "48 8b 55 ?? 4c 89 e6 45 31 c0 4c 89 f7 e8 [rel32:fn]",
+          "take": "fn"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "4c 89 a3 [u32:wchan] 48 89 83 [u32:wmesg]",
+          "take": "wchan"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x10000"
+        }
+      ],
+      "why": "_sleep queues the thread through sleepq_add(wchan, lock, wmesg, flags, queue), which stores the wait channel into the current thread; the displacement is captured from that store in the resolved callee, not fixed to firmware 10.60."
+    },
+    {
+      "id": "ps5.off.td_wmesg",
+      "deps": [
+        "kimports._sleep"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports._sleep"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 1024
+          },
+          "bytes": "48 8b 55 ?? 4c 89 e6 45 31 c0 4c 89 f7 e8 [rel32:fn]",
+          "take": "fn"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 512
+          },
+          "bytes": "4c 89 a3 [u32:wchan] 48 89 83 [u32:wmesg]",
+          "take": "wmesg"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x10000"
+        }
+      ],
+      "why": "sleepq_add stores its wait-message argument into the current thread right after the wait channel; the displacement is captured from that store in the resolved callee of _sleep, not fixed to firmware 10.60."
+    },
+    {
+      "id": "ps5.off.td_inhibitors",
+      "deps": [
+        "kimports._sleep"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports._sleep"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 1024
+          },
+          "bytes": "48 8b 7d ?? e8 [rel32:wait] 45 31 e4",
+          "take": "wait"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 128
+          },
+          "bytes": "4c 89 f7 89 de e8 [rel32:switch]",
+          "take": "switch"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 256
+          },
+          "bytes": "c7 83 ?? ?? 00 00 01 00 00 00 80 8b [u32:d] 02",
+          "take": "d"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x10000"
+        }
+      ],
+      "why": "The untimed _sleep path reaches sleepq_switch through sleepq_wait; sleepq_switch marks the thread inhibited and ORs the sleeping bit into the inhibitor byte, whose displacement is captured from that instruction in the resolved callee, not fixed to firmware 10.60."
+    },
+    {
+      "id": "ps5.off.td_blocked",
+      "deps": [
+        "kimports.mtx_lock_flags_"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.mtx_lock_flags_"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 2048
+          },
+          "bytes": "49 8b 75 00 48 83 e6 f8 e8 [rel32:ts]",
+          "take": "ts"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 1024
+          },
+          "bytes": "44 88 b3 [u32:tsqueue] 4c 89 bb [u32:blocked] 48 8b 00 48 89 83 [u32:lockname]",
+          "take": "blocked"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x10000"
+        }
+      ],
+      "why": "mtx_lock_flags_ blocks a contended mutex in turnstile_wait(ts, owner, queue), which stores the turnstile it queues on into the current thread; the displacement is captured from that store in the resolved callee, not fixed to firmware 10.60."
+    },
+    {
+      "id": "ps5.off.td_lockname",
+      "deps": [
+        "kimports.mtx_lock_flags_"
+      ],
+      "trunk": [
+        {
+          "op": "ref",
+          "id": "kimports.mtx_lock_flags_"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 2048
+          },
+          "bytes": "49 8b 75 00 48 83 e6 f8 e8 [rel32:ts]",
+          "take": "ts"
+        },
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "func",
+            "of": "$",
+            "len": 1024
+          },
+          "bytes": "44 88 b3 [u32:tsqueue] 4c 89 bb [u32:blocked] 48 8b 00 48 89 83 [u32:lockname]",
+          "take": "lockname"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x10000"
+        }
+      ],
+      "why": "turnstile_wait copies the lock object's name (the first word of the lock the turnstile guards) into the current thread right after td_blocked; the displacement is captured from that store in the resolved callee of mtx_lock_flags_, not fixed to firmware 10.60."
     }
   ]
 }

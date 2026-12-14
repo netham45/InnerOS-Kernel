@@ -36,6 +36,8 @@ struct ps5_pri {
 /* Binds the policy when LKL_PRI_ELEVATE != 0: obtains scheduler entries from the
  * firmware table without reading kernel text, and installs lkl_host_pri_hook if imports permit. */
 void ps5_pri_bind(unsigned long long text_base, const struct lkl_kimports *imp);
+/* The text base ps5_pri_bind was given; 0 before it ran. */
+unsigned long long ps5_pri_text_base(void);
 void ps5_pri_read(void *td, struct ps5_pri *o);
 #if defined(LKL_PF) && LKL_PF
 int ps5_pf_priority(const char *role, unsigned priority);

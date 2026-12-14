@@ -16444,6 +16444,40 @@
       "notes": ""
     },
     {
+      "id": "ps5.const.tdi_lock",
+      "kind": "const",
+      "space": "none",
+      "value": "0x8",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostwait.h",
+          "line": 26,
+          "symbol": "PS5_HW_TDI_LOCK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "FreeBSD TDI_LOCK; turnstile_wait ORs 8 into td_inhibitors."
+    },
+    {
+      "id": "ps5.const.tdi_sleeping",
+      "kind": "const",
+      "space": "none",
+      "value": "0x2",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostwait.h",
+          "line": 25,
+          "symbol": "PS5_HW_TDI_SLEEPING"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "FreeBSD TDI_SLEEPING; sleepq_switch ORs 2 into td_inhibitors."
+    },
+    {
       "id": "ps5.const.th1_eproclim",
       "kind": "const",
       "space": "none",
@@ -19046,6 +19080,40 @@
       "notes": ""
     },
     {
+      "id": "ps5.off.host_pcb_rbp",
+      "kind": "off",
+      "space": "none",
+      "value": "0x20",
+      "struct": "host_pcb_rbp",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostwait.h",
+          "line": 23,
+          "symbol": "PS5_HW_PCB_RBP"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "cpu_switch (0x24b3c0) saves rbp at [pcb+0x20], rsp at +0x28, rbx at +0x30 and the return address at +0x38."
+    },
+    {
+      "id": "ps5.off.host_pcb_rip",
+      "kind": "off",
+      "space": "none",
+      "value": "0x38",
+      "struct": "host_pcb_rip",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostwait.h",
+          "line": 24,
+          "symbol": "PS5_HW_PCB_RIP"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "cpu_switch saves the return address (its caller, mi_switch) at [pcb+0x38]; cpu_copy_thread seeds the same slot with the fork trampoline."
+    },
+    {
       "id": "ps5.off.host_pcb_rsp",
       "kind": "off",
       "space": "none",
@@ -20468,6 +20536,23 @@
       "notes": ""
     },
     {
+      "id": "ps5.off.td_blocked",
+      "kind": "off",
+      "space": "none",
+      "value": "0x118",
+      "struct": "td_blocked",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostwait.h",
+          "line": 21,
+          "symbol": "PS5_HW_TD_BLOCKED"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "turnstile_wait stores the turnstile it queues on at [td+0x118]."
+    },
+    {
       "id": "ps5.off.td_bound",
       "kind": "off",
       "space": "none",
@@ -20587,6 +20672,40 @@
       "notes": ""
     },
     {
+      "id": "ps5.off.td_inhibitors",
+      "kind": "off",
+      "space": "none",
+      "value": "0xe8",
+      "struct": "td_inhibitors",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostwait.h",
+          "line": 18,
+          "symbol": "PS5_HW_TD_INHIBITORS"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "sleepq_switch (0xc16540) stores td_state=1 then ORs TDI_SLEEPING into byte [td+0xe8]; turnstile_wait (0x46ba30) ORs TDI_LOCK into the same byte."
+    },
+    {
+      "id": "ps5.off.td_lockname",
+      "kind": "off",
+      "space": "none",
+      "value": "0x120",
+      "struct": "td_lockname",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostwait.h",
+          "line": 22,
+          "symbol": "PS5_HW_TD_LOCKNAME"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "turnstile_wait stores ts_lockobj->lo_name (the first word of the lock object) at [td+0x120]."
+    },
+    {
       "id": "ps5.off.td_plist_next",
       "kind": "off",
       "space": "none",
@@ -20687,6 +20806,40 @@
       "origin": "fb",
       "boot_variant": false,
       "notes": ""
+    },
+    {
+      "id": "ps5.off.td_wchan",
+      "kind": "off",
+      "space": "none",
+      "value": "0xf8",
+      "struct": "td_wchan",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostwait.h",
+          "line": 19,
+          "symbol": "PS5_HW_TD_WCHAN"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "sleepq_add (0xc16090) stores its wchan argument (r12) at [td+0xf8] and its wmesg argument at [td+0x100]."
+    },
+    {
+      "id": "ps5.off.td_wmesg",
+      "kind": "off",
+      "space": "none",
+      "value": "0x100",
+      "struct": "td_wmesg",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostwait.h",
+          "line": 20,
+          "symbol": "PS5_HW_TD_WMESG"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "sleepq_add stores the wait message string pointer at [td+0x100], right after td_wchan."
     },
     {
       "id": "ps5.off.th1_proc_info",

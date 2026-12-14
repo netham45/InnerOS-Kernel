@@ -745,9 +745,9 @@ static int boot_core_smp(void)
  * but forward only core names into the kernel BOOT command line. */
 static int core_pf_arg(char *out, size_t capacity, const char *enabled)
 {
-    static const char *const names[] = {"core_rec", "core_prof", "core_coord"};
+    static const char *const names[] = {"core_rec", "core_prof", "core_coord", "core_hostwait"};
     static const char *const allowed[] = {
-        "core_rec", "core_prof", "core_coord", "comp",
+        "core_rec", "core_prof", "core_coord", "core_hostwait", "comp",
         "gpud", "radv", "venus", "hcpu",
     };
     size_t used = 0;

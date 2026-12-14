@@ -13,6 +13,7 @@
  */
 #include "dev_internal.h"
 #include "lkl_ft.h"
+#include "lkl_hostwait.h"
 #if defined(LKL_PF) && LKL_PF
 #include "lkl_pf.h"
 enum {
@@ -257,7 +258,10 @@ file_xfer(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 o
             }
 #endif
             if (is_write) {
+                const int hw = lkl_hw_enter(LKL_HW_WRITE, td);
+
                 error = DK(kern_pwritev)(td, c->part[part].kfd, uio, (lkl_s64)(offset + done));
+                lkl_hw_leave(hw);
                 const lkl_u64 ft1 = lkl_ft_tsc();
 #if DEV_BLK_PROFILE
                 {
@@ -296,7 +300,10 @@ file_xfer(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 o
                     pf_start = ft0 ? lkl_pf_tsc_ns(ft0) : lkl_pf_now_ns();
                 int pf_sample = pf_start && lkl_pf_on(pf_start);
 #endif
+                const int hw = lkl_hw_enter(LKL_HW_READ, td);
+
                 error = DK(kern_preadv)(td, c->part[part].kfd, uio, (lkl_s64)(offset + done));
+                lkl_hw_leave(hw);
                 const lkl_u64 ft1 = lkl_ft_tsc();
 #if defined(LKL_PF) && LKL_PF
                 if (pf_sample)
@@ -359,7 +366,13 @@ file_sync_part(struct file_ctx *c, u32 part)
     do {
         const lkl_u64 ft0 = lkl_ft_tsc();
 
-        error = DK(kern_fsync)(dev_curthread(), p->kfd, 1);
+        {
+            void *const td = dev_curthread();
+            const int hw = lkl_hw_enter(LKL_HW_FSYNC, td);
+
+            error = DK(kern_fsync)(td, p->kfd, 1);
+            lkl_hw_leave(hw);
+        }
         LKL_FT_END("blk.host_fsync", ft0);
     } while (error == DEV_B_EINTR || error == DEV_B_ERESTART);
     if (error == 0)

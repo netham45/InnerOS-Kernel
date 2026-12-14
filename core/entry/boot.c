@@ -109,12 +109,13 @@ static char ucmd[USER_CMDLINE_MAX];
 #define PF_CORE_REC   1u
 #define PF_CORE_PROF  2u
 #define PF_CORE_COORD 4u
-static unsigned pf_core_mask = PF_CORE_REC | PF_CORE_PROF | PF_CORE_COORD;
+#define PF_CORE_HOSTWAIT 8u
+static unsigned pf_core_mask = PF_CORE_REC | PF_CORE_PROF | PF_CORE_COORD | PF_CORE_HOSTWAIT;
 
 static int pf_parse_cmdline(const char *line, unsigned *mask)
 {
     const char *p = line;
-    *mask = PF_CORE_REC | PF_CORE_PROF | PF_CORE_COORD;
+    *mask = PF_CORE_REC | PF_CORE_PROF | PF_CORE_COORD | PF_CORE_HOSTWAIT;
     while (*p) {
         const char *end, *name;
         unsigned bit = 0;
@@ -141,6 +142,8 @@ static int pf_parse_cmdline(const char *line, unsigned *mask)
                 bit = PF_CORE_PROF;
             else if (next - name == 10 && !__builtin_memcmp(name, "core_coord", 10))
                 bit = PF_CORE_COORD;
+            else if (next - name == 13 && !__builtin_memcmp(name, "core_hostwait", 13))
+                bit = PF_CORE_HOSTWAIT;
             else
                 return LKL_EINVAL;
             *mask |= bit;
@@ -482,6 +485,8 @@ extern unsigned long long lkl_guest_clock_origin_ns(void);      /* kernel time.c
 extern int lkl_target_prof_start(void);       /* LKL_TARGET_PROF_SAMPLER: core/target/ps5/ps5_prof.c (strong: a build with the group on and the file missing must fail to link) */
 extern int lkl_target_prof_stop(void);
 #if LKL_TARGET_PF
+extern int lkl_target_hostwait_start(void);   /* core/target/ps5/ps5_hostwait.c: the blk host-call wait sampler (pf=core_hostwait) */
+extern int lkl_target_hostwait_stop(void);
 extern int lkl_pf_start(void);
 extern int lkl_pf_quiesce(void);
 extern int lkl_pf_stop(void);
@@ -545,6 +550,12 @@ static int teardown_once(lkl_u32 timeout_ms)
         TEARDOWN_BUSY("profile-sampler", 0, 0);
         return LKL_EBUSY;
     }
+#if LKL_TARGET_PF
+    if (lkl_target_hostwait_stop() != 0) {
+        TEARDOWN_BUSY("hostwait-sampler", 0, 0);
+        return LKL_EBUSY;
+    }
+#endif
 #if LKL_TARGET_PF
     if (lkl_pf_stop() != 0) {
         TEARDOWN_BUSY("pf-printer", 0, 0);
@@ -1700,6 +1711,10 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     if ((LKL_TARGET_PF && (pf_core_mask & PF_CORE_PROF)) ||
         (!LKL_TARGET_PF && LKL_TARGET_PROF_SAMPLER))
         (void)lkl_target_prof_start();
+#if LKL_TARGET_PF
+    if (pf_core_mask & PF_CORE_HOSTWAIT)
+        (void)lkl_target_hostwait_start();
+#endif
 #if LKL_TARGET_PF
     if (pf_core_mask & (PF_CORE_REC | PF_CORE_COORD)) {
         e = lkl_pf_start();
