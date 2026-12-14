@@ -77,27 +77,17 @@ file_health_bind(void *ctx, struct dev_blk_health *health)
     ((struct file_ctx *)ctx)->health = health;
 }
 
-/* A host call failed (or transferred short and could not finish). The first error of the disk logs one line;
- * later ones only count. A failed write or fsync also stops all later writes and flushes on the disk (file_request):
- * the host filesystem may be damaged and the guest must see errors rather than have us write more into it.
- * `off` is part-relative; `error` is the FreeBSD errno the host call returned. */
+/* A host call failed, or a transfer fell short and cannot complete. The first error of the disk logs one line;
+ * later ones only count (the count is in the blkdiag lines). `off` is part-relative; `error` is the FreeBSD errno. */
 static void
-file_host_error(struct file_ctx *c, u32 part, const char *op, int mutates, u64 off, u64 len, int error)
+file_host_error(struct file_ctx *c, u32 part, const char *op, u64 off, u64 len, int error)
 {
     struct dev_blk_health *h = c->health;
 
-    if (mutates)
-        __atomic_store_n(&h->write_failed, 1, __ATOMIC_SEQ_CST);
     if (__atomic_fetch_add(&h->errors, 1, __ATOMIC_SEQ_CST) == 0)
         lkl_printf("ps5: blk host-error disk=vd%c part=%u op=%s off=0x%llx len=0x%llx errno=%d\n",
                    (int)('a' + h->unit), part, op, (unsigned long long)off,
                    (unsigned long long)len, error);
-}
-
-static int
-file_write_stopped(const struct file_ctx *c)
-{
-    return __atomic_load_n(&c->health->write_failed, __ATOMIC_SEQ_CST);
 }
 
 #if DEV_BLK_PROFILE
@@ -270,7 +260,7 @@ file_xfer(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 o
     }
     return 0;
 fail:
-    file_host_error(c, part, is_write ? "write" : "read", is_write, offset + done, (u64)before, error);
+    file_host_error(c, part, is_write ? "write" : "read", offset + done, (u64)before, error);
     return error;
 }
 
@@ -292,13 +282,12 @@ file_sync_part(struct file_ctx *c, u32 part)
         error = DK(kern_fsync)(dev_curthread(), p->kfd, 1);
         LKL_FT_END("blk.host_fsync", ft0);
     } while (error == DEV_B_EINTR || error == DEV_B_ERESTART);
-    if (error == 0) {
+    if (error == 0)
         while (seen < gen &&
                !__atomic_compare_exchange_n(&p->sgen, &seen, gen, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
             ;
-    } else {
-        file_host_error(c, part, "fsync", 1, 0, 0, error);
-    }
+    if (error != 0)
+        file_host_error(c, part, "fsync", 0, 0, error);
     return error;
 }
 
@@ -411,10 +400,6 @@ file_request(void *ctx, struct dev_blk_req *r)
     switch (r->type) {
     case DEV_BLK_TYPE_FLUSH:
     case DEV_BLK_TYPE_FLUSH_OUT:
-        if (file_write_stopped(c)) {    /* fail-stop: no fsync either; the guest must see the error */
-            DEV_ATOMIC_STORE(&dev_stats.blk_last_errno, DEV_L_EIO);
-            return DEV_BLK_STATUS_IOERR;
-        }
         if (r->flush_one) {             /* one piece of a striped flush; the scheduler issues one per part */
             if (r->flush_part >= c->nparts)
                 return DEV_BLK_STATUS_IOERR;
@@ -439,10 +424,6 @@ file_request(void *ctx, struct dev_blk_req *r)
     is_write = r->type == DEV_BLK_TYPE_WRITE;
     if (is_write && c->read_only) {
         DEV_ATOMIC_STORE(&dev_stats.blk_last_errno, DEV_L_EROFS);
-        return DEV_BLK_STATUS_IOERR;
-    }
-    if (is_write && file_write_stopped(c)) {    /* fail-stop after the first host write or fsync error */
-        DEV_ATOMIC_STORE(&dev_stats.blk_last_errno, DEV_L_EIO);
         return DEV_BLK_STATUS_IOERR;
     }
     if (r->sector > (u64)0x7fffffffffffffffull / 512) {
@@ -510,8 +491,6 @@ file_close(void *ctx)
      * table; file_open's partial failure has already closed its prefix. */
     for (u32 i = 0; i < c->nparts; i++) {
         if (c->part[i].kfd >= 0) {
-            if (!c->read_only)
-                (void)file_sync_part(c, i);     /* a failed fsync is logged there; dirty BFS pages must not wait for the syncer */
             (void)DK(kern_close)(dev_curthread(), c->part[i].kfd);
             c->part[i].kfd = -1;
         }
@@ -636,7 +615,6 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
     be.stripe_parts = nsets ? nparts : 0;
     be.part_at = nsets ? file_part_at : NULL;
     be.request = file_request;
-    be.health_bind = file_health_bind;
 #if DEV_BLK_PROFILE
     be.profile_bind = file_profile_bind;
     be.parts_line = file_parts_line;
@@ -644,6 +622,7 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
     be.open = file_open;
     be.close = file_close;
     be.release = file_release;
+    be.health_bind = file_health_bind;
     be.ctx = c;
     return dev_blk_add(&be, nqueues, id_out);    /* consumes c on every path */
 }

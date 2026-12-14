@@ -331,12 +331,10 @@ struct dev_blk_req {
 #endif
 };
 
-/* Host I/O health of one disk. Owned by the disk (struct dev_blk), written by the backend with atomics, read
- * by the scheduler and the diagnostics. */
+/* Host I/O health of one disk. Owned by the disk (struct dev_blk), written by the backend with atomics. */
 struct dev_blk_health {
     u32 unit;                           /* registration order: vda, vdb, ... */
     u32 errors;                         /* host I/O calls that failed (reads, writes, fsyncs) */
-    int write_failed;                   /* a host write or fsync failed: fail-stop every later write and flush */
 };
 
 struct dev_blk_backend {

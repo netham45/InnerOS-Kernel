@@ -167,7 +167,7 @@ struct dev_blk {
     int wb_err;                         /* deferred root write failure reaches FLUSH; swap also latches swap_err */
     u64 wb_cached_total, wb_cached_bytes, wb_written_bytes;     /* cached writes accepted / their bytes / bytes the host calls have written (the drain proof at teardown) */
     u32 wb_errs;                        /* deferred host writes that failed */
-    struct dev_blk_health health;       /* host I/O errors and the write fail-stop, set by the backend */
+    struct dev_blk_health health;       /* host I/O error count, set by the backend */
     u16 dirty[BLK_DIRTY_BUCKETS];
     struct blk_worker inline_workers[DEV_BLK_WORKERS];
     struct blk_worker *workers;
@@ -1753,12 +1753,11 @@ blk_worker(void *arg)
             int werr;
 
             lkl_host_hlock_lock(b->lock);
-            werr = b->wb_err;               /* sticky: a lost deferred write fails every later FLUSH and FUA write */
+            werr = b->wb_err;
+            b->wb_err = 0;
             lkl_host_hlock_unlock(b->lock);
             st = b->part_queues != NULL ? blk_fanout(worker, job) :
                  blk_backend_request(b, job, &job->io);
-            if (__atomic_load_n(&b->health.write_failed, __ATOMIC_SEQ_CST))
-                werr = 1;                   /* fail-stop: never claim durability on a disk whose host write or fsync failed */
             if (werr && st == DEV_BLK_STATUS_OK)
                 st = DEV_BLK_STATUS_IOERR;  /* a deferred write was lost: do not claim durability */
         } else if (job->batch_next != NULL) {
@@ -1814,15 +1813,6 @@ blk_worker(void *arg)
             }
         }
         ft_done = lkl_ft_tsc();
-        if (job->io.fua && !job->is_read && !job->is_flush && st == DEV_BLK_STATUS_OK) {
-            int werr;
-
-            lkl_host_hlock_lock(b->lock);
-            werr = b->wb_err;
-            lkl_host_hlock_unlock(b->lock);
-            if (werr)
-                st = DEV_BLK_STATUS_IOERR;  /* the guest was told "written" for an earlier write the host lost */
-        }
         if (b->part_writer != NULL && !job->is_read && !job->is_flush) {
             struct blk_job *m;
 
@@ -1888,7 +1878,6 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
             h->sector < b->be.capacity / 512 && bytes <= b->be.capacity - h->sector * 512)
             write_bytes = bytes;
         cacheable = b->wb_buf != NULL && !b->be.read_only && !fua && write_bytes != 0 &&
-                    !__atomic_load_n(&b->health.write_failed, __ATOMIC_SEQ_CST) &&
                     (b->swap_cache ? write_bytes <= DEV_BLK_SWAP_WB_MAXREQ :
                      write_bytes <= DEV_BLK_WB_MAXREQ && req->buf_count <= DEV_VIRTIO_REQ_MAX_BUFS);
         if (cacheable) {
@@ -2423,13 +2412,9 @@ dev_blk_profile_line(void)
         struct dev_blk_read_latency read_queue, read_start, host_read, write_queue, host_write;
         u64 writers_issue, writers_take;
         u32 posted, parked, admitted, admitted_bytes, running, acked, max_parked_q = 0;
-        u32 wb_errs, host_errors;
-        int wb_err, write_failed;
 
         lkl_host_hlock_lock(b->lock);
         dev_memcpy(&q, p, sizeof(q));
-        wb_errs = b->wb_errs;
-        wb_err = b->wb_err;
         posted = b->posted;
         parked = b->parked_jobs;
         admitted = b->admitted_jobs;
@@ -2466,10 +2451,8 @@ dev_blk_profile_line(void)
                    (int)('a' + b->disk_unit), b->be.swap, b->wb_size,
                    q.q_wt, q.q_wb, q.q_flush, q.q_read,
                    q.peak_wt, q.peak_wb, q.peak_flush, q.peak_all, q.peak_writers);
-        host_errors = __atomic_load_n(&b->health.errors, __ATOMIC_RELAXED);
-        write_failed = __atomic_load_n(&b->health.write_failed, __ATOMIC_RELAXED);
-        lkl_printf("ps5: blkdiag disk=vd%c host_errors=%u write_failed=%d wb_errs=%u wb_err=%d\n",
-                   (int)('a' + b->disk_unit), host_errors, write_failed, wb_errs, wb_err);
+        lkl_printf("ps5: blkdiag disk=vd%c host_errors=%u\n",
+                   (int)('a' + b->disk_unit), __atomic_load_n(&b->health.errors, __ATOMIC_RELAXED));
         {
             u64 waits = 0;
 
