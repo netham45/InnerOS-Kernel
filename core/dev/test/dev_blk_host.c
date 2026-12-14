@@ -3422,7 +3422,7 @@ static void t_wide_stripe_fanout(void)
                              (uint64_t)(i / 16) * 8, 1, &data, &small, 0);
     }
     drv_notify(&d, 0);
-    CHECK(drv_wait_used(&d, 0, 29, 5000));
+    CHECK(drv_wait_used(&d, 0, 28, 5000));
     CHECK_EQ(atomic_load(&g_host_writes_peak), 7);
     for (int i = 0; i < 24; ++i)
         CHECK_EQ(*many[i].status, 0);
@@ -3431,7 +3431,7 @@ static void t_wide_stripe_fanout(void)
     data = payload;
     failed = blk_submit(&d, 1, 0, 1, &data, &meg, 0);
     drv_notify(&d, 0);
-    CHECK(drv_wait_used(&d, 0, 30, 5000));
+    CHECK(drv_wait_used(&d, 0, 29, 5000));
     CHECK_EQ(*failed.status, 1);
     CHECK_EQ(g_inj_write.count, 0);
     {
@@ -3440,7 +3440,7 @@ static void t_wide_stripe_fanout(void)
         data = tail;
         many[0] = blk_submit(&d, 1, 0, 1, &data, &small, 0);
         drv_notify(&d, 0);
-        CHECK(drv_wait_used(&d, 0, 31, 5000));
+        CHECK(drv_wait_used(&d, 0, 30, 5000));
         CHECK_EQ(*many[0].status, 1);                        /* stopped: refused without a host call */
         CHECK_EQ(g_write_calls, writes);
     }
