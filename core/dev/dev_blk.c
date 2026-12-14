@@ -878,6 +878,24 @@ blk_pick_read(struct dev_blk *b, int urgent_only)
     return NULL;
 }
 
+/* A virtio FLUSH makes durable the writes the guest has seen complete; it says nothing about writes still
+ * queued or in flight that the guest has not been answered for (the guest block layer orders its own
+ * preflush after the data it covers). So a FLUSH waits only for older write-back (cached, already ACKed)
+ * writes, writes still being copied into the cache, and an older FLUSH; ordinary write-through writes ahead
+ * of it, queued or running, may complete after it. Without this an fsync of a 2 KiB file waited 14-21 s
+ * behind a Steam download's queued writes (kwin's config save on each brightness step: the KDE dim stall). */
+static int
+blk_flush_ready(const struct dev_blk *b, const struct blk_job *flush)
+{
+    for (const struct blk_job *r = b->running; r != NULL; r = r->run_next)
+        if (r->is_flush || r->cached || r->publishing)
+            return 0;
+    for (const struct blk_job *j = b->writes.first; j != NULL && j != flush; j = j->next)
+        if (j->is_flush || j->cached || j->publishing)
+            return 0;
+    return 1;
+}
+
 static struct blk_job *
 blk_pick_write(struct dev_blk *b, int dead)
 {
@@ -1007,7 +1025,7 @@ retry_without_queue:
             goto skip;
         }
         if (j->is_flush) {
-            if (b->running != NULL || older != NULL) {
+            if (!blk_flush_ready(b, j)) {
 #if DEV_BLK_PROFILE
                 b->profile.queue.barrier++;
 #endif
