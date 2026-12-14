@@ -41,7 +41,7 @@ int lkl_printf(const char *fmt, ...)
 #define R_IB1_OFF 0xc092u
 
 static uint64_t fake_now;
-static uint64_t clock_stub(void) { return fake_now; }
+static ps5_u64 clock_stub(void) { return fake_now; }
 
 static unsigned reads_outside, writes_outside, nreads, nwrites;
 static uint32_t gfx_index = 0xe0000000u;
@@ -53,9 +53,9 @@ static int catch_all;                                         /* every wave slot
 static struct { uint32_t reg, v; } wlog[WRITE_LOG];
 static unsigned nwlog;
 
-static int in_mmio(uint64_t va) { return va >= (uint64_t)(uintptr_t)mmio && va + 4 <= (uint64_t)(uintptr_t)mmio + sizeof(mmio) && (va & 3) == 0; }
+static int in_mmio(ps5_u64 va) { return va >= (uint64_t)(uintptr_t)mmio && va + 4 <= (uint64_t)(uintptr_t)mmio + sizeof(mmio) && (va & 3) == 0; }
 
-static uint32_t rd_stub(uint64_t va)
+static ps5_u32 rd_stub(ps5_u64 va)
 {
     uint32_t reg;
     nreads++;
@@ -72,7 +72,7 @@ static uint32_t rd_stub(uint64_t va)
     return mmio[reg];
 }
 
-static void wr_stub(uint64_t va, uint32_t v)
+static void wr_stub(ps5_u64 va, ps5_u32 v)
 {
     uint32_t reg;
     nwrites++;
