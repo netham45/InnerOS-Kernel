@@ -54,6 +54,9 @@ extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 /* TEMPORARY 10.60 panic diagnostic (core/target/ps5_diag/ps5_panicdiag.c); absent in host builds that do not link it. */
 extern int ps5_panicdiag_install(const struct ps5_bases *b) __attribute__((weak));
 extern int ps5_panicdiag_remove(const struct ps5_bases *b) __attribute__((weak));
+/* 10.60 GPU hang capture (core/target/ps5_diag/ps5_gpuhang.c); absent in host builds that do not link it. */
+extern int ps5_gpuhang_install(const struct ps5_bases *b) __attribute__((weak));
+extern void ps5_gpuhang_remove(void) __attribute__((weak));
 extern int lkl_blob_ctl(void *td, unsigned op, void *arg, unsigned cf) LKL_HIDDEN;
 
 int lkl_target_boot_blocked(void);
@@ -608,6 +611,8 @@ static int ps5_prepare_run(void *td, const struct ps5_bases *b, int routes)
             lkl_printf("ps5: PREPARE: vector routes failed: rc %d detail %llx\n", e, detail);
         else if (ps5_panicdiag_install)
             (void)ps5_panicdiag_install(b);     /* TEMPORARY diagnostic: 10.60 only, every failure is logged and leaves the kernel as it was */
+        if (e == 0 && ps5_gpuhang_install)
+            (void)ps5_gpuhang_install(b);       /* 10.60 only; read-only GPU hang capture, patches nothing */
     }
     return e;
 }
@@ -1224,6 +1229,8 @@ static int fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, co
         FINI_STEP(11);
         if (ps5_panicdiag_remove)
             (void)ps5_panicdiag_remove(&ps5_saved_bases);   /* stock bytes back (the patch holds no pointer into the image, so a failure here is only logged) */
+        if (ps5_gpuhang_remove)
+            ps5_gpuhang_remove();
         left = ps5_cfi_remove_all(&ps5_saved_bases);
 
         if (left) {

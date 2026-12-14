@@ -442,6 +442,7 @@ timer_cancel(struct host_timer *t)
 static u64 stats_due;
 
 extern void ps5_panicdiag_poll(void) __attribute__((weak));   /* core/target/ps5_diag: TEMPORARY 10.60 panic diagnostic (absent elsewhere); one load per call until panicstr is set */
+extern void ps5_gpuhang_poll(void) __attribute__((weak));     /* core/target/ps5_diag: 10.60 GPU hang capture (absent elsewhere); one load and a clock read per call, samples every 250 ms */
 
 static void
 host_periodic_stats(u64 now)
@@ -450,6 +451,8 @@ host_periodic_stats(u64 now)
 
     if (ps5_panicdiag_poll)
         ps5_panicdiag_poll();
+    if (ps5_gpuhang_poll)
+        ps5_gpuhang_poll();
 
     if (now >= due && __atomic_compare_exchange_n(&stats_due, &due, now + LKL_TARGET_STATS_PERIOD_NS, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
         lkl_target_stats_line();
