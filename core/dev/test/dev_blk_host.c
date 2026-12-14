@@ -282,6 +282,7 @@ static _Atomic int g_max_write_iovs;
 static _Atomic long g_event_seq; static long g_ev_write_start[8], g_ev_write_end[8], g_ev_fsync[8];
 static _Atomic int g_ev_n_write, g_ev_n_fsync;
 static _Atomic int g_fsync_by_file[36];                 /* fsync calls per mock file (g_files index) */
+static _Atomic int g_fsync_at_close[36];                /* fsync calls on a mock file that had completed when its descriptor was closed */
 static _Atomic int g_fsync_delay_us, g_fsync_active, g_fsync_peak;
 static int g_ev_fsync_file[8];                          /* which mock file the n-th logged fsync hit */
 static _Atomic int g_write_delay_us;
@@ -425,6 +426,7 @@ static int mock_kern_close(void *td, int fd)
     atomic_fetch_add(&g_close_count, 1);
     if (td != (void *)t_td || !t_td->is_worker) atomic_fetch_add(&g_close_wrong_td, 1);   /* td == curthread (INVARIANTS) and a worker: the controller's own table is a different one */
     if (!f) return 9;
+    atomic_store(&g_fsync_at_close[f - g_files], atomic_load(&g_fsync_by_file[f - g_files]));
     g_kproc_table[fd - KFD_BASE] = NULL;
     if (--f->refs == 0) { close(f->real_fd); f->real_fd = -1; }
     return 0;
@@ -647,6 +649,7 @@ static void reset_mocks(void)
     atomic_store(&g_burst_reads_at_write, -1);
     atomic_store(&g_event_seq, 0); atomic_store(&g_ev_n_write, 0); atomic_store(&g_ev_n_fsync, 0); atomic_store(&g_trigger_count, 0);
     memset((void *)g_fsync_by_file, 0, sizeof(g_fsync_by_file)); atomic_store(&g_fsync_delay_us, 0); atomic_store(&g_fsync_active, 0); atomic_store(&g_fsync_peak, 0);
+    memset((void *)g_fsync_at_close, 0, sizeof(g_fsync_at_close));
     g_fget_err = g_finstall_err = 0; g_fail_thread_create = 0;
     memset(g_kproc_table, 0, sizeof(g_kproc_table));
     g_irq_free_next = 1; g_running = 0; g_arena_off = 0;
@@ -1366,7 +1369,7 @@ static void t_parked_oversize_and_error(void)
     CHECK(drv_wait_used(&d, 1, 2, 5000));
     CHECK_EQ(*large.status, 0);
     CHECK_EQ(*later.status, 1);
-    CHECK_EQ(*flush.status, 0);
+    CHECK_EQ(*flush.status, 1);                              /* the failed host write stopped the disk: its flush fails too */
     uint8_t *got = file_bytes(0, 4096);
     CHECK_EQ(got[0], 0x28);
     free(got);
@@ -1622,17 +1625,25 @@ static void expect_err(struct drv *d, uint32_t type, uint64_t sector, int bsd_er
 static void t_error_mapping(void)
 {
     struct drv d;
-    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
-    expect_err(&d, 0, 4, 5,  1, 5,   0);                    /* EIO */
-    expect_err(&d, 1, 4, 28, 1, 28,  0);                    /* ENOSPC */
-    expect_err(&d, 1, 4, 30, 1, 30,  0);                    /* EROFS */
-    expect_err(&d, 0, 4, 35, 1, 11,  0);                    /* EAGAIN: 35 on FreeBSD, 11 on Linux */
-    expect_err(&d, 1, 4, 69, 1, 122, 0);                    /* EDQUOT */
-    expect_err(&d, 1, 4, 27, 1, 27,  0);                    /* EFBIG */
-    expect_err(&d, 0, 4, 9,  1, 9,   0);                    /* EBADF */
-    expect_err(&d, 0, 4, 999, 1, 5,  0);                    /* unknown -> EIO */
-    expect_err(&d, 4, 0, 5,  1, 5,   1);                    /* flush EIO */
-    expect_err(&d, 4, 0, 45, 2, 95,  1);                    /* flush EOPNOTSUPP -> UNSUP, Linux 95 */
+    /* A failed host write or fsync stops the disk's writes and flushes (t_write_error_stops_writes), so those cases each
+     * get a fresh disk; a failed read stops nothing. */
+    static const struct { uint32_t type; int bsd_err, want_status, want_linux, is_flush; } cases[] = {
+        { 0, 5,   1, 5,   0 },                              /* EIO */
+        { 1, 28,  1, 28,  0 },                              /* ENOSPC */
+        { 1, 30,  1, 30,  0 },                              /* EROFS */
+        { 0, 35,  1, 11,  0 },                              /* EAGAIN: 35 on FreeBSD, 11 on Linux */
+        { 1, 69,  1, 122, 0 },                              /* EDQUOT */
+        { 1, 27,  1, 27,  0 },                              /* EFBIG */
+        { 0, 9,   1, 9,   0 },                              /* EBADF */
+        { 0, 999, 1, 5,   0 },                              /* unknown -> EIO */
+        { 4, 5,   1, 5,   1 },                              /* flush EIO */
+        { 4, 45,  2, 95,  1 },                              /* flush EOPNOTSUPP -> UNSUP, Linux 95 */
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
+        expect_err(&d, cases[i].type, 4, cases[i].bsd_err, cases[i].want_status, cases[i].want_linux, cases[i].is_flush);
+        end();
+    }
     /* mapping table */
     CHECK_EQ(lkl_dev_errno_bsd_to_linux(11), 35);           /* EDEADLK */
     CHECK_EQ(lkl_dev_errno_bsd_to_linux(60), 110);          /* ETIMEDOUT */
@@ -1640,7 +1651,6 @@ static void t_error_mapping(void)
     CHECK_EQ(lkl_dev_errno_bsd_to_linux(-2), 4);            /* EJUSTRETURN */
     CHECK_EQ(lkl_dev_errno_bsd_to_linux(78), 38);           /* ENOSYS */
     CHECK_EQ(lkl_dev_errno_bsd_to_linux(0x7fffffff), 5);
-    end();
 }
 
 static void t_eof_and_range(void)
@@ -1857,6 +1867,34 @@ static void t_random_batches(void)
     }
     atomic_store(&g_write_delay_all_us, 0);
     end();
+}
+
+/* ---- host I/O error log, write fail-stop, fsync before close --------------------------------- */
+#define T_FUA_WRITE (1u | (1u << 30))
+
+static int count_str(const char *hay, const char *needle)
+{
+    int n = 0;
+    for (const char *p = hay; (p = strstr(p, needle)) != NULL; p += strlen(needle)) n++;
+    return n;
+}
+
+/* A plain disk with FUA negotiated (a FUA write is write-through in every build). */
+static int begin_fua(struct drv *d, size_t backing_bytes)
+{
+    int err;
+    g_drv_decline = 0;
+    err = begin(0, backing_bytes, d);
+    g_drv_decline = 1ull << T_BLK_F_FUA;
+    return err;
+}
+
+/* One 4 KiB request at `sector` (a read when type is 0). */
+static int io_one(struct drv *d, uint32_t type, uint64_t sector)
+{
+    uint8_t *buf = arena_alloc(4096); void *bb[1] = { buf }; uint32_t bl[1] = { 4096 };
+    memset(buf, 0x3c, 4096);
+    return blk_do(d, type, sector, 1, bb, bl, type == 0, NULL);
 }
 
 #ifdef WB_TESTS
@@ -2083,7 +2121,7 @@ static void t_swap_deferred_error_fails_read(void)
     CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, &used), 1);
     void *rbuf[1] = { read };
     CHECK_EQ(blk_do(&d, 0, 650, 1, rbuf, &len, 1, &used), 1);
-    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, &used), 0);
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, &used), 1);   /* the lost write fails every later FLUSH */
     CHECK_EQ(blk_do(&d, 0, 650, 1, rbuf, &len, 1, &used), 1);
     end();
 }
@@ -2154,7 +2192,33 @@ static void t_wb_error_fails_flush(void)
     CHECK(drv_wait_used(&d, 0, base + 1, 5000));
     CHECK_EQ(*r.status, 0);                                  /* acknowledged */
     CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, &used), 1);  /* IOERR on the flush */
-    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, &used), 0);
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, &used), 1);  /* sticky: the next FLUSH is an error too */
+    end();
+}
+
+/* After a deferred write is lost the error is sticky (every later FLUSH and FUA write fails), and the disk stops
+ * writing: later writes are refused instead of being acknowledged early. Reads keep working. */
+static void t_wb_error_is_sticky_and_stops_writes(void)
+{
+    struct drv d; struct blkreq r;
+    CHECK_EQ(begin_fua(&d, (size_t)CAP_SECTORS * 512), 0);
+    g_log[0] = 0;
+    g_inj_write = (struct inject){ .err = 5, .count = 1 };
+    int base = *(volatile uint16_t *)&d.q[0].used->idx;
+    put_write(&d, &r, 1000, 4096, 0x31);
+    drv_notify(&d, 0);
+    CHECK(drv_wait_used(&d, 0, base + 1, 5000));
+    CHECK_EQ(*r.status, 0);                                  /* acknowledged */
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 1);
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 1);
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 1);
+    CHECK_EQ(io_one(&d, T_FUA_WRITE, 1008), 1);
+    CHECK_EQ(io_one(&d, 1, 1016), 1);                        /* no early ACK on a stopped disk */
+    CHECK(strstr(g_log, "ps5: blk host-error disk=vda part=0 op=write off=0x7d000 len=0x1000 errno=5\n") != NULL);
+    CHECK_EQ(count_str(g_log, "blk host-error"), 1);
+    CHECK_EQ(g_write_calls, 1);                              /* only the write that failed reached the host */
+    CHECK_EQ(g_fsync_calls, 0);
+    CHECK_EQ(io_one(&d, 0, 1000), 0);
     end();
 }
 
@@ -2532,8 +2596,8 @@ static void t_flush_syncs_only_dirty_parts(void)
     atomic_store(&g_inj_fsync.err, 5); g_inj_fsync.count = 1;       /* a failed sync leaves the part dirty and is reported */
     fl_write_part(&d, 2, 0);
     CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 1);
-    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);
-    CHECK_EQ(g_fsync_by_file[4 + 2], 2);                              /* the failed call did not count; the retry synced it */
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 1);          /* the failed sync stopped the disk: no retry on the host */
+    CHECK_EQ(g_fsync_by_file[4 + 2], 1);                              /* only the first flush's sync counted; the failed call and the refused flush did not */
     end();
 }
 
@@ -2577,6 +2641,132 @@ static void t_read_not_blocked_by_flush(void)
     CHECK(drv_wait_used(&d, 0, 3, 5000));
     CHECK_EQ(*f.status, 0);
     end();
+}
+
+/* The first host error of a disk logs one line; later ones only count. Read errors stop nothing. */
+static void t_host_error_log_once_and_reads_continue(void)
+{
+    struct drv d;
+    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
+    g_log[0] = 0;
+    g_inj_read = (struct inject){ .err = 5, .count = 2 };
+    CHECK_EQ(io_one(&d, 0, 16), 1);
+    CHECK(strstr(g_log, "ps5: blk host-error disk=vda part=0 op=read off=0x2000 len=0x1000 errno=5\n") != NULL);
+    CHECK_EQ(io_one(&d, 0, 24), 1);                          /* counted, not logged again */
+    CHECK_EQ(count_str(g_log, "blk host-error"), 1);
+    CHECK_EQ(io_one(&d, 0, 16), 0);
+    CHECK_EQ(io_one(&d, 1, 32), 0);                          /* a read error does not stop writes or flushes */
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);
+    end();
+}
+
+/* The first failed host write stops every later write and flush on the disk without another host call; reads continue. */
+static void t_write_error_stops_writes(void)
+{
+    struct drv d; struct lkl_dev_stats st; int same = 1;
+    long writes, fsyncs;
+    CHECK_EQ(begin_fua(&d, (size_t)CAP_SECTORS * 512), 0);
+    g_log[0] = 0;
+    g_inj_write = (struct inject){ .err = 28, .count = 1 };
+    CHECK_EQ(io_one(&d, T_FUA_WRITE, 20), 1);
+    CHECK(strstr(g_log, "ps5: blk host-error disk=vda part=0 op=write off=0x2800 len=0x1000 errno=28\n") != NULL);
+    writes = g_write_calls; fsyncs = g_fsync_calls;
+    CHECK_EQ(io_one(&d, 1, 40), 1);
+    CHECK_EQ(io_one(&d, T_FUA_WRITE, 44), 1);
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 1);
+    CHECK_EQ(g_write_calls, writes);
+    CHECK_EQ(g_fsync_calls, fsyncs);
+    lkl_dev_stats(&st);
+    CHECK_EQ(st.blk_last_errno, 5);
+    CHECK_EQ(count_str(g_log, "blk host-error"), 1);
+    CHECK_EQ(io_one(&d, 0, 20), 0);                          /* reads keep working */
+    {
+        uint8_t *got = file_bytes(40 * 512, 4096);           /* the refused write left the backing file alone */
+        for (size_t i = 0; i < 4096; i++) {
+            size_t a = 40 * 512 + i;
+            if (got[i] != (uint8_t)((a * 131 + (a >> 9) * 7) & 0xff)) same = 0;
+        }
+        free(got);
+        CHECK(same);
+    }
+    end();
+}
+
+/* A failed fsync stops the disk the same way. */
+static void t_fsync_error_stops_writes(void)
+{
+    struct drv d;
+    long writes, fsyncs;
+    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
+    g_log[0] = 0;
+    CHECK_EQ(io_one(&d, 1, 8), 0);
+    g_inj_fsync = (struct inject){ .err = 5, .count = 1 };
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 1);
+    CHECK(strstr(g_log, "ps5: blk host-error disk=vda part=0 op=fsync off=0x0 len=0x0 errno=5\n") != NULL);
+    writes = g_write_calls; fsyncs = g_fsync_calls;
+    CHECK_EQ(io_one(&d, 1, 16), 1);
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 1);
+    CHECK_EQ(g_write_calls, writes);
+    CHECK_EQ(g_fsync_calls, fsyncs);
+    CHECK_EQ(io_one(&d, 0, 8), 0);
+    end();
+}
+
+/* The log line names the part of a striped disk and the part-relative offset. */
+static void t_striped_host_error_names_part(void)
+{
+    struct drv d;
+    long writes;
+    g_drv_decline = 0;
+    begin_flush_striped(&d);
+    g_drv_decline = 1ull << T_BLK_F_FUA;
+    g_log[0] = 0;
+    g_inj_write = (struct inject){ .err = 5, .count = 1 };
+    CHECK_EQ(io_one(&d, T_FUA_WRITE, 3 * 128 + 8), 1);       /* part 3, 4 KiB into the stripe */
+    CHECK(strstr(g_log, "ps5: blk host-error disk=vda part=3 op=write off=0x1000 len=0x1000 errno=5\n") != NULL);
+    writes = g_write_calls;
+    CHECK_EQ(io_one(&d, 1, 6 * 128), 1);                     /* another part: the whole disk is stopped */
+    CHECK_EQ(g_write_calls, writes);
+    CHECK_EQ(io_one(&d, 0, 6 * 128), 0);
+    end();
+    g_drv_decline = 0;
+    begin_flush_striped(&d);
+    g_drv_decline = 1ull << T_BLK_F_FUA;
+    g_log[0] = 0;
+    g_inj_fsync = (struct inject){ .err = 5, .count = 1 };
+    CHECK_EQ(io_one(&d, T_FUA_WRITE, 5 * 128), 1);           /* FUA: the write lands, its fsync fails */
+    CHECK(strstr(g_log, "ps5: blk host-error disk=vda part=5 op=fsync off=0x0 len=0x0 errno=5\n") != NULL);
+    end();
+}
+
+/* HALT closes the parts; every part written since its last sync is fsynced first, clean ones are not. */
+static void t_close_fsyncs_dirty_parts(void)
+{
+    struct drv d;
+    begin_flush_striped(&d);
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);   /* every part synced once */
+    fl_write_part(&d, 2, 0);
+    fl_write_part(&d, 5, 0);
+    for (int i = 0; i < 2000 && atomic_load(&g_write_calls) < 2; i++) usleep(1000);   /* a write-back build answers early */
+    usleep(20000);
+    end();
+    for (int i = 0; i < FL_PARTS; i++)
+        CHECK_EQ(g_fsync_at_close[4 + i], (i == 2 || i == 5) ? 2 : 1);   /* synced before kern_close saw the descriptor */
+}
+
+/* A failing fsync at close is logged with the host-error line. */
+static void t_close_fsync_error_logged(void)
+{
+    struct drv d;
+    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
+    CHECK_EQ(io_one(&d, 1, 8), 0);
+    for (int i = 0; i < 2000 && atomic_load(&g_write_calls) < 1; i++) usleep(1000);
+    usleep(20000);
+    g_log[0] = 0;
+    g_inj_fsync = (struct inject){ .err = 5, .count = 1 };
+    end();
+    CHECK(strstr(g_log, "ps5: blk host-error disk=vda part=0 op=fsync off=0x0 len=0x0 errno=5\n") != NULL);
+    CHECK(g_fsync_at_close[3] == 0);                         /* the failed fsync did not count */
 }
 
 /* FUA: the write is durable when acknowledged (pwritev, then fsync of that part only); no flush, no other part touched. */
@@ -3224,14 +3414,6 @@ static void t_wide_stripe_fanout(void)
     CHECK(memcmp(readback, tail, small) == 0);
     CHECK(memcmp(readback + small, payload + small, meg - small) == 0);
 
-    g_inj_write = (struct inject){ .err = EIO, .skip = 7, .count = 1 };
-    data = payload;
-    failed = blk_submit(&d, 1, 0, 1, &data, &meg, 0);
-    drv_notify(&d, 0);
-    CHECK(drv_wait_used(&d, 0, 5, 5000));
-    CHECK_EQ(*failed.status, 1);
-    CHECK_EQ(g_inj_write.count, 0);
-
     atomic_store(&g_host_writes_peak, 0);
     atomic_store(&g_write_delay_all_us, 10000);
     for (int i = 0; i < 24; ++i) {
@@ -3245,6 +3427,23 @@ static void t_wide_stripe_fanout(void)
     for (int i = 0; i < 24; ++i)
         CHECK_EQ(*many[i].status, 0);
     atomic_store(&g_write_delay_all_us, 0);
+    g_inj_write = (struct inject){ .err = EIO, .skip = 7, .count = 1 };   /* the failure last: it stops the disk's writes */
+    data = payload;
+    failed = blk_submit(&d, 1, 0, 1, &data, &meg, 0);
+    drv_notify(&d, 0);
+    CHECK(drv_wait_used(&d, 0, 30, 5000));
+    CHECK_EQ(*failed.status, 1);
+    CHECK_EQ(g_inj_write.count, 0);
+    {
+        long writes = g_write_calls;
+
+        data = tail;
+        many[0] = blk_submit(&d, 1, 0, 1, &data, &small, 0);
+        drv_notify(&d, 0);
+        CHECK(drv_wait_used(&d, 0, 31, 5000));
+        CHECK_EQ(*many[0].status, 1);                        /* stopped: refused without a host call */
+        CHECK_EQ(g_write_calls, writes);
+    }
 teardown:
     end();
     for (int i = 0; i < 16; ++i) {
@@ -3419,6 +3618,12 @@ int main(void)
     t_flush_syncs_parts_concurrently();
     t_read_not_blocked_by_flush();
     t_fua_write_is_durable_when_acked();
+    t_host_error_log_once_and_reads_continue();
+    t_write_error_stops_writes();
+    t_fsync_error_stops_writes();
+    t_striped_host_error_names_part();
+    t_close_fsyncs_dirty_parts();
+    t_close_fsync_error_logged();
     t_wide_stripe_fanout();
     t_wide_stripes_preserve_short_read();
     t_halt_during_fanned_read();
@@ -3458,6 +3663,7 @@ int main(void)
     t_wb_read_after_write();
     t_wb_flush_barrier();
     t_wb_error_fails_flush();
+    t_wb_error_is_sticky_and_stops_writes();
     t_wb_ring_full();
 #ifdef LKL_SMP
     t_wb_deferred_head_retains_guest_credit();

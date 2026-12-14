@@ -331,6 +331,14 @@ struct dev_blk_req {
 #endif
 };
 
+/* Host I/O health of one disk. Owned by the disk (struct dev_blk), written by the backend with atomics, read
+ * by the scheduler and the diagnostics. */
+struct dev_blk_health {
+    u32 unit;                           /* registration order: vda, vdb, ... */
+    u32 errors;                         /* host I/O calls that failed (reads, writes, fsyncs) */
+    int write_failed;                   /* a host write or fsync failed: fail-stop every later write and flush */
+};
+
 struct dev_blk_backend {
     u64 capacity;                       /* bytes */
     int read_only;
@@ -343,6 +351,8 @@ struct dev_blk_backend {
     u32 (*part_at)(void *ctx, u64 offset, u64 *remaining);
     /* Run in a worker kthread. Return a DEV_BLK_STATUS_*. */
     int  (*request)(void *ctx, struct dev_blk_req *req);
+    /* Called once by dev_blk_add before any request: the disk's health record, which outlives every request. */
+    void (*health_bind)(void *ctx, struct dev_blk_health *health);
 #if DEV_BLK_PROFILE
     /* Optional one-time link to per-disk counters for individual host calls. */
     void (*profile_bind)(void *ctx, struct dev_blk_profile *profile);

@@ -1206,6 +1206,7 @@ static void *bp_cur;                    /* the thread running now */
 static struct bp_file bp_img_file, bp_other;
 static int bp_gate_deny;                /* kern_close(fd <= 2) of the kproc: 1 = the Sony gate refuses (authid 0x480000000000000f/0x10) */
 static int bp_close_calls, bp_pread_calls, bp_pwrite_calls, bp_fsync_calls, bp_finstall_calls, bp_dev_frees, bp_dev_allocs;
+static int bp_fsync_at_close;           /* fsync calls that had been made when the last kern_close arrived */
 static int bp_chunk;                    /* max bytes moved by one kernel call, 0 = unlimited */
 struct bp_step { int err; int progress; };       /* one scripted kernel call: transfer `progress` bytes (-1 = as much as possible), then fail with err */
 static struct bp_step bp_script[8];
@@ -1269,6 +1270,7 @@ static int bp_close(void *td, int fd)
     struct bp_file *f = bp_lookup(td, fd);
 
     bp_close_calls++;
+    bp_fsync_at_close = bp_fsync_calls;
     VIOL_IF(td != bp_cur);
     if (fd >= 0 && fd <= 2 && p == &bp_kproc && bp_gate_deny)
         return 22;                       /* 0x7476d9-0x7476e6: reported, EINVAL, the descriptor stays */
@@ -1385,11 +1387,13 @@ void dev_memset(void *p, int c, unsigned long n) { memset(p, c, n); }
 int lkl_dev_errno_bsd_to_linux(int e) { return e < 0 ? 4 : e; }
 static struct dev_blk_backend bp_be;
 static int bp_add_err, bp_added;
+static struct dev_blk_health bp_health;
 int dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
 {
     CHECK(nqueues == 1);
     bp_added++;
     bp_be = *be;
+    if (be->health_bind) be->health_bind(be->ctx, &bp_health);
     if (id_out) *id_out = 0;
     if (bp_add_err) {                    /* dev_blk_add consumes the backend context on every path */
         if (be->release) be->release(be->ctx);
@@ -1416,6 +1420,7 @@ static void bp_reset(void)
     bp_gate_deny = 0; bp_chunk = 0; bp_nscript = bp_script_pos = 0; bp_nfsync_errs = bp_fsync_pos = 0;
     bp_close_calls = bp_pread_calls = bp_pwrite_calls = bp_fsync_calls = bp_finstall_calls = 0;
     bp_dev_frees = bp_dev_allocs = 0; bp_add_err = bp_added = 0;
+    memset(&bp_health, 0, sizeof(bp_health));
     bp_last_segflg = -1;
     memset(&dev_stats, 0, sizeof(dev_stats));
 }
@@ -1496,6 +1501,12 @@ static void test_blk_path(void)
     CHECK(bp_req(&rq, 5, 0, NULL, 0) == 0 && bp_fsync_calls == 3);                         /* EINTR, ERESTART, then success */
     bp_fsync_errs[0] = 5; bp_nfsync_errs = 1; bp_fsync_pos = 0;
     CHECK(bp_req(&rq, 4, 0, NULL, 0) == DEV_BLK_STATUS_IOERR);
+    /* the failed fsync stopped the disk: no more host writes or fsyncs, reads continue (a read error stopped nothing before) */
+    CHECK(bp_health.write_failed == 1 && bp_health.errors == 2);
+    bp_pwrite_calls = 0; bp_fsync_calls = 0;
+    CHECK(bp_req(&rq, 1, 64, &(struct dev_iovec){ b1, 4096 }, 1) == DEV_BLK_STATUS_IOERR && bp_pwrite_calls == 0 && dev_stats.blk_last_errno == 5);
+    CHECK(bp_req(&rq, 4, 0, NULL, 0) == DEV_BLK_STATUS_IOERR && bp_fsync_calls == 0);
+    CHECK(bp_req(&rq, 0, 0, &(struct dev_iovec){ b0, 512 }, 1) == 0 && memcmp(b0, bp_img_file.img, 512) == 0);
     bp_nfsync_errs = 0;
     /* 7. an image shorter than the declared size (the core has no fstat): EOF mid-request -> EIO, never garbage */
     bp_img_file.isize = BP_IMG - 4096; bp_script_pos = bp_nscript = 0;
@@ -1510,6 +1521,18 @@ static void test_blk_path(void)
     bp_be.release(bp_be.ctx);
     CHECK(bp_img_file.f.f_count == 1 && bp_dev_frees == bp_dev_allocs);
     CHECK(bp_close(bp_td_app, 3) == 0 && bp_img_file.f.f_count == 0 && bp_img_file.destroyed == 1);       /* the controller closes its descriptor after BOOT: destroyed exactly once */
+    /* 8b. HALT: a part written since its last sync is fsynced before its descriptor is closed; a failing fsync is logged and stops the disk */
+    bp_reset(); bp_wire();
+    CHECK(lkl_dev_blk_add_file(bp_td_app, &disk, 1, &id) == 0);
+    bp_cur = bp_td_wrk; CHECK(bp_be.open(bp_be.ctx) == 0);
+    CHECK(bp_req(&rq, 1, 64, &(struct dev_iovec){ b1, 4096 }, 1) == 0);
+    bp_fsync_calls = 0; ring_lines = 0;
+    bp_fsync_errs[0] = 5; bp_nfsync_errs = 1; bp_fsync_pos = 0;
+    bp_be.close(bp_be.ctx);
+    CHECK(bp_fsync_calls == 1 && bp_fsync_at_close == 1 && bp_health.write_failed == 1 && bp_health.errors == 1 && ring_lines == 1);
+    bp_cur = bp_td_app; bp_be.release(bp_be.ctx);
+    CHECK(bp_close(bp_td_app, 3) == 0 && bp_img_file.destroyed == 1);
+    bp_nfsync_errs = 0;
     CHECK(viol == 0);
 
     /* R-2: the Sony close gate for descriptors 0..2 refuses (authid 0x480000000000000f / 0x10 -> EINVAL): the kproc's fd 0 stays installed, the disk file leaks one reference.
