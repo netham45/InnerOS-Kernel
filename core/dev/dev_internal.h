@@ -311,6 +311,14 @@ struct dev_blk_profile {
 #endif
 
 
+/* One guest write inside a merged block write: `bytes` at 512-byte `sector`, its data the next `count` entries of
+ * dev_blk_req.buf.  Extents are in issue order; where two overlap the later one wins. */
+struct dev_blk_wext {
+    u64 sector;
+    u32 bytes;
+    u32 count;
+};
+
 struct dev_blk_req {
     u32 type;
     u32 prio;
@@ -321,6 +329,8 @@ struct dev_blk_req {
     int fua;                             /* a WRITE: durable (the touched parts fsynced) before the status is returned */
     int flush_one;                       /* a FLUSH for flush_part only (a striped flush fans out one piece per part) */
     u32 flush_part;
+    const struct dev_blk_wext *wext;     /* a WRITE of a backend with block_bytes: several guest writes, all inside one host part; NULL = one contiguous write of buf at sector */
+    u32 nwext;
 #if DEV_BLK_PROFILE
     u64 read_issue_tsc, read_take_tsc;
     u8 read_writers_at_issue, read_writers_at_take;
@@ -342,6 +352,10 @@ struct dev_blk_backend {
     int read_only;
     int write_through;                 /* do not acknowledge a write before the host I/O completes */
     int swap;                          /* volatile swap writes may use the bounded early-ack cache */
+    /* Nonzero: the backend writes the host file in whole, block_bytes-aligned blocks (a partial block is completed from data it already holds, else read once) and
+     * keeps the writes of one block mutually exclusive, so the scheduler treats two writes touching one block as overlapping and may hand the backend one request
+     * (wext) carrying every queued write that lies inside the blocks of its first write. */
+    u32 block_bytes;
     /* Optional file-backed stripe geometry. Called only under the block
      * queue lock; returns the part containing offset and its remaining bytes
      * before the next host-file boundary. Zero for unstriped backends. */
@@ -382,6 +396,7 @@ struct dev_blk_backend {
 #define DEV_BLK_WB_MAXREQ 65536u               /* root's write-back limit */
 #define DEV_BLK_SWAP_WB_MAXREQ (128u << 10)    /* one 32-page Linux swap cluster */
 #define DEV_BLK_BATCH_BYTES (4u << 20)         /* maximum gathered host write, using up to DEV_BLK_MAX_SEGMENTS vectors */
+#define DEV_BLK_BFS_BLOCK_BYTES 65536u         /* BFS block: the file backend's host writes are whole blocks aligned to it */
 
 /* Takes ownership of be->ctx in every case: on success or failure it is released
  * exactly once through be->release (after be->close ran in a worker, when the

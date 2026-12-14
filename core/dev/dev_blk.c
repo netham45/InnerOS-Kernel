@@ -9,6 +9,8 @@
  * Ordering: disjoint writes can run concurrently, overlapping writes keep issue order, and FLUSH is a write barrier in both directions. Reads can run alongside both, except that a
  * read never starts while an incomplete write overlaps its range.
  * Prefer eligible reads over queued bursts of writes, and leave a worker available to start them even at full write depth.
+ * Block backend (dev_blk_backend.block_bytes, the file backend's 64 KiB BFS block): the backend rewrites whole blocks, so two writes in one block are ordered like overlapping
+ * ones (ord_lo/ord_hi), and the write a worker picks takes along every queued write inside the blocks it covers (blk_pick_write), up to the next FLUSH, as extents of one host call.
  *
  * Write-back cache (LKL_TARGET_BLK_WB_BYTES != 0; PS5 only, docs/PS5_BLK_WRITEBACK.md):
  * directly admitted writes up to DEV_BLK_WB_MAXREQ bytes are copied into a
@@ -62,6 +64,7 @@ struct blk_job {
     struct dev_blk_req io;
     u8 *status;
     u64 sec_lo, sec_hi;                 /* a write: the sectors [lo, hi) it covers */
+    u64 ord_lo, ord_hi;                 /* the same widened to whole backend blocks: two writes in one block are ordered like overlapping ones (the backend rewrites the block) */
     u64 seq, epoch;                     /* cross-vq observation order and flush generation */
     struct blk_job *run_next;           /* writes and flushes a worker has taken and not completed */
     struct blk_job *batch_next;         /* the writes merged into this host call, in sector order (this job is the head) */
@@ -98,6 +101,7 @@ struct blk_job {
 #define BLK_SWAP_WB_MULTIPLIER 8u       /* 4 MiB root ring -> 32 MiB bounded volatile swap ring */
 #define BLK_ADMIT_WRITE_BYTES (8u << 20)
 #define BLK_STRIPE_BATCH_BYTES (64u << 10) /* no merged host call crosses a persisted stripe */
+#define BLK_MERGE_SCAN 512u             /* queued writes examined for ones that fall inside the blocks of a picked write */
 
 struct blk_queue {
     struct blk_job *first, *last;
@@ -116,6 +120,7 @@ struct blk_worker {
     struct dev_iovec vec[DEV_BLK_MAX_SEGMENTS];
     struct blk_job *cache_pins[DEV_BLK_SWAP_WB_JOBS]; /* persistent worker storage, not a kernel-thread stack array */
     struct dev_iovec piece_vec[DEV_BLK_MAX_SEGMENTS];
+    struct dev_blk_wext ext[DEV_BLK_MAX_SEGMENTS];   /* the guest writes of a merged block write */
 };
 
 struct blk_parked {
@@ -399,15 +404,22 @@ blk_overlaps(const struct blk_job *a, const struct blk_job *b)
     return a->sec_lo < b->sec_hi && b->sec_lo < a->sec_hi;
 }
 
+/* Two writes (or a write and a FLUSH) that must keep their issue order: they touch one backend block, or sector range when the backend has no blocks. */
+static int
+blk_wconflict(const struct blk_job *a, const struct blk_job *b)
+{
+    return a->ord_lo < b->ord_hi && b->ord_lo < a->ord_hi;
+}
+
 /* No write may pass an older overlapping write, even one still in the queue. */
 static int
 blk_write_blocked(const struct blk_job *running, const struct blk_job *older, const struct blk_job *job)
 {
     for (const struct blk_job *r = running; r != NULL; r = r->run_next)
-        if (blk_overlaps(r, job))
+        if (blk_wconflict(r, job))
             return 1;
     for (; older != NULL && older != job; older = older->next)
-        if (blk_overlaps(older, job))
+        if (blk_wconflict(older, job))
             return 1;
     return 0;
 }
@@ -677,7 +689,7 @@ static int
 blk_older_parked_overlap(const struct dev_blk *b, const struct blk_job *j)
 {
     for (const struct blk_job *w = b->writes.first; w != NULL && w != j; w = w->next)
-        if (!w->is_flush && !w->admitted && blk_overlaps(w, j))
+        if (!w->is_flush && !w->admitted && blk_wconflict(w, j))
             return 1;
     return 0;
 }
@@ -1039,6 +1051,7 @@ start_write:
         unsigned n = j->cached ? 1 : (unsigned)j->io.count;
         u32 batch_part = 0;
         int single_part = blk_single_part(b, j, &batch_part);
+        const int blockmode = b->be.block_bytes != 0;
 
         j->run_next = running;
         b->running = j;
@@ -1046,11 +1059,13 @@ start_write:
         while (bytes != 0 && bytes < limit && (b->part_writer == NULL || single_part) &&
                (nx = prev != NULL ? prev->next : q->first) != NULL &&
                nx->admitted && !nx->publishing && nx->write_bytes != 0 &&
-               nx->cached == j->cached && nx->epoch == j->epoch &&
+               (blockmode ? (!dead || nx->cached) : nx->cached == j->cached) && nx->epoch == j->epoch &&
                nx->sec_lo == tail->sec_hi &&
                nx->io.prio == j->io.prio && nx->io.fua == j->io.fua &&
                nx->write_bytes <= limit - bytes) {
-            const unsigned extra = !nx->cached ? (unsigned)nx->io.count : (tail->wb_off + tail->write_bytes != nx->wb_off);
+            /* A block backend gets every member's data in its own vectors, so cached and write-through writes may share a call. */
+            const unsigned extra = blockmode ? (nx->cached ? 1u : (unsigned)nx->io.count) :
+                !nx->cached ? (unsigned)nx->io.count : (tail->wb_off + tail->write_bytes != nx->wb_off);
             u32 next_part = 0;
             if (b->part_writer != NULL &&
                 (!blk_single_part(b, nx, &next_part) || next_part != batch_part))
@@ -1071,6 +1086,44 @@ start_write:
             tail = nx;
             bytes += nx->write_bytes;
             n += extra;
+        }
+        /* A block backend rewrites whole blocks, so every queued write inside the blocks this call covers costs nothing extra: take it in, in issue order, so N
+         * small writes to a block become one host write.  Each must pass the checks of a write started now: nothing older that touches its block may be left
+         * behind (the blocks of the call itself were checked above), no older read overlaps it, and nothing crosses a FLUSH or into another epoch. */
+        if (blockmode && bytes != 0 && (b->part_writer == NULL || single_part)) {
+            const u64 mask = b->be.block_bytes / 512 - 1;
+            const u64 lo = j->sec_lo & ~mask, hi = (tail->sec_hi + mask) & ~mask;
+            struct blk_job *x = prev != NULL ? prev->next : q->first, *xprev = prev, *rel = NULL;
+
+            for (u32 scanned = 0; x != NULL && !x->is_flush && scanned < BLK_MERGE_SCAN; scanned++) {
+                struct blk_job *xn = x->next;
+                const unsigned extra = x->cached ? 1u : (unsigned)x->io.count;
+
+                if (x->admitted && !x->publishing && x->write_bytes != 0 && x->epoch == j->epoch &&
+                    x->io.fua == j->io.fua && (!dead || x->cached) &&
+                    x->sec_lo >= lo && x->sec_hi <= hi &&
+                    n + extra <= DEV_BLK_MAX_SEGMENTS &&
+                    x->write_bytes <= (room > bytes ? room - bytes : 0) &&
+                    (rel == NULL || !blk_write_blocked(NULL, rel, x)) &&
+                    !blk_older_read_overlap(b, x)) {
+                    blk_unlink_write(b, xprev, x);
+#if DEV_BLK_PROFILE
+                    blk_profile_take(b, x);
+#endif
+                    x->batch_next = NULL;
+                    x->run_next = b->running;
+                    b->running = x;
+                    tail->batch_next = x;
+                    tail = x;
+                    bytes += x->write_bytes;
+                    n += extra;
+                } else {
+                    if (rel == NULL && x->ord_lo < hi && lo < x->ord_hi)
+                        rel = x;        /* a write left behind that could order against a later candidate */
+                    xprev = x;
+                }
+                x = xn;
+            }
         }
         if (b->part_writer != NULL)
             for (struct blk_job *m = j; m != NULL; m = m->batch_next)
@@ -1461,7 +1514,8 @@ blk_wait_req(struct dev_blk *b, int *state, lkl_u32 bound_ms)
     }
 }
 
-/* Gather the already queued writes. Write-through buffers still belong to their virtqueue requests. */
+/* Gather the already queued writes. Write-through buffers still belong to their virtqueue requests.  A block backend gets the merged writes as extents (each with
+ * its own vectors, in issue order), because they need not be contiguous; any other backend gets one contiguous request. */
 static int
 blk_write_batch(struct blk_worker *worker, struct blk_job *first, unsigned *requests)
 {
@@ -1470,12 +1524,14 @@ blk_write_batch(struct blk_worker *worker, struct blk_job *first, unsigned *requ
     struct dev_blk_req io = { .type = DEV_BLK_TYPE_WRITE, .prio = first->io.prio, .sector = first->sec_lo,
                              .buf = iov, .buf_owned = 1, .fua = first->io.fua };
     const struct blk_job *prev = NULL;
+    const int extents = b->be.block_bytes != 0 && first->batch_next != NULL;
 
     *requests = 0;
     for (struct blk_job *m = first; m != NULL; m = m->batch_next) {
-        (*requests)++;
+        const int start = io.count;
+
         if (m->cached) {
-            if (prev != NULL && prev->wb_off + prev->write_bytes == m->wb_off) {
+            if (!extents && prev != NULL && prev->wb_off + prev->write_bytes == m->wb_off) {
                 iov[io.count - 1].iov_len += m->write_bytes;
             } else {
                 iov[io.count].iov_base = b->wb_buf + m->wb_off;
@@ -1488,13 +1544,31 @@ blk_write_batch(struct blk_worker *worker, struct blk_job *first, unsigned *requ
                 dev_memcpy(&iov[io.count], m->io.buf, (u32)m->io.count * sizeof(*iov));
             io.count += m->io.count;
         }
+        if (extents)
+            worker->ext[*requests] = (struct dev_blk_wext){ .sector = m->sec_lo, .bytes = m->write_bytes,
+                                                            .count = (u32)(io.count - start) };
+        (*requests)++;
         prev = m;
+    }
+    if (extents) {
+        io.wext = worker->ext;
+        io.nwext = *requests;
     }
     return blk_backend_request(b, first, &io);
 }
 
+/* Does a merged write contain an acknowledged (ring) write?  Only a block backend merges ring and write-through writes into one call. */
+static int
+blk_chain_cached(const struct blk_job *job)
+{
+    for (; job != NULL; job = job->batch_next)
+        if (job->cached)
+            return 1;
+    return 0;
+}
+
 static void
-blk_complete(struct dev_blk *b, struct blk_job *job, int st, lkl_u64 take, lkl_u64 done)
+blk_complete(struct dev_blk *b, struct blk_job *job, int st, lkl_u64 take, lkl_u64 done, int release_writer)
 {
     struct dev_vreq *req = job->req;
     const u32 type = job->io.type, dirty = job->ft_dirty;
@@ -1519,7 +1593,7 @@ blk_complete(struct dev_blk *b, struct blk_job *job, int st, lkl_u64 take, lkl_u
     if (ordered) {
         if (blk_unrun(b, job))
             kick = 1;
-        if (job->batch_next == NULL)
+        if (release_writer)
             b->writers--;
     } else {
         struct blk_job **pp = &b->active_reads;
@@ -1709,44 +1783,68 @@ blk_worker(void *arg)
                            ((u64)btid << 32) | (u32)j->cached);
         }
 #endif
-        if (job->cached) {
-            struct blk_job *m;
-            unsigned n, k;
-            int flush_err;
+        if (job->cached || (job->batch_next != NULL && blk_chain_cached(job))) {
+            /* Acknowledged (ring) writes finish here; any write-through writes merged into the same host call complete their requests afterwards.  Each kind is
+             * split off into its own list first: a completed ring job returns to the pool and may be reused at once, so the chain cannot be walked again. */
+            struct blk_job *m, *next, *cl = NULL, *ctail = NULL, *nl = NULL, *ntail = NULL;
+            unsigned n, k, ncached = 0;
+            int flush_err, tail_cached = 0;
 
             st = blk_write_batch(worker, job, &n);
             ft_done = lkl_ft_tsc();
             LKL_FT_SPAN("blk.host_batch", ft_take, ft_done);
             LKL_FT_VALUE("#blk.wb_batch", n);
-            flush_err = st != DEV_BLK_STATUS_OK;
-            if (flush_err)
-                DEV_ATOMIC_ADD(&dev_stats.blk_errors, 1);
             lkl_host_hlock_lock(b->lock);
             if (b->part_writer != NULL)
                 for (m = job; m != NULL; m = m->batch_next)
                     (void)blk_part_access(b, m, job, 2);
+            lkl_host_hlock_unlock(b->lock);
+            for (m = job; m != NULL; m = next) {
+                struct blk_job **list = m->cached ? &cl : &nl, **end = m->cached ? &ctail : &ntail;
+
+                next = m->batch_next;
+                m->batch_next = NULL;
+                if (*end != NULL)
+                    (*end)->batch_next = m;
+                else
+                    *list = m;
+                *end = m;
+                tail_cached = m->cached;
+            }
+            flush_err = st != DEV_BLK_STATUS_OK && cl != NULL;
+            if (flush_err)
+                DEV_ATOMIC_ADD(&dev_stats.blk_errors, 1);
+            lkl_host_hlock_lock(b->lock);
             if (flush_err) {
                 b->wb_err = 1;              /* the guest was told "written": the next FLUSH tells it otherwise */
                 b->wb_errs++;
                 if (b->swap_cache)
                     b->swap_err = 1;        /* never return stale host data after losing an ACKed swap write */
             }
-            for (m = job; m != NULL; m = m->batch_next) {
+            for (m = cl; m != NULL; m = m->batch_next) {
                 blk_unrun(b, m);
                 if (!flush_err)
                     b->wb_written_bytes += m->write_bytes;
                 LKL_FT_SPAN("blk.wb_dirty", m->ft_enq, ft_done);
                 m->wb_done = 1;
+                ncached++;
             }
-            b->writers--;
-            blk_wb_reap(b);
+            if (cl != NULL) {
+                if (tail_cached)
+                    b->writers--;
+                blk_wb_reap(b);
+            }
             blk_parts_refresh(b);
             k = b->wb_live;
             lkl_host_hlock_unlock(b->lock);
-            __atomic_sub_fetch(&b->ft_inflight, n, __ATOMIC_RELAXED);
+            __atomic_sub_fetch(&b->ft_inflight, ncached, __ATOMIC_RELAXED);
             blk_kick(b);                    /* the successor may run, ring space and a pool job came back */
             if (k == 0)
                 blk_done(b);                /* a drain waiter (shutdown) */
+            for (m = nl; m != NULL; m = next) {
+                next = m->batch_next;
+                blk_complete(b, m, st, ft_take, ft_done, next == NULL && !tail_cached);
+            }
             continue;
         }
         if (job->is_flush) {
@@ -1824,7 +1922,7 @@ blk_worker(void *arg)
         do {
             struct blk_job *next = job->batch_next;
 
-            blk_complete(b, job, st, ft_take, ft_done);
+            blk_complete(b, job, st, ft_take, ft_done, next == NULL);
             job = next;
         } while (job != NULL);
     }
@@ -1941,6 +2039,14 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
         job->sec_hi = h->sector + (sectors ? sectors : 1) < h->sector ? ~0ull : h->sector + (sectors ? sectors : 1);
         if (type == DEV_BLK_TYPE_WRITE)
             blk_dirty_add(b, job->sec_lo, job->sec_hi, +1);
+    }
+    job->ord_lo = job->sec_lo;
+    job->ord_hi = job->sec_hi;
+    if (b->be.block_bytes != 0 && job->sec_hi != ~0ull) {
+        const u64 mask = b->be.block_bytes / 512 - 1;
+
+        job->ord_lo &= ~mask;
+        job->ord_hi = (job->sec_hi + mask) & ~mask;
     }
     if (type == DEV_BLK_TYPE_WRITE) {
         if (b->parked_jobs == 0 && blk_admission_fits(b, job)) {

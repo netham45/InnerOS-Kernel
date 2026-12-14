@@ -1,6 +1,7 @@
 #!/bin/sh
 # Host-side mock-import unit test of core/dev.  Usage: core/dev/test/run.sh [extra cc flags, e.g. -fsanitize=address,undefined]
-# Two builds: the default one (write-through, every tier but the PS5) and the write-back one (-DLKL_TARGET_BLK_WB_BYTES, -DWB_TESTS: the write-back cache tests).
+# Three builds: the default one (write-through, every tier but the PS5), the write-back one (-DLKL_TARGET_BLK_WB_BYTES, -DWB_TESTS: the write-back cache tests) and the per-disk
+# profile one (-DLKL_TARGET_PROF_BLK=1, -DPROF_TESTS: the blkdiag counters of the whole-block writer).
 # Prints the cc/exit status; exit status is the test's.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
@@ -15,5 +16,7 @@ build() {
 }
 build dev_blk_host "$@"
 build dev_blk_host_wb -DLKL_TARGET_BLK_WB_BYTES=131072 -DWB_TESTS -Wno-unused-function "$@"
+build dev_blk_host_prof -DLKL_TARGET_PROF_BLK=1 -DPROF_TESTS -Wno-unused-function "$@"
+"$out/dev_blk_host_prof"
 "$out/dev_blk_host_wb"
 exec "$out/dev_blk_host"

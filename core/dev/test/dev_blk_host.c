@@ -294,6 +294,14 @@ static _Atomic long g_write_gate_off, g_read_gate_off;     /* hold a host call a
 static _Atomic int g_read_gate_min_bytes;                /* optional: block only bulk host reads */
 static _Atomic long g_burst_observe_off, g_burst_reads_at_write;
 static _Atomic int g_log_events;
+/* Every host write call: file index, offset and length.  Each must be 64 KiB aligned and a whole number of 64 KiB blocks, except one that ends at the end of its file (a part
+ * file is exactly as long as the geometry says); calls forced short by g_max_chunk are continuations and exempt. end() checks g_bad_writes == 0 for every test. */
+#define WLOG_MAX 4096
+static struct { long off, len; int file; } g_wlog[WLOG_MAX];
+static _Atomic int g_wlog_n, g_bad_writes;
+static _Atomic int g_burst_observe_file;               /* g_files index the burst observation is limited to; -1 = any */
+static _Atomic int g_write_gate_file = -1;             /* limit the write gate to this g_files index; -1 = every file */
+#define BLK_OFF(sector) ((long)((sector) * 512ul) & ~65535l)   /* the host offset of the block a sector lies in */
 static pthread_mutex_t g_inj_m = PTHREAD_MUTEX_INITIALIZER;
 
 static int take_inject(struct inject *i)
@@ -333,7 +341,17 @@ static int mock_io(void *td, int fd, struct mock_uio *u, off_t off, int is_write
     } else {
         atomic_fetch_add(&g_read_calls, 1);
     }
-    if (is_write && off == atomic_load(&g_burst_observe_off))
+    if (is_write && f != NULL) {
+        long len = (long)u->uio_resid;
+        int n = atomic_fetch_add(&g_wlog_n, 1);
+
+        if (n < WLOG_MAX) { g_wlog[n].off = (long)off; g_wlog[n].len = len; g_wlog[n].file = (int)(f - g_files); }
+        if (!atomic_load(&g_max_chunk) &&
+            ((off & 65535) || ((len & 65535) && (off_t)(off + len) != lseek(f->real_fd, 0, SEEK_END))))
+            atomic_fetch_add(&g_bad_writes, 1);
+    }
+    if (is_write && off == atomic_load(&g_burst_observe_off) &&
+        (atomic_load(&g_burst_observe_file) < 0 || (f != NULL && f - g_files == atomic_load(&g_burst_observe_file))))
         atomic_store(&g_burst_reads_at_write, atomic_load(&g_read_calls));
     if (f == NULL) return 9;                               /* EBADF */
     if (u->uio_segflg != 1) atomic_fetch_add(&g_segflg_bad, 1);
@@ -365,7 +383,8 @@ static int mock_io(void *td, int fd, struct mock_uio *u, off_t off, int is_write
 
         if (!is_write && u->uio_resid < atomic_load(&g_read_gate_min_bytes))
             break;
-        if (gate != off && gate != -2)
+        if ((gate != off && gate != -2) ||
+            (is_write && atomic_load(&g_write_gate_file) >= 0 && (f - g_files) != atomic_load(&g_write_gate_file)))
             break;
         if (is_write && i == 0)
             atomic_fetch_add(&g_write_gate_entered, 1);
@@ -644,6 +663,7 @@ static void reset_mocks(void)
     atomic_store(&g_write_gate_off, -1);
     atomic_store(&g_read_gate_off, -1);
     atomic_store(&g_burst_observe_off, -1);
+    atomic_store(&g_burst_observe_file, -1); atomic_store(&g_wlog_n, 0); atomic_store(&g_bad_writes, 0); atomic_store(&g_write_gate_file, -1);
     atomic_store(&g_burst_reads_at_write, -1);
     atomic_store(&g_event_seq, 0); atomic_store(&g_ev_n_write, 0); atomic_store(&g_ev_n_fsync, 0); atomic_store(&g_trigger_count, 0);
     memset((void *)g_fsync_by_file, 0, sizeof(g_fsync_by_file)); atomic_store(&g_fsync_delay_us, 0); atomic_store(&g_fsync_active, 0); atomic_store(&g_fsync_peak, 0);
@@ -691,6 +711,7 @@ static int begin(lkl_u32 flags, size_t backing_bytes, struct drv *d)
 static void end(void)
 {
     lkl_dev_fini();
+    CHECK_EQ(g_bad_writes, 0);                              /* every host write was whole aligned 64 KiB blocks */
     CHECK_EQ(g_mem_outstanding, 0);
     CHECK_EQ(g_threads_live, 0);
     CHECK_EQ(g_irq_numbers_used, 0);
@@ -1054,7 +1075,7 @@ static void t_active_read_caps_write_merge(void)
     long until = now_ms() + 1000;
     while ((g_read_calls == 0 || g_write_calls == 0) && now_ms() < until)
         usleep(1000);
-    CHECK_EQ(g_read_calls, 1);
+    CHECK_EQ(g_read_calls, 2);      /* the held read, and the block read the held 4 KiB write needs to fill its 64 KiB block */
     CHECK_EQ(g_write_calls, 1);
     atomic_store(&g_write_gate_off, -1);
     CHECK(drv_wait_used(&d, 0, 4, 500));
@@ -1131,7 +1152,7 @@ static void t_wide_swap_batch(void)
     CHECK_EQ(*wr0.status, 0);
     CHECK_EQ(*wr1.status, 0);
     CHECK_EQ(g_write_calls, 2);
-    CHECK_EQ(g_max_write_iovs, 2 * SEGMENTS);
+    CHECK_EQ(g_max_write_iovs, 2 * SEGMENTS - 2 * 15 + 2);    /* the two whole-block runs stay direct; the first and last block (15 segments each) are one image each */
     uint8_t *got = file_bytes(SECTOR * 512, 2 * BYTES);
     CHECK(memcmp(got, data, 2 * BYTES) == 0);
     free(got);
@@ -1724,81 +1745,7 @@ int lkl_printf(const char *fmt, ...)
     return 0;
 }
 
-/* Two writes to the same sector keep their issue order (one write at a time: the whole sequence takes the sum of the delays). */
-static void t_overlap_keeps_order(void)
-{
-    struct drv d;
-    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
-    atomic_store(&g_write_delay_all_us, 40000);
-    uint8_t *a = arena_alloc(1024), *b = arena_alloc(512), *c = arena_alloc(512);
-    memset(a, 0x11, 1024); memset(b, 0x22, 512); memset(c, 0x33, 512);
-    void *ba[1] = { a }, *bb[1] = { b }, *bc[1] = { c }; uint32_t la[1] = { 1024 }, lb[1] = { 512 };
-    int base = *(volatile uint16_t *)&d.q[0].used->idx;
-    struct blkreq r1 = blk_submit(&d, 1, 300, 1, ba, la, 0);      /* sectors 300-301 */
-    struct blkreq r2 = blk_submit(&d, 1, 301, 1, bb, lb, 0);      /* overlaps r1: after it */
-    struct blkreq r3 = blk_submit(&d, 1, 400, 1, bc, lb, 0);      /* disjoint */
-    long t0 = now_ms();
-    drv_notify(&d, 0);
-    CHECK(drv_wait_used(&d, 0, base + 3, 5000));
-    long dt = now_ms() - t0;
-    atomic_store(&g_write_delay_all_us, 0);
-    CHECK_EQ(*r1.status, 0); CHECK_EQ(*r2.status, 0); CHECK_EQ(*r3.status, 0);
-    uint8_t *got = file_bytes(300 * 512, 1024);
-    CHECK(got[0] == 0x11 && got[511] == 0x11 && got[512] == 0x22 && got[1023] == 0x22);   /* r2 landed after r1 on the shared sector */
-    free(got);
-    CHECK(dt >= 70);                                         /* r1 then r2: two delays in sequence */
-    end();
-}
-
-/* Hold W1 in its host call. W2 overlaps W1, and W3 overlaps only W2;
- * neither may pass. W4 is disjoint, even though it is in the same 64 KiB bucket. */
-static void t_disjoint_writes_run_together(void)
-{
-    struct drv d;
-    struct blkreq r[4];
-    uint8_t live = 0;
-    const unsigned sectors[] = { 300, 301, 302, 303 };
-    uint32_t lengths[] = { 1024, 1024, 512, 512 };
-
-    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
-    atomic_store(&g_write_gate_off, 300 * 512);
-    int base = *(volatile uint16_t *)&d.q[0].used->idx;
-    for (int i = 0; i < 4; i++) {
-        uint8_t *data = arena_alloc(lengths[i]);
-        memset(data, 0x60 + i, lengths[i]);
-        void *bb[] = { data };
-        r[i] = blk_submit(&d, 1, sectors[i], 1, bb, &lengths[i], 0);
-    }
-    drv_notify(&d, 0);
-    long until = now_ms() + 1500;
-    do {
-        CHECK_EQ(pread(g_backing_fd, &live, 1, 303 * 512), 1);
-        if (live == 0x63)
-            break;
-        usleep(1000);
-    } while (now_ms() < until);
-    CHECK_EQ(live, 0x63);
-    uint8_t *got = file_bytes(300 * 512, 3 * 512);
-    for (int i = 0; i < 3 * 512; i++)
-        if (got[i] != pat(300 * 512 + i)) {
-            CHECK_EQ(got[i], pat(300 * 512 + i));
-            break;
-        }
-    free(got);
-    atomic_store(&g_write_gate_off, -1);
-    CHECK(drv_wait_used(&d, 0, base + 4, 5000));
-    for (int i = 0; i < 4; i++)
-        CHECK_EQ(*r[i].status, 0);
-    int used;
-    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, &used), 0);
-    got = file_bytes(300 * 512, 4 * 512);
-    for (int i = 0; i < 4; i++) {
-        CHECK_EQ(got[i * 512], 0x60 + i);
-        CHECK_EQ(got[(i + 1) * 512 - 1], 0x60 + i);
-    }
-    free(got);
-    end();
-}
+#include "dev_blk_block_host.inc"                              /* whole-block host writes: merging, block reads, image cache, ordering, errors */
 
 /* W1 W2 F W3 W4: both early writes complete before the flush starts, both late writes start after it. */
 static void t_barrier_both_ways(void)
@@ -1810,11 +1757,11 @@ static void t_barrier_both_ways(void)
     atomic_store(&g_write_delay_all_us, 50000);
     for (int i = 0; i < 4; i++) { w[i] = arena_alloc(512); memset(w[i], 0x40 + i, 512); bb[i][0] = w[i]; }
     int base = *(volatile uint16_t *)&d.q[0].used->idx;
-    struct blkreq r0 = blk_submit(&d, 1, 500, 1, bb[0], l, 0);
-    struct blkreq r1 = blk_submit(&d, 1, 510, 1, bb[1], l, 0);
+    struct blkreq r0 = blk_submit(&d, 1, 100, 1, bb[0], l, 0);       /* four different blocks: two early writes and two late ones run side by side */
+    struct blkreq r1 = blk_submit(&d, 1, 300, 1, bb[1], l, 0);
     struct blkreq rf = blk_submit(&d, 4, 0, 0, NULL, NULL, 0);
-    struct blkreq r2 = blk_submit(&d, 1, 520, 1, bb[2], l, 0);
-    struct blkreq r3 = blk_submit(&d, 1, 530, 1, bb[3], l, 0);
+    struct blkreq r2 = blk_submit(&d, 1, 500, 1, bb[2], l, 0);
+    struct blkreq r3 = blk_submit(&d, 1, 700, 1, bb[3], l, 0);
     drv_notify(&d, 0);
     CHECK(drv_wait_used(&d, 0, base + 5, 5000));
     atomic_store(&g_write_delay_all_us, 0);
@@ -1930,7 +1877,7 @@ static void t_swap_write_back(void)
     CHECK_EQ(begin(LKL_BOOT_F_DISK_SWAP, (size_t)CAP_SECTORS * 512, &d), 0);
     data = arena_alloc(len);
     memset(data, 0x52, len);
-    atomic_store(&g_write_gate_off, 700 * 512);
+    atomic_store(&g_write_gate_off, BLK_OFF(700));
     int base = *(volatile uint16_t *)&d.q[0].used->idx;
     struct blkreq wr = blk_submit(&d, 1, 700, 1, &data, &len, 0);
     drv_notify(&d, 0);
@@ -1982,7 +1929,7 @@ static void t_swap_coalesce(void)
     struct blkreq held, r[8];
 
     CHECK_EQ(begin(LKL_BOOT_F_DISK_SWAP, (size_t)CAP_SECTORS * 512, &d), 0);
-    atomic_store(&g_write_gate_off, 700 * 512);
+    atomic_store(&g_write_gate_off, BLK_OFF(700));
     int base = *(volatile uint16_t *)&d.q[0].used->idx;
     put_write(&d, &held, 700, 512, 0x31);
     struct blkreq barrier = blk_submit(&d, 4, 0, 0, NULL, NULL, 0);
@@ -2018,7 +1965,7 @@ static void t_wb_coalesce(void)
 {
     struct drv d; struct blkreq r[8];
     CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
-    atomic_store(&g_write_gate_off, 700 * 512);
+    atomic_store(&g_write_gate_off, BLK_OFF(700));
     int base = *(volatile uint16_t *)&d.q[0].used->idx;
     struct blkreq held;
     put_write(&d, &held, 700, 512, 0x31);
@@ -2032,7 +1979,7 @@ static void t_wb_coalesce(void)
     int used;
     CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, &used), 0);
     CHECK_EQ(g_write_calls, 2);                               /* one held call, then one batch of eight */
-    CHECK_EQ(g_max_write_iovs, 1);                            /* the cached writes are contiguous in the ring too */
+    CHECK_EQ(g_max_write_iovs, 2);                            /* one image for each of the two blocks (5 and 6) the eight writes touch */
     uint8_t *got = file_bytes(720 * 512, 8 * 4096);
     for (int i = 0; i < 8; i++) CHECK(got[i * 4096] == 0x10 + i && got[i * 4096 + 4095] == 0x10 + i);
     free(got);
@@ -2067,11 +2014,14 @@ static void t_swap_cached_read_overlay(void)
     CHECK_EQ(begin(LKL_BOOT_F_DISK_SWAP, (size_t)CAP_SECTORS * 512, &d), 0);
     data = arena_alloc(len); read = arena_alloc(len); partial = arena_alloc(whole);
     memset(data, 0xc7, len);
-    atomic_store(&g_write_gate_off, 600 * 512);
+    atomic_store(&g_write_gate_off, BLK_OFF(600));
     int base = *(volatile uint16_t *)&d.q[0].used->idx;
     struct blkreq w = blk_submit(&d, 1, 600, 1, &data, &len, 0);
     drv_notify(&d, 0);
     CHECK(drv_wait_used(&d, 0, base + 1, 1000));
+    for (int i = 0; i < 2000 && atomic_load(&g_write_gate_entered) == 0; i++)
+        usleep(1000);
+    CHECK_EQ(g_write_gate_entered, 1);                       /* the host call, and with it the block read it needs, is under way */
     long host_reads = atomic_load(&g_read_calls);
     void *rbuf[1] = { read };
     CHECK_EQ(blk_do(&d, 0, 600, 1, rbuf, &len, 1, &used), 0);
@@ -2157,7 +2107,7 @@ static void t_wb_flush_barrier(void)
     atomic_store(&g_ev_n_write, 0); atomic_store(&g_ev_n_fsync, 0); atomic_store(&g_event_seq, 0);
     atomic_store(&g_write_delay_all_us, 40000);
     int base = *(volatile uint16_t *)&d.q[0].used->idx;
-    for (int i = 0; i < 3; i++) put_write(&d, &r[i], 900 + (uint64_t)i * 100, 512, 0x20 + i);      /* not adjacent: three host calls */
+    for (int i = 0; i < 3; i++) put_write(&d, &r[i], 900 + (uint64_t)i * 200, 512, 0x20 + i);      /* three different blocks: three host calls */
     rf = blk_submit(&d, 4, 0, 0, NULL, NULL, 0);
     drv_notify(&d, 0);
     CHECK(drv_wait_used(&d, 0, base + 4, 5000));
@@ -2630,7 +2580,7 @@ static void t_host_error_log_write_and_fsync(void)
     g_log[0] = 0;
     g_inj_write = (struct inject){ .err = 28, .count = 1 };
     CHECK_EQ(io_one(&d, T_FUA_WRITE, 20), 1);
-    CHECK(strstr(g_log, "ps5: blk host-error disk=vda part=0 op=write off=0x2800 len=0x1000 errno=28\n") != NULL);
+    CHECK(strstr(g_log, "ps5: blk host-error disk=vda part=0 op=write off=0x0 len=0x10000 errno=28\n") != NULL);
     end();
     CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
     g_log[0] = 0;
@@ -2661,7 +2611,7 @@ static void t_host_error_log_names_part(void)
     g_log[0] = 0;
     g_inj_write = (struct inject){ .err = 5, .count = 1 };
     CHECK_EQ(io_one(&d, T_FUA_WRITE, 3 * 128 + 8), 1);       /* part 3, 4 KiB into the stripe */
-    CHECK(strstr(g_log, "ps5: blk host-error disk=vda part=3 op=write off=0x1000 len=0x1000 errno=5\n") != NULL);
+    CHECK(strstr(g_log, "ps5: blk host-error disk=vda part=3 op=write off=0x0 len=0x10000 errno=5\n") != NULL);
     end();
     g_drv_decline = 0;
     begin_flush_striped(&d);
@@ -2867,11 +2817,7 @@ static void t_striped_part_writers_and_short_read(void)
     for (int i = 0; i < 3; i++)
         CHECK_EQ(*pair[i].status, 0);
     CHECK_EQ(g_write_calls, 12);
-#ifdef WB_TESTS
-    CHECK_EQ(g_max_write_iovs, 1);  /* adjacent cached spans form one host vector */
-#else
-    CHECK(atomic_load(&g_max_write_iovs) >= 2);
-#endif
+    CHECK_EQ(g_max_write_iovs, 1);  /* the two halves of a block are one image: one host vector */
     CHECK_EQ(pread(g_files[6].real_fd, check, half, 65536), half);
     CHECK(memcmp(check, a, half) == 0);
     CHECK_EQ(pread(g_files[6].real_fd, check, half, 65536 + half), half);
@@ -2929,16 +2875,16 @@ static void t_striped_part_writers_and_short_read(void)
         memset(newer, 0x82, len);
         atomic_store(&g_write_gate_entered, 0);
         atomic_store(&g_write_gate_strict, 1);
-        atomic_store(&g_write_gate_off, 65536 - 2048);
+        atomic_store(&g_write_gate_off, 65536);          /* the second block of file 0 (the first piece goes to file 7, block 0, ungated) */
         data = payload;
-        first = blk_submit_q(&d, 0, 1, (65536 - 2048) / 512, 1, &data, &len, 0);
+        first = blk_submit_q(&d, 0, 1, (8 * 65536 - 2048) / 512, 1, &data, &len, 0);
         drv_notify(&d, 0);
         until = now_ms() + 1500;
         while (atomic_load(&g_write_gate_entered) == 0 && now_ms() < until)
             usleep(1000);
         CHECK_EQ(g_write_gate_entered, 1);
         data = newer;
-        later = blk_submit_q(&d, 1, 1, 65536 / 512, 1, &data, &len, 0);
+        later = blk_submit_q(&d, 1, 1, 8 * 65536 / 512, 1, &data, &len, 0);
         flush = blk_submit_q(&d, 1, 4, 0, 0, NULL, NULL, 0);
         drv_notify(&d, 1);
         usleep(20000);
@@ -2957,7 +2903,7 @@ static void t_striped_part_writers_and_short_read(void)
         CHECK_EQ(*first.status, 0);
         CHECK_EQ(*later.status, 0);
         CHECK_EQ(*flush.status, 0);
-        CHECK_EQ(pread(g_files[5].real_fd, &got, 1, 0), 1);
+        CHECK_EQ(pread(g_files[4].real_fd, &got, 1, 65536), 1);
         CHECK_EQ(got, 0x82);
     }
     /* Completion of an older in-flight read must wake the parked writer for
@@ -3293,6 +3239,8 @@ static void t_wide_stripe_fanout(void)
     CHECK_EQ(*wide.status, 0);
     CHECK_EQ(*flush.status, 0);
     CHECK_EQ(*younger.status, 0);
+    for (int i = 0; i < 2000 && (atomic_load(&g_write_calls) < 17 || atomic_load(&g_host_writes_active) != 0); i++)
+        usleep(1000);                                        /* a write-back build acknowledged the younger write before its host call */
     CHECK_EQ(g_fsync_calls, 16);
     CHECK_EQ(g_write_calls, 17);                             /* all 16 pieces, then the younger write */
     CHECK_EQ(g_host_writes_peak, 7);
@@ -3414,7 +3362,8 @@ static void t_wide_stripes_preserve_short_read(void)
      * the original eight-read burst; release it while fanouts still run. */
     atomic_store(&g_write_gate_entered, 0);
     atomic_store(&g_write_gate_strict, 1);
-    atomic_store(&g_write_gate_off, 131072 + 8192);
+    atomic_store(&g_write_gate_off, 131072);
+    atomic_store(&g_write_gate_file, 4 + 24);                /* set 3, part 0: only the guard writes this block */
     data = payload;
     guard = blk_submit(&d, 1, ((7u << 20) + 8192) / 512, 1, &data, &small, 0);
     drv_notify(&d, 0);
@@ -3423,7 +3372,8 @@ static void t_wide_stripes_preserve_short_read(void)
         usleep(1000);
     CHECK_EQ(g_write_gate_entered, 1);
     long before_reads = atomic_load(&g_read_calls);
-    atomic_store(&g_burst_observe_off, 131072 + 16384);
+    atomic_store(&g_burst_observe_off, 131072);
+    atomic_store(&g_burst_observe_file, 4 + 24);
     data = payload;
     next = blk_submit(&d, 1, ((7u << 20) + 16384) / 512, 1, &data, &small, 0);
     atomic_store(&g_read_delay_all_us, 5000);
@@ -3477,6 +3427,10 @@ int main(void)
     dev_test_curthread = mock_curthread;
     g_irq_thread_run = 1;
     pthread_create(&g_irq_thread, NULL, irq_thread, NULL);
+#ifdef PROF_TESTS
+    t_blkdiag_block_counters();        /* the per-disk profile build: only the counters test (the rest runs in the other builds) */
+    goto finish;
+#endif
     if (getenv("DEV_BALLOON_ONLY")) {
         t_balloon_protocol();
         goto finish;
@@ -3522,7 +3476,23 @@ int main(void)
     t_halt_during_fanned_read();
     t_concurrent_fanned_reads();
     t_striped_part_writers_and_short_read();
-    t_disjoint_writes_run_together();
+    t_overlap_keeps_order();
+    t_disjoint_blocks_run_together();
+    t_same_block_writes_merge();
+    t_partial_block_reads_once();
+    t_short_last_block();
+    t_wide_write_edges();
+    t_block_cache_bounded();
+    t_block_cache_not_stale();
+    t_block_read_past_eof_is_zeros();
+    t_flush_orders_block_writes();
+    t_read_sees_merged_data();
+    t_merged_write_error_fails_all();
+    t_merged_read_error_fails_all();
+    t_random_block_model();
+#ifdef WB_TESTS
+    t_wb_mixed_merge();
+#endif
     t_block_event_idx();
     t_wide_sg_io();
     t_wide_swap_batch();
@@ -3574,7 +3544,6 @@ int main(void)
     t_error_mapping();
     t_eof_and_range();
     t_flush_and_order();
-    t_overlap_keeps_order();
     t_barrier_both_ways();
     t_random_batches();
     t_concurrent_reads();

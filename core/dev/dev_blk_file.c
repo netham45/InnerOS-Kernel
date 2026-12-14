@@ -25,9 +25,30 @@ extern int lkl_printf(const char *fmt, ...);        /* the core log ring (host_l
 
 #define FILE_UIO_BYTES 128
 
+/* BFS, Sony's filesystem under /user, stores a file in 64 KiB blocks.  A host write that is smaller than a block or not aligned to one makes BFS read the old block from the SSD
+ * (a synchronous round trip through the single-threaded IOD pipeline, about 0.7 ms) and, in a hole, allocate it and flush metadata (more round trips).  Every host write
+ * therefore covers whole blocks aligned to 64 KiB in its part file (docs/PS5_BLK_WRITEBACK.md "Whole-block host writes").  A stripe is a multiple of 64 KiB and starts at a
+ * multiple of its size inside the part file, so a logical 64 KiB block is exactly one file block. */
+#define FILE_BLOCK_BYTES DEV_BLK_BFS_BLOCK_BYTES
+/* Block images kept per disk.  The root write-back ring is 4 MiB, i.e. at most 64 distinct 64 KiB blocks of acknowledged data wait in it; the hot partial-block
+ * writers (ext4 journal head, bitmaps, inode tables, directory blocks) rewrite the same few of them.  64 images (4 MiB) cover that whole working set, so a block that was
+ * just written is not read back again to take its next 4 KiB, and the memory is bounded by the same figure as the ring. */
+#define FILE_CACHE_BLOCKS 64u
+/* Blocks one host call may assemble (each needs its own image).  FILE_CALLS concurrent calls pin at most FILE_CALLS * FILE_CALL_BLOCKS = 32 images, so half the cache is always
+ * free for the next call and a pin never fails. */
+#define FILE_CALL_BLOCKS 4u
+#define FILE_CALLS DEV_BLK_STRIPE_HOST_CALLS      /* every worker thread of a disk can be inside the backend at once */
+#define FILE_CHUNK_IOVS (DEV_BLK_MAX_SEGMENTS + FILE_CALL_BLOCKS + 2)
+
+/* xfer flags */
+#define FX_WRITE      1u
+#define FX_FIRST_READ 2u
+#define FX_EOF_OK     4u   /* a read that meets the end of the file is not an error: *got says how far it got */
+
 struct file_part {
     void *fp;                    /* BOOT fget reference until installed */
     int kfd;                     /* descriptor in the kproc table */
+    u64 size;                    /* bytes of the part file the geometry addresses */
     u64 wgen;                    /* bumped after every completed write call (including a failed one: bytes may have landed) */
     u64 sgen;                    /* highest wgen observed before a successful fsync started; wgen == sgen means nothing to sync */
 #if DEV_BLK_PROFILE
@@ -41,6 +62,37 @@ struct file_set {
     u32 stripe_bytes;            /* per-set unit, persisted in the recipe */
 };
 
+/* One block image.  VALID = data is what the host file holds for (part, block); PINNED = a host call is assembling or writing it. */
+enum { SLOT_FREE, SLOT_VALID, SLOT_PINNED };
+struct file_slot {
+    u64 block;                   /* block index inside the part file */
+    u64 used;                    /* LRU stamp */
+    u32 part, state;
+    u8 *data;
+};
+
+/* Per-call work area (a kernel thread stack cannot hold it): the guest writes of one call and the vector of one host call. */
+struct file_wext {
+    u64 off, len;                /* part-file byte range */
+    const struct dev_iovec *iov; /* its data */
+    u32 cnt;
+};
+struct file_call {
+    struct file_call *next;
+    struct file_wext x[DEV_BLK_MAX_SEGMENTS];
+    struct dev_iovec iov[FILE_CHUNK_IOVS];
+};
+
+/* blkdiag counters of the whole-block writer, interval values (the parts line resets them). */
+struct file_block_stats {
+    u64 full;                    /* blocks written straight from one guest write that covered them */
+    u64 assembled;               /* blocks built in an image from several guest writes and/or old data */
+    u64 writes;                  /* guest writes merged into those blocks (sum over assembled blocks) */
+    u64 max_writes;              /* most guest writes in one assembled block */
+    u64 rmw_reads;               /* block reads the host had to do because bytes of a block were missing */
+    u64 cache_hits;              /* assembled blocks that took their missing bytes from a cached image instead */
+};
+
 struct file_ctx {
     int read_only;
     struct dev_blk_health *health;   /* owned by the disk; bound before the first request */
@@ -48,6 +100,12 @@ struct file_ctx {
     u32 nsets, nparts;
     struct file_set *sets;       /* one allocation with the context and parts */
     struct file_part *part;
+    void *lock;                  /* guards the slot table and the free call list, a few instructions at a time, never a copy or a host call */
+    struct file_slot *slot;      /* FILE_CACHE_BLOCKS */
+    struct file_call *calls, *free_call;
+    u8 *data;                    /* FILE_CACHE_BLOCKS * FILE_BLOCK_BYTES */
+    u64 tick;
+    struct file_block_stats stats;
 #if DEV_BLK_PROFILE
     struct dev_blk_profile *profile;
 #endif
@@ -116,6 +174,22 @@ file_parts_line(void *ctx, u32 disk_unit)
                        (unsigned long long)(cycles / calls / 1599u),
                        (unsigned long long)(longest / 1599u));
     }
+    {
+        struct file_block_stats *s = &c->stats;
+        u64 full = __atomic_exchange_n(&s->full, 0, __ATOMIC_RELAXED);
+        u64 assembled = __atomic_exchange_n(&s->assembled, 0, __ATOMIC_RELAXED);
+        u64 writes = __atomic_exchange_n(&s->writes, 0, __ATOMIC_RELAXED);
+        u64 most = __atomic_exchange_n(&s->max_writes, 0, __ATOMIC_RELAXED);
+        u64 reads = __atomic_exchange_n(&s->rmw_reads, 0, __ATOMIC_RELAXED);
+        u64 hits = __atomic_exchange_n(&s->cache_hits, 0, __ATOMIC_RELAXED);
+
+        if (full != 0 || assembled != 0)
+            lkl_printf("ps5: blkdiag disk=vd%c blocks full=%llu assembled=%llu guest_writes=%llu writes_per_block_x10=%llu max_writes=%llu rmw_reads=%llu cache_hits=%llu\n",
+                       (int)('a' + disk_unit), (unsigned long long)full, (unsigned long long)assembled,
+                       (unsigned long long)writes,
+                       (unsigned long long)(assembled ? writes * 10 / assembled : 0),
+                       (unsigned long long)most, (unsigned long long)reads, (unsigned long long)hits);
+    }
 }
 #endif
 
@@ -124,7 +198,7 @@ file_parts_line(void *ctx, u32 disk_unit)
 /* One transfer of `length` bytes at byte `offset`; returns 0 or a FreeBSD errno. */
 static int
 file_xfer(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 offset,
-          int is_write, int first_read)
+          unsigned flags, u64 *got)
 {
     unsigned long long uio_mem[FILE_UIO_BYTES / 8];
     struct dev_iovec scratch[DEV_VIRTIO_REQ_MAX_BUFS];
@@ -135,6 +209,8 @@ file_xfer(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 o
     lkl_s64 resid, before;
     u64 done = 0;
     int i, error;
+    const int is_write = (flags & FX_WRITE) != 0;
+    const int first_read = (flags & FX_FIRST_READ) != 0;
 #if !DEV_BLK_PROFILE
     (void)first_read;
 #endif
@@ -252,12 +328,16 @@ file_xfer(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 o
             goto fail;
         if (resid == 0)
             break;
+        if (resid == before && (flags & FX_EOF_OK) != 0)
+            break;                      /* the caller reads past the end of a file as zeros */
         if (resid == before) {
             error = 5;                  /* EIO: zero-length transfer = end of file */
             goto fail;
         }
         DEV_ATOMIC_ADD(&dev_stats.blk_partial, 1);
     }
+    if (got != NULL)
+        *got = done;
     return 0;
 fail:
     file_host_error(c, part, is_write ? "write" : "read", offset + done, (u64)before, error);
@@ -291,31 +371,329 @@ file_sync_part(struct file_ctx *c, u32 part)
     return error;
 }
 
-/* One transfer to one part. A write marks the part dirty once the host call is done; FUA then syncs that
- * part alone before returning. */
-static int
-file_io(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 offset,
-        int is_write, int first_read)
-{
-    int error = file_xfer(c, r, part, length, offset, is_write, first_read);
+/* ---- whole-block writes --------------------------------------------------------------------------------------------------------------------------------------------- */
 
-    if (is_write) {
-        (void)__atomic_add_fetch(&c->part[part].wgen, 1, __ATOMIC_SEQ_CST);
-        if (error == 0 && r->fua)
-            error = file_sync_part(c, part);
+static void
+file_stat_add(u64 *p, u64 v)
+{
+    (void)__atomic_fetch_add(p, v, __ATOMIC_RELAXED);
+}
+
+static void
+file_stat_max(u64 *p, u64 v)
+{
+    u64 prev = __atomic_load_n(p, __ATOMIC_RELAXED);
+
+    while (prev < v && !__atomic_compare_exchange_n(p, &prev, v, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+}
+
+/* Pin the image slot of (part, block) for one host call.  *hit = 1: the slot still holds what the host file holds for that block.  Otherwise it is a
+ * least recently used unpinned slot whose data is garbage.  NULL only if every slot is pinned, which FILE_CALLS * FILE_CALL_BLOCKS < FILE_CACHE_BLOCKS rules out. */
+static struct file_slot *
+file_slot_pin(struct file_ctx *c, u32 part, u64 block, int *hit)
+{
+    struct file_slot *found = NULL, *victim = NULL;
+
+    lkl_host_hlock_lock(c->lock);
+    for (u32 i = 0; i < FILE_CACHE_BLOCKS; i++) {
+        struct file_slot *s = &c->slot[i];
+
+        if (s->state == SLOT_PINNED)
+            continue;
+        if (s->state == SLOT_VALID && s->part == part && s->block == block) {
+            found = s;
+            break;
+        }
+        if (victim == NULL || (s->state == SLOT_FREE && victim->state != SLOT_FREE) ||
+            (s->state == victim->state && s->used < victim->used))
+            victim = s;
     }
+    *hit = found != NULL;
+    if (found == NULL && victim != NULL) {
+        found = victim;
+        found->part = part;
+        found->block = block;
+    }
+    if (found != NULL) {
+        found->state = SLOT_PINNED;
+        found->used = ++c->tick;
+    }
+    lkl_host_hlock_unlock(c->lock);
+    return found;
+}
+
+/* Unpin a slot: its image is now what the host file holds (`valid`), or unknown (a failed or abandoned write). */
+static void
+file_slot_unpin(struct file_ctx *c, struct file_slot *s, int valid)
+{
+    lkl_host_hlock_lock(c->lock);
+    s->state = valid ? SLOT_VALID : SLOT_FREE;
+    lkl_host_hlock_unlock(c->lock);
+}
+
+/* A block goes to the host without being assembled: its image, if any, is stale. */
+static void
+file_slot_forget(struct file_ctx *c, u32 part, u64 block)
+{
+    lkl_host_hlock_lock(c->lock);
+    for (u32 i = 0; i < FILE_CACHE_BLOCKS; i++)
+        if (c->slot[i].state == SLOT_VALID && c->slot[i].part == part && c->slot[i].block == block)
+            c->slot[i].state = SLOT_FREE;
+    lkl_host_hlock_unlock(c->lock);
+}
+
+static struct file_call *
+file_call_get(struct file_ctx *c)
+{
+    struct file_call *k;
+
+    lkl_host_hlock_lock(c->lock);
+    k = c->free_call;
+    if (k != NULL)
+        c->free_call = k->next;
+    lkl_host_hlock_unlock(c->lock);
+    return k;
+}
+
+static void
+file_call_put(struct file_ctx *c, struct file_call *k)
+{
+    lkl_host_hlock_lock(c->lock);
+    k->next = c->free_call;
+    c->free_call = k;
+    lkl_host_hlock_unlock(c->lock);
+}
+
+/* The consecutive blocks one host pwritev will cover: its vector lives in file_call.iov, the images it assembled are pinned until the call returns. */
+struct file_chunk {
+    struct file_slot *pin[FILE_CALL_BLOCKS];
+    u64 off, len;
+    u32 npin, niov;
+};
+
+/* Write the chunk with one host call, then unpin its images: valid (they are what the file holds now) after a success, free after a failure. */
+static int
+file_chunk_flush(struct file_ctx *c, struct file_call *call, const struct dev_blk_req *r, u32 part,
+                 struct file_chunk *ch)
+{
+    struct dev_blk_req t;
+    int error = 0;
+
+    if (ch->len != 0) {
+        t = *r;
+        t.buf = call->iov;
+        t.count = (int)ch->niov;
+        t.buf_owned = 1;
+        t.wext = NULL;
+        t.nwext = 0;
+        error = file_xfer(c, &t, part, ch->len, ch->off, FX_WRITE, NULL);
+        (void)__atomic_add_fetch(&c->part[part].wgen, 1, __ATOMIC_SEQ_CST);
+    }
+    for (u32 i = 0; i < ch->npin; i++)
+        file_slot_unpin(c, ch->pin[i], error == 0);
+    ch->off = ch->len = 0;
+    ch->npin = ch->niov = 0;
     return error;
 }
 
-/* The scheduler calls this only for striped disks while holding its queue
- * lock. Geometry is immutable after BOOT; no kernel or host I/O is involved. */
-static u32
-file_part_at(void *ctx, u64 offset, u64 *remaining)
+/* Give up on the chunk (an error before its host call): nothing of it was written. */
+static void
+file_chunk_drop(struct file_ctx *c, struct file_chunk *ch)
 {
-    const struct file_ctx *c = ctx;
+    for (u32 i = 0; i < ch->npin; i++)
+        file_slot_unpin(c, ch->pin[i], 0);
+    ch->off = ch->len = 0;
+    ch->npin = ch->niov = 0;
+}
+
+/* Read a whole block into dst for a partial write.  The end of the file is not an error here: the bytes past it are zeros. */
+static int
+file_block_read(struct file_ctx *c, const struct dev_blk_req *r, u32 part, u64 off, u64 len, u8 *dst)
+{
+    struct dev_iovec one = { dst, len };
+    struct dev_blk_req t = *r;
+    u64 got = 0;
+    int error;
+
+    t.buf = &one;
+    t.count = 1;
+    t.buf_owned = 1;
+    t.wext = NULL;
+    t.nwext = 0;
+    error = file_xfer(c, &t, part, len, off, FX_EOF_OK, &got);
+    if (error == 0 && got < len)
+        dev_memset(dst + got, 0, len - got);
+    return error;
+}
+
+/* Copy n bytes of a guest write, starting `skip` bytes into it. */
+static void
+file_gather(u8 *dst, const struct file_wext *x, u64 skip, u64 n)
+{
+    for (u32 k = 0; k < x->cnt && n != 0; k++) {
+        const u64 len = x->iov[k].iov_len;
+        u64 take;
+
+        if (skip >= len) {
+            skip -= len;
+            continue;
+        }
+        take = len - skip;
+        if (take > n)
+            take = n;
+        dev_memcpy(dst, (const u8 *)x->iov[k].iov_base + skip, take);
+        dst += take;
+        n -= take;
+        skip = 0;
+    }
+}
+
+/* Append n bytes of a guest write, starting `skip` bytes into it, to the chunk's vector without copying. */
+static void
+file_append(struct file_call *call, struct file_chunk *ch, const struct file_wext *x, u64 skip, u64 n)
+{
+    for (u32 k = 0; k < x->cnt && n != 0; k++) {
+        const u64 len = x->iov[k].iov_len;
+        u64 take;
+
+        if (skip >= len) {
+            skip -= len;
+            continue;
+        }
+        take = len - skip;
+        if (take > n)
+            take = n;
+        call->iov[ch->niov].iov_base = (u8 *)x->iov[k].iov_base + skip;
+        call->iov[ch->niov++].iov_len = take;
+        n -= take;
+        skip = 0;
+    }
+}
+
+/* Write call->x[0..nx) (guest writes inside one part file, in issue order, later wins) as whole blocks aligned to FILE_BLOCK_BYTES:
+ *  - a block covered by exactly one write and touched by no other goes to the host straight from the guest buffers;
+ *  - any other block is assembled in an image: the guest writes in order over the old content, which is taken from the cached image of the block if there is one, and
+ *    read from the host (one aligned block read) only if the guest writes do not cover the whole block;
+ *  - consecutive blocks share a host call (at most FILE_CALL_BLOCKS assembled images each); the last block of a part file may be shorter than FILE_BLOCK_BYTES.
+ * Returns 0 or a FreeBSD errno. */
+static int
+file_write_part(struct file_ctx *c, struct file_call *call, const struct dev_blk_req *r, u32 part,
+                u32 nx, int fua)
+{
+    const struct file_wext *x = call->x;
+    const u64 plen = c->part[part].size;
+    struct file_chunk ch = { .npin = 0 };
+    u64 lo = ~0ull, hi = 0;
+    int error;
+
+    for (u32 i = 0; i < nx; i++) {
+        if (x[i].off < lo)
+            lo = x[i].off;
+        if (x[i].off + x[i].len > hi)
+            hi = x[i].off + x[i].len;
+    }
+    for (u64 blk = lo / FILE_BLOCK_BYTES; blk <= (hi - 1) / FILE_BLOCK_BYTES; blk++) {
+        const u64 bs = blk * FILE_BLOCK_BYTES;
+        const u64 be = bs + FILE_BLOCK_BYTES < plen ? bs + FILE_BLOCK_BYTES : plen;
+        u32 hits = 0, only = 0;
+        int direct;
+
+        for (u32 i = 0; i < nx; i++)
+            if (x[i].off < be && x[i].off + x[i].len > bs) {
+                hits++;
+                only = i;
+            }
+        if (hits == 0)
+            continue;
+        direct = hits == 1 && x[only].off <= bs && x[only].off + x[only].len >= be;
+        if ((ch.len != 0 && ch.off + ch.len != bs) ||
+            ch.niov + (direct ? x[only].cnt : 0) + 1 > FILE_CHUNK_IOVS ||
+            (!direct && ch.npin == FILE_CALL_BLOCKS)) {
+            error = file_chunk_flush(c, call, r, part, &ch);
+            if (error != 0)
+                return error;
+        }
+        if (ch.len == 0)
+            ch.off = bs;
+        if (direct) {
+            file_slot_forget(c, part, blk);
+            file_append(call, &ch, &x[only], bs - x[only].off, be - bs);
+            ch.len += be - bs;
+            file_stat_add(&c->stats.full, 1);
+        } else {
+            u64 cov[FILE_BLOCK_BYTES / 512 / 64] = { 0 };
+            const u32 sectors = (u32)((be - bs) / 512);
+            struct file_slot *s;
+            int hit = 0, full = 1;
+
+            s = file_slot_pin(c, part, blk, &hit);
+            if (s == NULL) {
+                file_chunk_drop(c, &ch);
+                return DEV_B_ENOMEM;
+            }
+            for (u32 i = 0; i < nx; i++) {
+                const u64 a = x[i].off > bs ? x[i].off : bs;
+                const u64 b = x[i].off + x[i].len < be ? x[i].off + x[i].len : be;
+
+                if (x[i].off >= be || x[i].off + x[i].len <= bs)
+                    continue;
+                for (u32 k = (u32)((a - bs + 511) / 512); k < (u32)((b - bs) / 512); k++)
+                    cov[k / 64] |= 1ull << (k % 64);
+            }
+            for (u32 k = 0; k < sectors; k++)
+                if ((cov[k / 64] & (1ull << (k % 64))) == 0) {
+                    full = 0;
+                    break;
+                }
+            if (!full) {
+                if (hit) {
+                    file_stat_add(&c->stats.cache_hits, 1);
+                } else {
+                    error = file_block_read(c, r, part, bs, be - bs, s->data);
+                    if (error != 0) {
+                        file_slot_unpin(c, s, 0);
+                        file_chunk_drop(c, &ch);
+                        return error;
+                    }
+                    file_stat_add(&c->stats.rmw_reads, 1);
+                }
+            }
+            for (u32 i = 0; i < nx; i++) {
+                const u64 a = x[i].off > bs ? x[i].off : bs;
+                const u64 b = x[i].off + x[i].len < be ? x[i].off + x[i].len : be;
+
+                if (x[i].off < be && x[i].off + x[i].len > bs)
+                    file_gather(s->data + (a - bs), &x[i], a - x[i].off, b - a);
+            }
+            ch.pin[ch.npin++] = s;
+            call->iov[ch.niov].iov_base = s->data;
+            call->iov[ch.niov++].iov_len = be - bs;
+            ch.len += be - bs;
+            file_stat_add(&c->stats.assembled, 1);
+            file_stat_add(&c->stats.writes, hits);
+            file_stat_max(&c->stats.max_writes, hits);
+        }
+    }
+    error = file_chunk_flush(c, call, r, part, &ch);
+    if (error == 0 && fua)
+        error = file_sync_part(c, part);
+    return error;
+}
+
+/* Where logical byte `offset` lives: its part, the byte offset inside that part file, and how many bytes remain before the next stripe or set boundary (the
+ * end of the disk for an unstriped one).  offset must be inside the disk.  Geometry is immutable after BOOT; no kernel or host I/O is involved. */
+static u32
+file_locate(const struct file_ctx *c, u64 offset, u64 *poff, u64 *remaining)
+{
     u32 set = 0;
     u64 start, local;
 
+    if (c->nsets == 0) {
+        *poff = offset;
+        *remaining = c->capacity - offset;
+        return 0;
+    }
     while (set + 1 < c->nsets && offset >= c->sets[set].end)
         set++;
     start = set ? c->sets[set - 1].end : 0;
@@ -323,8 +701,19 @@ file_part_at(void *ctx, u64 offset, u64 *remaining)
     *remaining = c->sets[set].stripe_bytes - local % c->sets[set].stripe_bytes;
     if (*remaining > c->sets[set].end - offset)
         *remaining = c->sets[set].end - offset;
+    *poff = (local / ((u64)c->sets[set].parts * c->sets[set].stripe_bytes)) * c->sets[set].stripe_bytes +
+            local % c->sets[set].stripe_bytes;
     return c->sets[set].first +
            (u32)((local / c->sets[set].stripe_bytes) % c->sets[set].parts);
+}
+
+/* The scheduler calls this only for striped disks while holding its queue lock. */
+static u32
+file_part_at(void *ctx, u64 offset, u64 *remaining)
+{
+    u64 poff;
+
+    return file_locate(ctx, offset, &poff, remaining);
 }
 
 /* A guest request may cross stripe or grow-set boundaries. Split at the
@@ -334,30 +723,29 @@ static int
 file_striped_io(struct file_ctx *c, struct dev_blk_req *r, u64 length, u64 offset, int is_write)
 {
     struct dev_iovec scratch[DEV_BLK_MAX_SEGMENTS];
+    struct file_call *call = NULL;
     u64 done = 0, seg_off = 0;
-    u32 seg = 0, set = 0;
+    u32 seg = 0;
+    int error = 0;
 
+    if (is_write && (call = file_call_get(c)) == NULL)
+        return DEV_B_ENOMEM;
     while (done < length) {
-        const u64 logical = offset + done;
-        u64 local, chunk, left;
-        u32 nvec = 0, part;
+        u64 poff, chunk, left;
+        u32 nvec = 0;
+        const u32 part = file_locate(c, offset + done, &poff, &chunk);
         struct dev_blk_req piece;
-        int error;
 
-        while (logical >= c->sets[set].end)
-            set++;
-        local = logical - (set ? c->sets[set - 1].end : 0);
-        part = c->sets[set].first +
-               (u32)((local / c->sets[set].stripe_bytes) % c->sets[set].parts);
-        chunk = c->sets[set].stripe_bytes - local % c->sets[set].stripe_bytes;
         if (chunk > length - done)
             chunk = length - done;
         left = chunk;
         while (left != 0) {
             u64 take;
 
-            if (seg >= (u32)r->count || nvec == DEV_BLK_MAX_SEGMENTS)
-                return DEV_B_EINVAL;
+            if (seg >= (u32)r->count || nvec == DEV_BLK_MAX_SEGMENTS) {
+                error = DEV_B_EINVAL;
+                goto out;
+            }
             take = r->buf[seg].iov_len - seg_off;
             if (take > left)
                 take = left;
@@ -376,16 +764,93 @@ file_striped_io(struct file_ctx *c, struct dev_blk_req *r, u64 length, u64 offse
         piece.buf = scratch;
         piece.count = (int)nvec;
         piece.buf_owned = 1;
-        error = file_io(c, &piece, part, chunk,
-                        (local / ((u64)c->sets[set].parts * c->sets[set].stripe_bytes)) *
-                            c->sets[set].stripe_bytes + local % c->sets[set].stripe_bytes,
-                        is_write, done == 0);
+        if (is_write) {
+            call->x[0] = (struct file_wext){ .off = poff, .len = chunk, .iov = scratch, .cnt = nvec };
+            error = file_write_part(c, call, &piece, part, 1, r->fua);
+        } else {
+            error = file_xfer(c, &piece, part, chunk, poff, done == 0 ? FX_FIRST_READ : 0, NULL);
+        }
         if (error != 0)
-            return error;
+            goto out;
         done += chunk;
     }
-    return 0;
+out:
+    if (call != NULL)
+        file_call_put(c, call);
+    return error;
 }
+
+/* One unstriped file: a read is one transfer, a write goes through the block writer like any stripe piece. */
+static int
+file_plain_io(struct file_ctx *c, struct dev_blk_req *r, u64 length, u64 offset, int is_write)
+{
+    struct file_call *call;
+    int error;
+
+    if (!is_write)
+        return file_xfer(c, r, 0, length, offset, FX_FIRST_READ, NULL);
+    call = file_call_get(c);
+    if (call == NULL)
+        return DEV_B_ENOMEM;
+    call->x[0] = (struct file_wext){ .off = offset, .len = length, .iov = r->buf, .cnt = (u32)r->count };
+    error = file_write_part(c, call, r, 0, 1, r->fua);
+    file_call_put(c, call);
+    return error;
+}
+
+/* Several guest writes merged by the scheduler into one request (r->wext): all inside one part file, handed to the block writer in issue order. */
+static int
+file_write_ext(struct file_ctx *c, struct dev_blk_req *r)
+{
+    struct file_call *call;
+    u32 seg = 0, part = 0;
+    int error = 0;
+
+    if (r->nwext > DEV_BLK_MAX_SEGMENTS)
+        return DEV_B_EINVAL;
+    call = file_call_get(c);
+    if (call == NULL)
+        return DEV_B_ENOMEM;
+    for (u32 i = 0; i < r->nwext; i++) {
+        const struct dev_blk_wext *e = &r->wext[i];
+        u64 logical, poff, avail, sum = 0;
+        u32 p;
+
+        if (e->bytes == 0 || e->count == 0 || e->sector > (u64)0x7fffffffffffffffull / 512 ||
+            e->count > (u32)r->count - seg) {
+            error = DEV_B_EINVAL;
+            goto out;
+        }
+        logical = e->sector * 512;
+        if (logical >= c->capacity || e->bytes > c->capacity - logical) {
+            error = DEV_B_EINVAL;
+            goto out;
+        }
+        p = file_locate(c, logical, &poff, &avail);
+        if (e->bytes > avail || (i != 0 && p != part)) {
+            error = DEV_B_EINVAL;
+            goto out;
+        }
+        part = p;
+        for (u32 k = 0; k < e->count; k++)
+            sum += r->buf[seg + k].iov_len;
+        if (sum != e->bytes) {
+            error = DEV_B_EINVAL;
+            goto out;
+        }
+        call->x[i] = (struct file_wext){ .off = poff, .len = e->bytes, .iov = &r->buf[seg], .cnt = e->count };
+        seg += e->count;
+    }
+    if (seg != (u32)r->count) {
+        error = DEV_B_EINVAL;
+        goto out;
+    }
+    error = file_write_part(c, call, r, part, r->nwext, r->fua);
+out:
+    file_call_put(c, call);
+    return error;
+}
+
 
 static int
 file_request(void *ctx, struct dev_blk_req *r)
@@ -438,6 +903,12 @@ file_request(void *ctx, struct dev_blk_req *r)
         }
         length += r->buf[i].iov_len;
     }
+    if (is_write && r->nwext != 0) {
+        DEV_ATOMIC_ADD(&dev_stats.blk_write_ops, 1);
+        DEV_ATOMIC_ADD(&dev_stats.blk_write_bytes, length);
+        error = file_write_ext(c, r);
+        return error == 0 ? DEV_BLK_STATUS_OK : file_error_status(error);
+    }
     if (offset > c->capacity || length > c->capacity - offset) {
         DEV_ATOMIC_STORE(&dev_stats.blk_last_errno, DEV_L_EINVAL);
         return DEV_BLK_STATUS_IOERR;
@@ -452,7 +923,7 @@ file_request(void *ctx, struct dev_blk_req *r)
     if (length == 0)
         return DEV_BLK_STATUS_OK;
     error = c->nsets != 0 ? file_striped_io(c, r, length, offset, is_write) :
-                            file_io(c, r, 0, length, offset, is_write, 1);
+                            file_plain_io(c, r, length, offset, is_write);
     return error == 0 ? DEV_BLK_STATUS_OK : file_error_status(error);
 }
 
@@ -505,6 +976,9 @@ file_release(void *ctx)
     for (u32 i = 0; i < c->nparts; i++)
         if (c->part[i].fp != NULL)
             (void)DK(fdrop)(c->part[i].fp, dev_curthread());
+    if (c->lock != NULL)
+        lkl_host_hlock_free(c->lock);
+    dev_free(c->data);
     dev_free(c);
 }
 
@@ -573,6 +1047,8 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
         return LKL_EINVAL;
     alloc_bytes = sizeof(*c) + (unsigned long)nsets * sizeof(*c->sets) +
                   (unsigned long)nparts * sizeof(*c->part);
+    if ((disk->flags & LKL_BOOT_F_DISK_RO) == 0)       /* a read-only disk never writes: no image slots or call areas */
+        alloc_bytes += FILE_CACHE_BLOCKS * sizeof(struct file_slot) + FILE_CALLS * sizeof(struct file_call);
     c = dev_alloc(alloc_bytes);
     if (c == NULL)
         return LKL_ENOMEM;
@@ -583,6 +1059,10 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
     c->part = (struct file_part *)(c->sets + nsets);
     c->read_only = (disk->flags & LKL_BOOT_F_DISK_RO) != 0;
     c->capacity = disk->size;
+    if (!c->read_only) {
+        c->slot = (struct file_slot *)(c->part + nparts);
+        c->calls = (struct file_call *)(c->slot + FILE_CACHE_BLOCKS);
+    }
     (void)ki->cap_rights_init_(0, rights, 0ull);
     for (u32 s = 0; s < (nsets ? nsets : 1); s++) {
         const struct lkl_boot_stripe_set *set = nsets ? &disk->stripe_sets[s] : NULL;
@@ -598,6 +1078,8 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
             int fd = set ? set->fds[p] : disk->fd;
 
             part->kfd = -1;
+            part->size = set ? ((set->size / set->stripe_bytes) / count + (p < (set->size / set->stripe_bytes) % count)) *
+                                   set->stripe_bytes : disk->size;
             part->wgen = 1;             /* the first flush syncs every part once: earlier writers' pages are unknown */
             part->sgen = 0;
             if (fd < 0 || (error = ki->fget(boot_td, fd, rights, &part->fp)) != 0) {
@@ -607,8 +1089,23 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
         }
         first += count;
     }
+    if (!c->read_only) {
+        c->lock = lkl_host_hlock_alloc();
+        c->data = dev_alloc((unsigned long)FILE_CACHE_BLOCKS * FILE_BLOCK_BYTES);
+        if (c->lock == NULL || c->data == NULL) {
+            file_release(c);
+            return LKL_ENOMEM;
+        }
+        for (u32 i = 0; i < FILE_CACHE_BLOCKS; i++)
+            c->slot[i].data = c->data + (unsigned long)i * FILE_BLOCK_BYTES;       /* SLOT_FREE is 0 */
+        for (u32 i = 0; i < FILE_CALLS; i++) {
+            c->calls[i].next = c->free_call;
+            c->free_call = &c->calls[i];
+        }
+    }
     dev_memset(&be, 0, sizeof(be));
     be.capacity = disk->size;
+    be.block_bytes = FILE_BLOCK_BYTES;
     be.read_only = c->read_only;
     be.swap = (disk->flags & LKL_BOOT_F_DISK_SWAP) != 0;
     be.write_through = 0;             /* no durability requirement for swap; early ACK only with a bounded ring */

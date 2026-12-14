@@ -1382,6 +1382,12 @@ void *dev_curthread(void) { return bp_cur; }
 void *dev_alloc(unsigned long n) { bp_dev_allocs++; return calloc(1, n); }
 void dev_free(void *p) { if (p) { bp_dev_frees++; free(p); } }
 void dev_memset(void *p, int c, unsigned long n) { memset(p, c, n); }
+void dev_memcpy(void *d, const void *s, unsigned long n) { memcpy(d, s, n); }
+/* the block writer's image table lock: this harness runs one thread */
+void *lkl_host_hlock_alloc(void) { return calloc(1, 1); }
+void lkl_host_hlock_free(void *l) { free(l); }
+void lkl_host_hlock_lock(void *l) { (void)l; }
+void lkl_host_hlock_unlock(void *l) { (void)l; }
 int lkl_dev_errno_bsd_to_linux(int e) { return e < 0 ? 4 : e; }
 static struct dev_blk_backend bp_be;
 static int bp_add_err, bp_added;

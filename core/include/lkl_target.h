@@ -255,7 +255,9 @@
 #else
 #define LKL_TARGET_PROF_SEMUP 0
 #define LKL_TARGET_PROF_MEM 0
+#ifndef LKL_TARGET_PROF_BLK                                 /* the core/dev host test builds the per-disk profile with -DLKL_TARGET_PROF_BLK=1 */
 #define LKL_TARGET_PROF_BLK 0
+#endif
 #define LKL_TARGET_MEM_FAST 0
 #endif
 #define LKL_TARGET_PROFILE_SAMPLE_MS 2u            /* the sampler's period (a sleeping timed wait, never a spin) */
