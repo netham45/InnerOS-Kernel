@@ -27,7 +27,9 @@ static struct lkl_wt_slot {
 	u64 tsc;
 	char comm[16];
 } lkl_wt[LKL_WT_SLOTS];
-static atomic64_t lkl_wt_dropped = ATOMIC64_INIT(0);
+/* Written under the CPU lease (add), read by the lease-free snapshot: a plain u64 with compiler atomics.  A kernel atomic64_t is lib/atomic64.c on UP, i.e. local_irq_save/restore of the one global
+ * irqs_enabled flag, which the snapshot's host thread must never touch (docs/KERNEL_LKL_KPI.md "Host-called Linux helpers and the CPU lease"). */
+static u64 lkl_wt_dropped;
 
 static inline u32 lkl_wt_hash(u32 pid)
 {
@@ -81,7 +83,7 @@ void lkl_wait_track_add(struct task_struct *p)
 		smp_store_release(&s->pid, pid);
 		return;
 	}
-	atomic64_inc(&lkl_wt_dropped);
+	__atomic_fetch_add(&lkl_wt_dropped, 1, __ATOMIC_RELAXED);
 }
 
 /* prepare_task_switch(): prev leaves the CPU, next arrives.  prev waits for a CPU only when it is still queued (on_rq) and runnable: a native endpoint that is "parked" (running
@@ -128,7 +130,7 @@ lkl_wait_track_snapshot(struct lkl_wait_track_snap *out, u64 min_age_tsc, u32 st
 		u64 now = lkl_cpu_acct_tsc();
 
 		out->now_tsc = now;
-		out->dropped = (u64)atomic64_read(&lkl_wt_dropped);
+		out->dropped = __atomic_load_n(&lkl_wt_dropped, __ATOMIC_RELAXED);
 		if (start >= LKL_WT_SLOTS)
 			start = 0;
 		for (n = 0; n < LKL_WT_SLOTS; n++) {

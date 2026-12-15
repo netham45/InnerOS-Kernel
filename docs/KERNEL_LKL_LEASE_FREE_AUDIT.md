@@ -126,3 +126,7 @@ These symbols were present in the export list but had no call in the audited `co
 ## Verification note
 
 No build or test was run, as requested. This is a static call-graph and primitive audit of the current working tree.
+
+## Addendum (2026-12-15): `lkl_wait_track_snapshot` (`kernel/arch/lkl/kernel/wait_track.c`)
+
+Added after this audit (de05ae925). Caller: `core/entry/wakewd.c` scan thread, no lease (documented in the function's comment). It read `lkl_wt_dropped` with `atomic64_read`, which on UP is `local_irq_save/restore` of the global flag: **OFFENDER**, the cause of the `irq_work.c:245` VM-tier panic (docs/KERNEL_LKL_KPI.md "Fourth incident"). Fixed: `lkl_wt_dropped` is a plain `u64` read with `__atomic_load_n` and written (under the lease) with `__atomic_fetch_add`; the rest of the snapshot reads only the static slot table with `READ_ONCE` and `lkl_cpu_acct_tsc()` (rdtsc). **OK** after the fix.

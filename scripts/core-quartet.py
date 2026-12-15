@@ -5,7 +5,7 @@ mm_proj_quartet_shim over the 4 KiB pmap) against the Linux-ABI mm fixtures, wit
 Reuses the release smoke's setup (vm up, stage, native build, fixtures image, load, INIT, boot with the fixture PID 1 on the stock Ubuntu root) and then, in ONE boot:
   quartet_probe             9 scenarios, expected `ok <scenario>` x9 then `quartet_probe: PASSED (0 failures)`; exit 0
   cow_stress, fork_race, fault_loop, guard_grow, file_map, futex_mmap_race   (short, bounded runs; exit 0 = pass; a signal exit is reported as SIGBUS/SEGV...)
-  /proc/lkl_quartet         counters read after those (range, rehome_failed, retry_exhausted must be 0)
+  /proc/lkl_quartet         counters read after those (range must be 0)
   quartet_probe --shared    reported only (tier 2 is not built: a SIGBUS/EINVAL here is legitimate), then /proc/lkl_quartet again
   core state                must still be running (2): no core DEAD
 Everything lands in the JSONL ledger as `kind: quartet-fixture` / `quartet-counters` records (name, status, signal, seconds, stdout tail).  NOT release evidence: the blob is test-only.
@@ -38,7 +38,7 @@ RUNS = (
     ('futex_mmap_race', ('10', '4', '2', '2'), 10),
     ('shared_dirty_race', (), None),
 )
-COUNTERS = ('range', 'rehome_failed', 'retry_exhausted')
+COUNTERS = ('range',)                # the only must-be-zero counter /proc/lkl_quartet still prints (rehome_failed / retry_exhausted / recoloured went with the rehome machinery)
 
 
 class Quartet(base.Smoke):
@@ -126,16 +126,6 @@ def mounts(q):
 
 def quartet(q):
     q.gate('q-mounts', lambda: mounts(q))
-    def dirty_rehome():
-        _, before, _ = q.counters('before-dirty-rehome')
-        row = q.fixture('quartet_dirty_rehome', tolerant=True)
-        _, after, _ = q.counters('after-dirty-rehome')
-        migrated = after.get('recoloured', 0) - before.get('recoloured', 0)
-        q.check('q-dirty-rehome-migration-exercised', migrated > 0,
-                dict(recoloured_delta=migrated, before=before, after=after))
-        q.check('q-dirty-rehome-passed', row.get('passed') is True, row)
-        if row.get('passed') is not True or migrated <= 0:
-            raise common.Failure('quartet_dirty_rehome must migrate pre-existing file pages')
     def shared_rehome():
         _, before, _ = q.counters('before-shared-rehome')
         row = q.fixture('quartet_shared_rehome', tolerant=True)
@@ -174,7 +164,7 @@ def quartet(q):
 def main():
     q = Quartet()
     q.args_extra = dict(pagecache_cycles=0, k0_cycles=1)
-    q.planned = ['k0-loader', 'q-dirty-rehome', 'q-shared-rehome'] + ['q-' + name for name, _, _ in RUNS] + ['q-counters', 'q-quartet_probe-shared', 'q-counters-after-shared', 'q-core-state']
+    q.planned = ['k0-loader', 'q-shared-rehome'] + ['q-' + name for name, _, _ in RUNS] + ['q-counters', 'q-quartet_probe-shared', 'q-counters-after-shared', 'q-core-state']
     return base.run_guarded(q, quartet)
 
 

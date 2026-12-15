@@ -27,8 +27,6 @@ struct task_struct {
 static int wt_stub_fence_word;
 #define smp_rmb() ((void)__atomic_load_n(&wt_stub_fence_word, __ATOMIC_ACQUIRE))	/* every shared access in the tracker is atomic, so an acquire load stands in for the read barrier (and TSAN accepts it) */
 #define smp_wmb() __atomic_store_n(&wt_stub_fence_word, 0, __ATOMIC_RELEASE)
-typedef struct { long long v; } atomic64_t;
-#define ATOMIC64_INIT(i) { (i) }
-#define atomic64_inc(a) ((void)__atomic_fetch_add(&(a)->v, 1, __ATOMIC_RELAXED))
-#define atomic64_read(a) __atomic_load_n(&(a)->v, __ATOMIC_RELAXED)
+/* Deliberately no atomic64_t / atomic_t: the tracker's snapshot runs on a host thread without the CPU lease, where kernel atomics (lib/atomic64.c = local_irq_save on UP) are forbidden
+ * (docs/KERNEL_LKL_KPI.md "Host-called Linux helpers and the CPU lease"); this stub makes the file fail to compile if one comes back. */
 #endif
