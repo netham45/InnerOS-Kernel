@@ -2908,6 +2908,7 @@ def game_layer(guest, tgids):
     cpu = vkd3d = venus = unsplit = 0.0
     pcs = off_cpu_max = 0
     observed = []
+    off_seen = False
     for tid, row in guest.items():
         if row.get('tgid') not in tgids:
             continue
@@ -2916,8 +2917,9 @@ def game_layer(guest, tgids):
         if ms is None:
             parts = [row.get(k) for k in ('user_statclock_ms', 'syscall_handler_running_ms')]
             ms = sum(p for p in parts if p is not None) if any(p is not None for p in parts) else None
-        off = sum(v for k, v in row.get('spans_ms', {}).items() if k.startswith('off_cpu.'))
-        off_cpu_max = max(off_cpu_max, off)
+        off_spans = [v for k, v in row.get('spans_ms', {}).items() if k.startswith('off_cpu.')]
+        off_seen = off_seen or bool(off_spans)
+        off_cpu_max = max(off_cpu_max, sum(off_spans))
         if ms is None:
             continue
         observed.append(tid)
@@ -2932,13 +2934,17 @@ def game_layer(guest, tgids):
             venus += ms * sum(n for k, n in labels.items() if VENUS_PC.search(k)) / total
         else:
             unsplit += ms
+    if not observed and not off_seen:
+        return None  # target kinds gated or absent: not recorded, never 0.000
     split = pcs > 0 or vkd3d > 0
-    return dict(tgids=sorted(tgids), threads_observed=len(observed), cpu_ms=round(cpu, 4),
+    return dict(tgids=sorted(tgids), threads_observed=len(observed),
+                cpu_ms=round(cpu, 4) if observed else None,
                 vkd3d_ms=round(vkd3d, 4) if split else None,
                 venus_encode_ms=round(venus, 4) if split else None,
                 other_ms=round(cpu - vkd3d - venus - unsplit, 4) if split else None,
                 unsplit_ms=round(unsplit, 4),
-                pc_samples=pcs, off_cpu_ms_max_thread=round(off_cpu_max, 4),
+                pc_samples=pcs,
+                off_cpu_ms_max_thread=round(off_cpu_max, 4) if off_seen else None,
                 basis='threads of processes the core profiled (pf_targets); on-CPU = HCPU sampled '
                       'runtime (else statclock+handler); vkd3d/venus split by PC-sample share per '
                       'thread (statistical, needs DSO names in VMA paths or --symbols); '

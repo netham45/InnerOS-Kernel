@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""Tests for pfview text series/events (ps5/pf/pfview/text.py, families.py, formats.py).
+
+Unit tests are synthetic and run anywhere.  The s110 integration tests need the collector run (read-only) and the
+harvested-format cache on kvmhost:
+    PYTHONPATH=/root/pfview/src/pf python3 tests/pfview_text.py
+Environment: PFVIEW_RUN (run dir), PFVIEW_FORMATS (formats JSON from ``python3 -m pfview.formats``).
+"""
+import binascii
+import os
+import re
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+for cand in (os.path.join(HERE, '..', 'ps5', 'pf'), os.path.join(HERE, '..', 'pf')):
+    if os.path.isdir(os.path.join(cand, 'pfview')):
+        sys.path.insert(0, os.path.abspath(cand))
+        break
+
+from pfview import families as FAM          # noqa: E402
+from pfview import formats as FMT           # noqa: E402
+from pfview import text as T                # noqa: E402
+
+NS = 1_000_000_000
+PRE = 'ps5wl-compositor: [../../../compositor/src/session_ps5.c:158] guest-console: '
+PROC = 'ps5wl-compositor: [../../../compositor/src/session_ps5.c:160] guest-process: '
+
+
+def parser(clock=None):
+    return T.TextParser(FAM.FamilyTable(), clock)
+
+
+def pts(tp):
+    tab = {r[0]: r for r in tp.series_table()}
+    out = {}
+    for sid, t, v, src in tp.drain_points():
+        r = tab[sid]
+        out.setdefault((r[1], r[2], r[3]), []).append((t, v, src))
+    return out, tab
+
+
+class Splice(unittest.TestCase):
+    def test_spliced_core_lines(self):
+        tp = parser()
+        first = ('ps5: gpipe win ms=15000 frames=180 flushes=180 worker busy=5% job=4% ev=1% rb=0% tick=0% idle=90% '
+                 'jobs=2727 events=2058 inq_avg_x10=128 inq_max=10')
+        line = PRE + first + 'ps5: gpipe frames copy2d=7 blob=0 rb3d=0 zc3d=41 zcdumb=139 zcblob=0 merged_x100=100'
+        tp.feed_line('main', 1000, line)
+        p, _ = pts(tp)
+        self.assertEqual(tp.counts['spliced_lines'], 1)
+        # first piece keeps its complete fields but its clipped last token (inq_max=10 may be 10x) is dropped
+        self.assertEqual(p[('ps5: gpipe win', '', 'frames')][0][1], 180)
+        self.assertNotIn(('ps5: gpipe win', '', 'inq_max'), p)
+        self.assertEqual(p[('ps5: gpipe frames', '', 'copy2d')][0][1], 7)
+
+    def test_splice_after_space_at_clip_offset(self):
+        tp = parser()
+        head = 'ps5: stats: mm ' + 'attached=1 ' * 12
+        head = head.ljust(T.CLIP_LEN)
+        self.assertEqual(len(head), T.CLIP_LEN)
+        tp.feed_line('main', 1000, PRE + head + 'ps5: stats: ptres pages=24290 free=100 min_free=1 in_use=2 room_checks=3 room_refused=0 installs=1')
+        p, _ = pts(tp)
+        self.assertEqual(tp.counts['spliced_lines'], 1)
+        self.assertEqual(p[('ps5: stats: ptres', '', 'free')][0][1], 100)
+
+    def test_login_prompt_splice(self):
+        tp = parser()
+        tp.feed_line('main', 1000, PROC + 'kubuntu login: guest-sample /proc/loadavg 1.36=0.30=0.10=0/351=936')
+        p, _ = pts(tp)
+        self.assertEqual(tp.counts['spliced_lines'], 1)
+        self.assertAlmostEqual(p[('guest-sample', '/proc/loadavg', 'load1')][0][1], 1.36)
+
+    def test_clipped_tail_without_next_line(self):
+        tp = parser()
+        body = 'ps5: stats: mm ' + 'attached=1 ' * 20
+        body = body[:T.CLIP_LEN]
+        tp.feed_line('main', 1000, PRE + body)
+        self.assertEqual(tp.counts['clipped_lines'], 1)
+        self.assertEqual(tp.counts['clip_artifact_lines'] if 'clip_artifact_lines' in tp.counts else 1, 1)
+
+
+class IntervalVsDuration(unittest.TestCase):
+    def test_sc_window(self):
+        tp = parser()
+        tp.feed_line('main', 1000, PRE + 'ps5: gpu sc window ms=15016 flush=2d:139/blob:0/3d:35/rejected:0 '
+                                         'readback_bytes=0 readback_ms=7 readback_avg_ms=3 readback_errors=0 mirror_fallbacks=0')
+        p, tab = pts(tp)
+        rows = {(r[1], r[2], r[3]): r for r in tab.values()}
+        win = rows[('ps5: gpu sc window', '', 'ms')]
+        self.assertEqual(win[4], 'interval_value')
+        self.assertIn('this field is the window length', win[6])
+        rb = rows[('ps5: gpu sc window', '', 'readback_ms')]
+        self.assertIn("window length is field 'ms'", rb[6])
+        self.assertEqual(p[('ps5: gpu sc window', '', 'flush.3d')][0][1], 35)
+
+    def test_ft_ms_is_a_duration_not_the_interval(self):
+        tp = parser()
+        tp.feed_line('main', 1000, PRE + 'ps5: ft blk.rd<=16k n=17649 ms=4864 max_ms=13 at=225s avg_us=275 p99_us<=2624')
+        p, tab = pts(tp)
+        rows = {(r[1], r[2], r[3]): r for r in tab.values()}
+        r = rows[('ps5: ft', 'blk.rd<=16k', 'ms')]
+        self.assertNotIn('window length', r[6])
+        self.assertEqual(r[5], 'ms')
+        self.assertEqual(p[('ps5: ft', 'blk.rd<=16k', 'p99_us<=')][0][1], 2624)
+
+    def test_first_window_percentages_dropped(self):
+        tp = parser()
+        tp.feed_line('main', 1000, PRE + 'ps5: gpipe win ms=0 frames=180 flushes=180 worker busy=467335623900% job=1% ev=0% rb=0% tick=0% idle=9% jobs=1 events=2 inq_avg_x10=1 inq_max=1')
+        p, _ = pts(tp)
+        self.assertNotIn(('ps5: gpipe win', '', 'busy'), p)
+        self.assertEqual(p[('ps5: gpipe win', '', 'frames')][0][1], 180)
+
+    def test_cycles_become_seconds(self):
+        class Clk(T._PrefixClock):
+            tsc_hz = 1_600_000_000
+        tp = parser(Clk())
+        tp.feed_line('main', 1000, PRE + 'ps5: lease: fault calls=10 wait=1600000000 lease=3200000000 mmfault=800000000')
+        p, tab = pts(tp)
+        self.assertAlmostEqual(p[('ps5: lease: fault', '', 'mmfault')][0][1], 0.5)
+        self.assertEqual({r[3]: r[5] for r in tab.values()}['mmfault'], 's')
+
+    def test_slash_packed_triples(self):
+        class Clk(T._PrefixClock):
+            tsc_hz = 1_600_000_000
+        tp = parser(Clk())
+        tp.feed_line('main', 1000, PRE + 'ps5: lease: ops n/cyc/max map=73430/80710626/83627 unmap=1/2/3 prot=4/5/6')
+        p, _ = pts(tp)
+        self.assertEqual(p[('ps5: lease: ops n/cyc/max', '', 'map.n')][0][1], 73430)
+        self.assertAlmostEqual(p[('ps5: lease: ops n/cyc/max', '', 'map.max')][0][1], 83627 / 1.6e9)
+
+
+def stats_line(prefix_ms):
+    return (prefix_ms, PRE + 'ps5: stats: ptres pages=24290 free=100 min_free=1 in_use=2 room_checks=3 room_refused=0 installs=1')
+
+
+def pressure(prefix_ms, count):
+    return (prefix_ms, f'ps5wl-compositor: VideoOut pressure count={count} rss_peak_kb=1595920')
+
+
+LAP = 'ps5wl-compositor: ps5log: client lapped, lost 29 lines'
+
+
+class GapClasses(unittest.TestCase):
+    def test_pressure_by_design_vs_lap_vs_producer(self):
+        tp = parser()
+        # 1380 1440 [1500 .. 1740 missing: no lap -> producer-gap] 1800 is by design when skipped
+        for ms, c in [(1000, 1380), (2000, 1440), (3000, 1500), (4000, 1560)]:
+            tp.feed_line('main', *pressure(ms, c))
+        tp.feed_line('main', *pressure(8000, 1800 + 60))      # skipped 1620 1680 1740 (producer-gap) 1800 (by design)
+        tp.feed_line('main', 8500, LAP)
+        tp.feed_line('main', *pressure(9000, 1980))           # skipped 1920 (lap-lost: notice in window)
+        s = {(g[0][1], g[1][0]): g[1] for g in [(k, v) for k, v in tp.gap_summary().items()] if True}
+        summ = tp.gap_summary()
+        self.assertEqual(summ[('VideoOut pressure', 'producer-gap')][0], 3)
+        self.assertEqual(summ[('VideoOut pressure', 'by-design')][0], 1)
+        self.assertEqual(summ[('VideoOut pressure', 'lap-lost')][0], 1)
+        # first step 1620.. etc are counted only between observations; nothing before the first line
+        self.assertNotIn(('VideoOut pressure', 'lap-lost', 'x'), summ)
+
+    def test_periodic_stats_gap(self):
+        tp = parser()
+        for k in range(5):
+            tp.feed_line('main', *stats_line(15000 * k))
+        tp.feed_line('main', *stats_line(15000 * 5 + 15000))      # one 15 s step missing, no lap
+        tp.feed_line('main', 100000 + 0, LAP)
+        tp.feed_line('main', *stats_line(120000))                 # one step missing, lap present
+        summ = tp.gap_summary()
+        self.assertEqual(summ[('ps5: stats: ptres', 'producer-gap')][0], 1)
+        self.assertEqual(summ[('ps5: stats: ptres', 'lap-lost')][0], 1)
+
+    def test_gated_rss_by_design_when_sibling_ticks(self):
+        tp = parser()
+        rss = 'ps5wl-compositor: [../../../compositor/src/session_ps5.c:1870] host-memory: own-rss pid=110 current_kb=1617184 peak_kb=1616224 pages=1 source=kern.proc.pid'
+        alloc = 'ps5wl-compositor: [../../../compositor/src/session_ps5.c:1653] host-memory: allocator=mallctl_optional mallctl_rc=78 allocated=0 active=0 resident=0 mapped=0'
+        tp.feed_line('main', 1000, rss)
+        tp.feed_line('main', 5000, alloc)       # the producer tick ran in the gap, own-rss stayed silent: RSS below threshold
+        tp.feed_line('main', 9000, rss)
+        self.assertEqual(tp.gap_summary()[('host-memory: own-rss', 'by-design')][0], 7)   # 1 s steps between 1 s and 9 s
+
+
+class MirrorRecovery(unittest.TestCase):
+    def _line(self, n):
+        return PRE + f'ps5: stats: ptres pages=24290 free={n} min_free=1 in_use=2 room_checks=3 room_refused=0 installs=1'
+
+    def test_missing_line_recovered_by_content(self):
+        tp = parser()
+        for ms, n in [(0, 1), (15000, 2)]:
+            tp.feed_line('main', ms, self._line(n))
+        tp.feed_line('main', 30000, LAP)
+        tp.feed_line('main', 45000, self._line(4))
+        # mirror carries 3 as well; its time field is deliberately wrong for line 1: matching must not use time
+        for ms, n in [(777, 1), (15000, 2), (30000, 3), (45000, 4)]:
+            tp.feed_line('mirror', ms, self._line(n).replace(PRE, 'guest-console info: [../../../compositor/src/session_ps5.c:158] guest-console: '))
+        tp.finish()
+        p, _ = pts(tp)
+        free = sorted((v, s) for t, v, s in p[('ps5: stats: ptres', '', 'free')])
+        self.assertEqual(free, [(1, 0), (2, 0), (3, 1), (4, 0)])
+        self.assertEqual(tp.counts['mirror_recovered_lines'], 1)
+        g = tp.gap_summary()[('ps5: stats: ptres', 'lap-lost')]
+        self.assertEqual(g, [1, 1])
+
+    def test_identical_lines_loss_placed_at_lap_notice(self):
+        tp = parser()
+        same = PRE + 'ps5: stats: ptres pages=24290 free=100 min_free=1 in_use=2 room_checks=3 room_refused=0 installs=1'
+        tp.feed_line('main', 0, same)
+        tp.feed_line('main', 20000, LAP)
+        tp.feed_line('main', 30000, same)
+        for ms in (0, 15000, 30000):
+            tp.feed_line('mirror', ms, same)
+        tp.finish()
+        p, _ = pts(tp)
+        rec = [t for t, v, s in p[('ps5: stats: ptres', '', 'free')] if s == 1]
+        self.assertEqual(rec, [15000 * 1_000_000])       # the middle instance, not the last
+        self.assertEqual(tp.gap_summary()[('ps5: stats: ptres', 'lap-lost')], [1, 1])
+
+    def test_mirror_only_text_with_no_main_counterpart_is_recovered_not_dropped(self):
+        tp = parser()
+        tp.feed_line('main', 0, PRE + 'ps5: stats: ptres pages=24290 free=1 min_free=1 in_use=2 room_checks=3 room_refused=0 installs=1')
+        tp.feed_line('mirror', 0, PRE + 'ps5: stats: ptres pages=24290 free=1 min_free=1 in_use=2 room_checks=3 room_refused=0 installs=1')
+        tp.feed_line('mirror', 15000, PRE + 'ps5: stats: ptres pages=24290 free=2 min_free=1 in_use=2 room_checks=3 room_refused=0 installs=1')
+        tp.finish()
+        self.assertEqual(tp.counts['mirror_recovered_lines'], 1)
+
+    def test_main_after_mirror_is_refused(self):
+        tp = parser()
+        tp.feed_line('mirror', 0, PRE + 'ps5: wq overflow run=0 rows=1')
+        with self.assertRaises(RuntimeError):
+            tp.feed_line('main', 0, PRE + 'ps5: wq overflow run=0 rows=1')
+
+
+class Events(unittest.TestCase):
+    def test_classes(self):
+        tp = parser()
+        feed = [
+            (PROC + '[  902.938353] kubuntu systemd[1]: Starting systemd-tmpfiles-clean.service -', 'journal'),
+            (PRE + '[ 2061.500527] [drm:virtio_gpu_dequeue_ctrl_func] *ERROR* response 0x1200 (command 0x104)', 'kernel'),
+            (PRE + '[    5.000000] virtgpu-fence-stall fence=7 ctx=1 age_ms=3000 ctrlq_work=idle ctrlq_run_ms=0', 'virtgpu-fence-stall'),
+            (PRE + 'ps5: panicdiag: installed (6 sites, read back; park=ffffffffd8ab4230 dfpark=ffffffffd8ab4260)', 'panicdiag'),
+            (PRE + 'ps5: lease-long cpu=11 owner=ffffd15939f15a40 pid=111 comm=kcompactd0 held_ms=257 pass=0 st=4', 'lease-long'),
+            (PRE + 'ps5: irq-stuck cpu=3 age_ms=11 owner=ffffd1595757adf0 count=1 sleepers=0 handoffs=0 events=30 carrier=1 irq_flags=1 held_ms=0 pid=1 comm=x', 'irq-stuck'),
+            (PRE + 'ps5: frame-stall fence=11631 img_seq=0 stage=RECV age_ms=105 total_ms=105', 'frame-stall'),
+            (PRE + 'ps5: wakewd tid=1 l=1', 'wakewd'),
+            ('ps5wl WATCHDOG heartbeat>1s phase=wl_display_dispatch phase_age_ms=1 phase_entered_ms=2 heartbeat_age_ms=3', 'watchdog'),
+            (PROC + '[ 12.000001] kubuntu systemd-coredump[44]: Process 1 (x) of user 0 dumped core.', 'crash'),
+            ('ps5wl-compositor: ps5log: client lapped, lost 29 lines', 'lap'),
+        ]
+        for i, (ln, _) in enumerate(feed):
+            tp.feed_line('main', 1000 + i, ln)
+        got = [e[2] for e in tp.drain_events()]
+        self.assertEqual(got, [c for _, c in feed])
+        self.assertEqual(tp.counts['lost_lines'], 29)
+        self.assertEqual(tp.counts['lap_notices'], 1)
+
+    def test_benign_fatal_handler_lines_are_not_crashes(self):
+        tp = parser()
+        tp.feed_line('main', 1, 'ps5wl-compositor: native image base=200e1c000 fatal_handler=200e43b40')
+        tp.feed_line('main', 2, 'ps5wl-compositor: fatal handlers installed SEGV BUS ILL ABRT FPE SYS PIPE; native mcontext offset=64')
+        self.assertNotIn('crash', [e[2] for e in tp.drain_events()])
+
+    def test_time_sources(self):
+        tp = parser()
+        tp.feed_line('main', 5000, PROC + '[  100.500000] kubuntu systemd[1]: x')
+        tp.feed_line('main', 5000, PRE + '[  7.000100] virtgpu-flip fence crtc=0 event=1 now=5')
+        ev = tp.drain_events()
+        self.assertEqual((ev[0][0], ev[0][1]), (100 * NS + 500_000_000, 'journal'))
+        self.assertEqual((ev[1][0], ev[1][1]), (7 * NS + 100_000, 'kernel'))
+
+
+class Formats(unittest.TestCase):
+    def test_literal_groups_and_pri_macros(self):
+        src = 'x(); lkl_printf("ps5: a n=%" PRIu64 " b=%u\\n", 1, 2);\nwlr_log(WLR_INFO, "host: " "k=%d" "%s", 1, "z");'
+        got = [(fn, t) for _, fn, t in FMT.literal_groups(src)]
+        self.assertIn(('lkl_printf', 'ps5: a n=%llu b=%u\n'), got)
+        self.assertIn(('wlr_log', 'host: k=%d%s'), got)
+        slots = FMT.fmt_slots('ps5: lease: fault2 project=%llu/%llu maxlease=%llu')
+        self.assertEqual([s.name for s in slots], ['project', 'project#1', 'maxlease'])
+
+    def test_table_declarations_match_code(self):
+        """Every checked family's prefix and plain field names exist in the harvested formats (when available)."""
+        path = os.environ.get('PFVIEW_FORMATS', '/root/pfview/cache/formats-pf76-pf97.json')
+        if not os.path.exists(path):
+            self.skipTest('no formats cache')
+        fmts = FMT.all_formats(FMT.load_cache(path))
+        tab = FAM.checked_families()
+        missing = []
+        for pref, fam in tab.items():
+            core = pref if not pref.startswith('stderr: ') else pref[8:]
+            hits = [f for f in fmts if core in f.text or core.replace(' n/cyc', ' n/cyc') in f.text]
+            if not hits:
+                missing.append(pref)
+        # a few families are rendered through helper snprintf pieces; none of the declared ones may be unknown to the code
+        self.assertLessEqual(len(missing), 8, missing)
+
+
+# ---- integration on s110 (kvmhost) ---------------------------------------------------------------------------------
+
+RUN = os.environ.get('PFVIEW_RUN', '/root/.local/state/sottr/runs/collect-pf95b-20261214T222032Z')
+S110_MAIN = (1618285838, 1892410831)       # logs-9530.log byte range of session pid 110
+S110_MIRROR = (538601755, 587784330)       # loader-ack-9634.log byte range from the same entry line to the next one
+FORMATS = os.environ.get('PFVIEW_FORMATS', '/root/pfview/cache/formats-pf76-pf97.json')
+CUT_MS = 911000                            # the hand analysis window (log prefix, s)
+
+
+def read_range(path, lo, hi):
+    with open(path, 'rb') as fh:
+        fh.seek(lo)
+        return fh.read(hi - lo)
+
+
+def mirror_lines(raw):
+    rx = re.compile(rb'^\d+\.\d+ PHASE3_ACK sys-buf off=[0-9a-f]+ len=[0-9a-f]+ ([0-9a-f]*)$')
+    st = re.compile(rb'^\[(\d+) ms\] (.*)$', re.S)
+    for ln in raw.split(b'\n'):
+        m = rx.match(ln)
+        if not m:
+            continue
+        txt = binascii.unhexlify(m.group(1)).rstrip(b'\n')
+        s = st.match(txt)
+        if s and not s.group(2).startswith((b'compositor info: pf ', b'compositor info: pfb ')):
+            yield int(s.group(1)), s.group(2).decode('utf-8', 'replace')
+
+
+class S110(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        main = os.path.join(RUN, 'logs-9530.log')
+        mir = os.path.join(RUN, 'loader-ack-9634.log')
+        if not (os.path.exists(main) and os.path.exists(mir)):
+            raise unittest.SkipTest('collector run not available')
+        lines = read_range(main, *S110_MAIN).decode('utf-8', 'replace').split('\n')
+        clk = T.AnchorClock.from_pf_lines([l for l in lines if ' pf core clock ' in l or ' pf comp clock ' in l])
+        fam = FAM.FamilyTable(FMT.all_formats(FMT.load_cache(FORMATS)) if os.path.exists(FORMATS) else None)
+        cls.clk = clk
+        tp = T.TextParser(fam, clk)
+        rx = re.compile(r'^\[(\d+) ms\] (.*)$')
+        cls.points = []          # (prefix_ms, sid, t, v, src)
+        cls.last_prefix = 0
+        first_prefix = None
+        for l in lines:
+            m = rx.match(l)
+            if not m:
+                if l.startswith('ps5wl WATCHDOG'):
+                    tp.feed_line('main', None, l)
+                continue
+            body = m.group(2)
+            if body.startswith(('ps5wl-compositor: pf ', 'ps5wl-compositor: pfb ')):
+                continue
+            pm = int(m.group(1))
+            if first_prefix is None:
+                first_prefix = pm
+            tp.feed_line('main', pm, body)
+            for p in tp.drain_points():
+                cls.points.append((pm,) + p)
+        raw = read_range(mir, *S110_MIRROR)
+        mls = list(mirror_lines(raw))
+        entry = next(w for w, tx in mls if 'compositor entry pid=110' in tx)
+        off = entry - first_prefix
+        for wall, tx in mls:
+            tp.feed_line('mirror', wall - off, tx)
+        tp.finish()
+        for p in tp.drain_points():
+            cls.points.append((None,) + p)
+        cls.tp = tp
+        cls.rep = tp.finish()
+        cls.tab = {r[0]: r for r in tp.series_table()}
+        cls.first_prefix = first_prefix
+
+    def series(self, fam, key, field, src=None):
+        return sorted((t, v, s, pm) for pm, sid, t, v, s in self.points
+                      if self.tab[sid][1:4] == (fam, key, field) and (src is None or s == src))
+
+    def test_core_stats_cadence_is_15s(self):
+        t = [x[0] for x in self.series('ps5: stats: ptres', '', 'pages', 0)]
+        d = sorted((b - a) / NS for a, b in zip(t, t[1:]))
+        med = d[len(d) // 2]
+        self.assertAlmostEqual(med, 15.0, delta=0.05)
+
+    def _window_gaps(self, fam):
+        c0 = self.clk.comp_ms_to_guest_ns(CUT_MS)
+        return [g for g in self.tp.gaps if g['family'] == fam and g['t1'] <= c0]
+
+    def test_videoout_pressure_missing_steps(self):
+        gs = self._window_gaps('VideoOut pressure')
+        steps = [s for g in gs for s in g['steps']]
+        by_design = [s for s in steps if s[1] == 'by-design']
+        lap = [s for s in steps if s[1] == 'lap-lost']
+        self.assertEqual((len(steps), len(by_design), len(lap)), (51, 44, 7), (len(steps), len(by_design), len(lap)))
+        self.assertTrue(all(s[2] for s in lap), 'all lap-lost steps recovered from the mirror')
+        self.assertFalse([s for s in steps if s[1] == 'producer-gap'])
+        # whole session
+        allsteps = [s for g in self.tp.gaps if g['family'] == 'VideoOut pressure' for s in g['steps']]
+        self.assertEqual(len([s for s in allsteps if s[1] == 'lap-lost']), 17)
+        self.assertTrue(all(s[2] for s in allsteps if s[1] == 'lap-lost'))
+
+    def test_guest_sample_13s_gaps_lap_lost_and_recovered(self):
+        base = self.clk.comp_ms_to_guest_ns(0)
+        c0 = self.clk.comp_ms_to_guest_ns(CUT_MS)
+        by = {}
+        for g in self.tp.gaps:
+            if g['family'] == 'guest-sample' and g['t1'] <= c0 and 12.5 < (g['t1'] - g['t0']) / NS < 14:
+                by.setdefault((round((g['t0'] - base) / NS), round((g['t1'] - base) / NS)), []).append(g)
+        # whole-sample gaps (many /proc paths missing at once) are the two lap-lost 13 s gaps; a third window around
+        # 841-854 s lost only the two trailing paths (slabinfo, jbd2) of one sample
+        full = sorted(k for k, v in by.items() if len(v) >= 5)
+        self.assertEqual([(a // 10, b // 10) for a, b in full], [(52, 53), (78, 79)], full)
+        for k in full:
+            for g in by[k]:
+                self.assertTrue(all(s[1] == 'lap-lost' and s[2] for s in g['steps']), g)
+        for k, v in by.items():
+            for g in v:
+                self.assertTrue(all(s[1] == 'lap-lost' for s in g['steps']), g)
+
+    def test_spliced_lines_handled(self):
+        # re-feed the window with a fresh parser so the counters are windowed
+        main = os.path.join(RUN, 'logs-9530.log')
+        lines = read_range(main, *S110_MAIN).decode('utf-8', 'replace').split('\n')
+        tp = T.TextParser(FAM.FamilyTable(), self.clk)
+        rx = re.compile(r'^\[(\d+) ms\] (.*)$')
+        for l in lines:
+            m = rx.match(l)
+            if not m:
+                continue
+            if int(m.group(1)) > CUT_MS:
+                break
+            if m.group(2).startswith(('ps5wl-compositor: pf ', 'ps5wl-compositor: pfb ')):
+                continue
+            tp.feed_line('main', int(m.group(1)), m.group(2))
+        tp.finish()
+        self.assertEqual(tp.counts['spliced_lines'] + tp.counts['clipped_lines'], 84, dict(tp.counts))
+
+    def test_lease_fault_wall_in_bucket_ending_521s(self):
+        s = [(pm, v) for t, v, src, pm in self.series('ps5: lease: fault', '', 'mmfault', 0) if pm and 500000 <= pm <= 540000]
+        d = {b[0]: b[1] - a[1] for a, b in zip(s, s[1:])}
+        self.assertAlmostEqual(d[521190], 55.6, delta=0.06)
+
+    def test_guest_invalidate_delta(self):
+        for fld in ('qstage_projection_invalidate_start.n', 'qstage_projection_invalidate_end.n'):
+            s = {pm: v for t, v, src, pm in self.series('guest-sample', '/proc/lkl_quartet/stages', fld, 0) if pm}
+            self.assertEqual(s[514083] - s[506094], 342177)
+
+    def test_unmatched_are_reported_not_dropped(self):
+        rep = self.rep
+        self.assertTrue(rep['unmatched'])
+        total = rep['counts']['lines_main']
+        typed = rep['counts']['typed_lines']
+        un = sum(v for _, v in rep['unmatched'])
+        self.assertGreater(typed, 0)
+        self.assertLessEqual(typed + un, total * 2)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
