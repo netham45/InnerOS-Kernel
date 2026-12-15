@@ -361,6 +361,9 @@ struct dev_blk_backend {
      * before the next host-file boundary. Zero for unstriped backends. */
     u32 stripe_parts;
     u32 (*part_at)(void *ctx, u64 offset, u64 *remaining);
+    /* Same locking and striped-only: the byte offset inside that part file at which logical offset lives. Writes of one part at file-adjacent offsets
+     * (stripe k and k+parts) may share a host call. */
+    u64 (*part_off)(void *ctx, u64 offset);
     /* Run in a worker kthread. Return a DEV_BLK_STATUS_*. */
     int  (*request)(void *ctx, struct dev_blk_req *req);
     /* Called once by dev_blk_add before any request: the disk's health record, which outlives every request. */

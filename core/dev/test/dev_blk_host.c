@@ -1746,6 +1746,7 @@ int lkl_printf(const char *fmt, ...)
 }
 
 #include "dev_blk_block_host.inc"                              /* whole-block host writes: merging, block reads, image cache, ordering, errors */
+#include "dev_blk_stripe_batch_host.inc"                        /* multi-block host writes on striped disks: one pwritev per run of file-adjacent blocks of a part */
 
 /* W1 W2 F W3 W4: both early writes complete before the flush starts, both late writes start after it. */
 static void t_barrier_both_ways(void)
@@ -3441,6 +3442,10 @@ int main(void)
         t_striped_part_writers_and_short_read();
         goto finish;
     }
+    if (getenv("DEV_BLK_STRIPE_BENCH")) {
+        t_stripe_call_shape_bench((unsigned)atoi(getenv("DEV_BLK_STRIPE_BENCH")));
+        goto finish;
+    }
     if (getenv("DEV_BLK_FANOUT_ONLY") || getenv("DEV_BLK_FANOUT_BENCH")) {
         t_wide_stripe_fanout();
         if (!getenv("DEV_BLK_FANOUT_BENCH"))
@@ -3478,6 +3483,10 @@ int main(void)
     t_halt_during_fanned_read();
     t_concurrent_fanned_reads();
     t_striped_part_writers_and_short_read();
+    t_stripe_1m_blocks_share_a_call();
+    t_stripe_1m_flush_splits_calls();
+    t_stripe_64k_same_part_adjacent();
+    t_stripe_64k_order_and_newest_wins();
     t_overlap_keeps_order();
     t_disjoint_blocks_run_together();
     t_same_block_writes_merge();

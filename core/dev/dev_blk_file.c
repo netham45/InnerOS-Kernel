@@ -729,6 +729,15 @@ file_part_at(void *ctx, u64 offset, u64 *remaining)
     return file_locate(ctx, offset, &poff, remaining);
 }
 
+static u64
+file_part_off(void *ctx, u64 offset)
+{
+    u64 poff, remaining;
+
+    (void)file_locate(ctx, offset, &poff, &remaining);
+    return poff;
+}
+
 /* A guest request may cross stripe or grow-set boundaries. Split at the
  * persisted unit of each set without copying payloads or modifying the
  * caller's iovecs; one disk queue still orders all the parts. */
@@ -1124,6 +1133,7 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
     be.write_through = 0;             /* no durability requirement for swap; early ACK only with a bounded ring */
     be.stripe_parts = nsets ? nparts : 0;
     be.part_at = nsets ? file_part_at : NULL;
+    be.part_off = nsets ? file_part_off : NULL;
     be.request = file_request;
 #if DEV_BLK_PROFILE
     be.profile_bind = file_profile_bind;

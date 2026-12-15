@@ -100,8 +100,9 @@ struct blk_job {
 #define BLK_SWAP_ADMIT_WRITE_BYTES (32u << 20)
 #define BLK_SWAP_WB_MULTIPLIER 8u       /* 4 MiB root ring -> 32 MiB bounded volatile swap ring */
 #define BLK_ADMIT_WRITE_BYTES (8u << 20)
-#define BLK_STRIPE_BATCH_BYTES (64u << 10) /* no merged host call crosses a persisted stripe */
 #define BLK_MERGE_SCAN 512u             /* queued writes examined for ones that fall inside the blocks of a picked write */
+#define BLK_COALESCE_SCAN 128u          /* queued writes examined, per pass, for ones file-adjacent to a picked write inside its part */
+#define BLK_COALESCE_PASSES 8u          /* a taken write can make another adjacent; bounded so the pick stays short */
 
 struct blk_queue {
     struct blk_job *first, *last;
@@ -896,6 +897,99 @@ blk_flush_ready(const struct dev_blk *b, const struct blk_job *flush)
     return 1;
 }
 
+/* The extent [*lo, *hi) in the part file of a write lying wholly inside one stripe of a striped disk, and its part. */
+static int
+blk_part_extent(struct dev_blk *b, const struct blk_job *j, u32 *part, u64 *lo, u64 *hi)
+{
+    const u64 offset = j->sec_lo * 512;
+    u64 available = 0;
+
+    if (j->write_bytes == 0)
+        return 0;
+    *part = b->be.part_at(b->be.ctx, offset, &available);
+    if (*part >= b->be.stripe_parts || available < j->write_bytes)
+        return 0;
+    *lo = b->be.part_off(b->be.ctx, offset);
+    *hi = *lo + j->write_bytes;
+    return 1;
+}
+
+/* A striped disk with a 64 KiB stripe puts consecutive logical blocks in different part files, so writes queued together can still be file-adjacent in one part (stripe
+ * k and k+nparts).  Take every queued single-stripe write of the picked write's part whose blocks touch the blocks the call already covers, repeatedly, so one host
+ * write carries them all.  Each must pass the checks of a write started now, against everything older left behind: `older` (what the picker skipped) and the first write
+ * this scan leaves behind; nothing crosses a FLUSH or an epoch, and the byte budget, segment limit and read overlap hold.  The result is a contiguous run of blocks of
+ * one part file, so a taken write never reorders against one it conflicts with. */
+static void
+blk_coalesce_part(struct dev_blk *b, struct blk_job *j, struct blk_job *prev, struct blk_job *older,
+                  struct blk_job *running, struct blk_job **tailp, u32 *bytesp, unsigned *np,
+                  u32 limit, int dead, u32 part)
+{
+    const u64 mask = b->be.block_bytes - 1;
+    struct blk_job *tail = *tailp;
+    u32 bytes = *bytesp, took = 1;
+    unsigned n = *np;
+    u64 lo = ~0ull, hi = 0;
+
+    for (const struct blk_job *m = j; m != NULL; m = m->batch_next) {
+        u32 p = 0;
+        u64 xl = 0, xh = 0;
+
+        if (!blk_part_extent(b, m, &p, &xl, &xh) || p != part)
+            return;
+        if (xl < lo)
+            lo = xl;
+        if (xh > hi)
+            hi = xh;
+    }
+    lo &= ~mask;
+    hi = (hi + mask) & ~mask;
+    for (u32 pass = 0; took != 0 && pass < BLK_COALESCE_PASSES; pass++) {
+        struct blk_job *x = prev != NULL ? prev->next : b->writes.first, *xprev = prev, *rel = older;
+
+        took = 0;
+        for (u32 scanned = 0; x != NULL && !x->is_flush && scanned < BLK_COALESCE_SCAN; scanned++) {
+            struct blk_job *xn = x->next;
+            const unsigned extra = x->cached ? 1u : (unsigned)x->io.count;
+            u32 p = 0;
+            u64 xl = 0, xh = 0;
+
+            if (x->admitted && !x->publishing && x->write_bytes != 0 && x->epoch == j->epoch &&
+                x->io.fua == j->io.fua && (!dead || x->cached) &&
+                blk_part_extent(b, x, &p, &xl, &xh) && p == part &&
+                (xl & ~mask) <= hi && ((xh + mask) & ~mask) >= lo &&
+                n + extra <= DEV_BLK_MAX_SEGMENTS &&
+                x->write_bytes <= (limit > bytes ? limit - bytes : 0) &&
+                (rel == NULL || !blk_write_blocked(running, rel, x)) &&
+                !blk_older_read_overlap(b, x)) {
+                blk_unlink_write(b, xprev, x);
+#if DEV_BLK_PROFILE
+                blk_profile_take(b, x);
+#endif
+                x->batch_next = NULL;
+                x->run_next = b->running;
+                b->running = x;
+                tail->batch_next = x;
+                tail = x;
+                bytes += x->write_bytes;
+                n += extra;
+                if ((xl & ~mask) < lo)
+                    lo = xl & ~mask;
+                if (((xh + mask) & ~mask) > hi)
+                    hi = (xh + mask) & ~mask;
+                took = 1;
+            } else {
+                if (rel == NULL)
+                    rel = x;            /* a write left behind that may order against a later candidate */
+                xprev = x;
+            }
+            x = xn;
+        }
+    }
+    *tailp = tail;
+    *bytesp = bytes;
+    *np = n;
+}
+
 static struct blk_job *
 blk_pick_write(struct dev_blk *b, int dead)
 {
@@ -931,8 +1025,6 @@ blk_pick_write(struct dev_blk *b, int dead)
            DEV_BLK_BATCH_BYTES - b->active_write_bytes : 0;
     limit = (b->small_reads.first != NULL || b->reads.first != NULL || b->readers != 0) &&
             room > BLK_MIXED_BATCH_BYTES ? BLK_MIXED_BATCH_BYTES : room;
-    if (b->part_writer != NULL && limit > BLK_STRIPE_BATCH_BYTES)
-        limit = BLK_STRIPE_BATCH_BYTES;
     /* Every ordinary write is indexed in every host part it touches. The
      * head of each FIFO is oldest for that file, so a candidate that heads
      * all its parts cannot pass an older overlapping write. FLUSH and wider
@@ -1143,6 +1235,8 @@ start_write:
                 x = xn;
             }
         }
+        if (blockmode && b->part_writer != NULL && single_part && bytes != 0)
+            blk_coalesce_part(b, j, prev, older, running, &tail, &bytes, &n, limit, dead, batch_part);
         if (b->part_writer != NULL)
             for (struct blk_job *m = j; m != NULL; m = m->batch_next)
                 (void)blk_part_access(b, m, j, 1);
@@ -2328,8 +2422,8 @@ dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
     if (be == NULL)
         return LKL_EINVAL;
     if (be->request == NULL || be->capacity == 0 || (be->capacity & 511) != 0 ||
-        (be->stripe_parts != 0 && be->part_at == NULL) ||
-        (be->stripe_parts == 0 && be->part_at != NULL) ||
+        (be->stripe_parts != 0 && (be->part_at == NULL || be->part_off == NULL)) ||
+        (be->stripe_parts == 0 && (be->part_at != NULL || be->part_off != NULL)) ||
         nqueues == 0 || nqueues > LKL_BOOT_MAX_CPUS) {
         if (be->release != NULL)
             be->release(be->ctx);
