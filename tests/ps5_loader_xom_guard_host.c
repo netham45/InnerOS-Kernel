@@ -23,7 +23,7 @@ static const uint64_t PROC = UINT64_C(0xffff800000010000), VM = UINT64_C(0xffff8
 static unsigned text_reads, flights, marks, notifies, walks;
 static char last_mark[64], last_flight[64], last_notice[256];
 static uint64_t mark_a, mark_b;
-static int xo_all, walk_fail, nonpresent, vmspace_fail;
+static int xo_all, walk_fail, nonpresent, vmspace_fail, hv_state;  /* hv_state: 0 defeat completed, 1 oracle absent, 2 armed (no resume), 3 AP failed */
 static uint64_t xo_only_va;                      /* when non-zero: only the leaf of this page is execute-only */
 
 static void mark(const char *name, uint64_t a, uint64_t b) { snprintf(last_mark, sizeof(last_mark), "%s", name); mark_a = a; mark_b = b; ++marks; }
@@ -40,11 +40,28 @@ void notifyf(const char *fmt, ...)
 uint32_t kernel_get_fw_version(void) { return UINT32_C(0x10600006); }
 intptr_t kernel_get_proc(pid_t pid) { return pid == 0 ? (intptr_t)PROC : 0; }
 
+/* byepervisor's post-resume proof in the data cave (hv_1060.c check_results): oracle[8] at +0x440, stash[7] at +0x3400, armed state at +0x3000. */
+static int cave_read(uint64_t addr, void *destination, size_t count)
+{
+    const uint64_t cave = TEXT + 0x2AE3000ull;
+    uint64_t oracle[8] = { 0x454e544552454431ull, 0x31454b4952545356ull, 0, 0x444f4e452d415031ull, 0, 0, 16, 16 };
+    uint64_t stash[7] = { 0, 0, 1, 16, 0, 16, 16 }, state = 0;
+    if (hv_state == 1) memset(oracle, 0, sizeof(oracle));
+    if (hv_state == 2) { oracle[3] = 0; state = 0x493950524f444152ull; }
+    if (hv_state == 3) stash[6] = 15;
+    if (addr == cave + 0x440 && count == sizeof(oracle)) memcpy(destination, oracle, count);
+    else if (addr == cave + 0x3400 && count == sizeof(stash)) memcpy(destination, stash, count);
+    else if (addr == cave + 0x3000 && count == sizeof(state)) memcpy(destination, &state, count);
+    else return -1;
+    return 0;
+}
+
 int32_t kernel_copyout(intptr_t source, void *destination, size_t count)
 {
     const uint64_t addr = (uint64_t)source;
     uint64_t value;
     if (addr >= TEXT && addr < TEXT + TEXT_BYTES) { ++text_reads; return -1; }      /* a text read must never be attempted */
+    if (addr >= TEXT + 0x2AE3000ull && addr < TEXT + 0x2AE3000ull + 0x4000) return cave_read(addr, destination, count);
     if (addr == PROC + ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_KABI_OFFSET_PROC_P_VMSPACE)) { if (vmspace_fail) return -1; value = VM; }
     else if (addr == VM + ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_HELPERS_VM_MAP_PMAP)) value = PMAP;
     else if (addr == PMAP + ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_PS5_OFF_PMAP_PM_PML4)) value = UINT64_C(0xffff800000100000);
@@ -74,7 +91,7 @@ static void reset(void)
     text_reads = flights = marks = notifies = walks = 0;
     last_mark[0] = last_flight[0] = last_notice[0] = 0;
     mark_a = mark_b = 0;
-    xo_all = walk_fail = nonpresent = vmspace_fail = 0;
+    xo_all = walk_fail = nonpresent = vmspace_fail = hv_state = 0;
     xo_only_va = 0;
 }
 
@@ -126,6 +143,13 @@ int main(void)
     assert(loader_xom_text_ok(TEXT + 0x2b6a38) == 0 && !strcmp(last_mark, "xom-guard-fail-address") && mark_b == TEXT + 0x2b6a38);
     reset(); walk_fail = 1;
     assert(loader_xom_text_ok(TEXT + 0x2b6a38) == 0);
+
+    /* 5b. readable-looking PTEs are not enough: byepervisor must have completed its post-resume check (oracle DONE, 16/16 VMCBs, armed state cleared) */
+    for (int s = 1; s <= 3; ++s) {
+        reset(); hv_state = s;
+        assert(loader_xom_guard(-1) == LOADER_XOM_STATUS_ACTIVE && !strcmp(last_mark, "xom-guard-hv-not-defeated"));
+        assert(walks == 0 && text_reads == 0 && notifies == 1 && strstr(last_notice, "not completed this boot"));
+    }
 
     /* 6. the statuses cannot collide with the loader's existing ones */
     assert(LOADER_XOM_STATUS_ACTIVE == 75 && LOADER_XOM_STATUS_UNKNOWN == 76);
