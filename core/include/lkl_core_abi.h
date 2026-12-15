@@ -328,10 +328,22 @@ struct lkl_ctl_balloon_args {
 };
 
 /* --- RAMMAP (LKL_CTL_RAMMAP) -----------------------------------------
- * MAP:   the segments (guest RAM byte offsets = the `physical_offset` space the projector uses, 16 KiB aligned, lengths multiples of 16 KiB, every 16 KiB group a physically
- *        consecutive, 16 KiB-aligned owner) are mapped back to back at `va` (16 KiB aligned, unmapped) in the CALLING process, read-only unless LKL_RAMMAP_F_WRITE.  All or nothing.
- *        Needs the guest RAM reserved: that happens INSIDE the BOOT call (lkl_host_ram_reserve, before the guest kernel starts); before it MAP is ENXIO (6).  The mapping is the app's view of memory the GUEST owns: whatever Linux does with those pages is visible, nothing is copied.
- * UNMAP: remove exactly the mapping that was made at `va` (whole range).  HALT and the process-exit handler remove every mapping that is still there BEFORE the guest's RAM is released.
+ * The BOUND controller process (the one whose process_exit handler is registered; EPERM from any other) maps guest RAM into ITS OWN address space at 4 KiB granularity through page tables the core owns
+ * (docs/PS5_OWNED_PAGE_TABLES.md): no 16 KiB rounding, no owner-contiguity rule, no Sony pmap_enter / pmap_remove.  Needs the guest RAM reserved: that happens INSIDE the BOOT call (lkl_host_ram_reserve, before the
+ * guest kernel starts); before it everything but QUERY / QUIESCE is ENXIO (6).  The mapping is the app's view of memory the GUEST owns: whatever Linux does with those pages is visible, nothing is copied.
+ * WINDOW_OPEN:  `va` = a 1 GiB-aligned GiB of the caller's address space that the caller has GIVEN BACK (munmap of the reservation) and that nothing else holds: the core inserts its OWN object-less NONE/NONE vm entry over
+ *        it (a range that is still held is EEXIST, nothing changes), so nothing can take the range, mprotect / madvise / fork cannot reach Sony's pmap through it and a fault in an untouched gap fails instead of entering
+ *        a Sony page into our tables.  The caller never touches the range again (no munmap / mremap).  The entry is dropped at WINDOW_CLOSE, process exit and FINI and is parked, not released, across HALT.  The caller also
+ *        keeps a live mapping of its own in the same 512 GiB beside the window (Sony frees a PDP page whose own entries have gone).  The core checks that the GiB's PDPE is EMPTY (EEXIST) and that another entry of the
+ *        PDP page is live (ENOENT), then points that PDPE at a page directory it owns, taken from the page-table reserve (ENOMEM when it is empty; EOPNOTSUPP when no Sony table entry of a level has been seen yet to copy
+ *        the flag bits from).  At most LKL_RAMMAP_MAX_WINDOWS windows are open at once (ENOMEM beyond).
+ * WINDOW_CLOSE: `va` = the base of an open window (ENOENT otherwise).  The PDPE is put back to empty, invalidated on every CPU, and the window's tables are freed; every mapping inside the window goes with it.
+ * MAP:   the segments (guest RAM byte offsets = the `physical_offset` space the projector uses, 4 KiB aligned, lengths multiples of 4 KiB, any frames: they need not be adjacent or aligned) are mapped back to back at `va`
+ *        (4 KiB aligned, inside ONE open window, nothing mapped there) in the calling process, read-only unless LKL_RAMMAP_F_WRITE: write-back, user, unmanaged, never executable.  All or nothing; EEXIST when a page of the range is
+ *        mapped already, ENOENT when no open window of the caller holds the range, ENOMEM when the byte budget (the mapped bytes of every call together: REAL bytes, LKL_RAMMAP_MAX_BYTES) or the call table or the page-table
+ *        reserve cannot take it.  One call may carry LKL_RAMMAP_MAX_SEGS segments.
+ * UNMAP: remove exactly the mapping that was made at `va` (whole range; the page tables it leaves empty are freed).  HALT and the process-exit handler close every window BEFORE the guest's RAM is released and before
+ *        Sony can tear the process's address space down.
  * QUERY: counters only; `quiesce` (out) = the barrier state below.
  * QUIESCE barrier (PS5; docs/PS5_ZERO_STAGING_BACKING.md "HALT barrier"): the app that serves the guest's in-place backing (gpud) cannot be seen by the core, but HALT must not revoke the mappings while one of its
  * workers may still be inside a transfer through them.  ARM (once, after its self-test passed) registers the calling process.  From then on, while HALT is about to release the guest's RAM and that
@@ -345,13 +357,17 @@ struct lkl_ctl_balloon_args {
 #define LKL_RAMMAP_QUIESCE_ARM  4u
 #define LKL_RAMMAP_QUIESCE_DONE 5u
 #define LKL_RAMMAP_QUIESCE_FAIL 6u
+#define LKL_RAMMAP_WINDOW_OPEN  7u
+#define LKL_RAMMAP_WINDOW_CLOSE 8u
 #define LKL_RAMMAP_Q_ARMED      1u
 #define LKL_RAMMAP_Q_REQUESTED  2u
 #define LKL_RAMMAP_Q_DONE       4u
 #define LKL_RAMMAP_Q_FAILED     8u
 #define LKL_RAMMAP_F_WRITE    0x1u
-#define LKL_RAMMAP_F_DONATED  0x2u   /* MAP: the VA range must hold NO page-table entry at all (a vm entry that was never touched, e.g. fresh anonymous memory, qualifies; any PTE or 2 MiB leaf = EEXIST, nothing is replaced or demoted).  The segment offsets index the DONATED runs (concatenated in donation order) instead of guest RAM; needs no BOOT, refused (ENXIO) once a guest exists.  A fixture for GPU-access oracles of raw-pmap windows (nothing may be using that memory) */
 #define LKL_RAMMAP_MAX_SEGS   64u
+#define LKL_RAMMAP_MAX_WINDOWS 4u                  /* open windows at once (4 GiB of VA); the byte budget below is what bounds the memory */
+#define LKL_RAMMAP_WINDOW_BYTES (1ull << 30)
+#define LKL_RAMMAP_MAX_BYTES  (1ull << 30)         /* real bytes mapped at once, all calls together */
 struct lkl_rammap_seg {
     lkl_u64 frame_off;
     lkl_u64 len;
@@ -363,9 +379,11 @@ struct lkl_ctl_rammap_args {
     lkl_u32 count;                  /* MAP: segments used */
     lkl_u64 va;
     struct lkl_rammap_seg seg[LKL_RAMMAP_MAX_SEGS];
-    lkl_u64 mapped_bytes;           /* out: bytes the caller's mappings hold now (all callers) */
-    lkl_u32 nmaps;                  /* out: live mappings */
+    lkl_u64 mapped_bytes;           /* out: real bytes the live mappings hold now (all callers) */
+    lkl_u32 nmaps;                  /* out: live mappings (calls) */
     lkl_u32 quiesce;                /* out: LKL_RAMMAP_Q_* (the barrier state) */
+    lkl_u32 nwindows;               /* out: open windows */
+    lkl_u32 pt_pages;               /* out: page-table pages the open windows hold */
 };
 
 /* --- DMEMPOOL (LKL_CTL_DMEMPOOL) -------------------------------------

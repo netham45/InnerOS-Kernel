@@ -233,7 +233,7 @@ static int op_rammap(void *td, void *arg, unsigned cf)
     e = get_args(cf, arg, &a, sizeof(a));
     if (e)
         return e;
-    if (a.cmd < LKL_RAMMAP_MAP || a.cmd > LKL_RAMMAP_QUIESCE_FAIL || (a.flags & ~(LKL_RAMMAP_F_WRITE | LKL_RAMMAP_F_DONATED)) != 0 || (a.cmd == LKL_RAMMAP_MAP && (a.count == 0 || a.count > LKL_RAMMAP_MAX_SEGS)))
+    if (a.cmd < LKL_RAMMAP_MAP || a.cmd > LKL_RAMMAP_WINDOW_CLOSE || (a.flags & ~LKL_RAMMAP_F_WRITE) != 0 || (a.cmd == LKL_RAMMAP_MAP && (a.count == 0 || a.count > LKL_RAMMAP_MAX_SEGS)))
         return LKL_EINVAL;
     e = lkl_target_rammap_ctl(td, &a);
     if (c_out(cf, &a, arg, sizeof(a)) != 0 && e == 0)

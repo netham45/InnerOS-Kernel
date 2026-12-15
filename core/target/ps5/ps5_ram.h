@@ -5,8 +5,8 @@
  * walks the donor's pmap, accepts only memory it can prove is plain, unmanaged, write-back, writable, 16 KiB-aligned physical memory that the kernel's own
  * page allocator does not own, records the physical runs, and from then on BOOT takes the guest's RAM from them (host_mem.c through the
  * lkl_target_ram_* hooks below) instead of from the page allocator.  The runs are mapped into the core's KVA arena with the physical-range mapper
- * (0x8f2d80, 2 MiB leaves where aligned: a 12 GiB arena must not cost 6144 page-table pages from Sony's fixed pool) and into endpoint pmaps with a
- * scratch vm_page descriptor (mm_proj_target.inc); no vm_page exists for donated memory.
+ * (0x8f2d80, 2 MiB leaves where aligned: a 12 GiB arena must not cost 6144 page-table pages from Sony's fixed pool) and into endpoint pmaps, frame by frame, through page tables the core owns
+ * (ps5_ownpt.h, mm_proj_target.inc); no vm_page exists for donated memory and none is needed.
  *
  * Lifetime (user ruling 2026-11-20): the guest lives and dies with the donor app.  HALT releases the arena mappings (lkl_target_ram_give_back) and
  * the table is emptied by LKL_RAM_RETURN or by the core's process-exit handler (ps5_exit.c), always BEFORE the kernel frees the app's direct memory.
@@ -15,6 +15,7 @@
 #define PS5_RAM_H
 
 #include "ps5_abi.h"
+#include "lkl_core_abi.h"
 
 #define PS5_RAM_MAX_RUNS    256u    /* a self-donation of 64 MiB in 1 MiB chunks used 64; 12 GiB in 2-256 MiB direct-memory runs needs far fewer */
 #define PS5_RAM_MAX_EXTENTS 16u
@@ -73,10 +74,6 @@ const struct ps5_ram_run *ps5_ram_runs(unsigned *n);
 /* Pure: is [pa, pa+bytes) inside a range the page allocator owns (any valid domain)?  1 = yes. */
 int ps5_ram_kernel_owns(ps5_u64 pa, ps5_u64 bytes);
 
-/* The scratch descriptor for pmap_enter: a copy of a real, unmanaged domain-0 descriptor with +0x30 = pa, on the CALLER's stack (`out` = 0x78 bytes).  0, or 12 if no template could be made. */
-#define PS5_DESC_BYTES 256u /* storage capacity, not a firmware descriptor size */
-ps5_u32 ps5_ram_desc_bytes(void);
-int ps5_ram_scratch_desc(void *out, ps5_u64 pa);
 /* Resolve recorded metadata for a reserved 16 KiB guest group. Not a lend or GPU grant. */
 int ps5_ram_sdk_lookup(ps5_u64 guest_off, ps5_u64 *sdk_offset, ps5_u64 *pa);
 /* Balloon ownership: frame_index is relative to lkl_ram_frame, in 4 KiB units.
@@ -95,35 +92,41 @@ void ps5_ram_balloon_quiesce_begin(void);
 ps5_u64 ps5_ram_balloon_reclaim_off(void); /* UINT64_MAX when none */
 unsigned ps5_ram_balloon_lent_count(void);
 int ps5_ram_balloon_bound(void *td);
-/* pmap_enter of the 16 KiB group at physical `pa` into a user pmap through the scratch descriptor (same prot semantics as ps5_mm_enter). */
-int ps5_ram_enter_pa(void *pmap, ps5_u64 va, ps5_u64 pa, ps5_u32 prot, ps5_u32 flags);
 
-/* ---- exports: guest RAM frames mapped into the CALLER's own address space (LKL_CTL_RAMMAP) -------------------------------------------------------- */
+/* ---- exports: guest RAM frames mapped into the CALLER's own address space at 4 KiB granularity, through page tables the core owns (LKL_CTL_RAMMAP; ps5_ownpt.h, docs/PS5_OWNED_PAGE_TABLES.md) ---------------- */
 #define PS5_RAM_MAX_EXPORTS 32768u   /* one slot per RAMMAP call (a 40-byte record in a static table + a 4-byte hash bucket per 2 slots: 1.4 MiB of blob bss); 2x GPU_RES_MAX, so every live resource can hold two calls.  Every slot operation is O(1) */
-/* Hard cap on the bytes of guest RAM mapped into the controller's address space at once (all exports together): a map beyond it is E_NOMEM.  Each 2 MiB of a densely packed window costs one page-table
- * page (the guest's backing is packed back to back by the exporter), so this bounds the page-table cost to 512 pages; the pool's own floor (ps5_ptpool_check) still applies on top. */
-#define PS5_RAM_EXPORT_MAX_BYTES (1ull << 30)
+/* Hard cap on the REAL bytes of guest RAM mapped into the controller's address space at once (the sum of the 4 KiB pages of every live call): a map beyond it is E_NOMEM.  The page-table cost is the reserve's, one table
+ * page per touched 2 MiB of a window plus the window's page directory; the reserve's own slack (ps5_ptres_claim) still applies on top. */
+#define PS5_RAM_EXPORT_MAX_BYTES LKL_RAMMAP_MAX_BYTES
 extern ps5_u64 ps5_ram_export_cap;      /* = PS5_RAM_EXPORT_MAX_BYTES; a variable only so the host test can lower it */
 struct ps5_ram_seg {
-    ps5_u64 frame_off;      /* byte offset into guest RAM (the projector's physical_offset space) */
-    ps5_u64 len;
+    ps5_u64 frame_off;      /* byte offset into guest RAM (the projector's physical_offset space), 4 KiB aligned */
+    ps5_u64 len;            /* a nonzero multiple of 4 KiB */
 };
-/* Map the segments back to back at `va` in `pmap` (read-only, or R|W with prot 3).  `vm` is the owning vmspace, reference-counted by the caller for the mapping's life (given back
- * by ps5_ram_export_unmap / ps5_ram_revoke_exports through the kernel import vmspace_free).  All or nothing.  0 or a positive errno (22 args / frames not owner-shaped, 17 va already
- * mapped, 12 table full, 16 busy, 6 ENXIO no RAM). */
-int ps5_ram_export_map(void *pmap, void *vm, ps5_u64 va, const struct ps5_ram_seg *seg, unsigned n, unsigned prot, int donated);   /* donated: seg offsets are into the DONATED runs (no-guest fixture) */
+/* Open a window: the 1 GiB at `va` (1 GiB aligned) of `pmap`, whose PDPE becomes ours (ps5_own_install).  `vm` is the owning vmspace, reference-counted by the caller for the window's life (given back by ps5_ram_window_close /
+ * ps5_ram_revoke_exports through the kernel import vmspace_free, AFTER the PDPE is restored).  0 or a positive errno (22 args, 6 ENXIO no guest RAM, 17 already open or the PDPE is not empty, 2 no PDP page / no anchor
+ * beside the window, 12 no table page / no free window slot, 16 busy). */
+int ps5_ram_window_open(void *pmap, void *vm, ps5_u64 va);
+/* Restore the PDPE, invalidate it on every CPU, free the window's tables and every mapping slot inside it.  0, or 2 (no such window). */
+int ps5_ram_window_close(void *pmap, ps5_u64 va);
+/* Map the segments back to back at `va` (4 KiB aligned) inside one open window of `pmap` (read-only, or R|W with prot 3).  All or nothing.  0 or a positive errno (22 args, 2 no open window holds the range, 17 a page of it
+ * is mapped, 12 slot table / byte budget / page tables full, 16 busy, 6 ENXIO no RAM). */
+int ps5_ram_export_map(void *pmap, ps5_u64 va, const struct ps5_ram_seg *seg, unsigned n, unsigned prot);
 /* Remove the mapping made at va in that pmap (whole).  0, or 22 (none there). */
 int ps5_ram_export_unmap(void *pmap, ps5_u64 va);
-/* Remove every live export (idempotent): HALT (host_mem release) and the process-exit handler. */
+/* Close every window (idempotent): HALT (host_mem release), RETURN, the page-table reserve's removal and the process-exit handler: strictly before the reserve, the guest's RAM or the process's address space goes. */
 void ps5_ram_revoke_exports(void);
 void ps5_ram_quiesce_skip(int on);       /* the controller is exiting (the process-exit handler): HALT's RAMMAP barrier must not wait for it */
 void ps5_ram_quiesce_reset(void);        /* host tests / re-init: forget the armed process */
 void ps5_ram_export_totals(ps5_u64 *bytes, unsigned *n);
-int ps5_ram_exports_live(void);          /* number of live RAMMAP windows (the device's lkl_host_ram_exports_live) */
+void ps5_ram_window_totals(unsigned *windows, unsigned *pt_pages);
+int ps5_ram_exports_live(void);          /* number of live RAMMAP mappings (the device's lkl_host_ram_exports_live) */
 
 /* ---- F5: what must be true after a donor's death (or any HALT) --------------------------------------------------------------------------------------- */
 /* After the exit handler's HALT: revoke exports, forget the donation table (when HALT succeeded) and free self-donated pages, then audit. */
 void ps5_ram_exit_cleanup(int halt_errno);
+/* End the parking of the RAMMAP windows' vm entries and vmspace references that a HALT leaves in place (so the caller's VA is never free between two boots): process exit and FINI. */
+void ps5_ram_drop_parked(void);
 /* ps5_exit.c registers who counts as BOUND (the process whose process_exit handler is registered); NULL = nobody: LKL_RAM_F_DMAP donations are refused (errno 13). */
 void ps5_ram_set_bound_check(int (*is_bound)(void *proc));
 /* Read-only audit, one ring line: no RAM taken, no live export, every kernel arena region the donation ever mapped is gone from the kernel pmap, no projector attached.  Returns the problem count. */

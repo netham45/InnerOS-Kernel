@@ -7,6 +7,7 @@
 #include "lkl_kimports.h"
 #include "lkl_host.h"
 #include "ps5_ram.h"
+#include "ps5_ownpt.h"
 #include "ps5_pri.h"
 #include <stddef.h>
 
@@ -177,6 +178,18 @@ static void ps5_exit_handler(void *arg, void *proc)
     __atomic_store_n(&ex.ran, e == 0 ? 1u : 2u, __ATOMIC_RELEASE);
     __atomic_sub_fetch(&ex.inside, 1, __ATOMIC_SEQ_CST);
 }
+/* The controller's own pmap holds live Sony page tables: the flag bits of the tables the core hangs in its own address spaces are copied from them (ps5_ownpt.h).  Not in the host tests: their fake process has no vmspace. */
+static void learn_controller(void *proc)
+{
+#ifndef PS5_HOST_TEST
+    void *vm = *(void **)((char *)proc + ps5_fw(PS5_FW_KABI_OFFSET_PROC_P_VMSPACE));
+
+    if (vm != NULL)
+        ps5_own_learn((char *)vm + ps5_fw(PS5_FW_KABI_OFFSET_VMSPACE_VM_PMAP));
+#else
+    (void)proc;
+#endif
+}
 
 int ps5_exit_bind(const struct ps5_bases *b, void *td)
 {
@@ -201,6 +214,7 @@ int ps5_exit_bind(const struct ps5_bases *b, void *td)
         __atomic_store_n(&ex.armed, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&ex.controller, proc, __ATOMIC_RELEASE);
         lkl_printf("ps5: process_exit handler re-bound to process %p (the previous controller exited)\n", proc);
+        learn_controller(proc);
         return 0;
     }
     proc = *(void **)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC));
@@ -219,6 +233,7 @@ int ps5_exit_bind(const struct ps5_bases *b, void *td)
     ex.bound = 1;
     ps5_ram_set_bound_check(ps5_exit_is_controller);
     lkl_printf("ps5: process_exit handler bound to process %p (priority %#x)\n", proc, (unsigned)PS5_EXIT_PRIORITY);
+    learn_controller(proc);
     return 0;
 }
 
@@ -249,6 +264,7 @@ int ps5_exit_unbind(const struct ps5_bases *b, unsigned timeout_ms)
     unsigned waited;
     void *list;
 
+    ps5_ram_drop_parked();                                          /* FINI: no handler will fire for this controller any more, so nothing may stay parked (a vm entry and a vmspace reference per RAMMAP window) */
     if (!ex.bound) {                                                /* never bound: only a handler still running matters (none can: it needs the registration) */
         for (waited = 0; __atomic_load_n(&ex.inside, __ATOMIC_SEQ_CST) != 0; waited++) {
             if (waited >= timeout_ms)

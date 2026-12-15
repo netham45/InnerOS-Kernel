@@ -211,41 +211,6 @@ ps5_u32 ps5_pt_need_split(void *pmap, ps5_u64 va, ps5_u64 bytes, int leaf, ps5_u
     return need;
 }
 
-ps5_u32 ps5_pt_upper_present(void *pmap, ps5_u64 va, ps5_u64 bytes)
-{
-    const struct ps5_mm_raw *r = ps5_mm_raw_get();
-    volatile ps5_u64 *pml4, *pdp;
-    ps5_u64 a, end, prev = ~0ull, e;
-    ps5_u32 n = 0;
-
-    if (!pmap || !bytes || va + bytes < va)
-        return 0;
-#ifdef LKL_SMP
-    r->mtx_lock((char *)pmap + PS5_PMAP_LOCK_WORD, 0, 0, 0);
-#endif
-    pml4 = *(volatile ps5_u64 *const *)((char *)pmap + PS5_PMAP_PML4);
-    if (pml4) {
-        end = va + bytes;
-        for (a = va & ~(GIB - 1); a < end; a += GIB) {
-            e = ld64((ps5_u64)(unsigned long)&pml4[(a >> 39) & 0x1ff]);
-            if (!present(e))
-                continue;
-            if (prev != (a >> 39)) {
-                n++;
-                prev = a >> 39;
-            }
-            pdp = (volatile ps5_u64 *)r->dmap(e & PS5_PTE_FRAME);
-            e = ld64((ps5_u64)(unsigned long)&pdp[(a >> 30) & 0x1ff]);
-            if (present(e) && !(e & PS5_PTE_PS))
-                n++;
-        }
-    }
-#ifdef LKL_SMP
-    r->mtx_unlock((char *)pmap + PS5_PMAP_LOCK_WORD, 0, 0, 0);
-#endif
-    return n;
-}
-
 ps5_u32 ps5_pt_need(void *pmap, ps5_u64 va, ps5_u64 bytes, int leaf)
 {
     ps5_u32 up, pt = ps5_pt_need_split(pmap, va, bytes, leaf, &up);
@@ -363,24 +328,15 @@ int ps5_ptpool_claim(ps5_u32 need)
     return pool0_claim(need, 0);
 }
 
-extern int ps5_ptx_reclaim_any(void) __attribute__((weak));           /* mm_proj_target.inc: evict one other guest projection window */
-
 int lkl_target_kva_claim(unsigned long long bytes, unsigned *pages)
 {
     const ps5_u64 need = bytes == 0 ? 0 :
         (bytes / LEAF_2M) * PS5_KVA_GROWTH_PERMILLE / 1000 + PS5_KVA_GROWTH_FIXED;
-    int err, tries;
 
     if (need > 0xffffffffu)
         return 12;
     *pages = (ps5_u32)need;
-    /* Thread stacks and shared-memory windows used to fail outright here while guest projections
-     * (disposable: they refault) held the pool; the guest then OOM-killed steamwebhelper and Path of
-     * Exile 2's vkCreateInstance failed.  Evict guest windows until the claim fits or none is left. */
-    for (tries = 0; (err = pool0_claim(*pages, 1)) != 0 && tries < 64; tries++)
-        if (ps5_ptx_reclaim_any == 0 || !ps5_ptx_reclaim_any())
-            break;
-    return err;
+    return pool0_claim(*pages, 1);                       /* the guest's own tables live in the page-table reserve, never in this pool: nothing of the guest's is left to evict for it */
 }
 
 void ps5_ptpool_drop(ps5_u32 need)
@@ -417,13 +373,12 @@ static void memset_zero_stats(struct lkl_mm_stats *m)
 }
 
 /* The periodic `ps5: stats` ring line (host_timer.c, every LKL_TARGET_STATS_PERIOD_NS): counters only, no lock, no kernel memory read (the pool numbers are the guard's last walk). */
-extern void lkl_mm_leaf_counts(ps5_u32 out[4]) __attribute__((weak));      /* mm_proj_target.inc: 2 MiB leaf counters (absent where no projector is linked) */
+extern void lkl_mm_leaf_counts(ps5_u32 out[2]) __attribute__((weak));      /* mm_proj_target.inc: 2 MiB leaf counters (absent where no projector is linked) */
 
 extern void ps5_lease_stats_line(void) __attribute__((weak));       /* ps5_lease_stats.c: the lease-phase lines (absent in host builds that do not link it) */
 extern void lkl_net_icmp_line(void) __attribute__((weak));          /* core/net/net_icmp.inc: the ICMP echo proxy counters (absent unless LKL_TARGET_NET_ICMP; silent until a counter moved) */
 extern void lkl_net_socket_line(void) __attribute__((weak));        /* socket-table occupancy and separate registry/native fd pressure */
 extern void lkl_proc_steps_line(void) __attribute__((weak));        /* core/proc/proc_start.c: LKL_PROC_STEPS counters (writes nothing while the knob is off; absent in host builds without core/proc) */
-extern ps5_u32 ps5_ptx_upper_total(void) __attribute__((weak));     /* mm_proj_target.inc: domain-0 upper tables held by guest projections */
 
 void lkl_target_stats_line(void)
 {
@@ -439,19 +394,18 @@ void lkl_target_stats_line(void)
         ps5_ptpool_stats_get(&p);
         lkl_printf("ps5: stats: ptpool last_free=%u min_free=%u checks=%u refused=%u granted=%u walks=%u\n",
                    p.last_free, p.min_free, p.checks, p.refused, p.granted_pages, p.walks);
-        lkl_printf("ps5: stats: ptguard domain0_fallback=%u unreadable=%u reserve_eagain=%u upper_refused=%u guest_upper=%u\n",
-                   p.domain0_fallback, p.guard_unreadable, p.reserve_exhausted, p.upper_refused,
-                   ps5_ptx_upper_total != 0 ? ps5_ptx_upper_total() : 0);
+        lkl_printf("ps5: stats: ptguard domain0_fallback=%u unreadable=%u reserve_eagain=%u\n",
+                   p.domain0_fallback, p.guard_unreadable, p.reserve_exhausted);
     }
     lkl_printf("ps5: stats: mm attached=%llu live=%llu map_rw=%llu map_ro=%llu unmap=%llu/%llu prot=%llu shortage=%llu naps=%llu err=%llu\n", (unsigned long long)ms.attached,
                (unsigned long long)ms.vmproj_live, (unsigned long long)ms.map_rw, (unsigned long long)ms.map_ro, (unsigned long long)ms.unmap_calls, (unsigned long long)ms.unmap_pages,
                (unsigned long long)ms.protect_calls, (unsigned long long)ms.map_shortage, (unsigned long long)ms.map_backoff_naps, (unsigned long long)ms.errors);
     if (lkl_mm_leaf_counts != 0) {
-        ps5_u32 lc[4];
+        ps5_u32 lc[2];
 
         lkl_mm_leaf_counts(lc);
-        if (lc[0] != 0 || lc[1] != 0 || lc[2] != 0 || lc[3] != 0)      /* only once a 2 MiB leaf was ever asked for: map2m installed / refused ineligible / dropped whole / windows cleared first */
-            lkl_printf("ps5: stats: leaf map2m=%u ineligible=%u dropped=%u cleared=%u\n", lc[0], lc[1], lc[2], lc[3]);
+        if (lc[0] != 0 || lc[1] != 0)                                   /* only once a 2 MiB leaf was ever asked for: map2m installed / refused ineligible */
+            lkl_printf("ps5: stats: leaf map2m=%u ineligible=%u\n", lc[0], lc[1]);
     }
     if (ps5_ptres_active()) {
         struct ps5_ptres_stats rs;
@@ -708,11 +662,6 @@ void ps5_ptres_exhausted(void)
     __atomic_add_fetch(&st.reserve_exhausted, 1, __ATOMIC_RELAXED);
 }
 
-void ps5_ptpool_upper_refused(void)
-{
-    __atomic_add_fetch(&st.upper_refused, 1, __ATOMIC_RELAXED);
-}
-
 
 #ifdef LKL_SMP
 static int ptres_room(ps5_u32 need, int claim)
@@ -911,6 +860,93 @@ int ps5_ptres_remove(void)
     __atomic_store_n(&X.installed, 0, __ATOMIC_RELEASE);
 #endif
     return 0;
+}
+
+/* ---- table pages for page tables that WE own (ps5_ownpt.c) ------------------------------------------------------------------------------------------------- */
+
+/* The node of reserve page `pa`, or 0 (no reserve, outside it, not 4 KiB aligned).  X is stable while any page is out: ps5_ptres_remove refuses until every page is back. */
+static volatile ps5_u64 *res_node(ps5_u64 pa)
+{
+    ps5_u64 idx;
+
+    if (!__atomic_load_n(&X.installed, __ATOMIC_ACQUIRE) || pa < X.pages_pa || ((pa - X.pages_pa) & 4095ull) != 0)
+        return 0;
+    idx = (pa - X.pages_pa) >> 12;
+    if (idx >= X.pages)
+        return 0;
+    return (volatile ps5_u64 *)(X.nodes_va + idx * PS5_PT_NODE_BYTES);
+}
+
+volatile ps5_u64 *ps5_ptres_page_count(ps5_u64 pa)
+{
+    volatile ps5_u64 *n = res_node(pa);
+
+    return n != 0 ? &n[1] : 0;
+}
+
+int ps5_ptres_page_owned(ps5_u64 pa)
+{
+    volatile ps5_u64 *n = res_node(pa);
+
+    return n != 0 && __atomic_load_n(&n[2], __ATOMIC_ACQUIRE) == PS5_PTRES_OWN_TAG && __atomic_load_n(&n[0], __ATOMIC_ACQUIRE) == PS5_PTRES_OWN_LINK;
+}
+
+int ps5_ptres_page_get(ps5_u64 *pa)
+{
+    const struct ps5_mm_raw *r = ps5_mm_raw_get();
+    ps5_u64 rec, node, base, end, idx, p;
+    volatile ps5_u64 *w, *page;
+    unsigned i;
+
+    if (!ps5_ptres_active())
+        return 12;
+    rec = ext_rec();
+    r->mtx_lock((char *)(unsigned long)rec + PS5_PT_POOL_LOCK, 0, 0, 0);
+#ifdef LKL_SMP
+    if (!ps5_ptres_active() || X.closing) {
+        r->mtx_unlock((char *)(unsigned long)rec + PS5_PT_POOL_LOCK, 0, 0, 0);
+        return 12;
+    }
+#endif
+    base = X.nodes_va;
+    end = base + (ps5_u64)X.pages * PS5_PT_NODE_BYTES;
+    node = ld64(rec + PS5_PT_POOL_HEAD);
+    if (node == 0 || node < base || node >= end || ((node - base) % PS5_PT_NODE_BYTES) != 0) {
+        r->mtx_unlock((char *)(unsigned long)rec + PS5_PT_POOL_LOCK, 0, 0, 0);
+        return 12;
+    }
+    *(volatile ps5_u64 *)(rec + PS5_PT_POOL_HEAD) = ld64(node);
+    r->mtx_unlock((char *)(unsigned long)rec + PS5_PT_POOL_LOCK, 0, 0, 0);
+    idx = (node - base) / PS5_PT_NODE_BYTES;
+    p = X.pages_pa + idx * 4096ull;
+    w = (volatile ps5_u64 *)node;
+    w[0] = PS5_PTRES_OWN_LINK;                                  /* not a node pointer: Sony's own free of this page would overwrite it with the list link, which is how ps5_ptres_page_owned sees that Sony took it back */
+    w[1] = 0;
+    __atomic_store_n(&w[2], PS5_PTRES_OWN_TAG, __ATOMIC_RELEASE);
+    page = (volatile ps5_u64 *)r->dmap(p);
+    for (i = 0; i < 512; i++)
+        page[i] = 0;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    *pa = p;
+    return 0;
+}
+
+void ps5_ptres_page_put(ps5_u64 pa)
+{
+    const struct ps5_mm_raw *r = ps5_mm_raw_get();
+    volatile ps5_u64 *w = res_node(pa);
+    ps5_u64 rec;
+
+    if (w == 0 || !ps5_ptres_page_owned(pa))                    /* not ours any more (Sony freed it itself, or a second put): relinking it would duplicate it on the free list */
+        return;
+    w[1] = w[2] = w[3] = w[4] = w[5] = 0;                       /* the state the install gave every node: +0x2c = 0 (the allocator clears the page on demand), then the domain byte */
+    ((volatile unsigned char *)w)[pt_node_domain_off] = (unsigned char)PS5_PT_EXT_DOMAIN;
+    rec = ext_rec();
+    r->mtx_lock((char *)(unsigned long)rec + PS5_PT_POOL_LOCK, 0, 0, 0);
+    w[0] = ld64(rec + PS5_PT_POOL_HEAD);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    *(volatile ps5_u64 *)(rec + PS5_PT_POOL_HEAD) = (ps5_u64)(unsigned long)w;
+    r->mtx_unlock((char *)(unsigned long)rec + PS5_PT_POOL_LOCK, 0, 0, 0);
 }
 
 void ps5_ptres_stats_get(struct ps5_ptres_stats *out)

@@ -52,7 +52,7 @@ struct ps5_ptpool_stats {
     ps5_u32 granted_pages;                /* sum of the page needs the guard let through (an upper bound of what the core took) */
     ps5_u32 min_free;                     /* lowest free count any walk saw (0xffffffff: no walk yet) */
     ps5_u32 last_free;
-    ps5_u32 guard_unreadable, upper_refused, reserve_exhausted, domain0_fallback;
+    ps5_u32 guard_unreadable, reserve_exhausted, domain0_fallback;
 };
 
 /* ---- the private PT reserve (docs/PS5_PT_CAPACITY_DESIGN.md L0) -----------------------------------------------------------------------------------------
@@ -114,12 +114,24 @@ int ps5_ptres_active(void);
 /* 1 = the reserve has at least need + PS5_PTRES_SLACK free pages (a walk bounded by that many nodes); 0 = no reserve or not enough.  Counts a refusal when a reserve exists. */
 int ps5_ptres_room(ps5_u32 need);
 void ps5_ptres_exhausted(void);
-void ps5_ptpool_upper_refused(void);
 /* Number of free pages in the reserve (full walk under the record's mutex; samples and removal only).  ~0u when there is no reserve. */
 ps5_u32 ps5_ptres_free(void);
 /* Empty the record: every page must be back on the list (the caller released every pmap that allocated from it first).  0 = the record is empty again; 16 = pages are still in use, NOTHING changed except
  * that nothing new is lost (the record stays registered: retry). */
 int ps5_ptres_remove(void);
+/* ---- table pages of the reserve that Sony NEVER sees (ps5_ownpt.c; docs/PS5_RAMMAP_PMAP_ANALYSIS.md) -----------------------------------------------------------------
+ * A page taken here leaves Sony's free list (it is popped under the record's mutex exactly as the allocator 0x8f7460 would) and is zeroed; while it is out its node belongs to the caller: +8 = the caller's entry
+ * count (zero on return), +0x10 = PS5_PTRES_OWN_TAG.  Sony never reaches it (no pmap of Sony's points at it), so nothing of Sony's walks, counts or frees it.  A page returns with ps5_ptres_page_put, which
+ * relinks it at the head of the same record.  ps5_ptres_remove refuses while any page is out, so every owner releases its pages before the reserve goes. */
+#define PS5_PTRES_OWN_TAG 0x4f574e5054303031ull          /* "OWNPT001" */
+#define PS5_PTRES_OWN_LINK 0x4f574e5f4c4e4b31ull         /* "OWN_LNK1": node +0 of an owned page (a free node holds the list link there; a page Sony frees itself relinks the node and so stops being owned) */
+/* 0, or 12 (no reserve, the reserve is closing for removal, or it is empty).  *pa = the page's physical address (4 KiB aligned, inside the reserve). */
+int ps5_ptres_page_get(ps5_u64 *pa);
+void ps5_ptres_page_put(ps5_u64 pa);
+/* The entry counter of an owned page (node +8), or 0 when pa is not a page of the reserve. */
+volatile ps5_u64 *ps5_ptres_page_count(ps5_u64 pa);
+/* 1 = pa is a page of the reserve that a caller of ps5_ptres_page_get holds right now (the tag is set). */
+int ps5_ptres_page_owned(ps5_u64 pa);
 void ps5_ptres_stats_get(struct ps5_ptres_stats *out);
 
 void ps5_ptpool_bind(ps5_u64 text_base);
@@ -129,9 +141,6 @@ int ps5_ptpool_read(struct ps5_ptpool *out);
 /* Count missing PDP/PD/PT pages for [va, va+bytes) in `pmap`. With leaf != 0, whole 2 MiB ranges use large leaves; only partial ranges need PT pages. Existing large entries need nothing.
  * SMP walks under the native pmap lock; UP is lockless. The floor covers native allocations after the observation. */
 ps5_u32 ps5_pt_need(void *pmap, ps5_u64 va, ps5_u64 bytes, int leaf);
-/* Count present PDP/PD pages covering a user range (one PDP per 512 GiB,
- * one PD per GiB); release upper-table charges when mappings are removed. */
-ps5_u32 ps5_pt_upper_present(void *pmap, ps5_u64 va, ps5_u64 bytes);
 /* The same count, split by the pool domain it comes from: the return value is the PT-level pages (allocated from the domain in pmap+0x280: the private reserve when the pmap points at it), *upper the PDP + PD pages (always domain 0: the sites
  * 0x8e82ac / 0x8e93dc / 0x8f91dc / 0x8e53ad select the pmap domain only for pindex <= 0x3ffffff, the PD/PDP pindex ranges start at 0x4000000 and take edi = 0). */
 ps5_u32 ps5_pt_need_split(void *pmap, ps5_u64 va, ps5_u64 bytes, int leaf, ps5_u32 *upper);

@@ -58,7 +58,7 @@ def regenerate_baseline(tmp):
                         root/'tests/ps5_fw_filled_state_host.c')
         old_sources = [s for s in STAGED_SOURCES if s != 'core/target/ps5/ps5_ad_signal.c' and (
             s.startswith('core/target/ps5/ps5_ad_') or s in (
-                'core/target/ps5/ps5_mm_adapt.c', 'core/target/ps5/ps5_ram.c',
+                'core/target/ps5/ps5_mm_adapt.c', 'core/target/ps5/ps5_ram.c', 'core/target/ps5/ps5_ownpt.c', 'core/target/ps5/ps5_ptpool.c', 'core/target/ps5/mm_pte.c',
                 'core/target/ps5/ps5_sig_scratch.c', 'core/host/host_str.c'))]
         old_sources.append('core/target/ps5/ps5_pri.c')
         stubs = root/'tests/fw_baseline_stubs.c'
@@ -269,7 +269,7 @@ int main(int argc,char **argv) {
         # Reuse the staged host recipe, but link only sources the standalone table call needs.
         sources = [s for s in STAGED_SOURCES if s != 'core/target/ps5/ps5_ad_signal.c' and (
             s.startswith('core/target/ps5/ps5_ad_') or s in (
-                'core/target/ps5/ps5_mm_adapt.c','core/target/ps5/ps5_ram.c',
+                'core/target/ps5/ps5_mm_adapt.c','core/target/ps5/ps5_ram.c','core/target/ps5/ps5_ownpt.c','core/target/ps5/ps5_ptpool.c',
                 'core/target/ps5/mm_pte.c','core/target/ps5/ps5_sig_scratch.c','core/host/host_str.c'))]
         sources += ['core/target/ps5/ps5_pri.c', 'core/target/ps5/ps5_fw.c', 'core/target/ps5/ps5_cfi.c']
         stubs=tmp/'stubs.c'

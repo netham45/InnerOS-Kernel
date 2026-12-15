@@ -20,17 +20,15 @@ message, while the gpud accumulates them until the last chunk.
   are gone before BOOT, so **no user process has guest RAM mapped by default**: the server has to map what it uses.
 
 ## Translation: `LKL_CTL_RAMMAP` (op 18, already in the ABI; `core/include/lkl_core_abi.h`) and why it must be BOUNDED
-The calling thread's process receives frame ranges mapped back to back at a VA it names (16 KiB aligned, unmapped), read-only unless `LKL_RAMMAP_F_WRITE`; zero copy and coherent with the
-guest; at most 64 segments per call, all or nothing; 32768 live mappings; every 16 KiB group must be one physically consecutive owner. HALT and process exit remove every mapping first.
-* **Cost.** The pages are entered with 4 KiB PTEs into the CALLER's pmap, so every touched 2 MiB window costs one page-table page from Sony's pool (~3000 free, ~2600 after BOOT;
-  an empty free list is a kernel panic, docs/PS5_PT_CAPACITY_DESIGN.md). Mapping all of an 11 GiB guest would need ~5632 pages: it can never succeed.
-* **Guard (read from source, host-tested by `test_rammap_ptfloor` in tests/core_mm_ps5_host.inc).** `ps5_ram_export_map` calls `ps5_ptpool_check(pmap, va, total, 0)` on the caller's pmap BEFORE
-  the first page-table page is allocated (`ps5_pt_need` walks the live tree: PDP + PD + one PT per touched 2 MiB window) and returns ENOMEM when `free - need < floor` (1024, 512 with the
-  private PT reserve installed): no PTE, no table page, no vmspace reference kept, no export slot. Limits: the floor is a count of free nodes, not a reservation, and an unreadable pool struct turns
-  the guard OFF (it says so once in the ring); the app cannot read the pool, so its own hard cap is the first line (below).
+The calling thread's process receives frame ranges mapped at a VA it names (4 KiB aligned, inside a **window** it opened with `LKL_RAMMAP_WINDOW_OPEN`), read-only unless `LKL_RAMMAP_F_WRITE`; zero copy and coherent with the
+guest; at most 64 segments per call, all or nothing; 32768 live mappings; **any 4 KiB frame**: no owner, adjacency or 16 KiB rule. HALT and process exit remove every mapping (and window) first.
+* **Cost.** The pages are entered into page tables **the core owns** (a page directory hung off the window's PDPE, page tables below it), taken from the core's page-table reserve, never from Sony's pool: one PT page per touched
+  2 MiB, ~0.2% of the mapped bytes (docs/PS5_OWNED_PAGE_TABLES.md). Mapping all of an 11 GiB guest would need ~5632 table pages from a reserve of >= 24k pages, but the cap below (1 GiB of real bytes per process) is the first line.
+* **Guard (host-tested by `test_rammap_budget`, `test_rammap_owned`, `test_ownpt_core` in tests/core_mm_ps5_host.inc).** `ps5_ram_export_map` needs an open window whose PDPE is still ours (`verify`), takes `ps5_ptres_claim(need)` (need + 64 slack
+  pages must be free in the reserve) BEFORE the first table page is taken, and returns ENOMEM when it is not: no PTE, no table page, no export slot. A lost anchor (Sony replaced our PDPE) answers ENODEV and nothing is ever written through it.
 * **Real backing shapes.** The resources that matter are few big contiguous runs: the 66,355,200-byte Superposition resource has 10-36 entries; the whole live set at that time was ~840
-  entries / 91 MB. A later run had ~384 MiB live in 2364 entries (many small resources): the windows are therefore PACKED (below). The core has 32768 export slots and 64 segments per call; a resource
-  that does not fit the mapped-byte or page-table budget is REFUSED (the guest resource gets OUT_OF_MEMORY); there is no staging copy on the PS5 route.
+  entries / 91 MB. A later run had ~384 MiB live in 2364 entries (many small resources), and scattered 4 KiB runs were charged 4x under the old 16 KiB rule (33 MB -> 132 MB, 56 MB -> 226 MB, `response 0x1201` on ATTACH_BACKING): the budget now counts the bytes really backed. The core has 32768 export slots and 64 segments per call; a resource
+  that does not fit the mapped-byte or reserve budget is REFUSED (the guest resource gets OUT_OF_MEMORY); there is no staging copy on the PS5 route.
 
 ## Wire protocol (private vtest commands next to 0x100-0x108)
 * `GET_PARAM(0x10A1)` -> reply `[valid, value]`: `valid=1, value=1` only if the server implements `ATTACH_RUNS` AND its start-up RAMMAP self-test passed. **On the PS5 target (`LKL_TARGET_GPU_STAGING=0`) every other answer (`valid=0`, an old server) makes the core CLOSE the anchor connection: virgl is not offered (`ps5: gpu virgl: the server cannot take guest RAM in place ...`); the loader/compositor must not BOOT a virgl guest without a passed self-test.** The FreeBSD tier (`LKL_TARGET_GPU_STAGING=1`) keeps the staging path for old servers. **Every shipped gpud answers valid=0 until the self-test has run on the console.** The core asks once per anchor connection (`virgl_anchor_open`) and logs
@@ -48,18 +46,17 @@ guest; at most 64 segments per call, all or nothing; 32768 live mappings; every 
   The per-resource cap (1 GiB), the entry caps and the device-wide entry table apply to both.
 
 ## gpud side (`ps5/app/ps5wl_rammap.{h,c}`, host test `tests/ps5_rammap_host.py`) - a library, not yet wired into gpud
-* `ps5wl_rammap_selftest(ops, ram_bytes, &t)`: at gpud start, **before** it answers GET_PARAM(0x10A1) with 1: ONE 16 KiB segment only (read-only map + read + unmap; read-write map, atomic
+* `ps5wl_rammap_selftest(ops, &budget, ram_bytes, &t)`: at gpud start, **before** it answers GET_PARAM(0x10A1) with 1: opens a window and maps TWO scattered 4 KiB pages (guest frame 0 and the last frame; read-only map + read + unmap; read-write map, atomic
   fetch-or(0) on the first and last word, a second view of the same frame, both views agree, unmap both). Logs `ps5wl rammap: step N ...`; on any failure everything is unmapped and it logs
   `FAIL step=N ...: the caller must FAIL CLOSED (no BOOT of a virgl guest, there is no staging copy)`. It never writes a value of its own into guest memory.
-* `ps5wl_rammap_attach(ops, &budget, ram_bytes, runs, nruns, &res, iov)` at the last ATTACH_RUNS chunk: validates, rounds the runs out to 16 KiB groups, coalesces touching runs in order,
-  maps <= 64 segments per call, and returns `iov[i]` = the address of run i's first byte. **Packed VA:** every call of every resource is placed at the first free 16 KiB granule of ONE dense 2 GiB
-  VA arena (picked once, virtual only), so the page-table cost is the arena's touched footprint (live bytes / 2 MiB: ~192 pages for 384 MiB; 200 tiny scattered resources = 2 windows) instead of one window
-  per scattered run. A RAMMAP call that fails `EEXIST` (something else of the process lives there) blocks those granules for good and the next free range is used. **Budget** (process-wide,
-  `struct ps5wl_rammap_budget`, ~40 KB: allocate it): `PS5WL_RAMMAP_MAX_BYTES` 1 GiB (= the core's `PS5_RAM_EXPORT_MAX_BYTES`), `PS5WL_RAMMAP_MAX_LIVE_MAPS` 32000 (of the core's 32768 slots),
-  per-resource run count <= max(2, ceil(backing bytes / 4 KiB)) (at most 262144 for a 1 GiB backing), `PS5WL_RAMMAP_MAX_PT_PAGES` 512 touched arena windows; bytes/maps are checked BEFORE the first ctl call, the arena and page-table cap per call; the answer is -ENOMEM / -E2BIG (a refusal: the core
+* `ps5wl_rammap_attach(ops, &budget, ram_bytes, runs, nruns, &res, iov)` at the last ATTACH_RUNS chunk: validates, keeps every run at its own 4 KiB granularity (no rounding), coalesces touching runs in order,
+  maps <= 64 segments per call, and returns `iov[i]` = the address of run i's first byte. **Windows, not groups:** the library reserves one 3 GiB, 1 GiB-aligned VA range once (`sceKernelReserveVirtualRange`: two 1 GiB windows + one GiB that
+  holds an ordinary anchor mapping, so the PDP page stays alive), gives a window's GiB back (`ops->release`) just before its first `LKL_RAMMAP_WINDOW_OPEN`, and opens the windows lazily (the core inserts its own vm entry over the GiB and installs its own page directory at that PDPE; docs/PS5_OWNED_PAGE_TABLES.md). Every call of every
+  resource is placed at the first free 4 KiB page of an open window (a call never straddles two windows); a window the core refuses (EEXIST / ENOENT) is marked bad and skipped. The page-table cost is the core's reserve, charged to nobody's budget.
+  **Budget** (process-wide, `struct ps5wl_rammap_budget`: allocate it): `PS5WL_RAMMAP_MAX_BYTES` 1 GiB of **real** mapped bytes (a scattered 4 KiB run costs 4 KiB, not 16 KiB; a 33 MB buffer is charged 33 MB), `PS5WL_RAMMAP_MAX_LIVE_MAPS` 32000 (of the core's 32768 slots),
+  per-resource run count <= max(2, ceil(backing bytes / 4 KiB)) (at most 262144 for a 1 GiB backing); bytes/maps are checked BEFORE the first ctl call; the answer is -ENOMEM / -E2BIG (a refusal: the core
   fails THAT guest resource). The segment array is dynamically sized to the validated run count and maps in batches of 64 segments per fixed-size RAMMAP ABI call. All or nothing: a failing call unmaps the calls already made.
-* `ps5wl_rammap_detach(ops, &budget, &res)` at DETACH/UNREF/connection close: unmaps every call whole (never part of a window: a partial change would make Sony demote a leaf and allocate a
-  page-table page) and gives the budget back.
+* `ps5wl_rammap_detach(ops, &budget, &res)` at DETACH/UNREF/connection close: unmaps every call whole (any 4 KiB range is fine now) and gives the budget back; the windows stay open for the next attach and close at HALT / exit.
 * The consumer (WineVenus' gpud) wires this library; the answer valid=1 is given only after the self-test passed on the console.
 
 ## BOOT gate and preflight (RAMMAP exists only from inside BOOT)

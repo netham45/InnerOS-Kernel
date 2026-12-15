@@ -13,6 +13,7 @@
 #include "ps5_mm_selftest.h"
 #include "ps5_mm_adapt.h"
 #include "mm_pte.h"
+#include "ps5_ownpt.h"
 #include "ps5_adapt.h"
 #include "ps5_ram.h"
 #include "ps5_ptpool.h"
@@ -135,23 +136,6 @@ ps5_u32 ps5_mm_selftest(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pma
     if (g != 0 && (rd(&g[0]) | rd(&g[1]) | rd(&g[2]) | rd(&g[3])) != 0)
         for (i = 0; i < 4; i++)
             lkl_printf("ps5: memself LEFTOVER PTE%d %llx\n", i, rd(&g[i]));
-    /* 7: the same physical group entered through the SCRATCH descriptor (donated RAM has no vm_page): identical PTEs, one resident group, removal restores */
-    e = ps5_ram_enter_pa(pmap, TEST_VA, pa0, PS5_ACC_R | PS5_ACC_W, 0);
-    CHECK(e == 0, "scratch-descriptor enter");                                                                              /* 7 */
-    g = ps5_pte_locate(pmap, TEST_VA);
-    CHECK(g != 0, "locate after scratch enter");
-    if (g != 0) {
-        for (i = 0; i < 4; i++)
-            pte[i] = rd(&g[i]);
-        lkl_printf("ps5: memself scratch-descriptor PTEs: %llx %llx %llx %llx\n", pte[0], pte[1], pte[2], pte[3]);
-        for (i = 0; i < 4; i++)
-            CHECK(pte[i] == before[i], "scratch PTE == descriptor PTE");
-        CHECK(rd((const volatile ps5_u64 *)(pmap + PM_RES)) == res0 + 1, "resident_count +1 (scratch)");
-        e = ps5_mm_remove(pmap, TEST_VA, TEST_VA + PS5_GROUP_BYTES);
-        CHECK(e == 0 && rd((const volatile ps5_u64 *)(pmap + PM_RES)) == res0, "scratch group removed, resident restored");
-        g = ps5_pte_locate(pmap, TEST_VA);
-        CHECK(g == 0 || (rd(&g[0]) | rd(&g[1]) | rd(&g[2]) | rd(&g[3])) == 0, "scratch PTEs cleared");
-    }
     ps5_ki_page_block_free(desc, 4);
     lkl_printf("ps5: memself done: %u checks, first failure #%u\n", checks, failed_first);
     return failed_first ? (PS5_MEMSELF_CHECK | (failed_first << 8) | (checks << 16)) : (PS5_MEMSELF_OK | (checks << 16));
@@ -159,7 +143,7 @@ ps5_u32 ps5_mm_selftest(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pma
 
 /* ---- the real projector ---------------------------------------------------------------------------------------------------------------------------- */
 
-#define PROJ_VA   0x00003f0000100000ull        /* PML4 slot 126 again, away from the self-test's VA; verified unmapped first */
+#define PROJ_VA   0x00003e0000100000ull        /* PML4 slot 124, away from the memory self-test's slot 126; the projector needs the slot empty (nothing of Sony's below its PML4E) */
 #define PROJ_MMID 0x5053ull
 
 static int proj_op(const struct lkl_mm_ops *ops, struct lkl_vmproj *vp, unsigned kind, ps5_u64 va, ps5_u64 len, unsigned prot, unsigned slots, ps5_u64 frame0)
@@ -177,23 +161,35 @@ static int proj_op(const struct lkl_mm_ops *ops, struct lkl_vmproj *vp, unsigned
     return ops->project(vp, &o, 1);
 }
 
-static unsigned acc_of(ps5_u64 va, unsigned slot, void *pmap)
+/* The access of the 4 KiB page at va in the core's own tables of the pmap (and its frame), 0xff when nothing is mapped there. */
+static unsigned own_acc(void *pmap, ps5_u64 va, ps5_u64 *pa_out)
 {
-    ps5_u64 pte[4];
-    unsigned acc;
+    ps5_u64 v, pa;
+    unsigned prot;
 
-    if (ps5_pte_read(pmap, va, pte, &acc) != 0)
-        return 0xff;                             /* no mapping */
-    return ps5_pte_access(pte[slot]);
+    if (ps5_own_as_next(pmap, va, va + 4096, &v, &pa, &prot) != 0 || v != va)
+        return 0xff;
+    if (pa_out != 0)
+        *pa_out = pa;
+    return prot;
+}
+
+/* Nothing (Sony's or ours) hangs off the PML4E of va's 512 GiB slot. */
+static int slot_empty(void *pmap, ps5_u64 va)
+{
+    const volatile ps5_u64 *pml4 = (const volatile ps5_u64 *)(unsigned long)rd((const volatile ps5_u64 *)((char *)pmap + PS5_PMAP_PML4));
+
+    return pml4 != 0 && rd(&pml4[(va >> 39) & 0x1ff]) == 0;
 }
 
 ps5_u32 ps5_mm_projtest(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pmap)
 {
     const struct lkl_mm_ops *ops = &lkl_mm_ops;
     struct lkl_vmproj *vp;
-    ps5_u64 proc, vmsp, granule = 0, pte[4];
+    ps5_u64 proc, vmsp, granule = 0;
     char *pmap = 0;
     ps5_u64 res0;
+    unsigned acc[4];
     unsigned i;
     int e;
 
@@ -214,36 +210,39 @@ ps5_u32 ps5_mm_projtest(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pma
     /* the pmap the projector acts on: the process's vmspace + vm_pmap, resolved with the same offsets */
     vmsp = rd((const volatile ps5_u64 *)(proc + proc_p_vmspace));
     pmap = (char *)(unsigned long)(vmsp + vmspace_vm_pmap);
-    if (!PS5_KPTR_OK(vmsp) || ps5_pte_locate(pmap, PROJ_VA) != 0) {
+    if (!PS5_KPTR_OK(vmsp) || !slot_empty(pmap, PROJ_VA)) {
         (void)ops->release(vp, PROJ_MMID);
         (void)lkl_mm_vmproj_destroy(vp);
         return PS5_MEMSELF_COLLIDE;
     }
     res0 = lkl_mm_vmproj_resident(vp);
 
-    /* 1: a granule with mixed per-slot accesses onto RAM frames 0..3 */
+    /* 1: a granule with mixed per-slot accesses onto RAM frames 0..3: a hole maps nothing */
     e = proj_op(ops, vp, LKL_MM_PROJECT_MAP, PROJ_VA, 16384, 7, LKL_MM_SLOT_NIBBLE(1, 3, 5, 0), 0);
     CHECK(e == 0, "MAP granule 0 (R, RW, RX, hole)");
-    CHECK(ps5_pte_read(pmap, PROJ_VA, pte, 0) == 0, "granule 0 present");
-    for (i = 0; i < 4; i++)
-        CHECK((pte[i] & PS5_PTE_FRAME) == lkl_ram_frame[i].pa, "PTE frame = LKL RAM frame (owner + slot)");
-    CHECK(ps5_pte_access(pte[0]) == 1 && ps5_pte_access(pte[1]) == 3 && ps5_pte_access(pte[2]) == 5 && ps5_pte_access(pte[3]) == 0, "slot accesses R,RW,RX,hole");
-    lkl_printf("ps5: memproj granule0 PTEs: %llx %llx %llx %llx resident_pages=%llu (was %llu)\n", pte[0], pte[1], pte[2], pte[3], lkl_mm_vmproj_resident(vp), res0);
-    CHECK(lkl_mm_vmproj_resident(vp) == res0 + 4, "resident pages +4 (one group)");
+    for (i = 0; i < 4; i++) {
+        ps5_u64 pa = 0;
+
+        acc[i] = own_acc(pmap, PROJ_VA + (ps5_u64)i * 4096, &pa);
+        CHECK(acc[i] == 0xff || pa == lkl_ram_frame[i].pa, "PTE frame = LKL RAM frame");
+    }
+    CHECK(acc[0] == 1 && acc[1] == 3 && acc[2] == 5 && acc[3] == 0xff, "slot accesses R,RW,RX, hole = no PTE");
+    lkl_printf("ps5: memproj granule0 accesses: %x %x %x %x resident_pages=%llu (was %llu)\n", acc[0], acc[1], acc[2], acc[3], lkl_mm_vmproj_resident(vp), res0);
+    CHECK(lkl_mm_vmproj_resident(vp) == res0 + 3, "resident pages +3");
 
     /* 2: uniform MAP of the next granule onto frames 4..7 */
     e = proj_op(ops, vp, LKL_MM_PROJECT_MAP, PROJ_VA + 16384, 16384, 3, 0, 4);
     CHECK(e == 0, "MAP granule 1 uniform RW");
-    CHECK(acc_of(PROJ_VA + 16384, 0, pmap) == 3 && acc_of(PROJ_VA + 16384, 3, pmap) == 3, "granule 1 RW everywhere");
+    CHECK(own_acc(pmap, PROJ_VA + 16384, 0) == 3 && own_acc(pmap, PROJ_VA + 16384 + 3 * 4096, 0) == 3, "granule 1 RW everywhere");
 
     /* 3: PROTECT one slot, UNMAP one slot, inside granules */
     e = proj_op(ops, vp, LKL_MM_PROJECT_PROTECT, PROJ_VA + 4096, 4096, 1, 0, 0);
-    CHECK(e == 0 && acc_of(PROJ_VA, 1, pmap) == 1, "PROTECT slot 1 to R");
-    CHECK(acc_of(PROJ_VA, 2, pmap) == 5, "neighbour slot unchanged");
+    CHECK(e == 0 && own_acc(pmap, PROJ_VA + 4096, 0) == 1, "PROTECT slot 1 to R");
+    CHECK(own_acc(pmap, PROJ_VA + 2 * 4096, 0) == 5, "neighbour slot unchanged");
     e = proj_op(ops, vp, LKL_MM_PROJECT_UNMAP, PROJ_VA + 16384, 4096, 0, 0, 0);
-    CHECK(e == 0 && acc_of(PROJ_VA + 16384, 0, pmap) == 0 && acc_of(PROJ_VA + 16384, 1, pmap) == 3, "UNMAP slot 0 of granule 1 only");
+    CHECK(e == 0 && own_acc(pmap, PROJ_VA + 16384, 0) == 0xff && own_acc(pmap, PROJ_VA + 16384 + 4096, 0) == 3, "UNMAP slot 0 of granule 1 only");
 
-    /* 4: refusals reach no kernel call and change nothing */
+    /* 4: refusals change nothing */
     CHECK(proj_op(ops, vp, LKL_MM_PROJECT_MAP, PROJ_VA + 4096, 16384, 3, 0, 0) == -22, "unaligned granule MAP refused");
     CHECK(proj_op(ops, vp, LKL_MM_PROJECT_MAP, PROJ_VA, 4096, 3, 0, 0) == -22, "4 KiB MAP refused");
     CHECK(proj_op(ops, vp, LKL_MM_PROJECT_MAP, PROJ_VA, 16384, 3, 0, lkl_ram_nframes) == -34, "MAP beyond RAM refused");
@@ -252,14 +251,14 @@ ps5_u32 ps5_mm_projtest(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pma
     e = proj_op(ops, vp, LKL_MM_PROJECT_UNMAP, PROJ_VA, 32768, 0, 0, 0);
     CHECK(e == 0, "UNMAP both granules");
     CHECK(lkl_mm_vmproj_resident(vp) == res0, "resident pages restored");
-    CHECK(ps5_pte_locate(pmap, PROJ_VA) == 0 || acc_of(PROJ_VA, 0, pmap) == 0xff, "granule 0 gone");
+    CHECK(own_acc(pmap, PROJ_VA, 0) == 0xff, "granule 0 gone");
 
-    /* 6: release is terminal and leaves nothing */
+    /* 6: release is terminal, leaves nothing and gives the PML4E back to Sony's empty one */
     e = proj_op(ops, vp, LKL_MM_PROJECT_MAP, PROJ_VA, 16384, 3, 0, 0);
     CHECK(e == 0, "MAP before release");
     e = ops->release(vp, PROJ_MMID);
     CHECK(e == 0, "release");
-    CHECK(ps5_pte_locate(pmap, PROJ_VA) == 0 || acc_of(PROJ_VA, 0, pmap) == 0xff, "release removed the granule");
+    CHECK(own_acc(pmap, PROJ_VA, 0) == 0xff && slot_empty(pmap, PROJ_VA), "release removed the granule and restored the PML4E");
     CHECK(lkl_mm_vmproj_destroy(vp) == 0, "destroy");
     lkl_printf("ps5: memproj done: %u checks, first failure #%u\n", checks, failed_first);
     return failed_first ? (PS5_MEMSELF_CHECK | (failed_first << 8) | (checks << 16)) : (PS5_MEMSELF_OK | (checks << 16));

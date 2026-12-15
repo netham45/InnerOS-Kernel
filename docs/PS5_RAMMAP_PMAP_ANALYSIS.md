@@ -1,5 +1,7 @@
 # RAMMAP windows and Sony's pmap_enter (offline analysis, kernel_1060.bin, no console)
 
+> Historical analysis: the 16 KiB group mapping it analyses has been replaced by core-owned 4 KiB page tables (`docs/PS5_OWNED_PAGE_TABLES.md`).  Kept for the facts about Sony's pmap (walk, bit layout, demote, managed bit).
+
 Disassembly of `pmap_enter` 0x8e78f0..0x8e81c0 and its callees (objdump on the raw image; addresses = raw offsets, see docs/PS5_FULL_SYSTEM_RAM_DESIGN.md / ~/ps5_kernel/research/B1_pmap.md).
 
 ## (a) What pmap_enter does over what is already there
@@ -13,11 +15,8 @@ Panic sources: only the pool pop (0x8f7460) when the pool is empty (and a 0x8e81
 ## (b) How type-12 direct memory is mapped in the app's pmap
 NOT determinable offline: nothing in the banked rings records the donor walk's level (`walk_one` accepts both 4 KiB groups and 2 MiB/1 GiB leaves and only logs the level in the DMAP-walk step). Console-proven facts: a 64 MiB type-12 mapping in the donor pmap is accepted as ONE physically contiguous run (g-series donation), writable, write-back. The physical-range mapper 0x8f2d80 (the likely mapper for direct memory) uses 2 MiB leaves where VA and PA are 2 MiB congruent, so 2 MiB leaves must be ASSUMED. Consequence: any "swap the pages of a direct-memory window" (the old F_REPLACE) would demote leaves with an uncounted pool page and replace PTEs of unknown managed state: removed.
 
-## Fixture by construction (core, blob hwgl13v/hwgl13w)
-`LKL_RAMMAP_F_DONATED` MAP now requires the whole VA range to hold NO entry of any kind: `va_busy` refuses (EEXIST) a 1 GiB/2 MiB leaf, or ANY nonzero PTE of a group (stricter than before: V-only missed entries with only bit52/54, which pmap_enter treats as present and replaces). F_REPLACE is deleted. So pmap_enter is only ever called on the "group absent" path (plus counted page-table pages): no replace, no demote.
-
-## VM-map reservation of a window (Main's question)
-The core installs raw PTEs; the VM map knows nothing of them, so a later mmap can be handed the same VA. Sound fix = the CALLER owns the VM entry for the window's whole life: it maps an anonymous RW (never touched) region of the window size, keeps it until after RAMMAP UNMAP, and calls RAMMAP MAP into it (untouched = no PTEs = accepted). The entry stays in the VM map (no other mmap can take the VA, Sony GPU grants find a normal RW entry); pmap_enter into it takes the clean "absent" path. If the entry is destroyed (munmap) while PTEs are live, Sony's own pmap_remove clears them (unmanaged PTEs are not dereferenced; resident_count stays balanced) and the core's later UNMAP is a harmless no-op, but the app must UNMAP first. The same rule applies to the non-oracle RAMMAP callers (gpud arena): reserve the arena with one anonymous RW mapping instead of mmap(PROT_NONE)-then-free (ps5wl_rammap_pick_va_mmap hands the range back: that is exactly the unsafe pattern; the library must hold the reservation).
+## Superseded: fixture by construction, `va_busy`, VM-map reservation
+Sections (a) and (b) above remain the analysis of **Sony's** `pmap_enter`, which RAMMAP no longer calls.  `LKL_RAMMAP_F_DONATED`, F_REPLACE, `va_busy`, `group_ok`, `donated_group_pa` and the "one 16 KiB owner per segment" rule are deleted: RAMMAP now installs a core-owned page directory at the PDPE of a 1 GiB window and edits 4 KiB PTEs in it (`docs/PS5_OWNED_PAGE_TABLES.md`; `LKL_RAMMAP_WINDOW_OPEN` / `WINDOW_CLOSE`).  The core owns the window's VM entry (its own object-less NONE/NONE entry inserted at OPEN over a GiB the client gave back; parked across HALT, dropped at CLOSE / process exit / FINI); it refuses the window unless the range is free, the PDPE is empty and another foreign PDP entry keeps the PDP page alive; at UNMAP, window CLOSE, HALT, process exit and DEAD the PDPE goes back to Sony's empty entry and every CPU is invalidated before the tables are freed into the core's own reserve and before Sony can tear the vm_map down.  Residual hazards (the process munmapping the window, the SDK reservation release) are listed in section 7 of that document.
 
 ## Capacity: slots are per RAMMAP call, the table is 32768 and O(1)
 
@@ -25,6 +24,6 @@ Superposition (g44) holds ~4000 live backed resources of ~77 KB (309 MB): the 40
 
 * `PS5_RAM_MAX_EXPORTS` = 32768 (2x `GPU_RES_MAX`, which is 32768 too now: one resource = one call in the common case).  A slot is 40 bytes of static blob bss (1.3 MiB) + a 16384-bucket hash (64 KiB).
 * Every slot operation is O(1): `(pmap, va)` -> slot through the hash, a free list, and live byte / call counters (the byte cap is one compare; `ps5_ram_export_totals` reads the counters without the lock).  Nothing scans the table except the HALT barrier's per-pmap count and the full revoke.
-* MAP/UNMAP ABI, strict EEXIST, unmap-by-start-va, the 1 GiB byte cap and the page-table-pool floor are unchanged; `GPU_RES_HASH` is 65536 (the id hash uses the top 16 bits of the product).
-* Test: `test_rammap_slots` (tests/core_mm_ps5_host.inc): 32768 one-group calls live, the 32769th is ENOMEM with nothing mapped, scattered UNMAP, the freed slots reused, everything released -> counters 0.
+* MAP/UNMAP ABI, strict EEXIST and unmap-by-start-va are unchanged; the byte cap now counts **real** mapped bytes (4 KiB granularity) and the page-table cost is the reserve's (`PS5_PTRES_SLACK` pages stay free), not Sony's pool floor; `GPU_RES_HASH` is 65536 (the id hash uses the top 16 bits of the product).
+* Test: `test_rammap_slots` (tests/core_mm_ps5_host.inc): 32768 one-page calls live, the 32769th is ENOMEM with nothing mapped, scattered UNMAP, the freed slots reused, everything released -> counters 0; `test_rammap_budget`: 1 GiB of scattered 4 KiB pages is accepted, one page more is refused.
 

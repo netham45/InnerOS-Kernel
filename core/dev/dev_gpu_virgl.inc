@@ -1637,8 +1637,9 @@ gpu_virgl_scanout_export_dumb(struct gpu_dev *g, struct gpu_res *r, u32 *desc, u
     if (g->virgl_scanout < 2)
         return GB_EINVAL;                               /* the server cannot show guest pages: no output, never a copy */
     {
-        /* The shown image is the server's RAMMAP window over these pages, and RAMMAP maps whole 16 KiB groups back to back: the window reproduces the byte order of the runs ONLY when every run
-         * but the last is 16 KiB aligned and a multiple of 16 KiB (the last one only needs its start aligned).  Scattered 4 KiB guest pages cannot be shown in place: refuse, say so, never copy. */
+        /* The shown image is the compositor's window over these pages: ordinary SDK direct-memory views of the donated pages (compositor/src/session_ps5_dumb.c; RAMMAP windows are raw PTEs that Sony's GPU grant
+         * refuses, g41), and the SDK maps direct memory in 16 KiB groups back to back: the window reproduces the byte order of the runs ONLY when every run but the last is 16 KiB aligned and a multiple of 16 KiB
+         * (the last one only needs its start aligned).  Scattered 4 KiB guest pages cannot be shown in place: refuse, say so, never copy. */
         u64 base = (u64)lkl_host_ram_base();
         u32 i;
 

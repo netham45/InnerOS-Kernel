@@ -51,20 +51,10 @@ The kernel and core projectors implement the following paths:
 
 1. **Projection (K1).** With quartets on, `LKL_EXT_USER_PROJECT_GRANULE` is 16 KiB. A fault holds `mmap_lock` read and `projection_lock`, samples four PTEs under one PTL, computes access from each PTE/VMA and pins present RAM pages through the native call. A contiguous, aligned group emits the 48-byte MAP fast path; any other layout emits MAP_SLOTS with four offsets and exact per-slot access. The core's native editor cannot expose a stale PA because PTE/notifier revocations run synchronously before Linux replaces or frees its frame. No shared folio moves to repair a granule. Fault-around and sequential prefault are disabled for quartets.
 
-For a later MAP of the same physical owner, `ps5_pte_set_if_frames()` compares
-the four existing frames and edits the requested slot accesses under one Sony
-pmap mutex hold and one page-table walk. That walk also distinguishes an
-absent group from a 2 MiB leaf: only the leaf requires a separate probe/removal.
-It rejects a foreign 1 GiB PDP leaf, which cannot be removed in 2 MiB pieces,
-and removes a non-present dark scaffold before entering a live replacement.
-A different owner likewise removes the old granule before replacement.
-PTE changes retain the original single-slot or whole-group TLB invalidation;
-no cached permission is reused.
-`python3 tests/core_mm_host.py --ps5 --fault-bench` separately times
-old/new absent-group classification and the old two-lock read-then-edit
-sequence against the fused edit in the host Sony model. It checks 2 MiB
-leaf replacement, 1 GiB leaf refusal, dark-scaffold replacement, mixed-slot
-protection, revocation and independent frames.
+On the PS5 every native operation is a list of 4 KiB pages edited in page tables the core owns (docs/PS5_OWNED_PAGE_TABLES.md): a MAP sets each accessible slot's frame and access, replacing an existing entry in place
+and invalidating only what changed; a hole maps nothing; UNMAP / PROTECT are 4 KiB granular and a PROTECT never upgrades.  The four frames need no common owner, alignment or descriptor, a granule may mix RAM and hostshm
+window pages, a 2 MiB native leaf is dropped whole by anything that touches part of it, and a foreign (Sony-populated) 512 GiB slot is never written.  Sony's `pmap_enter`, the dark scaffold, the scratch descriptor and
+`ps5_pte_set_if_frames()` are gone (and with them `--fault-bench`, which timed that fused Sony path).  The 16 KiB granule remains only the unit of the quartet kernel's projection ABI.
 The quartet anonymous-fault allocator already installs four PTEs on the first
 eligible fault; a four-faults-per-granule claim does not apply to that path.
 
@@ -173,6 +163,6 @@ Not yet exercised on the console: TLB invalidation visibility from user mode (`p
 
 `--session core:3:mib=64:memproj=1` (Ps5Core blob m3h c1f45c70, run `artifacts/ps5/20261120T035717707683Z-loader-core8-b`, console clean, result word `00180000` = 24 checks, 0 failures): after a successful BOOT of the core (Linux up on 64 MiB) the REAL projector (`core/mm/mm_proj.c` through `lkl_mm_ops`, with `mm_proj_target.inc`/`ps5_mm_adapt.c`/`mm_pte.c`) attached to the runtime process's own vmspace, reported the 16 KiB granule, mapped one granule with slot accesses R/RW/RX/hole onto LKL RAM frames, mapped a second uniform granule, narrowed one slot, unmapped one slot, refused the three malformed operations, unmapped both, and released. Ring: `granule0 PTEs: 8000000438400025 8000000438401027 438402025 8000000438403021` (R+NX, RW+NX, RX with NX clear, hole V|A with U and RW clear; frames are the LKL frames 0x438400.. consecutive and group-aligned), resident pages +4 per group and back to the starting 0x17244... value after the unmap/release, no panic. This proves on 10.60 hardware: the projector's `vmspace_acquire_ref`/`vmspace_free` and host-mutex use under a booted core, the descriptor-to-PTE path with the guest's own RAM frames, per-slot narrowing/unmapping inside one native group, and removal of a group whose slot 0 is a hole. Still not exercised: user-mode execution on these mappings (needs a user process, P3).
 
-### 7c. memself extended: the scratch descriptor (F1; host-tested, not yet run on the console)
+### 7c. memself's scratch-descriptor step (removed)
 
-`ps5_mm_selftest` (stage flag MEMSELF) now has 30 checks (result word `001e0000` on success; the console run of section 7 was the 21-check version, `00150000`). The added checks enter the SAME physical group a second time through the scratch descriptor (`ps5_ram_enter_pa`: a copy of one real, unmanaged domain-0 `vm_page` descriptor with `+0x30` replaced by the group's PA, on the caller's stack) and require: the four PTE words identical to the ones the real descriptor produced (ring line `ps5: memself scratch-descriptor PTEs: ...` must equal the `enter(R|W)` line), `resident_count` +1, removal restoring it and the PTEs reading zero. This is what lets donated guest RAM and hostshm window frames (no `vm_page` exists for them) be entered into user pmaps; the premise (an unmanaged mapping keeps no pointer to the descriptor) is what the removal and the unchanged page-table accounting verify. Host evidence: `python3 tests/core_mm_host.py --ps5` (scratch enters counted, descriptor never retained by the Sony model). Related console milestones and their expected rings: `docs/PS5_FULL_SYSTEM_RAM_DESIGN.md` sections 8 and 9 (RAMTEST, RAMMAP exports, F5 audit).
+The 30-check MEMSELF (result word `001e0000`) entered the same physical group a second time through a scratch `vm_page` descriptor (`ps5_ram_enter_pa`) to prove that donated RAM and hostshm window frames could be entered into user pmaps by Sony's `pmap_enter`.  That premise is gone: the projector maps frames into page tables the core owns and needs no descriptor (docs/PS5_OWNED_PAGE_TABLES.md), so the scratch descriptor, its template, and this step were deleted (MEMSELF has fewer checks; MEMPROJ now drives the owned projector and checks that a hole maps nothing, that release restores the PML4E, and `resident` counts 4 KiB pages).  Related console milestones: `docs/PS5_FULL_SYSTEM_RAM_DESIGN.md` sections 8 and 9 (RAMTEST, RAMMAP exports, F5 audit).

@@ -117,12 +117,8 @@ struct lkl_vmproj {
     lkl_u64 mm_id;
     lkl_s32 pid, tid;
     lkl_u32 state;
-#if defined(LKL_SMP) && LKL_TARGET_RAM_DONATION
-    lkl_u32 ptx_registered;
-#endif
 #if LKL_TARGET_RAM_DONATION
-    lkl_u32 upper_charged;            /* conservative upper-table charge until this pmap is destroyed */
-    lkl_u64 reclaim_cursor;          /* next projection window to consider under PT pressure */
+    lkl_u64 reclaim_cursor;          /* next 1 GiB window to evict under page-table pressure */
 #endif
 };
 
@@ -308,11 +304,16 @@ lkl_mm_vmproj_resident(struct lkl_vmproj *vp)
     lkl_u64 n = 0;
 
     OPS->mutex_lock(vp->lock);
+#ifdef MM_PROJ_RESIDENT
+    if (vp->state == ST_ATTACHED)
+        n = MM_PROJ_RESIDENT(vp);                                      /* the native pages the target's own tables hold */
+#else
     if (vp->state == ST_ATTACHED && KB->pmap_pm_stats != LKL_KABI_ABSENT) {
         long r = *(volatile long *)(vp->pmap + KB->pmap_pm_stats);     /* pm_stats.resident_count */
 
         n = (r > 0 ? (lkl_u64)r : 0) * (LKL_TARGET_PMAP_GRANULE / PAGE_SZ);   /* resident_count counts native mapping groups: 1 page per group on the 4 KiB targets */
     }
+#endif
     OPS->mutex_unlock(vp->lock);
     return n;
 }
@@ -585,16 +586,10 @@ mm_release(void *opaque, lkl_u64 mm_id)
         err = -E_INVAL;
     } else {
         /* Linux frees the frames after the mm release: leave no native entry behind. */
-#if defined(MM_PROJ_TARGET_HOOKS) && defined(LKL_SMP)
-        ptx_set_domain(vp->pmap, 0);
-#endif
         if (MM_PROJ_GRANULE != PAGE_SZ)
             granule_remove_all(vp);
         else
             KI->pmap_remove(vp->pmap, 0, USER_MAX);
-#ifdef MM_PROJ_TARGET_HOOKS
-        ptx_upper_release(vp);       /* pmap_remove emptied the guest's upper tables */
-#endif
         vp->pmap = NULL;
         __atomic_store_n(&vp->state, ST_RELEASED, __ATOMIC_RELEASE);
         STAT_ADD(releases, 1);

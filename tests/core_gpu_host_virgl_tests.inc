@@ -1332,7 +1332,7 @@ static void test_zc_dumb(void)
     CHECK(sc_set_scanout(0, 1, full) == VR_OK && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
     CHECK(c_res(VC_UNREF, 0, 1) == VR_OK);
     CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 0);
-    /* scattered 4 KiB pages (what Linux shmem normally gives a dumb BO) cannot be mapped back to back by 16 KiB RAMMAP groups: the bind fails closed before anything is sent, no copy */
+    /* scattered 4 KiB pages (what Linux shmem normally gives a dumb BO) cannot be mapped back to back by the SDK's 16 KiB direct-memory views of the compositor's dumb window: the bind fails closed before anything is sent, no copy */
     {
         u32 small[3] = {4096, 4096, 4096};
         u8 *img2 = ram_alloc(BYTES + 4096, 16384);

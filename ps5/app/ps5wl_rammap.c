@@ -7,7 +7,7 @@
 
 #include "ps5wl_rammap.h"
 
-#define GROUP 0x4000ull
+#define PAGE 0x1000ull
 
 static unsigned long long now_us(void)
 {
@@ -17,16 +17,33 @@ static unsigned long long now_us(void)
     return (unsigned long long)t.tv_sec * 1000000ull + (unsigned long long)t.tv_nsec / 1000u;
 }
 
-unsigned long long ps5wl_rammap_pick_va_mmap(unsigned long long bytes)
+unsigned long long ps5wl_rammap_reserve_mmap(unsigned long long bytes, unsigned long long align)
 {
-    void *p = mmap(NULL, (size_t)(bytes + GROUP), PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    unsigned long long a;
+    char *p = mmap(NULL, (size_t)(bytes + align), PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0), *a;
 
     if (p == MAP_FAILED)
         return 0;
-    a = ((unsigned long long)(unsigned long)p + GROUP - 1) & ~(GROUP - 1);
-    munmap(p, (size_t)(bytes + GROUP));
-    return a;
+    a = (char *)(((unsigned long long)(unsigned long)p + align - 1) & ~(align - 1));
+    if (a > p)
+        munmap(p, (size_t)(a - p));
+    if (p + bytes + align > a + bytes)
+        munmap(a + bytes, (size_t)(p + bytes + align - (a + bytes)));
+    return (unsigned long long)(unsigned long)a;
+}
+
+int ps5wl_rammap_anchor_mmap(unsigned long long va, unsigned long long bytes)
+{
+    void *p = mmap((void *)(unsigned long)va, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+
+    if (p == MAP_FAILED)
+        return -errno;
+    *(volatile char *)p = 0;                            /* touched: Sony now has a page table for it, so the PDP page of this 512 GiB exists and stays */
+    return 0;
+}
+
+int ps5wl_rammap_release_munmap(unsigned long long va, unsigned long long bytes)
+{
+    return munmap((void *)(unsigned long)va, (size_t)bytes) == 0 ? 0 : -errno;
 }
 
 #define LOGF(...) do { if (ops->log) ops->log(__VA_ARGS__); } while (0)
@@ -57,42 +74,96 @@ static int rm_map(const struct ps5wl_rammap_ops *ops, unsigned flags, unsigned l
     return ops->ctl(LKL_CTL_RAMMAP, a);
 }
 
-/* ---- the packed VA arena -------------------------------------------------------------------------------------------------------------------------------- */
+/* ---- the arena ----------------------------------------------------------------------------------------------------------------------------------------- */
 #define BIT(arr, i)     ((arr)[(i) >> 3] & (1u << ((i) & 7u)))
 #define BIT_SET(arr, i) ((arr)[(i) >> 3] |= (unsigned char)(1u << ((i) & 7u)))
 #define BIT_CLR(arr, i) ((arr)[(i) >> 3] &= (unsigned char)~(1u << ((i) & 7u)))
-#define WINDOW 0x200000ull
 
+/* Reserve the arena and make the anchor, once.  The reservation is never given back; a failed anchor is retried by the next call. */
 static int arena_init(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_budget *b)
 {
-    unsigned long long (*pick)(unsigned long long) = ops->pick_va != NULL ? ops->pick_va : ps5wl_rammap_pick_va_mmap;
-    unsigned long long a;
+    unsigned long long (*reserve)(unsigned long long, unsigned long long) = ops->reserve != NULL ? ops->reserve : ps5wl_rammap_reserve_mmap;
+    int (*anchor)(unsigned long long, unsigned long long) = ops->anchor != NULL ? ops->anchor : ps5wl_rammap_anchor_mmap;
+    int e;
 
-    if (b->arena != 0)
-        return 0;
-    a = pick(PS5WL_RAMMAP_ARENA_BYTES);
-    if (a == 0 || (a & (WINDOW - 1)) != 0) {                        /* the arena starts on a 2 MiB boundary so windows line up with page-table pages */
-        if (a != 0)
-            a = (a + WINDOW - 1) & ~(WINDOW - 1);
-        if (a == 0)
+    if (b->arena == 0) {
+        unsigned long long a = reserve(PS5WL_RAMMAP_RESERVE_BYTES, PS5WL_RAMMAP_WINDOW_BYTES);
+
+        if (a == 0 || (a & (PS5WL_RAMMAP_WINDOW_BYTES - 1)) != 0) {      /* the windows are 1 GiB aligned: the core edits the PDPE of a whole GiB */
+            LOGF("ps5wl rammap: the arena reservation of %llu bytes failed or is not 1 GiB aligned (%llx)\n", PS5WL_RAMMAP_RESERVE_BYTES, a);
             return -ENOMEM;
+        }
+        b->arena = a;
     }
-    b->arena = a;
+    if (!b->anchored) {
+        e = anchor(b->arena + PS5WL_RAMMAP_ARENA_BYTES, PS5WL_RAMMAP_ANCHOR_BYTES);
+        if (e != 0) {
+            LOGF("ps5wl rammap: the anchor mapping beside the windows failed rc=%d\n", e);
+            return e < 0 ? e : -e;
+        }
+        b->anchored = 1;
+    }
     return 0;
 }
 
-/* first fit: `n` consecutive free granules; returns the granule index or -1.  Same answer as a scan from granule 0, but starts at arena_low (everything below is busy or blocked) and skips whole fully-busy bytes, so thousands of live resources do not make every attach walk the whole arena (g44: 4000+ live). */
+/* Make window w usable: open it in the core on first use (the core points the PDPE of that GiB at page tables it owns). */
+static int window_ensure(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_budget *b, unsigned w)
+{
+    struct lkl_ctl_rammap_args a;
+    int e;
+
+    if (b->win_open & (1u << w))
+        return 0;
+    if (b->win_bad & (1u << w))
+        return -EEXIST;
+    e = arena_init(ops, b);
+    if (e != 0)
+        return e;
+    if (!(b->win_released & (1u << w))) {               /* the window's GiB is handed to the core: it inserts its own vm entry over it (EEXIST when anything still holds the range) */
+        int (*release)(unsigned long long, unsigned long long) = ops->release != NULL ? ops->release : ps5wl_rammap_release_munmap;
+
+        e = release(b->arena + (unsigned long long)w * PS5WL_RAMMAP_WINDOW_BYTES, PS5WL_RAMMAP_WINDOW_BYTES);
+        if (e != 0) {
+            LOGF("ps5wl rammap: giving up the reservation of window %u failed rc=%d\n", w, e);
+            return e < 0 ? e : -e;
+        }
+        b->win_released |= 1u << w;
+    }
+    memset(&a, 0, sizeof(a));
+    a.size = sizeof(a);
+    a.cmd = LKL_RAMMAP_WINDOW_OPEN;
+    a.va = b->arena + (unsigned long long)w * PS5WL_RAMMAP_WINDOW_BYTES;
+    e = ops->ctl(LKL_CTL_RAMMAP, &a);
+    LOGF("ps5wl rammap: open window %u at %llx rc=%d\n", w, a.va, e);
+    if (e == 0)
+        b->win_open |= 1u << w;
+    else if (e == -EEXIST)
+        b->win_bad |= 1u << w;                          /* something of Sony's lives in that GiB: never use it */
+    return e;
+}
+
+/* first fit: `n` consecutive free pages inside ONE window (a call never straddles two); returns the page index or -1.  Starts at arena_low (everything below is busy) and skips whole fully-busy bytes, so
+ * thousands of live resources do not make every attach walk the whole arena (g44: 4000+ live). */
 static long arena_find(const struct ps5wl_rammap_budget *b, unsigned long n)
 {
     unsigned long i = b->arena_low, run = 0, start = 0;
 
-    while (i < PS5WL_RAMMAP_GRANULES) {
-        if ((i & 7ul) == 0 && (b->busy[i >> 3] | b->blocked[i >> 3]) == 0xffu) {
+    if (n == 0 || n > PS5WL_RAMMAP_WINDOW_PAGES)
+        return -1;
+    while (i < PS5WL_RAMMAP_PAGES) {
+        if ((b->win_bad & (1u << (i / PS5WL_RAMMAP_WINDOW_PAGES))) != 0) {
+            i = (i / PS5WL_RAMMAP_WINDOW_PAGES + 1) * PS5WL_RAMMAP_WINDOW_PAGES;
+            run = 0;
+            continue;
+        }
+        if (i % PS5WL_RAMMAP_WINDOW_PAGES == 0)
+            run = 0;
+        if ((i & 7ul) == 0 && b->busy[i >> 3] == 0xffu) {
             run = 0;
             i += 8;
             continue;
         }
-        if (BIT(b->busy, i) || BIT(b->blocked, i)) {
+        if (BIT(b->busy, i)) {
             run = 0;
             i++;
             continue;
@@ -106,29 +177,15 @@ static long arena_find(const struct ps5wl_rammap_budget *b, unsigned long n)
     return -1;
 }
 
-static unsigned arena_new_windows(const struct ps5wl_rammap_budget *b, unsigned long g0, unsigned long n)
-{
-    unsigned long w, w0 = (g0 * 0x4000ull) / WINDOW, w1 = ((g0 + n) * 0x4000ull - 1) / WINDOW;
-    unsigned fresh = 0;
-
-    for (w = w0; w <= w1; w++)
-        if (b->win[w] == 0)
-            fresh++;
-    return fresh;
-}
-
 static void arena_charge(struct ps5wl_rammap_budget *b, unsigned long g0, unsigned long n)
 {
-    unsigned long i, w, w0 = (g0 * 0x4000ull) / WINDOW, w1 = ((g0 + n) * 0x4000ull - 1) / WINDOW;
+    unsigned long i;
 
     for (i = g0; i < g0 + n; i++)
         BIT_SET(b->busy, i);
-    for (w = w0; w <= w1; w++)
-        if (b->win[w]++ == 0)
-            b->pt_pages++;
-    if (g0 <= b->arena_low) {                           /* the first free granule moved up: skip the busy/blocked run behind it */
+    if (g0 <= b->arena_low) {                           /* the first free page moved up: skip the busy run behind it */
         i = g0 + n;
-        while (i < PS5WL_RAMMAP_GRANULES && (BIT(b->busy, i) || BIT(b->blocked, i)))
+        while (i < PS5WL_RAMMAP_PAGES && BIT(b->busy, i))
             i++;
         b->arena_low = i;
     }
@@ -136,17 +193,15 @@ static void arena_charge(struct ps5wl_rammap_budget *b, unsigned long g0, unsign
 
 static void arena_release(struct ps5wl_rammap_budget *b, unsigned long long va, unsigned long long bytes)
 {
-    unsigned long g0 = (unsigned long)((va - b->arena) / 0x4000ull), n = (unsigned long)(bytes / 0x4000ull), i, w, w0, w1;
+    unsigned long g0, n = (unsigned long)(bytes / PAGE), i;
 
-    if (va < b->arena || n == 0 || g0 + n > PS5WL_RAMMAP_GRANULES)
+    if (va < b->arena || n == 0)
         return;
-    w0 = (g0 * 0x4000ull) / WINDOW;
-    w1 = ((g0 + n) * 0x4000ull - 1) / WINDOW;
+    g0 = (unsigned long)((va - b->arena) / PAGE);
+    if (g0 + n > PS5WL_RAMMAP_PAGES)
+        return;
     for (i = g0; i < g0 + n; i++)
         BIT_CLR(b->busy, i);
-    for (w = w0; w <= w1; w++)
-        if (b->win[w] != 0 && --b->win[w] == 0)
-            b->pt_pages--;
     if (g0 < b->arena_low)
         b->arena_low = g0;                              /* a hole opened below the hint */
 }
@@ -178,7 +233,13 @@ void ps5wl_rammap_forget_after_halt(struct ps5wl_rammap_res *res)
 
 void ps5wl_rammap_budget_reset_after_halt(struct ps5wl_rammap_budget *b)
 {
+    const unsigned long long arena = b->arena;
+    const unsigned anchored = b->anchored, released = b->win_released;
+
     memset(b, 0, sizeof(*b));
+    b->arena = arena;                                   /* the anchor is the process's for life; the window ranges are the core's parked entries: the next boot opens them again without giving anything up */
+    b->anchored = anchored;
+    b->win_released = released;
 }
 
 /* ---- self-test -------------------------------------------------------------------------------------------------------------------------------------------- */
@@ -193,58 +254,74 @@ static int st_fail(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_selft
     return err;
 }
 
-int ps5wl_rammap_selftest(const struct ps5wl_rammap_ops *ops, unsigned long long ram_bytes, struct ps5wl_rammap_selftest *t)
+int ps5wl_rammap_selftest(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_budget *b, unsigned long long ram_bytes, struct ps5wl_rammap_selftest *t)
 {
-    unsigned long long (*pick)(unsigned long long) = ops->pick_va != NULL ? ops->pick_va : ps5wl_rammap_pick_va_mmap;
     struct lkl_ctl_rammap_args a;
-    struct lkl_rammap_seg seg = { 0, GROUP };
-    unsigned long long t0 = now_us(), t1, v0, v1, off, sum = 0;
+    struct lkl_rammap_seg seg[2] = { { 0, PAGE }, { 0, PAGE } }, one = { 0, PAGE };
+    unsigned long long t0 = now_us(), t1, v0, v1, sum = 0;
     volatile unsigned long long *w;
-    int e, tries;
+    unsigned off;
+    long g0;
+    int e, tries, k;
 
     memset(t, 0, sizeof(*t));
-    if (ops->ctl == NULL || ram_bytes < GROUP || (ram_bytes & (GROUP - 1)) != 0)
+    if (ops->ctl == NULL || b == NULL || ram_bytes < 2 * PAGE || (ram_bytes & (PAGE - 1)) != 0)
         return st_fail(ops, t, 1, -EINVAL, t0, "args");
-    v0 = pick(2 * GROUP);
-    if (v0 == 0)
-        return st_fail(ops, t, 1, -ENOMEM, t0, "pick-va");
-    t1 = now_us();
-    e = rm_map(ops, 0, v0, &seg, 1, &a);
-    LOGF("ps5wl rammap: step 2 map 16K ro va=%llx rc=%d %llu us\n", v0, e, now_us() - t1);
+    seg[1].frame_off = ram_bytes - PAGE;                /* the first and the last 4 KiB page of guest RAM: scattered by construction */
+    e = arena_init(ops, b);
     if (e != 0)
-        return st_fail(ops, t, 2, e, t0, "map-16k-ro");
-    w = (volatile unsigned long long *)(unsigned long)v0;
-    for (off = 0; off < GROUP / 8; off++)
-        sum += w[off];
-    LOGF("ps5wl rammap: step 3 read 16K ro ok (sum %llx)\n", sum);
+        return st_fail(ops, t, 1, e, t0, "arena");
+    g0 = arena_find(b, 3);
+    if (g0 < 0)
+        return st_fail(ops, t, 1, -ENOMEM, t0, "arena-full");
+    t1 = now_us();
+    e = window_ensure(ops, b, (unsigned)((unsigned long)g0 / PS5WL_RAMMAP_WINDOW_PAGES));
+    if (e != 0)
+        return st_fail(ops, t, 2, e, t0, "open-window");
+    arena_charge(b, (unsigned long)g0, 3);              /* the test's pages are the arena's for its duration; nothing is charged to the byte budget */
+    v0 = b->arena + (unsigned long long)g0 * PAGE;
+    v1 = v0 + 2 * PAGE;
+#define ST_RELEASE() arena_release(b, v0, 3 * PAGE)
+    e = rm_map(ops, 0, v0, seg, 2, &a);
+    LOGF("ps5wl rammap: step 3 map 2 scattered 4K pages ro va=%llx rc=%d %llu us\n", v0, e, now_us() - t1);
+    if (e != 0) {
+        ST_RELEASE();
+        return st_fail(ops, t, 3, e, t0, "map-2x4k-ro");
+    }
+    for (k = 0; k < 2; k++) {
+        w = (volatile unsigned long long *)(unsigned long)(v0 + (unsigned long long)k * PAGE);
+        for (off = 0; off < PAGE / 8; off++)
+            sum += w[off];
+    }
+    LOGF("ps5wl rammap: step 4 read 2x4K ro ok (sum %llx)\n", sum);
     e = rm_unmap(ops, v0);
-    LOGF("ps5wl rammap: step 4 unmap rc=%d\n", e);
+    LOGF("ps5wl rammap: step 5 unmap rc=%d\n", e);
     if (e != 0) {
         if (rm_unmap(ops, v0) != 0)
             t->leaked_maps++;
-        return st_fail(ops, t, 4, e, t0, "unmap-16k-ro");
+        ST_RELEASE();
+        return st_fail(ops, t, 5, e, t0, "unmap-ro");
     }
     t1 = now_us();
-    e = rm_map(ops, LKL_RAMMAP_F_WRITE, v0, &seg, 1, &a);
-    LOGF("ps5wl rammap: step 5 map 16K rw va=%llx rc=%d %llu us\n", v0, e, now_us() - t1);
-    if (e != 0)
-        return st_fail(ops, t, 5, e, t0, "map-16k-rw");
-    w = (volatile unsigned long long *)(unsigned long)v0;
-    (void)__atomic_fetch_or((unsigned long long *)&w[0], 0, __ATOMIC_SEQ_CST);
-    (void)__atomic_fetch_or((unsigned long long *)&w[GROUP / 8 - 1], 0, __ATOMIC_SEQ_CST);
-    LOGF("ps5wl rammap: step 6 atomic rmw(0) first+last word ok\n");
-    v1 = pick(2 * GROUP);
-    if (v1 == 0 || v1 == v0) {
-        if (rm_unmap(ops, v0) != 0)
-            t->leaked_maps++;
-        return st_fail(ops, t, 7, -ENOMEM, t0, "pick-alias-va");
+    e = rm_map(ops, LKL_RAMMAP_F_WRITE, v0, seg, 2, &a);
+    LOGF("ps5wl rammap: step 6 map 2 scattered 4K pages rw va=%llx rc=%d %llu us\n", v0, e, now_us() - t1);
+    if (e != 0) {
+        ST_RELEASE();
+        return st_fail(ops, t, 6, e, t0, "map-2x4k-rw");
     }
-    e = rm_map(ops, LKL_RAMMAP_F_WRITE, v1, &seg, 1, &a);
-    LOGF("ps5wl rammap: step 7 alias map va=%llx rc=%d\n", v1, e);
+    for (k = 0; k < 2; k++) {
+        w = (volatile unsigned long long *)(unsigned long)(v0 + (unsigned long long)k * PAGE);
+        (void)__atomic_fetch_or((unsigned long long *)&w[0], 0, __ATOMIC_SEQ_CST);
+        (void)__atomic_fetch_or((unsigned long long *)&w[PAGE / 8 - 1], 0, __ATOMIC_SEQ_CST);
+    }
+    LOGF("ps5wl rammap: step 7 atomic rmw(0) first+last word of both pages ok\n");
+    e = rm_map(ops, LKL_RAMMAP_F_WRITE, v1, &one, 1, &a);
+    LOGF("ps5wl rammap: step 8 alias map va=%llx rc=%d\n", v1, e);
     if (e != 0) {
         if (rm_unmap(ops, v0) != 0)
             t->leaked_maps++;
-        return st_fail(ops, t, 7, e, t0, "map-alias");
+        ST_RELEASE();
+        return st_fail(ops, t, 8, e, t0, "map-alias");
     }
     for (tries = 0; tries < 8; tries++) {
         unsigned long long x = __atomic_load_n((unsigned long long *)(unsigned long)v0, __ATOMIC_SEQ_CST);
@@ -259,56 +336,58 @@ int ps5wl_rammap_selftest(const struct ps5wl_rammap_ops *ops, unsigned long long
             t->leaked_maps++;
         if (rm_unmap(ops, v0) != 0)
             t->leaked_maps++;
-        return st_fail(ops, t, 7, -EIO, t0, "alias-differs");
+        ST_RELEASE();
+        return st_fail(ops, t, 8, -EIO, t0, "alias-differs");
     }
-    LOGF("ps5wl rammap: step 7 two views of one frame agree (%d retr%s)\n", tries, tries == 1 ? "y" : "ies");
+    LOGF("ps5wl rammap: step 8 two views of one frame agree (%d retr%s)\n", tries, tries == 1 ? "y" : "ies");
     e = rm_unmap(ops, v1);
     if (e == 0)
         e = rm_unmap(ops, v0);
-    LOGF("ps5wl rammap: step 8 unmap both rc=%d\n", e);
+    LOGF("ps5wl rammap: step 9 unmap both rc=%d\n", e);
     if (e != 0) {
         if (rm_unmap(ops, v1) != 0)
             t->leaked_maps++;
         if (rm_unmap(ops, v0) != 0)
             t->leaked_maps++;
-        return st_fail(ops, t, 8, e, t0, "unmap-alias");
+        ST_RELEASE();
+        return st_fail(ops, t, 9, e, t0, "unmap-alias");
     }
+    ST_RELEASE();
+#undef ST_RELEASE
     t->ok = 1;
     t->us_total = now_us() - t0;
-    LOGF("ps5wl rammap: self-test PASSED in %llu us (one 16 KiB segment, nothing stays mapped)\n", t->us_total);
+    LOGF("ps5wl rammap: self-test PASSED in %llu us (two scattered 4 KiB pages, nothing stays mapped)\n", t->us_total);
     return 0;
 }
 
 /* ---- per-resource windows ----------------------------------------------------------------------------------------------------------------------------- */
 
-/* Map one call's segments at the first free arena VA.  A -EEXIST (something else of the process lives there) blocks those granules for good and the next free range is tried. */
+/* Map one call's segments at the first free place of the arena, opening the window it lands in when it is not open yet.  A window the core refuses (EEXIST: its PDPE is not empty) is never used again and the
+ * next free place is tried. */
 static int attach_call(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_budget *b, const struct lkl_rammap_seg *seg, unsigned n, unsigned long long bytes, unsigned long long *va_out)
 {
-    unsigned long gn = (unsigned long)(bytes / 0x4000ull);
+    const unsigned long pages = (unsigned long)(bytes / PAGE);
     int tries, e = -ENOMEM;
 
-    for (tries = 0; tries < 8; tries++) {
+    for (tries = 0; tries <= (int)PS5WL_RAMMAP_WINDOWS; tries++) {
         struct lkl_ctl_rammap_args a;
-        long g0 = arena_find(b, gn);
+        long g0 = arena_find(b, pages);
         unsigned long long va;
-        unsigned long i;
 
         if (g0 < 0)
             return -ENOMEM;
-        if (b->pt_pages + arena_new_windows(b, (unsigned long)g0, gn) > PS5WL_RAMMAP_MAX_PT_PAGES)
-            return -ENOMEM;
-        va = b->arena + (unsigned long long)g0 * 0x4000ull;
+        e = window_ensure(ops, b, (unsigned)((unsigned long)g0 / PS5WL_RAMMAP_WINDOW_PAGES));
+        if (e == -EEXIST)
+            continue;
+        if (e != 0)
+            return e;
+        va = b->arena + (unsigned long long)g0 * PAGE;
         e = rm_map(ops, LKL_RAMMAP_F_WRITE, va, seg, n, &a);
         if (e == 0) {
-            arena_charge(b, (unsigned long)g0, gn);
+            arena_charge(b, (unsigned long)g0, pages);
             *va_out = va;
-            return 0;
         }
-        if (e != -EEXIST)
-            return e;
-        for (i = (unsigned long)g0; i < (unsigned long)g0 + gn; i++)
-            BIT_SET(b->blocked, i);
-        LOGF("ps5wl rammap: arena granules %ld..%ld are occupied: blocked, trying the next free range\n", g0, g0 + (long)gn - 1);
+        return e;
     }
     return e;
 }
@@ -331,7 +410,7 @@ int ps5wl_rammap_attach(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_
     for (i = 0; i < nruns; i++) {
         if (!runs[i].len || runs[i].off > ram_bytes ||
             runs[i].len > ram_bytes - runs[i].off ||
-            runs[i].off + runs[i].len > ~0ull - (GROUP - 1))
+            runs[i].off + runs[i].len > ~0ull - (PAGE - 1))
             return -EINVAL;
         if (runs[i].len > PS5WL_RAMMAP_MAX_BYTES - backing_bytes)
             return -ENOMEM;
@@ -347,12 +426,12 @@ int ps5wl_rammap_attach(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_
         rc = -ENOMEM;
         goto out;
     }
-    /* 1: validate and coalesce, in resource order; a segment is a 16 KiB-group aligned range of frame offsets */
+    /* 1: validate and coalesce, in resource order; a segment is a 4 KiB-page aligned range of frame offsets: the pages the run touches (runs that touch or overlap the previous segment extend it) */
     for (i = 0; i < nruns; i++) {
         unsigned long long s, e2;
 
-        s = runs[i].off & ~(GROUP - 1);
-        e2 = (runs[i].off + runs[i].len + GROUP - 1) & ~(GROUP - 1);
+        s = runs[i].off & ~(PAGE - 1);
+        e2 = (runs[i].off + runs[i].len + PAGE - 1) & ~(PAGE - 1);
         if (nseg != 0 && s >= seg[nseg - 1].frame_off && s <= seg[nseg - 1].frame_off + seg[nseg - 1].len) {
             if (e2 > seg[nseg - 1].frame_off + seg[nseg - 1].len)
                 seg[nseg - 1].len = e2 - seg[nseg - 1].frame_off;
@@ -370,10 +449,6 @@ int ps5wl_rammap_attach(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_
         b->maps > PS5WL_RAMMAP_MAX_LIVE_MAPS || ncalls > PS5WL_RAMMAP_MAX_LIVE_MAPS - b->maps) {
         LOGF("ps5wl rammap: refuse attach: %u segments %llu bytes (live %llu bytes %u maps; budget %llu bytes %u maps)\n", nseg, total, b->bytes, b->maps,
              PS5WL_RAMMAP_MAX_BYTES, PS5WL_RAMMAP_MAX_LIVE_MAPS);
-        rc = -ENOMEM;
-        goto out;
-    }
-    if (arena_init(ops, b) != 0) {
         rc = -ENOMEM;
         goto out;
     }
@@ -432,7 +507,7 @@ int ps5wl_rammap_attach(const struct ps5wl_rammap_ops *ops, struct ps5wl_rammap_
 
         iov[i] = (void *)(unsigned long)(segva[sidx] + (runs[i].off - seg[sidx].frame_off));
     }
-    LOGF("ps5wl rammap: attach %u runs -> %u segments %llu bytes in %u calls (live now %llu bytes %u maps %u pt pages)\n", nruns, nseg, total, ncalls, b->bytes, b->maps, b->pt_pages);
+    LOGF("ps5wl rammap: attach %u runs -> %u segments %llu bytes in %u calls (live now %llu bytes %u maps)\n", nruns, nseg, total, ncalls, b->bytes, b->maps);
 out:
     free(seg);
     free(segva);

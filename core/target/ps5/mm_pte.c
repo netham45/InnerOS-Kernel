@@ -160,110 +160,29 @@ int ps5_pte_read(void *pmap, ps5_u64 va, ps5_u64 pte[4], unsigned *accessible)
     unlock(pmap);
     return err;
 }
-int ps5_pte_set_frames(void *pmap, ps5_u64 va, const ps5_u64 pa[4],
-                       const unsigned char want[4])
-{
-    const struct ps5_mm_raw *r = ps5_mm_raw_get();
-    volatile ps5_u64 *g;
-    unsigned i, changed = 0;
-
-    if (!pmap || !pa || !want || (va & (PS5_GROUP_BYTES - 1)))
-        return -E_INVAL;
-    for (i = 0; i < 4; i++)
-        if ((pa[i] & (PS5_SLOT_BYTES - 1)) ||
-            (pa[i] & ~PS5_PTE_FRAME) ||
-            (want[i] & ~7u) || (want[i] && !(want[i] & PS5_ACC_R)))
-            return -E_INVAL;
-    lock(pmap);
-    g = ps5_pte_locate(pmap, va);
-    if (!g) {
-        unlock(pmap);
-        return -E_NOENT;
-    }
-    for (i = 0; i < 4; i++) {
-        ps5_u64 old = __atomic_load_n((volatile pte_t_ *)&g[i],
-                                     __ATOMIC_RELAXED);
-        ps5_u64 n;
-
-        for (;;) {
-            /* The dark Sony entry leaves a b52/b54 software marker and no
-             * Accessed bit. Live unmanaged WB leaves have neither marker. */
-            n = ps5_pte_with_access(
-                ((old & ~(PS5_PTE_FRAME | (PS5_PTE_SEEN & ~PS5_PTE_V))) |
-                 pa[i] | PS5_PTE_ACCESSED), want[i]);
-            if (n == old)
-                break;
-            if (__atomic_compare_exchange_n((volatile pte_t_ *)&g[i],
-                                            &old, n, 0,
-                                            __ATOMIC_SEQ_CST,
-                                            __ATOMIC_RELAXED)) {
-                changed++;
-                break;
-            }
-        }
-    }
-    if (changed) {
-        r->invalidate_page(pmap, va);
-        ps5_mm_stat_edit(changed, 1);
-    }
-    unlock(pmap);
-    return (int)changed;
-}
-
-
-/* mode 0: access = want[i]; mode 1: access = old & want[0] */
-static int edit(void *pmap, ps5_u64 va, unsigned slot_mask, const unsigned char want[4], unsigned allowed, int mode, const ps5_u64 *frames, int unmanaged, unsigned *accessible)
+/* access = want[i] for every slot in slot_mask (V stays set whatever the access: the hole encoding is a V=1 PTE without access) */
+static int edit(void *pmap, ps5_u64 va, unsigned slot_mask, const unsigned char want[4], unsigned *accessible)
 {
     const struct ps5_mm_raw *r = ps5_mm_raw_get();
     volatile ps5_u64 *g;
     unsigned i, changed = 0, nchanged = 0, after = 0;
-    int err = 0, leaf = 0;
+    int err = 0;
 
     if (pmap == 0 || (va & (PS5_GROUP_BYTES - 1)) != 0 || (slot_mask & ~0xfu) != 0)
         return -E_INVAL;
     lock(pmap);
-    g = frames ? pte_locate(pmap, va, &leaf) : ps5_pte_locate(pmap, va);
-    if (!g) {
-        err = leaf == 2 ? -E_OPNOTSUPP : leaf ? -E_2BIG : -E_NOENT;
-        goto out;
-    }
-    if (!(g[0] & PS5_PTE_V)) {
+    g = ps5_pte_locate(pmap, va);
+    if (!g || !(g[0] & PS5_PTE_V)) {
         err = -E_NOENT;
-        if (frames) {
-            /* A dark accounted scaffold is removable, not absent: never
-             * enter over it. A group whose PTE0 lacks Sony's removal marker
-             * must not be handed to pmap_remove either. */
-            if (g[0] & PS5_PTE_SEEN)
-                err = -E_EXIST;
-            else
-                for (i = 0; i < 4; i++)
-                    if (__atomic_load_n((volatile pte_t_ *)&g[i], __ATOMIC_RELAXED)) {
-                        err = -E_OPNOTSUPP;
-                        break;
-                    }
-        }
         goto out;
-    }
-    if (frames) {
-        const ps5_u64 managed = unmanaged ? ps5_fw(PS5_FW_PS5_CONST_PTE_MANAGED) : 0;
-
-        for (i = 0; i < 4; i++) {
-            const ps5_u64 pte = __atomic_load_n((volatile pte_t_ *)&g[i], __ATOMIC_RELAXED);
-
-            if ((pte & PS5_PTE_FRAME) != frames[i] || (pte & managed)) {
-                err = -E_EXIST;
-                goto out;
-            }
-        }
     }
     for (i = 0; i < 4; i++) {
         if (slot_mask & (1u << i)) {
             ps5_u64 old = __atomic_load_n((volatile pte_t_ *)&g[i], __ATOMIC_RELAXED), n;
-            unsigned cur, acc;
+            unsigned acc;
 
             for (;;) {
-                cur = ps5_pte_access(old);
-                acc = mode == 0 ? want[i] : (cur & allowed);
+                acc = want[i];
                 if ((acc & PS5_ACC_R) == 0)
                     acc = 0;                                /* no READ: nothing is accessible on x86 */
                 n = ps5_pte_with_access(old, acc);
@@ -297,32 +216,7 @@ out:
 
 int ps5_pte_set(void *pmap, ps5_u64 va, unsigned slot_mask, const unsigned char want[4], unsigned *accessible)
 {
-    return edit(pmap, va, slot_mask, want, 0, 0, 0, 0, accessible);
-}
-/* The common re-fault into a mapped 16 KiB owner needs only one pmap lock
- * and one page-table walk: compare all four frames before changing access. */
-int ps5_pte_set_if_frames(void *pmap, ps5_u64 va, const ps5_u64 pa[4],
-                          const unsigned char want[4])
-{
-    if (!pa || !want)
-        return -E_INVAL;
-    return edit(pmap, va, 0xf, want, 0, 0, pa, 0, 0);
-}
-
-
-int ps5_pte_set_if_frames_unmanaged(void *pmap, ps5_u64 va,
-                                     const ps5_u64 pa[4], const unsigned char want[4])
-{
-    if (!pa || !want)
-        return -E_INVAL;
-    return edit(pmap, va, 0xf, want, 0, 0, pa, 1, 0);
-}
-
-int ps5_pte_restrict(void *pmap, ps5_u64 va, unsigned slot_mask, unsigned allowed, unsigned *accessible)
-{
-    unsigned char unused[4] = { 0, 0, 0, 0 };
-
-    return edit(pmap, va, slot_mask, unused, allowed, 1, 0, 0, accessible);
+    return edit(pmap, va, slot_mask, want, accessible);
 }
 
 /* ---- 2 MiB leaves ----------------------------------------------------------------------------------------------------------------------------------------- */
@@ -350,121 +244,4 @@ int ps5_pde_probe(void *pmap, ps5_u64 va, ps5_u64 *e)
     }
     unlock(pmap);
     return err;
-}
-
-ps5_u64 ps5_pde_next_leaf(void *pmap, ps5_u64 sva, ps5_u64 eva)
-{
-    const struct ps5_mm_raw *r = ps5_mm_raw_get();
-    volatile ps5_u64 *pml4, *pdp, *pd;
-    ps5_u64 x, a = sva & ~(PS5_WINDOW_BYTES - 1), found = PS5_WINDOW_NONE;
-    unsigned i4, i3, i2;
-
-    if (pmap == 0 || eva <= sva || eva > (1ull << 47))
-        return PS5_WINDOW_NONE;
-    lock(pmap);
-    pml4 = *(volatile ps5_u64 *const *)((char *)pmap + PS5_PMAP_PML4);
-    if (pml4 == 0)
-        goto out;
-    for (i4 = (unsigned)(a >> 39); i4 < 256 && ((ps5_u64)i4 << 39) < eva && found == PS5_WINDOW_NONE; i4++) {
-        x = pml4[i4];
-        if (!present(x))
-            continue;
-        pdp = (volatile ps5_u64 *)r->dmap(x & PS5_PTE_FRAME);
-        for (i3 = (a >> 39) == i4 ? (unsigned)((a >> 30) & 0x1ff) : 0; i3 < 512 && (((ps5_u64)i4 << 39) | ((ps5_u64)i3 << 30)) < eva && found == PS5_WINDOW_NONE; i3++) {
-            x = pdp[i3];
-            if (!present(x) || (x & PS5_PTE_PS))
-                continue;
-            pd = (volatile ps5_u64 *)r->dmap(x & PS5_PTE_FRAME);
-            for (i2 = (a >> 30) == (((ps5_u64)i4 << 9) | i3) ? (unsigned)((a >> 21) & 0x1ff) : 0; i2 < 512; i2++) {
-                const ps5_u64 w = ((ps5_u64)i4 << 39) | ((ps5_u64)i3 << 30) | ((ps5_u64)i2 << 21);
-
-                if (w >= eva)
-                    break;
-                x = __atomic_load_n((volatile pte_t_ *)&pd[i2], __ATOMIC_RELAXED);
-                if (present(x) && (x & PS5_PTE_PS) != 0) {
-                    found = w;
-                    break;
-                }
-            }
-        }
-    }
-out:
-    unlock(pmap);
-    return found;
-}
-
-unsigned ps5_pde_drop_leaves(void *pmap, ps5_u64 sva, ps5_u64 eva)
-{
-    unsigned n = 0;
-    ps5_u64 w, from = sva;
-
-    while ((w = ps5_pde_next_leaf(pmap, from, eva)) != PS5_WINDOW_NONE) {
-        (void)ps5_mm_remove(pmap, w, w + PS5_WINDOW_BYTES);
-        n++;
-        from = w + PS5_WINDOW_BYTES;
-    }
-    return n;
-}
-
-/* The first run of consecutive present PDE windows (a page table or a 2 MiB leaf; an absent PML4/PDP entry is a gap too) in [sva, eva): its base (>= the window of sva), *run_end = the end of the
- * run clipped to nothing (a multiple of the window size; the caller clips to eva).  PS5_WINDOW_NONE when [sva, eva) holds no present window.  One pass under the pmap lock; absent upper levels
- * are skipped, so a sparse 128 TiB address space costs a few hundred reads. */
-ps5_u64 ps5_pde_next_run(void *pmap, ps5_u64 sva, ps5_u64 eva, ps5_u64 *run_end)
-{
-    const struct ps5_mm_raw *r = ps5_mm_raw_get();
-    volatile ps5_u64 *pml4, *pdp, *pd;
-    ps5_u64 x, a = sva & ~(PS5_WINDOW_BYTES - 1), start = PS5_WINDOW_NONE, end = 0;
-    unsigned i4, i3, i2;
-
-    *run_end = 0;
-    if (pmap == 0 || eva <= sva || eva > (1ull << 47))
-        return PS5_WINDOW_NONE;
-    lock(pmap);
-    pml4 = *(volatile ps5_u64 *const *)((char *)pmap + PS5_PMAP_PML4);
-    if (pml4 == 0)
-        goto out;
-    for (i4 = (unsigned)(a >> 39); i4 < 256 && ((ps5_u64)i4 << 39) < eva; i4++) {
-        x = pml4[i4];
-        if (!present(x)) {
-            if (start != PS5_WINDOW_NONE)
-                goto out;
-            continue;
-        }
-        pdp = (volatile ps5_u64 *)r->dmap(x & PS5_PTE_FRAME);
-        for (i3 = (a >> 39) == i4 ? (unsigned)((a >> 30) & 0x1ff) : 0; i3 < 512 && (((ps5_u64)i4 << 39) | ((ps5_u64)i3 << 30)) < eva; i3++) {
-            const ps5_u64 g = ((ps5_u64)i4 << 39) | ((ps5_u64)i3 << 30);
-
-            x = pdp[i3];
-            if (!present(x)) {
-                if (start != PS5_WINDOW_NONE)
-                    goto out;
-                continue;
-            }
-            if (x & PS5_PTE_PS) {                                 /* a 1 GiB leaf (not made by this core): the whole gigabyte counts as present */
-                if (start == PS5_WINDOW_NONE)
-                    start = g > a ? g : a;
-                end = g + (1ull << 30);
-                continue;
-            }
-            pd = (volatile ps5_u64 *)r->dmap(x & PS5_PTE_FRAME);
-            for (i2 = (a >> 30) == (((ps5_u64)i4 << 9) | i3) ? (unsigned)((a >> 21) & 0x1ff) : 0; i2 < 512; i2++) {
-                const ps5_u64 w = g | ((ps5_u64)i2 << 21);
-
-                if (w >= eva)
-                    goto out;
-                x = __atomic_load_n((volatile pte_t_ *)&pd[i2], __ATOMIC_RELAXED);
-                if (present(x)) {
-                    if (start == PS5_WINDOW_NONE)
-                        start = w;
-                    end = w + PS5_WINDOW_BYTES;
-                } else if (start != PS5_WINDOW_NONE) {
-                    goto out;
-                }
-            }
-        }
-    }
-out:
-    unlock(pmap);
-    *run_end = start == PS5_WINDOW_NONE ? 0 : end;
-    return start;
 }
