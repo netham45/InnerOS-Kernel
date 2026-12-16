@@ -336,6 +336,32 @@ int main(void)
         }
         assert(nwlog == 0 && reads_outside == 0 && writes_outside == 0);                          /* the report never writes a register */
         put64(0x3a12538, (uint64_t)(uintptr_t)mmio);
+
+        /* A stall: busy, and no interrupt or completion counted for a second: sampled every 100 ms, every sample a line; a counter that moves ends it. */
+        put64(0x39dde00, sc);
+        mmio[R_GRBM_STATUS] = 0x80000001u;
+        put32(0x3388f40, 100);                                   /* cmpl_a moves (progress at 79000): a line for the change */
+        fake_now = MS(79000);
+        assert(ps5_gpuhang_report(sink_stub) == 1);
+        len = strlen(sinkbuf);
+        fake_now = MS(79500);                                    /* 0.5 s without progress: not a stall, nothing changed, no line */
+        assert(ps5_gpuhang_report(sink_stub) == 1 && strlen(sinkbuf) == len);
+        fake_now = MS(80100);                                    /* 1.1 s: a stall, 1.1 s since the last line */
+        assert(ps5_gpuhang_report(sink_stub) == 1 && strlen(sinkbuf) > len);
+        len = strlen(sinkbuf);
+        fake_now = MS(80150);                                    /* sampled every 100 ms now: 50 ms is too soon */
+        assert(ps5_gpuhang_report(sink_stub) == 0 && strlen(sinkbuf) == len);
+        fake_now = MS(80200);                                    /* and every sample is a line, nothing changed */
+        assert(ps5_gpuhang_report(sink_stub) == 1 && strlen(sinkbuf) > len);
+        len = strlen(sinkbuf);
+        put32(0x3388f40, 101);                                   /* the GPU completes something: back to the ordinary clocks */
+        fake_now = MS(80300);
+        assert(ps5_gpuhang_report(sink_stub) == 1 && strlen(sinkbuf) > len);
+        len = strlen(sinkbuf);
+        fake_now = MS(80400);                                    /* the 250 ms interval again */
+        assert(ps5_gpuhang_report(sink_stub) == 0 && strlen(sinkbuf) == len);
+        fake_now = MS(80600);
+        assert(ps5_gpuhang_report(sink_stub) == 1 && strlen(sinkbuf) == len);
     }
 
     /* 9. remove stops the poller */

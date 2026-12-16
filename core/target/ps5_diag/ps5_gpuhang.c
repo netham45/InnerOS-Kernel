@@ -379,6 +379,15 @@ static int gc_have;
 static ps5_u64 gc_last_sample, gc_last_emit;
 static ps5_u32 gc_seq;
 
+/* A busy GPU whose interrupt and completion counters have not moved for GC_STALL_TSC is stalled: it is then sampled every 100 ms and every sample is
+ * a line, so a stall that ends in a fault, a reset or a recovery shows the register state around it (the counters of a working GPU move every frame). */
+#define GC_STALL_TSC        (1000ull * 1596000ull / 1000ull)
+#define GC_STALL_SAMPLE_TSC (100ull * 1596000ull / 1000ull)
+#define GC_REPORT_STALL_TSC (100ull * 1596000ull / 1000ull)
+static ps5_u32 gc_prog_sum;
+static ps5_u64 gc_last_progress;
+static int gc_stalled;
+
 static ps5_u32 gc_krd32(ps5_u64 off)
 {
     return *(const volatile ps5_u32 *)(unsigned long)(gh_text + off);
@@ -460,7 +469,7 @@ unsigned ps5_gpuhang_report(void (*sink)(const char *s, int n))
     if (!sink || !__atomic_load_n(&gh_installed, __ATOMIC_ACQUIRE))
         return 0;
     now = gh_clock();
-    if (gc_last_sample != 0 && now - gc_last_sample < GH_SAMPLE_TSC)
+    if (gc_last_sample != 0 && now - gc_last_sample < (gc_stalled ? GC_STALL_SAMPLE_TSC : GH_SAMPLE_TSC))
         return 0;
     if (__atomic_exchange_n(&gh_busy, 1, __ATOMIC_ACQUIRE))
         return 0;
@@ -515,7 +524,12 @@ unsigned ps5_gpuhang_report(void (*sink)(const char *s, int n))
         cp.me_hdr = 0;
     }
     busy = (cp.grbm & 0x80000000u) != 0;
-    if (gc_differs(&s) || now - gc_last_emit >= (busy ? GC_REPORT_BUSY_TSC : GC_REPORT_QUIET_TSC)) {
+    if (gc_last_progress == 0 || s.irq_a + s.irq_b + s.cmpl_a + s.cmpl_b != gc_prog_sum) {
+        gc_prog_sum = s.irq_a + s.irq_b + s.cmpl_a + s.cmpl_b;
+        gc_last_progress = now ? now : 1;
+    }
+    gc_stalled = busy && now - gc_last_progress >= GC_STALL_TSC;
+    if (gc_differs(&s) || now - gc_last_emit >= (gc_stalled ? GC_REPORT_STALL_TSC : busy ? GC_REPORT_BUSY_TSC : GC_REPORT_QUIET_TSC)) {
         const int msg = s.text_hash != gc_prev.text_hash && text[0] != 0;
 
         gc_sink_line(sink, line, host_snprintf(line, sizeof(line) - 1,

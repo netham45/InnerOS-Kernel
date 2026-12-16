@@ -152,7 +152,7 @@ static struct {
     uint64_t ns_mult_q32, tsc_mult_q40, ns_bias, skipped;
     uint64_t armed_start_plus1; /* sole coordinator writer until teardown joins it */
     unsigned stop, wake;
-    lkl_thread_t coordinator, printer, hb;
+    lkl_thread_t coordinator, printer, hb, gc;
 } pf;
 
 /* Reader-only state; the resolver can add metadata but cannot touch or
@@ -2131,9 +2131,10 @@ pf_crash_check(void)
     return ps5_panicdiag_crash_report ? ps5_panicdiag_crash_report(pf_crash_sink) : 0;
 }
 
-/* GPU line (ps5_diag/ps5_gpuhang.c, firmware 10.60 only): the same thread samples the CP/GRBM/GCVM registers and the gc driver's ring-ownership, reset and fault bookkeeping and writes a `pf core gc`
- * line into the PF ring when something changed (at least every second while the GPU is busy).  The one-shot capture it replaces as the trigger ran from the guest's timer programming and never
- * fired in six GPU stalls (collect-pf95b).  Weak like the crash detector; the function rate-limits itself (one sample per 250 ms), so calling it every iteration costs a clock read. */
+/* GPU line (ps5_diag/ps5_gpuhang.c, firmware 10.60 only): samples the CP/GRBM/GCVM registers and the gc driver's ring-ownership, reset and fault bookkeeping and writes a `pf core gc` line into the PF ring
+ * when something changed (at least every second while the GPU is busy, every 100 ms while it is stalled).  The one-shot capture it replaces as the trigger ran from the guest's timer programming and never
+ * fired in six GPU stalls (collect-pf95b).  It has a thread of its own (pf_gc) because the heartbeat thread only exists with a pf layer on, and the line is wanted without one (collect-pf95b, pf112: no gc line
+ * in the whole session).  Weak like the crash detector; the function rate-limits itself (a sample per 250 ms, per 100 ms while stalled), so calling it every 100 ms costs a clock read. */
 extern unsigned ps5_gpuhang_report(void (*sink)(const char *s, int n)) __attribute__((weak));
 
 static void
@@ -2141,6 +2142,27 @@ pf_gpu_check(void)
 {
     if (ps5_gpuhang_report)
         (void)ps5_gpuhang_report(pf_crash_sink);
+}
+
+#define PF_GC_POLL_MS 100u
+
+static void
+pf_gc(void *unused)
+{
+    (void)unused;
+    if (!ps5_pf_priority("gc", 767))
+        return;
+    while (lkl_ld32(&lkl_keep.state) == LKL_STATE_BOOTING) {
+        if (!pf_wait(10))
+            return;
+    }
+    while (pf_running()) {
+        pf_gpu_check();
+        if (!pf.hb)
+            (void)pf_crash_check();             /* the crash detector rides the heartbeat thread, which a run with every pf layer off does not have */
+        if (!pf_wait(PF_GC_POLL_MS))
+            return;
+    }
 }
 
 static void
@@ -2163,7 +2185,6 @@ pf_hb(void *unused)
 
         pf_hb_emit_nowin(now);
         pf_vit_emit(now);
-        pf_gpu_check();
         if (pf_crash_check() && wait > PF_CRASH_MS)
             wait = PF_CRASH_MS;
         if (!pf_wait(wait))
@@ -2191,7 +2212,6 @@ pf_hb(void *unused)
             wait = ms < PF_HB_IDLE_MS ? (unsigned)(ms ? ms : 1) : PF_HB_IDLE_MS;
         }
         pf_vit_emit(now);
-        pf_gpu_check();
         if (pf_crash_check() && wait > PF_CRASH_MS)
             wait = PF_CRASH_MS;
         if (!pf_wait(wait))
@@ -2239,7 +2259,7 @@ pf_printer(void *unused)
 int
 lkl_pf_quiesce(void)
 {
-    if (!pf.allocation && !pf.hb)
+    if (!pf.allocation && !pf.hb && !pf.gc)
         return 0;
     __atomic_store_n(&pf.stop, 1, __ATOMIC_RELEASE);
     lkl_host_wake(&pf.stop);
@@ -2253,6 +2273,11 @@ lkl_pf_quiesce(void)
         if (lkl_host_thread_join_bounded(pf.hb, 100) != 0)
             return LKL_EBUSY;
         pf.hb = 0;
+    }
+    if (pf.gc) {
+        if (lkl_host_thread_join_bounded(pf.gc, 100) != 0)
+            return LKL_EBUSY;
+        pf.gc = 0;
     }
     __atomic_store_n(&pf.armed_start_plus1, 0, __ATOMIC_RELEASE);
     if (pf.printer) {
@@ -2283,7 +2308,7 @@ int
 lkl_pf_stop(void)
 {
     if (!pf.allocation)
-        return pf.hb ? lkl_pf_quiesce() : 0;           /* pf=gasp without windows: only the hb thread exists */
+        return pf.hb || pf.gc ? lkl_pf_quiesce() : 0;  /* pf=gasp without windows: only the hb and gc threads exist */
     if (lkl_pf_quiesce() != 0)
         return LKL_EBUSY;
     /* DEAD can unwind before the coordinator's seal. Free only after the
@@ -2358,11 +2383,13 @@ lkl_pf_start(void)
         e = pf_start_windows();
         if (e)
             return e;
-    } else if (!pf.hb) {
+    } else if (!pf.hb && !pf.gc) {
         __atomic_store_n(&pf.stop, 0, __ATOMIC_RELEASE);
     }
     if (!pf.hb && (pf.coordinator || lkl_pf_core_enabled(LKL_PF_CORE_GASP)))
         pf.hb = host_thread_create_named(pf_hb, NULL, "lkl-pf-hb");   /* diagnostic only: a failed start is not an error */
+    if (!pf.gc && ps5_gpuhang_report)
+        pf.gc = host_thread_create_named(pf_gc, NULL, "lkl-pf-gc");   /* likewise; runs with every pf layer off */
     return 0;
 }
 

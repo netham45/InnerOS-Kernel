@@ -1724,11 +1724,11 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
         (void)lkl_target_hostwait_start();
 #endif
 #if LKL_TARGET_PF
-    if (pf_core_mask & (PF_CORE_REC | PF_CORE_COORD | PF_CORE_GASP)) {
-        e = lkl_pf_start();
-        if (e)
-            host_log_printf("core: PF recorder unavailable err=%d\n", e);
-    }
+    /* Always: with every pf layer off it starts only the GPU reader's thread (`pf core gc`, ps5_diag/ps5_gpuhang.c); the recorder, coordinator and heartbeat
+     * threads still need their layer in pf_core_mask. */
+    e = lkl_pf_start();
+    if (e && (pf_core_mask & (PF_CORE_REC | PF_CORE_COORD | PF_CORE_GASP)))
+        host_log_printf("core: PF recorder unavailable err=%d\n", e);
 #endif
     if (!lkl_state_cas(LKL_STATE_BOOTING, LKL_STATE_RUNNING))
         return LKL_EOWNERDEAD;
