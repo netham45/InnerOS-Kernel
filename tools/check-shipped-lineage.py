@@ -26,6 +26,8 @@ KERNEL_SOURCE_BASES = {
     'v0.1.66': '96311e9f8',
     'v0.1.67': 'd4ddc5afc',
 }
+# The commit that removed the 16 KiB quartet layer and scripts/core-quartet.py.
+QUARTET_REMOVED = 'a7840adb1756c8e3d8f74f9c00a5a28ee16dbab3'
 GPU_FILES = (
     'core/dev/dev_gpu.c',
     'core/dev/dev_gpu.h',
@@ -158,11 +160,14 @@ def check_kernel(repo, ref, errors, lineage_repo=None, lineage_ref=None):
     contains(repo, ref, 'core/dev/dev_virtio.c', rb'void\s+dev_virtio_req_read\s*\(', errors)
     contains(repo, ref, 'core/dev/test/dev_blk_host.c', rb'void\s+t_swap_cluster_write_back\s*\(', errors)
     # The old claim-wait fixture was superseded by recolouring and shared-growth gates.
-    quartet = blob(repo, ref, 'scripts/core-quartet.py', errors)
-    if not (b'q-dirty-rehome-lru-exercised' in quartet or
-            (b'q-dirty-rehome-migration-exercised' in quartet and
-             b'q-shared-growth-no-recolour' in quartet)):
-        errors.append(f'{ref}: missing v68 dirty-rehome or successor quartet gate')
+    # The quartet layer and scripts/core-quartet.py were removed together; the gate
+    # only applies to refs that still carry them.
+    if not ancestor(repo, QUARTET_REMOVED, ref):
+        quartet = blob(repo, ref, 'scripts/core-quartet.py', errors)
+        if not (b'q-dirty-rehome-lru-exercised' in quartet or
+                (b'q-dirty-rehome-migration-exercised' in quartet and
+                 b'q-shared-growth-no-recolour' in quartet)):
+            errors.append(f'{ref}: missing v68 dirty-rehome or successor quartet gate')
 
     # v69: both Wine paths shipped enabled, not merely compiled in.
     contains(repo, ref, 'kernel/arch/lkl/kernel/ext_user/ldt.c',

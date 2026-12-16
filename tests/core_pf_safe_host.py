@@ -82,6 +82,7 @@ fixture = '''
 #define PF_CORE_PROF 2u
 #define PF_CORE_COORD 4u
 #define PF_CORE_HOSTWAIT 8u
+#define PF_CORE_GASP 16u
 ''' + function(BOOT, 'pf_parse_cmdline') + '\n' + function(RECIPE, 'core_pf_arg') + '\n' + function(RECIPE, 'core_pf_targets_arg') + r'''
 #define PF_COUNT_MASK ((UINT64_C(1) << 31) - 1)
 #define PF_EPOCH(w) (((uint64_t)(w) + 1) << 32)
@@ -98,7 +99,7 @@ int main(void)
 {
     unsigned mask;
     char buf[64];
-    assert(!pf_parse_cmdline("quiet foo=1", &mask) && mask == 15);
+    assert(!pf_parse_cmdline("quiet foo=1", &mask) && mask == 31);
     assert(!pf_parse_cmdline("pf=", &mask) && mask == 0);
     assert(!pf_parse_cmdline("quiet pf=core_rec,core_coord x=1", &mask) && mask == 5);
     assert(!pf_parse_cmdline("pf=core_prof,core_prof", &mask) && mask == 2);
@@ -119,13 +120,18 @@ int main(void)
     assert(core_pf_arg(buf, sizeof(buf), "core_hostwait,core_rec,gpud") == 26);
     assert(!strcmp(buf, " pf=core_rec,core_hostwait"));
     assert(!pf_parse_cmdline(buf, &mask) && mask == 9);
+    assert(core_pf_arg(buf, sizeof(buf), "gasp,hcpu,core_coord") == 19 && !strcmp(buf, " pf=core_coord,gasp"));   /* gasp is both a frontend toggle and the core's hb/vitals/crash thread: forwarded */
+    assert(core_pf_arg(buf, sizeof(buf), "gasp,comp,gpud,radv,venus,hcpu") == 8 && !strcmp(buf, " pf=gasp"));   /* gasp alone: no window layer on any side */
+    assert(!pf_parse_cmdline(buf, &mask) && mask == 16);
+    assert(!pf_parse_cmdline("pf=core_coord,gasp", &mask) && mask == 20);
+    assert(pf_parse_cmdline("pf=gasps", &mask) == EINVAL && pf_parse_cmdline("pf=gas", &mask) == EINVAL && pf_parse_cmdline("pf=gasp,", &mask) == EINVAL);
     assert(core_pf_targets_arg(buf, sizeof(buf), NULL) == 0);
     assert(core_pf_targets_arg(buf, sizeof(buf), "Borderlands4.exe,wineserver") == 39);
     assert(!strcmp(buf, " pf_targets=Borderlands4.exe,wineserver"));
     assert(core_pf_targets_arg(buf, sizeof(buf), "a b") == -EINVAL);
     assert(core_pf_targets_arg(buf, 8, "Borderlands4.exe") == -E2BIG);
     /* pf_targets= is not the core pf= option */
-    assert(!pf_parse_cmdline("pf_targets=Borderlands4.exe", &mask) && mask == 15);
+    assert(!pf_parse_cmdline("pf_targets=Borderlands4.exe", &mask) && mask == 31);
     bank.records.tickets = PF_EPOCH(7);
     enabled = LKL_PF_CORE_REC;
     assert(lkl_pf_on(7));
@@ -272,7 +278,12 @@ struct host_rec {
     struct host_rec *wnext, *wprev;
     void *td;
     u32 tid, granted, pf_target;
+    u64 wd_grant_tsc, wd_wake_tsc;
+    void *wd_wake_td;
+    u32 wd_wake_n;
 };
+static u64 host_tsc(void) { return 7; }
+static void *host_curthread(void) { return (void *)0; }
 struct lkl_sem {
     u64 state;
     struct host_rec *qhead, *qtail;

@@ -896,6 +896,7 @@ ps5_pri_bind(unsigned long long text_base, const struct lkl_kimports *imp)
     state = "armed";
 #if LKL_PRI_GUEST != 0
     lkl_host_pri_apply = ps5_guest_priority_apply;
+    lkl_host_pri_remote = 0;            /* ps5_guest_priority_apply acts only on the caller's own td: the waker must not ask */
 #endif
 #if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0
     lkl_host_pri_hook = pri_hook;

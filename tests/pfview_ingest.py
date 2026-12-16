@@ -474,33 +474,59 @@ class RealRunTests(unittest.TestCase):
         cache = os.path.join(os.path.dirname(TMP_ROOT), 'cache')
         cls.info = sessions.analyze_run(MAIN_RUN, cache)
 
-    def test_seven_sessions(self):
-        self.assertEqual([s.entry_pid for s in self.info.sessions], [105, 104, 109, 110, 5432, 6837, 105])
+    # The collector keeps appending to logs-9530.log, so the run grows by whole sessions at the end.
+    # Everything below pins the first seven sessions by id (their byte ranges are fixed once a later
+    # session has started) and asserts only invariants about the rest of the run.
+    PINNED = ['b0-p105-486865', 'b1-p104-867534', 'b2-p109-362060', 'b3-p110-218689',
+              'b3-p5432-2694855', 'b3-p6837-2805240', 'b4-p105-212540']
+
+    def pinned(self):
+        by = {s.session_id: s for s in self.info.sessions}
+        return [by[i] for i in self.PINNED]
+
+    def test_first_seven_sessions_are_stable(self):
+        ids = [s.session_id for s in self.info.sessions]
+        self.assertEqual(ids[:7], self.PINNED, 'the run only grows at its end')
+        self.assertEqual([s.entry_pid for s in self.pinned()], [105, 104, 109, 110, 5432, 6837, 105])
+        # sessions tile the log: each starts where the previous one ends
+        for a, b in zip(self.info.sessions, self.info.sessions[1:]):
+            self.assertEqual(a.main_hi, b.main_lo)
+        self.assertEqual(self.info.sessions[0].main_lo, 0)
 
     def test_boot_epochs(self):
         boots = [s.boot_index for s in self.info.sessions]
-        self.assertEqual(boots, [0, 1, 2, 3, 3, 3, 4])
-        self.assertEqual(len(set(boots[:-1])), 4, '4 epochs before the second 105')
-        self.assertEqual(self.info.sessions[-1].session_id, 'b4-p105-212540')
+        self.assertEqual(boots[:7], [0, 1, 2, 3, 3, 3, 4])
+        self.assertEqual(len(set(boots[:6])), 4, '4 epochs before the second 105')
+        self.assertEqual(boots, sorted(boots), 'boot epochs never go backwards')
+        self.assertEqual(boots[0], 0)
+        self.assertTrue(all(b - a in (0, 1) for a, b in zip(boots, boots[1:])))
 
     def test_bindings(self):
-        by = {s.session_id: s for s in self.info.sessions}
-        first = by['b0-p105-486865'].bundle
+        s = self.pinned()
+        first = s[0].bundle
         self.assertEqual((first['launcher'], first['kernel'], first['frontend']),
                          ('v0.1.143-pf95', 'v0.1.72-pf74', 'v0.1.67-pf95'))
-        for s in self.info.sessions[3:6]:
-            b = s.bundle
+        for x in s[3:6]:
+            b = x.bundle
             self.assertEqual((b['launcher'], b['kernel'], b['frontend']),
-                             ('v0.1.143-pf97', 'v0.1.72-pf76', 'v0.1.67-pf97'), s.session_id)
-            self.assertTrue(b['verified'], s.session_id)
+                             ('v0.1.143-pf97', 'v0.1.72-pf76', 'v0.1.67-pf97'), x.session_id)
+            self.assertTrue(b['verified'], x.session_id)
         # pid 105 occurs twice and binds to different launches
-        self.assertNotEqual(self.info.sessions[0].launch['prefix_ms'], self.info.sessions[-1].launch['prefix_ms'])
-        self.assertEqual(self.info.sessions[-1].bundle['kernel'], 'v0.1.72-pf76')
+        self.assertNotEqual(s[0].launch['prefix_ms'], s[6].launch['prefix_ms'])
+        self.assertEqual(s[6].bundle['kernel'], 'v0.1.72-pf76')
+        for x in self.info.sessions:
+            self.assertTrue(x.bundle and x.bundle['verified'], x.session_id)
 
     def test_end_classes(self):
-        classes = {s.entry_pid: s.end_class for s in self.info.sessions[3:6]}
+        s = self.pinned()
+        classes = {x.entry_pid: x.end_class for x in s[3:6]}
         self.assertEqual(classes, {110: 'watchdog-kill', 5432: 'clean', 6837: 'abrupt-or-limit'})
-        self.assertEqual(self.info.sessions[-1].end_class, 'abrupt-or-limit')
+        # b4-p105 was the last session when this was written (abrupt-or-limit); once a later session
+        # started it is classified from its own, now closed, byte range.
+        self.assertEqual(s[6].end_class, 'clean')
+        known = {'clean', 'watchdog-kill', 'abrupt-or-limit', 'signal-kill', 'open'}
+        for x in self.info.sessions:
+            self.assertIn(x.end_class, known, x.session_id)
 
 
 @unittest.skipUnless(os.path.isdir(LEGACY_RUN), 'pf7 run not present')

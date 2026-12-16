@@ -533,6 +533,8 @@ lkl_host_mem_release(void)
             }
         }
     }
+    if (ram_donated)
+        lkl_target_ram_unmap_done();                           /* only now: lkl_target_ram_unmap restored each leaf's saved PDE; kva_free below hands the range to Sony */
     if (lkl_ram_frame != NULL) {
         for (i = 0; i < lkl_ram_nframes; i += 4) {
             if (lkl_host_ram_group_single(i / 4)) {            /* four independent pages: each is freed on its own */

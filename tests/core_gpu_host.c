@@ -297,6 +297,10 @@ int main(int argc, char **argv)
 #if LKL_GPU_REGION_STATS
     if (only == NULL || strcmp(only, "region_stats") == 0) RUN(test_region_stats);
 #endif
+    if (only == NULL || strcmp(only, "gpu_live_line") == 0) RUN(test_gpu_live_line);
+#if LKL_TARGET_GPU_CTX_TRACE
+    if (only == NULL || strcmp(only, "trace_budget_classes") == 0) RUN(test_trace_budget_classes);
+#endif
 #if LKL_GPU_SLOW_JOB
     if (only == NULL || strcmp(only, "slow_job") == 0) RUN(test_slow_job);
 #endif

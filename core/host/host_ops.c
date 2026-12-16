@@ -183,6 +183,7 @@ lkl_host_register_smp_ops(void)
         .dead_unwind = host_dead_unwind,
         .thread_yield = host_op_thread_yield,
         .thread_set_priority = host_op_thread_set_priority,
+        .thread_priority_remote = &lkl_host_pri_remote,
     };
 
     ops.pc_curthread_off = host_kabi->pcpu_pc_curthread;

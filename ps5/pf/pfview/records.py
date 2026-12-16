@@ -83,7 +83,8 @@ _NOT_THREAD_DOC = re.compile(r'\btid=(?:count|acquisitions|source|BSD pid)')
 #   MEM_COUNTERS     counters sample
 #   THR_CPU_COVERAGE tid is always 0
 #   INFRA_UNKNOWN    unspecified
-CORE_NOT_THREAD = frozenset(('IRQ_DEFER', 'MEM_COUNTERS', 'THR_CPU_COVERAGE', 'INFRA_UNKNOWN'))
+#   INFRA_GAUGE      state gauges at window open/close, tid is always 0
+CORE_NOT_THREAD = frozenset(('IRQ_DEFER', 'MEM_COUNTERS', 'THR_CPU_COVERAGE', 'INFRA_UNKNOWN', 'INFRA_GAUGE'))
 # Core kinds whose tid is a native BSD TID (resolved through thr lines, THR
 # records and the THR_CPU role table): THR_CPU, SEM_GRANT ("tid=recipient BSD
 # TID"), IRQ_PUMP and every GPU_* kind (core GPU worker/bell/readback threads,
@@ -378,6 +379,8 @@ class WindowAssembler:
 
         self._absent_streak = {layer: 0 for layer in LAYERS}
         self._emitted = -1          # highest window id emitted
+        self._thr_chain = pa.ThrChain()   # packed `thrb` tables, chained by base=
+        self._thr_warned = {}
         self._prev_obs = None       # (wid, entries) of the previous emitted window
         self._intervals = {}
         self._kmode = kind_modes(kinds)
@@ -437,6 +440,18 @@ class WindowAssembler:
         kind, _, payload = body.partition(b' ')
         if not payload and kind not in (b'init',):
             self.stats[f'invalid {layer} pf text line'] += 1
+            return
+        if kind == b'thrb':
+            if layer == 'core':
+                try:
+                    m = pa.THRB_BODY.fullmatch(payload.decode('ascii').strip())
+                    wid = int(m[1]) if m else -1
+                    if wid < 0:
+                        raise ValueError
+                    if self._window(wid, prefix_ms) is not None:
+                        self._thr_chain.add_line(m[0])
+                except (ValueError, UnicodeDecodeError):
+                    self.stats['invalid core thrb record'] += 1
             return
         if kind == b'thr':
             if layer == 'core':
@@ -585,6 +600,7 @@ class WindowAssembler:
             self._emit(ws, nxt if nxt is not None and nxt.prepared else None)
             del self.open[wid]
             self._emitted = wid
+            self._thr_chain.drop_before(wid - 4 * pa.THR_REFRESH)
         self._laps_trim()
 
     def _laps_trim(self):
@@ -614,6 +630,12 @@ class WindowAssembler:
                 self._absent_streak[layer] = 0
             else:
                 self._absent_streak[layer] += 1
+        table = self._thr_chain.state(ws.wid)
+        if table:
+            ws.thr.update((g, b, t, c.encode('utf-8', 'replace')) for g, b, t, c in table.values())
+        for key, count in self._thr_chain.warnings.items():
+            self.stats[key] += count - self._thr_warned.get(key, 0)
+            self._thr_warned[key] = count
         ws.obs = self._observed(ws)
 
     def _decode_layer(self, ls):
@@ -817,6 +839,8 @@ class WindowAssembler:
             tg, c, src = lst[-1]
             ident = IDENT_AMBIGUOUS if len(sigs) > 1 else (
                 IDENT_INFERRED if all(s == SRC_CARRIED for _, _, s in lst) else IDENT_EXACT)
+            if ident == IDENT_AMBIGUOUS:
+                tg, c = 0, 0              # never an arbitrary candidate: the row stays unresolved
             gm.append((g, tg, c, ident))
         bm = []
         for b, lst in by_b.items():
@@ -825,6 +849,10 @@ class WindowAssembler:
             _, tg, c, src = cand[-1]
             ident = IDENT_AMBIGUOUS if len(sigs) > 1 else (
                 IDENT_INFERRED if all(s == SRC_CARRIED for *_, s in cand) else IDENT_EXACT)
+            if ident == IDENT_AMBIGUOUS:
+                # no arbitrary guest tgid: keep the role comm when the thread has exactly one, else unresolved
+                roles = {x[2] for x in lst if not x[0] and not x[1]}
+                tg, c = 0, (roles.pop() if len(roles) == 1 else 0)
             bm.append((b, tg, c, ident))
         return native.IdMap(gm), native.IdMap(bm)
 

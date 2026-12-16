@@ -5,9 +5,9 @@
  * pf subsystem toggled by the core BOOT option pf=core_hostwait, wakes every HW_TICK_NS inside each pf capture window and, for every worker found inside a host call, reads that thread's
  * scheduler state straight from its struct thread: td_state, td_inhibitors, td_wchan / td_wmesg (sleepq_add), td_blocked / td_lockname (turnstile_wait), td_oncpu.  A thread that is switched out
  * also has its saved frame pointer read from the pcb (cpu_switch) and its return addresses walked up its own kernel stack (the kernel is built with frame pointers).  The window's samples are
- * folded into a histogram keyed by (op, state, wmesg, lock name, top three frames, cpu when running) and the top entries are printed when the window closes:
+ * folded into a histogram keyed by (op, state, wmesg, lock name, top five frames, cpu when running) and the top entries are printed when the window closes:
  *
- *   ps5: blk hostwait op=write state=sleep wmesg=vmwait lock=- wchan=0x... f0=text+0x.. f1=text+0x.. f2=text+0x.. n=.. pct=.. inh=0x.. cpu=-
+ *   ps5: blk hostwait op=write state=sleep wmesg=vmwait lock=- wchan=0x... f0=+0x.. f1=+0x.. f2=+0x.. f3=+0x.. f4=+0x.. n=.. pct=.. inh=0x.. cpu=-
  *   ps5: blk hostwait total win=.. ticks=.. busy=.. samples=.. ... cov=..%
  *
  * Safety: the sampler never takes a lock and never calls into the kernel.  Every dereference is of the sampled thread's own struct thread (a worker thread the core created; it clears its slot
@@ -81,8 +81,8 @@ static inline lkl_u64 rd64(lkl_u64 a)
     return *(const volatile lkl_u64 *)(unsigned long)a;
 }
 
-/* Up to HW_NAME characters of the NUL-terminated string at p, only if p lies in the kernel text envelope or the core blob (and never reading past the end of that range).
- * "-" is a NULL pointer, "?" a pointer in neither range.  Unprintable bytes and blanks become '_'. */
+/* Up to HW_NAME characters of the NUL-terminated string at p, only if p lies in the kernel image [text_lo, img_hi) (text and the rodata above it, where every wmesg and lock name is) or in
+ * the core blob (and never reading past the end of that range).  "-" is a NULL pointer, "?" a pointer in neither range.  Unprintable bytes and blanks become '_'. */
 static void hw_name(const struct hw_env *e, lkl_u64 p, char *dst)
 {
     lkl_u64 hi;
@@ -94,8 +94,8 @@ static void hw_name(const struct hw_env *e, lkl_u64 p, char *dst)
         dst[0] = '-';
         return;
     }
-    if (in_range(p, e->text_lo, e->text_hi))
-        hi = e->text_hi;
+    if (in_range(p, e->text_lo, e->img_hi))
+        hi = e->img_hi;
     else if (in_range(p, e->core_lo, e->core_hi))
         hi = e->core_hi;
     else {
@@ -320,7 +320,7 @@ unsigned hw_scan(const struct hw_env *e)
     return found;
 }
 
-/* "text+0x..." of a kernel return address, or "-" */
+/* "+0x..": a kernel return address as its offset from the text base, or "-" */
 static void frame_str(const struct hw_env *e, lkl_u64 addr, char *dst, lkl_u32 n)
 {
     static const char hex[] = "0123456789abcdef";
@@ -335,29 +335,36 @@ static void frame_str(const struct hw_env *e, lkl_u64 addr, char *dst, lkl_u32 n
     }
     for (t = off >> 4; t; t >>= 4)
         digits++;
-    dst[len++] = 't'; dst[len++] = 'e'; dst[len++] = 'x'; dst[len++] = 't'; dst[len++] = '+'; dst[len++] = '0'; dst[len++] = 'x';
+    dst[len++] = '+'; dst[len++] = '0'; dst[len++] = 'x';
     for (i = 0; i < digits; i++)
         dst[len++] = hex[(off >> (4u * (digits - 1u - i))) & 15u];
     dst[len] = 0;
 }
 
+static lkl_u64 tsc_ns(lkl_u64 tsc)
+{
+    return (tsc / PF_TSC_KHZ) * 1000000ull + (tsc % PF_TSC_KHZ) * 1000000ull / PF_TSC_KHZ;
+}
+
 void hw_emit(const struct hw_env *e, lkl_u32 window, lkl_u32 ticks, lkl_u32 busy, lkl_u64 tick_ns)
 {
-    lkl_u64 calls[LKL_HW_OPS], host_tsc[LKL_HW_OPS], lost, host_ns = 0, ncalls = 0;
+    lkl_u64 calls[LKL_HW_OPS], op_ns[LKL_HW_OPS], lost, host_ns = 0, ncalls = 0;
     lkl_u32 printed[HW_TOP], np = 0, k, i, rej = 0;
 
     for (i = 0; i < LKL_HW_OPS; i++) {
+        lkl_u64 tsc;
+
         calls[i] = __atomic_exchange_n(&lkl_hw_pub.calls[i], 0, __ATOMIC_RELAXED);
-        host_tsc[i] = __atomic_exchange_n(&lkl_hw_pub.host_tsc[i], 0, __ATOMIC_RELAXED);
+        tsc = __atomic_exchange_n(&lkl_hw_pub.host_tsc[i], 0, __ATOMIC_RELAXED);
         ncalls += calls[i];
-        host_ns += (host_tsc[i] / PF_TSC_KHZ) * 1000000ull + (host_tsc[i] % PF_TSC_KHZ) * 1000000ull / PF_TSC_KHZ;
+        op_ns[i] = tsc_ns(tsc);
+        host_ns += op_ns[i];
     }
     lost = __atomic_exchange_n(&lkl_hw_pub.lost, 0, __ATOMIC_RELAXED);
     for (i = 1; i < HW_REJ_COUNT; i++)
         rej += hw.rej[i];
     if (ncalls == 0 && hw.samples == 0 && rej == 0)
         return;                                         /* nothing went through the host this window: stay quiet */
-
     for (k = 0; k < HW_TOP; k++) {
         lkl_u32 best = HW_TAB, j;
         lkl_u32 bn = 0;
@@ -401,8 +408,8 @@ void hw_emit(const struct hw_env *e, lkl_u32 window, lkl_u32 ticks, lkl_u32 busy
         for (j = 0; j < HW_KEY_FRAMES; j++)
             frame_str(e, t->frame[HW_SKIP + j], f[j], sizeof(f[j]));
         pct10 = (lkl_u32)((lkl_u64)t->n * 1000ull / hw.samples);
-        lkl_printf("ps5: blk hostwait op=%s state=%s wmesg=%s lock=%s wchan=%s f0=%s f1=%s f2=%s n=%u pct=%u.%u inh=%x cpu=%d\n", hw_op_name[t->op], hw_state_name[t->state], wm, lk, ws,
-                   f[0], f[1], f[2], t->n, pct10 / 10u, pct10 % 10u, t->inhib, (int)t->cpu);
+        lkl_printf("ps5: blk hostwait op=%s state=%s wmesg=%s lock=%s wchan=%s f0=%s f1=%s f2=%s f3=%s f4=%s n=%u pct=%u.%u inh=%x cpu=%d\n", hw_op_name[t->op], hw_state_name[t->state],
+                   wm, lk, ws, f[0], f[1], f[2], f[3], f[4], t->n, pct10 / 10u, pct10 % 10u, t->inhib, (int)t->cpu);
     }
     {
         lkl_u32 cov10 = 0;
@@ -411,8 +418,9 @@ void hw_emit(const struct hw_env *e, lkl_u32 window, lkl_u32 ticks, lkl_u32 busy
             cov10 = (lkl_u32)(((lkl_u64)(hw.samples + rej) * tick_ns * 1000ull) / host_ns);
         lkl_printf("ps5: blk hostwait states run=%u sleep=%u lock=%u rej=%u td=%u stk=%u pcb=%u rip=%u race=%u full=%u lost=%llu\n", hw.state_n[HW_ST_RUN], hw.state_n[HW_ST_SLEEP],
                    hw.state_n[HW_ST_LOCK], rej, hw.rej[HW_REJ_TD] + hw.rej[HW_REJ_ONCPU], hw.rej[HW_REJ_STACK], hw.rej[HW_REJ_PCB], hw.rej[HW_REJ_RIP], hw.rej[HW_RACED], hw.full, LU(lost));
-        lkl_printf("ps5: blk hostwait total win=%u ticks=%u busy=%u samples=%u cov=%u.%u%% host_us=%llu tick_us=%llu calls=r%llu/w%llu/f%llu\n", window, ticks, busy, hw.samples,
-                   cov10 / 10u, cov10 % 10u, LU(host_ns / 1000ull), LU(tick_ns / 1000ull), LU(calls[LKL_HW_READ]), LU(calls[LKL_HW_WRITE]), LU(calls[LKL_HW_FSYNC]));
+        lkl_printf("ps5: blk hostwait total win=%u ticks=%u busy=%u samples=%u cov=%u.%u%% host_us=%llu tick_us=%llu calls=r:%llu/w:%llu/f:%llu us=r:%llu/w:%llu/f:%llu\n", window, ticks, busy,
+                   hw.samples, cov10 / 10u, cov10 % 10u, LU(host_ns / 1000ull), LU(tick_ns / 1000ull), LU(calls[LKL_HW_READ]), LU(calls[LKL_HW_WRITE]), LU(calls[LKL_HW_FSYNC]),
+                   LU(op_ns[LKL_HW_READ] / 1000ull), LU(op_ns[LKL_HW_WRITE] / 1000ull), LU(op_ns[LKL_HW_FSYNC] / 1000ull));
     }
 }
 
@@ -420,6 +428,10 @@ int hw_env_bind(struct hw_env *e, lkl_u64 text_base)
 {
     e->text_lo = text_base;
     e->text_hi = text_base + PS5_HW_KTEXT_BYTES;
+    /* names (wmesg, lock names) live in the rodata above the text: the firmware table's image extent bounds them; never below the text end */
+    e->img_hi = text_base + PS5_HW_KIMAGE_BYTES;
+    if (e->img_hi < e->text_hi)
+        e->img_hi = e->text_hi;
     e->core_lo = (lkl_u64)(unsigned long)__core_text_start;
     e->core_hi = (lkl_u64)(unsigned long)__core_data_end;
     e->kva_min = 0xffff800000000000ull;
@@ -447,7 +459,7 @@ int hw_env_bind(struct hw_env *e, lkl_u64 text_base)
            e->o_pcb_rbp && e->o_pcb_rip && e->tds_running && e->tdi_sleeping && e->tdi_lock ? 0 : -1;
 }
 
-/* A window counts only the host calls entered inside it. */
+/* A window counts the host calls that finished inside it (counted at leave, with their time, so calls and host time always cover the same set). */
 static void pub_counters_reset(void)
 {
     lkl_u32 i;

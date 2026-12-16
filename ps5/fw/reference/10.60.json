@@ -797,6 +797,7 @@
     "ps5.func.ad_fpu_env_mxcsr": "0xac11d0",
     "ps5.func.ad_fpu_user_save_td": "0xa505f0",
     "ps5.func.all_core_instruction": "0x8e3140",
+    "ps5.func.bfs_fbc_sync": "0x8aeb20",
     "ps5.func.bridgenet_dofileread": "0x513a10",
     "ps5.func.bridgenet_dofilewrite": "0x514030",
     "ps5.func.bridgenet_falloc": "0x7482b0",

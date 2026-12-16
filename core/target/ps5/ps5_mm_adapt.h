@@ -43,6 +43,9 @@ struct ps5_mm_raw {
     void *kernel_pmap;
     void (*invalidate_cache)(void);                                              /* global write-back + invalidate of every CPU cache (0x8e3140); NULL in tests that do not model it */
     int (*read_user)(void *pmap, ps5_u64 va, ps5_u64 *value); /* G0: fault-safe user read */
+    /* Same-CPU invlpg of [sva, eva) when `pmap` is the address space loaded on THIS CPU (CR3 frame == the pmap's PML4 frame); returns 1 when it was current and the pages were flushed, 0 when not (nothing done).  Never a remote
+     * broadcast.  NULL in tests that do not model it. */
+    int (*invalidate_local)(void *pmap, ps5_u64 sva, ps5_u64 eva);
 };
 
 struct lkl_kimports;
@@ -61,18 +64,35 @@ int ps5_mm_remove(void *pmap, ps5_u64 sva, ps5_u64 eva);
 
 /* the op that issued an ps5_ownpt.c invalidate: ps5_own_map, ps5_own_set (+ set_2m), ps5_own_unmap, prot_range; everything else (rollback, table frees, leaf drops outside those, release, evict) is OTHER */
 enum { PS5_INVAL_MAP, PS5_INVAL_SLOTS, PS5_INVAL_UNMAP, PS5_INVAL_PROT, PS5_INVAL_OTHER, PS5_INVAL_KINDS };
+/* what a PTE rewrite did to a translation a CPU may hold (the strongest of a call's slots, order CLEAR > FRAME > NARROW > WIDEN > DONLY):
+ *   WIDEN   same frame and attributes, access only gained (RO -> RW, NX cleared);   NARROW  access lost, or lost and gained (RW -> RO, NX set);
+ *   FRAME   another frame or other attribute bits (the translation is simply different);   DONLY  only the Dirty/Accessed bits differ;   CLEAR  a present entry removed;
+ *   OTHER   no PTE of an op (fresh RAMMAP install, table free flush, rollback, release, evict, leaf drop).
+ * Only WIDEN and DONLY are ever answered without the all-CPU shootdown (ps5_own_set): an x86 TLB entry that is narrower than the PTE costs one spurious fault (Intel SDM 3A 4.10.4.3) or, on AMD, nothing
+ * (APM vol 2 5.5.3 "Invalidation of Table Entry Upgrades": hardware re-reads the table entry). */
+enum { PS5_CHG_WIDEN, PS5_CHG_NARROW, PS5_CHG_FRAME, PS5_CHG_DONLY, PS5_CHG_CLEAR, PS5_CHG_OTHER, PS5_CHG_KINDS };
+/* pm_active (the CPUs that run the pmap, pmap+0x40 of the 10.60 pmap_invalidate_range, 0x8e2d20: `add rax,0x40; mov rdi,[rax]; call 0x829fd0` with rax = pmap) bucketed by popcount: <=1, 2-3, 4-7, 8-11, 12+ */
+#define PS5_PMAP_ACTIVE_OFF 0x40u
+enum { PS5_FAN_1, PS5_FAN_2_3, PS5_FAN_4_7, PS5_FAN_8_11, PS5_FAN_12P, PS5_FAN_BUCKETS };
 
 struct ps5_mm_stats {
     ps5_u32 enters, removes, refused;
     ps5_u32 pte_edits;          /* 4 KiB PTEs rewritten by mm_pte.c */
     ps5_u32 invalidates;        /* pmap_invalidate_4k / _page calls (mm_pte.c, ps5_kmap.c and every ps5_ownpt.c inval()) */
-    /* ps5_ownpt.c inval() only: one call per kind; pages = translations really rewritten/cleared; span = pages of the ranges handed to invalidate_range (a 512 GiB release or a huge unmap spans billions); whether the call's whole reason was a Dirty-bit difference; TSC cycles spent inside the call */
+    /* ps5_ownpt.c inval() only: one call per kind; pages = translations really rewritten/cleared; span = pages of the ranges handed to invalidate_range (a 512 GiB release or a huge unmap spans billions); TSC cycles spent inside the call */
     ps5_u32 inval_kind[PS5_INVAL_KINDS];
-    ps5_u32 inval_dirty_only;
     ps5_u64 inval_pages, inval_span, inval_max_span, inval_cycles, inval_max_cycles;
+    /* the same calls by the number of CPUs in pm_active when the call started (fan-out: one IPI per CPU but this one) and by what the rewrite did to the translation */
+    ps5_u64 inval_fan_calls[PS5_FAN_BUCKETS], inval_fan_cyc[PS5_FAN_BUCKETS], inval_fan_max[PS5_FAN_BUCKETS];
+    ps5_u64 inval_chg_calls[PS5_CHG_KINDS], inval_chg_cyc[PS5_CHG_KINDS];
+    /* ps5_own_set decisions that needed no broadcast, by kind (WIDEN, DONLY), and the local invlpg passes done instead (the pmap was current here) */
+    ps5_u64 inval_skip[PS5_CHG_KINDS], inval_local;
 };
 void ps5_mm_stats(struct ps5_mm_stats *out);
 void ps5_mm_stat_edit(unsigned pte_edits, unsigned invalidates);    /* mm_pte.c */
-void ps5_mm_stat_inval(unsigned kind, ps5_u64 pages, ps5_u64 span, ps5_u64 cycles, int dirty_only);    /* ps5_ownpt.c inval(): in-memory counters only, no printing */
+/* ps5_ownpt.c inval(): in-memory counters only, no printing.  fan = popcount(pm_active) read before the call. */
+void ps5_mm_stat_inval(unsigned kind, unsigned chg, unsigned fan, ps5_u64 pages, ps5_u64 span, ps5_u64 cycles);
+/* ps5_ownpt.c: a rewrite that needed no broadcast (chg WIDEN or DONLY); local = a same-CPU invlpg was done. */
+void ps5_mm_stat_inval_skip(unsigned chg, int local);
 
 #endif

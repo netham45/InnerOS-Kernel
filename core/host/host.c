@@ -12,6 +12,7 @@ unsigned long host_pc_curthread_off;
 int (*lkl_host_pri_hook)(void *td, int role);
 unsigned int (*lkl_host_pri_apply)(void *td, lkl_u32 native_tid, lkl_s32 native_pid,
 				   struct lkl_host_priority *priority);
+unsigned int lkl_host_pri_remote;	/* a lkl_host_pri_apply on another thread's endpoint can succeed (FreeBSD); 0: only the caller's own (PS5) */
 int (*lkl_host_cpu_hook)(int role, void *td, const char *name);
 int (*lkl_host_ram_exports_live)(void);
 unsigned long long (*lkl_host_born_hook)(int path, void *creator_td, void *child_td, unsigned long long cookie);
@@ -221,8 +222,10 @@ lkl_host_init(const struct lkl_kimports *ki, const struct lkl_kabi *kabi,
     host_kabi = kabi;
     /* The loader's reserved slot is optional; older loaders cannot mirror
      * guest priorities.  The native thunk resolves the cached tid/pid. */
-    if (ki->reserved[0] != 0)
+    if (ki->reserved[0] != 0) {
         lkl_host_pri_apply = (unsigned int (*)(void *, lkl_u32, lkl_s32, struct lkl_host_priority *))(unsigned long)ki->reserved[0];
+        lkl_host_pri_remote = 1;        /* the FreeBSD thunk resolves any endpoint's td with tdfind and pins it */
+    }
     host_cfg.kthread_pages = cfg != NULL ? cfg->kthread_pages : 0;
     host_cfg.flags = cfg != NULL ? cfg->flags : 0;
     host_cfg.task_stack_pages = cfg != NULL ? cfg->task_stack_pages : 0;
@@ -289,6 +292,7 @@ lkl_host_fini(void)
     host_up = 0;
     lkl_host_pri_hook = NULL;           /* a target re-installs its policy at the next INIT */
     lkl_host_pri_apply = NULL;
+    lkl_host_pri_remote = 0;
     lkl_host_cpu_hook = NULL;
     lkl_core_host_ops.sleep_pri = NULL;
     lkl_host_born_hook = NULL;

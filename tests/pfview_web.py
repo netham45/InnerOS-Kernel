@@ -461,10 +461,29 @@ class LiveService(HandshakeMixin, unittest.TestCase):
             self.assertEqual(self.get(path)[0], 200, path)
         self.assertGreater(checked, 0, 'no artefacts built yet on the live service')
 
+    @staticmethod
+    def is_built(s):
+        """The page's own definition (render_index): built means a trace or an overview exists. A session
+        that was ingested into the store but never rendered carries only index.json (and maybe views)."""
+        return any(a['kind'] == 'trace' for a in s['artefacts']) or any(a['name'] == 'overview.svg' for a in s['artefacts'])
+
     def test_built_sessions_have_complete_artefact_set(self):
+        built = [s for s in self.sessions if self.is_built(s)]
+        self.assertTrue(built, 'no session has been built on the live service')
         for s in self.sessions:
-            if not s['artefacts']:
-                self.fail(f'{s["run"]}/{s["session_id"]}: nothing built')
+            if s in built:
+                continue
+            # ingested but never rendered: that is a state, not a defect, provided the ingest recorded no error
+            # and the index page says so
+            self.assertEqual({a['name'] for a in s['artefacts']} - {'index.json'}, set(),
+                             f'{s["session_id"]}: partial build (artefacts without overview/trace)')
+            st, _, body = self.get('/s/%s/%s' % (s['run'], s['session_id']))
+            self.assertEqual(st, 200)
+            st, _, idx = self.get('/a/%s/%s/index.json' % (s['run'], s['session_id']))
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(idx).get('errors'), {}, f'{s["session_id"]}: ingest recorded errors')
+            self.assertIn('not built', self.get('/')[2].decode())
+        for s in built:
             names = {a['name'] for a in s['artefacts']}
             for need in ('overview.svg', 'frames.svg', 'report.txt', 'index.json'):
                 self.assertIn(need, names, f'{s["session_id"]} lacks {need}')
@@ -481,6 +500,29 @@ class LiveService(HandshakeMixin, unittest.TestCase):
             name = 'compare-%s.svg' % b['session_id']
             if name in {x['name'] for x in a['artefacts']}:
                 self.assertIn('/a/%s/%s/%s' % (a['run'], a['session_id'], name), body.decode())
+
+
+class NegativeViewTag(WebInProcess):
+    """A view that starts before guest t=0 has a tag like -1340695992-5000; its artefacts must be served."""
+
+    def test_valid_artefact_parts(self):
+        self.assertTrue(web.valid_artefact_parts(['overview.svg']))
+        self.assertTrue(web.valid_artefact_parts(['views', '-1340695992-5000', 'report.txt']))
+        self.assertTrue(web.valid_artefact_parts(['views', '-9--3', 'report.txt']))
+        self.assertFalse(web.valid_artefact_parts(['-1340695992-5000']))
+        self.assertFalse(web.valid_artefact_parts(['views', '-x-5', 'report.txt']))
+        self.assertFalse(web.valid_artefact_parts(['views', '-5-9\n', 'report.txt']))
+        self.assertFalse(web.valid_artefact_parts(['views', '..', 'report.txt']))
+        self.assertFalse(web.valid_artefact_parts(['views', '-5-9', '-hidden']))
+
+    def test_negative_start_view_is_served(self):
+        d = os.path.join(viewspec.out_dir(self.root, RUN, SID), 'views', '-500000000-6000000000')
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, 'report.txt'), 'w') as f:
+            f.write('negative view report')
+        st, _, body = self.get('/a/%s/%s/views/-500000000-6000000000/report.txt' % (RUN, SID))
+        self.assertEqual(st, 200)
+        self.assertIn(b'negative view report', body)
 
 
 if __name__ == '__main__':

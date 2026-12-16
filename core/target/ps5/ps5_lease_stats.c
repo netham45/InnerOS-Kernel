@@ -136,7 +136,7 @@ static void lease_token_stats(void)
     }
     lease_control_stats();
     for (cpu = 0; cpu < ncpus; cpu++) {
-        struct k_peek p;
+        struct k_peek p = { 0 };
 
         if (!lkl_cpu_token_acct_snapshot(cpu, &acct)) {
             lkl_printf("ps5: lease: cpu=%u gets=%llu holds=%llu held_tsc=%llu waits=%llu wait_tsc=%llu\n",
@@ -144,7 +144,9 @@ static void lease_token_stats(void)
             lkl_printf("ps5: lease: cpu=%u rq_switches=%llu rq_tsc=%llu rq_max_tsc=%llu\n",
                        cpu, LU(acct.rq_switch_count), LU(acct.rq_switch_tsc), LU(acct.rq_switch_max_tsc));
         }
-        if (!lkl_cpu_lease_peek_cpu((int)cpu, &p))
+        if (lkl_cpu_lease_peek_cpu((int)cpu, &p)) {
+            lkl_printf("ps5: lease: cpu=%u peek_fail\n", cpu);
+        } else {
             lkl_printf("ps5: lease: cpu=%u owner=%llx st=%d held_ms=%llu pid=%d handoffs=%llu sleepers=%llu irq=%x\n",
                        cpu, LU(p.owner), lkl_host_thread_runstate((void *)(unsigned long)p.owner), LU(p.held_ms),
                        (int)p.cur_pid, LU(p.handoffs), LU(p.sleepers), p.irq_flags);
@@ -155,6 +157,14 @@ static void lease_token_stats(void)
                 lkl_printf("ps5: lease2: cpu=%u hostop_ph=%llu hostop_ip=%llx hostop_ms=%llu\n",
                            cpu, LU(p.hostop_ph), LU(p.hostop_ip), LU(p.hostop_ms));
             }
+        }
+        {
+            lkl_u64 free_cur, free_max, free_rep, irq_max;
+
+            if (!lkl_lease_free_watch_get(cpu, &free_cur, &free_max, &free_rep, &irq_max))
+                lkl_printf("ps5: lease: cpu=%u irq_pend_ms=%llu irq_events=%llx irq_carrier=%llx irq_pend_max_ms=%llu free_sleepers_ms=%llu free_sleepers_max_ms=%llu free_reports=%llu host_irq_pending=%llu\n",
+                           cpu, LU(p.irq_pend_ms), LU(p.irq_events), LU(p.irq_carrier), LU(irq_max), LU(free_cur), LU(free_max), LU(free_rep), LU(lkl_host_irq_pending()));
+        }
         for (unsigned recent = 0; recent < 4; recent++) {
             unsigned long site, state;
             lkl_u64 count;

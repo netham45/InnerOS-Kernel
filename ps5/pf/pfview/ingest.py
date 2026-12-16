@@ -334,6 +334,16 @@ def session_events(info, sess, clock):
     return out
 
 
+def session_hosterr_maps(info, sess):
+    """The manager's `hosterr-map` lines of one session: [(prefix_ms, text)]."""
+    if not sess.launch:
+        return []
+    mlog = info.manager
+    nxt = [l['order'] for l in mlog.launches if l['order'] > sess.launch['order']]
+    hi = min(nxt) if nxt else 1 << 60
+    return [(prefix, text) for prefix, order, text, _ in mlog.hosterr_maps if sess.launch['order'] < order < hi]
+
+
 def load_kinds(bundle, cache_dir):
     if not bundle or not bundle.get('kernel') or not bundle.get('frontend'):
         raise LookupError('session has no bound bundle; cannot choose the kind headers')
@@ -403,6 +413,9 @@ def ingest_session(info, sess, out_root, cache_dir, force=False, log=print):
         report = tp.finish()
         pump.drain()
         writer.add_events(session_events(info, sess, anchor_clock))
+        for prefix, text in session_hosterr_maps(info, sess):      # the host part file's hole/mapped state joins the same block's write history
+            tp.wlog.note_line(text, comp_ms_to_guest_ns(anchor_clock, prefix), 'hosterr-map')
+        blk_wlog = tp.wlog.summary()
         writer.set_series_table(tp.series_table())
         facts = dict(tp.facts)
         counts = dict(tp.counts)
@@ -439,6 +452,7 @@ def ingest_session(info, sess, out_root, cache_dir, force=False, log=print):
             },
             'counts': {'lap_notices': counts.get('lap_notices', 0) or pump.lap_lines,
                        'lost_lines': counts.get('lost_lines', 0)},
+            'blk_wlog': blk_wlog,
             'watermarks': {'logs9530': main_consumed, 'mirror': mirror_consumed},
         }
         records_written = writer.records

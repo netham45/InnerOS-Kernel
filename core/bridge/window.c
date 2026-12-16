@@ -10,6 +10,7 @@
 #include "lkl_kimports.h"
 #include "lkl_kabi.h"
 #include "lkl_host.h"
+#include "fd_acct.h"
 
 extern struct lkl_kimports lkl_core_imports __attribute__((visibility("hidden")));
 extern struct lkl_kabi lkl_core_kabi __attribute__((visibility("hidden")));
@@ -53,6 +54,7 @@ struct win_slot {
     lkl_u32 dead;                       /* released by Linux but not unmapped yet: still in ord[], REVOKED, counted live, invisible to by_id() */
     lkl_u32 claim;                      /* a thread is unmapping it (alone or inside a chain) */
     lkl_u16 cnext;                      /* while claimed in a chain: next slot index + 1 (0 = last) */
+    lkl_u64 born_ns;                    /* OPS->time() when the slot went LIVE: lkl_win_line's oldest_slot_ms (a slot that never goes away is the stuck one) */
 #if LKL_TARGET_DMEM_POOL
     lkl_u64 pool, poff;                 /* a physical-run slot (lkl_win_import_pool_at): the pool handle (0 = a shm slot) and the pool offset of wbase */
 #endif
@@ -76,6 +78,8 @@ static struct {
 } W;
 
 static lkl_u32 w_up;
+static lkl_u64 refuse_n[13];            /* refusals by enum win_refuse_reason, counted whether or not LKL_MM_DIAG is on (the diag tables are compiled out in production) */
+#define OPS (&lkl_core_host_ops)
 
 #define ST_ADD(f, n) __atomic_add_fetch(&W.st.f, (n), __ATOMIC_RELAXED)
 #define ST_SUB(f, n) __atomic_sub_fetch(&W.st.f, (n), __ATOMIC_RELAXED)
@@ -94,6 +98,7 @@ static void win_refuse(unsigned reason, int err, int fd, unsigned long caller)
     lkl_u64 n = __atomic_add_fetch(&refuse_diag.reasons[reason], 1, __ATOMIC_RELAXED);
     unsigned i;
 
+    __atomic_add_fetch(&refuse_n[reason], 1, __ATOMIC_RELAXED);
     ST_ADD(refused, 1);
     if (n <= 2) {
         struct lkl_win_refuse_sample *s = &refuse_diag.first[reason][n - 1];
@@ -121,6 +126,7 @@ static void win_refuse(unsigned reason, int err, int fd, unsigned long caller)
     (void)err;
     (void)fd;
     (void)caller;
+    __atomic_add_fetch(&refuse_n[reason], 1, __ATOMIC_RELAXED);
     ST_ADD(refused, 1);
 }
 #endif
@@ -419,6 +425,7 @@ import_common(int kfd, int at, lkl_u64 wbase, lkl_u64 wlen, struct lkl_win_info 
         s->wbase = wbase;
         s->wlen = wlen;
         s->flags = (flags & 1u) ? 0u : LKL_WIN_F_RO;        /* shm_file_info bit 0: writable */
+        s->born_ns = OPS->time();
         s->state = WS_LIVE;
         ord_insert(idx);
         out->id = make_id(idx, s->gen);
@@ -491,6 +498,7 @@ lkl_win_import_pool_at(lkl_u64 pool, lkl_u64 poff, lkl_u64 wbase, lkl_u64 wlen, 
         s->flags = 0;
         s->pool = pool;
         s->poff = poff;
+        s->born_ns = OPS->time();
         s->state = WS_LIVE;
         ord_insert(idx);
         out->id = make_id(idx, s->gen);
@@ -539,6 +547,7 @@ lkl_win_export(lkl_u64 id, int *kfd)
     struct win_slot *s;
     struct win_obj *o;
     void *fp = NULL;
+    int e;
 
     if (!__atomic_load_n(&w_up, __ATOMIC_ACQUIRE) || KI->finstall == NULL)
         return W_ENOSYS;
@@ -555,7 +564,10 @@ lkl_win_export(lkl_u64 id, int *kfd)
     lkl_host_hlock_unlock(W.lock);
     if (fp == NULL)
         return W_ENOENT;
-    return KI->finstall(cur_td(), fp, kfd, 0, NULL);
+    e = KI->finstall(cur_td(), fp, kfd, 0, NULL);
+    if (e == 0)
+        lkl_fd_acct_open(LKL_FA_WIN);                   /* the caller (bridge send path) closes it and counts the close */
+    return e;
 }
 
 int
@@ -874,8 +886,10 @@ lkl_win_obj_create(lkl_u64 *id)
     }
     e = KI->shm_create(td, &fd);
     if (e == 0) {
+        lkl_fd_acct_open(LKL_FA_WIN);
         e = KI->fget(td, fd, NULL, &fp);
         (void)KI->kern_close(td, fd);
+        lkl_fd_acct_close(LKL_FA_WIN);
         if (e != 0)
             fp = NULL;
     }
@@ -927,8 +941,10 @@ lkl_win_obj_resize(lkl_u64 id, lkl_u64 size)
     lkl_host_hlock_unlock(W.lock);
     e = KI->finstall(td, fp, &fd, 0, NULL);
     if (e == 0) {
+        lkl_fd_acct_open(LKL_FA_WIN);
         e = KI->kern_ftruncate(td, fd, (lkl_s64)size);
         (void)KI->kern_close(td, fd);
+        lkl_fd_acct_close(LKL_FA_WIN);
     }
     if (e != 0)
         return e == W_ENOMEM || e == W_EFBIG || e == W_EINVAL ? e : W_EIO;
@@ -997,6 +1013,7 @@ lkl_win_obj_map(lkl_u64 id, lkl_u64 off, lkl_u64 len, struct lkl_win_info *out)
         s->wbase = s->kva;
         s->wlen = len;
         s->flags = 0;
+        s->born_ns = OPS->time();
         s->state = WS_LIVE;
         ord_insert(idx);
         out->id = make_id(idx, s->gen);
@@ -1249,3 +1266,62 @@ void lkl_win_refuse_diag_snapshot(struct lkl_win_refuse_diag *out)
     out->caller_overflow = __atomic_load_n(&refuse_diag.caller_overflow, __ATOMIC_RELAXED);
 }
 #endif
+
+#ifndef LKL_HIDDEN
+#define LKL_HIDDEN __attribute__((visibility("hidden")))
+#endif
+extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) LKL_HIDDEN;
+
+/*
+ * WN1: one self-contained line (body only, no Linux call, lock-free):
+ *   win slots=<live>/<LKL_WIN_MAX> bytes=<live> objs=<live>/<LKL_WIN_OBJ_MAX> objs_released=<n> imported=<n> released=<n> unmap_stuck=<n> oldest_slot_ms=<age of the oldest LIVE slot>
+ *       refuse=<reason>:<n>,...   (reasons: notshm empty size range slot shmmap overlap prange pref pslot oslot ocreate omap; only the nonzero ones; "-" when none)
+ * A slot whose oldest_slot_ms keeps growing while unmap_stuck rises is the wired one; refusals are counted even with LKL_MM_DIAG=0.
+ */
+int
+lkl_win_line(char *buf, unsigned long n)
+{
+    static const char *const names[13] = { "notshm", "empty", "size", "range", "slot", "shmmap", "overlap", "prange", "pref", "pslot", "oslot", "ocreate", "omap" };
+    struct lkl_win_stats ws;
+    lkl_u64 now, oldest = 0;
+    unsigned long o;
+    unsigned i, any = 0;
+    int r;
+
+    if (n == 0 || !__atomic_load_n(&w_up, __ATOMIC_ACQUIRE))
+        return 0;
+    now = OPS->time();
+    for (i = 0; i < LKL_WIN_MAX; i++) {
+        lkl_u64 b;
+
+        if (__atomic_load_n(&W.slots[i].state, __ATOMIC_RELAXED) != WS_LIVE)
+            continue;
+        b = __atomic_load_n(&W.slots[i].born_ns, __ATOMIC_RELAXED);
+        if (b != 0 && now > b && now - b > oldest)
+            oldest = now - b;
+    }
+    lkl_win_stats_get(&ws);
+    r = host_snprintf(buf, n,
+        "win slots=%u/%u bytes=%llu objs=%u/%u objs_released=%llu imported=%llu released=%llu unmap_stuck=%llu oldest_slot_ms=%llu refuse=",
+        ws.slots_live, LKL_WIN_MAX, (unsigned long long)ws.bytes_live, ws.objs_live, LKL_WIN_OBJ_MAX, (unsigned long long)ws.objs_released,
+        (unsigned long long)ws.imported, (unsigned long long)ws.released, (unsigned long long)ws.unmap_stuck, (unsigned long long)(oldest / 1000000ull));
+    if (r < 0)
+        return 0;
+    o = (unsigned long)r < n ? (unsigned long)r : n - 1;
+    for (i = 0; i < 13 && o + 1 < n; i++) {
+        lkl_u64 c = __atomic_load_n(&refuse_n[i], __ATOMIC_RELAXED);
+
+        if (c == 0)
+            continue;
+        r = host_snprintf(buf + o, n - o, "%s%s:%llu", any ? "," : "", names[i], (unsigned long long)c);
+        if (r < 0)
+            break;
+        o += (unsigned long)r < n - o ? (unsigned long)r : n - o - 1;
+        any = 1;
+    }
+    if (!any && o + 2 < n) {
+        buf[o++] = '-';
+        buf[o] = '\0';
+    }
+    return (int)o;
+}

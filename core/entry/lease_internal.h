@@ -49,6 +49,7 @@ int lkl_cpu_lease_peek_cpu(int cpu, struct k_peek *out);
 #if LKL_SMP
 unsigned int lkl_ncpus(void);
 int lkl_cpu_token_acct_snapshot(unsigned int cpu, struct lkl_snap_lease_cpu_acct *out);
+int lkl_lease_free_watch_get(unsigned int cpu, lkl_u64 *cur_ms, lkl_u64 *max_ms, lkl_u64 *reports, lkl_u64 *irq_pend_max_ms);
 #endif
 
 #endif

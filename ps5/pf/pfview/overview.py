@@ -519,8 +519,7 @@ def frame_traces(ctx):
             if prev is not None and t > prev[0] and v >= prev[1]:
                 if t - prev[0] > 0:
                     pieces.append((prev[0], t, (v - prev[1]) * NS / (t - prev[0])))
-            if prev is None or v >= prev[1]:
-                prev = (t, v)
+            prev = (t, v)            # a counter reset re-bases here instead of skipping until it climbs back
         return pieces
     out.append(Trace('VideoOut flips (count deltas)', flip_build, hole='none', needs=flips))
     out.append(Trace('kwin DRM_ATOMIC (per sampled window)',
@@ -624,6 +623,49 @@ def heat_rows(ctx, n_rows):
     return wins, tot, order[:n_rows], order[n_rows:]
 
 
+def heat_matrix(agg, wins, rows, rest_keys, nb, binw, t0):
+    """(sums, denom): per-row, per-bin CPU ms sums and the number of windows where that row's own layer
+    was usable. denom == 0 means no data (drawn hatched), never zero CPU. The 'other' row (pk None)
+    counts windows where any of its layers was usable."""
+    sums = [[0.0] * nb for _ in rows]
+    denom = [[0] * nb for _ in rows]
+    ridx = {pk: i for i, pk in enumerate(rows) if pk is not None}
+    for w in wins:
+        b = min(nb - 1, int(((w['t0'] + w['t1']) // 2 - t0) / binw))
+        wid = w['win']
+        for i, pk in enumerate(rows):
+            if pk is not None:
+                layer = 'core' if pk[0] == 'g' else pk[1]
+                if agg.usable(wid, layer):
+                    denom[i][b] += 1
+        if rows and rows[-1] is None and any(agg.usable(wid, l) for l in ('core', 'gpud', 'comp')):
+            denom[-1][b] += 1
+        for pk, v in (agg.cpu.get(wid) or {}).items():
+            layer = 'core' if pk[0] == 'g' else pk[1]
+            if not agg.usable(wid, layer):
+                continue
+            i = ridx.get(pk)
+            if i is None and pk in rest_keys:
+                i = len(rows) - 1
+            if i is not None:
+                sums[i][b] += v / 1e6
+    return sums, denom
+
+
+def drop_share(dropped, declared):
+    """dropped / (declared + dropped): `declared` counts only the records that were kept."""
+    tot = declared + dropped
+    return dropped / tot if tot > 0 else None
+
+
+def extend_to_events(agg, t0, t1):
+    """Whole-session axis: widen [t0, t1) so launch, session-end and pre-window events are inside."""
+    ts = [e[0] for e in agg.events]
+    if not ts:
+        return t0, t1
+    return min(t0, min(ts)), max(t1, max(ts) + 1)
+
+
 def draw_heat(svg, ctx, y, n_rows):
     agg = ctx.agg
     wins, tot, top, rest = heat_rows(ctx, n_rows)
@@ -641,28 +683,12 @@ def draw_heat(svg, ctx, y, n_rows):
         labels.append(f'other ({len(rest)} processes)')
     nb = min(2400, max(1, int(math.ceil(ctx.span / agg.cadence_ns))))
     binw = ctx.span / nb
-    sums = [[0.0] * nb for _ in rows]
-    counts = [0] * nb
-    ridx = {pk: i for i, pk in enumerate(rows) if pk is not None}
-    for w in wins:
-        if not agg.usable(w['win'], 'core'):
-            continue
-        b = min(nb - 1, int(((w['t0'] + w['t1']) // 2 - ctx.t0) / binw))
-        counts[b] += 1
-        for pk, v in (agg.cpu.get(w['win']) or {}).items():
-            layer = 'core' if pk[0] == 'g' else pk[1]
-            if not agg.usable(w['win'], layer):
-                continue
-            i = ridx.get(pk)
-            if i is None and pk in rest_keys:
-                i = len(rows) - 1
-            if i is not None:
-                sums[i][b] += v / 1e6
+    sums, denom = heat_matrix(agg, wins, rows, rest_keys, nb, binw, ctx.t0)
     vals = []
     for i, r in enumerate(sums):
         for b in range(nb):
-            if counts[b]:
-                r[b] /= counts[b]
+            if denom[i][b]:
+                r[b] /= denom[i][b]
                 if r[b] > 0:
                     vals.append(r[b])
     vals.sort()
@@ -671,7 +697,7 @@ def draw_heat(svg, ctx, y, n_rows):
     pix = bytearray(nb * len(rows) * 4)
     for i, r in enumerate(sums):
         for b in range(nb):
-            if counts[b]:
+            if denom[i][b]:
                 rr, gg, bb = colormap(r[b] / vmax)
                 o = (i * nb + b) * 4
                 pix[o:o + 4] = bytes((rr, gg, bb, 255))
@@ -852,7 +878,7 @@ def draw_coverage(svg, ctx, y, notrec):
     for w in agg.windows_in(ctx.t0, ctx.t1):
         dec = sum(r['declared'] for r in w['layers'].values() if isinstance(r['declared'], int) and r['declared'] > 0)
         drp = sum(r['dropped'] for r in w['layers'].values() if isinstance(r['declared'], int) and r['declared'] > 0)
-        shares.append((w['t0'], w['t1'], (drp / dec) if dec else None))
+        shares.append((w['t0'], w['t1'], drop_share(drp, dec)))
     h = 30
     svg.rect(LEFT, y, PW, h, '#fbfbfb', stroke='#d0d0d0', stroke_width=0.6)
     vals = [s[2] for s in shares if s[2] is not None]
@@ -926,6 +952,8 @@ def run(spec, root, outdir):
     store = Store(path)
     t0, t1 = viewspec.resolve_interval(spec, path)
     agg = Agg(store).scan()
+    if viewspec.is_whole_session(spec, path):
+        t0, t1 = extend_to_events(agg, t0, t1)
     S = SeriesSet(store)
     n_rows = spec['options'].get('heat_rows') or spec['tracks']['expand_top_processes']
     svg, ctx = render(agg, S, t0, t1, max(1, n_rows))

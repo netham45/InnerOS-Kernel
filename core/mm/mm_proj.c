@@ -10,7 +10,7 @@
  * ENODEV (MAP). MAP never waits for memory. Destruction drops the vmspace
  * reference outside the projection lock and the vmproj mutex.
  *
- * No printing, no FreeBSD panic: failures are returned as negative errnos.
+ * No printing (except lkl_mm_vplock_line, the periodic stats hook), no FreeBSD panic: failures are returned as negative errnos.
  */
 #include <stddef.h>
 #include "lkl_mm.h"
@@ -69,6 +69,7 @@ struct lkl_vmproj {
 static struct mm_counter_slot {
     struct lkl_mm_stats stats;
     struct { lkl_u64 n, tsc, max; } optim[3];
+    struct { lkl_u64 n, contended, wait, max; } vpl[5];    /* vmproj lock acquires by caller class (vpl_class): count, acquires that had to block, cycles blocked, longest block */
     char pad[64];
 } __attribute__((aligned(64))) counters[LKL_MM_COUNTER_CPUS + 1];
 
@@ -82,6 +83,96 @@ static void stat_change(lkl_u64 *field, lkl_u64 delta, unsigned slot)
 #define STAT_ADD(f, n) do { unsigned slot_ = lkl_mm_counter_slot(); \
     stat_change(&counters[slot_].stats.f, (n), slot_); } while (0)
 #define STAT_SUB(f, n) STAT_ADD(f, -(lkl_u64)(n))
+
+/* The vmproj mutex is a host futex mutex with no spin phase: a contended acquire sleeps and is woken by the unlocker (host_mutex.c).  Where a stats period is set (the PS5) every acquire is tried first; only a failed try is timed
+ * around the blocking lock.  Classes: the kind of the ops of the batch (MAP, UNMAP, PROTECT), FLUSH = a batch of mixed kinds (the Linux side's queued revocations), OTHER = attach, release, resident, empty batches. */
+enum { VPL_MAP, VPL_UNMAP, VPL_PROT, VPL_FLUSH, VPL_OTHER, VPL_KINDS };
+#ifdef LKL_SMP
+int host_op_mutex_trylock(struct lkl_mutex *m);
+#endif
+
+static lkl_u64
+op_tsc(void)
+{
+    unsigned int aux;
+
+    return __builtin_ia32_rdtscp(&aux);
+}
+
+static unsigned
+vpl_class(const struct lkl_mm_projection *ops, lkl_u32 count)
+{
+    lkl_u32 i;
+
+    if (ops == NULL || count == 0)
+        return VPL_OTHER;
+    for (i = 1; i < count; i++)
+        if (ops[i].kind != ops[0].kind)
+            return VPL_FLUSH;
+    switch (ops[0].kind) {
+    case LKL_MM_PROJECT_MAP:
+    case LKL_MM_PROJECT_MAP2M:
+        return VPL_MAP;
+    case LKL_MM_PROJECT_UNMAP:
+        return VPL_UNMAP;
+    case LKL_MM_PROJECT_PROTECT:
+        return VPL_PROT;
+    default:
+        return VPL_OTHER;
+    }
+}
+
+static void
+vpl_note(unsigned cls, int blocked, lkl_u64 cycles)
+{
+    const unsigned slot = lkl_mm_counter_slot();
+    struct mm_counter_slot *s = &counters[slot];
+
+    if (slot == LKL_MM_COUNTER_CPUS) {
+        lkl_u64 cur = __atomic_load_n(&s->vpl[cls].max, __ATOMIC_RELAXED);
+
+        __atomic_fetch_add(&s->vpl[cls].n, 1, __ATOMIC_RELAXED);
+        if (blocked) {
+            __atomic_fetch_add(&s->vpl[cls].contended, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&s->vpl[cls].wait, cycles, __ATOMIC_RELAXED);
+            while (cur < cycles && !__atomic_compare_exchange_n(&s->vpl[cls].max, &cur, cycles, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                ;
+        }
+    } else {
+        s->vpl[cls].n++;
+        if (blocked) {
+            s->vpl[cls].contended++;
+            s->vpl[cls].wait += cycles;
+            if (cycles > s->vpl[cls].max)
+                s->vpl[cls].max = cycles;
+        }
+    }
+}
+
+static void
+vp_lock(struct lkl_vmproj *vp, unsigned cls)
+{
+    if (LKL_TARGET_STATS_PERIOD_NS == 0) {
+        OPS->mutex_lock(vp->lock);
+        return;
+    }
+#ifdef LKL_SMP
+    {
+        lkl_u64 t0;
+
+        if (host_op_mutex_trylock(vp->lock)) {
+            vpl_note(cls, 0, 0);
+            return;
+        }
+        t0 = op_tsc();
+        OPS->mutex_lock(vp->lock);
+        vpl_note(cls, 1, op_tsc() - t0);
+    }
+#else
+    OPS->mutex_lock(vp->lock);                  /* one CPU at a time (the lease): nothing can contend, the acquires are only counted */
+    vpl_note(cls, 0, 0);
+#endif
+}
 
 /* Host memory shortage (plan: docs/PS5_MEMORY_PRESSURE_NOTE.md).  pmap_enter is called with PMAP_ENTER_NOSLEEP (0x100 on 11.0, 11.4 and 14.4, vm/pmap.h): without it a page-table /
  * pv page shortage sleeps in vm_wait WITH THE CPU LEASE HELD (the fault entry is a lease hold), stalling every Linux task behind one host allocation.  With it pmap_enter returns
@@ -188,6 +279,33 @@ lkl_mm_stats(struct lkl_mm_stats *out)
     }
 }
 
+extern int lkl_printf(const char *fmt, ...);
+
+/* `ps5: stats: vplock`, one line per caller class that took the vmproj lock at least once (core/target/ps5 lkl_target_stats_line, the 15 s hook): n = acquires, cont = acquires that found it held and slept, wait = TSC cycles slept
+ * summed, max = the longest single sleep.  Silent where no stats period is set (nothing is counted). */
+void
+lkl_mm_vplock_line(void)
+{
+    static const char *const name[VPL_KINDS] = { "map", "unmap", "prot", "flush", "other" };
+    unsigned k, cpu;
+
+    for (k = 0; k < VPL_KINDS; k++) {
+        lkl_u64 n = 0, cont = 0, wait = 0, max = 0;
+
+        for (cpu = 0; cpu <= LKL_MM_COUNTER_CPUS; cpu++) {
+            const lkl_u64 m = __atomic_load_n(&counters[cpu].vpl[k].max, __ATOMIC_RELAXED);
+
+            n += __atomic_load_n(&counters[cpu].vpl[k].n, __ATOMIC_RELAXED);
+            cont += __atomic_load_n(&counters[cpu].vpl[k].contended, __ATOMIC_RELAXED);
+            wait += __atomic_load_n(&counters[cpu].vpl[k].wait, __ATOMIC_RELAXED);
+            if (m > max)
+                max = m;
+        }
+        if (n != 0)
+            lkl_printf("ps5: stats: vplock cls=%s n=%llu cont=%llu wait=%llu max=%llu\n", name[k], (unsigned long long)n, (unsigned long long)cont, (unsigned long long)wait, (unsigned long long)max);
+    }
+}
+
 struct lkl_vmproj *
 lkl_mm_vmproj_create(void *proc)
 {
@@ -219,7 +337,7 @@ lkl_mm_vmproj_destroy(struct lkl_vmproj *vp)
 {
     if (vp == NULL)
         return 0;
-    OPS->mutex_lock(vp->lock);
+    vp_lock(vp, VPL_OTHER);
     if (vp->state == ST_ATTACHED) {
         OPS->mutex_unlock(vp->lock);
         return LKL_EBUSY;
@@ -244,7 +362,7 @@ lkl_mm_vmproj_resident(struct lkl_vmproj *vp)
 {
     lkl_u64 n = 0;
 
-    OPS->mutex_lock(vp->lock);
+    vp_lock(vp, VPL_OTHER);
 #ifdef MM_PROJ_RESIDENT
     if (vp->state == ST_ATTACHED)
         n = MM_PROJ_RESIDENT(vp);                                      /* the native pages the target's own tables hold */
@@ -282,7 +400,7 @@ mm_attach(void *opaque, lkl_u64 mm_id, lkl_s32 pid, lkl_s32 tid, lkl_u64 *granul
 
     if (vp == NULL || granule == NULL || mm_id == 0)
         return -E_INVAL;
-    OPS->mutex_lock(vp->lock);
+    vp_lock(vp, VPL_OTHER);
     if (vp->state == ST_ATTACHED) {
         err = -E_BUSY;
     } else if (vp->state == ST_RELEASED) {
@@ -403,14 +521,6 @@ one_op(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
 }
 
 /* Per-op timers (the PS5's lease-phase dump, `ps5: lease: ops`): how long MAP / UNMAP / PROTECT run inside the projector (the lease is held across them).  Off where no stats period is set. */
-static lkl_u64
-op_tsc(void)
-{
-    unsigned int aux;
-
-    return __builtin_ia32_rdtscp(&aux);
-}
-
 static void
 op_timed(unsigned kind, lkl_u64 cycles)
 {
@@ -444,7 +554,7 @@ mm_project(void *opaque, const struct lkl_mm_projection *ops, lkl_u32 count)
 
     if (vp == NULL || (ops == NULL && count != 0))
         return -E_INVAL;
-    OPS->mutex_lock(vp->lock);
+    vp_lock(vp, vpl_class(ops, count));
     if (vp->state == ST_NEW) {
         err = -E_INVAL;
     } else {
@@ -475,7 +585,7 @@ mm_project_checked(void *opaque, const struct lkl_mm_projection *ops,
 
     if (!vp || !seq || (!ops && count))
         return -E_INVAL;
-    OPS->mutex_lock(vp->lock);
+    vp_lock(vp, vpl_class(ops, count));
     if (__atomic_load_n(seq, __ATOMIC_SEQ_CST) != expected)
         err = -E_STALE;
     else if (vp->state != ST_ATTACHED)
@@ -506,7 +616,7 @@ mm_release(void *opaque, lkl_u64 mm_id)
 
     if (vp == NULL)
         return -E_INVAL;
-    OPS->mutex_lock(vp->lock);
+    vp_lock(vp, VPL_OTHER);
     if (vp->state == ST_RELEASED) {
         /* idempotent */
     } else if (vp->state == ST_NEW || vp->mm_id != mm_id) {

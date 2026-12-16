@@ -22,6 +22,7 @@
 
 #include "lkl_host.h"
 #include "window.h"
+#include "fd_acct.h"
 
 static int g_checks, g_fail;
 #define CHECK(cond) do { g_checks++; if (!(cond)) { g_fail++; \
@@ -671,6 +672,13 @@ int main(void)
     shm_map_fail = 0;
     lkl_win_stats_get(&st);
     CHECK(st.imported == 3 && st.refused == 4 && st.slots_live == 3 && st.bytes_live == 8192 + 8192 + 4096);
+    {   /* WN1: the line is bounded and carries the refusals by reason; the oldest slot has an age */
+        char line[200] = "";
+        int n = lkl_win_line(line, sizeof(line));
+
+        CHECK(n == (int)strlen(line) && n > 0 && n <= 199 && strncmp(line, "win slots=3/", 12) == 0 && strstr(line, "oldest_slot_ms=") != NULL);
+        CHECK(strstr(line, "refuse=-") == NULL);                              /* four refusals happened */
+    }
     CHECK(mappings_live == 3 && files_live == 3);                            /* refused imports dropped their references */
 
     /* page resolution: inside, edges, outside, alignment, RO write */
@@ -962,6 +970,7 @@ int main(void)
     lkl_win_stats_get(&st);
     CHECK(st.slots_live == 0 && st.bytes_live == 0 && st.imported + st.obj_chunks == st.released);
     CHECK(mappings_live == 0 && files_live == 0 && map_calls == unmap_calls);
+    CHECK(lkl_fd_acct[LKL_FA_WIN][1] > 0 && lkl_fd_acct[LKL_FA_WIN][0] >= lkl_fd_acct[LKL_FA_WIN][1]);   /* KF1: create/grow close what they open; exports are closed by the bridge (not under test here) */
     CHECK(lkl_win_fini() == 0);
     CHECK(lkl_win_page(b.kva, 1, &page) == -19);                             /* down: nothing resolves */
     CHECK(lkl_win_import_fd(5, &a) == 22);

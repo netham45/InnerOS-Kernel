@@ -96,6 +96,68 @@ class InvalAndFutexFamilies(unittest.TestCase):
         rows = {(r[1], r[2], r[3]): r for r in tab.values()}
         self.assertEqual(rows[('ps5: stats: inval', '', 'calls')][4], 'counter')
 
+    def test_kmap_unmap_line(self):
+        tp = parser()
+        tp.feed_line('main', 1000, PRE + 'ps5: stats: kmap-unmap calls=90000 pages=90000 cleared=89990 single=89999 cyc=450000000 max_cyc=2000000 if_off=0')
+        p, tab = pts(tp)
+        self.assertEqual(p[('ps5: stats: kmap-unmap', '', 'calls')][0][1], 90000)
+        self.assertEqual(p[('ps5: stats: kmap-unmap', '', 'single')][0][1], 89999)
+        self.assertEqual(p[('ps5: stats: kmap-unmap', '', 'if_off')][0][1], 0)
+
+    def test_shootdown_diagnostic_lines(self):
+        class Clk(T._PrefixClock):
+            tsc_hz = 1_600_000_000
+        tp = parser(Clk())
+        lines = [
+            'ps5: stats: inval-fan f1=100/1600000/32000 f2_3=10/3200000/320000 f4_7=5/800000000/160000000',
+            'ps5: stats: inval-fanhi f8_11=7/1600000000/800000000 f12p=3/16000000/8000000',
+            'ps5: stats: inval-chg widen=1/1600 narrow=20/3200000 frame=3/160000',
+            'ps5: stats: inval-chg2 donly=0/0 clear=40/1600000000 other=9/16000',
+            'ps5: stats: inval-skip widen=700 donly=31 local=650',
+            'ps5: stats: vplock cls=map n=5000 cont=120 wait=1600000000 max=800000000',
+            'ps5: stats: vplock cls=flush n=10 cont=0 wait=0 max=0',
+        ]
+        for ln in lines:
+            tp.feed_line('main', 1000, PRE + ln)
+        p, _ = pts(tp)
+        self.assertEqual(p[('ps5: stats: inval-fan', '', 'f4_7.n')][0][1], 5)
+        self.assertAlmostEqual(p[('ps5: stats: inval-fan', '', 'f4_7.cyc')][0][1], 0.5)
+        self.assertAlmostEqual(p[('ps5: stats: inval-fan', '', 'f1.max')][0][1], 32000 / 1.6e9)
+        self.assertEqual(p[('ps5: stats: inval-fanhi', '', 'f12p.n')][0][1], 3)
+        self.assertEqual(p[('ps5: stats: inval-chg', '', 'narrow.n')][0][1], 20)
+        self.assertAlmostEqual(p[('ps5: stats: inval-chg2', '', 'clear.cyc')][0][1], 1.0)
+        self.assertEqual(p[('ps5: stats: inval-skip', '', 'widen')][0][1], 700)
+        self.assertEqual(p[('ps5: stats: inval-skip', '', 'local')][0][1], 650)
+        keys = {k[1] for k in p if k[0] == 'ps5: stats: vplock'}
+        self.assertEqual(len(keys), 2)
+        self.assertEqual(p[next(k for k in p if k[0] == 'ps5: stats: vplock' and 'map' in k[1] and k[2] == 'cont')][0][1], 120)
+        self.assertAlmostEqual(p[next(k for k in p if k[0] == 'ps5: stats: vplock' and 'map' in k[1] and k[2] == 'wait')][0][1], 1.0)
+        # every one of them must fit the 199 characters lkl_printf formats, with counters of the size a long session reaches (calls 1e12, TSC cycles 1e18)
+        calls, cyc = '9' * 13, '9' * 19
+        worst = [
+            'ps5: stats: inval-fan ' + ' '.join(f'{b}={calls}/{cyc}/{calls}' for b in ('f1', 'f2_3', 'f4_7')),
+            'ps5: stats: inval-fanhi ' + ' '.join(f'{b}={calls}/{cyc}/{calls}' for b in ('f8_11', 'f12p')),
+            'ps5: stats: inval-chg ' + ' '.join(f'{b}={calls}/{cyc}' for b in ('widen', 'narrow', 'frame')),
+            'ps5: stats: inval-chg2 ' + ' '.join(f'{b}={calls}/{cyc}' for b in ('donly', 'clear', 'other')),
+            'ps5: stats: vplock cls=unmap n=%s cont=%s wait=%s max=%s' % (calls, calls, cyc, cyc),
+        ]
+        for w in worst:
+            self.assertLess(len(w), T.CLIP_LEN, w)
+
+    def test_fault_concurrency_histogram(self):
+        """/proc/lkl_projection pq_busy_<bucket> lines (mm_fault.inc) travel as pq_* groups like the class lines."""
+        class Clk(T._PrefixClock):
+            tsc_hz = 1_600_000_000
+        tp = parser(Clk())
+        tp.feed_line('main', 1000, PROC + 'kubuntu login: guest-sample /proc/lkl_projection/pq pq_busy_5_8=n=100 lock=1600000 flush=3200000 lookup=160000000 project=3200000000')
+        tp.feed_line('main', 1000, PROC + 'kubuntu login: guest-sample /proc/lkl_projection/pq pq_busy_1=n=7 lock=0 flush=0 lookup=1600 project=3200')
+        p, _ = pts(tp)
+        self.assertEqual(p[('guest-sample', '/proc/lkl_projection/pq', 'pq_busy_5_8.n')][0][1], 100)
+        self.assertAlmostEqual(p[('guest-sample', '/proc/lkl_projection/pq', 'pq_busy_5_8.lookup')][0][1], 0.1)
+        self.assertAlmostEqual(p[('guest-sample', '/proc/lkl_projection/pq', 'pq_busy_5_8.project')][0][1], 2.0)
+        self.assertAlmostEqual(p[('guest-sample', '/proc/lkl_projection/pq', 'pq_busy_5_8.lock')][0][1], 0.001)
+        self.assertEqual(p[('guest-sample', '/proc/lkl_projection/pq', 'pq_busy_1.n')][0][1], 7)
+
     def test_fx_lines(self):
         tp = parser()
         tp.feed_line('main', 1000, PRE + 'ps5: fx wake n=300 w0=100/5/90 w1+=150/7/200 err=50/1/3 (n/avg_us/max_us)')
@@ -359,6 +421,28 @@ class HostErrorFamilies(unittest.TestCase):
         self.assertEqual([x[2].split()[2] for x in m.hosterr_maps], ['part=3', 'part=9'])
         self.assertEqual(m.errors, [])
 
+    def test_blkdiag_dur_and_wlog_lines(self):
+        """core/dev/dev_blk.c blk_dur_line (the lines of the core/dev host test t_blkdiag_dur) and core/dev/dev_blk_file.c file_wlog_emit."""
+        tp = parser()
+        feed = [
+            'ps5: blkdiag dur disk=vda now_ms=1005000 parts=16 dirty=3 unsynced_ms=3000 fsync_ok_ms=1004000 fsync_ago_ms=1000',
+            'ps5: blkdiag dur2 disk=vda fsync=7/1/20150/48000 wb=4/0/0/0 cached=9/512 written_kib=480 wlog=1200/60/17',
+            'ps5: blkdiag durs rd=5/160 wr=900/57344 fl=12 err=1 partial=0 errno=5 dev=2 workers=10',
+            'ps5: blk wlog d=a s=0 t=1000 n=1 CAAA',     # undecodable (n=1 but the payload is a bare flags byte): counted, never a series or an unmatched line
+        ]
+        for i, ln in enumerate(feed):
+            tp.feed_line('main', 1000 + i, PRE + ln)
+        got, _ = pts(tp)
+        self.assertEqual(got[('ps5: blkdiag dur', 'disk=vda', 'unsynced_ms')][0][1], 3000)
+        self.assertEqual(got[('ps5: blkdiag dur', 'disk=vda', 'dirty')][0][1], 3)
+        self.assertEqual(got[('ps5: blkdiag dur2', 'disk=vda', 'fsync.err')][0][1], 1)
+        self.assertEqual(got[('ps5: blkdiag dur2', 'disk=vda', 'fsync.max_us')][0][1], 48000)
+        self.assertEqual(got[('ps5: blkdiag dur2', 'disk=vda', 'wlog.holes')][0][1], 17)
+        self.assertEqual(got[('ps5: blkdiag durs', '', 'wr.ops')][0][1], 900)
+        self.assertEqual(tp.counts['blk_wlog_lines'], 1)
+        self.assertFalse(tp.undeclared)
+        self.assertFalse(tp.unmatched)
+
 
 class Events(unittest.TestCase):
     def test_classes(self):
@@ -368,6 +452,7 @@ class Events(unittest.TestCase):
             (PRE + '[ 2061.500527] [drm:virtio_gpu_dequeue_ctrl_func] *ERROR* response 0x1200 (command 0x104)', 'kernel'),
             (PRE + '[    5.000000] virtgpu-fence-stall fence=7 ctx=1 age_ms=3000 ctrlq_work=idle ctrlq_run_ms=0', 'virtgpu-fence-stall'),
             (PRE + 'ps5: panicdiag: installed (6 sites, read back; park=ffffffffd8ab4230 dfpark=ffffffffd8ab4260)', 'panicdiag'),
+            ('ps5wl-compositor: pf core crash n=1 state=2 panicstr=0 owner=0 tsc=1 text=ffffffff90000000 lbr=0>0', 'crash'),
             (PRE + 'ps5: lease-long cpu=11 owner=ffffd15939f15a40 pid=111 comm=kcompactd0 held_ms=257 pass=0 st=4', 'lease-long'),
             (PRE + 'ps5: irq-stuck cpu=3 age_ms=11 owner=ffffd1595757adf0 count=1 sleepers=0 handoffs=0 events=30 carrier=1 irq_flags=1 held_ms=0 pid=1 comm=x', 'irq-stuck'),
             (PRE + 'ps5: frame-stall fence=11631 img_seq=0 stage=RECV age_ms=105 total_ms=105', 'frame-stall'),
@@ -424,6 +509,28 @@ class Formats(unittest.TestCase):
         # the five `ps5: fx <group>` prefixes (core/target/ps5/ps5_prof.c prints the group through `%s`), `host-memory: own-fds` and `... own-fds vnode-top` (compositor/src/fd_census.c
         # prints its prefix through `%s`), the two `manager: own-fds` ones (the manager repo is not harvested), plus three older ones: 12.  Any further unknown family still fails.
         self.assertLessEqual(len(missing), 12, missing)
+
+
+class HostWaitFamilies(unittest.TestCase):
+    """core/target/ps5/ps5_hostwait.c hw_emit lines (as printed): per-op calls/us become series, the frames and names are identity tokens."""
+
+    def test_hostwait_lines(self):
+        tp = parser()
+        feed = [
+            'ps5: blk hostwait op=write state=sleep wmesg=BfsClSs2 lock=- wchan=0xfffff800deadb000 f0=+0xc02360 f1=+0xa1e324 f2=+0xc4b3d7 f3=+0xc4aef0 f4=+0xc4aa70 n=5 pct=41.6 inh=2 cpu=-1',
+            'ps5: blk hostwait states run=3 sleep=8 lock=1 rej=0 td=0 stk=0 pcb=0 rip=0 race=0 full=0 lost=0',
+            'ps5: blk hostwait total win=7 ticks=40 busy=12 samples=12 cov=100.0% host_us=3000 tick_us=250 calls=r:1/w:11/f:0 us=r:100/w:2800/f:0',
+        ]
+        for i, ln in enumerate(feed):
+            tp.feed_line('main', 1000 + i, PRE + ln)
+        got, _ = pts(tp)
+        k = 'op=write,state=sleep,wmesg=BfsClSs2,lock=-,f0=+0xc02360,f1=+0xa1e324,f2=+0xc4b3d7,f3=+0xc4aef0,f4=+0xc4aa70'
+        self.assertEqual(got[('ps5: blk hostwait', k, 'n')][0][1], 5)
+        self.assertEqual(got[('ps5: blk hostwait total', '', 'calls.w')][0][1], 11)
+        self.assertEqual(got[('ps5: blk hostwait total', '', 'us.w')][0][1], 2800)
+        self.assertEqual(got[('ps5: blk hostwait states', '', 'sleep')][0][1], 8)
+        self.assertFalse(tp.undeclared)
+        self.assertFalse(tp.unmatched)
 
 
 # ---- integration on s110 (kvmhost) ---------------------------------------------------------------------------------

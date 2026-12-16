@@ -182,6 +182,38 @@ static ps5_u64 raw_kmem_malloc;
 static ps5_u64 raw_free;
 static ps5_u64 addr_m_soname;       /* &M_SONAME */
 
+/* The first 0x76 bytes of Sony's bfs_fbc_sync (an instruction boundary): the same bytes on 10.60 (raw 0x8aeb20) and 13.60 (0x8a8040) except rel32/rel8 operands, which are masked
+ * (0 in the mask).  tests/ps5_fw_filled_state_host.c checks this table against both kernel images when they are present. */
+static const ps5_u8 bfs_sync_sig[0x76] = {
+    0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x18, 0x48, 0x8d, 0x05, 0, 0, 0, 0, 0x49, 0x89, 0xfe, 0x48, 0x8d, 0x3d, 0, 0, 0, 0,
+    0x31, 0xf6, 0x31, 0xd2, 0x31, 0xc9, 0x48, 0x8b, 0x00, 0x48, 0x89, 0x45, 0xd0, 0xe8, 0, 0, 0, 0, 0xbb, 0xa4, 0x00, 0x00, 0x00, 0x45, 0x31, 0xe4, 0xc7, 0x45, 0xc8, 0x00, 0x00, 0x00,
+    0x00, 0x4c, 0x89, 0x75, 0xc0, 0xeb, 0, 0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x3d, 0, 0, 0, 0, 0x31, 0xc0, 0xe8, 0, 0, 0, 0, 0x4c, 0x8b, 0x75, 0xc0, 0x48, 0x83,
+    0xc3, 0x58, 0x41, 0xff, 0xc4, 0x48, 0x81, 0xfb, 0xa4, 0x84, 0x00, 0x00, 0x0f, 0x84, 0, 0, 0, 0
+};
+static const ps5_u8 bfs_sync_sig_mask[0x76] = {
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,1,1,1,1,1,1,
+    0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1,1,1,1,1,0,1,1,1,1,1,1,1,1,1,1,0,0,0,0,1,1,1,
+    0,0,0,0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,0,0,0,0
+};
+
+int ps5_tables_verify_bfs_sync(struct lkl_kimports *imp, const ps5_u8 *code, ps5_u64 mapped_length)
+{
+    unsigned i;
+
+    if (imp->bfs_fbc_sync == NULL)
+        return 0;
+    if (code == NULL || mapped_length < sizeof(bfs_sync_sig))
+        goto bad;
+    for (i = 0; i < sizeof(bfs_sync_sig); i++)
+        if (bfs_sync_sig_mask[i] && code[i] != bfs_sync_sig[i])
+            goto bad;
+    return 1;
+bad:
+    imp->bfs_fbc_sync = NULL;
+    return 0;
+}
+
 /* The core's kmem_malloc is the FreeBSD 11 three-argument form. Sony's allocator takes the arena first and three more
  * arguments (physical bounds and memory attribute). */
 static ps5_u64 ps5_ki_kmem_malloc(void *vmem, ps5_u64 size, int flags)
@@ -373,6 +405,8 @@ void ps5_tables_build(const struct ps5_bases *b, struct lkl_kimports *imp, struc
     U64(imp->m_lkl) = ps5_fw_text(PS5_FW_PS5_DATA_M_TEMP, b);
     /* Sony tdfind returns with the matching process's mutex held (see the tidhash_add survey). */
     U64(imp->tdfind) = ps5_fw_text(PS5_FW_PS5_FUNC_TDFIND, b);
+    /* Sony BFS bitmap sync: bound here, verified against the live bytes by ps5_tables_verify_bfs_sync before INIT. */
+    U64(imp->bfs_fbc_sync) = ps5_fw_text(PS5_FW_PS5_FUNC_BFS_FBC_SYNC, b);
     /* ADAPTED: the raw entries the thunks wrap, then the thunks themselves. */
     raw_kmem_malloc = ps5_fw_text(PS5_FW_KIMPORTS_KMEM_MALLOC, b);
     raw_free = ps5_fw_text(PS5_FW_KIMPORTS_FREE, b);

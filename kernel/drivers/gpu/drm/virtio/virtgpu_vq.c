@@ -452,13 +452,16 @@ again:
 #if defined(LKL_PF) && LKL_PF
 		u64 pf_start;
 #endif
+		u64 wait_start;
 
 		spin_unlock(&vgdev->ctrlq.qlock);
 		virtio_gpu_notify(vgdev);
 #if defined(LKL_PF) && LKL_PF
 		pf_start = pf_drm_start();
 #endif
+		wait_start = virtio_gpu_diag_ring_wait_begin(&virtio_gpu_diag.ctrlq_waiters, &virtio_gpu_diag.ctrlq_waits);
 		wait_event(vgdev->ctrlq.ack_queue, vq->num_free >= elemcnt);
+		virtio_gpu_diag_ring_wait_end(&virtio_gpu_diag.ctrlq_waiters, wait_start);
 #if defined(LKL_PF) && LKL_PF
 		pf_vq_desc_wait(pf_start, vq, elemcnt, virtio_gpu_vbuf_ctrl_hdr(vbuf));
 #endif
@@ -595,12 +598,15 @@ retry:
 #if defined(LKL_PF) && LKL_PF
 		u64 pf_start;
 #endif
+		u64 wait_start;
 
 		spin_unlock(&vgdev->cursorq.qlock);
 #if defined(LKL_PF) && LKL_PF
 		pf_start = pf_drm_start();
 #endif
+		wait_start = virtio_gpu_diag_ring_wait_begin(&virtio_gpu_diag.cursorq_waiters, &virtio_gpu_diag.cursorq_waits);
 		wait_event(vgdev->cursorq.ack_queue, vq->num_free >= outcnt);
+		virtio_gpu_diag_ring_wait_end(&virtio_gpu_diag.cursorq_waiters, wait_start);
 #if defined(LKL_PF) && LKL_PF
 		pf_vq_desc_wait(pf_start, vq, outcnt, virtio_gpu_vbuf_ctrl_hdr(vbuf));
 #endif

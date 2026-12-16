@@ -924,6 +924,7 @@ wd_emit(struct wd_ctx *c, struct host_rec *r, struct lkl_host_wd_event *ev, u32 
     case LKL_HOST_WD_MUTEX_LOST:  c->st->mutex_lost++; break;
     case LKL_HOST_WD_SEM_OWED:    c->st->sem_owed++; break;
     case LKL_HOST_WD_SEM_GRANTED: c->st->sem_granted++; break;
+    case LKL_HOST_WD_SLEEPER:     break;
     default: break;
     }
     if (c->sc->emit != NULL)
@@ -959,10 +960,37 @@ wd_scan_one(struct host_rec *r, void *arg)
     c->st->armed_seen++;
     if (age_ns > c->st->max_age_ns)
         c->st->max_age_ns = age_ns;
+    c->st->age_hist[lkl_host_wd_age_bucket(age_ns)]++;
+    if (age_ns >= c->st->oldest_age_ns) {
+        const char *onm = H_LOAD(&r->name);
+        unsigned oi;
+
+        c->st->oldest_age_ns = age_ns;
+        c->st->oldest_obj = (u64)(unsigned long)obj;
+        c->st->oldest_tid = H_LOAD(&r->tid);
+        c->st->oldest_kind = kind;
+        for (oi = 0; onm != NULL && oi < sizeof(c->st->oldest_name) - 1 && onm[oi] != '\0'; oi++)
+            c->st->oldest_name[oi] = onm[oi];
+        c->st->oldest_name[oi] = '\0';
+    }
     if (H_LOAD(&r->wd_rep_tsc) != tsc) {                /* a new sleep: its ladder starts again */
         H_STORE(&r->wd_rep_tsc, tsc);
         H_STORE(&r->wd_rep_level, 0);
         H_STORE(&r->wd_confirm, 0);
+    }
+    {   /* The sleeper ladder, whatever the predicate: 5 s, 30 s, 120 s (nibble at bit 12 of wd_rep_level holds the step reached + 1). */
+        u32 have = (H_LOAD(&r->wd_rep_level) >> 12) & 0xfu, want = age_ns >= 120000000000ull ? 3u : age_ns >= 30000000000ull ? 2u : age_ns >= 5000000000ull ? 1u : 0u;
+
+        if (want > have && wd_budget(c)) {
+            struct lkl_host_wd_event sev = { 0 };
+
+            H_STORE(&r->wd_rep_level, (H_LOAD(&r->wd_rep_level) & ~(0xfu << 12)) | (want << 12));
+            sev.obj = (u64)(unsigned long)obj;
+            sev.a = kind;
+            sev.level = want - 1;
+            c->st->sleeper_events++;
+            wd_emit(c, r, &sev, LKL_HOST_WD_SLEEPER, age_ns);
+        }
     }
     if (kind == HOST_WD_K_SEM && grant != 0 && c->now_tsc > grant)
         grant_age = c->now_tsc - grant;
@@ -1086,6 +1114,15 @@ lkl_host_wake_watch(const struct lkl_host_wd_scan *scan, struct lkl_host_wd_stat
     c.events_left = scan->max_events ? scan->max_events : ~0u;
     stats->armed_now = 0;
     stats->max_age_ns = 0;
+    {
+        u32 k;
+
+        for (k = 0; k < LKL_HOST_WD_AGE_BUCKETS; k++)
+            stats->age_hist[k] = 0;
+        stats->oldest_age_ns = stats->oldest_obj = 0;
+        stats->oldest_tid = stats->oldest_kind = 0;
+        stats->oldest_name[0] = '\0';
+    }
     (void)host_rec_walk(&stats->cursor, &stats->skip, scan->max_records ? scan->max_records : ~0u, wd_scan_one, &c, &wraps);
     stats->passes += wraps;                             /* the walk passed the end of the table: a sweep is complete */
     stats->scans++;
@@ -1102,4 +1139,10 @@ host_wd_release(struct host_rec *r)
     host_wb_lock(b);
     host_wd_disarm(b, r);
     host_wb_unlock(b);
+}
+
+u32
+lkl_host_wd_age_bucket(u64 age_ns)
+{
+    return age_ns < 100000000ull ? 0u : age_ns < 1000000000ull ? 1u : age_ns < 5000000000ull ? 2u : age_ns < 30000000000ull ? 3u : 4u;
 }

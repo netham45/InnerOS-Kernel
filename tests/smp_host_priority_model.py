@@ -18,6 +18,7 @@ class Endpoint:
         self.linked = True
         self.posts = 0
         self.applies = 0
+        self.walks = 0     # entries into the core's endpoint table (proc_lock + walk)
     def publish(self, guest):
         if guest != self.desired:
             self.desired = guest
@@ -30,6 +31,7 @@ class Endpoint:
         # Resolve (handle, generation) under the endpoint table lock.
         # FreeBSD additionally pins td with tdfind. PS5 can only safely
         # dereference and update its own native thread.
+        self.walks += 1
         if ((self.remote or caller) and self.linked and
                 generation == self.generation and self.native != self.desired):
             self.native = self.desired
@@ -45,9 +47,13 @@ class Endpoint:
             self.refs -= 1
 
     def wake_direct(self):
-        self.apply()
+        # lkl_thread_wake_blocked: only a host that can change another
+        # thread's native priority (FreeBSD) is asked, before sem_up.  The
+        # PS5 setter would walk the table and return 0, so it is skipped and
+        # the target applies the pending change itself on return to user.
         if self.remote:
-            assert self.native == self.desired  # before sem_up on FreeBSD
+            self.apply()
+            assert self.native == self.desired
         self.posts += 1
 
     def return_to_user(self):
@@ -61,6 +67,14 @@ def check_source():
     threads = read_source(root, 'kernel/arch/lkl/kernel/threads.c')
     wake = threads.split('void lkl_thread_wake_blocked(', 1)[1].split('\n}', 1)[0]
     assert wake.index('lkl_sched_host_priority_apply(p)') < wake.index('lkl_ops->sem_up(')
+    assert wake.index('if (lkl_host_priority_remote())') < wake.index('lkl_sched_host_priority_apply(p)')
+    remote = threads.split('static inline bool lkl_host_priority_remote(', 1)[1].split('\n}', 1)[0]
+    assert 'lkl_smp_ops.thread_priority_remote' in remote and 'READ_ONCE(*remote)' in remote
+    hostops = read_source(root, 'core/host/host_ops.c')
+    assert '.thread_priority_remote = &lkl_host_pri_remote' in hostops
+    hostc = read_source(root, 'core/host/host.c')
+    assert hostc.index('lkl_host_pri_remote = 1') > hostc.index('ki->reserved[0] != 0')
+    assert 'lkl_host_pri_remote = 0' in read_source(root, 'core/target/ps5/ps5_pri.c')
     notify = threads.split('void lkl_sched_host_priority_changed(', 1)[1].split('\n}', 1)[0]
     assert notify.index('if (READ_ONCE(p->thread.host_priority.requested) == priority)') < notify.index('set_tsk_thread_flag(p, TIF_NOTIFY_RESUME)')
     assert 'irq_work_queue(&task_thread_info(p)->host_priority_work->work)' in notify
@@ -148,7 +162,9 @@ def main():
     e = Endpoint(remote=False)
     e.publish(101)
     e.irq()
+    walks = e.walks
     e.wake_direct()
+    assert e.walks == walks, 'the PS5 waker must not take proc_lock and walk the endpoints'
     assert e.native == 220 and e.posts == 1
     e.return_to_user()
     assert e.native == 101

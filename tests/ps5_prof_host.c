@@ -10,6 +10,7 @@
 struct lkl_keep lkl_keep;
 struct lkl_host_operations lkl_core_host_ops;
 static lkl_u64 now_ns;
+void dev_blk_wlog_tick(void) {}                   /* core/dev/dev_blk.c: the sampler's write-log flush */
 #if defined(LKL_PF) && LKL_PF
 static unsigned pf_requests[2], pf_proc_samples;
 static unsigned long pf_owner[2];

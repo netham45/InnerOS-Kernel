@@ -449,12 +449,25 @@ void lkl_thread_wait_blocked(struct task_struct *p, int pinned_cpu)
 	p->thread.acct_key = key;
 }
 
+/* True when the host can change the native priority of a thread other than the caller (FreeBSD: tdfind; PS5: the setter acts only on its own td and
+ * returns 0 for any other, so a remote call would take the core's proc lock and walk every endpoint for nothing). */
+static inline bool lkl_host_priority_remote(void)
+{
+	const unsigned int *remote = READ_ONCE(lkl_smp_ops.thread_priority_remote);
+
+	return remote && READ_ONCE(*remote);
+}
+
 void lkl_thread_wake_blocked(struct task_struct *p)
 {
 	/* ttwu has dropped pi_lock and rq->lock here.  FreeBSD resolves and
-	 * boosts the native endpoint before posting; PS5 has no safe remote
-	 * td lookup, so its target applies the pending boost on user return. */
-	lkl_sched_host_priority_apply(p);
+	 * boosts the native endpoint before posting.  A host that cannot touch
+	 * another native thread (PS5) is not asked: the pending boost
+	 * (host_priority.requested, TIF_NOTIFY_RESUME set by
+	 * lkl_sched_host_priority_changed) is applied by the target itself on
+	 * its next user return or bind. */
+	if (lkl_host_priority_remote())
+		lkl_sched_host_priority_apply(p);
 	lkl_ops->sem_up(task_thread_info(p)->sched_sem);
 }
 

@@ -132,11 +132,39 @@ lkl_proc_ept_probe(struct lkl_ept_probe *out)
     out->n = n;
 }
 
+/* Next slice of a registry of `total` live endpoints for the profiler's rotating cursor: [*start, *start + *n), at most `cap` long.  Advances
+ * *cursor and wraps it to 0 after the last endpoint, so ceil(total/cap) consecutive calls cover everything exactly once. */
+void
+proc_pf_cursor_slice(lkl_u32 total, lkl_u32 *cursor, lkl_u32 cap, lkl_u32 *start, lkl_u32 *n)
+{
+    if (*cursor >= total)
+        *cursor = 0;
+    *start = *cursor;
+    *n = total - *cursor < cap ? total - *cursor : cap;
+    *cursor += *n;
+    if (*cursor >= total)
+        *cursor = 0;
+}
+
 #if defined(LKL_PF) && LKL_PF
 /* Window-boundary heartbeat (ps5_pf.c): where the sampler is, for the pf hb thread to print beside the kernel lock words.  Weak: host builds that
  * do not link ps5_pf.c see a null pointer. */
 extern void lkl_pf_hb_samp(unsigned stage, unsigned idx, unsigned n, const void *td, unsigned tid) __attribute__((weak));
 #define PF_HB_SAMP(...) do { if (lkl_pf_hb_samp) lkl_pf_hb_samp(__VA_ARGS__); } while (0)
+/* Rotating cursor: one tick pins and probes at most LKL_PF_SAMPLE_CAP endpoints, so the window-open tick no longer runs 384 tdfind + PROC_LOCK in a
+ * burst.  The cursor advances through the whole registry (it is not limited to LKL_EPT_PROBE_MAX), a full lap takes ceil(total/cap) ticks.
+ *
+ * td_state/td_oncpu are still read under the process lock, deliberately: a lock-free read is NOT provable.  FreeBSD 11 (and the Sony kernel,
+ * same thread_zone) allocates struct thread from a plain UMA zone, not UMA_ZONE_NOFREE, so the slab can return to the VM after thread_reap(); tdfind()
+ * only returns a thread with PROC_LOCK held, and thread_exit() removes it from the tid hash under that lock.  Without PROC_LOCK the thread (and, here,
+ * its ktask via td_emuldata) may be gone or reused by another process between the lookup and the read. */
+#define LKL_PF_SAMPLE_CAP 24u
+
+static struct {
+    lkl_u64 ticks, pinned;
+    lkl_u32 cursor, total, over, laps;
+} pf_samp;
+
 /*
  * PS5 has no bound rendezvous/frame callback, and a cross-thread td_frame
  * is a stale saved pointer, never a live register set. The sampler therefore
@@ -150,22 +178,34 @@ lkl_proc_pf_sample(uint64_t tick)
     static struct {
         struct lkl_native_thread native;
         struct lkl_endpoint *ep;
-    } targets[LKL_EPT_PROBE_MAX];
+    } targets[LKL_PF_SAMPLE_CAP];
     const u32 running = LKL_TARGET_TDS_RUNNING;
     struct lkl_eproc *pr;
     struct lkl_endpoint *ep;
     unsigned int i, n = 0;
+    lkl_u32 total = 0, idx = 0, start, take, cursor;
     u32 sampled = 0;
 
     if (!proc_g.ready)
         return;
     PF_HB_SAMP(2, 0, n, NULL, 0);
     proc_lock();
-    for (pr = proc_g.live; pr != NULL && n < LKL_EPT_PROBE_MAX; pr = pr->next)
-        for (ep = pr->eps; ep != NULL && n < LKL_EPT_PROBE_MAX; ep = ep->enext) {
-            void *td = ep->td;
-
-            if (td == NULL || ep->magic != LKL_EP_MAGIC)
+    for (pr = proc_g.live; pr != NULL; pr = pr->next)
+        for (ep = pr->eps; ep != NULL; ep = ep->enext)
+            if (ep->td != NULL && ep->magic == LKL_EP_MAGIC)
+                total++;
+    cursor = pf_samp.cursor;
+    proc_pf_cursor_slice(total, &cursor, LKL_PF_SAMPLE_CAP, &start, &take);
+    if (total != 0 && cursor == 0 && take != 0)
+        pf_samp.laps++;
+    pf_samp.cursor = cursor;
+    pf_samp.total = total;
+    pf_samp.over = total > LKL_EPT_PROBE_MAX ? total - LKL_EPT_PROBE_MAX : 0;
+    for (pr = proc_g.live; pr != NULL && n < take; pr = pr->next)
+        for (ep = pr->eps; ep != NULL && n < take; ep = ep->enext) {
+            if (ep->td == NULL || ep->magic != LKL_EP_MAGIC)
+                continue;
+            if (idx++ < start)
                 continue;
             targets[n].native = ep->kt.native;
             targets[n].ep = ep;
@@ -173,6 +213,8 @@ lkl_proc_pf_sample(uint64_t tick)
             n++;
         }
     proc_unlock();
+    __atomic_add_fetch(&pf_samp.ticks, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&pf_samp.pinned, n, __ATOMIC_RELAXED);
 
     /* The registry pins its links, not the endpoints after proc_unlock().
      * A dying native thread can unlink and free its ktask while tdfind
@@ -221,6 +263,17 @@ done:
         proc_ep_put(targets[i].ep);
     }
     PF_HB_SAMP(5, n, n, NULL, 0);
+}
+
+void
+lkl_proc_pf_sample_stats(struct lkl_proc_pf_sample_stats *out)
+{
+    out->ticks = __atomic_load_n(&pf_samp.ticks, __ATOMIC_RELAXED);
+    out->pinned = __atomic_load_n(&pf_samp.pinned, __ATOMIC_RELAXED);
+    out->cursor = __atomic_load_n(&pf_samp.cursor, __ATOMIC_RELAXED);
+    out->total = __atomic_load_n(&pf_samp.total, __ATOMIC_RELAXED);
+    out->over_probe_max = __atomic_load_n(&pf_samp.over, __ATOMIC_RELAXED);
+    out->laps = __atomic_load_n(&pf_samp.laps, __ATOMIC_RELAXED);
 }
 #endif
 
@@ -1624,6 +1677,17 @@ static int imports_complete(void)
            k->callout_init && k->callout_reset_sbt_on && k->callout_stop_safe;
 }
 
+/* KF1 truth: the pid of the kproc "lkl", whose descriptor table holds every native fd of the core.  The compositor sums its KERN_PROC_FILEDESC against the fd ledger. 0 before the host layer made it. */
+lkl_u32
+lkl_proc_kproc_pid(void)
+{
+    void *kproc = lkl_host_kproc();
+
+    if (kproc == NULL || VK->proc_p_pid == LKL_KABI_ABSENT)
+        return 0;
+    return (lkl_u32)FLD32(kproc, VK->proc_p_pid);
+}
+
 int
 lkl_proc_init(const struct lkl_proc_cfg *cfg)
 {
@@ -2239,17 +2303,28 @@ lkl_proc_test_unproject(lkl_s32 linux_tgid)
 #endif
 
 lkl_u32
-lkl_proc_snapshot_tasks(struct lkl_snap_task *out, lkl_u32 max)
+lkl_proc_snapshot_tasks_ex(struct lkl_snap_task *out, lkl_u32 max, lkl_u32 flags, lkl_u64 *stamp_ns, lkl_u64 (*now)(void))
 {
     struct snap_tmp *tmp = NULL;
     struct lkl_eproc *pr;
     struct lkl_endpoint *ep;
-    lkl_u32 n = 0, total = 0, i;
+    lkl_u32 n = 0, total = 0, cap = 0, i;
 
     if (!proc_g.ready)
         return 0;
-    if (max != 0)
-        tmp = PHOST->mem_alloc(sizeof(*tmp) * max);
+    if (max != 0) {
+        /* Size the buffer by the live task count (plus slack for endpoints created meanwhile), not by `max`: callers pass 4096 and the old
+         * 384 KiB M_WAITOK allocation ran twice per profiler window.  A pure count pass; nothing is allocated under the lock. */
+        proc_lock();
+        for (pr = proc_g.live; pr != NULL; pr = pr->next)
+            for (ep = pr->eps; ep != NULL; ep = ep->enext)
+                cap++;
+        proc_unlock();
+        cap += 16;
+        if (cap > max)
+            cap = max;
+        tmp = PHOST->mem_alloc(sizeof(*tmp) * cap);
+    }
     /* Collect everything that lives in core/BSD memory under the lock, taking a reference on each endpoint: the reaper
      * frees processes and projectors outside it.  The Linux queries below need the CPU lease, which the reap notifier
      * holds while taking this same lock, so they run unlocked, on the references only. */
@@ -2258,13 +2333,23 @@ lkl_proc_snapshot_tasks(struct lkl_snap_task *out, lkl_u32 max)
      * Linux lookup checks the generation captured when it was created. */
 #endif
     proc_lock();
-    for (pr = proc_g.live; pr != NULL; pr = pr->next)
+    for (pr = proc_g.live; pr != NULL; pr = pr->next) {
+        /* The projector's resident count takes its sleep mutex (vp->lock), which an MM projection batch can hold for long, and the projector is
+         * freed outside proc_lock without a reference, so it can't be queried after unlocking.  The profiler skips it (LKL_SNAP_F_NO_RESIDENT);
+         * other callers pay one query per process, not per thread. */
+        lkl_u64 resident = 0;
+        int have_resident = 0;
+
         for (ep = pr->eps; ep != NULL; ep = ep->enext) {
             total++;
-            if (tmp != NULL && n < max && !proc_ep_stale(ep, "snap", __builtin_return_address(0))) {
+            if (tmp != NULL && n < cap && !proc_ep_stale(ep, "snap", __builtin_return_address(0))) {
                 struct snap_tmp *s = &tmp[n++];
                 unsigned j;
 
+                if (!have_resident) {
+                    resident = !(flags & LKL_SNAP_F_NO_RESIDENT) && pr->vp != NULL ? lkl_mm_vmproj_resident(pr->vp) : 0;
+                    have_resident = 1;
+                }
                 __atomic_add_fetch(&ep->refs, 1, __ATOMIC_ACQ_REL);
                 s->ep = ep;
                 s->bsd_pid = pr->bsd_pid;
@@ -2276,12 +2361,13 @@ lkl_proc_snapshot_tasks(struct lkl_snap_task *out, lkl_u32 max)
                 s->ph_start = pr->ph_start;
                 s->ph_end = pr->ph_end;
                 s->initial_resident = pr->initial_resident;
-                s->resident = pr->vp != NULL ? lkl_mm_vmproj_resident(pr->vp) : 0;
+                s->resident = resident;
                 s->exec_gen = pr->exec_gen;
                 for (j = 0; j < sizeof(s->comm); j++)
                     s->comm[j] = pr->comm[j];
             }
         }
+    }
     proc_unlock();
 
     for (i = 0; i < n; i++) {
@@ -2316,6 +2402,8 @@ lkl_proc_snapshot_tasks(struct lkl_snap_task *out, lkl_u32 max)
             t->mm_id = ids.mm_id; t->files_id = ids.files_id; t->fs_id = ids.fs_id; t->root_sb_id = ids.root_sb_id;
             t->utime_ns = ids.utime_ns; t->stime_ns = ids.stime_ns;
         }
+        if (stamp_ns != NULL && now != NULL)
+            stamp_ns[i] = now();          /* when this thread's utime/stime were read */
         t->bsd_pid = s->bsd_pid;
         t->bsd_tid = s->bsd_tid;
         t->flags = s->flags;
@@ -2335,4 +2423,10 @@ lkl_proc_snapshot_tasks(struct lkl_snap_task *out, lkl_u32 max)
     if (tmp != NULL)
         PHOST->mem_free(tmp);
     return total;
+}
+
+lkl_u32
+lkl_proc_snapshot_tasks(struct lkl_snap_task *out, lkl_u32 max)
+{
+    return lkl_proc_snapshot_tasks_ex(out, max, 0, NULL, NULL);
 }

@@ -432,7 +432,11 @@ static void t_merged_write_error_fails_all(void)
     CHECK_EQ(g_read_calls, 1);
     put4(&d, 48, 4096, 0x77);                                /* the failed write left no valid image: this reads the block again */
     drv_notify(&d, 0);
+#ifdef WB_TESTS
+    CHECK_EQ(flush_now(&d), 1);                              /* the deferred-write error is sticky */
+#else
     CHECK_EQ(flush_now(&d), 0);
+#endif
     CHECK_EQ(g_read_calls, 2);
     (void)hold; (void)r;                                     /* only the write-through build reads the statuses */
     end();
@@ -592,7 +596,7 @@ static void t_blkdiag_block_counters(void)
         CHECK_EQ(*r[i].status, 0);
     g_log[0] = 0;
     dev_blk_profile_line();
-    CHECK(strstr(g_log, "ps5: blkdiag disk=vda blocks full=1 assembled=4 guest_writes=6 writes_per_block_x10=15 max_writes=3 rmw_reads=2 cache_hits=2\n") != NULL);
+    CHECK(strstr(g_log, "ps5: blkdiag disk=vda blocks full=1 assembled=4 guest_writes=6 writes_per_block_x10=15 max_writes=3 rmw_reads=2 cache_hits=2 solo=0\n") != NULL);
     g_log[0] = 0;
     dev_blk_profile_line();                                  /* the interval counters were reset */
     CHECK(strstr(g_log, "blkdiag disk=vda blocks") == NULL);

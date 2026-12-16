@@ -693,7 +693,8 @@ const struct lkl_mm_ops lkl_mm_ops = { .release = mock_mm_release };
 /* host operations */
 static _Atomic long g_mem_out;
 static atomic_ulong t_fail_mem_size;                       /* LKL_PROC_STEPS test: the next mem_alloc of exactly this size fails */
-static void *op_mem_alloc(unsigned long n) { if (n == atomic_load(&t_fail_mem_size) && atomic_exchange(&t_fail_mem_size, 0) == n) return NULL; unsigned long *p = malloc(n + 16); if (!p) return NULL; atomic_fetch_add(&g_mem_out, 1); return p + 2; }
+static atomic_ulong g_last_alloc;                           /* size of the latest mem_alloc, for the snapshot sizing test */
+static void *op_mem_alloc(unsigned long n) { if (n == atomic_load(&t_fail_mem_size) && atomic_exchange(&t_fail_mem_size, 0) == n) return NULL; unsigned long *p = malloc(n + 16); if (!p) return NULL; atomic_store(&g_last_alloc, n); atomic_fetch_add(&g_mem_out, 1); return p + 2; }
 static void op_mem_free(void *q) { if (!q) return; atomic_fetch_sub(&g_mem_out, 1); free((unsigned long *)q - 2); }
 struct msem { pthread_mutex_t m; pthread_cond_t c; int n; };
 /* Use-after-free detection for the host objects fini frees: a registry of live mutexes/semaphores; a lock/unlock/up/down on anything else
@@ -2208,6 +2209,37 @@ static void t_signals(void)
 static struct lkl_snap_task *snap_find(struct lkl_snap_task *e, unsigned n, int lpid)
 { for (unsigned i = 0; i < n; i++) if (e[i].linux_tid == lpid) return &e[i]; return NULL; }
 
+static atomic_ullong snap_test_clock;
+static lkl_u64 snap_test_now(void) { return atomic_fetch_add(&snap_test_clock, 10) + 10; }
+
+/* F1: the profiler's rotating cursor covers every endpoint exactly once per lap, at most `cap` per tick, for any registry size and when the registry
+ * shrinks between ticks. */
+static void t_pf_cursor(void)
+{
+    static const lkl_u32 sizes[] = { 0, 1, 23, 24, 25, 384, 385, 1000 };
+
+    for (unsigned s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        lkl_u32 total = sizes[s], cursor = 0, start, n, seen = 0, ticks = 0;
+        static unsigned char hit[1000];
+
+        memset(hit, 0, sizeof(hit));
+        do {
+            proc_pf_cursor_slice(total, &cursor, 24, &start, &n);
+            CHECK(n <= 24);
+            for (lkl_u32 k = 0; k < n; k++) { CHECK_EQ(hit[start + k], 0); hit[start + k] = 1; seen++; }
+            ticks++;
+        } while (cursor != 0 && ticks < 100);
+        CHECK_EQ(seen, total);
+        CHECK_EQ(ticks, total ? (total + 23) / 24 : 1);
+    }
+    {
+        lkl_u32 cursor = 100, start, n;
+
+        proc_pf_cursor_slice(10, &cursor, 24, &start, &n);      /* registry shrank under the cursor: restart at 0 */
+        CHECK_EQ(start, 0); CHECK_EQ(n, 10); CHECK_EQ(cursor, 0);
+    }
+}
+
 static void t_snapshot(void)
 {
     struct lkl_snap_task e[8];
@@ -2268,6 +2300,22 @@ static void t_snapshot(void)
     memset(e, 0xee, sizeof(e));
     CHECK_EQ(lkl_proc_snapshot_tasks(e, 1), 3); CHECK(e[0].linux_pid != (int)0xeeeeeeee && e[1].linux_pid == (int)0xeeeeeeee);
     CHECK_EQ(lkl_proc_snapshot_tasks(NULL, 0), 3);
+
+    /* F2: the temporary buffer is sized by the live task count, not by `max` (the profiler passes 4096: 384 KiB before).  stamp_ns[i] is taken per
+     * thread, after its Linux queries, and NO_RESIDENT leaves resident_pages 0. */
+    {
+        static struct lkl_snap_task big[4096];
+        static lkl_u64 at[4096];
+
+        memset(at, 0, sizeof(at));
+        atomic_store(&g_last_alloc, 0);
+        CHECK_EQ(lkl_proc_snapshot_tasks_ex(big, 4096, LKL_SNAP_F_NO_RESIDENT, at, snap_test_now), 3);
+        CHECK(atomic_load(&g_last_alloc) != 0 && atomic_load(&g_last_alloc) < 8192);
+        CHECK(at[0] != 0 && at[1] > at[0] && at[2] > at[1] && at[3] == 0);
+        for (int k = 0; k < 3; k++)
+            CHECK_EQ(big[k].resident_pages, 0);
+    }
+    t_pf_cursor();
 
     /* A handle released between the collect phase and the Linux queries (the reap path frees it while the endpoint, held by the snapshot's reference, lives
      * on): the kernel answers -ESRCH; the record keeps the endpoint's own data and nothing reads the stale handle.  Once before the identity query, once between

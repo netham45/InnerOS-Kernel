@@ -182,7 +182,9 @@ def build_fake_store(root):
     w.add_points(pts)
     w.add_events([(9 * NS, 'prefix', 'crash', 'guest-process', 'drkonqi coredump'),
                   (3 * NS, 'prefix', 'journal', 'guest-process', 'noise'),
-                  (20 * NS, 'prefix', 'lap', 'compositor', 'ps5log: client lapped, lost 7 lines')])
+                  (20 * NS, 'prefix', 'lap', 'compositor', 'ps5log: client lapped, lost 7 lines'),
+                  (-3 * NS, 'prefix', 'launch', 'launcher', 'launch before the first window'),
+                  (50 * NS, 'prefix', 'session-end', 'launcher', 'session ended after the last window')])
     meta = {'run': FAKE_RUN, 'session_id': FAKE_SID, 'end_class': 'clean',
             'capability': {'layers': {'core': 'on', 'comp': 'on', 'gpud': 'off', 'hcpu': 'enabled-but-failed'}},
             'bundle': {'kernel': 'k', 'frontend': 'f'}, 'sources': {'kind': 'synthetic'}}
@@ -236,6 +238,19 @@ class SyntheticTests(unittest.TestCase):
         self.assertIn('data:image/png;base64,', text)              # CPU heat strip
         self.assertIn('url(#hatch', text)                          # no-data hatching
         self.assertIn('guest scanout (gpu sc window frames)', text)
+
+    def test_whole_session_report_and_overview_include_launch_and_session_end(self):
+        spec = viewspec.default(FAKE_RUN, FAKE_SID, self.root)
+        out = os.path.join(self.root, 'whole')
+        report.run(spec, self.root, out)
+        with open(os.path.join(out, 'report.txt')) as f:
+            text = f.read()
+        self.assertIn('launch before the first window', text)
+        self.assertIn('session ended after the last window', text)
+        self.assertEqual(text.count('VIEW-SPEC INTERVAL'), 0)      # the whole session is one section
+        overview.run(spec, self.root, out)
+        svg_text = parse_svg(os.path.join(out, 'overview.svg'))
+        self.assertIn('guest -3.0', svg_text)
 
     def test_overview_interval_spec(self):
         spec = viewspec.default(FAKE_RUN, FAKE_SID, self.root)
@@ -354,6 +369,59 @@ class Session105(unittest.TestCase):
         ov, rp = render_real(S105)
         parse_svg(ov)
         self.assertGreater(os.path.getsize(ov), 100_000)
+
+
+class FakeAgg:
+    def __init__(self, events=(), usable=(), cpu=None):
+        self.events, self._usable, self.cpu = list(events), set(usable), cpu or {}
+
+    def usable(self, win, layer):
+        return (win, layer) in self._usable
+
+
+class DefectRegressionTests(unittest.TestCase):
+    def test_drop_share_is_dropped_over_declared_plus_dropped(self):
+        # `declared` counts only the kept records: 18040 kept, 84657 dropped -> 82.4 % lost, never 469 %
+        self.assertAlmostEqual(overview.drop_share(84657, 18040), 84657 / (84657 + 18040))
+        self.assertLessEqual(overview.drop_share(84657, 18040), 1.0)
+        self.assertEqual(overview.drop_share(0, 0), None)
+        self.assertEqual(overview.drop_share(5, 0), 1.0)
+
+    def test_extend_to_events_covers_launch_and_session_end(self):
+        agg = FakeAgg(events=[(-2_840_000_000, 'prefix', 'launch', 'm', 'l'), (418_550_000_000, 'prefix', 'session-end', 'm', 'e')])
+        t0, t1 = overview.extend_to_events(agg, -1_340_000_000, 414_790_000_000)
+        self.assertEqual(t0, -2_840_000_000)
+        self.assertGreater(t1, 418_550_000_000)
+        self.assertEqual(overview.extend_to_events(FakeAgg(), 5, 9), (5, 9))
+        inside = FakeAgg(events=[(6, 'p', 'x', 's', 't')])
+        self.assertEqual(overview.extend_to_events(inside, 5, 9), (5, 9))
+
+    def test_flip_counter_reset_rebases(self):
+        class S(FakeSeries):
+            def find(self, name, unit):
+                return [1] if name == 'VideoOut flip complete' else []
+        agg = FakeAgg()
+        agg.kind_ids = {}
+        series = S({1: ([0, 2 * NS, 4 * NS, 6 * NS, 8 * NS], [0, 20, 5, 15, 25])})
+        ctx = overview.Ctx(agg, series, 0, 8 * NS, {})
+        build = next(t for t in overview.frame_traces(ctx) if t.name.startswith('VideoOut flips'))
+        pieces = build.build(ctx)
+        # 0->20 (10/s); the reset 20->5 is skipped; 5->15 and 15->25 are measured against the new base
+        self.assertEqual([round(p[2], 3) for p in pieces], [10.0, 5.0, 5.0])
+
+    def test_heat_no_data_is_not_zero(self):
+        rows = [('g', 7), ('n', 'gpud', 'worker'), None]
+        # window 1: core and gpud usable; window 2: core usable, gpud NOT usable; window 3: nothing usable
+        usable = {(1, 'core'), (1, 'gpud'), (2, 'core')}
+        cpu = {1: {('g', 7): 10_000_000, ('n', 'gpud', 'worker'): 4_000_000},
+               2: {('g', 7): 20_000_000, ('n', 'gpud', 'worker'): 9_000_000}}
+        agg = FakeAgg(usable=usable, cpu=cpu)
+        wins = [dict(win=w, t0=(w - 1) * 10, t1=(w - 1) * 10 + 5) for w in (1, 2, 3)]
+        sums, denom = overview.heat_matrix(agg, wins, rows, set(), 3, 10, 0)
+        self.assertEqual(denom[0], [1, 1, 0])           # guest row: window 3 has no data
+        self.assertEqual(denom[1], [1, 0, 0])           # gpud row: windows 2 and 3 have no data
+        self.assertEqual(sums[1], [4.0, 0.0, 0.0])      # the unusable window's CPU is not added either
+        self.assertEqual(denom[2], [1, 1, 0])           # 'other': any layer usable
 
 
 if __name__ == '__main__':

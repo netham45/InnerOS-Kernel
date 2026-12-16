@@ -48,6 +48,7 @@
  * ============================================================================================================================================================
  */
 #include "dev_snd.h"
+#include "fd_acct.h"
 #include "lkl_ft.h"
 #include "lkl_mw.h"
 
@@ -401,6 +402,7 @@ spa_close(struct snd_dev *d, struct snd_pa *p)
     if (p->fd >= 0) {
         (void)DK(kern_close)(td, p->fd);
         SST_SUB(native_fds, 1);
+        lkl_fd_acct_close(LKL_FA_SND);
     }
     if (p->fp != NULL)
         (void)DK(fdrop)(p->fp, td);
@@ -431,6 +433,7 @@ spa_connect(struct snd_dev *d, struct snd_pa *p)
         return e;
     fd = (int)td_rv0(td);
     SST_ADD(native_fds, 1);
+    lkl_fd_acct_open(LKL_FA_SND);
     p->fd = fd;
     tv.sec = SND_SLICE_MS / 1000u;
     tv.usec = (SND_SLICE_MS % 1000u) * 1000;

@@ -11,6 +11,7 @@ Routes:
   /compare?a=<run>/<sid>&b=<run>/<sid>
   /job/<id>  /jobs                background renders started from the forms
   /api/sessions  /api/session/<run>/<session>   JSON
+  /reliability  /reliability.json  /reliability/timeline.svg  /reliability/rates.svg   deaths and resets per release
 No Cross-Origin-Opener-Policy header is sent: Perfetto's window.open handshake needs window.opener.
 """
 
@@ -28,11 +29,13 @@ import urllib.parse
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from . import reliability_web
 from . import viewspec
 
 PERFETTO_ORIGIN = 'https://ui.perfetto.dev'
 PKG_PARENT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._+=-]*$')
+VIEW_TAG_RE = re.compile(r'^-?\d+--?\d+$')     # views/<t_from>-<t_to>: guest ns, the start may be negative
 TRACE_RE = re.compile(r'^trace-\d+\.pftrace$')
 REPORT_INLINE_LIMIT = 400_000
 GZIP_TYPES = ('text/', 'image/svg+xml', 'application/json')
@@ -42,6 +45,13 @@ GZIP_TYPES = ('text/', 'image/svg+xml', 'application/json')
 
 def valid_name(name):
     return bool(NAME_RE.match(name)) and '..' not in name
+
+
+def valid_artefact_parts(rest):
+    """[name] or ['views', <view tag>, name]; a view tag may start with '-' (negative guest start)."""
+    if len(rest) == 3 and rest[0] == 'views':
+        return valid_name(rest[0]) and VIEW_TAG_RE.fullmatch(rest[1]) is not None and valid_name(rest[2])
+    return len(rest) == 1 and valid_name(rest[0])
 
 
 def list_runs(root):
@@ -296,7 +306,7 @@ def page(title, body, head_extra=''):
     return ('<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             '<title>%s</title><style>%s</style>%s</head><body>'
-            '<nav><a href="/">pfview</a><a href="/jobs">jobs</a>'
+            '<nav><a href="/">pfview</a><a href="/jobs">jobs</a><a href="/reliability">reliability</a>'
             '<a href="/api/sessions">api</a></nav>%s</body></html>'
             % (esc(title), CSS, head_extra, body))
 
@@ -771,6 +781,9 @@ class Handler(BaseHTTPRequestHandler):
             if q.get('job'):
                 notice = '<p>render job <a href="/job/%s">%s</a> queued</p>' % (esc(q['job'][0]), esc(q['job'][0]))
             return self.send_html(200, render_compare(self.root, a, b, self.jobs, notice))
+        if head in ('reliability', 'reliability.json'):
+            code, ctype, body = reliability_web.route(self.server.reliability, head, parts[1:], q)
+            return self.send_body(code, body, ctype, {'Cache-Control': 'no-store'}, self.command == 'HEAD')
         if head == 'jobs' and len(parts) == 1:
             return self.send_html(200, render_jobs(self.jobs))
         if head == 'job' and len(parts) == 2:
@@ -791,9 +804,7 @@ class Handler(BaseHTTPRequestHandler):
     def get_artefact(self, run, sid, rest, q):
         if not self.known_session(run, sid):
             return self.not_found('no such session')
-        if not all(valid_name(p) for p in rest) or (len(rest) > 1 and rest[0] != 'views'):
-            return self.not_found()
-        if len(rest) > 3:
+        if not valid_artefact_parts(rest):
             return self.not_found()
         path = os.path.join(viewspec.out_dir(self.root, run, sid), *rest)
         if not os.path.isfile(path):
@@ -876,6 +887,7 @@ class Server(ThreadingHTTPServer):
         super().__init__(addr, Handler)
         self.root = root
         self.jobs = Jobs(root)
+        self.reliability = reliability_web.Service(root)
 
 
 def serve(host, port, root):

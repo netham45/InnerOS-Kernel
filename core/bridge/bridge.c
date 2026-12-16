@@ -15,6 +15,7 @@
 #include "lkl_host.h"
 #include "lkl_ft.h"
 #include "lkl_mw.h"
+#include "fd_acct.h"
 
 extern struct lkl_kimports lkl_core_imports __attribute__((visibility("hidden")));
 extern struct lkl_kabi lkl_core_kabi __attribute__((visibility("hidden")));
@@ -118,6 +119,7 @@ struct br_call {
     void *fp;                                    /* ADD: the controller's fget() reference (dropped by the controller) */
     int result;
     lkl_u32 done;
+    lkl_u64 enq_ns;                              /* OPS->time() when queued: age of the head call (lkl_bridge_line) */
 };
 
 static struct {
@@ -277,10 +279,13 @@ rights_collect(void *control, int *fds, lkl_u32 max)
                     int fd;
 
                     copy(&fd, d + off + 16 + 4 * i, 4);
-                    if (nfd < max)
+                    lkl_fd_acct_open(LKL_FA_BRIDGE);         /* installed in our table by the receive; classified or closed by op_recv */
+                    if (nfd < max) {
                         fds[nfd] = fd;
-                    else
+                    } else {
                         (void)KI->kern_close(cur_td(), fd);
+                        lkl_fd_acct_close(LKL_FA_BRIDGE);
+                    }
                     nfd++;                                   /* the TOTAL: more than `max` is a violation the caller resets */
                 }
             }
@@ -316,10 +321,14 @@ relay_shut(struct br_relay *rl)
         KI->soupcall_clear(rl->so, SB_RCV);
         ST_SUB(upcalls_armed, 1);
     }
-    if (rl->fd >= 0)
+    if (rl->fd >= 0) {
         (void)KI->kern_close(td, rl->fd);
-    if (rl->peer >= 0)
+        lkl_fd_acct_close(LKL_FA_RELAY);
+    }
+    if (rl->peer >= 0) {
         (void)KI->kern_close(td, rl->peer);
+        lkl_fd_acct_close(LKL_FA_RELAY);
+    }
     if (rl->fp != NULL)
         KI->fdrop(rl->fp, td);
     rl->fd = rl->peer = -1;
@@ -406,6 +415,7 @@ conn_release(struct br_conn *c)
     KI->soupcall_clear(c->so, SB_SND);
     ST_SUB(upcalls_armed, 2);
     (void)KI->kern_close(td, c->fd);
+    lkl_fd_acct_close(LKL_FA_BRIDGE);
     KI->fdrop(c->fp, td);
     B.eps[c->ep].conns--;
     c->live = 0;
@@ -467,6 +477,7 @@ op_open(struct lkl_bridge_request *r)
         return nerr(e);
     }
     fd = (int)td_rv0(td);
+    lkl_fd_acct_open(LKL_FA_BRIDGE);
     v = (int)BR_SOCKBUF;
     (void)KI->kern_setsockopt(td, fd, FB_SOL_SOCKET, FB_SO_SNDBUF, &v, UIOSEG_SYS, sizeof(v));
     (void)KI->kern_setsockopt(td, fd, FB_SOL_SOCKET, FB_SO_RCVBUF, &v, UIOSEG_SYS, sizeof(v));
@@ -475,6 +486,7 @@ op_open(struct lkl_bridge_request *r)
         e = KI->fget(td, fd, NULL, &fp);
     if (e != 0) {
         (void)KI->kern_close(td, fd);
+        lkl_fd_acct_close(LKL_FA_BRIDGE);
         ST_ADD(open_failed, 1);
         return nerr(e);
     }
@@ -606,6 +618,7 @@ relay_adopt(struct br_conn *c, int fd, unsigned long *handle)
     rl->dir = LKL_BRIDGE_RELAY_DIR_TO_SERVER;
     rl->fd = fd;
     rl->state = 1;
+    lkl_fd_acct_move(LKL_FA_BRIDGE, LKL_FA_RELAY);
     ST_ADD(relays_opened, 1);
     *handle = make_handle((lkl_u32)(rl - B.relays), rl->gen);
     return 1;
@@ -661,11 +674,15 @@ op_send(struct br_conn *c, struct lkl_bridge_request *r)
                 else
                     ngpu++;
             }
+            if (fd >= 0 && rt->kind == LKL_BRIDGE_RIGHT_GPU)
+                lkl_fd_acct_open(LKL_FA_GPU);            /* the blob export installed a new descriptor in our table (window.c counts its own exports as win) */
             if (fd < 0) {
                 while (nfd != 0) {
                     nfd--;
-                    if (rls[nfd] == NULL)
+                    if (rls[nfd] == NULL) {
                         (void)KI->kern_close(td, fds[nfd]);       /* a relay's peer end is closed with the relay */
+                        lkl_fd_acct_close(r->rights[nfd].kind == LKL_BRIDGE_RIGHT_GPU ? LKL_FA_GPU : LKL_FA_WIN);
+                    }
                 }
                 ST_ADD(rights_rejected, 1);
                 conn_abort(c);
@@ -678,8 +695,10 @@ op_send(struct br_conn *c, struct lkl_bridge_request *r)
         if (control == NULL) {
             while (nfd != 0) {
                 nfd--;
-                if (rls[nfd] == NULL)
+                if (rls[nfd] == NULL) {
                     (void)KI->kern_close(td, fds[nfd]);
+                    lkl_fd_acct_close(r->rights[nfd].kind == LKL_BRIDGE_RIGHT_GPU ? LKL_FA_GPU : LKL_FA_WIN);
+                }
             }
             return -LX_ENOMEM;                   /* the guest closes the relays it opened */
         }
@@ -691,8 +710,10 @@ op_send(struct br_conn *c, struct lkl_bridge_request *r)
     for (i = 0; i < nfd; i++) {
         if (rls[i] == NULL) {
             (void)KI->kern_close(td, fds[i]);            /* the message holds its own file references */
+            lkl_fd_acct_close(r->rights[i].kind == LKL_BRIDGE_RIGHT_GPU ? LKL_FA_GPU : LKL_FA_WIN);
         } else if (e == 0) {
             (void)KI->kern_close(td, rls[i]->peer);      /* the peer end is with the server now */
+            lkl_fd_acct_close(LKL_FA_RELAY);
             rls[i]->peer = -1;
         } else if (e != FB_EWOULDBLOCK) {
             relay_drop(rls[i]);                          /* the SEND failed for good: both ends go */
@@ -746,8 +767,10 @@ op_recv(struct br_conn *c, struct lkl_bridge_request *r)
     if (nfd != 0)
         DIAG_ADD(c, fds, nfd);
     if (nfd > LKL_BRIDGE_MAX_RIGHTS) {
-        for (i = 0; i < LKL_BRIDGE_MAX_RIGHTS; i++)
+        for (i = 0; i < LKL_BRIDGE_MAX_RIGHTS; i++) {
             (void)KI->kern_close(td, fds[i]);
+            lkl_fd_acct_close(LKL_FA_BRIDGE);
+        }
         conn_abort(c);
         ST_ADD(rights_rejected, 1);
         DIAG_ADD(c, rejected, 1);
@@ -797,8 +820,10 @@ op_recv(struct br_conn *c, struct lkl_bridge_request *r)
                     reject = 1;
                 }
             }
-            if (!keep)
+            if (!keep) {
                 (void)KI->kern_close(td, fds[i]);
+                lkl_fd_acct_close(LKL_FA_BRIDGE);
+            }
         }
         if (reject) {
             for (i = 0; i < done; i++)
@@ -862,6 +887,8 @@ op_relay_open(struct br_conn *c, struct lkl_bridge_request *r)
     e = KI->kern_socketpair(td, FB_AF_UNIX, FB_SOCK_STREAM | FB_SOCK_NONBLOCK | FB_SOCK_CLOEXEC, 0, rsv);
     if (e != 0)
         return nerr(e);
+    lkl_fd_acct_open(LKL_FA_RELAY);
+    lkl_fd_acct_open(LKL_FA_RELAY);
     for (k = 0; k < 2; k++) {
         int one = 1;
 
@@ -878,6 +905,8 @@ op_relay_open(struct br_conn *c, struct lkl_bridge_request *r)
     if (e != 0) {
         (void)KI->kern_close(td, rsv[0]);
         (void)KI->kern_close(td, rsv[1]);
+        lkl_fd_acct_close(LKL_FA_RELAY);
+        lkl_fd_acct_close(LKL_FA_RELAY);
         return nerr(e);
     }
     rl->dir = dir;
@@ -1003,6 +1032,7 @@ ex_add(struct br_call *c)
     e = KI->finstall(td, c->fp, &kfd, 0, NULL);
     if (e != 0)
         return e;
+    lkl_fd_acct_open(LKL_FA_BRIDGE);
     lkl_host_hlock_lock(B.qlock);
     ep->gen = (ep->gen + 1u) & 0xffffffu;
     if (ep->gen == 0)
@@ -1045,6 +1075,7 @@ ex_remove(struct br_call *c)
     B.version++;
     lkl_host_hlock_unlock(B.qlock);
     (void)KI->kern_close(cur_td(), ep->dirfd);
+    lkl_fd_acct_close(LKL_FA_BRIDGE);
     ep->dirfd = -1;
     ST_SUB(eps_live, 1);
     if (ep->conns == 0)
@@ -1127,6 +1158,7 @@ close_all(void)
     for (i = 0; i < EP_MAX; i++) {
         if (B.eps[i].state == 1 && B.eps[i].dirfd >= 0) {
             (void)KI->kern_close(cur_td(), B.eps[i].dirfd);
+            lkl_fd_acct_close(LKL_FA_BRIDGE);
             B.eps[i].dirfd = -1;
             ST_SUB(eps_live, 1);
         }
@@ -1239,6 +1271,7 @@ submit(struct br_call *c)
     c->next = NULL;
     c->result = 0;
     c->done = 0;
+    c->enq_ns = OPS->time();
     __atomic_add_fetch(&B.inflight, 1, __ATOMIC_SEQ_CST);
     lkl_host_hlock_lock(B.qlock);
     if (B.qtail != NULL)
@@ -1494,6 +1527,48 @@ lkl_bridge_stats_get(struct lkl_bridge_stats *out)
     out->window_bytes = ws.bytes_live;
     out->window_slots = ws.slots_live;
     out->window_objs = ws.objs_live;
+}
+
+#ifndef LKL_HIDDEN
+#define LKL_HIDDEN __attribute__((visibility("hidden")))
+#endif
+extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) LKL_HIDDEN;
+
+/*
+ * BR1: one self-contained line (body only, <= 199 characters, no Linux call, not behind LKL_MM_DIAG):
+ *   bridge conns=<live>/<max> relays=<live>/<max> eps=<live> rights=in/out/rej/inert calls=<n> err=<n>
+ *          again=<send>/<recv> bytes=<to server>/<from server> q=<queued> oldest_call_ms=<age of the head of the queue>
+ * oldest_call_ms growing while q stays above 0 is a stalled lkl-bridge thread.
+ */
+int
+lkl_bridge_line(char *buf, unsigned long n)
+{
+    struct lkl_bridge_stats bs;
+    lkl_u32 q = 0;
+    lkl_u64 oldest_ms = 0, now;
+    int r;
+
+    if (n == 0 || __atomic_load_n(&init_state, __ATOMIC_ACQUIRE) != 2)
+        return 0;
+    lkl_bridge_stats_get(&bs);
+    now = OPS->time();
+    lkl_host_hlock_lock(B.qlock);
+    {
+        struct br_call *c;
+
+        for (c = B.qhead; c != NULL && q < 100000; c = c->next)
+            q++;
+        if (B.qhead != NULL && B.qhead->enq_ns != 0 && now > B.qhead->enq_ns)
+            oldest_ms = (now - B.qhead->enq_ns) / 1000000ull;
+    }
+    lkl_host_hlock_unlock(B.qlock);
+    r = host_snprintf(buf, n,
+        "bridge conns=%u/%u relays=%llu/%u eps=%u rights=%llu/%llu/%llu/%llu calls=%llu err=%llu again=%llu/%llu bytes=%llu/%llu q=%u oldest_call_ms=%llu",
+        bs.conns_live, CONN_MAX, (unsigned long long)(bs.relays_opened - bs.relays_closed), RELAY_MAX, bs.eps_live,
+        (unsigned long long)bs.rights_in, (unsigned long long)bs.rights_out, (unsigned long long)bs.rights_rejected, (unsigned long long)bs.rights_inert,
+        (unsigned long long)bs.calls, (unsigned long long)bs.errors, (unsigned long long)bs.send_again, (unsigned long long)bs.recv_again,
+        (unsigned long long)bs.bytes_to_server, (unsigned long long)bs.bytes_from_server, q, (unsigned long long)oldest_ms);
+    return r < 0 ? 0 : (int)((unsigned long)r < n ? (unsigned long)r : n - 1);
 }
 
 #if LKL_MM_DIAG

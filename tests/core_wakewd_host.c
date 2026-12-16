@@ -190,6 +190,12 @@ int main(void)
     probe_gone = 0;
 #endif
     reset_ring();
+    emit_kind = LKL_HOST_WD_SLEEPER;
+    t += 250000000ull;
+    tsc += 250000000ull * 36ull / 10ull;
+    ww_tick(t, tsc);
+    CHECK(nrec == 1 && longest < 199 && strstr(ring, "ps5: wakewd sleeper l=14 tid=4000000000 abcdefghijklmno obj=ffffffffffffffff ") == ring);
+    reset_ring();
     emit_kind = LKL_HOST_WD_WORD_LOST;
     t += 250000000ull;
     tsc += 250000000ull * 36ull / 10ull;
@@ -279,6 +285,10 @@ int main(void)
     fake_stats.events = 5;
     fake_stats.deferred = 1;
     fake_stats.word_lost = 1; fake_stats.timer_late = 2; fake_stats.mutex_lost = 3; fake_stats.sem_owed = 4; fake_stats.sem_granted = 5;
+    fake_stats.age_hist[0] = 4; fake_stats.age_hist[1] = 3; fake_stats.age_hist[2] = 2; fake_stats.age_hist[3] = 1; fake_stats.age_hist[4] = 6;
+    fake_stats.oldest_age_ns = 123000000000ull; fake_stats.oldest_tid = 77; fake_stats.oldest_kind = 4; fake_stats.oldest_obj = 0xcafe;
+    memcpy(fake_stats.oldest_name, "oldest_sleeper", 15);
+    fake_stats.sleeper_events = 9;
     ww.beat_ns = t;
     t += 9000000000ull;
     tsc += 9000000000ull * 3600000ull / 1000000000ull * 1000ull;
@@ -287,8 +297,9 @@ int main(void)
     t += 1500000000ull;
     tsc += 1500000000ull * 3600000ull / 1000000000ull * 1000ull;
     ww_tick(t, tsc);
-    CHECK(nrec == 2 && longest < 199);
+    CHECK(nrec == 3 && longest < 199);
     CHECK(strstr(ring, "ps5: wakewd ok scans=77 passes=3 armed=12 max_age_ms=31000 ev=5 deferred=1 word=1 timer=2 mutex=3 owed=4 granted=5\n") != NULL);
+    CHECK(strstr(ring, "ps5: wakewd sleepers hist=4/3/2/1/6 oldest_ms=123000 tid=77 kind=4 obj=cafe name=oldest_sleeper ladder_ev=9\n") != NULL);
     CHECK(strstr(ring, "ps5: wakewd rq calls=") != NULL && strstr(ring, " over_seen=") != NULL);
 
     printf("core_wakewd_host: %d checks, %d failures\n", checks, failures);

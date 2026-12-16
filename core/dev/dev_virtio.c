@@ -14,6 +14,7 @@
  * The queue/feature/status/ring logic is transport independent and also drives the virtio-PCI register file of dev_vpci.c (dev_virtio_features_*,
  * dev_virtio_status_set, dev_virtio_reset, dev_virtio_queue_get/set, dev_virtio_setup_pci); the mmio register file below is unchanged by that.
  */
+#include "dev_vq_watch.h"
 #include "dev_internal.h"
 #if defined(LKL_SMP) && (LKL_CORE_TEST || defined(LKL_PROF_DETAIL))
 #include "host_ops_decl.h"
@@ -1384,4 +1385,81 @@ dev_virtio_registry_reset(void)
     dev_list = NULL;
     nboot_devs = 0;
     dev_vpci_reset();
+}
+
+/* ---- virtqueue in-flight / lost-kick detector -------------------------------------------------------------------------------------------------- */
+/* Called from the wake watchdog thread (entry/wakewd.c) every tick, with summary != 0 on its heartbeat.  Walks the device registry and peeks every ready queue without a lock
+ * (a torn sample only delays a report).  A queue whose posted buffers were not taken (lost kick, stalled queue) or whose taken buffers did not complete for >= 2 s prints
+ *   ps5: vq dev=<id>/<mmio> q=<n> kind=kick|done avail=<a> taken=<t> used=<u> unproc=<a-t> owned=<t-u> stuck_ms=<ms> step=<k> int=<hex> irq_pend_ms=<ms>
+ * on a ladder (2 s, 10 s, 60 s, then every minute), and the summary
+ *   ps5: vq ok scans=<n> queues=<n> pending=<n> kick_stuck=<n> done_stuck=<n> max_kick_ms=<ms> max_done_ms=<ms> reports=<n>
+ * "pending" is the queues with anything outstanding (avail != used) at this sample. */
+extern int lkl_printf(const char *fmt, ...);
+void
+dev_virtio_vq_watch(int summary)
+{
+    static struct dev_vq_watch_st slot[DEV_VQ_WATCH_SLOTS];
+    static u64 scans, reports;
+    struct dev_vdev *d;
+    u64 now = lkl_mw_now(), max_kick = 0, max_done = 0;
+    u32 queues = 0, pending = 0, kick_stuck = 0, done_stuck = 0;
+
+    scans++;
+    for (d = dev_virtio_first(); d != NULL; d = d->next) {
+        u32 q;
+
+        for (q = 0; q < d->nqueues; q++) {
+            struct dev_vq_peek pk;
+            struct dev_vq_watch_st *s = NULL;
+            u64 kick_ms, done_ms;
+            u32 i, rc;
+
+            for (i = 0; i < DEV_VQ_WATCH_SLOTS; i++) {
+                if (slot[i].dev == d && slot[i].q == q) {
+                    s = &slot[i];
+                    break;
+                }
+                if (s == NULL && slot[i].dev == NULL)
+                    s = &slot[i];               /* first free slot, used if no slot matches */
+            }
+            if (s == NULL)
+                continue;
+            if (dev_virtio_queue_peek(d, q, &pk) != 0) {
+                if (s->dev == d)
+                    dev_memset(s, 0, sizeof(*s));       /* the queue is not ready (reset): forget its history */
+                continue;
+            }
+            if (s->dev != d) {
+                dev_memset(s, 0, sizeof(*s));
+                s->dev = d;
+                s->q = q;
+            }
+            queues++;
+            if (pk.avail_idx != pk.used_idx)
+                pending++;
+            rc = dev_vq_watch_sample(s, pk.avail_idx, pk.last_avail, pk.used_idx, now, &kick_ms, &done_ms);
+            if (kick_ms >= DEV_VQ_WATCH_FIRST_MS)
+                kick_stuck++;
+            if (done_ms >= DEV_VQ_WATCH_FIRST_MS)
+                done_stuck++;
+            if (kick_ms > max_kick)
+                max_kick = kick_ms;
+            if (done_ms > max_done)
+                max_done = done_ms;
+            for (i = 1; i <= 2; i++) {
+                u64 ms = i == 1 ? kick_ms : done_ms;
+
+                if (!(rc & i))
+                    continue;
+                reports++;
+                lkl_printf("ps5: vq dev=%u/%u q=%u kind=%s avail=%u taken=%u used=%u unproc=%u owned=%u stuck_ms=%llu step=%u int=%x irq_pend_ms=%llu\n",
+                           d->device_id, d->mmio_id, q, i == 1 ? "kick" : "done", pk.avail_idx, pk.last_avail, pk.used_idx,
+                           (u32)(u16)(pk.avail_idx - pk.last_avail), (u32)(u16)(pk.last_avail - pk.used_idx), (unsigned long long)ms,
+                           dev_vq_watch_step(ms), pk.int_status, (unsigned long long)(pk.irq_pend_ns / 1000000ull));
+            }
+        }
+    }
+    if (summary)
+        lkl_printf("ps5: vq ok scans=%llu queues=%u pending=%u kick_stuck=%u done_stuck=%u max_kick_ms=%llu max_done_ms=%llu reports=%llu\n",
+                   (unsigned long long)scans, queues, pending, kick_stuck, done_stuck, (unsigned long long)max_kick, (unsigned long long)max_done, (unsigned long long)reports);
 }

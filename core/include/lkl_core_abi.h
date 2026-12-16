@@ -445,7 +445,8 @@ struct lkl_ctl_lifecycle_args {
     lkl_u32 ncallout;               /* armed callouts */
     lkl_u32 nupcall;                /* armed socket upcalls */
     lkl_u32 nin_blob;               /* threads currently executing inside a blob entry (excl. the caller) */
-    lkl_u32 reserved[3];
+    lkl_u32 kproc_pid;              /* out: pid of the kproc "lkl" (its descriptor table holds the core's native fds: KERN_PROC_FILEDESC truth for the fd ledger), 0 if none */
+    lkl_u32 reserved[2];
     lkl_u64 mem_wired_bytes;        /* wired kernel memory still owned by the core (M_LKL + RAM blocks) */
 };
 
@@ -468,6 +469,7 @@ struct lkl_ctl_state_args {
 #define LKL_BOOT_F_DISK_SWAP   0x2u /* dedicated writable raw device; initialize and enable swap before PID 1 */
 #define LKL_BOOT_F_DISK_GROW   0x4u /* writable ext4 root only: grow the filesystem to the mounted device's capacity */
 #define LKL_BOOT_F_DISK_STRIPED 0x8u /* host-only, variable-size sets of 1 MiB-striped backing files */
+#define LKL_BOOT_F_DISK_BFS_BATCH 0x10u /* host-file disks on Sony BFS: allow one host write call to allocate several 64 KiB blocks and persist the BFS free-block bitmap right after it (dev_blk_file.c "BFS batch writes"); no effect (one block per call) when the target has no bfs_fbc_sync import */
 #define LKL_BOOT_STRIPE_BYTES (1u << 20)
 #define LKL_BOOT_STRIPE_MIN_PARTS 8u
 #define LKL_BOOT_STRIPE_MAX_PART_BYTES (8ull << 30)

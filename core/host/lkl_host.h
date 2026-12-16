@@ -245,6 +245,7 @@ void lkl_target_ram_quiesce_begin(void);                                        
 int lkl_target_ram_quiesce(void);                                                                      /* 0 = the guest's RAM may be released; EBUSY = an app that holds mappings of it has not quiesced yet (HALT waits, bounded, then returns EBUSY) */
 void lkl_target_ram_revoke(void);                                                                       /* the guest's RAM is about to be released: remove every mapping of it outside the core (exports into the app's pmap) */
 int lkl_target_ram_give_back(void);                                                                     /* 0 only after every GPU loan is gone; EBUSY keeps RAM claimed */
+void lkl_target_ram_unmap_done(void);                                                                  /* after the last lkl_target_ram_unmap of a release (every 2 MiB leaf is back to the kernel's own page-table page), before kva_free: drops the saved PDEs */
 
 /* Base KVA of LKL RAM (0 before shmem_init/shmem_mmap) and KVA window size. */
 unsigned long lkl_host_ram_base(void);
@@ -277,6 +278,7 @@ void lkl_host_threads_dump(unsigned long base);
 #define LKL_HOST_WD_MUTEX_LOST  3u
 #define LKL_HOST_WD_SEM_OWED    4u
 #define LKL_HOST_WD_SEM_GRANTED 5u
+#define LKL_HOST_WD_SLEEPER     6u   /* any armed sleep reaching 5 s / 30 s / 120 s (level 0/1/2); a = wait kind, b = 0 */
 struct lkl_host_wd_event {
     lkl_u32 kind;
     lkl_u32 tid;                 /* waiter's native tid (0 = unpublished) */
@@ -292,6 +294,7 @@ struct lkl_host_wd_event {
     lkl_u32 confirms;            /* consecutive scans that saw it */
     char name[16];               /* waiter's kthread name (empty for an endpoint) */
 };
+#define LKL_HOST_WD_AGE_BUCKETS 5u
 struct lkl_host_wd_stats {
     lkl_u64 scans;               /* calls */
     lkl_u64 passes;              /* completed sweeps of the whole record table */
@@ -302,6 +305,12 @@ struct lkl_host_wd_stats {
     lkl_u64 max_age_ns;          /* the oldest armed sleep of the last call */
     lkl_u32 armed_now;           /* armed sleeps seen by the last call */
     lkl_u32 cursor, skip;        /* persistent sweep position: record-table bucket and chain index inside it */
+    lkl_u32 age_hist[LKL_HOST_WD_AGE_BUCKETS];  /* armed sleeps of the last call by age bucket (all kinds, whatever the predicate) */
+    lkl_u64 oldest_obj;          /* the oldest armed sleep of the last call: object, age, tid, wait kind (1 word32, 2 word64, 3 mutex, 4 sem), name */
+    lkl_u64 oldest_age_ns;
+    lkl_u32 oldest_tid, oldest_kind;
+    char oldest_name[16];
+    lkl_u64 sleeper_events;      /* ladder lines (5 s, 30 s, 120 s) emitted, cumulative */
 };
 struct lkl_host_wd_scan {
     lkl_u64 now_ns;              /* host time (the host_op_time clock) */
@@ -314,6 +323,8 @@ struct lkl_host_wd_scan {
     void *arg;
 };
 void lkl_host_wake_watch(const struct lkl_host_wd_scan *scan, struct lkl_host_wd_stats *stats);
+/* Armed-sleep age buckets of the last lkl_host_wake_watch call: <100 ms, <1 s, <5 s, <30 s, >=30 s. */
+lkl_u32 lkl_host_wd_age_bucket(lkl_u64 age_ns);
 
 /* Every thread that has used the host layer (lock-free walk of the thread
  * records): fn(td, name, kthread, arg); name is NULL for unnamed threads.
@@ -357,6 +368,7 @@ extern int (*lkl_host_pri_hook)(void *td, int role);
 extern unsigned int (*lkl_host_pri_apply)(void *td, lkl_u32 native_tid,
 					 lkl_s32 native_pid,
 					 struct lkl_host_priority *priority);
+extern unsigned int lkl_host_pri_remote;
 unsigned int lkl_proc_guest_priority_apply(void *handle, lkl_u64 generation,
 					    struct lkl_host_priority *priority);
 

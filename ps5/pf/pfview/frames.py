@@ -103,14 +103,18 @@ class Source:
                 yield w, cols, lo, hi
 
 
-def candidate_windows(src, win_lo=None, win_hi=None):
-    """Window ids that have a core row with a header, in range, ascending."""
+def candidate_windows(src, win_lo=None, win_hi=None, complete_only=False):
+    """Window ids that have a core row with a header, in range, ascending.
+
+    complete_only: also require the core row to be complete (compare must not mix windows that lost records).
+    """
     out = []
     for w in sorted(src.window_rows):
         if (win_lo is not None and w < win_lo) or (win_hi is not None and w > win_hi):
             continue
         row = src.window_rows[w].get('core')
-        if row is not None and row['declared'] >= 0 and row['t0_guest_ns'] >= 0:
+        if row is not None and row['declared'] >= 0 and row['t0_guest_ns'] >= 0 and (
+                not complete_only or row['state'] == 'complete'):
             out.append(w)
     return out
 
@@ -221,6 +225,19 @@ def choose_family(src, wids, keep):
     return source, counts, per_window
 
 
+STATE_SEVERITY = ('complete', 'partial-lap', 'partial-live', 'partial-unexplained')
+
+
+def worst_state(states):
+    """The most severe window state (unknown states rank above every known one)."""
+    worst, rank = 'complete', 0
+    for st in states:
+        r = STATE_SEVERITY.index(st) if st in STATE_SEVERITY else len(STATE_SEVERITY)
+        if r > rank:
+            worst, rank = st, r
+    return worst
+
+
 def window_info(src, wid):
     rows = src.window_rows[wid]
     return dict(win=wid, t0=min(r['t0_guest_ns'] for r in rows.values()),
@@ -250,7 +267,7 @@ def compact_frame(row):
 
 
 def compute(path, win_lo=None, win_hi=None, max_windows=DEFAULT_MAX_WINDOWS, kinds=None,
-            progress=None):
+            progress=None, complete_only=False):
     """Per-frame layer breakdown of the store at `path`.
 
     kinds: optional iterable of kind names; every other kind is dropped before analysis (used by
@@ -258,7 +275,7 @@ def compute(path, win_lo=None, win_hi=None, max_windows=DEFAULT_MAX_WINDOWS, kin
     """
     src = Source(path)
     keep = keep_sets(src, kinds)
-    all_wids = candidate_windows(src, win_lo, win_hi)
+    all_wids = candidate_windows(src, win_lo, win_hi, complete_only)
     wids = pick_windows(all_wids, max_windows)
     log = progress or (lambda msg: None)
     log(f'{len(wids)} of {len(all_wids)} windows with a core header analysed')
@@ -288,7 +305,10 @@ def compute(path, win_lo=None, win_hi=None, max_windows=DEFAULT_MAX_WINDOWS, kin
         threads, host_threads = ident[wid]
         win = build_window(src, wid, cols, lo, hi, threads, host_threads, keep=keep)
         quality = win.quality()
-        incomplete = not pa.complete_layers(quality)
+        # delivery and `partial` come from the window rows themselves: with a kind filter the records
+        # received by the analyzer are fewer than declared by construction, which says nothing about loss
+        wrows = {layer: r for layer, r in src.window_rows[wid].items() if r['declared'] >= 0}
+        incomplete = any(r['state'] != 'complete' for r in wrows.values())
         index = pa.WindowIndex(win)
         cuts = pa.sampled_frames(index, source)
         gpu = pa.GpuIndex(index)
@@ -299,9 +319,10 @@ def compute(path, win_lo=None, win_hi=None, max_windows=DEFAULT_MAX_WINDOWS, kin
         for frame in cuts:
             row = pa.per_frame(index, gpu, host, waits, tokens, frame, None, symbols, None)
             row['boundary_source'] = frame.source
-            row['delivery'] = {layer: dict(received=q['received'], declared=q['declared'],
-                                           dropped=q['dropped'], complete=not q['mismatch'])
-                               for layer, q in quality.items()}
+            row['delivery'] = {layer: dict(received=wrows[layer]['received'], declared=wrows[layer]['declared'],
+                                           dropped=wrows[layer]['dropped'],
+                                           complete=wrows[layer]['state'] == 'complete')
+                               for layer in quality if layer in wrows}
             row['partial'] = incomplete
             row['coverage'] = {
                 layer: None if layer not in win.layer_headers else round(
@@ -554,10 +575,7 @@ def render_svg(result):
     for info in wins:
         x = sx(info['t0'])
         bw = max(0.8, (info['t1'] - info['t0']) / NS_S / span_s * plot_w)
-        worst = 'complete'
-        for st in info['states'].values():
-            if st != 'complete':
-                worst = st
+        worst = worst_state(info['states'].values())
         color = STATE_COLORS.get(worst, '#999')
         svg.rect(x, wy, bw, 10, color, opacity=1.0 if info['analysed'] else 0.35,
                  title=f'window {info["win"]}: {info["states"]}; frames {info["frames"]}'

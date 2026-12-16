@@ -1,5 +1,5 @@
 """python3 -m pfview <cmd>: sessions, ingest, export-provenance, trace, overview, report, frames,
-compare, build, serve."""
+compare, build, serve, reliability."""
 
 import argparse
 import importlib
@@ -239,6 +239,11 @@ def cmd_serve(args):
     return web.serve(args.host, args.port, args.root)
 
 
+def cmd_reliability(args):
+    from . import reliability
+    return reliability.cli(args)
+
+
 def add_view_args(sp):
     sp.add_argument('run', nargs='?', help='run name under <root>/store')
     sp.add_argument('--session', action='append', help='session id (repeatable); default all stored')
@@ -300,6 +305,10 @@ def main(argv=None):
     w.add_argument('--host', default='0.0.0.0')
     w.add_argument('--root', default=viewspec.DEFAULT_ROOT)
     w.set_defaults(func=cmd_serve)
+    r = sub.add_parser('reliability', help='console deaths and factory resets per release, from the collector runs')
+    from . import reliability
+    reliability.add_cli_args(r, viewspec.DEFAULT_ROOT)
+    r.set_defaults(func=cmd_reliability)
     args = p.parse_args(argv)
     return args.func(args)
 

@@ -39,6 +39,20 @@ static void *dmap_live(ps5_u64 pa)
     return (void *)(base + pa);
 }
 
+/* The pmap is current on this CPU when CR3 holds its PML4 (the PCID bits and no-flush bit of CR3 are not part of the frame).  Used for the same-CPU half of a skipped shootdown, so only a CR3 read and invlpg run here. */
+static int ps5_invalidate_local(void *pmap, ps5_u64 sva, ps5_u64 eva)
+{
+    const ps5_u64 pml4_pa = *(const volatile ps5_u64 *)((const char *)pmap + ps5_pmap_pml4) - (ps5_u64)dmap_live(0);
+    ps5_u64 cr3, a;
+
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    if ((cr3 & PS5_PTE_FRAME) != pml4_pa)
+        return 0;
+    for (a = sva & ~0xfffull; a < eva; a += 0x1000)
+        __asm__ volatile("invlpg (%0)" : : "r"(a) : "memory");
+    return 1;
+}
+
 void ps5_mm_bind(const struct ps5_bases *b, const struct lkl_kimports *imp)
 {
     raw.pmap_enter = (int (*)(void *, ps5_u64, void *, ps5_u32, ps5_u32, ps5_u32))ps5_fw_text(PS5_FW_KIMPORTS_PMAP_ENTER, b);
@@ -52,6 +66,7 @@ void ps5_mm_bind(const struct ps5_bases *b, const struct lkl_kimports *imp)
     raw.mtx_unlock = (void (*)(void *, int, const char *, int))(*(const ps5_u64a *)&imp->mtx_unlock_flags_);
     user_copyin = (int (*)(const void *, void *, unsigned long))(*(const ps5_u64a *)&imp->copyin);
     raw.read_user = ps5_probe_read_user;
+    raw.invalidate_local = ps5_invalidate_local;
     dmap_pml4_idx = (const volatile ps5_u32 *)(b->text + ps5_fw(PS5_FW_PS5_DATA_DMAP_PML4_IDX));
     dmap_pdp_idx = (const volatile int *)(b->text + ps5_fw(PS5_FW_PS5_DATA_DMAP_PDP_IDX));
     ps5_group_bytes = ps5_fw(PS5_FW_PS5_SIZE_GROUP_BYTES);
@@ -73,6 +88,14 @@ const struct ps5_mm_raw *ps5_mm_raw_get(void)
     return &raw;
 }
 
+static void sum_max64(ps5_u64 *out, const ps5_u64 *f)
+{
+    const ps5_u64 v = __atomic_load_n(f, __ATOMIC_RELAXED);
+
+    if (v > *out)
+        *out = v;
+}
+
 void ps5_mm_stats(struct ps5_mm_stats *out)
 {
     *out = (struct ps5_mm_stats){0};
@@ -85,14 +108,22 @@ void ps5_mm_stats(struct ps5_mm_stats *out)
         out->invalidates += __atomic_load_n(&s->invalidates, __ATOMIC_RELAXED);
         for (unsigned k = 0; k < PS5_INVAL_KINDS; k++)
             out->inval_kind[k] += __atomic_load_n(&s->inval_kind[k], __ATOMIC_RELAXED);
-        out->inval_dirty_only += __atomic_load_n(&s->inval_dirty_only, __ATOMIC_RELAXED);
         out->inval_pages += __atomic_load_n(&s->inval_pages, __ATOMIC_RELAXED);
         out->inval_span += __atomic_load_n(&s->inval_span, __ATOMIC_RELAXED);
-        if (__atomic_load_n(&s->inval_max_span, __ATOMIC_RELAXED) > out->inval_max_span)
-            out->inval_max_span = __atomic_load_n(&s->inval_max_span, __ATOMIC_RELAXED);
+        sum_max64(&out->inval_max_span, &s->inval_max_span);
         out->inval_cycles += __atomic_load_n(&s->inval_cycles, __ATOMIC_RELAXED);
-        if (__atomic_load_n(&s->inval_max_cycles, __ATOMIC_RELAXED) > out->inval_max_cycles)
-            out->inval_max_cycles = __atomic_load_n(&s->inval_max_cycles, __ATOMIC_RELAXED);
+        sum_max64(&out->inval_max_cycles, &s->inval_max_cycles);
+        for (unsigned k = 0; k < PS5_FAN_BUCKETS; k++) {
+            out->inval_fan_calls[k] += __atomic_load_n(&s->inval_fan_calls[k], __ATOMIC_RELAXED);
+            out->inval_fan_cyc[k] += __atomic_load_n(&s->inval_fan_cyc[k], __ATOMIC_RELAXED);
+            sum_max64(&out->inval_fan_max[k], &s->inval_fan_max[k]);
+        }
+        for (unsigned k = 0; k < PS5_CHG_KINDS; k++) {
+            out->inval_chg_calls[k] += __atomic_load_n(&s->inval_chg_calls[k], __ATOMIC_RELAXED);
+            out->inval_chg_cyc[k] += __atomic_load_n(&s->inval_chg_cyc[k], __ATOMIC_RELAXED);
+            out->inval_skip[k] += __atomic_load_n(&s->inval_skip[k], __ATOMIC_RELAXED);
+        }
+        out->inval_local += __atomic_load_n(&s->inval_local, __ATOMIC_RELAXED);
     }
 }
 
@@ -103,40 +134,58 @@ void ps5_mm_stat_edit(unsigned pte_edits, unsigned invalidates)
 }
 
 /* the lease holder is the only writer of its slot (as MM_ADD); the overflow slot is shared and uses atomics */
-void ps5_mm_stat_inval(unsigned kind, ps5_u64 pages, ps5_u64 span, ps5_u64 cycles, int dirty_only)
+static void add64(ps5_u64 *f, unsigned slot, ps5_u64 n)
+{
+    if (slot == LKL_MM_COUNTER_CPUS)
+        __atomic_fetch_add(f, n, __ATOMIC_RELAXED);
+    else
+        *f += n;
+}
+
+static void max64(ps5_u64 *f, unsigned slot, ps5_u64 v)
+{
+    if (slot == LKL_MM_COUNTER_CPUS) {
+        ps5_u64 m = __atomic_load_n(f, __ATOMIC_RELAXED);
+
+        while (v > m && !__atomic_compare_exchange_n(f, &m, v, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            ;
+    } else if (v > *f) {
+        *f = v;
+    }
+}
+
+void ps5_mm_stat_inval(unsigned kind, unsigned chg, unsigned fan, ps5_u64 pages, ps5_u64 span, ps5_u64 cycles)
+{
+    const unsigned slot = lkl_mm_counter_slot();
+    struct ps5_mm_stats *s = &mm_counters[slot].stats;
+    const unsigned fb = fan <= 1 ? PS5_FAN_1 : fan <= 3 ? PS5_FAN_2_3 : fan <= 7 ? PS5_FAN_4_7 : fan <= 11 ? PS5_FAN_8_11 : PS5_FAN_12P;
+
+    if (kind >= PS5_INVAL_KINDS)
+        kind = PS5_INVAL_OTHER;
+    if (chg >= PS5_CHG_KINDS)
+        chg = PS5_CHG_OTHER;
+    lkl_mm_counter_add32(&s->invalidates, slot, 1);
+    lkl_mm_counter_add32(&s->inval_kind[kind], slot, 1);
+    add64(&s->inval_pages, slot, pages);
+    add64(&s->inval_span, slot, span);
+    max64(&s->inval_max_span, slot, span);
+    add64(&s->inval_cycles, slot, cycles);
+    max64(&s->inval_max_cycles, slot, cycles);
+    add64(&s->inval_fan_calls[fb], slot, 1);
+    add64(&s->inval_fan_cyc[fb], slot, cycles);
+    max64(&s->inval_fan_max[fb], slot, cycles);
+    add64(&s->inval_chg_calls[chg], slot, 1);
+    add64(&s->inval_chg_cyc[chg], slot, cycles);
+}
+
+void ps5_mm_stat_inval_skip(unsigned chg, int local)
 {
     const unsigned slot = lkl_mm_counter_slot();
     struct ps5_mm_stats *s = &mm_counters[slot].stats;
 
-    if (kind >= PS5_INVAL_KINDS)
-        kind = PS5_INVAL_OTHER;
-    lkl_mm_counter_add32(&s->invalidates, slot, 1);
-    lkl_mm_counter_add32(&s->inval_kind[kind], slot, 1);
-    if (dirty_only)
-        lkl_mm_counter_add32(&s->inval_dirty_only, slot, 1);
-    if (slot == LKL_MM_COUNTER_CPUS) {
-        ps5_u64 m = __atomic_load_n(&s->inval_max_cycles, __ATOMIC_RELAXED);
-
-        __atomic_fetch_add(&s->inval_pages, pages, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&s->inval_span, span, __ATOMIC_RELAXED);
-        {
-            ps5_u64 ms = __atomic_load_n(&s->inval_max_span, __ATOMIC_RELAXED);
-
-            while (span > ms && !__atomic_compare_exchange_n(&s->inval_max_span, &ms, span, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-                ;
-        }
-        __atomic_fetch_add(&s->inval_cycles, cycles, __ATOMIC_RELAXED);
-        while (cycles > m && !__atomic_compare_exchange_n(&s->inval_max_cycles, &m, cycles, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-            ;
-    } else {
-        s->inval_pages += pages;
-        s->inval_span += span;
-        if (span > s->inval_max_span)
-            s->inval_max_span = span;
-        s->inval_cycles += cycles;
-        if (cycles > s->inval_max_cycles)
-            s->inval_max_cycles = cycles;
-    }
+    add64(&s->inval_skip[chg < PS5_CHG_KINDS ? chg : PS5_CHG_OTHER], slot, 1);
+    if (local)
+        add64(&s->inval_local, slot, 1);
 }
 
 int ps5_mm_enter(void *pmap, ps5_u64 va, void *descriptor, ps5_u32 prot, ps5_u32 flags)

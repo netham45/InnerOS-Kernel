@@ -258,6 +258,122 @@ def decode_packed(layer, wid, n, payload, base, kinds, absolute=False):
     return rows
 
 
+THRB_BODY = re.compile(r'w=(\d+) (?:full=(1)|base=(\d+)) p=(\d+)/(\d+) (-|[A-Za-z0-9+/=]+)')
+THR_REFRESH = 16  # core: full table every 16 windows (PF_THR_REFRESH)
+
+
+def escape_comm(raw):
+    """Text-format comm for raw bytes (core pf_escape_byte): printable ASCII except '%', else %xx."""
+    return ''.join(chr(c) if 32 <= c < 127 and c != 37 else f'%{c:02x}' for c in raw)
+
+
+def thr_key(gtid, btid):
+    return gtid if gtid else (1 << 32) | btid
+
+
+def decode_thr_entries(payload):
+    """`pf core thrb` payload -> [(delete, gtid, btid, tgid, comm text)]."""
+    if payload == '-':
+        return []
+    try:
+        data = base64.b64decode(payload, validate=True)
+    except binascii.Error as exc:
+        raise ValueError('invalid base64') from exc
+    pos, out = 0, []
+    while pos < len(data):
+        head, pos = unpack_varint(data, pos)
+        btid, pos = unpack_varint(data, pos)
+        tgid, pos = unpack_varint(data, pos)
+        size, pos = unpack_varint(data, pos)
+        if pos + size > len(data) or max(head >> 1, btid, tgid) > U32:
+            raise ValueError('invalid thr entry')
+        out.append((head & 1, head >> 1, btid, tgid, escape_comm(data[pos:pos + size])))
+        pos += size
+    return out
+
+
+class ThrChain:
+    """Rebuild each window's thread table {key: (gtid, btid, tgid, comm)} from
+    `pf core thrb` lines (full tables and deltas chained by base=).
+
+    add() takes any number of copies of a line (mirror + main). state(w) is
+    None when the window sent no thrb line. A window whose base is unknown or
+    whose parts are incomplete is applied as far as it goes and counted in
+    `warnings` until the next full table."""
+
+    def __init__(self):
+        self.parts = {}      # wid -> [full, base, count, {part: payload}]
+        self.states = {}     # wid -> table (shared between windows; never mutate)
+        self.warnings = Counter()
+
+    def add(self, wid, full, base, part, count, payload):
+        if not (1 <= part <= count <= 4096) or (not full and base >= wid):
+            raise ValueError('invalid thrb part')
+        info = self.parts.setdefault(wid, [full, base, count, {}])
+        if info[:3] != [full, base, count]:
+            self.warnings['thrb copies disagree'] += 1
+            return
+        info[3].setdefault(part, payload)
+        self.states.pop(wid, None)       # a late part changes the result
+
+    def add_line(self, body):
+        m = THRB_BODY.fullmatch(body.strip())
+        if not m:
+            raise ValueError('invalid thrb line')
+        w, full, base, part, count, payload = m.groups()
+        wid = int(w)
+        self.add(wid, bool(full), int(base or 0), int(part), int(count), payload)
+        return wid
+
+    def state(self, wid):
+        chain = []
+        cur = wid
+        while cur not in self.states:
+            info = self.parts.get(cur)
+            if info is None:
+                if cur == wid:
+                    return None
+                break
+            chain.append(cur)
+            if info[0] or len(chain) > 4 * THR_REFRESH:
+                break
+            cur = info[1]
+        table = self.states.get(cur) if cur not in chain else None
+        for w in reversed(chain):
+            full, base, count, parts = self.parts[w]
+            if full:
+                table = {}
+            elif table is None or base != cur:
+                self.warnings['thrb delta without base'] += 1
+                table = {}
+            if len(parts) != count:
+                self.warnings['thrb window incomplete'] += 1
+            new = None
+            for part in sorted(parts):
+                try:
+                    entries = decode_thr_entries(parts[part])
+                except ValueError:
+                    self.warnings['invalid thrb record'] += 1
+                    continue
+                for delete, gtid, btid, tgid, comm in entries:
+                    if new is None:
+                        new = dict(table)
+                    key = thr_key(gtid, btid)
+                    if delete:
+                        new.pop(key, None)
+                    else:
+                        new[key] = (gtid, btid, tgid, comm)
+            table = table if new is None else new
+            self.states[w] = table
+            cur = w
+        return self.states.get(wid)
+
+    def drop_before(self, wid):
+        for store in (self.parts, self.states):
+            for w in [w for w in store if w < wid]:
+                del store[w]
+
+
 def drop_counts(text, kinds):
     counts = Counter()
     if text in ('-', ''):
@@ -280,6 +396,28 @@ def thread_name(lo, hi, tail=b''):
     return (lo.to_bytes(8, 'little') + hi.to_bytes(8, 'little') + tail).split(
         b'\0', 1)[0].decode(errors='replace')
 
+
+GAUGE_SETS = (('pt_free', 'pt_min', 'pt_refused', 'mm_shortage'),
+              ('gpu_ctx_live', 'gpu_fences_pending', 'net_live', 'blk_workers'))
+
+
+def decode_gauge(a, b, c):
+    """INFRA_GAUGE a/b/c (core/include/lkl_pf_kinds_infra.h; encoder ps5_gauge_pack in core/target/ps5/ps5_vitals_fmt.c) ->
+    (phase, window_low32, {name: value}); phase 'open' or 'close'.  None for a set this decoder does not know."""
+    gset = a & 0xff
+    if gset >= len(GAUGE_SETS):
+        return None
+    vals = (b & U32, b >> 32, c & U32, c >> 32)
+    return ('close' if (a >> 8) & 1 else 'open', a >> 32, dict(zip(GAUGE_SETS[gset], vals)))
+
+
+def gauge_rows(records):
+    """Merge the INFRA_GAUGE records of one window: {'open': {...}, 'close': {...}} holding every gauge of both sets."""
+    out = {}
+    for r in records:
+        if r.kind == 'INFRA_GAUGE' and (d := decode_gauge(r.a, r.b, r.c)):
+            out.setdefault(d[0], {}).update(d[2])
+    return out
 
 # Round-one captures predate the shared TSC grid. These IDs have been retired
 # or reassigned by the packed core record revision.
@@ -306,6 +444,7 @@ def read_run(path, kinds, numbers):
     path_parts = defaultdict(dict)
     legacy_core = numbers['core'] | CORE_LEGACY_KINDS
     legacy_names = set(CORE_LEGACY_KINDS.values())
+    thr_chain = ThrChain()
     with path.open(encoding='utf-8', errors='replace') as src:
         for lineno, line in enumerate(src, 1):
             # One search finds the first envelope even in a prefixed log.
@@ -328,6 +467,14 @@ def read_run(path, kinds, numbers):
                 warnings[f'invalid {layer} pf text line'] += 1
                 continue
             kind, payload = text
+            if kind == 'thrb':
+                try:
+                    if layer == 'core':
+                        wid = thr_chain.add_line(payload)
+                        windows.setdefault(wid, Window(wid))
+                except ValueError:
+                    warnings['invalid core thrb record'] += 1
+                continue
             kv = fields(payload)
             if kind == 'init' and payload.startswith('failed '):
                 warnings[f'{layer} profiling initialization failed (rc={kv.get("rc", "?")})'] += 1
@@ -406,6 +553,16 @@ def read_run(path, kinds, numbers):
                 if kind == 'win':
                     raise ValueError(f'{path}:{lineno}: {exc}') from exc
                 warnings[f'invalid {layer} {kind} record'] += 1
+    for wid in sorted(thr_chain.parts):
+        table = thr_chain.state(wid)
+        win = windows[wid]
+        for guest, host, process, comm in table.values():
+            if guest:
+                win.threads[guest] = dict(btid=host, tgid=process, comm=comm)
+            elif host:
+                win.host_threads.setdefault(host, dict(name=comm))
+        thr_chain.drop_before(wid - 4 * THR_REFRESH)
+    warnings.update(thr_chain.warnings)
     for (wid, key, count), chunks in path_parts.items():
         if len(chunks) == count:
             windows[wid].paths[key] = unquote(''.join(chunks[i] for i in range(1, count + 1)))
@@ -3479,6 +3636,10 @@ def crash_report(windows, ids, topn=6, out=print):
             line = spans(core, kind)
             if line:
                 out(f'    core {line}')
+        gauges = gauge_rows(core)
+        if gauges:
+            out('  core gauges (INFRA_GAUGE): ' + '; '.join(
+                f'{ph} ' + ' '.join(f'{k}={v}' for k, v in gauges[ph].items()) for ph in ('open', 'close') if ph in gauges))
         longest = [r for r in core if r.end - r.t >= 50 * NS_MS and r.kind not in (
             'THR_CPU_COVERAGE', 'THR_CPU', 'GPU_WORKER')]
         table('core spans >= 50 ms',

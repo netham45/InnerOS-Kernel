@@ -285,6 +285,59 @@ static void lease_frame_watch(void)
 
 
 #if LKL_SMP
+/* L1: a free token with sleepers queued behind it and no handoff since (a lost carrier wake: nobody takes the lease although somebody wants it), and the deferred-IRQ maxima.
+ * Sampled with the holder peek of the 10 ms sampler, no lock.  A free-with-sleepers stagnation >= LEASE_FREE_STUCK_MS prints at most once a second per CPU:
+ *   ps5: lease-free cpu=<n> sleepers=<n> free_ms=<ms> handoffs=<n> irq_pend_ms=<ms> events=<hex> carrier=<hex> irq_flags=<hex> reports=<n> */
+#define LEASE_FREE_STUCK_MS 50u
+static lkl_u64 lease_free_since_ns[LKL_SNAP_LEASE_MAX_CPUS], lease_free_hand[LKL_SNAP_LEASE_MAX_CPUS], lease_free_rep_ns[LKL_SNAP_LEASE_MAX_CPUS];
+static lkl_u64 lease_free_cur[LKL_SNAP_LEASE_MAX_CPUS], lease_free_max[LKL_SNAP_LEASE_MAX_CPUS], lease_free_nrep[LKL_SNAP_LEASE_MAX_CPUS];
+static lkl_u64 lease_irq_max[LKL_SNAP_LEASE_MAX_CPUS];
+
+/* Counters of CPU `cpu` for the stats line: the current free-with-sleepers age, its maximum, the lines printed and the largest pending-IRQ age seen (all ms).  -1 when cpu is out of range. */
+int lkl_lease_free_watch_get(unsigned int cpu, lkl_u64 *cur_ms, lkl_u64 *max_ms, lkl_u64 *reports, lkl_u64 *irq_pend_max_ms)
+{
+    if (cpu >= LKL_SNAP_LEASE_MAX_CPUS)
+        return -1;
+    *cur_ms = __atomic_load_n(&lease_free_cur[cpu], __ATOMIC_RELAXED);
+    *max_ms = __atomic_load_n(&lease_free_max[cpu], __ATOMIC_RELAXED);
+    *reports = __atomic_load_n(&lease_free_nrep[cpu], __ATOMIC_RELAXED);
+    *irq_pend_max_ms = __atomic_load_n(&lease_irq_max[cpu], __ATOMIC_RELAXED);
+    return 0;
+}
+
+static void lease_free_watch(unsigned int cpu, const struct k_peek *p)
+{
+    lkl_u64 now, ms;
+
+    if (cpu >= LKL_SNAP_LEASE_MAX_CPUS)
+        return;
+    if (p->irq_pend_ms > __atomic_load_n(&lease_irq_max[cpu], __ATOMIC_RELAXED))
+        __atomic_store_n(&lease_irq_max[cpu], p->irq_pend_ms, __ATOMIC_RELAXED);
+    if (p->owner != 0 || p->sleepers == 0) {
+        lease_free_since_ns[cpu] = 0;
+        __atomic_store_n(&lease_free_cur[cpu], 0, __ATOMIC_RELAXED);
+        return;
+    }
+    now = OPS->time();
+    if (lease_free_since_ns[cpu] == 0 || p->handoffs != lease_free_hand[cpu]) {     /* progress (or a first look): the stagnation starts here */
+        lease_free_since_ns[cpu] = now;
+        lease_free_hand[cpu] = p->handoffs;
+        __atomic_store_n(&lease_free_cur[cpu], 0, __ATOMIC_RELAXED);
+        return;
+    }
+    ms = now > lease_free_since_ns[cpu] ? (now - lease_free_since_ns[cpu]) / 1000000ull : 0;
+    __atomic_store_n(&lease_free_cur[cpu], ms, __ATOMIC_RELAXED);
+    if (ms > __atomic_load_n(&lease_free_max[cpu], __ATOMIC_RELAXED))
+        __atomic_store_n(&lease_free_max[cpu], ms, __ATOMIC_RELAXED);
+    if (ms < LEASE_FREE_STUCK_MS || (lease_free_rep_ns[cpu] && now - lease_free_rep_ns[cpu] < 1000000000ull))
+        return;
+    lease_free_rep_ns[cpu] = now;
+    __atomic_add_fetch(&lease_free_nrep[cpu], 1, __ATOMIC_RELAXED);
+    lkl_printf("ps5: lease-free cpu=%u sleepers=%llu free_ms=%llu handoffs=%llu irq_pend_ms=%llu events=%llx carrier=%llx irq_flags=%x reports=%llu\n",
+               cpu, (unsigned long long)p->sleepers, (unsigned long long)ms, (unsigned long long)p->handoffs, (unsigned long long)p->irq_pend_ms,
+               (unsigned long long)p->irq_events, (unsigned long long)p->irq_carrier, p->irq_flags, (unsigned long long)lease_free_nrep[cpu]);
+}
+
 static void lease_brief_from_peek(struct lkl_lease_brief *o, const struct k_peek *p)
 {
     o->owner = p->owner; o->count = p->count; o->handoffs = p->handoffs; o->held_ms = p->held_ms; o->pc = p->pc;
@@ -315,6 +368,7 @@ static void sampler(void *unused)
                 continue;
             __atomic_fetch_add(&wd.samples, 1, __ATOMIC_RELAXED);
             lease_irq_watch(cpu, &p);
+            lease_free_watch(cpu, &p);
 #if LEASE_DIAG_ENABLED
             lease_diag_sample(cpu, &p);
 #endif

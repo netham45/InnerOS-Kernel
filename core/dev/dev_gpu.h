@@ -430,6 +430,7 @@ struct vt_conn {
     u32 nfds;
     int violation;                  /* more descriptors than the protocol allows arrived: the connection must be dropped */
     u64 probe_deadline_ms;           /* absolute capset 1/2 BOOT probe cutoff; zero on normal connections */
+    u64 up_ms;                      /* GP1: gpu_now_ms() when the connection was established (0 = not stamped); the age gauge reports the oldest live one */
     int established;                /* set once CONTEXT_INIT went out: from then on a step has no deadline while the connection is alive (EOF / error / stop / DEAD still end it) */
     int submit_status_supported;    /* opt-in 0x109: probed once after handshake on a virgl connection */
     int transfer_status_supported;  /* per-connection GET/PUT status, required for virgl sockets */
@@ -614,6 +615,7 @@ struct gpu_job {
     int tl0_in;                     /* a flush without ring info is already in the tl0 list (entered when it was parked behind its writers, before do_flush ran) */
     u64 ft_enq;                     /* TSC when the lease holder queued it (function timers, docs/PS5_FN_TIMERS.md) */
     u64 enq_ms;                     /* LKL_GPU_SLOW_JOB: gpu_now_ms() when it was queued */
+    u64 fence_ms;                   /* GP1: gpu_now_ms() when it was appended to its ring's fence FIFO (age of the oldest pending fence) */
 #if LKL_GPU_FENCE_TRACE
     u64 rx_ns;                      /* LKL_GPU_FENCE_TRACE: gpu_now_ns() when the core received it (the fence latency histogram, receive -> answered) */
 #endif
@@ -1042,6 +1044,7 @@ struct gpu_dev {
     u64 virgl_mirror_fallbacks;     /* virgl-only 2D ATTACH without a usable server mirror */
     u32 *res_free;                  /* [GPU_RES_MAX]: stack of free resource indices */
     u32 res_nfree;
+    u32 trace_wlines, trace_xlines; /* K3: window-class and exempt-class (ctx LOST / destroy / refuse) line budgets; trace_lines is the general class */
 #if LKL_TARGET_GPU_CTX_TRACE
     u32 trace_lines;
     u64 trace_window_ms;
@@ -1065,6 +1068,8 @@ void gpu_trace_sc_readback(struct gpu_dev *g, u32 bytes, u64 ms, int error);
 #endif
 int gpu_virgl_mirror_create(struct gpu_dev *g, struct gpu_res *r); /* lazy 2D host-texture mirror; 0 on success */
 int gpu_virgl_mirror_upload(struct gpu_dev *g, struct gpu_res *r, const struct vgpu_rect *rect);
+/* GP1: `gpu live ...` gauge line (body only, <= 199 characters, no "ps5: stats: ", no newline); 0 when no GPU device was ever added.  Lock-free: reads atomics and the worker's last sample, so any thread (the trail) may call it. */
+int lkl_dev_gpu_line(char *buf, unsigned long n);
 int gpu_virgl_scanout_fmt(u32 fmt);                           /* one of the eight 32-bit virtio GPU formats */
 
 /* The statistics are static (like dev_stats): readable at any time, also while the device is being torn down, and they keep their last values after it

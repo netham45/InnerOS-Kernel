@@ -546,6 +546,21 @@
       "why": "RIP-relative reference to the vm domains object inside a unique caller instruction flow; the matched instruction calculates the data address instead of assuming a firmware address."
     },
     {
+      "id": "ps5.func.bfs_fbc_sync",
+      "deps": [],
+      "trunk": [
+        {"op": "pattern", "scope": {"in": "text"}, "bytes": "bb a4 00 00 00 45 31 e4 c7 45 c8 00 00 00 00 4c 89 75 c0", "take": "start"},
+        {"op": "add", "n": "-0x34"}
+      ],
+      "alternates": [],
+      "validators": [
+        {"v": "func_start"},
+        {"v": "in_text"},
+        {"v": "pattern", "scope": {"in": "func", "of": "$", "len": 160}, "bytes": "48 81 fb a4 84 00 00"}
+      ],
+      "why": "Sony BFS bitmap sync: after the 5-register prologue and the global free-block-cache mutex lock it starts its walk over the 384-entry cache array with `mov ebx,0xa4` (first entry's +0x54 field, stride 0x58) and ends it at `cmp rbx,0x84a4`; the pair is unique in the text of both 10.60 (0x8aeb20) and 13.60 (0x8a8040), whose bodies differ only in rel32 operands. The start is the prologue 0x34 bytes before the matched loop setup."
+    },
+    {
       "id": "ps5.func.dmem_available",
       "deps": [],
       "trunk": [

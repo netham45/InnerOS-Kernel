@@ -388,7 +388,7 @@ static int kq_create(void *td)
     return kq;
 }
 
-int ps5_ki_kq_op(void *td, int op, int kqfd, int fd, void *udata, struct lkl_kq_event *ready, int nready, int timeout_ms)
+static int kq_op_inner(void *td, int op, int kqfd, int fd, void *udata, struct lkl_kq_event *ready, int nready, int timeout_ms)
 {
     int e;
 
@@ -415,4 +415,56 @@ int ps5_ki_kq_op(void *td, int op, int kqfd, int fd, void *udata, struct lkl_kq_
     default:
         return -E_INVAL;
     }
+}
+
+/* KQ1: counters around every kqueue entry (relaxed adds; the wait is timed with rdtsc, the PS5 TSC runs at 1.599 GHz). */
+static struct ps5_kq_stats kqs;
+
+void ps5_ad_shmkq_kq_stats(struct ps5_kq_stats *out)
+{
+    unsigned i;
+
+    for (i = 0; i < PS5_KQ_OPS; i++)
+        out->ops[i] = __atomic_load_n(&kqs.ops[i], __ATOMIC_RELAXED);
+    for (i = 0; i < PS5_KQ_ERRS; i++)
+        out->errs[i] = __atomic_load_n(&kqs.errs[i], __ATOMIC_RELAXED);
+    out->events = __atomic_load_n(&kqs.events, __ATOMIC_RELAXED);
+    out->wait_empty = __atomic_load_n(&kqs.wait_empty, __ATOMIC_RELAXED);
+    out->wait_cycles = __atomic_load_n(&kqs.wait_cycles, __ATOMIC_RELAXED);
+    out->wait_max_cycles = __atomic_load_n(&kqs.wait_max_cycles, __ATOMIC_RELAXED);
+}
+
+static unsigned kq_err_class(int err)
+{
+    switch (err) {
+    case E_INTR: return PS5_KQ_ERR_INTR;
+    case E_BADF: return PS5_KQ_ERR_BADF;
+    case E_INVAL: return PS5_KQ_ERR_INVAL;
+    case E_NOENT: return PS5_KQ_ERR_NOENT;
+    case E_FAULT: return PS5_KQ_ERR_FAULT;
+    case PS5_SHMKQ_EIO: return PS5_KQ_ERR_IO;
+    default: return PS5_KQ_ERR_OTHER;
+    }
+}
+
+int ps5_ki_kq_op(void *td, int op, int kqfd, int fd, void *udata, struct lkl_kq_event *ready, int nready, int timeout_ms)
+{
+    ps5_u64 t0 = op == LKL_KQ_WAIT ? __builtin_ia32_rdtsc() : 0;
+    int r = kq_op_inner(td, op, kqfd, fd, udata, ready, nready, timeout_ms);
+
+    __atomic_fetch_add(&kqs.ops[(unsigned)op < PS5_KQ_OPS ? (unsigned)op : 0], 1, __ATOMIC_RELAXED);
+    if (op == LKL_KQ_WAIT) {
+        ps5_u64 dt = __builtin_ia32_rdtsc() - t0, m = __atomic_load_n(&kqs.wait_max_cycles, __ATOMIC_RELAXED);
+
+        __atomic_fetch_add(&kqs.wait_cycles, dt, __ATOMIC_RELAXED);
+        while (dt > m && !__atomic_compare_exchange_n(&kqs.wait_max_cycles, &m, dt, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            ;
+        if (r > 0)
+            __atomic_fetch_add(&kqs.events, (ps5_u64)r, __ATOMIC_RELAXED);
+        else if (r == 0)
+            __atomic_fetch_add(&kqs.wait_empty, 1, __ATOMIC_RELAXED);
+    }
+    if (r < 0)
+        __atomic_fetch_add(&kqs.errs[kq_err_class(-r)], 1, __ATOMIC_RELAXED);
+    return r;
 }

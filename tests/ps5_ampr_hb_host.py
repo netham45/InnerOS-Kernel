@@ -22,7 +22,7 @@ assert 'mtx_lock' not in body and 'trylock' not in body and 'lki->' not in body,
 
 # The core thread writes the line the frontend and tools/pf tooling look for, from the PF ring (never the lease or a fault path).
 pf = (ROOT / 'core/target/ps5/ps5_pf.c').read_text()
-assert '"\\npf core hb w=%llu o=%lld k=%llu pfm=%x cs=%u/%llu ss=%llu/%u/%u/%u/%llu t=%u tsc=%llu"' in pf
+assert '"\\npf core hb w=%llu o=%lld k=%llu pfm=%x cs=%u/%llu ss=%llu/%u/%u/%u/%llu t=%u tsc=%llu sc=%u/%u/%u/%u mw=%llu"' in pf
 assert re.search(r'pf\.hb = host_thread_create_named\(pf_hb, NULL, "lkl-pf-hb"\)', pf)
 assert 'lkl_host_pf_log_write(line, n)' in pf
 hb = pf[pf.index('static void\npf_hb(void'):]

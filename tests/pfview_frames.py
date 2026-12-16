@@ -165,7 +165,7 @@ KINDS = {'core': {'1': {'name': 'DRM_RESOURCE_FLUSH', 'doc': ''},
 WIN_T0, WIN_T1 = 1_000 * MS, 1_125 * MS
 
 
-def synthetic_store(root, session_id, with_summary=False, ring_ns=2 * MS):
+def synthetic_store(root, session_id, with_summary=False, ring_ns=2 * MS, states=None):
     """Two 125 ms windows: three flushes each (two frames), one gpud ring command in frame 1."""
     writer = StoreWriter(root, 'synthetic', session_id)
     for wid in (10, 11):
@@ -187,8 +187,9 @@ def synthetic_store(root, session_id, with_summary=False, ring_ns=2 * MS):
         order = sorted(range(len(cols['t'])), key=cols['t'].__getitem__)
         cols = {n: array(a.typecode, [a[i] for i in order]) for n, a in cols.items()}
         n_gpud = sum(1 for x in cols['layer'] if x == 1)
-        rows = [(wid, 'core', base, base + 125 * MS, 3, 3, 0, 0, 4, 0, 0, 0, 'complete'),
-                (wid, 'gpud', base, base + 125 * MS, n_gpud, n_gpud, 0, 0, 1, 0, 0, 0, 'complete'),
+        st = (states or {}).get(wid, {})
+        rows = [(wid, 'core', base, base + 125 * MS, 3, 3, 0, 0, 4, 0, 0, 0, st.get('core', 'complete')),
+                (wid, 'gpud', base, base + 125 * MS, n_gpud, n_gpud, 0, 0, 1, 0, 0, 0, st.get('gpud', 'complete')),
                 (wid, 'comp', base, base + 125 * MS, 0, 0, 0, 0, 1, 0, 0, 0, 'complete')]
         writer.add_window((0, wid), cols, rows)
     meta = dict(run='synthetic', session_id=session_id,
@@ -426,6 +427,70 @@ class RealCompare(unittest.TestCase):
         text = open(os.path.join(self.out, 'compare-b0-p102-2588072.txt')).read()
         self.assertIn('-- gpud (grown) --', text)
         self.assertIn('git log --oneline b614eea391e7db34af28b392cfc23b5efebc2190..', text)
+
+
+@unittest.skipUnless(os.path.isdir(TMP), f'{TMP} missing')
+class CompareDefects(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp(dir=TMP, prefix='frames-defects-')
+        cls.path = synthetic_store(cls.dir, 'mixed', states={11: {'core': 'partial-lap', 'gpud': 'partial-lap'}})
+        cls.clean = synthetic_store(cls.dir, 'clean')
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    def test_kind_filter_does_not_make_complete_windows_partial(self):
+        r = F.compute(self.clean, max_windows=0, kinds={'core:DRM_RESOURCE_FLUSH'})
+        self.assertEqual(len(r['frames']), 4)
+        for f in r['frames']:
+            self.assertFalse(f['partial'])
+            self.assertTrue(f['delivery']['core']['complete'])
+            self.assertEqual((f['delivery']['core']['received'], f['delivery']['core']['declared']), (3, 3))
+
+    def test_partial_comes_from_the_window_row_state(self):
+        r = F.compute(self.path, max_windows=0, kinds={'core:DRM_RESOURCE_FLUSH'})
+        by_win = {}
+        for f in r['frames']:
+            by_win.setdefault(f['window'], set()).add(f['partial'])
+        self.assertEqual(by_win, {10: {False}, 11: {True}})
+        f11 = next(f for f in r['frames'] if f['window'] == 11)
+        self.assertFalse(f11['delivery']['core']['complete'])
+
+    def test_complete_only_excludes_non_complete_windows(self):
+        src = F.Source(self.path)
+        self.assertEqual(F.candidate_windows(src), [10, 11])
+        self.assertEqual(F.candidate_windows(src, complete_only=True), [10])
+        r = F.compute(self.path, max_windows=0, complete_only=True)
+        self.assertEqual({f['window'] for f in r['frames']}, {10})
+        self.assertEqual(r['windows_candidate'], 1)
+
+    def test_ring_costs_cover_only_complete_gpud_windows(self):
+        src = F.Source(self.path)
+        wids = C.gpud_window_ids(src)
+        self.assertEqual(wids, [10])
+        self.assertEqual(F.ring_costs(self.path)['cmd']['79'][0], 2)          # both windows
+        self.assertEqual(F.ring_costs(self.path, wids)['cmd']['79'][0], 1)    # the complete one
+        ring = C.ring_compare(self.path, self.clean, wids, [10, 11])
+        op = next(r for r in ring['rows'] if r['table'] == 'cmd' and r['opcode'] == 79)
+        self.assertEqual(op['after']['count'], 1)
+        self.assertEqual(op['before']['count'], 2)
+        self.assertAlmostEqual(op['after']['per_window_ms'], 2.0)             # 2 ms over 1 window, not over 2
+
+    def test_worst_window_state_by_severity(self):
+        self.assertEqual(F.worst_state(['complete', 'complete']), 'complete')
+        self.assertEqual(F.worst_state(['partial-unexplained', 'partial-lap']), 'partial-unexplained')
+        self.assertEqual(F.worst_state(['partial-lap', 'partial-unexplained']), 'partial-unexplained')
+        self.assertEqual(F.worst_state(['partial-live', 'partial-lap']), 'partial-live')
+
+    def test_cache_key_follows_the_store(self):
+        k1 = C._key(self.clean, 0, None)
+        self.assertEqual(k1, C._key(self.clean, 0, None))
+        meta = os.path.join(self.clean, 'meta.json')
+        st = os.stat(meta)
+        os.utime(meta, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+        self.assertNotEqual(k1, C._key(self.clean, 0, None))
 
 
 if __name__ == '__main__':

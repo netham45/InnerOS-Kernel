@@ -119,6 +119,7 @@ static ps5_u32 fake_netprobe_result;
 static int fake_netprobe_calls, fake_netprobe_prepared;
 static unsigned long long fake_netprobe_upcall_thunk;
 ps5_u32 ps5_netprobe(void *td_) { (void)td_; stub_called++; fake_netprobe_calls++; fake_netprobe_prepared = (int)lkl_keep.prepared; fake_netprobe_upcall_thunk = ps5_cfi_thunk(PS5_ROUTE_UPCALL); return fake_netprobe_result; }
+void ps5_hwdiag_report(const char *why) { (void)why; }              /* ps5_hwdiag.c executes RDMSR: real hardware only (host test: tests/ps5_hwdiag_host.py) */
 
 static int fake_prepare_err, fake_prepare_calls;
 int lkl_core_prepare(void *td, void *arg, unsigned cf)
@@ -2016,6 +2017,41 @@ static void test_sopoll_fixture(void)
     CHECK_EQ(ps5_tables_verify_ready_layout(&abi, body, 512), 0);
     CHECK_EQ(abi.sockbuf_sb_lowat, LKL_KABI_ABSENT);
     body[144 + 20] ^= 1;
+    /* bfs_fbc_sync: bound to the golden raw offset; the live-bytes check clears it when the code is absent, short or different.  A match against both kernel images is proven by
+     * tests/ps5_bfs_sync_sig_host.py; here the stage scans a mapped page carrying the signature bytes (masked operands zero). */
+    {
+        static const unsigned char sig[0x76] = {
+            0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x18, 0x48, 0x8d, 0x05, 0, 0, 0, 0, 0x49, 0x89, 0xfe, 0x48, 0x8d, 0x3d, 0, 0, 0, 0,
+            0x31, 0xf6, 0x31, 0xd2, 0x31, 0xc9, 0x48, 0x8b, 0x00, 0x48, 0x89, 0x45, 0xd0, 0xe8, 0, 0, 0, 0, 0xbb, 0xa4, 0x00, 0x00, 0x00, 0x45, 0x31, 0xe4, 0xc7, 0x45, 0xc8, 0x00, 0x00, 0x00,
+            0x00, 0x4c, 0x89, 0x75, 0xc0, 0xeb, 0, 0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8d, 0x3d, 0, 0, 0, 0, 0x31, 0xc0, 0xe8, 0, 0, 0, 0, 0x4c, 0x8b, 0x75, 0xc0, 0x48, 0x83,
+            0xc3, 0x58, 0x41, 0xff, 0xc4, 0x48, 0x81, 0xfb, 0xa4, 0x84, 0x00, 0x00, 0x0f, 0x84, 0, 0, 0, 0
+        };
+        unsigned char zero[0x80] = { 0 };
+        const ps5_u64 bfs = ps5_fw(PS5_FW_PS5_FUNC_BFS_FBC_SYNC);
+        unsigned char *bp = mmap((void *)(unsigned long)(TEXT_BASE + (bfs & ~0xfffull)), 0x1000, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+
+        CHECK(bp != MAP_FAILED);
+        if (bp != MAP_FAILED) {
+            memcpy(bp + (bfs & 0xfff), sig, sizeof(sig));
+            ps5_tables_build(&b, &imp, &abi, &stats);
+            CHECK_EQ((ps5_u64)(unsigned long)imp.bfs_fbc_sync, b.text + 0x8aeb20);
+            CHECK_EQ(ps5_tables_verify_bfs_sync(&imp, bp + (bfs & 0xfff), 0x1000 - (bfs & 0xfff)), 1);
+            CHECK_EQ(imp.bfs_fbc_sync != NULL, 1);
+            bp[(bfs & 0xfff) + 0x34] ^= 1;                                  /* a byte that is not masked */
+            CHECK_EQ(ps5_tables_verify_bfs_sync(&imp, bp + (bfs & 0xfff), 0x1000 - (bfs & 0xfff)), 0);
+            CHECK_EQ(imp.bfs_fbc_sync == NULL, 1);
+            bp[(bfs & 0xfff) + 0x34] ^= 1;
+        }
+        ps5_tables_build(&b, &imp, &abi, &stats);
+        CHECK_EQ(ps5_tables_verify_bfs_sync(&imp, NULL, 0), 0);
+        CHECK_EQ(imp.bfs_fbc_sync == NULL, 1);
+        ps5_tables_build(&b, &imp, &abi, &stats);
+        CHECK_EQ(ps5_tables_verify_bfs_sync(&imp, sig, 0x40), 0);           /* too short */
+        ps5_tables_build(&b, &imp, &abi, &stats);
+        CHECK_EQ(ps5_tables_verify_bfs_sync(&imp, zero, sizeof(zero)), 0);   /* different bytes */
+        CHECK_EQ(imp.bfs_fbc_sync == NULL, 1);
+    }
 }
 
 int main(void)

@@ -6,7 +6,9 @@
 #include "lkl_proc.h"
 #include "lkl_vec.h"
 #include "ps5_pri.h"
+#include "ps5_vitals.h"
 #include "ps5_ampr_diag.h"
+#include "../ps5_diag/ps5_panicdump.h"
 
 #if LKL_TARGET_PF
 
@@ -63,6 +65,8 @@ extern struct lkl_ktask *vec_ktask_of(void *td);
 extern uint64_t lkl_pf_sampler_overruns(void);
 extern uint64_t lkl_pf_sampler_stretched_ticks(void);
 extern void lkl_pf_mem_window(uint32_t btid);
+/* Windows whose lkl_pf_mem_window pass was skipped because the coordinator woke after the window had already ended. */
+static uint64_t pf_mem_window_skipped;
 
 enum {
 #define PF_KIND(name, value, fields) PF_ID_##name = value,
@@ -108,7 +112,7 @@ struct pf_path {
 };
 
 struct pf_cpu_stamp {
-    uint64_t ns;
+    uint64_t ns, at;
     uint32_t tid;
 };
 
@@ -136,6 +140,10 @@ struct pf_bank {
     struct pf_cpu_stamp cpu_start[2 * PF_TASKS], cpu_end[PF_TASKS];
     uint64_t cpu_start_ns, cpu_end_ns;
     unsigned cpu_end_count, cpu_start_total, cpu_end_total;
+    /* INFRA_GAUGE close sample: the coordinator fills it at the window end, the printer emits it as a closed row (a record after the end is refused). */
+    struct ps5_gauge gauge_close;
+    uint64_t gauge_close_ns;
+    unsigned gauge_close_ok;
 };
 
 static struct {
@@ -168,6 +176,7 @@ static struct {
 } dump;
 /* Only the coordinator uses this scratch; never allocate on a kernel stack. */
 static struct lkl_snap_task cpu_snapshot[PF_TASKS];
+static uint64_t cpu_snapshot_at[PF_TASKS];
 
 static uint64_t
 pf_tsc(void)
@@ -701,7 +710,7 @@ pf_thread_snapshot(const unsigned *order, unsigned count)
     }
     /* Supplement capture-time identities with the live endpoint snapshot. */
     lkl_host_memset(dump.tasks, 0, sizeof(dump.tasks));
-    n = lkl_proc_snapshot_tasks(dump.tasks, PF_TASKS);
+    n = lkl_proc_snapshot_tasks_ex(dump.tasks, PF_TASKS, LKL_SNAP_F_NO_RESIDENT, NULL, NULL);
     if (n > PF_TASKS)
         n = PF_TASKS;
     for (unsigned i = 0; i < n; ++i) {
@@ -784,17 +793,25 @@ pf_tokens(void)
 }
 
 static void
+pf_spend_at_least(unsigned bytes, unsigned floor)
+{
+    pace.tokens -= bytes < floor ? floor : bytes;
+}
+
+static void
 pf_spend(unsigned bytes)
 {
-    pace.tokens -= bytes < PF_LINE_COST_MIN ? PF_LINE_COST_MIN : bytes;
+    pf_spend_at_least(bytes, PF_LINE_COST_MIN);
 }
 
 struct pf_output {
     unsigned lines;
 };
 
+/* floor: least pace charge for the line. The 512 B floor bounds the line rate
+ * for short lines; packed lines are long and pay their real bytes (floor 0). */
 static int
-pf_line(struct pf_output *out, unsigned n)
+pf_line_cost(struct pf_output *out, unsigned n, unsigned floor)
 {
     if (n > PF_LINE_BARE + 2)
         return 0;
@@ -818,12 +835,18 @@ pf_line(struct pf_output *out, unsigned n)
         if (critical)
             HK(critical_exit)();
         if (wrote) {
-            pf_spend(n);
+            pf_spend_at_least(n, floor);
             out->lines++;
             return 1;
         }
     }
     return 0;
+}
+
+static int
+pf_line(struct pf_output *out, unsigned n)
+{
+    return pf_line_cost(out, n, PF_LINE_COST_MIN);
 }
 
 static int
@@ -900,47 +923,53 @@ pf_print_path(struct pf_output *out, const struct pf_path *path, unsigned len, u
     return 1;
 }
 
-static int
-pf_print_tid(struct pf_output *out, const struct pf_tid *e)
+#define PF_THR_COMM 24u
+
+/* One thread identity: raw (unescaped) comm, at most PF_THR_COMM bytes. */
+struct pf_thr_tuple {
+    uint32_t gtid, btid, tgid;
+    unsigned clen;
+    unsigned char comm[PF_THR_COMM];
+};
+
+static void
+pf_tid_tuple(const struct pf_tid *e, struct pf_thr_tuple *t)
 {
-    char comm[3u * sizeof(dump.tasks[0].comm) + 1];
-    unsigned n = 0, gtid, btid, tgid;
+    unsigned n = 0;
 
     if (e->identity) {
         const struct lkl_pf_record *r = pf_row_at(e->identity - 1);
 
-        gtid = r->tid;
-        btid = (unsigned)(r->a >> 32);
-        tgid = (unsigned)r->a;
+        t->gtid = r->tid;
+        t->btid = (unsigned)(r->a >> 32);
+        t->tgid = (unsigned)r->a;
         for (unsigned i = 0; i < 16; ++i) {
             unsigned char ch = (unsigned char)((i < 8 ? r->b : r->c) >> (8 * (i % 8)));
 
             if (!ch)
                 break;
-            n += pf_escape_byte(comm + n, ch);
+            t->comm[n++] = ch;
         }
     } else if (e->task) {
-        const struct lkl_snap_task *t = &dump.tasks[e->task - 1];
+        const struct lkl_snap_task *s = &dump.tasks[e->task - 1];
 
-        gtid = (unsigned)t->linux_tid;
-        btid = t->bsd_tid;
-        tgid = (unsigned)t->linux_tgid;
-        for (unsigned i = 0; i < sizeof(t->comm) && t->comm[i]; ++i)
-            n += pf_escape_byte(comm + n, (unsigned char)t->comm[i]);
+        t->gtid = (unsigned)s->linux_tid;
+        t->btid = s->bsd_tid;
+        t->tgid = (unsigned)s->linux_tgid;
+        for (unsigned i = 0; i < sizeof(s->comm) && i < PF_THR_COMM && s->comm[i]; ++i)
+            t->comm[n++] = (unsigned char)s->comm[i];
     } else {
         /* Native thread IDs start at 100000. Unresolved IDs have no
          * verified peer ID or TGID (guest large PIDs may overlap). */
         unsigned native = e->tid >= 100000u;
 
-        gtid = native ? 0 : e->tid;
-        btid = native ? e->tid : 0;
-        tgid = 0;
+        t->gtid = native ? 0 : e->tid;
+        t->btid = native ? e->tid : 0;
+        t->tgid = 0;
     }
     if (!n)
-        comm[n++] = '?';
-    comm[n] = 0;
-    return pf_print(out, "pf core thr w=%llu gtid=%u btid=%u tgid=%u comm=%s\n",
-                    LU(dump.w), gtid, btid, tgid, comm);
+        t->comm[n++] = '?';
+    t->clen = n;
 }
 
 static const unsigned *
@@ -1096,6 +1125,281 @@ pf_base64(char *dst, const unsigned char *src, unsigned len)
     }
     return n;
 }
+
+/* Thread identities ride `pf core thrb` lines: base64 of packed entries, only
+ * what changed since the last window whose thrb lines were all written, plus
+ * a full table every PF_THR_REFRESH windows, after a window gap, a failed
+ * print or a restart. The slot table mirrors what a decoder holds, so it is
+ * advanced only for entries whose line was written.
+ *
+ * Wire: "pf core thrb w=<w> full=1|base=<w0> p=<i>/<k> <base64>|-". base is the
+ * window whose table this one patches; full replaces the table. Entry =
+ * uleb(gtid << 1 | delete) uleb(btid) uleb(tgid) uleb(len) comm[len] (raw
+ * bytes; a delete has len 0). A tuple is keyed by gtid, or by btid when
+ * gtid is 0. Every window sends at least p=1/1 so silence means loss. */
+#define PF_THR_REFRESH 16u
+#define PF_THR_SLOTS 8192u
+#define PF_THR_LIMIT (PF_THR_SLOTS / 4u * 3u)
+#define PF_THR_RAW ((PF_LINE_BARE - 72u) / 4u * 3u)
+#define PF_THR_LINE_ENTRIES 160u
+#define PF_THR_DEAD UINT64_MAX
+
+struct pf_thr_slot {
+    uint64_t key, chash;                /* chash 0: the decoder lacks it */
+    uint32_t gtid, btid, tgid;
+    uint32_t seen, sent;                /* window token of the plan / print pass */
+};
+
+struct pf_thr_entry {
+    int del, slot;                      /* slot -1: table full, always sent */
+    uint64_t hash;
+    struct pf_thr_tuple t;
+};
+
+struct pf_thr_cursor {
+    unsigned i, tomb;
+    int pass2;
+};
+
+typedef int (*pf_thr_src)(unsigned i, struct pf_thr_tuple *t);
+typedef int (*pf_thr_write)(void *ctx, unsigned n);
+
+static struct {
+    struct pf_thr_slot slot[PF_THR_SLOTS];
+    uint64_t last_w;
+    uint32_t token;
+    unsigned used, full, synced, age;
+} thr;
+
+static void
+pf_thr_reset(void)
+{
+    thr.synced = 0;
+    thr.last_w = 0;
+}
+
+static uint64_t
+pf_thr_key(const struct pf_thr_tuple *t)
+{
+    return t->gtid ? t->gtid : (1ull << 32) | t->btid;
+}
+
+static uint64_t
+pf_thr_hash(const struct pf_thr_tuple *t)
+{
+    uint64_t h = 14695981039346656037ull;
+    uint32_t v[3] = { t->gtid, t->btid, t->tgid };
+
+    for (unsigned i = 0; i < 3; ++i)
+        for (unsigned s = 0; s < 32; s += 8)
+            h = (h ^ ((v[i] >> s) & 255u)) * 1099511628211ull;
+    for (unsigned i = 0; i < t->clen; ++i)
+        h = (h ^ t->comm[i]) * 1099511628211ull;
+    return h | 1u;
+}
+
+static int
+pf_thr_find(uint64_t key, int insert)
+{
+    unsigned i = (unsigned)((key * 0x9E3779B97F4A7C15ull) >> 40) % PF_THR_SLOTS;
+    int dead = -1, empty = -1;
+
+    for (unsigned n = 0; n < PF_THR_SLOTS; ++n) {
+        uint64_t k = thr.slot[i].key;
+
+        if (k == key)
+            return (int)i;
+        if (k == PF_THR_DEAD) {
+            if (dead < 0)
+                dead = (int)i;
+        } else if (!k) {
+            empty = (int)i;
+            break;
+        }
+        if (++i == PF_THR_SLOTS)
+            i = 0;
+    }
+    if (!insert)
+        return -1;
+    if (dead >= 0)
+        i = (unsigned)dead;
+    else if (empty >= 0 && thr.used < PF_THR_LIMIT) {
+        i = (unsigned)empty;
+        thr.used++;
+    } else
+        return -1;
+    lkl_host_memset(&thr.slot[i], 0, sizeof(thr.slot[i]));
+    thr.slot[i].key = key;
+    return (int)i;
+}
+
+/* Start a window: pick full or delta and open a new plan/print token. */
+static void
+pf_thr_begin(uint64_t w)
+{
+    if (!++thr.token) {
+        thr.token = 1;
+        thr.synced = 0;
+    }
+    thr.full = !thr.synced || (thr.last_w && w != thr.last_w + 1) ||
+               thr.age + 1 >= PF_THR_REFRESH;
+    if (thr.full) {
+        lkl_host_memset(thr.slot, 0, sizeof(thr.slot));
+        thr.used = 0;
+        thr.age = 0;
+        thr.synced = 0;
+    } else {
+        thr.age++;
+    }
+}
+
+static unsigned
+pf_thr_entry_size(const struct pf_thr_entry *e)
+{
+    return pf_vlen(((uint64_t)e->t.gtid << 1) | (unsigned)e->del) + pf_vlen(e->t.btid) +
+           pf_vlen(e->t.tgid) + pf_vlen(e->del ? 0 : e->t.clen) + (e->del ? 0 : e->t.clen);
+}
+
+/* The entry stream: changed tuples in source order, then deletions. Pass 1
+ * (plan) and pass 2 (print) must yield the same stream. */
+static int
+pf_thr_next(pf_thr_src src, unsigned n, struct pf_thr_cursor *c, struct pf_thr_entry *e)
+{
+    while (c->i < n) {
+        struct pf_thr_slot *s;
+        uint32_t *mark;
+
+        src(c->i++, &e->t);
+        e->del = 0;
+        e->hash = pf_thr_hash(&e->t);
+        e->slot = pf_thr_find(pf_thr_key(&e->t), 1);
+        if (e->slot < 0)
+            return 1;
+        s = &thr.slot[e->slot];
+        mark = c->pass2 ? &s->sent : &s->seen;
+        if (*mark == thr.token)
+            continue;                   /* a repeat of this key in the window */
+        *mark = thr.token;
+        if (s->chash != e->hash)
+            return 1;
+    }
+    while (c->tomb < PF_THR_SLOTS) {
+        const struct pf_thr_slot *s = &thr.slot[c->tomb++];
+
+        if (s->key && s->key != PF_THR_DEAD && s->chash && s->seen != thr.token) {
+            e->del = 1;
+            e->slot = (int)(s - thr.slot);
+            e->t = (struct pf_thr_tuple){ .gtid = s->gtid, .btid = s->btid, .tgid = s->tgid };
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Lines this window's table update needs, at least one. */
+static unsigned
+pf_thr_plan(pf_thr_src src, unsigned n)
+{
+    struct pf_thr_cursor c = { 0 };
+    struct pf_thr_entry e;
+    unsigned lines = 1, bytes = 0;
+
+    while (pf_thr_next(src, n, &c, &e)) {
+        unsigned size = pf_thr_entry_size(&e);
+
+        if (bytes && bytes + size > PF_THR_RAW) {
+            lines++;
+            bytes = 0;
+        }
+        bytes += size;
+    }
+    return lines;
+}
+
+static void
+pf_thr_commit(const struct pf_thr_entry *e)
+{
+    struct pf_thr_slot *s;
+
+    if (e->slot < 0)
+        return;
+    s = &thr.slot[e->slot];
+    if (e->del) {
+        s->key = PF_THR_DEAD;
+        s->chash = 0;
+        return;
+    }
+    s->chash = e->hash;
+    s->gtid = e->t.gtid;
+    s->btid = e->t.btid;
+    s->tgid = e->t.tgid;
+}
+
+/* Print `lines` (1..pf_thr_plan) lines; entries that do not fit stay unsent
+ * and unrecorded. Returns 0 if a line could not be written; the next window
+ * is then full. */
+static int
+pf_thr_emit(pf_thr_src src, unsigned n, unsigned lines, uint64_t w,
+            pf_thr_write write, void *ctx)
+{
+    struct pf_thr_cursor c = { .pass2 = 1 };
+    static struct pf_thr_entry staged[PF_THR_LINE_ENTRIES];
+    struct pf_thr_entry cur;
+    int have = pf_thr_next(src, n, &c, &cur);
+
+    thr.synced = 0;
+    for (unsigned part = 1; part <= lines; ++part) {
+        unsigned char *p = dump.packed;
+        unsigned count = 0, len;
+
+        while (have && count < PF_THR_LINE_ENTRIES &&
+               (unsigned)(p - dump.packed) + pf_thr_entry_size(&cur) <= PF_THR_RAW) {
+            p = pf_put_varint(p, ((uint64_t)cur.t.gtid << 1) | (unsigned)cur.del);
+            p = pf_put_varint(p, cur.t.btid);
+            p = pf_put_varint(p, cur.t.tgid);
+            p = pf_put_varint(p, cur.del ? 0 : cur.t.clen);
+            if (!cur.del) {
+                lkl_host_memcpy(p, cur.t.comm, cur.t.clen);
+                p += cur.t.clen;
+            }
+            staged[count++] = cur;
+            have = pf_thr_next(src, n, &c, &cur);
+        }
+        if (thr.full)
+            len = (unsigned)host_snprintf(dump.line, sizeof(dump.line),
+                    "\npf core thrb w=%llu full=1 p=%u/%u ", LU(w), part, lines);
+        else
+            len = (unsigned)host_snprintf(dump.line, sizeof(dump.line),
+                    "\npf core thrb w=%llu base=%llu p=%u/%u ",
+                    LU(w), LU(thr.last_w), part, lines);
+        if (p == dump.packed)
+            dump.line[len++] = '-';
+        else
+            len += pf_base64(dump.line + len, dump.packed, (unsigned)(p - dump.packed));
+        dump.line[len++] = '\n';
+        if (!write(ctx, len))
+            return 0;
+        for (unsigned i = 0; i < count; ++i)
+            pf_thr_commit(&staged[i]);
+    }
+    thr.last_w = w;
+    thr.synced = 1;
+    return 1;
+}
+
+static int
+pf_thr_src_dump(unsigned i, struct pf_thr_tuple *t)
+{
+    pf_tid_tuple(&dump.tids[dump.tid_order[i]], t);
+    return 1;
+}
+
+static int
+pf_thr_write_out(void *ctx, unsigned n)
+{
+    return pf_line_cost(ctx, n, 0);     /* real bytes */
+}
+
 /* A closed bank that the budget could not ship in PF_HOLD_MS is evicted so its
  * ring is free for the next window. Each row is counted under its own kind in
  * bank->overflow, which pf_dump reports in the window's drop list. */
@@ -1300,7 +1604,7 @@ pf_cpu_capture(struct pf_bank *bank, int ending)
 
     if (!ending)
         lkl_host_memset(bank->cpu_start, 0, sizeof(bank->cpu_start));
-    n = lkl_proc_snapshot_tasks(cpu_snapshot, PF_TASKS);
+    n = lkl_proc_snapshot_tasks_ex(cpu_snapshot, PF_TASKS, LKL_SNAP_F_NO_RESIDENT, cpu_snapshot_at, lkl_pf_now_ns);
     const uint64_t after = lkl_pf_now_ns();
     const uint64_t midpoint = before + (after - before) / 2;
     if (ending) {
@@ -1319,17 +1623,40 @@ pf_cpu_capture(struct pf_bank *bank, int ending)
         if (!task->bsd_tid)
             continue;
         const uint64_t ns = task->utime_ns + task->stime_ns;
+        const uint64_t at = cpu_snapshot_at[i];     /* when this thread's CPU time was read, not the snapshot midpoint */
         if (ending) {
             bank->cpu_end[bank->cpu_end_count++] =
-                (struct pf_cpu_stamp){ .ns = ns, .tid = task->bsd_tid };
+                (struct pf_cpu_stamp){ .ns = ns, .at = at, .tid = task->bsd_tid };
         } else {
             unsigned slot = (task->bsd_tid * 2654435761u) & (2 * PF_TASKS - 1);
             while (bank->cpu_start[slot].tid &&
                    bank->cpu_start[slot].tid != task->bsd_tid)
                 slot = (slot + 1) & (2 * PF_TASKS - 1);
             bank->cpu_start[slot] =
-                (struct pf_cpu_stamp){ .ns = ns, .tid = task->bsd_tid };
+                (struct pf_cpu_stamp){ .ns = ns, .at = at, .tid = task->bsd_tid };
         }
+    }
+}
+
+/* Sample the core's state gauges.  `vit` is private to the caller's thread (the coordinator or the hb thread). */
+static void
+pf_gauge_sample(struct ps5_vitals *vit, struct ps5_gauge *g)
+{
+    ps5_vitals_snapshot(vit);
+    ps5_gauge_from_vitals(g, vit);
+}
+
+/* The window-close INFRA_GAUGE rows (one per gauge set), emitted with the closed-window rows of the printer. */
+static void
+pf_gauge_closed(struct pf_bank *bank)
+{
+    if (!bank->gauge_close_ok)
+        return;
+    for (unsigned set = 0; set < PS5_GAUGE_SETS; ++set) {
+        unsigned long long a, b, c;
+
+        ps5_gauge_pack(&bank->gauge_close, set, PS5_GAUGE_CLOSE, bank->w, &a, &b, &c);
+        lkl_pf_closed_rec(PF_ID_INFRA_GAUGE, 0, bank->gauge_close_ns, bank->gauge_close_ns, a, b, c);
     }
 }
 
@@ -1351,8 +1678,8 @@ pf_cpu_closed(struct pf_bank *bank)
         const struct pf_cpu_stamp *start = &bank->cpu_start[slot];
         const uint64_t delta = start->tid && end->ns >= start->ns ?
             end->ns - start->ns : UINT64_MAX;
-        lkl_pf_closed_rec(PF_ID_THR_CPU, end->tid, bank->cpu_start_ns,
-                          bank->cpu_end_ns, LKL_PF_ROLE_GUEST_ENDPOINT, delta, end->ns);
+        lkl_pf_closed_rec(PF_ID_THR_CPU, end->tid, start->tid ? start->at : bank->cpu_start_ns,
+                          end->at, LKL_PF_ROLE_GUEST_ENDPOINT, delta, end->ns);
     }
 }
 
@@ -1360,7 +1687,7 @@ static void
 pf_dump(struct pf_bank *bank, struct pf_output *out)
 {
     unsigned path_len[PF_PATHS], path_parts[PF_PATHS];
-    unsigned nrows, path_end, nthr, nprint, nlines, extra = 0, dropped;
+    unsigned nrows, path_end, nthr, thr_need, nprint, nlines, extra = 0, dropped;
     const unsigned budget = PF_MAX_LINES;
     uint64_t t0 = bank->start_ns;
     const unsigned *order, *print_order = NULL;
@@ -1375,6 +1702,8 @@ pf_dump(struct pf_bank *bank, struct pf_output *out)
     dump.path_safe = __atomic_load_n(&bank->paths.finished, __ATOMIC_ACQUIRE) == bank->path_total;
     if (__atomic_load_n(&pf.stop, __ATOMIC_ACQUIRE))
         return;
+    if (lkl_pf_core_enabled(LKL_PF_CORE_REC))
+        pf_gauge_closed(bank);
     if (lkl_pf_core_enabled(LKL_PF_CORE_PROF))
         pf_cpu_closed(bank);
     if (lkl_pf_core_enabled(LKL_PF_CORE_PROF))
@@ -1385,6 +1714,8 @@ pf_dump(struct pf_bank *bank, struct pf_output *out)
     if (!order || __atomic_load_n(&pf.stop, __ATOMIC_ACQUIRE))
         return;
     pf_thread_snapshot(order, nrows);
+    pf_thr_begin(bank->w);
+    thr_need = pf_thr_plan(pf_thr_src_dump, dump.ntids);
     unsigned protected_count = 0;
     for (unsigned i = 0; i < nrows; ++i)
         protected_count += pf_cpu_record(pf_row_at(order[i]));
@@ -1418,7 +1749,7 @@ pf_dump(struct pf_bank *bank, struct pf_output *out)
         metadata = room - reserve;
         for (path_end = 0; path_end < PF_PATHS && path_parts[path_end] <= metadata; ++path_end)
             metadata -= path_parts[path_end];
-        nthr = dump.ntids < metadata ? dump.ntids : metadata;
+        nthr = thr_need < metadata ? thr_need : metadata;
         unsigned lines = metadata - nthr + reserve;
         lkl_host_memcpy(dump.drops, dump.base_drops, sizeof(dump.drops));
         unsigned kept = pf_partition(order, nrows, selected, lines, protected_count);
@@ -1445,9 +1776,8 @@ pf_dump(struct pf_bank *bank, struct pf_output *out)
         !pf_print(out, "pf core clock w=%llu host_ns=%llu tsc=%llu guest_mono_ns=%llu guest_real_ns=%llu\n",
                   LU(bank->w), LU(bank->clock_host_ns), LU(bank->clock_tsc), bank->clocks[0], bank->clocks[1]))
         return;
-    for (unsigned i = 0; i < nthr; ++i)
-        if (!pf_print_tid(out, &dump.tids[dump.tid_order[i]]))
-            return;
+    if (nthr && !pf_thr_emit(pf_thr_src_dump, dump.ntids, nthr, bank->w, pf_thr_write_out, out))
+        return;
     for (unsigned i = 0; i < path_end; ++i)
         if (path_parts[i] && !pf_print_path(out, &bank->path[i], path_len[i], path_parts[i]))
             return;
@@ -1477,6 +1807,7 @@ pf_open(struct pf_bank *bank, uint64_t w)
     __atomic_store_n(&bank->sampled_at, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&bank->thinned, 0, __ATOMIC_RELAXED);
     bank->consumed = bank->cpu_consumed = bank->streamed = bank->cpu_pc_count = 0;
+    bank->gauge_close_ok = 0;
     for (unsigned i = 0; i < PF_PATHS; ++i) {
         bank->path[i].hash = 0;
         bank->path[i].len = 0;
@@ -1608,12 +1939,34 @@ pf_coordinator(void *unused)
         if (lkl_pf_core_enabled(LKL_PF_CORE_PROF))
             pf_cpu_capture(bank, 0);
         lkl_pf_hb_coord(3);
-        if (now < end && lkl_pf_core_enabled(LKL_PF_CORE_REC))
-            lkl_pf_mem_window(lkl_pf_btid());
+        if (lkl_pf_core_enabled(LKL_PF_CORE_REC)) {
+            if (now < end) {
+                lkl_pf_mem_window(lkl_pf_btid());
+                static struct ps5_vitals vit;
+                struct ps5_gauge g;
+                const uint64_t gns = lkl_pf_now_ns();
+
+                pf_gauge_sample(&vit, &g);
+                for (unsigned set = 0; set < PS5_GAUGE_SETS; ++set) {
+                    unsigned long long a, b, c;
+
+                    ps5_gauge_pack(&g, set, PS5_GAUGE_OPEN, w, &a, &b, &c);
+                    lkl_pf_rec(PF_ID_INFRA_GAUGE, 0, gns, gns, a, b, c);
+                }
+            } else
+                __atomic_fetch_add(&pf_mem_window_skipped, 1, __ATOMIC_RELAXED);
+        }
         lkl_pf_hb_coord(4);
         if (!pf_wait_until(end) || !pf_running())
             return;
         lkl_pf_hb_coord(5);
+        if (lkl_pf_core_enabled(LKL_PF_CORE_REC)) {
+            static struct ps5_vitals vit;
+
+            pf_gauge_sample(&vit, &bank->gauge_close);
+            bank->gauge_close_ns = lkl_pf_now_ns();
+            __atomic_store_n(&bank->gauge_close_ok, 1, __ATOMIC_RELEASE);
+        }
         if (lkl_pf_core_enabled(LKL_PF_CORE_PROF))
             pf_cpu_capture(bank, 1);
         lkl_pf_hb_coord(6);
@@ -1639,6 +1992,12 @@ pf_coordinator(void *unused)
 #define PF_HB_FAST_AFTER_MS 30u
 #define PF_HB_TAIL_MS 20u
 #define PF_HB_SLOW_MS 10u
+/* Between windows (pf104 died 2.6 s after a window closed: the heartbeat had been silent for 2.5 s) the thread keeps one `pf core hb` line every
+ * PF_HB_IDLE_MS and one `pf core vit` line (ps5_vitals.c: cumulative block I/O, host socket, syscall/fault, mapper, PT pool, GPU and sound counters)
+ * every PF_VIT_MS, so the last words before a stop are never older than that.  The frontend's gasp thread forwards both lines by UDP as soon as it
+ * reads them (common/ps5log gasp channel), which does not queue behind the window dump on the TCP stream. */
+#define PF_HB_IDLE_MS 50u
+#define PF_VIT_MS 100u
 
 static struct {
     uint64_t coord_n, ticks, enter_tsc, td, seq;
@@ -1666,29 +2025,104 @@ lkl_pf_hb_samp(unsigned stage, unsigned idx, unsigned n, const void *td, unsigne
     __atomic_store_n(&hb.stage, stage, __ATOMIC_RELEASE);
 }
 
+/* The pf subsystem bits as the `pfm=` field of every hb line (REC 1, PROF 2, COORD 4, HOSTWAIT 8, GASP 16). */
+static unsigned
+pf_core_bits(void)
+{
+    return (lkl_pf_core_enabled(LKL_PF_CORE_REC) ? 1u : 0) | (lkl_pf_core_enabled(LKL_PF_CORE_PROF) ? 2u : 0) |
+        (lkl_pf_core_enabled(LKL_PF_CORE_COORD) ? 4u : 0) | (lkl_pf_core_enabled(LKL_PF_CORE_HOSTWAIT) ? 8u : 0) |
+        (lkl_pf_core_enabled(LKL_PF_CORE_GASP) ? 16u : 0);
+}
+
 static void
 pf_hb_emit(uint64_t w, int64_t off_us, uint64_t now)
 {
-    char line[360];
+    char line[480];
+    struct lkl_proc_pf_sample_stats ss;
     unsigned stage = __atomic_load_n(&hb.stage, __ATOMIC_ACQUIRE);
     uint64_t td = __atomic_load_n(&hb.td, __ATOMIC_RELAXED);
     uint64_t enter = __atomic_load_n(&hb.enter_tsc, __ATOMIC_RELAXED);
-    unsigned mask = (lkl_pf_core_enabled(LKL_PF_CORE_REC) ? 1u : 0) | (lkl_pf_core_enabled(LKL_PF_CORE_PROF) ? 2u : 0) |
-        (lkl_pf_core_enabled(LKL_PF_CORE_COORD) ? 4u : 0) | (lkl_pf_core_enabled(LKL_PF_CORE_HOSTWAIT) ? 8u : 0);
-    int n = host_snprintf(line, sizeof(line),
-                          "\npf core hb w=%llu o=%lld k=%llu pfm=%x cs=%u/%llu ss=%llu/%u/%u/%u/%llu t=%u tsc=%llu",
+    unsigned mask = pf_core_bits();
+    int n;
+    static struct ps5_vitals vit;
+    struct ps5_gauge g;
+
+    lkl_proc_pf_sample_stats(&ss);
+    pf_gauge_sample(&vit, &g);
+    n = host_snprintf(line, sizeof(line),
+                          "\npf core hb w=%llu o=%lld k=%llu pfm=%x cs=%u/%llu ss=%llu/%u/%u/%u/%llu t=%u tsc=%llu sc=%u/%u/%u/%u mw=%llu",
                           LU(w), (long long)off_us, LU(__atomic_fetch_add(&hb.seq, 1, __ATOMIC_RELAXED)), mask,
                           __atomic_load_n(&hb.coord_step, __ATOMIC_RELAXED), LU(__atomic_load_n(&hb.coord_n, __ATOMIC_RELAXED)),
                           LU(__atomic_load_n(&hb.ticks, __ATOMIC_RELAXED)), stage, __atomic_load_n(&hb.idx, __ATOMIC_RELAXED),
                           __atomic_load_n(&hb.n, __ATOMIC_RELAXED),
                           LU(stage == 3 && now > enter ? (now - enter) / (PF_TSC_KHZ / 1000) : 0),
-                          __atomic_load_n(&hb.tid, __ATOMIC_RELAXED), LU(now));
+                          __atomic_load_n(&hb.tid, __ATOMIC_RELAXED), LU(now),
+                          ss.cursor, ss.total, ss.over_probe_max, ss.laps, LU(__atomic_load_n(&pf_mem_window_skipped, __ATOMIC_RELAXED)));
 
     if (n <= 0 || (unsigned)n >= sizeof(line) - 2)
         return;
+    n += ps5_gauge_format(line + n, sizeof(line) - 2 - (unsigned)n, &g);
     n += ps5_ampr_diag_hb(line + n, sizeof(line) - 2 - (unsigned)n, stage == 3 || stage == 4 ? td : 0);
     line[n++] = '\n';
     lkl_host_pf_log_write(line, n);
+}
+
+/* The same line when no coordinator runs (pf=gasp without core_coord): no window, bank, coordinator step or sampler fields, which only the coordinator and the task
+ * sampler maintain.  `w=0 o=0` and `nowin=1` keep the line parseable by the readers that key on `k`, `w`, `o`; the gauges and the lock owners are the same. */
+static void
+pf_hb_emit_nowin(uint64_t now)
+{
+    char line[320];
+    int n;
+    static struct ps5_vitals vit;
+    struct ps5_gauge g;
+
+    pf_gauge_sample(&vit, &g);
+    n = host_snprintf(line, sizeof(line), "\npf core hb w=0 o=0 k=%llu pfm=%x nowin=1 tsc=%llu",
+                      LU(__atomic_fetch_add(&hb.seq, 1, __ATOMIC_RELAXED)), pf_core_bits(), LU(now));
+    if (n <= 0 || (unsigned)n >= sizeof(line) - 2)
+        return;
+    n += ps5_gauge_format(line + n, sizeof(line) - 2 - (unsigned)n, &g);
+    n += ps5_ampr_diag_hb(line + n, sizeof(line) - 2 - (unsigned)n, 0);
+    line[n++] = '\n';
+    lkl_host_pf_log_write(line, n);
+}
+
+/* One `pf core vit` line when PF_VIT_MS have passed since the last one.  Only the hb thread calls this (the statics are its own). */
+static void
+pf_vit_emit(uint64_t now)
+{
+    static struct ps5_vitals vit;
+    static uint64_t last, seq;
+    char line[512];
+    int n;
+
+    if (last && now - last < PF_VIT_MS * (uint64_t)PF_TSC_KHZ)
+        return;
+    ps5_vitals_snapshot(&vit);
+    n = ps5_vitals_format(line, sizeof(line), &vit, seq++, now, last && now > last ? (now - last) / (PF_TSC_KHZ / 1000) : 0);
+    last = now;
+    if (n > 0)
+        lkl_host_pf_log_write(line, n);
+}
+
+/* Crash detector (ps5_diag/ps5_panicdiag.c): the heartbeat thread, which needs neither the guest nor the lease, watches panicstr, the dump-owner word and Sony's crash
+ * record, and writes `pf core crash` lines into the PF ring while any shows a crash.  The frontend's gasp thread reads the ring every 5 ms and sends them by UDP, so the
+ * registers and panic text of a fatal trap, a double fault (which never sets panicstr) or a panic reach the PC even when the guest-timer reader cannot run.  Weak: builds
+ * and host tests without the diagnostic have no detector. */
+#define PF_CRASH_MS 20u
+extern unsigned ps5_panicdiag_crash_report(void (*sink)(const char *s, int n)) __attribute__((weak));
+
+static void
+pf_crash_sink(const char *s, int n)
+{
+    lkl_host_pf_log_write(s, n);
+}
+
+static unsigned
+pf_crash_check(void)
+{
+    return ps5_panicdiag_crash_report ? ps5_panicdiag_crash_report(pf_crash_sink) : 0;
 }
 
 static void
@@ -1697,11 +2131,25 @@ pf_hb(void *unused)
     const uint64_t khz = PF_TSC_KHZ;
 
     (void)unused;
+    const int windowed = pf.coordinator != 0;       /* pf=gasp alone starts this thread with no coordinator and no window */
     if (!ps5_pf_priority("hb", 767))
         return;
-    while (lkl_ld32(&lkl_keep.state) == LKL_STATE_BOOTING)
+    while (lkl_ld32(&lkl_keep.state) == LKL_STATE_BOOTING) {
+        (void)pf_crash_check();
         if (!pf_wait(1))
             return;
+    }
+    while (pf_running() && !windowed) {
+        const uint64_t now = pf_tsc();
+        unsigned wait = PF_HB_IDLE_MS;
+
+        pf_hb_emit_nowin(now);
+        pf_vit_emit(now);
+        if (pf_crash_check() && wait > PF_CRASH_MS)
+            wait = PF_CRASH_MS;
+        if (!pf_wait(wait))
+            return;
+    }
     while (pf_running()) {
         const uint64_t now = pf_tsc(), phase = now % PF_PERIOD_TSC, remain = PF_PERIOD_TSC - phase;
         unsigned wait;
@@ -1720,8 +2168,12 @@ pf_hb(void *unused)
         } else {
             const uint64_t ms = (remain - PF_HB_PRE_MS * khz) / khz;
 
-            wait = ms < 1000 ? (unsigned)(ms ? ms : 1) : 1000;
+            pf_hb_emit(now / PF_PERIOD_TSC + 1, -(int64_t)(remain / (khz / 1000)), now);
+            wait = ms < PF_HB_IDLE_MS ? (unsigned)(ms ? ms : 1) : PF_HB_IDLE_MS;
         }
+        pf_vit_emit(now);
+        if (pf_crash_check() && wait > PF_CRASH_MS)
+            wait = PF_CRASH_MS;
         if (!pf_wait(wait))
             return;
     }
@@ -1767,7 +2219,7 @@ pf_printer(void *unused)
 int
 lkl_pf_quiesce(void)
 {
-    if (!pf.allocation)
+    if (!pf.allocation && !pf.hb)
         return 0;
     __atomic_store_n(&pf.stop, 1, __ATOMIC_RELEASE);
     lkl_host_wake(&pf.stop);
@@ -1811,7 +2263,7 @@ int
 lkl_pf_stop(void)
 {
     if (!pf.allocation)
-        return 0;
+        return pf.hb ? lkl_pf_quiesce() : 0;           /* pf=gasp without windows: only the hb thread exists */
     if (lkl_pf_quiesce() != 0)
         return LKL_EBUSY;
     /* DEAD can unwind before the coordinator's seal. Free only after the
@@ -1850,8 +2302,8 @@ lkl_pf_stop(void)
     return 0;
 }
 
-int
-lkl_pf_start(void)
+static int
+pf_start_windows(void)
 {
     if (pf.coordinator && pf.printer)
         return 0;
@@ -1864,15 +2316,68 @@ lkl_pf_start(void)
         pf.bank[i].row = pf.allocation + i * PF_RECORDS;
     __atomic_store_n(&pf.stop, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&pf.skipped, 0, __ATOMIC_RELAXED);
+    pf_thr_reset();
     pf.printer = host_thread_create_named(pf_printer, NULL, "lkl-pf");
     if (pf.printer && lkl_pf_core_enabled(LKL_PF_CORE_COORD))
         pf.coordinator = host_thread_create_named(pf_coordinator, NULL, "lkl-pf-clock");
-    if (pf.coordinator)
-        pf.hb = host_thread_create_named(pf_hb, NULL, "lkl-pf-hb");   /* diagnostic only: a failed start is not an error */
     if (pf.printer && (!lkl_pf_core_enabled(LKL_PF_CORE_COORD) || pf.coordinator))
         return 0;
     (void)lkl_pf_stop();
     return LKL_ENOMEM;
+}
+
+/* The window machinery (banks, printer, coordinator) runs for core_rec / core_coord, as before.  The hb / vitals / crash thread also runs for `gasp`, with
+ * or without it, so the last-gasp stream works with every pf window layer off. */
+int
+lkl_pf_start(void)
+{
+    const int windows = lkl_pf_core_enabled(LKL_PF_CORE_REC) || lkl_pf_core_enabled(LKL_PF_CORE_COORD);
+    int e;
+
+    if (windows) {
+        e = pf_start_windows();
+        if (e)
+            return e;
+    } else if (!pf.hb) {
+        __atomic_store_n(&pf.stop, 0, __ATOMIC_RELEASE);
+    }
+    if (!pf.hb && (pf.coordinator || lkl_pf_core_enabled(LKL_PF_CORE_GASP)))
+        pf.hb = host_thread_create_named(pf_hb, NULL, "lkl-pf-hb");   /* diagnostic only: a failed start is not an error */
+    return 0;
+}
+
+/* Read-only view of the newest bank for the panic dump (ps5_diag/ps5_panicdump.c, entered from a panic: no lock, no allocation, plain loads of what the producers published).  The newest bank is the one
+ * whose admission epoch (window + 1 in bits 32..) is larger; its rows are [0, claimed) and its path table [0, claimed paths).  0, or -1 when no bank was ever allocated. */
+int
+lkl_pf_panic_view(struct ps5_pd_pfview *v)
+{
+    const struct pf_bank *best = NULL;
+    uint64_t best_epoch = 0;
+    unsigned i, n;
+
+    if (!pf.allocation)
+        return -1;
+    for (i = 0; i < PF_BANKS; i++) {
+        const uint64_t e = __atomic_load_n(&pf.bank[i].records.tickets, __ATOMIC_RELAXED) >> 32;
+
+        if (pf.bank[i].row && (!best || e > best_epoch)) {
+            best = &pf.bank[i];
+            best_epoch = e;
+        }
+    }
+    if (!best)
+        return -1;
+    n = (unsigned)(__atomic_load_n(&best->records.tickets, __ATOMIC_RELAXED) & PF_COUNT_MASK);
+    v->w = best_epoch ? best_epoch - 1 : 0;
+    v->rows = best->row;
+    v->nrows = n > PF_EVENT_RECORDS ? PF_EVENT_RECORDS : n;
+    v->row_size = (unsigned)sizeof(*best->row);
+    v->total_rows = n;
+    n = (unsigned)(__atomic_load_n(&best->paths.tickets, __ATOMIC_RELAXED) & PF_COUNT_MASK);
+    v->paths = best->path;
+    v->npaths = n > PF_PATHS ? PF_PATHS : n;
+    v->path_size = (unsigned)sizeof(best->path[0]);
+    return 0;
 }
 
 #endif /* LKL_TARGET_PF */

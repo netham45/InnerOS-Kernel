@@ -8,6 +8,9 @@
 #include <string.h>
 #include "ps5_fw_golden.h"
 #include "../core/target/ps5_diag/ps5_panicdiag.h"
+#include "../core/target/ps5_diag/ps5_panicdump.h"
+#define PD_PAD_WANT_CODE 1
+#include "../core/target/ps5_diag/ps5_panicdump_pad.inc"
 
 #define IMAGE_BYTES 0x38b8000u
 static uint8_t image[IMAGE_BYTES], snapshot[IMAGE_BYTES];
@@ -29,10 +32,39 @@ int lkl_printf(const char *fmt, ...)
     return r;
 }
 
+int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) __attribute__((visibility("hidden")));
+int host_snprintf(char *buf, unsigned long size, const char *fmt, ...)
+{
+    va_list ap;
+    int r;
+
+    va_start(ap, fmt);
+    r = vsnprintf(buf, size, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+static char sinkbuf[1 << 16];
+static unsigned sink_lines;
+static void sink(const char *s, int n)
+{
+    size_t at = strlen(sinkbuf);
+
+    assert(n > 0 && s[n - 1] == '\n' && at + (size_t)n < sizeof(sinkbuf));
+    memcpy(sinkbuf + at, s, (size_t)n);
+    sinkbuf[at + (size_t)n] = 0;
+    sink_lines++;
+}
+
 static ps5_u64 fake_now;
 static ps5_u64 clock_stub(void) { return fake_now; }
 
 static void sync_stub(ps5_u64 text) { assert(text == (ps5_u64)(uintptr_t)image); ++syncs; }
+
+/* ps5_panicdiag_install arms the panic dump and remove disarms it first; that module has its own test (ps5_panicdump_host.c), here it is replaced by counting stubs. */
+static unsigned arms, disarms;
+int ps5_panicdump_arm(const struct ps5_bases *b) { (void)b; ++arms; return 1; }
+void ps5_panicdump_disarm(const struct ps5_bases *b) { (void)b; ++disarms; }
 
 struct stock { uint32_t off; unsigned len; const char *hex; };
 static const struct stock stocks[] = {
@@ -40,6 +72,9 @@ static const struct stock stocks[] = {
     { 0xaff5e0, 11, "554889e5beff0000005de9" },
     { 0x802be0, 13, "554889e541574156535089f3e8" },
     { 0x42ce46, 5, "e855838600" },
+    { 0x802ffe, 5, "e85dfa2300" },
+    { 0x8030c2, 5, "e85957adff" },
+    { 0x8030cc, 5, "e8bf56adff" },
 };
 
 static void put_hex(uint32_t off, const char *hex)
@@ -55,7 +90,7 @@ static void fresh(void)
 {
     unsigned i;
     memset(image, 0x90, sizeof(image));
-    memset(image + 0x24230, 0xcc, 0x80);
+    memset(image + 0x24030, 0xcc, 0x480);                      /* the stripped hole: landing pad + slot */
     memset(image + 0x38b4000, 0, 0x4000);                      /* panicstr, panic buffer, crash record, owner word */
     memset(image + 0x33e9000, 0, 0x1000);                      /* msgbuftrigger */
     for (i = 0; i < sizeof(stocks) / sizeof(stocks[0]); i++) put_hex(stocks[i].off, stocks[i].hex);
@@ -81,21 +116,30 @@ int main(void)
     assert(ps5_panicdiag_install(&b) == 0);
     assert(strstr(logbuf, "ps5: panicdiag: installed"));
     assert(syncs >= 1);
-    assert(image[0x802be0] == 0xe9 && jmp_target(0x802be0, 5) == 0x24230);          /* P3 -> PARK */
-    assert(image[0x42ce46] == 0xe8 && jmp_target(0x42ce46, 5) == 0x24260);          /* P4 -> DFPARK */
+    assert(arms == 1);
+    assert(image[0x802be0] == 0xe9 && jmp_target(0x802be0, 5) == 0x24030 && image[0x802be5] == 0x57);   /* P3 -> pad_vpanic; the tail of the 13 verified bytes is untouched */
+    assert(image[0x42ce46] == 0xe8 && jmp_target(0x42ce46, 5) == 0x24038);          /* P4 -> pad_df */
     assert(image[0x80333f] == 0x50 && image[0x803340] == 0x9d && image[0x803341] == 0xe9 && jmp_target(0x803341, 5) == 0x802f98);   /* P1 -> the routine's epilogue */
-    assert(image[0xaff5e0] == 0x31 && image[0xaff5e1] == 0xc0 && image[0xaff5e2] == 0xc3 && image[0xaff5e3] == 0xe5);                 /* P2 xor eax,eax; ret, stock tail kept */
-    assert(image[0x24230] == 0x31 && image[0x24231] == 0xc0 && image[0x24232] == 0x48 && image[0x24233] == 0x89 && image[0x24234] == 0x05);
-    {   /* the park stub clears the dump-owner word: rip-relative store to 0x38b62e0 */
-        int32_t disp = rel32(0x24235);
-        assert((uint32_t)(0x24230 + 2 + 7 + disp) == 0x38b62e0);
+    assert(image[0xaff5e0] == 0x55 && image[0xaff5e1] == 0x48);                      /* P2 is NOT installed: ps5_panicdump_set_mode owns it */
+    {   /* N1-N3: the three ICC calls of 0x802f70 are five-byte nops */
+        static const uint32_t nops[] = { 0x802ffe, 0x8030c2, 0x8030cc };
+        for (i = 0; i < 3; i++)
+            assert(!memcmp(image + nops[i], "\x0f\x1f\x44\x00\x00", 5));
     }
-    assert(image[0x24239] == 0xfb && image[0x2423a] == 0xf4 && image[0x2423b] == 0xeb && image[0x2423c] == 0xfd);       /* sti; hlt; jmp .-1 */
-    assert(image[0x24260] == 0xfa && image[0x24261] == 0xf4 && image[0x24262] == 0xeb && image[0x24263] == 0xfd);                       /* cli; hlt; jmp .-1 */
+    assert(!memcmp(image + 0x24030, pd_pad_code, PD_PAD_CODE_LEN));                                                     /* the pad, byte for byte */
+    assert(!memcmp(image + 0x240e0, "\0\0\0\0\0\0\0\0", 8) && image[0x240e8] == 0xcc);
     for (i = 0; i < IMAGE_BYTES; i++) {
-        const int inside = (i >= 0x24230 && i < 0x2423d) || (i >= 0x24260 && i < 0x24264) || (i >= 0x80333f && i < 0x803346) || (i >= 0xaff5e0 && i < 0xaff5e3) ||
-                           (i >= 0x802be0 && i < 0x802be5) || (i >= 0x42ce46 && i < 0x42ce4b);
+        const int inside = (i >= 0x24030 && i < 0x240e8) || (i >= 0x80333f && i < 0x803346) || (i >= 0x802be0 && i < 0x802be5) || (i >= 0x42ce46 && i < 0x42ce4b) ||
+                           (i >= 0x802ffe && i < 0x803003) || (i >= 0x8030c2 && i < 0x8030c7) || (i >= 0x8030cc && i < 0x8030d1);
         if (!inside) assert(image[i] == snapshot[i]);
+    }
+    {   /* P2 on request, read back, and back to stock */
+        assert(ps5_panicdiag_set_stop_cpus(&b, 0) == 0 && image[0xaff5e0] == 0x31 && image[0xaff5e1] == 0xc0 && image[0xaff5e2] == 0xc3 && image[0xaff5e3] == 0xe5);
+        assert(ps5_panicdiag_set_stop_cpus(&b, 0) == 0);
+        assert(ps5_panicdiag_set_stop_cpus(&b, 1) == 0 && !memcmp(image + 0xaff5e0, "\x55\x48\x89\xe5\xbe\xff\x00\x00\x00\x5d\xe9", 11));
+        image[0xaff5e0 + 6] ^= 1;
+        assert(ps5_panicdiag_set_stop_cpus(&b, 0) == 2 && image[0xaff5e0] == 0x55);
+        image[0xaff5e0 + 6] ^= 1;
     }
 
     /* 2. idempotent: the patched state is success and writes nothing */
@@ -140,7 +184,7 @@ int main(void)
     assert(ps5_panicdiag_install(&b) == 0);
     assert(ps5_panicdiag_remove(&b) == 0);
     assert(memcmp(snapshot, image, sizeof(image)) == 0);
-    assert(strstr(logbuf, "removed (stock bytes verified)"));
+    assert(strstr(logbuf, "removed (stock bytes verified)") && disarms >= 1);
     assert(ps5_panicdiag_remove(&b) == 0 && memcmp(snapshot, image, sizeof(image)) == 0);
     {
         uint64_t ptr = 1;
@@ -152,7 +196,7 @@ int main(void)
 
     /* 5. a stock mismatch at any site writes NOTHING */
     {
-        static const uint32_t bad[] = { 0x80333f + 2, 0xaff5e0 + 4, 0x802be0 + 12, 0x42ce46 + 1, 0x24230 + 0x1f, 0x24260 + 0x1f };
+        static const uint32_t bad[] = { 0x80333f + 2, 0x802be0 + 12, 0x42ce46 + 1, 0x802ffe + 4, 0x8030c2 + 2, 0x8030cc + 3, 0x24030 + 0xaf, 0x24030 + 0 };
         for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
             fresh();
             image[bad[i]] ^= 0x55;
@@ -165,10 +209,66 @@ int main(void)
 
     /* 6. a mixed state (one site already patched, the rest stock) is refused untouched */
     fresh();
-    image[0xaff5e0] = 0x31; image[0xaff5e1] = 0xc0; image[0xaff5e2] = 0xc3;
+    memcpy(image + 0x802ffe, "\x0f\x1f\x44\x00\x00", 5);                                /* N1 already patched, everything else stock */
     memcpy(snapshot, image, sizeof(image));
     assert(ps5_panicdiag_install(&b) == 2 && memcmp(snapshot, image, sizeof(image)) == 0);
     assert(strstr(logbuf, "mixed"));
+
+    /* 7. the crash report the pf heartbeat thread runs: silent on a quiet kernel, cheap, independent of the reader's panicstr trigger */
+    fresh();
+    sinkbuf[0] = 0; sink_lines = 0;
+    assert(ps5_panicdiag_crash_report(sink) == 0);                      /* not installed: nothing, even with a record present */
+    assert(ps5_panicdiag_install(&b) == 0);
+    fake_now = 5000000;
+    assert(ps5_panicdiag_crash_report(sink) == 0 && sink_lines == 0);   /* installed, quiet */
+    {   /* a double fault: P4 parks before panic() sets panicstr, but Sony's record was written, so only the record hash differs (state 2) */
+        uint64_t rip = b.text + 0x4f0a10, rsp = 0xffffff8000002000ULL, rbp = 0xffffff8000002040ULL, rax = 0x1234;
+        memcpy(image + 0x38b5418, &rip, 8);
+        memcpy(image + 0x38b53f8, &rsp, 8);
+        memcpy(image + 0x38b5400, &rbp, 8);
+        memcpy(image + 0x38b53d8, &rax, 8);
+        assert(ps5_panicdiag_crash_report(sink) == 2);
+        assert(strstr(sinkbuf, "pf core crash n=1 state=2 panicstr=0 owner=0 "));
+        assert(strstr(sinkbuf, "pf core crash n=1 rip=") && strstr(sinkbuf, "rsp=ffffff8000002000 rbp=ffffff8000002040 rax=1234 "));
+        assert(strstr(sinkbuf, "rip_text=4f0a10 "));                    /* the faulting rip as a kernel-text offset, ready to look up */
+        assert(strstr(sinkbuf, "pf core crash n=1 rec+0 ") && strstr(sinkbuf, "pf core crash n=1 tx rec+"));
+        assert(!strstr(sinkbuf, "msg["));                               /* no panic text without panicstr */
+        assert(sink_lines >= 3 + 9);
+        /* rate limit: nothing new until 20 ms of TSC, but the state is still reported (the heartbeat thread shortens its wait) */
+        sinkbuf[0] = 0; sink_lines = 0;
+        fake_now += 1000;
+        assert(ps5_panicdiag_crash_report(sink) == 2 && sink_lines == 0);
+        fake_now += 20ull * 1596000ull;
+        assert(ps5_panicdiag_crash_report(sink) == 2 && strstr(sinkbuf, "pf core crash n=2 state=2 "));
+        assert(strstr(sinkbuf, "pf core crash n=2 rec+0 "));            /* the first three emissions dump the whole record */
+    }
+    {   /* a panic with text, a quote in it, and the owner word held */
+        uint64_t ptr = 0xffffffff9d0b5060ULL, owner = 3;
+        memcpy(image + 0x38b5170, &ptr, 8);
+        memcpy(image + 0x38b62e0, &owner, 8);
+        strcpy((char *)image + 0x38b5060, "Fatal trap 9: \"general protection\" while in kernel mode");
+        fake_now += 20ull * 1596000ull;
+        sinkbuf[0] = 0; sink_lines = 0;
+        assert(ps5_panicdiag_crash_report(sink) == 7);
+        assert(strstr(sinkbuf, "state=7 "));
+        assert(strstr(sinkbuf, "msg[0]=\"Fatal trap 9:  general protection  while in kernel mode\""));
+        assert(strstr(sinkbuf, "pf core crash n=3 rec+0 "));            /* the third emission still dumps the record */
+        fake_now += 20ull * 1596000ull;
+        sinkbuf[0] = 0; sink_lines = 0;
+        assert(ps5_panicdiag_crash_report(sink) == 7 && strstr(sinkbuf, "n=4 state=7 ") && !strstr(sinkbuf, "rec+0 "));   /* from the fourth on: registers and text only */
+    }
+    /* after remove the detector is silent again */
+    assert(ps5_panicdiag_remove(&b) == 0);
+    sinkbuf[0] = 0; sink_lines = 0;
+    fake_now += 100ull * 1596000ull;
+    assert(ps5_panicdiag_crash_report(sink) == 0 && sink_lines == 0);
+    /* a re-install baselines the record again: an old record is not a new crash */
+    fresh();
+    {
+        uint64_t stale = 0x1111;
+        memcpy(image + 0x38b5418, &stale, 8);
+    }
+    assert(ps5_panicdiag_install(&b) == 0 && ps5_panicdiag_crash_report(sink) == 0);
 
     printf("ps5_panicdiag_host ok\n");
     return 0;

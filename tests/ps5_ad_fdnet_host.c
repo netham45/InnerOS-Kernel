@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "ps5_ad_fdnet.h"
+#include <time.h>
 #include "ps5_fw.h"
 #include "ps5_cfi.h"
 #include "lkl_keep.h"
@@ -18,6 +19,7 @@
 
 static int ring_lines;                   /* lkl_printf calls: one ring line per refusal */
 int lkl_printf(const char *fmt, ...) { (void)fmt; ring_lines++; return 0; }
+lkl_u64 lkl_mw_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (lkl_u64)ts.tv_sec * 1000000000ull + (lkl_u64)ts.tv_nsec; }   /* the write log's clock (core/dev/dev_blk_file.c) */
 
 static int checks, failures;
 #define CHECK(c) do { checks++; if (!(c)) { failures++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -1377,6 +1379,7 @@ static struct lkl_kimports bp_ki;
 static struct lkl_kabi bp_kabi;
 const struct lkl_kimports *dev_ki = &bp_ki;
 const struct lkl_kabi *dev_kabi = &bp_kabi;
+struct lkl_host_operations *dev_ops;        /* only the BFS batch sync takes a mutex from it; this harness never sets LKL_BOOT_F_DISK_BFS_BATCH */
 struct lkl_dev_stats dev_stats;
 void *dev_curthread(void) { return bp_cur; }
 void *dev_alloc(unsigned long n) { bp_dev_allocs++; return calloc(1, n); }
@@ -1502,8 +1505,10 @@ static void test_blk_path(void)
     CHECK(bp_req(&rq, 1, 64, &(struct dev_iovec){ b1, 4096 }, 1) == 0 && memcmp(bp_img_file.img + 64 * 512, b1, 4096) == 0 && bp_last_segflg == 1);
     CHECK(bp_req(&rq, 4, 0, NULL, 0) == 0 && bp_fsync_calls == 1);
     bp_fsync_errs[0] = 4; bp_fsync_errs[1] = -1; bp_nfsync_errs = 2; bp_fsync_pos = 0; bp_fsync_calls = 0;
+    CHECK(bp_req(&rq, 1, 64, &(struct dev_iovec){ b1, 4096 }, 1) == 0);
     CHECK(bp_req(&rq, 5, 0, NULL, 0) == 0 && bp_fsync_calls == 3);                         /* EINTR, ERESTART, then success */
     bp_fsync_errs[0] = 5; bp_nfsync_errs = 1; bp_fsync_pos = 0;
+    CHECK(bp_req(&rq, 1, 64, &(struct dev_iovec){ b1, 4096 }, 1) == 0);
     CHECK(bp_req(&rq, 4, 0, NULL, 0) == DEV_BLK_STATUS_IOERR);
     CHECK(bp_health.errors == 2);                                                          /* the hard read error of step 5 and this failed fsync */
     bp_nfsync_errs = 0;

@@ -64,6 +64,7 @@ static int wait_for(int (*pred)(void), int timeout_ms)
 }
 
 #include "core_host_mock.h"
+#include "fd_acct.h"
 static struct lkl_sem *(*real_sem_alloc)(int);
 static unsigned sem_alloc_calls;
 
@@ -1115,6 +1116,13 @@ static void test_socket_capacity(void)
     lkl_net_stats(&st);
     CHECK(st.sockets_live == LKL_HOST_SOCKET_SLOTS && st.sockets_peak == LKL_HOST_SOCKET_SLOTS &&
           st.slots_full == 1 && st.native_fd_full == 1 && fds_live == LKL_HOST_SOCKET_SLOTS);
+    {   /* NT1 line is bounded; KF1 ledger agrees with the mock's descriptor table */
+        char line[200];
+        int n = lkl_net_io_line(line, sizeof(line));
+
+        CHECK(n == (int)strlen(line) && n > 0 && n <= 199 && strncmp(line, "net q=", 6) == 0);
+        CHECK((long)(lkl_fd_acct[LKL_FA_SOCK][0] - lkl_fd_acct[LKL_FA_SOCK][1]) == (long)fds_live);
+    }
 
     /* The highest bit of the ready summary and the slot word must reach the IRQ. */
     gaddr4(addr, 29792, 127, 0, 0, 1);

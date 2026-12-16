@@ -63,6 +63,19 @@ static int wait_for(int (*pred)(void *), void *arg, int timeout_ms)
 
 #define HOST_MOCK_OWN_CPU_HOOKS 1
 #include "core_host_mock.h"
+#if LKL_TARGET_KMAP
+/* LKL_TARGET_KMAP (the PS5 target's 4 KiB kernel aliases, core/target/ps5/ps5_kmap.c): the host stand-in maps the frames of the mock's memfd exactly as mock_qenter does. */
+int lkl_target_kmap_frames(unsigned long long kva, const struct lkl_ram_frame *f, unsigned long n)
+{
+    unsigned long i;
+
+    for (i = 0; i < n; i++)
+        if (mmap((void *)(uintptr_t)(kva + i * 4096), 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, memfd, (off_t)f[i].pa) == MAP_FAILED)
+            return -1;
+    return 0;
+}
+void lkl_target_kmap_unmap(unsigned long long kva, unsigned long long bytes) { mock_qremove(kva, (int)(bytes / 4096)); }
+#endif
 unsigned int host_nkthread(void);               /* core/host/host_thread.c (u32 in host_internal.h): the live launch count, read by the init-rollback tests */
 
 /* ---- tests ---------------------------------------------------------------- */
@@ -905,6 +918,33 @@ static void test_cpu_hook(void)
         for (j = 0; j < i; j++) CHECK(cpu_hook_tds[i] != cpu_hook_tds[j]);
     CHECK(lkl_host_fini() == 0);
     CHECK(lkl_host_cpu_hook == NULL);                                                        /* a target re-installs at the next INIT */
+}
+
+/* P3: a waker must not ask the core to change another thread's native priority when the target cannot (PS5's setter acts only on the caller's own td).  The SMP ops table
+ * carries a pointer to the core's capability word; the FreeBSD loader's reserved slot is what turns it on, and fini clears it with the setter. */
+static unsigned int pri_apply_calls;
+static unsigned int pri_apply_fake(void *td, lkl_u32 tid, lkl_s32 pid, struct lkl_host_priority *p) { (void)td; (void)tid; (void)pid; (void)p; pri_apply_calls++; return 1; }
+static void test_pri_remote(void)
+{
+    struct lkl_host_cfg off = { 0, 0, 0, 0 };
+    struct lkl_kimports with_apply = ki;
+
+    CHECK(lkl_host_pri_apply == NULL && lkl_host_pri_remote == 0);
+    CHECK(lkl_host_init(&ki, &kabi, &off) == 0);
+    CHECK(lkl_host_pri_apply == NULL && lkl_host_pri_remote == 0);                           /* no loader slot (the PS5 loader): no remote apply */
+#ifdef LKL_SMP
+    CHECK(lkl_host_register_smp_ops() == 0);
+    CHECK(smp_host_ops->thread_priority_remote == &lkl_host_pri_remote);                     /* the waker reads the live word, not a copy taken at registration */
+    CHECK(*smp_host_ops->thread_priority_remote == 0);
+    CHECK(smp_host_ops->thread_set_priority((void *)1, 1, NULL) == 0 && pri_apply_calls == 0);   /* nothing to call */
+#endif
+    CHECK(lkl_host_fini() == 0);
+
+    with_apply.reserved[0] = (lkl_u64)(unsigned long)pri_apply_fake;
+    CHECK(lkl_host_init(&with_apply, &kabi, &off) == 0);
+    CHECK(lkl_host_pri_apply == pri_apply_fake && lkl_host_pri_remote == 1);                 /* the FreeBSD loader's thunk resolves any endpoint: the waker may apply */
+    CHECK(lkl_host_fini() == 0);
+    CHECK(lkl_host_pri_apply == NULL && lkl_host_pri_remote == 0);
 }
 
 /* LKL_BOOT_F_ONE_HOST_CPU: with the setting every LKL kthread (the anchor and each thread_create) restricts itself, on itself, to the one CPU before it runs anything; without it the
@@ -3645,6 +3685,7 @@ int main(void)
 
     test_one_host_cpu();
     test_cpu_hook();
+    test_pri_remote();
     test_dead_does_not_survive_reinit();
     test_stacks();
     test_stack_abandon();

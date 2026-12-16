@@ -928,7 +928,7 @@ int lkl_ext_user_attach_vmspace_task_cpu_held(struct task_struct *task,
 	if (error)
 		goto out;
 #ifdef CONFIG_LKL_EXT_USER_THP
-	/* Low 32 bits keep the old 16 KiB granule.  Every endpoint attached
+	/* Low 32 bits are the 4 KiB projection granule.  Every endpoint attached
 	 * to this mm must support a leaf before a MAP2M can be sent. */
 	if ((granule & ~(LKL_EXT_USER_GRANULE_F_2M | 0xffffffffULL)) ||
 	    (granule & 0xffffffffULL) != LKL_EXT_USER_PROJECT_GRANULE) {

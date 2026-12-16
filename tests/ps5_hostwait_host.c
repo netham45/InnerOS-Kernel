@@ -79,6 +79,7 @@ static unsigned char *guard_text, *guard_kstack;
 static struct hw_env env;
 static unsigned O_STATE, O_ONCPU, O_PCB, O_KSTACK, O_KPAGES, O_INH, O_WCHAN, O_WMESG, O_BLOCKED, O_LOCKNAME, O_RBP, O_RIP;
 #define TEXT_BYTES PAGE
+#define RODATA_OFF 0xc00u                       /* where the fake rodata begins: wmesg strings live above the fake text end */
 #define TD_BYTES 0x800u
 
 static void *map_guarded(size_t bytes, unsigned char **guard)
@@ -151,7 +152,9 @@ static void setup(void)
     CHECK(env.tdi_sleeping == 2 && env.tdi_lock == 8 && env.tds_running == 4 && env.tds_inhib == 1 && env.tds_can_run == 2 && env.tds_runq == 3);
     CHECK(env.text_hi - env.text_lo == 0xcc0000 && env.kstack_unit == 16384 && env.kva_min == 0xffff800000000000ull);
     env.text_lo = (uint64_t)(uintptr_t)text;
-    env.text_hi = env.text_lo + TEXT_BYTES;
+    CHECK(env.img_hi - 0x1000 == ps5_fw(PS5_FW_PS5_CONST_KERNEL_IMAGE_BYTES) && env.img_hi - 0x1000 == 0x3c8c000 && env.img_hi > env.text_hi);      /* names are accepted up to the image end, above the text */
+    env.text_hi = env.text_lo + RODATA_OFF;               /* the fake image: text [0, RODATA_OFF) and rodata [RODATA_OFF, TEXT_BYTES) in one mapping */
+    env.img_hi = env.text_lo + TEXT_BYTES;
     env.core_lo = (uint64_t)(uintptr_t)__core_text_start;
     env.core_hi = env.core_lo + 10;
     env.kva_min = 0x100000;
@@ -212,6 +215,53 @@ static void test_walk_and_states(void)
     /* inhibited with neither bit */
     td = new_td(9, 1, 1, 2, RET4);
     CHECK(hw_read_thread(&env, TD(td), LKL_HW_READ, &s) == HW_OK && s.state == HW_ST_INHIB);
+}
+
+/* The wmesg / lock name strings are in the rodata above the text: names resolve there (up to the image end, never past it); return addresses stay text-only */
+static void test_rodata_names(void)
+{
+    static const struct { const char *name; unsigned off; } names[] = {
+        { "nsid1_wait", 0xe98 }, { "BfsClSs2", 0xd58 }, { "bfstmpbuf", 0xf4f }, { "getblk", 0xcf8 }, { "BfsGrabFbc", 0xebf }, { "a53iowcmp", 0xd73 },
+    };
+    struct hw_sample s;
+    unsigned char *td;
+    unsigned i;
+    char buf[HW_NAME + 1];
+
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        memcpy(text + names[i].off, names[i].name, strlen(names[i].name) + 1);
+        td = new_td(i, 1, 2, 4, RET4);
+        w64(td, O_WMESG, TXT(names[i].off));
+        CHECK(hw_read_thread(&env, TD(td), LKL_HW_WRITE, &s) == HW_OK);
+        snprintf(buf, sizeof(buf), "%.*s", (int)HW_NAME, names[i].name);
+        CHECK(!strcmp(s.wmesg, buf));
+        td = new_td(8 + i, 1, 8, 4, RET4);
+        w64(td, O_LOCKNAME, TXT(names[i].off));
+        CHECK(hw_read_thread(&env, TD(td), LKL_HW_WRITE, &s) == HW_OK && !strcmp(s.lock, buf));
+    }
+    /* the first byte past the image is "?" and is never read (the guard page follows) */
+    td = new_td(36, 1, 2, 2, RET4);
+    w64(td, O_WMESG, TXT(TEXT_BYTES));
+    CHECK(hw_read_thread(&env, TD(td), LKL_HW_READ, &s) == HW_OK && !strcmp(s.wmesg, "?"));
+    /* a pointer below the image is "?" too */
+    w64(td, O_WMESG, TXT(0) - 1);
+    CHECK(hw_read_thread(&env, TD(td), LKL_HW_READ, &s) == HW_OK && !strcmp(s.wmesg, "?"));
+    /* a rodata address is not a return address: the walk stops at it and a saved rip there is refused */
+    td = new_td(37, 1, 2, 4, RET4);
+    w64(P(frame_addr(37, 1)), 8, TXT(0xe98));
+    CHECK(hw_read_thread(&env, TD(td), LKL_HW_READ, &s) == HW_OK && s.nframes == 1);
+    td = new_td(38, 1, 2, 4, RET4);
+    w64(P(pcb_addr(38)), O_RIP, TXT(0xe98));
+    CHECK(hw_read_thread(&env, TD(td), LKL_HW_READ, &s) == HW_REJ_RIP);
+    /* an image end at or below the text end never narrows the name range: hw_env_bind clamps it */
+    {
+        struct hw_env e2 = env;
+
+        e2.img_hi = e2.text_hi;
+        td = new_td(39, 1, 2, 2, RET4);
+        w64(td, O_WMESG, TXT(0xe98));
+        CHECK(hw_read_thread(&e2, TD(td), LKL_HW_READ, &s) == HW_OK && !strcmp(s.wmesg, "?"));
+    }
 }
 
 static void test_bounds(void)
@@ -339,14 +389,14 @@ static void test_histogram(void)
     lkl_hw_pub.host_tsc[LKL_HW_WRITE] = (unsigned long long)PF_TSC_KHZ * 250 / 1000 * 12;  /* kHz * ms: 250 us * 12 */
     hw_emit(&env, 7, 40, 12, 250000);
     printf("%s", ring);
-    first = strstr(ring, "ps5: blk hostwait op=write state=sleep wmesg=vmwait lock=- wchan=0xffffffff82a4c3d0 f0=text+0x210 f1=text+0x330 f2=text+0x450 n=5 pct=41.6 inh=2 cpu=-1\n");
-    second = strstr(ring, "ps5: blk hostwait op=write state=sleep wmesg=vmwait lock=- wchan=0xffffffff82a4c3d0 f0=text+0x210 f1=text+0x330 f2=text+0x999 n=3 pct=25.0 inh=2 cpu=-1\n");
+    first = strstr(ring, "ps5: blk hostwait op=write state=sleep wmesg=vmwait lock=- wchan=0xffffffff82a4c3d0 f0=+0x210 f1=+0x330 f2=+0x450 f3=+0x570 f4=- n=5 pct=41.6 inh=2 cpu=-1\n");
+    second = strstr(ring, "ps5: blk hostwait op=write state=sleep wmesg=vmwait lock=- wchan=0xffffffff82a4c3d0 f0=+0x210 f1=+0x330 f2=+0x999 f3=- f4=- n=3 pct=25.0 inh=2 cpu=-1\n");
     CHECK(first != NULL && second != NULL && first < second);
-    CHECK(has_line("op=write state=run wmesg=- lock=- wchan=- f0=- f1=- f2=- n=2 pct=16.6 inh=0 cpu=3\n"));
-    CHECK(has_line("op=write state=run wmesg=- lock=- wchan=- f0=- f1=- f2=- n=1 pct=8.3 inh=0 cpu=6\n"));
-    CHECK(has_line("op=read state=lock wmesg=- lock=bfs_node wchan=0xfffff800deadb000 f0=text+0x210 f1=text+0x330 f2=text+0x450 n=1 pct=8.3 inh=8 cpu=-1\n"));
+    CHECK(has_line("op=write state=run wmesg=- lock=- wchan=- f0=- f1=- f2=- f3=- f4=- n=2 pct=16.6 inh=0 cpu=3\n"));
+    CHECK(has_line("op=write state=run wmesg=- lock=- wchan=- f0=- f1=- f2=- f3=- f4=- n=1 pct=8.3 inh=0 cpu=6\n"));
+    CHECK(has_line("op=read state=lock wmesg=- lock=bfs_node wchan=0xfffff800deadb000 f0=+0x210 f1=+0x330 f2=+0x450 f3=+0x570 f4=- n=1 pct=8.3 inh=8 cpu=-1\n"));
     CHECK(has_line("ps5: blk hostwait states run=3 sleep=8 lock=1 rej=0 td=0 stk=0 pcb=0 rip=0 race=0 full=0 lost=0\n"));
-    CHECK(has_line("ps5: blk hostwait total win=7 ticks=40 busy=12 samples=12 cov=100.0% host_us=3000 tick_us=250 calls=r1/w11/f0\n"));
+    CHECK(has_line("ps5: blk hostwait total win=7 ticks=40 busy=12 samples=12 cov=100.0% host_us=3000 tick_us=250 calls=r:1/w:11/f:0 us=r:0/w:3000/f:0\n"));
     CHECK(ring_lines == 7);
     CHECK(lkl_hw_pub.calls[LKL_HW_WRITE] == 0 && lkl_hw_pub.host_tsc[LKL_HW_WRITE] == 0);       /* the window's publish counters were consumed */
 
@@ -374,23 +424,24 @@ static void test_histogram(void)
     {
         struct hw_sample s;
         memset(&s, 0, sizeof(s));
-        s.op = LKL_HW_FSYNC; s.state = HW_ST_CANRUN; s.inhib = 0xffffffffu; s.cpu = -1; s.wchan = 0xffffffffffffffffull; s.nframes = 3;
+        s.op = LKL_HW_FSYNC; s.state = HW_ST_CANRUN; s.inhib = 0xffu; s.cpu = -1; s.wchan = 0xffffffffffffffffull; s.nframes = 3;
         memcpy(s.wmesg, "wwwwwwww", 8); memcpy(s.lock, "llllllll", 8);
         s.nframes = HW_SKIP + 3; s.frame[HW_SKIP] = TXT(0xcbfff0); s.frame[HW_SKIP + 1] = TXT(0xcbfff8); s.frame[HW_SKIP + 2] = TXT(0xcbffff);
+        s.nframes = HW_SKIP + 5; s.frame[HW_SKIP + 3] = TXT(0xcbfff0); s.frame[HW_SKIP + 4] = TXT(0xcbfff8);
         for (i = 0; i < 100; i++)
             hw_account(&env, &s);
         for (i = 0; i < HW_TAB; i++)
             if (hw.e[i].used)
-                hw.e[i].n = 4294967295u;
-        hw.samples = 4294967295u;
-        lkl_hw_pub.calls[LKL_HW_READ] = lkl_hw_pub.calls[LKL_HW_WRITE] = lkl_hw_pub.calls[LKL_HW_FSYNC] = 4294967295u;
+                hw.e[i].n = 999999u;                    /* a window holds at most ticks x LKL_HW_SLOTS samples: six digits is generous */
+        hw.samples = 999999u;
+        lkl_hw_pub.calls[LKL_HW_READ] = lkl_hw_pub.calls[LKL_HW_WRITE] = lkl_hw_pub.calls[LKL_HW_FSYNC] = 999999u;      /* a 125 ms window: far fewer calls than that */
         lkl_hw_pub.host_tsc[LKL_HW_FSYNC] = 100000ull * PF_TSC_KHZ;
         lkl_hw_pub.lost = 1ull << 40;
         hw_emit(&env, 4294967295u, 4294967295u, 4294967295u, 125000000ull);
     }
     printf("%s", ring);
     CHECK(longest <= 198);
-    CHECK(has_line("wmesg=wwwwwwww lock=llllllll wchan=0xffffffffffffffff f0=text+0xcbfff0 f1=text+0xcbfff8 f2=text+0xcbffff"));
+    CHECK(has_line("wmesg=wwwwwwww lock=llllllll wchan=0xffffffffffffffff f0=+0xcbfff0 f1=+0xcbfff8 f2=+0xcbffff f3=+0xcbfff0 f4=+0xcbfff8"));
     printf("longest ring line: %d bytes (record buffer 200)\n", longest);
     hw_window_reset();
 }
@@ -512,7 +563,7 @@ static void test_thread(void)
     printf("%s", ring);
     /* window 1 is ticks 2..5 (4 ticks): the worker entered at tick 3, so 3 sampled ticks of it; window 2 saw no host call at all: quiet */
     CHECK(hwt.windows == 2);
-    CHECK(has_line("ps5: blk hostwait op=read state=sleep wmesg=vmwait lock=- wchan=0xffffffff82a4c3d0 f0=text+0x210 f1=text+0x330 f2=text+0x450 n=3 pct=100.0 inh=2 cpu=-1\n"));
+    CHECK(has_line("ps5: blk hostwait op=read state=sleep wmesg=vmwait lock=- wchan=0xffffffff82a4c3d0 f0=+0x210 f1=+0x330 f2=+0x450 f3=+0x570 f4=- n=3 pct=100.0 inh=2 cpu=-1\n"));
     CHECK(has_line("total win=1 ticks=4 busy=3 samples=3 cov="));
     CHECK(!has_line("total win=2"));
     CHECK(ring_lines == 3);
@@ -553,6 +604,7 @@ int main(void)
     setup();
     test_walk_and_states();
     test_bounds();
+    test_rodata_names();
     test_race();
     test_histogram();
     test_publish();

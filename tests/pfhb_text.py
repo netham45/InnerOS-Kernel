@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'ps5/pf'))
 import pfhb  # noqa: E402
 
-CORE = ('pf core hb w=123 o=%d k=%d pfm=f cs=3/820 ss=100/%d/%d/384/%d t=%d tsc=8472120075992420 sp=2754 pm=ffffd701324e8690>102969.3.5 '
+CORE = ('pf core hb w=123 o=%d k=%d pfm=f cs=3/820 ss=100/%d/%d/384/%d t=%d tsc=8472120075992420 sc=5/384/12/2 mw=1 sp=2754 pm=ffffd701324e8690>102969.3.5 '
         'bm=4>free th=25>R2 am=4>free ao=109 at=1d3e6415b5 gb=1>R0')
 FE = 'pf fe hb w=123 o=%d k=%d src=1f g=%d/%d c=5/5 ag=%d kk=%d aw=1 tsc=8472120075992999'
 
@@ -34,6 +34,14 @@ with tempfile.NamedTemporaryFile(suffix='.log') as f:
     rows = pfhb.read(f.name)
     assert [(w, int(x['k'])) for _, w, x in rows] == [('fe', 0), ('core', 0), ('fe', 1), ('core', 1), ('fe', 2)], rows
     core = pfhb.describe('core', rows[3][2])
+    # the gauge tail (P1): `gg=` between mw= and the lock words parses, folds and prints
+    gg = 'gg=77/70/3/0/12/2/9/4'
+    with_gauge = pfhb.fields((CORE % (0, 7, 3, 17, 2500, 101890)).replace(' mw=1 ', f' mw=1 {gg} '))
+    assert with_gauge['gg'] == '77/70/3/0/12/2/9/4' and with_gauge['sp'] == '2754', with_gauge
+    assert pfhb.parse_gauge(with_gauge['gg']) == dict(pt_free=77, pt_min=70, pt_refused=3, mm_shortage=0, gpu_ctx_live=12, gpu_fences_pending=2,
+                                                      net_live=9, blk_workers=4)
+    assert 'gauges: pt_free=77 pt_min=70 pt_refused=3 mm_shortage=0 gpu_ctx_live=12 gpu_fences_pending=2 net_live=9 blk_workers=4' in pfhb.describe('core', with_gauge)
+    assert 'gauges:' not in core                                    # a core line without the tail (older core) still describes
     assert 'sampler=tdfind' in core and 'age=2500us' in core and 'sampler in tdfind for 2500 us' in core, core
     assert 'pm=ffffd701324e8690>102969.3.5' in core and 'th=25>R2' in core, core
     fe = pfhb.describe('fe', rows[4][2])

@@ -10,6 +10,7 @@
 int (*lkl_host_pri_hook)(void *td, int role);
 unsigned int (*lkl_host_pri_apply)(void *td, lkl_u32 native_tid, lkl_s32 native_pid,
 				    struct lkl_host_priority *priority);
+unsigned int lkl_host_pri_remote;                 /* core/host/host.c: ps5_pri.c clears it (own-td apply only) */
 int (*lkl_host_cpu_hook)(int role, void *td, const char *name);
 unsigned long long (*lkl_host_born_hook)(int path, void *creator_td, void *child_td, unsigned long long cookie);
 static char ring[1 << 16];

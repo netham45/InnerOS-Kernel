@@ -19,12 +19,13 @@ extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) LK
 #define AMPR_PERIOD_MS 30000ull
 /* Window-boundary heartbeat locks (kernel_1060.bin raw offsets). tidhash_lock is the rwlock tdfind takes shared and then PROC_LOCK under
  * (0xb8a5ae -> 0xb8a62b); thread_exit takes it exclusive first (0x92b5da).  0x38e4618 is a53mm_context.current_owner (a pid, 0x7c7e91);
- * 0x38e4338.. are the three TSC words the A53MM future wait rotates (0x7c7df0..0x7c7e71).  0x3a12458 is the gbase GPU VM sx lock
- * (gbase_set_prt_aperture 0x9e8cb0 and ~50 other gbase VM paths take it exclusive). */
+ * 0x38e4338.. are the three TSC words the A53MM future wait rotates (0x7c7df0..0x7c7e71).  The gbase GPU VM sx lock (gbase_set_prt_aperture
+ * 0x9e8cb0 and ~50 other gbase VM paths take it exclusive) is the struct sx at 0x3a12458: its lock_object (name pointer, flags, witness) is 0x18
+ * bytes, so the sx_lock word is at +0x18 = 0x3a12470 (kernel_1060.bin: 0x3a12458 holds a name pointer, 0x3a12470 holds 1 = SX_LOCK_UNLOCKED). */
 #define HB_TIDHASH_OFF  0x3be2018u
 #define HB_A53_OWNER_OFF 0x38e4618u
 #define HB_A53_TSC_OFF  0x38e4338u
-#define HB_GBASE_OFF    0x3a12458u
+#define HB_GBASE_OFF    0x3a12470u
 
 typedef int (*ampr_trylock_fn)(void *, int, const char *, int);
 

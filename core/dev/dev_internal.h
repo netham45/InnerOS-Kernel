@@ -347,6 +347,16 @@ struct dev_blk_health {
     u32 errors;                         /* host I/O calls that failed (reads, writes, fsyncs) */
 };
 
+/* Durability state of one disk's host files (backend dur_get), the source of the `blkdiag dur` line.  Times are lkl_mw_now() nanoseconds, 0 = never / none. */
+struct dev_blk_dur {
+    u64 now_ns;
+    u32 parts, dirty_parts;             /* part files / those with a completed write that no successful fsync has covered yet */
+    u64 oldest_unsynced_ns;             /* completion time of the oldest such write (0 = none unsynced) */
+    u64 last_fsync_ok_ns;               /* the last successful host fsync of any part */
+    u64 fsync_n, fsync_err, fsync_lat_sum_us, fsync_lat_max_us;     /* host fsync calls, failed ones, latency of all of them */
+    u64 wlog_records, wlog_lines, wlog_holes;                       /* host write/fsync calls logged, wlog lines printed, writes that included a not-yet-known-allocated block */
+};
+
 struct dev_blk_backend {
     u64 capacity;                       /* bytes */
     int read_only;
@@ -373,6 +383,10 @@ struct dev_blk_backend {
     void (*profile_bind)(void *ctx, struct dev_blk_profile *profile);
     void (*parts_line)(void *ctx, u32 disk_unit);
 #endif
+    /* Optional.  The write log's flush (dev_blk_wlog_tick calls it every sampler pass; force = the teardown flush): seals and prints the pending `ps5: blk wlog` line once it is
+     * 1 s old (or at once with force).  dur_get: the durability snapshot behind `blkdiag dur`. */
+    void (*wlog_flush)(void *ctx, int force);
+    void (*dur_get)(void *ctx, struct dev_blk_dur *out);
     /* Optional.  Called on the adding thread once the device is registered and the
      * workers run (the file backend installs its descriptor here).  Nonzero =
      * FreeBSD errno: the device is torn down and dev_blk_add() returns it. */
@@ -380,6 +394,9 @@ struct dev_blk_backend {
     /* Optional.  Run once in a worker kthread before the workers stop (descriptor
      * close needs the kproc table, i.e. a thread of the kproc). */
     void (*close)(void *ctx);
+    /* Optional.  Run once in the same worker right before close, after every worker I/O has ended: makes every write the backend completed durable (fsync of each part with
+     * writes since its last sync).  Returns the number of parts that could not be synced (0 = all durable). */
+    u32  (*sync)(void *ctx);
     /* Frees ctx.  Runs on whichever thread drops the last reference of the device's
      * irq source (not necessarily a worker). */
     void (*release)(void *ctx);
@@ -406,6 +423,8 @@ struct dev_blk_backend {
  * workers were running and the core is not DEAD). */
 int  dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out);
 void dev_blk_fini(void);
+/* Seal and print every disk's pending write-log line that is 1 s old.  Called each pass of the PS5 profile sampler (core/target/ps5/ps5_prof.c), which runs until before device teardown. */
+void dev_blk_wlog_tick(void);
 
 /* ---- file backend (dev_blk_file.c) -------------------------------------------------- */
 int  dev_blk_file_open(void *boot_td, const struct lkl_boot_disk *disk,

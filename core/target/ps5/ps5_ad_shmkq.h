@@ -64,4 +64,14 @@ struct ps5_shmkq_stats {
 };
 void ps5_ad_shmkq_stats(struct ps5_shmkq_stats *out);
 
+/* KQ1 counters: calls per LKL_KQ_* op, failures by errno class, events harvested, waits that returned empty, time inside kqueue_scan (TSC cycles). */
+#define PS5_KQ_OPS 8
+enum { PS5_KQ_ERR_INTR, PS5_KQ_ERR_BADF, PS5_KQ_ERR_INVAL, PS5_KQ_ERR_NOENT, PS5_KQ_ERR_FAULT, PS5_KQ_ERR_IO, PS5_KQ_ERR_OTHER, PS5_KQ_ERRS };
+struct ps5_kq_stats {
+    ps5_u64 ops[PS5_KQ_OPS];
+    ps5_u64 errs[PS5_KQ_ERRS];
+    ps5_u64 events, wait_empty, wait_cycles, wait_max_cycles;
+};
+void ps5_ad_shmkq_kq_stats(struct ps5_kq_stats *out);
+
 #endif

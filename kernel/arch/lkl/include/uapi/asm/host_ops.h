@@ -489,7 +489,7 @@ struct lkl_host_operations {
 #endif
 };
 
-#define LKL_SMP_HOST_OPS_VERSION 10U
+#define LKL_SMP_HOST_OPS_VERSION 11U
 
 /* First member of every native record installed in td_emuldata. */
 struct thread_info;
@@ -545,6 +545,15 @@ struct lkl_smp_host_operations {
 	/* Grant wins over DEAD or timeout. Returns zero without a grant. */
 	int (*sem_down_carrier)(struct lkl_sem *sem, enum lkl_carrier_wait mode);
 	void (*dead_unwind)(void); /* DEAD already published; never returns */
+	/*
+	 * NULL or *thread_priority_remote == 0: thread_set_priority can change
+	 * only the calling thread's native priority (PS5: a remote td cannot be
+	 * pinned against exit), so the waker must not ask for another thread's.
+	 * The target applies a pending change itself on its next kernel entry
+	 * or user return.  A pointer, not a copy: the target installs its
+	 * setter after this table is registered.
+	 */
+	const unsigned int *thread_priority_remote;
 };
 
 int lkl_register_smp_host_ops(const struct lkl_smp_host_operations *ops,

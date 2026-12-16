@@ -242,7 +242,8 @@ void lkl_host_wake(const void *word) { (void)word; pthread_mutex_lock(&g_wb_m); 
 /* The missed-wake accounted wait (lkl_mw.h, implemented in core/host/host_wait.c) is the plain wait here; host_mw.c (the counter table) is linked in by run.sh. */
 #include "lkl_mw.h"
 int lkl_mw_wait_ms_teardown(struct lkl_mw_w *w, lkl_u32 *word, lkl_u32 val, lkl_u32 timeout_ms) { (void)w; return lkl_host_wait_ms_teardown(word, val, timeout_ms); }
-lkl_u64 lkl_mw_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (lkl_u64)ts.tv_sec * 1000000000ull + (lkl_u64)ts.tv_nsec; }
+static _Atomic uint64_t g_fake_ns;                       /* nonzero: lkl_mw_now() returns it (the write log's and blkdiag dur's clock) */
+lkl_u64 lkl_mw_now(void) { struct timespec ts; uint64_t f = atomic_load(&g_fake_ns); if (f) return f; clock_gettime(CLOCK_MONOTONIC, &ts); return (lkl_u64)ts.tv_sec * 1000000000ull + (lkl_u64)ts.tv_nsec; }
 /* lkl_host_hlock_*: the non-unwinding short-section lock */
 void *lkl_host_hlock_alloc(void) { pthread_mutex_t *m = mock_mem_alloc(sizeof(*m)); if (m) pthread_mutex_init(m, NULL); return m; }
 void lkl_host_hlock_free(void *l) { if (l) { pthread_mutex_destroy(l); mock_mem_free(l); } }
@@ -318,6 +319,45 @@ static int take_inject(struct inject *i)
     return e;
 }
 
+
+/* ---- mock BFS (batch writes, bitmap sync) ------------------------------------------------------------------------------------------------------------------------
+ * A model of Sony's compat write path just deep enough for the ordering rule: a host write call that touches >= 2 blocks of which one was never mapped is "risky" (BFS maps the
+ * holes, flushes the map, skips the bitmap).  Its completion takes a ticket (g_bfs_completed); the mock bfs_fbc_sync clears every ticket completed before it started (g_bfs_cleared).
+ * The rule under test: a thread that completed a risky call makes no other host call (read, write, fsync) before its ticket is cleared (g_bfs_viol counts violations), and when the
+ * request is acknowledged nothing is outstanding (completed == cleared).  Disabled unless g_bfs_model is set. */
+static _Atomic int g_bfs_model, g_bfs_sync_delay_us, g_bfs_sync_active, g_bfs_sync_peak;
+static _Atomic unsigned long long g_bfs_map[36];          /* per mock file: blocks BFS has mapped (blocks < 64) */
+static _Atomic long g_bfs_completed, g_bfs_cleared, g_bfs_viol, g_bfs_sync_calls, g_bfs_sync_bad;
+static struct inject g_inj_sync;
+static pthread_mutex_t g_bfs_m = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local long t_bfs_ticket;
+
+static void bfs_check_ticket(void)
+{
+    if (t_bfs_ticket != 0) {
+        if (atomic_load(&g_bfs_cleared) < t_bfs_ticket) atomic_fetch_add(&g_bfs_viol, 1);
+        t_bfs_ticket = 0;
+    }
+}
+
+static int mock_bfs_sync(void *fs)
+{
+    long n0; int err, a, peak, d;
+
+    if (fs != NULL) atomic_fetch_add(&g_bfs_sync_bad, 1);                         /* the core passes NULL (all mounts) */
+    if (!t_td->is_worker) atomic_fetch_add(&g_bfs_sync_bad, 1);                   /* sleepable worker thread, not the controller */
+    atomic_fetch_add(&g_bfs_sync_calls, 1);
+    n0 = atomic_load(&g_bfs_completed);
+    a = atomic_fetch_add(&g_bfs_sync_active, 1) + 1; peak = atomic_load(&g_bfs_sync_peak);
+    while (peak < a && !atomic_compare_exchange_weak(&g_bfs_sync_peak, &peak, a)) ;
+    d = atomic_load(&g_bfs_sync_delay_us); if (d) usleep(d);
+    atomic_fetch_sub(&g_bfs_sync_active, 1);
+    if ((err = take_inject(&g_inj_sync)) != 0) return err;
+    pthread_mutex_lock(&g_bfs_m);
+    if (atomic_load(&g_bfs_cleared) < n0) atomic_store(&g_bfs_cleared, n0);
+    pthread_mutex_unlock(&g_bfs_m);
+    return 0;
+}
 static struct mock_file *mock_lookup(void *td, int fd)
 {
     struct mock_td *t = td;
@@ -327,7 +367,31 @@ static struct mock_file *mock_lookup(void *td, int fd)
 }
 
 static _Thread_local int t_write_slot = -1;
+static int mock_io_inner(void *td, int fd, struct mock_uio *u, off_t off, int is_write);
 static int mock_io(void *td, int fd, struct mock_uio *u, off_t off, int is_write)
+{
+    struct mock_file *f = (fd >= KFD_BASE && fd < KFD_BASE + 32) ? g_kproc_table[fd - KFD_BASE] : NULL;
+    int risky = 0, rc;
+
+    bfs_check_ticket();                                      /* any host call of a thread that completed a risky call needs its sync first */
+    if (is_write && f != NULL && atomic_load(&g_bfs_model) && u->uio_resid > 0) {
+        const long first = (long)(off >> 16), last = (long)((off + u->uio_resid - 1) >> 16);
+
+        if (last < 64) {
+            unsigned long long bits = 0, m = atomic_load(&g_bfs_map[f - g_files]);
+
+            for (long b = first; b <= last; b++) bits |= 1ull << b;
+            if (bits & ~m) {                                  /* a hole: BFS maps it (even if the write then fails) */
+                atomic_fetch_or(&g_bfs_map[f - g_files], bits);
+                risky = last > first;                         /* one block: the single-block path syncs the bitmap itself */
+            }
+        }
+    }
+    rc = mock_io_inner(td, fd, u, off, is_write);
+    if (risky) t_bfs_ticket = atomic_fetch_add(&g_bfs_completed, 1) + 1;
+    return rc;
+}
+static int mock_io_inner(void *td, int fd, struct mock_uio *u, off_t off, int is_write)
 {
     struct mock_file *f = mock_lookup(td, fd);
     int err = take_inject(is_write ? &g_inj_write : &g_inj_read);
@@ -425,7 +489,7 @@ static int mock_kern_pwritev(void *td, int fd, void *uio, long long off) { retur
 static int mock_kern_fsync(void *td, int fd, _Bool full)
 {
     struct mock_file *f = mock_lookup(td, fd); int err;
-    (void)full; atomic_fetch_add(&g_fsync_calls, 1);
+    (void)full; atomic_fetch_add(&g_fsync_calls, 1); bfs_check_ticket();
     if (f == NULL) return 9;
     if ((err = take_inject(&g_inj_fsync)) != 0) return err;
     atomic_fetch_add(&g_fsync_by_file[f - g_files], 1);
@@ -480,6 +544,7 @@ static void fill_tables(void)
     g_ki.kern_fsync = (void *)mock_kern_fsync; g_ki.kern_close = (void *)mock_kern_close;
     g_ki.fget = (void *)mock_fget; g_ki.finstall = (void *)mock_finstall; g_ki.fdrop = (void *)mock_fdrop;
     g_ki.cap_rights_init_ = (void *)mock_cap_rights_init;
+    g_ki.bfs_fbc_sync = mock_bfs_sync;
     g_kabi.magic = LKL_KABI_MAGIC; g_kabi.version = LKL_KABI_VERSION; g_kabi.size = sizeof(g_kabi);
     g_kabi.uio_uio_iov = offsetof(struct mock_uio, uio_iov);
     g_kabi.uio_uio_iovcnt = offsetof(struct mock_uio, uio_iovcnt);
@@ -649,6 +714,7 @@ static struct blkreq blk_submit(struct drv *d, uint32_t type, uint64_t sector, i
 static char g_path[] = "/tmp/lkl-dev-test-XXXXXX";
 static int g_backing_fd;
 static int g_booted;
+extern int dev_blk_file_test_assume_allocated;
 
 static void reset_mocks(void)
 {
@@ -671,6 +737,11 @@ static void reset_mocks(void)
     atomic_store(&g_burst_observe_file, -1); atomic_store(&g_wlog_n, 0); atomic_store(&g_bad_writes, 0); atomic_store(&g_write_gate_file, -1);
     atomic_store(&g_burst_reads_at_write, -1);
     atomic_store(&g_event_seq, 0); atomic_store(&g_ev_n_write, 0); atomic_store(&g_ev_n_fsync, 0); atomic_store(&g_trigger_count, 0);
+    dev_blk_file_test_assume_allocated = 1;                 /* call-shape tests are not about BFS holes; the hole tests clear it */
+    atomic_store(&g_bfs_model, 0); atomic_store(&g_bfs_sync_delay_us, 0); atomic_store(&g_bfs_sync_active, 0); atomic_store(&g_bfs_sync_peak, 0);
+    for (int i = 0; i < 36; i++) atomic_store(&g_bfs_map[i], 0);
+    atomic_store(&g_bfs_completed, 0); atomic_store(&g_bfs_cleared, 0); atomic_store(&g_bfs_viol, 0); atomic_store(&g_bfs_sync_calls, 0); atomic_store(&g_bfs_sync_bad, 0);
+    memset(&g_inj_sync, 0, sizeof(g_inj_sync));
     memset((void *)g_fsync_by_file, 0, sizeof(g_fsync_by_file)); atomic_store(&g_fsync_delay_us, 0); atomic_store(&g_fsync_active, 0); atomic_store(&g_fsync_peak, 0);
     g_fget_err = g_finstall_err = 0; g_fail_thread_create = 0;
     memset(g_kproc_table, 0, sizeof(g_kproc_table));
@@ -1759,15 +1830,48 @@ static void t_flush_and_order(void)
     end();
 }
 
+/* core/host/host_str.c's formatter, which dev_gpu.c's live line calls (host_str.c is not linked into this test) */
+int host_snprintf(char *buf, unsigned long size, const char *fmt, ...)
+{
+    va_list ap;
+    int r;
+
+    va_start(ap, fmt);
+    r = vsnprintf(buf, size, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
 /* the core log ring (g_log, declared with the tests): kept so a test can read what the device printed */
+static char g_hl[1 << 20];                                  /* the `ps5: blk wlog` lines (kept apart: a long run would fill g_log) */
+static size_t g_hl_n;
+static unsigned g_hl_lines, g_hl_bytes, g_pr_trunc;         /* wlog lines and characters printed; lines the real ring (199 characters) would truncate */
+static pthread_mutex_t g_pr_m = PTHREAD_MUTEX_INITIALIZER;
 int lkl_printf(const char *fmt, ...)
 {
     va_list ap;
-    size_t n = strlen(g_log);
+    char tmp[512];
+    int len;
 
     va_start(ap, fmt);
-    vsnprintf(g_log + n, sizeof(g_log) - n, fmt, ap);
+    len = vsnprintf(tmp, sizeof(tmp), fmt, ap);
     va_end(ap);
+    pthread_mutex_lock(&g_pr_m);
+    if (len >= 200)
+        g_pr_trunc++;
+    if (strncmp(tmp, "ps5: blk wlog ", 14) == 0) {
+        if (g_hl_n + (size_t)len + 1 < sizeof(g_hl)) {
+            memcpy(g_hl + g_hl_n, tmp, (size_t)len + 1);
+            g_hl_n += (size_t)len;
+        }
+        g_hl_lines++;
+        g_hl_bytes += (unsigned)len;
+    } else {
+        size_t n = strlen(g_log);
+
+        snprintf(g_log + n, sizeof(g_log) - n, "%s", tmp);
+    }
+    pthread_mutex_unlock(&g_pr_m);
     return 0;
 }
 
@@ -2068,7 +2172,7 @@ static void t_swap_cached_read_overlay(void)
 }
 
 /* An acknowledged swap write with a deferred error must never expose stale
- * backing data on a later read, even after FLUSH consumes its error. */
+ * backing data on a later read, even after a FLUSH reported its error. */
 static void t_swap_deferred_error_fails_read(void)
 {
     struct drv d;
@@ -2088,7 +2192,7 @@ static void t_swap_deferred_error_fails_read(void)
     CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, &used), 1);
     void *rbuf[1] = { read };
     CHECK_EQ(blk_do(&d, 0, 650, 1, rbuf, &len, 1, &used), 1);
-    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, &used), 0);
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, &used), 1);     /* the flush error is sticky too */
     CHECK_EQ(blk_do(&d, 0, 650, 1, rbuf, &len, 1, &used), 1);
     end();
 }
@@ -2147,7 +2251,7 @@ static void t_wb_flush_barrier(void)
     end();
 }
 
-/* A deferred write that fails turns the next FLUSH into an I/O error (the guest was told "written"); the flush after that is clean. */
+/* A deferred write that fails turns every later FLUSH into an I/O error (the guest was told "written"): the latch is sticky, even after a clean write. */
 static void t_wb_error_fails_flush(void)
 {
     struct drv d; struct blkreq r; int used;
@@ -2159,8 +2263,88 @@ static void t_wb_error_fails_flush(void)
     CHECK(drv_wait_used(&d, 0, base + 1, 5000));
     CHECK_EQ(*r.status, 0);                                  /* acknowledged */
     CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, &used), 1);  /* IOERR on the flush */
-    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, &used), 0);
+    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, &used), 1);  /* and on the next: the lost write is not forgotten */
+    base = *(volatile uint16_t *)&d.q[0].used->idx;
+    put_write(&d, &r, 2000, 4096, 0x32);                     /* later writes succeed ... */
+    drv_notify(&d, 0);
+    CHECK(drv_wait_used(&d, 0, base + 1, 5000));
+    CHECK_EQ(*r.status, 0);
+    for (int i = 0; i < 3; i++)                              /* ... but no flush ever claims durability again */
+        CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, &used), 1);
     end();
+}
+
+extern lkl_u32 dev_blk_test_drain_ms;
+
+/* Shutdown with the host stalled: with a drain bound longer than the stall every ACKed write is in the file and fsynced after the last write. */
+static void t_wb_shutdown_stall_synced(void)
+{
+    enum { N = 3 };
+    struct drv d; struct blkreq r[N];
+    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
+    atomic_store(&g_log_events, 1);
+    atomic_store(&g_ev_n_write, 0); atomic_store(&g_ev_n_fsync, 0); atomic_store(&g_event_seq, 0);
+    atomic_store(&g_write_delay_all_us, 300000);
+    g_log[0] = 0;
+    dev_blk_test_drain_ms = 5000;
+    int base = *(volatile uint16_t *)&d.q[0].used->idx;
+    for (int i = 0; i < N; i++) put_write(&d, &r[i], 1500 + (uint64_t)i * 200, 4096, 0x70 + i);
+    drv_notify(&d, 0);
+    CHECK(drv_wait_used(&d, 0, base + N, 5000));
+    lkl_dev_fini();
+    for (int i = 0; i < N; i++) {
+        uint8_t *got = file_bytes((1500 + (size_t)i * 200) * 512, 4096);
+        CHECK(got[0] == 0x70 + i && got[4095] == 0x70 + i);
+        free(got);
+    }
+    CHECK_EQ(g_ev_n_write, N);
+    CHECK(g_ev_n_fsync >= 1);
+    for (int i = 0; i < N; i++) CHECK(g_ev_write_end[i] < g_ev_fsync[0]);   /* fsynced after the last write ended */
+    CHECK(strstr(g_log, "DATA LOSS") == NULL);
+    CHECK(strstr(g_log, "ps5: blk shutdown synced: fsync_failed_parts=0") != NULL);
+    dev_blk_test_drain_ms = 0;
+    atomic_store(&g_write_delay_all_us, 0);
+    atomic_store(&g_log_events, 0);
+    CHECK_EQ(g_mem_outstanding, 0);
+    CHECK_EQ(g_threads_live, 0);
+    g_booted = 0;
+}
+
+/* Shutdown whose drain bound expires while the host is stalled: ACKed writes still queued are dropped and reported with counts and bytes; every ACKed write is either in
+ * the file or counted in that line. */
+static void t_wb_shutdown_stall_reports_loss(void)
+{
+    enum { N = 8 };
+    struct drv d; struct blkreq r[N];
+    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
+    atomic_store(&g_write_delay_all_us, 400000);
+    g_log[0] = 0;
+    dev_blk_test_drain_ms = 100;
+    int base = *(volatile uint16_t *)&d.q[0].used->idx;
+    for (int i = 0; i < N; i++) put_write(&d, &r[i], 1024 + (uint64_t)i * 128, 4096, 0x70 + i);
+    drv_notify(&d, 0);
+    CHECK(drv_wait_used(&d, 0, base + N, 5000));
+    for (int i = 0; i < N; i++) CHECK_EQ(*r[i].status, 0);
+    lkl_dev_fini();
+    int present = 0;
+    for (int i = 0; i < N; i++) {
+        uint8_t *got = file_bytes((1024 + (size_t)i * 128) * 512, 4096);
+        present += got[0] == 0x70 + i && got[4095] == 0x70 + i;
+        free(got);
+    }
+    const char *line = strstr(g_log, "ps5: blk DATA LOSS at shutdown: dropped_acked_writes=");
+    CHECK(line != NULL);
+    unsigned dropped = 0; unsigned long long dbytes = 0;
+    if (line) CHECK_EQ(sscanf(line, "ps5: blk DATA LOSS at shutdown: dropped_acked_writes=%u dropped_bytes=%llu", &dropped, &dbytes), 2);
+    CHECK(dropped > 0);
+    CHECK_EQ(dbytes, (unsigned long long)dropped * 4096);
+    CHECK_EQ(present + (int)dropped, N);
+    CHECK(strstr(g_log, "-> INCOMPLETE") != NULL);
+    dev_blk_test_drain_ms = 0;
+    atomic_store(&g_write_delay_all_us, 0);
+    CHECK_EQ(g_mem_outstanding, 0);
+    CHECK_EQ(g_threads_live, 0);
+    g_booted = 0;
 }
 
 /* 16 KiB writes far beyond the (128 KiB) ring while the host is slow: every one completes, none is lost, the final file is the issue-order model. */
@@ -2307,6 +2491,120 @@ static void t_wb_drain_on_shutdown(int dead, int swap)
 #endif /* WB_TESTS */
 
 
+/* ---- BFS hole safety: no host write call allocates more than one 64 KiB block ------------------------------------------------------------------------------------------ */
+
+static int hole_write(struct drv *d, uint64_t block, unsigned nblocks, int fill, int *used)
+{
+    uint8_t *buf = arena_alloc((size_t)nblocks * 65536);
+    void *bb[1] = { buf }; uint32_t bl[1] = { nblocks * 65536 };
+
+    memset(buf, fill, (size_t)nblocks * 65536);
+    return blk_do(d, 1, block * 128, 1, bb, bl, 0, used);
+}
+
+static void hole_reset_log(void)
+{
+    atomic_store(&g_write_calls, 0); atomic_store(&g_wlog_n, 0); atomic_store(&g_max_write_iovs, 0);
+}
+
+extern void dev_blk_wlog_tick(void);
+#include "dev_blk_hostlog_host.inc"                           /* the host write log and `blkdiag dur` */
+
+/* The split decision: a block this device has not written is a possible hole and goes alone; only runs of blocks it wrote successfully stay coalesced. */
+static void t_hole_split_decision(void)
+{
+    struct drv d; int used;
+
+    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
+    dev_blk_file_test_assume_allocated = 0;
+    hole_reset_log();
+    CHECK_EQ(hole_write(&d, 0, 4, 0x41, &used), 0);                      /* 4 unknown blocks: four one-block calls, never one 256 KiB call */
+    CHECK_EQ(g_write_calls, 4);
+    for (int i = 0; i < 4; i++) CHECK(wlog_index(-1, i * 65536, 65536) >= 0);
+    hole_reset_log();
+    CHECK_EQ(hole_write(&d, 0, 4, 0x42, &used), 0);                      /* all known now: one coalesced call */
+    CHECK_EQ(g_write_calls, 1);
+    CHECK(wlog_index(-1, 0, 262144) >= 0);
+    hole_reset_log();
+    for (int b = 8; b < 11; b++) CHECK_EQ(hole_write(&d, (uint64_t)b, 1, 0x43, &used), 0);   /* blocks 8..10 known, 7 and 11 unknown */
+    hole_reset_log();
+    CHECK_EQ(hole_write(&d, 7, 5, 0x44, &used), 0);
+    CHECK_EQ(g_write_calls, 3);                                          /* 7 alone, 8..10 together, 11 alone */
+    CHECK(wlog_index(-1, 7 * 65536, 65536) >= 0);
+    CHECK(wlog_index(-1, 8 * 65536, 3 * 65536) >= 0);
+    CHECK(wlog_index(-1, 11 * 65536, 65536) >= 0);
+    uint8_t *got = file_bytes(7 * 65536, 5 * 65536);
+    CHECK(got[0] == 0x44 && got[5 * 65536 - 1] == 0x44);
+    free(got);
+    end();
+}
+
+/* The bitmap starts empty at every open and a read proves nothing (a hole reads as zeros): a fresh device with data in its file still splits its first multi-block write. */
+static void t_hole_seed_empty(void)
+{
+    struct drv d; int used;
+    uint8_t *buf = arena_alloc(4096); void *bb[1] = { buf }; uint32_t bl[1] = { 4096 };
+
+    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);                /* the backing file is fully populated by fresh_backing */
+    dev_blk_file_test_assume_allocated = 0;
+    CHECK_EQ(blk_do(&d, 0, 0, 1, bb, bl, 1, &used), 0);                  /* read block 0 */
+    CHECK_EQ(blk_do(&d, 0, 128, 1, bb, bl, 1, &used), 0);                /* and block 1 */
+    hole_reset_log();
+    CHECK_EQ(hole_write(&d, 0, 2, 0x51, &used), 0);
+    CHECK_EQ(g_write_calls, 2);
+    CHECK(wlog_index(-1, 0, 65536) >= 0 && wlog_index(-1, 65536, 65536) >= 0);
+    end();
+}
+
+/* A failed call marks nothing: after an error in the middle of a run, the block that failed (and those after it) are still possible holes. */
+static void t_hole_failure_mid_run(void)
+{
+    struct drv d; int used;
+
+    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
+    dev_blk_file_test_assume_allocated = 0;
+    hole_reset_log();
+    g_inj_write.err = 5; g_inj_write.skip = 1; g_inj_write.count = 1;   /* block 0 succeeds, block 1 fails */
+    CHECK_EQ(hole_write(&d, 0, 4, 0x61, &used), 1);                      /* IOERR to the guest, blocks 2 and 3 never attempted */
+    CHECK_EQ(g_write_calls, 2);
+    hole_reset_log();
+    CHECK_EQ(hole_write(&d, 0, 4, 0x62, &used), 0);
+    CHECK_EQ(g_write_calls, 4);                                          /* block 0 known; 1, 2, 3 still unknown: one call each (a wrongly marked block 1 would give 3) */
+    for (int i = 0; i < 4; i++) CHECK(wlog_index(-1, i * 65536, 65536) >= 0);
+    uint8_t *got = file_bytes(0, 4 * 65536);
+    CHECK(got[0] == 0x62 && got[4 * 65536 - 1] == 0x62);
+    free(got);
+    end();
+}
+
+/* First touch vs steady state: sequential 256 KiB writes over 8 MiB with a 0.7 ms host call (the PS5 measurement).  DEV_BLK_HOLE_BENCH=1 prints calls and time. */
+static void t_hole_bench(void)
+{
+    enum { DISK = 16 << 20, SPAN = 8 << 20, REQ = 256 << 10 };
+    struct drv d; int used;
+    uint8_t *buf = arena_alloc(REQ); void *bb[1] = { buf }; uint32_t bl[1] = { REQ };
+
+    memset(buf, 0x77, REQ);
+    CHECK_EQ(begin_queues(0, DISK, DISK, &d, 1), 0);
+    atomic_store(&g_write_delay_all_us, 700);
+    for (int mode = 0; mode < 3; mode++) {
+        const int assume = mode == 2;                       /* 0 first touch, 1 steady state (same range again), 2 pre-fix behaviour (everything coalesced) */
+        long t0;
+
+        dev_blk_file_test_assume_allocated = assume;
+        hole_reset_log();
+        t0 = now_ms();
+        for (uint64_t off = 0; off < SPAN; off += REQ)
+            CHECK_EQ(blk_do(&d, 1, off / 512, 1, bb, bl, 0, &used), 0);
+        printf("hole bench %-12s: %ld host calls, %ld ms for %d MiB (%.1f MiB/s)\n", mode == 0 ? "first-touch" : mode == 1 ? "steady-state" : "coalesced", (long)g_write_calls,
+               now_ms() - t0, SPAN >> 20, (double)(SPAN >> 20) * 1000 / (double)(now_ms() - t0 ? now_ms() - t0 : 1));
+    }
+    atomic_store(&g_write_delay_all_us, 0);
+    end();
+}
+
+#include "dev_blk_bfs_sync_host.inc"                        /* BFS batch writes: coalesced holes, the bitmap sync, group commit, latch, redo */
+
 static void t_concurrent_reads(void)
 {
     struct drv d;
@@ -2443,7 +2741,7 @@ static void t_add_failures(void)
     CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &bad, 1, &id), LKL_EINVAL);
     bad = disk; bad.size = 0; CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &bad, 1, &id), LKL_EINVAL);
     bad = disk; bad.fd = -1; CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &bad, 1, &id), LKL_EINVAL);
-    bad = disk; bad.flags = 0x10; CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &bad, 1, &id), LKL_EINVAL);
+    bad = disk; bad.flags = 0x20; CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &bad, 1, &id), LKL_EINVAL);
     g_fget_err = 9;
     CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 1, &id), 9);
     g_fget_err = 0;
@@ -3548,6 +3846,8 @@ int main(void)
     pthread_create(&g_irq_thread, NULL, irq_thread, NULL);
 #ifdef PROF_TESTS
     t_blkdiag_block_counters();        /* the per-disk profile build: only the counters test (the rest runs in the other builds) */
+    t_hostlog_roundtrip();
+    t_blkdiag_dur();
     goto finish;
 #endif
     if (getenv("DEV_BALLOON_ONLY")) {
@@ -3576,6 +3876,10 @@ int main(void)
         t_concurrent_fanned_reads();
         goto finish;
     }
+    if (getenv("DEV_BLK_HOSTLOG_DUMP")) {                  /* ps5/pf/pfview tests: the lines of a run of known shape and the calls they must decode to */
+        t_hostlog_dump(getenv("DEV_BLK_HOSTLOG_DUMP"));
+        goto finish;
+    }
 #ifdef WB_TESTS
     if (getenv("DEV_BLK_WB_DRAIN_ONLY")) {
         t_wb_drain_on_shutdown(0, 0);
@@ -3590,6 +3894,14 @@ int main(void)
     t_flush_syncs_parts_concurrently();
     t_read_not_blocked_by_flush();
     t_fua_write_is_durable_when_acked();
+#ifdef WB_TESTS
+    t_hostlog_wb();
+#else
+    t_hostlog_roundtrip();
+    t_hostlog_seq_gap();
+    t_hostlog_flush_age();
+    t_hostlog_rate();
+#endif
     t_host_error_log_once();
     t_host_error_log_write_and_fsync();
     t_host_error_log_eof();
@@ -3657,6 +3969,8 @@ int main(void)
     t_wb_read_after_write();
     t_wb_flush_barrier();
     t_wb_error_fails_flush();
+    t_wb_shutdown_stall_synced();
+    t_wb_shutdown_stall_reports_loss();
     t_wb_ring_full();
 #ifdef LKL_SMP
     t_wb_deferred_head_retains_guest_credit();
@@ -3677,6 +3991,17 @@ int main(void)
     t_flush_and_order();
     t_barrier_both_ways();
     t_random_batches();
+    t_hole_split_decision();
+    t_hole_seed_empty();
+    t_hole_failure_mid_run();
+    t_bfs_batch_holes();
+    t_bfs_partial_edges();
+    t_bfs_sync_retry();
+    t_bfs_sync_latch();
+    t_bfs_unavailable();
+    t_bfs_failed_batch_redo();
+    t_bfs_group_commit();
+    if (getenv("DEV_BLK_HOLE_BENCH")) t_hole_bench();
     t_concurrent_reads();
     t_read_only();
     t_bad_rings();

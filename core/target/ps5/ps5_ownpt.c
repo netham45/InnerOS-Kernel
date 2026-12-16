@@ -158,18 +158,61 @@ static ps5_u64 pte_with_access(ps5_u64 pte, unsigned acc)
     return n;
 }
 
+/* The CPU sets Accessed and Dirty itself and nothing here tracks either: a difference in those bits alone never makes a cached translation wrong. */
+#define OWN_PTE_CPUBITS (OWN_PTE_DIRTY | PS5_PTE_ACCESSED)
+
+/* What replacing the live entry `old` (non-zero) by `nw` (non-zero, built by leaf_pte, or 0 = cleared) does to a translation another CPU may have cached (PS5_CHG_*).  WIDEN is only an access gain on the same frame and the same
+ * attribute bits; losing any access, even while gaining another, is NARROW; anything else that differs (frame, V/U/PS/PWT/PCD/PAT, software bits) is FRAME. */
+static unsigned pte_change(ps5_u64 old, ps5_u64 nw)
+{
+    const ps5_u64 perm = PS5_PTE_RW | PS5_PTE_NX;
+    const int narrower = ((old & PS5_PTE_RW) != 0 && (nw & PS5_PTE_RW) == 0) || ((old & PS5_PTE_NX) == 0 && (nw & PS5_PTE_NX) != 0);
+    const int wider = ((old & PS5_PTE_RW) == 0 && (nw & PS5_PTE_RW) != 0) || ((old & PS5_PTE_NX) != 0 && (nw & PS5_PTE_NX) == 0);
+
+    if (nw == 0)
+        return PS5_CHG_CLEAR;
+    if ((old & PS5_PTE_V) == 0 || (old & PS5_PTE_U) == 0 || ((old ^ nw) & ~(perm | OWN_PTE_CPUBITS)) != 0)
+        return PS5_CHG_FRAME;
+    if (narrower)
+        return PS5_CHG_NARROW;
+    return wider ? PS5_CHG_WIDEN : PS5_CHG_DONLY;
+}
+
+/* The strongest kind in a set of PS5_CHG_* bits (CLEAR > FRAME > NARROW > WIDEN > DONLY > OTHER). */
+static unsigned chg_pick(unsigned seen)
+{
+    static const unsigned char order[] = { PS5_CHG_CLEAR, PS5_CHG_FRAME, PS5_CHG_NARROW, PS5_CHG_WIDEN, PS5_CHG_DONLY };
+    unsigned i;
+
+    for (i = 0; i < sizeof(order); i++)
+        if ((seen & (1u << order[i])) != 0)
+            return order[i];
+    return PS5_CHG_OTHER;
+}
+
+/* A rewrite that needs the all-CPU shootdown: a translation was removed, pointed elsewhere or lost access. */
+#define CHG_BROADCASTS(k) ((k) == PS5_CHG_CLEAR || (k) == PS5_CHG_FRAME || (k) == PS5_CHG_NARROW)
+
 static volatile ps5_u64 *pml4_of(const struct ps5_own *o)
 {
     return *(volatile ps5_u64 *const *)((char *)o->pmap + PS5_PMAP_PML4);
 }
 
-/* touched = translations really rewritten or cleared (0 for a table-free flush); the range handed to invalidate_range is counted apart as span (an unmap of a huge reservation or a release spans up to 512 GiB) */
-static void inval(void *pmap, ps5_u64 sva, ps5_u64 eva, ps5_u64 touched, unsigned kind, int dirty_only)
+/* touched = translations really rewritten or cleared (0 for a table-free flush); the range handed to invalidate_range is counted apart as span (an unmap of a huge reservation or a release spans up to 512 GiB).  chg = PS5_CHG_*;
+ * the CPUs the shootdown has to reach are those in pm_active (pmap+0x40), counted before the call. */
+static void inval(void *pmap, ps5_u64 sva, ps5_u64 eva, ps5_u64 touched, unsigned kind, unsigned chg)
 {
-    const ps5_u64 t0 = __builtin_ia32_rdtsc();
+    ps5_u64 active = __atomic_load_n((volatile u64a *)((char *)pmap + PS5_PMAP_ACTIVE_OFF), __ATOMIC_RELAXED);
+    unsigned fan = 0;
+    ps5_u64 t0;
 
+    while (active != 0) {                                   /* no popcount builtin: the core links without libgcc */
+        active &= active - 1;
+        fan++;
+    }
+    t0 = __builtin_ia32_rdtsc();
     ps5_mm_raw_get()->invalidate_range(pmap, sva, eva);
-    ps5_mm_stat_inval(kind, touched, (eva - sva) / PS5_OWN_PAGE_BYTES, __builtin_ia32_rdtsc() - t0, dirty_only);
+    ps5_mm_stat_inval(kind, chg, fan, touched, (eva - sva) / PS5_OWN_PAGE_BYTES, __builtin_ia32_rdtsc() - t0);
 }
 
 static int room(ps5_u32 need)
@@ -321,7 +364,7 @@ static void fl_flush(struct ps5_own *o, struct freelist *fl, ps5_u64 lo, ps5_u64
 
     if (fl->n == 0)
         return;
-    inval(o->pmap, lo, hi, 0, PS5_INVAL_OTHER, 0);
+    inval(o->pmap, lo, hi, 0, PS5_INVAL_OTHER, PS5_CHG_OTHER);
     for (i = 0; i < fl->n; i++) {
         ps5_ptres_page_put(fl->pa[i]);
         o->pages--;
@@ -375,7 +418,7 @@ static int drop_leaf(struct ps5_own *o, ps5_u64 w, struct freelist *fl, ps5_u64 
         return 0;
     (void)xchg0(p);
     count_down(tpa, 1);
-    inval(o->pmap, w, w + LEAF_2M, LEAF_2M / PS5_OWN_PAGE_BYTES, PS5_INVAL_OTHER, 0);
+    inval(o->pmap, w, w + LEAF_2M, LEAF_2M / PS5_OWN_PAGE_BYTES, PS5_INVAL_OTHER, PS5_CHG_CLEAR);
     prune(o, w, 2, fl, lo, hi);
     return 1;
 }
@@ -525,7 +568,7 @@ static void rollback(struct ps5_own *o, ps5_u64 va, unsigned done)
                 prune(o, a, 1, &fl, lo, hi);
         }
     }
-    inval(o->pmap, lo, hi, done, PS5_INVAL_OTHER, 0);
+    inval(o->pmap, lo, hi, done, PS5_INVAL_OTHER, PS5_CHG_OTHER);
     fl_flush(o, &fl, lo, hi);
 }
 
@@ -571,7 +614,7 @@ int ps5_own_map(struct ps5_own *o, ps5_u64 va, const ps5_u64 *pa, unsigned n, un
     if (err != 0 && done != 0)
         rollback(o, va, done);                              /* all or nothing */
     else if (err == 0) {
-        inval(o->pmap, va, va + (ps5_u64)n * PS5_OWN_PAGE_BYTES, n, PS5_INVAL_MAP, 0);
+        inval(o->pmap, va, va + (ps5_u64)n * PS5_OWN_PAGE_BYTES, n, PS5_INVAL_MAP, PS5_CHG_OTHER);
         ps5_mm_stat_edit(n, 0);
     }
     ps5_pte_group_unlock(o->pmap);
@@ -585,7 +628,7 @@ int ps5_own_set(struct ps5_own *o, ps5_u64 va, const ps5_u64 *pa, const unsigned
     struct freelist fl;
     ps5_u32 need;
     ps5_u64 ptpa, w, lo = va & ~(LEAF_2M - 1), hi = (va + (ps5_u64)n * PS5_OWN_PAGE_BYTES + LEAF_2M - 1) & ~(LEAF_2M - 1);
-    unsigned i, changed = 0, present_changed = 0, present_real = 0;
+    unsigned i, changed = 0, bcast = 0, seen = 0;
     int err;
 
     if (pa == 0 || acc == 0 || n == 0 || !in_range(o, va, (ps5_u64)n * PS5_OWN_PAGE_BYTES))
@@ -621,8 +664,8 @@ int ps5_own_set(struct ps5_own *o, ps5_u64 va, const ps5_u64 *pa, const unsigned
                 count_down(ptpa, 1);
                 o->ptes--;
                 changed++;
-                present_changed++;
-                present_real++;
+                bcast++;
+                seen |= 1u << PS5_CHG_CLEAR;
                 c = count_of(ptpa);
                 if (c != 0 && *c == 0)
                     prune(o, a, 1, &fl, lo, hi);
@@ -633,9 +676,11 @@ int ps5_own_set(struct ps5_own *o, ps5_u64 va, const ps5_u64 *pa, const unsigned
         if (old == nw)
             continue;
         if (old != 0) {
-            present_changed++;
-            if ((old ^ nw) & ~OWN_PTE_DIRTY)
-                present_real++;                             /* more than the Dirty bit differs: the translation CPUs hold is really stale */
+            const unsigned k = pte_change(old, nw);
+
+            seen |= 1u << k;
+            if (CHG_BROADCASTS(k))
+                bcast++;
         } else {
             count_up(ptpa);
             o->ptes++;
@@ -643,8 +688,17 @@ int ps5_own_set(struct ps5_own *o, ps5_u64 va, const ps5_u64 *pa, const unsigned
         st(s, nw);
         changed++;
     }
-    if (present_changed != 0)                               /* a translation a CPU may hold was replaced or cleared */
-        inval(o->pmap, va, va + (ps5_u64)n * PS5_OWN_PAGE_BYTES, changed, PS5_INVAL_SLOTS, present_real == 0);
+    if (bcast != 0) {                                       /* a translation a CPU may hold was removed, pointed elsewhere or lost access: every CPU that runs the pmap must drop it */
+        inval(o->pmap, va, va + (ps5_u64)n * PS5_OWN_PAGE_BYTES, changed, PS5_INVAL_SLOTS, chg_pick(seen));
+    } else if (seen != 0) {                                 /* only access gained on the same frame, or the CPU-owned A/D bits: a stale narrower entry elsewhere takes one fault that finds the PTE already fine
+                                                             * (mm_fault.inc) and AMD does not even fault; this CPU drops its own copy */
+        const struct ps5_mm_raw *r = ps5_mm_raw_get();
+        int local = 0;
+
+        if ((seen & (1u << PS5_CHG_WIDEN)) != 0 && r->invalidate_local != 0)
+            local = r->invalidate_local(o->pmap, va, va + (ps5_u64)n * PS5_OWN_PAGE_BYTES);
+        ps5_mm_stat_inval_skip(chg_pick(seen), local);
+    }
     fl_flush(o, &fl, lo, hi);
     if (changed != 0)
         ps5_mm_stat_edit(changed, 0);
@@ -748,7 +802,7 @@ ps5_u64 ps5_own_unmap(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes)
             a = w_end;
         }
         if (cleared != 0) {
-            inval(o->pmap, va, end, cleared, PS5_INVAL_UNMAP, 0);
+            inval(o->pmap, va, end, cleared, PS5_INVAL_UNMAP, PS5_CHG_CLEAR);
             ps5_mm_stat_edit((unsigned)cleared, 0);
         }
         fl_flush(o, &fl, lo, hi);
@@ -762,6 +816,7 @@ static int prot_range(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes, unsigned pro
 {
     struct freelist fl;
     ps5_u64 a, end = va + bytes, changed = 0, lo = va & ~(LEAF_2M - 1), hi = (end + LEAF_2M - 1) & ~(LEAF_2M - 1);
+    unsigned chgset = 0;
     int err;
 
     fl.n = 0;
@@ -787,7 +842,7 @@ static int prot_range(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes, unsigned pro
             }
             if ((e & PS5_PTE_PS) != 0) {                    /* a PROTECT touching a leaf drops it whole */
                 if (drop_leaf(o, a & ~(LEAF_2M - 1), &fl, lo, hi))
-                    changed++;
+                    changed++, chgset |= 1u << PS5_CHG_CLEAR;
                 a = (a | (LEAF_2M - 1)) + 1;
                 continue;
             }
@@ -814,7 +869,7 @@ static int prot_range(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes, unsigned pro
                             if (xchg0(q) != 0) {
                                 count_down(ptpa, 1);
                                 o->ptes--;
-                                changed++;
+                                changed++, chgset |= 1u << PS5_CHG_CLEAR;
                             }
                             break;
                         }
@@ -822,7 +877,7 @@ static int prot_range(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes, unsigned pro
                         if (n == old)
                             break;
                         if (__atomic_compare_exchange_n((volatile u64a *)q, &old, n, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-                            changed++;
+                            changed++, chgset |= 1u << pte_change(old, n);
                             break;
                         }                                       /* the CPU set accessed/dirty meanwhile: retry on the fresh value */
                     }
@@ -833,7 +888,7 @@ static int prot_range(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes, unsigned pro
             }
         }
         if (changed != 0) {
-            inval(o->pmap, va, end, changed, PS5_INVAL_PROT, 0);
+            inval(o->pmap, va, end, changed, PS5_INVAL_PROT, chg_pick(chgset));
             ps5_mm_stat_edit((unsigned)changed, 0);
         }
         fl_flush(o, &fl, lo, hi);
@@ -925,7 +980,7 @@ int ps5_own_release(struct ps5_own *o)
         slot = anchor_slot(o);
         (void)xchg0(slot);
     }
-    inval(o->pmap, o->base, o->base + o->span, 0, PS5_INVAL_OTHER, 0);             /* before a single page of the subtree can be handed to anyone else */
+    inval(o->pmap, o->base, o->base + o->span, 0, PS5_INVAL_OTHER, PS5_CHG_OTHER);             /* before a single page of the subtree can be handed to anyone else */
     foreign = free_tree(o->top_pa, o->level - 1);
     ps5_pte_group_unlock(o->pmap);
     o->pmap = 0;
@@ -1078,7 +1133,7 @@ unsigned ps5_own_as_evict(void *pmap, ps5_u64 avoid, ps5_u64 *cursor)
                     continue;
                 (void)xchg0(&pdp[k]);
                 count_down(o.top_pa, 1);
-                inval(pmap, gib, gib + PS5_OWN_WINDOW_BYTES, 0, PS5_INVAL_OTHER, 0);
+                inval(pmap, gib, gib + PS5_OWN_WINDOW_BYTES, 0, PS5_INVAL_OTHER, PS5_CHG_OTHER);
                 free_tree(e & PS5_PTE_FRAME, 2);
                 if (cursor != 0)
                     *cursor = gib + PS5_OWN_WINDOW_BYTES >= (1ull << 47) ? 0 : gib + PS5_OWN_WINDOW_BYTES;

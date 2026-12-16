@@ -72,7 +72,9 @@ static struct {
 static lkl_u32 ww_seen_next;
 static void ww_runq(lkl_u64 tsc_unused);
 
-static const char *const ww_kind[] = { "?", "word_lost", "timer_late", "mutex_lost", "sem_owed", "sem_granted" };
+static const char *const ww_kind[] = { "?", "word_lost", "timer_late", "mutex_lost", "sem_owed", "sem_granted", "sleeper" };
+/* V1 (dev/dev_virtio.c): weak so a host test of this file links without the device layer. */
+extern void dev_virtio_vq_watch(int summary) __attribute__((weak));
 
 #if LKL_TARGET_TD_SCHED_PROBE
 /* The scheduler state of one thread of a SEM_GRANTED finding (the recipient that never ran, the thread that granted to it): is it queued behind something better, and on which CPU? */
@@ -99,7 +101,7 @@ ww_emit(const struct lkl_host_wd_event *e, void *arg)
     if (e->kind == LKL_HOST_WD_SEM_GRANTED)
         rs = lkl_host_thread_runstate(e->td);       /* 1 asleep (the wakeup(9) never ran it), 2/3 runnable (the host never scheduled it), 4 on a CPU */
     lkl_printf("ps5: wakewd %s l=%u tid=%u %.15s obj=%llx age=%llu a=%llx b=%llx sg=%llu/%u/%llx rs=%d\n",
-               e->kind < 6 ? ww_kind[e->kind] : ww_kind[0], e->level, e->tid, e->name, (unsigned long long)e->obj,
+               e->kind < 7 ? ww_kind[e->kind] : ww_kind[0], e->level, e->tid, e->name, (unsigned long long)e->obj,
                (unsigned long long)(e->age_ns / 1000000ull), (unsigned long long)e->a, (unsigned long long)e->b,
                (unsigned long long)(e->sig_age_ns / 1000000ull), e->sig_n, (unsigned long long)(unsigned long)e->sig_td, rs);
 #if LKL_TARGET_TD_SCHED_PROBE
@@ -128,6 +130,9 @@ ww_beat(lkl_u64 now_ns)
                (unsigned long long)s->scans, (unsigned long long)s->passes, s->armed_now, (unsigned long long)(s->max_age_ns / 1000000ull),
                (unsigned long long)s->events, (unsigned long long)s->deferred, (unsigned long long)s->word_lost, (unsigned long long)s->timer_late,
                (unsigned long long)s->mutex_lost, (unsigned long long)s->sem_owed, (unsigned long long)s->sem_granted);
+    lkl_printf("ps5: wakewd sleepers hist=%u/%u/%u/%u/%u oldest_ms=%llu tid=%u kind=%u obj=%llx name=%.15s ladder_ev=%llu\n",
+               s->age_hist[0], s->age_hist[1], s->age_hist[2], s->age_hist[3], s->age_hist[4], (unsigned long long)(s->oldest_age_ns / 1000000ull),
+               s->oldest_tid, s->oldest_kind, (unsigned long long)s->oldest_obj, s->oldest_name, (unsigned long long)s->sleeper_events);
 }
 
 /* One tick (the thread body without its sleep, so a host test can drive it with a clock of its own). */
@@ -157,6 +162,8 @@ ww_tick(lkl_u64 now_ns, lkl_u64 tsc)
     sc.max_events = WW_EVENTS;
     sc.emit = ww_emit;
     lkl_host_wake_watch(&sc, &ww.st);
+    if (dev_virtio_vq_watch != 0)               /* V1: lost kick / lost completion on every virtqueue, on this independent thread */
+        dev_virtio_vq_watch(now_ns - ww.beat_ns >= WW_BEAT_NS);
     if (++ww.rq_tick >= 4u) {                   /* once a second */
         ww.rq_tick = 0;
         ww_runq(tsc);

@@ -388,6 +388,8 @@ static int op_reset(void *arg, unsigned cf)
     return e;
 }
 
+extern lkl_u32 lkl_proc_kproc_pid(void) __attribute__((weak));       /* core/proc/proc_core.c */
+
 static void life_fill(struct lkl_ctl_lifecycle_args *a, lkl_u32 st)
 {
     struct lkl_core_counts c;
@@ -403,6 +405,7 @@ static void life_fill(struct lkl_ctl_lifecycle_args *a, lkl_u32 st)
     a->ncallout = c.ncallout;
     a->nupcall = c.nupcall;
     a->nin_blob = nin;
+    a->kproc_pid = lkl_proc_kproc_pid != 0 ? lkl_proc_kproc_pid() : 0;
     a->mem_wired_bytes = c.wired_bytes;
     a->unload_ok = okstate && nin == 0 && !c.nproc_vec && !c.nkthread && !c.ncallout &&
                    !c.nupcall && !c.wired_bytes;

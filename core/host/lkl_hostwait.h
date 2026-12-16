@@ -29,8 +29,8 @@ struct lkl_hw_slot {
 struct lkl_hw_pub {
     lkl_u32 on;                     /* the sampler is running (set/cleared by ps5_hostwait.c) */
     lkl_u32 pad;
-    lkl_u64 calls[LKL_HW_OPS];      /* host calls entered per op since the window began */
-    lkl_u64 host_tsc[LKL_HW_OPS];   /* cycles spent inside them */
+    lkl_u64 calls[LKL_HW_OPS];      /* host calls that finished per op since the window began (counted at leave, with their time) */
+    lkl_u64 host_tsc[LKL_HW_OPS];   /* cycles those calls spent inside the host call */
     lkl_u64 lost;                   /* entries that found every slot taken */
     struct lkl_hw_slot slot[LKL_HW_SLOTS];
 };
@@ -53,7 +53,6 @@ static inline int lkl_hw_enter(unsigned op, void *td)
         __atomic_store_n(&s->td, (lkl_u64)(unsigned long)td, __ATOMIC_RELAXED);
         __atomic_store_n(&s->op, op, __ATOMIC_RELAXED);
         __atomic_store_n(&s->seq, s->seq + 1u, __ATOMIC_RELEASE);
-        __atomic_fetch_add(&lkl_hw_pub.calls[op], 1, __ATOMIC_RELAXED);
         return (int)n;
     }
     __atomic_fetch_add(&lkl_hw_pub.lost, 1, __ATOMIC_RELAXED);
@@ -69,6 +68,7 @@ static inline void lkl_hw_leave(int slot)
         return;
     s = &lkl_hw_pub.slot[slot];
     t = __builtin_ia32_rdtsc();
+    __atomic_fetch_add(&lkl_hw_pub.calls[s->op], 1, __ATOMIC_RELAXED);
     if (t >= s->tsc)
         __atomic_fetch_add(&lkl_hw_pub.host_tsc[s->op], t - s->tsc, __ATOMIC_RELAXED);
     __atomic_store_n(&s->seq, s->seq + 1u, __ATOMIC_RELEASE);

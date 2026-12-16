@@ -18,6 +18,7 @@ void lkl_target_ram_unmap(unsigned long long kva, unsigned long long bytes) { (v
 int lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva) { (void)bytes; (void)kva; return 1; }
 void lkl_target_ram_revoke(void) {}
 int lkl_target_ram_give_back(void) { return 0; }
+void lkl_target_ram_unmap_done(void) {}
 void lkl_target_ram_quiesce_begin(void) {}
 int lkl_target_ram_quiesce(void) { return 0; }
 void lkl_target_stats_line(void) {}

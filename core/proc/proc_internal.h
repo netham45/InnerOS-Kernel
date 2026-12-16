@@ -191,6 +191,7 @@ void  proc_unbind_event(void) VEC_HIDDEN;                     /* an exited endpo
 void  proc_bump_exit_gen(void) VEC_HIDDEN;                    /* wake WAIT sleepers */
 void  proc_pr_put(struct lkl_eproc *pr) VEC_HIDDEN;           /* drop one reference; the last one destroys the projectors and frees the record */
 void  proc_vp_drop(struct lkl_eproc *pr) VEC_HIDDEN;          /* detach + destroy the process' projectors */
+void  proc_pf_cursor_slice(lkl_u32 total, lkl_u32 *cursor, lkl_u32 cap, lkl_u32 *start, lkl_u32 *n) VEC_HIDDEN;   /* profiler's rotating endpoint cursor */
 void  proc_vp_retire_old(struct lkl_vmproj **slot) VEC_HIDDEN; /* same for one slot; *slot kept when still busy */
 /* g.lock and the other BSD mutexes of this module. */
 void *proc_mtx_alloc(const char *name) VEC_HIDDEN;      /* zeroed sizeof_mtx storage + mtx_init MTX_DEF; NULL on ENOMEM */

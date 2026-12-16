@@ -23,6 +23,9 @@ void ps5_tables_build(const struct ps5_bases *bases, struct lkl_kimports *imp, s
  * A disagreement marks the readiness layout absent (native poll fallback). */
 int ps5_tables_verify_ready_layout(struct lkl_kabi *abi, const ps5_u8 *sopoll,
                                     ps5_u64 mapped_length);
+/* Compare the live bytes of Sony's BFS bitmap sync (ps5.func.bfs_fbc_sync) with the masked signature the recipe was written against (identical on 10.60 and 13.60).  A mismatch,
+ * or code == NULL, clears imp->bfs_fbc_sync (the core then keeps the one-block-per-host-call split).  Returns 1 when the import stays bound. */
+int ps5_tables_verify_bfs_sync(struct lkl_kimports *imp, const ps5_u8 *code, ps5_u64 mapped_length);
 /* Names of the required imports that are bound to a refusal thunk; returns the count, copies up to `max` names. */
 ps5_u32 ps5_tables_refused(const struct lkl_kimports *imp, const char **names, ps5_u32 max);
 /* Count of calls a refusal thunk has swallowed (diagnostics; stays 0 in stages <= 2). */

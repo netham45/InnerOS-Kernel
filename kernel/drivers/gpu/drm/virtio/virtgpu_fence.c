@@ -30,6 +30,8 @@
 #include "virtgpu_drv.h"
 #include "virtgpu_pf.h"
 
+static void diag_max64(atomic64_t *v, u64 x);
+
 #define to_virtio_gpu_fence(x) \
 	container_of(x, struct virtio_gpu_fence, f)
 
@@ -121,6 +123,7 @@ void virtio_gpu_fence_emit(struct virtio_gpu_device *vgdev,
 	dma_fence_get(&fence->f);
 	list_add_tail(&fence->node, &drv->fences);
 	fence->emit_ns = ktime_get_ns();
+	atomic64_inc(&virtio_gpu_diag.fences_emitted);
 	/* under drv->lock: teardown clears fence_wd_ready under the same lock before cancel_delayed_work_sync, so no enqueue can follow the cancel */
 	if (READ_ONCE(vgdev->fence_wd_ready))
 		queue_delayed_work(system_unbound_wq, &vgdev->fence_wd, msecs_to_jiffies(100));
@@ -153,6 +156,7 @@ void virtio_gpu_fence_event_process(struct virtio_gpu_device *vgdev,
 			continue;
 
 		signaled = curr;
+		diag_max64(&virtio_gpu_diag.fence_age_max_ns, ktime_get_ns() - signaled->emit_ns);
 
 		/*
 		 * Signal any fences with a strictly smaller sequence number
@@ -242,6 +246,76 @@ void virtio_gpu_fence_wd_func(struct work_struct *work)
 		}
 		rcu_read_unlock();
 	}
+	virtio_gpu_diag_line(vgdev, false);
 	if (live && READ_ONCE(vgdev->fence_wd_ready))
 		queue_delayed_work(system_unbound_wq, &vgdev->fence_wd, msecs_to_jiffies(50));
+}
+
+struct virtio_gpu_diag virtio_gpu_diag;
+
+#define VIRTIO_GPU_DIAG_PERIOD_NS	(15ULL * NSEC_PER_SEC)
+
+static void diag_max64(atomic64_t *v, u64 x)
+{
+	s64 old = atomic64_read(v);
+
+	while (old < (s64)x && !atomic64_try_cmpxchg_relaxed(v, &old, x))
+		;
+}
+
+u64 virtio_gpu_diag_ring_wait_begin(atomic_t *waiters, atomic64_t *waits)
+{
+	atomic_inc(waiters);
+	atomic64_inc(waits);
+	return ktime_get_ns();
+}
+
+void virtio_gpu_diag_ring_wait_end(atomic_t *waiters, u64 start_ns)
+{
+	atomic_dec(waiters);
+	diag_max64(&virtio_gpu_diag.ring_wait_max_ns, ktime_get_ns() - start_ns);
+}
+
+/*
+ * One line of guest-side virtio-gpu state, at most every 15 s (or when forced): unsignalled fences and their ages, GEM objects against the core's blobs_live, and the ring-space
+ * waiters.  Called from the fence watchdog (runs every 50 ms while any fence is live, so a stuck fence keeps the line flowing) and from object creation (so it also prints
+ * while no fence is outstanding).  Slow paths only; the list walk is under the same lock the watchdog already takes.
+ *   ps5: vgpu fences live=N oldest_ms=M flip_live=N flip_oldest_ms=M emitted=N age_max_ms=M gem live=N mib=M created=N freed=N ctrlq free=F/NUM waiters=W waits=N cursorq waiters=W waits=N wait_max_ms=M
+ */
+void virtio_gpu_diag_line(struct virtio_gpu_device *vgdev, bool force)
+{
+	struct virtio_gpu_diag *d = &virtio_gpu_diag;
+	struct virtio_gpu_fence_driver *drv = &vgdev->fence_drv;
+	u64 now = ktime_get_ns(), last = atomic64_read(&d->last_line_ns), oldest = 0, flip_oldest = 0;
+	unsigned int live = 0, flip_live = 0;
+	struct virtio_gpu_fence *f;
+	unsigned long flags;
+
+	if (!force && (now - last < VIRTIO_GPU_DIAG_PERIOD_NS || atomic64_cmpxchg(&d->last_line_ns, last, now) != last))
+		return;
+	if (force)
+		atomic64_set(&d->last_line_ns, now);
+
+	spin_lock_irqsave(&drv->lock, flags);
+	list_for_each_entry(f, &drv->fences, node) {
+		u64 age = now - f->emit_ns;
+
+		live++;
+		oldest = max(oldest, age);
+		if (f->is_flip) {
+			flip_live++;
+			flip_oldest = max(flip_oldest, age);
+		}
+	}
+	spin_unlock_irqrestore(&drv->lock, flags);
+	diag_max64(&d->fence_age_max_ns, oldest);
+
+	pr_info("ps5: vgpu fences live=%u oldest_ms=%llu flip_live=%u flip_oldest_ms=%llu emitted=%lld age_max_ms=%lld gem live=%d mib=%lld created=%lld freed=%lld ctrlq free=%u/%u waiters=%d waits=%lld cursorq waiters=%d waits=%lld wait_max_ms=%lld\n",
+		live, oldest / NSEC_PER_MSEC, flip_live, flip_oldest / NSEC_PER_MSEC, atomic64_read(&d->fences_emitted),
+		atomic64_read(&d->fence_age_max_ns) / NSEC_PER_MSEC,
+		atomic_read(&d->gem_live), atomic64_read(&d->gem_bytes) >> 20, atomic64_read(&d->gem_created), atomic64_read(&d->gem_freed),
+		READ_ONCE(vgdev->ctrlq.vq->num_free), virtqueue_get_vring_size(vgdev->ctrlq.vq),
+		atomic_read(&d->ctrlq_waiters), atomic64_read(&d->ctrlq_waits),
+		atomic_read(&d->cursorq_waiters), atomic64_read(&d->cursorq_waits),
+		atomic64_read(&d->ring_wait_max_ns) / NSEC_PER_MSEC);
 }

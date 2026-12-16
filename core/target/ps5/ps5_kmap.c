@@ -108,16 +108,61 @@ int ps5_kmap_map(ps5_u64 kva, const ps5_u64 *pa, unsigned n)
     return e;
 }
 
+/* Counters of ps5_kmap_unmap (the 15 s stats line "kmap-unmap"): every Linux pte_clear of a hosted alias is one call of one page, each ending in a synchronous all-CPU invalidate under the kernel pmap lock.  Updated outside the lock. */
+static struct {
+    ps5_u64 calls, pages, cleared, single, cycles, max_cycles, if_off;
+} kst;
+
+static int intr_enabled(void)
+{
+    ps5_u64 f;
+
+    __asm__ volatile("pushfq; popq %0" : "=r"(f));
+    return (f & 0x200) != 0;
+}
+
+void ps5_kmap_stats_get(struct ps5_kmap_stats *out)
+{
+    out->unmap_calls = __atomic_load_n(&kst.calls, __ATOMIC_RELAXED);
+    out->unmap_pages = __atomic_load_n(&kst.pages, __ATOMIC_RELAXED);
+    out->unmap_cleared = __atomic_load_n(&kst.cleared, __ATOMIC_RELAXED);
+    out->unmap_single = __atomic_load_n(&kst.single, __ATOMIC_RELAXED);
+    out->unmap_cycles = __atomic_load_n(&kst.cycles, __ATOMIC_RELAXED);
+    out->unmap_max_cycles = __atomic_load_n(&kst.max_cycles, __ATOMIC_RELAXED);
+    out->unmap_if_off = __atomic_load_n(&kst.if_off, __ATOMIC_RELAXED);
+}
+
+static void kst_note(ps5_u64 pages, ps5_u64 cleared, ps5_u64 cycles, int if_off)
+{
+    ps5_u64 m = __atomic_load_n(&kst.max_cycles, __ATOMIC_RELAXED);
+
+    __atomic_fetch_add(&kst.calls, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&kst.pages, pages, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&kst.cleared, cleared, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&kst.cycles, cycles, __ATOMIC_RELAXED);
+    if (pages == 1)
+        __atomic_fetch_add(&kst.single, 1, __ATOMIC_RELAXED);
+    if (if_off)
+        __atomic_fetch_add(&kst.if_off, 1, __ATOMIC_RELAXED);
+    while (cycles > m && !__atomic_compare_exchange_n(&kst.max_cycles, &m, cycles, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+}
+
 ps5_u64 ps5_kmap_unmap(ps5_u64 kva, ps5_u64 bytes)
 {
     void *kpmap = ps5_mm_raw_get()->kernel_pmap;
-    ps5_u64 a, cleared = 0;
+    ps5_u64 a, cleared = 0, t0;
+    int invalidated = 0;
+    const int if_off = !intr_enabled();      /* the all-CPU invalidate (0x829de0) takes the interrupts-disabled branch to ud2: count a caller that would reach it that way */
 
     if (!range_ok(kva, bytes))
         return 0;
-    /* The PTEs go in chunks of one page-table page, so no lock hold covers a whole multi-GiB arena; the range is invalidated on every CPU once, before this returns (the caller frees the frames only after). */
+    t0 = __builtin_ia32_rdtsc();
+    /* The PTEs go in chunks of one page-table page, so no lock hold covers a whole multi-GiB arena; the range is invalidated on every CPU once, before this returns (the caller frees the frames only after).  A range
+     * inside one page-table page (every Linux pte_clear of a hosted alias: one page) clears and invalidates under ONE lock hold. */
     for (a = kva; a < kva + bytes; ) {
         const ps5_u64 chunk_end = (a | (KMAP_LEAF_2M - 1)) + 1 < kva + bytes ? (a | (KMAP_LEAF_2M - 1)) + 1 : kva + bytes;
+        const ps5_u64 first = a;
 
         kpmap_lock(kpmap);
         for (; a < chunk_end; a += PS5_KMAP_PAGE) {
@@ -126,14 +171,20 @@ ps5_u64 ps5_kmap_unmap(ps5_u64 kva, ps5_u64 bytes)
             if (pte != 0 && __atomic_exchange_n((volatile u64a *)pte, 0, __ATOMIC_SEQ_CST) != 0)
                 cleared++;
         }
+        if (first == kva && chunk_end == kva + bytes && cleared != 0) {
+            ps5_mm_raw_get()->invalidate_range(kpmap, kva, kva + bytes);
+            invalidated = 1;
+        }
         kpmap_unlock(kpmap);
     }
-    if (cleared != 0) {
+    if (cleared != 0 && !invalidated) {
         kpmap_lock(kpmap);
         ps5_mm_raw_get()->invalidate_range(kpmap, kva, kva + bytes);
         kpmap_unlock(kpmap);
-        ps5_mm_stat_edit((unsigned)cleared, 1);
     }
+    if (cleared != 0)
+        ps5_mm_stat_edit((unsigned)cleared, 1);
+    kst_note(bytes / PS5_KMAP_PAGE, cleared, __builtin_ia32_rdtsc() - t0, if_off);
     return cleared;
 }
 

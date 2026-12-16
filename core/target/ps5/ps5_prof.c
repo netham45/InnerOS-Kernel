@@ -95,6 +95,7 @@ extern int lkl_cpu_get(void);
 extern char __core_text_start[] LKL_HIDDEN, __core_code_end[] LKL_HIDDEN;        /* blob-ps5.lds: the code range */
 extern void ps5_ft_stats_line(void);       /* ps5_ft_stats.c: the function timers (strong: a build that drops the file must fail to link, not silently print nothing) */
 extern void dev_blk_profile_line(void);    /* dev_blk.c: per-disk write/dispatch/host-call aggregates, FT profiling group */
+extern void dev_blk_wlog_tick(void);       /* dev_blk.c: seal and print each disk's `blk wlog` line once it is 1 s old (the idle wait below is capped at 500 ms for it) */
 extern void ps5_mw_stats_line(void);       /* ps5_mw_stats.c: the missed-wake table (same) */
 
 #define WINDOW_NS     60000000000ull
@@ -1221,6 +1222,8 @@ static void sampler(void *unused)
             uint64_t ticks = PF_PERIOD_TSC - phase;
             uint64_t delay = ticks * 1000000ULL / PF_TSC_KHZ;
 
+            if (delay > 500000000ULL)
+                delay = 500000000ULL;
             r = host_wait_ne_timed(&P.stop, 0, delay > 1000000 ? delay : 1000000);
         } else if (pf_active) {
             uint64_t t = lkl_pf_now_ns();
@@ -1241,6 +1244,7 @@ static void sampler(void *unused)
 
         if (r != 2)                         /* stop requested, or the core is DEAD */
             break;
+        dev_blk_wlog_tick();
         if (lkl_ld32(&lkl_keep.state) != LKL_STATE_RUNNING)
             continue;
 #if defined(LKL_PF) && LKL_PF

@@ -10,7 +10,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNEL = Path.home() / 'ps5_kernel/kernel_1060.bin'
-STOCK = {0x80333f: 'e86ce4ffff0f0b', 0xaff5e0: '554889e5beff0000005de9', 0x802be0: '554889e541574156535089f3e8', 0x42ce46: 'e855838600'}
+STOCK = {0x80333f: 'e86ce4ffff0f0b', 0xaff5e0: '554889e5beff0000005de9', 0x802be0: '554889e541574156535089f3e8', 0x42ce46: 'e855838600',
+         0x802ffe: 'e85dfa2300', 0x8030c2: 'e85957adff', 0x8030cc: 'e8bf56adff'}
 
 
 class PanicDiagHost(unittest.TestCase):
@@ -33,8 +34,7 @@ class PanicDiagHost(unittest.TestCase):
         img = KERNEL.read_bytes()
         for off, hexbytes in STOCK.items():
             self.assertEqual(img[off:off + len(hexbytes) // 2].hex(), hexbytes, hex(off))
-        for hole in (0x24230, 0x24260):
-            self.assertEqual(img[hole:hole + 0x20], b"\xcc" * 0x20, hex(hole))
+        self.assertEqual(img[0x24030:0x244b0], b"\xcc" * 0x480, 'landing pad hole')
 
 
 if __name__ == '__main__':

@@ -17427,6 +17427,28 @@
       ]
     },
     {
+      "id": "ps5.func.bfs_fbc_sync",
+      "kind": "func",
+      "space": "text",
+      "value": "0x8aeb20",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_stage.c",
+          "line": 881,
+          "symbol": "PS5_FW_PS5_FUNC_BFS_FBC_SYNC"
+        },
+        {
+          "path": "core/target/ps5/ps5_tables.c",
+          "line": 409,
+          "symbol": "bfs_fbc_sync"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Sony BFS int bfs_fbc_sync(fs|NULL): writes every dirty free-block-bitmap cache (bfs_sync 0xcaa20b, single-block write 0xc4b3f2); the core calls it after batch host writes (dev_blk_file.c). 13.60: 0x8a8040."
+    },
+    {
       "id": "ps5.func.bridgenet_dofileread",
       "kind": "func",
       "space": "text",

@@ -56,6 +56,7 @@ from itertools import groupby
 
 from . import native, pftrace as pb, viewspec
 from .pftrace import varint
+from .overview import drop_share
 from .records import kind_mode_names
 from .store import REC_COLUMNS, REC_EXT, REC_TYPES, Store
 
@@ -433,6 +434,10 @@ class Exporter:
         if self.whole:
             self.R0, self.R1 = -(1 << 62), 1 << 62       # records: no trimming
             self.E0, self.E1 = self.origin, self.T1 + NS_S
+            ev_ts = [e['t_guest_ns'] for e in self.store.events() if isinstance(e['t_guest_ns'], int)]
+            if ev_ts:                                    # launch / session-end / pre-window events stay inside
+                self.E0, self.E1 = min(self.E0, min(ev_ts)), max(self.E1, max(ev_ts) + 1)
+                self.origin = self.E0
         else:
             self.win_range = viewspec.window_range(self.path, self.T0, self.T1)
             if self.win_range is None:
@@ -685,6 +690,8 @@ class Exporter:
                 u = lay.cpu_counter(pk, cpu_comm[pk])
                 self.used.add(u)
                 self.parts.append(ev_packet(max(0, t - origin), T_COUNTER + UUID + varint(u) + DBL + pack_d(s * 100.0 / d)))
+                # terminating sample: a counter is a step function, so without it the value would hold until the next window
+                self.parts.append(ev_packet(max(0, t + d - origin), T_COUNTER + UUID + varint(u) + DBL + pack_d(0.0)))
         self.coverage(wid)
         self.rows_out += self.wcount
         return self.wcount
@@ -715,8 +722,9 @@ class Exporter:
                                      [ann_int('win', wid)])
                 continue
             anns = [ann_int('win', wid)] + [ann_int(f, r[f]) for f in COVERAGE_FIELDS]
-            if r['declared'] > 0:
-                anns.append(ann_dbl('drop_share', r['dropped'] / r['declared']))
+            share = drop_share(r['dropped'], max(r['declared'], 0))
+            if share is not None:
+                anns.append(ann_dbl('drop_share', share))
             self.named_slice(self.cov_slot(L), r['t0_guest_ns'] - self.origin,
                              r['t1_guest_ns'] - r['t0_guest_ns'], r['state'], anns)
 
@@ -855,7 +863,7 @@ class Exporter:
                 recv = sum(r['received'] for r in rows if r['declared'] > 0)
                 drop = sum(r['dropped'] for r in rows)
                 out[layer] = {'windows': len(rows), 'declared': decl, 'received': recv, 'dropped': drop,
-                              'drop_share': (drop / decl) if decl else None,
+                              'drop_share': drop_share(drop, decl),
                               'states': dict(Counter(r['state'] for r in rows))}
         return out
 

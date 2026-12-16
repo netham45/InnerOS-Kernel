@@ -22,6 +22,9 @@ int lkl_printf(const char *fmt, ...)
     return (int)n;
 }
 void lkl_host_threads_each(void (*fn)(void *, const char *, int, void *), void *arg) { (void)fn; (void)arg; }
+static char pin_proc;
+void *lkl_host_thread_pin(void *td) { return td ? &pin_proc : NULL; }   /* ps5_pri.c's rescue path: the process of a live thread, held */
+void lkl_host_thread_unpin(void *proc) { (void)proc; }
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)

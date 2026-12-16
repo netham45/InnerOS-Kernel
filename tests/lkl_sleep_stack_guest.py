@@ -36,21 +36,22 @@ def check_pipe_reader(knob):
             else:
                 raise AssertionError(f'{pid} never blocked in read')
 
-            # A first read can race switch-out or fail to acquire pi_lock.
+            # A first read can race switch-out or fail to acquire pi_lock.  Without the full capture schedule()'s own six return addresses (twelve with hung-task
+            # detection) still resolve wchan and the stack of a sleeping task: that is what a hung-task report prints in production.
             while True:
                 wchan = (proc / 'wchan').read_text().strip()
                 stack = (proc / 'stack').read_text()
-                if (not enabled or (wchan != '0' and 'pipe_read' in stack) or
-                        time.monotonic() >= deadline):
+                if (wchan != '0' and 'pipe_read' in stack) or time.monotonic() >= deadline:
                     break
                 time.sleep(0.005)
             print(f'collect={enabled} tid={pid} wchan={wchan}\n{stack}')
+            assert wchan == 'pipe_read', wchan
+            assert 'pipe_read' in stack, stack
             if enabled:
-                assert wchan == 'pipe_read', wchan
-                assert 'pipe_read' in stack and 'ksys_read' in stack, stack
+                assert 'ksys_read' in stack, stack      # the full capture reaches the syscall
                 assert len(stack.splitlines()) <= 8, stack
             else:
-                assert wchan == '0' and not stack, (wchan, stack)
+                assert len(stack.splitlines()) <= 12, stack
             if i + 1 < len(modes):
                 knob.write_text(f'{modes[i + 1]}\n')
             os.write(write_fd, b'x')

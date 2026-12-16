@@ -130,8 +130,10 @@ struct thread_struct {
 	u8 exit_stage;
 	/* The innermost return addresses of the last schedule() and, with the diagnostic knob, the TSC at which the task entered it (census
 	 * blocked_since_ms).  Plain stores by the task itself.  KCFLAGS=-DLKL_SLEEP_DIAG=1 (default OFF: it adds work to every context switch) keeps
-	 * twelve frames and the timestamp; without it six frames as before and no timestamp. */
-#ifdef LKL_SLEEP_DIAG
+	 * twelve frames and the timestamp.  Hung-task detection also keeps twelve frames and no timestamp: they are the stack a hung-task report, /proc/<pid>/stack
+	 * and wchan print for a task asleep without the full capture (kernel/arch/lkl/kernel/stacktrace.c lkl_sleep_chain); the six extra frames cost a few
+	 * loads per schedule().  Otherwise six frames and no timestamp. */
+#if defined(LKL_SLEEP_DIAG) || defined(CONFIG_DETECT_HUNG_TASK)
 #define LKL_SLEEP_PC_N 12
 #else
 #define LKL_SLEEP_PC_N 6

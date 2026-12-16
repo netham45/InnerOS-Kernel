@@ -850,8 +850,8 @@ static int status(void)
 
     if (control(LKL_CTL_LIFECYCLE, &a, "status")) return 1;
     printf("{\"operation\":\"status\",\"state\":%u,\"unload_ok\":%u,\"nproc_vec\":%u,\"nkthread\":%u,\"ncallout\":%u,\"nupcall\":%u,"
-           "\"nin_blob\":%u,\"mem_wired_bytes\":%llu}\n", a.state, a.unload_ok, a.nproc_vec, a.nkthread, a.ncallout, a.nupcall, a.nin_blob,
-           (unsigned long long)a.mem_wired_bytes);
+           "\"nin_blob\":%u,\"kproc_pid\":%u,\"mem_wired_bytes\":%llu}\n", a.state, a.unload_ok, a.nproc_vec, a.nkthread, a.ncallout, a.nupcall, a.nin_blob,
+           a.kproc_pid, (unsigned long long)a.mem_wired_bytes);
     return 0;
 }
 

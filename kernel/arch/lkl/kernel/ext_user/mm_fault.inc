@@ -54,10 +54,17 @@ static bool lkl_fault_reclaim_or_oom(void)
 }
 static atomic_long_t lkl_kernel_map_shortage;	/* faults resumed for a retry after -EAGAIN (counter) */
 static atomic_long_t lkl_kernel_map_refused;	/* MAP ops the core refused (answered with SIGBUS); a counter for the census/diagnostics */
+/* Concurrent faulters of one process at pin (projector->busy counts this fault too): 1, 2, 3-4, 5-8, 9-16, 17+. */
+#define LKL_BUSY_BUCKETS 6
+static inline unsigned int lkl_busy_bucket(int busy)
+{
+	return busy <= 1 ? 0 : busy == 2 ? 1 : busy <= 4 ? 2 : busy <= 8 ? 3 : busy <= 16 ? 4 : 5;
+}
 #ifdef CONFIG_LKL_SMP
 static struct lkl_fault_cpu_stats {
 	struct lkl_ext_user_fault_profile profile;
 	u64 pq[6][5];
+	u64 busy[LKL_BUSY_BUCKETS][5];	/* same fields as pq, by atomic_read(&target->busy) at pin (this fault included) */
 } ____cacheline_aligned_in_smp lkl_fault_cpu[NR_CPUS + 1];
 #define LKL_FAULT_ADD(field, delta) do {				\
 	unsigned int slot = lkl_mm_stats_slot();			\
@@ -116,6 +123,18 @@ static u64 lkl_pq_read(unsigned int c, unsigned int field)
 	return lkl_kernel_pq_cost[c][field];
 #endif
 }
+
+#ifdef CONFIG_LKL_SMP
+static u64 lkl_busy_read(unsigned int bucket, unsigned int field)
+{
+	u64 sum = 0;
+	unsigned int cpu;
+
+	for (cpu = 0; cpu <= NR_CPUS; cpu++)
+		sum += READ_ONCE(lkl_fault_cpu[cpu].busy[bucket][field]);
+	return sum;
+}
+#endif
 
 /* The profile class of a faulting VMA (fields class_*[0..5], see struct lkl_ext_user_fault_profile): 0 anon writable, 1 anon read-only, 2 private file exec, 3 private file
  * read-only, 4 private file writable, 5 shared or special (shmem, memfd/hostshm, device).  [6] and [7] stay the fault-around / prefault counters. */
@@ -764,6 +783,18 @@ static int lkl_projection_show(struct seq_file *m, void *v)
 				   lkl_pq_read(c, 2), lkl_pq_read(c, 3),
 				   lkl_pq_read(c, 4));
 	}
+#ifdef CONFIG_LKL_SMP
+	{	/* the same fields by how many faults of the process were inside the lookup + project legs when this one pinned (projector->busy, itself included): 1, 2, 3-4, 5-8, 9-16, 17+ */
+		static const char *const bname[LKL_BUSY_BUCKETS] = { "1", "2", "3_4", "5_8", "9_16", "17p" };
+		unsigned int b;
+
+		for (b = 0; b < LKL_BUSY_BUCKETS; b++)
+			seq_printf(m, "pq_busy_%s n=%llu lock=%llu flush=%llu lookup=%llu project=%llu\n", bname[b],
+				   lkl_busy_read(b, 0), lkl_busy_read(b, 1),
+				   lkl_busy_read(b, 2), lkl_busy_read(b, 3),
+				   lkl_busy_read(b, 4));
+	}
+#endif
 	lkl_projection_trace_show(m);
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
 	{
@@ -858,6 +889,7 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 {
 	struct lkl_ext_mm *context = mm->context.ext_user;
 	unsigned int attempt;
+	u64 pq_lock = 0, pq_flush = 0;	/* projection_lock wait and pending-revocation flush of the -ESTALE legs, charged to the fault when it succeeds */
 
 	for (attempt = 0; attempt < 3; attempt++) {
 		struct lkl_kernel_projector *target;
@@ -867,6 +899,7 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 		int error;
 		u64 t_start = lkl_cpu_acct_tsc(), t_sample;
 		struct page *page = NULL;
+		unsigned int busy;
 
 		target = lkl_kernel_projector_pin(context, task_tgid_nr(current));
 		if (!target || READ_ONCE(context->dying)) {
@@ -874,6 +907,7 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 				lkl_kernel_projector_unpin(target);
 			return -ENODEV;
 		}
+		busy = lkl_busy_bucket(atomic_read(&target->busy));
 		seq = __atomic_load_n(&context->revoke_seq, __ATOMIC_SEQ_CST);
 		if (READ_ONCE(context->invalidations)) {
 			lkl_kernel_projector_unpin(target);
@@ -889,8 +923,15 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 			lkl_kernel_projector_unpin(target);
 			if (page)
 				put_page(page);
-			LKL_MEM_PROJECT_LOCK(context, P_FLUSH);
-			lkl_kernel_flush_locked(context);
+			{
+				u64 t_lock = lkl_cpu_acct_tsc(), t_held;
+
+				LKL_MEM_PROJECT_LOCK(context, P_FLUSH);
+				t_held = lkl_cpu_acct_tsc();
+				lkl_kernel_flush_locked(context);
+				pq_lock += t_held - t_lock;
+				pq_flush += lkl_cpu_acct_tsc() - t_held;
+			}
 			lkl_projection_unlock(context);
 			goto stale;
 		}
@@ -912,17 +953,32 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 			unsigned int slot = lkl_mm_stats_slot();
 			u64 *c = lkl_fault_cpu[slot].pq[vma ?
 				lkl_kernel_fault_class(vma) : 5];
+			u64 *b = lkl_fault_cpu[slot].busy[busy];
 			u64 lookup = t_sample - t_start;
 			u64 project = lkl_cpu_acct_tsc() - t_sample;
 
 			if (slot == NR_CPUS) {
 				__atomic_fetch_add(&c[0], 1, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&c[1], pq_lock, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&c[2], pq_flush, __ATOMIC_RELAXED);
 				__atomic_fetch_add(&c[3], lookup, __ATOMIC_RELAXED);
 				__atomic_fetch_add(&c[4], project, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&b[0], 1, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&b[1], pq_lock, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&b[2], pq_flush, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&b[3], lookup, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&b[4], project, __ATOMIC_RELAXED);
 			} else {
 				c[0]++;
+				c[1] += pq_lock;
+				c[2] += pq_flush;
 				c[3] += lookup;
 				c[4] += project;
+				b[0]++;
+				b[1] += pq_lock;
+				b[2] += pq_flush;
+				b[3] += lookup;
+				b[4] += project;
 			}
 		}
 		if (error == -ESTALE) {

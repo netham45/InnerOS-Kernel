@@ -235,10 +235,10 @@ def main():
         if args.smp:
             required += '\nCONFIG_LKL_SMP=y\nCONFIG_SMP=y\nCONFIG_NR_CPUS=16\n'
         if args.diag:
-            required += '\nCONFIG_DETECT_HUNG_TASK=y\nCONFIG_DEFAULT_HUNG_TASK_TIMEOUT=30\n'
+            required += '\nCONFIG_DETECT_HUNG_TASK=y\nCONFIG_DEFAULT_HUNG_TASK_TIMEOUT=5\n'
             required += 'CONFIG_SCHED_DEBUG=y\nCONFIG_SLUB_DEBUG=y\nCONFIG_DEBUG_INFO_DWARF4=y\n'
         else:
-            required += '\nCONFIG_SCHED_DEBUG=n\nCONFIG_SLUB_DEBUG=n\nCONFIG_DEBUG_INFO_NONE=y\n'
+            required += '\nCONFIG_SCHED_DEBUG=n\nCONFIG_SLUB_DEBUG=n\nCONFIG_DEBUG_INFO_NONE=y\nCONFIG_DETECT_HUNG_TASK=y\nCONFIG_DEFAULT_HUNG_TASK_TIMEOUT=5\n'      # SLUB_DEBUG=y (/proc/slabinfo, D2) only in the --diag branch above
         missing = missing_required((obj / '.config').read_text(), required)
         if missing:
             raise ValueError('effective kernel config lacks required options (unmet dependency or removed from the fragment): ' + ' '.join(missing))

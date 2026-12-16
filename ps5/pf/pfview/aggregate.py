@@ -14,6 +14,14 @@ import bisect
 import re
 from collections import Counter, defaultdict
 from itertools import compress
+import sys
+from pathlib import Path
+
+try:
+    import pf_analyze as pa
+except ImportError:  # run from the repo checkout without ps5/pf on sys.path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import pf_analyze as pa
 
 from . import families as FAM
 from .store import LAYER_NAMES
@@ -75,6 +83,7 @@ class Agg:
         self.cpu_ident = defaultdict(int)       # ident class -> cpu ns
         self.guest_names = defaultdict(lambda: defaultdict(int))   # tgid -> comm -> cpu ns
         self.ring = {}
+        self.gauge = {}                         # win -> {'open': {name: value}, 'close': {...}} from core INFRA_GAUGE
         self.records = 0
         self.events = []
 
@@ -116,7 +125,8 @@ class Agg:
         store = self.store
         thr = {li: self.kind_ids.get((li, 'THR_CPU')) for li in range(3)}
         batch = self.kind_ids.get((1, 'VIRGL_RING_BATCH'))
-        sel = {k for k in list(thr.values()) + [batch] if k is not None}
+        gauge = self.kind_ids.get((0, 'INFRA_GAUGE'))
+        sel = {k for k in list(thr.values()) + [batch, gauge] if k is not None}
         self.thr_kind = thr
         proc_cache = {}
         for seg in store.segments():
@@ -159,6 +169,10 @@ class Agg:
                     self.cpu_ident[ident[i]] += cpu_ns
                     if pk[0] == 'g':
                         self.guest_names[pk[1]][strings[comm[i]]] += cpu_ns
+                elif li == 0 and k == gauge:
+                    d = pa.decode_gauge(a[i], b[i], c[i])
+                    if d:
+                        self.gauge.setdefault(win[i], {}).setdefault(d[0], {}).update(d[2])
                 elif li == 1 and k == batch:
                     cv = c[i]
                     by = ((cv & 0xffffffff) - (cv >> 32)) & 0xffffffff

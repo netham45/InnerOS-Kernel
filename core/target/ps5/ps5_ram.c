@@ -100,6 +100,7 @@ static ps5_u32 xhead[XHASH];                         /* bucket heads (slot + 1) 
 static ps5_u32 xfree;                                /* free-slot stack head (slot + 1); built lazily on the first export (xinit) */
 static ps5_u32 xinit, xcount;
 static ps5_u64 xbytes;                               /* mapped bytes of every live slot: the byte cap is one compare, not a scan */
+static ps5_u64 xmaps_total, xforgets_total;          /* cumulative exports mapped / forgotten: the vitals line (ps5_vitals.c) shows export churn, which the live count hides */
 static ps5_u32 xbusy;
 
 #ifdef LKL_SMP
@@ -143,6 +144,7 @@ static void xslot_commit(unsigned s, void *pmap, ps5_u64 va, ps5_u64 bytes)
     X[s].next = xhead[b];
     xhead[b] = s + 1u;
     __atomic_store_n(&xcount, xcount + 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&xmaps_total, xmaps_total + 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&xbytes, xbytes + bytes, __ATOMIC_RELAXED);
 }
 
@@ -578,6 +580,8 @@ static unsigned dmap_wb_switched(void);
 
 int ps5_ram_exports_live(void);
 
+static void kleaf_forget(void);
+
 int ps5_ram_return(void)
 {
     int e = 0;
@@ -592,6 +596,7 @@ int ps5_ram_return(void)
         S.n = 0;
         S.total = 0;
         S.mode = 0;
+        kleaf_forget();
         PS5_STAT_INC(S.st.returns);
     }
     unlock();
@@ -938,7 +943,7 @@ static void hist_note(ps5_u64 kva, ps5_u64 bytes)
     unlock();
 }
 
-static void kleaf_save(ps5_u64 va, ps5_u64 bytes);
+static int kleaf_save(ps5_u64 va, ps5_u64 bytes);
 static void kleaf_forget(void);
 
 #define KMAP_BATCH 128u
@@ -948,11 +953,11 @@ static void kleaf_forget(void);
 static int map_run(ps5_u64 kva, ps5_u64 pa, ps5_u64 bytes)
 {
     ps5_u64 pas[KMAP_BATCH];
+    /* 2 MiB leaves only where the page-table page behind every whole region could be saved (kleaf_save): a leaf whose PDE cannot be restored would hand Sony an empty PDE when the window is freed; those regions get 4 KiB PTEs */
+    const int leaves = S.mode == 1 && ((kva - pa) & (LEAF_2M - 1)) == 0 && kleaf_save(kva, bytes);
 
-    if (S.mode == 1 && ((kva - pa) & (LEAF_2M - 1)) == 0)
-        kleaf_save(kva, bytes);                          /* a leaf replaces the PDE of its region: keep the page-table page the kernel already put behind it (see kleaf_remove) */
     while (bytes != 0) {
-        if (S.mode == 1 && (kva & (LEAF_2M - 1)) == 0 && (pa & (LEAF_2M - 1)) == 0 && bytes >= LEAF_2M) {
+        if (leaves && (kva & (LEAF_2M - 1)) == 0 && (pa & (LEAF_2M - 1)) == 0 && bytes >= LEAF_2M) {
             if (ps5_kmap_leaf2m(kva, pa) != 0)
                 return -1;
             kva += LEAF_2M;
@@ -1067,24 +1072,31 @@ static void kleaf_forget(void)
     sv_base = 0;
 }
 
-static void kleaf_save(ps5_u64 va, ps5_u64 bytes)
+/* Save the page-table page behind every whole 2 MiB region of [va, va + bytes) before a leaf replaces its PDE.  0 = refused (nothing saved): a region below the first saved one or beyond the table has nowhere to keep
+ * its PDE, and a leaf there could only be removed by writing an EMPTY PDE back, which Sony's pmap_enter / pmap_qenter cannot survive once the window is freed; the caller maps such a range with 4 KiB PTEs. */
+static int kleaf_save(ps5_u64 va, ps5_u64 bytes)
 {
-    ps5_u64 a = (va + LEAF_2M - 1) & ~(LEAF_2M - 1);
+    const ps5_u64 first = (va + LEAF_2M - 1) & ~(LEAF_2M - 1), end = (va + bytes) & ~(LEAF_2M - 1);
+    ps5_u64 a;
 
+    if (first >= end)
+        return 1;                                                  /* no whole region: no leaf */
+    if (sv_used != 0 && first < sv_base)
+        return 0;
+    if (((end - LEAF_2M) - (sv_used == 0 ? first : sv_base)) >> 21 >= PS5_SV_PDES)
+        return 0;
     if (sv_used == 0)
-        sv_base = a;
-    for (; a + LEAF_2M <= va + bytes; a += LEAF_2M) {
+        sv_base = first;
+    for (a = first; a < end; a += LEAF_2M) {
         volatile ps5_u64 *pde = ps5_kmap_pde(a);
         const ps5_u64 idx = (a - sv_base) >> 21;
-        ps5_u64 e;
+        ps5_u64 e = pde == 0 ? 0 : ld(pde);
 
-        if (a < sv_base || idx >= PS5_SV_PDES)
-            continue;
-        e = pde == 0 ? 0 : ld(pde);
         sv_pde[idx] = ((e & PS5_PTE_V) != 0 && (e & PS5_PTE_PS) == 0) ? e : 0;
         if (idx + 1 > sv_used)
             sv_used = (unsigned)idx + 1;
     }
+    return 1;
 }
 
 static ps5_u64 kleaf_saved(ps5_u64 va, int consume)
@@ -1183,6 +1195,10 @@ static struct {
     unsigned n;
 } DW;
 
+/* Memory-type change events for the last-gasp stream (ps5_hwdiag.c ps5_mt_event: PF ring `pf core mt` lines: step, physical range, old/new entry and type, CPU, TSC).  Weak: host tests link without it. */
+extern void ps5_mt_event(const char *op, const char *step, unsigned long long pa, unsigned long long bytes, unsigned long long old, unsigned long long nw) __attribute__((weak));
+#define MT_EVENT(op, step, pa, bytes, old, nw) do { if (ps5_mt_event) ps5_mt_event(op, step, pa, bytes, old, nw); } while (0)
+
 static unsigned dmap_wb_switched(void)
 {
     return DW.n;
@@ -1232,6 +1248,7 @@ static int dmap_wb_switch(ps5_u64 pa, ps5_u64 bytes)
     }
     if (uc == 0)
         return 0;                                          /* already write-back */
+    MT_EVENT("dmap-switch", "begin", pa, bytes, cur[0], cur[0] & ~(PTE_PWT | PTE_PCD));
     pmap_lock(kpmap);
     for (i = 0; i < n; i++) {
         if ((cur[i] & (PTE_PWT | PTE_PCD)) != (PTE_PWT | PTE_PCD))
@@ -1242,9 +1259,12 @@ static int dmap_wb_switch(ps5_u64 pa, ps5_u64 bytes)
         (void)__atomic_exchange_n((volatile u64a *)pe[i], cur[i] & ~(PTE_PWT | PTE_PCD), __ATOMIC_SEQ_CST);
     }
     pmap_unlock(kpmap);
+    MT_EVENT("dmap-switch", "stored", pa, bytes, cur[0], cur[0] & ~(PTE_PWT | PTE_PCD));
     for (i = 0; i < DW.n; i++)
         r->invalidate_4k(kpmap, DW.va[i]);
+    MT_EVENT("dmap-switch", "tlb", pa, bytes, cur[0], cur[0] & ~(PTE_PWT | PTE_PCD));
     r->invalidate_cache();
+    MT_EVENT("dmap-switch", "flushed", pa, bytes, cur[0], cur[0] & ~(PTE_PWT | PTE_PCD));
     lkl_printf("ps5: ram dmap: %u of %u GiB switched UC -> write-back (pa %llx)\n", DW.n, n, pa);
     return 0;
 }
@@ -1258,6 +1278,7 @@ static void dmap_wb_restore(void)
 
     if (n == 0)
         return;
+    MT_EVENT("dmap-restore", "begin", DW.old[0] & LEAF_1G_FRAME, (ps5_u64)n << 30, DW.old[0] & ~(PTE_PWT | PTE_PCD), DW.old[0]);
     pmap_lock(kpmap);
     for (i = 0; i < n; i++) {
         volatile ps5_u64 *pe = kpdpe_locate(kpmap, DW.va[i]);
@@ -1266,10 +1287,13 @@ static void dmap_wb_restore(void)
             (void)__atomic_exchange_n((volatile u64a *)pe, DW.old[i], __ATOMIC_SEQ_CST);
     }
     pmap_unlock(kpmap);
+    MT_EVENT("dmap-restore", "stored", DW.old[0] & LEAF_1G_FRAME, (ps5_u64)n << 30, DW.old[0] & ~(PTE_PWT | PTE_PCD), DW.old[0]);
     for (i = 0; i < n; i++)
         r->invalidate_4k(kpmap, DW.va[i]);
+    MT_EVENT("dmap-restore", "tlb", DW.old[0] & LEAF_1G_FRAME, (ps5_u64)n << 30, DW.old[0] & ~(PTE_PWT | PTE_PCD), DW.old[0]);
     if (r->invalidate_cache != 0)
         r->invalidate_cache();                             /* lines of the write-back period must not linger in front of an uncached alias */
+    MT_EVENT("dmap-restore", "flushed", DW.old[0] & LEAF_1G_FRAME, (ps5_u64)n << 30, DW.old[0] & ~(PTE_PWT | PTE_PCD), DW.old[0]);
     DW.n = 0;
     lkl_printf("ps5: ram dmap: %u GiB restored to the original (UC) entries\n", n);
 }
@@ -1371,9 +1395,15 @@ int lkl_target_ram_give_back(void)
     unlock();
     if (old != 0)
         lkl_core_host_ops.mem_free(old);
-    kleaf_forget();
     ps5_ptpool_sample("ram given back");
     return 0;
+}
+
+/* The caller's unmap of every mapping of the arena is complete (every leaf is back to the kernel's own page-table page): forget the saved PDEs.  This is NOT part of give_back: the PDEs are needed until the last
+ * lkl_target_ram_unmap has restored them, and give_back runs before the release's unmap loop. */
+void lkl_target_ram_unmap_done(void)
+{
+    kleaf_forget();
 }
 
 /* ---- LKL_CTL_RAM -------------------------------------------------------------------------------------------------------------------------------- */
@@ -1445,6 +1475,7 @@ static int ram_arena_step(unsigned step)
         e = lkl_target_ram_map(AR.base, 0, want) == 0 ? 0 : E_NOMEM;
         if (e != 0) {
             lkl_target_ram_unmap(AR.base, want);
+            kleaf_forget();
             lkl_core_imports.kva_free(AR.raw, want + (2ull << 20));
             AR.raw = 0;
             if (lkl_target_ram_give_back() == 0)
@@ -1495,6 +1526,7 @@ static int ram_arena_step(unsigned step)
         if (balloon_lent != 0)
             return E_BUSY;
         lkl_target_ram_unmap(AR.base, AR.bytes);
+        kleaf_forget();                                   /* every leaf is restored (kleaf_remove): the saved page-table pages are no longer needed, and the kva_free below hands the range back */
         lkl_core_imports.kva_free(AR.raw, AR.bytes + (2ull << 20));
         AR.mapped = 0;
         AR.raw = 0;
@@ -1688,6 +1720,7 @@ static void export_forget(unsigned i)
         *pp = X[i].next;
     __atomic_store_n(&xbytes, xbytes - X[i].bytes, __ATOMIC_RELAXED);
     __atomic_store_n(&xcount, xcount - 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&xforgets_total, xforgets_total + 1u, __ATOMIC_RELAXED);
     X[i].live = 0;
     X[i].next = xfree;
     xfree = i + 1u;
@@ -1940,6 +1973,12 @@ void ps5_ram_export_totals(ps5_u64 *bytes, unsigned *n)
         *bytes = __atomic_load_n(&xbytes, __ATOMIC_RELAXED);
     if (n)
         *n = __atomic_load_n(&xcount, __ATOMIC_RELAXED);
+}
+
+void ps5_ram_export_ops(ps5_u64 *maps, ps5_u64 *forgets)
+{
+    *maps = __atomic_load_n(&xmaps_total, __ATOMIC_RELAXED);
+    *forgets = __atomic_load_n(&xforgets_total, __ATOMIC_RELAXED);
 }
 
 int ps5_ram_exports_live(void)
@@ -2590,7 +2629,8 @@ int lkl_target_dmem_pool_ref(ps5_u64 handle, ps5_u64 off, ps5_u64 len)
     else if (!donor_bound(d->proc))
         e = E_PERM;                          /* the controller is no longer bound: nothing new may map its memory */
     else if ((off & (PS5_GROUP_BYTES - 1)) != 0 || len == 0 || off > d->bytes || len > d->bytes - off ||
-             ((handle & DBO_TAG) && (off != 0 || len != d->bytes)))
+             /* a BO is mapped from its start and only as itself: the guest sizes its blob to 4 KiB while the BO is registered at the 16 KiB group, so any len that rounds up to the registration names it (len <= bytes here: no overflow) */
+             ((handle & DBO_TAG) && (off != 0 || ((len + (PS5_GROUP_BYTES - 1)) & ~(ps5_u64)(PS5_GROUP_BYTES - 1)) != d->bytes)))
         e = E_INVAL;
     else {
         d->nslots++;

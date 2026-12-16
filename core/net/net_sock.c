@@ -17,6 +17,7 @@
 #include "lkl_pf.h"
 #include "lkl_target.h"
 #include "net_icmp.h"
+#include "fd_acct.h"
 
 extern int lkl_printf(const char *fmt, ...);     /* the core log ring (host_log.c): the ICMP proxy's periodic counters line */
 
@@ -103,6 +104,7 @@ struct net_call {
     lkl_u32 address_cap, option_cap, local_address_cap;
     struct lkl_sem *done;
     lkl_u64 queued_ns;
+    lkl_u64 enq_ns;                               /* OPS->time() at enqueue: the age of the oldest queued call (lkl_net_io_line) */
     lkl_u32 active, abandoned;
     int op, result;
 };
@@ -539,6 +541,7 @@ detach_close(struct net_sock *s)
         while (s->npend != 0) {                              /* connections accepted for READABLE but never handed out */
             s->npend--;
             (void)KI->kern_close(td, s->pend[s->npend].fd);
+            lkl_fd_acct_close(LKL_FA_SOCK);
             KI->fdrop(s->pend[s->npend].fp, td);
         }
     } else {
@@ -547,6 +550,7 @@ detach_close(struct net_sock *s)
         ST_SUB(upcalls_armed, 2);
     }
     e = KI->kern_close(td, s->fd);
+    lkl_fd_acct_close(LKL_FA_SOCK);
     KI->fdrop(s->fp, td);
     s->fd = -1;
     s->fp = s->so = NULL;
@@ -735,6 +739,7 @@ op_create(struct lkl_host_socket_request *r)
     {
         int fd = (int)td_rv0(td);
 
+        lkl_fd_acct_open(LKL_FA_SOCK);
         if (type == FB_SOCK_STREAM && (fam == FB_AF_INET || fam == FB_AF_INET6))
             tcp_nodelay_on(fd);
         if (fam == FB_AF_INET6) {
@@ -749,12 +754,14 @@ op_create(struct lkl_host_socket_request *r)
         e = slot_alloc(r->family, r->type, r->protocol, &r->result_handle, &s);
         if (e != 0) {
             (void)KI->kern_close(td, fd);
+            lkl_fd_acct_close(LKL_FA_SOCK);
             return e;
         }
         e = attach(s, fd, NULL);
         if (e != 0) {
             slot_free(s);
             (void)KI->kern_close(td, fd);
+            lkl_fd_acct_close(LKL_FA_SOCK);
             return nerr(e);
         }
     }
@@ -930,10 +937,12 @@ accept_native(struct net_sock *l, int *fd, void **fp)
 
     *fp = NULL;
     e = KI->kern_accept(td, l->fd, NULL, NULL, fp);
-    if (e == 0)
+    if (e == 0) {
         *fd = (int)td_rv0(td);
-    else
+        lkl_fd_acct_open(LKL_FA_SOCK);
+    } else {
         note_fd_pressure(e);
+    }
     return e;
 }
 
@@ -958,6 +967,7 @@ op_accept(struct net_sock *l, struct lkl_host_socket_request *r)
     e = slot_alloc(l->family, l->type, l->protocol, &r->result_handle, &s);
     if (e != 0) {
         (void)KI->kern_close(td, fd);
+        lkl_fd_acct_close(LKL_FA_SOCK);
         KI->fdrop(fp, td);
         return e;
     }
@@ -972,6 +982,7 @@ op_accept(struct net_sock *l, struct lkl_host_socket_request *r)
     if (e != 0) {
         slot_free(s);
         (void)KI->kern_close(td, fd);
+        lkl_fd_acct_close(LKL_FA_SOCK);
         KI->fdrop(fp, td);
         return nerr(e);
     }
@@ -2473,6 +2484,7 @@ lkl_net_host_socket(void *opaque, int op, struct lkl_host_socket_request *r)
     c->next = NULL;
     c->op = op;
     c->queued_ns = lkl_pf_active() ? lkl_pf_now_ns() : 0;
+    c->enq_ns = OPS->time();
     __atomic_store_n(&c->abandoned, 0, __ATOMIC_RELEASE);
     if (op != LKL_HOST_SOCKET_CREATE) {
         lkl_u32 idx = (lkl_u32)r->handle - 1u;
@@ -2772,6 +2784,84 @@ lkl_net_socket_line(void)
     lkl_printf("ps5: stats: host-sockets live=%u peak=%u limit=%u slot_full=%llu native_fd_full=%llu opened=%llu closed=%llu\n",
         live, peak, (unsigned)SOCK_LIMIT, (unsigned long long)slot_full, (unsigned long long)native_fd_full,
         (unsigned long long)opened, (unsigned long long)closed);
+}
+
+#ifndef LKL_HIDDEN
+#define LKL_HIDDEN __attribute__((visibility("hidden")))
+#endif
+extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) LKL_HIDDEN;
+
+/*
+ * NT1: one self-contained line for the periodic carriers (body only, <= 199 characters, never a Linux call):
+ *   net q=<queued calls> oldest_ms=<age of the head call> workers=<running>/<started> upcalls=<armed>/<sockets live> calls=<n> err=<n> tx=<bytes> rx=<bytes> irq=<raises>
+ *       herr=<op>:<errno>:+<delta>,...  (the three largest failure deltas since the previous call of this function: the "core_net_errs" histogram that was teardown-only)
+ * The delta state is a static: call it from ONE thread (the 15 s stats line today, the trail thread later).
+ */
+int
+lkl_net_io_line(char *buf, unsigned long n)
+{
+    static lkl_u32 prev[16][128];
+    lkl_u32 best[3] = { 0, 0, 0 }, bop[3] = { 0, 0, 0 }, ber[3] = { 0, 0, 0 };
+    lkl_u32 depth = 0, k;
+    lkl_u64 oldest_ms = 0, now;
+    unsigned op, e;
+    unsigned long o;
+    int r;
+
+    if (n == 0 || !__atomic_load_n(&N.up, __ATOMIC_ACQUIRE))
+        return 0;
+    now = OPS->time();
+    lkl_host_hlock_lock(N.qlock);
+    {
+        struct net_call *c;
+
+        for (c = N.qhead; c != NULL && depth < 100000; c = c->next)
+            depth++;
+        c = N.qhead;
+        if (c != NULL && c->enq_ns != 0 && now > c->enq_ns)
+            oldest_ms = (now - c->enq_ns) / 1000000ull;
+    }
+    lkl_host_hlock_unlock(N.qlock);
+    for (op = 0; op < 16; op++)
+        for (e = 0; e < 128; e++) {
+            lkl_u32 cur = __atomic_load_n(&N.hist[op][e], __ATOMIC_RELAXED), d;
+
+            if (cur == prev[op][e])
+                continue;
+            d = cur >= prev[op][e] ? cur - prev[op][e] : cur;            /* the table was zeroed by a teardown in between */
+            prev[op][e] = cur;
+            for (k = 0; k < 3; k++)
+                if (d > best[k]) {
+                    lkl_u32 j;
+
+                    for (j = 2; j > k; j--) {
+                        best[j] = best[j - 1]; bop[j] = bop[j - 1]; ber[j] = ber[j - 1];
+                    }
+                    best[k] = d; bop[k] = op; ber[k] = e;
+                    break;
+                }
+        }
+    r = host_snprintf(buf, n,
+        "net q=%u oldest_ms=%llu workers=%u/%u upcalls=%u/%u calls=%llu err=%llu tx=%llu rx=%llu irq=%llu herr=",
+        depth, (unsigned long long)oldest_ms, __atomic_load_n(&N.active_workers, __ATOMIC_RELAXED), N.nworkers,
+        __atomic_load_n(&N.st.upcalls_armed, __ATOMIC_RELAXED), __atomic_load_n(&N.st.sockets_live, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&N.st.calls, __ATOMIC_RELAXED), (unsigned long long)__atomic_load_n(&N.st.errors, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&N.st.sent_bytes, __ATOMIC_RELAXED), (unsigned long long)__atomic_load_n(&N.st.received_bytes, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&N.st.irq_raises, __ATOMIC_RELAXED));
+    if (r < 0)
+        return 0;
+    o = (unsigned long)r < n ? (unsigned long)r : n - 1;
+    for (k = 0; k < 3 && best[k] != 0 && o + 1 < n; k++) {
+        r = host_snprintf(buf + o, n - o, "%s%u:%u:+%u", k ? "," : "", bop[k], ber[k], best[k]);
+        if (r < 0)
+            break;
+        o += (unsigned long)r < n - o ? (unsigned long)r : n - o - 1;
+    }
+    if (k == 0 && o + 2 < n) {
+        buf[o++] = '-';
+        buf[o] = '\0';
+    }
+    return (int)o;
 }
 
 static int

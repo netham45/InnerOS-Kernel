@@ -21,10 +21,62 @@ struct lkl_gpu_stats gpu_st;
 struct gpu_ss_counters gpu_ss;
 struct gpu_as_counters gpu_as;
 extern int lkl_printf(const char *fmt, ...);
+
+/* GP1: live gauges, peaks and ages of the GPU region, the `gpu live` line (lkl_dev_gpu_line).  Counts that move at a few sites carry their peak (one relaxed CAS at the increment);
+ * ages and list lengths need the worker's data, so the worker samples them (gpu_gauge_sample) at least every GPU_GAUGE_MS and the line reports the age of that sample (smp_ms): a stuck worker shows as a growing smp_ms.
+ * Reset with gpu_st by the next lkl_dev_gpu_add. */
+struct gpu_gauge {
+    u32 pk_ctx, pk_blobs, pk_imports, pk_fences, pk_res;    /* peaks (high-water since device add) */
+    u64 pk_bytes;
+    u32 res_used, vt_conns;                                  /* worker sample: GPU_RES_MAX - res_nfree; live vtest connections */
+    u64 oldest_fence_ms, vt_oldest_ms, sampled_ms;           /* worker sample: age of the oldest pending ring fence / of the oldest live vtest connection / when this was taken */
+    u32 trace_supp;                                          /* K3: ring lines the trace budget refused (all classes) */
+    u32 started;                                             /* a device was added since boot */
+    u64 region_bytes;                                        /* host-visible region size (worker sample) */
+};
+static struct gpu_gauge gpu_gx;
+#define GPU_GAUGE_MS 1000u
+#define GPU_LIVE_LINE_MS 15000u
+
+static void
+gpu_pk32(u32 *p, u32 v)
+{
+    u32 o = __atomic_load_n(p, __ATOMIC_RELAXED);
+
+    while (v > o && !__atomic_compare_exchange_n(p, &o, v, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+}
+
+static void
+gpu_pk64(u64 *p, u64 v)
+{
+    u64 o = __atomic_load_n(p, __ATOMIC_RELAXED);
+
+    while (v > o && !__atomic_compare_exchange_n(p, &o, v, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+}
+
 #if LKL_TARGET_GPU_CTX_TRACE
+/* K3: the ring-line budget is classed, so one noisy class cannot hide the rare one.  General lines (create, scanout bind, invalid stream ...) keep the old 512 per device start; the 15 s window lines have their own
+ * budget (about 25 hours of 4 lines per window); ctx LOST / destroy / refuse / queue-full lines (the evidence of a death) are exempt in practice and only stop at a storm cap.  Every refused line is counted in
+ * gpu_gx.trace_supp, printed on the `gpu live` line and on the fences window line. */
 #define GPU_CTX_TRACE_LINES 512u
+#define GPU_CTX_TRACE_WLINES 8192u
+#define GPU_CTX_TRACE_XLINES 8192u
 #define GPU_CTX_TRACE_WINDOW_MS 15000u
-#define GPU_CTX_LOG(g, ...) do { if ((g)->trace_lines < GPU_CTX_TRACE_LINES) { (g)->trace_lines++; lkl_printf(__VA_ARGS__); } } while (0)
+static int
+gpu_trace_take(u32 *used, u32 cap)
+{
+    if (__atomic_load_n(used, __ATOMIC_RELAXED) >= cap) {
+        __atomic_add_fetch(&gpu_gx.trace_supp, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    __atomic_add_fetch(used, 1, __ATOMIC_RELAXED);
+    return 1;
+}
+#define GPU_CTX_LOG(g, ...) do { if (gpu_trace_take(&(g)->trace_lines, GPU_CTX_TRACE_LINES)) lkl_printf(__VA_ARGS__); } while (0)
+#define GPU_CTX_LOGW(g, ...) do { if (gpu_trace_take(&(g)->trace_wlines, GPU_CTX_TRACE_WLINES)) lkl_printf(__VA_ARGS__); } while (0)
+#define GPU_CTX_LOGX(g, ...) do { if (gpu_trace_take(&(g)->trace_xlines, GPU_CTX_TRACE_XLINES)) lkl_printf(__VA_ARGS__); } while (0)
 #define GPU_CREATE_STAGE(why) (stage = #why)
 /* A bounded, worker-owned error ledger: no printing on the successful request
  * path, and no per-command cost or storage in an ordinary core build. */
@@ -85,7 +137,7 @@ void
 gpu_fl_print_reset(struct gpu_dev *g)
 {
     if (gpu_fl.n != 0)
-        GPU_CTX_LOG(g, "ps5: gpu fence latency n=%llu p50_us<=%llu p99_us<=%llu max_us=%llu max_type=0x%x max_ctx=%u\n", (unsigned long long)gpu_fl.n, (unsigned long long)gpu_fl_pct(50),
+        GPU_CTX_LOGW(g, "ps5: gpu fence latency n=%llu p50_us<=%llu p99_us<=%llu max_us=%llu max_type=0x%x max_ctx=%u\n", (unsigned long long)gpu_fl.n, (unsigned long long)gpu_fl_pct(50),
                     (unsigned long long)gpu_fl_pct(99), (unsigned long long)(gpu_fl.max_ns / 1000u), gpu_fl.max_type, gpu_fl.max_ctx);
     dev_memset(&gpu_fl, 0, sizeof(gpu_fl));
 }
@@ -130,7 +182,7 @@ gpu_trace_response(struct gpu_dev *g, const struct gpu_job *j, u32 type)
 
                 g->trace_invalid[i].id = j->hdr.ctx_id;
                 if (n == 1 || (n & 255u) == 0)
-                    GPU_CTX_LOG(g, "ps5: gpu ctx invalid id=%u cmd=0x%x first/count=%u\n",
+                    GPU_CTX_LOGW(g, "ps5: gpu ctx invalid id=%u cmd=0x%x first/count=%u\n",
                                 j->hdr.ctx_id, j->hdr.type, n);
                 break;
             }
@@ -235,7 +287,7 @@ gpu_trace_window(struct gpu_dev *g)
         return;
     for (i = 0; i < 16; i++)
         if (g->trace_errors[i].count != 0) {
-            GPU_CTX_LOG(g, "ps5: gpu err window ms=%llu cmd=0x%x count=%u\n",
+            GPU_CTX_LOGW(g, "ps5: gpu err window ms=%llu cmd=0x%x count=%u\n",
                         (unsigned long long)(now - g->trace_window_ms),
                         g->trace_errors[i].cmd, g->trace_errors[i].count);
             g->trace_errors[i].count = 0;
@@ -245,7 +297,7 @@ gpu_trace_window(struct gpu_dev *g)
         g->trace_sc_flush[GPU_SC_KIND_3D] ||
         g->trace_sc_flush[GPU_SC_KIND_REJECTED] ||
         g->trace_sc_readback_count || g->trace_sc_readback_errors) {
-        GPU_CTX_LOG(g, "ps5: gpu sc window ms=%llu flush=2d:%u/blob:%u/3d:%u/rejected:%u readback_bytes=%llu readback_ms=%llu readback_avg_ms=%llu readback_errors=%u mirror_fallbacks=%llu\n",
+        GPU_CTX_LOGW(g, "ps5: gpu sc window ms=%llu flush=2d:%u/blob:%u/3d:%u/rejected:%u readback_bytes=%llu readback_ms=%llu readback_avg_ms=%llu readback_errors=%u mirror_fallbacks=%llu\n",
                     (unsigned long long)(now - g->trace_window_ms),
                     g->trace_sc_flush[GPU_SC_KIND_2D],
                     g->trace_sc_flush[GPU_SC_KIND_BLOB],
@@ -294,15 +346,15 @@ gpu_trace_window(struct gpu_dev *g)
         for (hj = g->in_head; hj != NULL; hj = hj->next)
             inq++;
         lkl_host_hlock_unlock(g->lock);
-        GPU_CTX_LOG(g, "ps5: gpu fences window ms=%llu answered=%llu last_id=%llu (ctx %u ring %u) held: tl0=%u sc_wait=%u sc_infl=%u dq=%u status_pending=%u rings_pending=%u oldest_ring_fence=%llu inbox=%u zc_img=%d\n",
+        GPU_CTX_LOGW(g, "ps5: gpu fences window ms=%llu answered=%llu last_id=%llu (ctx %u ring %u) held: tl0=%u sc_wait=%u sc_infl=%u dq=%u status_pending=%u rings_pending=%u oldest_ring_fence=%llu inbox=%u zc_img=%d supp=%u\n",
                     (unsigned long long)(now - g->trace_window_ms), (unsigned long long)gpu_fresp_n, (unsigned long long)gpu_fresp_last, gpu_fresp_ctx, gpu_fresp_ring,
-                    tl0, wait, infl, dq, stp, ringp, (unsigned long long)oldest, inq, g->sc.zc ? g->sc.img_cur : -1);
+                    tl0, wait, infl, dq, stp, ringp, (unsigned long long)oldest, inq, g->sc.zc ? g->sc.img_cur : -1, __atomic_load_n(&gpu_gx.trace_supp, __ATOMIC_RELAXED));
         gpu_fresp_n = 0;
         gpu_fl_print_reset(g);
     }
 #endif
     if (gpu_as.settle_skipped != 0 || gpu_as.cursor_first != 0 || gpu_as.coalesced != 0 || gpu_as.fifo_followed != 0)         /* docs/PS5_GPU_LANES.md, docs/PS5_GPU_COALESCE.md (cumulative) */
-        GPU_CTX_LOG(g, "ps5: gpu lanes drained=%llu settle_skipped=%llu cursor_first=%llu coalesce_batches=%llu coalesced_jobs=%llu fifo_followed=%llu\n", (unsigned long long)gpu_as.drained,
+        GPU_CTX_LOGW(g, "ps5: gpu lanes drained=%llu settle_skipped=%llu cursor_first=%llu coalesce_batches=%llu coalesced_jobs=%llu fifo_followed=%llu\n", (unsigned long long)gpu_as.drained,
                     (unsigned long long)gpu_as.settle_skipped, (unsigned long long)gpu_as.cursor_first, (unsigned long long)gpu_as.coalesce_batches, (unsigned long long)gpu_as.coalesced,
                     (unsigned long long)gpu_as.fifo_followed);
 #if LKL_TARGET_GPU_CTX_TRACE
@@ -323,21 +375,21 @@ gpu_trace_window(struct gpu_dev *g)
             u32 shown = 0;
 
             blob_sig = sig;
-            GPU_CTX_LOG(g, "ps5: gpu blobs live=%u (listing the first 8)\n", n);
+            GPU_CTX_LOGW(g, "ps5: gpu blobs live=%u (listing the first 8)\n", n);
             for (i = 0; i < GPU_RES_MAX && shown < 8u; i++) {
                 const struct gpu_res *br = &g->res[i];
 
                 if (br->state == GR_FREE || br->kind != GRK_BLOB)
                     continue;
                 shown++;
-                GPU_CTX_LOG(g, "ps5: gpu blob id=%u size=%lluK owner=c%u %s%s\n", br->id, (unsigned long long)(br->size >> 10), br->ctx_slot < GPU_CTX_TABLE ? g->ctx[br->ctx_slot].id : 0u,
+                GPU_CTX_LOGW(g, "ps5: gpu blob id=%u size=%lluK owner=c%u %s%s\n", br->id, (unsigned long long)(br->size >> 10), br->ctx_slot < GPU_CTX_TABLE ? g->ctx[br->ctx_slot].id : 0u,
                             br->state == GR_MAPPED ? "mapped" : "created", br->pool != 0 ? " pool" : "");
             }
         }
     }
 #endif
     if (gpu_as.fence_legacy != 0 || gpu_as.fence_ringinfo != 0)                                 /* docs/PS5_FENCE_TIMELINES.md: render fences by timeline; inversions = early-signal hazards (cumulative) */
-        GPU_CTX_LOG(g, "ps5: gpu fence timelines legacy=%llu ringinfo=%llu inversions=%llu\n", (unsigned long long)gpu_as.fence_legacy, (unsigned long long)gpu_as.fence_ringinfo,
+        GPU_CTX_LOGW(g, "ps5: gpu fence timelines legacy=%llu ringinfo=%llu inversions=%llu\n", (unsigned long long)gpu_as.fence_legacy, (unsigned long long)gpu_as.fence_ringinfo,
                     (unsigned long long)gpu_as.fence_inv);
     g->trace_window_ms = 0;
 }
@@ -402,6 +454,8 @@ gpu_trace_sc_readback(struct gpu_dev *g, u32 bytes, u64 ms, int error)
 
 #else
 #define GPU_CTX_LOG(g, ...) ((void)0)
+#define GPU_CTX_LOGW(g, ...) ((void)0)
+#define GPU_CTX_LOGX(g, ...) ((void)0)
 #define gpu_trace_response(g, j, type) ((void)0)
 #define gpu_trace_window(g) ((void)0)
 #define GPU_CREATE_STAGE(why) ((void)0)
@@ -477,12 +531,12 @@ static lkl_u32 gpu_blob_trace_n;
 #define GPU_BLOB_LOG(...) ((void)0)
 #endif
 
-/* -DLKL_GPU_REGION_STATS=1 (default off): the occupancy of the host-visible region as the GUEST's drm_mm sees it.  The guest allocates a node of `size` in its host-visible region at every
+/* -DLKL_GPU_REGION_STATS=0 turns it off (default ON since K4: the periodic `gpu live` line carries hv=live/peak/region): the occupancy of the host-visible region as the GUEST's drm_mm sees it.  The guest allocates a node of `size` in its host-visible region at every
  * RESOURCE_CREATE_BLOB with MAPPABLE (virtio_gpu_vram_create), long before MAP_BLOB, and a full region fails there with ENOSPC without any command reaching the core: the only place the core can
  * see it is the sum of the live MAPPABLE blob sizes.  One ring line each time the high-water mark passes another 64 MiB (so at most region/64 MiB lines) and one at device shutdown; the gpu worker
  * is the only writer (create / free), so plain integers. */
 #ifndef LKL_GPU_REGION_STATS
-#define LKL_GPU_REGION_STATS 0
+#define LKL_GPU_REGION_STATS 1
 #endif
 #if LKL_GPU_REGION_STATS
 static lkl_u64 hv_live, hv_peak, hv_logged;
@@ -522,6 +576,98 @@ hv_sub(lkl_u64 size)
 #define HV_ADD(g, r) ((void)0)
 #define HV_SUB(r) ((void)0)
 #endif
+
+/* GP1: the worker's gauge sample (list lengths and ages that only the worker may walk) and the `gpu live` line.  The line reads atomics only, so the trail (or any thread) can call it while the worker is stuck: smp_ms then grows. */
+static void
+gpu_gauge_sample(struct gpu_dev *g)
+{
+    const u64 now = gpu_now_ms();
+    u64 fold = 0, vtold = 0;
+    u32 ci, ri, vtn = 0, used = g->res_nfree <= GPU_RES_MAX ? GPU_RES_MAX - g->res_nfree : 0;
+
+    for (ci = 0; ci < GPU_CTX_TABLE; ci++) {
+        const struct gpu_ctx *hc = &g->ctx[ci];
+
+        if (hc->state != GC_LIVE)
+            continue;
+        if (hc->c.fd >= 0 && hc->c.up_ms != 0 && now >= hc->c.up_ms) {
+            vtn++;
+            if (now - hc->c.up_ms > vtold)
+                vtold = now - hc->c.up_ms;
+        }
+        for (ri = 0; hc->rings != NULL && ri < hc->max_rings; ri++) {
+            const struct gpu_job *hj = hc->rings[ri].head;           /* the FIFO is in submit order: the head is the oldest */
+
+            if (hj != NULL && hj->fence_ms != 0 && now >= hj->fence_ms && now - hj->fence_ms > fold)
+                fold = now - hj->fence_ms;
+        }
+    }
+    if (g->virgl_anchor.fd >= 0 && g->virgl_anchor.up_ms != 0 && now >= g->virgl_anchor.up_ms) {
+        vtn++;
+        if (now - g->virgl_anchor.up_ms > vtold)
+            vtold = now - g->virgl_anchor.up_ms;
+    }
+    gpu_pk32(&gpu_gx.pk_res, used);
+    __atomic_store_n(&gpu_gx.res_used, used, __ATOMIC_RELAXED);
+    __atomic_store_n(&gpu_gx.vt_conns, vtn, __ATOMIC_RELAXED);
+    __atomic_store_n(&gpu_gx.oldest_fence_ms, fold, __ATOMIC_RELAXED);
+    __atomic_store_n(&gpu_gx.vt_oldest_ms, vtold, __ATOMIC_RELAXED);
+    __atomic_store_n(&gpu_gx.region_bytes, g->cfg.region_bytes, __ATOMIC_RELAXED);
+    __atomic_store_n(&gpu_gx.sampled_ms, now, __ATOMIC_RELEASE);
+}
+
+extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) __attribute__((visibility("hidden")));
+
+int
+lkl_dev_gpu_line(char *buf, unsigned long n)
+{
+    const u64 smp = __atomic_load_n(&gpu_gx.sampled_ms, __ATOMIC_ACQUIRE);
+    const u64 now = gpu_now_ms();
+    u64 hv_l = 0, hv_p = 0;
+    u32 hv_c = 0;
+    int r;
+
+    if (n == 0 || !__atomic_load_n(&gpu_gx.started, __ATOMIC_RELAXED))
+        return 0;
+#if LKL_GPU_REGION_STATS
+    hv_l = __atomic_load_n(&hv_live, __ATOMIC_RELAXED) >> 20;
+    hv_p = __atomic_load_n(&hv_peak, __ATOMIC_RELAXED) >> 20;
+    hv_c = __atomic_load_n(&hv_n, __ATOMIC_RELAXED);
+#endif
+    r = host_snprintf(buf, n,
+        "gpu live ctx=%u/%u/%u blobs=%u/%u mapped=%u bytes=%llu/%lluM imp=%llu/%u fences=%u/%u fds=%u thr=%u res=%u/%u/%u hv=%llu/%llu/%lluM hvn=%u vt=%u/%llu fence_ms=%llu smp_ms=%llu supp=%u",
+        GST_GET(0, ctx_live), GST_GET(0, ctx_lost_live), __atomic_load_n(&gpu_gx.pk_ctx, __ATOMIC_RELAXED),
+        GST_GET(0, blobs_live), __atomic_load_n(&gpu_gx.pk_blobs, __ATOMIC_RELAXED), GST_GET(0, blobs_mapped_live),
+        (unsigned long long)(GST_GET(0, blob_bytes_live) >> 20), (unsigned long long)(__atomic_load_n(&gpu_gx.pk_bytes, __ATOMIC_RELAXED) >> 20),
+        (unsigned long long)GST_GET(0, imports_live), __atomic_load_n(&gpu_gx.pk_imports, __ATOMIC_RELAXED),
+        GST_GET(0, fences_pending), __atomic_load_n(&gpu_gx.pk_fences, __ATOMIC_RELAXED),
+        GST_GET(0, native_fds), GST_GET(0, nthreads),
+        __atomic_load_n(&gpu_gx.res_used, __ATOMIC_RELAXED), __atomic_load_n(&gpu_gx.pk_res, __ATOMIC_RELAXED), GPU_RES_MAX,
+        (unsigned long long)hv_l, (unsigned long long)hv_p, (unsigned long long)(__atomic_load_n(&gpu_gx.region_bytes, __ATOMIC_RELAXED) >> 20), hv_c,
+        __atomic_load_n(&gpu_gx.vt_conns, __ATOMIC_RELAXED), (unsigned long long)__atomic_load_n(&gpu_gx.vt_oldest_ms, __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&gpu_gx.oldest_fence_ms, __ATOMIC_RELAXED),
+        (unsigned long long)(smp != 0 && now >= smp ? now - smp : 0), __atomic_load_n(&gpu_gx.trace_supp, __ATOMIC_RELAXED));
+    return r < 0 ? 0 : (int)((unsigned long)r < n ? (unsigned long)r : n - 1);
+}
+
+/* Worker tick: sample the gauges every GPU_GAUGE_MS and print the line every GPU_LIVE_LINE_MS.  The worker is a host thread (its idle wait is at most GPU_IDLE_MS), so the line does not depend on the guest tick; the
+ * trail slice calls lkl_dev_gpu_line too, and this print is the carrier until it does. */
+static void
+gpu_live_tick(struct gpu_dev *g)
+{
+    static u64 line_ms;
+    const u64 now = gpu_now_ms();
+
+    if (now - __atomic_load_n(&gpu_gx.sampled_ms, __ATOMIC_RELAXED) >= GPU_GAUGE_MS)
+        gpu_gauge_sample(g);
+    if (now - line_ms >= GPU_LIVE_LINE_MS) {
+        char b[200];
+
+        line_ms = now;
+        if (lkl_dev_gpu_line(b, sizeof(b)) > 0)
+            lkl_printf("ps5: stats: %s\n", b);
+    }
+}
 
 /* -DLKL_GPU_SLOW_JOB=1 (default off): who made a queued control-queue job wait.  The gpu worker runs ONE job at a time to completion (SUBMIT_3D / flush / transfer wait for the server's reply inside it), so every
  * later command of every context, a CREATE_BLOB included, waits behind it, and the guest's synchronous waits (virtgpu_vq.c: CREATE_BLOB and CTX_CREATE) give up after their own timeout.  When a job
@@ -1338,6 +1484,7 @@ static void
 ring_append(struct gpu_dev *g, struct gpu_ring *r, struct gpu_job *j, u64 seq, u32 type, const void *payload, u32 plen)
 {
     j->seq = seq;
+    j->fence_ms = gpu_now_ms();
     j->resp_type = type;
     j->plen = plen;
     if (plen != 0)
@@ -1349,6 +1496,7 @@ ring_append(struct gpu_dev *g, struct gpu_ring *r, struct gpu_job *j, u64 seq, u
         r->head = j;
     r->tail = j;
     GST_ADD(g, fences_pending, 1);
+    gpu_pk32(&gpu_gx.pk_fences, GST_GET(g, fences_pending));
 }
 
 /* The early-signal hazard (docs/PS5_FENCE_TIMELINES.md "Per-file render timelines"): a fence WITHOUT ring info is on the guest's device-wide dma-fence context, and the stock driver signals every older fence of that context when
@@ -1657,7 +1805,7 @@ ctx_lose_traced(struct gpu_dev *g, struct gpu_ctx *c, const char *origin, u32 li
 {
     if (c->state != GC_LIVE)
         return;
-    GPU_CTX_LOG(g, "ps5: gpu ctx LOST id=%u cap=%u origin=%s:%u wire=0x%x phase=%s err=%d live=%llu\n",
+    GPU_CTX_LOGX(g, "ps5: gpu ctx LOST id=%u cap=%u origin=%s:%u wire=0x%x phase=%s err=%d live=%llu\n",
                 c->id, c->capset_id, origin, line, c->c.trace_cmd,
                 c->c.trace_phase != NULL ? c->c.trace_phase : "no-wire-error",
                 c->c.trace_error, (unsigned long long)GST_GET(g, ctx_live));
@@ -2029,7 +2177,7 @@ do_ctx_create(struct gpu_dev *g, struct gpu_job *j)
 #endif
 
     if (jr(j, 0, &cmd, sizeof(cmd)) < sizeof(cmd)) {
-        GPU_CTX_LOG(g, "ps5: gpu ctx refuse id=%u init=unavailable reason=malformed name=?\n",
+        GPU_CTX_LOGX(g, "ps5: gpu ctx refuse id=%u init=unavailable reason=malformed name=?\n",
                     j->hdr.ctx_id);
         GST_ADD(g, malformed, 1);
         job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
@@ -2039,7 +2187,7 @@ do_ctx_create(struct gpu_dev *g, struct gpu_job *j)
     gpu_trace_ctx_name(name, &cmd);
 #endif
     if (j->hdr.ctx_id == 0 || ctx_find(g, j->hdr.ctx_id) != NULL) {
-        GPU_CTX_LOG(g, "ps5: gpu ctx refuse id=%u init=0x%08x reason=%s name=%s\n",
+        GPU_CTX_LOGX(g, "ps5: gpu ctx refuse id=%u init=0x%08x reason=%s name=%s\n",
                     j->hdr.ctx_id, cmd.context_init,
                     j->hdr.ctx_id == 0 ? "invalid-id" : "duplicate-id", name);
         job_err(g, j, VGPU_RESP_ERR_INVALID_CONTEXT_ID);
@@ -2051,7 +2199,7 @@ do_ctx_create(struct gpu_dev *g, struct gpu_job *j)
             break;
         }
     if (c == NULL) {
-        GPU_CTX_LOG(g, "ps5: gpu ctx refuse id=%u init=0x%08x reason=table-full name=%s live=%llu\n",
+        GPU_CTX_LOGX(g, "ps5: gpu ctx refuse id=%u init=0x%08x reason=table-full name=%s live=%llu\n",
                     j->hdr.ctx_id, cmd.context_init, name,
                     (unsigned long long)GST_GET(g, ctx_live));
         GST_ADD(g, ctx_rejected, 1);
@@ -2096,6 +2244,7 @@ do_ctx_create(struct gpu_dev *g, struct gpu_job *j)
         goto lost;
     }
     GST_ADD(g, connects, 1);
+    conn.up_ms = gpu_now_ms();
     c->c = conn;
     GPU_PF_DO(c->c.pf_ctx = c->id; c->c.pf_job = j->pf_id);
     GPU_CREATE_STAGE(handshake);
@@ -2167,6 +2316,7 @@ do_ctx_create(struct gpu_dev *g, struct gpu_job *j)
     GPU_PF_DO(c->c.pf_job = 0);
     GPU_PF_DO(gpu_pf_context(c));
     GST_ADD(g, ctx_live, 1);
+    gpu_pk32(&gpu_gx.pk_ctx, GST_GET(g, ctx_live));
     GST_ADD(g, ctx_created, 1);
     GPIPE_CTX_CREATE(g, ctx_slot(g, c), c->id, cmd.debug_name);
     GPU_CTX_LOG(g, "ps5: gpu ctx create id=%u cap=%u init=0x%08x name=%s live=%llu\n",
@@ -2186,9 +2336,9 @@ lost:
     refused = e == GB_EPIPE || e == GB_ECONNRESET;
     if (refused)
         __atomic_add_fetch(&gpu_handshake_refused, 1, __ATOMIC_RELAXED);
-    GPU_CTX_LOG(g, "ps5: gpu ctx refuse id=%u init=0x%08x reason=%s name=%s err=%d\n",
+    GPU_CTX_LOGX(g, "ps5: gpu ctx refuse id=%u init=0x%08x reason=%s name=%s err=%d\n",
                 c->id, cmd.context_init, stage, name, e);
-    GPU_CTX_LOG(g, "ps5: gpu ctx LOST id=%u cap=%u init=0x%x origin=create/%s wire=0x%x phase=%s err=%d live=%llu\n",
+    GPU_CTX_LOGX(g, "ps5: gpu ctx LOST id=%u cap=%u init=0x%x origin=create/%s wire=0x%x phase=%s err=%d live=%llu\n",
                 c->id, c->capset_id, cmd.context_init, stage, c->c.trace_cmd,
                 c->c.trace_phase != NULL ? c->c.trace_phase : "no-wire-error",
                 e, (unsigned long long)GST_GET(g, ctx_live));
@@ -2213,7 +2363,7 @@ do_ctx_destroy(struct gpu_dev *g, struct gpu_job *j)
         job_err(g, j, VGPU_RESP_ERR_INVALID_CONTEXT_ID);
         return;
     }
-    GPU_CTX_LOG(g, "ps5: gpu ctx destroy id=%u cap=%u live=%llu\n",
+    GPU_CTX_LOGX(g, "ps5: gpu ctx destroy id=%u cap=%u live=%llu\n",
                 c->id, c->capset_id, (unsigned long long)GST_GET(g, ctx_live));
     if (c->state == GC_LIVE && c->capset_id != GPU_CAPSET_ID) {
         retire_start_job(g, j, NULL, c, VT_RET_CLOSE);
@@ -3354,6 +3504,8 @@ blob_status_step(struct gpu_dev *g, struct gpu_ctx *c)
     GST_ADD(g, blobs_created, 1);
     GST_ADD(g, blobs_live, 1);
     GST_ADD(g, blob_bytes_live, r->size);
+    gpu_pk32(&gpu_gx.pk_blobs, GST_GET(g, blobs_live));
+    gpu_pk64(&gpu_gx.pk_bytes, GST_GET(g, blob_bytes_live));
     HV_ADD(g, r);
     if (watch_arm(g, c) != 0) {
         ctx_lose(g, c);                             /* the blob itself stays: it is valid but stale */
@@ -3628,6 +3780,7 @@ do_attach(struct gpu_dev *g, struct gpu_job *j, int attach)
             ctx_share_note(g, r, slot);
             GST_ADD(g, imports, 1);
             GST_ADD(g, imports_live, 1);
+            gpu_pk32(&gpu_gx.pk_imports, (u32)GST_GET(g, imports_live));
         }
         job_reply(g, j, c->state == GC_LIVE ? VGPU_RESP_OK_NODATA : VGPU_RESP_ERR_UNSPEC, NULL, 0);
         return;
@@ -4454,6 +4607,7 @@ gpu_worker(void *arg)
         }
         if (stop)
             break;
+        gpu_live_tick(g);
         if (!lkl_host_is_dead()) {
             gpu_trace_window(g);
             vs_deadline_scan(g);
@@ -4766,6 +4920,8 @@ lkl_dev_gpu_add(const struct lkl_gpu_cfg *cfg, int *id_out)
     if (err != 0)
         return err;
     dev_memset(&gpu_st, 0, sizeof(gpu_st));
+    dev_memset(&gpu_gx, 0, sizeof(gpu_gx));
+    gpu_gx.started = 1;
     dev_memset(&gpu_ss, 0, sizeof(gpu_ss));
     dev_memset(&gpu_as, 0, sizeof(gpu_as));
 #if LKL_TARGET_GPU_PIPE

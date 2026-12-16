@@ -42,8 +42,11 @@ pools: it holds up to 16,384 registrations (the guest window's slot limit)
 and 4 GiB of registered bytes. The controller owns the allocation; the core
 registers it but does not allocate it or suballocate it.
 
-The existing kind-1 reply carries the BO handle and zero offset. The whole
-registered span is mapped or refused. `RELEASE` still returns `EBUSY` while a
+The existing kind-1 reply carries the BO handle and zero offset. A BO maps from
+offset 0 and only as itself: the length must round up to the registered 16 KiB
+size (gpud registers the 16 KiB rounded allocation; the guest blob and its
+window slot stay 4 KiB granular, so the slot covers the blob and never the
+registration's tail), anything else is refused. `RELEASE` still returns `EBUSY` while a
 guest mapping, including a revoked one on disconnect, can resolve its pages.
 The owner can unmap or release the native allocation only after `RELEASE`
 succeeds or the core has torn down the registration. No FD or scanout export

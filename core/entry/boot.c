@@ -110,12 +110,13 @@ static char ucmd[USER_CMDLINE_MAX];
 #define PF_CORE_PROF  2u
 #define PF_CORE_COORD 4u
 #define PF_CORE_HOSTWAIT 8u
-static unsigned pf_core_mask = PF_CORE_REC | PF_CORE_PROF | PF_CORE_COORD | PF_CORE_HOSTWAIT;
+#define PF_CORE_GASP  16u   /* the heartbeat / vitals / crash-detector thread, with or without windows */
+static unsigned pf_core_mask = PF_CORE_REC | PF_CORE_PROF | PF_CORE_COORD | PF_CORE_HOSTWAIT | PF_CORE_GASP;
 
 static int pf_parse_cmdline(const char *line, unsigned *mask)
 {
     const char *p = line;
-    *mask = PF_CORE_REC | PF_CORE_PROF | PF_CORE_COORD | PF_CORE_HOSTWAIT;
+    *mask = PF_CORE_REC | PF_CORE_PROF | PF_CORE_COORD | PF_CORE_HOSTWAIT | PF_CORE_GASP;
     while (*p) {
         const char *end, *name;
         unsigned bit = 0;
@@ -144,6 +145,8 @@ static int pf_parse_cmdline(const char *line, unsigned *mask)
                 bit = PF_CORE_COORD;
             else if (next - name == 13 && !__builtin_memcmp(name, "core_hostwait", 13))
                 bit = PF_CORE_HOSTWAIT;
+            else if (next - name == 4 && !__builtin_memcmp(name, "gasp", 4))
+                bit = PF_CORE_GASP;
             else
                 return LKL_EINVAL;
             *mask |= bit;
@@ -491,6 +494,7 @@ extern int lkl_pf_start(void);
 extern int lkl_pf_quiesce(void);
 extern int lkl_pf_stop(void);
 #endif
+extern void ps5_panicdump_quiesce(void) __attribute__((weak));   /* core/target/ps5_diag/ps5_panicdump.c (PS5 builds only) */
 
 static void dev_fini_worker(void *unused)
 {
@@ -657,6 +661,10 @@ static int teardown_once(lkl_u32 timeout_ms)
         TEARDOWN_BUSY("console", 0, 0);
         return LKL_EBUSY;
     }
+    /* The panic dump's rescue kthread (core/target/ps5_diag/ps5_panicdump.c, PS5 only) is a host kthread of this layer: it must be gone before the kthread wait below.  A no-op when called from that
+     * thread itself (its stage 2 runs this teardown) or while a panic is being handled; the thread is created again by the next ps5_panicdump_arm (PREPARE). */
+    if (ps5_panicdump_quiesce)
+        ps5_panicdump_quiesce();
     if (lkl_ld32(&lkl_keep.host_up)) {
         for (;;) {
             host_rec_for_each(reap_one, (void *)0);
@@ -881,7 +889,7 @@ static int boot_validate(void)
         const struct lkl_boot_disk *d = &a->disks[i];
 
         if (d->flags & ~(LKL_BOOT_F_DISK_RO | LKL_BOOT_F_DISK_SWAP |
-                         LKL_BOOT_F_DISK_GROW | LKL_BOOT_F_DISK_STRIPED))
+                         LKL_BOOT_F_DISK_GROW | LKL_BOOT_F_DISK_STRIPED | LKL_BOOT_F_DISK_BFS_BATCH))
             return LKL_EINVAL;
         if (d->flags & LKL_BOOT_F_DISK_SWAP) {
             if ((d->flags & LKL_BOOT_F_DISK_GROW) || ((a->flags & LKL_BOOT_F_MOUNT_ROOT) && i == a->root_disk) ||
@@ -1716,7 +1724,7 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
         (void)lkl_target_hostwait_start();
 #endif
 #if LKL_TARGET_PF
-    if (pf_core_mask & (PF_CORE_REC | PF_CORE_COORD)) {
+    if (pf_core_mask & (PF_CORE_REC | PF_CORE_COORD | PF_CORE_GASP)) {
         e = lkl_pf_start();
         if (e)
             host_log_printf("core: PF recorder unavailable err=%d\n", e);

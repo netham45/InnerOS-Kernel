@@ -20,6 +20,7 @@ import re
 import zlib
 from collections import Counter, defaultdict
 
+from . import blkwlog
 from . import families as FAM
 
 NS = 1_000_000_000
@@ -174,6 +175,7 @@ EVENT_RULES = [   # (compiled regex on the normalized text, class)
     (re.compile(r'^ps5: irq-stuck'), 'irq-stuck'),
     (re.compile(r'^ps5: panicdiag: installed'), 'panicdiag'),
     (re.compile(r'^ps5: panicdiag|PANIC'), 'crash'),
+    (re.compile(r'^pf core crash '),                                 'crash'),     # ps5_panicdiag_crash_report via the pf heartbeat thread: registers, panic text, Sony's record
     (re.compile(r'^ps5: gpuhang'), 'gpuhang'),
     (re.compile(r'^fatal:|FATAL:|\bPANIC\b|segfault at'), 'crash'),
     (re.compile(r'^gpud transfer \w+ failed|^stderr: MESA: error|^gpud Venus producer admission failed|^vtest sync-trace .*(rejected|refuse)'), 'renderer-error'),
@@ -212,6 +214,7 @@ class TextParser:
         self._pending_cyc = []       # [(sid, t, raw, src)] until the TSC rate is known
         self.t_last_prefix = 0.0
         self.mirror = False
+        self.wlog = blkwlog.BlkWriteLog()   # `ps5: blk wlog` lines and the host-error blocks they are joined to (summary() lands in the store meta)
         self._sib_prefixes = {r.sibling for r in FAM.RULES.values() if r.sibling}
         self._skel_cap = 4000
 
@@ -475,6 +478,11 @@ class TextParser:
         if mm:
             self._lap(int(mm.group(1)), t, src)
             return
+        if text.startswith('ps5: blk wlog '):
+            self.counts['blk_wlog_lines'] += 1
+            if not self.wlog.feed(text, t):
+                self.counts['blk_wlog_undecodable'] += 1
+            return
         for rx, cls in EVENT_RULES:
             if rx.search(text):
                 self._emit_event(t, tsrc, cls, source, text)
@@ -484,6 +492,7 @@ class TextParser:
         if fam is not None:
             if fam.prefix in HOSTERR_FAMILIES:        # the detail and probe lines are series and also events (their text carries the part/offset/probe words)
                 self._emit_event(t, tsrc, 'host-error', source, text)
+                self.wlog.note_line(text, t)
             self._family_line(fam, text, t, src, source, clipped)
             return
         self._learn_facts(text)

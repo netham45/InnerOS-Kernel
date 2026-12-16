@@ -9,6 +9,9 @@
 
 #include "ps5_ampr_diag.c"
 
+/* kernel_1060.bin: 0x3a12458 is the sx lock_object (name pointer); the lock word is +0x18. */
+_Static_assert(HB_GBASE_OFF == 0x3a12458u + 0x18u, "gb must read the sx_lock word, not the lock_object name pointer");
+
 struct lkl_kabi lkl_core_kabi;
 struct lkl_kimports lkl_core_imports;
 

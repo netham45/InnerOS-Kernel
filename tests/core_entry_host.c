@@ -20,6 +20,7 @@
 
 int lkl_blob_ctl(void *td, unsigned op, void *arg, unsigned callflags);
 void k1_set_pinned_threads(unsigned n);       /* core_entry_k1_host.c mock of lkl_host_pinned_threads() */
+int lkl_printf(const char *fmt, ...) { (void)fmt; return 0; }  /* the SMP lease sampler's lease-free report (core/entry/lease.c); the host layer is not linked */
 
 int checks, failures;
 #define CHECK(cond) do { checks++; if (!(cond)) { failures++; \

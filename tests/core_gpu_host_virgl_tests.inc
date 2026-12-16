@@ -4810,6 +4810,55 @@ static void test_region_stats(void)
     check_baseline("region-stats");
 }
 #endif
+/* GP1: the `gpu live` line (lkl_dev_gpu_line): field set, peaks that outlive the objects, <= 199 characters, truncation inside a small buffer. */
+static void test_gpu_live_line(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    char b[200], small[24];
+
+    gc.region = 256ull << 20;
+    srv_reset();
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(lkl_dev_gpu_line(b, sizeof(b)) > 0);
+    CHECK(strstr(b, "gpu live ctx=0/0/0 blobs=0/0 mapped=0 bytes=0/0M imp=0/0 fences=0/0 ") == b);
+    CHECK(c_ctx_create(1, 4) == VR_OK);
+    CHECK(c_blob(1, 100, 2, 1, 1000, 70ull << 20, 0) == VR_OK);
+    CHECK(lkl_dev_gpu_line(b, sizeof(b)) > 0);
+    CHECK(strstr(b, " ctx=1/0/1 blobs=1/1 ") != NULL && strstr(b, " bytes=70/70M ") != NULL && strstr(b, " hv=") != NULL && strstr(b, " smp_ms=") != NULL && strstr(b, " supp=") != NULL);
+    CHECK(strlen(b) <= 199);
+    CHECK(c_res(VC_UNREF, 0, 100) == VR_OK && c_ctx_destroy(1) == VR_OK);
+    CHECK(lkl_dev_gpu_line(b, sizeof(b)) > 0);
+    CHECK(strstr(b, " ctx=0/0/1 blobs=0/1 ") != NULL && strstr(b, " bytes=0/70M ") != NULL);   /* live back to 0, peaks stay */
+    CHECK(lkl_dev_gpu_line(small, sizeof(small)) == (int)sizeof(small) - 1 && strlen(small) == sizeof(small) - 1);
+    CHECK(lkl_dev_gpu_line(small, 0) == 0);
+    gpu_down();
+    check_baseline("gpu-live-line");
+}
+#if LKL_TARGET_GPU_CTX_TRACE
+/* K3: the trace budget is classed.  600 create+destroy pairs: the general class (`ctx create`) stops at 512 lines per device start and counts the rest, while every `ctx destroy` (exempt class) is printed. */
+static void test_trace_budget_classes(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    char b[200];
+    const char *p;
+    u32 i;
+
+    srv_reset();
+    CHECK(gpu_up(&gc) == 0);
+    for (i = 0; i < 600; i++) {
+        CHECK(c_ctx_create(2000 + i, 4) == VR_OK);
+        CHECK(c_ctx_destroy(2000 + i) == VR_OK);
+    }
+    CHECK(blob_log_has("ps5: gpu ctx create id=2511 "));
+    CHECK(!blob_log_has("ps5: gpu ctx create id=2512 "));                                   /* general budget spent */
+    CHECK(blob_log_has("ps5: gpu ctx destroy id=2599 "));                                   /* exempt: still printed */
+    CHECK(lkl_dev_gpu_line(b, sizeof(b)) > 0);
+    p = strstr(b, " supp=");
+    CHECK(p != NULL && atoi(p + 6) >= 88);
+    gpu_down();
+    check_baseline("trace-budget-classes");
+}
+#endif
 #if LKL_GPU_SLOW_JOB
 /* A new client's delayed handshake is reported as the job that held the
  * worker; blob replies no longer hold it. */

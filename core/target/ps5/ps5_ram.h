@@ -120,6 +120,7 @@ void ps5_ram_quiesce_skip(int on);       /* the controller is exiting (the proce
 void ps5_ram_quiesce_reset(void);        /* host tests / re-init: forget the armed process */
 void ps5_ram_export_totals(ps5_u64 *bytes, unsigned *n);
 void ps5_ram_window_totals(unsigned *windows, unsigned *pt_pages);
+void ps5_ram_export_ops(ps5_u64 *maps, ps5_u64 *forgets);   /* cumulative RAMMAP exports mapped / forgotten (lock-free, for the vitals line) */
 int ps5_ram_exports_live(void);          /* number of live RAMMAP mappings (the device's lkl_host_ram_exports_live) */
 
 /* ---- F5: what must be true after a donor's death (or any HALT) --------------------------------------------------------------------------------------- */

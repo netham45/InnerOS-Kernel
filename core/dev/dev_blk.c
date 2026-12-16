@@ -154,6 +154,7 @@ struct dev_blk {
     u32 read_streak;                     /* priority reads selected while a writer was queued */
     int stopping;
     int swap_cache, swap_err;           /* deferred swap loss is sticky for reads, even after a FLUSH */
+    u32 sync_failed;                    /* parts whose teardown fsync failed (set by the closing worker) */
     int close_req;                      /* 0 none, 1 requested, 2 running, 3 done */
     int open_req;                       /* same states: backend open() runs on a worker (its curthread is a thread of the kproc) */
     int open_err;
@@ -170,7 +171,7 @@ struct dev_blk {
     u32 wb_size, wb_head, wb_tail;      /* tail = ring offset of the oldest live cached write */
     u32 wb_live;                        /* cached writes not yet written to the host */
     struct blk_job *wb_first, *wb_last;
-    int wb_err;                         /* deferred root write failure reaches FLUSH; swap also latches swap_err */
+    int wb_err;                         /* deferred write failure: sticky, fails every FLUSH for the device's life; swap also latches swap_err */
     u64 wb_cached_total, wb_cached_bytes, wb_written_bytes;     /* cached writes accepted / their bytes / bytes the host calls have written (the drain proof at teardown) */
     u32 wb_errs;                        /* deferred host writes that failed */
     struct dev_blk_health health;       /* host I/O error count, set by the backend */
@@ -182,6 +183,9 @@ struct dev_blk {
 };
 
 static struct dev_blk *blk_list;
+#if DEV_BLK_PROFILE
+static void blk_dur_line(struct dev_blk *b);
+#endif
 #if DEV_BLK_PROFILE
 enum blk_idle_reason {
     BLK_IDLE_ADMISSION,
@@ -1786,6 +1790,8 @@ blk_worker(void *arg)
             lkl_mw_found(&mw, &b->kick);
             b->close_req = 2;
             lkl_host_hlock_unlock(b->lock);
+            if (b->be.sync != NULL)
+                b->sync_failed = b->be.sync(b->be.ctx);
             if (b->be.close != NULL)
                 b->be.close(b->be.ctx);
             lkl_host_hlock_lock(b->lock);
@@ -1928,7 +1934,7 @@ blk_worker(void *arg)
                 DEV_ATOMIC_ADD(&dev_stats.blk_errors, 1);
             lkl_host_hlock_lock(b->lock);
             if (flush_err) {
-                b->wb_err = 1;              /* the guest was told "written": the next FLUSH tells it otherwise */
+                b->wb_err = 1;              /* the guest was told "written": every later FLUSH tells it otherwise */
                 b->wb_errs++;
                 if (b->swap_cache)
                     b->swap_err = 1;        /* never return stale host data after losing an ACKed swap write */
@@ -1963,8 +1969,7 @@ blk_worker(void *arg)
             int werr;
 
             lkl_host_hlock_lock(b->lock);
-            werr = b->wb_err;
-            b->wb_err = 0;
+            werr = b->wb_err;               /* sticky: a lost ACKed write is never forgotten, every later FLUSH fails */
             lkl_host_hlock_unlock(b->lock);
             st = b->part_queues != NULL ? blk_fanout(worker, job) :
                  blk_backend_request(b, job, &job->io);
@@ -2325,11 +2330,31 @@ blk_wb_drain(struct dev_blk *b, lkl_u32 bound_ms)
     }
 }
 
+/* Shutdown waits for ACKed cached writes this long, root and swap alike.  The slowest host call observed is 22 s (docs/PS5_BLK_WRITEBACK.md); 60 s lets a drain survive
+ * two such calls back to back (the ring merges to a few host calls, so the rest is milliseconds) while a wedged host still cannot hold the teardown forever.  The old
+ * 10 s / 30 s were below the tail, so a slow but healthy host lost ACKed data. */
+#define BLK_SHUTDOWN_DRAIN_MS 60000u
+#ifdef LKL_DEV_TEST
+lkl_u32 dev_blk_test_drain_ms;          /* host tests shorten the bound to exercise the loss path */
+#endif
+
+static lkl_u32
+blk_drain_bound_ms(void)
+{
+#ifdef LKL_DEV_TEST
+    if (dev_blk_test_drain_ms != 0)
+        return dev_blk_test_drain_ms;
+#endif
+    return BLK_SHUTDOWN_DRAIN_MS;
+}
+
 static void
 blk_shutdown(struct dev_vdev *dev)
 {
     struct dev_blk *b = (struct dev_blk *)dev;
     int i, n = b->nworkers;
+    u32 lost_jobs = 0;
+    u64 lost_bytes = 0;
 
     if (n > 0) {
         /* The descriptor lives in the kproc table: close it from a worker.  Also under DEAD (HALT): the workers keep serving this request.  First the write-back cache: the guest was
@@ -2344,7 +2369,7 @@ blk_shutdown(struct dev_vdev *dev)
             lkl_host_hlock_unlock(b->lock);
             lkl_printf("ps5: blk wb drain begin: live=%u cached_writes=%llu cached_bytes=%llu written_bytes=%llu dead=%d\n", live0, (unsigned long long)cached, (unsigned long long)cbytes,
                        (unsigned long long)wbytes0, lkl_host_is_dead() ? 1 : 0);
-            waited = blk_wb_drain(b, b->swap_cache ? 30000u : 10000u);
+            waited = blk_wb_drain(b, blk_drain_bound_ms());
             lkl_host_hlock_lock(b->lock);
             live1 = b->wb_live; errs = b->wb_errs; wbytes1 = b->wb_written_bytes;
             lkl_host_hlock_unlock(b->lock);
@@ -2356,6 +2381,11 @@ blk_shutdown(struct dev_vdev *dev)
          * has observed every piece's completion. */
         lkl_host_hlock_lock(b->lock);
         b->stopping = 1;
+        for (const struct blk_job *j = b->writes.first; j != NULL; j = j->next)
+            if (j->cached && !j->wb_done) {     /* ACKed to the guest, not yet on the host: dropping it loses it */
+                lost_jobs++;
+                lost_bytes += j->write_bytes;
+            }
         blk_drop_queue(b, &b->small_reads);
         blk_drop_queue(b, &b->reads);
         blk_drop_queue(b, &b->writes);
@@ -2363,6 +2393,18 @@ blk_shutdown(struct dev_vdev *dev)
         lkl_host_hlock_unlock(b->lock);
         blk_kick(b);
         (void)blk_wait_req(b, &b->close_req, 10000);
+        lkl_host_hlock_lock(b->lock);
+        {
+            const u32 errs = b->wb_errs, sync_failed = b->sync_failed;
+            const u64 wb_bytes = b->wb_cached_bytes - b->wb_written_bytes;
+
+            lkl_host_hlock_unlock(b->lock);
+            if (lost_jobs != 0 || errs != 0 || sync_failed != 0)
+                lkl_printf("ps5: blk DATA LOSS at shutdown: dropped_acked_writes=%u dropped_bytes=%llu unwritten_bytes=%llu failed_deferred_writes=%u fsync_failed_parts=%u\n",
+                           lost_jobs, (unsigned long long)lost_bytes, (unsigned long long)wb_bytes, errs, sync_failed);
+            else
+                lkl_printf("ps5: blk shutdown synced: fsync_failed_parts=0\n");
+        }
     }
     lkl_host_hlock_lock(b->lock);
     b->stopping = 1;
@@ -2721,9 +2763,67 @@ dev_blk_profile_line(void)
                    (unsigned long long)__atomic_load_n(&b->profile.swap_cache_partial_reads, __ATOMIC_RELAXED));
         if (b->be.parts_line != NULL)
             b->be.parts_line(b->be.ctx, b->disk_unit);
+        blk_dur_line(b);
     }
 }
 #endif
+
+#if DEV_BLK_PROFILE
+/* `blkdiag dur`, from the sampler's dump (an independent carrier: not the guest tick).  Per disk: when the oldest write no fsync has covered yet completed and when the last
+ * successful fsync did (`now_ms` and `fsync_ok_ms` are lkl_mw_now() milliseconds, the clock of the `blk wlog` lines), fsync count/errors/latency, and the write-back state that the
+ * teardown `DATA LOSS` line only prints at the end.  The device-wide lkl_dev_stats follow the last disk. */
+static void
+blk_dur_line(struct dev_blk *b)
+{
+    struct dev_blk_dur d;
+    u32 wb_live, wb_errs, sync_failed;
+    int wb_err;
+    u64 cached, cbytes, wbytes;
+
+    if (b->be.dur_get == NULL)
+        return;
+    lkl_host_hlock_lock(b->lock);
+    wb_live = b->wb_live;
+    wb_errs = b->wb_errs;
+    wb_err = b->wb_err;
+    sync_failed = b->sync_failed;
+    cached = b->wb_cached_total;
+    cbytes = b->wb_cached_bytes;
+    wbytes = b->wb_written_bytes;
+    lkl_host_hlock_unlock(b->lock);
+    b->be.dur_get(b->be.ctx, &d);
+    lkl_printf("ps5: blkdiag dur disk=vd%c now_ms=%llu parts=%u dirty=%u unsynced_ms=%llu fsync_ok_ms=%llu fsync_ago_ms=%llu\n",
+               (int)('a' + b->disk_unit), (unsigned long long)(d.now_ns / 1000000u), d.parts, d.dirty_parts,
+               (unsigned long long)(d.oldest_unsynced_ns ? (d.now_ns - d.oldest_unsynced_ns) / 1000000u : 0),
+               (unsigned long long)(d.last_fsync_ok_ns / 1000000u),
+               (unsigned long long)(d.last_fsync_ok_ns ? (d.now_ns - d.last_fsync_ok_ns) / 1000000u : 0));
+    lkl_printf("ps5: blkdiag dur2 disk=vd%c fsync=%llu/%llu/%llu/%llu wb=%u/%u/%d/%u cached=%llu/%llu written_kib=%llu wlog=%llu/%llu/%llu\n",
+               (int)('a' + b->disk_unit), (unsigned long long)d.fsync_n, (unsigned long long)d.fsync_err,
+               (unsigned long long)(d.fsync_n ? d.fsync_lat_sum_us / d.fsync_n : 0), (unsigned long long)d.fsync_lat_max_us,
+               wb_live, wb_errs, wb_err, sync_failed, (unsigned long long)cached, (unsigned long long)(cbytes >> 10),
+               (unsigned long long)(wbytes >> 10), (unsigned long long)d.wlog_records, (unsigned long long)d.wlog_lines,
+               (unsigned long long)d.wlog_holes);
+    if (b->next_blk == NULL) {
+        struct lkl_dev_stats s;
+
+        lkl_dev_stats(&s);
+        lkl_printf("ps5: blkdiag durs rd=%llu/%llu wr=%llu/%llu fl=%llu err=%llu partial=%llu errno=%u dev=%u workers=%u\n",
+                   (unsigned long long)s.blk_read_ops, (unsigned long long)(s.blk_read_bytes >> 10),
+                   (unsigned long long)s.blk_write_ops, (unsigned long long)(s.blk_write_bytes >> 10),
+                   (unsigned long long)s.blk_flush_ops, (unsigned long long)s.blk_errors, (unsigned long long)s.blk_partial,
+                   s.blk_last_errno, s.ndevices, s.nworkers);
+    }
+}
+#endif
+
+/* The profile sampler's pass: print each disk's pending write-log line once it is 1 s old, so a death loses at most the last second of host calls. */
+void
+dev_blk_wlog_tick(void)
+{
+    for (struct dev_blk *b = blk_list; b != NULL; b = b->next_blk)
+        if (b->be.wlog_flush != NULL)
+            b->be.wlog_flush(b->be.ctx, 0);
+}
 
 void
 dev_blk_fini(void)

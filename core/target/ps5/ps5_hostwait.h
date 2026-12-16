@@ -29,19 +29,22 @@
 #define PS5_HW_TDS_RUNQ      ps5_fw(PS5_FW_PS5_CONST_RUNSTATE_RUNQ)
 #define PS5_HW_TDS_INHIB     ps5_fw(PS5_FW_PS5_CONST_RUNSTATE_INHIB)
 #define PS5_HW_KTEXT_BYTES   ps5_fw(PS5_FW_PS5_CONST_KERNEL_TEXT_BYTES)
+#define PS5_HW_KIMAGE_BYTES  ps5_fw(PS5_FW_PS5_CONST_KERNEL_IMAGE_BYTES)
 
 /* Frames walked up the kernel stack from the pcb's saved rbp: the first HW_SKIP are scheduler internals common to every wait (frame 0 = mi_switch, whose caller sched_switch is what
- * cpu_switch saved; frame 1 = sleepq_wait / turnstile_wait, the function that called mi_switch), so the key and the printed f0..f2 are the following HW_KEY_FRAMES: for a sleep _sleep (or
- * cv_wait..) and its callers, for a contended mutex mtx_lock_flags_ and its callers. */
+ * cpu_switch saved; frame 1 = sleepq_wait / turnstile_wait, the function that called mi_switch), so the key and the printed f0..f4 are the following HW_KEY_FRAMES.  What f0 is depends on
+ * the wait: _sleep for sleepq_wait / sleepq_timedwait (they tail-jump into mi_switch), sleepq_wait_sig for an interruptible sleep (_sleep is then f1), mtx_lock_flags_ for a contended
+ * mutex.  The deeper f3/f4 name the caller behind a shared helper. */
 #define HW_SKIP 2u
-#define HW_KEY_FRAMES 3u        /* frames in the histogram key and the printed line */
+#define HW_KEY_FRAMES 5u        /* frames in the histogram key and the printed line */
 #define HW_FRAMES (HW_SKIP + 6u) /* frames walked: the skipped ones plus six useful */
 _Static_assert(HW_FRAMES >= HW_SKIP + HW_KEY_FRAMES, "the key frames must lie inside the walked frames");
 #define HW_NAME 8u              /* characters kept of a wait / lock name */
 
 /* One fully resolved environment: offsets, state values and the only memory ranges a sample may dereference. */
 struct hw_env {
-    lkl_u64 text_lo, text_hi;           /* the kernel image text envelope: return addresses and name strings live here */
+    lkl_u64 text_lo, text_hi;           /* the kernel image text envelope: return addresses live here */
+    lkl_u64 img_hi;                     /* end of the kernel image: name strings live in [text_lo, img_hi), the text and the rodata above it */
     lkl_u64 core_lo, core_hi;           /* the core blob: lock names the core itself passed to mtx_init (0,0 = none) */
     lkl_u64 kva_min;                    /* lowest kernel virtual address a thread/stack pointer may have */
     lkl_u64 kstack_unit;                /* bytes of one td_kstack_pages unit */

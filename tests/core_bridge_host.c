@@ -38,6 +38,7 @@
 #include "net_xlate.h"
 #include "lkl_bridge.h"
 #include "window.h"
+#include "fd_acct.h"
 
 static int g_checks, g_fail;
 #define CHECK(cond) do { g_checks++; if (!(cond)) { g_fail++; \
@@ -832,6 +833,10 @@ static struct lkl_bridge_stats stats(void)
 {
     struct lkl_bridge_stats s;
 
+    char line[200] = "";
+    int n = lkl_bridge_line(line, sizeof(line));
+
+    CHECK(n == (int)strlen(line) && n <= 199 && (n == 0 || strncmp(line, "bridge conns=", 13) == 0));     /* BR1: self-contained, bounded */
     lkl_bridge_stats_get(&s);
     return s;
 }
@@ -2508,6 +2513,10 @@ int main(void)
         srv_unlink("wl0");
     }
     CHECK(fd_count() == fds0);
+    /* KF1: every descriptor the bridge installed was counted at its close (the fd_count checks above prove none leaked), so the ledger nets to zero */
+    CHECK(lkl_fd_acct[LKL_FA_BRIDGE][0] > 0 && lkl_fd_acct[LKL_FA_BRIDGE][0] == lkl_fd_acct[LKL_FA_BRIDGE][1]);
+    CHECK(lkl_fd_acct[LKL_FA_RELAY][0] == lkl_fd_acct[LKL_FA_RELAY][1]);
+    CHECK(lkl_fd_acct[LKL_FA_WIN][0] == lkl_fd_acct[LKL_FA_WIN][1] && lkl_fd_acct[LKL_FA_GPU][0] == lkl_fd_acct[LKL_FA_GPU][1]);
     __atomic_store_n(&poller_stop, 1, __ATOMIC_RELEASE);
     pthread_join(poller, NULL);
     CHECK(lkl_host_fini() == 0);

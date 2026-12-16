@@ -127,7 +127,7 @@ MUTANTS = [
     ('core uio resid not set', 'uio_put_i64(uio, k->uio_uio_resid, (lkl_s64)length);', '(void)length;', DEVFILE),
     ('core retries a no-progress EINTR forever-stop', '            if (resid == before)\n                continue;               /* interrupted, nothing moved: retry */', '            if (resid == before)\n                return error;', DEVFILE),
     ('core ignores the end-of-file zero transfer', '        if (resid == before) {\n            error = 5;                  /* EIO: zero-length transfer = end of file */\n            goto fail;\n        }', '        if (resid == before)\n            continue;', DEVFILE),
-    ('core does not count a failed host call', '    if (__atomic_fetch_add(&h->errors, 1, __ATOMIC_SEQ_CST) == 0)', '    if (0)', DEVFILE),
+    ('core does not count a failed host call', '    const u32 n = __atomic_fetch_add(&h->errors, 1, __ATOMIC_SEQ_CST) + 1;', '    const u32 n = 1;', DEVFILE),
     ('core drops the capacity check', '    if (offset > c->capacity || length > c->capacity - offset) {', '    if (0) {', DEVFILE),
     ('bind offset fget', 'r.fget = (int (*)(void *, int, void **, int))(ps5_fw_text(PS5_FW_KIMPORTS_FGET, b));', 'r.fget = (int (*)(void *, int, void **, int))(ps5_fw_text(PS5_FW_KIMPORTS_FDROP, b));'),
     ('bind offset sosend', 'r.sosend = (int (*)(void *, void *, void *, void *, void *, int, void *))(ps5_fw_text(PS5_FW_PS5_FUNC_FDNET_SOSEND, b));', 'r.sosend = (int (*)(void *, void *, void *, void *, void *, int, void *))(ps5_fw_text(PS5_FW_KIMPORTS_FGET, b));'),

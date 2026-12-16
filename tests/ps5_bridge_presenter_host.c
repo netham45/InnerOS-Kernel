@@ -54,6 +54,7 @@ int lkl_trigger_irq(int irq)
 }
 int lkl_get_free_irq(const char *name) { (void)name; return 7; }
 void lkl_put_irq(int n, const char *name) { (void)n; (void)name; }
+void ps5_exit_trace_step(unsigned step, int detail) { (void)step; (void)detail; }   /* the exit trace (core/target/ps5/ps5_exit.c, not linked): ps5_ram.c's teardown steps */
 static int wait_irq(int number, int before)
 {
     struct timespec deadline;
@@ -817,7 +818,9 @@ int main(void)
         REQUIRE(wl_wait(&wl.acked, 1, 4000));
         REQUIRE(wl.errors == 0 && wl.connections == 1);
     }
-    REQUIRE(gpu_guest_init() == 0);
+    e = gpu_guest_init();
+    if (e != 0) fprintf(stderr, "PRESENTER gpu_guest_init=%d\n", e);
+    REQUIRE(e == 0);
     REQUIRE(gpu_prepare_pixels() == 0);
     REQUIRE(gpu_flush() == 0x1100);
     REQUIRE(wl_wait(&wl.frames, 1, 4000));

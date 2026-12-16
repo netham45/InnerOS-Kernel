@@ -70,6 +70,7 @@ CORE_SOURCES = core/entry/entry.S core/entry/blob_header.c core/entry/keep.c \
 	core/host/host_dead.c core/host/host_ops.c core/host/host_str.c core/host/host_jmp.S
 CORE_SOURCES += core/host/host_selftest.c
 CORE_SOURCES += core/host/host_ft.c
+CORE_SOURCES += core/host/fd_acct.c
 CORE_SOURCES += core/host/host_mw.c
 CORE_SOURCES += core/dev/dev_env.c core/dev/dev_errno.c core/dev/dev_iomem.c \
 	core/dev/dev_virtio.c core/dev/dev_vpci.c core/dev/dev_balloon.c core/dev/dev_blk.c core/dev/dev_blk_file.c core/dev/dev_net.c core/dev/dev_net_nic.c core/dev/dev_gpu.c core/dev/dev_gpu_scanout.c core/dev/dev_gpu_wl.c core/dev/dev_gpu_vtest.c core/dev/dev_input.c core/dev/dev_snd.c core/dev/dev_snd_pa.c
@@ -96,6 +97,7 @@ CORE_SOURCES += core/target/ps5/entry_ps5.S core/target/ps5/ps5_fw.c
 # user-memory projection (WP-M2/M3, Ps5Mem): mm_proj.c includes core/target/ps5/mm_proj_target.inc (4 KiB PTEs in tables the core owns: ps5_ownpt.c); ps5_mm_adapt.c / mm_pte.c remain Sony's pmap adapter for the kernel arenas and the console self-tests
 CORE_SOURCES += core/target/ps5/ps5_mm_adapt.c core/target/ps5/mm_pte.c core/target/ps5/ps5_mm_selftest.c core/target/ps5/ps5_ram.c core/target/ps5/ps5_ptpool.c core/target/ps5/ps5_lease_stats.c core/target/ps5/ps5_ram_selftest.c core/target/ps5/ps5_cfi.c core/target/ps5/ps5_exit.c core/target/ps5/ps5_blkprobe.c core/target/ps5/ps5_sig_scratch.c core/target/ps5/ps5_proctest.c core/target/ps5/ps5_ad_wait.c core/target/ps5/ps5_ad_thread2.c core/target/ps5/ps5_ad_thread1.c core/target/ps5/ps5_ad_fpu.c core/target/ps5/ps5_ad_signal.c core/target/ps5/ps5_ad_fdnet.c core/target/ps5/ps5_ad_bridgenet.c core/target/ps5/ps5_ad_shmkq.c
 CORE_SOURCES += core/target/ps5/ps5_ad_shmmap.c
+CORE_SOURCES += core/target/ps5/ps5_s6_lines.c
 CORE_SOURCES += core/target/ps5/ps5_ownpt.c                                                   # page tables the core owns under a user pmap (the endpoint projector, RAMMAP windows, the signal scratch): docs/PS5_OWNED_PAGE_TABLES.md
 CORE_SOURCES += core/target/ps5/ps5_kmap.c                                                    # the core's own 4 KiB kernel-pmap mappings of guest frames (hosted vmalloc, the donated arena): docs/PS5_OWNED_PAGE_TABLES.md
 CORE_SOURCES += core/target/ps5/ps5_ad_gdt.c core/target/ps5/ps5_ad_ldt.c                 # i386 guests: update_gdt_fsbase/gsbase (TLS bases) and ldt_set (the ELF32 code alias, modify_ldt): docs/ps5_p3/i386.md
@@ -105,10 +107,11 @@ CORE_SOURCES += core/target/ps5/ps5_ft_stats.c
 CORE_SOURCES += core/target/ps5/ps5_mw_stats.c core/target/ps5/ps5_mem.c
 CORE_SOURCES += core/target/ps5/ps5_prof.c core/target/ps5/ps5_pri.c core/target/ps5/ps5_gtl.c core/target/ps5/ps5_ledger.c
 ifneq ($(findstring -DLKL_PF=1,$(PS5_EXTRA_CFLAGS)),)
-CORE_SOURCES += core/target/ps5/ps5_pf.c core/target/ps5/ps5_hostwait.c
+CORE_SOURCES += core/target/ps5/ps5_pf.c core/target/ps5/ps5_hostwait.c core/target/ps5/ps5_vitals.c core/target/ps5/ps5_vitals_fmt.c
 endif
-CORE_SOURCES += core/target/ps5_diag/ps5_panicdiag.c core/target/ps5_diag/ps5_gpuhang.c
+CORE_SOURCES += core/target/ps5_diag/ps5_panicdiag.c core/target/ps5_diag/ps5_gpuhang.c core/target/ps5_diag/ps5_panicdump.c
 CORE_SOURCES += core/target/ps5/ps5_stage.c core/target/ps5/ps5_tables.c core/target/ps5/ps5_adapt.c core/target/ps5/ps5_ampr_diag.c
+CORE_SOURCES += core/target/ps5/ps5_hwdiag.c core/target/ps5/ps5_hwdiag_fmt.c       # boot-time MCA/PAT/MTRR report + memory-type event log (docs/PS5_FIRST_CORE_RUN.md "Memory-type audit")
 CORE_PS5_PACK = --ps5-container $(CORE_BUILD)/lkl-core-ps5.blob
 CORE_LDS = core/build/blob-ps5.lds
 endif

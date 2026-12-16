@@ -17,11 +17,12 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from loader_ack_collector import AckCollector  # noqa: E402
+from gasp_collector import GaspCollector, PORT as GASP_PORT  # noqa: E402
 
 if len(sys.argv) == 3 and sys.argv[1] == "--status":
     root = Path(sys.argv[2])
     for port, name in ((9634, "loader-ack-9634.log"), (9640, "manager-ws.log"),
-                       (9645, "logs-9645.log"), (9530, "logs-9530.log")):
+                       (9645, "logs-9645.log"), (9530, "logs-9530.log"), (9535, "gasp-9535.log")):
         status = root / f"status-{port}.jsonl"
         row = {}
         if status.exists():
@@ -94,6 +95,12 @@ def stream(port):
             stop.wait(1)
 
 
+def gasp():
+    """Last-gasp UDP datagrams (console UDP 9535): written beside the TCP streams as gasp-9535.log, which survives a stream that ends behind a window dump."""
+    GaspCollector(HOST, RUN / f"gasp-{GASP_PORT}.log", GASP_PORT, stop=stop,
+                  record=lambda **fields: record(GASP_PORT, **fields)).run()
+
+
 def loader():
     path = RUN / "loader-ack-9634.log"
     attempts = 0
@@ -139,6 +146,7 @@ def main():
     for port in (9645, 9530):
         threading.Thread(target=stream, args=(port,), daemon=True).start()
     threading.Thread(target=loader, daemon=True).start()
+    threading.Thread(target=gasp, daemon=True).start()
     while not stop.is_set():
         with (RUN / "native-status.log").open("ab", buffering=0) as out:
             child = subprocess.Popen([sys.executable, str(SCRIPT), f"http://{HOST}:9640",

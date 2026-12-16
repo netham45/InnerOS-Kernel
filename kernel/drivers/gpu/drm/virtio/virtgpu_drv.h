@@ -450,6 +450,23 @@ void virtio_gpu_notify(struct virtio_gpu_device *vgdev);
 void virtio_gpu_hotplug_work(struct work_struct *work);
 void virtio_gpu_fence_wd_func(struct work_struct *work);
 
+/* Guest-side counters for the "ps5: vgpu" line (virtio_gpu_diag_line, virtgpu_fence.c).  Relaxed atomics, bumped on slow paths only; one GPU device per guest. */
+struct virtio_gpu_diag {
+	atomic_t gem_live;		/* shmem GEM objects created and not yet cleaned up (vram objects are created in virtgpu_vram.c and not counted here) */
+	atomic64_t gem_bytes;		/* their total size */
+	atomic64_t gem_created, gem_freed;
+	atomic64_t fences_emitted;
+	atomic64_t fence_age_max_ns;	/* longest emit -> signal latency seen */
+	atomic_t ctrlq_waiters, cursorq_waiters;	/* tasks blocked in wait_event for ring space right now */
+	atomic64_t ctrlq_waits, cursorq_waits;	/* times a submit had to wait for ring space */
+	atomic64_t ring_wait_max_ns;	/* longest such wait */
+	atomic64_t last_line_ns;	/* rate limit of the stats line */
+};
+extern struct virtio_gpu_diag virtio_gpu_diag;
+void virtio_gpu_diag_line(struct virtio_gpu_device *vgdev, bool force);
+u64 virtio_gpu_diag_ring_wait_begin(atomic_t *waiters, atomic64_t *waits);
+void virtio_gpu_diag_ring_wait_end(atomic_t *waiters, u64 start_ns);
+
 int
 virtio_gpu_cmd_resource_assign_uuid(struct virtio_gpu_device *vgdev,
 				    struct virtio_gpu_object_array *objs);

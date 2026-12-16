@@ -120,6 +120,7 @@ struct lkl_proc_steps {
     struct lkl_proc_step_last last;
 };
 void lkl_proc_steps_get(struct lkl_proc_steps *out);
+lkl_u32 lkl_proc_kproc_pid(void);           /* pid of the kproc "lkl" (LKL_CTL_LIFECYCLE kproc_pid); 0 while it does not exist */
 void lkl_proc_steps_line(void);             /* the periodic dump (core/target/ps5 lkl_target_stats_line): ring lines while LKL_PROC_STEPS, nothing otherwise */
 
 /* PID 1 (plan 3.1): claim init, clone the launcher, stock execve, create the endpoint.  Runs on the
@@ -152,6 +153,20 @@ struct lkl_snap_core;
 struct lkl_snap_task;
 void lkl_proc_snapshot_core(struct lkl_snap_core *out);
 lkl_u32 lkl_proc_snapshot_tasks(struct lkl_snap_task *out, lkl_u32 max);
+/* Same, for the profiler's window-open/close capture.  flags: LKL_SNAP_F_NO_RESIDENT skips the resident-page query (it takes the projector mutex,
+ * which an MM batch can hold for long).  The Linux-side buffer is sized by the live task count (<= max), not by `max`.  When `now` and `stamp_ns` are
+ * non-NULL, stamp_ns[i] = now() right after task i's Linux queries: the instant its utime/stime were read. */
+#define LKL_SNAP_F_NO_RESIDENT 0x1u
+lkl_u32 lkl_proc_snapshot_tasks_ex(struct lkl_snap_task *out, lkl_u32 max, lkl_u32 flags,
+                                   lkl_u64 *stamp_ns, lkl_u64 (*now)(void));
+
+/* Profiler endpoint sampler progress (LKL_PF builds): rotating cursor over all live endpoints, LKL_PF_SAMPLE_CAP per tick.
+ * over_probe_max = live endpoints beyond LKL_EPT_PROBE_MAX (384) at the last tick: the old sampler never looked at those; the cursor covers them. */
+struct lkl_proc_pf_sample_stats {
+    lkl_u64 ticks, pinned;
+    lkl_u32 cursor, total, over_probe_max, laps;
+};
+void lkl_proc_pf_sample_stats(struct lkl_proc_pf_sample_stats *out);
 
 /* LKL_CORE_TEST only: detach the vmproj of the process with this Linux tgid from its Linux mm (needs the CPU lease: call inside a guarded entry).  Returns the
  * number detached.  Reproduces the state a failed native exec leaves behind. */

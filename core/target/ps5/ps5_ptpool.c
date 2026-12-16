@@ -6,6 +6,7 @@
 #include "ps5_mm_adapt.h"
 #include "ps5_adapt.h"
 #include "mm_pte.h"
+#include "ps5_kmap.h"
 #include "lkl_keep.h"
 #include "lkl_mm.h"
 #include "lkl_mm_counter.h"
@@ -377,9 +378,11 @@ extern void lkl_mm_leaf_counts(ps5_u32 out[2]) __attribute__((weak));      /* mm
 
 extern void ps5_lease_stats_line(void) __attribute__((weak));       /* ps5_lease_stats.c: the lease-phase lines (absent in host builds that do not link it) */
 extern void lkl_net_icmp_line(void) __attribute__((weak));          /* core/net/net_icmp.inc: the ICMP echo proxy counters (absent unless LKL_TARGET_NET_ICMP; silent until a counter moved) */
+extern void lkl_s6_stats_lines(void) __attribute__((weak));  /* core/host/fd_acct.c: net / bridge / kq / kfds lines (S6) */
 extern void lkl_net_socket_line(void) __attribute__((weak));        /* socket-table occupancy and separate registry/native fd pressure */
 extern void lkl_dev_file_line(void) __attribute__((weak));          /* core/dev/dev_blk_file.c: part-file descriptor open/close and reference counters (silent until a part was opened) */
 extern void lkl_proc_steps_line(void) __attribute__((weak));        /* core/proc/proc_start.c: LKL_PROC_STEPS counters (writes nothing while the knob is off; absent in host builds without core/proc) */
+extern void lkl_mm_vplock_line(void) __attribute__((weak));         /* core/mm/mm_proj.c: vmproj lock contention by caller class (silent until the lock was taken) */
 
 void lkl_target_stats_line(void)
 {
@@ -401,20 +404,42 @@ void lkl_target_stats_line(void)
     lkl_printf("ps5: stats: mm attached=%llu live=%llu map_rw=%llu map_ro=%llu unmap=%llu/%llu prot=%llu shortage=%llu naps=%llu err=%llu\n", (unsigned long long)ms.attached,
                (unsigned long long)ms.vmproj_live, (unsigned long long)ms.map_rw, (unsigned long long)ms.map_ro, (unsigned long long)ms.unmap_calls, (unsigned long long)ms.unmap_pages,
                (unsigned long long)ms.protect_calls, (unsigned long long)ms.map_shortage, (unsigned long long)ms.map_backoff_naps, (unsigned long long)ms.errors);
-    {   /* ps5_ownpt.c inval(): calls = sum of the per-kind counts; dirty_only = calls whose only present_changed was a Dirty-bit difference; cyc = TSC cycles inside the kernel's invalidate_range; pages = translations really rewritten or cleared, span = pages of the ranges handed to invalidate_range (a release spans 512 GiB) */
+    {   /* ps5_ownpt.c inval(): calls = sum of the per-kind counts (the all-CPU shootdowns actually issued); cyc = TSC cycles inside the kernel's invalidate_range; pages = translations really rewritten or cleared, span = pages of the ranges handed to
+         * invalidate_range (a release spans 512 GiB).  inval-fan: the same calls by the popcount of pmap+0x40 (pm_active) when the call began: f1 = 0 or 1 CPU, f2_3, f4_7, f8_11, f12p; each n/cyc/max.  inval-chg: by what the rewrite
+         * did (strongest slot of the call).  inval-skip: ps5_own_set rewrites answered without a shootdown (WIDEN = access only gained on the same frame, DONLY = Accessed/Dirty only) and the local invlpg passes done instead.
+         * One line stays under the 199 characters lkl_printf formats. */
         struct ps5_mm_stats is;
         unsigned long long calls = 0;
         unsigned k;
+#define IU(x) ((unsigned long long)(x))
 
         ps5_mm_stats(&is);
         for (k = 0; k < PS5_INVAL_KINDS; k++)
             calls += is.inval_kind[k];
-        lkl_printf("ps5: stats: inval calls=%llu pages=%llu dirty_only=%llu cyc=%llu max_cyc=%llu\n", calls, (unsigned long long)is.inval_pages, (unsigned long long)is.inval_dirty_only,
-                   (unsigned long long)is.inval_cycles, (unsigned long long)is.inval_max_cycles);
-        lkl_printf("ps5: stats: inval-op map=%llu slots=%llu unmap=%llu prot=%llu other=%llu\n", (unsigned long long)is.inval_kind[PS5_INVAL_MAP], (unsigned long long)is.inval_kind[PS5_INVAL_SLOTS],
-                   (unsigned long long)is.inval_kind[PS5_INVAL_UNMAP], (unsigned long long)is.inval_kind[PS5_INVAL_PROT], (unsigned long long)is.inval_kind[PS5_INVAL_OTHER]);
-        lkl_printf("ps5: stats: inval-span span=%llu max_span=%llu\n", (unsigned long long)is.inval_span,
-                   (unsigned long long)is.inval_max_span);
+        lkl_printf("ps5: stats: inval calls=%llu pages=%llu cyc=%llu max_cyc=%llu\n", calls, IU(is.inval_pages), IU(is.inval_cycles), IU(is.inval_max_cycles));
+        lkl_printf("ps5: stats: inval-op map=%llu slots=%llu unmap=%llu prot=%llu other=%llu\n", IU(is.inval_kind[PS5_INVAL_MAP]), IU(is.inval_kind[PS5_INVAL_SLOTS]),
+                   IU(is.inval_kind[PS5_INVAL_UNMAP]), IU(is.inval_kind[PS5_INVAL_PROT]), IU(is.inval_kind[PS5_INVAL_OTHER]));
+        lkl_printf("ps5: stats: inval-span span=%llu max_span=%llu\n", IU(is.inval_span), IU(is.inval_max_span));
+        lkl_printf("ps5: stats: inval-fan f1=%llu/%llu/%llu f2_3=%llu/%llu/%llu f4_7=%llu/%llu/%llu\n", IU(is.inval_fan_calls[PS5_FAN_1]), IU(is.inval_fan_cyc[PS5_FAN_1]), IU(is.inval_fan_max[PS5_FAN_1]),
+                   IU(is.inval_fan_calls[PS5_FAN_2_3]), IU(is.inval_fan_cyc[PS5_FAN_2_3]), IU(is.inval_fan_max[PS5_FAN_2_3]), IU(is.inval_fan_calls[PS5_FAN_4_7]), IU(is.inval_fan_cyc[PS5_FAN_4_7]),
+                   IU(is.inval_fan_max[PS5_FAN_4_7]));
+        lkl_printf("ps5: stats: inval-fanhi f8_11=%llu/%llu/%llu f12p=%llu/%llu/%llu\n", IU(is.inval_fan_calls[PS5_FAN_8_11]), IU(is.inval_fan_cyc[PS5_FAN_8_11]), IU(is.inval_fan_max[PS5_FAN_8_11]),
+                   IU(is.inval_fan_calls[PS5_FAN_12P]), IU(is.inval_fan_cyc[PS5_FAN_12P]), IU(is.inval_fan_max[PS5_FAN_12P]));
+        lkl_printf("ps5: stats: inval-chg widen=%llu/%llu narrow=%llu/%llu frame=%llu/%llu\n", IU(is.inval_chg_calls[PS5_CHG_WIDEN]), IU(is.inval_chg_cyc[PS5_CHG_WIDEN]), IU(is.inval_chg_calls[PS5_CHG_NARROW]),
+                   IU(is.inval_chg_cyc[PS5_CHG_NARROW]), IU(is.inval_chg_calls[PS5_CHG_FRAME]), IU(is.inval_chg_cyc[PS5_CHG_FRAME]));
+        lkl_printf("ps5: stats: inval-chg2 donly=%llu/%llu clear=%llu/%llu other=%llu/%llu\n", IU(is.inval_chg_calls[PS5_CHG_DONLY]), IU(is.inval_chg_cyc[PS5_CHG_DONLY]), IU(is.inval_chg_calls[PS5_CHG_CLEAR]),
+                   IU(is.inval_chg_cyc[PS5_CHG_CLEAR]), IU(is.inval_chg_calls[PS5_CHG_OTHER]), IU(is.inval_chg_cyc[PS5_CHG_OTHER]));
+        lkl_printf("ps5: stats: inval-skip widen=%llu donly=%llu local=%llu\n", IU(is.inval_skip[PS5_CHG_WIDEN]), IU(is.inval_skip[PS5_CHG_DONLY]), IU(is.inval_local));
+#undef IU
+    }
+    {   /* ps5_kmap.c ps5_kmap_unmap: every Linux pte_clear of a hosted alias is one single-page call with a synchronous all-CPU invalidate; cyc = TSC cycles per call summed / worst; if_off = calls with interrupts disabled */
+        struct ps5_kmap_stats ks;
+
+        ps5_kmap_stats_get(&ks);
+        if (ks.unmap_calls != 0)
+            lkl_printf("ps5: stats: kmap-unmap calls=%llu pages=%llu cleared=%llu single=%llu cyc=%llu max_cyc=%llu if_off=%llu\n", (unsigned long long)ks.unmap_calls, (unsigned long long)ks.unmap_pages,
+                       (unsigned long long)ks.unmap_cleared, (unsigned long long)ks.unmap_single, (unsigned long long)ks.unmap_cycles, (unsigned long long)ks.unmap_max_cycles,
+                       (unsigned long long)ks.unmap_if_off);
     }
     if (lkl_mm_leaf_counts != 0) {
         ps5_u32 lc[2];
@@ -439,8 +464,12 @@ void lkl_target_stats_line(void)
         lkl_net_socket_line();
     if (lkl_dev_file_line != 0)
         lkl_dev_file_line();
+    if (lkl_mm_vplock_line != 0)
+        lkl_mm_vplock_line();
     if (lkl_net_icmp_line != 0)
         lkl_net_icmp_line();
+    if (lkl_s6_stats_lines != 0)
+        lkl_s6_stats_lines();
 }
 
 /*

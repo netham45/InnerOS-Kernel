@@ -406,6 +406,13 @@
       ]
     },
     {
+      "name": "core_vqwatch_host",
+      "command": [
+        "{python}",
+        "tests/core_vqwatch_host.py"
+      ]
+    },
+    {
       "name": "core_wakewd_host",
       "command": [
         "{python}",

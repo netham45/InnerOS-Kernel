@@ -46,7 +46,7 @@ virgl_anchor_drop(struct gpu_dev *g)
 
     if (g->virgl_anchor.fd < 0)
         return;
-    GPU_CTX_LOG(g, "ps5: gpu virgl anchor LOST wire=0x%x phase=%s err=%d live=%llu\n",
+    GPU_CTX_LOGX(g, "ps5: gpu virgl anchor LOST wire=0x%x phase=%s err=%d live=%llu\n",
                 g->virgl_anchor.trace_cmd,
                 g->virgl_anchor.trace_phase != NULL ? g->virgl_anchor.trace_phase : "no-wire-error",
                 g->virgl_anchor.trace_error, (unsigned long long)GST_GET(g, ctx_live));
@@ -100,6 +100,7 @@ virgl_anchor_open(struct gpu_dev *g)
         return e;
     }
     GST_ADD(g, connects, 1);
+    g->virgl_anchor.up_ms = gpu_now_ms();
     e = vt_handshake(g, &g->virgl_anchor);
     if (e == 0)
         e = vt_probe_submit_status(g, &g->virgl_anchor);
@@ -1502,6 +1503,8 @@ gpu_virgl_readback_connect(struct gpu_dev *g, struct vt_conn *c)
     if (e == 0)
         GST_ADD(g, connects, 1);                     /* counted like the anchor's and the writers' connections: the VM proof of one persistent reader reads it */
     if (e == 0)
+        c->up_ms = gpu_now_ms();
+    if (e == 0)
         e = vt_handshake(g, c);
     if (e == 0)
         e = vt_probe_transfer_status(g, c);
@@ -1607,7 +1610,7 @@ gpu_virgl_scanout_release_blob(struct gpu_dev *g, u32 slot, u32 gen, u64 handle)
         } else {
             /* Never discard a pinned image silently: closing this owner
              * connection disowns all its tickets on the gpud side. */
-            GPU_CTX_LOG(g, "ps5: gpu Venus scanout release queue full; losing ctx=%u\n", c->id);
+            GPU_CTX_LOGX(g, "ps5: gpu Venus scanout release queue full; losing ctx=%u\n", c->id);
             ctx_lose(g, c);
         }
         return;
@@ -1686,7 +1689,7 @@ gpu_virgl_scanout_release(struct gpu_dev *g, u64 handle)
             g->scanout_releases[at].slot = GPU_CTX_TABLE;
             g->scanout_releases[at].gen = 0;
         } else {
-            GPU_CTX_LOG(g, "ps5: gpu VirGL scanout release queue full; losing anchor\n");
+            GPU_CTX_LOGX(g, "ps5: gpu VirGL scanout release queue full; losing anchor\n");
             virgl_anchor_drop(g); /* gpud disowns all this connection's tickets */
         }
         return;

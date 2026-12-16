@@ -229,9 +229,18 @@ ps5: stats: ptpool | core15 | | last_free:g:pages min_free:g:pages checks:c refu
 ps5: stats: ptguard | core15 | | domain0_fallback:c unreadable:c reserve_eagain:c
 ps5: stats: mm | core15 | | attached:c live:g map_rw:c map_ro:c unmap=[calls:c,pages:c:pages] prot:c shortage:c naps:c err:c
 ps5: stats: leaf | core15 | | map2m:c ineligible:c
+# dirty_only was printed until the D-bit-only shootdown was removed (sessions before that); the fan/chg/skip lines are ps5_ownpt.c inval() by popcount(pm_active), by what the rewrite did, and the rewrites answered without a shootdown
 ps5: stats: inval | core15 | | calls:c pages:c:pages dirty_only:c cyc:c:cyc max_cyc:g:cyc
 ps5: stats: inval-op | core15 | | map:c slots:c unmap:c prot:c other:c
 ps5: stats: inval-span | core15 | | span:c:pages max_span:g:pages
+ps5: stats: inval-fan | core15 | | f1=[n:c,cyc:c:cyc,max:g:cyc] f2_3=[n:c,cyc:c:cyc,max:g:cyc] f4_7=[n:c,cyc:c:cyc,max:g:cyc]
+ps5: stats: inval-fanhi | core15 | | f8_11=[n:c,cyc:c:cyc,max:g:cyc] f12p=[n:c,cyc:c:cyc,max:g:cyc]
+ps5: stats: inval-chg | core15 | | widen=[n:c,cyc:c:cyc] narrow=[n:c,cyc:c:cyc] frame=[n:c,cyc:c:cyc]
+ps5: stats: inval-chg2 | core15 | | donly=[n:c,cyc:c:cyc] clear=[n:c,cyc:c:cyc] other=[n:c,cyc:c:cyc]
+ps5: stats: inval-skip | core15 | | widen:c donly:c local:c
+# core/mm/mm_proj.c lkl_mm_vplock_line: vmproj lock acquires by caller class (silent until the lock was taken)
+ps5: stats: vplock | core15 | key=cls | n:c cont:c wait:c:cyc max:g:cyc
+ps5: stats: kmap-unmap | core15 | | calls:c pages:c:pages cleared:c:pages single:c cyc:c:cyc max_cyc:g:cyc if_off:c
 ps5: stats: ptres | core15 | | pages:g:pages free:g:pages min_free:g:pages in_use:g:pages room_checks:c room_refused:c installs:c
 # core/net/net_sock.c, net_icmp.inc (silent until a counter moved)
 ps5: stats: host-sockets | core15 | | live:g peak:g limit:g slot_full:c native_fd_full:c opened:c closed:c
@@ -269,6 +278,21 @@ ps5: blk hosterr | event | key=disk,op | n:c part:g off:g len:g errno:g blk:g se
 # core/dev/dev_blk_file.c file_probe: after a failed read, at most 16 per disk and boot; retry/nb (-2,-1,+1,+2 blocks of the part) are ok|e<errno>|- words and failparts is p+p+.. (declared only so they are not
 # counted undeclared; they have no numeric value and make no point), row=fail/probed over the other parts of the set
 ps5: blk hostprobe | event | key=disk | n:c part:g blk:g off:g rowerr:g row=[fail:g,probed:g] retry:g nb:g failparts:g
+# core/dev/dev_blk_file.c file_wlog_*: one line per up to 32 host write/fsync calls of a disk, the calls packed as base64 (decoded by pfview/blkwlog.py into a per-(part,block) write timeline; the
+# line is never a series).  s = sequence number of the line's first call (a jump = lost lines), t = its completion time in ms of the lkl_mw_now clock, n = calls in the line.  Printed when 32 calls are
+# pending, the packed bytes are full, or the oldest is 1 s old (the profile sampler's tick), and at teardown
+ps5: blk wlog | event | key=d | s:g t:g n:g
+# core/dev/dev_blk.c blk_dur_line, from the sampler dump: per disk the oldest completed write no successful fsync has covered yet (unsynced_ms, 0 = none; dirty part files), the last successful fsync
+# (fsync_ok_ms on the lkl_mw_now clock of the wlog lines, fsync_ago_ms its age), and the host fsync calls, the write-back ring state that the shutdown DATA LOSS line reports at the end, and the write log totals
+ps5: blkdiag dur | prof15 | key=disk | now_ms:g parts:g dirty:g unsynced_ms:g:ms fsync_ok_ms:g fsync_ago_ms:g:ms
+ps5: blkdiag dur2 | prof15 | key=disk | fsync=[n:c,err:c,avg_us:g:us,max_us:g:us] wb=[live:g,errs:c,err:g,sync_failed:g] cached=[n:c,kib:c:KiB] written_kib:c:KiB wlog=[records:c,lines:c,holes:c]
+ps5: blkdiag durs | prof15 | | rd=[ops:c,kib:c:KiB] wr=[ops:c,kib:c:KiB] fl:c err:c partial:c errno:g dev:g workers:g
+# core/target/ps5/ps5_hostwait.c hw_emit (pf=core_hostwait), once per pf window that had host calls: up to 12 histogram entries (one sample = one 250 us tick that found a blk worker in a host call; n/pct are
+# the window's samples of that key; wchan is hex, the f0..f4 frames are +0x text offsets, so they are identity tokens), a states line and a total line whose calls/us are per op (calls that finished in the window and
+# their host microseconds)
+ps5: blk hostwait states | event | | run:g sleep:g lock:g rej:g td:g stk:g pcb:g rip:g race:g full:g lost:g
+ps5: blk hostwait total | event | | win:g ticks:g busy:g samples:g cov:g host_us:g:us tick_us:g:us calls=[r:g,w:g,f:g] us=[r:g,w:g,f:g]
+ps5: blk hostwait | event | key=op,state,wmesg,lock,f0,f1,f2,f3,f4 | wchan:g n:g pct:g inh:g cpu:g
 # core/dev/dev_gpu.c, dev_gpu_pipe.inc
 ps5: gpu ctrlq | core15 | | outstanding:g avail:g last_avail:g used:g dq:g status_pending:g vs_jobs:g ring_jobs:g inbox:g retire_pending:g held_retirements:g retire_parked:g anchor_parked:g tl0:g sc:g
 # core/dev/dev_gpu_cmd_prof.inc gpc_dump / dev_gpu_pipe.inc: per-window histograms (swapped and zeroed each dump), printed only when n > 0

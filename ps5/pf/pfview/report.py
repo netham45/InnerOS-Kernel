@@ -12,15 +12,17 @@ unexplained) are counted in the coverage section and in the `all windows` record
 import os
 from collections import defaultdict
 
-from . import viewspec
-from .aggregate import (NOISE_CLASSES, NS, STATE_COMPLETE, STATE_ORDER, Agg, SeriesSet, clip_pieces, subsystem_of)
-from .overview import frame_traces, Ctx
+from . import blkwlog, viewspec
+from .aggregate import (NOISE_CLASSES, NS, STATE_COMPLETE, STATE_ORDER, Agg, SeriesSet, clip_pieces, subsystem_of, pa)
+from .overview import frame_traces, Ctx, drop_share, extend_to_events
 from .store import LAYER_NAMES, Store
 
 SPAN_EXCLUDE = ('THR_CPU', 'THR_CPU_COVERAGE')     # their dur is the sampling interval, not work
 TOP_PROCS = 30
 TOP_KINDS = 40
 LAP_MERGE_NS = 10 * NS
+GAUGE_COLUMNS = tuple(n for s in pa.GAUGE_SETS for n in s)
+GAUGE_ROWS = 60
 
 
 def secs(ns, digits=3):
@@ -109,7 +111,7 @@ class Report:
                     drop += r['dropped']
             used = sum(w['t1'] - w['t0'] for w in ws if w['layers'][layer]['state'] == STATE_COMPLETE)
             rows.append([layer, len(ws)] + [st.get(s, 0) for s in STATE_ORDER] +
-                        [f'{decl:,}', f'{drop:,} ({drop / decl * 100:.2f}%)' if decl else '-', f'{used / NS:.2f}'])
+                        [f'{decl:,}', f'{drop:,} ({drop_share(drop, decl) * 100:.2f}%)' if decl + drop else '-', f'{used / NS:.2f}'])
         out += table(['layer', 'windows', 'complete', 'partial-live', 'partial-lap', 'partial-unexpl', 'declared rec',
                       'dropped rec (share)', 'sampled s used'], [r[:9] for r in rows], ['<'] + ['>'] * 8)
         laps = [e for e in a.events if e[2] == 'lap' and t0 <= e[0] < t1]
@@ -255,6 +257,27 @@ class Report:
         # text-series based subsystem facts
         return out
 
+    def gauges(self, wins, t0, t1):
+        """INFRA_GAUGE (pf P1): the core's state at each window open and close, one row per window (`open>close`)."""
+        a = self.agg
+        rows = []
+        for w in wins:
+            g = a.gauge.get(w['win'])
+            if not g:
+                continue
+            row = [w['win'], secs(w['t0'])]
+            for name in GAUGE_COLUMNS:
+                o, c = g.get('open', {}).get(name), g.get('close', {}).get(name)
+                row.append(f'{"-" if o is None else o}>{"-" if c is None else c}')
+            rows.append(row)
+        if not rows:
+            return []
+        out = ['CORE GAUGES AT WINDOW OPEN > CLOSE (INFRA_GAUGE; 32-bit state values, "-" = that edge was not recorded)']
+        out += table(['win', 't s'] + list(GAUGE_COLUMNS), rows[:GAUGE_ROWS], ['>'] * (2 + len(GAUGE_COLUMNS)))
+        if len(rows) > GAUGE_ROWS:
+            out.append(f'  ... {len(rows) - GAUGE_ROWS} more windows')
+        return out
+
     def frames(self, t0, t1):
         a, S = self.agg, self.S
         ctx = Ctx(a, S, t0, t1, (self.meta.get('capability') or {}).get('layers') or {})
@@ -335,7 +358,7 @@ class Report:
         wins = a.windows_in(t0, t1)
         out = ['', '#' * 78, f'# {title}: guest {secs(t0, 1)} .. {secs(t1, 1)} s ({secs(t1 - t0, 1)} s), {len(wins)} windows',
                '#' * 78, '']
-        for part in (self.coverage(wins, t0, t1), self.per_process(wins, t0, t1), self.per_kind(wins, t0, t1),
+        for part in (self.coverage(wins, t0, t1), self.per_process(wins, t0, t1), self.per_kind(wins, t0, t1), self.gauges(wins, t0, t1),
                      self.frames(t0, t1), self.ring(wins, t0, t1), self.events(t0, t1)):
             if part:
                 out += part + ['']
@@ -344,6 +367,9 @@ class Report:
     def render(self, t0, t1, spec_t0, spec_t1):
         out = self.header()
         out += self.section('WHOLE SESSION', t0, t1)
+        wl = blkwlog.render(self.meta.get('blk_wlog'))     # session-wide: a host error block and the writes that touched it, whatever the view interval
+        if wl:
+            out += wl + ['']
         if (spec_t0, spec_t1) != (t0, t1):
             out += self.section('VIEW-SPEC INTERVAL', spec_t0, spec_t1)
         return '\n'.join(out) + '\n'
@@ -359,6 +385,9 @@ def run(spec, root, outdir):
     agg = Agg(store).scan()
     S = SeriesSet(store)
     rep = Report(agg, S)
+    lo, hi = extend_to_events(agg, lo, hi)
+    if viewspec.is_whole_session(spec, path):
+        t0, t1 = lo, hi
     text = rep.render(lo, hi, t0, t1)
     os.makedirs(outdir, exist_ok=True)
     with open(os.path.join(outdir, 'report.txt'), 'w', encoding='utf-8') as f:

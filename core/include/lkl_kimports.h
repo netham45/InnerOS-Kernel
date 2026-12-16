@@ -402,6 +402,9 @@ struct lkl_kimports {
             lkl_u64 earlier_reserved[2];
             /* Returns a live td with PROC_LOCK held, or NULL. pid -1 is a wildcard. */
             lki_ptr (*tdfind)(int tid, int pid);
+            /* PS5 only (Sony BFS): int bfs_fbc_sync(void *fs) persists every dirty free-block-bitmap cache (fs NULL = all mounts).  Needs a sleepable thread with no mutex or
+             * spin lock held; the vnode lock is not required.  Returns 0 or the errno of the last processed entry.  NULL = unavailable (other targets, or the signature check failed). */
+            int (*bfs_fbc_sync)(void *fs);
         };
     };
 };
@@ -412,7 +415,7 @@ struct lkl_kimports {
  * Every field of struct lkl_kimports above (all are pointers) is REQUIRED except those in LKL_KIMPORTS_OPTIONAL.  INIT
  * rejects (EINVAL, state unchanged) a table with a NULL required field: calling NULL inside the kernel jumps to address
  * 0 (VM panic, K2 slot5).  The lists are checked against the struct by the static asserts below. */
-#define LKL_KIMPORTS_OPTIONAL(X) X(printf) /* test builds only */ X(m_freem) X(thread_unwind_safe) X(ldt_set) X(ia32_syscall) X(arc4rand) X(cpuset_setthread) X(update_gdt_fsbase) X(update_gdt_gsbase) X(shm_map) X(shm_unmap) X(pmap_kextract) X(m_get2) X(shm_file_info) X(smp_rendezvous) X(shm_create) X(kern_ftruncate) X(kq_op) X(kern_socketpair) X(kern_writev) X(kern_readv) X(tdfind)
+#define LKL_KIMPORTS_OPTIONAL(X) X(printf) /* test builds only */ X(m_freem) X(thread_unwind_safe) X(ldt_set) X(ia32_syscall) X(arc4rand) X(cpuset_setthread) X(update_gdt_fsbase) X(update_gdt_gsbase) X(shm_map) X(shm_unmap) X(pmap_kextract) X(m_get2) X(shm_file_info) X(smp_rendezvous) X(shm_create) X(kern_ftruncate) X(kq_op) X(kern_socketpair) X(kern_writev) X(kern_readv) X(tdfind) X(bfs_fbc_sync)
 #define LKL_KIMPORTS_REQUIRED(X) \
     X(copyin) X(copyout) X(copyinstr) X(m_lkl) X(malloc) X(free) X(page_block_alloc) X(page_block_free) \
     X(PHYS_TO_VM_PAGE) X(kva_alloc) X(kva_free) X(pmap_qenter) X(pmap_qremove) X(kmem_malloc) X(kmem_free) \
@@ -435,7 +438,7 @@ struct lkl_kimports {
 
 #define LKI_COUNT_(f) + 1
 _Static_assert(__builtin_offsetof(struct lkl_kimports, reserved) ==
-               __builtin_offsetof(struct lkl_kimports, reserved0) + 4 + 8 * (0 LKL_KIMPORTS_REQUIRED(LKI_COUNT_) LKL_KIMPORTS_OPTIONAL(LKI_COUNT_) - 1),
+               __builtin_offsetof(struct lkl_kimports, reserved0) + 4 + 8 * (0 LKL_KIMPORTS_REQUIRED(LKI_COUNT_) LKL_KIMPORTS_OPTIONAL(LKI_COUNT_) - 2),
                "LKL_KIMPORTS_REQUIRED/OPTIONAL must list every kimports field exactly once");
 #undef LKI_COUNT_
 

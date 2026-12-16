@@ -143,9 +143,12 @@ icmp_open(struct net_icmp *ic, lkl_u64 now)
     e = KI->kern_socket(td, FB_AF_INET, FB_SOCK_RAW | FB_SOCK_NONBLOCK, FB_IPPROTO_ICMP);
     if (e == 0) {
         fd = (int)td_rv0(td);
+        lkl_fd_acct_open(LKL_FA_SOCK);
         e = KI->fget(td, fd, NULL, &fp);
-        if (e != 0)
+        if (e != 0) {
             (void)KI->kern_close(td, fd);
+            lkl_fd_acct_close(LKL_FA_SOCK);
+        }
     }
     if (e != 0) {
         IC_ADD(sock_fail);
@@ -174,6 +177,7 @@ icmp_close(struct net_icmp *ic)
     KI->soupcall_clear(ic->so, SB_RCV);
     ST_SUB(upcalls_armed, 1);
     (void)KI->kern_close(td, ic->fd);
+    lkl_fd_acct_close(LKL_FA_SOCK);
     KI->fdrop(ic->fp, td);
     ic->fd = -1;
     ic->fp = ic->so = NULL;

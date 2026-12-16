@@ -252,6 +252,7 @@ static int config_disk(struct session_config *c, unsigned n, char *value)
         else if (!strcmp(suffix, "swap")) flag = LKL_BOOT_F_DISK_SWAP;
         else if (!strcmp(suffix, "grow")) flag = LKL_BOOT_F_DISK_GROW;
         else if (!strcmp(suffix, "stripe1")) flag = LKL_BOOT_F_DISK_STRIPED;
+        else if (!strcmp(suffix, "bfsbatch")) flag = LKL_BOOT_F_DISK_BFS_BATCH;
         else return -EINVAL;
         if (flags & flag) return -EINVAL;
         flags |= flag;
@@ -742,13 +743,15 @@ static int boot_core_smp(void)
            a.out_len > __builtin_offsetof(struct lkl_snap_lease, cpu_acct);
 }
 /* Preserve the launcher-provided allow-list verbatim for frontend sources,
- * but forward only core names into the kernel BOOT command line. */
+ * but forward only core names into the kernel BOOT command line.  `gasp` is
+ * both: the frontend's UDP channel and the core's heartbeat/vitals/crash
+ * thread, which then runs even with no pf window layer on. */
 static int core_pf_arg(char *out, size_t capacity, const char *enabled)
 {
-    static const char *const names[] = {"core_rec", "core_prof", "core_coord", "core_hostwait"};
+    static const char *const names[] = {"core_rec", "core_prof", "core_coord", "core_hostwait", "gasp"};
     static const char *const allowed[] = {
         "core_rec", "core_prof", "core_coord", "core_hostwait", "comp",
-        "gpud", "radv", "venus", "hcpu",
+        "gpud", "radv", "venus", "hcpu", "gasp",
     };
     size_t used = 0;
 

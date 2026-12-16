@@ -33,7 +33,7 @@ MUTANTS = {
     "net_ring_33": ("host", [("core/net/net_icmp.h", "#define ICMP_RING 32u", "#define ICMP_RING 33u")], "the pending ring is bounded at 32"),
     "net_socket_failure_not_latched": ("host", [(NET, "        icmp_set_state(ic, ICMP_SOCK_FAILED);\n        return e;", "        return e;")], "a refused raw socket is not retried per request"),
     "net_socket_retry_without_pause": ("host", [(NET, "now + __atomic_load_n(&ic_retry_ns, __ATOMIC_RELAXED)", "now")], "a refused raw socket pauses before the next attempt"),
-    "net_socket_leaked_at_close": ("host", [(NET, "    (void)KI->kern_close(td, ic->fd);\n    KI->fdrop(ic->fp, td);\n    ic->fd = -1;", "    KI->fdrop(ic->fp, td);\n    ic->fd = -1;")], "the raw socket is closed at teardown"),
+    "net_socket_leaked_at_close": ("host", [(NET, "    (void)KI->kern_close(td, ic->fd);\n    lkl_fd_acct_close(LKL_FA_SOCK);\n    KI->fdrop(ic->fp, td);\n    ic->fd = -1;", "    lkl_fd_acct_close(LKL_FA_SOCK);\n    KI->fdrop(ic->fp, td);\n    ic->fd = -1;")], "the raw socket is closed at teardown"),
     "net_upcall_left_armed": ("host", [(NET, "    KI->soupcall_clear(ic->so, SB_RCV);\n    ST_SUB(upcalls_armed, 1);\n    (void)KI->kern_close", "    ST_SUB(upcalls_armed, 1);\n    (void)KI->kern_close")], "the raw socket's upcall is cleared before it is closed"),
     "net_match_ignores_identifier": ("host", [(NET, "memeq(t->idseq, idseq, 4)", "memeq(t->idseq + 2, idseq + 2, 2)")], "echoes are told apart by identifier"),
     "net_entry_kept_after_reply": ("host", [(NET, "    t->used = 0;\n    if (icmp_deliver", "    if (icmp_deliver")], "a reply is delivered once"),

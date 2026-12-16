@@ -57,7 +57,11 @@ VENUS_OPCODES = L.VENUS_OPCODES
 
 def _key(path, max_windows, keys):
     digest = hashlib.sha1('\n'.join(sorted(keys)).encode()).hexdigest()[:12] if keys else 'all'
-    return dict(path=path, max_windows=max_windows, filter=digest)
+    stamp = []
+    for name in ('meta.json', 'windows.tsv'):    # a re-ingested store at the same path must not reuse stale frames
+        st = os.stat(os.path.join(path, name))
+        stamp.append([name, st.st_mtime_ns, st.st_size])
+    return dict(path=path, max_windows=max_windows, filter=digest, store=stamp, complete_only=True)
 
 
 def frames_cached(path, cache_path, max_windows, keys, refresh=False, progress=None):
@@ -67,7 +71,7 @@ def frames_cached(path, cache_path, max_windows, keys, refresh=False, progress=N
             data = json.load(f)
         if data.get('cache_key') == want:
             return data
-    data = F.compute(path, max_windows=max_windows, kinds=keys, progress=progress)
+    data = F.compute(path, max_windows=max_windows, kinds=keys, progress=progress, complete_only=True)
     data['cache_key'] = want
     with open(cache_path, 'w') as f:
         json.dump(data, f, separators=(',', ':'))
@@ -197,9 +201,11 @@ def span_compare(before, after, limit=40):
     return rows
 
 
-def ring_compare(path_b, path_a, win_b, win_a):
-    """Venus ring command cost per opcode, before (a) vs after (b). See frames.ring_costs."""
-    ra, rb = F.ring_costs(path_a), F.ring_costs(path_b)
+def ring_compare(path_b, path_a, wids_b, wids_a):
+    """Venus ring command cost per opcode, before (a) vs after (b), over the complete gpud windows
+    `wids_a` / `wids_b` only (the same population the per-window divisor counts). See frames.ring_costs."""
+    ra, rb = F.ring_costs(path_a, wids_a), F.ring_costs(path_b, wids_b)
+    win_a, win_b = len(wids_a), len(wids_b)
     rows = []
 
     def row_of(table, key):
@@ -220,10 +226,10 @@ def ring_compare(path_b, path_a, win_b, win_a):
                 windows_before=win_a, windows_after=win_b)
 
 
-def gpud_windows(src):
-    return sum(1 for rows in src.window_rows.values()
-               if rows.get('gpud') and rows['gpud']['declared'] >= 0
-               and rows['gpud']['state'] == 'complete')
+def gpud_window_ids(src):
+    return sorted(w for w, rows in src.window_rows.items()
+                  if rows.get('gpud') and rows['gpud']['declared'] >= 0
+                  and rows['gpud']['state'] == 'complete')
 
 
 # ------------------------------------------------------------------ C2 code list
@@ -311,7 +317,7 @@ def compare(path_before, path_after, outdir, other_label, max_windows=F.DEFAULT_
     if any(row['column'] == 'gpu' and row['status'] == 'not comparable' for row in layers_rows):
         spans = [s for s in spans if s['layer'] != 'gpu' and not s['label'].startswith('gpu.observed')]
     log('venus ring costs')
-    ring = ring_compare(path_after, path_before, gpud_windows(src_b), gpud_windows(src_a))
+    ring = ring_compare(path_after, path_before, gpud_window_ids(src_b), gpud_window_ids(src_a))
     grown = [r['layer'] for r in sorted((r for r in layers_rows if r.get('grown') and r['layer']),
                                         key=lambda r: -r['delta_ms'])]
     code, code_source = load_codelist(cache_dir, src_a.meta, src_b.meta)

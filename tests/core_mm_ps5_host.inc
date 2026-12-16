@@ -62,7 +62,9 @@ struct spmap {
     char pad0[0x18];
     volatile unsigned long long lockword;           /* 0x18 */
     unsigned long long *pml4;                       /* 0x20 */
-    char pad1[0x28];
+    char pad1a[0x18];
+    volatile unsigned long long active;             /* 0x40: pm_active, the CPU set a shootdown has to reach (ps5_ownpt.c inval() counts its bits) */
+    char pad1b[8];
     long resident;                                  /* 0x50: pm_stats.resident_count, one per 16 KiB group */
     long wired;                                     /* 0x58 */
     pthread_mutex_t mu;                             /* the model's real lock behind the lock word */
@@ -77,7 +79,7 @@ struct spmap {
     struct tlbent tlb[64];
     int tlb_n;
 };
-_Static_assert(offsetof(struct spmap, lockword) == 0x18 && offsetof(struct spmap, pml4) == 0x20 && offsetof(struct spmap, resident) == 0x50 && offsetof(struct spmap, domain) == 0x280, "struct pmap model layout");
+_Static_assert(offsetof(struct spmap, lockword) == 0x18 && offsetof(struct spmap, pml4) == 0x20 && offsetof(struct spmap, active) == 0x40 && offsetof(struct spmap, resident) == 0x50 && offsetof(struct spmap, domain) == 0x280, "struct pmap model layout");
 
 struct mvm {
     long refs;
@@ -695,6 +697,23 @@ static void m_invrange(void *pmap, unsigned long long sva, unsigned long long ev
             pm->tlb[i].valid = 0;
 }
 
+/* ps5_mm_raw.invalidate_local: an invlpg on THIS CPU only, effective when the pmap is the one loaded here (local_cpu_pmap) */
+static struct spmap *local_cpu_pmap;
+static long n_invlocal;
+static int m_invlocal(void *pmap, unsigned long long sva, unsigned long long eva)
+{
+    struct spmap *pm = pmap;
+    int i;
+
+    __atomic_add_fetch(&n_invlocal, 1, __ATOMIC_RELAXED);
+    if (pm != local_cpu_pmap)
+        return 0;
+    for (i = 0; i < pm->tlb_n; i++)
+        if (pm->tlb[i].valid && pm->tlb[i].va >= sva && pm->tlb[i].va < eva)
+            pm->tlb[i].valid = 0;
+    return 1;
+}
+
 static int m_read_user(void *pmap, unsigned long long va, unsigned long long *value)
 {
     struct spmap *pm = pmap;
@@ -729,7 +748,7 @@ static void w_remove(void *pmap, unsigned long long sva, unsigned long long eva)
 }
 static void bind_model(void)
 {
-    struct ps5_mm_raw r = { w_enter, w_remove, m_inv4k, m_invpg, m_invrange, m_lock, m_unlock, m_dmap2, &kmodel, m_invcache, m_read_user };
+    struct ps5_mm_raw r = { w_enter, w_remove, m_inv4k, m_invpg, m_invrange, m_lock, m_unlock, m_dmap2, &kmodel, m_invcache, m_read_user, m_invlocal };
 
     ps5_mm_bind_raw(&r);
 }
@@ -1142,6 +1161,99 @@ static void test_map_unmap_protect(void)
     CHECK(hw_access(pm, SV(5, 0)) == 0 && hw_access(pm, SV(13, 2)) == 0);
     lkl_mm_stats(&s);
     CHECK(s.map_rw >= 3 && s.unmap_calls >= 4 && s.protect_calls == 3);
+    CHECK(VIOLATIONS() == 0);
+    CHECK(mm_release_all(mm) == 0);
+    CHECK(lkl_mm_vmproj_destroy(vp[0]) == 0);
+    free_vm(vm[0]);
+    free(mm);
+}
+
+/* ---- vmproj lock statistics (`ps5: stats: vplock`, mm_proj.c lkl_mm_vplock_line) ------------------------------------------------------------------------------------------------------- */
+static unsigned ring_count(const char *needle, unsigned long long *cursor);
+extern void lkl_mm_vplock_line(void);
+/* the n/cont/wait/max of one class from a fresh `lkl_mm_vplock_line()` call (0 when the class printed nothing) */
+static int vpl_read(const char *cls, unsigned long long v[4])
+{
+    char buf[1025], want[64];
+    unsigned long long cur = 0;
+    unsigned lost = 0;
+    unsigned got;
+    int found = 0;
+
+    ring_count("", &cur);
+    lkl_mm_vplock_line();
+    snprintf(want, sizeof(want), "stats: vplock cls=%s n=", cls);
+    v[0] = v[1] = v[2] = v[3] = 0;
+    for (; (got = lkl_host_log_read(&cur, buf, 1024, &lost)) != 0;) {
+        const char *q;
+
+        buf[got] = 0;
+        q = strstr(buf, want);
+        if (q != NULL && sscanf(q + strlen("stats: vplock cls=") + strlen(cls) + 1, "n=%llu cont=%llu wait=%llu max=%llu", &v[0], &v[1], &v[2], &v[3]) == 4) {
+            found = 1;
+        }
+    }
+    return found;
+}
+struct vpl_ctx { struct lkl_vmproj *vp; unsigned long long mm_id; unsigned t, rounds; };
+static void *vpl_worker(void *p)
+{
+    struct vpl_ctx *c = p;
+    unsigned i;
+
+    for (i = 0; i < c->rounds; i++) {
+        struct lkl_mm_projection m = { .kind = LKL_MM_PROJECT_MAP, .prot = R | W, .address = SV(40 + c->t, 0), .length = 4096, .physical_offset = (unsigned long long)(60 + c->t) * 4096, .mm_id = c->mm_id };
+        struct lkl_mm_projection u = { .kind = LKL_MM_PROJECT_UNMAP, .address = SV(40 + c->t, 0), .length = 4096, .mm_id = c->mm_id };
+
+        CHECK(lkl_mm_ops.project(c->vp, &m, 1) == 0);
+        CHECK(lkl_mm_ops.project(c->vp, &u, 1) == 0);
+    }
+    return NULL;
+}
+static void test_vplock_stats(void)
+{
+    struct mproc pr[1];
+    struct mvm *vm[1];
+    struct lkl_vmproj *vp[1];
+    struct mm_model *mm = new_mm(17, 1, vm, pr, vp);
+    unsigned long long bm[4], bu[4], bp[4], bf[4], c0[4], c1[4];                        /* the counters are cumulative over every earlier test: deltas only */
+    struct lkl_mm_projection mix[2] = {
+        { .kind = LKL_MM_PROJECT_MAP, .prot = R, .address = SV(30, 0), .length = 4096, .physical_offset = 30 * 4096, .mm_id = mm->id },
+        { .kind = LKL_MM_PROJECT_UNMAP, .address = SV(31, 0), .length = 4096, .mm_id = mm->id },
+    };
+    unsigned k;
+
+    bind_arena(vm[0]);
+    vpl_read("map", bm), vpl_read("unmap", bu), vpl_read("prot", bp), vpl_read("flush", bf);
+    for (k = 0; k < 5; k++)
+        CHECK(mm_map_page(mm, 0, SV(20 + k, 0), (unsigned long long)(20 + k) * 4096, R | W) == 0);
+    for (k = 0; k < 3; k++)
+        CHECK(mm_revoke(mm, LKL_MM_PROJECT_UNMAP, SV(20 + k, 0), 4096, 0) == 0);
+    CHECK(mm_revoke(mm, LKL_MM_PROJECT_PROTECT, SV(23, 0), 4096, R) == 0);
+    CHECK(lkl_mm_ops.project(vp[0], mix, 2) == 0);                                      /* a batch of mixed kinds is the flush class */
+    CHECK(vpl_read("map", c0) == 1 && c0[0] == bm[0] + 5 && c0[1] == bm[1] && c0[2] == bm[2]);        /* one thread: every try succeeded, nothing waited */
+    CHECK(vpl_read("unmap", c0) == 1 && c0[0] == bu[0] + 3 && c0[1] == bu[1] && c0[2] == bu[2] && c0[3] == bu[3]);
+    CHECK(vpl_read("prot", c0) == 1 && c0[0] == bp[0] + 1 && c0[1] == bp[1]);
+    CHECK(vpl_read("flush", c0) == 1 && c0[0] == bf[0] + 1 && c0[1] == bf[1]);
+#ifdef LKL_SMP
+    {   /* four threads on one projector: every acquire is counted in its class; blocked ones add their wait */
+        enum { THREADS = 4, ROUNDS = 300 };
+        struct vpl_ctx ctx[THREADS];
+        pthread_t th[THREADS];
+
+        CHECK(vpl_read("map", c0) == 1);
+        for (k = 0; k < THREADS; k++) {
+            ctx[k] = (struct vpl_ctx){ .vp = vp[0], .mm_id = mm->id, .t = k, .rounds = ROUNDS };
+            pthread_create(&th[k], NULL, vpl_worker, &ctx[k]);
+        }
+        for (k = 0; k < THREADS; k++)
+            pthread_join(th[k], NULL);
+        CHECK(vpl_read("map", c1) == 1);
+        CHECK(c1[0] == c0[0] + THREADS * ROUNDS);
+        CHECK(c1[1] - c0[1] <= THREADS * ROUNDS && (c1[1] == c0[1]) == (c1[2] == c0[2]) && c1[3] <= c1[2]);
+        CHECK(vpl_read("unmap", c1) == 1 && c1[0] == bu[0] + 3 + THREADS * ROUNDS && c1[1] - bu[1] <= c1[0] && c1[3] <= c1[2]);
+    }
+#endif
     CHECK(VIOLATIONS() == 0);
     CHECK(mm_release_all(mm) == 0);
     CHECK(lkl_mm_vmproj_destroy(vp[0]) == 0);
@@ -3150,6 +3262,31 @@ static void test_kernel_views(void)
         lkl_target_ram_give_back();
         CHECK(ps5_ram_return() == 0);
     }
+    /* a range below the first saved region has nowhere to keep its PDEs: it gets 4 KiB PTEs, never a leaf whose removal would write an EMPTY PDE back (kleaf_save refuses, map_run does not install the leaf) */
+    kview_donate(vm, v, PA, SZ, LKL_RAM_F_KLEAVES, 0);
+    CHECK(lkl_target_ram_take(SZ, f, SZ / 4096) == 0);
+    {
+        unsigned long long ra, pre[8];
+        unsigned nre = 0;
+
+        kgrow(KVA, SZ);
+        for (ra = KVA; ra < KVA + SZ; ra += 2ull << 20)
+            pre[nre++] = *slot_lvl(pm, ra, 2);
+        k_leaf_maps = 0;
+        CHECK(lkl_target_ram_map(KVA + (8ull << 20), 8ull << 20, 8ull << 20) == 0 && k_leaf_maps == 4);   /* the upper half: leaves, PDEs saved from KVA + 8 MiB */
+        CHECK(lkl_target_ram_map(KVA, 0, 8ull << 20) == 0 && k_leaf_maps == 4);                           /* the lower half is below the first saved region: no leaf */
+        for (nre = 0; nre < 4; nre++)
+            CHECK((*slot_lvl(pm, KVA + nre * (2ull << 20), 2) & (1ull << 7)) == 0 && *slot_lvl(pm, KVA + nre * (2ull << 20), 2) == pre[nre]);
+        for (; nre < 8; nre++)
+            CHECK((*slot_lvl(pm, KVA + nre * (2ull << 20), 2) & (1ull << 7)) != 0);
+        lkl_target_ram_unmap(KVA, SZ / 2);
+        lkl_target_ram_unmap(KVA + SZ / 2, SZ / 2);
+        for (nre = 0; nre < 8; nre++)
+            CHECK(*slot_lvl(pm, KVA + nre * (2ull << 20), 2) == pre[nre] && pre[nre] != 0);
+    }
+    kmodel.n = 0;
+    lkl_target_ram_give_back();
+    CHECK(ps5_ram_return() == 0);
     /* a leaf whose frame is NOT donated memory is never touched by the hand removal: only our own PDEs are cleared */
     kview_donate(vm, v, PA, SZ, LKL_RAM_F_KLEAVES, 0);
     CHECK(lkl_target_ram_take(SZ, f, SZ / 4096) == 0 && lkl_target_ram_map(KVA, 0, SZ) == 0);
@@ -3421,6 +3558,36 @@ static void test_dmem_pool(void)
         h = a.handle;
         ps5_dmem_drop_all();
         CHECK(lkl_target_dmem_pool_pa(h, 0, &pa) == 2 && lkl_target_dmem_pool_pa(bo[0], 0, &pa) == 2);
+        a.cmd = LKL_DMEMPOOL_QUERY_BO;
+        CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && !a.npools && !a.nslots && !a.pool_bytes);
+    }
+
+    /* A direct BO whose guest-visible blob size is not a 16 KiB multiple: gpud registers the 16 KiB rounded allocation (PoE2: a 82743296 byte blob is a
+     * 82755584 byte BO) while the guest blob and its window slot are 4 KiB granular. The mapping must cover exactly the blob (never the whole
+     * registration's tail), must never pass the registration, and a span that does not belong to this registration stays refused. */
+    {
+        const unsigned long long blob = 82743296ull, bytes = (blob + 16383) & ~16383ull;
+        const unsigned long long va = DON_VA + (2ull << 30), phys = DON_PA + (4096ull << 20);
+        unsigned long long bo;
+
+        CHECK(blob % 4096 == 0 && blob % 16384 != 0 && bytes == 5051ull * 16384);
+        donor_4k(pm, va, phys, (unsigned)(bytes / 16384), F_PLAIN);
+        a = (struct lkl_ctl_dmempool_args){ .size = sizeof(a), .cmd = LKL_DMEMPOOL_EXPORT_BO, .va = va, .len = bytes };
+        CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && a.handle != 0 && a.nruns == 1);
+        bo = a.handle;
+        CHECK(lkl_target_dmem_pool_ref(bo, 0, blob) == 0);                                     /* the guest's blob size */
+        CHECK(lkl_target_dmem_pool_pa(bo, blob - 1, &pa) == 0 && pa == phys + blob - 1);
+        CHECK(lkl_target_dmem_pool_ref(bo, 0, bytes) == 0);                                    /* the registered size itself */
+        CHECK(lkl_target_dmem_pool_ref(bo, 0, bytes - 12288) == 0);                            /* any 4 KiB length that rounds up to the registration */
+        CHECK(lkl_target_dmem_pool_ref(bo, 0, bytes - 16384) == 22);                           /* belongs to a smaller registration */
+        CHECK(lkl_target_dmem_pool_ref(bo, 0, 16384) == 22 && lkl_target_dmem_pool_ref(bo, 0, bytes + 4096) == 22);
+        CHECK(lkl_target_dmem_pool_ref(bo, 16384, bytes - 16384) == 22 && lkl_target_dmem_pool_ref(bo, 0, 0) == 22);
+        a.cmd = LKL_DMEMPOOL_QUERY_BO;
+        CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && a.npools == 1 && a.nslots == 3 && a.pool_bytes == bytes);
+        lkl_target_dmem_pool_unref(bo);
+        lkl_target_dmem_pool_unref(bo);
+        lkl_target_dmem_pool_unref(bo);
+        CHECK(ps5_dmem_release(proc, bo) == 0);
         a.cmd = LKL_DMEMPOOL_QUERY_BO;
         CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && !a.npools && !a.nslots && !a.pool_bytes);
     }
@@ -3729,6 +3896,89 @@ static void test_host_mem_dmap(void)
     CHECK(lkl_host_ram_reserve(SZ) == 0 && kva_live == kv0 + 1);
     lkl_host_mem_release();
     CHECK(ps5_ram_return() == 0 && kva_live == kv0);
+    kmodel_reset(NULL);
+    free_vm(vm);
+}
+
+/* lkl_host_mem_release in the KLEAVES view: Sony's kva_free runs only after every 2 MiB leaf is back to the page-table page the kernel put behind it (an EMPTY PDE in a freed range is the pmap_enter / pmap_qenter panic) */
+static unsigned long long kl_pre[512], kl_base, kl_raw;
+static unsigned kl_regions, kl_free_calls, kl_free_bad, kl_free_leaf;
+
+/* kva_alloc's pmap_growkernel (kgrow) as the model; the page-table page behind each 2 MiB region is what the kernel has to see again at kva_free */
+static void kleaves_kva_grow(unsigned long long va, unsigned long long len)
+{
+    unsigned long long a;
+
+    kgrow(va, len);
+    kl_raw = (va + (2ull << 20) - 1) & ~((2ull << 20) - 1);
+    for (a = kl_raw; a + (2ull << 20) <= va + len && ((a - kl_raw) >> 21) < 512; a += 2ull << 20)
+        kl_pre[(a - kl_raw) >> 21] = *slot_lvl(ktree, a, 2);
+}
+
+static void kleaves_kva_free(unsigned long long a, unsigned long long size)
+{
+    unsigned i;
+
+    if (kl_base < a || kl_base >= a + size)
+        return;
+    kl_free_calls++;
+    for (i = 0; i < kl_regions; i++) {
+        const unsigned long long e = *slot_lvl(ktree, kl_base + (unsigned long long)i * (2ull << 20), 2);
+
+        if (e != kl_pre[((kl_base - kl_raw) >> 21) + i] || e == 0)
+            kl_free_bad++;
+        if ((e & (1ull << 7)) != 0)
+            kl_free_leaf++;
+    }
+}
+
+static void test_host_mem_kleaves(void)
+{
+    struct mvm *vm = new_vm();
+    struct spmap *pm = &vm->pmap;
+    const unsigned long long v = 0x00006f0000000000ull, PA = 0x600000000ull, SZ = 16ull << 20, DON_SIZE = SZ + (96ull << 20);
+    struct { char pad[8]; void *proc; char pad2[0x400]; } td;
+    struct mproc pr = { vm };
+    struct lkl_ctl_ram_args a;
+    unsigned long long i;
+    void *ram;
+    int kv0;
+    lkl_host_mem_release();
+    bind_arena(vm);
+    kmodel_reset(pm);
+    pool_setup(4096, 3879);
+    memset(&td, 0, sizeof(td));
+    td.proc = &pr;
+    for (i = 0; i < DON_SIZE; i += 16384)
+        donor_4k(pm, v + i, PA + i, 1, F_PLAIN);
+    memset(&a, 0, sizeof(a));
+    a.size = sizeof(a);
+    a.cmd = LKL_RAM_DONATE;
+    a.count = 1;
+    a.ext[0].va = v;
+    a.ext[0].len = DON_SIZE;
+    a.ext[0].sdk_offset = 0x50000000;
+    a.ext[0].sdk_valid = 1;
+    a.flags = LKL_RAM_F_KLEAVES;
+    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.nruns == 1);
+    kv0 = kva_live;
+    mock_kva_grow_hook = kleaves_kva_grow;
+    CHECK(lkl_host_ram_reserve(SZ) == 0);
+    mock_kva_grow_hook = kgrow;
+    lkl_core_host_ops.shmem_init(SZ);
+    ram = lkl_core_host_ops.shmem_mmap((void *)0x50000000, 0, SZ, LKL_PROT_READ | LKL_PROT_WRITE);
+    kl_base = (unsigned long long)lkl_host_ram_base();
+    kl_regions = (unsigned)(SZ >> 21);
+    CHECK(ram != NULL && (unsigned long long)(uintptr_t)ram == kl_base && (kl_base & ((2ull << 20) - 1)) == 0);
+    for (i = 0; i < kl_regions; i++)
+        CHECK((*slot_lvl(pm, kl_base + i * (2ull << 20), 2) & (1ull << 7)) != 0 && kl_pre[((kl_base - kl_raw) >> 21) + i] != 0 && (kl_pre[((kl_base - kl_raw) >> 21) + i] & (1ull << 7)) == 0);
+    kl_free_calls = kl_free_bad = kl_free_leaf = 0;
+    mock_kva_free_hook = kleaves_kva_free;
+    CHECK(lkl_host_mem_release() == 0);
+    mock_kva_free_hook = NULL;
+    CHECK(kl_free_calls == 1 && kl_free_bad == 0 && kl_free_leaf == 0 && kva_live == kv0);      /* every saved PDE was back before Sony got the range */
+    kmodel.n = 0;
+    CHECK(ps5_ram_return() == 0);
     kmodel_reset(NULL);
     free_vm(vm);
 }
@@ -4308,6 +4558,16 @@ static void tlb4k_fill(struct spmap *pm, unsigned long long va)
         pm->tlb_n++;
     }
 }
+/* A cached 4 KiB translation that is only NARROWER than the live PTE (same frame and attributes, access not lost) is legal after a skipped shootdown: the CPU that uses it takes one spurious fault and reloads (n_tlb_lazy
+ * counts them); anything else that differs is a stale translation. */
+static long n_tlb_lazy;
+static int tlb_lazy_ok(unsigned long long cached, unsigned long long live)
+{
+    const unsigned long long perm = 2ull | NXBIT, cpu = 0x60ull;                       /* RW | NX ; Accessed | Dirty */
+    int lost = ((cached & 2) == 0 ? 0 : (live & 2) == 0) || ((cached & NXBIT) == 0 && (live & NXBIT) != 0);
+
+    return (live & 1) && !lost && ((cached ^ live) & ~(perm | cpu)) == 0;
+}
 static void tlb4k_audit(struct spmap *pm)
 {
     int i;
@@ -4318,6 +4578,10 @@ static void tlb4k_audit(struct spmap *pm)
         if (!pm->tlb[i].valid)
             continue;
         p = o_entry(pm, pm->tlb[i].va, 1);
+        if (p != NULL && *p != pm->tlb[i].pte && tlb_lazy_ok(pm->tlb[i].pte, *p)) {
+            n_tlb_lazy++;
+            continue;
+        }
         if (p == NULL || *p != pm->tlb[i].pte) {
             v_stale++;
             pm->tlb[i].valid = 0;
@@ -4598,33 +4862,145 @@ static void test_ownpt_core(void)
         CHECK(ps5_own_unmap(&o, LVL4_VA, 0x400000ull) == 0);
         tlb4k_audit(pm);
     }
-    {   /* the invalidate counters: one call per op kind, pages spanned, a Dirty-bit-only replacement counted apart, cycles inside the call */
+    {   /* the invalidate counters, and which rewrites of ps5_own_set need the all-CPU shootdown: D-only and same-frame widening do not, narrowing / frame change / clear do */
         const unsigned long long va = LVL4_VA + 0x400000ull;
         struct ps5_mm_stats s0, s1;
-        unsigned long long *p;
+        unsigned long long *p, *q, masks[] = { 0, 1, 0x7, 0x1f, 0x1ffull, 0x1fffull }, fanwant[PS5_FAN_BUCKETS] = { 2, 1, 1, 1, 1 }, fansum = 0, chgsum = 0;
         unsigned k, calls = 0;
-        unsigned char acc_r = PS5_ACC_R, acc_rw = PS5_ACC_R | PS5_ACC_W;
+        long inv, loc, vs;
+        unsigned char acc_r = PS5_ACC_R, acc_rw = PS5_ACC_R | PS5_ACC_W, acc_rx = PS5_ACC_R | PS5_ACC_X, acc_rwx = 7, acc_none = 0;
+        const unsigned char two_rw_ro[2] = { PS5_ACC_R | PS5_ACC_W, PS5_ACC_R }, two_ro_rw[2] = { PS5_ACC_R, PS5_ACC_R | PS5_ACC_W }, two_ro[2] = { PS5_ACC_R, PS5_ACC_R };
+        const unsigned long long two_pa[2] = { pa[0], pa[1] };
 
+        local_cpu_pmap = NULL;
+        CHECK(ps5_own_map(&o, va + 0x10000, pa + 2, 1, PS5_ACC_R) == 0);                                /* keeps the page table alive: a hole or an unmap below must not also free it (that is a second, OTHER invalidate) */
         ps5_mm_stats(&s0);
         CHECK(ps5_own_map(&o, va, pa, 1, PS5_ACC_R) == 0);
         p = o_entry(pm, va, 1);
-        CHECK(p != NULL && *p != 0);
+        CHECK(p != NULL && *p == (pa[0] | 0x25ull | NXBIT));
         *p |= 0x40ull;                                                                                  /* the CPU set Dirty: the only difference from a fresh read-only slot */
+        tlb4k_fill(pm, va);
+        inv = n_invrange;
         CHECK(ps5_own_set(&o, va, pa, &acc_r, 1) == 0);
         ps5_mm_stats(&s1);
-        CHECK(s1.inval_kind[PS5_INVAL_MAP] == s0.inval_kind[PS5_INVAL_MAP] + 1 && s1.inval_kind[PS5_INVAL_SLOTS] == s0.inval_kind[PS5_INVAL_SLOTS] + 1);
-        CHECK(s1.inval_dirty_only == s0.inval_dirty_only + 1 && s1.inval_pages == s0.inval_pages + 2);                    /* pages = translations rewritten (map 1 + set 1); span = ranges handed to the kernel */
-        CHECK(s1.inval_span >= s0.inval_span + 2 && s1.inval_max_span >= 1);
-        CHECK(ps5_own_set(&o, va, pa, &acc_rw, 1) == 0);                                                /* access differs: a real change, not dirty-only */
+        CHECK(n_invrange == inv && *p == (pa[0] | 0x25ull | NXBIT));                                    /* D-only: written, no shootdown */
+        CHECK(s1.inval_kind[PS5_INVAL_MAP] == s0.inval_kind[PS5_INVAL_MAP] + 1 && s1.inval_kind[PS5_INVAL_SLOTS] == s0.inval_kind[PS5_INVAL_SLOTS]);
+        CHECK(s1.inval_skip[PS5_CHG_DONLY] == s0.inval_skip[PS5_CHG_DONLY] + 1 && s1.inval_skip[PS5_CHG_WIDEN] == s0.inval_skip[PS5_CHG_WIDEN] && s1.inval_local == s0.inval_local);
+        CHECK(s1.inval_pages == s0.inval_pages + 1);                                                    /* pages = translations rewritten (the map); span = ranges handed to the kernel */
+        CHECK(s1.inval_span >= s0.inval_span + 1 && s1.inval_max_span >= 1);
+        /* same-frame widening (RO -> RW): no shootdown; this CPU drops its copy when the pmap is current here, another CPU's narrower copy stays and is legal */
+        local_cpu_pmap = pm;
+        tlb4k_fill(pm, va);
+        inv = n_invrange;
+        loc = n_invlocal;
+        vs = v_stale;
+        ps5_mm_stats(&s0);
+        CHECK(ps5_own_set(&o, va, pa, &acc_rw, 1) == 0 && *p == (pa[0] | 0x67ull | NXBIT));
         ps5_mm_stats(&s1);
-        CHECK(s1.inval_kind[PS5_INVAL_SLOTS] == s0.inval_kind[PS5_INVAL_SLOTS] + 2 && s1.inval_dirty_only == s0.inval_dirty_only + 1);
-        CHECK(ps5_own_protect(&o, va, 4096, PS5_ACC_R) == 1 && ps5_own_unmap(&o, va, 4096) == 1);
+        CHECK(n_invrange == inv && n_invlocal == loc + 1 && s1.inval_skip[PS5_CHG_WIDEN] == s0.inval_skip[PS5_CHG_WIDEN] + 1 && s1.inval_local == s0.inval_local + 1);
+        CHECK(s1.inval_kind[PS5_INVAL_SLOTS] == s0.inval_kind[PS5_INVAL_SLOTS] && s1.invalidates == s0.invalidates);
+        tlb4k_audit(pm);
+        CHECK(v_stale == vs && pm->tlb_n >= 1);
+        local_cpu_pmap = NULL;                                                                          /* RW -> RWX (NX cleared), the pmap is not loaded on this CPU: the other CPU's entry stays */
+        tlb4k_fill(pm, va);
+        inv = n_invrange;
+        loc = n_invlocal;
+        ps5_mm_stats(&s0);
+        CHECK(ps5_own_set(&o, va, pa, &acc_rwx, 1) == 0 && *p == (pa[0] | 0x67ull));
         ps5_mm_stats(&s1);
-        CHECK(s1.inval_kind[PS5_INVAL_PROT] == s0.inval_kind[PS5_INVAL_PROT] + 1 && s1.inval_kind[PS5_INVAL_UNMAP] == s0.inval_kind[PS5_INVAL_UNMAP] + 1);
+        CHECK(n_invrange == inv && n_invlocal == loc + 1 && s1.inval_skip[PS5_CHG_WIDEN] == s0.inval_skip[PS5_CHG_WIDEN] + 1 && s1.inval_local == s0.inval_local);
+        {
+            const long lazy = n_tlb_lazy;
+
+            tlb4k_audit(pm);
+            CHECK(v_stale == vs && n_tlb_lazy == lazy + 1);                                             /* a narrower cached entry is not a violation: one spurious fault, then a reload */
+        }
+        /* narrowing, frame change and clear keep the shootdown, whatever else changes with them */
+        ps5_mm_stats(&s0);
+        tlb4k_fill(pm, va);
+        inv = n_invrange;
+        CHECK(ps5_own_set(&o, va, pa, &acc_rw, 1) == 0 && *p == (pa[0] | 0x67ull | NXBIT) && n_invrange == inv + 1);                    /* RWX -> RW: NX set */
+        tlb4k_audit(pm);
+        tlb4k_fill(pm, va);
+        CHECK(ps5_own_set(&o, va, pa, &acc_rx, 1) == 0 && *p == (pa[0] | 0x25ull) && n_invrange == inv + 2);                              /* RW -> RX: loses W while gaining X is still narrowing */
+        tlb4k_audit(pm);
+        tlb4k_fill(pm, va);
+        CHECK(ps5_own_set(&o, va, pa + 1, &acc_rx, 1) == 0 && *p == (pa[1] | 0x25ull) && n_invrange == inv + 3);                          /* another frame, same access */
+        tlb4k_audit(pm);
+        tlb4k_fill(pm, va);
+        CHECK(ps5_own_set(&o, va, pa + 1, &acc_none, 1) == 0 && *p == 0 && n_invrange == inv + 4);                                        /* a hole over a present entry: cleared */
+        tlb4k_audit(pm);
+        CHECK(v_stale == vs);
+        ps5_mm_stats(&s1);
+        CHECK(s1.inval_chg_calls[PS5_CHG_NARROW] == s0.inval_chg_calls[PS5_CHG_NARROW] + 2 && s1.inval_chg_calls[PS5_CHG_FRAME] == s0.inval_chg_calls[PS5_CHG_FRAME] + 1 && s1.inval_chg_calls[PS5_CHG_CLEAR] == s0.inval_chg_calls[PS5_CHG_CLEAR] + 1);
+        CHECK(s1.inval_chg_calls[PS5_CHG_WIDEN] == s0.inval_chg_calls[PS5_CHG_WIDEN] && s1.inval_chg_calls[PS5_CHG_DONLY] == s0.inval_chg_calls[PS5_CHG_DONLY] && s1.inval_skip[PS5_CHG_WIDEN] == s0.inval_skip[PS5_CHG_WIDEN]);
+        CHECK(s1.inval_kind[PS5_INVAL_SLOTS] == s0.inval_kind[PS5_INVAL_SLOTS] + 4);
+        inv = n_invrange;                                                                               /* a fresh install over the hole needs none */
+        CHECK(ps5_own_set(&o, va, pa, &acc_rw, 1) == 0 && *p == (pa[0] | 0x67ull | NXBIT) && n_invrange == inv);
+        /* several slots in one call: the strongest decides */
+        CHECK(ps5_own_set(&o, va, two_pa, two_ro, 2) == 0);                                             /* slot 0 RW -> RO is narrowing: shootdown; slot 1 is a fresh install */
+        CHECK(n_invrange == inv + 1);
+        q = o_entry(pm, va + 4096, 1);
+        CHECK(q != NULL && *q == (pa[1] | 0x25ull | NXBIT));
+        *q |= 0x40ull;
+        inv = n_invrange;
+        ps5_mm_stats(&s0);
+        CHECK(ps5_own_set(&o, va, two_pa, two_ro_rw, 2) == 0 && n_invrange == inv);                     /* slot 0 unchanged, slot 1 RO(+D) -> RW: widening only */
+        ps5_mm_stats(&s1);
+        CHECK(s1.inval_skip[PS5_CHG_WIDEN] == s0.inval_skip[PS5_CHG_WIDEN] + 1 && *q == (pa[1] | 0x67ull | NXBIT));
+        *p |= 0x40ull;                                                                                  /* slot 0: the CPU set Dirty on its read-only entry */
+        CHECK(ps5_own_set(&o, va, two_pa, two_ro_rw, 2) == 0 && n_invrange == inv);                     /* slot 0 D-only (counted once), slot 1 unchanged */
+        CHECK(ps5_own_set(&o, va, two_pa, two_rw_ro, 2) == 0 && n_invrange == inv + 1);                 /* slot 0 widens, slot 1 narrows: shootdown */
+        ps5_mm_stats(&s1);
+        CHECK(s1.inval_chg_calls[PS5_CHG_NARROW] == s0.inval_chg_calls[PS5_CHG_NARROW] + 1);
+        /* the fan-out buckets: the popcount of pm_active at the call, the cycles of the same call; every call lands in exactly one fan bucket and one change kind */
+        ps5_mm_stats(&s0);
+        for (k = 0; k < sizeof(masks) / sizeof(masks[0]); k++) {
+            CHECK(ps5_own_set(&o, va, pa, &acc_rw, 1) == 0);
+            tlb4k_fill(pm, va);
+            pm->active = masks[k];
+            CHECK(ps5_own_unmap(&o, va, 4096) == 1);
+            pm->active = 0;
+        }
+        ps5_mm_stats(&s1);
+        for (k = 0; k < PS5_FAN_BUCKETS; k++) {
+            CHECK(s1.inval_fan_calls[k] - s0.inval_fan_calls[k] == fanwant[k]);
+            CHECK(s1.inval_fan_max[k] <= s1.inval_fan_cyc[k]);
+            fansum += s1.inval_fan_cyc[k] - s0.inval_fan_cyc[k];
+        }
+        for (k = 0; k < PS5_CHG_KINDS; k++)
+            chgsum += s1.inval_chg_cyc[k] - s0.inval_chg_cyc[k];
+        CHECK(fansum == s1.inval_cycles - s0.inval_cycles && chgsum == fansum);
+        CHECK(s1.inval_chg_calls[PS5_CHG_CLEAR] == s0.inval_chg_calls[PS5_CHG_CLEAR] + 6);
+        /* PROTECT stays a shootdown in both directions; it is only classified */
+        ps5_mm_stats(&s0);
+        CHECK(ps5_own_set(&o, va, pa, &acc_r, 1) == 0 && ps5_own_protect(&o, va, 4096, PS5_ACC_R | PS5_ACC_X) == 1 && ps5_own_protect(&o, va, 4096, PS5_ACC_R) == 1 && ps5_own_unmap(&o, va, 4096) == 1);
+        ps5_mm_stats(&s1);
+        CHECK(s1.inval_kind[PS5_INVAL_PROT] == s0.inval_kind[PS5_INVAL_PROT] + 2 && s1.inval_kind[PS5_INVAL_UNMAP] == s0.inval_kind[PS5_INVAL_UNMAP] + 1);
+        CHECK(s1.inval_chg_calls[PS5_CHG_WIDEN] == s0.inval_chg_calls[PS5_CHG_WIDEN] + 1 && s1.inval_chg_calls[PS5_CHG_NARROW] == s0.inval_chg_calls[PS5_CHG_NARROW] + 1);
         for (k = 0; k < PS5_INVAL_KINDS; k++)
             calls += s1.inval_kind[k] - s0.inval_kind[k];
         CHECK(calls == s1.invalidates - s0.invalidates);                                                /* every ownpt inval is both an invalidate and one kind */
         CHECK(s1.inval_cycles > s0.inval_cycles && s1.inval_max_cycles != 0 && s1.inval_max_cycles <= s1.inval_cycles);
+        tlb4k_audit(pm);
+        CHECK(v_stale == vs);
+        CHECK(ps5_own_unmap(&o, va + 4096, 4096) == 1 && ps5_own_unmap(&o, va, 4096) == 0 && ps5_own_unmap(&o, va + 0x10000, 4096) == 1);
+        {   /* the 15 s stats hook prints every one of the new lines, and each survives with its last field (lkl_printf formats 199 characters) */
+            static const char *const need[] = { "stats: inval-fan f1=", "f4_7=", "stats: inval-fanhi f8_11=", "f12p=", "stats: inval-chg widen=", "stats: inval-chg2 donly=", "stats: inval-skip widen=", "local=" };
+            unsigned long long cur = 0, c;
+            unsigned n;
+
+            ring_count("", &cur);
+            lkl_target_stats_line();
+            for (n = 0; n < sizeof(need) / sizeof(need[0]); n++) {
+                c = cur;
+                CHECK(ring_count(need[n], &c) == 1);
+            }
+            c = cur;
+            CHECK(ring_count("stats: inval calls=", &c) == 1);
+            c = cur;
+            CHECK(ring_count("dirty_only=", &c) == 0);                                                  /* the D-only shootdown is gone, so is its counter */
+        }
     }
     /* restore: the PML4E is empty again, the whole subtree is back in the reserve */
     CHECK(ps5_own_release(&o) == 0 && o.pmap == NULL && *o_entry(pm, LVL4_VA, 4) == 0 && ps5_ptres_free() == free0);
@@ -5141,6 +5517,7 @@ int main(int argc, char **argv)
         bind_donation_model();
         ps5_ram_set_bound_check(test_bound_yes);
         test_host_mem_dmap();
+        test_host_mem_kleaves();
         CHECK(VIOLATIONS() == 0);
         goto finish;
     }
@@ -5179,6 +5556,7 @@ int main(int argc, char **argv)
     /* Projection requires private PT backing; Sony supplies upper tables. */
     baseline_reserve_install();
     test_map_unmap_protect();
+    test_vplock_stats();
     test_map_slots();
     test_rejections();
     test_projector_ownership();
@@ -5220,6 +5598,7 @@ int main(int argc, char **argv)
     CHECK(VIOLATIONS() == 0);
 
     test_host_mem_dmap();
+    test_host_mem_kleaves();
 finish:
     lkl_host_mem_release();
     CHECK(lkl_host_fini() == 0);

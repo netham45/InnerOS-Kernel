@@ -495,8 +495,10 @@ class SyntheticExport(unittest.TestCase):
         owners = {d.path_names(u)[-2] for u in cpu}
         self.assertEqual(owners, {'oldname > game [50]', 'ring-worker [bsd 8001]'})
         by_owner = {d.path_names(u)[-2]: d.counter_vals[u] for u in cpu}
-        self.assertEqual(by_owner['oldname > game [50]'], [30.0] * NWIN)      # 20 % + 10 %; no-baseline sample skipped
-        self.assertEqual(by_owner['ring-worker [bsd 8001]'], [100.0] * NWIN)
+        # 20 % + 10 % (no-baseline sample skipped), each followed by a terminating 0 at the window end, so the
+        # counter does not hold its value until the next window
+        self.assertEqual(by_owner['oldname > game [50]'], [30.0, 0.0] * NWIN)
+        self.assertEqual(by_owner['ring-worker [bsd 8001]'], [100.0, 0.0] * NWIN)
         self.assertEqual(d.desc[cpu[0]]['counter'][6], '%')
 
     def test_flows_and_match_rates(self):
@@ -524,10 +526,10 @@ class SyntheticExport(unittest.TestCase):
         self.assertEqual(m['capability.layers.hcpu'], 'enabled-but-failed')
         self.assertEqual(m['capability.hcpu_start_rc'], 22)
         self.assertEqual((m['drop.session.core.dropped'], m['drop.session.core.declared']), (6, 600))
-        self.assertAlmostEqual(m['drop.session.core.drop_share'], 0.01)
+        self.assertAlmostEqual(m['drop.session.core.drop_share'], 1 / 101)   # dropped / (declared + dropped)
         self.assertEqual(m['drop.session.core.states.partial-lap'], 3)
-        self.assertEqual(m['events_outside_interval'], 1)
-        self.assertEqual(m['series_points_outside_interval'], 1)
+        self.assertEqual(m['events_outside_interval'], 0)           # whole session: the pre-window event and point are on the axis
+        self.assertEqual(m['series_points_outside_interval'], 0)
         self.assertEqual(m['flow_stats.segment.vtest.reads_matched'], 6)
         self.assertEqual(m['expanded_tgids'], '[50]')
         # a layer that was not recorded gets no counter track at all, never a zero
@@ -538,11 +540,11 @@ class SyntheticExport(unittest.TestCase):
         fams = {d.desc[u]['name']: u for u in d.children(d.named(SERIES_ROOT)[0])}
         self.assertEqual(sorted(fams), ['fam a', 'fam b'])
         pts = {d.desc[u]['name']: len(d.counter_vals[u]) for u in d.children(fams['fam a'])}
-        self.assertEqual(pts, {'x [ms]': 20, 'k y': 20})
-        self.assertEqual(d.series_points(), 41)
+        self.assertEqual(pts, {'x [ms]': 21, 'k y': 20})      # whole session: the point 5 s before the first window is on the axis now
+        self.assertEqual(d.series_points(), 42)
         self.assertEqual(sorted(d.desc[u]['name'] for u in d.children(d.named('events (events.tsv)')[0])),
-                         ['journal', 'kernel'])
-        self.assertEqual(self.rep['events_kept'], 2)
+                         ['journal', 'kernel', 'lap'])
+        self.assertEqual(self.rep['events_kept'], 3)      # whole session: the pre-window lap event is kept
 
 
 class SeriesOutOfOrder(unittest.TestCase):
@@ -552,10 +554,10 @@ class SeriesOutOfOrder(unittest.TestCase):
         names, rep = export(root, os.path.join(root, 'out'))
         self.assertEqual(rep['series_points_out_of_order'], 1)
         d = Decoded(os.path.join(root, 'out', names[0]))
-        self.assertEqual(d.series_points(), 41)
+        self.assertEqual(d.series_points(), 42)
         fam_a = d.named('fam a')[0]
         x = [u for u in d.children(fam_a) if d.desc[u]['name'] == 'x [ms]'][0]
-        self.assertEqual(d.counter_vals[x], [float(n) for n in range(20)])
+        self.assertEqual(d.counter_vals[x], [-1.0] + [float(n) for n in range(20)])   # incl. the pre-window point
 
 
 class SyntheticCut(unittest.TestCase):
@@ -584,7 +586,7 @@ class SyntheticCut(unittest.TestCase):
             total['cov'] += sum(n for (t, s), n in d.named_slices.items() if t.startswith('coverage'))
             wins.append((info['win_lo'], info['win_hi']))
         self.assertEqual(sum(i['slices'] for i in rep['files']), whole['slices_written'])
-        self.assertEqual((total['series'], total['events'], total['cov']), (41, 2, 2 * NWIN))
+        self.assertEqual((total['series'], total['events'], total['cov']), (42, 3, 2 * NWIN))
         self.assertEqual(wins, [(10 + i, 10 + i) for i in range(NWIN)])
         self.assertEqual(rep['flow_stats'], whole['flow_stats'])
 
@@ -736,6 +738,20 @@ class RealSessions(unittest.TestCase):
               f'{rep["slices_written"]} slices, wall {wall:.1f} s (export {rep["wall_seconds"]} s), '
               f'peak RSS {rep["peak_rss_mb"]} MB, {rep["tracks"]} tracks')
         print('  flow match:', json.dumps(rep['flow_stats']))
+
+
+class WholeSessionEvents(unittest.TestCase):
+    def test_whole_session_keeps_events_before_and_after_the_windows(self):
+        root = scratch('trace-whole-events')
+        synthetic_store(os.path.join(root, 'store'))
+        names, rep = export(root, os.path.join(root, 'out'))
+        d = Decoded(os.path.join(root, 'out', names[0]))
+        # the lap event 50 s before the first window is inside the whole-session export
+        self.assertEqual(rep['events_kept'], 3)
+        self.assertEqual(rep['events_total'], 3)
+        kinds = sorted(d.desc[u]['name'] for u in d.children(d.named('events (events.tsv)')[0]))
+        self.assertEqual(kinds, ['journal', 'kernel', 'lap'])
+
 
 
 if __name__ == '__main__':

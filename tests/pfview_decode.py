@@ -739,6 +739,61 @@ class IdentityRules(unittest.TestCase):
         self.assertEqual(self.rows_by(items[301], {n: k for k, n in self.kinds[1]['core'].items()}['SYS_CALL'])[0][3], 1)
         self.assertTrue(all(r[0] == 50 and r[1] == 5 and r[2] == 5 for r in a))
 
+    @staticmethod
+    def thrb(wid, base, entries, per_line=2):
+        """`pf core thrb` lines; base None = full. entries: (delete, gtid, btid, tgid, comm str)."""
+        blobs = []
+        for k in range(0, max(len(entries), 1), per_line):
+            data = b''
+            for delete, g, b, t, comm in entries[k:k + per_line]:
+                raw = b'' if delete else comm.encode()
+                data += varint(g << 1 | delete) + varint(b) + varint(t) + varint(len(raw)) + raw
+            blobs.append(base64.b64encode(data).decode() if data else '-')
+        how = 'full=1' if base is None else f'base={base}'
+        return [f'pf core thrb w={wid} {how} p={i}/{len(blobs)} {p}' for i, p in enumerate(blobs, 1)]
+
+    def test_packed_thr_equals_text(self):
+        tables = {200: {5: ('A', 50, 5), 9: ('D', 90, 9), 7: ('T7', 70, 7), 8: ('T8', 70, 8)},
+                  201: {6: ('B', 60, 6), 7: ('T7', 70, 7), 8: ('T8', 70, 8)},
+                  202: {5: ('A', 50, 5), 9: ('D2', 90, 9)}}
+        recs = lambda s, wid: [s.rec('core', wid, i, 'SYS_CALL', tid=t) for i, t in enumerate((5, 6, 7, 9, 999))]
+
+        def run(packed):
+            def build(s):
+                prev = {}
+                for wid, table in tables.items():
+                    if packed:
+                        ent = [(1, g, prev[g][1], prev[g][2], '') for g in prev if g not in table]
+                        ent += [(0, g, b, t, c) for g, (c, b, t) in table.items() if prev.get(g) != (c, b, t)]
+                        lines = self.thrb(wid, None if wid == 200 else wid - 1, ent)
+                        if wid == 202:           # a mirror copy of the same lines is harmless
+                            lines = lines + lines
+                    else:
+                        lines = [s.thr(wid, g, b, t, c) for g, (c, b, t) in table.items()]
+                    prev = table
+                    self.window(s, wid, recs(s, wid), lines)
+            asm, items, allv = self.run_scenario(build)
+            cols = {w: [(items[w][1]['tid'][i], asm.strings[items[w][1]['comm'][i]],
+                         items[w][1]['tgid'][i], items[w][1]['ident'][i])
+                        for i in range(len(items[w][1]['t']))] for w in tables}
+            ids = sorted(r for item in allv for r in item[3])
+            return cols, ids, asm.stats
+
+        want = run(False)
+        got = run(True)
+        self.assertEqual(got[:2], want[:2])
+        self.assertFalse([k for k in got[2] if 'thr' in k and 'invalid' in k or 'delta' in k])
+
+    def test_packed_thr_gap_is_counted(self):
+        def build(s):
+            self.window(s, 200, [s.rec('core', 200, 0, 'SYS_CALL', tid=5)],
+                        self.thrb(200, None, [(0, 5, 50, 5, 'A')]))
+            # window 201's lines never arrive; 202 patches 201
+            self.window(s, 202, [s.rec('core', 202, 0, 'SYS_CALL', tid=5)],
+                        self.thrb(202, 201, [(0, 6, 60, 6, 'B')]))
+        asm, items, _ = self.run_scenario(build)
+        self.assertEqual(asm.stats['thrb delta without base'], 1)
+
     def test_native_ident_equals_python(self):
         if not native.available():
             self.skipTest('no cc')
@@ -956,6 +1011,32 @@ def bench():
     import resource
     print('peak RSS MB', resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024)
     print('stats', dict(asm.stats))
+
+
+class AmbiguousIdentity(unittest.TestCase):
+    def maps(self, entries):
+        return records.WindowAssembler._maps(None, entries)
+
+    def test_ambiguous_bsd_thread_gets_no_arbitrary_tgid(self):
+        entries = {(0, 100, 0, 5): records.SRC_THR_RECORD,          # role entry: comm 5, no process
+                   (11, 100, 43, 6): records.SRC_LINE, (12, 100, 37, 7): records.SRC_LINE}
+        _, bm = self.maps(entries)
+        i = bm.find(100)
+        self.assertEqual((bm.tgid[i], bm.comm[i], bm.ident[i]), (0, 5, native.IDENT_AMBIGUOUS))
+
+    def test_ambiguous_without_role_comm_is_unresolved(self):
+        entries = {(11, 100, 43, 6): records.SRC_LINE, (12, 100, 37, 7): records.SRC_LINE}
+        _, bm = self.maps(entries)
+        i = bm.find(100)
+        self.assertEqual((bm.tgid[i], bm.comm[i], bm.ident[i]), (0, 0, native.IDENT_AMBIGUOUS))
+
+    def test_ambiguous_guest_tid_and_unambiguous_stay_resolved(self):
+        gm, bm = self.maps({(9, 0, 43, 6): records.SRC_LINE, (9, 0, 37, 7): records.SRC_LINE,
+                            (0, 200, 50, 8): records.SRC_LINE})
+        i = gm.find(9)
+        self.assertEqual((gm.tgid[i], gm.comm[i], gm.ident[i]), (0, 0, native.IDENT_AMBIGUOUS))
+        j = bm.find(200)
+        self.assertEqual((bm.tgid[j], bm.comm[j], bm.ident[j]), (50, 8, native.IDENT_EXACT))
 
 
 if __name__ == '__main__':

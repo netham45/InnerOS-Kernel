@@ -513,8 +513,11 @@ static unsigned long long mock_kva_alloc(unsigned long long size)
         mock_kva_grow_hook(a, size);
     return a;
 }
+static void (*mock_kva_free_hook)(unsigned long long va, unsigned long long size);   /* the PS5 model: what Sony's kernel_map sees at the moment the range is handed back */
 static void mock_kva_free(unsigned long long a, unsigned long long size)
 {
+    if (mock_kva_free_hook)
+        mock_kva_free_hook(a, size);
     munmap((void *)(uintptr_t)a, size);
     kva_live--;
 }

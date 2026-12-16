@@ -25,6 +25,11 @@
 int ps5_kmap_map(ps5_u64 kva, const ps5_u64 *pa, unsigned n);
 /* Clear every present PTE of [kva, kva + bytes) and invalidate the range on every CPU.  Returns the number of PTEs cleared. */
 ps5_u64 ps5_kmap_unmap(ps5_u64 kva, ps5_u64 bytes);
+/* Counters of ps5_kmap_unmap since boot (TSC cycles); `single` = calls of exactly one page (a Linux pte_clear), `if_off` = calls made with interrupts disabled (the all-CPU invalidate would hit its ud2). */
+struct ps5_kmap_stats {
+    ps5_u64 unmap_calls, unmap_pages, unmap_cleared, unmap_single, unmap_cycles, unmap_max_cycles, unmap_if_off;
+};
+void ps5_kmap_stats_get(struct ps5_kmap_stats *out);
 /* The page-directory entry of a kernel address (read-only walk through the DMAP; 0 when the PML4 / PDP entry is empty or a 1 GiB leaf). */
 volatile ps5_u64 *ps5_kmap_pde(ps5_u64 kva);
 /* One 2 MiB leaf (kva and pa 2 MiB aligned, read/write, write-back): replaces the PDE of the region, which must be the empty page-table page the kernel pre-created (the caller has saved it, see ps5_ram.c) or empty.

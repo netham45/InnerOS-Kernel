@@ -107,31 +107,68 @@ void lkl_capture_sleep_stack(struct task_struct *p, unsigned long frame)
 	WRITE_ONCE(p->thread.sleep_trace_n, c.n);
 }
 
+/* The most return addresses a sleeping task can show: the full capture (LKL_SLEEP_TRACE_MAX) or schedule()'s always-on record (LKL_SLEEP_PC_N). */
+#define LKL_SLEEP_CHAIN_MAX (LKL_SLEEP_TRACE_MAX > LKL_SLEEP_PC_N ? LKL_SLEEP_TRACE_MAX : LKL_SLEEP_PC_N)
+
 /* pi_lock excludes wakeups; the scheduler releases on_cpu after the copy. */
-static unsigned int lkl_sleep_trace_count(struct task_struct *p)
+static bool lkl_task_asleep(struct task_struct *p)
 {
 	unsigned int state = READ_ONCE(p->__state);
 
 	if (!state || state == TASK_WAKING || READ_ONCE(p->on_rq) ||
 	    READ_ONCE(p->exit_state) || READ_ONCE(p->thread.ext_user_parked))
-		return 0;
+		return false;
 #ifdef CONFIG_LKL_SMP
 	if (smp_load_acquire(&p->on_cpu))
-		return 0;
+		return false;
 #endif
+	return true;
+}
+
+static unsigned int lkl_sleep_trace_count(struct task_struct *p)
+{
+	if (!lkl_task_asleep(p))
+		return 0;
 	/* A later sleep with capture off or a host jump cannot reuse a record. */
 	if (p->thread.sleep_trace_switches != lkl_task_switches(p))
 		return 0;
 	return READ_ONCE(p->thread.sleep_trace_n);
 }
 
-/* get_wchan() owns pi_lock. Return a PC within the first non-scheduler frame. */
-unsigned long __get_wchan(struct task_struct *p)
+/*
+ * The innermost return addresses of the task's current sleep, copied into @entries (LKL_SLEEP_CHAIN_MAX); the caller holds pi_lock.
+ * The full capture (lkl_sleep_stack_on) wins when it belongs to this sleep.  Without it (the production default: the capture costs work in every context switch) the
+ * task still has thread.sleep_pc[]: schedule() rewrites them on every entry (kernel/sched/core.c lkl_note_sleep_site), and every sleep enters schedule(), so while the
+ * task is asleep they are this sleep's frames.  That is what a hung-task report, /proc/<pid>/stack and wchan see.
+ */
+static unsigned int lkl_sleep_chain(struct task_struct *p, unsigned long *entries)
 {
 	unsigned int i, n = lkl_sleep_trace_count(p);
 
+	if (n) {
+		memcpy(entries, p->thread.sleep_trace, n * sizeof(*entries));
+		return n;
+	}
+	if (!lkl_task_asleep(p))
+		return 0;
+	for (i = 0; i < LKL_SLEEP_PC_N; i++) {
+		unsigned long pc = READ_ONCE(p->thread.sleep_pc[i]);
+
+		if (!pc)
+			break;
+		entries[n++] = pc;
+	}
+	return n;
+}
+
+/* get_wchan() owns pi_lock. Return a PC within the first non-scheduler frame. */
+unsigned long __get_wchan(struct task_struct *p)
+{
+	unsigned long entries[LKL_SLEEP_CHAIN_MAX];
+	unsigned int i, n = lkl_sleep_chain(p, entries);
+
 	for (i = 0; i < n; i++) {
-		unsigned long ip = p->thread.sleep_trace[i] - 1;
+		unsigned long ip = entries[i] - 1;
 
 		if (!in_sched_functions(ip))
 			return ip;
@@ -148,8 +185,7 @@ static unsigned int lkl_read_sleep_stack(struct task_struct *p,
 	/* Remote dump_stack() callers may already hold this lock. */
 	if (!raw_spin_trylock_irqsave(&p->pi_lock, flags))
 		return 0;
-	n = lkl_sleep_trace_count(p);
-	memcpy(entries, p->thread.sleep_trace, n * sizeof(*entries));
+	n = lkl_sleep_chain(p, entries);
 	raw_spin_unlock_irqrestore(&p->pi_lock, flags);
 	return n;
 }
@@ -173,7 +209,7 @@ noinline void arch_stack_walk(stack_trace_consume_fn consume, void *cookie,
 	unsigned long frame = (unsigned long)__builtin_frame_address(0), lo, hi;
 
 	if (task && task != current) {
-		unsigned long entries[LKL_SLEEP_TRACE_MAX];
+		unsigned long entries[LKL_SLEEP_CHAIN_MAX];
 		unsigned int i, n;
 
 		if (regs)
@@ -199,7 +235,7 @@ noinline void arch_stack_walk(stack_trace_consume_fn consume, void *cookie,
 static void lkl_show_sleep_stack(struct task_struct *task, const char *loglvl)
 {
 #ifdef CONFIG_ARCH_STACKWALK
-	unsigned long entries[LKL_SLEEP_TRACE_MAX];
+	unsigned long entries[LKL_SLEEP_CHAIN_MAX];
 	unsigned int i, n = lkl_read_sleep_stack(task, entries);
 
 	if (!n)

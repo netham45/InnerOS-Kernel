@@ -8,6 +8,7 @@
 #include "dev_snd.h"
 #include "lkl_ft.h"
 #include "lkl_mw.h"
+#include "fd_acct.h"
 
 struct lkl_snd_stats snd_st;
 static struct snd_dev *snd_dev0;
@@ -1352,6 +1353,7 @@ do_open(struct snd_dev *d)
         return;
     }
     SST_ADD(native_fds, 1);
+    lkl_fd_acct_open(LKL_FA_SND);
     (void)DK(fdrop)(d->dir_fp, td);
     d->dir_fp = NULL;
     e = DK(kq_op)(td, LKL_KQ_CREATE, -1, -1, NULL, NULL, 0, 0);          /* returns the kqueue descriptor */
@@ -1362,6 +1364,7 @@ do_open(struct snd_dev *d)
     }
     d->kq = e;
     SST_ADD(native_fds, 1);
+    lkl_fd_acct_open(LKL_FA_SND);
     d->pump = dev_ops->thread_create(snd_pump_main, d);
     if (d->pump == 0) {
         d->open_err = SB_ENOMEM;
@@ -1414,11 +1417,13 @@ do_teardown(struct snd_dev *d)
         (void)DK(kern_close)(td, d->kq);
         d->kq = -1;
         SST_SUB(native_fds, 1);
+        lkl_fd_acct_close(LKL_FA_SND);
     }
     if (d->dir_fd >= 0) {
         (void)DK(kern_close)(td, d->dir_fd);
         d->dir_fd = -1;
         SST_SUB(native_fds, 1);
+        lkl_fd_acct_close(LKL_FA_SND);
     }
 }
 
