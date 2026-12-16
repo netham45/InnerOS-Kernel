@@ -87,6 +87,9 @@ void ps5_mm_stats(struct ps5_mm_stats *out)
             out->inval_kind[k] += __atomic_load_n(&s->inval_kind[k], __ATOMIC_RELAXED);
         out->inval_dirty_only += __atomic_load_n(&s->inval_dirty_only, __ATOMIC_RELAXED);
         out->inval_pages += __atomic_load_n(&s->inval_pages, __ATOMIC_RELAXED);
+        out->inval_span += __atomic_load_n(&s->inval_span, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&s->inval_max_span, __ATOMIC_RELAXED) > out->inval_max_span)
+            out->inval_max_span = __atomic_load_n(&s->inval_max_span, __ATOMIC_RELAXED);
         out->inval_cycles += __atomic_load_n(&s->inval_cycles, __ATOMIC_RELAXED);
         if (__atomic_load_n(&s->inval_max_cycles, __ATOMIC_RELAXED) > out->inval_max_cycles)
             out->inval_max_cycles = __atomic_load_n(&s->inval_max_cycles, __ATOMIC_RELAXED);
@@ -100,7 +103,7 @@ void ps5_mm_stat_edit(unsigned pte_edits, unsigned invalidates)
 }
 
 /* the lease holder is the only writer of its slot (as MM_ADD); the overflow slot is shared and uses atomics */
-void ps5_mm_stat_inval(unsigned kind, ps5_u64 pages, ps5_u64 cycles, int dirty_only)
+void ps5_mm_stat_inval(unsigned kind, ps5_u64 pages, ps5_u64 span, ps5_u64 cycles, int dirty_only)
 {
     const unsigned slot = lkl_mm_counter_slot();
     struct ps5_mm_stats *s = &mm_counters[slot].stats;
@@ -115,11 +118,21 @@ void ps5_mm_stat_inval(unsigned kind, ps5_u64 pages, ps5_u64 cycles, int dirty_o
         ps5_u64 m = __atomic_load_n(&s->inval_max_cycles, __ATOMIC_RELAXED);
 
         __atomic_fetch_add(&s->inval_pages, pages, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&s->inval_span, span, __ATOMIC_RELAXED);
+        {
+            ps5_u64 ms = __atomic_load_n(&s->inval_max_span, __ATOMIC_RELAXED);
+
+            while (span > ms && !__atomic_compare_exchange_n(&s->inval_max_span, &ms, span, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                ;
+        }
         __atomic_fetch_add(&s->inval_cycles, cycles, __ATOMIC_RELAXED);
         while (cycles > m && !__atomic_compare_exchange_n(&s->inval_max_cycles, &m, cycles, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
             ;
     } else {
         s->inval_pages += pages;
+        s->inval_span += span;
+        if (span > s->inval_max_span)
+            s->inval_max_span = span;
         s->inval_cycles += cycles;
         if (cycles > s->inval_max_cycles)
             s->inval_max_cycles = cycles;

@@ -163,12 +163,13 @@ static volatile ps5_u64 *pml4_of(const struct ps5_own *o)
     return *(volatile ps5_u64 *const *)((char *)o->pmap + PS5_PMAP_PML4);
 }
 
-static void inval(void *pmap, ps5_u64 sva, ps5_u64 eva, unsigned kind, int dirty_only)
+/* touched = translations really rewritten or cleared (0 for a table-free flush); the range handed to invalidate_range is counted apart as span (an unmap of a huge reservation or a release spans up to 512 GiB) */
+static void inval(void *pmap, ps5_u64 sva, ps5_u64 eva, ps5_u64 touched, unsigned kind, int dirty_only)
 {
     const ps5_u64 t0 = __builtin_ia32_rdtsc();
 
     ps5_mm_raw_get()->invalidate_range(pmap, sva, eva);
-    ps5_mm_stat_inval(kind, (eva - sva) / PS5_OWN_PAGE_BYTES, __builtin_ia32_rdtsc() - t0, dirty_only);
+    ps5_mm_stat_inval(kind, touched, (eva - sva) / PS5_OWN_PAGE_BYTES, __builtin_ia32_rdtsc() - t0, dirty_only);
 }
 
 static int room(ps5_u32 need)
@@ -320,7 +321,7 @@ static void fl_flush(struct ps5_own *o, struct freelist *fl, ps5_u64 lo, ps5_u64
 
     if (fl->n == 0)
         return;
-    inval(o->pmap, lo, hi, PS5_INVAL_OTHER, 0);
+    inval(o->pmap, lo, hi, 0, PS5_INVAL_OTHER, 0);
     for (i = 0; i < fl->n; i++) {
         ps5_ptres_page_put(fl->pa[i]);
         o->pages--;
@@ -374,7 +375,7 @@ static int drop_leaf(struct ps5_own *o, ps5_u64 w, struct freelist *fl, ps5_u64 
         return 0;
     (void)xchg0(p);
     count_down(tpa, 1);
-    inval(o->pmap, w, w + LEAF_2M, PS5_INVAL_OTHER, 0);
+    inval(o->pmap, w, w + LEAF_2M, LEAF_2M / PS5_OWN_PAGE_BYTES, PS5_INVAL_OTHER, 0);
     prune(o, w, 2, fl, lo, hi);
     return 1;
 }
@@ -524,7 +525,7 @@ static void rollback(struct ps5_own *o, ps5_u64 va, unsigned done)
                 prune(o, a, 1, &fl, lo, hi);
         }
     }
-    inval(o->pmap, lo, hi, PS5_INVAL_OTHER, 0);
+    inval(o->pmap, lo, hi, done, PS5_INVAL_OTHER, 0);
     fl_flush(o, &fl, lo, hi);
 }
 
@@ -570,7 +571,7 @@ int ps5_own_map(struct ps5_own *o, ps5_u64 va, const ps5_u64 *pa, unsigned n, un
     if (err != 0 && done != 0)
         rollback(o, va, done);                              /* all or nothing */
     else if (err == 0) {
-        inval(o->pmap, va, va + (ps5_u64)n * PS5_OWN_PAGE_BYTES, PS5_INVAL_MAP, 0);
+        inval(o->pmap, va, va + (ps5_u64)n * PS5_OWN_PAGE_BYTES, n, PS5_INVAL_MAP, 0);
         ps5_mm_stat_edit(n, 0);
     }
     ps5_pte_group_unlock(o->pmap);
@@ -643,7 +644,7 @@ int ps5_own_set(struct ps5_own *o, ps5_u64 va, const ps5_u64 *pa, const unsigned
         changed++;
     }
     if (present_changed != 0)                               /* a translation a CPU may hold was replaced or cleared */
-        inval(o->pmap, va, va + (ps5_u64)n * PS5_OWN_PAGE_BYTES, PS5_INVAL_SLOTS, present_real == 0);
+        inval(o->pmap, va, va + (ps5_u64)n * PS5_OWN_PAGE_BYTES, changed, PS5_INVAL_SLOTS, present_real == 0);
     fl_flush(o, &fl, lo, hi);
     if (changed != 0)
         ps5_mm_stat_edit(changed, 0);
@@ -747,7 +748,7 @@ ps5_u64 ps5_own_unmap(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes)
             a = w_end;
         }
         if (cleared != 0) {
-            inval(o->pmap, va, end, PS5_INVAL_UNMAP, 0);
+            inval(o->pmap, va, end, cleared, PS5_INVAL_UNMAP, 0);
             ps5_mm_stat_edit((unsigned)cleared, 0);
         }
         fl_flush(o, &fl, lo, hi);
@@ -832,7 +833,7 @@ static int prot_range(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes, unsigned pro
             }
         }
         if (changed != 0) {
-            inval(o->pmap, va, end, PS5_INVAL_PROT, 0);
+            inval(o->pmap, va, end, changed, PS5_INVAL_PROT, 0);
             ps5_mm_stat_edit((unsigned)changed, 0);
         }
         fl_flush(o, &fl, lo, hi);
@@ -924,7 +925,7 @@ int ps5_own_release(struct ps5_own *o)
         slot = anchor_slot(o);
         (void)xchg0(slot);
     }
-    inval(o->pmap, o->base, o->base + o->span, PS5_INVAL_OTHER, 0);             /* before a single page of the subtree can be handed to anyone else */
+    inval(o->pmap, o->base, o->base + o->span, 0, PS5_INVAL_OTHER, 0);             /* before a single page of the subtree can be handed to anyone else */
     foreign = free_tree(o->top_pa, o->level - 1);
     ps5_pte_group_unlock(o->pmap);
     o->pmap = 0;
@@ -1077,7 +1078,7 @@ unsigned ps5_own_as_evict(void *pmap, ps5_u64 avoid, ps5_u64 *cursor)
                     continue;
                 (void)xchg0(&pdp[k]);
                 count_down(o.top_pa, 1);
-                inval(pmap, gib, gib + PS5_OWN_WINDOW_BYTES, PS5_INVAL_OTHER, 0);
+                inval(pmap, gib, gib + PS5_OWN_WINDOW_BYTES, 0, PS5_INVAL_OTHER, 0);
                 free_tree(e & PS5_PTE_FRAME, 2);
                 if (cursor != 0)
                     *cursor = gib + PS5_OWN_WINDOW_BYTES >= (1ull << 47) ? 0 : gib + PS5_OWN_WINDOW_BYTES;

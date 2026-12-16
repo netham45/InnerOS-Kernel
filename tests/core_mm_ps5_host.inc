@@ -4613,7 +4613,8 @@ static void test_ownpt_core(void)
         CHECK(ps5_own_set(&o, va, pa, &acc_r, 1) == 0);
         ps5_mm_stats(&s1);
         CHECK(s1.inval_kind[PS5_INVAL_MAP] == s0.inval_kind[PS5_INVAL_MAP] + 1 && s1.inval_kind[PS5_INVAL_SLOTS] == s0.inval_kind[PS5_INVAL_SLOTS] + 1);
-        CHECK(s1.inval_dirty_only == s0.inval_dirty_only + 1 && s1.inval_pages == s0.inval_pages + 2);
+        CHECK(s1.inval_dirty_only == s0.inval_dirty_only + 1 && s1.inval_pages == s0.inval_pages + 2);                    /* pages = translations rewritten (map 1 + set 1); span = ranges handed to the kernel */
+        CHECK(s1.inval_span >= s0.inval_span + 2 && s1.inval_max_span >= 1);
         CHECK(ps5_own_set(&o, va, pa, &acc_rw, 1) == 0);                                                /* access differs: a real change, not dirty-only */
         ps5_mm_stats(&s1);
         CHECK(s1.inval_kind[PS5_INVAL_SLOTS] == s0.inval_kind[PS5_INVAL_SLOTS] + 2 && s1.inval_dirty_only == s0.inval_dirty_only + 1);

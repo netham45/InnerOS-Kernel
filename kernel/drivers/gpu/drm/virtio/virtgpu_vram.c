@@ -195,8 +195,15 @@ static int virtio_gpu_vram_map(struct virtio_gpu_object *bo)
 		return -EINVAL;
 
 	spin_lock(&vgdev->host_visible_lock);
-	ret = drm_mm_insert_node(&vgdev->host_visible_mm, &vram->vram_node,
-				 bo->base.base.size);
+	/*
+	 * The host's direct-memory pool window imports a blob only at a 16 KiB-aligned window base plus pool offset (core/bridge/window.c
+	 * lkl_win_import_pool_at, W_GROUP; docs/PS5_DMEM_BLOB_POOL.md).  A node on any other 4 KiB boundary is refused with
+	 * ERR_INVALID_PARAMETER and the client's vkMapMemory fails (native SotTR aborted on pf79: off=0x9c1000).  Place every blob on a
+	 * 16 KiB boundary of the host-visible region.
+	 */
+	ret = drm_mm_insert_node_generic(&vgdev->host_visible_mm, &vram->vram_node,
+					 bo->base.base.size, SZ_16K, 0,
+					 DRM_MM_INSERT_BEST);
 	spin_unlock(&vgdev->host_visible_lock);
 
 	if (ret)

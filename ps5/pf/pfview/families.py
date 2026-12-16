@@ -231,6 +231,7 @@ ps5: stats: mm | core15 | | attached:c live:g map_rw:c map_ro:c unmap=[calls:c,p
 ps5: stats: leaf | core15 | | map2m:c ineligible:c
 ps5: stats: inval | core15 | | calls:c pages:c:pages dirty_only:c cyc:c:cyc max_cyc:g:cyc
 ps5: stats: inval-op | core15 | | map:c slots:c unmap:c prot:c other:c
+ps5: stats: inval-span | core15 | | span:c:pages max_span:g:pages
 ps5: stats: ptres | core15 | | pages:g:pages free:g:pages min_free:g:pages in_use:g:pages room_checks:c room_refused:c installs:c
 # core/net/net_sock.c, net_icmp.inc (silent until a counter moved)
 ps5: stats: host-sockets | core15 | | live:g peak:g limit:g slot_full:c native_fd_full:c opened:c closed:c

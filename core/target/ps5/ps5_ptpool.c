@@ -401,7 +401,7 @@ void lkl_target_stats_line(void)
     lkl_printf("ps5: stats: mm attached=%llu live=%llu map_rw=%llu map_ro=%llu unmap=%llu/%llu prot=%llu shortage=%llu naps=%llu err=%llu\n", (unsigned long long)ms.attached,
                (unsigned long long)ms.vmproj_live, (unsigned long long)ms.map_rw, (unsigned long long)ms.map_ro, (unsigned long long)ms.unmap_calls, (unsigned long long)ms.unmap_pages,
                (unsigned long long)ms.protect_calls, (unsigned long long)ms.map_shortage, (unsigned long long)ms.map_backoff_naps, (unsigned long long)ms.errors);
-    {   /* ps5_ownpt.c inval(): calls = sum of the per-kind counts; dirty_only = calls whose only present_changed was a Dirty-bit difference; cyc = TSC cycles inside the kernel's invalidate_range */
+    {   /* ps5_ownpt.c inval(): calls = sum of the per-kind counts; dirty_only = calls whose only present_changed was a Dirty-bit difference; cyc = TSC cycles inside the kernel's invalidate_range; pages = translations really rewritten or cleared, span = pages of the ranges handed to invalidate_range (a release spans 512 GiB) */
         struct ps5_mm_stats is;
         unsigned long long calls = 0;
         unsigned k;
@@ -413,6 +413,8 @@ void lkl_target_stats_line(void)
                    (unsigned long long)is.inval_cycles, (unsigned long long)is.inval_max_cycles);
         lkl_printf("ps5: stats: inval-op map=%llu slots=%llu unmap=%llu prot=%llu other=%llu\n", (unsigned long long)is.inval_kind[PS5_INVAL_MAP], (unsigned long long)is.inval_kind[PS5_INVAL_SLOTS],
                    (unsigned long long)is.inval_kind[PS5_INVAL_UNMAP], (unsigned long long)is.inval_kind[PS5_INVAL_PROT], (unsigned long long)is.inval_kind[PS5_INVAL_OTHER]);
+        lkl_printf("ps5: stats: inval-span span=%llu max_span=%llu\n", (unsigned long long)is.inval_span,
+                   (unsigned long long)is.inval_max_span);
     }
     if (lkl_mm_leaf_counts != 0) {
         ps5_u32 lc[2];

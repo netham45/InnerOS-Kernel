@@ -66,13 +66,13 @@ struct ps5_mm_stats {
     ps5_u32 enters, removes, refused;
     ps5_u32 pte_edits;          /* 4 KiB PTEs rewritten by mm_pte.c */
     ps5_u32 invalidates;        /* pmap_invalidate_4k / _page calls (mm_pte.c, ps5_kmap.c and every ps5_ownpt.c inval()) */
-    /* ps5_ownpt.c inval() only: one call per kind, the pages the ranges span, whether the call's whole reason was a Dirty-bit difference, TSC cycles spent inside the call */
+    /* ps5_ownpt.c inval() only: one call per kind; pages = translations really rewritten/cleared; span = pages of the ranges handed to invalidate_range (a 512 GiB release or a huge unmap spans billions); whether the call's whole reason was a Dirty-bit difference; TSC cycles spent inside the call */
     ps5_u32 inval_kind[PS5_INVAL_KINDS];
     ps5_u32 inval_dirty_only;
-    ps5_u64 inval_pages, inval_cycles, inval_max_cycles;
+    ps5_u64 inval_pages, inval_span, inval_max_span, inval_cycles, inval_max_cycles;
 };
 void ps5_mm_stats(struct ps5_mm_stats *out);
 void ps5_mm_stat_edit(unsigned pte_edits, unsigned invalidates);    /* mm_pte.c */
-void ps5_mm_stat_inval(unsigned kind, ps5_u64 pages, ps5_u64 cycles, int dirty_only);    /* ps5_ownpt.c inval(): in-memory counters only, no printing */
+void ps5_mm_stat_inval(unsigned kind, ps5_u64 pages, ps5_u64 span, ps5_u64 cycles, int dirty_only);    /* ps5_ownpt.c inval(): in-memory counters only, no printing */
 
 #endif

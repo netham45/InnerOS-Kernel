@@ -85,11 +85,14 @@ class InvalAndFutexFamilies(unittest.TestCase):
         tp = parser()
         tp.feed_line('main', 1000, PRE + 'ps5: stats: inval calls=120 pages=4096 dirty_only=7 cyc=900000 max_cyc=50000')
         tp.feed_line('main', 1000, PRE + 'ps5: stats: inval-op map=10 slots=50 unmap=40 prot=15 other=5')
+        tp.feed_line('main', 1000, PRE + 'ps5: stats: inval-span span=940337602361 max_span=134217728')
         p, tab = pts(tp)
         self.assertEqual(p[('ps5: stats: inval', '', 'calls')][0][1], 120)
         self.assertEqual(p[('ps5: stats: inval', '', 'dirty_only')][0][1], 7)
         self.assertEqual(p[('ps5: stats: inval', '', 'pages')][0][1], 4096)
         self.assertEqual(p[('ps5: stats: inval-op', '', 'slots')][0][1], 50)
+        self.assertEqual(p[('ps5: stats: inval-span', '', 'span')][0][1], 940337602361)
+        self.assertEqual(p[('ps5: stats: inval-span', '', 'max_span')][0][1], 134217728)
         rows = {(r[1], r[2], r[3]): r for r in tab.values()}
         self.assertEqual(rows[('ps5: stats: inval', '', 'calls')][4], 'counter')
 
