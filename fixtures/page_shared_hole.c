@@ -1,5 +1,5 @@
 /* A shared fsync page must stay coherent when a sibling cache page is
- * punched and reallocated while another process maps the quartet. */
+ * punched and reallocated while another process maps the same pages. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -52,7 +52,7 @@ int main(void)
     long elapsed_ms;
 
     alarm(10);
-    fd = memfd_create("quartet-shared-hole", 0);
+    fd = memfd_create("page-shared-hole", 0);
     if (fd < 0 || ftruncate(fd, 4 * PAGE)) {
         perror("memfd/ftruncate");
         return 1;
@@ -116,7 +116,7 @@ int main(void)
     clock_gettime(CLOCK_MONOTONIC, &end);
     elapsed_ms = (end.tv_sec - start.tv_sec) * 1000 +
                  (end.tv_nsec - start.tv_nsec) / 1000000;
-    printf("quartet_shared_hole: %s elapsed_ms=%ld rounds=%d\n",
+    printf("page_shared_hole: %s elapsed_ms=%ld rounds=%d\n",
            fail ? "FAIL" : "PASS", elapsed_ms, ROUNDS);
     munmap(view, 4 * PAGE);
     close(fd);

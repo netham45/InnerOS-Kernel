@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 #define PAGE 4096U
-#define QUARTET (4U * PAGE)
+#define STRIDE (4U * PAGE)
 #define MAX_GROUPS 32768U
 
 static long vmstat(const char *name)
@@ -62,11 +62,11 @@ int main(int argc, char **argv)
             return 2;
         }
     }
-    bytes = groups * QUARTET;
+    bytes = groups * STRIDE;
 
     alarm(20);
-    source = new_memfd("quartet-compaction-source");
-    growth = new_memfd("quartet-compaction-growth");
+    source = new_memfd("page-compaction-source");
+    growth = new_memfd("page-compaction-growth");
     if (source < 0 || growth < 0 || ftruncate(source, (off_t)bytes)) {
         perror("memfd/ftruncate");
         return 1;
@@ -77,31 +77,31 @@ int main(int argc, char **argv)
         return 1;
     }
     for (size_t i = 0; i < groups; i++)
-        view[i * QUARTET] = (unsigned char)i;
+        view[i * STRIDE] = (unsigned char)i;
     /* The no-punch control stresses reclaim with the same live mappings
      * but without punching holes in the sparse file cache. */
-    if (!getenv("QUARTET_SKIP_PUNCH"))
+    if (!getenv("PAGE_SKIP_PUNCH"))
         for (size_t i = 0; i < groups; i++)
             if (fallocate(source, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
-                          (off_t)i * QUARTET + PAGE, PAGE)) {
+                          (off_t)i * STRIDE + PAGE, PAGE)) {
                 perror("punch hole");
                 return 1;
             }
     before = vmstat("compact_migrate_scanned");
     for (size_t i = 0; i < groups; i++) {
         unsigned char byte = (unsigned char)i;
-        if (pwrite(growth, &byte, 1, (off_t)i * QUARTET) != 1) {
+        if (pwrite(growth, &byte, 1, (off_t)i * STRIDE) != 1) {
             perror("grow shmem");
             return 1;
         }
     }
     after = vmstat("compact_migrate_scanned");
     for (size_t i = 0; i < groups; i++)
-        if (view[i * QUARTET] != (unsigned char)i) {
+        if (view[i * STRIDE] != (unsigned char)i) {
             fprintf(stderr, "source corruption at %zu\n", i);
             return 1;
         }
-    printf("quartet_compaction_pressure: PASS groups=%zu compact_migrate_scanned=%ld\n",
+    printf("page_compaction_pressure: PASS groups=%zu compact_migrate_scanned=%ld\n",
            groups, before < 0 || after < 0 ? -1 : after - before);
     munmap(view, bytes);
     close(source);

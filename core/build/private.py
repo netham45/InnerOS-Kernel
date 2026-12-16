@@ -102,8 +102,7 @@ def main():
     parser.add_argument('--core-test', choices=('0', '1', '2'), default='0')
     parser.add_argument('--target', choices=('freebsd', 'ps5'), default='freebsd', help='make LKL_TARGET')
     parser.add_argument('--ps5-stages', choices=('1', '2'), default='2', help='PS5 only: 1 = through INIT, 2 = release build through BOOT/HALT')
-    parser.add_argument('--quartet-shim', choices=('0', '1'), default='0', help='TEST-ONLY FreeBSD-target blob with the quartet-invariant shim projector over the 4 KiB pmap (make CORE_QUARTET_SHIM=1; builds the quartet kernel)')
-    parser.add_argument('--thp', choices=('0', '1'), default='0', help='opt-in quartet kernel THP + core 2 MiB leaf capability (make CORE_THP=1)')
+    parser.add_argument('--thp', choices=('0', '1'), default='0', help='opt-in PS5 guest THP kernel + core 2 MiB leaf capability (make CORE_THP=1)')
     parser.add_argument('--smp', choices=('0', '1'), default='0', help='SMP kernel and core (make CORE_SMP=1)')
     parser.add_argument('--source', default='vendor/lkl')
     parser.add_argument('--jobs', default='2')
@@ -118,8 +117,8 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}', args.name) or args.name in ('core', 'core-test'):
         parser.error('PRIVATE must be a simple name (max 64 bytes), not core/core-test')
-    if args.thp == '1' and not (args.quartet_shim == '1' or args.target == 'ps5'):
-        parser.error('--thp 1 needs --quartet-shim 1 or --target ps5')
+    if args.thp == '1' and args.target != 'ps5':
+        parser.error('--thp 1 needs --target ps5')
     if (ROOT / PRIVATE_MARKER).exists():
         parser.error('create private snapshots from the live repository, not from an existing source copy')
     base = ROOT / 'build' / args.name
@@ -156,7 +155,7 @@ def main():
                    'CORE_CONTAINER_IMAGE=' + args.image, 'LKL_CORE_TEST=' + args.core_test,
                    'CORE_CONTAINERS=' + ('1' if args.containers else '0'),
                    'LKL_TARGET=' + args.target, 'PS5_CORE_STAGES=' + args.ps5_stages,
-                   'CORE_QUARTET_SHIM=' + args.quartet_shim, 'CORE_THP=' + args.thp]
+                   'CORE_THP=' + args.thp]
         command.extend(('CORE_SMP=' + args.smp, 'CORE_KERNEL_BUILD=build/core' + smp_suffix, 'KCFLAGS=' + args.kcflags,
                         'CORE_KERNEL_CACHE=' + str(args.cache.expanduser().resolve()),
                         'CORE_KERNEL_CACHE_GB=' + args.cache_gb))

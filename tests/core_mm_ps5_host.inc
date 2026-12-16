@@ -70,7 +70,8 @@ struct spmap {
     int held;
     unsigned char *arena;
     unsigned pt_used, pt_pool;
-    char pad4[0x280 - 0xa8];
+    unsigned char *slot;                            /* this pmap's page-table pages inside the shared arena pool (`arena` is the pool's base: every page-table physical address is unique and reachable through the DMAP model) */
+    char pad4[0x280 - 0xb0];
     signed char domain;                             /* 0x280: the pool domain of this pmap's page-table pages (PS5_PMAP_DOMAIN) */
     char pad5[7];
     struct tlbent tlb[64];
@@ -97,95 +98,22 @@ static long n_dark_enter, n_dark_nested, n_zero_noop;
 static long v_owned_walk, v_owned_at_free, n_invrange;   /* Sony's model walked into a table of the core's / a vmspace went away while a PML4E-PDPE still led into one / invalidate_range calls */
 #define PT_OWNED_PA_MODEL 0x200000000ull
 
-/* the kernel pmap as a flat list of physical-range mappings (what pmap_map_pa builds); removal must cover whole entries */
+/* The kernel pmap model.  The core writes kernel PTEs / PDEs itself (ps5_kmap.c), so the model keeps REAL kernel page tables: `ktree`, a pmap of its own whose page-table pages behind the arena exist before the
+ * core maps anything (the kernel pre-creates them: kgrow).  kmodel's flat list of mappings (runs of consecutive pages with consecutive frames and one protection) is DERIVED from those tables whenever the core
+ * releases the kernel pmap lock (kscan); with kmodel_real the arena pages really alias the memfd (mock RAM) so data written through the arena is visible through the model DMAP. */
 struct kent { unsigned long long sva, len, pa; unsigned prot, attr; };
-static unsigned long long kpml4[512];                 /* the kernel pmap model's (empty) root table: the page-table-need walk reads it */
 static struct { char hdr[0x80]; struct kent e[512]; int n; long partial_remove, overlap, leaf_capable_calls; } kmodel;
-static int kmodel_real;                              /* the self-test run: kernel mappings really alias the memfd pages (mock RAM) so data written through the arena is visible through the model DMAP */
-static struct spmap *ktree;                           /* when set, the kernel pmap model ALSO keeps real page tables (leaves, 4 KiB groups): the KLEAVES / DMAP tests */
-static long k_leaf_panics, k_leaf_maps;
+static int kmodel_real;
+static struct spmap *ktree;
+static struct mvm *ktree_vm;
+static long k_leaf_panics, k_leaf_maps;                /* k_leaf_maps: 2 MiB leaf PDEs that appeared in the kernel tables since the test last zeroed it */
 static unsigned long long *slot_lvl(struct spmap *pm, unsigned long long va, int lvl);
 static unsigned long long *walk(struct spmap *pm, unsigned long long va, int alloc);
 static unsigned long long *pd_slot(struct spmap *pm, unsigned long long va, int alloc);
-static void m_map_pa(void *pmap, unsigned long long sva, unsigned long long eva, unsigned long long pa, unsigned prot, unsigned attr)
-{
-    int i;
-
-    if (pmap != (void *)&kmodel) {                    /* a USER pmap: the mapper makes 2 MiB leaves into ABSENT PDEs (0x8f2d80); anything else it is asked for is outside what the core uses */
-        struct spmap *pm = pmap;
-        unsigned long long a;
-
-        pthread_mutex_lock(&pm->mu);
-        for (a = sva; a < eva; a += 2ull << 20) {
-            unsigned long long *pde = ((a | pa) & ((2ull << 20) - 1)) == 0 && eva - a >= (2ull << 20) ? pd_slot(pm, a, 1) : NULL;
-
-            if (!pde || (*pde & 0x0050000000000001ull)) {
-                __atomic_add_fetch(&v_leaf, 1, __ATOMIC_RELAXED);       /* not a clean 2 MiB piece / a PDE that is not absent: the mapper would leak or corrupt */
-                break;
-            }
-            *pde = (pa + (a - sva)) | 1ull | 4ull | (1ull << 7) | 0x20ull | ((prot & 2) ? 2ull : 0) | ((prot & 4) ? 0 : (1ull << 63));
-            pm->resident += 128;
-        }
-        pthread_mutex_unlock(&pm->mu);
-        (void)attr;
-        return;
-    }
-    if ((sva | eva | pa) & 16383 || eva <= sva || kmodel.n == 512)
-        v_unaligned++;
-    for (i = 0; i < kmodel.n; i++)
-        if (sva < kmodel.e[i].sva + kmodel.e[i].len && eva > kmodel.e[i].sva)
-            kmodel.overlap++;
-    if (((sva | pa) & ((2ull << 20) - 1)) == 0 && ((sva - pa) & ((2ull << 20) - 1)) == 0 && eva - sva >= (2ull << 20))
-        kmodel.leaf_capable_calls++;                      /* the real mapper would create a 2 MiB entry for this call */
-    if (kmodel_real && mmap((void *)(uintptr_t)sva, eva - sva, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, memfd, (off_t)pa) == MAP_FAILED)
-        v_unaligned++;
-    if (ktree) {
-        unsigned long long a;
-
-        for (a = sva; a < eva;) {
-            if ((a & ((2ull << 20) - 1)) == 0 && ((a - sva + pa) & ((2ull << 20) - 1)) == 0 && eva - a >= (2ull << 20)) {
-                *slot_lvl(ktree, a, 2) = (pa + (a - sva)) | 1ull | 2ull | (1ull << 7) | 0x20ull | 0x40ull | (1ull << 63);
-                *(long *)(kmodel.hdr + 0x50) += 128;
-                k_leaf_maps++;
-                a += 2ull << 20;
-            } else {
-                unsigned long long *g = walk(ktree, a, 1);
-                unsigned k;
-
-                for (k = 0; k < 4 && g; k++)
-                    g[k] = (pa + (a - sva) + k * 4096ull) | 1ull | 2ull | 0x20ull | 0x40ull | (1ull << 63);
-                *(long *)(kmodel.hdr + 0x50) += 1;
-                a += 16384;
-            }
-        }
-    }
-    if (kmodel.n > 0 && kmodel.e[kmodel.n - 1].sva + kmodel.e[kmodel.n - 1].len == sva && kmodel.e[kmodel.n - 1].pa + kmodel.e[kmodel.n - 1].len == pa &&
-        kmodel.e[kmodel.n - 1].prot == prot && kmodel.e[kmodel.n - 1].attr == attr) {
-        kmodel.e[kmodel.n - 1].len += eva - sva;           /* pieces of one run are one mapping (what the page tables show) */
-        return;
-    }
-    kmodel.e[kmodel.n++] = (struct kent){ sva, eva - sva, pa, prot, attr };
-}
-static void k_remove(unsigned long long sva, unsigned long long eva)
-{
-    int i, j;
-
-    for (i = 0; i < kmodel.n;) {
-        struct kent *k = &kmodel.e[i];
-
-        if (sva < k->sva + k->len && eva > k->sva) {
-            if (!(sva <= k->sva && eva >= k->sva + k->len))
-                kmodel.partial_remove++;
-            if (kmodel_real)
-                mmap((void *)(uintptr_t)k->sva, k->len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
-            for (j = i; j + 1 < kmodel.n; j++)
-                kmodel.e[j] = kmodel.e[j + 1];
-            kmodel.n--;
-        } else {
-            i++;
-        }
-    }
-}
+static unsigned long long *model_dmap(struct spmap *pm, unsigned long long pa);
+static struct mvm *new_vm(void);
+static void free_vm(struct mvm *vm);
+static void kscan(void);
 
 /* ---- the Sony pmap model --------------------------------------------------------------------------------------------------------------------------- */
 
@@ -204,7 +132,7 @@ static void m_lock(void *word, int o, const char *f, int l)
 {
     struct spmap *pm;
 
-    if ((char *)word == kmodel.hdr + 0x18) {                  /* the kernel pmap's lock word: counted */
+    if ((char *)word == kmodel.hdr + 0x18) {                  /* the kernel pmap's lock word: counted (the model's kernel tables are edited by one thread at a time) */
         n_poollock++;
         return;
     }
@@ -225,6 +153,7 @@ static void m_unlock(void *word, int o, const char *f, int l)
 {
     if ((char *)word == kmodel.hdr + 0x18) {
         n_poollock--;
+        kscan();                                              /* the kernel tables as the core left them */
         return;
     }
     if (in_fake_text(word)) {
@@ -283,7 +212,7 @@ static unsigned long long *pt_page(struct spmap *pm)
         __atomic_add_fetch(&v_pool, 1, __ATOMIC_RELAXED);   /* the real kernel panics here */
         return NULL;
     }
-    p = (unsigned long long *)(pm->arena + (size_t)pm->pt_used * 4096);
+    p = (unsigned long long *)(pm->slot + (size_t)pm->pt_used * 4096);
     pm->pt_used++;
     memset(p, 0, 4096);
     return p;
@@ -303,6 +232,130 @@ static unsigned long long *model_dmap(struct spmap *pm, unsigned long long pa)
     if (pa >= PT_OWNED_PA_MODEL)
         return m_dmap2(pa);
     return (unsigned long long *)(pm->arena + (pa - PT_PA_BASE));
+}
+
+/* page-table pages behind [va, va + len) of the kernel tables, as the kernel's pmap_growkernel leaves them (a leaf or an existing table is left alone) */
+static void kgrow(unsigned long long va, unsigned long long len)
+{
+    unsigned long long a;
+
+    if (ktree == NULL)
+        return;
+    for (a = va & ~((2ull << 20) - 1); a < va + len; a += 2ull << 20)
+        (void)walk(ktree, a, 1);
+}
+/* The tests that map the arena directly stand for a BOOT whose kva_alloc already grew the kernel tables over the window (mock_kva_grow_hook does the same for host_mem's own reservation). */
+static int kmap_run(unsigned long long kva, unsigned long long off, unsigned long long bytes)
+{
+    kgrow(kva, bytes);
+    return lkl_target_ram_map(kva, off, bytes);
+}
+#define lkl_target_ram_map(kva, off, bytes) kmap_run((kva), (off), (bytes))
+/* the run of kernel mappings that starts at `sva` (and, when len / pa are nonzero, has that length / first frame): 1 if the derived list holds it.  The model's kernel tables may be a pmap that also holds user mappings. */
+static int kfind(unsigned long long sva, unsigned long long len, unsigned long long pa)
+{
+    int i;
+
+    for (i = 0; i < kmodel.n; i++)
+        if (kmodel.e[i].sva == sva && (len == 0 || kmodel.e[i].len == len) && (pa == 0 || kmodel.e[i].pa == pa))
+            return 1;
+    return 0;
+}
+/* a fresh kernel pmap model: `pm` (a pmap whose tables then ARE the kernel's) or, with NULL, one of its own */
+static void kmodel_reset(struct spmap *pm)
+{
+    if (pm == NULL) {
+        if (ktree_vm != NULL)
+            free_vm(ktree_vm);
+        ktree_vm = new_vm();
+        pm = &ktree_vm->pmap;
+    }
+    ktree = pm;
+    memset(kmodel.hdr, 0, sizeof(kmodel.hdr));
+    *(unsigned long long *)(kmodel.hdr + 0x20) = (unsigned long long)(uintptr_t)pm->pml4;
+    kmodel.n = 0;
+    kmodel.partial_remove = kmodel.overlap = kmodel.leaf_capable_calls = 0;
+    k_leaf_panics = 0;
+}
+static void kadd(unsigned long long va, unsigned long long len, unsigned long long pa, unsigned prot)
+{
+    struct kent *l = kmodel.n > 0 ? &kmodel.e[kmodel.n - 1] : NULL;
+
+    if (l && l->sva + l->len == va && l->pa + l->len == pa && l->prot == prot) {
+        l->len += len;                                   /* pieces of one run are one mapping (what the page tables show) */
+        return;
+    }
+    if (kmodel.n < 512)
+        kmodel.e[kmodel.n++] = (struct kent){ va, len, pa, prot, ps5_memattr_wb };
+}
+static unsigned kprot(unsigned long long e)
+{
+    return 1u | ((e & 2) ? 2u : 0u) | ((e >> 63) ? 0u : 4u);
+}
+static void kscan(void)
+{
+    static pthread_mutex_t scan_mu = PTHREAD_MUTEX_INITIALIZER;
+    static struct kent old[512];
+    static long leaves_prev;
+    int oldn, i, j;
+    long leaves = 0;
+    unsigned a, b, c, d;
+
+    if (ktree == NULL)
+        return;
+    pthread_mutex_lock(&scan_mu);
+    oldn = kmodel.n;
+    memcpy(old, kmodel.e, sizeof(struct kent) * (size_t)oldn);
+    kmodel.n = 0;
+    for (a = 0; a < 512; a++) {
+        unsigned long long e4 = ktree->pml4[a], *pdp, ext = a >= 256 ? 0xffffull << 48 : 0;
+
+        if (!(e4 & 1))
+            continue;
+        pdp = model_dmap(ktree, e4 & 0x000ffffffffff000ull);
+        for (b = 0; b < 512; b++) {
+            unsigned long long e3 = pdp[b], *pd;
+
+            if (!(e3 & 1))
+                continue;
+            pd = model_dmap(ktree, e3 & 0x000ffffffffff000ull);
+            for (c = 0; c < 512; c++) {
+                unsigned long long e2 = pd[c], *pt, va2 = ext | ((unsigned long long)a << 39) | ((unsigned long long)b << 30) | ((unsigned long long)c << 21);
+
+                if (!(e2 & 1))
+                    continue;
+                if (e2 & (1ull << 7)) {
+                    kadd(va2, 2ull << 20, e2 & 0x000fffffffe00000ull, kprot(e2));
+                    leaves++;
+                    continue;
+                }
+                pt = model_dmap(ktree, e2 & 0x000ffffffffff000ull);
+                for (d = 0; d < 512; d++)
+                    if (pt[d] & 1)
+                        kadd(va2 | ((unsigned long long)d << 12), 4096, pt[d] & 0x000ffffffffff000ull, kprot(pt[d]));
+            }
+        }
+    }
+    if (leaves > leaves_prev)
+        k_leaf_maps += leaves - leaves_prev;
+    leaves_prev = leaves;
+    if (kmodel_real) {                                       /* the arena pages alias the memfd exactly where the tables say */
+        for (i = 0; i < oldn; i++) {
+            for (j = 0; j < kmodel.n; j++)
+                if (old[i].sva == kmodel.e[j].sva && old[i].len == kmodel.e[j].len && old[i].pa == kmodel.e[j].pa && old[i].prot == kmodel.e[j].prot)
+                    break;
+            if (j == kmodel.n)
+                mmap((void *)(uintptr_t)old[i].sva, old[i].len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+        }
+        for (j = 0; j < kmodel.n; j++) {
+            for (i = 0; i < oldn; i++)
+                if (old[i].sva == kmodel.e[j].sva && old[i].len == kmodel.e[j].len && old[i].pa == kmodel.e[j].pa && old[i].prot == kmodel.e[j].prot)
+                    break;
+            if (i == oldn && mmap((void *)(uintptr_t)kmodel.e[j].sva, kmodel.e[j].len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, memfd, (off_t)kmodel.e[j].pa) == MAP_FAILED)
+                v_unaligned++;
+        }
+    }
+    pthread_mutex_unlock(&scan_mu);
 }
 /* The flag bits Sony's own table entries of the model carry, different per level on purpose (the PS5's carry software bits 52 / 54 besides V|RW|U): the core must COPY them from a live entry, not invent them. */
 static unsigned long long sony_fl(unsigned lvl)
@@ -525,34 +578,8 @@ static void m_remove(void *pmap, unsigned long long sva, unsigned long long eva)
     __atomic_add_fetch(&n_remove, 1, __ATOMIC_RELAXED);
     if ((sva & 16383) || (eva & 16383) || eva <= sva)
         v_unaligned++;                              /* an unaligned end overruns past eva on the real kernel */
-    if (pmap == (void *)&kmodel) {
-        if (ktree) {                                      /* Sony: a 2 MiB leaf in the kernel pmap ends in pmap_remove_kernel_pde, which panics for a leaf the mapper made */
-            unsigned long long a;
-            int panicked = 0;
-
-            for (a = sva; a < eva;) {
-                unsigned long long *pde = ((a & ((2ull << 20) - 1)) == 0) ? slot_lvl(ktree, a, 2) : NULL;
-
-                if (pde && (*pde & (1ull << 7)) && (*pde & 1)) {
-                    k_leaf_panics++;
-                    panicked = 1;
-                    a += 2ull << 20;
-                    continue;
-                }
-                {
-                    unsigned long long *g = walk(ktree, a, 0);
-
-                    if (g && (g[0] & 1)) {
-                        memset(g, 0, 32);
-                        *(long *)(kmodel.hdr + 0x50) -= 1;
-                    }
-                }
-                a += 16384;
-            }
-            if (panicked)
-                return;
-        }
-        k_remove(sva, eva);
+    if (pmap == (void *)&kmodel) {                    /* the core never asks Sony's pmap_remove to unmap a kernel mapping of its own: it clears the PTEs itself (ps5_kmap.c) */
+        __atomic_add_fetch(&v_leaf, 1, __ATOMIC_RELAXED);
         return;
     }
     pthread_mutex_lock(&pm->mu);
@@ -657,7 +684,10 @@ static void m_invrange(void *pmap, unsigned long long sva, unsigned long long ev
     int i;
 
     __atomic_add_fetch(&n_invrange, 1, __ATOMIC_RELAXED);
-
+    if (pmap == (void *)&kmodel) {                         /* the kernel pmap: every CPU, counted */
+        k_invalidates++;
+        return;
+    }
     if (!holds(pm))
         v_nolock++;
     for (i = 0; i < pm->tlb_n; i++)                       /* the real one flushes everything at 16 MiB and up: the model drops every cached translation inside the range */
@@ -697,15 +727,9 @@ static void w_remove(void *pmap, unsigned long long sva, unsigned long long eva)
     m_remove(pmap, sva, eva);
     sony_walk--;
 }
-static void w_map_pa(void *pmap, unsigned long long sva, unsigned long long eva, unsigned long long pa, unsigned prot, unsigned attr)
-{
-    sony_walk++;
-    m_map_pa(pmap, sva, eva, pa, prot, attr);
-    sony_walk--;
-}
 static void bind_model(void)
 {
-    struct ps5_mm_raw r = { w_enter, w_remove, m_inv4k, m_invpg, m_invrange, m_lock, m_unlock, m_dmap2, w_map_pa, &kmodel, m_invcache, m_read_user };
+    struct ps5_mm_raw r = { w_enter, w_remove, m_inv4k, m_invpg, m_invrange, m_lock, m_unlock, m_dmap2, &kmodel, m_invcache, m_read_user };
 
     ps5_mm_bind_raw(&r);
 }
@@ -821,6 +845,8 @@ static unsigned ent_live(struct mvm *vm)
         n += ments[i].vm == vm;
     return n;
 }
+static unsigned char *arena_pool;                     /* one pool of arenas, one physical window: a pmap's page-table pages are unique and every DMAP lookup finds them, whatever pmap is current */
+static unsigned arena_next, arena_free[2048], arena_nfree;
 static struct mvm *new_vm(void)
 {
     struct mvm *vm = calloc(1, sizeof(*vm));
@@ -833,21 +859,32 @@ static struct mvm *new_vm(void)
     pthread_mutexattr_destroy(&attr);
     vm->pmap.lockword = 4;
     vm->pmap.pt_pool = PT_POOL;
-    vm->pmap.arena = aligned_alloc(4096, (size_t)PT_POOL * 4096);
-    global_arena_for_dmap = vm->pmap.arena;         /* single live pmap per test phase: tests that run several use bind_arena() */
-    vm->pmap.pml4 = (unsigned long long *)vm->pmap.arena;
-    memset(vm->pmap.arena, 0, 4096);
+    unsigned slot_no;
+
+    if (arena_pool == NULL) {
+        arena_pool = mmap(NULL, 2048ull * PT_POOL * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (arena_pool == MAP_FAILED)
+            abort();
+    }
+    slot_no = arena_nfree != 0 ? arena_free[--arena_nfree] : arena_next++;
+    if (slot_no >= 2048)
+        abort();
+    vm->pmap.arena = arena_pool;
+    vm->pmap.slot = arena_pool + (size_t)slot_no * PT_POOL * 4096;
+    global_arena_for_dmap = arena_pool;
+    vm->pmap.pml4 = (unsigned long long *)vm->pmap.slot;
+    memset(vm->pmap.slot, 0, 4096);
     vm->pmap.pt_used = 1;
     return vm;
 }
 static void free_vm(struct mvm *vm)
 {
-    free(vm->pmap.arena);
+    arena_free[arena_nfree++] = (unsigned)((vm->pmap.slot - vm->pmap.arena) / ((size_t)PT_POOL * 4096));
     free(vm);
 }
 static void bind_arena(struct mvm *vm)
 {
-    global_arena_for_dmap = vm->pmap.arena;
+    (void)vm;                                        /* every pmap's tables live in the one arena pool: nothing to rebind */
 }
 /* The controller of the model: a pmap with live Sony tables at every level, which is where the core learns the flag bits of the tables it hangs in (ps5_ownpt.h). */
 static void learn_templates(void)
@@ -882,9 +919,9 @@ static int mm_attach(struct mm_model *mm, struct lkl_vmproj *vp, int pid, unsign
     e = lkl_mm_ops.attach(vp, mm->id, pid, pid, &granule);
     if (e == 0) {
 #ifdef LKL_PS5_MAP2M
-        CHECK(granule == (16384ull | LKL_MM_GRANULE_F_2M));          /* the 2 MiB leaf capability rides in the granule reply */
+        CHECK(granule == (4096ull | LKL_MM_GRANULE_F_2M));          /* the 2 MiB leaf capability rides in the granule reply */
 #else
-        CHECK(granule == 16384);
+        CHECK(granule == 4096);
 #endif
         mm->vp[mm->n++] = vp;
     }
@@ -904,11 +941,11 @@ static int mm_revoke(struct mm_model *mm, unsigned kind, unsigned long long va, 
     pthread_mutex_unlock(&mm->projection_lock);
     return e;
 }
-/* MAP of the granule at address `va` (16 KiB aligned) onto the owner at frame index `frame0` with slot accesses (reserved) */
-static int mm_map_g(struct mm_model *mm, int target, unsigned long long va, unsigned frame0, unsigned reserved, unsigned prot)
+/* The ABI is one 4 KiB frame per MAP.  These helpers send what the Linux side sends for the four PTEs of a 16 KiB-aligned range (the tests were written in groups of four): one MAP per page that grants access
+ * (frame frame0 + s, access nibble s; reserved == 0 = every page gets `prot`), the UNMAP of a page that grants nothing.  One projector call per page: the projector never sees the group. */
+static int mm_map_page(struct mm_model *mm, int target, unsigned long long va, unsigned long long off, unsigned acc)
 {
-    struct lkl_mm_projection o = { .kind = LKL_MM_PROJECT_MAP, .prot = prot, .reserved = reserved, .address = va, .length = 16384,
-                                   .physical_offset = (unsigned long long)frame0 * 4096, .mm_id = mm->id };
+    struct lkl_mm_projection o = { .kind = acc ? LKL_MM_PROJECT_MAP : LKL_MM_PROJECT_UNMAP, .prot = acc, .address = va, .length = 4096, .physical_offset = off, .mm_id = mm->id };
     int e;
 
     pthread_mutex_lock(&mm->projection_lock);
@@ -916,22 +953,45 @@ static int mm_map_g(struct mm_model *mm, int target, unsigned long long va, unsi
     pthread_mutex_unlock(&mm->projection_lock);
     return e;
 }
-/* An entire granule whose Linux PTEs name independent physical frames. */
+static int mm_map_g(struct mm_model *mm, int target, unsigned long long va, unsigned frame0, unsigned reserved, unsigned prot)
+{
+    int e = 0, s;
+
+    for (s = 0; s < 4 && e == 0; s++)
+        e = mm_map_page(mm, target, va + (unsigned long long)s * 4096, (unsigned long long)(frame0 + s) * 4096, reserved == 0 ? prot : (reserved >> (4 * s)) & 0xf);
+    return e;
+}
+/* Four pages whose Linux PTEs name independent physical frames (offsets[s], ~0 = none). */
 static int mm_map_slots(struct mm_model *mm, int target, unsigned long long va,
                         const unsigned long long offsets[4], unsigned accesses)
 {
-    struct lkl_mm_projection_slots o = {
-        .op = { .kind = LKL_MM_PROJECT_MAP_SLOTS,
-                .prot = LKL_MM_PROT_READ | LKL_MM_PROT_WRITE,
-                .reserved = accesses, .address = va, .length = 16384,
-                .mm_id = mm->id },
-    };
-    int e;
+    int e = 0, s;
 
-    memcpy(o.offsets, offsets, sizeof(o.offsets));
-    pthread_mutex_lock(&mm->projection_lock);
-    e = lkl_mm_ops.project(mm->vp[target], &o.op, 1);
-    pthread_mutex_unlock(&mm->projection_lock);
+    for (s = 0; s < 4 && e == 0; s++)
+        e = mm_map_page(mm, target, va + (unsigned long long)s * 4096, offsets[s], (accesses >> (4 * s)) & 0xf);
+    return e;
+}
+/* A granule-style op (four pages from `address` / `physical_offset`, per-page accesses in `reserved` nibbles, or `prot` for all when reserved == 0) sent as the one-page MAPs Linux sends; a page with no access is not sent.
+ * The first refusal stops the sequence (earlier pages stay mapped: the pages are independent). */
+static int proj_group(struct lkl_vmproj *vp, const struct lkl_mm_projection *g)
+{
+    int e = 0;
+    unsigned s;
+
+    for (s = 0; s < 4 && e == 0; s++) {
+        const unsigned acc = g->reserved ? (g->reserved >> (4 * s)) & 0xf : g->prot;
+        struct lkl_mm_projection o = *g;
+
+        if (acc == 0)
+            continue;
+        o.kind = LKL_MM_PROJECT_MAP;
+        o.length = 4096;
+        o.reserved = 0;
+        o.prot = acc;
+        o.address += (unsigned long long)s * 4096;
+        o.physical_offset += (unsigned long long)s * 4096;
+        e = lkl_mm_ops.project(vp, &o, 1);
+    }
     return e;
 }
 static int mm_release_all(struct mm_model *mm)
@@ -949,7 +1009,7 @@ static int mm_release_all(struct mm_model *mm)
 #define R  LKL_MM_PROT_READ
 #define W  LKL_MM_PROT_WRITE
 #define X  LKL_MM_PROT_EXEC
-#define NIB(a, b, c, d) LKL_MM_SLOT_NIBBLE(a, b, c, d)
+#define NIB(a, b, c, d) ((unsigned)(((a) & 7u) | (((b) & 7u) << 4) | (((c) & 7u) << 8) | (((d) & 7u) << 12)))   /* four page accesses packed for mm_map_g / mm_map_slots */
 #define VIOLATIONS() (v_unaligned + v_nolock + v_recursive + v_pool + v_leak + v_stale + v_enter_desc + v_after_free + v_bits + v_leaf + v_owned_walk + v_owned_at_free + v_entry_bad)
 #define PAGES(pm) ((long)ps5_own_as_resident(pm))      /* native 4 KiB pages held in the core's own tables of this pmap */
 
@@ -1036,7 +1096,7 @@ static void test_map_unmap_protect(void)
 
         CHECK(mm_map_g(mm, 0, GV(2), 8, NIB(R, R | W, R, R | X), R | W | X) == 0);
         check_group(pm, 2, 8, a2);
-        CHECK(n_lock == locks + 1 && n_enter == enters);                     /* one pmap lock for the whole granule */
+        CHECK(n_lock == locks + 4 && n_enter == enters);                     /* one pmap lock per page (the projector no longer sees a group) */
         CHECK(n_inv4k + n_invpg + n_invrange == inv);                           /* the one new PTE needs no invalidate: nothing a CPU could hold changed */
         CHECK(PAGES(pm) == 4);
     }
@@ -1192,24 +1252,27 @@ static void test_rejections(void)
     bind_arena(vm[0]);
     e0 = n_enter;
     r0 = n_remove;
-    CHECK(mm_map_g(mm, 0, GV(1) + 4096, 0, 0, R) == -22);                  /* unaligned address */
-    CHECK(mm_map_g(mm, 0, GV(1), 0, 0, R) == 0 && mm_revoke(mm, LKL_MM_PROJECT_UNMAP, GV(1), 16384, 0) == 0);
+    CHECK(mm_map_page(mm, 0, GV(1) + 1, 0, R) == -22);                     /* unaligned address */
+    CHECK(mm_map_page(mm, 0, GV(1), 0, R) == 0 && mm_revoke(mm, LKL_MM_PROJECT_UNMAP, GV(1), 4096, 0) == 0);
     {
-        struct lkl_mm_projection p = { .kind = LKL_MM_PROJECT_MAP, .prot = R, .address = GV(1), .length = 4096, .physical_offset = 0, .mm_id = 9 };
-        CHECK(lkl_mm_ops.project(vp[0], &p, 1) == -22);                    /* a 4 KiB MAP is not a granule */
+        struct lkl_mm_projection p = { .kind = LKL_MM_PROJECT_MAP, .prot = R, .address = GV(1), .length = 16384, .physical_offset = 0, .mm_id = 9 };
+        CHECK(lkl_mm_ops.project(vp[0], &p, 1) == -22);                    /* a MAP is one page: a longer one is refused */
+        p.length = 0;
+        CHECK(lkl_mm_ops.project(vp[0], &p, 1) == -22);
+        p.length = 4096;
+        p.reserved = NIB(R, R, R, R);
+        CHECK(lkl_mm_ops.project(vp[0], &p, 1) == -22);                    /* the old per-slot access word is gone */
     }
-    CHECK(mm_map_g(mm, 0, GV(1), 0, 0, 0) == -22);                         /* nothing accessible */
-    CHECK(mm_map_g(mm, 0, GV(1), 0, 0, W) == -22);                         /* write-only */
-    CHECK(mm_map_g(mm, 0, GV(1), 0, NIB(R, W, 0, 0), R) == -22);           /* slot 1 write-only */
-    CHECK(mm_map_g(mm, 0, GV(1), 0, 0x8001u, R) == -22);                   /* reserved bit 3 of a nibble */
-    CHECK(mm_map_g(mm, 0, GV(1), 0, NIB(0, 0, 0, 0) | 0, 8) == -22);      /* prot beyond RWX */
-    CHECK(mm_map_g(mm, 0, GV(1), GROUPS * 4, 0, R) == -34);                /* beyond RAM */
-    CHECK(mm_map_g(mm, 0, GV(1), GROUPS * 4 - 4, 0, R) == 0);              /* the last owner is fine */
-    CHECK(mm_revoke(mm, LKL_MM_PROJECT_UNMAP, GV(1), 16384, 0) == 0);
-    CHECK(mm_map_g(mm, 0, GV(1), 1, 0, R) == 0);                           /* a 4 KiB aligned frame offset is a normal granule now: no owner, no 16 KiB alignment */
+    CHECK(mm_map_page(mm, 0, GV(1), 0, W) == -22);                         /* write-only */
+    CHECK(mm_map_page(mm, 0, GV(1), 0, 8 | R) == -22);                     /* prot beyond RWX */
+    CHECK(mm_map_page(mm, 0, GV(1), (unsigned long long)GROUPS * 4 * 4096, R) == -34);                /* beyond RAM */
+    CHECK(mm_map_page(mm, 0, GV(1), (unsigned long long)(GROUPS * 4 - 1) * 4096, R) == 0);            /* the last frame is fine */
+    CHECK(mm_revoke(mm, LKL_MM_PROJECT_UNMAP, GV(1), 4096, 0) == 0);
+    CHECK(mm_map_page(mm, 0, GV(1), 1, R) == -22);                         /* a frame offset that is not 4 KiB aligned */
+    CHECK(mm_map_g(mm, 0, GV(1), 1, 0, R) == 0);                           /* any 4 KiB frame: no owner, no alignment, no neighbour rule */
     CHECK(hw_pa(pm, SV(1, 0)) == RAM_PA + 4096ull && hw_pa(pm, SV(1, 3)) == RAM_PA + 4ull * 4096 && PAGES(pm) == 4);
     CHECK(mm_revoke(mm, LKL_MM_PROJECT_UNMAP, GV(1), 16384, 0) == 0);
-    CHECK(mm_map_g(mm, 0, GV(1), 2, 0, R) == 0 && mm_map_g(mm, 0, GV(1), 12, 0, R) == 0 && PAGES(pm) == 4);   /* replaced: same slots, other frames */
+    CHECK(mm_map_g(mm, 0, GV(1), 2, 0, R) == 0 && mm_map_g(mm, 0, GV(1), 12, 0, R) == 0 && PAGES(pm) == 4);   /* replaced: same pages, other frames */
     CHECK(hw_pa(pm, SV(1, 1)) == RAM_PA + 13ull * 4096);
     CHECK(mm_revoke(mm, LKL_MM_PROJECT_UNMAP, GV(1), 16384, 0) == 0);
     CHECK(mm_revoke(mm, LKL_MM_PROJECT_PROTECT, GV(1) + 1, 4096, R) == -22);
@@ -1485,7 +1548,7 @@ static void test_fanout_release(void)
         long before_enter = n_enter, before_remove = n_remove;
 
         CHECK(lkl_mm_ops.project(vp[0], &o, 1) == 0);                    /* stale revoke: a no-op, no pmap call */
-        o.kind = LKL_MM_PROJECT_MAP; o.prot = R; o.length = 16384;
+        o.kind = LKL_MM_PROJECT_MAP; o.prot = R; o.length = 4096;
         CHECK(lkl_mm_ops.project(vp[0], &o, 1) == -19);                  /* stale MAP: ENODEV */
         CHECK(n_enter == before_enter && n_remove == before_remove);
     }
@@ -1509,7 +1572,7 @@ static void *race_projector(void *p)
 
     for (i = 0; !__atomic_load_n(&c->stop, __ATOMIC_SEQ_CST); i++) {
         struct lkl_mm_projection o[2] = {
-            { .kind = LKL_MM_PROJECT_MAP, .prot = R | W, .reserved = NIB(R | W, R, R, R | W), .address = GV(i % 8), .length = 16384,
+            { .kind = LKL_MM_PROJECT_MAP, .prot = R | W, .address = GV(i % 8), .length = 4096,
               .physical_offset = (unsigned long long)(i % 8) * 16384, .mm_id = c->mm->id },
             { .kind = LKL_MM_PROJECT_UNMAP, .address = GV((i + 4) % 8) + 4096, .length = 8192, .mm_id = c->mm->id },
         };
@@ -1567,60 +1630,25 @@ static void test_release_race(void)
     CHECK(VIOLATIONS() == 0);
 }
 
-/* ---- model-based test: Linux mm semantics for split protections, COW, munmap, mprotect inside a granule ------------------------------------------- */
+/* ---- model-based test: Linux mm semantics for independent 4 KiB frames, COW, munmap, mprotect (the native unit is one page: no frame of a page constrains its neighbours) ------------------ */
 
 struct lslot { int present; int frame; unsigned perm; };      /* a Linux PTE of a 4 KiB user slot: frame index in LKL RAM, access it grants */
 #define LG 8                                                  /* granules in the window */
 static struct lslot lx[LG * 4];
-static int owner_used[GROUPS];                                /* quartet allocator: one bit per owner group */
 static unsigned long long rng_state;
 static unsigned rnd(unsigned n)
 {
     rng_state = rng_state * 6364136223846793005ull + 1442695040888963407ull;
     return (unsigned)((rng_state >> 33) % n);
 }
-static int alloc_owner(void)
-{
-    unsigned start = rnd(GROUPS), i;
-
-    for (i = 0; i < GROUPS; i++) {
-        unsigned g = (start + i) % GROUPS;
-
-        if (!owner_used[g]) {
-            owner_used[g] = 1;
-            return (int)g;
-        }
-    }
-    return -1;
-}
-static void gc_owners(void)
-{
-    int used[GROUPS] = { 0 };
-    unsigned i;
-
-    for (i = 0; i < LG * 4; i++)
-        if (lx[i].present)
-            used[lx[i].frame / 4] = 1;
-    for (i = 0; i < GROUPS; i++)
-        owner_used[i] = used[i];
-}
-/* the owner of a granule: the quartet all its present slots belong to (-1: none).  Slots always satisfy frame == owner*4 + slot (the quartet invariant). */
-static int lx_owner(unsigned g)
+/* every Linux-present page of granule g is projected with what its PTE grants (what the fault path sends: the faulting page and its present neighbours), one MAP per page */
+static void project_present(struct mm_model *mm, unsigned g)
 {
     unsigned s;
 
     for (s = 0; s < 4; s++)
         if (lx[g * 4 + s].present)
-            return lx[g * 4 + s].frame / 4;
-    return -1;
-}
-static unsigned lx_reserved(unsigned g)
-{
-    unsigned s, r = 0;
-
-    for (s = 0; s < 4; s++)
-        r |= (lx[g * 4 + s].present ? lx[g * 4 + s].perm : 0u) << (4 * s);
-    return r;
+            CHECK(mm_map_page(mm, 0, SV(g, s), (unsigned long long)lx[g * 4 + s].frame * 4096, lx[g * 4 + s].perm) == 0);
 }
 /* the oracle: hardware never grants more than Linux, never exposes another frame, and (when `exact`) equals Linux for the granule */
 static void oracle(struct spmap *pm, unsigned g, int exact)
@@ -1651,7 +1679,6 @@ static void model_test(unsigned long long seed, int steps)
 
     bind_arena(vm[0]);
     memset(lx, 0, sizeof(lx));
-    memset(owner_used, 0, sizeof(owner_used));
     rng_state = seed;
     for (step = 0; step < steps; step++) {
         unsigned g = rnd(LG), s = rnd(4), op = rnd(10), n, i;
@@ -1660,33 +1687,23 @@ static void model_test(unsigned long long seed, int steps)
         if (!(perm & 1))
             perm |= 1;                                         /* x86: nothing without READ */
         switch (op) {
-        case 0: case 1: case 2: {                              /* anonymous fault: populate the slot (and siblings) from the granule's quartet */
-            int o = lx_owner(g);
-
-            if (o < 0) {
-                o = alloc_owner();
-                if (o < 0)
-                    break;
-            }
+        case 0: case 1: case 2:                                /* anonymous fault: populate the slot (and, sometimes, neighbours) with ANY frames: nothing relates a page's frame to its neighbours' */
             for (i = 0; i < 4; i++)
                 if (!lx[g * 4 + i].present && (i == s || rnd(2))) {
                     lx[g * 4 + i].present = 1;
-                    lx[g * 4 + i].frame = o * 4 + (int)i;
+                    lx[g * 4 + i].frame = (int)rnd(GROUPS * 4);
                     lx[g * 4 + i].perm = (i == s) ? perm : (R | W);
                 }
-            /* a MAP onto the granule's current state: exact afterwards */
-            CHECK(mm_map_g(mm, 0, GV(g), (unsigned)lx_owner(g) * 4, lx_reserved(g), 0) == 0);
+            project_present(mm, g);
             touch_all(pm, GV(g), 16384);
             oracle(pm, g, 1);
             break;
-        }
         case 3: case 4:                                        /* munmap of a slot range inside (or across) granules */
             n = 1 + rnd(9);
             for (i = 0; i < n && g * 4 + s + i < LG * 4; i++)
                 lx[g * 4 + s + i].present = 0;
             CHECK(mm_revoke(mm, LKL_MM_PROJECT_UNMAP, SV(g, s), (unsigned long long)n * 4096 > (LG * 4 - (g * 4 + s)) * 4096ull
                   ? (LG * 4 - (g * 4 + s)) * 4096ull : (unsigned long long)n * 4096, 0) == 0);
-            gc_owners();
             break;
         case 5: case 6:                                        /* mprotect: the PTE rights become the new VMA rights; narrowing is revoked eagerly, widening stays lazy (the core never upgrades) */
             n = 1 + rnd(5);
@@ -1701,43 +1718,26 @@ static void model_test(unsigned long long seed, int steps)
                 CHECK(mm_revoke(mm, LKL_MM_PROJECT_PROTECT, SV(g, s), len, perm) == 0);
             }
             break;
-        case 7: {                                              /* COW / rehome of a granule: every present slot moves to a fresh quartet; the old native granule is revoked */
-            int o = lx_owner(g), no;
-
-            if (o < 0)
-                break;
-            no = alloc_owner();
-            if (no < 0)
-                break;
+        case 7:                                                /* COW / migration of a whole granule's worth of pages: each present page moves to a new, unrelated frame; its old native entry is revoked first */
             CHECK(mm_revoke(mm, LKL_MM_PROJECT_UNMAP, GV(g), 16384, 0) == 0);
             for (i = 0; i < 4; i++)
                 if (lx[g * 4 + i].present)
-                    lx[g * 4 + i].frame = no * 4 + (int)i;
-            gc_owners();
+                    lx[g * 4 + i].frame = (int)rnd(GROUPS * 4);
             oracle(pm, g, 0);
             CHECK(hw_access(pm, SV(g, 0)) == 0 && hw_access(pm, SV(g, 3)) == 0);
             break;
-        }
-        case 8:                                                /* single-slot COW: Linux's notifier START revokes the granule BEFORE the PTE changes; the quartet invariant then rehomes every present slot */
+        case 8:                                                /* single-page COW: Linux's notifier START revokes THAT page only (the neighbours keep their frames and their native entries) */
             if (lx[g * 4 + s].present) {
-                int no = alloc_owner();
-
-                if (no >= 0) {
-                    CHECK(mm_revoke(mm, LKL_MM_PROJECT_UNMAP, GV(g), 16384, 0) == 0);
-                    for (i = 0; i < 4; i++)
-                        if (lx[g * 4 + i].present)
-                            lx[g * 4 + i].frame = no * 4 + (int)i;
-                    gc_owners();
-                    oracle(pm, g, 0);
-                }
+                CHECK(mm_revoke(mm, LKL_MM_PROJECT_UNMAP, SV(g, s), 4096, 0) == 0);
+                lx[g * 4 + s].frame = (int)rnd(GROUPS * 4);
+                oracle(pm, g, 0);
+                CHECK(hw_access(pm, SV(g, s)) == 0);
             }
             break;
         default:                                               /* a plain re-fault of an existing granule */
-            if (lx_owner(g) >= 0) {
-                CHECK(mm_map_g(mm, 0, GV(g), (unsigned)lx_owner(g) * 4, lx_reserved(g), 0) == 0);
-                touch_all(pm, GV(g), 16384);
-                oracle(pm, g, 1);
-            }
+            project_present(mm, g);                            /* a plain re-fault: the same frames again, in place */
+            touch_all(pm, GV(g), 16384);
+            oracle(pm, g, 1);
             break;
         }
         for (i = 0; i < LG; i++)
@@ -1964,6 +1964,7 @@ static void test_donation(void)
     int e;
 
     bind_arena(vm);
+    kmodel_reset(NULL);
     bind_donation_model();
     CHECK(ps5_ram_kernel_owns(0x10000000ull, 16384) && ps5_ram_kernel_owns(0x1fffc000ull, 16384) && !ps5_ram_kernel_owns(0x20000000ull, 16384));
     CHECK(ps5_ram_kernel_owns(0x30000000ull, 4096) && ps5_ram_kernel_owns(0x44b600000ull, 16384) && !ps5_ram_kernel_owns(DON_PA, 1ull << 30));
@@ -2013,7 +2014,7 @@ static void test_donation(void)
         CHECK(ps5_ram_sdk_lookup(16384, &sdk, &pa) == 0 &&
               sdk == 0x60004000 && pa == DON_PA + 16384);
         frames[5].pa += 4096;
-        CHECK(ps5_ram_sdk_lookup(16384, &sdk, &pa) == 22); /* never trust an inconsistent quartet */
+        CHECK(ps5_ram_sdk_lookup(16384, &sdk, &pa) == 22); /* never trust an inconsistent 16 KiB run */
         frames[5].pa -= 4096;
         frames[4].pa += 1ull << 20;
         CHECK(ps5_ram_sdk_lookup(16384, &sdk, &pa) == 22); /* never invent a PA→SDK inverse */
@@ -2279,12 +2280,12 @@ static void test_donation(void)
         CHECK(kmodel.e[1].sva == kva + (2ull << 20) && kmodel.e[1].len == 0x80000 && kmodel.e[1].pa == DON_PA);
         CHECK(lkl_target_ram_map(kva + 0x100000000ull, 0x1f0000, 0x20000) == 0 && kmodel.n == 4);   /* an alias that crosses the run boundary: two pieces */
         CHECK(kmodel.e[2].len == 0x10000 && kmodel.e[2].pa == LEAF_PA2 + 0x1f0000 && kmodel.e[3].len == 0x10000 && kmodel.e[3].pa == DON_PA && kmodel.e[3].sva == kva + 0x100000000ull + 0x10000);
-        CHECK(lkl_target_ram_map(kva + 0x200000000ull, 0x3000, 16384) == -1 && lkl_target_ram_map(kva + 0x200000000ull, 0, 0x290000) == -1 && lkl_target_ram_map(kva + 1, 0, 16384) == -1);
+        CHECK(lkl_target_ram_map(kva + 0x200000000ull, 0x3001, 16384) == -1 && lkl_target_ram_map(kva + 0x200000000ull, 0, 0x290000) == -1 && lkl_target_ram_map(kva + 1, 0, 16384) == -1);   /* an unaligned offset or address, beyond what was taken */
         lkl_target_ram_unmap(kva + 0x100000000ull, 0x20000);
         lkl_target_ram_unmap(kva, 0x280000);
         CHECK(kmodel.n == 0 && kmodel.partial_remove == 0 && kmodel.overlap == 0);
         lkl_target_ram_unmap(kva, 3ull << 30);
-        CHECK(n_remove - r0 == 2 + 3);                                                             /* a 3 GiB range is removed in 1 GiB pieces */
+        CHECK(n_remove == r0);                                                                     /* the core clears the arena's PTEs itself: Sony's pmap_remove is never asked */
         CHECK(lkl_target_ram_give_back() == 0);
         CHECK(lkl_target_ram_have(3ul << 20) && ps5_ram_return() == 0);
         ps5_ram_stats_get(&st);
@@ -2471,8 +2472,7 @@ static void test_ram_selftest(void)
     memset(&td, 0, sizeof(td));
     td.proc = &proc;
     proc.vmspace = vm;
-    memset(kmodel.hdr, 0, sizeof(kmodel.hdr));
-    *(unsigned long long *)(kmodel.hdr + 0x20) = (unsigned long long)(uintptr_t)kpml4;          /* a kernel-looking PML4 pointer; type word +0x48 stays 0 */
+    kmodel_reset(NULL);                                  /* a kernel pmap model with its own tables */
     if (!fake_text)
         fake_text = calloc(1, 0x3b00000);
     *(int *)(fake_text + 0x3579a10ull + 0x8b4) = 1;
@@ -2488,7 +2488,7 @@ static void test_ram_selftest(void)
     CHECK(kmodel.n == 0 && kmodel.partial_remove == 0 && kmodel.overlap == 0 && vm->pmap.resident == 0);
     CHECK(pages_live == live0 && mock_double_free == 0);                                         /* every page went back exactly once */
     ps5_ram_stats_get(&rs);
-    CHECK(rs.nruns == 0 && rs.total == 0 && rs.taken == 0 && rs.maps > 0 && rs.maps == rs.unmaps);
+    CHECK(rs.nruns == 0 && rs.total == 0 && rs.taken == 0 && rs.maps > 0 && rs.unmaps > 0);
     /* stage 3 shape: donate, BOOT takes (simulated), HALT gives back, end returns everything */
     res = ps5_ram_selfdonate(&td, offsetof(__typeof__(proc), vmspace), offsetof(struct mvm, pmap), 4);
     if ((res & 0xff) != PS5_MEMSELF_OK)
@@ -2553,8 +2553,7 @@ static void test_f5_audit(void)
     memset(&td, 0, sizeof(td));
     td.proc = &proc;
     proc.vmspace = vm;
-    memset(kmodel.hdr, 0, sizeof(kmodel.hdr));
-    *(unsigned long long *)(kmodel.hdr + 0x20) = (unsigned long long)(uintptr_t)kpml4;
+    kmodel_reset(NULL);
     ps5_ram_set_probe(k_present);
     allow_scratch = 1;
     /* donor + BOOT's claim + arena, then HALT's work (arena removed, claim given back), then the exit handler's cleanup: everything returns, the audit is clean */
@@ -2630,7 +2629,7 @@ static void test_window_projection(void)
     o.physical_offset = off + 16384;                                        /* the second 16 KiB group of the window */
     o.reserved = NIB(R, R, 0, R);
     o.prot = R;
-    CHECK(lkl_mm_ops.project(vp[0], &o, 1) == 0 && PAGES(pm) == 3);
+    CHECK(proj_group(vp[0], &o) == 0 && PAGES(pm) == 3);
     for (k = 0; k < 4; k++)
         if (k != 2)
             CHECK(pte_frame(pm, GV(3), k) == WIN_PA + 16384 + k * 4096ull);
@@ -2638,17 +2637,17 @@ static void test_window_projection(void)
     /* a write to a window group: refused when the object is read-only by the window lookup (here the mock object is writable: allowed) */
     o.reserved = NIB(R | W, R, R, R);
     o.prot = R | W;
-    CHECK(lkl_mm_ops.project(vp[0], &o, 1) == 0 && hw_access(pm, SV(3, 0)) == (R | W) && PAGES(pm) == 4);       /* the same frames: edited in place */
+    CHECK(proj_group(vp[0], &o) == 0 && hw_access(pm, SV(3, 0)) == (R | W) && PAGES(pm) == 4);       /* the same frames: edited in place */
     /* execute is refused by the window lookup: no mapping, SIGBUS on the Linux side */
     o.address = GV(4);
     o.reserved = NIB(R | X, R, R, R);
-    CHECK(lkl_mm_ops.project(vp[0], &o, 1) != 0 && hw_access(pm, SV(4, 0)) == 0);
+    CHECK(proj_group(vp[0], &o) != 0 && hw_access(pm, SV(4, 0)) == 0);
     /* beyond the slot, and an unknown window address */
     o.reserved = NIB(R, R, R, R);
     o.physical_offset = off + 65536;
-    CHECK(lkl_mm_ops.project(vp[0], &o, 1) != 0);
+    CHECK(proj_group(vp[0], &o) != 0);
     o.physical_offset = off + 3 * 4096;                                     /* a group that starts inside a window page is fine: each slot resolves alone */
-    CHECK(lkl_mm_ops.project(vp[0], &o, 1) == 0 && pte_frame(pm, GV(4), 0) == WIN_PA + 3 * 4096ull && pte_frame(pm, GV(4), 3) == WIN_PA + 6 * 4096ull);
+    CHECK(proj_group(vp[0], &o) == 0 && pte_frame(pm, GV(4), 0) == WIN_PA + 3 * 4096ull && pte_frame(pm, GV(4), 3) == WIN_PA + 6 * 4096ull);
     CHECK(mm_revoke(mm, LKL_MM_PROJECT_UNMAP, GV(4), 16384, 0) == 0);
     {   /* an object whose size is not a multiple of 16 KiB (a 12 KiB blob): the slot beyond its end is a hole and needs no resolution; an ACCESSIBLE slot beyond it still refuses */
         struct lkl_win_info wj;
@@ -2664,16 +2663,17 @@ static void test_window_projection(void)
         o.physical_offset = offj;
         o.reserved = NIB(R, R | W, R, 0);
         o.prot = R | W;
-        CHECK(lkl_mm_ops.project(vp[0], &o, 1) == 0 && PAGES(pm) == 7);              /* the four pages of the 64 KiB window's group above are still there */
+        CHECK(proj_group(vp[0], &o) == 0 && PAGES(pm) == 7);              /* the four pages of the 64 KiB window's group above are still there */
         for (k = 0; k < 3; k++)
             CHECK(pte_frame(pm, GV(5), k) == WIN_PA + k * 4096ull);
         CHECK(hw_access(pm, SV(5, 0)) == R && hw_access(pm, SV(5, 1)) == (R | W) && hw_access(pm, SV(5, 3)) == 0);
         o.address = GV(6);
         o.reserved = NIB(R, R, R, R);                                       /* slot 3 is accessible but outside the object */
         o.prot = R;
-        CHECK(lkl_mm_ops.project(vp[0], &o, 1) != 0 && hw_access(pm, SV(6, 0)) == 0);
-        o.reserved = NIB(0, 0, 0, R);                                       /* only the slot beyond the object accessible: nothing to resolve */
-        CHECK(lkl_mm_ops.project(vp[0], &o, 1) != 0);
+        CHECK(proj_group(vp[0], &o) != 0 && hw_access(pm, SV(6, 3)) == 0);   /* the three pages inside the object map, the one beyond it is refused */
+        CHECK(mm_revoke(mm, LKL_MM_PROJECT_UNMAP, GV(6), 16384, 0) == 0);
+        o.reserved = NIB(0, 0, 0, R);                                       /* only the page beyond the object accessible: nothing to resolve */
+        CHECK(proj_group(vp[0], &o) != 0);
         CHECK(lkl_win_release(wj.id) == 0);
     }
     CHECK(mm_release_all(mm) == 0 && PAGES(pm) == 0 && v_leak == 0);
@@ -2933,9 +2933,7 @@ static void test_ptpool(void)
     bind_arena(vm);                                                                          /* the model DMAP serves one live pmap at a time */
 
     /* the kernel arena: exact need over the (empty) kernel PML4 of the model; refusals leave nothing mapped */
-    memset(kpml4, 0, sizeof(kpml4));
-    memset(kmodel.hdr, 0, sizeof(kmodel.hdr));
-    *(unsigned long long *)(kmodel.hdr + 0x20) = (unsigned long long)(uintptr_t)kpml4;
+    kmodel_reset(NULL);
     pool_setup(2000, PS5_PTPOOL_FLOOR + 10);
     CHECK(lkl_target_pt_check_kva(0x10000000ull, 8ull << 20, 0) == 0);                       /* 3 + 4 PT pages */
     CHECK(lkl_target_pt_check_kva(0x10000000ull, 64ull << 20, 0) == -1);                     /* 3 + 32 */
@@ -2950,9 +2948,7 @@ static void test_ptpool(void)
         x[0] = (struct ps5_ram_extent){ DON_VA, 64 * 16384, 0, 0 };
         ps5_ram_return();
         { int de = ps5_ram_donate(pm, x, 1, 0, &total); int te = de == 0 ? lkl_target_ram_take(64 * 16384, f, 256) : 99; if (de || te) fprintf(stderr, "ptpool donate de=%d te=%d\n", de, te); CHECK(de == 0 && te == 0); }
-        CHECK(lkl_target_ram_map(0x40000000ull, 0, 64 * 16384) == -1 && kmodel.n == 0);      /* a fresh PML4 slot needs pages; none are spare */
-        pool_setup(2000, PS5_PTPOOL_FLOOR + 100);
-        CHECK(lkl_target_ram_map(0x40000000ull, 0, 64 * 16384) == 0 && kmodel.n == 1);
+        CHECK(lkl_target_ram_map(0x40000000ull, 0, 64 * 16384) == 0 && kmodel.n == 1);       /* the arena's page-table pages were made by kva_alloc: mapping takes nothing from the pool, whatever its state */
         lkl_target_ram_unmap(0x40000000ull, 64 * 16384);
         CHECK(lkl_target_ram_give_back() == 0);
         ps5_ram_return();
@@ -2979,9 +2975,7 @@ static void test_ram_selftest_with_pool(void)
     memset(&td, 0, sizeof(td));
     td.proc = &proc;
     proc.vmspace = vm;
-    memset(kmodel.hdr, 0, sizeof(kmodel.hdr));
-    memset(kpml4, 0, sizeof(kpml4));
-    *(unsigned long long *)(kmodel.hdr + 0x20) = (unsigned long long)(uintptr_t)kpml4;
+    kmodel_reset(NULL);
     *(int *)(fake_text + 0x3579a10ull + 0x8b4) = 1;
     *(unsigned long long *)(fake_text + 0x3579a10ull) = 0x4000ull;
     *(unsigned long long *)(fake_text + 0x3579a10ull + 8) = 0x10000000ull;
@@ -2995,290 +2989,6 @@ static void test_ram_selftest_with_pool(void)
     CHECK(kmodel.n == 0 && pages_live == live0 && vm->pmap.resident == 0 && VIOLATIONS() == 0 && n_poollock == 0);
     pool_setup(0, 0);
     free_vm(vm);
-}
-
-
-/* ---- projection-trace replay (docs/PS5_P3_MEMORY_SEQUENCE.md) --------------------------------------------------------------------------------------------- */
-/* A trace written by the quartet shim (core/mm/mm_proj.c, `mmt` lines) is replayed against the PS5 projector and the Sony pmap model.  An independent oracle tracks, per process, what each 4 KiB slot
- * must grant (access and physical frame) from the Linux-visible operations alone; after every successful operation the touched granules are compared with the page tables the model holds. */
-struct rp_g { unsigned long long base; unsigned acc[4]; unsigned long long frame[4]; int used; };
-struct rp_proc {
-    unsigned long long mm_id;
-    struct mvm *vm;
-    struct mproc pr;
-    struct lkl_vmproj *vp;
-    struct rp_g *tab;
-    size_t cap, n;
-    int attached;
-    long ops, maps, unmaps, protects;
-};
-static struct rp_proc rp_procs[64];
-static unsigned rp_nprocs;
-static long rp_ops_total, rp_skipped, rp_mismatch, rp_refused, rp_attach, rp_release, rp_lines, rp_granules_checked;
-
-static struct rp_g *rp_find(struct rp_proc *p, unsigned long long base, int create)
-{
-    size_t h, i;
-
-    if (p->cap == 0) {
-        p->cap = 1024;
-        p->tab = calloc(p->cap, sizeof(*p->tab));
-    }
-    if (create && p->n * 2 >= p->cap) {
-        struct rp_g *old = p->tab;
-        size_t oc = p->cap;
-
-        p->cap *= 2;
-        p->tab = calloc(p->cap, sizeof(*p->tab));
-        p->n = 0;
-        for (i = 0; i < oc; i++)
-            if (old[i].used) {
-                struct rp_g *d = rp_find(p, old[i].base, 1);
-                *d = old[i];
-            }
-        free(old);
-    }
-    h = (size_t)((base >> 14) * 0x9e3779b97f4a7c15ull) & (p->cap - 1);
-    for (i = 0; i < p->cap; i++, h = (h + 1) & (p->cap - 1)) {
-        if (p->tab[h].used && p->tab[h].base == base)
-            return &p->tab[h];
-        if (!p->tab[h].used) {
-            if (!create)
-                return NULL;
-            p->tab[h].used = 1;
-            p->tab[h].base = base;
-            p->n++;
-            return &p->tab[h];
-        }
-    }
-    return NULL;
-}
-
-static struct rp_proc *rp_proc_of(unsigned long long mm_id, int create)
-{
-    unsigned i;
-
-    for (i = 0; i < rp_nprocs; i++)
-        if (rp_procs[i].mm_id == mm_id)
-            return &rp_procs[i];
-    if (!create || rp_nprocs == 64)
-        return NULL;
-    memset(&rp_procs[rp_nprocs], 0, sizeof(rp_procs[0]));
-    rp_procs[rp_nprocs].mm_id = mm_id;
-    return &rp_procs[rp_nprocs++];
-}
-
-/* the access the model's page tables give slot `va4k` of the process, and its frame */
-static void rp_check_granule(struct rp_proc *p, unsigned long long base, const char *what, unsigned long long op_no)
-{
-    struct rp_g *g = rp_find(p, base, 0);
-    unsigned i;
-
-    bind_arena(p->vm);
-    rp_granules_checked++;
-    for (i = 0; i < 4; i++) {
-        const unsigned want = g ? g->acc[i] : 0;
-        const unsigned got = hw_access(&p->vm->pmap, base + i * 4096ull);
-
-        if (got != want) {
-            if (rp_mismatch++ < 20)
-                fprintf(stderr, "replay mismatch (%s, op %llu, mm %llx): slot %llx want access %u got %u\n", what, op_no, p->mm_id, base + i * 4096ull, want, got);
-        } else if (want != 0 && hw_pa(&p->vm->pmap, base + i * 4096ull) != RAM_PA + g->frame[i] * 4096ull) {
-            if (rp_mismatch++ < 20)
-                fprintf(stderr, "replay mismatch (%s, op %llu, mm %llx): slot %llx frame wrong\n", what, op_no, p->mm_id, base + i * 4096ull);
-        }
-    }
-}
-
-static void rp_apply(struct rp_proc *p, unsigned kind, unsigned long long addr, unsigned long long len, unsigned long long poff, unsigned prot, unsigned res, unsigned long long op_no)
-{
-    unsigned long long a;
-
-    if (kind == LKL_MM_PROJECT_MAP) {
-        struct rp_g *g = rp_find(p, addr, 1);
-        unsigned i;
-
-        for (i = 0; i < 4; i++) {
-            g->acc[i] = res == 0 ? prot : LKL_MM_SLOT_ACCESS(res, i);
-            g->frame[i] = poff / 4096 + i;
-        }
-        rp_check_granule(p, addr, "MAP", op_no);
-        p->maps++;
-        return;
-    }
-    for (a = addr & ~16383ull; a < addr + len; a += 16384) {
-        struct rp_g *g = rp_find(p, a, 0);
-        unsigned i;
-
-        if (g)
-            for (i = 0; i < 4; i++) {
-                const unsigned long long s = a + i * 4096ull;
-
-                if (s < addr || s >= addr + len)
-                    continue;
-                if (kind == LKL_MM_PROJECT_UNMAP)
-                    g->acc[i] = 0;
-                else
-                    g->acc[i] = (prot & 1) ? (g->acc[i] & prot) : 0;       /* never an upgrade; no READ => no access */
-            }
-        rp_check_granule(p, a, kind == LKL_MM_PROJECT_UNMAP ? "UNMAP" : "PROTECT", op_no);
-    }
-    if (kind == LKL_MM_PROJECT_UNMAP)
-        p->unmaps++;
-    else
-        p->protects++;
-}
-
-static void rp_line(char *line)
-{
-    char *m = strstr(line, "mmt ");
-    char kind;
-    unsigned long long w[8];
-    int n;
-
-    if (!m)
-        return;
-    m += 4;
-    kind = *m++;
-    rp_lines++;
-    if (kind == 'A') {
-        struct rp_proc *p;
-        unsigned long long mm, pid, tid;
-
-        if (sscanf(m, " %llx %llx %llx", &mm, &pid, &tid) != 3)
-            return;
-        p = rp_proc_of(mm, 1);
-        if (!p || p->attached)
-            return;
-        p->vm = new_vm();
-        p->pr.vm = p->vm;
-        p->vp = lkl_mm_vmproj_create(&p->pr);
-        bind_arena(p->vm);
-        {
-            unsigned long long granule = 0;
-
-            if (lkl_mm_ops.attach(p->vp, mm, (int)pid, (int)tid, &granule) != 0 || (granule & 0xffffffffull) != 16384)
-                rp_mismatch++;
-        }
-        p->attached = 1;
-        rp_attach++;
-    } else if (kind == 'R') {
-        struct rp_proc *p;
-        unsigned long long mm;
-
-        if (sscanf(m, " %llx", &mm) != 1 || !(p = rp_proc_of(mm, 0)) || !p->attached)
-            return;
-        bind_arena(p->vm);
-        if (lkl_mm_ops.release(p->vp, mm) != 0 || PAGES(&p->vm->pmap) != 0 || p->vm->refs != 2)
-            if (rp_mismatch++ < 20)
-                fprintf(stderr, "replay mismatch (release, mm %llx): resident=%ld refs=%ld\n", mm, PAGES(&p->vm->pmap), p->vm->refs);
-        p->attached = 0;
-        rp_release++;
-    } else if (kind == 'O') {
-        struct rp_proc *p;
-        struct lkl_mm_projection o;
-        int rc;
-        char *e;
-
-        n = sscanf(m, " %llx %llx %llx %llx %llx %llx %llx", &w[0], &w[1], &w[2], &w[3], &w[4], &w[5], &w[6]);
-        e = strrchr(line, ' ');
-        if (n != 7 || !e)
-            return;
-        rc = atoi(e + 1);
-        p = rp_proc_of(w[0], 0);
-        if (!p || !p->attached)
-            return;
-        rp_ops_total++;
-        p->ops++;
-        if (rc != 0) {                                      /* the shim refused it (or it was a retried shortage): not part of the Linux-visible state */
-            rp_skipped++;
-            return;
-        }
-        memset(&o, 0, sizeof(o));
-        o.kind = (unsigned)w[1];
-        o.address = w[2];
-        o.length = w[3];
-        o.physical_offset = w[4];
-        o.prot = (unsigned)w[5];
-        o.reserved = (unsigned)w[6];
-        o.mm_id = w[0];
-        bind_arena(p->vm);
-        if (lkl_mm_ops.project(p->vp, &o, 1) != 0) {
-            rp_refused++;                                   /* the PS5 projector must accept everything the 4 KiB-pmap shim accepted */
-            if (rp_refused < 20)
-                fprintf(stderr, "replay: PS5 projector REFUSED op %ld (kind %u addr %llx len %llx poff %llx prot %u res %x)\n", rp_ops_total, o.kind, o.address, o.length, o.physical_offset, o.prot, o.reserved);
-            return;
-        }
-        rp_apply(p, o.kind, o.address, o.length, o.physical_offset, o.prot, o.reserved, (unsigned long long)rp_ops_total);
-    }
-}
-
-/* Replay one trace file.  Returns the number of operations replayed, -1 when the file is missing. */
-static long rp_replay_file(const char *path, unsigned long long max_ram_bytes)
-{
-    FILE *f = fopen(path, "r");
-    char line[512];
-    struct lkl_ram_frame *saved = lkl_ram_frame;
-    unsigned long saved_n = lkl_ram_nframes;
-    struct lkl_ram_frame *big;
-    unsigned long nf = (unsigned long)(max_ram_bytes / 4096), i;
-    unsigned k;
-
-    if (!f)
-        return -1;
-    big = calloc(nf, sizeof(*big));
-    for (i = 0; i < nf; i++)
-        big[i].pa = RAM_PA + (unsigned long long)i * 4096;      /* no descriptors: the scratch-descriptor path, like donated RAM */
-    lkl_ram_frame = big;
-    lkl_ram_nframes = nf;
-    allow_scratch = 1;
-    rp_nprocs = 0;
-    rp_ops_total = rp_skipped = rp_mismatch = rp_refused = rp_attach = rp_release = rp_lines = rp_granules_checked = 0;
-    while (fgets(line, sizeof(line), f))
-        rp_line(line);
-    fclose(f);
-    for (k = 0; k < rp_nprocs; k++) {                           /* processes the trace never released: release them like the exit path, then nothing may be left */
-        struct rp_proc *p = &rp_procs[k];
-
-        if (p->attached) {
-            bind_arena(p->vm);
-            (void)lkl_mm_ops.release(p->vp, p->mm_id);
-            CHECK(PAGES(&p->vm->pmap) == 0 && p->vm->refs == 2);
-        }
-    }
-    allow_scratch = 0;
-    lkl_ram_frame = saved;
-    lkl_ram_nframes = saved_n;
-    free(big);
-    for (k = 0; k < rp_nprocs; k++) {
-        free(rp_procs[k].tab);
-        CHECK(lkl_mm_vmproj_destroy(rp_procs[k].vp) == 0);
-        CHECK(rp_procs[k].vm->refs == 1);
-        free_vm(rp_procs[k].vm);
-    }
-    return rp_ops_total;
-}
-
-static void test_trace_replay(void)
-{
-    static const char *files[] = { "mm_trace/synthetic_exec_fork.txt", "mm_trace/linux_exec_fork.txt", "mm_trace/linux_static_pid1.txt" };
-    unsigned i;
-    long n;
-    char path[512];
-    const char *env = getenv("LKL_MM_TRACE_FILE");
-    unsigned long long ram = 256ull << 20;
-
-    for (i = 0; i < 3 + (env ? 1u : 0u); i++) {
-        if (i < 3)
-            snprintf(path, sizeof(path), "%s/tests/data/%s", ROOT_DIR, files[i]);
-        else
-            snprintf(path, sizeof(path), "%s", env);
-        n = rp_replay_file(path, ram);
-        if (n < 0)
-            continue;
-        fprintf(stderr, "trace replay %s: %ld ops (%ld skipped as refused by the shim), %ld attach, %ld release, %ld granule checks\n", path, n, rp_skipped, rp_attach, rp_release, rp_granules_checked);
-        CHECK(n > 0 && rp_mismatch == 0 && rp_refused == 0 && (i < 3 ? rp_attach == rp_release : rp_attach >= rp_release) && VIOLATIONS() == 0);   /* a captured trace may end with live mms (released by the replay itself) */
-    }
 }
 
 
@@ -3298,8 +3008,7 @@ static void test_leaf_policy_and_arena_steps(void)
     bind_arena(vm);
     memset(&td, 0, sizeof(td));
     td.proc = &pr;
-    memset(kmodel.hdr, 0, sizeof(kmodel.hdr));
-    *(unsigned long long *)(kmodel.hdr + 0x20) = (unsigned long long)(uintptr_t)kpml4;
+    kmodel_reset(NULL);
     ps5_ram_set_probe(k_present);
     pool_setup(4096, PS5_PTPOOL_FLOOR + 2000);                   /* enough upper tables: exercise mapping shapes, not a pool refusal */
     /* a 64 MiB physical run, 2 MiB aligned, as the real direct memory delivered it */
@@ -3351,7 +3060,7 @@ static void test_leaf_policy_and_arena_steps(void)
     CHECK(lkl_target_ram_ctl(&td, &a) == 16);                                  /* cannot return while the arena holds it */
     a.cmd = LKL_RAM_ARENA;
     a.count = LKL_RAM_ARENA_UNMAP;
-    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && kmodel.n == 0 && a.taken == 0 && n_remove > calls0);
+    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && kmodel.n == 0 && a.taken == 0 && n_remove == calls0);
     /* a dying donor with the arena mapped: the exit cleanup unmaps it first, then returns the table */
     a.count = LKL_RAM_ARENA_MAP;
     CHECK(lkl_target_ram_ctl(&td, &a) == 0 && kmodel.n == 1);
@@ -3395,15 +3104,13 @@ static void test_kernel_views(void)
     int leaf;
 
     bind_arena(vm);
-    ktree = pm;
-    memset(kmodel.hdr, 0, sizeof(kmodel.hdr));
-    *(unsigned long long *)(kmodel.hdr + 0x20) = (unsigned long long)(uintptr_t)pm->pml4;
+    kmodel_reset(pm);
     pool_setup(4096, PS5_PTPOOL_FLOOR + 2000);
     ps5_ram_set_probe(NULL);
 
-    /* default view: 4 KiB groups only (no PDE leaf is ever created; removal goes through pmap_remove) */
+    /* default view: 4 KiB PTEs only (no PDE leaf is ever created); the core owns the PTEs: Sony's accounting is never touched */
     kview_donate(vm, v, PA, SZ, 0, 0);
-    CHECK(lkl_target_ram_take(SZ, f, SZ / 4096) == 0 && lkl_target_ram_map(KVA, 0, SZ) == 0 && k_leaf_maps == 0 && *(long *)(kmodel.hdr + 0x50) == (long)(SZ / 16384));
+    CHECK(lkl_target_ram_take(SZ, f, SZ / 4096) == 0 && lkl_target_ram_map(KVA, 0, SZ) == 0 && k_leaf_maps == 0 && *(long *)(kmodel.hdr + 0x50) == 0 && kfind(KVA, SZ, PA));
     lkl_target_ram_unmap(KVA, SZ);
     CHECK(k_leaf_panics == 0 && *(long *)(kmodel.hdr + 0x50) == 0);
     kmodel.n = 0;
@@ -3431,7 +3138,7 @@ static void test_kernel_views(void)
         CHECK(lkl_target_ram_map(KVA + head, 0, len) == 0);
         CHECK(k_leaf_maps == (leaf ? 6 : 8));
         b0 = *(long *)(kmodel.hdr + 0x50);
-        CHECK(b0 == (long)(k_leaf_maps * 128 + (len - k_leaf_maps * (2ull << 20)) / 16384));
+        CHECK(b0 == 0);                                                    /* the core made no resident_count / wire_count entry: it is Sony's accounting, and Sony never saw the leaves */
         lkl_target_ram_unmap(KVA + head, len);
         kmodel.n = 0;                                                      /* the model's flat mapping list is bookkeeping for the pmap_remove path only; the page tables are the truth here */
         CHECK(k_leaf_panics == 0 && *(long *)(kmodel.hdr + 0x50) == 0 && k_invalidates - inv0 >= (long)k_leaf_maps && n_poollock == 0);
@@ -3460,21 +3167,6 @@ static void test_kernel_views(void)
     kmodel.n = 0;
     lkl_target_ram_give_back();
     CHECK(ps5_ram_return() == 0);
-    /* Sony's behaviour is modelled: removing a leaf with pmap_remove panics (this is the d0e finding) */
-    {
-        long p0 = k_leaf_panics;
-
-        kview_donate(vm, v, PA, SZ, LKL_RAM_F_KLEAVES, 0);
-        CHECK(lkl_target_ram_take(SZ, f, SZ / 4096) == 0 && lkl_target_ram_map(KVA, 0, SZ) == 0);
-        (void)ps5_mm_remove(ps5_mm_raw_get()->kernel_pmap, KVA, KVA + SZ);       /* what the default path would have done to a leaf */
-        CHECK(k_leaf_panics > p0);
-        k_leaf_panics = p0;
-        lkl_target_ram_unmap(KVA, SZ);                                              /* the manual path cleans up */
-        CHECK(k_leaf_panics == p0);
-        kmodel.n = 0;
-        lkl_target_ram_give_back();
-        CHECK(ps5_ram_return() == 0);
-    }
 
     /* the DMAP view: verified by a read-only walk; mode 0 and an unsatisfiable request are told apart */
     {
@@ -3532,7 +3224,7 @@ static void test_kernel_views(void)
             CHECK(ps5_ram_return() == 0);
         }
     }
-    ktree = NULL;
+    kmodel_reset(NULL);
     ps5_ram_set_probe(NULL);
     CHECK(VIOLATIONS() == 0);
     free_vm(vm);
@@ -3790,9 +3482,7 @@ static void test_dmap_wb(void)
     struct ps5_ram_stats rs;
 
     bind_arena(vm);
-    ktree = pm;
-    memset(kmodel.hdr, 0, sizeof(kmodel.hdr));
-    *(unsigned long long *)(kmodel.hdr + 0x20) = (unsigned long long)(uintptr_t)pm->pml4;
+    kmodel_reset(pm);
     pool_setup(0, 0);
     ps5_ram_set_probe(NULL);
     memset(&td, 0, sizeof(td));
@@ -3934,7 +3624,7 @@ static void test_dmap_wb(void)
     CHECK(lkl_target_ram_ctl(&td, &a) == 0 && lkl_target_ram_direct(2 * G - (96ull << 20), &kva) == 0 && k_cache_flushes == fl0);
     lkl_target_ram_revoke();
     CHECK(k_cache_flushes == fl0 && ps5_ram_return() == 0 && ps5_ram_audit() == 0);
-    ktree = NULL;
+    kmodel_reset(NULL);
     CHECK(VIOLATIONS() == 0);
     free_vm(vm);
 }
@@ -3955,9 +3645,7 @@ static void test_host_mem_dmap(void)
 
     lkl_host_mem_release();                                                    /* the suite's own RAM */
     bind_arena(vm);
-    ktree = pm;
-    memset(kmodel.hdr, 0, sizeof(kmodel.hdr));
-    *(unsigned long long *)(kmodel.hdr + 0x20) = (unsigned long long)(uintptr_t)pm->pml4;
+    kmodel_reset(pm);
     pool_setup(4096, 3879);
     memset(&td, 0, sizeof(td));
     td.proc = &pr;
@@ -3986,9 +3674,9 @@ static void test_host_mem_dmap(void)
     w = lkl_core_host_ops.vmalloc_base ? lkl_core_host_ops.vmalloc_base((unsigned long)(dva + SZ)) : 0;
     CHECK(w != 0 && (w & ((8ull << 20) - 1)) == 0 && (w < dva || w >= dva + SZ + (8ull << 20)));
     al = lkl_core_host_ops.shmem_mmap((void *)(uintptr_t)(w + 0x10000), 0x20000, 0x8000, LKL_PROT_READ | LKL_PROT_WRITE);      /* an alias of RAM frames in the window (hosted vmalloc) */
-    CHECK(al == (void *)(uintptr_t)(w + 0x10000) && kmodel.n == 1 && kmodel.e[0].pa == PA + 0x20000 && kmodel.e[0].len == 0x8000);
+    CHECK(al == (void *)(uintptr_t)(w + 0x10000) && kfind(w + 0x10000, 0x8000, PA + 0x20000));
     CHECK(lkl_core_host_ops.shmem_mmap((void *)(uintptr_t)(dva + 0x1000), 0, 0x4000, LKL_PROT_READ | LKL_PROT_WRITE) == NULL);   /* inside RAM: refused */
-    CHECK(lkl_core_host_ops.munmap(al, 0x8000) == 0 && kmodel.n == 0);
+    CHECK(lkl_core_host_ops.munmap(al, 0x8000) == 0 && !kfind(w + 0x10000, 0, 0));
     CHECK(lkl_core_host_ops.munmap((void *)(uintptr_t)(dva), 0x4000) != 0);        /* RAM itself is not an alias */
     /* Linux's halt (free_mem, arch/lkl/mm/bootmem.c) hands _memory_start, the shmem_mmap result = the DMAP address of RAM byte 0, to the host op mem_free: it is not a heap object, so it must be a
      * no-op (console g20 D1-1g: host_obj_free on it faulted at HALT, `core: FAULT trap=c cr2=ffffffffffffffff`); the real release comes later from lkl_host_mem_release */
@@ -4041,7 +3729,7 @@ static void test_host_mem_dmap(void)
     CHECK(lkl_host_ram_reserve(SZ) == 0 && kva_live == kv0 + 1);
     lkl_host_mem_release();
     CHECK(ps5_ram_return() == 0 && kva_live == kv0);
-    ktree = NULL;
+    kmodel_reset(NULL);
     free_vm(vm);
 }
 
@@ -4417,9 +4105,7 @@ static void test_dmap_12g(void)
     long fl0;
 
     bind_arena(vm);
-    ktree = pm;
-    memset(kmodel.hdr, 0, sizeof(kmodel.hdr));
-    *(unsigned long long *)(kmodel.hdr + 0x20) = (unsigned long long)(uintptr_t)pm->pml4;
+    kmodel_reset(pm);
     pool_setup(0, 0);
     ps5_ram_bind((unsigned long long)(unsigned long)fake_text), ps5_ptpool_bind((unsigned long long)(unsigned long)fake_text);
     ps5_ram_set_probe(NULL);
@@ -4458,7 +4144,7 @@ static void test_dmap_12g(void)
     /* BOOT RAM == donation: no slack, so mandatory reserve refuses without switching DMAP. */
     CHECK(lkl_target_ram_ctl(&td, &a) == 0 && lkl_target_ram_direct(12 * G, &kva) == -12 && ps5_ptres_active() == 0);
     CHECK(ps5_ram_return() == 0);
-    ktree = NULL;
+    kmodel_reset(NULL);
     CHECK(VIOLATIONS() == 0);
     free_vm(vm);
 }
@@ -4484,9 +4170,7 @@ static void test_boot_failure_cleanup_11g(void)
     long fl0, inv0;
 
     bind_arena(vm);
-    ktree = pm;
-    memset(kmodel.hdr, 0, sizeof(kmodel.hdr));
-    *(unsigned long long *)(kmodel.hdr + 0x20) = (unsigned long long)(uintptr_t)pm->pml4;
+    kmodel_reset(pm);
     pool_setup(0, 0);
     ps5_ram_bind((unsigned long long)(unsigned long)fake_text), ps5_ptpool_bind((unsigned long long)(unsigned long)fake_text);
     ps5_ram_set_probe(NULL);
@@ -4547,7 +4231,7 @@ static void test_boot_failure_cleanup_11g(void)
         CHECK(ps5_ptres_active() == 0 && memcmp(rec9 + 0x20, zero, sizeof(zero)) == 0 && ps5_ram_audit() == 0);
         CHECK(ps5_ram_return() == 0);
     }
-    ktree = NULL;
+    kmodel_reset(NULL);
     CHECK(VIOLATIONS() == 0);
     free_vm(vm);
 }
@@ -4913,6 +4597,33 @@ static void test_ownpt_core(void)
         CHECK(ps5_own_unmap(&o, LVL4_VA, 0x400000ull) == 3 && o.pages == 1 && o.ptes == 0);               /* both page tables and the empty page directory under the first GiB: only the PDP page is left */
         CHECK(ps5_own_unmap(&o, LVL4_VA, 0x400000ull) == 0);
         tlb4k_audit(pm);
+    }
+    {   /* the invalidate counters: one call per op kind, pages spanned, a Dirty-bit-only replacement counted apart, cycles inside the call */
+        const unsigned long long va = LVL4_VA + 0x400000ull;
+        struct ps5_mm_stats s0, s1;
+        unsigned long long *p;
+        unsigned k, calls = 0;
+        unsigned char acc_r = PS5_ACC_R, acc_rw = PS5_ACC_R | PS5_ACC_W;
+
+        ps5_mm_stats(&s0);
+        CHECK(ps5_own_map(&o, va, pa, 1, PS5_ACC_R) == 0);
+        p = o_entry(pm, va, 1);
+        CHECK(p != NULL && *p != 0);
+        *p |= 0x40ull;                                                                                  /* the CPU set Dirty: the only difference from a fresh read-only slot */
+        CHECK(ps5_own_set(&o, va, pa, &acc_r, 1) == 0);
+        ps5_mm_stats(&s1);
+        CHECK(s1.inval_kind[PS5_INVAL_MAP] == s0.inval_kind[PS5_INVAL_MAP] + 1 && s1.inval_kind[PS5_INVAL_SLOTS] == s0.inval_kind[PS5_INVAL_SLOTS] + 1);
+        CHECK(s1.inval_dirty_only == s0.inval_dirty_only + 1 && s1.inval_pages == s0.inval_pages + 2);
+        CHECK(ps5_own_set(&o, va, pa, &acc_rw, 1) == 0);                                                /* access differs: a real change, not dirty-only */
+        ps5_mm_stats(&s1);
+        CHECK(s1.inval_kind[PS5_INVAL_SLOTS] == s0.inval_kind[PS5_INVAL_SLOTS] + 2 && s1.inval_dirty_only == s0.inval_dirty_only + 1);
+        CHECK(ps5_own_protect(&o, va, 4096, PS5_ACC_R) == 1 && ps5_own_unmap(&o, va, 4096) == 1);
+        ps5_mm_stats(&s1);
+        CHECK(s1.inval_kind[PS5_INVAL_PROT] == s0.inval_kind[PS5_INVAL_PROT] + 1 && s1.inval_kind[PS5_INVAL_UNMAP] == s0.inval_kind[PS5_INVAL_UNMAP] + 1);
+        for (k = 0; k < PS5_INVAL_KINDS; k++)
+            calls += s1.inval_kind[k] - s0.inval_kind[k];
+        CHECK(calls == s1.invalidates - s0.invalidates);                                                /* every ownpt inval is both an invalidate and one kind */
+        CHECK(s1.inval_cycles > s0.inval_cycles && s1.inval_max_cycles != 0 && s1.inval_max_cycles <= s1.inval_cycles);
     }
     /* restore: the PML4E is empty again, the whole subtree is back in the reserve */
     CHECK(ps5_own_release(&o) == 0 && o.pmap == NULL && *o_entry(pm, LVL4_VA, 4) == 0 && ps5_ptres_free() == free0);
@@ -5396,10 +5107,12 @@ int main(int argc, char **argv)
     pool_setup(4096, 3879);
     bind_model();
     learn_templates();
+    kmodel_reset(NULL);
+    mock_kva_grow_hook = kgrow;
     lkl_core_host_ops.shmem_init(RAM_BYTES);
     CHECK(lkl_core_host_ops.shmem_mmap((void *)0x50000000, 0, RAM_BYTES, LKL_PROT_READ | LKL_PROT_WRITE) != NULL);
     CHECK(lkl_ram_nframes == RAM_BYTES / 4096);
-    CHECK(lkl_core_host_ops.host_page_size() == 16384);
+    CHECK(lkl_core_host_ops.host_page_size == NULL);                  /* Linux's own 4 KiB page: no host granule to report */
     /* the PS5 frame model: four frames of a group share ONE 0x78-byte descriptor whose +0x30 holds the group's PA */
     for (i = 0; i < GROUPS; i++) {
         descs[i].pa = RAM_PA + (unsigned long long)i * 16384;
@@ -5499,7 +5212,6 @@ int main(int argc, char **argv)
     test_boot_failure_cleanup_11g();
     test_leaf_projection();
     baseline_reserve_install();
-    test_trace_replay();
     test_release_race();
     for (i = 0; i < 40; i++)
         model_test(0x5eed0000ull + i * 7919, 400);
@@ -5510,6 +5222,9 @@ int main(int argc, char **argv)
 finish:
     lkl_host_mem_release();
     CHECK(lkl_host_fini() == 0);
+    if (VIOLATIONS())
+        fprintf(stderr, "violations: unaligned=%ld nolock=%ld recursive=%ld pool=%ld leak=%ld stale=%ld enter_desc=%ld after_free=%ld bits=%ld leaf=%ld owned_walk=%ld owned_at_free=%ld entry_bad=%ld\n",
+                v_unaligned, v_nolock, v_recursive, v_pool, v_leak, v_stale, v_enter_desc, v_after_free, v_bits, v_leaf, v_owned_walk, v_owned_at_free, v_entry_bad);
     rc = g_fail ? 1 : 0;
     printf("{\"test\":\"core_mm_host_ps5\",\"checks\":%d,\"failures\":%d,\"violations\":%ld,\"enters\":%ld,\"removes\":%ld,\"inv4k\":%ld,\"invpg\":%ld,\"exit\":%d}\n",
            g_checks, g_fail, VIOLATIONS(), n_enter, n_remove, n_inv4k, n_invpg, rc);

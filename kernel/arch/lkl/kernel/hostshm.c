@@ -169,7 +169,7 @@ bool lkl_hostshm_pfn_window(unsigned long pfn)
 		return true;		/* the virtio-gpu host-visible region: the core knows which of it is mapped */
 	/*
 	 * The indexed host windows are outside LKL RAM. Ordinary RAM pages
-	 * dominate native quartet faults; looking each one up in the shared
+	 * dominate native faults; looking each one up in the shared
 	 * RB tree takes hostshm_lock under the PTE lock (once for each present
 	 * granule slot) and serializes independent CPUs. GPU PFNs above retain
 	 * their existing priority over the RAM check.

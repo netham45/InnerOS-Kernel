@@ -1,10 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /* Direct 4 KiB native fault service; included by mm_kernel.inc. */
 #include "mm_prot.h"
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-#include <linux/pagemap.h>
-#include <linux/swap.h>
-#endif
 #include <asm/hostshm.h>
 #if defined(LKL_PF) && LKL_PF
 #include <asm/lkl_pf.h>
@@ -271,12 +267,24 @@ static int lkl_kernel_lookup(struct mm_struct *mm, unsigned long address,
 	pte_unmap_unlock(ptep, ptl);
 	return error;
 }
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-static atomic_long_t lkl_kernel_quartet_range;
-/* SIGBUS causes (read out of /proc/lkl_quartet; no printing from the fault path): by projection errno, and Linux's own VM_FAULT_SIGBUS; plus the last address/cause */
+#ifdef CONFIG_LKL_EXT_USER_STATS
+/* SIGBUS causes (read out of /proc/lkl_projection; no printing from the fault path): by projection errno, and Linux's own VM_FAULT_SIGBUS; plus the last address/cause */
 static atomic_long_t lkl_kernel_sigbus_cause[5];	/* 0 ERANGE, 1 EOPNOTSUPP, 2 ENOMEM, 3 EIO, 4 handle_mm_fault VM_FAULT_SIGBUS/HWPOISON */
 static atomic_long_t lkl_kernel_sigbus_last_addr;
 static atomic_long_t lkl_kernel_sigbus_last_cause;
+
+static void lkl_kernel_note_sigbus(unsigned long address, int cause)
+{
+	unsigned int k = cause == -ERANGE ? 0 : cause == -EOPNOTSUPP ? 1 :
+			 cause == -ENOMEM ? 2 : cause == -EIO ? 3 : 4;
+
+	atomic_long_inc(&lkl_kernel_sigbus_cause[k]);
+	atomic_long_set(&lkl_kernel_sigbus_last_addr, address);
+	atomic_long_set(&lkl_kernel_sigbus_last_cause, cause);
+}
+#else
+static inline void lkl_kernel_note_sigbus(unsigned long address, int cause) { }
+#endif
 #ifdef CONFIG_LKL_EXT_USER_THP
 enum lkl_map2m_ineligible_reason {
 	LKL_MAP2M_NO_CAP,
@@ -294,15 +302,6 @@ static atomic_long_t lkl_kernel_map2m_split_fallbacks;
 static atomic_long_t lkl_kernel_map2m_ineligible[LKL_MAP2M_INELIGIBLE_COUNT];
 #endif
 
-static void lkl_kernel_quartet_note_sigbus(unsigned long address, int cause)
-{
-	unsigned int k = cause == -ERANGE ? 0 : cause == -EOPNOTSUPP ? 1 :
-			 cause == -ENOMEM ? 2 : cause == -EIO ? 3 : 4;
-
-	atomic_long_inc(&lkl_kernel_sigbus_cause[k]);
-	atomic_long_set(&lkl_kernel_sigbus_last_addr, address);
-	atomic_long_set(&lkl_kernel_sigbus_last_cause, cause);
-}
 
 #ifdef CONFIG_LKL_EXT_USER_THP
 /*
@@ -470,187 +469,74 @@ static int lkl_kernel_split_map2m(struct mm_struct *mm,
 }
 #endif
 
+#ifdef CONFIG_LKL_EXT_USER_THP
+/* The PMD of `address` when it is a present leaf (no lock held: lkl_kernel_lookup_map2m rechecks it under the PMD lock), else NULL. */
+static pmd_t *lkl_kernel_leaf_pmd(struct mm_struct *mm, unsigned long address)
+{
+	pgd_t *pgd = pgd_offset(mm, address);
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd;
+
+	if (pgd_none(*pgd) || pgd_bad(*pgd))
+		return NULL;
+	p4d = p4d_offset(pgd, address);
+	if (p4d_none(*p4d) || p4d_bad(*p4d))
+		return NULL;
+	pud = pud_offset(p4d, address);
+	if (pud_none(*pud) || pud_bad(*pud) || !pud_present(*pud))
+		return NULL;
+	pmd = pmd_offset(pud, address);
+	if (pmd_none(*pmd) || pmd_bad(*pmd) || !pmd_present(*pmd) || !pmd_leaf(*pmd))
+		return NULL;
+	return pmd;
+}
+#endif
+
 /*
- * Sample one complete native granule under one PTL.  A present slot always
- * participates in the owner test even when its current access nibble is zero.
+ * What one fault projects: a PMD leaf of a 2 MiB-capable mm as one MAP2M (THP builds), otherwise the 4 KiB page (the native unit is one 4 KiB frame).
+ * mmap_lock held.  Any page reference is returned in *page (released by the caller).  Errors are lkl_kernel_lookup's, plus -E2BIG (the leaf has to be
+ * split) and -LKL_EXT_USER_E_LEAF_INELIGIBLE from the later project call.
  */
-static int lkl_kernel_lookup_quartet(struct mm_struct *mm,
+static int lkl_kernel_sample(struct mm_struct *mm,
 #ifdef CONFIG_LKL_SMP
 	unsigned long address, unsigned int flags,
 #else
 	unsigned long address, bool write_fault,
 #endif
-	struct lkl_ext_user_projection *op,
-	struct page *pages[4], u64 slot_offsets[4])
+	struct lkl_ext_user_projection *op, struct page **page)
 {
-	unsigned long base = ALIGN_DOWN(address, LKL_EXT_USER_PROJECT_GRANULE);
-	unsigned long owner = 0;
-	pgd_t *pgd = pgd_offset(mm, base);
-	p4d_t *p4d;
-	pud_t *pud;
-	pmd_t *pmd;
-	pte_t *ptep;
-	spinlock_t *ptl;
-	u32 access[4] = {};
-	u32 prot = 0;
-	unsigned int i, present = 0;
-	bool direct = true, window = false, shared = false, private = false;
-	int error = 0;
-
 #ifdef CONFIG_LKL_SMP
-	unsigned int fault_slot = (address - base) >> PAGE_SHIFT;
-	bool write_fault = flags & FAULT_FLAG_WRITE;
+	const bool write_fault = flags & FAULT_FLAG_WRITE;
 #endif
-	for (i = 0; i < 4; i++)
-		slot_offsets[i] = U64_MAX;
-
-	memset(pages, 0, sizeof(struct page *) * 4);
-	if (pgd_none(*pgd) || pgd_bad(*pgd))
-		return -EFAULT;
-	p4d = p4d_offset(pgd, base);
-	if (p4d_none(*p4d) || p4d_bad(*p4d))
-		return -EFAULT;
-	pud = pud_offset(p4d, base);
-	if (pud_none(*pud) || pud_bad(*pud) || !pud_present(*pud))
-		return -EFAULT;
-	pmd = pmd_offset(pud, base);
-	if (pmd_none(*pmd) || pmd_bad(*pmd) || !pmd_present(*pmd))
-		return -EFAULT;
+	int error;
 #ifdef CONFIG_LKL_EXT_USER_THP
-	if (pmd_leaf(*pmd))
-		return lkl_kernel_lookup_map2m(mm, pmd, address,
+	pmd_t *leaf = lkl_kernel_leaf_pmd(mm, address);
+
+	if (leaf) {
+		struct page *pages[4] = {};
+
+		error = lkl_kernel_lookup_map2m(mm, leaf, address,
 #ifdef CONFIG_LKL_SMP
-					       flags, op, pages);
+						flags, op, pages);
 #else
-					       write_fault, op, pages);
+						write_fault, op, pages);
 #endif
-#endif
-	ptep = pte_offset_map_lock(mm, pmd, base, &ptl);
-	if (!ptep)
-		return -EFAULT;
-	for (i = 0; i < 4; i++) {
-		unsigned long slot = base + i * PAGE_SIZE;
-		struct vm_area_struct *vma;
-		unsigned long pfn, physical, candidate;
-		bool slot_window;
-		pte_t pte = ptep_get(ptep + i);
-
-		if (!pte_present(pte))
-			continue;
-		present++;
-		vma = vma_lookup(mm, slot);
-		if (!vma) {
-			error = -EFAULT;
-			break;
-		}
-		pfn = pte_pfn(pte);
-		if (vma->vm_flags & VM_SHARED)
-			shared = true;
-		else
-			private = true;
-		physical = pfn << PAGE_SHIFT;
-		/*
-		 * Window and RAM pages may share a native granule. Their Linux
-		 * PTEs own the four independent frames; MAP_SLOTS projects each
-		 * slot directly when they cannot share a contiguous owner.
-		 */
-		slot_window = lkl_hostshm_pfn_window(pfn);
-		if (present == 1)
-			window = slot_window;
-		if (slot_window != window)
-			direct = false;
-		if (!slot_window) {
-			if (!pfn_valid(pfn) || physical < memory_start ||
-			    physical >= memory_end ||
-			    memory_end - physical < PAGE_SIZE) {
-				lkl_quartet_note_lookup(10, i, pfn, vma->vm_flags);
-				error = -ERANGE;
-				break;
-			}
-			/* vm_insert_pages() marks its VMA MIXEDMAP. A special
-			 * unowned PFN cannot safely outlive its mapping. VM_IO
-			 * window slots use the separately managed window path. */
-			if ((vma->vm_flags & VM_MIXEDMAP) &&
-			    !(vma->vm_flags & VM_IO) &&
-			    !vm_normal_page(vma, slot, pte)) {
-				error = -EOPNOTSUPP;
-				break;
-			}
-			pages[i] = pte_page(pte);
-			get_page(pages[i]);
-		}
-		access[i] = lkl_kernel_fault_prot(lkl_kernel_pte_prot(pte),
-			vma->vm_flags & VM_READ, vma->vm_flags & VM_WRITE,
-			vma->vm_flags & VM_EXEC,
-			slot == (address & PAGE_MASK) ? write_fault : true);
-		/* A present PROT_NONE neighbour still participates in the owner
-		 * check, but MAP_SLOTS must not try to map its inaccessible frame. */
-		slot_offsets[i] = access[i] ? physical - memory_start : U64_MAX;
-		prot |= access[i];
-		candidate = pfn >= i ? pfn - i : ~0UL;
-		if (present == 1)
-			owner = candidate;
-		if ((candidate & 3UL) || candidate != owner)
-			direct = false;
+		*page = pages[0];
+		return error;
 	}
-	pte_unmap_unlock(ptep, ptl);
-	if (error)
-		goto out_put;
+#endif
+	error = lkl_kernel_lookup(mm, address, write_fault, op, page, NULL);
 #ifdef CONFIG_LKL_SMP
-	if (!lkl_kernel_projection_satisfies(access[fault_slot], flags)) {
+	if (!error && !lkl_kernel_projection_satisfies(op->prot, flags)) {
+		if (*page)
+			put_page(*page);
+		*page = NULL;
 		error = -EFAULT;
-		goto out_put;
 	}
 #endif
-	if (!present || !prot) {
-		error = -EFAULT;
-		goto out_put;
-	}
-	if (!direct) {
-		if (shared && private)
-			lkl_quartet_count_shared_mixed();
-		*op = (struct lkl_ext_user_projection) {
-			.kind = LKL_EXT_USER_PROJECT_MAP_SLOTS,
-			.prot = prot,
-			.reserved = LKL_EXT_USER_SLOT_NIBBLE(access[0],
-				access[1], access[2], access[3]),
-			.address = base,
-			.length = LKL_EXT_USER_PROJECT_GRANULE,
-			.mm_id = mm->context.ext_user->id,
-		};
-		return 0;
-	}
-	if (window ? (((owner << PAGE_SHIFT) - memory_start) &
-		      (LKL_EXT_USER_PROJECT_GRANULE - 1)) != 0 :
-	    ((owner << PAGE_SHIFT) < memory_start ||
-	     memory_end - (owner << PAGE_SHIFT) < LKL_EXT_USER_PROJECT_GRANULE ||
-	     (((owner << PAGE_SHIFT) - memory_start) &
-	      (LKL_EXT_USER_PROJECT_GRANULE - 1)))) {
-		lkl_quartet_note_lookup(11, 0, owner, 0);
-		error = -ERANGE;
-		goto out_put;
-	}
-	*op = (struct lkl_ext_user_projection) {
-		.kind = LKL_EXT_USER_PROJECT_MAP,
-		.prot = prot,
-		.reserved = LKL_EXT_USER_SLOT_NIBBLE(access[0], access[1],
-						   access[2], access[3]),
-		.address = base,
-		.length = LKL_EXT_USER_PROJECT_GRANULE,
-		.physical_offset = (owner << PAGE_SHIFT) - memory_start,
-		.mm_id = mm->context.ext_user->id,
-	};
-	return 0;
-
-out_put:
-	for (i = 0; i < 4; i++) {
-		if (pages[i])
-			put_page(pages[i]);
-		pages[i] = NULL;
-	}
 	return error;
 }
-#endif
 
 
 /*
@@ -803,9 +689,6 @@ static unsigned long lkl_kernel_fault_range(struct vm_area_struct *vma,
 					    unsigned int flags LKL_MEM_PARAM)
 {
 	unsigned long window = (unsigned long)LKL_FAULT_AROUND_PAGES * PAGE_SIZE;
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	return 0;
-#endif
 
 
 	if (flags & FAULT_FLAG_WRITE)
@@ -849,20 +732,12 @@ static const struct proc_ops lkl_faultaround_ops = {
 	.proc_open = lkl_faultaround_open, .proc_read = seq_read, .proc_write = lkl_faultaround_write,
 	.proc_lseek = seq_lseek, .proc_release = single_release,
 };
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-static int lkl_quartet_show(struct seq_file *m, void *v)
+#ifdef CONFIG_LKL_EXT_USER_STATS
+static int lkl_projection_show(struct seq_file *m, void *v)
 {
-	long refusal[6];
-
-	lkl_quartet_refusal_get(refusal);
-	seq_printf(m, "projection_refused why %ld slot %ld pfn %lx order %ld index %ld flags %lx\n",
-		refusal[0], refusal[1], refusal[2], refusal[3], refusal[4], refusal[5]);
 	seq_printf(m,
-		"range %ld\nshared_mixed %ld\n"
 		"sigbus_erange %ld\nsigbus_eopnotsupp %ld\nsigbus_enomem %ld\nsigbus_eio %ld\nsigbus_vm_fault %ld\n"
 		"sigbus_last_addr %lx\nsigbus_last_cause %lx\n",
-		atomic_long_read(&lkl_kernel_quartet_range),
-		lkl_quartet_shared_mixed_count(),
 		atomic_long_read(&lkl_kernel_sigbus_cause[0]),
 		atomic_long_read(&lkl_kernel_sigbus_cause[1]),
 		atomic_long_read(&lkl_kernel_sigbus_cause[2]),
@@ -952,13 +827,13 @@ static int lkl_quartet_show(struct seq_file *m, void *v)
 	return 0;
 }
 
-static int lkl_quartet_open(struct inode *inode, struct file *file)
+static int lkl_projection_open(struct inode *inode, struct file *file)
 {
-	return single_open(file, lkl_quartet_show, NULL);
+	return single_open(file, lkl_projection_show, NULL);
 }
 
-static const struct proc_ops lkl_quartet_ops = {
-	.proc_open = lkl_quartet_open,
+static const struct proc_ops lkl_projection_ops = {
+	.proc_open = lkl_projection_open,
 	.proc_read = seq_read,
 	.proc_lseek = seq_lseek,
 	.proc_release = single_release,
@@ -967,8 +842,8 @@ static const struct proc_ops lkl_quartet_ops = {
 static int __init lkl_faultaround_init(void)
 {
 	proc_create("lkl_faultaround", 0644, NULL, &lkl_faultaround_ops);
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	proc_create("lkl_quartet", 0444, NULL, &lkl_quartet_ops);
+#ifdef CONFIG_LKL_EXT_USER_STATS
+	proc_create("lkl_projection", 0444, NULL, &lkl_projection_ops);
 #endif
 	return 0;
 }
@@ -986,22 +861,12 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 
 	for (attempt = 0; attempt < 3; attempt++) {
 		struct lkl_kernel_projector *target;
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-		struct lkl_ext_user_projection_slots group;
-		struct lkl_ext_user_projection *op = &group.op;
-#else
 		struct lkl_ext_user_projection single;
 		struct lkl_ext_user_projection *op = &single;
-#endif
 		u64 seq;
 		int error;
 		u64 t_start = lkl_cpu_acct_tsc(), t_sample;
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-		struct page *pages[4] = {};
-		unsigned int i;
-#else
 		struct page *page = NULL;
-#endif
 
 		target = lkl_kernel_projector_pin(context, task_tgid_nr(current));
 		if (!target || READ_ONCE(context->dying)) {
@@ -1014,15 +879,7 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 			lkl_kernel_projector_unpin(target);
 			return -EBUSY;
 		}
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-		error = lkl_kernel_lookup_quartet(mm, address, flags,
-						  op, pages, group.offsets);
-#else
-		error = lkl_kernel_lookup(mm, address, flags & FAULT_FLAG_WRITE,
-					  op, &page, NULL);
-		if (!error && !lkl_kernel_projection_satisfies(op->prot, flags))
-			error = -EFAULT;
-#endif
+		error = lkl_kernel_sample(mm, address, flags, op, &page);
 		t_sample = lkl_cpu_acct_tsc();
 		if (!error &&
 		    (READ_ONCE(context->pending_count) ||
@@ -1030,14 +887,8 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 		     READ_ONCE(context->draining))) {
 			error = -ESTALE;
 			lkl_kernel_projector_unpin(target);
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-			for (i = 0; i < 4; i++)
-				if (pages[i])
-					put_page(pages[i]);
-#else
 			if (page)
 				put_page(page);
-#endif
 			LKL_MEM_PROJECT_LOCK(context, P_FLUSH);
 			lkl_kernel_flush_locked(context);
 			lkl_projection_unlock(context);
@@ -1047,14 +898,8 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 			error = lkl_kernel_projection_ops->project_checked(
 				target->opaque, op, 1, &context->revoke_seq, seq);
 		lkl_kernel_projector_unpin(target);
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-		for (i = 0; i < 4; i++)
-			if (pages[i])
-				put_page(pages[i]);
-#else
 		if (page)
 			put_page(page);
-#endif
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
 		if (!error) {
 			LKL_MEM_PROJECT_LOCK(context, P_AUDIT);
@@ -1106,133 +951,6 @@ stale:
 	return -ESTALE;
 }
 #endif
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-static int lkl_kernel_project_quartet(struct mm_struct *mm,
-#ifdef CONFIG_LKL_SMP
-	unsigned long address, unsigned int flags
-#else
-	unsigned long address, bool write_fault
-#endif
-	LKL_MEM_PARAM)
-{
-	struct lkl_ext_mm *context = mm->context.ext_user;
-	struct lkl_ext_user_projection_slots group;
-	struct lkl_ext_user_projection *op = &group.op;
-	struct lkl_kernel_projector *projector, *target = NULL;
-	struct page *pages[4];
-	unsigned int i;
-	int error;
-	u64 t_lock0, t_lock1, t_flush, t_lookup;
-#ifdef CONFIG_LKL_EXT_USER_THP
-	bool leaf_fallback = false;
-
-retry_after_split:
-	target = NULL;
-	leaf_fallback = false;
-#endif
-	t_lock0 = lkl_cpu_acct_tsc();
-	lkl_projection_lock(context, P_INSTALL);
-	t_lock1 = lkl_cpu_acct_tsc();
-	LKL_MEM_TSC(LKL_PF_FAULT_PROJ_LOCK, t_lock0, t_lock1);
-	lkl_kernel_flush_locked(context);
-	t_flush = lkl_cpu_acct_tsc();
-	list_for_each_entry(projector, &context->projectors, link)
-		if (projector->tgid == task_tgid_nr(current)) {
-			target = projector;
-			break;
-		}
-	if (!target || context->dying) {
-		lkl_projection_unlock(context);
-		return -ENODEV;
-	}
-#ifdef CONFIG_LKL_SMP
-	if (context->invalidations) {
-		lkl_projection_unlock(context);
-		return -EBUSY;
-	}
-	error = lkl_kernel_lookup_quartet(mm, address, flags,
-					 op, pages, group.offsets);
-#else
-	error = lkl_kernel_lookup_quartet(mm, address, write_fault,
-					 op, pages, group.offsets);
-#endif
-	t_lookup = lkl_cpu_acct_tsc();
-	if (!error) {
-#ifdef CONFIG_LKL_EXT_USER_THP
-		if (op->kind == LKL_EXT_USER_PROJECT_MAP2M)
-			atomic_long_inc(&lkl_kernel_map2m_sent);
-#endif
-		error = lkl_kernel_projection_ops->project(target->opaque, op, 1);
-#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
-		if (!error)
-			lkl_kernel_audit_record_locked(context, op->address, op->length);
-#endif
-		for (i = 0; i < 4; i++)
-			if (pages[i])
-				put_page(pages[i]);
-		if (!error) {
-			struct vm_area_struct *cvma = vma_lookup(mm, address);
-#ifdef CONFIG_LKL_SMP
-			unsigned int slot = lkl_mm_stats_slot();
-			u64 *c = lkl_fault_cpu[slot].pq[cvma ? lkl_kernel_fault_class(cvma) : 5];
-#else
-			u64 *c = lkl_kernel_pq_cost[cvma ? lkl_kernel_fault_class(cvma) : 5];
-#endif
-#ifdef CONFIG_LKL_SMP
-			if (slot == NR_CPUS) {
-				__atomic_fetch_add(&c[0], 1, __ATOMIC_RELAXED);
-				__atomic_fetch_add(&c[1], t_lock1 - t_lock0, __ATOMIC_RELAXED);
-				__atomic_fetch_add(&c[2], t_flush - t_lock1, __ATOMIC_RELAXED);
-				__atomic_fetch_add(&c[3], t_lookup - t_flush, __ATOMIC_RELAXED);
-				__atomic_fetch_add(&c[4], lkl_cpu_acct_tsc() - t_lookup, __ATOMIC_RELAXED);
-			} else
-#endif
-			{
-				c[0]++;
-				c[1] += t_lock1 - t_lock0;
-				c[2] += t_flush - t_lock1;
-				c[3] += t_lookup - t_flush;
-				c[4] += lkl_cpu_acct_tsc() - t_lookup;
-			}
-		}
-#ifdef CONFIG_LKL_EXT_USER_THP
-		if (op->kind == LKL_EXT_USER_PROJECT_MAP2M &&
-		    error == -LKL_EXT_USER_E_LEAF_INELIGIBLE) {
-			atomic_long_inc(&lkl_kernel_map2m_ineligible[LKL_MAP2M_NATIVE]);
-			leaf_fallback = true;
-		}
-#endif
-		if (unlikely(error && error != -ENOMEM && error != -EAGAIN
-#ifdef CONFIG_LKL_EXT_USER_THP
-			     && !leaf_fallback
-#endif
-			     )) {
-			atomic_long_inc(&lkl_kernel_map_refused);
-			lkl_ext_user_record_map_refused(error, op->prot, op->address);
-			error = -EIO;
-		}
-	} else if (error == -ERANGE) {
-		atomic_long_inc(&lkl_kernel_quartet_range);
-	}
-#ifdef CONFIG_LKL_EXT_USER_THP
-	else if (error == -E2BIG)
-		leaf_fallback = true;
-	if (leaf_fallback) {
-		/* Split outside projection_lock: notifier START synchronously
-		 * revokes the old leaf before its frames can be reused. */
-		lkl_projection_unlock(context);
-		error = lkl_kernel_split_map2m(mm, address);
-		if (error == 1)
-			return 0; /* file/shmem: refault into PTE table */
-		if (error)
-			return error;
-		goto retry_after_split;
-	}
-#endif
-	lkl_projection_unlock(context);
-	return error;
-}
-#endif
 
 
 /* mmap_lock held. projection_lock serializes the PTL sample and native
@@ -1246,14 +964,15 @@ static int lkl_kernel_project_page(struct mm_struct *mm, unsigned long address,
 	LKL_MEM_PARAM)
 {
 	struct lkl_ext_mm *context = mm->context.ext_user;
-	struct lkl_kernel_projector *projector, *target = NULL;
+	struct lkl_kernel_projector *projector, *target;
 	struct lkl_ext_user_projection op;
 	struct page *page;
 	int error;
-#ifdef CONFIG_LKL_SMP
-#ifndef CONFIG_LKL_EXT_USER_QUARTET
-	if (range_end <= (address & PAGE_MASK) + PAGE_SIZE) {
+#ifdef CONFIG_LKL_EXT_USER_THP
+	bool leaf_fallback;
 #endif
+#ifdef CONFIG_LKL_SMP
+	if (range_end <= (address & PAGE_MASK) + PAGE_SIZE) {
 		error = lkl_kernel_project_checked_page(mm, address, flags LKL_MEM_PASS(pf));
 		if (error == -ESTALE) {
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
@@ -1266,19 +985,13 @@ static int lkl_kernel_project_page(struct mm_struct *mm, unsigned long address,
 			   ) {
 			return error;
 		}
-#ifndef CONFIG_LKL_EXT_USER_QUARTET
 	}
 #endif
+#ifdef CONFIG_LKL_EXT_USER_THP
+retry_after_split:
+	leaf_fallback = false;
 #endif
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-#ifdef CONFIG_LKL_SMP
-	return lkl_kernel_project_quartet(mm, address, flags LKL_MEM_PASS(pf));
-#else
-	return lkl_kernel_project_quartet(mm, address, write_fault LKL_MEM_PASS(pf));
-#endif
-#endif
-
-
+	target = NULL;
 	LKL_MEM_PROJECT_LOCK(context, P_INSTALL);
 	lkl_kernel_flush_locked(context);
 	list_for_each_entry(projector, &context->projectors, link)
@@ -1295,29 +1008,38 @@ static int lkl_kernel_project_page(struct mm_struct *mm, unsigned long address,
 		error = -EBUSY;
 		goto out;
 	}
-	error = lkl_kernel_lookup(mm, address, flags & FAULT_FLAG_WRITE,
-				  &op, &page, NULL);
-	if (!error && !lkl_kernel_projection_satisfies(op.prot, flags)) {
-		if (page)
-			put_page(page);
-		error = -EFAULT;
-	}
+	error = lkl_kernel_sample(mm, address, flags, &op, &page);
 #else
-	error = lkl_kernel_lookup(mm, address, write_fault, &op, &page, NULL);
+	error = lkl_kernel_sample(mm, address, write_fault, &op, &page);
 #endif
 	if (!error) {
 		/*
-		 * Installing ONE native mapping may fail for lack of host memory (pmap_enter ENOMEM): nothing native-visible was
+		 * Installing ONE native mapping may fail for lack of host memory (a page-table page): nothing native-visible was
 		 * created and Linux's PTE is untouched, so this is a fault the task can be given an answer for (SIGBUS in
 		 * lkl_kernel_page_fault), never a reason to end the core.  Revocations stay fatal in lkl_kernel_project(): a failed
 		 * unmap/protect could leave a stale native PFN.  Any other MAP failure is still a core bug (panic).
 		 */
+#ifdef CONFIG_LKL_EXT_USER_THP
+		if (op.kind == LKL_EXT_USER_PROJECT_MAP2M)
+			atomic_long_inc(&lkl_kernel_map2m_sent);
+#endif
 		error = lkl_kernel_projection_ops->project(target->opaque, &op, 1);
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
 		if (!error)
 			lkl_kernel_audit_record_locked(context, op.address, op.length);
 #endif
-		if (unlikely(error && error != -ENOMEM && error != -EAGAIN)) {
+#ifdef CONFIG_LKL_EXT_USER_THP
+		if (op.kind == LKL_EXT_USER_PROJECT_MAP2M &&
+		    error == -LKL_EXT_USER_E_LEAF_INELIGIBLE) {
+			atomic_long_inc(&lkl_kernel_map2m_ineligible[LKL_MAP2M_NATIVE]);
+			leaf_fallback = true;
+		}
+#endif
+		if (unlikely(error && error != -ENOMEM && error != -EAGAIN
+#ifdef CONFIG_LKL_EXT_USER_THP
+			     && !leaf_fallback
+#endif
+			     )) {
 			/*
 			 * The core refused a MAP (a disagreement between this side and the native rules, e.g. an unsupported protection).  Nothing
 			 * native-visible was created, so this is a fault the task can be given an answer for (SIGBUS in lkl_kernel_page_fault), never a
@@ -1329,7 +1051,7 @@ static int lkl_kernel_project_page(struct mm_struct *mm, unsigned long address,
 		}
 		if (page)
 			put_page(page);
-		if (!error && range_end > (address & PAGE_MASK) + PAGE_SIZE) {
+		if (!error && op.kind == LKL_EXT_USER_PROJECT_MAP && range_end > (address & PAGE_MASK) + PAGE_SIZE) {
 			struct vm_area_struct *vma = vma_lookup(mm, address);
 			struct lkl_ext_user_projection ops[LKL_FAULT_AROUND_PAGES];
 			struct page *pages[LKL_FAULT_AROUND_PAGES];
@@ -1354,6 +1076,21 @@ static int lkl_kernel_project_page(struct mm_struct *mm, unsigned long address,
 			}
 		}
 	}
+#ifdef CONFIG_LKL_EXT_USER_THP
+	else if (error == -E2BIG)
+		leaf_fallback = true;
+	if (leaf_fallback) {
+		/* Split outside projection_lock: notifier START synchronously
+		 * revokes the old leaf before its frames can be reused. */
+		lkl_projection_unlock(context);
+		error = lkl_kernel_split_map2m(mm, address);
+		if (error == 1)
+			return 0; /* file/shmem: refault into PTE table */
+		if (error)
+			return error;
+		goto retry_after_split;
+	}
+#endif
 out:
 	lkl_projection_unlock(context);
 	return error;
@@ -1610,9 +1347,7 @@ retry:
 					BUS_ADRERR, address, error_code);
 		} else if (fault & (VM_FAULT_SIGBUS | VM_FAULT_HWPOISON |
 				    VM_FAULT_HWPOISON_LARGE)) {
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-			lkl_kernel_quartet_note_sigbus(address, 0x10000 | (fault & 0xffff));
-#endif
+			lkl_kernel_note_sigbus(address, 0x10000 | (fault & 0xffff));
 			lkl_ext_user_record_sigbus(0x10000 | (fault & 0xffff), address, 0, vma_flags, 0);
 			result = lkl_kernel_fault_signal(handle, SIGBUS, BUS_ADRERR,
 				address, error_code);
@@ -1725,15 +1460,8 @@ projected:
 		current->thread.map_shortage_retries = 0;
 	if (error == -ERANGE || error == -EOPNOTSUPP ||
 	    error == -ENOMEM || error == -EIO) {	/* no native backing could be installed (or the core refused the MAP): SIGBUS, like a vanished file page */
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-		lkl_kernel_quartet_note_sigbus(address, error);
-		{
-			long refusal[6];
-
-			lkl_quartet_refusal_get(refusal);
-			lkl_ext_user_record_sigbus(error, address, (u32)refusal[0], (u64)refusal[5], (u64)refusal[2]);
-		}
-#endif
+		lkl_kernel_note_sigbus(address, error);
+		lkl_ext_user_record_sigbus(error, address, 0, 0, 0);
 		result = lkl_kernel_fault_signal(handle, SIGBUS, BUS_ADRERR,
 			address, error_code);
 	}

@@ -227,6 +227,8 @@ ps5: stats: ptpool | core15 | | last_free:g:pages min_free:g:pages checks:c refu
 ps5: stats: ptguard | core15 | | domain0_fallback:c unreadable:c reserve_eagain:c
 ps5: stats: mm | core15 | | attached:c live:g map_rw:c map_ro:c unmap=[calls:c,pages:c:pages] prot:c shortage:c naps:c err:c
 ps5: stats: leaf | core15 | | map2m:c ineligible:c
+ps5: stats: inval | core15 | | calls:c pages:c:pages dirty_only:c cyc:c:cyc max_cyc:g:cyc
+ps5: stats: inval-op | core15 | | map:c slots:c unmap:c prot:c other:c
 ps5: stats: ptres | core15 | | pages:g:pages free:g:pages min_free:g:pages in_use:g:pages room_checks:c room_refused:c installs:c
 # core/net/net_sock.c, net_icmp.inc (silent until a counter moved)
 ps5: stats: host-sockets | core15 | | live:g peak:g limit:g slot_full:c native_fd_full:c
@@ -281,6 +283,16 @@ ps5: runs2 n/ms | prof15 | | fault=[n:i,ms:i:ms] extother=[n:i,ms:i:ms] kthread=
 ps5: runs3 n/ms | prof15 | | bind=[n:i,ms:i:ms] import=[n:i,ms:i:ms] export=[n:i,ms:i:ms] unbind=[n:i,ms:i:ms]
 ps5: wq overflow | prof15 | | run:g rows:g
 ps5: wakewd ok | wakewd10 | | scans:c passes:c armed:g max_age_ms:g:ms ev:c deferred:c word:c timer:c mutex:c owed:c granted:c
+# core/target/ps5/ps5_prof.c dump_futex / dump_fastfutex (guest futex counters, cumulative since BOOT; group lines printed once the group has calls, cells are n/avg_us/max_us)
+ps5: fx wake | prof15c | | n:c *=[n:c,avg_us:g:us,max_us:g:us]
+ps5: fx wait | prof15c | | n:c *=[n:c,avg_us:g:us,max_us:g:us]
+ps5: fx requeue | prof15c | | n:c *=[n:c,avg_us:g:us,max_us:g:us]
+ps5: fx pi | prof15c | | n:c *=[n:c,avg_us:g:us,max_us:g:us]
+ps5: fx other | prof15c | | n:c *=[n:c,avg_us:g:us,max_us:g:us]
+ps5: fx flags | prof15 | | private:c shared:c who_over:c
+ps5: fx who | prof15c | label | calls:c wake0:c wait:c eagain:c nonblock_avg_us:g:us all_avg_us:g:us
+ps5: fx row202 | prof15c | | n:c avg_wall_us:g:us avg_lease_wait_us:g:us avg_linux_us:g:us max_wait_us:g:us
+ps5: fastfx | prof15c | | attempts:c hits:c bitset_hits:c refused:c nonempty:c policy:c acct:c args:c
 ps5: wakewd rq | wakewd10 | | calls:c tracked:g over:g over_seen:c max_age_ms:g:ms dropped:c ev:c
 # compositor/src/backend/ps5/backend.c
 VideoOut pressure | pressure60 | | count:c rss_peak_kb:g:KiB

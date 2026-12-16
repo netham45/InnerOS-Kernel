@@ -158,24 +158,16 @@ extern unsigned long memory_end;
 #define __va_space (8*1024*1024)
 
 #define VMALLOC_OFFSET	(__va_space)
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
 extern unsigned long lkl_vmalloc_start;		/* bootmem.c: memory_end + 8 MiB unless the host places the window (host_ops.vmalloc_base) */
 #define VMALLOC_START (lkl_vmalloc_start)
-#else
-#define VMALLOC_START ((memory_end + VMALLOC_OFFSET) & ~(VMALLOC_OFFSET-1))
-#endif
 // TODO:
 #define PKMAP_BASE (((TASK_SIZE - 2 * PAGE_SIZE) - LAST_PKMAP * PAGE_SIZE) & PMD_MASK)
 /*
  * Hosted kernel aliases (vmalloc, init_mm) must fit in the KVA that the
- * target's host_mem reserves. PS5 reserves 256 MiB to limit native
- * page-table consumption; FreeBSD reserves the original 4 GiB.
+ * target's host_mem reserves (CONFIG_LKL_VMALLOC_WINDOW_MB: 4 GiB on FreeBSD,
+ * 256 MiB on the PS5).
  */
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-#define LKL_VMALLOC_WINDOW	(256UL << 20)
-#else
-#define LKL_VMALLOC_WINDOW	(4UL << 30)
-#endif
+#define LKL_VMALLOC_WINDOW	((unsigned long)CONFIG_LKL_VMALLOC_WINDOW_MB << 20)
 #define VMALLOC_END	(VMALLOC_START + LKL_VMALLOC_WINDOW)
 #define MODULES_VADDR	VMALLOC_START
 #define MODULES_END	VMALLOC_END

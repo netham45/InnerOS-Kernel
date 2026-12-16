@@ -1,16 +1,14 @@
 /*
  * mm_proj_target.inc - the PS5 native projector (docs/PS5_OWNED_PAGE_TABLES.md).  Included INSIDE core/mm/mm_proj.c (one translation unit with its statics: struct lkl_vmproj, `st`, shortage_injected(), range_ok(),
- * E_*) when core/target/ps5 is on the include path; one_op() then routes every operation here because LKL_TARGET_PMAP_GRANULE (16 KiB) exceeds the 4 KiB projection unit.  The FreeBSD targets never see this file.
+ * E_*) when core/target/ps5 is on the include path; one_op() then routes every operation here (MM_PROJ_TARGET_HOOKS).  The FreeBSD targets never see this file.
  *
  * The native mapping is exactly Linux's: every present Linux PTE becomes one 4 KiB PTE of the endpoint's user pmap, in page tables THE CORE OWNS (ps5_ownpt.h): the user half of an endpoint's vmspace is only a
  * placeholder VM entry that Sony never populates, so each 512 GiB slot the guest touches gets a PML4E that points at a PDP page of ours, and everything below it (PD, PT) is ours too, taken from the page-table reserve
  * (ps5_ptpool.h).  Sony's pmap_enter / pmap_remove / pmap_protect, its 16 KiB groups, its page-table pool and its wire counts are never involved; the guest's frames need no common owner, no alignment and no
- * descriptor, so a granule may mix any RAM frames and hostshm window pages.  The 16 KiB granule is only the unit of the Linux quartet kernel's projection ABI (a 4 KiB kernel needs no change here: every operation is
- * a list of 4 KiB pages).
+ * descriptor: any RAM frames and hostshm window pages, in any order.  The projection ABI is per 4 KiB frame (docs/PS5_OWNED_PAGE_TABLES.md): there is no granule.
  *
- *   MAP        address and physical_offset 16 KiB aligned, length 16384.  `reserved` carries the four slot accesses, nibble i = slot i (R 1, W 2, X 4; 0 = hole); reserved == 0 means every slot gets `prot`.  Each
- *              accessible slot's frame is resolved on its own (guest RAM frame, or a hostshm window slot) and set; a slot already mapped is REPLACED (frame and access), a hole clears it.
- *   MAP_SLOTS  the same with four independent guest physical offsets (~0 = hole).
+ *   MAP        one 4 KiB page: address and physical_offset 4 KiB aligned, length 4096, prot = the access (R required).  The frame is resolved on its own (guest RAM frame, or a hostshm window slot) and set; a page
+ *              already mapped is REPLACED (frame and access).
  *   MAP2M      one 2 MiB leaf PDE of ours (2 MiB aligned address, a physically contiguous 2 MiB aligned run of 512 frames).
  *   UNMAP      any 4 KiB range: the PTEs go, a page table left empty is unlinked, invalidated on every CPU and freed.
  *   PROTECT    any 4 KiB range: access &= prot per PTE (never an upgrade), no READ => the PTE goes.
@@ -26,16 +24,11 @@
 #include "ps5_adapt.h"
 #include "ps5_fw.h"
 
-#define MM_PROJ_GRANULE LKL_TARGET_PMAP_GRANULE
 /* The 2 MiB leaf capability is reported to Linux only by a build whose guest kernel has THP projection (LKL_PS5_MAP2M): an older kernel rejects a granule it does not know. */
 #ifdef LKL_PS5_MAP2M
-#define MM_PROJ_ATTACH_GRANULE (MM_PROJ_GRANULE | LKL_MM_GRANULE_F_2M)
+#define MM_PROJ_ATTACH_GRANULE (PAGE_SZ | LKL_MM_GRANULE_F_2M)
 #endif
 #define MM_PROJ_RESIDENT(vp) (ps5_own_as_resident((vp)->pmap))
-
-#define G_BYTES ((lkl_u64)LKL_TARGET_PMAP_GRANULE)
-#define G_MASK  (G_BYTES - 1)
-#define G_SLOTS ((unsigned)(LKL_TARGET_PMAP_GRANULE / PAGE_SZ))
 
 /* ---- registry of attached vmprojs --------------------------------------------------------------------------------------------------------------------------------------------------------------------
  * lkl_mm_ptres_quiesce() finds every live pmap when the reserve goes away and releases its owned tables (the guest is stopped); the same registry lets page-table pressure evict a window of another guest.
@@ -45,7 +38,7 @@
 #define PTX_MAX 4096u
 #define PTX_TRIES 32
 
-static void granule_remove_all(struct lkl_vmproj *vp);
+static void target_remove_all(struct lkl_vmproj *vp);
 
 static struct { struct lkl_vmproj *vp; lkl_u32 busy; } ptx_tab[PTX_MAX];
 static unsigned ptx_n;
@@ -249,7 +242,7 @@ lkl_mm_ptres_quiesce(void)
         ptx_unlock();
         OPS->mutex_lock(vp->lock);
         if (vp->state == ST_ATTACHED && vp->pmap != NULL) {
-            granule_remove_all(vp);
+            target_remove_all(vp);
             visited++;
         }
         OPS->mutex_unlock(vp->lock);
@@ -265,12 +258,6 @@ lkl_mm_ptres_quiesce(void)
         i++;
     }
     return (int)visited;
-}
-
-static int
-granule_range_ok(lkl_u64 address, lkl_u64 length)
-{
-    return (address & (PAGE_SZ - 1)) == 0 && (length & (PAGE_SZ - 1)) == 0 && length != 0 && address + length > address && address + length <= USER_MAX;
 }
 
 /* ---- 2 MiB leaves ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -346,12 +333,22 @@ frame_pa(lkl_u64 off, unsigned acc, lkl_u64 *pa, int *werr)
     return *werr != 0 ? 2 : 0;
 }
 
-/* The common tail of MAP and MAP_SLOTS: set the four slots of the granule at `va` (frames pa[], accesses acc[]). */
 static int
-project_slots(struct lkl_vmproj *vp, lkl_u64 va, const lkl_u64 pa[G_SLOTS], const unsigned char acc[G_SLOTS], unsigned any_w)
+target_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
 {
-    int e;
+    const unsigned prot = o->prot;
+    unsigned char acc = (unsigned char)prot;
+    lkl_u64 pa = 0;
+    int werr = 0, why, e;
 
+    if ((o->address & (PAGE_SZ - 1)) != 0 || o->length != PAGE_SZ || (o->physical_offset & (PAGE_SZ - 1)) != 0 || o->address + PAGE_SZ > USER_MAX || o->reserved != 0 || (prot & ~7u) != 0 ||
+        (prot & LKL_MM_PROT_READ) == 0)
+        return -E_INVAL;                                         /* x86 has no write-only/exec-only mapping; an empty MAP is a Linux-side bug: refuse, never map nothing */
+    why = frame_pa(o->physical_offset, prot, &pa, &werr);
+    if (why == 1)
+        return range_refused(1, o, 0, 0, 0);
+    if (why == 2)
+        return range_refused(2, o, (lkl_u64)(long long)werr, 0, o->physical_offset);
     if (vp->state == ST_RELEASED) {
         STAT_ADD(stale_ops, 1);
         return -E_NODEV;
@@ -360,7 +357,7 @@ project_slots(struct lkl_vmproj *vp, lkl_u64 va, const lkl_u64 pa[G_SLOTS], cons
         shortage_note();
         return -E_AGAIN;
     }
-    WITH_RECLAIM(vp, va, e, ps5_own_as_set(vp->pmap, va, pa, acc, G_SLOTS));
+    WITH_RECLAIM(vp, o->address, e, ps5_own_as_set(vp->pmap, o->address, &pa, &acc, 1));
     if (e == E_NOMEM) {
         ps5_ptres_exhausted();
         shortage_note();
@@ -368,82 +365,11 @@ project_slots(struct lkl_vmproj *vp, lkl_u64 va, const lkl_u64 pa[G_SLOTS], cons
     }
     if (e != 0)
         return native_refused(e);                                /* the slot is not ours (Sony populated it), no Sony entry to copy flag bits from, or the owned tables were lost: -ENOMEM */
-    if (any_w)
+    if (prot & LKL_MM_PROT_WRITE)
         STAT_ADD(map_rw, 1);
     else
         STAT_ADD(map_ro, 1);
     return 0;
-}
-
-static int
-granule_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
-{
-    unsigned char acc[G_SLOTS];
-    lkl_u64 pa[G_SLOTS];
-    unsigned i, any_w = 0, accessible = 0;
-
-    if ((o->address & G_MASK) != 0 || o->length != G_BYTES || (o->physical_offset & (PAGE_SZ - 1)) != 0 || o->address + o->length > USER_MAX)
-        return -E_INVAL;
-    for (i = 0; i < G_SLOTS; i++) {
-        unsigned n = o->reserved == 0 ? o->prot : (o->reserved >> (4 * i)) & 0xf;
-
-        if ((n & ~7u) != 0 || (n != 0 && (n & LKL_MM_PROT_READ) == 0))
-            return -E_INVAL;                                     /* x86 has no write-only/exec-only mapping */
-        acc[i] = (unsigned char)n;
-        any_w |= n & LKL_MM_PROT_WRITE;
-        if (n)
-            accessible = 1;
-    }
-    if (!accessible)
-        return -E_INVAL;                                         /* an empty MAP is a Linux-side bug: refuse, never map nothing */
-    for (i = 0; i < G_SLOTS; i++) {
-        int werr = 0, why;
-
-        pa[i] = 0;
-        if (acc[i] == 0)
-            continue;                                            /* a hole: nothing to resolve, nothing mapped */
-        why = frame_pa(o->physical_offset + (lkl_u64)i * PAGE_SZ, acc[i], &pa[i], &werr);
-        if (why == 1)
-            return range_refused(1, o, 0, 0, 0);
-        if (why == 2)
-            return range_refused(2, o, (lkl_u64)(long long)werr, i, o->physical_offset);
-    }
-    return project_slots(vp, o->address, pa, acc, any_w);
-}
-
-/* The granule whose four Linux pages need not be neighbours (Wine's shared KUSER_SHARED_DATA followed by a private page, a hostshm page next to a RAM page): four independent offsets, each resolved alone. */
-static int
-granule_map_slots(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
-{
-    const struct lkl_mm_projection_slots *slots = (const struct lkl_mm_projection_slots *)o;
-    unsigned char acc[G_SLOTS];
-    lkl_u64 pa[G_SLOTS];
-    unsigned i, any_w = 0, accessible = 0;
-
-    if ((o->address & G_MASK) != 0 || o->length != G_BYTES || o->address + G_BYTES > USER_MAX || o->reserved == 0)
-        return -E_INVAL;
-    for (i = 0; i < G_SLOTS; i++) {
-        const unsigned n = (o->reserved >> (4 * i)) & 0xfu;
-        const lkl_u64 off = slots->offsets[i];
-
-        if ((n & ~7u) != 0 || (n != 0 && !(n & LKL_MM_PROT_READ)) || (n != 0 && (off == ~(lkl_u64)0 || (off & (PAGE_SZ - 1)))))
-            return -E_INVAL;
-        acc[i] = (unsigned char)n;
-        pa[i] = 0;
-        any_w |= n & LKL_MM_PROT_WRITE;
-        if (n != 0) {
-            int werr = 0, why = frame_pa(off, n, &pa[i], &werr);
-
-            if (why == 1)
-                return range_refused(1, o, 0, 0, 0);
-            if (why == 2)
-                return range_refused(2, o, (lkl_u64)(long long)werr, i, off);
-            accessible = 1;
-        }
-    }
-    if (!accessible)
-        return -E_INVAL;
-    return project_slots(vp, o->address, pa, acc, any_w);
 }
 
 static int
@@ -494,9 +420,9 @@ ineligible:
 }
 
 static int
-granule_unmap(struct lkl_vmproj *vp, lkl_u64 address, lkl_u64 length)
+target_unmap(struct lkl_vmproj *vp, lkl_u64 address, lkl_u64 length)
 {
-    if (!granule_range_ok(address, length))
+    if (!range_ok(address, length))
         return -E_INVAL;
     if (vp->state == ST_RELEASED) {
         STAT_ADD(stale_ops, 1);
@@ -509,11 +435,11 @@ granule_unmap(struct lkl_vmproj *vp, lkl_u64 address, lkl_u64 length)
 }
 
 static int
-granule_protect(struct lkl_vmproj *vp, lkl_u64 address, lkl_u64 length, lkl_u32 prot)
+target_protect(struct lkl_vmproj *vp, lkl_u64 address, lkl_u64 length, lkl_u32 prot)
 {
     unsigned allowed = (prot & LKL_MM_PROT_READ) ? prot : 0;
 
-    if (!granule_range_ok(address, length))
+    if (!range_ok(address, length))
         return -E_INVAL;
     if (vp->state == ST_RELEASED) {
         STAT_ADD(stale_ops, 1);
@@ -525,28 +451,26 @@ granule_protect(struct lkl_vmproj *vp, lkl_u64 address, lkl_u64 length, lkl_u32 
 }
 
 static int
-granule_op(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
+target_op(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
 {
     if (o->mm_id != vp->mm_id || (o->prot & ~7u) != 0)
         return -E_INVAL;
     switch (o->kind) {
     case LKL_MM_PROJECT_MAP:
-        return granule_map(vp, o);
-    case LKL_MM_PROJECT_MAP_SLOTS:
-        return granule_map_slots(vp, o);
+        return target_map(vp, o);
     case LKL_MM_PROJECT_MAP2M:
         return leaf_map(vp, o);
     case LKL_MM_PROJECT_UNMAP:
-        return granule_unmap(vp, o->address, o->length);
+        return target_unmap(vp, o->address, o->length);
     case LKL_MM_PROJECT_PROTECT:
-        return granule_protect(vp, o->address, o->length, o->prot);
+        return target_protect(vp, o->address, o->length, o->prot);
     default:
         return -E_INVAL;
     }
 }
 
 static void
-granule_remove_all(struct lkl_vmproj *vp)
+target_remove_all(struct lkl_vmproj *vp)
 {
     (void)ps5_own_as_release(vp->pmap);
 }

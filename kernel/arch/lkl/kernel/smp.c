@@ -15,32 +15,6 @@
 #include <asm/mmu_context.h>
 #include <asm/host_ops.h>
 #include <asm/sections.h>
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-unsigned long __per_cpu_offset[NR_CPUS] __read_mostly;
-EXPORT_SYMBOL(__per_cpu_offset);
-
-/*
- * Dynamic per-CPU areas are backed by 16 KiB native mappings on PS5.  The
- * generic 4 KiB atom makes successive units 100 KiB apart, so no alignment
- * of the vmalloc base could make every CPU's alias mapable.
- */
-void __init setup_per_cpu_areas(void)
-{
-	unsigned long delta;
-	unsigned int cpu;
-	int rc;
-
-	rc = pcpu_embed_first_chunk(PERCPU_MODULE_RESERVE, PERCPU_DYNAMIC_RESERVE,
-				    4 * PAGE_SIZE, NULL, NULL);
-	if (rc < 0)
-		panic("Failed to initialize percpu areas.");
-
-	delta = (unsigned long)pcpu_base_addr - (unsigned long)__per_cpu_start;
-	for_each_possible_cpu(cpu)
-		__per_cpu_offset[cpu] = delta + pcpu_unit_offsets[cpu];
-}
-#endif
-
 struct lkl_cpu_boot {
 	struct lkl_sem *started;
 	struct completion ready;

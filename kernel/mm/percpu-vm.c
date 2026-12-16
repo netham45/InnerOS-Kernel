@@ -10,11 +10,6 @@
  */
 #include "internal.h"
 
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-/* PS5 maps hosted kernel aliases in 16 KiB, physically contiguous groups. */
-#define PCPU_HOST_PAGES 4
-#endif
-
 static struct page *pcpu_chunk_page(struct pcpu_chunk *chunk,
 				    unsigned int cpu, int page_idx)
 {
@@ -63,21 +58,12 @@ static void pcpu_free_pages(struct pcpu_chunk *chunk,
 	int i;
 
 	for_each_possible_cpu(cpu) {
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-		for (i = page_start; i < page_end; i += PCPU_HOST_PAGES) {
-			struct page *page = pages[pcpu_page_idx(cpu, i)];
-
-			if (page)
-				__free_pages(page, ilog2(PCPU_HOST_PAGES));
-		}
-#else
 		for (i = page_start; i < page_end; i++) {
 			struct page *page = pages[pcpu_page_idx(cpu, i)];
 
 			if (page)
 				__free_page(page);
 		}
-#endif
 	}
 }
 
@@ -102,36 +88,6 @@ static int pcpu_alloc_pages(struct pcpu_chunk *chunk,
 
 	gfp |= __GFP_HIGHMEM;
 
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	/* Each virtual granule must have one naturally aligned physical owner. */
-	for_each_possible_cpu(cpu) {
-		for (i = page_start; i < page_end; i += PCPU_HOST_PAGES) {
-			struct page *first = alloc_pages_node(cpu_to_node(cpu), gfp,
-						       ilog2(PCPU_HOST_PAGES));
-			int slot;
-
-			if (!first)
-				goto err_granule;
-			for (slot = 0; slot < PCPU_HOST_PAGES; slot++)
-				pages[pcpu_page_idx(cpu, i + slot)] = nth_page(first, slot);
-		}
-	}
-	return 0;
-
-err_granule:
-	/* Only already allocated units are freed; the failed slot is untouched. */
-	for_each_possible_cpu(tcpu) {
-		int stop = tcpu == cpu ? i : page_end;
-		int page;
-
-		for (page = page_start; page < stop; page += PCPU_HOST_PAGES)
-			__free_pages(pages[pcpu_page_idx(tcpu, page)],
-				     ilog2(PCPU_HOST_PAGES));
-		if (tcpu == cpu)
-			break;
-	}
-	return -ENOMEM;
-#else
 	for_each_possible_cpu(cpu) {
 		for (i = page_start; i < page_end; i++) {
 			struct page **pagep = &pages[pcpu_page_idx(cpu, i)];
@@ -154,7 +110,6 @@ err:
 			__free_page(pages[pcpu_page_idx(tcpu, i)]);
 	}
 	return -ENOMEM;
-#endif
 }
 
 /**
@@ -230,10 +185,6 @@ static void pcpu_unmap_pages(struct pcpu_chunk *chunk,
 static void pcpu_post_unmap_tlb_flush(struct pcpu_chunk *chunk,
 				      int page_start, int page_end)
 {
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	page_start = round_down(page_start, PCPU_HOST_PAGES);
-	page_end = round_up(page_end, PCPU_HOST_PAGES);
-#endif
 	flush_tlb_kernel_range(
 		pcpu_chunk_addr(chunk, pcpu_low_unit_cpu, page_start),
 		pcpu_chunk_addr(chunk, pcpu_high_unit_cpu, page_end));
@@ -331,10 +282,6 @@ static int pcpu_populate_chunk(struct pcpu_chunk *chunk,
 	if (!pages)
 		return -ENOMEM;
 
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	page_start = round_down(page_start, PCPU_HOST_PAGES);
-	page_end = round_up(page_end, PCPU_HOST_PAGES);
-#endif
 	if (pcpu_alloc_pages(chunk, pages, page_start, page_end, gfp))
 		return -ENOMEM;
 
@@ -375,10 +322,6 @@ static void pcpu_depopulate_chunk(struct pcpu_chunk *chunk,
 	pages = pcpu_get_pages();
 	BUG_ON(!pages);
 
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	page_start = round_down(page_start, PCPU_HOST_PAGES);
-	page_end = round_up(page_end, PCPU_HOST_PAGES);
-#endif
 	/* unmap and free */
 	pcpu_pre_unmap_flush(chunk, page_start, page_end);
 
@@ -466,26 +409,3 @@ static bool pcpu_should_reclaim_chunk(struct pcpu_chunk *chunk)
 		 chunk->nr_empty_pop_pages >= chunk->nr_pages / 4));
 }
 
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-/*
- * percpu.c's callers record the original requested pages after population.
- * Record every page of the mapped granule instead: the next allocation must
- * not remap a populated sibling, and reclaim must never unmap just one slot.
- */
-static void pcpu_host_chunk_populated(struct pcpu_chunk *chunk,
-				      int page_start, int page_end)
-{
-	pcpu_chunk_populated(chunk, round_down(page_start, PCPU_HOST_PAGES),
-			     round_up(page_end, PCPU_HOST_PAGES));
-}
-
-static void pcpu_host_chunk_depopulated(struct pcpu_chunk *chunk,
-					int page_start, int page_end)
-{
-	pcpu_chunk_depopulated(chunk, round_down(page_start, PCPU_HOST_PAGES),
-			       round_up(page_end, PCPU_HOST_PAGES));
-}
-
-#define pcpu_chunk_populated pcpu_host_chunk_populated
-#define pcpu_chunk_depopulated pcpu_host_chunk_depopulated
-#endif

@@ -656,14 +656,6 @@ again:
 	return len + old_addr - old_end;	/* how much done */
 }
 
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-/* Diagnostic: the branch of the last failing move_vma() / mremap grow (read by the failure note at the end of mremap(); mmap_lock is held for write). */
-static int lkl_mremap_why;
-#define LKL_MREMAP_WHY(n) (lkl_mremap_why = (n))
-#else
-#define LKL_MREMAP_WHY(n) do { } while (0)
-#endif
-
 static unsigned long move_vma(struct vm_area_struct *vma,
 		unsigned long old_addr, unsigned long old_len,
 		unsigned long new_len, unsigned long new_addr,
@@ -687,10 +679,8 @@ static unsigned long move_vma(struct vm_area_struct *vma,
 	 * We'd prefer to avoid failure later on in do_munmap:
 	 * which may split one vma into three before unmapping.
 	 */
-	if (mm->map_count >= sysctl_max_map_count - 3) {
-		LKL_MREMAP_WHY(20);
+	if (mm->map_count >= sysctl_max_map_count - 3)
 		return -ENOMEM;
-	}
 
 	if (unlikely(flags & MREMAP_DONTUNMAP))
 		to_account = new_len;
@@ -700,10 +690,8 @@ static unsigned long move_vma(struct vm_area_struct *vma,
 			err = vma->vm_ops->may_split(vma, old_addr);
 		if (!err && vma->vm_end != old_addr + old_len)
 			err = vma->vm_ops->may_split(vma, old_addr + old_len);
-		if (err) {
-			LKL_MREMAP_WHY(21);
+		if (err)
 			return err;
-		}
 	}
 
 	/*
@@ -715,16 +703,12 @@ static unsigned long move_vma(struct vm_area_struct *vma,
 	 */
 	err = ksm_madvise(vma, old_addr, old_addr + old_len,
 						MADV_UNMERGEABLE, &vm_flags);
-	if (err) {
-		LKL_MREMAP_WHY(22);
+	if (err)
 		return err;
-	}
 
 	if (vm_flags & VM_ACCOUNT) {
-		if (security_vm_enough_memory_mm(mm, to_account >> PAGE_SHIFT)) {
-			LKL_MREMAP_WHY(23);
+		if (security_vm_enough_memory_mm(mm, to_account >> PAGE_SHIFT))
 			return -ENOMEM;
-		}
 	}
 
 	vma_start_write(vma);
@@ -732,7 +716,6 @@ static unsigned long move_vma(struct vm_area_struct *vma,
 	new_vma = copy_vma(&vma, new_addr, new_len, new_pgoff,
 			   &need_rmap_locks);
 	if (!new_vma) {
-		LKL_MREMAP_WHY(24);
 		if (vm_flags & VM_ACCOUNT)
 			vm_unacct_memory(to_account >> PAGE_SHIFT);
 		return -ENOMEM;
@@ -741,7 +724,6 @@ static unsigned long move_vma(struct vm_area_struct *vma,
 	moved_len = move_page_tables(vma, old_addr, new_vma, new_addr, old_len,
 				     need_rmap_locks, false);
 	if (moved_len < old_len) {
-		LKL_MREMAP_WHY(25);
 		err = -ENOMEM;
 	} else if (vma->vm_ops && vma->vm_ops->mremap) {
 		err = vma->vm_ops->mremap(new_vma);
@@ -1016,14 +998,6 @@ SYSCALL_DEFINE5(mremap, unsigned long, addr, unsigned long, old_len,
 	struct vm_userfaultfd_ctx uf = NULL_VM_UFFD_CTX;
 	LIST_HEAD(uf_unmap_early);
 	LIST_HEAD(uf_unmap);
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	unsigned long dbg_flags = 0, dbg_start = 0, dbg_end = 0;
-	int dbg_site = 0;
-	const unsigned long dbg_addr = addr, dbg_old = old_len, dbg_new = new_len, dbg_mflags = flags;
-
-	lkl_mremap_why = 0;
-#endif
-
 	/*
 	 * There is a deliberate asymmetry here: we strip the pointer tag
 	 * from the old address but leave the new address alone. This is
@@ -1073,12 +1047,6 @@ SYSCALL_DEFINE5(mremap, unsigned long, addr, unsigned long, old_len,
 		ret = -EFAULT;
 		goto out;
 	}
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	dbg_flags = vma->vm_flags;
-	dbg_start = vma->vm_start;
-	dbg_end = vma->vm_end;
-	dbg_site = 1;
-#endif
 
 	/* Don't allow remapping vmas when they have already been sealed */
 	if (!can_modify_vma(vma)) {
@@ -1139,17 +1107,11 @@ SYSCALL_DEFINE5(mremap, unsigned long, addr, unsigned long, old_len,
 	/*
 	 * Ok, we need to grow..
 	 */
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	dbg_site = 2;
-#endif
 	vma = vma_to_resize(addr, old_len, new_len, flags);
 	if (IS_ERR(vma)) {
 		ret = PTR_ERR(vma);
 		goto out;
 	}
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	dbg_site = 3;
-#endif
 
 	/* old_len exactly to the end of the area..
 	 */
@@ -1212,9 +1174,6 @@ SYSCALL_DEFINE5(mremap, unsigned long, addr, unsigned long, old_len,
 		if (vma->vm_flags & VM_MAYSHARE)
 			map_flags |= MAP_SHARED;
 
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-		dbg_site = 4;
-#endif
 		new_addr = get_unmapped_area(vma->vm_file, 0, new_len,
 					vma->vm_pgoff +
 					((addr - vma->vm_start) >> PAGE_SHIFT),
@@ -1223,21 +1182,11 @@ SYSCALL_DEFINE5(mremap, unsigned long, addr, unsigned long, old_len,
 			ret = new_addr;
 			goto out;
 		}
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-		dbg_site = 5;
-#endif
 
 		ret = move_vma(vma, addr, old_len, new_len, new_addr,
 			       &locked, flags, &uf, &uf_unmap);
 	}
 out:
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	/* Diagnostic (g24 m3bi: the Wayland server's wl_shm_pool resize failed in mremap): which stage refused, with what errno and which vma. */
-	if (IS_ERR_VALUE(ret) && dbg_site)
-		pr_warn_ratelimited("LKL mremap fail: %s[%d] errno %ld site %d why %d addr %#lx old %#lx new %#lx flags %#lx vma %#lx-%#lx vm_flags %#lx\n",
-				    current->comm, task_pid_nr(current), (long)ret, dbg_site, lkl_mremap_why,
-				    dbg_addr, dbg_old, dbg_new, dbg_mflags, dbg_start, dbg_end, dbg_flags);
-#endif
 	if (offset_in_page(ret))
 		locked = false;
 	mmap_write_unlock(current->mm);

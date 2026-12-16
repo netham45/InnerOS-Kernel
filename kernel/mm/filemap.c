@@ -3847,22 +3847,6 @@ static struct folio *do_read_cache_folio(struct address_space *mapping,
 	if (!filler)
 		filler = mapping->a_ops->read_folio;
 repeat:
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	if (S_ISREG(mapping->host->i_mode) &&
-	    mapping_min_folio_order(mapping) == 0) {
-		folio = __filemap_get_folio(mapping, index,
-					   FGP_CREAT | FGP_LOCK, gfp);
-		if (IS_ERR(folio)) {
-			if (PTR_ERR(folio) == -EEXIST)
-				goto repeat;
-			return folio;
-		}
-		if (!folio_test_uptodate(folio))
-			goto filler;
-		folio_unlock(folio);
-		goto out;
-	}
-#endif
 	folio = filemap_get_folio(mapping, index);
 	if (IS_ERR(folio)) {
 		folio = filemap_alloc_folio(gfp,

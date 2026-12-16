@@ -413,7 +413,7 @@ struct lkl_host_operations {
 				int pid, const char *comm,
 				unsigned long caller0, unsigned long caller1);
 
-	/* Native VM granule used for hosted aliases; defaults to LKL PAGE_SIZE. */
+	/* Retired: the kernel no longer reads it (the guest page is always 4 KiB); kept so the struct layout of existing hosts is stable. */
 	unsigned long (*host_page_size)(void);
 
 	/* Optional, process-global scheduler handoff profiling. */
@@ -466,7 +466,7 @@ struct lkl_host_operations {
 	int (*random_bytes)(void *buf, unsigned long len);
 
 	/*
-	 * Optional (CONFIG_LKL_EXT_USER_QUARTET kernels only): the start of the
+	 * Optional: the start of the
 	 * vmalloc window when the host's RAM mapping is not followed by a window
 	 * the host owns (RAM addressed through a host direct map).  Called once
 	 * from bootmem_init() after RAM is mapped; 0 or no op = RAM end + 8 MiB.

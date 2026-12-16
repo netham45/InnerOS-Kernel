@@ -82,7 +82,7 @@ static struct vfsmount *shm_mnt __ro_after_init;
 #include <linux/rcupdate_wait.h>
 
 #include <linux/uaccess.h>
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#ifdef CONFIG_LKL_EXT_USER_STATS
 #include <asm/lkl_shmem_stats.h>
 #endif
 #ifdef CONFIG_LKL_EXT_USER_THP
@@ -237,7 +237,7 @@ static int shmem_inode_acct_blocks(struct inode *inode, long pages)
 	int err = -ENOSPC;
 
 	if (shmem_acct_blocks(info->flags, pages)) {
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#ifdef CONFIG_LKL_EXT_USER_STATS
 		lkl_shmem_note(LKL_SHMEM_ACCT_BLOCKS, _RET_IP_);
 #endif
 		return err;
@@ -1853,7 +1853,7 @@ static struct folio *shmem_alloc_and_add_folio(struct vm_fault *vmf,
 		folio = shmem_alloc_folio(gfp, 0, info, index);
 	}
 	if (!folio) {
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#ifdef CONFIG_LKL_EXT_USER_STATS
 		lkl_shmem_note(LKL_SHMEM_ALLOC_FOLIO, _RET_IP_);
 #endif
 		return ERR_PTR(-ENOMEM);
@@ -1866,7 +1866,7 @@ allocated:
 	gfp &= GFP_RECLAIM_MASK;
 	error = mem_cgroup_charge(folio, fault_mm, gfp);
 	if (error) {
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#ifdef CONFIG_LKL_EXT_USER_STATS
 		lkl_shmem_note(LKL_SHMEM_MEMCG_CHARGE, _RET_IP_);
 #endif
 		if (xa_find(&mapping->i_pages, &index,
@@ -2516,7 +2516,7 @@ unlock:
 		folio_unlock(folio);
 		folio_put(folio);
 	}
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#ifdef CONFIG_LKL_EXT_USER_STATS
 	if (error == -ENOMEM)
 		lkl_shmem_note(LKL_SHMEM_GET_FOLIO_NOMEM, _RET_IP_);
 	else if (error == -ENOSPC)
@@ -5336,7 +5336,7 @@ static struct file *__shmem_file_setup(struct vfsmount *mnt, const char *name,
 		return ERR_PTR(-EINVAL);
 
 	if (shmem_acct_size(flags, size)) {
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#ifdef CONFIG_LKL_EXT_USER_STATS
 		lkl_shmem_note(LKL_SHMEM_ACCT_SIZE, _RET_IP_);
 #endif
 		return ERR_PTR(-ENOMEM);

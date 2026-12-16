@@ -39,17 +39,17 @@ class ThpOptIn(unittest.TestCase):
         done = make_plan('CORE_THP=1')
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn('--thp', done.stdout)
-        self.assertTrue(done.stdout.split('--output')[1].split()[0].endswith('-quartet-thp'), done.stdout)
+        self.assertTrue(done.stdout.split('--output')[1].split()[0].endswith('-ps5-thp'), done.stdout)
         obj = 'build/zz-thp-plan/obj/core/host/host_timer.o'
         on = subprocess.run(['make', '-n', '-C', str(ROOT), 'LKL_TARGET=ps5', 'CORE_THP=1', 'CORE_BUILD=build/zz-thp-plan', obj], capture_output=True, text=True).stdout
         off = subprocess.run(['make', '-n', '-C', str(ROOT), 'LKL_TARGET=ps5', 'CORE_BUILD=build/zz-thp-plan', obj], capture_output=True, text=True).stdout
         self.assertIn('-DLKL_PS5_MAP2M=1', on)
         self.assertNotIn('LKL_PS5_MAP2M', off)
 
-    def test_thp_needs_the_quartet_kernel(self):
+    def test_thp_needs_the_ps5_kernel(self):
         done = subprocess.run(['make', '-n', '-C', str(ROOT), 'core-kernel-native', 'LKL_TARGET=freebsd', 'CORE_THP=1'], capture_output=True, text=True)
         self.assertNotEqual(done.returncode, 0)
-        self.assertIn('CORE_THP=1 needs the quartet kernel', done.stderr + done.stdout)
+        self.assertIn('CORE_THP=1 needs the PS5 kernel', done.stderr + done.stdout)
 
     def test_kernel_py_thp_flag_and_pack_pairing(self):
         help_text = subprocess.run([sys.executable, str(ROOT / 'core/build/kernel.py'), '--help'], capture_output=True, text=True).stdout

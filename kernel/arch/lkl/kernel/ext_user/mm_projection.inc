@@ -3,7 +3,7 @@ enum lkl_projection_stage {
 	P_ATTACH, P_DETACH, P_EXIT, P_AUDIT, P_STAGE_COUNT
 };
 
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#ifdef CONFIG_LKL_EXT_USER_STATS
 static const char *const lkl_projection_stage_names[] = {
 	[P_INSTALL] = "install", [P_FLUSH] = "flush",
 	[P_INVALIDATE_START] = "invalidate_start",
@@ -37,7 +37,7 @@ static void lkl_projection_trace_show(struct seq_file *m)
 			sum.wait += READ_ONCE(s->wait);
 			sum.hold += READ_ONCE(s->hold);
 		}
-		seq_printf(m, "qstage_projection_%s n=%llu wait=%llu hold=%llu\n",
+		seq_printf(m, "pstage_projection_%s n=%llu wait=%llu hold=%llu\n",
 			   lkl_projection_stage_names[i], sum.n, sum.wait, sum.hold);
 	}
 #ifdef CONFIG_LKL_SMP
@@ -64,7 +64,7 @@ static void lkl_projection_trace_show(struct seq_file *m)
 	spin_unlock(&lkl_kernel_mms_lock);
 #endif
 	if (stamp)
-		seq_printf(m, "qstage_projection_active stage=%s pid=%d mm=%llu age_tsc=%llu\n",
+		seq_printf(m, "pstage_projection_active stage=%s pid=%d mm=%llu age_tsc=%llu\n",
 			   lkl_projection_stage_names[stage], pid, id,
 			   lkl_cpu_acct_tsc() - stamp);
 }
@@ -73,12 +73,12 @@ static void lkl_projection_trace_show(struct seq_file *m)
 static void lkl_projection_lock(struct lkl_ext_mm *context,
 				enum lkl_projection_stage stage)
 {
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#ifdef CONFIG_LKL_EXT_USER_STATS
 	u64 before = lkl_cpu_acct_tsc(), acquired;
 #endif
 
 	mutex_lock(&context->projection_lock);
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#ifdef CONFIG_LKL_EXT_USER_STATS
 	acquired = lkl_cpu_acct_tsc();
 	context->projection_wait = acquired - before;
 	WRITE_ONCE(context->projection_pid, task_pid_nr(current));
@@ -89,7 +89,7 @@ static void lkl_projection_lock(struct lkl_ext_mm *context,
 
 static void lkl_projection_unlock(struct lkl_ext_mm *context)
 {
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#ifdef CONFIG_LKL_EXT_USER_STATS
 	unsigned int stage = context->projection_stage, slot;
 	struct lkl_projection_metric *s;
 	u64 wait = context->projection_wait;
@@ -98,7 +98,7 @@ static void lkl_projection_unlock(struct lkl_ext_mm *context)
 	WRITE_ONCE(context->projection_started, 0);
 #endif
 	mutex_unlock(&context->projection_lock);
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#ifdef CONFIG_LKL_EXT_USER_STATS
 	slot = lkl_mm_stats_slot();
 	s = &projection_metrics[slot].stages[stage];
 	if (slot == NR_CPUS) {
@@ -945,11 +945,7 @@ int lkl_ext_user_attach_vmspace_task_cpu_held(struct task_struct *task,
 	if (projector->map2m_capable)
 		atomic_long_inc(&lkl_kernel_map2m_capable_attaches);
 #else
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
 	if (granule != LKL_EXT_USER_PROJECT_GRANULE) {
-#else
-	if (granule != PAGE_SIZE) {
-#endif
 		error = lkl_kernel_projection_ops->release(opaque, context->id);
 		if (error)
 			panic("LKL incompatible projector release failed: %d", error);

@@ -342,7 +342,7 @@ int main(void)
 #define R(f) raw_item("mm",#f,(uint64_t)(uintptr_t)r->f);
         R(pmap_enter) R(pmap_remove) R(invalidate_4k) R(invalidate_page)
         R(invalidate_range) R(mtx_lock) R(mtx_unlock) R(dmap)
-        R(pmap_map_pa) R(kernel_pmap) R(invalidate_cache) R(read_user)
+        R(kernel_pmap) R(invalidate_cache) R(read_user)
 #undef R
     }
     printf("},\"adapter_private_unreachable\":["

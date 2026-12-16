@@ -12,8 +12,10 @@
  *                          (PS5BLB1 v1, docs/PS5_PORT_PLAN.md 3.1), so only 4 KiB is guaranteed; LKL RAM blocks are
  *                          allocated separately and keep their own 16 KiB alignment.  The native kmod loader refuses a
  *                          blob whose header.align differs from LKL_BLOB_ALIGN, so a PS5 blob can never be kldloaded.
- *   LKL_TARGET_PMAP_GRANULE  the smallest unit the native pmap maps (pmap_qenter takes whole groups at granule-aligned VAs): 4 KiB on
- *                          FreeBSD, 16 KiB on the PS5 (docs/PS5_RESEARCH_ANSWERS.md 2: Sony's pmap_qenter rounds a VA down to 0x4000).
+ *   LKL_TARGET_PMAP_GRANULE  the unit of the Sony-managed mappings the core still makes through the native pmap (pmap_qenter of kernel-stack windows and shared-memory object pages, the endpoint vm_map placeholder bounds,
+ *                          the SDK scanout views): 4 KiB on FreeBSD, 16 KiB on the PS5 (docs/PS5_RESEARCH_ANSWERS.md 2: Sony's pmap_qenter rounds a VA down to 0x4000).  NOT the projection granule (always 4 KiB) and not the unit of guest RAM.
+ *   LKL_TARGET_KMAP          1 = the target maps kernel aliases of guest RAM frames (hosted vmalloc, the donated arena) with 4 KiB PTEs it writes itself (core/target/ps5/ps5_kmap.c): host_mem uses lkl_target_kmap_frames /
+ *                          lkl_target_kmap_unmap instead of pmap_qenter / pmap_qremove.  0 = the native pmap.
  *   LKL_TARGET_STACK_GUARD   bytes of unmapped guard in front of each LKL task stack (core/host/host_stack.c).  Equal to the granule so
  *                          the first stack group stays granule-aligned: FreeBSD 4096 (codegen unchanged), PS5 16384.
  *   LKL_TARGET_KSTACK_UNIT   bytes of one `pages` unit of a kernel thread's stack (kproc_create/kproc_kthread_add `pages`, td_kstack_pages): 4 KiB on
@@ -76,6 +78,7 @@
 #define LKL_TARGET_SMP_PRI_RESCUE 1                /* out-of-band lends may need cleanup outside the syscall frame */
 #endif
 #define LKL_TARGET_RAM_DONATION 1
+#define LKL_TARGET_KMAP 1
 #ifndef LKL_TARGET_DMEM_POOL
 #define LKL_TARGET_DMEM_POOL 1
 #endif
@@ -134,6 +137,7 @@
 #define LKL_TARGET_SMP_WATCHDOG_STATS 0
 #define LKL_TARGET_SMP_SPIN_SLEEP 0
 #define LKL_TARGET_RAM_DONATION 0
+#define LKL_TARGET_KMAP 0
 #ifndef LKL_TARGET_DMEM_POOL
 #define LKL_TARGET_DMEM_POOL 0
 #endif

@@ -80,6 +80,36 @@ class Splice(unittest.TestCase):
         self.assertEqual(tp.counts['clip_artifact_lines'] if 'clip_artifact_lines' in tp.counts else 1, 1)
 
 
+class InvalAndFutexFamilies(unittest.TestCase):
+    def test_inval_lines(self):
+        tp = parser()
+        tp.feed_line('main', 1000, PRE + 'ps5: stats: inval calls=120 pages=4096 dirty_only=7 cyc=900000 max_cyc=50000')
+        tp.feed_line('main', 1000, PRE + 'ps5: stats: inval-op map=10 slots=50 unmap=40 prot=15 other=5')
+        p, tab = pts(tp)
+        self.assertEqual(p[('ps5: stats: inval', '', 'calls')][0][1], 120)
+        self.assertEqual(p[('ps5: stats: inval', '', 'dirty_only')][0][1], 7)
+        self.assertEqual(p[('ps5: stats: inval', '', 'pages')][0][1], 4096)
+        self.assertEqual(p[('ps5: stats: inval-op', '', 'slots')][0][1], 50)
+        rows = {(r[1], r[2], r[3]): r for r in tab.values()}
+        self.assertEqual(rows[('ps5: stats: inval', '', 'calls')][4], 'counter')
+
+    def test_fx_lines(self):
+        tp = parser()
+        tp.feed_line('main', 1000, PRE + 'ps5: fx wake n=300 w0=100/5/90 w1+=150/7/200 err=50/1/3 (n/avg_us/max_us)')
+        tp.feed_line('main', 1000, PRE + 'ps5: fx flags private=123 shared=5 who_over=0')
+        tp.feed_line('main', 1000, PRE + 'ps5: fx who llvmpipe-19 calls=2000 wake0=950 wait=100 eagain=7 nonblock_avg_us=3 all_avg_us=9')
+        tp.feed_line('main', 1000, PRE + 'ps5: fx row202 n=5000 avg_wall_us=10 avg_lease_wait_us=2 avg_linux_us=3 max_wait_us=800')
+        tp.feed_line('main', 1000, PRE + 'ps5: fastfx attempts=10 hits=7 bitset_hits=2 refused=3 nonempty=1 policy=1 acct=1 args=0')
+        p, tab = pts(tp)
+        self.assertEqual(p[('ps5: fx wake', '', 'n')][0][1], 300)
+        self.assertEqual(p[('ps5: fx wake', '', 'w0.n')][0][1], 100)
+        self.assertEqual(p[('ps5: fx wake', '', 'w1+.max_us')][0][1], 200)
+        self.assertEqual(p[('ps5: fx flags', '', 'private')][0][1], 123)
+        self.assertEqual(p[('ps5: fx who', 'llvmpipe-19', 'calls')][0][1], 2000)
+        self.assertEqual(p[('ps5: fx row202', '', 'max_wait_us')][0][1], 800)
+        self.assertEqual(p[('ps5: fastfx', '', 'hits')][0][1], 7)
+
+
 class IntervalVsDuration(unittest.TestCase):
     def test_sc_window(self):
         tp = parser()

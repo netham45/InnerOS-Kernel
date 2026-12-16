@@ -57,9 +57,6 @@
 #include <linux/pgalloc_tag.h>
 #include <asm/div64.h>
 #include <asm/cpu_acct.h>
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-#include <asm/lkl_quartet.h>
-#endif
 #include "internal.h"
 #include "shuffle.h"
 #include "page_reporting.h"

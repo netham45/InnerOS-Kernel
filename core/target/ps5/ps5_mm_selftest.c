@@ -202,7 +202,7 @@ ps5_u32 ps5_mm_projtest(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pma
     if (vp == 0)
         return PS5_MEMSELF_ALLOC;
     e = ops->attach(vp, PROJ_MMID, 1, 1, &granule);
-    CHECK(e == 0 && (granule & 0xffffffffull) == 16384, "attach reports the 16 KiB granule (the 2 MiB leaf capability bit rides above it)");
+    CHECK(e == 0 && (granule & 0xffffffffull) == 4096, "attach reports the 4 KiB projection unit (the 2 MiB leaf capability bit rides above it)");
     if (e != 0) {
         (void)lkl_mm_vmproj_destroy(vp);
         return PS5_MEMSELF_CHECK | (failed_first << 8) | (checks << 16);
@@ -217,48 +217,52 @@ ps5_u32 ps5_mm_projtest(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pma
     }
     res0 = lkl_mm_vmproj_resident(vp);
 
-    /* 1: a granule with mixed per-slot accesses onto RAM frames 0..3: a hole maps nothing */
-    e = proj_op(ops, vp, LKL_MM_PROJECT_MAP, PROJ_VA, 16384, 7, LKL_MM_SLOT_NIBBLE(1, 3, 5, 0), 0);
-    CHECK(e == 0, "MAP granule 0 (R, RW, RX, hole)");
+    /* 1: four pages with different accesses onto RAM frames 0..2, the fourth never mapped */
+    e = proj_op(ops, vp, LKL_MM_PROJECT_MAP, PROJ_VA, 4096, 1, 0, 0);
+    e |= proj_op(ops, vp, LKL_MM_PROJECT_MAP, PROJ_VA + 4096, 4096, 3, 0, 1);
+    e |= proj_op(ops, vp, LKL_MM_PROJECT_MAP, PROJ_VA + 2 * 4096, 4096, 5, 0, 2);
+    CHECK(e == 0, "MAP three pages (R, RW, RX)");
     for (i = 0; i < 4; i++) {
         ps5_u64 pa = 0;
 
         acc[i] = own_acc(pmap, PROJ_VA + (ps5_u64)i * 4096, &pa);
         CHECK(acc[i] == 0xff || pa == lkl_ram_frame[i].pa, "PTE frame = LKL RAM frame");
     }
-    CHECK(acc[0] == 1 && acc[1] == 3 && acc[2] == 5 && acc[3] == 0xff, "slot accesses R,RW,RX, hole = no PTE");
-    lkl_printf("ps5: memproj granule0 accesses: %x %x %x %x resident_pages=%llu (was %llu)\n", acc[0], acc[1], acc[2], acc[3], lkl_mm_vmproj_resident(vp), res0);
+    CHECK(acc[0] == 1 && acc[1] == 3 && acc[2] == 5 && acc[3] == 0xff, "page accesses R,RW,RX, the fourth page has no PTE");
+    lkl_printf("ps5: memproj page accesses: %x %x %x %x resident_pages=%llu (was %llu)\n", acc[0], acc[1], acc[2], acc[3], lkl_mm_vmproj_resident(vp), res0);
     CHECK(lkl_mm_vmproj_resident(vp) == res0 + 3, "resident pages +3");
 
-    /* 2: uniform MAP of the next granule onto frames 4..7 */
-    e = proj_op(ops, vp, LKL_MM_PROJECT_MAP, PROJ_VA + 16384, 16384, 3, 0, 4);
-    CHECK(e == 0, "MAP granule 1 uniform RW");
-    CHECK(own_acc(pmap, PROJ_VA + 16384, 0) == 3 && own_acc(pmap, PROJ_VA + 16384 + 3 * 4096, 0) == 3, "granule 1 RW everywhere");
+    /* 2: four more pages, RW, onto frames 4..7 */
+    e = 0;
+    for (i = 0; i < 4; i++)
+        e |= proj_op(ops, vp, LKL_MM_PROJECT_MAP, PROJ_VA + 16384 + (ps5_u64)i * 4096, 4096, 3, 0, 4 + i);
+    CHECK(e == 0, "MAP four pages RW");
+    CHECK(own_acc(pmap, PROJ_VA + 16384, 0) == 3 && own_acc(pmap, PROJ_VA + 16384 + 3 * 4096, 0) == 3, "pages 4..7 RW everywhere");
 
     /* 3: PROTECT one slot, UNMAP one slot, inside granules */
     e = proj_op(ops, vp, LKL_MM_PROJECT_PROTECT, PROJ_VA + 4096, 4096, 1, 0, 0);
-    CHECK(e == 0 && own_acc(pmap, PROJ_VA + 4096, 0) == 1, "PROTECT slot 1 to R");
-    CHECK(own_acc(pmap, PROJ_VA + 2 * 4096, 0) == 5, "neighbour slot unchanged");
+    CHECK(e == 0 && own_acc(pmap, PROJ_VA + 4096, 0) == 1, "PROTECT page 1 to R");
+    CHECK(own_acc(pmap, PROJ_VA + 2 * 4096, 0) == 5, "neighbour page unchanged");
     e = proj_op(ops, vp, LKL_MM_PROJECT_UNMAP, PROJ_VA + 16384, 4096, 0, 0, 0);
-    CHECK(e == 0 && own_acc(pmap, PROJ_VA + 16384, 0) == 0xff && own_acc(pmap, PROJ_VA + 16384 + 4096, 0) == 3, "UNMAP slot 0 of granule 1 only");
+    CHECK(e == 0 && own_acc(pmap, PROJ_VA + 16384, 0) == 0xff && own_acc(pmap, PROJ_VA + 16384 + 4096, 0) == 3, "UNMAP page 4 only");
 
     /* 4: refusals change nothing */
-    CHECK(proj_op(ops, vp, LKL_MM_PROJECT_MAP, PROJ_VA + 4096, 16384, 3, 0, 0) == -22, "unaligned granule MAP refused");
-    CHECK(proj_op(ops, vp, LKL_MM_PROJECT_MAP, PROJ_VA, 4096, 3, 0, 0) == -22, "4 KiB MAP refused");
-    CHECK(proj_op(ops, vp, LKL_MM_PROJECT_MAP, PROJ_VA, 16384, 3, 0, lkl_ram_nframes) == -34, "MAP beyond RAM refused");
+    CHECK(proj_op(ops, vp, LKL_MM_PROJECT_MAP, PROJ_VA + 1, 4096, 3, 0, 0) == -22, "unaligned MAP refused");
+    CHECK(proj_op(ops, vp, LKL_MM_PROJECT_MAP, PROJ_VA, 16384, 3, 0, 0) == -22, "MAP longer than one page refused");
+    CHECK(proj_op(ops, vp, LKL_MM_PROJECT_MAP, PROJ_VA, 4096, 3, 0, lkl_ram_nframes) == -34, "MAP beyond RAM refused");
 
     /* 5: remove everything through the range operation, then the projector must see nothing left */
     e = proj_op(ops, vp, LKL_MM_PROJECT_UNMAP, PROJ_VA, 32768, 0, 0, 0);
-    CHECK(e == 0, "UNMAP both granules");
+    CHECK(e == 0, "UNMAP all eight pages");
     CHECK(lkl_mm_vmproj_resident(vp) == res0, "resident pages restored");
-    CHECK(own_acc(pmap, PROJ_VA, 0) == 0xff, "granule 0 gone");
+    CHECK(own_acc(pmap, PROJ_VA, 0) == 0xff, "page 0 gone");
 
     /* 6: release is terminal, leaves nothing and gives the PML4E back to Sony's empty one */
-    e = proj_op(ops, vp, LKL_MM_PROJECT_MAP, PROJ_VA, 16384, 3, 0, 0);
+    e = proj_op(ops, vp, LKL_MM_PROJECT_MAP, PROJ_VA, 4096, 3, 0, 0);
     CHECK(e == 0, "MAP before release");
     e = ops->release(vp, PROJ_MMID);
     CHECK(e == 0, "release");
-    CHECK(own_acc(pmap, PROJ_VA, 0) == 0xff && slot_empty(pmap, PROJ_VA), "release removed the granule and restored the PML4E");
+    CHECK(own_acc(pmap, PROJ_VA, 0) == 0xff && slot_empty(pmap, PROJ_VA), "release removed the page and restored the PML4E");
     CHECK(lkl_mm_vmproj_destroy(vp) == 0, "destroy");
     lkl_printf("ps5: memproj done: %u checks, first failure #%u\n", checks, failed_first);
     return failed_first ? (PS5_MEMSELF_CHECK | (failed_first << 8) | (checks << 16)) : (PS5_MEMSELF_OK | (checks << 16));

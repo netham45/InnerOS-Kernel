@@ -261,19 +261,19 @@ static const char *sig_name(long s)
 	return "SIG?";
 }
 
-/* The quartet kernel's SIGBUS cause counters (/proc/lkl_quartet: sigbus_erange/eopnotsupp/enomem/eio/vm_fault, last addr/cause, shared_mixed, cache_alloc_fallback): one
- * `P3F: quartet <line>` per line, so a SIGBUS loop on the console names its cause.  Missing file (a non-quartet kernel, /proc not mounted) = one `P3F: quartet unavailable(errno)` line. */
-static void dump_quartet(void)
+/* The kernel's SIGBUS cause counters (/proc/lkl_projection: sigbus_erange/eopnotsupp/enomem/eio/vm_fault, last addr/cause, fault classes): one
+ * `P3F: projection <line>` per line, so a SIGBUS loop on the console names its cause.  Missing file (a kernel without CONFIG_LKL_EXT_USER_STATS, /proc not mounted) = one `P3F: projection unavailable(errno)` line. */
+static void dump_projection(void)
 {
 	char buf[1024];
 	struct line l;
 	s64 n;
-	int fd = open_path("/proc/lkl_quartet", 0 /* O_RDONLY */, 0);
+	int fd = open_path("/proc/lkl_projection", 0 /* O_RDONLY */, 0);
 	unsigned i, start = 0;
 
 	if (fd < 0) {
 		l_init(&l);
-		l_str(&l, "P3F: quartet unavailable(");
+		l_str(&l, "P3F: projection unavailable(");
 		l_num(&l, -fd, 10);
 		l_str(&l, ")");
 		l_emit(&l);
@@ -287,7 +287,7 @@ static void dump_quartet(void)
 		if (buf[i] != '\n' && i + 1 < (unsigned)n)
 			continue;
 		l_init(&l);
-		l_str(&l, "P3F: quartet ");
+		l_str(&l, "P3F: projection ");
 		while (start < i + 1 && l.n < 120) {
 			if (buf[start] != '\n')
 				l.b[l.n++] = buf[start];
@@ -331,7 +331,7 @@ static void handler(int sig, void *info, void *uc)
 	if (g[16] == last_rip) {
 		if (++same_rip > 4) {
 			emit("P3F: LOOP the same fault keeps coming back at the same RIP: resume did not take effect");
-			dump_quartet();
+			dump_projection();
 			SC4(NR_reboot, 0xfee1dead, 672274793, 0x4321fedc, 0);
 			for (;;)
 				SC1(NR_pause, 0);

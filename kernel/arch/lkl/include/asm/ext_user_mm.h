@@ -16,11 +16,7 @@ struct lkl_external_task;
 struct task_struct;
 struct vm_area_struct;
 
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-#define LKL_EXT_USER_PROJECT_GRANULE (16UL * 1024)
-#else
 #define LKL_EXT_USER_PROJECT_GRANULE (4UL * 1024)
-#endif
 #define LKL_EXT_USER_LAYOUT_GRANULE (4UL * 1024)
 #define LKL_EXT_USER_GROUP_PAGES 1U
 #define LKL_EXT_USER_MIGRATION_INVALIDATION	(1U << 1)

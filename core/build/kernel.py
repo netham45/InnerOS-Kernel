@@ -165,19 +165,19 @@ def main():
     p.add_argument('--host-mode', choices=('kernel', 'userspace'), default='kernel')
     p.add_argument('--kcflags', default=os.environ.get('KCFLAGS', ''))
     p.add_argument('--containers', action='store_true', help='append config/lkl-containers.fragment (veth/bridge/netfilter/nftables/more cgroup controllers)')
-    p.add_argument('--quartet', action='store_true', help='append config/lkl-ps5.config: usermode quartets, 16 KiB projection granule (LKL_TARGET=ps5 and the quartet-shim test blobs)')
-    p.add_argument('--thp', action='store_true', help='opt-in: also append config/lkl-ps5-thp.config (guest THP; needs --quartet; the core must be built with LKL_PS5_MAP2M, make CORE_THP=1)')
+    p.add_argument('--ps5-kernel', action='store_true', help='append config/lkl-ps5.config: PS5 vmalloc window, counters, scanout contiguity (LKL_TARGET=ps5)')
+    p.add_argument('--thp', action='store_true', help='opt-in: also append config/lkl-ps5-thp.config (guest THP; needs --ps5-kernel; the core must be built with LKL_PS5_MAP2M, make CORE_THP=1)')
     p.add_argument('--smp', action='store_true', help='append config/lkl-smp.fragment (make CORE_SMP=1)')
     p.add_argument('--diag', action='store_true', help='append PS5 hung-task diagnostic config (make CORE_DIAG=1)')
     p.add_argument('--cache', type=Path, default=Path.home() / '.cache/lkl-core/kernel-v1')
     p.add_argument('--cache-gb', type=float, default=12)
     args = p.parse_args()
-    if args.thp and not args.quartet:
-        p.error('--thp needs --quartet')
+    if args.thp and not args.ps5_kernel:
+        p.error('--thp needs --ps5-kernel')
     pin = (ROOT / 'kernel/.upstream').read_text().strip()
     commit, baseline = upstream_config(args.source, pin)
     toolchain, environment = toolchain_identity(args.cc), build_environment()
-    inputs = identity(ROOT, commit, baseline, args.host_mode, args.kcflags, toolchain, environment, args.containers, args.quartet, args.thp, args.smp, args.diag)
+    inputs = identity(ROOT, commit, baseline, args.host_mode, args.kcflags, toolchain, environment, args.containers, args.ps5_kernel, args.thp, args.smp, args.diag)
     if args.identity:
         print(content_key(inputs))
         return
@@ -189,11 +189,11 @@ def main():
         if digest(containers) != inputs['containers_fragment_sha256']:
             raise ValueError('container kernel configuration changed while snapshotting')
         fragment += b'\n' + containers
-    if args.quartet:
-        quartet = (ROOT / 'config/lkl-ps5.config').read_bytes()
-        if digest(quartet) != inputs['quartet_fragment_sha256']:
-            raise ValueError('quartet kernel configuration changed while snapshotting')
-        fragment += b'\n' + quartet
+    if args.ps5_kernel:
+        ps5 = (ROOT / 'config/lkl-ps5.config').read_bytes()
+        if digest(ps5) != inputs['ps5_fragment_sha256']:
+            raise ValueError('PS5 kernel configuration changed while snapshotting')
+        fragment += b'\n' + ps5
     if args.thp:
         thp = (ROOT / 'config/lkl-ps5-thp.config').read_bytes()
         if digest(thp) != inputs['thp_fragment_sha256']:
@@ -228,8 +228,8 @@ def main():
         required = (ROOT / 'config/required-kernel-options.txt').read_text()
         if args.host_mode == 'kernel':
             required += '\nCONFIG_FTRACE_SYSCALLS=y\nCONFIG_STACKTRACE=y\nCONFIG_ARCH_STACKWALK=y\n'
-        if args.quartet:
-            required += '\nCONFIG_LKL_EXT_USER_QUARTET=y\nCONFIG_INPUT_JOYDEV=y\n'      # the PS5 guest's gamepad needs a /dev/input/js* node (Chromium/CEF, Firefox, GLFW enumerate joydev)
+        if args.ps5_kernel:
+            required += '\nCONFIG_LKL_VMALLOC_WINDOW_MB=256\nCONFIG_LKL_EXT_USER_STATS=y\nCONFIG_LKL_PS5_SCANOUT_CONTIG=y\nCONFIG_INPUT_JOYDEV=y\n'      # the PS5 guest's gamepad needs a /dev/input/js* node (Chromium/CEF, Firefox, GLFW enumerate joydev)
         if args.thp:
             required += '\nCONFIG_LKL_EXT_USER_THP=y\nCONFIG_TRANSPARENT_HUGEPAGE=y\n'
         if args.smp:
@@ -245,7 +245,7 @@ def main():
         run(*command, '-j' + args.jobs, 'all')
         export_builtin_metadata(entry, obj)
         (obj / '.lkl-kcflags').write_text(args.kcflags)
-        if inputs != identity(ROOT, commit, baseline, args.host_mode, args.kcflags, toolchain, environment, args.containers, args.quartet, args.thp, args.smp, args.diag):
+        if inputs != identity(ROOT, commit, baseline, args.host_mode, args.kcflags, toolchain, environment, args.containers, args.ps5_kernel, args.thp, args.smp, args.diag):
             raise ValueError('kernel inputs changed during build; cache entry not published')
 
     cache = KernelCache(args.cache, int(args.cache_gb * 1024 ** 3))

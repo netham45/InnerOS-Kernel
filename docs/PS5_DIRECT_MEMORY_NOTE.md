@@ -41,7 +41,7 @@ returned dmem offset into a physical address with a plain table lookup, and map 
   (`0x40c620`, 0x15 entries at `0x10f4aae`+, panics on type >= 0x15), then **`0x8f2d80(pmap, sva, eva, pa, prot, memattr)`** = a pmap function that maps a **physical range** with the
   same PTE construction as `pmap_enter` (V|U, RW from prot&2, NX unless prot&4, bit 58 for X-only, bits 52-55 from prot bits `0x300`/`0xc0`), uses 2 MiB leaves when
   `sva - pa` alignment allows (`blsi … cmp 0x200000`, `0x8f2ee7-0x8f2ef2`), and walks/creates the page-table path itself. No `vm_page` is read.
-  Consequence: the core can map dmem-backed guest RAM into endpoint pmaps WITHOUT descriptors, and (for the free-PA alternative in `docs/PS5_QUARTET_DESIGN.md` 6) map single 16 KiB or smaller PA ranges to arbitrary PAs.
+  Consequence: the core can map dmem-backed guest RAM into endpoint pmaps WITHOUT descriptors, and (for the free-PA alternative in the retired `docs/history/PS5_QUARTET_DESIGN.md` 6) map single 4 KiB or larger PA ranges to arbitrary PAs.
 * Kernel-side CPU access (`dmem_kmap`, strings at `0x103e65f`/`0x1161e6a` have no direct xrefs; `dmem_no_cpu_access_area_*` lock string at `0x1085017`) is **not resolved here**: some areas are NOT
   CPU-accessible, and it is unknown whether the DMAP covers the carve-out. If it does, guest RAM can use `DMAP_BASE + pa` as its kernel VA and needs no `kva_alloc` arena; if it does not,
   map it with the kernel pmap through `0x8f2d80(kernel_pmap, kva, kva+len, pa, 3, WB)` into a `kva_alloc`ed window (the arena size question, Q8, remains).

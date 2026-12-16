@@ -2,9 +2,6 @@
 #include "virtgpu_drv.h"
 
 #include <linux/dma-mapping.h>
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-#include <asm/processor.h>
-#endif
 #include <linux/virtio_dma_buf.h>
 #include <asm/virtgpu_export.h>
 
@@ -73,7 +70,7 @@ static int virtio_gpu_vram_mmap(struct drm_gem_object *obj,
 		return -EPERM;
 	vm_flags_clear(vma, VM_MAYEXEC);
 
-#if defined(CONFIG_LKL_EXT_USER_QUARTET) && defined(LKL_SLEEP_DIAG)
+#ifdef LKL_SLEEP_DIAG
 	/*
 	 * In a diagnostic kernel, report slow uninterruptible waits for the
 	 * MAP_BLOB reply. The proc stack sysctl does not change this wait.
@@ -198,20 +195,8 @@ static int virtio_gpu_vram_map(struct virtio_gpu_object *bo)
 		return -EINVAL;
 
 	spin_lock(&vgdev->host_visible_lock);
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	/*
-	 * The blob is mapped with io_remap_pfn_range() at a VA of colour 0 (lkl_quartet_place_pgoff: a device mapping starts on a granule slot 0) and the
-	 * native projector maps 16 KiB granules whose four window pages are one aligned owner.  A node that starts on any other 4 KiB boundary puts the
-	 * first page's PFN on colour 1..3: every granule is then a PFNMAP/MIXEDMAP mix that cannot be rehomed (-EOPNOTSUPP, SIGBUS: g24 m3bint vkcube,
-	 * `why 6 ... pfn 0x700000021`).  Place every blob on a 16 KiB boundary of the host-visible region.
-	 */
-	ret = drm_mm_insert_node_generic(&vgdev->host_visible_mm, &vram->vram_node,
-					 bo->base.base.size, SZ_16K, 0,
-					 DRM_MM_INSERT_BEST);
-#else
 	ret = drm_mm_insert_node(&vgdev->host_visible_mm, &vram->vram_node,
 				 bo->base.base.size);
-#endif
 	spin_unlock(&vgdev->host_visible_lock);
 
 	if (ret)

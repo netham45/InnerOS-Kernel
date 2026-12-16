@@ -1,9 +1,9 @@
-/* quartet_probe.c: guest-visible semantics of the 16 KiB native granule (docs/PS5_QUARTET_DESIGN.md 5).  Pure Linux ABI, deterministic, self-checking: it must pass on a stock
- * Linux host, on the FreeBSD tiers (4 KiB native, with or without the quartet shim) and on the PS5.  A violated granule invariant shows up as a wrong byte, a missing or
- * spurious fault, or a SIGBUS.  usage: quartet_probe [--shared] ; prints one line per scenario ("ok <name>" / "FAIL <name>: why"), exit 0 = all ok.
- * Scenarios: per-slot permissions inside a granule; partial munmap and re-mmap of a hole; single-slot COW after fork (both directions); mremap by a non-16 KiB shift;
- * different private file sources + anonymous memory inside one granule; brk growth in 4 KiB steps; downward stack growth; a light fork storm; vDSO clock reads;
- * --shared: MAP_SHARED write visibility between two mappings and a forked child (tier 2: an unaligned shared mapping may legitimately fail with EINVAL). */
+/* page_probe.c: guest-visible semantics of independent 4 KiB pages: no operation on one page may change a neighbour inside the same aligned 16 KiB group (the 16 KiB native granule of the Sony host is gone; the guest, the projection ABI and the PS5 user tables are 4 KiB, docs/PS5_OWNED_PAGE_TABLES.md).  Pure Linux ABI, deterministic, self-checking: it must pass on a stock
+ * Linux host, on the FreeBSD tiers and on the PS5.  A violated invariant shows up as a wrong byte, a missing or
+ * spurious fault, or a SIGBUS.  usage: page_probe [--shared] ; prints one line per scenario ("ok <name>" / "FAIL <name>: why"), exit 0 = all ok.
+ * Scenarios: per-page permissions inside a 16 KiB group; partial munmap and re-mmap of a hole; single-page COW after fork (both directions); mremap by a non-16 KiB shift;
+ * different private file sources + anonymous memory inside one group; brk growth in 4 KiB steps; downward stack growth; a light fork storm; vDSO clock reads;
+ * --shared: MAP_SHARED write visibility between two mappings and a forked child. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -363,7 +363,7 @@ static int s_vdso(void)
     return 0;
 }
 
-#define STEP(m) do { fprintf(stderr, "quartet_probe: shared step: %s\n", m); } while (0)
+#define STEP(m) do { fprintf(stderr, "page_probe: shared step: %s\n", m); } while (0)
 
 static int s_shared(void)
 {
@@ -411,7 +411,7 @@ static int s_shared(void)
 }
 
 /* MAP_SHARED regular-file pages that did not come from one aligned cache owner: a 1-byte file (page 0 present, page 1 beyond EOF must SIGBUS), and a file written one
- * page at a time (later pages of the page cache are not slots of one owner) then mapped shared and written through the mapping.  usage: quartet_probe --file-shared DIR */
+ * page at a time then mapped shared and written through the mapping.  usage: page_probe --file-shared DIR */
 static int s_file_shared(const char *dir)
 {
     char a[200], b[200];
@@ -529,6 +529,6 @@ int main(int argc, char **argv)
             printf("ok MAP_SHARED regular-file pages\n");
         }
     }
-    printf("quartet_probe: %s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
+    printf("page_probe: %s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
     return failures ? 1 : 0;
 }

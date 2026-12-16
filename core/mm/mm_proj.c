@@ -21,62 +21,6 @@
 #include "window.h"
 #include "lkl_target.h"
 
-/*
- * Projection trace (test blobs only): with the quartet shim every attach, operation and release is written to the core's log ring as one compact line, so a FreeBSD-VM run of the real
- * Linux quartet kernel (an exec, a fork, a static ELF) yields the exact sequence the PS5 projector will have to follow; tests/core_mm_host.py --ps5 replays such a trace against the
- * Sony pmap model (docs/PS5_P3_MEMORY_SEQUENCE.md).  Lines (hex unless noted, one space apart):
- *   mmt A <mm_id> <pid> <tid>                                       attach (the projector answered the granule)
- *   mmt O <mm_id> <kind> <address> <length> <physical_offset> <prot> <reserved> <rc>   one operation; rc is the signed result in decimal
- *   mmt R <mm_id>                                                   release
- * Defined by -DLKL_QUARTET_SHIM=1 unless -DLKL_MM_TRACE_OFF=1; never present in a production blob.
- */
-#if defined(LKL_QUARTET_SHIM) && !defined(LKL_MM_TRACE_OFF)
-#define LKL_MM_TRACE 1
-static void
-mmt_emit(char kind, int nwords, const lkl_u64 *w, int rc, int with_rc)
-{
-    char line[160];
-    int n = 0, i, k;
-
-    line[n++] = 'm'; line[n++] = 'm'; line[n++] = 't'; line[n++] = ' '; line[n++] = kind;
-    for (i = 0; i < nwords; i++) {
-        line[n++] = ' ';
-        for (k = 60; k > 0 && ((w[i] >> k) & 0xf) == 0; k -= 4)
-            ;
-        for (; k >= 0; k -= 4)
-            line[n++] = "0123456789abcdef"[(w[i] >> k) & 0xf];
-    }
-    if (with_rc) {
-        char dec[12];
-        int d = 0;
-        unsigned u = rc < 0 ? (unsigned)(-rc) : (unsigned)rc;
-
-        line[n++] = ' ';
-        if (rc < 0)
-            line[n++] = '-';
-        do { dec[d++] = (char)('0' + u % 10); u /= 10; } while (u != 0);
-        while (d != 0)
-            line[n++] = dec[--d];
-    }
-    line[n++] = '\n';
-    lkl_host_log_write(line, n);
-}
-static void
-mmt_op(lkl_u64 mm_id, const struct lkl_mm_projection *o, int rc)
-{
-    lkl_u64 w[7] = { mm_id, o->kind, o->address, o->length, o->physical_offset, o->prot, o->reserved };
-
-    mmt_emit('O', 7, w, rc, 1);
-}
-static void
-mmt_ev(char kind, lkl_u64 mm_id, lkl_s32 pid, lkl_s32 tid)
-{
-    lkl_u64 w[3] = { mm_id, (lkl_u64)(lkl_u32)pid, (lkl_u64)(lkl_u32)tid };
-
-    mmt_emit(kind, kind == 'A' ? 3 : 1, w, 0, 0);
-}
-#endif
-
 extern struct lkl_kimports lkl_core_imports __attribute__((visibility("hidden")));
 extern struct lkl_kabi lkl_core_kabi __attribute__((visibility("hidden")));
 /* Linux symbol (kernel/arch/lkl/kernel/ext_user/mm_kernel.inc) */
@@ -192,22 +136,19 @@ lkl_mm_shortage_backoff(void)
     return naps;
 }
 
+static int
+range_ok(lkl_u64 address, lkl_u64 length)
+{
+    return (address & (PAGE_SZ - 1)) == 0 && (length & (PAGE_SZ - 1)) == 0 && length != 0 &&
+           address + length > address && address + length <= USER_MAX;
+}
 
 /*
- * The projection granule.  A target whose native mapping granule exceeds 4 KiB (core/target/<t>/mm_proj_target.inc on the include path; docs/PS5_QUARTET_DESIGN.md) supplies
- * granule_op() and granule_remove_all(); the test-only quartet shim (-DLKL_QUARTET_SHIM=1, mm_proj_quartet_shim.inc) does the same over the 4 KiB pmap.  The constant tests
- * on MM_PROJ_GRANULE are folded away on the 4 KiB targets, whose code is unchanged.
+ * A target that maps through page tables of its own (core/target/<t>/mm_proj_target.inc on the include path: the PS5, docs/PS5_OWNED_PAGE_TABLES.md) defines MM_PROJ_TARGET_HOOKS and
+ * supplies target_op() and target_remove_all(); every other target uses its native pmap (pmap_enter / pmap_remove / pmap_protect).  The native unit is one 4 KiB frame on both.
  */
 #if __has_include("mm_proj_target.inc")
 #include "mm_proj_target.inc"
-#elif defined(LKL_QUARTET_SHIM) && LKL_QUARTET_SHIM
-#include "mm_proj_quartet_shim.inc"
-#else
-#define MM_PROJ_GRANULE LKL_TARGET_PMAP_GRANULE
-static int granule_op(struct lkl_vmproj *vp, const struct lkl_mm_projection *o) __attribute__((unused));
-static int granule_op(struct lkl_vmproj *vp, const struct lkl_mm_projection *o) { (void)vp; (void)o; return -E_INVAL; }
-static void granule_remove_all(struct lkl_vmproj *vp) __attribute__((unused));
-static void granule_remove_all(struct lkl_vmproj *vp) { (void)vp; }
 #endif
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT && !defined(MM_PROJ_TARGET_HOOKS)
 /* FreeBSD VM tiers lack an imported read-only PTE/access walk. Report
@@ -222,7 +163,7 @@ static int target_audit_next(struct lkl_vmproj *vp, lkl_u64 start, lkl_u64 end,
 #endif
 
 #ifndef MM_PROJ_ATTACH_GRANULE
-#define MM_PROJ_ATTACH_GRANULE MM_PROJ_GRANULE
+#define MM_PROJ_ATTACH_GRANULE PAGE_SZ
 #endif
 
 void
@@ -311,7 +252,7 @@ lkl_mm_vmproj_resident(struct lkl_vmproj *vp)
     if (vp->state == ST_ATTACHED && KB->pmap_pm_stats != LKL_KABI_ABSENT) {
         long r = *(volatile long *)(vp->pmap + KB->pmap_pm_stats);     /* pm_stats.resident_count */
 
-        n = (r > 0 ? (lkl_u64)r : 0) * (LKL_TARGET_PMAP_GRANULE / PAGE_SZ);   /* resident_count counts native mapping groups: 1 page per group on the 4 KiB targets */
+        n = r > 0 ? (lkl_u64)r : 0;
     }
 #endif
     OPS->mutex_unlock(vp->lock);
@@ -363,9 +304,6 @@ mm_attach(void *opaque, lkl_u64 mm_id, lkl_s32 pid, lkl_s32 tid, lkl_u64 *granul
             STAT_ADD(attaches, 1);
             STAT_ADD(attached, 1);
             *granule = MM_PROJ_ATTACH_GRANULE;
-#ifdef LKL_MM_TRACE
-            mmt_ev('A', mm_id, pid, tid);
-#endif
         }
     }
     OPS->mutex_unlock(vp->lock);
@@ -378,22 +316,16 @@ mm_attach(void *opaque, lkl_u64 mm_id, lkl_s32 pid, lkl_s32 tid, lkl_u64 *granul
     return err;
 }
 
-static int
-range_ok(lkl_u64 address, lkl_u64 length)
-{
-    return (address & (PAGE_SZ - 1)) == 0 && (length & (PAGE_SZ - 1)) == 0 && length != 0 &&
-           address + length > address && address + length <= USER_MAX;
-}
-
 
 static int
 one_op(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
 {
+#ifdef MM_PROJ_TARGET_HOOKS
+    return target_op(vp, o);
+#else
     lkl_u64 end;
     lkl_u32 prot = o->prot;
 
-    if (MM_PROJ_GRANULE != PAGE_SZ)
-        return granule_op(vp, o);
     if (o->mm_id != vp->mm_id)
         return -E_INVAL;
     if ((prot & ~7u) != 0)
@@ -467,6 +399,7 @@ one_op(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
     default:
         return -E_INVAL;                    /* PARK and anything else */
     }
+#endif
 }
 
 /* Per-op timers (the PS5's lease-phase dump, `ps5: lease: ops`): how long MAP / UNMAP / PROTECT run inside the projector (the lease is held across them).  Off where no stats period is set. */
@@ -524,9 +457,6 @@ mm_project(void *opaque, const struct lkl_mm_projection *ops, lkl_u32 count)
             } else {
                 err = one_op(vp, &ops[i]);
             }
-#ifdef LKL_MM_TRACE
-            mmt_op(vp->mm_id, &ops[i], err);
-#endif
         }
     }
     OPS->mutex_unlock(vp->lock);
@@ -560,9 +490,6 @@ mm_project_checked(void *opaque, const struct lkl_mm_projection *ops,
             } else {
                 err = one_op(vp, &ops[i]);
             }
-#ifdef LKL_MM_TRACE
-            mmt_op(vp->mm_id, &ops[i], err);
-#endif
         }
     }
     OPS->mutex_unlock(vp->lock);
@@ -586,17 +513,15 @@ mm_release(void *opaque, lkl_u64 mm_id)
         err = -E_INVAL;
     } else {
         /* Linux frees the frames after the mm release: leave no native entry behind. */
-        if (MM_PROJ_GRANULE != PAGE_SZ)
-            granule_remove_all(vp);
-        else
-            KI->pmap_remove(vp->pmap, 0, USER_MAX);
+#ifdef MM_PROJ_TARGET_HOOKS
+        target_remove_all(vp);
+#else
+        KI->pmap_remove(vp->pmap, 0, USER_MAX);
+#endif
         vp->pmap = NULL;
         __atomic_store_n(&vp->state, ST_RELEASED, __ATOMIC_RELEASE);
         STAT_ADD(releases, 1);
         STAT_SUB(attached, 1);
-#ifdef LKL_MM_TRACE
-        mmt_ev('R', mm_id, 0, 0);
-#endif
     }
     OPS->mutex_unlock(vp->lock);
     if (err != 0)

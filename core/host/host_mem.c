@@ -8,15 +8,17 @@
  *     lkl_ram_frame[pfn] = { pa, vm_page of the frame, first vm_page of block }
  *
  * The same code runs on the PS5, where the 16 KiB unit is the BSD page
- * (page_block_* is then the memory manager's BSD-backed path).
+ * (page_block_* is then the memory manager's BSD-backed path).  The unit only
+ * matters to the allocator and to release: Linux sees independent 4 KiB frames.
  *
  * KVA. One kva_alloc() reserves RAM + 8 MiB + the target's vmalloc window
- * (+1 page). RAM is mapped contiguously at its base with pmap_qenter;
+ * (+1 page). RAM is mapped contiguously at its base with pmap_qenter (the
+ * PS5: 4 KiB PTEs the core writes itself, LKL_TARGET_KMAP, ps5_kmap.c);
  * Linux's VMALLOC_START is (memory_end + 8 MiB) & ~(8 MiB-1), or the
- * host-provided base for donated RAM. LKL_VMALLOC_WINDOW must equal the
- * target's LKL_TARGET_VMALLOC_RESERVE (4 GiB on FreeBSD, 256 MiB on PS5).
+ * host-provided base for donated RAM. CONFIG_LKL_VMALLOC_WINDOW_MB must equal
+ * the target's LKL_TARGET_VMALLOC_RESERVE (4 GiB on FreeBSD, 256 MiB on PS5).
  * bootmem_init() uses the pointer returned by shmem_mmap() as memory_start.
- * Hosted vmalloc aliases are pmap_qenter/qremove of those same frames.
+ * Hosted vmalloc aliases are maps of those same frames.
  *
  * Ordering.  shmem_init(size) allocates frames (it cannot report failure; a
  * failure makes shmem_mmap return NULL, bootmem BUG_ON()s -> DEAD).
@@ -54,7 +56,7 @@ static u32 ram_donated_v;                   /* the RAM is donated physical memor
 static u64 ram_kva;                         /* donated + DMAP view: the kernel address of RAM byte 0 (the DMAP address of the first donated frame); 0 otherwise */
 #define RAM_IN_RESV (LKL_TARGET_RAM_DONATION ? ram_in_resv : ram_size)
 static u64 ram_in_resv;                     /* bytes of RAM inside the KVA reservation: ram_size, or 0 when RAM is the DMAP */
-static u64 resv_raw;                        /* full kva_alloc range when RAM's mapped base must be aligned (donation or FreeBSD quartet shim) */
+static u64 resv_raw;                        /* full kva_alloc range when RAM's mapped base must be aligned (donation) */
 static u32 ram_mapped, ram_failed;
 static unsigned long *map_bits;            /* 1 bit per page of the reservation: currently mapped */
 
@@ -80,13 +82,14 @@ bits_set(u64 first_page, u64 n, int val)
     }
 }
 
-static void
+static int
 qenter_frames(u64 va, u64 first_frame, u64 n)
 {
-    lki_ptr ma[QENTER_BATCH];
-
     bits_set((va - resv_base) / PAGE_SZ, n, 1);
+    if (LKL_TARGET_KMAP)
+        return lkl_target_kmap_frames(va, &lkl_ram_frame[first_frame], n);
     while (n != 0) {
+        lki_ptr ma[QENTER_BATCH];
         u32 k = n > QENTER_BATCH ? QENTER_BATCH : (u32)n, i;
 
         for (i = 0; i < k; i++)
@@ -96,6 +99,7 @@ qenter_frames(u64 va, u64 first_frame, u64 n)
         first_frame += k;
         n -= k;
     }
+    return 0;
 }
 
 static void
@@ -104,11 +108,13 @@ qremove_range(u64 va, u64 n)
     bits_set((va - resv_base) / PAGE_SZ, n, 0);
     if (ram_donated)
         lkl_target_ram_unmap(va, n * PAGE_SZ);
+    else if (LKL_TARGET_KMAP)
+        lkl_target_kmap_unmap(va, n * PAGE_SZ);
     else
         HK(pmap_qremove)(va, (int)n);
 }
 
-/* Map frames [first_frame, first_frame + n) at va: pmap_qenter of their vm_pages, or (donated RAM) the target's physical-range mapper.  0, or -1 (donated only). */
+/* Map frames [first_frame, first_frame + n) at va: pmap_qenter of their vm_pages (the PS5: the target's own kernel PTEs), or (donated RAM) the target's run mapper.  0, or -1. */
 static int
 map_frames(u64 va, u64 first_frame, u64 n)
 {
@@ -116,8 +122,7 @@ map_frames(u64 va, u64 first_frame, u64 n)
         bits_set((va - resv_base) / PAGE_SZ, n, 1);
         return lkl_target_ram_map(va, first_frame * PAGE_SZ, n * PAGE_SZ);
     }
-    qenter_frames(va, first_frame, n);
-    return 0;
+    return qenter_frames(va, first_frame, n);
 }
 
 static void
@@ -257,7 +262,7 @@ ram_alloc(unsigned long size, int probe_headroom)
      *      reclaimable run whenever the free lists hold no run (vm_page_reclaim_contig -> vm_phys_scan_contig, one full scan per call): 32768 separate
      *      16 KiB requests on a fragmented 512 MiB boot took ~200 s inside the BOOT lease, so ask for 1 MiB and subdivide (the native free is per page).
      *   2. one 16 KiB-aligned block.
-     *   3. four independent 4 KiB pages.  Linux never needs physical contiguity (RAM is mapped page by page with pmap_qenter into one KVA range, the
+     *   3. four independent 4 KiB pages.  Linux never needs physical contiguity (RAM is mapped page by page into one KVA range, the
      *      projection and the frame table are per 4 KiB), so a fragmented guest must not make BOOT cost or fail by the contiguity of its free memory:
      *      every page costs one cheap allocation, no reclaim scan.  The PS5's memory manager refuses a 4 KiB request (its page is 16 KiB), so there this
      *      step fails exactly as the 16 KiB step did before and BOOT fails cleanly.
@@ -386,30 +391,13 @@ ram_alloc(unsigned long size, int probe_headroom)
             goto fail;
         }
         resv_base = (resv_raw + DONATED_KVA_ALIGN - 1) & ~(DONATED_KVA_ALIGN - 1);
-        if (ram_kva == 0 && lkl_target_pt_check_kva(resv_base, ram_size, 0) != 0) {      /* the page-table pool cannot take the arena: BOOT fails cleanly, the kernel does not panic */
-            diag_step = 7;
-            goto fail;
-        }
         return 0;
     }
-#if defined(LKL_QUARTET_SHIM) && LKL_QUARTET_SHIM
-    /* mmap_pages_for_ptes() requires each 16 KiB physical offset to start
-     * at a 16 KiB boundary.  FreeBSD kva_alloc() only guarantees PAGE_SZ:
-     * if RAM byte zero is misaligned, an order-2 per-CPU page still appears
-     * misaligned relative to ARCH_PFN_OFFSET and faults on its vmalloc alias. */
-    resv_raw = HK(kva_alloc)(resv_size + BLOCK_SZ);
-    resv_base = (resv_raw + BLOCK_SZ - 1) & ~(BLOCK_SZ - 1);
-#else
     resv_base = HK(kva_alloc)(resv_size);
-#endif
     if (resv_base == 0) {
         diag_step = 4;
         diag_blocks_done = nblocks;
         goto fail;
-    }
-    if (LKL_TARGET_RAM_DONATION && lkl_target_pt_check_kva(resv_base, ram_size, 0) != 0) {
-        diag_step = 7;
-        goto fail;                              /* release frees the frames and the kva (resv_base is set); step 7 = the page-table pool (6 = a donated take that failed) */
     }
     return 0;
 fail:
@@ -491,24 +479,8 @@ host_op_shmem_mmap(void *addr, unsigned long pg_off, unsigned long size, enum lk
             (unsigned long)va, pg_off, size, (unsigned long)ram_size, ram_mapped, (unsigned long)resv_base, (unsigned long)resv_size);
         return NULL;
     }
-#if defined(LKL_SMP) && LKL_TARGET_RAM_DONATION
-    unsigned pc;
-    int err;
-
-    /* Donated aliases reserve their pages in lkl_target_ram_map(). */
-    pc = 0;
-    if (!ram_donated && lkl_target_pt_claim_kva(va, size, 0, &pc) != 0)
-        return NULL;
-    err = map_frames(va, pg_off / PAGE_SZ, size / PAGE_SZ);
-    lkl_target_pt_drop_kva(pc);
-    if (err != 0)
-        return NULL;
-#else
-    if (LKL_TARGET_RAM_DONATION && lkl_target_pt_check_kva(va, size, 0) != 0)
-        return NULL;                        /* an alias window of RAM: page-table pages from the same pool */
     if (map_frames(va, pg_off / PAGE_SZ, size / PAGE_SZ) != 0)
         return NULL;
-#endif
     return addr;
 }
 
@@ -553,6 +525,8 @@ lkl_host_mem_release(void)
             } else if (run_len != 0) {
                 if (ram_donated)
                     lkl_target_ram_unmap(resv_base + run_start * PAGE_SZ, run_len * PAGE_SZ);
+                else if (LKL_TARGET_KMAP)
+                    lkl_target_kmap_unmap(resv_base + run_start * PAGE_SZ, run_len * PAGE_SZ);
                 else
                     HK(pmap_qremove)(resv_base + run_start * PAGE_SZ, (int)run_len);
                 run_len = 0;
@@ -585,8 +559,6 @@ lkl_host_mem_release(void)
         ram_donated_v = 0;
         resv_raw = 0;
         ram_kva = 0;
-    } else if (resv_raw != 0) {
-        HK(kva_free)(resv_raw, resv_size + BLOCK_SZ);
     } else if (resv_base != 0) {
         HK(kva_free)(resv_base, resv_size);
     }
@@ -695,16 +667,4 @@ host_op_mem_free(void *p)
     if (p == NULL || (resv_base != 0 && (u64)(unsigned long)p == resv_base) || (ram_kva != 0 && (u64)(unsigned long)p == ram_kva))
         return;                             /* ram_kva: RAM addressed through the DMAP (LKL_TARGET_RAM_DONATION): shmem_mmap returned it as _memory_start, it is not a heap object either */
     host_obj_free(p);
-}
-
-unsigned long
-host_op_host_page_size(void)
-{
-#if defined(LKL_QUARTET_SHIM) && LKL_QUARTET_SHIM
-    /* Model PS5's alias granule on the FreeBSD test host as well as its
-     * user-page quartet projection; otherwise vmap failures go untested. */
-    return 16384;
-#else
-    return LKL_TARGET_PMAP_GRANULE;
-#endif
 }

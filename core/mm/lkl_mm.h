@@ -8,7 +8,7 @@
  * what ONE opaque does.  Opaque = struct lkl_vmproj, one per FreeBSD vmspace
  * (one per Linux thread group endpoint); the core's endpoint code creates it.
  *
- *   attach   takes a vmspace reference, reports the projection granule (4 KiB; 16 KiB on the PS5, see below)
+ *   attach   takes a vmspace reference, reports the projection granule: always 4 KiB (one native frame per Linux PTE; the PS5 maps them in page tables the core owns, docs/PS5_OWNED_PAGE_TABLES.md)
  *   project  MAP    pmap_enter(vmspace pmap, va, lkl_ram_frame[off>>12].page, prot)
  *            UNMAP  pmap_remove(va, va+len)
  *            PROTECT pmap_protect(va, va+len, prot)   (prot = what remains allowed)
@@ -33,23 +33,16 @@
 #define LKL_MM_PROJECT_PARK     4u      /* deleted: rejected */
 #define LKL_MM_PROJECT_MAP2M    5u      /* PS5 only: one 2 MiB leaf (docs/PS5_PT_CAPACITY_DESIGN.md L1): address and physical_offset 2 MiB aligned, length 2 MiB, prot uniform R/W/X, reserved = 0.  Not accepted on a target that did not report LKL_MM_GRANULE_F_2M. */
 #define LKL_MM_GRANULE_F_2M     (1ull << 32)    /* ORed into the granule reply of attach: this projector accepts MAP2M (Linux masks it off) */
-#define LKL_MM_PROJECT_MAP_SLOTS 6u      /* complete 16 KiB group, four independent 4 KiB guest physical offsets; see lkl_mm_projection_slots */
-#define LKL_MM_E_LEAF_INELIGIBLE 31             /* EMLINK: MAP2M refused for a PHYSICAL reason (PA run not 2 MiB aligned/contiguous, not donated RAM, the window could not be cleared); nothing installed, resend as 16 KiB groups */
+#define LKL_MM_E_LEAF_INELIGIBLE 31             /* EMLINK: MAP2M refused for a PHYSICAL reason (PA run not 2 MiB aligned/contiguous, not donated RAM, the window could not be cleared); nothing installed, resend as 4 KiB pages */
 
 #define LKL_MM_PROT_READ        1u      /* == LKL_EXT_USER_PROT_* == VM_PROT_READ/WRITE/EXECUTE */
 #define LKL_MM_PROT_WRITE       2u
 #define LKL_MM_PROT_EXEC        4u
 
 /*
- * Granule projection (a target whose native granule exceeds 4 KiB; today the PS5, LKL_TARGET_PMAP_GRANULE 16384, docs/PS5_PORT_PLAN.md 5):
- *   attach reports the granule (Linux accepts 16384 only with CONFIG_LKL_EXT_USER_QUARTET);
- *   MAP     address and physical_offset granule-aligned, length = granule; `reserved` = the slot accesses, nibble i (bits 4i..4i+2) = slot i
- *           (R 1, W 2, X 4, 0 = hole: no user access), reserved == 0 = every slot gets `prot`.  The four frames must be one owner (one descriptor);
- *   UNMAP / PROTECT take any 4 KiB-aligned range and change only the covered slots (per-slot hardware protection, core/target/ps5/mm_pte.c).
+ * MAP is exactly one 4 KiB frame: address and physical_offset 4 KiB aligned, length 4096, prot = the access (R required).  UNMAP / PROTECT take any 4 KiB-aligned range.  There is no
+ * granule, no owner contiguity and no per-slot access word: the frames of neighbouring pages are unrelated.
  */
-#define LKL_MM_SLOT_NIBBLE(a0, a1, a2, a3) \
-    ((lkl_u32)(((a0) & 7u) | (((a1) & 7u) << 4) | (((a2) & 7u) << 8) | (((a3) & 7u) << 12)))
-#define LKL_MM_SLOT_ACCESS(reserved, i)    (((reserved) >> (4u * (i))) & 7u)
 
 struct lkl_mm_projection {
     lkl_u32 kind;
@@ -62,13 +55,6 @@ struct lkl_mm_projection {
     lkl_u64 mm_id;
 };
 _Static_assert(sizeof(struct lkl_mm_projection) == 48, "mirror of struct lkl_ext_user_projection");
-/* A single checked MAP_SLOTS transaction.  Inaccessible slots have offset
- * UINT64_MAX; the header's reserved nibbles give the exact Linux PTE access. */
-struct lkl_mm_projection_slots {
-    struct lkl_mm_projection op;
-    lkl_u64 offsets[4];
-};
-_Static_assert(sizeof(struct lkl_mm_projection_slots) == 80, "mirror of struct lkl_ext_user_projection_slots");
 
 /* ---- ops table registered with Linux (4 slots, mirrored by ext_user.h) ---- */
 struct lkl_mm_ops {

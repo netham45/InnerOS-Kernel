@@ -4,7 +4,7 @@
 
 /*
  * Why shmem returned (or is about to return) an allocation-class error, read out of /proc/lkl_shmem.  Cheap atomic counters plus the caller of the
- * most recent event per cause (printed with %pS), for the guest-side "fbdev-shmem: Failed to setup emulation (ret=-12)" investigation.  Built with CONFIG_LKL_EXT_USER_QUARTET:
+ * most recent event per cause (printed with %pS), for the guest-side "fbdev-shmem: Failed to setup emulation (ret=-12)" investigation.  Built with CONFIG_LKL_EXT_USER_STATS:
  * the counters cost one atomic increment on an error path.
  */
 enum lkl_shmem_cause {

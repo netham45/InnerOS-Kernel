@@ -496,6 +496,7 @@ static void mock_page_block_free(void *m, unsigned long npages)
     pages_live -= (long)npages;
 }
 static void *mock_phys_to_vm_page(unsigned long long pa) { return &mpages[pa >> 12]; }
+static void (*mock_kva_grow_hook)(unsigned long long va, unsigned long long size);   /* the PS5 model: pmap_growkernel leaves page-table pages behind the new KVA */
 static unsigned long long mock_kva_alloc(unsigned long long size)
 {
     void *p = mmap(NULL, size + MOCK_GRANULE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -508,6 +509,8 @@ static unsigned long long mock_kva_alloc(unsigned long long size)
     if (a + size < (unsigned long long)(uintptr_t)p + size + MOCK_GRANULE)
         munmap((void *)(uintptr_t)(a + size), (unsigned long long)(uintptr_t)p + size + MOCK_GRANULE - (a + size));
     kva_live++;
+    if (mock_kva_grow_hook)
+        mock_kva_grow_hook(a, size);
     return a;
 }
 static void mock_kva_free(unsigned long long a, unsigned long long size)

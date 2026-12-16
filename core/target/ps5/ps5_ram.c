@@ -9,6 +9,7 @@
 #include "ps5_adapt.h"
 #include "ps5_ptpool.h"
 #include "ps5_ownpt.h"
+#include "ps5_kmap.h"
 #include "lkl_host.h"
 #include "lkl_keep.h"
 #include "lkl_core_abi.h"
@@ -937,17 +938,51 @@ static void hist_note(ps5_u64 kva, ps5_u64 bytes)
     unlock();
 }
 
-static void kleaf_save(void *kpmap, ps5_u64 va, ps5_u64 bytes);
+static void kleaf_save(ps5_u64 va, ps5_u64 bytes);
 static void kleaf_forget(void);
+
+#define KMAP_BATCH 128u
+
+/* Map the physical run [pa, pa + bytes) at kva (4 KiB aligned) in the kernel pmap, with the core's own page-table writes (ps5_kmap.h): 2 MiB leaves in the KLEAVES view where kva and pa are congruent, 4 KiB PTEs
+ * everywhere else.  0, or -1 with what was mapped left for the caller's unmap. */
+static int map_run(ps5_u64 kva, ps5_u64 pa, ps5_u64 bytes)
+{
+    ps5_u64 pas[KMAP_BATCH];
+
+    if (S.mode == 1 && ((kva - pa) & (LEAF_2M - 1)) == 0)
+        kleaf_save(kva, bytes);                          /* a leaf replaces the PDE of its region: keep the page-table page the kernel already put behind it (see kleaf_remove) */
+    while (bytes != 0) {
+        if (S.mode == 1 && (kva & (LEAF_2M - 1)) == 0 && (pa & (LEAF_2M - 1)) == 0 && bytes >= LEAF_2M) {
+            if (ps5_kmap_leaf2m(kva, pa) != 0)
+                return -1;
+            kva += LEAF_2M;
+            pa += LEAF_2M;
+            bytes -= LEAF_2M;
+        } else {
+            const ps5_u64 region = LEAF_2M - (kva & (LEAF_2M - 1));        /* never across a 2 MiB boundary: the next region may be a leaf */
+            const ps5_u64 left = bytes < region ? bytes : region;
+            const unsigned n = left / PS5_KMAP_PAGE < KMAP_BATCH ? (unsigned)(left / PS5_KMAP_PAGE) : KMAP_BATCH;
+            unsigned i;
+
+            for (i = 0; i < n; i++)
+                pas[i] = pa + (ps5_u64)i * PS5_KMAP_PAGE;
+            if (ps5_kmap_map(kva, pas, n) != 0)
+                return -1;
+            kva += (ps5_u64)n * PS5_KMAP_PAGE;
+            pa += (ps5_u64)n * PS5_KMAP_PAGE;
+            bytes -= (ps5_u64)n * PS5_KMAP_PAGE;
+        }
+    }
+    return 0;
+}
 
 int lkl_target_ram_map(unsigned long long kva, unsigned long long off, unsigned long long bytes)
 {
     ps5_u64 pos = 0, a = off, end = off + bytes;
     unsigned r;
-    void *kpmap = ps5_mm_raw_get()->kernel_pmap;
     int rc = 0;
 
-    if (S.taken == 0 || (kva & (PS5_GROUP_BYTES - 1)) != 0 || (off & (PS5_GROUP_BYTES - 1)) != 0 || (bytes & (PS5_GROUP_BYTES - 1)) != 0 || end > S.taken || bytes == 0)
+    if (S.taken == 0 || (kva & (PS5_KMAP_PAGE - 1)) != 0 || (off & (PS5_KMAP_PAGE - 1)) != 0 || (bytes & (PS5_KMAP_PAGE - 1)) != 0 || end > S.taken || bytes == 0)
         return -1;
     for (r = 0; r < S.n && a < end; r++) {
         const ps5_u64 rs = pos, re = pos + S.runs[r].bytes;
@@ -957,39 +992,11 @@ int lkl_target_ram_map(unsigned long long kva, unsigned long long off, unsigned 
             continue;
         {
             const ps5_u64 lo = a > rs ? a : rs, hi = end < re ? end : re;
-            const ps5_u64 pa_p = S.runs[r].pa + (lo - rs), kva_p = kva + (lo - off);
 
-            const int leaf = S.mode == 1 && ((kva_p - pa_p) & (LEAF_2M - 1)) == 0;   /* only with KLEAVES: the core removes the leaves itself */
-            ps5_u64 done;
-
-#ifdef LKL_SMP
-            ps5_u32 pages = ps5_pt_need(kpmap, kva_p, hi - lo, leaf);
-
-            if (ps5_ptpool_claim(pages) != 0) {
-#else
-            if (ps5_ptpool_check(kpmap, kva_p, hi - lo, leaf) != 0) {
-#endif
+            if (map_run(kva + (lo - off), S.runs[r].pa + (lo - rs), hi - lo) != 0) {
                 rc = -1;
                 break;
             }
-            /* Without leaves the range is handed to the physical-range mapper in pieces below 2 MiB: it only creates a 2 MiB entry for a WHOLE aligned 2 MiB region inside the range it is given, so
-             * a piece of at most 1 MiB can only be mapped with 4 KiB-PTE groups, the form the console already ran (ramtest, boot on donated frames). */
-            if (leaf)
-                kleaf_save(kpmap, kva_p, hi - lo);       /* the mapper overwrites the PDEs of whole 2 MiB regions: keep the page-table pages the kernel already put behind them (see kleaf_remove) */
-            for (done = 0; done < hi - lo; ) {
-                const ps5_u64 piece = leaf ? hi - lo : ((hi - lo) - done > PS5_NOLEAF_PIECE ? PS5_NOLEAF_PIECE : (hi - lo) - done);
-
-                if (ps5_mm_map_pa(kpmap, kva_p + done, piece, pa_p + done, PS5_ACC_R | PS5_ACC_W, PS5_MEMATTR_WB) != 0) {
-                    rc = -1;
-                    break;
-                }
-                done += piece;
-            }
-#ifdef LKL_SMP
-            ps5_ptpool_drop(pages);
-#endif
-            if (rc != 0)
-                break;
 #ifdef LKL_SMP
             __atomic_add_fetch(&S.st.maps, 1, __ATOMIC_RELAXED);
 #else
@@ -1004,28 +1011,33 @@ int lkl_target_ram_map(unsigned long long kva, unsigned long long off, unsigned 
     return rc;
 }
 
+/* Map nframes frames by their own physical addresses (RAM that is not donated: the guest's frames come from the page allocator, in any order).  0, or -1 with the pages already mapped left for the caller's unmap. */
+int lkl_target_kmap_frames(unsigned long long kva, const struct lkl_ram_frame *f, unsigned long n)
+{
+    ps5_u64 pas[KMAP_BATCH];
+
+    while (n != 0) {
+        const unsigned k = n < KMAP_BATCH ? (unsigned)n : KMAP_BATCH;
+        unsigned i;
+
+        for (i = 0; i < k; i++)
+            pas[i] = f[i].pa;
+        if (ps5_kmap_map(kva, pas, k) != 0)
+            return -1;
+        kva += (ps5_u64)k * PS5_KMAP_PAGE;
+        f += k;
+        n -= k;
+    }
+    return 0;
+}
+
+void lkl_target_kmap_unmap(unsigned long long kva, unsigned long long bytes)
+{
+    (void)ps5_kmap_unmap(kva, bytes);
+}
+
 /* ---- kernel-pmap views: manual 2 MiB leaf removal (KLEAVES) and the DMAP (mode 2) -------------------------------------------------------------------- */
 
-/* Pointer to the page-directory entry of a KERNEL va, or 0 (no PML4/PDP entry, or a 1 GiB leaf).  Read-only walk through the DMAP like mm_pte.c's. */
-static volatile ps5_u64 *kpde_locate(void *kpmap, ps5_u64 va)
-{
-    const struct ps5_mm_raw *r = ps5_mm_raw_get();
-    volatile ps5_u64 *pml4, *pdp, *pd;
-    ps5_u64 e;
-
-    pml4 = *(volatile ps5_u64 *const *)((char *)kpmap + PS5_PMAP_PML4);
-    if (pml4 == 0)
-        return 0;
-    e = ld(&pml4[(va >> 39) & 0x1ff]);
-    if ((e & PS5_PTE_SEEN) == 0)
-        return 0;
-    pdp = (volatile ps5_u64 *)r->dmap(e & PS5_PTE_FRAME);
-    e = ld(&pdp[(va >> 30) & 0x1ff]);
-    if ((e & PS5_PTE_SEEN) == 0 || (e & PS5_PTE_PS))
-        return 0;
-    pd = (volatile ps5_u64 *)r->dmap(e & PS5_PTE_FRAME);
-    return &pd[(va >> 21) & 0x1ff];
-}
 
 /* Is [pa, pa + 2 MiB) inside a donated run? (the only physical memory the core may unmap by hand) */
 static int pa_in_runs(ps5_u64 pa, ps5_u64 bytes)
@@ -1038,7 +1050,7 @@ static int pa_in_runs(ps5_u64 pa, ps5_u64 bytes)
     return 0;
 }
 
-/* The page-table pages that stood behind the arena's 2 MiB regions before the leaf mapper replaced their PDEs (index = 2 MiB region from the first saved region; 0 = nothing to restore: the PDE was
+/* The page-table pages that stood behind the arena's 2 MiB regions before a leaf replaced their PDEs (index = 2 MiB region from the first saved region; 0 = nothing to restore: the PDE was
  * empty already, e.g. orphaned by an earlier core, or the arena is larger than the table). */
 #define PS5_SV_PDES 8192u                       /* 16 GiB of arena */
 static ps5_u64 sv_pde[PS5_SV_PDES];
@@ -1055,14 +1067,14 @@ static void kleaf_forget(void)
     sv_base = 0;
 }
 
-static void kleaf_save(void *kpmap, ps5_u64 va, ps5_u64 bytes)
+static void kleaf_save(ps5_u64 va, ps5_u64 bytes)
 {
     ps5_u64 a = (va + LEAF_2M - 1) & ~(LEAF_2M - 1);
 
     if (sv_used == 0)
         sv_base = a;
     for (; a + LEAF_2M <= va + bytes; a += LEAF_2M) {
-        volatile ps5_u64 *pde = kpde_locate(kpmap, a);
+        volatile ps5_u64 *pde = ps5_kmap_pde(a);
         const ps5_u64 idx = (a - sv_base) >> 21;
         ps5_u64 e;
 
@@ -1075,7 +1087,7 @@ static void kleaf_save(void *kpmap, ps5_u64 va, ps5_u64 bytes)
     }
 }
 
-static ps5_u64 kleaf_take(ps5_u64 va)
+static ps5_u64 kleaf_saved(ps5_u64 va, int consume)
 {
     const ps5_u64 idx = (va - sv_base) >> 21;
     ps5_u64 e;
@@ -1083,74 +1095,54 @@ static ps5_u64 kleaf_take(ps5_u64 va)
     if (sv_used == 0 || va < sv_base || idx >= PS5_SV_PDES)
         return 0;
     e = sv_pde[idx];
-    sv_pde[idx] = 0;
+    if (consume)
+        sv_pde[idx] = 0;
     return e;
 }
 
-/*
- * Remove one 2 MiB leaf the physical-range mapper made in the kernel pmap.  Sony's pmap_remove cannot (pmap_remove_kernel_pde panics when the kernel pmap's page-table-page tree holds no page for
- * the PDE, and the mapper never keeps one).  What 0x8e4ef0 does for a leaf, minus that call: xchg the PDE to 0, resident_count -= 128 groups (`add [pmap+0x50], -0x80`, 0x8e4f84), wired count -= 128 only
- * when the PDE carries the wired bit 0x800 (0x8e4f4c; ours never does), invalidate the address.  The kernel-VA tail (0x8e51aa: `shr rax, 0x2f; jne return`) does no page-table-page accounting
- * for kernel addresses.  Only a PDE that is a leaf (PS) whose frame lies inside a donated run is touched; anything else is left alone and reported.  0 = removed, 1 = not a leaf of ours.
- */
-static int kleaf_remove(void *kpmap, ps5_u64 va)
+static int pa_in_leaf(ps5_u64 pa)
 {
-    const struct ps5_mm_raw *r = ps5_mm_raw_get();
-    volatile ps5_u64 *pde = kpde_locate(kpmap, va);
-    ps5_u64 old;
-    int e = 1;
+    return pa_in_runs(pa, LEAF_2M);
+}
 
-    if (pde == 0)
+/*
+ * Remove one 2 MiB leaf the core installed in the kernel pmap (ps5_kmap_leaf2m).  The core owns the PDE it wrote: it puts the kernel's own page-table page back (pmap_growkernel pre-creates one per 2 MiB of
+ * kernel VA, and kernel_map still believes the range has them; once the window is freed the kernel hands the range to anyone, and the first 4 KiB pmap_enter there on an EMPTY PDE is Sony's "pmap_enter:
+ * invalid page directory va=%#lx" panic, 0x8e7c50 -> 0x8e81ba, taken for every kernel VA) and invalidates the region on every CPU.  The core never made Sony account for the leaf (no resident_count, no
+ * wire count), so it takes nothing back.  Only a PDE that is a leaf (PS) whose frame lies inside a donated run is touched; anything else is left alone and reported.  0 = removed, 1 = not a leaf of ours.
+ */
+static int kleaf_remove(ps5_u64 va)
+{
+    if (ps5_kmap_leaf_restore(va, kleaf_saved(va, 0), pa_in_leaf) != 0)
         return 1;
-    r->mtx_lock((char *)kpmap + PS5_PMAP_LOCK_WORD, 0, 0, 0);
-    old = ld(pde);
-    if ((old & PS5_PTE_V) != 0 && (old & PS5_PTE_PS) != 0 && pa_in_runs(old & LEAF_2M_FRAME, LEAF_2M)) {
-        /* Not 0: the kernel's own page-table page was behind this PDE before the mapper overwrote it (pmap_growkernel pre-creates one per 2 MiB of kernel VA, and kernel_map still believes the range
-         * has them).  Once the window is freed the kernel hands the range to anyone, and the first 4 KiB pmap_enter there on an EMPTY PDE is Sony's "pmap_enter: invalid page directory va=%#lx"
-         * panic (0x8e7c50 -> 0x8e81ba, taken for every kernel VA, va >> 47 != 0).  So the original PDE goes back (the page is still empty: the leaf replaced it before anything was entered). */
-        (void)__atomic_exchange_n((volatile u64a *)pde, kleaf_take(va), __ATOMIC_SEQ_CST);
-        __atomic_sub_fetch((volatile u64a *)((char *)kpmap + resident_count_off), resident_count_per_large_page, __ATOMIC_RELAXED);
-        r->invalidate_4k(kpmap, va);
-        e = 0;
-    }
-    r->mtx_unlock((char *)kpmap + PS5_PMAP_LOCK_WORD, 0, 0, 0);
-    return e;
+    (void)kleaf_saved(va, 1);
+    return 0;
 }
 
 void lkl_target_ram_unmap(unsigned long long kva, unsigned long long bytes)
 {
-    void *kpmap = ps5_mm_raw_get()->kernel_pmap;
-    const ps5_u64 chunk = 1ull << 30;           /* one pmap lock hold per GiB */
     ps5_u64 end = kva + bytes;
 
     if (S.mode == 1) {
-        /* 2 MiB leaves may exist in the whole 2 MiB regions of the range: take those out by hand, hand everything else (heads, tails, 4 KiB groups) to pmap_remove */
-        ps5_u64 span = kva, a = kva & ~(LEAF_2M - 1);
+        /* 2 MiB leaves may exist in the whole 2 MiB regions of the range: take those out by hand; heads, tails and 4 KiB pages are PTEs */
+        ps5_u64 span = kva, a = (kva + LEAF_2M - 1) & ~(LEAF_2M - 1);
 
-        if (a < kva)
-            a += LEAF_2M;
         for (; a + LEAF_2M <= end; a += LEAF_2M) {
-            if (kleaf_remove(kpmap, a) == 0) {
+            if (kleaf_remove(a) == 0) {
                 if (a > span)
-                    (void)ps5_mm_remove(kpmap, span, a);          /* the 4 KiB groups before this leaf */
+                    (void)ps5_kmap_unmap(span, a - span);          /* the 4 KiB pages before this leaf */
                 span = a + LEAF_2M;
                 PS5_STAT_INC(S.st.unmaps);
             }
         }
         if (span < end) {
-            (void)ps5_mm_remove(kpmap, span, end);
+            (void)ps5_kmap_unmap(span, end - span);
             PS5_STAT_INC(S.st.unmaps);
         }
         return;
     }
-    while (bytes != 0) {
-        const ps5_u64 n = bytes < chunk ? bytes : chunk;
-
-        (void)ps5_mm_remove(kpmap, kva, kva + n);
-        kva += n;
-        bytes -= n;
-        PS5_STAT_INC(S.st.unmaps);
-    }
+    (void)ps5_kmap_unmap(kva, bytes);
+    PS5_STAT_INC(S.st.unmaps);
 }
 
 /*

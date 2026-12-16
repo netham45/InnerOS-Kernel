@@ -20,11 +20,6 @@ static void *io_mem_alloc_compound(struct page **pages, int nr_pages,
 	int i, order;
 	order = get_order(size);
 
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	/* Native mappings require a 16 KiB-aligned owner even for a short
-	 * ring: its four PTE slots must name one contiguous physical block. */
-	order = max(order, 2);
-#endif
 	if (order > MAX_PAGE_ORDER)
 		return ERR_PTR(-ENOMEM);
 	if (order)
@@ -40,7 +35,6 @@ static void *io_mem_alloc_compound(struct page **pages, int nr_pages,
 	return page_address(page);
 }
 
-#ifndef CONFIG_LKL_EXT_USER_QUARTET
 static void *io_mem_alloc_single(struct page **pages, int nr_pages, size_t size,
 				 gfp_t gfp)
 {
@@ -61,7 +55,6 @@ err:
 		put_page(pages[i]);
 	return ERR_PTR(-ENOMEM);
 }
-#endif
 
 void *io_pages_map(struct page ***out_pages, unsigned short *npages,
 		   size_t size)
@@ -77,10 +70,8 @@ void *io_pages_map(struct page ***out_pages, unsigned short *npages,
 		return ERR_PTR(-ENOMEM);
 
 	ret = io_mem_alloc_compound(pages, nr_pages, size, gfp);
-#ifndef CONFIG_LKL_EXT_USER_QUARTET
 	if (IS_ERR(ret))
 		ret = io_mem_alloc_single(pages, nr_pages, size, gfp);
-#endif
 	if (!IS_ERR(ret)) {
 		*out_pages = pages;
 		*npages = nr_pages;

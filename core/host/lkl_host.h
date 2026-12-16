@@ -221,12 +221,14 @@ int lkl_host_ram_group_single(unsigned long group);
 extern struct lkl_ram_frame *lkl_ram_frame;      /* [lkl_ram_nframes], indexed by pfn - first pfn */
 extern unsigned long lkl_ram_nframes;
 
-/* Donated RAM (LKL_TARGET_RAM_DONATION; implemented by the target, never referenced when the constant is 0).  Frames of donated RAM have page == NULL (no vm_page exists):
- * every group is a physically contiguous, 16 KiB-aligned owner by construction. */
+/* Donated RAM (LKL_TARGET_RAM_DONATION; implemented by the target, never referenced when the constant is 0).  Frames of donated RAM have page == NULL (no vm_page exists). */
 int  lkl_target_ram_have(unsigned long bytes);                                                         /* donated, unused RAM covers `bytes` */
 int  lkl_target_ram_take(unsigned long bytes, struct lkl_ram_frame *f, unsigned long nframes);         /* claim it, fill pa/page for the nframes frames: 0, or -1 with nothing claimed */
-int  lkl_target_ram_map(unsigned long long kva, unsigned long long off, unsigned long long bytes);     /* map RAM bytes [off, off+bytes) RW write-back at kva (16 KiB aligned): 0 or -1 */
+int  lkl_target_ram_map(unsigned long long kva, unsigned long long off, unsigned long long bytes);     /* map RAM bytes [off, off+bytes) RW write-back at kva (4 KiB aligned): 0 or -1 */
 void lkl_target_ram_unmap(unsigned long long kva, unsigned long long bytes);                            /* remove such a mapping */
+/* LKL_TARGET_KMAP (implemented by the target, never referenced when the constant is 0): the 4 KiB kernel aliases of RAM frames that are not donated (hosted vmalloc, per-CPU data, RAM from the page allocator). */
+int  lkl_target_kmap_frames(unsigned long long kva, const struct lkl_ram_frame *f, unsigned long n);     /* map the n frames' pages (their pa) RW write-back at kva (4 KiB aligned): 0, or -1 with the pages already mapped left for the caller's unmap */
+void lkl_target_kmap_unmap(unsigned long long kva, unsigned long long bytes);                            /* remove such a mapping (every CPU invalidated before it returns) */
 void lkl_target_stats_line(void);                                                                     /* LKL_TARGET_STATS_PERIOD_NS != 0: one counters-only ring line (no lease/locks taken, no kernel memory read) */
 void lkl_target_boot_ledger(unsigned long long now_ns);                                                    /* LKL_TARGET_BOOT_LEDGER: the first 3 s of the guest's tick programming: cumulative-counter ring lines every 50 ms (no lock, no kernel memory read) */
 int  lkl_target_pt_check_kva(unsigned long long kva, unsigned long long bytes, int leaf);                 /* LKL_TARGET_RAM_DONATION: may [kva, kva+bytes) of the kernel pmap be mapped without risking the page-table pool? (leaf: with 2 MiB leaves) 0 ok, -1 refuse */

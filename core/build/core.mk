@@ -10,7 +10,7 @@ ifneq ($(filter $(LKL_TARGET),freebsd ps5),$(LKL_TARGET))
 $(error LKL_TARGET must be freebsd or ps5)
 endif
 CORE_BUILD ?= $(if $(strip $(CORE_VERSION)),build/core-$(CORE_VERSION)$(if $(filter 1,$(LKL_CORE_TEST)),-test),$(if $(filter 1,$(LKL_CORE_TEST)),build/core-test,build/core))$(if $(filter ps5,$(LKL_TARGET)),-ps5)$(if $(filter 1,$(CORE_SMP)),-smp)
-CORE_KERNEL_BUILD ?= $(if $(strip $(CORE_VERSION)),build/core-kernel-$(CORE_VERSION),build/core)$(if $(filter 1,$(CORE_QUARTET)),-quartet)$(if $(filter 1,$(CORE_THP)),-thp)$(if $(filter 1,$(CORE_SMP)),-smp)
+CORE_KERNEL_BUILD ?= $(if $(strip $(CORE_VERSION)),build/core-kernel-$(CORE_VERSION),build/core)$(if $(filter 1,$(CORE_PS5_KERNEL)),-ps5)$(if $(filter 1,$(CORE_THP)),-thp)$(if $(filter 1,$(CORE_SMP)),-smp)
 CORE_CONTAINER_IMAGE ?= localhost/lklfb-ps5-build:latest
 CORE_CC ?= gcc
 CORE_LD ?= ld
@@ -20,16 +20,13 @@ CORE_LKL_SOURCE ?= vendor/lkl
 CORE_JOBS ?= 2
 CORE_KERNEL_CACHE ?= $(HOME)/.cache/lkl-core/kernel-v1
 CORE_KERNEL_CACHE_GB ?= 12
-# Quartet kernel (docs/PS5_QUARTET_DESIGN.md): the 16 KiB-granule projection kernel.  Implied by LKL_TARGET=ps5.  CORE_QUARTET_SHIM=1 builds a TEST-ONLY FreeBSD-target
-# blob whose projector enforces the quartet invariant over the 4 KiB pmap (core/mm/mm_proj_quartet_shim.inc) so the FreeBSD VM tiers can run the quartet kernel.
-CORE_QUARTET_SHIM ?= 0
-CORE_MM_TRACE_OFF ?= 0             # 1: suppress the test-only shim's per-projection mmt log while measuring timing
-CORE_QUARTET ?= $(if $(or $(filter ps5,$(LKL_TARGET)),$(filter 1,$(CORE_QUARTET_SHIM))),1,0)
+# PS5 kernel (config/lkl-ps5.config: 256 MiB vmalloc window, /proc counters, scanout contiguity).  Implied by LKL_TARGET=ps5; the kernel is stock 4 KiB either way.
+CORE_PS5_KERNEL ?= $(if $(filter ps5,$(LKL_TARGET)),1,0)
 # Opt-in PS5 guest THP (docs/PS5_PT_CAPACITY_DESIGN.md L1): the kernel gets config/lkl-ps5-thp.config AND the core defines LKL_PS5_MAP2M (2 MiB leaf capability); both or neither (pack.py enforces it). Default OFF.
 CORE_THP ?= 0
 ifeq ($(CORE_THP),1)
-ifneq ($(CORE_QUARTET),1)
-$(error CORE_THP=1 needs the quartet kernel (LKL_TARGET=ps5))
+ifneq ($(CORE_PS5_KERNEL),1)
+$(error CORE_THP=1 needs the PS5 kernel (LKL_TARGET=ps5))
 endif
 endif
 CORE_CONTAINERS ?= 0              # 1: kernel gets config/lkl-containers.fragment (container blob; default off)
@@ -43,7 +40,7 @@ CORE_KCFLAGS = $(KCFLAGS)$(if $(and $(filter ps5,$(LKL_TARGET)),$(filter 1,$(COR
 LKL_CORE_TEST ?= 0
 # Keep debug symbols and assertions in test/diagnostic builds only.
 CORE_DEBUG_CFLAGS = $(if $(filter 1,$(LKL_CORE_TEST) $(CORE_DIAG)),-g,-g0 -DNDEBUG)
-CORE_CFLAGS = $(if $(filter 1,$(CORE_QUARTET_SHIM)),-DLKL_QUARTET_SHIM=1) $(if $(filter 1,$(CORE_MM_TRACE_OFF)),-DLKL_MM_TRACE_OFF=1) -O2 $(CORE_DEBUG_CFLAGS) -std=gnu11 -ffreestanding -fno-builtin \
+CORE_CFLAGS = -O2 $(CORE_DEBUG_CFLAGS) -std=gnu11 -ffreestanding -fno-builtin \
 	-fno-tree-loop-distribute-patterns -fno-stack-protector -fvisibility=hidden \
 	-fPIC -mno-red-zone -mno-mmx -mno-sse -mno-sse2 -mno-avx \
 	-msoft-float -fno-asynchronous-unwind-tables -fno-unwind-tables \
@@ -100,6 +97,7 @@ CORE_SOURCES += core/target/ps5/entry_ps5.S core/target/ps5/ps5_fw.c
 CORE_SOURCES += core/target/ps5/ps5_mm_adapt.c core/target/ps5/mm_pte.c core/target/ps5/ps5_mm_selftest.c core/target/ps5/ps5_ram.c core/target/ps5/ps5_ptpool.c core/target/ps5/ps5_lease_stats.c core/target/ps5/ps5_ram_selftest.c core/target/ps5/ps5_cfi.c core/target/ps5/ps5_exit.c core/target/ps5/ps5_blkprobe.c core/target/ps5/ps5_sig_scratch.c core/target/ps5/ps5_proctest.c core/target/ps5/ps5_ad_wait.c core/target/ps5/ps5_ad_thread2.c core/target/ps5/ps5_ad_thread1.c core/target/ps5/ps5_ad_fpu.c core/target/ps5/ps5_ad_signal.c core/target/ps5/ps5_ad_fdnet.c core/target/ps5/ps5_ad_bridgenet.c core/target/ps5/ps5_ad_shmkq.c
 CORE_SOURCES += core/target/ps5/ps5_ad_shmmap.c
 CORE_SOURCES += core/target/ps5/ps5_ownpt.c                                                   # page tables the core owns under a user pmap (the endpoint projector, RAMMAP windows, the signal scratch): docs/PS5_OWNED_PAGE_TABLES.md
+CORE_SOURCES += core/target/ps5/ps5_kmap.c                                                    # the core's own 4 KiB kernel-pmap mappings of guest frames (hosted vmalloc, the donated arena): docs/PS5_OWNED_PAGE_TABLES.md
 CORE_SOURCES += core/target/ps5/ps5_ad_gdt.c core/target/ps5/ps5_ad_ldt.c                 # i386 guests: update_gdt_fsbase/gsbase (TLS bases) and ldt_set (the ELF32 code alias, modify_ldt): docs/ps5_p3/i386.md
 CORE_SOURCES += core/target/ps5/ps5_epladder.c
 CORE_SOURCES += core/target/ps5/ps5_netprobe.c
@@ -123,7 +121,7 @@ CORE_BUILDER = python3 core/build/build.py --build '$(CORE_BUILD)' \
 	--kernel-build '$(CORE_KERNEL_BUILD)' --source '$(CORE_LKL_SOURCE)' \
 	--jobs '$(CORE_JOBS)' --cc '$(CORE_CC)' --ld '$(CORE_LD)' \
 	--objcopy '$(CORE_OBJCOPY)' --objdump '$(CORE_OBJDUMP)' \
-	--core-test '$(LKL_CORE_TEST)' --image '$(CORE_CONTAINER_IMAGE)' --kcflags='$(KCFLAGS)' --version='$(CORE_VERSION)' --lkl-target '$(LKL_TARGET)' --quartet '$(CORE_QUARTET)' --quartet-shim '$(CORE_QUARTET_SHIM)' --thp '$(CORE_THP)' --ps5-stages '$(PS5_CORE_STAGES)' --ps5-extra-cflags='$(PS5_EXTRA_CFLAGS)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) \
+	--core-test '$(LKL_CORE_TEST)' --image '$(CORE_CONTAINER_IMAGE)' --kcflags='$(KCFLAGS)' --version='$(CORE_VERSION)' --lkl-target '$(LKL_TARGET)' --ps5-kernel '$(CORE_PS5_KERNEL)' --thp '$(CORE_THP)' --ps5-stages '$(PS5_CORE_STAGES)' --ps5-extra-cflags='$(PS5_EXTRA_CFLAGS)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) \
 	--smp '$(CORE_SMP)' --diag '$(CORE_DIAG)' \
 	--cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
 CORE_PRIVATE_BUILDER = python3 core/build/private.py --name '$(PRIVATE)' \
@@ -180,7 +178,7 @@ $(CORE_OBJECTS): $(CORE_BUILD)/.flags
 core-kernel:
 	$(CORE_BUILDER) --target core-kernel-native
 
-core-kernel-args = --output $(CORE_KERNEL_BUILD) --source $(CORE_LKL_SOURCE) --jobs $(CORE_JOBS) --cc $(CORE_CC) --kcflags='$(CORE_KCFLAGS)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) $(if $(filter 1,$(CORE_QUARTET)),--quartet) $(if $(filter 1,$(CORE_THP)),--thp) $(if $(filter 1,$(CORE_SMP)),--smp) $(if $(filter 1,$(CORE_DIAG)),--diag) --cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
+core-kernel-args = --output $(CORE_KERNEL_BUILD) --source $(CORE_LKL_SOURCE) --jobs $(CORE_JOBS) --cc $(CORE_CC) --kcflags='$(CORE_KCFLAGS)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) $(if $(filter 1,$(CORE_PS5_KERNEL)),--ps5-kernel) $(if $(filter 1,$(CORE_THP)),--thp) $(if $(filter 1,$(CORE_SMP)),--smp) $(if $(filter 1,$(CORE_DIAG)),--diag) --cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
 
 .PHONY: core-kernel-identity
 core-kernel-identity:

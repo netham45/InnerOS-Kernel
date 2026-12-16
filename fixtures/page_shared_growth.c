@@ -56,7 +56,7 @@ static long swap_free_kb(void)
 
 static int swap_probe(void)
 {
-    int file = memfd_create("quartet-swap", 0);
+    int file = memfd_create("page-swap", 0);
     int child_ready[2], parent_ready[2], status = 0;
     unsigned char *view;
     long free_before, free_after;
@@ -124,7 +124,7 @@ static int swap_probe(void)
         waitpid(child, &status, 0) != child ||
         !WIFEXITED(status) || WEXITSTATUS(status))
         fail = 1;
-    printf("quartet_shared_swap: %s swap_free=%ld/%ld\n",
+    printf("page_shared_swap: %s swap_free=%ld/%ld\n",
            fail ? "FAIL" : "PASS", free_before, free_after);
     munmap(view, 4 * PAGE);
     close(file);
@@ -154,7 +154,7 @@ static void wait_until(atomic_int *word, int minimum)
 
 static void *fault_worker(void *unused)
 {
-    int fragmented = getenv("QUARTET_SHARED_HOLE") != NULL;
+    int fragmented = getenv("PAGE_SHARED_HOLE") != NULL;
     (void)unused;
     atomic_fetch_add(&ctl->ready, 1);
     wake_futex(&ctl->ready, 1);
@@ -210,14 +210,14 @@ int main(void)
     void *fillers[ROUNDS] = {};
     int rc = 0, status;
     unsigned char byte = 0x50;
-    int fragmented = getenv("QUARTET_SHARED_HOLE") != NULL;
-    int file_cache = getenv("QUARTET_FILE_CACHE") != NULL;
+    int fragmented = getenv("PAGE_SHARED_HOLE") != NULL;
+    int file_cache = getenv("PAGE_FILE_CACHE") != NULL;
     long long elapsed_ms;
 
-    if (getenv("QUARTET_SHARED_SWAP"))
+    if (getenv("PAGE_SHARED_SWAP"))
         return swap_probe();
     if (file_cache) {
-        char path[] = "/tmp/quartet-shared-cache.XXXXXX";
+        char path[] = "/tmp/page-shared-cache.XXXXXX";
 
         fd = mkstemp(path);
         if (fd >= 0 && unlink(path))
@@ -360,7 +360,7 @@ int main(void)
     elapsed_ms = (long long)(end.tv_sec - begin.tv_sec) * 1000 +
                  (end.tv_nsec - begin.tv_nsec) / 1000000;
     rc |= elapsed_ms > 5000;
-    printf("quartet_shared_rehome: %s elapsed_ms=%lld processes=%d workers=%d rounds=%d data_failed=%d time_failed=%d file_cache=%d\n",
+    printf("page_shared_growth: %s elapsed_ms=%lld processes=%d workers=%d rounds=%d data_failed=%d time_failed=%d file_cache=%d\n",
            rc ? "FAIL" : "PASS",
            elapsed_ms, PROCESSES, PROCESSES * WORKERS, ROUNDS,
            atomic_load(&ctl->failed), elapsed_ms > 5000, file_cache);

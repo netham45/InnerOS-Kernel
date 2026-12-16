@@ -14,9 +14,6 @@
 
 #include <asm/ext_user.h>
 #include <asm/host_ops.h>
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-#include <asm/ext_user_mm.h>
-#endif
 #include <asm/lkl_vdso32_bridge.h>
 #include <asm/page.h>
 #include <asm/vdso.h>
@@ -268,24 +265,10 @@ u64 lkl_tsc_cycles_to_ns(u64 cycles)
 int __init lkl_vdso_time_init(void)
 {
 	void *address;
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	struct page *owner;
-	unsigned int i;
-#endif
 
 	BUILD_BUG_ON(LKL_VVAR_DATA_OFFSET +
 		     sizeof(struct vdso_data) * CS_BASES > PAGE_SIZE);
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	owner = alloc_pages(GFP_KERNEL | __GFP_ZERO, 2);
-	if (!owner)
-		return -ENOMEM;
-	split_page(owner, 2);
-	lkl_vvar_page = owner;
-	for (i = 1; i < 4; i++)
-		put_page(owner + i);
-#else
 	lkl_vvar_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
-#endif
 	if (!lkl_vvar_page)
 		return -ENOMEM;
 	address = page_address(lkl_vvar_page);
@@ -343,12 +326,7 @@ int __init init_vdso_image(const struct vdso_image *image)
 	    image->sym_vvar_page != image->sym_vvar_start ||
 	    image->sym_timens_page != -(long)PAGE_SIZE)
 		return -EINVAL;
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	destination = alloc_pages_exact(ALIGN(image->size,
-		LKL_EXT_USER_PROJECT_GRANULE), GFP_KERNEL | __GFP_ZERO);
-#else
 	destination = alloc_pages_exact(image->size, GFP_KERNEL | __GFP_ZERO);
-#endif
 	if (!destination)
 		return -ENOMEM;
 #ifdef CONFIG_COMPAT
@@ -497,9 +475,6 @@ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
 	struct mm_struct *mm = current->mm;
 	struct vm_area_struct *vma;
 	unsigned long base, text, total;
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	unsigned long area_size;
-#endif
 	int error = 0;
 	const struct vdso_image *image = lkl_vdso_image;
 	const struct vm_special_mapping *mapping = &lkl_vdso_mapping;
@@ -518,19 +493,11 @@ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
 	total = LKL_VVAR_PAGES * PAGE_SIZE + image->size;
 	if (mmap_write_lock_killable(mm))
 		return -EINTR;
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	area_size = total + LKL_EXT_USER_PROJECT_GRANULE - 1;
-	base = get_unmapped_area(NULL, 0, area_size, 0, 0);
-#else
 	base = get_unmapped_area(NULL, 0, total, 0, 0);
-#endif
 	if (IS_ERR_VALUE(base)) {
 		error = base;
 		goto out;
 	}
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	base = ALIGN(base, LKL_EXT_USER_PROJECT_GRANULE);
-#endif
 	text = base + LKL_VVAR_PAGES * PAGE_SIZE;
 	vma = _install_special_mapping(mm, text, image->size,
 		VM_READ | VM_EXEC | VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC,

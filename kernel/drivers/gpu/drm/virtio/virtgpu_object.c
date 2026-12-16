@@ -177,7 +177,7 @@ static int virtio_gpu_object_shmem_init(struct virtio_gpu_device *vgdev,
 	return 0;
 }
 
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#ifdef CONFIG_LKL_PS5_SCANOUT_CONTIG
 /*
  * PS5 zero-copy scanout (docs/PS5_ZERO_COPY_PRESENT.md): the host shows a dumb (2D) scanout BO IN PLACE, by mapping the guest's physical pages back to back in 16 KiB groups, so the backing
  * must be physically contiguous 16 KiB-aligned runs instead of scattered shmem pages.  The BO's backing is allocated here as the fewest contiguous chunks the buddy allocator can give
@@ -230,7 +230,7 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 	*bo_ptr = NULL;
 
 	params->size = roundup(params->size, PAGE_SIZE);
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#ifdef CONFIG_LKL_PS5_SCANOUT_CONTIG
 	if (params->dumb && !params->blob && !params->virgl)
 		params->size = roundup(params->size, SZ_16K);
 #endif
@@ -238,7 +238,7 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 	if (IS_ERR(shmem_obj))
 		return PTR_ERR(shmem_obj);
 	bo = gem_to_virtio_gpu_obj(&shmem_obj->base);
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#ifdef CONFIG_LKL_PS5_SCANOUT_CONTIG
 	if (params->dumb && !params->blob && !params->virgl) {
 		ret = virtio_gpu_contig_backing(shmem_obj);
 		if (ret)
@@ -255,7 +255,7 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 	ret = virtio_gpu_object_shmem_init(vgdev, bo, &ents, &nents);
 	if (ret != 0)
 		goto err_put_id;
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#ifdef CONFIG_LKL_PS5_SCANOUT_CONTIG
 	if (params->dumb && !params->blob && !params->virgl) {
 		/*
 		 * The contiguous backing preset pages_use_count to 1 (so get_pages does not allocate shmem pages) and the sg table

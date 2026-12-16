@@ -434,6 +434,18 @@ Per window it prints, when the window had host calls: the top 12 histogram entri
 
 Frames: `cpu_switch` (0x24b3c0) is called by `sched_switch` (0x6d0750), itself called by `mi_switch` (0xc02800), so the saved rbp is `sched_switch`'s frame pointer: raw frame 0 is inside `mi_switch` and raw frame 1 inside `sleepq_wait` / `turnstile_wait`, the function that called it. Those two are the same for every wait and are skipped (`HW_SKIP`); `f0..f2` are the next three, i.e. `_sleep` (or `cv_wait`, ...) and its callers for a sleep, `mtx_lock_flags_` and its callers for a contended mutex; the walk goes six frames past the skipped two (`HW_FRAMES`). A frame whose return address is not kernel text, whose frame pointer leaves the kstack or does not rise ends the walk.
 
+### Window-boundary heartbeat (`pf core hb` / `pf fe hb`, 2026-12-15)
+
+Question it answers: what is each layer doing in the last milliseconds before a pf window opens and the console dies (b1/b2/b4 BL4 deaths, all 1-5 ms after an open). Four candidates are discriminated by one line stream: the in-window Mesa 0049 GPU stamps, the sampler's tdfind/proc-mutex convoy, an A53/A53MM wedge, a hardware trip.
+
+Writers (measurement only, no lock, no kernel call except the lock-free reads below, nothing on the fault/lease paths): `core/target/ps5/ps5_pf.c` thread `lkl-pf-hb` (needs `pf=core_coord`) and `common/ps5log/pf.c` (frontend worker). Schedule per window: every 10 ms from -100 ms, every 1 ms from -2 ms to +30 ms, every 10 ms to +145 ms. Core lines go straight into the PF ring; the compositor polls that ring each ms around a window (`pcomp_hb_poll`, `ps5wl.c`) and forwards only `pf core hb ` lines at once (the 50 ms follower forwards the same text again; `ps5/pf/pfhb.py` folds the duplicates by k).
+
+`pf core hb w= o= k= pfm= cs=<coord step>/<n> ss=<scans>/<stage>/<ep idx>/<n>/<age us> t=<tid> tsc= sp= pm= bm= th= am= ao= at= gb=`: `ss` is the 1 kHz sampler (`ps5_prof.c`, `proc_core.c` hooks; stage 0 idle, 1 CPU runstate, 2 endpoint copy, 3 tdfind, 4 proc locked, 5 scan done) with the age in us since the last stage change and `t` the endpoint tid being looked up; `sp` is that thread's pid, `pm` its proc mutex, `bm` the BigApp proc mutex, `th` tidhash_lock (`>R<n>` readers), `am` the A53MM mutex, `ao` a53mm current owner pid, `at` the A53 wait TSC word, `gb` the gbase VM lock. A held lock prints `word>tid.td_state.oncpu` of the owner. A stuck tdfind shows as stage 3 with a growing age and `pm` held by a named tid; an A53MM wedge as `am` owned with a stale `at`/`ao`; a hardware trip as healthy locks and rising k until an abrupt stop.
+
+`pf fe hb w= o= k= src= g=head/tail c=head/tail ag= kk= aw= tsc=`: `ag`/`kk` count RADV_AGC (stamped submits handed to the kernel) and RADV_KICK (kicks that returned) records seen in windows; `ag-kk` > 0 at the end is a submit that never returned. Isolation with existing toggles: `pf=` without `core_prof` removes the sampler, `INNEROS_PF` without `radv` removes the Mesa stamps.
+
+Tools/tests: `python3 ps5/pf/pfhb.py <logs-port.log> [--last N | --window W]`; `python3 tests/ps5_ampr_hb_host.py` (formatter over a fake kernel image), `python3 tests/pfhb_text.py`, frontend `common/ps5log/test/run` (`pf fe hb` assertions).
+
 ## Profiling groups and the crash ladder (m3br crashed twice; second time with the verified root)
 
 The current release still uses mask 63 for futex/workqueue aggregates (bit 1),

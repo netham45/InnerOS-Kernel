@@ -6,6 +6,7 @@
 #include "lkl_proc.h"
 #include "lkl_vec.h"
 #include "ps5_pri.h"
+#include "ps5_ampr_diag.h"
 
 #if LKL_TARGET_PF
 
@@ -143,7 +144,7 @@ static struct {
     uint64_t ns_mult_q32, tsc_mult_q40, ns_bias, skipped;
     uint64_t armed_start_plus1; /* sole coordinator writer until teardown joins it */
     unsigned stop, wake;
-    lkl_thread_t coordinator, printer;
+    lkl_thread_t coordinator, printer, hb;
 } pf;
 
 /* Reader-only state; the resolver can add metadata but cannot touch or
@@ -1598,20 +1599,131 @@ pf_coordinator(void *unused)
             continue;
         }
         pf_open(bank, w);
+        lkl_pf_hb_coord(1);
         if (!pf_wait_until(start) || !pf_running())
             return;
+        lkl_pf_hb_coord(2);
         lkl_pf_thread_cpu_tick(LKL_PF_NATIVE_COORDINATOR);
         now = pf_tsc();
         if (lkl_pf_core_enabled(LKL_PF_CORE_PROF))
             pf_cpu_capture(bank, 0);
+        lkl_pf_hb_coord(3);
         if (now < end && lkl_pf_core_enabled(LKL_PF_CORE_REC))
             lkl_pf_mem_window(lkl_pf_btid());
+        lkl_pf_hb_coord(4);
         if (!pf_wait_until(end) || !pf_running())
             return;
+        lkl_pf_hb_coord(5);
         if (lkl_pf_core_enabled(LKL_PF_CORE_PROF))
             pf_cpu_capture(bank, 1);
+        lkl_pf_hb_coord(6);
         pf_close(bank);
+        lkl_pf_hb_coord(7);
         ++w;
+    }
+}
+
+/* ---- window-boundary heartbeat (diagnostic) --------------------------------------------------------------------
+ * Deaths of PRT/BL4 sessions cluster in the first milliseconds of a pf window (profile of collect-pf95b b1/b2/b4).  This thread writes one
+ * `pf core hb` line per millisecond from 2 ms before a window opens to 30 ms after it (every 10 ms from 100 ms before to 145 ms after), straight into
+ * the PF log ring, carrying
+ *   cs=<coordinator step>/<steps>   where pf_coordinator is (1 armed, 2 woke, 3 task snapshot done, 4 mem window done, 5 window end, 6 end snapshot, 7 closed)
+ *   ss=<ticks>/<stage>/<idx>/<n>/<age us>  the sampler: scans finished, current stage (0 idle, 1 per-CPU runstate, 2 endpoint copy, 3 tdfind, 4 proc
+ *      locked, 5 scan done), endpoint index/count, and how long the current tdfind has run;  t=<tid of the endpoint thread being looked up>
+ *   sp/pm/bm/th/am/ao/at/gb   ps5_ampr_diag_hb: the looked-up thread's process mutex, the BigApp proc mutex, tidhash_lock, the A53MM mutex and its
+ *      owner pid, the A53MM wait TSC word, the gbase VM lock, each with the owner thread (tid.td_state.oncpu)
+ * The frontend drains the PF ring every millisecond around a window (common/ps5log/pf.c hb poll), so the last lines before a stop reach the collector.
+ * Read-only, takes no lock, never touches the lease or a fault path.  Runs while the coordinator runs (pf=core_coord). */
+#define PF_HB_PRE_MS 100u
+#define PF_HB_FAST_BEFORE_MS 2u
+#define PF_HB_FAST_AFTER_MS 30u
+#define PF_HB_TAIL_MS 20u
+#define PF_HB_SLOW_MS 10u
+
+static struct {
+    uint64_t coord_n, ticks, enter_tsc, td, seq;
+    unsigned coord_step, stage, idx, n, tid;
+} hb;
+
+void
+lkl_pf_hb_coord(unsigned step)
+{
+    __atomic_store_n(&hb.coord_step, step, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&hb.coord_n, 1, __ATOMIC_RELAXED);
+}
+
+void
+lkl_pf_hb_samp(unsigned stage, unsigned idx, unsigned n, const void *td, unsigned tid)
+{
+    if (stage == 3)
+        __atomic_store_n(&hb.enter_tsc, pf_tsc(), __ATOMIC_RELAXED);
+    else if (stage == 5)
+        __atomic_fetch_add(&hb.ticks, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&hb.td, (uint64_t)(unsigned long)td, __ATOMIC_RELAXED);
+    __atomic_store_n(&hb.tid, tid, __ATOMIC_RELAXED);
+    __atomic_store_n(&hb.idx, idx, __ATOMIC_RELAXED);
+    __atomic_store_n(&hb.n, n, __ATOMIC_RELAXED);
+    __atomic_store_n(&hb.stage, stage, __ATOMIC_RELEASE);
+}
+
+static void
+pf_hb_emit(uint64_t w, int64_t off_us, uint64_t now)
+{
+    char line[360];
+    unsigned stage = __atomic_load_n(&hb.stage, __ATOMIC_ACQUIRE);
+    uint64_t td = __atomic_load_n(&hb.td, __ATOMIC_RELAXED);
+    uint64_t enter = __atomic_load_n(&hb.enter_tsc, __ATOMIC_RELAXED);
+    unsigned mask = (lkl_pf_core_enabled(LKL_PF_CORE_REC) ? 1u : 0) | (lkl_pf_core_enabled(LKL_PF_CORE_PROF) ? 2u : 0) |
+        (lkl_pf_core_enabled(LKL_PF_CORE_COORD) ? 4u : 0) | (lkl_pf_core_enabled(LKL_PF_CORE_HOSTWAIT) ? 8u : 0);
+    int n = host_snprintf(line, sizeof(line),
+                          "\npf core hb w=%llu o=%lld k=%llu pfm=%x cs=%u/%llu ss=%llu/%u/%u/%u/%llu t=%u tsc=%llu",
+                          LU(w), (long long)off_us, LU(__atomic_fetch_add(&hb.seq, 1, __ATOMIC_RELAXED)), mask,
+                          __atomic_load_n(&hb.coord_step, __ATOMIC_RELAXED), LU(__atomic_load_n(&hb.coord_n, __ATOMIC_RELAXED)),
+                          LU(__atomic_load_n(&hb.ticks, __ATOMIC_RELAXED)), stage, __atomic_load_n(&hb.idx, __ATOMIC_RELAXED),
+                          __atomic_load_n(&hb.n, __ATOMIC_RELAXED),
+                          LU(stage == 3 && now > enter ? (now - enter) / (PF_TSC_KHZ / 1000) : 0),
+                          __atomic_load_n(&hb.tid, __ATOMIC_RELAXED), LU(now));
+
+    if (n <= 0 || (unsigned)n >= sizeof(line) - 2)
+        return;
+    n += ps5_ampr_diag_hb(line + n, sizeof(line) - 2 - (unsigned)n, stage == 3 || stage == 4 ? td : 0);
+    line[n++] = '\n';
+    lkl_host_pf_log_write(line, n);
+}
+
+static void
+pf_hb(void *unused)
+{
+    const uint64_t khz = PF_TSC_KHZ;
+
+    (void)unused;
+    if (!ps5_pf_priority("hb", 767))
+        return;
+    while (lkl_ld32(&lkl_keep.state) == LKL_STATE_BOOTING)
+        if (!pf_wait(1))
+            return;
+    while (pf_running()) {
+        const uint64_t now = pf_tsc(), phase = now % PF_PERIOD_TSC, remain = PF_PERIOD_TSC - phase;
+        unsigned wait;
+
+        if (phase < PF_WINDOW_TSC + PF_HB_TAIL_MS * khz) {
+            const unsigned ms = (unsigned)(phase / khz);
+
+            pf_hb_emit(now / PF_PERIOD_TSC, (int64_t)(phase / (khz / 1000)), now);
+            wait = ms < PF_HB_FAST_AFTER_MS ? 1 : PF_HB_SLOW_MS;
+        } else if (remain <= PF_HB_PRE_MS * khz) {
+            const unsigned ms = (unsigned)(remain / khz);
+
+            pf_hb_emit(now / PF_PERIOD_TSC + 1, -(int64_t)(remain / (khz / 1000)), now);
+            wait = ms > PF_HB_SLOW_MS + PF_HB_FAST_BEFORE_MS ? PF_HB_SLOW_MS :
+                ms > PF_HB_FAST_BEFORE_MS ? ms - PF_HB_FAST_BEFORE_MS : 1;
+        } else {
+            const uint64_t ms = (remain - PF_HB_PRE_MS * khz) / khz;
+
+            wait = ms < 1000 ? (unsigned)(ms ? ms : 1) : 1000;
+        }
+        if (!pf_wait(wait))
+            return;
     }
 }
 
@@ -1664,6 +1776,11 @@ lkl_pf_quiesce(void)
         if (lkl_host_thread_join_bounded(pf.coordinator, 100) != 0)
             return LKL_EBUSY;
         pf.coordinator = 0;
+    }
+    if (pf.hb) {
+        if (lkl_host_thread_join_bounded(pf.hb, 100) != 0)
+            return LKL_EBUSY;
+        pf.hb = 0;
     }
     __atomic_store_n(&pf.armed_start_plus1, 0, __ATOMIC_RELEASE);
     if (pf.printer) {
@@ -1750,6 +1867,8 @@ lkl_pf_start(void)
     pf.printer = host_thread_create_named(pf_printer, NULL, "lkl-pf");
     if (pf.printer && lkl_pf_core_enabled(LKL_PF_CORE_COORD))
         pf.coordinator = host_thread_create_named(pf_coordinator, NULL, "lkl-pf-clock");
+    if (pf.coordinator)
+        pf.hb = host_thread_create_named(pf_hb, NULL, "lkl-pf-hb");   /* diagnostic only: a failed start is not an error */
     if (pf.printer && (!lkl_pf_core_enabled(LKL_PF_CORE_COORD) || pf.coordinator))
         return 0;
     (void)lkl_pf_stop();

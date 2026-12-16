@@ -7,7 +7,6 @@ config LKL
 	select FLATMEM
 	select HAVE_PAGE_SIZE_4KB
 	select HAVE_ARCH_HUGE_VMALLOC if MMU
-	select HAVE_ARCH_TRANSPARENT_HUGEPAGE if LKL_EXT_USER_QUARTET
 	select ARCH_HAS_DEVMEM_IS_ALLOWED
 	select GENERIC_CLOCKEVENTS
 	select CLOCKSOURCE_VALIDATE_LAST_CYCLE
@@ -36,8 +35,6 @@ config LKL_SMP
 	select SMP
 	select GENERIC_SMP_IDLE_THREAD
 	select ARCH_USE_QUEUED_RWLOCKS
-	select HAVE_SETUP_PER_CPU_AREA if LKL_EXT_USER_QUARTET
-	select NEED_PER_CPU_EMBED_FIRST_CHUNK if LKL_EXT_USER_QUARTET
 	help
 	  Allow multiple Linux CPUs to run on host threads. The number of
 	  CPUs brought online is set by the lkl_ncpus= boot parameter.
@@ -84,27 +81,41 @@ config ARCH_MMAP_RND_BITS_MIN
 config ARCH_MMAP_RND_BITS_MAX
 	default 32 if LKL_HOST_FREEBSD_KERNEL
 
-config LKL_EXT_USER_QUARTET
-	bool "Usermode quartets: 16 KiB native projection granule (PS5)"
-	depends on MMU
-	default n
-	help
-	  The native projector maps 16 KiB granules (docs/PS5_QUARTET_DESIGN.md):
-	  every present PTE of an aligned 16 KiB user range maps frame
-	  owner + slot of one physically contiguous, 16 KiB-aligned owner, and the
-	  kernel projects whole granules with per-slot accesses.  Anonymous faults
-	  allocate order-2 blocks, and a granule that breaks the invariant is
-	  rehomed into a fresh owner at its next fault.  Off for the FreeBSD
-	  targets: their object code is unchanged.
-
 config LKL_EXT_USER_THP
 	bool "Project PMD-mapped transparent huge pages into external users"
-	depends on LKL_EXT_USER_QUARTET && TRANSPARENT_HUGEPAGE
+	depends on MMU
+	select HAVE_ARCH_TRANSPARENT_HUGEPAGE
 	default n
 	help
 	  Enable 2 MiB PMD leaf mappings and synchronous native revocation for
-	  the PS5 external-user projector. Other LKL targets keep their existing
-	  page-table and projection paths.
+	  the PS5 external-user projector (it needs TRANSPARENT_HUGEPAGE). Other
+	  LKL targets keep their existing page-table and projection paths.
+
+config LKL_VMALLOC_WINDOW_MB
+	int "Hosted vmalloc window (MiB)"
+	default 4096
+	help
+	  The KVA the target's host_mem reserves behind RAM for Linux's vmalloc
+	  window (core LKL_TARGET_VMALLOC_RESERVE; the blob packer checks the pair).
+	  FreeBSD reserves 4 GiB; the PS5 reserves 256 MiB because every 2 MiB of
+	  new kernel KVA costs a page-table page from the OS-wide pool.
+
+config LKL_EXT_USER_STATS
+	bool "Projection and shmem counters under /proc (PS5 console sampler)"
+	default n
+	help
+	  /proc/lkl_projection (fault classes, projection stage timing, SIGBUS
+	  causes) and /proc/lkl_shmem (why shmem returned -ENOMEM/-ENOSPC).
+	  Counters only; compiled out by default.
+
+config LKL_PS5_SCANOUT_CONTIG
+	bool "Physically contiguous 16 KiB-aligned dumb scanout buffers (PS5)"
+	default n
+	help
+	  Sony's GPU grant maps the SDK dumb-scanout views as 16 KiB groups, so a
+	  virtio-gpu dumb (2D) buffer is backed by contiguous, 16 KiB-aligned
+	  runs (docs/PS5_ZERO_COPY_PRESENT.md).  Only this scanout path keeps the
+	  16 KiB rule; ordinary guest memory is 4 KiB everywhere.
 
 config LKL_OBSERVABILITY
 	bool "Bounded LKL kernel observability"

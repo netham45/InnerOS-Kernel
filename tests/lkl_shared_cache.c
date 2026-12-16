@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Build in the guest: cc -O2 -pthread -o lkl_shared_cache lkl_shared_cache.c
- * Run on native Linux and the quartet shim: ./lkl_shared_cache [rounds].
+ * Run on native Linux and the FreeBSD tiers: ./lkl_shared_cache [rounds].
  * Punch a mapped shmem page while another process holds its shared alias,
  * then check that the replacement and a second process's writes are visible.
  */

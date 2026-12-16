@@ -5,9 +5,7 @@
 #include <asm/host_ops.h>
 
 unsigned long memory_start, memory_end;
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
 unsigned long lkl_vmalloc_start;
-#endif
 #line 8
 unsigned long lkl_clear_high_water, lkl_clear_high_water_movable, lkl_clear_boundary;
 static void *_memory_start;
@@ -40,11 +38,9 @@ void __init bootmem_init(unsigned long mem_sz)
 	memory_start = (unsigned long)_memory_start;
 	BUG_ON(!memory_start);
 	memory_end = memory_start + mem_size;
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
 	lkl_vmalloc_start = lkl_ops->vmalloc_base ? lkl_ops->vmalloc_base(memory_end) : 0;
 	if (!lkl_vmalloc_start)
 		lkl_vmalloc_start = (memory_end + VMALLOC_OFFSET) & ~(VMALLOC_OFFSET - 1);
-#endif
 #line 39
 
 	if (PAGE_ALIGN(memory_start) != memory_start) {

@@ -26,11 +26,11 @@ OUT = WORK / 'battery-bin'
 SOURCE = ROOT / 'build/ltp-20260930-ia32exec-source'
 COPY = WORK / 'ltp-build'
 LOGDIR = WORK / 'host-logs' / (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ') + '-' + str(os.getpid()))
-# Existing FreeBSD-tier and quartet Linux-ABI tests. Guest argv are exact host argv.
+# Existing FreeBSD-tier and 4 KiB-page Linux-ABI tests. Guest argv are exact host argv.
 FIXTURES = {
     'kmod_threads': ([], 25), 'kmod_fork_provenance': ([], 40),
     'kmod_mm_revoke': ([], 35), 'reap_exit': ([], 35),
-    'quartet_probe': ([], 30), 'cow_stress': (['4:2', '4', '0', '1024'], 20),
+    'page_probe': ([], 30), 'cow_stress': (['4:2', '4', '0', '1024'], 20),
     'fork_race': (['300', '4'], 30), 'fault_loop': (['3'], 10),
     'guard_grow': (['2', '3'], 12), 'file_map': (['200', '2'], 25),
     'futex_mmap_race': (['3', '2', '1', '1'], 12),
@@ -53,7 +53,7 @@ FIXTURE_MARKERS = {
     'kmod_fork_provenance': ['"check":"result","ok":true'],
     'kmod_mm_revoke': ['"check":"result","ok":true'],
     'reap_exit': ['"check":"result","ok":true'],
-    'quartet_probe': ['quartet_probe: PASSED (0 failures)'],
+    'page_probe': ['page_probe: PASSED (0 failures)'],
     'cow_stress': ['COWSTRESS RESULT pass'],
     'fork_race': ['fork_race ok'],
     'guard_grow': ['PASSED'], 'file_map': ['file_map ok'],

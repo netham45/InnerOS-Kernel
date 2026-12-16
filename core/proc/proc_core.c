@@ -133,6 +133,10 @@ lkl_proc_ept_probe(struct lkl_ept_probe *out)
 }
 
 #if defined(LKL_PF) && LKL_PF
+/* Window-boundary heartbeat (ps5_pf.c): where the sampler is, for the pf hb thread to print beside the kernel lock words.  Weak: host builds that
+ * do not link ps5_pf.c see a null pointer. */
+extern void lkl_pf_hb_samp(unsigned stage, unsigned idx, unsigned n, const void *td, unsigned tid) __attribute__((weak));
+#define PF_HB_SAMP(...) do { if (lkl_pf_hb_samp) lkl_pf_hb_samp(__VA_ARGS__); } while (0)
 /*
  * PS5 has no bound rendezvous/frame callback, and a cross-thread td_frame
  * is a stale saved pointer, never a live register set. The sampler therefore
@@ -155,6 +159,7 @@ lkl_proc_pf_sample(uint64_t tick)
 
     if (!proc_g.ready)
         return;
+    PF_HB_SAMP(2, 0, n, NULL, 0);
     proc_lock();
     for (pr = proc_g.live; pr != NULL && n < LKL_EPT_PROBE_MAX; pr = pr->next)
         for (ep = pr->eps; ep != NULL && n < LKL_EPT_PROBE_MAX; ep = ep->enext) {
@@ -180,8 +185,10 @@ lkl_proc_pf_sample(uint64_t tick)
         unsigned int cpu;
         uint64_t t;
 
+        PF_HB_SAMP(3, i, n, id->td, id->tid);
         if (id->tid == 0 || !(p = vec_native_lock(id)))
             goto done;
+        PF_HB_SAMP(4, i, n, id->td, id->tid);
         td = id->td;
         kt = vec_ktask_of(td);
 #ifdef PROC_TEST_PF_EXIT_RACE
@@ -213,6 +220,7 @@ unlock:
 done:
         proc_ep_put(targets[i].ep);
     }
+    PF_HB_SAMP(5, n, n, NULL, 0);
 }
 #endif
 

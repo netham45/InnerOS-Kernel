@@ -21,7 +21,7 @@ def main():
     ap.add_argument("--ps5", action="store_true", help="MOCK_PS5 build: the PS5 projector (core/target/ps5) over a scripted Sony pmap model")
     ap.add_argument("--dmem", action="store_true", help="run only the PS5 Direct registration fixture")
     ap.add_argument("--rammap-quiesce", action="store_true", help="run only the PS5 RAMMAP HALT fixture")
-    ap.add_argument("--map-slots", action="store_true", help="run only the independent-frame PS5 granule fixture")
+    ap.add_argument("--map-slots", action="store_true", help="run only the independent 4 KiB frame PS5 projector fixture (scattered frames, one-page MAPs)")
     ap.add_argument("--donation", action="store_true", help="run only the PS5 donor/SDK offset registry fixture")
     ap.add_argument("--host-mem-dmap", action="store_true", help="PS5: donated host RAM release with pinned GPU loan")
     ap.add_argument("--rammap", action="store_true", help="run only the PS5 RAMMAP owned-page-table fixtures (windows, mapping, budget, teardown, HALT barrier); with --smp the production core's variants")
@@ -61,6 +61,7 @@ def main():
                         "--golden-table", table], check=True)
         cc.append('-DPS5_TEST_FW_TABLE="' + table + '"')
         extra = [os.path.join(ps5, "ps5_fw.c"), os.path.join(ps5, "ps5_mm_adapt.c"), os.path.join(ps5, "mm_pte.c"), os.path.join(ps5, "ps5_adapt.c"), os.path.join(ps5, "ps5_mm_selftest.c"), os.path.join(ps5, "ps5_ram.c"), os.path.join(ps5, "ps5_ptpool.c"), os.path.join(ps5, "ps5_ownpt.c"), os.path.join(ps5, "ps5_ram_selftest.c"), os.path.join(ps5, "ps5_mem.c"), os.path.join(ps5, "ps5_exit.c")]
+        extra.append(os.path.join(ps5, "ps5_kmap.c"))
     cc += [os.path.join(ROOT, "tests", "core_mm_host.c")] + [os.path.join(HOST, s) for s in SRC] + [os.path.join(ROOT, "core", "mm", "mm_proj.c"), os.path.join(ROOT, "core", "bridge", "window.c")] + extra + ["-o", exe]
     b = subprocess.run(cc, capture_output=True, text=True)
     runs = []

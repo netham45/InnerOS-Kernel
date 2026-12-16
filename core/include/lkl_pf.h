@@ -128,6 +128,11 @@ uint64_t lkl_pf_window(uint64_t t);
 int lkl_pf_target_for(const struct lkl_ktask *kt);
 int lkl_pf_target_td(void *td);
 int lkl_pf_current_target(void);
+/* Window-boundary heartbeat progress words (ps5_pf.c).  The sampler and the coordinator publish where they are; the pf heartbeat thread prints them
+ * beside the kernel lock words.  Callers outside ps5_pf.c take weak references so builds without the heartbeat still link.
+ * stage: 0 idle, 1 per-CPU runstate (idx=cpu), 2 endpoint copy, 3 tdfind (idx/n/td/tid), 4 proc locked, 5 scan done. */
+void lkl_pf_hb_coord(unsigned step);
+void lkl_pf_hb_samp(unsigned stage, unsigned idx, unsigned n, const void *td, unsigned tid);
 /* t0 selects the window, or t1 if t0's window is not accepting records.
  * A sampled span may begin before the window or end after it. */
 void lkl_pf_rec(uint32_t kind, uint32_t tid, uint64_t t0, uint64_t t1,

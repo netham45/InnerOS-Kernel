@@ -36,6 +36,9 @@ enum {
 #undef PF_KIND
 };
 extern void lkl_proc_pf_sample(uint64_t tick);
+/* Window-boundary heartbeat (ps5_pf.c): weak so host builds that do not link it see a null pointer. */
+extern void lkl_pf_hb_samp(unsigned stage, unsigned idx, unsigned n, const void *td, unsigned tid) __attribute__((weak));
+#define PF_HB_SAMP(...) do { if (lkl_pf_hb_samp) lkl_pf_hb_samp(__VA_ARGS__); } while (0)
 extern void lkl_pf_kpc_request(unsigned int nr, unsigned long owner);
 extern int lkl_pf_resolve_user_pc(lkl_u32 tid, unsigned long pc, char *buf,
                                   unsigned int len, lkl_u64 out[3]);
@@ -1167,6 +1170,9 @@ static void pf_sample(uint64_t tick, int active)
     for (cpu = 0; cpu < ncpus; cpu++) {
         struct k_peek p;
         unsigned long owner = 0;
+
+        if (active)
+            PF_HB_SAMP(1, cpu, ncpus, NULL, 0);
         if (active && lkl_cpu_lease_peek_cpu((int)cpu, &p) == 0 && p.owner &&
             lkl_host_thread_runstate((void *)(unsigned long)p.owner) == RUNSTATE_RUNNING)
             owner = (unsigned long)p.owner;

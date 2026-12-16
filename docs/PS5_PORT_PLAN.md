@@ -1,4 +1,5 @@
 # PS5 port plan: in-kernel LKL on the PS5 (firmware 10.60)
+> **Update 2026-12-15 (quartet layer removed).** Sections of this plan that describe the Linux "quartet" kernel layer, the 16 KiB projection granule, the MAP_SLOTS ABI and the quartet-shim VM tier are historical: the guest kernel is a stock 4 KiB-page kernel, the projection ABI is one 4 KiB frame per MAP, and every mapping of guest memory the core makes (user projection, RAMMAP windows, kernel aliases) goes through page tables the core owns (docs/PS5_OWNED_PAGE_TABLES.md, which also lists the Sony `pmap` call sites that remain and why; the design history is docs/history/PS5_QUARTET_DESIGN.md).
 
 Status: **plan; the first bring-up slice is implemented offline (2026-11-19, `Implementation status` below), nothing has run on a console.** Outside that slice nothing here was built, loaded or run in a VM or on a console. Revision 2 (2026-11-14) against
 `~/lkl-kernel` branch `kernel-lkl`. It incorporates the user's survey answers (`docs/PS5_RESEARCH_ANSWERS.md`, cited `RA §n`), the **complete** compatibility JSONs

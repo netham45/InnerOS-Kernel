@@ -1,5 +1,5 @@
 /*
- * ps5_mm_selftest.h - first console milestone of the quartet path (docs/PS5_QUARTET_DESIGN.md 5): the user-pmap mechanics the PS5 projector stands on, run against the
+ * ps5_mm_selftest.h - first console milestone of the projector path (docs/PS5_OWNED_PAGE_TABLES.md): the user-pmap mechanics the PS5 projector stands on, run against the
  * calling process's own pmap at an unused far user VA, with no Linux and no user-mode access.  Owner: Ps5Mem; wired as a stage flag by Ps5Core (ps5_stage.c).
  */
 #ifndef PS5_MM_SELFTEST_H

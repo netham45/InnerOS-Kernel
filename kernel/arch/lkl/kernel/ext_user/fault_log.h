@@ -28,7 +28,7 @@
 #define LKL_FAULT_F_CODE	0x4u			/* code[] valid (else "Unable to access opcode bytes") */
 #define LKL_FAULT_F_INIT	0x8u			/* pid 1: KERN_EMERG as x86 does */
 #define LKL_FAULT_F_MAPREF	0x10u			/* a projection MAP the core refused (mm_fault.inc): error in `error`, prot in `trap`, address in `address` */
-#define LKL_FAULT_F_SIGBUS	0x20u			/* a SIGBUS delivered by the quartet projection or by Linux (mm_fault.inc): cause in `error`, rehome-refusal reason in `trap`, its vm_flags in `ip`, its pfn in `sp` */
+#define LKL_FAULT_F_SIGBUS	0x20u			/* a SIGBUS delivered by the projection or by Linux (mm_fault.inc): cause in `error`, diagnostic reason in `trap`, its vm_flags in `ip`, its pfn in `sp` */
 
 struct lkl_fault_rec {
 	u64 address, ip, sp, vma_start, vma_len;

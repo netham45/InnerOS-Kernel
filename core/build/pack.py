@@ -139,14 +139,11 @@ def main():
             raise SystemExit(f'ELF compiled with stale {key}; rebuild core objects against current headers')
     config = args.config.read_text().splitlines()
     flags = args.flags.read_text()
-    # The PS5 projector reports a 16 KiB granule and the FreeBSD one 4 KiB: the kernel must be the matching build (docs/PS5_QUARTET_DESIGN.md).  The test-only quartet shim
-    # (-DLKL_QUARTET_SHIM=1 in the flags file) is the one FreeBSD-target blob that needs the quartet kernel.
+    # The PS5 kernel fragment (config/lkl-ps5.config) shrinks the hosted vmalloc window to the PS5's 256 MiB KVA reservation; every other target keeps the 4 GiB default.
     is_ps5 = contract['LKL_TARGET_BLOB_ALIGN'][0] == 4096
-    quartet_kernel = 'CONFIG_LKL_EXT_USER_QUARTET=y' in config
-    wants_quartet = is_ps5 or '-DLKL_QUARTET_SHIM=1' in flags
-    if wants_quartet != quartet_kernel:
-        raise SystemExit('kernel/blob mismatch: this blob %s the quartet kernel (CONFIG_LKL_EXT_USER_QUARTET=y) but the kernel build %s it; build the kernel with '
-                         'CORE_QUARTET=1 (LKL_TARGET=ps5 implies it)' % ('needs' if wants_quartet else 'must not use', 'lacks' if wants_quartet else 'has'))
+    window = 'CONFIG_LKL_VMALLOC_WINDOW_MB=%d' % (256 if is_ps5 else 4096)
+    if window not in config:
+        raise SystemExit('kernel/blob mismatch: this %s blob needs %s in the kernel build; build the kernel with CORE_PS5_KERNEL=1 (LKL_TARGET=ps5 implies it) / without it for the other targets' % ('PS5' if is_ps5 else 'FreeBSD', window))
     # The 2 MiB leaf capability (-DLKL_PS5_MAP2M=1, make CORE_THP=1) and the guest THP kernel (CONFIG_LKL_EXT_USER_THP=y) go together: an old kernel rejects the core's granule word, a THP kernel needs the leaf.
     thp_kernel = 'CONFIG_LKL_EXT_USER_THP=y' in config
     thp_core = '-DLKL_PS5_MAP2M=1' in flags

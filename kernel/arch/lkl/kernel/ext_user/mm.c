@@ -58,9 +58,6 @@
 #endif
 #include <asm/page.h>
 #include <asm/tlb.h>
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-#include <asm/lkl_quartet.h>
-#endif
 #include "ldt.h"
 
 /* Entry helpers share the CPU lease with entry.c. */
@@ -88,7 +85,7 @@ struct lkl_kernel_projector {
 
 struct lkl_ext_mm {
 	struct mutex projection_lock;
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
+#ifdef CONFIG_LKL_EXT_USER_STATS
 	u64 projection_started, projection_wait;
 	pid_t projection_pid;
 	unsigned int projection_stage;

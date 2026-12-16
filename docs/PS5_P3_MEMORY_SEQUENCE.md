@@ -1,4 +1,5 @@
 # P3 memory sequence: real FreeBSD-VM projection traces replayed against the Sony pmap model
+> **Retired 2026-12-15.** The quartet shim blob, the `mmt` projector trace ring (`-DLKL_QUARTET_SHIM`, `LKL_MM_TRACE`), `scripts/core-qtrace.py` and the replay test against the Sony pmap model were deleted with the quartet layer: the projection ABI is one 4 KiB frame per MAP and the PS5 projector writes tables the core owns, so there is no Sony pmap behaviour left for a VM trace to model.  The text below is the record of what the traces showed.
 
 Goal (Main): the first user-mode run on quartet mappings must have no memory surprises. The quartet shim projector (`core/mm/mm_proj_quartet_shim.inc`) runs on the FreeBSD VM tier; with `-DLKL_QUARTET_SHIM` `core/mm/mm_proj.c` writes one log-ring line per projector event:
 

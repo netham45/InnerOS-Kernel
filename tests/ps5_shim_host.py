@@ -23,6 +23,7 @@ STAGED_SOURCES = ['core/entry/entry.S', 'core/entry/blob_header.c', 'core/entry/
                   'core/vec/vec_build.c', 'core/host/host_log.c', 'core/host/host_str.c', 'core/target/ps5/ps5_stage.c', 'core/target/ps5/ps5_exit.c', 'core/target/ps5/ps5_sig_scratch.c',
                   'core/target/ps5/ps5_fw.c', 'core/target/ps5/ps5_tables.c', 'core/target/ps5/ps5_adapt.c', 'core/target/ps5/ps5_mm_adapt.c', 'core/target/ps5/ps5_ram.c', 'core/target/ps5/ps5_ownpt.c', 'core/target/ps5/ps5_ptpool.c', 'core/target/ps5/ps5_ram_selftest.c', 'core/target/ps5/ps5_mm_selftest.c', 'core/target/ps5/mm_pte.c', 'core/target/ps5/ps5_cfi.c', 'tests/ps5_cfi_fake_tu.c', 'core/target/ps5/ps5_ad_wait.c', 'core/target/ps5/ps5_ad_thread1.c', 'core/target/ps5/ps5_ad_thread2.c', 'core/target/ps5/ps5_ad_fpu.c', 'core/target/ps5/ps5_ad_signal.c', 'core/target/ps5/ps5_ad_fdnet.c', 'core/target/ps5/ps5_ad_bridgenet.c', 'core/target/ps5/ps5_ad_shmkq.c']
 STAGED_SOURCES += ['core/target/ps5/ps5_ad_shmmap.c', 'core/target/ps5/ps5_ad_gdt.c', 'core/target/ps5/ps5_ad_ldt.c']          # ps5_netprobe.c is stubbed in ps5_shim_host.c (its own test: tests/ps5_netprobe_host.py)
+STAGED_SOURCES += ['core/target/ps5/ps5_kmap.c']                 # the core's own 4 KiB kernel-pmap mappings (docs/PS5_OWNED_PAGE_TABLES.md)
 STAGED_SOURCES += ['core/host/host_ft.c']                      # lkl_ft.h: ctl.c's function timers (docs/PS5_FN_TIMERS.md)
 
 

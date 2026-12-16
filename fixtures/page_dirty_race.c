@@ -1,4 +1,4 @@
-/* Rehome a dirty shared file page into mixed 16 KiB granules under concurrent
+/* Migrate a dirty shared file page under concurrent
  * native faults and page-out.  Other simultaneous repairs can transiently
  * pin the same source while migration tests its exact reference count; an
  * unbounded asynchronous retry must never strand a faulting thread.
@@ -90,7 +90,7 @@ static void *faults(void *opaque)
 
 int main(void)
 {
-    char path[] = "/mnt/quartet-dirty-rehome-XXXXXX";
+    char path[] = "/mnt/page-dirty-race-XXXXXX";
     pthread_t thread[WORKERS], pressure_thread, first;
     struct timespec before, middle, after;
     cpu_set_t allowed, one;
@@ -106,7 +106,7 @@ int main(void)
         else { worker_cpu = cpu; break; }
     }
     if (creator_cpu < 0 || creator_cpu == worker_cpu) {
-        fputs("quartet_dirty_rehome: requires two guest CPUs\n", stderr);
+        fputs("page_dirty_race: requires two guest CPUs\n", stderr);
         return 1;
     }
     CPU_ZERO(&one);
@@ -136,7 +136,7 @@ int main(void)
     pthread_join(first, NULL);
     clock_gettime(CLOCK_MONOTONIC, &middle);
 
-    /* Second phase: eight simultaneous rehomes of the same source page,
+    /* Second phase: eight simultaneous migrations of the same source page,
      * with independent anonymous faults and actual MADV_PAGEOUT churn. */
     atomic_store(&start, 0);
     if (pthread_create(&pressure_thread, NULL, churn, NULL)) return 1;
@@ -151,7 +151,7 @@ int main(void)
 
     result = atomic_load(&failed) || file_view[0] != 0x5a ||
              pread(file_fd, &byte, 1, 0) != 1 || byte != 0x5a;
-    printf("quartet_dirty_rehome: %s cross_cpu_ms=%lld concurrent_ms=%lld workers=%d rounds=%d\n",
+    printf("page_dirty_race: %s cross_cpu_ms=%lld concurrent_ms=%lld workers=%d rounds=%d\n",
            result ? "FAIL" : "PASS",
            (long long)(middle.tv_sec - before.tv_sec) * 1000 +
            (middle.tv_nsec - before.tv_nsec) / 1000000,

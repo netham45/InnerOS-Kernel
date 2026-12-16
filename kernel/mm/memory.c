@@ -90,9 +90,6 @@
 #include <asm/tlbflush.h>
 #include <asm/ext_user_mm.h>
 #include <asm/cpu_acct.h>
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-#include <asm/lkl_quartet.h>
-#endif
 
 #include "pgalloc-track.h"
 #include "internal.h"
@@ -4782,15 +4779,6 @@ static struct folio *alloc_anon_folio(struct vm_fault *vmf)
 	if (unlikely(userfaultfd_armed(vma)))
 		goto fallback;
 
-#ifdef CONFIG_LKL_EXT_USER_THP
-	/*
-	 * The PMD fault above do_anonymous_page() already tried an order-9
-	 * folio.  After its fallback, do not allow a sub-PMD PTE-mapped folio
-	 * into a managed mm: order-1 has no 16 KiB quartet owner guarantee.
-	 */
-	if (lkl_ext_user_mm_managed(vma->vm_mm))
-		goto fallback;
-#endif
 	/*
 	 * Get a list of all the (large) orders below PMD_ORDER that are enabled
 	 * for this vma. Then filter out the orders that can't be allocated over
@@ -4877,22 +4865,10 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 #ifdef CONFIG_LKL_EXT_USER_THP
 	/* handle_mm_fault() tried the PMD THP before allocating this PTE table. */
 #endif
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	{
-		bool handled;
-		vm_fault_t quartet = lkl_quartet_anon_fault(vmf, &handled);
-
-		if (handled)
-			return quartet;
-	}
-#endif
 
 #line 4798
 	/* Use the zero-page for reads. */
 	if (!(vmf->flags & FAULT_FLAG_WRITE) &&
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	    !lkl_ext_user_mm_managed(vma->vm_mm) &&
-#endif
 #line 4800
 	    !mm_forbids_zeropage(vma->vm_mm)) {
 		entry = pte_mkspecial(pfn_pte(my_zero_pfn(vmf->address),

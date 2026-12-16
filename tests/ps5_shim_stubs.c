@@ -28,3 +28,7 @@ void ps5_pri_bind(unsigned long long text_base, const void *imp) { (void)text_ba
 int ps5_pri_exit_dump_calls;
 extern int lkl_printf(const char *fmt, ...);
 void ps5_pri_exit_dump(void) { ps5_pri_exit_dump_calls++; lkl_printf("ps5: pri exit stub\n"); }
+/* The AMPR wait-lock diagnostic (ps5_ampr_diag.c, tests/ps5_ampr_diag_host.c) is bound by every stage and ticked by every successful ctl op; the staged harness runs neither. */
+void ps5_ampr_diag_bind(const void *bases) { (void)bases; }
+void ps5_ampr_diag_tick(void *td, int boot) { (void)td; (void)boot; }
+int ps5_ampr_diag_hb(char *buf, unsigned long len, unsigned long long sampler_td) { (void)buf; (void)len; (void)sampler_td; return 0; }

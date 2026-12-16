@@ -75,8 +75,7 @@ ifdef CONFIG_MMU
 endif
 
 obj-$(CONFIG_SWAP)	+= page_io.o swap_state.o swapfile.o swap_slots.o
-obj-$(CONFIG_LKL_EXT_USER_QUARTET) += lkl_quartet.o
-obj-$(CONFIG_LKL_EXT_USER_QUARTET) += lkl_shmem_stats.o
+obj-$(CONFIG_LKL_EXT_USER_STATS) += lkl_shmem_stats.o
 obj-$(CONFIG_ZSWAP)	+= zswap.o
 obj-$(CONFIG_HAS_DMA)	+= dmapool.o
 obj-$(CONFIG_HUGETLBFS)	+= hugetlb.o

@@ -790,7 +790,7 @@ void lkl_ext_user_record_map_refused(int error, u32 prot, u64 address)
 }
 
 /* A SIGBUS the fault path is about to deliver (mm_fault.inc, lease held): record only; the work item prints.  `cause` is the errno (-ERANGE/-EOPNOTSUPP/-ENOMEM/-EIO) or 0x10000|VM_FAULT_*;
- * why/vm_flags/pfn are the last quartet rehome refusal (lkl_quartet_refusal_get): which VMA type or page made it impossible. */
+ * why/vm_flags/pfn are diagnostic detail (0 when there is none). */
 void lkl_ext_user_record_sigbus(int cause, u64 address, u32 why, u64 vm_flags, u64 pfn)
 {
 	struct lkl_fault_rec rec;

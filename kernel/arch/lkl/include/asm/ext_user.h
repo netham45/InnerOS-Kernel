@@ -194,15 +194,10 @@ struct lkl_ext_user_lifecycle {
 #define LKL_EXT_USER_PROT_WRITE		(1U << 1)
 #define LKL_EXT_USER_PROT_EXEC		(1U << 2)
 #ifdef CONFIG_LKL_EXT_USER_THP
-/* Mirror core/mm/lkl_mm.h: low 32 bits retain the native 16 KiB granule. */
+/* Mirror core/mm/lkl_mm.h: low 32 bits report the native projection granule (4 KiB). */
 #define LKL_EXT_USER_GRANULE_F_2M	(1ULL << 32)
 /* The native MAP2M physical span cannot become a Sony 2 MiB leaf. */
 #define LKL_EXT_USER_E_LEAF_INELIGIBLE	EMLINK
-#endif
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-#define LKL_EXT_USER_SLOT_NIBBLE(a0, a1, a2, a3)			\
-	((u32)(((a0) & 7U) | (((a1) & 7U) << 4) |		\
-	       (((a2) & 7U) << 8) | (((a3) & 7U) << 12)))
 #endif
 
 #define LKL_EXT_USER_PROJECT_FILE_WORLD_READABLE	(1U << 0)
@@ -221,9 +216,6 @@ enum lkl_ext_user_projection_kind {
 #ifdef CONFIG_LKL_EXT_USER_THP
 	LKL_EXT_USER_PROJECT_MAP2M = 5,	/* core/mm/lkl_mm.h: LKL_MM_PROJECT_MAP2M */
 #endif
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-	LKL_EXT_USER_PROJECT_MAP_SLOTS = 6, /* independent 4 KiB PTEs in one native granule */
-#endif
 };
 
 /* physical_offset is meaningful for MAP and MAP2M: byte offset into LKL
@@ -238,15 +230,6 @@ struct lkl_ext_user_projection {
 	u64 physical_offset;
 	u64 mm_id;
 };
-#ifdef CONFIG_LKL_EXT_USER_QUARTET
-/* MAP_SLOTS passes the four physical byte offsets after the ordinary header.
- * A hole uses U64_MAX; the header's reserved nibbles retain per-slot access.
- * This is one checked native operation, not four separately visible MAPs. */
-struct lkl_ext_user_projection_slots {
-	struct lkl_ext_user_projection op;
-	u64 offsets[4];
-};
-#endif
 
 /* Diagnostic PTE source: a ghost has a projected frame but no Linux PTE. */
 #define LKL_EXT_USER_PAGE_SOURCE_GHOST 0

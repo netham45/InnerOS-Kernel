@@ -1,4 +1,8 @@
-# PS5 user memory: the quartet mechanism (WP-M1..M3) — design of record
+# PS5 user memory: the quartet mechanism (WP-M1..M3) — RETIRED
+
+**Retired 2026-12-15.** The Linux quartet layer (`CONFIG_LKL_EXT_USER_QUARTET`, `kernel/mm/lkl_quartet.c`, the 16 KiB-granule MAP / MAP_SLOTS projection ABI, the quartet-shim test blobs) is gone: the kernel allocates, compacts and migrates stock 4 KiB pages and the projection ABI is one 4 KiB frame per MAP (docs/PS5_OWNED_PAGE_TABLES.md).  Only the SDK dumb-scanout views stay on Sony's 16 KiB path (`CONFIG_LKL_PS5_SCANOUT_CONTIG`, docs/PS5_ZERO_COPY_PRESENT.md).  This file is kept as history of what the quartet mechanism was and why it existed; nothing below describes the current code.
+
+# (history) PS5 user memory: the quartet mechanism (WP-M1..M3) — design of record
 
 Status 2026-12-06: the first independent-frame console bundle exposed a Sony `pmap_enter(prot=0)` no-op and killed guest init with SIGBUS. The repaired, accounted-but-non-present scaffold and exact-slot projection require a new matched mainline console gate before release.
 Plan: `docs/PS5_PORT_PLAN.md` section 5. Facts about the Sony kernel: `docs/PS5_RESEARCH_ANSWERS.md` 2, `docs/PS5_FIRST_CORE_RUN.md` (Q1-Q6), and the

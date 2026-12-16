@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PS5 kernel config parity with the FreeBSD profile: the PS5 fragment (config/lkl-ps5.config, appended after config/lkl-systemd.config) must not turn the VT / framebuffer options off (it adds the quartet option and the mm options of other owners); in particular it must not
+"""PS5 kernel config parity with the FreeBSD profile: the PS5 fragment (config/lkl-ps5.config, appended after config/lkl-systemd.config) must not turn the VT / framebuffer options off (it adds the vmalloc window, counter and scanout options and the mm options of other owners); in particular it must not
 turn the VT / framebuffer-console options off (B18 boot console on the scanout, text VTs with a getty: the first PS5 desktop run showed a hung blank VT1 because the PS5 fragment had
 `# CONFIG_VT_CONSOLE is not set`)."""
 from pathlib import Path
@@ -30,7 +30,9 @@ def parse(path):
 class KconfigParity(unittest.TestCase):
     def test_ps5_fragment_never_disables_the_vt_fb_or_drm_options(self):
         ps5 = parse(ROOT / 'config/lkl-ps5.config')
-        self.assertEqual(ps5.get('CONFIG_LKL_EXT_USER_QUARTET'), 'y')
+        self.assertEqual(ps5.get('CONFIG_LKL_VMALLOC_WINDOW_MB'), '256')
+        self.assertEqual(ps5.get('CONFIG_LKL_PS5_SCANOUT_CONTIG'), 'y')
+        self.assertNotIn('CONFIG_LKL_EXT_USER_QUARTET', ps5)
         for option, value in ps5.items():
             if option.startswith(('CONFIG_VT', 'CONFIG_FB', 'CONFIG_FRAMEBUFFER', 'CONFIG_DRM', 'CONFIG_FONT', 'CONFIG_INPUT')):
                 self.assertNotEqual(value, 'n', f'the PS5 fragment must not turn {option} off (FreeBSD parity)')

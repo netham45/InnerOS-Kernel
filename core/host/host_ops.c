@@ -244,8 +244,6 @@ struct lkl_host_operations lkl_core_host_ops = {
     .shmem_init = ft_op_shmem_init,
     .shmem_mmap = ft_op_shmem_mmap,
     .vmalloc_base = LKL_TARGET_RAM_DONATION ? host_op_vmalloc_base : 0,
-
-    .host_page_size = host_op_host_page_size,
 #if LKL_TARGET_PF
     .pf_now_ns = lkl_pf_now_ns,
     .pf_tsc_ns = lkl_pf_tsc_ns,
