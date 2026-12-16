@@ -176,7 +176,13 @@ static struct {
 } dump;
 /* Only the coordinator uses this scratch; never allocate on a kernel stack. */
 static struct lkl_snap_task cpu_snapshot[PF_TASKS];
-static uint64_t cpu_snapshot_at[PF_TASKS];
+static lkl_u64 cpu_snapshot_at[PF_TASKS];
+
+static lkl_u64
+pf_snapshot_now(void)
+{
+    return lkl_pf_now_ns();
+}
 
 static uint64_t
 pf_tsc(void)
@@ -1604,7 +1610,7 @@ pf_cpu_capture(struct pf_bank *bank, int ending)
 
     if (!ending)
         lkl_host_memset(bank->cpu_start, 0, sizeof(bank->cpu_start));
-    n = lkl_proc_snapshot_tasks_ex(cpu_snapshot, PF_TASKS, LKL_SNAP_F_NO_RESIDENT, cpu_snapshot_at, lkl_pf_now_ns);
+    n = lkl_proc_snapshot_tasks_ex(cpu_snapshot, PF_TASKS, LKL_SNAP_F_NO_RESIDENT, cpu_snapshot_at, pf_snapshot_now);
     const uint64_t after = lkl_pf_now_ns();
     const uint64_t midpoint = before + (after - before) / 2;
     if (ending) {
