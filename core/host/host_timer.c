@@ -16,6 +16,7 @@
  */
 #include "host_internal.h"
 #include "host_ops_decl.h"
+#include "host_life.h"
 #include "lkl_mw.h"
 #include "lkl_ft.h"
 #include "lkl_pf.h"
@@ -331,6 +332,7 @@ struct host_timer {
     int slot;                   /* index in timer_tab and the tm_due/tm_pending shadows */
 };
 static u64 g_tm_set, g_tm_cb, g_tm_run;    /* arms / callout deliveries / fn runs (diagnostic) */
+static u64 g_tm_created, g_tm_destroyed, g_tm_failed;      /* HL1 (host_life.h): timers allocated / freed / refused (no irq source or registry slot) */
 
 void
 lkl_host_timer_counts(lkl_u64 *set, lkl_u64 *callout, lkl_u64 *run)
@@ -409,6 +411,7 @@ host_op_timer_alloc(void (*fn)(void))
     HK(callout_init)(TIMER_CO(t), 1);
     t->src = lkl_host_irq_src_alloc(timer_irq_cb, t, timer_release);
     if (t->src < 0) {
+        H_ADD(&g_tm_failed, 1);
         host_kfree(t);
         return NULL;
     }
@@ -417,9 +420,12 @@ host_op_timer_alloc(void (*fn)(void))
 
         t->slot = (int)i;
         if (__atomic_compare_exchange_n(&timer_tab[i], &none, t, 0, __ATOMIC_SEQ_CST,
-                                        __ATOMIC_SEQ_CST))
+                                        __ATOMIC_SEQ_CST)) {
+            H_ADD(&g_tm_created, 1);
             return t;
+        }
     }
+    H_ADD(&g_tm_failed, 1);
     lkl_host_irq_src_free(t->src);          /* registry full: release frees t */
     return NULL;
 }
@@ -438,8 +444,24 @@ timer_cancel(struct host_timer *t)
     H_STORE(&tm_due[t->slot], 0);
 }
 
+void
+host_timer_life(lkl_u64 *created, lkl_u64 *destroyed, lkl_u64 *failed)
+{
+    *destroyed = H_LOAD(&g_tm_destroyed);
+    *created = H_LOAD(&g_tm_created);
+    *failed = H_LOAD(&g_tm_failed);
+}
+
 /* The guest's tick programming is the periodic path: at most one caller per LKL_TARGET_STATS_PERIOD_NS emits the target's counters-only ring line (never from a fault path; a tickless idle guest emits nothing). */
 static u64 stats_due;
+
+/* The trail (core/entry/trail.c): the 15 s stats line stops with a frozen or tickless guest, so the time it is overdue is the freeze detector.
+ * 0 = the line was never due yet (no guest tick so far) or the period is off. */
+lkl_u64
+host_stats_due_ns(void)
+{
+    return LKL_TARGET_STATS_PERIOD_NS != 0 ? H_LOAD(&stats_due) : 0;
+}
 
 extern void ps5_panicdiag_poll(void) __attribute__((weak));   /* core/target/ps5_diag: TEMPORARY 10.60 panic diagnostic (absent elsewhere); one load per call until panicstr is set */
 extern void ps5_gpuhang_poll(void) __attribute__((weak));     /* core/target/ps5_diag: 10.60 GPU hang capture (absent elsewhere); one load and a clock read per call, samples every 250 ms */
@@ -494,6 +516,7 @@ timer_destroy(struct host_timer *t)
 {
     timer_cancel(t);
     (void)HK(callout_stop_safe)(TIMER_CO(t), 1 /* CS_DRAIN */, NULL);
+    H_ADD(&g_tm_destroyed, 1);
     lkl_host_irq_src_free(t->src);          /* host_kfree via release */
 }
 

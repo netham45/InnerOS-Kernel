@@ -59,6 +59,12 @@ static u64 ram_in_resv;                     /* bytes of RAM inside the KVA reser
 static u64 resv_raw;                        /* full kva_alloc range when RAM's mapped base must be aligned (donation) */
 static u32 ram_mapped, ram_failed;
 static unsigned long *map_bits;            /* 1 bit per page of the reservation: currently mapped */
+/* LKL_TARGET_KMAP: 1 bit per page of the reservation whose PTE a LAZY unmap (munmap_lazy) cleared and that no flush has covered yet: another CPU may still translate the address to the old frame.  See stale_flush. */
+static unsigned long *stale_bits;
+static void *stale_lock;                    /* serialises the flushes (stale_flush): a flush that finds a bit already taken must not return before the invalidation of whoever took it has */
+static struct lkl_host_kmap_stats kmap_st;
+#define LAZY_MAX_BYTES  (2ull << 20)        /* a lazy unmap stays below one 2 MiB region: the target's KLEAVES leaf removal (a whole region) always takes the synchronous path */
+#define STALE_MERGE_PAGES 64u               /* pending runs this close share one all-CPU invalidation: one IPI round costs about as much as invalidating 64 pages on every CPU */
 
 static void
 bits_set(u64 first_page, u64 n, int val)
@@ -112,6 +118,116 @@ qremove_range(u64 va, u64 n)
         lkl_target_kmap_unmap(va, n * PAGE_SZ);
     else
         HK(pmap_qremove)(va, (int)n);
+}
+
+/*
+ * Lazy kernel-alias unmap.  Linux's vunmap leaves the invalidation of the unmapped range to the caller: vunmap_range, the vmalloc lazy purge (__purge_vmap_area_lazy: the area goes back to the free tree only after its
+ * flush), vm_unmap_aliases, vb_free blocks (purged before the VA is reused) and the percpu depopulate all call flush_tlb_kernel_range() after the PTEs are cleared and before the ADDRESS is handed out again
+ * (mm/vmalloc.c vunmap_range_noflush: "flush_tlb_kernel_range after it has returned ... and before the addresses are expected to cause a page fault or be re-mapped for something else"; the pages behind it may be
+ * reused earlier, and a stale translation of a freed page is never dereferenced: vm_unmap_aliases).  So a lazy unmap (munmap_lazy) only clears the PTE here and marks the page in stale_bits; the all-CPU invalidation is
+ * made once per flush_tlb_kernel_range (tlb_flush_kernel) for the marked pages in its range.  A page owes a flush from the moment its PTE is cleared until an invalidation that STARTED after that has returned:
+ *   - the bit is set AFTER the PTE is cleared and taken BEFORE the invalidation starts: a flush that takes a bit has therefore seen the clear, which is before its invalidation; a clear that races a flush and is not seen
+ *     leaves its bit set for the next one;
+ *   - flushes are serialised (stale_lock) from taking the bits to the end of the invalidation: a flush that finds a page's bit gone has waited for the invalidation of the flush that took it, so when ANY flush returns every
+ *     page of its range that was pending when it started has been invalidated by an invalidation that began after the page's PTE was cleared (Linux's flush_tlb_kernel_range contract);
+ *   - the host never maps a pending page again without flushing it first (host_op_shmem_mmap; Linux never asks), and never releases the RAM with a page pending (lkl_host_mem_release).
+ */
+
+/* Invalidate [ext_lo, ext_hi) (page indices of the reservation) on every CPU. */
+static void
+stale_extent(u64 ext_lo, u64 ext_hi)
+{
+    if (LKL_TARGET_KMAP)
+        lkl_target_kmap_flush(resv_base + ext_lo * PAGE_SZ, (ext_hi - ext_lo) * PAGE_SZ);
+    __atomic_fetch_add(&kmap_st.flush_ext, 1, __ATOMIC_RELAXED);
+}
+
+/* Flush every page of [lo, hi) (page aligned, inside the reservation) that is pending, and return how many were.  Pending pages less than STALE_MERGE_PAGES apart share one invalidation.  Caller holds stale_lock. */
+static u64
+stale_flush_locked(u64 lo, u64 hi)
+{
+    const u64 end = (hi - resv_base) / PAGE_SZ;
+    u64 p = (lo - resv_base) / PAGE_SZ, ext_lo = 0, ext_hi = 0, pages = 0;
+
+    while (p < end) {
+        const u64 wi = p / 64;
+        unsigned long m = ~0ul << (p % 64), got = 0;
+
+        if ((end - 1) / 64 == wi)
+            m &= ~0ul >> (63 - ((end - 1) % 64));
+        if ((__atomic_load_n(&stale_bits[wi], __ATOMIC_ACQUIRE) & m) != 0)
+            got = __atomic_fetch_and(&stale_bits[wi], ~m, __ATOMIC_SEQ_CST) & m;
+        while (got != 0) {
+            const u64 b = (u64)__builtin_ctzl(got), page = wi * 64 + b;
+            const unsigned long zeros = ~(got >> b);
+            const u64 run = zeros == 0 ? 64 - b : (u64)__builtin_ctzl(zeros);
+
+            got &= ~((run >= 64 ? ~0ul : (1ul << run) - 1) << b);
+            pages += run;
+            if (ext_hi != ext_lo && page - ext_hi <= STALE_MERGE_PAGES) {
+                ext_hi = page + run;
+                continue;
+            }
+            if (ext_hi != ext_lo)
+                stale_extent(ext_lo, ext_hi);
+            ext_lo = page;
+            ext_hi = page + run;
+        }
+        p = (wi + 1) * 64;
+    }
+    if (ext_hi != ext_lo)
+        stale_extent(ext_lo, ext_hi);
+    return pages;
+}
+
+static u64
+stale_flush(u64 lo, u64 hi)
+{
+    u64 pages;
+
+    lkl_host_hlock_lock(stale_lock);
+    pages = stale_flush_locked(lo, hi);
+    lkl_host_hlock_unlock(stale_lock);
+    return pages;
+}
+
+/* Is any page of [lo, hi) (page aligned, inside the reservation) pending?  Lock-free. */
+static int
+stale_pending(u64 lo, u64 hi)
+{
+    const u64 end = (hi - resv_base) / PAGE_SZ;
+    u64 p = (lo - resv_base) / PAGE_SZ;
+
+    while (p < end) {
+        const u64 wi = p / 64;
+        unsigned long m = ~0ul << (p % 64);
+
+        if ((end - 1) / 64 == wi)
+            m &= ~0ul >> (63 - ((end - 1) % 64));
+        if ((__atomic_load_n(&stale_bits[wi], __ATOMIC_ACQUIRE) & m) != 0)
+            return 1;
+        p = (wi + 1) * 64;
+    }
+    return 0;
+}
+
+/* munmap_lazy: clear the PTEs of n pages now, leave the all-CPU invalidation to the flush_tlb_kernel_range that Linux makes before it reuses the address (tlb_flush_kernel).  Targets that have no lazy form, and ranges that
+ * could hold a whole 2 MiB leaf, take the synchronous path. */
+static void
+qremove_range_lazy(u64 va, u64 n)
+{
+    u64 first = (va - resv_base) / PAGE_SZ, i;
+
+    if (!LKL_TARGET_KMAP || stale_bits == NULL || n * PAGE_SZ >= LAZY_MAX_BYTES) {
+        qremove_range(va, n);
+        return;
+    }
+    bits_set(first, n, 0);
+    if (lkl_target_kmap_unmap_lazy(va, n * PAGE_SZ) == 0)
+        return;                                                 /* no PTE was present: nothing can be cached */
+    for (i = first; i < first + n; i++)
+        __atomic_fetch_or(&stale_bits[i / 64], 1ul << (i % 64), __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&kmap_st.lazy_pages, n, __ATOMIC_RELAXED);
 }
 
 /* Map frames [first_frame, first_frame + n) at va: pmap_qenter of their vm_pages (the PS5: the target's own kernel PTEs), or (donated RAM) the target's run mapper.  0, or -1. */
@@ -251,8 +367,12 @@ ram_alloc(unsigned long size, int probe_headroom)
         ram_kva = 0;
     }
     map_bits = host_kmalloc(((resv_size / PAGE_SZ + 63) / 64) * sizeof(unsigned long), 1);
+    if (LKL_TARGET_KMAP) {
+        stale_bits = host_kmalloc(((resv_size / PAGE_SZ + 63) / 64) * sizeof(unsigned long), 1);
+        stale_lock = lkl_host_hlock_alloc();
+    }
     grp_single = host_kmalloc(((nblocks + 63) / 64) * sizeof(unsigned long), 1);
-    if (map_bits == NULL || grp_single == NULL) {
+    if (map_bits == NULL || grp_single == NULL || (LKL_TARGET_KMAP && (stale_bits == NULL || stale_lock == NULL))) {
         diag_step = 2;
         goto fail;
     }
@@ -479,6 +599,8 @@ host_op_shmem_mmap(void *addr, unsigned long pg_off, unsigned long size, enum lk
             (unsigned long)va, pg_off, size, (unsigned long)ram_size, ram_mapped, (unsigned long)resv_base, (unsigned long)resv_size);
         return NULL;
     }
+    if (stale_bits != NULL && stale_pending(va, va + size) && stale_flush(va, va + size) != 0)
+        __atomic_fetch_add(&kmap_st.forced, 1, __ATOMIC_RELAXED);          /* a pending page about to be mapped again: Linux flushes before it reuses an address, so this is a guest path that did not */
     if (map_frames(va, pg_off / PAGE_SZ, size / PAGE_SZ) != 0)
         return NULL;
     return addr;
@@ -494,6 +616,58 @@ host_op_munmap(void *addr, unsigned long size)
         return -1;
     qremove_range(va, size / PAGE_SZ);
     return 0;
+}
+
+/* munmap for the guest's kernel mappings (init_mm: vmalloc, vm_map_ram, per-CPU): the PTEs are cleared before this returns, the other CPUs may keep their cached translations until the guest's next
+ * flush_tlb_kernel_range over the range (tlb_flush_kernel), which Linux makes before it reuses the address.  Same checks and result as munmap. */
+int
+host_op_munmap_lazy(void *addr, unsigned long size)
+{
+    u64 va = (u64)(unsigned long)addr;
+
+    if (!ram_mapped || (va & (PAGE_SZ - 1)) || (size & (PAGE_SZ - 1)) ||
+        va < resv_base + RAM_IN_RESV || va + size > resv_base + resv_size)
+        return -1;
+    qremove_range_lazy(va, size / PAGE_SZ);
+    return 0;
+}
+
+/* flush_tlb_kernel_range(start, end): every CPU drops the translations of the pages of [start, end) that a lazy unmap left cached.  Pages outside the reservation, or none pending: no invalidation at all. */
+void
+host_op_tlb_flush_kernel(unsigned long start, unsigned long end)
+{
+    u64 lo = start, hi = end, t0, pages;
+
+    if (stale_bits == NULL || resv_base == 0)
+        return;
+    __atomic_fetch_add(&kmap_st.flush_ops, 1, __ATOMIC_RELAXED);
+    if (lo < resv_base)
+        lo = resv_base;
+    if (hi > resv_base + resv_size)
+        hi = resv_base + resv_size;
+    if (hi <= lo)
+        return;
+    lo &= ~(PAGE_SZ - 1);
+    hi = (hi + PAGE_SZ - 1) & ~(PAGE_SZ - 1);
+    t0 = host_op_time();
+    pages = stale_flush(lo, hi);
+    if (pages != 0) {
+        __atomic_fetch_add(&kmap_st.flush_hits, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&kmap_st.flush_pages, pages, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&kmap_st.flush_ns, host_op_time() - t0, __ATOMIC_RELAXED);
+    }
+}
+
+void
+lkl_host_kmap_stats(struct lkl_host_kmap_stats *out)
+{
+    out->lazy_pages = __atomic_load_n(&kmap_st.lazy_pages, __ATOMIC_RELAXED);
+    out->flush_ops = __atomic_load_n(&kmap_st.flush_ops, __ATOMIC_RELAXED);
+    out->flush_hits = __atomic_load_n(&kmap_st.flush_hits, __ATOMIC_RELAXED);
+    out->flush_pages = __atomic_load_n(&kmap_st.flush_pages, __ATOMIC_RELAXED);
+    out->flush_ext = __atomic_load_n(&kmap_st.flush_ext, __ATOMIC_RELAXED);
+    out->forced = __atomic_load_n(&kmap_st.forced, __ATOMIC_RELAXED);
+    out->flush_ns = __atomic_load_n(&kmap_st.flush_ns, __ATOMIC_RELAXED);
 }
 
 int
@@ -533,6 +707,8 @@ lkl_host_mem_release(void)
             }
         }
     }
+    if (resv_base != 0 && stale_bits != NULL)
+        (void)stale_flush(resv_base, resv_base + resv_size);   /* lazily unmapped pages Linux had not flushed yet (its last vfree, no purge since): no CPU may keep an alias of a frame that goes back below */
     if (ram_donated)
         lkl_target_ram_unmap_done();                           /* only now: lkl_target_ram_unmap restored each leaf's saved PDE; kva_free below hands the range to Sony */
     if (lkl_ram_frame != NULL) {
@@ -567,6 +743,14 @@ lkl_host_mem_release(void)
     if (map_bits != NULL) {
         host_kfree(map_bits);
         map_bits = NULL;
+    }
+    if (stale_bits != NULL) {
+        host_kfree(stale_bits);
+        stale_bits = NULL;
+    }
+    if (stale_lock != NULL) {
+        lkl_host_hlock_free(stale_lock);
+        stale_lock = NULL;
     }
     resv_raw = resv_base = resv_size = ram_size = 0;
     ram_mapped = 0;

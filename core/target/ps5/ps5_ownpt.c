@@ -20,7 +20,7 @@ typedef ps5_u64 __attribute__((may_alias)) u64a;
 #define IDX(va, lvl)  (((va) >> (12 + 9 * ((lvl) - 1))) & 0x1ffull)   /* index of va in a table of level lvl (1 PT, 2 PD, 3 PDP, 4 PML4) */
 #define ENTRY_SPAN(lvl) (1ull << (12 + 9 * ((lvl) - 1)))         /* bytes one entry of a table of level lvl maps */
 #define LEAF_2M       (2ull << 20)
-#define FREE_BATCH    64u
+#define FREE_BATCH    PS5_IBATCH_FREE
 #define USER_SLOTS    256u                                      /* PML4 entries of the user half */
 
 static ps5_u64 ld(volatile ps5_u64 *p)
@@ -352,24 +352,177 @@ static volatile ps5_u64 *own_slot(struct ps5_own *o, ps5_u64 va, int alloc, ps5_
     return own_entry(o, va, alloc, 1, ptpa, err, 0);
 }
 
+/* A list of unlinked table pages.  pa = the storage: a local array, or the batch's own (then q != 0 and the list is DEFERRED: ranges are recorded in q, pages stay queued until ps5_ibatch_flush). */
 struct freelist {
-    ps5_u64 pa[FREE_BATCH];
+    ps5_u64 *pa;
     unsigned n;
+    struct ps5_ibatch *q;
 };
 
-/* Tables unlinked from the tree wait here until every CPU has been told: only then may their pages go back to the reserve (and be handed to anything else). */
-static void fl_flush(struct ps5_own *o, struct freelist *fl, ps5_u64 lo, ps5_u64 hi)
+static void fl_open(struct freelist *fl, ps5_u64 *store, struct ps5_ibatch *q)
+{
+    fl->q = q;
+    fl->pa = q != 0 ? q->fpa : store;
+    fl->n = q != 0 ? q->nfree : 0;
+}
+
+static void fl_close(const struct freelist *fl)
+{
+    if (fl->q != 0)
+        fl->q->nfree = fl->n;
+}
+
+/* ---- the deferred invalidate (ps5_ownpt.h, ONE INVALIDATE PER PROJECTOR BATCH) ---- */
+
+void ps5_ibatch_init(struct ps5_ibatch *b)
+{
+    b->pmap = 0;
+    b->held = 0;
+    b->nrange = 0;
+    b->chgset = 0;
+    b->kind = PS5_INVAL_OTHER;
+    b->nfree = 0;
+    b->touched = 0;
+}
+
+/* Remember [lo, hi) for the flush: overlapping / touching ranges merge; a full list collapses to its hull.  The kind is the first non-OTHER one noted, the change kinds accumulate. */
+static void ib_note(struct ps5_ibatch *b, ps5_u64 lo, ps5_u64 hi, ps5_u64 touched, unsigned kind, unsigned chg)
+{
+    unsigned i, again;
+
+    b->touched += touched;
+    if (b->kind == PS5_INVAL_OTHER)
+        b->kind = kind;
+    b->chgset |= 1u << chg;
+    do {
+        again = 0;
+        for (i = 0; i < b->nrange; i++) {
+            if (lo <= b->hi[i] && hi >= b->lo[i]) {
+                if (b->lo[i] < lo)
+                    lo = b->lo[i];
+                if (b->hi[i] > hi)
+                    hi = b->hi[i];
+                b->nrange--;
+                b->lo[i] = b->lo[b->nrange];
+                b->hi[i] = b->hi[b->nrange];
+                again = 1;
+                break;
+            }
+        }
+    } while (again);
+    if (b->nrange == PS5_IBATCH_RANGES) {
+        for (i = 0; i < b->nrange; i++) {
+            if (b->lo[i] < lo)
+                lo = b->lo[i];
+            if (b->hi[i] > hi)
+                hi = b->hi[i];
+        }
+        b->nrange = 0;
+    }
+    b->lo[b->nrange] = lo;
+    b->hi[b->nrange] = hi;
+    b->nrange++;
+}
+
+/* Issue what was recorded (pmap lock held): one invalidate over the hull when that costs less than a round per range, else one per range. */
+static void ib_issue(struct ps5_ibatch *b)
+{
+    const unsigned n = b->nrange, chg = chg_pick(b->chgset);
+    ps5_u64 lo, hi, pages = 0, hull, hull_cost;
+    unsigned i;
+
+    if (n == 0)
+        return;
+    lo = b->lo[0];
+    hi = b->hi[0];
+    for (i = 0; i < n; i++) {
+        if (b->lo[i] < lo)
+            lo = b->lo[i];
+        if (b->hi[i] > hi)
+            hi = b->hi[i];
+        pages += (b->hi[i] - b->lo[i]) / PS5_OWN_PAGE_BYTES;
+    }
+    hull = (hi - lo) / PS5_OWN_PAGE_BYTES;
+    hull_cost = PS5_IBATCH_ROUND_PAGES + (hull >= PS5_IBATCH_FULL_PAGES ? PS5_IBATCH_FULL_COST : hull);
+    if (n == 1 || hull_cost <= (ps5_u64)n * PS5_IBATCH_ROUND_PAGES + pages) {
+        inval(b->pmap, lo, hi, b->touched, b->kind, chg);
+    } else {
+        for (i = 0; i < n; i++)
+            inval(b->pmap, b->lo[i], b->hi[i], i == 0 ? b->touched : 0, b->kind, chg);
+    }
+    b->nrange = 0;
+    b->touched = 0;
+    b->chgset = 0;
+    b->kind = PS5_INVAL_OTHER;
+}
+
+/* Take the pmap lock for the batch (once; every later op of the batch runs under it). */
+static void ib_lock(struct ps5_ibatch *b, void *pmap)
+{
+    if (b->held && b->pmap != pmap)
+        ps5_ibatch_flush(b);
+    if (!b->held) {
+        ps5_pte_group_lock(pmap);
+        b->pmap = pmap;
+        b->held = 1;
+    }
+}
+
+unsigned ps5_ibatch_flush(struct ps5_ibatch *b)
+{
+    const unsigned freed = b->held ? b->nfree : 0;
+    unsigned i;
+
+    if (!b->held)
+        return 0;
+    ib_issue(b);                                            /* before a single unlinked table can be handed to anyone else */
+    for (i = 0; i < b->nfree; i++)
+        ps5_ptres_page_put(b->fpa[i]);
+    b->nfree = 0;
+    ps5_pte_group_unlock(b->pmap);
+    b->held = 0;
+    b->pmap = 0;
+    return freed;
+}
+
+/* An invalidate of an op: made now, or recorded when the list belongs to a batch. */
+static void inval_fl(const struct freelist *fl, void *pmap, ps5_u64 sva, ps5_u64 eva, ps5_u64 touched, unsigned kind, unsigned chg)
+{
+    if (fl->q != 0)
+        ib_note(fl->q, sva, eva, touched, kind, chg);
+    else
+        inval(pmap, sva, eva, touched, kind, chg);
+}
+
+/* Tables unlinked from the tree wait here until every CPU has been told: only then may their pages go back to the reserve (and be handed to anything else).  Forced: invalidate (everything a batch has recorded too) and free now. */
+static void fl_drain(struct ps5_own *o, struct freelist *fl, ps5_u64 lo, ps5_u64 hi)
 {
     unsigned i;
 
     if (fl->n == 0)
         return;
-    inval(o->pmap, lo, hi, 0, PS5_INVAL_OTHER, PS5_CHG_OTHER);
+    if (fl->q != 0) {
+        ib_note(fl->q, lo, hi, 0, PS5_INVAL_OTHER, PS5_CHG_OTHER);
+        ib_issue(fl->q);
+    } else {
+        inval(o->pmap, lo, hi, 0, PS5_INVAL_OTHER, PS5_CHG_OTHER);
+    }
     for (i = 0; i < fl->n; i++) {
         ps5_ptres_page_put(fl->pa[i]);
         o->pages--;
     }
     fl->n = 0;
+}
+
+/* End of an op: its unlinked tables are freed after the invalidate, or (batch) stay queued with the range recorded for the flush. */
+static void fl_flush(struct ps5_own *o, struct freelist *fl, ps5_u64 lo, ps5_u64 hi)
+{
+    if (fl->q != 0) {
+        if (fl->n != 0)
+            ib_note(fl->q, lo, hi, 0, PS5_INVAL_OTHER, PS5_CHG_OTHER);
+        return;
+    }
+    fl_drain(o, fl, lo, hi);
 }
 
 /* The table of level `from` on the way to va holds no entry any more: unlink it from its parent and queue its page; a parent left without entries is unlinked the same way, up to (not including) the top table. */
@@ -393,7 +546,7 @@ static void prune(struct ps5_own *o, ps5_u64 va, unsigned from, struct freelist 
             return;
         (void)xchg0(&tbl(path[lvl + 1])[IDX(va, lvl + 1)]);
         if (fl->n == FREE_BATCH)
-            fl_flush(o, fl, lo, hi);
+            fl_drain(o, fl, lo, hi);
         fl->pa[fl->n++] = path[lvl];
         count_down(path[lvl + 1], 1);
     }
@@ -418,7 +571,7 @@ static int drop_leaf(struct ps5_own *o, ps5_u64 w, struct freelist *fl, ps5_u64 
         return 0;
     (void)xchg0(p);
     count_down(tpa, 1);
-    inval(o->pmap, w, w + LEAF_2M, LEAF_2M / PS5_OWN_PAGE_BYTES, PS5_INVAL_OTHER, PS5_CHG_CLEAR);
+    inval_fl(fl, o->pmap, w, w + LEAF_2M, LEAF_2M / PS5_OWN_PAGE_BYTES, PS5_INVAL_OTHER, PS5_CHG_CLEAR);
     prune(o, w, 2, fl, lo, hi);
     return 1;
 }
@@ -552,9 +705,10 @@ static int in_range(const struct ps5_own *o, ps5_u64 va, ps5_u64 bytes)
 static void rollback(struct ps5_own *o, ps5_u64 va, unsigned done)
 {
     struct freelist fl;
+    ps5_u64 fpa[FREE_BATCH];
     ps5_u64 a, hi = (va + (ps5_u64)done * PS5_OWN_PAGE_BYTES + LEAF_2M - 1) & ~(LEAF_2M - 1), lo = va & ~(LEAF_2M - 1), ptpa;
 
-    fl.n = 0;
+    fl_open(&fl, fpa, 0);
     for (a = va; a < va + (ps5_u64)done * PS5_OWN_PAGE_BYTES; a += PS5_OWN_PAGE_BYTES) {
         int e2 = 0;
         volatile ps5_u64 *s = own_slot(o, a, 0, &ptpa, &e2);
@@ -626,6 +780,7 @@ int ps5_own_map(struct ps5_own *o, ps5_u64 va, const ps5_u64 *pa, unsigned n, un
 int ps5_own_set(struct ps5_own *o, ps5_u64 va, const ps5_u64 *pa, const unsigned char *acc, unsigned n)
 {
     struct freelist fl;
+    ps5_u64 fpa[FREE_BATCH];
     ps5_u32 need;
     ps5_u64 ptpa, w, lo = va & ~(LEAF_2M - 1), hi = (va + (ps5_u64)n * PS5_OWN_PAGE_BYTES + LEAF_2M - 1) & ~(LEAF_2M - 1);
     unsigned i, changed = 0, bcast = 0, seen = 0;
@@ -639,7 +794,7 @@ int ps5_own_set(struct ps5_own *o, ps5_u64 va, const ps5_u64 *pa, const unsigned
     need = ps5_own_pt_need(o, va, (ps5_u64)n * PS5_OWN_PAGE_BYTES);
     if (need != 0 && !room(need))
         return E_NOMEM;
-    fl.n = 0;
+    fl_open(&fl, fpa, 0);
     ps5_pte_group_lock(o->pmap);
     err = verify(o);
     for (w = lo; err == 0 && w < hi; w += LEAF_2M)
@@ -711,6 +866,7 @@ int ps5_own_set(struct ps5_own *o, ps5_u64 va, const ps5_u64 *pa, const unsigned
 int ps5_own_set_2m(struct ps5_own *o, ps5_u64 va, ps5_u64 pa, unsigned prot)
 {
     struct freelist fl;
+    ps5_u64 fpa[FREE_BATCH];
     ps5_u32 need;
     ps5_u64 tpa;
     volatile ps5_u64 *p;
@@ -721,7 +877,7 @@ int ps5_own_set_2m(struct ps5_own *o, ps5_u64 va, ps5_u64 pa, unsigned prot)
     need = ps5_own_pt_need(o, va, LEAF_2M);
     if (need > 0 && !room(need))
         return E_NOMEM;
-    fl.n = 0;
+    fl_open(&fl, fpa, 0);
     ps5_pte_group_lock(o->pmap);
     err = verify(o);
     if (err == 0) {
@@ -748,7 +904,7 @@ int ps5_own_set_2m(struct ps5_own *o, ps5_u64 va, ps5_u64 pa, unsigned prot)
     return err;
 }
 
-ps5_u64 ps5_own_unmap(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes)
+ps5_u64 ps5_own_unmap_b(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes, struct ps5_ibatch *q)
 {
     struct freelist fl;
     ps5_u64 a, end, cleared = 0, lo, hi;
@@ -758,8 +914,8 @@ ps5_u64 ps5_own_unmap(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes)
     end = va + bytes;
     lo = va & ~(LEAF_2M - 1);
     hi = (end + LEAF_2M - 1) & ~(LEAF_2M - 1);
-    fl.n = 0;
-    ps5_pte_group_lock(o->pmap);
+    ib_lock(q, o->pmap);
+    fl_open(&fl, 0, q);
     if (verify(o) == 0) {
         for (a = va; a < end;) {
             const ps5_u64 w_end = (a | (LEAF_2M - 1)) + 1 < end ? (a | (LEAF_2M - 1)) + 1 : end;
@@ -802,25 +958,36 @@ ps5_u64 ps5_own_unmap(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes)
             a = w_end;
         }
         if (cleared != 0) {
-            inval(o->pmap, va, end, cleared, PS5_INVAL_UNMAP, PS5_CHG_CLEAR);
+            inval_fl(&fl, o->pmap, va, end, cleared, PS5_INVAL_UNMAP, PS5_CHG_CLEAR);
             ps5_mm_stat_edit((unsigned)cleared, 0);
         }
         fl_flush(o, &fl, lo, hi);
     }
-    ps5_pte_group_unlock(o->pmap);
+    fl_close(&fl);
     return cleared;
 }
 
+ps5_u64 ps5_own_unmap(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes)
+{
+    struct ps5_ibatch b;
+    ps5_u64 n;
+
+    ps5_ibatch_init(&b);
+    n = ps5_own_unmap_b(o, va, bytes, &b);
+    o->pages -= ps5_ibatch_flush(&b);
+    return n;
+}
+
 /* exact = 1: every present PTE gets exactly `prot` (never creates a mapping).  exact = 0: access &= prot, no READ left clears the PTE (never an upgrade). */
-static int prot_range(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes, unsigned prot, int exact)
+static int prot_range(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes, unsigned prot, int exact, struct ps5_ibatch *q)
 {
     struct freelist fl;
     ps5_u64 a, end = va + bytes, changed = 0, lo = va & ~(LEAF_2M - 1), hi = (end + LEAF_2M - 1) & ~(LEAF_2M - 1);
     unsigned chgset = 0;
     int err;
 
-    fl.n = 0;
-    ps5_pte_group_lock(o->pmap);
+    ib_lock(q, o->pmap);
+    fl_open(&fl, 0, q);
     err = verify(o);
     if (err == 0) {
         for (a = va; a < end;) {
@@ -888,27 +1055,45 @@ static int prot_range(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes, unsigned pro
             }
         }
         if (changed != 0) {
-            inval(o->pmap, va, end, changed, PS5_INVAL_PROT, chg_pick(chgset));
+            inval_fl(&fl, o->pmap, va, end, changed, PS5_INVAL_PROT, chg_pick(chgset));
             ps5_mm_stat_edit((unsigned)changed, 0);
         }
         fl_flush(o, &fl, lo, hi);
     }
-    ps5_pte_group_unlock(o->pmap);
+    fl_close(&fl);
     return err != 0 ? -err : (int)changed;
+}
+
+static int protect_one(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes, unsigned prot, int exact)
+{
+    struct ps5_ibatch b;
+    int r;
+
+    ps5_ibatch_init(&b);
+    r = prot_range(o, va, bytes, prot, exact, &b);
+    o->pages -= ps5_ibatch_flush(&b);
+    return r;
 }
 
 int ps5_own_protect(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes, unsigned prot)
 {
     if (!in_range(o, va, bytes) || (prot & ~7u) != 0 || (prot & PS5_ACC_R) == 0)
         return -E_INVAL;
-    return prot_range(o, va, bytes, prot, 1);
+    return protect_one(o, va, bytes, prot, 1);
 }
 
 int ps5_own_restrict(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes, unsigned allowed)
 {
     if (!in_range(o, va, bytes) || (allowed & ~7u) != 0)
         return -E_INVAL;
-    return prot_range(o, va, bytes, allowed, 0);
+    return protect_one(o, va, bytes, allowed, 0);
+}
+
+int ps5_own_restrict_b(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes, unsigned allowed, struct ps5_ibatch *q)
+{
+    if (!in_range(o, va, bytes) || (allowed & ~7u) != 0)
+        return -E_INVAL;
+    return prot_range(o, va, bytes, allowed, 0, q);
 }
 
 int ps5_own_read(struct ps5_own *o, ps5_u64 va, ps5_u64 *pte)
@@ -1052,7 +1237,7 @@ int ps5_own_as_set_2m(void *pmap, ps5_u64 va, ps5_u64 pa, unsigned prot)
     return err != 0 ? err : ps5_own_set_2m(&o, va, pa, prot);
 }
 
-static ps5_u64 as_each(void *pmap, ps5_u64 va, ps5_u64 bytes, unsigned allowed, int unmap)
+static ps5_u64 as_each(void *pmap, ps5_u64 va, ps5_u64 bytes, unsigned allowed, int unmap, struct ps5_ibatch *q)
 {
     ps5_u64 cur = va, end = va + bytes, n = 0;
 
@@ -1064,9 +1249,9 @@ static ps5_u64 as_each(void *pmap, ps5_u64 va, ps5_u64 bytes, unsigned allowed, 
 
         if (as_ctx(pmap, cur, 0, &o) == 0) {
             if (unmap) {
-                n += ps5_own_unmap(&o, cur, stop - cur);
+                n += ps5_own_unmap_b(&o, cur, stop - cur, q);
             } else {
-                int r = ps5_own_restrict(&o, cur, stop - cur, allowed);
+                int r = ps5_own_restrict_b(&o, cur, stop - cur, allowed, q);
 
                 if (r > 0)
                     n += (ps5_u64)r;
@@ -1077,14 +1262,36 @@ static ps5_u64 as_each(void *pmap, ps5_u64 va, ps5_u64 bytes, unsigned allowed, 
     return n;
 }
 
+ps5_u64 ps5_own_as_unmap_b(void *pmap, ps5_u64 va, ps5_u64 bytes, struct ps5_ibatch *q)
+{
+    return as_each(pmap, va, bytes, 0, 1, q);
+}
+
+ps5_u64 ps5_own_as_restrict_b(void *pmap, ps5_u64 va, ps5_u64 bytes, unsigned allowed, struct ps5_ibatch *q)
+{
+    return as_each(pmap, va, bytes, allowed, 0, q);
+}
+
 ps5_u64 ps5_own_as_unmap(void *pmap, ps5_u64 va, ps5_u64 bytes)
 {
-    return as_each(pmap, va, bytes, 0, 1);
+    struct ps5_ibatch b;
+    ps5_u64 n;
+
+    ps5_ibatch_init(&b);
+    n = as_each(pmap, va, bytes, 0, 1, &b);
+    ps5_ibatch_flush(&b);
+    return n;
 }
 
 ps5_u64 ps5_own_as_restrict(void *pmap, ps5_u64 va, ps5_u64 bytes, unsigned allowed)
 {
-    return as_each(pmap, va, bytes, allowed, 0);
+    struct ps5_ibatch b;
+    ps5_u64 n;
+
+    ps5_ibatch_init(&b);
+    n = as_each(pmap, va, bytes, allowed, 0, &b);
+    ps5_ibatch_flush(&b);
+    return n;
 }
 
 unsigned ps5_own_as_release(void *pmap)

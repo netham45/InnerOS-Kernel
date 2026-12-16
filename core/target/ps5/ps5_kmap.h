@@ -10,7 +10,8 @@
  *     never touches Sony's accounting (resident_count, wire counts, pv lists): the mappings are unmanaged and have no vm_page;
  *   * a range that needs a table page that is not there (a PDE that is empty, or a leaf) is refused (ENOENT), never created: the core does not take page-table pages from Sony's pool for these mappings;
  *   * every change that removes or replaces a translation is followed by pmap's all-CPU invalidation of the kernel range (raw->invalidate_range under the lock: the same call and the same all-CPU shootdown as
- *     ps5_ownpt.c, for kernel addresses every CPU is in the active set).  A first install needs none (x86 caches no not-present entries).
+ *     ps5_ownpt.c, for kernel addresses every CPU is in the active set).  A first install needs none (x86 caches no not-present entries).  One exception, owned by host_mem.c: the guest's vunmap of a hosted alias
+ *     (ps5_kmap_unmap_lazy) clears the PTE at once and leaves the invalidation to ps5_kmap_flush, which the guest's flush_tlb_kernel_range reaches before Linux reuses the address (docs/PS5_FULL_SYSTEM_RAM_DESIGN.md 8b).
  *
  * Results are positive errno values: 22 EINVAL, 2 ENOENT (no page-table page behind the address), 17 EEXIST (a PTE is already present: the arena is never mapped twice).
  */
@@ -25,9 +26,16 @@
 int ps5_kmap_map(ps5_u64 kva, const ps5_u64 *pa, unsigned n);
 /* Clear every present PTE of [kva, kva + bytes) and invalidate the range on every CPU.  Returns the number of PTEs cleared. */
 ps5_u64 ps5_kmap_unmap(ps5_u64 kva, ps5_u64 bytes);
-/* Counters of ps5_kmap_unmap since boot (TSC cycles); `single` = calls of exactly one page (a Linux pte_clear), `if_off` = calls made with interrupts disabled (the all-CPU invalidate would hit its ud2). */
+/* The same PTE clear without the all-CPU invalidate: other CPUs may keep using the translations they cached until ps5_kmap_flush covers them (the guest's vunmap semantics, host_mem.c).  The caller must flush every
+ * page this cleared before it maps that address again, before it hands the frame to anyone who needs no stale view of it, and before kva_free.  Returns the number of PTEs cleared (0: nothing was cached to flush). */
+ps5_u64 ps5_kmap_unmap_lazy(ps5_u64 kva, ps5_u64 bytes);
+/* Invalidate [kva, kva + bytes) (rounded out to 4 KiB) on every CPU, synchronously (every CPU has dropped the translations when this returns).  Needs interrupts enabled, like every all-CPU shootdown of the kernel pmap. */
+void ps5_kmap_flush(ps5_u64 kva, ps5_u64 bytes);
+/* Counters since boot (TSC cycles).  unmap_*: every ps5_kmap_unmap / _lazy call; `single` = calls of exactly one page (a Linux pte_clear), `lazy` = calls that left the invalidate to ps5_kmap_flush, `if_off` = synchronous calls made with
+ * interrupts disabled (the all-CPU invalidate would hit its ud2).  flush_*: ps5_kmap_flush calls, the pages of their ranges, cycles per call summed / worst, calls made with interrupts disabled. */
 struct ps5_kmap_stats {
-    ps5_u64 unmap_calls, unmap_pages, unmap_cleared, unmap_single, unmap_cycles, unmap_max_cycles, unmap_if_off;
+    ps5_u64 unmap_calls, unmap_pages, unmap_cleared, unmap_single, unmap_cycles, unmap_max_cycles, unmap_if_off, unmap_lazy;
+    ps5_u64 flush_calls, flush_pages, flush_cycles, flush_max_cycles, flush_if_off;
 };
 void ps5_kmap_stats_get(struct ps5_kmap_stats *out);
 /* The page-directory entry of a kernel address (read-only walk through the DMAP; 0 when the PML4 / PDP entry is empty or a 1 GiB leaf). */

@@ -25,6 +25,7 @@
  */
 #include "host_internal.h"
 #include "lkl_mw.h"
+#include "host_life.h"
 #include "host_ops_decl.h"
 
 #define LAUNCH_CANCELLED 3u
@@ -62,6 +63,7 @@ static void *g_kproc;
 static void *g_anchor_td;
 static unsigned long g_anchor_tid;
 static u32 g_nkthread;
+static u64 g_thr_created, g_thr_exited, g_thr_failed, g_thr_retries;    /* HL1 (host_life.h): cumulative, never reset */
 static unsigned long g_hw_max;          /* deepest stack use of exited kthreads */
 
 /*
@@ -92,6 +94,8 @@ leave_note(void)
 {
     char *td;
     u32 slot;
+
+    H_ADD(&g_thr_exited, 1);            /* every kthread exit path calls this just before its LAST decrement of g_nkthread */
 
     if (!LKL_HOST_TRACK_LEAVERS)
         return;
@@ -234,6 +238,15 @@ u32
 host_nkthread(void)
 {
     return H_LOAD(&g_nkthread);
+}
+
+void
+host_thread_life(lkl_u64 *created, lkl_u64 *exited, lkl_u64 *failed, lkl_u64 *retries)
+{
+    *exited = H_LOAD(&g_thr_exited);            /* exited first: a racing create then shows live >= 0 */
+    *created = H_LOAD(&g_thr_created);
+    *failed = H_LOAD(&g_thr_failed);
+    *retries = H_LOAD(&g_thr_retries);
 }
 
 void *
@@ -519,12 +532,15 @@ host_thread_create_named_budget(void (*fn)(void *), void *arg,
             (deadline && host_op_time() >= deadline))
             break;
         (void)HK(pause_sbt)("lklthr", 42949673ll /* 10 ms */, 0, 0);
+        H_ADD(&g_thr_retries, 1);
     }
     if (err != 0) {
+        H_ADD(&g_thr_failed, 1);
         H_SUB(&g_nkthread, 1);          /* no thread was created */
         host_kfree(l);                  /* nobody else holds l */
         return 0;
     }
+    H_ADD(&g_thr_created, 1);
     /*
      * A newly created thread must either start or be cancelled before the
      * creator can release its arguments. The ordinary launch allows 60 s;

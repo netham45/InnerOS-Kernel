@@ -10,6 +10,7 @@
 #include "lkl_keep.h"
 #include "lkl_mm.h"
 #include "lkl_mm_counter.h"
+#include "lkl_host.h"
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 
@@ -378,7 +379,6 @@ extern void lkl_mm_leaf_counts(ps5_u32 out[2]) __attribute__((weak));      /* mm
 
 extern void ps5_lease_stats_line(void) __attribute__((weak));       /* ps5_lease_stats.c: the lease-phase lines (absent in host builds that do not link it) */
 extern void lkl_net_icmp_line(void) __attribute__((weak));          /* core/net/net_icmp.inc: the ICMP echo proxy counters (absent unless LKL_TARGET_NET_ICMP; silent until a counter moved) */
-extern void lkl_s6_stats_lines(void) __attribute__((weak));  /* core/host/fd_acct.c: net / bridge / kq / kfds lines (S6) */
 extern void lkl_net_socket_line(void) __attribute__((weak));        /* socket-table occupancy and separate registry/native fd pressure */
 extern void lkl_dev_file_line(void) __attribute__((weak));          /* core/dev/dev_blk_file.c: part-file descriptor open/close and reference counters (silent until a part was opened) */
 extern void lkl_proc_steps_line(void) __attribute__((weak));        /* core/proc/proc_start.c: LKL_PROC_STEPS counters (writes nothing while the knob is off; absent in host builds without core/proc) */
@@ -434,12 +434,18 @@ void lkl_target_stats_line(void)
     }
     {   /* ps5_kmap.c ps5_kmap_unmap: every Linux pte_clear of a hosted alias is one single-page call with a synchronous all-CPU invalidate; cyc = TSC cycles per call summed / worst; if_off = calls with interrupts disabled */
         struct ps5_kmap_stats ks;
+        struct lkl_host_kmap_stats hs;
 
         ps5_kmap_stats_get(&ks);
         if (ks.unmap_calls != 0)
-            lkl_printf("ps5: stats: kmap-unmap calls=%llu pages=%llu cleared=%llu single=%llu cyc=%llu max_cyc=%llu if_off=%llu\n", (unsigned long long)ks.unmap_calls, (unsigned long long)ks.unmap_pages,
+            lkl_printf("ps5: stats: kmap-unmap calls=%llu pages=%llu cleared=%llu single=%llu cyc=%llu max_cyc=%llu if_off=%llu lazy=%llu\n", (unsigned long long)ks.unmap_calls, (unsigned long long)ks.unmap_pages,
                        (unsigned long long)ks.unmap_cleared, (unsigned long long)ks.unmap_single, (unsigned long long)ks.unmap_cycles, (unsigned long long)ks.unmap_max_cycles,
-                       (unsigned long long)ks.unmap_if_off);
+                       (unsigned long long)ks.unmap_if_off, (unsigned long long)ks.unmap_lazy);
+        lkl_host_kmap_stats(&hs);
+        if (hs.flush_ops != 0)
+            lkl_printf("ps5: stats: kmap-flush ops=%llu hits=%llu stale=%llu ext=%llu span=%llu cyc=%llu max_cyc=%llu forced=%llu if_off=%llu\n", (unsigned long long)hs.flush_ops, (unsigned long long)hs.flush_hits,
+                       (unsigned long long)hs.flush_pages, (unsigned long long)hs.flush_ext, (unsigned long long)ks.flush_pages, (unsigned long long)ks.flush_cycles, (unsigned long long)ks.flush_max_cycles,
+                       (unsigned long long)hs.forced, (unsigned long long)ks.flush_if_off);
     }
     if (lkl_mm_leaf_counts != 0) {
         ps5_u32 lc[2];
@@ -468,8 +474,6 @@ void lkl_target_stats_line(void)
         lkl_mm_vplock_line();
     if (lkl_net_icmp_line != 0)
         lkl_net_icmp_line();
-    if (lkl_s6_stats_lines != 0)
-        lkl_s6_stats_lines();
 }
 
 /*

@@ -64,8 +64,8 @@ so that `pend`/`irq pending` lines appear WHILE a stall lasts.
 | step | code | wait / wake | measured by |
 |---|---|---|---|
 | guest kick | `dev_virtio.c virtio_write(QUEUE_NOTIFY)` -> `dev_virtio_process_queue` -> `process_one` -> `blk_enqueue` | none (lease holder); EVENT_IDX `avail_event` is set, then the avail index re-tested after a full fence | - |
-| queue -> worker | `dev_blk.c blk_enqueue` publishes the job under `b->lock`, then `blk_kick` (word++ then `lkl_host_wake`) | worker idle wait `lkl_mw_wait_ms_teardown(&b->kick, seen, BLK_IDLE_MS=250)`; `seen` is read BEFORE the queue test | `blk.worker` (`found` on open/close request or runnable job after a timeout) |
-| ordered writes | `next_order++` under the lock then `blk_kick` | same word, all workers woken | `blk.worker` |
+| queue -> worker | `dev_blk.c blk_enqueue` publishes the job under `b->lock`, then `blk_kick`: it claims ONE idle worker's bit in `b->idle_mask`, bumps that worker's private `wake` word and `lkl_host_wake`s it. A worker sets its bit BEFORE it scans for work (Dekker with the kicker's full fence), and `blk_busy` passes on a wake that claimed an already-busy worker; a worker that took a job kicks the next idle one when more work is queued | worker idle wait `lkl_mw_wait_ms_teardown(&worker->wake, seen, wait_ms)`: `BLK_IDLE_MS`=5000 safety bound, or the time to the earliest swap-linger deadline; `seen` is read BEFORE the bit is set and the queue tested | `blk.worker` (`found` on open/close request or runnable job after a timeout) |
+| fan-out piece / stop | `blk_piece_finish` bumps `b->fan_kick` (all fan-out parents) and kicks one idle worker for the next stripe; open, close and stop use `blk_kick_all` | parents wait on `b->fan_kick` | `blk.worker` |
 | host I/O | `dev_blk_file.c file_io`: synchronous `kern_preadv/pwritev/fsync` in the worker | none (a slow PS5 file system is a long `take->done`, not a lost wake) | FnTimers `blk.rd/wr/flush`, `blk.submit_to_host` |
 | completion | `dev_virtio_req_complete`: used entry, used idx (release), FULL fence, then `used_event`/`avail` tests, `deliver_irq` | none | FnTimers `blk.complete_to_irq` |
 | irq raise | `deliver_irq_bits`: `int_status |= bits`, fence, `lkl_host_irq_raise(src)` = `irq_pending |= bit`, `host_wake_all(&irq_pending)` | lkl-irq thread sleeps UNTIMED on `irq_pending` (enter bucket, test word, sleep: Dekker-safe) | `host.irq_pump` latency + `ps5: mw irq pending` |
@@ -97,7 +97,7 @@ after full fences.  Nothing is claimed beyond that: the PS5 run decides.  What t
 
 | site | file / function | word / predicate | work that is pending | timeout | can miss |
 |---|---|---|---|---|---|
-| `blk.worker` | dev_blk.c `blk_worker` | `b->kick` | job runnable, open/close request | 250 ms idle | yes (word + found) |
+| `blk.worker` | dev_blk.c `blk_worker` | `worker->wake` (one per worker) | job runnable, open/close request | 5 s idle (or the linger deadline) | yes (word + found) |
 | `blk.req_wait` | dev_blk.c `blk_wait_req` | `b->done` | request state 3 | 100 ms slices | yes |
 | `gpu.worker` | dev_gpu.c `gpu_worker` | `g->kick` | event queue entry, inbox job, open request (the presenter frame timer is time-driven) | idle / frame deadline | yes |
 | `gpu.open_wait` | dev_gpu.c `gpu_wait_open` | `g->done` | open_req 3 | 100 ms slices | yes |
@@ -107,7 +107,7 @@ after full fences.  Nothing is claimed beyond that: the PS5 run decides.  What t
 | `snd.pa_recv`, `gpu.vtest_recv` | dev_snd_pa.c `spa_recv_some`, dev_gpu_vtest.c `vt_recv_some` | blocking `soreceive` with `SO_RCVTIMEO` = one 100 ms slice | waits = receives, `to` = slices that ran out (EAGAIN), `wait_ms` = time blocked | 100 ms | no (the kernel's sbwait owns the wake) |
 | `lease.sampler` | lease.c `sampler` | `wd.stop` | periodic tick by design (SAMPLE_MS) | SAMPLE_MS | only the stop word |
 | `lease.ctl_wait` | lease.c `ctl_wait` (`lkl_mw_wait_ms_intr`) | `ctl_word` | the lease was released (kernel `cpu_ctl_notify` moves the word at every release with a waiter) | the control budget (10 s) | yes + signal case |
-| `net.worker` | net_sock.c `net_main` | `N.kick` | queued guest call | 100 ms idle | yes (word + found) |
+| `net.worker` | net_sock.c `net_main` | `N.kick` | queued guest call, a released strand with a queued call, STOP, DEAD, a software TCP_USER_TIMEOUT or ICMP deadline (worker 0) | none when idle (an untimed sleep; worker 0 sleeps to its next deadline); 100 ms while DEAD waits for in-flight direct calls | word only (an untimed sleep cannot time out, so `found` cannot fire; a lost kick would show as a stuck call: net q / oldest_ms in the stats line) |
 | `bridge.worker` | bridge.c `br_main` | `B.kick` | queued bridge call | 100 ms idle | yes (word + found) |
 | `bridge.call_wait` | bridge.c `submit` | `c->done` | call finished | 1 s slices | yes |
 | `console.read` / `console.write` | console.c `op_read` / `op_write_in` | ring `seq` | bytes / room in the ring | caller's `timeout_ms` | yes (word + found) |

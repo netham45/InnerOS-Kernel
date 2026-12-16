@@ -11,11 +11,34 @@
 
 #define GH_HIDDEN __attribute__((visibility("hidden")))
 extern int lkl_printf(const char *fmt, ...) GH_HIDDEN;
+extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) GH_HIDDEN;
 
 #define GH_FIRMWARE_1060   0x10600006ull
 #define GH_MMIO_BASE_OFF   0x3a12538ull       /* kernel image offset of the qword holding the MMIO window's kernel VA */
 #define GH_MMIO_BYTES      0x40000ull         /* every register below is inside the first 0x31000 bytes */
 #define GH_VA_MIN          0xffff800000000000ull
+
+/* Kernel statics of firmware 10.60 read by the heartbeat report (offsets from the kernel image base, from kernel_1060.bin: the gc driver's own debug dump "Dumping ACV info" at 0x3ebfd0,
+ * gc_reset at 0x733120, own_gfx_ring at 0x90ce40, the GPU protection fault handler at 0x3723a0).  All of them lie inside the image, so no pointer from them is followed except the gc softc,
+ * which must itself be inside the image (it is the static object at 0x37c4590). */
+#define GC_IMAGE_BYTES     0x3c8c000ull       /* size of kernel_1060.bin */
+#define GC_OFF_SC_SLOT     0x39dde00ull       /* qword: &gc softc */
+#define GC_OFF_RESET_COUNT 0x3393140ull       /* u32: "GPU ResetCount: Since boot" */
+#define GC_OFF_RESET_ACTIVE 0x38058a4ull      /* u32: 1 from "GPU reset sequence starts" to "ends" */
+#define GC_OFF_IRQ_A       0x3388f38ull       /* u32 x3 at +0, +8, +16: interrupts, completions, page faults since boot, ring set A (the "Process" baselines are 4 bytes below each) */
+#define GC_OFF_IRQ_B       0x3393090ull       /* the same three for ring set B */
+#define GC_OFF_FAULT_TEXT  0x3324ab0ull       /* 128-byte buffer the GPU protection fault handler formats its last "# GPU Protection fault ..." / "# reason: ..., Protection fault addr(VA): ..." line into */
+#define GC_FAULT_TEXT_LEN  128u
+#define GC_SC_OWNER        0x41288ull         /* softc: the gc context that owns the gfx ring (qword), its pid at +0x41290 (u32); +0x41294 = ownership scheme enabled (u32) */
+#define GC_SC_OWNER_PID    0x41290ull
+#define GC_SC_OWNER_ON     0x41294ull
+#define GC_SC_WAITERS      0x412a8ull         /* queue of contexts sleeping in own_gfx_ring (qword, head) */
+#define GC_SC_USER         0x412b8ull         /* the gc context the ring is granted to now (qword); another process's context here makes SubmitDcb sleep 10 s per try */
+#define GC_SC_DISOWNS      0x412c0ull         /* u32, counts releases of the ring */
+#define GC_SC_SUSPEND_TRIES 0x4116cull        /* u32: failed attempts to suspend the title's GPU work ("Can't suspend pid:%d. submitDone() is not called", 0x37d0e0); at 0x579 = 1401 the GPU exception is raised */
+#define GC_REPORT_QUIET_TSC (5000ull * 1596000ull)   /* a quiet GPU is reported every 5 s ... */
+#define GC_REPORT_BUSY_TSC  (1000ull * 1596000ull)   /* ... a busy one every second, either at once when a counter, the ring owner or the fault text changed */
+#define GC_LINE            480u
 
 /* Absolute dword offsets. */
 #define R_GRBM_STATUS2     0x2002u
@@ -333,4 +356,180 @@ void ps5_gpuhang_poll(void)
     gh_dump_waves(base, gh_hangs);
 out:
     __atomic_store_n(&gh_busy, 0, __ATOMIC_RELEASE);
+}
+
+/* ---- the pf heartbeat thread's GPU line ---------------------------------------------------------------------------------------------------------------------------------------------
+ * ps5_gpuhang_poll above runs from the guest's timer programming: a guest that is idle (every game thread asleep on a GPU fence) programs no timer, so the one-shot capture can stay silent in
+ * exactly the hang it exists for (collect-pf95b: six GPU stalls, no `ps5: gpuhang regs` line).  ps5_gpuhang_report is called by the heartbeat thread, which needs neither the guest nor the lease.
+ * It reads the CP/GRBM/GCVM registers through the same MMIO window and the gc driver's own bookkeeping out of kernel memory, writes one `pf core gc` line through `sink` (and a `msg=` line when
+ * the fault text changes), and then lets ps5_gpuhang_poll run, so the wave dump needs no guest tick either.
+ *   pf core gc k=<n> tsc=<tsc> mmio=<0|1> grbm=<GRBM_STATUS> cp_stat= me_hdr= pfp_hdr= ib1=<hi>:<lo>+<offset>/<bufsz> rb0_rptr= stalled1= gcvm=<status>@<addr hi>:<lo>
+ *     rst=<GPU resets since boot>/<reset sequence active> irq=<A>/<B> cmpl=<A>/<B> pf=<page faults A>/<B> own=<owner ctx>/<owner pid>/<scheme on> use=<ctx the ring is granted to>
+ *     wq=<first waiter> rel=<ring releases> susp=<suspend retries>
+ * A busy GPU (grbm bit 31) whose ib1/me_hdr stay put between lines is hung, moving ones are working, no bit 31 is idle; use= naming another process's context while cmpl= does not advance
+ * is the ring held by someone else; pf=, rst= and msg= are the kernel's own fault bookkeeping.  A line is written when a counter, the ring owner or the fault text changed, else every
+ * second while the GPU is busy and every 5 s while it is not. */
+struct gc_state {
+    ps5_u32 rst, rst_active, irq_a, cmpl_a, pf_a, irq_b, cmpl_b, pf_b, owner_pid, owner_on, disowns, text_hash, gcvm, susp;
+    ps5_u64 owner, user, waiters;
+};
+
+static struct gc_state gc_prev;
+static int gc_have;
+static ps5_u64 gc_last_sample, gc_last_emit;
+static ps5_u32 gc_seq;
+
+static ps5_u32 gc_krd32(ps5_u64 off)
+{
+    return *(const volatile ps5_u32 *)(unsigned long)(gh_text + off);
+}
+
+static ps5_u64 gc_krd64(ps5_u64 off)
+{
+    return *(const volatile ps5_u64 *)(unsigned long)(gh_text + off);
+}
+
+/* The fault text (printable bytes up to the first NUL, `"` and control bytes as blanks) into @out (GC_FAULT_TEXT_LEN + 1 bytes); returns its FNV-1a hash. */
+static ps5_u32 gc_fault_text(char *out)
+{
+    ps5_u32 h = 2166136261u;
+    unsigned i;
+
+    for (i = 0; i < GC_FAULT_TEXT_LEN; i++) {
+        const ps5_u8 c = *(const volatile ps5_u8 *)(unsigned long)(gh_text + GC_OFF_FAULT_TEXT + i);
+
+        if (c == 0)
+            break;
+        h = (h ^ c) * 16777619u;
+        out[i] = (c >= 0x20 && c < 0x7f && c != '"') ? (char)c : ' ';
+    }
+    out[i] = 0;
+    return h;
+}
+
+static void gc_save(const struct gc_state *s)
+{
+    gc_prev.rst = s->rst;
+    gc_prev.rst_active = s->rst_active;
+    gc_prev.irq_a = s->irq_a;
+    gc_prev.cmpl_a = s->cmpl_a;
+    gc_prev.pf_a = s->pf_a;
+    gc_prev.irq_b = s->irq_b;
+    gc_prev.cmpl_b = s->cmpl_b;
+    gc_prev.pf_b = s->pf_b;
+    gc_prev.owner_pid = s->owner_pid;
+    gc_prev.owner_on = s->owner_on;
+    gc_prev.disowns = s->disowns;
+    gc_prev.susp = s->susp;
+    gc_prev.text_hash = s->text_hash;
+    gc_prev.gcvm = s->gcvm;
+    gc_prev.owner = s->owner;
+    gc_prev.user = s->user;
+    gc_prev.waiters = s->waiters;
+    gc_have = 1;
+}
+
+static int gc_differs(const struct gc_state *s)
+{
+    return !gc_have || s->rst != gc_prev.rst || s->rst_active != gc_prev.rst_active || s->irq_a != gc_prev.irq_a || s->cmpl_a != gc_prev.cmpl_a || s->pf_a != gc_prev.pf_a ||
+           s->irq_b != gc_prev.irq_b || s->cmpl_b != gc_prev.cmpl_b || s->pf_b != gc_prev.pf_b || s->owner != gc_prev.owner || s->owner_pid != gc_prev.owner_pid ||
+           s->user != gc_prev.user || s->waiters != gc_prev.waiters || s->text_hash != gc_prev.text_hash || s->gcvm != gc_prev.gcvm ||
+           (s->susp == 0) != (gc_prev.susp == 0) || s->susp / 64u != gc_prev.susp / 64u;      /* the retry counter moves every 50 ms while a suspend is stuck: a line when it starts, ends or crosses a multiple of 64 */
+}
+
+static void gc_sink_line(void (*sink)(const char *s, int n), char *line, int n)
+{
+    if (n <= 0)
+        return;
+    if ((unsigned)n >= GC_LINE - 1)
+        n = (int)GC_LINE - 2;
+    line[n++] = '\n';
+    sink(line, n);
+}
+
+unsigned ps5_gpuhang_report(void (*sink)(const char *s, int n))
+{
+    ps5_u64 now, base, sc;
+    struct gc_state s;
+    struct gh_sample cp;
+    char text[GC_FAULT_TEXT_LEN + 1];
+    char line[GC_LINE];
+    ps5_u32 cp_stat = 0, pfp_hdr = 0, rptr = 0, stalled1 = 0, gcvm_lo = 0, gcvm_hi = 0;
+    int busy, mmio;
+
+    if (!sink || !__atomic_load_n(&gh_installed, __ATOMIC_ACQUIRE))
+        return 0;
+    now = gh_clock();
+    if (gc_last_sample != 0 && now - gc_last_sample < GH_SAMPLE_TSC)
+        return 0;
+    if (__atomic_exchange_n(&gh_busy, 1, __ATOMIC_ACQUIRE))
+        return 0;
+    gc_last_sample = now ? now : 1;
+
+    s.rst = gc_krd32(GC_OFF_RESET_COUNT);
+    s.rst_active = gc_krd32(GC_OFF_RESET_ACTIVE);
+    s.irq_a = gc_krd32(GC_OFF_IRQ_A);
+    s.cmpl_a = gc_krd32(GC_OFF_IRQ_A + 8);
+    s.pf_a = gc_krd32(GC_OFF_IRQ_A + 16);
+    s.irq_b = gc_krd32(GC_OFF_IRQ_B);
+    s.cmpl_b = gc_krd32(GC_OFF_IRQ_B + 8);
+    s.pf_b = gc_krd32(GC_OFF_IRQ_B + 16);
+    s.text_hash = gc_fault_text(text);
+    s.owner = 0;
+    s.user = 0;
+    s.waiters = 0;
+    s.owner_pid = 0;
+    s.owner_on = 0;
+    s.disowns = 0;
+    s.susp = 0;
+    sc = gc_krd64(GC_OFF_SC_SLOT);
+    if (sc >= gh_text && sc - gh_text < GC_IMAGE_BYTES - GC_SC_DISOWNS - 4 && (sc & 7u) == 0) {      /* the softc is a static object of the image: any other pointer is not followed */
+        const ps5_u64 off = sc - gh_text;
+
+        s.owner = gc_krd64(off + GC_SC_OWNER);
+        s.owner_pid = gc_krd32(off + GC_SC_OWNER_PID);
+        s.owner_on = gc_krd32(off + GC_SC_OWNER_ON);
+        s.waiters = gc_krd64(off + GC_SC_WAITERS);
+        s.user = gc_krd64(off + GC_SC_USER);
+        s.disowns = gc_krd32(off + GC_SC_DISOWNS);
+        s.susp = gc_krd32(off + GC_SC_SUSPEND_TRIES);
+    }
+    base = gh_mmio_base();
+    mmio = base != 0;
+    s.gcvm = 0;
+    if (mmio) {
+        gh_sample(base, &cp);
+        cp_stat = gh_rd(base, R_CP_STAT);
+        pfp_hdr = gh_rd(base, R_CP_PFP_HDR_DUMP);
+        rptr = gh_rd(base, R_CP_RB0_RPTR);
+        stalled1 = gh_rd(base, R_CP_STALLED_STAT1);
+        s.gcvm = gh_rd(base, R_GCVM_FAULT_STAT);
+        gcvm_lo = gh_rd(base, R_GCVM_FAULT_ADDR_LO);
+        gcvm_hi = gh_rd(base, R_GCVM_FAULT_ADDR_HI);
+    } else {
+        cp.grbm = 0;
+        cp.ib1_lo = 0;
+        cp.ib1_hi = 0;
+        cp.ib1_bufsz = 0;
+        cp.ib1_off = 0;
+        cp.me_hdr = 0;
+    }
+    busy = (cp.grbm & 0x80000000u) != 0;
+    if (gc_differs(&s) || now - gc_last_emit >= (busy ? GC_REPORT_BUSY_TSC : GC_REPORT_QUIET_TSC)) {
+        const int msg = s.text_hash != gc_prev.text_hash && text[0] != 0;
+
+        gc_sink_line(sink, line, host_snprintf(line, sizeof(line) - 1,
+                     "pf core gc k=%u tsc=%llu mmio=%u grbm=%x cp_stat=%x me_hdr=%x pfp_hdr=%x ib1=%x:%x+%x/%x rb0_rptr=%x stalled1=%x gcvm=%x@%x:%x "
+                     "rst=%u/%u irq=%u/%u cmpl=%u/%u pf=%u/%u own=%llx/%u/%u use=%llx wq=%llx rel=%u susp=%u",
+                     ++gc_seq, now, (ps5_u32)mmio, cp.grbm, cp_stat, cp.me_hdr, pfp_hdr, cp.ib1_hi, cp.ib1_lo, cp.ib1_off, cp.ib1_bufsz, rptr, stalled1,
+                     s.gcvm, gcvm_hi, gcvm_lo, s.rst, s.rst_active, s.irq_a, s.irq_b, s.cmpl_a, s.cmpl_b, s.pf_a, s.pf_b, s.owner, s.owner_pid, s.owner_on, s.user, s.waiters, s.disowns,
+                     s.susp));
+        if (msg)
+            gc_sink_line(sink, line, host_snprintf(line, sizeof(line) - 1, "pf core gc k=%u msg=\"%s\"", gc_seq, text));
+        gc_save(&s);
+        gc_last_emit = now;
+    }
+    __atomic_store_n(&gh_busy, 0, __ATOMIC_RELEASE);
+    ps5_gpuhang_poll();                                          /* the hang capture needs no guest tick either */
+    return 1;
 }

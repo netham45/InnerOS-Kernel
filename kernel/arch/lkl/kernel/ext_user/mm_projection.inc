@@ -218,6 +218,19 @@ u64 lkl_ext_user_mm_identity_cpu_held(struct mm_struct *mm)
 }
 
 #ifdef CONFIG_LKL_SMP
+/*
+ * The only sleeper on projector->idle is lkl_kernel_projector_detach() (wait_event(!busy)), once per projector.  Waking on every unpin took idle.lock for every fault;
+ * the wake is skipped when nobody is queued.  The pairing is the waitqueue_active() one: atomic_dec_and_test() is a fully ordered RMW here (asm/atomic.h: SEQ_CST),
+ * so the decrement is globally visible before the queue is read; the waiter's prepare_to_wait_event() adds itself to the queue and then runs set_current_state()
+ * (a full barrier) before it re-reads busy.  Either the unpinner sees the waiter queued (and wakes it) or the waiter sees busy == 0 (and does not sleep).
+ */
+static void lkl_kernel_projector_unpin(struct lkl_kernel_projector *projector)
+{
+	if (atomic_dec_and_test(&projector->busy) &&
+	    waitqueue_active(&projector->idle))
+		wake_up_all(&projector->idle);
+}
+
 static struct lkl_kernel_projector *
 lkl_kernel_projector_pin(struct lkl_ext_mm *context, pid_t tgid)
 {
@@ -228,22 +241,14 @@ lkl_kernel_projector_pin(struct lkl_ext_mm *context, pid_t tgid)
 		if (projector->tgid != tgid)
 			continue;
 		atomic_inc(&projector->busy);
-		if (READ_ONCE(projector->detached)) {
-			if (atomic_dec_and_test(&projector->busy))
-				wake_up_all(&projector->idle);
-		} else {
+		if (READ_ONCE(projector->detached))
+			lkl_kernel_projector_unpin(projector);
+		else
 			target = projector;
-		}
 		break;
 	}
 	rcu_read_unlock();
 	return target;
-}
-
-static void lkl_kernel_projector_unpin(struct lkl_kernel_projector *projector)
-{
-	if (atomic_dec_and_test(&projector->busy))
-		wake_up_all(&projector->idle);
 }
 
 /* projection_lock held; the detached check excludes new users. */
@@ -299,8 +304,13 @@ static void lkl_kernel_flush_locked(struct lkl_ext_mm *context)
 	bool revoke_all;
 
 	spin_lock(&context->pending_lock);
-	/* N1: publish before zeroing count, in the same producer-lock section. */
-	__atomic_store_n(&context->draining, true, __ATOMIC_SEQ_CST);
+	/*
+	 * N1: publish before zeroing count, in the same producer-lock section.  The lockless reader (lkl_kernel_project_checked_page) loads pending_count, then
+	 * revoke_all, then draining, with an smp_rmb() between: a reader that sees the zeroed count sees draining too.  That needs store-store order only (smp_wmb()
+	 * here, a compiler barrier on x86 TSO), not the full fence of a SEQ_CST store.
+	 */
+	__atomic_store_n(&context->draining, true, __ATOMIC_RELAXED);
+	smp_wmb();
 	revoke_all = context->revoke_all;
 	count = context->pending_count;
 	if (!revoke_all && count) {
@@ -337,7 +347,8 @@ static void lkl_kernel_flush_locked(struct lkl_ext_mm *context)
 	}
 	lkl_kernel_audit_installs_locked(context);
 #endif
-	__atomic_store_n(&context->draining, false, __ATOMIC_SEQ_CST);
+	/* Release: every revocation of this drain (the host calls above) is ordered before the clear; a reader that sees it clear never sees them half applied. */
+	__atomic_store_n(&context->draining, false, __ATOMIC_RELEASE);
 #else
 	if (context->revoke_all) {
 		struct lkl_ext_user_projection op = {
@@ -584,7 +595,13 @@ static void lkl_kernel_queue(struct mm_struct *mm,
 	if (READ_ONCE(context->dying))
 		return;
 	spin_lock(&context->pending_lock);
-	__atomic_add_fetch(&context->revoke_seq, 1, __ATOMIC_SEQ_CST);
+	/*
+	 * Release, not SEQ_CST: the increment is inside the pending_lock section, so a drainer that takes pending_lock afterwards (and then the vmproj lock the checked
+	 * install compares under) sees it by the lock chain; the PTE change that follows is under the same PTL as the sample, so a sample of the old entry is ordered
+	 * before this increment's critical section by the PTL.  A reader that loaded seq before the increment is rejected by the compare under the vmproj lock, or its MAP
+	 * lands before the drain's UNMAP and is revoked by it.
+	 */
+	__atomic_add_fetch(&context->revoke_seq, 1, __ATOMIC_RELEASE);
 	if (context->dying || list_empty(&context->projectors) ||
 	    context->revoke_all)
 		goto unlock;

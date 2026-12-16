@@ -57,6 +57,8 @@ void host_op_jmp_buf_set(struct lkl_jmp_buf *jmpb, void (*f)(void));
 void host_op_jmp_buf_longjmp(struct lkl_jmp_buf *jmpb, int val);
 
 int host_op_munmap(void *addr, unsigned long size);
+int host_op_munmap_lazy(void *addr, unsigned long size);
+void host_op_tlb_flush_kernel(unsigned long start, unsigned long end);
 void host_op_shmem_init(unsigned long size);
 void *host_op_shmem_mmap(void *addr, unsigned long pg_off, unsigned long size, enum lkl_prot prot);
 

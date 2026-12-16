@@ -134,7 +134,7 @@ sc_res(struct gpu_dev *g, u32 id)
 static int
 id_taken(struct gpu_dev *g, u32 id)
 {
-    return gpu_res_find(g, id) != NULL;
+    return gpu_res_id_taken(g, id);
 }
 
 static int sc_unbind_if(struct gpu_dev *g, u32 id);

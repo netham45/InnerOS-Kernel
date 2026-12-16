@@ -364,9 +364,12 @@ retire_wake_before(struct gpu_dev *g, u64 when)
 static void
 retire_hold(struct gpu_job *j, const char *why)
 {
-    if (!j->ret_failed)
-        lkl_printf("ps5: gpu retirement held kind=%u ctx=%u resource=%u: %s; no guest used entry\n",
-                   j->ret_kind, j->hdr.ctx_id, j->ret_res != NULL ? j->ret_res->id : 0, why);
+    if (!j->ret_failed && !j->ret_orphan) {
+        GSS_ADD(retire_held_total, 1);
+        lkl_printf("ps5: gpu retirement held kind=%u ctx=%u resource=%u: %s; no guest used entry (held_total=%llu, at most %u stay unanswered)\n",
+                   j->ret_kind, j->hdr.ctx_id, j->ret_res != NULL ? j->ret_res->id : 0, why,
+                   (unsigned long long)GSS_GET(retire_held_total), GPU_RETIRE_HELD_MAX);
+    }
     j->ret_failed = 1;
 }
 
@@ -375,6 +378,15 @@ retire_hold(struct gpu_job *j, const char *why)
         gpu_pf_pair((j)->ret_kind, (code)), (j)->ret_res != NULL ? (j)->ret_res->id : 0)); \
     retire_hold((j), (why)); \
 } while (0)
+
+/* A context whose vrend context is dead (SUBMIT_CMD2 EINVAL four times in a row: vrend latches in_error for good) and that has no stream still in flight.  The core refuses every later submit of it
+ * (do_submit), vrend refuses all of its commands, and its gpud connection refuses every retirement proof (a fence cannot be issued on an errored context), so nothing it imported can be
+ * proved released by asking it, and nothing it holds can be reached through a guest command again. */
+static int
+retire_ctx_quiet(struct gpu_ctx *c)
+{
+    return c->vs.job == NULL && c->attach_job == NULL && !vt_fixed_active(&c->c);
+}
 
 static void
 retire_connection_lost(struct gpu_dev *g, struct gpu_ctx *c)
@@ -459,7 +471,9 @@ retire_io(struct gpu_dev *g, struct gpu_ctx *c, int e)
 
             lane->retry = gpu_now_ms() + (1u << shift); /* fast normal completions, bounded poll under contention */
         } else {
-            if (status == VT_PROOF_REFUSED) {
+            if (status == VT_PROOF_REFUSED && c != NULL && c->renderer_error && lane->kind == VT_RET_REF && j->ret_kind == VT_RET_OWNER) {
+                /* A dead vrend context (it went into error after this proof was sent) refuses by design: its ref is not dropped, and the next advance pins the resource on it instead of holding the guest's UNREF. */
+            } else if (status == VT_PROOF_REFUSED) {
                 RETIRE_HOLD(j, 2, "renderer refused proof");
             } else if (lane->kind == VT_RET_REF) {
                 GPU_RT('D', c->id, r->id, 0);
@@ -534,6 +548,7 @@ static void
 retire_finish(struct gpu_dev *g, struct gpu_job *j)
 {
     struct gpu_res *r = j->ret_res;
+    u32 rid = r != NULL ? r->id : 0;
 
     if (j->ret_kind == VT_RET_OWNER) {
         int blob = r->virgl_blob;
@@ -568,6 +583,13 @@ retire_finish(struct gpu_dev *g, struct gpu_job *j)
     }
     if (j->ret_head != NULL)
         replay_jobs(g, j->ret_head, j->ret_tail);
+    if (j->ret_orphan) {                          /* the guest was answered long ago: only the host object was left, and it is gone now */
+        __atomic_sub_fetch(&gpu_ss.retire_orphans, 1, __ATOMIC_RELAXED);
+        lkl_printf("ps5: gpu orphan released resource=%u after %llu ms (orphans=%llu)\n", rid,
+                   (unsigned long long)(gpu_now_ms() - j->ret_since), (unsigned long long)GSS_GET(retire_orphans));
+        dev_free(j);
+        return;
+    }
     if (j->resp_type != 0)
         job_err(g, j, j->resp_type);              /* failed attach, now proved safe to return */
     else
@@ -602,9 +624,12 @@ retire_advance(struct gpu_dev *g, struct gpu_job *j, u64 now, u32 *budget)
     if (kind == VT_RET_CLOSE || kind == VT_RET_REF) {
         struct gpu_ctx *c = &g->ctx[j->ret_slot];
 
-        if (c->state != GC_LIVE || c->gen != j->ret_gen)
-            RETIRE_HOLD(j, 4, "context generation lost");
-        else
+        if (c->state != GC_LIVE || c->gen != j->ret_gen) {
+            if (kind == VT_RET_CLOSE)
+                j->ret_abandon = RET_ABANDON_GEN_LOST;   /* the connection is gone: there is nothing left to ask, and no host object that only this proof could release */
+            else
+                RETIRE_HOLD(j, 4, "context generation lost");
+        } else
             retire_send(g, j, c, kind, r != NULL ? r->id : 0, now, budget);
         return;
     }
@@ -629,6 +654,8 @@ retire_advance(struct gpu_dev *g, struct gpu_job *j, u64 now, u32 *budget)
         owner = res_owner(g, r);
         if (owner == NULL && !r->owner_closed) {
             RETIRE_HOLD(j, 6, "blob owner vanished without proof");
+            if (kind == VT_RET_OWNER)
+                j->ret_abandon = RET_ABANDON_OWNER_LOST;  /* its native slice stays pinned in the orphan; the guest's UNREF is answered */
             return;
         }
     } else if (g->virgl_anchor.fd < 0 || r->ctx_gen != g->virgl_anchor_gen) {
@@ -646,6 +673,8 @@ retire_advance(struct gpu_dev *g, struct gpu_job *j, u64 now, u32 *budget)
         return;
     }
     if (kind == VT_RET_OWNER) {
+        int pinned = 0;
+
         for (u32 word = 0; word < GPU_CTX_TABLE / 64u; word++) {
             u64 bits = r->imports[word];
 
@@ -660,18 +689,133 @@ retire_advance(struct gpu_dev *g, struct gpu_job *j, u64 now, u32 *budget)
                     owner = c;                   /* the old owner's CLOSE proved its ref is gone */
                 if (c == owner)
                     continue;
+                if (c->renderer_error) {         /* a dead vrend context refuses every proof: its ref stays pinned (the orphan), the other importers are still asked */
+                    if (retire_ctx_quiet(c))
+                        pinned = 1;
+                    else
+                        have_import = 1;         /* its last stream's status is still pending: look again */
+                    continue;
+                }
                 have_import = 1;
                 retire_send(g, j, c, VT_RET_REF, r->srv_id != 0 ? r->srv_id : r->id, now, budget);
             }
         }
         if (have_import || j->ret_failed)
             return;
+        if (owner != NULL && owner->renderer_error) {
+            if (!retire_ctx_quiet(owner))
+                return;
+            pinned = 1;
+        }
+        if (pinned) {
+            j->ret_abandon = RET_ABANDON_QUARANTINED;
+            return;
+        }
         if (r->virgl_blob && owner == NULL) {
             j->ret_done = 1;
             return;
         }
     }
     retire_send(g, j, owner, kind, r->srv_id != 0 ? r->srv_id : r->id, now, budget);
+}
+
+static const char *
+retire_abandon_why(int why)
+{
+    switch (why) {
+    case RET_ABANDON_QUARANTINED:
+        return "the importing context is quarantined (its renderer refuses every proof)";
+    case RET_ABANDON_OWNER_LOST:
+        return "the owning context is lost";
+    case RET_ABANDON_GEN_LOST:
+        return "context generation lost";
+    default:
+        return "too many unanswered retirements";
+    }
+}
+
+/* The jobs parked behind a retirement that is not going to finish now run again (the ones that name a pinned resource find it gone, the others proceed). */
+static void
+retire_release_parked(struct gpu_dev *g, struct gpu_job *j)
+{
+    struct gpu_job *h = j->ret_head, *t = j->ret_tail;
+
+    if (h == NULL)
+        return;
+    j->ret_head = j->ret_tail = NULL;
+    replay_jobs(g, h, t);
+}
+
+/* A retirement whose proof can never come (see RET_ABANDON_*) must not keep the guest's control-queue slot: the guest is answered and what the proof protected stays pinned.
+ *
+ * UNREF (VT_RET_OWNER): the gpu_res entry becomes an orphan.  The orphan keeps its id reserved (gpu_res_id_taken refuses a create of it: gpud's registry still has the renderer object under that
+ * id, and the guest's driver does not reuse ids unless virtio_gpu.virglhack=0), its backing entry, its import bits (the importing contexts' refs are what the renderer still holds) and its host
+ * slice / native storage; but gpu_res_find no longer returns it, so no later guest command (transfer, attach, submit validation, scanout, a create over the id) can reach it: the splitter rejects
+ * a TRANSFER3D / COPY_TRANSFER3D naming the id (virgl_stream_layout / virgl_copy_layout find nothing), which is the only path through which the renderer touches in-place guest pages, and
+ * every importer that could still run a stream has proved its ref dropped (the retire_advance loop asked each of them; the quarantined ones cannot run one).  The orphan retries its proof
+ * every GPU_RETIRE_ORPHAN_RETRY_MS (retire_advance again, on its own heap job) and frees the entry the moment the renderer proves it released (for instance after the guest destroyed the context).
+ * CTX_DESTROY (VT_RET_CLOSE): the slot is released the way a lost context's destroy releases it (ctx_free closes the connection); owner_closed is NOT set, so the blobs the context owned keep
+ * waiting for their own proof and become orphans when the guest unrefs them.
+ * Returns 1 when `*at` was removed from the list (the slot now holds the next entry); 0 when nothing was answered (no memory for the orphan, or the orphan table is full: the job is held). */
+static int
+retire_abandon(struct gpu_dev *g, struct gpu_job **at, u64 now)
+{
+    struct gpu_job *j = *at, *o = NULL;
+    struct gpu_res *r = j->ret_res;
+    u32 rid = r != NULL ? r->id : 0, kind = j->ret_kind, ctx = j->hdr.ctx_id;
+    int why = j->ret_abandon;
+    u64 n;
+
+    if (kind == VT_RET_OWNER) {
+        if (r == NULL || r->orphan || GSS_GET(retire_orphans) >= GPU_RETIRE_ORPHAN_MAX ||
+            (o = dev_alloc(sizeof(*o))) == NULL) {
+            GSS_ADD(retire_abandon_refused, 1);
+            j->ret_abandon = RET_ABANDON_NONE;
+            retire_hold(j, "no room for a pinned orphan");
+            return 0;
+        }
+        dev_memset(o, 0, sizeof(*o));
+        dev_memcpy(&o->hdr, &j->hdr, sizeof(o->hdr));
+        o->ret_kind = VT_RET_OWNER;
+        o->ret_res = r;
+        o->ret_slot = j->ret_slot;
+        o->ret_gen = j->ret_gen;
+        o->ret_deadline = j->ret_deadline;
+        o->ret_since = j->ret_since;
+        o->ret_logged = now;
+        o->ret_orphan = 1;
+        o->ret_failed = 1;                       /* pinned; the tick asks again at ret_retry_at */
+        o->ret_retry_at = now + GPU_RETIRE_ORPHAN_RETRY_MS;
+        r->retiring = o;
+        r->orphan = 1;
+        GSS_ADD(retire_orphans, 1);
+    } else {
+        struct gpu_ctx *c = &g->ctx[j->ret_slot];
+
+        if (c->state != GC_FREE && c->gen == j->ret_gen) {
+            ctx_free(g, c);
+            GST_ADD(g, ctx_destroyed, 1);
+        }
+    }
+    *at = j->ret_next;                           /* j leaves the list (an orphan joins the tail) */
+    if (j->ret_next == NULL)
+        g->retire_tail = at;
+    if (o != NULL) {
+        o->ret_next = NULL;
+        *g->retire_tail = o;
+        g->retire_tail = &o->ret_next;
+    }
+    n = GSS_ADD(retire_abandoned, 1);
+    if (why == RET_ABANDON_OVERFLOW)
+        GSS_ADD(retire_overflow, 1);
+    if (n <= 32u || (n & (n - 1u)) == 0)
+        lkl_printf("ps5: gpu retirement abandoned kind=%u ctx=%u resource=%u: %s; the guest is answered, the host object stays pinned (abandoned=%llu orphans=%llu held=%llu overflow=%llu)\n",
+                   kind, ctx, rid, retire_abandon_why(why), (unsigned long long)n, (unsigned long long)GSS_GET(retire_orphans),
+                   (unsigned long long)GSS_GET(retire_held), (unsigned long long)GSS_GET(retire_overflow));
+    j->ret_res = NULL;
+    retire_release_parked(g, j);
+    job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+    return 1;
 }
 
 static void
@@ -689,8 +833,42 @@ retire_tick(struct gpu_dev *g)
     for (at = &g->retire_head; *at != NULL;) {
         struct gpu_job *j = *at;
 
+        if (j->ret_orphan && j->ret_failed && j->ret_ops == 0) {
+            if (now < j->ret_retry_at) {         /* pinned: asked again now and then (its context may have been destroyed meanwhile) */
+                retire_wake_before(g, j->ret_retry_at);
+                at = &j->ret_next;
+                continue;
+            }
+            j->ret_failed = 0;
+            j->ret_abandon = RET_ABANDON_NONE;
+            j->ret_retry_at = now + GPU_RETIRE_ORPHAN_RETRY_MS;
+        }
+        if (!j->ret_failed)
+            j->ret_abandon = RET_ABANDON_NONE;   /* re-derived by this very advance */
         if ((!j->ret_done && !j->ret_failed) || j->ret_ops != 0)
             retire_advance(g, j, now, &budget);
+        if (j->ret_kind == VT_RET_CLOSE && j->ret_failed && j->ret_ops == 0 && j->ret_abandon == RET_ABANDON_NONE) {
+            struct gpu_ctx *c = &g->ctx[j->ret_slot];
+
+            if (c->state != GC_LIVE || c->gen != j->ret_gen)
+                j->ret_abandon = RET_ABANDON_GEN_LOST;
+            else if (c->renderer_error && retire_ctx_quiet(c))
+                j->ret_abandon = RET_ABANDON_QUARANTINED;   /* its proof was refused and vrend will refuse it for ever */
+        }
+        if (j->ret_orphan) {
+            if (j->ret_abandon != RET_ABANDON_NONE && j->ret_ops == 0 && !j->ret_done) {
+                j->ret_failed = 1;               /* the same reason still holds: pinned until the next try */
+                j->ret_abandon = RET_ABANDON_NONE;
+            }
+            if (j->ret_failed && j->ret_ops == 0) {
+                retire_release_parked(g, j);
+                retire_wake_before(g, j->ret_retry_at);
+                at = &j->ret_next;
+                continue;
+            }
+        } else if (j->ret_abandon != RET_ABANDON_NONE && j->ret_ops == 0 && !j->ret_done && retire_abandon(g, at, now)) {
+            continue;
+        }
         if (j->ret_done && !j->ret_failed && j->ret_ops == 0) {
             *at = j->ret_next;
             if (j->ret_next == NULL)
@@ -717,13 +895,33 @@ retire_tick(struct gpu_dev *g)
             if (j->ret_failed && j->ret_ops == 0 && j->ret_head != NULL) {
                 /* The proof can never come: this job stays unanswered and its resource pinned (the guest must not get its pages back), but the jobs
                  * parked behind it must not wait with it.  They run again; the ones that name the pinned resource park on it again (retire_depends). */
-                struct gpu_job *h = j->ret_head, *t = j->ret_tail;
-
-                j->ret_head = j->ret_tail = NULL;
-                replay_jobs(g, h, t);
+                retire_release_parked(g, j);
             }
             at = &j->ret_next;
         }
+    }
+    {
+        /* At most GPU_RETIRE_HELD_MAX retirements stay unanswered (each is one of the 128 commands a 256-descriptor control queue holds): the oldest of the rest that can be pinned are answered. */
+        u32 held = 0;
+        struct gpu_job *q;
+
+        for (q = g->retire_head; q != NULL; q = q->ret_next)
+            if (q->ret_failed && !q->ret_orphan && q->ret_ops == 0 && q->ret_kind != VT_RET_REF)
+                held++;
+        __atomic_store_n(&gpu_ss.retire_held, held, __ATOMIC_RELAXED);
+        for (at = &g->retire_head; held > GPU_RETIRE_HELD_MAX && *at != NULL;) {
+            q = *at;
+            if (q->ret_failed && !q->ret_orphan && q->ret_ops == 0 &&
+                (q->ret_kind == VT_RET_OWNER || q->ret_kind == VT_RET_CLOSE)) {
+                q->ret_abandon = RET_ABANDON_OVERFLOW;
+                if (retire_abandon(g, at, now)) {
+                    held--;
+                    continue;
+                }
+            }
+            at = &q->ret_next;
+        }
+        __atomic_store_n(&gpu_ss.retire_held, held, __ATOMIC_RELAXED);
     }
     if (g->retire_head == NULL)
         g->retire_due = 0;
@@ -939,7 +1137,7 @@ virgl_create(struct gpu_dev *g, struct gpu_job *j)
             return;
         }
     }
-    if (res_find(g, cmd.resource_id) != NULL) {
+    if (gpu_res_id_taken(g, cmd.resource_id)) {
         job_err(g, j, VGPU_RESP_ERR_INVALID_RESOURCE_ID);
         return;
     }
@@ -1942,6 +2140,9 @@ virgl_status_apply(struct gpu_dev *g, struct gpu_ctx *c, u32 status)
                    c->id, (unsigned long long)GSS_GET(submit_status_errors), status);
     if (c->renderer_status_failures == 0)
         GPU_RT_DUMP("first-refusal", c->id);
+    if (c->renderer_status_failures == 0)
+        lkl_printf("ps5: gpu virgl first refusal id=%u errno=%u split state: stream_bytes=%u parsed=%u sent=%u coalesced_jobs=%u (gpud logs the rejected stream: 'virgl submit2 rejected')\n",
+                   c->id, status, c->vs.cmd_bytes, c->vs.pos, c->vs.sent_bytes, 1u + c->vs.nmore);
     if (c->renderer_status_failures < 4u)
         c->renderer_status_failures++;
     if (c->renderer_status_failures == 4u && !c->renderer_error) {

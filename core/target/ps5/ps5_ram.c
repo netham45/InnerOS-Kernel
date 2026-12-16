@@ -88,6 +88,10 @@ static unsigned balloon_lent;
 static ps5_u64 balloon_cursor;
 static ps5_u32 balloon_loan_head;
 static unsigned balloon_draining;
+static unsigned balloon_inflated_pages;               /* 4 KiB pages the guest's balloon holds right now (all groups, whole or partial); held-but-unlent = this - 4 * balloon_lent */
+/* RAMMAP / balloon gauges (metrics R1): the ctl path only, relaxed adds.  Refusals by errno class, high-water marks and window open/close counts survive until the core is unloaded. */
+static ps5_u64 g_hw_bytes, g_ref_nomem, g_ref_busy, g_win_open, g_win_close;
+static ps5_u32 g_hw_slots;
 
 #define XHASH 16384u                                 /* buckets of the (pmap, va) -> slot index (a power of two) */
 static struct export_ent {
@@ -146,6 +150,10 @@ static void xslot_commit(unsigned s, void *pmap, ps5_u64 va, ps5_u64 bytes)
     __atomic_store_n(&xcount, xcount + 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&xmaps_total, xmaps_total + 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&xbytes, xbytes + bytes, __ATOMIC_RELAXED);
+    if (xbytes > g_hw_bytes)
+        __atomic_store_n(&g_hw_bytes, xbytes, __ATOMIC_RELAXED);
+    if (xcount > g_hw_slots)
+        __atomic_store_n(&g_hw_slots, xcount, __ATOMIC_RELAXED);
 }
 
 static int xfind(const void *pmap, ps5_u64 va)
@@ -696,9 +704,9 @@ int ps5_ram_balloon_page(ps5_u64 frame_index, int inflate)
         ps5_u8 bit = (ps5_u8)(1u << (frame_index & 3));
 
         if (inflate)
-            g->inflated |= bit;
+            g->inflated |= bit, balloon_inflated_pages++;
         else
-            g->inflated &= (ps5_u8)~bit;
+            g->inflated &= (ps5_u8)~bit, balloon_inflated_pages--;
     }
     unlock();
     return result;
@@ -868,6 +876,7 @@ int lkl_target_ram_take(unsigned long bytes, struct lkl_ram_frame *f, unsigned l
             fresh[i].inflated = fresh[i].lent = 0;
             fresh[i].next = fresh[i].prev = 0;
         }
+        balloon_inflated_pages = 0;
     }
 #ifdef LKL_SMP
     xlock();
@@ -1391,6 +1400,7 @@ int lkl_target_ram_give_back(void)
     balloon_groups = 0;
     balloon_cursor = 0;
     balloon_loan_head = 0;
+    balloon_inflated_pages = 0;
     balloon_draining = 1;
     unlock();
     if (old != 0)
@@ -1811,8 +1821,10 @@ int ps5_ram_window_open(void *pmap, void *vm, ps5_u64 va)
     if (parked != LKL_RAMMAP_MAX_WINDOWS) {
         i = parked;
         e = ps5_own_install(&W[i].own, pmap, va, 3);
-        if (e == 0)
+        if (e == 0) {
+            __atomic_add_fetch(&g_win_open, 1, __ATOMIC_RELAXED);
             lkl_core_imports.vmspace_free(vm);               /* the slot already holds its reference: the one this call took is surplus */
+        }
         else
             lkl_printf("ps5: ram window: %llx of pmap %p refused (errno %d)\n", va, pmap, e);
         xunlock();
@@ -1827,9 +1839,10 @@ int ps5_ram_window_open(void *pmap, void *vm, ps5_u64 va)
     e = window_entry(vm, va, 1);
     if (e == 0) {
         e = ps5_own_install(&W[i].own, pmap, va, 3);
-        if (e == 0)
+        if (e == 0) {
+            __atomic_add_fetch(&g_win_open, 1, __ATOMIC_RELAXED);
             W[i].vm = vm;
-        else
+        } else
             (void)window_entry(vm, va, 0);                  /* nothing hangs off the PDPE: the entry goes again */
     }
     if (e != 0)
@@ -1851,6 +1864,7 @@ int ps5_ram_window_close(void *pmap, ps5_u64 va)
         if (n != 0)
             lkl_printf("ps5: ram window %llx closed with %u mapping(s) still live\n", va, n);
         e = 0;
+        __atomic_add_fetch(&g_win_close, 1, __ATOMIC_RELAXED);
     }
     xunlock();
     return e;
@@ -1867,7 +1881,10 @@ int ps5_ram_export_map(void *pmap, ps5_u64 va, const struct ps5_ram_seg *seg, un
     if (pmap == 0 || seg == 0 || n == 0 || n > LKL_RAMMAP_MAX_SEGS || (va & (PS5_OWN_PAGE_BYTES - 1)) != 0 || (prot != PS5_ACC_R && prot != (PS5_ACC_R | PS5_ACC_W)))
         return E_INVAL;
     if (!xtry())
+    {
+        __atomic_add_fetch(&g_ref_busy, 1, __ATOMIC_RELAXED);
         return E_BUSY;
+    }
     /* HALT closes admission by changing state before revocation.  xbusy pins the frame table and the windows until any already admitted MAP ends. */
     if (!rammap_guest_ready()) {
         xunlock();
@@ -1898,6 +1915,7 @@ int ps5_ram_export_map(void *pmap, ps5_u64 va, const struct ps5_ram_seg *seg, un
     }
     if (!xslot_peek(&slot) || xbytes + total > ps5_ram_export_cap) {   /* every slot is in use / the byte budget (real bytes) */
         xunlock();
+        __atomic_add_fetch(&g_ref_nomem, 1, __ATOMIC_RELAXED);
         return E_NOMEM;
     }
     cur = va;
@@ -1979,6 +1997,34 @@ void ps5_ram_export_ops(ps5_u64 *maps, ps5_u64 *forgets)
 {
     *maps = __atomic_load_n(&xmaps_total, __ATOMIC_RELAXED);
     *forgets = __atomic_load_n(&xforgets_total, __ATOMIC_RELAXED);
+}
+
+void ps5_ram_gauges_get(struct ps5_ram_gauges *g)
+{
+    ps5_u64 xb = 0, db = 0;
+    unsigned xn = 0, nw = 0, np = 0, ds = 0, held;
+
+    ps5_ram_export_totals(&xb, &xn);
+    ps5_ram_window_totals(&nw, 0);
+    ps5_dmem_totals(&db, &np, &ds);
+    lock();
+    held = balloon_inflated_pages > 4u * balloon_lent ? balloon_inflated_pages - 4u * balloon_lent : 0;
+    g->balloon_inflated = balloon_inflated_pages;
+    g->balloon_lent_pages = 4u * balloon_lent;
+    g->balloon_held_unlent = held;
+    unlock();
+    g->map_bytes = xb;
+    g->map_slots = xn;
+    g->map_hw_bytes = __atomic_load_n(&g_hw_bytes, __ATOMIC_RELAXED);
+    g->map_hw_slots = __atomic_load_n(&g_hw_slots, __ATOMIC_RELAXED);
+    g->refused_nomem = __atomic_load_n(&g_ref_nomem, __ATOMIC_RELAXED);
+    g->refused_busy = __atomic_load_n(&g_ref_busy, __ATOMIC_RELAXED);
+    g->windows = nw;
+    g->win_opens = __atomic_load_n(&g_win_open, __ATOMIC_RELAXED);
+    g->win_closes = __atomic_load_n(&g_win_close, __ATOMIC_RELAXED);
+    g->dmem_bytes = db;
+    g->dmem_pools = np;
+    g->dmem_slots = ds;
 }
 
 int ps5_ram_exports_live(void)
@@ -2293,6 +2339,14 @@ int ps5_ram_audit(void)
             lkl_printf("ps5: ptpool: free=%u of %u%s (floor %u); guard checks=%u refused=%u granted=%u pages, lowest free seen %u\n", pp.free, pp.capacity, pp.unsure ? " (partial)" : "",
                        (unsigned)PS5_PTPOOL_FLOOR, ps.checks, ps.refused, ps.granted_pages, ps.min_free);
     }
+    {
+        struct ps5_ram_gauges g;
+
+        ps5_ram_gauges_get(&g);
+        lkl_printf("ps5: ram gauges: map live=%llx bytes/%u slots hw=%llx/%u refused nomem=%llu busy=%llu windows=%u opens=%llu closes=%llu dmem=%llx bytes/%u pools/%u slots balloon inflated=%u lent=%u held-unlent=%u pages\n",
+                   g.map_bytes, g.map_slots, g.map_hw_bytes, g.map_hw_slots, g.refused_nomem, g.refused_busy, g.windows, g.win_opens, g.win_closes, g.dmem_bytes, g.dmem_pools, g.dmem_slots, g.balloon_inflated,
+                   g.balloon_lent_pages, g.balloon_held_unlent);
+    }
     if (st.taken != 0)
         problems++;
     if (DW.n != 0) {
@@ -2319,6 +2373,20 @@ int ps5_ram_audit(void)
     return (int)problems;
 }
 
+/* The GPU/compositor holds WRITE-BACK SDK views of balloon groups while they are lent.  Flushing the DMAP back to UC with such a view live would let a later write leave dirty lines for pages the kernel is about to free.
+ * So: close the lending (no new GET), give the compositor a bounded time to PUT (unmap its views), and only then restore.  A view that outlives the wait is reported; the restore still runs (the donor's memory is freed
+ * right after this handler either way), followed by one more flush. */
+static void exit_wait_balloon_views(void)
+{
+    unsigned i;
+
+    ps5_ram_balloon_quiesce_begin();
+    for (i = 0; i < 200 && ps5_ram_balloon_lent_count() != 0 && lkl_core_imports.pause_sbt != 0; i++)
+        (void)lkl_core_imports.pause_sbt("lklram", 4294967ll /* 1 ms */, 0, 0);
+    if (ps5_ram_balloon_lent_count() != 0)
+        lkl_printf("ps5: ram exit: %u balloon group(s) still lent after the wait: restoring the DMAP with their views live\n", ps5_ram_balloon_lent_count());
+}
+
 void ps5_ram_exit_cleanup(int halt_errno)
 {
     ps5_ram_revoke_exports();
@@ -2329,7 +2397,10 @@ void ps5_ram_exit_cleanup(int halt_errno)
     if (halt_errno == 0)
         (void)ps5_ram_ptres_release();          /* never return the donated pages while Sony still holds reserve nodes */
     ps5_exit_trace_step(PS5_EX_DMEM_END, 0);
+    exit_wait_balloon_views();
     dmap_wb_restore();                       /* a crash or kill: the kernel frees the donor's direct memory right after this handler whatever HALT said, so the DMAP alias goes back to UC NOW (a guest that did not stop is already declared DEAD); the TABLE stays when HALT failed */
+    if (ps5_ram_balloon_lent_count() != 0 && ps5_mm_raw_get()->invalidate_cache != 0)
+        ps5_mm_raw_get()->invalidate_cache();     /* the views were still live at the restore: flush what they wrote since */
     ps5_exit_trace_step(PS5_EX_DMAP_END, 0);
     if (AR.mapped)
         (void)ram_arena_step(LKL_RAM_ARENA_UNMAP);                      /* a self-test arena left behind by a dying donor */

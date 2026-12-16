@@ -20,15 +20,21 @@
  * native revocation drops the entire leaf and faults rebuild current state.
  */
 
+/*
+ * uaccess_generation stamps cached user-access translations (uaccess.c): a cached positive result (pfn P, write or not, of this mm) is stale once a PRESENT
+ * entry of the mm changes or goes.  An entry that was not present before cannot have a cached translation, and a later user of the new entry revalidates the PTE
+ * under the PTL anyway (lkl_ext_user_revalidate), so a fresh install does not bump the counter: the first-touch fault of N threads no longer writes one shared line.
+ * "Present" is pte_present() (it includes PROT_NONE), a superset of "has a projection prot".  The bump stays inside the PTL hold of the caller, before the PTE store.
+ */
 bool lkl_ext_user_pte_update(struct mm_struct *mm, unsigned long address,
 	pte_t *old, pte_t first, unsigned int count)
 {
 	unsigned int i;
 	pte_t next = first;
+	bool had_present = false;
 
 	if (!lkl_ext_user_mm_managed(mm))
 		return false;
-	atomic64_inc(&mm->context.ext_user->uaccess_generation);
 	for (i = 0; i < count; i++) {
 		pte_t previous = ptep_get(old + i);
 		u32 before = lkl_kernel_pte_prot(previous);
@@ -39,6 +45,7 @@ bool lkl_ext_user_pte_update(struct mm_struct *mm, unsigned long address,
 			.length = PAGE_SIZE,
 		};
 
+		had_present |= pte_present(previous);
 		if (before && (!after || pte_pfn(previous) != pte_pfn(next)))
 			lkl_kernel_queue(mm, op);
 		else if (before & ~after) {
@@ -49,6 +56,8 @@ bool lkl_ext_user_pte_update(struct mm_struct *mm, unsigned long address,
 		/* Upgrades stay lazy; they never broaden another projector. */
 		next = __pte(pte_val(next) + (1UL << PFN_PTE_SHIFT));
 	}
+	if (had_present)
+		atomic64_inc(&mm->context.ext_user->uaccess_generation);
 	return true;
 }
 
@@ -57,13 +66,14 @@ bool lkl_ext_user_pte_clear(struct mm_struct *mm, unsigned long address,
 {
 	if (!lkl_ext_user_mm_managed(mm))
 		return false;
-	atomic64_inc(&mm->context.ext_user->uaccess_generation);
-	if (pte_present(old))
+	if (pte_present(old)) {
+		atomic64_inc(&mm->context.ext_user->uaccess_generation);
 		lkl_kernel_queue(mm, (struct lkl_ext_user_projection) {
 			.kind = LKL_EXT_USER_PROJECT_UNMAP,
 			.address = address & PAGE_MASK,
 			.length = PAGE_SIZE,
 		});
+	}
 	return true;
 }
 
@@ -99,9 +109,10 @@ bool lkl_ext_user_pmd_update(struct mm_struct *mm, unsigned long address,
 		return false;
 	if (!pmd_leaf(old))
 		return true;
-	atomic64_inc(&mm->context.ext_user->uaccess_generation);
 	before = lkl_kernel_pmd_prot(old);
 	after = lkl_kernel_pmd_prot(new);
+	if (pmd_val(old) & _PAGE_PRESENT)	/* a present leaf changes or goes: stamp (a fresh leaf over a non-present PMD needs none, see pte_update) */
+		atomic64_inc(&mm->context.ext_user->uaccess_generation);
 	if (!before)
 		return true;
 	if (!after || !pmd_leaf(new) || pmd_pfn(old) != pmd_pfn(new))
@@ -194,7 +205,7 @@ static int lkl_kernel_invalidate_start(struct mmu_notifier *notifier,
 #ifdef CONFIG_LKL_SMP
 	if (!(range->flags & LKL_EXT_USER_RELAXED_INVALIDATION)) {
 		WRITE_ONCE(context->invalidations, context->invalidations + 1);
-		__atomic_add_fetch(&context->revoke_seq, 1, __ATOMIC_SEQ_CST);
+		__atomic_add_fetch(&context->revoke_seq, 1, __ATOMIC_RELEASE);	/* release: the invalidations store above is visible to a reader that loads (acquire) this value */
 	}
 #endif
 	lkl_kernel_flush_locked(context);

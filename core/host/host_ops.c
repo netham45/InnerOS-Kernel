@@ -108,6 +108,16 @@ ft_op_munmap(void *addr, unsigned long size)
     return r;
 }
 
+static int
+ft_op_munmap_lazy(void *addr, unsigned long size)
+{
+    lkl_u64 t0 = lkl_ft_tsc();
+    int r = host_op_munmap_lazy(addr, size);
+
+    LKL_FT_END("host.shmem", t0);
+    return r;
+}
+
 #ifdef LKL_SMP
 #if LKL_TARGET_SMP_SPIN_SLEEP
 static unsigned long long spin_waits, spin_unsafe, spin_max_tsc, spin_total_tsc;
@@ -242,6 +252,8 @@ struct lkl_host_operations lkl_core_host_ops = {
     .memmove = lkl_host_memmove,
 
     .munmap = ft_op_munmap,
+    .munmap_lazy = ft_op_munmap_lazy,
+    .tlb_flush_kernel = host_op_tlb_flush_kernel,
     .shmem_init = ft_op_shmem_init,
     .shmem_mmap = ft_op_shmem_mmap,
     .vmalloc_base = LKL_TARGET_RAM_DONATION ? host_op_vmalloc_base : 0,

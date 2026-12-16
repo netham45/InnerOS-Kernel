@@ -72,3 +72,24 @@ void munmap_page_for_pte(unsigned long addr, pte_t *xp)
 {
 	BUG_ON(lkl_ops->munmap((void *)ALIGN_DOWN(addr, PAGE_SIZE), PAGE_SIZE) != 0);
 }
+
+/*
+ * Unmap the hosted alias of a PTE of init_mm.  With a host that has the lazy pair the other CPUs may keep a cached translation until lkl_kernel_tlb_flush covers the
+ * address; Linux's vunmap path guarantees that call before it hands the address out again (flush_tlb_kernel_range, mm/vmalloc.c), and the host maps no address again
+ * before it has been flushed.  Without the pair the plain munmap is synchronous.
+ */
+void munmap_kernel_page_for_pte(unsigned long addr, pte_t *xp)
+{
+	if (!lkl_ops->munmap_lazy || !lkl_ops->tlb_flush_kernel) {
+		munmap_page_for_pte(addr, xp);
+		return;
+	}
+	BUG_ON(lkl_ops->munmap_lazy((void *)ALIGN_DOWN(addr, PAGE_SIZE), PAGE_SIZE) != 0);
+}
+
+/* flush_tlb_kernel_range: every CPU drops what munmap_kernel_page_for_pte left cached in [start, end). */
+void lkl_kernel_tlb_flush(unsigned long start, unsigned long end)
+{
+	if (lkl_ops->munmap_lazy && lkl_ops->tlb_flush_kernel)
+		lkl_ops->tlb_flush_kernel(start, end);
+}

@@ -11,7 +11,7 @@
  *     panics FreeBSD; this mutex is released implicitly (waiters see DEAD).
  *   - no `struct sx` layout/size dependence (kabi sizeof_sx) and no
  *     sx_xlock/WITNESS interaction with the callout/soupcall waker.
- * The lease is still sleepable and nothing spins.  If WITNESS lock-order
+ * The lease is still sleepable and nothing spins, except a mutex allocated with LKL_HOST_MUTEX_SPIN (SMP builds: the vmproj lock), which polls for a bounded time before it sleeps (mutex_spin below).  If WITNESS lock-order
  * proofs on the lease are wanted later, only this file changes.
  *
  * The SMP token transition lock uses the same mutex with DEAD unwinding
@@ -27,14 +27,62 @@
 #include "lkl_mw.h"
 
 struct lkl_mutex {
-    u32 state;                  /* 0 free, 1 locked, 2 locked with waiters */
+    u32 state;                  /* 0 free, 1 locked, 2 locked + waiters */
     u32 recursive;
     void *owner;                /* recursive only */
     u32 depth;
 #ifdef LKL_SMP
     int nounwind;
+    int spin;                   /* LKL_HOST_MUTEX_SPIN: poll briefly before sleeping */
 #endif
 };
+
+#ifdef LKL_SMP
+/*
+ * Bounded spin phase (LKL_HOST_MUTEX_SPIN mutexes only: short critical sections whose holder is running, e.g. the vmproj lock).  A contended acquire used to sleep at
+ * once and the unlocker paid a wake: the lock sat free while the woken thread was scheduled (tens of microseconds on the PS5), and every waiter behind a short
+ * holder paid that cycle.  Now a waiter polls the word for about one sleep/wake round trip first.
+ *
+ * Protocol (the three-state futex mutex above, unchanged):
+ *   - polls only while the state is 1 (locked, nobody asleep).  State 2 means a sleeper is queued: join the queue instead of racing it for the word.
+ *   - takes the lock with CAS 0 -> 1.  No sleeper can exist at that point (a sleeper's own CAS sets 2 first), so an unlock of this acquisition sees 1 and
+ *     needs no wake.  A sleeper that registers later turns the word into 2 before it sleeps, exactly as for a lock taken on the fast path.
+ *   - a stolen free word (unlock stored 0 and woke one sleeper) is legal: the woken thread's CAS 0 -> 2 fails, it re-marks the word 2 and sleeps again, and the
+ *     current holder's unlock then wakes it.  This is the existing loop's behaviour for any fast-path barger.
+ * Bounded (MUTEX_SPIN_POLLS), so a holder that is descheduled or blocked costs the waiter a fixed few microseconds, never an unbounded burn; the polls are
+ * `pause` instructions (x86), the sibling thread keeps its execution resources.  [INFERENCE] the PS5 cost of one poll (~40-140 cycles on Zen 2) is not measured;
+ * the bound is about the cost of one sleep/wake cycle, not tuned to a measured hold time.
+ */
+#define MUTEX_SPIN_POLLS 128u
+
+static inline void
+mutex_cpu_relax(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#else
+    __asm__ volatile("" ::: "memory");
+#endif
+}
+
+static int
+mutex_spin(struct lkl_mutex *m)
+{
+    unsigned i;
+
+    for (i = 0; i < MUTEX_SPIN_POLLS; i++) {
+        u32 s, zero = 0;
+
+        mutex_cpu_relax();
+        s = __atomic_load_n(&m->state, __ATOMIC_RELAXED);
+        if (s == 2)
+            return 0;
+        if (s == 0 && h_cas32(&m->state, &zero, 1))
+            return 1;
+    }
+    return 0;
+}
+#endif
 
 #if defined(LKL_PF) && LKL_PF
 #include "lkl_pf.h"
@@ -94,10 +142,12 @@ host_op_mutex_alloc(int mode)
 
     if (m != NULL) {
 #ifdef LKL_SMP
+        m->spin = (mode & LKL_HOST_MUTEX_SPIN) != 0;
+        mode &= ~LKL_HOST_MUTEX_SPIN;
         m->nounwind = mode == LKL_MUTEX_NOUNWIND;
         m->recursive = !m->nounwind && mode != 0;
 #else
-        m->recursive = mode != 0;
+        m->recursive = (mode & ~LKL_HOST_MUTEX_SPIN) != 0;
 #endif
     }
     return m;
@@ -188,7 +238,11 @@ host_op_mutex_lock(struct lkl_mutex *m)
             return;
         }
     }
-    if (!h_cas32(&m->state, &c, 1)) {
+    if (!h_cas32(&m->state, &c, 1)
+#ifdef LKL_SMP
+        && !(m->spin && mutex_spin(m))
+#endif
+        ) {
         struct host_rec *r;
 #if defined(LKL_PF) && LKL_PF
         struct pf_mutex_wait pf;

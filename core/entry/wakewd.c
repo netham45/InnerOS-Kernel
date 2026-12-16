@@ -10,10 +10,12 @@
  * `ps5: wakewd` line means the watchdog was not running.
  *
  * What a finding means is defined in core/host/lkl_host.h (LKL_HOST_WD_*).  The thread never takes the CPU lease and never calls into Linux.
+ * The same thread carries the core trail (core/entry/trail.c, one `ps5: trail` sample a second): it needs nothing of the guest, so it keeps printing in a freeze.
  */
 #include "lkl_keep.h"
 #include "lkl_host.h"
 #include "lkl_target.h"
+#include "trail.h"
 
 #if defined(LKL_PF) && LKL_PF
 #include "lkl_pf.h"
@@ -243,6 +245,7 @@ ww_thread(void *unused)
         if (lkl_host_wait_ms_teardown(&ww.stop, 0, WW_TICK_MS) == 0)
             break;                                  /* the stop word moved */
         ww_tick(OPS->time(), __builtin_ia32_rdtsc());
+        lkl_trail_tick(OPS->time(), &ww.st);
     }
 }
 
@@ -253,6 +256,7 @@ lkl_core_wake_watch_start(void)
         return 0;
     __atomic_store_n(&ww.stop, 0, __ATOMIC_RELEASE);
     ww.st = (struct lkl_host_wd_stats){ 0 };
+    lkl_trail_reset();
     ww.base_ns = ww.base_tsc = ww.khz = ww.beat_ns = 0;
     ww.rq_tick = ww.rq_tracked = ww.rq_over = ww.rq_cursor = 0;
     ww.rq_calls = ww.rq_events = ww.rq_over_seen = ww.rq_max_age_ns = ww.rq_dropped = 0;

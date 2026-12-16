@@ -410,6 +410,7 @@ struct dev_blk_backend {
  * the four no-precursor console crashes ended with 19-36 in-kernel pwritev calls in flight.  Never above
  * what was measured. */
 #define DEV_BLK_STRIPE_HOST_CALLS 8u
+#define DEV_BLK_READ_LANES 2u                 /* extra read-only workers per striped disk (10 threads, still at most 7 writers): reads stop queueing behind the writers' lanes */
 #define DEV_BLK_QUEUE_DEPTH 1024              /* ring entries; each indirect request uses one */
 #define DEV_BLK_WB_JOBS 128                    /* cached writes retained after their ring entries have been returned */
 #define DEV_BLK_SWAP_WB_JOBS 512              /* swap-only bound; root keeps the original 128 */

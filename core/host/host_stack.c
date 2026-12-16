@@ -19,6 +19,7 @@
  */
 #include "host_internal.h"
 #include "host_ops_decl.h"
+#include "host_life.h"
 #include "lkl_target.h"
 
 #define PAGE_SZ   4096ul
@@ -43,6 +44,7 @@ static u32 pool_n;
 static unsigned long hw_task_max;
 static unsigned long hw_task_size;
 static u32 nlive;                       /* stacks handed out and not yet freed */
+static u64 nstk_created, nstk_destroyed;    /* HL1 (host_life.h): cumulative handouts / returns, never reset */
 static u32 abandoned;                  /* lkl_host_stack_abandon(): the proc layer proved no endpoint can use a handed-out stack, so the count is leaked accounting and no longer blocks host_fini */
 
 #ifdef LKL_HOST_TEST
@@ -57,6 +59,13 @@ u32
 host_stack_live(void)
 {
     return H_LOAD(&abandoned) ? 0 : H_LOAD(&nlive);
+}
+
+void
+host_stack_life(lkl_u64 *created, lkl_u64 *destroyed)
+{
+    *destroyed = H_LOAD(&nstk_destroyed);
+    *created = H_LOAD(&nstk_created);
 }
 
 /* HALT/teardown only (core/entry/boot.c, after lkl_proc_fini returned 0 and before the host layer is released): forget the stacks still counted as handed out.  Their pages and KVA stay
@@ -200,6 +209,7 @@ lkl_host_stack_alloc(struct lkl_host_stack *s)
     s->size = p->npages * PAGE_SZ;
     s->priv = p;
     H_ADD(&nlive, 1);
+    H_ADD(&nstk_created, 1);
     if (host_cfg.flags & LKL_HOST_CFG_STACK_PAINT)
         lkl_host_stack_paint((void *)(unsigned long)s->base, (unsigned long)s->size);
     return 0;
@@ -237,6 +247,7 @@ lkl_host_stack_free(struct lkl_host_stack *s)
     s->priv = NULL;
     s->base = s->size = 0;
     H_SUB(&nlive, 1);
+    H_ADD(&nstk_destroyed, 1);
     lkl_host_hlock_lock(pool_mtx);
     if (pool_n < POOL_MAX) {
         pool[pool_n++] = p;

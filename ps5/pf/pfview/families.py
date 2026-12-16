@@ -240,7 +240,9 @@ ps5: stats: inval-chg2 | core15 | | donly=[n:c,cyc:c:cyc] clear=[n:c,cyc:c:cyc] 
 ps5: stats: inval-skip | core15 | | widen:c donly:c local:c
 # core/mm/mm_proj.c lkl_mm_vplock_line: vmproj lock acquires by caller class (silent until the lock was taken)
 ps5: stats: vplock | core15 | key=cls | n:c cont:c wait:c:cyc max:g:cyc
-ps5: stats: kmap-unmap | core15 | | calls:c pages:c:pages cleared:c:pages single:c cyc:c:cyc max_cyc:g:cyc if_off:c
+ps5: stats: kmap-unmap | core15 | | calls:c pages:c:pages cleared:c:pages single:c cyc:c:cyc max_cyc:g:cyc if_off:c lazy:c
+# core/host/host_mem.c + ps5_kmap.c: the guest's flush_tlb_kernel_range (host op tlb_flush_kernel) after lazy unmaps; stale = pages that still owed an invalidation, ext/span/cyc = the invalidations made for them, forced must stay 0 (a pending page about to be mapped again)
+ps5: stats: kmap-flush | core15 | | ops:c hits:c stale:c:pages ext:c span:c:pages cyc:c:cyc max_cyc:g:cyc forced:c if_off:c
 ps5: stats: ptres | core15 | | pages:g:pages free:g:pages min_free:g:pages in_use:g:pages room_checks:c room_refused:c installs:c
 # core/net/net_sock.c, net_icmp.inc (silent until a counter moved)
 ps5: stats: host-sockets | core15 | | live:g peak:g limit:g slot_full:c native_fd_full:c opened:c closed:c

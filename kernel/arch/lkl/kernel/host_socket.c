@@ -436,32 +436,6 @@ void lkl_host_snapshot_put(struct lkl_host_snapshot *snapshot)
 
 static void host_sync_reuse(struct socket *sock);
 
-/* A completed call can consume the last byte or fill the last send slot. */
-static void host_ready_used(struct socket *sock, int direction, u32 generation,
-			    int result)
-{
-	struct lkl_host_sock *socket = host_sk(sock);
-	unsigned int slot = host_slot(socket->handle);
-	unsigned long flags;
-
-	if (result < 0 && result != -EAGAIN)
-		return;
-	spin_lock_irqsave(&socket->ready_lock, flags);
-	socket->ready_epoch++;
-	if (socket->ready_valid) {
-		if (result >= 0) {
-			socket->ready_valid = false;
-		} else if (direction == LKL_HOST_SOCKET_READABLE ?
-			   socket->seen_rcv_gen == generation &&
-			   smp_load_acquire(&host_ready_map.rcv_gen[slot]) == generation :
-			   socket->seen_snd_gen == generation &&
-			   smp_load_acquire(&host_ready_map.snd_gen[slot]) == generation) {
-			socket->ready_mask &= ~direction;
-		}
-	}
-	spin_unlock_irqrestore(&socket->ready_lock, flags);
-}
-
 static u32 host_ready_generation(struct socket *sock, int direction)
 {
 	unsigned int slot = host_slot(host_sk(sock)->handle);
@@ -471,7 +445,106 @@ static u32 host_ready_generation(struct socket *sock, int direction)
 		smp_load_acquire(&host_ready_map.snd_gen[slot]);
 }
 
-static int host_ready(struct socket *sock, int events)
+/*
+ * The guest's half of the IRQ mitigation (struct lkl_host_socket_ready): a direction is armed when this side has seen it not ready.  An upcall advances the
+ * generation, issues a full barrier, and raises the IRQ only if it clears the arm bit.  Here: set the bit, full barrier, re-read the generation.  Either the
+ * re-read sees the upcall's new generation (and the caller looks again), or the upcall sees the bit and raises.  A bit that is already set needs no recheck:
+ * the upcall that clears it raises the IRQ.
+ */
+static unsigned long *host_arm_bits(int direction)
+{
+	BUILD_BUG_ON(sizeof(unsigned long) != sizeof(host_ready_map.rcv_arm[0]));
+	return (unsigned long *)(direction == LKL_HOST_SOCKET_READABLE ? host_ready_map.rcv_arm : host_ready_map.snd_arm);
+}
+
+/* True when this call set the bit: the caller must then re-read the generation. */
+static bool host_arm(unsigned int slot, int direction)
+{
+	unsigned long *arm = host_arm_bits(direction);
+
+	if (test_bit(slot, arm))
+		return false;
+	set_bit(slot, arm);
+	smp_mb__after_atomic();
+	return true;
+}
+
+/* The poll events the interrupt handler wakes for a direction's generation. */
+static unsigned int host_direction_events(int direction)
+{
+	return direction == LKL_HOST_SOCKET_READABLE ?
+		EPOLLIN | EPOLLRDNORM | EPOLLPRI | EPOLLRDHUP | EPOLLERR | EPOLLHUP :
+		EPOLLOUT | EPOLLWRNORM | EPOLLERR | EPOLLHUP;
+}
+
+/* An upcall ran between a call's generation sample and the arm: nobody raised the IRQ for it.  Wake the pollers ourselves; a spurious wake costs them one re-poll. */
+static void host_wake_direction(struct socket *sock, int direction)
+{
+	struct socket_wq *wq;
+
+	rcu_read_lock();
+	wq = rcu_dereference(sock->sk->sk_wq);
+	if (skwq_has_sleeper(wq))
+		wake_up_interruptible_poll(&wq->wait, host_direction_events(direction));
+	rcu_read_unlock();
+}
+
+/* After a data call: arm the direction (a no-op while the bit is still set), and if an upcall slipped in since the call's generation sample, wake the pollers ourselves.  Armed whatever
+ * the answer: an epoll ET reader that stopped after a partial read, with bytes still queued, is told by the NEXT arrival exactly as Linux does; the saving is that no IRQ is raised
+ * for arrivals between one call and the next arming. */
+static void host_arm_after_call(struct socket *sock, int direction, u32 generation)
+{
+	unsigned int slot = host_slot(host_sk(sock)->handle);
+
+	if (host_arm(slot, direction) && host_ready_generation(sock, direction) != generation)
+		host_wake_direction(sock, direction);
+}
+
+/*
+ * A completed data call (or accept) can consume the last byte or fill the last send slot.  `post` is the host's word for the call's direction after the call
+ * (LKL_HOST_SOCKET_POST_VALID | its READABLE/WRITABLE bit, 0 = unknown), applied to the cache only while the generation is still the one sampled before the call: an
+ * upcall that moved it carries a newer mask, and a stale negative would be a hang.  The direction is armed afterwards in every case.
+ */
+static void host_ready_used(struct socket *sock, int direction, u32 generation,
+			    int result, u32 post)
+{
+	struct lkl_host_sock *socket = host_sk(sock);
+	unsigned int slot = host_slot(socket->handle);
+	unsigned long flags;
+
+	if (result < 0 && result != -EAGAIN)
+		return;
+	spin_lock_irqsave(&socket->ready_lock, flags);
+	socket->ready_epoch++;
+	if (result >= 0) {
+		bool fresh = (post & LKL_HOST_SOCKET_POST_VALID) &&
+			host_ready_generation(sock, direction) == generation;
+
+		if (socket->ready_valid) {
+			if (fresh) {
+				socket->ready_mask = (socket->ready_mask & ~direction) | (post & direction);
+				if (direction == LKL_HOST_SOCKET_READABLE)
+					socket->seen_rcv_gen = generation;
+				else
+					socket->seen_snd_gen = generation;
+			} else {
+				socket->ready_valid = false;
+			}
+		}
+	} else if (socket->ready_valid) {
+		if (direction == LKL_HOST_SOCKET_READABLE ?
+		    socket->seen_rcv_gen == generation &&
+		    smp_load_acquire(&host_ready_map.rcv_gen[slot]) == generation :
+		    socket->seen_snd_gen == generation &&
+		    smp_load_acquire(&host_ready_map.snd_gen[slot]) == generation)
+			socket->ready_mask &= ~direction;
+	}
+	spin_unlock_irqrestore(&socket->ready_lock, flags);
+	host_arm_after_call(sock, direction, generation);
+}
+
+/* Readiness as of the generations sampled on entry (returned through *rcv and *snd): the cache while it is valid, else the host's POLL. */
+static int host_ready_eval(struct socket *sock, int events, u32 *rcv, u32 *snd)
 {
 	struct lkl_host_sock *socket = host_sk(sock);
 	unsigned int slot = host_slot(socket->handle);
@@ -481,10 +554,13 @@ static int host_ready(struct socket *sock, int events)
 			LKL_HOST_SOCKET_ERROR | LKL_HOST_SOCKET_HANGUP |
 			(sock->type == SOCK_STREAM ? EPOLLPRI : 0),
 	};
+	/* A listener is cacheable too: its upcall moves the generation with an unknown mask, so a new connection always forces a real POLL (which pre-accepts it),
+	 * and host_accept_impl invalidates the cache when it hands the connection out. */
 	bool cacheable = sock->type == SOCK_DGRAM ||
-		(sock->type == SOCK_STREAM && sock->state == SS_CONNECTED &&
-		 READ_ONCE(sock->sk->sk_state) != TCP_SYN_SENT &&
-		 READ_ONCE(sock->sk->sk_state) != TCP_LISTEN);
+		(sock->type == SOCK_STREAM &&
+		 ((sock->state == SS_CONNECTED &&
+		   READ_ONCE(sock->sk->sk_state) != TCP_SYN_SENT) ||
+		  READ_ONCE(sock->sk->sk_state) == TCP_LISTEN));
 	unsigned long flags;
 	u32 rcv_gen, snd_gen, epoch;
 	int result;
@@ -553,6 +629,40 @@ static int host_ready(struct socket *sock, int events)
 			lkl_pf_rec(0x704, lkl_pf_gtid(), start, lkl_pf_now_ns(),
 				   request.handle, events, (u32)result);
 	}
+	*rcv = rcv_gen;
+	*snd = snd_gen;
+	return result;
+}
+
+/*
+ * Readiness for `events`.  A direction the caller wants and the answer says is not ready is armed (one-shot IRQ), and if that arming was new the generations are
+ * re-read: an upcall that ran before the bit was visible has moved them and the answer is computed again.  Armed before the caller sleeps (every waiter registers on the
+ * wait queue first), so the upcall that makes the direction ready either shows up in the re-read or raises the IRQ that wakes the sleeper.
+ */
+static int host_ready(struct socket *sock, int events)
+{
+	struct lkl_host_sock *socket = host_sk(sock);
+	unsigned int slot = host_slot(socket->handle);
+	u32 rcv_gen, snd_gen;
+	int result;
+
+	for (;;) {
+		bool armed = false;
+
+		result = host_ready_eval(sock, events, &rcv_gen, &snd_gen);
+		if (result < 0)
+			break;
+		if (!(result & (LKL_HOST_SOCKET_ERROR | LKL_HOST_SOCKET_HANGUP))) {
+			if ((events & LKL_HOST_SOCKET_READABLE) && !(result & LKL_HOST_SOCKET_READABLE))
+				armed |= host_arm(slot, LKL_HOST_SOCKET_READABLE);
+			if ((events & LKL_HOST_SOCKET_WRITABLE) && !(result & LKL_HOST_SOCKET_WRITABLE))
+				armed |= host_arm(slot, LKL_HOST_SOCKET_WRITABLE);
+		}
+		if (!armed ||
+		    (smp_load_acquire(&host_ready_map.rcv_gen[slot]) == rcv_gen &&
+		     smp_load_acquire(&host_ready_map.snd_gen[slot]) == snd_gen))
+			break;
+	}
 	host_learn_fin(socket, result);
 	host_state_heal(socket);
 	return result;
@@ -612,8 +722,9 @@ static int host_send_loop(struct socket *sock, struct lkl_host_socket_request *r
 	for (unsigned int rounds = 0;;) {
 		u32 gen = host_ready_generation(sock, LKL_HOST_SOCKET_WRITABLE);
 
+		request->post_mask = 0;
 		result = host_call_park(LKL_HOST_SOCKET_SENDMSG, request);
-		host_ready_used(sock, LKL_HOST_SOCKET_WRITABLE, gen, result);
+		host_ready_used(sock, LKL_HOST_SOCKET_WRITABLE, gen, result, request->post_mask);
 		if (result != -EAGAIN || !timeo)
 			break;
 		result = host_wait(sock, LKL_HOST_SOCKET_WRITABLE, &timeo);
@@ -624,8 +735,9 @@ static int host_send_loop(struct socket *sock, struct lkl_host_socket_request *r
 
 			u32 gen = host_ready_generation(sock, LKL_HOST_SOCKET_WRITABLE);
 
+			request->post_mask = 0;
 			result = host_call_park(LKL_HOST_SOCKET_SENDMSG, request);
-			host_ready_used(sock, LKL_HOST_SOCKET_WRITABLE, gen, result);
+			host_ready_used(sock, LKL_HOST_SOCKET_WRITABLE, gen, result, request->post_mask);
 			if (result == -EAGAIN)
 				result = ready & LKL_HOST_SOCKET_HANGUP ? -EPIPE : -ECONNRESET;
 			break;
@@ -1509,7 +1621,11 @@ static int host_accept_impl(struct socket *sock, struct socket *newsock,
 	long timeo = sock_rcvtimeo(sock->sk, argument->flags & O_NONBLOCK);
 
 	for (unsigned int rounds = 0;;) {
+		u32 gen = host_ready_generation(sock, LKL_HOST_SOCKET_READABLE);
+
 		result = host_call_park(LKL_HOST_SOCKET_ACCEPT, &request);
+		/* ACCEPT hands out the connection the listener's POLL pre-accepted, without an upcall: the cached readiness is stale from here (an EAGAIN arms the direction for epoll). */
+		host_ready_used(sock, LKL_HOST_SOCKET_READABLE, gen, result, 0);
 		if (result != -EAGAIN || (argument->flags & O_NONBLOCK))
 			break;
 		result = host_wait(sock, LKL_HOST_SOCKET_READABLE, &timeo);
@@ -2077,19 +2193,42 @@ static int host_cork_append(struct socket *sock, struct msghdr *message, size_t 
  * their owner remains on this calling thread until the operation returns.
  */
 #define HOST_NATIVE_IOV_MAX 1024u	/* FreeBSD UIO_MAXIOV, after guest iovecs expand into pages */
+#define HOST_RECV_PIN_PREFIX (4U * PAGE_SIZE)	/* a stream recv pins this much first, the rest only if the prefix fills */
 struct host_pinned_io {
 	struct page **pages;
-	struct lkl_host_iovec *iov;
+	struct lkl_host_iovec *iov;	/* one entry per pinned page, in iterator order, as pinned */
+	struct lkl_host_iovec *work;	/* a recv's copy of iov: host_iov_consume moves it as bytes arrive */
 	unsigned int npages, niov;
 	size_t length;
 	bool user;
 };
 
+/* Release every pinned page; `dirty` marks them all written. */
 static void host_unpin_io(struct host_pinned_io *pin, bool dirty)
 {
 	if (pin->user && pin->npages)
 		unpin_user_pages_dirty_lock(pin->pages, pin->npages, dirty);
 	kvfree(pin->pages);
+}
+
+/* Release a recv's pages: only those the host wrote into (`written` bytes from the start of the pinned range) are dirtied, the rest are released clean.  Resets
+ * the descriptor for the next chunk. */
+static void host_unpin_written(struct host_pinned_io *pin, size_t written)
+{
+	unsigned int touched = 0;
+
+	if (pin->user && pin->npages) {
+		while (touched < pin->niov && written) {
+			written -= min_t(size_t, written, pin->iov[touched].len);
+			touched++;
+		}
+		if (touched)
+			unpin_user_pages_dirty_lock(pin->pages, touched, true);
+		if (touched < pin->npages)
+			unpin_user_pages(pin->pages + touched, pin->npages - touched);
+	}
+	kvfree(pin->pages);
+	memset(pin, 0, sizeof(*pin));
 }
 
 static bool host_pin_supported(const struct iov_iter *iter)
@@ -2099,7 +2238,7 @@ static bool host_pin_supported(const struct iov_iter *iter)
 }
 
 static ssize_t host_pin_io(struct iov_iter *iter, size_t maxlen,
-			  unsigned int maxpages, struct host_pinned_io *pin)
+			  unsigned int maxpages, struct host_pinned_io *pin, bool work)
 {
 	size_t advanced = 0;
 	ssize_t got = 0;
@@ -2113,10 +2252,11 @@ static ssize_t host_pin_io(struct iov_iter *iter, size_t maxlen,
 		return -EFAULT;
 
 	pin->pages = kvcalloc(maxpages, sizeof(*pin->pages) +
-			     sizeof(*pin->iov), GFP_KERNEL);
+			     (work ? 2 : 1) * sizeof(*pin->iov), GFP_KERNEL);
 	if (!pin->pages)
 		return -ENOMEM;
 	pin->iov = (struct lkl_host_iovec *)(pin->pages + maxpages);
+	pin->work = work ? pin->iov + maxpages : NULL;
 	pin->user = user_backed_iter(iter);
 	while (advanced < maxlen && pin->npages < maxpages) {
 		struct page **tail = pin->pages + pin->npages;
@@ -2150,8 +2290,11 @@ static ssize_t host_pin_io(struct iov_iter *iter, size_t maxlen,
 		pin->length += got;
 	}
 	iov_iter_revert(iter, advanced);
-	if (pin->length)
+	if (pin->length) {
+		if (work)
+			memcpy(pin->work, pin->iov, pin->niov * sizeof(*pin->iov));
 		return pin->length; /* first later fault: deliver the pinned prefix */
+	}
 	host_unpin_io(pin, false);
 	pin->pages = NULL;
 	return got < 0 ? got : -EFAULT;
@@ -2256,7 +2399,7 @@ static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
 	/* A datagram must remain atomic: bounce it if its pages exceed the
 	 * native uio limit; splitting is valid only for a stream. */
 	if (pin_capable && (!dgram || page_count <= HOST_NATIVE_IOV_MAX)) {
-		ssize_t extracted = host_pin_io(&message->msg_iter, length, page_count, &pin);
+		ssize_t extracted = host_pin_io(&message->msg_iter, length, page_count, &pin, false);
 
 		if (extracted < 0) {
 			result = extracted;
@@ -2353,7 +2496,10 @@ static int host_wait_peek(struct socket *sock, size_t needed, long *timeo)
 
 	request.option = &available;
 	for (;;) {
+		u32 gen;
+
 		prepare_to_wait(sk_sleep(sock->sk), &wait, TASK_INTERRUPTIBLE);
+		gen = host_ready_generation(sock, LKL_HOST_SOCKET_READABLE);
 		result = host_ready(sock, LKL_HOST_SOCKET_READABLE);
 		if (result < 0 || (result & (LKL_HOST_SOCKET_ERROR |
 		    LKL_HOST_SOCKET_HANGUP | EPOLLRDHUP)))
@@ -2361,6 +2507,11 @@ static int host_wait_peek(struct socket *sock, size_t needed, long *timeo)
 		result = host_call_park(LKL_HOST_SOCKET_IOCTL, &request);
 		if (result < 0 || (available >= 0 && (size_t)available >= needed))
 			break;
+		/* READABLE stays set while the bytes are short, so host_ready armed nothing: the wake for MORE data needs the direction armed here (an upcall raises
+		 * the IRQ only through the arm bit), and an upcall since the sample means more may have arrived already. */
+		if (host_arm(host_slot(host_sk(sock)->handle), LKL_HOST_SOCKET_READABLE) &&
+		    host_ready_generation(sock, LKL_HOST_SOCKET_READABLE) != gen)
+			continue;
 		if (signal_pending(current)) {
 			result = *timeo == MAX_SCHEDULE_TIMEOUT ? -ERESTARTSYS : -EINTR;
 			break;
@@ -2398,7 +2549,8 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 		HOST_IO_BYTES : HOST_STREAM_BYTES);
 	struct host_pinned_io pin = {};
 	void *buffer = NULL;
-	bool pinned = false, pin_capable;
+	bool pinned = false, pin_capable, lazy;
+	size_t first = 0, chunk_start = 0;	/* bytes pinned first; bytes of the request moved by finished chunks */
 	unsigned int page_count = 0;
 	long timeo;
 	int result;
@@ -2414,15 +2566,19 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 	host_sync_reuse(sock);
 	if (!length && sock->type != SOCK_DGRAM)
 		return 0;
-	if (length && fault_in_iov_iter_writeable(&message->msg_iter, length))
-		return -EFAULT;
 	pin_capable = length && !(flags & (MSG_TRUNC | MSG_ERRQUEUE)) &&
 		host_pin_supported(&message->msg_iter);
-	if (pin_capable)
-		page_count = iov_iter_npages(&message->msg_iter, length);
+	/* A stream recv pins a small prefix of the buffer and the rest only when the prefix fills (the median recv moves a few KiB into a 64 KiB buffer); a datagram is
+	 * atomic and pins all of it; MSG_PEEK re-reads the same bytes. */
+	lazy = pin_capable && sock->type != SOCK_DGRAM && !peek;
+	if (pin_capable) {
+		first = lazy ? min_t(size_t, length, HOST_RECV_PIN_PREFIX) : length;
+		page_count = iov_iter_npages(&message->msg_iter, first);
+	}
 	if (pin_capable && (sock->type != SOCK_DGRAM ||
 			    page_count <= HOST_NATIVE_IOV_MAX)) {
-		ssize_t extracted = host_pin_io(&message->msg_iter, length, page_count, &pin);
+		/* The pin (FOLL_WRITE) faults the pages in and holds them before the host consumes anything: no separate fault-in. */
+		ssize_t extracted = host_pin_io(&message->msg_iter, first, page_count, &pin, true);
 
 		if (extracted < 0)
 			return extracted;
@@ -2430,28 +2586,55 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 			host_unpin_io(&pin, false);
 			return -EFAULT;
 		}
-		length = extracted;
-		request.iov = pin.iov;
+		if (!lazy)
+			length = extracted;
+		request.iov = pin.work;
 		request.iovcnt = pin.niov;
 		pinned = true;
 	} else {
+		/* The bounce buffer is filled before it is copied out: make sure the copy cannot fault and lose bytes the host already consumed. */
+		if (length && fault_in_iov_iter_writeable(&message->msg_iter, length))
+			return -EFAULT;
 		buffer = kvmalloc(length, GFP_KERNEL);
 		if (!buffer)
 			return -ENOMEM;
 	}
 	request.buffer = buffer;
-	request.length = length;
+	request.length = pinned ? pin.length : length;
 	timeo = sock_rcvtimeo(sock->sk, flags & MSG_DONTWAIT);
 	for (unsigned int rounds = 0;;) {
 		u32 gen = host_ready_generation(sock, LKL_HOST_SOCKET_READABLE);
 
+		if (lazy && pinned && !request.iovcnt && received < length) {
+			/* The pinned chunk is full and the request goes on: pin the rest of the buffer (the prefix filled, so it likely will). */
+			ssize_t more;
+
+			host_unpin_written(&pin, pin.length);
+			iov_iter_advance(&message->msg_iter, received - chunk_start);
+			chunk_start = received;
+			more = host_pin_io(&message->msg_iter, length - received,
+					   iov_iter_npages(&message->msg_iter, length - received), &pin, true);
+			if (more < 0) {
+				memset(&pin, 0, sizeof(pin));	/* host_pin_io left nothing pinned */
+				result = more;		/* the bytes already received are the result */
+				break;
+			}
+			request.iov = pin.work;
+			request.iovcnt = pin.niov;
+		}
 		request.buffer = pinned ? NULL : (char *)buffer + (peek ? 0 : received);
-		request.length = length - (peek ? 0 : received);
+		request.length = pinned ? (peek ? pin.length : pin.length - (received - chunk_start)) :
+			length - (peek ? 0 : received);
+		request.post_mask = 0;
 		result = host_call_park(LKL_HOST_SOCKET_RECVMSG, &request);
 		if (!(flags & MSG_ERRQUEUE))
-			host_ready_used(sock, LKL_HOST_SOCKET_READABLE, gen, result);
+			host_ready_used(sock, LKL_HOST_SOCKET_READABLE, gen, result, request.post_mask);
 		if (result > 0) {
 			received = peek ? result : received + result;
+			if (pinned && !peek)
+				host_iov_consume(&request, result);
+			if (lazy && !waitall && !request.iovcnt && received < length)
+				continue;		/* the chunk was filled: whatever else is queued goes into the next one, never waiting for it */
 			if (!waitall || received >= length || (peek && (flags & MSG_DONTWAIT)))
 				break;
 			if (peek) {
@@ -2459,14 +2642,15 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 				if (result < 0 || (result & (LKL_HOST_SOCKET_ERROR |
 				    LKL_HOST_SOCKET_HANGUP | EPOLLRDHUP)))
 					break;
-			} else if (pinned) {
-				host_iov_consume(&request, result);
 			}
 			continue;
 		}
 		/* MSG_ERRQUEUE never blocks: the core answers EAGAIN for it, and
-		 * waiting for ordinary readable data would spin forever. */
-		if (result != -EAGAIN || (flags & (MSG_DONTWAIT | MSG_ERRQUEUE)))
+		 * waiting for ordinary readable data would spin forever.  A stream
+		 * recv that already has bytes never waits for more (the follow-up
+		 * call after a filled chunk). */
+		if (result != -EAGAIN || (flags & (MSG_DONTWAIT | MSG_ERRQUEUE)) ||
+		    (received && !waitall))
 			break;
 		result = host_wait(sock, LKL_HOST_SOCKET_READABLE, &timeo);
 		if (result < 0)
@@ -2498,7 +2682,7 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 		size_t available = min_t(size_t, result, length);
 
 		if (pinned) {
-			iov_iter_advance(&message->msg_iter, available);
+			iov_iter_advance(&message->msg_iter, available - chunk_start);
 		} else {
 			u64 copy_start = lkl_pf_active() && lkl_pf_target() ? lkl_pf_now_ns() : 0;
 			size_t copied = copy_to_iter(buffer, available, &message->msg_iter);
@@ -2594,7 +2778,7 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 	}
 	kvfree(buffer);
 	if (pinned)
-		host_unpin_io(&pin, result > 0);
+		host_unpin_written(&pin, result > 0 ? min_t(size_t, result, length) - chunk_start : 0);
 	return result;
 }
 

@@ -353,6 +353,29 @@ icmp_pump(void)
     icmp_expire(ic, now);
 }
 
+/* Worker 0's idle wait: ms until the earliest outstanding echo expires (0 = already due), or forever when none is outstanding.  An echo's expiry is the only
+ * time-driven work of the proxy; everything else (requests, replies) kicks the worker. */
+static lkl_u32
+icmp_next_ms(void)
+{
+    struct net_icmp *ic = N.icmp;
+    lkl_u64 now, due = 0;
+    lkl_u32 i;
+
+    if (ic == NULL)
+        return 0xffffffffu;
+    for (i = 0; i < ICMP_TAB; i++)
+        if (ic->tab[i].used && (due == 0 || ic->tab[i].deadline < due))
+            due = ic->tab[i].deadline;
+    if (due == 0)
+        return 0xffffffffu;
+    now = OPS->time();
+    if (due <= now)
+        return 0;
+    due = (due - now + 999999ull) / 1000000ull;
+    return due > 0xfffffffeull ? 0xfffffffeu : (lkl_u32)due;
+}
+
 static int
 icmp_init(void)
 {

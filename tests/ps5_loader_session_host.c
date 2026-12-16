@@ -32,6 +32,16 @@ int main(void)
   assert(!parse(line, &s) && s.stage == 3 && s.arg == (3ull | (512ull << 8) | (1ull << 20) | (1ull << 36)));
   snprintf(line, sizeof(line), "mode=core stage=4 cpus=game digest=%s\n", hex);
   assert(!parse(line, &s) && s.arg == 4u);
+  snprintf(line, sizeof(line), "mode=core stage=3 cpus=all pdump=11 digest=%s\n", hex);
+  assert(!parse(line, &s) && s.arg == (3ull | (1ull << 36) | (11ull << 48)));
+  snprintf(line, sizeof(line), "mode=core stage=4 pdump=255 digest=%s\n", hex);
+  assert(!parse(line, &s) && s.arg == (4ull | (255ull << 48)));
+  snprintf(line, sizeof(line), "mode=core stage=3 pdump=256 digest=%s\n", hex);
+  assert(parse(line, &s));
+  snprintf(line, sizeof(line), "mode=core stage=2 prepare=1 pdump=3 digest=%s\n", hex);
+  assert(!parse(line, &s) && s.arg == (2ull | (1ull << 29) | (3ull << 48)));
+  snprintf(line, sizeof(line), "mode=core stage=2 pdump= digest=%s\n", hex);
+  assert(parse(line, &s));
   snprintf(line, sizeof(line), "mode=core stage=2 cpus=all digest=%s\n", hex);
   assert(parse(line, &s));
   snprintf(line, sizeof(line), "mode=core stage=3 cpus=13 digest=%s\n", hex);

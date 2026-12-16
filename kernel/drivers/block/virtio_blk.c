@@ -1256,11 +1256,10 @@ static const struct blk_mq_ops virtio_mq_ops = {
  * LKL: the host disk drains ~30 MiB/s through at most seven concurrent 64 KiB writers (core/dev/dev_blk.c), so tags beyond the few dozen that keep those writers busy only
  * queue requests in the device in front of the journal's synchronous writes: a ring-deep queue (1024 tags) held up to 768 buffered writes (writeback throttling admits
  * 3/4 of the depth) and every jbd2 commit and fsync waited seconds behind them (blk.qw_wr 4-7 s average).  Little's law: 30 MiB/s x 0.1 s of queueing = 3 MiB = ~24
- * requests of 128 KiB; 64 tags leave a margin of 2.5x for the seven workers and cap writeback throttling at 48 buffered writes in flight.  The compiled-in default is 0
- * (ring-sized queue, as before) until the before/after VM measurement has been taken; virtio_blk.queue_depth=64 on the kernel command line (or LKL_VIRTBLK_QUEUE_DEPTH 64)
- * enables the bound.
+ * requests of 128 KiB; 64 tags leave a margin of 2.5x for the seven workers and cap writeback throttling at 48 buffered writes in flight.  Measured together with the 32 MiB
+ * dirty bound (see mm/page-writeback.c): fsync max 124 s -> 6.2 s with no throughput change.  virtio_blk.queue_depth=0 on the kernel command line restores the ring-sized queue.
  */
-#define LKL_VIRTBLK_QUEUE_DEPTH 0
+#define LKL_VIRTBLK_QUEUE_DEPTH 64
 static unsigned int virtblk_queue_depth = LKL_VIRTBLK_QUEUE_DEPTH;
 module_param_named(queue_depth, virtblk_queue_depth, uint, 0444);
 

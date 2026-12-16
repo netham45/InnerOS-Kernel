@@ -44,13 +44,11 @@ static inline void lkl_fd_acct_move(unsigned from, unsigned to)
     lkl_fd_acct_open(to);
 }
 
-/* Line producers (body only, no "ps5: stats: " prefix, no newline, always NUL-terminated, at most n-1 characters).  Return the length, 0 when there is nothing to say. */
+/* Line producers (body only, no prefix, no newline, always NUL-terminated, at most n-1 characters).  Return the length, 0 when there is nothing to say.  The core trail (core/entry/trail.c) prints them as `ps5: trail <body>`. */
 int lkl_fd_acct_line(char *buf, unsigned long n);      /* kfds bridge=live/opened relay=... */
 int lkl_net_io_line(char *buf, unsigned long n);       /* net q=... (net_sock.c) */
 int lkl_bridge_line(char *buf, unsigned long n);       /* bridge conns=... (bridge.c) */
 int lkl_win_line(char *buf, unsigned long n);          /* win slots=... (window.c) */
 int lkl_kq_line(char *buf, unsigned long n);           /* kq ops=... (target/ps5/ps5_s6_lines.c over ps5_ad_shmkq counters) */
-/* Print all of the above through lkl_printf as "ps5: stats: <body>"; the 15 s stats line calls this. */
-void lkl_s6_stats_lines(void);   /* target/ps5/ps5_s6_lines.c */
 
 #endif

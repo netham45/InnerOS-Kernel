@@ -82,6 +82,9 @@ int lkl_host_thread_probe(void *td, struct lkl_host_td_probe *o)
 int lkl_host_wait_ms_teardown(lkl_u32 *word, lkl_u32 val, lkl_u32 ms) { (void)word; (void)val; (void)ms; return 2; }
 static int woke;
 void lkl_host_wake(const void *word) { (void)word; woke++; }
+static int trail_resets, trail_ticks;                       /* the trail is tested by tests/core_trail_host.c */
+void lkl_trail_reset(void) { trail_resets++; }
+void lkl_trail_tick(lkl_u64 now_ns, const struct lkl_host_wd_stats *wd) { (void)now_ns; (void)wd; trail_ticks++; }
 static int joins, join_rc;
 int lkl_host_thread_join_bounded(lkl_thread_t tid, lkl_u32 ms) { (void)tid; (void)ms; joins++; return join_rc; }
 static int creates, create_fail;
@@ -117,6 +120,7 @@ int main(void)
 
     /* lifecycle: start creates one thread, a second start is a no-op, stop joins, stop is idempotent, a failed join keeps the state for the retry */
     CHECK(lkl_core_wake_watch_start() == 0 && creates == 1 && ww.tid == 9 && created_fn == ww_thread);
+    CHECK(trail_resets == 1 && trail_ticks == 0);              /* BOOT resets the trail; ticks come from the thread body */
     CHECK(lkl_core_wake_watch_start() == 0 && creates == 1);
     join_rc = 1;
     CHECK(lkl_core_wake_watch_stop() == LKL_EBUSY && ww.tid == 9 && ww.stop == 1 && woke == 1);

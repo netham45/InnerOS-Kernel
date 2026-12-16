@@ -10,8 +10,8 @@
  *   kq, part: no site yet (gpu kqueues are in dev_gpu.c, partition files in dev_blk_file.c)
  *
  * lkl_fd_acct_line: kfds <owner>=<live>/<opened> ...   (live = opened - closed)
- * Producers are `int x_line(char *buf, unsigned long n)`: body only (no "ps5: stats: ", no newline), <= 199 characters.  The other S6 producers are
- * lkl_net_io_line (net_sock.c), lkl_bridge_line (bridge.c) and lkl_kq_line (target/ps5/ps5_s6_lines.c, which also prints all four from the 15 s stats).
+ * Producers are `int x_line(char *buf, unsigned long n)`: body only (no prefix, no newline), at most n-1 characters.  The other S6 producers are
+ * lkl_net_io_line (net_sock.c), lkl_bridge_line (bridge.c), lkl_win_line (window.c) and lkl_kq_line (target/ps5/ps5_s6_lines.c); the core trail (entry/trail.c) prints all of them.
  */
 #include "fd_acct.h"
 

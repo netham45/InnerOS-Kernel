@@ -22,9 +22,19 @@ static inline void flush_tlb_page(struct vm_area_struct *vma,
 {
 	lkl_ext_user_tlb_flush(vma->vm_mm, address, address + PAGE_SIZE);
 }
+
+void lkl_kernel_tlb_flush(unsigned long start, unsigned long end);
+
+/*
+ * Kernel mappings (init_mm) are unmapped lazily (pte_clear -> munmap_kernel_page_for_pte): the hosted alias is gone at once, other CPUs may still hold a cached
+ * translation until this call, which Linux's vunmap path (vunmap_range, __purge_vmap_area_lazy, vm_unmap_aliases, percpu depopulate) makes before the address is
+ * handed out again.  The host waits for every CPU to drop the translations, so the caller must run with interrupts enabled (every caller on Linux does: the
+ * IPI based flushes of other architectures need it too).
+ */
 static inline void flush_tlb_kernel_range(unsigned long start,
 					  unsigned long end)
 {
+	lkl_kernel_tlb_flush(start, end);
 }
 
 #endif

@@ -17,11 +17,13 @@
 #include "host_internal.h"
 
 #include "host_obj_layout.h"
+#include "host_life.h"
 
 static struct host_obj head;                    /* sentinel */
 static void *reg_lock;                  /* non-unwinding (lkl_host_hlock): a DEAD-unwound free would leak the object */
 static u32 live;
 static u32 reclaimed_last;
+static u64 created_k[LKL_HL_OBJ_KINDS], destroyed_k[LKL_HL_OBJ_KINDS];     /* HL1: cumulative per kind, never reset (host_life.h) */
 
 int
 host_obj_init(void)
@@ -70,6 +72,8 @@ host_obj_alloc_at(unsigned long size, u32 kind, int zero, void *caller)
     head.next->prev = o;
     head.next = o;
     live++;
+    if (kind < LKL_HL_OBJ_KINDS)
+        H_ADD(&created_k[kind], 1);
 #if LKL_CORE_TEST
     {
         u32 i;
@@ -123,6 +127,8 @@ host_obj_free(void *p)
     o->prev->next = o->next;
     o->next->prev = o->prev;
     live--;
+    if (o->kind < LKL_HL_OBJ_KINDS)
+        H_ADD(&destroyed_k[o->kind], 1);
     lkl_host_hlock_unlock(reg_lock);
     host_kfree(o);
 }
@@ -148,6 +154,8 @@ host_obj_reclaim(void)
 
     for (; o != &head; o = next) {
         next = o->next;
+        if (o->kind < LKL_HL_OBJ_KINDS)
+            H_ADD(&destroyed_k[o->kind], 1);
         host_kfree(o);
         n++;
     }
@@ -156,4 +164,43 @@ host_obj_reclaim(void)
     reclaimed_last = n;
     lkl_host_hlock_free(reg_lock);
     reg_lock = NULL;
+}
+
+void
+lkl_host_life_get(struct lkl_host_life *out)
+{
+    unsigned k;
+
+    host_thread_life(&out->thr_created, &out->thr_exited, &out->thr_failed, &out->thr_retries);
+    host_stack_life(&out->stk_created, &out->stk_destroyed);
+    host_timer_life(&out->tmr_created, &out->tmr_destroyed, &out->tmr_failed);
+    for (k = 0; k < LKL_HL_OBJ_KINDS; k++) {
+        out->obj_destroyed[k] = H_LOAD(&destroyed_k[k]);        /* destroyed first: a racing create then shows live >= 0, never negative */
+        out->obj_created[k] = H_LOAD(&created_k[k]);
+    }
+}
+
+#define HL_LU(x) ((unsigned long long)(x))
+#define HL_LIVE(c, d) HL_LU((c) >= (d) ? (c) - (d) : 0)
+
+int
+lkl_host_life_line(char *buf, unsigned long n)
+{
+    struct lkl_host_life l;
+    int r;
+
+    if (n == 0)
+        return 0;
+    lkl_host_life_get(&l);
+    r = host_snprintf(buf, n,
+        "host thr=%llu/%llu/%llu stk=%llu/%llu tmr=%llu/%llu/%llu sem=%llu/%llu mtx=%llu/%llu tls=%llu/%llu mem=%llu/%llu thr_retry=%llu",
+        HL_LIVE(l.thr_created, l.thr_exited), HL_LU(l.thr_created), HL_LU(l.thr_failed),
+        HL_LIVE(l.stk_created, l.stk_destroyed), HL_LU(l.stk_created),
+        HL_LIVE(l.tmr_created, l.tmr_destroyed), HL_LU(l.tmr_created), HL_LU(l.tmr_failed),
+        HL_LIVE(l.obj_created[HOST_OBJ_SEM], l.obj_destroyed[HOST_OBJ_SEM]), HL_LU(l.obj_created[HOST_OBJ_SEM]),
+        HL_LIVE(l.obj_created[HOST_OBJ_MUTEX], l.obj_destroyed[HOST_OBJ_MUTEX]), HL_LU(l.obj_created[HOST_OBJ_MUTEX]),
+        HL_LIVE(l.obj_created[HOST_OBJ_TLSKEY], l.obj_destroyed[HOST_OBJ_TLSKEY]), HL_LU(l.obj_created[HOST_OBJ_TLSKEY]),
+        HL_LIVE(l.obj_created[HOST_OBJ_MEM], l.obj_destroyed[HOST_OBJ_MEM]), HL_LU(l.obj_created[HOST_OBJ_MEM]),
+        HL_LU(l.thr_retries));
+    return r < 0 ? 0 : (int)((unsigned long)r < n ? (unsigned long)r : n - 1);
 }

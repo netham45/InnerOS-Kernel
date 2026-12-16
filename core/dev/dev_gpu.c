@@ -36,7 +36,6 @@ struct gpu_gauge {
 };
 static struct gpu_gauge gpu_gx;
 #define GPU_GAUGE_MS 1000u
-#define GPU_LIVE_LINE_MS 15000u
 
 static void
 gpu_pk32(u32 *p, u32 v)
@@ -197,7 +196,7 @@ gpu_trace_outstanding(struct gpu_dev *g, u32 outst, const struct dev_vq_peek *pk
     struct { u32 id, n; } dqc[4] = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
     struct { u32 id, n; } dqo = {0, 0};
     u32 dqf = 0;
-    u32 dq = 0, inq = 0, stp = 0, ringp = 0, vsj = 0, ret = 0, retf = 0, retp = 0, anc = 0, tl0 = 0, scw = 0, ci, ri;
+    u32 dq = 0, inq = 0, stp = 0, ringp = 0, vsj = 0, ret = 0, retf = 0, retp = 0, anc = 0, tl0 = 0, scw = 0, orph = 0, ci, ri;
 
     for (ci = 0; ci < GPU_CTX_TABLE; ci++) {
         struct gpu_ctx *hc = &g->ctx[ci];
@@ -241,6 +240,10 @@ gpu_trace_outstanding(struct gpu_dev *g, u32 outst, const struct dev_vq_peek *pk
         struct gpu_job *p;
 
         ret++;
+        if (hj->ret_orphan) {
+            orph++;
+            continue;
+        }
         retf += hj->ret_failed;
         for (p = hj->ret_head; p != NULL; p = p->next)
             retp++;
@@ -253,9 +256,9 @@ gpu_trace_outstanding(struct gpu_dev *g, u32 outst, const struct dev_vq_peek *pk
         scw++;
     for (hj = g->sc.infl_head; hj != NULL; hj = hj->snext)
         scw++;
-    lkl_printf("ps5: gpu ctrlq outstanding=%u (avail=%u last_avail=%u used=%u) held: dq=%u status_pending=%u vs_jobs=%u ring_jobs=%u inbox=%u retire_pending=%u held_retirements=%u retire_parked=%u anchor_parked=%u tl0=%u sc=%u dq_by_ctx=%u:%u,%u:%u,%u:%u,%u:%u dq_foreign=%u longest_queue_owner=%u:%u\n",
+    lkl_printf("ps5: gpu ctrlq outstanding=%u (avail=%u last_avail=%u used=%u) held: dq=%u status_pending=%u vs_jobs=%u ring_jobs=%u inbox=%u retire_pending=%u held_retirements=%u retire_parked=%u anchor_parked=%u tl0=%u sc=%u dq_by_ctx=%u:%u,%u:%u,%u:%u,%u:%u dq_foreign=%u longest_queue_owner=%u:%u retire_orphans=%u\n",
                outst, pk->avail_idx, pk->last_avail, pk->used_idx, dq, stp, vsj, ringp, inq, ret, retf, retp, anc, tl0, scw,
-               dqc[0].id, dqc[0].n, dqc[1].id, dqc[1].n, dqc[2].id, dqc[2].n, dqc[3].id, dqc[3].n, dqf, dqo.id, dqo.n);
+               dqc[0].id, dqc[0].n, dqc[1].id, dqc[1].n, dqc[2].id, dqc[2].n, dqc[3].id, dqc[3].n, dqf, dqo.id, dqo.n, orph);
 }
 
 static void
@@ -650,23 +653,15 @@ lkl_dev_gpu_line(char *buf, unsigned long n)
     return r < 0 ? 0 : (int)((unsigned long)r < n ? (unsigned long)r : n - 1);
 }
 
-/* Worker tick: sample the gauges every GPU_GAUGE_MS and print the line every GPU_LIVE_LINE_MS.  The worker is a host thread (its idle wait is at most GPU_IDLE_MS), so the line does not depend on the guest tick; the
- * trail slice calls lkl_dev_gpu_line too, and this print is the carrier until it does. */
+/* Worker tick: sample the gauges every GPU_GAUGE_MS.  The `gpu live` line itself is printed by the 1 s trail carrier (core/entry/trail.c), which calls lkl_dev_gpu_line; the line reads atomics only, so it works while
+ * the worker is stuck (smp_ms then grows). */
 static void
 gpu_live_tick(struct gpu_dev *g)
 {
-    static u64 line_ms;
     const u64 now = gpu_now_ms();
 
     if (now - __atomic_load_n(&gpu_gx.sampled_ms, __ATOMIC_RELAXED) >= GPU_GAUGE_MS)
         gpu_gauge_sample(g);
-    if (now - line_ms >= GPU_LIVE_LINE_MS) {
-        char b[200];
-
-        line_ms = now;
-        if (lkl_dev_gpu_line(b, sizeof(b)) > 0)
-            lkl_printf("ps5: stats: %s\n", b);
-    }
 }
 
 /* -DLKL_GPU_SLOW_JOB=1 (default off): who made a queued control-queue job wait.  The gpu worker runs ONE job at a time to completion (SUBMIT_3D / flush / transfer wait for the server's reply inside it), so every
@@ -3244,9 +3239,33 @@ gpu_res_find(struct gpu_dev *g, u32 id)
     if (id == 0)
         return NULL;
     for (n = g->res_head[res_bucket(id)]; n != 0; n = g->res[n - 1].hnext)
-        if (g->res[n - 1].id == id)
+        if (g->res[n - 1].id == id && !g->res[n - 1].orphan)
             return &g->res[n - 1];
     return NULL;
+}
+
+/* A CREATE must not take an id that a live resource has, or that a pinned orphan still has: the renderer keeps the orphan's host object (and its native storage) under that id until its proof, so a second
+ * resource with the id could never be created there, and a guest command naming the id must never reach the old object.  The guest answers an UNREF as the end of the id; the Linux driver does not reuse ids
+ * unless virtio_gpu.virglhack=0, so this refusal is the (clean) outcome for a driver that does. */
+int
+gpu_res_id_taken(struct gpu_dev *g, u32 id)
+{
+    u32 n;
+
+    if (id == 0)
+        return 0;
+    for (n = g->res_head[res_bucket(id)]; n != 0; n = g->res[n - 1].hnext)
+        if (g->res[n - 1].id == id) {
+            if (g->res[n - 1].orphan) {
+                u64 k = GSS_ADD(retire_id_refused, 1);
+
+                if (k <= 16u || (k & (k - 1u)) == 0)
+                    lkl_printf("ps5: gpu create refused id=%u: the id is pinned by a resource the guest already unref'd (its renderer proof never came) refused=%llu\n",
+                               id, (unsigned long long)k);
+            }
+            return 1;
+        }
+    return 0;
 }
 
 struct gpu_res *
@@ -3405,7 +3424,7 @@ do_blob_create(struct gpu_dev *g, struct gpu_job *j)
         job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
         return;
     }
-    if (cmd.resource_id == 0 || res_find(g, cmd.resource_id) != NULL) {
+    if (cmd.resource_id == 0 || gpu_res_id_taken(g, cmd.resource_id)) {
         job_err(g, j, VGPU_RESP_ERR_INVALID_RESOURCE_ID);
         return;
     }
@@ -4538,7 +4557,10 @@ do_teardown(struct gpu_dev *g)
             j->ret_head = d->next;
             job_put(g, d);
         }
-        job_put(g, j);                            /* no used entry without terminal proof */
+        if (j->ret_orphan)
+            dev_free(j);                          /* a pinned resource's proof job: not from the job pool */
+        else
+            job_put(g, j);                        /* no used entry without terminal proof */
     }
     GPU_EXIT_TRACE(PS5_EX_GPU_BELL_JOIN, 0);
     if (g->bell_up) {

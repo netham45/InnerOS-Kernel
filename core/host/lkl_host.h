@@ -123,6 +123,9 @@ int lkl_host_wait_linux_quiet(lkl_u32 timeout_ms, int (*confirm)(void *), void *
 lkl_u32 lkl_host_entries_open(void);
 /* Pending host irq sources (bit n = irq slot n raised and not yet dispatched by lkl-irq): a stalled core with bits set here lost the lkl-irq wake. */
 lkl_u64 lkl_host_irq_pending(void);
+/* Extra bit of the mode argument of lkl_host_operations.mutex_alloc (core-internal, ORed with 0 / 1 recursive): the mutex polls for a bounded time before sleeping on a contended acquire
+ * (host_mutex.c).  For short critical sections whose holder is running; ignored without LKL_SMP (one CPU at a time: nothing to wait for). */
+#define LKL_HOST_MUTEX_SPIN 0x100
 /* Non-unwinding lock for short sections that call nothing and never sleep (BSD MTX_DEF).  Unlike lkl_host_operations.mutex_lock, a contended
  * acquire under DEAD does NOT unwind the caller, so teardown accounting done under it cannot be lost.  NULL on ENOMEM. */
 void *lkl_host_hlock_alloc(void);
@@ -229,6 +232,8 @@ void lkl_target_ram_unmap(unsigned long long kva, unsigned long long bytes);    
 /* LKL_TARGET_KMAP (implemented by the target, never referenced when the constant is 0): the 4 KiB kernel aliases of RAM frames that are not donated (hosted vmalloc, per-CPU data, RAM from the page allocator). */
 int  lkl_target_kmap_frames(unsigned long long kva, const struct lkl_ram_frame *f, unsigned long n);     /* map the n frames' pages (their pa) RW write-back at kva (4 KiB aligned): 0, or -1 with the pages already mapped left for the caller's unmap */
 void lkl_target_kmap_unmap(unsigned long long kva, unsigned long long bytes);                            /* remove such a mapping (every CPU invalidated before it returns) */
+unsigned long long lkl_target_kmap_unmap_lazy(unsigned long long kva, unsigned long long bytes);        /* as lkl_target_kmap_unmap but the translations may stay cached on OTHER CPUs until lkl_target_kmap_flush covers them; returns the PTEs cleared (0: nothing was cached) */
+void lkl_target_kmap_flush(unsigned long long kva, unsigned long long bytes);                            /* invalidate [kva, kva + bytes) on every CPU before returning (needs interrupts enabled) */
 void lkl_target_stats_line(void);                                                                     /* LKL_TARGET_STATS_PERIOD_NS != 0: one counters-only ring line (no lease/locks taken, no kernel memory read) */
 void lkl_target_boot_ledger(unsigned long long now_ns);                                                    /* LKL_TARGET_BOOT_LEDGER: the first 3 s of the guest's tick programming: cumulative-counter ring lines every 50 ms (no lock, no kernel memory read) */
 int  lkl_target_pt_check_kva(unsigned long long kva, unsigned long long bytes, int leaf);                 /* LKL_TARGET_RAM_DONATION: may [kva, kva+bytes) of the kernel pmap be mapped without risking the page-table pool? (leaf: with 2 MiB leaves) 0 ok, -1 refuse */
@@ -441,6 +446,14 @@ struct lkl_host_ram_stats {
     lkl_u64 single_groups;      /* 16 KiB groups that had to be built from four 4 KiB pages (no contiguous block was available) */
 };
 void lkl_host_ram_stats(struct lkl_host_ram_stats *out);
+
+/* The guest's lazy kernel-alias unmap (host ops munmap_lazy / tlb_flush_kernel, LKL_TARGET_KMAP targets; host_mem.c): lazy_pages = pages unmapped with the all-CPU invalidate left to a flush, flush_ops = tlb_flush_kernel calls,
+ * flush_hits = those that found pages still owing a flush, flush_pages = such pages invalidated, flush_ext = invalidations issued for them (neighbouring pages share one), forced = flushes the host made itself because a
+ * pending page was about to be mapped again (0 while Linux flushes before it reuses an address), flush_ns = time spent in the hits. */
+struct lkl_host_kmap_stats {
+    lkl_u64 lazy_pages, flush_ops, flush_hits, flush_pages, flush_ext, forced, flush_ns;
+};
+void lkl_host_kmap_stats(struct lkl_host_kmap_stats *out);
 
 /* Stack watermark (plan 4.4).  With LKL_HOST_CFG_STACK_PAINT every LKL kthread
  * paints the unused part of its kernel stack at start.  Returns the deepest

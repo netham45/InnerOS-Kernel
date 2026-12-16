@@ -13,17 +13,33 @@
  *                   propagate bind errors. Loopback aliases share native
  *                   loopback and may use an ephemeral native port. Port 0
  *                   always reports the native ephemeral assignment.
- *   readiness     = soupcalls mark the socket's bit in the guest IRQ bitmap
- *                   under the native socket's lock and raise lkl-irq on the
- *                   empty-to-pending transition. The guest IRQ notifies only
- *                   indicated sockets; POLL still probes native readiness.
+ *   readiness     = soupcalls advance the direction's generation and mask in the
+ *                   guest's ready map under the native socket's lock; the guest's
+ *                   cache (kernel/arch/lkl/kernel/host_socket.c) answers polls
+ *                   from them, listeners included.  The IRQ is raised only for a
+ *                   direction whose one-shot arm bit the guest set (it saw the
+ *                   direction not ready, or finished a data call on it)
+ *                   (generation++, full barrier, claim the bit; the
+ *                   guest sets the bit, full barrier, re-reads the generation:
+ *                   tests/net_irq_arm_model.py).  SENDMSG/RECVMSG return the
+ *                   direction's state after the call (request.post_mask); the
+ *                   guest applies it only while the generation is the one it
+ *                   sampled before the call (tests/net_post_mask_model.py).
+ *                   POLL of a non-listener is computed from the socket's own
+ *                   fields and runs on the calling thread like SENDMSG/RECVMSG.
  *   errno         = FreeBSD errno -> Linux errno; sockaddr/option/flag tables
  *
  * Execution. Descriptors live in one kproc's fd table. The bridge has at
  * least one native worker per guest CPU, sharing a FIFO of eligible calls.
- * Each socket has one running call at a time; a worker skips calls for busy
- * sockets instead of blocking independent latency-sensitive sockets behind
- * them. Callers wait on cached per-thread completion semaphores.
+ * Each socket has one running call at a time (a CAS on the slot's strand word,
+ * no lock; calls queued for a slot are counted per slot so direct callers do
+ * not overtake them); a worker skips calls for busy sockets instead of blocking
+ * independent latency-sensitive sockets behind them. Callers wait on cached
+ * per-thread completion semaphores. Idle workers sleep without a timer:
+ * every producer (a queued call, a released strand, STOP, DEAD, a software
+ * TCP_USER_TIMEOUT or ICMP deadline on worker 0) moves the wake word first.
+ * Addressed datagrams find the guest socket bound to a destination through a
+ * port hash instead of a walk over every bound socket.
  *
  * Plug-in: after lkl_net_init() set lkl_core_host_ops.host_socket =
  * lkl_net_host_socket. REGISTER_IRQ publishes the guest's ready bitmap to
@@ -65,6 +81,7 @@ struct lkl_net_stats {
     lkl_u32 upcalls_armed;              /* soupcall_set minus soupcall_clear (LIFECYCLE nupcall) */
     lkl_u32 sockets_peak;
     lkl_u64 slots_full, native_fd_full; /* registry exhaustion vs native socket/accept EMFILE or ENFILE */
+    lkl_u64 irq_skipped;                /* upcalls that did not raise the irq source: the guest had not armed the direction */
 };
 void lkl_net_stats(struct lkl_net_stats *out);
 

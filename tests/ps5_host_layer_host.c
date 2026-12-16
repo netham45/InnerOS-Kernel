@@ -316,3 +316,10 @@ void lkl_target_kmap_unmap(unsigned long long kva, unsigned long long bytes)
     if (mmap((void *)(uintptr_t)kva, (size_t)bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED)
         abort();
 }
+/* the lazy leg: the alias goes at once (this model has one CPU), nothing is cached, so the flush has nothing to do */
+unsigned long long lkl_target_kmap_unmap_lazy(unsigned long long kva, unsigned long long bytes)
+{
+    lkl_target_kmap_unmap(kva, bytes);
+    return bytes / 4096;
+}
+void lkl_target_kmap_flush(unsigned long long kva, unsigned long long bytes) { (void)kva; (void)bytes; }

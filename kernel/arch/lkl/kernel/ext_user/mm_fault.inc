@@ -900,6 +900,7 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 		u64 t_start = lkl_cpu_acct_tsc(), t_sample;
 		struct page *page = NULL;
 		unsigned int busy;
+		bool gate;
 
 		target = lkl_kernel_projector_pin(context, task_tgid_nr(current));
 		if (!target || READ_ONCE(context->dying)) {
@@ -908,17 +909,19 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 			return -ENODEV;
 		}
 		busy = lkl_busy_bucket(atomic_read(&target->busy));
-		seq = __atomic_load_n(&context->revoke_seq, __ATOMIC_SEQ_CST);
+		/* Acquire pairs with the release increments (queue, START): a reader that sees START's value sees its `invalidations` store, loaded next.  The sample below is ordered after this load. */
+		seq = __atomic_load_n(&context->revoke_seq, __ATOMIC_ACQUIRE);
 		if (READ_ONCE(context->invalidations)) {
 			lkl_kernel_projector_unpin(target);
 			return -EBUSY;
 		}
 		error = lkl_kernel_sample(mm, address, flags, op, &page);
 		t_sample = lkl_cpu_acct_tsc();
-		if (!error &&
-		    (READ_ONCE(context->pending_count) ||
-		     READ_ONCE(context->revoke_all) ||
-		     READ_ONCE(context->draining))) {
+		/* pending_count, revoke_all, then draining, in this order (smp_rmb between): the drain stores draining before it zeroes the count (N1) */
+		gate = READ_ONCE(context->pending_count) || READ_ONCE(context->revoke_all);
+		smp_rmb();
+		gate = gate || READ_ONCE(context->draining);
+		if (!error && gate) {
 			error = -ESTALE;
 			lkl_kernel_projector_unpin(target);
 			if (page)

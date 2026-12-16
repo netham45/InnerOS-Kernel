@@ -358,15 +358,34 @@ static inline void update_mmu_cache_pmd(struct vm_area_struct *vma,
 
 void mmap_pages_for_ptes(unsigned long va, unsigned int nr, pte_t pte);
 void munmap_page_for_pte(unsigned long addr, pte_t *xp);
+void munmap_kernel_page_for_pte(unsigned long addr, pte_t *xp);
 
-static inline void pte_clear(struct mm_struct *mm, unsigned long addr, pte_t *xp)
+struct mm_struct;
+extern struct mm_struct init_mm;
+
+/*
+ * lazy: the PTE belongs to a kernel mapping (init_mm: vmalloc, vm_map_ram, per-CPU aliases).  The hosted alias is then removed at once but other CPUs may keep
+ * a cached translation of it until flush_tlb_kernel_range (tlbflush.h), which Linux's vunmap path makes before it hands the address out again.  Every other
+ * mapping is unmapped synchronously.
+ */
+static inline void lkl_pte_clear(struct mm_struct *mm, unsigned long addr,
+				 pte_t *xp, bool lazy)
 {
 	if (lkl_ext_user_pte_clear(mm, addr, *xp))
 		goto clear;
-	if (pte_present(*xp))
-		munmap_page_for_pte(addr, xp);
+	if (pte_present(*xp)) {
+		if (lazy)
+			munmap_kernel_page_for_pte(addr, xp);
+		else
+			munmap_page_for_pte(addr, xp);
+	}
 clear:
 	pte_set_val(*(xp), 0, __pgprot(_PAGE_NEWPAGE));
+}
+
+static inline void pte_clear(struct mm_struct *mm, unsigned long addr, pte_t *xp)
+{
+	lkl_pte_clear(mm, addr, xp, mm == &init_mm);
 }
 
 /*
@@ -574,7 +593,7 @@ static inline void __set_ptes(struct mm_struct *mm, unsigned long addr,
 		if (mapping_changed) {
 			for (i = 0; i < nr; i++) {
 				if (pte_present(ptep[i]))
-					pte_clear(mm, addr + i * PAGE_SIZE, &ptep[i]);
+					lkl_pte_clear(mm, addr + i * PAGE_SIZE, &ptep[i], false);
 			}
 			if (pte_present(pte))
 				mmap_pages_for_ptes(addr, nr, pte);

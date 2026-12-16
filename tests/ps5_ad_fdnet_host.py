@@ -19,7 +19,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 CC = os.environ.get('CORE_CC', 'gcc')
 INC = ['-I' + str(ROOT / d) for d in ('core/include', 'core/entry', 'core/host', 'core/dev', 'core/target/ps5', 'kernel/arch/lkl/include')]
-FLAGS = ['-O1', '-std=gnu11', '-fno-stack-protector', '-Wall', '-Wextra', '-Werror', '-DPS5_HOST_TEST=1', '-DLKL_TARGET_PS5=1', *INC]
+FLAGS = ['-O1', '-std=gnu11', '-fno-stack-protector', '-Wall', '-Wextra', '-Werror', '-DPS5_HOST_TEST=1', '-DLKL_TARGET_PS5=1', '-DLKL_DEV_TEST', *INC]    # LKL_DEV_TEST: dev_blk_file.c's test hooks (the model checks exact host-call shapes, so it turns the sub-block read cache off)
 BLOB = ['-O2', '-std=gnu11', '-ffreestanding', '-fno-builtin', '-fno-tree-loop-distribute-patterns', '-fno-stack-protector', '-fvisibility=hidden', '-fPIC',
         '-mno-red-zone', '-mno-mmx', '-mno-sse', '-mno-sse2', '-mno-avx', '-msoft-float', '-fno-asynchronous-unwind-tables', '-Wall', '-Wextra', '-Werror',
         '-DLKL_TARGET_PS5=1', *INC]

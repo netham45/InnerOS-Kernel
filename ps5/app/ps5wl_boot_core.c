@@ -111,6 +111,7 @@ struct session_config {
     struct {
         char *path;
         unsigned flags;
+        char *written;
         struct lkl_boot_stripe_set *sets;
         char **parts;
         lkl_s32 *fds;
@@ -305,8 +306,16 @@ static int config_line(struct session_config *c, char *line)
     *value++ = 0;
     key = trim(key);
     value = trim(value);
-    if (!strncmp(key, "disk.", 5))
+    if (!strncmp(key, "disk.", 5)) {
+        char *dot = strchr(key + 5, '.');
+        if (dot) {   /* disk.N.written=<sidecar path> */
+            *dot = 0;
+            if (strcmp(dot + 1, ".written" + 1) || config_uint(key + 5, LKL_BOOT_MAX_DISKS - 1, &n)) return -EINVAL;
+            c->disk[n].written = value;
+            return 0;
+        }
         return config_uint(key + 5, LKL_BOOT_MAX_DISKS - 1, &n) ? -EINVAL : config_disk(c, n, value);
+    }
     if (!strncmp(key, "xmount.", 7))
         return config_uint(key + 7, LKL_BOOT_MAX_XMOUNTS - 1, &n) ? -EINVAL : config_xmount(c, n, value);
     if (!strcmp(key, "root.disk")) return config_uint(value, LKL_BOOT_MAX_DISKS - 1, &c->root_disk);
@@ -834,6 +843,7 @@ int ps5wl_session_boot_core(unsigned donated_mib)
     uint64_t ram_bytes;
     int gpu_dir = -1, snd_dir = -1, wl_dir = -1, e;
     unsigned opened = 0;
+    int written_fd[LKL_BOOT_MAX_DISKS];
     int all_cpus = cpus && !strcmp(cpus, "all");
 
     if (cpus && !all_cpus && strcmp(cpus, "game"))
@@ -889,6 +899,8 @@ int ps5wl_session_boot_core(unsigned donated_mib)
             boot_args.cmdline = cmdline_buf;
     }
     boot_args.ndisks = config.ndisks ? config.ndisks : 1;
+    for (unsigned i = 0; i < LKL_BOOT_MAX_DISKS; i++)
+        written_fd[i] = -1;
     boot_args.root_disk = config.root_disk;
     for (unsigned i = 0; i < boot_args.ndisks; i++) {
         const char *img = config.disk[i].path;
@@ -932,6 +944,15 @@ int ps5wl_session_boot_core(unsigned donated_mib)
                 goto out;
         }
         opened++;
+        if (config.disk[i].written && !(config.disk[i].flags & LKL_BOOT_F_DISK_RO)) {
+            int wfd = open(config.disk[i].written, O_RDWR | O_CLOEXEC);
+            if (wfd < 0)
+                ps5wl_boot_disk_log("disk %u written sidecar %s: open failed (errno %d), running without it", i, config.disk[i].written, errno);
+            else {
+                boot_args.disks[i].written_fd1 = (lkl_u32)wfd + 1;
+                written_fd[i] = wfd;
+            }
+        }
     }
     if ((gpu_dir = open_dir(gpu_base, "")) < 0 ||
         (snd_dir = snd_base ? open_dir(snd_base, "") : open_dir(sock_base, "pulse")) < 0 ||
@@ -1018,6 +1039,9 @@ out:
     if (gpu_dir >= 0) close(gpu_dir);
     if (snd_dir >= 0) close(snd_dir);
     if (wl_dir >= 0) close(wl_dir);
+    for (unsigned i = 0; i < LKL_BOOT_MAX_DISKS; i++)
+        if (written_fd[i] >= 0)
+            close(written_fd[i]);
     for (unsigned i = 0; i < boot_args.ndisks; i++)
         for (unsigned p = 0; p < config.disk[i].part_count; p++)
             if (config.disk[i].fds[p] >= 0)

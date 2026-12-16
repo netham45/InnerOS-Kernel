@@ -298,8 +298,11 @@ lkl_net_selftest(struct lkl_ctl_test_net_args *a)
     }
     a->elapsed_ns = lkl_core_host_ops.time();
     ready.words = 0;
-    for (unsigned int i = 0; i < LKL_HOST_SOCKET_READY_WORDS; i++)
+    for (unsigned int i = 0; i < LKL_HOST_SOCKET_READY_WORDS; i++) {
         ready.slots[i] = 0;
+        ready.rcv_arm[i] = ~0ull;                  /* the scratch layer has no guest to arm: every direction is armed once, which is all the raise check needs */
+        ready.snd_arm[i] = ~0ull;
+    }
     CHECK(lkl_net_host_socket(NULL, LKL_HOST_SOCKET_REGISTER_IRQ, &reg) == 0);
     phase = 1; test_tcp(a);
     phase = 2; test_udp();

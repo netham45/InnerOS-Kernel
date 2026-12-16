@@ -4241,6 +4241,209 @@ static void test_retirement_refused_ref_drop_answered(void)
     check_baseline("retirement-refused-ref-drop");
 }
 
+/* ---- a context whose renderer is dead (quarantined) must never be able to fill the guest's control queue ------------------------------------------------------------------------------------------------
+ * pf105: Steam's GL context took four SUBMIT_CMD2 EINVAL, was quarantined, and the guest then freed its resources: every owner UNREF asked the dead context's connection for a ref-drop proof, was refused, and
+ * stayed unanswered.  128 of them filled the 256-descriptor control queue (two descriptors a command) and the display froze. */
+static void ret_quarantine_ctx(u32 ctx)
+{
+    u32 noop = 0, i;
+
+    srv_misbehave(MB_RENDERER_REJECT, 24, 1);
+    for (i = 0; i < 4; i++)
+        CHECK(c_submit(ctx, 0, 0, &noop, sizeof(noop)) == VR_BAD_PARAM);
+    CHECK(gpu_ss.ctx_renderer_error >= 1);
+}
+
+/* The retirement counters are written by the gpu worker with __atomic ops: the test thread reads them the same way. */
+#define SS_LOAD(field) __atomic_load_n(&gpu_ss.field, __ATOMIC_RELAXED)
+
+static void test_retirement_quarantined_unref_flood(void)
+{
+    enum { NRES = 300, BATCH = 100, FIRST = 9000 };
+    struct gcfg gc = GC_DEFAULT;
+    struct { struct vh h; u32 id, pad; } un;
+    struct vreq q[BATCH];
+    u32 noop = 0, used, i, k, words[14];
+    int s0, proofs0, e;
+
+    gc.flags = LKL_GPU_F_VIRGL;
+    srv_reset();
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(c_ctx_create(91, 2) == VR_OK && c_ctx_create(92, 2) == VR_OK);   /* 91 will be quarantined, 92 stays healthy */
+    for (i = 0; i < NRES; i++) {
+        CHECK(virgl_create(FIRST + i, SF_XRGB, 16, 8) == VR_OK);
+        CHECK(c_res(VC_ATTACH, 91, FIRST + i) == VR_OK);
+        if (i < 3)
+            CHECK(c_res(VC_ATTACH, 92, FIRST + i) == VR_OK);
+    }
+    ret_quarantine_ctx(91);
+    proofs0 = srv_count(-1, 0x110);
+    for (k = 0; k < NRES / BATCH; k++) {                                    /* 300 UNREFs: more than the 128 commands a 256-descriptor queue holds */
+        for (i = 0; i < BATCH; i++) {
+            mkh(&un.h, VC_UNREF, 0, 0, 0, 0); un.id = FIRST + k * BATCH + i; un.pad = 0;
+            q[i] = vg_post(&un, sizeof(un), NULL, 0, 24);
+        }
+        for (i = 0; i < BATCH; i++)
+            CHECK(vg_wait(&q[i], &used, 5000) == 0 && resp_type(&q[i]) == VR_OK);
+        CHECK(ctrlq_outstanding() == 0);                                    /* the queue never wedges */
+    }
+    CHECK(SS_LOAD(retire_abandoned) == NRES && SS_LOAD(retire_orphans) == NRES && SS_LOAD(retire_held) == 0 &&
+          SS_LOAD(retire_overflow) == 0 && SS_LOAD(retire_abandon_refused) == 0);
+    CHECK(srv_count(-1, 0x110) - proofs0 == 3);                             /* only the healthy importer's three refs were asked; the dead context was never asked */
+    CHECK(c_submit(92, 0, 0, &noop, sizeof(noop)) == VR_OK);                /* the healthy context is untouched */
+
+    /* The guest may reuse an id after the answer.  The old object is still pinned at the renderer under that id: the create is refused (never served the old object), and no command that
+     * names the id reaches it. */
+    CHECK(virgl_create(FIRST, SF_XRGB, 16, 8) == VR_BAD_RES && SS_LOAD(retire_id_refused) == 1);
+    CHECK(c_res(VC_ATTACH, 92, FIRST) == VR_BAD_RES);
+    s0 = srv_count(-1, 24);
+    virgl_stream_cmd(words, FIRST, 0, 0, 16, 8, 64, 0, 1);
+    CHECK(c_submit(92, 0, 0, words, sizeof(words) - 4) == VR_BAD_PARAM && srv_count(-1, 24) == s0);   /* the splitter finds no resource: nothing is forwarded */
+    CHECK(ctrlq_outstanding() == 0);
+
+    /* The guest destroys the dead context; its CLOSE proof is refused (a dead vrend context refuses everything) and is answered anyway. */
+    __atomic_store_n(&S.retire_fault, 1, __ATOMIC_SEQ_CST);
+    CHECK(c_ctx_destroy(91) == VR_OK && gs().ctx_live == 1);
+    for (e = 0; e < 100 && SS_LOAD(retire_orphans) != 0; e++)                /* the orphans ask again (GPU_RETIRE_ORPHAN_RETRY_MS): the renderer drops the connection's refs and proves them */
+        sleep_ms(100);
+    CHECK(SS_LOAD(retire_orphans) == 0);
+    CHECK(virgl_create(FIRST, SF_XRGB, 16, 8) == VR_OK);                    /* and the id is free again */
+    CHECK(ctrlq_outstanding() == 0 && c_ctx_destroy(92) == VR_OK);
+    gpu_down();
+    check_baseline("retirement-quarantined-flood");
+}
+
+/* Commands the guest still waits for (one descriptor pair each): ctrlq_outstanding() counts descriptors too. */
+static int ctrlq_cmds(void)
+{
+    vq_reap(0);
+    return (int)(u16)(g_vq[0].avail_idx - g_vq[0].last_used);
+}
+
+/* Retirements that are unprovable for other reasons stay unanswered, but no more than GPU_RETIRE_HELD_MAX of them: the oldest of the rest are answered and pinned (counter + log line). */
+static void test_retirement_held_overflow_answered(void)
+{
+    enum { NRES = 60, FIRST = 9500 };
+    struct gcfg gc = GC_DEFAULT;
+    struct { struct vh h; u32 id, pad; } un;
+    struct vreq q[NRES];
+    u32 i, e;
+
+    gc.flags = LKL_GPU_F_VIRGL;
+    srv_reset();
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0 && c_ctx_create(93, 2) == VR_OK);
+    for (i = 0; i < NRES; i++)
+        CHECK(virgl_create(FIRST + i, SF_XRGB, 16, 8) == VR_OK && c_res(VC_ATTACH, 93, FIRST + i) == VR_OK);
+    for (i = 0; i < NRES; i++) {
+        __atomic_store_n(&S.retire_fault, 1, __ATOMIC_SEQ_CST);            /* the healthy importer's proof is refused: no excuse, a real hold */
+        mkh(&un.h, VC_UNREF, 0, 0, 0, 0); un.id = FIRST + i; un.pad = 0;
+        q[i] = vg_post(&un, sizeof(un), NULL, 0, 24);
+        CHECK(srv_wait_count(-1, 0x110, (int)i + 1, 2000));
+    }
+    for (e = 0; e < 200 && (SS_LOAD(retire_overflow) != NRES - GPU_RETIRE_HELD_MAX || ctrlq_cmds() != (int)GPU_RETIRE_HELD_MAX); e++)
+        sleep_ms(10);
+    CHECK(SS_LOAD(retire_held) == GPU_RETIRE_HELD_MAX && SS_LOAD(retire_overflow) == NRES - GPU_RETIRE_HELD_MAX &&
+          SS_LOAD(retire_orphans) == NRES - GPU_RETIRE_HELD_MAX && SS_LOAD(retire_held_total) == NRES);
+    CHECK(ctrlq_cmds() == (int)GPU_RETIRE_HELD_MAX);                         /* commands the guest is still owed: far below the 128 that wedge the queue */
+    for (i = 0; i < NRES - GPU_RETIRE_HELD_MAX; i++)
+        CHECK(vq_done(0, q[i].head));                                        /* the oldest were answered */
+    for (i = NRES - GPU_RETIRE_HELD_MAX; i < NRES; i++)
+        CHECK(!vq_done(0, q[i].head));
+    gpu_down();
+    check_baseline("retirement-held-overflow");
+}
+
+/* Hold code 4 (context generation lost): the guest's CTX_DESTROY is waiting for the renderer's CLOSE proof and the connection dies.  Nothing is left to ask: the destroy is answered, the slot freed,
+ * and the guest may create the context id again. */
+static void test_retirement_close_lost_answered(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    struct vh d;
+    struct vreq held;
+    const struct srv_log *l;
+    u32 used;
+
+    gc.flags = LKL_GPU_F_VIRGL;
+    srv_reset();
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0 && c_ctx_create(94, 2) == VR_OK);
+    __atomic_store_n(&S.retire_hold_conn, -1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.retire_hold_kind, 4, __ATOMIC_SEQ_CST);              /* CLOSE: the proof stays PENDING */
+    mkh(&d, VC_CTX_DESTROY, 0, 0, 94, 0);
+    held = vg_post(&d, sizeof(d), NULL, 0, 24);
+    CHECK(srv_wait_count(-1, 0x110, 1, 2000));
+    l = srv_nth(-1, 0x110, 0);
+    CHECK(l != NULL && !vq_done(0, held.head));
+    if (l != NULL)
+        srv_kill_conn(l->conn);
+    CHECK(vg_wait(&held, &used, 3000) == 0 && resp_type(&held) == VR_OK);
+    CHECK(ctrlq_outstanding() == 0 && gs().ctx_live == 0 && gs().ctx_lost_live == 0 && SS_LOAD(retire_abandoned) == 1);
+    __atomic_store_n(&S.retire_hold_kind, 0, __ATOMIC_SEQ_CST);
+    CHECK(c_ctx_create(94, 2) == VR_OK && c_ctx_destroy(94) == VR_OK);
+    gpu_down();
+    check_baseline("retirement-close-lost");
+}
+
+/* Mesa starts every command buffer with a 1024-dword region it reserves for the transfers it hoists: [queued TRANSFER3Ds][END_TRANSFERS (opcode 44) with length 1023 - their size][whatever was left in the
+ * region].  A stream with no queued transfer therefore begins with 0x03ff002c (opcode 44, length 1023): the first_cmd of the SUBMIT_CMD2 EINVALs of pf104/pf105.  It is not a mis-split: the pad is ONE command and
+ * its 1023 words are not commands, even when they look like TRANSFER3D / COPY_TRANSFER3D headers.  The splitter must cut at the real transfer only, keep the pad whole in the first piece, and lose no dword. */
+static void test_virgl_split_end_transfers_pad(void)
+{
+    enum { W = 16, H = 8, BYTES = W * H * 4, PAD = 1023 };
+    struct gcfg gc = GC_DEFAULT;
+    static u32 st[1 + PAD + 3 + 14 + 2];
+    u8 *backing;
+    u32 n = 0, i;
+    int s0;
+    const struct srv_log *l0, *l1, *l2;
+
+    gc.flags = LKL_GPU_F_VIRGL;
+    srv_reset();
+    use_staging();
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    __atomic_store_n(&S.fence_auto, 1, __ATOMIC_SEQ_CST);
+    backing = ram_alloc(BYTES + 37, 4096);
+    CHECK(c_ctx_create(95, 2) == VR_OK && virgl_create(9900, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 95, 9900) == VR_OK);
+    CHECK(sc_attach(9900, backing, BYTES + 37, NULL, 0) == VR_OK);
+
+    st[n++] = 0x03ff002cu;
+    for (i = 0; i < PAD; i++)                                                /* look-alikes: a TRANSFER3D naming a resource that does not exist, a COPY_TRANSFER3D, a bad opcode */
+        st[n++] = i % 3 == 0 ? ((13u << 16) | 43u) : i % 3 == 1 ? ((14u << 16) | 45u) : 0xdeadbeefu;
+    st[n++] = (2u << 16) | 8u; st[n++] = 1; st[n++] = 2;                     /* a draw */
+    virgl_stream_cmd(st + n, 9900, 2, 1, 8, 3, W * 4, 13, 1);                /* the one real transfer, TO_HOST */
+    n += 14;
+    st[n++] = (1u << 16) | 1u; st[n++] = 7;                                  /* a command after it */
+    CHECK(n == sizeof(st) / sizeof(st[0]));
+
+    s0 = srv_count(-1, 24);
+    CHECK(c_submit(95, 0, 0, st, sizeof(st)) == VR_OK);
+    CHECK(srv_count(-1, 24) == s0 + 3 && srv_count(-1, 0x106) == 1);         /* before | the transfer | after */
+    l0 = srv_nth(-1, 24, s0);
+    l1 = srv_nth(-1, 24, s0 + 1);
+    l2 = srv_nth(-1, 24, s0 + 2);
+    CHECK(l0 != NULL && l1 != NULL && l2 != NULL);
+    if (l0 != NULL && l1 != NULL && l2 != NULL) {
+        CHECK(l0->len > 9 && l0->w[3] == 1u + PAD + 3u && l0->w[9] == 0x03ff002cu);   /* the pad and the draw, whole */
+        CHECK(l1->len > 9 && l1->w[3] == 14u && l1->w[9] == ((13u << 16) | 43u));
+        CHECK(l2->len > 9 && l2->w[3] == 2u && l2->w[9] == ((1u << 16) | 1u));
+        CHECK(l0->len > 9 + 1u + PAD && l0->w[9 + 1 + PAD] == ((2u << 16) | 8u));       /* nothing lost between the pad and the draw */
+    }
+    /* No transfer at all: the whole stream, pad included, is ONE submit that starts with the pad header. */
+    s0 = srv_count(-1, 24);
+    CHECK(c_submit(95, 0, 0, st, (1 + PAD + 3) * 4) == VR_OK && srv_count(-1, 24) == s0 + 1);
+    l0 = srv_nth(-1, 24, s0);
+    CHECK(l0 != NULL && l0->w[3] == 1u + PAD + 3u && l0->w[9] == 0x03ff002cu);
+    /* A stream cut inside the pad is the guest's fault and is refused before anything is sent. */
+    s0 = srv_count(-1, 24);
+    CHECK(c_submit(95, 0, 0, st, 700 * 4) == VR_BAD_PARAM && srv_count(-1, 24) == s0);
+    CHECK(c_res(VC_UNREF, 0, 9900) == VR_OK && c_ctx_destroy(95) == VR_OK);
+    gpu_down();
+    check_baseline("virgl-split-end-transfers-pad");
+}
+
 /* Rank 5 of the performance review: a stream with several in-place transfers is ONE submit (the transfers read / write the guest pages when vrend runs them: nothing is done between them, so the stream is not
  * split), and the server's TRANSFER_LAYOUT answer, a function of (resource, level, box, strides), is asked once per shape (not once per transfer) and never survives the resource's UNREF. */
 static void test_inplace_stream_single_submit(void)

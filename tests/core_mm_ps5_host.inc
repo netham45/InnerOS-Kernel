@@ -24,6 +24,7 @@
 #include "ps5_ram.h"
 #include "ps5_ptpool.h"
 #include "ps5_ownpt.h"
+#include "ps5_kmap.h"
 #include "ps5_ram_selftest.h"
 #include "window.h"
 #include "lkl_core_abi.h"
@@ -3809,6 +3810,7 @@ static void test_host_mem_dmap(void)
     void *ram, *al;
     int kv0;
     struct ps5_ram_stats rs;
+    struct ps5_kmap_stats ks0, ks1;
 
     lkl_host_mem_release();                                                    /* the suite's own RAM */
     bind_arena(vm);
@@ -3845,6 +3847,50 @@ static void test_host_mem_dmap(void)
     CHECK(lkl_core_host_ops.shmem_mmap((void *)(uintptr_t)(dva + 0x1000), 0, 0x4000, LKL_PROT_READ | LKL_PROT_WRITE) == NULL);   /* inside RAM: refused */
     CHECK(lkl_core_host_ops.munmap(al, 0x8000) == 0 && !kfind(w + 0x10000, 0, 0));
     CHECK(lkl_core_host_ops.munmap((void *)(uintptr_t)(dva), 0x4000) != 0);        /* RAM itself is not an alias */
+    {   /* Linux's vunmap of a window alias is one pte_clear per page: the PTEs go at once, NO all-CPU invalidation per page, ONE for the whole run at the flush_tlb_kernel_range that follows */
+        struct lkl_host_kmap_stats hs0, hs1;
+        const unsigned long long a0 = w + 0x10000;
+        long inv0;
+        unsigned long long p;
+
+        al = lkl_core_host_ops.shmem_mmap((void *)(uintptr_t)a0, 0x20000, 0x8000, LKL_PROT_READ | LKL_PROT_WRITE);
+        CHECK(al == (void *)(uintptr_t)a0 && kfind(a0, 0x8000, PA + 0x20000));
+        ps5_kmap_stats_get(&ks0);
+        lkl_host_kmap_stats(&hs0);
+        inv0 = k_invalidates;
+        for (p = 0; p < 8; p++)
+            CHECK(lkl_core_host_ops.munmap_lazy((void *)(uintptr_t)(a0 + p * 4096), 4096) == 0);
+        CHECK(!kfind(a0, 0, 0));
+        for (p = 0; p < (unsigned long long)kmodel.n; p++)
+            CHECK(kmodel.e[p].sva + kmodel.e[p].len <= a0 || kmodel.e[p].sva >= a0 + 0x8000);   /* nothing of the alias is mapped any more */
+        CHECK(k_invalidates == inv0);                                                   /* every PTE is gone, no CPU was asked to drop anything */
+        ps5_kmap_stats_get(&ks1);
+        CHECK(ks1.unmap_calls - ks0.unmap_calls == 8 && ks1.unmap_lazy - ks0.unmap_lazy == 8 && ks1.unmap_cleared - ks0.unmap_cleared == 8 && ks1.unmap_if_off == ks0.unmap_if_off && ks1.flush_calls == ks0.flush_calls);
+        lkl_core_host_ops.tlb_flush_kernel((unsigned long)a0, (unsigned long)(a0 + 0x8000));
+        CHECK(k_invalidates == inv0 + 1);                                               /* one invalidation for the run of 8 pages */
+        ps5_kmap_stats_get(&ks1);
+        lkl_host_kmap_stats(&hs1);
+        CHECK(ks1.flush_calls - ks0.flush_calls == 1 && ks1.flush_pages - ks0.flush_pages == 8 && ks1.flush_if_off == ks0.flush_if_off);
+        CHECK(hs1.lazy_pages - hs0.lazy_pages == 8 && hs1.flush_hits - hs0.flush_hits == 1 && hs1.flush_pages - hs0.flush_pages == 8 && hs1.flush_ext - hs0.flush_ext == 1 && hs1.forced == hs0.forced);
+        lkl_core_host_ops.tlb_flush_kernel((unsigned long)a0, (unsigned long)(a0 + 0x8000));
+        CHECK(k_invalidates == inv0 + 1);                                               /* nothing pending: no invalidation at all */
+        /* a pending page about to be mapped again is invalidated first, and the new mapping is complete */
+        al = lkl_core_host_ops.shmem_mmap((void *)(uintptr_t)a0, 0x20000, 0x2000, LKL_PROT_READ | LKL_PROT_WRITE);
+        CHECK(al == (void *)(uintptr_t)a0 && kfind(a0, 0x2000, PA + 0x20000));
+        CHECK(lkl_core_host_ops.munmap_lazy((void *)(uintptr_t)(a0 + 0x1000), 4096) == 0 && k_invalidates == inv0 + 1);
+        al = lkl_core_host_ops.shmem_mmap((void *)(uintptr_t)(a0 + 0x1000), 0x21000, 0x1000, LKL_PROT_READ | LKL_PROT_WRITE);
+        CHECK(al == (void *)(uintptr_t)(a0 + 0x1000) && k_invalidates == inv0 + 2 && kfind(a0, 0x2000, PA + 0x20000));
+        lkl_host_kmap_stats(&hs1);
+        CHECK(hs1.forced - hs0.forced == 1);
+        CHECK(lkl_core_host_ops.munmap_lazy((void *)(uintptr_t)a0, 0x2000) == 0);
+        CHECK(!kfind(a0, 0, 0) && !kfind(a0 + 0x1000, 0, 0));                           /* a two-page range is one call too */
+        lkl_core_host_ops.tlb_flush_kernel((unsigned long)a0, (unsigned long)(a0 + 0x2000));
+        CHECK(k_invalidates == inv0 + 3);
+        /* a page still pending at the release (Linux's last vfree, no purge since) is invalidated by it, after the busy attempt below changed nothing */
+        al = lkl_core_host_ops.shmem_mmap((void *)(uintptr_t)(a0 + 0x4000), 0x24000, 0x1000, LKL_PROT_READ | LKL_PROT_WRITE);
+        CHECK(al != NULL && lkl_core_host_ops.munmap_lazy(al, 0x1000) == 0);
+        ps5_kmap_stats_get(&ks0);
+    }
     /* Linux's halt (free_mem, arch/lkl/mm/bootmem.c) hands _memory_start, the shmem_mmap result = the DMAP address of RAM byte 0, to the host op mem_free: it is not a heap object, so it must be a
      * no-op (console g20 D1-1g: host_obj_free on it faulted at HALT, `core: FAULT trap=c cr2=ffffffffffffffff`); the real release comes later from lkl_host_mem_release */
     lkl_core_host_ops.mem_free(ram);
@@ -3861,9 +3907,13 @@ static void test_host_mem_dmap(void)
               kva_live == kv0 + 1); /* lost gpud/queue cannot free lent RAM */
         ps5_ram_stats_get(&rs);
         CHECK(rs.taken == SZ && ps5_ram_balloon_lent_count() == 1);
+        ps5_kmap_stats_get(&ks1);
+        CHECK(ks1.flush_calls == ks0.flush_calls);                                  /* the refused release changed nothing: the pending page is still pending */
         CHECK(ps5_ram_balloon_get(~0ull, &off, &epoch, &sdk, &physical) == 16);
         CHECK(ps5_ram_balloon_put(0, epoch) == 0);
         CHECK(lkl_host_mem_release() == 0);
+        ps5_kmap_stats_get(&ks1);
+        CHECK(ks1.flush_calls - ks0.flush_calls == 1 && ks1.flush_pages - ks0.flush_pages == 1);   /* the release invalidated it, before the frames and the KVA went back */
     }
     CHECK(kva_live == kv0);
     ps5_ram_stats_get(&rs);
@@ -5421,6 +5471,114 @@ static void test_rammap_hardening(void)
     rm_end(&f, 1);
 }
 
+/* ONE INVALIDATE PER PROJECTOR BATCH (ps5_ownpt.h).  The model counts every invalidate_range; its oracle (tlb4k_audit, v_nolock, v_stale) checks that no cached translation of a cleared / narrowed PTE survives the call and that every
+ * invalidate is made under the pmap lock. */
+static struct lkl_mm_projection bt_op(struct mm_model *mm, unsigned kind, unsigned long long va, unsigned prot, unsigned frame)
+{
+    struct lkl_mm_projection o = { .kind = kind, .prot = prot, .address = va, .length = 4096, .physical_offset = (unsigned long long)frame * 4096, .mm_id = mm->id };
+
+    return o;
+}
+static void test_batched_invalidate(void)
+{
+    struct mproc pr[1];
+    struct mvm *vm[1];
+    struct lkl_vmproj *vp[1];
+    struct mm_model *mm = new_mm(33, 1, vm, pr, vp);
+    struct spmap *pm = &vm[0]->pmap;
+    struct lkl_mm_projection b[8];
+    const unsigned long long far = SV(24, 0) + (3ull << 30);             /* another GiB: its own page directory and page table */
+    unsigned k, free0;
+    long inv, vs;
+
+    bind_arena(vm[0]);
+    free0 = ps5_ptres_free();
+    /* discontiguous UNMAPs of one call: ONE invalidate (the hull is a few pages) */
+    for (k = 0; k < 6; k++) {
+        CHECK(mm_map_page(mm, 0, SV(10 + k, 0), (unsigned long long)(20 + k) * 4096, R | W) == 0);
+        tlb4k_fill(pm, SV(10 + k, 0));
+        b[k] = bt_op(mm, LKL_MM_PROJECT_UNMAP, SV(10 + k, 0), 0, 0);
+    }
+    inv = n_invrange;
+    vs = v_stale;
+    CHECK(lkl_mm_ops.project(vp[0], b, 6) == 0);
+    CHECK(n_invrange == inv + 1);
+    tlb4k_audit(pm);
+    CHECK(v_stale == vs && PAGES(pm) == 0);
+    /* adjacent UNMAPs and PROTECTs: one invalidate each call */
+    for (k = 0; k < 4; k++) {
+        CHECK(mm_map_page(mm, 0, SV(10, k), (unsigned long long)(30 + k) * 4096, R | W) == 0);
+        tlb4k_fill(pm, SV(10, k));
+        b[k] = bt_op(mm, LKL_MM_PROJECT_PROTECT, SV(10, k), R, 0);
+    }
+    inv = n_invrange;
+    CHECK(lkl_mm_ops.project(vp[0], b, 4) == 0 && n_invrange == inv + 1);
+    tlb4k_audit(pm);
+    CHECK(v_stale == vs);
+    for (k = 0; k < 4; k++) {
+        CHECK(hw_access(pm, SV(10, k)) == R);
+        tlb4k_fill(pm, SV(10, k));
+        b[k] = bt_op(mm, LKL_MM_PROJECT_UNMAP, SV(10, k), 0, 0);
+    }
+    inv = n_invrange;
+    CHECK(lkl_mm_ops.project(vp[0], b, 4) == 0 && n_invrange == inv + 1);
+    tlb4k_audit(pm);
+    CHECK(v_stale == vs && PAGES(pm) == 0);
+    /* two small ranges a GiB apart (their page tables stay: keepers): the hull would be a full flush, a round per range is cheaper */
+    CHECK(mm_map_page(mm, 0, SV(10, 0), 40 * 4096ull, R | W) == 0 && mm_map_page(mm, 0, far, 41 * 4096ull, R | W) == 0);
+    CHECK(mm_map_page(mm, 0, SV(10, 1), 43 * 4096ull, R) == 0 && mm_map_page(mm, 0, far + 4096, 44 * 4096ull, R) == 0);
+    tlb4k_fill(pm, SV(10, 0));
+    tlb4k_fill(pm, far);
+    b[0] = bt_op(mm, LKL_MM_PROJECT_UNMAP, SV(10, 0), 0, 0);
+    b[1] = bt_op(mm, LKL_MM_PROJECT_UNMAP, far, 0, 0);
+    inv = n_invrange;
+    CHECK(lkl_mm_ops.project(vp[0], b, 2) == 0);
+    CHECK(n_invrange == inv + 2);
+    tlb4k_audit(pm);
+    CHECK(v_stale == vs && PAGES(pm) == 2);
+    /* the same two, but each empties its page tables: the table-free ranges (2 MiB each) make a round per range dearer than the hull: ONE invalidate */
+    b[0] = bt_op(mm, LKL_MM_PROJECT_UNMAP, SV(10, 1), 0, 0);
+    b[1] = bt_op(mm, LKL_MM_PROJECT_UNMAP, far + 4096, 0, 0);
+    tlb4k_fill(pm, SV(10, 1));
+    tlb4k_fill(pm, far + 4096);
+    inv = n_invrange;
+    CHECK(lkl_mm_ops.project(vp[0], b, 2) == 0);
+    CHECK(n_invrange == inv + 1);
+    tlb4k_audit(pm);
+    CHECK(v_stale == vs && PAGES(pm) == 0);
+    /* an UNMAP that empties page tables: its invalidate and the table free flush are ONE call, and the pages go back after it */
+    free0 = ps5_ptres_free();
+    CHECK(mm_map_page(mm, 0, far, 42 * 4096ull, R | W) == 0);
+    CHECK(ps5_ptres_free() < free0);                                     /* the far mapping took a page directory and a page table */
+    tlb4k_fill(pm, far);
+    inv = n_invrange;
+    b[0] = bt_op(mm, LKL_MM_PROJECT_UNMAP, far, 0, 0);
+    CHECK(lkl_mm_ops.project(vp[0], b, 1) == 0 && n_invrange == inv + 1);
+    tlb4k_audit(pm);
+    CHECK(v_stale == vs && ps5_ptres_free() == free0 && ptres_chain() == ps5_ptres_free());   /* both went back, after the invalidate */
+    /* UNMAP then MAP of the same VA in one call: the MAP must not be made over a cached translation of the old frame */
+    CHECK(mm_map_page(mm, 0, SV(12, 0), 50 * 4096ull, R | W) == 0);
+    tlb4k_fill(pm, SV(12, 0));
+    b[0] = bt_op(mm, LKL_MM_PROJECT_UNMAP, SV(12, 0), 0, 0);
+    b[1] = bt_op(mm, LKL_MM_PROJECT_MAP, SV(12, 0), R | W, 51);
+    CHECK(lkl_mm_ops.project(vp[0], b, 2) == 0);
+    tlb4k_audit(pm);
+    CHECK(v_stale == vs && hw_pa(pm, SV(12, 0)) == RAM_PA + 51 * 4096ull);
+    /* a refusal in the middle of a call still flushes what the earlier ops recorded */
+    tlb4k_fill(pm, SV(12, 0));
+    b[0] = bt_op(mm, LKL_MM_PROJECT_UNMAP, SV(12, 0), 0, 0);
+    b[1] = bt_op(mm, LKL_MM_PROJECT_MAP, SV(13, 0), R, 52);
+    b[1].length = 8192;                                                  /* a MAP is one page: refused */
+    CHECK(lkl_mm_ops.project(vp[0], b, 2) == -22);
+    tlb4k_audit(pm);
+    CHECK(v_stale == vs && PAGES(pm) == 0);
+    CHECK(VIOLATIONS() == 0);
+    CHECK(mm_release_all(mm) == 0);
+    CHECK(lkl_mm_vmproj_destroy(vp[0]) == 0);
+    free_vm(vm[0]);
+    free(mm);
+}
+
 /* All of it, standalone (the --rammap fixture: also built with -DLKL_SMP=1, the production core's variants). */
 static void test_rammap_all(void)
 {
@@ -5557,6 +5715,7 @@ int main(int argc, char **argv)
     baseline_reserve_install();
     test_map_unmap_protect();
     test_vplock_stats();
+    test_batched_invalidate();
     test_map_slots();
     test_rejections();
     test_projector_ownership();

@@ -338,6 +338,13 @@ _Static_assert(sizeof(struct vgpu_hdr) == 24 && sizeof(struct vgpu_ctx_create) =
 #define VT_RUNS_CHUNK             128u
 #define GPU_LAYOUT_CACHE          64u    /* entries of the transfer-layout cache (direct mapped) */
 #define GPU_RETIRE_RETRY_MS 8u
+/* Retirements that can never be proved (the importing context is quarantined or lost) must not pin a control-queue slot for ever: the guest's 256-descriptor control queue holds 128 two-descriptor commands, so every unanswered
+ * retirement is one of them.  At most GPU_RETIRE_HELD_MAX stay unanswered; the rest are answered and their host objects stay pinned in an orphan (GPU_RETIRE_ORPHAN_MAX of them, asked again every GPU_RETIRE_ORPHAN_RETRY_MS). */
+#define GPU_RETIRE_HELD_MAX 32u
+#define GPU_RETIRE_ORPHAN_MAX 1024u
+#define GPU_RETIRE_ORPHAN_RETRY_MS 2000u
+/* Why a retirement is answered before its proof (struct gpu_job.ret_abandon). */
+enum { RET_ABANDON_NONE = 0, RET_ABANDON_QUARANTINED, RET_ABANDON_OWNER_LOST, RET_ABANDON_GEN_LOST, RET_ABANDON_OVERFLOW };
 #define GPU_VIRGL_GATE_MS         10000u /* BOOT waits this long for a zero-copy server to become ready (its RAMMAP self-test needs the RAM this BOOT reserves) */
 /* Zero-copy presentation (docs/PS5_ZERO_COPY_PRESENT.md): the guest's scanout image stays a GPU image of the server; the core never reads it back.
  * GET_PARAM(VT_PARAM_SCANOUT) -> [valid, value]: valid=1,value=1 = SCANOUT_EXPORT/RELEASE are implemented (and the server's native proof passed).
@@ -626,6 +633,9 @@ struct gpu_job {
     u64 ret_since, ret_logged;      /* gpu_now_ms() when queued / of the last progress line (one per 5 s) */
     u32 ret_kind, ret_slot, ret_gen, ret_ops;
     int ret_failed, ret_done;
+    int ret_abandon;                /* RET_ABANDON_*: the proof cannot come (quarantined / lost context): answer the guest, keep the host object pinned */
+    int ret_orphan;                 /* a pinned resource's own proof job: heap allocated, no guest request, never returned to the job pool */
+    u64 ret_retry_at;               /* orphan: gpu_now_ms() of the next proof attempt */
 #if LKL_PF
     u64 pf_id, pf_vq, pf_inbox_at, pf_wait_at, pf_wait_key, pf_frame;
     u64 pf_take_at, pf_metadata_window;
@@ -821,6 +831,7 @@ struct gpu_res {
     u32 vseq;                       /* serial of this resource's creation at the server (the transfer-layout cache is keyed by it: an id reused after UNREF never meets the old entry) */
     u32 attached;
     struct gpu_job *retiring;       /* keeps the hash entry and backing reserved until the positive proof */
+    u32 orphan;                     /* the guest was answered before the proof: the id stays reserved (no new resource may take it) but no guest command can find this entry */
     u32 alias_gen;                  /* generation of the anchor with a possibly referenced scanout alias */
     u64 imports[GPU_CTX_TABLE / 64u]; /* one bit per context slot, including LOST ids; tests assert the table is a multiple of 64 */
     int virgl_blob, owner_closed;  /* HOST3D blob in the VirGL namespace; a CLOSE proof may drop the original owner */
@@ -1076,7 +1087,13 @@ int gpu_virgl_scanout_fmt(u32 fmt);                           /* one of the eigh
  * (reset by the next lkl_dev_gpu_add).  Every field is accessed with these macros (several threads); `g` only documents whose counter it is. */
 extern struct lkl_gpu_stats gpu_st;
 /* Renderer-error counters of the optional SUBMIT_STATUS (0x109): core-internal, deliberately NOT in struct lkl_gpu_stats (lkl_bridge_abi.h stays sealed); read by the ring lines and the host tests. */
-struct gpu_ss_counters { lkl_u64 submit_status_errors, ctx_renderer_error; };
+struct gpu_ss_counters {
+    lkl_u64 submit_status_errors, ctx_renderer_error;
+    lkl_u64 retire_held;            /* gauge: retirements the guest is still owed an answer for, held for good */
+    lkl_u64 retire_held_total, retire_abandoned, retire_abandon_refused, retire_overflow;
+    lkl_u64 retire_orphans;         /* gauge: pinned resources whose guest was answered */
+    lkl_u64 retire_id_refused;      /* creates refused because the id is still pinned by an orphan */
+};
 extern struct gpu_ss_counters gpu_ss;
 #if LKL_CORE_TEST
 extern unsigned long gpu_job_leaks;         /* host-test builds: jobs recycled with a request that was never completed while the device was running */
@@ -1173,6 +1190,7 @@ u32  jr(const struct gpu_job *j, u64 off, void *dst, u32 n);
 struct gpu_res *gpu_res_get(struct gpu_dev *g);                  /* a zeroed free entry (fd = -1, state FREE) or NULL when the table is full */
 void gpu_res_publish(struct gpu_dev *g, struct gpu_res *r);      /* r->id is set: make it findable */
 struct gpu_res *gpu_res_find(struct gpu_dev *g, u32 id);
+int gpu_res_id_taken(struct gpu_dev *g, u32 id);                 /* a CREATE of this id must be refused: a live resource or a pinned orphan has it */
 int res_has_import(const struct gpu_res *r, u32 slot);          /* a virgl writer in this context can render into the resource */
 void gpu_res_put(struct gpu_dev *g, struct gpu_res *r);          /* unlink and return the entry to the free stack: the caller has released everything it held and then clears it */
 

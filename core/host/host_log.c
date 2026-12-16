@@ -21,6 +21,7 @@
 #include "host_internal.h"
 
 #include "host_log_layout.h"
+#include "host_log.h"
 
 #define LKL_LOG_STUCK_WINDOW 256u        /* far more than the producers that can be in flight at once (one per thread) */
 
@@ -29,6 +30,9 @@ struct lkl_log_ring lkl_core_log;
 #if LKL_TARGET_PF
 static struct lkl_pf_log_ring pf_log;
 #endif
+
+/* K2: production and loss of the core text ring (cumulative, relaxed; the trail prints them).  `entries` (the ring head) counts what was produced, not what was lost: loss is what the reader found lapped. */
+static u64 log_writes, log_bytes, log_printf, log_trunc, log_read_bytes, log_lost_bytes;
 
 static void
 log_write(u64 *head, struct lkl_log_entry *entries, u32 capacity,
@@ -69,6 +73,8 @@ log_write(u64 *head, struct lkl_log_entry *entries, u32 capacity,
 void
 lkl_host_log_write(const char *s, int len)
 {
+    (void)__atomic_fetch_add(&log_writes, 1, __ATOMIC_RELAXED);
+    (void)__atomic_fetch_add(&log_bytes, len > 0 ? (u64)len : 0, __ATOMIC_RELAXED);
     log_write(&lkl_core_log.head, lkl_core_log.e, LKL_LOG_ENTRIES, s, len);
 }
 
@@ -159,8 +165,16 @@ log_read(u64 *head_ptr, struct lkl_log_entry *entries, u32 capacity,
 lkl_u32
 lkl_host_log_read(lkl_u64 *cursor, void *buf, lkl_u32 buf_len, lkl_u32 *lost_bytes)
 {
-    return log_read(&lkl_core_log.head, lkl_core_log.e, LKL_LOG_ENTRIES,
-                    cursor, buf, buf_len, lost_bytes);
+    lkl_u32 lost = 0, out;
+
+    out = log_read(&lkl_core_log.head, lkl_core_log.e, LKL_LOG_ENTRIES, cursor, buf, buf_len, &lost);
+    if (out != 0)
+        (void)__atomic_fetch_add(&log_read_bytes, out, __ATOMIC_RELAXED);
+    if (lost != 0)
+        (void)__atomic_fetch_add(&log_lost_bytes, lost, __ATOMIC_RELAXED);
+    if (lost_bytes != NULL)
+        *lost_bytes = lost;
+    return out;
 }
 
 #if LKL_TARGET_PF
@@ -180,6 +194,18 @@ host_log_dropped(void)
     return head > LKL_LOG_ENTRIES ? head - LKL_LOG_ENTRIES : 0;
 }
 
+void
+lkl_host_log_counts(struct lkl_host_log_counts *out)
+{
+    out->entries = __atomic_load_n(&lkl_core_log.head, __ATOMIC_RELAXED);
+    out->writes = __atomic_load_n(&log_writes, __ATOMIC_RELAXED);
+    out->bytes = __atomic_load_n(&log_bytes, __ATOMIC_RELAXED);
+    out->printfs = __atomic_load_n(&log_printf, __ATOMIC_RELAXED);
+    out->trunc = __atomic_load_n(&log_trunc, __ATOMIC_RELAXED);
+    out->read_bytes = __atomic_load_n(&log_read_bytes, __ATOMIC_RELAXED);
+    out->lost_bytes = __atomic_load_n(&log_lost_bytes, __ATOMIC_RELAXED);
+}
+
 int
 host_log_vprintf(const char *fmt, va_list ap)
 {
@@ -188,8 +214,11 @@ host_log_vprintf(const char *fmt, va_list ap)
 
     if (n < 0)
         return n;
-    if (n >= (int)sizeof(buf))
+    (void)__atomic_fetch_add(&log_printf, 1, __ATOMIC_RELAXED);
+    if (n >= (int)sizeof(buf)) {
+        (void)__atomic_fetch_add(&log_trunc, 1, __ATOMIC_RELAXED);       /* a line of 200+ characters lost its tail */
         n = (int)sizeof(buf) - 1;
+    }
     lkl_host_log_write(buf, n);
     return n;
 }

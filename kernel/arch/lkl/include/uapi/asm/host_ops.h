@@ -192,6 +192,8 @@ enum lkl_host_socket_event {
 #define LKL_HOST_SOCKET_SLOTS		4096
 #define LKL_HOST_SOCKET_READY_WORDS	(LKL_HOST_SOCKET_SLOTS / 64)
 #define LKL_HOST_SOCKET_READY_UNKNOWN	0x80000000U
+/* request.post_mask: set by SENDMSG/RECVMSG when the host read this direction's state after the call. Absent (0) means no information. */
+#define LKL_HOST_SOCKET_POST_VALID	0x40000000U
 
 /*
  * REGISTER_IRQ passes this guest-owned map in request.buffer. Native upcalls
@@ -199,6 +201,15 @@ enum lkl_host_socket_event {
  * slot bit and word bit. The guest exchanges both bitmaps with zero and uses
  * generations to identify the waking direction and invalidate cached polls.
  * A bit is a poll hint, not a socket reference.
+ *
+ * IRQ mitigation: rcv_arm/snd_arm hold one one-shot bit per slot and direction.
+ * The guest sets a direction's bit when it has seen that direction not ready,
+ * or has just finished a data call on it (and then re-reads the generation: an
+ * upcall that ran before the bit was
+ * visible has already advanced it). An upcall advances the generation, issues a
+ * full barrier, and only raises the IRQ (slot and word bits) if it clears a set
+ * arm bit. Without the bit the generation and mask still move, and the guest's
+ * next evaluation sees them.
  */
 struct lkl_host_socket_ready {
 	unsigned long long slots[LKL_HOST_SOCKET_READY_WORDS];
@@ -207,6 +218,8 @@ struct lkl_host_socket_ready {
 	unsigned int snd_gen[LKL_HOST_SOCKET_SLOTS];
 	unsigned int rcv_mask[LKL_HOST_SOCKET_SLOTS];
 	unsigned int snd_mask[LKL_HOST_SOCKET_SLOTS];
+	unsigned long long rcv_arm[LKL_HOST_SOCKET_READY_WORDS];
+	unsigned long long snd_arm[LKL_HOST_SOCKET_READY_WORDS];
 };
 
 struct lkl_host_iovec {
@@ -242,6 +255,7 @@ struct lkl_host_socket_request {
 	int hoplimit;
 	int tos;		/* IP_RECVTOS: received IP TOS byte, -1 when absent */
 	int traffic_class;	/* IPV6_RECVTCLASS: received traffic class, -1 when absent */
+	unsigned int post_mask;	/* out, SENDMSG/RECVMSG: LKL_HOST_SOCKET_POST_VALID | READABLE/WRITABLE of the call's direction after it ran; 0 = unknown */
 };
 
 /**
@@ -487,6 +501,24 @@ struct lkl_host_operations {
 	void (*pf_sem_bind)(struct lkl_sem *, unsigned long long *post_ns);
 	int (*pf_active)(void);
 #endif
+
+	/*
+	 * Optional pair (a host that has one has both; the kernel uses neither
+	 * otherwise).  munmap_lazy unmaps one page of a kernel mapping of
+	 * init_mm (vmalloc, vm_map_ram, per-CPU aliases of the RAM frames) like
+	 * munmap, except that other CPUs may keep a cached translation of it
+	 * until tlb_flush_kernel covers it; the unmapping CPU itself is not
+	 * guaranteed anything.  Linux's vunmap contract is the same: it clears
+	 * the PTEs and calls flush_tlb_kernel_range() before the ADDRESS is
+	 * handed out again (the pages behind it may be reused earlier: a stale
+	 * translation of a freed page is never dereferenced, see
+	 * vm_unmap_aliases).  tlb_flush_kernel is that call
+	 * (flush_tlb_kernel_range): when it returns, no CPU translates any page
+	 * of [start, end) through a mapping that munmap_lazy removed before the
+	 * call.  It may sleep and needs interrupts enabled on the calling CPU.
+	 */
+	int (*munmap_lazy)(void *addr, unsigned long size);
+	void (*tlb_flush_kernel)(unsigned long start, unsigned long end);
 };
 
 #define LKL_SMP_HOST_OPS_VERSION 11U

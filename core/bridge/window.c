@@ -967,7 +967,7 @@ lkl_win_obj_map(lkl_u64 id, lkl_u64 off, lkl_u64 len, struct lkl_win_info *out)
 
     if (!__atomic_load_n(&w_up, __ATOMIC_ACQUIRE))
         return LKL_EINVAL;
-    if (len == 0 || len > LKL_WIN_CHUNK || ((off | len) & (W_PAGE - 1)) != 0)
+    if (len == 0 || len > LKL_WIN_CHUNK || ((off | len) & (W_PAGE - 1)) != 0 || (off & ((lkl_u64)LKL_TARGET_PMAP_GRANULE - 1)) != 0)     /* the PS5 shm_map takes 16 KiB-multiple offsets only (ps5_ad_shmmap.c): refuse here, not as a late EIO */
         return W_EINVAL;
     lkl_host_hlock_lock(W.lock);
     o = obj_by_id(id);

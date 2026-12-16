@@ -27,6 +27,7 @@
 #include "lkl_host.h"
 #include "lkl_host_selftest.h"
 #include "lkl_target.h"
+#include "host_life.h"
 #if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
 #include "ps5_fw_golden.h"
 #endif
@@ -64,17 +65,100 @@ static int wait_for(int (*pred)(void *), void *arg, int timeout_ms)
 #define HOST_MOCK_OWN_CPU_HOOKS 1
 #include "core_host_mock.h"
 #if LKL_TARGET_KMAP
-/* LKL_TARGET_KMAP (the PS5 target's 4 KiB kernel aliases, core/target/ps5/ps5_kmap.c): the host stand-in maps the frames of the mock's memfd exactly as mock_qenter does. */
+/* LKL_TARGET_KMAP (the PS5 target's 4 KiB kernel aliases, core/target/ps5/ps5_kmap.c): the host stand-in maps the frames of the mock's memfd exactly as mock_qenter does, and models the PTE writer's two legs: km_map = the pages
+ * that have a PTE, km_pend = the pages whose PTE a LAZY unmap cleared and no flush has covered yet (a translation another CPU could still use).  A map over a pending page, or a synchronous unmap that leaves one behind, is a
+ * violation the tests count. */
+#define KM_MAX 8192
+static unsigned long long km_map[KM_MAX], km_pend[KM_MAX];
+static int km_map_n, km_pend_n, km_sync_unmaps, km_lazy_calls, km_flush_calls, km_map_pending;
+static pthread_mutex_t km_mu = PTHREAD_MUTEX_INITIALIZER;       /* the stress test calls the hooks from several threads, like the guest's CPUs */
+static unsigned long long km_flush_log[64][2];
+static int km_find(const unsigned long long *a, int n, unsigned long long v)
+{
+    int i;
+
+    for (i = 0; i < n; i++)
+        if (a[i] == v)
+            return i;
+    return -1;
+}
+static void km_del(unsigned long long *a, int *n, unsigned long long v)
+{
+    int i = km_find(a, *n, v);
+
+    if (i >= 0)
+        a[i] = a[--*n];
+}
+static void km_add(unsigned long long *a, int *n, unsigned long long v)
+{
+    if (km_find(a, *n, v) < 0 && *n < KM_MAX)
+        a[(*n)++] = v;
+}
 int lkl_target_kmap_frames(unsigned long long kva, const struct lkl_ram_frame *f, unsigned long n)
 {
     unsigned long i;
 
-    for (i = 0; i < n; i++)
-        if (mmap((void *)(uintptr_t)(kva + i * 4096), 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, memfd, (off_t)f[i].pa) == MAP_FAILED)
+    pthread_mutex_lock(&km_mu);
+    for (i = 0; i < n; i++) {
+        if (km_find(km_pend, km_pend_n, kva + i * 4096) >= 0)
+            km_map_pending++;
+        if (mmap((void *)(uintptr_t)(kva + i * 4096), 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, memfd, (off_t)f[i].pa) == MAP_FAILED) {
+            pthread_mutex_unlock(&km_mu);
             return -1;
+        }
+        km_add(km_map, &km_map_n, kva + i * 4096);
+    }
+    pthread_mutex_unlock(&km_mu);
     return 0;
 }
-void lkl_target_kmap_unmap(unsigned long long kva, unsigned long long bytes) { mock_qremove(kva, (int)(bytes / 4096)); }
+static void km_unmap_pages(unsigned long long kva, unsigned long long bytes)
+{
+    if (mmap((void *)(uintptr_t)kva, (size_t)bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED)
+        abort();
+}
+void lkl_target_kmap_unmap(unsigned long long kva, unsigned long long bytes)
+{
+    unsigned long long a;
+
+    pthread_mutex_lock(&km_mu);
+    km_unmap_pages(kva, bytes);
+    for (a = kva; a < kva + bytes; a += 4096) {
+        km_del(km_map, &km_map_n, a);
+        km_del(km_pend, &km_pend_n, a);                     /* a synchronous unmap invalidates its whole range on every CPU */
+    }
+    km_sync_unmaps++;
+    pthread_mutex_unlock(&km_mu);
+}
+unsigned long long lkl_target_kmap_unmap_lazy(unsigned long long kva, unsigned long long bytes)
+{
+    unsigned long long a, cleared = 0;
+
+    pthread_mutex_lock(&km_mu);
+    km_unmap_pages(kva, bytes);
+    for (a = kva; a < kva + bytes; a += 4096)
+        if (km_find(km_map, km_map_n, a) >= 0) {
+            km_del(km_map, &km_map_n, a);
+            km_add(km_pend, &km_pend_n, a);
+            cleared++;
+        }
+    km_lazy_calls++;
+    pthread_mutex_unlock(&km_mu);
+    return cleared;
+}
+void lkl_target_kmap_flush(unsigned long long kva, unsigned long long bytes)
+{
+    unsigned long long a;
+
+    pthread_mutex_lock(&km_mu);
+    if (km_flush_calls < 64) {
+        km_flush_log[km_flush_calls][0] = kva;
+        km_flush_log[km_flush_calls][1] = bytes;
+    }
+    km_flush_calls++;
+    for (a = kva; a < kva + bytes; a += 4096)
+        km_del(km_pend, &km_pend_n, a);
+    pthread_mutex_unlock(&km_mu);
+}
 #endif
 unsigned int host_nkthread(void);               /* core/host/host_thread.c (u32 in host_internal.h): the live launch count, read by the init-rollback tests */
 
@@ -1680,6 +1764,188 @@ static void test_mem(void)
     }
 }
 
+#if LKL_TARGET_KMAP && defined(LKL_SMP)
+/* Several guest CPUs unmap lazily and flush their own ranges while some of them also flush the whole window (taking bits the others set).  Contract under test: when a thread's flush returns, NONE of its pages is still
+ * pending, even if another flush took their bits and is still invalidating; and no page is mapped again while pending (the model's km_map_pending). */
+#define ST_THREADS 4
+#define ST_PAGES 16
+#define ST_ROUNDS 400
+static unsigned char *st_base;
+static int km_pending_in(unsigned long long kva, unsigned long long bytes)
+{
+    unsigned long long a;
+    int n = 0;
+
+    pthread_mutex_lock(&km_mu);
+    for (a = kva; a < kva + bytes; a += 4096)
+        n += km_find(km_pend, km_pend_n, a) >= 0;
+    pthread_mutex_unlock(&km_mu);
+    return n;
+}
+static void st_thread(void *arg)
+{
+    const unsigned long id = (unsigned long)(uintptr_t)arg;
+    unsigned char *mine = st_base + id * ST_PAGES * 4096;
+    int r, i;
+
+    for (r = 0; r < ST_ROUNDS; r++) {
+        for (i = 0; i < ST_PAGES; i++)
+            CHECK(ops->shmem_mmap(mine + i * 4096, (id * ST_PAGES + i) * 4096, 4096, LKL_PROT_READ | LKL_PROT_WRITE) == (void *)(mine + i * 4096));
+        for (i = 0; i < ST_PAGES; i++)
+            CHECK(ops->munmap_lazy(mine + i * 4096, 4096) == 0);
+        if (r % 5 == 4)
+            ops->tlb_flush_kernel((unsigned long)st_base, (unsigned long)(st_base + ST_THREADS * ST_PAGES * 4096));
+        ops->tlb_flush_kernel((unsigned long)mine, (unsigned long)(mine + ST_PAGES * 4096));
+        CHECK(km_pending_in((unsigned long long)(uintptr_t)mine, ST_PAGES * 4096) == 0);
+    }
+}
+#endif
+
+/* --- lazy kernel-alias unmap: host ops munmap_lazy / tlb_flush_kernel (the guest's pte_clear of init_mm and flush_tlb_kernel_range) --- */
+static void test_lazy_unmap(void)
+{
+    const unsigned long size = 4ul << 20;
+    unsigned char *base, *alias, *far, *big;
+    struct lkl_host_kmap_stats k0;
+    unsigned long i;
+    static const int lazy_idx[4] = { 0, 1, 2, 4 };
+#if LKL_TARGET_KMAP
+    struct lkl_host_kmap_stats k1;
+    int m0, f0, s0, l0;
+#endif
+
+    CHECK(ops->munmap_lazy != NULL && ops->tlb_flush_kernel != NULL);
+    if (ops->munmap_lazy == NULL || ops->tlb_flush_kernel == NULL)
+        return;
+    ops->shmem_init(size);
+    base = ops->shmem_mmap((void *)0x50000000, 0, size, LKL_PROT_READ | LKL_PROT_WRITE);
+    CHECK(base != NULL);
+    if (base == NULL) {
+        lkl_host_mem_release();
+        return;
+    }
+    base[0x3000 + 5] = 0x42;
+    alias = base + size + (8ul << 20) + 0x40000;
+    far = alias + (300ul << 12);
+    big = alias + (16ul << 20);
+#if LKL_TARGET_KMAP
+    m0 = km_map_n;
+#endif
+    for (i = 0; i < 8; i++)                                                     /* Linux maps and unmaps one page at a time */
+        CHECK(ops->shmem_mmap(alias + i * 4096, i * 4096, 4096, LKL_PROT_READ | LKL_PROT_WRITE) == (void *)(alias + i * 4096));
+    CHECK(ops->shmem_mmap(far, 0x9000, 4096, LKL_PROT_READ | LKL_PROT_WRITE) == (void *)far);
+
+    CHECK(ops->munmap_lazy(base, 4096) != 0);                                   /* the same checks as munmap: RAM itself, misaligned, beyond the window */
+    CHECK(ops->munmap_lazy(alias + 1, 4096) != 0);
+    CHECK(ops->munmap_lazy(alias, 100) != 0);
+    CHECK(ops->munmap_lazy(alias + (5ul << 30), 4096) != 0);
+
+    lkl_host_kmap_stats(&k0);
+#if LKL_TARGET_KMAP
+    f0 = km_flush_calls;
+    s0 = km_sync_unmaps;
+    l0 = km_lazy_calls;
+#endif
+    for (i = 0; i < 4; i++)
+        CHECK(ops->munmap_lazy(alias + lazy_idx[i] * 4096, 4096) == 0);
+#if LKL_TARGET_KMAP
+    /* the PTEs are gone, no all-CPU invalidation was made */
+    CHECK(km_pend_n == 4 && km_flush_calls == f0 && km_sync_unmaps == s0 && km_lazy_calls == l0 + 4 && km_map_n == m0 + 9 - 4);
+    lkl_host_kmap_stats(&k1);
+    CHECK(k1.lazy_pages - k0.lazy_pages == 4 && k1.flush_ops == k0.flush_ops);
+#endif
+    ops->tlb_flush_kernel((unsigned long)alias, (unsigned long)alias + 8 * 4096);
+#if LKL_TARGET_KMAP
+    /* pages 0, 1, 2 and 4 are pending: ONE invalidation for the run 0..4 (page 3 between them is closer than a second IPI round is worth) */
+    CHECK(km_pend_n == 0 && km_flush_calls == f0 + 1 && km_flush_log[f0][0] == (unsigned long long)(uintptr_t)alias && km_flush_log[f0][1] == 5 * 4096);
+    lkl_host_kmap_stats(&k1);
+    CHECK(k1.flush_ops - k0.flush_ops == 1 && k1.flush_hits - k0.flush_hits == 1 && k1.flush_pages - k0.flush_pages == 4 && k1.flush_ext - k0.flush_ext == 1 && k1.forced == k0.forced);
+#endif
+    ops->tlb_flush_kernel((unsigned long)alias, (unsigned long)alias + 8 * 4096);   /* nothing pending: no invalidation at all */
+#if LKL_TARGET_KMAP
+    CHECK(km_flush_calls == f0 + 1);
+    lkl_host_kmap_stats(&k1);
+    CHECK(k1.flush_ops - k0.flush_ops == 2 && k1.flush_hits - k0.flush_hits == 1);
+
+    /* a page that has no PTE any more leaves nothing to flush */
+    CHECK(ops->munmap_lazy(alias + 1 * 4096, 4096) == 0 && km_pend_n == 0);
+    lkl_host_kmap_stats(&k1);
+    CHECK(k1.lazy_pages - k0.lazy_pages == 4);
+#endif
+
+    /* two pending pages far apart: two invalidations, each of exactly its own page */
+    CHECK(ops->munmap_lazy(alias + 5 * 4096, 4096) == 0 && ops->munmap_lazy(far, 4096) == 0);
+    ops->tlb_flush_kernel((unsigned long)alias, (unsigned long)far + 4096);
+#if LKL_TARGET_KMAP
+    CHECK(km_pend_n == 0 && km_flush_calls == f0 + 3);
+    CHECK(km_flush_log[f0 + 1][0] == (unsigned long long)(uintptr_t)(alias + 5 * 4096) && km_flush_log[f0 + 1][1] == 4096);
+    CHECK(km_flush_log[f0 + 2][0] == (unsigned long long)(uintptr_t)far && km_flush_log[f0 + 2][1] == 4096);
+#endif
+
+    /* a flush range outside the reservation leaves a pending page pending; the whole address space takes it */
+    CHECK(ops->munmap_lazy(alias + 6 * 4096, 4096) == 0);
+    ops->tlb_flush_kernel(0x1000, 0x5000);
+#if LKL_TARGET_KMAP
+    CHECK(km_pend_n == 1 && km_flush_calls == f0 + 3);
+#endif
+    ops->tlb_flush_kernel(0, ~0ul);
+#if LKL_TARGET_KMAP
+    CHECK(km_pend_n == 0 && km_flush_calls == f0 + 4 && km_flush_log[f0 + 3][0] == (unsigned long long)(uintptr_t)(alias + 6 * 4096) && km_flush_log[f0 + 3][1] == 4096);
+#endif
+
+    /* the synchronous munmap is unchanged: invalidated before it returns, nothing pending */
+    CHECK(ops->munmap(alias + 7 * 4096, 4096) == 0);
+#if LKL_TARGET_KMAP
+    CHECK(km_sync_unmaps == s0 + 1 && km_pend_n == 0 && km_flush_calls == f0 + 4);
+#endif
+
+    /* a pending page about to be mapped again is flushed first (Linux never asks: it flushes before it reuses an address), and the new mapping is the new frame's */
+    CHECK(ops->munmap_lazy(alias + 3 * 4096, 4096) == 0);
+    CHECK(ops->shmem_mmap(alias + 3 * 4096, 0x3000, 4096, LKL_PROT_READ | LKL_PROT_WRITE) == (void *)(alias + 3 * 4096));
+    CHECK(alias[3 * 4096 + 5] == 0x42);
+#if LKL_TARGET_KMAP
+    CHECK(km_map_pending == 0 && km_pend_n == 0 && km_flush_calls == f0 + 5);
+    lkl_host_kmap_stats(&k1);
+    CHECK(k1.forced - k0.forced == 1);
+#endif
+
+    /* a range that could hold a whole 2 MiB leaf takes the synchronous path */
+    CHECK(ops->shmem_mmap(big, 0, 2ul << 20, LKL_PROT_READ | LKL_PROT_WRITE) == (void *)big);
+    CHECK(ops->munmap_lazy(big, 2ul << 20) == 0);
+#if LKL_TARGET_KMAP
+    CHECK(km_sync_unmaps == s0 + 2 && km_pend_n == 0 && km_lazy_calls == l0 + 9);
+    {
+#ifdef LKL_SMP
+        lkl_thread_t th[ST_THREADS];
+        struct lkl_host_kmap_stats ks;
+        int t, pend0 = km_map_pending;
+
+        st_base = alias + (32ul << 20);
+        for (t = 0; t < ST_THREADS; t++) {
+            th[t] = ops->thread_create(st_thread, (void *)(uintptr_t)t);
+            CHECK(th[t] != 0);
+        }
+        for (t = 0; t < ST_THREADS; t++)
+            if (th[t])
+                CHECK(ops->thread_join(th[t]) == 0);
+        ops->tlb_flush_kernel((unsigned long)st_base, (unsigned long)(st_base + ST_THREADS * ST_PAGES * 4096));
+        CHECK(km_pend_n == 0 && km_map_pending == pend0);
+        lkl_host_kmap_stats(&ks);
+        CHECK(ks.forced - k0.forced == 1);                                          /* only the deliberate early remap above */
+#endif
+    }
+
+    /* the RAM is released with a page pending (Linux's last vfree, no purge since): flushed before the frames go back */
+    CHECK(ops->munmap_lazy(alias + 3 * 4096, 4096) == 0 && km_pend_n == 1);
+    f0 = km_flush_calls;
+#endif
+    lkl_host_mem_release();
+#if LKL_TARGET_KMAP
+    CHECK(km_pend_n == 0 && km_flush_calls == f0 + 1);
+#endif
+    CHECK(blocks_live == 0 && kva_live == 0);
+}
+
 /* --- DEAD --- */
 static struct lkl_sem *dead_sem;
 static struct lkl_mutex *dead_mtx;
@@ -2972,16 +3238,40 @@ static void test_reclaim(void)
     CHECK((((unsigned long)a | (unsigned long)b | (unsigned long)s1) & 15) == 0 || 1);
     lkl_host_stats(&st);
     CHECK(st.nobject == 9);
+    {   /* HL1: per-kind live = created - destroyed (earlier tests were reclaimed by their fini, which counts the reclaimed objects as destroyed) */
+        struct lkl_host_life hl;
+        char line[256];
+
+        lkl_host_life_get(&hl);
+        CHECK(hl.obj_created[1] - hl.obj_destroyed[1] == 3 && hl.obj_created[2] - hl.obj_destroyed[2] == 2);
+        CHECK(hl.obj_created[3] - hl.obj_destroyed[3] == 2 && hl.obj_created[4] - hl.obj_destroyed[4] == 2);
+        CHECK(hl.thr_created >= hl.thr_exited && hl.tmr_created >= hl.tmr_destroyed && hl.stk_created >= hl.stk_destroyed);
+        CHECK(lkl_host_life_line(line, sizeof(line)) > 0 && strlen(line) <= 188 && strstr(line, "host thr=") == line && strstr(line, " sem=3/") && strstr(line, " mtx=2/") &&
+              strstr(line, " tls=2/") && strstr(line, " mem=2/"));
+    }
     ops->sem_free(s2);                          /* freed normally: leaves the registry */
     ops->mutex_free(m1);
     ops->mem_free(b);
     ops->tls_free(k2);
     lkl_host_stats(&st);
     CHECK(st.nobject == 5);                     /* s1 s3 m2 k1 a */
+    {
+        struct lkl_host_life hl;
+
+        lkl_host_life_get(&hl);
+        CHECK(hl.obj_created[1] - hl.obj_destroyed[1] == 2 && hl.obj_created[2] - hl.obj_destroyed[2] == 1);
+        CHECK(hl.obj_created[3] - hl.obj_destroyed[3] == 1 && hl.obj_created[4] - hl.obj_destroyed[4] == 1);
+    }
     /* the rest is "abandoned": fini must give it all back */
     CHECK(lkl_host_fini() == 0);
     lkl_host_stats(&st);
     CHECK(st.nobject == 0 && st.reclaimed == 5);
+    {
+        struct lkl_host_life hl;
+
+        lkl_host_life_get(&hl);                  /* the five reclaimed objects count as destroyed */
+        CHECK(hl.obj_created[1] == hl.obj_destroyed[1] && hl.obj_created[2] == hl.obj_destroyed[2] && hl.obj_created[3] == hl.obj_destroyed[3] && hl.obj_created[4] == hl.obj_destroyed[4]);
+    }
     CHECK(MOCK_LIVE() == baseline);        /* every M_LKL allocation is back */
     CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
     CHECK(lkl_host_fini() == 0);
@@ -3522,6 +3812,91 @@ static void test_wake_watch(void)
     }
 }
 
+#ifdef LKL_SMP
+/* --- host mutex spin phase (host_mutex.c, LKL_HOST_MUTEX_SPIN) ---
+ * N threads on one mutex, a critical section of `hold` pause instructions and a think time between acquires: the vmproj-lock shape (a short holder, many waiters).  The same run with a plain mutex and with a spinning one.
+ * Reported: wall time and the sleeps (host.mutex_wait waits: a contended acquire that went to sleep and needed the unlocker's wake).  Only correctness is asserted: the sleep count and the time are machine- and load-dependent. */
+struct spb_ctx {
+    struct lkl_mutex *m;
+    unsigned long counter;
+    unsigned n, hold, think;
+};
+static void spb_pause(unsigned n)
+{
+    while (n--) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#else
+        __asm__ volatile("" ::: "memory");
+#endif
+    }
+}
+static void spb_worker(void *p)
+{
+    struct spb_ctx *c = p;
+    unsigned i;
+
+    for (i = 0; i < c->n; i++) {
+        ops->mutex_lock(c->m);
+        c->counter++;
+        spb_pause(c->hold);
+        ops->mutex_unlock(c->m);
+        spb_pause(c->think);
+    }
+}
+static void spb_run(int mode, unsigned threads, unsigned hold, unsigned think, double *ms, unsigned long long *sleeps)
+{
+    struct spb_ctx c = { ops->mutex_alloc(mode), 0, 20000, hold, think };
+    struct lkl_mw_stat s0 = mw_get("host.mutex_wait"), s1;
+    lkl_thread_t t[8];
+    long long t0;
+    unsigned i;
+
+    CHECK(c.m != NULL && threads <= 8);
+    t0 = now_ns();
+    for (i = 0; i < threads; i++)
+        t[i] = ops->thread_create(spb_worker, &c);
+    for (i = 0; i < threads; i++)
+        CHECK(ops->thread_join(t[i]) == 0);
+    *ms = (double)(now_ns() - t0) / 1e6;
+    s1 = mw_get("host.mutex_wait");
+    *sleeps = s1.waits - s0.waits;
+    CHECK(c.counter == (unsigned long)threads * c.n);                  /* mutual exclusion held: no lost increment */
+    ops->mutex_free(c.m);
+}
+static void test_mutex_spin_bench(void)
+{
+    static const unsigned holds[] = { 8, 64, 512 };
+    unsigned k;
+    struct lkl_mutex *r;
+    lkl_thread_t t;
+
+    for (k = 0; k < sizeof(holds) / sizeof(holds[0]); k++) {
+        double ms_plain, ms_spin;
+        unsigned long long sl_plain, sl_spin;
+
+        spb_run(0, 4, holds[k], 64, &ms_plain, &sl_plain);
+        spb_run(LKL_HOST_MUTEX_SPIN, 4, holds[k], 64, &ms_spin, &sl_spin);
+        fprintf(stderr, "host mutex spin bench: 4 threads x 20000, hold=%u pauses: plain %.1f ms %llu sleeps | spin %.1f ms %llu sleeps\n", holds[k], ms_plain, sl_plain, ms_spin, sl_spin);
+    }
+    /* a recursive spinning mutex still counts depth and an owner re-lock never spins */
+    r = ops->mutex_alloc(LKL_HOST_MUTEX_SPIN | 1);
+    CHECK(r != NULL);
+    ops->mutex_lock(r);
+    ops->mutex_lock(r);
+    rec_flag = 0;
+    t = ops->thread_create(rec_waiter, r);
+    sleep_ms(20);
+    ops->mutex_unlock(r);
+    sleep_ms(20);
+    CHECK(__atomic_load_n(&rec_flag, __ATOMIC_SEQ_CST) == 0);
+    ops->mutex_unlock(r);
+    CHECK(ops->thread_join(t) == 0);
+    CHECK(rec_flag == 1);
+    ops->mutex_free(r);
+}
+#endif
+
 int main(void)
 {
     struct lkl_host_cfg cfg = { 0, LKL_HOST_CFG_ALLOC_AUDIT, 0, 0 };
@@ -3591,6 +3966,9 @@ int main(void)
     test_sem_fifo();
     test_sem_free_after_down();
     test_mutex();
+#ifdef LKL_SMP
+    test_mutex_spin_bench();
+#endif
     test_threads();
     test_tls();
     test_random_bytes();
@@ -3600,6 +3978,7 @@ int main(void)
     test_log();
     test_log_lost_producer();
     test_mem();
+    test_lazy_unmap();
     test_dead();
     test_join_under_dead();
     test_join_release_race();

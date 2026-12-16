@@ -2131,6 +2131,18 @@ pf_crash_check(void)
     return ps5_panicdiag_crash_report ? ps5_panicdiag_crash_report(pf_crash_sink) : 0;
 }
 
+/* GPU line (ps5_diag/ps5_gpuhang.c, firmware 10.60 only): the same thread samples the CP/GRBM/GCVM registers and the gc driver's ring-ownership, reset and fault bookkeeping and writes a `pf core gc`
+ * line into the PF ring when something changed (at least every second while the GPU is busy).  The one-shot capture it replaces as the trigger ran from the guest's timer programming and never
+ * fired in six GPU stalls (collect-pf95b).  Weak like the crash detector; the function rate-limits itself (one sample per 250 ms), so calling it every iteration costs a clock read. */
+extern unsigned ps5_gpuhang_report(void (*sink)(const char *s, int n)) __attribute__((weak));
+
+static void
+pf_gpu_check(void)
+{
+    if (ps5_gpuhang_report)
+        (void)ps5_gpuhang_report(pf_crash_sink);
+}
+
 static void
 pf_hb(void *unused)
 {
@@ -2151,6 +2163,7 @@ pf_hb(void *unused)
 
         pf_hb_emit_nowin(now);
         pf_vit_emit(now);
+        pf_gpu_check();
         if (pf_crash_check() && wait > PF_CRASH_MS)
             wait = PF_CRASH_MS;
         if (!pf_wait(wait))
@@ -2178,6 +2191,7 @@ pf_hb(void *unused)
             wait = ms < PF_HB_IDLE_MS ? (unsigned)(ms ? ms : 1) : PF_HB_IDLE_MS;
         }
         pf_vit_emit(now);
+        pf_gpu_check();
         if (pf_crash_check() && wait > PF_CRASH_MS)
             wait = PF_CRASH_MS;
         if (!pf_wait(wait))

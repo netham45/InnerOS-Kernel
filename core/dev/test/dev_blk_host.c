@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <stdarg.h>
@@ -714,7 +715,7 @@ static struct blkreq blk_submit(struct drv *d, uint32_t type, uint64_t sector, i
 static char g_path[] = "/tmp/lkl-dev-test-XXXXXX";
 static int g_backing_fd;
 static int g_booted;
-extern int dev_blk_file_test_assume_allocated;
+extern int dev_blk_file_test_assume_allocated, dev_blk_file_test_no_read_cache;
 
 static void reset_mocks(void)
 {
@@ -737,6 +738,7 @@ static void reset_mocks(void)
     atomic_store(&g_burst_observe_file, -1); atomic_store(&g_wlog_n, 0); atomic_store(&g_bad_writes, 0); atomic_store(&g_write_gate_file, -1);
     atomic_store(&g_burst_reads_at_write, -1);
     atomic_store(&g_event_seq, 0); atomic_store(&g_ev_n_write, 0); atomic_store(&g_ev_n_fsync, 0); atomic_store(&g_trigger_count, 0);
+    dev_blk_file_test_no_read_cache = 1;                    /* the read cache has its own tests (dev_blk_written_host.inc) */
     dev_blk_file_test_assume_allocated = 1;                 /* call-shape tests are not about BFS holes; the hole tests clear it */
     atomic_store(&g_bfs_model, 0); atomic_store(&g_bfs_sync_delay_us, 0); atomic_store(&g_bfs_sync_active, 0); atomic_store(&g_bfs_sync_peak, 0);
     for (int i = 0; i < 36; i++) atomic_store(&g_bfs_map[i], 0);
@@ -1877,6 +1879,7 @@ int lkl_printf(const char *fmt, ...)
 
 #include "dev_blk_block_host.inc"                              /* whole-block host writes: merging, block reads, image cache, ordering, errors */
 #include "dev_blk_stripe_batch_host.inc"                        /* multi-block host writes on striped disks: one pwritev per run of file-adjacent blocks of a part */
+#include "dev_blk_lanes_host.inc"                               /* striped swap: ring write split at stripes, linger, read-only lanes */
 
 /* W1 W2 F W3 W4: both early writes complete before the flush starts, both late writes start after it. */
 static void t_barrier_both_ways(void)
@@ -2604,6 +2607,7 @@ static void t_hole_bench(void)
 }
 
 #include "dev_blk_bfs_sync_host.inc"                        /* BFS batch writes: coalesced holes, the bitmap sync, group commit, latch, redo */
+#include "dev_blk_written_host.inc"                         /* the 'written' sidecar (crash-ordering table) and the sub-block read cache */
 
 static void t_concurrent_reads(void)
 {
@@ -3915,6 +3919,11 @@ int main(void)
     t_halt_during_fanned_read();
     t_concurrent_fanned_reads();
     t_striped_part_writers_and_short_read();
+    t_read_lanes();
+#ifdef WB_TESTS
+    t_swap_ring_split();
+    t_swap_linger();
+#endif
     t_stripe_1m_blocks_share_a_call();
     t_stripe_1m_flush_splits_calls();
     t_stripe_64k_same_part_adjacent();
@@ -4001,6 +4010,7 @@ int main(void)
     t_bfs_unavailable();
     t_bfs_failed_batch_redo();
     t_bfs_group_commit();
+    t_side_all();
     if (getenv("DEV_BLK_HOLE_BENCH")) t_hole_bench();
     t_concurrent_reads();
     t_read_only();

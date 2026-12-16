@@ -84,7 +84,7 @@ static void stat_change(lkl_u64 *field, lkl_u64 delta, unsigned slot)
     stat_change(&counters[slot_].stats.f, (n), slot_); } while (0)
 #define STAT_SUB(f, n) STAT_ADD(f, -(lkl_u64)(n))
 
-/* The vmproj mutex is a host futex mutex with no spin phase: a contended acquire sleeps and is woken by the unlocker (host_mutex.c).  Where a stats period is set (the PS5) every acquire is tried first; only a failed try is timed
+/* The vmproj mutex is a host futex mutex (host_mutex.c) allocated LKL_HOST_MUTEX_SPIN: a contended acquire polls for about one sleep/wake round trip before it sleeps, and the unlocker wakes a sleeper only if one registered.  Where a stats period is set (the PS5) every acquire is tried first; only a failed try is timed
  * around the blocking lock.  Classes: the kind of the ops of the batch (MAP, UNMAP, PROTECT), FLUSH = a batch of mixed kinds (the Linux side's queued revocations), OTHER = attach, release, resident, empty batches. */
 enum { VPL_MAP, VPL_UNMAP, VPL_PROT, VPL_FLUSH, VPL_OTHER, VPL_KINDS };
 #ifdef LKL_SMP
@@ -253,6 +253,13 @@ static int target_audit_next(struct lkl_vmproj *vp, lkl_u64 start, lkl_u64 end,
 }
 #endif
 
+#ifndef MM_PROJ_TARGET_HOOKS
+/* The FreeBSD targets run every op against the native pmap on its own: no batching of invalidates. */
+struct target_batch { char unused; };
+static void target_batch_init(struct target_batch *b) { (void)b; }
+static void target_batch_end(struct target_batch *b) { (void)b; }
+#endif
+
 #ifndef MM_PROJ_ATTACH_GRANULE
 #define MM_PROJ_ATTACH_GRANULE PAGE_SZ
 #endif
@@ -319,7 +326,7 @@ lkl_mm_vmproj_create(void *proc)
         return NULL;
     for (i = 0; i < sizeof(*vp); i++)
         ((char *)vp)[i] = 0;
-    vp->lock = OPS->mutex_alloc(0);
+    vp->lock = OPS->mutex_alloc(LKL_HOST_MUTEX_SPIN);
     if (vp->lock == NULL) {
         OPS->mem_free(vp);
         return NULL;
@@ -436,13 +443,15 @@ mm_attach(void *opaque, lkl_u64 mm_id, lkl_s32 pid, lkl_s32 tid, lkl_u64 *granul
 
 
 static int
-one_op(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
+one_op(struct lkl_vmproj *vp, struct target_batch *tb, const struct lkl_mm_projection *o)
 {
 #ifdef MM_PROJ_TARGET_HOOKS
-    return target_op(vp, o);
+    return target_op(vp, tb, o);
 #else
     lkl_u64 end;
     lkl_u32 prot = o->prot;
+
+    (void)tb;
 
     if (o->mm_id != vp->mm_id)
         return -E_INVAL;
@@ -545,16 +554,46 @@ op_timed(unsigned kind, lkl_u64 cycles)
     }
 }
 
+/* The timer slot of an op kind (0 MAP, 1 UNMAP, 2 PROTECT, 3 other). */
+static unsigned
+op_slot(lkl_u32 kind)
+{
+    return kind == LKL_MM_PROJECT_MAP ? 0u : kind == LKL_MM_PROJECT_UNMAP ? 1u : kind == LKL_MM_PROJECT_PROTECT ? 2u : 3u;
+}
+
+/* End of a batch (vp->lock held): the target issues what the batch's ops deferred (the PS5: ONE invalidate for the whole call).  Its time is charged to the last op's kind (cycles only, not a call: `ps5: lease: ops`). */
+static void
+batch_end(struct target_batch *tb, const struct lkl_mm_projection *ops, lkl_u32 count)
+{
+    if (LKL_TARGET_STATS_PERIOD_NS != 0 && count != 0 && ops != NULL) {
+        const lkl_u64 t0 = op_tsc();
+        const unsigned kind = op_slot(ops[count - 1].kind);
+        const unsigned slot = lkl_mm_counter_slot();
+
+        target_batch_end(tb);
+        if (kind <= 2) {
+            if (slot == LKL_MM_COUNTER_CPUS)
+                __atomic_fetch_add(&counters[slot].optim[kind].tsc, op_tsc() - t0, __ATOMIC_RELAXED);
+            else
+                counters[slot].optim[kind].tsc += op_tsc() - t0;
+        }
+    } else {
+        target_batch_end(tb);
+    }
+}
+
 static int
 mm_project(void *opaque, const struct lkl_mm_projection *ops, lkl_u32 count)
 {
     struct lkl_vmproj *vp = opaque;
+    struct target_batch tb;
     lkl_u32 i;
     int err = 0;
 
     if (vp == NULL || (ops == NULL && count != 0))
         return -E_INVAL;
     vp_lock(vp, vpl_class(ops, count));
+    target_batch_init(&tb);
     if (vp->state == ST_NEW) {
         err = -E_INVAL;
     } else {
@@ -562,13 +601,14 @@ mm_project(void *opaque, const struct lkl_mm_projection *ops, lkl_u32 count)
             if (LKL_TARGET_STATS_PERIOD_NS != 0) {
                 const lkl_u64 t0 = op_tsc();
 
-                err = one_op(vp, &ops[i]);
-                op_timed(ops[i].kind == LKL_MM_PROJECT_MAP ? 0u : ops[i].kind == LKL_MM_PROJECT_UNMAP ? 1u : ops[i].kind == LKL_MM_PROJECT_PROTECT ? 2u : 3u, op_tsc() - t0);
+                err = one_op(vp, &tb, &ops[i]);
+                op_timed(op_slot(ops[i].kind), op_tsc() - t0);
             } else {
-                err = one_op(vp, &ops[i]);
+                err = one_op(vp, &tb, &ops[i]);
             }
         }
     }
+    batch_end(&tb, ops, count);                 /* before the vmproj lock drops, whatever the result: a cleared translation must not outlive the call */
     OPS->mutex_unlock(vp->lock);
     if (err != 0)
         STAT_ADD(errors, 1);
@@ -580,13 +620,16 @@ mm_project_checked(void *opaque, const struct lkl_mm_projection *ops,
                    lkl_u32 count, const lkl_u64 *seq, lkl_u64 expected)
 {
     struct lkl_vmproj *vp = opaque;
+    struct target_batch tb;
     lkl_u32 i;
     int err = 0;
 
     if (!vp || !seq || (!ops && count))
         return -E_INVAL;
     vp_lock(vp, vpl_class(ops, count));
-    if (__atomic_load_n(seq, __ATOMIC_SEQ_CST) != expected)
+    target_batch_init(&tb);
+    /* Acquire: pairs with the Linux side's release increments of the sequence (queue, notifier START); the vmproj lock just taken already orders every drain that completed before this compare. */
+    if (__atomic_load_n(seq, __ATOMIC_ACQUIRE) != expected)
         err = -E_STALE;
     else if (vp->state != ST_ATTACHED)
         err = -E_NODEV;
@@ -595,13 +638,14 @@ mm_project_checked(void *opaque, const struct lkl_mm_projection *ops,
             if (LKL_TARGET_STATS_PERIOD_NS != 0) {
                 const lkl_u64 t0 = op_tsc();
 
-                err = one_op(vp, &ops[i]);
-                op_timed(ops[i].kind == LKL_MM_PROJECT_MAP ? 0u : ops[i].kind == LKL_MM_PROJECT_UNMAP ? 1u : ops[i].kind == LKL_MM_PROJECT_PROTECT ? 2u : 3u, op_tsc() - t0);
+                err = one_op(vp, &tb, &ops[i]);
+                op_timed(op_slot(ops[i].kind), op_tsc() - t0);
             } else {
-                err = one_op(vp, &ops[i]);
+                err = one_op(vp, &tb, &ops[i]);
             }
         }
     }
+    batch_end(&tb, ops, count);
     OPS->mutex_unlock(vp->lock);
     if (err && err != -E_STALE)
         STAT_ADD(errors, 1);

@@ -419,8 +419,26 @@ ineligible:
     return -LKL_MM_E_LEAF_INELIGIBLE;
 }
 
+/* One batch = one project() call.  UNMAP / PROTECT ops only edit the tables and record their invalidate in `ib`; target_batch_end (the caller, before it drops vp->lock) issues ONE invalidate for the whole call and gives back the
+ * unlinked table pages (ps5_ownpt.h: ONE INVALIDATE PER PROJECTOR BATCH).  The pmap lock stays held from the first such op to target_batch_end.  Every installing op flushes first (target_op). */
+struct target_batch {
+    struct ps5_ibatch ib;
+};
+
+static void
+target_batch_init(struct target_batch *b)
+{
+    ps5_ibatch_init(&b->ib);
+}
+
+static void
+target_batch_end(struct target_batch *b)
+{
+    ps5_ibatch_flush(&b->ib);
+}
+
 static int
-target_unmap(struct lkl_vmproj *vp, lkl_u64 address, lkl_u64 length)
+target_unmap(struct lkl_vmproj *vp, struct target_batch *b, lkl_u64 address, lkl_u64 length)
 {
     if (!range_ok(address, length))
         return -E_INVAL;
@@ -428,14 +446,14 @@ target_unmap(struct lkl_vmproj *vp, lkl_u64 address, lkl_u64 length)
         STAT_ADD(stale_ops, 1);
         return 0;
     }
-    (void)ps5_own_as_unmap(vp->pmap, address, length);           /* only what is mapped costs anything: a never-projected range walks no table */
+    (void)ps5_own_as_unmap_b(vp->pmap, address, length, &b->ib);  /* only what is mapped costs anything: a never-projected range walks no table */
     STAT_ADD(unmap_calls, 1);
     STAT_ADD(unmap_pages, length / PAGE_SZ);
     return 0;
 }
 
 static int
-target_protect(struct lkl_vmproj *vp, lkl_u64 address, lkl_u64 length, lkl_u32 prot)
+target_protect(struct lkl_vmproj *vp, struct target_batch *b, lkl_u64 address, lkl_u64 length, lkl_u32 prot)
 {
     unsigned allowed = (prot & LKL_MM_PROT_READ) ? prot : 0;
 
@@ -445,25 +463,27 @@ target_protect(struct lkl_vmproj *vp, lkl_u64 address, lkl_u64 length, lkl_u32 p
         STAT_ADD(stale_ops, 1);
         return 0;
     }
-    (void)ps5_own_as_restrict(vp->pmap, address, length, allowed);
+    (void)ps5_own_as_restrict_b(vp->pmap, address, length, allowed, &b->ib);
     STAT_ADD(protect_calls, 1);
     return 0;
 }
 
 static int
-target_op(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
+target_op(struct lkl_vmproj *vp, struct target_batch *b, const struct lkl_mm_projection *o)
 {
     if (o->mm_id != vp->mm_id || (o->prot & ~7u) != 0)
         return -E_INVAL;
     switch (o->kind) {
     case LKL_MM_PROJECT_MAP:
+        ps5_ibatch_flush(&b->ib);                                /* a fresh install is made without an invalidate: no older translation of the VA may still be cached */
         return target_map(vp, o);
     case LKL_MM_PROJECT_MAP2M:
+        ps5_ibatch_flush(&b->ib);
         return leaf_map(vp, o);
     case LKL_MM_PROJECT_UNMAP:
-        return target_unmap(vp, o->address, o->length);
+        return target_unmap(vp, b, o->address, o->length);
     case LKL_MM_PROJECT_PROTECT:
-        return target_protect(vp, o->address, o->length, o->prot);
+        return target_protect(vp, b, o->address, o->length, o->prot);
     default:
         return -E_INVAL;
     }

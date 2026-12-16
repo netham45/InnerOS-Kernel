@@ -1463,6 +1463,9 @@ static void test_blk_path(void)
     unsigned char b0[512], b1[4096], b2[1000], b3[3000], b4[96], big[BP_IMG + 512];
     struct dev_iovec v[3];
     int id = -1, e, i;
+    extern int dev_blk_file_test_no_read_cache;
+
+    dev_blk_file_test_no_read_cache = 1;      /* this model checks the exact host calls of each guest read: no sub-block read cache (dev_blk_written_host.inc tests that) */
 
     /* 1. BOOT thread: fget through the adapter, backend registered, nothing installed yet */
     bp_reset(); bp_wire();

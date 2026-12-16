@@ -121,6 +121,13 @@ void ps5_ram_quiesce_reset(void);        /* host tests / re-init: forget the arm
 void ps5_ram_export_totals(ps5_u64 *bytes, unsigned *n);
 void ps5_ram_window_totals(unsigned *windows, unsigned *pt_pages);
 void ps5_ram_export_ops(ps5_u64 *maps, ps5_u64 *forgets);   /* cumulative RAMMAP exports mapped / forgotten (lock-free, for the vitals line) */
+/* RAMMAP / dmem / balloon gauges (metrics R1).  balloon_held_unlent = pages the guest's balloon holds that no GPU loan covers (partly inflated groups are never lent). */
+struct ps5_ram_gauges {
+    ps5_u64 map_bytes, map_hw_bytes, refused_nomem, refused_busy, win_opens, win_closes, dmem_bytes;
+    ps5_u32 map_slots, map_hw_slots, windows, dmem_pools, dmem_slots;
+    ps5_u32 balloon_inflated, balloon_lent_pages, balloon_held_unlent;
+};
+void ps5_ram_gauges_get(struct ps5_ram_gauges *g);
 int ps5_ram_exports_live(void);          /* number of live RAMMAP mappings (the device's lkl_host_ram_exports_live) */
 
 /* ---- F5: what must be true after a donor's death (or any HALT) --------------------------------------------------------------------------------------- */

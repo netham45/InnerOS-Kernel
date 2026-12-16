@@ -223,6 +223,34 @@
       ]
     },
     {
+      "name": "net_irq_arm_model",
+      "command": [
+        "{python}",
+        "tests/net_irq_arm_model.py"
+      ]
+    },
+    {
+      "name": "net_post_mask_model",
+      "command": [
+        "{python}",
+        "tests/net_post_mask_model.py"
+      ]
+    },
+    {
+      "name": "net_ready_cache_model",
+      "command": [
+        "{python}",
+        "tests/net_ready_cache_model.py"
+      ]
+    },
+    {
+      "name": "net_recv_pin_model",
+      "command": [
+        "{python}",
+        "tests/net_recv_pin_model.py"
+      ]
+    },
+    {
       "name": "slot_owner_guard_host",
       "command": [
         "{python}",

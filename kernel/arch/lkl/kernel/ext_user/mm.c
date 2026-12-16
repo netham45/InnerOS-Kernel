@@ -69,11 +69,11 @@ long lkl_ext_user_resume_in_hold(struct lkl_external_task *handle, struct lkl_ex
 #define LKL_KERNEL_PROJECT_CHUNK 128U
 
 struct lkl_kernel_projector {
+	/* Walked on every fault under RCU (link, tgid, detached): written only at attach and detach. */
 	struct list_head link;
 	void *opaque;
 	pid_t tgid;
 #ifdef CONFIG_LKL_SMP
-	atomic_t busy;
 	bool detached;
 	wait_queue_head_t idle;
 	struct rcu_head rcu;
@@ -81,41 +81,55 @@ struct lkl_kernel_projector {
 #ifdef CONFIG_LKL_EXT_USER_THP
 	bool map2m_capable;
 #endif
+#ifdef CONFIG_LKL_SMP
+	/* Incremented and decremented by every faulting CPU: on its own line so those writes do not invalidate the read-mostly fields above (the struct size is a multiple of the line). */
+	atomic_t busy ____cacheline_aligned_in_smp;
+#endif
 };
 
+/*
+ * Fields are grouped by WRITER, one cache line group each, because every fault reads most of them without a lock (lkl_kernel_project_checked_page):
+ *   read-mostly  set at init / attach / detach / exit; nothing on the fault, queue or flush paths writes here
+ *   producer     PTL producers (lkl_kernel_queue) and the drain's swap, under pending_lock
+ *   flush        the projection_lock holder
+ *   generation   every PTE update that changes a present entry (lkl_ext_user_pte_update and friends)
+ * so a queued revocation, a flush and a PTE install no longer bounce the line the lookup leg reads `dying`, `projectors` and `id` from.
+ */
 struct lkl_ext_mm {
-	struct mutex projection_lock;
-#ifdef CONFIG_LKL_EXT_USER_STATS
-	u64 projection_started, projection_wait;
-	pid_t projection_pid;
-	unsigned int projection_stage;
-#endif
 	struct list_head projectors;
 	struct list_head all_mms;
 	struct mm_struct *mm;
 	struct mmu_notifier *notifier;
-#ifdef CONFIG_LKL_SMP
-	spinlock_t pending_lock;	/* PTL -> pending_lock; projection_lock -> pending_lock */
-#endif
 	struct lkl_ext_user_projection *pending;
-#ifdef CONFIG_LKL_SMP
-	u32 pending_offset;	/* swap the producer and consumer halves at drain */
-	unsigned int invalidations;	/* under projection_lock */
-	/* A plain aligned word shared with the core: seq_cst increment precedes
-	 * queue publication, and the core compares under the vmproj lock. */
-	u64 revoke_seq;
-	bool draining;
-	wait_queue_head_t invalidate_wait;
-#endif
-	u32 pending_count;
-	bool revoke_all;
+	u64 id;
 	bool dying;
 #ifdef CONFIG_LKL_EXT_USER_THP
 	/* All native endpoints sharing an mm must understand a leaf MAP. */
 	bool native_2m_capable;
 #endif
-	u64 id;
-	atomic64_t uaccess_generation;
+#ifdef CONFIG_LKL_SMP
+	spinlock_t pending_lock ____cacheline_aligned_in_smp;	/* PTL -> pending_lock; projection_lock -> pending_lock */
+	u32 pending_offset;	/* swap the producer and consumer halves at drain */
+#endif
+	u32 pending_count;
+	bool revoke_all;
+#ifdef CONFIG_LKL_SMP
+	/* A plain aligned word shared with the core: the increment precedes
+	 * queue publication, and the core compares under the vmproj lock. */
+	u64 revoke_seq;
+#endif
+	struct mutex projection_lock ____cacheline_aligned_in_smp;
+#ifdef CONFIG_LKL_EXT_USER_STATS
+	u64 projection_started, projection_wait;
+	pid_t projection_pid;
+	unsigned int projection_stage;
+#endif
+#ifdef CONFIG_LKL_SMP
+	unsigned int invalidations;	/* under projection_lock */
+	bool draining;
+	wait_queue_head_t invalidate_wait;
+#endif
+	atomic64_t uaccess_generation ____cacheline_aligned_in_smp;
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
 	/* Addresses of the last successful native installs; projection_lock held. */
 	u64 audit_installs[64];

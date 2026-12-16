@@ -199,8 +199,15 @@ static int virtio_gpu_contig_backing(struct drm_gem_shmem_object *shmem)
 		return -ENOMEM;
 	while (left) {
 		size_t n = min(left, chunk_max);
-		void *va = alloc_pages_exact(n, GFP_KERNEL | __GFP_ZERO | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
+		void *va;
 
+		/* A failed chunk retries at half the size (16 KiB floor): the guest offsets of dumb scanout BOs must stay 16 KiB-aligned, which every chunk size here keeps. */
+		for (;;) {
+			va = alloc_pages_exact(n, GFP_KERNEL | __GFP_ZERO | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
+			if (va || n <= SZ_16K)
+				break;
+			n = max_t(size_t, SZ_16K, round_down(n / 2, SZ_16K));
+		}
 		if (!va)
 			goto err;
 		for (j = 0; j < n >> PAGE_SHIFT; j++)

@@ -274,6 +274,10 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "virgl_ctrlq_all_answered") == 0) RUN(test_virgl_ctrlq_all_answered);
     if (only == NULL || strcmp(only, "retirement_held_does_not_block_context") == 0) RUN(test_retirement_held_does_not_block_context);
     if (only == NULL || strcmp(only, "retirement_refused_ref_drop_answered") == 0) RUN(test_retirement_refused_ref_drop_answered);
+    if (only == NULL || strcmp(only, "retirement_quarantined_unref_flood") == 0) RUN(test_retirement_quarantined_unref_flood);
+    if (only == NULL || strcmp(only, "retirement_held_overflow_answered") == 0) RUN(test_retirement_held_overflow_answered);
+    if (only == NULL || strcmp(only, "retirement_close_lost_answered") == 0) RUN(test_retirement_close_lost_answered);
+    if (only == NULL || strcmp(only, "virgl_split_end_transfers_pad") == 0) RUN(test_virgl_split_end_transfers_pad);
     if (only == NULL || strcmp(only, "virgl_stream_status_abort") == 0) RUN(test_virgl_stream_status_abort);
     if (only == NULL || strcmp(only, "virgl_renderer_refusal") == 0) RUN(test_virgl_renderer_refusal);
     if (only == NULL || strcmp(only, "virgl_scanout_silent_frame") == 0) RUN(test_virgl_scanout_silent_frame);

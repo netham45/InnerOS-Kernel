@@ -98,11 +98,16 @@ class InvalAndFutexFamilies(unittest.TestCase):
 
     def test_kmap_unmap_line(self):
         tp = parser()
-        tp.feed_line('main', 1000, PRE + 'ps5: stats: kmap-unmap calls=90000 pages=90000 cleared=89990 single=89999 cyc=450000000 max_cyc=2000000 if_off=0')
+        tp.feed_line('main', 1000, PRE + 'ps5: stats: kmap-unmap calls=90000 pages=90000 cleared=89990 single=89999 cyc=450000000 max_cyc=2000000 if_off=0 lazy=89999')
+        tp.feed_line('main', 1001, PRE + 'ps5: stats: kmap-flush ops=300 hits=120 stale=89990 ext=150 span=91000 cyc=9000000 max_cyc=400000 forced=0 if_off=0')
         p, tab = pts(tp)
         self.assertEqual(p[('ps5: stats: kmap-unmap', '', 'calls')][0][1], 90000)
         self.assertEqual(p[('ps5: stats: kmap-unmap', '', 'single')][0][1], 89999)
         self.assertEqual(p[('ps5: stats: kmap-unmap', '', 'if_off')][0][1], 0)
+        self.assertEqual(p[('ps5: stats: kmap-unmap', '', 'lazy')][0][1], 89999)
+        self.assertEqual(p[('ps5: stats: kmap-flush', '', 'stale')][0][1], 89990)
+        self.assertEqual(p[('ps5: stats: kmap-flush', '', 'ext')][0][1], 150)
+        self.assertEqual(p[('ps5: stats: kmap-flush', '', 'forced')][0][1], 0)
 
     def test_shootdown_diagnostic_lines(self):
         class Clk(T._PrefixClock):

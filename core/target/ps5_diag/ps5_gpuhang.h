@@ -21,6 +21,12 @@ void ps5_gpuhang_remove(void);
 /* Cheap until 250 ms have passed since the last sample; does nothing unless install succeeded. */
 void ps5_gpuhang_poll(void);
 
+/* The pf heartbeat thread's GPU line (`pf core gc ...`, see ps5_gpuhang.c): CP/GRBM/GCVM registers plus the gc driver's bookkeeping read from kernel memory (GPU resets since boot, page-fault and
+ * completion counters, the ring owner and the context the gfx ring is granted to, Sony's last formatted GPU protection fault text).  Rate limited to one sample per 250 ms, written through
+ * @sink only when something changed or at 1 s (GPU busy) / 5 s (idle); runs ps5_gpuhang_poll afterwards so the hang capture needs no guest tick.  Returns 1 when it sampled, 0 when it did not
+ * (not installed, not due, another sampler running, @sink NULL).  Called from the heartbeat thread only. */
+unsigned ps5_gpuhang_report(void (*sink)(const char *s, int n));
+
 /* Host tests: replace the sampling clock (default rdtsc), the MMIO accessors (default volatile loads/stores) and the lowest accepted kernel VA (default 0xffff800000000000). */
 void ps5_gpuhang_set_clock(ps5_u64 (*clock)(void));
 void ps5_gpuhang_set_mmio(ps5_u32 (*rd)(ps5_u64 va), void (*wr)(ps5_u64 va, ps5_u32 v));

@@ -44,7 +44,7 @@ MUTANTS = {
     "net_reply_source_wrong": ("host", [(NET, "icmp_deliver(b + 12, b[8]", "icmp_deliver(b + 16, b[8]")], "the reply keeps the host's address"),
     "net_upcall_does_not_wake": ("host", [(NET, "    lkl_host_irq_raise(__atomic_load_n(&N.icmp_src, __ATOMIC_RELAXED));\n    return 0;", "    return 0;")], "a reply wakes the lkl-net thread"),
     "net_budget_not_resumed": ("host", [("core/net/net_icmp.h", "#define ICMP_RX_BUDGET 64u", "#define ICMP_RX_BUDGET 1u"),
-                                        (NET, "    net_kick();                                          /* budget used up: more may be queued */\n", "")], "replies beyond one pump pass are picked up"),
+                                        (NET, "    net_kick_all();                                      /* budget used up: more may be queued */\n", "")], "replies beyond one pump pass are picked up"),
     "net_send_error_not_counted": ("host", [(NET, "        IC_ADD(drop_send);\n", "")], "a failed host send is counted"),
     "net_sent_not_registered_first": ("host", [(NET, "        copy(t->idseq, p->icmp + 4, 4);\n        fresh = 1;", "        copy(t->idseq, p->icmp + 4, 4);\n        t->used = 0;\n        fresh = 1;")], "an echo is remembered before it is sent"),
 }

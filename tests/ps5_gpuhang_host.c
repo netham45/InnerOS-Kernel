@@ -33,6 +33,39 @@ int lkl_printf(const char *fmt, ...)
     return r;
 }
 
+int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) __attribute__((visibility("hidden")));
+int host_snprintf(char *buf, unsigned long size, const char *fmt, ...)
+{
+    va_list ap;
+    int r;
+
+    va_start(ap, fmt);
+    r = vsnprintf(buf, size, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+static char sinkbuf[1 << 16];
+static void sink_stub(const char *s, int n)
+{
+    size_t len = strlen(sinkbuf);
+
+    assert(n > 0 && n <= 480 && s[n - 1] == '\n' && len + (size_t)n < sizeof(sinkbuf));
+    memcpy(sinkbuf + len, s, (size_t)n);
+    sinkbuf[len + (size_t)n] = 0;
+}
+
+static unsigned count_in(const char *hay, const char *needle)
+{
+    unsigned n = 0;
+    const char *p = hay;
+    while ((p = strstr(p, needle))) { n++; p += strlen(needle); }
+    return n;
+}
+
+static void put32(uint32_t off, uint32_t v) { memcpy(image + off, &v, 4); }
+static void put64(uint32_t off, uint64_t v) { memcpy(image + off, &v, 8); }
+
 /* register file: a wave slot table keyed by (gfx_index, wave) */
 #define R_GFX_INDEX 0xc200u
 #define R_SQ_IND_INDEX 0x2378u
@@ -218,6 +251,92 @@ int main(void)
     assert(wlog[nwlog - 1].reg == R_GFX_INDEX && wlog[nwlog - 1].v == 0xe0000000u && gfx_index == 0xe0000000u);
     /* the widest line (64-bit exec, 8-digit everything) still fits the core's 200-byte line: lkl_printf above asserts r < 199 for every line printed */
     catch_all = 0;
+
+    /* 10. the heartbeat report: kernel statics and registers in one `pf core gc` line, written when something changed or on the 1 s / 5 s clocks */
+    {
+        const uint32_t sc_off = 0x37c4590u;
+        const uint64_t sc = (uint64_t)(uintptr_t)image + sc_off;
+        const char fault[] = "# reason: GPU_FAULT_PAGE_FAULT_ASYNC, Protection fault addr(VA): 0x0000000200000000";
+        size_t len;
+
+        assert(ps5_gpuhang_report(NULL) == 0);
+        nwlog = 0;
+        put64(0x39dde00, sc);
+        put32(0x3393140, 2);                                     /* resets since boot */
+        put32(0x38058a4, 0);
+        put32(0x3388f38, 100); put32(0x3388f40, 99); put32(0x3388f48, 3);
+        put32(0x3393090, 0); put32(0x3393098, 0); put32(0x33930a0, 1);
+        put64(sc_off + 0x41288, 0xffff800012345678ull);
+        put32(sc_off + 0x41290, 4242);
+        put32(sc_off + 0x41294, 1);
+        put64(sc_off + 0x412a8, 0);
+        put64(sc_off + 0x412b8, 0xffff800087654321ull);
+        put32(sc_off + 0x412c0, 17);
+        memcpy(image + 0x3324ab0, fault, sizeof(fault));
+        mmio[R_GRBM_STATUS] = 0x80000001u;
+        mmio[0x21a0] = 0x1234;                                   /* CP_STAT */
+        mmio[0xc0cc] = 0xaabbccddu; mmio[0xc0cd] = 2; mmio[0xc0ce] = 0x100; mmio[R_IB1_OFF] = 0x44;
+        mmio[0x284c] = 0; mmio[0x284d] = 0; mmio[0x284e] = 0;
+
+        fake_now = MS(70000);
+        assert(ps5_gpuhang_report(sink_stub) == 1);
+        assert(count_in(sinkbuf, "pf core gc k=1 tsc=") == 1 && count_in(sinkbuf, "pf core gc k=1 msg=") == 1);
+        assert(strstr(sinkbuf, " mmio=1 grbm=80000001 cp_stat=1234 me_hdr=0 pfp_hdr=0 ib1=2:aabbccdd+44/100 rb0_rptr=0 stalled1=0 gcvm=0@0:0 rst=2/0 irq=100/0 cmpl=99/0 pf=3/1 own=ffff800012345678/4242/1 use=ffff800087654321 wq=0 rel=17 susp=0\n"));
+        assert(strstr(sinkbuf, "pf core gc k=1 msg=\"# reason: GPU_FAULT_PAGE_FAULT_ASYNC, Protection fault addr(VA): 0x0000000200000000\"\n"));
+        len = strlen(sinkbuf);
+
+        fake_now = MS(70100);                                    /* inside the 250 ms sample interval: not sampled at all */
+        assert(ps5_gpuhang_report(sink_stub) == 0 && strlen(sinkbuf) == len);
+        mmio[R_IB1_OFF]++;                                       /* the CP moves, nothing the report keys on does: sampled, no line, no second msg */
+        fake_now = MS(70400);
+        assert(ps5_gpuhang_report(sink_stub) == 1 && strlen(sinkbuf) == len);
+        mmio[R_IB1_OFF]++;
+        fake_now = MS(71100);                                    /* 1.1 s after the line, GPU busy: the 1 s clock writes k=2 without a msg line */
+        assert(ps5_gpuhang_report(sink_stub) == 1);
+        assert(count_in(sinkbuf, "pf core gc k=2 tsc=") == 1 && strstr(sinkbuf, " ib1=2:aabbccdd+46/100 ") && count_in(sinkbuf, "msg=") == 1);
+        mmio[R_GRBM_STATUS] = 0x1;                               /* idle: the 5 s clock */
+        len = strlen(sinkbuf);
+        fake_now = MS(73000);
+        mmio[R_IB1_OFF]++;
+        assert(ps5_gpuhang_report(sink_stub) == 1 && strlen(sinkbuf) == len);
+        fake_now = MS(76200);
+        mmio[R_IB1_OFF]++;
+        assert(ps5_gpuhang_report(sink_stub) == 1 && count_in(sinkbuf, "pf core gc k=3 tsc=") == 1 && strstr(sinkbuf, " grbm=1 "));
+        put32(0x3388f48, 4);                                     /* a page fault is counted: written at once */
+        fake_now = MS(76500);
+        mmio[R_IB1_OFF]++;
+        assert(ps5_gpuhang_report(sink_stub) == 1 && count_in(sinkbuf, "pf core gc k=4 tsc=") == 1 && strstr(sinkbuf, " pf=4/1 "));
+        put32(sc_off + 0x4116c, 1);                              /* the first failed suspend attempt: written at once ... */
+        fake_now = MS(76800);
+        mmio[R_IB1_OFF]++;
+        assert(ps5_gpuhang_report(sink_stub) == 1 && count_in(sinkbuf, "pf core gc k=5 tsc=") == 1 && strstr(sinkbuf, " susp=1\n"));
+        put32(sc_off + 0x4116c, 40);                             /* ... the counter moving inside a bucket of 64 is not a line ... */
+        len = strlen(sinkbuf);
+        fake_now = MS(77100);
+        mmio[R_IB1_OFF]++;
+        assert(ps5_gpuhang_report(sink_stub) == 1 && strlen(sinkbuf) == len);
+        put32(sc_off + 0x4116c, 70);                             /* ... crossing 64 is */
+        fake_now = MS(77400);
+        mmio[R_IB1_OFF]++;
+        assert(ps5_gpuhang_report(sink_stub) == 1 && count_in(sinkbuf, "pf core gc k=6 tsc=") == 1 && strstr(sinkbuf, " susp=70\n"));
+        mmio[0x284c] = 0x00600031u; mmio[0x284d] = 0x1000; mmio[0x284e] = 2;      /* a latched GCVM fault: written at once, with its address */
+        fake_now = MS(77700);
+        mmio[R_IB1_OFF]++;
+        assert(ps5_gpuhang_report(sink_stub) == 1 && strstr(sinkbuf, " gcvm=600031@2:1000 "));
+        put64(0x39dde00, 0x1000);                                /* a softc pointer outside the image is not followed */
+        fake_now = MS(78000);
+        mmio[R_IB1_OFF]++;
+        assert(ps5_gpuhang_report(sink_stub) == 1 && strstr(sinkbuf, " own=0/0/0 use=0 wq=0 rel=0 susp=0\n"));
+        put64(0x3a12538, 0);                                     /* no MMIO window: the line says so and reads no register */
+        {
+            const unsigned r0 = nreads;
+
+            fake_now = MS(78300);
+            assert(ps5_gpuhang_report(sink_stub) == 1 && nreads == r0 && strstr(sinkbuf, " mmio=0 grbm=0 cp_stat=0 me_hdr=0 pfp_hdr=0 ib1=0:0+0/0 "));
+        }
+        assert(nwlog == 0 && reads_outside == 0 && writes_outside == 0);                          /* the report never writes a register */
+        put64(0x3a12538, (uint64_t)(uintptr_t)mmio);
+    }
 
     /* 9. remove stops the poller */
     ps5_gpuhang_remove();

@@ -74,6 +74,35 @@ int ps5_own_as_set(void *pmap, ps5_u64 va, const ps5_u64 *pa, const unsigned cha
 int ps5_own_as_set_2m(void *pmap, ps5_u64 va, ps5_u64 pa, unsigned prot);
 ps5_u64 ps5_own_as_unmap(void *pmap, ps5_u64 va, ps5_u64 bytes);                                          /* PTEs cleared (a leaf counts 512) */
 ps5_u64 ps5_own_as_restrict(void *pmap, ps5_u64 va, ps5_u64 bytes, unsigned allowed);                      /* entries changed */
+
+/* ONE INVALIDATE PER PROJECTOR BATCH.  The projector's UNMAP / PROTECT ops of one mm_project call (up to 128) used to each shoot down every CPU of the pmap, one serial round under Sony's global IPI mutex per op, and one more
+ * per op that freed a page table.  Through a batch the ops edit the tables at once but only RECORD what has to be invalidated; ps5_ibatch_flush() then issues it (see ps5_own_unmap_b) and returns the unlinked table pages.
+ * Safety rules, all kept:
+ *   - the pmap lock is taken by the first op and held until ps5_ibatch_flush(): every invalidate is still made under it, and nothing of Sony's can walk the range meanwhile;
+ *   - a table page unlinked by an op is NOT given back before the invalidate (it stays in the batch, allocated and zero-filled of translations);
+ *   - a stale translation of a cleared / narrowed PTE can live until the flush only; the caller (mm_project) flushes before it returns and Linux reuses a frame only after the project call returned;
+ *   - anything that INSTALLS (MAP, MAP2M, set) must call ps5_ibatch_flush first: a fresh install is made without an invalidate, which is only sound when no older translation of the VA is still cached.
+ * Recorded ranges are merged; at the flush ONE invalidate covers their hull when that is cheaper than one round per range (a round costs about PS5_IBATCH_ROUND_PAGES page-invalidations; a hull of PS5_IBATCH_FULL_PAGES or
+ * more is a full flush of the pmap on Sony's side), else one per range (at most PS5_IBATCH_RANGES). */
+#define PS5_IBATCH_RANGES       4
+#define PS5_IBATCH_FREE         64
+#define PS5_IBATCH_ROUND_PAGES  256ull
+#define PS5_IBATCH_FULL_PAGES   4096ull
+#define PS5_IBATCH_FULL_COST    1024ull
+struct ps5_ibatch {
+    void *pmap;                         /* the pmap of the recorded work; its lock is held while `held` */
+    int held;
+    unsigned nrange, chgset, kind, nfree;
+    ps5_u64 touched;                    /* translations rewritten or cleared (statistics) */
+    ps5_u64 lo[PS5_IBATCH_RANGES], hi[PS5_IBATCH_RANGES];
+    ps5_u64 fpa[PS5_IBATCH_FREE];       /* unlinked table pages waiting for the invalidate */
+};
+void ps5_ibatch_init(struct ps5_ibatch *b);                                                                 /* no pending work, lock not held */
+unsigned ps5_ibatch_flush(struct ps5_ibatch *b);                                                            /* invalidate what was recorded, free the queued tables, drop the pmap lock; no-op when idle.  Returns the table pages given back (an op's ps5_own::pages counts them) */
+ps5_u64 ps5_own_unmap_b(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes, struct ps5_ibatch *b);                /* ps5_own_unmap, invalidate deferred to ps5_ibatch_flush */
+int ps5_own_restrict_b(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes, unsigned allowed, struct ps5_ibatch *b); /* ps5_own_restrict, likewise */
+ps5_u64 ps5_own_as_unmap_b(void *pmap, ps5_u64 va, ps5_u64 bytes, struct ps5_ibatch *b);
+ps5_u64 ps5_own_as_restrict_b(void *pmap, ps5_u64 va, ps5_u64 bytes, unsigned allowed, struct ps5_ibatch *b);
 /* Restore every owned PML4E of the user half to empty, invalidate, free every table: strictly before Sony's pmap_remove can walk the range or the pmap is released.  Returns the slots released. */
 unsigned ps5_own_as_release(void *pmap);
 /* Drop one populated 1 GiB window (a PDPE and everything under it) of some slot, not the one holding `avoid` (a GiB-aligned or any address; ~0 = none), starting after *cursor: the guest refaults what it needs
