@@ -96,9 +96,17 @@ static void sum_max64(ps5_u64 *out, const ps5_u64 *f)
         *out = v;
 }
 
+/* The core links without libc: a large aggregate zero-init would emit a memset call. */
+static void mm_zero(void *p, unsigned long n)
+{
+    volatile unsigned char *b = p;
+    while (n--)
+        *b++ = 0;
+}
+
 void ps5_mm_stats(struct ps5_mm_stats *out)
 {
-    *out = (struct ps5_mm_stats){0};
+    mm_zero(out, sizeof(*out));
     for (unsigned cpu = 0; cpu <= LKL_MM_COUNTER_CPUS; cpu++) {
         const struct ps5_mm_stats *s = &mm_counters[cpu].stats;
         out->enters += __atomic_load_n(&s->enters, __ATOMIC_RELAXED);

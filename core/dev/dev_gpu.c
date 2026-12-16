@@ -2245,7 +2245,7 @@ do_ctx_create(struct gpu_dev *g, struct gpu_job *j)
     }
     GST_ADD(g, connects, 1);
     conn.up_ms = gpu_now_ms();
-    c->c = conn;
+    dev_memcpy(&c->c, &conn, sizeof(conn));        /* no libc in the core: a struct this size would emit memcpy */
     GPU_PF_DO(c->c.pf_ctx = c->id; c->c.pf_job = j->pf_id);
     GPU_CREATE_STAGE(handshake);
     e = vt_handshake(g, &c->c);
