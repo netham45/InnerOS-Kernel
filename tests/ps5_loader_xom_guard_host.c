@@ -23,7 +23,7 @@ static const uint64_t PROC = UINT64_C(0xffff800000010000), VM = UINT64_C(0xffff8
 static unsigned text_reads, flights, marks, notifies, walks;
 static char last_mark[64], last_flight[64], last_notice[256];
 static uint64_t mark_a, mark_b;
-static int xo_all, walk_fail, nonpresent, vmspace_fail, hv_state;  /* hv_state: 0 defeat completed, 1 oracle absent, 2 armed (no resume), 3 AP failed */
+static int xo_all, walk_fail, nonpresent, vmspace_fail, hv_state;  /* hv_state: 0 defeat completed, 1 oracle absent, 2 armed (no resume), 3 AP failed, 4 DONE but armed, 5 r[5]!=0, 6 r[6]!=16, 7 r[7]!=16, 8 DONE with state garbage */
 static uint64_t xo_only_va;                      /* when non-zero: only the leaf of this page is execute-only */
 
 static void mark(const char *name, uint64_t a, uint64_t b) { snprintf(last_mark, sizeof(last_mark), "%s", name); mark_a = a; mark_b = b; ++marks; }
@@ -49,6 +49,11 @@ static int cave_read(uint64_t addr, void *destination, size_t count)
     if (hv_state == 1) memset(oracle, 0, sizeof(oracle));
     if (hv_state == 2) { oracle[3] = 0; state = 0x493950524f444152ull; }
     if (hv_state == 3) stash[6] = 15;
+    if (hv_state == 4) state = 0x493950524f444152ull;
+    if (hv_state == 5) oracle[5] = 1;
+    if (hv_state == 6) oracle[6] = 15;
+    if (hv_state == 7) oracle[7] = 15;
+    if (hv_state == 8) state = 1;
     if (addr == cave + 0x440 && count == sizeof(oracle)) memcpy(destination, oracle, count);
     else if (addr == cave + 0x3400 && count == sizeof(stash)) memcpy(destination, stash, count);
     else if (addr == cave + 0x3000 && count == sizeof(state)) memcpy(destination, &state, count);
@@ -149,6 +154,16 @@ int main(void)
         reset(); hv_state = s;
         assert(loader_xom_guard(-1) == LOADER_XOM_STATUS_ACTIVE && !strcmp(last_mark, "xom-guard-hv-not-defeated"));
         assert(walks == 0 && text_reads == 0 && notifies == 1 && strstr(last_notice, "not completed this boot"));
+    }
+
+    /* 5c. DONE but state still ARMED: its own reason (run byepervisor again, no rest); other incomplete oracles keep the rest-and-resume text */
+    reset(); hv_state = 4;
+    assert(loader_xom_guard(-1) == LOADER_XOM_STATUS_ACTIVE && !strcmp(last_mark, "xom-guard-hv-cleanup-pending") && !strcmp(last_flight, "xom-guard-hv-cleanup-pending"));
+    assert(walks == 0 && text_reads == 0 && notifies == 1 && strstr(last_notice, "Run byepervisor again (no rest needed)") && !strstr(last_notice, "rest and resume"));
+    for (int s = 5; s <= 8; ++s) {
+        reset(); hv_state = s;
+        assert(loader_xom_guard(-1) == LOADER_XOM_STATUS_ACTIVE && !strcmp(last_mark, "xom-guard-hv-not-defeated"));
+        assert(walks == 0 && text_reads == 0 && notifies == 1 && strstr(last_notice, "rest and resume") && !strstr(last_notice, "no rest needed"));
     }
 
     /* 6. the statuses cannot collide with the loader's existing ones */

@@ -1,7 +1,7 @@
 diff -urN a/loader_xom_guard1060.inc b/loader_xom_guard1060.inc
 --- a/loader_xom_guard1060.inc	1970-01-01 00:00:00.000000000 +0000
 +++ b/loader_xom_guard1060.inc	2026-12-13 22:32:33.977697519 +0000
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,128 @@
 +/* XOM guard (patch 9c-xom-guard): stop BEFORE the first kernel-text read when kernel text is still execute-only.
 + *
 + * Without the hypervisor defeat (byepervisor carrier + rest/resume), a kernel_copyout of a text address is a data read of an execute-only page: the hypervisor cannot handle it, injects #SX and the
@@ -49,15 +49,20 @@ diff -urN a/loader_xom_guard1060.inc b/loader_xom_guard1060.inc
 + * (enable_kernel_text_writes), so a refused or rolled-back rest, a failed AP, or no rest at all leaves readable-looking PTEs while text is still execute-only.
 + * The carrier itself reads this cave before the defeat, so these are data reads only. */
 +#define LOADER_XOM_CAVE_OFFSET 0x2AE3000ULL  /* byepervisor include/offsets/10_60.h DATA_CAVE, from the text base */
-+static int loader_xom_hv_done(uint64_t *why)
++static int loader_xom_hv_done(uint64_t *why,int *armed)
 +{
 +  const uint64_t cave=(uint64_t)KERNEL_ADDRESS_TEXT_BASE+LOADER_XOM_CAVE_OFFSET;
 +  uint64_t r[8],d[7],state=1;
++  int complete;
 +  *why=0;
++  *armed=0;
 +  if(kernel_copyout(cave+0x440,r,sizeof(r))||kernel_copyout(cave+0x3400,d,sizeof(d))||kernel_copyout(cave+0x3000,&state,8))return 0;
 +  *why=r[3];
-+  return r[0]==0x454e544552454431ULL&&r[1]==0x31454b4952545356ULL&&r[3]==0x444f4e452d415031ULL&&
-+         !r[5]&&r[6]==16&&r[7]==16&&!d[0]&&d[2]==1&&d[3]==16&&d[5]==16&&d[6]==16&&state==0;
++  complete=r[0]==0x454e544552454431ULL&&r[1]==0x31454b4952545356ULL&&r[3]==0x444f4e452d415031ULL&&
++           !r[5]&&r[6]==16&&r[7]==16&&!d[0]&&d[2]==1&&d[3]==16&&d[5]==16&&d[6]==16;
++  /* The defeat succeeded but the carrier's cleanup (restore_ists, state back to 0) has not run: still refused, but byepervisor must just be run again (its ARMED branch cleans up, no rest). */
++  if(complete&&state==0x493950524f444152ULL)*armed=1;
++  return complete&&state==0;
 +}
 +
 +/* Run once, before any kernel_copyout of an address inside kernel text.  0 = text is readable; LOADER_XOM_STATUS_* otherwise (the caller reports and exits without touching text). */
@@ -69,7 +74,14 @@ diff -urN a/loader_xom_guard1060.inc b/loader_xom_guard1060.inc
 +  int state=0;
 +  (void)client;
 +  uint64_t why=0;
-+  if(!loader_xom_hv_done(&why)){
++  int armed=0;
++  if(!loader_xom_hv_done(&why,&armed)){
++    if(armed){
++      loader_xom_report("xom-guard-hv-cleanup-pending",why,text+LOADER_XOM_CAVE_OFFSET);
++      fprintf(stderr,"module-loader: byepervisor defeated the hypervisor but its cleanup has not run yet (state still armed); run byepervisor again, no rest needed; not touching kernel text\n");
++      notifyf("InnerOS loader: byepervisor cleanup not finished\nThe hypervisor defeat worked, but byepervisor has not restored its hooks yet. Nothing was touched.\nRun byepervisor again (no rest needed), then start the loader again.");
++      return LOADER_XOM_STATUS_ACTIVE;
++    }
 +    loader_xom_report("xom-guard-hv-not-defeated",why,text+LOADER_XOM_CAVE_OFFSET);
 +    fprintf(stderr,"module-loader: byepervisor did not complete its post-resume check this boot (oracle %016llx); not touching kernel text\n",(unsigned long long)why);
 +    notifyf("InnerOS loader: hypervisor defeat (byepervisor) not completed this boot\nKernel text is still execute-only. Nothing was touched.\nRun byepervisor, let the console rest and resume, then start the loader again.");
