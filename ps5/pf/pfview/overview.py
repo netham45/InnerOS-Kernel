@@ -37,10 +37,11 @@ STATE_COLORS = {'complete': '#3a9a4a', 'partial-live': '#e0c030', 'partial-lap':
                 'partial-unexplained': '#c8312b'}
 CLASS_COLORS = {'crash': '#b00020', 'gpuhang': '#b00020', 'watchdog': '#b00020', 'irq-stuck': '#d4531a',
                 'wakewd': '#d98a00', 'lease-long': '#8a5cc2', 'frame-stall': '#c2185b', 'panicdiag': '#b00020',
+                'host-error': '#b00020', 'hosterr-map': '#b00020',
                 'renderer-error': '#c2185b', 'lap': '#e8872b', 'launch': '#1565c0', 'session-end': '#000000',
                 'journal': '#9aa0a6', 'kernel': '#6b7280', 'compositor': '#00838f', 'core': '#00695c',
                 'ingest': '#455a64', 'manager': '#455a64', 'source': '#455a64'}
-CLASS_ORDER = ('crash', 'gpuhang', 'watchdog', 'panicdiag', 'irq-stuck', 'wakewd', 'lease-long', 'frame-stall',
+CLASS_ORDER = ('crash', 'gpuhang', 'watchdog', 'panicdiag', 'host-error', 'hosterr-map', 'irq-stuck', 'wakewd', 'lease-long', 'frame-stall',
                'renderer-error', 'lap', 'launch', 'session-end', 'kernel', 'journal')
 
 

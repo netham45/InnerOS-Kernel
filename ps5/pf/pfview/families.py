@@ -48,6 +48,8 @@ RULES = {r.id: r for r in [
     Rule('event', 'none', 0, 'on-event'),
     Rule('core15', 'periodic', 15.0,
          'periodic 15 s from the guest tick programming (LKL_TARGET_STATS_PERIOD_NS=15e9, host_timer.c host_periodic_stats); a tickless idle guest emits nothing'),
+    Rule('mgr15', 'periodic', 15.0,
+         'fd_census_tick at most once per 15 s from the manager log relay thread (InnerOS-Launcher manager/src/fd_census.c, called by log.c serve_log); the first line comes at manager start'),
     Rule('prof15', 'periodic', 16.0,
          'sampler dump when now-last_dump >= LKL_TARGET_STATS_PERIOD_NS (ps5_prof.c); observed 16.0 s because the pf scan sleep quantises the loop'),
     Rule('wakewd10', 'periodic', 10.0, 'periodic 10 s (wakewd.c stats hook)'),
@@ -231,7 +233,9 @@ ps5: stats: inval | core15 | | calls:c pages:c:pages dirty_only:c cyc:c:cyc max_
 ps5: stats: inval-op | core15 | | map:c slots:c unmap:c prot:c other:c
 ps5: stats: ptres | core15 | | pages:g:pages free:g:pages min_free:g:pages in_use:g:pages room_checks:c room_refused:c installs:c
 # core/net/net_sock.c, net_icmp.inc (silent until a counter moved)
-ps5: stats: host-sockets | core15 | | live:g peak:g limit:g slot_full:c native_fd_full:c
+ps5: stats: host-sockets | core15 | | live:g peak:g limit:g slot_full:c native_fd_full:c opened:c closed:c
+# core/dev/dev_blk_file.c lkl_dev_file_line (silent until a part file was opened): kproc-table descriptors of the disk part files, and the BOOT fget references they came from; open-close and ref-unref are what is held
+ps5: stats: host-files | core15 | | part_open:c part_close:c part_ref:c part_unref:c
 ps5: stats: net-icmp | core15 | | req:c sent:c rep:c rep_drop:c expired:c unmatched:c wake:c
 ps5: stats: net-icmp-sock | core15 | | state:g open:c fail:c errno:g send_errno:g
 ps5: stats: net-icmp-drop | core15 | | ring:c table:c nosock:c send:c down:c dst:c frag:c ttl:c size:c
@@ -258,6 +262,12 @@ ps5: lease: long | core15 | | n=[long:c,all:c] ms=[long:c:ms,all:c:ms]
 ps5: stats: win | core15 | scoped | slots=[live:g,max:g] MiB:g:MiB imp:c rel:c ref:c stuck:c objs=[live:g,created:c] chunks:c live=[live:g,max:g] maps:c unmaps:c refused:c
 ps5: blkdiag | prof15 | key=disk scoped | *:?
 ps5: lease: | core15 | key=cpu | tsc:c:tsc gets:c waits:c wait:c:cyc maxw:g watchdog_trips:c borrowed_schedule_refusals:c holds:c held_tsc:c:cyc wait_tsc:c:cyc rq_switches:c rq_tsc:c:cyc rq_max_tsc:g:cyc held_ms:g:ms handoffs:c sleepers:g owner:g st:g pid:g irq=[n:c,cyc:c:cyc] softirq=[n:c,cyc:c:cyc] irq_exit=[n:c,cyc:c:cyc] defer=[n:c,cyc:c:cyc]
+# core/dev/dev_blk_file.c file_error_report: one line per distinct host file error (part, op, block, errno), at most 256 per disk and boot; n is the disk's running error count.
+# sector/bsector are guest sectors by the stripe formula (printed as - for an fsync, which has no offset and parses as no point); `summary` lines carry lines/suppressed instead.
+ps5: blk hosterr | event | key=disk,op | n:c part:g off:g len:g errno:g blk:g sector:g bsector:g lines:c suppressed:c
+# core/dev/dev_blk_file.c file_probe: after a failed read, at most 16 per disk and boot; retry/nb (-2,-1,+1,+2 blocks of the part) are ok|e<errno>|- words and failparts is p+p+.. (declared only so they are not
+# counted undeclared; they have no numeric value and make no point), row=fail/probed over the other parts of the set
+ps5: blk hostprobe | event | key=disk | n:c part:g blk:g off:g rowerr:g row=[fail:g,probed:g] retry:g nb:g failparts:g
 # core/dev/dev_gpu.c, dev_gpu_pipe.inc
 ps5: gpu ctrlq | core15 | | outstanding:g avail:g last_avail:g used:g dq:g status_pending:g vs_jobs:g ring_jobs:g inbox:g retire_pending:g held_retirements:g retire_parked:g anchor_parked:g tl0:g sc:g
 # core/dev/dev_gpu_cmd_prof.inc gpc_dump / dev_gpu_pipe.inc: per-window histograms (swapped and zeroed each dump), printed only when n > 0
@@ -302,6 +312,12 @@ VideoOut GetFlipStatus | flip900 | | rc:g displayed_marker:c expected:c
 host-memory: own-rss | rss1s | | pid:g current_kb:g:KiB peak_kb:g:KiB pages:g:pages source:g
 # gpu-server/core/venus_metrics.c: one line per ring every ~15 s (wall_us is that ring's window) and a final=1 line at ring close
 gpud venus ring | event | key=ctx,ring | final:g end_mono_ns:g wall_us:i:us cpu_us:i:us vcsw:i ivcsw:i cap:g bytes:i:B max_bytes:g:B near_full:i top:i nested:i max_batch_cmds:g
+# compositor/src/session_ps5.c host_fd_census_sample (parse/format: compositor/src/fd_census.c): the compositor process's own descriptors by kind (kern.proc.filedesc); special = cwd/root/text vnode references (no descriptor number)
+host-memory: own-fds vnode-top | hostmem15 | key=rank | count:g path:g
+host-memory: own-fds | hostmem15 | | status:g total:g vnode:g socket:g pipe:g kqueue:g shm:g other:g special:g vnode_paths:g nofile_soft:g required:g
+# InnerOS-Launcher manager/src/fd_census.c: the same lines from the manager process (ring source "manager"; legacy streams read "manager info: manager: own-fds ...")
+manager: own-fds vnode-top | mgr15 | key=rank | count:g path:g
+manager: own-fds | mgr15 | | status:g total:g vnode:g socket:g pipe:g kqueue:g shm:g other:g special:g vnode_paths:g nofile_soft:g required:g
 host-memory: own-threads | hostmem15 | | status:g pid:g live:g returned:g
 host-memory: own-vmmap | hostmem15 | | status:g regions:g page_size:g:B default_virtual:g:B default_resident:g:B shm_virtual:g:B shm_resident:g:B direct_virtual:g:B direct_resident:g:B file_virtual:g:B file_resident:g:B other_virtual:g:B other_resident:g:B
 host-memory: | hostmem15 | | mallctl_rc:g allocated:g:B active:g:B resident:g:B mapped:g:B venus_direct_bytes:g:B registrations:g mapped:g direct_pool_bytes:g:B direct_largest_free:g:B direct_largest_start:g direct_query_rc:g direct_free_sample_bytes:g:B direct_free_sample_complete:g

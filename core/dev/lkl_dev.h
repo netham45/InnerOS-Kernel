@@ -177,6 +177,14 @@ struct lkl_dev_stats {
 };
 void lkl_dev_stats(struct lkl_dev_stats *out);
 
+/* Descriptor lifecycle of the block backend's part files, cumulative since load (a leak is a growing open-close or ref-unref).  open/close: part descriptors installed in / closed
+ * from the kproc "lkl" table; ref/unref: the BOOT fget references taken / dropped.  lkl_dev_file_line prints them as `ps5: stats: host-files ...` (the periodic stats hook). */
+struct lkl_dev_file_counts {
+    lkl_u64 part_open, part_close, part_ref, part_unref;
+};
+void lkl_dev_file_counts(struct lkl_dev_file_counts *out);
+void lkl_dev_file_line(void);
+
 /* FreeBSD errno -> Linux errno (positive); unknown values map to EIO(5).
  * ERESTART/EJUSTRETURN (negative in FreeBSD) map to EINTR(4). */
 int  lkl_dev_errno_bsd_to_linux(int bsd_errno);

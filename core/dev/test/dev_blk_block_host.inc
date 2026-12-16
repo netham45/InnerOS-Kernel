@@ -463,7 +463,7 @@ static void t_merged_read_error_fails_all(void)
     CHECK_EQ(flush_now(&d), 0);
 #endif
     CHECK_EQ(g_write_calls, 1);                              /* only the whole-block write reached the host */
-    CHECK_EQ(g_read_calls, 1);
+    CHECK_EQ(g_read_calls, 4);                               /* the failed block read, then its probe: the same block again and the two blocks after it (block 0 has none before) */
     CHECK_EQ(*hold.status, 0);
     (void)hold; (void)r;
     end();

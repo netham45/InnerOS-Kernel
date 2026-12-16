@@ -276,6 +276,8 @@ static int g_fget_err, g_finstall_err;
 
 struct inject { int err; int skip; int count; };      /* err returned (no progress) for `count` calls after `skip` */
 static struct inject g_inj_read, g_inj_write, g_inj_fsync;
+struct rfail { int err; long lo, hi; };
+static struct rfail g_rf[36];                         /* persistent read failure of one mock file (g_files index): every read that overlaps [lo, hi) returns err */
 static _Atomic int g_max_chunk;                       /* 0 = unlimited bytes per call */
 static _Atomic long g_read_calls, g_write_calls, g_fsync_calls;
 static _Atomic int g_max_write_iovs;
@@ -354,6 +356,8 @@ static int mock_io(void *td, int fd, struct mock_uio *u, off_t off, int is_write
         (atomic_load(&g_burst_observe_file) < 0 || (f != NULL && f - g_files == atomic_load(&g_burst_observe_file))))
         atomic_store(&g_burst_reads_at_write, atomic_load(&g_read_calls));
     if (f == NULL) return 9;                               /* EBADF */
+    if (!is_write && g_rf[f - g_files].err && off < g_rf[f - g_files].hi && off + (long)u->uio_resid > g_rf[f - g_files].lo)
+        return g_rf[f - g_files].err;
     if (u->uio_segflg != 1) atomic_fetch_add(&g_segflg_bad, 1);
     if (err) return err;
     if (is_write && atomic_load(&g_log_events)) {
@@ -649,6 +653,7 @@ static int g_booted;
 static void reset_mocks(void)
 {
     memset(&g_inj_read, 0, sizeof(g_inj_read)); memset(&g_inj_write, 0, sizeof(g_inj_write)); memset(&g_inj_fsync, 0, sizeof(g_inj_fsync));
+    memset(g_rf, 0, sizeof(g_rf));
     atomic_store(&g_max_chunk, 0); atomic_store(&g_read_calls, 0); atomic_store(&g_write_calls, 0); atomic_store(&g_fsync_calls, 0);
     atomic_store(&g_max_write_iovs, 0);
     atomic_store(&g_fdrop_count, 0); atomic_store(&g_close_count, 0); atomic_store(&g_close_in_worker, 0); atomic_store(&g_close_wrong_td, 0); atomic_store(&g_install_wrong_td, 0); atomic_store(&g_finstall_count, 0);
@@ -739,10 +744,19 @@ static int blk_do(struct drv *d, uint32_t type, uint64_t sector, int ndata, void
 
 /* ---- tests ----------------------------------------------------------------------------------- */
 
+static char g_log[16384];                                   /* what the device printed (lkl_printf below) */
+
 static void t_negotiate_and_config(void)
 {
     struct drv d;
+    struct lkl_dev_file_counts fc0, fc1;
+    lkl_dev_file_counts(&fc0);
     CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
+    lkl_dev_file_counts(&fc1);
+    CHECK_EQ(fc1.part_open - fc0.part_open, 1);              /* one part descriptor installed ... */
+    CHECK_EQ(fc1.part_close - fc0.part_close, 0);
+    CHECK_EQ(fc1.part_ref - fc0.part_ref, 1);                /* ... from one fget reference, dropped after the install */
+    CHECK_EQ(fc1.part_unref - fc0.part_unref, 1);
     CHECK_EQ(d.id, 2);
     CHECK(strstr(lkl_dev_virtio_devs, " virtio_mmio.device=") != NULL);
     uint64_t cap = 0;
@@ -765,6 +779,19 @@ static void t_negotiate_and_config(void)
     CHECK_EQ(g_close_count, 1);                             /* kproc-table descriptor closed once ... */
     CHECK_EQ(g_close_wrong_td, 0);                          /* ... with a thread of the owning kproc, never the caller's */
     CHECK_EQ(g_bad_td, 0);
+    lkl_dev_file_counts(&fc1);
+    CHECK_EQ(fc1.part_open - fc0.part_open, fc1.part_close - fc0.part_close);   /* nothing left open ... */
+    CHECK_EQ(fc1.part_close - fc0.part_close, 1);
+    CHECK_EQ(fc1.part_ref - fc0.part_ref, fc1.part_unref - fc0.part_unref);     /* ... and no reference held */
+    {   /* the periodic line prints the same four counters */
+        char fields[160];
+        g_log[0] = 0;
+        lkl_dev_file_line();
+        snprintf(fields, sizeof(fields), "ps5: stats: host-files part_open=%llu part_close=%llu part_ref=%llu part_unref=%llu\n",
+                 (unsigned long long)fc1.part_open, (unsigned long long)fc1.part_close,
+                 (unsigned long long)fc1.part_ref, (unsigned long long)fc1.part_unref);
+        CHECK(strcmp(g_log, fields) == 0);
+    }
 }
 
 static void t_queue_depth(void)
@@ -1732,8 +1759,7 @@ static void t_flush_and_order(void)
     end();
 }
 
-/* the core log ring: kept so a test can read what the device printed */
-static char g_log[16384];
+/* the core log ring (g_log, declared with the tests): kept so a test can read what the device printed */
 int lkl_printf(const char *fmt, ...)
 {
     va_list ap;
@@ -2422,8 +2448,17 @@ static void t_add_failures(void)
     CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 1, &id), 9);
     g_fget_err = 0;
     CHECK_EQ(g_mem_outstanding, 0 + 0);                     /* nothing leaked (init allocates nothing) */
-    g_finstall_err = 24;                                    /* EMFILE: device torn down, fp reference dropped */
-    CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 1, &id), 24);
+    {
+        struct lkl_dev_file_counts a, b;
+        g_finstall_err = 24;                                    /* EMFILE: device torn down, fp reference dropped */
+        lkl_dev_file_counts(&a);
+        CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 1, &id), 24);
+        lkl_dev_file_counts(&b);
+        CHECK_EQ(b.part_open - a.part_open, 0);                 /* no descriptor was installed, so none was counted ... */
+        CHECK_EQ(b.part_close - a.part_close, 0);
+        CHECK_EQ(b.part_ref - a.part_ref, 1);                   /* ... and the fget reference taken was released exactly once */
+        CHECK_EQ(b.part_unref - a.part_unref, 1);
+    }
     g_finstall_err = 0;
     CHECK_EQ(g_mem_outstanding, 0);
     CHECK_EQ(g_threads_live, 0);
@@ -2558,17 +2593,24 @@ static void t_read_not_blocked_by_flush(void)
     end();
 }
 
-/* The first host error of a disk logs one line; later ones only count. */
+/* The first host error of a disk logs the one line; every distinct error also gets a detail line with its guest sector, and a failed read a probe line.  A repeat of an error
+ * already reported (same part, op, block, errno) is counted and summarised, not logged again. */
 static void t_host_error_log_once(void)
 {
     struct drv d;
     CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
     g_log[0] = 0;
-    g_inj_read = (struct inject){ .err = 5, .count = 2 };
+    g_inj_read = (struct inject){ .err = 5, .count = 1 };
     CHECK_EQ(io_one(&d, 0, 16), 1);
     CHECK(strstr(g_log, "ps5: blk host-error disk=vda part=0 op=read off=0x2000 len=0x1000 errno=5\n") != NULL);
+    CHECK(strstr(g_log, "ps5: blk hosterr disk=vda n=1 part=0 op=read off=0x2000 len=0x1000 errno=5 blk=0 sector=16 bsector=0\n") != NULL);
+    CHECK(strstr(g_log, "ps5: blk hostprobe disk=vda n=1 part=0 blk=0 off=0x0 retry=ok nb=-,-,ok,ok row=0/0 rowerr=0 failparts=-\n") != NULL);
+    g_inj_read = (struct inject){ .err = 5, .count = 1 };
     CHECK_EQ(io_one(&d, 0, 24), 1);                          /* counted, not logged again */
     CHECK_EQ(count_str(g_log, "blk host-error"), 1);
+    CHECK_EQ(count_str(g_log, "blk hosterr disk=vda n="), 1);
+    CHECK_EQ(count_str(g_log, "blk hostprobe"), 1);
+    CHECK(strstr(g_log, "ps5: blk hosterr disk=vda summary n=2 lines=1 suppressed=1\n") != NULL);
     CHECK_EQ(io_one(&d, 0, 16), 0);
     end();
 }
@@ -2582,12 +2624,86 @@ static void t_host_error_log_write_and_fsync(void)
     g_inj_write = (struct inject){ .err = 28, .count = 1 };
     CHECK_EQ(io_one(&d, T_FUA_WRITE, 20), 1);
     CHECK(strstr(g_log, "ps5: blk host-error disk=vda part=0 op=write off=0x0 len=0x10000 errno=28\n") != NULL);
+    CHECK(strstr(g_log, "ps5: blk hosterr disk=vda n=1 part=0 op=write off=0x0 len=0x10000 errno=28 blk=0 sector=0 bsector=0\n") != NULL);
+    CHECK_EQ(count_str(g_log, "blk hostprobe"), 0);          /* only a failed read is probed */
     end();
     CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
     g_log[0] = 0;
     g_inj_fsync = (struct inject){ .err = 5, .count = 1 };
     CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 1);
     CHECK(strstr(g_log, "ps5: blk host-error disk=vda part=0 op=fsync off=0x0 len=0x0 errno=5\n") != NULL);
+    CHECK(strstr(g_log, "ps5: blk hosterr disk=vda n=1 part=0 op=fsync off=- len=- errno=5 blk=- sector=- bsector=-\n") != NULL);
+    end();
+}
+
+/* On a striped disk a failed read names the guest sector of its (part, offset) by the stripe formula and the probe says which of the neighbouring blocks of the part and which
+ * parts of the same row fail too.  8 parts of 2 blocks, stripe 64 KiB: logical block 8*row + part. */
+static void t_host_error_probe_stripe(void)
+{
+    struct drv d;
+    begin_flush_striped(&d);
+    g_log[0] = 0;
+    g_rf[4 + 3] = (struct rfail){ 5, 0, 128 << 10 };                               /* part 3: both of its blocks */
+    g_rf[4 + 5] = (struct rfail){ 5, 0, 65536 };                                   /* part 5: its first block */
+    CHECK_EQ(io_one(&d, 0, 3 * 128 + 8), 1);                                       /* part 3, row 0, +4 KiB */
+    CHECK(strstr(g_log, "ps5: blk hosterr disk=vda n=1 part=3 op=read off=0x1000 len=0x1000 errno=5 blk=0 sector=392 bsector=384\n") != NULL);
+    CHECK(strstr(g_log, "ps5: blk hostprobe disk=vda n=1 part=3 blk=0 off=0x0 retry=e5 nb=-,-,e5,- row=1/7 rowerr=5 failparts=5\n") != NULL);
+    CHECK_EQ(io_one(&d, 0, 11 * 128 + 16), 1);                                     /* part 3, row 1 (logical block 11), +8 KiB */
+    CHECK(strstr(g_log, "ps5: blk hosterr disk=vda n=2 part=3 op=read off=0x12000 len=0x1000 errno=5 blk=1 sector=1424 bsector=1408\n") != NULL);
+    CHECK(strstr(g_log, "ps5: blk hostprobe disk=vda n=2 part=3 blk=1 off=0x10000 retry=e5 nb=-,e5,-,- row=0/7 rowerr=0 failparts=-\n") != NULL);
+    CHECK_EQ(io_one(&d, 0, 5 * 128), 1);                                           /* part 5, row 0: part 3 fails in its row */
+    CHECK(strstr(g_log, "ps5: blk hostprobe disk=vda n=3 part=5 blk=0 off=0x0 retry=e5 nb=-,-,ok,- row=1/7 rowerr=5 failparts=3\n") != NULL);
+    end();
+}
+
+/* Lines per disk are bounded: a repeat of a reported error only counts, and the suppressed count prints at powers of two. */
+static void t_host_error_budget(void)
+{
+    struct drv d;
+    begin_flush_striped(&d);
+    g_log[0] = 0;
+    g_rf[4 + 1] = (struct rfail){ 5, 0, 128 << 10 };
+    CHECK_EQ(io_one(&d, 0, 128 + 8), 1);                                           /* part 1, block 0 */
+    CHECK_EQ(io_one(&d, 0, 9 * 128 + 8), 1);                                       /* part 1, block 1 */
+    for (int i = 0; i < 20; i++)
+        CHECK_EQ(io_one(&d, 0, 128 + 8 + (i % 2) * 8 * 128), 1);                   /* repeats of the two */
+    CHECK_EQ(count_str(g_log, "blk hosterr disk=vda n="), 2);
+    CHECK_EQ(count_str(g_log, "blk hostprobe"), 2);
+    CHECK(strstr(g_log, "summary n=3 lines=2 suppressed=1\n") != NULL);
+    CHECK(strstr(g_log, "summary n=4 lines=2 suppressed=2\n") != NULL);
+    CHECK(strstr(g_log, "summary n=6 lines=2 suppressed=4\n") != NULL);
+    CHECK(strstr(g_log, "summary n=10 lines=2 suppressed=8\n") != NULL);
+    CHECK(strstr(g_log, "summary n=18 lines=2 suppressed=16\n") != NULL);
+    CHECK(strstr(g_log, "suppressed=32\n") == NULL);
+    end();
+}
+
+/* A whole row failing names every failing part, in order, joined by '+'. */
+static void t_host_error_probe_row_all(void)
+{
+    struct drv d;
+    begin_flush_striped(&d);
+    g_log[0] = 0;
+    for (int p = 0; p < FL_PARTS; p++)
+        g_rf[4 + p] = (struct rfail){ 5, 0, 65536 };
+    CHECK_EQ(io_one(&d, 0, 8), 1);                                                 /* part 0, row 0 */
+    CHECK(strstr(g_log, "ps5: blk hostprobe disk=vda n=1 part=0 blk=0 off=0x0 retry=e5 nb=-,-,ok,- row=7/7 rowerr=5 failparts=1+2+3+4+5+6+7\n") != NULL);
+    end();
+}
+
+/* At most FILE_PROBE_RUNS (16) probes per disk and boot, however many distinct errors there are; every distinct error still gets its detail line (here the same block fails
+ * with 20 different errnos). */
+static void t_host_error_probe_cap(void)
+{
+    struct drv d;
+    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
+    g_log[0] = 0;
+    for (int i = 0; i < 20; i++) {
+        g_inj_read = (struct inject){ .err = 10 + i, .count = 1000000 };
+        CHECK_EQ(io_one(&d, 0, 16), 1);
+    }
+    CHECK_EQ(count_str(g_log, "blk hosterr disk=vda n="), 20);
+    CHECK_EQ(count_str(g_log, "blk hostprobe"), 16);
     end();
 }
 
@@ -3478,6 +3594,10 @@ int main(void)
     t_host_error_log_write_and_fsync();
     t_host_error_log_eof();
     t_host_error_log_names_part();
+    t_host_error_probe_stripe();
+    t_host_error_budget();
+    t_host_error_probe_row_all();
+    t_host_error_probe_cap();
     t_wide_stripe_fanout();
     t_wide_stripes_preserve_short_read();
     t_halt_during_fanned_read();

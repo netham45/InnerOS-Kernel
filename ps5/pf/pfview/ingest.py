@@ -326,6 +326,9 @@ def session_events(info, sess, clock):
         for prefix, order, text, _ in mlog.errors:
             if sess.launch['order'] < order < hi:
                 out.append((conv(prefix), 'prefix', 'manager-error', 'manager', text))
+        for prefix, order, text, _ in mlog.hosterr_maps:
+            if sess.launch['order'] < order < hi:
+                out.append((conv(prefix), 'prefix', 'hosterr-map', 'manager', text))
     out.append((conv(sess.end_prefix_ms_lo), 'prefix', 'session-end', 'ingest',
                 '%s; %s' % (sess.end_class, '; '.join(sess.end_evidence) or 'no end evidence')))
     return out

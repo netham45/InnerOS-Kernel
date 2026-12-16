@@ -110,6 +110,68 @@ class InvalAndFutexFamilies(unittest.TestCase):
         self.assertEqual(p[('ps5: fastfx', '', 'hits')][0][1], 7)
 
 
+class DescriptorFamilies(unittest.TestCase):
+    """The open-descriptor lines: compositor and manager own-fds (compositor/src/fd_census.c, manager/src/fd_census.c) and the core's host-files/host-sockets."""
+
+    OWN = ('own-fds status=0 total=%s vnode=%s socket=4 pipe=2 kqueue=2 shm=1 other=2 special=3 vnode_paths=4 nofile_soft=4096')
+
+    def test_compositor_own_fds(self):
+        tp = parser()
+        tp.feed_line('main', 1000, 'ps5wl-compositor: [../../../compositor/src/session_ps5.c:1712] host-memory: ' + self.OWN % (19, 8))
+        tp.feed_line('main', 1000, 'ps5wl-compositor: [../../../compositor/src/session_ps5.c:1713] host-memory: own-fds vnode-top rank=1 count=3 path=/data/a')
+        tp.feed_line('main', 1000, 'ps5wl-compositor: [../../../compositor/src/session_ps5.c:1713] host-memory: own-fds vnode-top rank=2 count=3 path=/tmp/with_space_eq')
+        p, tab = pts(tp)
+        self.assertEqual(p[('host-memory: own-fds', '', 'total')][0][1], 19)
+        self.assertEqual(p[('host-memory: own-fds', '', 'vnode')][0][1], 8)
+        self.assertEqual(p[('host-memory: own-fds', '', 'nofile_soft')][0][1], 4096)
+        self.assertEqual(p[('host-memory: own-fds', '', 'special')][0][1], 3)
+        self.assertEqual(p[('host-memory: own-fds vnode-top', 'rank=1', 'count')][0][1], 3)
+        self.assertEqual(p[('host-memory: own-fds vnode-top', 'rank=2', 'count')][0][1], 3)
+        self.assertEqual({k[2] for k in p if k[0] == 'host-memory: own-fds vnode-top'}, {'count'})   # the path is a label, not a series
+        self.assertEqual(tp.undeclared, {})
+        self.assertEqual(tp.heur_fields, {})
+        rows = {(r[1], r[2], r[3]): r for r in tab.values()}
+        self.assertEqual(rows[('host-memory: own-fds', '', 'total')][4], 'gauge')
+
+    def test_manager_own_fds_through_the_relay_transport(self):
+        tp = parser()
+        # the PC collector relays "[epoch ms] manager info: text": the transport prefix is stripped, the family prefix stays
+        tp.feed_line('main', 1000, '[1765800000000 ms] manager info: manager: ' + self.OWN % (19, 8))
+        tp.feed_line('main', 1000, '[1765800000001 ms] manager info: manager: own-fds vnode-top rank=1 count=3 path=/data/a')
+        tp.feed_line('main', 1000, '[1765800000002 ms] manager info: manager: own-fds status=12 required=123456')
+        p, _ = pts(tp)
+        self.assertEqual(p[('manager: own-fds', '', 'total')][0][1], 19)
+        self.assertEqual(p[('manager: own-fds', '', 'status')][1][1], 12)
+        self.assertEqual(p[('manager: own-fds', '', 'required')][0][1], 123456)
+        self.assertEqual(p[('manager: own-fds vnode-top', 'rank=1', 'count')][0][1], 3)
+        self.assertEqual(tp.undeclared, {})
+        self.assertEqual(FAM.FamilyTable().by_prefix['manager: own-fds'].rule, 'mgr15')
+        self.assertEqual(FAM.RULES['mgr15'].period_s, 15.0)
+
+    def test_own_fds_do_not_shadow_the_other_host_memory_families(self):
+        tab = FAM.FamilyTable()
+        self.assertEqual(tab.lookup('host-memory: own-fds vnode-top rank=1 count=1 path=-').prefix, 'host-memory: own-fds vnode-top')
+        self.assertEqual(tab.lookup('host-memory: own-fds status=0 total=1').prefix, 'host-memory: own-fds')
+        self.assertEqual(tab.lookup('host-memory: own-vmmap status=0 regions=1').prefix, 'host-memory: own-vmmap')
+        self.assertEqual(tab.lookup('host-memory: own-threads status=0 pid=1 live=2 returned=3').prefix, 'host-memory: own-threads')
+        self.assertEqual(tab.lookup('host-memory: allocator=mallctl_optional mallctl_rc=0').prefix, 'host-memory:')
+
+    def test_core_host_files_and_sockets(self):
+        tp = parser()
+        tp.feed_line('main', 1000, PRE + 'ps5: stats: host-files part_open=16 part_close=0 part_ref=16 part_unref=16')
+        tp.feed_line('main', 1000, PRE + 'ps5: stats: host-sockets live=3 peak=9 limit=4096 slot_full=0 native_fd_full=0 opened=40 closed=37')
+        p, tab = pts(tp)
+        for field, value in (('part_open', 16), ('part_close', 0), ('part_ref', 16), ('part_unref', 16)):
+            self.assertEqual(p[('ps5: stats: host-files', '', field)][0][1], value)
+        self.assertEqual(p[('ps5: stats: host-sockets', '', 'opened')][0][1], 40)
+        self.assertEqual(p[('ps5: stats: host-sockets', '', 'closed')][0][1], 37)
+        self.assertEqual(p[('ps5: stats: host-sockets', '', 'live')][0][1], 3)
+        rows = {(r[1], r[2], r[3]): r for r in tab.values()}
+        self.assertEqual(rows[('ps5: stats: host-files', '', 'part_open')][4], 'counter')
+        self.assertEqual(rows[('ps5: stats: host-sockets', '', 'closed')][4], 'counter')
+        self.assertEqual(tp.undeclared, {})
+
+
 class IntervalVsDuration(unittest.TestCase):
     def test_sc_window(self):
         tp = parser()
@@ -259,6 +321,42 @@ class MirrorRecovery(unittest.TestCase):
             tp.feed_line('main', 0, PRE + 'ps5: wq overflow run=0 rows=1')
 
 
+class HostErrorFamilies(unittest.TestCase):
+    """core/dev/dev_blk_file.c `blk host-error / hosterr / hostprobe` and manager/src/hosterr.c `hosterr-map` (formats as the producers print them)."""
+
+    def test_core_lines_are_series_and_events(self):
+        tp = parser()
+        feed = [
+            'ps5: blk host-error disk=vda part=3 op=read off=0x1000 len=0x1000 errno=5',
+            'ps5: blk hosterr disk=vda n=1 part=3 op=read off=0x1000 len=0x1000 errno=5 blk=0 sector=392 bsector=384',
+            'ps5: blk hostprobe disk=vda n=1 part=3 blk=0 off=0x0 retry=e5 nb=-,-,e5,- row=1/7 rowerr=5 failparts=5+6',
+            'ps5: blk hosterr disk=vda n=9 part=0 op=fsync off=- len=- errno=5 blk=- sector=- bsector=-',
+            'ps5: blk hosterr disk=vda summary n=9 lines=2 suppressed=4',
+        ]
+        for i, ln in enumerate(feed):
+            tp.feed_line('main', 1000 + i, PRE + ln)
+        self.assertEqual([e[2] for e in tp.drain_events()], ['host-error'] * 5)
+        got, _ = pts(tp)
+        k = 'disk=vda,op=read'
+        self.assertEqual(got[('ps5: blk hosterr', k, 'sector')][0][1], 392)
+        self.assertEqual(got[('ps5: blk hosterr', k, 'bsector')][0][1], 384)
+        self.assertEqual(got[('ps5: blk hosterr', k, 'off')][0][1], 0x1000)
+        self.assertEqual(got[('ps5: blk hosterr', 'disk=vda', 'suppressed')][0][1], 4)
+        self.assertEqual(got[('ps5: blk hostprobe', 'disk=vda', 'row.fail')][0][1], 1)
+        self.assertEqual(got[('ps5: blk hostprobe', 'disk=vda', 'row.probed')][0][1], 7)
+        self.assertEqual(got[('ps5: blk hostprobe', 'disk=vda', 'rowerr')][0][1], 5)
+        self.assertFalse(tp.undeclared)
+        self.assertFalse(tp.unmatched)
+
+    def test_manager_map_line(self):
+        from pfview import provenance as PROV
+        m = PROV.ManagerLog.parse([
+            b'[100 ms] manager: hosterr-map disk=vda part=3 file=/d/root/set-0/part-3.img off=0x1000 blk=0 state=hole nb=-2:-,-1:-,+1:H,+2:H row=HHDHHHHH st_blocks=1 st_size=262144 seek_errno=0\n',
+            b'[101 ms] manager: hosterr-map disk=vda part=9 off=0x0 state=unmapped-part (no part file registered for it)\n'])
+        self.assertEqual([x[2].split()[2] for x in m.hosterr_maps], ['part=3', 'part=9'])
+        self.assertEqual(m.errors, [])
+
+
 class Events(unittest.TestCase):
     def test_classes(self):
         tp = parser()
@@ -319,8 +417,10 @@ class Formats(unittest.TestCase):
             hits = [f for f in fmts if core in f.text or core.replace(' n/cyc', ' n/cyc') in f.text]
             if not hits:
                 missing.append(pref)
-        # a few families are rendered through helper snprintf pieces; none of the declared ones may be unknown to the code
-        self.assertLessEqual(len(missing), 8, missing)
+        # a few families are rendered through helper snprintf pieces; none of the declared ones may be unknown to the code.  Invisible to the harvester by construction, so always "missing":
+        # the five `ps5: fx <group>` prefixes (core/target/ps5/ps5_prof.c prints the group through `%s`), `host-memory: own-fds` and `... own-fds vnode-top` (compositor/src/fd_census.c
+        # prints its prefix through `%s`), the two `manager: own-fds` ones (the manager repo is not harvested), plus three older ones: 12.  Any further unknown family still fails.
+        self.assertLessEqual(len(missing), 12, missing)
 
 
 # ---- integration on s110 (kvmhost) ---------------------------------------------------------------------------------

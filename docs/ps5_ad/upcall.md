@@ -44,7 +44,7 @@ same table check (`0x5348c9 cmp rcx,0xa4`; `lea rdx,[rip-0x27d210]` at `0x534879
 
 ### Records (static table, `PS5_FDNET_UPCALL_RECORDS` = 16,384 × 32 bytes = 512 KiB BSS)
 
-Worst case of the core: host sockets 4,096 × 2, bridge 64 × 2, relay 32, and ICMP 1 = 8,353 records. The host-socket registry grows in 64-slot chunks and stops at 4,096 or at the native descriptor limit, whichever comes first. `ps5: stats: host-sockets` captures live and peak occupancy plus separate counters for registry exhaustion and native `EMFILE`/`ENFILE`.
+Worst case of the core: host sockets 4,096 × 2, bridge 64 × 2, relay 32, and ICMP 1 = 8,353 records. The host-socket registry grows in 64-slot chunks and stops at 4,096 or at the native descriptor limit, whichever comes first. `ps5: stats: host-sockets` captures live and peak occupancy, separate counters for registry exhaustion and native `EMFILE`/`ENFILE`, and cumulative `opened` (created + accepted) and `closed` sockets: a leak is a growing `opened - closed` beyond `live`. `ps5: stats: host-files part_open= part_close= part_ref= part_unref=` does the same for the disk part files the block backend installs into the kproc table (`dev_blk_file.c`: `part_open`/`part_close` descriptors, `part_ref`/`part_unref` the BOOT `fget` references); it prints once a part was opened.
 `{fn, arg, so, gen:u32, which:u32}`. `gen` = lifetime << 2 | state, state 0 free, 1 armed, 3 being released.
 * **Claim**: lock-free, one compare-and-swap free -> armed, `so` still 0 (nobody can match it); **publish**: `fn`, `arg`, `which`, then a release store of `so`. Full table: `soupcall_set` unlocks, counts `upcall_full`, writes ONE ring line, stores nothing (an
   armed buffer being re-armed keeps its old arming).

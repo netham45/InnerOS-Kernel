@@ -2759,7 +2759,7 @@ void
 lkl_net_socket_line(void)
 {
     lkl_u32 live, peak;
-    lkl_u64 slot_full, native_fd_full;
+    lkl_u64 slot_full, native_fd_full, opened, closed;
 
     if (!__atomic_load_n(&N.up, __ATOMIC_ACQUIRE))
         return;
@@ -2767,8 +2767,11 @@ lkl_net_socket_line(void)
     peak = __atomic_load_n(&N.st.sockets_peak, __ATOMIC_RELAXED);
     slot_full = __atomic_load_n(&N.st.slots_full, __ATOMIC_RELAXED);
     native_fd_full = __atomic_load_n(&N.st.native_fd_full, __ATOMIC_RELAXED);
-    lkl_printf("ps5: stats: host-sockets live=%u peak=%u limit=%u slot_full=%llu native_fd_full=%llu\n",
-        live, peak, (unsigned)SOCK_LIMIT, (unsigned long long)slot_full, (unsigned long long)native_fd_full);
+    opened = __atomic_load_n(&N.st.created, __ATOMIC_RELAXED) + __atomic_load_n(&N.st.accepted, __ATOMIC_RELAXED);   /* a growing opened - closed is a leak */
+    closed = __atomic_load_n(&N.st.closed, __ATOMIC_RELAXED);
+    lkl_printf("ps5: stats: host-sockets live=%u peak=%u limit=%u slot_full=%llu native_fd_full=%llu opened=%llu closed=%llu\n",
+        live, peak, (unsigned)SOCK_LIMIT, (unsigned long long)slot_full, (unsigned long long)native_fd_full,
+        (unsigned long long)opened, (unsigned long long)closed);
 }
 
 static int

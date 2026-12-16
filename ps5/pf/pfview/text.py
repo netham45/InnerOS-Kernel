@@ -177,7 +177,9 @@ EVENT_RULES = [   # (compiled regex on the normalized text, class)
     (re.compile(r'^ps5: gpuhang'), 'gpuhang'),
     (re.compile(r'^fatal:|FATAL:|\bPANIC\b|segfault at'), 'crash'),
     (re.compile(r'^gpud transfer \w+ failed|^stderr: MESA: error|^gpud Venus producer admission failed|^vtest sync-trace .*(rejected|refuse)'), 'renderer-error'),
+    (re.compile(r'^ps5: blk host-error '), 'host-error'),       # core/dev/dev_blk_file.c file_host_error: the first host file error of a disk
 ]
+HOSTERR_FAMILIES = ('ps5: blk hosterr', 'ps5: blk hostprobe')   # core/dev/dev_blk_file.c file_error_report / file_probe
 RX_CRASH_JOURNAL = re.compile(r'coredump|drkonqi|dumped core|segfault|Kernel panic|general protection|Oops:|BUG:', re.I)
 RX_LAPPED = re.compile(r'^ps5log: client lapped, lost (\d+) lines')
 
@@ -480,6 +482,8 @@ class TextParser:
                 return
         fam = self.fams.lookup(text)
         if fam is not None:
+            if fam.prefix in HOSTERR_FAMILIES:        # the detail and probe lines are series and also events (their text carries the part/offset/probe words)
+                self._emit_event(t, tsrc, 'host-error', source, text)
             self._family_line(fam, text, t, src, source, clipped)
             return
         self._learn_facts(text)

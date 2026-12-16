@@ -26,11 +26,25 @@ extern int lkl_printf(const char *fmt, ...);        /* the core log ring (host_l
 
 #define FILE_UIO_BYTES 128
 
+/* Descriptor lifecycle of the part files (the periodic `ps5: stats: host-files` line, lkl_dev_file_line).  Cumulative since the core was loaded, across disks and boots: a
+ * leak is a growing difference.  open/close: descriptors in the kproc "lkl" table (finstall in file_open / kern_close in file_close or in file_open's unwinding).
+ * ref/unref: the BOOT fget references of the parts (taken in lkl_dev_blk_add_file, dropped in file_open after the install or in file_release). */
+static struct {
+    u64 open, close, ref, unref;
+} file_fds;
+
 /* BFS, Sony's filesystem under /user, stores a file in 64 KiB blocks.  A host write that is smaller than a block or not aligned to one makes BFS read the old block from the SSD
  * (a synchronous round trip through the single-threaded IOD pipeline, about 0.7 ms) and, in a hole, allocate it and flush metadata (more round trips).  Every host write
  * therefore covers whole blocks aligned to 64 KiB in its part file (docs/PS5_BLK_WRITEBACK.md "Whole-block host writes").  A stripe is a multiple of 64 KiB and starts at a
  * multiple of its size inside the part file, so a logical 64 KiB block is exactly one file block. */
 #define FILE_BLOCK_BYTES DEV_BLK_BFS_BLOCK_BYTES
+/* Error reporting (file_error_report).  Distinct errors remembered so a retrying guest does not repeat a line; lines per disk and boot; failed reads probed per disk and boot
+ * (each probe is 5 + parts - 1 block reads); neighbours read on each side of a failed block; failing parts named in a probe line. */
+#define FILE_ERR_KEYS 64u
+#define FILE_ERR_LINES 256u
+#define FILE_PROBE_RUNS 16u
+#define FILE_PROBE_NB 2u
+#define FILE_PROBE_FAILPARTS 8u     /* a probe line must stay under the 199 bytes lkl_printf keeps */
 /* Block images kept per disk.  The root write-back ring is 4 MiB, i.e. at most 64 distinct 64 KiB blocks of acknowledged data wait in it; the hot partial-block
  * writers (ext4 journal head, bitmaps, inode tables, directory blocks) rewrite the same few of them.  64 images (4 MiB) cover that whole working set, so a block that was
  * just written is not read back again to take its next 4 KiB, and the memory is bounded by the same figure as the ring. */
@@ -110,6 +124,10 @@ struct file_ctx {
 #if DEV_BLK_PROFILE
     struct dev_blk_profile *profile;
 #endif
+    /* Per-error report (file_error_report): the distinct errors seen lately, the line budget and the single probe buffer.  All lock-free: a race can only print a duplicate line. */
+    u64 err_key[FILE_ERR_KEYS];
+    u32 err_head, err_lines, err_suppressed, probe_runs, probe_busy;
+    u8 *probe_buf;               /* FILE_BLOCK_BYTES, used by the one probe run at a time */
 };
 
 /* ---- uio access through the kabi table -------------------------------------------- */
@@ -135,18 +153,21 @@ file_health_bind(void *ctx, struct dev_blk_health *health)
 {
     ((struct file_ctx *)ctx)->health = health;
 }
+/* A host call failed, or a transfer fell short and cannot complete. The first error of the disk logs the one line the earlier tooling reads; every distinct error also gets a
+ * `blk hosterr` detail line, and a failed read a `blk hostprobe` line (file_error_report).  `off` is part-relative; `error` is the FreeBSD errno. */
+static void file_error_report(struct file_ctx *c, u32 part, const char *op, u64 off, u64 len, int error, u32 n);
 
-/* A host call failed, or a transfer fell short and cannot complete. The first error of the disk logs one line;
- * later ones only count (the count is in the blkdiag lines). `off` is part-relative; `error` is the FreeBSD errno. */
 static void
 file_host_error(struct file_ctx *c, u32 part, const char *op, u64 off, u64 len, int error)
 {
     struct dev_blk_health *h = c->health;
+    const u32 n = __atomic_fetch_add(&h->errors, 1, __ATOMIC_SEQ_CST) + 1;
 
-    if (__atomic_fetch_add(&h->errors, 1, __ATOMIC_SEQ_CST) == 0)
+    if (n == 1)
         lkl_printf("ps5: blk host-error disk=vd%c part=%u op=%s off=0x%llx len=0x%llx errno=%d\n",
                    (int)('a' + h->unit), part, op, (unsigned long long)off,
                    (unsigned long long)len, error);
+    file_error_report(c, part, op, off, len, error, n);
 }
 
 #if DEV_BLK_PROFILE
@@ -738,6 +759,222 @@ file_part_off(void *ctx, u64 offset)
     return poff;
 }
 
+/* ---- error report and probe ----------------------------------------------------------------------- */
+
+/* Guest byte offset of byte `poff` of part file `part`: the inverse of file_locate.  ~0 when the part or offset lies outside the geometry. */
+static u64
+file_logical_of(const struct file_ctx *c, u32 part, u64 poff)
+{
+    if (c->nsets == 0)
+        return part == 0 && poff < c->capacity ? poff : ~0ull;
+    for (u32 s = 0; s < c->nsets; s++) {
+        const struct file_set *st = &c->sets[s];
+        u64 start, local;
+
+        if (part < st->first || part - st->first >= st->parts)
+            continue;
+        start = s ? c->sets[s - 1].end : 0;
+        local = ((poff / st->stripe_bytes) * st->parts + (part - st->first)) * st->stripe_bytes + poff % st->stripe_bytes;
+        return start + local < st->end ? start + local : ~0ull;
+    }
+    return ~0ull;
+}
+
+static u32
+file_dec(char *b, u32 n, u32 v)
+{
+    char t[10];
+    u32 k = 0;
+
+    do {
+        t[k++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v != 0);
+    while (k != 0)
+        b[n++] = t[--k];
+    return n;
+}
+
+/* A probe result as a word: "ok", "-" (not probed: outside the file) or "e<errno>".  `buf` needs 12 bytes. */
+static const char *
+file_probe_text(char *buf, int r)
+{
+    u32 n;
+
+    if (r == 0)
+        return "ok";
+    if (r < 0)
+        return "-";
+    buf[0] = 'e';
+    n = file_dec(buf, 1, (u32)r);
+    buf[n] = 0;
+    return buf;
+}
+
+/* One block-sized read of a part file for diagnosis: no logging, no counters.  0 = read, a FreeBSD errno = failed, -1 = nothing to read there (outside the part file).
+ * Runs on the blk worker that met the error, after it. */
+static int
+file_probe_read(struct file_ctx *c, u32 part, u64 off)
+{
+    const struct file_part *p = &c->part[part];
+    unsigned long long uio_mem[FILE_UIO_BYTES / 8];
+    struct dev_iovec iov;
+    const struct lkl_kabi *k = dev_kabi;
+    void *td = dev_curthread();
+    u64 len, done = 0;
+    int error = 0;
+
+    if (p->kfd < 0 || off >= p->size)
+        return -1;
+    len = p->size - off < FILE_BLOCK_BYTES ? p->size - off : FILE_BLOCK_BYTES;
+    iov.iov_base = c->probe_buf;
+    iov.iov_len = (unsigned long)len;
+    dev_memset(uio_mem, 0, sizeof(uio_mem));
+    uio_put_ptr(uio_mem, k->uio_uio_iov, &iov);
+    uio_put_i32(uio_mem, k->uio_uio_iovcnt, 1);
+    uio_put_i64(uio_mem, k->uio_uio_resid, (lkl_s64)len);
+    uio_put_i32(uio_mem, k->uio_uio_segflg, (int)k->k_UIO_SYSSPACE);
+    uio_put_ptr(uio_mem, k->uio_uio_td, td);
+    for (u32 tries = 0; done < len && tries < 8; tries++) {
+        const lkl_s64 before = uio_get_i64(uio_mem, k->uio_uio_resid);
+        lkl_s64 resid;
+        int hw;
+
+        uio_put_i64(uio_mem, k->uio_uio_offset, (lkl_s64)(off + done));
+        hw = lkl_hw_enter(LKL_HW_READ, td);
+        error = DK(kern_preadv)(td, p->kfd, uio_mem, (lkl_s64)(off + done));
+        lkl_hw_leave(hw);
+        resid = uio_get_i64(uio_mem, k->uio_uio_resid);
+        if (resid < 0 || resid > before)
+            return DEV_B_EINVAL;
+        done += (u64)(before - resid);
+        if ((error == DEV_B_EINTR || error == DEV_B_ERESTART) && resid != before)
+            error = 0;
+        if (error == DEV_B_EINTR || error == DEV_B_ERESTART)
+            continue;
+        if (error != 0)
+            return error;
+        if (resid == 0)
+            return 0;
+        if (resid == before)
+            return 5;                   /* end of file inside the part: the same EIO the data path reports */
+    }
+    return done == len ? 0 : (error != 0 ? error : 5);
+}
+
+/* After a failed read: read the same 64 KiB block again, FILE_PROBE_NB blocks on each side of it in the same part, and the block at the same offset of every other part of its
+ * set (the same row of the stripe), and log which of them fail.  A block that fails alone, a run of neighbours, or one row of the stripe each point at a different layer. */
+static void
+file_probe(struct file_ctx *c, u32 part, u64 off, u32 n)
+{
+    static const int step[2 * FILE_PROBE_NB] = { -2, -1, 1, 2 };
+    const u64 blk = off & ~(u64)(FILE_BLOCK_BYTES - 1);
+    char text[2 * FILE_PROBE_NB + 1][12], failparts[4 * FILE_PROBE_FAILPARTS + 4];
+    const char *nbw[2 * FILE_PROBE_NB];
+    u32 first = 0, parts = 0, rowed = 0, rowfail = 0, fp = 0, nfp = 0;
+    int retry, rowerr = 0;
+    unsigned expect = 0;
+
+    if (c->probe_buf == NULL ||
+        !__atomic_compare_exchange_n(&c->probe_busy, &expect, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return;
+    if (__atomic_fetch_add(&c->probe_runs, 1, __ATOMIC_RELAXED) >= FILE_PROBE_RUNS) {
+        __atomic_store_n(&c->probe_busy, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    retry = file_probe_read(c, part, blk);
+    for (u32 i = 0; i < 2 * FILE_PROBE_NB; i++) {
+        const int d = step[i];
+        const u64 back = (u64)(d < 0 ? -d : d) * FILE_BLOCK_BYTES;
+        const int r = d < 0 && blk < back ? -1 : file_probe_read(c, part, d < 0 ? blk - back : blk + back);
+
+        nbw[i] = file_probe_text(text[i + 1], r);
+    }
+    if (c->nsets != 0) {
+        for (u32 s = 0; s < c->nsets; s++)
+            if (part >= c->sets[s].first && part - c->sets[s].first < c->sets[s].parts) {
+                first = c->sets[s].first;
+                parts = c->sets[s].parts;
+            }
+        for (u32 q = first; q < first + parts; q++) {
+            int r;
+
+            if (q == part)
+                continue;
+            r = file_probe_read(c, q, blk);
+            if (r < 0)
+                continue;
+            rowed++;
+            if (r != 0) {
+                rowfail++;
+                if (rowerr == 0)
+                    rowerr = r;
+                if (nfp < FILE_PROBE_FAILPARTS) {
+                    if (nfp++ != 0)
+                        failparts[fp++] = '+';
+                    fp = file_dec(failparts, fp, q);
+                }
+            }
+        }
+    }
+    if (fp == 0)
+        failparts[fp++] = '-';
+    failparts[fp] = 0;
+    lkl_printf("ps5: blk hostprobe disk=vd%c n=%u part=%u blk=%llu off=0x%llx retry=%s nb=%s,%s,%s,%s row=%u/%u rowerr=%d failparts=%s\n",
+               (int)('a' + c->health->unit), n, part, (unsigned long long)(blk / FILE_BLOCK_BYTES), (unsigned long long)blk,
+               file_probe_text(text[0], retry), nbw[0], nbw[1], nbw[2], nbw[3], rowfail, rowed, rowerr, failparts);
+    __atomic_store_n(&c->probe_busy, 0u, __ATOMIC_RELEASE);
+}
+
+/* The detail line of a host error and, for a read, its probe.  A retrying guest repeats the same failure: an error already reported lately (same part, op, block and errno) is
+ * counted, not logged, and the suppressed count prints at 1, 2, 4, 8 ...; at most FILE_ERR_LINES lines per disk and boot. */
+static void
+file_error_report(struct file_ctx *c, u32 part, const char *op, u64 off, u64 len, int error, u32 n)
+{
+    const int is_read = op[0] == 'r';
+    const int has_off = op[0] != 'f';                           /* fsync has no offset */
+    const u64 blk = has_off ? off / FILE_BLOCK_BYTES : 0;
+    const u64 key = (blk & 0xfffffffffull) | ((u64)(part & 0xff) << 36) | ((u64)(is_read ? 1 : has_off ? 2 : 3) << 44) |
+                    ((u64)(error & 0xff) << 48) | (1ull << 63);
+    int fresh = 1;
+
+    for (u32 i = 0; i < FILE_ERR_KEYS; i++)
+        if (__atomic_load_n(&c->err_key[i], __ATOMIC_RELAXED) == key)
+            fresh = 0;
+    if (fresh) {
+        __atomic_store_n(&c->err_key[__atomic_fetch_add(&c->err_head, 1, __ATOMIC_RELAXED) % FILE_ERR_KEYS], key, __ATOMIC_RELAXED);
+        fresh = __atomic_fetch_add(&c->err_lines, 1, __ATOMIC_RELAXED) < FILE_ERR_LINES;
+    }
+    if (!fresh) {
+        const u32 sup = __atomic_add_fetch(&c->err_suppressed, 1, __ATOMIC_RELAXED);
+
+        if ((sup & (sup - 1)) == 0)
+            lkl_printf("ps5: blk hosterr disk=vd%c summary n=%u lines=%u suppressed=%u\n",
+                       (int)('a' + c->health->unit), n,
+                       (u32)__atomic_load_n(&c->err_lines, __ATOMIC_RELAXED) < FILE_ERR_LINES ?
+                       (u32)__atomic_load_n(&c->err_lines, __ATOMIC_RELAXED) : FILE_ERR_LINES, sup);
+        return;
+    }
+    if (has_off) {
+        const u64 lg = file_logical_of(c, part, off), bl = file_logical_of(c, part, blk * FILE_BLOCK_BYTES);
+
+        if (lg != ~0ull && bl != ~0ull) {
+            lkl_printf("ps5: blk hosterr disk=vd%c n=%u part=%u op=%s off=0x%llx len=0x%llx errno=%d blk=%llu sector=%llu bsector=%llu\n",
+                       (int)('a' + c->health->unit), n, part, op, (unsigned long long)off, (unsigned long long)len, error,
+                       (unsigned long long)blk, (unsigned long long)(lg / 512), (unsigned long long)(bl / 512));
+        } else {
+            lkl_printf("ps5: blk hosterr disk=vd%c n=%u part=%u op=%s off=0x%llx len=0x%llx errno=%d blk=%llu sector=- bsector=-\n",
+                       (int)('a' + c->health->unit), n, part, op, (unsigned long long)off, (unsigned long long)len, error,
+                       (unsigned long long)blk);
+        }
+    } else {
+        lkl_printf("ps5: blk hosterr disk=vd%c n=%u part=%u op=%s off=- len=- errno=%d blk=- sector=- bsector=-\n",
+                   (int)('a' + c->health->unit), n, part, op, error);
+    }
+    if (is_read)
+        file_probe(c, part, off, n);
+}
+
 /* A guest request may cross stripe or grow-set boundaries. Split at the
  * persisted unit of each set without copying payloads or modifying the
  * caller's iovecs; one disk queue still orders all the parts. */
@@ -964,12 +1201,15 @@ file_open(void *ctx)
         if (error != 0) {
             for (u32 j = 0; j < i; j++) {
                 (void)DK(kern_close)(dev_curthread(), c->part[j].kfd);
+                DEV_ATOMIC_ADD(&file_fds.close, 1);
                 c->part[j].kfd = -1;
             }
             return error;
         }
+        DEV_ATOMIC_ADD(&file_fds.open, 1);
         c->part[i].kfd = kfd;
         (void)DK(fdrop)(c->part[i].fp, dev_curthread());
+        DEV_ATOMIC_ADD(&file_fds.unref, 1);
         c->part[i].fp = NULL;
     }
     return 0;
@@ -985,6 +1225,7 @@ file_close(void *ctx)
     for (u32 i = 0; i < c->nparts; i++) {
         if (c->part[i].kfd >= 0) {
             (void)DK(kern_close)(dev_curthread(), c->part[i].kfd);
+            DEV_ATOMIC_ADD(&file_fds.close, 1);
             c->part[i].kfd = -1;
         }
     }
@@ -996,12 +1237,38 @@ file_release(void *ctx)
     struct file_ctx *c = ctx;
 
     for (u32 i = 0; i < c->nparts; i++)
-        if (c->part[i].fp != NULL)
+        if (c->part[i].fp != NULL) {
             (void)DK(fdrop)(c->part[i].fp, dev_curthread());
+            DEV_ATOMIC_ADD(&file_fds.unref, 1);
+        }
     if (c->lock != NULL)
         lkl_host_hlock_free(c->lock);
+    dev_free(c->probe_buf);
     dev_free(c->data);
     dev_free(c);
+}
+
+void
+lkl_dev_file_counts(struct lkl_dev_file_counts *out)
+{
+    out->part_open = DEV_ATOMIC_LOAD(&file_fds.open);
+    out->part_close = DEV_ATOMIC_LOAD(&file_fds.close);
+    out->part_ref = DEV_ATOMIC_LOAD(&file_fds.ref);
+    out->part_unref = DEV_ATOMIC_LOAD(&file_fds.unref);
+}
+
+/* The periodic `ps5: stats: host-files` ring line (core/target/ps5 lkl_target_stats_line); silent until a part file was ever opened. */
+void
+lkl_dev_file_line(void)
+{
+    struct lkl_dev_file_counts n;
+
+    lkl_dev_file_counts(&n);
+    if (n.part_ref == 0 && n.part_open == 0)
+        return;
+    lkl_printf("ps5: stats: host-files part_open=%llu part_close=%llu part_ref=%llu part_unref=%llu\n",
+               (unsigned long long)n.part_open, (unsigned long long)n.part_close,
+               (unsigned long long)n.part_ref, (unsigned long long)n.part_unref);
 }
 
 int
@@ -1108,6 +1375,7 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
                 file_release(c);
                 return fd < 0 ? LKL_EINVAL : error;
             }
+            DEV_ATOMIC_ADD(&file_fds.ref, 1);
         }
         first += count;
     }
@@ -1124,6 +1392,11 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
             c->calls[i].next = c->free_call;
             c->free_call = &c->calls[i];
         }
+    }
+    c->probe_buf = dev_alloc(FILE_BLOCK_BYTES);     /* the one block buffer of the failed-read probe */
+    if (c->probe_buf == NULL) {
+        file_release(c);
+        return LKL_ENOMEM;
     }
     dev_memset(&be, 0, sizeof(be));
     be.capacity = disk->size;

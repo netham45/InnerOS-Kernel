@@ -1539,6 +1539,20 @@ static void test_stream(void)
     lkl_net_stats(&st);
     CHECK(st.sockets_live == 0 && st.upcalls_armed == 0);
     CHECK(st.created == 5 && st.accepted == 1 && st.closed == st.created + st.accepted);
+    {   /* the periodic host-sockets line: cumulative opened (created + accepted) and closed beside live/peak, one ring line under 200 bytes */
+        char buf[1024];
+        unsigned long long cur = 0;
+        unsigned got;
+
+        for (;;)                                                                   /* skip what the ring holds so far */
+        { got = lkl_host_log_read(&cur, buf, sizeof(buf) - 1, NULL); if (got == 0) break; }
+        lkl_net_socket_line();
+        got = lkl_host_log_read(&cur, buf, sizeof(buf) - 1, NULL);
+        buf[got] = 0;
+        CHECK(strstr(buf, "ps5: stats: host-sockets live=0 peak=") != NULL && strstr(buf, " native_fd_full=") != NULL);
+        CHECK(strstr(buf, " opened=6 closed=6\n") != NULL);
+        CHECK(got < 200);
+    }
     CHECK(st.sent_bytes >= 40011 && st.received_bytes >= 40011 && st.irq_raises > 0 && st.errors > 0);
     {   /* the stall-diagnosis ring line: raise -> lkl-irq -> trigger chain and the per-slot census (all slots are closed here) */
         static char all[65536];

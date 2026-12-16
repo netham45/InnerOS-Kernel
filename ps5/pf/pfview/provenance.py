@@ -211,6 +211,7 @@ class ManagerLog:
         self.blocks = []
         self.launches = []
         self.errors = []        # (prefix_ms, order, text)
+        self.hosterr_maps = []  # (prefix_ms, order, text, pos)
         self.lines = 0
 
     @classmethod
@@ -257,6 +258,9 @@ class ManagerLog:
                     self.launches.append({
                         'order': order, 'prefix_ms': prefix, 'epoch': epoch, 'pid': int(l.group(1)),
                         'end': pos, 'block': block, 'assets': dict(asset), 'bound': False})
+                continue
+            if text.startswith('hosterr-map '):         # manager/src/hosterr.c: the host part file's hole/mapped state for a core host read error
+                self.hosterr_maps.append((prefix, order, text, pos))
                 continue
             low = text.lower()
             if ('error' in low or 'fail' in low or 'terminated' in low or 'signal' in low
