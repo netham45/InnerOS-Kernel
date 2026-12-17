@@ -125,6 +125,10 @@ static void add_wave(uint32_t gi, uint32_t wave, uint32_t status, uint64_t pc, u
     s->reg[0x102] = status; s->reg[0x108] = (uint32_t)pc; s->reg[0x109] = (uint32_t)(pc >> 32);
     s->reg[0x27e] = (uint32_t)exec; s->reg[0x27f] = (uint32_t)(exec >> 32);
     s->reg[0x117] = 0x1100 | wave; s->reg[0x118] = 0x20; s->reg[0x103] = 0x7; s->reg[0x107] = 0x5; s->reg[0x10d] = 0x9; s->reg[0x10a] = 0xbf8c0000; s->reg[0x27c] = 0x1234;
+    {
+        uint32_t k;
+        for (k = 0; k < 16; k++) s->reg[0x200 + k] = 0x5000 + (wave << 4) + k;       /* s0..s15 */
+    }
 }
 
 static unsigned count(const char *needle)
@@ -188,13 +192,17 @@ int main(void)
     assert(count("ps5: gpuhang") == 1);
     mmio[R_GRBM_STATUS] = 0x80000000u | 0x1234;
     poll_at(40000);                                                                              /* first active sample: clock starts */
-    for (t = 40250; t < 41500; t += 250) poll_at(t);                                             /* 1.25 s */
+    for (t = 40250; t < 41500; t += 250) { mmio[0x21a1] = (uint32_t)t; poll_at(t); }            /* 1.25 s; the CP's ME header dump cycles every sample (the wedge: IB and offset fixed, me_hdr never the same twice) and must not re-arm the clock */
+    mmio[0x21a1] = 0;                                                                            /* the register file back to what the report test below expects */
     assert(count("ps5: gpuhang") == 1);
     poll_at(41500);                                                                              /* exactly 1.5 s */
     assert(count("ps5: gpuhang regs") == 5 && count("ps5: gpuhang done n=1 ") == 1);
     assert(count("ps5: gpuhang wave ") == 2);
     assert(strstr(logbuf, "ps5: gpuhang wave se=0 sa=0 inst=0 w=3 status=10000 pc=0x800123456 exec=ffffffffffffffff hw1=1103 hw2=20 trapsts=7 ib_sts=5 ib_dbg1=9 inst_dw0=bf8c0000 m0=1234\n"));
     assert(strstr(logbuf, "ps5: gpuhang wave se=1 sa=1 inst=19 w=19 status=2001 pc=0xdeadbeef0 exec=ffff hw1=1113 hw2=20 "));
+    assert(strstr(logbuf, "ps5: gpuhang sgpr se=0 sa=0 inst=0 w=3 s0=5030 s1=5031 s2=5032 s3=5033 s4=5034 s5=5035 s6=5036 s7=5037\n"));
+    assert(strstr(logbuf, "ps5: gpuhang sgpr se=0 sa=0 inst=0 w=3 s8=5038 s9=5039 s10=503a s11=503b s12=503c s13=503d s14=503e s15=503f\n"));
+    assert(count("ps5: gpuhang sgpr ") == 4);
     assert(strstr(logbuf, "ps5: gpuhang done n=1 slots=1600 nonzero=3 live=2 printed=2\n"));
     assert(strstr(logbuf, "ps5: gpuhang regs n=1 unchanged_ms=1500 grbm=80001234 "));
     assert(strstr(logbuf, "ps5: gpuhang regs ib1=0:0 bufsz=0 off=4d "));

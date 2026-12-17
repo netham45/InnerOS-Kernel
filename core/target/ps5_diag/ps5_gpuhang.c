@@ -104,6 +104,7 @@ extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) GH
 #define GH_SIMD     4u
 #define GH_WAVES    20u
 #define GH_MAX_LINES 48u
+#define GH_SGPRS     16u                         /* SGPRs kept per live wave */
 
 #define GH_TSC_PER_MS       1596000ull               /* PS5 TSC ticks per ms (1.596 GHz, KNOWN_FACTS 32) */
 #define GH_SAMPLE_TSC   (250ull * GH_TSC_PER_MS)
@@ -111,6 +112,7 @@ extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) GH
 
 struct gh_wave {
     ps5_u32 se, sa, inst, w, status, trapsts, ib_sts, ib_dbg1, inst_dw0, m0, hw1, hw2;
+    ps5_u32 sgpr[GH_SGPRS];                      /* s0..s15 of the wave: the user-data SGPRs (descriptor set / push-constant / buffer base pointers) the shader addresses memory through */
     ps5_u64 pc, exec;
 };
 
@@ -231,7 +233,9 @@ static void gh_sample(ps5_u64 base, struct gh_sample *s)
 
 static int gh_same(const struct gh_sample *a, const struct gh_sample *b)
 {
-    return a->ib1_lo == b->ib1_lo && a->ib1_hi == b->ib1_hi && a->ib1_bufsz == b->ib1_bufsz && a->ib1_off == b->ib1_off && a->me_hdr == b->me_hdr;
+    /* me_hdr is not compared: while a shader waits on a faulted page the CP's ME header dump keeps cycling through the draw packets (collect-pf95b: 3 h with the IB, its offset and the ring
+     * pointer unchanged and me_hdr never twice the same at two samples), so counting it as "movement" re-armed the clock forever and the one-shot capture never fired in any stall. */
+    return a->ib1_lo == b->ib1_lo && a->ib1_hi == b->ib1_hi && a->ib1_bufsz == b->ib1_bufsz && a->ib1_off == b->ib1_off;
 }
 
 static void gh_dump_regs(ps5_u64 base, ps5_u32 seq, ps5_u64 stuck_tsc)
@@ -312,6 +316,12 @@ static void gh_dump_waves(ps5_u64 base, ps5_u32 seq)
                         o->ib_dbg1 = gh_wave_rd(base, w, W_IB_DBG1);
                         o->inst_dw0 = gh_wave_rd(base, w, W_INST_DW0);
                         o->m0 = gh_wave_rd(base, w, W_M0);
+                        {
+                            ps5_u32 r;
+
+                            for (r = 0; r < GH_SGPRS; r++)
+                                o->sgpr[r] = gh_wave_rd(base, w, 0x200u + r);   /* SQIND_WAVE_SGPRS_OFFSET: s<r> (M0 = 0x27c and EXEC = 0x27e above are s124 and s126) */
+                        }
                     }
                 }
     gh_wr(base, R_GRBM_GFX_INDEX, GFX_INDEX_BROADCAST);
@@ -321,6 +331,10 @@ static void gh_dump_waves(ps5_u64 base, ps5_u32 seq)
 
         lkl_printf("ps5: gpuhang wave se=%u sa=%u inst=%u w=%u status=%x pc=0x%llx exec=%llx hw1=%x hw2=%x trapsts=%x ib_sts=%x ib_dbg1=%x inst_dw0=%x m0=%x\n",
                    o->se, o->sa, o->inst, o->w, o->status, o->pc, o->exec, o->hw1, o->hw2, o->trapsts, o->ib_sts, o->ib_dbg1, o->inst_dw0, o->m0);
+        lkl_printf("ps5: gpuhang sgpr se=%u sa=%u inst=%u w=%u s0=%x s1=%x s2=%x s3=%x s4=%x s5=%x s6=%x s7=%x\n", o->se, o->sa, o->inst, o->w,
+                   o->sgpr[0], o->sgpr[1], o->sgpr[2], o->sgpr[3], o->sgpr[4], o->sgpr[5], o->sgpr[6], o->sgpr[7]);
+        lkl_printf("ps5: gpuhang sgpr se=%u sa=%u inst=%u w=%u s8=%x s9=%x s10=%x s11=%x s12=%x s13=%x s14=%x s15=%x\n", o->se, o->sa, o->inst, o->w,
+                   o->sgpr[8], o->sgpr[9], o->sgpr[10], o->sgpr[11], o->sgpr[12], o->sgpr[13], o->sgpr[14], o->sgpr[15]);
     }
     lkl_printf("ps5: gpuhang done n=%u slots=%u nonzero=%u live=%u printed=%u\n", seq, slots, nonzero, live, kept);
 }
@@ -366,7 +380,7 @@ out:
  *   pf core gc k=<n> tsc=<tsc> mmio=<0|1> grbm=<GRBM_STATUS> cp_stat= me_hdr= pfp_hdr= ib1=<hi>:<lo>+<offset>/<bufsz> rb0_rptr= stalled1= gcvm=<status>@<addr hi>:<lo>
  *     rst=<GPU resets since boot>/<reset sequence active> irq=<A>/<B> cmpl=<A>/<B> pf=<page faults A>/<B> own=<owner ctx>/<owner pid>/<scheme on> use=<ctx the ring is granted to>
  *     wq=<first waiter> rel=<ring releases> susp=<suspend retries>
- * A busy GPU (grbm bit 31) whose ib1/me_hdr stay put between lines is hung, moving ones are working, no bit 31 is idle; use= naming another process's context while cmpl= does not advance
+ * A busy GPU (grbm bit 31) whose ib1 stays put between lines is hung (me_hdr keeps cycling through draw packets in a stall, so it says nothing), moving ones are working, no bit 31 is idle; use= naming another process's context while cmpl= does not advance
  * is the ring held by someone else; pf=, rst= and msg= are the kernel's own fault bookkeeping.  A line is written when a counter, the ring owner or the fault text changed, else every
  * second while the GPU is busy and every 5 s while it is not. */
 struct gc_state {
@@ -381,9 +395,9 @@ static ps5_u32 gc_seq;
 
 /* A busy GPU whose interrupt and completion counters have not moved for GC_STALL_TSC is stalled: it is then sampled every 100 ms and every sample is
  * a line, so a stall that ends in a fault, a reset or a recovery shows the register state around it (the counters of a working GPU move every frame). */
-#define GC_STALL_TSC        (1000ull * 1596000ull / 1000ull)
-#define GC_STALL_SAMPLE_TSC (100ull * 1596000ull / 1000ull)
-#define GC_REPORT_STALL_TSC (100ull * 1596000ull / 1000ull)
+#define GC_STALL_TSC        (1000ull * 1596000ull)
+#define GC_STALL_SAMPLE_TSC (100ull * 1596000ull)
+#define GC_REPORT_STALL_TSC (100ull * 1596000ull)
 static ps5_u32 gc_prog_sum;
 static ps5_u64 gc_last_progress;
 static int gc_stalled;
