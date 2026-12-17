@@ -34,29 +34,22 @@ static struct {
     u64 open, close, ref, unref;
 } file_fds;
 
-/* BFS batch writes (docs/PS5_BLK_WRITEBACK.md "BFS batch writes").  -DLKL_BLK_BFS_SYNC=0 compiles the whole feature out: the split of file_write_part below is then the only behaviour. */
-#ifndef LKL_BLK_BFS_SYNC
-#define LKL_BLK_BFS_SYNC 1
-#endif
-/* Counters of the bitmap sync, interval per disk (file_ctx.bsi, printed and reset by file_parts_line) and cumulative over every disk (file_bs, the `ps5: stats: bfs-sync` line). */
+/* BFS batch writes (docs/PS5_BLK_WRITEBACK.md "BFS batch writes"): the only way a host write call allocates.  Counters of the bitmap sync, interval per disk (file_ctx.bsi, printed and reset
+ * by file_parts_line) and cumulative over every disk (file_bs, the `ps5: stats: bfs-sync` line). */
 struct file_bs_stats {
     u64 calls;                   /* bfs_fbc_sync calls made (a retry is a call) */
     u64 joined;                  /* writes covered by another writer's sync that started after their host call */
     u64 retry;                   /* first call failed, one retry made */
-    u64 fail;                    /* syncs that failed after the retry (or without one once latched) */
-    u64 latched;                 /* disks switched back to one block per host call */
+    u64 fail;                    /* syncs that failed after the retry */
     u64 us_sum, us_max;          /* time inside bfs_fbc_sync */
     u64 risky, blocks;           /* host calls that touched >= 2 blocks with a possible hole, and the blocks they covered */
-    u64 redo;                    /* failed risky calls rewritten block by block */
 };
 static struct file_bs_stats file_bs;
-/* Per-disk state of the sync; state is BS_OFF without the BOOT flag, without the import, or after a failed signature check. */
-enum { BS_OFF, BS_ON, BS_LATCHED };
+/* Per-disk state of the sync; lock is NULL on a read-only disk and on a target without the import (no BFS there: nothing to sync). */
 struct file_bsync {
     void *lock;                  /* dev_ops mutex (sleepable), held across the sync call: the group commit */
     u64 issued;                  /* risky host calls completed (atomic): a call's ticket */
     u64 done;                    /* under lock: every ticket <= done is covered by a sync that started after its host call returned */
-    u32 state;                   /* atomic */
 };
 
 /* BFS, Sony's filesystem under /user, stores a file in 64 KiB blocks.  A host write that is smaller than a block or not aligned to one makes BFS read the old block from the SSD
@@ -89,48 +82,6 @@ _Static_assert(FILE_CALLS * FILE_CALL_BLOCKS + DEV_BLK_STRIPE_HOST_CALLS + DEV_B
 #define FX_FIRST_READ 2u
 #define FX_EOF_OK     4u   /* a read that meets the end of the file is not an error: *got says how far it got */
 
-/* The 'written' sidecar (PS5 BFS preallocation).  One fixed-size file per disk, made by the manager: a 64 KiB header block (struct side_hdr, one struct side_rec per part, crc32), then for each
- * part an array of u64 words, two bits per 64 KiB block (32 blocks a word): bit 2k = WRITTEN (the block's data is on the SSD, or the manager found it mapped), bit 2k+1 = PROVEN (this core wrote
- * it).  The layout is a pure function of the part sizes (side_layout in the manager and the loop in lkl_dev_blk_add_file); the header repeats it and the core only accepts an equal one.
- * A block that is not WRITTEN is never read from the SSD: its content is zeros (reads are zero-filled, a partial write starts from zeros).  Bits only go 0->1, except that a legacy block
- * (WRITTEN, not PROVEN) whose read fails in memory drops back to 0 (file_legacy_drop).  The durable copy (side.img) only ever holds bits whose data a successful part fsync covered: file_sync_part
- * snapshots the live bits, fsyncs the part, merges the snapshot into the image and writes the dirty image blocks, then fsyncs the sidecar, before the flush completes. */
-#define SIDE_BLOCK_BYTES 65536u
-#define SIDE_HDR_FIXED 64u
-#define SIDE_REC_BYTES 48u
-#define SIDE_MAX_PARTS ((SIDE_BLOCK_BYTES - SIDE_HDR_FIXED) / SIDE_REC_BYTES)
-#define SIDE_VERSION 1u
-#define SIDE_PART_COMPLETE 1u        /* side_rec.flags: every block of the part is allocated in BFS (the manager ran the allocation ioctl over it) */
-#define FILE_SLICE_IOVS 32u
-#define FILE_LEGACY_LINES 64u
-#define SB_W(b) (1ull << (((b) % 32u) * 2u))
-#define SB_P(b) (2ull << (((b) % 32u) * 2u))
-struct side_hdr {
-    u8 magic[8];                 /* "INOSWRT1" */
-    u32 version, crc;            /* crc32 of hdr_len bytes with this field zero */
-    u32 nparts, block_bytes;
-    u64 file_bytes;
-    u32 hdr_len, flags;
-    u8 pad[24];
-};
-struct side_rec {
-    u64 ino, size, nblk, woff;   /* ino: the manager's check that the part file is the one the bits describe (the core has no fstat) */
-    u32 flags, pad;
-    u64 pad2;
-};
-_Static_assert(sizeof(struct side_hdr) == SIDE_HDR_FIXED, "side_hdr");
-_Static_assert(sizeof(struct side_rec) == SIDE_REC_BYTES, "side_rec");
-struct file_side {
-    void *fp;                    /* BOOT fget reference until installed */
-    int kfd;                     /* descriptor in the kproc table, -1 = none */
-    u8 *img;                     /* the durable image, bytes long (NULL: no sidecar) */
-    u8 *dirty;                   /* one flag per image block (atomic bytes), only on a writable disk */
-    u64 bytes;
-    u32 nblk;
-    void *mx;                    /* serialises sidecar writes (sleep mutex) */
-    u64 persists, persist_err, legacy_n;   /* atomics */
-};
-
 struct file_part {
     void *fp;                    /* BOOT fget reference until installed */
     int kfd;                     /* descriptor in the kproc table */
@@ -140,9 +91,6 @@ struct file_part {
     u64 dirty_since_ns;          /* lkl_mw_now() of the oldest completed write no successful fsync has covered yet; 0 = none (blkdiag dur) */
     u64 *alloc;                  /* one bit per 64 KiB block: this device has written it successfully, so the host file has it allocated (see file_chunk_flush); NULL on a read-only disk */
     u64 nblk;                    /* blocks of the part file (bits in alloc) */
-    u64 *st;                     /* sidecar bits (live, atomics), NULL = no sidecar: every block is read from the host file */
-    u64 *snap;                   /* the live bits as of the running flush */
-    u64 woff, nwords;            /* this part's words in the sidecar image */
     void *smx;                   /* one flush of the part at a time (concurrent flush pieces join the running fsync); NULL when dev_ops has no mutex */
 #if DEV_BLK_PROFILE
     struct dev_blk_part_write write;
@@ -172,7 +120,6 @@ struct file_wext {
 };
 struct file_call {
     struct file_call *next;
-    u32 risky_fail;              /* a risky host call of this write failed (file_write_part redoes it one block at a time) */
     struct file_wext x[DEV_BLK_MAX_SEGMENTS];
     struct dev_iovec iov[FILE_CHUNK_IOVS];
 };
@@ -185,9 +132,7 @@ struct file_block_stats {
     u64 max_writes;              /* most guest writes in one assembled block */
     u64 rmw_reads;               /* block reads the host had to do because bytes of a block were missing */
     u64 cache_hits;              /* assembled blocks that took their missing bytes from a cached image instead */
-    u64 solo;                    /* blocks written alone because the device had not written them yet (a possible BFS hole): one host call each */
     u64 rd_hits, rd_fills, rd_bypass;   /* sub-block reads served from an image / that filled one / that went to the host alone */
-    u64 zero_blocks, zero_rmw, legacy;  /* sidecar: blocks answered with zeros without a host read, partial writes started from zeros, legacy blocks dropped */
     u64 fsync_join;              /* flush pieces that found the part synced by another flush while they waited */
 };
 
@@ -242,7 +187,6 @@ struct file_ctx {
     u64 fsync_n, fsync_err, fsync_lat_sum_us, fsync_lat_max_us, last_fsync_ok_ns;     /* host fsync calls (atomics) */
     struct file_bsync bs;
     struct file_bs_stats bsi;
-    struct file_side side;
 };
 
 /* ---- uio access through the kabi table -------------------------------------------- */
@@ -490,13 +434,12 @@ file_parts_line(void *ctx, u32 disk_unit)
         u64 us_max = __atomic_exchange_n(&s->us_max, 0, __ATOMIC_RELAXED);
         u64 risky = __atomic_exchange_n(&s->risky, 0, __ATOMIC_RELAXED);
         u64 nblocks = __atomic_exchange_n(&s->blocks, 0, __ATOMIC_RELAXED);
-        u64 redo = __atomic_exchange_n(&s->redo, 0, __ATOMIC_RELAXED);
 
         if (risky != 0 || fail != 0)
-            lkl_printf("ps5: blkdiag disk=vd%c bfssync calls=%llu joined=%llu retry=%llu fail=%llu avg_us=%llu max_us=%llu risky=%llu blocks=%llu redo=%llu\n",
+            lkl_printf("ps5: blkdiag disk=vd%c bfssync calls=%llu joined=%llu retry=%llu fail=%llu avg_us=%llu max_us=%llu risky=%llu blocks=%llu\n",
                        (int)('a' + disk_unit), (unsigned long long)calls, (unsigned long long)joined, (unsigned long long)retry, (unsigned long long)fail,
                        (unsigned long long)(calls ? us_sum / calls : 0), (unsigned long long)us_max, (unsigned long long)risky,
-                       (unsigned long long)nblocks, (unsigned long long)redo);
+                       (unsigned long long)nblocks);
     }
     {
         struct file_block_stats *s = &c->stats;
@@ -506,29 +449,25 @@ file_parts_line(void *ctx, u32 disk_unit)
         u64 most = __atomic_exchange_n(&s->max_writes, 0, __ATOMIC_RELAXED);
         u64 reads = __atomic_exchange_n(&s->rmw_reads, 0, __ATOMIC_RELAXED);
         u64 hits = __atomic_exchange_n(&s->cache_hits, 0, __ATOMIC_RELAXED);
-        u64 solo = __atomic_exchange_n(&s->solo, 0, __ATOMIC_RELAXED);
 
         if (full != 0 || assembled != 0)
-            lkl_printf("ps5: blkdiag disk=vd%c blocks full=%llu assembled=%llu guest_writes=%llu writes_per_block_x10=%llu max_writes=%llu rmw_reads=%llu cache_hits=%llu solo=%llu\n",
+            lkl_printf("ps5: blkdiag disk=vd%c blocks full=%llu assembled=%llu guest_writes=%llu writes_per_block_x10=%llu max_writes=%llu rmw_reads=%llu cache_hits=%llu\n",
                        (int)('a' + disk_unit), (unsigned long long)full, (unsigned long long)assembled,
                        (unsigned long long)writes,
                        (unsigned long long)(assembled ? writes * 10 / assembled : 0),
-                       (unsigned long long)most, (unsigned long long)reads, (unsigned long long)hits, (unsigned long long)solo);
+                       (unsigned long long)most, (unsigned long long)reads, (unsigned long long)hits);
     }
     {
         struct file_block_stats *s = &c->stats;
         u64 hits = __atomic_exchange_n(&s->rd_hits, 0, __ATOMIC_RELAXED);
         u64 fills = __atomic_exchange_n(&s->rd_fills, 0, __ATOMIC_RELAXED);
         u64 bypass = __atomic_exchange_n(&s->rd_bypass, 0, __ATOMIC_RELAXED);
-        u64 zb = __atomic_exchange_n(&s->zero_blocks, 0, __ATOMIC_RELAXED);
-        u64 zr = __atomic_exchange_n(&s->zero_rmw, 0, __ATOMIC_RELAXED);
-        u64 lg = __atomic_exchange_n(&s->legacy, 0, __ATOMIC_RELAXED);
         u64 fj = __atomic_exchange_n(&s->fsync_join, 0, __ATOMIC_RELAXED);
 
-        if (hits != 0 || fills != 0 || bypass != 0 || zb != 0 || zr != 0 || lg != 0 || fj != 0)
-            lkl_printf("ps5: blkdiag disk=vd%c rdcache hits=%llu fills=%llu bypass=%llu zero_blocks=%llu zero_rmw=%llu legacy=%llu fsync_join=%llu\n",
+        if (hits != 0 || fills != 0 || bypass != 0 || fj != 0)
+            lkl_printf("ps5: blkdiag disk=vd%c rdcache hits=%llu fills=%llu bypass=%llu fsync_join=%llu\n",
                        (int)('a' + disk_unit), (unsigned long long)hits, (unsigned long long)fills, (unsigned long long)bypass,
-                       (unsigned long long)zb, (unsigned long long)zr, (unsigned long long)lg, (unsigned long long)fj);
+                       (unsigned long long)fj);
     }
 }
 #endif
@@ -693,110 +632,13 @@ fail:
 static void file_stat_add(u64 *p, u64 v);
 static void file_stat_max(u64 *p, u64 v);
 
-/* ---- sidecar I/O ---------------------------------------------------------------------------------------------------------------------------------------------------- */
-
-/* One transfer between buf and the sidecar file (whole range, short transfers continued).  0 or a FreeBSD errno. */
-static int
-file_side_io(struct file_ctx *c, void *buf, u64 len, u64 off, int is_write)
-{
-    unsigned long long uio_mem[FILE_UIO_BYTES / 8];
-    struct dev_iovec iov;
-    const struct lkl_kabi *k = dev_kabi;
-    void *td = dev_curthread();
-    u64 done = 0;
-    unsigned tries = 0;
-    int error = 0;
-
-    dev_memset(uio_mem, 0, sizeof(uio_mem));
-    iov.iov_base = buf;
-    iov.iov_len = (unsigned long)len;
-    uio_put_ptr(uio_mem, k->uio_uio_iov, &iov);
-    uio_put_i32(uio_mem, k->uio_uio_iovcnt, 1);
-    uio_put_i64(uio_mem, k->uio_uio_resid, (lkl_s64)len);
-    uio_put_i32(uio_mem, k->uio_uio_segflg, (int)k->k_UIO_SYSSPACE);
-    uio_put_ptr(uio_mem, k->uio_uio_td, td);
-    while (done < len) {
-        const lkl_s64 before = uio_get_i64(uio_mem, k->uio_uio_resid);
-        lkl_s64 resid;
-        int hw;
-
-        uio_put_i64(uio_mem, k->uio_uio_offset, (lkl_s64)(off + done));
-        hw = lkl_hw_enter(is_write ? LKL_HW_WRITE : LKL_HW_READ, td);
-        error = is_write ? DK(kern_pwritev)(td, c->side.kfd, uio_mem, (lkl_s64)(off + done)) :
-                           DK(kern_preadv)(td, c->side.kfd, uio_mem, (lkl_s64)(off + done));
-        lkl_hw_leave(hw);
-        resid = uio_get_i64(uio_mem, k->uio_uio_resid);
-        if (resid < 0 || resid > before)
-            return DEV_B_EINVAL;
-        done += (u64)(before - resid);
-        if ((error == DEV_B_EINTR || error == DEV_B_ERESTART) && resid != before)
-            error = 0;
-        if (error == DEV_B_EINTR || error == DEV_B_ERESTART) {
-            if (++tries > 64)
-                return error;
-            continue;
-        }
-        if (error != 0)
-            return error;
-        if (resid == 0)
-            break;
-        if (resid == before)
-            return 5;                   /* end of file inside the sidecar */
-    }
-    return 0;
-}
-
-/* Write every dirty image block, then fsync the sidecar.  One at a time (side.mx): a block is rewritten from the current image, so a later writer never leaves older bits on disk, and a caller
- * that waited returns only after the writer ahead of it finished (a failure re-dirties everything, so the waiter retries). */
-static int
-file_side_persist(struct file_ctx *c)
-{
-    struct file_side *s = &c->side;
-    u32 wrote = 0;
-    int error = 0;
-
-    dev_ops->mutex_lock(s->mx);
-    for (u32 b = 0; b < s->nblk && error == 0; b++) {
-        if (__atomic_exchange_n(&s->dirty[b], 0, __ATOMIC_SEQ_CST) == 0)
-            continue;
-        error = file_side_io(c, s->img + (u64)b * SIDE_BLOCK_BYTES, SIDE_BLOCK_BYTES, (u64)b * SIDE_BLOCK_BYTES, 1);
-        if (error != 0)
-            __atomic_store_n(&s->dirty[b], 1, __ATOMIC_SEQ_CST);
-        else
-            wrote++;
-    }
-    if (error == 0 && wrote != 0) {
-        void *const td = dev_curthread();
-        int hw;
-
-        do {
-            hw = lkl_hw_enter(LKL_HW_FSYNC, td);
-            error = DK(kern_fsync)(td, s->kfd, 1);
-            lkl_hw_leave(hw);
-        } while (error == DEV_B_EINTR || error == DEV_B_ERESTART);
-        if (error != 0)
-            for (u32 b = 0; b < s->nblk; b++)
-                __atomic_store_n(&s->dirty[b], 1, __ATOMIC_SEQ_CST);
-    }
-    if (error != 0) {
-        if (__atomic_fetch_add(&s->persist_err, 1, __ATOMIC_RELAXED) < 8)
-            lkl_printf("ps5: blk written sidecar persist FAILED disk=vd%c errno=%d: the flush fails and is retried by the next one\n", (int)('a' + c->health->unit), error);
-    } else if (wrote != 0) {
-        (void)__atomic_fetch_add(&s->persists, 1, __ATOMIC_RELAXED);
-    }
-    dev_ops->mutex_unlock(s->mx);
-    return error;
-}
-
 /* fsync one part unless nothing was written to it since its last successful sync. The generation is read
  * before the fsync starts, so a write that completes meanwhile bumps wgen past it and stays dirty.  Flush pieces of one part run one at a time: a piece that waited finds the generation
- * synced by the one ahead of it and returns without a second fsync.  With a sidecar the part's written bits join the flush: snapshot (before the fsync, so every snapshotted bit is
- * covered by it), fsync, merge into the image, persist the image, and only then is the generation marked synced. */
+ * synced by the one ahead of it and returns without a second fsync. */
 static int
 file_sync_part(struct file_ctx *c, u32 part)
 {
     struct file_part *p = &c->part[part];
-    const int side = p->st != NULL && p->snap != NULL;
     u64 gen, seen, t0, t1, lat_us, prev;
     int error;
 
@@ -815,9 +657,6 @@ file_sync_part(struct file_ctx *c, u32 part)
         }
     }
     t0 = lkl_mw_now();
-    if (side)
-        for (u64 i = 0; i < p->nwords; i++)
-            p->snap[i] = __atomic_load_n(&p->st[i], __ATOMIC_SEQ_CST);
     do {
         const lkl_u64 ft0 = lkl_ft_tsc();
 
@@ -830,19 +669,6 @@ file_sync_part(struct file_ctx *c, u32 part)
         }
         LKL_FT_END("blk.host_fsync", ft0);
     } while (error == DEV_B_EINTR || error == DEV_B_ERESTART);
-    if (error == 0 && side) {
-        u64 *const img = (u64 *)(void *)(c->side.img + p->woff);
-
-        for (u64 i = 0; i < p->nwords; i++) {
-            const u64 add = p->snap[i], old = img[i];
-
-            if ((old | add) != old) {
-                img[i] = old | add;
-                __atomic_store_n(&c->side.dirty[(p->woff + i * 8) / SIDE_BLOCK_BYTES], 1, __ATOMIC_SEQ_CST);
-            }
-        }
-        error = file_side_persist(c);
-    }
     t1 = lkl_mw_now();
     lat_us = (t1 - t0) / 1000u;
     file_stat_add(&c->fsync_n, 1);
@@ -1016,13 +842,10 @@ struct file_chunk {
 
 /* BFS (Sony's filesystem under /user) allocates a pwrite that covers two or more 64 KiB blocks, one of them unallocated, in one batch that publishes the block map (L1, written
  * synchronously inside the call) without persisting the free bitmap; an unclean stop then leaves the map referencing blocks the bitmap calls free (fsck: "ref bn expected to be
- * free"), and an error mid-batch leaves mapped blocks that were never written (no rollback).  A single-block allocation syncs the bitmap first.  Two modes:
- *  - split (default, and whenever the sync below is unavailable): no host write call ever allocates more than one block: a block the device has not yet written successfully is
- *    treated as a hole and goes to the host alone; only runs of known-allocated blocks are coalesced;
- *  - batch (LKL_BOOT_F_DISK_BFS_BATCH with the bfs_fbc_sync import, state BS_ON): holes are coalesced like any block, and every "risky" host call (>= 2 blocks touched, at least one
- *    not known) is followed, before the next host call, fsync or acknowledgement of the request, by Sony's own bitmap sync (bfs_fbc_sync(NULL) = every dirty free-block cache,
- *    the call BFS makes itself after a single-block allocation).  The window in which the map is durable and the bitmap is not is the call plus one sync.  Several writers share
- *    a sync (group commit).  A sync that fails twice switches the disk back to split mode; a risky call that failed is redone block by block.
+ * free").  A single-block allocation syncs the bitmap first.  Holes are coalesced like any block, and every "risky" host call (>= 2 blocks touched, at least one not known) is followed,
+ * before the next host call, fsync or acknowledgement of the request, by Sony's own bitmap sync (bfs_fbc_sync(NULL) = every dirty free-block cache, the call BFS makes itself after a
+ * single-block allocation).  The window in which the map is durable and the bitmap is not is the call plus one sync.  Several writers share a sync (group commit).  A sync that fails
+ * twice fails the request.
  * The bitmap starts empty on every open (core has no proven hole query for BFS: no lseek in the kabi table, and SEEK_DATA/SEEK_HOLE answers on BFS have never been checked against
  * its allocation), and a failed call marks nothing. */
 #ifdef LKL_DEV_TEST
@@ -1053,29 +876,10 @@ file_blk_mark(struct file_ctx *c, u32 part, u64 off, u64 len)
         return;
     for (u64 b = off / FILE_BLOCK_BYTES; b <= (off + len - 1) / FILE_BLOCK_BYTES && b < p->nblk; b++) {
         (void)__atomic_fetch_or(&p->alloc[b / 64], 1ull << (b % 64), __ATOMIC_RELAXED);
-        if (p->st != NULL)
-            (void)__atomic_fetch_or(&p->st[b / 32], SB_W(b) | SB_P(b), __ATOMIC_SEQ_CST);
     }
 }
 
-/* 1 = the block's data is on the host file (or there is no sidecar to say otherwise), 0 = never written: its content is zeros and the host file is not read. */
-static int
-file_blk_written(const struct file_part *p, u64 blk)
-{
-    if (p->st == NULL || blk >= p->nblk)
-        return 1;
-    return (__atomic_load_n(&p->st[blk / 32], __ATOMIC_SEQ_CST) & SB_W(blk)) != 0;
-}
-
-
-#if LKL_BLK_BFS_SYNC
 #define BS_ADD(c, f, v) do { file_stat_add(&file_bs.f, (v)); file_stat_add(&(c)->bsi.f, (v)); } while (0)
-
-static int
-file_bsync_on(const struct file_ctx *c)
-{
-    return __atomic_load_n(&c->bs.state, __ATOMIC_ACQUIRE) == BS_ON;
-}
 
 /* One bfs_fbc_sync(NULL) call (fs NULL: all mounts, as Sony's own teardown paths do), timed and counted.  Runs in the writer's own worker thread: sleepable, no lock of ours held but bs.lock
  * (a sleep mutex), no vnode lock.  Returns 0 or the errno of the last processed bitmap cache. */
@@ -1098,8 +902,9 @@ file_bsync_call(struct file_ctx *c)
     return rc;
 }
 
-/* Make the allocation of the host call that just returned durable in the bitmap.  Ticket = completed risky calls so far; a sync that started after our host call returned covers us. */
-static void
+/* Make the allocation of the host call that just returned durable in the bitmap.  Ticket = completed risky calls so far; a sync that started after our host call returned covers us.
+ * Returns 0 or the errno of the failed sync (after one retry). */
+static int
 file_bfs_sync(struct file_ctx *c)
 {
     const u64 mine = __atomic_add_fetch(&c->bs.issued, 1, __ATOMIC_SEQ_CST);
@@ -1110,34 +915,24 @@ file_bfs_sync(struct file_ctx *c)
     if (c->bs.done >= mine) {
         dev_ops->mutex_unlock(c->bs.lock);
         BS_ADD(c, joined, 1);
-        return;
+        return 0;
     }
     start = __atomic_load_n(&c->bs.issued, __ATOMIC_SEQ_CST);     /* >= mine: every host call completed before this instant is covered */
     rc = file_bsync_call(c);
-    if (rc != 0 && file_bsync_on(c)) {
+    if (rc != 0) {
         BS_ADD(c, retry, 1);
         rc = file_bsync_call(c);
     }
-    if (rc == 0) {
+    if (rc == 0)
         c->bs.done = start;
-    } else {
+    else {
         BS_ADD(c, fail, 1);
-        if (file_bsync_on(c)) {
-            __atomic_store_n(&c->bs.state, BS_LATCHED, __ATOMIC_RELEASE);
-            BS_ADD(c, latched, 1);
-            lkl_printf("ps5: blk bfssync FAILED rc=%d twice: BFS batch writes disabled on this disk, one block per host call from now on\n", rc);
-        }
+        lkl_printf("ps5: blk bfssync FAILED rc=%d twice: the write fails\n", rc);
     }
     dev_ops->mutex_unlock(c->bs.lock);
+    return rc;
 }
-#else
-static int
-file_bsync_on(const struct file_ctx *c)
-{
-    (void)c;
-    return 0;
-}
-#endif
+
 /* Write the chunk with one host call, then unpin its images: valid (they are what the file holds now) after a success, free after a failure. */
 static int
 file_chunk_flush(struct file_ctx *c, struct file_call *call, const struct dev_blk_req *r, u32 part,
@@ -1153,8 +948,8 @@ file_chunk_flush(struct file_ctx *c, struct file_call *call, const struct dev_bl
 
         for (u64 b = b0; b <= b1 && !hole; b++)
             hole = !file_blk_known(c, part, b);       /* before the call: the call itself marks them known */
-        /* BFS batch path: >= 2 blocks touched with a possible hole (a single-block call syncs the bitmap itself; known blocks allocate nothing).  Only with a sync to follow. */
-        risky = LKL_BLK_BFS_SYNC && hole && b1 > b0 && __atomic_load_n(&c->bs.state, __ATOMIC_ACQUIRE) != BS_OFF;
+        /* >= 2 blocks touched with a possible hole (a single-block call syncs the bitmap itself; known blocks allocate nothing).  Only with a sync to follow (a target without the import has no BFS). */
+        risky = hole && b1 > b0 && c->bs.lock != NULL;
         t = *r;
         t.buf = call->iov;
         t.count = (int)ch->niov;
@@ -1162,17 +957,14 @@ file_chunk_flush(struct file_ctx *c, struct file_call *call, const struct dev_bl
         t.wext = NULL;
         t.nwext = 0;
         error = file_xfer(c, &t, part, ch->len, ch->off, FX_WRITE, NULL);
-#if LKL_BLK_BFS_SYNC
         if (risky) {                       /* success or not: a failed batch has mapped and flushed its holes too */
+            const int rc = file_bfs_sync(c);
+
             BS_ADD(c, risky, 1);
             BS_ADD(c, blocks, b1 - b0 + 1);
-            file_bfs_sync(c);
-            if (error != 0)
-                call->risky_fail = 1;
+            if (error == 0)
+                error = rc;
         }
-#else
-        (void)risky;
-#endif
         if (error == 0)
             file_blk_mark(c, part, ch->off, ch->len);     /* only a completed call proves the blocks allocated; before the wgen bump, so a flush that sees the generation sees the bits */
         (void)__atomic_add_fetch(&c->part[part].wgen, 1, __ATOMIC_SEQ_CST);
@@ -1203,55 +995,6 @@ file_chunk_drop(struct file_ctx *c, struct file_chunk *ch)
 
 /* ---- reads ---------------------------------------------------------------------------------------------------------------------------------------------------------- */
 
-/* The vector of [skip, skip+n) of src, at most cap entries; *took = the bytes it covers (less than n only when cap ran out). */
-static u32
-file_slice(const struct dev_iovec *src, int cnt, u64 skip, u64 n, struct dev_iovec *out, u32 cap, u64 *took)
-{
-    u32 k = 0;
-    u64 total = 0;
-
-    for (int i = 0; i < cnt && n != 0 && k < cap; i++) {
-        const u64 len = src[i].iov_len;
-        u64 take;
-
-        if (skip >= len) {
-            skip -= len;
-            continue;
-        }
-        take = len - skip;
-        if (take > n)
-            take = n;
-        out[k].iov_base = (u8 *)src[i].iov_base + skip;
-        out[k].iov_len = (unsigned long)take;
-        k++;
-        n -= take;
-        total += take;
-        skip = 0;
-    }
-    *took = total;
-    return k;
-}
-
-static void
-file_zero_iov(const struct dev_iovec *src, int cnt, u64 skip, u64 n)
-{
-    for (int i = 0; i < cnt && n != 0; i++) {
-        const u64 len = src[i].iov_len;
-        u64 take;
-
-        if (skip >= len) {
-            skip -= len;
-            continue;
-        }
-        take = len - skip;
-        if (take > n)
-            take = n;
-        dev_memset((u8 *)src[i].iov_base + skip, 0, take);
-        n -= take;
-        skip = 0;
-    }
-}
-
 /* Copy n bytes from src into the vector dst. */
 static void
 file_scatter(const struct dev_iovec *dst, int cnt, const u8 *src, u64 n)
@@ -1265,142 +1008,6 @@ file_scatter(const struct dev_iovec *dst, int cnt, const u8 *src, u64 n)
         src += take;
         n -= take;
     }
-}
-
-/* A host read of [pos, pos+n) of the request, in vectors of at most FILE_SLICE_IOVS entries.  *got = bytes read (less than n only at the end of the file with FX_EOF_OK). */
-static int
-file_read_run(struct file_ctx *c, const struct dev_blk_req *r, u32 part, u64 pos, u64 n, u64 offset, unsigned flags, u64 *got)
-{
-    struct dev_iovec out[FILE_SLICE_IOVS];
-    struct dev_blk_req t = *r;
-    u64 done = 0;
-
-    t.buf_owned = 1;
-    while (done < n) {
-        u64 took = 0, g = 0;
-        const u32 k = file_slice(r->buf, r->count, pos + done, n - done, out, FILE_SLICE_IOVS, &took);
-        int error;
-
-        if (k == 0)
-            return DEV_B_EINVAL;
-        t.buf = out;
-        t.count = (int)k;
-        error = file_xfer(c, &t, part, took, offset + pos + done, flags, &g);
-        if (error != 0)
-            return error;
-        flags &= ~FX_FIRST_READ;
-        done += g;
-        if (g < took)
-            break;
-    }
-    *got = done;
-    return 0;
-}
-
-/* BFS reads a mapped block that was never written back as an error (NVMe 0x87, which reaches us as EIO); the raw code is accepted too. */
-static int
-file_legacy_err(int error)
-{
-    return error == 5 || error == 0x87;
-}
-
-/* A read of a legacy block (WRITTEN from the manager's extent query, not PROVEN by a write of ours) failed: the block was mapped and never written.  Drop its WRITTEN bit in memory so it reads as
- * zeros and a guest write starts from zeros and proves it.  The atomic update only fires on exactly WRITTEN-not-PROVEN: a write that proved the block meanwhile wins, and a PROVEN block
- * that fails is a real error.  Not persisted: a restart sees the legacy bits again and drops them again.  Returns 1 = the block now reads as zeros. */
-static int
-file_legacy_drop(struct file_ctx *c, u32 part, u64 blk)
-{
-    struct file_part *p = &c->part[part];
-    u64 w = __atomic_load_n(&p->st[blk / 32], __ATOMIC_SEQ_CST);
-
-    for (;;) {
-        if ((w & SB_W(blk)) == 0)
-            return 1;                   /* dropped by another reader */
-        if ((w & SB_P(blk)) != 0)
-            return 0;                   /* proven: a real EIO */
-        if (__atomic_compare_exchange_n(&p->st[blk / 32], &w, w & ~SB_W(blk), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-            break;
-    }
-    file_stat_add(&c->stats.legacy, 1);
-    if (__atomic_fetch_add(&c->side.legacy_n, 1, __ATOMIC_RELAXED) < FILE_LEGACY_LINES)
-        lkl_printf("ps5: blk written LEGACY block unreadable disk=vd%c part=%u blk=%llu: it was mapped by BFS and never written; it now reads as zeros (a guest write rewrites it)\n",
-                   (int)('a' + c->health->unit), part, (unsigned long long)blk);
-    return 1;
-}
-
-/* The run [pos, pos+n) of the request failed as a whole with a legacy-looking error: read it block by block. */
-static int
-file_read_legacy(struct file_ctx *c, const struct dev_blk_req *r, u32 part, u64 pos, u64 n, u64 offset, unsigned flags, u64 *got)
-{
-    u64 done = 0;
-
-    while (done < n) {
-        const u64 o = offset + pos + done, b = o / FILE_BLOCK_BYTES;
-        u64 e = (b + 1) * FILE_BLOCK_BYTES - o, g = 0;
-        int error = 0;
-
-        if (e > n - done)
-            e = n - done;
-        if (!file_blk_written(&c->part[part], b)) {
-            file_zero_iov(r->buf, r->count, pos + done, e);
-            g = e;
-        } else {
-            error = file_read_run(c, r, part, pos + done, e, offset, flags, &g);
-            if (error != 0 && file_legacy_err(error) && file_legacy_drop(c, part, b)) {
-                file_zero_iov(r->buf, r->count, pos + done, e);
-                g = e;
-                error = 0;
-            }
-        }
-        if (error != 0)
-            return error;
-        done += g;
-        if (g < e)
-            break;
-    }
-    *got = done;
-    return 0;
-}
-
-/* Read length bytes at byte `offset` of the part file into the vector of r.  Without a sidecar that is file_xfer.  With one, the blocks the device never wrote are zero-filled without a host
- * call and the rest is read in runs.  *got (optional) = bytes read; less than length only at the end of the file with FX_EOF_OK. */
-static int
-file_read_range(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 offset, unsigned flags, u64 *got)
-{
-    const struct file_part *p = &c->part[part];
-    u64 pos = 0;
-
-    if (p->st == NULL)
-        return file_xfer(c, r, part, length, offset, flags, got);
-    while (pos < length) {
-        const int wr = file_blk_written(p, (offset + pos) / FILE_BLOCK_BYTES);
-        u64 end = pos, g = 0, want;
-        int error = 0;
-
-        while (end < length && file_blk_written(p, (offset + end) / FILE_BLOCK_BYTES) == wr)
-            end = ((offset + end) / FILE_BLOCK_BYTES + 1) * FILE_BLOCK_BYTES - offset;
-        if (end > length)
-            end = length;
-        want = end - pos;
-        if (!wr) {
-            file_zero_iov(r->buf, r->count, pos, want);
-            file_stat_add(&c->stats.zero_blocks, (want + FILE_BLOCK_BYTES - 1) / FILE_BLOCK_BYTES);
-            g = want;
-        } else {
-            error = file_read_run(c, r, part, pos, want, offset, flags, &g);
-            if (error != 0 && file_legacy_err(error))
-                error = file_read_legacy(c, r, part, pos, want, offset, flags, &g);
-            if (error != 0)
-                return error;
-        }
-        flags &= ~FX_FIRST_READ;
-        pos += g;
-        if (g < want)
-            break;
-    }
-    if (got != NULL)
-        *got = pos;
-    return 0;
 }
 
 /* A read inside one block that is smaller than the block goes through the image cache: the whole block is read once (BFS reads the whole block from the SSD anyway) and the next reads of
@@ -1455,7 +1062,7 @@ file_cache_read(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length,
     t.buf = &one;
     t.count = 1;
     t.buf_owned = 1;
-    error = file_read_range(c, &t, part, be - bs, bs, 0, &got);      /* no FX_EOF_OK: a host file shorter than the geometry is an error here, never zeros */
+    error = file_xfer(c, &t, part, be - bs, bs, 0, &got);      /* no FX_EOF_OK: a host file shorter than the geometry is an error here, never zeros */
     if (error != 0) {
         lkl_host_hlock_lock(c->lock);
         s->state = SLOT_FREE;
@@ -1473,7 +1080,7 @@ file_cache_read(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length,
     return 1;
 }
 
-/* The guest read path: sub-block reads through the cache, everything else through the sidecar-aware range reader. */
+/* The guest read path: sub-block reads through the cache, everything else straight to the host. */
 static int
 file_read(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 offset, unsigned flags)
 {
@@ -1483,10 +1090,10 @@ file_read(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 o
 #endif
         file_cache_read(c, r, part, length, offset))
         return 0;
-    return file_read_range(c, r, part, length, offset, flags, NULL);
+    return file_xfer(c, r, part, length, offset, flags, NULL);
 }
 
-/* Read a whole block into dst for a partial write.  The end of the file is not an error here: the bytes past it are zeros.  A block the device never wrote is zeros without a host read. */
+/* Read a whole block into dst for a partial write.  The end of the file is not an error here: the bytes past it are zeros. */
 static int
 file_block_read(struct file_ctx *c, const struct dev_blk_req *r, u32 part, u64 off, u64 len, u8 *dst)
 {
@@ -1500,7 +1107,7 @@ file_block_read(struct file_ctx *c, const struct dev_blk_req *r, u32 part, u64 o
     t.buf_owned = 1;
     t.wext = NULL;
     t.nwext = 0;
-    error = file_read_range(c, &t, part, len, off, FX_EOF_OK, &got);
+    error = file_xfer(c, &t, part, len, off, FX_EOF_OK, &got);
     if (error == 0 && got < len)
         dev_memset(dst + got, 0, len - got);
     return error;
@@ -1557,8 +1164,8 @@ file_append(struct file_call *call, struct file_chunk *ch, const struct file_wex
  *  - consecutive blocks share a host call (at most FILE_CALL_BLOCKS assembled images each); the last block of a part file may be shorter than FILE_BLOCK_BYTES.
  * Returns 0 or a FreeBSD errno. */
 static int
-file_write_part_run(struct file_ctx *c, struct file_call *call, const struct dev_blk_req *r, u32 part,
-                    u32 nx, int fua, int batch)
+file_write_part(struct file_ctx *c, struct file_call *call, const struct dev_blk_req *r, u32 part,
+                u32 nx, int fua)
 {
     const struct file_wext *x = call->x;
     const u64 plen = c->part[part].size;
@@ -1577,7 +1184,6 @@ file_write_part_run(struct file_ctx *c, struct file_call *call, const struct dev
         const u64 be = bs + FILE_BLOCK_BYTES < plen ? bs + FILE_BLOCK_BYTES : plen;
         u32 hits = 0, only = 0;
         int direct;
-        const int known = file_blk_known(c, part, blk);
 
         for (u32 i = 0; i < nx; i++)
             if (x[i].off < be && x[i].off + x[i].len > bs) {
@@ -1587,7 +1193,7 @@ file_write_part_run(struct file_ctx *c, struct file_call *call, const struct dev
         if (hits == 0)
             continue;
         direct = hits == 1 && x[only].off <= bs && x[only].off + x[only].len >= be;
-        if ((ch.len != 0 && ch.off + ch.len != bs) || (!batch && !known && ch.len != 0) ||
+        if ((ch.len != 0 && ch.off + ch.len != bs) ||
             ch.niov + (direct ? x[only].cnt : 0) + 1 > FILE_CHUNK_IOVS ||
             (!direct && ch.npin == FILE_CALL_BLOCKS)) {
             error = file_chunk_flush(c, call, r, part, &ch);
@@ -1636,7 +1242,7 @@ file_write_part_run(struct file_ctx *c, struct file_call *call, const struct dev
                         file_chunk_drop(c, &ch);
                         return error;
                     }
-                    file_stat_add(c->part[part].st != NULL && !file_blk_written(&c->part[part], blk) ? &c->stats.zero_rmw : &c->stats.rmw_reads, 1);
+                    file_stat_add(&c->stats.rmw_reads, 1);
                 }
             }
             for (u32 i = 0; i < nx; i++) {
@@ -1654,37 +1260,10 @@ file_write_part_run(struct file_ctx *c, struct file_call *call, const struct dev
             file_stat_add(&c->stats.writes, hits);
             file_stat_max(&c->stats.max_writes, hits);
         }
-        if (!known && !batch) {             /* split mode: a possible hole goes to the host alone */
-            file_stat_add(&c->stats.solo, 1);
-            error = file_chunk_flush(c, call, r, part, &ch);
-            if (error != 0)
-                return error;
-        }
     }
     error = file_chunk_flush(c, call, r, part, &ch);
     if (error == 0 && fua)
         error = file_sync_part(c, part);
-    return error;
-}
-
-/* The block writer.  In batch mode a failed risky host call is redone once in split mode: BFS may have mapped holes it never wrote, and this writes every block of the request
- * (one-block calls for the unknown ones, whose allocation BFS rolls back itself on failure).  The same data goes out again, so a repeated error is the real error. */
-static int
-file_write_part(struct file_ctx *c, struct file_call *call, const struct dev_blk_req *r, u32 part,
-                u32 nx, int fua)
-{
-    const int batch = file_bsync_on(c);
-    int error;
-
-    call->risky_fail = 0;
-    error = file_write_part_run(c, call, r, part, nx, fua, batch);
-#if LKL_BLK_BFS_SYNC
-    if (error != 0 && batch && call->risky_fail) {
-        BS_ADD(c, redo, 1);
-        call->risky_fail = 0;
-        error = file_write_part_run(c, call, r, part, nx, fua, 0);
-    }
-#endif
     return error;
 }
 
@@ -2159,175 +1738,6 @@ file_request(void *ctx, struct dev_blk_req *r)
     return error == 0 ? DEV_BLK_STATUS_OK : file_error_status(error);
 }
 
-/* ---- sidecar load ------------------------------------------------------------------------------------------------------------------------------------------------- */
-
-static u32
-file_crc32(const u8 *p, u32 n, u32 skip_lo, u32 skip_hi)
-{
-    u32 crc = 0xffffffffu;
-
-    for (u32 i = 0; i < n; i++) {
-        crc ^= (i >= skip_lo && i < skip_hi) ? 0u : p[i];
-        for (u32 k = 0; k < 8; k++)
-            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
-    }
-    return ~crc;
-}
-
-static void
-file_side_free(struct file_ctx *c)
-{
-    struct file_side *s = &c->side;
-
-    dev_free(s->img);
-    dev_free(s->dirty);
-    s->img = NULL;
-    s->dirty = NULL;
-    if (s->mx != NULL)
-        dev_ops->mutex_free(s->mx);
-    s->mx = NULL;
-}
-
-/* The sidecar cannot be used (or was never valid): back to reading every block from the host file. */
-static void
-file_side_drop(struct file_ctx *c)
-{
-    for (u32 i = 0; i < c->nparts; i++) {
-        dev_free(c->part[i].st);
-        dev_free(c->part[i].snap);
-        c->part[i].st = NULL;
-        c->part[i].snap = NULL;
-    }
-    file_side_free(c);
-}
-
-/* Sidecar sized and its descriptor referenced at BOOT; any failure just leaves the disk without one. */
-static void
-file_side_setup(struct file_ctx *c, void *boot_td, const struct lkl_boot_disk *disk, const struct lkl_kimports *ki, void *rights, u64 end)
-{
-    struct file_side *s = &c->side;
-    const char *why = NULL;
-    int error;
-
-    if (disk->written_fd1 == 0)
-        return;
-    if (c->nparts > SIDE_MAX_PARTS)
-        why = "too many parts";
-    else if (dev_ops == NULL || dev_ops->mutex_alloc == NULL)
-        why = "no mutex";
-    else {
-        s->bytes = (end + SIDE_BLOCK_BYTES - 1) / SIDE_BLOCK_BYTES * SIDE_BLOCK_BYTES;
-        s->nblk = (u32)(s->bytes / SIDE_BLOCK_BYTES);
-        s->img = dev_alloc((unsigned long)s->bytes);
-        s->mx = dev_ops->mutex_alloc(0);
-        if (!c->read_only)
-            s->dirty = dev_alloc(s->nblk);
-        if (s->img == NULL || s->mx == NULL || (!c->read_only && s->dirty == NULL))
-            why = "out of memory";
-        else if ((error = ki->fget(boot_td, (int)disk->written_fd1 - 1, rights, &s->fp)) != 0) {
-            s->fp = NULL;
-            why = "descriptor not usable";
-        } else {
-            DEV_ATOMIC_ADD(&file_fds.ref, 1);
-            if (s->dirty != NULL)
-                dev_memset(s->dirty, 0, s->nblk);
-        }
-    }
-    if (why != NULL) {
-        file_side_free(c);
-        lkl_printf("ps5: blk written sidecar not used (%s): legacy behaviour\n", why);
-    }
-}
-
-/* The image read from the file is the one this disk's geometry describes.  NULL = yes, else why not. */
-static const char *
-file_side_check(struct file_ctx *c)
-{
-    const struct side_hdr *h = (const struct side_hdr *)(const void *)c->side.img;
-    const struct side_rec *rec = (const struct side_rec *)(const void *)(c->side.img + SIDE_HDR_FIXED);
-    const char *magic = "INOSWRT1";
-
-    for (u32 i = 0; i < 8; i++)
-        if (h->magic[i] != (u8)magic[i])
-            return "bad magic";
-    if (h->version != SIDE_VERSION)
-        return "unsupported version";
-    if (h->nparts != c->nparts || h->block_bytes != FILE_BLOCK_BYTES)
-        return "geometry differs";
-    if (h->file_bytes != c->side.bytes)
-        return "size differs";
-    if (h->hdr_len != SIDE_HDR_FIXED + SIDE_REC_BYTES * c->nparts || h->hdr_len > SIDE_BLOCK_BYTES)
-        return "bad header length";
-    if (file_crc32(c->side.img, h->hdr_len, 12, 16) != h->crc)
-        return "header checksum";
-    for (u32 i = 0; i < c->nparts; i++)
-        if (rec[i].size != c->part[i].size || rec[i].nblk != c->part[i].nblk || rec[i].woff != c->part[i].woff)
-            return "part geometry differs";
-    return NULL;
-}
-
-/* Live bits from the image, and the allocation bitmap from them (every block of a complete part is allocated: the split rule no longer applies). */
-static const char *
-file_side_arm(struct file_ctx *c)
-{
-    const struct side_rec *rec = (const struct side_rec *)(const void *)(c->side.img + SIDE_HDR_FIXED);
-
-    for (u32 i = 0; i < c->nparts; i++) {
-        struct file_part *p = &c->part[i];
-
-        p->st = dev_alloc((unsigned long)(p->nwords * 8));
-        if (!c->read_only)
-            p->snap = dev_alloc((unsigned long)(p->nwords * 8));
-        if (p->st == NULL || (!c->read_only && (p->snap == NULL || p->smx == NULL)))
-            return "out of memory or mutex";
-    }
-    for (u32 i = 0; i < c->nparts; i++) {
-        struct file_part *p = &c->part[i];
-
-        dev_memcpy(p->st, c->side.img + p->woff, (unsigned long)(p->nwords * 8));
-        if (p->alloc == NULL)
-            continue;
-        if ((rec[i].flags & SIDE_PART_COMPLETE) != 0) {
-            dev_memset(p->alloc, 0xff, (unsigned long)((p->nblk + 63) / 64 * 8));
-        } else {
-            for (u64 b = 0; b < p->nblk; b++)
-                if ((p->st[b / 32] & SB_W(b)) != 0)
-                    p->alloc[b / 64] |= 1ull << (b % 64);
-        }
-    }
-    return NULL;
-}
-
-static void
-file_side_load(struct file_ctx *c)
-{
-    struct file_side *s = &c->side;
-    const char *why = NULL;
-
-    if (s->img == NULL)
-        return;
-    if (file_side_io(c, s->img, s->bytes, 0, 0) != 0)
-        why = "read failed or file too short";
-    else
-        why = file_side_check(c);
-    if (why == NULL)
-        why = file_side_arm(c);
-    if (why != NULL) {
-        lkl_printf("ps5: blk written sidecar disabled disk=vd%c: %s (legacy behaviour: every block is read from the host file)\n", (int)('a' + c->health->unit), why);
-        file_side_drop(c);
-        return;
-    }
-    {
-        u32 complete = 0;
-        const struct side_rec *rec = (const struct side_rec *)(const void *)(s->img + SIDE_HDR_FIXED);
-
-        for (u32 i = 0; i < c->nparts; i++)
-            complete += (rec[i].flags & SIDE_PART_COMPLETE) != 0;
-        lkl_printf("ps5: blk written sidecar loaded disk=vd%c parts=%u complete=%u bytes=%llu\n", (int)('a' + c->health->unit), c->nparts, complete,
-                   (unsigned long long)s->bytes);
-    }
-}
-
 static int
 file_open(void *ctx)
 {
@@ -2353,22 +1763,6 @@ file_open(void *ctx)
         (void)DK(fdrop)(c->part[i].fp, dev_curthread());
         DEV_ATOMIC_ADD(&file_fds.unref, 1);
         c->part[i].fp = NULL;
-    }
-    if (c->side.fp != NULL) {
-        int kfd = -1;
-        int error = DK(finstall)(dev_curthread(), c->side.fp, &kfd, 0, NULL);
-
-        if (error == 0) {
-            DEV_ATOMIC_ADD(&file_fds.open, 1);
-            c->side.kfd = kfd;
-            (void)DK(fdrop)(c->side.fp, dev_curthread());
-            DEV_ATOMIC_ADD(&file_fds.unref, 1);
-            c->side.fp = NULL;
-            file_side_load(c);
-        } else {
-            lkl_printf("ps5: blk written sidecar not installed (errno %d): legacy behaviour\n", error);
-            file_side_drop(c);
-        }
     }
     return 0;
 }
@@ -2402,11 +1796,6 @@ file_close(void *ctx)
             c->part[i].kfd = -1;
         }
     }
-    if (c->side.kfd >= 0) {
-        (void)DK(kern_close)(dev_curthread(), c->side.kfd);
-        DEV_ATOMIC_ADD(&file_fds.close, 1);
-        c->side.kfd = -1;
-    }
 }
 
 static void
@@ -2419,18 +1808,11 @@ file_release(void *ctx)
             (void)DK(fdrop)(c->part[i].fp, dev_curthread());
             DEV_ATOMIC_ADD(&file_fds.unref, 1);
         }
-    if (c->side.fp != NULL) {
-        (void)DK(fdrop)(c->side.fp, dev_curthread());
-        DEV_ATOMIC_ADD(&file_fds.unref, 1);
-    }
     for (u32 i = 0; i < c->nparts; i++) {
         dev_free(c->part[i].alloc);
-        dev_free(c->part[i].st);
-        dev_free(c->part[i].snap);
         if (c->part[i].smx != NULL)
             dev_ops->mutex_free(c->part[i].smx);
     }
-    file_side_free(c);
     if (c->lock != NULL)
         lkl_host_hlock_free(c->lock);
     if (c->bs.lock != NULL)
@@ -2463,11 +1845,11 @@ lkl_dev_file_line(void)
                (unsigned long long)n.part_open, (unsigned long long)n.part_close,
                (unsigned long long)n.part_ref, (unsigned long long)n.part_unref);
     if (file_bs.risky != 0 || file_bs.fail != 0)
-        lkl_printf("ps5: stats: bfs-sync calls=%llu joined=%llu retry=%llu fail=%llu latched=%llu avg_us=%llu max_us=%llu risky=%llu blocks=%llu redo=%llu\n",
+        lkl_printf("ps5: stats: bfs-sync calls=%llu joined=%llu retry=%llu fail=%llu avg_us=%llu max_us=%llu risky=%llu blocks=%llu\n",
                    (unsigned long long)DEV_ATOMIC_LOAD(&file_bs.calls), (unsigned long long)DEV_ATOMIC_LOAD(&file_bs.joined), (unsigned long long)DEV_ATOMIC_LOAD(&file_bs.retry),
-                   (unsigned long long)DEV_ATOMIC_LOAD(&file_bs.fail), (unsigned long long)DEV_ATOMIC_LOAD(&file_bs.latched),
+                   (unsigned long long)DEV_ATOMIC_LOAD(&file_bs.fail),
                    (unsigned long long)(file_bs.calls ? DEV_ATOMIC_LOAD(&file_bs.us_sum) / DEV_ATOMIC_LOAD(&file_bs.calls) : 0), (unsigned long long)DEV_ATOMIC_LOAD(&file_bs.us_max),
-                   (unsigned long long)DEV_ATOMIC_LOAD(&file_bs.risky), (unsigned long long)DEV_ATOMIC_LOAD(&file_bs.blocks), (unsigned long long)DEV_ATOMIC_LOAD(&file_bs.redo));
+                   (unsigned long long)DEV_ATOMIC_LOAD(&file_bs.risky), (unsigned long long)DEV_ATOMIC_LOAD(&file_bs.blocks));
 }
 
 int
@@ -2481,14 +1863,13 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
     u32 nsets = 0, nparts = 1, first = 0;
     u64 total = 0;
     unsigned long alloc_bytes;
-    u64 side_off = SIDE_BLOCK_BYTES;
     int error;
 
     if (ki == NULL || disk == NULL || boot_td == NULL || disk->fd < 0)
         return LKL_EINVAL;
-    if (disk->size == 0 || (disk->size & 511) != 0 || disk->written_fd1 > 0x7fffffffu ||
+    if (disk->size == 0 || (disk->size & 511) != 0 ||
         (disk->flags & ~(LKL_BOOT_F_DISK_RO | LKL_BOOT_F_DISK_SWAP |
-                         LKL_BOOT_F_DISK_GROW | LKL_BOOT_F_DISK_STRIPED | LKL_BOOT_F_DISK_BFS_BATCH)) != 0)
+                         LKL_BOOT_F_DISK_GROW | LKL_BOOT_F_DISK_STRIPED)) != 0)
         return LKL_EINVAL;
     if (disk->flags & LKL_BOOT_F_DISK_STRIPED) {
         nsets = disk->stripe_set_count;
@@ -2548,25 +1929,14 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
     c->part = (struct file_part *)(c->sets + nsets);
     c->read_only = (disk->flags & LKL_BOOT_F_DISK_RO) != 0;
     c->capacity = disk->size;
-    c->side.kfd = -1;
     if (!c->read_only) {
         c->slot = (struct file_slot *)(c->part + nparts);
         c->calls = (struct file_call *)(c->slot + FILE_CACHE_BLOCKS);
     }
-#if LKL_BLK_BFS_SYNC
-    if ((disk->flags & LKL_BOOT_F_DISK_BFS_BATCH) != 0 && !c->read_only) {
-        const char *why = NULL;
-
-        if (ki->bfs_fbc_sync == NULL)
-            why = "no bfs_fbc_sync import";
-        else if ((c->bs.lock = dev_ops->mutex_alloc(0)) == NULL)
-            why = "no mutex";
-        else
-            c->bs.state = BS_ON;
-        if (why != NULL)
-            lkl_printf("ps5: blk bfsbatch requested but unavailable (%s): one block per host call\n", why);
+    if (!c->read_only && ki->bfs_fbc_sync != NULL && (c->bs.lock = dev_ops->mutex_alloc(0)) == NULL) {
+        file_release(c);
+        return LKL_ENOMEM;
     }
-#endif
     (void)ki->cap_rights_init_(0, rights, 0ull);
     for (u32 s = 0; s < (nsets ? nsets : 1); s++) {
         const struct lkl_boot_stripe_set *set = nsets ? &disk->stripe_sets[s] : NULL;
@@ -2585,9 +1955,6 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
             part->size = set ? ((set->size / set->stripe_bytes) / count + (p < (set->size / set->stripe_bytes) % count)) *
                                    set->stripe_bytes : disk->size;
             part->nblk = (part->size + FILE_BLOCK_BYTES - 1) / FILE_BLOCK_BYTES;
-            part->nwords = (part->nblk + 31) / 32;
-            part->woff = side_off;
-            side_off += part->nwords * 8;
             if (dev_ops != NULL && dev_ops->mutex_alloc != NULL)
                 part->smx = dev_ops->mutex_alloc(0);
             if (!c->read_only) {
@@ -2608,7 +1975,6 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
         }
         first += count;
     }
-    file_side_setup(c, boot_td, disk, ki, rights, side_off);
     if (!c->read_only) {
         c->lock = lkl_host_hlock_alloc();
         c->data = dev_alloc((unsigned long)FILE_CACHE_BLOCKS * FILE_BLOCK_BYTES);

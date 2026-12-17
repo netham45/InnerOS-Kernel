@@ -600,7 +600,7 @@ static void t_blkdiag_block_counters(void)
         CHECK_EQ(*r[i].status, 0);
     g_log[0] = 0;
     dev_blk_profile_line();
-    CHECK(strstr(g_log, "ps5: blkdiag disk=vda blocks full=1 assembled=4 guest_writes=6 writes_per_block_x10=15 max_writes=3 rmw_reads=2 cache_hits=2 solo=0\n") != NULL);
+    CHECK(strstr(g_log, "ps5: blkdiag disk=vda blocks full=1 assembled=4 guest_writes=6 writes_per_block_x10=15 max_writes=3 rmw_reads=2 cache_hits=2\n") != NULL);
     g_log[0] = 0;
     dev_blk_profile_line();                                  /* the interval counters were reset */
     CHECK(strstr(g_log, "blkdiag disk=vda blocks") == NULL);

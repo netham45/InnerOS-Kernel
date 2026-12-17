@@ -835,14 +835,6 @@ static void test_mode_and_hooks(void)
     image[0xaff5e0 + 5] ^= 0x44;                                        /* neither stock nor patched: refuse, mode unchanged */
     assert(ps5_panicdump_set_mode(PDF_MODE_IMMEDIATE) == -1 && ps5_panicdump_mode() == PDF_MODE_GRACEFUL);
     image[0xaff5e0 + 5] ^= 0x44;
-    /* the loader's stage control byte: mode + 1 in bits 0..1 */
-    ps5_panicdump_stage_ctl(1);
-    assert(ps5_panicdump_mode() == PDF_MODE_PARK && image[0xaff5e0] == 0x31);
-    ps5_panicdump_stage_ctl(2);
-    assert(ps5_panicdump_mode() == PDF_MODE_IMMEDIATE && image[0xaff5e0] == 0x55);
-    ps5_panicdump_stage_ctl(0);                                         /* 0 = leave it */
-    assert(ps5_panicdump_mode() == PDF_MODE_IMMEDIATE);
-
     /* PARK: stage 1, interrupts back on, then parked with no ICC */
     ps5_panicdump_set_mode(PDF_MODE_PARK);
     pd_c.depth = 0;
@@ -884,26 +876,6 @@ static void test_mode_and_hooks(void)
     RUN(ps5_panicdump_entry(&f));
     assert(icc_sends == 3 && s2_u32(0x18) == 2 && pd_c.req == 0);
     ps5_panicdump_disarm(&b);
-    /* mode applied at arm time from the stage control byte */
-    fresh();
-    memset(&pd_c, 0, sizeof(pd_c));
-    ps5_panicdump_stage_ctl(2);                                         /* IMMEDIATE */
-    assert(ps5_panicdump_arm(&b) == 0 && ps5_panicdump_mode() == PDF_MODE_IMMEDIATE && image[0xaff5e0] == 0x55);
-    ps5_panicdump_disarm(&b);
-    /* the SYNTH action: stage 1 once from the rescue thread, no reset and no park */
-    fresh();
-    memset(&pd_c, 0, sizeof(pd_c));
-    ps5_panicdump_stage_ctl(PS5_PD_CTL_SYNTH | 3);
-    assert(ps5_panicdump_arm(&b) == 0);
-    {
-        unsigned i;
-
-        for (i = 0; i < 2000 && !(check() == PDF_CHECK_OK && pdf_ld32(FCRAM, PDF_OFF_ENTRY) == PDF_ENTRY_SYNTH); i++)
-            usleep(1000);
-        assert(check() == PDF_CHECK_OK && pdf_ld32(FCRAM, PDF_OFF_ENTRY) == PDF_ENTRY_SYNTH && icc_sends == 0);
-        assert(ps5_panicdump_synth() == PDF_CHECK_OK && pdf_ld32(FCRAM, PDF_OFF_SEQ) >= 2 && !(pdf_ld32(FCRAM, PDF_OFF_FLAGS) & PDF_F_RESET));
-    }
-    ps5_panicdump_disarm(&b);
 }
 
 static void test_quiesce(void)
@@ -938,8 +910,7 @@ static void graceful_setup(struct ps5_bases *b)
 {
     fresh();
     memset(&pd_c, 0, sizeof(pd_c));
-    ps5_panicdump_stage_ctl(3);                                         /* GRACEFUL */
-    assert(ps5_panicdump_arm(b) == 0 && ps5_panicdump_mode() == PDF_MODE_GRACEFUL);
+    assert(ps5_panicdump_arm(b) == 0 && ps5_panicdump_set_mode(PDF_MODE_GRACEFUL) == 0 && ps5_panicdump_mode() == PDF_MODE_GRACEFUL);   /* GRACEFUL */
     {   /* the thread is created long before any panic in real life: wait for it to be up */
         unsigned i;
 
@@ -1048,8 +1019,7 @@ static void test_fallbacks(void)
     fresh();
     memset(&pd_c, 0, sizeof(pd_c));
     fail_thread_start = 1;
-    ps5_panicdump_stage_ctl(3);
-    assert(ps5_panicdump_arm(&b) == 0);
+    assert(ps5_panicdump_arm(&b) == 0 && ps5_panicdump_set_mode(PDF_MODE_GRACEFUL) == 0);
     pd_c.alive = 1;                                                      /* claim a thread that does not exist */
     pd_c.depth = 0;
     fast_time = 1;

@@ -20,9 +20,6 @@ int lkl_printf(const char *fmt, ...);
 #ifndef PS5_PANICDUMP_DEFAULT_MODE
 #define PS5_PANICDUMP_DEFAULT_MODE PDF_MODE_PARK
 #endif
-#ifndef PS5_PANICDUMP_BOOT_CTL
-#define PS5_PANICDUMP_BOOT_CTL 0u             /* build-time stage control byte (PS5_PD_CTL_*), used when the loader's stage word carries none: -DPS5_PANICDUMP_BOOT_CTL=0x4|1 etc. */
-#endif
 
 /* ---- Sony data (TEXT + raw offset) -------------------------------------------------------------------------------------------------------------------------------------------- */
 #define PDA_PANICSTR       0x38b5170ull      /* panicstr pointer (ps5_panicdiag.c, console-proven reader) */
@@ -135,7 +132,6 @@ struct pd_ctl {
     volatile ps5_u32 mode;                               /* PDF_MODE_* */
     volatile ps5_u32 req;                                /* 0 idle, 1 requested by the panicking CPU, 2 running, 3 returned */
     volatile ps5_u32 stop;                               /* thread stop word */
-    volatile ps5_u32 action;                             /* PS5_PD_CTL_* actions for the rescue thread */
     volatile ps5_u32 step;                               /* PDF_S2_* running, 0xff none */
     volatile ps5_u32 send_token;                         /* 0 free, 1 taken: whoever holds it sends the ICC message */
     volatile ps5_u64 step_tsc;
@@ -143,10 +139,8 @@ struct pd_ctl {
     volatile ps5_u32 alive;
     ps5_u32 thread_up;                                   /* arm started the rescue thread and nobody stopped it since */
     volatile ps5_u32 depth;                              /* entries into the dump path (>1 = recursion) */
-    volatile ps5_u32 synth_busy;
     ps5_u32 reset_flags;
     ps5_u32 deadline_ms;
-    ps5_u32 pending_ctl;
     ps5_u32 armed;
 };
 static struct pd_ctl pd_c;
@@ -755,7 +749,7 @@ static int pd_stage1(const struct pd_frame *f, ps5_u32 entry, ps5_u32 mode, int 
     }
     if (running)
         flags |= PDF_F_RUNNING;
-    if (mode != PDF_MODE_PARK && entry != PDF_ENTRY_SYNTH)
+    if (mode != PDF_MODE_PARK)
         flags |= PDF_F_RESET;
     if (pd_ok(pd_t(PDA_REC), PDF_SONY_REC_LEN) && pd_ld64(pd_t(PDA_REC_RIP)) == 0)
         flags |= PDF_F_NOTRAP;                                               /* 0x802f70 never filled the record (a plain panic(), not a trap) */
@@ -1079,15 +1073,7 @@ static void pd_rescue(void *arg)
     (void)arg;
     __atomic_store_n(&pd_c.alive, 1, __ATOMIC_RELEASE);
     while (!pd_c.stop) {
-        const ps5_u32 act = __atomic_exchange_n(&pd_c.action, 0, __ATOMIC_ACQ_REL);
-
         pd_c.hb_tsc = pd_tsc();
-        if (act & PS5_PD_CTL_SYNTH)
-            (void)ps5_panicdump_synth();
-        if (act & PS5_PD_CTL_RESETNOW)
-            pd_reset_now(0);
-        if (act & PS5_PD_CTL_PANIC)
-            __asm__ volatile("ud2");
         if (__sync_val_compare_and_swap(&pd_c.req, 1, 2) == 1) {
             pd_stage2(pd_e.curthread());
             __atomic_store_n(&pd_c.req, 3, __ATOMIC_RELEASE);
@@ -1102,24 +1088,6 @@ static void pd_rescue(void *arg)
 }
 
 /* ---- public API ------------------------------------------------------------------------------------------------------------------------------------------------------------ */
-int ps5_panicdump_synth(void)
-{
-    struct pd_frame f;
-    int rc;
-
-    pd_zero(&f, sizeof(f));
-    f.kind = 1;
-    f.rsp_old = (ps5_u64)(unsigned long)__builtin_frame_address(0);
-    f.rbp = (ps5_u64)(unsigned long)__builtin_frame_address(0);
-    f.rflags = 0x200;
-    __atomic_store_n(&pd_c.synth_busy, 1, __ATOMIC_RELEASE);
-    rc = pd_stage1(&f, PDF_ENTRY_SYNTH, pd_c.mode, 1, pd_e.cpuid());
-    __atomic_store_n(&pd_c.synth_busy, 0, __ATOMIC_RELEASE);
-    if (rc == -1)
-        return -1;
-    return pdf_check((const ps5_u8 *)(unsigned long)W.base, PDF_REGION_LEN);          /* reads back through the BAR: header, then total_len bytes */
-}
-
 unsigned ps5_panicdump_mode(void)
 {
     return pd_c.mode;
@@ -1128,16 +1096,6 @@ unsigned ps5_panicdump_mode(void)
 void ps5_panicdump_set_deadline_ms(unsigned ms)
 {
     pd_c.deadline_ms = ms < 3000u ? 3000u : (ms > 5000u ? 5000u : ms);
-}
-
-void ps5_panicdump_stage_ctl(unsigned ctl)
-{
-    pd_c.pending_ctl = ctl;
-    if (pd_c.armed) {
-        if (ctl & PS5_PD_CTL_MODE_MASK)
-            (void)ps5_panicdump_set_mode((ctl & PS5_PD_CTL_MODE_MASK) - 1u);
-        __atomic_or_fetch(&pd_c.action, ctl & (PS5_PD_CTL_SYNTH | PS5_PD_CTL_PANIC | PS5_PD_CTL_RESETNOW), __ATOMIC_RELEASE);
-    }
 }
 
 static void pd_wr64(ps5_u64 a, ps5_u64 v)
@@ -1472,15 +1430,12 @@ int ps5_panicdump_arm(const struct ps5_bases *b)
         return 4;
     pd_zero(&pd_desc, sizeof(pd_desc));
     pd_c.mode = PS5_PANICDUMP_DEFAULT_MODE;
-    if (!pd_c.pending_ctl)
-        pd_c.pending_ctl = PS5_PANICDUMP_BOOT_CTL;
     pd_c.deadline_ms = 4000;
     pd_c.stop = 0;
     pd_c.req = 0;
     pd_c.step = 0xff;
     pd_c.send_token = 0;
     pd_c.depth = 0;
-    pd_c.action = 0;
     pd_desc.entry = (ps5_u64)(unsigned long)&ps5_panicdump_entry;
     pd_desc.stack_top = (ps5_u64)(unsigned long)(pd_stack + PD_STACK_BYTES);
     pd_desc.rec_entry = (ps5_u64)(unsigned long)&ps5_panicdump_entry_rec;
@@ -1492,12 +1447,6 @@ int ps5_panicdump_arm(const struct ps5_bases *b)
     else
         pd_c.thread_up = 1;
     pd_c.armed = 1;
-    {
-        const unsigned ctl = pd_c.pending_ctl;
-
-        if (ctl & PS5_PD_CTL_MODE_MASK)
-            pd_c.mode = (ctl & PS5_PD_CTL_MODE_MASK) - 1u;
-    }
     if (ps5_panicdump_set_mode(pd_c.mode) != 0) {
         lkl_printf("ps5: panicdump: stop_cpus_hard patch failed: not armed\n");
         pd_c.armed = 0;
@@ -1506,9 +1455,6 @@ int ps5_panicdump_arm(const struct ps5_bases *b)
     pd_wr64(pd_t(PD_PAD_SLOT), (ps5_u64)(unsigned long)&pd_desc);           /* last: the pad is live from here */
     lkl_printf("ps5: panicdump: armed mode=%u (0 park, 1 immediate, 2 graceful) pad=%llx desc=%llx stack=%llx\n", pd_c.mode, pd_t(PD_PAD_BASE), (ps5_u64)(unsigned long)&pd_desc,
                pd_desc.stack_top);
-    if (pd_c.pending_ctl & (PS5_PD_CTL_SYNTH | PS5_PD_CTL_PANIC | PS5_PD_CTL_RESETNOW))
-        __atomic_or_fetch(&pd_c.action, pd_c.pending_ctl & (PS5_PD_CTL_SYNTH | PS5_PD_CTL_PANIC | PS5_PD_CTL_RESETNOW), __ATOMIC_RELEASE);
-    pd_c.pending_ctl &= PS5_PD_CTL_MODE_MASK;                                /* actions run once */
     return 0;
 }
 

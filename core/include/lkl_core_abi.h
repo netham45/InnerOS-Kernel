@@ -469,7 +469,6 @@ struct lkl_ctl_state_args {
 #define LKL_BOOT_F_DISK_SWAP   0x2u /* dedicated writable raw device; initialize and enable swap before PID 1 */
 #define LKL_BOOT_F_DISK_GROW   0x4u /* writable ext4 root only: grow the filesystem to the mounted device's capacity */
 #define LKL_BOOT_F_DISK_STRIPED 0x8u /* host-only, variable-size sets of 1 MiB-striped backing files */
-#define LKL_BOOT_F_DISK_BFS_BATCH 0x10u /* host-file disks on Sony BFS: allow one host write call to allocate several 64 KiB blocks and persist the BFS free-block bitmap right after it (dev_blk_file.c "BFS batch writes"); no effect (one block per call) when the target has no bfs_fbc_sync import */
 #define LKL_BOOT_STRIPE_BYTES (1u << 20)
 #define LKL_BOOT_STRIPE_MIN_PARTS 8u
 #define LKL_BOOT_STRIPE_MAX_PART_BYTES (8ull << 30)
@@ -571,7 +570,6 @@ struct lkl_boot_disk {
                                        (lklctl fstat()s the image; the core has no fstat import) */
     const struct lkl_boot_stripe_set *stripe_sets; /* caller space; NULL for a single file */
     lkl_u32 stripe_set_count;         /* zero for a single file */
-    lkl_u32 written_fd1;              /* 0 = none, else the descriptor (+1) of the disk's 'written' sidecar, opened read/write by the BOOT caller (core/dev/dev_blk_file.c "The 'written' sidecar"); was stripe_reserved (zero) */
 };
 #define LKL_BOOT_NETDEV_IPV4 1    /* lkl_ctl_boot_args.netdev_ipv4 exists */
 #define LKL_BOOT_SND_F_REQUIRE_SERVER 0x1u   /* BOOT fails when the PulseAudio server is absent (default: the connection is made at the first PCM prepare) */

@@ -56,8 +56,6 @@ extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 extern int ps5_panicdiag_install(const struct ps5_bases *b) __attribute__((weak));
 extern int ps5_panicdiag_remove(const struct ps5_bases *b) __attribute__((weak));
 /* Panic dump / graceful reset (core/target/ps5_diag/ps5_panicdump.c): stage word bits 48..55 select its mode and one-shot actions (ps5_panicdump.h); armed by ps5_panicdiag_install. */
-extern void ps5_panicdump_stage_ctl(unsigned ctl) __attribute__((weak));
-#define PS5_PANICDUMP_STAGE_MASK_ (0xffull << 48)
 /* 10.60 GPU hang capture (core/target/ps5_diag/ps5_gpuhang.c); absent in host builds that do not link it. */
 extern int ps5_gpuhang_install(const struct ps5_bases *b) __attribute__((weak));
 extern void ps5_gpuhang_remove(void) __attribute__((weak));
@@ -776,8 +774,7 @@ int ps5_stage_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, cons
     const unsigned req = (unsigned)(uap[PS5_UAP_STAGE] & 0xff);
     const unsigned ram_arg = (unsigned)((uap[PS5_UAP_STAGE] >> 8) & 0xfff);
     const unsigned flag_arg = (unsigned)((uap[PS5_UAP_STAGE] >> PS5_STAGE_FLAG_SHIFT) & PS5_STAGE_FLAG_MASK);
-    const ps5_u64 cpu_bits = uap[PS5_UAP_STAGE] & ~0xffffffffull & ~PS5_PANICDUMP_STAGE_MASK_;
-    const unsigned pd_ctl = (unsigned)((uap[PS5_UAP_STAGE] & PS5_PANICDUMP_STAGE_MASK_) >> 48);
+    const ps5_u64 cpu_bits = uap[PS5_UAP_STAGE] & ~0xffffffffull;
     struct ps5_bases bases;
     const ps5_u8 *wire;
     ps5_u32 wire_size;
@@ -809,8 +806,6 @@ int ps5_stage_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, cons
     if (!kptr(bases.text) || (bases.text & 0xfff))
         return finish(td, req, 0, PS5_E_BASES);
     bases.data = bases.text;
-    if (ps5_panicdump_stage_ctl)
-        ps5_panicdump_stage_ctl(pd_ctl);        /* before PREPARE installs and arms the pad: the mode applies at arm time, the actions run on the rescue kthread */
     /* Wire values remain loader-owned until stage 1 has relocated the image. */
     if (!kptr((ps5_u64)(unsigned long)td))
         return finish(td, req, 0, PS5_E_TD);
@@ -884,8 +879,10 @@ int ps5_stage_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, cons
         const ps5_u8 *code = available >= 0x76 && bases.text <= ~(ps5_u64)0 - off ?
             (const ps5_u8 *)(ps5_u64)(bases.text + off) : NULL;
 
-        if (!ps5_tables_verify_bfs_sync(&ps5_imports, code, code ? available : 0))
-            lkl_printf("ps5: bfs bitmap sync signature mismatch; host writes stay one block per call\n");
+        if (!ps5_tables_verify_bfs_sync(&ps5_imports, code, code ? available : 0)) {
+            lkl_printf("ps5: bfs bitmap sync signature mismatch; batched host writes need it: refusing\n");
+            return finish(td, req, PS5_STAGE_ARGS, PS5_E_DETAIL(PS5_E_TABLES, 0));
+        }
     }
     lkl_printf("ps5: tables raw=%u adapted=%u refused=%u optional=%u/%u\n", ps5_stats.raw, ps5_stats.adapted,
                ps5_stats.refused, ps5_stats.optional_bound, ps5_stats.optional_bound + ps5_stats.optional_null);

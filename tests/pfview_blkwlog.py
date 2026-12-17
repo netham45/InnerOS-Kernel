@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for the host write log (`ps5: blk wlog`): core/dev/dev_blk_file.c file_wlog_* (the encoder) against ps5/pf/pfview/blkwlog.py (the decoder).
 
-The real C encoder is exercised through the core/dev host test (DEV_BLK_HOSTLOG_DUMP): it runs hole fills, a coalesced run, a failed write and an fsync against the file
+The real C encoder is exercised through the core/dev host test (DEV_BLK_HOSTLOG_DUMP): it runs batched hole fills, an overwrite, a failed write and an fsync against the file
 backend and dumps the lines it printed and the calls it made.  The tests here decode those lines, check every call, re-encode them (the Python encoder must reproduce the
 C text byte for byte), count sequence gaps and join host-error blocks with their write history.
 
@@ -82,9 +82,9 @@ class CEncoder(unittest.TestCase):
         for r, c in zip(recs, self.calls):
             self.assertEqual((r.seq, r.disk, 'write' if r.op == 'w' else 'fsync', r.part, r.blk, r.cnt, int(r.hole), r.err, r.ms),
                              (int(c['seq']), c['d'], c['op'], int(c['part']), int(c['blk']), int(c['cnt']), int(c['hole']), int(c['err']), int(c['ms'])))
-        # the run: four hole fills, one four-block overwrite, hole 7, run 8..10... the shape the C test dumps
+        # the run: one four-block hole fill, one four-block overwrite, hole run 7..11, then single-block holes: the shape the C test dumps
         self.assertEqual([(r.op, r.blk, r.cnt, r.hole, r.err) for r in recs[:5]],
-                         [('w', 0, 1, True, 0), ('w', 1, 1, True, 0), ('w', 2, 1, True, 0), ('w', 3, 1, True, 0), ('w', 0, 4, False, 0)])
+                         [('w', 0, 4, True, 0), ('w', 0, 4, False, 0), ('w', 7, 5, True, 0), ('w', 4, 1, True, 0), ('w', 5, 1, True, 0)])
         self.assertTrue(any(r.err == 28 and r.hole for r in recs))
         self.assertEqual(recs[-1].op, 'f')
 

@@ -738,7 +738,7 @@ static void reset_mocks(void)
     atomic_store(&g_burst_observe_file, -1); atomic_store(&g_wlog_n, 0); atomic_store(&g_bad_writes, 0); atomic_store(&g_write_gate_file, -1);
     atomic_store(&g_burst_reads_at_write, -1);
     atomic_store(&g_event_seq, 0); atomic_store(&g_ev_n_write, 0); atomic_store(&g_ev_n_fsync, 0); atomic_store(&g_trigger_count, 0);
-    dev_blk_file_test_no_read_cache = 1;                    /* the read cache has its own tests (dev_blk_written_host.inc) */
+    dev_blk_file_test_no_read_cache = 1;                    /* the read cache has its own tests (dev_blk_readcache_host.inc) */
     dev_blk_file_test_assume_allocated = 1;                 /* call-shape tests are not about BFS holes; the hole tests clear it */
     atomic_store(&g_bfs_model, 0); atomic_store(&g_bfs_sync_delay_us, 0); atomic_store(&g_bfs_sync_active, 0); atomic_store(&g_bfs_sync_peak, 0);
     for (int i = 0; i < 36; i++) atomic_store(&g_bfs_map[i], 0);
@@ -856,14 +856,14 @@ static void t_negotiate_and_config(void)
     CHECK_EQ(fc1.part_open - fc0.part_open, fc1.part_close - fc0.part_close);   /* nothing left open ... */
     CHECK_EQ(fc1.part_close - fc0.part_close, 1);
     CHECK_EQ(fc1.part_ref - fc0.part_ref, fc1.part_unref - fc0.part_unref);     /* ... and no reference held */
-    {   /* the periodic line prints the same four counters */
+    {   /* the periodic line prints the same four counters (the cumulative bfs-sync line may follow once a risky call ran) */
         char fields[160];
         g_log[0] = 0;
         lkl_dev_file_line();
         snprintf(fields, sizeof(fields), "ps5: stats: host-files part_open=%llu part_close=%llu part_ref=%llu part_unref=%llu\n",
                  (unsigned long long)fc1.part_open, (unsigned long long)fc1.part_close,
                  (unsigned long long)fc1.part_ref, (unsigned long long)fc1.part_unref);
-        CHECK(strcmp(g_log, fields) == 0);
+        CHECK(strncmp(g_log, fields, strlen(fields)) == 0);
     }
 }
 
@@ -2513,101 +2513,8 @@ static void hole_reset_log(void)
 extern void dev_blk_wlog_tick(void);
 #include "dev_blk_hostlog_host.inc"                           /* the host write log and `blkdiag dur` */
 
-/* The split decision: a block this device has not written is a possible hole and goes alone; only runs of blocks it wrote successfully stay coalesced. */
-static void t_hole_split_decision(void)
-{
-    struct drv d; int used;
-
-    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
-    dev_blk_file_test_assume_allocated = 0;
-    hole_reset_log();
-    CHECK_EQ(hole_write(&d, 0, 4, 0x41, &used), 0);                      /* 4 unknown blocks: four one-block calls, never one 256 KiB call */
-    CHECK_EQ(g_write_calls, 4);
-    for (int i = 0; i < 4; i++) CHECK(wlog_index(-1, i * 65536, 65536) >= 0);
-    hole_reset_log();
-    CHECK_EQ(hole_write(&d, 0, 4, 0x42, &used), 0);                      /* all known now: one coalesced call */
-    CHECK_EQ(g_write_calls, 1);
-    CHECK(wlog_index(-1, 0, 262144) >= 0);
-    hole_reset_log();
-    for (int b = 8; b < 11; b++) CHECK_EQ(hole_write(&d, (uint64_t)b, 1, 0x43, &used), 0);   /* blocks 8..10 known, 7 and 11 unknown */
-    hole_reset_log();
-    CHECK_EQ(hole_write(&d, 7, 5, 0x44, &used), 0);
-    CHECK_EQ(g_write_calls, 3);                                          /* 7 alone, 8..10 together, 11 alone */
-    CHECK(wlog_index(-1, 7 * 65536, 65536) >= 0);
-    CHECK(wlog_index(-1, 8 * 65536, 3 * 65536) >= 0);
-    CHECK(wlog_index(-1, 11 * 65536, 65536) >= 0);
-    uint8_t *got = file_bytes(7 * 65536, 5 * 65536);
-    CHECK(got[0] == 0x44 && got[5 * 65536 - 1] == 0x44);
-    free(got);
-    end();
-}
-
-/* The bitmap starts empty at every open and a read proves nothing (a hole reads as zeros): a fresh device with data in its file still splits its first multi-block write. */
-static void t_hole_seed_empty(void)
-{
-    struct drv d; int used;
-    uint8_t *buf = arena_alloc(4096); void *bb[1] = { buf }; uint32_t bl[1] = { 4096 };
-
-    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);                /* the backing file is fully populated by fresh_backing */
-    dev_blk_file_test_assume_allocated = 0;
-    CHECK_EQ(blk_do(&d, 0, 0, 1, bb, bl, 1, &used), 0);                  /* read block 0 */
-    CHECK_EQ(blk_do(&d, 0, 128, 1, bb, bl, 1, &used), 0);                /* and block 1 */
-    hole_reset_log();
-    CHECK_EQ(hole_write(&d, 0, 2, 0x51, &used), 0);
-    CHECK_EQ(g_write_calls, 2);
-    CHECK(wlog_index(-1, 0, 65536) >= 0 && wlog_index(-1, 65536, 65536) >= 0);
-    end();
-}
-
-/* A failed call marks nothing: after an error in the middle of a run, the block that failed (and those after it) are still possible holes. */
-static void t_hole_failure_mid_run(void)
-{
-    struct drv d; int used;
-
-    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
-    dev_blk_file_test_assume_allocated = 0;
-    hole_reset_log();
-    g_inj_write.err = 5; g_inj_write.skip = 1; g_inj_write.count = 1;   /* block 0 succeeds, block 1 fails */
-    CHECK_EQ(hole_write(&d, 0, 4, 0x61, &used), 1);                      /* IOERR to the guest, blocks 2 and 3 never attempted */
-    CHECK_EQ(g_write_calls, 2);
-    hole_reset_log();
-    CHECK_EQ(hole_write(&d, 0, 4, 0x62, &used), 0);
-    CHECK_EQ(g_write_calls, 4);                                          /* block 0 known; 1, 2, 3 still unknown: one call each (a wrongly marked block 1 would give 3) */
-    for (int i = 0; i < 4; i++) CHECK(wlog_index(-1, i * 65536, 65536) >= 0);
-    uint8_t *got = file_bytes(0, 4 * 65536);
-    CHECK(got[0] == 0x62 && got[4 * 65536 - 1] == 0x62);
-    free(got);
-    end();
-}
-
-/* First touch vs steady state: sequential 256 KiB writes over 8 MiB with a 0.7 ms host call (the PS5 measurement).  DEV_BLK_HOLE_BENCH=1 prints calls and time. */
-static void t_hole_bench(void)
-{
-    enum { DISK = 16 << 20, SPAN = 8 << 20, REQ = 256 << 10 };
-    struct drv d; int used;
-    uint8_t *buf = arena_alloc(REQ); void *bb[1] = { buf }; uint32_t bl[1] = { REQ };
-
-    memset(buf, 0x77, REQ);
-    CHECK_EQ(begin_queues(0, DISK, DISK, &d, 1), 0);
-    atomic_store(&g_write_delay_all_us, 700);
-    for (int mode = 0; mode < 3; mode++) {
-        const int assume = mode == 2;                       /* 0 first touch, 1 steady state (same range again), 2 pre-fix behaviour (everything coalesced) */
-        long t0;
-
-        dev_blk_file_test_assume_allocated = assume;
-        hole_reset_log();
-        t0 = now_ms();
-        for (uint64_t off = 0; off < SPAN; off += REQ)
-            CHECK_EQ(blk_do(&d, 1, off / 512, 1, bb, bl, 0, &used), 0);
-        printf("hole bench %-12s: %ld host calls, %ld ms for %d MiB (%.1f MiB/s)\n", mode == 0 ? "first-touch" : mode == 1 ? "steady-state" : "coalesced", (long)g_write_calls,
-               now_ms() - t0, SPAN >> 20, (double)(SPAN >> 20) * 1000 / (double)(now_ms() - t0 ? now_ms() - t0 : 1));
-    }
-    atomic_store(&g_write_delay_all_us, 0);
-    end();
-}
-
-#include "dev_blk_bfs_sync_host.inc"                        /* BFS batch writes: coalesced holes, the bitmap sync, group commit, latch, redo */
-#include "dev_blk_written_host.inc"                         /* the 'written' sidecar (crash-ordering table) and the sub-block read cache */
+#include "dev_blk_bfs_sync_host.inc"                        /* BFS batch writes: coalesced holes, the bitmap sync, group commit, failure */
+#include "dev_blk_readcache_host.inc"                       /* the sub-block read cache */
 
 static void t_concurrent_reads(void)
 {
@@ -4013,18 +3920,14 @@ int main(void)
     t_flush_and_order();
     t_barrier_both_ways();
     t_random_batches();
-    t_hole_split_decision();
-    t_hole_seed_empty();
-    t_hole_failure_mid_run();
     t_bfs_batch_holes();
     t_bfs_partial_edges();
     t_bfs_sync_retry();
-    t_bfs_sync_latch();
-    t_bfs_unavailable();
-    t_bfs_failed_batch_redo();
+    t_bfs_sync_fails();
+    t_bfs_no_import();
+    t_bfs_failed_batch();
     t_bfs_group_commit();
-    t_side_all();
-    if (getenv("DEV_BLK_HOLE_BENCH")) t_hole_bench();
+    t_read_cache();
     t_concurrent_reads();
     t_read_only();
     t_bad_rings();

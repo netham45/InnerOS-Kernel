@@ -402,8 +402,8 @@ struct lkl_kimports {
             lkl_u64 earlier_reserved[2];
             /* Returns a live td with PROC_LOCK held, or NULL. pid -1 is a wildcard. */
             lki_ptr (*tdfind)(int tid, int pid);
-            /* PS5 only (Sony BFS): int bfs_fbc_sync(void *fs) persists every dirty free-block-bitmap cache (fs NULL = all mounts).  Needs a sleepable thread with no mutex or
-             * spin lock held; the vnode lock is not required.  Returns 0 or the errno of the last processed entry.  NULL = unavailable (other targets, or the signature check failed). */
+            /* PS5 only (Sony BFS): int bfs_fbc_sync(void *fs) persists every dirty free-block-bitmap cache (fs NULL = all mounts), run after every batched host write that may allocate.  Needs a sleepable thread with no mutex or
+             * spin lock held; the vnode lock is not required.  Returns 0 or the errno of the last processed entry.  NULL = no BFS on this target (the PS5 stage refuses a failed signature check). */
             int (*bfs_fbc_sync)(void *fs);
         };
     };

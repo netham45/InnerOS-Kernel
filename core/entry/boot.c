@@ -889,7 +889,7 @@ static int boot_validate(void)
         const struct lkl_boot_disk *d = &a->disks[i];
 
         if (d->flags & ~(LKL_BOOT_F_DISK_RO | LKL_BOOT_F_DISK_SWAP |
-                         LKL_BOOT_F_DISK_GROW | LKL_BOOT_F_DISK_STRIPED | LKL_BOOT_F_DISK_BFS_BATCH))
+                         LKL_BOOT_F_DISK_GROW | LKL_BOOT_F_DISK_STRIPED))
             return LKL_EINVAL;
         if (d->flags & LKL_BOOT_F_DISK_SWAP) {
             if ((d->flags & LKL_BOOT_F_DISK_GROW) || ((a->flags & LKL_BOOT_F_MOUNT_ROOT) && i == a->root_disk) ||

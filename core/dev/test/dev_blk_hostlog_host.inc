@@ -192,13 +192,11 @@ static void t_hostlog_roundtrip(void)
     CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);               /* FLUSH: one host fsync of the dirty part */
     end();
     total = hl_all(rec, 256, NULL, NULL, -1, NULL);
-    CHECK_EQ(total, 4 + 1 + 3 + 3 + 1 + 1);
-    for (int i = 0; i < 4; i++) hl_expect(&rec[k++], 0, 1, 0, (uint64_t)i, 1, 0, 1000);
+    CHECK_EQ(total, 1 + 1 + 3 + 1 + 1 + 1);
+    hl_expect(&rec[k++], 0, 1, 0, 0, 4, 0, 1000);
     hl_expect(&rec[k++], 0, 0, 0, 0, 4, 0, 1005);
     for (int b = 8; b < 11; b++) hl_expect(&rec[k++], 0, 1, 0, (uint64_t)b, 1, 0, 1009);
-    hl_expect(&rec[k++], 0, 1, 0, 7, 1, 0, 1200);
-    hl_expect(&rec[k++], 0, 0, 0, 8, 3, 0, 1200);
-    hl_expect(&rec[k++], 0, 1, 0, 11, 1, 0, 1200);
+    hl_expect(&rec[k++], 0, 1, 0, 7, 5, 0, 1200);
     hl_expect(&rec[k++], 0, 1, 0, 12, 1, 28, 1300);
     hl_expect(&rec[k++], 1, 0, 0, 0, 0, 0, 1400);
     CHECK_EQ(rec[0].seq, 0);
@@ -323,6 +321,8 @@ static void t_hostlog_dump(const char *path)
     CHECK_EQ(hole_write(&d, 0, 4, 0x42, &used), 0);
     atomic_store(&g_fake_ns, 1200ull * 1000000ull);
     CHECK_EQ(hole_write(&d, 7, 5, 0x44, &used), 0);
+    for (int b = 0; b < 6; b++)                                          /* single-block hole fills: 4, 5, 6, 13, 14, 15 */
+        CHECK_EQ(hole_write(&d, (uint64_t)(b < 3 ? 4 + b : 10 + b), 1, 0x46, &used), 0);
     atomic_store(&g_fake_ns, 1300ull * 1000000ull);
     g_inj_write.err = 28; g_inj_write.skip = 0; g_inj_write.count = 1;
     CHECK_EQ(hole_write(&d, 12, 1, 0x45, &used), 1);

@@ -69,7 +69,6 @@
 /* entry: which funnel produced the dump */
 #define PDF_ENTRY_VPANIC    1u                          /* P3 landing pad (panic()/vpanic) */
 #define PDF_ENTRY_DF        2u                          /* P4 (#DF handler's panic call) */
-#define PDF_ENTRY_SYNTH     3u                          /* synthetic stage-1 from a core kthread (test/phase 2) */
 
 /* flags */
 #define PDF_F_TRUNCATED     0x01u                       /* the 4 MiB budget ran out: later sections are shortened or missing */

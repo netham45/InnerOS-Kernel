@@ -1379,7 +1379,7 @@ static struct lkl_kimports bp_ki;
 static struct lkl_kabi bp_kabi;
 const struct lkl_kimports *dev_ki = &bp_ki;
 const struct lkl_kabi *dev_kabi = &bp_kabi;
-struct lkl_host_operations *dev_ops;        /* only the BFS batch sync takes a mutex from it; this harness never sets LKL_BOOT_F_DISK_BFS_BATCH */
+struct lkl_host_operations *dev_ops;        /* only the BFS batch sync takes a mutex from it; this harness has no bfs_fbc_sync import */
 struct lkl_dev_stats dev_stats;
 void *dev_curthread(void) { return bp_cur; }
 void *dev_alloc(unsigned long n) { bp_dev_allocs++; return calloc(1, n); }
@@ -1391,6 +1391,10 @@ void *lkl_host_hlock_alloc(void) { return calloc(1, 1); }
 void lkl_host_hlock_free(void *l) { free(l); }
 void lkl_host_hlock_lock(void *l) { (void)l; }
 void lkl_host_hlock_unlock(void *l) { (void)l; }
+/* file_call_get waits for a free work area only when more writers than areas exist: never in this one-thread harness */
+int lkl_host_is_dead(void) { return 0; }
+int lkl_host_wait_ms_teardown(lkl_u32 *word, lkl_u32 val, lkl_u32 timeout_ms) { (void)word; (void)val; (void)timeout_ms; return 0; }
+void lkl_host_wake(const void *word) { (void)word; }
 int lkl_dev_errno_bsd_to_linux(int e) { return e < 0 ? 4 : e; }
 static struct dev_blk_backend bp_be;
 static int bp_add_err, bp_added;
@@ -1465,7 +1469,7 @@ static void test_blk_path(void)
     int id = -1, e, i;
     extern int dev_blk_file_test_no_read_cache;
 
-    dev_blk_file_test_no_read_cache = 1;      /* this model checks the exact host calls of each guest read: no sub-block read cache (dev_blk_written_host.inc tests that) */
+    dev_blk_file_test_no_read_cache = 1;      /* this model checks the exact host calls of each guest read: no sub-block read cache (dev_blk_readcache_host.inc tests that) */
 
     /* 1. BOOT thread: fget through the adapter, backend registered, nothing installed yet */
     bp_reset(); bp_wire();
