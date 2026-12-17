@@ -75,11 +75,14 @@ struct file_bsync {
  * writers (ext4 journal head, bitmaps, inode tables, directory blocks) rewrite the same few of them.  64 images (4 MiB) cover that whole working set, so a block that was
  * just written is not read back again to take its next 4 KiB, and the memory is bounded by the same figure as the ring. */
 #define FILE_CACHE_BLOCKS 64u
-/* Blocks one host call may assemble (each needs its own image).  FILE_CALLS concurrent calls pin at most FILE_CALLS * FILE_CALL_BLOCKS = 32 images, so half the cache is always
- * free for the next call and a pin never fails. */
+/* Blocks one host call may assemble (each needs its own image).  A call is written by one thread at a time and the scheduler lets at most FILE_CALLS threads write at once
+ * (the writer lanes and the fan-out borrowers; a read lane or a read parent never runs a write piece, dev_blk.c blk_piece_take), so FILE_CALLS calls pin at most FILE_CALLS *
+ * FILE_CALL_BLOCKS = 32 images; a sub-block read holds at most one more (READING) per thread that is not writing, at most one per worker of the disk.  Together fewer than the
+ * cache (the assert below), so a pin never fails. */
 #define FILE_CALL_BLOCKS 4u
-#define FILE_CALLS DEV_BLK_STRIPE_HOST_CALLS      /* every worker thread of a disk can be inside the backend at once */
+#define FILE_CALLS DEV_BLK_STRIPE_HOST_CALLS      /* the host-call cap of a disk: every thread that may write at once owns one work area */
 #define FILE_CHUNK_IOVS (DEV_BLK_MAX_SEGMENTS + FILE_CALL_BLOCKS + 2)
+_Static_assert(FILE_CALLS * FILE_CALL_BLOCKS + DEV_BLK_STRIPE_HOST_CALLS + DEV_BLK_READ_LANES < FILE_CACHE_BLOCKS, "pinned write images plus reading images must leave a free slot");
 
 /* xfer flags */
 #define FX_WRITE      1u
@@ -223,6 +226,8 @@ struct file_ctx {
     void *lock;                  /* guards the slot table and the free call list, a few instructions at a time, never a copy or a host call */
     struct file_slot *slot;      /* FILE_CACHE_BLOCKS */
     struct file_call *calls, *free_call;
+    u32 call_seq, call_waiters;  /* under lock: bumped when a work area is returned while a caller waits for one; the callers waiting (file_call_get) */
+    u32 call_waits;              /* atomic: times a write had to wait for a work area (0 unless the scheduler lets more writers in than FILE_CALLS) */
     u8 *data;                    /* FILE_CACHE_BLOCKS * FILE_BLOCK_BYTES */
     u64 tick;
     struct file_block_stats stats;
@@ -882,7 +887,7 @@ file_stat_max(u64 *p, u64 v)
 }
 
 /* Pin the image slot of (part, block) for one host call.  *hit = 1: the slot still holds what the host file holds for that block.  Otherwise it is a
- * least recently used unpinned slot whose data is garbage.  NULL only if every slot is pinned, which FILE_CALLS * FILE_CALL_BLOCKS < FILE_CACHE_BLOCKS rules out.  A slot a sub-block
+ * least recently used unpinned slot whose data is garbage.  NULL only if every slot is pinned or being read, which the assert at FILE_CALLS rules out.  A slot a sub-block
  * read is filling (READING) for the same block is marked stale: the read's image predates this write and must not become a valid image. */
 static struct file_slot *
 file_slot_pin(struct file_ctx *c, u32 part, u64 block, int *hit)
@@ -951,26 +956,55 @@ file_slot_forget(struct file_ctx *c, u32 part, u64 block)
     lkl_host_hlock_unlock(c->lock);
 }
 
+/* Take a call work area.  The scheduler never has more write callers than areas, so this does not wait; if a caller ever outnumbers the areas it waits for the one ahead
+ * of it instead of failing the guest's write with ENOMEM (before: file_striped_io / file_plain_io / file_write_ext returned DEV_B_ENOMEM and a large guest write got an I/O
+ * error with no host error).  The holders never wait for an area (they take theirs first and only release it), so the wait cannot deadlock.  Only a DEAD core stops waiting:
+ * its holders may have been unwound without returning theirs, and the request fails as before. */
 static struct file_call *
 file_call_get(struct file_ctx *c)
 {
-    struct file_call *k;
+    int waiting = 0;
 
-    lkl_host_hlock_lock(c->lock);
-    k = c->free_call;
-    if (k != NULL)
-        c->free_call = k->next;
-    lkl_host_hlock_unlock(c->lock);
-    return k;
+    for (;;) {
+        struct file_call *k;
+        const int dead = lkl_host_is_dead();
+        u32 seen = 0;
+
+        lkl_host_hlock_lock(c->lock);
+        if (waiting)
+            c->call_waiters--;
+        k = c->free_call;
+        if (k != NULL) {
+            c->free_call = k->next;
+        } else if (!dead) {
+            c->call_waiters++;
+            seen = c->call_seq;
+        }
+        lkl_host_hlock_unlock(c->lock);
+        if (k != NULL || dead)
+            return k;
+        waiting = 1;
+        if (__atomic_fetch_add(&c->call_waits, 1, __ATOMIC_RELAXED) == 0)
+            lkl_printf("ps5: blk call areas exhausted disk=vd%c: a write waits for one (more write callers than FILE_CALLS: a scheduler bug)\n",
+                       (int)('a' + c->health->unit));
+        (void)lkl_host_wait_ms_teardown(&c->call_seq, seen, 100);
+    }
 }
 
 static void
 file_call_put(struct file_ctx *c, struct file_call *k)
 {
+    int wake;
+
     lkl_host_hlock_lock(c->lock);
     k->next = c->free_call;
     c->free_call = k;
+    wake = c->call_waiters != 0;
+    if (wake)
+        c->call_seq++;
     lkl_host_hlock_unlock(c->lock);
+    if (wake)
+        lkl_host_wake(&c->call_seq);
 }
 
 /* The consecutive blocks one host pwritev will cover: its vector lives in file_call.iov, the images it assembled are pinned until the call returns. */
@@ -994,6 +1028,7 @@ struct file_chunk {
 #ifdef LKL_DEV_TEST
 int dev_blk_file_test_assume_allocated;     /* host tests of call shapes that are not about holes: treat every block as already allocated */
 int dev_blk_file_test_no_read_cache;        /* host tests of host-call counts and exact error ranges: every read goes to the host for just the bytes asked for */
+int dev_blk_file_test_calls;                /* host tests of a caller that outnumbers the call areas: link only this many (0 = FILE_CALLS) */
 #endif
 
 static int
@@ -2583,7 +2618,13 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
         }
         for (u32 i = 0; i < FILE_CACHE_BLOCKS; i++)
             c->slot[i].data = c->data + (unsigned long)i * FILE_BLOCK_BYTES;       /* SLOT_FREE is 0 */
-        for (u32 i = 0; i < FILE_CALLS; i++) {
+        u32 ncalls = FILE_CALLS;
+
+#ifdef LKL_DEV_TEST
+        if (dev_blk_file_test_calls != 0 && (u32)dev_blk_file_test_calls < ncalls)
+            ncalls = (u32)dev_blk_file_test_calls;
+#endif
+        for (u32 i = 0; i < ncalls; i++) {
             c->calls[i].next = c->free_call;
             c->free_call = &c->calls[i];
         }

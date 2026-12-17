@@ -126,7 +126,7 @@ struct blk_worker {
     lkl_thread_t thread;
     u32 wake;                           /* this worker's private wake word: a kick bumps the word of ONE idle worker */
     u32 idx;
-    int read_only;                      /* read lane: never takes a write, a flush piece or a fan-out piece */
+    int read_only;                      /* read lane: never takes a write, a FLUSH piece or a piece of a write (as the parent of a wide read it runs read pieces only, blk_piece_take) */
     struct dev_iovec vec[DEV_BLK_MAX_SEGMENTS];
     struct blk_job *cache_pins[DEV_BLK_SWAP_WB_JOBS]; /* persistent worker storage, not a kernel-thread stack array */
     struct dev_iovec piece_vec[DEV_BLK_MAX_SEGMENTS];
@@ -1452,15 +1452,22 @@ struct blk_piece {
 };
 
 /* The scheduler owns the parent until every part's host call has returned.
- * In particular FLUSH cannot overtake its still-running parent. */
+ * In particular FLUSH cannot overtake its still-running parent.
+ *
+ * reads_only: the caller is the parent of a READ.  It must never run a piece of a write or a FLUSH, whatever worker it is (a read lane, or the short-read worker):
+ * the host-call cap (DEV_BLK_STRIPE_HOST_CALLS) and the backend's per-call work areas (file_call, one per allowed writer) are sized for the writers and the borrowers
+ * alone.  A read parent whose own next piece waits for its part used to take the next piece of ANY job in the list and run it, i.e. a write call on a thread that holds no
+ * writer lane: nine write calls against eight work areas, ENOMEM from the backend, and the wide write failed with no host error. */
 static int
-blk_piece_take(struct dev_blk *b, struct blk_piece *piece)
+blk_piece_take(struct dev_blk *b, struct blk_piece *piece, int reads_only)
 {
     for (struct blk_job *j = b->fanouts; j != NULL; j = j->fan_next) {
         u64 available;
         u32 part;
 
         if (j->fan_next_byte == j->fan_bytes)
+            continue;
+        if (reads_only && !j->is_read)
             continue;
         if (j->is_flush) {              /* one piece per part; the backend skips parts with nothing new to sync */
             piece->job = j;
@@ -1613,7 +1620,7 @@ blk_fanout(struct blk_worker *worker, struct blk_job *job)
             lkl_host_hlock_unlock(b->lock);
             return status;
         }
-        finished = blk_piece_take(b, &piece);
+        finished = blk_piece_take(b, &piece, job->is_read);     /* a parent of a read runs read pieces only (see blk_piece_take) */
         lkl_host_hlock_unlock(b->lock);
         if (finished) {
             status = blk_piece_run(worker, &piece);
@@ -1944,7 +1951,7 @@ blk_worker(void *arg)
         struct blk_piece piece;
         if (job == NULL && !worker->read_only &&
             b->readers + b->writers + b->borrowers + 1 < b->worker_limit &&
-            blk_piece_take(b, &piece)) {
+            blk_piece_take(b, &piece, 0)) {
             b->borrowers++;
             lkl_host_hlock_unlock(b->lock);
             blk_busy(worker);

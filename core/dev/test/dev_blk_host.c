@@ -3858,6 +3858,10 @@ int main(void)
         t_balloon_protocol();
         goto finish;
     }
+    if (getenv("DEV_BLK_READ_PARENT_ONLY")) {
+        t_read_parents_never_run_write_pieces();
+        goto finish;
+    }
     if (getenv("DEV_BLK_STRIPE_GATE_ONLY")) {
         t_striped_part_writers_and_short_read();
         goto finish;
@@ -3920,6 +3924,8 @@ int main(void)
     t_concurrent_fanned_reads();
     t_striped_part_writers_and_short_read();
     t_read_lanes();
+    t_read_parents_never_run_write_pieces();
+    t_call_areas_wait_not_fail();
 #ifdef WB_TESTS
     t_swap_ring_split();
     t_swap_linger();
