@@ -139,10 +139,6 @@ static ps5_u32 donor_build(void *pmap, unsigned nchunks, int want_big)
         D.chunk[i] = c;
         D.chunk_pa[i] = rd((const volatile ps5_u64 *)((char *)c + ps5_fw(PS5_FW_KABI_OFFSET_VM_PAGE_PHYS_ADDR)));
         D.nchunks = i + 1;
-        if (ps5_ptpool_check(pmap, DONOR_VA + (ps5_u64)i * CHUNK_BYTES, CHUNK_BYTES, 0) != 0) {
-            donor_free();
-            return PS5_MEMSELF_ENTER;
-        }
         if (enter_block(pmap, DONOR_VA + (ps5_u64)i * CHUNK_BYTES, c, CHUNK_PAGES / 4) != 0) {
             donor_free();
             return PS5_MEMSELF_ENTER;
@@ -211,16 +207,13 @@ ps5_u32 ps5_ram_selftest(void *td, ps5_u32 p_vmspace, ps5_u32 vm_pmap)
     CHECK(PS5_KPTR_OK(kraw) && *(const volatile ps5_u32 *)((char *)kp + 0x48) == 0, "kernel_pmap: canonical pml4 pointer, native x86 pmap type");
     if (failed_first)
         return PS5_MEMSELF_CHECK | (failed_first << 8) | (checks << 16);
-    {   /* 1b: the page-table pool guard (ps5_ptpool.c): the pool struct as surveyed, a refusal that does not panic */
+    {   /* 1b: the page-table pool: the pool struct as surveyed */
         struct ps5_ptpool pp;
         const int pr = ps5_ptpool_read(&pp);
 
-        lkl_printf("ps5: ramtest ptpool: read rc %d capacity=%u free=%u%s floor=%u\n", pr, pp.capacity, pp.free, pp.unsure ? " (partial: list not as surveyed)" : "", (unsigned)PS5_PTPOOL_FLOOR);
-        if (pr == 0) {
+        lkl_printf("ps5: ramtest ptpool: read rc %d capacity=%u free=%u%s\n", pr, pp.capacity, pp.free, pp.unsure ? " (partial: list not as surveyed)" : "");
+        if (pr == 0)
             CHECK(pp.capacity != 0 && pp.free <= pp.capacity && !pp.unsure, "ptpool: struct readable, free list inside the node array");
-            CHECK(pp.free == 0 || ps5_ptpool_allow(pp.free) == 12, "ptpool: a request that would leave less than the floor is refused (an errno, not a panic)");
-            CHECK(pp.free <= PS5_PTPOOL_FLOOR + 1 || ps5_ptpool_allow(1) == 0, "ptpool: a one-page request is allowed while the pool has room");
-        }
     }
 
     /* 2: the donor */

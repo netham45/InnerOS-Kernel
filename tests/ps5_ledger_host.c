@@ -57,9 +57,9 @@ void lkl_mm_stats(struct lkl_mm_stats *o)
 }
 void ps5_ptpool_stats_get(struct ps5_ptpool_stats *o)
 {
-    o->checks = o->refused = o->walks = o->granted_pages = 0;
+    o->walks = 0;
     o->last_free = o->min_free = maxed ? 0xffffffffu : 3000;
-    o->refused = maxed ? 0xffffffffu : 0;
+    o->reserve_exhausted = 0;
 }
 static int gpu_active;
 void lkl_dev_gpu_stats(struct lkl_gpu_stats *o)

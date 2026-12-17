@@ -16,36 +16,25 @@ extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 
 typedef ps5_u64 __attribute__((may_alias)) u64a;
 
-#define LEAF_2M (2ull << 20)
-#define GIB     (1ull << 30)
-#define PML4_SPAN (512ull << 30)
-
 static ps5_u64 text;
 ps5_u64 ps5_pt_pool_raw, ps5_pt_pool_stride, ps5_pt_node_bytes;
 ps5_u32 ps5_pt_pool_lock, ps5_pt_pool_head, ps5_pt_pool_nodes, ps5_pt_pool_nodes_b, ps5_pt_pool_count;
 ps5_u32 ps5_pt_ext_domain, ps5_pmap_domain, ps5_pt_pool_enabled, ps5_pt_pool_quota, ps5_pt_pool_reserved, ps5_pt_pool_pa;
 static ps5_u32 pt_node_domain_off;
 static ps5_u32 X_pages(void);
-static ps5_u32 unreadable_logged;
 static struct ps5_ptpool_stats st = { .min_free = 0xffffffffu };
-static struct ptpool_check_slot {
-    ps5_u32 checks, walks, granted_pages;
+static struct ptpool_walk_slot {
+    ps5_u32 walks;
     char pad[64];
-} __attribute__((aligned(64))) check_slots[LKL_MM_COUNTER_CPUS + 1];
+} __attribute__((aligned(64))) walk_slots[LKL_MM_COUNTER_CPUS + 1];
 #define POOL_ADD(f, n) do { unsigned cpu_ = lkl_mm_counter_slot(); \
-    lkl_mm_counter_add32(&check_slots[cpu_].f, cpu_, (n)); } while (0)
+    lkl_mm_counter_add32(&walk_slots[cpu_].f, cpu_, (n)); } while (0)
 static void ptpool_totals(struct ps5_ptpool_stats *out)
 {
-    out->checks = out->walks = out->granted_pages = 0;
-    for (unsigned cpu = 0; cpu <= LKL_MM_COUNTER_CPUS; cpu++) {
-        out->checks += __atomic_load_n(&check_slots[cpu].checks, __ATOMIC_RELAXED);
-        out->walks += __atomic_load_n(&check_slots[cpu].walks, __ATOMIC_RELAXED);
-        out->granted_pages += __atomic_load_n(&check_slots[cpu].granted_pages, __ATOMIC_RELAXED);
-    }
+    out->walks = 0;
+    for (unsigned cpu = 0; cpu <= LKL_MM_COUNTER_CPUS; cpu++)
+        out->walks += __atomic_load_n(&walk_slots[cpu].walks, __ATOMIC_RELAXED);
 }
-#ifdef LKL_SMP
-static ps5_u32 pool0_pending;
-#endif
 
 void ps5_ptpool_bind(ps5_u64 text_base)
 {
@@ -128,120 +117,6 @@ int ps5_ptpool_read(struct ps5_ptpool *out)
     return 0;
 }
 
-static int present(ps5_u64 e)
-{
-    return (e & PS5_PTE_SEEN) != 0;
-}
-
-ps5_u32 ps5_pt_need_split(void *pmap, ps5_u64 va, ps5_u64 bytes, int leaf, ps5_u32 *upper)
-{
-    const struct ps5_mm_raw *r = ps5_mm_raw_get();
-    volatile ps5_u64 *pml4, *pdp = 0, *pd = 0;
-    ps5_u64 a, end, region_end, e;
-    ps5_u64 cur_pml4 = ~0ull, cur_pdp = ~0ull;      /* the 512 GiB / 1 GiB regions whose table state is cached */
-    int pdp_absent = 0, pd_absent = 0;
-    ps5_u32 need = 0, up = 0;          /* need = PT pages (the level the pmap-domain byte selects), up = PDP + PD pages (always domain 0) */
-
-    if (upper)
-        *upper = 0;
-    if (pmap == 0 || bytes == 0 || va + bytes < va)
-        return 0;
-#ifdef LKL_SMP
-    r->mtx_lock((char *)pmap + PS5_PMAP_LOCK_WORD, 0, 0, 0);
-#endif
-    pml4 = *(volatile ps5_u64 *const *)((char *)pmap + PS5_PMAP_PML4);
-#ifdef LKL_SMP
-    if (pml4 == 0) {
-        r->mtx_unlock((char *)pmap + PS5_PMAP_LOCK_WORD, 0, 0, 0);
-        return 0;
-    }
-#else
-    if (pml4 == 0)
-        return 0;
-#endif
-    end = va + bytes;
-    for (a = va & ~(LEAF_2M - 1); a < end; a = region_end) {
-        const int whole = a >= va && a + LEAF_2M <= end;      /* this 2 MiB region is covered completely */
-        const int use_leaf = leaf && whole;
-
-        region_end = a + LEAF_2M;
-        if ((a >> 39) != cur_pml4) {                           /* a new 512 GiB region: is there a PDP page? */
-            cur_pml4 = a >> 39;
-            cur_pdp = ~0ull;
-            e = ld64((ps5_u64)(unsigned long)&pml4[(a >> 39) & 0x1ff]);
-            pdp_absent = !present(e);
-            pdp = pdp_absent ? 0 : (volatile ps5_u64 *)r->dmap(e & PS5_PTE_FRAME);
-            if (pdp_absent)
-                up++;                                          /* the PDP page */
-        }
-        if ((a >> 30) != cur_pdp) {                            /* a new 1 GiB region: is there a PD page? */
-            cur_pdp = a >> 30;
-            if (pdp_absent) {
-                pd_absent = 1;
-                pd = 0;
-            } else {
-                e = ld64((ps5_u64)(unsigned long)&pdp[(a >> 30) & 0x1ff]);
-                if (present(e) && (e & PS5_PTE_PS)) {          /* a 1 GiB leaf: nothing below it needs pages (a conflicting mapping is the caller's error) */
-                    pd_absent = 0;
-                    pd = 0;
-                    a = (a & ~(GIB - 1)) + GIB - LEAF_2M;      /* skip the rest of this GiB */
-                    region_end = a + LEAF_2M;
-                    cur_pdp = ~0ull;
-                    continue;
-                }
-                pd_absent = !present(e);
-                pd = pd_absent ? 0 : (volatile ps5_u64 *)r->dmap(e & PS5_PTE_FRAME);
-            }
-            if (pd_absent)
-                up++;                                          /* the PD page */
-        }
-        if (use_leaf)
-            continue;                                          /* a 2 MiB leaf takes no PT page */
-        if (pd_absent) {
-            need++;                                            /* the PT page of a brand-new PD */
-        } else {
-            e = ld64((ps5_u64)(unsigned long)&pd[(a >> 21) & 0x1ff]);
-            if (!present(e))
-                need++;                                        /* the PT page; a present PS entry or table needs none */
-        }
-    }
-#ifdef LKL_SMP
-    r->mtx_unlock((char *)pmap + PS5_PMAP_LOCK_WORD, 0, 0, 0);
-#endif
-    if (upper)
-        *upper = up;
-    return need;
-}
-
-ps5_u32 ps5_pt_need(void *pmap, ps5_u64 va, ps5_u64 bytes, int leaf)
-{
-    ps5_u32 up, pt = ps5_pt_need_split(pmap, va, bytes, leaf, &up);
-
-    return pt + up;
-}
-
-/* Downward level crossings (once each, re-armed when the pool recovers 256 pages above the level): attributes the pool's fall to the moment it happened. */
-static const ps5_u32 levels[PS5_PTPOOL_NLEVELS] = { 3600, 3000, 2400, 1800, 1400, 1200 };
-static ps5_u32 level_armed = (1u << PS5_PTPOOL_NLEVELS) - 1;
-
-static void note_level(ps5_u32 free)
-{
-    unsigned i;
-
-    for (i = 0; i < PS5_PTPOOL_NLEVELS; i++) {
-        const ps5_u32 bit = 1u << i;
-
-        if (free < levels[i] && (__atomic_load_n(&level_armed, __ATOMIC_RELAXED) & bit)) {
-            __atomic_and_fetch(&level_armed, ~bit, __ATOMIC_RELAXED);
-            struct ps5_ptpool_stats snap;
-            ps5_ptpool_stats_get(&snap);
-            lkl_printf("ps5: ptpool: free fell to %u (below %u): guard checks=%u refused=%u granted=%u pages\n", free, levels[i], snap.checks, snap.refused, snap.granted_pages);
-        } else if (free >= levels[i] + 256) {
-            __atomic_or_fetch(&level_armed, bit, __ATOMIC_RELAXED);
-        }
-    }
-}
-
 /* One free-count sample with a label, for the console's attribution of the pool's fall (donation done, guest RAM mapped, export mapped, RAM given back); bounded. */
 void ps5_ptpool_sample(const char *where)
 {
@@ -252,110 +127,10 @@ void ps5_ptpool_sample(const char *where)
         return;
     if (ps5_ptpool_read(&p) != 0)
         return;
-    {
-        struct ps5_ptpool_stats snap;
-
-        ps5_ptpool_stats_get(&snap);
-        if (ps5_ptres_active())
-            lkl_printf("ps5: ptpool: free=%u at %s (guard granted %u pages), reserve free=%u of %u\n", p.free, where, snap.granted_pages, ps5_ptres_free(), X_pages());
-        else
-            lkl_printf("ps5: ptpool: free=%u at %s (guard granted %u pages)\n", p.free, where, snap.granted_pages);
-    }
-}
-
-#ifdef LKL_SMP
-static int pool0_allow(ps5_u32 need, ps5_u32 pending, int kva_growth)
-#else
-int ps5_ptpool_allow(ps5_u32 need)
-#endif
-{
-    struct ps5_ptpool p;
-
-    POOL_ADD(checks, 1);
-    if (need == 0)
-        return 0;
-    if (ps5_ptpool_read(&p) != 0 || p.unsure) {
-        __atomic_add_fetch(&st.guard_unreadable, 1, __ATOMIC_RELAXED);
-        if (!__atomic_exchange_n(&unreadable_logged, 1, __ATOMIC_RELAXED))
-            lkl_printf("ps5: ptpool: pool unreadable or uncertain: guard refusing allocations\n");
-        return 12;
-    }
-    const ps5_u32 floor =
-#ifdef LKL_SMP
-        !kva_growth &&
-#endif
-        ps5_ptres_active() ? PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN + PS5_PTPOOL_UPPER_HEADROOM : PS5_PTPOOL_FLOOR;
-#ifdef LKL_SMP
-    if (p.free < floor || p.free - floor < pending) {
-#else
-    if (p.free < need + floor) {
-#endif
-        const ps5_u32 n = __atomic_add_fetch(&st.refused, 1, __ATOMIC_RELAXED);
-
-        /* A guest retrying a refused mapping refuses thousands of times (console g18, 3072 MiB: 4459 lines overwrote 2443 older ring lines, BOOT and halt included): the first
-         * PS5_PTPOOL_LOG_FIRST refusals and then every PS5_PTPOOL_LOG_EVERY-th are logged, with the running count. */
-        if (n <= PS5_PTPOOL_LOG_FIRST || n % PS5_PTPOOL_LOG_EVERY == 0)
-            lkl_printf("ps5: ptpool refused %u page(s) (refusal #%u): free=%u capacity=%u floor=%u\n", need, n, p.free, p.capacity, floor);
-        note_level(p.free);
-        return 12;
-    }
-    POOL_ADD(granted_pages, need);
-    note_level(p.free);
-    return 0;
-}
-
-#ifdef LKL_SMP
-int ps5_ptpool_allow(ps5_u32 need)
-{
-    return pool0_allow(need, need + __atomic_load_n(&pool0_pending, __ATOMIC_ACQUIRE), 0);
-}
-
-static int pool0_claim(ps5_u32 need, int kva_growth)
-{
-    int err;
-
-    if (!need)
-        return pool0_allow(0, 0, kva_growth);
-    /* Take the charge before reading the pool. An earlier claimant may
-     * already have allocated its pages; double-counting it until it drops
-     * the charge is conservative. A later claimant must count this one. */
-    err = pool0_allow(need, __atomic_add_fetch(&pool0_pending, need, __ATOMIC_ACQ_REL), kva_growth);
-    if (err)
-        ps5_ptpool_drop(need);
-    return err;
-}
-
-int ps5_ptpool_claim(ps5_u32 need)
-{
-    return pool0_claim(need, 0);
-}
-
-int lkl_target_kva_claim(unsigned long long bytes, unsigned *pages)
-{
-    const ps5_u64 need = bytes == 0 ? 0 :
-        (bytes / LEAF_2M) * PS5_KVA_GROWTH_PERMILLE / 1000 + PS5_KVA_GROWTH_FIXED;
-
-    if (need > 0xffffffffu)
-        return 12;
-    *pages = (ps5_u32)need;
-    return pool0_claim(*pages, 1);                       /* the guest's own tables live in the page-table reserve, never in this pool: nothing of the guest's is left to evict for it */
-}
-
-void ps5_ptpool_drop(ps5_u32 need)
-{
-    if (need)
-        __atomic_sub_fetch(&pool0_pending, need, __ATOMIC_RELEASE);
-}
-#endif
-
-ps5_u32 ps5_ptpool_last_free(void)
-{
-    return __atomic_load_n(&st.last_free, __ATOMIC_RELAXED);
-}
-
-int ps5_ptpool_check(void *pmap, ps5_u64 va, ps5_u64 bytes, int leaf)
-{
-    return ps5_ptpool_allow(ps5_pt_need(pmap, va, bytes, leaf));
+    if (ps5_ptres_active())
+        lkl_printf("ps5: ptpool: free=%u at %s, reserve free=%u of %u\n", p.free, where, ps5_ptres_free(), X_pages());
+    else
+        lkl_printf("ps5: ptpool: free=%u at %s\n", p.free, where);
 }
 
 void ps5_ptpool_stats_get(struct ps5_ptpool_stats *out)
@@ -396,10 +171,7 @@ void lkl_target_stats_line(void)
         struct ps5_ptpool_stats p;
 
         ps5_ptpool_stats_get(&p);
-        lkl_printf("ps5: stats: ptpool last_free=%u min_free=%u checks=%u refused=%u granted=%u walks=%u\n",
-                   p.last_free, p.min_free, p.checks, p.refused, p.granted_pages, p.walks);
-        lkl_printf("ps5: stats: ptguard domain0_fallback=%u unreadable=%u reserve_eagain=%u\n",
-                   p.domain0_fallback, p.guard_unreadable, p.reserve_exhausted);
+        lkl_printf("ps5: stats: ptpool last_free=%u min_free=%u walks=%u reserve_eagain=%u\n", p.last_free, p.min_free, p.walks, p.reserve_exhausted);
     }
     lkl_printf("ps5: stats: mm attached=%llu live=%llu map_rw=%llu map_ro=%llu unmap=%llu/%llu prot=%llu shortage=%llu naps=%llu err=%llu\n", (unsigned long long)ms.attached,
                (unsigned long long)ms.vmproj_live, (unsigned long long)ms.map_rw, (unsigned long long)ms.map_ro, (unsigned long long)ms.unmap_calls, (unsigned long long)ms.unmap_pages,
@@ -475,54 +247,6 @@ void lkl_target_stats_line(void)
     if (lkl_net_icmp_line != 0)
         lkl_net_icmp_line();
 }
-
-/*
- * kva_alloc(bytes) (vmem_alloc on kernel_arena, 0x52a8b0) beyond the KVA the kernel already imported extends kernel_map, and pmap_growkernel then creates a page-table page for EVERY new 2 MiB of kernel
- * VA, permanently (kernel PT pages are never freed, and a later leaf mapping orphans them): console g19, a 3 GiB arena took 1803 pool pages (1536 PT pages + ~17 % PD/PDP/other growth) while the map guard
- * saw 3 (it looks at the tree AFTER kva_alloc).  Called by BOOT right before kva_alloc: refuse (ENOMEM, BOOT fails cleanly) when growing by `bytes` could leave the pool below the floor.  Conservative:
- * it cannot know whether the arena will be satisfied from already-imported KVA (a repeated session of the same size costs nothing), so after a large session on a boot a second one of the same size can
- * be refused while the pool is low; the refusal line says so.  0 = go ahead (also when the pool struct is unreadable: the guard is OFF, as everywhere else).
- */
-int lkl_target_kva_precheck(unsigned long long bytes)
-{
-    struct ps5_ptpool p;
-    ps5_u64 need;
-    static ps5_u32 logged;
-
-    if (bytes == 0)
-        return 0;
-    need = (bytes / LEAF_2M) * PS5_KVA_GROWTH_PERMILLE / 1000 + PS5_KVA_GROWTH_FIXED;
-    if (ps5_ptpool_read(&p) != 0 || p.unsure) {
-        __atomic_add_fetch(&st.guard_unreadable, 1, __ATOMIC_RELAXED);
-        return -1;
-    }
-    if ((ps5_u64)p.free < need + PS5_PTPOOL_FLOOR) {
-        __atomic_add_fetch(&st.refused, 1, __ATOMIC_RELAXED);
-        if (__atomic_add_fetch(&logged, 1, __ATOMIC_RELAXED) <= PS5_PTPOOL_LOG_FIRST)
-            lkl_printf("ps5: kva precheck refused: a %llu MiB kernel window grows kernel_map by ~%llu page-table pages, pool free %u floor %u%s (a window of an already-grown size costs nothing but cannot be told apart)\n",
-                       bytes >> 20, need, p.free, (unsigned)PS5_PTPOOL_FLOOR, p.unsure ? " (partial count)" : "");
-        return -1;
-    }
-    return 0;
-}
-
-int lkl_target_pt_check_kva(unsigned long long kva, unsigned long long bytes, int leaf)
-{
-    return ps5_ptpool_check(ps5_mm_raw_get()->kernel_pmap, kva, bytes, leaf) != 0 ? -1 : 0;
-}
-
-#ifdef LKL_SMP
-int lkl_target_pt_claim_kva(unsigned long long kva, unsigned long long bytes, int leaf, unsigned *pages)
-{
-    *pages = ps5_pt_need(ps5_mm_raw_get()->kernel_pmap, kva, bytes, leaf);
-    return ps5_ptpool_claim(*pages) != 0 ? -1 : 0;
-}
-
-void lkl_target_pt_drop_kva(unsigned pages)
-{
-    ps5_ptpool_drop(pages);
-}
-#endif
 
 /* ---- the private PT reserve (ps5_ptpool.h) --------------------------------------------------------------------------------------------------------------- */
 

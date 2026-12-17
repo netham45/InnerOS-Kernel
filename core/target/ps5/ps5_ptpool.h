@@ -1,5 +1,5 @@
 /*
- * ps5_ptpool.h - guard for Sony's page-table-page pool (docs/PS5_FULL_SYSTEM_RAM_DESIGN.md 8).  Owner: Ps5Mem.  Position independent, no libc.
+ * ps5_ptpool.h - Sony's page-table-page pool (docs/PS5_FULL_SYSTEM_RAM_DESIGN.md 8) and the core's private page-table reserve.  Owner: Ps5Mem.  Position independent, no libc.
  *
  * Proven facts (kernel_1060.bin, raw image offsets; read from instructions, console survey `vm pt pool` of artifacts/ps5-loader-review/core8-a-ring.txt):
  *   - every page-table page of every pmap comes from `0x8f7460(domain, zero)`: a per-domain pool struct at 0x39afd90 + domain*0x68 whose sleep mutex word is at +0x18 (`mtx_lock 0x4eec40`) and
@@ -10,9 +10,8 @@
  *     page comes from domain 0 (the page descriptors the core passes carry domain 0).
  *   - pmap_enter, the physical-range mapper 0x8f2d80 (through 0x8e8240) and pmap_qenter's table walks all take pages from there; a missing PML4/PDP/PD/PT level costs one page each.
  *
- * The guard reads the free count by walking the list under the pool's own mutex (bounded by the node count; every node pointer is checked to lie inside the node array), computes EXACTLY how many
- * pages a mapping would need by walking the target pmap (a missing level = one page, a 2 MiB leaf needs no PT page), and refuses when `free - need` would fall below PS5_PTPOOL_FLOOR.  The refusal
- * is an errno to the caller (BOOT fails, guest MAP retries then invokes guest OOM), never a panic.
+ * The core reads the free count by walking the list under the pool's own mutex (bounded by the node count; every node pointer is checked to lie inside the node array).  Nothing refuses a mapping
+ * on the pool's free count: there is no floor.
  */
 #ifndef PS5_PTPOOL_H
 #define PS5_PTPOOL_H
@@ -30,16 +29,8 @@ extern ps5_u32 ps5_pt_pool_lock, ps5_pt_pool_head, ps5_pt_pool_nodes, ps5_pt_poo
 #define PS5_PT_POOL_COUNT ps5_pt_pool_count
 #define PS5_PT_NODE_BYTES ps5_pt_node_bytes
 
-/* Pages kept for everybody else (other pmaps' growth, the foreground app, the kernel): the core refuses a mapping that would leave less.  12 % of domain 0's pool. */
-#define PS5_PTPOOL_FLOOR       1024u
-/* Refusal log: the first PS5_PTPOOL_LOG_FIRST, then every PS5_PTPOOL_LOG_EVERY-th (a retrying guest would flood the ring); level crossings and labelled samples are bounded. */
-#define PS5_PTPOOL_LOG_FIRST   8u
-#define PS5_PTPOOL_LOG_EVERY   1000u
-#define PS5_PTPOOL_NLEVELS     6u
+/* Labelled free-count samples are bounded. */
 #define PS5_PTPOOL_SAMPLES     64u
-/* pmap_growkernel cost of a kernel window: one PT page per 2 MiB x 1.17 (+PD/PDP/other growth; console g19: 3 GiB -> 1803 pages) + a fixed part */
-#define PS5_KVA_GROWTH_PERMILLE 1170u
-#define PS5_KVA_GROWTH_FIXED    8u
 
 struct ps5_ptpool {
     ps5_u32 capacity;       /* nodes in the array */
@@ -48,11 +39,10 @@ struct ps5_ptpool {
 };
 
 struct ps5_ptpool_stats {
-    ps5_u32 checks, refused, walks;       /* guard calls, refusals, free-list walks */
-    ps5_u32 granted_pages;                /* sum of the page needs the guard let through (an upper bound of what the core took) */
+    ps5_u32 walks;                        /* free-list walks */
     ps5_u32 min_free;                     /* lowest free count any walk saw (0xffffffff: no walk yet) */
     ps5_u32 last_free;
-    ps5_u32 guard_unreadable, reserve_exhausted, domain0_fallback;
+    ps5_u32 reserve_exhausted;
 };
 
 /* ---- the private PT reserve (docs/PS5_PT_CAPACITY_DESIGN.md L0) -----------------------------------------------------------------------------------------
@@ -70,9 +60,6 @@ extern ps5_u32 ps5_pt_ext_domain, ps5_pmap_domain, ps5_pt_pool_enabled, ps5_pt_p
 #define PS5_PT_POOL_QUOTA ps5_pt_pool_quota
 #define PS5_PT_POOL_RESERVED ps5_pt_pool_reserved
 #define PS5_PT_POOL_PA ps5_pt_pool_pa
-#define PS5_PTPOOL_FLOOR_EXT   512u      /* the floor of domain 0 while the reserve is installed: the guest then takes only PDP/PD pages from it (~5 per process; the four table-allocation sites hard-code domain 0 for pindex > 0x3ffffff, so those levels cannot be served by the reserve without patching kernel text) */
-#define PS5_PTPOOL_UPPER_MARGIN 256u /* extra domain-0 headroom while guest upper tables grow */
-#define PS5_PTPOOL_UPPER_HEADROOM 32u /* in-flight Sony upper tables not represented by our pending claims */
 #define PS5_PTRES_FLOOR_BYTES  (96ull << 20)    /* user decision: size the page tables for 32 GiB of 4 KiB mappings whatever the RAM size: 16384 PT pages + PD/PDP and headroom = 96 MiB (24.5k pages) */
 #define PS5_PTRES_SLACK        64u       /* minimum free private PT pages (no domain-0 fallback) */
 #define PS5_PTRES_MIN_BYTES    (4ull << 20)    /* a reserve smaller than this is not worth installing */
@@ -138,24 +125,8 @@ void ps5_ptpool_bind(ps5_u64 text_base);
 /* 0, or 6 (ENXIO: unbound or no pool struct). */
 int ps5_ptpool_read(struct ps5_ptpool *out);
 
-/* Count missing PDP/PD/PT pages for [va, va+bytes) in `pmap`. With leaf != 0, whole 2 MiB ranges use large leaves; only partial ranges need PT pages. Existing large entries need nothing.
- * SMP walks under the native pmap lock; UP is lockless. The floor covers native allocations after the observation. */
-ps5_u32 ps5_pt_need(void *pmap, ps5_u64 va, ps5_u64 bytes, int leaf);
-/* The same count, split by the pool domain it comes from: the return value is the PT-level pages (allocated from the domain in pmap+0x280: the private reserve when the pmap points at it), *upper the PDP + PD pages (always domain 0: the sites
- * 0x8e82ac / 0x8e93dc / 0x8f91dc / 0x8e53ad select the pmap domain only for pindex <= 0x3ffffff, the PD/PDP pindex ranges start at 0x4000000 and take edi = 0). */
-ps5_u32 ps5_pt_need_split(void *pmap, ps5_u64 va, ps5_u64 bytes, int leaf, ps5_u32 *upper);
-
-/* 0 = the mapping may proceed, else 12 (ENOMEM) and a ring line.  need == 0 never walks the pool. */
-int ps5_ptpool_allow(ps5_u32 need);
-/* Free domain-0 pages at the last walk (no new walk). */
-ps5_u32 ps5_ptpool_last_free(void);
-/* ps5_pt_need + ps5_ptpool_allow. */
-int ps5_ptpool_check(void *pmap, ps5_u64 va, ps5_u64 bytes, int leaf);
 #ifdef LKL_SMP
-/* Successful claims cover the interval from the free-page observation to
- * the completion of pmap_enter, without holding a lock across the map. */
-int ps5_ptpool_claim(ps5_u32 need);
-void ps5_ptpool_drop(ps5_u32 need);
+/* Successful reserve claims cover the interval from the free-page observation to the table-page allocation, without holding a lock across it. */
 int ps5_ptres_claim(ps5_u32 need);
 void ps5_ptres_drop(ps5_u32 need);
 void ps5_ptres_close(void);

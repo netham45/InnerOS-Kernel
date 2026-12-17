@@ -500,10 +500,6 @@ ram_alloc(unsigned long size, int probe_headroom)
         diag_blocks_done = nblocks;
         goto fail;
     }
-    if (LKL_TARGET_RAM_DONATION && lkl_target_kva_precheck(resv_size + (ram_donated ? DONATED_KVA_ALIGN : 0)) != 0) {      /* BEFORE kva_alloc: a KVA extension makes the kernel pre-create a page-table page per 2 MiB, invisible to the pool guard afterwards */
-        diag_step = 7;
-        goto fail;
-    }
     if (ram_donated) {
         resv_raw = HK(kva_alloc)(resv_size + DONATED_KVA_ALIGN);
         if (resv_raw == 0) {

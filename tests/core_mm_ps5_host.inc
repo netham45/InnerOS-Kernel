@@ -2851,7 +2851,7 @@ static void test_ptpool(void)
     struct mvm *pvm[1];
     struct lkl_vmproj *vp[1];
     struct mm_model *mm;
-    unsigned long long v = 0x00005f0000000000ull, v2 = 0x00005f8000000000ull;
+    unsigned long long v = 0x00005f0000000000ull;
     long walks0;
     struct ps5_ptres_plan reserve_plan;
 
@@ -2870,7 +2870,6 @@ static void test_ptpool(void)
     pool_setup(2000, 1500);
     *(unsigned long long *)(fake_text + 0x39afd90ull + 0x30) = 0x1000;                   /* a second node array we do not know: a lower bound */
     CHECK(ps5_ptpool_read(&p) == 0 && p.unsure == 1 && p.free == 1500);
-    CHECK(ps5_ptpool_allow(1) == 12);                                                     /* uncertain list bounds fail closed */
     /* the permanent domain-0 extension: a second array of kernel pages in front of the free list, counted by the walk, once per boot */
     pool_setup(2000, 1500);
     *(unsigned long long *)(fake_text + 0x39afd90ull + 0x30) = 0;
@@ -2892,7 +2891,6 @@ static void test_ptpool(void)
         CHECK(*(unsigned *)(fake_text + 0x39afd90ull + 0x54) == cap_ext - 2000 &&
               *(unsigned long long *)(fake_text + 0x39afd90ull + 0x48) != 0);
         CHECK(ps5_ptpool_extend0() == 0 && ps5_ptpool_read(&p) == 0 && p.capacity == cap_ext);   /* a second session adds nothing */
-        CHECK(ps5_ptpool_allow(1) == 0);
         {
             struct ps5_raw sr = { st_alloc, st_unwire, st_free, st_zero, st_qenter, st_qremove, st_sleep };
 
@@ -2902,24 +2900,9 @@ static void test_ptpool(void)
     *(unsigned long long *)(fake_text + 0x39afd90ull + 0x30) = 0;
     *(unsigned *)(fake_text + 0x39afd90ull + 0x54) = 0;
     pool_setup(0, 0);
-    CHECK(ps5_ptpool_read(&p) == 6 && ps5_ptpool_allow(5) == 12);                        /* unreadable pool refuses */
+    CHECK(ps5_ptpool_read(&p) == 6);                                                      /* unreadable pool */
     ps5_ptpool_stats_get(&st1);
-    CHECK(st1.guard_unreadable >= 2 && lkl_target_kva_precheck(1ull << 30) == -1);
 
-    /* the exact need of a mapping, from the live tree */
-    CHECK(ps5_pt_need(pm, v, 1ull << 20, 0) == 3);                                           /* PDP + PD + PT in a brand-new 512 GiB region */
-    donor_4k(pm, v, DON_PA, 1, F_PLAIN);
-    CHECK(ps5_pt_need(pm, v + 16384, 16384, 0) == 0);                                        /* same PT */
-    CHECK(ps5_pt_need(pm, v + (2ull << 20), 16384, 0) == 1);                                 /* same PD, new PT */
-    CHECK(ps5_pt_need(pm, v + (1ull << 30), 16384, 0) == 2);                                 /* new PD + PT */
-    CHECK(ps5_pt_need(pm, v + (1ull << 39), 16384, 0) == 3);
-    CHECK(ps5_pt_need(pm, v + (2ull << 20), 6ull << 20, 0) == 3);                            /* three more 2 MiB regions, all in the existing PD */
-    CHECK(ps5_pt_need(pm, v2, 6ull << 20, 0) == 5);                                          /* 3 + 2 more PTs */
-    CHECK(ps5_pt_need(pm, v2, 4ull << 20, 1) == 2);                                          /* two whole 2 MiB leaves: PDP + PD only */
-    CHECK(ps5_pt_need(pm, v2 + (1ull << 20), 4ull << 20, 1) == 4);                           /* partial head and tail regions still need a PT each */
-    *slot_lvl(pm, v2, 2) = LEAF_PA2 | 1ull | 2ull | 4ull | (1ull << 7);                       /* an existing 2 MiB leaf needs nothing */
-    CHECK(ps5_pt_need(pm, v2, 2ull << 20, 0) == 0 && ps5_pt_need(pm, v2, 2ull << 20, 1) == 0);
-    CHECK(ps5_pt_need(NULL, v, 4096, 0) == 0 && ps5_pt_need(pm, v, 0, 0) == 0);
 
     {
         struct ps5_mm_stats before, after;
@@ -2938,104 +2921,30 @@ static void test_ptpool(void)
         CHECK(lkl_mm_counter_slot() == LKL_MM_COUNTER_CPUS);
         mock_counter_cpu = -1;
     }
-    /* the floor: free - need must stay >= PS5_PTPOOL_FLOOR; need 0 never walks */
-    pool_setup(2000, PS5_PTPOOL_FLOOR + 5);
-    ps5_ptpool_stats_get(&st0);
-    mock_counter_cpu = 0;
-    CHECK(ps5_ptpool_allow(0) == 0);
-    mock_counter_cpu = 1;
-    CHECK(ps5_ptpool_allow(0) == 0);
-    mock_counter_cpu = -1;
-    ps5_ptpool_stats_get(&st1);
-    CHECK(st1.walks == st0.walks && st1.checks == st0.checks + 2);
-    CHECK(ps5_ptpool_allow(5) == 0 && ps5_ptpool_allow(6) == 12);
-    ps5_ptpool_stats_get(&st1);
-    CHECK(st1.refused == st0.refused + 1 && st1.min_free <= PS5_PTPOOL_FLOOR + 5 && st1.last_free == PS5_PTPOOL_FLOOR + 5);
-
-    /* the refusal log is rate-limited (console g18 3072 MiB: 4459 refusals = 4459 ring lines overwrote BOOT and halt diagnostics); level crossings are logged once; samples are bounded */
+    /* the labelled free-count samples are bounded */
     {
         unsigned long long cur = 0;
-        unsigned k, r0, expect = 0, got;
+        unsigned k;
 
         ring_count("", &cur);                                                                /* skip everything logged so far */
-        pool_setup(4096, PS5_PTPOOL_FLOOR + 1);
-        ps5_ptpool_stats_get(&st0);
-        r0 = st0.refused;
-        for (k = 1; k <= 2500; k++) {
-            const unsigned n = r0 + k;
-
-            CHECK(ps5_ptpool_allow(5) == 12);
-            if (n <= PS5_PTPOOL_LOG_FIRST || n % PS5_PTPOOL_LOG_EVERY == 0)
-                expect++;
-        }
-        got = ring_count("ptpool refused 5 page(s) (refusal #", &cur);
-        CHECK(got == expect && got < 20);                                                    /* 2500 refusals, a handful of lines, each with its running count */
-        pool_setup(4096, 4000);                                                              /* re-arm every level */
-        CHECK(ps5_ptpool_allow(1) == 0);
-        ring_count("", &cur);
-        pool_setup(4096, 3500);
-        CHECK(ps5_ptpool_allow(1) == 0 && ps5_ptpool_allow(1) == 0);                         /* below 3600 once */
-        CHECK(ring_count("ptpool: free fell to", &cur) == 1);
-        pool_setup(4096, PS5_PTPOOL_FLOOR - 24);                                             /* below the floor: refused, and the remaining levels are logged once each */
-        CHECK(ps5_ptpool_allow(1) == 12 && ps5_ptpool_allow(1) == 12);
-        CHECK(ring_count("ptpool: free fell to", &cur) == PS5_PTPOOL_NLEVELS - 1);
         pool_setup(4096, 1500);
         for (k = 0; k < 3 * PS5_PTPOOL_SAMPLES; k++)
             ps5_ptpool_sample("test-sample");
         CHECK(ring_count(" at test-sample", &cur) <= PS5_PTPOOL_SAMPLES);                    /* bounded */
-        pool_setup(4096, PS5_PTPOOL_FLOOR + 5);
-    }
-
-    /* kva_alloc grows kernel_map and pmap_growkernel pre-creates a PT page per 2 MiB, permanently (console g19: 3 GiB -> 1803 pool pages, invisible to the map guard): BOOT asks first */
-    {
-        unsigned free_n = 3879, sess;                                                        /* a fresh boot's walk */
-        const unsigned long long G = 1ull << 30;
-
-        pool_setup(4096, free_n);
-        CHECK(lkl_target_kva_precheck(0) == 0);
-        CHECK(lkl_target_kva_precheck(3 * G) == 0);                                          /* needs 1805 + floor 1024 <= 3879 */
-        pool_setup(4096, 3000);
-        CHECK(lkl_target_kva_precheck(3 * G) == 0);                                          /* 2829 <= 3000 */
-        pool_setup(4096, 2828);
-        CHECK(lkl_target_kva_precheck(3 * G) == -1 && lkl_target_kva_precheck(2 * G) == 0);  /* refused, the smaller window still fits */
-        pool_setup(4096, 1626);                                                              /* the console after one 3 GiB session */
-        CHECK(lkl_target_kva_precheck(3 * G) == -1 && lkl_target_kva_precheck(G / 2) == 0 && lkl_target_kva_precheck(256ull << 20) == 0);   /* 1 GiB would need 607 + 1024 = 1631 > 1626 */
-        pool_setup(4096, PS5_PTPOOL_FLOOR + 606);                                            /* 1 GiB: need 599 + 8 = 607 pages above the floor */
-        CHECK(lkl_target_kva_precheck(G) == -1);
-        pool_setup(4096, PS5_PTPOOL_FLOOR + 607);
-        CHECK(lkl_target_kva_precheck(G) == 0);
-        /* the invariant that matters: a ladder of sessions, each admitted only by the precheck and then paying the modelled growth, never takes the pool below the floor */
-        pool_setup(4096, free_n);
-        {
-            static const unsigned long long ladder[] = { 64ull << 20, 256ull << 20, 1 * G, 3 * G, 3 * G, 2 * G, G, 4 * G, 12 * G };
-            unsigned long long grown = 0;
-
-            for (sess = 0; sess < sizeof(ladder) / sizeof(ladder[0]); sess++) {
-                const unsigned cost = (unsigned)(ladder[sess] / (2ull << 20) * PS5_KVA_GROWTH_PERMILLE / 1000);
-
-                if (lkl_target_kva_precheck(ladder[sess]) == 0) {
-                    CHECK(free_n >= cost + PS5_PTPOOL_FLOOR);                                /* admitted => affordable even if the whole window were fresh KVA */
-                    free_n -= cost;
-                    grown += ladder[sess];
-                    pool_setup(4096, free_n);
-                }
-            }
-            CHECK(free_n >= PS5_PTPOOL_FLOOR && grown > 0);
-        }
-        pool_setup(0, 0);                                                                    /* unreadable pool refuses kernel growth */
-        CHECK(lkl_target_kva_precheck(12 * G) == -1);
+        pool_setup(4096, 3);                                                                 /* a nearly empty pool is only a number: nothing refuses on it */
+        CHECK(ps5_ptpool_read(&p) == 0 && p.free == 3 && p.unsure == 0);
     }
 
     /* Without a reserve the projector has no table pages at all, and it never takes Sony's: -EAGAIN, Sony's pool untouched; with one it maps whatever the pool looks like. */
     mm = new_mm(13, 1, pvm, pr, vp);
     bind_arena(pvm[0]);
-    pool_setup(2000, PS5_PTPOOL_FLOOR + 100);
+    pool_setup(2000, 1124);
     ps5_ptpool_stats_get(&st0);
     CHECK(mm_map_g(mm, 0, GV(2), 8, NIB(R, R, R, R), R) == -11 && PAGES(&pvm[0]->pmap) == 0);
     CHECK(ps5_ptres_plan(0x700000000ull, 4ull << 20, &reserve_plan) == 0);
     memset(fake_text + 0x39afd90ull + (unsigned long long)PS5_PT_EXT_DOMAIN * 0x68, 0, 0x68);
     CHECK(ps5_ptres_install(&reserve_plan) == 0);
-    pool_setup(2000, PS5_PTPOOL_FLOOR);                                                      /* Sony's pool at its floor: the guest does not care */
+    pool_setup(2000, 3);                                                                     /* Sony's pool nearly empty: nothing in the core refuses on it, the guest does not care */
     CHECK(mm_map_g(mm, 0, GV(2), 8, NIB(R, R, R, R), R) == 0 && PAGES(&pvm[0]->pmap) == 4);
     CHECK(mm_map_g(mm, 0, GV(3), 12, NIB(R, R, R, R), R) == 0 && PAGES(&pvm[0]->pmap) == 8);
     ps5_ptpool_stats_get(&st1);
@@ -3045,18 +2954,14 @@ static void test_ptpool(void)
     CHECK(ps5_ptres_remove() == 0);
     bind_arena(vm);                                                                          /* the model DMAP serves one live pmap at a time */
 
-    /* the kernel arena: exact need over the (empty) kernel PML4 of the model; refusals leave nothing mapped */
+    /* the kernel arena over the (empty) kernel PML4 of the model */
     kmodel_reset(NULL);
-    pool_setup(2000, PS5_PTPOOL_FLOOR + 10);
-    CHECK(lkl_target_pt_check_kva(0x10000000ull, 8ull << 20, 0) == 0);                       /* 3 + 4 PT pages */
-    CHECK(lkl_target_pt_check_kva(0x10000000ull, 64ull << 20, 0) == -1);                     /* 3 + 32 */
-    CHECK(lkl_target_pt_check_kva(0x10000000ull, 64ull << 20, 1) == 0);                      /* leaves: PDP + PD */
     {
         struct ps5_ram_extent x[1];
         static struct lkl_ram_frame f[256];
         unsigned long long total;
 
-        pool_setup(2000, PS5_PTPOOL_FLOOR);
+        pool_setup(2000, 3);
         donor_4k(pm, DON_VA, DON_PA, 64, F_PLAIN);
         x[0] = (struct ps5_ram_extent){ DON_VA, 64 * 16384, 0, 0 };
         ps5_ram_return();
@@ -3098,7 +3003,7 @@ static void test_ram_selftest_with_pool(void)
     res = ps5_ram_selftest(&td, offsetof(__typeof__(proc), vmspace), offsetof(struct mvm, pmap));
     kmodel_real = 0;
     allow_scratch = 0;
-    CHECK((res & 0xff) == PS5_MEMSELF_OK && (res >> 16) == 18);
+    CHECK((res & 0xff) == PS5_MEMSELF_OK && (res >> 16) == 16);           /* the two ptpool floor checks are gone */
     CHECK(kmodel.n == 0 && pages_live == live0 && vm->pmap.resident == 0 && VIOLATIONS() == 0 && n_poollock == 0);
     pool_setup(0, 0);
     free_vm(vm);
@@ -3123,7 +3028,7 @@ static void test_leaf_policy_and_arena_steps(void)
     td.proc = &pr;
     kmodel_reset(NULL);
     ps5_ram_set_probe(k_present);
-    pool_setup(4096, PS5_PTPOOL_FLOOR + 2000);                   /* enough upper tables: exercise mapping shapes, not a pool refusal */
+    pool_setup(4096, 3024);                   /* enough upper tables: exercise mapping shapes, not a pool refusal */
     /* a 64 MiB physical run, 2 MiB aligned, as the real direct memory delivered it */
     {
         unsigned long long i;
@@ -3218,7 +3123,7 @@ static void test_kernel_views(void)
 
     bind_arena(vm);
     kmodel_reset(pm);
-    pool_setup(4096, PS5_PTPOOL_FLOOR + 2000);
+    pool_setup(4096, 3024);
     ps5_ram_set_probe(NULL);
 
     /* default view: 4 KiB PTEs only (no PDE leaf is ever created); the core owns the PTEs: Sony's accounting is never touched */
@@ -3933,16 +3838,12 @@ static void test_host_mem_dmap(void)
     CHECK(lkl_host_ram_reserve(SZ) != 0 && lkl_ram_frame == NULL && kva_live == kv0);
     ps5_ram_stats_get(&rs);
     CHECK(rs.taken == 0 && ps5_ram_return() == 0);
-    /* BOOT asks the pool BEFORE kva_alloc (a KVA extension pre-creates PT pages invisible to the map guard): a pool that cannot take the window refuses the reserve at step 7 with nothing leaked and no kva_alloc made; a healthy pool boots */
+    /* BOOT does not consult Sony's page-table pool: a nearly empty pool refuses nothing */
     for (i = 0; i < DON_SIZE; i += 16384)
         donor_4k(pm, v + i, PA + i, 1, F_PLAIN);
     a.flags = 0;
     CHECK(lkl_target_ram_ctl(&td, &a) == 0);
-    pool_setup(4096, PS5_PTPOOL_FLOOR + 10);
-    CHECK(lkl_host_ram_reserve(SZ) != 0 && lkl_ram_frame == NULL && kva_live == kv0);
-    ps5_ram_stats_get(&rs);
-    CHECK(rs.taken == 0 && rs.nruns == 1);                                           /* the donation is intact, only BOOT was refused */
-    pool_setup(4096, 3879);
+    pool_setup(4096, 10);
     CHECK(lkl_host_ram_reserve(SZ) == 0 && kva_live == kv0 + 1);
     lkl_host_mem_release();
     CHECK(ps5_ram_return() == 0 && kva_live == kv0);
@@ -4106,7 +4007,7 @@ static void test_ptres(void)
 
     ps5_ram_bind((unsigned long long)(unsigned long)fake_text), ps5_ptpool_bind((unsigned long long)(unsigned long)fake_text);
     ps5_ram_set_probe(NULL);
-    pool_setup(4096, PS5_PTPOOL_FLOOR + 2000);
+    pool_setup(4096, 3024);
     rec = ptres_rec();
     memset(rec, 0, 0x68);
     *(unsigned long long *)(rec + 0x18) = 4;                                                      /* the unlocked mutex word the console survey showed */
@@ -4125,12 +4026,6 @@ static void test_ptres(void)
     /* install: the empty record is filled completely, enabled last; a second install and a used record are refused */
     ps5_ptres_stats_get(&rs);
     CHECK(ps5_ptres_install(&plan) == 0 && ps5_ptres_active() && n_poollock == 0);
-    {   /* while the reserve is installed the domain-0 floor drops to PS5_PTPOOL_FLOOR_EXT (the guest then takes only PDP/PD pages from it); without it the old floor applies */
-        pool_setup(4096, PS5_PTPOOL_FLOOR_EXT + PS5_PTPOOL_UPPER_MARGIN + PS5_PTPOOL_UPPER_HEADROOM + 5);
-        CHECK(ps5_ptpool_allow(5) == 0 && ps5_ptpool_allow(6) == 12);
-        CHECK(PS5_PTPOOL_FLOOR_EXT < PS5_PTPOOL_FLOOR);
-        pool_setup(4096, PS5_PTPOOL_FLOOR + 2000);
-    }
     CHECK(*(unsigned long long *)(rec + 0x28) == (unsigned long long)(uintptr_t)(DMAP_FAKE_BASE + plan.nodes_pa) && *(unsigned long long *)(rec + 0x40) == plan.pages_pa &&
           *(unsigned *)(rec + 0x50) == plan.pages && *(unsigned *)(rec + 0x58) == plan.pages && *(unsigned *)(rec + 0x5c) == 0 && (*(unsigned *)(rec + 0x60) & 1) == 1);
     CHECK(*(unsigned long long *)(rec + 0x20) == *(unsigned long long *)(rec + 0x28) && ptres_chain() == plan.pages && ps5_ptres_free() == plan.pages);
@@ -4194,7 +4089,7 @@ static void test_ptres(void)
 #else
         CHECK(mapped > 100 && refused > 0);                                    /* 3400 table pages wanted of a ~1000 page reserve; a UP build evicts only its own windows */
 #endif
-        CHECK(after.domain0_fallback == before.domain0_fallback && after.walks == before.walks && n_poollock == 0);
+        CHECK(after.walks == before.walks && n_poollock == 0);
         for (m = 0; m < 200; m++) {
             bind_arena(many_vm[m]);
             CHECK(mm_release_all(many[m]) == 0);
@@ -4234,7 +4129,7 @@ static void test_ptres(void)
             r = (unsigned)-mm_map_g(mm, 0, GV(0) + ((16ull + 2 * n) << 20), 4, NIB(R, R, R, R), R);
         CHECK(r == 11);
         ps5_ptpool_stats_get(&counters);
-        CHECK(counters.domain0_fallback == 0 && counters.reserve_exhausted >= 1);
+        CHECK(counters.reserve_exhausted >= 1);
         CHECK(ps5_ptres_remove() == 16);                                        /* pages are out: refused, nothing changed */
     }
     CHECK(lkl_mm_ptres_quiesce() == 2 && PAGES(&vm[0]->pmap) == 0);
@@ -4301,7 +4196,7 @@ static void test_leaf_projection(void)
     lkl_ram_frame = big;
     lkl_ram_nframes = 2048;
     ps5_ram_bind((unsigned long long)(unsigned long)fake_text), ps5_ptpool_bind((unsigned long long)(unsigned long)fake_text);
-    pool_setup(4096, PS5_PTPOOL_FLOOR + 2000);
+    pool_setup(4096, 3024);
     CHECK(ps5_ptres_plan(0x700000000ull, 4ull << 20, &reserve_plan) == 0);
     memset(fake_text + 0x39afd90ull + (unsigned long long)PS5_PT_EXT_DOMAIN * 0x68, 0, 0x68);
     CHECK(ps5_ptres_install(&reserve_plan) == 0);
@@ -4553,7 +4448,7 @@ static void baseline_reserve_install(void)
     struct ps5_ptres_plan plan;
 
     ps5_ram_bind((unsigned long long)(uintptr_t)fake_text);
-    pool_setup(4096, PS5_PTPOOL_FLOOR + 2000);
+    pool_setup(4096, 3024);
     CHECK(ps5_ptres_plan(0x700000000ull, 4ull << 20, &plan) == 0);
     memset(fake_text + 0x39afd90ull + (unsigned long long)PS5_PT_EXT_DOMAIN * 0x68, 0, 0x68);
     CHECK(ps5_ptres_install(&plan) == 0);

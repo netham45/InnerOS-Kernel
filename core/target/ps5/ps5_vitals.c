@@ -86,7 +86,7 @@ void ps5_vitals_snapshot(struct ps5_vitals *v)
     v->mm_shortage = ms.map_shortage;
     v->pt_free = ps.last_free;
     v->pt_min = ps.min_free;
-    v->pt_refused = ps.refused;
+    v->pt_refused = 0;                      /* the wire slot of the removed pool guard's refusal count: decoders read the gauge by position */
     v->gpu_req = gs.requests;
     v->gpu_err = gs.resp_err;
     v->gpu_ctx = gs.ctx_created;

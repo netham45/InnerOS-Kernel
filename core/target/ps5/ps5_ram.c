@@ -2332,12 +2332,9 @@ int ps5_ram_audit(void)
     }
     {
         struct ps5_ptpool pp;
-        struct ps5_ptpool_stats ps;
 
-        ps5_ptpool_stats_get(&ps);
         if (ps5_ptpool_read(&pp) == 0)
-            lkl_printf("ps5: ptpool: free=%u of %u%s (floor %u); guard checks=%u refused=%u granted=%u pages, lowest free seen %u\n", pp.free, pp.capacity, pp.unsure ? " (partial)" : "",
-                       (unsigned)PS5_PTPOOL_FLOOR, ps.checks, ps.refused, ps.granted_pages, ps.min_free);
+            lkl_printf("ps5: ptpool: free=%u of %u%s\n", pp.free, pp.capacity, pp.unsure ? " (partial)" : "");
     }
     {
         struct ps5_ram_gauges g;

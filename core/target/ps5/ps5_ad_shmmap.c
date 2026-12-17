@@ -272,9 +272,6 @@ int ps5_ki_shm_map(void *fp, unsigned long size, long long offset, void **memp)
     void *ma[QENTER_BATCH];
     int slot, e = 0;
     ps5_u32 i, k;
-#ifdef LKL_SMP
-    unsigned pt_pages;
-#endif
 
     if (shmfd == 0 || memp == 0 || size == 0 || offset < 0)
         return PS5_SHMMAP_EINVAL;
@@ -305,17 +302,7 @@ int ps5_ki_shm_map(void *fp, unsigned long size, long long offset, void **memp)
     }
     *(volatile int *)(shmfd + SHMFD_KMAP) += 1;                       /* the shrink in shm_dotruncate now answers EBUSY (0x818563) */
     obj_unlock(obj);
-#ifdef LKL_SMP
-    if (lkl_target_kva_claim(n16 * PG_SZ + PG_SZ, &pt_pages) != 0) {
-        pages_unwire(obj, shmfd, 0, 0, 1);
-        slot_release(slot);
-        return PS5_SHMMAP_ENOMEM;
-    }
-#endif
     base = raw.kva_alloc(n16 * PG_SZ + PG_SZ);                        /* dis 0x560901-0x560904: one guard page and the pages */
-#ifdef LKL_SMP
-    lkl_target_pt_drop_kva(pt_pages);
-#endif
     if (base == 0) {
         pages_unwire(obj, shmfd, 0, 0, 1);
         slot_release(slot);

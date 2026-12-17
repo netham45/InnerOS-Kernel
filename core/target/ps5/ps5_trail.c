@@ -2,7 +2,7 @@
  * ps5_trail.c - the PS5 part of the core trail (core/entry/trail.c): the body of `ps5: trail t:` once a second.  Counters only: no lock, no kernel memory read, no Linux call (the
  * same sources as the 15 s `ps5: stats` line, which stops with the guest's tick).
  *
- *   pt=<last_free>/<min_free>/<refused>/<reserve_exhausted>     domain-0 page-table pool: free pages at the guard's last walk, the lowest any walk saw, refusals
+ *   pt=<last_free>/<min_free>/<reserve_exhausted>               domain-0 page-table pool: free pages at the last walk, the lowest any walk saw, reserve -EAGAINs
  *   res=<pages>/<last_free>/<min_free>/<room_refused>           the private reserve, last_free as of its last walk (absent: zeros)
  *   mm=<attached>/<live>/<shortage>/<naps>/<err>                user-memory projector: maps attached, live, map shortages, backoff naps, errors
  *   inval=<calls>/<pages>/<max_cyc>                             all-CPU invalidations issued by the own-PT layer: calls, translations rewritten, longest one in TSC cycles
@@ -45,8 +45,8 @@ lkl_target_trail_line(char *buf, unsigned long n)
     for (k = 0; k < PS5_INVAL_KINDS; k++)
         calls += is.inval_kind[k];
     ps5_kmap_stats_get(&ks);
-    r = host_snprintf(buf, n, "pt=%u/%u/%u/%u res=%u/%u/%u/%u mm=%llu/%llu/%llu/%llu/%llu inval=%llu/%llu/%llu kmap=%llu/%llu",
-                      p.last_free, p.min_free, p.refused, p.reserve_exhausted, rs.pages, rs.last_free, rs.min_free, rs.room_refused,
+    r = host_snprintf(buf, n, "pt=%u/%u/%u res=%u/%u/%u/%u mm=%llu/%llu/%llu/%llu/%llu inval=%llu/%llu/%llu kmap=%llu/%llu",
+                      p.last_free, p.min_free, p.reserve_exhausted, rs.pages, rs.last_free, rs.min_free, rs.room_refused,
                       LU(ms.attached), LU(ms.vmproj_live), LU(ms.map_shortage), LU(ms.map_backoff_naps), LU(ms.errors),
                       calls, LU(is.inval_pages), LU(is.inval_max_cycles), LU(ks.unmap_calls), LU(ks.unmap_max_cycles));
     return r < 0 ? 0 : (int)((unsigned long)r < n ? (unsigned long)r : n - 1);

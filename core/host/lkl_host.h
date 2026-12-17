@@ -243,15 +243,6 @@ unsigned long long lkl_target_kmap_unmap_lazy(unsigned long long kva, unsigned l
 void lkl_target_kmap_flush(unsigned long long kva, unsigned long long bytes);                            /* invalidate [kva, kva + bytes) on every CPU before returning (needs interrupts enabled) */
 void lkl_target_stats_line(void);                                                                     /* LKL_TARGET_STATS_PERIOD_NS != 0: one counters-only ring line (no lease/locks taken, no kernel memory read) */
 void lkl_target_boot_ledger(unsigned long long now_ns);                                                    /* LKL_TARGET_BOOT_LEDGER: the first 3 s of the guest's tick programming: cumulative-counter ring lines every 50 ms (no lock, no kernel memory read) */
-int  lkl_target_pt_check_kva(unsigned long long kva, unsigned long long bytes, int leaf);                 /* LKL_TARGET_RAM_DONATION: may [kva, kva+bytes) of the kernel pmap be mapped without risking the page-table pool? (leaf: with 2 MiB leaves) 0 ok, -1 refuse */
-#if defined(LKL_SMP) && LKL_TARGET_RAM_DONATION
-/* Claim the potential domain-0 PT growth before native kva_alloc. On
- * success call lkl_target_pt_drop_kva after kva_alloc returns. */
-int lkl_target_kva_claim(unsigned long long bytes, unsigned *pages);
-int lkl_target_pt_claim_kva(unsigned long long kva, unsigned long long bytes, int leaf, unsigned *pages);
-void lkl_target_pt_drop_kva(unsigned pages);
-#endif
-int  lkl_target_kva_precheck(unsigned long long bytes);                                                 /* LKL_TARGET_RAM_DONATION: called BEFORE kva_alloc(bytes): would growing the kernel KVA by up to `bytes` (the kernel pre-creates a page-table page per 2 MiB of new KVA) drain the page-table pool below its floor? 0 ok, -1 refuse (BOOT fails with ENOMEM, step 7) */
 int  lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva);                                 /* LKL_TARGET_RAM_DONATION: 1 = use arena, 0 = DMAP RAM at *kva, negative = refuse BOOT (-ENOMEM when the mandatory private PT reserve is unavailable) */
 void lkl_target_ram_quiesce_begin(void);                                                               /* reject new GPU GETs before checking outstanding loans */
 int lkl_target_ram_quiesce(void);                                                                      /* 0 = the guest's RAM may be released; EBUSY = an app that holds mappings of it has not quiesced yet (HALT waits, bounded, then returns EBUSY) */
