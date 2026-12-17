@@ -28,6 +28,7 @@
 #include "../mm/lkl_mm.h"
 #include "mock_bsd.h"
 #include "proc_internal.h"
+#include "../../entry/eptwatch.h"
 #ifdef PROC_TEST_PF_EXIT_RACE
 #include "lkl_pf.h"
 #endif
@@ -1031,6 +1032,12 @@ int lkl_host_thread_runstate(void *td)
     return 1;
 #endif
 }
+int lkl_host_thread_wait(void *td, struct lkl_host_td_wait *o)
+{
+    (void)td;
+    o->chan = 0x55; o->obj = 0x66; o->armed_tsc = 77; o->kind = 4; o->flags = 0;
+    return 0;
+}
 int lkl_external_task_phase(void *t, unsigned long long *s) { (void)t; if (s) *s = 0; return 4; }          /* proc_core.c lkl_proc_ept_probe (profiler endpoint probe) */
 void lkl_external_futex_fast_enable(int on) { (void)on; }
 int lkl_external_futex_fast_supported(void) { return 1; }
@@ -1225,6 +1232,14 @@ static void t_init_and_start(void)
     CHECK_EQ(st.fork1_calls, 1); CHECK_EQ(st.fork1_wrong_parent, 0); CHECK_EQ(c_fork1, 1); CHECK_EQ(c_fork1_bad_parent, 0);
     CHECK_EQ(st.endpoints_created, 1); CHECK_EQ(st.endpoints_started, 1); CHECK_EQ(st.live, 1);
     CHECK_EQ(g_vec_inc, 1);
+    {   /* the stranded-endpoint watch's sampler: the one live endpoint, its native thread resolved by tdfind, the host wait record attached, the cursor wrapped */
+        static struct lkl_ept_stall_sample ss[LKL_EPT_STALL_CAP];
+        lkl_u32 cur = 0, got = lkl_proc_stall_sample(&cur, ss, LKL_EPT_STALL_CAP);
+
+        CHECK_EQ(got, 1); CHECK_EQ(cur, 0);
+        CHECK(ss[0].ntid != 0 && ss[0].have_wait == 1 && ss[0].wait_kind == 4 && ss[0].wait_chan == 0x55 && ss[0].wait_obj == 0x66 && ss[0].wait_tsc == 77);
+        CHECK_EQ(ss[0].phase, 4); CHECK(ss[0].comm[0] != 0);
+    }
     CHECK_EQ(c_l_clone, 2);                                 /* the launcher and the usermode-helper launcher */
     { struct ltask *lt; int found = 0, umh = 0;             /* ... both kernel threads to userspace (systemd never signals them) */
       for (lt = g_ltasks; lt; lt = lt->next) {

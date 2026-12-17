@@ -172,6 +172,13 @@ void lkl_target_ps5_cpu_policy(int game);
  * passed owner token), then tdfind/PROC_LOCK the matching live thread. -1 if
  * it retired; otherwise its state while pinned. */
 int lkl_host_thread_runstate(void *td);
+/* What the host record of a pinned thread (lkl_host_thread_pin held) is asleep on: `chan` = the sleep channel (0 = none), `kind`/`obj`/`armed_tsc` = the wake-watchdog arming (kind 0 / armed_tsc 0 =
+ * not asleep on a wake-protocol object), `flags` = HOST_REC_*.  Lock-free reads (the owner moves on concurrently: a snapshot, not a proof).  -1: the thread has no host record. */
+struct lkl_host_td_wait {
+    lkl_u64 chan, obj, armed_tsc;
+    lkl_u32 kind, flags;
+};
+int lkl_host_thread_wait(void *td, struct lkl_host_td_wait *o);
 /* The same native pin for consumers reading additional td fields.
  * NULL means retired; the returned proc lock must always be released. */
 void *lkl_host_thread_pin(void *td);

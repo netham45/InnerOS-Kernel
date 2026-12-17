@@ -305,6 +305,30 @@ lkl_host_thread_runstate(void *td)
     return state;
 }
 
+int
+lkl_host_thread_wait(void *td, struct lkl_host_td_wait *o)
+{
+    struct host_rec *r;
+    u64 t;
+
+    o->chan = o->obj = o->armed_tsc = 0;
+    o->kind = o->flags = 0;
+    if (host_cold() || td == NULL || (r = host_rec_find(td)) == NULL)
+        return -1;
+    o->chan = (lkl_u64)(unsigned long)H_LOAD(&r->waiting);
+    o->flags = H_LOAD(&r->flags);
+    t = H_LOAD(&r->wd_tsc);                 /* published last by the sleeper: kind and object belong to it only while the stamp holds */
+    if (t != 0) {
+        o->kind = H_LOAD(&r->wd_kind);
+        o->obj = (lkl_u64)(unsigned long)H_LOAD(&r->wd_obj);
+        if (H_LOAD(&r->wd_tsc) == t)
+            o->armed_tsc = t;
+        else
+            o->kind = 0;
+    }
+    return 0;
+}
+
 
 /* One thread's scheduler fields, the caller holds its proc lock (lkl_host_thread_pin).  A field the kabi does not have stays LKL_TD_PROBE_NONE / -1. */
 static void

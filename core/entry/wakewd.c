@@ -75,6 +75,9 @@ static lkl_u32 ww_seen_next;
 static void ww_runq(lkl_u64 tsc_unused);
 
 static const char *const ww_kind[] = { "?", "word_lost", "timer_late", "mutex_lost", "sem_owed", "sem_granted", "sleeper" };
+/* The stranded-endpoint watch (core/entry/eptwatch.c) runs and stops with this watchdog; weak so a host test of this file links without it. */
+extern int lkl_core_ept_watch_start(void) __attribute__((weak));
+extern int lkl_core_ept_watch_stop(void) __attribute__((weak));
 /* V1 (dev/dev_virtio.c): weak so a host test of this file links without the device layer. */
 extern void dev_virtio_vq_watch(int summary) __attribute__((weak));
 
@@ -264,6 +267,8 @@ lkl_core_wake_watch_start(void)
         ww_seen[ww_seen_next].pid = 0, ww_seen[ww_seen_next].level = 0, ww_seen[ww_seen_next].queued_tsc = 0;
     ww_seen_next = 0;
     ww.tid = OPS->thread_create(ww_thread, (void *)0);
+    if (ww.tid != 0 && lkl_core_ept_watch_start != 0)
+        (void)lkl_core_ept_watch_start();       /* a diagnostic: its failure never fails BOOT */
     return ww.tid == 0 ? LKL_ENOMEM : 0;
 }
 
@@ -273,6 +278,8 @@ lkl_core_wake_watch_stop(void)
 {
     if (ww.tid == 0)
         return 0;
+    if (lkl_core_ept_watch_stop != 0 && lkl_core_ept_watch_stop() != 0)
+        return LKL_EBUSY;
     __atomic_store_n(&ww.stop, 1, __ATOMIC_RELEASE);
     lkl_host_wake(&ww.stop);
     if (lkl_host_thread_join_bounded(ww.tid, 100) != 0)

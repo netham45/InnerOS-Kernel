@@ -5,6 +5,7 @@
  */
 #include "proc_internal.h"
 #include "../vec/vec_fast.h"
+#include "../entry/eptwatch.h"
 
 struct proc_global proc_g;
 /* HALT/DEAD callers may overlap. Only one may join workers and destroy
@@ -130,6 +131,94 @@ lkl_proc_ept_probe(struct lkl_ept_probe *out)
         }
     proc_unlock();
     out->n = n;
+}
+
+/* The stranded-endpoint watch's sampler (core/entry/eptwatch.h).  Registry slice under the proc lock with a reference on each endpoint, then each native thread is resolved with
+ * tdfind (native proc lock) WITHOUT the registry lock held: the order the profiler sampler uses.  Reads only plain td words and the ktask's own counters.  Every field of a sample is
+ * assigned (no struct zeroing: the blob has no memset). */
+lkl_u32
+lkl_proc_stall_sample(lkl_u32 *cursor, struct lkl_ept_stall_sample *out, lkl_u32 cap)
+{
+    static struct {
+        struct lkl_native_thread native;
+        struct lkl_endpoint *ep;
+        lkl_s32 pid;
+        lkl_u32 phase;
+        char comm[16];
+    } t[LKL_EPT_STALL_CAP];
+    struct lkl_eproc *pr;
+    struct lkl_endpoint *ep;
+    lkl_u32 total = 0, idx = 0, start, take, n = 0, i, k, got = 0, cur;
+
+    if (!proc_g.ready)
+        return 0;
+    if (cap > LKL_EPT_STALL_CAP)
+        cap = LKL_EPT_STALL_CAP;
+    proc_lock();
+    for (pr = proc_g.live; pr != NULL; pr = pr->next)
+        for (ep = pr->eps; ep != NULL; ep = ep->enext)
+            if (ep->td != NULL && ep->magic == LKL_EP_MAGIC)
+                total++;
+    cur = *cursor;
+    proc_pf_cursor_slice(total, &cur, cap, &start, &take);
+    *cursor = cur;
+    for (pr = proc_g.live; pr != NULL && n < take; pr = pr->next)
+        for (ep = pr->eps; ep != NULL && n < take; ep = ep->enext) {
+            const char *c = ep->comm[0] ? ep->comm : pr->comm;
+            lkl_u64 ptsc;
+
+            if (ep->td == NULL || ep->magic != LKL_EP_MAGIC)
+                continue;
+            if (idx++ < start)
+                continue;
+            t[n].native = ep->kt.native;
+            t[n].ep = ep;
+            t[n].pid = ep->linux_pid;
+            t[n].phase = (lkl_u32)lkl_external_task_phase(ep->handle, &ptsc);
+            for (i = 0; i < 15 && c[i]; i++)
+                t[n].comm[i] = c[i];
+            t[n].comm[i] = 0;
+            __atomic_add_fetch(&ep->refs, 1, __ATOMIC_ACQ_REL);
+            n++;
+        }
+    proc_unlock();
+    for (i = 0; i < n; i++) {
+        const struct lkl_native_thread *id = &t[i].native;
+        struct lkl_ept_stall_sample *o = &out[got];
+        struct lkl_host_td_wait w;
+        struct lkl_ktask *kt;
+        void *p, *td;
+
+        if (id->tid == 0 || !(p = vec_native_lock(id)))
+            goto done;
+        td = id->td;
+        kt = vec_ktask_of(td);
+        if (!vec_usable(kt))
+            goto unlock;
+        o->linux_pid = t[i].pid;
+        o->ntid = id->tid;
+        o->state = (lkl_s32)__atomic_load_n(&FLD32(td, VK->thread_td_state), __ATOMIC_RELAXED);
+        o->oncpu = VK->thread_td_oncpu != LKL_KABI_ABSENT ? (lkl_s32)(__atomic_load_n(&FLD32(td, VK->thread_td_oncpu), __ATOMIC_RELAXED) & 0xffu) : -1;
+        o->in_entry = __atomic_load_n(&kt->in_entry, __ATOMIC_ACQUIRE);
+        o->phase = t[i].phase;
+        o->have_uticks = VK->thread_td_uticks != LKL_KABI_ABSENT;
+        o->uticks = o->have_uticks ? __atomic_load_n(&FLD32(td, VK->thread_td_uticks), __ATOMIC_RELAXED) : 0;
+        o->entries = __atomic_load_n(&kt->ept_entries, __ATOMIC_RELAXED);
+        o->nr = kt->ept_nr;
+        o->have_wait = lkl_host_thread_wait(td, &w) == 0;
+        o->wait_kind = o->have_wait ? w.kind : 0;
+        o->wait_chan = o->have_wait ? w.chan : 0;
+        o->wait_obj = o->have_wait ? w.obj : 0;
+        o->wait_tsc = o->have_wait ? w.armed_tsc : 0;
+        for (k = 0; k < 16; k++)
+            o->comm[k] = t[i].comm[k];
+        got++;
+unlock:
+        proc_punlock(p);
+done:
+        proc_ep_put(t[i].ep);
+    }
+    return got;
 }
 
 /* Next slice of a registry of `total` live endpoints for the profiler's rotating cursor: [*start, *start + *n), at most `cap` long.  Advances
