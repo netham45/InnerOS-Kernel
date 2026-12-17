@@ -113,9 +113,10 @@ proc_line(char *buf, unsigned long n)
         return 0;
     lkl_proc_stats_get(&s);
     r = host_snprintf(buf, n,
-        "proc live=%u created=%llu reaped=%llu orph=%llu/%llu/%llu fork1_retry=%llu/%llu vmspace_retry=%llu/%llu thr=%llu/%llu forks=%llu failed=%llu exec=%llu/%llu",
+        "proc live=%u created=%llu reaped=%llu orph=%llu/%llu/%llu fork1_retry=%llu/%llu vmspace_retry=%llu/%llu pasid=%llu/%llu leak=%llu wait=%llu thr=%llu/%llu forks=%llu failed=%llu exec=%llu/%llu",
         s.live, LU(s.endpoints_created), LU(s.reaped), LU(s.orphans_adopted), LU(s.orphans_exited), LU(s.orphans_failed), LU(s.fork1_retries), LU(s.fork1_retry_failed),
-        LU(s.vmspace_retries), LU(s.vmspace_retry_failed), LU(s.threads_created), LU(s.thread_exits), LU(s.forks + s.vforks), LU(s.fork_failed), LU(s.execs), LU(s.exec_failed));
+        LU(s.vmspace_retries), LU(s.vmspace_retry_failed), LU(s.vmspace_pasid_free), LU(s.vmspace_pasid_dropped), LU(s.vmspace_leaked), LU(s.vmspace_pasid_waits), LU(s.threads_created), LU(s.thread_exits),
+        LU(s.forks + s.vforks), LU(s.fork_failed), LU(s.execs), LU(s.exec_failed));
     return r < 0 ? 0 : (int)((unsigned long)r < n ? (unsigned long)r : n - 1);
 }
 

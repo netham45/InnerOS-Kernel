@@ -63,6 +63,7 @@ static void t_overlap_keeps_order(void)
     CHECK_EQ(early[0], pat(301 * 512));
     free(early);
     atomic_store(&g_write_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, 2, 5000));                    /* a FLUSH no longer waits for write-through writes ahead of it (blk_flush_ready): wait for the two completions themselves */
     CHECK_EQ(flush_now(&d), 0);
     CHECK_EQ(*r1.status, 0); CHECK_EQ(*r2.status, 0);
     uint8_t *got = file_bytes(300 * 512, 1024);
@@ -105,6 +106,7 @@ static void t_disjoint_blocks_run_together(void)
         }
     free(got);
     atomic_store(&g_write_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, 4, 5000));                    /* a FLUSH does not wait for write-through writes ahead of it (blk_flush_ready): wait for the completions */
     CHECK_EQ(flush_now(&d), 0);
     CHECK_EQ(*w1.status, 0); CHECK_EQ(*w2.status, 0); CHECK_EQ(*w3.status, 0); CHECK_EQ(*w4.status, 0);
     got = file_bytes(300 * 512, 3 * 512);
@@ -141,6 +143,7 @@ static void t_same_block_writes_merge(void)
     drv_notify(&d, 0);
     usleep(30000);
     atomic_store(&g_write_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, 11, 5000));                   /* the held write and the ten merged ones: a FLUSH does not wait for write-through writes (blk_flush_ready) */
     CHECK_EQ(flush_now(&d), 0);
     CHECK_EQ(*hold.status, 0);
     for (int i = 0; i < 10; i++)
@@ -590,6 +593,7 @@ static void t_blkdiag_block_counters(void)
     drv_notify(&d, 0);
     usleep(30000);
     atomic_store(&g_write_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, 10, 5000));                   /* the six requests above, the held write and the three behind it (a FLUSH does not wait for write-through writes) */
     CHECK_EQ(flush_now(&d), 0);
     CHECK_EQ(*hold.status, 0);
     for (int i = 0; i < 3; i++)

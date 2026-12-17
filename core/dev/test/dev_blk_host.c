@@ -2821,10 +2821,11 @@ static int fl_total_fsyncs(void) { int n = 0; for (int i = 0; i < 36; i++) n += 
 static void fl_write_part(struct drv *d, int part, int type_flags)
 {
     struct blkreq r; uint8_t *buf = arena_alloc(4096); void *bb[1] = { buf }; uint32_t bl[1] = { 4096 };
+    const int before = __atomic_load_n(&d->q[0].used->idx, __ATOMIC_ACQUIRE);
     memset(buf, 0x55 + part, 4096);
     r = blk_submit(d, 1 | (uint32_t)type_flags, (uint64_t)part * 128, 1, bb, bl, 0);
     drv_notify(d, 0);
-    for (int i = 0; i < 5000 && *r.status == 0xaa; i++) usleep(1000);
+    CHECK(drv_wait_used(d, 0, before + 1, 5000));            /* the used ring, not the status byte: blk_complete writes the status first and publishes the used entry later, so the blk_do that follows would take this completion for its own */
     CHECK_EQ(*r.status, 0);
 }
 
@@ -3581,8 +3582,8 @@ static void t_concurrent_fanned_reads(void)
 }
 
 
-/* A wide parent holds all sixteen parts through the last host call.  The
- * FLUSH and its younger write must wait; one failing piece fails the parent. */
+/* A wide parent holds all sixteen parts through the last host call.  A FLUSH waits only for older write-back writes and older FLUSHes (blk_flush_ready), never for a
+ * write-through write ahead of it: it passes the held wide write.  Its younger write overlaps the wide write and waits for it; one failing piece fails the parent. */
 static void t_wide_stripe_fanout(void)
 {
     struct drv d;
@@ -3653,8 +3654,13 @@ static void t_wide_stripe_fanout(void)
     data = tail;
     younger = blk_submit(&d, 1, 0, 1, &data, &small, 0);
     drv_notify(&d, 0);
-    CHECK_EQ(g_fsync_calls, 0);
-    CHECK_EQ(g_write_calls, 7);
+    until = now_ms() + 3000;                                 /* the FLUSH does not wait for the held write-through wide write: its sixteen part syncs finish while it is held */
+    while ((*flush.status == 0xaa || atomic_load(&g_fsync_calls) < 16) && now_ms() < until)
+        usleep(1000);
+    CHECK_EQ(*flush.status, 0);
+    CHECK_EQ(g_fsync_calls, 16);
+    CHECK_EQ(*wide.status, 0xaa);
+    CHECK_EQ(g_write_calls, 7);                              /* the younger write overlaps the held wide write: no host call of it yet */
     atomic_store(&g_write_gate_off, -1);
     CHECK(drv_wait_used(&d, 0, 3, 5000));
     CHECK_EQ(*wide.status, 0);
@@ -3696,7 +3702,7 @@ static void t_wide_stripe_fanout(void)
     CHECK_EQ(g_inj_write.count, 0);
 
     atomic_store(&g_host_writes_peak, 0);
-    atomic_store(&g_write_delay_all_us, 10000);
+    atomic_store(&g_write_delay_all_us, 40000);
     for (int i = 0; i < 24; ++i) {
         data = payload + i * small;
         many[i] = blk_submit(&d, 1, (uint64_t)(i % 16) * 128 +
@@ -3704,6 +3710,7 @@ static void t_wide_stripe_fanout(void)
     }
     drv_notify(&d, 0);
     CHECK(drv_wait_used(&d, 0, 29, 5000));
+    CHECK_EQ(flush_now(&d), 0);                              /* a write-back build acknowledged the 24 writes before their host calls; this FLUSH waits for those, so the peak is final */
     CHECK_EQ(atomic_load(&g_host_writes_peak), 7);
     for (int i = 0; i < 24; ++i)
         CHECK_EQ(*many[i].status, 0);

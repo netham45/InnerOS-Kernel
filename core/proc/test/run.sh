@@ -7,6 +7,8 @@
 #        core/proc/test/run.sh --uaf-mutant     the mock models the OLD kernel (a snapshot query on a released handle reads the stale handle): the stale-handle test must fail
 #        core/proc/test/run.sh --leak-mutant    builds with AddressSanitizer + a deliberate leak (-DPROC_TEST_LEAK_MUTANT) and requires LeakSanitizer to REPORT
 #                                               it: proves the clean ASAN run is not clean because leaks are invisible (LSan on, no suppressions).
+#        core/proc/test/run.sh --native-vm-retry the PS5 creation path (LKL_NATIVE_VM_RETRY): fork1 retry, and the PASID storm against a simulated 8-entry GPU IOMMU PASID table (a vmspace made with none free loses a page-table-pool page)
+#        core/proc/test/run.sh --pasid-mutant    the same with the old behaviour (no PASID given back, no table read, vmspace_exec retried): the PASID storm test must FAIL on lost pool pages
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
@@ -19,6 +21,17 @@ if [ "${1:-}" = "--native-vm-retry" ]; then
      -I"$root/core/proc" -I"$root/kernel/arch/lkl/include" \
      "$root"/core/proc/proc_*.c "$root"/core/vec/vec_*.c "$root/core/dev/dev_errno.c" "$root/core/host/host_ft.c" "$here/proc_host.c" -lpthread -o "$out/proc_host_native_retry"
   "$out/proc_host_native_retry"
+  exit 0
+fi
+if [ "${1:-}" = "--pasid-mutant" ]; then
+  cc -std=gnu11 -O1 -g -Wall -Wextra -DLKL_VEC_TEST -DLKL_PROC_TEST -DLKL_CORE_TEST=1 -DMOCK_14 \
+     -DLKL_NATIVE_VM_RETRY=1 -DPROC_RETRY_TEST_ONLY -DPROC_TEST_PASID_MUTANT \
+     -I"$root/core/include" -I"$root/core/host" -I"$root/core/vec" -I"$root/core/vec/test" -I"$root/core/mm" -I"$root/core/dev" \
+     -I"$root/core/proc" -I"$root/kernel/arch/lkl/include" \
+     "$root"/core/proc/proc_*.c "$root"/core/vec/vec_*.c "$root/core/dev/dev_errno.c" "$root/core/host/host_ft.c" "$here/proc_host.c" -lpthread -o "$out/proc_host_pasid_mutant"
+  if "$out/proc_host_pasid_mutant" > "$out/pasid_mutant.out" 2>&1; then echo "pasid mutant NOT detected (exit 0)"; exit 1; fi
+  grep -q "FAIL .*proc_host.c:[0-9]*: .*\(g_pool_leaked\|g_pasid_used\|pasid_fork\)" "$out/pasid_mutant.out" || { echo "pasid mutant failed but not on the PASID / lost-page checks"; tail -5 "$out/pasid_mutant.out"; exit 1; }
+  echo "pasid mutant detected: $(grep -m1 'FAIL' "$out/pasid_mutant.out")"
   exit 0
 fi
 if [ "${1:-}" = "--pf-exit-race" ]; then

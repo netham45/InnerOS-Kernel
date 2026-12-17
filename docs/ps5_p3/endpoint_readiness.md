@@ -120,8 +120,16 @@ fault cleanly when no ktask exists) is unchanged. `snapshot placeholder_start/en
 * N3 `xstate_get` (`proc_xstate.c:61`) ignores the `fpugetregs` result (`0x20001/0x20002` expected; the adapter answers 22 when its premise check fails, leaving the image stale);
   `xstate_set` with `size == 512` on an XSAVE machine passes an all-zero xsave header (`xstate_bv = 0`: XRSTOR loads INIT state, not the image) - `docs/ps5_ad/fpu.md:67-69`.
   Neither is on the first-run path (Linux passes 832-byte images).
-* N4 PASID capacity: every `vmspace_exec` binds a GPU IOMMU PASID (section 5.1); the allocator's bitmap is 3 qwords (`0x51fff0-0x520047`: at most 192 live PASIDs [I: the
-  loop reads three qwords], error `35` -> `vmspace_exec` returns ENOMEM). A ceiling of roughly 190 concurrently live endpoint processes (plus apps) is therefore possible.
+* N4 PASID capacity (2026-12-17, the crash of the whole console 47 minutes into a session): EVERY vmspace Sony creates after the GPU driver's process exists is bound to a GPU IOMMU PASID, not only `vmspace_exec`'s: `vmspace_fork`
+  (`0x31d950`, the `fork1` child's copy; bind at `0x31dac5-0x31dae4`) does it too, and these two are the only callers of `pmap_pinit`. The allocator's bitmap is 3 qwords (`0x51fff0-0x520047`: 192 PASIDs). With none free
+  `sie_iommu_bind_pasid` (`0x51ffc0`) answers `35` and BOTH callers `uma_zfree` the vmspace WITHOUT `pmap_release`: the PML4 page `pmap_pinit` took from domain 0 of Sony's page-table pool is lost for good. A guest `sh` loop forking ~500
+  times a second (`created` 7382 -> 28522 in 45 s, `exec` flat) made the old retry loop call `vmspace_exec` up to 11 times per fork: ~2800 failed calls = ~2800 lost pool pages, the pool's free count fell 3495 -> 698, then the console crashed.
+  The guest never uses the GPU (the frontend does, through Venus), so a guest vmspace has no use for its PASID: `core/target/ps5/ps5_pasid.c` gives it back at once (`lkl_target_vmspace_pasid_drop`: atomically takes `pmap+0x27c`,
+  zeroing it so `pmap_release` finds nothing to unbind, then calls Sony's own `sie_iommu_unbind_pasid` `0x5201f0`, the call `pmap_release` makes at `0x8e42c8`) for both the fork copy and the exec'd vmspace, so a guest process holds no PASID in steady state
+  and 192 is not a ceiling on guest processes. Only the transient bind remains: `proc_pasid_wait()` reads the bitmap (`lkl_target_pasid_free`, read-only) before every `fork1` and `vmspace_exec` and, with none free (Sony's own processes hold all of them),
+  waits 1..1024 ms (bounded) and then fails the fork with ENOMEM WITHOUT calling into Sony, so nothing is lost. A `vmspace_exec` ENOMEM that gets through anyway (a race for the last PASID) is counted (`leak=`) and NEVER retried.
+  Firmware ids `ps5.func.pasid_unbind` / `ps5.off.pasid.pmap` come from one recipe over `pmap_release` (validated on 10.60 and 13.60); host tests: `core/proc/test/run.sh --native-vm-retry` (storm: 400 fork/exit cycles, 60 live
+  processes against 8 PASIDs, 0 lost pages, 0 held PASIDs; `--pasid-mutant` = the old behaviour must fail), `tests/ps5_pasid_host.py`. The trail line shows `pasid=<free>/<dropped> leak=<lost> wait=<waits>`.
 * N5 `proc_g.cred` is NULL on the PS5 (`entry/boot.c:735`, `LKL_TARGET_ENDPOINT_CRED_FROM_BOOT 0`), so `do_fork` (`proc_core.c:662-663`) never calls `endpoint_cred_set`; endpoints
   keep the kproc's credentials from `fork1` (A-S4 `proctest creds` line: the kproc's ucred differs from the caller's).
 

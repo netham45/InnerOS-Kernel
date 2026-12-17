@@ -240,7 +240,19 @@ int  proc_publish(struct lkl_endpoint *ep, struct lkl_vmproj *vp, int *bound) VE
 /* Prepare inherited catchable dispositions once on the kproc; each child catches SIGCHLD after fork1. */
 int  proc_catch_signals(void *td, int child_only) VEC_HIDDEN;
 int  proc_new_vmspace(struct lkl_eproc *pr, void *proc, struct lkl_vmproj **vp_out) VEC_HIDDEN;
+/* Sony's PASID table (core/target/ps5/ps5_pasid.c; the weak references are null wherever that file is not linked).  lkl_target_pasid_free: free PASIDs, -1 = unknown.
+ * lkl_target_vmspace_pasid_drop: give the PASID bound to a vmspace back, returns it (0 = none).  proc_start.c explains why a vmspace this layer makes holds none. */
+#if LKL_NATIVE_VM_RETRY
+extern int      lkl_target_pasid_free(void) __attribute__((weak, visibility("hidden")));
+extern unsigned lkl_target_vmspace_pasid_drop(void *vmspace) __attribute__((weak, visibility("hidden")));
+int  proc_pasid_wait(void) VEC_HIDDEN;                          /* 0 = a PASID is free (or unknowable), ENOMEM = none after a bounded wait */
+void proc_pasid_drop(void *vmspace) VEC_HIDDEN;                 /* give the PASID of a vmspace this layer just got from Sony back (counted) */
+#else
+static inline int proc_pasid_wait(void) { return 0; }
+static inline void proc_pasid_drop(void *vmspace) { (void)vmspace; }
+#endif
 void proc_note_attached(struct lkl_eproc *pr, struct lkl_vmproj *vp) VEC_HIDDEN;   /* snapshot bookkeeping */   /* vmspace_exec + placeholder + vmproj */
+
 
 /* proc_exit.c: the vec lifecycle hook and EXIT */
 int  proc_lifecycle(void *td, struct lkl_ktask *kt, long action, struct lkl_vec_regs *regs) VEC_HIDDEN;

@@ -96,7 +96,7 @@ CORE_CFLAGS += -DLKL_TARGET_PS5=1 -DPS5_CORE_STAGES=$(PS5_CORE_STAGES) -Icore/ta
 CORE_SOURCES += core/target/ps5/entry_ps5.S core/target/ps5/ps5_fw.c
 # user-memory projection (WP-M2/M3, Ps5Mem): mm_proj.c includes core/target/ps5/mm_proj_target.inc (4 KiB PTEs in tables the core owns: ps5_ownpt.c); ps5_mm_adapt.c / mm_pte.c remain Sony's pmap adapter for the kernel arenas and the console self-tests
 CORE_SOURCES += core/target/ps5/ps5_mm_adapt.c core/target/ps5/mm_pte.c core/target/ps5/ps5_mm_selftest.c core/target/ps5/ps5_ram.c core/target/ps5/ps5_ptpool.c core/target/ps5/ps5_lease_stats.c core/target/ps5/ps5_ram_selftest.c core/target/ps5/ps5_cfi.c core/target/ps5/ps5_exit.c core/target/ps5/ps5_blkprobe.c core/target/ps5/ps5_sig_scratch.c core/target/ps5/ps5_proctest.c core/target/ps5/ps5_ad_wait.c core/target/ps5/ps5_ad_thread2.c core/target/ps5/ps5_ad_thread1.c core/target/ps5/ps5_ad_fpu.c core/target/ps5/ps5_ad_signal.c core/target/ps5/ps5_ad_fdnet.c core/target/ps5/ps5_ad_bridgenet.c core/target/ps5/ps5_ad_shmkq.c
-CORE_SOURCES += core/target/ps5/ps5_ad_shmmap.c
+CORE_SOURCES += core/target/ps5/ps5_ad_shmmap.c core/target/ps5/ps5_pasid.c
 CORE_SOURCES += core/target/ps5/ps5_s6_lines.c core/target/ps5/ps5_trail.c
 CORE_SOURCES += core/target/ps5/ps5_ownpt.c                                                   # page tables the core owns under a user pmap (the endpoint projector, RAMMAP windows, the signal scratch): docs/PS5_OWNED_PAGE_TABLES.md
 CORE_SOURCES += core/target/ps5/ps5_kmap.c                                                    # the core's own 4 KiB kernel-pmap mappings of guest frames (hosted vmalloc, the donated arena): docs/PS5_OWNED_PAGE_TABLES.md

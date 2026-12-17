@@ -70,8 +70,48 @@ static int g_recycle_newborn;            /* 1 = fork, 2 = clone */
 static struct proc g_foreign_proc;
 static _Atomic int c_lookup_misses;
 static _Thread_local int t_in_notifier;
+/* Sony's PASID table (docs/ps5_p3/endpoint_readiness.md 5.1; core/target/ps5/ps5_pasid.h) as the core sees it: g_pasid_limit entries (0 = no table), one bound by EVERY vmspace Sony makes (vmspace_fork: the fork1
+ * child's copy, vmspace_exec: the exec'd one) and given back by the unbind that lkl_target_vmspace_pasid_drop calls or by pmap_release when the vmspace dies still bound.  A vmspace made with the table full is
+ * freed WITHOUT pmap_release and the call answers ENOMEM: the page of Sony's page-table pool its pmap took is LOST (g_pool_leaked), whatever the caller does next; injected vmspace_exec ENOMEMs count too.
+ * g_pasid_used counts the bound PASIDs of guest vmspaces and, via g_pasid_used += n, those held by Sony's own processes. */
+static _Atomic int g_pasid_limit, g_pasid_used, g_pool_leaked, c_fork_copy_bound;   /* c_fork_copy_bound: fork copies that still held their PASID when the child was handed its start function */
+static pthread_mutex_t g_pasid_m = PTHREAD_MUTEX_INITIALIZER;
+#define PASID_FLAG(vm) ((vm)->vm_map[175])                      /* the mock vmspace's "still bound to a PASID" byte (vm_map is opaque to the mock) */
+static int pasid_bind(struct vmspace *vm)                       /* the tail of vmspace_fork / vmspace_exec: 0, or 12 with the table full */
+{
+    int rc = 0;
+
+    pthread_mutex_lock(&g_pasid_m);
+    if (atomic_load(&g_pasid_limit)) {
+        if (atomic_load(&g_pasid_used) >= atomic_load(&g_pasid_limit)) {
+            atomic_fetch_add(&g_pool_leaked, 1);
+            rc = 12;
+        } else {
+            atomic_fetch_add(&g_pasid_used, 1);
+            PASID_FLAG(vm) = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_pasid_m);
+    return rc;
+}
+static int pasid_release(struct vmspace *vm)                    /* unbind: 1 when a PASID was still bound */
+{
+    int was = 0;
+
+    pthread_mutex_lock(&g_pasid_m);
+    if (vm != NULL && PASID_FLAG(vm)) {
+        PASID_FLAG(vm) = 0;
+        atomic_fetch_sub(&g_pasid_used, 1);
+        was = 1;
+    }
+    pthread_mutex_unlock(&g_pasid_m);
+    return was;
+}
+int lkl_target_pasid_free(void) { const int lim = atomic_load(&g_pasid_limit); return lim ? lim - atomic_load(&g_pasid_used) : -1; }
+unsigned lkl_target_vmspace_pasid_drop(void *vm) { return pasid_release(vm) ? 1u : 0u; }
+static void (*g_vm_pause_hook)(void *cookie); static void *g_vm_pause_cookie;      /* run once at the next "lklvm" pause (a creation is waiting for a PASID) */
 #ifdef PROC_RETRY_TEST_ONLY
-static _Atomic int g_retry_fork1_left, g_retry_vm_left;
+static _Atomic int g_retry_fork1_left;
 static _Atomic int g_native_limit, g_native_reap_delay_us, g_native_live_peak;
 #endif
 
@@ -159,6 +199,7 @@ static int m_fork1(void *tdv, void *frv)
 #endif
     if (g_fail_fork1) return g_fail_fork1;
     struct mproc *m = arena_calloc(sizeof(*m));
+    struct vmspace *vm0 = arena_calloc(sizeof(struct vmspace));
     pthread_mutex_init(&m->m, NULL); pthread_cond_init(&m->c, NULL);
     pthread_mutex_lock(&g_k_m);
 #ifdef PROC_RETRY_TEST_ONLY
@@ -174,6 +215,7 @@ static int m_fork1(void *tdv, void *frv)
             g_native_live_peak = live + 1;
     }
 #endif
+    if (pasid_bind(vm0) != 0) { pthread_mutex_unlock(&g_k_m); return 12; }       /* vmspace_fork found the PASID table full */
     m->pid = g_next_pid++; m->next = g_mprocs; g_mprocs = m;
     pthread_mutex_unlock(&g_k_m);
     m->p.p_sysent = &g_native_vec; m->p.p_sigacts = &m->ps; m->p.p_pid = m->pid; m->ps = g_kps;
@@ -182,7 +224,7 @@ static int m_fork1(void *tdv, void *frv)
     m->p.p_threads.tqh_first = &m->t; m->p.p_numthreads = 1; m->lead = m;
     memset(&m->tf, 0xcc, sizeof(m->tf));                    /* a stale frame: nothing may leak from it */
     m->pcb.pcb_save = m->fpsave;
-    m->vm = arena_calloc(sizeof(struct vmspace)); m->p.p_vmspace = m->vm;
+    m->vm = vm0; m->p.p_vmspace = m->vm;
     *fr->fr_procp = &m->p;
     return 0;
 }
@@ -192,6 +234,8 @@ static void m_cpu_fork_kthread_handler(void *td, void (*fn)(void *), void *arg)
     struct mproc *m = mp_of_td(td);
 
     m->fn = (void (*)(void *, void *))(void *)fn; m->arg = arg; ord('H');
+    if (m->vm != NULL && PASID_FLAG(m->vm))
+        atomic_fetch_add(&c_fork_copy_bound, 1);                /* do_fork gives the fork copy's PASID back right after fork1, before the child can run */
 }
 static void m_thread_lock_flags(void *td, int o, const char *f, int l)
 {
@@ -307,6 +351,7 @@ static void exit1_publish(struct mproc *m, int rv)
         }
     }
 #endif
+    pasid_release(L->vm);                                   /* the process's vmspace dies with it: pmap_release unbinds a PASID that is still bound */
     m->tdone = 1; L->zombie = 1; L->exit_rv = rv; pthread_cond_broadcast(&g_k_c);
     pthread_mutex_unlock(&g_k_m);
 }
@@ -419,7 +464,7 @@ static void m_crfree(void *c) { (void)c; atomic_fetch_add(&c_crfree, 1); }
 static int m_endpoint_cred_set(void *pv, void *tdv, void *cred)
 { struct mproc *m = mp_of_proc(pv); atomic_fetch_add(&c_cred_set, 1); CHECK(&m->t == tdv); CHECK(m->t.td_state != 2); m->cred = cred; return 0; }
 static _Atomic int c_vmx_recursed, c_vm_free;
-static void m_vmspace_free(void *vm) { (void)vm; atomic_fetch_add(&c_vm_free, 1); }
+static void m_vmspace_free(void *vm) { pasid_release(vm); atomic_fetch_add(&c_vm_free, 1); }
 static int m_vmspace_exec(void *p, uint64_t mn, uint64_t mx)
 {
     struct mproc *m = mp_of_proc(p);
@@ -428,16 +473,19 @@ static int m_vmspace_exec(void *p, uint64_t mn, uint64_t mx)
     if (p == t_td->td_proc) t_td->td_pflags |= 0x40000000;
 #endif
     atomic_fetch_add(&c_vmspace_exec, 1); ord('E'); g_vmx.min = mn; g_vmx.max = mx;
-#ifdef PROC_RETRY_TEST_ONLY
-    if (atomic_load(&g_retry_vm_left) > 0 && atomic_fetch_sub(&g_retry_vm_left, 1) > 0)
-        return 12;
-#endif
+    if (g_fail_vmspace_exec == 12) { atomic_fetch_add(&g_pool_leaked, 1); return 12; }
     if (g_fail_vmspace_exec) return g_fail_vmspace_exec;
 #ifdef PROC_RETRY_TEST_ONLY
     if (p == t_td->td_proc) t_td->td_pflags |= 0x40000000;
 #endif
     { static void *grave[1024]; static int ng; if (ng < 1024) grave[ng++] = m->vm; (void)grave; }   /* never reuse an address: vmspace identity */
-    m->vm = arena_calloc(sizeof(struct vmspace)); m->p.p_vmspace = m->vm;
+    {
+        struct vmspace *nvm = arena_calloc(sizeof(struct vmspace));
+
+        if (pasid_bind(nvm) != 0)
+            return 12;                                      /* the table is full: nothing was made */
+        m->vm = nvm; m->p.p_vmspace = m->vm;
+    }
     return 0;
 }
 static void m_map_lock(void *map, const char *f, int l) { (void)map; (void)f; (void)l; ord('('); }
@@ -592,7 +640,13 @@ static int g_xs_get_err, g_xs_set_err; static void *g_xs_last_addr; static char 
 static int m_fpugetregs(void *td) { (void)td; atomic_fetch_add(&c_fpuget, 1); return g_xs_get_err; }
 static int m_fpusetregs(void *td, void *addr, char *xf, unsigned long xfsize)
 { (void)td; atomic_fetch_add(&c_fpuset, 1); g_xs_last_addr = addr; g_xs_last_xf = xf; g_xs_last_xfsize = xfsize; return g_xs_set_err; }
-static int m_pause_sbt(const char *w, long long sbt, long long pr, int fl) { (void)w; (void)pr; (void)fl; atomic_fetch_add(&c_pause, 1); usleep((useconds_t)(sbt >> 32 ? 20000 : 1000)); return 35; }
+static int m_pause_sbt(const char *w, long long sbt, long long pr, int fl)
+{
+    (void)pr; (void)fl; atomic_fetch_add(&c_pause, 1);
+    if (g_vm_pause_hook && w != NULL && strcmp(w, "lklvm") == 0) { void (*h)(void *) = g_vm_pause_hook; g_vm_pause_hook = NULL; h(g_vm_pause_cookie); }
+    usleep((useconds_t)(sbt >> 32 ? 20000 : 1000));
+    return 35;
+}
 static int m_copyin(const void *u, void *k, unsigned long n) { if (!u) return 14; memcpy(k, u, n); return 0; }
 static int m_copyinstr(const void *u, void *k, unsigned long n, unsigned long *done)
 { if (!u) return 14; size_t l = strnlen(u, n); if (l == n) return 63; memcpy(k, u, l + 1); if (done) *done = l + 1; return 0; }
@@ -673,12 +727,12 @@ int lkl_call_on_stack(void *top, int (*fn)(void *), void *arg) { (void)top; retu
 
 /* mm module mock: destroy is EBUSY while attached, as the real one; Linux releases on mm teardown (unshared exit/exec) or
  * through lkl_ext_user_detach_vmspace (shared mm) */
-struct lkl_vmproj { void *proc; int attached; unsigned long long id, resident; };
+struct lkl_vmproj { void *proc; int attached; unsigned long long id, resident; struct vmspace *vm; };
 static _Atomic int c_detach; static _Atomic unsigned long long g_mm_ids; static _Atomic unsigned long long g_fresh_resident;
 struct lkl_vmproj *lkl_mm_vmproj_create(void *proc)
-{ struct lkl_vmproj *v = calloc(1, sizeof(*v)); v->proc = proc; v->id = ++g_mm_ids; v->resident = g_fresh_resident; atomic_fetch_add(&c_mm_create, 1); ord('V'); return v; }
+{ struct lkl_vmproj *v = calloc(1, sizeof(*v)); v->proc = proc; v->vm = mp_of_proc(proc)->vm; v->id = ++g_mm_ids; v->resident = g_fresh_resident; atomic_fetch_add(&c_mm_create, 1); ord('V'); return v; }
 int lkl_mm_vmproj_destroy(struct lkl_vmproj *v)
-{ if (v->attached) return 16; atomic_fetch_add(&c_mm_destroy, 1); free(v); return 0; }
+{ if (v->attached) return 16; atomic_fetch_add(&c_mm_destroy, 1); pasid_release(v->vm); free(v); return 0; }
 unsigned long long lkl_mm_vmproj_resident(struct lkl_vmproj *v) { return v->resident; }
 void lkl_mm_stats(struct lkl_mm_stats *o) { memset(o, 0, sizeof(*o)); o->vmproj_live = (unsigned long long)(c_mm_create - c_mm_destroy); o->attaches = 7; }
 unsigned lkl_mm_shortage_backoff(void) { return 0; }        /* core/mm: the fault-entry backoff (vec_trap.c); no host memory model here */
@@ -1161,8 +1215,9 @@ static void world_reset(void)
     c_l_exec = c_l_clone = c_l_exit_commit = c_l_wait4 = c_l_release = c_l_bind = c_l_unbind = c_l_attach = 0;
     memset(g_sig_seen, 0, sizeof(g_sig_seen)); g_sig_bad = 0;
     g_fail_fork1 = g_fail_vmspace_exec = g_fail_sigaction_at = g_fail_bind = 0; g_vec_inc = g_vec_dec = 0;
+    atomic_store(&g_pasid_limit, 0); atomic_store(&g_pasid_used, 0); atomic_store(&g_pool_leaked, 0); g_vm_pause_hook = NULL;
 #ifdef PROC_RETRY_TEST_ONLY
-    atomic_store(&g_retry_fork1_left, 0); atomic_store(&g_retry_vm_left, 0);
+    atomic_store(&g_retry_fork1_left, 0);
     atomic_store(&g_native_limit, 0); atomic_store(&g_native_reap_delay_us, 0); atomic_store(&g_native_live_peak, 0);
 #endif
     g_xs_get_err = g_xs_set_err = 0;
@@ -3715,11 +3770,9 @@ static void t_cpu_ops(void)
 }
 
 #ifdef PROC_RETRY_TEST_ONLY
-/* The Linux parent can fork the next child immediately after its waitpid,
- * while native address-space retirement is still queued.  A simulated
- * 8-vmspace host must never see more than 8 live native processes even
- * during 80 serial fork/exit cycles; transient ENOMEM waits for retirement,
- * while permanent ENOMEM stays bounded and is counted exactly once. */
+/* The Linux parent can fork the next child immediately after its waitpid, while native address-space retirement is still queued.  A simulated 8-vmspace host must never see more than 8 live native
+ * processes even during 80 serial fork/exit cycles (fork1 ENOMEM waits for retirement); a permanent ENOMEM stays bounded and is counted exactly once.  A vmspace_exec ENOMEM is NOT retried like
+ * that: it loses a page-table-pool page every time (t_vmspace_pasid_storm). */
 static void t_native_vm_retry(void)
 {
     struct mproc *init = start_init();
@@ -3728,7 +3781,6 @@ static void t_native_vm_retry(void)
     int fork0 = c_fork1, vm0 = c_vmspace_exec;
 
     atomic_store(&g_retry_fork1_left, 2);
-    atomic_store(&g_retry_vm_left, 2);
     user_cmd(init, 56, 0, &pid);
     CHECK(pid > 1 && pid < (unsigned long long)-4095);
     struct mproc *child = mp_by_lpid_wait((int)pid);
@@ -3736,8 +3788,8 @@ static void t_native_vm_retry(void)
     if (child) user_cmd(child, 231, 0, NULL);
     wait_reaped(1);
     lkl_proc_stats_get(&st);
-    CHECK_EQ(c_fork1, fork0 + 3); CHECK_EQ(c_vmspace_exec, vm0 + 3);
-    CHECK_EQ(st.fork1_retries, 2); CHECK_EQ(st.vmspace_retries, 2);
+    CHECK_EQ(c_fork1, fork0 + 3); CHECK_EQ(c_vmspace_exec, vm0 + 1);
+    CHECK_EQ(st.fork1_retries, 2); CHECK_EQ(st.vmspace_retries, 0);
     CHECK_EQ(st.fork1_retry_failed, 0); CHECK_EQ(st.vmspace_retry_failed, 0);
     {   /* Another native failure is not a PASID retirement request. */
         int before = c_fork1;
@@ -3774,13 +3826,125 @@ static void t_native_vm_retry(void)
     CHECK_EQ(pid, (unsigned long long)-12);
     g_fail_fork1 = 0;
     g_fail_vmspace_exec = 12;
-    user_cmd(init, 56, 0, &pid);
-    CHECK_EQ(pid, (unsigned long long)-12);
+    {
+        const int vmx = c_vmspace_exec;
+
+        user_cmd(init, 56, 0, &pid);
+        CHECK_EQ(pid, (unsigned long long)-12);
+        CHECK_EQ(c_vmspace_exec, vmx + 1);                               /* one call, the loss is counted ... */
+        CHECK_EQ(atomic_load(&g_pool_leaked), 1);
+    }
     g_fail_vmspace_exec = 0;
     wait_reaped(1);
     lkl_proc_stats_get(&st);
-    CHECK_EQ(st.fork1_retry_failed, 1); CHECK_EQ(st.vmspace_retry_failed, 1);
-    CHECK(st.fork1_retries >= 13); CHECK_EQ(st.vmspace_retries, 13);
+    CHECK_EQ(st.fork1_retry_failed, 1); CHECK_EQ(st.vmspace_retry_failed, 0);
+    CHECK(st.fork1_retries >= 13); CHECK_EQ(st.vmspace_retries, 0);    /* ... and no second call: a vmspace_exec ENOMEM is never retried (the old loop made 11 more) */
+    CHECK_EQ(st.vmspace_leaked, 1);
+    user_cmd(init, 231, 0, NULL);
+    wait_reaped(0);
+    CHECK_EQ(lkl_proc_fini(), 0);
+    CHECK_EQ(g_mem_out, 0); CHECK_EQ(g_kthreads_live, 0);
+}
+
+/* Sony's PASID table (docs/ps5_p3/endpoint_readiness.md 5.1, core/target/ps5/ps5_pasid.h): every vmspace Sony makes, the fork1 child's copy and the exec'd one, is bound to one of 192 PASIDs, and a vmspace made with
+ * none free loses a page of Sony's page-table pool.  2026-12-17: an sh loop forked ~500 times a second, ~2800 vmspace_exec calls failed (the old loop repeated each up to 11 times), ~2800 pool pages were lost,
+ * the pool ran empty and Sony's kernel panicked.  The mock table has PASIDS entries, OTHERS of them held by Sony's own processes: guest processes must hold none, however many there are, nothing may be lost
+ * to a full table, a creation may only be refused by reading the table (no call into Sony), and a failed vmspace_exec is never repeated. */
+static void pasid_release_others(void *count)                  /* the first wait of a creation for a PASID: Sony's other processes release theirs */
+{
+    atomic_fetch_sub(&g_pasid_used, (int)(long)count);
+}
+static int pasid_fork(struct mproc *init, struct mproc **kid)  /* one fork of init: 0 (+ the child), or -ENOMEM */
+{
+    unsigned long long pid;
+
+    user_cmd(init, 56, 0, &pid);
+    if (pid == (unsigned long long)-12)
+        return -12;
+    CHECK(pid > 1 && pid < (unsigned long long)-4095);
+    *kid = mp_by_lpid_wait((int)pid);
+    CHECK(*kid != NULL);
+    return *kid != NULL ? 0 : -1;
+}
+static void t_vmspace_pasid_storm(void)
+{
+    enum { PASIDS = 8, OTHERS = 3, KIDS = 60, CYCLES = 400 };
+    struct mproc *init = start_init(), *kid[KIDS], *extra = NULL;
+    struct lkl_proc_stats st;
+    int i, calls, forks;
+
+    atomic_store(&g_pasid_limit, PASIDS);
+    atomic_store(&g_pasid_used, OTHERS);
+
+    /* No ceiling: 60 live guest processes against a table of 8 (5 free), every one made, none holding a PASID */
+    for (i = 0; i < KIDS; i++)
+        CHECK_EQ(pasid_fork(init, &kid[i]), 0);
+    CHECK_EQ(atomic_load(&g_pasid_used), OTHERS);
+    CHECK_EQ(atomic_load(&g_pool_leaked), 0);
+    lkl_proc_stats_get(&st);
+    CHECK_EQ(st.live, KIDS + 1); CHECK_EQ(st.vmspace_pasid_dropped, 2 * KIDS);          /* the fork copy's and the exec'd vmspace's, each of the 60 */
+    CHECK_EQ(st.vmspace_leaked, 0); CHECK_EQ(st.vmspace_pasid_waits, 0); CHECK_EQ(st.vmspace_pasid_free, PASIDS - OTHERS);
+
+    /* The storm: fork and exit, fork and exit */
+    for (i = 0; i < CYCLES; i++) {
+        CHECK_EQ(pasid_fork(init, &extra), 0);
+        if (extra != NULL)
+            user_cmd(extra, 231, 0, NULL);
+    }
+    wait_reaped(KIDS + 1);
+    CHECK_EQ(atomic_load(&g_pasid_used), OTHERS);
+    CHECK_EQ(atomic_load(&g_pool_leaked), 0);
+    CHECK_EQ(atomic_load(&c_fork_copy_bound), 0);
+
+    /* An execve is a new vmspace too */
+    lkl_proc_stats_get(&st);
+    calls = (int)st.vmspace_pasid_dropped;
+    user_cmd(kid[0], 59, 0, NULL);
+    CHECK_EQ(atomic_load(&g_pasid_used), OTHERS);
+    lkl_proc_stats_get(&st);
+    CHECK_EQ((int)st.vmspace_pasid_dropped, calls + 1); CHECK_EQ(st.execs, 1);
+
+    /* One free PASID is enough: the fork copy takes it and gives it back before the exec asks for one */
+    atomic_store(&g_pasid_used, PASIDS - 1);
+    CHECK_EQ(pasid_fork(init, &extra), 0);
+    CHECK_EQ(atomic_load(&g_pasid_used), PASIDS - 1);
+    CHECK_EQ(atomic_load(&g_pool_leaked), 0);
+    user_cmd(extra, 231, 0, NULL);
+    wait_reaped(KIDS + 1);
+
+    /* Sony's own processes hold every PASID: no call into Sony is made at all, the fork fails after the bounded wait, nothing is lost */
+    atomic_store(&g_pasid_used, PASIDS);
+    calls = c_vmspace_exec; forks = c_fork1;
+    for (i = 0; i < 5; i++)
+        CHECK_EQ(pasid_fork(init, &extra), -12);
+    CHECK_EQ(c_fork1, forks); CHECK_EQ(c_vmspace_exec, calls);
+    CHECK_EQ(atomic_load(&g_pool_leaked), 0);
+    lkl_proc_stats_get(&st);
+    CHECK(st.vmspace_pasid_waits >= 5 * 11); CHECK_EQ(st.vmspace_retry_failed, 5); CHECK_EQ(st.vmspace_pasid_free, 0);
+    /* ... and a creation that waits goes through when they let go */
+    g_vm_pause_cookie = (void *)(long)PASIDS; g_vm_pause_hook = pasid_release_others;
+    CHECK_EQ(pasid_fork(init, &extra), 0);
+    CHECK(g_vm_pause_hook == NULL);
+    CHECK_EQ(atomic_load(&g_pasid_used), 0);
+    CHECK_EQ(atomic_load(&g_pool_leaked), 0);
+    user_cmd(extra, 231, 0, NULL);
+    wait_reaped(KIDS + 1);
+
+    /* A race (another PASID user took the last one between the read and the call) still loses one page, once: the fork fails, vmspace_exec is not called again */
+    atomic_store(&g_pasid_used, OTHERS);
+    g_fail_vmspace_exec = 12;
+    calls = c_vmspace_exec;
+    lkl_proc_stats_get(&st);
+    CHECK_EQ(pasid_fork(init, &extra), -12);
+    g_fail_vmspace_exec = 0;
+    CHECK_EQ(c_vmspace_exec, calls + 1);
+    CHECK_EQ(atomic_load(&g_pool_leaked), 1);
+    wait_reaped(KIDS + 1);
+
+    for (i = 0; i < KIDS; i++)
+        user_cmd(kid[i], 231, 0, NULL);
+    wait_reaped(1);
+    CHECK_EQ(atomic_load(&g_pasid_used), OTHERS);                                       /* the guest gave nothing back at exit because it held nothing */
     user_cmd(init, 231, 0, NULL);
     wait_reaped(0);
     CHECK_EQ(lkl_proc_fini(), 0);
@@ -3997,11 +4161,12 @@ int main(void)
     (void)g_spawn_td_storage;
 #ifdef PROC_RETRY_TEST_ONLY
     t_native_vm_retry();
+    t_vmspace_pasid_storm();
     for (int i = 0; i < 5000 && (atomic_load(&g_user_threads) != 0 || atomic_load(&g_kthreads_live) != 0); i++) usleep(1000);
     CHECK_EQ(atomic_load(&g_user_threads), 0); CHECK_EQ(atomic_load(&g_kthreads_live), 0);
     if (atomic_load(&g_user_threads) == 0 && atomic_load(&g_kthreads_live) == 0)
         arena_free_all();
-    printf("core/proc native-vm retry: %d checks, %d failed\n", g_checks, g_failed);
+    printf("core/proc native-vm retry + PASID storm: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 #endif
 

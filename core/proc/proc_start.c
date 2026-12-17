@@ -262,6 +262,51 @@ proc_catch_signals(void *td, int child_only)
     return 0;
 }
 
+#if LKL_NATIVE_VM_RETRY
+/*
+ * Sony's vmspaces and the GPU-IOMMU PASID table (core/target/ps5/ps5_pasid.h, docs/ps5_p3/endpoint_readiness.md 5.1).  Both Sony functions that make a vmspace, vmspace_fork (the fork1 child's
+ * copy) and vmspace_exec, bind it to one of 192 PASIDs, and with none free they free the vmspace WITHOUT pmap_release and answer ENOMEM: the PML4 page pmap_pinit took from Sony's page-table pool
+ * is lost for good each time.  The 2026-12-17 crash was ~500 guest forks a second against that table: the old retry loop called vmspace_exec up to 11 times per process, ~2800 failed calls lost
+ * ~2800 pool pages (pt 3495 -> 698 while `vmspace_retry` went 0 -> ~2800), the pool ran empty and Sony's kernel panicked.  A guest process never uses the GPU, so it needs no PASID at all:
+ *   - the PASID of every vmspace this layer makes is given back at once (the fork copy right after fork1, the exec'd vmspace right after vmspace_exec): a guest process holds none in steady state;
+ *   - before each call into Sony's creation (fork1, vmspace_exec) the PASID table itself is read: none free -> wait (Sony's own processes may release one) and otherwise fail with ENOMEM, the
+ *     call is not made;
+ *   - a vmspace_exec that still answers ENOMEM (a race with another PASID user) is never retried: the guest's fork() fails, one page is lost, not one per retry.
+ */
+/* 0 = a PASID is free (or the table cannot be read: not the PS5, or a layout that was not recognised); ENOMEM = none after a bounded wait (the retry loop's pauses, ~2 s). */
+int
+proc_pasid_wait(void)
+{
+#ifndef PROC_TEST_PASID_MUTANT              /* host-test mutant (core/proc/test/run.sh --pasid-mutant): the old behaviour, no precheck */
+    for (unsigned delay = 1;; delay <<= 1) {
+        if (lkl_target_pasid_free == NULL || lkl_target_pasid_free() != 0)
+            return 0;
+        if (delay > 1024 || __atomic_load_n(&proc_g.stopping, __ATOMIC_ACQUIRE) || lkl_host_is_dead()) {
+            PST(vmspace_retry_failed);
+            return LKL_ENOMEM;
+        }
+        PST(vmspace_pasid_waits);
+        PST(vmspace_retries);
+        proc_native_vm_retry_pause(delay);
+    }
+#else
+    return 0;
+#endif
+}
+
+/* Give the PASID of `vm` back (0 or already given back: nothing). */
+void
+proc_pasid_drop(void *vm)
+{
+#ifndef PROC_TEST_PASID_MUTANT
+    if (vm != NULL && lkl_target_vmspace_pasid_drop != NULL && lkl_target_vmspace_pasid_drop(vm) != 0)
+        PST(vmspace_pasid_dropped);
+#else
+    (void)vm;
+#endif
+}
+#endif
+
 /* A fresh, empty vmspace (the fork copy / the old image is dropped), the placeholder entry that makes vm_fault FAIL (an
  * object-less entry with protection NONE and max protection NONE: KERN_PROTECTION_FAILURE -> EFAULT/SIGSEGV; NOT MAP_NOFAULT, whose
  * faults panic in vm_fault_lookup: docs/KERNEL_LKL_KPI.md deviation 'placeholder entry')
@@ -282,10 +327,12 @@ proc_new_vmspace(struct lkl_eproc *pr, void *proc, struct lkl_vmproj **vp_out)
     if (end > maxuser)
         end = maxuser & ~((u64)LKL_TARGET_PMAP_GRANULE - 1);
 #if LKL_NATIVE_VM_RETRY
-    for (unsigned delay = 1;; delay <<= 1) {
+#ifdef PROC_TEST_PASID_MUTANT
+    for (unsigned delay = 1;; delay <<= 1) {                    /* the old loop: every retry is a call that loses a page */
         err = VI->vmspace_exec(proc, minuser, maxuser);
         if (err != LKL_ENOMEM)
             break;
+        PST(vmspace_leaked);
         if (delay > 1024 || __atomic_load_n(&proc_g.stopping, __ATOMIC_ACQUIRE) || lkl_host_is_dead()) {
             PST(vmspace_retry_failed);
             break;
@@ -293,6 +340,14 @@ proc_new_vmspace(struct lkl_eproc *pr, void *proc, struct lkl_vmproj **vp_out)
         PST(vmspace_retries);
         proc_native_vm_retry_pause(delay);
     }
+#else
+    err = proc_pasid_wait();
+    if (err == 0) {
+        err = VI->vmspace_exec(proc, minuser, maxuser);         /* one call, never repeated */
+        if (err == LKL_ENOMEM)
+            PST(vmspace_leaked);
+    }
+#endif
 #else
     err = VI->vmspace_exec(proc, minuser, maxuser);
 #endif
@@ -307,6 +362,7 @@ proc_new_vmspace(struct lkl_eproc *pr, void *proc, struct lkl_vmproj **vp_out)
         FLD32(vec_curthread(), VK->thread_td_pflags) &= ~(u32)VK->k_TDP_EXECVMSPC;
     VI->vmspace_free(oldvm);
     vmspace = FLDPTR(proc, VK->proc_p_vmspace);
+    proc_pasid_drop(vmspace);                                   /* the exec'd vmspace needs no PASID either */
     map = (u8 *)vmspace + VK->vmspace_vm_map;
     VI->vm_map_lock_(map, "lkl", 0);
     err = VI->vm_map_insert(map, NULL, 0, ph_start, end, 0 /* VM_PROT_NONE */, 0 /* max VM_PROT_NONE */, 0 /* NOT MAP_NOFAULT */);

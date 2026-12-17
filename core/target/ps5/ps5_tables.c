@@ -35,6 +35,7 @@ void ps5_sig_scratch_install(void);
 #include "ps5_ad_thread2.h"
 #include "ps5_ad_thread1.h"
 #include "ps5_mm_adapt.h"
+#include "ps5_pasid.h"
 #include "ps5_ram.h"
 
 typedef ps5_u64 __attribute__((may_alias)) ps5_u64a;
@@ -460,6 +461,7 @@ void ps5_tables_build(const struct ps5_bases *b, struct lkl_kimports *imp, struc
     ps5_pri_bind(b->text, imp);   /* LKL_PRI_ELEVATE != 0: sched_prio under the thread lock for the kthreads and the endpoint entries (ps5_pri.c); otherwise nothing */
     lkl_host_ram_exports_live = ps5_ram_exports_live;       /* the gpu device holds in-place DETACH/UNREF while a window of a lost server lives */
     ps5_ram_bind(b->text);        /* ps5_mm_adapt.c: the user-pmap entries of the projector (mm_proj_target.inc, mm_pte.c); needs the raw mtx_lock_flags_/mtx_unlock_flags_ bound above */
+    ps5_pasid_bind(b);            /* ps5_pasid.c: sie_iommu_unbind_pasid and the PASID table the core's process creation reads / gives back to (docs/ps5_p3/endpoint_readiness.md 5.1) */
 
     /* Optional imports: counted before the refusal pass (which only touches required ones). */
 #define X(f) if (U64(imp->f)) st->optional_bound++; else st->optional_null++;

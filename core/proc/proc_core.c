@@ -1064,6 +1064,10 @@ do_fork(struct lkl_endpoint *ep)
             int injected = PROC_INJECT(PI_FORK1);
 
             p2 = NULL;
+            if (!injected && proc_pasid_wait() != 0) {          /* no PASID: Sony's vmspace_fork would lose a page-table-pool page (proc_start.c), so it is not called */
+                err = LKL_ENOMEM;
+                break;
+            }
             PST(fork1_calls);
             err = injected ? LKL_ENOMEM : VI->fork1(td, frbuf);
             proc_step_fork1(ft0, err != 0 || p2 == NULL);
@@ -1085,6 +1089,7 @@ do_fork(struct lkl_endpoint *ep)
         spawn_fail(ep, proc_start_failed(PS_FORK1, err != 0 ? err : LKL_EINVAL));
         return;
     }
+    proc_pasid_drop(FLDPTR(p2, VK->proc_p_vmspace));            /* the fork copy needs no PASID: back at once, before the child can run (and before the next fork1 reads the table) */
 
     /* RFSTOPPED hands the creator its child before the child is on a run
      * queue. Capture identity before any subsequent rediscovery of the td. */
@@ -2157,6 +2162,15 @@ lkl_proc_stats_get(struct lkl_proc_stats *out)
         dst[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
     out->live = __atomic_load_n(&proc_g.nlive, __ATOMIC_RELAXED);
     out->reserved = 0;
+#if LKL_NATIVE_VM_RETRY
+    {
+        const int pf = lkl_target_pasid_free != NULL ? lkl_target_pasid_free() : -1;
+
+        out->vmspace_pasid_free = pf >= 0 ? (lkl_u64)pf : 0xffffu;
+    }
+#else
+    out->vmspace_pasid_free = 0xffffu;
+#endif
 }
 
 /* ---- process creation (plan 3.1) ----------------------------------------------------------------------------- */

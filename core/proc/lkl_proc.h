@@ -88,6 +88,10 @@ struct lkl_proc_stats {
     lkl_u32 reserved;
     lkl_u64 fork1_retries, fork1_retry_failed;
     lkl_u64 vmspace_retries, vmspace_retry_failed;
+    lkl_u64 vmspace_leaked;                 /* vmspace_exec calls that failed with ENOMEM: each one lost a page of Sony's page-table pool (the PASID table was full, endpoint_readiness.md 5.1) */
+    lkl_u64 vmspace_pasid_waits;            /* creations held back (no call made) because the PASID table read full; each also counts one vmspace_retries */
+    lkl_u64 vmspace_pasid_dropped;          /* PASIDs given back to Sony right after a vmspace was made */
+    lkl_u64 vmspace_pasid_free;             /* gauge (filled by lkl_proc_stats_get): free PASIDs in Sony's table, 0xffff when unknown */
 };
 
 /* After lkl_host_init (needs the kproc and its anchor).  Starts the lkl-spawn and lkl-reap kthreads,

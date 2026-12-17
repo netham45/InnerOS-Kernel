@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "area": "pasid",
+  "records": [
+    {
+      "id": "ps5.func.pasid_unbind",
+      "kind": "func",
+      "space": "text",
+      "value": "0x5201f0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pasid.h",
+          "line": 23,
+          "symbol": "PS5_PASID_UNBIND_TEXT"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "sie_iommu_unbind_pasid(pasid): per active GPU device clears [dev+0x6040][pasid] (0x520290), then clears the bitmap bit under the allocator mutex; pmap_release (0x8e42b0) calls it when [pmap+0x27c] != 0 (0x8e42be-0x8e42c8), 13.60: 0x4f8c80 from 0x8df180."
+    },
+    {
+      "id": "ps5.off.pasid.pmap",
+      "kind": "off",
+      "space": "none",
+      "value": "0x27c",
+      "struct": "pasid",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pasid.h",
+          "line": 24,
+          "symbol": "PS5_PASID_PMAP_FIELD"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "The PASID of a vmspace lives at pmap+0x27c (vmspace+0x564): vmspace_fork / vmspace_exec pass &vm->+0x564 to sie_iommu_bind_pasid (0x31dada, 0x31f2da); pmap_release reads it back (0x8e42be)."
+    }
+  ]
+}

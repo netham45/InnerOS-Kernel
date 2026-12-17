@@ -769,6 +769,16 @@
       "why": "The x86 user segment selector is the 0x14 field of the uniquely identified pool/selector group; validate its architectural selector value in the image."
     },
     {
+      "id": "ps5.func.pasid_unbind",
+      "deps": [],
+      "trunk": [
+        {"op": "pattern", "scope": {"in": "text"}, "bytes": "55 48 89 e5 41 57 41 56 41 54 53 48 89 fb 8b bf [u32:field] 85 ff 74 05 e8 [rel32:target]", "take": "target"}
+      ],
+      "alternates": [],
+      "validators": [{"v": "func_start"}],
+      "why": "pmap_release loads the PASID that vmspace_fork / vmspace_exec bound into the pmap and, when it is non-zero, calls the IOMMU unbind; the prologue-plus-load-test-call sequence is unique in both firmware images and the call target is the unbind function."
+    },
+    {
       "id": "symbol.tick_sbt",
       "deps": [],
       "trunk": [
