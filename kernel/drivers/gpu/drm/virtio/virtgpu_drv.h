@@ -184,6 +184,11 @@ struct virtio_gpu_vbuffer {
 	struct list_head list;
 
 	uint32_t seqno;
+
+	/* The task that built the command (ioctl and fault paths run in the caller's context): named in the error report, so a client that
+	 * keeps issuing a command the host refuses (0x1205 on TRANSFER_FROM_HOST_3D at 15,600/s after a game exited) is identified. */
+	pid_t pid;
+	char comm[TASK_COMM_LEN];
 };
 
 struct virtio_gpu_output {

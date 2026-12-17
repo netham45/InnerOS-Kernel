@@ -187,6 +187,8 @@ virtio_gpu_get_vbuf(struct virtio_gpu_device *vgdev,
 	       size < sizeof(struct virtio_gpu_ctrl_hdr));
 	vbuf->buf = (void *)vbuf + sizeof(*vbuf);
 	vbuf->size = size;
+	vbuf->pid = task_pid_nr(current);
+	memcpy(vbuf->comm, current->comm, sizeof(vbuf->comm));
 
 	vbuf->resp_cb = resp_cb;
 	vbuf->resp_size = resp_size;
@@ -317,9 +319,9 @@ void virtio_gpu_dequeue_ctrl_func(struct work_struct *work)
 			if (le32_to_cpu(resp->type) >= VIRTIO_GPU_RESP_ERR_UNSPEC) {
 				struct virtio_gpu_ctrl_hdr *cmd;
 				cmd = virtio_gpu_vbuf_ctrl_hdr(entry);
-				DRM_ERROR_RATELIMITED("response 0x%x (command 0x%x)\n",
+				DRM_ERROR_RATELIMITED("response 0x%x (command 0x%x) from pid %d (%.16s)\n",
 						      le32_to_cpu(resp->type),
-						      le32_to_cpu(cmd->type));
+						      le32_to_cpu(cmd->type), entry->pid, entry->comm);
 			} else
 				DRM_DEBUG("response 0x%x\n", le32_to_cpu(resp->type));
 		}
