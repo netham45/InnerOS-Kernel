@@ -9,6 +9,7 @@
 #include "ps5_kmap.h"
 #include "lkl_keep.h"
 #include "lkl_mm.h"
+#include "pgown.h"
 #include "lkl_mm_counter.h"
 #include "lkl_host.h"
 
@@ -273,7 +274,7 @@ static struct {
 #ifdef LKL_SMP
     ps5_u32 closing, pending;
 #endif
-    ps5_u64 nodes_va, pages_pa;
+    ps5_u64 nodes_va, nodes_pa, pages_pa;
     ps5_u32 pages;
     struct ps5_ptres_stats st;
 } X = { .st = { .min_free = 0xffffffffu } };
@@ -420,6 +421,7 @@ int ps5_ptres_install(const struct ps5_ptres_plan *plan)
         *(volatile ps5_u32 *)(rec + PS5_PT_POOL_ENABLED) = 1;     /* last: the PA->node scans now accept the record */
 #ifdef LKL_SMP
         X.nodes_va = nodes;
+        X.nodes_pa = plan->nodes_pa;
         X.pages_pa = plan->pages_pa;
         X.pages = plan->pages;
         __atomic_store_n(&X.st.pages, plan->pages, __ATOMIC_RELAXED);
@@ -434,6 +436,7 @@ int ps5_ptres_install(const struct ps5_ptres_plan *plan)
     if (err == 0) {
 #ifndef LKL_SMP
         X.nodes_va = nodes;
+        X.nodes_pa = plan->nodes_pa;
         X.pages_pa = plan->pages_pa;
         X.pages = plan->pages;
         X.st.pages = plan->pages;
@@ -441,6 +444,8 @@ int ps5_ptres_install(const struct ps5_ptres_plan *plan)
         X.st.installs++;
         __atomic_store_n(&X.installed, 1, __ATOMIC_RELEASE);
 #endif
+        lkl_pgown_claim("ptres-meta", plan->nodes_pa, plan->pages_pa - plan->nodes_pa, PGO_FREE, PGO_META, 0, PGO_HERE);
+        lkl_pgown_claim("ptres-pages", plan->pages_pa, (ps5_u64)plan->pages * 4096ull, PGO_FREE, PGO_RESERVE, 0, PGO_HERE);
         lkl_printf("ps5: ptres: %u page-table pages (%llx bytes at pa %llx) installed as the pool of domain %u\n", plan->pages, plan->res_bytes, plan->res_pa, PS5_PT_EXT_DOMAIN);
     }
     return err;
@@ -585,7 +590,7 @@ ps5_u32 ps5_ptres_free(void)
 int ps5_ptres_remove(void)
 {
     const struct ps5_mm_raw *r = ps5_mm_raw_get();
-    ps5_u64 rec;
+    ps5_u64 rec, sv_nodes = 0, sv_pages = 0, sv_n = 0;
     ps5_u32 n;
     int err = 0;
 
@@ -616,6 +621,9 @@ int ps5_ptres_remove(void)
 #endif
             err = 16;
         } else {
+            sv_nodes = X.nodes_pa;
+            sv_pages = X.pages_pa;
+            sv_n = X.pages;
             *(volatile ps5_u32 *)(rec + PS5_PT_POOL_ENABLED) = 0;
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
             *(volatile ps5_u64 *)(rec + PS5_PT_POOL_HEAD) = 0;
@@ -633,6 +641,10 @@ int ps5_ptres_remove(void)
         }
     }
     r->mtx_unlock((char *)(unsigned long)rec + PS5_PT_POOL_LOCK, 0, 0, 0);
+    if (err == 0) {
+        lkl_pgown_release("ptres-pages", sv_pages, sv_n * 4096ull, PGO_RESERVE, PGO_FREE, 0, PGO_HERE);
+        lkl_pgown_release("ptres-meta", sv_nodes, sv_pages - sv_nodes, PGO_META, PGO_FREE, 0, PGO_HERE);
+    }
     if (err != 0) {
 #ifdef LKL_SMP
         __atomic_add_fetch(&X.st.remove_busy, 1, __ATOMIC_RELAXED);
@@ -721,6 +733,7 @@ int ps5_ptres_page_get(ps5_u64 *pa)
         page[i] = 0;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     *pa = p;
+    lkl_pgown_claim("ptres-get", p, 4096ull, PGO_RESERVE, PGO_PT, 0, PGO_HERE);
     return 0;
 }
 
@@ -730,8 +743,11 @@ void ps5_ptres_page_put(ps5_u64 pa)
     volatile ps5_u64 *w = res_node(pa);
     ps5_u64 rec;
 
-    if (w == 0 || !ps5_ptres_page_owned(pa))                    /* not ours any more (Sony freed it itself, or a second put): relinking it would duplicate it on the free list */
+    if (w == 0 || !ps5_ptres_page_owned(pa)) {                  /* not ours any more (Sony freed it itself, or a second put): relinking it would duplicate it on the free list */
+        lkl_pgown_release("ptres-put-foreign", pa, 4096ull, PGO_PT, PGO_RESERVE, 0, PGO_HERE);
         return;
+    }
+    lkl_pgown_release("ptres-put", pa, 4096ull, PGO_PT, PGO_RESERVE, 0, PGO_HERE);
     w[1] = w[2] = w[3] = w[4] = w[5] = 0;                       /* the state the install gave every node: +0x2c = 0 (the allocator clears the page on demand), then the domain byte */
     ((volatile unsigned char *)w)[pt_node_domain_off] = (unsigned char)PS5_PT_EXT_DOMAIN;
     rec = ext_rec();

@@ -27,10 +27,23 @@
 #include "ps5_kmap.h"
 #include "ps5_ram_selftest.h"
 #include "window.h"
+#include "pgown.h"
 #include "lkl_core_abi.h"
 #include "lkl_keep.h"
 
 struct lkl_keep lkl_keep;                         /* lifecycle visible to the real RAMMAP QUERY */
+
+/* The page-ownership ledger (core/mm/pgown.h) is armed by baseline_reserve_install over the fixture's frames and the reserve, so every projector test checks itself against it.  pgo_injected = the violations the tests
+ * cause ON PURPOSE (a second import of one shm object, Sony freeing our tables, a second put of a page); at the end of the run the ledger must have reported exactly those. */
+static unsigned long long pgo_injected;
+
+static unsigned long long pgo_viol(void)
+{
+    struct lkl_pgown_stats s;
+
+    lkl_pgown_stats_get(&s);
+    return s.violations;
+}
 #ifdef LKL_SMP                                      /* the production core's variants: the one proc-layer symbol core/host/host_ops.c reaches */
 unsigned int lkl_proc_guest_priority_apply(void *handle, lkl_u64 generation, struct lkl_host_priority *priority) { (void)handle; (void)generation; (void)priority; return 0; }
 #endif
@@ -2767,7 +2780,14 @@ static void test_window_projection(void)
         struct lkl_win_info wj;
         unsigned long long offj;
 
-        CHECK(lkl_win_import_fd_at(7, wi.wbase + (8ull << 20), 12288, &wj) == 0);
+        {
+            const unsigned long long pv = pgo_viol();
+
+            CHECK(lkl_win_import_fd_at(7, wi.wbase + (8ull << 20), 12288, &wj) == 0);
+            pgo_injected += pgo_viol() - pv;                              /* the model's fd 7 is ONE shm object: a second window over it is the aliasing the ledger reports */
+            CHECK(pgo_viol() - pv <= 1);
+            lkl_pgown_flush();
+        }
         offj = wj.wbase - lkl_host_ram_base();
         memset(&o, 0, sizeof(o));
         o.kind = LKL_MM_PROJECT_MAP;
@@ -2840,6 +2860,99 @@ static unsigned ring_count(const char *needle, unsigned long long *cursor)
     }
     *cursor = cur;
     return total;
+}
+
+/* ---- the page-ownership ledger (core/mm/pgown.h): every double handout injected here must be reported, and the ordinary flows must report none ------------------------------------------------------------------- */
+/* lines of the log after `from` that contain `needle` (the cursor is not advanced) */
+static unsigned ring_has(unsigned long long from, const char *needle)
+{
+    unsigned long long c = from;
+
+    return ring_count(needle, &c);
+}
+
+/* The projector paths: a frame mapped for the guest that is not a guest frame, a window page lying inside donated memory, one shm object imported as two windows. */
+static void test_pgown_projection(void)
+{
+    struct mproc pr[1];
+    struct mvm *vm[1];
+    struct lkl_vmproj *vp[1];
+    struct mm_model *mm = new_mm(12, 1, vm, pr, vp);
+    struct ps5_raw rr = { st_alloc, st_unwire, st_free, st_zero, st_qenter, st_qremove, st_sleep };
+    struct lkl_kimports saved = lkl_core_imports;
+    struct lkl_win_info wi, wj;
+    struct lkl_mm_projection o;
+    struct lkl_pgown_run run;
+    unsigned long long cur = 0, v0, off;
+
+    bind_arena(vm[0]);
+    ps5_adapt_bind(&rr);
+    st_next = 0;
+    lkl_pgown_disarm();
+    /* 1. guest frames: frame 5 was handed out as a page-table page (owner 7), and the group of frames 4..7 maps it for the guest */
+    run.pa = RAM_PA;
+    run.bytes = RAM_BYTES;
+    lkl_pgown_arm(&run, 1);
+    CHECK(lkl_pgown_armed());
+    lkl_pgown_claim("take", RAM_PA, 5 * 4096ull, PGO_FREE, PGO_GUEST, 0, PGO_HERE);
+    lkl_pgown_claim("ptget", RAM_PA + 5 * 4096ull, 4096, PGO_FREE, PGO_PT, 7, PGO_HERE);
+    lkl_pgown_claim("take", RAM_PA + 6 * 4096ull, RAM_BYTES - 6 * 4096ull, PGO_FREE, PGO_GUEST, 0, PGO_HERE);
+    ring_count("", &cur);
+    v0 = pgo_viol();
+    CHECK(mm_map_g(mm, 0, GV(0), 0, NIB(R, R, R, R), R) == 0);                 /* frames 0..3 are guest frames: silent */
+    lkl_pgown_flush();
+    CHECK(pgo_viol() == v0 && ring_has(cur, "pgown VIOLATION") == 0);
+    CHECK(mm_map_g(mm, 0, GV(1), 4, NIB(R, R, R, R), R) == 0);                 /* the mapping itself still happens: the detector never changes behaviour */
+    CHECK(pgo_viol() == v0 + 1);
+    pgo_injected += 1;
+    lkl_pgown_flush();
+    CHECK(ring_has(cur, "kind=proj-map pa=0x100005000 new=frame_pa:") == 1);
+    CHECK(ring_has(cur, "want=guest found=pt old_owner=7 old_site=test_pgown_projection:") == 1);
+    CHECK(mm_revoke(mm, LKL_MM_PROJECT_UNMAP, GV(0), 2 * 16384, 0) == 0);
+    /* 2. a window whose pages lie inside donated memory (the object's pages are also somebody's RAM), and the same object imported twice */
+    lkl_pgown_disarm();
+    run.pa = WIN_PA;
+    run.bytes = 65536;
+    lkl_pgown_arm(&run, 1);
+    lkl_core_imports.fget = w_fget;
+    lkl_core_imports.fdrop = w_fdrop;
+    lkl_core_imports.shm_file_info = w_info;
+    lkl_core_imports.shm_map = w_map;
+    lkl_core_imports.shm_unmap = w_unmap;
+    lkl_core_imports.pmap_kextract = w_kextract;
+    CHECK(lkl_win_init() == 0 && lkl_win_import_fd(7, &wi) == 0);
+    off = wi.wbase - lkl_host_ram_base();
+    memset(&o, 0, sizeof(o));
+    o.kind = LKL_MM_PROJECT_MAP;
+    o.length = 16384;
+    o.mm_id = mm->id;
+    o.address = GV(3);
+    o.physical_offset = off + 16384;
+    o.reserved = NIB(R, R, 0, R);
+    o.prot = R;
+    ring_count("", &cur);
+    v0 = pgo_viol();
+    CHECK(proj_group(vp[0], &o) == 0);
+    CHECK(pgo_viol() == v0 + 3);                                                /* three accessible pages, each a window page that is also a donated page */
+    pgo_injected += 3;
+    lkl_pgown_flush();
+    CHECK(ring_has(cur, "kind=proj-win-map pa=0x500004000 new=frame_pa:") == 1 && ring_has(cur, "owner=0 want=untracked found=free") >= 1);
+    ring_count("", &cur);
+    v0 = pgo_viol();
+    CHECK(lkl_win_import_fd_at(7, wi.wbase + (24ull << 20), 12288, &wj) == 0);  /* the same shm object again: two Linux-visible windows over one memory (a different window address: an identical line is not repeated) */
+    CHECK(pgo_viol() == v0 + 1);
+    pgo_injected += 1;
+    lkl_pgown_flush();
+    CHECK(ring_has(cur, "kind=win-shm-object alias a=0x") == 1);
+    CHECK(mm_release_all(mm) == 0 && lkl_win_release(wj.id) == 0 && lkl_win_release(wi.id) == 0);
+    lkl_core_imports = saved;
+    lkl_pgown_disarm();
+    CHECK(!lkl_pgown_armed());
+    allow_scratch = 0;
+    CHECK(VIOLATIONS() == 0);
+    CHECK(lkl_mm_vmproj_destroy(vp[0]) == 0);
+    free_vm(vm[0]);
+    free(mm);
 }
 
 static void test_ptpool(void)
@@ -3346,6 +3459,29 @@ static void test_dmem_pool(void)
     CHECK(lkl_target_dmem_pool_pa(h, 0x5000, &pa) == 0 && pa == PPA + 0x5000);
     CHECK(lkl_target_dmem_pool_pa(h, (1ull << 20) - 4096, &pa) == 0 && pa == PPA + (1ull << 20) - 4096);
     CHECK(lkl_target_dmem_pool_pa(h, 1ull << 20, &pa) == 22 && lkl_target_dmem_pool_pa(h + 1, 0, &pa) == 2 && lkl_target_dmem_pool_pa(h ^ 0x10000, 0, &pa) == 2);   /* beyond the pool; wrong slot; stale generation */
+    {   /* the ledger (core/mm/pgown.h): two live windows over overlapping runs of ONE pool are the same direct memory handed to two owners; disjoint runs are not */
+        struct lkl_win_info wa, wb, wc;
+        const struct lkl_pgown_run tiny = { 0x300000000ull, 4096 };
+        unsigned long long cur = 0, v0;
+        const int was_armed = lkl_pgown_armed();
+
+        if (!was_armed)
+            lkl_pgown_arm(&tiny, 1);
+        CHECK(lkl_win_init() == 0 && lkl_pgown_armed());
+        v0 = pgo_viol();
+        ring_count("", &cur);
+        CHECK(lkl_win_import_pool_at(h, 0x4000, 0x7000000000ull, 0x8000, &wa) == 0);
+        CHECK(lkl_win_import_pool_at(h, 0x10000, 0x7100000000ull, 0x4000, &wc) == 0);              /* disjoint: silent */
+        CHECK(pgo_viol() == v0);
+        CHECK(lkl_win_import_pool_at(h, 0x8000, 0x7200000000ull, 0x8000, &wb) == 0);               /* [0x8000, 0x10000) overlaps [0x4000, 0xc000) by 0x4000 bytes: the import still succeeds */
+        CHECK(pgo_viol() == v0 + 1);
+        pgo_injected += 1;
+        lkl_pgown_flush();
+        CHECK(ring_has(cur, "kind=win-pool-run alias a=0x7200000000 b=0x7000000000 bytes=0x4000") == 1);
+        CHECK(lkl_win_release(wa.id) == 0 && lkl_win_release(wb.id) == 0 && lkl_win_release(wc.id) == 0);
+        if (!was_armed)
+            lkl_pgown_disarm();
+    }
 
     /* overlaps: a donation over the pool's memory, a second pool over it, and a pool over a donation */
     donor_4k(pm, DON_VA + (40ull << 20), PPA + 0x40000, 4, F_PLAIN);
@@ -4179,6 +4315,151 @@ static void test_ptres(void)
     free(mm);
 }
 
+/* The ledger itself and the page-table reserve: every kind of double handout is injected and must be named in ONE rate-limited line; the reserve's get/put are checked against a real install. */
+static void test_pgown_ledger(void)
+{
+    const struct lkl_pgown_run runs[2] = { { 0x800000000ull, 1ull << 20 }, { 0x900000000ull, 1ull << 20 } };
+    const unsigned long long PA = 0x700000000ull;
+    struct lkl_pgown_stats s, s1;
+    struct ps5_ptres_plan plan;
+    unsigned long long cur = 0, v0, a = 0, b = 0, i;
+    unsigned char *rec;
+    int dummy_a, dummy_b;
+    const unsigned own_a = lkl_pgown_owner(&dummy_a), own_b = lkl_pgown_owner(&dummy_b);
+    unsigned lines;
+
+    CHECK(own_a != 0 && own_b != 0 && own_a != own_b && own_a == lkl_pgown_owner(&dummy_a));
+    lkl_pgown_disarm();
+    v0 = pgo_viol();
+    lkl_pgown_claim("take", runs[0].pa, 4096, PGO_FREE, PGO_GUEST, 0, PGO_HERE);          /* disarmed: nothing is recorded */
+    lkl_pgown_expect("map", runs[0].pa, 4096, PGO_BIT(PGO_PT), 0, PGO_HERE);
+    CHECK(pgo_viol() == v0 && !lkl_pgown_armed() && lkl_pgown_class_of(runs[0].pa) == PGO_CLASSES);
+    lkl_pgown_arm(runs, 2);
+    lkl_pgown_stats_get(&s);
+    CHECK(lkl_pgown_armed() && s.armed_pages == 512 && lkl_pgown_class_of(runs[0].pa) == PGO_FREE && lkl_pgown_class_of(runs[1].pa + 4096) == PGO_FREE && lkl_pgown_class_of(0x1000) == PGO_CLASSES);
+    ring_count("", &cur);
+    /* a clean life: nothing is said */
+    lkl_pgown_claim("take", runs[0].pa, 16384, PGO_FREE, PGO_GUEST, 0, PGO_HERE);
+    lkl_pgown_expect("map", runs[0].pa, 16384, PGO_BIT(PGO_GUEST), 0, PGO_HERE);
+    lkl_pgown_untracked("win", 0x123000, PGO_HERE);
+    lkl_pgown_claim("ptget", runs[1].pa, 4096, PGO_FREE, PGO_PT, own_a, PGO_HERE);
+    lkl_pgown_pt_check("pt-walk", runs[1].pa, own_a, PGO_HERE);
+    lkl_pgown_release("ptput", runs[1].pa, 4096, PGO_PT, PGO_FREE, own_a, PGO_HERE);
+    lkl_pgown_flush();
+    CHECK(pgo_viol() == v0 && ring_has(cur, "pgown VIOLATION") == 0);
+    /* 1. a page handed out twice: the second take of the same frames */
+    lkl_pgown_claim("take-twice", runs[0].pa, 16384, PGO_FREE, PGO_GUEST, 0, PGO_HERE);
+    CHECK(pgo_viol() == v0 + 4);
+    pgo_injected += 4;
+    lkl_pgown_flush();
+    CHECK(ring_has(cur, "kind=take-twice pa=0x800000000 new=test_pgown_ledger:") == 1);
+    CHECK(ring_has(cur, "want=free found=guest old_owner=0 old_site=test_pgown_ledger:") >= 1);
+    ring_count("", &cur);
+    /* 2. a guest mapping of a page-table page (found=pt, with its owner and the site that made it a page table) */
+    lkl_pgown_claim("ptget", runs[1].pa, 4096, PGO_FREE, PGO_PT, own_a, PGO_HERE);
+    lkl_pgown_expect("leaf", runs[1].pa, 4096, PGO_BIT(PGO_GUEST), 0, PGO_HERE);
+    CHECK(pgo_viol() == v0 + 5);
+    pgo_injected += 1;
+    lkl_pgown_flush();
+    CHECK(ring_has(cur, "kind=leaf pa=0x900000000 new=test_pgown_ledger:") == 1);
+    {
+        char needle[96];
+
+        snprintf(needle, sizeof(needle), "want=guest found=pt old_owner=%u old_site=test_pgown_ledger:", own_a);
+        CHECK(ring_has(cur, needle) == 1);
+    }
+    ring_count("", &cur);
+    lkl_pgown_expect("leaf", runs[1].pa, 4096, PGO_BIT(PGO_GUEST), 0, PGO_HERE);
+    pgo_injected += 1;
+    lkl_pgown_flush();                                                           /* the same page and kind again is counted but not repeated */
+    CHECK(ring_has(cur, "kind=leaf pa=0x900000000") == 0 && pgo_viol() == v0 + 6);
+    /* 3. the page-table page of one pmap found in the tree of another */
+    lkl_pgown_pt_check("pt-walk", runs[1].pa, own_b, PGO_HERE);
+    CHECK(pgo_viol() == v0 + 7);
+    pgo_injected += 1;
+    lkl_pgown_flush();
+    CHECK(ring_has(cur, "kind=pt-walk pa=0x900000000") == 1);
+    ring_count("", &cur);
+    /* 4. a window / BO page that is a donated page */
+    lkl_pgown_untracked("win", runs[0].pa + 4096, PGO_HERE);
+    CHECK(pgo_viol() == v0 + 8);
+    pgo_injected += 1;
+    lkl_pgown_flush();
+    CHECK(ring_has(cur, "kind=win pa=0x800001000 new=test_pgown_ledger:") == 1);
+    ring_count("", &cur);
+    /* 5. a page released by a pmap that does not own it, and released twice */
+    lkl_pgown_release("ptput", runs[1].pa, 4096, PGO_PT, PGO_FREE, own_b, PGO_HERE);          /* owner mismatch */
+    lkl_pgown_release("ptput2", runs[1].pa, 4096, PGO_PT, PGO_FREE, own_a, PGO_HERE);         /* already free */
+    CHECK(pgo_viol() == v0 + 10);
+    pgo_injected += 2;
+    lkl_pgown_flush();
+    CHECK(ring_has(cur, "kind=ptput pa=0x900000000") == 1 && ring_has(cur, "kind=ptput2 pa=0x900000000") == 1);
+    ring_count("", &cur);
+    /* 6. two windows over one memory */
+    lkl_pgown_alias("win-pool-run", 0x7000000000ull, 0x7100000000ull, 0x4000, PGO_HERE);
+    CHECK(pgo_viol() == v0 + 11);
+    pgo_injected += 1;
+    lkl_pgown_flush();
+    CHECK(ring_has(cur, "kind=win-pool-run alias a=0x7000000000 b=0x7100000000 bytes=0x4000") == 1);
+    ring_count("", &cur);
+    /* 7. a storm: counted all, the ring drops what it cannot hold, at most 4 lines per flush */
+    lkl_pgown_stats_get(&s);
+    for (i = 0; i < 1000; i++)
+        lkl_pgown_expect("storm", runs[0].pa + (i % 64) * 4096, 4096, PGO_BIT(PGO_PT), 0, PGO_HERE);
+    lkl_pgown_stats_get(&s1);
+    CHECK(s1.violations - s.violations == 1000 && s1.dropped > s.dropped);
+    pgo_injected += 1000;
+    lkl_pgown_flush();
+    lines = ring_has(cur, "pgown VIOLATION");
+    CHECK(lines >= 1 && lines <= 4);
+    /* 8. disarmed again: silent */
+    lkl_pgown_disarm();
+    v0 = pgo_viol();
+    lkl_pgown_claim("take", runs[0].pa, 4096, PGO_FREE, PGO_GUEST, 0, PGO_HERE);
+    CHECK(pgo_viol() == v0 && !lkl_pgown_armed());
+
+    /* the page-table reserve over a real install: its pages move RESERVE -> PT -> RESERVE; a page back on the free list while in use is handed out twice */
+    ps5_ram_bind((unsigned long long)(unsigned long)fake_text), ps5_ptpool_bind((unsigned long long)(unsigned long)fake_text);
+    ps5_ram_set_probe(NULL);
+    pool_setup(4096, 3024);
+    rec = ptres_rec();
+    memset(rec, 0, 0x68);
+    *(unsigned long long *)(rec + 0x18) = 4;
+    CHECK(ps5_ptres_plan(PA, 4ull << 20, &plan) == 0);
+    {
+        const struct lkl_pgown_run big = { PA, 4ull << 20 };
+
+        lkl_pgown_arm(&big, 1);
+    }
+    v0 = pgo_viol();
+    CHECK(ps5_ptres_install(&plan) == 0);
+    CHECK(lkl_pgown_class_of(plan.nodes_pa) == PGO_META && lkl_pgown_class_of(plan.pages_pa) == PGO_RESERVE &&
+          lkl_pgown_class_of(plan.pages_pa + (unsigned long long)(plan.pages - 1) * 4096) == PGO_RESERVE);
+    CHECK(ps5_ptres_page_get(&a) == 0 && lkl_pgown_class_of(a) == PGO_PT);
+    ps5_ptres_page_put(a);
+    CHECK(lkl_pgown_class_of(a) == PGO_RESERVE && pgo_viol() == v0);                            /* an ordinary get and put are silent */
+    CHECK(ps5_ptres_page_get(&a) == 0);
+    ring_count("", &cur);
+    /* the injected defect: a page that is IN USE goes back on the free list (a free-list duplicate: the same page for two page tables) */
+    ptres_push(*(unsigned long long *)(rec + 0x28) + ((a - plan.pages_pa) / 4096) * 0x30);
+    CHECK(ps5_ptres_page_get(&b) == 0 && b == a);                                                /* the reserve does hand it out again: behaviour is unchanged */
+    CHECK(pgo_viol() == v0 + 1);
+    pgo_injected += 1;
+    lkl_pgown_flush();
+    CHECK(ring_has(cur, "kind=ptres-get pa=") == 1 && ring_has(cur, "want=reserve found=pt") == 1);
+    ring_count("", &cur);
+    ps5_ptres_page_put(a);
+    CHECK(pgo_viol() == v0 + 1);
+    ps5_ptres_page_put(b);                                                                      /* the second return of one page */
+    CHECK(pgo_viol() == v0 + 2);
+    pgo_injected += 1;
+    lkl_pgown_flush();
+    CHECK(ring_has(cur, "kind=ptres-put-foreign pa=") == 1);
+    CHECK(ptres_chain() == plan.pages && ps5_ptres_remove() == 0);
+    CHECK(lkl_pgown_class_of(plan.pages_pa) == PGO_FREE && lkl_pgown_class_of(plan.nodes_pa) == PGO_FREE && pgo_viol() == v0 + 2);
+    lkl_pgown_disarm();
+}
+
 
 /* ---- 2 MiB leaves (docs/PS5_PT_CAPACITY_DESIGN.md L1): MAP2M, whole-leaf drop, no partial handed to Sony --------------------------------------------------- */
 extern void lkl_mm_leaf_counts(lkl_u32 out[2]);
@@ -4468,6 +4749,11 @@ static void dmap_backing_init(void)
 static void baseline_reserve_install(void)
 {
     struct ps5_ptres_plan plan;
+    const struct lkl_pgown_run runs[2] = { { RAM_PA, RAM_BYTES }, { 0x700000000ull, 4ull << 20 } };
+
+    lkl_pgown_disarm();                                  /* the ledger over the fixture's frames and the reserve: every projector test from here on is checked against it (the run ends with no violation but the injected ones) */
+    lkl_pgown_arm(runs, 2);
+    lkl_pgown_claim("fixture-frames", RAM_PA, RAM_BYTES, PGO_FREE, PGO_GUEST, 0, PGO_HERE);
 
     ps5_ram_bind((unsigned long long)(uintptr_t)fake_text);
     pool_setup(4096, 3024);
@@ -5300,6 +5586,7 @@ static void test_rammap_hardening(void)
     unsigned long long pa;
 
     rm_begin(&f);
+    const unsigned long long pv0 = pgo_viol();
     pm = &f.vm->pmap;
     free0 = ps5_ptres_free();
     /* A: a range somebody already holds: EEXIST, nothing of ours installed, nothing taken */
@@ -5386,6 +5673,9 @@ static void test_rammap_hardening(void)
         CHECK(ps5_ptres_free() == f1 + 1 && ptres_chain() == ps5_ptres_free());
     }
     rm_end(&f, 1);
+    lkl_pgown_flush();
+    CHECK(pgo_viol() - pv0 == 3);              /* C: Sony freed two of our tables itself and the reserve handed both out again (the ledger still had them as live page tables); G: the second put of one page */
+    pgo_injected += pgo_viol() - pv0;
 }
 
 /* ONE INVALIDATE PER PROJECTOR BATCH (ps5_ownpt.h).  The model counts every invalidate_range; its oracle (tlb4k_audit, v_nolock, v_stale) checks that no cached translation of a cleared / narrowed PTE survives the call and that every
@@ -5653,6 +5943,7 @@ int main(int argc, char **argv)
     test_f5_audit();
     baseline_reserve_install();
     test_window_projection();
+    test_pgown_projection();
     CHECK(ps5_ram_ptres_release() == 0);   /* ptpool shortage cases start without a reserve */
     test_ptpool();
     test_ram_selftest_with_pool();
@@ -5660,6 +5951,7 @@ int main(int argc, char **argv)
     test_kernel_views();
     test_dmap_wb();
     test_ptres();
+    test_pgown_ledger();
     baseline_reserve_install();
     test_sparse_range_ops();
     CHECK(ps5_ram_ptres_release() == 0);
@@ -5676,6 +5968,27 @@ int main(int argc, char **argv)
     test_host_mem_dmap();
     test_host_mem_kleaves();
 finish:
+    lkl_pgown_flush();
+    if (pgo_viol() != pgo_injected) {                       /* name the stray violations: the log ring keeps the lines */
+        unsigned long long lc = 0;
+        unsigned lost, got;
+        char lb[1025];
+
+        while ((got = lkl_host_log_read(&lc, lb, 1024, &lost)) != 0) {
+            char *q, *e;
+
+            lb[got] = 0;
+            for (q = lb; (q = strstr(q, "pgown VIOLATION")) != NULL; q = e) {
+                e = strchr(q, '\n');
+                if (e != NULL)
+                    *e++ = 0;
+                fprintf(stderr, "%s\n", q);
+                if (e == NULL)
+                    break;
+            }
+        }
+    }
+    CHECK(pgo_viol() == pgo_injected);                      /* every violation of the run was injected by the tests above: the ordinary flows reported none */
     lkl_host_mem_release();
     CHECK(lkl_host_fini() == 0);
     if (VIOLATIONS())

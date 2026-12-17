@@ -163,3 +163,22 @@ Not replaced, still reachable from Sony's side: nothing the core maps for guest 
 Hardening scenarios (`test_rammap_hardening`): a range that is still held is EEXIST; the window's vm entry exists exactly while the window is open (`v_entry_bad`: object-less NONE/NONE; `v_owned_at_free`: our PDPE / PML4E reachable when the entry is removed); Sony freeing our tables (ENODEV, no double free); a foreign table under our PD (detected, our pages freed, the foreign table untouched); flag templates unknown (95) then learned; the scratch slot state; the double `put` guard.  The model's Sony entries carry level-specific flag bits and the tests assert that the tables we hang in copy them.
 
 Not covered by any host test: the real kernel (R5, R8-R11, the `vm_map_insert` / `vm_map_remove` calls, the real `0x8e2d20` IPI path): a console run is the only evidence.  The FreeBSD-VM tiers (`scripts/core-mm4k.py`, `scripts/core-smoke.py`) exercise the 4 KiB stock kernel and the shared `core/mm/mm_proj.c` against the FreeBSD target; the PS5 projector and `ps5_kmap` in this document are not in that blob.
+
+## 11. The page-ownership ledger (`core/mm/pgown.{h,c}`): the double-handout detector
+
+A diagnostic that is always on in the PS5 core and never changes behaviour.  One 32-bit word per 4 KiB page of the donated runs holds the page's class (`FREE`, `GUEST` frame, `RESERVE` page-table page on the free list, `META` node array, `PT` page table in use, `LENT` balloon group), an owner id (12-bit hash of the owning pmap) and the call site (function:line) of the last transition.  It is armed by `lkl_target_ram_take` and dropped by `lkl_target_ram_give_back` (about 4 bytes per guest page: 12 MiB for 12 GiB; a failed allocation leaves the detector off).
+
+| checked event | where | reported as `kind=` |
+|---|---|---|
+| RAM taken twice, balloon lend of a page that is not a guest frame, return of a page that is not lent | `ps5_ram.c` take / `ps5_ram_balloon_get/put` | `ram-take`, `balloon-lend`, `balloon-return` |
+| a reserve page handed out while it is recorded as a live page table (a free-list duplicate, or Sony freed our table), a page returned that is not ours or twice | `ps5_ptpool.c` `ps5_ptres_page_get/put` | `ptres-get`, `ptres-put`, `ptres-put-foreign` |
+| a page-table page found in, or freed from, the tree of a pmap that does not own it | `ps5_ownpt.c` `own_entry`, `free_tree`, `fl_drain`, `ps5_ibatch_flush` | `pt-assign`, `pt-walk`, `pt-release`, `pt-free` |
+| a guest leaf / kernel alias / RAMMAP export whose page is not a `GUEST` frame (a page table, the reserve, a lent group) | `mm_proj_target.inc` `frame_pa` / `leaf_map`, `ps5_ram.c` `map_run`, `lkl_target_kmap_frames`, `ps5_ram_export_map` | `proj-map`, `proj-leaf`, `ram-map`, `kmap-frame`, `rammap-export` |
+| a window or BO page that lies inside donated memory | `mm_proj_target.inc` `frame_pa` | `proj-win-map` |
+| two live windows over one memory: the same shm object, an overlapping run of one pool, an overlapping range of one memfd object | `window.c` (`win_alias_find`, under the window lock) | `win-shm-object`, `win-pool-run`, `win-memfd-range` |
+
+A violation is written into a lock-free ring (the mm and fault paths must not print) and printed by the once-a-second trail carrier as ONE line, at most four per second and 256 per boot, an identical (page, kind) not repeated within the last 16 lines:
+
+`ps5: pgown VIOLATION #<n> kind=<k> pa=0x<page> new=<function>:<line> owner=<id> want=<classes> found=<class> old_owner=<id> old_site=<function>:<line>` (alias kinds: `kind=<k> alias a=0x<window> b=0x<other window> bytes=0x<overlap> at=...`).
+
+`new=` is the site that did the second hand-out or the mapping, `old_site=` the site of the transition that made the page what it is.  The trail line carries `pgo=<violations>/<dropped>` (dropped = the 128-slot ring was full; every violation is still counted).  Tests: the injections and the 1.8 M ledger checks over every projector test in `tests/core_mm_ps5_host.inc` (`test_pgown_ledger`, `test_pgown_projection`, the pool case in `test_dmem_pool`; at the end of the run the number of reported violations must equal the number injected on purpose).

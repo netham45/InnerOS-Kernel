@@ -23,7 +23,7 @@ SRC = ([ROOT / 'tests/ps5_bridge_presenter_host.c'] +
        [ROOT / 'core/target/ps5' / f for f in ADAPTER] +
        [ROOT / 'core/dev' / f for f in DEV] +
        [ROOT / 'core/bridge' / f for f in ('bridge.c', 'window.c')] +
-       [ROOT / 'core/net/net_xlate.c'])
+       [ROOT / 'core/net/net_xlate.c', ROOT / 'core/mm/pgown.c'])
 FLAGS = ['-O1', '-g', '-no-pie', '-pthread', '-std=gnu11', '-fno-stack-protector',
          '-DLKL_TARGET_PS5=1', '-DPS5_HOST_TEST=1', '-DLKL_HOST_TEST=1',
          '-DLKL_DEV_TEST=1', '-DLKL_CORE_TEST=1', '-Wall', '-Wextra',

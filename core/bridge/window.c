@@ -11,6 +11,9 @@
 #include "lkl_kabi.h"
 #include "lkl_host.h"
 #include "fd_acct.h"
+#ifdef LKL_TARGET_PS5
+#include "pgown.h"
+#endif
 
 extern struct lkl_kimports lkl_core_imports __attribute__((visibility("hidden")));
 extern struct lkl_kabi lkl_core_kabi __attribute__((visibility("hidden")));
@@ -330,12 +333,77 @@ win_overlaps(lkl_u64 wbase, lkl_u64 wlen)
     return 0;
 }
 
+/* hlock held: another live slot that covers the SAME MEMORY as the slot being made (self) - the same shm object (fp), an overlapping range of the same memfd object, or an overlapping run of the same pool.  Two Linux-visible windows over one
+ * piece of memory are one page handed to two owners.  Returns the other slot's wbase and the overlap in *bytes, or 0 (diagnostic only: pgown.h; the import proceeds either way). */
+#ifdef LKL_TARGET_PS5
+static lkl_u64
+win_alias_find(lkl_u32 self, const void *fp, lkl_u32 obj, lkl_u64 off, lkl_u64 len, lkl_u64 pool, lkl_u64 poff, lkl_u64 *bytes)
+{
+    lkl_u32 i;
+
+    for (i = 0; i < LKL_WIN_MAX; i++) {
+        const struct win_slot *s = &W.slots[i];
+        lkl_u64 lo, hi;
+
+        if (i == self || s->state == WS_FREE || s->dead)
+            continue;
+        if (fp != NULL && s->fp == fp && s->obj == 0 && !LKL_WIN_SLOT_POOL(s)) {
+            *bytes = len < s->len ? len : s->len;
+            return s->wbase;
+        }
+        if (obj != 0 && s->obj == obj) {
+            lo = off > s->off ? off : s->off;
+            hi = off + len < s->off + s->len ? off + len : s->off + s->len;
+            if (lo < hi) {
+                *bytes = hi - lo;
+                return s->wbase;
+            }
+        }
+#if LKL_TARGET_DMEM_POOL
+        if (pool != 0 && s->pool == pool) {
+            lo = poff > s->poff ? poff : s->poff;
+            hi = poff + len < s->poff + s->wlen ? poff + len : s->poff + s->wlen;
+            if (lo < hi) {
+                *bytes = hi - lo;
+                return s->wbase;
+            }
+        }
+#else
+        (void)pool;
+        (void)poff;
+#endif
+    }
+    return 0;
+}
+
+static void
+win_alias_report(const char *what, lkl_u64 mine, lkl_u64 other, lkl_u64 bytes)
+{
+    if (other != 0 && bytes != 0)
+        lkl_pgown_alias(what, mine, other, bytes, __func__, __LINE__);
+}
+#else
+static lkl_u64
+win_alias_find(lkl_u32 self, const void *fp, lkl_u32 obj, lkl_u64 off, lkl_u64 len, lkl_u64 pool, lkl_u64 poff, lkl_u64 *bytes)
+{
+    (void)self; (void)fp; (void)obj; (void)off; (void)len; (void)pool; (void)poff; (void)bytes;
+    return 0;
+}
+
+static void
+win_alias_report(const char *what, lkl_u64 mine, lkl_u64 other, lkl_u64 bytes)
+{
+    (void)what; (void)mine; (void)other; (void)bytes;
+}
+#endif
+
 static int
 import_common(int kfd, int at, lkl_u64 wbase, lkl_u64 wlen, struct lkl_win_info *out, unsigned long caller)
 {
     void *td = cur_td(), *fp = NULL;
     lkl_u64 size = 0, len;
     lkl_u32 flags = 0, idx;
+    lkl_u64 alias_other = 0, alias_bytes = 0;
     void *mem = NULL;
     int e;
     unsigned reason = WIN_R_NOT_SHM;
@@ -413,6 +481,7 @@ import_common(int kfd, int at, lkl_u64 wbase, lkl_u64 wlen, struct lkl_win_info 
         e = W_EEXIST;
         goto refuse;
     }
+    alias_other = win_alias_find(idx, fp, 0, 0, len, 0, 0, &alias_bytes);
     {
         struct win_slot *s = &W.slots[idx];
 
@@ -436,6 +505,7 @@ import_common(int kfd, int at, lkl_u64 wbase, lkl_u64 wlen, struct lkl_win_info 
         out->wbase = wbase;
     }
     lkl_host_hlock_unlock(W.lock);
+    win_alias_report("win-shm-object", wbase, alias_other, alias_bytes);
     ST_ADD(imported, 1);
     ST_ADD(slots_live, 1);
     return 0;
@@ -464,6 +534,7 @@ int
 lkl_win_import_pool_at(lkl_u64 pool, lkl_u64 poff, lkl_u64 wbase, lkl_u64 wlen, struct lkl_win_info *out)
 {
     lkl_u32 idx;
+    lkl_u64 alias_other = 0, alias_bytes = 0;
     int e;
 
     if (!__atomic_load_n(&w_up, __ATOMIC_ACQUIRE))
@@ -486,6 +557,8 @@ lkl_win_import_pool_at(lkl_u64 pool, lkl_u64 poff, lkl_u64 wbase, lkl_u64 wlen, 
         e = W_EEXIST;
     } else {
         struct win_slot *s = &W.slots[idx];
+
+        alias_other = win_alias_find(idx, NULL, 0, 0, wlen, pool, poff, &alias_bytes);
 
         s->gen = (s->gen + 1u) & 0xffffu;
         if (s->gen == 0)
@@ -510,6 +583,7 @@ lkl_win_import_pool_at(lkl_u64 pool, lkl_u64 poff, lkl_u64 wbase, lkl_u64 wlen, 
         e = 0;
     }
     lkl_host_hlock_unlock(W.lock);
+    win_alias_report("win-pool-run", wbase, alias_other, alias_bytes);
     if (e != 0) {
         lkl_target_dmem_pool_unref(pool);
         win_refuse(WIN_R_POOL_SLOT, e, -1, (unsigned long)__builtin_return_address(0));
@@ -963,6 +1037,7 @@ lkl_win_obj_map(lkl_u64 id, lkl_u64 off, lkl_u64 len, struct lkl_win_info *out)
     struct win_obj *o;
     void *fp = NULL, *mem = NULL;
     lkl_u32 idx, oi;
+    lkl_u64 alias_other = 0, alias_bytes = 0;
     int e;
 
     if (!__atomic_load_n(&w_up, __ATOMIC_ACQUIRE))
@@ -999,6 +1074,7 @@ lkl_win_obj_map(lkl_u64 id, lkl_u64 off, lkl_u64 len, struct lkl_win_info *out)
         win_refuse(WIN_R_OBJ_MAP, e, -1, (unsigned long)__builtin_return_address(0));
         return e == W_ENOMEM ? W_ENOMEM : W_EIO;
     }
+    alias_other = win_alias_find(idx, NULL, oi + 1u, off, len, 0, 0, &alias_bytes);
     {
         struct win_slot *s = &W.slots[idx];
 
@@ -1024,6 +1100,7 @@ lkl_win_obj_map(lkl_u64 id, lkl_u64 off, lkl_u64 len, struct lkl_win_info *out)
         out->pad = 0;
     }
     lkl_host_hlock_unlock(W.lock);
+    win_alias_report("win-memfd-range", (lkl_u64)(unsigned long)mem, alias_other, alias_bytes);
     ST_ADD(slots_live, 1);
     ST_ADD(obj_chunks, 1);
     return 0;

@@ -16,6 +16,7 @@
 #include "lkl_kimports.h"
 #include "lkl_kabi.h"
 #include "lkl_mm.h"
+#include "pgown.h"
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 
@@ -763,12 +764,15 @@ int ps5_ram_balloon_get(ps5_u64 requested_off, ps5_u64 *guest_off, ps5_u64 *epoc
         result = 0;
     }
     unlock();
+    if (result == 0)
+        lkl_pgown_claim("balloon-lend", *pa, PS5_GROUP_BYTES, PGO_GUEST, PGO_LENT, 0, PGO_HERE);
     return result;
 }
 
 int ps5_ram_balloon_put(ps5_u64 guest_off, ps5_u64 epoch)
 {
     int result = E_INVAL;
+    ps5_u64 lent_pa = 0, lent_sdk;
 
     if ((guest_off & (PS5_GROUP_BYTES - 1)) != 0 || epoch == 0 || epoch > 0xffffffffu)
         return E_INVAL;
@@ -785,10 +789,14 @@ int ps5_ram_balloon_put(ps5_u64 guest_off, ps5_u64 epoch)
             g->next = g->prev = 0;
             g->lent = 0;
             balloon_lent--;
+            if (sdk_lookup_locked(guest_off, &lent_sdk, &lent_pa) != 0)
+                lent_pa = 0;
             result = 0;
         }
     }
     unlock();
+    if (result == 0 && lent_pa != 0)
+        lkl_pgown_release("balloon-return", lent_pa, PS5_GROUP_BYTES, PGO_LENT, PGO_GUEST, 0, PGO_HERE);
     return result;
 }
 
@@ -910,6 +918,15 @@ int lkl_target_ram_take(unsigned long bytes, struct lkl_ram_frame *f, unsigned l
     unlock();
     xunlock();
 #endif
+    {
+        struct lkl_pgown_run pr[PS5_RAM_MAX_RUNS];
+
+        for (r = 0; r < S.n; r++) {
+            pr[r].pa = S.runs[r].pa;
+            pr[r].bytes = S.runs[r].bytes;
+        }
+        lkl_pgown_arm(pr, S.n);
+    }
     left = want;
     i = 0;
     for (r = 0; r < S.n && left != 0; r++) {
@@ -919,6 +936,7 @@ int lkl_target_ram_take(unsigned long bytes, struct lkl_ram_frame *f, unsigned l
             f[i].pa = S.runs[r].pa + o;
             f[i].page = 0;
         }
+        lkl_pgown_claim("ram-take", S.runs[r].pa, take, PGO_FREE, PGO_GUEST, 0, PGO_HERE);
         left -= take;
     }
 #ifdef LKL_SMP
@@ -965,6 +983,7 @@ static int map_run(ps5_u64 kva, ps5_u64 pa, ps5_u64 bytes)
     /* 2 MiB leaves only where the page-table page behind every whole region could be saved (kleaf_save): a leaf whose PDE cannot be restored would hand Sony an empty PDE when the window is freed; those regions get 4 KiB PTEs */
     const int leaves = S.mode == 1 && ((kva - pa) & (LEAF_2M - 1)) == 0 && kleaf_save(kva, bytes);
 
+    lkl_pgown_expect("ram-map", pa, bytes, PGO_BIT(PGO_GUEST), 0, PGO_HERE);
     while (bytes != 0) {
         if (leaves && (kva & (LEAF_2M - 1)) == 0 && (pa & (LEAF_2M - 1)) == 0 && bytes >= LEAF_2M) {
             if (ps5_kmap_leaf2m(kva, pa) != 0)
@@ -1034,8 +1053,10 @@ int lkl_target_kmap_frames(unsigned long long kva, const struct lkl_ram_frame *f
         const unsigned k = n < KMAP_BATCH ? (unsigned)n : KMAP_BATCH;
         unsigned i;
 
-        for (i = 0; i < k; i++)
+        for (i = 0; i < k; i++) {
             pas[i] = f[i].pa;
+            lkl_pgown_expect("kmap-frame", pas[i], PS5_KMAP_PAGE, PGO_BIT(PGO_GUEST), 0, PGO_HERE);
+        }
         if (ps5_kmap_map(kva, pas, k) != 0)
             return -1;
         kva += (ps5_u64)k * PS5_KMAP_PAGE;
@@ -1405,6 +1426,7 @@ int lkl_target_ram_give_back(void)
     unlock();
     if (old != 0)
         lkl_core_host_ops.mem_free(old);
+    lkl_pgown_disarm();
     ps5_ptpool_sample("ram given back");
     return 0;
 }
@@ -1927,6 +1949,8 @@ int ps5_ram_export_map(void *pmap, ps5_u64 va, const struct ps5_ram_seg *seg, un
 
             for (k = 0; k < c; k++)
                 pa[k] = lkl_ram_frame[off / PS5_SLOT_BYTES + k].pa;
+            for (k = 0; k < c; k++)
+                lkl_pgown_expect("rammap-export", pa[k], PS5_SLOT_BYTES, PGO_BIT(PGO_GUEST), 0, PGO_HERE);
             e = ps5_own_map(&w->own, cur, pa, c, prot);
             if (e != 0)
                 break;

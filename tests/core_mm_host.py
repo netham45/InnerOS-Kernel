@@ -62,7 +62,7 @@ def main():
         cc.append('-DPS5_TEST_FW_TABLE="' + table + '"')
         extra = [os.path.join(ps5, "ps5_fw.c"), os.path.join(ps5, "ps5_mm_adapt.c"), os.path.join(ps5, "mm_pte.c"), os.path.join(ps5, "ps5_adapt.c"), os.path.join(ps5, "ps5_mm_selftest.c"), os.path.join(ps5, "ps5_ram.c"), os.path.join(ps5, "ps5_ptpool.c"), os.path.join(ps5, "ps5_ownpt.c"), os.path.join(ps5, "ps5_ram_selftest.c"), os.path.join(ps5, "ps5_mem.c"), os.path.join(ps5, "ps5_exit.c")]
         extra.append(os.path.join(ps5, "ps5_kmap.c"))
-    cc += [os.path.join(ROOT, "tests", "core_mm_host.c")] + [os.path.join(HOST, s) for s in SRC] + [os.path.join(ROOT, "core", "mm", "mm_proj.c"), os.path.join(ROOT, "core", "bridge", "window.c")] + extra + ["-o", exe]
+    cc += [os.path.join(ROOT, "tests", "core_mm_host.c")] + [os.path.join(HOST, s) for s in SRC] + [os.path.join(ROOT, "core", "mm", "mm_proj.c"), os.path.join(ROOT, "core", "mm", "pgown.c"), os.path.join(ROOT, "core", "bridge", "window.c")] + extra + ["-o", exe]
     b = subprocess.run(cc, capture_output=True, text=True)
     runs = []
     if b.returncode == 0:

@@ -5,6 +5,7 @@
 #include "ps5_mm_adapt.h"
 #include "mm_pte.h"
 #include "ps5_ptpool.h"
+#include "pgown.h"
 
 #define E_NOENT  2
 #define E_NOMEM  12
@@ -304,6 +305,7 @@ static void count_down(ps5_u64 pa, ps5_u64 n)
 static volatile ps5_u64 *own_entry(struct ps5_own *o, ps5_u64 va, int alloc, unsigned want, ps5_u64 *tpa_out, int *err, unsigned *miss)
 {
     ps5_u64 tpa = o->top_pa, e, np;
+    const unsigned own_id = lkl_pgown_owner(o->pmap);
     unsigned lvl = o->level - 1;
     volatile ps5_u64 *t;
 
@@ -330,6 +332,7 @@ static volatile ps5_u64 *own_entry(struct ps5_own *o, ps5_u64 va, int alloc, uns
                 *err = E_NOMEM;
                 return 0;
             }
+            lkl_pgown_pt_assign(np, own_id, PGO_HERE);
             o->pages++;
             st(&t[IDX(va, lvl)], table_entry(np, lvl));
             count_up(tpa);
@@ -343,6 +346,7 @@ static volatile ps5_u64 *own_entry(struct ps5_own *o, ps5_u64 va, int alloc, uns
             return 0;
         }
         tpa = e & PS5_PTE_FRAME;
+        lkl_pgown_pt_check("pt-walk", tpa, own_id, PGO_HERE);
         lvl--;
     }
 }
@@ -476,8 +480,10 @@ unsigned ps5_ibatch_flush(struct ps5_ibatch *b)
     if (!b->held)
         return 0;
     ib_issue(b);                                            /* before a single unlinked table can be handed to anyone else */
-    for (i = 0; i < b->nfree; i++)
+    for (i = 0; i < b->nfree; i++) {
+        lkl_pgown_pt_check("pt-free", b->fpa[i], lkl_pgown_owner(b->pmap), PGO_HERE);
         ps5_ptres_page_put(b->fpa[i]);
+    }
     b->nfree = 0;
     ps5_pte_group_unlock(b->pmap);
     b->held = 0;
@@ -508,6 +514,7 @@ static void fl_drain(struct ps5_own *o, struct freelist *fl, ps5_u64 lo, ps5_u64
         inval(o->pmap, lo, hi, 0, PS5_INVAL_OTHER, PS5_CHG_OTHER);
     }
     for (i = 0; i < fl->n; i++) {
+        lkl_pgown_pt_check("pt-free", fl->pa[i], lkl_pgown_owner(o->pmap), PGO_HERE);
         ps5_ptres_page_put(fl->pa[i]);
         o->pages--;
     }
@@ -669,6 +676,7 @@ int ps5_own_install(struct ps5_own *o, void *pmap, ps5_u64 va, unsigned level)
         goto out;
     }
     o->pmap = pmap;
+    lkl_pgown_pt_assign(top, lkl_pgown_owner(pmap), PGO_HERE);
     o->base = va;
     o->span = span;
     o->level = level;
@@ -1126,13 +1134,14 @@ int ps5_own_read(struct ps5_own *o, ps5_u64 va, ps5_u64 *pte)
 
 /* Give back every table below `pa` (a table of level lvl) and then pa itself.  Only pages the reserve says we still hold are read or returned (a page Sony freed itself, and maybe reused, is never touched).  Returns how
  * many tables of somebody else's hang below: a table that is not ours under our anchor means Sony walked in. */
-static unsigned free_tree(ps5_u64 pa, unsigned lvl)
+static unsigned free_tree(ps5_u64 pa, unsigned lvl, unsigned own_id)
 {
     volatile ps5_u64 *t;
     unsigned i, foreign = 0;
 
     if (!ps5_ptres_page_owned(pa))
         return 0;
+    lkl_pgown_pt_check("pt-release", pa, own_id, PGO_HERE);
     t = tbl(pa);
     if (lvl > 1) {
         for (i = 0; i < PT_ENTRIES; i++) {
@@ -1141,7 +1150,7 @@ static unsigned free_tree(ps5_u64 pa, unsigned lvl)
             if (e == 0 || (e & PS5_PTE_PS) != 0)
                 continue;
             if (ps5_ptres_page_owned(e & PS5_PTE_FRAME))
-                foreign += free_tree(e & PS5_PTE_FRAME, lvl - 1);
+                foreign += free_tree(e & PS5_PTE_FRAME, lvl - 1, own_id);
             else
                 foreign++;
         }
@@ -1166,7 +1175,7 @@ int ps5_own_release(struct ps5_own *o)
         (void)xchg0(slot);
     }
     inval(o->pmap, o->base, o->base + o->span, 0, PS5_INVAL_OTHER, PS5_CHG_OTHER);             /* before a single page of the subtree can be handed to anyone else */
-    foreign = free_tree(o->top_pa, o->level - 1);
+    foreign = free_tree(o->top_pa, o->level - 1, lkl_pgown_owner(o->pmap));
     ps5_pte_group_unlock(o->pmap);
     o->pmap = 0;
     o->top_pa = 0;
@@ -1341,7 +1350,7 @@ unsigned ps5_own_as_evict(void *pmap, ps5_u64 avoid, ps5_u64 *cursor)
                 (void)xchg0(&pdp[k]);
                 count_down(o.top_pa, 1);
                 inval(pmap, gib, gib + PS5_OWN_WINDOW_BYTES, 0, PS5_INVAL_OTHER, PS5_CHG_OTHER);
-                free_tree(e & PS5_PTE_FRAME, 2);
+                free_tree(e & PS5_PTE_FRAME, 2, lkl_pgown_owner(pmap));
                 if (cursor != 0)
                     *cursor = gib + PS5_OWN_WINDOW_BYTES >= (1ull << 47) ? 0 : gib + PS5_OWN_WINDOW_BYTES;
                 ps5_pte_group_unlock(pmap);
