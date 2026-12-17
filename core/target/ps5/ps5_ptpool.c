@@ -61,14 +61,14 @@ static ps5_u64 ld64(ps5_u64 addr)
     return __atomic_load_n((const volatile u64a *)addr, __ATOMIC_RELAXED);
 }
 
-int ps5_ptpool_read(struct ps5_ptpool *out)
+static int pool_walk(struct ps5_ptpool *out, int locked)
 {
     const struct ps5_mm_raw *r = ps5_mm_raw_get();
     ps5_u64 pool, base, node, end, base_b, end_b = 0;
     ps5_u32 cap, cap_b = 0, n = 0;
 
     out->capacity = out->free = out->unsure = 0;
-    if (text == 0 || r->mtx_lock == 0)
+    if (text == 0 || (locked && r->mtx_lock == 0))
         return 6;
     pool = text + PS5_RAW_PT_POOL;
     cap = *(const volatile ps5_u32 *)(pool + PS5_PT_POOL_COUNT);
@@ -88,7 +88,8 @@ int ps5_ptpool_read(struct ps5_ptpool *out)
         }
     }
     out->capacity = cap + cap_b;
-    r->mtx_lock((char *)(unsigned long)pool + PS5_PT_POOL_LOCK, 0, 0, 0);
+    if (locked)
+        r->mtx_lock((char *)(unsigned long)pool + PS5_PT_POOL_LOCK, 0, 0, 0);
     node = ld64(pool + PS5_PT_POOL_HEAD);
     while (node != 0) {
         const int in_a = node >= base && node < end && ((node - base) % PS5_PT_NODE_BYTES) == 0;
@@ -101,8 +102,11 @@ int ps5_ptpool_read(struct ps5_ptpool *out)
         n++;
         node = ld64(node);
     }
-    r->mtx_unlock((char *)(unsigned long)pool + PS5_PT_POOL_LOCK, 0, 0, 0);
+    if (locked)
+        r->mtx_unlock((char *)(unsigned long)pool + PS5_PT_POOL_LOCK, 0, 0, 0);
     out->free = n;
+    if (!locked && out->unsure)
+        return 0;                                                /* a racing walk that met a stray pointer is a lower bound at best: the gauges keep their last good value */
     POOL_ADD(walks, 1);
     __atomic_store_n(&st.last_free, n, __ATOMIC_RELAXED);
 #ifdef LKL_SMP
@@ -115,6 +119,20 @@ int ps5_ptpool_read(struct ps5_ptpool *out)
         __atomic_store_n(&st.min_free, n, __ATOMIC_RELAXED);
 #endif
     return 0;
+}
+
+int ps5_ptpool_read(struct ps5_ptpool *out)
+{
+    return pool_walk(out, 1);
+}
+
+/* The once-a-second gauge refresh (ps5_trail.c, the watchdog's carrier): the same walk WITHOUT the pool's mutex (the carrier never blocks: a held mutex is what it is there to notice).  It only feeds the pool gauges;
+ * nothing reads its result to refuse anything. */
+void ps5_ptpool_refresh(void)
+{
+    struct ps5_ptpool p;
+
+    (void)pool_walk(&p, 0);
 }
 
 /* One free-count sample with a label, for the console's attribution of the pool's fall (donation done, guest RAM mapped, export mapped, RAM given back); bounded. */
@@ -149,7 +167,7 @@ static void memset_zero_stats(struct lkl_mm_stats *m)
         w[i] = 0;
 }
 
-/* The periodic `ps5: stats` ring line (host_timer.c, every LKL_TARGET_STATS_PERIOD_NS): counters only, no lock, no kernel memory read (the pool numbers are the guard's last walk). */
+/* The periodic `ps5: stats` ring line (host_timer.c, every LKL_TARGET_STATS_PERIOD_NS): counters only, no lock, no kernel memory read (the pool numbers are the trail carrier's last once-a-second refresh, ps5_ptpool_refresh). */
 extern void lkl_mm_leaf_counts(ps5_u32 out[2]) __attribute__((weak));      /* mm_proj_target.inc: 2 MiB leaf counters (absent where no projector is linked) */
 
 extern void ps5_lease_stats_line(void) __attribute__((weak));       /* ps5_lease_stats.c: the lease-phase lines (absent in host builds that do not link it) */

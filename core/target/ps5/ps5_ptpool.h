@@ -124,6 +124,8 @@ void ps5_ptres_stats_get(struct ps5_ptres_stats *out);
 void ps5_ptpool_bind(ps5_u64 text_base);
 /* 0, or 6 (ENXIO: unbound or no pool struct). */
 int ps5_ptpool_read(struct ps5_ptpool *out);
+/* The once-a-second gauge refresh (called by the trail carrier): the same walk without the pool's mutex, feeding last_free/min_free only.  Never refuses anything. */
+void ps5_ptpool_refresh(void);
 
 #ifdef LKL_SMP
 /* Successful reserve claims cover the interval from the free-page observation to the table-page allocation, without holding a lock across it. */

@@ -125,7 +125,7 @@ static struct spmap *pm_of_word(void *word)
     return (struct spmap *)((char *)word - 0x18);
 }
 static unsigned char *fake_text;
-static long n_poollock;
+static long n_poollock, n_poolacq;
 static void (*after_pmap_unlock)(struct spmap *);
 static int in_fake_text(void *word)
 {
@@ -141,6 +141,7 @@ static void m_lock(void *word, int o, const char *f, int l)
     }
     if (in_fake_text(word)) {                         /* the page-table pool's mutex word (ps5_ptpool.c): counted, not modelled */
         n_poollock++;
+        n_poolacq++;
         return;
     }
     pm = pm_of_word(word);
@@ -2933,6 +2934,27 @@ static void test_ptpool(void)
         CHECK(ring_count(" at test-sample", &cur) <= PS5_PTPOOL_SAMPLES);                    /* bounded */
         pool_setup(4096, 3);                                                                 /* a nearly empty pool is only a number: nothing refuses on it */
         CHECK(ps5_ptpool_read(&p) == 0 && p.free == 3 && p.unsure == 0);
+    }
+    /* the once-a-second gauge refresh: lock-free, only the gauges move, a walk that met a stray pointer keeps the last good value */
+    {
+        const long acq0 = n_poolacq;
+
+        pool_setup(4096, 77);
+        ps5_ptpool_stats_get(&st0);
+        ps5_ptpool_refresh();
+        ps5_ptpool_stats_get(&st1);
+        CHECK(st1.last_free == 77 && st1.min_free <= 77 && st1.walks == st0.walks + 1 && n_poolacq == acq0);
+        pool_setup(4096, 2);
+        ps5_ptpool_refresh();
+        ps5_ptpool_stats_get(&st1);
+        CHECK(st1.last_free == 2 && st1.min_free <= 2 && n_poolacq == acq0);
+        pool_setup(4096, 500);
+        *(unsigned long long *)(pool_nodes + 10 * 0x30) = 0x1000;                           /* a stray pointer in the middle of the walk */
+        ps5_ptpool_refresh();
+        ps5_ptpool_stats_get(&st1);
+        CHECK(st1.last_free == 2 && n_poolacq == acq0);
+        CHECK(ps5_ptpool_read(&p) == 0 && p.unsure == 1 && n_poolacq == acq0 + 1);           /* the locked read does take the pool's mutex */
+        pool_setup(4096, 3);
     }
 
     /* Without a reserve the projector has no table pages at all, and it never takes Sony's: -EAGAIN, Sony's pool untouched; with one it maps whatever the pool looks like. */

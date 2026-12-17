@@ -187,7 +187,7 @@ What is established by disassembly of `kernel_1060.bin` (section 3) and what onl
 
 **Refusal paths (all non-fatal, nothing native-visible is left behind).**
 - *Physically ineligible* (first frame not 2 MiB aligned, frames not one contiguous run, any frame with a `vm_page` i.e. not donated RAM, a PT page that cannot be cleared, failed verification): `-EMLINK` (31). The guest counts it (`map2m_ineligible[native]`) and resends the same range as 16 KiB groups through the existing path (splitting the PMD). No SIGBUS, no state change in Sony.
-- *Pool short* (`ps5_ptpool_allow`) or host shortage: `-E_AGAIN`, the existing bounded retry/nap path.
+- *Host shortage*: `-E_AGAIN`, the existing bounded retry/nap path (Sony's pool is not consulted: the guard that once refused on its free count is gone).
 - *Mapper failure* (`-E_NOMEM`): the fault is refused like any MAP refusal (SIGBUS, counted `sigbus_eio`, ring line); nothing is installed.
 - *Capability absent* (older core or kernel): the capability bit is not reported, the guest never emits MAP2M (`map2m_ineligible_no_cap`); a build mismatch is refused at pack time (`pack.py`: `LKL_PS5_MAP2M` and `CONFIG_LKL_EXT_USER_THP` go together).
 

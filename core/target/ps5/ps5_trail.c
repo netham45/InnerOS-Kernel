@@ -1,6 +1,6 @@
 /*
- * ps5_trail.c - the PS5 part of the core trail (core/entry/trail.c): the body of `ps5: trail t:` once a second.  Counters only: no lock, no kernel memory read, no Linux call (the
- * same sources as the 15 s `ps5: stats` line, which stops with the guest's tick).
+ * ps5_trail.c - the PS5 part of the core trail (core/entry/trail.c): the body of `ps5: trail t:` once a second.  Counters only: no lock, no Linux call (the same sources as the 15 s `ps5: stats` line, which stops
+ * with the guest's tick); the one kernel read is ps5_ptpool_refresh, a lock-free walk of Sony's page-table pool free list that feeds the pool gauges.
  *
  *   pt=<last_free>/<min_free>/<reserve_exhausted>               domain-0 page-table pool: free pages at the last walk, the lowest any walk saw, reserve -EAGAINs
  *   res=<pages>/<last_free>/<min_free>/<room_refused>           the private reserve, last_free as of its last walk (absent: zeros)
@@ -34,6 +34,7 @@ lkl_target_trail_line(char *buf, unsigned long n)
 
     if (n == 0)
         return 0;
+    ps5_ptpool_refresh();                               /* the pool gauges (pt=, the stats line, gg= vitals) are as fresh as this once-a-second carrier */
     ps5_ptpool_stats_get(&p);
     if (ps5_ptres_active())
         ps5_ptres_stats_get(&rs);
