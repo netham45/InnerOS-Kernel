@@ -156,6 +156,53 @@ int main(void)
         CHECK(unlent_n == 1 && rescue_slot(a) == -1 && rescue_slot(b) == 1);
         lkl_host_pri_hook(b, LKL_PRI_ROLE_LEAVE);
         CHECK(unlent_n == 2 && rescue_slot(b) == -1);
+        /* every acquisition of the token lends the holder (site 6), every release gives its mapped priority back (site 7); nothing else is touched */
+        {
+            struct td *h = mk(740, 740, 740, 0, 0, 3), *k = mk(68, 68, 700, 0, 0, 3), *f = mk(740, 740, 740, 0, 0, 3);
+            struct lkl_ktask *kt = vec_ktask_of(h);
+            unsigned long long n_acq = ce.acquired, n_sleeps = ce.sleeps, n_fgn = ce.foreign, n_better = ce.better, n_lend = lend_n, n_unlend = unlent_n;
+
+            *(void **)h = lock_a; *(void **)k = lock_a; *(void **)f = lock_a;
+            unreg(f);
+            g_cur = h; norder = 0;
+            lkl_core_host_ops.sleep_pri(6);                                             /* token taken free: no sleep happened, the holder is lent all the same */
+            order[norder] = 0;
+            CHECK(strcmp(order, "LlU") == 0 && lend_n == n_lend + 1 && us(h, PS5_TD_PRIORITY) == 710 && kt->pri_slept == 4u && ce.acquired == n_acq + 1 && ce.sleeps == n_sleeps);
+            CHECK(us(h, PS5_TD_BASE_PRI) == 740 && us(h, PS5_TD_USER_PRI) == 740);
+            norder = 0;
+            lkl_core_host_ops.sleep_pri(6);                                             /* a second acquisition inside the entry: lock-free, nothing counted */
+            CHECK(norder == 0 && lend_n == n_lend + 1 && ce.acquired == n_acq + 1 && ce.better == n_better);
+            norder = 0;
+            lkl_core_host_ops.sleep_pri(7);                                             /* the release: the thread is back at exactly the priority its mapping gives it */
+            order[norder] = 0;
+            CHECK(strcmp(order, "LnU") == 0 && unlent_n == n_unlend + 1 && us(h, PS5_TD_PRIORITY) == 740 && kt->pri_slept == 0);
+            norder = 0;
+            lkl_core_host_ops.sleep_pri(7);                                             /* a release with nothing lent: nothing, no lock */
+            CHECK(norder == 0 && unlent_n == n_unlend + 1);
+            /* acquire -> release -> acquire again (a host op, a blocked put): lent, restored, lent */
+            lkl_core_host_ops.sleep_pri(6); lkl_core_host_ops.sleep_pri(7); lkl_core_host_ops.sleep_pri(6);
+            CHECK(us(h, PS5_TD_PRIORITY) == 710 && lend_n == n_lend + 3 && unlent_n == n_unlend + 2);
+            /* a sleep lend (site 1) followed by the acquisition and the release: one lend, one end */
+            lkl_core_host_ops.sleep_pri(7);
+            lkl_core_host_ops.sleep_pri(1); lkl_core_host_ops.sleep_pri(6);
+            CHECK(kt->pri_slept == (1u | 4u) && ce.acquired == n_acq + 3);                /* already lent by the sleep: the acquisition adds nothing */
+            lkl_core_host_ops.sleep_pri(7);
+            CHECK(us(h, PS5_TD_PRIORITY) == 740 && kt->pri_slept == 0);
+            /* a lend that is never released is ended at the entry's LEAVE */
+            lkl_core_host_ops.sleep_pri(6);
+            CHECK(lkl_host_pri_hook(h, LKL_PRI_ROLE_LEAVE) == 0 && us(h, PS5_TD_PRIORITY) == 740 && kt->pri_slept == 0);
+            /* threads that are not guest endpoints, a kthread at 68 and a thread with no td: no lock, no lend, no release */
+            norder = 0;
+            g_cur = f; lkl_core_host_ops.sleep_pri(6); lkl_core_host_ops.sleep_pri(7);
+            g_cur = NULL; lkl_core_host_ops.sleep_pri(6); lkl_core_host_ops.sleep_pri(7);
+            g_cur = k; lkl_core_host_ops.sleep_pri(7);
+            CHECK(norder == 0 && ce.foreign == n_fgn);
+            g_cur = k; lkl_core_host_ops.sleep_pri(6);                                  /* a better thread is not lent */
+            CHECK(vec_ktask_of(k)->pri_slept == 0 && us(k, PS5_TD_PRIORITY) == 68);
+            CHECK(ce.lent == ce.ended + ce.leaked);
+            lend_n = (unsigned)n_lend; unlent_n = (unsigned)n_unlend;                   /* the rescue checks below count from here */
+            g_cur = a;
+        }
 
         owners[0] = a;
         owners[1] = b;

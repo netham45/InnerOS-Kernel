@@ -307,6 +307,11 @@ static void lkl_cpu_note_owner(struct lkl_cpu *cpu, struct task_struct *task)
 
 static void lkl_cpu_enter(struct lkl_cpu *cpu)
 {
+	/* Every first acquisition of the token (lkl_cpu_get / try_get / borrowed / the irq carrier's), whether the thread slept for it or took it free:
+	 * the new holder runs at the real-time ceiling while it holds it (host op sleep_pri, site 6; the same self-lend the lease sleeps make, ended at the entry's
+	 * LEAVE).  cpu.lock is not held here; the host op returns at once for a thread that is already lent or is not a guest endpoint. */
+	if (lkl_ops->sleep_pri)
+		lkl_ops->sleep_pri(6);
 	lkl_thread_token_enter(cpu->id);
 	lkl_cpu_note_owner(cpu, current);
 }
@@ -1210,6 +1215,10 @@ static void lkl_cpu_release(struct lkl_cpu *cpu, struct task_struct *detached)
 	__sync_fetch_and_add(&cpu_shutdown_gate, 1);
 	lkl_cpu_clear_owner_pinned(cpu, self, false);
 	__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
+	/* The token is released (every lkl_cpu_put, put_for_bind, put_blocked, hostop_release): the thread returns to the priority its own mapping gives it.  The host
+	 * op ends the self-lend made at the acquisition or at a lease sleep (sleep_pri sites 1-3, 6); a thread that is not lent returns at once. */
+	if (lkl_ops->sleep_pri)
+		lkl_ops->sleep_pri(7);
 }
 
 static void lkl_cpu_put_internal(bool release_control, unsigned int reason)

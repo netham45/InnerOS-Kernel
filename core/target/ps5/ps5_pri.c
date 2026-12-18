@@ -252,7 +252,12 @@ static struct { unsigned long long lent, ended, better, refused, borrowed, runni
 
 #endif
 #if LKL_PRI_CEILING != 0
-static struct { unsigned long long sleeps, lent, ended, leaked, better, refused, borrowed, foreign, leak_site[4]; } ce;
+/* sleep_pri sites: 1 cpu.sem lease wait, 2 __switch_to sched_sem wait, 3 bind wait (a lend BEFORE a sleep in which the thread may be made the lease owner); 6 = the token was just ACQUIRED, by any route
+ * (kernel lkl_cpu_enter: the lease taken free, after a sleep, by a try-get, borrowed, or as a carrier): the holder runs at the ceiling for the whole hold, ended at the entry's LEAVE like the sleep lends. */
+#define PS5_PRI_SITE_ACQUIRED 6
+#define PS5_PRI_SITE_RELEASED 7         /* the token was just RELEASED (kernel lkl_cpu_release: every put and blocked put): the thread's own lend ends and its priority is the one its mapping gives it */
+static void ceiling_end(void *td, int leaked);
+static struct { unsigned long long sleeps, acquired, lent, ended, leaked, better, refused, borrowed, foreign, leak_site[4]; } ce;
 /* The first leaks, WHO they were (tid + comm + site): the next entry of a thread found its own lend still set.  Written by the leaking thread (slot claimed with an atomic add), printed by the stats snapshot. */
 #define CE_LEAKS 6
 static struct { int tid; unsigned char site, ok; char name[16]; } ce_leak[CE_LEAKS];
@@ -266,15 +271,37 @@ ceiling_sleep(int site)
     struct lkl_ktask *kt;
     struct ps5_pri p;
 
+    if (site == PS5_PRI_SITE_RELEASED) {
+        if (td != NULL)
+            ceiling_end(td, 0);                             /* returns without a lock for a thread that is not lent: every non-endpoint thread, every release after a LEAVE */
+        return;
+    }
+#ifdef LKL_SMP
+    if (site == PS5_PRI_SITE_ACQUIRED) {
+        /* The token was just acquired (kernel lkl_cpu_enter: every acquisition, a sleep for it or not): the holder runs at the ceiling while it holds it.  This is the hot path of
+         * the lease, so the common outcomes leave without a lock, a counter or a host call: not a guest endpoint (kthread, carrier, ctl, any other thread), or already lent in this entry. */
+        if (td == NULL)
+            return;
+        kt = vec_ktask_of(td);
+        if (kt == NULL || __atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED))
+            return;
+        __atomic_fetch_add(&ce.acquired, 1, __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_add(&ce.sleeps, 1, __ATOMIC_RELAXED);
+        if (td == NULL)
+            return;
+        kt = vec_ktask_of(td);
+        if (kt == NULL) {
+            __atomic_fetch_add(&ce.foreign, 1, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+#else
     __atomic_fetch_add(&ce.sleeps, 1, __ATOMIC_RELAXED);
     if (td == NULL)
         return;
+#endif
 #ifdef LKL_SMP
-    kt = vec_ktask_of(td);
-    if (kt == NULL) {
-        __atomic_fetch_add(&ce.foreign, 1, __ATOMIC_RELAXED);
-        return;
-    }
     /* The sampler may lend to a different token's holder concurrently.
      * Inspect and publish the lend under the same native thread lock. */
     ki->thread_lock_flags_(td, 0, "lkl", 0);
@@ -1097,6 +1124,7 @@ ps5_pri_dump(void)
 #if LKL_PRI_CEILING != 0
     lkl_printf("ps5: pri ceiling to=%d sleeps=%llu lent=%llu ended=%llu leaked=%llu better=%llu refused=%llu borrowed=%llu foreign=%llu leak_by_site=%llu/%llu/%llu/%llu\n", (int)LKL_PRI_CEILING, LU(ce.sleeps), LU(ce.lent), LU(ce.ended),
                LU(ce.leaked), LU(ce.better), LU(ce.refused), LU(ce.borrowed), LU(ce.foreign), LU(ce.leak_site[0]), LU(ce.leak_site[1]), LU(ce.leak_site[2]), LU(ce.leak_site[3]));
+    lkl_printf("ps5: pri ceiling acquired=%llu\n", LU(ce.acquired));            /* token acquisitions that lent (site 6); the rest of the lends are the lease sleeps' */
     ceiling_leaks_print("");
 #endif
 #if LKL_PRI_HALT_BOOST != 0

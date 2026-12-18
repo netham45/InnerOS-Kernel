@@ -97,6 +97,9 @@ class PriGuest(unittest.TestCase):
             ('ceiling: leaker not recorded', ['-DLKL_PRI_CEILING=710', '-DCEILING_TEST'], '            if (slot < CE_LEAKS) {', '            if (slot > 99u) {'),
             ('ceiling: site not recorded', ['-DLKL_PRI_CEILING=710', '-DCEILING_TEST'], '(unsigned)(site >= 1 && site <= 3 ? site : 0) | 4u', '4u'),
             ('ceiling: lend without the flag', ['-DLKL_PRI_CEILING=710', '-DCEILING_TEST'], '    __atomic_store_n(&kt->pri_slept, (unsigned)(site >= 1 && site <= 3 ? site : 0) | 4u, __ATOMIC_RELEASE);', '    (void)site;'),
+            ('ceiling smp: acquisition does not lend', ['-DLKL_SMP=1', '-DLKL_PRI_CEILING=710', '-DLKL_PRI_RESCUE=710', '-DSMP_RESCUE_TEST'], '    if (site == PS5_PRI_SITE_ACQUIRED) {', '    if (site == PS5_PRI_SITE_ACQUIRED + 100) {'),
+            ('ceiling smp: release does not restore', ['-DLKL_SMP=1', '-DLKL_PRI_CEILING=710', '-DLKL_PRI_RESCUE=710', '-DSMP_RESCUE_TEST'], '            ceiling_end(td, 0);                             /* returns without', '            (void)td;                             /* returns without'),
+            ('ceiling smp: acquisition of a lent thread is not lock-free', ['-DLKL_SMP=1', '-DLKL_PRI_CEILING=710', '-DLKL_PRI_RESCUE=710', '-DSMP_RESCUE_TEST'], '        if (kt == NULL || __atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED))\n            return;\n        __atomic_fetch_add(&ce.acquired', '        if (kt == NULL)\n            return;\n        __atomic_fetch_add(&ce.acquired'),
         ]
         with tempfile.TemporaryDirectory(dir=ROOT / 'build') as tmp:
             for i, (name, flags, old, new) in enumerate(cases):
