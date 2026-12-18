@@ -82,6 +82,7 @@ static unsigned ctx_reads, kill_moves_after, kills_seen;      /* a SQ_CMD write 
 static ps5_u64 ctx_stub(ps5_u64 ctx) { ctx_reads++; assert(ctx == ctx_known); return ctx_vmid; }
 
 static unsigned reads_outside, writes_outside, nreads, nwrites;
+static uint32_t ro_reg = 0xffffffffu;                                  /* a register that ignores writes (the DB_DEBUG "not taken" case) */
 static uint32_t gfx_index = 0xe0000000u;
 struct wslot { uint32_t gi, wave; uint32_t reg[0x300]; };
 static struct wslot slots[16];
@@ -119,6 +120,7 @@ static void wr_stub(ps5_u64 va, ps5_u32 v)
     if (reg == R_GFX_INDEX) gfx_index = v;
     assert(nwlog < WRITE_LOG);
     wlog[nwlog].reg = reg; wlog[nwlog].v = v; nwlog++;
+    if (reg == ro_reg) return;                                         /* recorded as a write above, never stored */
     mmio[reg] = v;
     if (reg == R_SQ_CMD && kill_moves_after && ++kills_seen == kill_moves_after) { mmio[R_IB1_OFF]++; kill_moves_after = 0; }
 }
@@ -159,6 +161,7 @@ int main(void)
     ps5_gpuhang_set_clock(clock_stub);
     ps5_gpuhang_set_mmio(rd_stub, wr_stub);
     ps5_gpuhang_set_ctx_reader(ctx_stub);
+    ps5_gpuhang_set_golden(0);                                   /* the golden check is section 13's; the sections above count every register access */
     ps5_gpuhang_set_va_min(0x1000);                              /* the fake region is a user address; the default floor is checked below */
     assert(ps5_gpuhang_install(&b) == 0);
     assert(strstr(logbuf, "ps5: gpuhang: installed"));
@@ -501,6 +504,76 @@ int main(void)
         assert(ps5_gpuhang_report(sink_stub) == 0);
         poll_at(201500);                                                                          /* and the genuine 1.5 s still dumps */
         assert(count("ps5: gpuhang done") == 1);
+    }
+
+    /* 13. golden: DB_DEBUG.FORCE_MISS_IF_NOT_INFLIGHT (bit 29, amdgpu's golden_settings_gc_10_1 / cyan_skillfish) is set once, on an idle GUI with GRBM_GFX_INDEX already in broadcast, by a read-modify-write
+     * of that one bit (the index is never written), logged with the registers the golden tables set, and put back by remove; a register that already has it is left alone, one that ignores the write
+     * is reported and never restored */
+    {
+        unsigned w0, k, db_writes;
+#define DB_WRITES(from) ({ unsigned n_ = 0, j_; for (j_ = (from); j_ < nwlog; j_++) if (wlog[j_].reg == 0x260cu) n_++; n_; })
+        ps5_gpuhang_set_golden(1);
+        logbuf[0] = 0;
+        mmio[0x260c] = 0x10; mmio[0x260d] = 0x2; mmio[0x260e] = 0x3; mmio[0x260f] = 0x4; mmio[0x2542] = 0x5; mmio[0x27e8] = 0x6; mmio[0x2248] = 0x7;
+        mmio[0x2264] = 0x8; mmio[0x226d] = 0x9; mmio[0x2300] = 0xa; mmio[0x2418] = 0xb; mmio[0x244f] = 0xc; mmio[0x2683] = 0xd; mmio[0x2682] = 0xe;
+        w0 = nwlog;
+        mmio[R_GRBM_STATUS] = 0x80000001u;                                                         /* GUI active: nothing */
+        mmio[R_GFX_INDEX] = 0xe0000000u;
+        mmio[R_IB1_OFF] = 900;
+        poll_at(300000);
+        assert(count("ps5: gpuhang golden") == 0 && mmio[0x260c] == 0x10 && nwlog == w0);
+        mmio[R_GRBM_STATUS] = 0x1u;                                                                /* idle, but another thread has an SE selected: deferred, not done */
+        mmio[R_GFX_INDEX] = 0x00010000u;
+        poll_at(300250);
+        assert(count("ps5: gpuhang golden") == 0 && mmio[0x260c] == 0x10 && nwlog == w0);
+        mmio[R_GFX_INDEX] = 0xe0000000u;
+        poll_at(300500);                                                                           /* idle and broadcast: the check runs */
+        assert(mmio[0x260c] == 0x20000010u && DB_WRITES(w0) == 1 && nwlog == w0 + 1);              /* one write, to DB_DEBUG only (no GRBM_GFX_INDEX, no SQ_CMD) */
+        assert(strstr(logbuf, "ps5: gpuhang golden db_debug=10 db_debug2=2 db_debug3=3 db_debug4=4 ta_cntl_aux=5 utcl1_ctrl=6 ge_fast_clks=7\n"));
+        assert(strstr(logbuf, "ps5: gpuhang golden ge_priv=8 gfx_pipe=9 sq_config=a sx_debug_1=b spi_config_cntl_1=c cb_hw_3=d cb_hw_4=e\n"));
+        assert(strstr(logbuf, "ps5: gpuhang golden db_debug set old=10 new=20000010 read_back=20000010\n"));
+        for (k = 1; k < 8; k++) poll_at(300500 + 250 * k);                                          /* once: later samples read the GPU's state but write nothing */
+        assert(DB_WRITES(w0) == 1 && count("ps5: gpuhang golden db_debug set") == 1 && count("ps5: gpuhang golden ge_priv") == 1);
+        ps5_gpuhang_remove();                                                                      /* the register goes back to what Sony's init left */
+        assert(mmio[0x260c] == 0x10 && DB_WRITES(w0) == 2 && strstr(logbuf, "ps5: gpuhang golden db_debug restored to 10 read_back=10\n"));
+        db_writes = DB_WRITES(0);
+        ps5_gpuhang_remove();                                                                      /* a second remove writes nothing */
+        assert(DB_WRITES(0) == db_writes);
+
+        /* Sony's init already set it: read, logged, never written, never restored */
+        assert(ps5_gpuhang_install(&b) == 0);
+        logbuf[0] = 0;
+        mmio[0x260c] = 0x20000000u;
+        w0 = nwlog;
+        poll_at(310000);
+        assert(strstr(logbuf, "ps5: gpuhang golden db_debug already has FORCE_MISS_IF_NOT_INFLIGHT\n") && DB_WRITES(w0) == 0);
+        ps5_gpuhang_remove();
+        assert(DB_WRITES(w0) == 0 && mmio[0x260c] == 0x20000000u);
+
+        /* a register that ignores the write: reported, so not restored */
+        assert(ps5_gpuhang_install(&b) == 0);
+        logbuf[0] = 0;
+        mmio[0x260c] = 0;
+        ro_reg = 0x260cu;
+        w0 = nwlog;
+        poll_at(320000);
+        assert(strstr(logbuf, "ps5: gpuhang golden db_debug set old=0 new=20000000 read_back=0 (not taken)\n") && DB_WRITES(w0) == 1);
+        ps5_gpuhang_remove();
+        assert(DB_WRITES(w0) == 1);
+        ro_reg = 0xffffffffu;
+
+        /* the register changed under us (someone else cleared our bit): the restore leaves it alone */
+        assert(ps5_gpuhang_install(&b) == 0);
+        mmio[0x260c] = 0x30;
+        w0 = nwlog;
+        poll_at(330000);
+        assert(mmio[0x260c] == 0x20000030u);
+        mmio[0x260c] = 0x40;
+        ps5_gpuhang_remove();
+        assert(mmio[0x260c] == 0x40 && DB_WRITES(w0) == 1);
+#undef DB_WRITES
+        ps5_gpuhang_set_golden(0);
+        assert(ps5_gpuhang_install(&b) == 0);                                                      /* the sections below expect an installed poller */
     }
 
     /* 9. remove stops the poller */

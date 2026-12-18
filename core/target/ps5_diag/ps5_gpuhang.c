@@ -88,6 +88,25 @@ extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) GH
 
 #define GFX_INDEX_BROADCAST 0xe0000000u
 
+/* The GFX10 golden registers amdgpu programs and Sony's own table (kernel_1060.bin 0x1800860/0x1805000) leaves out or sets differently; gc_10_1_0 offsets (+0x1260).  DB_DEBUG bit 29 is
+ * FORCE_MISS_IF_NOT_INFLIGHT, set by amdgpu's golden_settings_gc_10_1 (Navi10, 12, 14: `mmDB_DEBUG, 0x20000000, 0x20000000`) and golden_settings_gc_10_0_cyan_skillfish (GC 10.1.3, the chip the console's
+ * fixed-function blocks are, `mmDB_DEBUG, 0xffffffff, 0x20000000`); Sony's table sets DB_DEBUG3/4 as amdgpu does but not DB_DEBUG. */
+#define R_DB_DEBUG         0x260cu
+#define R_DB_DEBUG2        0x260du
+#define R_DB_DEBUG3        0x260eu
+#define R_DB_DEBUG4        0x260fu
+#define R_TA_CNTL_AUX      0x2542u
+#define R_UTCL1_CTRL       0x27e8u
+#define R_GE_FAST_CLKS     0x2248u
+#define R_GE_PRIV_CONTROL  0x2264u
+#define R_GFX_PIPE_CONTROL 0x226du
+#define R_SQ_CONFIG        0x2300u
+#define R_SX_DEBUG_1       0x2418u
+#define R_SPI_CONFIG_CNTL_1 0x244fu
+#define R_CB_HW_CONTROL_3  0x2683u
+#define R_CB_HW_CONTROL_4  0x2682u
+#define DB_DEBUG_FORCE_MISS_IF_NOT_INFLIGHT 0x20000000u
+
 /* SQ_CMD (gc_10_1_0_sh_mask.h): CMD[3:0] 3 = kill, MODE[6:4] 1 = broadcast, CHECK_VMID bit 7, VM_ID[31:28] -- gfx_v10_0_ring_soft_recovery()'s value; SQ_WAVE_HW_ID2.VM_ID is bits 27:24. */
 #define SQ_CMD_KILL_VMID(v) (0x3u | (1u << 4) | (1u << 7) | ((ps5_u32)(v) << 28))
 #define HW_ID2_VM_ID(h)     (((h) >> 24) & 0xfu)
@@ -152,6 +171,10 @@ static ps5_u32 gh_rec_bursts, gh_rec_kills, gh_rec_vmid, gh_soft_recoveries;
 static ps5_u64 gh_rec_start;                     /* TSC of the first burst of the current hang */
 static int gh_rec_noted;                         /* "skipped" written for the current hang */
 static struct gh_wave gh_waves[GH_MAX_LINES];
+static int gh_golden_on = 1;                     /* tests turn the golden check off for the sections that count every register access */
+static int gh_golden_done;                       /* the golden check ran (it needs an idle GUI and GRBM_GFX_INDEX in broadcast) */
+static int gh_dbdbg_set;                         /* we set DB_DEBUG bit 29; gh_dbdbg_old is what the register held before */
+static ps5_u32 gh_dbdbg_old;
 
 static ps5_u64 gh_now_tsc(void)
 {
@@ -212,6 +235,11 @@ void ps5_gpuhang_set_ctx_reader(ps5_u64 (*rd)(ps5_u64 ctx))
     gh_ctx_rd = rd ? rd : gh_rd_ctx_vmid;
 }
 
+void ps5_gpuhang_set_golden(int on)
+{
+    gh_golden_on = on != 0;
+}
+
 int ps5_gpuhang_install(const struct ps5_bases *b)
 {
     if (ps5_fw(PS5_FW_LOADER_PROFILE_FIRMWARE) != GH_FIRMWARE_1060) {
@@ -225,13 +253,18 @@ int ps5_gpuhang_install(const struct ps5_bases *b)
     gh_rec_bursts = gh_rec_kills = gh_rec_vmid = gh_soft_recoveries = 0;
     gh_rec_noted = 0;
     gh_live_vmids = 0;
+    gh_golden_done = 0;
+    gh_dbdbg_set = 0;
     __atomic_store_n(&gh_installed, 1, __ATOMIC_RELEASE);
     lkl_printf("ps5: gpuhang: installed (sample 250 ms, hang 1500 ms, mmio base slot at text+%llx)\n", GH_MMIO_BASE_OFF);
     return 0;
 }
 
+static void gh_golden_restore(void);
+
 void ps5_gpuhang_remove(void)
 {
+    gh_golden_restore();
     __atomic_store_n(&gh_installed, 0, __ATOMIC_RELEASE);
 }
 
@@ -253,6 +286,53 @@ static ps5_u32 gh_rd(ps5_u64 base, ps5_u32 reg)
 static void gh_wr(ps5_u64 base, ps5_u32 reg, ps5_u32 v)
 {
     gh_wr32(base + 4ull * reg, v);
+}
+
+/* Once, at the first sample with the GUI idle and GRBM_GFX_INDEX in broadcast (the registers are global; amdgpu writes its golden registers on an idle GPU with the index in broadcast, and this does
+ * not write the index): log the registers the golden tables set, then set DB_DEBUG.FORCE_MISS_IF_NOT_INFLIGHT the way golden_settings_gc_10_1 does, a read-modify-write of that one bit.  Left alone when
+ * Sony's init already set it.  gh_golden_restore puts the register back at remove. */
+static void gh_golden(ps5_u64 base)
+{
+    ps5_u32 db, rb;
+
+    if (gh_rd(base, R_GRBM_GFX_INDEX) != GFX_INDEX_BROADCAST)
+        return;
+    db = gh_rd(base, R_DB_DEBUG);
+    lkl_printf("ps5: gpuhang golden db_debug=%x db_debug2=%x db_debug3=%x db_debug4=%x ta_cntl_aux=%x utcl1_ctrl=%x ge_fast_clks=%x\n", db, gh_rd(base, R_DB_DEBUG2), gh_rd(base, R_DB_DEBUG3),
+               gh_rd(base, R_DB_DEBUG4), gh_rd(base, R_TA_CNTL_AUX), gh_rd(base, R_UTCL1_CTRL), gh_rd(base, R_GE_FAST_CLKS));
+    lkl_printf("ps5: gpuhang golden ge_priv=%x gfx_pipe=%x sq_config=%x sx_debug_1=%x spi_config_cntl_1=%x cb_hw_3=%x cb_hw_4=%x\n", gh_rd(base, R_GE_PRIV_CONTROL), gh_rd(base, R_GFX_PIPE_CONTROL),
+               gh_rd(base, R_SQ_CONFIG), gh_rd(base, R_SX_DEBUG_1), gh_rd(base, R_SPI_CONFIG_CNTL_1), gh_rd(base, R_CB_HW_CONTROL_3), gh_rd(base, R_CB_HW_CONTROL_4));
+    gh_golden_done = 1;
+    if (db & DB_DEBUG_FORCE_MISS_IF_NOT_INFLIGHT) {
+        lkl_printf("ps5: gpuhang golden db_debug already has FORCE_MISS_IF_NOT_INFLIGHT\n");
+        return;
+    }
+    gh_wr(base, R_DB_DEBUG, db | DB_DEBUG_FORCE_MISS_IF_NOT_INFLIGHT);
+    rb = gh_rd(base, R_DB_DEBUG);
+    if (rb & DB_DEBUG_FORCE_MISS_IF_NOT_INFLIGHT) {
+        gh_dbdbg_old = db;
+        gh_dbdbg_set = 1;
+    }
+    lkl_printf("ps5: gpuhang golden db_debug set old=%x new=%x read_back=%x%s\n", db, db | DB_DEBUG_FORCE_MISS_IF_NOT_INFLIGHT, rb, gh_dbdbg_set ? "" : " (not taken)");
+}
+
+static void gh_golden_restore(void)
+{
+    ps5_u64 base;
+    unsigned spin;
+
+    if (!__atomic_load_n(&gh_installed, __ATOMIC_ACQUIRE) || !gh_dbdbg_set)
+        return;
+    for (spin = 0; __atomic_exchange_n(&gh_busy, 1, __ATOMIC_ACQUIRE); spin++)   /* a sampler runs for microseconds */
+        if (spin > 1000000u)
+            return;
+    base = gh_mmio_base();
+    if (base != 0 && gh_rd(base, R_GRBM_GFX_INDEX) == GFX_INDEX_BROADCAST && (gh_rd(base, R_DB_DEBUG) & DB_DEBUG_FORCE_MISS_IF_NOT_INFLIGHT)) {
+        gh_wr(base, R_DB_DEBUG, gh_dbdbg_old);
+        lkl_printf("ps5: gpuhang golden db_debug restored to %x read_back=%x\n", gh_dbdbg_old, gh_rd(base, R_DB_DEBUG));
+    }
+    gh_dbdbg_set = 0;
+    __atomic_store_n(&gh_busy, 0, __ATOMIC_RELEASE);
 }
 
 static ps5_u32 gh_wave_rd(ps5_u64 base, ps5_u32 wave, ps5_u32 reg)
@@ -487,6 +567,8 @@ void ps5_gpuhang_poll(void)
     if (base == 0)
         goto out;
     gh_sample(base, &s);
+    if (gh_golden_on && !gh_golden_done && !(s.grbm & 0x80000000u))
+        gh_golden(base);
     if (!gh_have || !gh_same(&gh_prev, &s) || !(s.grbm & 0x80000000u) || !(gh_prev.grbm & 0x80000000u)) {   /* first sample, any movement, an idle GUI now or at the last sample: the clock restarts and the capture re-arms */
         gh_rec_finish(now);                                  /* the CP moved again: a hang that had bursts is a recovered one */
         gh_prev = s;

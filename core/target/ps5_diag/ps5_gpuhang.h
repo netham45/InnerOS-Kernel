@@ -39,4 +39,9 @@ void ps5_gpuhang_set_mmio(ps5_u32 (*rd)(ps5_u64 va), void (*wr)(ps5_u64 va, ps5_
 void ps5_gpuhang_set_va_min(ps5_u64 va_min);
 void ps5_gpuhang_set_ctx_reader(ps5_u64 (*rd)(ps5_u64 ctx));
 
+/* The golden check (DB_DEBUG.FORCE_MISS_IF_NOT_INFLIGHT, amdgpu's golden_settings_gc_10_1 and cyan_skillfish; Sony's table leaves it out): once, at the first poll sample with the GUI idle and
+ * GRBM_GFX_INDEX in broadcast, ps5_gpuhang_poll logs the golden registers (`ps5: gpuhang golden ...`) and sets the bit by a read-modify-write of DB_DEBUG (abs. dword 0x260c) unless Sony's init already
+ * did; ps5_gpuhang_remove puts the register back when it is still ours.  Default on; host tests turn it off to count register accesses. */
+void ps5_gpuhang_set_golden(int on);
+
 #endif
