@@ -61,6 +61,7 @@ extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) GH
 #define R_CP_RB0_RPTR      0x21c0u
 #define R_SQ_IND_INDEX     0x2378u
 #define R_SQ_IND_DATA      0x2379u
+#define R_SQ_CMD           0x237bu     /* 0x1260 + mmSQ_CMD 0x111b (gc_10_1_0_offset.h) */
 #define R_SPI_DEBUG_BUSY   0x2450u
 #define R_GCVM_FAULT_CNTL  0x2848u
 #define R_GCVM_FAULT_STAT  0x284cu
@@ -79,6 +80,10 @@ extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) GH
 #define R_GRBM_GFX_INDEX   0xc200u
 
 #define GFX_INDEX_BROADCAST 0xe0000000u
+
+/* SQ_CMD (gc_10_1_0_sh_mask.h): CMD[3:0] 3 = kill, MODE[6:4] 1 = broadcast, CHECK_VMID bit 7, VM_ID[31:28] -- gfx_v10_0_ring_soft_recovery()'s value; SQ_WAVE_HW_ID2.VM_ID is bits 27:24. */
+#define SQ_CMD_KILL_VMID(v) (0x3u | (1u << 4) | (1u << 7) | ((ps5_u32)(v) << 28))
+#define HW_ID2_VM_ID(h)     (((h) >> 24) & 0xfu)
 
 /* SQ wave register indices (gfx10). */
 #define W_STATUS    0x102u
@@ -109,6 +114,11 @@ extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) GH
 #define GH_TSC_PER_MS       1596000ull               /* PS5 TSC ticks per ms (1.596 GHz, KNOWN_FACTS 32) */
 #define GH_SAMPLE_TSC   (250ull * GH_TSC_PER_MS)
 #define GH_HANG_TSC     (1500ull * GH_TSC_PER_MS)
+/* The job timeout of the soft recovery: the command processor's position has not moved for this long with the GUI busy.  amdgpu's counterpart is the drm_sched job timeout, `lockup_timeout`
+ * (default 10 s for gfx, a module parameter); it is shorter here because Sony's UI shares the graphics pipeline with a job that never ends.  It is longer than GH_HANG_TSC, so the one-shot
+ * capture has always been written before the first wave is killed.  One burst is amdgpu_ring_soft_recovery()'s loop: SQ_CMD kills for at most 10 ms, ended by progress. */
+#define GH_RECOVER_TSC      (2000ull * GH_TSC_PER_MS)
+#define GH_SOFT_BURST_TSC   (10ull * GH_TSC_PER_MS)
 
 struct gh_wave {
     ps5_u32 se, sa, inst, w, status, trapsts, ib_sts, ib_dbg1, inst_dw0, m0, hw1, hw2;
@@ -117,7 +127,7 @@ struct gh_wave {
 };
 
 struct gh_sample {
-    ps5_u32 grbm, ib1_lo, ib1_hi, ib1_bufsz, ib1_off, me_hdr;
+    ps5_u32 grbm, ib1_lo, ib1_hi, ib1_bufsz, ib1_off, me_hdr, rptr;
 };
 
 static ps5_u64 gh_text;
@@ -130,6 +140,10 @@ static struct gh_sample gh_prev;
 static ps5_u64 gh_changed;                       /* TSC when gh_prev last changed (or the GUI was last idle) */
 static int gh_dumped;                            /* dumped for the current gh_prev; cleared when the values change */
 static ps5_u32 gh_hangs;
+static ps5_u32 gh_live_vmids;                    /* bit v: a live wave of VMID v at the dump of the current hang */
+static ps5_u32 gh_rec_bursts, gh_rec_kills, gh_rec_vmid, gh_soft_recoveries;
+static ps5_u64 gh_rec_start;                     /* TSC of the first burst of the current hang */
+static int gh_rec_noted;                         /* "skipped" written for the current hang */
 static struct gh_wave gh_waves[GH_MAX_LINES];
 
 static ps5_u64 gh_now_tsc(void)
@@ -150,9 +164,16 @@ static void gh_wr_mmio(ps5_u64 va, ps5_u32 v)
     *(volatile ps5_u32 *)(unsigned long)va = v;
 }
 
+/* The VMID the gc driver assigned to a context: the first qword of the context (the GC_IOCTL_DUMP handler at 0x7351ec prints `[ctx]` as "vmid:%ld"). */
+static ps5_u64 gh_rd_ctx_vmid(ps5_u64 ctx)
+{
+    return *(const volatile ps5_u64 *)(unsigned long)ctx;
+}
+
 static ps5_u64 (*gh_clock)(void) = gh_now_tsc;
 static ps5_u32 (*gh_rd32)(ps5_u64 va) = gh_rd_mmio;
 static void (*gh_wr32)(ps5_u64 va, ps5_u32 v) = gh_wr_mmio;
+static ps5_u64 (*gh_ctx_rd)(ps5_u64 ctx) = gh_rd_ctx_vmid;
 
 void ps5_gpuhang_set_clock(ps5_u64 (*clock)(void))
 {
@@ -170,6 +191,11 @@ void ps5_gpuhang_set_va_min(ps5_u64 va_min)
     gh_va_min = va_min;
 }
 
+void ps5_gpuhang_set_ctx_reader(ps5_u64 (*rd)(ps5_u64 ctx))
+{
+    gh_ctx_rd = rd ? rd : gh_rd_ctx_vmid;
+}
+
 int ps5_gpuhang_install(const struct ps5_bases *b)
 {
     if (ps5_fw(PS5_FW_LOADER_PROFILE_FIRMWARE) != GH_FIRMWARE_1060) {
@@ -180,6 +206,9 @@ int ps5_gpuhang_install(const struct ps5_bases *b)
     gh_have = 0;
     gh_dumped = 0;
     gh_last_sample = 0;
+    gh_rec_bursts = gh_rec_kills = gh_rec_vmid = gh_soft_recoveries = 0;
+    gh_rec_noted = 0;
+    gh_live_vmids = 0;
     __atomic_store_n(&gh_installed, 1, __ATOMIC_RELEASE);
     lkl_printf("ps5: gpuhang: installed (sample 250 ms, hang 1500 ms, mmio base slot at text+%llx)\n", GH_MMIO_BASE_OFF);
     return 0;
@@ -229,13 +258,14 @@ static void gh_sample(ps5_u64 base, struct gh_sample *s)
     s->ib1_bufsz = gh_rd(base, R_CP_IB1_BUFSZ);
     s->ib1_off = gh_rd(base, R_CP_IB1_OFFSET);
     s->me_hdr = gh_rd(base, R_CP_ME_HDR_DUMP);
+    s->rptr = gh_rd(base, R_CP_RB0_RPTR);
 }
 
 static int gh_same(const struct gh_sample *a, const struct gh_sample *b)
 {
     /* me_hdr is not compared: while a shader waits on a faulted page the CP's ME header dump keeps cycling through the draw packets (collect-pf95b: 3 h with the IB, its offset and the ring
      * pointer unchanged and me_hdr never twice the same at two samples), so counting it as "movement" re-armed the clock forever and the one-shot capture never fired in any stall. */
-    return a->ib1_lo == b->ib1_lo && a->ib1_hi == b->ib1_hi && a->ib1_bufsz == b->ib1_bufsz && a->ib1_off == b->ib1_off;
+    return a->ib1_lo == b->ib1_lo && a->ib1_hi == b->ib1_hi && a->ib1_bufsz == b->ib1_bufsz && a->ib1_off == b->ib1_off && a->rptr == b->rptr;
 }
 
 static void gh_dump_regs(ps5_u64 base, ps5_u32 seq, ps5_u64 stuck_tsc)
@@ -279,7 +309,7 @@ static void gh_irq_restore(ps5_u64 f)
  * restore GRBM_GFX_INDEX to broadcast, and only then print. */
 static void gh_dump_waves(ps5_u64 base, ps5_u32 seq)
 {
-    ps5_u32 se, sa, wgp, simd, w, slots = 0, nonzero = 0, live = 0, kept = 0, i;
+    ps5_u32 se, sa, wgp, simd, w, slots = 0, nonzero = 0, live = 0, kept = 0, i, hw2, vmids = 0;
     const ps5_u64 flags = gh_irq_save();
 
     for (se = 0; se < GH_SE; se++)
@@ -299,6 +329,8 @@ static void gh_dump_waves(ps5_u64 base, ps5_u32 seq)
                         if (!gh_live(status))
                             continue;
                         live++;
+                        hw2 = gh_wave_rd(base, w, W_HW_ID2);
+                        vmids |= 1u << HW_ID2_VM_ID(hw2);
                         if (kept >= GH_MAX_LINES)
                             continue;
                         o = &gh_waves[kept++];
@@ -310,7 +342,7 @@ static void gh_dump_waves(ps5_u64 base, ps5_u32 seq)
                         o->pc = ((ps5_u64)gh_wave_rd(base, w, W_PC_HI) << 32) | gh_wave_rd(base, w, W_PC_LO);
                         o->exec = ((ps5_u64)gh_wave_rd(base, w, W_EXEC_HI) << 32) | gh_wave_rd(base, w, W_EXEC_LO);
                         o->hw1 = gh_wave_rd(base, w, W_HW_ID1);
-                        o->hw2 = gh_wave_rd(base, w, W_HW_ID2);
+                        o->hw2 = hw2;
                         o->trapsts = gh_wave_rd(base, w, W_TRAPSTS);
                         o->ib_sts = gh_wave_rd(base, w, W_IB_STS);
                         o->ib_dbg1 = gh_wave_rd(base, w, W_IB_DBG1);
@@ -325,6 +357,7 @@ static void gh_dump_waves(ps5_u64 base, ps5_u32 seq)
                     }
                 }
     gh_wr(base, R_GRBM_GFX_INDEX, GFX_INDEX_BROADCAST);
+    gh_live_vmids = vmids;
     gh_irq_restore(flags);
     for (i = 0; i < kept; i++) {
         const struct gh_wave *o = &gh_waves[i];
@@ -337,6 +370,86 @@ static void gh_dump_waves(ps5_u64 base, ps5_u32 seq)
                    o->sgpr[8], o->sgpr[9], o->sgpr[10], o->sgpr[11], o->sgpr[12], o->sgpr[13], o->sgpr[14], o->sgpr[15]);
     }
     lkl_printf("ps5: gpuhang done n=%u slots=%u nonzero=%u live=%u printed=%u\n", seq, slots, nonzero, live, kept);
+}
+
+/* The VMID of the job on the graphics ring: the context the ring is granted to, else the one that owns it (softc +0x412b8 / +0x41288), read from the gc softc, a static object of the kernel
+ * image.  0 when there is none or the context pointer or its VMID is not plausible (VMID 0 is the kernel's and is never a target; the hardware has 16). */
+static ps5_u32 gh_job_vmid(void)
+{
+    ps5_u64 sc = *(const volatile ps5_u64 *)(unsigned long)(gh_text + GC_OFF_SC_SLOT), ctx, vmid;
+
+    if (sc < gh_text || sc - gh_text >= GC_IMAGE_BYTES - GC_SC_DISOWNS - 4 || (sc & 7u) != 0)
+        return 0;
+    ctx = *(const volatile ps5_u64 *)(unsigned long)(sc + GC_SC_USER);
+    if (ctx == 0)
+        ctx = *(const volatile ps5_u64 *)(unsigned long)(sc + GC_SC_OWNER);
+    if (ctx == 0 || ctx < gh_va_min || (ctx & 7u) != 0)
+        return 0;
+    vmid = gh_ctx_rd(ctx);
+    return vmid >= 1 && vmid <= 15 ? (ps5_u32)vmid : 0;
+}
+
+/* A hang that had bursts ended (the CP moved or the GUI went idle): amdgpu's "ring timeout, but soft recovered" and its gpu_reset_counter increment. */
+static void gh_rec_finish(ps5_u64 now)
+{
+    if (gh_rec_bursts != 0) {
+        gh_soft_recoveries++;
+        lkl_printf("ps5: gpuhang soft recovered n=%u vmid=%u bursts=%u kills=%u after_ms=%llu total=%u\n", gh_hangs, gh_rec_vmid, gh_rec_bursts, gh_rec_kills,
+                   (now - gh_rec_start) / GH_TSC_PER_MS, gh_soft_recoveries);
+    }
+    gh_rec_bursts = 0;
+    gh_rec_kills = 0;
+    gh_rec_noted = 0;
+    gh_live_vmids = 0;
+}
+
+/* gfx_v10_0_ring_soft_recovery() driven by amdgpu_ring_soft_recovery(): SQ_CMD kills every wave of the job's VMID (CHECK_VMID, broadcast) again and again for at most 10 ms, until the
+ * command processor moves on; a draw or dispatch that has waves left launches them and the next kill takes them too.  The waves of every other VMID, Sony's compositor included, are not
+ * touched.  The job's VMID must have a live wave in the dump of this hang.  A burst that does not end the hang is repeated at the next sample (amdgpu goes on to a GPU reset here; this
+ * core has no reset to call).  GRBM_GFX_INDEX is put to broadcast for the write and the GUI is busy (the hang test), so the GFX block is not power gated: amdgpu's RLC safe mode is for that. */
+static void gh_soft_recover(ps5_u64 base, ps5_u64 now)
+{
+    ps5_u32 vmid = gh_job_vmid(), cmd, kills = 0;
+    ps5_u64 deadline;
+    struct gh_sample s;
+    int moved;
+
+    if (vmid == 0 || !(gh_live_vmids & (1u << vmid))) {
+        if (!gh_rec_noted) {
+            gh_rec_noted = 1;
+            lkl_printf("ps5: gpuhang recover n=%u skipped: job vmid=%u live_vmids=%x\n", gh_hangs, vmid, gh_live_vmids);
+        }
+        return;
+    }
+    if (gh_rec_bursts == 0) {
+        gh_rec_vmid = vmid;
+        gh_rec_start = now;
+        lkl_printf("ps5: gpuhang recover n=%u vmid=%u live_vmids=%x unchanged_ms=%llu\n", gh_hangs, vmid, gh_live_vmids, (now - gh_changed) / GH_TSC_PER_MS);
+    }
+    cmd = SQ_CMD_KILL_VMID(vmid);
+    deadline = gh_clock() + GH_SOFT_BURST_TSC;
+    do {
+        const ps5_u64 flags = gh_irq_save();
+
+        gh_wr(base, R_GRBM_GFX_INDEX, GFX_INDEX_BROADCAST);
+        gh_wr(base, R_SQ_CMD, cmd);
+        gh_irq_restore(flags);
+        kills++;
+        gh_sample(base, &s);
+        moved = !gh_same(&gh_prev, &s) || !(s.grbm & 0x80000000u);
+    } while (!moved && gh_clock() < deadline);
+    gh_rec_bursts++;
+    gh_rec_kills += kills;
+    if (moved) {
+        const ps5_u64 t = gh_clock();
+
+        gh_rec_finish(t);
+        gh_prev = s;
+        gh_changed = t;
+        gh_dumped = 0;
+    } else if ((gh_rec_bursts & 31u) == 0) {
+        lkl_printf("ps5: gpuhang recover n=%u vmid=%u still stuck after bursts=%u kills=%u\n", gh_hangs, vmid, gh_rec_bursts, gh_rec_kills);
+    }
 }
 
 void ps5_gpuhang_poll(void)
@@ -357,17 +470,22 @@ void ps5_gpuhang_poll(void)
         goto out;
     gh_sample(base, &s);
     if (!gh_have || !gh_same(&gh_prev, &s) || !(s.grbm & 0x80000000u) || !(gh_prev.grbm & 0x80000000u)) {   /* first sample, any movement, an idle GUI now or at the last sample: the clock restarts and the capture re-arms */
+        gh_rec_finish(now);                                  /* the CP moved again: a hang that had bursts is a recovered one */
         gh_prev = s;
         gh_have = 1;
         gh_changed = now;
         gh_dumped = 0;
         goto out;
     }
-    if (gh_dumped || now - gh_changed < GH_HANG_TSC)
-        goto out;
-    gh_dumped = 1;
-    gh_dump_regs(base, ++gh_hangs, now - gh_changed);
-    gh_dump_waves(base, gh_hangs);
+    if (!gh_dumped) {
+        if (now - gh_changed < GH_HANG_TSC)
+            goto out;
+        gh_dumped = 1;
+        gh_dump_regs(base, ++gh_hangs, now - gh_changed);
+        gh_dump_waves(base, gh_hangs);
+    }
+    if (now - gh_changed >= GH_RECOVER_TSC)
+        gh_soft_recover(base, now);
 out:
     __atomic_store_n(&gh_busy, 0, __ATOMIC_RELEASE);
 }

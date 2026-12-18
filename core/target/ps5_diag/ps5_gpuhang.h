@@ -1,10 +1,15 @@
 /*
- * ps5_gpuhang.h - one-shot GPU hang capture for the PS5 (firmware 10.60 only).
+ * ps5_gpuhang.h - GPU hang capture and soft recovery for the PS5 (firmware 10.60 only).
  *
- * The poller (ps5_gpuhang_poll, called from the guest's timer programming next to ps5_panicdiag_poll in host_timer.c) samples the command processor every 250 ms through the GPU's MMIO
- * window (the qword at kernel image offset 0x3a12538 holds its kernel VA).  When GRBM_STATUS.GUI_ACTIVE is set and CP_IB1_BASE/BUFSZ/OFFSET plus CP_ME_HEADER_DUMP have not moved for 1.5 s
+ * The poller (ps5_gpuhang_poll, called from the guest's timer programming next to ps5_panicdiag_poll in host_timer.c and from ps5_gpuhang_report) samples the command processor every 250 ms through the GPU's MMIO
+ * window (the qword at kernel image offset 0x3a12538 holds its kernel VA).  When GRBM_STATUS.GUI_ACTIVE is set and CP_IB1_BASE/BUFSZ/OFFSET plus CP_RB0_RPTR have not moved for 1.5 s
  * it logs once: the CP/GRBM/SPI/GCVM-fault registers (`ps5: gpuhang regs ...`), every live shader wave (`ps5: gpuhang wave ...`, at most 48) and `ps5: gpuhang done n=...`.  It re-arms only
- * after the sampled values change.  Nothing is written to the GPU except GRBM_GFX_INDEX/SQ_IND_INDEX while the waves are read (GRBM_GFX_INDEX is restored to broadcast, 0xE0000000).
+ * after the sampled values change.  Writes while the waves are read: GRBM_GFX_INDEX/SQ_IND_INDEX (GRBM_GFX_INDEX is restored to broadcast, 0xE0000000).
+ *
+ * Soft recovery (amdgpu's gfx_v10_0_ring_soft_recovery driven by amdgpu_ring_soft_recovery, the first thing amdgpu_job_timedout tries): when the CP has not moved for 2 s the job on the graphics
+ * ring -- the VMID of the context the ring is granted to, which must have a live wave in the dump -- gets SQ_CMD (kill, broadcast, CHECK_VMID) written repeatedly for at most 10 ms, ended by
+ * progress.  The waves of every other VMID are untouched.  A burst that does not end the hang is repeated at the next sample.  Logged as `ps5: gpuhang recover ...` and
+ * `ps5: gpuhang soft recovered ...`.  Without it a job whose shader never ends keeps the shared graphics pipeline from Sony's compositor and the system restarts its UI.
  *
  * Register offsets are absolute dword offsets (gfx10.1 headers + segment bases 0x1260/0xA000, cross-checked against Sony's own register-name table); constants live in the .c on purpose, like
  * ps5_panicdiag (outside core/target/ps5 and its firmware-literal lint), gated on firmware 0x10600006.
@@ -27,9 +32,11 @@ void ps5_gpuhang_poll(void);
  * (not installed, not due, another sampler running, @sink NULL).  Called from the heartbeat thread only. */
 unsigned ps5_gpuhang_report(void (*sink)(const char *s, int n));
 
-/* Host tests: replace the sampling clock (default rdtsc), the MMIO accessors (default volatile loads/stores) and the lowest accepted kernel VA (default 0xffff800000000000). */
+/* Host tests: replace the sampling clock (default rdtsc), the MMIO accessors (default volatile loads/stores), the lowest accepted kernel VA (default 0xffff800000000000) and the reader of a gc
+ * context's VMID (default: a volatile load of the context's first qword). */
 void ps5_gpuhang_set_clock(ps5_u64 (*clock)(void));
 void ps5_gpuhang_set_mmio(ps5_u32 (*rd)(ps5_u64 va), void (*wr)(ps5_u64 va, ps5_u32 v));
 void ps5_gpuhang_set_va_min(ps5_u64 va_min);
+void ps5_gpuhang_set_ctx_reader(ps5_u64 (*rd)(ps5_u64 ctx));
 
 #endif

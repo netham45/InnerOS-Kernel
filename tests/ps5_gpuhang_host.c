@@ -73,8 +73,13 @@ static void put64(uint32_t off, uint64_t v) { memcpy(image + off, &v, 8); }
 #define R_GRBM_STATUS 0x2004u
 #define R_IB1_OFF 0xc092u
 
-static uint64_t fake_now;
-static ps5_u64 clock_stub(void) { return fake_now; }
+static uint64_t fake_now, clock_step;                         /* clock_step: every clock read moves time on, so the soft recovery's 10 ms burst ends */
+static ps5_u64 clock_stub(void) { const uint64_t r = fake_now; fake_now += clock_step; return r; }
+
+#define R_SQ_CMD 0x237bu
+static uint64_t ctx_known, ctx_vmid;                          /* the one context the reader knows, and its VMID */
+static unsigned ctx_reads, kill_moves_after, kills_seen;      /* a SQ_CMD write that is the kill_moves_after-th moves the CP (IB1 offset) */
+static ps5_u64 ctx_stub(ps5_u64 ctx) { ctx_reads++; assert(ctx == ctx_known); return ctx_vmid; }
 
 static unsigned reads_outside, writes_outside, nreads, nwrites;
 static uint32_t gfx_index = 0xe0000000u;
@@ -82,7 +87,7 @@ struct wslot { uint32_t gi, wave; uint32_t reg[0x300]; };
 static struct wslot slots[16];
 static unsigned nslots;
 static int catch_all;                                         /* every wave slot of every unit holds the first template wave, with a full-width state */
-#define WRITE_LOG 8192
+#define WRITE_LOG 65536
 static struct { uint32_t reg, v; } wlog[WRITE_LOG];
 static unsigned nwlog;
 
@@ -115,6 +120,7 @@ static void wr_stub(ps5_u64 va, ps5_u32 v)
     assert(nwlog < WRITE_LOG);
     wlog[nwlog].reg = reg; wlog[nwlog].v = v; nwlog++;
     mmio[reg] = v;
+    if (reg == R_SQ_CMD && kill_moves_after && ++kills_seen == kill_moves_after) { mmio[R_IB1_OFF]++; kill_moves_after = 0; }
 }
 
 static void add_wave(uint32_t gi, uint32_t wave, uint32_t status, uint64_t pc, uint64_t exec)
@@ -152,6 +158,7 @@ int main(void)
     assert(ps5_fw_bind_golden() == 0);
     ps5_gpuhang_set_clock(clock_stub);
     ps5_gpuhang_set_mmio(rd_stub, wr_stub);
+    ps5_gpuhang_set_ctx_reader(ctx_stub);
     ps5_gpuhang_set_va_min(0x1000);                              /* the fake region is a user address; the default floor is checked below */
     assert(ps5_gpuhang_install(&b) == 0);
     assert(strstr(logbuf, "ps5: gpuhang: installed"));
@@ -370,6 +377,101 @@ int main(void)
         assert(ps5_gpuhang_report(sink_stub) == 0 && strlen(sinkbuf) == len);
         fake_now = MS(80600);
         assert(ps5_gpuhang_report(sink_stub) == 1 && strlen(sinkbuf) == len);
+    }
+
+    /* 11. soft recovery: amdgpu_ring_soft_recovery()'s burst of SQ_CMD kills of the job's VMID -- only after the 1.5 s dump and 2 s of an unmoved CP, only for a VMID with a live wave in the dump,
+     * ended by progress, repeated at the next sample, and never touching the waves of another VMID */
+    {
+        const uint32_t sc_off = 0x37c4590u;
+        const uint64_t job_ctx = 0xffff800087654320ull;
+        const uint32_t kill5 = 0x3u | (1u << 4) | (1u << 7) | (5u << 28);                         /* gfx_v10_0_ring_soft_recovery's SQ_CMD for VMID 5 */
+        unsigned sq0, sq1, c, total_kills;
+        char want[96];
+
+        put64(0x39dde00, (uint64_t)(uintptr_t)image + sc_off);
+        put64(sc_off + 0x41288, 0);
+        put64(sc_off + 0x412b8, job_ctx);                                                         /* the gfx ring is granted to the job's context */
+        ctx_known = job_ctx; ctx_vmid = 5; clock_step = MS(1);
+        nslots = 0;
+        add_wave(0, 3, 0x00010000u, 0x800, ~0ull); slots[0].reg[0x118] = (5u << 24) | 0x20;                       /* the job's wave: VMID 5 */
+        add_wave((1u << 16) | (1u << 8) | 1u, 2, 0x00010000u, 0x900, ~0ull); slots[1].reg[0x118] = (9u << 24) | 0x30;   /* another VMID's wave: Sony's compositor */
+        nwlog = 0;
+        logbuf[0] = 0;
+        mmio[R_GRBM_STATUS] = 0x80000001u;
+        mmio[R_IB1_OFF] = 200;
+#define SQ_WRITES() ({ unsigned n_ = 0, j_; for (j_ = 0; j_ < nwlog; j_++) if (wlog[j_].reg == R_SQ_CMD) n_++; n_; })
+        poll_at(100000);                                                                          /* the change: the clock starts */
+        poll_at(101500);                                                                          /* 1.5 s: the capture, no kill */
+        assert(count("ps5: gpuhang done") == 1 && strstr(logbuf, " live=2 printed=2\n") && SQ_WRITES() == 0 && count("ps5: gpuhang recover") == 0);
+        poll_at(101750);                                                                          /* 1.75 s: still no kill */
+        assert(SQ_WRITES() == 0 && count("ps5: gpuhang recover") == 0 && ctx_reads == 0);
+        poll_at(102000);                                                                          /* 2 s: the first burst */
+        sq1 = SQ_WRITES();
+        assert(sq1 >= 5 && sq1 <= 12 && count("ps5: gpuhang recover n=") == 1 && strstr(logbuf, " vmid=5 live_vmids=220 unchanged_ms=2000\n") && !strstr(logbuf, "soft recovered"));
+        poll_at(102250);                                                                          /* not moved: the next sample repeats it */
+        assert(SQ_WRITES() > sq1 && count("ps5: gpuhang recover n=") == 1);
+        kill_moves_after = 3; kills_seen = 0;                                                     /* the third kill of the third burst lets the CP go on */
+        poll_at(102500);
+        total_kills = SQ_WRITES();
+        snprintf(want, sizeof(want), " vmid=5 bursts=3 kills=%u after_ms=", total_kills);
+        assert(strstr(logbuf, "ps5: gpuhang soft recovered n=") && strstr(logbuf, want) && strstr(logbuf, " total=1\n"));
+        for (c = 0; c < nwlog; c++) {
+            assert(wlog[c].reg == R_GFX_INDEX || wlog[c].reg == R_SQ_IND_INDEX || wlog[c].reg == R_SQ_CMD);
+            if (wlog[c].reg == R_SQ_CMD) { assert(wlog[c].v == kill5 && c > 0 && wlog[c - 1].reg == R_GFX_INDEX && wlog[c - 1].v == 0xe0000000u); }
+        }
+        assert(gfx_index == 0xe0000000u && reads_outside == 0 && writes_outside == 0);
+        mmio[R_GRBM_STATUS] = 0x1;                                                                /* the GUI idles: nothing more is written */
+        for (t = 102750; t < 106000; t += 250) poll_at(t);
+        assert(SQ_WRITES() == total_kills);
+
+        /* a VMID without a live wave in the dump, VMID 0 / out of range, and no context at all: no kill, one "skipped" line per hang */
+        ctx_vmid = 6;
+        mmio[R_GRBM_STATUS] = 0x80000001u; mmio[R_IB1_OFF] = 300;
+        for (t = 110000; t <= 113000; t += 250) poll_at(t);
+        assert(SQ_WRITES() == total_kills && count("skipped: job vmid=6 live_vmids=220\n") == 1);
+        ctx_vmid = 16;
+        mmio[R_IB1_OFF] = 301;
+        for (t = 120000; t <= 123000; t += 250) poll_at(t);
+        assert(SQ_WRITES() == total_kills && count("skipped: job vmid=0 live_vmids=220\n") == 1);
+        ctx_vmid = 0;                                                                             /* VMID 0 is the kernel's: never a target, even with a live wave of its own */
+        add_wave((0u << 16) | (0u << 8) | 2u, 4, 0x00010000u, 0xa00, ~0ull);
+        mmio[R_IB1_OFF] = 302;
+        for (t = 130000; t <= 133000; t += 250) poll_at(t);
+        assert(SQ_WRITES() == total_kills && count("skipped: job vmid=0 live_vmids=221\n") == 1);
+        put64(sc_off + 0x412b8, 0);                                                               /* nobody on the ring: the context is not even read */
+        c = ctx_reads;
+        mmio[R_IB1_OFF] = 303;
+        for (t = 140000; t <= 143000; t += 250) poll_at(t);
+        assert(SQ_WRITES() == total_kills && ctx_reads == c && count("skipped: job vmid=0 live_vmids=221\n") == 2);
+        put64(sc_off + 0x412b8, 0xffff800087654321ull);                                           /* a misaligned context pointer is not followed */
+        mmio[R_IB1_OFF] = 304;
+        for (t = 150000; t <= 153000; t += 250) poll_at(t);
+        assert(SQ_WRITES() == total_kills && ctx_reads == c);
+
+        /* the owner is the job's context when the ring is not granted to anyone; the burst ends at once when the kill moves the CP */
+        put64(sc_off + 0x412b8, 0);
+        put64(sc_off + 0x41288, job_ctx);
+        ctx_vmid = 5;
+        mmio[R_IB1_OFF] = 305;
+        kill_moves_after = 1; kills_seen = 0;
+        sq0 = SQ_WRITES();
+        for (t = 160000; t <= 162000; t += 250) poll_at(t);
+        assert(SQ_WRITES() == sq0 + 1 && strstr(logbuf, " vmid=5 bursts=1 kills=1 after_ms=") && strstr(logbuf, " total=2\n"));
+
+        /* the CP moves on its own between two bursts: the next sample ends the hang as recovered */
+        mmio[R_IB1_OFF] = 400;
+        sq0 = SQ_WRITES();
+        for (t = 170000; t <= 172000; t += 250) poll_at(t);
+        assert(SQ_WRITES() > sq0 && !strstr(logbuf, " total=3\n"));
+        mmio[R_IB1_OFF]++;
+        poll_at(172250);
+        assert(strstr(logbuf, " total=3\n"));
+        sq0 = SQ_WRITES();
+        mmio[R_GRBM_STATUS] = 0x1;
+        for (t = 172500; t < 180000; t += 250) poll_at(t);
+        assert(SQ_WRITES() == sq0);
+        clock_step = 0;
+#undef SQ_WRITES
     }
 
     /* 9. remove stops the poller */
