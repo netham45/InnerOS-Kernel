@@ -203,7 +203,8 @@ int main(void)
     mmio[0x21a1] = 0;                                                                            /* the register file back to what the report test below expects */
     assert(count("ps5: gpuhang") == 1);
     poll_at(41500);                                                                              /* exactly 1.5 s */
-    assert(count("ps5: gpuhang regs") == 5 && count("ps5: gpuhang done n=1 ") == 1);
+    assert(count("ps5: gpuhang regs") == 6 && count("ps5: gpuhang done n=1 ") == 1);
+    assert(strstr(logbuf, "ps5: gpuhang regs mem ta=0 tcp=0 tcp_utcl0=0 rmi_utcl1=0 gcvm_l2=0 sqc_i_utcl0=0 sqc_d_utcl0=0\n"));
     assert(count("ps5: gpuhang wave ") == 2);
     assert(strstr(logbuf, "ps5: gpuhang wave se=0 sa=0 inst=0 w=3 status=10000 pc=0x800123456 exec=ffffffffffffffff hw1=1103 hw2=20 trapsts=7 ib_sts=5 ib_dbg1=9 inst_dw0=bf8c0000 m0=1234\n"));
     assert(strstr(logbuf, "ps5: gpuhang wave se=1 sa=1 inst=19 w=19 status=2001 pc=0xdeadbeef0 exec=ffff hw1=1113 hw2=20 "));
@@ -472,6 +473,34 @@ int main(void)
         assert(SQ_WRITES() == sq0);
         clock_step = 0;
 #undef SQ_WRITES
+    }
+
+    /* 12. a clock a fraction of a millisecond behind the stamp another sampler stored (TSC skew between CPUs, a sampler reading its clock before it owns the sampler lock) is no elapsed time:
+     * unsigned it wrapped to ~2^64 and Warframe 20261218T082336Z got a capture of a working GPU (`unchanged_ms=11558110321873`) */
+    {
+        const uint64_t behind = 243616;                                                           /* the 0.15 ms of that capture, in TSC ticks */
+        unsigned r0;
+        const uint64_t sc = (uint64_t)(uintptr_t)image + 0x37c4590u;
+
+        put64(0x39dde00, sc);
+        put64(0x37c4590u + 0x412b8, 0);
+        mmio[R_GRBM_STATUS] = 0x80000001u;
+        mmio[R_IB1_OFF] = 500;
+        poll_at(200000);                                                                          /* the change: the clock starts */
+        logbuf[0] = 0;
+        r0 = nreads;
+        fake_now = MS(200000) - behind;
+        ps5_gpuhang_poll();                                                                       /* behind the last sample: inside the 250 ms limit, reads nothing */
+        assert(nreads == r0 && count("ps5: gpuhang") == 0);
+        fake_now = MS(200100) - behind;                                                           /* still inside the limit, still no read */
+        ps5_gpuhang_poll();
+        assert(nreads == r0 && count("ps5: gpuhang") == 0);
+        fake_now = MS(200000);                                                                    /* (the report path shares the rule) */
+        assert(ps5_gpuhang_report(sink_stub) == 1);
+        fake_now = MS(200000) - behind;
+        assert(ps5_gpuhang_report(sink_stub) == 0);
+        poll_at(201500);                                                                          /* and the genuine 1.5 s still dumps */
+        assert(count("ps5: gpuhang done") == 1);
     }
 
     /* 9. remove stops the poller */

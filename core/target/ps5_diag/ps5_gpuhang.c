@@ -62,6 +62,13 @@ extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) GH
 #define R_SQ_IND_INDEX     0x2378u
 #define R_SQ_IND_DATA      0x2379u
 #define R_SQ_CMD           0x237bu     /* 0x1260 + mmSQ_CMD 0x111b (gc_10_1_0_offset.h) */
+#define R_TA_STATUS        0x2548u     /* 0x1260 + mmTA_STATUS 0x12e8 */
+#define R_TCP_STATUS       0x2b01u     /* + mmTCP_STATUS 0x18a1 */
+#define R_TCP_UTCL0_STATUS 0x32b7u     /* + mmTCP_UTCL0_STATUS 0x2057: bit0 FAULT_DETECTED, bit1 RETRY_DETECTED, bit2 PRT_DETECTED (Sony's own dump reads it too) */
+#define R_RMI_UTCL1_STATUS 0x2797u     /* + mmRMI_UTCL1_STATUS 0x1537: the same three bits */
+#define R_GCVM_L2_STATUS   0x2843u     /* + mmGCVM_L2_STATUS 0x15e3: bit0 L2_BUSY, bit1 CONTEXT_DOMAIN_BUSY */
+#define R_SQC_ICACHE_UTCL0 0x23d7u     /* + mmSQC_ICACHE_UTCL0_STATUS 0x1177 */
+#define R_SQC_DCACHE_UTCL0 0x23d8u     /* + mmSQC_DCACHE_UTCL0_STATUS 0x1178 */
 #define R_SPI_DEBUG_BUSY   0x2450u
 #define R_GCVM_FAULT_CNTL  0x2848u
 #define R_GCVM_FAULT_STAT  0x284cu
@@ -152,6 +159,15 @@ static ps5_u64 gh_now_tsc(void)
 
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
     return ((ps5_u64)hi << 32) | lo;
+}
+
+/* Elapsed TSC ticks, 0 when @then is not in the past.  The timestamps are taken on whichever CPU runs a sampler (the guest's timer hook, the pf_gc thread), the TSCs of two CPUs are not
+ * identical and a sampler reads its clock before it owns the sampler lock, so "now" can be a fraction of a millisecond older than the stamp another sampler stored.  The unsigned
+ * difference then wraps to ~2^64: collect Warframe 20261218T082336Z printed `gpuhang regs n=1 unchanged_ms=11558110321873` (0.15 ms of skew), a "hang" of a GPU that was working (TA/TCP busy,
+ * waves moving over six PCs), and the same wrap defeats the 250 ms rate limit and would start the soft recovery on a healthy job. */
+static ps5_u64 gh_since(ps5_u64 now, ps5_u64 then)
+{
+    return now > then ? now - then : 0;
 }
 
 static ps5_u32 gh_rd_mmio(ps5_u64 va)
@@ -282,6 +298,8 @@ static void gh_dump_regs(ps5_u64 base, ps5_u32 seq, ps5_u64 stuck_tsc)
                gh_rd(base, R_CP_IB1_OFFSET), gh_rd(base, R_CP_IB2_BASE_HI), gh_rd(base, R_CP_IB2_BASE_LO), gh_rd(base, R_CP_IB2_BUFSZ), gh_rd(base, R_CP_IB2_OFFSET));
     lkl_printf("ps5: gpuhang regs gcvm_fault_status=%x addr=%x:%x cntl=%x\n", gh_rd(base, R_GCVM_FAULT_STAT), gh_rd(base, R_GCVM_FAULT_ADDR_HI), gh_rd(base, R_GCVM_FAULT_ADDR_LO),
                gh_rd(base, R_GCVM_FAULT_CNTL));
+    lkl_printf("ps5: gpuhang regs mem ta=%x tcp=%x tcp_utcl0=%x rmi_utcl1=%x gcvm_l2=%x sqc_i_utcl0=%x sqc_d_utcl0=%x\n", gh_rd(base, R_TA_STATUS), gh_rd(base, R_TCP_STATUS),
+               gh_rd(base, R_TCP_UTCL0_STATUS), gh_rd(base, R_RMI_UTCL1_STATUS), gh_rd(base, R_GCVM_L2_STATUS), gh_rd(base, R_SQC_ICACHE_UTCL0), gh_rd(base, R_SQC_DCACHE_UTCL0));
 }
 
 static ps5_u64 gh_irq_save(void)
@@ -395,7 +413,7 @@ static void gh_rec_finish(ps5_u64 now)
     if (gh_rec_bursts != 0) {
         gh_soft_recoveries++;
         lkl_printf("ps5: gpuhang soft recovered n=%u vmid=%u bursts=%u kills=%u after_ms=%llu total=%u\n", gh_hangs, gh_rec_vmid, gh_rec_bursts, gh_rec_kills,
-                   (now - gh_rec_start) / GH_TSC_PER_MS, gh_soft_recoveries);
+                   gh_since(now, gh_rec_start) / GH_TSC_PER_MS, gh_soft_recoveries);
     }
     gh_rec_bursts = 0;
     gh_rec_kills = 0;
@@ -424,7 +442,7 @@ static void gh_soft_recover(ps5_u64 base, ps5_u64 now)
     if (gh_rec_bursts == 0) {
         gh_rec_vmid = vmid;
         gh_rec_start = now;
-        lkl_printf("ps5: gpuhang recover n=%u vmid=%u live_vmids=%x unchanged_ms=%llu\n", gh_hangs, vmid, gh_live_vmids, (now - gh_changed) / GH_TSC_PER_MS);
+        lkl_printf("ps5: gpuhang recover n=%u vmid=%u live_vmids=%x unchanged_ms=%llu\n", gh_hangs, vmid, gh_live_vmids, gh_since(now, gh_changed) / GH_TSC_PER_MS);
     }
     cmd = SQ_CMD_KILL_VMID(vmid);
     deadline = gh_clock() + GH_SOFT_BURST_TSC;
@@ -460,7 +478,7 @@ void ps5_gpuhang_poll(void)
     if (!__atomic_load_n(&gh_installed, __ATOMIC_ACQUIRE))
         return;
     now = gh_clock();
-    if (gh_last_sample != 0 && now - gh_last_sample < GH_SAMPLE_TSC)
+    if (gh_last_sample != 0 && gh_since(now, gh_last_sample) < GH_SAMPLE_TSC)
         return;
     if (__atomic_exchange_n(&gh_busy, 1, __ATOMIC_ACQUIRE))
         return;
@@ -478,13 +496,13 @@ void ps5_gpuhang_poll(void)
         goto out;
     }
     if (!gh_dumped) {
-        if (now - gh_changed < GH_HANG_TSC)
+        if (gh_since(now, gh_changed) < GH_HANG_TSC)
             goto out;
         gh_dumped = 1;
-        gh_dump_regs(base, ++gh_hangs, now - gh_changed);
+        gh_dump_regs(base, ++gh_hangs, gh_since(now, gh_changed));
         gh_dump_waves(base, gh_hangs);
     }
-    if (now - gh_changed >= GH_RECOVER_TSC)
+    if (gh_since(now, gh_changed) >= GH_RECOVER_TSC)
         gh_soft_recover(base, now);
 out:
     __atomic_store_n(&gh_busy, 0, __ATOMIC_RELEASE);
@@ -601,7 +619,7 @@ unsigned ps5_gpuhang_report(void (*sink)(const char *s, int n))
     if (!sink || !__atomic_load_n(&gh_installed, __ATOMIC_ACQUIRE))
         return 0;
     now = gh_clock();
-    if (gc_last_sample != 0 && now - gc_last_sample < (gc_stalled ? GC_STALL_SAMPLE_TSC : GH_SAMPLE_TSC))
+    if (gc_last_sample != 0 && gh_since(now, gc_last_sample) < (gc_stalled ? GC_STALL_SAMPLE_TSC : GH_SAMPLE_TSC))
         return 0;
     if (__atomic_exchange_n(&gh_busy, 1, __ATOMIC_ACQUIRE))
         return 0;
@@ -660,8 +678,8 @@ unsigned ps5_gpuhang_report(void (*sink)(const char *s, int n))
         gc_prog_sum = s.irq_a + s.irq_b + s.cmpl_a + s.cmpl_b;
         gc_last_progress = now ? now : 1;
     }
-    gc_stalled = busy && now - gc_last_progress >= GC_STALL_TSC;
-    if (gc_differs(&s) || now - gc_last_emit >= (gc_stalled ? GC_REPORT_STALL_TSC : busy ? GC_REPORT_BUSY_TSC : GC_REPORT_QUIET_TSC)) {
+    gc_stalled = busy && gh_since(now, gc_last_progress) >= GC_STALL_TSC;
+    if (gc_differs(&s) || gh_since(now, gc_last_emit) >= (gc_stalled ? GC_REPORT_STALL_TSC : busy ? GC_REPORT_BUSY_TSC : GC_REPORT_QUIET_TSC)) {
         const int msg = s.text_hash != gc_prev.text_hash && text[0] != 0;
 
         gc_sink_line(sink, line, host_snprintf(line, sizeof(line) - 1,
