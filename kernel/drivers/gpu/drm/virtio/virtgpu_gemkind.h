@@ -1,0 +1,102 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef VIRTGPU_GEMKIND_H
+#define VIRTGPU_GEMKIND_H
+
+/*
+ * What the guest's pinned virtio-gpu memory is.  Every shmem-backed virtio-gpu GEM object has its pages allocated up front, pinned for the object's life (drm_gem_get_pages marks the
+ * mapping unevictable: it is the guest's "Unevictable" in /proc/meminfo, and the host's gpud backing_live) because the host reads and writes them in place.  This header only counts: the
+ * objects by kind, and for the kinds whose pages the host touches only through explicit transfers (3D and non-dumb 2D resources) how much of it was never the target of a
+ * TRANSFER_TO_HOST / TRANSFER_FROM_HOST ("cold": a GPU-only render target or texture whose guest copy nothing has read or written through the device).  Relaxed atomics, slow paths only.
+ * Host-tested by tests/virtgpu_gemkind_host.c (plain C with stand-in atomics); the kernel includes it from virtgpu_drv.h after linux/atomic.h and linux/bitops.h.
+ */
+
+enum virtio_gpu_gem_kind {
+	VGK_BLOB,	/* guest blob (Venus shmem: command streams, reply pools, rings, host-visible staging): the host reads the pages directly, never "cold" */
+	VGK_VIRGL,	/* 3D (virgl) resource: guest backing used by transfers only */
+	VGK_RES2D,	/* non-dumb 2D resource: same */
+	VGK_DUMB,	/* dumb buffer (scanout, software rendering): written by the CPU and shown from guest memory, never "cold" */
+	VGK_N
+};
+
+#define VGK_BIG_BYTES	(1ULL << 20)	/* "big": at least 1 MiB, the render targets and large textures */
+#define VGK_F_XFER	0		/* bit in virtio_gpu_object.gk_flags: transferred at least once, or a kind that never counts as cold */
+
+struct virtio_gpu_gem_kinds {
+	atomic_t live[VGK_N];
+	atomic64_t bytes[VGK_N], big_bytes[VGK_N];
+	atomic_t cold_live[VGK_N];
+	atomic64_t cold_bytes[VGK_N], cold_big_bytes[VGK_N];
+};
+
+static inline enum virtio_gpu_gem_kind virtio_gpu_gem_kind_of(bool blob, bool dumb, bool virgl)
+{
+	if (blob)
+		return VGK_BLOB;
+	if (dumb)
+		return VGK_DUMB;
+	return virgl ? VGK_VIRGL : VGK_RES2D;
+}
+
+static inline bool virtio_gpu_gem_kind_can_be_cold(enum virtio_gpu_gem_kind kind)
+{
+	return kind == VGK_VIRGL || kind == VGK_RES2D;
+}
+
+static inline void virtio_gpu_gem_kind_add(struct virtio_gpu_gem_kinds *k, enum virtio_gpu_gem_kind kind, u64 size, unsigned long *flags)
+{
+	bool big = size >= VGK_BIG_BYTES;
+
+	atomic_inc(&k->live[kind]);
+	atomic64_add(size, &k->bytes[kind]);
+	if (big)
+		atomic64_add(size, &k->big_bytes[kind]);
+	if (!virtio_gpu_gem_kind_can_be_cold(kind)) {
+		set_bit(VGK_F_XFER, flags);
+		return;
+	}
+	atomic_inc(&k->cold_live[kind]);
+	atomic64_add(size, &k->cold_bytes[kind]);
+	if (big)
+		atomic64_add(size, &k->cold_big_bytes[kind]);
+}
+
+/* The object's pages were the source or target of a transfer: it stops being cold (the first one only). */
+static inline void virtio_gpu_gem_kind_xfer(struct virtio_gpu_gem_kinds *k, enum virtio_gpu_gem_kind kind, u64 size, unsigned long *flags)
+{
+	if (test_and_set_bit(VGK_F_XFER, flags))
+		return;
+	atomic_dec(&k->cold_live[kind]);
+	atomic64_sub(size, &k->cold_bytes[kind]);
+	if (size >= VGK_BIG_BYTES)
+		atomic64_sub(size, &k->cold_big_bytes[kind]);
+}
+
+static inline void virtio_gpu_gem_kind_remove(struct virtio_gpu_gem_kinds *k, enum virtio_gpu_gem_kind kind, u64 size, unsigned long *flags)
+{
+	atomic_dec(&k->live[kind]);
+	atomic64_sub(size, &k->bytes[kind]);
+	if (size >= VGK_BIG_BYTES)
+		atomic64_sub(size, &k->big_bytes[kind]);
+	if (!test_bit(VGK_F_XFER, flags)) {
+		atomic_dec(&k->cold_live[kind]);
+		atomic64_sub(size, &k->cold_bytes[kind]);
+		if (size >= VGK_BIG_BYTES)
+			atomic64_sub(size, &k->cold_big_bytes[kind]);
+	}
+}
+
+
+#define VGK_KIB(v)	((long long)(v) >> 10)
+
+/* "ps5: vgpu kinds": per kind n/KiB/big-KiB of the live objects, then the cold ones (3D and 2D resources never transferred) in the same form.  About 170 bytes, 255 at the very most. */
+static inline int virtio_gpu_gem_kinds_line(struct virtio_gpu_gem_kinds *k, char *buf, size_t len)
+{
+#define VGK_F(kind) atomic_read(&k->live[kind]), VGK_KIB(atomic64_read(&k->bytes[kind])), VGK_KIB(atomic64_read(&k->big_bytes[kind]))
+#define VGK_C(kind) atomic_read(&k->cold_live[kind]), VGK_KIB(atomic64_read(&k->cold_bytes[kind])), VGK_KIB(atomic64_read(&k->cold_big_bytes[kind]))
+	return snprintf(buf, len, "ps5: vgpu kinds n/KiB/bigKiB blob=%d/%lld/%lld virgl=%d/%lld/%lld res2d=%d/%lld/%lld dumb=%d/%lld/%lld cold virgl=%d/%lld/%lld res2d=%d/%lld/%lld",
+			VGK_F(VGK_BLOB), VGK_F(VGK_VIRGL), VGK_F(VGK_RES2D), VGK_F(VGK_DUMB), VGK_C(VGK_VIRGL), VGK_C(VGK_RES2D));
+#undef VGK_F
+#undef VGK_C
+}
+
+#endif

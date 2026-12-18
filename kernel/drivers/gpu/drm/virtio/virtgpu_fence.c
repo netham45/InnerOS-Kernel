@@ -281,6 +281,8 @@ void virtio_gpu_diag_ring_wait_end(atomic_t *waiters, u64 start_ns)
  * waiters.  Called from the fence watchdog (runs every 50 ms while any fence is live, so a stuck fence keeps the line flowing) and from object creation (so it also prints
  * while no fence is outstanding).  Slow paths only; the list walk is under the same lock the watchdog already takes.
  *   ps5: vgpu fences live=N oldest_ms=M flip_live=N flip_oldest_ms=M emitted=N age_max_ms=M gem live=N mib=M created=N freed=N ctrlq free=F/NUM waiters=W waits=N cursorq waiters=W waits=N wait_max_ms=M
+ * followed by the same-period line of the pinned guest memory by object kind (virtgpu_gemkind.h; the sum of the non-dumb kinds is the guest's Unevictable and the host's backing_live):
+ *   ps5: vgpu kinds n/KiB/bigKiB blob=n/K/K virgl=n/K/K res2d=n/K/K dumb=n/K/K cold virgl=n/K/K res2d=n/K/K   (cold = never the target of a TRANSFER_TO_HOST / FROM_HOST)
  */
 void virtio_gpu_diag_line(struct virtio_gpu_device *vgdev, bool force)
 {
@@ -318,4 +320,11 @@ void virtio_gpu_diag_line(struct virtio_gpu_device *vgdev, bool force)
 		atomic_read(&d->ctrlq_waiters), atomic64_read(&d->ctrlq_waits),
 		atomic_read(&d->cursorq_waiters), atomic64_read(&d->cursorq_waits),
 		atomic64_read(&d->ring_wait_max_ns) / NSEC_PER_MSEC);
+
+	{
+		char kinds[256];
+
+		virtio_gpu_gem_kinds_line(&d->kinds, kinds, sizeof(kinds));
+		pr_info("%s\n", kinds);
+	}
 }

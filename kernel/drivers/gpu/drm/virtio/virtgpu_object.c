@@ -71,6 +71,7 @@ void virtio_gpu_cleanup_object(struct virtio_gpu_object *bo)
 		atomic_dec(&virtio_gpu_diag.gem_live);
 		atomic64_sub(bo->base.base.size, &virtio_gpu_diag.gem_bytes);
 		atomic64_inc(&virtio_gpu_diag.gem_freed);
+		virtio_gpu_gem_kind_remove(&virtio_gpu_diag.kinds, bo->gk_kind, bo->base.base.size, &bo->gk_flags);
 		drm_gem_shmem_free(&bo->base);
 	} else if (virtio_gpu_is_vram(bo)) {
 		struct virtio_gpu_object_vram *vram = to_virtio_gpu_vram(bo);
@@ -310,6 +311,8 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 	atomic_inc(&virtio_gpu_diag.gem_live);
 	atomic64_add(params->size, &virtio_gpu_diag.gem_bytes);
 	atomic64_inc(&virtio_gpu_diag.gem_created);
+	bo->gk_kind = virtio_gpu_gem_kind_of(params->blob, params->dumb, params->virgl);
+	virtio_gpu_gem_kind_add(&virtio_gpu_diag.kinds, bo->gk_kind, params->size, &bo->gk_flags);
 	virtio_gpu_diag_line(vgdev, false);
 	*bo_ptr = bo;
 	return 0;

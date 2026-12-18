@@ -43,6 +43,10 @@
 #include <drm/drm_ioctl.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/virtgpu_drm.h>
+#include <linux/atomic.h>
+#include <linux/bitops.h>
+
+#include "virtgpu_gemkind.h"
 
 #define DRIVER_NAME "virtio_gpu"
 #define DRIVER_DESC "virtio GPU"
@@ -100,6 +104,8 @@ struct virtio_gpu_object {
 	uint32_t srv_res_handle;
 
 	int uuid_state;
+	unsigned long gk_flags;		/* virtgpu_gemkind.h: VGK_F_XFER */
+	u8 gk_kind;			/* enum virtio_gpu_gem_kind, valid for shmem objects (set in virtio_gpu_object_create) */
 	uuid_t uuid;
 };
 #define gem_to_virtio_gpu_obj(gobj) \
@@ -466,6 +472,7 @@ struct virtio_gpu_diag {
 	atomic64_t ctrlq_waits, cursorq_waits;	/* times a submit had to wait for ring space */
 	atomic64_t ring_wait_max_ns;	/* longest such wait */
 	atomic64_t last_line_ns;	/* rate limit of the stats line */
+	struct virtio_gpu_gem_kinds kinds;	/* the live shmem objects by kind, and how much of the 3D / 2D ones was never transferred (virtgpu_gemkind.h) */
 };
 extern struct virtio_gpu_diag virtio_gpu_diag;
 void virtio_gpu_diag_line(struct virtio_gpu_device *vgdev, bool force);
@@ -534,6 +541,13 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 			     struct virtio_gpu_fence *fence);
 
 bool virtio_gpu_is_shmem(struct virtio_gpu_object *bo);
+
+/* The object's guest pages were the source or target of a transfer command (virtgpu_gemkind.h): it is no longer "cold" in the "ps5: vgpu kinds" line. */
+static inline void virtio_gpu_diag_xfer(struct virtio_gpu_object *bo)
+{
+	if (virtio_gpu_is_shmem(bo))
+		virtio_gpu_gem_kind_xfer(&virtio_gpu_diag.kinds, bo->gk_kind, bo->base.base.size, &bo->gk_flags);
+}
 
 int virtio_gpu_resource_id_get(struct virtio_gpu_device *vgdev,
 			       uint32_t *resid);
