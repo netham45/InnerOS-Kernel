@@ -668,6 +668,19 @@ static int open_disk(const char *path, int access)
     return open(path, access);
 }
 
+/* A guest with a swap disk gets zswap (config/lkl-systemd.config: CONFIG_ZSWAP, zstd, zsmalloc; off until this argument).  Swapped-out anonymous pages are compressed into a RAM pool (default cap 20 % of RAM) and only
+ * what the pool cannot hold is written to the swap disk, whose host writes land in Sony's buffer cache.  On a kernel without CONFIG_ZSWAP the argument is an unknown module parameter and is ignored.  PS5WL_ZSWAP=0 or a
+ * `zswap.` setting of the operator's own in cmdline.extra turns this off. */
+static int swap_zswap_wanted(void)
+{
+    if (env_uint("PS5WL_ZSWAP", 1) == 0 || (config.cmdline_extra && strstr(config.cmdline_extra, "zswap.")))
+        return 0;
+    for (unsigned i = 0; i < LKL_BOOT_MAX_DISKS; i++)
+        if (config.disk[i].flags & LKL_BOOT_F_DISK_SWAP)
+            return 1;
+    return 0;
+}
+
 static int open_image(struct lkl_boot_disk *d, const char *img, unsigned flags, int root)
 {
     char underlying[256];
@@ -903,6 +916,14 @@ int ps5wl_session_boot_core(unsigned donated_mib)
             cmdline_buf[n++] = ' ';
             memcpy(cmdline_buf + n, config.cmdline_extra, extra + 1);
             n += extra;
+        }
+        if (swap_zswap_wanted()) {
+            static const char zswap[] = " zswap.enabled=1";
+
+            if (n + sizeof(zswap) > sizeof(cmdline_buf))
+                return -E2BIG;
+            memcpy(cmdline_buf + n, zswap, sizeof(zswap));
+            n += sizeof(zswap) - 1;
         }
         added = core_pf_arg(cmdline_buf + n, sizeof(cmdline_buf) - n,
                             getenv("INNEROS_PF"));

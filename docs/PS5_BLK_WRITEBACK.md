@@ -128,3 +128,11 @@ What the 10.60 kernel image shows (static, `kernel_1060.bin`, nothing run): `vn_
 Read amplification: in production `rdcache fills=0` and nearly every sub-block read is `bypass` (the 64 image slots are held by write images), so a 4 KiB swap-in already goes to the host as a 4 KiB read; the whole-block read the image cache would do for a free slot does not happen.  No change was made there.
 
 Host test (`tests/ps5_boot_recipe_host.c`): the fds carry `O_DIRECT` (or the refusal is logged), `io.direct=0` and the environment turn it off.  The effect on the console is [INFERENCE] until a run.
+
+## zswap in front of the swap disk
+
+Evidence: BL4 loads swap 2.3-5.5 GiB (`pswpout` 0.6-2.2 M pages per session in `collect-pf95b`) from a 4.8 GiB guest, every page of it a host write into Sony's buffer cache, and the console deaths in that log are host page exhaustion during those writes.  The guest kernel had zram built in (Fedora's zram-generator uses it) but no zswap, and the Kubuntu image does not enable zram, so nothing compressed swap before it left the guest.
+
+Change: `config/lkl-systemd.config` sets `CONFIG_ZSWAP=y` (off by default, zstd, zsmalloc; `CONFIG_CRYPTO_ZSTD=y`), pinned in `config/required-kernel-options.txt`, and `ps5wl_boot_core.c` adds `zswap.enabled=1` to the BOOT command line when a swap disk is configured (`PS5WL_ZSWAP=0` or an own `zswap.` setting in `cmdline.extra` turns it off).  The pool is capped at the kernel's default 20 % of RAM; pages it cannot hold are written to the swap disk as before.  A kernel without the option ignores the argument.
+
+Checked on kvmhost: `olddefconfig` over defconfig + `lkl-systemd` + `lkl-ps5` + `lkl-smp` resolves `ZSWAP=y`, zstd, `ZSMALLOC=y`; `tests/kernel_config_required_host.py` passes with the new pins; `tests/ps5_boot_recipe_host.py` covers the argument (swap disk only, kill switch, operator setting) with five mutants killed.  Not done: no kernel was built with it and nothing ran on the console, so the compression ratio of the title's memory, the CPU cost on the guest's vCPUs and whether the pool changes the death pattern are [INFERENCE].

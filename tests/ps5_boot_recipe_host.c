@@ -198,8 +198,8 @@ static void test_session_config(const char *dir, const char *img)
     assert(ps5wl_session_guest_ram_bytes(1024, &ram_bytes) == 0 && ram_bytes == boot_seen.ram_bytes);
     assert(unsetenv("PS5WL_LKL_PART") == 0);
 
-    /* Disk images open O_DIRECT (a filesystem that refuses it falls back to buffered and says so); `io.direct=0` and PS5WL_DISK_DIRECT=0 turn it off.  The command line is never touched. */
-    assert(!strstr(cmdline_seen, "page-cluster") && !strstr(cmdline_seen, "sysctl"));
+    /* Disk images open O_DIRECT (a filesystem that refuses it falls back to buffered and says so); `io.direct=0` and PS5WL_DISK_DIRECT=0 turn it off.  A swap disk adds zswap.enabled=1 to the command line and nothing else. */
+    assert(strstr(cmdline_seen, " zswap.enabled=1") && !strstr(cmdline_seen, "sysctl"));
     assert(((disk_fl_seen[0] & O_DIRECT) != 0 && ((disk_fl_seen[1] & O_DIRECT) != 0)) || direct_refused > 0);
     for (unsigned variant = 1; variant < 3; variant++) {
         f = fopen(cfg, "w"); assert(f);
@@ -219,6 +219,25 @@ static void test_session_config(const char *dir, const char *img)
     nops = 0;
     assert(ps5wl_session_boot_core(1024) == 0 && !(disk_fl_seen[0] & O_DIRECT));
     assert(unsetenv("PS5WL_DISK_DIRECT") == 0);
+
+    /* zswap: only with a swap disk, off with PS5WL_ZSWAP=0, and never next to the operator's own zswap setting */
+    for (unsigned variant = 0; variant < 4; variant++) {
+        f = fopen(cfg, "w"); assert(f);
+        if (variant == 3)
+            fprintf(f, "disk.0=%s\nsock.dir=%s\n", img, dir);                       /* no swap disk */
+        else
+            fprintf(f, "disk.0=%s:swap\ndisk.1=%s:grow\nroot.disk=1\nroot.part=1\nsock.dir=%s\n%s", images[0], img, dir,
+                    variant == 2 ? "cmdline.extra=zswap.max_pool_percent=35\n" : "");
+        assert(fclose(f) == 0);
+        if (variant == 1) assert(setenv("PS5WL_ZSWAP", "0", 1) == 0);
+        nops = 0;
+        assert(ps5wl_session_boot_core(variant == 3 ? 0 : 1024) == 0 && nops == 2);
+        if (variant == 0) assert(strstr(cmdline_seen, " zswap.enabled=1"));
+        else assert(!strstr(cmdline_seen, "zswap.enabled"));
+        if (variant == 2) assert(strstr(cmdline_seen, "zswap.max_pool_percent=35"));
+        if (variant == 3) assert(!strcmp(cmdline_seen, compat_cmdline));
+        if (variant == 1) assert(unsetenv("PS5WL_ZSWAP") == 0);
+    }
 
     f = fopen(cfg, "w"); assert(f);
     fprintf(f, "disk.0=%s\nsock.dir=%s\nnewroot=/newroot\n"
