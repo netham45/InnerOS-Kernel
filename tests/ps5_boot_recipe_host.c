@@ -28,9 +28,11 @@ static int same_directory(int fd, const char *path)
 static int report_smp;
 
 #define PS5WL_BOOT_RECIPE_TEST 1
+static int direct_refused, disk_fl_seen[16];                /* LKL_BOOT_MAX_DISKS is declared by the included recipe */
 void ps5wl_boot_disk_log(const char *fmt, ...)
 {
-    (void)fmt;
+    if (strstr(fmt, "O_DIRECT open refused"))
+        direct_refused++;
 }
 
 #include "../ps5/app/ps5wl_boot_core.c"
@@ -55,6 +57,8 @@ int ps5wl_core_ctl(unsigned op, void *args)
         strcpy(init_seen, boot_seen.init_path);
         for (unsigned i = 0; i < boot_seen.ndisks; i++)
             assert(fcntl(boot_seen.disks[i].fd, F_GETFD) >= 0);
+        for (unsigned i = 0; i < boot_seen.ndisks; i++)
+            disk_fl_seen[i] = fcntl(boot_seen.disks[i].fd, F_GETFL);
         stripe_seen_count = 0;
         for (unsigned i = 0; i < boot_seen.ndisks; i++)
             if (boot_seen.disks[i].flags & LKL_BOOT_F_DISK_STRIPED)
@@ -185,7 +189,7 @@ static void test_session_config(const char *dir, const char *img)
             images[0], img, dir);
     assert(fclose(f) == 0);
     assert(setenv("PS5WL_LKL_PART", "2", 1) == 0);
-    nops = 0;
+    nops = 0; direct_refused = 0;
     assert(ps5wl_session_boot_core(1024) == 0 && nops == 2);
     assert(boot_seen.root_disk == 1 && boot_seen.root_part == 2 && boot_seen.ndisks == 2);
     assert(boot_seen.disks[0].flags == LKL_BOOT_F_DISK_SWAP && boot_seen.disks[1].flags == LKL_BOOT_F_DISK_GROW);
@@ -193,6 +197,28 @@ static void test_session_config(const char *dir, const char *img)
     assert(boot_seen.ram_bytes == (960ULL << 20));
     assert(ps5wl_session_guest_ram_bytes(1024, &ram_bytes) == 0 && ram_bytes == boot_seen.ram_bytes);
     assert(unsetenv("PS5WL_LKL_PART") == 0);
+
+    /* Disk images open O_DIRECT (a filesystem that refuses it falls back to buffered and says so); `io.direct=0` and PS5WL_DISK_DIRECT=0 turn it off.  The command line is never touched. */
+    assert(!strstr(cmdline_seen, "page-cluster") && !strstr(cmdline_seen, "sysctl"));
+    assert(((disk_fl_seen[0] & O_DIRECT) != 0 && ((disk_fl_seen[1] & O_DIRECT) != 0)) || direct_refused > 0);
+    for (unsigned variant = 1; variant < 3; variant++) {
+        f = fopen(cfg, "w"); assert(f);
+        fprintf(f, "disk.0=%s:swap\ndisk.1=%s:grow\nroot.disk=1\nroot.part=1\nsock.dir=%s\n%s",
+                images[0], img, dir, variant == 1 ? "io.direct=0\n" : "");
+        assert(fclose(f) == 0);
+        if (variant == 2) assert(setenv("PS5WL_DISK_DIRECT", "0", 1) == 0);
+        nops = 0; direct_refused = 0;
+        assert(ps5wl_session_boot_core(1024) == 0 && nops == 2);
+        assert(!(disk_fl_seen[0] & O_DIRECT) && !(disk_fl_seen[1] & O_DIRECT) && direct_refused == 0);
+        if (variant == 2) assert(unsetenv("PS5WL_DISK_DIRECT") == 0);
+    }
+    f = fopen(cfg, "w"); assert(f);
+    fprintf(f, "disk.0=%s:swap\ndisk.1=%s:grow\nroot.disk=1\nroot.part=1\nsock.dir=%s\nio.direct=1\n", images[0], img, dir);
+    assert(fclose(f) == 0);
+    assert(setenv("PS5WL_DISK_DIRECT", "0", 1) == 0);        /* the environment wins over the config */
+    nops = 0;
+    assert(ps5wl_session_boot_core(1024) == 0 && !(disk_fl_seen[0] & O_DIRECT));
+    assert(unsetenv("PS5WL_DISK_DIRECT") == 0);
 
     f = fopen(cfg, "w"); assert(f);
     fprintf(f, "disk.0=%s\nsock.dir=%s\nnewroot=/newroot\n"

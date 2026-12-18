@@ -54,6 +54,11 @@
 #include "lkl_core_abi.h"
 #include "lkl_bridge_abi.h"
 
+/* FreeBSD ABI value; Linux host tests get the real one from <fcntl.h> (_GNU_SOURCE). */
+#ifndef O_DIRECT
+#define O_DIRECT 0x00010000
+#endif
+
 extern int ps5wl_core_ctl(unsigned op, void *args);            /* syscall(210, op, args): 0 or -errno (session_ps5.c) */
 /* Uses the compositor's existing log channel; these read-only queries never
  * change the native file descriptor or the guest root image. */
@@ -120,7 +125,8 @@ struct session_config {
     const char *opts, *fstype, *newroot, *sock_dir, *cmdline_extra;
     unsigned ndisks, nxmounts, root_disk, root_part, gpu_mib, ram_mib, slack_mib;
     unsigned lease_watchdog_ms;
-    int has_ram, has_slack;
+    int has_ram, has_slack, has_io_direct;
+    unsigned io_direct;
 };
 
 /* The app serializes BOOT; pointers into this file buffer live through it. */
@@ -312,6 +318,10 @@ static int config_line(struct session_config *c, char *line)
     if (!strcmp(key, "root.disk")) return config_uint(value, LKL_BOOT_MAX_DISKS - 1, &c->root_disk);
     if (!strcmp(key, "root.part")) return config_uint(value, 255, &c->root_part);
     if (!strcmp(key, "gpu.region_mib")) return config_uint(value, UINT_MAX, &c->gpu_mib);
+    if (!strcmp(key, "io.direct")) {
+        c->has_io_direct = 1;
+        return config_uint(value, 1, &c->io_direct);
+    }
     if (!strcmp(key, "boot.lease_watchdog_ms")) {
         if (config_uint(value, 3600000u, &c->lease_watchdog_ms)) return -EINVAL;
         return c->lease_watchdog_ms && c->lease_watchdog_ms < 50 ? -EINVAL : 0;
@@ -636,6 +646,28 @@ int ps5wl_session_guest_ram_bytes(unsigned donated_mib, uint64_t *ram_bytes)
     return e ? e : guest_ram_bytes(donated_mib, ram_bytes);
 }
 
+/* Guest disk images are opened O_DIRECT.  Sony's kernel honours it (kernel_1060.bin: vn_read/vn_write map f_flag O_DIRECT 0x10000 to IO_DIRECT 0x100 in the ioflag; BFS passes the ioflag to
+ * its buffer queue, which marks a buffer B_NOCACHE|B_RELBUF after a read copy, so clean pages of what the guest read are not kept).  Writes ignore the flag and stay in the buffer cache
+ * (the core bounds those, dev_blk_file.c file_trim_dirty).  BFS has no alignment or size rule on this path: it hands the in-block offset and length of the request to the same buffer queue
+ * (a request is cut at 64 KiB block boundaries, the first block from the request's own offset), so sub-block reads need no rounding.  Every
+ * read still gets a transient 64 KiB buffer (getblk -> allocbuf -> vm_page_grab), so a host that is out of pages can still make a read wait; what O_DIRECT removes is the cache the
+ * guest's own page cache duplicates, which grew by every byte the guest read (BL4 load: 2.2 GB in 217 s).  If the open is refused the file is opened buffered and the line says so;
+ * `io.direct=0` (session config) or PS5WL_DISK_DIRECT=0 turns it off. */
+static unsigned disk_direct = 1;
+
+static int open_disk(const char *path, int access)
+{
+    if (disk_direct) {
+        int fd = open(path, access | O_DIRECT);
+
+        if (fd >= 0)
+            return fd;
+        if (errno == EINVAL || errno == EOPNOTSUPP)          /* any other failure (ENOENT ...) is reported by the plain open below */
+            ps5wl_boot_disk_log("O_DIRECT open refused path=%s errno=%d; buffered", path, errno);
+    }
+    return open(path, access);
+}
+
 static int open_image(struct lkl_boot_disk *d, const char *img, unsigned flags, int root)
 {
     char underlying[256];
@@ -649,10 +681,10 @@ static int open_image(struct lkl_boot_disk *d, const char *img, unsigned flags, 
 #endif
     int direct_used = 0;
     struct stat st;
-    int disk = open(img, flags & LKL_BOOT_F_DISK_RO ? O_RDONLY : O_RDWR);
+    int disk = open_disk(img, flags & LKL_BOOT_F_DISK_RO ? O_RDONLY : O_RDWR);
     if (disk < 0 && !(flags & (LKL_BOOT_F_DISK_RO | LKL_BOOT_F_DISK_SWAP |
                               LKL_BOOT_F_DISK_GROW | LKL_BOOT_F_DISK_STRIPED))) {
-        disk = open(img, O_RDONLY);
+        disk = open_disk(img, O_RDONLY);
         flags |= LKL_BOOT_F_DISK_RO;
     }
     if (disk < 0)
@@ -841,6 +873,7 @@ int ps5wl_session_boot_core(unsigned donated_mib)
 
     if ((e = load_session_config()) != 0 || (e = guest_ram_bytes(donated_mib, &ram_bytes)) != 0)
         return e;
+    disk_direct = env_uint("PS5WL_DISK_DIRECT", config.has_io_direct ? config.io_direct : 1) != 0;
     int smp = boot_core_smp();
     if (smp < 0)
         return smp;
