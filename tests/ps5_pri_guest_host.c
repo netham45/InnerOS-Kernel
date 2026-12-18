@@ -200,6 +200,36 @@ int main(void)
             g_cur = k; lkl_core_host_ops.sleep_pri(6);                                  /* a better thread is not lent */
             CHECK(vec_ktask_of(k)->pri_slept == 0 && us(k, PS5_TD_PRIORITY) == 68);
             CHECK(ce.lent == ce.ended + ce.leaked);
+            /* the kernel undoes the lend of a holder (turnstile_unpend of a contested kernel mutex it owned: sched_unlend_prio puts the priority back to base and clears the flag) while it still holds the token:
+             * the next acquisition inside the hold lends again; one lend and one end in the accounting */
+            {
+                unsigned long long l0 = ce.lent, e0 = ce.ended, r0 = ce.relent, o0 = ce.over;
+                unsigned n1;
+                struct td *o = mk(740, 740, 740, 0, 1, 3);                          /* the kernel lends it a priority (740) that is worse than the ceiling */
+
+                *(void **)o = lock_a;
+                g_cur = h; lkl_core_host_ops.sleep_pri(6);
+                n1 = lend_n;
+                *(unsigned short *)((char *)h + PS5_TD_PRIORITY) = 759; *(unsigned *)((char *)h + PS5_TD_FLAGS) &= ~1u;
+                norder = 0;
+                lkl_core_host_ops.sleep_pri(6);
+                order[norder] = 0;
+                CHECK(strcmp(order, "LlU") == 0 && lend_n == n1 + 1 && us(h, PS5_TD_PRIORITY) == 710 && ce.relent == r0 + 1 && kt->pri_slept == 4u && ce.lent == l0 + 1);
+                norder = 0;
+                lkl_core_host_ops.sleep_pri(6);                                     /* at the ceiling again: lock-free */
+                CHECK(norder == 0 && ce.relent == r0 + 1);
+                *(unsigned short *)((char *)h + PS5_TD_PRIORITY) = 100;             /* the kernel lends a better priority: left alone */
+                lkl_core_host_ops.sleep_pri(6);
+                CHECK(norder == 0 && ce.relent == r0 + 1);
+                *(unsigned short *)((char *)h + PS5_TD_PRIORITY) = 710;
+                lkl_core_host_ops.sleep_pri(7);
+                CHECK(us(h, PS5_TD_PRIORITY) == 740 && kt->pri_slept == 0 && ce.ended == e0 + 1 && ce.lent == ce.ended + ce.leaked);
+                g_cur = o; lkl_core_host_ops.sleep_pri(6);                          /* a kernel lend worse than the ceiling is replaced by it, not a reason to skip */
+                CHECK(ce.over == o0 + 1 && us(o, PS5_TD_PRIORITY) == 710 && vec_ktask_of(o)->pri_slept == 4u);
+                lkl_core_host_ops.sleep_pri(7);
+                CHECK(vec_ktask_of(o)->pri_slept == 0 && ce.lent == ce.ended + ce.leaked);
+                free(o);
+            }
             lend_n = (unsigned)n_lend; unlent_n = (unsigned)n_unlend;                   /* the rescue checks below count from here */
             g_cur = a;
         }
@@ -527,17 +557,21 @@ int main(void)
         norder = 0;
         g_cur = k; lkl_core_host_ops.sleep_pri(1);                                      /* a kthread at 68: better */
         g_cur = c; lkl_core_host_ops.sleep_pri(1);                                      /* the 0x5a8 cap: refused */
-        g_cur = b; lkl_core_host_ops.sleep_pri(1);                                      /* the kernel lends to it: borrowed */
         g_cur = f; lkl_core_host_ops.sleep_pri(1);                                      /* not an endpoint: foreign */
         g_cur = NULL; lkl_core_host_ops.sleep_pri(1);
-        CHECK(norder == 0 && lend_n == 2 && ce.better == 2 && ce.refused == 1 && ce.borrowed == 1 && ce.foreign == 1);
+        CHECK(norder == 0 && lend_n == 2 && ce.better == 2 && ce.refused == 1 && ce.borrowed == 0 && ce.foreign == 1);
+        /* a thread the kernel lends a priority worse than the ceiling to (a 740 waiter on a mutex it owns) is lent over it; the end of the entry ends it */
+        g_cur = b; lkl_core_host_ops.sleep_pri(1);
+        CHECK(lend_n == 3 && ce.over == 1 && us(b, PS5_TD_PRIORITY) == 710 && vec_ktask_of(b)->pri_slept == (1u | 4u));
+        CHECK(hook(b, LKL_PRI_ROLE_LEAVE) == 0 && vec_ktask_of(b)->pri_slept == 0 && ce.ended == 2 && us(b, PS5_TD_PRIORITY) == 740);
         CHECK(vec_ktask_of(k)->pri_slept == 0 && vec_ktask_of(c)->pri_slept == 0 && vec_ktask_of(b)->pri_slept == 0);
+        norder = 0;
         CHECK(hook(k, LKL_PRI_ROLE_KTHREAD) == 0 && norder == 0);
         /* no thread keeps a lend: every sleep that lent is matched by exactly one end */
         CHECK(ce.lent == ce.ended + ce.leaked);
         ring[0] = 0;
         ps5_pri_dump();
-        CHECK(strstr(ring, "ps5: pri ceiling to=710 sleeps=") != NULL && strstr(ring, "lent=2 ended=1 leaked=1 better=2 refused=1 borrowed=1 foreign=1 leak_by_site=0/0/0/1") != NULL);
+        CHECK(strstr(ring, "ps5: pri ceiling to=710 sleeps=") != NULL && strstr(ring, "lent=3 ended=2 leaked=1 better=2 refused=1 borrowed=0 foreign=1 leak_by_site=0/0/0/1") != NULL);
         CHECK(strstr(ring, "ceiling=710") != NULL);
         CHECK(strstr(ring, "ps5: pri leak #1 tid=") != NULL && strstr(ring, " site=3\n") != NULL && strstr(ring, "ps5: pri leak #2 ") == NULL);       /* WHO leaked: the first leak's tid, comm and site, once */
         ring[0] = 0;

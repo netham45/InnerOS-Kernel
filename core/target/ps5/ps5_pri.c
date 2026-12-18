@@ -257,7 +257,7 @@ static struct { unsigned long long lent, ended, better, refused, borrowed, runni
 #define PS5_PRI_SITE_ACQUIRED 6
 #define PS5_PRI_SITE_RELEASED 7         /* the token was just RELEASED (kernel lkl_cpu_release: every put and blocked put): the thread's own lend ends and its priority is the one its mapping gives it */
 static void ceiling_end(void *td, int leaked);
-static struct { unsigned long long sleeps, acquired, lent, ended, leaked, better, refused, borrowed, foreign, leak_site[4]; } ce;
+static struct { unsigned long long sleeps, acquired, lent, ended, leaked, better, refused, borrowed, foreign, over, relent, leak_site[4]; } ce;
 /* The first leaks, WHO they were (tid + comm + site): the next entry of a thread found its own lend still set.  Written by the leaking thread (slot claimed with an atomic add), printed by the stats snapshot. */
 #define CE_LEAKS 6
 static struct { int tid; unsigned char site, ok; char name[16]; } ce_leak[CE_LEAKS];
@@ -270,6 +270,9 @@ ceiling_sleep(int site)
     void *td = lkl_host_curthread();
     struct lkl_ktask *kt;
     struct ps5_pri p;
+#ifdef LKL_SMP
+    int relent = 0;
+#endif
 
     if (site == PS5_PRI_SITE_RELEASED) {
         if (td != NULL)
@@ -279,13 +282,22 @@ ceiling_sleep(int site)
 #ifdef LKL_SMP
     if (site == PS5_PRI_SITE_ACQUIRED) {
         /* The token was just acquired (kernel lkl_cpu_enter: every acquisition, a sleep for it or not): the holder runs at the ceiling while it holds it.  This is the hot path of
-         * the lease, so the common outcomes leave without a lock, a counter or a host call: not a guest endpoint (kthread, carrier, ctl, any other thread), or already lent in this entry. */
+         * the lease, so the common outcomes leave without a lock, a counter or a host call: not a guest endpoint (kthread, carrier, ctl, any other thread), or lent in this entry and still at the ceiling.
+         * A thread lent in this entry whose priority is worse than the ceiling again lost its lend to the kernel (turnstile_unpend of a contested kernel mutex it owned calls sched_unlend_prio, which puts the
+         * priority back to base while the thread still holds the token: a nice-19 holder at 759 behind the 740 threads, the 04:43 hang): it takes the locked path below and is lent again. */
         if (td == NULL)
             return;
         kt = vec_ktask_of(td);
-        if (kt == NULL || __atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED))
+        if (kt == NULL)
             return;
-        __atomic_fetch_add(&ce.acquired, 1, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED)) {
+            if (!(__atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED) & 4u) ||
+                *(const volatile unsigned short *)((const volatile char *)td + PS5_TD_PRIORITY) <= (unsigned short)LKL_PRI_CEILING)
+                return;
+            relent = 1;
+        } else {
+            __atomic_fetch_add(&ce.acquired, 1, __ATOMIC_RELAXED);
+        }
     } else {
         __atomic_fetch_add(&ce.sleeps, 1, __ATOMIC_RELAXED);
         if (td == NULL)
@@ -314,6 +326,13 @@ ceiling_sleep(int site)
 #endif
     ps5_pri_read(td, &p);
 #ifdef LKL_SMP
+    if (relent) {
+        if (__atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED) && !((unsigned)p.flag >> 31) && p.pri > (unsigned)LKL_PRI_CEILING) {
+            sched_lend_fn(td, (unsigned)LKL_PRI_CEILING);            /* kt->pri_slept is already set: the one LEAVE / release still ends exactly one lend */
+            __atomic_fetch_add(&ce.relent, 1, __ATOMIC_RELAXED);
+        }
+        goto unlock;
+    }
     if (__atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED)) {
         __atomic_fetch_add(&ce.better, 1, __ATOMIC_RELAXED);
         goto unlock;
@@ -335,13 +354,10 @@ ceiling_sleep(int site)
         return;
 #endif
     }
-    if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT)) { /* the kernel lends to it right now: not ours to end */
-        __atomic_fetch_add(&ce.borrowed, 1, __ATOMIC_RELAXED);
-#ifdef LKL_SMP
-        goto unlock;
-#else
-        return;
-#endif
+    if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT)) {
+        /* The kernel lends to it right now, but a priority worse than the ceiling (a 740 waiter on a kernel mutex it owns: sched_lend_prio gave it 740).  The kernel's lend ends when it releases that mutex and
+         * the thread falls back to base (759 for nice 19) while it still holds the token, so this is NOT a reason to skip: the ceiling is strictly better and replaces it; the entry's end ends it. */
+        __atomic_fetch_add(&ce.over, 1, __ATOMIC_RELAXED);
     }
 #ifndef LKL_SMP
     kt = vec_ktask_of(td);
@@ -1124,7 +1140,7 @@ ps5_pri_dump(void)
 #if LKL_PRI_CEILING != 0
     lkl_printf("ps5: pri ceiling to=%d sleeps=%llu lent=%llu ended=%llu leaked=%llu better=%llu refused=%llu borrowed=%llu foreign=%llu leak_by_site=%llu/%llu/%llu/%llu\n", (int)LKL_PRI_CEILING, LU(ce.sleeps), LU(ce.lent), LU(ce.ended),
                LU(ce.leaked), LU(ce.better), LU(ce.refused), LU(ce.borrowed), LU(ce.foreign), LU(ce.leak_site[0]), LU(ce.leak_site[1]), LU(ce.leak_site[2]), LU(ce.leak_site[3]));
-    lkl_printf("ps5: pri ceiling acquired=%llu\n", LU(ce.acquired));            /* token acquisitions that lent (site 6); the rest of the lends are the lease sleeps' */
+    lkl_printf("ps5: pri ceiling acquired=%llu over=%llu relent=%llu\n", LU(ce.acquired), LU(ce.over), LU(ce.relent));   /* acquisitions that lent (site 6); of the lends, `over` replaced a kernel lend worse than the ceiling, `relent` re-lent a holder whose lend the kernel had undone (not counted in lent/ended) */
     ceiling_leaks_print("");
 #endif
 #if LKL_PRI_HALT_BOOST != 0

@@ -121,8 +121,10 @@ def lend(s, i, a, sched_sem=False):
 
 
 def lend_acquire(s, i, a):
-    """lkl_cpu_enter: the thread that just took the token lends itself (sleep_pri site 6); a no-op when already lent."""
-    if a.mutation == 'no_acquire_lend':
+    """lkl_cpu_enter: the thread that just took the token lends itself (sleep_pri site 6); a no-op when already lent.
+    --klent: the kernel is lending the thread a priority worse than the ceiling at that moment (a 740 waiter on a kernel mutex it owns, TD_FLAGS LENT set); the lend is made all the same (the kernel's
+    ends when it releases that mutex and the thread falls back to base while it still holds the token).  Mutation skip_klent: the old rule, a kernel-lent thread is left alone: HOLDER_NOT_RT."""
+    if a.mutation == 'no_acquire_lend' or (a.mutation == 'skip_klent' and getattr(a, 'klent', 0)):
         return
     if not s['thr'][i][2]:
         setthr(s, i, lent=1)
@@ -291,6 +293,7 @@ def main(argv):
     ap.add_argument('--spinners', type=int, default=2)
     ap.add_argument('--mutation', default='')
     ap.add_argument('--nice', type=int, default=0)
+    ap.add_argument('--klent', type=int, default=0)
     ap.add_argument('--selftest', action='store_true')
     a = ap.parse_args(argv)
     if a.selftest:
@@ -311,6 +314,18 @@ def main(argv):
                 print('  mutation %s: %s' % (m, got))
                 if got not in want:
                     bad += 1
+        for cfg in ((3, 2, 2, 2, 2), (4, 1, 3, 3, 2)):          # every acquisition finds the kernel lending a worse priority: the lend is still made; the old skip is caught
+            b = argparse.Namespace(threads=cfg[0], rounds=cfg[1], cpus=cfg[2], spinners=cfg[3], nice=cfg[4], klent=1, mutation='')
+            r, n = run(b)
+            print('clean klent threads=%d rounds=%d cpus=%d spinners=%d nice=%d: %s (%d states)' % (cfg + (r[0] if r else 'ok', n)))
+            if r:
+                bad += 1
+            b.mutation = 'skip_klent'
+            r, n = run(b)
+            got = r[0] if r else 'undetected'
+            print('  mutation skip_klent: %s' % got)
+            if got not in ('HOLDER_NOT_RT', 'STARVE'):
+                bad += 1
         print('{"test":"lease_pi_model","failures":%d}' % bad)
         return 1 if bad else 0
     r, n = run(a)
