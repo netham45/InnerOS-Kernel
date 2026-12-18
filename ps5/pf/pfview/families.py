@@ -362,6 +362,8 @@ heap-owner: | hostmem15 | key=ctx | live:g:B peak:g:B threads:g allocs:c
 heap-module: | hostmem15 | label | live:g:B blocks:g allocs:c
 heap-thread: | hostmem15 | key=slot | owner:g role:g live:g:B peak:g:B allocs:c xfree:c:B
 heap-site: | hostmem15 | key=rank | live:g:B blocks:g
+# common/bigheap (large blocks of the process heap in direct memory): chunks mapped, bytes mapped / live, fallbacks to the SDK allocator by reason
+heap-big: | hostmem15 | | chunks:g peak_chunks:g mapped:g:B live:g:B live_peak:g:B allocs:c frees:c maps:c unmaps:c map_failed:c fb_cap:c fb_headroom:c fb_busy:c fb_full:c cap:g:B reserve:g:B
 stderr: radv/ps5 submissions: window | radv10 | | count:i kwords:i claim_ms:i:ms copy_ms:i:ms flush_ms:i:ms agc_ms:i:ms suspend_ms:i:ms
 """
 

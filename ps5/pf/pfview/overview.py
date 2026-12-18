@@ -187,6 +187,10 @@ def host_heap_rows(agg, S, s_gauge):
                                layer='comp') for r in range(HEAP_RANKS)]))
     elif S.find_all('heap-thread:', ['live']):
         rows.append(Row('host heap by thread: largest six (text)', 'MiB', text_ranks('heap-thread:', 'thread', HEAP_RANKS)))
+    if S.find('heap-big:', 'mapped'):
+        rows.append(Row('host heap: large blocks in direct memory (mapped / live / peak)', 'MiB',
+                        [s_gauge('mapped', 'heap-big:', ['mapped'], MIB), s_gauge('live', 'heap-big:', ['live'], MIB),
+                         s_gauge('live peak', 'heap-big:', ['live_peak'], MIB)]))
     return rows
 
 
