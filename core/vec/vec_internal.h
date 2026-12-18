@@ -158,7 +158,12 @@ static inline void vec_sync_user_bases(void *pcb)
         u64 fsb;
         u32 lo, hi;
 
-        __asm__ volatile("rdfsbase %0" : "=r"(fsb));
+        /* FSBASE through its MSR, as Sony's own cpu_switch does (kernel 0x24baa8; the 10.60 image has no rdfsbase anywhere): RDMSR is valid at CPL0 whatever
+         * the CPU's CR4.FSGSBASE, whereas rdfsbase is #UD there.  The cached CR4 bit is one CPU's value read once; a CPU whose CR4 differs (the PS5 kernel never
+         * sets bit 16 itself) must not take a kernel #UD inside the trap path with interrupts off (the two 5.0 s double faults on pf86 and pf105: rip = the
+         * rdfsbase in lkl_vec_regs_from_tf, called from lkl_sv_trap). */
+        __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000100u));       /* MSR_FSBASE */
+        fsb = ((u64)hi << 32) | lo;
         FLD64(pcb, VK->pcb_pcb_fsbase) = fsb;
         __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000102u));       /* MSR_KGSBASE: the user's %gs base while in the kernel */
         FLD64(pcb, VK->pcb_pcb_gsbase) = ((u64)hi << 32) | lo;

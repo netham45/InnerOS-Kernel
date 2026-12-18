@@ -4,7 +4,8 @@
  * The poller (ps5_gpuhang_poll, called from the guest's timer programming next to ps5_panicdiag_poll in host_timer.c and from ps5_gpuhang_report) samples the command processor every 250 ms through the GPU's MMIO
  * window (the qword at kernel image offset 0x3a12538 holds its kernel VA).  When GRBM_STATUS.GUI_ACTIVE is set and CP_IB1_BASE/BUFSZ/OFFSET plus CP_RB0_RPTR have not moved for 1.5 s
  * it logs once: the CP/GRBM/SPI/GCVM-fault registers (`ps5: gpuhang regs ...`), every live shader wave (`ps5: gpuhang wave ...`, at most 48) and `ps5: gpuhang done n=...`.  It re-arms only
- * after the sampled values change.  Writes while the waves are read: GRBM_GFX_INDEX/SQ_IND_INDEX (GRBM_GFX_INDEX is restored to broadcast, 0xE0000000).
+ * after the sampled values change.  Writes while the waves are read: GRBM_GFX_INDEX/SQ_IND_INDEX, one wave slot at a time under the spin mutex (text+0x3a124a0) that every Sony GC register accessor takes, with
+ * GRBM_GFX_INDEX put back to broadcast (0xE0000000) before it is released, as Sony's own dbggc_wfdebug_read_sq_indirect_register does.  SQ_CMD and the DB_DEBUG read-modify-write take the same mutex.
  *
  * Soft recovery (amdgpu's gfx_v10_0_ring_soft_recovery driven by amdgpu_ring_soft_recovery, the first thing amdgpu_job_timedout tries): when the CP has not moved for 2 s the job on the graphics
  * ring -- the VMID of the context the ring is granted to, which must have a live wave in the dump -- gets SQ_CMD (kill, broadcast, CHECK_VMID) written repeatedly for at most 10 ms, ended by
@@ -38,6 +39,8 @@ void ps5_gpuhang_set_clock(ps5_u64 (*clock)(void));
 void ps5_gpuhang_set_mmio(ps5_u32 (*rd)(ps5_u64 va), void (*wr)(ps5_u64 va, ps5_u32 v));
 void ps5_gpuhang_set_va_min(ps5_u64 va_min);
 void ps5_gpuhang_set_ctx_reader(ps5_u64 (*rd)(ps5_u64 ctx));
+/* Host tests: replace the Sony spin mutex functions (default: __mtx_lock_spin_flags / __mtx_unlock_spin_flags of the 10.60 image on the GC register mutex; install checks their prologues). */
+void ps5_gpuhang_set_lock(void (*lock)(void), void (*unlock)(void));
 
 /* The golden check (DB_DEBUG.FORCE_MISS_IF_NOT_INFLIGHT, amdgpu's golden_settings_gc_10_1 and cyan_skillfish; Sony's table leaves it out): once, at the first poll sample with the GUI idle and
  * GRBM_GFX_INDEX in broadcast, ps5_gpuhang_poll logs the golden registers (`ps5: gpuhang golden ...`) and sets the bit by a read-modify-write of DB_DEBUG (abs. dword 0x260c) unless Sony's init already

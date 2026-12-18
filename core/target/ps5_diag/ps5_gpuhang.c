@@ -17,6 +17,10 @@ extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) GH
 #define GH_MMIO_BASE_OFF   0x3a12538ull       /* kernel image offset of the qword holding the MMIO window's kernel VA */
 #define GH_MMIO_BYTES      0x40000ull         /* every register below is inside the first 0x31000 bytes */
 #define GH_VA_MIN          0xffff800000000000ull
+#define GH_MTX_OFF         0x3a124a0ull       /* the spin mutex every Sony GC register accessor takes: rreg 0x9e5eb0, wreg 0x9e6d20, the banked/indirect ones (GRBM_GFX_INDEX 0x30800), ~80 sites 0x9e5659..0x9f6xxx */
+#define GH_MTX_LOCK_OFF    0x4ef3b0ull        /* __mtx_lock_spin_flags(mtx, opts, file, line) as Sony's accessors call it (opts = file = line = 0) */
+#define GH_MTX_UNLOCK_OFF  0x4ef760ull        /* __mtx_unlock_spin_flags(mtx, opts, file, line) */
+#define GH_FN_PROLOGUE     0xe5894855u        /* push %rbp; mov %rsp,%rbp: the first four bytes of both functions in the 10.60 image */
 
 /* Kernel statics of firmware 10.60 read by the heartbeat report (offsets from the kernel image base, from kernel_1060.bin: the gc driver's own debug dump "Dumping ACV info" at 0x3ebfd0,
  * gc_reset at 0x733120, own_gfx_ring at 0x90ce40, the GPU protection fault handler at 0x3723a0).  All of them lie inside the image, so no pointer from them is followed except the gc softc,
@@ -223,6 +227,29 @@ static ps5_u32 (*gh_rd32)(ps5_u64 va) = gh_rd_mmio;
 static void (*gh_wr32)(ps5_u64 va, ps5_u32 v) = gh_wr_mmio;
 static ps5_u64 (*gh_ctx_rd)(ps5_u64 ctx) = gh_rd_ctx_vmid;
 
+/* Sony serialises every GC register access with one spin mutex, so the GRBM_GFX_INDEX selection of a banked access (select, access, back to broadcast) is atomic against all of its other register
+ * traffic.  A sampler that writes GRBM_GFX_INDEX or SQ_CMD without that mutex lets a concurrent Sony write of a broadcast register land on the one selected SE/SA/WGP.  Host tests replace the pair. */
+typedef void (*gh_mtx_fn)(ps5_u64 mtx, int opts, const char *file, int line);
+
+static void gh_sony_lock(void)
+{
+    ((gh_mtx_fn)(unsigned long)(gh_text + GH_MTX_LOCK_OFF))(gh_text + GH_MTX_OFF, 0, 0, 0);
+}
+
+static void gh_sony_unlock(void)
+{
+    ((gh_mtx_fn)(unsigned long)(gh_text + GH_MTX_UNLOCK_OFF))(gh_text + GH_MTX_OFF, 0, 0, 0);
+}
+
+static void (*gh_lock)(void) = gh_sony_lock;
+static void (*gh_unlock)(void) = gh_sony_unlock;
+
+void ps5_gpuhang_set_lock(void (*lock)(void), void (*unlock)(void))
+{
+    gh_lock = lock ? lock : gh_sony_lock;
+    gh_unlock = unlock ? unlock : gh_sony_unlock;
+}
+
 void ps5_gpuhang_set_clock(ps5_u64 (*clock)(void))
 {
     gh_clock = clock ? clock : gh_now_tsc;
@@ -253,6 +280,11 @@ int ps5_gpuhang_install(const struct ps5_bases *b)
 {
     if (ps5_fw(PS5_FW_LOADER_PROFILE_FIRMWARE) != GH_FIRMWARE_1060) {
         lkl_printf("ps5: gpuhang: skipped (firmware %llx is not 10.60)\n", ps5_fw(PS5_FW_LOADER_PROFILE_FIRMWARE));
+        return 1;
+    }
+    if (gh_lock == gh_sony_lock && (*(const volatile ps5_u32 *)(unsigned long)(b->text + GH_MTX_LOCK_OFF) != GH_FN_PROLOGUE ||
+                                    *(const volatile ps5_u32 *)(unsigned long)(b->text + GH_MTX_UNLOCK_OFF) != GH_FN_PROLOGUE)) {
+        lkl_printf("ps5: gpuhang: skipped (the spin mutex functions are not where the 10.60 image has them)\n");
         return 1;
     }
     gh_text = b->text;
@@ -316,17 +348,34 @@ static void gh_golden(ps5_u64 base)
                gh_rd(base, R_SPI_WCL_CS0 + 2u), gh_rd(base, R_SPI_WCL_CS0 + 3u), gh_rd(base, R_SPI_WCL_CS0 + 4u), gh_rd(base, R_SPI_WCL_CS0 + 5u), gh_rd(base, R_SPI_WCL_CS0 + 6u),
                gh_rd(base, R_SPI_WCL_CS0 + 7u));
     gh_golden_done = 1;
-    if (db & DB_DEBUG_FORCE_MISS_IF_NOT_INFLIGHT) {
-        lkl_printf("ps5: gpuhang golden db_debug already has FORCE_MISS_IF_NOT_INFLIGHT\n");
-        return;
+    {
+        ps5_u32 idx;
+        int wrote = 0;
+
+        gh_lock();                                   /* the index check and the read-modify-write are one access sequence, under the mutex Sony's accessors take */
+        idx = gh_rd(base, R_GRBM_GFX_INDEX);
+        db = gh_rd(base, R_DB_DEBUG);
+        rb = db;
+        if (idx == GFX_INDEX_BROADCAST && !(db & DB_DEBUG_FORCE_MISS_IF_NOT_INFLIGHT)) {
+            gh_wr(base, R_DB_DEBUG, db | DB_DEBUG_FORCE_MISS_IF_NOT_INFLIGHT);
+            rb = gh_rd(base, R_DB_DEBUG);
+            wrote = 1;
+        }
+        gh_unlock();
+        if (idx != GFX_INDEX_BROADCAST) {
+            lkl_printf("ps5: gpuhang golden db_debug left alone: GRBM_GFX_INDEX=%x\n", idx);
+            return;
+        }
+        if (!wrote) {
+            lkl_printf("ps5: gpuhang golden db_debug already has FORCE_MISS_IF_NOT_INFLIGHT\n");
+            return;
+        }
+        if (rb & DB_DEBUG_FORCE_MISS_IF_NOT_INFLIGHT) {
+            gh_dbdbg_old = db;
+            gh_dbdbg_set = 1;
+        }
+        lkl_printf("ps5: gpuhang golden db_debug set old=%x new=%x read_back=%x%s\n", db, db | DB_DEBUG_FORCE_MISS_IF_NOT_INFLIGHT, rb, gh_dbdbg_set ? "" : " (not taken)");
     }
-    gh_wr(base, R_DB_DEBUG, db | DB_DEBUG_FORCE_MISS_IF_NOT_INFLIGHT);
-    rb = gh_rd(base, R_DB_DEBUG);
-    if (rb & DB_DEBUG_FORCE_MISS_IF_NOT_INFLIGHT) {
-        gh_dbdbg_old = db;
-        gh_dbdbg_set = 1;
-    }
-    lkl_printf("ps5: gpuhang golden db_debug set old=%x new=%x read_back=%x%s\n", db, db | DB_DEBUG_FORCE_MISS_IF_NOT_INFLIGHT, rb, gh_dbdbg_set ? "" : " (not taken)");
 }
 
 static void gh_golden_restore(void)
@@ -340,9 +389,19 @@ static void gh_golden_restore(void)
         if (spin > 1000000u)
             return;
     base = gh_mmio_base();
-    if (base != 0 && gh_rd(base, R_GRBM_GFX_INDEX) == GFX_INDEX_BROADCAST && (gh_rd(base, R_DB_DEBUG) & DB_DEBUG_FORCE_MISS_IF_NOT_INFLIGHT)) {
-        gh_wr(base, R_DB_DEBUG, gh_dbdbg_old);
-        lkl_printf("ps5: gpuhang golden db_debug restored to %x read_back=%x\n", gh_dbdbg_old, gh_rd(base, R_DB_DEBUG));
+    if (base != 0) {
+        ps5_u32 rb = 0;
+        int restored = 0;
+
+        gh_lock();
+        if (gh_rd(base, R_GRBM_GFX_INDEX) == GFX_INDEX_BROADCAST && (gh_rd(base, R_DB_DEBUG) & DB_DEBUG_FORCE_MISS_IF_NOT_INFLIGHT)) {
+            gh_wr(base, R_DB_DEBUG, gh_dbdbg_old);
+            rb = gh_rd(base, R_DB_DEBUG);
+            restored = 1;
+        }
+        gh_unlock();
+        if (restored)
+            lkl_printf("ps5: gpuhang golden db_debug restored to %x read_back=%x\n", gh_dbdbg_old, rb);
     }
     gh_dbdbg_set = 0;
     __atomic_store_n(&gh_busy, 0, __ATOMIC_RELEASE);
@@ -395,33 +454,43 @@ static void gh_dump_regs(ps5_u64 base, ps5_u32 seq, ps5_u64 stuck_tsc)
                gh_rd(base, R_TCP_UTCL0_STATUS), gh_rd(base, R_RMI_UTCL1_STATUS), gh_rd(base, R_GCVM_L2_STATUS), gh_rd(base, R_SQC_ICACHE_UTCL0), gh_rd(base, R_SQC_DCACHE_UTCL0));
 }
 
-static ps5_u64 gh_irq_save(void)
+/* One wave slot the way Sony's dbggc_wfdebug_read_sq_indirect_register does it (0x9bb060 -> the banked read at 0x9e6ec0): under the spin mutex every Sony GC register accessor takes, select the
+ * instance in GRBM_GFX_INDEX, read through SQ_IND_INDEX/SQ_IND_DATA, put GRBM_GFX_INDEX back to broadcast (0xE0000000), unlock.  The index is broadcast whenever the mutex is free, so no Sony
+ * access (a write of a broadcast register above all) lands on the one selected SE/SA/WGP, and the mutex's spinlock_enter keeps interrupts off on this CPU for the one slot.  @o is NULL for a
+ * slot whose registers are not kept.  Returns SQ_WAVE_STATUS; *@hw2 is set for a live wave. */
+static ps5_u32 gh_wave_slot(ps5_u64 base, ps5_u32 se, ps5_u32 sa, ps5_u32 inst, ps5_u32 w, struct gh_wave *o, ps5_u32 *hw2)
 {
-#ifdef PS5_HOST_TEST
-    return 0;
-#else
-    ps5_u64 f;
+    ps5_u32 status;
 
-    __asm__ volatile("pushfq; popq %0; cli" : "=r"(f) : : "memory");
-    return f;
-#endif
+    gh_lock();
+    gh_wr(base, R_GRBM_GFX_INDEX, (se << 16) | (sa << 8) | inst);
+    status = gh_wave_rd(base, w, W_STATUS);
+    if (gh_live(status)) {
+        *hw2 = gh_wave_rd(base, w, W_HW_ID2);
+        if (o) {
+            ps5_u32 r;
+
+            o->pc = ((ps5_u64)gh_wave_rd(base, w, W_PC_HI) << 32) | gh_wave_rd(base, w, W_PC_LO);
+            o->exec = ((ps5_u64)gh_wave_rd(base, w, W_EXEC_HI) << 32) | gh_wave_rd(base, w, W_EXEC_LO);
+            o->hw1 = gh_wave_rd(base, w, W_HW_ID1);
+            o->trapsts = gh_wave_rd(base, w, W_TRAPSTS);
+            o->ib_sts = gh_wave_rd(base, w, W_IB_STS);
+            o->ib_dbg1 = gh_wave_rd(base, w, W_IB_DBG1);
+            o->inst_dw0 = gh_wave_rd(base, w, W_INST_DW0);
+            o->m0 = gh_wave_rd(base, w, W_M0);
+            for (r = 0; r < GH_SGPRS; r++)
+                o->sgpr[r] = gh_wave_rd(base, w, 0x200u + r);   /* SQIND_WAVE_SGPRS_OFFSET: s<r> (M0 = 0x27c and EXEC = 0x27e above are s124 and s126) */
+        }
+    }
+    gh_wr(base, R_GRBM_GFX_INDEX, GFX_INDEX_BROADCAST);
+    gh_unlock();
+    return status;
 }
 
-static void gh_irq_restore(ps5_u64 f)
-{
-#ifdef PS5_HOST_TEST
-    (void)f;
-#else
-    __asm__ volatile("pushq %0; popfq" : : "r"(f) : "memory", "cc");
-#endif
-}
-
-/* Walk every SE/SA/WGP/SIMD/wave with interrupts off (GRBM_GFX_INDEX and SQ_IND_INDEX are global; nothing else on this CPU may touch them meanwhile), keep the first GH_MAX_LINES live waves,
- * restore GRBM_GFX_INDEX to broadcast, and only then print. */
+/* Walk every SE/SA/WGP/SIMD/wave one slot at a time (gh_wave_slot), keep the first GH_MAX_LINES live waves, and only then print (nothing is printed while the mutex is held). */
 static void gh_dump_waves(ps5_u64 base, ps5_u32 seq)
 {
-    ps5_u32 se, sa, wgp, simd, w, slots = 0, nonzero = 0, live = 0, kept = 0, i, hw2, vmids = 0;
-    const ps5_u64 flags = gh_irq_save();
+    ps5_u32 se, sa, wgp, simd, w, slots = 0, nonzero = 0, live = 0, kept = 0, i, hw2 = 0, vmids = 0;
 
     for (se = 0; se < GH_SE; se++)
         for (sa = 0; sa < GH_SA; sa++)
@@ -429,10 +498,9 @@ static void gh_dump_waves(ps5_u64 base, ps5_u32 seq)
                 for (simd = 0; simd < GH_SIMD; simd++) {
                     const ps5_u32 inst = (simd & 3u) | (wgp << 2);
 
-                    gh_wr(base, R_GRBM_GFX_INDEX, (se << 16) | (sa << 8) | inst);
                     for (w = 0; w < GH_WAVES; w++) {
-                        const ps5_u32 status = gh_wave_rd(base, w, W_STATUS);
-                        struct gh_wave *o;
+                        struct gh_wave *o = kept < GH_MAX_LINES ? &gh_waves[kept] : 0;
+                        const ps5_u32 status = gh_wave_slot(base, se, sa, inst, w, o, &hw2);
 
                         slots++;
                         if (status != 0)
@@ -440,36 +508,19 @@ static void gh_dump_waves(ps5_u64 base, ps5_u32 seq)
                         if (!gh_live(status))
                             continue;
                         live++;
-                        hw2 = gh_wave_rd(base, w, W_HW_ID2);
                         vmids |= 1u << HW_ID2_VM_ID(hw2);
-                        if (kept >= GH_MAX_LINES)
+                        if (!o)
                             continue;
-                        o = &gh_waves[kept++];
+                        kept++;
                         o->se = se;
                         o->sa = sa;
                         o->inst = inst;
                         o->w = w;
                         o->status = status;
-                        o->pc = ((ps5_u64)gh_wave_rd(base, w, W_PC_HI) << 32) | gh_wave_rd(base, w, W_PC_LO);
-                        o->exec = ((ps5_u64)gh_wave_rd(base, w, W_EXEC_HI) << 32) | gh_wave_rd(base, w, W_EXEC_LO);
-                        o->hw1 = gh_wave_rd(base, w, W_HW_ID1);
                         o->hw2 = hw2;
-                        o->trapsts = gh_wave_rd(base, w, W_TRAPSTS);
-                        o->ib_sts = gh_wave_rd(base, w, W_IB_STS);
-                        o->ib_dbg1 = gh_wave_rd(base, w, W_IB_DBG1);
-                        o->inst_dw0 = gh_wave_rd(base, w, W_INST_DW0);
-                        o->m0 = gh_wave_rd(base, w, W_M0);
-                        {
-                            ps5_u32 r;
-
-                            for (r = 0; r < GH_SGPRS; r++)
-                                o->sgpr[r] = gh_wave_rd(base, w, 0x200u + r);   /* SQIND_WAVE_SGPRS_OFFSET: s<r> (M0 = 0x27c and EXEC = 0x27e above are s124 and s126) */
-                        }
                     }
                 }
-    gh_wr(base, R_GRBM_GFX_INDEX, GFX_INDEX_BROADCAST);
     gh_live_vmids = vmids;
-    gh_irq_restore(flags);
     for (i = 0; i < kept; i++) {
         const struct gh_wave *o = &gh_waves[i];
 
@@ -540,11 +591,10 @@ static void gh_soft_recover(ps5_u64 base, ps5_u64 now)
     cmd = SQ_CMD_KILL_VMID(vmid);
     deadline = gh_clock() + GH_SOFT_BURST_TSC;
     do {
-        const ps5_u64 flags = gh_irq_save();
-
+        gh_lock();                                   /* the index put to broadcast and the SQ_CMD write are one sequence under Sony's GC register mutex */
         gh_wr(base, R_GRBM_GFX_INDEX, GFX_INDEX_BROADCAST);
         gh_wr(base, R_SQ_CMD, cmd);
-        gh_irq_restore(flags);
+        gh_unlock();
         kills++;
         gh_sample(base, &s);
         moved = !gh_same(&gh_prev, &s) || !(s.grbm & 0x80000000u);

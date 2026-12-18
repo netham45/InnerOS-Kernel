@@ -94,6 +94,11 @@ static unsigned nwlog;
 
 static int in_mmio(ps5_u64 va) { return va >= (uint64_t)(uintptr_t)mmio && va + 4 <= (uint64_t)(uintptr_t)mmio + sizeof(mmio) && (va & 3) == 0; }
 
+/* Sony's GC register mutex: every GRBM_GFX_INDEX / SQ_IND / SQ_CMD / DB_DEBUG access is made under it, and the index is broadcast whenever it is free. */
+static unsigned lock_depth, lock_count;
+static void lock_stub(void) { assert(lock_depth == 0); lock_depth = 1; lock_count++; }
+static void unlock_stub(void) { assert(lock_depth == 1); assert(gfx_index == 0xe0000000u); lock_depth = 0; }
+
 static ps5_u32 rd_stub(ps5_u64 va)
 {
     uint32_t reg;
@@ -101,6 +106,7 @@ static ps5_u32 rd_stub(ps5_u64 va)
     if (!in_mmio(va)) { reads_outside++; return 0xffffffffu; }
     reg = (uint32_t)((va - (uint64_t)(uintptr_t)mmio) / 4);
     if (reg == R_SQ_IND_DATA) {
+        assert(lock_depth == 1);
         uint32_t idx = mmio[R_SQ_IND_INDEX], wave = idx & 0x1f, r = idx >> 16, i;
         if (catch_all && r < 0x300) return slots[0].reg[r];
         for (i = 0; i < nslots; i++)
@@ -117,6 +123,7 @@ static void wr_stub(ps5_u64 va, ps5_u32 v)
     nwrites++;
     if (!in_mmio(va)) { writes_outside++; return; }
     reg = (uint32_t)((va - (uint64_t)(uintptr_t)mmio) / 4);
+    if (reg == R_GFX_INDEX || reg == R_SQ_IND_INDEX || reg == R_SQ_CMD || reg == 0x260cu) assert(lock_depth == 1);
     if (reg == R_GFX_INDEX) gfx_index = v;
     assert(nwlog < WRITE_LOG);
     wlog[nwlog].reg = reg; wlog[nwlog].v = v; nwlog++;
@@ -161,6 +168,7 @@ int main(void)
     ps5_gpuhang_set_clock(clock_stub);
     ps5_gpuhang_set_mmio(rd_stub, wr_stub);
     ps5_gpuhang_set_ctx_reader(ctx_stub);
+    ps5_gpuhang_set_lock(lock_stub, unlock_stub);
     ps5_gpuhang_set_golden(0);                                   /* the golden check is section 13's; the sections above count every register access */
     ps5_gpuhang_set_va_min(0x1000);                              /* the fake region is a user address; the default floor is checked below */
     assert(ps5_gpuhang_install(&b) == 0);
@@ -221,15 +229,20 @@ int main(void)
     /* wave order in the log: se0 first */
     assert(strstr(logbuf, "se=0 sa=0 inst=0") < strstr(logbuf, "se=1 sa=1 inst=19"));
 
-    /* select/restore order: the first write selects se0/sa0/inst0, the sequence of selects is se-major, sa, wgp, simd (inst = wgp<<2|simd), the last write restores broadcast */
+    /* select/restore order: one select per wave slot (the instance is re-selected under the mutex for each of the 20 slots), the sequence of selects is se-major, sa, wgp, simd (inst = wgp<<2|simd), every
+     * select is followed by the restore to broadcast before the mutex is released, the last write restores broadcast */
     {
         unsigned seen = 0;
         uint32_t expect[2 * 2 * 5 * 4], e = 0;
         uint32_t se, sa, wgp, simd;
         for (se = 0; se < 2; se++) for (sa = 0; sa < 2; sa++) for (wgp = 0; wgp < 5; wgp++) for (simd = 0; simd < 4; simd++) expect[e++] = (se << 16) | (sa << 8) | (wgp << 2) | simd;
         for (i = 0; i < nwlog; i++)
-            if (wlog[i].reg == R_GFX_INDEX && wlog[i].v != 0xe0000000u) { assert(seen < 80 && wlog[i].v == expect[seen]); seen++; }
-        assert(seen == 80);
+            if (wlog[i].reg == R_GFX_INDEX && wlog[i].v != 0xe0000000u) {
+                assert(seen < 1600 && wlog[i].v == expect[seen / 20]);
+                assert(i + 1 < nwlog && wlog[i + 1].reg == R_SQ_IND_INDEX);
+                seen++;
+            }
+        assert(seen == 1600);
         assert(wlog[0].reg == R_GFX_INDEX && wlog[0].v == 0);
         assert(wlog[nwlog - 1].reg == R_GFX_INDEX && wlog[nwlog - 1].v == 0xe0000000u);
         assert(gfx_index == 0xe0000000u);
@@ -586,6 +599,7 @@ int main(void)
         poll_at(60000);
         assert(nreads == r0);
     }
+    assert(lock_depth == 0 && lock_count > 100);                                                /* the wave walk locks once per slot, the kills and the DB_DEBUG sequences once each */
     printf("ps5_gpuhang_host ok\n");
     return 0;
 }
