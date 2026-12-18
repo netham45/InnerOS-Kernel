@@ -17,6 +17,7 @@
 #include "lkl_kabi.h"
 #include "lkl_mm.h"
 #include "pgown.h"
+#include "balloon_track.h"
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 
@@ -75,21 +76,8 @@ static struct {
     void (*donor_free)(void);
     void *dproc;                             /* the process whose DMAP-mode donation this is: its process_exit handler must be bound (see donor_bound) */
 } S;
-struct balloon_group {
-    ps5_u32 epoch;
-    ps5_u8 inflated;             /* one bit for each 4 KiB guest frame */
-    ps5_u8 lent;                 /* GPU has an exclusive, epoch-bound pin */
-    ps5_u32 next, prev;         /* intrusive list of GPU loans, indices + 1 */
-};
-static struct balloon_group *balloon;
+static struct bt bt;                                  /* the balloon's group tracker (core/dev/balloon_track.h); every access under lock() */
 static struct lkl_ram_frame *balloon_frames; /* exact frame table populated by the successful RAM claim */
-static ps5_u64 balloon_groups;
-static ps5_u32 balloon_epoch;
-static unsigned balloon_lent;
-static ps5_u64 balloon_cursor;
-static ps5_u32 balloon_loan_head;
-static unsigned balloon_draining;
-static unsigned balloon_inflated_pages;               /* 4 KiB pages the guest's balloon holds right now (all groups, whole or partial); held-but-unlent = this - 4 * balloon_lent */
 /* RAMMAP / balloon gauges (metrics R1): the ctl path only, relaxed adds.  Refusals by errno class, high-water marks and window open/close counts survive until the core is unloaded. */
 static ps5_u64 g_hw_bytes, g_ref_nomem, g_ref_busy, g_win_open, g_win_close;
 static ps5_u32 g_hw_slots;
@@ -599,7 +587,7 @@ int ps5_ram_return(void)
     xlock();                            /* exclude a RAMMAP MAP / window operation while the donation table is judged */
 #endif
     lock();
-    if (S.taken != 0 || balloon_lent != 0 || dmap_wb_switched() != 0 || ps5_ptres_active() || ps5_ram_exports_live() != 0) {
+    if (S.taken != 0 || bt.lent != 0 || dmap_wb_switched() != 0 || ps5_ptres_active() || ps5_ram_exports_live() != 0) {
         e = E_BUSY;
     } else {
         S.n = 0;
@@ -659,29 +647,16 @@ int ps5_ram_balloon_available(void)
     int available;
 
     lock();
-    available = S.taken != 0 && balloon != 0 && balloon_frames != 0;
+    available = S.taken != 0 && bt.g != 0 && balloon_frames != 0;
     unlock();
     return available;
 }
 
-static int balloon_page_check_locked(ps5_u64 frame_index, int inflate)
+static int balloon_check_locked(ps5_u64 frame_index, int inflate)
 {
-    struct balloon_group *g;
-    ps5_u8 mask;
-
-    if (inflate != 0 && inflate != 1)
+    if ((inflate != 0 && inflate != 1) || S.taken == 0 || frame_index >= S.taken / PS5_SLOT_BYTES)
         return E_INVAL;
-    if (S.taken == 0 || frame_index >= S.taken / PS5_SLOT_BYTES)
-        return E_INVAL;
-    if (balloon == 0)
-        return E_NOTSUP; /* no authenticated SDK allocation backs this guest */
-    g = &balloon[frame_index / 4];
-    mask = (ps5_u8)(1u << (frame_index & 3));
-    if (inflate)
-        return (g->inflated & mask) ? E_EXIST : 0;
-    if (!(g->inflated & mask))
-        return E_INVAL;
-    return g->lent ? E_BUSY : 0;
+    return bt_page_check(&bt, frame_index, inflate);
 }
 
 int ps5_ram_balloon_check(ps5_u64 frame_index, int inflate)
@@ -689,7 +664,7 @@ int ps5_ram_balloon_check(ps5_u64 frame_index, int inflate)
     int result;
 
     lock();
-    result = balloon_page_check_locked(frame_index, inflate);
+    result = balloon_check_locked(frame_index, inflate);
     unlock();
     return result;
 }
@@ -699,15 +674,13 @@ int ps5_ram_balloon_page(ps5_u64 frame_index, int inflate)
     int result;
 
     lock();
-    result = balloon_page_check_locked(frame_index, inflate);
+    result = balloon_check_locked(frame_index, inflate);
     if (result == 0) {
-        struct balloon_group *g = &balloon[frame_index / 4];
-        ps5_u8 bit = (ps5_u8)(1u << (frame_index & 3));
+        ps5_u64 sdk, pa;
+        /* A group on a non-SDK run is counted but never queued for a loan. */
+        const int lendable = inflate != 0 && sdk_lookup_locked((frame_index & ~(ps5_u64)3) * PS5_SLOT_BYTES, &sdk, &pa) == 0;
 
-        if (inflate)
-            g->inflated |= bit, balloon_inflated_pages++;
-        else
-            g->inflated &= (ps5_u8)~bit, balloon_inflated_pages--;
+        result = bt_page(&bt, frame_index, inflate, lendable);
     }
     unlock();
     return result;
@@ -716,7 +689,7 @@ int ps5_ram_balloon_page(ps5_u64 frame_index, int inflate)
 void ps5_ram_balloon_quiesce_begin(void)
 {
     lock();
-    balloon_draining = 1;
+    bt.draining = 1;
     unlock();
 }
 void lkl_target_ram_quiesce_begin(void)
@@ -728,39 +701,18 @@ void lkl_target_ram_quiesce_begin(void)
 int ps5_ram_balloon_get(ps5_u64 requested_off, ps5_u64 *guest_off, ps5_u64 *epoch,
                         ps5_u64 *sdk_offset, ps5_u64 *pa)
 {
-    ps5_u64 i, start, count, chosen = ~(ps5_u64)0;
+    ps5_u64 chosen = 0;
     int result = E_BUSY;
 
     if (guest_off == 0 || epoch == 0 || sdk_offset == 0 || pa == 0 ||
         (requested_off != ~(ps5_u64)0 && (requested_off & (PS5_GROUP_BYTES - 1)) != 0))
         return E_INVAL;
     lock();
-    count = balloon_groups;
-    start = requested_off == ~(ps5_u64)0 ? balloon_cursor : requested_off / PS5_GROUP_BYTES;
-    if (!balloon_draining && balloon != 0 && count != 0 && start < count) {
-        ps5_u64 tries = requested_off == ~(ps5_u64)0 ? count : 1;
-        for (i = 0; i < tries; i++) {
-            ps5_u64 at = (start + i) % count;
-            if (balloon[at].inflated == 15 && !balloon[at].lent &&
-                sdk_lookup_locked(at * PS5_GROUP_BYTES, sdk_offset, pa) == 0) {
-                chosen = at;
-                break;
-            }
-        }
-    }
-    if (chosen != ~(ps5_u64)0 && balloon_epoch != 0xffffffffu) {
-        struct balloon_group *g = &balloon[chosen];
-        g->lent = 1;
-        g->epoch = ++balloon_epoch; /* never recycle an epoch within this core */
-        g->next = balloon_loan_head;
-        g->prev = 0;
-        if (balloon_loan_head != 0)
-            balloon[balloon_loan_head - 1].prev = (ps5_u32)chosen + 1;
-        balloon_loan_head = (ps5_u32)chosen + 1;
-        balloon_lent++;
-        balloon_cursor = chosen + 1 == count ? 0 : chosen + 1;
+    /* The oldest complete group: Linux deflates the newest pages first (balloon_track.h). */
+    if (bt_pick(&bt, requested_off == ~(ps5_u64)0 ? ~(ps5_u64)0 : requested_off / PS5_GROUP_BYTES, &chosen) == 0 &&
+        sdk_lookup_locked(chosen * PS5_GROUP_BYTES, sdk_offset, pa) == 0) {
+        *epoch = bt_lend(&bt, chosen);
         *guest_off = chosen * PS5_GROUP_BYTES;
-        *epoch = g->epoch;
         result = 0;
     }
     unlock();
@@ -777,22 +729,10 @@ int ps5_ram_balloon_put(ps5_u64 guest_off, ps5_u64 epoch)
     if ((guest_off & (PS5_GROUP_BYTES - 1)) != 0 || epoch == 0 || epoch > 0xffffffffu)
         return E_INVAL;
     lock();
-    if (balloon != 0 && guest_off / PS5_GROUP_BYTES < balloon_groups) {
-        struct balloon_group *g = &balloon[guest_off / PS5_GROUP_BYTES];
-        if (g->lent && g->epoch == epoch) {
-            if (g->prev != 0)
-                balloon[g->prev - 1].next = g->next;
-            else
-                balloon_loan_head = g->next;
-            if (g->next != 0)
-                balloon[g->next - 1].prev = g->prev;
-            g->next = g->prev = 0;
-            g->lent = 0;
-            balloon_lent--;
-            if (sdk_lookup_locked(guest_off, &lent_sdk, &lent_pa) != 0)
-                lent_pa = 0;
-            result = 0;
-        }
+    if (bt_put(&bt, guest_off / PS5_GROUP_BYTES, epoch) == 0) {
+        if (sdk_lookup_locked(guest_off, &lent_sdk, &lent_pa) != 0)
+            lent_pa = 0;
+        result = 0;
     }
     unlock();
     if (result == 0 && lent_pa != 0)
@@ -805,10 +745,20 @@ ps5_u64 ps5_ram_balloon_reclaim_off(void)
     ps5_u64 off;
 
     lock();
-    off = balloon_loan_head == 0 ? ~(ps5_u64)0 :
-          ((ps5_u64)balloon_loan_head - 1) * PS5_GROUP_BYTES;
+    off = bt_reclaim_off(&bt);
     unlock();
     return off;
+}
+
+/* The smallest balloon size (4 KiB pages) a shrink may ask the guest for without it reaching a lent page. */
+ps5_u64 ps5_ram_balloon_floor(void)
+{
+    ps5_u64 floor;
+
+    lock();
+    floor = bt_floor(&bt);
+    unlock();
+    return floor;
 }
 
 unsigned ps5_ram_balloon_lent_count(void)
@@ -816,7 +766,7 @@ unsigned ps5_ram_balloon_lent_count(void)
     unsigned count;
 
     lock();
-    count = balloon_lent;
+    count = bt.lent;
     unlock();
     return count;
 }
@@ -864,7 +814,7 @@ int lkl_target_ram_take(unsigned long bytes, struct lkl_ram_frame *f, unsigned l
 {
     ps5_u64 want = ((ps5_u64)bytes + PS5_GROUP_BYTES - 1) & ~(PS5_GROUP_BYTES - 1), left, i;
     const ps5_u64 groups = want / PS5_GROUP_BYTES;
-    struct balloon_group *fresh = 0;
+    struct bt_group *fresh = 0;
     int sdk_needed;
     unsigned r;
 
@@ -879,12 +829,8 @@ int lkl_target_ram_take(unsigned long bytes, struct lkl_ram_frame *f, unsigned l
         fresh = lkl_core_host_ops.mem_alloc(groups * sizeof(*fresh));
         if (fresh == 0)
             return -1;
-        for (i = 0; i < groups; i++) {
-            fresh[i].epoch = 0;
-            fresh[i].inflated = fresh[i].lent = 0;
-            fresh[i].next = fresh[i].prev = 0;
-        }
-        balloon_inflated_pages = 0;
+        for (i = 0; i < groups; i++)
+            bt_group_clear(&fresh[i]);
     }
 #ifdef LKL_SMP
     xlock();
@@ -898,7 +844,7 @@ int lkl_target_ram_take(unsigned long bytes, struct lkl_ram_frame *f, unsigned l
     lock();
     for (r = 0; r < S.n && !S.sdk[r].valid; r++)
         ;
-    if (S.taken != 0 || balloon != 0 || (r != S.n) != sdk_needed ||
+    if (S.taken != 0 || bt.g != 0 || (r != S.n) != sdk_needed ||
         want > S.total || (ps5_u64)nframes * PS5_SLOT_BYTES != want || f == 0) {
         unlock();
 #ifdef LKL_SMP
@@ -908,9 +854,7 @@ int lkl_target_ram_take(unsigned long bytes, struct lkl_ram_frame *f, unsigned l
             lkl_core_host_ops.mem_free(fresh);
         return -1;
     }
-    balloon = fresh;
-    balloon_groups = fresh != 0 ? groups : 0;
-    balloon_draining = 0;
+    bt_start(&bt, fresh, groups);
 #ifdef LKL_SMP
     /* Publishing taken freezes the run table until BOOT gives it back.
      * Filling millions of frames does not need the spin or export lock. */
@@ -1407,22 +1351,17 @@ int lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva)
 
 int lkl_target_ram_give_back(void)
 {
-    struct balloon_group *old;
+    struct bt_group *old;
 
     lock();
-    if (balloon_lent != 0) {
+    if (bt.lent != 0) {
         unlock();
         return E_BUSY;
     }
     S.taken = 0;
-    old = balloon;
-    balloon = 0;
+    old = bt.g;
+    bt_stop(&bt);
     balloon_frames = 0;
-    balloon_groups = 0;
-    balloon_cursor = 0;
-    balloon_loan_head = 0;
-    balloon_inflated_pages = 0;
-    balloon_draining = 1;
     unlock();
     if (old != 0)
         lkl_core_host_ops.mem_free(old);
@@ -1555,7 +1494,7 @@ static int ram_arena_step(unsigned step)
     case LKL_RAM_ARENA_UNMAP:
         if (!AR.mapped)
             return E_INVAL;
-        if (balloon_lent != 0)
+        if (bt.lent != 0)
             return E_BUSY;
         lkl_target_ram_unmap(AR.base, AR.bytes);
         kleaf_forget();                                   /* every leaf is restored (kleaf_remove): the saved page-table pages are no longer needed, and the kva_free below hands the range back */
@@ -2032,9 +1971,9 @@ void ps5_ram_gauges_get(struct ps5_ram_gauges *g)
     ps5_ram_window_totals(&nw, 0);
     ps5_dmem_totals(&db, &np, &ds);
     lock();
-    held = balloon_inflated_pages > 4u * balloon_lent ? balloon_inflated_pages - 4u * balloon_lent : 0;
-    g->balloon_inflated = balloon_inflated_pages;
-    g->balloon_lent_pages = 4u * balloon_lent;
+    held = bt.inflated_pages > 4u * bt.lent ? bt.inflated_pages - 4u * bt.lent : 0;
+    g->balloon_inflated = bt.inflated_pages;
+    g->balloon_lent_pages = 4u * bt.lent;
     g->balloon_held_unlent = held;
     unlock();
     g->map_bytes = xb;

@@ -22,6 +22,9 @@
 #include "lkl_balloon.h"
 #include "ps5_ram.h"
 #endif
+#if LKL_CORE_TEST
+#include "lkl_balloon.h"
+#endif
 #include "lkl_fault.h"
 #include "lkl_mm.h"
 #include "lkl_net.h"
@@ -80,10 +83,15 @@ static int balloon_owner_bound(void *ctx, void *td)
     (void)ctx;
     return ps5_ram_balloon_bound(td);
 }
+static lkl_u64 balloon_owner_floor(void *ctx)
+{
+    (void)ctx;
+    return ps5_ram_balloon_floor();
+}
 static const struct lkl_balloon_owner ps5_balloon_owner = {
     .check = balloon_owner_check, .page = balloon_owner_page,
     .get = balloon_owner_get, .put = balloon_owner_put,
-    .bound = balloon_owner_bound,
+    .bound = balloon_owner_bound, .floor = balloon_owner_floor,
 };
 #endif
 
@@ -624,6 +632,15 @@ static int teardown_once(lkl_u32 timeout_ms)
         if (ps5_ram_balloon_lent_count() != 0) {
             TEARDOWN_BUSY("gpu-balloon", ps5_ram_balloon_lent_count(), 0);
             return LKL_EBUSY; /* gpud retires/unmaps and PUTs before device shutdown */
+        }
+    }
+#elif LKL_CORE_TEST
+    if (lkl_ld32(&lkl_keep.host_up)) {
+        const lkl_u32 lent = lkl_dev_balloon_test_quiesce();
+
+        if (lent != 0) {
+            TEARDOWN_BUSY("gpu-balloon", lent, 0);
+            return LKL_EBUSY;     /* the test controller PUTs before device shutdown, as gpud does */
         }
     }
 #endif
@@ -1484,8 +1501,7 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     /* After the disks: rootfs.c finds disk N at virtio-mmio.N (vd<a+N>). */
 #if LKL_TARGET_RAM_DONATION
     /* Only retained donated RAM has authenticated SDK allocation offsets.
-     * The device binds stock Linux; GPU GET remains capability-gated until
-     * the native GPU map/revoke proof succeeds. */
+     * The device binds stock Linux; gpud's GET lends 16 KiB groups. */
     {
         struct ps5_ram_stats ram_stats;
         ps5_ram_stats_get(&ram_stats);
@@ -1494,6 +1510,28 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
             e = lkl_dev_balloon_add(&ps5_balloon_owner, lkl_ram_nframes, (int *)0);
             if (e)
                 goto early_teardown;
+        }
+    }
+#elif LKL_CORE_TEST
+    /* Test blobs without donated RAM (the FreeBSD VM tier): `lkl_balloon_test=1` (or `=nofloor`: no deflate floor) on the BOOT command line adds the balloon over plain
+     * guest RAM (core/dev/dev_balloon.c test owner).  Linux ignores the unknown option. */
+    {
+        static const char opt[] = "lkl_balloon_test=";
+        unsigned k;
+
+        for (k = 0; ucmd[k]; k++) {
+            if ((k == 0 || ucmd[k - 1] == ' ' || ucmd[k - 1] == '\t') && lkl_equal(ucmd + k, opt, sizeof(opt) - 1)) {
+                const char *v = ucmd + k + sizeof(opt) - 1;
+                const int no_floor = lkl_equal(v, "nofloor", 7);
+                const char end = no_floor ? v[7] : (v[0] == '1' ? v[1] : 'x');
+
+                if (end == 0 || end == ' ' || end == '\t') {
+                    e = lkl_dev_balloon_add_test(lkl_ram_nframes, no_floor, (int *)0);
+                    if (e)
+                        goto early_teardown;
+                    break;
+                }
+            }
         }
     }
 #endif
@@ -1934,6 +1972,26 @@ int lkl_core_halt(void *td, lkl_u32 timeout_ms)
     lkl_u64 start_ns = lkl_core_host_ops.time ? lkl_core_host_ops.time() : 0;
     int e, linux_halt;
 
+    /* A loan out is refused BEFORE the state changes: the controller (gpud: retire, unmap, PUT) retries HALT afterwards.  A refusal after the CAS would leave the core
+     * HALTING, which no later HALT continues. */
+#if LKL_TARGET_RAM_DONATION
+    if (lkl_ld32(&lkl_keep.host_up) && lkl_ld32(&lkl_keep.state) == LKL_STATE_RUNNING) {
+        ps5_ram_balloon_quiesce_begin();
+        if (ps5_ram_balloon_lent_count() != 0) {
+            TEARDOWN_BUSY("gpu-balloon", ps5_ram_balloon_lent_count(), 0);
+            return LKL_EBUSY;
+        }
+    }
+#elif LKL_CORE_TEST
+    if (lkl_ld32(&lkl_keep.host_up) && lkl_ld32(&lkl_keep.state) == LKL_STATE_RUNNING) {
+        const lkl_u32 lent = lkl_dev_balloon_test_quiesce();
+
+        if (lent != 0) {
+            TEARDOWN_BUSY("gpu-balloon", lent, 0);
+            return LKL_EBUSY;
+        }
+    }
+#endif
     if (!lkl_state_cas(LKL_STATE_RUNNING, LKL_STATE_HALTING))
         return LKL_EBUSY;
     lkl_core_ctl_lease_arm(0);          /* the hooks point into this blob: gone before Linux is stopped */

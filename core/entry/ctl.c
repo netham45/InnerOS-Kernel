@@ -269,7 +269,7 @@ static int op_balloon(void *td, void *arg, unsigned cf)
     struct lkl_ctl_balloon_args a;
     int e;
 
-    if (!LKL_TARGET_RAM_DONATION)
+    if (!LKL_TARGET_RAM_DONATION && !LKL_CORE_TEST)   /* test blobs: the VM tier's test owner (core/dev/dev_balloon.c) */
         return LKL_ENOSYS;
     e = get_args(cf, arg, &a, sizeof(a));
     if (e)

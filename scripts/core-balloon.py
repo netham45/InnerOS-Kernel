@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""virtio-balloon on a native FreeBSD tier with the REAL guest kernel (docs/PS5_GPU_BALLOON.md): the stock Linux driver bound to the core's balloon device, driven end to end.
+
+A TEST-ONLY blob (`core/build/private.py --name N --core-test 1`; the guest kernel carries CONFIG_VIRTIO_BALLOON from config/lkl-systemd.config) adds the device when the BOOT
+command line has `lkl_balloon_test=1` (core/dev/dev_balloon.c test owner: the same tracker, floor and guest-pressure worker as the PS5 owner, over plain guest RAM; every page the
+guest gives away is filled with a pattern and re-verified on deflate, GET and PUT, so a guest write into the balloon is counted and logged as `core: balloon test: frame N changed`).
+`lklctl balloon ...` plays gpud.  Two boots of the Ubuntu guest with the fixture PID 1:
+
+  boot 1 (floor on)
+    bl-info        the balloon code is in the guest kernel and the driver bound the device
+    bl-inflate     TARGET -> the guest's balloon reaches it (the stock driver inflates 4 KiB pages; time recorded); no page of it was written by the guest
+    bl-lend        GET 16 KiB groups, hold, PUT every one: complete groups exist (dust measured), the guest never wrote into a lent page
+    bl-floor       with groups on loan a shrink to 0 is clamped to the floor, the guest deflates down to it, no deflate is left blocked on a lent group, the loans return clean
+    bl-pressure    a guest memory hog (integrity-checked) squeezes the guest: the core's worker lowers the target by itself, the guest is not OOM-killed, nothing is corrupt
+  boot 2 (lkl_balloon_test=nofloor: the owner reports no floor)
+    bl-blocked     a shrink below a lent group: the guest's deflate waits (QUERY names the group) and completes only after the PUT
+    bl-halt-lent   HALT with a loan out is refused (EBUSY) and goes through after the PUT
+
+Everything lands in the JSONL ledger.  NOT release evidence on its own: the blob is test-only and the tier is a VM.
+
+  python3 scripts/core-balloon.py --slot N --tier 14 --blob build/<private>/lkl-core.bin --ram-mib 1536 --output artifacts/balloon-<tier>.jsonl
+"""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('core_smoke_base', ROOT / 'scripts/core-smoke.py')
+base = importlib.util.module_from_spec(spec)
+sys.modules['core_smoke_base'] = base
+spec.loader.exec_module(base)
+common = base.common
+
+U64_MAX = 2 ** 64 - 1
+# The guest's hung-task report for its idle host1 / lkl-launcher kernel threads (every 5 s from ~10 s uptime) is not a balloon event: only an OOM, a crash or a balloon driver complaint is.
+BAD_KERNEL = re.compile(r'(?i)(Out of memory|oom-kill|Oops|BUG:|WARNING: CPU|Kernel panic|general protection|virtio_balloon.*(fail|error|bad)|balloon.*invalid)')
+CORRUPT = re.compile(r'core: balloon test: frame \d+ changed')
+
+
+class Balloon(base.Smoke):
+    def __init__(self):
+        common.Qualification.__init__(self, 'balloon')
+        self.profile = 'full'
+        self.scratch = None
+        self.root_copy = None
+        self.mode = '1'
+
+    def boot_fixture_init(self):
+        self.args.cmdline = (self.args.cmdline + ' lkl_balloon_test=' + self.mode).strip()
+        super().boot_fixture_init()
+
+    # ---- helpers --------------------------------------------------------------------------------------------------------------------------------------------------
+    def balloon_rows(self, step, *argv, required=True):
+        rows = self.control(step, 'balloon', *argv, required=required)
+        return [r for r in rows if r.get('operation') == 'balloon']
+
+    def query(self, label):
+        rows = self.balloon_rows('bl-query-' + label, 'query')
+        row = rows[-1] if rows else None
+        self.emit(dict(kind='balloon-query', label=label, row=row))
+        return row
+
+    def probe(self, label, *argv, wait=True):
+        mark = len(self.console_text)
+        pid = self.spawn('bl-' + label, '/mnt/fixtures/balloon_probe-linux', *argv)
+        if not wait:
+            return pid, mark
+        row = self.wait('bl-' + label + '-wait', pid, expected_status=None)
+        return row, self.console_text[mark:]
+
+    def script(self, step, text, limit=300):
+        """A FreeBSD sh script on the VM (the controller side: several lklctl calls, some in the background)."""
+        row = self.run(step, 'sh -c ' + shlex.quote(text), limit, required=False)
+        return row, [r for r in common.objects(row.get('stdout', '')) if r.get('operation') == 'balloon']
+
+    def log_clean(self, label):
+        log = self.logs('bl-log-' + label)
+        bad = [line for line in log.splitlines() if BAD_KERNEL.search(line)]
+        self.check('bl-kernel-log-clean-' + label, not bad, bad[:12])
+        corrupt = [line for line in log.splitlines() if CORRUPT.search(line)]
+        self.check('bl-no-guest-write-into-balloon-' + label, not corrupt, corrupt[:8])
+        return log
+
+
+def boot1(q):
+    ram = q.args.ram_mib
+    ctl = shlex.quote(q.ctl_path)
+    cap_pages = ram * 256 // 4                       # the core's cap: 25 % of RAM in 4 KiB pages
+    inflate_pages = min(8192, cap_pages)
+
+    def info():
+        row, out = q.probe('info', 'info')
+        rows = [r for r in common.objects(out) if r.get('fixture') == 'balloon_probe' and r.get('event') == 'info']
+        q.check('bl-info-balloon-in-kernel', row.get('status') == 0 and rows and rows[-1].get('vmstat_balloon') == 1, dict(status=row.get('status'), rows=rows, out=out[-600:]))
+        q.info0 = rows[-1] if rows else {}
+    q.gate('bl-info', info)
+
+    def inflate():
+        started = time.monotonic()
+        rows = q.balloon_rows('bl-inflate-target', 'target', str(inflate_pages))
+        q.check('bl-inflate-target-accepted', rows and rows[-1].get('errno') == 0 and rows[-1].get('target') == inflate_pages, rows)
+        rows = q.balloon_rows('bl-inflate-wait', 'wait-actual-ge', str(inflate_pages), '60000', required=False)
+        seconds = time.monotonic() - started
+        q.emit(dict(kind='balloon-timing', what='inflate', pages=inflate_pages, seconds=seconds))
+        q.check('bl-inflate-reached', rows and rows[-1].get('action') == 'wait-ok', rows)
+        row, out = q.probe('info2', 'info')
+        info2 = next((r for r in common.objects(out) if r.get('event') == 'info'), {})
+        q.check('bl-inflate-vmstat', info2.get('balloon_inflate', 0) >= inflate_pages, info2)
+        q.check('bl-inflate-no-migration', info2.get('balloon_migrate', 0) == 0, info2)
+        q.log_clean('inflate')
+    q.gate('bl-inflate', inflate)
+
+    def lend():
+        row, rows = q.script('bl-lend', f'{ctl} balloon lend 200 1500', 120)
+        got = next((r for r in rows if r.get('action') == 'lend-got'), {})
+        put = next((r for r in rows if r.get('action') == 'lend-put'), {})
+        q.emit(dict(kind='balloon-lend', got=got, put=put, rows=rows[-6:]))
+        q.check('bl-lend-groups', got.get('got', 0) >= 100, got)               # complete 16 KiB groups exist: the dust is not everything
+        q.check('bl-lend-returned', put.get('put_failed') == 0 and put.get('returned') == got.get('got'), put)
+        q.query('after-lend')
+        q.log_clean('lend')
+    q.gate('bl-lend', lend)
+
+    def floor():
+        text = (f'{ctl} balloon lend 100 8000 > /tmp/lend.out 2>&1 & ' 'sleep 3; '
+                f'{ctl} balloon query; {ctl} balloon target 0; sleep 1; {ctl} balloon wait-actual-le 2048 30000; {ctl} balloon query; wait; cat /tmp/lend.out')
+        row, rows = q.script('bl-floor', text, 200)
+        target = next((r for r in rows if r.get('action') == 'target'), {})
+        got = next((r for r in rows if r.get('action') == 'lend-got'), {})
+        put = next((r for r in rows if r.get('action') == 'lend-put'), {})
+        waited = next((r for r in rows if r.get('action', '').startswith('wait-')), {})
+        queries = [r for r in rows if r.get('action') == 'query']
+        q.emit(dict(kind='balloon-floor', target=target, got=got, put=put, waited=waited, queries=queries))
+        q.check('bl-floor-loans-out', got.get('got', 0) >= 50, got)
+        q.check('bl-floor-clamped', 0 < target.get('target', 0) < inflate_pages, target)         # asked for 0, kept above the deepest lent group
+        q.check('bl-floor-guest-deflated-to-it', waited.get('action') == 'wait-ok', waited)
+        q.check('bl-floor-no-deflate-blocked', all(r.get('reclaim_off') == U64_MAX for r in queries), queries)
+        q.check('bl-floor-loans-returned', put.get('put_failed') == 0 and put.get('returned') == got.get('got'), put)
+        rows = q.balloon_rows('bl-floor-release', 'target', '0')
+        q.check('bl-floor-released', rows and rows[-1].get('target') == 0, rows)              # nothing lent now: the floor is gone
+        rows = q.balloon_rows('bl-floor-release-wait', 'wait-actual-le', '0', '60000', required=False)
+        q.check('bl-floor-balloon-empty', rows and rows[-1].get('action') == 'wait-ok', rows)
+        q.log_clean('floor')
+    q.gate('bl-floor', floor)
+
+    def pressure():
+        start = min(49152, cap_pages)
+        rows = q.balloon_rows('bl-pressure-target', 'target', str(start))
+        rows = q.balloon_rows('bl-pressure-inflated', 'wait-actual-ge', str(start), '90000', required=False)
+        q.check('bl-pressure-inflated', rows and rows[-1].get('action') == 'wait-ok', rows)
+        pid, mark = q.probe('hog', 'hog', '40', '64', wait=False)
+        targets = []
+        deadline = time.monotonic() + 50
+        while time.monotonic() < deadline:
+            r = q.query('pressure')
+            if r:
+                targets.append((r.get('target'), r.get('actual')))
+            if r and r.get('target', start) == 0 and r.get('actual', start) == 0:
+                break
+            time.sleep(1)
+        waited = q.wait('bl-hog-wait', pid, expected_status=None)
+        out = q.console_text[mark:]
+        done = [r for r in common.objects(out) if r.get('event') == 'done']
+        progress = [r for r in common.objects(out) if r.get('event') == 'hog']
+        q.emit(dict(kind='balloon-hog', status=waited.get('status'), done=done, targets=targets, avail_min_mib=min([r.get('avail_mib', 0) for r in progress] or [0])))
+        q.check('bl-pressure-target-lowered-by-the-core', min(t for t, _ in targets) < start, targets)
+        q.check('bl-pressure-hog-ok', waited.get('status') == 0 and done and done[-1].get('ok') is True and done[-1].get('corrupt_words') == 0, dict(status=waited.get('status'), done=done))
+        q.log_clean('pressure')
+        q.balloon_rows('bl-pressure-release', 'target', '0')
+    q.gate('bl-pressure', pressure)
+
+
+def boot2(q):
+    ctl = shlex.quote(q.ctl_path)
+    pages = 8192
+
+    def blocked():
+        rows = q.balloon_rows('bl-blocked-target', 'target', str(pages))
+        rows = q.balloon_rows('bl-blocked-inflated', 'wait-actual-ge', str(pages), '60000', required=False)
+        q.check('bl-blocked-inflated', rows and rows[-1].get('action') == 'wait-ok', rows)
+        text = (f'{ctl} balloon lend 50 12000 > /tmp/lend.out 2>&1 & ' 'sleep 3; '
+                f'{ctl} balloon target 0; {ctl} balloon wait-reclaim 30000; {ctl} balloon query; sleep 1; {ctl} balloon query; wait; cat /tmp/lend.out')
+        row, rows = q.script('bl-blocked-lend', text, 240)
+        got = next((r for r in rows if r.get('action') == 'lend-got'), {})
+        put = next((r for r in rows if r.get('action') == 'lend-put'), {})
+        reclaim = next((r for r in rows if r.get('action') == 'reclaim-seen'), {})
+        queries = [r for r in rows if r.get('action') == 'query']
+        q.emit(dict(kind='balloon-blocked', got=got, put=put, reclaim=reclaim, queries=queries))
+        q.check('bl-blocked-loans-out', got.get('got', 0) >= 20, got)
+        q.check('bl-blocked-deflate-waits-on-a-lent-group', reclaim.get('action') == 'reclaim-seen' and reclaim.get('reclaim_off') != U64_MAX, reclaim)
+        q.check('bl-blocked-guest-still-holds-pages', queries and all(r.get('actual', 0) > 0 for r in queries), queries)
+        q.check('bl-blocked-loans-returned', put.get('put_failed') == 0 and put.get('returned') == got.get('got'), put)
+        rows = q.balloon_rows('bl-blocked-completes', 'wait-actual-le', '0', '60000', required=False)
+        q.check('bl-blocked-deflate-completes-after-put', rows and rows[-1].get('action') == 'wait-ok', rows)
+        q.log_clean('blocked')
+    q.gate('bl-blocked', blocked)
+
+
+def halt_lent(q):
+    ctl = shlex.quote(q.ctl_path)
+
+    def gate():
+        rows = q.balloon_rows('bl-halt-target', 'target', '4096')
+        rows = q.balloon_rows('bl-halt-inflated', 'wait-actual-ge', '4096', '60000', required=False)
+        q.check('bl-halt-inflated', rows and rows[-1].get('action') == 'wait-ok', rows)
+        text = (f'{ctl} balloon lend 20 15000 > /tmp/lend.out 2>&1 & ' 'sleep 3; '
+                f'echo HALT_BEGIN; {ctl} halt; echo HALT_RC=$?; wait; cat /tmp/lend.out')
+        row, rows = q.script('bl-halt-with-loan', text, 240)
+        out = row.get('stdout', '') + row.get('stderr', '')
+        got = next((r for r in rows if r.get('action') == 'lend-got'), {})
+        put = next((r for r in rows if r.get('action') == 'lend-put'), {})
+        q.emit(dict(kind='balloon-halt-lent', got=got, put=put, out_tail=out[-1500:]))
+        q.check('bl-halt-loans-out', got.get('got', 0) >= 10, got)
+        q.check('bl-halt-refused-with-a-loan-out', 'HALT_BEGIN' in out and 'HALT_RC=0' not in out and re.search(r'"operation":"halt","errno":16', out) is not None, out[-800:])
+        q.check('bl-halt-loans-returned', put.get('put_failed') == 0 and put.get('returned') == got.get('got'), put)
+        q.control('bl-halt-after-put', 'halt')
+        q.expect_state('bl-halted-after-put', 4)
+    q.gate('bl-halt-lent', gate)
+
+
+def balloon(q):
+    q.mode = '1'
+    boot1(q)
+    q.control('boot1-halt', 'halt', required=False)
+    q.expect_state('boot1-halted', 4)
+    q.control('boot1-reset', 'reset')
+    q.expect_state('boot1-reset-booting', 1)
+    q.mode = 'nofloor'
+    q.args.cmdline = q.args.cmdline.replace(' lkl_balloon_test=1', '')
+    q.boot_fixture_init()
+    boot2(q)
+    halt_lent(q)
+
+
+def main():
+    q = Balloon()
+    q.args_extra = dict(pagecache_cycles=0, k0_cycles=1)
+    q.planned = ['k0-loader', 'bl-info', 'bl-inflate', 'bl-lend', 'bl-floor', 'bl-pressure', 'bl-blocked', 'bl-halt-lent']
+    return base.run_guarded(q, balloon)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

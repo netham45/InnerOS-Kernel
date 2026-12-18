@@ -215,3 +215,167 @@ static void t_balloon_protocol(void)
     for (unsigned i = 0; i < 4; i++) CHECK_EQ(b_pages[i], 0);
     end();
 }
+
+/* ---- policy: the tracker's oldest-first lending and deflate floor, the guest-pressure worker, the test owner's pattern checks ---------------------------
+ * Needs -DBALLOON_TICK_MS=100u -DBALLOON_HOLD_TICKS=3u (tests/core_balloon_host.py). */
+#define P_FRAMES 2048u                         /* 8 MiB of "guest RAM" at the bottom of the arena; cap = 25 % = 512 pages */
+static void p_inflate(struct drv *d, unsigned first, unsigned n)
+{
+    uint32_t frames[256];
+
+    for (unsigned done = 0; done < n;) {
+        unsigned k = n - done < 256 ? n - done : 256;
+
+        for (unsigned i = 0; i < k; i++)
+            frames[i] = first + done + i;
+        b_post(d, 0, frames, k);
+        done += k;
+    }
+}
+static void p_stats(struct drv *d, uint64_t total, uint64_t avail, uint64_t oom)
+{
+    uint8_t *s = arena_alloc(30);
+    const uint16_t tags[3] = { 5, 6, 10 };
+    const uint64_t vals[3] = { total, avail, oom };
+    void *v[1] = { s };
+    uint32_t len[1] = { 30 };
+
+    for (int i = 0; i < 3; i++) {
+        memcpy(s + i * 10, &tags[i], 2);
+        memcpy(s + i * 10 + 2, &vals[i], 8);
+    }
+    drv_submit(d, 2, 1, v, len, 0);
+    drv_notify(d, 2);
+}
+static int p_target(struct drv *d, uint64_t want, uint32_t *effective)
+{
+    struct lkl_ctl_balloon_args a = { .size = sizeof(a), .cmd = LKL_BALLOON_TARGET, .target_pages = want };
+    int e = lkl_dev_balloon_ctl(&g_main_td, &a);
+
+    *effective = mmio_r(d, 0x100);
+    return e;
+}
+static int p_wait_target(struct drv *d, uint32_t value, int ms)
+{
+    for (int i = 0; i < ms * 10; i++) {
+        if (mmio_r(d, 0x100) == value)
+            return 1;
+        usleep(100);
+    }
+    return 0;
+}
+static void t_balloon_policy(void)
+{
+    struct drv d;
+    struct lkl_ctl_balloon_args a = { .size = sizeof(a) };
+    uint32_t eff;
+    uint64_t epoch0, epoch1;
+    volatile uint64_t *ram;
+    int id = -1, used2 = 0;
+
+    reset_mocks();
+    ram = (volatile uint64_t *)arena_alloc((uint64_t)P_FRAMES * 4096);   /* the test owner's pages: the arena bottom, lkl_host_ram_base() */
+    CHECK_EQ((uintptr_t)ram, (uintptr_t)g_arena);
+    CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
+    CHECK_EQ(lkl_dev_balloon_add_test(P_FRAMES, 0, &id), 0);
+    drv_probe(&d, 0, 3, 128);
+    CHECK_EQ(d.id, 5);
+
+    /* The cap: the balloon never holds more than a quarter of RAM. */
+    CHECK_EQ(p_target(&d, 100000, &eff), 0);
+    CHECK_EQ(eff, 512);
+    CHECK_EQ(p_target(&d, 0, &eff), 0);
+    CHECK_EQ(eff, 0);
+
+    /* Inflate 512 pages: every page is pattern-filled by the owner. */
+    CHECK_EQ(p_target(&d, 512, &eff), 0);
+    mmio_w(&d, 0x104, 512);
+    p_inflate(&d, 0, 512);
+    CHECK(drv_wait_used(&d, 0, 2, 200));
+    CHECK(ram[0] != 0 && ram[2048 * 0 + 511] != 0);
+    CHECK_EQ(lkl_dev_balloon_test_corrupt(), 0);
+
+    /* Oldest first: groups 0 then 1 (pos 4 and 8), a second GET never repeats one. */
+    a.cmd = LKL_BALLOON_GET; a.guest_off = ~0ull;
+    CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
+    CHECK_EQ(a.guest_off, 0);
+    epoch0 = a.epoch;
+    a.cmd = LKL_BALLOON_GET; a.guest_off = ~0ull;
+    CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
+    CHECK_EQ(a.guest_off, 16384);
+    epoch1 = a.epoch;
+    CHECK(epoch1 != epoch0);
+    CHECK_EQ(lkl_dev_balloon_test_corrupt(), 0);
+
+    /* The floor: the deepest lent group is at depth 8, plus one 256-page driver batch. A shrink to 0 stops there. */
+    CHECK_EQ(p_target(&d, 0, &eff), 0);
+    CHECK_EQ(eff, 8 + 256);
+    CHECK_EQ(p_target(&d, 400, &eff), 0);
+    CHECK_EQ(eff, 400);
+    CHECK_EQ(p_target(&d, 512, &eff), 0);
+    CHECK_EQ(eff, 512);
+
+    /* Guest pressure: MemAvailable 100 MiB of 4 GiB. The worker shrinks to the floor, no raise is accepted for a few ticks, then it is. */
+    p_stats(&d, 4ull << 30, 100ull << 20, 0);
+    CHECK(p_wait_target(&d, 8 + 256, 1500));
+    CHECK_EQ(lkl_dev_balloon_pressure_events(), 1);
+    CHECK_EQ(p_target(&d, 512, &eff), 0);
+    CHECK_EQ(eff, 8 + 256);                              /* held */
+    {
+        int raised = 0;
+
+        for (int i = 0; i < 100 && !raised; i++) {
+            usleep(20000);
+            p_target(&d, 512, &eff);
+            raised = eff == 512;
+        }
+        CHECK(raised);                                   /* the hold ran out */
+    }
+    used2 = 1;
+    (void)used2;
+
+    /* An OOM kill is pressure at any amount of free memory. */
+    CHECK(drv_wait_used(&d, 2, 1, 1500));                 /* the held snapshot was completed (by the target changes / ticks) */
+    p_stats(&d, 4ull << 30, 3ull << 30, 0);               /* healthy: oom counter 0 seeds the baseline */
+    usleep(300000);
+    CHECK_EQ(lkl_dev_balloon_pressure_events(), 1);
+    CHECK(drv_wait_used(&d, 2, 2, 1500));
+    p_stats(&d, 4ull << 30, 3ull << 30, 1);              /* oom_kill 0 -> 1 */
+    CHECK(p_wait_target(&d, 8 + 256, 1500));
+    CHECK_EQ(lkl_dev_balloon_pressure_events(), 2);
+
+    /* A guest that writes into a page it gave away is caught on deflate (unlent) and on PUT (lent). */
+    {
+        uint32_t one[] = { 300 }, grp[] = { 4, 5, 6, 7 };
+        uint32_t u = (uint32_t)lkl_dev_balloon_test_corrupt();
+
+        ram[300 * 512 + 17] ^= 0x1;                          /* frame 300, unlent */
+        b_post(&d, 1, one, 1);
+        CHECK(drv_wait_used(&d, 1, 1, 200));
+        CHECK_EQ(lkl_dev_balloon_test_corrupt(), u + 1);
+        b_post(&d, 0, one, 1);                               /* give it back to the balloon */
+        CHECK(drv_wait_used(&d, 0, 3, 200));
+        ram[5 * 512 + 3] ^= 0x1;                             /* frame 5: group 1, lent */
+        a.cmd = LKL_BALLOON_PUT; a.guest_off = 16384; a.epoch = epoch1;
+        CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
+        CHECK_EQ(lkl_dev_balloon_test_corrupt(), u + 2);
+        (void)grp;
+    }
+
+    /* Deflate of a lent group waits for the PUT. HALT with a loan out is refused until it comes back. */
+    {
+        uint32_t g0[] = { 0, 1, 2, 3 };
+        int base_used = 2;
+
+        CHECK_EQ(lkl_dev_balloon_test_quiesce(), 1);
+        b_post(&d, 1, g0, 4);
+        CHECK(!drv_wait_used(&d, 1, base_used, 30));
+        a.cmd = LKL_BALLOON_PUT; a.guest_off = 0; a.epoch = epoch0;
+        CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
+        CHECK(drv_wait_used(&d, 1, base_used, 200));
+        CHECK_EQ(lkl_dev_balloon_test_quiesce(), 0);
+        a.cmd = LKL_BALLOON_GET; a.guest_off = ~0ull;
+        CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), LKL_EBUSY);   /* draining: no new loans */
+    }
+    end();
+}

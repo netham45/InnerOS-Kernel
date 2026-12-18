@@ -256,7 +256,7 @@ int lkl_win_import_fd_at(int kfd, lkl_u64 wbase, lkl_u64 wlen, void *out) { (voi
 int lkl_win_release(lkl_u64 id) { (void)id; return 0; }
 
 /* LKL RAM window: guest buffers and rings live here. */
-#define ARENA_BYTES (4u << 20)
+#define ARENA_BYTES (16u << 20)
 static unsigned char *g_arena; static unsigned long g_arena_off;
 unsigned long lkl_host_ram_base(void) { return (unsigned long)g_arena; }
 unsigned long lkl_host_ram_size(void) { return ARENA_BYTES; }
@@ -2515,6 +2515,7 @@ extern void dev_blk_wlog_tick(void);
 
 #include "dev_blk_bfs_sync_host.inc"                        /* BFS batch writes: coalesced holes, the bitmap sync, group commit, failure */
 #include "dev_blk_readcache_host.inc"                       /* the sub-block read cache */
+#include "dev_blk_trim_host.inc"                           /* the swap disk's host-dirty bound (trim) */
 
 static void t_concurrent_reads(void)
 {
@@ -3770,6 +3771,7 @@ int main(void)
 #endif
     if (getenv("DEV_BALLOON_ONLY")) {
         t_balloon_protocol();
+        t_balloon_policy();
         goto finish;
     }
     if (getenv("DEV_BLK_READ_PARENT_ONLY")) {
@@ -3925,6 +3927,9 @@ int main(void)
     t_bfs_sync_retry();
     t_bfs_sync_fails();
     t_bfs_no_import();
+    t_swap_dirty_trim();
+    t_swap_dirty_trim_error();
+    t_root_not_trimmed();
     t_bfs_failed_batch();
     t_bfs_group_commit();
     t_read_cache();

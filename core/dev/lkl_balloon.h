@@ -11,11 +11,11 @@ struct lkl_balloon_owner {
                lkl_u64 *epoch, lkl_u64 *sdk_offset, lkl_u64 *pa);
     int (*put)(void *ctx, lkl_u64 guest_off, lkl_u64 epoch);
     int (*bound)(void *ctx, void *td);
+    /* Smallest balloon size (4 KiB pages) a shrink may ask the guest for without it reaching a lent page; NULL = 0 (core/dev/balloon_track.h). */
+    lkl_u64 (*floor)(void *ctx);
 };
 
-/* Add before guest start with an authenticated donated-RAM owner. PS5
- * registers the device on donated-RAM boots; only GPU GET remains gated
- * until native SDK GPU mapping and revocation are proven. */
+/* Add before guest start with an authenticated donated-RAM owner (PS5: donated-RAM boots; test blobs: lkl_dev_balloon_add_test). */
 int lkl_dev_balloon_add(const struct lkl_balloon_owner *owner,
                         lkl_u64 ram_frames, int *id_out);
 int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *args);
@@ -23,4 +23,13 @@ int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *args);
 int lkl_dev_balloon_stat(lkl_u16 tag, lkl_u64 *value);
 /* Cumulative rejected guest inflate requests; reset at device teardown. */
 lkl_u32 lkl_dev_balloon_inflate_refused(void);
+/* Target shrinks the guest-pressure policy made (the worker thread; see dev_balloon.c). */
+lkl_u32 lkl_dev_balloon_pressure_events(void);
+#if LKL_CORE_TEST
+/* Test blobs: the same device over plain guest RAM, with pattern-checked pages (core/dev/dev_balloon.c test owner). */
+int lkl_dev_balloon_add_test(lkl_u64 ram_frames, int no_floor, int *id_out);
+lkl_u32 lkl_dev_balloon_test_corrupt(void);
+lkl_u32 lkl_dev_balloon_test_verified(void);
+lkl_u32 lkl_dev_balloon_test_quiesce(void);
+#endif
 #endif

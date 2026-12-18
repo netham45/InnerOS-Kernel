@@ -54,7 +54,7 @@ def main():
     extra = []
     if a.ps5:
         ps5 = os.path.join(ROOT, "core", "target", "ps5")
-        cc += ["-DMOCK_PS5=1", "-DLKL_PS5_MAP2M=1", '-DROOT_DIR="' + ROOT + '"', "-DLKL_TARGET_PS5=1", "-DLKL_CORE_TEST=1", "-DPS5_HOST_TEST=1", "-ffunction-sections", "-Wl,--gc-sections", "-I" + ps5, "-I" + os.path.join(ROOT, "core", "entry"), "-I" + os.path.join(ROOT, "tests")]
+        cc += ["-DMOCK_PS5=1", "-DLKL_PS5_MAP2M=1", '-DROOT_DIR="' + ROOT + '"', "-DLKL_TARGET_PS5=1", "-DLKL_CORE_TEST=1", "-DPS5_HOST_TEST=1", "-ffunction-sections", "-Wl,--gc-sections", "-I" + ps5, "-I" + os.path.join(ROOT, "core", "entry"), "-I" + os.path.join(ROOT, "core", "dev"), "-I" + os.path.join(ROOT, "tests")]
         table = os.path.join(OUT, "fw-golden.bin")
         subprocess.run(["python3", os.path.join(ROOT, "tools", "ps5-fw-table-gen.py"),
                         "--registry", os.path.join(ROOT, "ps5", "fw", "registry.json"),

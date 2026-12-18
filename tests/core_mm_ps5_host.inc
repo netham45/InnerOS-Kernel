@@ -2177,17 +2177,20 @@ static void test_donation(void)
         CHECK(ps5_ram_balloon_put(0, epoch) == 0);
         for (i = 4; i < 12; i++)
             CHECK(ps5_ram_balloon_page(i, 1) == 0);
+        /* Oldest complete group first; a returned group goes back to the head of the queue (balloon_track.h). */
         CHECK(ps5_ram_balloon_get(~0ull, &off, &epoch, &sdk, &pa) == 0 &&
-              off == 16384 && sdk == 0x60004000);
+              off == 0 && sdk == 0x60000000);
         prior = epoch;
         CHECK(ps5_ram_balloon_get(~0ull, &off, &epoch, &sdk, &pa) == 0 &&
-              off == 32768 && sdk == 0x60008000);
+              off == 16384 && sdk == 0x60004000);
         CHECK(ps5_ram_balloon_lent_count() == 2 &&
-              ps5_ram_balloon_reclaim_off() == 32768);
-        CHECK(ps5_ram_balloon_put(16384, prior) == 0 &&
-              ps5_ram_balloon_reclaim_off() == 32768);
-        CHECK(ps5_ram_balloon_put(32768, epoch) == 0 &&
-              ps5_ram_balloon_reclaim_off() == ~0ull);
+              ps5_ram_balloon_reclaim_off() == 16384);
+        CHECK(ps5_ram_balloon_floor() == 12);              /* 12 pages inflated, the deepest lent group at depth 8: 8 + 256 batch slack, capped at what the balloon holds */
+        CHECK(ps5_ram_balloon_put(0, prior) == 0 &&
+              ps5_ram_balloon_reclaim_off() == 16384);
+        CHECK(ps5_ram_balloon_put(16384, epoch) == 0 &&
+              ps5_ram_balloon_reclaim_off() == ~0ull &&
+              ps5_ram_balloon_floor() == 0);
         CHECK(lkl_target_ram_give_back() == 0);
         CHECK(ps5_ram_return() == 0);
         CHECK(!ps5_ram_balloon_available());

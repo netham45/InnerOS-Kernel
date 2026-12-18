@@ -50,6 +50,7 @@ static void usage(void)
         "       lklctl gpu stats | gpu display off | gpu display on [WxH]\n"
         "       lklctl input keyboard|tablet TYPE CODE VALUE [TYPE CODE VALUE]...\n"
         "       lklctl snd stats\n"
+        "       lklctl balloon {query|target PAGES|get [OFF]|put OFF EPOCH|lend GROUPS HOLD_MS|wait-actual-ge PAGES MS|wait-actual-le PAGES MS|wait-reclaim MS}\n"
         "       lklctl bridge add --dir DIR --name SOCKNAME --guest PATH [--mode OCTAL] [--uid N] [--gid N] [--max-conn N] [--no-memfd-shm] | remove --id N | stats\n"
         "       lklctl logs [--follow] [--tail] [--poll-us 100..1000000] [--output FILE] (tail starts at current ring head; default reads from zero and polls at 100ms)\n"
         "       lklctl trace [--from SEQ]        (JSONL of the syscall/process trace ring; BOOT needs --trace)\n"
@@ -1547,6 +1548,148 @@ static int input_cmd(int argc, char **argv)
     return 0;
 }
 
+/* ---- balloon: the controller side of the guest's virtio-balloon (docs/PS5_GPU_BALLOON.md).  Every call prints one JSON row with its errno; a refused call is data for the
+ * VM test (GET with nothing ready is EBUSY, a shrink below the floor is clamped), not a tool failure. */
+static int balloon_do(struct lkl_ctl_balloon_args *a)
+{
+    int result = (int)syscall(ctl_number, LKL_CTL_BALLOON, a);
+
+    return result == -1 ? errno : 0;
+}
+
+static void balloon_row(const char *action, int err, const struct lkl_ctl_balloon_args *a)
+{
+    printf("{\"operation\":\"balloon\",\"action\":\"%s\",\"errno\":%d,\"target\":%llu,\"actual\":%llu,\"reclaim_off\":%llu,\"guest_off\":%llu,\"epoch\":%llu,\"sdk_offset\":%llu,\"pa\":%llu}\n",
+        action, err, (unsigned long long)a->target_pages, (unsigned long long)a->actual_pages, (unsigned long long)a->reclaim_off,
+        (unsigned long long)a->guest_off, (unsigned long long)a->epoch, (unsigned long long)a->sdk_offset, (unsigned long long)a->pa);
+    fflush(stdout);
+}
+
+static void balloon_sleep_ms(unsigned ms)
+{
+    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
+
+    nanosleep(&ts, NULL);
+}
+
+static int balloon_cmd(int argc, char **argv)
+{
+    struct lkl_ctl_balloon_args a;
+    int err;
+
+    if (argc < 1) usage();
+    memset(&a, 0, sizeof(a));
+    a.size = sizeof(a);
+    if (!strcmp(argv[0], "query") && argc == 1) {
+        a.cmd = LKL_BALLOON_QUERY;
+        err = balloon_do(&a);
+        balloon_row("query", err, &a);
+        return 0;
+    }
+    if (!strcmp(argv[0], "target") && argc == 2) {
+        a.cmd = LKL_BALLOON_TARGET;
+        a.target_pages = strtoull(argv[1], NULL, 0);
+        err = balloon_do(&a);
+        balloon_row("target", err, &a);
+        return 0;
+    }
+    if (!strcmp(argv[0], "get") && argc <= 2) {
+        a.cmd = LKL_BALLOON_GET;
+        a.guest_off = argc == 2 ? strtoull(argv[1], NULL, 0) : ~0ull;
+        err = balloon_do(&a);
+        balloon_row("get", err, &a);
+        return 0;
+    }
+    if (!strcmp(argv[0], "put") && argc == 3) {
+        a.cmd = LKL_BALLOON_PUT;
+        a.guest_off = strtoull(argv[1], NULL, 0);
+        a.epoch = strtoull(argv[2], NULL, 0);
+        err = balloon_do(&a);
+        balloon_row("put", err, &a);
+        return 0;
+    }
+    /* wait-actual-ge|wait-actual-le PAGES TIMEOUT_MS: poll QUERY until the guest's balloon reaches the size (exit 1 on timeout). */
+    if ((!strcmp(argv[0], "wait-actual-ge") || !strcmp(argv[0], "wait-actual-le")) && argc == 3) {
+        const int ge = !strcmp(argv[0], "wait-actual-ge");
+        const unsigned long long want = strtoull(argv[1], NULL, 0);
+        unsigned left = (unsigned)strtoul(argv[2], NULL, 0);
+
+        for (;;) {
+            a.cmd = LKL_BALLOON_QUERY;
+            err = balloon_do(&a);
+            if (err == 0 && (ge ? a.actual_pages >= want : a.actual_pages <= want)) {
+                balloon_row("wait-ok", 0, &a);
+                return 0;
+            }
+            if (left == 0) {
+                balloon_row("wait-timeout", err, &a);
+                return 1;
+            }
+            balloon_sleep_ms(left < 100 ? left : 100);
+            left -= left < 100 ? left : 100;
+        }
+    }
+    /* wait-reclaim TIMEOUT_MS: until a deflate request is blocked on a lent group (reclaim_off names it). */
+    if (!strcmp(argv[0], "wait-reclaim") && argc == 2) {
+        unsigned left = (unsigned)strtoul(argv[1], NULL, 0);
+
+        for (;;) {
+            a.cmd = LKL_BALLOON_QUERY;
+            err = balloon_do(&a);
+            if (err == 0 && a.reclaim_off != ~0ull) {
+                balloon_row("reclaim-seen", 0, &a);
+                return 0;
+            }
+            if (left == 0) {
+                balloon_row("reclaim-timeout", err, &a);
+                return 1;
+            }
+            balloon_sleep_ms(left < 50 ? left : 50);
+            left -= left < 50 ? left : 50;
+        }
+    }
+    /* lend GROUPS HOLD_MS: GET up to GROUPS groups (a gpud stand-in: the core's test owner writes the GPU's pattern into each), hold, PUT every one. */
+    if (!strcmp(argv[0], "lend") && argc == 3) {
+        const unsigned groups = (unsigned)strtoul(argv[1], NULL, 0), hold = (unsigned)strtoul(argv[2], NULL, 0);
+        unsigned long long *off = calloc(groups ? groups : 1, sizeof(*off)), *epoch = calloc(groups ? groups : 1, sizeof(*epoch));
+        unsigned got = 0, i, put_failed = 0;
+
+        if (off == NULL || epoch == NULL) return 1;
+        while (got < groups) {
+            memset(&a, 0, sizeof(a));
+            a.size = sizeof(a);
+            a.cmd = LKL_BALLOON_GET;
+            a.guest_off = ~0ull;
+            err = balloon_do(&a);
+            if (err != 0) {
+                balloon_row("lend-stop", err, &a);
+                break;
+            }
+            off[got] = a.guest_off;
+            epoch[got++] = a.epoch;
+        }
+        printf("{\"operation\":\"balloon\",\"action\":\"lend-got\",\"wanted\":%u,\"got\":%u}\n", groups, got);
+        fflush(stdout);
+        balloon_sleep_ms(hold);
+        for (i = 0; i < got; i++) {
+            memset(&a, 0, sizeof(a));
+            a.size = sizeof(a);
+            a.cmd = LKL_BALLOON_PUT;
+            a.guest_off = off[i];
+            a.epoch = epoch[i];
+            err = balloon_do(&a);
+            put_failed += err != 0;
+        }
+        printf("{\"operation\":\"balloon\",\"action\":\"lend-put\",\"returned\":%u,\"put_failed\":%u}\n", got - put_failed, put_failed);
+        fflush(stdout);
+        free(off);
+        free(epoch);
+        return put_failed != 0;
+    }
+    usage();
+    return 2;
+}
+
 static int snd_cmd(int argc, char **argv)
 {
     struct lkl_ctl_bridge_args a = { .size = sizeof(a), .action = LKL_BRIDGE_A_STATS };
@@ -1650,7 +1793,7 @@ static int command_main(int argc, char **argv)
         strcmp(command,"halt") && strcmp(command,"reset") && strcmp(command,"logs") &&
         strcmp(command,"snapshot") && strcmp(command,"test-vfs") && strcmp(command,"test-fault") &&
         strcmp(command,"test-stack") && strcmp(command,"test-lease") && strcmp(command,"test-procfail") && strcmp(command,"test-unproject") && strcmp(command,"test-prof") && strcmp(command,"test-hostops") && strcmp(command,"test-net") && strcmp(command,"test-mm") &&
-        strcmp(command,"spawn") && strcmp(command,"wait") && strcmp(command,"console") && strcmp(command,"bridge") && strcmp(command,"gpu") && strcmp(command,"input") && strcmp(command,"snd") && strcmp(command,"rfb") && strcmp(command,"trace")) usage();
+        strcmp(command,"spawn") && strcmp(command,"wait") && strcmp(command,"console") && strcmp(command,"bridge") && strcmp(command,"gpu") && strcmp(command,"input") && strcmp(command,"snd") && strcmp(command,"balloon") && strcmp(command,"rfb") && strcmp(command,"trace")) usage();
     if (attach()) return 1;
     if (lkl_config_status() != 0) {
         fprintf(stderr, "invalid controller configuration\n");
@@ -1677,6 +1820,7 @@ static int command_main(int argc, char **argv)
     if (!strcmp(command, "gpu")) return gpu_cmd(argc - 2, argv + 2);
     if (!strcmp(command, "input")) return input_cmd(argc - 2, argv + 2);
     if (!strcmp(command, "snd")) return snd_cmd(argc - 2, argv + 2);
+    if (!strcmp(command, "balloon")) return balloon_cmd(argc - 2, argv + 2);
     if (!strcmp(command, "rfb")) return lklctl_rfb(ctl_number, argc - 2, argv + 2);
     if (!strcmp(command, "logs")) return logs(argc - 2, argv + 2);
     if (!strcmp(command, "snapshot")) return snapshot(argc - 2, argv + 2);

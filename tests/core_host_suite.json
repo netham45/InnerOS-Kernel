@@ -476,6 +476,20 @@
       ]
     },
     {
+      "name": "core_balloon_host",
+      "command": [
+        "{python}",
+        "tests/core_balloon_host.py"
+      ]
+    },
+    {
+      "name": "balloon_track_host",
+      "command": [
+        "{python}",
+        "tests/balloon_track_host.py"
+      ]
+    },
+    {
       "name": "core_net_host",
       "command": [
         "{python}",
