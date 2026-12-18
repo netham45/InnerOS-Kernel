@@ -36,26 +36,40 @@ reserve is small-buffer memory (buffers over 16 MiB are not balloon-backed).
 * `F_DEFLATE_ON_OOM` is **not offered**: the OOM notifier would deflate the newest pages and wait for an ack the GPU may not be able to give.  `F_REPORTING`, free-page hinting and poisoning are not offered
   (all mean "the host may drop the pages"; the opposite of ownership).  `BALLOON_COMPACTION` is off: migration inflates a new page and deflates the old one, with the page locked.
 
+**The driver here is not quite the stock one**: `kernel/drivers/virtio/virtio_balloon.c` is the upstream file (Linux 6.12) with three additions, all gated on the device offering the vendor feature
+`F_LKL_RUNS` (virtio balloon feature bit 20; a stock driver or a device without it behaves exactly as described above): (1) `fill_balloon` takes whole **2 MiB blocks** (`alloc_pages(order 9)`, `split_page`,
+the same `__GFP_NORETRY | __GFP_NOMEMALLOC`; a failure falls back to order-0 pages and is not retried for a second) and sends up to 512 PFNs per request instead of 256; (2) the stats report one extra
+tag, 16 = `WORKINGSET_REFAULT_FILE` (pages); (3) nothing else: deflate, the list, the work item are upstream's.  The balloon is still the stock list and stack.
+
 ## Ownership: 16 KiB groups, oldest first, and the deflate floor
 
 A loan is one SDK direct-memory page: four aligned 4 KiB guest frames, all inflated.  `balloon_track.h` keeps for each group the inflated bitmask, a `ready` flag (all four set, the owner can map it),
 a `lent` flag, an epoch and `pos`, the balloon's depth in 4 KiB pages when the group became complete.
 
 * GET lends the **oldest ready group** (a queue; a returned group goes back to the head).  Lent groups therefore sit at the bottom of the driver's stack.
-* `bt_floor()` = deepest lent `pos` + one 256-page driver batch (capped at what the balloon holds): the smallest size a shrink may ask for without the guest reaching a lent page.  The core
+* `bt_floor()` = deepest lent `pos` + one driver batch (256 PFNs; 512 once the driver negotiated `F_LKL_RUNS`) (capped at what the balloon holds): the smallest size a shrink may ask for without the guest reaching a lent page.  The core
   clamps every TARGET to it (`owner.floor`).  The stack model is `tests/balloon_track_host.c`; without the floor the same random schedules reach lent pages.
 * A deflate that does name a lent page is never acked: the request waits (`reclaim_off` names the group in QUERY) until the PUT.  The floor makes this unreachable in practice; the VM test removes the
   floor (`lkl_balloon_test=nofloor`) to prove the wait and the release.
 
 ## Two threads
 
-* **gpud policy** (raises).  Every 250 ms: free direct bytes, live Venus contexts, bytes the allocator could not get (`ps5wl_radv_balloon_take_starved`), loans.  Reserve (held, unlent) 128 MiB with a context and
-  at least 2 GiB free, 256 MiB below 2 GiB, 512 MiB below 1 GiB, 768 MiB below 256 MiB or for a minute after a starved allocation; plus a sixteenth for partly inflated groups, plus the loans.
-  Raised at once; lowered 64 MiB per 2 s after 10 s of calm memory; given back 30 s after the last context.  If the core kept a lower target than asked (cap, pressure hold) it asks again after 10 s.
+* **gpud policy** (raises).  Every 250 ms: free direct bytes, live Venus contexts, bytes the allocator could not get (`ps5wl_radv_balloon_take_starved`), loans.  Reserve (held, unlent) **256 MiB from the start of the session, with a Venus
+  context or without** (a game's first allocations arrive within milliseconds of its context, long before a guest can inflate; in the BL4 / SotTR logs the balloon was empty when a burst of 13 x 57 MB
+  buffers came and the console died), 384 MiB below 2 GiB of free direct memory, 512 MiB below 1 GiB, 1024 MiB below 256 MiB or for a minute after a starved allocation (up to 2 GiB by the measured drain);
+  plus a sixteenth for partly inflated groups (none with 2 MiB blocks), plus the loans.  Raised at once; lowered 64 MiB per 2 s after 10 s of calm memory; down to the 256 MiB floor (not to nothing) 30 s after the last context.  If the core kept a lower target than asked (cap, pressure hold) it asks again after 10 s.
 * **core worker** (lowers; the guest always wins).  Cap: 25 % of guest RAM.  A snapshot every 250 ms while the balloon is in use; the stats the Linux driver reports stand in for PSI.
   * *Hard pressure*: an OOM kill, MemAvailable under half its floor (the larger of 256 MiB and 6 % of MemTotal), the guest swapping IN (8 pages in a snapshot: a fault waiting on the swap disk is the stutter), or 2 direct-reclaim stalls in a snapshot.  The whole balloon but what is on loan goes back at once
     (this is what `F_DEFLATE_ON_OOM` would do, from the host's side), and no raise is accepted for 30 s, doubling up to 8x when it recurs within two minutes.  VM: 192 MiB deflated 0.83 s after a guest hog started (it was 3 s+ at 64 MiB a tick).
-  * *Soft pressure*: MemAvailable under its floor, or 1 MiB swapped out in a snapshot: the balloon halves, no raise for 10 s.
+  * *Page-cache refault* (statistic 16, pages a second between snapshots, by the core's own clock): 2048 pages/s is hard pressure, 1024 pages/s soft.  A guest streaming a game's assets from a page cache the balloon
+    squeezed refaults 4-8k pages a second with MemAvailable still high (the cache counts as available), which none of the other inputs sees; the whole unlent balloon goes back and the reserve is not held.  VM: a sparse
+    file larger than the guest's RAM read over and over (`balloon_probe refault`), MemAvailable far above its floors, the balloon emptied by the refault rate alone.
+  * *Soft pressure*: MemAvailable under its floor, 1 MiB swapped out in a snapshot, or refaults at the soft rate: the balloon halves on each snapshot while it lasts, no raise for 10 s.
+  * *No oscillation*: an AIMD **ceiling** on what a raise can reach (starts at the cap; hard pressure halves what the guest held, soft takes a quarter off; +64 MiB per 30 s of quiet), so a raise right after
+    pressure cannot take back what the guest just needed; an inflation that stops progressing for 2 s gives up at what the guest holds; ticks follow the clock, and a TARGET wakes the worker.  Hard, soft and refault
+    inputs all feed the same ceiling.  The ceiling regrows **by the clock** and never closes below 64 MiB (an empty balloon has no ticks: a tick count left it shut for 100 s+ in the VM), a snapshot older than 5 s
+    allows one 64 MiB probing raise (snapshots flow only while the balloon is in use: the last one under a guest hog would otherwise refuse every raise for ever), and pressure that simply continues is ONE
+    hold episode (the 8x backoff counts new episodes, not snapshots).
   * *Raise guard*: a raise takes at most half of MemAvailable above the guard (the larger of 768 MiB and 15 % of MemTotal), never more; below the guard none.  An inflation in progress stops where it is when MemAvailable falls under the guard (the driver's allocations run the guest's reclaim).
   * A shrink is clamped to the floor under lent groups.  RADV's allocator never sets the target.
   gpud's policy backs off from a clamped raise: 10 s, then 20, 40, 80 s while the core keeps refusing.
@@ -68,6 +82,22 @@ a `lent` flag, an epoch and `pos`, the balloon's depth in 4 KiB pages when the g
 * Retirement: only the deferred-free reaper, after the submission marker, unmaps and PUTs; a refusal keeps the buffer and the loan (`ps5_balloon_heap.h`).
 * Budget (honest): heaps and budget are what the direct pool has left; lent groups are already in the device's usage and add no headroom, the reserve behind them is not promised to large allocations.
 
+## Runs: exportable blobs from the balloon (`GET_RUN` / `PUT_RUN` / `RUNS`)
+
+The guest/host split is static, and 16 KiB groups cannot back a buffer the renderer **exports** to the guest (a Venus host-visible blob): `ps5wl_radv_direct_export` registers ONE contiguous direct-memory range
+(`LKL_CTL_DMEMPOOL EXPORT_BO`).  Guest RAM is one direct-memory donation, so groups that are consecutive in guest RAM are a contiguous range of direct memory; `sceKernelMapDirectMemory` takes a sub-range of an
+allocation by its SDK offset (the balloon's own map does it for every group; 48 MiB lent on the console).  The 2 MiB-block driver makes long ready stretches.
+
+* **Core** (`lkl_core_abi.h`, no struct change: the 72-byte `lkl_ctl_balloon_args` is as it was; cmds 5-7, counts in 16 KiB groups): `GET_RUN` lends `target_pages` consecutive ready groups as one unit under one epoch,
+  only when the first and last group resolve in ONE donated run (so physical memory and the SDK's offsets are consecutive); `PUT_RUN` returns it; `RUNS` reports the longest ready stretch and the ready groups.
+  An old core answers EINVAL.  `bt_find_run` / `bt_lend_run` / `bt_put_run` in `balloon_track.h`.
+* **Export**: `dpool_export` refuses a mapping inside a donation as before, except a BO that is wholly lent balloon groups of one donated run; it **pins** them (`bt_pin_range`): PUT / PUT_RUN of a pinned group is EBUSY,
+  so the guest cannot take the blob's memory back (a deflate naming it waits).  The registration's release (and `ps5_dmem_drop_all` at HALT / controller exit) unpins.  The ledger (`pgown`) allows a window page on a lent group.
+* **RADV** (Mesa 0126): a buffer `ps5wl_radv_direct_export` could export (CPU access + ZERO_VRAM + not interprocess-shared, not window32) that the direct pool cannot place takes one balloon RUN (one GET_RUN, one SDK map,
+  `RADV_PS5_BALLOON_RUN`) before the flexible spill; the blob's lifetime is the buffer's: release of the registration, then the deferred BO free unmaps the run and `PUT_RUN`s it.  `ps5wl_radv_direct_fits` also answers yes when
+  `RUNS` reports a stretch long enough.  A run is at most 1 GiB.
+* Fragmentation: the guest may not have 2 MiB blocks free (a long-running guest); the driver then inflates order-0 pages and long runs are scarce: `RUNS` says so, `fits` says no, gpud routes the allocation FD-backed.
+
 ## Lifetime
 
 HALT is refused with EBUSY while a group is lent and GETs stop (`quiesce`); gpud's stop retires and PUTs first.  The exit path waits for lent views before it restores the DMAP (`exit_wait_balloon_views`).
@@ -75,12 +105,14 @@ HALT is refused with EBUSY while a group is lent and GETs stop (`quiesce`); gpud
 ## Tests
 
 * `tests/balloon_track_host.py`: queue order, epochs, floor against the LIFO model.
-* `tests/core_balloon_host.py` (`core/dev/test/dev_balloon_host.inc`): protocol, cap, floor clamp, guest-pressure shrink and hold, pattern checks on a guest write into the balloon, deflate waiting on a loan.
-* `tests/core_mm_host.py --ps5 --donation`: `ps5_ram.c` over the tracker.
+* `tests/core_balloon_host.py` (`core/dev/test/dev_balloon_host.inc`): protocol, cap, floor clamp, guest-pressure shrink and hold, pattern checks on a guest write into the balloon, deflate waiting on a loan, guest-wins and no-oscillation, runs (lend, pin, return, stale epoch, holes), refault pressure.
+* `tests/core_mm_host.py --ps5 --donation`: `ps5_ram.c` over the tracker, runs never spanning two donated runs, the BO export of a lent run (refused unlent, pinned, released).
 * `gpu-server/tests/ps5-balloon-policy.c`, `ps5-balloon-heap.c`.
-* `scripts/core-balloon.py` (FreeBSD VM, real guest kernel): inflate, lend/return, floor, pressure from a guest hog, deflate waiting on a loan, HALT with a loan.
+* `scripts/core-balloon.py` (FreeBSD VM, real guest kernel): inflate, lend/return, 2 MiB runs (`bl-runs`), floor, page-cache refault (`bl-refault`), pressure from a guest hog, deflate waiting on a loan, HALT with a loan.
 
 ## Not proven on the console
+
+A run exported to the guest end to end (the controller's mapping of a donated sub-range registered by `EXPORT_BO`, the guest's window over lent guest RAM, the GPU's access to it); the core's pin and the lifetime are host-tested only.
 
 GPU read/write through a mapped group and the order of retire / unmap / PUT against the GPU's last write (the retire marker must include a write-back of the GPU's L2 for system-memory writes).  Inflate throughput
 and the share of inflated pages that complete a 16 KiB group on a long-running guest are measured by the VM test only on an idle guest.

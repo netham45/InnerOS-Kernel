@@ -42,12 +42,12 @@ static void basic(void)
     CHECK(bt_pick(&t, ~0ull, &at) == 0 && at == 3);
     CHECK(bt_pick(&t, 2, &at) == 0 && at == 2);                   /* a named group, not the head */
     CHECK(bt_pick(&t, 7, &at) == BT_E_BUSY);                      /* not ready */
-    CHECK(bt_floor(&t) == 0);
+    CHECK(bt_floor(&t, BT_BATCH_PAGES) == 0);
     {
         const bt_u32 e3 = bt_lend(&t, 3);
 
         CHECK(e3 == 1 && t.lent == 1 && t.ready_count == 2 && g[3].pos == 4);
-        CHECK(bt_floor(&t) == 12);                                /* min(4 + 256, 12) */
+        CHECK(bt_floor(&t, BT_BATCH_PAGES) == 12);                                /* min(4 + 256, 12) */
         CHECK(bt_page_check(&t, 12, 0) == BT_E_BUSY);             /* a lent page cannot be deflated */
         CHECK(bt_page(&t, 12, 0, 1) == BT_E_BUSY);
         CHECK(bt_pick(&t, ~0ull, &at) == 0 && at == 1);
@@ -55,7 +55,7 @@ static void basic(void)
         CHECK(bt_put(&t, 2, e3) == BT_E_INVAL);                   /* not lent */
         CHECK(bt_reclaim_off(&t) == 3 * 16384);
         CHECK(bt_put(&t, 3, e3) == 0 && bt_put(&t, 3, e3) == BT_E_INVAL);
-        CHECK(t.lent == 0 && bt_floor(&t) == 0 && t.lent_hi == 0 && bt_reclaim_off(&t) == ~0ull);
+        CHECK(t.lent == 0 && bt_floor(&t, BT_BATCH_PAGES) == 0 && t.lent_hi == 0 && bt_reclaim_off(&t) == ~0ull);
         CHECK(bt_pick(&t, ~0ull, &at) == 0 && at == 3);           /* a returned group is the oldest again */
     }
     /* deflating one page of a ready group removes it from the queue; completing it again requeues at the tail */
@@ -74,7 +74,7 @@ static void basic(void)
     t.epoch = 0;
     CHECK(bt_pick(&t, ~0ull, &group) == BT_E_BUSY);               /* HALT: no new loans */
     bt_stop(&t);
-    CHECK(bt_page_check(&t, 0, 1) == BT_E_NOTSUP && bt_pick(&t, ~0ull, &group) == BT_E_NOTSUP && bt_floor(&t) == 0);
+    CHECK(bt_page_check(&t, 0, 1) == BT_E_NOTSUP && bt_pick(&t, ~0ull, &group) == BT_E_NOTSUP && bt_floor(&t, BT_BATCH_PAGES) == 0);
 }
 
 static unsigned long long rng = 88172645463325252ull;
@@ -147,11 +147,52 @@ static unsigned schedule(int use_floor, unsigned slack_pages)
     return bad;
 }
 
+/* Runs: consecutive groups lent as one unit under one epoch; a pin (a registered export) blocks every way back. */
+static void runs(void)
+{
+    struct bt t;
+    static struct bt_group g[GROUPS];
+    bt_u64 first = 0;
+    bt_u32 longest, ready, epoch;
+
+    fresh(&t, g);
+    for (bt_u64 gi = 20; gi-- > 0;)                               /* groups 19..0 complete in descending order, as a 2 MiB block does */
+        for (unsigned k = 0; k < 4; k++)
+            CHECK(bt_page(&t, gi * 4 + k, 1, 1) == 0);
+    for (bt_u64 gi = 24; gi < 30; gi++)                           /* a second stretch, 24..29 */
+        for (unsigned k = 0; k < 4; k++)
+            CHECK(bt_page(&t, gi * 4 + k, 1, 1) == 0);
+    bt_runs(&t, &longest, &ready);
+    CHECK(longest == 20 && ready == 26);
+    CHECK(bt_find_run(&t, 21, 0, 0, &first) == BT_E_BUSY);        /* no stretch that long */
+    CHECK(bt_find_run(&t, 6, 0, 0, &first) == 0 && (first == 0 || first == 24));
+    CHECK(bt_find_run(&t, 20, 0, 0, &first) == 0 && first == 0);
+    epoch = bt_lend_run(&t, 0, 20);
+    CHECK(epoch != 0 && t.lent == 20 && t.ready_count == 6);
+    for (bt_u32 j = 0; j < 20; j++)
+        CHECK(g[j].lent && g[j].epoch == epoch);
+    CHECK(bt_floor(&t, BT_BATCH_PAGES) == t.inflated_pages);   /* the deepest lent pos + a batch, capped at what the balloon holds */
+    bt_runs(&t, &longest, &ready);
+    CHECK(longest == 6 && ready == 6);
+    CHECK(bt_run_check(&t, 0, 20, epoch + 1) == BT_E_INVAL && bt_run_check(&t, 1, 20, epoch) == BT_E_INVAL);   /* stale epoch; group 20 is not lent */
+    CHECK(bt_pin_range(&t, 0, 20) == 0 && bt_pin_range(&t, 5, 2) == BT_E_BUSY);   /* one pin per range */
+    CHECK(bt_pin_range(&t, 20, 1) == BT_E_BUSY);                  /* an unlent group cannot be pinned */
+    CHECK(bt_put_run(&t, 0, 20, epoch) == BT_E_BUSY && bt_put(&t, 7, epoch) == BT_E_BUSY);
+    CHECK(t.lent == 20);
+    bt_unpin_range(&t, 0, 20);
+    CHECK(bt_put_run(&t, 0, 19, epoch) == 0 && t.lent == 1 && g[19].lent);    /* a partial return is allowed: the groups are lent under one epoch */
+    CHECK(bt_put_run(&t, 19, 1, epoch) == 0 && t.lent == 0 && t.lent_hi == 0);
+    bt_runs(&t, &longest, &ready);
+    CHECK(longest == 20 && ready == 26);                          /* back, in order, as one stretch */
+    CHECK(bt_find_run(&t, 20, 0, 0, &first) == 0 && first == 0);
+}
+
 int main(void)
 {
     unsigned violations = 0, no_slack = 0;
 
     basic();
+    runs();
     for (int i = 0; i < 300; i++)
         violations += schedule(1, BT_BATCH_PAGES);
     CHECK(violations == 0);                                         /* the floor protects every lent page */

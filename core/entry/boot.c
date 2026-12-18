@@ -83,15 +83,31 @@ static int balloon_owner_bound(void *ctx, void *td)
     (void)ctx;
     return ps5_ram_balloon_bound(td);
 }
-static lkl_u64 balloon_owner_floor(void *ctx)
+static lkl_u64 balloon_owner_floor(void *ctx, lkl_u32 batch)
 {
     (void)ctx;
-    return ps5_ram_balloon_floor();
+    return ps5_ram_balloon_floor(batch);
+}
+static int balloon_owner_get_run(void *ctx, lkl_u64 groups, lkl_u64 *off, lkl_u64 *epoch, lkl_u64 *sdk, lkl_u64 *pa)
+{
+    (void)ctx;
+    return ps5_ram_balloon_get_run(groups, off, epoch, sdk, pa);
+}
+static int balloon_owner_put_run(void *ctx, lkl_u64 off, lkl_u64 groups, lkl_u64 epoch)
+{
+    (void)ctx;
+    return ps5_ram_balloon_put_run(off, groups, epoch);
+}
+static void balloon_owner_runs(void *ctx, lkl_u64 *longest, lkl_u64 *ready)
+{
+    (void)ctx;
+    ps5_ram_balloon_runs(longest, ready);
 }
 static const struct lkl_balloon_owner ps5_balloon_owner = {
     .check = balloon_owner_check, .page = balloon_owner_page,
     .get = balloon_owner_get, .put = balloon_owner_put,
     .bound = balloon_owner_bound, .floor = balloon_owner_floor,
+    .get_run = balloon_owner_get_run, .put_run = balloon_owner_put_run, .runs = balloon_owner_runs,
 };
 #endif
 

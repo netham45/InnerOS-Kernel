@@ -2185,12 +2185,12 @@ static void test_donation(void)
               off == 16384 && sdk == 0x60004000);
         CHECK(ps5_ram_balloon_lent_count() == 2 &&
               ps5_ram_balloon_reclaim_off() == 16384);
-        CHECK(ps5_ram_balloon_floor() == 12);              /* 12 pages inflated, the deepest lent group at depth 8: 8 + 256 batch slack, capped at what the balloon holds */
+        CHECK(ps5_ram_balloon_floor(256) == 12);              /* 12 pages inflated, the deepest lent group at depth 8: 8 + 256 batch slack, capped at what the balloon holds */
         CHECK(ps5_ram_balloon_put(0, prior) == 0 &&
               ps5_ram_balloon_reclaim_off() == 16384);
         CHECK(ps5_ram_balloon_put(16384, epoch) == 0 &&
               ps5_ram_balloon_reclaim_off() == ~0ull &&
-              ps5_ram_balloon_floor() == 0);
+              ps5_ram_balloon_floor(256) == 0);
         CHECK(lkl_target_ram_give_back() == 0);
         CHECK(ps5_ram_return() == 0);
         CHECK(!ps5_ram_balloon_available());
@@ -2219,6 +2219,16 @@ static void test_donation(void)
               off == 4 * 16384 && sdk == 0x70000000 && pa == frames[16].pa);
         CHECK(ps5_ram_balloon_put(0, prior) == 0 &&
               ps5_ram_balloon_put(4 * 16384, epoch) == 0);
+        /* a run never spans two donated runs: 8 consecutive ready groups, 4 + 4 in separate SDK allocations */
+        for (i = 4; i < 16; i++) {
+            CHECK(ps5_ram_balloon_page(i, 1) == 0);
+            CHECK(ps5_ram_balloon_page(i + 16, 1) == 0);
+        }
+        CHECK(ps5_ram_balloon_get_run(5, &off, &epoch, &sdk, &pa) == 16);
+        CHECK(ps5_ram_balloon_get_run(4, &off, &epoch, &sdk, &pa) == 0 && off == 0 && sdk == 0x60000000);
+        prior = epoch;
+        CHECK(ps5_ram_balloon_get_run(4, &off, &epoch, &sdk, &pa) == 0 && off == 4 * 16384 && sdk == 0x70000000 && pa == frames[16].pa);
+        CHECK(ps5_ram_balloon_put_run(0, 4, prior) == 0 && ps5_ram_balloon_put_run(4 * 16384, 4, epoch) == 0);
         CHECK(lkl_target_ram_give_back() == 0);
         CHECK(ps5_ram_return() == 0);
 
@@ -2939,7 +2949,7 @@ static void test_pgown_projection(void)
     CHECK(pgo_viol() == v0 + 3);                                                /* three accessible pages, each a window page that is also a donated page */
     pgo_injected += 3;
     lkl_pgown_flush();
-    CHECK(ring_has(cur, "kind=proj-win-map pa=0x500004000 new=frame_pa:") == 1 && ring_has(cur, "owner=0 want=untracked found=free") >= 1);
+    CHECK(ring_has(cur, "kind=proj-win-map pa=0x500004000 new=frame_pa:") == 1 && ring_has(cur, "owner=0 want=lent found=free") >= 1);
     ring_count("", &cur);
     v0 = pgo_viol();
     CHECK(lkl_win_import_fd_at(7, wi.wbase + (24ull << 20), 12288, &wj) == 0);  /* the same shm object again: two Linux-visible windows over one memory (a different window address: an identical line is not repeated) */
@@ -3500,6 +3510,42 @@ static void test_dmem_pool(void)
     e = ps5_dmem_export(pm, proc, DON_VA + (48ull << 20), 8 * 16384, &h2, &nruns);
     CHECK(e == 17 && h2 == 0);                                                             /* a donated run cannot also be a pool */
     CHECK(ps5_ram_return() == 0);
+
+    {   /* balloon runs: consecutive lent groups are one contiguous direct range; a registered BO export of it is allowed and pins it, a plain donation or unlent groups are refused */
+        struct lkl_ram_frame frames[32];
+        const unsigned long long bva = DON_VA + (56ull << 20), bpa = DON_PA + (300ull << 20);
+        unsigned long long off = 0, epoch = 0, sdk = 0, rpa = 0, tot = 0, longest = 0, ready = 0, hb = 0;
+
+        donor_4k(pm, bva, bpa, 8, F_PLAIN);
+        x[0] = (struct ps5_ram_extent){ bva, 8 * 16384, 0x60000000, 1 };
+        CHECK(ps5_ram_donate(pm, x, 1, 0, &tot) == 0 && lkl_target_ram_take(8 * 16384, frames, 32) == 0);
+        a = (struct lkl_ctl_dmempool_args){ .size = sizeof(a), .cmd = LKL_DMEMPOOL_EXPORT_BO, .va = bva, .len = 4 * 16384 };
+        CHECK(lkl_target_dmempool_ctl(&td, &a) == 17 && !a.handle);                        /* guest memory, not lent: refused as before */
+        for (i = 0; i < 32; i++)
+            CHECK(ps5_ram_balloon_page(i, 1) == 0);
+        ps5_ram_balloon_runs(&longest, &ready);
+        CHECK(longest == 8 && ready == 8);
+        CHECK(lkl_target_dmempool_ctl(&td, &a) == 17 && !a.handle);                        /* inflated but still ready: refused */
+        CHECK(ps5_ram_balloon_get_run(9, &off, &epoch, &sdk, &rpa) == 16 && ps5_ram_balloon_get_run(0, &off, &epoch, &sdk, &rpa) == 22);
+        CHECK(ps5_ram_balloon_get_run(4, &off, &epoch, &sdk, &rpa) == 0 && off == 0 && sdk == 0x60000000 && rpa == bpa && epoch != 0);
+        ps5_ram_balloon_runs(&longest, &ready);
+        CHECK(longest == 4 && ready == 4);
+        CHECK(ps5_ram_balloon_lent_count() == 4);
+        a.cmd = LKL_DMEMPOOL_EXPORT_BO;
+        CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && a.handle != 0 && a.nruns == 1);     /* the run's mapping: the groups are pinned */
+        hb = a.handle;
+        CHECK(ps5_ram_balloon_put_run(0, 4, epoch) == 16 && ps5_ram_balloon_put(0, epoch) == 16);   /* EBUSY while the export lives */
+        a.va = bva + 2 * 16384; a.len = 2 * 16384;
+        CHECK(lkl_target_dmempool_ctl(&td, &a) == 17);                                     /* overlaps the registration */
+        a.va = bva + 4 * 16384; a.len = 2 * 16384;
+        CHECK(lkl_target_dmempool_ctl(&td, &a) == 17);                                     /* groups 4..5 are ready, not lent */
+        CHECK(ps5_dmem_release(proc, hb) == 0);
+        CHECK(ps5_ram_balloon_put_run(0, 4, epoch) == 0 && ps5_ram_balloon_lent_count() == 0);
+        CHECK(ps5_ram_balloon_get_run(4, &off, &epoch, &sdk, &rpa) == 0);
+        CHECK(ps5_ram_balloon_put_run(0, 4, epoch) == 0);
+        CHECK(lkl_target_ram_give_back() == 0);
+        CHECK(ps5_ram_return() == 0);
+    }
 
     /* every walk refusal maps like the donation's and leaves the table as it was */
 #define EXPORT_REFUSED(va_, len_, err_, why_) do { \

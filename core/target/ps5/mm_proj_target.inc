@@ -333,7 +333,7 @@ frame_pa(lkl_u64 off, unsigned acc, lkl_u64 *pa, int *werr)
     }
     *werr = lkl_win_pa(lkl_host_ram_base() + off, acc, pa);
     if (*werr == 0)
-        lkl_pgown_untracked("proj-win-map", *pa, PGO_HERE);
+        lkl_pgown_expect("proj-win-map", *pa, PAGE_SZ, PGO_BIT(PGO_LENT), 0, PGO_HERE); /* outside the donation, or a lent balloon run the controller exported (ps5_ram.c dpool_export pins it) */
     return *werr != 0 ? 2 : 0;
 }
 

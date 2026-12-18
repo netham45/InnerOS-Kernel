@@ -3800,6 +3800,10 @@ int main(void)
         t_balloon_policy();
         t_balloon_guest_wins();
         t_balloon_no_oscillation();
+        t_balloon_runs();
+        t_balloon_refault();
+        t_balloon_refault_soft();
+        t_balloon_stale_stats();
         goto finish;
     }
     if (getenv("DEV_BLK_READ_PARENT_ONLY")) {

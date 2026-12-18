@@ -6,7 +6,8 @@ extern int lkl_printf(const char *fmt, ...);
 #define BALLOON_QUEUE_INFLATE 0
 #define BALLOON_QUEUE_DEFLATE 1
 #define BALLOON_QUEUE_STATS   2
-#define BALLOON_MAX_PFNS      256u
+#define BALLOON_MAX_PFNS      512u        /* 256 for a stock driver; 512 with F_RUNS (one 2 MiB block per request) */
+#define BALLOON_F_RUNS        20u         /* vendor: the guest inflates 2 MiB blocks and may send 512 PFNs (kernel/drivers/virtio/virtio_balloon.c) */
 #define BALLOON_F_STATS_VQ    1u
 #define BALLOON_STATS_MAX    32u
 #define BALLOON_STAT_BYTES   10u   /* virtio_balloon_stat: le16 tag, le64 value */
@@ -17,6 +18,7 @@ extern int lkl_printf(const char *fmt, ...);
 #define BALLOON_S_AVAIL       6u
 #define BALLOON_S_OOM_KILL   10u
 #define BALLOON_S_ALLOC_STALL 11u  /* direct-reclaim stalls (a count) */
+#define BALLOON_S_REFAULT    16u  /* vendor (kernel/drivers/virtio/virtio_balloon.c): page-cache refaults, a page count */
 /* Guest protection (docs/PS5_GPU_BALLOON.md): the guest always wins.  The balloon holds at most BALLOON_MAX_PCT percent of guest RAM.  The guest is "short of
  * memory" when MemAvailable is under the larger of BALLOON_AVAIL_MIN_BYTES and BALLOON_AVAIL_PCT percent of MemTotal; it keeps a guard above that (the larger of
  * BALLOON_GUARD_MIN_BYTES and BALLOON_GUARD_PCT percent) that no raise may eat into. */
@@ -27,7 +29,19 @@ extern int lkl_printf(const char *fmt, ...);
 #define BALLOON_GUARD_MIN_BYTES  (768ull << 20)
 #define BALLOON_SWAPIN_PAGES     8u       /* a snapshot (about a tick) that swapped this many pages in: the guest is waiting on its swap disk */
 #define BALLOON_SWAPOUT_PAGES    256u     /* 1 MiB swapped out in a snapshot */
+/* Page-cache thrash: pages a second that were evicted from the working set and read back.  A guest that streams a game's assets from a page cache the balloon
+ * has squeezed shows it before MemAvailable or swap do (LoadTime: 4-8k pages/s with the balloon holding its reserve).  Soft: the balloon halves; hard: it all
+ * goes back. */
+#ifndef BALLOON_REFAULT_SOFT
+#define BALLOON_REFAULT_SOFT     1024u
+#endif
+#ifndef BALLOON_REFAULT_HARD
+#define BALLOON_REFAULT_HARD     2048u
+#endif
 #define BALLOON_STALLS           2u       /* direct-reclaim stalls in a snapshot */
+#ifndef BALLOON_STALE_STATS_MS
+#define BALLOON_STALE_STATS_MS   5000u    /* a snapshot older than this no longer says how the guest is */
+#endif
 #define BALLOON_REGROW_STEP      16384u   /* the ceiling grows by 64 MiB of pages ... */
 #ifndef BALLOON_REGROW_TICKS
 #define BALLOON_REGROW_TICKS     120u     /* ... per 30 s without pressure (additive increase; pressure halves it: no oscillation between nothing and the reserve) */
@@ -63,8 +77,12 @@ struct dev_balloon {
     u64 oom_seen;
     u64 swapin_seen, swapout_seen, stall_seen;   /* the previous snapshot's counters */
     u32 swapin_valid, swapout_valid, stall_valid;
+    u64 refault_seen, refault_ns, refault_rate;   /* the previous snapshot's counter, its time, and the rate (pages/s) it gave */
+    u32 refault_valid;
     u32 ceiling;               /* the most a raise may reach now: halved by pressure, regrown 64 MiB per quiet 30 s up to the cap */
     u32 regrow, stuck, last_actual, stuck_gives_up;
+    u64 stat_ns;               /* when the last snapshot arrived (0: no clock) */
+    u64 regrow_ns;             /* when the ceiling last fell or grew: the next step is one regrow period later (by the clock: an idle balloon has no ticks) */
     u64 last_tick_ns;
     u32 backoff, quiet;        /* hard-pressure hold multiplier (1..8), ticks since the last pressure event */
     u32 pressure_events, hard_events, guard_stops;
@@ -72,6 +90,13 @@ struct dev_balloon {
     struct dev_balloon *next;
 };
 static struct dev_balloon *balloons;
+static u32 balloon_ceiling_floor(const struct dev_balloon *b);
+
+/* The most PFNs one driver request carries: 512 (a 2 MiB block) once it negotiated the runs feature, else the stock 256. */
+static u32 balloon_batch(const struct dev_balloon *b)
+{
+    return (b->dev.driver_features >> BALLOON_F_RUNS) & 1u ? 512u : 256u;
+}
 
 static int balloon_check_features(struct dev_vdev *dev)
 {
@@ -150,10 +175,11 @@ static void balloon_signal(struct dev_balloon *b)
  * gpud's policy thread RAISES the target (host GPU-memory pressure, LKL_BALLOON_TARGET).  This worker LOWERS it, and the guest always wins: it asks the guest
  * for a fresh statistics snapshot every BALLOON_TICK_MS while the balloon is in use and reads them the way Linux's own reclaim signals would be read.
  *   hard pressure  an OOM kill, MemAvailable under half its floor, the guest swapping IN (BALLOON_SWAPIN_PAGES a sample: a page fault waiting on the swap
- *                  disk is the stutter), or direct reclaim stalls (BALLOON_STALLS a sample): the whole balloon but what is on loan goes back NOW, and no raise is
+ *                  disk is the stutter), or direct reclaim stalls (BALLOON_STALLS a sample), or the page cache refaulting at BALLOON_REFAULT_HARD pages/s (a guest
+ *                  thrashing the cache the balloon squeezed): the whole balloon but what is on loan goes back NOW, and no raise is
  *                  accepted for BALLOON_HOLD_HARD ticks, doubling (up to 8x) when it happens again soon.  This is what DEFLATE_ON_OOM would do, from the host's side:
  *                  the guest's OOM notifier cannot wait for the GPU to retire a loan, so the feature stays unoffered.
- *   soft pressure  MemAvailable under its floor, or the guest swapping out: the balloon halves, hold BALLOON_HOLD_SOFT ticks.
+ *   soft pressure  MemAvailable under its floor, the guest swapping out, or refaults at BALLOON_REFAULT_SOFT pages/s: the balloon halves, hold BALLOON_HOLD_SOFT ticks.
  *   inflation guard  a balloon still inflating (target above what the guest holds) stops where it is when MemAvailable is under the guard: inflating into a tight
  *                  guest is itself reclaim (the driver's allocations run the guest's reclaim).
  * Nothing here takes more than the owner's floor allows: a lent group is not deflated. */
@@ -198,6 +224,11 @@ static u64 balloon_raise_limit_locked(const struct dev_balloon *b)
 
     if (!balloon_stat_get(b, BALLOON_S_MEMTOT, &total) || !balloon_stat_get(b, BALLOON_S_AVAIL, &avail))
         return ~0ull;
+    /* Snapshots arrive only while the balloon is in use: one taken under a guest hog is still the last word long after the hog ended, and an empty balloon would never
+     * get a newer one (it stayed shut for minutes).  A stale snapshot allows one probing step (64 MiB); the inflation then ticks, snapshots flow, and the inflation guard
+     * and the pressure inputs judge the guest as it is. */
+    if (b->stat_ns != 0 && dev_ops->time != NULL && dev_ops->time() - b->stat_ns > BALLOON_STALE_STATS_MS * 1000000ull)
+        return (u64)actual + BALLOON_REGROW_STEP;
     if (avail <= balloon_guard_bytes(total))
         return actual;
     return (u64)actual + (avail - balloon_guard_bytes(total)) / 2 / 4096u;
@@ -217,12 +248,35 @@ static u64 balloon_delta(const struct dev_balloon *b, u32 tag, u64 *prev, u32 *v
     return d;
 }
 
+/* Page-cache refaults a second between the last two snapshots (their own clock; a snapshot closer than 50 ms to the last one keeps its rate). */
+static u64 balloon_refault_rate_locked(struct dev_balloon *b)
+{
+    u64 now_v, t, dt, dp;
+
+    if (!balloon_stat_get(b, BALLOON_S_REFAULT, &now_v))
+        return 0;                                  /* a driver without the statistic */
+    t = dev_ops->time != NULL ? dev_ops->time() : 0;
+    if (!b->refault_valid) {
+        b->refault_valid = 1;
+        b->refault_seen = now_v;
+        b->refault_ns = t;
+        return b->refault_rate = 0;
+    }
+    dt = t != 0 ? t - b->refault_ns : (u64)BALLOON_TICK_MS * 1000000ull;   /* no clock: one tick per snapshot */
+    if (dt < 50ull * 1000000ull)
+        return b->refault_rate;
+    dp = now_v > b->refault_seen ? now_v - b->refault_seen : 0;
+    b->refault_seen = now_v;
+    b->refault_ns = t;
+    return b->refault_rate = dp * 1000000000ull / dt;
+}
+
 static void balloon_pressure_locked(struct dev_balloon *b)
 {
     u64 avail, total, oom = 0, min_avail, floor = 0;
     u32 cur = __atomic_load_n(&b->config[0], __ATOMIC_ACQUIRE), actual = __atomic_load_n(&b->config[1], __ATOMIC_ACQUIRE);
     int oom_up = 0, hard, soft;
-    u64 swapped_in, swapped_out, stalls;
+    u64 swapped_in, swapped_out, stalls, refaults;
 
     if (!balloon_stat_get(b, BALLOON_S_MEMTOT, &total) || !balloon_stat_get(b, BALLOON_S_AVAIL, &avail))
         return;
@@ -234,13 +288,15 @@ static void balloon_pressure_locked(struct dev_balloon *b)
     swapped_in = balloon_delta(b, BALLOON_S_SWAP_IN, &b->swapin_seen, &b->swapin_valid, 4096u);
     swapped_out = balloon_delta(b, BALLOON_S_SWAP_OUT, &b->swapout_seen, &b->swapout_valid, 4096u);
     stalls = balloon_delta(b, BALLOON_S_ALLOC_STALL, &b->stall_seen, &b->stall_valid, 1u);
+    refaults = balloon_refault_rate_locked(b);
     min_avail = total / 100u * BALLOON_AVAIL_PCT;
     if (min_avail < BALLOON_AVAIL_MIN_BYTES)
         min_avail = BALLOON_AVAIL_MIN_BYTES;
-    hard = oom_up || avail < min_avail / 2 || swapped_in >= BALLOON_SWAPIN_PAGES || stalls >= BALLOON_STALLS;
-    soft = avail < min_avail || swapped_out >= BALLOON_SWAPOUT_PAGES;
+    hard = oom_up || avail < min_avail / 2 || swapped_in >= BALLOON_SWAPIN_PAGES || stalls >= BALLOON_STALLS ||
+           refaults >= BALLOON_REFAULT_HARD;
+    soft = avail < min_avail || swapped_out >= BALLOON_SWAPOUT_PAGES || refaults >= BALLOON_REFAULT_SOFT;
     if (b->owner.floor != NULL)
-        floor = b->owner.floor(b->owner.ctx);
+        floor = b->owner.floor(b->owner.ctx, balloon_batch(b));
     if (hard || soft) {
         /* Mid-inflate the guest holds less than the target: start from what it holds. */
         const u32 basis = cur < actual ? cur : actual;
@@ -251,11 +307,16 @@ static void balloon_pressure_locked(struct dev_balloon *b)
             want = floor;
         /* Multiplicative decrease of the ceiling: the next raise cannot take back what the guest just needed (hard: half of what it held; soft: three quarters). */
         {
-            const u32 held = hard ? basis / 2 : basis / 4 * 3;
+            u32 held = hard ? basis / 2 : basis / 4 * 3;
 
+            const u32 lowest = balloon_ceiling_floor(b);
+
+            if (held < lowest)
+                held = lowest;
             if (held < b->ceiling)
                 b->ceiling = held;
             b->regrow = 0;
+            b->regrow_ns = dev_ops->time != NULL ? dev_ops->time() : 0;
         }
         if (want < cur) {
             b->pressure_events++;
@@ -263,11 +324,13 @@ static void balloon_pressure_locked(struct dev_balloon *b)
                 b->hard_events++;
             balloon_set_target_locked(b, (u32)want);
         }
-        if (hard) {                      /* again soon after the last time: hold longer, up to 8x */
-            if (b->quiet < 4u * BALLOON_HOLD_HARD)
-                b->backoff = b->backoff < 8u ? b->backoff * 2u : 8u;
-            else
-                b->backoff = 1u;
+        if (hard) {                      /* a new episode soon after the last one: hold longer, up to 8x.  Pressure that simply continues (a hold still running) is the same episode: no escalation */
+            if (b->hold == 0) {
+                if (b->quiet < 4u * BALLOON_HOLD_HARD)
+                    b->backoff = b->backoff < 8u ? b->backoff * 2u : 8u;
+                else
+                    b->backoff = 1u;
+            }
             hold *= b->backoff;
         }
         b->quiet = 0;
@@ -279,6 +342,41 @@ static void balloon_pressure_locked(struct dev_balloon *b)
         b->guard_stops++;
         balloon_set_target_locked(b, actual > floor ? actual : (u32)floor);
     }
+}
+
+/* Additive increase of the ceiling: one step per BALLOON_REGROW_TICKS ticks of quiet.  By the clock when there is one: the worker sleeps a minute while the balloon is empty
+ * and idle, so a tick count would leave a ceiling that pressure drove to its floor shut for as long as nothing runs (a raise is refused, the balloon stays empty, nothing ticks). */
+static void balloon_regrow_locked(struct dev_balloon *b)
+{
+    const u32 cap = (u32)(b->ram_frames * BALLOON_MAX_PCT / 100u);
+
+    if (b->ceiling >= cap)
+        return;
+    if (dev_ops->time != NULL) {
+        const u64 now = dev_ops->time(), period = (u64)BALLOON_REGROW_TICKS * BALLOON_TICK_MS * 1000000ull;
+
+        if (b->regrow_ns == 0) {
+            b->regrow_ns = now;
+            return;
+        }
+        while (now - b->regrow_ns >= period && b->ceiling < cap) {
+            b->ceiling = cap - b->ceiling > BALLOON_REGROW_STEP ? b->ceiling + BALLOON_REGROW_STEP : cap;
+            b->regrow_ns += period;
+        }
+        return;
+    }
+    if (b->quiet >= BALLOON_REGROW_TICKS && ++b->regrow >= BALLOON_REGROW_TICKS) {
+        b->regrow = 0;
+        b->ceiling = cap - b->ceiling > BALLOON_REGROW_STEP ? b->ceiling + BALLOON_REGROW_STEP : cap;
+    }
+}
+
+/* The ceiling never closes completely: a raise must always be able to reach this much (64 MiB, a quarter of a small cap). */
+static u32 balloon_ceiling_floor(const struct dev_balloon *b)
+{
+    const u32 cap = (u32)(b->ram_frames * BALLOON_MAX_PCT / 100u);
+
+    return BALLOON_REGROW_STEP < cap / 4u ? BALLOON_REGROW_STEP : cap / 4u;
 }
 
 static void balloon_tick_locked(struct dev_balloon *b)
@@ -293,21 +391,18 @@ static void balloon_tick_locked(struct dev_balloon *b)
         const u32 cap = (u32)(b->ram_frames * BALLOON_MAX_PCT / 100u);
         const u32 cur = __atomic_load_n(&b->config[0], __ATOMIC_ACQUIRE), actual = __atomic_load_n(&b->config[1], __ATOMIC_ACQUIRE);
 
-        /* Additive increase of the ceiling after a quiet stretch. */
-        if (b->ceiling < cap && b->quiet >= BALLOON_REGROW_TICKS && ++b->regrow >= BALLOON_REGROW_TICKS) {
-            b->regrow = 0;
-            b->ceiling = cap - b->ceiling > BALLOON_REGROW_STEP ? b->ceiling + BALLOON_REGROW_STEP : cap;
-        }
+        balloon_regrow_locked(b);
         /* An inflation that is not moving: the driver retries every 200 ms ("Out of puff"), each try is reclaim in a guest that has nothing to give.  Give up at
          * what it holds, and treat it as soft pressure (the ceiling does not grow back for a while). */
         if (cur > actual && actual <= b->last_actual) {
             if (++b->stuck >= BALLOON_STUCK_TICKS) {
-                u64 floor = b->owner.floor != NULL ? b->owner.floor(b->owner.ctx) : 0;
+                u64 floor = b->owner.floor != NULL ? b->owner.floor(b->owner.ctx, balloon_batch(b)) : 0;
 
                 b->stuck = 0;
                 b->stuck_gives_up++;
                 if (actual < b->ceiling)
-                    b->ceiling = actual;
+                    b->ceiling = actual > balloon_ceiling_floor(b) ? actual : balloon_ceiling_floor(b);
+                b->regrow_ns = dev_ops->time != NULL ? dev_ops->time() : 0;
                 b->quiet = 0;
                 b->regrow = 0;
                 if (b->hold < BALLOON_HOLD_SOFT)
@@ -435,6 +530,7 @@ static int balloon_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
         } else {
             b->stats = req;     /* held until the worker's tick or a target change asks for a refresh */
             b->stats_fresh = 1;
+            b->stat_ns = dev_ops->time != NULL ? dev_ops->time() : 0;
             dev_ops->mutex_unlock(b->lock);
             balloon_signal(b);  /* the worker judges the guest's memory (guest pressure) */
         }
@@ -474,7 +570,8 @@ static void balloon_reset(struct dev_vdev *dev)
     b->stats_fresh = 0;
     b->hold = 0;
     b->oom_valid = 0;
-    b->swapin_valid = b->swapout_valid = b->stall_valid = 0;
+    b->swapin_valid = b->swapout_valid = b->stall_valid = b->refault_valid = 0;
+    b->refault_rate = 0;
     b->backoff = 1;
     b->quiet = 0xffffu;
     dev_ops->mutex_unlock(b->lock);
@@ -537,7 +634,7 @@ int lkl_dev_balloon_add(const struct lkl_balloon_owner *owner, u64 ram_frames, i
      * guest picks WHICH pages it deflates (newest first).  Ordinary deflate
      * stays asynchronous and waits for gpud's PUT; the guest's own protection
      * is the pressure policy of balloon_worker. */
-    b->dev.device_features = 1ull << BALLOON_F_STATS_VQ;
+    b->dev.device_features = (1ull << BALLOON_F_STATS_VQ) | (1ull << BALLOON_F_RUNS);
     b->dev.config_data = b->config;
     b->dev.config_len = sizeof(b->config);
     b->dev.ops = &balloon_ops;
@@ -562,10 +659,31 @@ int lkl_dev_balloon_add(const struct lkl_balloon_owner *owner, u64 ram_frames, i
     return 0;
 }
 
+/* A PUT may be what a queued deflate was waiting for: retry it (the worker also does, on its next wake). */
+static void balloon_retry_deflate_locked(struct dev_balloon *b)
+{
+    if (b->deflate_head != NULL) {
+        struct dev_vreq *req = b->deflate_head;
+        u64 blocked = ~0ull;
+        int ret = balloon_pages(b, req, 0, &blocked);
+
+        b->reclaim_off = ret == 1 ? blocked : ~0ull;
+        if (ret != 1) {
+            b->deflate_head = req->next;
+            if (b->deflate_head == NULL)
+                b->deflate_tail = NULL;
+            req->next = NULL;
+            dev_virtio_req_complete(req, 0);
+        }
+    }
+    balloon_signal(b);
+}
+
 int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
 {
     struct dev_balloon *b = balloons;
-    int e = 0;
+    int e = 0, have_runs = 0;
+    u64 run_groups = 0, runs_longest = 0, runs_ready = 0;
     if (!b)
         return LKL_ENXIO;
     if (!b->owner.bound(b->owner.ctx, td))
@@ -586,13 +704,14 @@ int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
             want = cap;
         if (want > cur && b->hold != 0)
             want = cur;
+        balloon_regrow_locked(b);
         if (want > cur && want > b->ceiling)
             want = b->ceiling > cur ? b->ceiling : cur;
         limit = balloon_raise_limit_locked(b);
         if (want > cur && want > limit)
             want = limit > cur ? limit : cur;
         if (b->owner.floor != NULL)
-            floor = b->owner.floor(b->owner.ctx);
+            floor = b->owner.floor(b->owner.ctx, balloon_batch(b));
         if (want < floor)
             want = floor;
         balloon_set_target_locked(b, (u32)want);
@@ -605,21 +724,36 @@ int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
         break;
     case LKL_BALLOON_PUT:
         e = b->owner.put(b->owner.ctx, a->guest_off, a->epoch);
-        if (!e && b->deflate_head != NULL) {
-            struct dev_vreq *req = b->deflate_head;
-            u64 blocked = ~0ull;
-            int ret = balloon_pages(b, req, 0, &blocked);
-            b->reclaim_off = ret == 1 ? blocked : ~0ull;
-            if (ret != 1) {
-                b->deflate_head = req->next;
-                if (b->deflate_head == NULL)
-                    b->deflate_tail = NULL;
-                req->next = NULL;
-                dev_virtio_req_complete(req, 0);
-            }
-        }
         if (!e)
-            balloon_signal(b);
+            balloon_retry_deflate_locked(b);
+        break;
+    case LKL_BALLOON_GET_RUN: {
+        u64 groups = a->target_pages;
+
+        if (b->owner.get_run == NULL) {
+            e = LKL_EINVAL;
+            break;
+        }
+        e = b->owner.get_run(b->owner.ctx, groups, &a->guest_off, &a->epoch, &a->sdk_offset, &a->pa);
+        run_groups = e == 0 ? groups : 0;
+        break;
+    }
+    case LKL_BALLOON_PUT_RUN:
+        if (b->owner.put_run == NULL) {
+            e = LKL_EINVAL;
+            break;
+        }
+        e = b->owner.put_run(b->owner.ctx, a->guest_off, a->target_pages, a->epoch);
+        if (!e)
+            balloon_retry_deflate_locked(b);
+        break;
+    case LKL_BALLOON_RUNS:
+        if (b->owner.runs == NULL) {
+            e = LKL_EINVAL;
+            break;
+        }
+        b->owner.runs(b->owner.ctx, &runs_longest, &runs_ready);
+        have_runs = 1;
         break;
     case LKL_BALLOON_QUERY:
         break;
@@ -630,6 +764,12 @@ int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
     a->target_pages = __atomic_load_n(&b->config[0], __ATOMIC_ACQUIRE);
     a->actual_pages = __atomic_load_n(&b->config[1], __ATOMIC_ACQUIRE);
     a->reclaim_off = b->reclaim_off;
+    if (have_runs) {                           /* RUNS answers in groups, in the two count fields */
+        a->target_pages = runs_longest;
+        a->actual_pages = runs_ready;
+    } else if (run_groups != 0) {
+        a->actual_pages = run_groups;
+    }
     dev_ops->mutex_unlock(b->lock);
     return e;
 }
@@ -831,11 +971,14 @@ static int tst_put(void *ctx, u64 off, u64 epoch)
     (void)ctx;
     if ((off & 0x3fffull) != 0 || at >= tst.bt.groups || !tst.bt.g[at].lent || tst.bt.g[at].epoch != epoch)
         return LKL_EINVAL;
+    if (tst.bt.g[at].pinned)
+        return LKL_EBUSY;
     for (k = 0; k < BT_GROUP_PAGES; k++) {
         tst_verify(at * BT_GROUP_PAGES + k, epoch);
         tst_fill(at * BT_GROUP_PAGES + k, 0);
     }
-    return bt_put(&tst.bt, at, epoch) == 0 ? 0 : LKL_EINVAL;
+    k = (u32)bt_put(&tst.bt, at, epoch);
+    return k == 0 ? 0 : k == BT_E_BUSY ? LKL_EBUSY : LKL_EINVAL;
 }
 
 static int tst_bound(void *ctx, void *td)
@@ -848,14 +991,67 @@ static int tst_bound(void *ctx, void *td)
 /* `lkl_balloon_test=nofloor`: the owner reports no floor, so the host can shrink the balloon below a lent group and the guest's deflate has to wait for the PUT. */
 static int tst_no_floor;
 
-static u64 tst_floor(void *ctx)
+static u64 tst_floor(void *ctx, u32 batch)
 {
     (void)ctx;
-    return tst_no_floor ? 0 : bt_floor(&tst.bt);
+    return tst_no_floor ? 0 : bt_floor(&tst.bt, batch);
+}
+
+static int tst_get_run(void *ctx, u64 groups, u64 *off, u64 *epoch, u64 *sdk, u64 *pa)
+{
+    u64 first = 0;
+    u32 k;
+
+    (void)ctx;
+    if (groups == 0 || groups > 0xffffffffu)
+        return LKL_EINVAL;
+    if (bt_find_run(&tst.bt, (u32)groups, NULL, NULL, &first) != 0)
+        return LKL_EBUSY;
+    *epoch = bt_lend_run(&tst.bt, first, (u32)groups);
+    for (k = 0; k < groups * BT_GROUP_PAGES; k++) {
+        tst_verify(first * BT_GROUP_PAGES + k, 0);
+        tst_fill(first * BT_GROUP_PAGES + k, *epoch);
+    }
+    *off = first << 14;
+    *sdk = 0x100000000ull + (first << 14);
+    *pa = 0x200000000ull + (first << 14);
+    return 0;
+}
+
+static int tst_put_run(void *ctx, u64 off, u64 groups, u64 epoch)
+{
+    const u64 first = off >> 14;
+    u64 k;
+
+    (void)ctx;
+    if ((off & 0x3fffull) != 0 || groups == 0 || groups > 0xffffffffu || bt_run_check(&tst.bt, first, (u32)groups, epoch) != 0)
+        return LKL_EINVAL;
+    for (k = 0; k < groups; k++) {
+        u32 j;
+
+        if (tst.bt.g[first + k].pinned)
+            return LKL_EBUSY;
+        for (j = 0; j < BT_GROUP_PAGES; j++) {
+            tst_verify((first + k) * BT_GROUP_PAGES + j, epoch);
+            tst_fill((first + k) * BT_GROUP_PAGES + j, 0);
+        }
+    }
+    return bt_put_run(&tst.bt, first, (u32)groups, epoch) == 0 ? 0 : LKL_EINVAL;
+}
+
+static void tst_runs(void *ctx, u64 *longest, u64 *ready)
+{
+    u32 l = 0, r = 0;
+
+    (void)ctx;
+    bt_runs(&tst.bt, &l, &r);
+    *longest = l;
+    *ready = r;
 }
 
 static const struct lkl_balloon_owner tst_owner = {
     .check = tst_check, .page = tst_page, .get = tst_get, .put = tst_put, .bound = tst_bound, .floor = tst_floor,
+    .get_run = tst_get_run, .put_run = tst_put_run, .runs = tst_runs,
 };
 
 int lkl_dev_balloon_add_test(u64 ram_frames, int no_floor, int *id_out)
@@ -900,6 +1096,25 @@ u32 lkl_dev_balloon_test_quiesce(void)
     lent = tst.bt.lent;
     dev_ops->mutex_unlock(b->lock);
     return lent;
+}
+
+/* A stand-in for an export of a run's mapping (the PS5 core pins on DMEMPOOL EXPORT_BO): pin / unpin the groups [off, off + groups * 16 KiB). */
+int lkl_dev_balloon_test_pin(u64 off, u32 groups, int pin)
+{
+    struct dev_balloon *b = balloons;
+    int e = LKL_EINVAL;
+
+    if (b == NULL || tst.g == NULL)
+        return LKL_ENXIO;
+    dev_ops->mutex_lock(b->lock);
+    if (pin)
+        e = bt_pin_range(&tst.bt, off >> 14, groups) == 0 ? 0 : LKL_EBUSY;
+    else {
+        bt_unpin_range(&tst.bt, off >> 14, groups);
+        e = 0;
+    }
+    dev_ops->mutex_unlock(b->lock);
+    return e;
 }
 
 u32 lkl_dev_balloon_test_verified(void)

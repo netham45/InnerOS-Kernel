@@ -12,8 +12,10 @@ guest gives away is filled with a pattern and re-verified on deflate, GET and PU
     bl-lend        GET 16 KiB groups, hold, PUT every one: complete groups exist (dust measured), the guest never wrote into a lent page
     bl-large       a large buffer's worth of groups (4/5 of the balloon, hundreds of MiB) lent at once: the GET rate, every one returned
     bl-floor       with groups on loan a shrink to 0 is clamped to the floor, the guest deflates down to it, no deflate is left blocked on a lent group, the loans return clean
+    bl-runs        the guest driver inflates 2 MiB blocks: runs of >= 128 consecutive groups exist; GET_RUN lends one as a unit (pattern-checked), PUT_RUN returns it, more than exist is refused
     bl-pressure    a guest memory hog (integrity-checked) squeezes the guest: the core's worker lowers the target by itself, the guest is not OOM-killed, nothing is corrupt
   boot 2 (lkl_balloon_test=nofloor: the owner reports no floor)
+    bl-refault     a guest thrashing its page cache (a sparse file larger than its RAM, read over and over) with MemAvailable high: the core reads the refault statistic and the whole balloon goes back
     bl-blocked     a shrink below a lent group: the guest's deflate waits (QUERY names the group) and completes only after the PUT
     bl-halt-lent   HALT with a loan out is refused (EBUSY) and goes through after the PUT
 
@@ -173,6 +175,33 @@ def boot1(q):
         q.log_clean('floor')
     q.gate('bl-floor', floor)
 
+    def runs():
+        # The guest driver (kernel/drivers/virtio/virtio_balloon.c, F_LKL_RUNS) inflates 2 MiB blocks, so consecutive groups are ready: the host lends a whole run
+        # as ONE unit (the exportable-blob route).  The core's test owner writes the GPU's pattern across it; the guest must not touch it.
+        q.balloon_rows('bl-runs-target', 'target', str(inflate_pages))
+        rows = q.balloon_rows('bl-runs-inflated', 'wait-actual-ge', str(inflate_pages), '60000', required=False)
+        q.check('bl-runs-inflated', rows and rows[-1].get('action') == 'wait-ok', rows)
+        info = q.balloon_rows('bl-runs-query', 'runs')[-1]
+        longest, ready = info.get('target', 0), info.get('actual', 0)
+        q.emit(dict(kind='balloon-runs', longest=longest, ready=ready, inflate_pages=inflate_pages))
+        q.check('bl-runs-2mib-blocks', info.get('errno') == 0 and longest >= 128, info)         # >= 2 MiB consecutive (128 groups): the driver took order-9 blocks
+        n = min(longest, 1024)
+        row, rows = q.script('bl-runs-lend', f'{ctl} balloon lend-run {n} 1500', 120)
+        got = next((r for r in rows if r.get('action') == 'lend-run-get'), {})
+        put = next((r for r in rows if r.get('action') == 'lend-run-put'), {})
+        q.emit(dict(kind='balloon-run-lend', want=n, got=got, put=put))
+        q.check('bl-runs-lent', got.get('errno') == 0 and got.get('actual') == n and got.get('guest_off', 1) % 16384 == 0 and got.get('epoch', 0) != 0, got)
+        q.check('bl-runs-returned', put.get('errno') == 0, put)
+        rows = q.balloon_rows('bl-runs-too-long', 'get-run', str(ready + 1), required=False)
+        q.check('bl-runs-refuses-more-than-exist', rows and rows[-1].get('errno') != 0, rows)    # EBUSY: never a partial or non-contiguous run
+        q.query('after-runs')
+        q.log_clean('runs')
+        q.balloon_rows('bl-runs-release', 'target', '0')
+        rows = q.balloon_rows('bl-runs-release-wait', 'wait-actual-le', '0', '60000', required=False)
+        q.check('bl-runs-balloon-empty', rows and rows[-1].get('action') == 'wait-ok', rows)
+    q.gate('bl-runs', runs)
+
+
     def pressure():
         start = min(49152, cap_pages)
         q.balloon_rows('bl-pressure-target', 'target', str(start))
@@ -199,6 +228,38 @@ def boot1(q):
         q.log_clean('pressure')
         q.balloon_rows('bl-pressure-release', 'target', '0')
     q.gate('bl-pressure', pressure)
+
+    # Last in the boot: its hard pressure holds the next raise for 30 s and more (the guest won), so a later gate's inflate would be refused.
+    def refault():
+        # A guest thrashing its page cache (a sparse file larger than its RAM read over and over: every pass refaults what the last one evicted) with MemAvailable high -- the cache counts
+        # as available -- is pressure the core reads from the driver's refault statistic (workingset_refault_file): the balloon goes back and the reserve is not held.
+        pages = inflate_pages
+        # the pressure gate's hog left a hold on raises (the guest won): wait it out
+        row, rows = q.script('bl-refault-target', f'{ctl} balloon raise {pages} 100000', 150)
+        q.check('bl-refault-raise-accepted', any(r.get('action') == 'raise-ok' for r in rows), rows)
+        rows = q.balloon_rows('bl-refault-inflated', 'wait-actual-ge', str(pages), '60000', required=False)
+        q.check('bl-refault-inflated', rows and rows[-1].get('action') == 'wait-ok', rows)
+        mark = len(q.console_text)
+        text = (f'{ctl} spawn --console /mnt/fixtures/balloon_probe-linux refault 40 {q.args.ram_mib * 4 // 3}; '
+                f'{ctl} balloon wait-actual-le 0 30000; {ctl} balloon query')
+        row = q.run('bl-refault-start', text, 120, required=False)
+        objs = common.objects(row.get('stdout', ''))
+        spawned = next((o for o in objs if o.get('operation') == 'spawn'), {})
+        waited = next((o for o in objs if o.get('action') in ('wait-ok', 'wait-timeout')), {})
+        q.emit(dict(kind='balloon-refault-response', pages=pages, waited=waited))
+        q.check('bl-refault-spawned', spawned.get('pid', 0) > 1, objs)
+        done = q.wait('bl-refault-wait', spawned['pid'], expected_status=None)
+        out = q.console_text[mark:]
+        events = [r for r in common.objects(out) if r.get('event') in ('refault', 'refault_start')]
+        finished = [r for r in common.objects(out) if r.get('event') == 'done']
+        q.emit(dict(kind='balloon-refault', status=done.get('status'), done=finished, events=events[:2] + events[-10:]))
+        q.check('bl-refault-balloon-emptied', waited.get('action') == 'wait-ok', dict(waited=waited, events=events[:2] + events[-4:], done=finished))
+        q.check('bl-refault-guest-thrashed', finished and finished[-1].get('ok') is True and finished[-1].get('refaults', 0) > 2048, finished)
+        # the response is the refault statistic's, not memory pressure: MemAvailable stayed far above the core's floors (256 MiB soft, 128 MiB hard)
+        q.check('bl-refault-not-memory-pressure', finished and finished[-1].get('min_avail_mib', 0) > 300, finished)
+        q.log_clean('refault')
+        q.balloon_rows('bl-refault-release', 'target', '0')
+    q.gate('bl-refault', refault)
 
 
 def boot2(q):

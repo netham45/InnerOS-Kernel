@@ -1618,6 +1618,76 @@ static int balloon_cmd(int argc, char **argv)
         balloon_row("put", err, &a);
         return 0;
     }
+    /* raise PAGES TIMEOUT_MS: TARGET again every 500 ms until the core keeps the whole size (it refuses a raise while a guest-pressure hold runs and clamps it to its ceiling). */
+    if (!strcmp(argv[0], "raise") && argc == 3) {
+        const unsigned long long want = strtoull(argv[1], NULL, 0), started = balloon_now_ms();
+        unsigned left = (unsigned)strtoul(argv[2], NULL, 0);
+
+        for (;;) {
+            a.cmd = LKL_BALLOON_TARGET;
+            a.target_pages = want;
+            err = balloon_do(&a);
+            balloon_elapsed_ms = balloon_now_ms() - started;
+            if (err == 0 && a.target_pages >= want) {
+                balloon_row("raise-ok", 0, &a);
+                return 0;
+            }
+            if (left == 0) {
+                balloon_row("raise-timeout", err, &a);
+                return 1;
+            }
+            balloon_sleep_ms(left < 500 ? left : 500);
+            left -= left < 500 ? left : 500;
+        }
+    }
+    /* runs: the longest stretch of consecutive ready groups (target) and the ready groups (actual), in 16 KiB groups. */
+    if (!strcmp(argv[0], "runs") && argc == 1) {
+        a.cmd = LKL_BALLOON_RUNS;
+        err = balloon_do(&a);
+        balloon_row("runs", err, &a);
+        return 0;
+    }
+    if (!strcmp(argv[0], "get-run") && argc == 2) {
+        a.cmd = LKL_BALLOON_GET_RUN;
+        a.target_pages = strtoull(argv[1], NULL, 0);
+        err = balloon_do(&a);
+        balloon_row("get-run", err, &a);
+        return 0;
+    }
+    if (!strcmp(argv[0], "put-run") && argc == 4) {
+        a.cmd = LKL_BALLOON_PUT_RUN;
+        a.guest_off = strtoull(argv[1], NULL, 0);
+        a.target_pages = strtoull(argv[2], NULL, 0);
+        a.epoch = strtoull(argv[3], NULL, 0);
+        err = balloon_do(&a);
+        balloon_row("put-run", err, &a);
+        return 0;
+    }
+    /* lend-run GROUPS HOLD_MS: GET_RUN, hold (the core's test owner wrote the GPU's pattern into the whole run), PUT_RUN. */
+    if (!strcmp(argv[0], "lend-run") && argc == 3) {
+        const unsigned long long groups = strtoull(argv[1], NULL, 0), t0 = balloon_now_ms();
+        unsigned long long off, epoch;
+
+        a.cmd = LKL_BALLOON_GET_RUN;
+        a.target_pages = groups;
+        err = balloon_do(&a);
+        balloon_elapsed_ms = balloon_now_ms() - t0;
+        balloon_row("lend-run-get", err, &a);
+        if (err != 0)
+            return 0;
+        off = a.guest_off;
+        epoch = a.epoch;
+        balloon_sleep_ms((unsigned)strtoul(argv[2], NULL, 0));
+        memset(&a, 0, sizeof(a));
+        a.size = sizeof(a);
+        a.cmd = LKL_BALLOON_PUT_RUN;
+        a.guest_off = off;
+        a.target_pages = groups;
+        a.epoch = epoch;
+        err = balloon_do(&a);
+        balloon_row("lend-run-put", err, &a);
+        return 0;
+    }
     /* wait-actual-ge|wait-actual-le PAGES TIMEOUT_MS: poll QUERY until the guest's balloon reaches the size (exit 1 on timeout). */
     if ((!strcmp(argv[0], "wait-actual-ge") || !strcmp(argv[0], "wait-actual-le")) && argc == 3) {
         const int ge = !strcmp(argv[0], "wait-actual-ge");

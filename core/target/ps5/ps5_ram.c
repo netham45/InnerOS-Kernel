@@ -729,15 +729,124 @@ int ps5_ram_balloon_put(ps5_u64 guest_off, ps5_u64 epoch)
     if ((guest_off & (PS5_GROUP_BYTES - 1)) != 0 || epoch == 0 || epoch > 0xffffffffu)
         return E_INVAL;
     lock();
-    if (bt_put(&bt, guest_off / PS5_GROUP_BYTES, epoch) == 0) {
+    result = bt_put(&bt, guest_off / PS5_GROUP_BYTES, epoch);
+    if (result == 0) {
         if (sdk_lookup_locked(guest_off, &lent_sdk, &lent_pa) != 0)
             lent_pa = 0;
-        result = 0;
+    } else {
+        result = result == BT_E_BUSY ? E_BUSY : E_INVAL;     /* BUSY: a registered export still maps the group */
     }
     unlock();
     if (result == 0 && lent_pa != 0)
         lkl_pgown_release("balloon-return", lent_pa, PS5_GROUP_BYTES, PGO_LENT, PGO_GUEST, 0, PGO_HERE);
     return result;
+}
+
+/* ---- runs: consecutive groups lent as one unit (core/dev/balloon_track.h) ---- */
+
+/* The index of the donated run holding `pa`, and the group's guest offset: frames are filled run by run, in order (ram claim above). */
+static int run_of_pa_locked(ps5_u64 pa, unsigned *run, ps5_u64 *guest_off)
+{
+    ps5_u64 before = 0;
+    unsigned r;
+
+    for (r = 0; r < S.n; r++) {
+        if (pa >= S.runs[r].pa && pa - S.runs[r].pa < S.runs[r].bytes) {
+            if (before + (pa - S.runs[r].pa) >= S.taken)
+                return E_INVAL;
+            *run = r;
+            *guest_off = before + (pa - S.runs[r].pa);
+            return 0;
+        }
+        before += S.runs[r].bytes;
+    }
+    return E_INVAL;
+}
+
+/* One run is lendable when its first and last groups resolve, in ONE donated run (so every group between is consecutive in physical memory and in the SDK's offsets). */
+static int balloon_run_ok(void *ctx, bt_u64 first, bt_u32 k)
+{
+    ps5_u64 sdk0, pa0, sdk1, pa1, off;
+    unsigned r0, r1;
+
+    (void)ctx;
+    if (sdk_lookup_locked(first * PS5_GROUP_BYTES, &sdk0, &pa0) != 0 ||
+        sdk_lookup_locked((first + k - 1) * PS5_GROUP_BYTES, &sdk1, &pa1) != 0)
+        return 0;
+    if (pa1 - pa0 != (ps5_u64)(k - 1) * PS5_GROUP_BYTES || sdk1 - sdk0 != pa1 - pa0)
+        return 0;
+    return run_of_pa_locked(pa0, &r0, &off) == 0 && run_of_pa_locked(pa1, &r1, &off) == 0 && r0 == r1;
+}
+
+#define LKL_BALLOON_RUN_MAX_GROUPS ((1ull << 30) / PS5_GROUP_BYTES)   /* one run: at most 1 GiB (the largest buffer Mesa 0120 builds from the balloon) */
+
+int ps5_ram_balloon_get_run(ps5_u64 groups, ps5_u64 *guest_off, ps5_u64 *epoch, ps5_u64 *sdk_offset, ps5_u64 *pa)
+{
+    ps5_u64 first = 0;
+    int result = E_BUSY;
+
+    if (guest_off == 0 || epoch == 0 || sdk_offset == 0 || pa == 0 || groups == 0 || groups > 0xffffffffu || groups > LKL_BALLOON_RUN_MAX_GROUPS)
+        return E_INVAL;
+    lock();
+    if (bt_find_run(&bt, (bt_u32)groups, balloon_run_ok, 0, &first) == 0 &&
+        sdk_lookup_locked(first * PS5_GROUP_BYTES, sdk_offset, pa) == 0) {
+        *epoch = bt_lend_run(&bt, first, (bt_u32)groups);
+        *guest_off = first * PS5_GROUP_BYTES;
+        result = 0;
+    }
+    unlock();
+    if (result == 0)
+        lkl_pgown_claim("balloon-lend-run", *pa, groups * PS5_GROUP_BYTES, PGO_GUEST, PGO_LENT, 0, PGO_HERE);
+    return result;
+}
+
+int ps5_ram_balloon_put_run(ps5_u64 guest_off, ps5_u64 groups, ps5_u64 epoch)
+{
+    ps5_u64 lent_pa = 0, lent_sdk;
+    int result;
+
+    if ((guest_off & (PS5_GROUP_BYTES - 1)) != 0 || groups == 0 || groups > 0xffffffffu || epoch == 0 || epoch > 0xffffffffu)
+        return E_INVAL;
+    lock();
+    result = bt_put_run(&bt, guest_off / PS5_GROUP_BYTES, (bt_u32)groups, epoch);
+    if (result == 0) {
+        if (sdk_lookup_locked(guest_off, &lent_sdk, &lent_pa) != 0)
+            lent_pa = 0;
+    } else {
+        result = result == BT_E_BUSY ? E_BUSY : E_INVAL;
+    }
+    unlock();
+    if (result == 0 && lent_pa != 0)
+        lkl_pgown_release("balloon-return-run", lent_pa, groups * PS5_GROUP_BYTES, PGO_LENT, PGO_GUEST, 0, PGO_HERE);
+    return result;
+}
+
+void ps5_ram_balloon_runs(ps5_u64 *longest, ps5_u64 *ready)
+{
+    bt_u32 l = 0, r = 0;
+
+    lock();
+    bt_runs(&bt, &l, &r);
+    unlock();
+    *longest = l;
+    *ready = r;
+}
+
+/* LKL_CTL_DMEMPOOL EXPORT_BO of a mapping that lies in a donated run: allowed only when every group of it is a lent balloon group; the export pins them (no PUT while it exists).  Lock held. */
+static int balloon_pin_pa_locked(ps5_u64 pa, ps5_u64 bytes, int pin)
+{
+    ps5_u64 off;
+    unsigned r;
+
+    if (bt.g == 0 || balloon_frames == 0 || (pa & (PS5_GROUP_BYTES - 1)) != 0 || (bytes & (PS5_GROUP_BYTES - 1)) != 0 || bytes == 0)
+        return E_INVAL;
+    if (run_of_pa_locked(pa, &r, &off) != 0 || pa + bytes > S.runs[r].pa + S.runs[r].bytes || off + bytes > S.taken)
+        return E_INVAL;
+    if (!pin) {
+        bt_unpin_range(&bt, off / PS5_GROUP_BYTES, (bt_u32)(bytes / PS5_GROUP_BYTES));
+        return 0;
+    }
+    return bt_pin_range(&bt, off / PS5_GROUP_BYTES, (bt_u32)(bytes / PS5_GROUP_BYTES)) == 0 ? 0 : E_BUSY;
 }
 
 ps5_u64 ps5_ram_balloon_reclaim_off(void)
@@ -751,12 +860,12 @@ ps5_u64 ps5_ram_balloon_reclaim_off(void)
 }
 
 /* The smallest balloon size (4 KiB pages) a shrink may ask the guest for without it reaching a lent page. */
-ps5_u64 ps5_ram_balloon_floor(void)
+ps5_u64 ps5_ram_balloon_floor(unsigned batch)
 {
     ps5_u64 floor;
 
     lock();
-    floor = bt_floor(&bt);
+    floor = bt_floor(&bt, batch);
     unlock();
     return floor;
 }
@@ -2397,6 +2506,7 @@ static struct {
     struct dpool pool;
     ps5_u64 pa;
     unsigned next;
+    ps5_u32 pinned;                  /* the registration maps lent balloon groups of a donated run: they are pinned until it is released */
 } DBO[LKL_DMEMPOOL_MAX_BOS];
 static lkl_u16 DBOorder[LKL_DMEMPOOL_MAX_BOS];
 static unsigned DBOn, DBOused, DBOfree, DBOrefs;
@@ -2462,7 +2572,7 @@ static int dpool_export(void *pmap, void *proc, ps5_u64 va, ps5_u64 len, ps5_u64
     struct ps5_ram_extent x;
     unsigned i, j, why = 0, slot;
     ps5_u64 total = 0;
-    int e = 0;
+    int e = 0, pinned = 0;
 
     if (handle)
         *handle = 0;
@@ -2498,8 +2608,13 @@ static int dpool_export(void *pmap, void *proc, ps5_u64 va, ps5_u64 len, ps5_u64
         if (ps5_ram_kernel_owns(pc.run[i].pa, pc.run[i].bytes))
             why = why_set(pc.run[i].pa, PS5_RAM_WHY_KERNEL_RAM);
         for (j = 0; why == 0 && j < S.n; j++)
-            if (pc.run[i].pa < S.runs[j].pa + S.runs[j].bytes && pc.run[i].pa + pc.run[i].bytes > S.runs[j].pa)
-                why = why_set(pc.run[i].pa, PS5_RAM_WHY_OVERLAP);
+            if (pc.run[i].pa < S.runs[j].pa + S.runs[j].bytes && pc.run[i].pa + pc.run[i].bytes > S.runs[j].pa) {
+                /* A donation is refused, except a BO that is wholly lent balloon groups: the guest gave them away and this export keeps them out of the guest's hands. */
+                if (bo && pc.n == 1 && balloon_pin_pa_locked(pc.run[i].pa, pc.run[i].bytes, 1) == 0)
+                    pinned = 1;
+                else
+                    why = why_set(pc.run[i].pa, PS5_RAM_WHY_OVERLAP);
+            }
         if (why == 0 && dpool_overlaps(pc.run[i].pa, pc.run[i].bytes))
             why = why_set(pc.run[i].pa, PS5_RAM_WHY_OVERLAP);
     }
@@ -2513,6 +2628,8 @@ static int dpool_export(void *pmap, void *proc, ps5_u64 va, ps5_u64 len, ps5_u64
         if (why == 0 && slot == LKL_DMEMPOOL_MAX_POOLS)
             why = why_set(0, PS5_RAM_WHY_POOLS_FULL);
     }
+    if (why != 0 && pinned)
+        (void)balloon_pin_pa_locked(pc.run[0].pa, pc.run[0].bytes, 0);
     if (why != 0) {
         PS5_STAT_INC(S.st.refused);
         e = why == PS5_RAM_WHY_FULL || why == PS5_RAM_WHY_POOLS_FULL ? E_FBIG : why == PS5_RAM_WHY_OVERLAP ? E_EXIST : why == PS5_RAM_WHY_NOT_MAPPED ? E_FAULT :
@@ -2535,6 +2652,7 @@ static int dpool_export(void *pmap, void *proc, ps5_u64 va, ps5_u64 len, ps5_u64
         d->bytes = len;
         d->nslots = 0;
         DBO[slot].pa = pc.run[0].pa;
+        DBO[slot].pinned = (ps5_u32)pinned;
         for (i = DBOn; i > pos; i--)
             DBOorder[i] = DBOorder[i - 1];
         DBOorder[pos] = (lkl_u16)slot;
@@ -2591,6 +2709,9 @@ int ps5_dmem_release(void *proc, ps5_u64 handle)
             const unsigned slot = (unsigned)(handle & 0xffffu) - 1;
             unsigned i = dbo_lower_bound(DBO[slot].pa);
 
+            if (DBO[slot].pinned)
+                (void)balloon_pin_pa_locked(DBO[slot].pa, d->bytes, 0);
+            DBO[slot].pinned = 0;
             DBOn--;
             for (; i < DBOn; i++)
                 DBOorder[i] = DBOorder[i + 1];
@@ -2734,8 +2855,12 @@ void ps5_dmem_drop_all(void)
         }
     pools += DBOn;
     slots += DBOrefs;
-    for (i = 0; i < DBOn; i++)
+    for (i = 0; i < DBOn; i++) {
+        if (DBO[DBOorder[i]].pinned)
+            (void)balloon_pin_pa_locked(DBO[DBOorder[i]].pa, DBO[DBOorder[i]].pool.bytes, 0);
+        DBO[DBOorder[i]].pinned = 0;
         DBO[DBOorder[i]].pool.proc = 0;
+    }
     DBOn = DBOused = DBOfree = DBOrefs = 0;
     DBObytes = 0;
     unlock();

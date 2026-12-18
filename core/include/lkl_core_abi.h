@@ -313,6 +313,14 @@ struct lkl_ctl_ram_args {
 #define LKL_BALLOON_GET    2u
 #define LKL_BALLOON_PUT    3u
 #define LKL_BALLOON_QUERY  4u
+/* RUNS: a buffer the renderer exports to the guest needs ONE direct-memory range.  Guest RAM is one donation, so groups that are consecutive in guest RAM are a
+ * contiguous range of direct memory.  GET_RUN lends `target_pages` consecutive groups (in; a count of 16 KiB groups, not pages) as one unit under ONE epoch:
+ * guest_off / sdk_offset / pa out are the first group's (the run is contiguous in all three), actual_pages out = the groups lent.  PUT_RUN returns it
+ * (guest_off, epoch, target_pages = groups in); EBUSY while an export (LKL_CTL_DMEMPOOL EXPORT_BO of the run's mapping) still pins it.  RUNS reports the longest
+ * stretch of consecutive ready groups (target_pages out) and the ready groups (actual_pages out), in groups.  A core without these answers EINVAL. */
+#define LKL_BALLOON_GET_RUN 5u
+#define LKL_BALLOON_PUT_RUN 6u
+#define LKL_BALLOON_RUNS    7u
 struct lkl_ctl_balloon_args {
     lkl_u32 size;
     lkl_u32 cmd;

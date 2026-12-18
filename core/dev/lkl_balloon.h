@@ -12,7 +12,11 @@ struct lkl_balloon_owner {
     int (*put)(void *ctx, lkl_u64 guest_off, lkl_u64 epoch);
     int (*bound)(void *ctx, void *td);
     /* Smallest balloon size (4 KiB pages) a shrink may ask the guest for without it reaching a lent page; NULL = 0 (core/dev/balloon_track.h). */
-    lkl_u64 (*floor)(void *ctx);
+    lkl_u64 (*floor)(void *ctx, lkl_u32 batch);   /* batch: the most pages the guest driver pops per request (256; 512 with the runs feature) */
+    /* Runs (optional; NULL = EINVAL): consecutive groups lent as one unit (LKL_BALLOON_GET_RUN / PUT_RUN / RUNS, counts in 16 KiB groups). */
+    int (*get_run)(void *ctx, lkl_u64 groups, lkl_u64 *guest_off, lkl_u64 *epoch, lkl_u64 *sdk_offset, lkl_u64 *pa);
+    int (*put_run)(void *ctx, lkl_u64 guest_off, lkl_u64 groups, lkl_u64 epoch);
+    void (*runs)(void *ctx, lkl_u64 *longest, lkl_u64 *ready);
 };
 
 /* Add before guest start with an authenticated donated-RAM owner (PS5: donated-RAM boots; test blobs: lkl_dev_balloon_add_test). */
@@ -37,5 +41,6 @@ int lkl_dev_balloon_add_test(lkl_u64 ram_frames, int no_floor, int *id_out);
 lkl_u32 lkl_dev_balloon_test_corrupt(void);
 lkl_u32 lkl_dev_balloon_test_verified(void);
 lkl_u32 lkl_dev_balloon_test_quiesce(void);
+int lkl_dev_balloon_test_pin(lkl_u64 off, lkl_u32 groups, int pin);
 #endif
 #endif

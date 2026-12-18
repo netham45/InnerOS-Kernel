@@ -6,6 +6,9 @@
  *   balloon_probe hog SECONDS LEAVE_MIB [DELAY_S]    (after DELAY_S) memory pressure with integrity checking: allocate and fill 1 MiB chunks (every word = f(chunk, offset, seed)) until MemAvailable <= LEAVE_MIB, keep the
  *                                          pressure on for SECONDS (chunks are given back when MemAvailable falls under LEAVE_MIB/2 and taken again when it rises: the balloon moves while the hog lives),
  *                                          re-verify every chunk continuously and at the end.  Exit 0 = no corrupt word, never killed.
+ *   balloon_probe refault SECONDS MIB [PATH]   page-cache thrash with plenty of MemAvailable (the cache counts as available): read a sparse MIB-MiB file front to back, over and over; MIB above the
+ *                                          guest's RAM, so every pass evicts the pages the next one wants and each re-read is a workingset refault (/proc/vmstat workingset_refault_file).  Reports the refault rate
+ *                                          and MemAvailable each second.
  *
  * One JSON object per line, fields `fixture`, `event`.  gcc -static -O2 -pthread -o balloon_probe-linux balloon_probe.c
  */
@@ -18,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -245,6 +249,58 @@ static int frag(unsigned percent, unsigned seconds)
     return 0;
 }
 
+static int refault(unsigned seconds, uint64_t mib, const char *path)
+{
+    static char buf[CHUNK];
+    uint64_t first = vmstat("workingset_refault_file"), last_count = first, total, freekb, avail, min_avail = ~0ull, passes = 0, bytes = 0;
+    double t0 = now_s(), last = t0;
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+
+    if (fd < 0 || ftruncate(fd, (off_t)(mib << 20)) != 0) {
+        printf("{\"fixture\":\"balloon_probe\",\"event\":\"done\",\"ok\":false,\"error\":\"%s\"}\n", strerror(errno));
+        return 1;
+    }
+    {
+        struct statfs sf;
+
+        memset(&sf, 0, sizeof(sf));
+        fstatfs(fd, &sf);
+        meminfo(&total, &freekb, &avail);
+        printf("{\"fixture\":\"balloon_probe\",\"event\":\"refault_start\",\"path\":\"%s\",\"fs_magic\":\"0x%llx\",\"mib\":%llu,\"avail_mib\":%llu,\"refault_file\":%llu}\n",
+               path, (unsigned long long)sf.f_type, (unsigned long long)mib, (unsigned long long)(avail / 1024), (unsigned long long)first);
+        fflush(stdout);
+    }
+    while (now_s() - t0 < (double)seconds) {
+        ssize_t r = read(fd, buf, sizeof(buf));
+
+        if (r <= 0) {                                         /* end of the file: the next pass */
+            lseek(fd, 0, SEEK_SET);
+            passes++;
+        } else {
+            bytes += (uint64_t)r;
+        }
+        if (now_s() - last >= 1.0) {
+            const uint64_t count = vmstat("workingset_refault_file");
+
+            meminfo(&total, &freekb, &avail);
+            if (avail < min_avail)
+                min_avail = avail;
+            printf("{\"fixture\":\"balloon_probe\",\"event\":\"refault\",\"t\":%.0f,\"refault_per_s\":%llu,\"avail_mib\":%llu,\"passes\":%llu,\"read_mib\":%llu}\n",
+                   now_s() - t0, (unsigned long long)((count - last_count) / (uint64_t)(now_s() - last + 0.5)), (unsigned long long)(avail / 1024),
+                   (unsigned long long)passes, (unsigned long long)(bytes >> 20));
+            fflush(stdout);
+            last_count = count;
+            last = now_s();
+        }
+    }
+    close(fd);
+    unlink(path);
+    printf("{\"fixture\":\"balloon_probe\",\"event\":\"done\",\"ok\":true,\"refaults\":%llu,\"min_avail_mib\":%llu,\"passes\":%llu}\n",
+           (unsigned long long)(vmstat("workingset_refault_file") - first), (unsigned long long)(min_avail == ~0ull ? 0 : min_avail / 1024), (unsigned long long)passes);
+    fflush(stdout);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "info") == 0)
@@ -253,6 +309,8 @@ int main(int argc, char **argv)
         return hog((unsigned)strtoul(argv[2], NULL, 0), strtoull(argv[3], NULL, 0), argc >= 5 ? (unsigned)strtoul(argv[4], NULL, 0) : 0);
     if (argc >= 4 && strcmp(argv[1], "frag") == 0)
         return frag((unsigned)strtoul(argv[2], NULL, 0), (unsigned)strtoul(argv[3], NULL, 0));
-    fprintf(stderr, "usage: balloon_probe info | hog SECONDS LEAVE_MIB [DELAY_S] | frag PERCENT SECONDS\n");
+    if (argc >= 4 && strcmp(argv[1], "refault") == 0)
+        return refault((unsigned)strtoul(argv[2], NULL, 0), strtoull(argv[3], NULL, 0), argc >= 5 ? argv[4] : "/mnt/fixtures/balloon-refault.dat");
+    fprintf(stderr, "usage: balloon_probe info | hog SECONDS LEAVE_MIB [DELAY_S] | frag PERCENT SECONDS | refault SECONDS MIB [PATH]\n");
     return 2;
 }

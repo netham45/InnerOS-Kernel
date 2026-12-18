@@ -11,7 +11,7 @@
  * Why `pos` and READY order.  Linux deflates the most recently inflated pages first (balloon_page_enqueue list_add at the head, balloon_page_list_dequeue from
  * the head).  The host cannot choose which pages a deflate names, and a deflate that names a lent page cannot complete until the loan is returned, which
  * blocks the driver's single balloon work item (it also inflates).  The READY queue therefore lends the OLDEST complete groups, and bt_floor() is the smallest
- * balloon size a shrink may be asked for without the guest reaching a lent page: the deepest lent group plus one 256-page driver batch of slack.
+ * balloon size a shrink may be asked for without the guest reaching a lent page: the deepest lent group plus one driver batch of slack.
  */
 #ifndef LKL_BALLOON_TRACK_H
 #define LKL_BALLOON_TRACK_H
@@ -21,7 +21,8 @@ typedef unsigned int bt_u32;
 typedef unsigned char bt_u8;
 
 #define BT_GROUP_PAGES 4u
-#define BT_BATCH_PAGES 256u         /* the driver inflates / deflates at most this many pages per queue buffer */
+#define BT_BATCH_PAGES 256u         /* the stock driver inflates / deflates at most this many pages per queue buffer */
+#define BT_BATCH_RUNS  512u         /* with F_RUNS (kernel/drivers/virtio/virtio_balloon.c): one 2 MiB block per request */
 #define BT_E_BUSY   16
 #define BT_E_EXIST  17
 #define BT_E_INVAL  22
@@ -32,7 +33,7 @@ struct bt_group {
     bt_u8 inflated;
     bt_u8 lent;
     bt_u8 ready;
-    bt_u8 pad;
+    bt_u8 pinned;                   /* an exported blob maps this lent group (a core registration): no PUT until it is released */
     bt_u32 next, prev;              /* READY queue while ready, LOAN list while lent (indices + 1; 0 = end) */
     bt_u32 pos;
 };
@@ -52,7 +53,7 @@ struct bt {
 static inline void bt_group_clear(struct bt_group *g)
 {
     g->epoch = 0;
-    g->inflated = g->lent = g->ready = g->pad = 0;
+    g->inflated = g->lent = g->ready = g->pinned = 0;
     g->next = g->prev = 0;
     g->pos = 0;
 }
@@ -223,6 +224,8 @@ static inline int bt_put(struct bt *t, bt_u64 at, bt_u64 epoch)
     g = &t->g[at];
     if (!g->lent || g->epoch != epoch)
         return BT_E_INVAL;
+    if (g->pinned)
+        return BT_E_BUSY;
     if (g->prev != 0)
         t->g[g->prev - 1].next = g->next;
     else
@@ -246,19 +249,163 @@ static inline int bt_put(struct bt *t, bt_u64 at, bt_u64 epoch)
     return 0;
 }
 
+/* ---- runs: consecutive groups lent as one unit ------------------------------------------------------------------------------------------------------------------
+ * A buffer the renderer exports to the guest (a Venus blob) needs ONE direct-memory range: guest RAM is one donation, so groups that are consecutive in guest RAM
+ * (and in the SDK's offsets, which `ok` judges) are a contiguous range of direct memory.  The guest driver inflates 2 MiB blocks (virtio_balloon.c overlay), whose
+ * groups complete in order, so the READY queue holds long runs.  A run is lent under ONE epoch and returned as one; a registered export pins it. */
+typedef int (*bt_run_ok)(void *ctx, bt_u64 first, bt_u32 k);
+
+static inline bt_u32 bt_ready_stretch(const struct bt *t, bt_u64 at, bt_u32 cap)
+{
+    bt_u32 n = 0;
+
+    while (n < cap && at + n < t->groups && t->g[at + n].ready)
+        n++;
+    return n;
+}
+
+/* The first stretch of >= k consecutive ready groups that `ok` accepts (NULL: any).  Not taken until bt_lend_run(). */
+static inline int bt_find_run(const struct bt *t, bt_u32 k, bt_run_ok ok, void *ctx, bt_u64 *first)
+{
+    bt_u32 i = t->ready_head, scanned = 0;
+
+    if (t->g == 0)
+        return BT_E_NOTSUP;
+    if (t->draining || !bt_epoch_left(t) || k == 0)
+        return BT_E_BUSY;
+    for (; i != 0 && scanned < (1u << 20); i = t->g[i - 1].next, scanned++) {
+        const bt_u64 at = i - 1u;
+
+        if (at != 0 && t->g[at - 1].ready)
+            continue;                                /* inside a stretch: judged from its start */
+        if (bt_ready_stretch(t, at, k) < k)
+            continue;
+        if (ok != 0 && !ok(ctx, at, k))
+            continue;
+        *first = at;
+        return 0;
+    }
+    return BT_E_BUSY;
+}
+
+/* The longest stretch of consecutive ready groups, and the ready groups in all. */
+static inline void bt_runs(const struct bt *t, bt_u32 *longest, bt_u32 *ready)
+{
+    bt_u32 i = t->ready_head, scanned = 0;
+
+    *longest = 0;
+    *ready = t->ready_count;
+    for (; t->g != 0 && i != 0 && scanned < (1u << 20); i = t->g[i - 1].next, scanned++) {
+        const bt_u64 at = i - 1u;
+        bt_u32 n;
+
+        if (at != 0 && t->g[at - 1].ready)
+            continue;
+        n = bt_ready_stretch(t, at, 0xffffffffu);
+        if (n > *longest)
+            *longest = n;
+    }
+}
+
+static inline bt_u32 bt_lend_run(struct bt *t, bt_u64 first, bt_u32 k)
+{
+    const bt_u32 epoch = ++t->epoch;
+
+    for (bt_u32 j = 0; j < k; j++) {
+        struct bt_group *g = &t->g[first + j];
+        const bt_u64 at = first + j;
+
+        bt_ready_unlink(t, at);
+        g->lent = 1;
+        g->epoch = epoch;
+        g->prev = 0;
+        g->next = t->loan_head;
+        if (t->loan_head != 0)
+            t->g[t->loan_head - 1].prev = (bt_u32)at + 1;
+        t->loan_head = (bt_u32)at + 1;
+        t->lent++;
+        if (g->pos > t->lent_hi)
+            t->lent_hi = g->pos;
+    }
+    return epoch;
+}
+
+/* Every group of the run is lent under `epoch` and none is pinned, or nothing changes. */
+static inline int bt_run_check(const struct bt *t, bt_u64 first, bt_u32 k, bt_u64 epoch)
+{
+    if (t->g == 0 || k == 0 || first + k > t->groups || epoch == 0 || epoch > 0xffffffffu)
+        return BT_E_INVAL;
+    for (bt_u32 j = 0; j < k; j++)
+        if (!t->g[first + j].lent || t->g[first + j].epoch != epoch)
+            return BT_E_INVAL;
+    return 0;
+}
+
+static inline int bt_put_run(struct bt *t, bt_u64 first, bt_u32 k, bt_u64 epoch)
+{
+    int e = bt_run_check(t, first, k, epoch);
+
+    if (e != 0)
+        return e;
+    for (bt_u32 j = 0; j < k; j++)
+        if (t->g[first + j].pinned)
+            return BT_E_BUSY;
+    for (bt_u32 j = k; j-- > 0;) {                   /* last first: the run goes back to the head in order */
+        struct bt_group *g = &t->g[first + j];
+        const bt_u64 at = first + j;
+
+        if (g->prev != 0)
+            t->g[g->prev - 1].next = g->next;
+        else
+            t->loan_head = g->next;
+        if (g->next != 0)
+            t->g[g->next - 1].prev = g->prev;
+        g->next = g->prev = 0;
+        g->lent = 0;
+        t->lent--;
+        bt_ready_push_head(t, at);
+    }
+    t->lent_hi = 0;
+    for (bt_u32 i = t->loan_head; i != 0; i = t->g[i - 1].next)
+        if (t->g[i - 1].pos > t->lent_hi)
+            t->lent_hi = t->g[i - 1].pos;
+    return 0;
+}
+
+/* A registered export maps these lent groups: pin (no PUT) / unpin.  Pins nest by group, one level (a range is exported once). */
+static inline int bt_pin_range(struct bt *t, bt_u64 first, bt_u32 k)
+{
+    if (t->g == 0 || k == 0 || first + k > t->groups)
+        return BT_E_INVAL;
+    for (bt_u32 j = 0; j < k; j++)
+        if (!t->g[first + j].lent || t->g[first + j].pinned)
+            return BT_E_BUSY;
+    for (bt_u32 j = 0; j < k; j++)
+        t->g[first + j].pinned = 1;
+    return 0;
+}
+
+static inline void bt_unpin_range(struct bt *t, bt_u64 first, bt_u32 k)
+{
+    if (t->g == 0 || first + k > t->groups)
+        return;
+    for (bt_u32 j = 0; j < k; j++)
+        t->g[first + j].pinned = 0;
+}
+
 static inline bt_u64 bt_reclaim_off(const struct bt *t)
 {
     return t->loan_head == 0 ? ~(bt_u64)0 : ((bt_u64)t->loan_head - 1) * (BT_GROUP_PAGES * 4096ull);
 }
 
 /* The smallest balloon size (4 KiB pages) a shrink can ask the guest for without it popping a lent page. */
-static inline bt_u64 bt_floor(const struct bt *t)
+static inline bt_u64 bt_floor(const struct bt *t, bt_u32 batch)
 {
     bt_u64 f;
 
     if (t->lent == 0)
         return 0;
-    f = (bt_u64)t->lent_hi + BT_BATCH_PAGES;
+    f = (bt_u64)t->lent_hi + batch;
     return f < t->inflated_pages ? f : t->inflated_pages;
 }
 

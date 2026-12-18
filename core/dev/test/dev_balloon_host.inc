@@ -273,6 +273,7 @@ static void t_balloon_policy(void)
     volatile uint64_t *ram;
     int id = -1, used2 = 0;
 
+    g_drv_decline |= 1ull << 20;                         /* a stock driver: no runs feature, 256 PFNs per request (the floor's slack is 256) */
     reset_mocks();
     ram = (volatile uint64_t *)arena_alloc((uint64_t)P_FRAMES * 4096);   /* the test owner's pages: the arena bottom, lkl_host_ram_base() */
     CHECK_EQ((uintptr_t)ram, (uintptr_t)g_arena);
@@ -377,6 +378,7 @@ static void t_balloon_policy(void)
         a.cmd = LKL_BALLOON_GET; a.guest_off = ~0ull;
         CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), LKL_EBUSY);   /* draining: no new loans */
     }
+    g_drv_decline &= ~(1ull << 20);
     end();
 }
 
@@ -523,8 +525,193 @@ static void t_balloon_no_oscillation(void)
     CHECK_EQ(p_target(&d, 300, &eff), 0);
     CHECK(lkl_dev_balloon_stuck_gives_up() >= 1);
     CHECK(g_wait_target(&d, 0, 1500));                                     /* back to what it holds (0) */
-    CHECK_EQ(lkl_dev_balloon_ceiling(), 0);
+    CHECK_EQ(lkl_dev_balloon_ceiling(), 128);                              /* never closed completely: a quarter of this small cap (64 MiB of a real one) */
     CHECK_EQ(p_target(&d, 300, &eff), 0);
     CHECK_EQ(eff, 0);                                                      /* held and under the ceiling: refused */
+    /* The balloon is empty and idle now (no stats, no ticks once the hold ran out): the ceiling regrows by the CLOCK, so a raise is eventually granted.  (A tick count
+     * left it shut for ever: the raise was refused, the balloon stayed empty, nothing ticked.) */
+    for (int i = 0; i < 200 && eff != 300; i++) { usleep(50000); p_target(&d, 300, &eff); mmio_w(&d, 0x104, eff); }   /* the driver inflates to what it is granted */
+    CHECK_EQ(eff, 300);
+    end();
+}
+
+/* ---- runs: consecutive groups lent as one unit (the exportable-blob route) ----------------------------------------------------------------------------------- */
+static void t_balloon_runs(void)
+{
+    struct drv d;
+    struct lkl_ctl_balloon_args a = { .size = sizeof(a) };
+    int id = -1;
+    uint64_t epoch;
+    uint32_t drop[] = { 130 };
+
+    reset_mocks();
+    (void)arena_alloc((uint64_t)P_FRAMES * 4096);
+    CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
+    CHECK_EQ(lkl_dev_balloon_add_test(P_FRAMES, 0, &id), 0);
+    drv_probe(&d, 0, 3, 128);
+    p_inflate(&d, 0, 512);                                       /* 128 consecutive groups, as a 2 MiB-block inflate completes them */
+    CHECK(drv_wait_used(&d, 0, 2, 200));
+    a.cmd = LKL_BALLOON_RUNS;
+    CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
+    CHECK_EQ(a.target_pages, 128);                               /* the longest stretch, in groups */
+    CHECK_EQ(a.actual_pages, 128);
+    a.cmd = LKL_BALLOON_GET_RUN; a.target_pages = 100;
+    CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
+    CHECK_EQ(a.guest_off, 0);
+    CHECK_EQ(a.actual_pages, 100);                               /* the groups lent */
+    CHECK(a.epoch != 0 && a.sdk_offset == 0x100000000ull && a.pa == 0x200000000ull);
+    epoch = a.epoch;
+    a.cmd = LKL_BALLOON_GET_RUN; a.target_pages = 100;
+    CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), LKL_EBUSY);   /* only 28 consecutive groups are left */
+    a.cmd = LKL_BALLOON_RUNS;
+    CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
+    CHECK_EQ(a.target_pages, 28);
+    /* every page of the run was handed over with the GPU's pattern: a guest write is caught on PUT_RUN */
+    CHECK_EQ(lkl_dev_balloon_test_corrupt(), 0);
+    /* a registered export pins the run: no PUT_RUN, and a single PUT of one of its groups is refused too */
+    CHECK_EQ(lkl_dev_balloon_test_pin(0, 100, 1), 0);
+    a.cmd = LKL_BALLOON_PUT_RUN; a.guest_off = 0; a.target_pages = 100; a.epoch = epoch;
+    CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), LKL_EBUSY);
+    a.cmd = LKL_BALLOON_PUT; a.guest_off = 16384; a.epoch = epoch;
+    CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), LKL_EBUSY);
+    CHECK_EQ(lkl_dev_balloon_test_pin(0, 100, 1), LKL_EBUSY);   /* one export per range */
+    /* a deflate naming a pinned, lent group waits (the guest cannot take it back) */
+    {
+        uint32_t g0[] = { 0, 1, 2, 3 };
+
+        b_post(&d, 1, g0, 4);
+        CHECK(!drv_wait_used(&d, 1, 1, 30));
+    }
+    CHECK_EQ(lkl_dev_balloon_test_pin(0, 100, 0), 0);
+    a.cmd = LKL_BALLOON_PUT_RUN; a.guest_off = 0; a.target_pages = 100; a.epoch = epoch + 1;
+    CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), LKL_EINVAL);  /* a stale epoch */
+    a.target_pages = 100; a.epoch = epoch;
+    CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
+    CHECK(drv_wait_used(&d, 1, 1, 200));                        /* the queued deflate of group 0 completes after the PUT */
+    a.cmd = LKL_BALLOON_RUNS;
+    CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
+    CHECK_EQ(a.target_pages, 127);                              /* group 0 was deflated: the stretch starts at 1 */
+    CHECK_EQ(lkl_dev_balloon_test_corrupt(), 0);
+    /* a hole splits the stretch: deflate one page of group 32 */
+    b_post(&d, 1, drop, 1);
+    CHECK(drv_wait_used(&d, 1, 2, 200));
+    a.cmd = LKL_BALLOON_RUNS;
+    CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
+    CHECK_EQ(a.target_pages, 95);                               /* groups 33..127 */
+    a.cmd = LKL_BALLOON_GET_RUN; a.target_pages = 96;
+    CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), LKL_EBUSY);
+    a.target_pages = 31;
+    CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);           /* groups 1..31, the other stretch */
+    CHECK_EQ(a.guest_off, 1 * 16384);
+    end();
+}
+
+/* ---- page-cache refaults as pressure (the vendor statistic 16, pages) ------------------------------------------------------------------------------------- */
+static void r_stats(struct drv *d, int *posted, uint64_t total, uint64_t avail, uint64_t refaults)
+{
+    uint8_t *s = arena_alloc(30);
+    const uint16_t tags[3] = { 5, 6, 16 };
+    const uint64_t vals[3] = { total, avail, refaults };
+    void *v[1] = { s };
+    uint32_t len[1] = { 30 };
+
+    for (int i = 0; i < 3; i++) {
+        memcpy(s + i * 10, &tags[i], 2);
+        memcpy(s + i * 10 + 2, &vals[i], 8);
+    }
+    drv_submit(d, 2, 1, v, len, 0);
+    drv_notify(d, 2);
+    (*posted)++;
+}
+/* Post snapshots for `ms` milliseconds with the counter growing at `rate` pages a second (by this test's own clock: the core divides by its own). */
+static uint64_t r_run(struct drv *d, int *posted, uint64_t counter, uint64_t rate, int ms, uint64_t avail, int stop_on_target_zero)
+{
+    long t0 = g_ms(), last = t0;
+
+    while (g_ms() - t0 < ms) {
+        long now;
+
+        CHECK(*posted == 0 || drv_wait_used(d, 2, *posted, 3000));   /* the previous snapshot was completed (at a tick): the counter is read now */
+        now = g_ms();
+        counter += rate * (uint64_t)(now - last) / 1000u;
+        last = now;
+        r_stats(d, posted, 4 * GIB, avail, counter);
+        if (stop_on_target_zero && mmio_r(d, 0x100) == 0)
+            break;
+    }
+    return counter;
+}
+static void r_setup(struct drv *d)
+{
+    int id = -1;
+    uint32_t eff;
+
+    reset_mocks();
+    (void)arena_alloc((uint64_t)P_FRAMES * 4096);
+    CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
+    CHECK_EQ(lkl_dev_balloon_add_test(P_FRAMES, 0, &id), 0);
+    drv_probe(d, 0, 3, 128);
+    CHECK_EQ(p_target(d, 512, &eff), 0);
+    mmio_w(d, 0x104, 512);
+    p_inflate(d, 0, 512);
+    CHECK(drv_wait_used(d, 0, 2, 200));
+}
+static void t_balloon_refault(void)
+{
+    struct drv d;
+    int posted = 0;
+    uint32_t eff = 0;
+    uint64_t c = 1000;
+
+    r_setup(&d);
+    /* Plenty of MemAvailable throughout: only the refaults speak.  A guest refaulting 300 pages/s (a game reading its assets) is left alone. */
+    c = r_run(&d, &posted, c, 300, 800, 3 * GIB, 0);
+    CHECK_EQ(mmio_r(&d, 0x100), 512);
+    CHECK_EQ(lkl_dev_balloon_pressure_events(), 0);
+    /* 5000 pages/s: hard, the whole balloon goes back and the ceiling halves; the raise that follows is clamped by it. */
+    c = r_run(&d, &posted, c, 5000, 1500, 3 * GIB, 1);
+    CHECK(g_wait_target(&d, 0, 1500));
+    CHECK_EQ(lkl_dev_balloon_hard_events(), 1);
+    CHECK(lkl_dev_balloon_ceiling() <= 256);
+    mmio_w(&d, 0x104, 0);
+    /* The thrash stops: after the hold a raise is accepted, but never above the ceiling (it composes with the AIMD ceiling). */
+    for (int i = 0; i < 100 && eff == 0; i++) { p_target(&d, 512, &eff); if (!eff) usleep(50000); }
+    CHECK(eff != 0 && eff <= lkl_dev_balloon_ceiling());            /* a raise never exceeds the ceiling (it regrows only after quiet ticks: the hold doubles while the thrash lasts) */
+    (void)c;
+    end();
+}
+static void t_balloon_refault_soft(void)
+{
+    struct drv d;
+    int posted = 0;
+    uint64_t c = 1000;
+
+    r_setup(&d);
+    /* 1500 pages/s (the soft zone, 1024 .. 2048): the balloon halves on each snapshot, never a hard event; the ceiling follows it down. */
+    c = r_run(&d, &posted, c, 1500, 500, 3 * GIB, 0);
+    CHECK(mmio_r(&d, 0x100) < 512);
+    CHECK(lkl_dev_balloon_pressure_events() >= 1);
+    CHECK_EQ(lkl_dev_balloon_hard_events(), 0);
+    CHECK(lkl_dev_balloon_ceiling() <= 384);
+    (void)c;
+    end();
+}
+
+/* ---- a stale snapshot must not shut the balloon for ever ----------------------------------------------------------------------------------------------------- */
+static void t_balloon_stale_stats(void)
+{
+    struct drv d;
+    int posted = 0;
+    uint32_t eff = 0;
+
+    r_setup(&d);
+    /* A guest hog: MemAvailable 100 MiB of 4 GiB.  Hard pressure: the balloon goes back. */
+    r_stats(&d, &posted, 4 * GIB, 100 * MIB_, 1000);
+    CHECK(g_wait_target(&d, 0, 1500));
+    mmio_w(&d, 0x104, 0);                                         /* the driver deflated */
+    /* The hog is long gone but the balloon is empty: no tick, no new snapshot.  The raise limit would stay "no headroom" for ever on that last word; a stale one
+     * allows a probing step, so the inflation starts and snapshots flow again. */
+    for (int i = 0; i < 300 && eff == 0; i++) { p_target(&d, 256, &eff); if (!eff) usleep(50000); }
+    CHECK(eff != 0);
     end();
 }
