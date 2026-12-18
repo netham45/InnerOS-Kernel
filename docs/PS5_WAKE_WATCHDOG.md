@@ -27,6 +27,12 @@ wake of another channel that merely shares the bucket never counts.  `sem_up` st
 Each sleep is reported at 100 ms, 1 s, 10 s ... of age (ladder kept in the thread record).  A scan visits at most 256 thread records from a persistent cursor and emits at most 16
 events; the rest stays pending in the records (`deferred=`), nothing is dropped.
 
+### Wake-one pools (WORD_LOST is not raised for a sleeper a wake_one passed over)
+
+`host_wake_one` wakes ONE sleeper of the channel but stamps every armed sleeper as addressed.  A pool that sleeps on one word and posts one wake per job (the 16 net workers on `N.kick`, `net_kick` = word + `lkl_host_wake_one`) therefore always has sleepers with `*word != value slept on` and a wake "addressed" to them: that is the protocol working (the woken worker drains the queue), not a lost wake.  Before this rule one such pool produced 355 / 423 / 170 `word_lost` events in the three BL4 logs of 17-18 Dec (16 `lkl-task` threads, tids 102388-102403, all on one core word, `a` one or a few below `b`, `sg=` with 1-14 wakes), plus the `wakewd-sched` lines they trigger, and the "burst in the final second" of 09:05 was that pool's idle sleep.  [INFERENCE: the log prints the word's address, not its name; that it is `N.kick` rests on 16 = `lkl_host_irq_pump_count()` net workers, thread ids created back to back by `net_init`, one shared word, and wake_one being the only wake `net_kick` makes.  Nothing else in `core/` has sixteen `thread_create` sleepers on one word.]
+
+A wake_one with two or more sleepers armed on the channel now marks each of them `wd_wake_shared`; `WORD_LOST` is not raised for a marked sleep.  A wake_all, or a wake_one with a single sleeper (it must wake it), clears the mark, and a store with no wake at all was never marked: those are still reported (`tests/core_host_ops_host.c` test_wake_watch: pool case, lone wake_one, wake_all after wake_one, the earlier lost-wake and woken-but-not-run cases).  A true lost wake_one in a pool of two or more is not distinguishable from a pass-over and is not reported.
+
 ## Lines
 
 ```

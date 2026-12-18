@@ -194,6 +194,7 @@ struct host_rec {
     u64 wd_wake_tsc;                     /* the latest wake addressed to this very sleep (written by the waker, under the bucket); 0 = none yet */
     void *wd_wake_td;                    /* ... and the thread that made it (identity only) */
     u32 wd_wake_n;                       /* wakes addressed to this sleep */
+    u32 wd_wake_shared;                  /* 1: the latest wake addressed to this sleep was a wake_one with another sleeper armed on the channel, so it may legitimately have gone to that one */
 #if defined(LKL_PF) && LKL_PF
     u32 pf_target;                      /* waiter's own target decision, under its semaphore bucket */
 #endif

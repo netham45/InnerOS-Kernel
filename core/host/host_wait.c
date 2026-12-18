@@ -138,20 +138,32 @@ struct host_wb {
 #endif
 };
 
-/* Bucket held: every armed sleeper of `chan` learns that (and who) woke it. */
+/* Bucket held: every armed sleeper of `chan` learns that (and who) woke it.  A wake_one wakes ONE of them: with two or more armed on the channel each is marked `wd_wake_shared`, because
+ * the word having moved while it still sleeps is then what the protocol expects of the sleepers that were passed over (the net workers: 16 sleepers on N.kick, one wake per call), not a lost wake.
+ * A wake_all, or a wake_one with a single sleeper, must wake it: the mark is cleared. */
 static inline void
-wb_stamp_wake(struct host_wb *b, const void *chan)
+wb_stamp_wake(struct host_wb *b, const void *chan, int one)
 {
     struct host_rec *a;
     u64 now = host_tsc() | 1u;
     void *td = host_curthread();
+    u32 shared = 0;
 
     H_STORE(&b->wake_n, b->wake_n + 1);
+    if (one) {
+        u32 n = 0;
+
+        for (a = b->armed; a != NULL && n < 2; a = a->wd_next)
+            if (a->wd_obj == chan)
+                n++;
+        shared = n >= 2;
+    }
     for (a = b->armed; a != NULL; a = a->wd_next)
         if (a->wd_obj == chan) {
             H_STORE(&a->wd_wake_tsc, now);
             H_STORE(&a->wd_wake_td, td);
             H_STORE(&a->wd_wake_n, a->wd_wake_n + 1);
+            H_STORE(&a->wd_wake_shared, shared);
         }
 }
 
@@ -183,6 +195,7 @@ host_wd_arm(struct host_wb *b, struct host_rec *r, u32 kind, const void *obj, u6
     H_STORE(&r->wd_wake_tsc, 0);
     H_STORE(&r->wd_wake_td, (void *)0);
     H_STORE(&r->wd_wake_n, 0);
+    H_STORE(&r->wd_wake_shared, 0);
     r->wd_b = b;
     r->wd_next = b->armed;
     r->wd_prev = &b->armed;
@@ -392,7 +405,7 @@ host_wake_one(const void *chan)
     b = host_wb_for(chan);
 
     host_wb_lock(b);
-    wb_stamp_wake(b, chan);
+    wb_stamp_wake(b, chan, 1);
 #if defined(LKL_PF) && LKL_PF
     pf_wait_wake(b->pf_waiters, chan, 0);
 #endif
@@ -410,7 +423,7 @@ host_wake_all(const void *chan)
     b = host_wb_for(chan);
 
     host_wb_lock(b);
-    wb_stamp_wake(b, chan);
+    wb_stamp_wake(b, chan, 0);
 #if defined(LKL_PF) && LKL_PF
     pf_wait_wake(b->pf_waiters, chan, 1);
 #endif
@@ -1013,12 +1026,12 @@ wd_scan_one(struct host_rec *r, void *arg)
     case HOST_WD_K_WORD32:
         a = (u32)val;
         bb = H_LOAD((const u32 *)obj);
-        lost = bb != a;
+        lost = bb != a && !H_LOAD(&r->wd_wake_shared);          /* a sleeper passed over by a wake_one is not a lost wake */
         break;
     case HOST_WD_K_WORD64:
         a = val;
         bb = H_LOAD((const u64 *)obj);
-        lost = bb != a;
+        lost = bb != a && !H_LOAD(&r->wd_wake_shared);
         break;
     case HOST_WD_K_MUTEX: {
         u32 st;

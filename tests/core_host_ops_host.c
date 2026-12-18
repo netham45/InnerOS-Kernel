@@ -3476,7 +3476,17 @@ struct wd_wctx {
     int rc, done;
     struct lkl_sem *s;
     struct lkl_mutex *m;
+    lkl_u32 *wp;                        /* wd_shared_waiter: the word several waiters sleep on */
 };
+static void wd_shared_waiter(void *p)
+{
+    struct wd_wctx *c = p;
+
+    mock_resume_delay_tls_ms = c->delay_ms;
+    c->rc = lkl_host_wait_ms(c->wp, 0, c->ms);
+    mock_resume_delay_tls_ms = 0;
+    __atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
+}
 static void wd_word_waiter(void *p)
 {
     struct wd_wctx *c = p;
@@ -3647,6 +3657,85 @@ static void test_wake_watch(void)
     wd_scan(&cap, &st, 30, 2, 0, 0);
     CHECK(cap.n == 1 && cap.ev[0].kind == LKL_HOST_WD_WORD_LOST);
     CHECK(cap.ev[0].sig_same_chan == 1 && cap.ev[0].sig_n == 1 && cap.ev[0].sig_td != NULL && cap.ev[0].sig_age_ns > 0 && cap.ev[0].sig_age_ns < 400000000ull);
+    CHECK(wait_for(wd_done, &c, 3000) && c.rc == 0);
+    CHECK(ops->thread_join(t) == 0);
+
+    /* WAKE_ONE POOL (the net workers: sleepers on one word, one wake per post): the word moved and one wake_one woke ONE sleeper; the two it passed over are asleep by design, not lost wakes */
+    {
+        static lkl_u32 pool_w;
+        int woke = 0;
+
+        memset(&cap, 0, sizeof(cap));
+        memset(cw, 0, sizeof(cw));
+        pool_w = 0;
+        for (i = 0; i < 3; i++) {
+            cw[i].wp = &pool_w;
+            cw[i].ms = 20000;
+            tt[i] = ops->thread_create(wd_shared_waiter, &cw[i]);
+            CHECK(tt[i] != 0);
+        }
+        sleep_ms(150);                                          /* all three armed */
+        __atomic_store_n(&pool_w, 1, __ATOMIC_SEQ_CST);
+        lkl_host_wake_one(&pool_w);
+        sleep_ms(120);
+        wd_scan(&cap, &st, 30, 2, 0, 0);
+        wd_scan(&cap, &st, 30, 2, 0, 0);
+        for (i = 0; i < 3; i++)
+            woke += wd_done(&cw[i]) != 0;
+        CHECK(woke == 1);                                       /* wakeup_one woke exactly one of them */
+        CHECK(cap.n == 0);                                      /* and the other two are not reported */
+        lkl_host_wake(&pool_w);                                 /* a wake_all addressed to a sleeper clears the allowance: they leave */
+        for (i = 0; i < 3; i++) {
+            CHECK(wait_for(wd_done, &cw[i], 3000) && cw[i].rc == 0);
+            CHECK(ops->thread_join(tt[i]) == 0);
+        }
+    }
+
+    /* a wake_all AFTER a wake_one clears the allowance: two sleepers whose threads run 500 ms late, wake_one (shared: nothing reported), then wake_all (each must now be woken: both reported) */
+    {
+        static lkl_u32 pool2_w;
+
+        memset(&cap, 0, sizeof(cap));
+        memset(cw, 0, sizeof(cw));
+        pool2_w = 0;
+        for (i = 0; i < 2; i++) {
+            cw[i].wp = &pool2_w;
+            cw[i].ms = 20000;
+            cw[i].delay_ms = 500;
+            tt[i] = ops->thread_create(wd_shared_waiter, &cw[i]);
+            CHECK(tt[i] != 0);
+        }
+        sleep_ms(120);
+        __atomic_store_n(&pool2_w, 1, __ATOMIC_SEQ_CST);
+        lkl_host_wake_one(&pool2_w);
+        sleep_ms(80);
+        wd_scan(&cap, &st, 30, 2, 0, 0);
+        wd_scan(&cap, &st, 30, 2, 0, 0);
+        CHECK(cap.n == 0);
+        lkl_host_wake(&pool2_w);
+        sleep_ms(80);
+        wd_scan(&cap, &st, 30, 2, 0, 0);
+        wd_scan(&cap, &st, 30, 2, 0, 0);
+        CHECK(cap.n == 2 && cap.ev[0].kind == LKL_HOST_WD_WORD_LOST && cap.ev[1].kind == LKL_HOST_WD_WORD_LOST);
+        for (i = 0; i < 2; i++) {
+            CHECK(wait_for(wd_done, &cw[i], 3000) && cw[i].rc == 0);
+            CHECK(ops->thread_join(tt[i]) == 0);
+        }
+    }
+
+    /* a wake_one to a LONE sleeper must wake it: woken but never run is still reported (the allowance is for a sleeper another sleeper could have taken the wake from) */
+    memset(&cap, 0, sizeof(cap));
+    memset(&c, 0, sizeof(c));
+    c.ms = 20000;
+    c.delay_ms = 500;
+    t = ops->thread_create(wd_word_waiter, &c);
+    sleep_ms(40);
+    __atomic_store_n(&c.w, 1, __ATOMIC_SEQ_CST);
+    lkl_host_wake_one(&c.w);
+    sleep_ms(80);
+    wd_scan(&cap, &st, 30, 2, 0, 0);
+    wd_scan(&cap, &st, 30, 2, 0, 0);
+    CHECK(cap.n == 1 && cap.ev[0].kind == LKL_HOST_WD_WORD_LOST && cap.ev[0].sig_same_chan == 1 && cap.ev[0].sig_n == 1);
     CHECK(wait_for(wd_done, &c, 3000) && c.rc == 0);
     CHECK(ops->thread_join(t) == 0);
 
