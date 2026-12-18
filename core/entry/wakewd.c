@@ -97,20 +97,29 @@ ww_sched(const char *who, lkl_u32 tid, void *td)
 }
 #endif
 
+/* Every finding that says "this sleeper was (or should have been) woken and has not run" carries the host's view of the sleeper (state, CPU, priority) and of its waker: a thread that was
+ * woken and is still asleep in the guest's words (WORD_LOST with sig_n > 0) is either not on the sleep queue (a real lost wake) or runnable and never dispatched by the host (rs=2/3).  Only the
+ * every-sleeper SLEEPER ladder is left out: it would probe every idle thread. */
+static int
+ww_probe_kind(lkl_u32 kind)
+{
+    return kind >= LKL_HOST_WD_WORD_LOST && kind <= LKL_HOST_WD_SEM_GRANTED;
+}
+
 static void
 ww_emit(const struct lkl_host_wd_event *e, void *arg)
 {
     int rs = -1;
 
     (void)arg;
-    if (e->kind == LKL_HOST_WD_SEM_GRANTED)
+    if (ww_probe_kind(e->kind))
         rs = lkl_host_thread_runstate(e->td);       /* 1 asleep (the wakeup(9) never ran it), 2/3 runnable (the host never scheduled it), 4 on a CPU */
     lkl_printf("ps5: wakewd %s l=%u tid=%u %.15s obj=%llx age=%llu a=%llx b=%llx sg=%llu/%u/%llx rs=%d\n",
                e->kind < 7 ? ww_kind[e->kind] : ww_kind[0], e->level, e->tid, e->name, (unsigned long long)e->obj,
                (unsigned long long)(e->age_ns / 1000000ull), (unsigned long long)e->a, (unsigned long long)e->b,
                (unsigned long long)(e->sig_age_ns / 1000000ull), e->sig_n, (unsigned long long)(unsigned long)e->sig_td, rs);
 #if LKL_TARGET_TD_SCHED_PROBE
-    if (e->kind == LKL_HOST_WD_SEM_GRANTED) {
+    if (ww_probe_kind(e->kind)) {
         ww_sched("recip", e->tid, e->td);
         ww_sched("waker", e->tid, e->sig_td);
     }

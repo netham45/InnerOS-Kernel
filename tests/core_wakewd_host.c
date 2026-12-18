@@ -173,13 +173,13 @@ int main(void)
         t += 250000000ull;
         tsc += 250000000ull * 36ull / 10ull;
         ww_tick(t, tsc);
-        CHECK(nrec == (LKL_TARGET_TD_SCHED_PROBE && emit_kind == LKL_HOST_WD_SEM_GRANTED ? 3 : 1) && longest < 199);       /* SEM_GRANTED adds the recipient's and the waker's scheduler lines */
+        CHECK(nrec == (LKL_TARGET_TD_SCHED_PROBE ? 3 : 1) && longest < 199);       /* every lost-wake finding adds the recipient's and the waker's scheduler lines */
         CHECK(strstr(ring, "ps5: wakewd ") == ring);
         CHECK(strstr(ring, ww_kind[emit_kind]) == ring + strlen("ps5: wakewd "));
         CHECK(strstr(ring, " l=14 tid=4000000000 abcdefghijklmno obj=ffffffffffffffff ") != NULL);
         CHECK(strstr(ring, " sg=8888888888888/4000000000/7fffffffffff rs=") != NULL);
     }
-    CHECK(strstr(ring, " rs=3\n") != NULL);                               /* SEM_GRANTED (the last kind): the host thread state is looked up */
+    CHECK(strstr(ring, " rs=3\n") != NULL);                               /* the host thread state is looked up for every finding kind */
 #if LKL_TARGET_TD_SCHED_PROBE
     CHECK(strstr(ring, "ps5: wakewd-sched tid=4000000000 recip=7fffffffffff st=3 oncpu=255 sel=9 pri=746 base=746 cls=2 user=746 htid=") != NULL);
     CHECK(strstr(ring, "ps5: wakewd-sched tid=4000000000 waker=7fffffffffff st=3 oncpu=255 sel=9 pri=746 base=746 cls=2 user=746 htid=") != NULL);
@@ -199,12 +199,14 @@ int main(void)
     tsc += 250000000ull * 36ull / 10ull;
     ww_tick(t, tsc);
     CHECK(nrec == 1 && longest < 199 && strstr(ring, "ps5: wakewd sleeper l=14 tid=4000000000 abcdefghijklmno obj=ffffffffffffffff ") == ring);
+    CHECK(strstr(ring, " rs=-1\n") != NULL);                              /* the all-sleepers ladder does not probe */
     reset_ring();
     emit_kind = LKL_HOST_WD_WORD_LOST;
     t += 250000000ull;
     tsc += 250000000ull * 36ull / 10ull;
     ww_tick(t, tsc);
-    CHECK(strstr(ring, " rs=-1\n") != NULL);                              /* other kinds do not touch the host thread */
+    CHECK(strstr(ring, " rs=3\n") != NULL);                               /* WORD_LOST: the woken-but-not-run sleeper's host state is named as well */
+
 #if defined(LKL_PF) && LKL_PF
     CHECK(pf_recs >= 6 && pf_kind == 0x216 && (pf_a >> 32) == 1 && (pf_a & 0xffffffffu) == 14 && pf_b == 0xffffffffffffffffull && pf_t1 == 5000000000ull);
     pf_on = 0;
