@@ -594,12 +594,33 @@ host_op_time(void)
     return (unsigned long long)ts.tv_sec * NSEC_PER_SEC + (unsigned long long)ts.tv_nsec;
 }
 
-/* The host's wall clock: the guest's boot wall time (read_persistent_clock64).  The guest's own clock is monotonic from there. */
+/* The host's wall clock: the guest's boot wall time (read_persistent_clock64).  The guest's own clock is monotonic from there.
+ *
+ * The PS5 kernel's CLOCK_REALTIME (nanotime) is NOT the real time: on the console this runs on it is 48 min 21 s fast, the same at every boot, and the dashboard shows the
+ * right time.  Sony's kern_clock_gettime (kernel_1060.bin 0x6d5e60) takes clock ids 0..21: 0 and 9 call nanotime, 16..19 are Sony's CLOCK_EXT_NETWORK / DEBUG_NETWORK /
+ * AD_NETWORK / RAW_NETWORK, answered by 0x978f40(type, ts): the network clock the shell keeps in step (a stored base + nanouptime).  Id 19 has no permission check.  The
+ * guest takes that clock when the kernel answers it with a calendar date; any error (an old kernel, stock FreeBSD where 19 is invalid) or a nonsense value falls back to nanotime.
+ * [INFERENCE] that id 19 is the corrected UTC: read from the disassembly, not yet seen on a console (the first boot logs both values). */
+#define HOST_CLOCK_NETWORK 19
+#define HOST_WALL_MIN_SEC 1577836800ll          /* 2020-01-01: a calendar date, not an uptime or a zeroed base */
+
 unsigned long long
 host_op_wall_time(void)
 {
-    struct host_timespec ts;
+    struct host_timespec ts, net;
+    static int logged;
 
     HK(nanotime)(&ts);
+    if (HK(kern_clock_gettime) &&
+        HK(kern_clock_gettime)(host_curthread(), HOST_CLOCK_NETWORK, &net) == 0 &&
+        net.tv_sec >= HOST_WALL_MIN_SEC && net.tv_nsec >= 0 && net.tv_nsec < (long long)NSEC_PER_SEC) {
+        if (!H_XCHG(&logged, 1))
+            host_log_printf("core: wall clock net=%lld.%09lld nanotime=%lld.%09lld nanotime_ahead_ms=%lld (guest boots on net)\n",
+                            net.tv_sec, net.tv_nsec, ts.tv_sec, ts.tv_nsec,
+                            (ts.tv_sec - net.tv_sec) * 1000ll + (ts.tv_nsec - net.tv_nsec) / 1000000ll);
+        ts = net;
+    } else if (!H_XCHG(&logged, 1)) {
+        host_log_printf("core: wall clock no net clock; guest boots on nanotime=%lld.%09lld\n", ts.tv_sec, ts.tv_nsec);
+    }
     return (unsigned long long)ts.tv_sec * NSEC_PER_SEC + (unsigned long long)ts.tv_nsec;
 }

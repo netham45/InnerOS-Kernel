@@ -1199,6 +1199,23 @@ static void test_timers(void)
         CHECK(diff > -1000000000ll && diff < 1000000000ll);
         CHECK(wall > 1700000000ll * 1000000000ll);                        /* a real calendar date, not uptime */
         CHECK((long long)ops->time() < 1000000000ll * 86400 * 365 * 5);      /* the monotonic clock is not */
+        /* the PS5 network clock (Sony clock id 19) is what the guest boots on when the kernel answers it: 48 min 21 s behind nanotime here */
+        mock_net_mode = 1;
+        mock_net_behind_ns = 2901340000000ll;
+        clock_gettime(CLOCK_REALTIME, &rt);
+        wall = (long long)ops->wall_time();
+        diff = wall - ((long long)rt.tv_sec * 1000000000ll + rt.tv_nsec - mock_net_behind_ns);
+        CHECK(diff > -1000000000ll && diff < 1000000000ll);
+        /* a zeroed base (not synced) and a malformed answer fall back to nanotime; so does a kernel that rejects the id */
+        mock_net_mode = 2;
+        clock_gettime(CLOCK_REALTIME, &rt);
+        wall = (long long)ops->wall_time();
+        diff = wall - ((long long)rt.tv_sec * 1000000000ll + rt.tv_nsec);
+        CHECK(diff > -1000000000ll && diff < 1000000000ll);
+        mock_net_mode = 3;
+        wall = (long long)ops->wall_time();
+        CHECK(wall - ((long long)rt.tv_sec * 1000000000ll + rt.tv_nsec) < 1000000000ll);
+        mock_net_mode = 0;
     }
     void *t0 = ops->timer_alloc(timer_fn0), *t1 = ops->timer_alloc(timer_fn1), *t2;
     long long t_arm;

@@ -343,6 +343,26 @@ static void mock_nanotime(void *ts)
     ((long long *)ts)[0] = t.tv_sec;
     ((long long *)ts)[1] = t.tv_nsec;
 }
+/* Sony's CLOCK_EXT_RAW_NETWORK (id 19) behind kern_clock_gettime: mode 0 = invalid clock id (stock FreeBSD / an old kernel), 1 = the network clock, running mock_net_behind_ns behind
+ * nanotime (the console: nanotime is 48 min 21 s fast), 2 = answers success with a zeroed base (the shell has not synced), 3 = answers success with nsec out of range. */
+static int mock_net_mode;
+static long long mock_net_behind_ns;
+static int mock_kern_clock_gettime(long td, int id, void *ts)
+{
+    long long *o = ts;
+    struct timespec t;
+
+    (void)td;
+    if (id != 19 || mock_net_mode == 0)
+        return 22;
+    clock_gettime(CLOCK_REALTIME, &t);
+    if (mock_net_mode == 2) { o[0] = 0; o[1] = 0; return 0; }
+    if (mock_net_mode == 3) { o[0] = t.tv_sec; o[1] = 2000000000ll; return 0; }
+    long long ns = (long long)t.tv_sec * 1000000000ll + t.tv_nsec - mock_net_behind_ns;
+    o[0] = ns / 1000000000ll;
+    o[1] = ns % 1000000000ll;
+    return 0;
+}
 
 static unsigned mock_arc4rand_calls, mock_arc4rand_reseed;
 static void mock_arc4rand(void *p, unsigned int len, int reseed)   /* FreeBSD arc4rand(ptr, len, reseed): a counter pattern (a test only needs distinguishable bytes) */
@@ -597,6 +617,7 @@ static void setup_mock(void)
     ki.callout_stop_safe = mock_callout_stop;
     ki.nanouptime = mock_nanouptime;
     ki.nanotime = mock_nanotime;
+    ki.kern_clock_gettime = (void *)mock_kern_clock_gettime;
     ki.arc4rand = mock_arc4rand;
     ki.cpuset_setthread = mock_cpuset_setthread;
     ki.mp_ncpus = &mock_ncpus;
