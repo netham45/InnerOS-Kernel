@@ -28,6 +28,13 @@ extern int lkl_printf(const char *fmt, ...);
 #define BALLOON_SWAPIN_PAGES     8u       /* a snapshot (about a tick) that swapped this many pages in: the guest is waiting on its swap disk */
 #define BALLOON_SWAPOUT_PAGES    256u     /* 1 MiB swapped out in a snapshot */
 #define BALLOON_STALLS           2u       /* direct-reclaim stalls in a snapshot */
+#define BALLOON_REGROW_STEP      16384u   /* the ceiling grows by 64 MiB of pages ... */
+#ifndef BALLOON_REGROW_TICKS
+#define BALLOON_REGROW_TICKS     120u     /* ... per 30 s without pressure (additive increase; pressure halves it: no oscillation between nothing and the reserve) */
+#endif
+#ifndef BALLOON_STUCK_TICKS
+#define BALLOON_STUCK_TICKS      8u       /* an inflation that has not moved for this many ticks (2 s) gives up: the driver's retries are guest reclaim */
+#endif
 #ifndef BALLOON_HOLD_SOFT
 #define BALLOON_HOLD_SOFT        40u      /* ticks after soft pressure during which no raise is accepted (10 s) */
 #endif
@@ -56,6 +63,9 @@ struct dev_balloon {
     u64 oom_seen;
     u64 swapin_seen, swapout_seen, stall_seen;   /* the previous snapshot's counters */
     u32 swapin_valid, swapout_valid, stall_valid;
+    u32 ceiling;               /* the most a raise may reach now: halved by pressure, regrown 64 MiB per quiet 30 s up to the cap */
+    u32 regrow, stuck, last_actual, stuck_gives_up;
+    u64 last_tick_ns;
     u32 backoff, quiet;        /* hard-pressure hold multiplier (1..8), ticks since the last pressure event */
     u32 pressure_events, hard_events, guard_stops;
     u32 inflate_refused;
@@ -239,6 +249,14 @@ static void balloon_pressure_locked(struct dev_balloon *b)
 
         if (want < floor)
             want = floor;
+        /* Multiplicative decrease of the ceiling: the next raise cannot take back what the guest just needed (hard: half of what it held; soft: three quarters). */
+        {
+            const u32 held = hard ? basis / 2 : basis / 4 * 3;
+
+            if (held < b->ceiling)
+                b->ceiling = held;
+            b->regrow = 0;
+        }
         if (want < cur) {
             b->pressure_events++;
             if (hard)
@@ -271,6 +289,36 @@ static void balloon_tick_locked(struct dev_balloon *b)
         b->hold--;
     if (b->quiet < 0xffffu)
         b->quiet++;
+    {
+        const u32 cap = (u32)(b->ram_frames * BALLOON_MAX_PCT / 100u);
+        const u32 cur = __atomic_load_n(&b->config[0], __ATOMIC_ACQUIRE), actual = __atomic_load_n(&b->config[1], __ATOMIC_ACQUIRE);
+
+        /* Additive increase of the ceiling after a quiet stretch. */
+        if (b->ceiling < cap && b->quiet >= BALLOON_REGROW_TICKS && ++b->regrow >= BALLOON_REGROW_TICKS) {
+            b->regrow = 0;
+            b->ceiling = cap - b->ceiling > BALLOON_REGROW_STEP ? b->ceiling + BALLOON_REGROW_STEP : cap;
+        }
+        /* An inflation that is not moving: the driver retries every 200 ms ("Out of puff"), each try is reclaim in a guest that has nothing to give.  Give up at
+         * what it holds, and treat it as soft pressure (the ceiling does not grow back for a while). */
+        if (cur > actual && actual <= b->last_actual) {
+            if (++b->stuck >= BALLOON_STUCK_TICKS) {
+                u64 floor = b->owner.floor != NULL ? b->owner.floor(b->owner.ctx) : 0;
+
+                b->stuck = 0;
+                b->stuck_gives_up++;
+                if (actual < b->ceiling)
+                    b->ceiling = actual;
+                b->quiet = 0;
+                b->regrow = 0;
+                if (b->hold < BALLOON_HOLD_SOFT)
+                    b->hold = BALLOON_HOLD_SOFT;
+                balloon_set_target_locked(b, actual > floor ? actual : (u32)floor);
+            }
+        } else {
+            b->stuck = 0;
+        }
+        b->last_actual = actual;
+    }
     if (req != NULL && (__atomic_load_n(&b->config[0], __ATOMIC_ACQUIRE) != 0 ||
                         __atomic_load_n(&b->config[1], __ATOMIC_ACQUIRE) != 0)) {
         b->stats = NULL;
@@ -319,7 +367,18 @@ static void balloon_worker(void *arg)
         wait_ms = (__atomic_load_n(&b->config[0], __ATOMIC_ACQUIRE) != 0 ||
                    __atomic_load_n(&b->config[1], __ATOMIC_ACQUIRE) != 0 || b->hold != 0) ? BALLOON_TICK_MS : 60000u;
         dev_ops->mutex_unlock(b->lock);
-        tick = lkl_host_wait_ms_teardown(&b->wake, seq, wait_ms) == 2;
+        ret = lkl_host_wait_ms_teardown(&b->wake, seq, wait_ms);
+        /* A tick is BALLOON_TICK_MS of the clock, not "a wait that timed out": the guest's own traffic (a stats snapshot, its `actual`) wakes this thread more
+         * often than that while an inflation is moving, and then no wait would ever time out. */
+        if (dev_ops->time != NULL) {
+            const u64 now = dev_ops->time();
+
+            tick = now - b->last_tick_ns >= (u64)BALLOON_TICK_MS * 1000000ull;
+            if (tick)
+                b->last_tick_ns = now;
+        } else {
+            tick = ret == 2;
+        }
     }
 }
 
@@ -471,6 +530,7 @@ int lkl_dev_balloon_add(const struct lkl_balloon_owner *owner, u64 ram_frames, i
     b->reclaim_off = ~0ull;
     b->backoff = 1;
     b->quiet = 0xffffu;
+    b->ceiling = (u32)(ram_frames * BALLOON_MAX_PCT / 100u);
     b->dev.device_id = DEV_VIRTIO_ID_BALLOON;
     /* Never advertise VIRTIO_BALLOON_F_DEFLATE_ON_OOM: an OOM-time guest
      * deflation cannot wait for an unrelated live GPU BO to retire, and the
@@ -526,6 +586,8 @@ int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
             want = cap;
         if (want > cur && b->hold != 0)
             want = cur;
+        if (want > cur && want > b->ceiling)
+            want = b->ceiling > cur ? b->ceiling : cur;
         limit = balloon_raise_limit_locked(b);
         if (want > cur && want > limit)
             want = limit > cur ? limit : cur;
@@ -534,6 +596,7 @@ int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
         if (want < floor)
             want = floor;
         balloon_set_target_locked(b, (u32)want);
+        balloon_signal(b);        /* the worker's wait depends on the target: an idle balloon sleeps a minute, a raised one ticks */
         break;
     }
     case LKL_BALLOON_GET:
@@ -594,6 +657,32 @@ u32 lkl_dev_balloon_hard_events(void)
         return 0;
     dev_ops->mutex_lock(b->lock);
     count = b->hard_events;
+    dev_ops->mutex_unlock(b->lock);
+    return count;
+}
+
+u32 lkl_dev_balloon_stuck_gives_up(void)
+{
+    struct dev_balloon *b = balloons;
+    u32 count;
+
+    if (!b)
+        return 0;
+    dev_ops->mutex_lock(b->lock);
+    count = b->stuck_gives_up;
+    dev_ops->mutex_unlock(b->lock);
+    return count;
+}
+
+u32 lkl_dev_balloon_ceiling(void)
+{
+    struct dev_balloon *b = balloons;
+    u32 count;
+
+    if (!b)
+        return 0;
+    dev_ops->mutex_lock(b->lock);
+    count = b->ceiling;
     dev_ops->mutex_unlock(b->lock);
     return count;
 }

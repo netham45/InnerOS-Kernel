@@ -3750,6 +3750,14 @@ static void t_wide_stripes_preserve_short_read(void)
 #include "dev_vpci_host.inc"                                  /* the virtio-PCI transport (dev_vpci.c) tests */
 #include "dev_balloon_host.inc"
 
+static unsigned long long mock_time_ns(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (unsigned long long)t.tv_sec * 1000000000ull + (unsigned long long)t.tv_nsec;
+}
+
 int main(void)
 {
     int fd = mkstemp(g_path); assert(fd >= 0); close(fd);
@@ -3760,6 +3768,7 @@ int main(void)
     g_ops.sem_alloc = mock_sem_alloc; g_ops.sem_free = mock_sem_free; g_ops.sem_up = mock_sem_up; g_ops.sem_down = mock_sem_down;
     g_ops.mutex_alloc = mock_mutex_alloc; g_ops.mutex_free = mock_mutex_free; g_ops.mutex_lock = mock_mutex_lock; g_ops.mutex_unlock = mock_mutex_unlock;
     g_ops.thread_create = mock_thread_create_maybe_fail; g_ops.thread_join = mock_thread_join; g_ops.panic = mock_panic;
+    g_ops.time = mock_time_ns;
     dev_test_curthread = mock_curthread;
     g_irq_thread_run = 1;
     pthread_create(&g_irq_thread, NULL, irq_thread, NULL);
@@ -3773,6 +3782,7 @@ int main(void)
         t_balloon_protocol();
         t_balloon_policy();
         t_balloon_guest_wins();
+        t_balloon_no_oscillation();
         goto finish;
     }
     if (getenv("DEV_BLK_READ_PARENT_ONLY")) {

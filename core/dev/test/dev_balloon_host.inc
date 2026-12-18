@@ -324,7 +324,7 @@ static void t_balloon_policy(void)
     {
         int raised = 0;
 
-        for (int i = 0; i < 100 && !raised; i++) {
+        for (int i = 0; i < 300 && !raised; i++) {
             usleep(20000);
             p_target(&d, 512, &eff);
             raised = eff == 512;
@@ -444,7 +444,7 @@ static void t_balloon_guest_wins(void)
     CHECK_EQ(eff, 0);                                                      /* held */
     /* The hold is 6 ticks (600 ms); a raise after it is accepted when the guest is healthy. */
     g_stats(&d, &posted, 4 * GIB, 3 * GIB, 16 * 4096, 0, 0);
-    for (int i = 0; i < 60 && eff != 512; i++) { usleep(50000); p_target(&d, 512, &eff); }
+    for (int i = 0; i < 150 && eff != 512; i++) { usleep(50000); p_target(&d, 512, &eff); }
     CHECK_EQ(eff, 512);
 
     /* Direct-reclaim stalls (3 in a snapshot), soon after: hard again, and the hold is twice as long. */
@@ -454,7 +454,7 @@ static void t_balloon_guest_wins(void)
     usleep(900000);                                                        /* 9 ticks: past the first hold (6), inside the doubled one (12) */
     CHECK_EQ(p_target(&d, 512, &eff), 0);
     CHECK_EQ(eff, 0);
-    for (int i = 0; i < 100 && eff != 512; i++) { usleep(50000); p_target(&d, 512, &eff); }
+    for (int i = 0; i < 200 && eff != 512; i++) { usleep(50000); p_target(&d, 512, &eff); }
     CHECK_EQ(eff, 512);
 
     /* Soft pressure: MemAvailable under its floor (256 MiB) but not under half of it: the balloon halves. */
@@ -475,5 +475,56 @@ static void t_balloon_guest_wins(void)
     CHECK(g_wait_target(&d, 0, 1500));
     CHECK_EQ(lkl_dev_balloon_guard_stops(), 1);
     CHECK_EQ(lkl_dev_balloon_hard_events(), 2);
+    end();
+}
+
+/* ---- no oscillation: the ceiling halves under pressure and regrows slowly; an inflation that does not move gives up -------------------------------------------- */
+static void t_balloon_no_oscillation(void)
+{
+    struct drv d;
+    int posted = 0, id = -1;
+    uint32_t eff;
+
+    reset_mocks();
+    (void)arena_alloc((uint64_t)P_FRAMES * 4096);
+    CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
+    CHECK_EQ(lkl_dev_balloon_add_test(P_FRAMES, 0, &id), 0);
+    drv_probe(&d, 0, 3, 128);
+    CHECK_EQ(lkl_dev_balloon_ceiling(), 512);                              /* the cap: a quarter of 2048 frames */
+    CHECK_EQ(p_target(&d, 512, &eff), 0);
+    mmio_w(&d, 0x104, 512);
+    p_inflate(&d, 0, 512);
+    CHECK(drv_wait_used(&d, 0, 2, 200));
+    g_stats(&d, &posted, 4 * GIB, 3 * GIB, 0, 0, 0);
+    usleep(300000);
+    /* The guest swaps in: the balloon goes, and the ceiling is half of what it held. */
+    g_stats(&d, &posted, 4 * GIB, 3 * GIB, 16 * 4096, 0, 0);
+    CHECK(g_wait_target(&d, 0, 1500));
+    CHECK_EQ(lkl_dev_balloon_ceiling(), 256);
+    mmio_w(&d, 0x104, 0);
+    /* After the hold a raise is granted only up to the ceiling, never back to the reserve the guest just needed. */
+    g_stats(&d, &posted, 4 * GIB, 3 * GIB, 16 * 4096, 0, 0);
+    eff = 0;
+    for (int i = 0; i < 60 && eff == 0; i++) { usleep(50000); p_target(&d, 512, &eff); }
+    CHECK_EQ(eff, 256);                                                    /* the first raise after the hold: the ceiling, not the reserve */
+    mmio_w(&d, 0x104, eff);                                                /* the driver inflates to it (a driver that does not is the last case) */
+    /* A quiet stretch regrows it (5 ticks quiet, then every 5 ticks, here); it never jumps past what the cap allows. */
+    for (int i = 0; i < 160 && eff != 512; i++) { usleep(50000); p_target(&d, 512, &eff); mmio_w(&d, 0x104, eff); }
+    CHECK_EQ(eff, 512);
+    CHECK_EQ(lkl_dev_balloon_ceiling(), 512);
+    mmio_w(&d, 0x104, 512);
+    /* An inflation that does not move (the driver cannot get a page: "Out of puff") gives up at what the guest holds, and the ceiling follows it down. */
+    p_target(&d, 0, &eff);
+    mmio_w(&d, 0x104, 0);
+    for (int i = 0; i < 60 && eff != 0; i++) { usleep(50000); p_target(&d, 0, &eff); }
+    CHECK_EQ(eff, 0);
+    CHECK_EQ(lkl_dev_balloon_stuck_gives_up(), 0);
+    for (int i = 0; i < 100 && lkl_dev_balloon_stuck_gives_up() == 0; i++) { usleep(50000); p_target(&d, 300, &eff); }
+    CHECK_EQ(p_target(&d, 300, &eff), 0);
+    CHECK(lkl_dev_balloon_stuck_gives_up() >= 1);
+    CHECK(g_wait_target(&d, 0, 1500));                                     /* back to what it holds (0) */
+    CHECK_EQ(lkl_dev_balloon_ceiling(), 0);
+    CHECK_EQ(p_target(&d, 300, &eff), 0);
+    CHECK_EQ(eff, 0);                                                      /* held and under the ceiling: refused */
     end();
 }

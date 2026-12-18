@@ -28,6 +28,9 @@ lkl_u32 lkl_dev_balloon_pressure_events(void);
 /* Of those, the hard ones (OOM kill, swap-in, direct-reclaim stalls, MemAvailable under half its floor), and inflations stopped by the guard. */
 lkl_u32 lkl_dev_balloon_hard_events(void);
 lkl_u32 lkl_dev_balloon_guard_stops(void);
+/* Inflations the worker gave up on (no progress), and the ceiling a raise may reach (AIMD: halved by pressure, regrown 64 MiB per quiet 30 s). */
+lkl_u32 lkl_dev_balloon_stuck_gives_up(void);
+lkl_u32 lkl_dev_balloon_ceiling(void);
 #if LKL_CORE_TEST
 /* Test blobs: the same device over plain guest RAM, with pattern-checked pages (core/dev/dev_balloon.c test owner). */
 int lkl_dev_balloon_add_test(lkl_u64 ram_frames, int no_floor, int *id_out);
