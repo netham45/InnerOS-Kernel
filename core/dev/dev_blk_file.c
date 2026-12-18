@@ -74,6 +74,13 @@ struct file_bsync {
  * cache (the assert below), so a pin never fails. */
 #define FILE_CALL_BLOCKS 4u
 #define FILE_CALLS DEV_BLK_STRIPE_HOST_CALLS      /* the host-call cap of a disk: every thread that may write at once owns one work area */
+/* A swap disk's host writes sit in Sony's buffer cache until BFS decides to write them: the guest never sends a FLUSH for swap, so nothing bounds them.  During a BL4 load the
+ * guest swapped out 370-420 MiB in ~2 minutes (blkdiag dur disk=vdb: dirty=8 parts, unsynced_ms=118000-143000, fsync_ago_ms=215000, written_kib=371548 / 423748) while the
+ * flexible-memory budget the buffer cache draws on was ~600 MiB (fe: beacon flex_avail); a host read of the root disk then slept in vm_wait (getblk -> allocbuf -> vm_page_grab).
+ * After this many bytes of host writes to a swap disk since the last trim, the writer that crossed the line fsyncs the parts that have unsynced writes, so the dirty set stays
+ * about this size and the pages are clean (reclaimable) rather than pinned until BFS's own timer.  Swap content needs no durability; fsync only moves the write earlier.  Root
+ * disks are not trimmed (the guest's FLUSH bounds them). */
+#define FILE_SWAP_TRIM_BYTES (32ull << 20)
 #define FILE_CHUNK_IOVS (DEV_BLK_MAX_SEGMENTS + FILE_CALL_BLOCKS + 2)
 _Static_assert(FILE_CALLS * FILE_CALL_BLOCKS + DEV_BLK_STRIPE_HOST_CALLS + DEV_BLK_READ_LANES < FILE_CACHE_BLOCKS, "pinned write images plus reading images must leave a free slot");
 
@@ -187,6 +194,10 @@ struct file_ctx {
     u64 fsync_n, fsync_err, fsync_lat_sum_us, fsync_lat_max_us, last_fsync_ok_ns;     /* host fsync calls (atomics) */
     struct file_bsync bs;
     struct file_bs_stats bsi;
+    u64 trim_cap;                /* swap disks: host bytes written between trims (FILE_SWAP_TRIM_BYTES); 0 = never trim */
+    u64 dirty_bytes;             /* atomic: host bytes written since the last trim started */
+    u32 trimming;                /* atomic: one writer runs the trim, the others keep writing */
+    u64 trim_n, trim_us_sum, trim_us_max, trim_bytes;     /* atomics, blkdiag trim line */
 };
 
 /* ---- uio access through the kabi table -------------------------------------------- */
@@ -469,6 +480,17 @@ file_parts_line(void *ctx, u32 disk_unit)
                        (int)('a' + disk_unit), (unsigned long long)hits, (unsigned long long)fills, (unsigned long long)bypass,
                        (unsigned long long)fj);
     }
+    {
+        u64 n = __atomic_exchange_n(&c->trim_n, 0, __ATOMIC_RELAXED);
+        u64 us_sum = __atomic_exchange_n(&c->trim_us_sum, 0, __ATOMIC_RELAXED);
+        u64 us_max = __atomic_exchange_n(&c->trim_us_max, 0, __ATOMIC_RELAXED);
+        u64 bytes = __atomic_exchange_n(&c->trim_bytes, 0, __ATOMIC_RELAXED);
+
+        if (n != 0)
+            lkl_printf("ps5: blkdiag disk=vd%c trim cap_mib=%llu n=%llu mib=%llu avg_us=%llu max_us=%llu\n",
+                       (int)('a' + disk_unit), (unsigned long long)(c->trim_cap >> 20), (unsigned long long)n,
+                       (unsigned long long)(bytes >> 20), (unsigned long long)(us_sum / n), (unsigned long long)us_max);
+    }
 }
 #endif
 
@@ -695,6 +717,36 @@ file_sync_part(struct file_ctx *c, u32 part)
     return error;
 }
 
+/* Count `bytes` of completed host writes against the disk's trim line; the writer that crosses it fsyncs every part with unsynced writes (file_sync_part skips clean ones).
+ * Runs in the writer's own worker after its host call and its images are released: sleepable, no lock of ours held.  A failed fsync is logged by file_sync_part and not
+ * escalated (the parts stay dirty: the next trim tries again).  Only one trim runs at a time. */
+static void
+file_trim_dirty(struct file_ctx *c, u64 bytes)
+{
+    u32 idle = 0;
+    u64 dirty, t0, us;
+
+    if (c->trim_cap == 0 || bytes == 0)
+        return;
+    dirty = __atomic_add_fetch(&c->dirty_bytes, bytes, __ATOMIC_RELAXED);
+    if (dirty < c->trim_cap)
+        return;
+    if (!__atomic_compare_exchange_n(&c->trimming, &idle, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+        return;
+    dirty = __atomic_exchange_n(&c->dirty_bytes, 0, __ATOMIC_RELAXED);
+    t0 = lkl_mw_now();
+    for (u32 i = 0; i < c->nparts; i++) {
+        if (c->part[i].kfd >= 0)
+            (void)file_sync_part(c, i);
+    }
+    us = (lkl_mw_now() - t0) / 1000u;
+    file_stat_add(&c->trim_n, 1);
+    file_stat_add(&c->trim_us_sum, us);
+    file_stat_max(&c->trim_us_max, us);
+    file_stat_add(&c->trim_bytes, dirty);
+    __atomic_store_n(&c->trimming, 0, __ATOMIC_RELEASE);
+}
+
 /* ---- whole-block writes --------------------------------------------------------------------------------------------------------------------------------------------- */
 
 static void
@@ -852,6 +904,7 @@ struct file_chunk {
 int dev_blk_file_test_assume_allocated;     /* host tests of call shapes that are not about holes: treat every block as already allocated */
 int dev_blk_file_test_no_read_cache;        /* host tests of host-call counts and exact error ranges: every read goes to the host for just the bytes asked for */
 int dev_blk_file_test_calls;                /* host tests of a caller that outnumbers the call areas: link only this many (0 = FILE_CALLS) */
+int dev_blk_file_test_trim_bytes;          /* host tests: the swap trim line (0 = FILE_SWAP_TRIM_BYTES) */
 #endif
 
 static int
@@ -939,6 +992,7 @@ file_chunk_flush(struct file_ctx *c, struct file_call *call, const struct dev_bl
                  struct file_chunk *ch)
 {
     struct dev_blk_req t;
+    const u64 wrote = ch->len;
     int error = 0;
 
     if (ch->len != 0) {
@@ -980,6 +1034,8 @@ file_chunk_flush(struct file_ctx *c, struct file_call *call, const struct dev_bl
         file_slot_unpin(c, ch->pin[i], error == 0);
     ch->off = ch->len = 0;
     ch->npin = ch->niov = 0;
+    if (error == 0)
+        file_trim_dirty(c, wrote);
     return error;
 }
 
@@ -1929,6 +1985,13 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
     c->part = (struct file_part *)(c->sets + nsets);
     c->read_only = (disk->flags & LKL_BOOT_F_DISK_RO) != 0;
     c->capacity = disk->size;
+    if (!c->read_only && (disk->flags & LKL_BOOT_F_DISK_SWAP) != 0) {
+        c->trim_cap = FILE_SWAP_TRIM_BYTES;
+#ifdef LKL_DEV_TEST
+        if (dev_blk_file_test_trim_bytes != 0)
+            c->trim_cap = (u64)dev_blk_file_test_trim_bytes;
+#endif
+    }
     if (!c->read_only) {
         c->slot = (struct file_slot *)(c->part + nparts);
         c->calls = (struct file_call *)(c->slot + FILE_CACHE_BLOCKS);
