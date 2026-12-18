@@ -613,6 +613,10 @@ static __always_inline int lkl_cpu_get_on(int requested, unsigned long caller,
 
 	if (lkl_ops->cpu_acquire)
 		lkl_ops->cpu_acquire();
+	/* Real-time BEFORE the attempt, not after it: a thread preempted between becoming the owner and a post-acquire lend would hold the token at its nice priority
+	 * until it runs again (BL4: 250 ms holds at 746 behind 13 PSO threads).  A failed attempt ends the lend below (sleep_pri 7). */
+	if (lkl_ops->sleep_pri)
+		lkl_ops->sleep_pri(6);
 
 	ret = __cpu_try_get_lock(1, LKL_CPU_PROBE, requested, false, 0, &cpu);
 
@@ -657,8 +661,11 @@ static __always_inline int lkl_cpu_get_on(int requested, unsigned long caller,
 				}
 			}
 			__sync_fetch_and_sub(&cpu_ctl_waiters, 1);
-			if (gave_up)
+			if (gave_up) {
+				if (lkl_ops->sleep_pri)
+					lkl_ops->sleep_pri(7);
 				return ret;	/* nothing held: the lock and the gate were given back before the wait */
+			}
 			goto got;
 		}
 	}
@@ -743,6 +750,8 @@ got:
 	if (ret > 0 && cpu->count == 1)
 		lkl_cpu_enter(cpu);
 
+	if (ret <= 0 && lkl_ops->sleep_pri)
+		lkl_ops->sleep_pri(7);	/* not acquired: no lend without the token */
 	return ret == 2 ? 1 : ret;
 }
 
@@ -857,6 +866,8 @@ int lkl_cpu_try_get_borrowed(void)
 	int ret;
 
 	PF_TOKEN_STAMP(pf_request);
+	if (lkl_ops->sleep_pri)
+		lkl_ops->sleep_pri(6);	/* before the attempt: see lkl_cpu_get_on */
 	ret = __cpu_try_get_lock(1, LKL_CPU_PROBE, -1, true, 0, &cpu);
 	if (ret > 0)
 		pf_token_acquired(cpu->id, cpu->count, PF_TOKEN_TRY, 0, NULL,
@@ -865,6 +876,8 @@ int lkl_cpu_try_get_borrowed(void)
 	__cpu_try_get_unlock(ret, 1);
 	if (ret > 0 && cpu->count == 1)
 		lkl_cpu_enter(cpu);
+	if (ret <= 0 && lkl_ops->sleep_pri)
+		lkl_ops->sleep_pri(7);
 	return ret == -EAGAIN ? 0 : ret;
 }
 
@@ -887,6 +900,8 @@ int lkl_cpu_try_get(void)
 			return 0;
 	}
 
+	if (lkl_ops->sleep_pri)
+		lkl_ops->sleep_pri(6);	/* before the attempt: see lkl_cpu_get_on */
 	ret = __cpu_try_get_lock(1, LKL_CPU_PROBE, -1, true, 0, &cpu);
 	if (ret > 0)
 		pf_token_acquired(cpu->id, cpu->count, PF_TOKEN_TRY, 0, NULL,
@@ -898,6 +913,8 @@ int lkl_cpu_try_get(void)
 		lkl_cpu_release_control();
 	if (control && ret > 0)
 		lkl_host_control_acct_enter();
+	if (ret <= 0 && lkl_ops->sleep_pri)
+		lkl_ops->sleep_pri(7);
 	return ret == -EAGAIN ? 0 : ret;
 }
 

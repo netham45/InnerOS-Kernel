@@ -33,7 +33,7 @@ import argparse
 import sys
 from collections import deque
 
-START, REG, BLOCK, WOKEN, HOLD, POST, LEAVE, SW_SLEEP, PARK, DONE, QWOKEN, QHOLD, QSW, QPARK = range(14)
+START, REG, BLOCK, WOKEN, HOLD, POST, LEAVE, SW_SLEEP, PARK, DONE, QWOKEN, QHOLD, QSW, QPARK, ACQ, HOLDW = range(16)
 BLOCKED = (BLOCK, PARK, QPARK)
 CEIL, GUEST, NICE = 710, 740, 759
 MAXB = 1
@@ -62,7 +62,7 @@ def runnable(s, tid):
 
 
 def p_of(s, tid):
-    return GUEST if tid >= 100 else (CEIL if s['thr'][tid][2] else (NICE if tid < s['nice'] and s['thr'][tid][0] in (HOLD, POST) else GUEST))   # a niced thread runs at 759 while it holds / releases the token; everything outside is at 740 (user mode and the pre-sleep window of a waiter are not what is modelled)
+    return GUEST if tid >= 100 else (CEIL if s['thr'][tid][2] else (NICE if tid < s['nice'] and s['thr'][tid][0] in (HOLD, POST, HOLDW) else GUEST))   # a niced thread runs at 759 while it holds / releases the token (HOLDW = owner, not yet lent); everything outside is at 740 (user mode and the pre-sleep window of a waiter are not what is modelled)
 
 
 def resched(s, a):
@@ -150,25 +150,31 @@ def steps(s, a):
             t = dict(s)
             if lent:
                 return [('LENT_IN_USER', t)]
-            if s['owner'] == -1 and s['handoffs'] == 0:
-                t['owner'] = i
-                lend_acquire(t, i, a)
-                setthr(t, i, pc=HOLD)
-            elif s['owner'] == -1 and s['handoffs'] > 0 and s['barges'] < MAXB:
-                t['owner'] = i
-                t['barges'] += 1
-                lend_acquire(t, i, a)
-                setthr(t, i, pc=HOLD)
-            else:
-                t['sleepers'] += 1
-                setthr(t, i, pc=REG)
+            if a.mutation != 'lend_after_acquire':
+                lend_acquire(t, i, a)             # real-time BEFORE the acquire attempt (kernel lkl_cpu_get_on / try_get: sleep_pri 6 first)
+            setthr(t, i, pc=ACQ)
             resched(t, a)
             out.append(('start%d' % i, t))
             continue
         if i not in s['oncpu']:
             continue
         t = dict(s)
-        if pc == REG:
+        if pc == ACQ:
+            post = a.mutation == 'lend_after_acquire'      # mutation: the lend is made after the thread became owner (the old placement)
+            if t['owner'] == -1 and t['handoffs'] == 0:
+                t['owner'] = i
+                setthr(t, i, pc=HOLDW if post else HOLD)
+            elif t['owner'] == -1 and t['handoffs'] > 0 and t['barges'] < MAXB:
+                t['owner'] = i
+                t['barges'] += 1
+                setthr(t, i, pc=HOLDW if post else HOLD)
+            else:
+                t['sleepers'] += 1
+                setthr(t, i, pc=REG)
+        elif pc == HOLDW:
+            lend_acquire(t, i, a)
+            setthr(t, i, pc=HOLD)
+        elif pc == REG:
             lend(t, i, a)
             if t['sem'] > 0 and not t['semq']:
                 t['sem'] -= 1
@@ -296,7 +302,9 @@ def main(argv):
             if r:
                 bad += 1
             for m, want in (('no_lend', ('STARVE',)), ('switch_no_lend', ('STARVE',)), ('leave_skipped', ('LENT_AFTER_RELEASE',)), ('no_release_restore', ('LENT_AFTER_RELEASE',)),
-                            ('no_acquire_lend', ('HOLDER_NOT_RT', 'STARVE'))):
+                            ('no_acquire_lend', ('HOLDER_NOT_RT', 'STARVE')), ('lend_after_acquire', ('STARVE',))):
+                if m == 'lend_after_acquire' and not cfg[4]:
+                    continue                      # the window only costs when a niced (759) owner can be preempted by a 740 spinner
                 b.mutation = m
                 r, n = run(b)
                 got = r[0] if r else 'undetected'
