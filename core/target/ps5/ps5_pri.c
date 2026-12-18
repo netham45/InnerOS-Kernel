@@ -96,6 +96,22 @@ extern int vec_ktask_registered(void *td); /* requires native PROC_LOCK; no ktas
 #if LKL_PRI_RESCUE != 0 && (LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0)
 #error "LKL_PRI_RESCUE is mutually exclusive with LKL_PRI_ELEVATE and LKL_PRI_CLAMP"
 #endif
+/* -DLKL_PRI_KTHREAD=<prio> (default 0 = off; 701..709; mutually exclusive with LKL_PRI_ELEVATE / LKL_PRI_CLAMP, combines with the others): every LKL kthread except the IRQ pump (`lkl-irq`) is set to <prio> at its
+ * start (LKL_PRI_ROLE_KTHREAD, sched_prio under the thread lock, as ps5_pf_priority does; the pf threads go on to 767 themselves).  Why: Sony's kproc_create / kthread_add give every kernel thread priority 68 (kern_kthread.c:
+ * sched_prio(td, 0x44), user 0x2bc) and ours are born the same, class 10 (realtime FIFO: no slice, docs/PS5_SCHEDULER_RE.md section 3).  sched_rt preempts only for a STRICTLY better priority (section 4), so a CPU-bound
+ * guest-carrying kthread (kcompactd0, kswapd, rcu on `lkl-task`) at 68 keeps its CPU against Sony's own 68 kernel threads (SceGcWatchdog, SceIccThermal, ...) and against every Sony user thread (default 700: SceShellUI,
+ * the system's keep-alives).  <prio> is worse than 700 and than the 68 of Sony's kthreads and better than the lease ceiling / halt boost / rescue (710) and the guests (740): the 710/740 ordering is unchanged.  The cost is
+ * that a runnable Sony thread at 700 (and the compositor / gpud) now takes a CPU from a guest-carrying kthread, so the guest's own work (timer ticks run by lkl-irq stay at 68; workqueues, RCU, virtio-gpu fence work do not) can
+ * be delayed while one is runnable.  docs/PS5_GUEST_PRIORITY.md, section "Core kthreads below Sony's keep-alives". */
+#ifndef LKL_PRI_KTHREAD
+#define LKL_PRI_KTHREAD 0
+#endif
+#if LKL_PRI_KTHREAD != 0 && (LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0)
+#error "LKL_PRI_KTHREAD is mutually exclusive with LKL_PRI_ELEVATE and LKL_PRI_CLAMP"
+#endif
+#if LKL_PRI_KTHREAD != 0 && (LKL_PRI_KTHREAD < 701 || LKL_PRI_KTHREAD >= 710)
+#error "LKL_PRI_KTHREAD must be worse than 700 (Sony's default) and better than 710 (the lease ceiling)"
+#endif
 #ifndef LKL_PRI_BORN
 #define LKL_PRI_BORN 0
 #endif
@@ -148,7 +164,7 @@ ps5_pri_read(void *td, struct ps5_pri *o)
     o->flag = *(const volatile int *)(b + PS5_TD_FLAG5A8);
 }
 
-#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0 || LKL_PRI_GUEST != 0 || LKL_TARGET_PF
+#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0 || LKL_PRI_GUEST != 0 || LKL_PRI_KTHREAD != 0 || LKL_TARGET_PF
 /* The unlock word of thread_lock(td): td_lock (offset 0, read NOW: sched_prio / lend may have switched the thread lock) + mtx_mtx_lock.  Passing the mutex itself unlocks the wrong word. */
 static void *
 td_lockword(void *td)
@@ -195,7 +211,7 @@ ps5_pf_priority(const char *role, unsigned priority)
 }
 #endif
 
-#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0
+#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0 || LKL_PRI_KTHREAD != 0
 static void
 max_cyc(unsigned long long *m, unsigned long long dt)
 {
@@ -233,7 +249,7 @@ pri_hook(void *td, int role)
     __atomic_fetch_add(&cl.n, 1, __ATOMIC_RELAXED);
     return 0;
 }
-#elif LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0
+#elif LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0 || LKL_PRI_KTHREAD != 0
 #if LKL_PRI_RESCUE != 0
 #ifdef LKL_SMP
 static void *volatile rescued[LKL_BOOT_MAX_CPUS];
@@ -484,10 +500,53 @@ halt_boost(void *first)
 }
 #endif
 
+#if LKL_PRI_KTHREAD != 0
+static struct { unsigned long long n, set, irq, already, refused; } kth;
+
+/* The IRQ pump keeps Sony's kernel priority: it only delivers the guest's interrupts and runs for short bursts. */
+static int
+kthread_is_irq(void *td)
+{
+    const volatile char *nm = (const volatile char *)td + PS5_TD_NAME;
+
+    return nm[0] == 'l' && nm[1] == 'k' && nm[2] == 'l' && nm[3] == '-' && nm[4] == 'i' && nm[5] == 'r' && nm[6] == 'q' && (nm[7] == 0 || (nm[7] >= '0' && nm[7] <= '9'));
+}
+
+/* ROLE_KTHREAD, on the new thread itself.  Same refusals as ps5_pf_priority: a thread the kernel caps (td+0x5a8 < 0) or is lending to is left alone. */
+static void
+kthread_demote(void *td)
+{
+    struct ps5_pri p;
+
+    __atomic_fetch_add(&kth.n, 1, __ATOMIC_RELAXED);
+    if (kthread_is_irq(td)) {
+        __atomic_fetch_add(&kth.irq, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    ki->thread_lock_flags_(td, 0, "lkl", 0);
+    ps5_pri_read(td, &p);
+    if (p.flag < 0 || (*(const volatile unsigned *)((const char *)td + PS5_TD_FLAGS) & ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT))) {
+        __atomic_fetch_add(&kth.refused, 1, __ATOMIC_RELAXED);
+    } else if (p.pri >= (unsigned)LKL_PRI_KTHREAD && p.base >= (unsigned)LKL_PRI_KTHREAD) {
+        __atomic_fetch_add(&kth.already, 1, __ATOMIC_RELAXED);
+    } else {
+        sched_prio_fn(td, (unsigned)LKL_PRI_KTHREAD);
+        __atomic_fetch_add(&kth.set, 1, __ATOMIC_RELAXED);
+    }
+    ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+}
+#endif
+
 /* ENTRY: with the rescue, ask for the LEAVE call (one compare there); LEAVE: end a lend made during this entry (the sampler's rescue, the thread's own lease-sleep lend). */
 static int
 pri_hook(void *td, int role)
 {
+#if LKL_PRI_KTHREAD != 0
+    if (role == LKL_PRI_ROLE_KTHREAD) {
+        kthread_demote(td);
+        return 0;
+    }
+#endif
 #if LKL_PRI_HALT_BOOST != 0
     if (role == LKL_PRI_ROLE_DYING) {
         halt_boost(td);
@@ -913,7 +972,7 @@ ps5_pri_bind(unsigned long long text_base, const struct lkl_kimports *imp)
 #if LKL_PRI_BORN || LKL_PRI_GUEST != 0
     lkl_host_born_hook = born_hook;
 #endif
-#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0 || LKL_PRI_GUEST != 0 || LKL_TARGET_PF
+#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0 || LKL_PRI_GUEST != 0 || LKL_PRI_KTHREAD != 0 || LKL_TARGET_PF
     /* Binding addresses never reads the kernel's text. */
     ki = imp;
     lkl_printf("ps5: pri bind text=%llx prio=%llx lend=%llx unlend=%llx (no text read)\n", LU(text_base), LU(text_base + ps5_fw(PS5_FW_PS5_FUNC_SCHED_PRIO)),
@@ -941,7 +1000,7 @@ ps5_pri_bind(unsigned long long text_base, const struct lkl_kimports *imp)
     lkl_host_pri_apply = ps5_guest_priority_apply;
     lkl_host_pri_remote = 0;            /* ps5_guest_priority_apply acts only on the caller's own td: the waker must not ask */
 #endif
-#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0
+#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0 || LKL_PRI_KTHREAD != 0
     lkl_host_pri_hook = pri_hook;
 #endif
 #if LKL_PRI_CEILING != 0
@@ -1102,6 +1161,9 @@ ps5_pri_exit_dump(void)
     cpu_dump();
     lkl_printf("ps5: pri exit cfg elev=%d clamp=%d state=%s guest=%d rescue=%d ceiling=%d rr=%d haltboost=%d\n", (int)LKL_PRI_ELEVATE, (int)LKL_PRI_CLAMP, state, (int)LKL_PRI_GUEST, (int)LKL_PRI_RESCUE,
                (int)LKL_PRI_CEILING, (int)LKL_PRI_GUEST_RR, (int)LKL_PRI_HALT_BOOST);
+#if LKL_PRI_KTHREAD != 0
+    lkl_printf("ps5: pri exit kthread to=%d n=%llu set=%llu irq=%llu already=%llu refused=%llu\n", (int)LKL_PRI_KTHREAD, LU(kth.n), LU(kth.set), LU(kth.irq), LU(kth.already), LU(kth.refused));
+#endif
 #if LKL_PRI_HALT_BOOST != 0
     lkl_printf("ps5: pri exit halt boost to=%d procs=%llu threads=%llu lent=%llu better=%llu refused=%llu borrowed=%llu bounded=%llu\n", (int)LKL_PRI_HALT_BOOST, LU(hb.procs), LU(hb.threads), LU(hb.lent), LU(hb.better),
                LU(hb.refused), LU(hb.borrowed), LU(hb.bounded));
@@ -1127,6 +1189,9 @@ ps5_pri_dump(void)
 
     cpu_dump();
     lkl_printf("ps5: pri cfg elev=%d clamp=%d state=%s guest=%d rescue=%d ceiling=%d rr=%d haltboost=%d\n", (int)LKL_PRI_ELEVATE, (int)LKL_PRI_CLAMP, state, (int)LKL_PRI_GUEST, (int)LKL_PRI_RESCUE, (int)LKL_PRI_CEILING, (int)LKL_PRI_GUEST_RR, (int)LKL_PRI_HALT_BOOST);
+#if LKL_PRI_KTHREAD != 0
+    lkl_printf("ps5: pri kthread to=%d n=%llu set=%llu irq=%llu already=%llu refused=%llu\n", (int)LKL_PRI_KTHREAD, LU(kth.n), LU(kth.set), LU(kth.irq), LU(kth.already), LU(kth.refused));
+#endif
 #if LKL_PRI_BORN
     born_dump();
 #endif
