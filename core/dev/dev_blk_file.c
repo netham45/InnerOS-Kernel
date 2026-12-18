@@ -2069,6 +2069,7 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
     be.block_bytes = FILE_BLOCK_BYTES;
     be.read_only = c->read_only;
     be.swap = (disk->flags & LKL_BOOT_F_DISK_SWAP) != 0;
+    be.solid_state = LKL_TARGET_BLK_SOLID_STATE;
     be.write_through = 0;             /* no durability requirement for swap; early ACK only with a bounded ring */
     be.stripe_parts = nsets ? nparts : 0;
     be.part_at = nsets ? file_part_at : NULL;

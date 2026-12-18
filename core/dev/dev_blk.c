@@ -362,7 +362,7 @@ static int
 blk_check_features(struct dev_vdev *dev)
 {
     const u64 optional = (1ull << VIRTIO_BLK_F_SEG_MAX) | (1ull << VIRTIO_BLK_F_MQ) |
-                         (1ull << DEV_VIRTIO_F_INDIRECT_DESC) | (1ull << DEV_BLK_F_FUA);
+                         (1ull << DEV_VIRTIO_F_INDIRECT_DESC) | (1ull << DEV_BLK_F_FUA) | (1ull << DEV_BLK_F_NONROT);
 
     return (dev->driver_features | (dev->device_features & optional)) == dev->device_features ? 0 : -LKL_EINVAL;
 }
@@ -2800,6 +2800,8 @@ dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
         b->dev.device_features |= 1ull << VIRTIO_BLK_F_RO;
     else
         b->dev.device_features |= 1ull << DEV_BLK_F_FUA;
+    if (be->solid_state)
+        b->dev.device_features |= 1ull << DEV_BLK_F_NONROT;
     if (nqueues > 1) {
         b->dev.device_features |= 1ull << VIRTIO_BLK_F_MQ;
         *(u16 *)(b->config + BLK_CONFIG_NQUEUES) = (u16)nqueues;

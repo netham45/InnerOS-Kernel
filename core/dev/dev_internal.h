@@ -235,6 +235,10 @@ void dev_virtio_registry_reset(void);
  * device-specific range 50..63 (24..41 are transport bits: 40 is VIRTIO_F_RING_RESET, which a guest's
  * virtio core strips).  It is optional: a driver that declines it still gets FEATURES_OK. */
 #define DEV_BLK_F_FUA           63
+/* Vendor extension: the backing store is solid state.  virtio has no non-rotational feature, so a stock Linux guest sees every virtio-blk disk as rotational (BLK_FEAT_ROTATIONAL:
+ * /sys/block/vda/queue/rotational = 1; swap on it is treated as a spinning disk: cluster read-ahead of 8 physically adjacent slots, no per-CPU allocation clusters, no large-folio swap
+ * out).  A guest that negotiates this bit clears the flag (kernel/drivers/block/virtio_blk.c).  Optional like FUA. */
+#define DEV_BLK_F_NONROT        62
 #define DEV_BLK_T_FUA           (1u << 30)
 #define DEV_BLK_STATUS_OK       0
 #define DEV_BLK_STATUS_IOERR    1
@@ -362,6 +366,7 @@ struct dev_blk_backend {
     int read_only;
     int write_through;                 /* do not acknowledge a write before the host I/O completes */
     int swap;                          /* volatile swap writes may use the bounded early-ack cache */
+    int solid_state;                   /* the backing store is solid state: offer DEV_BLK_F_NONROT */
     /* Nonzero: the backend writes the host file in whole, block_bytes-aligned blocks (a partial block is completed from data it already holds, else read once) and
      * keeps the writes of one block mutually exclusive, so the scheduler treats two writes touching one block as overlapping and may hand the backend one request
      * (wext) carrying every queued write that lies inside the blocks of its first write. */

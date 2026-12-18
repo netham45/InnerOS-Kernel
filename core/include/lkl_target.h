@@ -88,6 +88,7 @@
 #else
 #define LKL_TARGET_G0_PROBE 0
 #endif
+#define LKL_TARGET_BLK_SOLID_STATE 1                /* the disk images live on the console's NVMe/SSD storage (internal or M.2): the virtio-blk device offers DEV_BLK_F_NONROT and the guest's disks are non-rotational, as a Linux VM on SSD storage is configured */
 #ifndef LKL_TARGET_BLK_WB_BYTES
 #define LKL_TARGET_BLK_WB_BYTES (4u << 20)          /* virtio-blk write-back ring (core/dev/dev_blk.c, docs/PS5_BLK_WRITEBACK.md): a small write is answered from the ring, written to the host later and merged; 0 = write-through */
 #endif
@@ -170,6 +171,7 @@
 #define LKL_TARGET_GUEST_POINTER 0
 #endif
 #define LKL_TARGET_STATS_PERIOD_NS 0ull
+#define LKL_TARGET_BLK_SOLID_STATE 1                /* the FreeBSD tiers' images are files on the test host's SSD pool: same as the PS5, so the VM tiers exercise the guest's non-rotational paths */
 #ifndef LKL_TARGET_BLK_WB_BYTES
 #define LKL_TARGET_BLK_WB_BYTES 0u                  /* write-through (the FreeBSD tiers' behaviour is unchanged) */
 #endif

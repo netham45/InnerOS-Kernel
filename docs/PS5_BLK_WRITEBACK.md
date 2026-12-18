@@ -136,3 +136,23 @@ Evidence: BL4 loads swap 2.3-5.5 GiB (`pswpout` 0.6-2.2 M pages per session in `
 Change: `config/lkl-systemd.config` sets `CONFIG_ZSWAP=y` (off by default, zstd, zsmalloc; `CONFIG_CRYPTO_ZSTD=y`), pinned in `config/required-kernel-options.txt`, and `ps5wl_boot_core.c` adds `zswap.enabled=1` to the BOOT command line when a swap disk is configured (`PS5WL_ZSWAP=0` or an own `zswap.` setting in `cmdline.extra` turns it off).  The pool is capped at the kernel's default 20 % of RAM; pages it cannot hold are written to the swap disk as before.  A kernel without the option ignores the argument.
 
 Checked on kvmhost: `olddefconfig` over defconfig + `lkl-systemd` + `lkl-ps5` + `lkl-smp` resolves `ZSWAP=y`, zstd, `ZSMALLOC=y`; `tests/kernel_config_required_host.py` passes with the new pins; `tests/ps5_boot_recipe_host.py` covers the argument (swap disk only, kill switch, operator setting) with five mutants killed.  Not done: no kernel was built with it and nothing ran on the console, so the compression ratio of the title's memory, the CPU cost on the guest's vCPUs and whether the pool changes the death pattern are [INFERENCE].
+
+## Guest kernel: non-rotational disks, MGLRU measured
+
+Asked for: match a Linux VM on SSD storage (rotational=0 on the virtio-blk disks) and Ubuntu's multi-gen LRU.  Both were tried in the guest on the FreeBSD tier (`scripts/core-thrash.py` + `fixtures/thrash_probe.c`, slot 1, 1 GiB guest, zswap in front of a dedicated swap disk; ledger `artifacts/thrash-14-*.jsonl`).  The workload is game-load shaped: a loader thread streams 900 MiB of a block device through a read mapping while a game thread makes 4 M random accesses, 70 % to a 300 MiB hot mapped region and 30 % to 600 MiB of anonymous memory.
+
+**MGLRU: not enabled.**  `CONFIG_LRU_GEN=y` + `LRU_GEN_ENABLED=y` (what Ubuntu ships) against the classic LRU, switched at run time with `/sys/kernel/mm/lru_gen/enabled` in the same boot, two repeats each:
+
+| | classic LRU | MGLRU |
+|---|---|---|
+| elapsed (fixed work, per run) | 3.0 s - 25 s | 103 - 110 s |
+| major faults | 33 k - 473 k | 1.98 - 2.06 M |
+| `pgsteal_direct` | 0.10 - 0.85 M | 5.7 - 7.5 M |
+| `workingset_refault_file` | 0.35 - 4.7 M | 23.8 - 24.6 M |
+| PSI memory some | 2 - 17 s | 59 - 63 s |
+
+It is 4-35x worse here (by elapsed time), in every one of its four runs; the classic LRU's own slow first run after a boot (25 s) is still four times faster.  The arch has no hardware accessed bit (`arch_has_hw_pte_young()` is false: a mapped page's young bit is only ever set by a fault), so MGLRU ages mapped pages through the rmap look-around alone and cannot tell the hot mapped set from the stream.  A game that maps its data (Wine/Proton paks: BL4 takes 0.4 M major faults in a 300 s load) is this case.  The config is unchanged; a kernel that wants to try again builds with `CONFIG_LRU_GEN=y`, `THRASH_LRU=0,1 scripts/core-thrash.py`.
+
+**Non-rotational: the device now says so; no speed-up was measured.**  Stock Linux reports every virtio-blk disk rotational (`BLK_FEAT_ROTATIONAL` is the default in `virtblk_probe`; virtio has no non-rotational feature; a VM on SSD fixes it with a udev rule).  What `rotational=1` makes the kernel do: swap on it counts in `nr_rotate_swap` (cluster read-ahead of 8 physically adjacent slots instead of the VMA read-ahead), allocates from a global cursor instead of per-CPU clusters, and cannot swap out large folios.  The device now offers the optional vendor feature bit `DEV_BLK_F_NONROT` (62, `core/dev/dev_internal.h`; `LKL_TARGET_BLK_SOLID_STATE` = 1: the images live on the console's NVMe/SSD or the test host's pool) and the overlay driver (`kernel/drivers/block/virtio_blk.c`, `VIRTIO_BLK_F_INNEROS_NONROT`) clears `BLK_FEAT_ROTATIONAL` when it is negotiated.  A driver without the overlay declines the bit and still gets FEATURES_OK (host test `t_nonrot_offered_and_optional`).  Swap and the root disk are then `rotational=0` without a udev rule.
+
+Measured: `rotational` 1 against 0 (set before `swapon`, the only time the kernel reads it), runs alternating order, 6 repeats each: no consistent difference.  Elapsed times are bimodal (1.5 - 2.4 s or 12 - 18 s) and follow the state the previous run left behind (zswap pool, fragmentation), not the flag; swap read-ahead counters are 0 - 760 a run either way (`swap_ra`, `swap_ra_hit`).  A first run with 2 repeats had looked like 4.6x because the rotational run always went first; the alternating-order run shows that is the order.  So this is Linux parity and the correct description of the storage; do not expect it to shorten a load.

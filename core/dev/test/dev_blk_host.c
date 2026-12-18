@@ -621,7 +621,9 @@ static int drv_setup_queue(struct drv *d, int qi, int qnum)
  * existing test then also proves the device grants FEATURES_OK without it (pf69 refused it and no
  * writable disk probed).  The FUA test clears this to negotiate FUA. */
 #define T_BLK_F_FUA 63          /* = DEV_BLK_F_FUA (core/dev/dev_internal.h); this file does not include it */
-static uint64_t g_drv_decline = 1ull << T_BLK_F_FUA;
+#define T_BLK_F_NONROT 62       /* = DEV_BLK_F_NONROT: the solid-state bit, also declined by a stock driver */
+#define T_DECLINE_VENDOR ((1ull << T_BLK_F_FUA) | (1ull << T_BLK_F_NONROT))
+static uint64_t g_drv_decline = T_DECLINE_VENDOR;
 
 static void drv_probe(struct drv *d, int index, int nqueues, int qnum)
 {
@@ -1956,7 +1958,7 @@ static int begin_fua(struct drv *d, size_t backing_bytes)
     int err;
     g_drv_decline = 0;
     err = begin(0, backing_bytes, d);
-    g_drv_decline = 1ull << T_BLK_F_FUA;
+    g_drv_decline = T_DECLINE_VENDOR;
     return err;
 }
 
@@ -2935,7 +2937,7 @@ static void t_host_error_log_names_part(void)
     struct drv d;
     g_drv_decline = 0;
     begin_flush_striped(&d);
-    g_drv_decline = 1ull << T_BLK_F_FUA;
+    g_drv_decline = T_DECLINE_VENDOR;
     g_log[0] = 0;
     g_inj_write = (struct inject){ .err = 5, .count = 1 };
     CHECK_EQ(io_one(&d, T_FUA_WRITE, 3 * 128 + 8), 1);       /* part 3, 4 KiB into the stripe */
@@ -2943,11 +2945,26 @@ static void t_host_error_log_names_part(void)
     end();
     g_drv_decline = 0;
     begin_flush_striped(&d);
-    g_drv_decline = 1ull << T_BLK_F_FUA;
+    g_drv_decline = T_DECLINE_VENDOR;
     g_log[0] = 0;
     g_inj_fsync = (struct inject){ .err = 5, .count = 1 };
     CHECK_EQ(io_one(&d, T_FUA_WRITE, 5 * 128), 1);           /* FUA: the write lands, its fsync fails */
     CHECK(strstr(g_log, "ps5: blk host-error disk=vda part=5 op=fsync off=0x0 len=0x0 errno=5\n") != NULL);
+    end();
+}
+
+/* The device says its backing store is solid state (DEV_BLK_F_NONROT) so the guest's disks are non-rotational; the bit is optional (a stock driver declines it and still gets FEATURES_OK). */
+static void t_nonrot_offered_and_optional(void)
+{
+    struct drv d; uint64_t f = 0;
+    g_drv_decline = 0;
+    CHECK_EQ(begin(0, 1 << 20, &d), 0);
+    mmio_w(&d, 0x014, 1); f = (uint64_t)mmio_r(&d, 0x010) << 32; mmio_w(&d, 0x014, 0); f |= mmio_r(&d, 0x010);
+    CHECK(f & (1ull << T_BLK_F_NONROT));                              /* offered: the file backend is on SSD in every target (LKL_TARGET_BLK_SOLID_STATE) */
+    CHECK(f & (1ull << T_BLK_F_FUA));
+    end();
+    g_drv_decline = T_DECLINE_VENDOR;                                 /* a driver without the overlay: FEATURES_OK all the same (drv_probe checks it) */
+    CHECK_EQ(begin(0, 1 << 20, &d), 0);
     end();
 }
 
@@ -2957,7 +2974,7 @@ static void t_fua_write_is_durable_when_acked(void)
     struct drv d; struct blkreq r; uint8_t *buf; void *bb[1]; uint32_t bl[1] = { 4096 }; uint64_t f = 0;
     g_drv_decline = 0;
     begin_flush_striped(&d);
-    g_drv_decline = 1ull << T_BLK_F_FUA;
+    g_drv_decline = T_DECLINE_VENDOR;
     mmio_w(&d, 0x014, 1); f = (uint64_t)mmio_r(&d, 0x010) << 32; mmio_w(&d, 0x014, 0); f |= mmio_r(&d, 0x010);
     CHECK(f & (1ull << T_BLK_F_FUA));                                 /* FUA offered */
     CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);            /* every part clean */
@@ -3829,6 +3846,7 @@ int main(void)
     t_flush_syncs_parts_concurrently();
     t_read_not_blocked_by_flush();
     t_fua_write_is_durable_when_acked();
+    t_nonrot_offered_and_optional();
 #ifdef WB_TESTS
     t_hostlog_wb();
 #else

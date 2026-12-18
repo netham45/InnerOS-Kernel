@@ -40,7 +40,7 @@ static void sb_open(struct sb *s, uint64_t set_bytes, uint32_t stripe)
     CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 1, &id), 0);
     g_drv_decline = 0;                                              /* negotiate FUA: the order test sends a FUA write */
     drv_probe(&s->d, 0, 1, 1024);
-    g_drv_decline = 1ull << T_BLK_F_FUA;
+    g_drv_decline = T_DECLINE_VENDOR;
     g_booted = 1;
 }
 

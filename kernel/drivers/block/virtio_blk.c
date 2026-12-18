@@ -56,6 +56,14 @@ static struct workqueue_struct *virtblk_wq;
 #define VIRTIO_BLK_F_INNEROS_FUA	63	/* device-specific range; must equal DEV_BLK_F_FUA */
 #define VIRTIO_BLK_T_INNEROS_FUA	(1U << 30)
 
+/*
+ * InnerOS overlay: non-rotational.  Vendor feature bit offered when the host file is on solid-state
+ * storage (core/dev/dev_internal.h DEV_BLK_F_NONROT).  virtio has no such feature, so stock Linux
+ * reports every virtio-blk disk rotational; with the bit the disk is an SSD: swap on it uses the
+ * VMA read-ahead and per-CPU allocation clusters instead of the spinning-disk paths.
+ */
+#define VIRTIO_BLK_F_INNEROS_NONROT	62	/* device-specific range; must equal DEV_BLK_F_NONROT */
+
 struct virtio_blk_vq {
 	struct virtqueue *vq;
 	spinlock_t lock;
@@ -1525,6 +1533,10 @@ static int virtblk_probe(struct virtio_device *vdev)
 	if (err)
 		goto out_free_tags;
 
+	/* InnerOS overlay: the host file is on solid-state storage. */
+	if (virtio_has_feature(vdev, VIRTIO_BLK_F_INNEROS_NONROT))
+		lim.features &= ~BLK_FEAT_ROTATIONAL;
+
 	if (virtblk_get_cache_mode(vdev)) {
 		lim.features |= BLK_FEAT_WRITE_CACHE;
 		/* InnerOS overlay: with FUA the block layer drops the POSTFLUSH of a REQ_FUA write. */
@@ -1667,7 +1679,7 @@ static unsigned int features[] = {
 	VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_TOPOLOGY, VIRTIO_BLK_F_CONFIG_WCE,
 	VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_WRITE_ZEROES,
 	VIRTIO_BLK_F_SECURE_ERASE, VIRTIO_BLK_F_ZONED,
-	VIRTIO_BLK_F_INNEROS_FUA,
+	VIRTIO_BLK_F_INNEROS_FUA, VIRTIO_BLK_F_INNEROS_NONROT,
 };
 
 static struct virtio_driver virtio_blk = {
