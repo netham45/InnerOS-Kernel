@@ -10,6 +10,7 @@ guest gives away is filled with a pattern and re-verified on deflate, GET and PU
     bl-info        the balloon code is in the guest kernel and the driver bound the device
     bl-inflate     TARGET -> the guest's balloon reaches it (the stock driver inflates 4 KiB pages; time recorded); no page of it was written by the guest
     bl-lend        GET 16 KiB groups, hold, PUT every one: complete groups exist (dust measured), the guest never wrote into a lent page
+    bl-large       a large buffer's worth of groups (4/5 of the balloon, hundreds of MiB) lent at once: the GET rate, every one returned
     bl-floor       with groups on loan a shrink to 0 is clamped to the floor, the guest deflates down to it, no deflate is left blocked on a lent group, the loans return clean
     bl-pressure    a guest memory hog (integrity-checked) squeezes the guest: the core's worker lowers the target by itself, the guest is not OOM-killed, nothing is corrupt
   boot 2 (lkl_balloon_test=nofloor: the owner reports no floor)
@@ -126,7 +127,29 @@ def boot1(q):
         q.log_clean('lend')
     q.gate('bl-lend', lend)
 
+    def large():
+        """A large buffer's worth of groups at once (a device-local overflow of hundreds of MiB): complete groups for most of the balloon, the GET rate, every one returned."""
+        pages = cap_pages
+        rows = q.balloon_rows('bl-large-target', 'target', str(pages))
+        rows = q.balloon_rows('bl-large-inflated', 'wait-actual-ge', str(pages), '90000', required=False)
+        q.check('bl-large-inflated', rows and rows[-1].get('action') == 'wait-ok', rows)
+        groups = pages // 4 * 8 // 10                           # four fifths of the balloon in groups: dust is the rest
+        row, rows = q.script('bl-large-lend', f'{ctl} balloon lend {groups} 500', 300)
+        got = next((r for r in rows if r.get('action') == 'lend-got'), {})
+        put = next((r for r in rows if r.get('action') == 'lend-put'), {})
+        q.emit(dict(kind='balloon-large', groups=groups, got=got, put=put))
+        q.check('bl-large-groups', got.get('got', 0) >= groups * 9 // 10, got)
+        q.check('bl-large-returned', put.get('put_failed') == 0 and put.get('returned') == got.get('got'), put)
+        q.balloon_rows('bl-large-release', 'target', '0')
+        rows = q.balloon_rows('bl-large-release-wait', 'wait-actual-le', '0', '90000', required=False)
+        q.check('bl-large-balloon-empty', rows and rows[-1].get('action') == 'wait-ok', rows)
+        q.log_clean('large')
+    q.gate('bl-large', large)
+
     def floor():
+        q.balloon_rows('bl-floor-target', 'target', str(inflate_pages))        # bl-large left the balloon empty
+        rows = q.balloon_rows('bl-floor-inflated', 'wait-actual-ge', str(inflate_pages), '60000', required=False)
+        q.check('bl-floor-inflated', rows and rows[-1].get('action') == 'wait-ok', rows)
         text = (f'{ctl} balloon lend 100 8000 > /tmp/lend.out 2>&1 & ' 'sleep 3; '
                 f'{ctl} balloon query; {ctl} balloon target 0; sleep 1; {ctl} balloon wait-actual-le 2048 30000; {ctl} balloon query; wait; cat /tmp/lend.out')
         row, rows = q.script('bl-floor', text, 200)
@@ -240,7 +263,7 @@ def balloon(q):
 def main():
     q = Balloon()
     q.args_extra = dict(pagecache_cycles=0, k0_cycles=1)
-    q.planned = ['k0-loader', 'bl-info', 'bl-inflate', 'bl-lend', 'bl-floor', 'bl-pressure', 'bl-blocked', 'bl-halt-lent']
+    q.planned = ['k0-loader', 'bl-info', 'bl-inflate', 'bl-lend', 'bl-large', 'bl-floor', 'bl-pressure', 'bl-blocked', 'bl-halt-lent']
     return base.run_guarded(q, balloon)
 
 

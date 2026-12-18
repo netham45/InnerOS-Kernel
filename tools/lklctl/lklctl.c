@@ -1565,6 +1565,14 @@ static void balloon_row(const char *action, int err, const struct lkl_ctl_balloo
     fflush(stdout);
 }
 
+static unsigned long long balloon_now_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000ull + (unsigned long long)ts.tv_nsec / 1000000ull;
+}
+
 static void balloon_sleep_ms(unsigned ms)
 {
     struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
@@ -1653,6 +1661,8 @@ static int balloon_cmd(int argc, char **argv)
         const unsigned groups = (unsigned)strtoul(argv[1], NULL, 0), hold = (unsigned)strtoul(argv[2], NULL, 0);
         unsigned long long *off = calloc(groups ? groups : 1, sizeof(*off)), *epoch = calloc(groups ? groups : 1, sizeof(*epoch));
         unsigned got = 0, i, put_failed = 0;
+        const unsigned long long t0 = balloon_now_ms();
+        unsigned long long t1, t2;
 
         if (off == NULL || epoch == NULL) return 1;
         while (got < groups) {
@@ -1668,9 +1678,11 @@ static int balloon_cmd(int argc, char **argv)
             off[got] = a.guest_off;
             epoch[got++] = a.epoch;
         }
-        printf("{\"operation\":\"balloon\",\"action\":\"lend-got\",\"wanted\":%u,\"got\":%u}\n", groups, got);
+        t1 = balloon_now_ms();
+        printf("{\"operation\":\"balloon\",\"action\":\"lend-got\",\"wanted\":%u,\"got\":%u,\"get_ms\":%llu}\n", groups, got, t1 - t0);
         fflush(stdout);
         balloon_sleep_ms(hold);
+        t1 = balloon_now_ms();
         for (i = 0; i < got; i++) {
             memset(&a, 0, sizeof(a));
             a.size = sizeof(a);
@@ -1680,7 +1692,8 @@ static int balloon_cmd(int argc, char **argv)
             err = balloon_do(&a);
             put_failed += err != 0;
         }
-        printf("{\"operation\":\"balloon\",\"action\":\"lend-put\",\"returned\":%u,\"put_failed\":%u}\n", got - put_failed, put_failed);
+        t2 = balloon_now_ms();
+        printf("{\"operation\":\"balloon\",\"action\":\"lend-put\",\"returned\":%u,\"put_failed\":%u,\"put_ms\":%llu}\n", got - put_failed, put_failed, t2 - t1);
         fflush(stdout);
         free(off);
         free(epoch);
