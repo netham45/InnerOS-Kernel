@@ -418,7 +418,15 @@ static int gh_live(ps5_u32 status)
     return (status & WS_VALID) || ((status & WS_HALT) && status != WS_EMPTY);
 }
 
-static void gh_sample(ps5_u64 base, struct gh_sample *s)
+/* Sony's "GPU reset sequence" flag (1 from "GPU reset sequence starts" to "ends"): amdgpu does no register access while a reset runs (amdgpu_device_skip_hw_access / no_hw_access), the GC block is
+ * being reset under the reader; the samplers do the same. */
+static int gh_reset_active(void)
+{
+    return *(const volatile ps5_u32 *)(unsigned long)(gh_text + GC_OFF_RESET_ACTIVE) != 0;
+}
+
+/* The registers of one sample; the caller holds Sony's GC register mutex. */
+static void gh_sample_regs(ps5_u64 base, struct gh_sample *s)
 {
     s->grbm = gh_rd(base, R_GRBM_STATUS);
     s->ib1_lo = gh_rd(base, R_CP_IB1_BASE_LO);
@@ -427,6 +435,14 @@ static void gh_sample(ps5_u64 base, struct gh_sample *s)
     s->ib1_off = gh_rd(base, R_CP_IB1_OFFSET);
     s->me_hdr = gh_rd(base, R_CP_ME_HDR_DUMP);
     s->rptr = gh_rd(base, R_CP_RB0_RPTR);
+}
+
+/* Every Sony GC register read takes the mutex (rreg 0x9e5eb0), so a sample is read between Sony's banked sequences, never inside one (GRBM_GFX_INDEX is broadcast whenever the mutex is free). */
+static void gh_sample(ps5_u64 base, struct gh_sample *s)
+{
+    gh_lock();
+    gh_sample_regs(base, s);
+    gh_unlock();
 }
 
 static int gh_same(const struct gh_sample *a, const struct gh_sample *b)
@@ -620,6 +636,8 @@ void ps5_gpuhang_poll(void)
 
     if (!__atomic_load_n(&gh_installed, __ATOMIC_ACQUIRE))
         return;
+    if (gh_reset_active())                                       /* no register access while Sony's GPU reset sequence runs */
+        return;
     now = gh_clock();
     if (gh_last_sample != 0 && gh_since(now, gh_last_sample) < GH_SAMPLE_TSC)
         return;
@@ -799,10 +817,11 @@ unsigned ps5_gpuhang_report(void (*sink)(const char *s, int n))
         s.susp = gc_krd32(off + GC_SC_SUSPEND_TRIES);
     }
     base = gh_mmio_base();
-    mmio = base != 0;
+    mmio = base != 0 && !s.rst_active;                           /* no register access while Sony's GPU reset sequence runs */
     s.gcvm = 0;
     if (mmio) {
-        gh_sample(base, &cp);
+        gh_lock();                                               /* one access sequence under the mutex every Sony GC register accessor takes */
+        gh_sample_regs(base, &cp);
         cp_stat = gh_rd(base, R_CP_STAT);
         pfp_hdr = gh_rd(base, R_CP_PFP_HDR_DUMP);
         rptr = gh_rd(base, R_CP_RB0_RPTR);
@@ -810,6 +829,7 @@ unsigned ps5_gpuhang_report(void (*sink)(const char *s, int n))
         s.gcvm = gh_rd(base, R_GCVM_FAULT_STAT);
         gcvm_lo = gh_rd(base, R_GCVM_FAULT_ADDR_LO);
         gcvm_hi = gh_rd(base, R_GCVM_FAULT_ADDR_HI);
+        gh_unlock();
     } else {
         cp.grbm = 0;
         cp.ib1_lo = 0;

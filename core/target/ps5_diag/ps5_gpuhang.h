@@ -6,6 +6,8 @@
  * it logs once: the CP/GRBM/SPI/GCVM-fault registers (`ps5: gpuhang regs ...`), every live shader wave (`ps5: gpuhang wave ...`, at most 48) and `ps5: gpuhang done n=...`.  It re-arms only
  * after the sampled values change.  Writes while the waves are read: GRBM_GFX_INDEX/SQ_IND_INDEX, one wave slot at a time under the spin mutex (text+0x3a124a0) that every Sony GC register accessor takes, with
  * GRBM_GFX_INDEX put back to broadcast (0xE0000000) before it is released, as Sony's own dbggc_wfdebug_read_sq_indirect_register does.  SQ_CMD and the DB_DEBUG read-modify-write take the same mutex.
+ * The sampler's own register reads (the CP/GRBM sample every 250 ms from the guest timer and from the pf_gc thread) are made under the same mutex, and none is made while Sony's "GPU reset sequence"
+ * flag (text+0x38058a4) is set (amdgpu's amdgpu_device_skip_hw_access during a reset).
  *
  * Soft recovery (amdgpu's gfx_v10_0_ring_soft_recovery driven by amdgpu_ring_soft_recovery, the first thing amdgpu_job_timedout tries): when the CP has not moved for 2 s the job on the graphics
  * ring -- the VMID of the context the ring is granted to, which must have a live wave in the dump -- gets SQ_CMD (kill, broadcast, CHECK_VMID) written repeatedly for at most 10 ms, ended by

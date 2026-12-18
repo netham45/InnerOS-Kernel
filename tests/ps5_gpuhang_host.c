@@ -592,6 +592,21 @@ int main(void)
         assert(ps5_gpuhang_install(&b) == 0);                                                      /* the sections below expect an installed poller */
     }
 
+    /* 8b. while Sony's GPU reset sequence runs (u32 flag at text+0x38058a4) nothing is read or written, however long the GPU looks stuck; the samplers go on after it ends */
+    {
+        unsigned r0 = nreads, w0 = nwrites;
+
+        put32(0x38058a4, 1);
+        for (t = 400000; t < 410000; t += 250) poll_at(t);
+        assert(nreads == r0 && nwrites == w0);
+        sinkbuf[0] = 0;
+        fake_now = MS(406000);
+        assert(ps5_gpuhang_report(sink_stub) == 1 && strstr(sinkbuf, " mmio=0 grbm=0 ") && nreads == r0 && nwrites == w0);
+        put32(0x38058a4, 0);
+        poll_at(411000);
+        assert(nreads > r0);
+    }
+
     /* 9. remove stops the poller */
     ps5_gpuhang_remove();
     {
