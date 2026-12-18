@@ -516,6 +516,8 @@ int main(void)
         logbuf[0] = 0;
         mmio[0x260c] = 0x10; mmio[0x260d] = 0x2; mmio[0x260e] = 0x3; mmio[0x260f] = 0x4; mmio[0x2542] = 0x5; mmio[0x27e8] = 0x6; mmio[0x2248] = 0x7;
         mmio[0x2264] = 0x8; mmio[0x226d] = 0x9; mmio[0x2300] = 0xa; mmio[0x2418] = 0xb; mmio[0x244f] = 0xc; mmio[0x2683] = 0xd; mmio[0x2682] = 0xe;
+        mmio[0x31c0] = 0x11; mmio[0x31c1] = 0x12; mmio[0x31c2] = 0x13; mmio[0x31c7] = 0x64; mmio[0x31c8] = 0x65;                       /* SPI_ARB_PRIORITY, SPI_ARB_CYCLES_0/1, SPI_WCL_PIPE_PERCENT_GFX, _HP3D */
+        mmio[0x31c9] = 0x21; mmio[0x31ca] = 0x22; mmio[0x31cb] = 0x23; mmio[0x31cc] = 0x24; mmio[0x31cd] = 0x25; mmio[0x31ce] = 0x26; mmio[0x31cf] = 0x27; mmio[0x31d0] = 0x28;     /* _CS0.._CS7 */
         w0 = nwlog;
         mmio[R_GRBM_STATUS] = 0x80000001u;                                                         /* GUI active: nothing */
         mmio[R_GFX_INDEX] = 0xe0000000u;
@@ -531,6 +533,7 @@ int main(void)
         assert(mmio[0x260c] == 0x20000010u && DB_WRITES(w0) == 1 && nwlog == w0 + 1);              /* one write, to DB_DEBUG only (no GRBM_GFX_INDEX, no SQ_CMD) */
         assert(strstr(logbuf, "ps5: gpuhang golden db_debug=10 db_debug2=2 db_debug3=3 db_debug4=4 ta_cntl_aux=5 utcl1_ctrl=6 ge_fast_clks=7\n"));
         assert(strstr(logbuf, "ps5: gpuhang golden ge_priv=8 gfx_pipe=9 sq_config=a sx_debug_1=b spi_config_cntl_1=c cb_hw_3=d cb_hw_4=e\n"));
+        assert(strstr(logbuf, "ps5: gpuhang golden spi_arb_prio=11 arb_cyc0=12 arb_cyc1=13 wcl_gfx=64 wcl_hp3d=65 wcl_cs=21/22/23/24/25/26/27/28\n"));
         assert(strstr(logbuf, "ps5: gpuhang golden db_debug set old=10 new=20000010 read_back=20000010\n"));
         for (k = 1; k < 8; k++) poll_at(300500 + 250 * k);                                          /* once: later samples read the GPU's state but write nothing */
         assert(DB_WRITES(w0) == 1 && count("ps5: gpuhang golden db_debug set") == 1 && count("ps5: gpuhang golden ge_priv") == 1);

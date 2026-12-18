@@ -105,6 +105,15 @@ extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) GH
 #define R_SPI_CONFIG_CNTL_1 0x244fu
 #define R_CB_HW_CONTROL_3  0x2683u
 #define R_CB_HW_CONTROL_4  0x2682u
+/* How Sony's kernel shares the shader array between the title's graphics pipe and HP3D (its compositor, ME0 pipe 1): the kernel's own register dump names SPI_WCL_PIPE_PERCENT_GFX, _HP3D and _CS0.._CS7 (the share of
+ * wave launches each pipe may take) and the CP's per-queue priority; none of them is in the golden tables, so they are set by code and read here (gc_10_1_0: SPI_ARB_PRIORITY 0x1f60, SPI_ARB_CYCLES_0/1 0x1f61/2, SPI_WCL_PIPE_PERCENT_GFX
+ * 0x1f67, _HP3D 0x1f68, _CS0.._CS7 0x1f69..0x1f70, each +0x1260). */
+#define R_SPI_ARB_PRIORITY 0x31c0u
+#define R_SPI_ARB_CYCLES_0 0x31c1u
+#define R_SPI_ARB_CYCLES_1 0x31c2u
+#define R_SPI_WCL_GFX      0x31c7u
+#define R_SPI_WCL_HP3D     0x31c8u
+#define R_SPI_WCL_CS0      0x31c9u
 #define DB_DEBUG_FORCE_MISS_IF_NOT_INFLIGHT 0x20000000u
 
 /* SQ_CMD (gc_10_1_0_sh_mask.h): CMD[3:0] 3 = kill, MODE[6:4] 1 = broadcast, CHECK_VMID bit 7, VM_ID[31:28] -- gfx_v10_0_ring_soft_recovery()'s value; SQ_WAVE_HW_ID2.VM_ID is bits 27:24. */
@@ -302,6 +311,10 @@ static void gh_golden(ps5_u64 base)
                gh_rd(base, R_DB_DEBUG4), gh_rd(base, R_TA_CNTL_AUX), gh_rd(base, R_UTCL1_CTRL), gh_rd(base, R_GE_FAST_CLKS));
     lkl_printf("ps5: gpuhang golden ge_priv=%x gfx_pipe=%x sq_config=%x sx_debug_1=%x spi_config_cntl_1=%x cb_hw_3=%x cb_hw_4=%x\n", gh_rd(base, R_GE_PRIV_CONTROL), gh_rd(base, R_GFX_PIPE_CONTROL),
                gh_rd(base, R_SQ_CONFIG), gh_rd(base, R_SX_DEBUG_1), gh_rd(base, R_SPI_CONFIG_CNTL_1), gh_rd(base, R_CB_HW_CONTROL_3), gh_rd(base, R_CB_HW_CONTROL_4));
+    lkl_printf("ps5: gpuhang golden spi_arb_prio=%x arb_cyc0=%x arb_cyc1=%x wcl_gfx=%x wcl_hp3d=%x wcl_cs=%x/%x/%x/%x/%x/%x/%x/%x\n", gh_rd(base, R_SPI_ARB_PRIORITY), gh_rd(base, R_SPI_ARB_CYCLES_0),
+               gh_rd(base, R_SPI_ARB_CYCLES_1), gh_rd(base, R_SPI_WCL_GFX), gh_rd(base, R_SPI_WCL_HP3D), gh_rd(base, R_SPI_WCL_CS0), gh_rd(base, R_SPI_WCL_CS0 + 1u),
+               gh_rd(base, R_SPI_WCL_CS0 + 2u), gh_rd(base, R_SPI_WCL_CS0 + 3u), gh_rd(base, R_SPI_WCL_CS0 + 4u), gh_rd(base, R_SPI_WCL_CS0 + 5u), gh_rd(base, R_SPI_WCL_CS0 + 6u),
+               gh_rd(base, R_SPI_WCL_CS0 + 7u));
     gh_golden_done = 1;
     if (db & DB_DEBUG_FORCE_MISS_IF_NOT_INFLIGHT) {
         lkl_printf("ps5: gpuhang golden db_debug already has FORCE_MISS_IF_NOT_INFLIGHT\n");
