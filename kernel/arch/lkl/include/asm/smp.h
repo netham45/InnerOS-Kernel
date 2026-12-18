@@ -18,6 +18,7 @@ void lkl_smp_cleanup(void);
 void __noreturn lkl_smp_stop_this_cpu(void);
 
 void lkl_irq_queue(int cpu, int irq);
+unsigned int lkl_irq_resteer_cpu(int cpu);
 int lkl_clockevent_alloc_cpu(unsigned int cpu);
 void lkl_clockevent_init_cpu(unsigned int cpu);
 void lkl_clockevent_run(unsigned int cpu);

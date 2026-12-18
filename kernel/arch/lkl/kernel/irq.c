@@ -16,6 +16,7 @@
 #ifdef CONFIG_LKL_SMP
 #include <linux/irq_work.h>
 #include <asm/spinlock.h>
+#include <asm/irq_claim.h>
 #endif
 
 /*
@@ -361,6 +362,33 @@ static void drain_device_irqs(struct lkl_irq_cpu *state, unsigned long index)
 			word &= word - 1;
 		}
 	}
+}
+
+static void resteer_one(int irq, void *arg)
+{
+	/* Same delivery as a host-raised IRQ: a free token in the affinity mask
+	 * runs it, else it is queued again. */
+	if (lkl_trigger_irq(irq) < 0)
+		/* Core quiesced or dead: nobody can run it; leave it queued where it was. */
+		irq_mark_pending(arg, irq);
+}
+
+/*
+ * Re-deliver the device IRQs queued to @cpu. For a host thread (the lease
+ * sampler) when the CPU's holder has not polled for too long: a descheduled
+ * or asleep holder would otherwise keep them for as long as it stays off the
+ * CPU (one wedged token held 891 s with IRQs pending). CPU events (timer,
+ * resched, call IPIs) stay with their CPU.
+ */
+unsigned int lkl_irq_resteer_cpu(int cpu)
+{
+	struct lkl_irq_cpu *state;
+
+	if ((unsigned int)cpu >= lkl_ncpus())
+		return 0;
+	state = &irq_cpus[cpu];
+	return lkl_irq_claim_pending(state->status, READ_ONCE(state->index),
+				     resteer_one, state);
 }
 
 static void run_cpu_events(int cpu, unsigned long events)

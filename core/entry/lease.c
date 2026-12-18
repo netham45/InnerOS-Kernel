@@ -238,6 +238,11 @@ static void lease_diag_sample(unsigned int cpu, const struct k_peek *p)
  * (SMP: BIT0 waiting, BIT1 credit, BIT5 cancelled), irq_flags (bit 0 UP irqs_pending, bits 8.. softirq mask). */
 #define LEASE_IRQ_STUCK_MS 10u
 lkl_u64 lease_irq_stuck_reports;               /* reports printed since load (host tests) */
+/* A queued device IRQ older than this moves to a CPU that can take it.  The kernel queues an IRQ to one CPU's event word only when no eligible token is free; the
+ * holder runs it at its next poll point, but a holder that is asleep or descheduled keeps it as long as it stays off the CPU (one wedged token: irq-stuck age_ms=891151).
+ * Linux delivers a device IRQ to any online CPU in its affinity mask, so another CPU running it is the same thing.  CPU events (timer, IPIs) stay put. */
+#define LEASE_IRQ_RESTEER_MS 20u
+lkl_u64 lease_irq_resteered;                   /* device IRQs re-delivered since load (host tests, SNAPSHOT-free) */
 static void lease_irq_watch(unsigned int cpu, const struct k_peek *p)
 {
     static lkl_u64 last_ns[LKL_SNAP_LEASE_MAX_CPUS];
@@ -368,6 +373,10 @@ static void sampler(void *unused)
                 continue;
             __atomic_fetch_add(&wd.samples, 1, __ATOMIC_RELAXED);
             lease_irq_watch(cpu, &p);
+#if LKL_SMP
+            if (p.irq_pend_ms >= LEASE_IRQ_RESTEER_MS)      /* its holder has not polled: a queued device IRQ may run on any free CPU in its affinity */
+                __atomic_add_fetch(&lease_irq_resteered, lkl_irq_resteer_cpu((int)cpu), __ATOMIC_RELAXED);
+#endif
             lease_free_watch(cpu, &p);
 #if LEASE_DIAG_ENABLED
             lease_diag_sample(cpu, &p);

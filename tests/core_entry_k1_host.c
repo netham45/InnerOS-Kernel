@@ -155,6 +155,14 @@ int lkl_cpu_lease_peek_cpu(int cpu, struct k_peek *o)
 }
 int lkl_cpu_lease_peek(struct k_peek *o) { return lkl_cpu_lease_peek_cpu(0, o); }
 #ifdef LKL_SMP
+static unsigned m_resteer_calls, m_resteer_cpu_mask;
+extern unsigned long long lease_irq_resteered;
+unsigned int lkl_irq_resteer_cpu(int cpu)
+{
+    m_resteer_calls++;
+    m_resteer_cpu_mask |= 1u << cpu;
+    return 1;
+}
 lkl_u64 lkl_thread_borrowed_schedule_refusals(void) { return 3; }
 int lkl_thread_borrowed_schedule_site(unsigned int cpu, unsigned int recent,
                                        unsigned long *site, lkl_u64 *count,
@@ -493,6 +501,10 @@ int lkl_dev_init(const struct lkl_kimports *ki, const struct lkl_kabi *kb, struc
 }
 void lkl_dev_fini(void) { T("dfini"); }
 void lkl_dev_stats(struct lkl_dev_stats *o) { memset(o, 0, sizeof(*o)); o->nirq_src = m_nirq; }
+lkl_u32 lkl_dev_balloon_test_quiesce(void) { return 0; }       /* boot.c's HALT refuses while a GPU loan is out (core/dev/dev_balloon.c); no balloon in this fixture */
+unsigned long lkl_ram_nframes;
+int lkl_dev_balloon_add_test(lkl_u64 ram_frames, int no_floor, int *id_out) { (void)ram_frames; (void)no_floor; (void)id_out; T("dballoon"); return 0; }
+int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a) { (void)td; (void)a; return LKL_ENXIO; }
 int lkl_dev_blk_add_file(void *btd, const struct lkl_boot_disk *d, lkl_u32 nqueues, int *id)
 {
     (void)btd; (void)nqueues;
@@ -1717,6 +1729,25 @@ static void test_k6_lease_watchdog(void)
         m_peek_irq_age = 0;
         m_nkthread = 1; CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0); CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
     }
+
+#ifdef LKL_SMP
+    /* a device IRQ queued to a CPU for LEASE_IRQ_RESTEER_MS (20) or longer is re-delivered by the sampler, once per sample; a younger one stays with its CPU */
+    for (i = 0; i < 3; i++) {
+        unsigned long long rbefore = lease_irq_resteered;
+
+        k1_fresh(); mocks_reset(); b = good_boot(); b.lease_watchdog_ms = 100; m_defer_thread = 1;
+        memcpy(m_peek_seq, calm, sizeof(calm)); m_peek_n = 4; m_peek_i = 0; m_wait_timeouts = 4; m_wait_calls = 0;
+        m_peek_irq_age = i == 0 ? 19 : i == 1 ? 20 : 891151;
+        m_resteer_calls = 0; m_resteer_cpu_mask = 0;
+        CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
+        m_def_fn(m_def_arg);
+        CHECK_EQ(m_resteer_calls, i == 0 ? 0u : 4u);          /* the sampler runs its 4 samples */
+        CHECK_EQ(m_resteer_cpu_mask, i == 0 ? 0u : 1u);       /* only CPU 0 has a pending IRQ */
+        CHECK_EQ(lease_irq_resteered - rbefore, i == 0 ? 0u : 4u);
+        m_peek_irq_age = 0;
+        m_nkthread = 1; CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0); CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
+    }
+#endif
 
     /* an isolated spike does not trip (needs the same hold seen twice, growing); the owner going free resets it */
     k1_fresh(); mocks_reset(); b = good_boot(); b.lease_watchdog_ms = 100; m_defer_thread = 1;

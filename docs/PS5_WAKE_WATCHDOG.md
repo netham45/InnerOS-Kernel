@@ -74,3 +74,20 @@ Tests: `tests/wait_track_host.c` (the kernel file compiled unchanged against stu
 `tests/core_host_ops_host.c test_wake_watch` injects each pathology (a store without its wake, a unit added without its grant, an unlock without its wake, a woken thread kept away from
 its CPU through `mock_resume_delay_ms`, a timer that runs late) and checks kind, attribution (a wake of another channel is not attributed), the ladder, the event budget (deferred, not
 dropped), the record budget and cursor, and a healthy handshake / semaphore / mutex workload scanned continuously (no event).
+
+## A queued device IRQ on a CPU whose holder does not poll (re-steer)
+
+`lkl_cpu_try_run_irq` (kernel/arch/lkl/kernel/cpu_irq.inc) runs a host-raised device IRQ on any free token in the IRQ's affinity mask, idle carriers first, and queues it to one CPU's
+event word only when no eligible token is free; the holder runs it at its next poll point.  A holder that is asleep or descheduled keeps it for as long as it stays off the CPU: the 04:43 UTC
+12-18 death had `ps5: irq-stuck cpu=0 age_ms=` growing to 891151 with `events=35 carrier=1` while eleven other tokens were free.  Linux delivers a device IRQ to any online CPU in the affinity
+mask, so another CPU running it is the same delivery.
+
+The lease sampler (`core/entry/lease.c`, SMP) now calls `lkl_irq_resteer_cpu(cpu)` (kernel/arch/lkl/kernel/irq.c) for every CPU whose oldest queued IRQ is `LEASE_IRQ_RESTEER_MS` (20 ms) old.
+It claims each pending bit of that CPU's status words with an atomic AND (`lkl_irq_claim_pending`, kernel/arch/lkl/include/asm/irq_claim.h: the owner's drain exchanges whole words, so a bit is
+delivered by exactly one side) and hands it to `lkl_trigger_irq`, the path a host IRQ takes in the first place: a free token in the mask runs it, otherwise it is queued again.  CPU events
+(timer, resched, call IPIs) stay with their CPU.  A core that is quiesced or dead (`lkl_trigger_irq` < 0) leaves the bit queued where it was.  `lease_irq_resteered` counts the IRQs moved.
+
+Tests: `tests/irq_claim_host.c` (the header compiled unchanged: a wedged owner, and the owner's drain racing the claim, exactly once per IRQ per round, 20000 rounds x 16 IRQs across four
+words; TSAN clean; three mutants killed), `tests/core_entry_k1_host.c --smp` (the sampler moves an IRQ at 20 ms and not at 19 ms, once per sample; three mutants killed).  Compiled
+against the real kernel tree: `irq.o` and `cpu.o` of the SMP configuration.  Console behaviour is [INFERENCE]: that the IRQ queued on CPU 0 in the 891 s case was a device IRQ whose handler
+another CPU could run is read from `events=35` and the free tokens, not observed.
