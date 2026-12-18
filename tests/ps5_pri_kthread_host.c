@@ -1,5 +1,5 @@
-/* Host test of the default-off LKL_PRI_KTHREAD policy of core/target/ps5/ps5_pri.c (built by tests/ps5_pri_kthread_host.py with -DLKL_PRI_KTHREAD=705): every LKL kthread except the IRQ pump is set to 705
- * at its start through sched_prio under its thread lock; the pump, a thread already worse, a capped thread and a thread the kernel lends to are left alone; no other role does anything. */
+/* Host test of the default LKL_PRI_KTHREAD policy of core/target/ps5/ps5_pri.c (built by tests/ps5_pri_kthread_host.py with no priority flag at all): every LKL kthread is moved out of Sony's kernel priority range (68)
+ * at its start through sched_prio under its thread lock: the IRQ pump to 700, every other kthread to 705; a thread already worse, a capped thread and a thread the kernel lends to are left alone; no other role does anything. */
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -85,12 +85,12 @@ int main(void)
     ps5_pri_bind(0x1000, &ki);
     CHECK(lkl_host_pri_hook != NULL);
 
-    /* a guest-carrying kthread at Sony's 68: set to 705 under its thread lock, the lock released through td_lock + mtx_lock offset */
+    /* a guest-carrying kthread at Sony's 68: set to 680 (real-time) under its thread lock, the lock released through td_lock + mtx_lock offset */
     t = mk("lkl-task", 68, 68, 0, 0);
     *(void **)t->b = lock_a;
     run(t, LKL_PRI_ROLE_KTHREAD);
     CHECK(strcmp(order, "LsU") == 0);
-    CHECK(pri_of(t) == 705 && base_of(t) == 705);
+    CHECK(pri_of(t) == 680 && base_of(t) == 680);
     CHECK(kth.set == 1 && kth.n == 1);
 
     /* the other roles do nothing */
@@ -101,27 +101,29 @@ int main(void)
     run(t, LKL_PRI_ROLE_LEAVE);
     CHECK(order[0] == 0 && pri_of(t) == 68);
 
-    /* the IRQ pump keeps 68, with and without an index; a name that merely starts alike does not */
+    /* the IRQ pump goes to 680 like every other kthread, with and without an index; a name that merely starts alike is a worker (still 680) */
     t = mk("lkl-irq", 68, 68, 0, 0);
+    *(void **)t->b = lock_a;
     run(t, LKL_PRI_ROLE_KTHREAD);
-    CHECK(order[0] == 0 && pri_of(t) == 68 && kth.irq == 1);
+    CHECK(strcmp(order, "LsU") == 0 && pri_of(t) == 680 && base_of(t) == 680 && kth.irq == 1);
     t = mk("lkl-irq2", 68, 68, 0, 0);
+    *(void **)t->b = lock_a;
     run(t, LKL_PRI_ROLE_KTHREAD);
-    CHECK(order[0] == 0 && pri_of(t) == 68 && kth.irq == 2);
+    CHECK(strcmp(order, "LsU") == 0 && pri_of(t) == 680 && kth.irq == 2);
     t = mk("lkl-irqx", 68, 68, 0, 0);
     *(void **)t->b = lock_a;
     run(t, LKL_PRI_ROLE_KTHREAD);
-    CHECK(strcmp(order, "LsU") == 0 && pri_of(t) == 705);
+    CHECK(strcmp(order, "LsU") == 0 && pri_of(t) == 680);
 
-    /* already at or worse than 705 (the pf threads, 767): untouched */
+    /* already at or worse than 680 (the pf threads, 767; a thread the policy already placed): untouched */
     t = mk("lkl-pf", 767, 767, 0, 0);
     *(void **)t->b = lock_a;
     run(t, LKL_PRI_ROLE_KTHREAD);
     CHECK(strcmp(order, "LU") == 0 && pri_of(t) == 767 && kth.already == 1);
-    t = mk("lkl-task", 705, 705, 0, 0);
+    t = mk("lkl-task", 680, 680, 0, 0);
     *(void **)t->b = lock_a;
     run(t, LKL_PRI_ROLE_KTHREAD);
-    CHECK(strcmp(order, "LU") == 0 && pri_of(t) == 705 && kth.already == 2);
+    CHECK(strcmp(order, "LU") == 0 && pri_of(t) == 680 && kth.already == 2);
 
     /* a thread the kernel caps (td+0x5a8 < 0) or is lending to: left alone */
     t = mk("lkl-task", 68, 68, -1, 0);
@@ -133,11 +135,22 @@ int main(void)
     run(t, LKL_PRI_ROLE_KTHREAD);
     CHECK(strcmp(order, "LU") == 0 && pri_of(t) == 68 && kth.refused == 2);
 
-    /* the ordering the knob promises: better than the lease ceiling and the guests, worse than Sony's default */
-    CHECK(LKL_PRI_KTHREAD > 700 && LKL_PRI_KTHREAD < 710);
+    /* the scheme: Sony's kernel threads (68) < every core kthread, pump included (680, real-time) < the guests' real-time band (711..719) < nice (720..759) < the pf threads (767); nothing of ours stays in the kernel range */
+    CHECK(LKL_PRI_KTHREAD == 680 && LKL_PRI_REALTIME == 680);
+    {
+        static const char *const names[] = { "lkl-task", "lkl-irq", "lkl-umh", "lkl-hlock", "lkl-wait", "lkl-launcher", "lkl-prof", "lkl-pdump", "lkl-modules", "lkl-halt", "lkl-gpu", "lkl-pf", "lkl-pf-hb", "lkl-pf-gc", "lkl-pf-clock", "lkl-hostwait" };
+        unsigned i;
+
+        for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+            t = mk(names[i], 68, 68, 0, 0);
+            *(void **)t->b = lock_a;
+            run(t, LKL_PRI_ROLE_KTHREAD);
+            CHECK(pri_of(t) >= 680 && base_of(t) >= 680);
+        }
+    }
 
     ps5_pri_dump();
-    CHECK(strstr(ring, "ps5: pri kthread to=705 n=8 set=2 irq=2 already=2 refused=2") != NULL);
+    CHECK(strstr(ring, "ps5: pri kthread to=680 n=24 set=20 irq=3 already=2 refused=2") != NULL);
 
     if (fails) {
         fprintf(stderr, "ps5_pri_kthread_host: %d failures\n", fails);

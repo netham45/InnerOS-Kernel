@@ -24,7 +24,7 @@ class PriGuest(unittest.TestCase):
     def build_run(self, flags, name):
         with tempfile.TemporaryDirectory(dir=ROOT / 'build') as tmp:
             exe = Path(tmp) / name
-            r = subprocess.run(CC + flags + ['-Itests'] + INC + [str(ROOT / 'tests/ps5_pri_guest_host.c'), str(FW), '-o', str(exe)], capture_output=True, text=True, cwd=ROOT)
+            r = subprocess.run(CC + ['-DLKL_PRI_KTHREAD=0'] + flags + ['-Itests'] + INC + [str(ROOT / 'tests/ps5_pri_guest_host.c'), str(FW), '-o', str(exe)], capture_output=True, text=True, cwd=ROOT)       # these tests are of the guest / rescue / ceiling / halt policies alone; the default kthread policy has tests/ps5_pri_kthread_host.py
             self.assertEqual(r.returncode, 0, r.stderr)
             r = subprocess.run([str(exe)], capture_output=True, text=True, env=golden(tmp))
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -45,7 +45,7 @@ class PriGuest(unittest.TestCase):
         self.build_run(['-DLKL_PRI_HALT_BOOST=710', '-DHALT_TEST'], 'haltboost')
 
     def test_halt_boost_rules(self):
-        for flags, msg in ((['-DLKL_PRI_HALT_BOOST=700'], 'must be worse than 700'), (['-DLKL_PRI_HALT_BOOST=710', '-DLKL_PRI_ELEVATE=400'], 'mutually exclusive'), (['-DLKL_PRI_HALT_BOOST=710', '-DLKL_PRI_CLAMP=720'], 'mutually exclusive')):
+        for flags, msg in ((['-DLKL_PRI_HALT_BOOST=68'], 'user range'), (['-DLKL_PRI_HALT_BOOST=720'], 'better than the guests'), (['-DLKL_PRI_HALT_BOOST=680', '-DLKL_PRI_ELEVATE=400'], 'mutually exclusive'), (['-DLKL_PRI_HALT_BOOST=680', '-DLKL_PRI_CLAMP=720'], 'mutually exclusive')):
             r = subprocess.run(CC + flags + INC + ['-c', 'core/target/ps5/ps5_pri.c', '-o', '/dev/null'], capture_output=True, text=True, cwd=ROOT)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn(msg, r.stderr)
@@ -112,7 +112,7 @@ class PriGuest(unittest.TestCase):
                 (Path(tmp) / ('p%d.c' % i)).write_text(src.replace(old, new, 1))
                 mut.write_text(test)
                 exe = Path(tmp) / ('m%d' % i)
-                r = subprocess.run(CC + flags + ['-Itests'] + INC + ['-I' + str(ROOT / 'core/target/ps5'), str(mut), str(FW), '-o', str(exe)], capture_output=True, text=True, cwd=ROOT)
+                r = subprocess.run(CC + ['-DLKL_PRI_KTHREAD=0'] + flags + ['-Itests'] + INC + ['-I' + str(ROOT / 'core/target/ps5'), str(mut), str(FW), '-o', str(exe)], capture_output=True, text=True, cwd=ROOT)
                 self.assertEqual(r.returncode, 0, name + ': ' + r.stderr[-400:])
                 done = subprocess.run([str(exe)], capture_output=True, text=True, env=golden(tmp))
                 self.assertNotEqual(done.returncode, 0, 'mutant survived: ' + name)

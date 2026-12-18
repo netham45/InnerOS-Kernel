@@ -79,16 +79,16 @@ extern int vec_ktask_registered(void *td); /* requires native PROC_LOCK; no ktas
  * endpoint process, process lock held) every thread of the process must RUN to die (a sleeping one is woken, a runnable one needs a CPU, a thread in user mode gets its AST).  A guest thread runnable-but-not-running at
  * the guest priority behind CPU-bound guest threads never gets that CPU (FIFO class: no rotation), the drain returns EBUSY for ever and the exiting controller waits (R20i: the compositor stayed in process_exit).  The
  * hook is called with the process's FIRST thread under the process lock; every thread of the process (the td_plist chain, at most PS5_HALT_BOOST_MAX) whose priority is worse than <prio> is lent <prio> (the kernel's
- * own sched_lend_prio, thread locked, caps/kernel-lent threads left alone) and is never unlent: it is being killed.  <prio> must be worse than Sony's default 700 (710): a dying guest thread never outranks a host
- * thread.  docs/PS5_GUEST_PRIORITY.md. */
+ * own sched_lend_prio, thread locked, caps/kernel-lent threads left alone) and is never unlent: it is being killed.  <prio> is the real-time level (680, LKL_PRI_REALTIME), in the user range and better than every
+ * guest priority.  docs/PS5_GUEST_PRIORITY.md. */
 #ifndef LKL_PRI_HALT_BOOST
 #define LKL_PRI_HALT_BOOST 0
 #endif
 #if LKL_PRI_HALT_BOOST != 0 && (LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0)
 #error "LKL_PRI_HALT_BOOST is mutually exclusive with LKL_PRI_ELEVATE and LKL_PRI_CLAMP"
 #endif
-#if LKL_PRI_HALT_BOOST != 0 && LKL_PRI_HALT_BOOST < 701
-#error "LKL_PRI_HALT_BOOST must be worse than 700: a dying guest thread must not outrank a host thread"
+#if LKL_PRI_HALT_BOOST != 0 && (LKL_PRI_HALT_BOOST < 256 || LKL_PRI_HALT_BOOST > 710)
+#error "LKL_PRI_HALT_BOOST must be in the user range (256..) and better than the guests (711..)"
 #endif
 #ifndef LKL_PRI_RESCUE_TICKS
 #define LKL_PRI_RESCUE_TICKS 5u
@@ -96,21 +96,31 @@ extern int vec_ktask_registered(void *td); /* requires native PROC_LOCK; no ktas
 #if LKL_PRI_RESCUE != 0 && (LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0)
 #error "LKL_PRI_RESCUE is mutually exclusive with LKL_PRI_ELEVATE and LKL_PRI_CLAMP"
 #endif
-/* -DLKL_PRI_KTHREAD=<prio> (default 0 = off; 701..709; mutually exclusive with LKL_PRI_ELEVATE / LKL_PRI_CLAMP, combines with the others): every LKL kthread except the IRQ pump (`lkl-irq`) is set to <prio> at its
- * start (LKL_PRI_ROLE_KTHREAD, sched_prio under the thread lock, as ps5_pf_priority does; the pf threads go on to 767 themselves).  Why: Sony's kproc_create / kthread_add give every kernel thread priority 68 (kern_kthread.c:
- * sched_prio(td, 0x44), user 0x2bc) and ours are born the same, class 10 (realtime FIFO: no slice, docs/PS5_SCHEDULER_RE.md section 3).  sched_rt preempts only for a STRICTLY better priority (section 4), so a CPU-bound
- * guest-carrying kthread (kcompactd0, kswapd, rcu on `lkl-task`) at 68 keeps its CPU against Sony's own 68 kernel threads (SceGcWatchdog, SceIccThermal, ...) and against every Sony user thread (default 700: SceShellUI,
- * the system's keep-alives).  <prio> is worse than 700 and than the 68 of Sony's kthreads and better than the lease ceiling / halt boost / rescue (710) and the guests (740): the 710/740 ordering is unchanged.  The cost is
- * that a runnable Sony thread at 700 (and the compositor / gpud) now takes a CPU from a guest-carrying kthread, so the guest's own work (timer ticks run by lkl-irq stay at 68; workqueues, RCU, virtio-gpu fence work do not) can
- * be delayed while one is runnable.  docs/PS5_GUEST_PRIORITY.md, section "Core kthreads below Sony's keep-alives". */
+/* The real-time level of the core (user ruling, 18 Dec: real-time is 680).  Everything of ours that needs real-time runs at it: the timer / IRQ pump, the other core kthreads (which carry the lease token while they run
+ * Linux), a guest endpoint lent the lease ceiling while it holds the token (-DLKL_PRI_CEILING=680), the halt boost (-DLKL_PRI_HALT_BOOST=680) and the rescue.  The guests stay below it: their Linux real-time priorities
+ * map to 719..711, nice to 720..759, SCHED_IDLE 765 (ps5_guest_prio); the pf threads sit at 767.  Nothing of ours is ever in the kernel range (below 256). */
+#define LKL_PRI_REALTIME 680
+/* Core kthreads and the kernel priority range (DEFAULT ON; -DLKL_PRI_KTHREAD=<prio> moves them, -DLKL_PRI_KTHREAD=0 restores the kernel default, only for A/B runs).
+ * None of our threads may sit in the kernel priority range.  Every LKL kthread is created by kproc_kthread_add into the one kproc "lkl", whose first thread kproc_create made from the global proc0 thread: Sony's
+ * kproc_create does sched_prio(td, 0x44) = 68 (kern_kthread.c; PVM, in the kernel range 64..103 of this scale, user 256..767) and kthread_add copies the creator's priority, class 10 (realtime FIFO: no slice,
+ * docs/PS5_SCHEDULER_RE.md section 3), so every one of ours was born at 68 like Sony's own 47 kproc_create'd kernel threads (SceGcWatchdog, SceIccThermal, ...), and sched_rt preempts only for a STRICTLY better
+ * priority (section 4): a CPU-bound guest-carrying kthread (kcompactd0, kswapd, rcu on `lkl-task`) kept its CPU against Sony's own 68 kernel threads.  At the start of every kthread (LKL_PRI_ROLE_KTHREAD, sched_prio
+ * under the thread lock, as ps5_pf_priority does) the PS5 policy moves it to LKL_PRI_REALTIME (680): the IRQ pump and the workers alike (a kthread is never lent the ceiling, so its own priority is the real-time one while
+ * it holds the token).  680 is worse than Sony's 68 kernel threads, which therefore preempt ours, and better than every guest.  The pf threads go on to 767 themselves (ps5_pf_priority).  Cost, said plainly:
+ * 680 is better than Sony's default user priority 700 (SceShellUI, the compositor, gpud), so a CPU-bound token holder can still keep its CPU against them.  ELEVATE and CLAMP (experiments) set the kthreads
+ * themselves and switch this off.  docs/PS5_GUEST_PRIORITY.md, section "Core kthreads out of the kernel priority range". */
 #ifndef LKL_PRI_KTHREAD
+#if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0
 #define LKL_PRI_KTHREAD 0
+#else
+#define LKL_PRI_KTHREAD LKL_PRI_REALTIME
+#endif
 #endif
 #if LKL_PRI_KTHREAD != 0 && (LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0)
 #error "LKL_PRI_KTHREAD is mutually exclusive with LKL_PRI_ELEVATE and LKL_PRI_CLAMP"
 #endif
-#if LKL_PRI_KTHREAD != 0 && (LKL_PRI_KTHREAD < 701 || LKL_PRI_KTHREAD >= 710)
-#error "LKL_PRI_KTHREAD must be worse than 700 (Sony's default) and better than 710 (the lease ceiling)"
+#if LKL_PRI_KTHREAD != 0 && (LKL_PRI_KTHREAD < 256 || LKL_PRI_KTHREAD > 710)
+#error "LKL_PRI_KTHREAD must be in the user range (256..), never the kernel range, and better than the guests (711..)"
 #endif
 #ifndef LKL_PRI_BORN
 #define LKL_PRI_BORN 0
@@ -212,7 +222,7 @@ ps5_pf_priority(const char *role, unsigned priority)
 #endif
 
 #if LKL_PRI_ELEVATE != 0 || LKL_PRI_CLAMP != 0 || LKL_PRI_RESCUE != 0 || LKL_PRI_CEILING != 0 || LKL_PRI_HALT_BOOST != 0 || LKL_PRI_KTHREAD != 0
-static void
+static void __attribute__((unused))
 max_cyc(unsigned long long *m, unsigned long long dt)
 {
     unsigned long long o = __atomic_load_n(m, __ATOMIC_RELAXED);
@@ -503,7 +513,7 @@ halt_boost(void *first)
 #if LKL_PRI_KTHREAD != 0
 static struct { unsigned long long n, set, irq, already, refused; } kth;
 
-/* The IRQ pump keeps Sony's kernel priority: it only delivers the guest's interrupts and runs for short bursts. */
+/* The IRQ pump is counted on its own; it and every other kthread go to LKL_PRI_KTHREAD (LKL_PRI_REALTIME, 680). */
 static int
 kthread_is_irq(void *td)
 {
@@ -517,20 +527,20 @@ static void
 kthread_demote(void *td)
 {
     struct ps5_pri p;
+    const int irq = kthread_is_irq(td);
+    const unsigned to = (unsigned)LKL_PRI_KTHREAD;
 
     __atomic_fetch_add(&kth.n, 1, __ATOMIC_RELAXED);
-    if (kthread_is_irq(td)) {
+    if (irq)
         __atomic_fetch_add(&kth.irq, 1, __ATOMIC_RELAXED);
-        return;
-    }
     ki->thread_lock_flags_(td, 0, "lkl", 0);
     ps5_pri_read(td, &p);
     if (p.flag < 0 || (*(const volatile unsigned *)((const char *)td + PS5_TD_FLAGS) & ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT))) {
         __atomic_fetch_add(&kth.refused, 1, __ATOMIC_RELAXED);
-    } else if (p.pri >= (unsigned)LKL_PRI_KTHREAD && p.base >= (unsigned)LKL_PRI_KTHREAD) {
+    } else if (p.pri >= to && p.base >= to) {
         __atomic_fetch_add(&kth.already, 1, __ATOMIC_RELAXED);
     } else {
-        sched_prio_fn(td, (unsigned)LKL_PRI_KTHREAD);
+        sched_prio_fn(td, to);
         __atomic_fetch_add(&kth.set, 1, __ATOMIC_RELAXED);
     }
     ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
@@ -899,13 +909,13 @@ born_dump(void)
 #endif
 
 #if LKL_PRI_GUEST != 0
-/* The safe guest RR band is below Sony's 700 and the core's 710 handoff
- * ceiling.  The only knob for moving the Linux nice band is its base. */
+/* The guest bands are all worse than Sony's default 700 and than the core's real-time level (LKL_PRI_REALTIME 680: the lease ceiling, the halt boost, the kthreads): Linux real-time 719..711, nice 720..759.
+ * The only knob for moving the Linux nice band is its base. */
 #ifndef LKL_PRI_HOST_NICE_BASE
 #define LKL_PRI_HOST_NICE_BASE 740u
 #endif
 #if LKL_PRI_HOST_NICE_BASE < 731 || LKL_PRI_HOST_NICE_BASE > 748
-#error "The guest nice band must stay below Sony (700), the ceiling (710), and inside the RR user range"
+#error "The guest nice band must stay worse than Sony (700) and the real-time level (680), and inside the RR user range"
 #endif
 static unsigned
 ps5_guest_prio(unsigned guest)

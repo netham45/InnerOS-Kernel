@@ -2,7 +2,7 @@
 """Exhaustive model of the lease self-lend priority ceiling (LKL_PRI_CEILING, docs/PS5_LEASE_PRIORITY_CEILING.md); `lease_model.py --pi` runs it.
 
 Question: with CPU-bound guest threads that never block and never time-slice (FIFO class, equal priority 740 does not preempt), does every thread that is
-inside a Linux entry finish, when each thread lends ITSELF 710 right before every in-core sleep (the cpu.sem wait of lkl_cpu_get, the sched_sem wait of
+inside a Linux entry finish, when each thread lends ITSELF 680 (the real-time level) right before every in-core sleep (the cpu.sem wait of lkl_cpu_get, the sched_sem wait of
 __switch_to) and ends the lend at the end of its entry?  And is "no thread returns to user mode lent" true on every path?
 
 Model (each step atomic; steps of a lease thread need a CPU except START, the user->entry transition, which is not what is being tested):
@@ -11,9 +11,9 @@ Model (each step atomic; steps of a lease thread need a CPU except START, the us
   runs; a strictly better runnable thread preempts the worst running one (the preempted thread goes to the HEAD of the run queue); equals never preempt;
   a woken thread joins the TAIL of the run queue.  Initially the first --cpus lease threads run and the spinners are ahead of the other lease threads in the run queue (the worst case for a hand-off).
   LEASE THREADS (--threads, default 3), R rounds each (--rounds, default 2): START: owner free and no reservation -> take; owner free, reservation
-  (handoffs) and the barge budget (1) not spent -> barge; else sleepers++ .  REG: sleep_pri (lend 710) then sem_down: FIFO semaphore (take a unit only if nobody
+  (handoffs) and the barge budget (1) not spent -> barge; else sleepers++ .  REG: sleep_pri (lend 680) then sem_down: FIFO semaphore (take a unit only if nobody
   is queued, else queue and block).  WOKEN (granted): handoffs--, owner free -> take, else (a barger took it) sleepers++ and sleep again (no second lend:
-  already at 710).  HOLD: PUT (owner = free; sleepers -> sleepers--, handoffs++, post) or, once per run, SWITCH to the parked thread q (owner = q WITHOUT a
+  already at 680).  HOLD: PUT (owner = free; sleepers -> sleepers--, handoffs++, post) or, once per run, SWITCH to the parked thread q (owner = q WITHOUT a
   put; the switcher runs sleep_pri and sleeps on its sched_sem).  POST: sem_up + dispatch to the head sleeper.  LEAVE: end the lend (unlend) -> next round.
   q starts parked and lent (it slept in an earlier entry); once it is switched to it holds, switches back to the thread that switched to it (owner = that
   thread without a put), lends itself and parks again for good (an entry that does not return within the run).
@@ -22,9 +22,9 @@ Checked on every reachable state: STARVE (unfinished lease thread, no lease step
 finishes with its lend set), DOUBLE (a lend on a thread already lent).  Mutations (each must be detected): no_lend (no self-lend: the hand-off recipient wakes at 740
 behind the spinner: STARVE), switch_no_lend (no lend at the sched_sem sleep: the switched-to owner starves), leave_skipped (the lend is never ended: LENT_IN_USER).
 Token holders are real-time (the user's rule): every acquisition of the token (a free take at START, a barge, a woken sleeper that finds the owner free; the kernel's
-lkl_cpu_enter -> sleep_pri(6)) lends the new holder 710, and every release (PUT, and the POST after its sem_up: lkl_cpu_release -> sleep_pri(7)) puts the thread back
+lkl_cpu_enter -> sleep_pri(6)) lends the new holder 680, and every release (PUT, and the POST after its sem_up: lkl_cpu_release -> sleep_pri(7)) puts the thread back
 to its mapping (--nice N: the first N lease threads are niced to 759 and a 740 spinner preempts them unless lent).  Waiters stay lent while they sleep (they wake at
-710 when granted the token).  Extra invariants: HOLDER_NOT_RT (a lease thread holds the token and is not lent), LENT_AFTER_RELEASE (a released thread, not waiting, still lent: it
+680 when granted the token).  Extra invariants: HOLDER_NOT_RT (a lease thread holds the token and is not lent), LENT_AFTER_RELEASE (a released thread, not waiting, still lent: it
 reaches LEAVE lent).  A released thread in LEAVE / user mode needs no CPU (like START).  Mutations no_acquire_lend (HOLDER_NOT_RT or STARVE), no_release_restore and
 leave_skipped (LENT_AFTER_RELEASE).
 Usage: lease_pi_model.py [--threads N] [--rounds R] [--cpus C] [--spinners S] [--mutation NAME] [--selftest]
@@ -35,7 +35,7 @@ from collections import deque
 
 START, REG, BLOCK, WOKEN, HOLD, POST, LEAVE, SW_SLEEP, PARK, DONE, QWOKEN, QHOLD, QSW, QPARK, ACQ, HOLDW = range(16)
 BLOCKED = (BLOCK, PARK, QPARK)
-CEIL, GUEST, NICE = 710, 740, 759
+CEIL, GUEST, NICE = 680, 740, 759
 MAXB = 1
 
 

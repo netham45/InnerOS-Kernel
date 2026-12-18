@@ -1,5 +1,7 @@
 # Lease priority ceiling (LKL_PRI_CEILING, blob 14i): a guest thread lends ITSELF a priority before it sleeps on a lease hand-off
 
+> **Level changed (user ruling, 18 Dec): the ceiling is 680, the real-time level (`LKL_PRI_REALTIME` in `ps5_pri.c`; `ps5/release/core.env` has `-DLKL_PRI_CEILING=680 -DLKL_PRI_HALT_BOOST=680`), no longer 710.**  Read every "710" below as 680: the mechanism and the ordering against the guests (711..719 real-time, 720..759 nice, 740 born) are unchanged; against Sony's default-700 threads the holder is now ahead, not behind.  The core's own kthreads, the IRQ pump included, are placed at 680 too and nothing of ours is at Sony's kernel 68 (`docs/PS5_GUEST_PRIORITY.md`, "Core kthreads out of the kernel priority range").  Section 8's table says the lkl-irq pump is at 700: it was at 68 in the logs; it is 680 now.
+
 Owner: Ps5Core.  Review: FableReview-2 (`fable-14i-review.md`: GO-WITH-CHANGES; this document is the revised design it asked for).  Companion of `docs/PS5_GUEST_PRIORITY.md` (born priority 740, in blob hwgl14h-safe).  Default OFF (`-DLKL_PRI_CEILING=<prio>`, 710 for the console).  Not run on a console yet.
 
 ## 1. The inversion
