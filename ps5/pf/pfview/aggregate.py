@@ -50,7 +50,11 @@ SUBSYSTEMS = (
     ('radv', ('RADV_',)),
     ('compositor', ('COMP_',)),
     ('hcpu', ('HCPU_',)),
+    ('host heap', ('HEAP_',)),
 )
+
+# pf records of the host heap accounting (InnerOS-Frontend common/ps5log/pf_kinds_heap.h), comp layer, hcpu source; a/b/c as documented there
+HEAP_KINDS = ('HEAP_TOTAL', 'HEAP_OWNER', 'HEAP_MODULE', 'HEAP_NAME', 'HEAP_THREAD', 'HEAP_SITE')
 
 
 def subsystem_of(kind_name):
@@ -120,13 +124,32 @@ class Agg:
         """Windows whose midpoint lies in [t0, t1)."""
         return [w for w in self.windows if t0 <= (w['t0'] + w['t1']) // 2 < t1]
 
+    def _heap_record(self, name, t, tid, a, b, c):
+        """One HEAP_* record into self.heap: total [(t, live, peak, libc)], owner/module/thread/site {id: [(t, ...)]}, name {module index: text}."""
+        h = self.heap
+        if name == 'HEAP_TOTAL':
+            h['total'].append((t, a, b, c))
+        elif name == 'HEAP_OWNER':
+            h['owner'][tid].append((t, a, b))
+        elif name == 'HEAP_MODULE':
+            h['module'][tid].append((t, a))
+        elif name == 'HEAP_THREAD':
+            h['thread'][tid].append((t, a, b, c & 0xffffffff))
+        elif name == 'HEAP_SITE':
+            h['site'][tid].append((t, c, a, b))
+        elif name == 'HEAP_NAME':
+            h['name'][tid] = (a.to_bytes(8, 'little') + b.to_bytes(8, 'little')).split(b'\0')[0].decode('ascii', 'replace')
+
     # -- record scan -----------------------------------------------------------------------------------------
     def scan(self):
         store = self.store
         thr = {li: self.kind_ids.get((li, 'THR_CPU')) for li in range(3)}
         batch = self.kind_ids.get((1, 'VIRGL_RING_BATCH'))
         gauge = self.kind_ids.get((0, 'INFRA_GAUGE'))
-        sel = {k for k in list(thr.values()) + [batch, gauge] if k is not None}
+        heap_ids = {self.kind_ids[(2, n)]: n for n in HEAP_KINDS if (2, n) in self.kind_ids}
+        self.heap = {'total': [], 'owner': defaultdict(list), 'module': defaultdict(list), 'thread': defaultdict(list), 'site': defaultdict(list),
+                     'name': {}}
+        sel = {k for k in list(thr.values()) + [batch, gauge] + list(heap_ids) if k is not None}
         self.thr_kind = thr
         proc_cache = {}
         for seg in store.segments():
@@ -144,9 +167,9 @@ class Agg:
             hits = list(compress(range(n), map(sel.__contains__, kind)))
             if not hits:
                 continue
-            for c in ('a', 'b', 'c', 'tgid', 'comm', 'ident'):
+            for c in ('a', 'b', 'c', 'tgid', 'comm', 'ident', 't', 'tid'):
                 col[c] = store.segment_column(seg, c)
-            a, b, c, tgid, comm, ident = (col[x] for x in ('a', 'b', 'c', 'tgid', 'comm', 'ident'))
+            a, b, c, tgid, comm, ident, tcol, tidcol = (col[x] for x in ('a', 'b', 'c', 'tgid', 'comm', 'ident', 't', 'tid'))
             strings = self.strings
             for i in hits:
                 li, k = layer[i], kind[i]
@@ -183,6 +206,8 @@ class Agg:
                         if by > r[0]:
                             r[0] = by
                         r[1] += 1
+                elif li == 2 and k in heap_ids:
+                    self._heap_record(heap_ids[k], tcol[i], tidcol[i], a[i], b[i], c[i])
         self._labels()
         self.events = [(e['t_guest_ns'], e['t_source'], e['class'], e['source'], e['text'])
                        for e in store.events() if isinstance(e['t_guest_ns'], int)]

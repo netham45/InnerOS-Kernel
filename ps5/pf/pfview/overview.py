@@ -113,6 +113,83 @@ def ratio_pieces(S, num_family, num_field, den_field, scale=1.0, eps=int(0.8 * N
     return [(g[0][0], g[0][0], max(v for _, v in g)) for g in _cluster(items, eps)]
 
 
+HEAP_HOLE = 6 * NS            # the heap record set is taken every 2 s; a longer silence is a hole, not a zero
+MIB = 1.0 / (1 << 20)
+GIB = 1.0 / (1 << 30)
+HEAP_RANKS = 6
+
+
+def rank_pieces(point_lists, rank, scale=1.0, eps=int(0.8 * NS)):
+    """The rank-th largest (0 = largest) of several (t, v) series at each sample time; samples within eps are one set."""
+    out = []
+    for g in _cluster([(t, v) for pts in point_lists for t, v in pts], eps):
+        vals = sorted((v for _, v in g), reverse=True)
+        if rank < len(vals):
+            out.append((g[0][0], g[0][0], vals[rank] * scale))
+    return out
+
+
+def top_id_pieces(point_lists_by_id, eps=int(0.8 * NS)):
+    """Id of the largest series at each sample time."""
+    out = []
+    for g in _cluster([(t, v, i) for i, pts in point_lists_by_id.items() for t, v in pts], eps):
+        best = max(g, key=lambda x: x[1])
+        out.append((g[0][0], g[0][0], float(best[2])))
+    return out
+
+
+def host_heap_rows(agg, S, s_gauge):
+    """The host heap accounting (InnerOS-Frontend common/census): pf HEAP_* records when the session has them, else the text lines
+    (`fe: heap`, `heap:`, `heap-owner:`, ...): live heap, by owner (the Venus/virgl context a thread works for), by module (library) and by thread."""
+    h = getattr(agg, 'heap', None) or {}
+    rec = bool(h.get('total'))
+    rows = []
+
+    def rec_line(name, points, idx, scale):
+        return Trace(name, lambda c, points=points, idx=idx, scale=scale: [(p[0], p[0], p[idx] * scale) for p in points],
+                     hole=HEAP_HOLE, layer='comp')
+
+    def text_ranks(family, label, rank_from):
+        sids = S.find_all(family, ['live'])
+        return [Trace(f'{label} #{r + 1}', lambda c, sids=sids, r=r: rank_pieces([list(zip(*c.S.points(s))) for s in sids], r, MIB),
+                      hole='series', layer=None, needs=sids) for r in range(rank_from)] if sids else []
+
+    if rec:
+        tot = h['total']
+        rows.append(Row('host heap: live / peak / libc in-use (pf HEAP_TOTAL)', 'GiB',
+                        [rec_line('census live', tot, 1, GIB), rec_line('census peak', tot, 2, GIB), rec_line('libc in-use', tot, 3, GIB)]))
+    elif S.find('fe: heap', 'live') or S.find('heap:', 'live'):
+        rows.append(Row('host heap: live / peak / libc in-use (text)', 'GiB',
+                        [s_gauge('census live (5 s beacon)', 'fe: heap', ['live'], GIB), s_gauge('census peak', 'fe: heap', ['peak'], GIB),
+                         s_gauge('census live (15 s sample)', 'heap:', ['live'], GIB), s_gauge('libc in-use', 'heap:', ['libc_inuse'], GIB)]))
+    else:
+        return rows
+    if rec and h['owner']:
+        owners = {i: [(p[0], p[1]) for p in pts] for i, pts in h['owner'].items()}
+        rows.append(Row('host heap by owner (context): largest six', 'MiB',
+                        [Trace(f'owner #{r + 1}', lambda c, owners=owners, r=r: rank_pieces(list(owners.values()), r, MIB), hole=HEAP_HOLE, layer='comp')
+                         for r in range(HEAP_RANKS)]))
+        rows.append(Row('host heap: context id of the largest owner (0 = process)', 'ctx id',
+                        [Trace('largest owner', lambda c, owners=owners: top_id_pieces(owners), hole=HEAP_HOLE, layer='comp')]))
+    elif S.find_all('heap-owner:', ['live']):
+        rows.append(Row('host heap by owner (context): largest six (text)', 'MiB', text_ranks('heap-owner:', 'owner', HEAP_RANKS)))
+    if rec and h['module']:
+        mods = sorted(h['module'].items(), key=lambda kv: -max(p[1] for p in kv[1]))[:8]
+        rows.append(Row('host heap by module (library / executable)', 'MiB',
+                        [rec_line(h['name'].get(i, f'module {i}'), [(p[0], p[1]) for p in pts], 1, MIB) for i, pts in mods]))
+    elif S.keys('heap-module:', 'live'):
+        rows.append(Row('host heap by module (library / executable) (text)', 'MiB',
+                        [s_gauge(k, 'heap-module:', ['live'], MIB, key=k) for k in S.keys('heap-module:', 'live')[:8]]))
+    if rec and h['thread']:
+        threads = {i: [(p[0], p[1]) for p in pts] for i, pts in h['thread'].items()}
+        rows.append(Row('host heap by thread: largest six', 'MiB',
+                        [Trace(f'thread #{r + 1}', lambda c, threads=threads, r=r: rank_pieces(list(threads.values()), r, MIB), hole=HEAP_HOLE,
+                               layer='comp') for r in range(HEAP_RANKS)]))
+    elif S.find_all('heap-thread:', ['live']):
+        rows.append(Row('host heap by thread: largest six (text)', 'MiB', text_ranks('heap-thread:', 'thread', HEAP_RANKS)))
+    return rows
+
+
 def interval_pieces(S, frame_sids, ms_sids):
     """Frames per second for lines whose window length is the matching `ms` print (same print time).
 
@@ -292,10 +369,12 @@ def catalogue(ctx):
         Row('MEM_FAULT records', '/s', [w_trace('MEM_FAULT', 'core', cnt('core', 'MEM_FAULT'), True)]),
         Row('host compositor RSS', 'GiB', [s_gauge('current_kb', 'host-memory: own-rss', ['current_kb'], 1.0 / (1 << 20))]),
     ]
+    heap = host_heap_rows(agg, S, s_gauge)
     jbd2 = [Row('jbd2 transactions', '/s',
                 [s_rate('transactions', 'guest-sample', ['transactions'], key=lambda k: k.startswith('/proc/fs/jbd2/'))])]
     return [('lease', lease), ('projection ops', proj), ('gpu queue / fence latency', gpu),
-            ('gpud venus ring and lanes', ring), ('blk', blk), ('network', net), ('memory / PSI', mem), ('jbd2', jbd2)]
+            ('gpud venus ring and lanes', ring), ('blk', blk), ('network', net), ('memory / PSI', mem)] + \
+           ([('host heap', heap)] if heap else []) + [('jbd2', jbd2)]
 
 
 # ------------------------------------------------------------------------------------------------------------------

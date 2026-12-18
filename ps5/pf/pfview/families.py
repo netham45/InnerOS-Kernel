@@ -56,6 +56,8 @@ RULES = {r.id: r for r in [
     Rule('radv10', 'periodic', 10.0, 'periodic 10 s window (radv/ps5 submissions window)'),
     Rule('hostmem15', 'periodic', 15.0,
          'host_memory_tick: at most once per 15 s (session_ps5.c host_memory_last_ns)'),
+    Rule('fe5', 'periodic', 5.0,
+         'every fifth beacon second (InnerOS-Frontend compositor/src/fe_beacon.c ps5wl_fe_beacon_tick, seq % 5 == 0, watchdog thread)'),
     Rule('prof15c', 'none', 16.0,
          'sampler dump (as prof15) but the line is printed only when the window had activity (dev_gpu_pipe.inc/dev_gpu_cmd_prof.inc/ps5_mw_stats.c/ps5_ft_stats.c); absence is by design'),
     Rule('rss1s', 'gated', 1.0,
@@ -351,6 +353,15 @@ host-memory: | hostmem15 | | mallctl_rc:g allocated:g:B active:g:B resident:g:B 
 # gpu-server/core/venus_metrics.c
 gpud venus backing | hostmem15 | | direct_blob_bytes:g:B fd_blob_bytes:g:B direct_refusals:c retained_bos:g flexible_available:g:B
 gpud venus linear | hostmem15 | | shared_live:g pending:g refused:c
+# InnerOS-Frontend common/census/ps5wl_heap_account.c: host heap by owner/thread/module.  Bytes are malloc_usable_size of the hooked blocks (the executable and the
+# Mesa DSOs built with the allocation wrappers); ctx = the gpud/Venus/virgl context id a thread works for (0 = the process); the 5 s beacon line is census-only
+# (no allocator call on the watchdog thread), the 15 s memory sample adds Sony libc's in-use total.  src=ps5wl_heap_account.c text_locked / ps5wl_heap_account_summary
+fe: heap | fe5 | | live:g:B peak:g:B top_ctx:g top_live:g:B owners:g drops:c
+heap: | hostmem15 | | live:g:B peak:g:B blocks:g libc_inuse:g:B threads=[used:g,cap:g] missed_lock:c table_full:c unmatched_free:c site_full:c
+heap-owner: | hostmem15 | key=ctx | live:g:B peak:g:B threads:g allocs:c
+heap-module: | hostmem15 | label | live:g:B blocks:g allocs:c
+heap-thread: | hostmem15 | key=slot | owner:g role:g live:g:B peak:g:B allocs:c xfree:c:B
+heap-site: | hostmem15 | key=rank | live:g:B blocks:g
 stderr: radv/ps5 submissions: window | radv10 | | count:i kwords:i claim_ms:i:ms copy_ms:i:ms flush_ms:i:ms agc_ms:i:ms suspend_ms:i:ms
 """
 
