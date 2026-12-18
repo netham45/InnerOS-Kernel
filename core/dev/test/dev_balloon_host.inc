@@ -379,3 +379,101 @@ static void t_balloon_policy(void)
     }
     end();
 }
+
+/* ---- the guest always wins: hard / soft pressure from the stats the Linux driver reports, the raise guard, the inflation guard, the response time ------------- */
+static void g_stats(struct drv *d, int *posted, uint64_t total, uint64_t avail, uint64_t swapin_bytes, uint64_t swapout_bytes, uint64_t stalls)
+{
+    uint8_t *s = arena_alloc(60);
+    const uint16_t tags[6] = { 0, 1, 5, 6, 10, 11 };
+    const uint64_t vals[6] = { swapin_bytes, swapout_bytes, total, avail, 0, stalls };
+    void *v[1] = { s };
+    uint32_t len[1] = { 60 };
+
+    for (int i = 0; i < 6; i++) {
+        memcpy(s + i * 10, &tags[i], 2);
+        memcpy(s + i * 10 + 2, &vals[i], 8);
+    }
+    CHECK(*posted == 0 || drv_wait_used(d, 2, *posted, 3000));     /* the previous snapshot was completed: the driver may post the next */
+    drv_submit(d, 2, 1, v, len, 0);
+    drv_notify(d, 2);
+    (*posted)++;
+}
+static long g_ms(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+static int g_wait_target(struct drv *d, uint32_t value, int ms)
+{
+    return p_wait_target(d, value, ms);
+}
+#define GIB (1ull << 30)
+#define MIB_ (1ull << 20)
+static void t_balloon_guest_wins(void)
+{
+    struct drv d;
+    int posted = 0, id = -1;
+    uint32_t eff;
+    long t0;
+    volatile uint64_t *ram;
+
+    reset_mocks();
+    ram = (volatile uint64_t *)arena_alloc((uint64_t)P_FRAMES * 4096);
+    (void)ram;
+    CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
+    CHECK_EQ(lkl_dev_balloon_add_test(P_FRAMES, 0, &id), 0);
+    drv_probe(&d, 0, 3, 128);
+    CHECK_EQ(p_target(&d, 512, &eff), 0);
+    mmio_w(&d, 0x104, 512);
+    p_inflate(&d, 0, 512);
+    CHECK(drv_wait_used(&d, 0, 2, 200));
+    g_stats(&d, &posted, 4 * GIB, 3 * GIB, 0, 0, 0);                     /* a healthy baseline */
+    usleep(300000);
+    CHECK_EQ(mmio_r(&d, 0x100), 512);
+    CHECK_EQ(lkl_dev_balloon_pressure_events(), 0);
+
+    /* The guest swaps IN (16 pages in one snapshot) with plenty of MemAvailable: hard pressure, the whole balloon goes back at once. */
+    t0 = g_ms();
+    g_stats(&d, &posted, 4 * GIB, 3 * GIB, 16 * 4096, 0, 0);
+    CHECK(g_wait_target(&d, 0, 1500));
+    CHECK(g_ms() - t0 < 600);                                              /* a snapshot or two (a tick is 100 ms here), not a 64 MiB step a second */
+    CHECK_EQ(lkl_dev_balloon_hard_events(), 1);
+    CHECK_EQ(p_target(&d, 512, &eff), 0);
+    CHECK_EQ(eff, 0);                                                      /* held */
+    /* The hold is 6 ticks (600 ms); a raise after it is accepted when the guest is healthy. */
+    g_stats(&d, &posted, 4 * GIB, 3 * GIB, 16 * 4096, 0, 0);
+    for (int i = 0; i < 60 && eff != 512; i++) { usleep(50000); p_target(&d, 512, &eff); }
+    CHECK_EQ(eff, 512);
+
+    /* Direct-reclaim stalls (3 in a snapshot), soon after: hard again, and the hold is twice as long. */
+    g_stats(&d, &posted, 4 * GIB, 3 * GIB, 16 * 4096, 0, 3);
+    CHECK(g_wait_target(&d, 0, 1500));
+    CHECK_EQ(lkl_dev_balloon_hard_events(), 2);
+    usleep(900000);                                                        /* 9 ticks: past the first hold (6), inside the doubled one (12) */
+    CHECK_EQ(p_target(&d, 512, &eff), 0);
+    CHECK_EQ(eff, 0);
+    for (int i = 0; i < 100 && eff != 512; i++) { usleep(50000); p_target(&d, 512, &eff); }
+    CHECK_EQ(eff, 512);
+
+    /* Soft pressure: MemAvailable under its floor (256 MiB) but not under half of it: the balloon halves. */
+    g_stats(&d, &posted, 4 * GIB, 200 * MIB_, 16 * 4096, 0, 3);
+    CHECK(g_wait_target(&d, 256, 1500));
+    CHECK_EQ(lkl_dev_balloon_hard_events(), 2);
+
+    /* The raise guard: above the guard (768 MiB) a raise takes half the excess, never more. */
+    mmio_w(&d, 0x104, 0);
+    for (int i = 0; i < 80 && eff != 0; i++) { usleep(50000); p_target(&d, 0, &eff); }
+    CHECK_EQ(eff, 0);
+    g_stats(&d, &posted, 4 * GIB, 768 * MIB_ + 800 * 1024, 16 * 4096, 0, 3);   /* excess 800 KiB: half is 100 pages */
+    usleep(300000);
+    for (int i = 0; i < 100; i++) { p_target(&d, 400, &eff); if (eff) break; usleep(50000); }
+    CHECK_EQ(eff, 100);
+    /* The inflation guard: still inflating (target 100, the guest holds 0) and MemAvailable falls under the guard: stop where it is. */
+    g_stats(&d, &posted, 4 * GIB, 700 * MIB_, 16 * 4096, 0, 3);
+    CHECK(g_wait_target(&d, 0, 1500));
+    CHECK_EQ(lkl_dev_balloon_guard_stops(), 1);
+    CHECK_EQ(lkl_dev_balloon_hard_events(), 2);
+    end();
+}

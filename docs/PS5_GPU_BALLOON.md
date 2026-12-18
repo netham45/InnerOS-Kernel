@@ -52,8 +52,13 @@ a `lent` flag, an epoch and `pos`, the balloon's depth in 4 KiB pages when the g
 * **gpud policy** (raises).  Every 250 ms: free direct bytes, live Venus contexts, bytes the allocator could not get (`ps5wl_radv_balloon_take_starved`), loans.  Reserve (held, unlent) 128 MiB with a context and
   at least 2 GiB free, 256 MiB below 2 GiB, 512 MiB below 1 GiB, 768 MiB below 256 MiB or for a minute after a starved allocation; plus a sixteenth for partly inflated groups, plus the loans.
   Raised at once; lowered 64 MiB per 2 s after 10 s of calm memory; given back 30 s after the last context.  If the core kept a lower target than asked (cap, pressure hold) it asks again after 10 s.
-* **core worker** (lowers).  Cap: 25 % of guest RAM.  MemAvailable under the larger of 256 MiB and 6 % of MemTotal, or an OOM kill, makes it deflate 64 MiB (128 MiB if worse) per second down to the floor,
-  and refuse every raise for 10 ticks.  A shrink below the floor is clamped.  RADV's allocator never sets the target: a buffer takes a ready group or falls through to the spill at once.
+* **core worker** (lowers; the guest always wins).  Cap: 25 % of guest RAM.  A snapshot every 250 ms while the balloon is in use; the stats the Linux driver reports stand in for PSI.
+  * *Hard pressure*: an OOM kill, MemAvailable under half its floor (the larger of 256 MiB and 6 % of MemTotal), the guest swapping IN (8 pages in a snapshot: a fault waiting on the swap disk is the stutter), or 2 direct-reclaim stalls in a snapshot.  The whole balloon but what is on loan goes back at once
+    (this is what `F_DEFLATE_ON_OOM` would do, from the host's side), and no raise is accepted for 30 s, doubling up to 8x when it recurs within two minutes.  VM: 192 MiB deflated 0.83 s after a guest hog started (it was 3 s+ at 64 MiB a tick).
+  * *Soft pressure*: MemAvailable under its floor, or 1 MiB swapped out in a snapshot: the balloon halves, no raise for 10 s.
+  * *Raise guard*: a raise takes at most half of MemAvailable above the guard (the larger of 768 MiB and 15 % of MemTotal), never more; below the guard none.  An inflation in progress stops where it is when MemAvailable falls under the guard (the driver's allocations run the guest's reclaim).
+  * A shrink is clamped to the floor under lent groups.  RADV's allocator never sets the target.
+  gpud's policy backs off from a clamped raise: 10 s, then 20, 40, 80 s while the core keeps refusing.
 
 ## RADV
 

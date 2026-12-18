@@ -3772,6 +3772,7 @@ int main(void)
     if (getenv("DEV_BALLOON_ONLY")) {
         t_balloon_protocol();
         t_balloon_policy();
+        t_balloon_guest_wins();
         goto finish;
     }
     if (getenv("DEV_BLK_READ_PARENT_ONLY")) {

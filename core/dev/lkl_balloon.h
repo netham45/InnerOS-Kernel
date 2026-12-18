@@ -25,6 +25,9 @@ int lkl_dev_balloon_stat(lkl_u16 tag, lkl_u64 *value);
 lkl_u32 lkl_dev_balloon_inflate_refused(void);
 /* Target shrinks the guest-pressure policy made (the worker thread; see dev_balloon.c). */
 lkl_u32 lkl_dev_balloon_pressure_events(void);
+/* Of those, the hard ones (OOM kill, swap-in, direct-reclaim stalls, MemAvailable under half its floor), and inflations stopped by the guard. */
+lkl_u32 lkl_dev_balloon_hard_events(void);
+lkl_u32 lkl_dev_balloon_guard_stops(void);
 #if LKL_CORE_TEST
 /* Test blobs: the same device over plain guest RAM, with pattern-checked pages (core/dev/dev_balloon.c test owner). */
 int lkl_dev_balloon_add_test(lkl_u64 ram_frames, int no_floor, int *id_out);

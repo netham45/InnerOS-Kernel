@@ -129,8 +129,10 @@ def boot1(q):
 
     def large():
         """A large buffer's worth of groups at once (a device-local overflow of hundreds of MiB): complete groups for most of the balloon, the GET rate, every one returned."""
-        pages = cap_pages
-        rows = q.balloon_rows('bl-large-target', 'target', str(pages))
+        rows = q.balloon_rows('bl-large-target', 'target', str(cap_pages))
+        # the core's raise guard takes at most half of the guest's MemAvailable above its guard: the target it keeps may be under the cap
+        pages = rows[-1].get('target', 0) if rows else 0
+        q.check('bl-large-target-kept-a-large-balloon', pages >= cap_pages // 2, rows)
         rows = q.balloon_rows('bl-large-inflated', 'wait-actual-ge', str(pages), '90000', required=False)
         q.check('bl-large-inflated', rows and rows[-1].get('action') == 'wait-ok', rows)
         groups = pages // 4 * 8 // 10                           # four fifths of the balloon in groups: dust is the rest
@@ -173,26 +175,27 @@ def boot1(q):
 
     def pressure():
         start = min(49152, cap_pages)
-        rows = q.balloon_rows('bl-pressure-target', 'target', str(start))
+        q.balloon_rows('bl-pressure-target', 'target', str(start))
         rows = q.balloon_rows('bl-pressure-inflated', 'wait-actual-ge', str(start), '90000', required=False)
         q.check('bl-pressure-inflated', rows and rows[-1].get('action') == 'wait-ok', rows)
-        pid, mark = q.probe('hog', 'hog', '40', '64', wait=False)
-        targets = []
-        deadline = time.monotonic() + 50
-        while time.monotonic() < deadline:
-            r = q.query('pressure')
-            if r:
-                targets.append((r.get('target'), r.get('actual')))
-            if r and r.get('target', start) == 0 and r.get('actual', start) == 0:
-                break
-            time.sleep(1)
-        waited = q.wait('bl-hog-wait', pid, expected_status=None)
+        mark = len(q.console_text)
+        # The guest's hog and the wait for the balloon to empty start in the same VM shell: the time between them is the core's response to a guest that allocates as fast as it can
+        # (MemAvailable falls under half its floor: hard pressure, the whole balloon goes back at once).
+        text = f'{ctl} spawn --console /mnt/fixtures/balloon_probe-linux hog 40 64; {ctl} balloon wait-actual-le 0 30000; {ctl} balloon query'
+        row = q.run('bl-pressure-start', text, 120, required=False)
+        objs = common.objects(row.get('stdout', ''))
+        spawned = next((o for o in objs if o.get('operation') == 'spawn'), {})
+        waited = next((o for o in objs if o.get('action') in ('wait-ok', 'wait-timeout')), {})
+        q.emit(dict(kind='balloon-response', pages=start, waited=waited))
+        q.check('bl-pressure-hog-spawned', spawned.get('pid', 0) > 1, objs)
+        q.check('bl-pressure-balloon-emptied', waited.get('action') == 'wait-ok', waited)
+        q.check('bl-pressure-response-fast', waited.get('elapsed_ms', 10 ** 9) < 3000, waited)    # was 3 s+ at 64 MiB a tick; now the snapshot after the guest's pressure
+        done = q.wait('bl-hog-wait', spawned['pid'], expected_status=None)
         out = q.console_text[mark:]
-        done = [r for r in common.objects(out) if r.get('event') == 'done']
+        finished = [r for r in common.objects(out) if r.get('event') == 'done']
         progress = [r for r in common.objects(out) if r.get('event') == 'hog']
-        q.emit(dict(kind='balloon-hog', status=waited.get('status'), done=done, targets=targets, avail_min_mib=min([r.get('avail_mib', 0) for r in progress] or [0])))
-        q.check('bl-pressure-target-lowered-by-the-core', min(t for t, _ in targets) < start, targets)
-        q.check('bl-pressure-hog-ok', waited.get('status') == 0 and done and done[-1].get('ok') is True and done[-1].get('corrupt_words') == 0, dict(status=waited.get('status'), done=done))
+        q.emit(dict(kind='balloon-hog', status=done.get('status'), done=finished, avail_min_mib=min([r.get('avail_mib', 0) for r in progress] or [0])))
+        q.check('bl-pressure-hog-ok', done.get('status') == 0 and finished and finished[-1].get('ok') is True and finished[-1].get('corrupt_words') == 0, dict(status=done.get('status'), done=finished))
         q.log_clean('pressure')
         q.balloon_rows('bl-pressure-release', 'target', '0')
     q.gate('bl-pressure', pressure)

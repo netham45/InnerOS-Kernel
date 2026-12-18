@@ -1557,11 +1557,13 @@ static int balloon_do(struct lkl_ctl_balloon_args *a)
     return result == -1 ? errno : 0;
 }
 
+static unsigned long long balloon_elapsed_ms;          /* set by the wait loops: time since the wait began */
+
 static void balloon_row(const char *action, int err, const struct lkl_ctl_balloon_args *a)
 {
-    printf("{\"operation\":\"balloon\",\"action\":\"%s\",\"errno\":%d,\"target\":%llu,\"actual\":%llu,\"reclaim_off\":%llu,\"guest_off\":%llu,\"epoch\":%llu,\"sdk_offset\":%llu,\"pa\":%llu}\n",
+    printf("{\"operation\":\"balloon\",\"action\":\"%s\",\"errno\":%d,\"target\":%llu,\"actual\":%llu,\"reclaim_off\":%llu,\"guest_off\":%llu,\"epoch\":%llu,\"sdk_offset\":%llu,\"pa\":%llu,\"elapsed_ms\":%llu}\n",
         action, err, (unsigned long long)a->target_pages, (unsigned long long)a->actual_pages, (unsigned long long)a->reclaim_off,
-        (unsigned long long)a->guest_off, (unsigned long long)a->epoch, (unsigned long long)a->sdk_offset, (unsigned long long)a->pa);
+        (unsigned long long)a->guest_off, (unsigned long long)a->epoch, (unsigned long long)a->sdk_offset, (unsigned long long)a->pa, balloon_elapsed_ms);
     fflush(stdout);
 }
 
@@ -1619,12 +1621,13 @@ static int balloon_cmd(int argc, char **argv)
     /* wait-actual-ge|wait-actual-le PAGES TIMEOUT_MS: poll QUERY until the guest's balloon reaches the size (exit 1 on timeout). */
     if ((!strcmp(argv[0], "wait-actual-ge") || !strcmp(argv[0], "wait-actual-le")) && argc == 3) {
         const int ge = !strcmp(argv[0], "wait-actual-ge");
-        const unsigned long long want = strtoull(argv[1], NULL, 0);
+        const unsigned long long want = strtoull(argv[1], NULL, 0), started = balloon_now_ms();
         unsigned left = (unsigned)strtoul(argv[2], NULL, 0);
 
         for (;;) {
             a.cmd = LKL_BALLOON_QUERY;
             err = balloon_do(&a);
+            balloon_elapsed_ms = balloon_now_ms() - started;
             if (err == 0 && (ge ? a.actual_pages >= want : a.actual_pages <= want)) {
                 balloon_row("wait-ok", 0, &a);
                 return 0;

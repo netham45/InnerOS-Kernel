@@ -10,21 +10,32 @@ extern int lkl_printf(const char *fmt, ...);
 #define BALLOON_F_STATS_VQ    1u
 #define BALLOON_STATS_MAX    32u
 #define BALLOON_STAT_BYTES   10u   /* virtio_balloon_stat: le16 tag, le64 value */
-/* virtio_balloon_stat tags the guest-pressure policy reads (include/uapi/linux/virtio_balloon.h); values are bytes except the OOM-kill count. */
+/* virtio_balloon_stat tags the guest-pressure policy reads (include/uapi/linux/virtio_balloon.h); values are bytes except the counts. */
+#define BALLOON_S_SWAP_IN     0u   /* bytes swapped in (pages_to_bytes of pswpin) */
+#define BALLOON_S_SWAP_OUT    1u
 #define BALLOON_S_MEMTOT      5u
 #define BALLOON_S_AVAIL       6u
 #define BALLOON_S_OOM_KILL   10u
-/* Guest protection (docs/PS5_GPU_BALLOON.md).  The balloon holds at most BALLOON_MAX_PCT percent of guest RAM.  The guest is "short of memory" when
- * MemAvailable is under the larger of BALLOON_AVAIL_MIN_BYTES and BALLOON_AVAIL_PCT percent of MemTotal. */
+#define BALLOON_S_ALLOC_STALL 11u  /* direct-reclaim stalls (a count) */
+/* Guest protection (docs/PS5_GPU_BALLOON.md): the guest always wins.  The balloon holds at most BALLOON_MAX_PCT percent of guest RAM.  The guest is "short of
+ * memory" when MemAvailable is under the larger of BALLOON_AVAIL_MIN_BYTES and BALLOON_AVAIL_PCT percent of MemTotal; it keeps a guard above that (the larger of
+ * BALLOON_GUARD_MIN_BYTES and BALLOON_GUARD_PCT percent) that no raise may eat into. */
 #define BALLOON_MAX_PCT          25u
 #define BALLOON_AVAIL_PCT        6u
 #define BALLOON_AVAIL_MIN_BYTES  (256ull << 20)
-#define BALLOON_SHRINK_PAGES     16384u   /* 64 MiB of 4 KiB pages deflated per tick under pressure (twice that in an emergency) */
-#ifndef BALLOON_HOLD_TICKS
-#define BALLOON_HOLD_TICKS       10u      /* ticks after a pressure event during which no raise is accepted */
+#define BALLOON_GUARD_PCT        15u
+#define BALLOON_GUARD_MIN_BYTES  (768ull << 20)
+#define BALLOON_SWAPIN_PAGES     8u       /* a snapshot (about a tick) that swapped this many pages in: the guest is waiting on its swap disk */
+#define BALLOON_SWAPOUT_PAGES    256u     /* 1 MiB swapped out in a snapshot */
+#define BALLOON_STALLS           2u       /* direct-reclaim stalls in a snapshot */
+#ifndef BALLOON_HOLD_SOFT
+#define BALLOON_HOLD_SOFT        40u      /* ticks after soft pressure during which no raise is accepted (10 s) */
+#endif
+#ifndef BALLOON_HOLD_HARD
+#define BALLOON_HOLD_HARD        120u     /* ... after hard pressure (30 s, doubling to 4 minutes when it keeps coming back) */
 #endif
 #ifndef BALLOON_TICK_MS
-#define BALLOON_TICK_MS          1000u    /* host tests build with a shorter tick (tests/core_balloon_host.py) */
+#define BALLOON_TICK_MS          250u     /* host tests build with a shorter tick (tests/core_balloon_host.py) */
 #endif
 
 struct dev_balloon {
@@ -43,7 +54,10 @@ struct dev_balloon {
     u32 hold;                  /* ticks left in which a raise of the target is refused */
     u32 oom_valid;
     u64 oom_seen;
-    u32 pressure_events;       /* tick shrinks caused by guest pressure */
+    u64 swapin_seen, swapout_seen, stall_seen;   /* the previous snapshot's counters */
+    u32 swapin_valid, swapout_valid, stall_valid;
+    u32 backoff, quiet;        /* hard-pressure hold multiplier (1..8), ticks since the last pressure event */
+    u32 pressure_events, hard_events, guard_stops;
     u32 inflate_refused;
     struct dev_balloon *next;
 };
@@ -123,10 +137,16 @@ static void balloon_signal(struct dev_balloon *b)
 }
 
 /* ---- the two threads of the balloon -------------------------------------------------------------------------------------------------------------------------
- * gpud's policy thread RAISES the target (host GPU-memory pressure, LKL_BALLOON_TARGET).  This worker LOWERS it: it asks the guest for a fresh statistics
- * snapshot every BALLOON_TICK_MS while the balloon is in use, and when the guest is short of memory (MemAvailable under the floor, or an OOM kill) it
- * deflates by BALLOON_SHRINK_PAGES a tick, never below the owner's floor, and refuses every raise for BALLOON_HOLD_TICKS.  DEFLATE_ON_OOM stays
- * unoffered: the guest's OOM handler cannot wait for the GPU to retire a loan, so the guest's own protection has to come from here. */
+ * gpud's policy thread RAISES the target (host GPU-memory pressure, LKL_BALLOON_TARGET).  This worker LOWERS it, and the guest always wins: it asks the guest
+ * for a fresh statistics snapshot every BALLOON_TICK_MS while the balloon is in use and reads them the way Linux's own reclaim signals would be read.
+ *   hard pressure  an OOM kill, MemAvailable under half its floor, the guest swapping IN (BALLOON_SWAPIN_PAGES a sample: a page fault waiting on the swap
+ *                  disk is the stutter), or direct reclaim stalls (BALLOON_STALLS a sample): the whole balloon but what is on loan goes back NOW, and no raise is
+ *                  accepted for BALLOON_HOLD_HARD ticks, doubling (up to 8x) when it happens again soon.  This is what DEFLATE_ON_OOM would do, from the host's side:
+ *                  the guest's OOM notifier cannot wait for the GPU to retire a loan, so the feature stays unoffered.
+ *   soft pressure  MemAvailable under its floor, or the guest swapping out: the balloon halves, hold BALLOON_HOLD_SOFT ticks.
+ *   inflation guard  a balloon still inflating (target above what the guest holds) stops where it is when MemAvailable is under the guard: inflating into a tight
+ *                  guest is itself reclaim (the driver's allocations run the guest's reclaim).
+ * Nothing here takes more than the owner's floor allows: a lent group is not deflated. */
 
 static void balloon_set_target_locked(struct dev_balloon *b, u32 want)
 {
@@ -151,11 +171,48 @@ static int balloon_stat_get(const struct dev_balloon *b, u32 tag, u64 *value)
     return 1;
 }
 
+/* The guest's guard: the headroom it keeps for itself, the larger of BALLOON_GUARD_MIN_BYTES and BALLOON_GUARD_PCT percent of MemTotal. */
+static u64 balloon_guard_bytes(u64 total)
+{
+    const u64 pct = total / 100u * BALLOON_GUARD_PCT;
+
+    return pct > BALLOON_GUARD_MIN_BYTES ? pct : BALLOON_GUARD_MIN_BYTES;
+}
+
+/* The largest target a raise may reach now: what the guest holds plus half of its MemAvailable above the guard (the driver's allocations reclaim page cache, which
+ * is what a guest streaming a game's assets reads from).  Without a snapshot there is no limit (the driver is not up, or the host test has none). */
+static u64 balloon_raise_limit_locked(const struct dev_balloon *b)
+{
+    u64 avail, total;
+    const u32 actual = __atomic_load_n(&b->config[1], __ATOMIC_ACQUIRE);
+
+    if (!balloon_stat_get(b, BALLOON_S_MEMTOT, &total) || !balloon_stat_get(b, BALLOON_S_AVAIL, &avail))
+        return ~0ull;
+    if (avail <= balloon_guard_bytes(total))
+        return actual;
+    return (u64)actual + (avail - balloon_guard_bytes(total)) / 2 / 4096u;
+}
+
+/* One counter's increase since the previous snapshot, in pages (the stat is bytes for swap, a count for stalls). */
+static u64 balloon_delta(const struct dev_balloon *b, u32 tag, u64 *prev, u32 *valid, u64 unit)
+{
+    u64 now, d = 0;
+
+    if (!balloon_stat_get(b, tag, &now))
+        return 0;
+    if (*valid && now > *prev)
+        d = (now - *prev) / unit;
+    *prev = now;
+    *valid = 1;
+    return d;
+}
+
 static void balloon_pressure_locked(struct dev_balloon *b)
 {
-    u64 avail, total, oom = 0, min_avail;
+    u64 avail, total, oom = 0, min_avail, floor = 0;
     u32 cur = __atomic_load_n(&b->config[0], __ATOMIC_ACQUIRE), actual = __atomic_load_n(&b->config[1], __ATOMIC_ACQUIRE);
-    int oom_up = 0, short_of_memory;
+    int oom_up = 0, hard, soft;
+    u64 swapped_in, swapped_out, stalls;
 
     if (!balloon_stat_get(b, BALLOON_S_MEMTOT, &total) || !balloon_stat_get(b, BALLOON_S_AVAIL, &avail))
         return;
@@ -164,27 +221,45 @@ static void balloon_pressure_locked(struct dev_balloon *b)
         b->oom_seen = oom;
         b->oom_valid = 1;
     }
+    swapped_in = balloon_delta(b, BALLOON_S_SWAP_IN, &b->swapin_seen, &b->swapin_valid, 4096u);
+    swapped_out = balloon_delta(b, BALLOON_S_SWAP_OUT, &b->swapout_seen, &b->swapout_valid, 4096u);
+    stalls = balloon_delta(b, BALLOON_S_ALLOC_STALL, &b->stall_seen, &b->stall_valid, 1u);
     min_avail = total / 100u * BALLOON_AVAIL_PCT;
     if (min_avail < BALLOON_AVAIL_MIN_BYTES)
         min_avail = BALLOON_AVAIL_MIN_BYTES;
-    short_of_memory = avail < min_avail;
-    if (!short_of_memory && !oom_up)
-        return;
-    {
+    hard = oom_up || avail < min_avail / 2 || swapped_in >= BALLOON_SWAPIN_PAGES || stalls >= BALLOON_STALLS;
+    soft = avail < min_avail || swapped_out >= BALLOON_SWAPOUT_PAGES;
+    if (b->owner.floor != NULL)
+        floor = b->owner.floor(b->owner.ctx);
+    if (hard || soft) {
         /* Mid-inflate the guest holds less than the target: start from what it holds. */
         const u32 basis = cur < actual ? cur : actual;
-        const u32 step = (avail < min_avail / 2 || oom_up) ? 2u * BALLOON_SHRINK_PAGES : BALLOON_SHRINK_PAGES;
-        u64 want = basis > step ? basis - step : 0, floor = 0;
+        u64 want = hard ? 0 : basis / 2;
+        u32 hold = hard ? BALLOON_HOLD_HARD : BALLOON_HOLD_SOFT;
 
-        if (b->owner.floor != NULL)
-            floor = b->owner.floor(b->owner.ctx);
         if (want < floor)
             want = floor;
         if (want < cur) {
             b->pressure_events++;
+            if (hard)
+                b->hard_events++;
             balloon_set_target_locked(b, (u32)want);
         }
-        b->hold = BALLOON_HOLD_TICKS;
+        if (hard) {                      /* again soon after the last time: hold longer, up to 8x */
+            if (b->quiet < 4u * BALLOON_HOLD_HARD)
+                b->backoff = b->backoff < 8u ? b->backoff * 2u : 8u;
+            else
+                b->backoff = 1u;
+            hold *= b->backoff;
+        }
+        b->quiet = 0;
+        if (hold > b->hold)
+            b->hold = hold;
+        return;
+    }
+    if (cur > actual && avail < balloon_guard_bytes(total)) {          /* inflation guard */
+        b->guard_stops++;
+        balloon_set_target_locked(b, actual > floor ? actual : (u32)floor);
     }
 }
 
@@ -194,6 +269,8 @@ static void balloon_tick_locked(struct dev_balloon *b)
 
     if (b->hold != 0)
         b->hold--;
+    if (b->quiet < 0xffffu)
+        b->quiet++;
     if (req != NULL && (__atomic_load_n(&b->config[0], __ATOMIC_ACQUIRE) != 0 ||
                         __atomic_load_n(&b->config[1], __ATOMIC_ACQUIRE) != 0)) {
         b->stats = NULL;
@@ -338,6 +415,9 @@ static void balloon_reset(struct dev_vdev *dev)
     b->stats_fresh = 0;
     b->hold = 0;
     b->oom_valid = 0;
+    b->swapin_valid = b->swapout_valid = b->stall_valid = 0;
+    b->backoff = 1;
+    b->quiet = 0xffffu;
     dev_ops->mutex_unlock(b->lock);
     balloon_signal(b);
 }
@@ -389,6 +469,8 @@ int lkl_dev_balloon_add(const struct lkl_balloon_owner *owner, u64 ram_frames, i
     b->owner = *owner;
     b->ram_frames = ram_frames;
     b->reclaim_off = ~0ull;
+    b->backoff = 1;
+    b->quiet = 0xffffu;
     b->dev.device_id = DEV_VIRTIO_ID_BALLOON;
     /* Never advertise VIRTIO_BALLOON_F_DEFLATE_ON_OOM: an OOM-time guest
      * deflation cannot wait for an unrelated live GPU BO to retire, and the
@@ -433,15 +515,20 @@ int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
         e = LKL_ENXIO;
     } else switch (a->cmd) {
     case LKL_BALLOON_TARGET: {
-        /* The host asks; the core keeps the guest alive.  The balloon never holds more than BALLOON_MAX_PCT of RAM, a shrink never goes below the
-         * owner's floor (the guest would reach a lent page and block its balloon work item), and while the guest is under pressure nothing raises it. */
-        u64 want = a->target_pages, floor = 0;
+        /* The host asks; the core keeps the guest alive.  The balloon never holds more than BALLOON_MAX_PCT of RAM; a shrink never goes below the owner's floor (the
+         * guest would reach a lent page and block its balloon work item); while the guest is under pressure nothing raises it; and a raise takes at most half of
+         * the guest's headroom above its guard (balloon_raise_limit_locked).  The guest always wins. */
+        u64 want = a->target_pages, floor = 0, limit;
         const u64 cap = b->ram_frames * BALLOON_MAX_PCT / 100u;
+        const u32 cur = __atomic_load_n(&b->config[0], __ATOMIC_ACQUIRE);
 
         if (want > cap)
             want = cap;
-        if (want > b->config[0] && b->hold != 0)
-            want = b->config[0];
+        if (want > cur && b->hold != 0)
+            want = cur;
+        limit = balloon_raise_limit_locked(b);
+        if (want > cur && want > limit)
+            want = limit > cur ? limit : cur;
         if (b->owner.floor != NULL)
             floor = b->owner.floor(b->owner.ctx);
         if (want < floor)
@@ -498,6 +585,32 @@ u32 lkl_dev_balloon_inflate_refused(void)
 }
 
 /* Tick shrinks the guest-pressure policy has made (host tests, vitals). */
+u32 lkl_dev_balloon_hard_events(void)
+{
+    struct dev_balloon *b = balloons;
+    u32 count;
+
+    if (!b)
+        return 0;
+    dev_ops->mutex_lock(b->lock);
+    count = b->hard_events;
+    dev_ops->mutex_unlock(b->lock);
+    return count;
+}
+
+u32 lkl_dev_balloon_guard_stops(void)
+{
+    struct dev_balloon *b = balloons;
+    u32 count;
+
+    if (!b)
+        return 0;
+    dev_ops->mutex_lock(b->lock);
+    count = b->guard_stops;
+    dev_ops->mutex_unlock(b->lock);
+    return count;
+}
+
 u32 lkl_dev_balloon_pressure_events(void)
 {
     struct dev_balloon *b = balloons;
