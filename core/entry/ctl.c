@@ -21,6 +21,7 @@
 #include "lkl_target.h"
 #if LKL_TARGET_AMPR_DIAG
 #include "ps5_ampr_diag.h"
+#include "ps5_hwdecomp.h"
 #endif
 #include "lkl_balloon.h"
 #include "lkl_host_backend.h"
@@ -624,6 +625,8 @@ static int dispatch(void *td, unsigned op, void *arg, unsigned cf)
              (op != LKL_CTL_HALT && op != LKL_CTL_RESET &&
               lkl_ld32(&lkl_keep.state) == LKL_STATE_RUNNING)))
             ps5_ampr_diag_tick(td, op == LKL_CTL_BOOT);
+        if (cf == LKL_CALL_USER && e == 0 && op == LKL_CTL_BOOT)
+            ps5_hwdecomp_boot();                /* opt-in (ps5_hwdecomp=1): starts the experiment thread, returns at once */
 #endif
         ctl_ft_end(op, ft0);
         if (mark)

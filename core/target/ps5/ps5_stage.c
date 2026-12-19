@@ -37,6 +37,7 @@
 #include "ps5_ptpool.h"
 #include "ps5_ram.h"
 #include "ps5_ampr_diag.h"
+#include "ps5_hwdecomp.h"
 #include "ps5_hwdiag.h"
 #include "lkl_target.h"
 
@@ -859,6 +860,7 @@ int ps5_stage_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, cons
     ps5_cfi_bind_specs();
     ps5_saved_bases = bases;
     ps5_ampr_diag_bind(&bases);
+    ps5_hwdecomp_bind(&bases);
     lkl_printf("ps5: stage %u/%u text=%llx base=%llx image=%llx state=%u\n", req, (unsigned)PS5_CORE_STAGE_MAX,
                bases.text, ctx->module_base, ctx->image_size, st.state);
     ps5_tables_build(&bases, &ps5_imports, &ps5_kabi, &ps5_stats);
