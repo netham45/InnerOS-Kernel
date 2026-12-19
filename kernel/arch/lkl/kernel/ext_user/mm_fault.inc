@@ -182,8 +182,8 @@ static int lkl_kernel_pte_op(struct mm_struct *mm, struct vm_area_struct *vma,
 	if (!prot)
 		return -EFAULT;
 	physical = pte_pfn(pte) << PAGE_SHIFT;
-	if (lkl_hostshm_pfn_window(pte_pfn(pte))) {
-		/* A page of a FreeBSD shared-memory object (hostshm file): see lkl_kernel_lookup(). */
+	if (lkl_hostshm_pfn_window(pte_pfn(pte)) || lkl_host_phys_pfn(pte_pfn(pte))) {
+		/* A page of a FreeBSD shared-memory object (hostshm file) or of host physical memory (/proc/host/phys alias): see lkl_kernel_lookup(). */
 		*op = (struct lkl_ext_user_projection) {
 			.kind = LKL_EXT_USER_PROJECT_MAP,
 			.prot = prot,

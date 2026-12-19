@@ -1238,7 +1238,6 @@ static int start_pid1(void *td, unsigned cf)
         init_argv[0] = init_path_buf;
         init_argv[1] = (const char *)0;
     }
-    lkl_host_view_install();            /* the guest's host_ctl host op and the /proc/host/phys projection hook (core/entry/host_ctl.c) */
     lkl_hostfs_install();               /* the guest's host_fs / host_exec host ops (core/host/host_fs.c) */
     lkl_zero(&pc, sizeof(pc));
     pc.host_ops = &lkl_core_host_ops;
@@ -1656,6 +1655,7 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
         goto early_teardown;
     }
 #endif
+    lkl_host_view_install();            /* the guest's host_ctl host op and the /proc/host/phys projection hook (core/entry/host_ctl.c): before the kernel's late_initcall probes it */
     if (lkl_init(&lkl_core_host_ops) < 0) {
         e = LKL_EINVAL;
         goto early_teardown;

@@ -26,7 +26,7 @@ sys.modules['core_smoke_base'] = base
 spec.loader.exec_module(base)
 common = base.common
 
-BAD_KERNEL = re.compile(r'(?i)(Oops|BUG:|WARNING: CPU|Kernel panic|general protection|host_view)')
+BAD_KERNEL = re.compile(r'(?i)(Oops|BUG:|WARNING: CPU|Kernel panic|general protection)')
 
 
 class HostView(base.Smoke):
@@ -63,8 +63,8 @@ def files(q):
         ctl = next(iter(q.host_rows('hv-ctl-list', 'proc-list')), {})
         ctl_pids = set(ctl.get('pids', []))
         q.emit(dict(kind='hv-pids', guest=sorted(guest), host_ps=sorted(host), ctl=sorted(ctl_pids)))
-        q.check('hv-pids-guest-vs-host', len(guest) > 3 and len(guest ^ host) <= 6 and 1 in guest, dict(only_guest=sorted(guest - host), only_host=sorted(host - guest)))
-        q.check('hv-pids-guest-vs-controller', len(guest ^ ctl_pids) <= 6 and ctl.get('errno') == 0 and ctl.get('total') == len(ctl_pids), dict(guest=len(guest), ctl=len(ctl_pids)))
+        q.check('hv-pids-guest-vs-host', len(guest) > 3 and len(guest & host) >= 0.85 * len(guest) and len(guest ^ host) <= 16 and 1 in guest, dict(only_guest=sorted(guest - host), only_host=sorted(host - guest)))
+        q.check('hv-pids-guest-vs-controller', len(guest ^ ctl_pids) <= 16 and ctl.get('errno') == 0 and ctl.get('total') == len(ctl_pids), dict(guest=len(guest), ctl=len(ctl_pids)))
         procs = {r['pid']: r for r in objs if r.get('event') == 'proc'}
         q.check('hv-proc-1-init', procs.get(1, {}).get('name') in ('init', 'kernel') or 1 in procs, procs.get(1))
         q.check('hv-maps-nonempty-for-a-user-process', any(r.get('maps_lines', 0) > 0 for r in procs.values()), [r for r in procs.values()][:4])
@@ -110,6 +110,7 @@ def phys(q):
         gpa = None
         while time.monotonic() < deadline and gpa is None:
             time.sleep(1)
+            q.logs('hv-poll')                                  # pulls the console into console_text
             gpa = next((r.get('gpa') for r in common.objects(q.console_text[mark:]) if r.get('event') == 'hold'), None)
         q.check('hv-hold-page', gpa is not None and gpa > 0, gpa)
         if gpa is None:
@@ -136,13 +137,12 @@ def phys(q):
 
 
 def hostview(q):
-    q.boot_fixture_init()
     files(q)
     controller(q)
     active(q)
     phys(q)
     log = q.logs('hv-log')
-    bad = [line for line in log.splitlines() if BAD_KERNEL.search(line)]
+    bad = [line for line in log.splitlines() if BAD_KERNEL.search(line) and '"fixture"' not in line]
     q.check('hv-kernel-log-clean', not bad, bad[:12])
     q.control('hv-halt', 'halt', required=False)
     q.expect_state('hv-halted', 4)

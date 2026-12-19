@@ -113,6 +113,12 @@ static int mem_show(struct seq_file *m, void *unused)
 /* ---- phys ---------------------------------------------------------------------------------------------------------------------------------------------- */
 
 static u64 phys_max, phys_alias_base;
+static unsigned long phys_alias_pfn, phys_alias_pages;
+
+bool lkl_host_phys_pfn(unsigned long pfn)
+{
+	return pfn - phys_alias_pfn < phys_alias_pages;
+}
 static bool phys_can_write;
 
 static ssize_t phys_rw_chunks(struct file *file, char __user *ubuf, const char __user *wbuf, size_t count, loff_t *ppos, bool write)
@@ -651,8 +657,10 @@ static int __init host_view_init(void)
 	struct lkl_ctl_host_mem_args *ma;
 	int err;
 
-	if (!lkl_ops->host_ctl)
+	if (!lkl_ops->host_ctl) {
+		pr_info("host_view: no host_ctl host op: no /proc/host\n");
 		return 0;
+	}
 	dir = proc_mkdir("host", NULL);
 	if (!dir)
 		return 0;
@@ -664,12 +672,15 @@ static int __init host_view_init(void)
 			proc_create_single("mem", 0444, dir, mem_show);
 		kfree(ma);
 	}
+	pr_info("host_view: /proc/host created\n");
 
 	ARGS_INIT(pi);
 	err = host_call(LKL_CTL_HOST_PHYS_INFO, &pi);
 	if (!err) {
 		phys_max = pi.phys_max;
 		phys_alias_base = pi.alias_base;
+		phys_alias_pfn = pi.alias_base >> PAGE_SHIFT;
+		phys_alias_pages = pi.alias_len >> PAGE_SHIFT;
 		phys_can_write = pi.caps & LKL_HOST_PHYS_C_WRITE;
 		pde = proc_create("phys", 0600, dir, &phys_proc_ops);
 		if (pde)

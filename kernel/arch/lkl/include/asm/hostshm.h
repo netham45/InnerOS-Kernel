@@ -20,6 +20,7 @@ int lkl_bridge_window_call(int operation, struct lkl_bridge_request *request);
 
 /* True iff `pfn` lies in a live hostshm file's window range (the only non-RAM PFNs the projection and uaccess accept). */
 bool lkl_hostshm_pfn_window(unsigned long pfn);
+bool lkl_host_phys_pfn(unsigned long pfn);	/* host_view.c: a pfn of the /proc/host/phys alias of host physical memory */
 /* The kernel address of the window page behind `pfn`, or NULL (not a live window PFN). */
 void *lkl_hostshm_pfn_kaddr(unsigned long pfn);
 /*

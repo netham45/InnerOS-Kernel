@@ -100,6 +100,8 @@ static int files(void)
                 if (f->d_name[0] != '.' && strlen(extras) + strlen(f->d_name) + 2 < sizeof(extras)) { strcat(extras, f->d_name); strcat(extras, " "); }
             closedir(pd);
         }
+        if (access(path, F_OK) != 0)
+            continue;                                    /* exited while we read its files */
         printf("{\"fixture\":\"host_view_probe\",\"event\":\"proc\",\"pid\":%lu,\"name\":\"%s\",\"nthreads\":%ld,\"state\":%d,\"maps_lines\":%d,\"mem_bytes\":%zu,\"entries\":\"%s\"}\n",
                pid, name, strtol(nth, NULL, 10), state[0], nmap_lines, strlen(mem), extras);
         CHECK(name[0] != 0 && nth[0] != 0 && state[0] != 0 && strlen(mem) > 0);
@@ -157,7 +159,7 @@ static int phys(uint64_t pa)
         munmap(m, 4096);
     }
     errno = 0;
-    CHECK(mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, rfd, pa & ~4095ull) == MAP_FAILED && errno == EPERM);
+    CHECK(mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, pa & ~4095ull) == MAP_FAILED && errno == EPERM);    /* an O_RDWR fd: the driver refuses it (EPERM), not the VFS (EACCES) */
     EVENT("done", ",\"fails\":%d", fails);
     return fails != 0;
 }
