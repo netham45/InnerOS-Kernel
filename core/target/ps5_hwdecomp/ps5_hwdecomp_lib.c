@@ -117,6 +117,54 @@ hd_u64 hd_table_entry(hd_u32 len, hd_u16 extra)
     return (hd_u64)len | ((hd_u64)extra << 48);
 }
 
+/* ---- the local sample file ---- */
+static hd_u32 rd32le(const hd_u8 *p)
+{
+    return (hd_u32)p[0] | (hd_u32)p[1] << 8 | (hd_u32)p[2] << 16 | (hd_u32)p[3] << 24;
+}
+
+int hd_samples_parse(const hd_u8 *file, hd_u32 len, struct hd_sample *out, unsigned max, unsigned *n)
+{
+    hd_u32 count, i, k, off;
+    hd_u64 end;
+    static const char magic[8] = HD_FILE_MAGIC;
+
+    *n = 0;
+    if (len < HD_FILE_HEAD)
+        return HD_SE_SHORT;
+    for (i = 0; i < 8; i++)
+        if (file[i] != (hd_u8)magic[i])
+            return HD_SE_MAGIC;
+    count = rd32le(file + 8);
+    if (count == 0 || count > max || count > HD_MAX_SAMPLES || rd32le(file + 12) != 0)
+        return HD_SE_COUNT;
+    off = HD_FILE_HEAD + count * HD_FILE_ENTRY;
+    if (len < off)
+        return HD_SE_BOUNDS;
+    end = off;
+    for (i = 0; i < count; i++) {
+        const hd_u8 *e = file + HD_FILE_HEAD + i * HD_FILE_ENTRY;
+        const hd_u32 blen = rd32le(e), dlen = rd32le(e + 4);
+
+        if (blen == 0 || blen > HD_CHUNK_MAX || dlen == 0 || dlen > HD_CHUNK_MAX)
+            return HD_SE_SIZE;
+        out[i].block = file + end;
+        out[i].block_len = blen;
+        out[i].dec_len = dlen;
+        out[i].index = rd32le(e + 8);
+        out[i].mode = rd32le(e + 12);
+        for (k = 0; k < 32; k++)
+            out[i].sha[k] = e[16 + k];
+        end += blen;
+        if (end > len)
+            return HD_SE_BOUNDS;
+    }
+    if (end != len)
+        return HD_SE_TRAILING;
+    *n = count;
+    return HD_SE_OK;
+}
+
 /* ---- the driver ---- */
 #define SRC_SLOT  0x20000u                                  /* a chunk, or a whole PC block, with room */
 #define DST_SLOT  (HD_CHUNK_MAX + HD_ALIGN)                  /* 128 KiB of output (the engine's chunk) and a guard page after it */

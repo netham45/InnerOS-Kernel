@@ -9,8 +9,8 @@
 #include "ps5_hwdecomp.h"
 #include <stddef.h>
 #include "../ps5_hwdecomp/ps5_hwdecomp_lib.h"
-#include "../ps5_hwdecomp/ps5_hwdecomp_samples.h"
 #include "ps5_fw.h"
+#include "ps5_mem.h"
 #include "lkl_keep.h"
 #include "lkl_host.h"
 
@@ -22,7 +22,8 @@ __attribute__((weak)) unsigned long lkl_core_user_option(const char *key, unsign
 #define HW_OFF_BLOCK   0x6a5b10u
 #define HW_OFF_WAIT    0x6a90c0u
 #define HW_M_WAITOK_ZERO 0x102                  /* malloc(9) M_WAITOK | M_ZERO (identical on every FreeBSD this kernel descends from) */
-#define HW_NSAMPLES (sizeof(hd_samples) / sizeof(hd_samples[0]))
+#define HW_SAMPLE_PATH "/data/inneros/hwdecomp-samples.bin"   /* the user's own file (tools/ps5-hwdecomp-samples.py); nothing of the game is in this repository */
+#define HW_AT_FDCWD (-100)
 
 typedef int (*hw_kblocks_fn)(void *dst, ps5_u64 zero1, ps5_u64 declen, const void *src, ps5_u64 zero2, const hd_u64 *table, ps5_u64 zero3, ps5_u64 zero4, ps5_u32 *id);
 typedef int (*hw_block_fn)(void *dst, ps5_u64 dst_cap, const void *src, ps5_u64 src_len, int ring, ps5_u32 *id);
@@ -38,6 +39,7 @@ static struct {
 
 static struct hd_result res;
 static hd_u32 lat[HD_LOOP_ITERS];
+static struct hd_sample samples[HD_MAX_SAMPLES];
 
 /* The first bytes of each function in kernel_1060.bin, checked at bind: the offsets are read as code only on the kernel they were taken from. */
 static const struct { ps5_u32 off; ps5_u8 bytes[17]; } hw_proto[] = {
@@ -159,21 +161,93 @@ static void report(void)
                res.state == HD_ST_LOOP_FAIL || res.state == HD_ST_TIMEOUT ? out_char(res.fail_out) : '-', res.fail_iter, res.leaked);
 }
 
+static void *curthread(void)
+{
+    void *td;
+
+    __asm__ volatile("movq %%gs:0, %0" : "=r"(td));
+    return td;
+}
+
+/* Read HW_SAMPLE_PATH (at most HD_FILE_MAX bytes) into `buf` through the kproc's own descriptor table.  Returns 0, or a positive errno, or 1000 + an hd_serr for a file that does not parse. */
+static int load_samples(void *buf, unsigned *n)
+{
+    void *td = curthread();
+    struct { void *base; unsigned long len; } iov;
+    ps5_u64 uio[20];                            /* struct uio: 160 bytes, laid out by the kabi offsets */
+    ps5_u32 got = 0;
+    int rc, fd, serr;
+
+    *n = 0;
+    rc = lki->kern_openat(td, HW_AT_FDCWD, HW_SAMPLE_PATH, (int)kab->k_UIO_SYSSPACE, 0 /* O_RDONLY */, 0);
+    if (rc)
+        return rc;
+    fd = (int)*(const volatile long *)((const ps5_u8 *)td + kab->thread_td_retval);
+    while (got <= HD_FILE_MAX) {
+        const ps5_u32 want = HD_FILE_MAX + 1 - got;     /* one byte more than allowed, to see a file that is too long */
+
+        iov.base = (ps5_u8 *)buf + got;
+        iov.len = want;
+        lkl_mem_set(uio, 0, sizeof(uio));
+        *(void **)((ps5_u8 *)uio + kab->uio_uio_iov) = &iov;
+        *(int *)((ps5_u8 *)uio + kab->uio_uio_iovcnt) = 1;
+        *(long long *)((ps5_u8 *)uio + kab->uio_uio_offset) = got;
+        *(long *)((ps5_u8 *)uio + kab->uio_uio_resid) = (long)want;
+        *(int *)((ps5_u8 *)uio + kab->uio_uio_segflg) = (int)kab->k_UIO_SYSSPACE;
+        *(void **)((ps5_u8 *)uio + kab->uio_uio_td) = td;
+        rc = lki->kern_preadv(td, fd, uio, (long long)got);
+        if (rc)
+            break;
+        {
+            const ps5_u32 r = want - (ps5_u32)*(const long *)((const ps5_u8 *)uio + kab->uio_uio_resid);
+
+            if (r == 0)
+                break;                          /* end of file */
+            got += r;
+        }
+    }
+    (void)lki->kern_close(td, fd);
+    if (rc)
+        return rc;
+    if (got > HD_FILE_MAX)
+        return 1000 + HD_SE_BOUNDS;
+    serr = hd_samples_parse((const hd_u8 *)buf, got, samples, HD_MAX_SAMPLES, n);
+    return serr ? 1000 + serr : 0;
+}
+
 static void experiment(void)
 {
     static const struct hd_ops ops = { 0, op_submit_k, op_submit_b, op_wait, op_now_ns, op_alloc };
+    void *file;
+    unsigned n = 0;
+    int rc;
 
     if (!hw.text) {
         lkl_printf("ps5: hwdecomp result=skipped:%s\n", hw.skip ? hw.skip : "unbound");
         return;
     }
-    lkl_printf("ps5: hwdecomp start: %u real Kraken blocks, waits bounded to %u ms, stops at the first timeout (risk: the A53 ring is shared with the SSD; ps5_hwdecomp.h)\n",
-               (unsigned)HW_NSAMPLES, (unsigned)HD_WAIT_MS);
-    hd_experiment(&ops, hd_samples, (unsigned)HW_NSAMPLES, lat, &res);
+    file = lki->malloc(HD_FILE_MAX + 1, lki->m_lkl, HW_M_WAITOK_ZERO);
+    if (!file) {
+        lkl_printf("ps5: hwdecomp result=skipped:no-memory\n");
+        return;
+    }
+    rc = load_samples(file, &n);
+    if (rc) {
+        if (rc >= 1000)
+            lkl_printf("ps5: hwdecomp result=skipped:bad-samples code=%d path=%s (the file must be made by tools/ps5-hwdecomp-samples.py)\n", rc - 1000, HW_SAMPLE_PATH);
+        else
+            lkl_printf("ps5: hwdecomp result=skipped:no-samples errno=%d path=%s (make it from your installed game with tools/ps5-hwdecomp-samples.py)\n", rc, HW_SAMPLE_PATH);
+        lki->free(file, lki->m_lkl);
+        return;
+    }
+    lkl_printf("ps5: hwdecomp start: %u Kraken blocks from %s, waits bounded to %u ms, stops at the first timeout (risk: the A53 ring is shared with the SSD; ps5_hwdecomp.h)\n",
+               n, HW_SAMPLE_PATH, (unsigned)HD_WAIT_MS);
+    hd_experiment(&ops, samples, n, lat, &res);
     report();
     if (hw.region && !res.leaked)
         lki->free(hw.region, lki->m_lkl);
     hw.region = 0;
+    lki->free(file, lki->m_lkl);                /* the A53 never sees this buffer: only the experiment's own wired staging */
 }
 
 static void hw_main(void *arg)

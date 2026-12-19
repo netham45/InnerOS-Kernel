@@ -198,7 +198,7 @@ static void sha_tests(void)
             sprintf(hex + 2 * k, "%02x", d[k]);
         CHECK(strcmp(hex, v[i].hex) == 0);
     }
-    /* the python half compares hd_sha256 of every embedded block with hashlib: print them */
+    /* the python half compares hd_sha256 with hashlib over the bytes of every block of the local sample file (when there is one): print them */
     for (i = 0; i < NS; i++) {
         hd_sha256(hd_samples[i].block, hd_samples[i].block_len, d);
         printf("blocksha %u ", i);
@@ -208,30 +208,41 @@ static void sha_tests(void)
     }
 }
 
+/* A block with the structure of an IoStore Kraken block and NO game data: the 2 + 3 + 3 byte headers and `body` bytes of arithmetic filler.  It cannot be decoded, only framed. */
+static hd_u32 synth(hd_u8 *b, unsigned body, unsigned mode)
+{
+    const unsigned q = body + 3 - 1, ch = 0x800000u | mode << 19 | body;
+    unsigned i;
+
+    b[0] = 0x8c; b[1] = 0x06;
+    b[2] = (hd_u8)(q >> 16); b[3] = (hd_u8)(q >> 8); b[4] = (hd_u8)q;
+    b[5] = (hd_u8)(ch >> 16); b[6] = (hd_u8)(ch >> 8); b[7] = (hd_u8)ch;
+    for (i = 0; i < body; i++)
+        b[8 + i] = (hd_u8)(i * 7 + 1);
+    return 8 + body;
+}
+
 static void frame_tests(void)
 {
-    unsigned i, v;
+    unsigned v, mode;
     struct hd_frame f;
-    hd_u8 b[64];
+    static hd_u8 blk[9000];
 
     for (i = 0; i < NS; i++) {
         const struct hd_sample *s = &hd_samples[i];
 
-        CHECK(hd_frame_parse(s->block, s->block_len, s->dec_len, &f) == HD_FE_OK);
-        CHECK(f.body_off == 8 && f.body_len + 8 == s->block_len);
-        CHECK(f.mode == s->mode && (f.chunk_hdr & 0x800000));
-        CHECK(((f.chunk_hdr & 0x7ffff) == f.body_len));
+        CHECK(hd_frame_parse(blk, n, 65536, &f) == HD_FE_OK);
+        CHECK(f.body_off == 8 && f.body_len == 4222 && f.body_len + 8 == n && f.mode == mode && (f.chunk_hdr & 0x800000));
         CHECK(hd_extra_bits(&f, 0) == 0x8000);
         for (v = 0; v < HD_NVARIANTS; v++) {
             const hd_u16 x = hd_extra_bits(&f, v);
 
             CHECK(x & 0x8000);
-            if (f.mode == 0)
+            if (mode == 0)
                 CHECK(x == 0x8000);
         }
-        if (f.mode == 1) {
+        if (mode == 1)
             CHECK(hd_extra_bits(&f, 1) == 0x8800 && hd_extra_bits(&f, 2) == 0x8001 && hd_extra_bits(&f, 3) == 0x8002 && hd_extra_bits(&f, 4) == 0xc000);
-        }
         CHECK(hd_table_entry(0x1234, 0x8800) == (0x1234ull | 0x8800ull << 48));
         CHECK(hd_table_entry(f.body_len, hd_extra_bits(&f, 1)) >> 63 == 1);
     }
@@ -254,6 +265,84 @@ static void frame_tests(void)
     CHECK(hd_frame_parse(b, hd_samples[0].block_len, 65536, &f) == HD_FE_CHUNK);
     b[2] = 0x03; b[3] = 0xff; b[4] = 0xff;                           /* the memset / whole-match quantum */
     CHECK(hd_frame_parse(b, hd_samples[0].block_len, 65536, &f) == HD_FE_QUANTUM);
+}
+
+/* The sample file parser, on a file made here from the synthetic blocks (no game data). */
+static hd_u32 put32(hd_u8 *p, hd_u32 v)
+{
+    p[0] = (hd_u8)v; p[1] = (hd_u8)(v >> 8); p[2] = (hd_u8)(v >> 16); p[3] = (hd_u8)(v >> 24);
+    return 4;
+}
+
+static hd_u32 make_file(hd_u8 *f, unsigned count, hd_u32 bodylen)
+{
+    static hd_u8 blk[9000];
+    hd_u32 n = synth(blk, bodylen, 0), off = HD_FILE_HEAD + count * HD_FILE_ENTRY, i, k;
+
+    memcpy(f, HD_FILE_MAGIC, 8);
+    put32(f + 8, count);
+    put32(f + 12, 0);
+    for (i = 0; i < count; i++) {
+        hd_u8 *e = f + HD_FILE_HEAD + i * HD_FILE_ENTRY;
+
+        put32(e, n); put32(e + 4, 65536); put32(e + 8, 1000 + i); put32(e + 12, i & 1);
+        for (k = 0; k < 32; k++)
+            e[16 + k] = (hd_u8)(i * 32 + k);
+        memcpy(f + off, blk, n);
+        off += n;
+    }
+    return off;
+}
+
+static void parse_tests(void)
+{
+    static hd_u8 f[HD_FILE_MAX], g[HD_FILE_MAX];
+    struct hd_sample out[HD_MAX_SAMPLES];
+    unsigned n = 99, i;
+    const hd_u32 len = make_file(f, 3, 4222);
+
+    CHECK(hd_samples_parse(f, len, out, HD_MAX_SAMPLES, &n) == HD_SE_OK && n == 3);
+    for (i = 0; i < 3; i++) {
+        CHECK(out[i].block_len == 8 + 4222 && out[i].dec_len == 65536 && out[i].index == 1000 + i && out[i].mode == (i & 1) && out[i].sha[31] == i * 32 + 31 && out[i].sha[0] == i * 32);
+        CHECK(out[i].block == f + HD_FILE_HEAD + 3 * HD_FILE_ENTRY + i * (8 + 4222));     /* the blocks point into the file */
+        CHECK(out[i].block[0] == 0x8c);
+    }
+    CHECK(hd_samples_parse(f, 15, out, HD_MAX_SAMPLES, &n) == HD_SE_SHORT && n == 0);
+    memcpy(g, f, len); g[0] = 'X';
+    CHECK(hd_samples_parse(g, len, out, HD_MAX_SAMPLES, &n) == HD_SE_MAGIC);
+    memcpy(g, f, len); put32(g + 8, 0);
+    CHECK(hd_samples_parse(g, len, out, HD_MAX_SAMPLES, &n) == HD_SE_COUNT);
+    memcpy(g, f, len); put32(g + 8, HD_MAX_SAMPLES + 1);
+    CHECK(hd_samples_parse(g, len, out, HD_MAX_SAMPLES, &n) == HD_SE_COUNT);
+    CHECK(hd_samples_parse(f, len, out, 2, &n) == HD_SE_COUNT);                         /* more than the caller has room for */
+    memcpy(g, f, len); put32(g + 12, 1);
+    CHECK(hd_samples_parse(g, len, out, HD_MAX_SAMPLES, &n) == HD_SE_COUNT);            /* reserved word */
+    CHECK(hd_samples_parse(f, len - 1, out, HD_MAX_SAMPLES, &n) == HD_SE_BOUNDS);       /* last block cut short */
+    CHECK(hd_samples_parse(f, HD_FILE_HEAD + 2 * HD_FILE_ENTRY, out, HD_MAX_SAMPLES, &n) == HD_SE_BOUNDS);   /* table cut short */
+    memcpy(g, f, len + 1); g[len] = 0;
+    CHECK(hd_samples_parse(g, len + 1, out, HD_MAX_SAMPLES, &n) == HD_SE_TRAILING);
+    memcpy(g, f, len); put32(g + HD_FILE_HEAD, 0);
+    CHECK(hd_samples_parse(g, len, out, HD_MAX_SAMPLES, &n) == HD_SE_SIZE);             /* empty block */
+    memcpy(g, f, len); put32(g + HD_FILE_HEAD, HD_CHUNK_MAX + 1);
+    CHECK(hd_samples_parse(g, len, out, HD_MAX_SAMPLES, &n) == HD_SE_SIZE);             /* block over 128 KiB */
+    memcpy(g, f, len); put32(g + HD_FILE_HEAD + 4, 0);
+    CHECK(hd_samples_parse(g, len, out, HD_MAX_SAMPLES, &n) == HD_SE_SIZE);             /* zero decoded size */
+    memcpy(g, f, len); put32(g + HD_FILE_HEAD, 4222 + 8 + 5);                          /* a block length that runs past the file */
+    CHECK(hd_samples_parse(g, len, out, HD_MAX_SAMPLES, &n) == HD_SE_BOUNDS);
+}
+
+/* The real samples: the local file the tool made from the user's own game ($PS5_HWDECOMP_SAMPLES).  Without it (or without the decoder) the engine model is skipped. */
+static int load_samples(const char *path)
+{
+    static hd_u8 file[HD_FILE_MAX];
+    FILE *fp = fopen(path, "rb");
+    size_t got;
+
+    CHECK(fp);
+    got = fread(file, 1, sizeof(file), fp);
+    fclose(fp);
+    CHECK(hd_samples_parse(file, (hd_u32)got, samples, HD_MAX_SAMPLES, &ns) == HD_SE_OK);
+    return 1;
 }
 
 static void sample_hash_tests(void)
@@ -385,9 +474,14 @@ static void model_tests(void)
 
 int main(int argc, char **argv)
 {
+    int have_samples = 0;
+
+    if (argc > 2 && argv[2][0])
+        have_samples = load_samples(argv[2]);       /* the local sample file made from the user's own game */
     sha_tests();
     frame_tests();
-    if (argc > 1) {
+    parse_tests();
+    if (argc > 1 && argv[1][0] && have_samples) {
         void *h = dlopen(argv[1], RTLD_NOW);
 
         CHECK(h);
@@ -395,9 +489,9 @@ int main(int argc, char **argv)
         CHECK(ooz);
         sample_hash_tests();
         model_tests();
-        printf("hwdecomp host: OK (framing, size table and driver against a software Kraken decoder)\n");
+        printf("hwdecomp host: OK (framing, size table, sample file and driver against a software Kraken decoder on the local samples)\n");
     } else {
-        printf("hwdecomp host: OK (no decoder given: SHA-256 and framing only)\n");
+        printf("hwdecomp host: OK (SHA-256, framing and the sample file parser on synthetic blocks; the engine model SKIPPED: it needs a software decoder and the local sample file)\n");
     }
     return 0;
 }

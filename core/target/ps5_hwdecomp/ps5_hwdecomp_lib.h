@@ -2,8 +2,8 @@
  * ps5_hwdecomp_lib.h - the PS5 hardware decompression experiment, the part that has no kernel in it (docs/PS5_HWDECOMP.md).
  *
  * Question it answers on the console: does the I/O complex's decompression engine (the ZDE units behind the kernel's a53io_decompress_* calls, kernel_1060.bin 0x6a5d20 / 0x6a5b10) accept the
- * Oodle Kraken blocks of a PC Unreal IoStore (Borderlands 4: 64 KiB blocks, `8C 06`), and how fast?  Four real blocks, with the SHA-256 of their software-decoded output, are embedded
- * (ps5_hwdecomp_samples.h).  This file frames a block for the engine, drives the calls through hd_ops (the console binds them to the kernel in ps5_hwdecomp.c; tests/ps5_hwdecomp_host.c binds a
+ * Oodle Kraken blocks of a PC Unreal IoStore (Borderlands 4: 64 KiB blocks, `8C 06`), and how fast?  A few real blocks, with the SHA-256 of their software-decoded output, are read at run time from a
+ * LOCAL sample file made from the user's own installed game (HD_FILE_*; tools/ps5-hwdecomp-samples.py): no game data is in this repository.  This file frames a block for the engine, drives the calls through hd_ops (the console binds them to the kernel in ps5_hwdecomp.c; tests/ps5_hwdecomp_host.c binds a
  * software model of the engine over a real software Kraken decoder), compares every output, and times a loop.  It is position independent and has no libc.
  *
  * What is known and what is guessed (V = read from the kernel / the recovered a53 firmware sources, I = inference; nothing here ran on the console):
@@ -46,7 +46,7 @@ enum hd_state {
     HD_ST_NO_FRAMING = 1,   /* no attempt on the first sample produced its software-decoded bytes */
     HD_ST_TIMEOUT = 2,      /* a wait ran out: the buffers are leaked, nothing else was called */
     HD_ST_NO_MEMORY = 3,
-    HD_ST_BAD_SAMPLE = 4,   /* an embedded sample is not a block this framing handles (a build error, not a console result) */
+    HD_ST_BAD_SAMPLE = 4,   /* a sample is not a single-chunk LZ Kraken block this framing handles (a file the tool should not have written) */
     HD_ST_BUDGET = 5,       /* HD_BUDGET_NS ran out between calls */
     HD_ST_LOOP_FAIL = 6     /* a loop iteration failed (error or mismatch): the loop stopped at the first */
 };
@@ -85,6 +85,19 @@ hd_u16 hd_extra_bits(const struct hd_frame *f, unsigned variant);
 hd_u64 hd_table_entry(hd_u32 len, hd_u16 extra);
 
 void hd_sha256(const void *data, hd_u32 len, hd_u8 out[32]);
+
+/* The local sample file (never in the repository; made by tools/ps5-hwdecomp-samples.py from the user's installed game and a software Kraken decoder), all little endian:
+ *   char magic[8] = "HWDS0001"; u32 count (1..HD_MAX_SAMPLES); u32 reserved (0);
+ *   count x { u32 block_len; u32 dec_len; u32 index (the block's number in its container, provenance); u32 mode (its chunk mode, provenance); u8 sha256[32] } = 48 bytes each;
+ *   then the blocks, back to back in entry order, exactly block_len bytes each, and nothing after the last.
+ * A block is the PC block as the .ucas stores it; sha256 is the digest of its SOFTWARE-decoded output of dec_len bytes. */
+#define HD_FILE_MAGIC     "HWDS0001"
+#define HD_FILE_HEAD      16u
+#define HD_FILE_ENTRY     48u
+#define HD_FILE_MAX       0x100000u       /* the largest sample file read (8 blocks of at most 128 KiB, and the table) */
+enum hd_serr { HD_SE_OK = 0, HD_SE_SHORT = 1, HD_SE_MAGIC = 2, HD_SE_COUNT = 3, HD_SE_BOUNDS = 4, HD_SE_SIZE = 5, HD_SE_TRAILING = 6 };
+/* Parse and validate `file` (len bytes) into out[0..*n); the blocks point INTO `file`, which must outlive them.  Returns 0 or an hd_serr; refuses a block over 128 KiB, a zero size, any overrun. */
+int hd_samples_parse(const hd_u8 *file, hd_u32 len, struct hd_sample *out, unsigned max, unsigned *n);
 
 /* The calls.  All return 0 or a positive errno of the kernel; `id` is the request id the wait takes. */
 struct hd_ops {
