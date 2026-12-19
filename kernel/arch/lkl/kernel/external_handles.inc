@@ -1622,6 +1622,40 @@ int lkl_external_task_fast_futex_wait(struct lkl_external_task *handle, unsigned
 #endif
 }
 
+/*
+ * The admission of a lease-free sched_yield (core/vec/vec_fast.c fast_yield answers 0): the futex tables' gates (knob, bound owner, native/Linux quiet, no uncharged native time) and, SMP only,
+ * a task that is not SCHED_DEADLINE (yield_task_dl sleeps to the next period even when alone) for which a lease get would take a free CPU slot whose runqueue has nothing runnable but the idle
+ * carrier (lkl_cpu_slot_free_quiet): the entry this call replaces would bind there as the only runnable task, where do_sched_yield() changes nothing (yield_task_fair / requeue_task_rt return,
+ * schedule() picks the same task) and the call returns 0.  Parked endpoints are not on a runqueue in SMP.  A task becoming runnable right after the read is ordered after the call.  BUSY = no such slot
+ * (every token held or a kernel context runnable): the ordinary entry waits for a token and yields to whatever is runnable there.
+ */
+int lkl_external_task_fast_yield(struct lkl_external_task *handle)
+{
+#if defined(LKL_FUTEX_FAST_SUPPORTED) && defined(CONFIG_LKL_SMP)
+	struct task_struct *task;
+
+	if (!READ_ONCE(lkl_futex_fast_on) || !handle || require_bound(handle) ||
+	    validate_handle(handle))
+		return LKL_FAST_FUTEX_POLICY;
+	task = handle->task;
+	if (!lkl_fast_task_quiet(handle, task))
+		return LKL_FAST_FUTEX_POLICY;
+	if (lkl_fast_futex_accounting_due(handle, task))
+		return LKL_FAST_FUTEX_ACCT;
+	if (READ_ONCE(task->policy) == SCHED_DEADLINE)
+		return LKL_FAST_FUTEX_POLICY;
+	if (!lkl_cpu_slot_free_quiet())
+		return LKL_FAST_FUTEX_BUSY;
+	if (!lkl_fast_task_quiet(handle, task))
+		return LKL_FAST_FUTEX_POLICY;
+	if (lkl_fast_futex_accounting_due(handle, task))
+		return LKL_FAST_FUTEX_ACCT;
+	return LKL_FAST_FUTEX_OK;
+#else
+	return LKL_FAST_FUTEX_POLICY;
+#endif
+}
+
 /* Called under the lease by lkl_ext_user_end_cpu_held (task == current): ask for a publication at the final release if the task wants one. */
 void lkl_external_ident_note_end(struct lkl_external_task *handle, struct task_struct *task)
 {

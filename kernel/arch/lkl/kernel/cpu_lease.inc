@@ -342,6 +342,22 @@ static bool lkl_cpu_try_fast_slot(int nr, lkl_thread_t self)
 	return true;
 }
 
+/* Lock-free and read-only: is there a CPU slot a lease get would take at once (the first test of lkl_cpu_try_fast_slot: free, online, the idle carrier parked, nothing else runnable on its runqueue)?
+ * The lease-free sched_yield (lkl_external_task_fast_yield) answers 0 only when the entry it replaces would run on such a CPU: a lone task's yield changes nothing. */
+bool lkl_cpu_slot_free_quiet(void)
+{
+	int nr;
+
+	for (nr = 0; nr < lkl_ncpus(); nr++) {
+		struct lkl_cpu *cpu = &lkl_cpus[nr];
+
+		if (!READ_ONCE(cpu->owner_word) && cpu_online(nr) && READ_ONCE(cpu->idle_host) &&
+		    !lkl_sched_rq_busy(nr))
+			return true;
+	}
+	return false;
+}
+
 static int lkl_cpu_try_fast(int requested, lkl_thread_t self, u64 deadline,
 			    struct lkl_cpu **acquired)
 {

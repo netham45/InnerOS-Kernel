@@ -127,6 +127,7 @@ void lkl_vec_fastfutex_stats_get(struct lkl_vec_fastfutex_stats *o)
     memset(o, 0, sizeof(*o));
     o->attempts = 1000 * big; o->hits = 600 * big; o->bitset_hits = 7; o->refused = 400 * big; o->nonempty = 390 * big; o->policy = 5; o->acct = 3; o->args = 2;
     o->wait_attempts = 5000 * big; o->wait_hits = 3500 * big; o->wait_equal = 1400 * big; o->wait_fault = 1; o->wait_refused = 99;
+    o->yield_attempts = 9000 * big; o->yield_hits = 7000 * big; o->yield_busy = 1900 * big; o->yield_refused = 5;
 }
 static unsigned pri_owner_calls, pri_dump_calls; static char pri_owner_last;
 void ps5_pri_note_owner(void *td, char cls) { (void)td; pri_owner_calls++; pri_owner_last = cls; }
@@ -503,6 +504,7 @@ int main(void)
             CHECK(strstr(ring, "ps5: sysprof call nr=230 ") != NULL && strstr(ring, "ps5: sysprof call nr=202 ") == NULL && strstr(ring, "ps5: sysprof call nr=3 ") == NULL);
             CHECK(strstr(ring, "ps5: sysprof hist b=0 n=3249996/3249996/3249996/3249996/3249996/3249996\n") != NULL && strstr(ring, "ps5: sysprof hist b=18 n=3249996/3249996/3249996/3249996/3249996/3249996\n") != NULL);
             CHECK(strstr(ring, "ps5: fastfx wait attempts=5000 hits=3500 equal=1400 fault=1 refused=99\n") != NULL);
+            CHECK(strstr(ring, "ps5: fastfx yield attempts=9000 hits=7000 busy=1900 refused=5\n") != NULL);
         }
     }
     CHECK(strstr(ring, "ps5: runs n/ms by key (window): ") != NULL && strstr(ring, "ps5: runsb n/ms") != NULL && strstr(ring, "ps5: runs2 n/ms fault=") != NULL && strstr(ring, "ps5: runs3 n/ms bind=") != NULL);

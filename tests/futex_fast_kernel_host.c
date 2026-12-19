@@ -50,6 +50,20 @@
 #define LKL_FAST_FUTEX_ACCT 4
 #define LKL_FAST_FUTEX_NONEMPTY 5
 #define LKL_FAST_FUTEX_ARGS 6
+#define LKL_FAST_FUTEX_BUSY 7
+#define SCHED_DEADLINE 6
+#define SCHED_NORMAL 0
+#define SCHED_FIFO 1
+static bool slot_free;
+static unsigned slot_probes;
+static void (*on_slot)(void);
+static bool lkl_cpu_slot_free_quiet(void)
+{
+    slot_probes++;
+    if (on_slot)
+        on_slot();
+    return slot_free;
+}
 
 typedef uint32_t u32;
 typedef uint64_t u64;
@@ -61,6 +75,7 @@ struct posix_cputimers {
 };
 struct signal_struct { struct posix_cputimers posix_cputimers; };
 struct task_struct {
+    int policy;
     struct mm_struct *mm;
     struct signal_struct *signal;
     struct posix_cputimers posix_cputimers;
@@ -135,6 +150,17 @@ static void expect_wait(struct lkl_external_task *handle, unsigned long addr, in
     assert(lkl_external_task_fast_futex_wait(handle, addr) == rc);
     assert(probes == before);
 }
+
+/* the yield gate: the same native admission, no address, plus the deadline policy and the free-quiet-slot probe (`slots` calls of it) */
+static void expect_yield(struct lkl_external_task *handle, int rc, unsigned slots)
+{
+    unsigned before = slot_probes, p = probes;
+    assert(lkl_external_task_fast_yield(handle) == rc);
+    assert(slot_probes - before == slots);
+    assert(probes == p);                                        /* never a futex bucket */
+}
+static void slot_pending(void) { h[0].user_ns_pending = 1; }
+static void slot_ptrace(void) { t[0].ptrace = 1; }
 
 static void set_ptrace(void) { t[0].ptrace = 1; }
 static void set_pending(void) { h[0].user_ns_pending = 1; }
@@ -298,6 +324,65 @@ static void exercise(void)
     expect_wait(&h[0], va, LKL_FAST_FUTEX_POLICY);             /* knob off */
     lkl_external_futex_fast_enable(1);
     expect_wait(&h[0], va, LKL_FAST_FUTEX_OK);
+
+    /* ---- the yield gate (PS5_FUTEX_WAKE_FAST.md: nothing else runnable = 0 without the lease) ---- */
+    slot_free = false;
+    expect_yield(&h[0], LKL_FAST_FUTEX_BUSY, 1);               /* no free quiet CPU slot: the ordinary entry yields to what is runnable */
+    slot_free = true;
+    expect_yield(&h[0], LKL_FAST_FUTEX_OK, 1);
+    t[0].policy = SCHED_FIFO;
+    expect_yield(&h[0], LKL_FAST_FUTEX_OK, 1);
+    t[0].policy = SCHED_DEADLINE;
+    expect_yield(&h[0], LKL_FAST_FUTEX_POLICY, 0);             /* yield_task_dl sleeps even when alone */
+    t[0].policy = SCHED_NORMAL;
+    t[0].thread.ia32_process = true;
+    expect_yield(&h[0], LKL_FAST_FUTEX_OK, 1);                 /* no address: any personality */
+    t[0].thread.ia32_process = false;
+    expect_yield((void *)1, LKL_FAST_FUTEX_POLICY, 0);         /* not a handle */
+    tls = NULL;
+    expect_yield(&h[0], LKL_FAST_FUTEX_POLICY, 0);             /* not the bound owner */
+    tls = &b[0];
+    b[0].mapping_transaction = true;
+    expect_yield(&h[0], LKL_FAST_FUTEX_POLICY, 0);
+    b[0].mapping_transaction = false;
+    for (unsigned long f = 1; f <= _TIF_RESTORE_SIGMASK; f <<= 1) {
+        t[0].ti.flags = f;
+        expect_yield(&h[0], LKL_FAST_FUTEX_POLICY, 0);
+    }
+    t[0].ti.flags = 0;
+#define YVETO(field, value) do { (field) = (value); expect_yield(&h[0], LKL_FAST_FUTEX_POLICY, 0); (field) = 0; } while (0)
+    YVETO(t[0].flags, PF_EXITING);
+    YVETO(t[0].exit_state, 1);
+    YVETO(t[0].seccomp.mode, 2);
+    YVETO(t[0].ptrace, 1);
+    YVETO(t[0].jobctl, JOBCTL_PENDING_MASK);
+    YVETO(t[0].task_works, &t[0]);
+    YVETO(t[0].audit_context, &t[0]);
+    YVETO(t[0].thread.lifecycle_pending, 1);
+    YVETO(h[0].signal_stopped, 1);
+    YVETO(h[0].wait_cancel_pending, 1);
+#undef YVETO
+    h[0].user_ns_pending = 1;
+    expect_yield(&h[0], LKL_FAST_FUTEX_ACCT, 0);               /* uncharged native time: the slot is not even asked */
+    h[0].user_ns_pending = 0;
+    t[0].thread.pending_user_ns = NSEC_PER_MSEC;
+    expect_yield(&h[0], LKL_FAST_FUTEX_ACCT, 0);
+    t[0].thread.pending_user_ns = 0;
+    sig.posix_cputimers.timers_active = true;
+    expect_yield(&h[0], LKL_FAST_FUTEX_ACCT, 0);
+    sig.posix_cputimers.timers_active = false;
+    /* a kick or native time that appears while the slot is probed wins over the answer */
+    on_slot = slot_pending;
+    expect_yield(&h[0], LKL_FAST_FUTEX_ACCT, 1);
+    h[0].user_ns_pending = 0;
+    on_slot = slot_ptrace;
+    expect_yield(&h[0], LKL_FAST_FUTEX_POLICY, 1);
+    t[0].ptrace = 0;
+    on_slot = NULL;
+    lkl_external_futex_fast_enable(0);
+    expect_yield(&h[0], LKL_FAST_FUTEX_POLICY, 0);             /* knob off */
+    lkl_external_futex_fast_enable(1);
+    expect_yield(&h[0], LKL_FAST_FUTEX_OK, 1);
 }
 #endif
 
@@ -309,6 +394,7 @@ int main(void)
     lkl_external_futex_fast_enable(1);
     assert(lkl_external_task_fast_futex_wake((void *)1, 0, &value) == LKL_FAST_FUTEX_POLICY);
     assert(lkl_external_task_fast_futex_wait((void *)1, 0) == LKL_FAST_FUTEX_POLICY);
+    assert(lkl_external_task_fast_yield((void *)1) == LKL_FAST_FUTEX_POLICY);
     assert(value == 0x1234 && probes == 0);
 #else
     assert(lkl_external_futex_fast_supported());

@@ -122,6 +122,27 @@ M = [
     ("futex wait: fault not counted", "        FFXS(wait_fault);\n", ""),
     ("futex wait: shared wait served", "if ((op == 0x80 || (op == 0x89 && bitset != 0))", "if ((op == 0 || op == 0x80 || (op == 0x89 && bitset != 0))"),
     ("futex wait: realtime wait served", "if ((op == 0x80 || (op == 0x89 && bitset != 0))", "if ((op == 0x189 || op == 0x80 || (op == 0x89 && bitset != 0))"),
+    # ---- the lease-free sched_yield ----
+    ("yield: futex table state not checked", "    struct yield_ctx c;\n    int r;\n\n    if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_FUTEX))\n        return VF_NORMAL;\n", "    struct yield_ctx c;\n    int r;\n\n"),
+    ("yield: no ktask/handle check", "    if (kt == NULL || kt->handle == NULL || (!ia32 && (regs->orig_rax >> 32 || kt->ia32_process)))\n        return VF_NORMAL;\n    FFXS(yield_attempts);", "    if (kt == NULL || (!ia32 && (regs->orig_rax >> 32 || kt->ia32_process)))\n        return VF_NORMAL;\n    FFXS(yield_attempts);"),
+    ("yield: 64-bit number accepted", "(!ia32 && (regs->orig_rax >> 32 || kt->ia32_process)))\n        return VF_NORMAL;\n    FFXS(yield_attempts);", "(!ia32 && kt->ia32_process))\n        return VF_NORMAL;\n    FFXS(yield_attempts);"),
+    ("yield: 32-bit process accepted on the 64-bit entry", "(!ia32 && (regs->orig_rax >> 32 || kt->ia32_process)))\n        return VF_NORMAL;\n    FFXS(yield_attempts);", "(!ia32 && regs->orig_rax >> 32))\n        return VF_NORMAL;\n    FFXS(yield_attempts);"),
+    ("yield: native gates dropped", "FA_FUTEX) || !fast_quiet(td, kt)) {     /* Dekker with quiesce, as above */\n        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);\n        FFXS(yield_refused);", "FA_FUTEX)) {     /* Dekker with quiesce, as above */\n        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);\n        FFXS(yield_refused);"),
+    ("yield: inflight leak on native refusal", "FA_FUTEX) || !fast_quiet(td, kt)) {     /* Dekker with quiesce, as above */\n        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);\n        FFXS(yield_refused);", "FA_FUTEX) || !fast_quiet(td, kt)) {     /* Dekker with quiesce, as above */\n        FFXS(yield_refused);"),
+    ("yield: due user-time tick ignored before the gate", "    if (vec_user_time_due(td, kt)) {\n        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);\n        FFXS(yield_refused);", "    if (0) {\n        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);\n        FFXS(yield_refused);"),
+    ("yield: inflight leak on a due tick", "    if (vec_user_time_due(td, kt)) {\n        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);\n        FFXS(yield_refused);", "    if (vec_user_time_due(td, kt)) {\n        FFXS(yield_refused);"),
+    ("yield: inflight held past the frame", "    r = lkl_host_entry_run(&e, yield_frame, &c);\n    __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);", "    r = lkl_host_entry_run(&e, yield_frame, &c);"),
+    ("yield: kernel gate not asked", "    c->rc = lkl_external_task_fast_yield(c->task);", "    c->rc = FFX_OK;"),
+    ("yield: kernel verdict ignored", "    if (c.rc != FFX_OK) {\n        if (c.rc == FFX_BUSY)", "    if (0) {\n        if (c.rc == FFX_BUSY)"),
+    ("yield: busy not counted apart", "        if (c.rc == FFX_BUSY)\n            FFXS(yield_busy);", "        if (0)\n            FFXS(yield_busy);"),
+    ("yield: post-gate quiet / time recheck dropped", "    if (!fast_quiet(td, kt) || vec_user_time_due(td, kt)) {      /* a kick / signal / kill arrived, or native time is due: the ordinary entry sees it first */\n        FFXS(yield_refused);", "    if (0) {      /* a kick / signal / kill arrived, or native time is due: the ordinary entry sees it first */\n        FFXS(yield_refused);"),
+    ("yield: result not 0", "    regs->rax = 0;\n    FFXS(yield_hits);", "    FFXS(yield_hits);"),
+    ("yield: hits not counted", "    FFXS(yield_hits);\n    return VF_DONE;", "    return VF_DONE;"),
+    ("yield: attempts not counted", "    FFXS(yield_attempts);\n", ""),
+    ("yield: DEAD mapped to normal", "        FFXS(yield_refused);\n        return r == LKL_HOST_ENTRY_DEAD ? VF_DEAD : VF_NORMAL;", "        FFXS(yield_refused);\n        return VF_NORMAL;"),
+    ("yield: EXIT mapped to DEAD", "        FFXS(yield_refused);\n        return r == LKL_HOST_ENTRY_DEAD ? VF_DEAD : VF_NORMAL;", "        FFXS(yield_refused);\n        return VF_DEAD;"),
+    ("yield: i386 number not mapped", "    case LKL_IA32_NR_SCHED_YIELD: nr = LKL_NR_SCHED_YIELD; break;\n", ""),
+    ("yield: not dispatched", "        if (nr == LKL_NR_SCHED_YIELD)\n            return fast_yield(td, kt, regs, ia32);\n", ""),
 ]
 
 

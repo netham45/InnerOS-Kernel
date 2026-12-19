@@ -35,7 +35,7 @@ def main():
                                                'static inline int futex_hb_waiters_pending(')]
     parts.append(function((ARCH / 'kernel/futex_fast.c').read_text(), 'bool lkl_futex_waiters_zero('))
     gate_start = handles.index('#if defined(CONFIG_FUTEX) && defined(CONFIG_MMU)')
-    gate_end = handles.index('\n}', handles.index('int lkl_external_task_fast_futex_wait(', gate_start)) + 2      # the wake and the wait gates share one leaf
+    gate_end = handles.index('\n}', handles.index('int lkl_external_task_fast_yield(', gate_start)) + 2      # the wake, wait and yield gates share one leaf and its helpers
     parts.append(handles[gate_start:gate_end])
     with tempfile.TemporaryDirectory() as tmp:
         include = Path(tmp) / 'futex_fast_extract.h'

@@ -1076,11 +1076,12 @@ static void dump_fastfutex(void)
     struct lkl_vec_fastfutex_stats f;
 
     lkl_vec_fastfutex_stats_get(&f);
-    if (f.attempts == 0 && f.wait_attempts == 0)
+    if (f.attempts == 0 && f.wait_attempts == 0 && f.yield_attempts == 0)
         return;
     lkl_printf("ps5: fastfx attempts=%llu hits=%llu bitset_hits=%llu refused=%llu nonempty=%llu policy=%llu acct=%llu args=%llu\n", LU(f.attempts), LU(f.hits), LU(f.bitset_hits), LU(f.refused),
                LU(f.nonempty), LU(f.policy), LU(f.acct), LU(f.args));
     lkl_printf("ps5: fastfx wait attempts=%llu hits=%llu equal=%llu fault=%llu refused=%llu\n", LU(f.wait_attempts), LU(f.wait_hits), LU(f.wait_equal), LU(f.wait_fault), LU(f.wait_refused));
+    lkl_printf("ps5: fastfx yield attempts=%llu hits=%llu busy=%llu refused=%llu\n", LU(f.yield_attempts), LU(f.yield_hits), LU(f.yield_busy), LU(f.yield_refused));
 }
 
 /*

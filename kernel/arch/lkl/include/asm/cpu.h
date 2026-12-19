@@ -91,6 +91,7 @@ bool lkl_sched_migrate_parked(struct task_struct *p, int cpu);
 struct task_struct *lkl_sched_token_current(int cpu);
 bool lkl_sched_wake_host(struct task_struct *p, lkl_thread_t tid);
 bool lkl_sched_rq_busy(int cpu);
+bool lkl_cpu_slot_free_quiet(void);
 bool lkl_sched_attach_parked(struct task_struct *p, lkl_thread_t tid);
 struct task_struct *lkl_thread_detached_task(int cpu);
 void lkl_thread_charge_detached(struct task_struct *p);

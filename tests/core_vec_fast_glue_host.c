@@ -72,6 +72,9 @@ static struct {
     int wait_calls;
     unsigned long wait_uaddr;
     int wait_in_frame;
+    int yield_rc;                   /* what lkl_external_task_fast_yield returns (FFX_*) */
+    int yield_calls;
+    int yield_in_frame;
     uint32_t word;                  /* what the task's copyin of the futex word returns */
     int copyins, copyin_fail, copyin_in_frame;
     unsigned long ci_uaddr;
@@ -175,6 +178,15 @@ int lkl_external_task_fast_futex_wait(void *task, unsigned long uaddr)
     if (W.time_due_in_frame)
         W.time_due = 1;
     return W.wait_rc;
+}
+int lkl_external_task_fast_yield(void *task)
+{
+    (void)task;
+    W.yield_calls++;
+    W.yield_in_frame = W.in_frame;
+    if (W.time_due_in_frame)
+        W.time_due = 1;
+    return W.yield_rc;
 }
 static int mock_copyin(const void *u, void *k, unsigned long len)
 {
@@ -897,7 +909,7 @@ static void test_futex_ops(void)
     futex_refused(futex_regs(0x7f0000001000ull, OP_WAKE_BITSET_PRIVATE, 0), 0);                  /* bitset 0: -EINVAL in Linux */
     futex_refused(futex_regs(0x7f0000001000ull, OP_WAKE_BITSET_PRIVATE, 0x100000000ull), 0);     /* the low 32 bits are 0 */
     for (n = 0; n < 700; n++) {                                                                  /* every other syscall number */
-        if (n == LKL_NR_FUTEX)
+        if (n == LKL_NR_FUTEX || n == LKL_NR_SCHED_YIELD)
             continue;
         r = futex_regs(0x7f0000001000ull, OP_WAKE_PRIVATE, 1);
         r.orig_rax = r.rax = (uint64_t)n;
@@ -1158,6 +1170,114 @@ static void test_futex_wait(void)
     world_free();
 }
 
+#define FFX_OK   0
+#define FFX_BUSY 7                  /* mirror of LKL_FAST_FUTEX_BUSY */
+
+static struct lkl_vec_regs
+yield_regs(void)
+{
+    struct lkl_vec_regs r;
+
+    memset(&r, 0, sizeof(r));
+    r.orig_rax = r.rax = LKL_NR_SCHED_YIELD;
+    r.rdi = 0x1111; r.rsi = 0x2222;
+    return r;
+}
+
+/* refused: the registers are untouched, the ordinary entry runs, the gate was asked `gate` times, nothing else of the fast tables ran */
+static void
+yield_refused(struct lkl_vec_regs r, int gate)
+{
+    struct lkl_vec_regs before = r;
+
+    W.yield_calls = 0; W.futex_calls = 0; W.wait_calls = 0; W.copyins = 0; W.copyouts = 0;
+    CHECK(vec_fast_try(W.td, W.kt, &r) == VF_NORMAL);
+    CHECK(memcmp(&r, &before, sizeof(r)) == 0);
+    CHECK(W.yield_calls == gate);
+    CHECK(W.futex_calls == 0 && W.wait_calls == 0 && W.copyins == 0 && W.copyouts == 0);
+}
+
+static void
+test_sched_yield(void)
+{
+    struct lkl_vec_regs r, before;
+    struct lkl_vec_fastfutex_stats s0, s1;
+    int rc;
+
+    futex_world();
+    W.yield_rc = FFX_OK;
+    r = yield_regs(); r.rax = 77;
+    before = r;
+    W.yield_calls = 0;
+    lkl_vec_fastfutex_stats_get(&s0);
+    CHECK(vec_fast_try(W.td, W.kt, &r) == VF_DONE);
+    CHECK(r.rax == 0);                                                      /* sched_yield() returns 0 */
+    before.rax = 0;
+    CHECK(memcmp(&r, &before, sizeof(r)) == 0);                             /* nothing else moved */
+    CHECK(W.yield_calls == 1 && W.yield_in_frame == 1);                     /* the kernel gate ran inside the host-entry frame */
+    CHECK(W.futex_calls == 0 && W.wait_calls == 0 && W.copyins == 0 && W.copyouts == 0);
+    lkl_vec_fastfutex_stats_get(&s1);
+    CHECK(s1.yield_attempts == s0.yield_attempts + 1 && s1.yield_hits == s0.yield_hits + 1);
+    CHECK(s1.yield_busy == s0.yield_busy && s1.yield_refused == s0.yield_refused);
+    CHECK(s1.attempts == s0.attempts && s1.wait_attempts == s0.wait_attempts);    /* the wake / wait tables were not touched */
+    /* i386 number 158 and the int80 ABI */
+    r = yield_regs(); r.orig_rax = r.rax = LKL_IA32_NR_SCHED_YIELD; r.rax = 5;
+    CHECK(vec_fast_try_ia32(W.td, W.kt, &r) == VF_DONE && r.rax == 0);
+    /* BUSY: another task is runnable, counted apart */
+    W.yield_rc = FFX_BUSY;
+    lkl_vec_fastfutex_stats_get(&s0);
+    yield_refused(yield_regs(), 1);
+    lkl_vec_fastfutex_stats_get(&s1);
+    CHECK(s1.yield_busy == s0.yield_busy + 1 && s1.yield_refused == s0.yield_refused && s1.yield_hits == s0.yield_hits);
+    /* every other kernel verdict is a plain refusal */
+    lkl_vec_fastfutex_stats_get(&s0);
+    for (rc = 1; rc < 7; rc++) {
+        W.yield_rc = rc;
+        yield_refused(yield_regs(), 1);
+    }
+    W.yield_rc = 99;
+    yield_refused(yield_regs(), 1);
+    lkl_vec_fastfutex_stats_get(&s1);
+    CHECK(s1.yield_refused == s0.yield_refused + 7 && s1.yield_busy == s0.yield_busy);
+    world_free();
+    /* native-side gates: the kernel is never asked */
+    { const struct lkl_vec_regs q = yield_regs();
+      struct lkl_vec_regs hi = q;
+
+      hi.orig_rax |= 1ull << 32;
+      futex_world(); yield_refused(hi, 0); world_free();
+      futex_world(); W.kt->handle = NULL; yield_refused(q, 0); world_free();
+      futex_world(); W.kt->ia32_process = 1; yield_refused(q, 0); world_free();
+      futex_world(); W.dead = 1; yield_refused(q, 0); world_free();
+      futex_world(); __atomic_store_n(&W.kt->killed, 1, __ATOMIC_SEQ_CST); yield_refused(q, 0); world_free();
+      futex_world(); __atomic_store_n(&W.kt->kick_pending, 1, __ATOMIC_SEQ_CST); yield_refused(q, 0); world_free();
+      futex_world(); __atomic_store_n(&W.kt->in_entry, 1, __ATOMIC_SEQ_CST); yield_refused(q, 0); world_free();
+      futex_world(); W.td->td_siglist[0] |= 1u << (VEC_BSD_SIGKILL - 1); yield_refused(q, 0); world_free();
+      futex_world(); W.proc->p_flag |= VEC_BSD_P_SINGLE_EXIT; yield_refused(q, 0); world_free();
+      futex_world(); W.td->td_siglist[0] |= 1u << (15 - 1); yield_refused(q, 0); world_free();
+      futex_world(); W.proc->p_siglist[1] |= 1u; yield_refused(q, 0); world_free();
+      futex_world(); W.time_due = 1; yield_refused(q, 0); world_free();
+      /* a kick / signal / due time that lands while the gate runs: the ordinary entry sees it first */
+      futex_world(); W.kick_in_compute = 1; yield_refused(q, 1); world_free();
+      futex_world(); W.signal_in_compute = 1; yield_refused(q, 1); world_free();
+      futex_world(); W.time_due_in_frame = 1; yield_refused(q, 1); world_free(); }
+    /* a core fault inside the gate: DEAD is DEAD, EXIT is the ordinary entry's */
+    futex_world(); W.frame_result = LKL_HOST_ENTRY_DEAD;
+    r = yield_regs();
+    CHECK(vec_fast_try(W.td, W.kt, &r) == VF_DEAD);
+    world_free();
+    futex_world(); W.frame_result = LKL_HOST_ENTRY_EXIT;
+    yield_refused(yield_regs(), 1);
+    world_free();
+    /* the futex table off: the ordinary entry, the kernel is never asked */
+    world_reset();
+    lkl_vec_fastfutex_stats_get(&s0);
+    yield_refused(yield_regs(), 0);
+    lkl_vec_fastfutex_stats_get(&s1);
+    CHECK(s1.yield_attempts == s0.yield_attempts && s1.yield_refused == s0.yield_refused);     /* the table never saw it */
+    world_free();
+}
+
 
 int main(void)
 {
@@ -1189,6 +1309,7 @@ int main(void)
     test_futex_kernel_refusals();
     test_futex_quiesce();
     test_futex_wait();
+    test_sched_yield();
     /* quiesce with nothing in flight returns at once, no sleep */
     world_reset(); W.pauses = 0; CHECK(lkl_vec_fast_quiesce(10000) == 0); CHECK(W.pauses == 0); world_free();
     printf("{\"test\":\"core_vec_fast_glue_host\",\"checks\":%d,\"failures\":%d,\"exit\":%d}\n", g_checks, g_fail, g_fail ? 1 : 0);

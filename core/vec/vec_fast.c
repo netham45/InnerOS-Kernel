@@ -36,6 +36,7 @@ int lkl_external_task_fast_ident(void *task, u32 nr, u64 *ret);               /*
 void lkl_external_ident_enable(int on);                                       /* the Linux-side gate/publisher knob */
 int lkl_external_task_fast_futex_wake(void *task, unsigned long uaddr, u64 *ret);   /* LKL_FAST_FUTEX_*: 0 = *ret (0) is the answer */
 int lkl_external_task_fast_futex_wait(void *task, unsigned long uaddr);                 /* LKL_FAST_FUTEX_*: 0 = admitted, the caller reads the word */
+int lkl_external_task_fast_yield(void *task);                                           /* LKL_FAST_FUTEX_*: 0 = no other task is runnable, the answer is 0 */
 void lkl_external_futex_fast_enable(int on);                                  /* the Linux-side knob */
 /* Mirror of LKL_FAST_FUTEX_* in kernel/arch/lkl/include/asm/ext_user.h. */
 #define FFX_OK       0
@@ -43,6 +44,7 @@ void lkl_external_futex_fast_enable(int on);                                  /*
 #define FFX_ACCT     4
 #define FFX_NONEMPTY 5
 #define FFX_ARGS     6
+#define FFX_BUSY     7
 /* Mirror of LKL_FAST_IDENT_* in kernel/arch/lkl/include/asm/ext_user.h (the kernel side owns the meaning; a new class must be added to both). */
 #define FI_OK     0
 #define FI_POLICY 1
@@ -554,6 +556,72 @@ fast_futex_wait(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int i
     return VF_DONE;
 }
 
+/*
+ * sched_yield(): when no other task is runnable on the endpoint's runqueue the call changes nothing and returns 0 (do_sched_yield / yield_task_*: a lone task keeps the CPU), so the answer is 0
+ * without the lease.  Mesa's vn_relax spins up to 255 sched_yield per ring wait; each took the full entry (~5.6 k cycles).  The kernel gate (lkl_external_task_fast_yield) is the futex tables' leaf (knob,
+ * bound owner, native/Linux quiet, no uncharged native time) plus: not a deadline task (yield_task_dl sleeps until the next period even when alone) and the endpoint's runqueue has nothing runnable
+ * but the idle carrier (lkl_sched_rq_busy, the test the lease's own fast path makes lock-free).  Every other case is the ordinary entry's.  Enabled with the futex table (LKL_BOOT_F_FASTFUTEX).
+ */
+struct yield_ctx {
+    void *task;
+    int rc;                     /* FFX_* */
+};
+
+static void
+yield_frame(void *arg)
+{
+    struct yield_ctx *c = arg;
+
+    c->rc = lkl_external_task_fast_yield(c->task);
+}
+
+static int
+fast_yield(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32)
+{
+    struct lkl_host_entry e;
+    struct yield_ctx c;
+    int r;
+
+    if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_FUTEX))
+        return VF_NORMAL;
+    if (kt == NULL || kt->handle == NULL || (!ia32 && (regs->orig_rax >> 32 || kt->ia32_process)))
+        return VF_NORMAL;
+    FFXS(yield_attempts);
+    __atomic_add_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+    if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_FUTEX) || !fast_quiet(td, kt)) {     /* Dekker with quiesce, as above */
+        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+        FFXS(yield_refused);
+        return VF_NORMAL;
+    }
+    if (vec_user_time_due(td, kt)) {
+        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+        FFXS(yield_refused);
+        return VF_NORMAL;
+    }
+    c.task = kt->handle;
+    c.rc = FFX_POLICY;
+    r = lkl_host_entry_run(&e, yield_frame, &c);
+    __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);    /* the kernel structures are not touched again */
+    if (r != LKL_HOST_ENTRY_NORMAL) {
+        FFXS(yield_refused);
+        return r == LKL_HOST_ENTRY_DEAD ? VF_DEAD : VF_NORMAL;
+    }
+    if (c.rc != FFX_OK) {
+        if (c.rc == FFX_BUSY)
+            FFXS(yield_busy);
+        else
+            FFXS(yield_refused);
+        return VF_NORMAL;
+    }
+    if (!fast_quiet(td, kt) || vec_user_time_due(td, kt)) {      /* a kick / signal / kill arrived, or native time is due: the ordinary entry sees it first */
+        FFXS(yield_refused);
+        return VF_NORMAL;
+    }
+    regs->rax = 0;
+    FFXS(yield_hits);
+    return VF_DONE;
+}
+
 
 static int
 fast_try_abi(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs,
@@ -566,6 +634,8 @@ fast_try_abi(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs,
     if (idx < 0) {
         if (nr == LKL_NR_FUTEX)
             return fast_futex(td, kt, regs, ia32);
+        if (nr == LKL_NR_SCHED_YIELD)
+            return fast_yield(td, kt, regs, ia32);
         return fast_ident(td, kt, regs, ident_index(nr), nr, ia32);
     }
     if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_TIME))
@@ -651,6 +721,7 @@ vec_fast_try_ia32(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs)
     case LKL_IA32_NR_GETGID: nr = LKL_NR_GETGID; break;
     case LKL_IA32_NR_GETEGID: nr = LKL_NR_GETEGID; break;
     case LKL_IA32_NR_FUTEX: nr = LKL_NR_FUTEX; break;
+    case LKL_IA32_NR_SCHED_YIELD: nr = LKL_NR_SCHED_YIELD; break;
     default: return VF_NORMAL;
     }
     return fast_try_abi(td, kt, regs, nr, 1, time64);

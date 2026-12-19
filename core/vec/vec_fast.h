@@ -32,6 +32,9 @@
 
 /* futex (202): FUTEX_WAKE_PRIVATE (0x81) and FUTEX_WAKE_BITSET_PRIVATE (0x8a) with no waiter in the futex's hash bucket (the third opt-in table: LKL_BOOT_F_FASTFUTEX). */
 #define LKL_NR_FUTEX        202
+/* sched_yield (24): answered 0 without the lease when no other task is runnable on the endpoint's runqueue (enabled with the futex table). */
+#define LKL_NR_SCHED_YIELD  24
+#define LKL_IA32_NR_SCHED_YIELD 158
 /* Linux i386 syscall table numbers (also used by ELF64 int80 callers). */
 #define LKL_IA32_NR_TIME 13
 #define LKL_IA32_NR_GETPID 20
@@ -102,6 +105,10 @@ struct lkl_vec_fastfutex_stats {
     lkl_u64 wait_equal;         /* ... the word equalled the expected value: the caller sleeps, the ordinary entry queues it */
     lkl_u64 wait_fault;         /* ... the word could not be read: the ordinary entry answers */
     lkl_u64 wait_refused;       /* ... any gate refusal (policy, accounting, address, kick, signal, DEAD) */
+    lkl_u64 yield_attempts;     /* sched_yield calls that reached the table */
+    lkl_u64 yield_hits;         /* ... answered 0 without the lease (nothing else runnable on the runqueue) */
+    lkl_u64 yield_busy;         /* ... another task was runnable: the ordinary entry yields to it */
+    lkl_u64 yield_refused;      /* ... any other refusal (policy, deadline task, accounting, kick, signal, DEAD) */
 };
 void lkl_vec_fastfutex_stats_get(struct lkl_vec_fastfutex_stats *out);
 

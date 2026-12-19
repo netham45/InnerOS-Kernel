@@ -343,6 +343,7 @@ ps5: fx who | prof15c | label | calls:c wake0:c wait:c eagain:c nonblock_avg_us:
 ps5: fx row202 | prof15c | | n:c avg_wall_us:g:us avg_lease_wait_us:g:us avg_linux_us:g:us max_wait_us:g:us
 ps5: fastfx | prof15c | | attempts:c hits:c bitset_hits:c refused:c nonempty:c policy:c acct:c args:c
 ps5: fastfx wait | prof15c | | attempts:c hits:c equal:c fault:c refused:c
+ps5: fastfx yield | prof15c | | attempts:c hits:c busy:c refused:c
 ps5: wakewd rq | wakewd10 | | calls:c tracked:g over:g over_seen:c max_age_ms:g:ms dropped:c ev:c
 # compositor/src/backend/ps5/backend.c
 VideoOut pressure | pressure60 | | count:c rss_peak_kb:g:KiB

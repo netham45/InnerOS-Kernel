@@ -142,6 +142,8 @@ int lkl_external_task_fast_ident(struct lkl_external_task *task, u32 nr, u64 *re
 #define LKL_FAST_FUTEX_ARGS	6	/* unaligned or out-of-range address: the ordinary entry answers the error */
 int lkl_external_task_fast_futex_wake(struct lkl_external_task *task, unsigned long uaddr, u64 *ret);
 int lkl_external_task_fast_futex_wait(struct lkl_external_task *task, unsigned long uaddr);	/* the same gates without the bucket probe: the caller reads the word and answers -EAGAIN (PS5_FUTEX_WAKE_FAST.md) */
+#define LKL_FAST_FUTEX_BUSY	7	/* sched_yield: another task is runnable on the endpoint's runqueue, the ordinary entry yields to it */
+int lkl_external_task_fast_yield(struct lkl_external_task *task);	/* lease-free sched_yield admission: OK = nothing else is runnable, the answer is 0 (PS5_FUTEX_WAKE_FAST.md) */
 int lkl_external_futex_fast_supported(void);
 void lkl_external_futex_fast_enable(int on);
 void lkl_external_ident_enable(int on);
