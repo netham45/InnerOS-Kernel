@@ -47,6 +47,7 @@
 #include <linux/bitops.h>
 
 #include "virtgpu_gemkind.h"
+#include "virtgpu_why.h"
 
 #define DRIVER_NAME "virtio_gpu"
 #define DRIVER_DESC "virtio GPU"
@@ -473,6 +474,7 @@ struct virtio_gpu_diag {
 	atomic64_t ring_wait_max_ns;	/* longest such wait */
 	atomic64_t last_line_ns;	/* rate limit of the stats line */
 	struct virtio_gpu_gem_kinds kinds;	/* the live shmem objects by kind, and how much of the 3D / 2D ones was never transferred (virtgpu_gemkind.h) */
+	struct virtio_gpu_resp_errs resp_errs;	/* the error answers of the device and why (virtgpu_why.h) */
 };
 extern struct virtio_gpu_diag virtio_gpu_diag;
 void virtio_gpu_diag_line(struct virtio_gpu_device *vgdev, bool force);

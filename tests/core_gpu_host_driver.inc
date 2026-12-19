@@ -447,13 +447,16 @@ static struct vreq c_submit_post(u32 ctx, u32 ring, u32 flags, u64 fence, const 
     c.pad = 0;
     return vg_post_q(0, &c, sizeof(c), data, size, 64, so, 1);
 }
+static struct vh g_last_hdr;       /* the response header of the last c_submit(): the reason of an error answer is in pad[0] (why this command) and pad[1] (why the context is gone), dev_gpu_why.h */
 static u32 c_submit(u32 ctx, u32 ring, u32 flags, const void *data, u32 size)
 {
     struct vreq r = c_submit_post(ctx, ring, flags, 0, data, size, size, 1);
     u32 used;
 
+    memset(&g_last_hdr, 0, sizeof(g_last_hdr));
     if (vg_wait(&r, &used, 8000) != 0)
         return 0;
+    resp_hdr(&r, &g_last_hdr);
     return resp_type(&r);
 }
 static u32 c_blob(u32 ctx, u32 res, u32 mem, u32 flags, u64 blob_id, u64 size, u32 nr)

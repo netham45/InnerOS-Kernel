@@ -1347,6 +1347,8 @@ job_finish(struct gpu_dev *g, struct gpu_job *j, u32 used)
     job_put(g, j);
 }
 
+static void gpu_why_fill(struct gpu_dev *g, struct gpu_job *j, u32 type);
+
 /* Write the response (header with the echoed fence, then the payload) and finish. */
 void
 job_resp(struct gpu_dev *g, struct gpu_job *j, u32 type, const void *payload, u32 plen)
@@ -1363,6 +1365,11 @@ job_resp(struct gpu_dev *g, struct gpu_job *j, u32 type, const void *payload, u3
         r.fence_id = j->hdr.fence_id;
         r.ctx_id = j->hdr.ctx_id;
         r.ring_idx = j->hdr.ring_idx;
+    }
+    if (type >= 0x1200u) {                          /* the reason (dev_gpu_why.h): the guest driver prints it, the host logged it */
+        gpu_why_fill(g, j, type);
+        r.pad[0] = j->why;
+        r.pad[1] = j->why_lost;
     }
     if (j->hdr.type == VGPU_CMD_RESOURCE_FLUSH && (j->hdr.flags & VGPU_FLAG_FENCE)) {
         GPU_PF_POINT(GPU_FLUSH_FENCE_ANSWER, j->hdr.fence_id, j->pf_id,
@@ -1400,6 +1407,60 @@ ctx_find(struct gpu_dev *g, u32 id)
         if (g->ctx[i].state != GC_FREE && g->ctx[i].id == id)
             return &g->ctx[i];
     return NULL;
+}
+
+/* An error answer names its reason: the one the command set (j->why), else the one its context implies.  A command of a context that is gone says so
+ * and why it is gone (the context keeps the kind that took it until CTX_DESTROY). */
+static void
+gpu_why_fill(struct gpu_dev *g, struct gpu_job *j, u32 type)
+{
+    struct gpu_ctx *c = j->hdr.ctx_id != 0 ? ctx_find(g, j->hdr.ctx_id) : NULL;
+
+    if (c != NULL && c->lost_why != GL_NONE) {
+        j->why_lost = c->lost_why;
+        if (j->why == GW_NONE)
+            j->why = GW_CTX_NOT_LIVE;
+    } else if (c == NULL && j->why == GW_NONE && j->hdr.ctx_id != 0 && type == VGPU_RESP_ERR_INVALID_CONTEXT_ID) {
+        j->why = GW_CTX_UNKNOWN;
+    }
+}
+
+/* The budget of the lines about a lost context and the submits it refuses: 8 per 10 s, the rest counted and reported with the next line that gets through. */
+#define GPU_WHY_LINES 8u
+#define GPU_WHY_WINDOW_MS 10000u
+static int
+gpu_why_take(struct gpu_dev *g, u32 *supp)
+{
+    u64 now = gpu_now_ms(), win = __atomic_load_n(&g->why_win_ms, __ATOMIC_RELAXED);
+
+    if (win == 0 || now - win >= GPU_WHY_WINDOW_MS) {
+        __atomic_store_n(&g->why_win_ms, now, __ATOMIC_RELAXED);
+        __atomic_store_n(&g->why_win_n, 0, __ATOMIC_RELAXED);
+    }
+    if (__atomic_add_fetch(&g->why_win_n, 1, __ATOMIC_RELAXED) > GPU_WHY_LINES) {
+        __atomic_add_fetch(&g->why_supp, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    *supp = __atomic_exchange_n(&g->why_supp, 0, __ATOMIC_RELAXED);
+    return 1;
+}
+
+/* A SUBMIT_3D that is refused because its context is unknown or lost.  The first, second, fourth, eighth ... refusal of a context is logged (within the budget): a game that keeps
+ * submitting to a dead context produces a handful of lines, not one per frame. */
+static void
+gpu_why_refused(struct gpu_dev *g, const struct gpu_job *j, const struct gpu_ctx *c)
+{
+    u32 supp = 0;
+
+    if (c != NULL && (c->refused & (c->refused - 1u)) != 0)
+        return;
+    if (!gpu_why_take(g, &supp))
+        return;
+    if (c == NULL)
+        lkl_printf("ps5: gpu SUBMIT_3D refused ctx=%u why=%s suppressed=%u\n", j->hdr.ctx_id, gpu_why_name(GW_CTX_UNKNOWN), supp);
+    else
+        lkl_printf("ps5: gpu SUBMIT_3D refused ctx=%u why=%s lost=%s origin=%s:%u refused=%u suppressed=%u\n", c->id, gpu_why_name(GW_CTX_NOT_LIVE),
+                   gpu_lost_name(c->lost_why), c->lost_func != NULL ? c->lost_func : "?", c->lost_line, c->refused, supp);
 }
 
 static u32
@@ -1580,6 +1641,7 @@ ctx_fail_fences(struct gpu_dev *g, struct gpu_ctx *c)
             GST_SUB(g, fences_pending, 1);
             GST_ADD(g, fences_failed, 1);
             GPIPE_FENCE_FAIL(j);
+            j->why = GW_FENCE_LOST;
             job_resp(g, j, VGPU_RESP_ERR_UNSPEC, NULL, 0);
         }
     }
@@ -1647,6 +1709,7 @@ res_forget_imports(struct gpu_dev *g, struct gpu_ctx *c)
 
 /* Release everything a context holds (not its table entry): doorbells, socket, rings.  Pending fences complete with ERR_UNSPEC unless the device is stopping. */
 static void job_err(struct gpu_dev *g, struct gpu_job *j, u32 type);
+static void job_fail(struct gpu_dev *g, struct gpu_job *j, u32 type, u8 why);
 static void vs_pending_set(struct gpu_dev *g, struct gpu_ctx *c);
 static void vs_pending_clear(struct gpu_dev *g, struct gpu_ctx *c);
 static void ctx_replay_deferred(struct gpu_dev *g, struct gpu_ctx *c);
@@ -1680,13 +1743,13 @@ ctx_release(struct gpu_dev *g, struct gpu_ctx *c)
         if (__atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE))
             job_put(g, vj);
         else
-            job_err(g, vj, VGPU_RESP_ERR_UNSPEC);
+            job_fail(g, vj, VGPU_RESP_ERR_UNSPEC, GW_PENDING_LOST);
         while (c->vs.nmore != 0) {                  /* the jobs that went out in the same submit */
             vj = c->vs.more[--c->vs.nmore];
             if (__atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE))
                 job_put(g, vj);
             else
-                job_err(g, vj, VGPU_RESP_ERR_UNSPEC);
+                job_fail(g, vj, VGPU_RESP_ERR_UNSPEC, GW_PENDING_LOST);
         }
     }
     if (c->attach_job != NULL) {
@@ -1697,7 +1760,7 @@ ctx_release(struct gpu_dev *g, struct gpu_ctx *c)
         if (__atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE))
             job_put(g, j);
         else
-            job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+            job_fail(g, j, VGPU_RESP_ERR_UNSPEC, GW_PENDING_LOST);
     }
     if (c->blob.job != NULL) {
         struct gpu_job *j = c->blob.job;
@@ -1708,7 +1771,7 @@ ctx_release(struct gpu_dev *g, struct gpu_ctx *c)
         if (__atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE))
             job_put(g, j);
         else
-            job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+            job_fail(g, j, VGPU_RESP_ERR_UNSPEC, GW_PENDING_LOST);
     }
     if (c->pending_wait_ring != 0) {
         c->pending_wait_ring = 0;
@@ -1782,32 +1845,36 @@ gpu_io_err_note(struct gpu_dev *g, const char *file, unsigned line)
 #endif
 
 /* A live context is lost: the server went away, broke the protocol or timed out.  The counters move before the pending fences complete: whoever sees a
- * failed fence also sees the context lost. */
+ * failed fence also sees the context lost.  `why` (GL_*) is the kind and the call site names the rest: both go into the host line and, with every answer
+ * the context's commands fail with from now on, into the response header (dev_gpu_why.h). */
 static void
-ctx_lose(struct gpu_dev *g, struct gpu_ctx *c)
+ctx_lose_at(struct gpu_dev *g, struct gpu_ctx *c, unsigned why, const char *func, u32 line)
 {
+    u32 supp = 0;
+
     if (c->state != GC_LIVE)
         return;
+    c->lost_why = (u8)why;
+    c->lost_func = func;
+    c->lost_line = line;
+    if (gpu_why_take(g, &supp))
+#if LKL_TARGET_GPU_CTX_TRACE
+        lkl_printf("ps5: gpu ctx LOST id=%u cap=%u origin=%s:%u why=%s wire=0x%x phase=%s err=%d fences_pending=%llu live=%llu suppressed=%u\n",
+                   c->id, c->capset_id, func, line, gpu_lost_name(why), c->c.trace_cmd,
+                   c->c.trace_phase != NULL ? c->c.trace_phase : "no-wire-error", c->c.trace_error,
+                   (unsigned long long)GST_GET(g, fences_pending), (unsigned long long)GST_GET(g, ctx_live), supp);
+#else
+        lkl_printf("ps5: gpu ctx LOST id=%u cap=%u origin=%s:%u why=%s fences_pending=%llu live=%llu suppressed=%u\n",
+                   c->id, c->capset_id, func, line, gpu_lost_name(why),
+                   (unsigned long long)GST_GET(g, fences_pending), (unsigned long long)GST_GET(g, ctx_live), supp);
+#endif
     c->state = GC_LOST;
     GST_SUB(g, ctx_live, 1);
     GST_ADD(g, ctx_lost_live, 1);
     GST_ADD(g, ctx_lost, 1);
     ctx_release(g, c);
 }
-#if LKL_TARGET_GPU_CTX_TRACE
-static void
-ctx_lose_traced(struct gpu_dev *g, struct gpu_ctx *c, const char *origin, u32 line)
-{
-    if (c->state != GC_LIVE)
-        return;
-    GPU_CTX_LOGX(g, "ps5: gpu ctx LOST id=%u cap=%u origin=%s:%u wire=0x%x phase=%s err=%d live=%llu\n",
-                c->id, c->capset_id, origin, line, c->c.trace_cmd,
-                c->c.trace_phase != NULL ? c->c.trace_phase : "no-wire-error",
-                c->c.trace_error, (unsigned long long)GST_GET(g, ctx_live));
-    ctx_lose(g, c);
-}
-#define ctx_lose(g, c) ctx_lose_traced((g), (c), __func__, __LINE__)
-#endif
+#define ctx_lose(g, c, why) ctx_lose_at((g), (c), (why), __func__, __LINE__)
 
 /* CTX_DESTROY / teardown: the entry becomes free. */
 static void
@@ -1815,9 +1882,17 @@ ctx_free(struct gpu_dev *g, struct gpu_ctx *c)
 {
     if (c->state == GC_LIVE) {
         GST_SUB(g, ctx_live, 1);
+        c->lost_why = GL_DESTROYED;                 /* the commands still waiting fail with this reason */
         ctx_release(g, c);
     } else if (c->state == GC_LOST) {
         GST_SUB(g, ctx_lost_live, 1);
+        if (c->refused != 0) {                      /* the summary of what the guest kept submitting to the lost context */
+            u32 supp = 0;
+
+            if (gpu_why_take(g, &supp))
+                lkl_printf("ps5: gpu ctx destroyed id=%u cap=%u after loss lost=%s origin=%s:%u refused_submits=%u suppressed=%u\n", c->id, c->capset_id,
+                           gpu_lost_name(c->lost_why), c->lost_func != NULL ? c->lost_func : "?", c->lost_line, c->refused, supp);
+        }
     }
     dev_memset(c, 0, sizeof(*c));
     c->c.fd = -1;
@@ -2051,6 +2126,14 @@ static void
 job_err(struct gpu_dev *g, struct gpu_job *j, u32 type)
 {
     job_reply(g, j, type, NULL, 0);
+}
+
+/* An error answer with the reason the command itself failed (dev_gpu_why.h GW_*); what took the context, if it is gone, is added from the context. */
+static void
+job_fail(struct gpu_dev *g, struct gpu_job *j, u32 type, u8 why)
+{
+    j->why = why;
+    job_err(g, j, type);
 }
 
 static void
@@ -2318,7 +2401,7 @@ do_ctx_create(struct gpu_dev *g, struct gpu_job *j)
                 c->id, c->capset_id, cmd.context_init, name,
                 (unsigned long long)GST_GET(g, ctx_live));
     if (watch_arm(g, c) != 0) {
-        ctx_lose(g, c);
+        ctx_lose(g, c, GL_WATCH_ARM);
         job_err(g, j, VGPU_RESP_ERR_UNSPEC);
         return;
     }
@@ -2333,10 +2416,23 @@ lost:
         __atomic_add_fetch(&gpu_handshake_refused, 1, __ATOMIC_RELAXED);
     GPU_CTX_LOGX(g, "ps5: gpu ctx refuse id=%u init=0x%08x reason=%s name=%s err=%d\n",
                 c->id, cmd.context_init, stage, name, e);
-    GPU_CTX_LOGX(g, "ps5: gpu ctx LOST id=%u cap=%u init=0x%x origin=create/%s wire=0x%x phase=%s err=%d live=%llu\n",
-                c->id, c->capset_id, cmd.context_init, stage, c->c.trace_cmd,
+    c->lost_why = (u8)gpu_lost_from_errno(e, GL_WIRE_IO);   /* the context exists in the table as lost: every command for its id answers with this reason */
+    c->lost_func = "ctx-create";
+    c->lost_line = 0;
+#if LKL_TARGET_GPU_CTX_TRACE
+    GPU_CTX_LOGX(g, "ps5: gpu ctx LOST id=%u cap=%u init=0x%x origin=create/%s why=%s wire=0x%x phase=%s err=%d live=%llu\n",
+                c->id, c->capset_id, cmd.context_init, stage, gpu_lost_name(c->lost_why), c->c.trace_cmd,
                 c->c.trace_phase != NULL ? c->c.trace_phase : "no-wire-error",
                 e, (unsigned long long)GST_GET(g, ctx_live));
+#else
+    {
+        u32 supp = 0;
+
+        if (gpu_why_take(g, &supp))
+            lkl_printf("ps5: gpu ctx LOST id=%u cap=%u init=0x%x origin=ctx-create why=%s err=%d refused=%d live=%llu suppressed=%u\n",
+                       c->id, c->capset_id, cmd.context_init, gpu_lost_name(c->lost_why), e, refused, (unsigned long long)GST_GET(g, ctx_live), supp);
+    }
+#endif
     vt_close(g, &c->c);
     if (c->rings != NULL) {
         dev_free(c->rings);
@@ -2520,6 +2616,7 @@ submit_finish_inner(struct gpu_dev *g, struct gpu_ctx *c, int e)
     u32 n = 1 + vs->nmore, k, nf = 0;
     u8 queued[GPU_COALESCE_CAP];
     int invalid_stream;
+    const u8 submit_why = vs->why != GW_NONE ? vs->why : GW_SUBMIT_FAILED;
 
     jobs[0] = vs->job;
     for (k = 1; k < n; k++)
@@ -2532,14 +2629,15 @@ submit_finish_inner(struct gpu_dev *g, struct gpu_ctx *c, int e)
     vs->seg = NULL;
     vs->heap = 0;
     vs->resume = VSR_NONE;
+    vs->why = GW_NONE;
     invalid_stream = c->capset_id != GPU_CAPSET_ID && e == GB_EINVAL;
     if (e == GPU_VIRGL_SUBMIT_REJECTED) {
         /* A renderer decode failure is not a malformed guest stream or a
          * socket failure.  No more segments from this submission are sent. */
         if (watch_arm(g, c) != 0)
-            ctx_lose(g, c);
+            ctx_lose(g, c, GL_WATCH_ARM);
         for (k = 0; k < n; k++)
-            job_err(g, jobs[k], VGPU_RESP_ERR_INVALID_PARAMETER);
+            job_fail(g, jobs[k], VGPU_RESP_ERR_INVALID_PARAMETER, GW_STREAM_REJECTED);
         return;
     }
     if (invalid_stream) {
@@ -2553,9 +2651,9 @@ submit_finish_inner(struct gpu_dev *g, struct gpu_ctx *c, int e)
 #endif
         GST_ADD(g, malformed, 1);
         if (watch_arm(g, c) != 0)
-            ctx_lose(g, c);
+            ctx_lose(g, c, GL_WATCH_ARM);
         for (k = 0; k < n; k++)
-            job_err(g, jobs[k], VGPU_RESP_ERR_INVALID_PARAMETER);
+            job_fail(g, jobs[k], VGPU_RESP_ERR_INVALID_PARAMETER, GW_STREAM_INVALID);
         return;
     }
     if (e == 0) {
@@ -2578,17 +2676,17 @@ submit_finish_inner(struct gpu_dev *g, struct gpu_ctx *c, int e)
     if (e != 0) {
         if (e != GB_ECANCELED)
             GPU_IO_ERR(g);
-        ctx_lose(g, c);                             /* fails every pending fence, the queued jobs' included */
+        ctx_lose(g, c, gpu_lost_from_errno(e, GL_WIRE_IO));    /* fails every pending fence, the queued jobs' included */
         for (k = 0; k < n; k++)
             if (!queued[k])
-                job_err(g, jobs[k], VGPU_RESP_ERR_UNSPEC);
+                job_fail(g, jobs[k], VGPU_RESP_ERR_UNSPEC, submit_why);
         return;
     }
     if ((fenced || c->capset_id != GPU_CAPSET_ID) && watch_arm(g, c) != 0) {
-        ctx_lose(g, c);                             /* fails the queued fences; the jobs not in a ring still owe their answer */
+        ctx_lose(g, c, GL_WATCH_ARM);               /* fails the queued fences; the jobs not in a ring still owe their answer */
         for (k = 0; k < n; k++)
             if (!queued[k])
-                job_err(g, jobs[k], VGPU_RESP_ERR_UNSPEC);
+                job_fail(g, jobs[k], VGPU_RESP_ERR_UNSPEC, GW_SUBMIT_FAILED);
         return;
     }
     for (k = 0; k < n; k++)
@@ -2618,7 +2716,7 @@ ctx_reply_resumed(struct gpu_dev *g, struct gpu_ctx *c)
         if (e != 0) {
             if (e != GB_ECANCELED)
                 GPU_IO_ERR(g);
-            ctx_lose(g, c);
+            ctx_lose(g, c, gpu_lost_from_errno(e, GL_WIRE_IO));
         }
     }
     if (!vt_fixed_active(&c->c))
@@ -2949,7 +3047,7 @@ vs_status_fail(struct gpu_dev *g, struct gpu_ctx *c, const char *phase, int err)
     if (c->blob.job != NULL)
         GST_ADD(g, blob_errors, 1);
     if (c->attach_job != NULL || c->blob.job != NULL || c->pending_wait_ring != 0)
-        ctx_lose(g, c);
+        ctx_lose(g, c, gpu_lost_from_errno(err, GL_WIRE_IO));
     else
         submit_finish(g, c, err);
 }
@@ -2985,23 +3083,26 @@ do_submit(struct gpu_dev *g, struct gpu_job *j)
     if (jr(j, 0, &cmd, sizeof(cmd)) < sizeof(cmd) || cmd.size > GPU_SUBMIT_MAX || (cmd.size & 3u) != 0 ||
         (u64)sizeof(cmd) + cmd.size > j->out_bytes) {
         GST_ADD(g, malformed, 1);
-        job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
+        job_fail(g, j, VGPU_RESP_ERR_INVALID_PARAMETER, GW_BAD_SUBMIT);
         return;
     }
     c = ctx_find(g, j->hdr.ctx_id);
     if (c == NULL) {
-        job_err(g, j, VGPU_RESP_ERR_INVALID_CONTEXT_ID);
+        gpu_why_refused(g, j, NULL);
+        job_fail(g, j, VGPU_RESP_ERR_INVALID_CONTEXT_ID, GW_CTX_UNKNOWN);
         return;
     }
     if (c->state != GC_LIVE) {
-        job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+        c->refused++;
+        gpu_why_refused(g, j, c);
+        job_fail(g, j, VGPU_RESP_ERR_UNSPEC, GW_CTX_NOT_LIVE);
         return;
     }
     GPU_PF_DO(gpu_pf_context(c));
     GPU_PF_DO(if (c->capset_id == GPU_CAPSET_ID) gpu_pf_venus(j, cmd.size));
     ring = (j->hdr.flags & VGPU_FLAG_INFO_RING_IDX) ? j->hdr.ring_idx : 0;
     if (ring >= c->max_rings) {
-        job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
+        job_fail(g, j, VGPU_RESP_ERR_INVALID_PARAMETER, GW_BAD_RING);
         return;
     }
     if (c->renderer_error) {
@@ -3010,7 +3111,7 @@ do_submit(struct gpu_dev *g, struct gpu_job *j)
         if (n == 1 || (n & 1023u) == 0)
             lkl_printf("ps5: gpu virgl renderer quarantined id=%u blocked=%u consecutive=%u\n",
                        c->id, n, c->renderer_status_failures);
-        job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
+        job_fail(g, j, VGPU_RESP_ERR_INVALID_PARAMETER, GW_QUARANTINED);
         return;
     }
     if (vt_fixed_active(&c->c)) {
@@ -3074,7 +3175,7 @@ do_submit(struct gpu_dev *g, struct gpu_job *j)
                     GPU_PF_WAIT(f, GPF_WAIT_REPLAY, 0);
                 }
                 lkl_host_hlock_unlock(g->lock);
-                job_err(g, j, VGPU_RESP_ERR_OUT_OF_MEMORY);
+                job_fail(g, j, VGPU_RESP_ERR_OUT_OF_MEMORY, GW_NO_MEMORY);
                 return;
             }
             heap = 1;
@@ -3116,9 +3217,9 @@ do_submit(struct gpu_dev *g, struct gpu_job *j)
         GST_ADD(g, malformed, 1);
         if (heap)
             dev_free(seg);
-        job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
+        job_fail(g, j, VGPU_RESP_ERR_INVALID_PARAMETER, GW_BAD_SUBMIT);
         while (vs->nmore != 0)
-            job_err(g, vs->more[--vs->nmore], VGPU_RESP_ERR_INVALID_PARAMETER);
+            job_fail(g, vs->more[--vs->nmore], VGPU_RESP_ERR_INVALID_PARAMETER, GW_BAD_SUBMIT);
         return;
     }
     r = &c->rings[ring];
@@ -3151,6 +3252,7 @@ do_submit(struct gpu_dev *g, struct gpu_job *j)
         e = vt_sync_create_start(g, &c->c);
         GPU_PF_DO(c->c.pf_job = 0);
         if (e != 0) {
+            vs->why = GW_SYNC_CREATE;
             submit_finish(g, c, e);
             return;
         }
@@ -3480,7 +3582,7 @@ blob_status_step(struct gpu_dev *g, struct gpu_ctx *c)
                      c->id, r->id, (unsigned long long)r->size, r->flags, reply.peer_errno);
         gpu_res_put(g, r);
         if (watch_arm(g, c) != 0)
-            ctx_lose(g, c);
+            ctx_lose(g, c, GL_WATCH_ARM);
         job_err(g, j, reply.peer_errno == GB_ENOMEM ? VGPU_RESP_ERR_OUT_OF_MEMORY : VGPU_RESP_ERR_INVALID_PARAMETER);
         ctx_reply_resumed(g, c);
         return;
@@ -3502,7 +3604,7 @@ blob_status_step(struct gpu_dev *g, struct gpu_ctx *c)
             vt_fd_close(g, reply.fd);
             gpu_res_put(g, r);
             if (vt_res_unref(g, &c->c, reply.res_id) != 0 || watch_arm(g, c) != 0)
-                ctx_lose(g, c);
+                ctx_lose(g, c, GL_BLOB);
             job_err(g, j, VGPU_RESP_ERR_UNSPEC);
             ctx_reply_resumed(g, c);
             return;
@@ -3527,7 +3629,7 @@ blob_status_step(struct gpu_dev *g, struct gpu_ctx *c)
     gpu_pk64(&gpu_gx.pk_bytes, GST_GET(g, blob_bytes_live));
     HV_ADD(g, r);
     if (watch_arm(g, c) != 0) {
-        ctx_lose(g, c);                             /* the blob itself stays: it is valid but stale */
+        ctx_lose(g, c, GL_WATCH_ARM);               /* the blob itself stays: it is valid but stale */
     }
     if (c->blob.report) {
         u32 ids[2] = { reply.res_id, 0 };
@@ -3662,12 +3764,12 @@ do_res_unref(struct gpu_dev *g, struct gpu_job *j)
             GST_ADD(g, import_unrefs, 1);
             watch_pause(g, ic);
             if (vt_res_unref(g, &ic->c, r->srv_id) != 0 || watch_arm(g, ic) != 0)
-                ctx_lose(g, ic);
+                ctx_lose(g, ic, GL_BLOB);
         }
     }
     c = res_owner(g, r);
     if (c != NULL && vt_res_unref(g, &c->c, r->srv_id) != 0)
-        ctx_lose(g, c);                             /* the connection is gone: the server dropped the resource with it */
+        ctx_lose(g, c, GL_BLOB);                    /* the connection is gone: the server dropped the resource with it */
     res_free(g, r);
     GST_ADD(g, blobs_unref, 1);
     job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
@@ -3767,7 +3869,7 @@ do_attach(struct gpu_dev *g, struct gpu_job *j, int attach)
             GST_SUB(g, imports_live, 1);
             GST_ADD(g, import_unrefs, 1);
             if (e != 0 || watch_arm(g, c) != 0)
-                ctx_lose(g, c);
+                ctx_lose(g, c, GL_BLOB);
             job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
             return;
         }
@@ -3783,12 +3885,12 @@ do_attach(struct gpu_dev *g, struct gpu_job *j, int attach)
             if (e != GB_ECANCELED)
                 GPU_IO_ERR(g);
             GST_ADD(g, import_errors, 1);
-            ctx_lose(g, c);
+            ctx_lose(g, c, gpu_lost_from_errno(e, GL_BLOB));
             job_err(g, j, VGPU_RESP_ERR_UNSPEC);
             return;
         }
         if (watch_arm(g, c) != 0)
-            ctx_lose(g, c);
+            ctx_lose(g, c, GL_WATCH_ARM);
         if (status != 0) {
             GST_ADD(g, import_errors, 1);
             job_err(g, j, status == (u32)GB_ENOMEM ? VGPU_RESP_ERR_OUT_OF_MEMORY : VGPU_RESP_ERR_INVALID_RESOURCE_ID);
@@ -4181,7 +4283,7 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
 
         __atomic_store_n(&g->kq_broken, 1, __ATOMIC_RELEASE);
         for (i = 0; i < GPU_CTX_TABLE; i++)
-            ctx_lose(g, &g->ctx[i]);
+            ctx_lose(g, &g->ctx[i], GL_POLLER_BROKEN);
         return;
     }
     if (slot >= GPU_CTX_TABLE || g->ctx[slot].state != GC_LIVE) {
@@ -4200,7 +4302,7 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
         if (broken || (eof && ev->data <= 0)) {     /* EOF with nothing to read: the server dropped its end without signalling */
             GST_ADD(g, doorbell_eof, 1);
             VT_TRACE_FAIL(&c->c, "event/doorbell-EOF", GB_ECONNRESET);
-            ctx_lose(g, c);
+            ctx_lose(g, c, GL_DOORBELL_EOF);
             return;
         }
         GST_ADD(g, doorbells_fired, 1);
@@ -4230,7 +4332,7 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
             if (e != 0) {
                 if (e != GB_ECANCELED)
                     GPU_IO_ERR(g);
-                ctx_lose(g, c);
+                ctx_lose(g, c, gpu_lost_from_errno(e, GL_WIRE_IO));
             }
         }
         return;
@@ -4266,7 +4368,7 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
                 } else if (e != 0) {
                     vs_status_fail(g, c, "fence/reply", e);
                 } else if (watch_arm(g, c) != 0) {
-                    ctx_lose(g, c);
+                    ctx_lose(g, c, GL_WATCH_ARM);
                 } else {
                     ctx_reply_resumed(g, c);
                 }
@@ -4281,7 +4383,7 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
             GPU_IO_ERR(g);               /* data nobody asked for: a protocol violation */
         VT_TRACE_FAIL(&c->c, broken || eof ? "event/socket-EOF" : "event/unexpected-bytes",
                       broken || eof ? GB_ECONNRESET : GB_EPROTO);
-        ctx_lose(g, c);
+        ctx_lose(g, c, broken || eof ? GL_SOCKET_EOF : GL_PROTOCOL);
         return;
     }
     GST_ADD(g, stale_events, 1);

@@ -67,7 +67,7 @@ virgl_anchor_drop(struct gpu_dev *g)
     virgl_backing_stats(g);
     for (i = 0; i < GPU_CTX_TABLE; i++)
         if (g->ctx[i].state == GC_LIVE && g->ctx[i].capset_id != GPU_CAPSET_ID)
-            ctx_lose(g, &g->ctx[i]);
+            ctx_lose(g, &g->ctx[i], GL_RENDERER_RESET);
     for (i = 0; i < GPU_RES_MAX; i++)
         if (g->res[i].state != GR_FREE && g->res[i].kind == GRK_3D &&
             g->res[i].id == g->sc.bound) {
@@ -499,7 +499,7 @@ retire_io(struct gpu_dev *g, struct gpu_ctx *c, int e)
         VT_TRACE_FAIL(vc, "event/retirement-proof", e);
         GPU_IO_ERR(g);
         if (c != NULL)
-            ctx_lose(g, c);
+            ctx_lose(g, c, GL_RETIRE_PROOF);
         else
             virgl_anchor_drop(g);
     } else if (!vt_fixed_active(vc)) {
@@ -1388,14 +1388,14 @@ virgl_attach_finish(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c,
     u32 slot = ctx_slot(g, c);
 
     if (r == NULL) {
-        ctx_lose(g, c);
+        ctx_lose(g, c, GL_ATTACH);
         job_err(g, j, VGPU_RESP_ERR_UNSPEC);
         return;
     }
     GPU_RT(e != 0 || status != 0 ? 'f' : 'A', c->id, r->id, e != 0 ? (u32)e : status);
     if (e != 0 || watch_arm(g, c) != 0) {
         GPU_IO_ERR(g);
-        ctx_lose(g, c);
+        ctx_lose(g, c, gpu_lost_from_errno(e, GL_WATCH_ARM));
         job_err(g, j, VGPU_RESP_ERR_UNSPEC);
         return;
     }
@@ -1585,13 +1585,13 @@ virgl_transfer(struct gpu_dev *g, struct gpu_job *j, int readback)
     e = virgl_layout_get(g, &c->c, r, &cmd, &layout);
     if (e != 0) {
         GPU_IO_ERR(g);
-        ctx_lose(g, c);
+        ctx_lose(g, c, GL_TRANSFER);
         job_err(g, j, VGPU_RESP_ERR_UNSPEC);
         return;
     }
     if (!virgl_layout_ok(r, &cmd, &layout, r->backing_bytes)) {
         if (watch_arm(g, c) != 0) {
-            ctx_lose(g, c);
+            ctx_lose(g, c, GL_WATCH_ARM);
             job_err(g, j, VGPU_RESP_ERR_UNSPEC);
         } else {
             GST_ADD(g, malformed, 1);
@@ -1603,13 +1603,13 @@ virgl_transfer(struct gpu_dev *g, struct gpu_job *j, int readback)
         e = virgl_transfer_large(g, c, r, &cmd, &layout, readback);
         if (e == GB_EINVAL || e == GB_ENOMEM) {
             if (watch_arm(g, c) != 0)
-                ctx_lose(g, c);
+                ctx_lose(g, c, GL_WATCH_ARM);
             job_err(g, j, e == GB_ENOMEM ? VGPU_RESP_ERR_OUT_OF_MEMORY :
                     VGPU_RESP_ERR_INVALID_PARAMETER);
             return;
         }
         if (e != 0 || watch_arm(g, c) != 0) {
-            ctx_lose(g, c);
+            ctx_lose(g, c, gpu_lost_from_errno(e, GL_WATCH_ARM));
             job_err(g, j, VGPU_RESP_ERR_UNSPEC);
             return;
         }
@@ -1620,7 +1620,7 @@ virgl_transfer(struct gpu_dev *g, struct gpu_job *j, int readback)
     data = dev_alloc(bytes);
     if (data == NULL) {
         if (watch_arm(g, c) != 0) {
-            ctx_lose(g, c);
+            ctx_lose(g, c, GL_WATCH_ARM);
             job_err(g, j, VGPU_RESP_ERR_UNSPEC);
         } else {
             job_err(g, j, VGPU_RESP_ERR_OUT_OF_MEMORY);
@@ -1630,7 +1630,7 @@ virgl_transfer(struct gpu_dev *g, struct gpu_job *j, int readback)
     if (!readback && sc_backing_copy(r, cmd.offset, data, bytes, 0) != 0) {
         dev_free(data);
         if (watch_arm(g, c) != 0)
-            ctx_lose(g, c);
+            ctx_lose(g, c, GL_WATCH_ARM);
         job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
         return;
     }
@@ -1656,7 +1656,7 @@ virgl_transfer(struct gpu_dev *g, struct gpu_job *j, int readback)
     }
     if (e != 0 || watch_arm(g, c) != 0) {
         GPU_IO_ERR(g);
-        ctx_lose(g, c);
+        ctx_lose(g, c, gpu_lost_from_errno(e, GL_WATCH_ARM));
         job_err(g, j, VGPU_RESP_ERR_UNSPEC);
         return;
     }
@@ -1773,7 +1773,7 @@ gpu_virgl_scanout_export_blob(struct gpu_dev *g, struct gpu_res *r,
     if (e == 0 || local)
         e = watch_arm(g, c);
     if (e != 0) {
-        ctx_lose(g, c);
+        ctx_lose(g, c, gpu_lost_from_errno(e, GL_SCANOUT));
         return e;
     }
     if (local) {
@@ -1809,7 +1809,7 @@ gpu_virgl_scanout_release_blob(struct gpu_dev *g, u32 slot, u32 gen, u64 handle)
             /* Never discard a pinned image silently: closing this owner
              * connection disowns all its tickets on the gpud side. */
             GPU_CTX_LOGX(g, "ps5: gpu Venus scanout release queue full; losing ctx=%u\n", c->id);
-            ctx_lose(g, c);
+            ctx_lose(g, c, GL_SCANOUT_QUEUE);
         }
         return;
     }
@@ -1818,7 +1818,7 @@ gpu_virgl_scanout_release_blob(struct gpu_dev *g, u32 slot, u32 gen, u64 handle)
     if (e == 0 || e == GB_E2BIG)                    /* a local refusal sent nothing: the connection (and the ticket, until it closes) stays */
         e = watch_arm(g, c);
     if (e != 0)
-        ctx_lose(g, c);
+        ctx_lose(g, c, gpu_lost_from_errno(e, GL_SCANOUT));
 }
 
 int

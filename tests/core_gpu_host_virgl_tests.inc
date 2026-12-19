@@ -2069,6 +2069,7 @@ static void test_virgl_stream_status_abort(void)
     release0 = srv_count(-1, 0x108);
     srv_misbehave(MB_RENDERER_REJECT, 24, 1);
     CHECK(c_submit(65, 0, 0, words, sizeof(words)) == VR_BAD_PARAM);
+    CHECK(g_last_hdr.pad[0] == 7 && g_last_hdr.pad[1] == 0);                 /* GW_STREAM_REJECTED: the renderer refused the stream, the context lives */
     CHECK(srv_count(-1, 24) == (int)p0 + 1 && srv_count(-1, 0x106) == (int)push0 &&
           srv_count(-1, 0x108) == (int)release0 && gs().ctx_lost == 0);
     CHECK(c_ctx_destroy(65) == VR_OK);

@@ -319,9 +319,12 @@ void virtio_gpu_dequeue_ctrl_func(struct work_struct *work)
 			if (le32_to_cpu(resp->type) >= VIRTIO_GPU_RESP_ERR_UNSPEC) {
 				struct virtio_gpu_ctrl_hdr *cmd;
 				cmd = virtio_gpu_vbuf_ctrl_hdr(entry);
-				DRM_ERROR_RATELIMITED("response 0x%x (command 0x%x) from pid %d (%.16s)\n",
+				virtio_gpu_resp_err_note(&virtio_gpu_diag.resp_errs, le32_to_cpu(resp->type), le32_to_cpu(cmd->type),
+							 resp->padding[0], resp->padding[1], entry->pid);
+				DRM_ERROR_RATELIMITED("response 0x%x (command 0x%x) from pid %d (%.16s) why=%s lost=%s\n",
 						      le32_to_cpu(resp->type),
-						      le32_to_cpu(cmd->type), entry->pid, entry->comm);
+						      le32_to_cpu(cmd->type), entry->pid, entry->comm,
+						      virtio_gpu_why_name(resp->padding[0]), virtio_gpu_lost_name(resp->padding[1]));
 			} else
 				DRM_DEBUG("response 0x%x\n", le32_to_cpu(resp->type));
 		}

@@ -283,6 +283,8 @@ void virtio_gpu_diag_ring_wait_end(atomic_t *waiters, u64 start_ns)
  *   ps5: vgpu fences live=N oldest_ms=M flip_live=N flip_oldest_ms=M emitted=N age_max_ms=M gem live=N mib=M created=N freed=N ctrlq free=F/NUM waiters=W waits=N cursorq waiters=W waits=N wait_max_ms=M
  * followed by the same-period line of the pinned guest memory by object kind (virtgpu_gemkind.h; the sum of the non-dumb kinds is the guest's Unevictable and the host's backing_live):
  *   ps5: vgpu kinds n/KiB/bigKiB blob=n/K/K virgl=n/K/K res2d=n/K/K dumb=n/K/K cold virgl=n/K/K res2d=n/K/K   (cold = never the target of a TRANSFER_TO_HOST / FROM_HOST)
+ * and, when the device failed a command since the last line, the error ledger with the reason the core wrote into the response header (virtgpu_why.h):
+ *   ps5: vgpu resp-err n=N lost_ctx=M last resp=0x1200 cmd=0x207 why=ctx-not-live lost=server-eof pid=P
  */
 void virtio_gpu_diag_line(struct virtio_gpu_device *vgdev, bool force)
 {
@@ -322,9 +324,11 @@ void virtio_gpu_diag_line(struct virtio_gpu_device *vgdev, bool force)
 		atomic64_read(&d->ring_wait_max_ns) / NSEC_PER_MSEC);
 
 	{
-		char kinds[256];
+		char kinds[256], errs[192];
 
 		virtio_gpu_gem_kinds_line(&d->kinds, kinds, sizeof(kinds));
 		pr_info("%s\n", kinds);
+		if (virtio_gpu_resp_err_line(&d->resp_errs, errs, sizeof(errs)))
+			pr_info("%s\n", errs);
 	}
 }

@@ -234,6 +234,7 @@ u64 dev_virtio_pf_job(const struct dev_vreq *req, u64 *vq_key, u64 *metadata_win
 #define VGPU_RESP_ERR_INVALID_RESOURCE_ID 0x1203u
 #define VGPU_RESP_ERR_INVALID_CONTEXT_ID  0x1204u
 #define VGPU_RESP_ERR_INVALID_PARAMETER   0x1205u
+#include "dev_gpu_why.h"      /* the reason an error answer carries in the response header's padding[0] / padding[1] */
 #define VGPU_FLAG_FENCE              0x1u
 #define VGPU_FLAG_INFO_RING_IDX      0x2u
 #define VGPU_BLOB_MEM_GUEST          1u
@@ -614,6 +615,7 @@ struct gpu_job {
     u32 resp_type;                  /* the response a PENDING fence completes with (and its payload, at most 16 bytes) */
     u32 plen;
     u8 payload[16];
+    u8 why, why_lost;               /* GW_* / GL_* of an error answer: written to the response header's padding[0] / padding[1] */
     /* scanout pipeline (dev_gpu_scanout.c) */
     int cursor;                     /* a cursorq request: no response, used length 0 */
     struct gpu_job *snext;          /* the flush pipeline FIFO (waiting / in flight) */
@@ -768,6 +770,7 @@ struct gpu_vsub {
     u32 pos, sent_bytes;
     u32 skip_bytes;                 /* VSR_AFTER_SKIP: the bytes of the skipped transfer command the `sent` cursor still has to step over */
     u32 resume;                     /* VSR_*: where the stream goes on after the pending status */
+    u8 why;                         /* GW_*: the reason a failed submit reports when it is not the generic GW_SUBMIT_FAILED (0 = generic) */
 #if LKL_TARGET_GPU_PIPE
     u64 pp_sent;                    /* LKL_GPU_PIPE: gpu_now_ns() when the stream's last send went out and its status became pending (0 = none) */
 #endif
@@ -813,6 +816,10 @@ struct gpu_ctx {
 #if LKL_TARGET_GPU_CTX_TRACE
     u32 trace_stream_invalid;
 #endif
+    u8 lost_why;                    /* GL_*: why the context is not LIVE (GC_LOST), or GL_DESTROYED while it is being destroyed */
+    u32 lost_line;                  /* the ctx_lose() call site that took it (with lost_func): the cause the GL_* class does not tell */
+    const char *lost_func;
+    u32 refused;                    /* SUBMIT_3D refused because the context is not live */
 };
 enum { GR_FREE = 0, GR_CREATED = 1, GR_MAPPED = 2 };
 enum { GRK_BLOB = 0, GRK_2D = 1, GRK_3D = 2 };
@@ -1056,6 +1063,8 @@ struct gpu_dev {
     u32 *res_free;                  /* [GPU_RES_MAX]: stack of free resource indices */
     u32 res_nfree;
     u32 trace_wlines, trace_xlines; /* K3: window-class and exempt-class (ctx LOST / destroy / refuse) line budgets; trace_lines is the general class */
+    u64 why_win_ms;                 /* the context-loss / refused-submit log budget: 8 lines per 10 s window, the rest counted into why_supp and printed with the next line */
+    u32 why_win_n, why_supp;
 #if LKL_TARGET_GPU_CTX_TRACE
     u32 trace_lines;
     u64 trace_window_ms;

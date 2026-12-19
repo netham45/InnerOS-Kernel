@@ -876,6 +876,7 @@ static void test_lost(void)
     struct vreq a[6];
     u32 used;
     int i, ph;
+    struct vh h;
     struct lkl_gpu_stats st;
 
     for (ph = 0; ph < 3; ph++) {
@@ -899,6 +900,8 @@ static void test_lost(void)
         for (i = 0; i < 5; i++) {
             CHECK(vg_wait(&a[i], &used, 5000) == 0);
             CHECK(expect_fence(&a[i], VR_UNSPEC, 10 + (u64)i, 1, (u32)(i < 3 ? 0 : 1)));     /* pending fences complete with ERR_UNSPEC, fence echoed */
+            resp_hdr(&a[i], &h);
+            CHECK(h.pad[0] == 12 && (ph == 2 ? h.pad[1] == 17 : (h.pad[1] == 8 || h.pad[1] == 9)));  /* GW_FENCE_LOST; the context was destroyed (GL_DESTROYED) / the doorbell or the socket hit EOF */
         }
         CHECK(!vq_done(0, a[5].head));                                                    /* context 2 is unaffected */
         st = gs();
@@ -907,10 +910,13 @@ static void test_lost(void)
             CHECK(st.ctx_lost == 1 && st.ctx_lost_live == 1 && st.doorbell_eof + st.socket_eof >= 1);
             CHECK(ph == 1 || st.doorbell_eof + st.socket_eof >= 1);
             CHECK(c_submit(1, 0, 0, "abcd", 4) == VR_UNSPEC);                             /* later commands fail at once */
+            CHECK(g_last_hdr.pad[0] == 3 && (g_last_hdr.pad[1] == 8 || g_last_hdr.pad[1] == 9));    /* GW_CTX_NOT_LIVE, and why it is gone */
             CHECK(c_blob(1, 8, 2, 3, 1, 4096, 0) == VR_UNSPEC);
             CHECK(c_ctx_destroy(1) == VR_OK);
+            CHECK(c_submit(1, 0, 0, "abcd", 4) == VR_BAD_CTX && g_last_hdr.pad[0] == 2 && g_last_hdr.pad[1] == 0);    /* GW_CTX_UNKNOWN */
         } else {
             CHECK(st.ctx_lost == 0 && st.ctx_destroyed == 1);
+            CHECK(c_submit(1, 0, 0, "abcd", 4) == VR_BAD_CTX && g_last_hdr.pad[0] == 2 && g_last_hdr.pad[1] == 0);
         }
         CHECK(WAIT_STAT32(native_fds, 4, 3000));                                          /* dir, kq, context 2's socket and doorbell: context 1's are closed */
         srv_signal(2, 1, 1);
@@ -921,6 +927,99 @@ static void test_lost(void)
         gpu_down();
         check_baseline("lost");
     }
+}
+
+/* The lines the device printed (lkl_printf): how many carry `needle`. */
+static int why_log_count(const char *needle)
+{
+    lkl_u64 cur = 0;
+    lkl_u32 lost = 0, n;
+    size_t have = 0, cap = 1u << 20;
+    char *buf = malloc(cap), *p;
+    int hits = 0;
+
+    while (buf != NULL && have + 65536u < cap && (n = lkl_host_log_read(&cur, buf + have, 65536u, &lost)) != 0)
+        have += n;
+    if (buf != NULL) {
+        buf[have] = 0;
+        for (p = strstr(buf, needle); p != NULL; p = strstr(p + 1, needle))
+            hits++;
+    }
+    free(buf);
+    return hits;
+}
+
+/* Every way a SUBMIT_3D fails names its reason in the response header (padding[0] why the command failed, padding[1] why the context is gone; dev_gpu_why.h, the numbers are the wire contract
+ * with the guest driver), and a lost context says so once in the log, however many submits the guest keeps sending it. */
+static void test_why(void)
+{
+    int i;
+    struct lkl_gpu_stats st;
+    u32 lost_kind;
+
+    srv_reset();
+    CHECK(gpu_up(&GC_DEFAULT) == 0);
+    CHECK(c_ctx_create(6001, 4) == VR_OK);
+    CHECK(c_submit(77, 0, 0, "abcd", 4) == VR_BAD_CTX && g_last_hdr.pad[0] == 2 && g_last_hdr.pad[1] == 0);          /* GW_CTX_UNKNOWN */
+    {                                                                                                              /* GW_BAD_SUBMIT: the size is not a multiple of 4 */
+        struct vreq r = c_submit_post(6001, 0, 0, 0, "abc", 3, 3, 1);
+        u32 used;
+        struct vh h;
+
+        CHECK(vg_wait(&r, &used, 4000) == 0);
+        resp_hdr(&r, &h);
+        CHECK(resp_type(&r) == VR_BAD_PARAM && h.pad[0] == 1 && h.pad[1] == 0);
+    }
+    CHECK(c_submit(6001, 255, VF_RING, "abcd", 4) == VR_BAD_PARAM && g_last_hdr.pad[0] == 4 && g_last_hdr.pad[1] == 0);   /* GW_BAD_RING */
+    CHECK(c_submit(6001, 0, 0, "abcd", 4) == VR_OK && g_last_hdr.pad[0] == 0 && g_last_hdr.pad[1] == 0);               /* an answer that is not an error carries no reason */
+    CHECK(why_log_count("ps5: gpu ctx LOST id=6001 ") == 0);
+    srv_kill_conn(1);
+    CHECK(WAIT_STAT(ctx_lost, 1, 4000));
+    CHECK(why_log_count("ps5: gpu ctx LOST id=6001 ") == 1);
+    CHECK(why_log_count("ps5: gpu ctx LOST id=6001 cap=4 origin=") == 1);
+    for (i = 0; i < 12; i++) {
+        CHECK(c_submit(6001, 0, 0, "abcd", 4) == VR_UNSPEC);
+        CHECK(g_last_hdr.pad[0] == 3);                                                                              /* GW_CTX_NOT_LIVE */
+        lost_kind = g_last_hdr.pad[1];
+        CHECK(lost_kind == 8 || lost_kind == 9 || lost_kind == 1);                                                   /* doorbell EOF, socket EOF or the server closing */
+    }
+    {   /* 12 refused submits: the 1st, 2nd, 4th and 8th are logged, not all of them */
+        int n = why_log_count("ps5: gpu SUBMIT_3D refused ctx=6001 why=ctx-not-live lost=");
+
+        CHECK(n == 4);
+    }
+    CHECK(c_ctx_destroy(6001) == VR_OK);
+    CHECK(why_log_count("ps5: gpu ctx destroyed id=6001 cap=4 after loss lost=") == 1);
+    CHECK(why_log_count("refused_submits=12 ") == 1);
+    CHECK(c_submit(6001, 0, 0, "abcd", 4) == VR_BAD_CTX && g_last_hdr.pad[0] == 2);
+    st = gs();
+    CHECK(st.ctx_lost == 1 && st.ctx_live == 0);
+    gpu_down();
+    check_baseline("why");
+}
+
+/* A storm of lost contexts (the renderer connection restarting takes every virgl context with it) prints a bounded number of lines, not one per context; every loss is still counted. */
+static void test_why_storm(void)
+{
+    int i;
+    struct lkl_gpu_stats st;
+    struct gcfg gc = GC_DEFAULT;
+
+    gc.max_ctx = 16;
+    srv_reset();
+    CHECK(gpu_up(&gc) == 0);
+    for (i = 0; i < 12; i++)
+        CHECK(c_ctx_create(6201u + (u32)i, 4) == VR_OK);
+    for (i = 1; i <= 12; i++)
+        srv_kill_conn(i);
+    CHECK(WAIT_STAT(ctx_lost, 12, 6000));
+    st = gs();
+    CHECK(st.ctx_lost == 12 && st.ctx_lost_live == 12);
+    CHECK(why_log_count("ps5: gpu ctx LOST id=62") == 8);                       /* GPU_WHY_LINES per window */
+    for (i = 0; i < 12; i++)
+        CHECK(c_ctx_destroy(6201u + (u32)i) == VR_OK);
+    gpu_down();
+    check_baseline("why-storm");
 }
 
 /* the doorbell and the hangup arrive together: a pipe with data and EOF is "readable" (the fence completes), never LOST by itself */
@@ -1611,6 +1710,8 @@ static void test_server_fails(void)
         st = gs();
         CHECK(st.fences_pending == 0);
         CHECK(c_submit(1, 0, 0, "abcd", 4) == VR_UNSPEC);
+        /* the answer names the context's death: the server closing the connection (died, or closed mid-reply) is server-eof, every other misbehaviour is a protocol break */
+        CHECK(g_last_hdr.pad[0] == 3 && g_last_hdr.pad[1] == ((t[i].kind == MB_DIE || t[i].kind == MB_SHORT_THEN_CLOSE) ? 1 : 3));
         CHECK(c_ctx_destroy(1) == VR_OK);
         srv_misbehave(0, 0, 0);
         CHECK(c_ctx_create(2, 4) == VR_OK && c_ctx_destroy(2) == VR_OK);                        /* the device recovers */
