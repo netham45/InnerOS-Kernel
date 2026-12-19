@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config INNERHOSTFS_FS
+	bool "innerhostfs: the host's file tree"
+	depends on LKL
+	default y
+	help
+	  A filesystem whose files are the host's: `mount -t innerhostfs none /mnt/host
+	  [-o write,root=/path,uid=N,gid=N]`.  Every inode and directory operation is a
+	  host op the host backend implements (docs/HOST_FS.md).  Read-only unless
+	  mounted with the `write` option (or a VFS rw that the mount tool passes on).
+
+config BINFMT_HOST
+	bool "binfmt_host: run the host's own programs"
+	depends on LKL && INNERHOSTFS_FS
+	default y
+	help
+	  Built-in binary format handler for files of innerhostfs that the host
+	  backend recognises as host programs.  Instead of mapping them into Linux,
+	  the program is started on the host and the process that called execve
+	  becomes a stand-in that waits for it and exits with its status.
