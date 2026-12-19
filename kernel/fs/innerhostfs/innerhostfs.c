@@ -93,7 +93,10 @@ static char *ihfs_dentry_path(struct dentry *dentry)
 		return NULL;
 	}
 	/* dentry_path_raw() put the path at the END of the buffer: shift it into place behind the root, memmove handles the overlap. */
-	memmove(name + rl, p, pl + 1);
+	if (pl)
+		memmove(name + rl, p, pl + 1);
+	else
+		name[rl] = 0;			/* the mount's root: p is "/", which must not follow the root */
 	memcpy(name, sbi->root, rl);
 	if (rl + pl == 0) {
 		name[0] = '/';

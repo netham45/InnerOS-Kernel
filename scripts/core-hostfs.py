@@ -70,11 +70,17 @@ class HostFs(base.Smoke):
 
 def hostfs(q):
     def prep():
+        # the sealed bundle carries the controller sources of the blob's build: the working tree's lklctl / helper are newer when only they changed
+        q.invoke('hf-resync-controller', 'sync', 'tools/lklctl', limit=300)
+        q.vm('hf-rebuild-controller', 'cd /home/builder/lkl-kernel/tools/lklctl && chown -R builder . && su -m builder -c "make clean all" 2>&1 | tail -5', 300)
         q.vm('hf-prep-share', f'rm -rf {SHARE} && mkdir -p {SHARE}/sub {SHARE}/bin && echo alpha > {SHARE}/a.txt && echo beta > {SHARE}/sub/b.txt && '
              f'ln -s a.txt {SHARE}/link && head -c 200000 /dev/urandom > {SHARE}/big.bin && sha256 -q {SHARE}/big.bin > /root/big.sha')
         q.vm('hf-prep-program', f"cat > /root/hx.c <<'EOF'\n{HX_C}\nEOF\ncc -O1 -o {SHARE}/bin/hx /root/hx.c && file {SHARE}/bin/hx | grep -q FreeBSD")
-        q.vm('hf-prep-helper', 'make -C /home/builder/lkl-kernel/tools/lklctl hostexecd 2>&1 | tail -3; '
-             'pkill hostexecd; /home/builder/lkl-kernel/tools/lklctl/hostexecd -s /var/run/lkl-hostexecd.sock; sleep 1; test -S /var/run/lkl-hostexecd.sock')
+        # FreeBSD's timeout(1) (the harness wraps every command in it) is a process reaper: it waits for every descendant, daemonized or not.  The helper must be started by sshd.
+        q.vm('hf-prep-helper', 'make -C /home/builder/lkl-kernel/tools/lklctl hostexecd 2>&1 | tail -3; pkill hostexecd; rm -f /var/run/lkl-hostexecd.sock; '
+             'mkdir -p /root/.ssh && chmod 700 /root/.ssh && { test -f /root/.ssh/hx_key || { ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/hx_key && cat /root/.ssh/hx_key.pub >> /root/.ssh/authorized_keys; }; } && '
+             'ssh -n -p 2200 -i /root/.ssh/hx_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes 127.0.0.1 '
+             '"daemon -f /home/builder/lkl-kernel/tools/lklctl/hostexecd -f -s /var/run/lkl-hostexecd.sock" && sleep 1 && test -S /var/run/lkl-hostexecd.sock && pgrep -l hostexecd', 120)
     q.gate('hf-prep', prep)
 
     def info():
@@ -128,8 +134,9 @@ def hostfs(q):
         q.sh('hf-rw-umount', 'umount /mnt/host')
         out = q.sh('hf-remount', f'mount -t innerhostfs none /mnt/host -o root={SHARE} && mount -o remount,rw /mnt/host && touch /mnt/host/rem && rm /mnt/host/rem && echo remount-ok; umount /mnt/host')
         q.check('hf-remount-rw', 'remount-ok' in out, out)
-        out = q.sh('hf-confine', f'mount -t innerhostfs none /mnt/host -o root={SHARE}/sub; ls /mnt/host; cat /mnt/host/b.txt; ls /mnt/host/.. | head -1 >/dev/null; umount /mnt/host')
-        q.check('hf-root-option', 'b.txt' in out and 'beta' in out and 'a.txt' not in out, out)
+        out = q.sh('hf-confine', f'mount -t innerhostfs none /mnt/host -o root={SHARE}/sub; echo L1; ls -la /mnt/host; echo L2; ls -a /mnt/host 2>&1; echo L3; cat /mnt/host/b.txt; '
+                   f'echo L4; stat -c "%n %F %s" /mnt/host /mnt/host/b.txt; echo L5; ls /mnt/host/.. | tr "\\n" " "; umount /mnt/host')
+        q.check('hf-root-option', re.search(r'^b\.txt$', out, re.M) is not None and 'beta' in out and 'a.txt' not in out, out)
     q.gate('hf-mount-rw', mount_rw)
 
     def exec_():

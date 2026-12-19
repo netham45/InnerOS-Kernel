@@ -269,6 +269,7 @@ main(int argc, char **argv)
 	int foreground = 0, ch, ls;
 	struct sockaddr_un sun;
 
+	closefrom(3);				/* a launcher's inherited descriptors must not keep its session open behind us */
 	while ((ch = getopt(argc, argv, "fs:")) != -1) {
 		if (ch == 'f')
 			foreground = 1;

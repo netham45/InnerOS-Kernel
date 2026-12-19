@@ -91,7 +91,16 @@ The loader family is `ELFLDR`.
 * `tests/core_host_fs_host.py` (plain, `--smp`, `--tsan`, `--asan` on kvmhost): the core layer against a real temporary directory with a libc test backend: confinement, errno
   translation, vector reads / writes, resumable directory reads, read-only backend, ctl ops, the ELF probes of **both** platforms (the functions the backends call), the program
   life cycle and the one-family rule.  552 checks, all pass.
-* `scripts/core-hostfs.py`: end to end in the FreeBSD VM (tier 14) with the real guest kernel; its result is recorded in the final report of the work, not here.
+* `scripts/core-hostfs.py` (FreeBSD 14.4 VM on kvmhost, real guest kernel with the Ubuntu rootfs, test blob built from this tree; run 9, exit 0, every `hf-*` gate passed):
+  info (FreeBSD backend present, writable, SPAWN family, caps OUTPUT|STATUS); read-only mount (`ls -la`, `cat`, `find`, `cp` of a 200 KB file with matching sha256, `readlink`, owner 0/0,
+  `touch`/`echo >`/`mkdir`/`rm`/`mv`/`ln -s`/`truncate`/`cp` all `Read-only file system`, nothing created on the host); `-o rw,write` mount (create, append, `cp` in with matching sha256,
+  `mkdir`, `mv`, `ln -s`, `truncate`, `rm`, `rmdir`; the FreeBSD side sees every change and the guest sees host-side changes at once; `File exists` / `No such file or directory` /
+  `Directory not empty` errnos; `mount -o remount,rw`; `root=` confinement); host programs (a FreeBSD C program from the mounted tree: stdout and stderr relayed, exit status 7 is the guest
+  process's, args and a pipe work, `/bin/echo`; a Linux ELF copied onto the same mount still runs as a Linux program (`/bin/true`, `/bin/false` statuses 0 and 1); `kill -9` of the stand-in
+  ends it with 137 and the helper's `posix_spawn`ed program is gone; start / exit counters); one loader family (a declaration of another family is `EBUSY`; the same family keeps running).
+  Two bugs the run found and this tree fixes: the path of a mount's root dentry carried a stray `/` and no NUL (an empty listing of `root=` mounts), and the spawn helper inherited its
+  launcher's descriptors.  The helper must be started by sshd (FreeBSD `timeout(1)`, which wraps every harness command, is a reaper that waits for daemonized children too).
+  The VM's disk space was exhausted on kvmhost: the slot directory was moved to tmpfs (`/dev/shm`) to run it.  Tier 11.4 was not run.
 * **PS5: nothing has run on the console** (PS5 builds are CI only).  The PS5 **file tree is not provided**: stat, directory reads and the namespace calls need Sony kernel entries
   (`kern_statat`, `kern_getdirentries`, `kern_mkdirat`, `kern_unlinkat`, `kern_renameat`, `kern_symlinkat`, `kern_readlinkat`) that the firmware table does not bind, and adding
   them means new discovery recipes for 10.60 and 13.60 (an ID that fails to resolve disables the whole table), so `ps5_hostbe.c` leaves `.fs` NULL and `mount -t innerhostfs`
