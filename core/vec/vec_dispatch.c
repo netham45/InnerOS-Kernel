@@ -1078,6 +1078,44 @@ vec_log_unresumable(void *td, struct lkl_ktask *kt, struct vec_call *c, long act
     lkl_host_log_write(line, (int)n);
 }
 
+/* "core: vec fsbase moved tgid= tid= was=0x now=0x rip=0x kind=": an entry found a pcb_fsbase other than the one the previous return left (vec_regs.c vec_fsbase_entry).  First 16 only. */
+static void
+vec_log_fsbase(struct lkl_ktask *kt, struct vec_call *c)
+{
+    static u32 logged;
+    char line[200];
+    unsigned n = 0, i, k;
+    const char *pre = "core: vec fsbase moved";
+    struct { const char *name; u64 v; unsigned base; } f[6];
+
+    if (__atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) >= 16)
+        return;
+    f[0].name = " tgid="; f[0].v = (u64)kt->linux_tgid; f[0].base = 10;
+    f[1].name = " tid="; f[1].v = (u64)kt->linux_tid; f[1].base = 10;
+    f[2].name = " was=0x"; f[2].v = kt->fsbase_was; f[2].base = 16;
+    f[3].name = " now=0x"; f[3].v = kt->fsbase_now; f[3].base = 16;
+    f[4].name = " rip=0x"; f[4].v = c->regs.rip; f[4].base = 16;
+    f[5].name = " kind="; f[5].v = (u64)c->kind; f[5].base = 10;
+    for (i = 0; pre[i]; i++)
+        line[n++] = pre[i];
+    for (k = 0; k < 6; k++) {
+        char d[20];
+        unsigned m = 0;
+        u64 x = f[k].v;
+
+        for (i = 0; f[k].name[i]; i++)
+            line[n++] = f[k].name[i];
+        do {
+            d[m++] = "0123456789abcdef"[x % f[k].base];
+            x /= f[k].base;
+        } while (x != 0 && m < sizeof(d));
+        while (m != 0)
+            line[n++] = d[--m];
+    }
+    line[n++] = '\n';
+    lkl_host_log_write(line, (int)n);
+}
+
 /* Capture the syscall result after Linux's exit-to-user work and after the
  * native front door has applied its action.  In particular, a leaked internal
  * -ERESTART* or a front-door error must never reach glibc's condvar wait.
@@ -1200,6 +1238,10 @@ vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
         c->t0 = flags & mask ? perf_tsc() : 0;
     }
     vec_note_user_time(td, kt);
+    if (__builtin_expect(__atomic_load_n(&kt->fsbase_event, __ATOMIC_RELAXED), 0)) {
+        __atomic_store_n(&kt->fsbase_event, 0, __ATOMIC_RELAXED);
+        vec_log_fsbase(kt, c);
+    }
     if (lkl_host_pri_hook != NULL) {
         if (__atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED))
             (void)lkl_host_pri_hook(td, LKL_PRI_ROLE_LEAK);       /* a self-lend of the previous entry was never ended: end it and count it */

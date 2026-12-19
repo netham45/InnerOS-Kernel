@@ -350,6 +350,7 @@ class Qualification:
             'vmastorm': ('systemd_service_proof', 'hello'),
             'sigfault': ('systemd_service_proof', 'hello'),
             'swapint': ('systemd_service_proof', 'hello'),
+            'fsbase': ('systemd_service_proof', 'hello'),
         }.get(self.stage.lower(), ASM_FIXTURES)
         c_names = {
             'k2': ('kmod_init', 'kmod_endpoint_probe'),
@@ -365,6 +366,7 @@ class Qualification:
             'vmastorm': ('kmod_init', 'vma_fault_storm'),
             'sigfault': ('kmod_init', 'sigfault_wine'),
             'swapint': ('kmod_init', 'swap_integrity'),
+            'fsbase': ('kmod_init', 'fsbase_stress'),
         }.get(self.stage.lower(), C_FIXTURES)
         # Per-run directory: concurrent qualification runs (other slots/agents, other stages) must never share the fixture
         # binaries or fixtures.ext4 (one run's rebuild raced another's sync: every SPAWN then failed ENOENT).  Removed at exit.
@@ -401,6 +403,7 @@ class Qualification:
                     command = [cc, '-std=gnu11', '-O2', '-g', '-static', '-pthread', '-fno-pie', '-no-pie', '-Wall', '-Wextra']
                     if name == 'kmod_threads': command += ['-mavx2']
                     if name == 'desktop_guest': command += ['-I', str(ROOT / 'src/lkl')]
+                    if name in ('fsbase_stress', 'sigfault_wine'): command += ['-fno-stack-protector']   # the thread moves its own FS base: no canary reads through a moved %fs
                     if name == 'wine32_sim': command += ['-fno-stack-protector', '-fcf-protection=none']   # its signal handler runs before libc's FS base is back
                     self.local('build-' + name, [*command, str(source), '-o', str(output)])
                 output.chmod(0o755)

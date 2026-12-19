@@ -126,6 +126,10 @@ struct lkl_ktask {
     lkl_u32 pri_slept;          /* default off (LKL_PRI_CEILING): 1 while the thread lent ITSELF a priority before sleeping on a lease hand-off semaphore during this entry (core/target/ps5/ps5_pri.c); set and cleared by
                                  * the thread itself, read by vec_dispatch at the end of every entry (LKL_PRI_ROLE_LEAVE) and at the start of the next one (LKL_PRI_ROLE_LEAK: a lend that was not ended) */
     lkl_u64 reserved[1];       /* native user tick baseline (vec_note_user_time) */
+    /* FS base watch (vec_regs.c vec_fsbase_entry): the pcb_fsbase the last return left (fsbase_exit, valid once fsbase_known), and an entry that found a different one (fsbase_event, was / now),
+     * logged by vec_handle.  Written only by the task's own thread. */
+    lkl_u64 fsbase_exit, fsbase_was, fsbase_now;
+    lkl_u32 fsbase_known, fsbase_event;
     #if LKL_CORE_TEST
     lkl_u32 ia32_last_cpu_plus1, ia32_migration;
     #endif

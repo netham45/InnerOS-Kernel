@@ -35,6 +35,53 @@ lkl_vec_ldt_entries(void)
     return n < 4 ? 4 : n > 8192 ? 8192 : n;
 }
 
+/*
+ * FS base watch (docs/KERNEL_LKL_KPI.md, the Borderlands 4 "Background Work" fault loop: a first read at 0xffffffffffffffe8 is %fs:-0x18 with an FS base of 0).  The core is the only writer of a
+ * guest thread's pcb_fsbase (lkl_vec_regs_to_tf: the base the guest asked for), so the value read at the next entry must be the value the last return left there.  `fsbase_exit` is that value; an
+ * entry that finds another one records the event in the thread's ktask (nothing is printed here: this is the trap path) and vec_handle logs it ("core: vec fsbase moved").  Without CR4.FSGSBASE
+ * (the PS5 kernel never sets it) nobody else may change a base, so any change counts; with it, user wrfsbase is legal and only a base that became 0 counts.
+ */
+static void
+vec_fsbase_entry(const void *pcb, u64 fs_base)
+{
+    void *td;
+    struct lkl_ktask *kt;
+
+#ifdef LKL_VEC_TEST
+    return;                         /* the host test's mock threads carry no ktask: the watch is exercised by the VM tier and the console */
+#endif
+    td = vec_curthread();
+    if (td == NULL || TD_PCB(td) != pcb)
+        return;
+    kt = vec_ktask_of(td);
+    if (kt == NULL || !kt->fsbase_known || kt->fsbase_exit == fs_base)
+        return;
+    if (vec_fsgsbase_enabled() && fs_base != 0)
+        return;
+    kt->fsbase_was = kt->fsbase_exit;
+    kt->fsbase_now = fs_base;
+    __atomic_store_n(&kt->fsbase_event, 1, __ATOMIC_RELEASE);
+}
+
+static void
+vec_fsbase_exit(const void *pcb)
+{
+    void *td;
+    struct lkl_ktask *kt;
+
+#ifdef LKL_VEC_TEST
+    return;
+#endif
+    td = vec_curthread();
+    if (td == NULL || TD_PCB(td) != pcb)
+        return;
+    kt = vec_ktask_of(td);
+    if (kt == NULL)
+        return;
+    kt->fsbase_exit = FLD64(pcb, VK->pcb_pcb_fsbase);
+    kt->fsbase_known = 1;
+}
+
 void
 lkl_vec_regs_from_tf(const void *tf, const void *pcb, u64 orig_rax, struct lkl_vec_regs *o)
 {
@@ -47,6 +94,7 @@ lkl_vec_regs_from_tf(const void *tf, const void *pcb, u64 orig_rax, struct lkl_v
     vec_sync_user_bases((void *)pcb);       /* take the LIVE bases (user wrfsbase/wrgsbase) before reading the pcb's */
     o->fs_base = FLD64(pcb, VK->pcb_pcb_fsbase);
     o->gs_base = FLD64(pcb, VK->pcb_pcb_gsbase);
+    vec_fsbase_entry(pcb, o->fs_base);
     o->fs = vec_sel_to_linux(FLD16(tf, VK->trapframe_tf_fs), VK->k_UFSSEL);
     o->gs = vec_sel_to_linux(FLD16(tf, VK->trapframe_tf_gs), VK->k_UGSSEL);
     if (o->cs != VK->k_UCODESEL) {
@@ -147,6 +195,7 @@ lkl_vec_regs_to_tf(void *tf, void *pcb, const struct lkl_vec_regs *in, unsigned 
         FLD16(tf, VK->trapframe_tf_gs) = (u16)VK->k_UGSSEL;
         VEC_STAT(sel_rejects);
     }
+    vec_fsbase_exit(pcb);
     return rejected;
 }
 
