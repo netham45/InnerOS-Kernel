@@ -693,37 +693,6 @@ static int swap_zswap_wanted(void)
     return 0;
 }
 
-/* Memory-pressure settings of the guest kernel, as BOOT command line arguments next to zswap.enabled=1 (only with a swap disk, like zswap).  Measured on the kvmhost VM tier
- * (scripts/core-thrash.py THRASH_KNOBS, fixtures/thrash_probe.c: a 1 GiB guest, 800 MiB of anonymous memory that compresses about 2x, a game thread on a 300 MiB mapped hot set and a
- * loader streaming 600 MiB, every run from a fresh boot; docs/PS5_GUEST_MEMORY_TUNING.md): zswap.max_pool_percent 35 (the kernel's 20 % filled in the BL4 log: 767 MiB of a
- * 3.8 GiB guest held 2.0 GiB), vm.page-cluster 0 (a swap-in reads one page, not eight neighbours; what a zram/zswap swap wants), vm.watermark_scale_factor 100 (kswapd starts
- * earlier, fewer direct reclaims).  Each is skipped when the operator's cmdline.extra already names it; PS5WL_MEM_TUNING=0 turns them all off, and PS5WL_ZSWAP_POOL_PERCENT,
- * PS5WL_PAGE_CLUSTER, PS5WL_WATERMARK_SCALE_FACTOR change a value. */
-static const struct { const char *key; const char *env; unsigned def; } mem_tuning[] = {
-    { "zswap.max_pool_percent", "PS5WL_ZSWAP_POOL_PERCENT", 35 },
-    { "sysctl.vm.page-cluster", "PS5WL_PAGE_CLUSTER", 0 },
-    { "sysctl.vm.watermark_scale_factor", "PS5WL_WATERMARK_SCALE_FACTOR", 100 },
-};
-
-static int append_mem_tuning(char *buf, size_t size, size_t *n)
-{
-    if (env_uint("PS5WL_MEM_TUNING", 1) == 0)
-        return 0;
-    for (size_t i = 0; i < sizeof(mem_tuning) / sizeof(mem_tuning[0]); i++) {
-        char arg[96];
-        int len;
-
-        if (config.cmdline_extra && strstr(config.cmdline_extra, mem_tuning[i].key))
-            continue;
-        len = snprintf(arg, sizeof(arg), " %s=%u", mem_tuning[i].key, env_uint(mem_tuning[i].env, mem_tuning[i].def));
-        if (len < 0 || (size_t)len >= sizeof(arg) || *n + (size_t)len + 1 > size)
-            return -E2BIG;
-        memcpy(buf + *n, arg, (size_t)len + 1);
-        *n += (size_t)len;
-    }
-    return 0;
-}
-
 static int open_image(struct lkl_boot_disk *d, const char *img, unsigned flags, int root)
 {
     char underlying[256];
@@ -967,8 +936,6 @@ int ps5wl_session_boot_core(unsigned donated_mib)
                 return -E2BIG;
             memcpy(cmdline_buf + n, zswap, sizeof(zswap));
             n += sizeof(zswap) - 1;
-            if (append_mem_tuning(cmdline_buf, sizeof(cmdline_buf), &n))
-                return -E2BIG;
         }
         added = core_pf_arg(cmdline_buf + n, sizeof(cmdline_buf) - n,
                             getenv("INNEROS_PF"));

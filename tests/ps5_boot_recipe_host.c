@@ -199,7 +199,7 @@ static void test_session_config(const char *dir, const char *img)
     assert(unsetenv("PS5WL_LKL_PART") == 0);
 
     /* Disk images open O_DIRECT (a filesystem that refuses it falls back to buffered and says so); `io.direct=0` and PS5WL_DISK_DIRECT=0 turn it off.  A swap disk adds zswap.enabled=1 to the command line and nothing else. */
-    assert(strstr(cmdline_seen, " zswap.enabled=1") && strstr(cmdline_seen, " zswap.max_pool_percent=35") && strstr(cmdline_seen, " sysctl.vm.page-cluster=0"));
+    assert(strstr(cmdline_seen, " zswap.enabled=1") && !strstr(cmdline_seen, "sysctl"));
     assert(((disk_fl_seen[0] & O_DIRECT) != 0 && ((disk_fl_seen[1] & O_DIRECT) != 0)) || direct_refused > 0);
     for (unsigned variant = 1; variant < 3; variant++) {
         f = fopen(cfg, "w"); assert(f);
@@ -237,30 +237,6 @@ static void test_session_config(const char *dir, const char *img)
         if (variant == 2) assert(strstr(cmdline_seen, "zswap.max_pool_percent=35"));
         if (variant == 3) assert(!strcmp(cmdline_seen, compat_cmdline));
         if (variant == 1) assert(unsetenv("PS5WL_ZSWAP") == 0);
-    }
-
-    /* The memory-pressure arguments ride with zswap: all three by default, each skipped when the operator's cmdline.extra names it, a value changed by its environment variable,
-     * none with PS5WL_MEM_TUNING=0, none without a swap disk. */
-    for (unsigned variant = 0; variant < 4; variant++) {
-        f = fopen(cfg, "w"); assert(f);
-        fprintf(f, "disk.0=%s:swap\ndisk.1=%s:grow\nroot.disk=1\nroot.part=1\nsock.dir=%s\n%s", images[0], img, dir,
-                variant == 2 ? "cmdline.extra=sysctl.vm.page-cluster=3\n" : "");
-        assert(fclose(f) == 0);
-        if (variant == 1) assert(setenv("PS5WL_MEM_TUNING", "0", 1) == 0);
-        if (variant == 3) assert(setenv("PS5WL_ZSWAP_POOL_PERCENT", "55", 1) == 0);
-        nops = 0;
-        assert(ps5wl_session_boot_core(1024) == 0 && nops == 2);
-        assert(strstr(cmdline_seen, " zswap.enabled=1"));
-        if (variant == 1) {
-            assert(!strstr(cmdline_seen, "max_pool_percent") && !strstr(cmdline_seen, "sysctl."));
-        } else {
-            assert(strstr(cmdline_seen, variant == 3 ? " zswap.max_pool_percent=55" : " zswap.max_pool_percent=35"));
-            assert(strstr(cmdline_seen, " sysctl.vm.watermark_scale_factor=100"));
-            if (variant == 2) assert(strstr(cmdline_seen, "sysctl.vm.page-cluster=3") && !strstr(cmdline_seen, "page-cluster=0"));
-            else assert(strstr(cmdline_seen, " sysctl.vm.page-cluster=0"));
-        }
-        if (variant == 1) assert(unsetenv("PS5WL_MEM_TUNING") == 0);
-        if (variant == 3) assert(unsetenv("PS5WL_ZSWAP_POOL_PERCENT") == 0);
     }
 
     f = fopen(cfg, "w"); assert(f);

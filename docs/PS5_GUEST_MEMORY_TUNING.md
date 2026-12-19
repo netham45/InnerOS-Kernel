@@ -32,21 +32,31 @@ Not available in this kernel, so not measurable and not changed: **MGLRU** (`CON
 mapped page from a streamed one), **KSM** (not built; it only merges madvised ranges, a game does not madvise), **THP** (not built for this tier; the 2 MiB leaf work is separate), **lz4 for zswap**
 (`zswap.compressor=lz4` is refused: only zstd is built; the CPU is idle in the BL4 log, so zstd's better ratio costs nothing, and lz4 would need `CONFIG_CRYPTO_LZ4` and a kernel build).
 
+## The knobs on top of `read_ahead_kb` 32 (3 fresh-boot repeats per set, both squeezes)
+
+The single-knob table above is against the stock kernel.  What ships has to beat `read_ahead_kb` 32 alone, so each other knob was measured on top of it (sweeps F1/F2, medians of 3, runs in brackets):
+
+| set (all with `read_ahead_kb` 32) | squeeze 1 (800 MiB anon) | squeeze 2 (1 GiB anon) |
+|---|---|---|
+| alone | **16.8** (16.2-17.0) | 16.8 (16.0-18.2) |
+| + `zswap.max_pool_percent` 30 | 19.8 (18.1-20.0) | 15.0 (14.3, 15.0, **69.6**) |
+| + `zswap.max_pool_percent` 35 | 18.4 (14.8-19.2) | 16.4 (14.2, 16.4, **77.5**) |
+| + `vm.page-cluster` 0 | 17.5 (16.2-17.7) | 18.8 (15.5-21.8) |
+| + `vm.watermark_scale_factor` 100 | 20.4 (20.2-21.0) | 14.4 (13.5, 14.4, 18.3) |
+
+None improves on `read_ahead_kb` 32 alone in both squeezes: each is worse in squeeze 1, the pool and the watermark gain 1-2 s in squeeze 2 in the median, and the pool runs include two runs of 70-78 s
+(four times the others) that `read_ahead_kb` 32 alone never had.  So only `read_ahead_kb` ships.  The BOOT-command-line arguments of `6d676bd44` (pool 35, page-cluster 0, watermark 100) were removed
+again; the three stay available as `cmdline.extra` settings, and the `thrash_probe` knobs measure any of them.
+
 ## What is set, and where
 
 * `virtio_blk.read_ahead_kb=32` (module parameter, default 32; the overlay `kernel/drivers/block/virtio_blk.c` sets the disk's `bdi->ra_pages` after `device_add_disk`; 0 keeps the block
-  layer's default; a write to `/sys/block/vdX/queue/read_ahead_kb` still overrides it).  The guest's mapped paks fault at random: each fault read 32 pages.  Needs the next kernel build; it is the
-  largest single effect measured here and is not covered by the command-line arguments below.
-* BOOT command line (`ps5/app/ps5wl_boot_core.c` `mem_tuning`, only with a swap disk, like `zswap.enabled=1`): `zswap.max_pool_percent=35`, `sysctl.vm.page-cluster=0`,
-  `sysctl.vm.watermark_scale_factor=100`.  `sysctl.*` boot parameters work in this kernel (6.12; read back in the guest from a boot with these arguments: page-cluster 3 -> 0, watermark_scale_factor 10 -> 100, pool 20 -> 40 for the 40 that was tried).
-  Each is skipped when the operator's `cmdline.extra` names it; `PS5WL_MEM_TUNING=0` turns all three off; `PS5WL_ZSWAP_POOL_PERCENT`, `PS5WL_PAGE_CLUSTER`, `PS5WL_WATERMARK_SCALE_FACTOR`
-  change a value.  They work with the kernel already shipped (no rebuild).
-* Left at the kernel's values: `vm.swappiness` (60), `zswap.shrinker_enabled` (N), `zswap.compressor` (zstd), `zswap.zpool` (zsmalloc), `accept_threshold_percent` (90).
+  layer's default; a write to `/sys/block/vdX/queue/read_ahead_kb` still overrides it).  The guest's mapped paks fault at random: each fault read 32 pages.  Needs a kernel build.
+* Nothing else: `vm.swappiness` (60), `vm.page-cluster` (3), `vm.watermark_scale_factor` (10), `zswap.max_pool_percent` (20), `zswap.shrinker_enabled` (N), `zswap.compressor` (zstd) stay at the kernel's values.
+  `sysctl.*` boot parameters do work in this 6.12 kernel (read back in a guest: page-cluster 3 -> 0, watermark_scale_factor 10 -> 100, pool 20 -> 40), so any of them can be set from `cmdline.extra` for a trial.
 
 ## Caveats
 
-A heavier squeeze (1 GiB of anonymous memory, 0.6 M accesses; sweep E2 in `thrash-knobs-summary.jsonl`): stock 29.6 s, `read_ahead_kb` 32 alone 16.5 s, plus pool 30 % 14.8 s, plus pool 40 % 16.0 s, pool 40 % alone
-21.0 s: the pool still pays under more pressure, with read-ahead already cut its effect is inside the run-to-run spread (35 sits between 30 and 40).  The BL4 log's pressure is heavier still (anonymous
-memory 2-3x what the guest has, the pool at its cap), so the cap is where a larger value should help most; the shipped 35 % is the middle of the range that measured as good, not a tuned optimum.
-The numbers are one workload on a VM tier; the settings are the ones that moved in it, each a stock Linux control.  `vm.swappiness=180` was tried once and the probe died (exit status 11) in that
-run; it was not repeated and the swappiness is left at 60.
+The BL4 log's pressure is heavier than either squeeze (anonymous memory 2-3x what the guest has, the zswap pool at its 20 % cap), where a larger pool may still pay; the probe could not show it on top of
+`read_ahead_kb` 32 without the 70-78 s outliers, so it is not shipped on this evidence.  One workload on a VM tier, not console evidence.  `vm.swappiness=180` was tried once and the probe died
+(exit status 11) in that run; it was not repeated.
