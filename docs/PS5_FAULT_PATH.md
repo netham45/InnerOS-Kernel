@@ -43,3 +43,26 @@ Decision rule for the cut (read the last two lines of a BL4 log):
 * `ff` ~ all of the minor time with `ms`/`rs`/`ls` small: the fault really is CPU-bound and the in-lease code between `handle_mm_fault` calls is what to profile next.
 
 Tests: `tests/fault_split_host.py` (the real macro and snapshot text extracted from `mm_fault.inc`; SMP and UP, split on and off), `tests/ps5_prof_host.py` (the two lines, length < 199), `ext_user/mm.c` compile-checked UP and SMP with and without `-DLKL_FAULT_SPLIT=1`.  Not run: a VM guest or the console; the counters are UNPROVEN there.
+
+## Per-VMA lock in `lkl_kernel_page_fault` (pf118; kill switch `lkl_vma_lock=0`)
+
+What Linux does: x86 (and arm64) try `lock_vma_under_rcu()` first and fall back to `mmap_read_lock()` (`CONFIG_PER_VMA_LOCK`).  `lkl_kernel_page_fault` always took `mmap_read_lock`, so one thread in `mmap` / `munmap` / `mprotect` (a writer) queued every other faulting thread behind it, and a fault that slept inside `handle_mm_fault` held the lock for its whole sleep.  Now (SMP kernels; `kernel/arch/lkl/Kconfig` selects `ARCH_SUPPORTS_PER_VMA_LOCK` for `LKL_SMP`, which turns `CONFIG_PER_VMA_LOCK` on):
+
+1. `lock_vma_under_rcu()`; no VMA, an access error, `VM_FAULT_RETRY` or an error fall back to the unchanged `mmap_read_lock` path (which redoes the fault and reports every error as before);
+2. `handle_mm_fault(..., FAULT_FLAG_VMA_LOCK)`; and the resolved page is **projected under the VMA lock alone**: the projection helpers find the VMA through `lkl_kernel_vma_at()` (`current->thread.fault_vma` while projecting; any address outside the locked VMA gets no VMA, never a maple-tree walk) and everything else they touch is protected by the PTL and the projection protocol, as before.  After `VM_FAULT_COMPLETED` (the lock was dropped for IO) the projection takes `mmap_read_lock` as it always did.
+3. Kill switch: `lkl_vma_lock=0` on the guest command line (recipe `cmdline.extra`), or at run time `/sys/module/kernel/parameters/lkl_vma_lock`.  Console lines: `ps5: fsplit mm ... vma=ok/retry/other` (faults handled under the VMA lock / fell back after RETRY / fell back for another reason), and `ps5: fsplit io lf= ls=` (the remaining `mmap_read_lock` waits).
+
+Proof (kvmhost slot 4, FreeBSD 14 tier, the real SMP guest kernel built with `-DLKL_FAULT_SPLIT=1`, 4 vCPUs, `scripts/core-vmastorm.py` + `fixtures/vma_fault_storm.c`: 8 fault threads on anonymous / private-file / protection-flipped regions verifying every value they read, plus 0 / 2 / 4 threads of mmap + touch + mprotect split / merge + munmap churn, 6 s runs, off / on / off / on interleaved; `artifacts/vmastorm-14-4b.jsonl`):
+
+| churn threads | lock | `mmap_read_lock` calls per fault | wait cycles of those calls | slow (> 40 us) waits | churn ops/s | fault p99 | corruption |
+|---|---|---|---|---|---|---|---|
+| 0 | off | 1.00 | 0.16 G | 17 | - | 115-131 us | 0 |
+| 0 | on | 0.000002 | 0 | 0 | - | 115 us | 0 |
+| 2 | off | 1.00 | 46.7 G | 250 k | 1.4 k | 131-164 us | 0 |
+| 2 | on | 0.015 | 3.8 G (-92 %) | 18 k (-93 %) | 1.5 k | 98-115 us | 0 |
+| 4 | off | 1.00 | 128.5 G | 653 k | 2.5 k | 164 us | 0 |
+| 4 | on | 0.034 | 12.3 G (-90 %) | 62.7 k (-90 %) | 3.1 k (+25 %) | 98 us | 0 |
+
+(sums over the two runs of each cell.)  A 24 s soak with the lock on (12 fault + 4 churn threads, 96 MiB) ran 3.9 M faults, 97 % of them under the VMA lock, with no corruption and no kernel splat.  What the remaining `mmap_read_lock` calls are: the faults that fell back (RETRY after a wait for a locked page, a missing VMA) and the projection after a COMPLETED fault.  Throughput of the faulting threads is unchanged within noise (this is a VM on a loaded host): the gain is the writers' and the other faulters' waiting, not CPU per fault.
+
+Tests: `tests/vma_at_host.py` (the real `lkl_kernel_vma_at`), `tests/fault_split_host.py` (the counters incl. the VMA ones), `ext_user/mm.c` compile-checked UP / SMP with and without `CONFIG_PER_VMA_LOCK`.  Not run: the console (the BL4 expectation is the `ls` / `lf` counters falling and `vma=` showing most faults).

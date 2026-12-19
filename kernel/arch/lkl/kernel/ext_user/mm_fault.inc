@@ -186,6 +186,16 @@ static unsigned int lkl_kernel_fault_class(struct vm_area_struct *vma)
 #else
 #define LKL_FSP_NOTE(base, cycles) do { } while (0)
 #endif
+#if LKL_FAULT_SPLIT
+#define LKL_FSP_COUNT(idx) LKL_FSP_ADD(idx, 1)
+#else
+#define LKL_FSP_COUNT(idx) do { } while (0)
+#endif
+#ifdef CONFIG_PER_VMA_LOCK
+/* Kill switch of the per-VMA lock first step of lkl_kernel_page_fault: lkl_vma_lock=0 on the guest command line (recipe cmdline.extra) or at run time in /sys/module/kernel/parameters/lkl_vma_lock. */
+static bool lkl_kernel_vma_lock = true;
+core_param(lkl_vma_lock, lkl_kernel_vma_lock, bool, 0644);
+#endif
 static struct lkl_ext_user_native_ready_profile lkl_kernel_native_ready_profile;
 
 /*
@@ -253,12 +263,25 @@ static inline bool lkl_kernel_projection_satisfies(u32 prot, unsigned int flags)
 }
 #endif
 
+/*
+ * The VMA covering `address` for the projection helpers.  Normally the maple-tree lookup (mmap_lock held).  While a fault projects under the per-VMA read lock (no mmap_lock; lkl_kernel_page_fault
+ * sets current->thread.fault_vma) the only VMA that is stable is the locked one: an address inside it is answered with it, any other address has no VMA here (never a tree walk without a lock).
+ */
+static inline struct vm_area_struct *lkl_kernel_vma_at(struct mm_struct *mm, unsigned long address)
+{
+	struct vm_area_struct *held = READ_ONCE(current->thread.fault_vma);
+
+	if (held)
+		return held->vm_mm == mm && address >= held->vm_start && address < held->vm_end ? held : NULL;
+	return vma_lookup(mm, address);
+}
+
 /* mmap_lock held. The returned page reference survives dropping the PTL. */
 static int lkl_kernel_lookup(struct mm_struct *mm, unsigned long address,
 	bool write_fault, struct lkl_ext_user_projection *op, struct page **page,
 	pte_t *snapshot)
 {
-	struct vm_area_struct *vma = vma_lookup(mm, address);
+	struct vm_area_struct *vma = lkl_kernel_vma_at(mm, address);
 	pgd_t *pgd = pgd_offset(mm, address);
 	p4d_t *p4d;
 	pud_t *pud;
@@ -373,7 +396,7 @@ static int lkl_kernel_lookup_map2m(struct mm_struct *mm, pmd_t *pmd,
 #endif
 	struct lkl_ext_user_projection *op, struct page *pages[4])
 {
-	struct vm_area_struct *vma = vma_lookup(mm, address);
+	struct vm_area_struct *vma = lkl_kernel_vma_at(mm, address);
 	unsigned long base = address & PMD_MASK, pfn, physical;
 	struct page *head;
 	pmd_t entry;
@@ -476,7 +499,7 @@ split:
 static int lkl_kernel_split_map2m(struct mm_struct *mm,
 	unsigned long address)
 {
-	struct vm_area_struct *vma = vma_lookup(mm, address);
+	struct vm_area_struct *vma = lkl_kernel_vma_at(mm, address);
 	pgd_t *pgd = pgd_offset(mm, address);
 	p4d_t *p4d;
 	pud_t *pud;
@@ -895,9 +918,30 @@ static const struct proc_ops lkl_projection_ops = {
 	.proc_release = single_release,
 };
 #endif
+/* /proc/lkl_fsplit: the fault-time split counters (ext_user.h LKL_FSPLIT_*; counted only with -DLKL_FAULT_SPLIT=1, all zero otherwise), for guest-side measurements. */
+static int lkl_fsplit_show(struct seq_file *m, void *v)
+{
+	static const char *const group[] = { "minor", "retry", "major", "mmap", "fault" };
+	u64 s[LKL_FSPLIT_N];
+	unsigned int i;
+
+	lkl_ext_user_fault_split_snapshot(s, LKL_FSPLIT_N);
+	for (i = 0; i < ARRAY_SIZE(group); i++)
+		seq_printf(m, "%s fast_n %llu fast_cycles %llu slow_n %llu slow_cycles %llu\n", group[i], s[4 * i], s[4 * i + 1], s[4 * i + 2], s[4 * i + 3]);
+	seq_printf(m, "vma_ok %llu\nvma_retry %llu\nvma_other %llu\nslow_threshold_cycles %llu\n", s[LKL_FSPLIT_VMA], s[LKL_FSPLIT_VMA + 1], s[LKL_FSPLIT_VMA + 2], LKL_FSPLIT_SLOW_CYCLES);
+	return 0;
+}
+static int lkl_fsplit_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, lkl_fsplit_show, NULL);
+}
+static const struct proc_ops lkl_fsplit_ops = {
+	.proc_open = lkl_fsplit_open, .proc_read = seq_read, .proc_lseek = seq_lseek, .proc_release = single_release,
+};
 static int __init lkl_faultaround_init(void)
 {
 	proc_create("lkl_faultaround", 0644, NULL, &lkl_faultaround_ops);
+	proc_create("lkl_fsplit", 0444, NULL, &lkl_fsplit_ops);
 #ifdef CONFIG_LKL_EXT_USER_STATS
 	proc_create("lkl_projection", 0444, NULL, &lkl_projection_ops);
 #endif
@@ -977,7 +1021,7 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 		}
 #endif
 		if (!error) {
-			struct vm_area_struct *vma = vma_lookup(mm, address);
+			struct vm_area_struct *vma = lkl_kernel_vma_at(mm, address);
 			unsigned int slot = lkl_mm_stats_slot();
 			u64 *c = lkl_fault_cpu[slot].pq[vma ?
 				lkl_kernel_fault_class(vma) : 5];
@@ -1136,7 +1180,7 @@ retry_after_split:
 		if (page)
 			put_page(page);
 		if (!error && op.kind == LKL_EXT_USER_PROJECT_MAP && range_end > (address & PAGE_MASK) + PAGE_SIZE) {
-			struct vm_area_struct *vma = vma_lookup(mm, address);
+			struct vm_area_struct *vma = lkl_kernel_vma_at(mm, address);
 			struct lkl_ext_user_projection ops[LKL_FAULT_AROUND_PAGES];
 			struct page *pages[LKL_FAULT_AROUND_PAGES];
 			unsigned int n, i;
@@ -1268,6 +1312,9 @@ static long lkl_kernel_page_fault(struct lkl_external_task *handle, u64 address,
 	unsigned long range_end;
 	long result;
 	int error, code = SEGV_MAPERR;
+#ifdef CONFIG_PER_VMA_LOCK
+	bool vma_try = READ_ONCE(lkl_kernel_vma_lock);
+#endif
 #if defined(LKL_PF) && LKL_PF
 	u64 pf_leg;
 #endif
@@ -1339,6 +1386,81 @@ static long lkl_kernel_page_fault(struct lkl_external_task *handle, u64 address,
 			address, error_code);
 		goto out;
 	}
+#ifdef CONFIG_PER_VMA_LOCK
+	/*
+	 * The x86 handler's first step (arch/x86/mm/fault.c, CONFIG_PER_VMA_LOCK): try the per-VMA read lock, so handle_mm_fault() (where a fault sleeps on a page lock, a
+	 * reclaim, an allocation) does not hold mmap_lock and a concurrent mmap/munmap/mprotect writer no longer queues every other faulting thread behind it.  Once per fault; a
+	 * missing VMA, an access error, VM_FAULT_RETRY and an error all fall back to the mmap_lock path below, which redoes the fault and reports errors exactly as before.  A resolved fault is also
+	 * PROJECTED under the VMA lock alone (the helpers find the VMA through lkl_kernel_vma_at; every other structure they touch is protected by the PTL and the projection protocol, as before), so the
+	 * whole fault takes no mmap_lock; after a VM_FAULT_COMPLETED (the lock was dropped for IO) the projection takes mmap_read_lock (project_unlocked).  Kill switch: lkl_vma_lock=0 on the guest command line (/sys/module/kernel/parameters).
+	 */
+	if (vma_try) {
+		vma_try = false;
+		vma = lock_vma_under_rcu(mm, address);
+		if (!vma) {
+			LKL_FSP_COUNT(LKL_FSPLIT_VMA + 2);
+		} else if (((flags & FAULT_FLAG_WRITE) && !(vma->vm_flags & VM_WRITE)) ||
+			   ((flags & FAULT_FLAG_INSTRUCTION) && !(vma->vm_flags & VM_EXEC)) ||
+			   (!(flags & (FAULT_FLAG_WRITE | FAULT_FLAG_INSTRUCTION)) &&
+			    !(vma->vm_flags & (VM_READ | VM_WRITE | VM_EXEC)))) {
+			vma_end_read(vma);
+			LKL_FSP_COUNT(LKL_FSPLIT_VMA + 2);
+		} else {
+			before = lkl_cpu_acct_tsc();
+			fault = handle_mm_fault(vma, address & PAGE_MASK, flags | FAULT_FLAG_VMA_LOCK, NULL);
+			{
+				u64 end = lkl_cpu_acct_tsc();
+
+				LKL_MEM_TSC(LKL_PF_FAULT_MM, before, end);
+#if defined(LKL_PF) && LKL_PF
+				if (pf)
+					pf->vm_fault |= (__force unsigned int)fault;
+#endif
+				before = end - before;
+			}
+			LKL_FAULT_ADD(mm_fault_cycles, before);
+			LKL_FSP_NOTE((fault & VM_FAULT_MAJOR) ? LKL_FSPLIT_MAJOR : (fault & VM_FAULT_RETRY) ? LKL_FSPLIT_RETRY : LKL_FSPLIT_MINOR, before);
+			if (fault & VM_FAULT_MAJOR) {
+				LKL_FAULT_ADD(major_calls, 1);
+				LKL_FAULT_ADD(major_cycles, before);
+			}
+			if (!(fault & (VM_FAULT_RETRY | VM_FAULT_ERROR))) {
+				if (fault & VM_FAULT_COMPLETED)
+					goto project_unlocked;	/* the lock was dropped inside handle_mm_fault */
+				LKL_FSP_COUNT(LKL_FSPLIT_VMA);
+				range_end = lkl_kernel_fault_range(vma, address, flags LKL_MEM_PASS(pf));
+				before = lkl_cpu_acct_tsc();
+				{
+					const unsigned int fclass = lkl_kernel_fault_class(vma);
+
+					if (fclass == 0 && (address & PMD_MASK) >= vma->vm_start && (address & PMD_MASK) + PMD_SIZE <= vma->vm_end)
+						atomic_long_inc(&lkl_kernel_anon_w_2m);
+					WRITE_ONCE(current->thread.fault_vma, vma);
+					error = lkl_kernel_project_page(mm, address, flags, range_end LKL_MEM_PASS(pf));
+					WRITE_ONCE(current->thread.fault_vma, NULL);
+					LKL_FAULT_ADD(class_calls[fclass], 1);
+					LKL_FAULT_ADD(class_cycles[fclass], lkl_cpu_acct_tsc() - before);
+				}
+				vma_end_read(vma);
+				goto projected;
+			}
+			if (!(fault & VM_FAULT_RETRY))
+				vma_end_read(vma);	/* an error: only RETRY has already released the VMA lock */
+			if (fault & VM_FAULT_RETRY) {
+				LKL_FSP_COUNT(LKL_FSPLIT_VMA + 1);
+				LKL_FAULT_ADD(retries, 1);
+				if (fault & VM_FAULT_MAJOR)
+					flags |= FAULT_FLAG_TRIED;
+			} else {
+				LKL_FSP_COUNT(LKL_FSPLIT_VMA + 2);
+			}
+			if (fatal_signal_pending(current)) {
+				result = LKL_EXT_USER_RESUME;
+				goto out;
+			}
+		}
+	}
+#endif
 retry:
 #ifdef CONFIG_LKL_SMP
 	code = SEGV_MAPERR;
@@ -1466,7 +1588,9 @@ project_unlocked:
 #if defined(LKL_PF) && LKL_PF
 	pf_leg = LKL_MEM_STAMP();
 #endif
+	before = LKL_FS_STAMP();
 	mmap_read_lock(mm);
+	LKL_FSP_NOTE(LKL_FSPLIT_MMAP, LKL_FS_STAMP() - before);
 	LKL_MEM_LEG(LKL_PF_FAULT_MMAP, pf_leg);
 	vma = vma_lookup(mm, address);
 	range_end = vma ? lkl_kernel_fault_range(vma, address, flags LKL_MEM_PASS(pf)) : 0;

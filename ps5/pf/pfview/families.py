@@ -344,7 +344,7 @@ ps5: fx row202 | prof15c | | n:c avg_wall_us:g:us avg_lease_wait_us:g:us avg_lin
 ps5: fastfx | prof15c | | attempts:c hits:c bitset_hits:c refused:c nonempty:c policy:c acct:c args:c
 ps5: fastfx wait | prof15c | | attempts:c hits:c equal:c fault:c refused:c
 ps5: fastfx yield | prof15c | | attempts:c hits:c busy:c refused:c
-ps5: fsplit mm | prof15c | | mf=[n:c,ms:c:ms] ms=[n:c,ms:c:ms] rf=[n:c,ms:c:ms] rs=[n:c,ms:c:ms]
+ps5: fsplit mm | prof15c | | mf=[n:c,ms:c:ms] ms=[n:c,ms:c:ms] rf=[n:c,ms:c:ms] rs=[n:c,ms:c:ms] vma=[ok:c,retry:c,other:c]
 ps5: fsplit io | prof15c | | jf=[n:c,ms:c:ms] js=[n:c,ms:c:ms] lf=[n:c,ms:c:ms] ls=[n:c,ms:c:ms] ff=[n:c,ms:c:ms] fs=[n:c,ms:c:ms] thr_us:g:us
 ps5: wakewd rq | wakewd10 | | calls:c tracked:g over:g over_seen:c max_age_ms:g:ms dropped:c ev:c
 # compositor/src/backend/ps5/backend.c

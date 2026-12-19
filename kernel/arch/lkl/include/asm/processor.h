@@ -76,6 +76,7 @@ extern bool lkl_sleep_stack_on;
 void lkl_capture_sleep_stack(struct task_struct *p, unsigned long frame);
 #endif
 
+struct vm_area_struct;
 struct thread_struct {
 	struct pt_regs regs;
 	struct lkl_ext_user_xstate xstate;
@@ -94,6 +95,7 @@ struct thread_struct {
 	u16 tls_alias[3];	/* LDT index of the alias of slot k (0 = none): a descriptor the native flat FS/GS cannot stand in for is loaded through it (ext_user/ldt.c) */
 	u64 ldt_applied;	/* serial of the mm LDT last projected to this task's native process (0 = none) */
 	u32 ldt_applied_n;	/* entries that projection covered (so a shrink zeroes the tail) */
+	struct vm_area_struct *fault_vma;	/* the VMA a native page fault is projecting under the per-VMA read lock (no mmap_lock): ext_user/mm_fault.inc lkl_kernel_vma_at; NULL otherwise */
 	struct lkl_ext_user_fault_state fault;
 	u64 cr2;
 #ifdef CONFIG_ARCH_STACKWALK

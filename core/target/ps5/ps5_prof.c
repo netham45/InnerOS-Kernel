@@ -92,7 +92,7 @@ extern void lkl_cpu_sample_missed(void);
 extern int lkl_cpu_acct_phases_snapshot(struct k_phases *out);
 extern int lkl_ext_user_fault_profile_snapshot(struct k_fault_profile_ext *out);
 extern int lkl_ext_user_fault_split_snapshot(lkl_u64 *out, unsigned int n);     /* kernel ext_user.h LKL_FSPLIT_*: four counters per group (fast n, fast cycles, slow n, slow cycles) */
-#define FSPLIT_N 20
+#define FSPLIT_N 23
 extern void lkl_cpu_sample_configure(unsigned long text_lo, unsigned long text_hi);
 extern int lkl_cpu_get(void);
 extern char __core_text_start[] LKL_HIDDEN, __core_code_end[] LKL_HIDDEN;        /* blob-ps5.lds: the code range */
@@ -648,8 +648,8 @@ static void dump_perf(void)
 
         lkl_zero(s, sizeof(s));
         if (lkl_ext_user_fault_split_snapshot(s, FSPLIT_N) == FSPLIT_N && (s[16] | s[18]) != 0) {
-            lkl_printf("ps5: fsplit mm mf=%llu/%llu ms=%llu/%llu rf=%llu/%llu rs=%llu/%llu (n/ms: minor and retry handle_mm_fault, fast/slow)\n", LU(s[0]), LU(ms_of(s[1])), LU(s[2]), LU(ms_of(s[3])), LU(s[4]),
-                       LU(ms_of(s[5])), LU(s[6]), LU(ms_of(s[7])));
+            lkl_printf("ps5: fsplit mm mf=%llu/%llu ms=%llu/%llu rf=%llu/%llu rs=%llu/%llu vma=%llu/%llu/%llu\n", LU(s[0]), LU(ms_of(s[1])), LU(s[2]), LU(ms_of(s[3])), LU(s[4]),
+                       LU(ms_of(s[5])), LU(s[6]), LU(ms_of(s[7])), LU(s[20]), LU(s[21]), LU(s[22]));
             lkl_printf("ps5: fsplit io jf=%llu/%llu js=%llu/%llu lf=%llu/%llu ls=%llu/%llu ff=%llu/%llu fs=%llu/%llu thr_us=%llu\n", LU(s[8]), LU(ms_of(s[9])), LU(s[10]), LU(ms_of(s[11])), LU(s[12]),
                        LU(ms_of(s[13])), LU(s[14]), LU(ms_of(s[15])), LU(s[16]), LU(ms_of(s[17])), LU(s[18]), LU(ms_of(s[19])), LU((1ULL << 16) * 1000 / (P.tsc_khz ? P.tsc_khz : 1)));
         }

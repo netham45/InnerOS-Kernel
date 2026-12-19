@@ -35,6 +35,7 @@ config LKL_SMP
 	select SMP
 	select GENERIC_SMP_IDLE_THREAD
 	select ARCH_USE_QUEUED_RWLOCKS
+	select ARCH_SUPPORTS_PER_VMA_LOCK
 	help
 	  Allow multiple Linux CPUs to run on host threads. The number of
 	  CPUs brought online is set by the lkl_ncpus= boot parameter.

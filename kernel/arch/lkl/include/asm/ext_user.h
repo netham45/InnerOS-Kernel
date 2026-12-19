@@ -428,7 +428,10 @@ int lkl_ext_user_fault_profile_snapshot(struct lkl_ext_user_fault_profile *out);
 #define LKL_FSPLIT_MAJOR 8
 #define LKL_FSPLIT_MMAP 12
 #define LKL_FSPLIT_FAULT 16
-#define LKL_FSPLIT_N 20
+/* Three plain counters follow the groups: [LKL_FSPLIT_VMA] faults whose handle_mm_fault ran under the per-VMA lock without RETRY / error (CONFIG_PER_VMA_LOCK, kill switch lkl_vma_lock=0),
+ * [+1] those that fell back after VM_FAULT_RETRY, [+2] those that fell back for no other reason than: no VMA found under RCU, an access error, or an error return (redone under mmap_lock). */
+#define LKL_FSPLIT_VMA 20
+#define LKL_FSPLIT_N 23
 #define LKL_FSPLIT_SLOW_CYCLES (1ULL << 16)
 int lkl_ext_user_fault_split_snapshot(u64 *out, unsigned int n);	/* returns LKL_FSPLIT_N, copies min(n, N) counters */
 

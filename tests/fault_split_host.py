@@ -20,7 +20,7 @@ def main():
     begin = fault.index('/* Fast / slow split of where a fault')
     end = fault.index('static struct lkl_ext_user_native_ready_profile lkl_kernel_native_ready_profile;')
     defines = '\n'.join(re.findall(r'^#define LKL_FSPLIT_\w+ .*$', header, re.M))
-    assert 'LKL_FSPLIT_SLOW_CYCLES' in defines and 'LKL_FSPLIT_N 20' in defines
+    assert 'LKL_FSPLIT_SLOW_CYCLES' in defines and 'LKL_FSPLIT_N 23' in defines and 'LKL_FSPLIT_VMA 20' in defines
     parts = [fault[begin:end], function(fault, 'int lkl_ext_user_fault_split_snapshot(')]
     for must in ('LKL_FSP_NOTE(LKL_FSPLIT_MMAP', 'LKL_FSP_NOTE(LKL_FSPLIT_FAULT',
                  'LKL_FSPLIT_MAJOR : (fault & VM_FAULT_RETRY) ? LKL_FSPLIT_RETRY : LKL_FSPLIT_MINOR'):

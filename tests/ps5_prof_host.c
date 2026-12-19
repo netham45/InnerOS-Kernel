@@ -168,9 +168,9 @@ int lkl_ext_user_fault_profile_snapshot(struct k_fault_profile_ext *o)
 }
 int lkl_ext_user_fault_split_snapshot(lkl_u64 *out, unsigned int n)
 {
-    for (unsigned i = 0; i < n && i < 20; i++)
-        out[i] = (i % 2 == 0) ? 100 + i : 1599000ull * (10 + i);
-    return 20;
+    for (unsigned i = 0; i < n && i < 23; i++)
+        out[i] = i >= 20 ? 300 + i : (i % 2 == 0) ? 100 + i : 1599000ull * (10 + i);
+    return 23;
 }
 int lkl_cpu_acct_keystat_snapshot(struct k_keystat *o)
 {
@@ -527,7 +527,7 @@ int main(void)
     CHECK(strstr(ring, "ps5: sysfix 11 n=") != NULL && strstr(ring, "ps5: sysfix 231 n=") != NULL && strstr(ring, "ps5: sysfix 60 n=") != NULL && strstr(ring, "ps5: sysfix 25 n=") != NULL);
     CHECK(strstr(ring, "ps5: slowseg key=202 Isolated_Web_Co ms=926 host=ph101/900ms") != NULL);
     CHECK(strstr(ring, "ps5: perf entries sys=") != NULL && strstr(ring, "ps5: fext ms queue=") != NULL && strstr(ring, "ps5: fqh 16-23 ") != NULL);
-    CHECK(strstr(ring, "ps5: fsplit mm mf=100/11 ms=102/13 rf=104/15 rs=106/17 (n/ms: minor and retry handle_mm_fault, fast/slow)\n") != NULL);
+    CHECK(strstr(ring, "ps5: fsplit mm mf=100/11 ms=102/13 rf=104/15 rs=106/17 vma=320/321/322\n") != NULL);
     CHECK(strstr(ring, "ps5: fsplit io jf=108/19 js=110/21 lf=112/23 ls=114/25 ff=116/27 fs=118/29 thr_us=40\n") != NULL);
     CHECK(strstr(ring, "ps5: fx wake n=") != NULL && strstr(ring, "ps5: fx wait n=") != NULL && strstr(ring, "w0=") != NULL && strstr(ring, "eagain=") != NULL && strstr(ring, "ps5: fx flags private=123456789012 shared=5") != NULL);
     CHECK(strstr(ring, "ps5: fx who llvmpipe-19 calls=20000000 wake0=9500 ") != NULL && strstr(ring, "ps5: fx who llvmpipe-17 ") != NULL && strstr(ring, "ps5: fx who llvmpipe-16 ") == NULL);

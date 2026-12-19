@@ -38,7 +38,7 @@ int main(void)
 	u64 s[LKL_FSPLIT_N], part[3];
 	unsigned int g;
 
-	assert(LKL_FSPLIT_N == 20 && LKL_FSPLIT_SLOW_CYCLES == 65536);
+	assert(LKL_FSPLIT_N == 23 && LKL_FSPLIT_VMA == 20 && LKL_FSPLIT_SLOW_CYCLES == 65536);
 	assert(lkl_ext_user_fault_split_snapshot(NULL, 4) == -EINVAL);
 	snap(s);
 	for (g = 0; g < LKL_FSPLIT_N; g++)
@@ -46,6 +46,12 @@ int main(void)
 #if SPLIT
 	{
 		static const unsigned int base[5] = { LKL_FSPLIT_MINOR, LKL_FSPLIT_RETRY, LKL_FSPLIT_MAJOR, LKL_FSPLIT_MMAP, LKL_FSPLIT_FAULT };
+		LKL_FSP_COUNT(LKL_FSPLIT_VMA);                                  /* the three plain VMA-lock counters, one each, no cycles */
+		LKL_FSP_COUNT(LKL_FSPLIT_VMA + 1);
+		LKL_FSP_COUNT(LKL_FSPLIT_VMA + 1);
+		LKL_FSP_COUNT(LKL_FSPLIT_VMA + 2);
+		snap(s);
+		assert(s[LKL_FSPLIT_VMA] == 1 && s[LKL_FSPLIT_VMA + 1] == 2 && s[LKL_FSPLIT_VMA + 2] == 1);
 		unsigned int i;
 
 		for (i = 0; i < 5; i++) {
