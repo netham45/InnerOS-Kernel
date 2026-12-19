@@ -5,11 +5,11 @@ firmware sources (`~/ps5_kernel/a53-RE/recovered`); **V** = read from instructio
 
 ## 1. The flag
 
-Off by default.  Turn it on for one boot with `boot.extra_cmdline` = `ps5_hwdecomp=1` in the launcher's install config (it becomes the recipe's `cmdline.extra`, read by the core as a core option like
+Off by default, and it needs a LOCAL sample file (section 2: no game data is in this repository).  Turn it on for one boot with `boot.extra_cmdline` = `ps5_hwdecomp=1` in the launcher's install config (it becomes the recipe's `cmdline.extra`, read by the core as a core option like
 `ps5_unlend=`).  The first successful BOOT starts one core thread; it sleeps 20 s (the boot is never held up), then runs and prints, in the core log (the `ps5:` lines):
 
 ```
-ps5: hwdecomp start: 4 real Kraken blocks, waits bounded to 2000 ms, stops at the first timeout (risk: ...)
+ps5: hwdecomp start: <n> Kraken blocks from /data/inneros/hwdecomp-samples.bin, waits bounded to 2000 ms, stops at the first timeout (risk: ...)
 ps5: hwdecomp result=<state> att=<Kb0+ Kc0d ...> win=<K|B><b|c|f> var1=<n|-> smp=<4 chars> match=<m>/4 iters=<i> q4_iters=<j> lat_us=<min>/<p50>/<p99>/<max> mibps=<serial> q4_mibps=<4 deep> fail=<c>@<iter> leaked=<0|1>
 ```
 
@@ -22,8 +22,12 @@ character is the outcome: `+` output equals the software decode, `d` decoded but
 
 Borderlands 4 is Unreal IoStore: 361 `.utoc`/`.ucas` containers (116 GB), TOC version 8, **64 KiB compression blocks**, method "Oodle", Oodle statically linked in `Borderlands4.exe` (no `oo2core*.dll`, no
 DirectStorage).  Of the largest container 94 % of blocks are compressed, 9.4 GB into 23.2 GB; every one of 2826 sampled compressed blocks starts `8C 06` = **Kraken**, one quantum, one LZ chunk.
-`tools/ps5-hwdecomp-extract.py` picks four of them (two chunk modes, two sizes each); `tools/ps5-hwdecomp-samples.py` writes `core/target/ps5_hwdecomp/ps5_hwdecomp_samples.h` with the blocks and the SHA-256
-of their output from a SOFTWARE decoder (powzix ooz).  The 4 blocks are 4.2, 15.1, 24.4 and 33.0 KB (about 76 KB of the game's own compressed data; each decodes to 64 KiB).
+**No game data is committed.**  The experiment reads its blocks at run time from `/data/inneros/hwdecomp-samples.bin` on the console, a file YOU make from YOUR installed game (a missing or invalid file
+prints `result=skipped:no-samples errno=<n>` / `skipped:bad-samples code=<n>` and runs nothing).  Make it in two steps, keeping `samples.json` and the `.bin` out of git:
+`python3 tools/ps5-hwdecomp-extract.py > samples.json` where the game is (read-only; picks four blocks: two chunk modes, two sizes each), then
+`python3 tools/ps5-hwdecomp-samples.py --ooz-src <powzix/ooz checkout> samples.json hwdecomp-samples.bin` where a software Kraken decoder can be built (the expected SHA-256 of each block is the digest of
+its SOFTWARE decode; `--ooz-lib` takes a ready `libooz.so`), and copy the `.bin` to `/data/inneros/` on the console.  The file format (`HD_FILE_*`, `hd_samples_parse`) is in `ps5_hwdecomp_lib.h`: a 16 byte head,
+48 bytes per block (sizes, provenance, SHA-256), then the blocks.  The blocks are 4.2, 15.1, 24.4 and 33.0 KB of the game's compressed data, each decoding to 64 KiB.
 
 The experiment: (A) find the call and framing that decode sample 0 (a mode-0 block), (B) find which encoding of the chunk mode a mode-1 block needs, (C) decode all four with the winner, (D) 1000 timed serial
 decodes (latency = submit to wait return, comparison outside it) and 1000 four deep, every output compared with its SHA-256.
@@ -65,6 +69,7 @@ kernel_1060.bin's (`tests/ps5_hwdecomp_host.py` compares them with the image).  
 
 ## 6. Tests
 
-`OOZ_SRC=<powzix/ooz checkout> python3 tests/ps5_hwdecomp_host.py` (any host; builds ooz with a shim): the SHA-256, the framing and its refusals, the digest of every embedded sample against a fresh software
-decode, a software model of the engine under each hypothesis (the driver must find it), the bounds (timeout, budget, mismatch, overrun, stale output, no memory) and the glue's offsets against the kernel image.
-Without `OOZ_SRC`/`OOZ_LIB` only the parts that need no decoder run and the test says so.
+`PS5_HWDECOMP_SAMPLES=<your local sample file> OOZ_SRC=<powzix/ooz checkout> python3 tests/ps5_hwdecomp_host.py` (any host; builds ooz with a shim).  Always: the SHA-256, the framing and its
+refusals and the sample file parser, all on synthetic blocks (no game data), the glue's offsets against the kernel image, and a guard that no sample file or game data is tracked.  With the local samples and a
+software decoder as well: the digest of every sample against a fresh software decode, and a software model of the engine under each hypothesis (the driver must find it) with the bounds (timeout, budget,
+mismatch, overrun, stale output, no memory).  Without them the engine model is skipped and the test says so.

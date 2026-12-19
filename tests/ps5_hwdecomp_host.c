@@ -2,7 +2,8 @@
  * ps5_hwdecomp_host.c - host test of the hardware decompression experiment's framing, size table, driver and bounds (core/target/ps5_hwdecomp/ps5_hwdecomp_lib.c) against a SOFTWARE Kraken decoder.
  *
  * The decoder is powzix's ooz (GPL, so not in this repository): tests/ps5_hwdecomp_host.py builds it from $OOZ_SRC into a shared library with `int ooz_decompress(src, n, dst, dn)` and passes its path as
- * argv[1].  With no argument only the parts that need no decoder run (SHA-256, framing of the embedded samples, refusals).
+ * argv[1]; argv[2] is the LOCAL sample file ($PS5_HWDECOMP_SAMPLES: real blocks of the user's own installed game, made by tools/ps5-hwdecomp-samples.py; nothing of any game is in this repository).
+ * Without both, only what needs neither runs (SHA-256, framing and its refusals, the sample file parser, all on synthetic blocks) and the engine model is skipped.
  *
  * The "engine" is a software model of a53io_decompress_kblocks / a53io_decompress_block under one hypothesis about what the hardware wants (which call, whether it is given the chunk body, the chunk with its
  * header or the whole block, and which table bit carries the chunk mode).  It rebuilds a PC block from what the driver hands it and decodes THAT with ooz, so a framing the hypothesis does not accept fails
@@ -14,9 +15,10 @@
 #include <string.h>
 
 #include "ps5_hwdecomp_lib.c"
-#include "ps5_hwdecomp_samples.h"
 
-#define NS (sizeof(hd_samples) / sizeof(hd_samples[0]))
+static struct hd_sample samples[HD_MAX_SAMPLES];     /* from the local sample file ($PS5_HWDECOMP_SAMPLES), never from this repository */
+static unsigned ns;
+#define NS ns
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
 
 static int (*ooz)(const unsigned char *, size_t, unsigned char *, size_t);
@@ -200,7 +202,7 @@ static void sha_tests(void)
     }
     /* the python half compares hd_sha256 with hashlib over the bytes of every block of the local sample file (when there is one): print them */
     for (i = 0; i < NS; i++) {
-        hd_sha256(hd_samples[i].block, hd_samples[i].block_len, d);
+        hd_sha256(samples[i].block, samples[i].block_len, d);
         printf("blocksha %u ", i);
         for (k = 0; k < 32; k++)
             printf("%02x", d[k]);
@@ -228,8 +230,8 @@ static void frame_tests(void)
     struct hd_frame f;
     static hd_u8 blk[9000];
 
-    for (i = 0; i < NS; i++) {
-        const struct hd_sample *s = &hd_samples[i];
+    for (mode = 0; mode <= 1; mode++) {
+        const hd_u32 n = synth(blk, 4222, mode);
 
         CHECK(hd_frame_parse(blk, n, 65536, &f) == HD_FE_OK);
         CHECK(f.body_off == 8 && f.body_len == 4222 && f.body_len + 8 == n && f.mode == mode && (f.chunk_hdr & 0x800000));
@@ -247,24 +249,28 @@ static void frame_tests(void)
         CHECK(hd_table_entry(f.body_len, hd_extra_bits(&f, 1)) >> 63 == 1);
     }
     /* refusals: nothing is guessed */
-    memcpy(b, hd_samples[0].block, 8);
-    CHECK(hd_frame_parse(b, 7, 65536, &f) == HD_FE_SHORT);
-    b[1] = 0x0a;                                                     /* Mermaid */
-    CHECK(hd_frame_parse(b, hd_samples[0].block_len, 65536, &f) == HD_FE_BLOCKHDR);
-    memcpy(b, hd_samples[0].block, 8);
-    b[0] = 0xcc;                                                     /* stored block */
-    CHECK(hd_frame_parse(b, hd_samples[0].block_len, 65536, &f) == HD_FE_BLOCKHDR);
-    memcpy(b, hd_samples[0].block, 8);
-    CHECK(hd_frame_parse(b, hd_samples[0].block_len - 1, 65536, &f) == HD_FE_QUANTUM);       /* the quantum must be the whole block */
-    CHECK(hd_frame_parse(b, hd_samples[0].block_len, 0x20001, &f) == HD_FE_SIZE);            /* more than one chunk */
-    CHECK(hd_frame_parse(b, hd_samples[0].block_len, 3000, &f) == HD_FE_STORED);             /* compressed size >= decoded size */
-    b[5] &= 0x7f;                                                    /* entropy-only chunk */
-    CHECK(hd_frame_parse(b, hd_samples[0].block_len, 65536, &f) == HD_FE_NOLZ);
-    memcpy(b, hd_samples[0].block, 8);
-    b[7] ^= 1;                                                       /* chunk size disagrees with the quantum */
-    CHECK(hd_frame_parse(b, hd_samples[0].block_len, 65536, &f) == HD_FE_CHUNK);
-    b[2] = 0x03; b[3] = 0xff; b[4] = 0xff;                           /* the memset / whole-match quantum */
-    CHECK(hd_frame_parse(b, hd_samples[0].block_len, 65536, &f) == HD_FE_QUANTUM);
+    {
+        const hd_u32 n = synth(blk, 4222, 0);
+
+        CHECK(hd_frame_parse(blk, 7, 65536, &f) == HD_FE_SHORT);
+        blk[1] = 0x0a;                                                   /* Mermaid */
+        CHECK(hd_frame_parse(blk, n, 65536, &f) == HD_FE_BLOCKHDR);
+        synth(blk, 4222, 0);
+        blk[0] = 0xcc;                                                   /* stored block */
+        CHECK(hd_frame_parse(blk, n, 65536, &f) == HD_FE_BLOCKHDR);
+        synth(blk, 4222, 0);
+        CHECK(hd_frame_parse(blk, n - 1, 65536, &f) == HD_FE_QUANTUM);   /* the quantum must be the whole block */
+        CHECK(hd_frame_parse(blk, n, 0x20001, &f) == HD_FE_SIZE);        /* more than one chunk */
+        CHECK(hd_frame_parse(blk, n, 3000, &f) == HD_FE_STORED);         /* compressed size >= decoded size */
+        blk[5] &= 0x7f;                                                  /* entropy-only chunk */
+        CHECK(hd_frame_parse(blk, n, 65536, &f) == HD_FE_NOLZ);
+        synth(blk, 4222, 0);
+        blk[7] ^= 1;                                                     /* chunk size disagrees with the quantum */
+        CHECK(hd_frame_parse(blk, n, 65536, &f) == HD_FE_CHUNK);
+        blk[2] = 0x03; blk[3] = 0xff; blk[4] = 0xff;                     /* the memset / whole-match quantum */
+        CHECK(hd_frame_parse(blk, n, 65536, &f) == HD_FE_QUANTUM);
+    }
+
 }
 
 /* The sample file parser, on a file made here from the synthetic blocks (no game data). */
@@ -347,14 +353,22 @@ static int load_samples(const char *path)
 
 static void sample_hash_tests(void)
 {
+    unsigned k;
+
+    CHECK(ns == 4);                                                  /* the model below knows the tool's order: mode 0, 1, 0, 1 */
+    for (k = 0; k < ns; k++) {
+        struct hd_frame fr;
+
+        CHECK(hd_frame_parse(samples[k].block, samples[k].block_len, samples[k].dec_len, &fr) == HD_FE_OK && fr.mode == (k & 1));
+    }
     unsigned i;
     static unsigned char out[0x10040];
     hd_u8 d[32];
 
     for (i = 0; i < NS; i++) {
-        CHECK(ooz(hd_samples[i].block, hd_samples[i].block_len, out, hd_samples[i].dec_len) == (int)hd_samples[i].dec_len);
-        hd_sha256(out, hd_samples[i].dec_len, d);
-        CHECK(memcmp(d, hd_samples[i].sha, 32) == 0);                /* the embedded digest IS the software decode */
+        CHECK(ooz(samples[i].block, samples[i].block_len, out, samples[i].dec_len) == (int)samples[i].dec_len);
+        hd_sha256(out, samples[i].dec_len, d);
+        CHECK(memcmp(d, samples[i].sha, 32) == 0);                /* the embedded digest IS the software decode */
     }
 }
 
@@ -366,7 +380,7 @@ static void model_tests(void)
 
     /* the hypothesis: kblocks, chunk body, the mode in bits 11..14 */
     e = eng(1, 1, HD_SRC_BODY, 1);
-    r = run(&e, hd_samples, NS);
+    r = run(&e, samples, NS);
     CHECK(r.state == HD_ST_OK && r.have_winner && r.win_api == HD_API_K && r.win_src == HD_SRC_BODY);
     CHECK(r.win_var1 == 1 && r.matched == NS && r.iters == HD_LOOP_ITERS && r.q_iters == HD_LOOP_ITERS && !r.leaked);
     CHECK(r.nattempts == 3 && r.att[0].outcome == HD_OUT_MATCH && r.att[1].var == 0 && r.att[1].outcome == HD_OUT_DIFF && r.att[2].var == 1 && r.att[2].outcome == HD_OUT_MATCH);
@@ -379,89 +393,89 @@ static void model_tests(void)
     /* the other encodings of the mode are found the same way */
     for (i = 2; i <= 4; i++) {
         e = eng(1, 1, HD_SRC_BODY, (int)i);
-        r = run(&e, hd_samples, NS);
+        r = run(&e, samples, NS);
         CHECK(r.state == HD_ST_OK && r.win_api == HD_API_K && r.win_var1 == i && r.matched == NS);
     }
 
     /* the engine wants the chunk with its header: kblocks/body fails, kblocks/chunk wins; the mode rides in the chunk header, so the first variant does */
     e = eng(1, 1, HD_SRC_CHUNK, 0);
-    r = run(&e, hd_samples, NS);
+    r = run(&e, samples, NS);
     CHECK(r.state == HD_ST_OK && r.win_api == HD_API_K && r.win_src == HD_SRC_CHUNK && r.win_var1 == 0 && r.matched == NS && r.att[0].outcome != HD_OUT_MATCH);
 
     /* only the block call: no extra bits, so a mode-1 block cannot be told and only the mode-0 ones match; the loops use those */
     e = eng(0, 1, HD_SRC_BODY, 0);
-    r = run(&e, hd_samples, NS);
+    r = run(&e, samples, NS);
     CHECK(r.state == HD_ST_OK && r.win_api == HD_API_B && r.win_src == HD_SRC_BODY && r.win_var1 == 0xff && r.matched == 2);
     CHECK(r.att[0].outcome == HD_OUT_SUBMIT && r.att[0].rc == 22 && r.att[1].outcome == HD_OUT_SUBMIT);
     CHECK(r.sample_out[0] == HD_OUT_MATCH && r.sample_out[1] == HD_OUT_DIFF && r.sample_out[2] == HD_OUT_MATCH && r.sample_out[3] == HD_OUT_DIFF);
 
     /* the block call wants the whole PC block: found last */
     e = eng(0, 1, HD_SRC_FULL, 0);
-    r = run(&e, hd_samples, NS);
+    r = run(&e, samples, NS);
     CHECK(r.state == HD_ST_OK && r.win_api == HD_API_B && r.win_src == HD_SRC_FULL && r.matched == NS && r.nattempts == 5);
 
     /* nothing the experiment tries is accepted: no framing, no loop, no bytes counted */
     e = eng(1, 1, HD_SRC_BODY, -1);
-    r = run(&e, hd_samples, NS);
+    r = run(&e, samples, NS);
     CHECK(r.state == HD_ST_NO_FRAMING && !r.have_winner && r.nattempts == 6 && r.iters == 0 && r.mibps == 0);
 
     /* a wait that times out: stop for good, buffers left to the A53, not a single further call */
     e = eng(1, 1, HD_SRC_BODY, 1);
     e.hang_at = 3;
-    r = run(&e, hd_samples, NS);
+    r = run(&e, samples, NS);
     CHECK(r.state == HD_ST_TIMEOUT && r.leaked == 1 && e.waits == 3 && e.submits == 3 && r.att[2].outcome == HD_OUT_TIMEOUT);
     e = eng(1, 1, HD_SRC_BODY, 1);
     e.hang_at = 300;                                                 /* in the serial loop */
-    r = run(&e, hd_samples, NS);
+    r = run(&e, samples, NS);
     CHECK(r.state == HD_ST_TIMEOUT && r.leaked == 1 && r.fail_out == HD_OUT_TIMEOUT && e.waits == 300 && e.submits == 300);
     e = eng(1, 1, HD_SRC_BODY, 1);
     e.hang_at = 1100;                                                /* in the pipelined loop: the ones already submitted are still waited for, the hang is the last call */
-    r = run(&e, hd_samples, NS);
+    r = run(&e, samples, NS);
     CHECK(r.state == HD_ST_TIMEOUT && r.leaked == 1 && e.waits == 1100 && r.iters == HD_LOOP_ITERS);
 
     /* a wrong byte in the loop stops it at once and the statistics cover what completed */
     e = eng(1, 1, HD_SRC_BODY, 1);
     e.flip_after = 500;
-    r = run(&e, hd_samples, NS);
+    r = run(&e, samples, NS);
     CHECK(r.state == HD_ST_LOOP_FAIL && r.fail_out == HD_OUT_DIFF && r.iters > 400 && r.iters < 500 && r.q_iters == 0 && r.p50_us == 43);
     CHECK(e.waits == e.submits && e.waits > r.iters);               /* no call after the failing one */
     /* an engine that reports success and writes nothing is caught even when the buffer still holds the right bytes of the previous decode (one sample, one slot) */
     e = eng(1, 1, HD_SRC_BODY, 0);
     e.stale_after = 100;
-    r = run(&e, hd_samples, 1);
+    r = run(&e, samples, 1);
     CHECK(r.state == HD_ST_LOOP_FAIL && r.fail_out == HD_OUT_DIFF && r.iters > 90 && r.iters < 100);
     /* a wait that times out in the first attempt, and in the all-samples pass */
     e = eng(1, 1, HD_SRC_BODY, 1);
     e.hang_at = 1;
-    r = run(&e, hd_samples, NS);
+    r = run(&e, samples, NS);
     CHECK(r.state == HD_ST_TIMEOUT && r.leaked == 1 && e.submits == 1 && e.waits == 1 && r.nattempts == 1 && r.att[0].outcome == HD_OUT_TIMEOUT);
     e = eng(1, 1, HD_SRC_BODY, 1);
     e.hang_at = 5;
-    r = run(&e, hd_samples, NS);
+    r = run(&e, samples, NS);
     CHECK(r.state == HD_ST_TIMEOUT && r.leaked == 1 && e.submits == 5 && e.waits == 5 && r.sample_out[1] == HD_OUT_TIMEOUT);
     /* a write past the output buffer is caught by the guard */
     e = eng(1, 1, HD_SRC_BODY, 1);
     e.overrun_after = 50;
-    r = run(&e, hd_samples, NS);
+    r = run(&e, samples, NS);
     CHECK(r.state == HD_ST_LOOP_FAIL && r.fail_out == HD_OUT_GUARD);
 
     /* the whole-run bound */
     e = eng(1, 1, HD_SRC_BODY, 1);
     e.jump_at = 40;
-    r = run(&e, hd_samples, NS);
+    r = run(&e, samples, NS);
     CHECK(r.state == HD_ST_BUDGET && r.iters > 0 && r.iters < 40);
 
     /* no memory, and a sample that is not framable: no call at all */
     e = eng(1, 1, HD_SRC_BODY, 1);
     e.alloc_fail = 1;
-    r = run(&e, hd_samples, NS);
+    r = run(&e, samples, NS);
     CHECK(r.state == HD_ST_NO_MEMORY && e.submits == 0);
     {
         struct hd_sample bad[2];
         hd_u8 blk[64];
 
-        memcpy(bad, hd_samples, sizeof(bad));
-        memcpy(blk, hd_samples[1].block, 8);
+        memcpy(bad, samples, sizeof(bad));
+        memcpy(blk, samples[1].block, 8);
         bad[1].block = blk;
         bad[1].block_len = 8;
         e = eng(1, 1, HD_SRC_BODY, 1);
