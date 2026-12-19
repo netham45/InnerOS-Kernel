@@ -204,7 +204,11 @@ unsigned long lkl_core_user_option(const char *key, unsigned long dflt)
         end = p;
         while (*end && *end != ' ' && *end != '\t')
             end++;
-        if ((unsigned long)(end - p) > klen + 1 && !__builtin_memcmp(p, key, klen) && p[klen] == '=') {
+        unsigned long ki = 0;
+
+        while (ki < klen && (unsigned long)(end - p) > klen + 1 && p[ki] == key[ki])
+            ki++;
+        if ((unsigned long)(end - p) > klen + 1 && ki == klen && p[klen] == '=') {
             const char *q = p + klen + 1;
             unsigned long v = 0, radix = 10;
             int ok = 1;
