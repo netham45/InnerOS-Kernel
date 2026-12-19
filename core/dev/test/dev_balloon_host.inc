@@ -715,3 +715,80 @@ static void t_balloon_stale_stats(void)
     CHECK(eff != 0);
     end();
 }
+
+/* ---- the GPU's demand wins for a while: LKL_BALLOON_F_STARVED --------------------------------------------------------------------------------------------------
+ * The guest is short of memory (hold after hard pressure, MemAvailable far under the guard): a plain raise is refused.  A starved raise is not (cap 50 %, no hold / ceiling / guard), soft and hard
+ * pressure other than an OOM kill do not take the balloon back while it lasts, an OOM kill does, and after BALLOON_STARVED_TICKS the protections are back. */
+static int s_target(struct drv *d, uint64_t want, uint32_t flags, uint32_t *effective)
+{
+    struct lkl_ctl_balloon_args a = { .size = sizeof(a), .cmd = LKL_BALLOON_TARGET, .flags = flags, .target_pages = want };
+    int e = lkl_dev_balloon_ctl(&g_main_td, &a);
+
+    *effective = mmio_r(d, 0x100);
+    return e;
+}
+static void t_balloon_starved(void)
+{
+    struct drv d;
+    int posted = 0, id = -1;
+    uint32_t eff;
+    volatile uint64_t *ram;
+
+    reset_mocks();
+    ram = (volatile uint64_t *)arena_alloc((uint64_t)P_FRAMES * 4096);
+    (void)ram;
+    CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
+    CHECK_EQ(lkl_dev_balloon_add_test(P_FRAMES, 0, &id), 0);
+    drv_probe(&d, 0, 3, 128);
+    CHECK_EQ(p_target(&d, 256, &eff), 0);
+    CHECK_EQ(eff, 256);
+    g_stats(&d, &posted, 4 * GIB, 3 * GIB, 16 * 4096, 0, 0);                /* hard pressure (a swap-in): the balloon goes back and a hold starts */
+    CHECK(g_wait_target(&d, 0, 1500));
+    CHECK_EQ(p_target(&d, 512, &eff), 0);
+    CHECK_EQ(eff, 0);                                                         /* a plain raise is refused */
+    CHECK_EQ(s_target(&d, 512, 0, &eff), 0);
+    CHECK_EQ(eff, 0);
+    /* The guest is also nearly out of memory: MemAvailable 100 MiB of 4 GiB, far under the guard.  The starved raise gets through all of it. */
+    g_stats(&d, &posted, 4 * GIB, 100 * MIB_, 16 * 4096, 1 * MIB_, 3);
+    usleep(150000);
+    CHECK_EQ(s_target(&d, 4000, LKL_BALLOON_F_STARVED, &eff), 0);
+    CHECK_EQ(eff, 1024);                                                      /* the starved cap: 50 % of 2048 frames, not 25 % */
+    /* While it lasts, soft and hard pressure (swap-in, stalls, low MemAvailable, swap-out) do not take it back. */
+    g_stats(&d, &posted, 4 * GIB, 100 * MIB_, 16 * 4096, 1 * MIB_, 3);
+    usleep(800000);                                                           /* more than BALLOON_STUCK_TICKS (4) ticks of an inflation that does not move: it is not abandoned while starved */
+    CHECK_EQ(mmio_r(&d, 0x100), 1024);
+    CHECK(lkl_dev_balloon_hard_events() == 0);                               /* nothing took it back (the inflation is not abandoned either: the driver holds 0 of the 1024) */
+    /* An OOM kill in the guest is the one thing that still wins. */
+    CHECK(posted == 0 || drv_wait_used(&d, 2, posted, 3000));
+    p_stats(&d, 4 * GIB, 100 * MIB_, 1);
+    posted++;
+    CHECK(posted == 0 || drv_wait_used(&d, 2, posted, 3000));
+    p_stats(&d, 4 * GIB, 100 * MIB_, 2);
+    posted++;
+    CHECK(g_wait_target(&d, 0, 1500));
+    CHECK(lkl_dev_balloon_hard_events() == 1);
+    end();
+}
+
+/* The demand lapses: BALLOON_STARVED_TICKS after the last starved raise the guest's protections are back (soft pressure halves the balloon again). */
+static void t_balloon_starved_lapses(void)
+{
+    struct drv d;
+    int posted = 0, id = -1;
+    uint32_t eff;
+    volatile uint64_t *ram;
+
+    reset_mocks();
+    ram = (volatile uint64_t *)arena_alloc((uint64_t)P_FRAMES * 4096);
+    (void)ram;
+    CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
+    CHECK_EQ(lkl_dev_balloon_add_test(P_FRAMES, 0, &id), 0);
+    drv_probe(&d, 0, 3, 128);
+    CHECK_EQ(s_target(&d, 800, LKL_BALLOON_F_STARVED, &eff), 0);
+    CHECK_EQ(eff, 800);
+    mmio_w(&d, 0x104, 800);                                                   /* the driver inflated */
+    usleep(3500000);                                                          /* BALLOON_STARVED_TICKS = 30 ticks of 100 ms (tests/core_balloon_host.py), and then some */
+    g_stats(&d, &posted, 4 * GIB, 200 * MIB_, 0, 0, 0);                       /* soft pressure: MemAvailable under its floor */
+    CHECK(g_wait_target(&d, 400, 2000));
+    end();
+}

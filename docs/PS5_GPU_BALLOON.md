@@ -71,6 +71,13 @@ a `lent` flag, an epoch and `pos`, the balloon's depth in 4 KiB pages when the g
     allows one 64 MiB probing raise (snapshots flow only while the balloon is in use: the last one under a guest hog would otherwise refuse every raise for ever), and pressure that simply continues is ONE
     hold episode (the 8x backoff counts new episodes, not snapshots).
   * *Raise guard*: a raise takes at most half of MemAvailable above the guard (the larger of 768 MiB and 15 % of MemTotal), never more; below the guard none.  An inflation in progress stops where it is when MemAvailable falls under the guard (the driver's allocations run the guest's reclaim).
+  * ***GPU starved* (`LKL_BALLOON_F_STARVED`, 2026-12-19)**.  Everything above makes the guest win, which is exactly wrong when the guest is swap-bound and the game's buffers have nowhere else to go (BL4 at a 3.9 GiB guest: the
+    policy asked 278528 pages, the core kept 0 or 16384, RADV logged `balloon gave up after 609 ms: can lend 0 target 0` and the allocation fell through to the flexible spill or failed [the log has 8 such lines in that session]).  gpud's policy now flags a TARGET `STARVED` for 60 s after
+    an allocation could not be served (`PS5_BALLOON_STARVED_MS`), and sends the same TARGET again every 5 s while the guest holds less than it (the core's own window is `BALLOON_STARVED_TICKS` = 60 s).  While the window is
+    open the core: caps at **50 %** of guest RAM, ignores the hold, the AIMD ceiling and the MemAvailable raise guard, treats low MemAvailable, swapping, refaults, direct-reclaim stalls and a swap-in as nothing (no shrink, no hold), and
+    does not give an inflation up that the driver cannot move (the driver keeps retrying: that is the guest reclaiming, swapping, to make room).  An OOM kill in the guest still gives the whole unlent balloon back at once.  A core without
+    the flag answers EINVAL and gpud sends without it.  Host tests: `tests/core_balloon_host.py` (`t_balloon_starved`, `t_balloon_starved_lapses`), `gpu-server/tests/ps5-balloon-policy.c` (`poll_starved`).  Not run on the console.
+    The trade is deliberate: the GPU's memory comes out of a guest that is already short, so the guest swaps harder.  It cannot make a guest with less RAM than the game's working set fast; a larger donation can.
   * A shrink is clamped to the floor under lent groups.  RADV's allocator never sets the target.
   gpud's policy backs off from a clamped raise: 10 s, then 20, 40, 80 s while the core keeps refusing.
 

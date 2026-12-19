@@ -277,7 +277,7 @@ static int op_balloon(void *td, void *arg, unsigned cf)
     if (e)
         return e;
     if (a.cmd < LKL_BALLOON_TARGET || a.cmd > LKL_BALLOON_RUNS ||
-        a.flags != 0 || a.pad != 0)
+        (a.flags & ~LKL_BALLOON_F_STARVED) != 0 || (a.flags != 0 && a.cmd != LKL_BALLOON_TARGET) || a.pad != 0)
         return LKL_EINVAL;
     e = lkl_dev_balloon_ctl(td, &a);
     if (c_out(cf, &a, arg, sizeof(a)) != 0 && e == 0)

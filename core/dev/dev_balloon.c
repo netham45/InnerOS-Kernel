@@ -23,6 +23,14 @@ extern int lkl_printf(const char *fmt, ...);
  * memory" when MemAvailable is under the larger of BALLOON_AVAIL_MIN_BYTES and BALLOON_AVAIL_PCT percent of MemTotal; it keeps a guard above that (the larger of
  * BALLOON_GUARD_MIN_BYTES and BALLOON_GUARD_PCT percent) that no raise may eat into. */
 #define BALLOON_MAX_PCT          25u
+/* GPU starvation (LKL_BALLOON_F_STARVED): gpud has allocations failing for want of this memory (a game that has taken its direct pool and would otherwise die).  The guest and the GPU draw on the
+ * same memory, and a guest that swaps is slow while a game that cannot allocate is dead, so for BALLOON_STARVED_TICKS after the last starved raise: the cap is BALLOON_MAX_PCT_STARVED, a raise is not
+ * refused by the hold, the ceiling or the guard, soft pressure (low MemAvailable, swapping, refaults, reclaim stalls, a swap-in) neither shrinks nor holds the balloon, and an inflation the driver
+ * cannot move is not abandoned.  Only an OOM kill (the guest losing a process) still gives the memory back at once. */
+#define BALLOON_MAX_PCT_STARVED  50u
+#ifndef BALLOON_STARVED_TICKS
+#define BALLOON_STARVED_TICKS    240u     /* 60 s */
+#endif
 #define BALLOON_AVAIL_PCT        6u
 #define BALLOON_AVAIL_MIN_BYTES  (256ull << 20)
 #define BALLOON_GUARD_PCT        15u
@@ -73,6 +81,7 @@ struct dev_balloon {
     u32 stat_seen;
     u32 stats_fresh;           /* a snapshot arrived that the worker has not judged yet */
     u32 hold;                  /* ticks left in which a raise of the target is refused */
+    u32 starved;               /* ticks left in which the guest's protections yield to the GPU's demand (BALLOON_STARVED_TICKS after the last LKL_BALLOON_F_STARVED raise) */
     u32 oom_valid;
     u64 oom_seen;
     u64 swapin_seen, swapout_seen, stall_seen;   /* the previous snapshot's counters */
@@ -295,6 +304,10 @@ static void balloon_pressure_locked(struct dev_balloon *b)
     hard = oom_up || avail < min_avail / 2 || swapped_in >= BALLOON_SWAPIN_PAGES || stalls >= BALLOON_STALLS ||
            refaults >= BALLOON_REFAULT_HARD;
     soft = avail < min_avail || swapped_out >= BALLOON_SWAPOUT_PAGES || refaults >= BALLOON_REFAULT_SOFT;
+    if (b->starved != 0) {            /* the GPU is short: only the guest losing a process takes the memory back */
+        hard = oom_up;
+        soft = 0;
+    }
     if (b->owner.floor != NULL)
         floor = b->owner.floor(b->owner.ctx, balloon_batch(b));
     if (hard || soft) {
@@ -338,7 +351,7 @@ static void balloon_pressure_locked(struct dev_balloon *b)
             b->hold = hold;
         return;
     }
-    if (cur > actual && avail < balloon_guard_bytes(total)) {          /* inflation guard */
+    if (b->starved == 0 && cur > actual && avail < balloon_guard_bytes(total)) {          /* inflation guard */
         b->guard_stops++;
         balloon_set_target_locked(b, actual > floor ? actual : (u32)floor);
     }
@@ -385,6 +398,8 @@ static void balloon_tick_locked(struct dev_balloon *b)
 
     if (b->hold != 0)
         b->hold--;
+    if (b->starved != 0)
+        b->starved--;
     if (b->quiet < 0xffffu)
         b->quiet++;
     {
@@ -394,7 +409,7 @@ static void balloon_tick_locked(struct dev_balloon *b)
         balloon_regrow_locked(b);
         /* An inflation that is not moving: the driver retries every 200 ms ("Out of puff"), each try is reclaim in a guest that has nothing to give.  Give up at
          * what it holds, and treat it as soft pressure (the ceiling does not grow back for a while). */
-        if (cur > actual && actual <= b->last_actual) {
+        if (cur > actual && actual <= b->last_actual && b->starved == 0) {
             if (++b->stuck >= BALLOON_STUCK_TICKS) {
                 u64 floor = b->owner.floor != NULL ? b->owner.floor(b->owner.ctx, balloon_batch(b)) : 0;
 
@@ -460,7 +475,7 @@ static void balloon_worker(void *arg)
         }
         seq = __atomic_load_n(&b->wake, __ATOMIC_ACQUIRE);
         wait_ms = (__atomic_load_n(&b->config[0], __ATOMIC_ACQUIRE) != 0 ||
-                   __atomic_load_n(&b->config[1], __ATOMIC_ACQUIRE) != 0 || b->hold != 0) ? BALLOON_TICK_MS : 60000u;
+                   __atomic_load_n(&b->config[1], __ATOMIC_ACQUIRE) != 0 || b->hold != 0 || b->starved != 0) ? BALLOON_TICK_MS : 60000u;
         dev_ops->mutex_unlock(b->lock);
         ret = lkl_host_wait_ms_teardown(&b->wake, seq, wait_ms);
         /* A tick is BALLOON_TICK_MS of the clock, not "a wait that timed out": the guest's own traffic (a stats snapshot, its `actual`) wakes this thread more
@@ -697,17 +712,22 @@ int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
          * guest would reach a lent page and block its balloon work item); while the guest is under pressure nothing raises it; and a raise takes at most half of
          * the guest's headroom above its guard (balloon_raise_limit_locked).  The guest always wins. */
         u64 want = a->target_pages, floor = 0, limit;
-        const u64 cap = b->ram_frames * BALLOON_MAX_PCT / 100u;
+        const int starved = (a->flags & LKL_BALLOON_F_STARVED) != 0;
+        const u64 cap = b->ram_frames * (starved || b->starved != 0 ? BALLOON_MAX_PCT_STARVED : BALLOON_MAX_PCT) / 100u;
         const u32 cur = __atomic_load_n(&b->config[0], __ATOMIC_ACQUIRE);
 
+        if (starved)
+            b->starved = BALLOON_STARVED_TICKS;
         if (want > cap)
             want = cap;
-        if (want > cur && b->hold != 0)
+        if (want > cur && b->hold != 0 && !starved)
             want = cur;
         balloon_regrow_locked(b);
+        if (starved && b->ceiling < cap)
+            b->ceiling = (u32)cap;
         if (want > cur && want > b->ceiling)
             want = b->ceiling > cur ? b->ceiling : cur;
-        limit = balloon_raise_limit_locked(b);
+        limit = starved ? ~0ull : balloon_raise_limit_locked(b);
         if (want > cur && want > limit)
             want = limit > cur ? limit : cur;
         if (b->owner.floor != NULL)

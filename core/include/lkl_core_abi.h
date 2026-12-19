@@ -325,6 +325,10 @@ struct lkl_ctl_ram_args {
 #define LKL_BALLOON_GET_RUN 5u
 #define LKL_BALLOON_PUT_RUN 6u
 #define LKL_BALLOON_RUNS    7u
+/* TARGET with flags = LKL_BALLOON_F_STARVED: the GPU's allocations are failing for want of this memory.  The core then lets the GPU win for a minute (dev_balloon.c, BALLOON_STARVED_TICKS):
+ * the cap rises from 25 % to 50 % of guest RAM, the hold / ceiling / MemAvailable guard do not refuse the raise, and only an OOM kill in the guest takes the balloon back.  A core without
+ * the flag answers EINVAL: retry without it. */
+#define LKL_BALLOON_F_STARVED 1u
 struct lkl_ctl_balloon_args {
     lkl_u32 size;
     lkl_u32 cmd;
