@@ -42,6 +42,11 @@ static unsigned int poll_queues;
 module_param(poll_queues, uint, 0644);
 MODULE_PARM_DESC(poll_queues, "The number of dedicated virtqueues for polling I/O");
 
+/* InnerOS overlay: read-ahead window of every virtio-blk disk in KiB (virtio_blk.read_ahead_kb= on the command line); 0 keeps the block layer's default. */
+static unsigned int read_ahead_kb = 32;
+module_param(read_ahead_kb, uint, 0444);
+MODULE_PARM_DESC(read_ahead_kb, "Read-ahead window of the disk in KiB (0 = the block layer's default)");
+
 static int major;
 static DEFINE_IDA(vd_index_ida);
 
@@ -1580,6 +1585,13 @@ static int virtblk_probe(struct virtio_device *vdev)
 	err = device_add_disk(&vdev->dev, vblk->disk, virtblk_attr_groups);
 	if (err)
 		goto out_cleanup_disk;
+
+	/* InnerOS overlay: the disk's read-ahead window.  The block layer's 128 KiB default is for a disk with RAM to spare; in a guest squeezed by a title's mapped paks every
+	 * random mapped fault pulled in 32 pages it mostly did not need (docs/PS5_GUEST_MEMORY_TUNING.md: the same squeeze takes 48 s at 128 KiB, 30 s at 64, 17 s at 32 and 14 s
+	 * at 16, and a cold sequential read() runs 1.9 GiB/s at every value from 16 up).  virtio_blk.read_ahead_kb=0 keeps the block layer's value; a write to
+	 * /sys/block/vdX/queue/read_ahead_kb still overrides this at run time. */
+	if (read_ahead_kb)
+		vblk->disk->bdi->ra_pages = DIV_ROUND_UP(read_ahead_kb, PAGE_SIZE / 1024);
 
 	return 0;
 

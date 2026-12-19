@@ -150,9 +150,63 @@ def matrix(q):
     q.gate('th-compare', compare)
 
 
+def knob_matrix(q):
+    """THRASH_KNOBS="base:;zstd:zswap.compressor=zstd;lz4:zswap.compressor=lz4,..." (sets separated by ';', each `name:key=value,key=value`; keys in fixtures/thrash_probe.c apply_knobs): the same
+    squeeze once per set and repeat, sets interleaved so no set always pays for the cold start; the rows carry refaults, major faults, swap-ins and the latency of the anonymous misses."""
+    hot, cold, anon, ops = SHAPE
+    if os.environ.get('THRASH_SHAPE'):
+        hot, cold, anon, ops = (int(x) for x in os.environ['THRASH_SHAPE'].split(','))
+    repeats = int(os.environ.get('THRASH_REPEATS', '3'))
+    sets = []
+    for item in os.environ['THRASH_KNOBS'].split(';'):
+        name, _, spec = item.partition(':')
+        sets.append((name.strip(), spec.strip()))
+    runs = []
+
+    def mx():
+        first = True
+        for rep in range(repeats):
+            order = sets if rep % 2 == 0 else list(reversed(sets))
+            for name, spec in order:
+                label = f'{name}-r{rep}'
+                if os.environ.get('THRASH_REBOOT') and not first:
+                    # A run leaves the guest in a state the next one inherits (zswap pool, fragmentation, slab): the elapsed time of the same squeeze is 2.6 s on a fresh boot and 30-75 s
+                    # after a run.  Every run starts from a fresh boot, so the sets are compared from the same state.
+                    q.control('rb-' + label + '-halt', 'halt', required=True)
+                    q.control('rb-' + label + '-reset', 'reset')
+                    q.boot_fixture_init()
+                first = False
+                row, out = q.probe(label, 'run', '-1', '-1', str(hot), str(cold), str(anon), str(ops), '/dev/vdc', '/dev/vdd', spec or 'none=0', seconds=900)
+                res = results(out)
+                errs = [r for r in common.objects(out) if r.get('fixture') == 'thrash_probe' and r.get('event') in ('error', 'knob', 'defaults', 'seqread')]
+                q.emit(dict(kind='thrash-knob-run', label=label, name=name, status=row.get('status'), events=errs, result=res[-1] if res else None))
+                if not (row.get('status') == 0 and res):          # a failed run is a row, not the end of the sweep (the guest is rebooted for the next one)
+                    q.emit(dict(kind='thrash-knob-run-failed', label=label, status=row.get('status'), out=out[-600:]))
+                if res:
+                    runs.append((name, res[-1]))
+        log = q.logs('th-knob-log')
+        bad = [line for line in log.splitlines() if BAD_KERNEL.search(line)]
+        q.check('th-knob-kernel-log-clean', not bad, bad[:12])
+    q.gate('th-knobs', mx)
+
+    def compare():
+        out = {}
+        for key in ('elapsed_ms', 'majflt', 'workingset_refault_file', 'workingset_refault_anon', 'pswpin', 'pswpout', 'zswpin', 'zswpout', 'swap_ra', 'swap_ra_hit', 'pgsteal_direct', 'psi_some_ms',
+                    'anon_slow_n', 'anon_slow_mean_us', 'anon_slow_p99_us', 'anon_max_us', 'zswap_kb', 'zswapped_kb'):
+            for name, _ in sets:
+                v = [r[key] for n, r in runs if n == name and key in r]
+                out.setdefault(key, {})[name] = (sum(v) / len(v)) if v else None
+        q.emit(dict(kind='thrash-knob-compare', runs=len(runs), mean=out))
+        q.check('th-knob-compare-have-all', all(v is not None for v in out.get('elapsed_ms', {}).values()), out.get('elapsed_ms'))
+    q.gate('th-knobs-compare', compare)
+
+
 def main():
     q = Thrash()
     q.args_extra = dict(pagecache_cycles=0, k0_cycles=1)
+    if os.environ.get('THRASH_KNOBS'):
+        q.planned = ['k0-loader', 'th-knobs', 'th-knobs-compare']
+        return base.run_guarded(q, knob_matrix)
     q.planned = ['k0-loader', 'th-info', 'th-matrix', 'th-compare']
     return base.run_guarded(q, matrix)
 
