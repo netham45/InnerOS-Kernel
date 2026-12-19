@@ -615,6 +615,9 @@ int ps5wl_session_virgl_enabled(void)
     return env_uint("PS5WL_GPU_VIRGL", 0) == 1;
 }
 
+/* The floor of the core's page-table reserve, in MiB: PS5_PTRES_FLOOR_BYTES in core/target/ps5/ps5_ptpool.h (keep in step). */
+#define PS5WL_PT_RESERVE_FLOOR_MIB 96u
+
 /* Single source of truth for both BOOT's guest memory and the pre-BOOT
  * RAMMAP self-test/range guard. A native-app override may make the guest
  * smaller than the donated extent; exposing the remainder would be unsafe. */
@@ -629,6 +632,15 @@ static int guest_ram_bytes(unsigned donated_mib, uint64_t *ram_bytes)
 #endif
     if (config.has_slack)
         reserve_mib = config.slack_mib;
+    else if (reserve_mib && donated_mib) {
+        /* The build's reserve (192 MiB, sized for a 12 GiB guest) is a ceiling: the core's page-table reserve is max(96 MiB, 1/64 of the guest RAM)
+         * (core/target/ps5/ps5_ptpool.c ps5_ptres_want, PS5_PTRES_FLOOR_BYTES: a user decision, 32 GiB of 4 KiB mappings whatever the RAM), so a 4-5 GiB donation
+         * kept 96 MiB of direct memory outside the guest that nothing used.  1/64 of the whole donation is more than 1/64 of the RAM that is left, so BOOT's
+         * "mandatory reserve" test always passes. */
+        unsigned need_mib = (donated_mib + 63) / 64;
+        if (need_mib < PS5WL_PT_RESERVE_FLOOR_MIB) need_mib = PS5WL_PT_RESERVE_FLOOR_MIB;
+        if (need_mib < reserve_mib) reserve_mib = need_mib;
+    }
     if (donated_mib != 0 && (reserve_mib >= donated_mib || donated_mib - reserve_mib <= 16))
         return -ENOMEM;
     unsigned ram_mib = env_uint("PS5WL_LKL_RAM_MIB",

@@ -322,15 +322,23 @@ static void test_striped_recipe(const char *dir)
     free(absolute);
 }
 
+/* The BOOT reserve of a donation (ps5wl_boot_core.c guest_ram_bytes): the build's ceiling, or max(96 MiB, 1/64 of the donation) when that is less; none without a build reserve. */
+static unsigned sized_reserve(unsigned donated_mib)
+{
+#if defined(PS5WL_BOOT_RESERVE_MIB)
+    unsigned need = (donated_mib + 63) / 64;
+    if (need < 96) need = 96;
+    return need < PS5WL_BOOT_RESERVE_MIB ? need : PS5WL_BOOT_RESERVE_MIB;
+#else
+    (void)donated_mib;
+    return 0;
+#endif
+}
+
 int main(void)
 {
     char dir[] = "build/ps5core-work/ps5bootXXXXXX";   /* scratch under the repo build tree (run from the repo root) */
     char img[300], alias_dir[300], alias_img[300], data_prefix[300], alias_prefix[300];
-#if defined(PS5WL_BOOT_RESERVE_MIB)
-    const unsigned reserve_mib = PS5WL_BOOT_RESERVE_MIB;
-#else
-    const unsigned reserve_mib = 0;
-#endif
     char gpu_path[300], snd_path[300], wl_path[300];
     char *img_absolute, *alias_absolute;
     int fd;
@@ -385,12 +393,12 @@ int main(void)
     assert(boot_seen.ram_bytes == ((lkl_u64)PS5WL_BOOT_DEFAULT_RAM_MIB << 20));
     nops = 0;
     assert(ps5wl_session_boot_core(PS5WL_BOOT_DEFAULT_RAM_MIB + 192) == 0 && nops == 2);
-    assert(boot_seen.ram_bytes == ((lkl_u64)(PS5WL_BOOT_DEFAULT_RAM_MIB +
-                                            192 - reserve_mib) << 20));
+    /* The reserve is sized to the core's page-table need (96 MiB floor, 1/64 of the donation), never above the build's. */
+    assert(boot_seen.ram_bytes == ((lkl_u64)(PS5WL_BOOT_DEFAULT_RAM_MIB + 192 - sized_reserve(PS5WL_BOOT_DEFAULT_RAM_MIB + 192)) << 20));
     nops = 0;
-    assert(ps5wl_session_boot_core(reserve_mib + 16) == -ENOMEM && nops == 0);
+    assert(ps5wl_session_boot_core(sized_reserve(4096) + 16) == -ENOMEM && nops == 0);
     assert(setenv("PS5WL_LKL_RAM_MIB", "4097", 1) == 0);
-    assert(ps5wl_session_boot_core(reserve_mib + 4096) == -EINVAL && nops == 0);
+    assert(ps5wl_session_boot_core(sized_reserve(4096) + 4096) == -EINVAL && nops == 0);
     assert(setenv("PS5WL_LKL_RAM_MIB", "128", 1) == 0);
     /* Production defaults use gpud's vtest endpoint, Pulse's native socket,
      * and ps5wl's Wayland socket in three distinct directories. The override
