@@ -497,8 +497,8 @@ int main(void)
             CHECK(strstr(ring, "ps5: sysprof call nr=480 n=78000000 share=1000\n") != NULL);
             CHECK(strstr(ring, "ps5: sysprof call nr=479 n=12000000 share=") != NULL && strstr(ring, "ps5: sysprof call nr=233 n=11000000 share=") != NULL);
             CHECK(strstr(ring, "ps5: sysprof stage nr=479 acq=127 bind=137 import=147 prebody=157\n") != NULL);
-            CHECK(strstr(ring, "ps5: sysprof stage2 nr=479 body=167 export=177 unbind=187 release=197\n") != NULL);
-            CHECK(strstr(ring, "ps5: sysprof bind nr=479 sw=34 post=68 pre=35\n") != NULL);
+            CHECK(strstr(ring, "ps5: sysprof stage2 nr=479 body=167 export=177 unbind=187 release=197 park=247 put=257\n") != NULL);
+            CHECK(strstr(ring, "ps5: sysprof bind nr=479 sw=34 post=68 pre=35 get=227 beg=237\n") != NULL);
             CHECK(strstr(ring, "ps5: sysprof tail nr=479 transport=1002 wall=") != NULL && strstr(ring, " p50=262144 p99=1073741824 max=987654321\n") != NULL);
             CHECK(strstr(ring, "ps5: sysprof call nr=230 ") != NULL && strstr(ring, "ps5: sysprof call nr=202 ") == NULL && strstr(ring, "ps5: sysprof call nr=3 ") == NULL);
             CHECK(strstr(ring, "ps5: sysprof hist b=0 n=3249996/3249996/3249996/3249996/3249996/3249996\n") != NULL && strstr(ring, "ps5: sysprof hist b=18 n=3249996/3249996/3249996/3249996/3249996/3249996\n") != NULL);

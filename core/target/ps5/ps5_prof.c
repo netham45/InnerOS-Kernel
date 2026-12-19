@@ -1127,8 +1127,8 @@ static void sp_row_lines(lkl_u32 id, lkl_u64 n, const lkl_u64 *c, const lkl_u32 
 
     lkl_printf("ps5: sysprof call nr=%u n=%llu share=%llu\n", id, LU(n), LU(share));
     lkl_printf("ps5: sysprof stage nr=%u acq=%llu bind=%llu import=%llu prebody=%llu\n", id, LU(c[0] / n), LU(bind), LU(c[2] / n), LU(c[3] / n));
-    lkl_printf("ps5: sysprof stage2 nr=%u body=%llu export=%llu unbind=%llu release=%llu\n", id, LU(c[4] / n), LU(c[5] / n), LU(c[6] / n), LU(c[7] / n));
-    lkl_printf("ps5: sysprof bind nr=%u sw=%llu post=%llu pre=%llu\n", id, LU(sw), LU(post), LU(bind > sw + post ? bind - sw - post : 0));
+    lkl_printf("ps5: sysprof stage2 nr=%u body=%llu export=%llu unbind=%llu release=%llu park=%llu put=%llu\n", id, LU(c[4] / n), LU(c[5] / n), LU(c[6] / n), LU(c[7] / n), LU(c[12] / n), LU(c[13] / n));
+    lkl_printf("ps5: sysprof bind nr=%u sw=%llu post=%llu pre=%llu get=%llu beg=%llu\n", id, LU(sw), LU(post), LU(bind > sw + post ? bind - sw - post : 0), LU(c[10] / n), LU(c[11] / n));
     lkl_printf("ps5: sysprof tail nr=%u transport=%llu wall=%llu p50=%llu p99=%llu max=%llu\n", id, LU(sp_transport(c) / n), LU(wn ? wall / wn : 0), LU(sp_quantile(h, 50, 100)),
                LU(sp_quantile(h, 99, 100)), LU(max));
 }

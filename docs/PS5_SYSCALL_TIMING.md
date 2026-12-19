@@ -272,12 +272,14 @@ per syscall under the lease, nothing on the lease-free paths.
 | `unbind` | export done -> `lkl_ext_user_end_acct` starts (`released_tsc`) | sclat / commit / stamps |
 | `release` | `released_tsc` -> `lkl_ext_user_end_acct` returned | `lkl_sched_park` (the task goes back to its parked state), the lease put, the unlend (site 7, `ps5: pri ceiling cycles end_*`) |
 | `bind_sw`, `bind_post` | inside `bind` | `switch_to_host_task` alone / after it up to the end of `bind` (the report prints `bind` minus both as `pre`) |
+| `pre_get`, `pre_beg` | the two halves of `pre` | the rest of the acquisition after the hold's start stamp (`lkl_cpu_get_on`: gate decrement, cpu.lock unlock on the slow path, `lkl_cpu_enter` = the second `sleep_pri(6)`, `lkl_thread_token_enter`, `lkl_cpu_note_owner`) / from `lkl_cpu_get` returning to `switch_to_host_task` (hint, phase markers, `lkl_ext_user_begin_cpu_held` preface) |
+| `rel_park`, `rel_put` | inside `release` | `lkl_ext_user_end_cpu_held` (`lkl_sched_park`) / `lkl_cpu_put` (the lease release and the unlend); the lend decision and its end are also counted by `ps5: pri ceiling cycles` |
 
 `transport` = bind + import + prebody + export + unbind + release: everything of the call except the lease wait and the Linux body.  `unbind` and `release` are known only after the call returns, so they are parked in the task
 (`struct lkl_sysprof_pending`) and added by the same task's next hold to the row of the call they belong to, together with the call's histogram entry and maximum (so the histogram, built from the same total as the means, is
-one hold behind the counts).  A hold whose body never returned (exit, a rejected call) is not counted.  The bind split costs two extra `rdtsc` per entry in `lkl_ext_user_begin_cpu_held` (the other stamps already existed).
+one hold behind the counts).  A hold whose body never returned (exit, a rejected call) is not counted.  The sub-stage stamps cost three extra `rdtsc` per entry (around `switch_to_host_task`, after `lkl_cpu_get`, between park and put); `lkl_ext_user_end_acct` shares one reading for its two markers.
 
-**Tables** (kernel `asm/sysprof.h`, `cpu_snapshots.inc`): one row per syscall number 0..478 (row 479 = every number above), kept per lease token so the update is a plain add under the lease: `n`, ten stage sums, the largest
+**Tables** (kernel `asm/sysprof.h`, `cpu_snapshots.inc`): one row per syscall number 0..478 (row 479 = every number above), kept per lease token so the update is a plain add under the lease: `n`, fourteen stage sums, the largest
 transport of one call, and a histogram of the transport of every call (bucket 0 < 128 cycles, bucket b in [2^(6+b), 2^(7+b)), 24 buckets).  `lkl_sysprof_snapshot` sums the tokens (a snapshot is a few torn reads, which is
 fine for a profile; counters only grow).
 
@@ -287,8 +289,8 @@ fine for a profile; counters only grow).
 ps5: sysprof window seq= ms= calls=
 ps5: sysprof call nr= n= share=                       share = per mille of the window's transport (480 = all calls: 1000)
 ps5: sysprof stage nr= acq= bind= import= prebody=
-ps5: sysprof stage2 nr= body= export= unbind= release=
-ps5: sysprof bind nr= sw= post= pre=                  the bind stage split: switch_to_host_task / after it / before it
+ps5: sysprof stage2 nr= body= export= unbind= release= park= put=   park / put = the two parts of release
+ps5: sysprof bind nr= sw= post= pre= get= beg=        the bind stage split: switch_to_host_task / after it / before it (= get + beg: the acquisition tail / the entry preface)
 ps5: sysprof tail nr= transport= wall= p50= p99= max=  wall = the vec span (`ps5: sys`: dispatch entry -> return to user mode), p50 / p99 = upper bound of the bucket, max = since boot
 ps5: sysprof hist b=<first bucket> n=<6 buckets>       four lines, all calls
 ```
@@ -300,3 +302,9 @@ nothing measurable).
 pfview: group "syscall transport (sysprof)" in the overview (stages, the bind split, transport / wall / p50 / p99, the heavy syscalls by name, the largest three shares and the number of the largest, the lend cost); syscall
 names from `pfview/syscall_names.py`.  Tests: `tests/lkl_sysprof_host.py` (the kernel header and its byte-for-byte mirror), `tests/ps5_prof_host.py` (the report, line lengths with worst-case counters),
 `tests/pfview_sysprof.py`, `tests/pfview_overview.py`.  The kernel .inc and `entry.c` hooks were compile-checked (UP and SMP, no errors from the new code) against a cached kernel tree; they have not run in a VM or on the console.
+
+### 13.1 First console numbers (pf117, BL4 gameplay, 600 s of 15 s windows, 1.0-3.6 M syscalls per window, TSC 1.6 GHz) and what they say
+
+All calls, mean cycles per call: `acq` 1.0-1.5 k, `bind` 0.9-1.5 k (of which `sw` 28, `post` 135, `pre` 750-1,380), `import` 310-590, `prebody` 140-250, `export` 580-850, `unbind` 410-570, `release` 3.0-6.6 k, transport 5.6-10.3 k (p50 bucket 4-8 k, p99 32-64 k cycles), `lease: waits` 2,563 in 256 M gets.  Futex (nr 202) is 61 % of the transport, `write` 4 %.  So a guest syscall costs ~5.4 us of transport against ~0.15-0.2 us natively, and the lease is not the bottleneck (it is never waited for), the per-entry work around it is.
+
+`release` is the largest stage and its largest part is the unlend: `ps5: pri ceiling cycles lock_avg=345 end_avg=3,370` over 242 M lend/unlend pairs (`end_max` 131 M).  Why raising is cheap and lowering is not, from the 10.60 image (`kernel_1060.bin`, raw offsets; static, nothing run): both `sched_lend_prio` (0x6d03a0) and `sched_unlend_prio` (0x6d1480) end in `sched_thread_priority` (0x6d03d0).  For the running current thread: raising (new value numerically lower) is `td_priority = prio` and return; lowering stores `td_priority`, **sets TDF_NEEDRESCHED (byte td+0xe6, bit 0) unconditionally** and calls 0x6d19e0, which takes a global spin lock (0x4ef3b0 / 0x4ef760), stores the per-CPU cached priority, peeks the best runnable thread for this CPU (0x6d2110: two-level priority bitmap per CPU at text+0x3794358 + cpu*0x88, queue heads at +0x880 + index*16, affinity and SMT admission via 0x712ee0) and either preempts at once (`mi_switch` 0x60b / 0x60c) or leaves.  The flag stays set when nothing better is waiting, so [INFERENCE, amd64 exit path tests TDF_NEEDRESCHED] every guest syscall may also pay a scheduler pass at its return to user mode, outside every stage above.  The cheapest correct unlend would be the two field writes (`td_flags &= ~TDF_BORROWING`, `td_priority = base`) plus NEEDRESCHED only when the lock-free bitmap says a better thread is queued; it needs facts the firmware registry does not have (the runq bitmap base and layout, the NEEDRESCHED bit, the SMT-flag byte td+0xed bit 7, the stopped-scheduler global) and, by the discovery rule (AGENTS.md "Kernel-image discovery"), a recipe for each, including a 13.60 alternate, or the table stops resolving there.  NOT implemented; policy (lend at 680) unchanged.

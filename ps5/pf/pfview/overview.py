@@ -273,7 +273,11 @@ def sysprof_rows(S, s_gauge):
         rows.append(Row('syscall stages, all calls (mean per call)', 'us', [s_gauge(st, SYSPROF + fam, [st], US, key='nr=480') for st, fam in SYSPROF_STAGES]))
         rows.append(Row('syscall bind stage split, all calls (mean per call)', 'us',
                         [s_gauge('switch_to_host_task', SYSPROF + 'bind', ['sw'], US, key='nr=480'), s_gauge('after the switch', SYSPROF + 'bind', ['post'], US, key='nr=480'),
-                         s_gauge('before the switch', SYSPROF + 'bind', ['pre'], US, key='nr=480')]))
+                         s_gauge('before the switch', SYSPROF + 'bind', ['pre'], US, key='nr=480'), s_gauge('  of it: tail of lkl_cpu_get', SYSPROF + 'bind', ['get'], US, key='nr=480'),
+                         s_gauge('  of it: hint / entry checks', SYSPROF + 'bind', ['beg'], US, key='nr=480')]))
+        rows.append(Row('syscall release split, all calls (mean per call)', 'us',
+                        [s_gauge('release', SYSPROF + 'stage2', ['release'], US, key='nr=480'), s_gauge('  of it: park', SYSPROF + 'stage2', ['park'], US, key='nr=480'),
+                         s_gauge('  of it: lease put + unlend', SYSPROF + 'stage2', ['put'], US, key='nr=480')]))
         rows.append(Row('syscall transport per call, all calls', 'us', [s_gauge(f, SYSPROF + 'tail', [f], US, key='nr=480') for f in ('transport', 'wall', 'p50', 'p99')]))
         rows.append(Row('syscalls counted per window', 'calls', [s_gauge('calls', SYSPROF + 'window', ['calls'])]))
         present = set(S.keys(SYSPROF + 'tail', 'transport'))

@@ -39,7 +39,11 @@
 #define LKL_SYSPROF_RELEASE 7
 #define LKL_SYSPROF_BIND_SW 8
 #define LKL_SYSPROF_BIND_POST 9
-#define LKL_SYSPROF_STAGES 10
+#define LKL_SYSPROF_PRE_GET 10		/* inside BIND: lease acquired (the hold's start stamp) -> lkl_cpu_get() returned: the rest of the acquisition (gate, unlock, lkl_cpu_enter) */
+#define LKL_SYSPROF_PRE_BEGIN 11	/* inside BIND: lkl_cpu_get() returned -> switch_to_host_task is entered: hint, phase markers, the entry checks */
+#define LKL_SYSPROF_REL_PARK 12		/* inside RELEASE: lkl_ext_user_end_cpu_held (lkl_sched_park, uaccess reset) */
+#define LKL_SYSPROF_REL_PUT 13		/* inside RELEASE: lkl_cpu_put (the lease release and the unlend) */
+#define LKL_SYSPROF_STAGES 14
 /* Rows: syscall numbers 0..478, the last row collects every larger number (and the 32-bit numbers share the rows of the 64-bit ones). */
 #define LKL_SYSPROF_ROWS 480
 /* Histogram of the transport total: bucket 0 is < 128 cycles, bucket b (1..22) is [2^(6+b), 2^(7+b)) so its upper bound is 2^(7+b), the last bucket (23) is open. */
@@ -61,9 +65,11 @@ struct lkl_sysprof {
 
 /* What a finished hold leaves in its handle for the task's next hold. */
 struct lkl_sysprof_pending {
-	u64 unbind, release;
+	u64 unbind, release, rel_park, rel_put;
 	u64 partial;			/* the call's transport known under the lease (bind + import + prebody + export) */
 	u64 sw0, sw1;			/* TSC around switch_to_host_task of the entry that is being held (written by lkl_ext_user_begin_cpu_held) */
+	u64 got;			/* TSC when lkl_cpu_get() returned (lkl_ext_user_begin_acct) */
+	u64 parked;			/* TSC after lkl_ext_user_end_cpu_held, before lkl_cpu_put (lkl_ext_user_end_acct) */
 	u32 nr;
 	u32 valid;
 };
@@ -102,6 +108,8 @@ static inline void lkl_sysprof_add_pending(struct lkl_sysprof_row *rows, struct 
 
 		r->cyc[LKL_SYSPROF_UNBIND] += p->unbind;
 		r->cyc[LKL_SYSPROF_RELEASE] += p->release;
+		r->cyc[LKL_SYSPROF_REL_PARK] += p->rel_park;
+		r->cyc[LKL_SYSPROF_REL_PUT] += p->rel_put;
 		if (transport > r->max)
 			r->max = transport;
 		r->hist[lkl_sysprof_bucket(transport)]++;
@@ -132,6 +140,10 @@ static inline int lkl_sysprof_hold(struct lkl_sysprof_row *rows, struct lkl_sysp
 	d[LKL_SYSPROF_RELEASE] = 0;
 	d[LKL_SYSPROF_BIND_SW] = lkl_sysprof_span(pending->sw0, pending->sw1);
 	d[LKL_SYSPROF_BIND_POST] = lkl_sysprof_span(pending->sw1, step[1]);
+	d[LKL_SYSPROF_PRE_GET] = lkl_sysprof_span(step[0], pending->got);
+	d[LKL_SYSPROF_PRE_BEGIN] = lkl_sysprof_span(pending->got, pending->sw0);
+	d[LKL_SYSPROF_REL_PARK] = 0;
+	d[LKL_SYSPROF_REL_PUT] = 0;
 	r = &rows[lkl_sysprof_row_of(nr)];
 	r->n++;
 	for (i = 0; i < LKL_SYSPROF_STAGES; i++)
@@ -141,11 +153,13 @@ static inline int lkl_sysprof_hold(struct lkl_sysprof_row *rows, struct lkl_sysp
 	return 1;
 }
 
-/* After the lease release: the two stages that were not known under the lease, kept for the next hold. */
+/* After the lease release: the stages that were not known under the lease, kept for the next hold.  pending->parked was stamped between the park and the lease put. */
 static inline void lkl_sysprof_released(struct lkl_sysprof_pending *pending, u64 export_done, u64 release_begins, u64 returned)
 {
 	pending->unbind = lkl_sysprof_span(export_done, release_begins);
 	pending->release = lkl_sysprof_span(release_begins, returned);
+	pending->rel_park = lkl_sysprof_span(release_begins, pending->parked);
+	pending->rel_put = lkl_sysprof_span(pending->parked, returned);
 	pending->valid = 1;
 }
 

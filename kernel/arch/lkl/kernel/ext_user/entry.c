@@ -684,6 +684,12 @@ int lkl_ext_user_begin_acct(struct lkl_external_task *handle,
 		lkl_external_task_phase_set(handle, 4, lkl_cpu_acct_tsc());
 		return ret;
 	}
+	{
+		struct lkl_sysprof_pending *prof = lkl_external_task_sysprof_slot(handle);
+
+		if (prof)		/* always-on syscall stage profile (asm/sysprof.h): the acquisition tail is the first part of the bind stage */
+			prof->got = lkl_cpu_acct_tsc();
+	}
 	lkl_cpu_acct_hint(kind);
 	acquired = lkl_cpu_acct_acquired_tsc();
 	lkl_external_task_phase_set(handle, 2, acquired);
@@ -711,12 +717,18 @@ int lkl_ext_user_begin_acct(struct lkl_external_task *handle,
 void lkl_ext_user_end_acct(struct lkl_external_task *handle)
 {
 	struct lkl_ext_acct_stamps *stamps = lkl_external_task_acct_slot(handle);
+	struct lkl_sysprof_pending *prof = lkl_external_task_sysprof_slot(handle);
+	u64 now = lkl_cpu_acct_tsc();
 
-	lkl_external_task_phase_set(handle, 4, lkl_cpu_acct_tsc());
+	lkl_external_task_phase_set(handle, 4, now);
 
 	if (stamps)
-		stamps->released_tsc = lkl_cpu_acct_tsc();
-	lkl_ext_user_end(handle);
+		stamps->released_tsc = now;
+	/* lkl_ext_user_end() in two halves: the always-on syscall stage profile (asm/sysprof.h) times the park apart from the lease put */
+	lkl_ext_user_end_cpu_held(handle);
+	if (prof)
+		prof->parked = lkl_cpu_acct_tsc();
+	lkl_cpu_put();
 }
 
 bool lkl_ext_user_active(void)

@@ -44,23 +44,26 @@ int main(void)
 
     /* one hold: stamps enter 1000, acquired 1100, switch_to_host_task 1150..1250, [0] 1100 [1] 1300 [2] 1400 [3] 1500 [4] 2500 [5] 2700 */
     memset(&pend, 0, sizeof(pend));
-    pend.sw0 = 1150; pend.sw1 = 1250;
+    pend.sw0 = 1150; pend.sw1 = 1250; pend.got = 1120;
     step[0] = 1100; step[1] = 1300; step[2] = 1400; step[3] = 1500; step[4] = 2500; step[5] = 2700;
     CHECK(lkl_sysprof_hold(rows, &pend, 202, step, 1000, 1100) == 1);
     CHECK(rows[202].n == 1 && rows[202].cyc[LKL_SYSPROF_ACQ] == 100 && rows[202].cyc[LKL_SYSPROF_BIND] == 200 && rows[202].cyc[LKL_SYSPROF_IMPORT] == 100 &&
           rows[202].cyc[LKL_SYSPROF_PREBODY] == 100 && rows[202].cyc[LKL_SYSPROF_BODY] == 1000 && rows[202].cyc[LKL_SYSPROF_EXPORT] == 200);
     CHECK(rows[202].cyc[LKL_SYSPROF_BIND_SW] == 100 && rows[202].cyc[LKL_SYSPROF_BIND_POST] == 50);            /* inside the 200 of bind: 50 before the switch, 100 in it, 50 after */
+    CHECK(rows[202].cyc[LKL_SYSPROF_PRE_GET] == 20 && rows[202].cyc[LKL_SYSPROF_PRE_BEGIN] == 30);             /* the 50 before the switch: 20 to the end of lkl_cpu_get, 30 from there to the switch */
     CHECK(rows[202].cyc[LKL_SYSPROF_UNBIND] == 0 && rows[202].cyc[LKL_SYSPROF_RELEASE] == 0);
     CHECK(rows[202].max == 0 && rows[202].hist[3] == 0 && pend.partial == 600 && pend.nr == 202 && pend.valid == 0);      /* the histogram entry waits for the release */
 
     /* the stages known after the release, added by the task's next hold to the row of the call they belong to (202), not to the next call's row; with them the call's histogram entry and maximum:
      * transport = 600 + 50 + 250 = 900, bucket 3 */
+    pend.parked = 2800;                                                                    /* the park ended at 2800: 50 of the 250 of release, the lease put took 200 */
     lkl_sysprof_released(&pend, 2700, 2750, 3000);
-    CHECK(pend.valid == 1 && pend.unbind == 50 && pend.release == 250);
+    CHECK(pend.valid == 1 && pend.unbind == 50 && pend.release == 250 && pend.rel_park == 50 && pend.rel_put == 200);
     pend.sw0 = 5010; pend.sw1 = 5060;
     step[0] = 5000; step[1] = 5100; step[2] = 5150; step[3] = 5200; step[4] = 5300; step[5] = 5350;
     CHECK(lkl_sysprof_hold(rows, &pend, 0, step, 4900, 4950) == 1);
     CHECK(rows[202].cyc[LKL_SYSPROF_UNBIND] == 50 && rows[202].cyc[LKL_SYSPROF_RELEASE] == 250 && rows[202].n == 1 && pend.valid == 0);
+    CHECK(rows[202].cyc[LKL_SYSPROF_REL_PARK] == 50 && rows[202].cyc[LKL_SYSPROF_REL_PUT] == 200);
     CHECK(rows[202].max == 900 && rows[202].hist[3] == 1);
     CHECK(rows[0].n == 1 && rows[0].cyc[LKL_SYSPROF_UNBIND] == 0 && rows[0].cyc[LKL_SYSPROF_BODY] == 100 && rows[0].max == 0 && pend.partial == 250 && pend.nr == 0);     /* 100 + 50 + 50 + 50 */
     CHECK(rows[0].cyc[LKL_SYSPROF_BIND_SW] == 50 && rows[0].cyc[LKL_SYSPROF_BIND_POST] == 40);
