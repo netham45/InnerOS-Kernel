@@ -105,6 +105,38 @@ allocation by its SDK offset (the balloon's own map does it for every group; 48 
   `RUNS` reports a stretch long enough.  A run is at most 1 GiB.
 * Fragmentation: the guest may not have 2 MiB blocks free (a long-running guest); the driver then inflates order-0 pages and long runs are scarce: `RUNS` says so, `fits` says no, gpud routes the allocation FD-backed.
 
+## GTT mode: the guest's RAM as the GPU's system memory (`VIRTIO_BALLOON_F_LKL_GTT`, 2026-12-19)
+
+The ruling: on this platform system RAM and VRAM are the same memory (guest RAM and the GPU's pool come out of the same direct pool), so GPU memory that does not fit the direct pool belongs in the guest's RAM, slower,
+the way amdgpu's GTT is system RAM.  The pieces were all here (RADV's placement falls back direct pool -> scatter -> balloon -> flexible spill; the balloon's groups are guest pages the host maps into the GPU's address space
+with `sceKernelMapDirectMemory`, 16 KiB at a time, no contiguity beyond the 16 KiB group; a Venus blob that must be exported takes a RUN); what made them not engage was that the guest *refused* (the core's guards,
+see "GPU starved") and *could not supply* (the driver's allocations gave up after one reclaim pass).  What a Venus guest cannot do is hand pages to one particular `vkAllocateMemory`: the allocation is executed by the host's RADV
+from the command ring, so the guest's pages reach it through the balloon (the only guest -> host page channel), and a Venus blob in this stack is always host-allocated (`blob=0/0/0` in `ps5: vgpu kinds`; the core refuses
+`MEM_GUEST` / `HOST3D_GUEST`).
+
+* **Guest driver** (`kernel/drivers/virtio/virtio_balloon.c`): the device offers vendor feature bit 21, `VIRTIO_BALLOON_F_LKL_GTT` (always, `dev_balloon.c`).  Negotiated, (1) inflation allocations **reclaim**: aligned 16 KiB groups
+  (`alloc_pages(order 2)`, then single pages) with `GFP_HIGHUSER_MOVABLE | __GFP_NOMEMALLOC | __GFP_RETRY_MAYFAIL` instead of `__GFP_NORETRY`: page cache is dropped and anonymous memory swapped out until the target is met or
+  reclaim stops making progress; `__GFP_RETRY_MAYFAIL` skips the OOM killer (`mm/page_alloc.c`, `__alloc_pages_may_oom`), so an inflation fails, it never kills; the stock driver's one pass per page plus `msleep(200)` moved a
+  swap-bound guest a few pages per 200 ms.  (2) the pages **stay counted in the guest's RAM**: `adjust_managed_page_count` is skipped on inflate and deflate, so MemTotal does not fall, MemFree and MemAvailable do: GPU memory is
+  *used* RAM, as a GPU driver's pinned buffers are on a PC.  The driver logs `GTT mode: ...` at probe.  The 2 MiB-block attempt for runs (F_LKL_RUNS) is as before (NORETRY, opportunistic).
+* **Core**: nothing new for the mapping; STARVED (above) lets the GPU's demand win over the guest's protections; the cap while starved is half of the guest's RAM (amdgpu's default GTT size).
+* **gpud**: the policy thread sleeps in 10 ms slices and polls the moment a buffer records a demand (`ps5wl_radv_balloon_starved_pending`, Mesa 0137; an older libvulkan leaves the 250 ms tick), at most 20 polls a second.
+* **RADV** (Mesa 0138): the GTT-like heap is half of the guest's RAM (was a quarter) and its **budget promises all of it** that is not on loan (was: only the pages the balloon already held, so an empty balloon left a title
+  sizing its pools from the direct pool alone at a 10 GiB guest).  A lent group is in the usage already, so the budget does not move when a buffer is placed.  A buffer waits up to 12 s for the guest (0131).
+* **Tests**: `tests/virtio_balloon_gtt_qemu.sh` (real Linux 6.12 with lockdep and page poisoning, QEMU's virtio-balloon; `gtt-test.patch` is the only change, a module parameter that stands for the host offering the feature, so the
+  same kernel runs GTT mode and the stock driver): a 1 GiB guest with a 640 MiB patterned anonymous hog and 256 MiB of swap, QEMU's balloon asked to leave the guest 640 MiB (the inflation can only succeed by swapping), then 200 MiB
+  (more than reclaim can give).  GTT mode: reaches the first target in 1.0-1.5 s (the stock driver: 1.5-3.5 s over runs; the test's clock ticks at 0.5 s and it only requires GTT < 0.8 x stock), MemTotal unchanged at 979888 kB (stock: 586672
+  with 384 MiB inflated), swaps (~110 MiB), and on the impossible ask stalls where swap runs out (481 MiB left to the guest, SwapFree 0) with no OOM kill, warning or lockdep report; the hog's data is intact; deflate returns everything
+  and MemTotal comes back exactly.  Two clean runs of the whole script at this configuration pass (and two at the earlier 1 GiB-swap one).  Mutants (kvmhost): GTT mode counting the pages out of MemTotal, an unmatched adjust on deflate, an unmatched adjust on inflate
+  (each fails the MemTotal checks), allocations with neither `__GFP_RETRY_MAYFAIL` nor `__GFP_NORETRY` (the guest dies in the over-ask: OOM) are all killed; `__GFP_RETRY_MAYFAIL` -> `__GFP_NORETRY` is NOT: the timing is too coarse to tell
+  them apart (0.6 x stock against 0.5-0.67 x for the real driver), so that choice rests on the allocator source (`mm/page_alloc.c`: NORETRY gives up after one reclaim pass), not on this test.  The speed gain is measured with
+  swap on a RAM disk; `[INFERENCE]` it is larger on a slow disk, where each of the stock driver's failed attempts waits 200 ms.  Also: `core_balloon_host.py` (the feature is offered; clean under ASan/UBSan; TSan reports only the test
+  mock's byte-wise config-space write against the worker's atomic read of `config[]` (`dev_balloon.c` tick), a pattern this change did not touch; no TSan baseline run),
+  `deps/mesa/tests/radv-direct-memory.c` (capacity, headroom, no double count), `radv-balloon-place.c`, `gpud-radv-symbols.py`.
+* **Not proven**: any of it on the console (the driver's behaviour with the Sony-donated RAM, the SDK maps of reclaimed pages, the speed of a PS5 guest's swap), the page alignment of the order-2 groups as seen by the core
+  (buddy-allocator guarantee, not measured), and a Venus allocation of real size through all the layers (kvmhost has no console GPU and no Venus guest).  A guest smaller than the game's working set stays slow: the pages are the
+  guest's own, so the swap that frees them is the cost; a larger donation is the lever.
+
 ## Lifetime
 
 HALT is refused with EBUSY while a group is lent and GETs stop (`quiesce`); gpud's stop retires and PUTs first.  The exit path waits for lent views before it restores the DMAP (`exit_wait_balloon_views`).
