@@ -125,8 +125,8 @@ struct session_config {
     const char *opts, *fstype, *newroot, *sock_dir, *cmdline_extra;
     unsigned ndisks, nxmounts, root_disk, root_part, gpu_mib, ram_mib, slack_mib;
     unsigned lease_watchdog_ms;
-    int has_ram, has_slack, has_io_direct;
-    unsigned io_direct;
+    int has_ram, has_slack, has_io_direct, has_zswap;
+    unsigned io_direct, zswap;
 };
 
 /* The app serializes BOOT; pointers into this file buffer live through it. */
@@ -318,6 +318,10 @@ static int config_line(struct session_config *c, char *line)
     if (!strcmp(key, "root.disk")) return config_uint(value, LKL_BOOT_MAX_DISKS - 1, &c->root_disk);
     if (!strcmp(key, "root.part")) return config_uint(value, 255, &c->root_part);
     if (!strcmp(key, "gpu.region_mib")) return config_uint(value, UINT_MAX, &c->gpu_mib);
+    if (!strcmp(key, "swap.zswap")) {
+        c->has_zswap = 1;
+        return config_uint(value, 1, &c->zswap);
+    }
     if (!strcmp(key, "io.direct")) {
         c->has_io_direct = 1;
         return config_uint(value, 1, &c->io_direct);
@@ -680,17 +684,23 @@ static int open_disk(const char *path, int access)
     return open(path, access);
 }
 
-/* A guest with a swap disk gets zswap (config/lkl-systemd.config: CONFIG_ZSWAP, zstd, zsmalloc; off until this argument).  Swapped-out anonymous pages are compressed into a RAM pool (default cap 20 % of RAM) and only
- * what the pool cannot hold is written to the swap disk, whose host writes land in Sony's buffer cache.  On a kernel without CONFIG_ZSWAP the argument is an unknown module parameter and is ignored.  PS5WL_ZSWAP=0 or a
- * `zswap.` setting of the operator's own in cmdline.extra turns this off. */
+/* zswap is OFF by default (user ruling: it compresses into a RAM pool that the guest's own page cache and the GPU also want, and a squeezed guest thrashed with the pool at its cap).  A guest with
+ * a swap disk gets an explicit `zswap.enabled=0` on the BOOT command line; `swap.zswap=1` in the session config (the manager's per-install "zswap" setting) or PS5WL_ZSWAP=1 turns it on
+ * (config/lkl-systemd.config: CONFIG_ZSWAP, zstd, zsmalloc, default pool cap 20 % of RAM).  A `zswap.` setting of the operator's own in cmdline.extra wins over both: nothing is added then.  A kernel
+ * without CONFIG_ZSWAP ignores the argument. */
 static int swap_zswap_wanted(void)
 {
-    if (env_uint("PS5WL_ZSWAP", 1) == 0 || (config.cmdline_extra && strstr(config.cmdline_extra, "zswap.")))
+    if (config.cmdline_extra && strstr(config.cmdline_extra, "zswap."))
         return 0;
     for (unsigned i = 0; i < LKL_BOOT_MAX_DISKS; i++)
         if (config.disk[i].flags & LKL_BOOT_F_DISK_SWAP)
             return 1;
     return 0;
+}
+
+static int zswap_enabled(void)
+{
+    return env_uint("PS5WL_ZSWAP", config.has_zswap ? config.zswap : 0) != 0;
 }
 
 static int open_image(struct lkl_boot_disk *d, const char *img, unsigned flags, int root)
@@ -930,12 +940,13 @@ int ps5wl_session_boot_core(unsigned donated_mib)
             n += extra;
         }
         if (swap_zswap_wanted()) {
-            static const char zswap[] = " zswap.enabled=1";
+            const char *zswap = zswap_enabled() ? " zswap.enabled=1" : " zswap.enabled=0";
+            const size_t zlen = strlen(zswap);
 
-            if (n + sizeof(zswap) > sizeof(cmdline_buf))
+            if (n + zlen + 1 > sizeof(cmdline_buf))
                 return -E2BIG;
-            memcpy(cmdline_buf + n, zswap, sizeof(zswap));
-            n += sizeof(zswap) - 1;
+            memcpy(cmdline_buf + n, zswap, zlen + 1);
+            n += zlen;
         }
         added = core_pf_arg(cmdline_buf + n, sizeof(cmdline_buf) - n,
                             getenv("INNEROS_PF"));
