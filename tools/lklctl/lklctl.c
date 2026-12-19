@@ -1650,6 +1650,9 @@ static int balloon_do(struct lkl_ctl_balloon_args *a)
     return result == -1 ? errno : 0;
 }
 
+/* The GPU side end to end (tools/lklctl/balloon_gpu_e2e.c): gpud's policy and RADV's placement over this ctl and the real guest driver. */
+int balloon_gpu_e2e(int argc, char **argv, int (*ctl)(struct lkl_ctl_balloon_args *));
+
 static unsigned long long balloon_elapsed_ms;          /* set by the wait loops: time since the wait began */
 
 static void balloon_row(const char *action, int err, const struct lkl_ctl_balloon_args *a)
@@ -1683,6 +1686,8 @@ static int balloon_cmd(int argc, char **argv)
     if (argc < 1) usage();
     memset(&a, 0, sizeof(a));
     a.size = sizeof(a);
+    if (!strcmp(argv[0], "gpu-e2e"))
+        return balloon_gpu_e2e(argc - 1, argv + 1, balloon_do);
     if (!strcmp(argv[0], "query") && argc == 1) {
         a.cmd = LKL_BALLOON_QUERY;
         err = balloon_do(&a);
@@ -1972,7 +1977,7 @@ static int command_main(int argc, char **argv)
         strcmp(command,"halt") && strcmp(command,"reset") && strcmp(command,"logs") &&
         strcmp(command,"snapshot") && strcmp(command,"test-vfs") && strcmp(command,"test-fault") &&
         strcmp(command,"test-stack") && strcmp(command,"test-lease") && strcmp(command,"test-procfail") && strcmp(command,"test-unproject") && strcmp(command,"test-prof") && strcmp(command,"test-hostops") && strcmp(command,"test-net") && strcmp(command,"test-mm") &&
-        strcmp(command,"spawn") && strcmp(command,"wait") && strcmp(command,"console") && strcmp(command,"bridge") && strcmp(command,"gpu") && strcmp(command,"input") && strcmp(command,"snd") && strcmp(command,"balloon") && strcmp(command,"host") && strcmp(command,"rfb") && strcmp(command,"trace")) usage();
+        strcmp(command,"spawn") && strcmp(command,"wait") && strcmp(command,"console") && strcmp(command,"bridge") && strcmp(command,"gpu") && strcmp(command,"input") && strcmp(command,"snd") && strcmp(command,"balloon") && strcmp(command,"host") && strcmp(command,"host-fs") && strcmp(command,"host-exec") && strcmp(command,"rfb") && strcmp(command,"trace")) usage();
     if (attach()) return 1;
     if (lkl_config_status() != 0) {
         fprintf(stderr, "invalid controller configuration\n");

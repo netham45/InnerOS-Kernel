@@ -750,16 +750,31 @@ static void t_balloon_starved(void)
     CHECK_EQ(eff, 0);                                                         /* a plain raise is refused */
     CHECK_EQ(s_target(&d, 512, 0, &eff), 0);
     CHECK_EQ(eff, 0);
-    /* The guest is also nearly out of memory: MemAvailable 100 MiB of 4 GiB, far under the guard.  The starved raise gets through all of it. */
+    /* The guest has nothing to give: MemAvailable 100 MiB of 4 GiB is under the starved floor (5 % = 204 MiB), so the starved raise gets through none of it (the guest keeps its own free memory: no process is lost). */
     g_stats(&d, &posted, 4 * GIB, 100 * MIB_, 16 * 4096, 1 * MIB_, 3);
     usleep(150000);
     CHECK_EQ(s_target(&d, 4000, LKL_BALLOON_F_STARVED, &eff), 0);
-    CHECK_EQ(eff, 1024);                                                      /* the starved cap: 50 % of 2048 frames, not 25 % */
-    /* While it lasts, soft and hard pressure (swap-in, stalls, low MemAvailable, swap-out) do not take it back. */
-    g_stats(&d, &posted, 4 * GIB, 100 * MIB_, 16 * 4096, 1 * MIB_, 3);
+    CHECK_EQ(eff, 0);
+    /* 3.2 MiB above the floor (5 % of 4 GiB = 204.8 MiB): the raise is limited to what the guest can give now, 819 pages. */
+    g_stats(&d, &posted, 4 * GIB, 208 * MIB_, 16 * 4096, 1 * MIB_, 3);
+    usleep(150000);
+    CHECK_EQ(s_target(&d, 4000, LKL_BALLOON_F_STARVED, &eff), 0);
+    CHECK_EQ(eff, 819);
+    /* The guest frees memory (its reclaim): the worker raises toward what the GPU asked for, up to the starved cap (60 % of 2048 frames, not 25 %), with no new TARGET. */
+    g_stats(&d, &posted, 4 * GIB, 1 * GIB, 16 * 4096, 1 * MIB_, 3);
+    CHECK(g_wait_target(&d, 1228, 2500));
+    /* While it lasts, soft and hard pressure (swap-in, stalls, swap-out) do not take it back. */
+    g_stats(&d, &posted, 4 * GIB, 1 * GIB, 16 * 4096, 1 * MIB_, 3);
     usleep(800000);                                                           /* more than BALLOON_STUCK_TICKS (4) ticks of an inflation that does not move: it is not abandoned while starved */
-    CHECK_EQ(mmio_r(&d, 0x100), 1024);
-    CHECK(lkl_dev_balloon_hard_events() == 0);                               /* nothing took it back (the inflation is not abandoned either: the driver holds 0 of the 1024) */
+    CHECK_EQ(mmio_r(&d, 0x100), 1228);
+    CHECK(lkl_dev_balloon_hard_events() == 0);
+    /* The inflation reaches the floor: it pauses at what the guest holds (0 here), it is neither deflated by a hard event nor abandoned, and it resumes when the guest has room again. */
+    g_stats(&d, &posted, 4 * GIB, 100 * MIB_, 0, 0, 0);
+    CHECK(g_wait_target(&d, 0, 2500));
+    CHECK(lkl_dev_balloon_hard_events() == 0);
+    CHECK(lkl_dev_balloon_guard_stops() >= 1);
+    g_stats(&d, &posted, 4 * GIB, 1 * GIB, 0, 0, 0);
+    CHECK(g_wait_target(&d, 1228, 2500));
     /* An OOM kill in the guest is the one thing that still wins. */
     CHECK(posted == 0 || drv_wait_used(&d, 2, posted, 3000));
     p_stats(&d, 4 * GIB, 100 * MIB_, 1);
@@ -769,6 +784,32 @@ static void t_balloon_starved(void)
     posted++;
     CHECK(g_wait_target(&d, 0, 1500));
     CHECK(lkl_dev_balloon_hard_events() == 1);
+    end();
+}
+
+/* The GPU lets go (gpud's plain TARGET): the worker must not raise the balloon back toward the old starved ask, even with a guest that has all the room in the world. */
+static void t_balloon_starved_release(void)
+{
+    struct drv d;
+    int posted = 0, id = -1;
+    uint32_t eff;
+    volatile uint64_t *ram;
+
+    reset_mocks();
+    ram = (volatile uint64_t *)arena_alloc((uint64_t)P_FRAMES * 4096);
+    (void)ram;
+    CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
+    CHECK_EQ(lkl_dev_balloon_add_test(P_FRAMES, 0, &id), 0);
+    drv_probe(&d, 0, 3, 128);
+    g_stats(&d, &posted, 4 * GIB, 1 * GIB, 0, 0, 0);
+    usleep(300000);
+    CHECK_EQ(s_target(&d, 600, LKL_BALLOON_F_STARVED, &eff), 0);
+    CHECK_EQ(eff, 600);
+    CHECK_EQ(p_target(&d, 0, &eff), 0);
+    CHECK_EQ(eff, 0);
+    g_stats(&d, &posted, 4 * GIB, 1 * GIB, 0, 0, 0);
+    usleep(900000);
+    CHECK_EQ(mmio_r(&d, 0x100), 0);
     end();
 }
 

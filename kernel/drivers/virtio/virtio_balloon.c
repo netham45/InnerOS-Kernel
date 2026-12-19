@@ -32,6 +32,8 @@
 /* Vendor statistic: page-cache refaults (a page count: pages evicted from the working set and read back).  A guest whose file cache thrashes shows it here long before
  * MemAvailable or swap do; the host treats a sustained rate as pressure and gives the balloon back. */
 #define VIRTIO_BALLOON_S_LKL_REFAULT	16
+/* Vendor statistic: free swap (bytes).  With MemAvailable it is what the guest can give a GPU-starved balloon without losing a process: the anonymous memory it can swap out. */
+#define VIRTIO_BALLOON_S_LKL_SWAPFREE	17
 #define LKL_BALLOON_BLOCK_ORDER		9
 #define LKL_BALLOON_BLOCK_PAGES		(1u << LKL_BALLOON_BLOCK_ORDER)
 /* LKL / PS5: GPU memory from guest RAM, the way amdgpu's GTT is system RAM (docs/PS5_GPU_BALLOON.md, "GTT mode").  The host offers this when the pages it asks for are the GPU's working memory,
@@ -128,7 +130,7 @@ struct virtio_balloon {
 	__virtio32 pfns[VIRTIO_BALLOON_ARRAY_PFNS_MAX];
 
 	/* Memory statistics */
-	struct virtio_balloon_stat stats[VIRTIO_BALLOON_S_NR + 1];
+	struct virtio_balloon_stat stats[VIRTIO_BALLOON_S_NR + 2];
 
 	/* Shrinker to return free pages - VIRTIO_BALLOON_F_FREE_PAGE_HINT */
 	struct shrinker *shrinker;
@@ -297,7 +299,8 @@ static unsigned int fill_balloon(struct virtio_balloon *vb, size_t num)
 		num_pfns += LKL_BALLOON_BLOCK_PAGES;
 	}
 
-	/* GTT mode: aligned 16 KiB groups, reclaiming (swap, page cache) when memory is short.  What cannot be had as a group is taken as single pages below. */
+	/* GTT mode: aligned 16 KiB groups, reclaiming (swap, page cache) when memory is short.  What cannot be had as a group is taken as single pages below.  How much the guest can spare is the host's
+	 * call (the core paces a STARVED target by MemAvailable + free swap, reported in the stats below): this loop only takes what it is asked for. */
 	while (vb->gtt && VIRTIO_BALLOON_PAGES_PER_PAGE == 1 &&
 	       num - num_pfns >= LKL_BALLOON_GROUP_PAGES) {
 		struct page *group = alloc_pages(GFP_HIGHUSER_MOVABLE | __GFP_NOMEMALLOC |
@@ -406,7 +409,7 @@ static unsigned int leak_balloon(struct virtio_balloon *vb, size_t num)
 static inline void update_stat(struct virtio_balloon *vb, int idx,
 			       u16 tag, u64 val)
 {
-	BUG_ON(idx >= VIRTIO_BALLOON_S_NR + 1);
+	BUG_ON(idx >= VIRTIO_BALLOON_S_NR + 2);
 	vb->stats[idx].tag = cpu_to_virtio16(vb->vdev, tag);
 	vb->stats[idx].val = cpu_to_virtio64(vb->vdev, val);
 }
@@ -484,6 +487,8 @@ static unsigned int update_balloon_stats(struct virtio_balloon *vb)
 				pages_to_bytes(caches));
 	update_stat(vb, idx++, VIRTIO_BALLOON_S_LKL_REFAULT,
 				global_node_page_state(WORKINGSET_REFAULT_FILE));
+	update_stat(vb, idx++, VIRTIO_BALLOON_S_LKL_SWAPFREE,
+				pages_to_bytes(get_nr_swap_pages()));
 
 	return idx;
 }

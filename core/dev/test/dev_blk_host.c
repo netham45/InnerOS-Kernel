@@ -3806,6 +3806,7 @@ int main(void)
         t_balloon_stale_stats();
         t_balloon_starved();
         t_balloon_starved_lapses();
+        t_balloon_starved_release();
         goto finish;
     }
     if (getenv("DEV_BLK_READ_PARENT_ONLY")) {
