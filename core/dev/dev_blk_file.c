@@ -27,6 +27,39 @@ extern int lkl_printf(const char *fmt, ...);        /* the core log ring (host_l
 
 #define FILE_UIO_BYTES 128
 
+#if LKL_CORE_TEST
+extern unsigned long lkl_core_user_option(const char *key, unsigned long dflt);
+__attribute__((weak)) unsigned long lkl_core_user_option(const char *key, unsigned long dflt) { (void)key; return dflt; }   /* boot.c overrides it; host tests use this default */
+/* Test-only host read latency model (the core-test blob only, never a release): `blk_read_delay_us=N` makes every host read of disk unit `blk_read_delay_unit=` (0 = vda, default 3 = vdd)
+ * sleep N us before the kern_preadv, `blk_read_jitter_us=J` adds a uniform 0..J us on top and `blk_read_kib_ns=K` adds K ns per KiB of the call.  The console's host read is 0.5 ms for
+ * <= 16 KiB and 1.5 ms near 256 KiB (docs/PS5_BLK_PATH_ANALYSIS.md section 2b, 7) where the test host's is a few us, so the swap-in measurements of docs/PS5_SWAP_LATENCY.md run the real
+ * worker, lane and virtqueue structure against a console-like read time.  The sleep is on the worker, so the in-flight cap is the worker count. */
+static void file_test_read_delay(int unit, u64 bytes)
+{
+    static unsigned long base = ~0ul, jitter;
+    static u64 rng = 88172645463325252ull;
+    unsigned long us, kib_ns;
+    u64 x;
+
+    if (unit != (int)lkl_core_user_option("blk_read_delay_unit", 3))
+        return;
+    if (__atomic_load_n(&base, __ATOMIC_ACQUIRE) == ~0ul) {
+        jitter = lkl_core_user_option("blk_read_jitter_us", 0);
+        __atomic_store_n(&base, lkl_core_user_option("blk_read_delay_us", 0), __ATOMIC_RELEASE);
+    }
+    us = __atomic_load_n(&base, __ATOMIC_ACQUIRE);
+    kib_ns = lkl_core_user_option("blk_read_kib_ns", 0);
+    if (us == 0 && jitter == 0 && kib_ns == 0)
+        return;
+    x = __atomic_load_n(&rng, __ATOMIC_RELAXED) * 6364136223846793005ull + 1442695040888963407ull;
+    __atomic_store_n(&rng, x, __ATOMIC_RELAXED);
+    if (jitter != 0)
+        us += (unsigned long)((x >> 33) % (jitter + 1));
+    us += (unsigned long)(((bytes >> 10) * kib_ns) / 1000);
+    DK(pause_sbt)("blkdly", (lkl_s64)((((u64)us) << 32) / 1000000ull), 0, 0);
+}
+#endif
+
 /* Descriptor lifecycle of the part files (the periodic `ps5: stats: host-files` line, lkl_dev_file_line).  Cumulative since the core was loaded, across disks and boots: a
  * leak is a growing difference.  open/close: descriptors in the kproc "lkl" table (finstall in file_open / kern_close in file_close or in file_open's unwinding).
  * ref/unref: the BOOT fget references of the parts (taken in lkl_dev_blk_add_file, dropped in file_open after the install or in file_release). */
@@ -599,6 +632,9 @@ file_xfer(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 o
                 if (lkl_pf_active())
                     pf_start = ft0 ? lkl_pf_tsc_ns(ft0) : lkl_pf_now_ns();
                 int pf_sample = pf_start && lkl_pf_on(pf_start);
+#endif
+#if LKL_CORE_TEST
+                file_test_read_delay(c->health != NULL ? (int)c->health->unit : -1, (u64)before);
 #endif
                 const int hw = lkl_hw_enter(LKL_HW_READ, td);
 

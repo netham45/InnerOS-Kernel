@@ -347,6 +347,8 @@ int main(int argc, char **argv)
         return run("fault", argv[2], 4096, (unsigned)strtoul(argv[3], NULL, 0), atof(argv[4]), strtoull(argv[5], NULL, 0) << 20, atoi(argv[6]), 0, 1);
     if (!strcmp(argv[1], "buf") && argc >= 4)
         return buf_seq(argv[2], strtoull(argv[3], NULL, 0), argc > 4 ? (unsigned)strtoul(argv[4], NULL, 0) : 0);
+    if (!strcmp(argv[1], "swapin") && argc >= 6)
+        return swapin(argv[2], strtoull(argv[3], NULL, 0), (unsigned)strtoul(argv[4], NULL, 0), argv[5], argc > 6 ? argv[6] : "");
     err("usage");
     return 2;
 }

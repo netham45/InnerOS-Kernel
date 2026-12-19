@@ -28,6 +28,7 @@
 
 #include "lkl_dev.h"
 #include "lkl_host.h"
+#include "dev_internal.h"                                   /* DEV_BLK_READ_LANES */
 
 /* ---- tiny assertion framework --------------------------------------------------- */
 static int g_failed, g_checks;

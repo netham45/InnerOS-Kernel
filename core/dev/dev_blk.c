@@ -26,6 +26,18 @@
 #include "lkl_mw.h"
 #include "lkl_ft.h"
 #include "lkl_target.h"
+
+extern unsigned long lkl_core_user_option(const char *key, unsigned long dflt);
+__attribute__((weak)) unsigned long lkl_core_user_option(const char *key, unsigned long dflt) { (void)key; return dflt; }   /* boot.c overrides it; host tests use this default */
+
+/* Read-only workers of a disk (idle_mask is one 32-bit word: worker_limit + lanes <= 32).  `blk_read_lanes=N` on the guest command line overrides DEV_BLK_READ_LANES. */
+static u32
+blk_read_lanes(u32 worker_limit)
+{
+    unsigned long n = lkl_core_user_option("blk_read_lanes", DEV_BLK_READ_LANES);
+
+    return n > 32u - worker_limit ? 32u - worker_limit : (u32)n;
+}
 #if defined(LKL_PF) && LKL_PF
 #include "lkl_pf.h"
 extern u32 lkl_pf_blk_gtid(void);        /* valid on this synchronous virtio notify path */
@@ -2759,7 +2771,7 @@ dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
     if (be->stripe_parts != 0) {
         b->worker_limit = be->stripe_parts + 1 < DEV_BLK_STRIPE_HOST_CALLS ? be->stripe_parts + 1 : DEV_BLK_STRIPE_HOST_CALLS;
         b->writer_limit = b->worker_limit - 1;          /* one worker stays the short-read lane */
-        b->read_lanes = DEV_BLK_READ_LANES;             /* read-only workers on top: reads no longer queue behind the writers' lanes */
+        /* read_lanes: set below, for every disk */
         b->part_writer = dev_alloc((unsigned long)be->stripe_parts * sizeof(*b->part_writer));
         if (b->part_writer == NULL) {
             blk_release(&b->dev);
@@ -2775,12 +2787,13 @@ dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
         dev_memset(b->part_queues, 0,
                    (unsigned long)be->stripe_parts * sizeof(*b->part_queues));
         b->ready_part_first = b->ready_part_last = ~0u;
-        if (b->worker_limit + b->read_lanes > DEV_BLK_WORKERS) {
-            b->workers = dev_alloc((b->worker_limit + b->read_lanes) * sizeof(*b->workers));
-            if (b->workers == NULL) {
-                blk_release(&b->dev);
-                return LKL_ENOMEM;
-            }
+    }
+    b->read_lanes = blk_read_lanes(b->worker_limit);     /* read-only workers on top: reads queue behind neither the writers' lanes nor the five legacy workers */
+    if (b->worker_limit + b->read_lanes > DEV_BLK_WORKERS) {
+        b->workers = dev_alloc((b->worker_limit + b->read_lanes) * sizeof(*b->workers));
+        if (b->workers == NULL) {
+            blk_release(&b->dev);
+            return LKL_ENOMEM;
         }
     }
     b->health.unit = blk_disk_unit++;
