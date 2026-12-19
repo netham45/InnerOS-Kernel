@@ -832,10 +832,15 @@ int lkl_external_task_commit_cpu_held(struct lkl_external_task *handle)
 		ret = -EINVAL;
 	else {
 		if (handle->clone_flags & CLONE_CHILD_SETTID) {
+			/* The child's OWN tid, as the child sees it (Linux: put_user(task_pid_vnr(current), child_tidptr) in the child).  The global
+			 * number is wrong for every process in a pid namespace (flatpak, bwrap, Steam's runtime): glibc caches it as the thread's tid,
+			 * so a raw clone(CLONE_CHILD_SETTID) child (Chromium's zygote, Firefox's sandbox launcher) later passes a tid its own gettid()
+			 * denies, and the browsers' seccomp SIGSYS handlers kill it at the first sched_getparam. */
 			ret = external_write_tid(handle, &handle->tid_ops,
 						 handle->tid_cookie, 1,
 						 handle->child_tid_address,
-						 task_pid_nr(handle->task));
+						 task_pid_nr_ns(handle->task,
+								task_active_pid_ns(handle->task)));
 			if (!ret)
 				handle->task->set_child_tid = NULL;
 		} else {
