@@ -3066,20 +3066,23 @@ static void t_striped_sets(void)
     }
 }
 
-/* A stripe set takes the part count of the 8 GiB layout (every set made before disk_stripe_v2) or of the 2 GiB layout, nothing in between and nothing beyond. */
+/* A stripe set takes any part count from that of the 8 GiB layout to that of the 2 GiB layout (disk_stripe_v2), never beyond, and never more than LKL_BOOT_STRIPE_MAX_FILES files. */
 static void t_striped_part_layouts(void)
 {
     static const struct { uint64_t gib; unsigned parts; int ok; } cases[] = {
         { 17, 8, 1 }, { 17, 9, 1 }, { 17, 7, 0 }, { 17, 10, 0 }, { 17, 20, 0 },
-        { 40, 8, 1 }, { 40, 20, 1 }, { 40, 19, 0 }, { 40, 21, 0 }, { 40, 9, 0 },
+        { 40, 8, 1 }, { 40, 12, 1 }, { 40, 20, 1 }, { 40, 19, 1 }, { 40, 21, 0 }, { 40, 7, 0 },
         { 4, 8, 1 }, { 4, 9, 0 },
+        { 232, 116, 1 }, { 240, 120, 1 },       /* 320 GiB-class disks at the file budget: 2 GiB parts, up to the limit */
+        { 242, 121, 0 }, { 400, 200, 0 },       /* a valid part count, but over LKL_BOOT_STRIPE_MAX_FILES: refused, not stalled later */
     };
 
     CHECK(lkl_boot_stripe_parts_ok(17ull << 30, 9) && lkl_boot_stripe_parts_ok(17ull << 30, 8) && !lkl_boot_stripe_parts_ok(17ull << 30, 10));
     CHECK(!lkl_boot_stripe_parts_ok(0, 8));
     for (unsigned c = 0; c < sizeof(cases) / sizeof(*cases); c++) {
         const uint64_t size = cases[c].gib << 30;
-        lkl_s32 fds[24];
+        lkl_s32 fds[256];
+        const unsigned nfiles = cases[c].parts < 24 ? cases[c].parts : 24;      /* the mock descriptor table has 36 entries: bigger sets are refused before any is read */
         struct lkl_boot_stripe_set set = { .size = size, .part_count = cases[c].parts, .stripe_bytes = 1048576, .fds = fds };
         struct lkl_boot_disk disk = {
             .fd = 4, .flags = LKL_BOOT_F_DISK_SWAP | LKL_BOOT_F_DISK_STRIPED,
@@ -3088,8 +3091,14 @@ static void t_striped_part_layouts(void)
         char path[] = "/tmp/lkl-stripe-part-XXXXXX";
         int id = -1;
 
+        if (cases[c].ok && cases[c].parts > nfiles) {           /* accepted, but more files than the mock descriptor table holds: the predicate alone */
+            CHECK(lkl_boot_stripe_parts_ok(size, cases[c].parts) && cases[c].parts <= LKL_BOOT_STRIPE_MAX_FILES);
+            continue;
+        }
         reset_mocks();
-        for (unsigned i = 0; i < cases[c].parts; i++) {
+        for (unsigned i = 0; i < cases[c].parts && i < sizeof(fds) / sizeof(*fds); i++)
+            fds[i] = 4;
+        for (unsigned i = 0; i < nfiles; i++) {
             int fd = mkstemp(path);
             CHECK(fd >= 0);
             CHECK_EQ(unlink(path), 0);
@@ -3101,7 +3110,7 @@ static void t_striped_part_layouts(void)
         CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
         CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 1, &id), cases[c].ok ? 0 : LKL_EINVAL);
         end();
-        for (unsigned i = 0; i < cases[c].parts; i++) {
+        for (unsigned i = 0; i < nfiles; i++) {
             close(g_files[4 + i].real_fd);
             g_files[4 + i].real_fd = -1;
         }

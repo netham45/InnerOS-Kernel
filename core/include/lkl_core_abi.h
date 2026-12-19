@@ -489,7 +489,12 @@ struct lkl_ctl_state_args {
 #define LKL_BOOT_STRIPE_MIN_PARTS 8u
 #define LKL_BOOT_STRIPE_MAX_PART_BYTES (8ull << 30)
 #define LKL_BOOT_STRIPE_SMALL_PART_BYTES (2ull << 30) /* the 2 GiB layout (feature disk_stripe_v2): a part is two of the 1 GiB block-map windows Sony's BFS caches per file (docs/PS5_SWAP_LATENCY.md) */
-/* The part counts a stripe set of `size` bytes may have: that of the 8 GiB layout (every set made before v2) or that of the 2 GiB layout, each at least LKL_BOOT_STRIPE_MIN_PARTS.  1 = `count` is one of them. */
+/* Part files a session may open in all its striped disks.  Sony's BFS keeps its block-map cache for at most 128 files, volume-wide (docs/PS5_SWAP_LATENCY.md section 3); a session with 160 part files
+ * (a 320 GiB root as 2 GiB parts) wedged every host write: 7 calls asleep in BFS (bfstmpbu, BfsClSs2, nsid1_wa), none completing.  BOOT refuses more than this, loudly, instead of stalling later;
+ * the margin under 128 is for the files other programs hold. */
+#define LKL_BOOT_STRIPE_MAX_FILES 120u
+/* The part counts a stripe set of `size` bytes may have: every count from that of the 8 GiB layout (every set made before v2) to that of the 2 GiB layout (disk_stripe_v2 spreads a big disk over as many
+ * parts as the file budget allows, so the part size is between 2 and 8 GiB), each at least LKL_BOOT_STRIPE_MIN_PARTS.  1 = `count` is one of them. */
 static inline int lkl_boot_stripe_parts_ok(lkl_u64 size, lkl_u64 count)
 {
     lkl_u64 old_layout, small_layout;
@@ -502,7 +507,7 @@ static inline int lkl_boot_stripe_parts_ok(lkl_u64 size, lkl_u64 count)
         old_layout = LKL_BOOT_STRIPE_MIN_PARTS;
     if (small_layout < LKL_BOOT_STRIPE_MIN_PARTS)
         small_layout = LKL_BOOT_STRIPE_MIN_PARTS;
-    return count == old_layout || count == small_layout;
+    return count >= old_layout && count <= small_layout;
 }
 #define LKL_BOOT_ERR_SWAP        92 /* FreeBSD EPROTO: mandatory swap initialization failed (see core log for disk, step and original errno) */
 #define LKL_BOOT_MAX_MOUNTS    4

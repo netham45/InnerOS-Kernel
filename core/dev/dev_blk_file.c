@@ -1995,6 +1995,11 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
             nparts += set->part_count;
             total += set->size;
         }
+        if (nparts > LKL_BOOT_STRIPE_MAX_FILES) {
+            lkl_printf("ps5: blk REFUSED: %u striped part files on one disk, the limit is %u (BFS keeps map caches for 128 files; more stalls every host write)\n",
+                       (unsigned)nparts, (unsigned)LKL_BOOT_STRIPE_MAX_FILES);
+            return LKL_EINVAL;
+        }
         if (total != disk->size || disk->fd != disk->stripe_sets[0].fds[0])
             return LKL_EINVAL;
     } else if (disk->stripe_sets != NULL || disk->stripe_set_count != 0) {

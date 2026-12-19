@@ -76,8 +76,12 @@ Console samples (live pf95b log): a host read sleeps on `BfsClSs2` 34-74 % (BFS 
   read: a 4 GiB part misses half the time, an 8 GiB one three times in four.  Stripe parts are `ceil(size / 8 GiB)` (minimum 8, `LKL_BOOT_STRIPE_MAX_PART_BYTES`, `ps5wl_boot_core.c` `expected`):
   **the swap set (8 parts) is under the line while the swap is <= 16 GiB (1.5 GiB per part at 12 GiB)**; the root set of the BL4 log has **40 parts** of up to 8 GiB, i.e. up to 8 leaves per part
   against two cached windows.  That fits the 43 % of read wait that is `bfstmpbu` + `BfsIpInd`.
-* The lever, **done as a layout** (launcher + core, console A/B still to do): new installs, imports, grown sets and swaps larger than 16 GiB use parts of at most **2 GiB** (feature `disk_stripe_v2`).
-  A set's part count is `ceil(size / 2 GiB)` (minimum 8) instead of `ceil(size / 8 GiB)`; the core's validators (`ps5wl_boot_core.c`, `dev_blk_file.c`) accept exactly the count of either layout
+* **Limit found on the console (pf197):** a 320 GiB root made as 160 parts of 2 GiB plus swap wedged the install: from ~2 minutes in, every host write stayed asleep in BFS (`bfstmpbu`, `BfsClSs2`,
+  `nsid1_wa`, `a53iowcm`), `blkdiag` froze with `running_calls=7 posted=24 deferred=16`, no host call completed for over 46 s.  That is more than the 128 files the map cache holds; the core now refuses
+  more than `LKL_BOOT_STRIPE_MAX_FILES` (120) part files at BOOT, the launcher keeps a root to 96 files (part size grows from 2 toward 8 GiB: 320 GiB = 96 parts of ~3.3 GiB), swap to 16, growth to 104 in all.
+  The mechanism of the stall is not proven (the 128 limit is a static reading); the count is.
+* The lever, **done as a layout** (launcher + core, console A/B still to do): new installs, imports, grown sets and swaps larger than 16 GiB use parts of **2 GiB**, or the smallest size that keeps the file budget (feature `disk_stripe_v2`).
+  A set's part count is `ceil(size / 2 GiB)` (minimum 8) instead of `ceil(size / 8 GiB)`; the core's validators (`ps5wl_boot_core.c`, `dev_blk_file.c`) accept every count from that of 8 GiB parts to that of 2 GiB parts
   (`lkl_boot_stripe_parts_ok`, `lkl_core_abi.h`), so existing installs boot unchanged; the launcher records a set's part size as `part` in its layout and refuses a 2 GiB layout on a bundle
   without v2.  2 GiB is the size at which a part is exactly two cached windows; smaller is worse because the cache is also capped at 128 files (one file per 2 GiB: 128 x 2 GiB = 256 GiB of parts
   cached at best; a 320 GiB root as 160 parts would still miss on its tail, 1 GiB parts would cache only 128 GiB).  Console test: a new BL4 install, compare `blk hostwait` `bfstmpbu` /

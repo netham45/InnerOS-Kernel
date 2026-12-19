@@ -994,6 +994,18 @@ int ps5wl_session_boot_core(unsigned donated_mib)
         if (added || n != strlen(base_cmdline))
             boot_args.cmdline = cmdline_buf;
     }
+    {
+        unsigned long long files = 0;
+
+        for (unsigned i = 0; i < LKL_BOOT_MAX_DISKS; i++)
+            if (config.disk[i].flags & LKL_BOOT_F_DISK_STRIPED)
+                files += config.disk[i].part_count;
+        if (files > LKL_BOOT_STRIPE_MAX_FILES) {
+            ps5wl_boot_disk_log("BOOT REFUSED: %llu striped part files, the limit is %u (Sony's BFS keeps map caches for 128 files; more stalls every host write)",
+                files, (unsigned)LKL_BOOT_STRIPE_MAX_FILES);
+            return -E2BIG;
+        }
+    }
     boot_args.ndisks = config.ndisks ? config.ndisks : 1;
     boot_args.root_disk = config.root_disk;
     for (unsigned i = 0; i < boot_args.ndisks; i++) {

@@ -344,10 +344,10 @@ static void test_striped_recipe(const char *dir)
     free(absolute);
 }
 
-/* A striped set takes the part count of the 8 GiB layout (8 parts for 17 GiB) or of the 2 GiB layout (9 parts), no other: disk_stripe_v2. */
+/* A striped set takes a part count from that of the 8 GiB layout (8 parts for 17 GiB) to that of the 2 GiB layout (9 parts), no other: disk_stripe_v2. */
 static void test_striped_part_layouts(const char *dir)
 {
-    static const struct { unsigned parts; int ok; } cases[] = { { 8, 1 }, { 9, 1 }, { 7, 0 }, { 10, 0 } };
+    static const struct { unsigned parts; int ok; } cases[] = { { 8, 1 }, { 9, 1 }, { 7, 0 }, { 10, 0 } };    /* 17 GiB: 8 parts (8 GiB layout) or 9 (2 GiB layout); a part count is refused outside that range */
     const unsigned long long size = 17ull << 30, unit = 1048576, stripes = size / unit;
     char cfg[300], paths[10][400];
     char *absolute = realpath(dir, NULL);
@@ -383,6 +383,15 @@ static void test_striped_part_layouts(const char *dir)
         for (unsigned i = 0; i < parts; i++)
             assert(unlink(paths[i]) == 0);
     }
+    /* More part files than the BFS map cache holds (LKL_BOOT_STRIPE_MAX_FILES): refused loudly at BOOT, before any file is opened, even though 121 is a valid count for 242 GiB. */
+    f = fopen(cfg, "w");
+    assert(f);
+    fprintf(f, "disk.0=%llu/%llu@", 242ull << 30, unit);
+    for (unsigned i = 0; i < 121; i++)
+        fprintf(f, "%s/nonexistent/part-%u.img", i ? "|" : "", i);
+    assert(fputs(":grow:stripe1\n", f) >= 0 && fclose(f) == 0);
+    nops = 0;
+    assert(ps5wl_session_boot_core(0) == -E2BIG && nops == 0);
     assert(unsetenv("PS5WL_SESSION_CONFIG") == 0);
     assert(unsetenv("PS5WL_LKL_ROOT_IMG") == 0);
     assert(unlink(cfg) == 0);
