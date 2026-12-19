@@ -1,7 +1,10 @@
 {
   "schema": 1,
   "family": "sync_time",
-  "helpers": [],
+  "helpers": [
+    {"id": "h.sync_time.sched_tprio", "deps": [], "trunk": [{"op": "pattern", "scope": {"in": "text"}, "bytes": "55 48 89 e5 41 57 41 56 53 50 65 4c 8b 3c 25 00 00 00 00 48 8b 07 41 89 f6 66 44 39 b7 c4 03 00 00 0f 84 ?? ?? ?? ?? 48 89 fb e8 [rel32:stopped] 85 c0 74 0b 48 89 df 44 89 f6 e8 [rel32:hook] 8b 83 00 04 00 00 83 f8 04 74 3a 83 f8 03 0f 85 ?? ?? ?? ??", "take": "start"}], "alternates": [], "validators": [{"v": "func_start"}], "why": "sched_thread_priority(td, prio): the common tail of sched_lend_prio / sched_prio: early return when td_priority (+0x3c4) already equals prio, the stop-the-world check, then the td_state (+0x400) dispatch RUNNING(4) / RUNQ(3)."},
+    {"id": "h.sync_time.runq_peek", "deps": ["ps5.func.sched_resched"], "trunk": [{"op": "ref", "id": "ps5.func.sched_resched"}, {"op": "pattern", "scope": {"in": "func", "of": "$", "len": 512}, "bytes": "44 89 f7 31 f6 45 0f b7 e5 e8 [rel32:peek]", "take": "peek"}], "alternates": [], "validators": [{"v": "func_start"}], "why": "The per-CPU run queue peek called by sched_resched under the runq lock: mov edi,cpu; xor esi,esi; movzx r12d,r13w; call."}
+  ],
   "recipes": [
     {
       "id": "helpers.__mtx_lock_spin_flags",
@@ -1362,6 +1365,11 @@
         }
       ],
       "why": "The RIP-relative lea use at 10.60 0x716473 and matching 13.60 0x6fb7b3 targets the sysctl___kern global; adjacent instructions make the use site unique, and the displacement is captured rather than hard-coded."
-    }
+    },
+    {"id": "ps5.func.sched_stopped_check", "deps": ["h.sync_time.sched_tprio"], "trunk": [{"op": "ref", "id": "h.sync_time.sched_tprio"}, {"op": "pattern", "scope": {"in": "func", "of": "$", "len": 64}, "bytes": "48 89 fb e8 [rel32:stopped] 85 c0 74 0b", "take": "stopped"}], "alternates": [], "validators": [{"v": "func_start"}], "why": "The first call of sched_thread_priority after the equal-priority early return: its nonzero result selects the lend/unlend hook; it is the scheduler's stop-the-world test (two compares of one global against 3 and 4)."},
+    {"id": "ps5.func.sched_resched", "deps": ["h.sync_time.sched_tprio"], "trunk": [{"op": "ref", "id": "h.sync_time.sched_tprio"}, {"op": "pattern", "scope": {"in": "func", "of": "$", "len": 512}, "bytes": "48 89 df 48 83 c4 08 5b 41 5e 41 5f 5d e9 [rel32:resched]", "take": "resched"}], "alternates": [], "validators": [{"v": "func_start"}], "why": "The tail jump sched_thread_priority takes when the lowered thread is the current thread (cmp r15,rbx / je): the only jmp that restores the frame with rdi = td."},
+    {"id": "ps5.func.sched_admit", "deps": ["ps5.func.sched_resched"], "trunk": [{"op": "ref", "id": "ps5.func.sched_resched"}, {"op": "pattern", "scope": {"in": "func", "of": "$", "len": 512}, "bytes": "0f b6 93 ?? ?? ?? ?? 48 8d 4d cc 48 89 df 44 89 f6 e8 [rel32:admit]", "take": "admit"}], "alternates": [], "validators": [{"v": "func_start"}], "why": "sched_resched calls it as admit(td, cpu, td_runq_cpu, &flag) when the best queued thread is not better than the lowered one."},
+    {"id": "ps5.data.sched_runq_base", "deps": ["ps5.func.sched_resched"], "trunk": [{"op": "ref", "id": "ps5.func.sched_resched"}, {"op": "pattern", "scope": {"in": "func", "of": "$", "len": 512}, "bytes": "4c 8d 25 [rel32:base] 43 c6 84 26 ?? ?? ?? ?? 00 44 0f b7 ab c4 03 00 00", "take": "base"}], "alternates": [], "validators": [{"v": "in_data"}], "why": "sched_resched loads the run queue base into r12, clears this CPU's pending byte at base+0x4ca0+cpu and reads td_priority (+0x3c4)."},
+    {"id": "ps5.data.sched_ipi_stats_flag", "deps": ["ps5.func.sched_resched"], "trunk": [{"op": "ref", "id": "ps5.func.sched_resched"}, {"op": "pattern", "scope": {"in": "func", "of": "$", "len": 512}, "bytes": "83 3d [rel32:flag@1] 00 4c 63 f0 0f 85 ?? ?? ?? ??", "take": "flag"}], "alternates": [], "validators": [{"v": "in_data"}], "why": "sched_resched tests this global right after sign-extending the CPU id (cmp dword [rip+x],0; movsxd r14,eax; jne)."}
   ]
 }

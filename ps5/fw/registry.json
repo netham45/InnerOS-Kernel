@@ -15343,6 +15343,40 @@
       "notes": ""
     },
     {
+      "id": "ps5.const.pri_band_base",
+      "kind": "const",
+      "space": "none",
+      "value": "0x300",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 510,
+          "symbol": "PS5_FW_PS5_CONST_PRI_BAND_BASE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "First priority of the timeshare band in sched_unlend_prio (cmp ecx,0x300)."
+    },
+    {
+      "id": "ps5.const.pri_band_size",
+      "kind": "const",
+      "space": "none",
+      "value": "0x80",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 510,
+          "symbol": "PS5_FW_PS5_CONST_PRI_BAND_SIZE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Size of the timeshare priority band sched_unlend_prio tests (and ecx,-0x80; cmp ecx,0x300): td_base_pri in [pri_band_base, +size) means the unlend target is td_user_pri."
+    },
+    {
       "id": "ps5.const.pri_unlend_none",
       "kind": "const",
       "space": "none",
@@ -16444,6 +16478,74 @@
       "notes": ""
     },
     {
+      "id": "ps5.const.td_nr_bit",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 529,
+          "symbol": "PS5_FW_PS5_CONST_TD_NR_BIT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "The bit ORed into td_nr_byte (TDF_NEEDRESCHED = td_flags bit 16)."
+    },
+    {
+      "id": "ps5.const.td_sched_bits_keep",
+      "kind": "const",
+      "space": "none",
+      "value": "0xfb",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 548,
+          "symbol": "PS5_FW_PS5_CONST_TD_SCHED_BITS_KEEP"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Mask kept of td_sched_bits when sched_resched stores the admission flag (and cl,0xfb)."
+    },
+    {
+      "id": "ps5.const.td_sched_bits_shift",
+      "kind": "const",
+      "space": "none",
+      "value": "0x2",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 549,
+          "symbol": "PS5_FW_PS5_CONST_TD_SCHED_BITS_SHIFT"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Bit position of the admission flag in td_sched_bits (shl al,2)."
+    },
+    {
+      "id": "ps5.const.td_smt_bit",
+      "kind": "const",
+      "space": "none",
+      "value": "0x80",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 496,
+          "symbol": "PS5_FW_PS5_CONST_TD_SMT_BIT"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "The bit tested in td_smt_byte by sched_thread_priority (0x6d0453: test byte [rbx+0xed],0x80)."
+    },
+    {
       "id": "ps5.const.tdi_lock",
       "kind": "const",
       "space": "none",
@@ -17273,6 +17375,40 @@
       "origin": "sony",
       "boot_variant": false,
       "notes": ""
+    },
+    {
+      "id": "ps5.data.sched_ipi_stats_flag",
+      "kind": "data",
+      "space": "data",
+      "value": "0x3799380",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 1186,
+          "symbol": "PS5_FW_PS5_DATA_SCHED_IPI_STATS_FLAG"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Resched IPI statistics switch: sched_resched (0x6d19e0) tests it right after taking the thread lock and, when set with the CPU's pending byte set, runs the timestamp accounting 0x6d1ba0 first.  The cheap unlend only runs with it clear."
+    },
+    {
+      "id": "ps5.data.sched_runq_base",
+      "kind": "data",
+      "space": "data",
+      "value": "0x3794358",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 1185,
+          "symbol": "PS5_FW_PS5_DATA_SCHED_RUNQ_BASE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Base B of the Sony per-CPU run queue state: summary bitmap word of CPU c at B + c*0x88 (zero = nothing queued for c, runq peek 0x6d2110 returns NULL at once), pending-resched byte at B + 0x4ca0 + c, cached running priority (u16) at B + 0x4d38 + c*16."
     },
     {
       "id": "ps5.data.shmmap_data_pager_ops",
@@ -18141,6 +18277,23 @@
       "notes": ""
     },
     {
+      "id": "ps5.func.sched_admit",
+      "kind": "func",
+      "space": "text",
+      "value": "0x712ee0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 1181,
+          "symbol": "PS5_FW_PS5_FUNC_SCHED_ADMIT"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "admit(td, cpu, td_runq_cpu byte, &flag): the affinity / SMT-sibling admission verdict of a thread on a CPU (reads td+0x384 class bits and the scheduler policy words at data 0x20d4d10..20); returns nonzero = the thread may keep the CPU and writes *flag (the 'sibling busy' hint) for td+0x108 bit 2.  Lock-free, no side effects."
+    },
+    {
       "id": "ps5.func.sched_lend",
       "kind": "func",
       "space": "text",
@@ -18173,6 +18326,40 @@
       "origin": "fb",
       "boot_variant": false,
       "notes": ""
+    },
+    {
+      "id": "ps5.func.sched_resched",
+      "kind": "func",
+      "space": "text",
+      "value": "0x6d19e0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 1180,
+          "symbol": "PS5_FW_PS5_FUNC_SCHED_RESCHED"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "The tail sched_thread_priority jumps to when the CURRENT thread's priority was lowered: takes the thread lock (recursively), clears the per-CPU resched-pending byte, stores the per-CPU cached priority, peeks the best queued thread of this CPU under the runq lock, and either preempts (mi_switch 0x60b/0x60c, or td+0x108 bit 0 when critnest >= 2) or records the SMT admission verdict in td+0x108 bit 2."
+    },
+    {
+      "id": "ps5.func.sched_stopped_check",
+      "kind": "func",
+      "space": "text",
+      "value": "0xb03360",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 1179,
+          "symbol": "PS5_FW_PS5_FUNC_SCHED_STOPPED_CHECK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "SCHEDULER_STOPPED(): called by sched_thread_priority (0x6d03d0) right after the equal-priority early return; nonzero when the kernel is panicking / in the debugger (stop-the-world scheduler), and then the lend/unlend hook 0xae090 is called as well."
     },
     {
       "id": "ps5.func.sched_unlend",
@@ -20043,6 +20230,40 @@
       "notes": ""
     },
     {
+      "id": "ps5.off.runq_cached_prio",
+      "kind": "off",
+      "space": "none",
+      "value": "0x4d38",
+      "struct": "runq_state",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 536,
+          "symbol": "PS5_FW_PS5_OFF_RUNQ_CACHED_PRIO"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Offset from the run queue base of the per-CPU cached running priority (u16 at +cpu*16), stored by sched_resched (0x6d1a8a) under the runq lock."
+    },
+    {
+      "id": "ps5.off.runq_pending",
+      "kind": "off",
+      "space": "none",
+      "value": "0x4ca0",
+      "struct": "runq_state",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 535,
+          "symbol": "PS5_FW_PS5_OFF_RUNQ_PENDING"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Offset from the run queue base of the per-CPU pending-resched byte array (set by sched_thread_priority for a remote running thread, cleared by sched_resched on the CPU itself)."
+    },
+    {
       "id": "ps5.off.sb_rcv_off",
       "kind": "off",
       "space": "none",
@@ -20762,6 +20983,23 @@
       "notes": "turnstile_wait stores ts_lockobj->lo_name (the first word of the lock object) at [td+0x120]."
     },
     {
+      "id": "ps5.off.td_nr_byte",
+      "kind": "off",
+      "space": "none",
+      "value": "0xe6",
+      "struct": "td_nr_byte",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 530,
+          "symbol": "PS5_FW_PS5_OFF_TD_NR_BYTE"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "u8 [td+0xe6] (td_flags bits 16..23): bit 0 is TDF_NEEDRESCHED, ORed by sched_thread_priority (0x6d04b1) when it lowers a running thread's priority."
+    },
+    {
       "id": "ps5.off.td_plist_next",
       "kind": "off",
       "space": "none",
@@ -20830,6 +21068,23 @@
       "notes": ""
     },
     {
+      "id": "ps5.off.td_runq_cpu",
+      "kind": "off",
+      "space": "none",
+      "value": "0x602",
+      "struct": "td_runq_cpu",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 543,
+          "symbol": "PS5_FW_PS5_OFF_TD_RUNQ_CPU"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "u8 [td+0x602]: the thread's run queue CPU, third argument of the admission check in sched_resched (0x6d1ada) and the CPU number the pending-resched flag is raised for in sched_thread_priority (0x6d04bd)."
+    },
+    {
       "id": "ps5.off.td_saved_cpuset",
       "kind": "off",
       "space": "none",
@@ -20845,6 +21100,40 @@
       "origin": "fb",
       "boot_variant": false,
       "notes": ""
+    },
+    {
+      "id": "ps5.off.td_sched_bits",
+      "kind": "off",
+      "space": "none",
+      "value": "0x108",
+      "struct": "td_sched_bits",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 548,
+          "symbol": "PS5_FW_PS5_OFF_TD_SCHED_BITS"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "u8 [td+0x108]: scheduler hint bits; sched_resched (0x6d1af8) rewrites bit 2 from the admission flag (and cl,0xfb; shl al,2; or cl,al) and sets bit 0 when it cannot switch (critnest >= 2)."
+    },
+    {
+      "id": "ps5.off.td_smt_byte",
+      "kind": "off",
+      "space": "none",
+      "value": "0xed",
+      "struct": "td_smt_byte",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 496,
+          "symbol": "PS5_FW_PS5_OFF_TD_SMT_BYTE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "u8 [td+0xed] (td_flags bits 8..15): bit 7 marks a thread that takes the SMT-sibling cached-priority path in sched_thread_priority (0x6d0453); the cheap unlend leaves those threads to the kernel."
     },
     {
       "id": "ps5.off.td_user_pri",
@@ -21726,6 +22015,23 @@
       "origin": "sony",
       "boot_variant": false,
       "notes": ""
+    },
+    {
+      "id": "ps5.size.runq_cpu_stride",
+      "kind": "size",
+      "space": "none",
+      "value": "0x88",
+      "struct": "runq_state",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 538,
+          "symbol": "PS5_FW_PS5_SIZE_RUNQ_CPU_STRIDE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Stride of a CPU's run queue summary: the runq peek (0x6d2110) indexes the base with cpu*128 + cpu*8."
     },
     {
       "id": "ps5.size.sig_page",

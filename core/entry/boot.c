@@ -185,6 +185,59 @@ static int pf_parse_cmdline(const char *line, unsigned *mask)
     return 0;
 }
 
+/* A core option of the guest command line, `key=<decimal | 0xhex>` (like pf= it is the core's, the Linux kernel ignores it).  The value of the last occurrence; `dflt` when the key is absent, empty or
+ * malformed, and before BOOT has copied the command line in.  Used by the PS5 target's runtime kill switches (ps5_unlend=, ps5_bind=, ps5_release=; recipe key cmdline.extra). */
+unsigned long lkl_core_user_option(const char *key, unsigned long dflt)
+{
+    const char *p = ucmd;
+    unsigned long klen = 0, result = dflt;
+
+    while (key[klen])
+        klen++;
+    while (*p) {
+        const char *end;
+
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (!*p)
+            break;
+        end = p;
+        while (*end && *end != ' ' && *end != '\t')
+            end++;
+        if ((unsigned long)(end - p) > klen + 1 && !__builtin_memcmp(p, key, klen) && p[klen] == '=') {
+            const char *q = p + klen + 1;
+            unsigned long v = 0, radix = 10;
+            int ok = 1;
+
+            if (q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) {
+                radix = 16;
+                q += 2;
+            }
+            if (q == end)
+                ok = 0;
+            for (; ok && q < end; q++) {
+                unsigned long d;
+
+                if (*q >= '0' && *q <= '9')
+                    d = (unsigned long)(*q - '0');
+                else if (radix == 16 && *q >= 'a' && *q <= 'f')
+                    d = (unsigned long)(*q - 'a') + 10;
+                else if (radix == 16 && *q >= 'A' && *q <= 'F')
+                    d = (unsigned long)(*q - 'A') + 10;
+                else {
+                    ok = 0;
+                    break;
+                }
+                v = v * radix + d;
+            }
+            if (ok)
+                result = v;
+        }
+        p = end;
+    }
+    return result;
+}
+
 #if LKL_TARGET_PF
 int lkl_pf_core_enabled(unsigned bit)
 {
