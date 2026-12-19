@@ -847,7 +847,7 @@ static void t_negotiate_and_config(void)
     CHECK(f & (1u << 9));                                   /* FLUSH offered */
     CHECK(!(f & (1u << 5)));                                /* RO not offered */
     struct lkl_dev_stats st; lkl_dev_stats(&st);
-    CHECK_EQ(st.ndevices, 1); CHECK_EQ(st.nworkers, 5); CHECK_EQ(st.nirq_src, 1);
+    CHECK_EQ(st.ndevices, 1); CHECK_EQ(st.nworkers, 5 + DEV_BLK_READ_LANES); CHECK_EQ(st.nirq_src, 1);   /* five legacy workers plus the read-only lanes */
     CHECK_EQ(g_finstall_count, 1);
     CHECK_EQ(g_install_wrong_td, 0);                        /* installed by a worker with td == curthread, never the BOOT caller's thread */
     CHECK_EQ(g_fdrop_count, 1);                             /* controller's fget reference dropped after install */
@@ -1135,9 +1135,9 @@ static void t_short_reads_yield_to_write_and_flush(void)
     }
     drv_notify(&d, 0);
     long until = now_ms() + 500;
-    while (atomic_load(&g_read_calls) < 5 && now_ms() < until)
+    while (atomic_load(&g_read_calls) < 5 + DEV_BLK_READ_LANES && now_ms() < until)
         usleep(1000);
-    CHECK_EQ(g_read_calls, 5);
+    CHECK_EQ(g_read_calls, 5 + DEV_BLK_READ_LANES);        /* the five workers and every read lane run a read; the 256 wait */
     page = source;
     write = blk_submit_q(&d, 0, 1, 12 * (1 << 20) / 512, 1, &page, &small, 0);
     flush = blk_submit_q(&d, 0, 4, 0, 0, NULL, NULL, 0);
@@ -3877,6 +3877,7 @@ int main(void)
     t_concurrent_fanned_reads();
     t_striped_part_writers_and_short_read();
     t_read_lanes();
+    t_read_lanes_plain_disk();
     t_read_parents_never_run_write_pieces();
     t_call_areas_wait_not_fail();
 #ifdef WB_TESTS

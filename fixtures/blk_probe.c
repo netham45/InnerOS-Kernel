@@ -6,6 +6,10 @@
  *   blk_probe seq   <dev> <bs> <qd> <secs> <MiB> [dir]   <qd> threads, each reads its own slice of the span sequentially in <bs> blocks (wraps)
  *   blk_probe fault <dev> <threads> <secs> <MiB> <random 0|1>  mmap the device read-only; threads touch one byte of random pages: the page-fault (major fault) path
  *   blk_probe buf   <dev> <MiB> [ra_kb]                  buffered sequential read() of the span through the page cache (cache dropped first); optionally sets read_ahead_kb first
+ *   blk_probe swapin <dev> <MiB> <threads> <seq|rand|run16|slotseq> [knobs]   swap-in cost: mkswap+swapon <dev>, fill <MiB> of incompressible anonymous memory, MADV_PAGEOUT all of it, then <threads> threads
+ *                                                          touch every page once (seq = ascending, rand = a random permutation, run16 = random 16-page runs, ascending inside a run, slotseq = pages evicted one by one in a random order and touched in that order: consecutive swap slots, scattered addresses) while the
+ *                                                          touch latency and the /proc/vmstat deltas are taken.  knobs = comma list of page-cluster=N, vma_ra=0|1, vma_ra_order=N, ra_kb=N (the swap
+ *                                                          disk's read_ahead_kb).  zswap is switched off: this is the disk path.  (scripts/core-swapin.py, docs/PS5_SWAP_LATENCY.md)
  *
  * One JSON object per line on stdout: {"fixture":"blk_probe","event":"result",...} with iops, MB/s and latency (microseconds: mean, p50, p90, p99, p99.9, max).
  */
@@ -20,6 +24,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/swap.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <time.h>
@@ -327,6 +332,268 @@ static const char *node(const char *dev, char *out, size_t n)
     snprintf(out, n, "/mnt/%s", name);
     unlink(out);
     return mknod(out, S_IFBLK | 0600, makedev(maj, min)) == 0 ? out : dev;
+}
+
+/* ---- swapin ---- */
+#ifndef MADV_PAGEOUT
+#define MADV_PAGEOUT 21
+#endif
+
+static uint64_t vmstat(const char *key)
+{
+    char line[128];
+    size_t kl = strlen(key);
+    uint64_t v = 0;
+    FILE *f = fopen("/proc/vmstat", "r");
+
+    while (f != NULL && fgets(line, sizeof(line), f) != NULL) {
+        if (!strncmp(line, key, kl) && line[kl] == ' ') {
+            v = strtoull(line + kl + 1, NULL, 10);
+            break;
+        }
+    }
+    if (f != NULL)
+        fclose(f);
+    return v;
+}
+
+static uint64_t smaps_swap_kb(void)
+{
+    char line[128];
+    uint64_t v = 0;
+    FILE *f = fopen("/proc/self/smaps_rollup", "r");
+
+    while (f != NULL && fgets(line, sizeof(line), f) != NULL)
+        if (!strncmp(line, "Swap:", 5))
+            v = strtoull(line + 5, NULL, 10);
+    if (f != NULL)
+        fclose(f);
+    return v;
+}
+
+static int put(const char *path, const char *val)
+{
+    int fd = open(path, O_WRONLY), rc;
+
+    if (fd < 0)
+        return -1;
+    rc = write(fd, val, strlen(val)) == (ssize_t)strlen(val) ? 0 : -1;
+    close(fd);
+    return rc;
+}
+
+static int get(const char *path)
+{
+    char b[32] = "";
+    FILE *f = fopen(path, "r");
+
+    if (f == NULL)
+        return -1;
+    if (fgets(b, sizeof(b), f) == NULL)
+        b[0] = 0;
+    fclose(f);
+    return b[0] == 't' ? 1 : b[0] == 'f' ? 0 : atoi(b);       /* kstrtobool files read "true"/"false" */
+}
+
+struct sjob {
+    volatile char *base;
+    uint32_t *order;                    /* page indexes this thread touches, in order */
+    uint64_t n, seed;
+    struct hist h;
+    pthread_barrier_t *go;
+};
+
+static void *swap_worker(void *arg)
+{
+    struct sjob *j = arg;
+    volatile char sink = 0;
+
+    pthread_barrier_wait(j->go);
+    for (uint64_t i = 0; i < j->n; i++) {
+        uint64_t t0 = now_ns();
+
+        sink += j->base[(uint64_t)j->order[i] * 4096];
+        hist_add(&j->h, now_ns() - t0);
+    }
+    (void)sink;
+    return NULL;
+}
+
+static int swapin(const char *dev, uint64_t mib, unsigned threads, const char *pattern, const char *knobs)
+{
+    uint64_t pages = mib << 8, per, seed = 0x9e3779b97f4a7c15ull;
+    char *mem, ks[256], extra[512], path[160];
+    uint32_t hdr[3];
+    unsigned char *page = calloc(1, 4096);
+    struct sjob *jobs;
+    pthread_t *tid;
+    pthread_barrier_t go;
+    struct hist all;
+    int fd, pat = !strcmp(pattern, "seq") ? 0 : !strcmp(pattern, "rand") ? 1 : !strcmp(pattern, "slotseq") ? 3 : 2;
+    uint32_t *perm_all = NULL;
+    uint64_t in0, ra0, rah0, maj0, out0, t0, t1, swapped = 0;
+    const char *name = strrchr(dev, '/') ? strrchr(dev, '/') + 1 : dev;
+
+    if (threads == 0 || pages < threads * 64)
+        err("swapin-args");
+    per = pages / threads;
+    pages = per * threads;
+    put("/sys/module/zswap/parameters/enabled", "N");
+    snprintf(ks, sizeof(ks), "%s", knobs ? knobs : "");
+    for (char *tok = strtok(ks, ","); tok != NULL; tok = strtok(NULL, ",")) {
+        char *eq = strchr(tok, '=');
+
+        if (eq == NULL)
+            continue;
+        *eq++ = 0;
+        if (!strcmp(tok, "page-cluster"))
+            put("/proc/sys/vm/page-cluster", eq);
+        else if (!strcmp(tok, "vma_ra"))
+            put("/sys/kernel/mm/swap/vma_ra_enabled", atoi(eq) ? "true" : "false");
+        else if (!strcmp(tok, "vma_ra_order"))
+            put("/sys/kernel/mm/swap/vma_ra_max_order", eq);
+        else if (!strcmp(tok, "ra_kb")) {
+            snprintf(path, sizeof(path), "/sys/block/%s/queue/read_ahead_kb", name);
+            put(path, eq);
+        }
+    }
+    swapoff(dev);
+    fd = open(dev, O_RDWR);
+    if (fd < 0)
+        err("open-swap");
+    uint64_t dev_pages = (uint64_t)lseek(fd, 0, SEEK_END) / 4096;
+
+    hdr[0] = 1;
+    hdr[1] = (uint32_t)(dev_pages - 1);
+    hdr[2] = 0;
+    memcpy(page + 1024, hdr, sizeof(hdr));
+    memcpy(page + 4096 - 10, "SWAPSPACE2", 10);
+    if (pwrite(fd, page, 4096, 0) != 4096)
+        err("mkswap");
+    close(fd);
+    if (swapon(dev, 0) != 0)
+        err("swapon");
+    mem = mmap(NULL, pages * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED)
+        err("mmap");
+    for (uint64_t i = 0; i < pages * 512; i++)                /* incompressible and never the zero page */
+        ((uint64_t *)mem)[i] = rnd(&seed) | 1;
+    out0 = vmstat("pswpout");
+    unsigned char *vec = malloc(pages);
+
+    if (vec == NULL)
+        err("alloc");
+    if (pat == 3) {                                         /* slotseq: page out one page at a time in a random order, so the swap slots follow the permutation and the addresses do not */
+        perm_all = malloc(pages * sizeof(uint32_t));
+        if (perm_all == NULL)
+            err("alloc");
+        for (uint64_t k = 0; k < pages; k++)
+            perm_all[k] = (uint32_t)k;
+        for (uint64_t k = pages - 1; k > 0; k--) {
+            uint64_t r = rnd(&seed) % (k + 1);
+            uint32_t x = perm_all[k];
+
+            perm_all[k] = perm_all[r];
+            perm_all[r] = x;
+        }
+        for (uint64_t k = 0; k < pages; k++)
+            madvise(mem + (uint64_t)perm_all[k] * 4096, 4096, MADV_PAGEOUT);
+    }
+    for (int round = 0; round < 8; round++) {
+        uint64_t resident = 0;
+
+        for (uint64_t off = 0; off < pages * 4096; off += 8ull << 20)
+            madvise(mem + off, (pages * 4096 - off) < (8ull << 20) ? pages * 4096 - off : 8ull << 20, MADV_PAGEOUT);
+        for (int w = 0; w < 600; w++) {                      /* the writes complete in the background: wait until the pages are all out */
+            swapped = smaps_swap_kb();
+            if (swapped >= pages * 4 * 98 / 100)
+                break;
+            usleep(200000);
+        }
+        sync();
+        if (mincore(mem, pages * 4096, vec) != 0)
+            err("mincore");
+        for (uint64_t p = 0; p < pages; p++)
+            resident += vec[p] & 1;
+        if (resident * 100 <= pages)
+            break;
+        /* what is still resident is clean swap cache (written, not yet reclaimed): map those pages, then page them out again; a clean swap-cache page is freed without I/O */
+        for (uint64_t p = 0; p < pages; p++)
+            if (vec[p] & 1)
+                (void)*(volatile char *)(mem + p * 4096);
+    }
+    free(vec);
+    in0 = vmstat("pswpin");
+    ra0 = vmstat("swap_ra");
+    rah0 = vmstat("swap_ra_hit");
+    maj0 = vmstat("pgmajfault");
+    jobs = calloc(threads, sizeof(*jobs));
+    tid = calloc(threads, sizeof(*tid));
+    pthread_barrier_init(&go, NULL, threads + 1);
+    for (unsigned t = 0; t < threads; t++) {
+        struct sjob *j = &jobs[t];
+        uint64_t lo = t * per;
+
+        j->base = mem;
+        j->n = per;
+        j->go = &go;
+        j->order = malloc(per * sizeof(uint32_t));
+        if (j->order == NULL)
+            err("alloc");
+        if (pat == 3) {                                      /* the slice of the eviction order: consecutive swap slots, scattered addresses */
+            for (uint64_t k = 0; k < per; k++)
+                j->order[k] = perm_all[lo + k];
+        } else if (pat == 2) {                               /* runs of 16: permute the runs, keep each run ascending */
+            uint64_t runs = per / 16, k = 0;
+            uint32_t *perm = malloc(runs * sizeof(uint32_t));
+
+            for (uint64_t r = 0; r < runs; r++)
+                perm[r] = (uint32_t)r;
+            for (uint64_t r = runs - 1; r > 0; r--) {
+                uint64_t s = rnd(&seed) % (r + 1);
+                uint32_t x = perm[r];
+
+                perm[r] = perm[s];
+                perm[s] = x;
+            }
+            for (uint64_t r = 0; r < runs; r++)
+                for (unsigned q = 0; q < 16; q++)
+                    j->order[k++] = (uint32_t)(lo + perm[r] * 16ull + q);
+            for (; k < per; k++)
+                j->order[k] = (uint32_t)(lo + k);
+            free(perm);
+        } else {
+            for (uint64_t k = 0; k < per; k++)
+                j->order[k] = (uint32_t)(lo + k);
+            if (pat == 1)
+                for (uint64_t k = per - 1; k > 0; k--) {
+                    uint64_t s = rnd(&seed) % (k + 1);
+                    uint32_t x = j->order[k];
+
+                    j->order[k] = j->order[s];
+                    j->order[s] = x;
+                }
+        }
+        if (pthread_create(&tid[t], NULL, swap_worker, j) != 0)
+            err("pthread_create");
+    }
+    pthread_barrier_wait(&go);
+    t0 = now_ns();
+    for (unsigned t = 0; t < threads; t++)
+        pthread_join(tid[t], NULL);
+    t1 = now_ns();
+    memset(&all, 0, sizeof(all));
+    for (unsigned t = 0; t < threads; t++)
+        hist_merge(&all, &jobs[t].h);
+    snprintf(extra, sizeof(extra),
+             ",\"pattern\":\"%s\",\"threads\":%u,\"mib\":%" PRIu64 ",\"knobs\":\"%s\",\"swapped_kb\":%" PRIu64 ",\"pswpout\":%" PRIu64 ",\"pswpin\":%" PRIu64 ",\"swap_ra\":%" PRIu64
+             ",\"swap_ra_hit\":%" PRIu64 ",\"pgmajfault\":%" PRIu64 ",\"page_cluster\":%d,\"vma_ra\":%d,\"ra_kb\":%d,\"elapsed_ms\":%.1f,\"pages_per_s\":%.0f",
+             pattern, threads, mib, knobs ? knobs : "", swapped, vmstat("pswpout") - out0, vmstat("pswpin") - in0, vmstat("swap_ra") - ra0, vmstat("swap_ra_hit") - rah0,
+             vmstat("pgmajfault") - maj0, get("/proc/sys/vm/page-cluster"), get("/sys/kernel/mm/swap/vma_ra_enabled"),
+             (snprintf(path, sizeof(path), "/sys/block/%s/queue/read_ahead_kb", name), get(path)), (t1 - t0) / 1e6, pages / ((t1 - t0) / 1e9));
+    report("swapin", dev, 4096, threads, &all, (t1 - t0) / 1e9, pages * 4096, extra);
+    swapoff(dev);
+    return 0;
 }
 
 int main(int argc, char **argv)

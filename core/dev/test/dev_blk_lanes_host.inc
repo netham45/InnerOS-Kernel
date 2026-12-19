@@ -155,6 +155,35 @@ static void t_read_lanes(void)
     end();
 }
 
+/* A plain (unstriped) disk has the read lanes too: with every read held in the host for 30 ms, the five workers and DEV_BLK_READ_LANES lanes all run a read at once (before: five). */
+static void t_read_lanes_plain_disk(void)
+{
+    enum { READS = 40, DISK = 32 << 20 };
+    struct drv d;
+    struct blkreq reads[READS];
+    uint32_t small = 4096;
+    void *page;
+    long until;
+
+    CHECK_EQ(begin_queues(LKL_BOOT_F_DISK_SWAP, DISK, DISK, &d, 1), 0);
+    atomic_store(&g_host_reads_peak, 0);
+    atomic_store(&g_read_delay_all_us, 30000);
+    for (int i = 0; i < READS; i++) {
+        page = arena_alloc(small);
+        reads[i] = blk_submit_q(&d, 0, 0, (uint64_t)(i + 1) * 128, 1, &page, &small, 1);
+    }
+    drv_notify(&d, 0);
+    until = now_ms() + 5000;
+    for (int i = 0; i < READS; i++)
+        while (*reads[i].status == 0xaa && now_ms() < until)
+            usleep(1000);
+    for (int i = 0; i < READS; i++)
+        CHECK_EQ(*reads[i].status, 0);
+    CHECK_EQ(g_host_reads_peak, 5 + DEV_BLK_READ_LANES);
+    atomic_store(&g_read_delay_all_us, 0);
+    end();
+}
+
 /* A read-lane thread (and the short-read worker) that parents a read crossing a stripe boundary must never run a piece of a WRITE.  Nine part files of 8 GiB (the part count is
  * fixed by the set size; sparse files), 256 KiB stripes.  Six plain writes on parts 3..8 plus one wide write over stripes 0..2 (parts 0..2) fill the seven writer lanes, all held in
  * the host.  Two small reads that cross the stripe 9 / stripe 10 boundary then become fan-out parents: stripe 9 is part 0, whose piece owner is the wide write's first piece, so their

@@ -115,7 +115,10 @@ struct file_bsync {
  * disks are not trimmed (the guest's FLUSH bounds them). */
 #define FILE_SWAP_TRIM_BYTES (32ull << 20)
 #define FILE_CHUNK_IOVS (DEV_BLK_MAX_SEGMENTS + FILE_CALL_BLOCKS + 2)
-_Static_assert(FILE_CALLS * FILE_CALL_BLOCKS + DEV_BLK_STRIPE_HOST_CALLS + DEV_BLK_READ_LANES < FILE_CACHE_BLOCKS, "pinned write images plus reading images must leave a free slot");
+/* Sub-block reads that fill an image at once, at most.  The read lanes are many (DEV_BLK_READ_LANES) but a read beyond this goes to the host for its own bytes (the bypass), so the images
+ * the reads hold stay the figure the cache was sized for. */
+#define FILE_READ_FILLS (DEV_BLK_STRIPE_HOST_CALLS + 2u)
+_Static_assert(FILE_CALLS * FILE_CALL_BLOCKS + FILE_READ_FILLS < FILE_CACHE_BLOCKS, "pinned write images plus reading images must leave a free slot");
 
 /* xfer flags */
 #define FX_WRITE      1u
@@ -215,6 +218,7 @@ struct file_ctx {
     u32 call_waits;              /* atomic: times a write had to wait for a work area (0 unless the scheduler lets more writers in than FILE_CALLS) */
     u8 *data;                    /* FILE_CACHE_BLOCKS * FILE_BLOCK_BYTES */
     u64 tick;
+    u32 filling;                 /* under lock: slots in SLOT_READING (sub-block reads filling an image), at most FILE_READ_FILLS */
     struct file_block_stats stats;
 #if DEV_BLK_PROFILE
     struct dev_blk_profile *profile;
@@ -1137,11 +1141,12 @@ file_cache_read(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length,
             if (s == NULL || (q->state == SLOT_FREE && s->state != SLOT_FREE) || (q->state == s->state && q->used < s->used))
                 s = q;
     }
-    if (s == NULL) {
+    if (s == NULL || c->filling >= FILE_READ_FILLS) {
         lkl_host_hlock_unlock(c->lock);
         file_stat_add(&c->stats.rd_bypass, 1);
         return 0;
     }
+    c->filling++;
     s->part = part;
     s->block = blk;
     s->state = SLOT_READING;
@@ -1158,6 +1163,7 @@ file_cache_read(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length,
     if (error != 0) {
         lkl_host_hlock_lock(c->lock);
         s->state = SLOT_FREE;
+        c->filling--;
         lkl_host_hlock_unlock(c->lock);
         file_stat_add(&c->stats.rd_bypass, 1);
         return 0;
@@ -1165,6 +1171,7 @@ file_cache_read(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length,
     file_scatter(r->buf, r->count, s->data + in, length);
     lkl_host_hlock_lock(c->lock);
     stale = s->stale != 0;
+    c->filling--;
     s->state = stale ? SLOT_FREE : SLOT_VALID;
     s->used = ++c->tick;
     lkl_host_hlock_unlock(c->lock);
