@@ -65,6 +65,7 @@ static struct lkl_fault_cpu_stats {
 	struct lkl_ext_user_fault_profile profile;
 	u64 pq[6][5];
 	u64 busy[LKL_BUSY_BUCKETS][5];	/* same fields as pq, by atomic_read(&target->busy) at pin (this fault included) */
+	u64 fsplit[LKL_FSPLIT_N];	/* lkl_ext_user_fault_split_snapshot */
 } ____cacheline_aligned_in_smp lkl_fault_cpu[NR_CPUS + 1];
 #define LKL_FAULT_ADD(field, delta) do {				\
 	unsigned int slot = lkl_mm_stats_slot();			\
@@ -99,6 +100,7 @@ static void lkl_kernel_fault_max(u64 cycles)
 }
 #else
 static struct lkl_ext_user_fault_profile lkl_kernel_fault_profile;
+static u64 lkl_kernel_fsplit[LKL_FSPLIT_N];
 #define LKL_FAULT_ADD(field, delta) lkl_mm_profile_add(&lkl_kernel_fault_profile.field, delta)
 #define LKL_FAULT_READ(field) lkl_mm_profile_read(&lkl_kernel_fault_profile.field)
 #endif
@@ -160,6 +162,29 @@ static unsigned int lkl_kernel_fault_class(struct vm_area_struct *vma)
 #else
 #define LKL_FS_STAMP() 0
 #define LKL_FS_ADD(field, t0) do { } while (0)
+#endif
+/* Fast / slow split of where a fault's time goes (ext_user.h LKL_FSPLIT_*): [base] fast calls, [base+1] fast cycles, [base+2] slow calls, [base+3] slow cycles. */
+#ifdef CONFIG_LKL_SMP
+#define LKL_FSP_ADD(idx, delta) do {					\
+	unsigned int slot = lkl_mm_stats_slot();			\
+	u64 *counter = &lkl_fault_cpu[slot].fsplit[idx];		\
+	if (slot == NR_CPUS)						\
+		__atomic_fetch_add(counter, (delta), __ATOMIC_RELAXED);	\
+	else								\
+		*counter += (delta);					\
+} while (0)
+#else
+#define LKL_FSP_ADD(idx, delta) lkl_mm_profile_add(&lkl_kernel_fsplit[idx], delta)
+#endif
+#if LKL_FAULT_SPLIT
+#define LKL_FSP_NOTE(base, cycles) do {					\
+	const u64 fsp_cycles = (cycles);				\
+	const unsigned int fsp_base = (base) + (fsp_cycles >= LKL_FSPLIT_SLOW_CYCLES ? 2 : 0); \
+	LKL_FSP_ADD(fsp_base, 1);					\
+	LKL_FSP_ADD(fsp_base + 1, fsp_cycles);				\
+} while (0)
+#else
+#define LKL_FSP_NOTE(base, cycles) do { } while (0)
 #endif
 static struct lkl_ext_user_native_ready_profile lkl_kernel_native_ready_profile;
 
@@ -1321,7 +1346,9 @@ retry:
 #if defined(LKL_PF) && LKL_PF
 	pf_leg = LKL_MEM_STAMP();
 #endif
+	before = LKL_FS_STAMP();
 	mmap_read_lock(mm);
+	LKL_FSP_NOTE(LKL_FSPLIT_MMAP, LKL_FS_STAMP() - before);
 	LKL_MEM_LEG(LKL_PF_FAULT_MMAP, pf_leg);
 	vma = find_vma(mm, address);
 	if (!vma)
@@ -1379,6 +1406,7 @@ retry:
 		before = end - before;
 	}
 	LKL_FAULT_ADD(mm_fault_cycles, before);
+	LKL_FSP_NOTE((fault & VM_FAULT_MAJOR) ? LKL_FSPLIT_MAJOR : (fault & VM_FAULT_RETRY) ? LKL_FSPLIT_RETRY : LKL_FSPLIT_MINOR, before);
 	if (fault & VM_FAULT_MAJOR) {
 		LKL_FAULT_ADD(major_calls, 1);
 		LKL_FAULT_ADD(major_cycles, before);
@@ -1539,6 +1567,7 @@ bad_area_unlocked:
 out:
 	before = lkl_cpu_acct_tsc() - lease;
 	LKL_FAULT_ADD(lease_cycles, before);
+	LKL_FSP_NOTE(LKL_FSPLIT_FAULT, before);
 #ifdef CONFIG_LKL_SMP
 	lkl_kernel_fault_max(before);
 	if ((READ_ONCE(lkl_kernel_faultaround_mode) & 4) && result == LKL_EXT_USER_RESUME) {
@@ -1760,6 +1789,29 @@ int lkl_ext_user_vma_snapshot(struct lkl_external_task *handle,
 	*count = used;
 	lkl_ext_user_end(handle);
 	return used > capacity ? -ENOSPC : 0;
+}
+
+/* Where a fault's time goes, split into fast / slow (>= LKL_FSPLIT_SLOW_CYCLES, 2^16 TSC cycles ~ 41 us at 1.6 GHz: a CPU-bound minor fault is far below, a sleeping one far above): see ext_user.h
+ * LKL_FSPLIT_*.  Counted only with -DLKL_FAULT_SPLIT=1.  Returns the number of counters (LKL_FSPLIT_N) and copies min(n, LKL_FSPLIT_N) of them. */
+int lkl_ext_user_fault_split_snapshot(u64 *out, unsigned int n)
+{
+	unsigned int i;
+
+	if (!out)
+		return -EINVAL;
+	for (i = 0; i < n && i < LKL_FSPLIT_N; i++) {
+#ifdef CONFIG_LKL_SMP
+		u64 sum = 0;
+		unsigned int cpu;
+
+		for (cpu = 0; cpu <= NR_CPUS; cpu++)
+			sum += READ_ONCE(lkl_fault_cpu[cpu].fsplit[i]);
+		out[i] = sum;
+#else
+		out[i] = lkl_mm_profile_read(&lkl_kernel_fsplit[i]);
+#endif
+	}
+	return LKL_FSPLIT_N;
 }
 
 int lkl_ext_user_fault_profile_snapshot(struct lkl_ext_user_fault_profile *out)

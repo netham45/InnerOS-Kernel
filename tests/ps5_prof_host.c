@@ -166,6 +166,12 @@ int lkl_ext_user_fault_profile_snapshot(struct k_fault_profile_ext *o)
     for (i = 0; i < 24; i++) o->queue_hist[i] = 987654321ull * (big > 1 ? 100 : 1);
     return 0;
 }
+int lkl_ext_user_fault_split_snapshot(lkl_u64 *out, unsigned int n)
+{
+    for (unsigned i = 0; i < n && i < 20; i++)
+        out[i] = (i % 2 == 0) ? 100 + i : 1599000ull * (10 + i);
+    return 20;
+}
 int lkl_cpu_acct_keystat_snapshot(struct k_keystat *o)
 {
     unsigned i;
@@ -471,7 +477,7 @@ int main(void)
         ps5_prof_dump();
         printf("dump pass %d: %d records, %ld ring entries, longest line %d\n", pass, records, ring_entries, longest);
         CHECK(partial == 0 && longest < 199);
-        CHECK(records > 10 && records <= 180);                                       /* + the ft / mw lines (stubbed here, ~40 real) stays within ~160 lines per 15 s dump */
+        CHECK(records > 10 && records <= 181);                                       /* + the ft / mw lines (stubbed here, ~40 real) stays within ~160 lines per 15 s dump (181 = 179 + the two fault-split lines of the fault-time split) */
         CHECK(ring_entries <= 240);                                                 /* a dump per 15 s at most 240 entries (worst-case counters; the sysprof report is about 40 of them) = 960 + a window's 26 per minute, under half of the 2048 of the ring */
         if (pass == 0) {   /* exact lines of the bind switch-count histogram (big == 1 in the first dump) */
             const char *l0 = strstr(ring, "ps5: bind nsw=1 n=6000000 mean cycles: tot=2500 valid=6000000 jb=250 pick=750 sw=450\n");
@@ -521,6 +527,8 @@ int main(void)
     CHECK(strstr(ring, "ps5: sysfix 11 n=") != NULL && strstr(ring, "ps5: sysfix 231 n=") != NULL && strstr(ring, "ps5: sysfix 60 n=") != NULL && strstr(ring, "ps5: sysfix 25 n=") != NULL);
     CHECK(strstr(ring, "ps5: slowseg key=202 Isolated_Web_Co ms=926 host=ph101/900ms") != NULL);
     CHECK(strstr(ring, "ps5: perf entries sys=") != NULL && strstr(ring, "ps5: fext ms queue=") != NULL && strstr(ring, "ps5: fqh 16-23 ") != NULL);
+    CHECK(strstr(ring, "ps5: fsplit mm mf=100/11 ms=102/13 rf=104/15 rs=106/17 (n/ms: minor and retry handle_mm_fault, fast/slow)\n") != NULL);
+    CHECK(strstr(ring, "ps5: fsplit io jf=108/19 js=110/21 lf=112/23 ls=114/25 ff=116/27 fs=118/29 thr_us=40\n") != NULL);
     CHECK(strstr(ring, "ps5: fx wake n=") != NULL && strstr(ring, "ps5: fx wait n=") != NULL && strstr(ring, "w0=") != NULL && strstr(ring, "eagain=") != NULL && strstr(ring, "ps5: fx flags private=123456789012 shared=5") != NULL);
     CHECK(strstr(ring, "ps5: fx who llvmpipe-19 calls=20000000 wake0=9500 ") != NULL && strstr(ring, "ps5: fx who llvmpipe-17 ") != NULL && strstr(ring, "ps5: fx who llvmpipe-16 ") == NULL);
     CHECK(strstr(ring, "ps5: fastfx attempts=") != NULL && strstr(ring, " bitset_hits=7 ") != NULL);

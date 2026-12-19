@@ -419,6 +419,18 @@ struct lkl_ext_user_fault_profile {
 };
 #define LKL_FAULT_CONTENDED_CYCLES 2000ULL
 int lkl_ext_user_fault_profile_snapshot(struct lkl_ext_user_fault_profile *out);
+/* Where a native page fault's time goes (a separate snapshot: struct lkl_ext_user_fault_profile and its mirrors are sealed).  Only with -DLKL_FAULT_SPLIT=1 (the PS5 build).  Each group is four counters:
+ * [base] calls below LKL_FSPLIT_SLOW_CYCLES, [base+1] their cycles, [base+2] calls at or above it, [base+3] their cycles (TSC).  A CPU-bound minor fault is far below 2^16 cycles; a fault that slept
+ * (page lock / readahead in flight, mmap lock, reclaim, IO) is far above, so the slow groups are the sleeping time.  MINOR: handle_mm_fault returned without RETRY / MAJOR; RETRY: it dropped the
+ * mmap lock and asked for a retry (waited for a locked page); MAJOR: it did IO (or swap-in); MMAP: the mmap_read_lock wait (each attempt); FAULT: the whole lease-held time of the fault (sleeps included). */
+#define LKL_FSPLIT_MINOR 0
+#define LKL_FSPLIT_RETRY 4
+#define LKL_FSPLIT_MAJOR 8
+#define LKL_FSPLIT_MMAP 12
+#define LKL_FSPLIT_FAULT 16
+#define LKL_FSPLIT_N 20
+#define LKL_FSPLIT_SLOW_CYCLES (1ULL << 16)
+int lkl_ext_user_fault_split_snapshot(u64 *out, unsigned int n);	/* returns LKL_FSPLIT_N, copies min(n, N) counters */
 
 /* Optional native-only access-ready shortcut; existing profile ABIs unchanged.
  * Counters are updated under the CPU lease; snapshots may straddle a fault.
