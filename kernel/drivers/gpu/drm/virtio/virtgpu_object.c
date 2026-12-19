@@ -102,54 +102,13 @@ static void virtio_gpu_free_object(struct drm_gem_object *obj)
 	virtio_gpu_cleanup_object(bo);
 }
 
-static const struct drm_gem_object_funcs virtio_gpu_shmem_funcs = {
-	.free = virtio_gpu_free_object,
-	.open = virtio_gpu_gem_object_open,
-	.close = virtio_gpu_gem_object_close,
-	.print_info = drm_gem_shmem_object_print_info,
-	.export = virtgpu_gem_prime_export,
-	.pin = drm_gem_shmem_object_pin,
-	.unpin = drm_gem_shmem_object_unpin,
-	.get_sg_table = drm_gem_shmem_object_get_sg_table,
-	.vmap = drm_gem_shmem_object_vmap,
-	.vunmap = drm_gem_shmem_object_vunmap,
-	.mmap = drm_gem_shmem_object_mmap,
-	.vm_ops = &drm_gem_shmem_vm_ops,
-};
-
-bool virtio_gpu_is_shmem(struct virtio_gpu_object *bo)
-{
-	return bo->base.base.funcs == &virtio_gpu_shmem_funcs;
-}
-
-struct drm_gem_object *virtio_gpu_create_object(struct drm_device *dev,
-						size_t size)
-{
-	struct virtio_gpu_object_shmem *shmem;
-	struct drm_gem_shmem_object *dshmem;
-
-	shmem = kzalloc(sizeof(*shmem), GFP_KERNEL);
-	if (!shmem)
-		return ERR_PTR(-ENOMEM);
-
-	dshmem = &shmem->base.base;
-	dshmem->base.funcs = &virtio_gpu_shmem_funcs;
-	return &dshmem->base;
-}
-
-static int virtio_gpu_object_shmem_init(struct virtio_gpu_device *vgdev,
-					struct virtio_gpu_object *bo,
-					struct virtio_gpu_mem_entry **ents,
-					unsigned int *nents)
+/* The scatter list the device is told about (RESOURCE_ATTACH_BACKING): one entry per segment of the object's dma-mapped pages. */
+static int virtio_gpu_object_ents(struct virtio_gpu_device *vgdev, struct sg_table *pages,
+				  struct virtio_gpu_mem_entry **ents, unsigned int *nents)
 {
 	bool use_dma_api = !virtio_has_dma_quirk(vgdev->vdev);
 	struct scatterlist *sg;
-	struct sg_table *pages;
 	int si;
-
-	pages = drm_gem_shmem_get_pages_sgt(&bo->base);
-	if (IS_ERR(pages))
-		return PTR_ERR(pages);
 
 	if (use_dma_api)
 		*nents = pages->nents;
@@ -179,6 +138,153 @@ static int virtio_gpu_object_shmem_init(struct virtio_gpu_device *vgdev,
 	}
 
 	return 0;
+}
+
+/*
+ * Give a lazily created object its pages (dma_resv held): what virtio_gpu_object_shmem_init + virtio_gpu_object_attach do at creation for every other object, done at the first use.  The
+ * shmem pages are allocated (pages_use_count 1: the object's own reference, dropped by drm_gem_shmem_free like the eager object's), dma-mapped, kept in shmem->sgt, and ATTACH_BACKING is queued;
+ * VGK_F_LAZY is cleared only after that, so a caller that sees the flag clear queues its own command behind the attach on the same controlq.  Kicked here: an mmap has no command after it.
+ */
+int virtio_gpu_object_backing_locked(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *bo)
+{
+	struct drm_gem_shmem_object *shmem = &bo->base;
+	struct virtio_gpu_mem_entry *ents;
+	unsigned int nents;
+	struct sg_table *sgt;
+	int ret;
+
+	dma_resv_assert_held(shmem->base.resv);
+	if (!virtio_gpu_gem_kind_is_lazy(&bo->gk_flags))
+		return 0;
+
+	ret = drm_gem_shmem_pin_locked(shmem);
+	if (ret)
+		return ret;
+	sgt = drm_gem_shmem_get_sg_table(shmem);
+	if (IS_ERR(sgt)) {
+		ret = PTR_ERR(sgt);
+		goto err_unpin;
+	}
+	ret = dma_map_sgtable(shmem->base.dev->dev, sgt, DMA_BIDIRECTIONAL, 0);
+	if (ret)
+		goto err_free_sgt;
+	ret = virtio_gpu_object_ents(vgdev, sgt, &ents, &nents);
+	if (ret)
+		goto err_unmap;
+	shmem->sgt = sgt;
+	virtio_gpu_object_attach(vgdev, bo, ents, nents);
+	virtio_gpu_gem_kind_backed(&virtio_gpu_diag.kinds, bo->gk_kind, shmem->base.size, &bo->gk_flags);
+	virtio_gpu_notify(vgdev);
+	return 0;
+
+err_unmap:
+	dma_unmap_sgtable(shmem->base.dev->dev, sgt, DMA_BIDIRECTIONAL, 0);
+err_free_sgt:
+	sg_free_table(sgt);
+	kfree(sgt);
+err_unpin:
+	drm_gem_shmem_unpin_locked(shmem);
+	return ret;
+}
+
+/* The same without the caller holding dma_resv. */
+int virtio_gpu_object_backing(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *bo)
+{
+	struct dma_resv *resv = bo->base.base.resv;
+	int ret;
+
+	ret = dma_resv_lock_interruptible(resv, NULL);
+	if (ret)
+		return ret;
+	ret = virtio_gpu_object_backing_locked(vgdev, bo);
+	dma_resv_unlock(resv);
+	return ret;
+}
+
+/*
+ * The shmem helpers' entry points that hand out the object's pages, with the pages given first.  pin (a dma-buf attach, the scanout pin) and vmap are called with dma_resv held, mmap without
+ * it.  get_sg_table is only reached through a dma-buf map, which the attach's pin has backed: an object that is still lazy there is a bug, answered with an error instead of a NULL page array.
+ */
+static int virtio_gpu_shmem_object_pin(struct drm_gem_object *obj)
+{
+	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
+	int ret = virtio_gpu_object_backing_locked(obj->dev->dev_private, bo);
+
+	return ret ? ret : drm_gem_shmem_object_pin(obj);
+}
+
+static int virtio_gpu_shmem_object_vmap(struct drm_gem_object *obj, struct iosys_map *map)
+{
+	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
+	int ret = virtio_gpu_object_backing_locked(obj->dev->dev_private, bo);
+
+	return ret ? ret : drm_gem_shmem_object_vmap(obj, map);
+}
+
+static int virtio_gpu_shmem_object_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
+{
+	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
+	int ret = virtio_gpu_object_ensure_backing(obj->dev->dev_private, bo);
+
+	return ret ? ret : drm_gem_shmem_object_mmap(obj, vma);
+}
+
+static struct sg_table *virtio_gpu_shmem_object_get_sg_table(struct drm_gem_object *obj)
+{
+	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
+
+	if (WARN_ON_ONCE(virtio_gpu_gem_kind_is_lazy(&bo->gk_flags)))
+		return ERR_PTR(-ENODEV);
+	return drm_gem_shmem_object_get_sg_table(obj);
+}
+
+static const struct drm_gem_object_funcs virtio_gpu_shmem_funcs = {
+	.free = virtio_gpu_free_object,
+	.open = virtio_gpu_gem_object_open,
+	.close = virtio_gpu_gem_object_close,
+	.print_info = drm_gem_shmem_object_print_info,
+	.export = virtgpu_gem_prime_export,
+	.pin = virtio_gpu_shmem_object_pin,
+	.unpin = drm_gem_shmem_object_unpin,
+	.get_sg_table = virtio_gpu_shmem_object_get_sg_table,
+	.vmap = virtio_gpu_shmem_object_vmap,
+	.vunmap = drm_gem_shmem_object_vunmap,
+	.mmap = virtio_gpu_shmem_object_mmap,
+	.vm_ops = &drm_gem_shmem_vm_ops,
+};
+
+bool virtio_gpu_is_shmem(struct virtio_gpu_object *bo)
+{
+	return bo->base.base.funcs == &virtio_gpu_shmem_funcs;
+}
+
+struct drm_gem_object *virtio_gpu_create_object(struct drm_device *dev,
+						size_t size)
+{
+	struct virtio_gpu_object_shmem *shmem;
+	struct drm_gem_shmem_object *dshmem;
+
+	shmem = kzalloc(sizeof(*shmem), GFP_KERNEL);
+	if (!shmem)
+		return ERR_PTR(-ENOMEM);
+
+	dshmem = &shmem->base.base;
+	dshmem->base.funcs = &virtio_gpu_shmem_funcs;
+	return &dshmem->base;
+}
+
+static int virtio_gpu_object_shmem_init(struct virtio_gpu_device *vgdev,
+					struct virtio_gpu_object *bo,
+					struct virtio_gpu_mem_entry **ents,
+					unsigned int *nents)
+{
+	struct sg_table *pages;
+
+	pages = drm_gem_shmem_get_pages_sgt(&bo->base);
+	if (IS_ERR(pages))
+		return PTR_ERR(pages);
+
+	return virtio_gpu_object_ents(vgdev, pages, ents, nents);
 }
 
 #ifdef CONFIG_LKL_PS5_SCANOUT_CONTIG
@@ -237,6 +343,7 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 	struct virtio_gpu_mem_entry *ents = NULL;
 	unsigned int nents;
 	int ret;
+	bool lazy;
 
 	*bo_ptr = NULL;
 
@@ -262,10 +369,14 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 		goto err_free_gem;
 
 	bo->dumb = params->dumb;
+	/* A 3D resource gets no guest pages and no ATTACH_BACKING until something needs them (virtio_gpu_object_ensure_backing). */
+	lazy = params->virgl && !params->blob && !params->dumb;
 
-	ret = virtio_gpu_object_shmem_init(vgdev, bo, &ents, &nents);
-	if (ret != 0)
-		goto err_put_id;
+	if (!lazy) {
+		ret = virtio_gpu_object_shmem_init(vgdev, bo, &ents, &nents);
+		if (ret != 0)
+			goto err_put_id;
+	}
 #ifdef CONFIG_LKL_PS5_SCANOUT_CONTIG
 	if (params->dumb && !params->blob && !params->virgl) {
 		/*
@@ -301,7 +412,8 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 	} else if (params->virgl) {
 		virtio_gpu_cmd_resource_create_3d(vgdev, bo, params,
 						  objs, fence);
-		virtio_gpu_object_attach(vgdev, bo, ents, nents);
+		if (!lazy)
+			virtio_gpu_object_attach(vgdev, bo, ents, nents);
 	} else {
 		virtio_gpu_cmd_create_resource(vgdev, bo, params,
 					       objs, fence);
@@ -313,6 +425,8 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 	atomic64_inc(&virtio_gpu_diag.gem_created);
 	bo->gk_kind = virtio_gpu_gem_kind_of(params->blob, params->dumb, params->virgl);
 	virtio_gpu_gem_kind_add(&virtio_gpu_diag.kinds, bo->gk_kind, params->size, &bo->gk_flags);
+	if (lazy)
+		virtio_gpu_gem_kind_lazy(&virtio_gpu_diag.kinds, bo->gk_kind, params->size, &bo->gk_flags);
 	virtio_gpu_diag_line(vgdev, false);
 	*bo_ptr = bo;
 	return 0;

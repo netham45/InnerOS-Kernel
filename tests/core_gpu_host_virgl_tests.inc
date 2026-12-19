@@ -657,6 +657,47 @@ static void test_virgl_skip_unbacked_transfer(void)
     check_baseline("virgl-skip-unbacked-transfer");
 }
 
+/* What the guest's lazy backing (kernel/drivers/gpu/drm/virtio/virtgpu_object.c) puts on the wire: a 3D resource is created and attached to its context WITHOUT RESOURCE_ATTACH_BACKING, used by the GPU
+ * for a long time, and gets its guest pages and ATTACH_BACKING only ahead of its first transfer.  The device must serve that: the unbacked resource works for rendering, a transfer that raced ahead of
+ * the attach is refused without hurting the context (the guest driver never sends one), the late attach works once, and the transfers after it move the pixels both ways. */
+static void test_virgl_late_backing(void)
+{
+    enum { W = 16, H = 8, BYTES = W * H * 4 };
+    struct gcfg gc = GC_DEFAULT;
+    struct virgl_box all = {0, 0, 0, W, H, 1};
+    u32 words[3] = { (2u << 16) | 1u, 0x1111u, 0x2222u }, i;
+    u8 *img, want[BYTES];
+
+    gc.flags = LKL_GPU_F_VIRGL;
+    srv_reset();
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.fence_auto, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(c_ctx_create(71, 2) == VR_OK);
+    CHECK(virgl_create(310, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 71, 310) == VR_OK);   /* created and attached to the context, no backing */
+    CHECK(c_submit(71, 0, 0, words, sizeof(words)) == VR_OK);                                 /* the GPU works on it */
+    CHECK(gs().ctx_lost == 0 && gs().malformed == 0);
+    CHECK(virgl_xfer(VC_PUT_3D, 71, 310, all, 0, W * 4, BYTES) == VR_BAD_PARAM);              /* a transfer ahead of the attach: refused ... */
+    CHECK(virgl_xfer(VC_GET_3D, 71, 310, all, 0, W * 4, BYTES) == VR_BAD_PARAM);
+    CHECK(gs().ctx_lost == 0);                                                                /* ... and the context lives */
+    img = ram_alloc(BYTES, 4096);
+    for (i = 0; i < BYTES; i++)
+        img[i] = (u8)(i * 13u + 5u);
+    memcpy(want, img, BYTES);
+    CHECK(sc_attach(310, img, BYTES, NULL, 0) == VR_OK);                                      /* the late attach */
+    CHECK(virgl_xfer(VC_PUT_3D, 71, 310, all, 0, W * 4, BYTES) == VR_OK);
+    memset(img, 0x71, BYTES);
+    CHECK(virgl_xfer(VC_GET_3D, 71, 310, all, 0, W * 4, BYTES) == VR_OK);
+    CHECK(memcmp(img, want, BYTES) == 0);                                                     /* the pixels went to the renderer and came back */
+    CHECK(sc_attach(310, img, BYTES, NULL, 0) != VR_OK);                                      /* one attach per resource: the guest driver sends exactly one */
+    CHECK(gs().ctx_lost == 0);
+    CHECK(virgl_create(311, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 71, 311) == VR_OK);
+    CHECK(c_res(VC_UNREF, 0, 311) == VR_OK);                                                  /* freed without ever having backing */
+    CHECK(c_res(VC_UNREF, 0, 310) == VR_OK && c_ctx_destroy(71) == VR_OK);
+    gpu_down();
+    check_baseline("virgl-late-backing");
+}
+
 /* In-place backing (docs/PS5_ZERO_STAGING_BACKING.md): a server that answers GET_PARAM(0x10A1) gets the guest RAM runs as frame offsets (ATTACH_RUNS, chunks of 128) and the
  * core sends no STAGING_PUSH/PULL/RELEASE: TRANSFER3D reads and writes the guest pages directly.  A failing chunk leaves no backing and a retry works; an old server keeps staging. */
 static void test_virgl_inplace_backing(void)

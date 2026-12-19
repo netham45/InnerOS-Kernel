@@ -240,6 +240,9 @@ static void virtio_gpu_primary_plane_update(struct drm_plane *plane,
 	}
 
 	bo = gem_to_virtio_gpu_obj(plane->state->fb->obj[0]);
+	/* the scanout image: a lazily created 3D resource that becomes the scanout gets its pages and ATTACH_BACKING first, as every 3D resource had before lazy attach (the device's flush fallbacks read them) */
+	if (virtio_gpu_object_ensure_backing(vgdev, bo))
+		DRM_ERROR("scanout bo 0x%x: no backing\n", bo->hw_res_handle);
 	if (bo->dumb)
 		virtio_gpu_update_dumb_bo(vgdev, plane->state, &rect);
 
@@ -347,6 +350,9 @@ static void virtio_gpu_cursor_plane_update(struct drm_plane *plane,
 		vgfb = to_virtio_gpu_framebuffer(plane->state->fb);
 		bo = gem_to_virtio_gpu_obj(vgfb->base.obj[0]);
 		handle = bo->hw_res_handle;
+		/* the device reads a cursor image from the guest pages: a lazily created 3D resource used as one is backed first */
+		if (virtio_gpu_object_ensure_backing(vgdev, bo))
+			DRM_ERROR("cursor bo 0x%x: no backing\n", handle);
 	} else {
 		handle = 0;
 	}

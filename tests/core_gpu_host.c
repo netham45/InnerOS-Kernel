@@ -352,6 +352,7 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "zc_present") == 0) RUN(test_zc_present);
     if (only == NULL || strcmp(only, "zc_cache") == 0) RUN(test_zc_cache);
     if (only == NULL || strcmp(only, "virgl_skip_unbacked_transfer") == 0) RUN(test_virgl_skip_unbacked_transfer);
+    if (only == NULL || strcmp(only, "virgl_late_backing") == 0) RUN(test_virgl_late_backing);
     if (only == NULL || strcmp(only, "zc_dumb") == 0) RUN(test_zc_dumb);
     if (only == NULL || strcmp(only, "virgl_boot_gate") == 0) RUN(test_virgl_boot_gate);
     if (only == NULL || strcmp(only, "virgl_runs_refused_staging_fallback") == 0) RUN(test_virgl_runs_refused_staging_fallback);

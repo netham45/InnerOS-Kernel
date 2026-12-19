@@ -105,7 +105,7 @@ struct virtio_gpu_object {
 	uint32_t srv_res_handle;
 
 	int uuid_state;
-	unsigned long gk_flags;		/* virtgpu_gemkind.h: VGK_F_XFER */
+	unsigned long gk_flags;		/* virtgpu_gemkind.h: VGK_F_XFER, VGK_F_LAZY (no guest pages and no ATTACH_BACKING yet: virtio_gpu_object_ensure_backing) */
 	u8 gk_kind;			/* enum virtio_gpu_gem_kind, valid for shmem objects (set in virtio_gpu_object_create) */
 	uuid_t uuid;
 };
@@ -543,6 +543,21 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 			     struct virtio_gpu_fence *fence);
 
 bool virtio_gpu_is_shmem(struct virtio_gpu_object *bo);
+
+/*
+ * Lazy backing.  A 3D (virgl) resource is created without guest pages and without RESOURCE_ATTACH_BACKING: most of them (render targets, textures the GPU fills) are never transferred, so
+ * their pages were pinned guest RAM the host never touched.  The first thing that needs the pages calls one of these, once, before it uses them: a TRANSFER_TO/FROM_HOST ioctl, mmap, the scanout /
+ * cursor binds, and (dma_resv held, from the GEM pin and vmap hooks) the dma-buf pin and vmap.  They allocate the shmem pages, dma-map them and send ATTACH_BACKING ahead of whatever command
+ * follows on the same controlq.  The plain form takes the object's dma_resv itself and must NOT be called with it held; the _locked form must be.
+ */
+int virtio_gpu_object_backing(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *bo);
+int virtio_gpu_object_backing_locked(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *bo);
+static inline int virtio_gpu_object_ensure_backing(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *bo)
+{
+	if (likely(!virtio_gpu_gem_kind_is_lazy(&bo->gk_flags)))
+		return 0;
+	return virtio_gpu_object_backing(vgdev, bo);
+}
 
 /* The object's guest pages were the source or target of a transfer command (virtgpu_gemkind.h): it is no longer "cold" in the "ps5: vgpu kinds" line. */
 static inline void virtio_gpu_diag_xfer(struct virtio_gpu_object *bo)

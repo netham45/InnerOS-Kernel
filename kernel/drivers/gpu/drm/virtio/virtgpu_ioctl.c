@@ -273,6 +273,11 @@ static int virtio_gpu_transfer_from_host_ioctl(struct drm_device *dev,
 		goto err_put_free;
 	}
 
+	/* a lazily created resource gets its pages and ATTACH_BACKING queued first, ahead of the transfer; this takes dma_resv itself, so before virtio_gpu_array_lock_resv() */
+	ret = virtio_gpu_object_ensure_backing(vgdev, bo);
+	if (ret != 0)
+		goto err_put_free;
+
 	ret = virtio_gpu_array_lock_resv(objs);
 	if (ret != 0)
 		goto err_put_free;
@@ -318,6 +323,10 @@ static int virtio_gpu_transfer_to_host_ioctl(struct drm_device *dev, void *data,
 		ret = -EINVAL;
 		goto err_put_free;
 	}
+
+	ret = virtio_gpu_object_ensure_backing(vgdev, bo);    /* see virtio_gpu_transfer_from_host_ioctl */
+	if (ret != 0)
+		goto err_put_free;
 
 	if (!vgdev->has_virgl_3d) {
 		virtio_gpu_cmd_transfer_to_host_2d
