@@ -305,15 +305,26 @@ static void lkl_cpu_note_owner(struct lkl_cpu *cpu, struct task_struct *task)
 		WRITE_ONCE(cpu->owner_comm[i], READ_ONCE(task->comm[i]));
 }
 
-static void lkl_cpu_enter(struct lkl_cpu *cpu)
+/* Kill switch of the redundant second lend (lkl_lend_once=0 on the guest command line, or /sys/module/kernel/parameters/lkl_lend_once): a get that made the real-time lend before its attempt and never
+ * slept for the token holds it already, and nothing between the attempt and here can end it, so the second host-op call (a thread lookup and a priority test, ~100 cycles per syscall) is skipped.  After a
+ * sleep the call stays: the lend may have been lost to the kernel meanwhile. */
+static bool lkl_lend_once = true;
+core_param(lkl_lend_once, lkl_lend_once, bool, 0644);
+
+static void lkl_cpu_enter_lent(struct lkl_cpu *cpu, bool lent)
 {
 	/* Every first acquisition of the token (lkl_cpu_get / try_get / borrowed / the irq carrier's), whether the thread slept for it or took it free:
 	 * the new holder runs at the real-time ceiling while it holds it (host op sleep_pri, site 6; the same self-lend the lease sleeps make, ended at the entry's
 	 * LEAVE).  cpu.lock is not held here; the host op returns at once for a thread that is already lent or is not a guest endpoint. */
-	if (lkl_ops->sleep_pri)
+	if (lkl_ops->sleep_pri && !(lent && READ_ONCE(lkl_lend_once)))
 		lkl_ops->sleep_pri(6);
 	lkl_thread_token_enter(cpu->id);
 	lkl_cpu_note_owner(cpu, current);
+}
+
+static void lkl_cpu_enter(struct lkl_cpu *cpu)
+{
+	lkl_cpu_enter_lent(cpu, false);
 }
 
 static void lkl_cpu_abort_reservation(struct lkl_cpu *cpu, lkl_thread_t self);
@@ -764,7 +775,7 @@ got:
 	}
 	__cpu_try_get_unlock(ret, 1);
 	if (ret > 0 && cpu->count == 1)
-		lkl_cpu_enter(cpu);
+		lkl_cpu_enter_lent(cpu, !blocked);	/* made the lend before the attempt (sleep_pri 6 above) and never slept: nothing to re-assert */
 
 	if (ret <= 0 && lkl_ops->sleep_pri)
 		lkl_ops->sleep_pri(7);	/* not acquired: no lend without the token */
@@ -891,7 +902,7 @@ int lkl_cpu_try_get_borrowed(void)
 
 	__cpu_try_get_unlock(ret, 1);
 	if (ret > 0 && cpu->count == 1)
-		lkl_cpu_enter(cpu);
+		lkl_cpu_enter_lent(cpu, true);	/* sleep_pri 6 ran before the attempt */
 	if (ret <= 0 && lkl_ops->sleep_pri)
 		lkl_ops->sleep_pri(7);
 	return ret == -EAGAIN ? 0 : ret;
@@ -924,7 +935,7 @@ int lkl_cpu_try_get(void)
 				  pf_request, cpu->acct_start);
 	__cpu_try_get_unlock(ret, 1);
 	if (ret > 0 && cpu->count == 1)
-		lkl_cpu_enter(cpu);
+		lkl_cpu_enter_lent(cpu, true);	/* sleep_pri 6 ran before the attempt */
 	else if (ret <= 0 && control)
 		lkl_cpu_release_control();
 	if (control && ret > 0)

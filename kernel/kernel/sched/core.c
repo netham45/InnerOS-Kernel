@@ -5874,6 +5874,12 @@ void lkl_sched_carrier_wake(void)
 	lkl_sched_thaw_exec(rq, p);
 	rq_unlock_irqrestore(rq, &rf);
 }
+/*
+ * Kill switch of the lock-free park of the CURRENT task (lkl_park_fast=0 on the guest command line, or /sys/module/kernel/parameters/lkl_park_fast): `ps5: sysprof ... park=` is the console's
+ * verdict.  A running task cannot be dequeued, migrated (the stopper needs this CPU's token, which the caller holds) or woken by anyone else, so the runqueue lock only ordered the test and the flag.
+ */
+static bool lkl_park_fast = true;
+core_param(lkl_park_fast, lkl_park_fast, bool, 0644);
 
 void lkl_sched_park(struct task_struct *p)
 {
@@ -5882,7 +5888,15 @@ void lkl_sched_park(struct task_struct *p)
 
 	if (p == current && READ_ONCE(p->thread.ext_user_parked))
 		return;
-
+	if (p == current && READ_ONCE(lkl_park_fast)) {
+		if (READ_ONCE(p->on_rq) == TASK_ON_RQ_QUEUED && task_is_running(p)) {
+			if (lkl_cpu_is_idle_host(p))
+				WRITE_ONCE(lkl_idle_host_queued[task_cpu(p)], true);
+			else
+				set_tsk_thread_flag(p, TIF_LKL_PARK_PENDING);
+		}
+		return;
+	}
 	rq = task_rq_lock(p, &rf);
 	if (task_on_rq_queued(p) && task_is_running(p)) {
 		if (lkl_cpu_is_idle_host(p))

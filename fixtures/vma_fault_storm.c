@@ -299,6 +299,80 @@ static const char *set_vma_lock(const char *want)
     return cur;
 }
 
+/* sys mode: `vma_fault_storm sys <secs> <threads> [knob value]`: every thread loops over cheap real syscalls (getpgid, times, getrusage, sched_yield; no device nodes), each of which takes the lease
+ * and ends it again, for <secs>; optionally first sets /sys/module/kernel/parameters/<knob> to value (0 / 1).  Prints ops/s and the knob state.  The knobs of docs/PS5_SYSCALL_TIMING.md 13.2 (lkl_park_fast,
+ * lkl_lend_once) and the per-VMA lock (lkl_vma_lock) are the ones this is used with. */
+#include <sys/resource.h>
+#include <sched.h>
+#include <sys/times.h>
+#include <sys/syscall.h>
+struct sysw { uint64_t ops; };
+static void *sys_main_thread(void *arg)
+{
+    struct sysw *w = arg;
+    struct rusage ru;
+    struct tms tb;
+
+    pthread_barrier_wait(&go);
+    while (!stop) {
+        if (syscall(SYS_getpgid, 0) < 0) { w->ops = ~0ull; return NULL; }
+        (void)times(&tb);
+        getrusage(RUSAGE_SELF, &ru);
+        sched_yield();
+        w->ops += 4;
+    }
+    return NULL;
+}
+
+static int sys_main(int argc, char **argv)
+{
+    unsigned secs = (unsigned)atoi(argv[2]), n = (unsigned)atoi(argv[3]), i;
+    char path[160], cur[8] = "absent";
+    uint64_t t0, total = 0;
+    struct sysw *w = calloc(n, sizeof(*w));
+    pthread_t *th = calloc(n, sizeof(*th));
+    int bad = 0;
+
+    if (argc > 5) {
+        int fd;
+
+        snprintf(path, sizeof(path), "/sys/module/kernel/parameters/%s", argv[4]);
+        fd = open(path, O_RDWR);
+        if (fd >= 0) {
+            ssize_t k;
+
+            if (write(fd, *argv[5] == '0' ? "N" : "Y", 1) != 1)
+                snprintf(cur, sizeof(cur), "werr");
+            lseek(fd, 0, SEEK_SET);
+            k = read(fd, cur, sizeof(cur) - 1);
+            cur[k > 0 ? k : 0] = 0;
+            if (k > 0 && cur[k - 1] == '\n')
+                cur[k - 1] = 0;
+            close(fd);
+        }
+    }
+    pthread_barrier_init(&go, NULL, n + 1);
+    for (i = 0; i < n; i++) {
+        w[i].ops = 0;
+        pthread_create(&th[i], NULL, sys_main_thread, &w[i]);
+    }
+    pthread_barrier_wait(&go);
+    t0 = now_ns();
+    sleep(secs);
+    stop = 1;
+    for (i = 0; i < n; i++)
+        pthread_join(th[i], NULL);
+    for (i = 0; i < n; i++) {
+        if (w[i].ops == ~0ull)
+            bad++;
+        else
+            total += w[i].ops;
+    }
+    printf("{\"fixture\":\"vma_fault_storm\",\"event\":\"sysresult\",\"knob\":\"%s\",\"state\":\"%s\",\"threads\":%u,\"secs\":%.3f,\"ops\":%" PRIu64 ",\"ops_per_s\":%.0f,\"bad\":%d,\"ok\":%s}\n",
+           argc > 5 ? argv[4] : "", cur, n, (now_ns() - t0) / 1e9, total, total / ((now_ns() - t0) / 1e9), bad, bad ? "false" : "true");
+    return bad ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     unsigned secs, i, mib;
@@ -313,6 +387,8 @@ int main(int argc, char **argv)
     uint64_t split0[NSPLIT], split1[NSPLIT];
     char vlock_state[16];
 
+    if (argc >= 4 && !strcmp(argv[1], "sys"))
+        return sys_main(argc, argv);
     if (argc < 6 || strcmp(argv[1], "run")) {
         fprintf(stderr, "usage: %s run <secs> <fault_threads> <churn_threads> <MiB> [file]\n", argv[0]);
         return 2;

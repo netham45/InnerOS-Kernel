@@ -142,6 +142,24 @@ def matrix(q):
         q.check('vs-soak-kernel-log-clean', not bad, bad[:12])
     q.gate('vs-soak', soak)
 
+    def knobs():
+        """syscall-heavy threads (write / read / getrusage / sched_yield: every call takes and ends the lease) with each kernel kill switch off / on / off / on: no failure, the knob really flips, throughput in the ledger."""
+        res = {}
+        for knob in ('lkl_park_fast', 'lkl_lend_once'):
+            for state in ('0', '1', '0', '1'):
+                row, out = q.probe('sys-%s-%s' % (knob, state), 'sys', SECS, '8', knob, state, seconds=int(SECS) + 120)
+                evs = events(out, 'sysresult')
+                r = evs[-1] if evs else None
+                q.check('vs-sys-%s-%s' % (knob, state), row.get('status') == 0 and r is not None and r.get('ok') is True and r.get('state') == ('Y' if state == '1' else 'N'),
+                        dict(status=row.get('status'), out=out[-400:]))
+                if r:
+                    res.setdefault(knob, {}).setdefault(state, []).append(r['ops_per_s'])
+        q.emit(dict(kind='vmastorm-knobs', ops_per_s=res))
+        log = q.logs('vs-knobs-log')
+        bad = [line for line in log.splitlines() if BAD_KERNEL.search(line)]
+        q.check('vs-knobs-kernel-log-clean', not bad, bad[:12])
+    q.gate('vs-knobs', knobs)
+
     def compare():
         out = {}
         for churn in (0, 2, 4):
@@ -175,7 +193,7 @@ def matrix(q):
 def main():
     q = Storm()
     q.args_extra = dict(pagecache_cycles=0, k0_cycles=1)
-    q.planned = ['k0-loader', 'vs-knob', 'vs-matrix', 'vs-soak', 'vs-compare']
+    q.planned = ['k0-loader', 'vs-knob', 'vs-matrix', 'vs-soak', 'vs-knobs', 'vs-compare']
     return base.run_guarded(q, matrix)
 
 
