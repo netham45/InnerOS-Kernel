@@ -344,6 +344,51 @@ static void test_striped_recipe(const char *dir)
     free(absolute);
 }
 
+/* A striped set takes the part count of the 8 GiB layout (8 parts for 17 GiB) or of the 2 GiB layout (9 parts), no other: disk_stripe_v2. */
+static void test_striped_part_layouts(const char *dir)
+{
+    static const struct { unsigned parts; int ok; } cases[] = { { 8, 1 }, { 9, 1 }, { 7, 0 }, { 10, 0 } };
+    const unsigned long long size = 17ull << 30, unit = 1048576, stripes = size / unit;
+    char cfg[300], paths[10][400];
+    char *absolute = realpath(dir, NULL);
+    FILE *f;
+
+    assert(absolute);
+    snprintf(cfg, sizeof(cfg), "%s/layouts.cfg", dir);
+    for (unsigned c = 0; c < sizeof(cases) / sizeof(*cases); c++) {
+        const unsigned parts = cases[c].parts;
+
+        for (unsigned i = 0; i < parts; i++) {
+            snprintf(paths[i], sizeof(paths[i]), "%s/layout-%u.img", absolute, i);
+            int fd = open(paths[i], O_CREAT | O_TRUNC | O_RDWR, 0600);
+            assert(fd >= 0 && ftruncate(fd, (off_t)((stripes / parts + (i < stripes % parts)) * unit)) == 0);      /* sparse */
+            close(fd);
+        }
+        f = fopen(cfg, "w");
+        assert(f);
+        fprintf(f, "disk.0=%llu/%llu@", size, unit);
+        for (unsigned i = 0; i < parts; i++)
+            fprintf(f, "%s%s", i ? "|" : "", paths[i]);
+        assert(fputs(":grow:stripe1\n", f) >= 0 && fclose(f) == 0);
+        assert(setenv("PS5WL_SESSION_CONFIG", cfg, 1) == 0);
+        assert(setenv("PS5WL_SOCK_DIR", dir, 1) == 0);
+        assert(setenv("PS5WL_LKL_ROOT_IMG", "/nonexistent/legacy-override.img", 1) == 0);
+        nops = 0;
+        if (cases[c].ok) {
+            assert(ps5wl_session_boot_core(0) == 0 && nops == 2 && stripe_seen_count == parts);
+            assert(boot_seen.disks[0].stripe_sets[0].part_count == parts && boot_seen.disks[0].size == size);
+        } else {
+            assert(ps5wl_session_boot_core(0) == -EINVAL && nops == 0);
+        }
+        for (unsigned i = 0; i < parts; i++)
+            assert(unlink(paths[i]) == 0);
+    }
+    assert(unsetenv("PS5WL_SESSION_CONFIG") == 0);
+    assert(unsetenv("PS5WL_LKL_ROOT_IMG") == 0);
+    assert(unlink(cfg) == 0);
+    free(absolute);
+}
+
 /* The BOOT reserve of a donation (ps5wl_boot_core.c guest_ram_bytes): the build's ceiling, or max(96 MiB, 1/64 of the donation) when that is less; none without a build reserve. */
 static unsigned sized_reserve(unsigned donated_mib)
 {
@@ -505,6 +550,7 @@ int main(void)
     assert(ps5wl_session_boot_core(0) == -ENOENT && nops == 0);
     test_session_config(dir, img);
     test_striped_recipe(dir);
+    test_striped_part_layouts(dir);
     rmdir(gpu_path);
     rmdir(snd_path);
     rmdir(wl_path);

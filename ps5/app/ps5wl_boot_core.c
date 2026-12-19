@@ -216,10 +216,9 @@ static int config_stripe_sets(struct session_config *c, unsigned disk, char *val
             if (separator != '|')
                 break;
         }
-        expected = (bytes - 1) / LKL_BOOT_STRIPE_MAX_PART_BYTES + 1;
-        if (expected < LKL_BOOT_STRIPE_MIN_PARTS)
-            expected = LKL_BOOT_STRIPE_MIN_PARTS;
-        if (index - first != expected || bytes / stripe < expected ||
+        /* the part count of the 8 GiB layout (every set made before disk_stripe_v2) or of the 2 GiB layout */
+        expected = index - first;
+        if (!lkl_boot_stripe_parts_ok(bytes, expected) || bytes / stripe < expected ||
             ((bytes / stripe + expected - 1) / expected) *
                 stripe > LKL_BOOT_STRIPE_MAX_PART_BYTES ||
             (s + 1 < nsets ? separator != '+' : separator != 0))

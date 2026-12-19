@@ -1143,7 +1143,7 @@ static void t_short_reads_yield_to_write_and_flush(void)
     flush = blk_submit_q(&d, 0, 4, 0, 0, NULL, NULL, 0);
     drv_notify(&d, 0);
     until = now_ms() + 3000;
-    while (*flush.status == 0xaa && now_ms() < until)
+    while ((*flush.status == 0xaa || *write.status == 0xaa) && now_ms() < until)     /* a FLUSH may finish before an unanswered write-through write (blk_pick_write): wait for both */
         usleep(1000);
     CHECK_EQ(*write.status, 0);
     CHECK_EQ(*flush.status, 0);
@@ -3066,6 +3066,48 @@ static void t_striped_sets(void)
     }
 }
 
+/* A stripe set takes the part count of the 8 GiB layout (every set made before disk_stripe_v2) or of the 2 GiB layout, nothing in between and nothing beyond. */
+static void t_striped_part_layouts(void)
+{
+    static const struct { uint64_t gib; unsigned parts; int ok; } cases[] = {
+        { 17, 8, 1 }, { 17, 9, 1 }, { 17, 7, 0 }, { 17, 10, 0 }, { 17, 20, 0 },
+        { 40, 8, 1 }, { 40, 20, 1 }, { 40, 19, 0 }, { 40, 21, 0 }, { 40, 9, 0 },
+        { 4, 8, 1 }, { 4, 9, 0 },
+    };
+
+    CHECK(lkl_boot_stripe_parts_ok(17ull << 30, 9) && lkl_boot_stripe_parts_ok(17ull << 30, 8) && !lkl_boot_stripe_parts_ok(17ull << 30, 10));
+    CHECK(!lkl_boot_stripe_parts_ok(0, 8));
+    for (unsigned c = 0; c < sizeof(cases) / sizeof(*cases); c++) {
+        const uint64_t size = cases[c].gib << 30;
+        lkl_s32 fds[24];
+        struct lkl_boot_stripe_set set = { .size = size, .part_count = cases[c].parts, .stripe_bytes = 1048576, .fds = fds };
+        struct lkl_boot_disk disk = {
+            .fd = 4, .flags = LKL_BOOT_F_DISK_SWAP | LKL_BOOT_F_DISK_STRIPED,
+            .size = size, .stripe_sets = &set, .stripe_set_count = 1,
+        };
+        char path[] = "/tmp/lkl-stripe-part-XXXXXX";
+        int id = -1;
+
+        reset_mocks();
+        for (unsigned i = 0; i < cases[c].parts; i++) {
+            int fd = mkstemp(path);
+            CHECK(fd >= 0);
+            CHECK_EQ(unlink(path), 0);
+            CHECK_EQ(ftruncate(fd, (off_t)(size / cases[c].parts + (1u << 20))), 0);       /* sparse */
+            g_files[4 + i] = (struct mock_file){ .real_fd = fd, .refs = 1 };
+            fds[i] = 4 + (int)i;
+            memcpy(path, "/tmp/lkl-stripe-part-XXXXXX", sizeof(path));
+        }
+        CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
+        CHECK_EQ(lkl_dev_blk_add_file(&g_main_td, &disk, 1, &id), cases[c].ok ? 0 : LKL_EINVAL);
+        end();
+        for (unsigned i = 0; i < cases[c].parts; i++) {
+            close(g_files[4 + i].real_fd);
+            g_files[4 + i].real_fd = -1;
+        }
+    }
+}
+
 /* Eight distinct part files admit eight blocked host writes, while a ninth
  * write to file 0 waits. The reserved worker still completes a short read;
  * queued adjacent writes coalesce inside a stripe, never across its edge. */
@@ -3850,6 +3892,7 @@ int main(void)
     }
 #endif
     t_striped_sets();
+    t_striped_part_layouts();
     t_flush_syncs_only_dirty_parts();
     t_flush_syncs_parts_concurrently();
     t_read_not_blocked_by_flush();

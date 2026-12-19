@@ -76,9 +76,12 @@ Console samples (live pf95b log): a host read sleeps on `BfsClSs2` 34-74 % (BFS 
   read: a 4 GiB part misses half the time, an 8 GiB one three times in four.  Stripe parts are `ceil(size / 8 GiB)` (minimum 8, `LKL_BOOT_STRIPE_MAX_PART_BYTES`, `ps5wl_boot_core.c` `expected`):
   **the swap set (8 parts) is under the line while the swap is <= 16 GiB (1.5 GiB per part at 12 GiB)**; the root set of the BL4 log has **40 parts** of up to 8 GiB, i.e. up to 8 leaves per part
   against two cached windows.  That fits the 43 % of read wait that is `bfstmpbu` + `BfsIpInd`.
-* The lever, **not done here** (it is the launcher's part files and the boot validation, and it needs a console A/B): more, smaller parts so that each part is <= 2 GiB (the window cache then
-  always hits after the first touch; 128 inodes x 2 windows is the global cap).  Test: one run with the BL4 root set re-striped at <= 2 GiB per part, compare `blk hostwait` `bfstmpbu` /
-  `BfsIpInd` shares and `host_preadv` averages.
+* The lever, **done as a layout** (launcher + core, console A/B still to do): new installs, imports, grown sets and swaps larger than 16 GiB use parts of at most **2 GiB** (feature `disk_stripe_v2`).
+  A set's part count is `ceil(size / 2 GiB)` (minimum 8) instead of `ceil(size / 8 GiB)`; the core's validators (`ps5wl_boot_core.c`, `dev_blk_file.c`) accept exactly the count of either layout
+  (`lkl_boot_stripe_parts_ok`, `lkl_core_abi.h`), so existing installs boot unchanged; the launcher records a set's part size as `part` in its layout and refuses a 2 GiB layout on a bundle
+  without v2.  2 GiB is the size at which a part is exactly two cached windows; smaller is worse because the cache is also capped at 128 files (one file per 2 GiB: 128 x 2 GiB = 256 GiB of parts
+  cached at best; a 320 GiB root as 160 parts would still miss on its tail, 1 GiB parts would cache only 128 GiB).  Console test: a new BL4 install, compare `blk hostwait` `bfstmpbu` /
+  `BfsIpInd` shares and `host_preadv` averages with the 40-part root of the pf95b log.
 
 Not found, and why: a faster read API.  The core already reads with `kern_preadv` on `O_DIRECT` files, zero-copy into guest memory; BFS marks `IO_DIRECT` buffers `B_NOCACHE|B_RELBUF` after the copy
 (`docs/PS5_BLK_WRITEBACK.md`), so nothing is cached host-side.  Raw NSID1 access (`0x4ff010`) exists, but block allocation belongs to BFS, and `/dev/ssd0.swap`/`.swapx2` are the system pager's devices:

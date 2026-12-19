@@ -488,6 +488,22 @@ struct lkl_ctl_state_args {
 #define LKL_BOOT_STRIPE_BYTES (1u << 20)
 #define LKL_BOOT_STRIPE_MIN_PARTS 8u
 #define LKL_BOOT_STRIPE_MAX_PART_BYTES (8ull << 30)
+#define LKL_BOOT_STRIPE_SMALL_PART_BYTES (2ull << 30) /* the 2 GiB layout (feature disk_stripe_v2): a part is two of the 1 GiB block-map windows Sony's BFS caches per file (docs/PS5_SWAP_LATENCY.md) */
+/* The part counts a stripe set of `size` bytes may have: that of the 8 GiB layout (every set made before v2) or that of the 2 GiB layout, each at least LKL_BOOT_STRIPE_MIN_PARTS.  1 = `count` is one of them. */
+static inline int lkl_boot_stripe_parts_ok(lkl_u64 size, lkl_u64 count)
+{
+    lkl_u64 old_layout, small_layout;
+
+    if (size == 0)
+        return 0;
+    old_layout = (size - 1) / LKL_BOOT_STRIPE_MAX_PART_BYTES + 1;
+    small_layout = (size - 1) / LKL_BOOT_STRIPE_SMALL_PART_BYTES + 1;
+    if (old_layout < LKL_BOOT_STRIPE_MIN_PARTS)
+        old_layout = LKL_BOOT_STRIPE_MIN_PARTS;
+    if (small_layout < LKL_BOOT_STRIPE_MIN_PARTS)
+        small_layout = LKL_BOOT_STRIPE_MIN_PARTS;
+    return count == old_layout || count == small_layout;
+}
 #define LKL_BOOT_ERR_SWAP        92 /* FreeBSD EPROTO: mandatory swap initialization failed (see core log for disk, step and original errno) */
 #define LKL_BOOT_MAX_MOUNTS    4
 #define LKL_BOOT_MAX_XMOUNTS   24    /* lkl_ctl_boot_args.xmounts entries (B14: ostree / SteamOS root assembly) */

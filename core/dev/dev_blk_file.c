@@ -1986,10 +1986,8 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
                 set->size > (u64)0x7fffffffffffffffull - total)
                 return LKL_EINVAL;
             stripes = set->size / set->stripe_bytes;
-            expected = (set->size - 1) / LKL_BOOT_STRIPE_MAX_PART_BYTES + 1;
-            if (expected < LKL_BOOT_STRIPE_MIN_PARTS)
-                expected = LKL_BOOT_STRIPE_MIN_PARTS;
-            if (expected != set->part_count || stripes < set->part_count ||
+            expected = set->part_count;                   /* the part count of the 8 GiB layout or of the 2 GiB layout (disk_stripe_v2) */
+            if (!lkl_boot_stripe_parts_ok(set->size, expected) || stripes < set->part_count ||
                 ((stripes + expected - 1) / expected) * set->stripe_bytes >
                     LKL_BOOT_STRIPE_MAX_PART_BYTES ||
                 set->part_count > ~0u - nparts)
