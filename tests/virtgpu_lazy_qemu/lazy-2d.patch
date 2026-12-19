@@ -3,8 +3,8 @@
 @@ -370,7 +370,7 @@
  
  	bo->dumb = params->dumb;
- 	/* A 3D resource gets no guest pages and no ATTACH_BACKING until something needs them (virtio_gpu_object_ensure_backing). */
--	lazy = params->virgl && !params->blob && !params->dumb;
+ 	/* Only a GPU-filled texture gets no guest pages and no ATTACH_BACKING until something needs them (virtio_gpu_object_ensure_backing); see virtio_gpu_gem_kind_may_be_lazy for why buffers never do. */
+-	lazy = virtio_gpu_gem_kind_may_be_lazy(params->virgl, params->blob, params->dumb, params->target, params->bind);
 +	lazy = !params->blob && !params->dumb;	/* TEST BUILD ONLY (tests/virtgpu_lazy_qemu.sh): 2D resources are lazy too, QEMU's non-GL device has no virgl ones */
  
  	if (!lazy) {

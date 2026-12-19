@@ -97,6 +97,28 @@ static inline void virtio_gpu_gem_kind_remove(struct virtio_gpu_gem_kinds *k, en
  * allocates and attaches them.  VGK_F_LAZY is set from creation until then.  The object is counted in live/bytes either way (the object exists) and in unbacked_* while it holds no pages, so the
  * guest's Unevictable (and the host's backing_live) is bytes - unbacked_bytes.
  */
+/*
+ * Which 3D resources may be lazy.  The renderer reads and writes a resource's guest pages by itself for some commands in the command stream, with nothing in the ioctl path to say so: virglrenderer's
+ * COPY_TRANSFER3D needs the guest staging buffer's iov ("check_copy_transfer3d_handles": no iov -> VIRGL_ERROR_CTX_ILLEGAL_RESOURCE, and four refusals in a row quarantine the whole context) and
+ * GET_MEMORY_INFO writes into a buffer's iov.  A staging or query buffer is never transferred or mapped by an ioctl before the stream that uses it, so it would have no backing at that moment (the first
+ * lazy build quarantined the desktop's GL context at 270 s).  So only what the guest never touches and the host fills is lazy: a texture (target != PIPE_BUFFER) that is a render target or a depth/stencil
+ * surface, and not a scanout, shared, staging or cursor resource.  Everything else keeps its pages and ATTACH_BACKING at creation, as before.  Values are VIRGL_BIND_* (= PIPE_BIND_*).
+ */
+#define VGK_BIND_DEPTH_STENCIL	(1u << 0)
+#define VGK_BIND_RENDER_TARGET	(1u << 1)
+#define VGK_BIND_SCANOUT	(1u << 18)
+#define VGK_BIND_STAGING	(1u << 19)
+#define VGK_BIND_SHARED		(1u << 20)
+#define VGK_BIND_CURSOR		(1u << 22)
+static inline bool virtio_gpu_gem_kind_may_be_lazy(bool virgl, bool blob, bool dumb, u32 target, u32 bind)
+{
+	if (!virgl || blob || dumb || target == 0)		/* target 0 is PIPE_BUFFER */
+		return false;
+	if (bind & (VGK_BIND_SCANOUT | VGK_BIND_STAGING | VGK_BIND_SHARED | VGK_BIND_CURSOR))
+		return false;
+	return (bind & (VGK_BIND_DEPTH_STENCIL | VGK_BIND_RENDER_TARGET)) != 0;
+}
+
 static inline void virtio_gpu_gem_kind_lazy(struct virtio_gpu_gem_kinds *k, enum virtio_gpu_gem_kind kind, u64 size, unsigned long *flags)
 {
 	if (test_and_set_bit(VGK_F_LAZY, flags))

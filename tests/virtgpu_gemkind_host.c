@@ -8,6 +8,7 @@
 #include <string.h>
 
 typedef uint64_t u64;
+typedef uint32_t u32;
 typedef struct { int v; } atomic_t;
 typedef struct { long long v; } atomic64_t;
 static inline void atomic_inc(atomic_t *a) { a->v++; }
@@ -167,6 +168,27 @@ int main(void)
 	destroy(&l2);
 	for (int k = 0; k < VGK_N; k++)
 		UNBACKED(k, 0, 0);
+	/* eligibility: only a GPU-filled texture is lazy.  A buffer (staging for COPY_TRANSFER3D, GET_MEMORY_INFO's target) needs its iov in the renderer at the moment of the command stream: the first lazy build
+	 * refused those with ILLEGAL_RESOURCE and the renderer quarantined the desktop's GL context.  Values are VIRGL_BIND_*. */
+	{
+		const u32 RT = 1u << 1, DS = 1u << 0, SV = 1u << 3, SCAN = 1u << 18, STG = 1u << 19, SHR = 1u << 20, CUR = 1u << 22, VB = 1u << 4;
+
+		assert(virtio_gpu_gem_kind_may_be_lazy(true, false, false, 2, RT));			/* a render target texture */
+		assert(virtio_gpu_gem_kind_may_be_lazy(true, false, false, 2, RT | SV));
+		assert(virtio_gpu_gem_kind_may_be_lazy(true, false, false, 2, DS));			/* a depth surface */
+		assert(!virtio_gpu_gem_kind_may_be_lazy(true, false, false, 0, RT));			/* PIPE_BUFFER never */
+		assert(!virtio_gpu_gem_kind_may_be_lazy(true, false, false, 0, 0));			/* a staging / query buffer */
+		assert(!virtio_gpu_gem_kind_may_be_lazy(true, false, false, 0, VB));
+		assert(!virtio_gpu_gem_kind_may_be_lazy(true, false, false, 2, 0));			/* a texture nothing renders into */
+		assert(!virtio_gpu_gem_kind_may_be_lazy(true, false, false, 2, SV));
+		assert(!virtio_gpu_gem_kind_may_be_lazy(true, false, false, 2, RT | SCAN));		/* scanout, shared, staging, cursor keep their pages */
+		assert(!virtio_gpu_gem_kind_may_be_lazy(true, false, false, 2, RT | SHR));
+		assert(!virtio_gpu_gem_kind_may_be_lazy(true, false, false, 2, RT | STG));
+		assert(!virtio_gpu_gem_kind_may_be_lazy(true, false, false, 2, RT | CUR));
+		assert(!virtio_gpu_gem_kind_may_be_lazy(false, false, false, 2, RT));			/* 2D */
+		assert(!virtio_gpu_gem_kind_may_be_lazy(true, true, false, 2, RT));			/* blob */
+		assert(!virtio_gpu_gem_kind_may_be_lazy(true, false, true, 2, RT));			/* dumb */
+	}
 	printf("virtgpu-gemkind: ok\n");
 	return 0;
 }

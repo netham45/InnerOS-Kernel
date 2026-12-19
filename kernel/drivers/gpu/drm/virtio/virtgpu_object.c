@@ -369,8 +369,8 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 		goto err_free_gem;
 
 	bo->dumb = params->dumb;
-	/* A 3D resource gets no guest pages and no ATTACH_BACKING until something needs them (virtio_gpu_object_ensure_backing). */
-	lazy = params->virgl && !params->blob && !params->dumb;
+	/* Only a GPU-filled texture gets no guest pages and no ATTACH_BACKING until something needs them (virtio_gpu_object_ensure_backing); see virtio_gpu_gem_kind_may_be_lazy for why buffers never do. */
+	lazy = virtio_gpu_gem_kind_may_be_lazy(params->virgl, params->blob, params->dumb, params->target, params->bind);
 
 	if (!lazy) {
 		ret = virtio_gpu_object_shmem_init(vgdev, bo, &ents, &nents);
