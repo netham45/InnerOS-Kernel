@@ -709,6 +709,8 @@ static int pri_dying_hook(void *td, int role) { if (role == LKL_PRI_ROLE_DYING) 
 static int pri_leave_hook(void *td, int role) { struct lkl_ktask *kt = ((struct thread *)td)->td_emuldata; if (role == LKL_PRI_ROLE_LEAVE) { atomic_fetch_add(&g_pri_leave_n, 1); if (!kt || !kt->pri_slept) atomic_fetch_add(&g_pri_leave_bad, 1); if (kt) kt->pri_slept = 0; } return 0; }
 unsigned long long (*lkl_host_born_hook)(int path, void *creator_td, void *child_td, unsigned long long cookie);
 int (*lkl_host_cpu_hook)(int role, void *td, const char *name);
+int (*lkl_host_td_sched_read)(void *td, struct lkl_host_td_sched *out);                                 /* the stranded-endpoint watch's scheduler view: NULL here (no target) */
+int (*lkl_host_rq_cpu_read)(unsigned cpu, unsigned pri, struct lkl_host_rq_cpu *out);
 int lkl_external_task_acct_stamps(void *t, void *out) { (void)t; (void)out; return -1; }   /* perf stamps: not available in the mock */
 static _Atomic int c_mm_release;
 static _Atomic int c_parked;
@@ -1274,6 +1276,25 @@ static void fixture_up(void)
     CHECK_EQ(lkl_proc_init(&g_cfg), 0);
 }
 
+static void *g_census_td;
+static int mock_rq_cpu(unsigned cpu, unsigned pri, struct lkl_host_rq_cpu *o)
+{
+    if (cpu >= 3)
+        return -1;
+    memset(o, 0, sizeof(*o));
+    o->cur_pri = 700 + cpu;
+    o->bits = pri == 740 ? 1ull << (740 & 63) : 0;
+    o->cur = cpu == 1 ? (unsigned long long)(unsigned long)g_census_td : 0xffffee0000000000ull + cpu;
+    o->outstanding = cpu == 2 ? (unsigned long long)(unsigned long)g_census_td : 0;
+    return 0;
+}
+static int mock_td_sched(void *td, struct lkl_host_td_sched *o)
+{
+    memset(o, 0, sizeof(*o));
+    o->pri = 740;
+    o->slice = 3;
+    return td == g_census_td ? 0 : -1;
+}
 static void t_init_and_start(void)
 {
     struct mproc *init;
@@ -1306,6 +1327,27 @@ static void t_init_and_start(void)
     CHECK(g_umh_ops != NULL && g_umh_ops->launch != NULL);   /* the kernel hands helpers to the core once PID 1 runs */
     CHECK_EQ(c_l_exec, 1);
     init = g_mprocs;
+    {   /* the CPU census of a stranded report: CPU 1 runs our init endpoint (probed), CPU 2 was chosen for it, CPU 0 runs something that is not ours; no model hook = nothing */
+        static struct lkl_ept_census_cpu cc[LKL_HOST_RQ_CPUS];
+        lkl_u32 n;
+
+        g_census_td = &init->t;
+        CHECK_EQ(lkl_proc_cpu_census(740, cc, LKL_HOST_RQ_CPUS), 0);
+        lkl_host_rq_cpu_read = mock_rq_cpu;
+        lkl_host_td_sched_read = mock_td_sched;
+        n = lkl_proc_cpu_census(740, cc, LKL_HOST_RQ_CPUS);
+        CHECK_EQ(n, 3);
+        CHECK_EQ(cc[0].cpu, 0); CHECK_EQ(cc[0].occ_pid, 0); CHECK_EQ(cc[0].sel_pid, 0); CHECK_EQ(cc[0].have_occ_probe, 0);
+        CHECK_EQ(cc[1].cpu, 1); CHECK_EQ(cc[1].rq.cur_pri, 701);
+        CHECK(cc[1].occ_pid != 0 && cc[1].occ_ntid != 0 && cc[1].occ_comm[0] != 0 && cc[1].have_occ_probe == 1 && cc[1].occ.slice == 3 && cc[1].occ.pri == 740);
+        CHECK_EQ(cc[1].sel_pid, 0);
+        CHECK(cc[2].sel_pid != 0 && cc[2].sel_ntid == cc[1].occ_ntid && cc[2].occ_pid == 0);
+        CHECK_EQ(cc[2].rq.bits, 1ull << (740 & 63));
+        n = lkl_proc_cpu_census(740, cc, 2);                    /* the caller's capacity bounds it */
+        CHECK_EQ(n, 2);
+        lkl_host_rq_cpu_read = NULL;
+        lkl_host_td_sched_read = NULL;
+    }
     CHECK(init != NULL);
     CHECK(init->p.p_sysent == &g_linux_vec);
     CHECK_EQ(g_tdstate_at_sched, 2);                        /* TDS_CAN_RUN set under thread_lock before sched_add */

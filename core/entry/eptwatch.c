@@ -36,10 +36,65 @@ struct ew_slot {
 
 static struct {
     lkl_u32 stop, gen, cursor;
-    lkl_u64 tid;
+    lkl_u64 tid, census_next_ns;
     struct ew_slot slot[EW_SLOTS];
     struct lkl_ept_stall_sample buf[LKL_EPT_STALL_CAP];
+    struct lkl_ept_census_cpu census[LKL_HOST_RQ_CPUS];
 } ew;
+
+#define EW_CENSUS_GAP_NS 10000000000ull  /* at most one per-CPU census per 10 s however many endpoints report at once */
+
+/* The scheduler's view at the moment a stranded `user` thread is reported (ps5_pri.c rq_td_probe / rq_cpu_read): why could no CPU take it?  Printed as
+ *   ps5: eptwatch td ntid= pri= base= user= cls= qpri= lcpu= pin= slice= sb= nr= cm= cpuset= gate= admit= elig=
+ *     qpri = the priority it was queued with (!= pri: queued under a stale priority), lcpu = its CPU (the only one that may run it when pin != 0), slice = the RR counter (4 at a fresh slice, it
+ *     counts down per statclock tick while running), sb = td+0x108 (bit 1 slice ended, bit 2 sibling busy), nr = td+0xe6 (bit 0: told to reschedule), cm = CPU-mode class/flags/override sum,
+ *     cpuset / gate / admit = the CPU masks of the kernel set, of the core's gate model and of Sony's admission predicate now; elig = what the chooser would accept (cpuset & admit, or lcpu if pinned).
+ *   ps5: eptwatch census pri= elig= seen= better= equal= worse=   (CPU masks: `seen` = CPUs whose eligibility word has a thread queued at pri; `better` / `equal` / `worse` = CPUs whose running
+ *     priority is numerically below / equal / above pri)
+ *   ps5: eptwatch cpu=<n> cur_pri= pend= sum= bit= sel= occ=<pid>/<ntid>:<comm> [o_pri= o_cls= o_slice= o_sb= o_nr=]   per CPU: running priority, the coalesced-IPI byte, the eligibility summary, whether
+ *     the thread's priority bit is set, the chosen-for-this-CPU thread (`-` none, `ep<pid>` ours, `other`), the running thread when it is one of our endpoints (`-` idle or not ours: `other`). */
+static void
+ew_census(const struct lkl_ept_stall_sample *s, lkl_u64 now_ns)
+{
+    const struct lkl_host_td_sched *p = &s->probe;
+    lkl_u64 elig = p->pin ? ((p->runq_cpu < 64u ? 1ull << p->runq_cpu : 0ull) & p->admit) : (p->cpuset & p->admit);
+    lkl_u64 seen = 0, better = 0, equal = 0, worse = 0;
+    lkl_u32 n, i;
+
+    lkl_printf("ps5: eptwatch td ntid=%u pri=%u base=%u user=%u cls=%u qpri=%u lcpu=%u pin=%u slice=%d sb=%x nr=%x cm=%x/%x/%d cpuset=%llx gate=%llx admit=%llx elig=%llx\n", s->ntid, p->pri, p->base,
+               p->user, p->cls, p->qpri, p->runq_cpu, p->pin, (int)p->slice, p->sched_bits, p->nr_byte, p->cm_class, p->cm_flags, (int)p->cm_ovr, (unsigned long long)p->cpuset,
+               (unsigned long long)p->gate, (unsigned long long)p->admit, (unsigned long long)elig);
+    if (now_ns < ew.census_next_ns || lkl_host_rq_cpu_read == (void *)0)
+        return;
+    ew.census_next_ns = now_ns + EW_CENSUS_GAP_NS;
+    n = lkl_proc_cpu_census(p->pri, ew.census, LKL_HOST_RQ_CPUS);
+    for (i = 0; i < n; i++) {
+        const struct lkl_ept_census_cpu *c = &ew.census[i];
+        const lkl_u64 bit = 1ull << c->cpu;
+
+        if ((c->rq.bits >> (p->pri & 63u)) & 1ull)
+            seen |= bit;
+        if (c->rq.cur_pri < p->pri)
+            better |= bit;
+        else if (c->rq.cur_pri == p->pri)
+            equal |= bit;
+        else
+            worse |= bit;
+    }
+    lkl_printf("ps5: eptwatch census pri=%u elig=%llx seen=%llx better=%llx equal=%llx worse=%llx cpus=%u\n", p->pri, (unsigned long long)elig, (unsigned long long)seen, (unsigned long long)better,
+               (unsigned long long)equal, (unsigned long long)worse, n);
+    for (i = 0; i < n; i++) {
+        const struct lkl_ept_census_cpu *c = &ew.census[i];
+
+        if (c->have_occ_probe)
+            lkl_printf("ps5: eptwatch cpu=%u cur_pri=%u pend=%u sum=%llx bit=%u sel=%s%d occ=%d/%u:%.15s o_pri=%u o_cls=%u o_slice=%d o_sb=%x o_nr=%x\n", c->cpu, c->rq.cur_pri, c->rq.pending,
+                       (unsigned long long)c->rq.summary, (unsigned)((c->rq.bits >> (p->pri & 63u)) & 1ull), c->rq.outstanding == 0 ? "-" : c->sel_pid != 0 ? "ep" : "other", c->sel_pid, c->occ_pid,
+                       c->occ_ntid, c->occ_comm, c->occ.pri, c->occ.cls, (int)c->occ.slice, c->occ.sched_bits, c->occ.nr_byte);
+        else
+            lkl_printf("ps5: eptwatch cpu=%u cur_pri=%u pend=%u sum=%llx bit=%u sel=%s%d occ=%d/%u:%.15s\n", c->cpu, c->rq.cur_pri, c->rq.pending, (unsigned long long)c->rq.summary,
+                       (unsigned)((c->rq.bits >> (p->pri & 63u)) & 1ull), c->rq.outstanding == 0 ? "-" : c->sel_pid != 0 ? "ep" : "other", c->sel_pid, c->occ_pid, c->occ_ntid, c->occ_comm);
+    }
+}
 
 /* Stranded class of a sample: 0 progressing / not stranded, 1 user, 2 lease. */
 static lkl_u32
@@ -106,10 +161,19 @@ ew_note(const struct lkl_ept_stall_sample *s, lkl_u64 now_ns)
     if (age_ms < sl->next_ms)
         return;
     why = cls;
-    lkl_printf("ps5: eptwatch l=%u why=%s tid=%d ntid=%u %.15s st=%d cpu=%d ent=%u ph=%u age_ms=%llu ut=%u wk=%u wobj=%llx wcyc=%llu wchan=%llx nr=%llu\n", sl->level,
-               why == 2 ? "lease" : "user", (int)s->linux_pid, s->ntid, s->comm, (int)s->state, (int)s->oncpu, s->in_entry, s->phase, (unsigned long long)age_ms, s->uticks,
-               s->wait_kind, (unsigned long long)s->wait_obj, (unsigned long long)(s->wait_tsc ? __builtin_ia32_rdtsc() - s->wait_tsc : 0), (unsigned long long)s->wait_chan,
-               (unsigned long long)s->nr);
+    if (s->wait_kind != 0 || s->wait_obj != 0 || s->wait_chan != 0)
+        lkl_printf("ps5: eptwatch l=%u why=%s tid=%d ntid=%u %.15s st=%d cpu=%d ent=%u ph=%u age_ms=%llu ut=%u wk=%u wobj=%llx wcyc=%llu wchan=%llx nr=%llu pri=%u cls=%u lcpu=%u cpuset=%llx\n",
+                   sl->level, why == 2 ? "lease" : "user", (int)s->linux_pid, s->ntid, s->comm, (int)s->state, (int)s->oncpu, s->in_entry, s->phase, (unsigned long long)age_ms, s->uticks,
+                   s->wait_kind, (unsigned long long)s->wait_obj, (unsigned long long)(s->wait_tsc ? __builtin_ia32_rdtsc() - s->wait_tsc : 0), (unsigned long long)s->wait_chan,
+                   (unsigned long long)s->nr, s->have_probe ? s->probe.pri : 0u, s->have_probe ? s->probe.cls : 0u, s->have_probe ? s->probe.runq_cpu : 0u,
+                   (unsigned long long)(s->have_probe ? s->probe.cpuset : 0ull));
+    else                                    /* not asleep on anything (the stranded-in-the-run-queue case): the empty wait fields are dropped so the priority / class / last CPU / cpuset fit the 200-byte log record */
+        lkl_printf("ps5: eptwatch l=%u why=%s tid=%d ntid=%u %.15s st=%d cpu=%d ent=%u ph=%u age_ms=%llu ut=%u wk=0 nr=%llu pri=%u cls=%u lcpu=%u cpuset=%llx\n", sl->level,
+                   why == 2 ? "lease" : "user", (int)s->linux_pid, s->ntid, s->comm, (int)s->state, (int)s->oncpu, s->in_entry, s->phase, (unsigned long long)age_ms, s->uticks,
+                   (unsigned long long)s->nr, s->have_probe ? s->probe.pri : 0u, s->have_probe ? s->probe.cls : 0u, s->have_probe ? s->probe.runq_cpu : 0u,
+                   (unsigned long long)(s->have_probe ? s->probe.cpuset : 0ull));
+    if (why == 1 && s->have_probe)
+        ew_census(s, now_ns);
     sl->level++;
     sl->next_ms = age_ms < EW_LAST_MS ? (age_ms < 60000ull ? 60000ull : EW_LAST_MS) : age_ms + EW_REPEAT_MS;
 }

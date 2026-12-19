@@ -48,6 +48,37 @@ lkl_u32 lkl_proc_stall_sample(lkl_u32 *cursor, struct lkl_ept_stall_sample *out,
     *cursor = 0;                                            /* one call is a whole lap */
     return nscript < cap ? nscript : cap;
 }
+int (*lkl_host_rq_cpu_read)(unsigned cpu, unsigned pri, struct lkl_host_rq_cpu *out);
+static int mock_rq_read(unsigned cpu, unsigned pri, struct lkl_host_rq_cpu *out) { (void)cpu; (void)pri; (void)out; return 0; }
+static unsigned census_calls, census_pri;
+lkl_u32 lkl_proc_cpu_census(lkl_u32 pri, struct lkl_ept_census_cpu *out, lkl_u32 cap)
+{
+    lkl_u32 i;
+
+    census_calls++;
+    census_pri = pri;
+    for (i = 0; i < 3 && i < cap; i++) {
+        memset(&out[i], 0, sizeof(out[i]));
+        out[i].cpu = 3 + 2 * i;
+        out[i].rq.cur_pri = i == 0 ? 680 : i == 1 ? 740 : 759;
+        out[i].rq.summary = 0x100 + i;
+        out[i].rq.pending = i;
+        out[i].rq.bits = i == 2 ? 1ull << (740 & 63) : 0;
+        out[i].rq.outstanding = i == 2 ? 0xffffee0000001000ull : 0;
+        if (i == 1) {
+            out[i].occ_pid = 4018;
+            out[i].occ_ntid = 103239;
+            strcpy(out[i].occ_comm, "GameThread");
+            out[i].have_occ_probe = 1;
+            out[i].occ.pri = 740;
+            out[i].occ.cls = 2;
+            out[i].occ.slice = 3;
+        }
+        if (i == 2)
+            out[i].sel_pid = 4165;
+    }
+    return 3;
+}
 int lkl_host_wait_ms_teardown(lkl_u32 *word, lkl_u32 val, lkl_u32 ms) { (void)word; (void)val; (void)ms; return 0; }
 static int woke;
 void lkl_host_wake(const void *word) { (void)word; woke++; }
@@ -207,6 +238,63 @@ int main(void)
     stranded(&script[0], 9999);
     ew_tick(6000 * S);
     CHECK(ew_find(9999) == (struct ew_slot *)0 && ew.slot[0].ntid == 100);
+
+    /* a thread stranded on the run queue with the scheduler probe: the priority / class / last CPU / cpuset ride the line, the td line says why no CPU takes it, one census per 10 s */
+    memset(ew.slot, 0, sizeof(ew.slot));
+    ew.gen = 1;
+    ew.census_next_ns = 0;
+    lkl_host_rq_cpu_read = mock_rq_read;
+    nscript = 2;
+    for (i = 0; i < 2; i++) {
+        stranded(&script[i], 8001 + i);
+        script[i].state = 3;
+        script[i].oncpu = 255;
+        script[i].have_wait = 0;
+        script[i].wait_kind = 0;
+        script[i].wait_obj = 0;
+        script[i].wait_chan = 0;
+        script[i].uticks = 0;
+        script[i].have_probe = 1;
+        script[i].probe.pri = script[i].probe.base = script[i].probe.user = script[i].probe.qpri = 740;
+        script[i].probe.cls = 2;
+        script[i].probe.runq_cpu = 9;
+        script[i].probe.slice = 4;
+        script[i].probe.sched_bits = 2;
+        script[i].probe.nr_byte = 1;
+        script[i].probe.cm_class = 0x30;
+        script[i].probe.cpuset = 0xfff8;
+        script[i].probe.gate = 0xffa8;
+        script[i].probe.admit = 0xff00;
+    }
+    reset_ring();
+    ew_tick(7000 * S);
+    run_ticks(7001, 7010);
+    ew_tick(7011 * S);
+    CHECK(lines("ps5: eptwatch l=0 why=user tid=2428 ntid=8001 ShadowOfTheTomb st=3 cpu=255 ent=0 ph=4 age_ms=10000 ut=0 wk=0 nr=0 pri=740 cls=2 lcpu=9 cpuset=fff8\n") == 1);
+    CHECK(lines("ps5: eptwatch l=0 why=user tid=2428 ntid=8002") == 1);
+    CHECK(lines("ps5: eptwatch td ntid=8001 pri=740 base=740 user=740 cls=2 qpri=740 lcpu=9 pin=0 slice=4 sb=2 nr=1 cm=30/0/0 cpuset=fff8 gate=ffa8 admit=ff00 elig=ff00\n") == 1);
+    CHECK(lines("ps5: eptwatch td ntid=8002 ") == 1);
+    CHECK(census_calls == 1 && census_pri == 740);                  /* two endpoints reported in one tick: one census */
+    CHECK(lines("ps5: eptwatch census pri=740 elig=ff00 seen=80 better=8 equal=20 worse=80 cpus=3\n") == 1);
+    CHECK(lines("ps5: eptwatch cpu=") == 3);
+    CHECK(lines("ps5: eptwatch cpu=5 cur_pri=740 pend=1 sum=101 bit=0 sel=-0 occ=4018/103239:GameThread o_pri=740 o_cls=2 o_slice=3 o_sb=0 o_nr=0\n") == 1);
+    CHECK(lines("ps5: eptwatch cpu=7 cur_pri=759 pend=2 sum=102 bit=1 sel=ep4165 occ=0/0:\n") == 1);
+    CHECK(longest < 199);
+    /* a pinned thread is eligible only on its CPU; no scheduler model (hook NULL): the td line still prints, no census */
+    reset_ring();
+    script[0].probe.pin = 1;
+    script[0].probe.runq_cpu = 12;
+    script[0].probe.admit = 0x1000;
+    ew.slot[0].next_ms = 0;
+    memset(ew.slot, 0, sizeof(ew.slot));
+    ew.gen = 1;
+    nscript = 1;
+    lkl_host_rq_cpu_read = (void *)0;
+    ew_tick(8000 * S);
+    run_ticks(8001, 8010);
+    ew_tick(8011 * S);
+    CHECK(lines("ps5: eptwatch td ntid=8001 pri=740 base=740 user=740 cls=2 qpri=740 lcpu=12 pin=1 ") == 1 && strstr(ring, "admit=1000 elig=1000\n") != NULL);
+    CHECK(census_calls == 1 && lines("ps5: eptwatch census") == 0);
 
     /* the thread body ticks through the sampler until stop */
     memset(ew.slot, 0, sizeof(ew.slot));

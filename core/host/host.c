@@ -16,6 +16,8 @@ unsigned int lkl_host_pri_remote;	/* a lkl_host_pri_apply on another thread's en
 int (*lkl_host_cpu_hook)(int role, void *td, const char *name);
 int (*lkl_host_ram_exports_live)(void);
 unsigned long long (*lkl_host_born_hook)(int path, void *creator_td, void *child_td, unsigned long long cookie);
+int (*lkl_host_td_sched_read)(void *td, struct lkl_host_td_sched *out);
+int (*lkl_host_rq_cpu_read)(unsigned cpu, unsigned pri, struct lkl_host_rq_cpu *out);
 static u32 host_up;
 static u32 audit_leaks_last;
 
@@ -296,6 +298,8 @@ lkl_host_fini(void)
     lkl_host_cpu_hook = NULL;
     lkl_core_host_ops.sleep_pri = NULL;
     lkl_host_born_hook = NULL;
+    lkl_host_td_sched_read = NULL;
+    lkl_host_rq_cpu_read = NULL;
     lkl_host_ram_exports_live = NULL;
     host_ki = NULL;
     host_kabi = NULL;

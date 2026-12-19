@@ -131,3 +131,28 @@ There is no `680..719` table in the tree: the code defined 710 (lease / halt / r
 **Halt boost and killability.**  Dying guest threads are lent 680 (was 710): they now outrank Sony's default-700 threads and the compositor until they die; the lend is never ended, as before.  The controller's kill path (700) is no longer ahead of them, which matters only if a dying guest thread spins on a CPU the kill path needs.  A core thread never spins on another's progress: no new deadlock, the exposure is latency.
 
 **Verification (not done).**  A console run through a game load (SotTR, BL4): `pri thr` lines (nothing at 68), `pri kthread`, `pri ceiling` and `pri halt boost` lines, `lease-long` / `irq-stuck`, hung-task lines, SceShellUI restarts and silent resets.
+
+## A guest thread that stays on a run queue for hours (`ps5: eptwatch` td / census lines)
+
+Seen in about 10 boots (25 reports, always the `wine64-preloader` family, once an `apt.systemd.daily` shell): a guest endpoint whose native thread is `st=3` (TDS_RUNQ), `cpu=255`, outside the entry, with no progress for 10 s, 60 s, 300 s, then every 600 s.  In the 2026-12-19 BL4 boot it was ntid 103239 (the GameThread, queued since ~1181 s, 5.1 M ms at the last report) and, later, `apt.systemd.daily` ntid 102751.
+
+**What the existing logs already rule out.**  (1) Only that one endpoint was reported stranded; the other 14 BL4 tasks that `/proc` shows `R` (hangsnap 065925Z) are not on a run queue by the watch's test, so they are host-RUNNING user code (the guest charges a task's user time only at its next entry: 0 ticks in `thread-activity-3s`).  (2) Not the cpusets: `cpu-game fork1 seen=213392 inside=213392 outside=0 cur=fff8`, `thread seen=2162 inside=2162`, the guest's `sched_setaffinity` is not bridged on the PS5 (`cpuset_setthread` import NULL).  (3) Not a missing slice: guest endpoints are class 2 (RR), `pri ept 740/740/2/740 n=650`, 743 (35), 759 (18); only 38 long-lived early endpoints are FIFO 700.  What the logs cannot say: which CPUs run what; nothing logged reads Sony's run queue.
+
+**The probe** (`core/target/ps5/ps5_rqprobe.inc`, hooks `lkl_host_td_sched_read` / `lkl_host_rq_cpu_read`, read-only; the only call is Sony's lock-free admission predicate) adds to the report of a `why=user` endpoint (docs/PS5_SCHEDULER_RE.md: ONE shared queue of 1024 priority lists, a per-CPU eligibility index, the chooser takes the first entry that is pinned to its CPU or has it in its cpuset AND that admission 0x712ee0 accepts):
+
+* the `ps5: eptwatch l=.. why=user ...` line: `pri= cls= lcpu= cpuset=` (priority, class, last / pinned CPU, kernel cpuset mask); when the thread sleeps on something the wait fields stay and the new ones may be cut by the 200-byte log record (the td line has them all).
+* `ps5: eptwatch td ntid= pri= base= user= cls= qpri= lcpu= pin= slice= sb= nr= cm= cpuset= gate= admit= elig=`: `qpri` the priority it was queued with, `pin` the pin count (nonzero: only CPU `lcpu` may take it), `slice` the RR counter (a fresh slice is 4), `sb` td+0x108 (bit 1 slice ended, bit 2 sibling busy), `nr` td+0xe6 (bit 0: told to reschedule), `cm` CPU-mode class / flags / override sum, `cpuset` / `gate` (the core's model) / `admit` (Sony's predicate, per CPU, evaluated now), `elig` = what the chooser would accept.
+* `ps5: eptwatch census pri= elig= seen= better= equal= worse= cpus=` and one `ps5: eptwatch cpu=<n> cur_pri= pend= sum= bit= sel= occ=<pid>/<ntid>:<comm> [o_pri= o_cls= o_slice= o_sb= o_nr=]` per CPU, at most once per 10 s: the running priority of each CPU, the coalesced-IPI byte, the eligibility summary, whether the thread's priority bit is set, the thread chosen for that CPU (`sel`), and, when the running thread is one of our endpoints (matched by pointer VALUE against the registry, never dereferenced), its slice counter and reschedule bits.
+
+**How to read it.**
+
+| observation | meaning |
+|---|---|
+| `elig=0` | no CPU may take the thread: `cpuset`, `admit` (CPU-mode gate / overrides `cm`) or `pin` + `lcpu` leave nothing; the empty factor is the defect (a class / override / pin that is not ours to set, or a gate model that is wrong) |
+| `elig!=0`, `seen=0` | the scheduler's eligibility index does not know the thread: it was queued with an empty mask (`qpri != pri` says the priority changed without a requeue) |
+| `elig!=0`, `seen!=0`, every elig CPU `better`/`equal` and the occupants' `o_slice` stuck / `o_sb` bit 1 + `o_nr` bit 0 set for a long time | the slice expires but the occupant is never switched out: equal-priority RR rotation does not happen for threads that stay in user mode (the hypothesis of the 2026-12-19 discussion) |
+| the same with `o_slice` cycling 4 -> 1 and the occupant changing between reports | rotation works; the thread is starved by priority (`better` on every elig CPU, e.g. 680 lease holders or 700 Sony / compositor / gpud threads) |
+| some CPU `sel=ep<pid>` = this thread, `pend=1` | the thread is reserved for a CPU that never takes it (lost or coalesced IPI) |
+| elig CPUs `worse` or idle (`cur_pri` 1023 / idle) yet `seen!=0` | the chooser skips it: admission differs from the probe's call (flag), look at `sb` bit 2 |
+
+Not claimed: that any of these is the cause; this is the instrument that names it on the next occurrence.  Nothing here writes kernel state, boosts a priority or requeues a thread (no `LKL_PRI_RESCUE`).

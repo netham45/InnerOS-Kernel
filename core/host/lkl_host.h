@@ -375,6 +375,30 @@ extern unsigned int lkl_host_pri_remote;
 unsigned int lkl_proc_guest_priority_apply(void *handle, lkl_u64 generation,
 					    struct lkl_host_priority *priority);
 
+/* Scheduler introspection for the stranded-endpoint watch (core/entry/eptwatch.c; PS5 core/target/ps5/ps5_pri.c installs both at INIT, NULL = none).  Plain reads of the Sony scheduler's
+ * own words, no lock but the caller's pin of the thread (the native process lock): nothing here writes, sleeps or calls a scheduler entry except the lock-free admission predicate.
+ *  td_sched_read: the thread's own scheduling state: pri/base/user priorities, class, the priority it was queued with (`qpri`), its CPU (`runq_cpu`: the pinned CPU when `pin` != 0, else the last), the pin
+ *  count, the RR slice counter, the scheduler hint byte (td+0x108: bit 1 slice ended, bit 2 sibling busy) and the reschedule byte (td+0xe6 bit 0 NEEDRESCHED), the CPU-mode words, and three CPU
+ *  masks (bit c = CPU c): `cpuset` (what the kernel's set allows), `gate` (the core's model of the CPU-mode gate, 0 = a class it does not model), `admit` (CPUs where Sony's own admission predicate says yes
+ *  for this thread right now; the chooser also requires `cpuset`, or `runq_cpu` for a pinned thread).
+ *  rq_cpu_read: the per-CPU scheduler words of CPU `cpu` (0 <= cpu < LKL_HOST_RQ_CPUS): the thread it runs (`cur`, a pointer VALUE only: never dereference it, a thread slab can be returned), the
+ *  running priority, the coalesced-IPI pending byte, the outstanding selection (`outstanding`: a thread another CPU's add path chose for this CPU), the eligibility summary and the eligibility word that holds
+ *  priority `pri` (bit p%64: some queued thread at that priority may run on this CPU).  Returns 0, -1 for a CPU the model does not have. */
+#define LKL_HOST_RQ_CPUS 16
+struct lkl_host_td_sched {
+	lkl_u32 pri, base, user, cls, qpri;
+	lkl_u32 runq_cpu, pin, slice, sched_bits, nr_byte;
+	lkl_u32 cm_class, cm_flags;
+	lkl_s32 cm_ovr;
+	lkl_u64 cpuset, gate, admit;
+};
+struct lkl_host_rq_cpu {
+	lkl_u64 cur, outstanding, summary, bits;
+	lkl_u32 cur_pri, pending;
+};
+extern int (*lkl_host_td_sched_read)(void *td, struct lkl_host_td_sched *out);
+extern int (*lkl_host_rq_cpu_read)(unsigned cpu, unsigned pri, struct lkl_host_rq_cpu *out);
+
 /* The creation observer (a diagnostic, default off: a target installs it only under LKL_PRI_BORN, PS5 core/target/ps5/ps5_pri.c): the proc layer calls it for every new endpoint thread, twice, with the CREATING thread's td and the
  * NEW thread's td: stage 0 right after the new td took its fields from the creator / from fork1 (cookie 0, the return value is the observer's cookie), stage 1 after the scheduler was told and just before the thread is made
  * runnable (the cookie of stage 0; the return value is ignored).  `path`: LKL_BORN_FORK1 a process main thread (the creator is the lkl-spawn kthread), LKL_BORN_THREAD a clone thread (the creator is the creating guest thread).

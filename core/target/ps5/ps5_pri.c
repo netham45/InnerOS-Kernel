@@ -447,6 +447,8 @@ unlock:
  */
 extern unsigned long lkl_core_user_option(const char *key, unsigned long dflt) LKL_HIDDEN;
 __attribute__((weak)) unsigned long lkl_core_user_option(const char *key, unsigned long dflt) { (void)key; return dflt; }   /* the core's boot.c overrides it; host tests use this default */
+__attribute__((weak)) int (*lkl_host_td_sched_read)(void *td, struct lkl_host_td_sched *out);                   /* core/host/host.c owns these two hooks (the blob); the host tests that include this file */
+__attribute__((weak)) int (*lkl_host_rq_cpu_read)(unsigned cpu, unsigned pri, struct lkl_host_rq_cpu *out);     /* without host.c get these (zero) ones: the strong definition wins whenever both are linked */
 #define UNLEND_UNSET 0xffffu
 static unsigned unlend_mode = UNLEND_UNSET;
 static int (*sched_stopped_fn)(void);
@@ -555,6 +557,7 @@ unlend_cheap(void *td)
     __atomic_fetch_add(&ucs.hit, 1, __ATOMIC_RELAXED);
     return 1;
 }
+#include "ps5_rqprobe.inc"                      /* lkl_host_td_sched_read / lkl_host_rq_cpu_read for the stranded-endpoint watch (installed by ps5_pri_bind) */
 #endif
 
 /* LEAVE (end of the entry) or LEAK (start of the next one): the thread ends its own self-lend. */
@@ -1199,6 +1202,8 @@ ps5_pri_bind(unsigned long long text_base, const struct lkl_kimports *imp)
     if (ps5_pri_stats_override != NULL)
         stats_flag = ps5_pri_stats_override;
 #endif
+    lkl_host_td_sched_read = rq_td_probe;       /* the stranded-endpoint watch's scheduler view (ps5_rqprobe.inc): read-only, the lock-free admission predicate is the only call */
+    lkl_host_rq_cpu_read = rq_cpu_read;
 #endif
 #ifdef PS5_PRI_HOST
     if (ps5_pri_sched_override != NULL)

@@ -212,6 +212,9 @@ lkl_proc_stall_sample(lkl_u32 *cursor, struct lkl_ept_stall_sample *out, lkl_u32
         o->wait_tsc = o->have_wait ? w.armed_tsc : 0;
         for (k = 0; k < 16; k++)
             o->comm[k] = t[i].comm[k];
+        o->have_probe = 0;
+        if (lkl_host_td_sched_read != NULL && o->state != (lkl_s32)LKL_TARGET_TDS_RUNNING && !o->in_entry)
+            o->have_probe = lkl_host_td_sched_read(td, &o->probe) == 0;
         got++;
 unlock:
         proc_punlock(p);
@@ -219,6 +222,80 @@ done:
         proc_ep_put(t[i].ep);
     }
     return got;
+}
+
+/* The per-CPU view of a stranded report (eptwatch.h): the target's per-CPU scheduler words, and which of our endpoints are the occupant / the chosen thread of each CPU.  The two pointer values are
+ * compared with the registry's tds under the proc lock and never dereferenced; an occupant is then probed through the same pinned path as a stranded thread (lock order as lkl_proc_stall_sample). */
+lkl_u32
+lkl_proc_cpu_census(lkl_u32 pri, struct lkl_ept_census_cpu *out, lkl_u32 cap)
+{
+    static struct {
+        struct lkl_native_thread native;
+        struct lkl_endpoint *ep;
+        lkl_u32 idx;
+    } occ[LKL_HOST_RQ_CPUS];
+    struct lkl_eproc *pr;
+    struct lkl_endpoint *ep;
+    lkl_u32 n = 0, c, i, k, nocc = 0;
+
+    if (!proc_g.ready || lkl_host_rq_cpu_read == NULL)
+        return 0;
+    if (cap > LKL_HOST_RQ_CPUS)
+        cap = LKL_HOST_RQ_CPUS;
+    for (c = 0; c < LKL_HOST_RQ_CPUS && n < cap; c++) {
+        struct lkl_ept_census_cpu *o = &out[n];
+
+        if (lkl_host_rq_cpu_read(c, pri, &o->rq) != 0)
+            continue;
+        o->cpu = c;
+        o->occ_pid = 0;
+        o->sel_pid = 0;
+        o->occ_ntid = 0;
+        o->sel_ntid = 0;
+        o->occ_comm[0] = 0;
+        o->have_occ_probe = 0;
+        n++;
+    }
+    proc_lock();
+    for (pr = proc_g.live; pr != NULL; pr = pr->next)
+        for (ep = pr->eps; ep != NULL; ep = ep->enext) {
+            const lkl_u64 tdv = (lkl_u64)(unsigned long)ep->td;
+
+            if (ep->td == NULL || ep->magic != LKL_EP_MAGIC)
+                continue;
+            for (i = 0; i < n; i++) {
+                if (out[i].rq.outstanding == tdv && out[i].sel_pid == 0) {
+                    out[i].sel_pid = ep->linux_pid != 0 ? ep->linux_pid : -1;
+                    out[i].sel_ntid = ep->kt.native.tid;
+                }
+                if (out[i].rq.cur == tdv && out[i].occ_pid == 0 && nocc < LKL_HOST_RQ_CPUS) {
+                    const char *cm = ep->comm[0] ? ep->comm : pr->comm;
+
+                    out[i].occ_pid = ep->linux_pid != 0 ? ep->linux_pid : -1;
+                    out[i].occ_ntid = ep->kt.native.tid;
+                    for (k = 0; k < 15 && cm[k]; k++)
+                        out[i].occ_comm[k] = cm[k];
+                    out[i].occ_comm[k] = 0;
+                    occ[nocc].native = ep->kt.native;
+                    occ[nocc].ep = ep;
+                    occ[nocc].idx = i;
+                    __atomic_add_fetch(&ep->refs, 1, __ATOMIC_ACQ_REL);
+                    nocc++;
+                }
+            }
+        }
+    proc_unlock();
+    for (i = 0; i < nocc; i++) {
+        const struct lkl_native_thread *id = &occ[i].native;
+        void *p;
+
+        if (id->tid != 0 && lkl_host_td_sched_read != NULL && (p = vec_native_lock(id)) != NULL) {
+            out[occ[i].idx].have_occ_probe = lkl_host_td_sched_read(id->td, &out[occ[i].idx].occ) == 0;
+            proc_punlock(p);
+        }
+        proc_ep_put(occ[i].ep);
+    }
+    return n;
 }
 
 /* Next slice of a registry of `total` live endpoints for the profiler's rotating cursor: [*start, *start + *n), at most `cap` long.  Advances
