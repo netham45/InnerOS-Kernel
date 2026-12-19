@@ -187,21 +187,21 @@ int main(void)
     CHECK(strstr(ring, "ps5: pri thr total=0 shown=0 ept total=0") != NULL);
     CHECK_EQ(own[0].r | own[0].q | own[0].b | own[0].o, 0); CHECK_EQ(own_other, 0);
 
-    /* the thread snapshot: kthreads one line each (24 at most), endpoint tuples (6 + other) */
+    /* the thread snapshot: kthreads one line each (24 at most), endpoint tuples (16 + other) */
     reset(); nthr = 0;
     for (int i = 0; i < 30; i++) { thr[nthr].td = mk(700, 700, 2, 700, 0); thr[nthr].name = i == 3 ? NULL : "blk-worker-long-name"; thr[nthr].kt = 1; nthr++; }
-    for (int i = 0; i < 40; i++) { thr[nthr].td = mk(700 + (unsigned)(i % 8), 700, 2, 700, i == 5 ? (int)0x80000000u : 0); thr[nthr].name = "ept"; thr[nthr].kt = 0; *(int *)((char *)thr[nthr].td + PS5_TD_TID) = 7000 + i; if (i == 1) memcpy((char *)thr[nthr].td + PS5_TD_NAME, "kwin_wayland", 13); nthr++; }
+    for (int i = 0; i < 40; i++) { thr[nthr].td = mk(700 + (unsigned)(i % 20), 700, 2, 700, i == 5 ? (int)0x80000000u : 0); thr[nthr].name = "ept"; thr[nthr].kt = 0; *(int *)((char *)thr[nthr].td + PS5_TD_TID) = 7000 + i; if (i == 1) memcpy((char *)thr[nthr].td + PS5_TD_NAME, "kwin_wayland", 13); nthr++; }
     dump_calls = 0; ps5_pri_dump();
     CHECK(strstr(ring, "ps5: pri thr total=30 shown=24 ept total=40") != NULL);
     { int lines = 0; for (const char *p = ring; (p = strstr(p, "ps5: pri thr blk-worker")) != NULL; p++) lines++; CHECK_EQ(lines, 23); }   /* 24 shown, one of them unnamed ("?") */
     CHECK(strstr(ring, "ps5: pri thr ? pri=700 base=700 cls=2 user=700 f=0") != NULL);
 #if LKL_PRI_EPT_NAMES
-    { int lines = 0; for (const char *p = ring; (p = strstr(p, "ps5: pri ept1 tid=")) != NULL; p++) lines++; CHECK_EQ(lines, 32); }   /* 35 threads are off the default (i % 8 != 0): the first 32 are named */
+    { int lines = 0; for (const char *p = ring; (p = strstr(p, "ps5: pri ept1 tid=")) != NULL; p++) lines++; CHECK_EQ(lines, 32); }   /* 38 threads are off the default (i % 20 != 0): the first 32 are named */
     CHECK(strstr(ring, "ps5: pri ept1 tid=7001 name=kwin_wayland pri=701 base=700 cls=2 user=700 f=0") != NULL);
 #else
     CHECK(strstr(ring, "ps5: pri ept1") == NULL);                 /* the default build prints no thread names */
 #endif
-    CHECK(strstr(ring, "ps5: pri ept 700/700/2/700 n=5") != NULL && strstr(ring, " neg5a8 n=1") != NULL && strstr(ring, "ps5: pri ept other=") != NULL);
+    CHECK(strstr(ring, "ps5: pri ept 700/700/2/700 n=2") != NULL && strstr(ring, " neg5a8 n=1") != NULL && strstr(ring, "ps5: pri ept other=") != NULL);
     ring[0] = 0; ps5_pri_dump(); ps5_pri_dump(); ps5_pri_dump();
     CHECK(strstr(ring, "ps5: pri thr total") == NULL);          /* only every 4th call */
     ps5_pri_dump();

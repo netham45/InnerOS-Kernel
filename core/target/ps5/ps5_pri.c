@@ -1307,7 +1307,7 @@ ps5_pri_note_owner(void *td, char cls)
 
 /* ---- the thread snapshot ---- */
 
-#define TUP 6u
+#define TUP 16u                                 /* distinct (pri, base, class, user) tuples of the endpoint census: 6 hid 11 threads (`ept other=11`) in the 2026-12-19 BL4 boot, among them any better than 740 */
 struct snap {
     unsigned thr_shown, thr_total;
     struct { struct ps5_pri pri; char name[16]; } thr[24];
