@@ -21,6 +21,7 @@
 #include "ps5_hostbe.h"
 #include "ps5_fw.h"
 #include "ps5_exit.h"
+#include "ps5_hostview.h"
 #include "ps5_mm_adapt.h"
 #include "lkl_keep.h"
 #include "lkl_kimports.h"
@@ -33,9 +34,12 @@
 
 static ps5_u64 hb_text;
 
+static void hv_bind(void);
+
 void ps5_hostbe_bind(const struct ps5_bases *b)
 {
     hb_text = b->text;
+    hv_bind();
 }
 
 static ps5_u64 rd64(ps5_u64 a) { return *(const volatile ps5_u64 *)(unsigned long)a; }
@@ -355,6 +359,50 @@ static int hb_phys_write(lkl_u64 pa, const void *buf, lkl_u32 len)
 {
     lkl_copy(ps5_mm_raw_get()->dmap(pa), buf, len);
     return 0;
+}
+
+/* ---- the user's view for the host file tree (ps5_hostview.c) ---------------------------------------------------------------------------------------------------- */
+
+typedef void (*vnode_fn)(void *vp);
+typedef void *(*crhold_fn)(void *cred);
+typedef void (*crfree_fn)(void *cred);
+
+static int hv_on_list(void *proc)                        /* allproc is held by the caller */
+{
+    ps5_u64 p;
+    lkl_u32 steps = 0;
+
+    for (p = proc_first(); KPTR(p) && steps < WALK_MAX; p = proc_next(p), steps++)
+        if (p == (ps5_u64)(unsigned long)proc)
+            return 1;
+    return 0;
+}
+
+static void hv_vref(void *vp) { ((vnode_fn)(unsigned long)(hb_text + ps5_fw(PS5_FW_PS5_FUNC_HOSTFS_VREF)))(vp); }
+static void hv_vrele(void *vp) { ((vnode_fn)(unsigned long)(hb_text + ps5_fw(PS5_FW_PS5_FUNC_HOSTFS_VRELE)))(vp); }
+static void *hv_crhold(void *cred) { return ((crhold_fn)(unsigned long)(hb_text + ps5_fw(PS5_FW_KIMPORTS_CRHOLD)))(cred); }
+static void hv_crfree(void *cred) { ((crfree_fn)(unsigned long)(hb_text + ps5_fw(PS5_FW_KIMPORTS_CRFREE)))(cred); }
+
+static void hv_bind(void)
+{
+    struct ps5_hv_env e;
+
+    lkl_zero(&e, sizeof(e));
+    e.list_lock = allproc_lock;
+    e.list_unlock = allproc_unlock;
+    e.on_list = hv_on_list;
+    e.controller = ps5_exit_controller;
+    e.vref = hv_vref;
+    e.vrele = hv_vrele;
+    e.crhold = hv_crhold;
+    e.crfree = hv_crfree;
+    e.off_td_proc = (ps5_u32)ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC);
+    e.off_td_ucred = (ps5_u32)ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_UCRED);
+    e.off_p_fd = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_NP_PROC_P_FD);
+    e.off_p_ucred = (ps5_u32)ps5_fw(PS5_FW_KABI_OFFSET_PROC_P_UCRED);
+    e.off_fd_rdir = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_FILEDESC_FD_RDIR);
+    e.off_fd_jdir = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_FILEDESC_FD_JDIR);
+    ps5_hostview_set_env(&e);
 }
 
 extern const struct lkl_host_fs_ops lkl_ps5_host_fs_ops;

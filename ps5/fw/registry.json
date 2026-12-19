@@ -18323,6 +18323,40 @@
       "notes": "VOP_READLINK_APV(vop_vector, vop_readlink_args): the dispatch sys_readlink calls with vp->v_op.  13.60: 0x58e300."
     },
     {
+      "id": "ps5.func.hostfs_vref",
+      "kind": "func",
+      "space": "text",
+      "value": "0x570260",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 381,
+          "symbol": "hv_vref"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "vref(vp): namei takes this reference on ni_rootdir; the host file view takes one on the compositor's root and jail root vnodes.  13.60: see ps5/fw/reference."
+    },
+    {
+      "id": "ps5.func.hostfs_vrele",
+      "kind": "func",
+      "space": "text",
+      "value": "0x570320",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 382,
+          "symbol": "hv_vrele"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "vrele(vp): namei's cleanup of ni_rootdir (a shim calling the vunref worker with flag 1); the host file view's release."
+    },
+    {
       "id": "ps5.func.ldt_alloc",
       "kind": "func",
       "space": "text",
@@ -19457,6 +19491,40 @@
       "aliases": [
         "helpers.file.f_type"
       ]
+    },
+    {
+      "id": "ps5.off.filedesc.fd_jdir",
+      "kind": "off",
+      "space": "none",
+      "value": "0x18",
+      "struct": "filedesc",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 404,
+          "symbol": "off_fd_jdir"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "struct filedesc fd_jdir (the jail root vnode): mov rax,[r12+0x18] in namei."
+    },
+    {
+      "id": "ps5.off.filedesc.fd_rdir",
+      "kind": "off",
+      "space": "none",
+      "value": "0x10",
+      "struct": "filedesc",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 403,
+          "symbol": "off_fd_rdir"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "struct filedesc fd_rdir (the root directory vnode) as namei loads it from p_fd: mov rdi,[r12+0x10]."
     },
     {
       "id": "ps5.off.filedesc_table.flags",

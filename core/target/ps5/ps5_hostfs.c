@@ -13,7 +13,8 @@
  *              uio, then vput; every fact is read from sys_readlink's own code by a recipe
  *   symlink    NOT provided: Sony's kern_symlinkat copies the target text with copyinstr (user space only; its 5th argument is not a segment) and its NDINIT_ALL segflg is the constant 0
  *              (disassembly of 0x8fd9a0 on 10.60), so a kernel string cannot be passed
- * Calls run on the calling thread and its credentials (the "lkl" kproc / endpoint: the SYSTEM area, not the foreground app's sandbox).
+ * Calls run on the calling thread, but with the user's view of the tree (ps5_hostview.c): the bound controller's (the compositor's) root and jail root vnodes and credentials, so /user and
+ * the other per-user mounts show as a user process sees them, not as the "lkl" kproc / endpoint of the SYSTEM area (the kernel's empty view) does.
  *
  * Host programs, through elfldr (ps5-payload-dev/elfldr socksrv.c on 127.0.0.1:9021): a `file:/path?args=...` line makes elfldr read the file itself and spawn it with argv[0] = the
  * file's name and argv[1..] = the decoded, space-split `args` (backslash escapes, at most 255); without `pipe=0` it dup2s the connection onto the program's stdout AND stderr (one merged
@@ -34,6 +35,7 @@
 #include "lkl_hexec_probe.h"
 #include "ps5_fw.h"
 #include "ps5_hostfs.h"
+#include "ps5_hostview.h"
 
 typedef lkl_u8 u8;
 typedef lkl_u16 u16;
@@ -382,20 +384,46 @@ static int hf_readlink(void *td, const char *path, char *buf, u32 len, u32 *outl
     return e;
 }
 
+/* Every operation of the table runs between enter and leave of the user's view.  EAGAIN when Sony's list lock was busy (the guest retries). */
+#define VIEWED(name, params, args)                                                                                                                      \
+    static int v_##name params                                                                                                                          \
+    {                                                                                                                                                   \
+        struct ps5_hv_token t;                                                                                                                          \
+        int e = ps5_hostview_enter(td, &t);                                                                                                             \
+                                                                                                                                                        \
+        if (e)                                                                                                                                          \
+            return e;                                                                                                                                   \
+        e = hf_##name args;                                                                                                                             \
+        ps5_hostview_leave(td, &t);                                                                                                                     \
+        return e;                                                                                                                                       \
+    }
+
+VIEWED(stat, (void *td, const char *p, struct lkl_hfs_stat *o), (td, p, o))
+VIEWED(readdir, (void *td, const char *p, u64 first, void *out, u32 len, u32 *count, u32 *used, u32 *eof), (td, p, first, out, len, count, used, eof))
+VIEWED(open, (void *td, const char *p, u32 flags, u32 mode), (td, p, flags, mode))
+VIEWED(read, (void *td, const char *p, u64 o, const struct lkl_hfs_iovec *v, u32 n, u64 *d), (td, p, o, v, n, d))
+VIEWED(write, (void *td, const char *p, u64 o, const struct lkl_hfs_iovec *v, u32 n, u64 *d), (td, p, o, v, n, d))
+VIEWED(truncate, (void *td, const char *p, u64 len), (td, p, len))
+VIEWED(mkdir, (void *td, const char *p, u32 mode), (td, p, mode))
+VIEWED(rmdir, (void *td, const char *p), (td, p))
+VIEWED(unlink, (void *td, const char *p), (td, p))
+VIEWED(rename, (void *td, const char *a, const char *b), (td, a, b))
+VIEWED(readlink, (void *td, const char *p, char *buf, u32 len, u32 *outlen), (td, p, buf, len, outlen))
+
 const struct lkl_host_fs_ops lkl_ps5_host_fs_ops = {
     .caps = LKL_HFS_CAP_WRITE,
-    .stat = hf_stat,
-    .readdir = hf_readdir,
-    .open = hf_open,
-    .read = hf_read,
-    .write = hf_write,
-    .truncate = hf_truncate,
-    .mkdir = hf_mkdir,
-    .rmdir = hf_rmdir,
-    .unlink = hf_unlink,
-    .rename = hf_rename,
+    .stat = v_stat,
+    .readdir = v_readdir,
+    .open = v_open,
+    .read = v_read,
+    .write = v_write,
+    .truncate = v_truncate,
+    .mkdir = v_mkdir,
+    .rmdir = v_rmdir,
+    .unlink = v_unlink,
+    .rename = v_rename,
     .symlink = NULL,                    /* see the header comment: Sony's kern_symlinkat takes user-space strings only */
-    .readlink = hf_readlink,
+    .readlink = v_readlink,
 };
 
 /* ---- host programs ---------------------------------------------------------------------------------------------------------------------------------------- */

@@ -798,6 +798,8 @@
         }
       ],
       "why": "RIP-relative reference to the tick sbt object inside a unique caller instruction flow; the matched instruction calculates the data address instead of assuming a firmware address."
-    }
+    },
+    {"id":"ps5.func.hostfs_vref","deps":["ps5.func.hostfs_namei"],"trunk":[{"op":"ref","id":"ps5.func.hostfs_namei"},{"op":"pattern","scope":{"in":"func","of":"$","len":1024},"bytes":"49 8b 7c 24 ?? 48 89 7b 28 e8 [rel32:target] 49 8b 44 24 ?? 48 89 43 30","take":"target"}],"alternates":[],"validators":[{"v":"func_start"},{"v":"in_text"},{"v":"pattern","scope":{"in":"func","of":"$","len":32},"bytes":"55 48 89 e5 41 56 53 31 f6 48 89 fb e8 [rel32:x] 83 bb d4 01 00 00 04"}],"why":"namei references ni_rootdir with vref(vp) right after loading it from the process's filedesc; vref is the function that call reaches."},
+    {"id":"ps5.func.hostfs_vrele","deps":["ps5.func.hostfs_namei"],"trunk":[{"op":"ref","id":"ps5.func.hostfs_namei"},{"op":"pattern","scope":{"in":"func","of":"$","len":3072},"bytes":"48 8b 7b 28 e8 [rel32:target] 48 8b 83 90 00 00 00 a9 00 18 00 00 0f 84","take":"target"}],"alternates":[],"validators":[{"v":"func_start"},{"v":"in_text"},{"v":"pattern","scope":{"in":"func","of":"$","len":16},"bytes":"55 48 89 e5 be 01 00 00 00 5d e9"}],"why":"namei's cleanup releases ni_rootdir with vrele(vp) (the vunref shim with flag 1), then tests the lookup's cleanup flags."}
   ]
 }

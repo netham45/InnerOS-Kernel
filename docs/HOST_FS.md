@@ -47,7 +47,7 @@ Named so because User-Mode Linux already has `hostfs`.  Source: `kernel/fs/inner
   filesystem therefore takes `write` as its own spelling (`-o rw,write` reads naturally), and honours a real `rw` where a tool does pass it (`fsconfig`, `mount -o remount,rw`).
 * `root=` is the host directory the mount shows (default `/`); the guest cannot leave it.  `uid=` / `gid=` are the owner of every file (default 0 / 0).
 * **Modes are shown as the host has them; permissions are not enforced** here beyond read-only and the execute bit of a regular file (a file with no `x` bit cannot be executed).  The
-  host enforces its own on the call (the call runs as the calling process of the backend).  `chmod` / `chown` are refused (`EPERM`, unless a no-op); time changes are accepted
+  host enforces its own on the call (the call runs with the compositor's credentials and root, "The user's view" below).  `chmod` / `chown` are refused (`EPERM`, unless a no-op); time changes are accepted
   and not sent to the host; there are no hard links, device nodes (a host device node shows, opening it is `ENXIO`) or `statfs` sizes (they read 0).
 * Every operation is a host call; they are **path based and stateless** (the backend opens what it needs and closes it again), so no host descriptor outlives a call.  Reads use
   the guest's page cache (`read_folio`, and `readahead` batches up to 32 pages into one host call); writes go through the page cache and are written to the host at once
@@ -124,8 +124,34 @@ See "PS5: host programs through elfldr" below.  The loader family is `ELFLDR`; o
 
 ## PS5: the file tree (`core/target/ps5/ps5_hostfs.c`)
 
-Path based and stateless like the FreeBSD backend, on Sony's own kernel entries, called with kernel paths (`UIO_SYSSPACE`) from the calling thread and its credentials (the `lkl`
-kproc / endpoint, i.e. the SYSTEM area, not the foreground app's sandbox).  Capability: `LKL_HFS_CAP_WRITE`.
+Path based and stateless like the FreeBSD backend, on Sony's own kernel entries, called with kernel paths (`UIO_SYSSPACE`) from the calling thread, **in the user's view of the tree**
+(next section).  Capability: `LKL_HFS_CAP_WRITE`.
+
+### The user's view (`core/target/ps5/ps5_hostview.c`)
+
+Bug it fixes: "the host fs mount shows the kernel view without any user, `/user` is empty".  Run as the calling `lkl` kproc / endpoint thread, a lookup resolves in the kernel's own
+root with the kernel's credentials.  The console's user-facing tree is per process: `namei` starts an absolute path at the process's `filedesc.fd_rdir`, bounds `..` and symlinks by
+`fd_jdir`, and the credentials (`td_ucred`, the jail in them) decide what the mounts under it show; a user process (the shell, our compositor, which is the process the core is bound
+to) sees `/user` and the rest of the tree, the kernel's process does not.  (The offline filesystem dump `~/ps5_kernel/ps5-filesystem.jsonl`, taken from a payload process, lists `/user/...`;
+kernel_1060 has the `nullfs` / sandbox mount machinery, strings `/user`, `/mnt/sandbox/pfsmnt/`, `is_in_sandbox`.)
+
+Every operation of the table therefore runs between `ps5_hostview_enter` / `ps5_hostview_leave`:
+
+* **What is borrowed**, from the bound controller (`ps5_exit_controller()`, the compositor's `struct proc`): its root and jail-root vnodes (`filedesc.fd_rdir` +0x10, `fd_jdir` +0x18 on 10.60 and
+  13.60, read from `namei`) and its credentials (`proc.p_ucred`).  The calling thread's `td_ucred` carries the controller's credentials (per thread: no other thread sees it); the filedesc
+  of the thread's own process gets the controller's two vnodes.  The descriptor table itself is not touched, so `kern_openat` / `kern_close` still work on the caller's own table and nothing
+  is allocated in the compositor's.  The current directory is not used (every path is absolute).
+* **Concurrency**: the first call in a filedesc swaps the roots in, the last one puts the originals back (a 16-entry table counts the calls in flight per filedesc), so concurrent calls
+  of one process neither lose the originals nor restore them under a call still running.  A full table is `EAGAIN`.
+* **Locks**, the rule of `ps5_gpuhang.c`: the controller's data are read under Sony's `allproc` lock, TRY-locked only (`allproc_try_slock`, never slept on; busy = `EAGAIN`, never a silent
+  fall back to the kernel's view), the controller confirmed on the list, and the references taken inside it: Sony's `vref` on each vnode and `crhold` on the credentials.  The lock is dropped
+  before anything else is called, so the process may exit or change its root meanwhile; the references pin what the call uses.  `vrele` / `crfree` after the call.  No Sony lock is held across a call.
+* Not borrowed (no controller, the controller is the calling process or shares its filedesc, nothing to take): the call keeps its own view.
+* New firmware IDs (recipes in `ps5/fw/recipes/layout_other.json`, `sony_misc.json`, resolved by `tools/ps5-fw-gate.py` on 10.60 and the 13.60 dump): `ps5.off.filedesc.fd_rdir` (0x10 / 0x10),
+  `ps5.off.filedesc.fd_jdir` (0x18 / 0x18), `ps5.func.hostfs_vref` (0x570260 / 0x54a060), `ps5.func.hostfs_vrele` (0x570320 / 0x54a120); all four read from `namei`'s code (it copies `fd_rdir`
+  into `ni_rootdir` and `vref`s it, copies `fd_jdir` into `ni_topdir`, and `vrele`s the root in its cleanup).  Reused: `ps5.off.np_proc_p_fd`, `kimports.crhold` / `crfree`, `symbol.allproc*`.
+* Tested offline only (`tests/ps5_hostview_host.py`, plain / TSAN / ASAN on a mock kernel: swap, reference balance, nesting, refusals, 16-entry table, 8-thread stress).  Nothing ran on the
+  console: whether the compositor's root shows `/user` there is the expectation from the facts above, not an observation.
 
 | operation | Sony entry | 10.60 | 13.60 |
 |---|---|---|---|
