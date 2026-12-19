@@ -23,11 +23,12 @@
 
 /* Firmware-owned geometry and pmap layout are captured at bind. */
 extern ps5_u64 ps5_group_bytes, ps5_slot_bytes;
-extern ps5_u32 ps5_pmap_lock_word, ps5_pmap_pml4;
+extern ps5_u32 ps5_pmap_lock_word, ps5_pmap_pml4, ps5_pmap_active;
 #define PS5_GROUP_BYTES ps5_group_bytes
 #define PS5_SLOT_BYTES ps5_slot_bytes
 #define PS5_PMAP_LOCK_WORD ps5_pmap_lock_word
 #define PS5_PMAP_PML4 ps5_pmap_pml4
+#define PS5_PMAP_ACTIVE ps5_pmap_active
 extern ps5_u32 ps5_memattr_wb;
 #define PS5_MEMATTR_WB ps5_memattr_wb
 
@@ -71,8 +72,7 @@ enum { PS5_INVAL_MAP, PS5_INVAL_SLOTS, PS5_INVAL_UNMAP, PS5_INVAL_PROT, PS5_INVA
  * Only WIDEN and DONLY are ever answered without the all-CPU shootdown (ps5_own_set): an x86 TLB entry that is narrower than the PTE costs one spurious fault (Intel SDM 3A 4.10.4.3) or, on AMD, nothing
  * (APM vol 2 5.5.3 "Invalidation of Table Entry Upgrades": hardware re-reads the table entry). */
 enum { PS5_CHG_WIDEN, PS5_CHG_NARROW, PS5_CHG_FRAME, PS5_CHG_DONLY, PS5_CHG_CLEAR, PS5_CHG_OTHER, PS5_CHG_KINDS };
-/* pm_active (the CPUs that run the pmap, pmap+0x40 of the 10.60 pmap_invalidate_range, 0x8e2d20: `add rax,0x40; mov rdi,[rax]; call 0x829fd0` with rax = pmap) bucketed by popcount: <=1, 2-3, 4-7, 8-11, 12+ */
-#define PS5_PMAP_ACTIVE_OFF 0x40u
+/* pm_active (the CPUs that run the pmap; offset ps5.off.pmap.pm_active, read in pmap_invalidate_range) bucketed by popcount: <=1, 2-3, 4-7, 8-11, 12+ */
 enum { PS5_FAN_1, PS5_FAN_2_3, PS5_FAN_4_7, PS5_FAN_8_11, PS5_FAN_12P, PS5_FAN_BUCKETS };
 
 struct ps5_mm_stats {

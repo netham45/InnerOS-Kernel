@@ -37,6 +37,7 @@ Done under the thread lock the caller already holds: (a) refuse (nothing changed
 | `ps5.data.sched_ipi_stats_flag` | 0x3799380 | 0x3915380 | the `cmp dword [rip+x],0` after the CPU id load |
 | `ps5.off.td_runq_cpu` / `td_sched_bits` / `td_smt_byte` / `td_nr_byte` | 0x602 / 0x108 / 0xed / 0xe6 | same | displacements in the same two functions |
 | `ps5.off.runq_pending` / `runq_cached_prio`, `ps5.size.runq_cpu_stride` | 0x4ca0 / 0x4d38, 0x88 | same | displacements in `sched_resched`; the stride is `const 0x88` proved by the `shl 7; lea [rcx+rax*8]` pair in the peek |
+| `ps5.size.runq_cached_stride` | 0x10 | same | the `shl rax,4` immediately before the cached-priority compare in `sched_resched` (it was a bare `* 16u` in the first version of `unlend_cheap`, found by the literal lint) |
 | `ps5.const.td_smt_bit` / `td_nr_bit` / `td_sched_bits_keep` / `td_sched_bits_shift` / `pri_band_size` / `pri_band_base` | 0x80 / 0x1 / 0xfb / 0x2 / 0x80 / 0x300 | same (band base: 13.60 compares `cx`, an alternate) | immediates of the same instructions |
 
 Verified with the host engine: `tools/ps5-fw-gate.py` resolves all 18 on both images with 10.60 equal to the golden values entered in the registry, and the 13.60 values are the ones read by hand above.  The table gains 18 IDs: its ID-set digest (and the cache key) change, so a 10.60 console rediscovers once and an old loader refuses the new table (the same consequence as every ID addition, docs/PS5_FW_DISCOVERY_SPEC.md 2.2).

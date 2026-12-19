@@ -26,19 +26,10 @@
 #include "lkl_kimports.h"
 #include "lkl_host.h"
 
-#define PAGE16 16384ull
+#define PAGE16 ps5_fw(PS5_FW_PS5_CONST_VM_PAGE_SIZE)     /* the native page: Sony's direct-memory alignment and the unit of the per-domain free counters */
 #define KPTR(p) ((p) >= 0xffff800000000000ull)
 #define WALK_MAX 65536u
 #define ENT_MAX 65536u
-
-#define ME_START 0x20u
-#define ME_END 0x28u
-#define ME_OBJECT 0x50u
-#define ME_OFFSET 0x58u
-#define ME_EFLAGS 0x60u
-#define ME_PROT 0x64u
-#define ME_COW 0x2u
-#define ME_SUBMAP 0x1u
 
 static ps5_u64 hb_text;
 
@@ -164,13 +155,13 @@ static int map_walk(lkl_u32 pid, lkl_u32 skip, struct lkl_host_map_entry *ents, 
     map = vm + ps5_fw(PS5_FW_KABI_OFFSET_VMSPACE_VM_MAP);
     KI->vm_map_lock_((void *)(unsigned long)map, "lkl", 0);
     for (e = rd64(map); KPTR(e) && e != map && steps < ENT_MAX; e = rd64(e), steps++) {
-        const ps5_u64 start = rd64(e + ME_START), end = rd64(e + ME_END), obj = rd64(e + ME_OBJECT);
-        const ps5_u32 eflags = rd32(e + ME_EFLAGS), prot = rd16(e + ME_PROT);
+        const ps5_u64 start = rd64(e + ps5_fw(PS5_FW_PS5_OFF_VM_MAP_ENTRY_START)), end = rd64(e + ps5_fw(PS5_FW_PS5_OFF_VM_MAP_ENTRY_END)), obj = rd64(e + ps5_fw(PS5_FW_PS5_OFF_VM_MAP_ENTRY_OBJECT));
+        const ps5_u32 eflags = rd32(e + ps5_fw(PS5_FW_PS5_OFF_VM_MAP_ENTRY_EFLAGS)), prot = rd16(e + ps5_fw(PS5_FW_PS5_OFF_VM_MAP_ENTRY_PROT));
         const char *mt;
         ps5_u32 shared;
         const char *label;
 
-        if (eflags & ME_SUBMAP)
+        if (eflags & ps5_fw(PS5_FW_PS5_CONST_MAP_ENTRY_SUBMAP))
             continue;
         label = entry_label(obj, &shared, &mt);
         stamp = (stamp ^ start ^ (end << 7) ^ ((ps5_u64)prot << 53)) * 1099511628211ull;
@@ -193,10 +184,10 @@ static int map_walk(lkl_u32 pid, lkl_u32 skip, struct lkl_host_map_entry *ents, 
 
             o->start = start;
             o->end = end;
-            o->offset = rd64(e + ME_OFFSET);
+            o->offset = rd64(e + ps5_fw(PS5_FW_PS5_OFF_VM_MAP_ENTRY_OFFSET));
             o->inode = 0;
             o->prot = (prot & 1u ? LKL_HOST_MAP_R : 0u) | (prot & 2u ? LKL_HOST_MAP_W : 0u) | (prot & 4u ? LKL_HOST_MAP_X : 0u);
-            o->flags = (obj != 0 && !(eflags & ME_COW) && mt[0] != 'f') ? LKL_HOST_MAP_F_SHARED : 0u;
+            o->flags = (obj != 0 && !(eflags & ps5_fw(PS5_FW_PS5_CONST_MAP_ENTRY_COW)) && mt[0] != 'f') ? LKL_HOST_MAP_F_SHARED : 0u;
             for (i = 0; i + 1 < LKL_HOST_MAP_NAME_MAX && label[i]; i++)
                 o->name[i] = label[i];
             o->name[i] = 0;
@@ -324,7 +315,7 @@ static int hb_mem_info(struct lkl_host_mem_info *out)
         for (it = 0; it < 64; it++) {
             start = next;
             size = 0;
-            if (avail((int)n, &start, end, 0x4000, &size))
+            if (avail((int)n, &start, end, PAGE16, &size))
                 break;
             dtotal += size;
             if (size > dlargest)

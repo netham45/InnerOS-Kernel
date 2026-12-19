@@ -20,7 +20,7 @@ static struct ps5_mm_counter_slot {
 static const volatile ps5_u32 *dmap_pml4_idx;
 ps5_u64 ps5_group_bytes, ps5_slot_bytes;
 ps5_u32 ps5_memattr_wb;
-ps5_u32 ps5_pmap_lock_word, ps5_pmap_pml4;
+ps5_u32 ps5_pmap_lock_word, ps5_pmap_pml4, ps5_pmap_active;
 static const volatile int *dmap_pdp_idx;
 
 typedef ps5_u64 __attribute__((may_alias)) ps5_u64a;
@@ -74,6 +74,7 @@ void ps5_mm_bind(const struct ps5_bases *b, const struct lkl_kimports *imp)
     ps5_pmap_lock_word = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_PMAP_LOCK_WORD);
     ps5_memattr_wb = (ps5_u32)ps5_fw(PS5_FW_PS5_CONST_MEMATTR_WB);
     ps5_pmap_pml4 = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_PMAP_PML4);
+    ps5_pmap_active = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_PMAP_PM_ACTIVE);
     ps5_pte_fw_bind();
     raw.dmap = dmap_live;
 }

@@ -5868,11 +5868,12 @@ int main(int argc, char **argv)
         ps5_slot_bytes = ps5_fw(PS5_FW_PS5_SIZE_SLOT_BYTES);
         ps5_pmap_lock_word = ps5_fw(PS5_FW_PS5_OFF_PMAP_LOCK_WORD);
         ps5_pmap_pml4 = ps5_fw(PS5_FW_PS5_OFF_PMAP_PML4);
+        ps5_pmap_active = ps5_fw(PS5_FW_PS5_OFF_PMAP_PM_ACTIVE);
         ps5_memattr_wb = ps5_fw(PS5_FW_PS5_CONST_MEMATTR_WB);
         ps5_ram_bind(0); /* bind descriptor/layout values before the self-test; fake image comes later */
     }
     CHECK(ps5_group_bytes == 0x4000ull && ps5_slot_bytes == 0x1000ull);
-    CHECK(ps5_pmap_lock_word == 0x18u && ps5_pmap_pml4 == 0x20u);
+    CHECK(ps5_pmap_lock_word == 0x18u && ps5_pmap_pml4 == 0x20u && ps5_pmap_active == 0x40u);
     CHECK(ps5_pte_v == 1 && ps5_pte_rw == 2 && ps5_pte_u == 4);
     CHECK(ps5_pte_ps == 0x80 && ps5_pte_nx == (1ull << 63));
     CHECK(ps5_pte_frame == 0x000ffffffffff000ull && ps5_pte_seen == 0x0050000000000001ull);

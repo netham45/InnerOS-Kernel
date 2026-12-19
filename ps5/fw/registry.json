@@ -14658,6 +14658,40 @@
       "notes": ""
     },
     {
+      "id": "ps5.const.map_entry_cow",
+      "kind": "const",
+      "space": "none",
+      "value": "0x2",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 190,
+          "symbol": "PS5_FW_PS5_CONST_MAP_ENTRY_COW"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "UNPROVEN: vm_map_entry eflags bit MAP_ENTRY_COW (the research note's value; no instruction of the image was matched to it)."
+    },
+    {
+      "id": "ps5.const.map_entry_submap",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 164,
+          "symbol": "PS5_FW_PS5_CONST_MAP_ENTRY_SUBMAP"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "UNPROVEN: vm_map_entry eflags bit MAP_ENTRY_IS_SUB_MAP (the research note's value; no instruction of the image was matched to it)."
+    },
+    {
       "id": "ps5.const.memattr_wb",
       "kind": "const",
       "space": "none",
@@ -19690,6 +19724,23 @@
       "notes": "The PASID of a vmspace lives at pmap+0x27c (vmspace+0x564): vmspace_fork / vmspace_exec pass &vm->+0x564 to sie_iommu_bind_pasid (0x31dada, 0x31f2da); pmap_release reads it back (0x8e42be)."
     },
     {
+      "id": "ps5.off.pmap.pm_active",
+      "kind": "off",
+      "space": "none",
+      "value": "0x40",
+      "struct": "pmap",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_mm_adapt.c",
+          "line": 77,
+          "symbol": "PS5_FW_PS5_OFF_PMAP_PM_ACTIVE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "u64 pm_active, the CPU set the pmap runs on: pmap_invalidate_range (10.60 0x8e2d20, 13.60 0x8ddbf0) passes [pmap+0x40] and the byte [pmap+0x78] to the shootdown helper (0x8e2dc7 / 0x8ddc97)."
+    },
+    {
       "id": "ps5.off.pmap.pm_cr3",
       "kind": "off",
       "space": "none",
@@ -21581,6 +21632,108 @@
       "notes": ""
     },
     {
+      "id": "ps5.off.vm_map_entry.eflags",
+      "kind": "off",
+      "space": "none",
+      "value": "0x60",
+      "struct": "vm_map_entry",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 159,
+          "symbol": "PS5_FW_PS5_OFF_VM_MAP_ENTRY_EFLAGS"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "u32 eflags of a vm_map_entry (0x3151af / 0x2c8224)."
+    },
+    {
+      "id": "ps5.off.vm_map_entry.end",
+      "kind": "off",
+      "space": "none",
+      "value": "0x28",
+      "struct": "vm_map_entry",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 158,
+          "symbol": "PS5_FW_PS5_OFF_VM_MAP_ENTRY_END"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "u64 end address of a vm_map_entry (10.60 0x31519d, 13.60 0x2c8212)."
+    },
+    {
+      "id": "ps5.off.vm_map_entry.object",
+      "kind": "off",
+      "space": "none",
+      "value": "0x50",
+      "struct": "vm_map_entry",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 158,
+          "symbol": "PS5_FW_PS5_OFF_VM_MAP_ENTRY_OBJECT"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "u64 backing vm_object pointer of a vm_map_entry (0x3151b9 / 0x2c822e)."
+    },
+    {
+      "id": "ps5.off.vm_map_entry.offset",
+      "kind": "off",
+      "space": "none",
+      "value": "0x58",
+      "struct": "vm_map_entry",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 187,
+          "symbol": "PS5_FW_PS5_OFF_VM_MAP_ENTRY_OFFSET"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "u64 offset into the backing object of a vm_map_entry (0x3151bd / 0x2c8232)."
+    },
+    {
+      "id": "ps5.off.vm_map_entry.prot",
+      "kind": "off",
+      "space": "none",
+      "value": "0x64",
+      "struct": "vm_map_entry",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 159,
+          "symbol": "PS5_FW_PS5_OFF_VM_MAP_ENTRY_PROT"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "u16 protection of a vm_map_entry; max_protection follows at +0x66 (0x3151d9 / 0x2c824e)."
+    },
+    {
+      "id": "ps5.off.vm_map_entry.start",
+      "kind": "off",
+      "space": "none",
+      "value": "0x20",
+      "struct": "vm_map_entry",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 158,
+          "symbol": "PS5_FW_PS5_OFF_VM_MAP_ENTRY_START"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "u64 start address of a vm_map_entry (the host view's map walk); stored by the entry initialisation in the vm_map_insert helper (10.60 0x315184, 13.60 0x2c8200)."
+    },
+    {
       "id": "ps5.off.vm_object.lock_word",
       "kind": "off",
       "space": "none",
@@ -22015,6 +22168,23 @@
       "origin": "sony",
       "boot_variant": false,
       "notes": ""
+    },
+    {
+      "id": "ps5.size.runq_cached_stride",
+      "kind": "size",
+      "space": "none",
+      "value": "0x10",
+      "struct": "runq_state",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 536,
+          "symbol": "PS5_FW_PS5_SIZE_RUNQ_CACHED_STRIDE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Stride of a CPU's cached running priority in the run queue state: sched_resched (0x6d1a86) does shl rax,4 before cmp word [rax+r12+0x4d38]."
     },
     {
       "id": "ps5.size.runq_cpu_stride",

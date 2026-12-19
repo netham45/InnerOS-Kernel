@@ -533,7 +533,7 @@ unlend_cheap(void *td)
         /* sched_resched(td) for the current thread, minus the runq lock */
         cpu = unlend_curcpu();
         runq_base[ps5_fw(PS5_FW_PS5_OFF_RUNQ_PENDING) + (unsigned)cpu] = 0;
-        *(volatile unsigned short *)(runq_base + ps5_fw(PS5_FW_PS5_OFF_RUNQ_CACHED_PRIO) + (unsigned long)cpu * 16u) = np;
+        *(volatile unsigned short *)(runq_base + ps5_fw(PS5_FW_PS5_OFF_RUNQ_CACHED_PRIO) + (unsigned long)cpu * ps5_fw(PS5_FW_PS5_SIZE_RUNQ_CACHED_STRIDE)) = np;
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         if (*(const volatile unsigned long long *)(runq_base + (unsigned long)cpu * ps5_fw(PS5_FW_PS5_SIZE_RUNQ_CPU_STRIDE)) != 0) {
             __atomic_fetch_add(&ucs.fb_summary, 1, __ATOMIC_RELAXED);

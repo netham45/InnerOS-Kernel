@@ -200,10 +200,10 @@ static volatile ps5_u64 *pml4_of(const struct ps5_own *o)
 }
 
 /* touched = translations really rewritten or cleared (0 for a table-free flush); the range handed to invalidate_range is counted apart as span (an unmap of a huge reservation or a release spans up to 512 GiB).  chg = PS5_CHG_*;
- * the CPUs the shootdown has to reach are those in pm_active (pmap+0x40), counted before the call. */
+ * the CPUs the shootdown has to reach are those in pm_active (ps5.off.pmap.pm_active), counted before the call. */
 static void inval(void *pmap, ps5_u64 sva, ps5_u64 eva, ps5_u64 touched, unsigned kind, unsigned chg)
 {
-    ps5_u64 active = __atomic_load_n((volatile u64a *)((char *)pmap + PS5_PMAP_ACTIVE_OFF), __ATOMIC_RELAXED);
+    ps5_u64 active = __atomic_load_n((volatile u64a *)((char *)pmap + PS5_PMAP_ACTIVE), __ATOMIC_RELAXED);
     unsigned fan = 0;
     ps5_u64 t0;
 
