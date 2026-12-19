@@ -34,6 +34,13 @@
 #define VIRTIO_BALLOON_S_LKL_REFAULT	16
 #define LKL_BALLOON_BLOCK_ORDER		9
 #define LKL_BALLOON_BLOCK_PAGES		(1u << LKL_BALLOON_BLOCK_ORDER)
+/* LKL / PS5: GPU memory from guest RAM, the way amdgpu's GTT is system RAM (docs/PS5_GPU_BALLOON.md, "GTT mode").  The host offers this when the pages it asks for are the GPU's working memory,
+ * not a reserve the guest may refuse: (1) the allocations RECLAIM (__GFP_RETRY_MAYFAIL: page cache dropped, anonymous memory swapped out, no OOM kill, no reserves) instead of giving up after one
+ * pass (__GFP_NORETRY), which in a swap-bound guest inflated a few pages per 200 ms; (2) the pages come in aligned 16 KiB groups (the SDK's map unit) so every inflated page completes a group; (3)
+ * the pages stay counted in the guest's RAM (they are in use, as a GPU driver's pinned buffers are): MemFree and MemAvailable fall, MemTotal does not. */
+#define VIRTIO_BALLOON_F_LKL_GTT	21
+#define LKL_BALLOON_GROUP_ORDER		2
+#define LKL_BALLOON_GROUP_PAGES		(1u << LKL_BALLOON_GROUP_ORDER)
 /* Maximum number of (4k) pages to deflate on OOM notifications. */
 #define VIRTIO_BALLOON_OOM_NR_PAGES 256
 #define VIRTIO_BALLOON_OOM_NOTIFY_PRIORITY 80
@@ -64,6 +71,8 @@ struct virtio_balloon {
 	/* Max PFNs in one request (256, or 512 with F_LKL_RUNS) and the earliest time a failed 2 MiB allocation may be retried. */
 	unsigned int pfn_max;
 	unsigned long block_retry;
+	/* VIRTIO_BALLOON_F_LKL_GTT negotiated. */
+	bool gtt;
 	struct virtio_device *vdev;
 	struct virtqueue *inflate_vq, *deflate_vq, *stats_vq, *free_page_vq;
 
@@ -250,6 +259,12 @@ static void set_page_pfns(struct virtio_balloon *vb,
 					  page_to_balloon_pfn(page) + i);
 }
 
+/* The stock driver takes inflated pages out of the managed total unless it may deflate on OOM; in GTT mode they stay in it (they are used memory, not missing memory). */
+static bool balloon_uncounts_pages(struct virtio_balloon *vb)
+{
+	return !vb->gtt && !virtio_has_feature(vb->vdev, VIRTIO_BALLOON_F_DEFLATE_ON_OOM);
+}
+
 static unsigned int fill_balloon(struct virtio_balloon *vb, size_t num)
 {
 	unsigned int num_allocated_pages;
@@ -282,9 +297,27 @@ static unsigned int fill_balloon(struct virtio_balloon *vb, size_t num)
 		num_pfns += LKL_BALLOON_BLOCK_PAGES;
 	}
 
+	/* GTT mode: aligned 16 KiB groups, reclaiming (swap, page cache) when memory is short.  What cannot be had as a group is taken as single pages below. */
+	while (vb->gtt && VIRTIO_BALLOON_PAGES_PER_PAGE == 1 &&
+	       num - num_pfns >= LKL_BALLOON_GROUP_PAGES) {
+		struct page *group = alloc_pages(GFP_HIGHUSER_MOVABLE | __GFP_NOMEMALLOC |
+						 __GFP_RETRY_MAYFAIL | __GFP_NOWARN,
+						 LKL_BALLOON_GROUP_ORDER);
+		unsigned int i;
+
+		if (!group)
+			break;
+		split_page(group, LKL_BALLOON_GROUP_ORDER);
+		for (i = 0; i < LKL_BALLOON_GROUP_PAGES; i++)
+			balloon_page_push(&pages, group + i);
+		num_pfns += LKL_BALLOON_GROUP_PAGES;
+	}
+
 	for (; num_pfns < num;
 	     num_pfns += VIRTIO_BALLOON_PAGES_PER_PAGE) {
-		struct page *page = balloon_page_alloc();
+		struct page *page = vb->gtt ?
+			alloc_page(GFP_HIGHUSER_MOVABLE | __GFP_NOMEMALLOC | __GFP_RETRY_MAYFAIL | __GFP_NOWARN) :
+			balloon_page_alloc();
 
 		if (!page) {
 			dev_info_ratelimited(&vb->vdev->dev,
@@ -307,8 +340,7 @@ static unsigned int fill_balloon(struct virtio_balloon *vb, size_t num)
 
 		set_page_pfns(vb, vb->pfns + vb->num_pfns, page);
 		vb->num_pages += VIRTIO_BALLOON_PAGES_PER_PAGE;
-		if (!virtio_has_feature(vb->vdev,
-					VIRTIO_BALLOON_F_DEFLATE_ON_OOM))
+		if (balloon_uncounts_pages(vb))
 			adjust_managed_page_count(page, -1);
 		vb->num_pfns += VIRTIO_BALLOON_PAGES_PER_PAGE;
 	}
@@ -328,8 +360,7 @@ static void release_pages_balloon(struct virtio_balloon *vb,
 	struct page *page, *next;
 
 	list_for_each_entry_safe(page, next, pages, lru) {
-		if (!virtio_has_feature(vb->vdev,
-					VIRTIO_BALLOON_F_DEFLATE_ON_OOM))
+		if (balloon_uncounts_pages(vb))
 			adjust_managed_page_count(page, 1);
 		list_del(&page->lru);
 		put_page(page); /* balloon reference */
@@ -884,7 +915,7 @@ static int virtballoon_migratepage(struct balloon_dev_info *vb_dev_info,
 	  * managed page count when inflating, we have to fixup the count of
 	  * both involved zones.
 	  */
-	if (!virtio_has_feature(vb->vdev, VIRTIO_BALLOON_F_DEFLATE_ON_OOM) &&
+	if (balloon_uncounts_pages(vb) &&
 	    page_zone(page) != page_zone(newpage)) {
 		adjust_managed_page_count(page, 1);
 		adjust_managed_page_count(newpage, -1);
@@ -1003,6 +1034,9 @@ static int virtballoon_probe(struct virtio_device *vdev)
 	init_waitqueue_head(&vb->acked);
 	vb->vdev = vdev;
 	vb->pfn_max = virtio_has_feature(vdev, VIRTIO_BALLOON_F_LKL_RUNS) ? VIRTIO_BALLOON_ARRAY_PFNS_MAX : 256;
+	vb->gtt = virtio_has_feature(vdev, VIRTIO_BALLOON_F_LKL_GTT);
+	if (vb->gtt)
+		dev_info(&vdev->dev, "GTT mode: inflation reclaims (swap, page cache) and the pages stay counted as used RAM\n");
 
 	balloon_devinfo_init(&vb->vb_dev_info);
 
@@ -1237,6 +1271,7 @@ static unsigned int features[] = {
 	VIRTIO_BALLOON_F_PAGE_POISON,
 	VIRTIO_BALLOON_F_REPORTING,
 	VIRTIO_BALLOON_F_LKL_RUNS,
+	VIRTIO_BALLOON_F_LKL_GTT,
 };
 
 static struct virtio_driver virtio_balloon_driver = {

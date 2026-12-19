@@ -1,0 +1,22 @@
+--- a/drivers/virtio/virtio_balloon.c	2026-12-18 20:27:58.072197329 -0700
++++ b/drivers/virtio/virtio_balloon.c	2026-12-18 20:27:58.072197329 -0700
+@@ -41,6 +41,10 @@
+ #define VIRTIO_BALLOON_F_LKL_GTT	21
+ #define LKL_BALLOON_GROUP_ORDER		2
+ #define LKL_BALLOON_GROUP_PAGES		(1u << LKL_BALLOON_GROUP_ORDER)
++static bool gtt_test;
++module_param_named(gtt, gtt_test, bool, 0444);
++MODULE_PARM_DESC(gtt, "test build only: behave as if the host offered VIRTIO_BALLOON_F_LKL_GTT");
++
+ /* Maximum number of (4k) pages to deflate on OOM notifications. */
+ #define VIRTIO_BALLOON_OOM_NR_PAGES 256
+ #define VIRTIO_BALLOON_OOM_NOTIFY_PRIORITY 80
+@@ -1034,7 +1038,7 @@
+ 	init_waitqueue_head(&vb->acked);
+ 	vb->vdev = vdev;
+ 	vb->pfn_max = virtio_has_feature(vdev, VIRTIO_BALLOON_F_LKL_RUNS) ? VIRTIO_BALLOON_ARRAY_PFNS_MAX : 256;
+-	vb->gtt = virtio_has_feature(vdev, VIRTIO_BALLOON_F_LKL_GTT);
++	vb->gtt = gtt_test || virtio_has_feature(vdev, VIRTIO_BALLOON_F_LKL_GTT);
+ 	if (vb->gtt)
+ 		dev_info(&vdev->dev, "GTT mode: inflation reclaims (swap, page cache) and the pages stay counted as used RAM\n");
+ 

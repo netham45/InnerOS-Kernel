@@ -8,6 +8,7 @@ extern int lkl_printf(const char *fmt, ...);
 #define BALLOON_QUEUE_STATS   2
 #define BALLOON_MAX_PFNS      512u        /* 256 for a stock driver; 512 with F_RUNS (one 2 MiB block per request) */
 #define BALLOON_F_RUNS        20u         /* vendor: the guest inflates 2 MiB blocks and may send 512 PFNs (kernel/drivers/virtio/virtio_balloon.c) */
+#define BALLOON_F_GTT         21u         /* vendor: the guest's inflation is GPU memory (reclaims, counts as used RAM); see VIRTIO_BALLOON_F_LKL_GTT in the driver */
 #define BALLOON_F_STATS_VQ    1u
 #define BALLOON_STATS_MAX    32u
 #define BALLOON_STAT_BYTES   10u   /* virtio_balloon_stat: le16 tag, le64 value */
@@ -649,7 +650,7 @@ int lkl_dev_balloon_add(const struct lkl_balloon_owner *owner, u64 ram_frames, i
      * guest picks WHICH pages it deflates (newest first).  Ordinary deflate
      * stays asynchronous and waits for gpud's PUT; the guest's own protection
      * is the pressure policy of balloon_worker. */
-    b->dev.device_features = (1ull << BALLOON_F_STATS_VQ) | (1ull << BALLOON_F_RUNS);
+    b->dev.device_features = (1ull << BALLOON_F_STATS_VQ) | (1ull << BALLOON_F_RUNS) | (1ull << BALLOON_F_GTT);
     b->dev.config_data = b->config;
     b->dev.config_len = sizeof(b->config);
     b->dev.ops = &balloon_ops;

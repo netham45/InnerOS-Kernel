@@ -75,6 +75,8 @@ static void t_balloon_protocol(void)
     CHECK_EQ(d.id, 5);
     CHECK_EQ(mmio_w(&d, 0x014, 0), 0);
     CHECK((mmio_r(&d, 0x010) & (1u << 2)) == 0); /* no OOM-time synchronous deflation */
+    CHECK((mmio_r(&d, 0x010) & (1u << 20)) != 0); /* F_LKL_RUNS */
+    CHECK((mmio_r(&d, 0x010) & (1u << 21)) != 0); /* F_LKL_GTT: the guest's inflation is GPU memory (reclaims, counts as used RAM) */
     a.cmd = LKL_BALLOON_TARGET; a.target_pages = 12;
     CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
     CHECK_EQ(mmio_r(&d, 0x100), 12);
