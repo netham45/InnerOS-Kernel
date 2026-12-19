@@ -173,12 +173,19 @@ def build_fake_store(root):
         rows = [(100 + k, 'core', t0, t1, 10, 10, 0, 0, 1, 0, 0, 0, state),
                 (100 + k, 'comp', t0, t1, 10, 10, 0, 0, 1, 0, 0, 0, 'complete')]
         w.add_window((0, 100 + k), cols, rows)
-    w.set_series_table([(0, 'ps5: gpu sc window', '', 'frames', 'interval_value', '', 'unknown'),
-                        (1, 'ps5: gpipe win', '', 'ms', 'interval_value', 'ms', 'unknown'),
-                        (2, 'ps5: gpipe win', '', 'frames', 'interval_value', '', 'unknown')])
+    table = [(0, 'ps5: gpu sc window', '', 'frames', 'interval_value', '', 'unknown'),
+             (1, 'ps5: gpipe win', '', 'ms', 'interval_value', 'ms', 'unknown'),
+             (2, 'ps5: gpipe win', '', 'frames', 'interval_value', '', 'unknown')]
+    sysprof = [('ps5: sysprof stage', f) for f in ('acq', 'bind', 'import', 'prebody')] + [('ps5: sysprof stage2', f) for f in ('body', 'export', 'unbind', 'release')] + \
+              [('ps5: sysprof tail', f) for f in ('transport', 'wall', 'p50', 'p99')]
+    for i, (fam, field) in enumerate(sysprof):
+        table.append((3 + i, fam, 'nr=480', field, 'interval_value', 's', 'unknown'))
+    table.append((3 + len(sysprof), 'ps5: sysprof window', '', 'calls', 'interval_value', '', 'unknown'))
+    w.set_series_table(table)
     pts = []
     for i in range(1, 11):
         pts += [(0, i * 4 * NS, 240.0, 0), (1, i * 4 * NS, 4000.0, 0), (2, i * 4 * NS, 240.0, 0)]
+        pts += [(3 + j, i * 4 * NS, (j + 1) * 1e-7, 0) for j in range(len(sysprof))] + [(3 + len(sysprof), i * 4 * NS, 1_000_000.0, 0)]
     w.add_points(pts)
     w.add_events([(9 * NS, 'prefix', 'crash', 'guest-process', 'drkonqi coredump'),
                   (3 * NS, 'prefix', 'journal', 'guest-process', 'noise'),
@@ -238,6 +245,9 @@ class SyntheticTests(unittest.TestCase):
         self.assertIn('data:image/png;base64,', text)              # CPU heat strip
         self.assertIn('url(#hatch', text)                          # no-data hatching
         self.assertIn('guest scanout (gpu sc window frames)', text)
+        self.assertIn('syscall transport (sysprof)', text)         # the always-on syscall stage profile group
+        self.assertIn('syscall stages, all calls (mean per call)', text)
+        self.assertIn('syscall transport per call, all calls', text)
 
     def test_whole_session_report_and_overview_include_launch_and_session_end(self):
         spec = viewspec.default(FAKE_RUN, FAKE_SID, self.root)

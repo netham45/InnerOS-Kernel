@@ -1596,6 +1596,7 @@ long lkl_ext_user_syscall(struct lkl_external_task *handle,
 	u64 *step;
 	struct task_struct *held_task = NULL;
 	u64 held0 = 0;
+	int sysprof = 0;
 #if defined(LKL_PF) && LKL_PF
 	struct lkl_ext_acct_stamps *pf_stamps = NULL;
 #endif
@@ -1635,9 +1636,16 @@ long lkl_ext_user_syscall(struct lkl_external_task *handle,
 		lkl_cpu_acct_stage(current, LKL_CPU_ACCT_KEY_UNBIND, step[5]);
 		if (unlikely(READ_ONCE(sclat_on)) && step[4])
 			lkl_sclat_save(handle, step, !memcmp(current->comm, "sclat", 6));
+		sysprof = lkl_sysprof_syscall_hold(handle, regs->orig_rax & 0xffff, step);	/* always-on per-syscall stage profile (asm/sysprof.h): before the commit consumes the stamps */
 		lkl_cpu_acct_steps_commit(step, step[5]);
 	}
 	lkl_ext_user_end_acct(handle);
+	if (sysprof) {
+		struct lkl_ext_acct_stamps *released = lkl_external_task_acct_slot(handle);
+
+		if (released)			/* the stages only known after the lease release go to this task's next hold */
+			lkl_sysprof_syscall_released(handle, step[5], released->released_tsc, lkl_cpu_acct_tsc());
+	}
 #if defined(LKL_PF) && LKL_PF
 	if (pf_stamps && step) {
 		sys_pf_cycles(pf, LKL_PF_SYS_UNBIND, step[5], pf_stamps->released_tsc);

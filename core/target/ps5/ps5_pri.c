@@ -284,6 +284,9 @@ static struct { unsigned long long lent, ended, better, refused, borrowed, runni
 #define PS5_PRI_SITE_RELEASED 7         /* the token was just RELEASED (kernel lkl_cpu_release: every put and blocked put): the thread's own lend ends and its priority is the one its mapping gives it */
 static void ceiling_end(void *td, int leaked);
 static struct { unsigned long long sleeps, acquired, lent, ended, leaked, better, refused, borrowed, foreign, over, relent, leak_site[4]; } ce;
+/* Always on (two rdtsc per locked decision, nothing on the lock-free exits): TSC cycles of the thread-locked part of every acquire / sleep decision (`lock`: lock, read, lend or not, unlock) and of every lend's end (`end`:
+ * lock, unlend, unlock), count / sum / max.  `ps5: pri ceiling cycles` prices the per-syscall lend churn (the lend and its end are one pair per syscall entry of a guest endpoint). */
+static struct { unsigned long long lock_n, lock_cyc, lock_max, end_n, end_cyc, end_max; } cec;
 /* The first leaks, WHO they were (tid + comm + site): the next entry of a thread found its own lend still set.  Written by the leaking thread (slot claimed with an atomic add), printed by the stats snapshot. */
 #define CE_LEAKS 6
 static struct { int tid; unsigned char site, ok; char name[16]; } ce_leak[CE_LEAKS];
@@ -298,6 +301,7 @@ ceiling_sleep(int site)
     struct ps5_pri p;
 #ifdef LKL_SMP
     int relent = 0;
+    unsigned long long t0;
 #endif
 
     if (site == PS5_PRI_SITE_RELEASED) {
@@ -339,9 +343,22 @@ ceiling_sleep(int site)
     if (td == NULL)
         return;
 #endif
+    /* Redundant by construction, decided without the thread lock: a thread whose own priority is already the ceiling or better (one the kernel lent a better priority, the halt boost) is not lent and has nothing to
+     * end.  A lock-free read of its own priority; a kernel unlend that makes it worse a moment later is caught by the next acquisition (a thread that was not lent here has pri_slept 0) or the relent path above.
+     * (Compiled out with the rescue, whose `borrowed` accounting needs the lock.)  A re-acquire inside a hold the lend already covers left without a lock above (pri_slept & 4 and still at the ceiling). */
+#if LKL_PRI_RESCUE == 0
+#ifdef LKL_SMP
+    if (!relent)
+#endif
+    if (*(const volatile unsigned short *)((const volatile char *)td + PS5_TD_PRIORITY) <= (unsigned short)LKL_PRI_CEILING) {
+        __atomic_fetch_add(&ce.better, 1, __ATOMIC_RELAXED);
+        return;
+    }
+#endif
 #ifdef LKL_SMP
     /* The sampler may lend to a different token's holder concurrently.
      * Inspect and publish the lend under the same native thread lock. */
+    t0 = (unsigned long long)__builtin_ia32_rdtsc();
     ki->thread_lock_flags_(td, 0, "lkl", 0);
 #endif
 #if defined(LKL_SMP) && LKL_PRI_RESCUE != 0
@@ -402,6 +419,13 @@ ceiling_sleep(int site)
 #ifdef LKL_SMP
 unlock:
     ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+    {
+        const unsigned long long dt = (unsigned long long)__builtin_ia32_rdtsc() - t0;
+
+        __atomic_fetch_add(&cec.lock_n, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&cec.lock_cyc, dt, __ATOMIC_RELAXED);
+        max_cyc(&cec.lock_max, dt);
+    }
 #endif
 }
 
@@ -418,6 +442,9 @@ ceiling_end(void *td, int leaked)
     if (kt == NULL || !__atomic_load_n(&kt->pri_slept, __ATOMIC_ACQUIRE))
         return;
     {
+#ifdef LKL_SMP
+        const unsigned long long t0 = (unsigned long long)__builtin_ia32_rdtsc();
+#endif
         const unsigned site = __atomic_load_n(&kt->pri_slept, __ATOMIC_ACQUIRE) & 3u;
 
         ki->thread_lock_flags_(td, 0, "lkl", 0);
@@ -426,6 +453,13 @@ ceiling_end(void *td, int leaked)
             sched_unlend_fn(td, PS5_PRI_UNLEND_NONE);
         __atomic_store_n(&kt->pri_slept, 0u, __ATOMIC_RELEASE);
         ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
+        {
+            const unsigned long long dt = (unsigned long long)__builtin_ia32_rdtsc() - t0;
+
+            __atomic_fetch_add(&cec.end_n, 1, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&cec.end_cyc, dt, __ATOMIC_RELAXED);
+            max_cyc(&cec.end_max, dt);
+        }
 #else
         sched_unlend_fn(td, (unsigned)PS5_PRI_UNLEND_NONE);
         ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
@@ -460,6 +494,15 @@ ceiling_leaks_print(const char *tag)
         if (__atomic_load_n(&ce_leak[k].ok, __ATOMIC_ACQUIRE))
             lkl_printf("ps5: pri %sleak #%u tid=%d name=%s site=%u\n", tag, k + 1u, ce_leak[k].tid, ce_leak[k].name, (unsigned)ce_leak[k].site);
     }
+}
+
+static void
+ceiling_cycles_print(const char *tag)
+{
+    const unsigned long long ln = __atomic_load_n(&cec.lock_n, __ATOMIC_RELAXED), en = __atomic_load_n(&cec.end_n, __ATOMIC_RELAXED);
+
+    lkl_printf("ps5: pri %sceiling cycles lock_n=%llu lock_avg=%llu lock_max=%llu end_n=%llu end_avg=%llu end_max=%llu\n", tag, LU(ln), LU(ln ? __atomic_load_n(&cec.lock_cyc, __ATOMIC_RELAXED) / ln : 0),
+               LU(__atomic_load_n(&cec.lock_max, __ATOMIC_RELAXED)), LU(en), LU(en ? __atomic_load_n(&cec.end_cyc, __ATOMIC_RELAXED) / en : 0), LU(__atomic_load_n(&cec.end_max, __ATOMIC_RELAXED)));
 }
 #endif
 
@@ -1182,6 +1225,7 @@ ps5_pri_exit_dump(void)
     lkl_printf("ps5: pri exit ceiling to=%d sleeps=%llu lent=%llu ended=%llu leaked=%llu leak_by_site=%llu/%llu/%llu/%llu\n", (int)LKL_PRI_CEILING, LU(ce.sleeps), LU(ce.lent), LU(ce.ended), LU(ce.leaked),
                LU(ce.leak_site[0]), LU(ce.leak_site[1]), LU(ce.leak_site[2]), LU(ce.leak_site[3]));
     ceiling_leaks_print("exit ");
+    ceiling_cycles_print("exit ");
 #endif
 #if LKL_PRI_GUEST != 0
     lkl_printf("ps5: pri exit guest to=%d set=%llu worse=%llu refused=%llu rr=%llu rr_other=%llu\n", (int)LKL_PRI_GUEST, LU(gp.set), LU(gp.worse), LU(gp.refused), LU(gp.rr), LU(gp.rr_other));
@@ -1216,6 +1260,7 @@ ps5_pri_dump(void)
     lkl_printf("ps5: pri ceiling to=%d sleeps=%llu lent=%llu ended=%llu leaked=%llu better=%llu refused=%llu borrowed=%llu foreign=%llu leak_by_site=%llu/%llu/%llu/%llu\n", (int)LKL_PRI_CEILING, LU(ce.sleeps), LU(ce.lent), LU(ce.ended),
                LU(ce.leaked), LU(ce.better), LU(ce.refused), LU(ce.borrowed), LU(ce.foreign), LU(ce.leak_site[0]), LU(ce.leak_site[1]), LU(ce.leak_site[2]), LU(ce.leak_site[3]));
     lkl_printf("ps5: pri ceiling acquired=%llu over=%llu relent=%llu\n", LU(ce.acquired), LU(ce.over), LU(ce.relent));   /* acquisitions that lent (site 6); of the lends, `over` replaced a kernel lend worse than the ceiling, `relent` re-lent a holder whose lend the kernel had undone (not counted in lent/ended) */
+    ceiling_cycles_print("");
     ceiling_leaks_print("");
 #endif
 #if LKL_PRI_HALT_BOOST != 0

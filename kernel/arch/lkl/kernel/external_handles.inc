@@ -1346,6 +1346,13 @@ u64 *lkl_external_task_acct_steps_slot(struct lkl_external_task *handle)
 	return handle->acct_step;
 }
 
+struct lkl_sysprof_pending *lkl_external_task_sysprof_slot(struct lkl_external_task *handle)
+{
+	if (!handle || handle->magic != LKL_EXT_MAGIC)
+		return NULL;
+	return &handle->sysprof;
+}
+
 /*
  * TSC stamps of the last fused syscall or fault/resume entry made through
  * the handle: entry of the host call, lease held, lease about to be

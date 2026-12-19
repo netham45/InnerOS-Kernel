@@ -480,6 +480,45 @@ void lkl_cpu_acct_steps_commit(u64 *step, u64 release)
 	step[4] = 0;
 }
 
+/*
+ * Always-on per-syscall stage profile (asm/sysprof.h).  One table per lease token, written by the token's holder with plain adds (the hold's own commit runs just before it);
+ * lkl_sysprof_snapshot sums the tables lock-free, a snapshot may span one hold being added.
+ */
+static struct lkl_sysprof_row sysprof_rows[NR_CPUS][LKL_SYSPROF_ROWS];
+
+int lkl_sysprof_syscall_hold(struct lkl_external_task *task, u64 nr, const u64 *step)
+{
+	struct lkl_sysprof_pending *pending = lkl_external_task_sysprof_slot(task);
+	struct lkl_ext_acct_stamps *stamps = lkl_external_task_acct_slot(task);
+
+	if (!pending || !stamps || !step)
+		return 0;
+	return lkl_sysprof_hold(sysprof_rows[lkl_cpu_this()->id], pending, nr, step, stamps->enter_tsc, stamps->acquired_tsc);
+}
+
+void lkl_sysprof_syscall_released(struct lkl_external_task *task, u64 export_done, u64 release_begins, u64 returned)
+{
+	struct lkl_sysprof_pending *pending = lkl_external_task_sysprof_slot(task);
+
+	if (pending)
+		lkl_sysprof_released(pending, export_done, release_begins, returned);
+}
+
+int lkl_sysprof_snapshot(struct lkl_sysprof *out)
+{
+	unsigned int cpu, i;
+
+	if (!out)
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+	out->version = LKL_SYSPROF_VERSION;
+	out->rows = LKL_SYSPROF_ROWS;
+	for (cpu = 0; cpu < NR_CPUS; cpu++)
+		for (i = 0; i < LKL_SYSPROF_ROWS; i++)
+			lkl_sysprof_sum(&out->row[i], &sysprof_rows[cpu][i]);
+	return 0;
+}
+
 
 /*
  * Called by the lease owner right after an entry point takes the lease:
@@ -744,6 +783,41 @@ int lkl_cpu_acct_syscall_steps(struct lkl_cpu_acct_steps *out)
 	/* Lock-free: a snapshot may span one hold being committed. */
 	for (i = 0; i < sizeof(*out) / sizeof(u64); i++)
 		dst[i] = READ_ONCE(src[i]);
+	return 0;
+}
+
+/* Always-on per-syscall stage profile (asm/sysprof.h): the single token's table, plain adds under the lease. */
+static struct lkl_sysprof_row sysprof_rows_up[LKL_SYSPROF_ROWS];
+
+int lkl_sysprof_syscall_hold(struct lkl_external_task *task, u64 nr, const u64 *step)
+{
+	struct lkl_sysprof_pending *pending = lkl_external_task_sysprof_slot(task);
+	struct lkl_ext_acct_stamps *stamps = lkl_external_task_acct_slot(task);
+
+	if (!pending || !stamps || !step)
+		return 0;
+	return lkl_sysprof_hold(sysprof_rows_up, pending, nr, step, stamps->enter_tsc, stamps->acquired_tsc);
+}
+
+void lkl_sysprof_syscall_released(struct lkl_external_task *task, u64 export_done, u64 release_begins, u64 returned)
+{
+	struct lkl_sysprof_pending *pending = lkl_external_task_sysprof_slot(task);
+
+	if (pending)
+		lkl_sysprof_released(pending, export_done, release_begins, returned);
+}
+
+int lkl_sysprof_snapshot(struct lkl_sysprof *out)
+{
+	unsigned int i;
+
+	if (!out)
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+	out->version = LKL_SYSPROF_VERSION;
+	out->rows = LKL_SYSPROF_ROWS;
+	for (i = 0; i < LKL_SYSPROF_ROWS; i++)
+		lkl_sysprof_sum(&out->row[i], &sysprof_rows_up[i]);
 	return 0;
 }
 

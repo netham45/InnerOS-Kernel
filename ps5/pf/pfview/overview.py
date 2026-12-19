@@ -21,7 +21,7 @@ import math
 import os
 from collections import defaultdict
 
-from . import viewspec
+from . import syscall_names, viewspec
 from .aggregate import NS, NOISE_CLASSES, STATE_COMPLETE, Agg, SeriesSet, clip_pieces
 from .store import Store
 from .svg import PALETTE, Svg, colormap, nice_step, png_rgba
@@ -255,6 +255,47 @@ def _S(ctx, family, field, key=None):
     return ctx.S.find(family, field, key)
 
 
+SYSPROF = 'ps5: sysprof '
+SYSPROF_STAGES = (('acq', 'stage'), ('bind', 'stage'), ('import', 'stage'), ('prebody', 'stage'), ('body', 'stage2'), ('export', 'stage2'), ('unbind', 'stage2'), ('release', 'stage2'))
+SYSPROF_HEAVY = (0, 1, 7, 9, 11, 16, 17, 18, 24, 35, 46, 47, 202, 228, 230, 232, 233, 257, 271, 281, 293, 479)   # the syscalls that usually dominate; each is drawn only when the session has it
+SYSPROF_RANKS = 3
+US = 1e6
+
+
+def sysprof_rows(S, s_gauge):
+    """The always-on per-syscall stage profile (`ps5: sysprof`, core ps5_prof.c dump_sysprof; kernel asm/sysprof.h) and the real-time lend cost (`ps5: pri ceiling cycles`): where the transport
+    time of a guest syscall goes, per window.  Stage means are TSC cycles per call converted to us; nr=480 is every syscall together, 479 every number above 478.  acq includes the lend (680), release the
+    unlend; transport = bind + import + prebody + export + unbind (everything of the call that is not the Linux body); wall = the vec span of the call (so wall minus the stages is the trap and vec
+    pre/post); p50 / p99 are the upper bounds of their histogram bucket (a power of two of cycles), so they read up to 2x high."""
+    rows = []
+    if S.find(SYSPROF + 'tail', 'transport', 'nr=480'):
+        rows.append(Row('syscall stages, all calls (mean per call)', 'us', [s_gauge(st, SYSPROF + fam, [st], US, key='nr=480') for st, fam in SYSPROF_STAGES]))
+        rows.append(Row('syscall transport per call, all calls', 'us', [s_gauge(f, SYSPROF + 'tail', [f], US, key='nr=480') for f in ('transport', 'wall', 'p50', 'p99')]))
+        rows.append(Row('syscalls counted per window', 'calls', [s_gauge('calls', SYSPROF + 'window', ['calls'])]))
+        present = set(S.keys(SYSPROF + 'tail', 'transport'))
+        heavy = [nr for nr in SYSPROF_HEAVY if f'nr={nr}' in present]
+        if heavy:
+            rows.append(Row('transport per call by syscall', 'us',
+                            [s_gauge(syscall_names.name(nr), SYSPROF + 'tail', ['transport'], US, key=f'nr={nr}') for nr in heavy]))
+            rows.append(Row('share of all transport by syscall', '%',
+                            [s_gauge(syscall_names.name(nr), SYSPROF + 'call', ['share'], 0.1, key=f'nr={nr}') for nr in heavy]))
+        keys = [k for k in S.keys(SYSPROF + 'call', 'share') if k != 'nr=480']
+        sids = [s for k in keys for s in S.find(SYSPROF + 'call', 'share', k)]
+        if sids:
+            rows.append(Row('share of all transport: largest three syscalls', '%',
+                            [Trace(f'#{r + 1}', lambda c, sids=sids, r=r: rank_pieces([list(zip(*c.S.points(s))) for s in sids], r, 0.1), 'series', None, sids)
+                             for r in range(SYSPROF_RANKS)]))
+            rows.append(Row('syscall number of the largest transport share', 'nr',
+                            [Trace('largest', lambda c, keys=keys: top_id_pieces({int(k[3:]): list(zip(*c.S.points(S.find(SYSPROF + 'call', 'share', k)[0]))) for k in keys}),
+                                   'series', None, sids)]))
+    if S.find('ps5: pri ceiling cycles', 'lock_avg'):
+        rows.append(Row('real-time lend: thread-locked decision / end (mean)', 'us',
+                        [s_gauge('lend decision', 'ps5: pri ceiling cycles', ['lock_avg'], US), s_gauge('lend end', 'ps5: pri ceiling cycles', ['end_avg'], US)]))
+        rows.append(Row('real-time lend: thread-locked decision / end (max)', 'us',
+                        [s_gauge('lend decision', 'ps5: pri ceiling cycles', ['lock_max'], US), s_gauge('lend end', 'ps5: pri ceiling cycles', ['end_max'], US)]))
+    return rows
+
+
 def catalogue(ctx):
     """[(group title, [Row])] built from the session's series table; builders run after the points are loaded."""
     S, agg = ctx.S, ctx.agg
@@ -376,7 +417,9 @@ def catalogue(ctx):
     heap = host_heap_rows(agg, S, s_gauge)
     jbd2 = [Row('jbd2 transactions', '/s',
                 [s_rate('transactions', 'guest-sample', ['transactions'], key=lambda k: k.startswith('/proc/fs/jbd2/'))])]
-    return [('lease', lease), ('projection ops', proj), ('gpu queue / fence latency', gpu),
+    sysprof = sysprof_rows(S, s_gauge)
+    return [('lease', lease)] + ([('syscall transport (sysprof)', sysprof)] if sysprof else []) + \
+           [('projection ops', proj), ('gpu queue / fence latency', gpu),
             ('gpud venus ring and lanes', ring), ('blk', blk), ('network', net), ('memory / PSI', mem)] + \
            ([('host heap', heap)] if heap else []) + [('jbd2', jbd2)]
 

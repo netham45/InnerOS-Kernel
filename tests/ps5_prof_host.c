@@ -235,6 +235,26 @@ int lkl_cpu_acct_syscall_steps(struct k_steps *o)
     for (c = 0; c < 2; c++) { o->count[c] = 123456789ull * (c + 1) * big; for (i = 0; i < ST_STEPS; i++) o->cycles[c][i] = o->count[c] * (100 + i * 50); }
     return 0;
 }
+int lkl_sysprof_snapshot(struct k_sysprof *o)
+{
+    static const unsigned rows[] = { 0, 1, 2, 3, 9, 12, 202, 230, 231, 232, 233, 479 };    /* a dozen busy rows: more than the report's top eight, the last row is the overflow row */
+    unsigned r, i, b;
+
+    memset(o, 0, sizeof(*o));
+    o->version = 1;
+    o->rows = SP_ROWS;
+    for (r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
+        struct sp_row *w = &o->row[rows[r]];
+
+        w->n = 1000000ull * (r + 1) * big;
+        for (i = 0; i < SP_STAGES; i++)
+            w->cyc[i] = w->n * (50 + 10 * i + 7 * r);
+        w->max = 987654321ull * big;
+        for (b = 0; b < SP_HIST; b++)
+            w->hist[b] = (lkl_u32)(w->n / SP_HIST);           /* every bucket non-empty: the longest report */
+    }
+    return 0;
+}
 int lkl_bind_why_snapshot(struct k_bindwhy *o)
 {
     memset(o, 0, sizeof(*o));
@@ -448,7 +468,7 @@ int main(void)
         printf("dump pass %d: %d records, %ld ring entries, longest line %d\n", pass, records, ring_entries, longest);
         CHECK(partial == 0 && longest < 199);
         CHECK(records > 10 && records <= 180);                                       /* + the ft / mw lines (stubbed here, ~40 real) stays within ~160 lines per 15 s dump */
-        CHECK(ring_entries <= 220);                                                 /* a dump + a window per 60 s = at most 4 * 112 + 26 entries per minute, far below the 2048 of the ring */
+        CHECK(ring_entries <= 240);                                                 /* a dump per 15 s at most 240 entries (worst-case counters; the sysprof report is about 40 of them) = 960 + a window's 26 per minute, under half of the 2048 of the ring */
         if (pass == 0) {   /* exact lines of the bind switch-count histogram (big == 1 in the first dump) */
             const char *l0 = strstr(ring, "ps5: bind nsw=1 n=6000000 mean cycles: tot=2500 valid=6000000 jb=250 pick=750 sw=450\n");
             const char *l1 = strstr(ring, "ps5: bind nsw=2 n=800000 mean cycles: tot=20000 valid=400000 jb=12000 pick=800 sw=900\n");
@@ -469,6 +489,15 @@ int main(void)
             CHECK(strstr(ring, "ps5: bind mid -=0 plasmashell=11 -=0 -=0\n") != NULL);
             CHECK(strstr(ring, "ps5: bind nsw=3 ") == NULL);                              /* an empty bucket prints nothing */
             CHECK(l0 != NULL && l1 != NULL && l3 != NULL && l4 != NULL && l0 < l1 && l1 < l3 && l3 < l4);
+            /* the always-on per-syscall stage report: the window header, the top five rows by transport (the overflow row 479 first, rows 12 and below ranked out), the all-calls row 480, the packed histogram */
+            CHECK(strstr(ring, "ps5: sysprof window seq=1 ms=0 calls=78000000\n") != NULL);
+            CHECK(strstr(ring, "ps5: sysprof call nr=480 n=78000000 share=1000\n") != NULL);
+            CHECK(strstr(ring, "ps5: sysprof call nr=479 n=12000000 share=") != NULL && strstr(ring, "ps5: sysprof call nr=233 n=11000000 share=") != NULL);
+            CHECK(strstr(ring, "ps5: sysprof stage nr=479 acq=127 bind=137 import=147 prebody=157\n") != NULL);
+            CHECK(strstr(ring, "ps5: sysprof stage2 nr=479 body=167 export=177 unbind=187 release=197\n") != NULL);
+            CHECK(strstr(ring, "ps5: sysprof tail nr=479 transport=805 wall=") != NULL && strstr(ring, " p50=262144 p99=1073741824 max=987654321\n") != NULL);
+            CHECK(strstr(ring, "ps5: sysprof call nr=230 ") != NULL && strstr(ring, "ps5: sysprof call nr=202 ") == NULL && strstr(ring, "ps5: sysprof call nr=3 ") == NULL);
+            CHECK(strstr(ring, "ps5: sysprof hist b=0 n=3249996/3249996/3249996/3249996/3249996/3249996\n") != NULL && strstr(ring, "ps5: sysprof hist b=18 n=3249996/3249996/3249996/3249996/3249996/3249996\n") != NULL);
         }
     }
     CHECK(strstr(ring, "ps5: runs n/ms by key (window): ") != NULL && strstr(ring, "ps5: runsb n/ms") != NULL && strstr(ring, "ps5: runs2 n/ms fault=") != NULL && strstr(ring, "ps5: runs3 n/ms bind=") != NULL);

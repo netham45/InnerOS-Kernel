@@ -253,3 +253,46 @@ Cost when off: one relaxed load per syscall in `lkl_dispatch` and three plain st
 ping-pong).  PS5 hwgl8i, before and during a black vkcube: 0 lost in all four variants, so a lost futex wake is not the vkcube mechanism.
 
 `ps5: bind whoc lkl= kworker= ksoftirqd= idle_host= rcu= other=` counts the switching binds exactly by comm class; the `bind who` space-saving table inherits the evicted minimum, so a flat tail in it (all entries within a few percent) is the inherited floor and carries no information.
+
+## 13. Always-on per-syscall stage profile (`ps5: sysprof`)
+
+Question it answers: where does the ~1.5 us of transport per syscall (section 8.3) go, per syscall number, over a whole session, not just inside a pf window.  Always on in every PS5 build (no knob): a few TSC reads and plain adds
+per syscall under the lease, nothing on the lease-free paths.
+
+**Stages** (TSC cycles; stamps are the ones `ps5: steps` uses plus the acquire / release stamps of `lkl_ext_acct_stamps`):
+
+| stage | from -> to | what is in it |
+|---|---|---|
+| `acq` | enter -> lease acquired | the real-time lend (site 6, `ps5: pri ceiling cycles lock_*`) and the wait for the lease |
+| `bind` | acquired -> bound | `switch_to_host_task` (path 0 same task; path 1 switch from a parked task, section 9) |
+| `import` | bound -> imported | the user register frame / `lkl_vec_regs_to_pt_regs` |
+| `prebody` | imported -> body entered | syscall-table dispatch glue up to the Linux function |
+| `body` | body entered -> body returned | the Linux syscall itself |
+| `export` | body returned -> export done | result and registers back to the Sony thread's frame (the commit hands the lease over here) |
+| `unbind` | after the commit | `lkl_ext_user_end_acct`: unbind when the bind was not released by the commit (0 on the PS5: the commit passes `release=step[5]`) |
+| `release` | release begin -> lease released | the unlend (site 7, `ps5: pri ceiling cycles end_*`) and the lease release |
+
+`transport` = bind + import + prebody + export + unbind (what a syscall costs that is not its Linux body, lease wait excluded).  `unbind` and `release` are known only after the call returns, so they are parked in the task
+(`struct lkl_sysprof_pending`) and added by the same task's next hold to the row of the call they belong to.  A hold whose body never returned (exit, a rejected call) is not counted.
+
+**Tables** (kernel `asm/sysprof.h`, `cpu_snapshots.inc`): one row per syscall number 0..478 (row 479 = every number above), kept per lease token so the update is a plain add under the lease: `n`, eight stage sums, the largest
+transport of one call, and a histogram of the transport of every call (bucket 0 < 128 cycles, bucket b in [2^(6+b), 2^(7+b)), 24 buckets).  `lkl_sysprof_snapshot` sums the tokens (a snapshot is a few torn reads, which is
+fine for a profile; counters only grow).
+
+**Report** (`ps5_prof.c dump_sysprof`, once per stats period, window = difference of two snapshots, MEAN cycles per call; only when the window had calls):
+
+```
+ps5: sysprof window seq= ms= calls=
+ps5: sysprof call nr= n= share=                       share = per mille of the window's transport (480 = all calls: 1000)
+ps5: sysprof stage nr= acq= bind= import= prebody=
+ps5: sysprof stage2 nr= body= export= unbind= release=
+ps5: sysprof tail nr= transport= wall= p50= p99= max=  wall = the vec span (`ps5: sys`: dispatch entry -> return to user mode), p50 / p99 = upper bound of the bucket, max = since boot
+ps5: sysprof hist b=<first bucket> n=<6 buckets>       four lines, all calls
+```
+
+`nr=480` is every syscall of the window, then the top 5 syscalls by their window transport sum.  `wall` minus the stages is what the kernel stages do not cover: the Sony trap, the vec pre/post and the return.  The lend / unlend
+cost is inside `acq` / `release` and priced separately by `ps5: pri ceiling cycles lock_n= lock_avg= lock_max= end_n= end_avg= end_max=` (the thread-locked part only; the lock-free exits cost nothing measurable).
+
+pfview: group "syscall transport (sysprof)" in the overview (stages, transport / wall / p50 / p99, the heavy syscalls by name, the largest three shares and the number of the largest, the lend cost); syscall names
+from `pfview/syscall_names.py`.  Tests: `tests/lkl_sysprof_host.py` (the kernel header and its byte-for-byte mirror), `tests/ps5_prof_host.py` (the report, line lengths with worst-case counters), `tests/pfview_sysprof.py`,
+`tests/pfview_overview.py`.  The kernel .inc and `entry.c` hooks were compile-checked (UP and SMP, no errors from the new code) against a cached kernel tree; they have not run in a VM or on the console.

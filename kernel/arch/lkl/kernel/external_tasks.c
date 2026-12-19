@@ -320,6 +320,8 @@ struct lkl_external_task {
 	/* TSC step stamps of the last fused/plain syscall hold, see
 	 * lkl_cpu_acct_steps_commit(). Written under the CPU lease. */
 	u64 acct_step[LKL_CPU_ACCT_STEP_STAMPS];
+	/* Always-on per-syscall stage profile (asm/sysprof.h): the stages of the last hold that are only known after the lease release, added to the call's row by this task's next hold. */
+	struct lkl_sysprof_pending sysprof;
 	/* Copy of acct_step of the last syscall of a task named "sclat" (docs/PS5_SYSCALL_TIMING.md), taken before the commit clears it; read once by the core's per-stage recorder. */
 	u64 sclat_step[LKL_CPU_ACCT_STEP_STAMPS];
 	u64 sclat_held_ns;

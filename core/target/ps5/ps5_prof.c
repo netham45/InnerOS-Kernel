@@ -75,6 +75,7 @@ extern int lkl_cpu_acct_irqs_snapshot(struct k_irq_timer *out);
 extern int lkl_wq_acct_snapshot(struct k_wq *out);
 extern int lkl_cpu_acct_switch_steps(struct k_switch *out);
 extern int lkl_cpu_acct_syscall_steps(struct k_steps *out);
+extern int lkl_sysprof_snapshot(struct k_sysprof *out);
 extern int lkl_bind_why_snapshot(struct k_bindwhy *out);
 extern int lkl_swtrace_snapshot(struct k_swtrace *out);
 extern void lkl_proc_ept_probe(struct lkl_ept_probe *out);
@@ -1080,6 +1081,124 @@ static void dump_fastfutex(void)
                LU(f.nonempty), LU(f.policy), LU(f.acct), LU(f.args));
 }
 
+/*
+ * Always-on per-syscall stage profile (kernel asm/sysprof.h, `ps5: sysprof`): the difference of two snapshots of the per-syscall stage table, once per stats period, as window MEANS in TSC cycles per call for
+ * the top SP_TOP syscalls by transport cost (bind + import + prebody + export + unbind) and for every syscall together (nr=480).  Per syscall, four lines (each shorter than the log's 200 bytes with
+ * worst-case counters): call (n, share of the window's transport in per mille), stage (acq bind import prebody), stage2 (body export unbind release), tail (transport, wall, p50 / p99 of the transport
+ * histogram as its bucket's upper bound, max since boot).  wall = the vec span of the call (dispatch entry -> return to user mode, `ps5: sys`), so wall minus the stages is the vec pre/post and what the
+ * kernel stages do not cover.  Then the histogram of all calls (`hist`, four lines of six buckets: b = the first bucket, n = the calls per bucket, bucket b's upper bound is 2^(7+b) cycles).  acq includes the
+ * real-time lend (`ps5: pri ceiling cycles`), release the unlend.
+ */
+#define SP_TOP 5u
+#define SP_ALL SP_ROWS
+static struct k_sysprof sp_cur, sp_prev;
+static lkl_u64 sp_wall_prev[SP_ROWS], sp_wn_prev[SP_ROWS], sp_seq, sp_last_ns;
+
+/* The upper bound, in cycles, of the bucket that holds the num/den quantile of a histogram of @total calls. */
+static lkl_u64 sp_quantile(const lkl_u32 *h, lkl_u64 total, lkl_u32 num, lkl_u32 den)
+{
+    lkl_u64 want = (total * num + den - 1) / den, acc = 0;
+    lkl_u32 b;
+
+    if (total == 0)
+        return 0;
+    for (b = 0; b < SP_HIST; b++) {
+        acc += h[b];
+        if (acc >= want)
+            return (lkl_u64)1 << (7 + b);
+    }
+    return (lkl_u64)1 << (7 + SP_HIST - 1);
+}
+
+static lkl_u64 sp_transport(const lkl_u64 *c)
+{
+    return c[1] + c[2] + c[3] + c[5] + c[6];                /* bind import prebody export unbind */
+}
+
+static void sp_row_lines(lkl_u32 id, lkl_u64 n, const lkl_u64 *c, const lkl_u32 *h, lkl_u64 max, lkl_u64 wall, lkl_u64 wn, lkl_u64 share)
+{
+    lkl_printf("ps5: sysprof call nr=%u n=%llu share=%llu\n", id, LU(n), LU(share));
+    lkl_printf("ps5: sysprof stage nr=%u acq=%llu bind=%llu import=%llu prebody=%llu\n", id, LU(c[0] / n), LU(c[1] / n), LU(c[2] / n), LU(c[3] / n));
+    lkl_printf("ps5: sysprof stage2 nr=%u body=%llu export=%llu unbind=%llu release=%llu\n", id, LU(c[4] / n), LU(c[5] / n), LU(c[6] / n), LU(c[7] / n));
+    lkl_printf("ps5: sysprof tail nr=%u transport=%llu wall=%llu p50=%llu p99=%llu max=%llu\n", id, LU(sp_transport(c) / n), LU(wn ? wall / wn : 0), LU(sp_quantile(h, n, 50, 100)),
+               LU(sp_quantile(h, n, 99, 100)), LU(max));
+}
+
+static void dump_sysprof(void)
+{
+    lkl_u32 top[SP_TOP], hall[SP_HIST], i, j, k, m, b;
+    lkl_u64 val[SP_TOP], call[SP_STAGES], n_all = 0, tr_all = 0, wall_all = 0, wn_all = 0, max_all = 0, ms = 0;
+
+    if (lkl_sysprof_snapshot(&sp_cur) != 0 || sp_cur.version != 1 || sp_cur.rows != SP_ROWS)
+        return;
+    for (k = 0; k < SP_TOP; k++)
+        top[k] = SP_ROWS, val[k] = 0;
+    for (j = 0; j < SP_STAGES; j++)
+        call[j] = 0;
+    for (b = 0; b < SP_HIST; b++)
+        hall[b] = 0;
+    for (i = 0; i < SP_ROWS; i++) {
+        const struct sp_row *c = &sp_cur.row[i], *p = &sp_prev.row[i];
+        lkl_u64 tr = 0;
+
+        if (c->n <= p->n)
+            continue;
+        n_all += c->n - p->n;
+        for (j = 0; j < SP_STAGES; j++)
+            call[j] += c->cyc[j] - p->cyc[j];
+        for (b = 0; b < SP_HIST; b++)
+            hall[b] += c->hist[b] - p->hist[b];
+        if (c->max > max_all)
+            max_all = c->max;
+        tr = sp_transport(c->cyc) - sp_transport(p->cyc);
+        tr_all += tr;
+        for (k = 0; k < SP_TOP; k++)
+            if (tr > val[k])
+                break;
+        if (k == SP_TOP)
+            continue;
+        for (m = SP_TOP - 1; m > k; m--)
+            top[m] = top[m - 1], val[m] = val[m - 1];
+        top[k] = i;
+        val[k] = tr;
+    }
+    for (i = 0; i < SP_ROWS && i < LKL_VEC_SYS_ROWS; i++) {      /* the vec span of the same calls: its own count and wall, differenced here */
+        wall_all += ss.row[i].wall - sp_wall_prev[i];
+        wn_all += ss.row[i].n - sp_wn_prev[i];
+    }
+    if (n_all) {
+        if (sp_last_ns)
+            ms = (P.last_dump_ns - sp_last_ns) / 1000000ull;
+        lkl_printf("ps5: sysprof window seq=%llu ms=%llu calls=%llu\n", LU(++sp_seq), LU(ms), LU(n_all));
+        sp_row_lines(SP_ALL, n_all, call, hall, max_all, wall_all, wn_all, 1000);
+        for (k = 0; k < SP_TOP; k++) {
+            const struct sp_row *c = &sp_cur.row[top[k] < SP_ROWS ? top[k] : 0], *p = &sp_prev.row[top[k] < SP_ROWS ? top[k] : 0];
+            lkl_u64 rc[SP_STAGES], wall = 0, wn = 0;
+            lkl_u32 rh[SP_HIST];
+
+            if (top[k] >= SP_ROWS)
+                break;
+            for (j = 0; j < SP_STAGES; j++)
+                rc[j] = c->cyc[j] - p->cyc[j];
+            for (b = 0; b < SP_HIST; b++)
+                rh[b] = c->hist[b] - p->hist[b];
+            if (top[k] < LKL_VEC_SYS_ROWS) {
+                wall = ss.row[top[k]].wall - sp_wall_prev[top[k]];
+                wn = ss.row[top[k]].n - sp_wn_prev[top[k]];
+            }
+            sp_row_lines(top[k], c->n - p->n, rc, rh, c->max, wall, wn, tr_all ? val[k] * 1000 / tr_all : 0);
+        }
+        for (b = 0; b < SP_HIST; b += 6)
+            lkl_printf("ps5: sysprof hist b=%u n=%llu/%llu/%llu/%llu/%llu/%llu\n", b, LU(hall[b]), LU(hall[b + 1]), LU(hall[b + 2]), LU(hall[b + 3]), LU(hall[b + 4]), LU(hall[b + 5]));
+    }
+    sp_last_ns = P.last_dump_ns;
+    for (i = 0; i < SP_ROWS && i < LKL_VEC_SYS_ROWS; i++) {
+        sp_wall_prev[i] = ss.row[i].wall;
+        sp_wn_prev[i] = ss.row[i].n;
+    }
+    copy_words(&sp_prev, &sp_cur, sizeof(sp_cur));
+}
+
 /* Everything the sampler prints besides the window lines; the caller is the sampler thread. */
 void ps5_prof_dump(void)
 {
@@ -1091,6 +1210,7 @@ void ps5_prof_dump(void)
     dump_runs();
     dump_idle();
     dump_bind();
+    dump_sysprof();
     dump_swtrace();
     dump_ept();
     dump_sclat();

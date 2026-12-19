@@ -68,5 +68,13 @@ _Static_assert(sizeof(struct smp_ent) == 8 + 8 * SMP_DEPTH + 8 + 16 && sizeof(st
 #define PH_EXIT_REACQ 87u
 struct k_phases { lkl_u64 version, count[PH_SLOTS], wall_tsc[PH_SLOTS], off_tsc[PH_SLOTS], max_tsc[PH_SLOTS], max_aux[PH_SLOTS], aux_sum[PH_SLOTS]; };
 _Static_assert(sizeof(struct k_phases) == 8 + 6 * 8 * PH_SLOTS, "phases mirror");
+/* Mirror of struct lkl_sysprof (kernel/arch/lkl/include/asm/sysprof.h): the always-on per-syscall stage profile summed over the lease tokens.  Stage order: acquire, bind, import, prebody, body,
+ * export, unbind, release (TSC cycles); hist = log2 buckets of the transport total (bucket b upper bound 2^(7+b) cycles).  tests/lkl_sysprof_host.c checks the two layouts against each other. */
+#define SP_ROWS 480
+#define SP_STAGES 8
+#define SP_HIST 24
+struct sp_row { lkl_u64 n, cyc[SP_STAGES], max; lkl_u32 hist[SP_HIST]; };
+struct k_sysprof { lkl_u64 version, rows; struct sp_row row[SP_ROWS]; };
+_Static_assert(sizeof(struct sp_row) == 8 + 8 * SP_STAGES + 8 + 4 * SP_HIST && sizeof(struct k_sysprof) == 16 + SP_ROWS * sizeof(struct sp_row), "sysprof mirror");
 
 #endif /* PS5_KMIRROR_H */

@@ -3,6 +3,7 @@
 #define _ASM_LKL_CPU_ACCT_H
 
 #include <linux/types.h>
+#include <asm/sysprof.h>
 
 /*
  * Always-on CPU-lease and process-lifecycle accounting.  Cumulative TSC
@@ -162,6 +163,13 @@ void lkl_sclat_done(struct lkl_external_task *task, u64 held_ns);	/* after the l
 /* Caller holds the lease; consumes @step (clears [4]).  No-op when no body ran. */
 void lkl_cpu_acct_steps_commit(u64 *step, u64 release);
 int lkl_cpu_acct_syscall_steps(struct lkl_cpu_acct_steps *out);
+
+/* Always-on per-syscall stage profile (asm/sysprof.h).  lkl_sysprof_syscall_hold: the lease is held, before the commit consumes the stamps; returns 1 when the call was counted.
+ * lkl_sysprof_syscall_released: after the lease release, the two stages only known then (kept in the handle for the task's next hold).  lkl_sysprof_snapshot: sums the tokens' tables. */
+struct lkl_sysprof_pending *lkl_external_task_sysprof_slot(struct lkl_external_task *task);
+int lkl_sysprof_syscall_hold(struct lkl_external_task *task, u64 nr, const u64 *step);
+void lkl_sysprof_syscall_released(struct lkl_external_task *task, u64 export_done, u64 release_begins, u64 returned);
+int lkl_sysprof_snapshot(struct lkl_sysprof *out);
 
 /*
  * switch_to_host_task() accounting (every caller; the lease is held):

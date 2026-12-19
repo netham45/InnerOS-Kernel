@@ -321,6 +321,15 @@ ps5: sirq n/ms/max_us | prof15 | | *=[n:c,ms:c:ms,max_us:g:us]
 ps5: runs2 n/ms | prof15 | | fault=[n:i,ms:i:ms] extother=[n:i,ms:i:ms] kthread=[n:i,ms:i:ms] idle=[n:i,ms:i:ms]
 ps5: runs3 n/ms | prof15 | | bind=[n:i,ms:i:ms] import=[n:i,ms:i:ms] export=[n:i,ms:i:ms] unbind=[n:i,ms:i:ms]
 ps5: wq overflow | prof15 | | run:g rows:g
+# core/target/ps5/ps5_prof.c dump_sysprof (always-on per-syscall stage profile, kernel asm/sysprof.h): window means in TSC cycles per call, key nr = the syscall number (480 = all calls); printed when the window had calls
+ps5: sysprof window | prof15c | interval=ms | seq:g ms:i:ms calls:i
+ps5: sysprof call | prof15c | key=nr | n:i share:i
+ps5: sysprof stage | prof15c | key=nr | acq:i:cyc bind:i:cyc import:i:cyc prebody:i:cyc
+ps5: sysprof stage2 | prof15c | key=nr | body:i:cyc export:i:cyc unbind:i:cyc release:i:cyc
+ps5: sysprof tail | prof15c | key=nr | transport:i:cyc wall:i:cyc p50:i:cyc p99:i:cyc max:g:cyc
+ps5: sysprof hist | prof15c | key=b | n=[b0:h:calls,b1:h:calls,b2:h:calls,b3:h:calls,b4:h:calls,b5:h:calls]
+# core/target/ps5/ps5_pri.c ceiling_cycles_print: cycles of the thread-locked part of the real-time lend decision and of the lend's end (cumulative since BOOT)
+ps5: pri ceiling cycles | prof15 | | lock_n:c lock_avg:g:cyc lock_max:g:cyc end_n:c end_avg:g:cyc end_max:g:cyc
 ps5: wakewd ok | wakewd10 | | scans:c passes:c armed:g max_age_ms:g:ms ev:c deferred:c word:c timer:c mutex:c owed:c granted:c
 # core/target/ps5/ps5_prof.c dump_futex / dump_fastfutex (guest futex counters, cumulative since BOOT; group lines printed once the group has calls, cells are n/avg_us/max_us)
 ps5: fx wake | prof15c | | n:c *=[n:c,avg_us:g:us,max_us:g:us]
