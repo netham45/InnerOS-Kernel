@@ -348,6 +348,8 @@ class Qualification:
             'thrash': ('systemd_service_proof', 'hello'),
             'blkprobe': ('systemd_service_proof', 'hello'),
             'vmastorm': ('systemd_service_proof', 'hello'),
+            'sigfault': ('systemd_service_proof', 'hello'),
+            'swapint': ('systemd_service_proof', 'hello'),
         }.get(self.stage.lower(), ASM_FIXTURES)
         c_names = {
             'k2': ('kmod_init', 'kmod_endpoint_probe'),
@@ -361,6 +363,8 @@ class Qualification:
             'thrash': ('kmod_init', 'thrash_probe'),
             'blkprobe': ('kmod_init', 'blk_probe'),
             'vmastorm': ('kmod_init', 'vma_fault_storm'),
+            'sigfault': ('kmod_init', 'sigfault_wine'),
+            'swapint': ('kmod_init', 'swap_integrity'),
         }.get(self.stage.lower(), C_FIXTURES)
         # Per-run directory: concurrent qualification runs (other slots/agents, other stages) must never share the fixture
         # binaries or fixtures.ext4 (one run's rebuild raced another's sync: every SPAWN then failed ENOENT).  Removed at exit.

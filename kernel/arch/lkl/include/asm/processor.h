@@ -67,6 +67,7 @@ struct lkl_ext_user_fault_state {
 	u32 trap_number;
 	u32 error_code;
 	bool pending;
+	u32 logged;		/* fault signals this task took (mm_fault.inc lkl_kernel_fault_signal: its rate limit is per task) */
 };
 
 #ifdef CONFIG_ARCH_STACKWALK

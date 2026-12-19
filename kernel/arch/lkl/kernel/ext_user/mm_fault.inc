@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /* Direct 4 KiB native fault service; included by mm_kernel.inc. */
 #include "mm_prot.h"
+#include <linux/log2.h>
 #include <asm/hostshm.h>
 #if defined(LKL_PF) && LKL_PF
 #include <asm/lkl_pf.h>
@@ -1290,13 +1291,23 @@ static long lkl_kernel_fault_signal(struct lkl_external_task *handle,
 	int signal, int code, u64 address, u32 error_code)
 {
 	const long n = atomic_long_inc_return(&lkl_kernel_fault_signals);
+	const u32 tn = ++current->thread.fault.logged;
 
 	/* A task that retries the same refused access (Path of Exile 2: two threads spinning
-	 * in Wine's segv_handler, ~50k faults/s) shows up as a burst of identical lines: the
-	 * first 64 fault signals and then every 65536th are logged with their running count. */
-	if (n <= 64 || !(n & 0xffff))
-		pr_info("lkl fault signal #%ld: %s[%d] sig=%d code=%d addr=%#llx err=%#x\n",
-			n, current->comm, task_pid_nr(current), signal, code, address, error_code);
+	 * in Wine's segv_handler, ~50k faults/s; Borderlands 4: a "Background Work" thread, 43 million
+	 * faults at RIP 0) shows up as a burst of identical lines.  Logged: the first 64 fault signals of
+	 * the boot, every 65536th, and per TASK the first 8, then every power of two (the first faults of
+	 * a storm are the ones that matter, and a global counter has spent its 64 long before a game starts).
+	 * rip/rsp/fs/gs are the interrupted context: a first access at -0x18 with fs=0 is a TLS slot of a
+	 * thread whose FS base was lost, the same address with fs != 0 is a NULL pointer's field. */
+	if (n <= 64 || !(n & 0xffff) || tn <= 8 || is_power_of_2(tn)) {
+		const struct pt_regs *r = &current->thread.regs;
+
+		pr_info("lkl fault signal #%ld: %s[%d] sig=%d code=%d addr=%#llx err=%#x tn=%u rip=%#llx rsp=%#llx fs=%#llx gs=%#llx\n",
+			n, current->comm, task_pid_nr(current), signal, code, address, error_code, tn,
+			(unsigned long long)r->ip, (unsigned long long)r->sp,
+			(unsigned long long)current->thread.fs_base, (unsigned long long)current->thread.gs_base);
+	}
 	lkl_ext_user_set_sync_fault(handle, signal, code, address, 14, error_code);
 	return LKL_EXT_USER_RESUME;
 }
@@ -1382,7 +1393,9 @@ static long lkl_kernel_page_fault(struct lkl_external_task *handle, u64 address,
 		flags |= FAULT_FLAG_INSTRUCTION;
 	if (address >= LKL_EXT_USER_TASK_SIZE ||
 	    (error_code & LKL_EXT_USER_PF_RESERVED)) {
-		result = lkl_kernel_fault_signal(handle, SIGSEGV, SEGV_ACCERR,
+		/* x86 do_kern_addr_fault() -> bad_area_nosemaphore(): a user access to a kernel-half address is SEGV_MAPERR (a reserved-bit fault keeps ACCERR). */
+		result = lkl_kernel_fault_signal(handle, SIGSEGV,
+			address >= LKL_EXT_USER_TASK_SIZE ? SEGV_MAPERR : SEGV_ACCERR,
 			address, error_code);
 		goto out;
 	}
