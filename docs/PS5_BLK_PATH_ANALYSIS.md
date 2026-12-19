@@ -80,3 +80,24 @@ Suggested order: 1 (measure), 4 + 5 (small, safe, cut flush tail and read stalls
 - **Correction to proposal 5:** reads were never gated by a FLUSH (`blk_read_blocked` ignores flush jobs, `blk_pick_read` has no barrier check); only writes were. The new host test `t_read_not_blocked_by_flush` pins that.
 - **Flush:** per-part `wgen`/`sgen` in `dev_blk_file.c` (`file_sync_part`): a part is fsynced only if a write completed since its last successful sync; the first flush after open syncs every part once. On striped disks the FLUSH job fans out one piece per part through the existing `blk_fanout` machinery, so idle workers run the fsyncs concurrently. The barrier is unchanged: a FLUSH starts only after every older write (including write-back ring entries) has finished and holds younger writes.
 - **FUA:** vendor feature bit 40 (`DEV_BLK_F_FUA`) and request flag `DEV_BLK_T_FUA` (1<<30) ORed into a WRITE. The write bypasses the ring and is pwritev + fsync of the touched parts only. **Inert until the guest virtio-blk driver is patched**: stock Linux virtio_blk has no FUA support (no `BLK_FEAT_FUA`, no spec feature bit), so it keeps sending PREFLUSH/POSTFLUSH, which are now cheap.
+
+## 7. BL4 gameplay under pf117 (live log, uptime 930-1785 s): where the host read time goes, and why loading is latency-bound
+
+Source: `ps5: blk hostwait` (the host-wait sampler: the sleeping BSD thread's `wmesg` and its stack, per host call), 341,411 read samples, and `ps5: blkdiag` 15 s windows of the same session; guest `/proc/vmstat` / PSI samples.
+
+| host read call sleeps on | share | what it is (stack frames in the 10.60 image) |
+|---|---|---|
+| `BfsClSs2` | 34.1 % | BFS waiting for its queued block read to complete (`bfs_vop_read` -> 0xa1e324) |
+| `bfstmpbu` | 30.3 % | BFS waiting for a **temporary buffer** (a fixed pool inside Sony's BFS, taken by the read path 0xca7b27) |
+| `BfsIpInd` | 13.2 % | BFS waiting on the file's **indirect block** (metadata of the image file) |
+| `nsid1_wa` | 12.1 % | the NVMe namespace wait under the above (the device itself) |
+| `getblk` | 6.9 % | buffer cache block lookup / allocation |
+| `bfs` | 2.5 %, running 0.9 % | |
+
+(The wmesg strings and the percentages are measured; the meanings in the third column are read from the names and from where the frames sit in the BFS read path (0xc4b4f0), [INFERENCE] until the BFS code is read in full.)
+
+So at most ~46 % of the host call is device time; 30 % is waiting for a BFS temp buffer and 13 % for indirect-block metadata: the per-call cost (0.6-1.1 ms for 4-16 KiB, native NVMe in the kvmhost baseline 0.2 ms) is mostly Sony's BFS, not our queueing (`read_queue` avg 5-150 us, `read_to_host` 60-170 us).  Writes: `BfsClSs2` 68 %, `bfstmpbu` 15 %, `bfs` 12 %.
+
+Concurrency: in-flight host reads (calls x avg latency / window) were 1.9, 0.9 and 2.8 in the busiest windows while the guest had ~10 tasks in D state (load 10-15), PSI io some 10-56 %: the guest keeps only 1-3 requests outstanding, so throughput = outstanding / latency = 1.3-1.7 k IOPS (the observed ceiling).  Native Linux on kvmhost scales linearly to QD 8 (`fixtures/blk_probe.c`: QD1 4 KiB 0.19 ms, QD8 22.8 k IOPS).  The guest side is thrashing (MemAvailable 150-600 MB of 3.9 GB MemTotal, 1-5 k major faults/s, file refaults up to 17 k pages/s = 68 MB/s, `Zswap` 690 MB holding 1.5 GB): every fault is one synchronous read, so loading time is (faults) x (BFS latency).  The core's I/O threads are LKL kthreads at 680 (`pri thr`), above gpud's 700: priority is not why reads stall during compile storms; the host-side waits above are.
+
+Not changed: nothing in the core's read path limits this (reads have 8 + 2 lanes, FIFO within size class).  Candidates that need console A/B, none built: `LKL_READAHEAD_KB` (the guest's `read_ahead_kb`, never set; larger sequential reads amortise the 0.3-0.5 ms fixed cost, at the price of page cache the guest does not have), 64 KiB-aligned reads to see whether BFS then skips the temp buffer.

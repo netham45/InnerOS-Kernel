@@ -346,6 +346,7 @@ class Qualification:
             'balloon': ('systemd_service_proof', 'hello'),
             'hostview': ('systemd_service_proof', 'hello'),
             'thrash': ('systemd_service_proof', 'hello'),
+            'blkprobe': ('systemd_service_proof', 'hello'),
         }.get(self.stage.lower(), ASM_FIXTURES)
         c_names = {
             'k2': ('kmod_init', 'kmod_endpoint_probe'),
@@ -357,6 +358,7 @@ class Qualification:
             'balloon': ('kmod_init', 'balloon_probe'),
             'hostview': ('kmod_init', 'host_view_probe'),
             'thrash': ('kmod_init', 'thrash_probe'),
+            'blkprobe': ('kmod_init', 'blk_probe'),
         }.get(self.stage.lower(), C_FIXTURES)
         # Per-run directory: concurrent qualification runs (other slots/agents, other stages) must never share the fixture
         # binaries or fixtures.ext4 (one run's rebuild raced another's sync: every SPAWN then failed ENOENT).  Removed at exit.
