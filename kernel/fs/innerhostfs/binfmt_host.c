@@ -29,9 +29,11 @@
 #include <linux/vmalloc.h>
 #include <asm/hostfs.h>
 #include "innerhostfs.h"
+#include "hostx_elfscan.h"
 
 #define HOSTX_ARGS_MAX	(256 * 1024)
 #define HOSTX_OUT_BUF	4096
+#define HOSTX_IMAGE_MAX	(32UL << 20)	/* the largest guest-held program handed to the host */
 
 struct hostx {
 	struct callback_head work;
@@ -150,43 +152,140 @@ static int hostx_collect(struct linux_binprm *bprm, char **bufp, size_t *args_le
 	return 0;
 }
 
+/* The host's capabilities, asked once per boot (they do not change). */
+static int hostx_caps(void)
+{
+	static int caps = -1;
+	int c = READ_ONCE(caps);
+
+	if (c < 0) {
+		struct lkl_host_exec_request q = { };
+
+		c = lkl_host_exec_call(LKL_HOST_EXEC_QUERY, &q) ? 0 : q.result;
+		WRITE_ONCE(caps, c);
+	}
+	return c;
+}
+
+static int hostx_read_at(void *ctx, u64 off, void *buf, u32 len)
+{
+	loff_t pos = off;
+
+	return kernel_read(ctx, buf, len, &pos) == (ssize_t)len ? 0 : -EIO;
+}
+
+/* The backend's judgements, asked through the host op. */
+static int hostx_judge_probe(void *ctx, const u8 *hdr, u32 len)
+{
+	struct lkl_host_exec_request r = { .buffer = (void *)hdr, .length = len };
+
+	return !lkl_host_exec_call(LKL_HOST_EXEC_PROBE, &r) && r.result;
+}
+
+static int hostx_judge_probe_dyn(void *ctx, const u8 *hdr, u32 len, const char *needed, u32 needed_len)
+{
+	struct lkl_host_exec_request r = { .buffer = (void *)hdr, .length = len, .needed = needed, .needed_len = needed_len };
+
+	return !lkl_host_exec_call(LKL_HOST_EXEC_PROBE_DYN, &r) && r.result;
+}
+
+/*
+ * Is this ELF one of the host's own programs?  1 yes, 0 no (the next handler runs it), < 0 error; the rules are hostx_decide's (hostx_elfscan.h): the header judgement
+ * (FreeBSD OSABI, Sony's ET_SCE_* types) and, for a backend that takes program bytes (LKL_HOST_EXEC_CAP_IMAGE: the PS5), the dynamic-section judgement that recognises a
+ * ps5-payload-sdk payload (System V ET_DYN, no PT_INTERP, Sony `*.sprx` DT_NEEDED modules) and never a Linux program.
+ */
+static int hostx_recognise(struct linux_binprm *bprm)
+{
+	static const struct hostx_judge judge = { .probe = hostx_judge_probe, .probe_dyn = hostx_judge_probe_dyn };
+	struct file *file = bprm->file;
+	struct hostx_elfinfo *info = NULL;
+	loff_t size = i_size_read(file_inode(file));
+	int ret;
+
+	if ((hostx_caps() & LKL_HOST_EXEC_CAP_IMAGE) && S_ISREG(file_inode(file)->i_mode) && size >= HOSTX_EHDR_SIZE) {
+		info = kmalloc(sizeof(*info), GFP_KERNEL);
+		if (!info)
+			return -ENOMEM;
+	}
+	ret = hostx_decide(hostx_read_at, file, size, (const u8 *)bprm->buf, &judge, info);
+	kfree(info);
+	return ret;
+}
+
+/* The whole file, for a host that cannot see it (it is on the guest's own disk).  *@imagep is vmalloc'ed. */
+static int hostx_read_image(struct file *file, void **imagep, size_t *lenp)
+{
+	loff_t size = i_size_read(file_inode(file));
+	size_t done = 0;
+	void *image;
+
+	if (size > HOSTX_IMAGE_MAX)
+		return -E2BIG;
+	image = vmalloc(size);
+	if (!image)
+		return -ENOMEM;
+	while (done < size) {
+		loff_t pos = done;
+		ssize_t n = kernel_read(file, image + done, min_t(size_t, size - done, 1UL << 20), &pos);
+
+		if (n <= 0) {
+			vfree(image);
+			return n < 0 ? n : -EIO;
+		}
+		done += n;
+	}
+	*imagep = image;
+	*lenp = size;
+	return 0;
+}
+
 static int hostx_load_binary(struct linux_binprm *bprm)
 {
 	struct lkl_host_exec_request r = { };
 	struct hostx *hx;
-	char *path, *buf = NULL;
-	size_t args_len = 0, env_len = 0;
+	char *path = NULL, *buf = NULL;
+	void *image = NULL;
+	size_t args_len = 0, env_len = 0, image_len = 0;
 	int err;
 
-	if (!hostx_on_innerhostfs(bprm->file) || memcmp(bprm->buf, ELFMAG, SELFMAG))
+	if (memcmp(bprm->buf, ELFMAG, SELFMAG))
 		return -ENOEXEC;
-	r.buffer = bprm->buf;
-	r.length = 64;
-	err = lkl_host_exec_call(LKL_HOST_EXEC_PROBE, &r);
-	if (err || !r.result)
-		return -ENOEXEC;			/* not the host's kind: the next handler decides */
-
-	path = __getname();
-	if (!path)
-		return -ENOMEM;
-	if (!innerhostfs_host_path(bprm->file, path)) {
-		__putname(path);
-		return -ENOEXEC;
+	err = hostx_recognise(bprm);
+	if (err <= 0)
+		return err ? err : -ENOEXEC;		/* not the host's kind: the next handler decides */
+	if (hostx_on_innerhostfs(bprm->file)) {
+		path = __getname();
+		if (!path)
+			return -ENOMEM;
+		if (!innerhostfs_host_path(bprm->file, path)) {
+			__putname(path);
+			return -ENOEXEC;
+		}
+	} else {
+		/* Not on the host's tree: only a backend that can take the program's bytes can run it. */
+		if (!(hostx_caps() & LKL_HOST_EXEC_CAP_IMAGE))
+			return -ENOEXEC;
+		err = hostx_read_image(bprm->file, &image, &image_len);
+		if (err)
+			return err;
 	}
 	err = hostx_collect(bprm, &buf, &args_len, &env_len);
 	if (err)
-		goto out_path;
+		goto out;
 	hx = kzalloc(sizeof(*hx), GFP_KERNEL);
 	if (!hx) {
 		err = -ENOMEM;
-		goto out_buf;
+		goto out;
 	}
 	r = (struct lkl_host_exec_request){
 		.path = path,
+		.image = image, .image_len = image_len,
 		.args = buf, .args_len = args_len, .argc = bprm->argc,
 		.env = buf + args_len, .env_len = env_len, .envc = bprm->envc,
 	};
 	err = lkl_host_exec_call(LKL_HOST_EXEC_START, &r);	/* before the point of no return: a refusal leaves the caller's image intact */
+	vfree(image);					/* the backend has sent or copied what it needs */
+	image = NULL;
 	if (err)
 		goto out_hx;
 	hx->handle = r.handle;
@@ -209,16 +308,16 @@ static int hostx_load_binary(struct linux_binprm *bprm)
 		kfree(hx);
 		force_sig(SIGKILL);
 	}
-	kvfree(buf);
-	__putname(path);
-	return 0;
+	err = 0;
+	goto out;
 
 out_hx:
 	kfree(hx);
-out_buf:
+out:
+	vfree(image);
 	kvfree(buf);
-out_path:
-	__putname(path);
+	if (path)
+		__putname(path);
 	return err;
 }
 

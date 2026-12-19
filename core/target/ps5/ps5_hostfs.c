@@ -22,6 +22,8 @@
  * for short programs, and the core's kq adapter has no such filter).  Status is therefore reported as 0, stdout and stderr arrive merged as stdout, and a program that closes its stdout
  * early looks ended.  The request line is limited to 1023 bytes by socksrv.c (payload_readuri); a longer one is E2BIG.  Nothing can kill a running program from here: closing the handle
  * only drops our end of the socket.
+ * A payload that is the guest's own file (not on the host's tree; binfmt_host recognises it by its Sony `*.sprx` DT_NEEDED entries) has no host path: its bytes are sent as elfldr's raw
+ * ELF format instead (LKL_HEXEC_CAP_IMAGE).  elfldr then uses argv[0] "payload.elf" and no arguments; output and end are relayed the same way.
  */
 #include <stddef.h>
 #include "lkl_keep.h"
@@ -402,6 +404,7 @@ const struct lkl_host_fs_ops lkl_ps5_host_fs_ops = {
 #define URI_MAX       1023u                 /* socksrv.c payload_readuri reads at most PATH_MAX (1024) bytes up to the newline */
 #define MAX_ARGS      255u
 #define MAX_PROGS     8
+#define IMAGE_CHUNK   (256u * 1024u)
 
 struct fb_sockaddr_in { u8 len, family; u16 port; u32 addr; u8 zero[8]; };
 struct fb_iovec { void *base; unsigned long len; };
@@ -423,6 +426,7 @@ static void plock(void) { while (__atomic_exchange_n(&prog_lock, 1, __ATOMIC_ACQ
 static void punlock(void) { __atomic_store_n(&prog_lock, 0, __ATOMIC_RELEASE); }
 
 static int ph_probe(const lkl_u8 *hdr, lkl_u32 len) { return lkl_hexec_probe_ps5(hdr, len); }
+static int ph_probe_dyn(const lkl_u8 *hdr, lkl_u32 len, const char *needed, lkl_u32 needed_len) { return lkl_hexec_probe_ps5_dyn(hdr, len, needed, needed_len); }
 
 /* Append @n bytes of @s to the request, percent-encoded (everything but A-Za-z0-9-._~ and, for a path, '/'); returns 0 or E_2BIG. */
 static int put_enc(char *out, u32 *pos, u32 cap, const char *s, u32 n, int keep_slash)
@@ -525,9 +529,13 @@ static int ph_start(void *td, const struct lkl_hexec_start *s, lkl_u64 *handle)
 
     if (lki->kern_socket == NULL || lki->kern_connectat == NULL || lki->kern_sendit == NULL || lki->fget == NULL || lki->soreceive == NULL)
         return E_NOSYS;
-    e = build_request(req, &len, s);
-    if (e)
-        return e;
+    if (s->path != NULL) {
+        e = build_request(req, &len, s);
+        if (e)
+            return e;
+    } else if (s->image == NULL || s->image_len < 64) {
+        return E_INVAL;
+    }
     plock();
     for (i = 0; i < MAX_PROGS; i++)
         if (progs[i].handle == 0) {
@@ -550,14 +558,37 @@ static int ph_start(void *td, const struct lkl_hexec_start *s, lkl_u64 *handle)
     e = lki->kern_connectat(td, FB_AT_FDCWD, sock, &sa);
     if (e)
         goto fail;
-    iov.base = req;
-    iov.len = len;
     lkl_zero(&mh, sizeof(mh));
     mh.iov = &iov;
     mh.iovlen = 1;
-    e = lki->kern_sendit(td, sock, &mh, FB_MSG_NOSIGNAL, NULL, FB_UIO_SYS);
-    if (e)
-        goto fail;
+    if (s->path != NULL) {
+        iov.base = req;
+        iov.len = len;
+        e = lki->kern_sendit(td, sock, &mh, FB_MSG_NOSIGNAL, NULL, FB_UIO_SYS);
+        if (e)
+            goto fail;
+    } else {
+        /* The program is the guest's own file: elfldr's raw ELF format (the connection starts with 0x7f 'E' 'L' 'F'); it reads the ELF header, takes the size from the
+         * section headers and spawns with argv[0] "payload.elf" and no arguments.  Stdout / stderr come back on this connection exactly as for a file: request. */
+        u64 off = 0;
+
+        while (off < s->image_len) {
+            u64 n = s->image_len - off;
+
+            if (n > IMAGE_CHUNK)
+                n = IMAGE_CHUNK;
+            iov.base = (char *)s->image + off;
+            iov.len = n;
+            e = lki->kern_sendit(td, sock, &mh, FB_MSG_NOSIGNAL, NULL, FB_UIO_SYS);
+            if (e)
+                goto fail;
+            if (td_rv0(td) <= 0) {
+                e = E_IO;
+                goto fail;
+            }
+            off += (u64)td_rv0(td);
+        }
+    }
     e = lki->fget(td, sock, NULL, &fp);         /* keep the file, drop the descriptor: any thread may poll it */
     if (e)
         goto fail;
@@ -652,9 +683,10 @@ static int ph_close(void *td, lkl_u64 handle)
 }
 
 const struct lkl_host_exec_ops lkl_ps5_host_exec_ops = {
-    .caps = LKL_HEXEC_CAP_OUTPUT,
+    .caps = LKL_HEXEC_CAP_OUTPUT | LKL_HEXEC_CAP_IMAGE,
     .family = LKL_HEXEC_FAMILY_ELFLDR,
     .probe = ph_probe,
+    .probe_dyn = ph_probe_dyn,
     .start = ph_start,
     .poll = ph_poll,
     .close = ph_close,

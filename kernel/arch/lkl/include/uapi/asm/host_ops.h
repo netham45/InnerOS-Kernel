@@ -322,10 +322,12 @@ enum lkl_host_exec_operation {
 	LKL_HOST_EXEC_START,		/* path, args/env -> handle */
 	LKL_HOST_EXEC_POLL,		/* handle, timeout_ms, buffer/length = output room -> length = output bytes, stream, state, status */
 	LKL_HOST_EXEC_CLOSE,		/* handle: kill if running, free */
+	LKL_HOST_EXEC_PROBE_DYN,	/* an ELF with no PT_INTERP that is not on the host's tree: buffer/length = first bytes, needed/needed_len = DT_NEEDED names -> result = 1: a host program */
 };
 #define LKL_HOST_EXEC_CAP_PRESENT	0x1
 #define LKL_HOST_EXEC_CAP_OUTPUT	0x2
 #define LKL_HOST_EXEC_CAP_STATUS	0x4
+#define LKL_HOST_EXEC_CAP_IMAGE		0x8	/* START accepts the program's bytes instead of a host path */
 #define LKL_HOST_EXEC_ST_RUNNING	0
 #define LKL_HOST_EXEC_ST_EXITED		1
 struct lkl_host_exec_request {
@@ -342,6 +344,10 @@ struct lkl_host_exec_request {
 	unsigned int state;		/* out: LKL_HOST_EXEC_ST_* */
 	int status;			/* out: Linux wait status */
 	unsigned int result;
+	const void *image;		/* START, path == NULL: the program's bytes (a file that is not on the host's tree); needs LKL_HOST_EXEC_CAP_IMAGE */
+	unsigned long image_len;
+	const char *needed;		/* PROBE_DYN: the ELF's DT_NEEDED names, each NUL terminated, back to back (buffer/length = the file's first bytes) */
+	unsigned int needed_len, pad;
 };
 
 /**

@@ -25,6 +25,13 @@
 #include "lkl_hexec_probe.h"
 #include "host_fs.h"
 
+typedef lkl_u8 u8;
+typedef lkl_u16 u16;
+typedef lkl_u32 u32;
+typedef lkl_u64 u64;
+#include "../kernel/fs/innerhostfs/hostx_elfscan.h"
+#include "hostx_real_ps5.inc"
+
 struct lkl_host_operations lkl_core_host_ops;
 
 static int fails, checks;
@@ -489,6 +496,226 @@ static void test_probe(void)
     CHECK_EQ(r.result, 0);
 }
 
+/* ---- the recognizer for PS5 payloads on the guest's own disk (kernel/fs/innerhostfs/hostx_elfscan.h + lkl_hexec_probe.h) ----------------------------------------------------- */
+struct mem { const u8 *p; u64 n; };
+static int mem_rd(void *c, u64 off, void *buf, u32 len)
+{
+    struct mem *m = c;
+
+    if (off > m->n || len > m->n - off)
+        return -1;
+    memcpy(buf, m->p + off, len);
+    return 0;
+}
+
+static unsigned judge_probe_calls;
+static int j_bsd_probe(void *c, const u8 *h, u32 l) { (void)c; judge_probe_calls++; return lkl_hexec_probe_freebsd(h, l); }
+static int j_ps5_probe(void *c, const u8 *h, u32 l) { (void)c; judge_probe_calls++; return lkl_hexec_probe_ps5(h, l); }
+static int j_ps5_dyn(void *c, const u8 *h, u32 l, const char *n, u32 nl) { (void)c; return lkl_hexec_probe_ps5_dyn(h, l, n, nl); }
+static const struct hostx_judge jbsd = { .probe = j_bsd_probe };                       /* the FreeBSD backend: no program bytes, no dyn probe */
+static const struct hostx_judge jps5 = { .probe = j_ps5_probe, .probe_dyn = j_ps5_dyn };
+
+struct espec {
+    unsigned osabi, type, machine, cls, data;
+    int interp, dynamic;
+    unsigned nneeded;
+    const char *needed[6];
+    unsigned phentsize, phnum_override;
+    int bad_strtab;                         /* DT_STRTAB outside every PT_LOAD */
+};
+#define IMG 0x6000u
+
+/* An ELF laid out like the SDK's: ELF header, program headers, one PT_LOAD (file offset 0x1000 = vaddr 0, so the string table at file 0x2000 is vaddr 0x1000), PT_DYNAMIC at 0x5000. */
+static void build_elf(u8 *img, const struct espec *s)
+{
+    u8 *ph = img + 64;
+    unsigned n = 0, i, strsz = 1, dn = 0;
+    u8 *dyn = img + 0x5000;
+    u8 *str = img + 0x2000;
+    unsigned noff[6];
+
+    memset(img, 0, IMG);
+    elf_hdr(img, s->osabi, s->type, s->machine, s->cls, s->data);
+    *(lkl_u64 *)(img + 32) = 64;
+    *(lkl_u16 *)(img + 54) = (lkl_u16)(s->phentsize ? s->phentsize : 56);
+#define PH(t, off, va, fsz) do { u8 *p_ = ph + n++ * 56; *(lkl_u32 *)p_ = (t); *(lkl_u64 *)(p_ + 8) = (off); *(lkl_u64 *)(p_ + 16) = (va); *(lkl_u64 *)(p_ + 32) = (fsz); *(lkl_u64 *)(p_ + 40) = (fsz); } while (0)
+    if (s->interp)
+        PH(3, 0x1000, 0, 28);
+    PH(1, 0x1000, 0, 0x4000);
+    if (s->dynamic)
+        PH(2, 0x5000, 0x4000, 16 * (s->nneeded + 3));
+    PH(0x6474e551, 0, 0, 0);
+#undef PH
+    *(lkl_u16 *)(img + 56) = (lkl_u16)(s->phnum_override ? s->phnum_override : n);
+    if (s->interp)
+        memcpy(img + 0x1000, "/libexec/ld-elf.so.1", 21);
+    for (i = 0; i < s->nneeded; i++) {
+        noff[i] = strsz;
+        strcpy((char *)str + strsz, s->needed[i]);
+        strsz += (unsigned)strlen(s->needed[i]) + 1;
+    }
+    for (i = 0; i < s->nneeded; i++) {
+        *(lkl_u64 *)(dyn + 16 * dn) = 1;                    /* DT_NEEDED */
+        *(lkl_u64 *)(dyn + 16 * dn++ + 8) = noff[i];
+    }
+    *(lkl_u64 *)(dyn + 16 * dn) = 5;                        /* DT_STRTAB */
+    *(lkl_u64 *)(dyn + 16 * dn++ + 8) = s->bad_strtab ? 0x9000 : 0x1000;
+    *(lkl_u64 *)(dyn + 16 * dn) = 10;                       /* DT_STRSZ */
+    *(lkl_u64 *)(dyn + 16 * dn++ + 8) = strsz;
+}
+
+/* (PS5 backend, FreeBSD backend) answers for the ELF of @s. */
+static void decide_pair(const struct espec *s, u64 size, int want_ps5, int want_bsd, int line)
+{
+    static u8 img[IMG];
+    static struct hostx_elfinfo info;
+    struct mem m;
+    int g;
+
+    build_elf(img, s);
+    m.p = img;
+    m.n = size ? size : IMG;
+    g = hostx_decide(mem_rd, &m, m.n, img, &jps5, &info);
+    checks++;
+    if (g != want_ps5) { fails++; fprintf(stderr, "FAIL line %d: PS5 judge %d, want %d\n", line, g, want_ps5); }
+    g = hostx_decide(mem_rd, &m, m.n, img, &jbsd, NULL);
+    checks++;
+    if (g != want_bsd) { fails++; fprintf(stderr, "FAIL line %d: FreeBSD judge %d, want %d\n", line, g, want_bsd); }
+}
+#define DP(s, size, p, b) decide_pair(&(s), (size), (p), (b), __LINE__)
+
+static int fd_rd(void *cx, u64 off, void *buf, u32 len)
+{
+    return pread(*(int *)cx, buf, len, (off_t)off) == (ssize_t)len ? 0 : -1;
+}
+
+static int decide_file(const char *path, const struct hostx_judge *j, int *known)
+{
+    static struct hostx_elfinfo info;
+    u8 h[256] = { 0 };
+    struct stat sb;
+    int fd = open(path, O_RDONLY), g;
+
+    *known = 0;
+    if (fd < 0 || fstat(fd, &sb) != 0 || pread(fd, h, sizeof(h), 0) < 64) {
+        if (fd >= 0) close(fd);
+        return 0;
+    }
+    *known = 1;
+    g = hostx_decide(fd_rd, &fd, (u64)sb.st_size, h, j, &info);
+    close(fd);
+    return g;
+}
+
+static void test_recognizer(void)
+{
+    static u8 real[REAL_PS5_SIZE];
+    static struct hostx_elfinfo info;
+    struct mem m;
+    unsigned i;
+    const char *e;
+    struct espec sdk = { .osabi = 0, .type = 3, .machine = 62, .cls = 2, .data = 1, .dynamic = 1, .nneeded = 3,
+                         .needed = { "libkernel_web.sprx", "libSceLibcInternal.sprx", "libSceNet.sprx" } };
+    struct espec s;
+
+    /* the real ftpsrv-ps5.elf (System V ET_DYN, 4 program headers, no PT_INTERP, three Sony modules) */
+    for (i = 0; i < sizeof(real_ps5_ranges) / sizeof(real_ps5_ranges[0]); i++)
+        memcpy(real + real_ps5_ranges[i].off, real_ps5_ranges[i].data, real_ps5_ranges[i].len);
+    m.p = real;
+    m.n = REAL_PS5_SIZE;
+    CHECK_EQ(hostx_elf_scan(mem_rd, &m, m.n, real, &info), 0);
+    CHECK_EQ(info.type, 3);
+    CHECK_EQ(info.osabi, 0);
+    CHECK_EQ(info.has_interp, 0);
+    CHECK_EQ(info.has_dynamic, 1);
+    CHECK_EQ(info.needed_len, sizeof("libkernel_web.sprx\0libSceLibcInternal.sprx\0libSceNet.sprx") );
+    CHECK(memcmp(info.needed, "libkernel_web.sprx\0libSceLibcInternal.sprx\0libSceNet.sprx", info.needed_len) == 0);
+    CHECK_EQ(hostx_decide(mem_rd, &m, m.n, real, &jps5, &info), 1);          /* the PS5 claims it ... */
+    CHECK_EQ(hostx_decide(mem_rd, &m, m.n, real, &jbsd, NULL), 0);           /* ... FreeBSD's backend and a Linux guest without one do not */
+    judge_probe_calls = 0;
+    CHECK_EQ(hostx_decide(mem_rd, &m, m.n, real, &jps5, &info), 1);
+    CHECK_EQ(judge_probe_calls, 0);                                          /* a Linux-looking header costs no host call */
+
+    /* the SDK's shape, synthesized */
+    DP(sdk, 0, 1, 0);
+    s = sdk; s.type = 2;                                   DP(s, 0, 1, 0);                  /* ET_EXEC */
+    s = sdk; s.osabi = 3;                                  DP(s, 0, 1, 0);                  /* GNU OSABI with Sony modules: still a PS5 payload */
+    s = sdk; s.nneeded = 1; s.needed[0] = "libkernel.sprx"; DP(s, 0, 1, 0);
+
+    /* Linux programs: never claimed */
+    s = (struct espec){ .osabi = 3, .type = 3, .machine = 62, .cls = 2, .data = 1, .interp = 1, .dynamic = 1, .nneeded = 2, .needed = { "libm.so.6", "libc.so.6" } };
+    judge_probe_calls = 0;
+    DP(s, 0, 0, 0);                                        /* dynamic, ld-linux */
+    s.osabi = 0; DP(s, 0, 0, 0);
+    s.nneeded = 1; s.needed[0] = "libfoo.sprx";            DP(s, 0, 0, 0);                  /* names an interpreter: not a candidate, whatever it needs */
+    s = (struct espec){ .osabi = 0, .type = 3, .machine = 62, .cls = 2, .data = 1, .dynamic = 1 };          DP(s, 0, 0, 0);   /* static-pie, no needed */
+    s.nneeded = 1; s.needed[0] = "libm.so.6";              DP(s, 0, 0, 0);                  /* static-pie with a needed library */
+    s = (struct espec){ .osabi = 0, .type = 2, .machine = 62, .cls = 2, .data = 1 };                        DP(s, 0, 0, 0);   /* static, no dynamic section */
+    s = (struct espec){ .osabi = 3, .type = 2, .machine = 62, .cls = 2, .data = 1 };                        DP(s, 0, 0, 0);
+    s = sdk; s.nneeded = 4; s.needed[0] = "libx.sprx.so"; s.needed[1] = "sprx"; s.needed[2] = ".sprx"; s.needed[3] = "foo.SPRX"; DP(s, 0, 0, 0);   /* look-alikes */
+    CHECK_EQ(judge_probe_calls, 0);                        /* none of those asked the host about its header */
+
+    /* FreeBSD programs: by header, as always */
+    s = (struct espec){ .osabi = 9, .type = 2, .machine = 62, .cls = 2, .data = 1, .interp = 1, .dynamic = 1, .nneeded = 1, .needed = { "libc.so.7" } };  DP(s, 0, 1, 1);
+    s = (struct espec){ .osabi = 9, .type = 3, .machine = 62, .cls = 2, .data = 1 };                        DP(s, 0, 1, 1);                    /* static FreeBSD */
+    s = (struct espec){ .osabi = 9, .type = 3, .machine = 62, .cls = 2, .data = 1, .dynamic = 1 };          DP(s, 0, 1, 1);
+    s = (struct espec){ .osabi = 0, .type = 0xfe10, .machine = 62, .cls = 2, .data = 1 };                   DP(s, 0, 1, 0);                    /* Sony's own type space */
+    s = (struct espec){ .osabi = 0, .type = 0xfe18, .machine = 62, .cls = 2, .data = 1, .dynamic = 1, .nneeded = 1, .needed = { "libc.so.6" } };   DP(s, 0, 1, 0);
+
+    /* not x86-64 little-endian ELF64, or malformed: never claimed */
+    s = sdk; s.machine = 183;                              DP(s, 0, 0, 0);
+    s = sdk; s.cls = 1;                                    DP(s, 0, 0, 0);
+    s = sdk; s.data = 2;                                   DP(s, 0, 0, 0);
+    s = sdk; s.type = 1;                                   DP(s, 0, 0, 0);                  /* relocatable object */
+    s = sdk; s.type = 4;                                   DP(s, 0, 0, 0);                  /* core */
+    s = sdk; s.phentsize = 32;                             DP(s, 0, 0, 0);
+    s = sdk; s.phnum_override = 25;                        DP(s, 0, 0, 0);                  /* more program headers than the scanner reads */
+    s = sdk; s.phnum_override = 0;                         DP(s, 0, 1, 0);
+    s = sdk; s.bad_strtab = 1;                             DP(s, 0, 0, 0);                  /* DT_STRTAB outside every PT_LOAD */
+    s = sdk;                                               DP(s, 63, 0, 0);                 /* shorter than an ELF header */
+    s = sdk;                                               DP(s, 0x5020, 0, 0);             /* file ends inside PT_DYNAMIC */
+    s = sdk;                                               DP(s, 0x2000, 0, 0);             /* file ends before the string table */
+    {
+        static u8 junk[IMG];
+        struct mem jm = { junk, 64 };
+
+        memcpy(junk, "#!/bin/sh\n", 10);
+        CHECK_EQ(hostx_decide(mem_rd, &jm, 64, junk, &jps5, &info), 0);
+        memset(junk, 0xff, 64);
+        CHECK_EQ(hostx_decide(mem_rd, &jm, 64, junk, &jps5, &info), 0);
+    }
+
+    /* real files: HOSTFS_PS5_ELFS (colon separated, each must be claimed), HOSTFS_LINUX_ELFS (each must not be) */
+    {
+        char *list;
+        unsigned real_ps5 = 0, real_linux = 0;
+
+        if ((e = getenv("HOSTFS_PS5_ELFS")) != NULL && (list = strdup(e)) != NULL) {
+            char *sv, *p;
+
+            for (p = strtok_r(list, ":", &sv); p; p = strtok_r(NULL, ":", &sv)) {
+                int known, g = decide_file(p, &jps5, &known);
+
+                CHECK(known);
+                if (known) { CHECK_EQ(g, 1); real_ps5++; }
+            }
+            free(list);
+        }
+        if ((e = getenv("HOSTFS_LINUX_ELFS")) != NULL && (list = strdup(e)) != NULL) {
+            char *sv, *p;
+
+            for (p = strtok_r(list, ":", &sv); p; p = strtok_r(NULL, ":", &sv)) {
+                int known, g = decide_file(p, &jps5, &known);
+
+                CHECK(known);
+                if (known) { CHECK_EQ(g, 0); real_linux++; }
+            }
+            free(list);
+        }
+        fprintf(stderr, "recognizer: %u real PS5 payload file(s) claimed, %u real Linux file(s) not claimed\n", real_ps5, real_linux);
+    }
+}
+
 static void test_exec(void)
 {
     struct lkl_host_exec_request r;
@@ -599,6 +826,7 @@ int main(void)
     test_readonly();
     test_probe();
     test_exec();
+    test_recognizer();
     {
         char cmd[300];
 

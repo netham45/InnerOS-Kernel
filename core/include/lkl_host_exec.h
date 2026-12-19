@@ -18,6 +18,7 @@
 
 #define LKL_HEXEC_CAP_OUTPUT  0x1u   /* stdout and stderr are relayed by poll */
 #define LKL_HEXEC_CAP_STATUS  0x2u   /* the real exit status is reported (clear: always exit 0 once the program is gone) */
+#define LKL_HEXEC_CAP_IMAGE   0x4u   /* start accepts the program's bytes (a file that is not on the host's tree): argv[1..] and the environment are then not forwarded */
 
 /* Loader families.  A platform loads host programs through exactly one family per boot (the PS5: a second family would install a second set of kernel hooks); the
  * first start of a boot claims the family, a start of another family is refused (LKL_EBUSY, reaching the guest's execve as EBUSY). */
@@ -27,13 +28,15 @@
 #define LKL_HEXEC_FAMILY_OTHER   3u  /* some other PS5 loader (declared by the controller: LKL_HOST_EXEC_SET_LOADER) */
 
 struct lkl_hexec_start {
-    const char *path;                /* absolute host path of the program */
+    const char *path;                /* absolute host path of the program (NULL: the program is `image`) */
     const char *args;                /* argv: `argc` strings, each NUL terminated, back to back */
     lkl_u32 args_len, argc;
     const char *env;                 /* envp likewise */
     lkl_u32 env_len, envc;
     lkl_u32 flags;                   /* reserved, 0 */
     lkl_u32 pad;
+    const void *image;               /* LKL_HEXEC_CAP_IMAGE backends: path == NULL and these are the program's bytes (a file of the guest's own disk) */
+    lkl_u64 image_len;
 };
 
 #define LKL_HEXEC_ST_RUNNING  0u
@@ -54,6 +57,9 @@ struct lkl_host_exec_ops {
     lkl_u32 caps;                    /* LKL_HEXEC_CAP_* */
     lkl_u32 family;                  /* LKL_HEXEC_FAMILY_* this backend loads through */
     int (*probe)(const lkl_u8 *hdr, lkl_u32 len);       /* 1 = a host program, 0 = not; len bytes of the file's start (>= 64 when the file is that long) */
+    /* An ELF the guest holds itself (not on the host's tree) that has no PT_INTERP: hdr = its first bytes, needed = its DT_NEEDED names (NUL separated).  Optional
+     * (NULL: such files are never host programs); only meaningful with LKL_HEXEC_CAP_IMAGE. */
+    int (*probe_dyn)(const lkl_u8 *hdr, lkl_u32 len, const char *needed, lkl_u32 needed_len);
     int (*start)(void *td, const struct lkl_hexec_start *s, lkl_u64 *handle);
     int (*poll)(void *td, lkl_u64 handle, struct lkl_hexec_poll *p);
     int (*close)(void *td, lkl_u64 handle);

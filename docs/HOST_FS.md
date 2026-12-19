@@ -59,11 +59,25 @@ Named so because User-Mode Linux already has `hostfs`.  Source: `kernel/fs/inner
 
 Source: `kernel/fs/innerhostfs/binfmt_host.c`; built in, registered ahead of `binfmt_elf` and `binfmt_misc`, so userspace registers nothing.
 
-1. It takes a file only if it is on innerhostfs, starts with an ELF header and the backend's `probe` accepts the header (`core/include/lkl_hexec_probe.h`):
-   * **FreeBSD**: 64-bit little-endian x86-64 `ET_EXEC` / `ET_DYN` with `EI_OSABI` = `ELFOSABI_FREEBSD` (9).
-   * **PS5**: the same, or any `e_type` in Sony's `ET_SCE_*` range `0xfe00-0xfeff` (`ET_SCE_EXEC` 0xfe00, `ET_SCE_EXEC_ASLR` 0xfe10, `ET_SCE_DYNAMIC` 0xfe18).
-   Anything else is `ENOEXEC` and the next handler runs: a Linux program that lives on the mounted tree still runs as a Linux program.
-2. It sends the host path, argv and envp to the core (`host_exec` START).  A refused start fails `execve` with that error, before the caller's image is touched.
+1. It takes a file only if it starts with an ELF header and the backend recognises it as one of the host's own programs (`kernel/fs/innerhostfs/hostx_elfscan.h` `hostx_decide`, shared with the host test):
+   * **Header judgement** (`probe`, `core/include/lkl_hexec_probe.h`; skipped for a header a Linux toolchain emits, OSABI System V / GNU with `ET_EXEC` / `ET_DYN`, so Linux programs cost no host call):
+     * **FreeBSD**: 64-bit little-endian x86-64 `ET_EXEC` / `ET_DYN` with `EI_OSABI` = `ELFOSABI_FREEBSD` (9).
+     * **PS5**: the same, or any `e_type` in Sony's `ET_SCE_*` range `0xfe00-0xfeff` (`ET_SCE_EXEC` 0xfe00, `ET_SCE_EXEC_ASLR` 0xfe10, `ET_SCE_DYNAMIC` 0xfe18).
+   * **Dynamic-section judgement** (`probe_dyn`; only a backend with `LKL_HEXEC_CAP_IMAGE`, i.e. the PS5).  The ps5-payload-sdk does **not** emit Sony types or the FreeBSD OSABI: the real
+     `ftpsrv-ps5.elf` (a user's guest, 192728 bytes) is `EI_OSABI` 0 (System V), `ET_DYN` (PIE), x86-64, entry 0x7ea8, 4 program headers (`PT_LOAD` RWE, `PT_LOAD`, `PT_LOAD`,
+     `PT_DYNAMIC`), **no `PT_INTERP`**, and `DT_NEEDED` = `libkernel_web.sprx`, `libSceLibcInternal.sprx`, `libSceNet.sprx` (`readelf` of the file; its sections are `.text .plt .eh_frame_hdr ...`).
+     Nothing in the 64-byte header tells it from a Linux static-pie, so the guest reads the program headers and the `PT_DYNAMIC` string table (a few small reads) and the backend claims an
+     `ET_EXEC` / `ET_DYN` x86-64 ELF **with no `PT_INTERP` and a `DT_NEEDED` name ending in `.sprx`** (a Sony module no Linux program can need).  A program that names an interpreter (every Linux
+     or FreeBSD dynamic program) is never a candidate; a Linux static or static-pie program has no `.sprx` needed; a file whose tables exceed the scanner's bounds (more than 16 program
+     headers, string table outside every `PT_LOAD`, truncated) is not claimed.  A FreeBSD-OSABI file with no interpreter is claimed as well.
+   Anything else is `ENOEXEC` and the next handler runs: a Linux program, on the mounted tree or anywhere else, still runs as a Linux program.
+   **Why `./ftpsrv-ps5.elf` crashed on pf135**: `CONFIG_INNERHOSTFS_FS=y` and `CONFIG_BINFMT_HOST=y` were in the shipped kernel (and `/proc/config.gz` of the guest confirms it), but the file lives in
+   the guest's own disk, which binfmt_host skipped (it only took files on innerhostfs), and its OSABI is 0 anyway, so `binfmt_elf` mapped a PS5 PIE with Sony module imports and it died with SIGSEGV.
+2. Where the file lives decides how the host gets it.  **On innerhostfs** its host path is known: the core sends the path, argv and envp (`host_exec` START).  **Anywhere else** (the guest's own disk)
+   the host cannot see it: the guest reads the whole file (at most 32 MiB; larger is `E2BIG`) and the core hands the bytes to a backend that advertises `LKL_HEXEC_CAP_IMAGE` (`START` with `path` NULL and
+   `image` / `image_len`, at most 64 MiB); a backend without it leaves the file to Linux.  On the PS5 the bytes are sent to elfldr in its **raw ELF format** (elfldr reads the header, takes the size
+   from the section headers, so an ELF with no section headers does not load): argv[0] becomes `payload.elf`, **no arguments and no environment** are forwarded, output is merged stdout / stderr, the end is
+   EOF, the status is 0 (as for `file:` starts).  A refused start fails `execve` with that error, before the caller's image is touched.
 3. It commits the exec (`begin_new_exec`) and the task becomes the **stand-in**: on its way back to user mode a task work relays the program's output to the task's own fd 1 / 2,
    waits for the program to end and calls `do_group_exit` with its status.  No instruction of the new image ever runs.  The stand-in sleeps between polls (1-20 ms, killable); `SIGKILL`
    or `SIGINT` ends it and closes the handle, which kills the host program.  Job-control stop signals do not stop the host program.  **stdin is not relayed** (the program reads nothing).
@@ -86,7 +100,12 @@ See "PS5: host programs through elfldr" below.  The loader family is `ELFLDR`; o
 
 * `tests/core_host_fs_host.py` (plain, `--smp`, `--tsan`, `--asan` on kvmhost): the core layer against a real temporary directory with a libc test backend: confinement, errno
   translation, vector reads / writes, resumable directory reads, read-only backend, ctl ops, the ELF probes of **both** platforms (the functions the backends call), the program
-  life cycle and the one-family rule.  552 checks, all pass.
+  life cycle and the one-family rule; and the **PS5 payload recognizer** (the real `hostx_decide` / `hostx_elf_scan` of the guest kernel and the PS5 / FreeBSD judgements): the real
+  `ftpsrv-ps5.elf` (its header, program headers, dynamic section and string table, `tests/hostx_real_ps5.inc`, plus the whole file with `--ps5-elf`) is claimed by the PS5 and by no Linux
+  guest / FreeBSD backend; real Linux binaries built or found on the test host (dynamic PIE and non-PIE, static, static-pie, `/bin/ls`, `/bin/true`, python3, `/bin/sh`) are never claimed; synthetic
+  Linux (ld-linux, static-pie with and without needed libraries, static `ET_EXEC`, `.sprx` look-alikes), FreeBSD (dynamic, static), `ET_SCE_*`, wrong class / endianness / machine,
+  oversized or truncated tables, and a Linux-looking header costing no header probe call.  644 checks, all pass (plain, `--smp`, `--asan`).  `binfmt_host.c` was compiled
+  standalone against the cached kernel's flags with the new `host_ops.h` (no warnings); the kernel and core were not rebuilt or booted, so the image start and elfldr raw-ELF path are untested.
 * `scripts/core-hostfs.py` (FreeBSD 14.4 VM on kvmhost, real guest kernel with the Ubuntu rootfs, test blob built from this tree; run 9, exit 0, every `hf-*` gate passed):
   info (FreeBSD backend present, writable, SPAWN family, caps OUTPUT|STATUS); read-only mount (`ls -la`, `cat`, `find`, `cp` of a 200 KB file with matching sha256, `readlink`, owner 0/0,
   `touch`/`echo >`/`mkdir`/`rm`/`mv`/`ln -s`/`truncate`/`cp` all `Read-only file system`, nothing created on the host); `-o rw,write` mount (create, append, `cp` in with matching sha256,

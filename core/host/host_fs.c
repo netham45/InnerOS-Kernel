@@ -67,6 +67,7 @@ __attribute__((weak)) void *lkl_host_curthread(void) { return NULL; }
 #define HF_L_EINVAL  22
 #define HF_L_ENOSYS  38
 #define HF_L_ENAMETOOLONG 36
+#define HF_IMAGE_MAX (64ul << 20)   /* the largest program image a guest may hand over (binfmt_host reads the whole file) */
 #define HF_PATH_MAX  1024u
 
 _Static_assert(sizeof(struct lkl_hfs_stat) == sizeof(struct lkl_host_fs_stat), "stat record");
@@ -321,7 +322,8 @@ int lkl_host_exec_op(void *opaque, int op, struct lkl_host_exec_request *r)
     (void)opaque;
     if (op == LKL_HOST_EXEC_QUERY) {
         r->result = x == NULL ? 0 : (LKL_HOST_EXEC_CAP_PRESENT | ((x->caps & LKL_HEXEC_CAP_OUTPUT) ? LKL_HOST_EXEC_CAP_OUTPUT : 0) |
-                                      ((x->caps & LKL_HEXEC_CAP_STATUS) ? LKL_HOST_EXEC_CAP_STATUS : 0));
+                                      ((x->caps & LKL_HEXEC_CAP_STATUS) ? LKL_HOST_EXEC_CAP_STATUS : 0) |
+                                      ((x->caps & LKL_HEXEC_CAP_IMAGE) ? LKL_HOST_EXEC_CAP_IMAGE : 0));
         return 0;
     }
     if (x == NULL)
@@ -333,13 +335,22 @@ int lkl_host_exec_op(void *opaque, int op, struct lkl_host_exec_request *r)
             return -HF_L_ENOSYS;
         r->result = x->probe((const lkl_u8 *)r->buffer, (lkl_u32)(r->length > 64 ? 64 : r->length)) ? 1 : 0;
         return 0;
+    case LKL_HOST_EXEC_PROBE_DYN:
+        if (x->probe_dyn == NULL || r->buffer == NULL || (x->caps & LKL_HEXEC_CAP_IMAGE) == 0)
+            return -HF_L_ENOSYS;
+        r->result = x->probe_dyn((const lkl_u8 *)r->buffer, (lkl_u32)(r->length > 64 ? 64 : r->length), r->needed, r->needed_len) ? 1 : 0;
+        return 0;
     case LKL_HOST_EXEC_START: {
         struct lkl_hexec_start s;
         lkl_u64 handle = 0;
 
         if (x->start == NULL)
             return -HF_L_ENOSYS;
-        e = r->path == NULL ? HF_L_EFAULT : path_ok(r->path);
+        if (r->path == NULL && r->image != NULL && r->image_len != 0) {
+            e = (x->caps & LKL_HEXEC_CAP_IMAGE) == 0 ? HF_L_ENOSYS : (r->image_len > HF_IMAGE_MAX ? HF_L_EINVAL : 0);
+        } else {
+            e = r->path == NULL ? HF_L_EFAULT : path_ok(r->path);
+        }
         if (e)
             return -e;
         e = family_claim(x->family);
@@ -347,7 +358,7 @@ int lkl_host_exec_op(void *opaque, int op, struct lkl_host_exec_request *r)
             ADD(st.xrefused, 1);
             return -e;
         }
-        s.path = r->path;
+        s.path = r->path;                        /* NULL with an image */
         s.args = r->args;
         s.args_len = r->args_len;
         s.argc = r->argc;
@@ -356,6 +367,8 @@ int lkl_host_exec_op(void *opaque, int op, struct lkl_host_exec_request *r)
         s.envc = r->envc;
         s.flags = 0;
         s.pad = 0;
+        s.image = r->path == NULL ? r->image : NULL;
+        s.image_len = r->path == NULL ? r->image_len : 0;
         e = x->start(td, &s, &handle);
         if (e) {
             ADD(st.xfailed, 1);
