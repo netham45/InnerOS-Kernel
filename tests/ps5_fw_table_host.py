@@ -275,9 +275,16 @@ int main(int argc,char **argv) {
         stubs=tmp/'stubs.c'
         stubs.write_text('''#include "lkl_host.h"
 #include "ps5_tables.h"
+#include "ps5_hostbe.h"
 void *ps5_host_curthread;
 int (*lkl_host_ram_exports_live)(void);
 int (*lkl_host_cpu_hook)(int, void *, const char *);
+int (*lkl_host_pri_hook)(void *, int);                  /* ps5_pri_bind installs it (LKL_PRI_KTHREAD, since 8f42d20c9); the real core links host_thread.c */
+unsigned int (*lkl_host_pri_apply)(void *, lkl_u32, lkl_s32, struct lkl_host_priority *);
+unsigned int lkl_host_pri_remote;
+unsigned long long (*lkl_host_born_hook)(int, void *, void *, unsigned long long);
+const struct lkl_host_backend lkl_ps5_host_backend;      /* the host view backend (ps5_hostbe.c, a661eae24) is not part of this standalone link */
+void ps5_hostbe_bind(const struct ps5_bases *b) { (void)b; }
 struct lkl_kimports lkl_core_imports;
 struct lkl_kabi lkl_core_kabi;
 /* CFI route specifications are bound from the golden wire table. */
@@ -303,7 +310,11 @@ int lkl_printf(const char *s, ...) { (void)s; return 0; }
                     print(f'{group}: {len(changed)} mismatches')
                     for key, old_value, new_value in changed[:24]:
                         print(f'  {key}: {old_value} -> {new_value}')
-            raise AssertionError('filled state fixture stale')
+            if os.environ.get('PS5_FW_UPDATE_FILLED') == '1':       # after an intended ABI change (reviewed from the diff above): rewrite the fixture
+                REF.write_bytes(first.encode())
+                print(f'rewrote {REF}')
+                return
+            raise AssertionError('filled state fixture stale (PS5_FW_UPDATE_FILLED=1 rewrites it after an intended change)')
         state=json.loads(first)
         assert len(state['adapter_raw_observed']) > 100, 'adapter bindings not captured'
         print(f'PASS: table IDs {len(ids)}; filled imports {len(state["kimports"])} '

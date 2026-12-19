@@ -84,7 +84,7 @@ def check_source():
     proc = read_source(root, 'core/proc/proc_core.c')
     delivery = proc.split('lkl_proc_guest_priority_apply(void *handle,', 1)[1].split('\n}', 1)[0]
     assert delivery.index('proc_lock()') < delivery.index('ep->handle_generation != generation') < delivery.index('lkl_host_pri_apply(ep->td, ep->bsd_tid,') < delivery.index('proc_unlock()')
-    shutdown = proc.split('lkl_proc_fini(void)', 1)[1].split('\n}', 1)[0]
+    shutdown = proc.split('\nproc_fini_once(void)\n{', 1)[1].split('\n}', 1)[0]      # lkl_proc_fini() is the serializing wrapper since 7e277745f; the teardown body is proc_fini_once()
     assert shutdown.index('priority_open, 0') < shutdown.index('priority_inflight') < shutdown.index('proc_mtx_free(proc_g.lock)')
     assert delivery.index('priority_inflight, 1') < delivery.index('priority_open') < delivery.index('proc_lock()')
     assert delivery.index('proc_unlock()') < delivery.index('__atomic_sub_fetch(&priority_inflight')
