@@ -1083,25 +1083,29 @@ static void dump_fastfutex(void)
 
 /*
  * Always-on per-syscall stage profile (kernel asm/sysprof.h, `ps5: sysprof`): the difference of two snapshots of the per-syscall stage table, once per stats period, as window MEANS in TSC cycles per call for
- * the top SP_TOP syscalls by transport cost (bind + import + prebody + export + unbind) and for every syscall together (nr=480).  Per syscall, four lines (each shorter than the log's 200 bytes with
- * worst-case counters): call (n, share of the window's transport in per mille), stage (acq bind import prebody), stage2 (body export unbind release), tail (transport, wall, p50 / p99 of the transport
- * histogram as its bucket's upper bound, max since boot).  wall = the vec span of the call (dispatch entry -> return to user mode, `ps5: sys`), so wall minus the stages is the vec pre/post and what the
- * kernel stages do not cover.  Then the histogram of all calls (`hist`, four lines of six buckets: b = the first bucket, n = the calls per bucket, bucket b's upper bound is 2^(7+b) cycles).  acq includes the
- * real-time lend (`ps5: pri ceiling cycles`), release the unlend.
+ * the top SP_TOP syscalls by transport cost (everything of the call except the lease wait and the Linux body: bind + import + prebody + export + unbind + release) and for every syscall together (nr=480).
+ * Per syscall, five lines (each shorter than the log's 200 bytes with worst-case counters): call (n, share of the window's transport in per mille), stage (acq bind import prebody), stage2 (body export
+ * unbind release), bind (the bind stage split: sw = switch_to_host_task, post = after it up to the end of the bind stage, pre = the rest), tail (transport, wall, p50 / p99 of the transport histogram as its
+ * bucket's upper bound, max since boot).  wall = the vec span of the call (dispatch entry -> return to user mode, `ps5: sys`), so wall minus acq and the kernel stages is the Sony trap, the vec pre/post and
+ * the return.  Then the histogram of all calls (`hist`, four lines of six buckets: b = the first bucket, n = the calls per bucket, bucket b's upper bound is 2^(7+b) cycles).  acq includes the real-time lend
+ * (`ps5: pri ceiling cycles`), release the unlend (and lkl_sched_park and the lease put).
  */
 #define SP_TOP 5u
 #define SP_ALL SP_ROWS
 static struct k_sysprof sp_cur, sp_prev;
 static lkl_u64 sp_wall_prev[SP_ROWS], sp_wn_prev[SP_ROWS], sp_seq, sp_last_ns;
 
-/* The upper bound, in cycles, of the bucket that holds the num/den quantile of a histogram of @total calls. */
-static lkl_u64 sp_quantile(const lkl_u32 *h, lkl_u64 total, lkl_u32 num, lkl_u32 den)
+/* The upper bound, in cycles, of the bucket that holds the num/den quantile of a histogram (its own total: a call enters it when its release is known, one hold later than the sums). */
+static lkl_u64 sp_quantile(const lkl_u32 *h, lkl_u32 num, lkl_u32 den)
 {
-    lkl_u64 want = (total * num + den - 1) / den, acc = 0;
+    lkl_u64 total = 0, want, acc = 0;
     lkl_u32 b;
 
+    for (b = 0; b < SP_HIST; b++)
+        total += h[b];
     if (total == 0)
         return 0;
+    want = (total * num + den - 1) / den;
     for (b = 0; b < SP_HIST; b++) {
         acc += h[b];
         if (acc >= want)
@@ -1112,16 +1116,19 @@ static lkl_u64 sp_quantile(const lkl_u32 *h, lkl_u64 total, lkl_u32 num, lkl_u32
 
 static lkl_u64 sp_transport(const lkl_u64 *c)
 {
-    return c[1] + c[2] + c[3] + c[5] + c[6];                /* bind import prebody export unbind */
+    return c[1] + c[2] + c[3] + c[5] + c[6] + c[7];         /* bind import prebody export unbind release */
 }
 
 static void sp_row_lines(lkl_u32 id, lkl_u64 n, const lkl_u64 *c, const lkl_u32 *h, lkl_u64 max, lkl_u64 wall, lkl_u64 wn, lkl_u64 share)
 {
+    const lkl_u64 sw = c[8] / n, post = c[9] / n, bind = c[1] / n;
+
     lkl_printf("ps5: sysprof call nr=%u n=%llu share=%llu\n", id, LU(n), LU(share));
-    lkl_printf("ps5: sysprof stage nr=%u acq=%llu bind=%llu import=%llu prebody=%llu\n", id, LU(c[0] / n), LU(c[1] / n), LU(c[2] / n), LU(c[3] / n));
+    lkl_printf("ps5: sysprof stage nr=%u acq=%llu bind=%llu import=%llu prebody=%llu\n", id, LU(c[0] / n), LU(bind), LU(c[2] / n), LU(c[3] / n));
     lkl_printf("ps5: sysprof stage2 nr=%u body=%llu export=%llu unbind=%llu release=%llu\n", id, LU(c[4] / n), LU(c[5] / n), LU(c[6] / n), LU(c[7] / n));
-    lkl_printf("ps5: sysprof tail nr=%u transport=%llu wall=%llu p50=%llu p99=%llu max=%llu\n", id, LU(sp_transport(c) / n), LU(wn ? wall / wn : 0), LU(sp_quantile(h, n, 50, 100)),
-               LU(sp_quantile(h, n, 99, 100)), LU(max));
+    lkl_printf("ps5: sysprof bind nr=%u sw=%llu post=%llu pre=%llu\n", id, LU(sw), LU(post), LU(bind > sw + post ? bind - sw - post : 0));
+    lkl_printf("ps5: sysprof tail nr=%u transport=%llu wall=%llu p50=%llu p99=%llu max=%llu\n", id, LU(sp_transport(c) / n), LU(wn ? wall / wn : 0), LU(sp_quantile(h, 50, 100)),
+               LU(sp_quantile(h, 99, 100)), LU(max));
 }
 
 static void dump_sysprof(void)

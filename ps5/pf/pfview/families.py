@@ -326,6 +326,7 @@ ps5: sysprof window | prof15c | interval=ms | seq:g ms:i:ms calls:i
 ps5: sysprof call | prof15c | key=nr | n:i share:i
 ps5: sysprof stage | prof15c | key=nr | acq:i:cyc bind:i:cyc import:i:cyc prebody:i:cyc
 ps5: sysprof stage2 | prof15c | key=nr | body:i:cyc export:i:cyc unbind:i:cyc release:i:cyc
+ps5: sysprof bind | prof15c | key=nr | sw:i:cyc post:i:cyc pre:i:cyc
 ps5: sysprof tail | prof15c | key=nr | transport:i:cyc wall:i:cyc p50:i:cyc p99:i:cyc max:g:cyc
 ps5: sysprof hist | prof15c | key=b | n=[b0:h:calls,b1:h:calls,b2:h:calls,b3:h:calls,b4:h:calls,b5:h:calls]
 # core/target/ps5/ps5_pri.c ceiling_cycles_print: cycles of the thread-locked part of the real-time lend decision and of the lend's end (cumulative since BOOT)

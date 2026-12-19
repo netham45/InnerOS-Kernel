@@ -265,11 +265,15 @@ US = 1e6
 def sysprof_rows(S, s_gauge):
     """The always-on per-syscall stage profile (`ps5: sysprof`, core ps5_prof.c dump_sysprof; kernel asm/sysprof.h) and the real-time lend cost (`ps5: pri ceiling cycles`): where the transport
     time of a guest syscall goes, per window.  Stage means are TSC cycles per call converted to us; nr=480 is every syscall together, 479 every number above 478.  acq includes the lend (680), release the
-    unlend; transport = bind + import + prebody + export + unbind (everything of the call that is not the Linux body); wall = the vec span of the call (so wall minus the stages is the trap and vec
-    pre/post); p50 / p99 are the upper bounds of their histogram bucket (a power of two of cycles), so they read up to 2x high."""
+    unlend, lkl_sched_park and the lease put; transport = bind + import + prebody + export + unbind + release (everything of the call except the lease wait and the Linux body); the bind split shows
+    switch_to_host_task and what surrounds it; wall = the vec span of the call (so wall minus acq and the stages is the trap and vec pre/post); p50 / p99 are the upper bounds of their histogram bucket
+    (a power of two of cycles), so they read up to 2x high."""
     rows = []
     if S.find(SYSPROF + 'tail', 'transport', 'nr=480'):
         rows.append(Row('syscall stages, all calls (mean per call)', 'us', [s_gauge(st, SYSPROF + fam, [st], US, key='nr=480') for st, fam in SYSPROF_STAGES]))
+        rows.append(Row('syscall bind stage split, all calls (mean per call)', 'us',
+                        [s_gauge('switch_to_host_task', SYSPROF + 'bind', ['sw'], US, key='nr=480'), s_gauge('after the switch', SYSPROF + 'bind', ['post'], US, key='nr=480'),
+                         s_gauge('before the switch', SYSPROF + 'bind', ['pre'], US, key='nr=480')]))
         rows.append(Row('syscall transport per call, all calls', 'us', [s_gauge(f, SYSPROF + 'tail', [f], US, key='nr=480') for f in ('transport', 'wall', 'p50', 'p99')]))
         rows.append(Row('syscalls counted per window', 'calls', [s_gauge('calls', SYSPROF + 'window', ['calls'])]))
         present = set(S.keys(SYSPROF + 'tail', 'transport'))

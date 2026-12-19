@@ -35,6 +35,7 @@ WINDOW = [
     'ps5: sysprof call nr=480 n=1000000 share=1000',
     'ps5: sysprof stage nr=480 acq=100 bind=1163 import=412 prebody=281',
     'ps5: sysprof stage2 nr=480 body=3400 export=605 unbind=0 release=160',
+    'ps5: sysprof bind nr=480 sw=300 post=500 pre=363',
     'ps5: sysprof tail nr=480 transport=2461 wall=9000 p50=2048 p99=16384 max=987654',
     'ps5: sysprof call nr=202 n=400000 share=420',
     'ps5: sysprof stage nr=202 acq=110 bind=1200 import=400 prebody=300',
@@ -66,6 +67,8 @@ class Families(unittest.TestCase):
         self.assertEqual(p[('ps5: sysprof call', 'nr=202', 'share')], [420])
         self.assertAlmostEqual(p[('ps5: sysprof stage', 'nr=480', 'bind')][0], 1163 / HZ)         # cycles become seconds
         self.assertAlmostEqual(p[('ps5: sysprof stage2', 'nr=202', 'release')][0], 150 / HZ)
+        self.assertAlmostEqual(p[('ps5: sysprof bind', 'nr=480', 'pre')][0], 363 / HZ)
+        self.assertAlmostEqual(p[('ps5: sysprof bind', 'nr=480', 'sw')][0], 300 / HZ)
         self.assertAlmostEqual(p[('ps5: sysprof tail', 'nr=480', 'p99')][0], 16384 / HZ)
         self.assertAlmostEqual(p[('ps5: sysprof tail', 'nr=480', 'wall')][0], 9000 / HZ)
         self.assertEqual(p[('ps5: sysprof window', '', 'calls')], [1000000])
@@ -131,7 +134,8 @@ class Rows(unittest.TestCase):
     def test_rows_and_traces(self):
         S, rows, made = self.build(WINDOW)
         labels = [r.label for r in rows]
-        self.assertEqual(labels[:3], ['syscall stages, all calls (mean per call)', 'syscall transport per call, all calls', 'syscalls counted per window'])
+        self.assertEqual(labels[:4], ['syscall stages, all calls (mean per call)', 'syscall bind stage split, all calls (mean per call)', 'syscall transport per call, all calls',
+                                      'syscalls counted per window'])
         self.assertIn('transport per call by syscall', labels)
         self.assertIn('real-time lend: thread-locked decision / end (mean)', labels)
         stages = rows[0].traces

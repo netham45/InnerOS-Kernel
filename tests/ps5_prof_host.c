@@ -249,6 +249,8 @@ int lkl_sysprof_snapshot(struct k_sysprof *o)
         w->n = 1000000ull * (r + 1) * big;
         for (i = 0; i < SP_STAGES; i++)
             w->cyc[i] = w->n * (50 + 10 * i + 7 * r);
+        w->cyc[8] = w->cyc[1] / 4;                              /* bind_sw and bind_post are parts of bind */
+        w->cyc[9] = w->cyc[1] / 2;
         w->max = 987654321ull * big;
         for (b = 0; b < SP_HIST; b++)
             w->hist[b] = (lkl_u32)(w->n / SP_HIST);           /* every bucket non-empty: the longest report */
@@ -495,7 +497,8 @@ int main(void)
             CHECK(strstr(ring, "ps5: sysprof call nr=479 n=12000000 share=") != NULL && strstr(ring, "ps5: sysprof call nr=233 n=11000000 share=") != NULL);
             CHECK(strstr(ring, "ps5: sysprof stage nr=479 acq=127 bind=137 import=147 prebody=157\n") != NULL);
             CHECK(strstr(ring, "ps5: sysprof stage2 nr=479 body=167 export=177 unbind=187 release=197\n") != NULL);
-            CHECK(strstr(ring, "ps5: sysprof tail nr=479 transport=805 wall=") != NULL && strstr(ring, " p50=262144 p99=1073741824 max=987654321\n") != NULL);
+            CHECK(strstr(ring, "ps5: sysprof bind nr=479 sw=34 post=68 pre=35\n") != NULL);
+            CHECK(strstr(ring, "ps5: sysprof tail nr=479 transport=1002 wall=") != NULL && strstr(ring, " p50=262144 p99=1073741824 max=987654321\n") != NULL);
             CHECK(strstr(ring, "ps5: sysprof call nr=230 ") != NULL && strstr(ring, "ps5: sysprof call nr=202 ") == NULL && strstr(ring, "ps5: sysprof call nr=3 ") == NULL);
             CHECK(strstr(ring, "ps5: sysprof hist b=0 n=3249996/3249996/3249996/3249996/3249996/3249996\n") != NULL && strstr(ring, "ps5: sysprof hist b=18 n=3249996/3249996/3249996/3249996/3249996/3249996\n") != NULL);
         }

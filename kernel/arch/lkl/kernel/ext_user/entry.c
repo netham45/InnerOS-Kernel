@@ -564,6 +564,7 @@ int lkl_ext_user_register_xstate_ops(struct lkl_external_task *handle,
 int lkl_ext_user_begin_cpu_held(struct lkl_external_task *handle)
 {
 	struct task_struct *task;
+	struct lkl_sysprof_pending *prof;
 	lkl_ext_user_check_uapi_layouts();
 	task = lkl_ext_user_task_struct(handle);
 	if (!task)
@@ -579,8 +580,13 @@ int lkl_ext_user_begin_cpu_held(struct lkl_external_task *handle)
 	task->thread.ext_user_active = true;
 	lkl_external_ident_note_begin(task);
 	task->thread.ext_user_task = handle;
+	prof = lkl_external_task_sysprof_slot(handle);
+	if (prof)		/* always-on syscall stage profile (asm/sysprof.h): the bind stage split at switch_to_host_task */
+		prof->sw0 = lkl_cpu_acct_tsc();
 	if (!READ_ONCE(task->exit_state))
 		switch_to_host_task(task);
+	if (prof)
+		prof->sw1 = lkl_cpu_acct_tsc();
 	lkl_ext_user_uaccess_reset();
 	task->thread.xstate_error = 0;
 	{

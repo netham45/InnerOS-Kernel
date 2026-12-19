@@ -10,15 +10,18 @@
  *
  * Stages, all TSC cycles of the guest endpoint's own entry:
  *   ACQ      enter -> lease acquired: the lease wait, and the real-time lend made before the acquire attempt (ps5_pri.c, `ps5: pri ceiling cycles`)
- *   BIND     lease held -> the Linux task is current (switch_to_host_task: path 0 nothing, path 1 a scheduler round trip)
+ *   BIND     lease held -> the Linux task is current and its entry state is in place (lkl_ext_user_begin_cpu_held: switch_to_host_task, uaccess reset, the user time the native thread ran)
  *   IMPORT   registers / xstate / fs-gs / LDT into the Linux task
  *   PREBODY  ptrace / seccomp / audit / entry work up to the syscall body
  *   BODY     the Linux syscall handler (includes any sleep inside it)
  *   EXPORT   signals, xstate and registers back out, uaccess resets
  *   UNBIND   export done -> the lease release begins (commit, sclat, stamps)
- *   RELEASE  release begins -> the entry has returned from lkl_ext_user_end_acct (park, lease put, unlend)
- * UNBIND and RELEASE are only known after the lease is released, so a hold leaves them in its handle and the same task's next hold adds them to the row of the call they belong to.
- * `transport` = BIND + IMPORT + PREBODY + EXPORT (the part the original per-stage means of `ps5: steps` covered) and is what the histogram and the ranking use.
+ *   RELEASE  release begins -> the entry has returned from lkl_ext_user_end_acct (lkl_sched_park, lease put, unlend)
+ *   BIND_SW  inside BIND: switch_to_host_task alone (path 0 same task, path 1 a scheduler round trip)
+ *   BIND_POST inside BIND: after switch_to_host_task up to the end of BIND (uaccess reset, the native user time charge, the phase marker); BIND minus both is the work before the switch
+ * UNBIND and RELEASE are only known after the lease is released, so a hold leaves them in its handle and the same task's next hold adds them to the row of the call they belong to, together
+ * with the call's histogram entry.  `transport` = BIND + IMPORT + PREBODY + EXPORT + UNBIND + RELEASE (everything of the call except the lease wait and the Linux body): the histogram, the
+ * maximum and the ranking use it.  BIND_SW and BIND_POST are parts of BIND, not extra.
  *
  * Self-contained on purpose: the host test (tests/lkl_sysprof_host.c) compiles this header alone.
  */
@@ -34,7 +37,9 @@
 #define LKL_SYSPROF_EXPORT 5
 #define LKL_SYSPROF_UNBIND 6
 #define LKL_SYSPROF_RELEASE 7
-#define LKL_SYSPROF_STAGES 8
+#define LKL_SYSPROF_BIND_SW 8
+#define LKL_SYSPROF_BIND_POST 9
+#define LKL_SYSPROF_STAGES 10
 /* Rows: syscall numbers 0..478, the last row collects every larger number (and the 32-bit numbers share the rows of the 64-bit ones). */
 #define LKL_SYSPROF_ROWS 480
 /* Histogram of the transport total: bucket 0 is < 128 cycles, bucket b (1..22) is [2^(6+b), 2^(7+b)) so its upper bound is 2^(7+b), the last bucket (23) is open. */
@@ -57,6 +62,8 @@ struct lkl_sysprof {
 /* What a finished hold leaves in its handle for the task's next hold. */
 struct lkl_sysprof_pending {
 	u64 unbind, release;
+	u64 partial;			/* the call's transport known under the lease (bind + import + prebody + export) */
+	u64 sw0, sw1;			/* TSC around switch_to_host_task of the entry that is being held (written by lkl_ext_user_begin_cpu_held) */
 	u32 nr;
 	u32 valid;
 };
@@ -86,14 +93,18 @@ static inline u64 lkl_sysprof_span(u64 from, u64 to)
 	return from && to > from ? to - from : 0;
 }
 
-/* The deferred stages of the previous hold of this task, now that the lease is held again. */
+/* The deferred stages of the previous hold of this task, now that the lease is held again: its unbind and release, and with them its histogram entry and its maximum. */
 static inline void lkl_sysprof_add_pending(struct lkl_sysprof_row *rows, struct lkl_sysprof_pending *p)
 {
 	if (p->valid) {
 		struct lkl_sysprof_row *r = &rows[lkl_sysprof_row_of(p->nr)];
+		u64 transport = p->partial + p->unbind + p->release;
 
 		r->cyc[LKL_SYSPROF_UNBIND] += p->unbind;
 		r->cyc[LKL_SYSPROF_RELEASE] += p->release;
+		if (transport > r->max)
+			r->max = transport;
+		r->hist[lkl_sysprof_bucket(transport)]++;
 		p->valid = 0;
 	}
 }
@@ -105,7 +116,7 @@ static inline void lkl_sysprof_add_pending(struct lkl_sysprof_row *rows, struct 
 static inline int lkl_sysprof_hold(struct lkl_sysprof_row *rows, struct lkl_sysprof_pending *pending, u64 nr, const u64 *step, u64 enter, u64 acquired)
 {
 	struct lkl_sysprof_row *r;
-	u64 d[LKL_SYSPROF_STAGES], transport;
+	u64 d[LKL_SYSPROF_STAGES];
 	unsigned int i;
 
 	lkl_sysprof_add_pending(rows, pending);
@@ -119,14 +130,13 @@ static inline int lkl_sysprof_hold(struct lkl_sysprof_row *rows, struct lkl_sysp
 	d[LKL_SYSPROF_EXPORT] = lkl_sysprof_span(step[4], step[5]);
 	d[LKL_SYSPROF_UNBIND] = 0;
 	d[LKL_SYSPROF_RELEASE] = 0;
-	transport = d[LKL_SYSPROF_BIND] + d[LKL_SYSPROF_IMPORT] + d[LKL_SYSPROF_PREBODY] + d[LKL_SYSPROF_EXPORT];
+	d[LKL_SYSPROF_BIND_SW] = lkl_sysprof_span(pending->sw0, pending->sw1);
+	d[LKL_SYSPROF_BIND_POST] = lkl_sysprof_span(pending->sw1, step[1]);
 	r = &rows[lkl_sysprof_row_of(nr)];
 	r->n++;
 	for (i = 0; i < LKL_SYSPROF_STAGES; i++)
 		r->cyc[i] += d[i];
-	if (transport > r->max)
-		r->max = transport;
-	r->hist[lkl_sysprof_bucket(transport)]++;
+	pending->partial = d[LKL_SYSPROF_BIND] + d[LKL_SYSPROF_IMPORT] + d[LKL_SYSPROF_PREBODY] + d[LKL_SYSPROF_EXPORT];
 	pending->nr = (u32)lkl_sysprof_row_of(nr);
 	return 1;
 }
