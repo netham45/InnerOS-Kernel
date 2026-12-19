@@ -697,6 +697,7 @@ int lkl_external_task_fast_recheck(void *t) { (void)t; return -11; }
 int lkl_external_task_fast_ident(void *t, unsigned int nr, unsigned long long *r) { (void)t; (void)nr; (void)r; return 1; }   /* identity table: never reached while it is not enabled */
 void lkl_external_ident_enable(int on) { (void)on; }
 int lkl_external_task_fast_futex_wake(void *t, unsigned long a, unsigned long long *r) { (void)t; (void)a; (void)r; return 1; }
+int lkl_external_task_fast_futex_wait(void *t, unsigned long a) { (void)t; (void)a; return 1; }
 static int m_futex_enabled, m_futex_unavailable;
 void lkl_external_futex_fast_enable(int on) { m_futex_enabled = on; }
 int lkl_external_futex_fast_supported(void) { return !m_futex_unavailable; }

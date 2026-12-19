@@ -1069,16 +1069,18 @@ static void dump_idle(void)
                LU(hist_pct_us(id.hist[1], id.count[1], 99)), LU(id.barges));
 }
 
-/* The private futex-wake table (LKL_BOOT_F_FASTFUTEX), cumulative since BOOT: hits = answered without the lease; the refusals by class. */
+/* The private futex tables (LKL_BOOT_F_FASTFUTEX), cumulative since BOOT.  fastfx: the wake table, hits = answered "0 woken" without the lease, the refusals by class.  fastfx wait: private FUTEX_WAIT
+ * without timeout whose word differs = -EAGAIN without the lease (hits); equal = the caller sleeps (ordinary entry); fault / refused = anything else. */
 static void dump_fastfutex(void)
 {
     struct lkl_vec_fastfutex_stats f;
 
     lkl_vec_fastfutex_stats_get(&f);
-    if (f.attempts == 0)
+    if (f.attempts == 0 && f.wait_attempts == 0)
         return;
     lkl_printf("ps5: fastfx attempts=%llu hits=%llu bitset_hits=%llu refused=%llu nonempty=%llu policy=%llu acct=%llu args=%llu\n", LU(f.attempts), LU(f.hits), LU(f.bitset_hits), LU(f.refused),
                LU(f.nonempty), LU(f.policy), LU(f.acct), LU(f.args));
+    lkl_printf("ps5: fastfx wait attempts=%llu hits=%llu equal=%llu fault=%llu refused=%llu\n", LU(f.wait_attempts), LU(f.wait_hits), LU(f.wait_equal), LU(f.wait_fault), LU(f.wait_refused));
 }
 
 /*

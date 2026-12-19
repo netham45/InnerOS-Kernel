@@ -68,6 +68,14 @@ static struct {
     int futex_in_frame;
     int futex_knob;                 /* last lkl_external_futex_fast_enable() argument, -1 = never called */
     int futex_knob_alive_at_enable; /* lkl_vec_fastfutex_enabled() when the knob was switched on (must be 0: Linux side first) */
+    int wait_rc;                    /* what lkl_external_task_fast_futex_wait returns (FFX_*) */
+    int wait_calls;
+    unsigned long wait_uaddr;
+    int wait_in_frame;
+    uint32_t word;                  /* what the task's copyin of the futex word returns */
+    int copyins, copyin_fail, copyin_in_frame;
+    unsigned long ci_uaddr;
+    unsigned ci_len;
     int time_due;                   /* vec_user_time_due() */
     int time_due_in_frame;
     int due_calls;
@@ -157,6 +165,28 @@ void lkl_external_futex_fast_enable(int on)
     W.futex_knob = on;
     if (on)
         W.futex_knob_alive_at_enable = lkl_vec_fastfutex_enabled();
+}
+int lkl_external_task_fast_futex_wait(void *task, unsigned long uaddr)
+{
+    (void)task;
+    W.wait_calls++;
+    W.wait_uaddr = uaddr;
+    W.wait_in_frame = W.in_frame;
+    if (W.time_due_in_frame)
+        W.time_due = 1;
+    return W.wait_rc;
+}
+static int mock_copyin(const void *u, void *k, unsigned long len)
+{
+    W.copyins++;
+    W.ci_uaddr = (unsigned long)(uintptr_t)u;
+    W.ci_len = (unsigned)len;
+    if (W.in_frame)
+        W.copyin_in_frame = 1;
+    if (W.copyin_fail)
+        return 14;
+    memcpy(k, &W.word, len < 4 ? len : 4);
+    return 0;
 }
 int vec_user_time_due(void *td, struct lkl_ktask *kt) { (void)td; (void)kt; W.due_calls++; return W.time_due; }
 int lkl_external_task_fast_recheck(void *task)
@@ -749,6 +779,7 @@ static void futex_world(void)
 {
     world_reset();
     lkl_vec_fastfutex_enable();
+    W.word = 1;                                 /* the futex word equals the expected value (futex_regs: val = 1) unless a test changes it */
 }
 
 static struct lkl_vec_regs futex_regs(uint64_t uaddr, uint64_t op, uint64_t val3)
@@ -989,12 +1020,151 @@ static void test_futex_quiesce(void)
     world_free();
 }
 
+/* ---- the lease-free -EAGAIN of a private futex wait (no timeout, the word differs) ---- */
+#define OP_WAIT_PRIVATE        0x80u
+#define OP_WAIT_BITSET_PRIVATE 0x89u
+
+/* a refused wait attempt leaves registers untouched, notes nothing, writes no user memory, never touches the wake gate */
+static void wait_refused(struct lkl_vec_regs before, int gate_calls, int copyins)
+{
+    struct lkl_vec_regs r = before;
+    int rc;
+
+    W.notes = 0; W.copyouts = 0; W.futex_calls = 0; W.wait_calls = 0; W.copyins = 0;
+    rc = vec_fast_try(W.td, W.kt, &r);
+    CHECK(rc == VF_NORMAL);
+    CHECK(memcmp(&r, &before, sizeof(r)) == 0);
+    CHECK(W.notes == 0 && W.copyouts == 0 && W.futex_calls == 0 && W.wait_calls == gate_calls && W.copyins == copyins);
+}
+
+static void test_futex_wait(void)
+{
+    struct lkl_vec_regs r, before;
+    struct lkl_vec_fastfutex_stats st0, st;
+    int rc;
+
+    futex_world();
+    lkl_vec_fastfutex_stats_get(&st0);
+    W.word = 2;                                                           /* the expected value is 1: the word changed */
+    before = futex_regs(0x7f0012345670ull, OP_WAIT_PRIVATE, 0);
+    r = before; r.rax = 77;
+    CHECK(vec_fast_try(W.td, W.kt, &r) == VF_DONE && r.rax == (uint64_t)-11);
+    before.rax = (uint64_t)-11;
+    CHECK(memcmp(&r, &before, sizeof(r)) == 0);                           /* only rax changes */
+    CHECK(W.wait_calls == 1 && W.wait_uaddr == 0x7f0012345670ul && W.wait_in_frame == 1 && W.futex_calls == 0);
+    CHECK(W.copyins == 1 && W.ci_uaddr == 0x7f0012345670ul && W.ci_len == 4 && !W.copyin_in_frame);   /* the word is read after the gate, outside the frame */
+    CHECK(W.copyouts == 0 && W.notes == 0 && W.bind_calls == 0 && W.recheck_calls == 0 && W.ident_calls == 0);
+    r = futex_regs(0x7f0012345674ull, OP_WAIT_BITSET_PRIVATE, 0xffffffffull);       /* WAIT_BITSET with a nonzero bitset */
+    r.rdx = 0xdead000000000001ull;                                        /* only the low 32 bits are the expected value */
+    CHECK(vec_fast_try(W.td, W.kt, &r) == VF_DONE && r.rax == (uint64_t)-11 && W.wait_uaddr == 0x7f0012345674ul);
+    r = futex_regs(0x7f0012345678ull, OP_WAIT_BITSET_PRIVATE, 0xdeadbeef00000001ull);
+    CHECK(vec_fast_try(W.td, W.kt, &r) == VF_DONE && r.rax == (uint64_t)-11);
+    lkl_vec_fastfutex_stats_get(&st);
+    CHECK(st.wait_hits - st0.wait_hits == 3 && st.wait_attempts - st0.wait_attempts == 3 && st.wait_equal == st0.wait_equal && st.wait_fault == st0.wait_fault && st.wait_refused == st0.wait_refused);
+    CHECK(st.attempts == st0.attempts && st.hits == st0.hits && st.refused == st0.refused);         /* the wake counters are the wake table's */
+
+    /* the word still equals the expected value: the caller sleeps, the ordinary entry queues it; the upper 32 bits of val are not part of it */
+    W.word = 1;
+    wait_refused(futex_regs(0x7f0012345670ull, OP_WAIT_PRIVATE, 0), 1, 1);
+    before = futex_regs(0x7f0012345670ull, OP_WAIT_PRIVATE, 0);
+    before.rdx = 0xdead000000000001ull;
+    wait_refused(before, 1, 1);
+    lkl_vec_fastfutex_stats_get(&st);
+    CHECK(st.wait_equal - st0.wait_equal == 2);
+    /* the word cannot be read: the ordinary entry answers -EFAULT or maps the page */
+    W.word = 2; W.copyin_fail = 1;
+    wait_refused(futex_regs(0x7f0012345670ull, OP_WAIT_PRIVATE, 0), 1, 1);
+    W.copyin_fail = 0;
+    lkl_vec_fastfutex_stats_get(&st);
+    CHECK(st.wait_fault - st0.wait_fault == 1);
+    /* a gate refusal (policy, uncharged time, unaligned / out-of-range address) never reads the word */
+    { static const int rcs[] = { 1 /* POLICY */, 4 /* ACCT */, 6 /* ARGS */, 5 /* NONEMPTY */, 77 };
+      for (unsigned i = 0; i < sizeof(rcs) / sizeof(rcs[0]); i++) {
+          W.wait_rc = rcs[i];
+          wait_refused(futex_regs(0x7f0012345670ull, OP_WAIT_PRIVATE, 0), 1, 0);
+      }
+      W.wait_rc = 0; }
+    lkl_vec_fastfutex_stats_get(&st);
+    CHECK(st.wait_refused - st0.wait_refused == 5);
+    /* ops: WAIT_BITSET with bitset 0 is -EINVAL in Linux; a timeout pointer is validated by the ordinary entry first; CLOCK_REALTIME and shared waits are not ours */
+    wait_refused(futex_regs(0x7f0012345670ull, OP_WAIT_BITSET_PRIVATE, 0), 0, 0);
+    wait_refused(futex_regs(0x7f0012345670ull, OP_WAIT_BITSET_PRIVATE, 0x100000000ull), 0, 0);
+    before = futex_regs(0x7f0012345670ull, OP_WAIT_PRIVATE, 0);
+    before.r10 = 0x7f00aaaa0000ull;
+    wait_refused(before, 0, 0);
+    before = futex_regs(0x7f0012345670ull, OP_WAIT_BITSET_PRIVATE, 0xffffffffull);
+    before.r10 = 1;
+    wait_refused(before, 0, 0);
+    wait_refused(futex_regs(0x7f0012345670ull, 0x189, 0xffffffffull), 0, 0);       /* WAIT_BITSET|PRIVATE|CLOCK_REALTIME */
+    wait_refused(futex_regs(0x7f0012345670ull, 0x00, 0), 0, 0);                    /* shared FUTEX_WAIT */
+    wait_refused(futex_regs(0x7f0012345670ull, 0x09, 0xffffffffull), 0, 0);        /* shared WAIT_BITSET */
+    wait_refused(futex_regs(0x7f0012345670ull, 0x82, 0), 0, 0);                    /* FUTEX_REQUEUE_PRIVATE */
+    wait_refused(futex_regs(0x7f0012345670ull, 0x8b, 0), 0, 0);                    /* FUTEX_CMP_REQUEUE_PI|PRIVATE */
+    W.kt->ia32_process = 1;
+    wait_refused(futex_regs(0x7f0012345670ull, OP_WAIT_PRIVATE, 0), 0, 0);        /* an i386 process uses its own numbers */
+    W.kt->ia32_process = 0;
+    before = futex_regs(0x7f0012345670ull, OP_WAIT_PRIVATE, 0);
+    before.orig_rax |= 1ull << 32;
+    wait_refused(before, 0, 0);
+    world_free();
+
+    /* the native gates: nothing is attempted, nothing is read */
+    { const struct lkl_vec_regs q = futex_regs(0x7f0000001000ull, OP_WAIT_PRIVATE, 0);
+      futex_world(); W.word = 2; W.dead = 1; wait_refused(q, 0, 0); world_free();
+      futex_world(); W.word = 2; __atomic_store_n(&W.kt->killed, 1, __ATOMIC_SEQ_CST); wait_refused(q, 0, 0); world_free();
+      futex_world(); W.word = 2; __atomic_store_n(&W.kt->kick_pending, 1, __ATOMIC_SEQ_CST); wait_refused(q, 0, 0); world_free();
+      futex_world(); W.word = 2; __atomic_store_n(&W.kt->in_entry, 1, __ATOMIC_SEQ_CST); wait_refused(q, 0, 0); world_free();
+      futex_world(); W.word = 2; W.td->td_siglist[0] |= 1u << (VEC_BSD_SIGKILL - 1); wait_refused(q, 0, 0); world_free();
+      futex_world(); W.word = 2; W.proc->p_flag |= VEC_BSD_P_SINGLE_EXIT; wait_refused(q, 0, 0); world_free();
+      futex_world(); W.word = 2; W.td->td_siglist[0] |= 1u << (15 - 1); wait_refused(q, 0, 0); world_free();
+      futex_world(); W.word = 2; W.proc->p_siglist[1] |= 1u; wait_refused(q, 0, 0); world_free();
+      futex_world(); W.word = 2; W.time_due = 1; wait_refused(q, 0, 0); world_free();
+      /* a kick / signal / due time that lands while the word is being read: the ordinary entry sees it first */
+      futex_world(); W.word = 2; W.kick_in_compute = 1; wait_refused(q, 1, 1); world_free();
+      futex_world(); W.word = 2; W.signal_in_compute = 1; wait_refused(q, 1, 1); world_free();
+      futex_world(); W.word = 2; W.time_due_in_frame = 1; wait_refused(q, 1, 1); world_free(); }
+
+    /* a core fault inside the gate: DEAD is DEAD, EXIT is the ordinary entry's; nothing is read */
+    futex_world(); W.word = 2; W.frame_result = LKL_HOST_ENTRY_DEAD;
+    r = futex_regs(0x7f0000001000ull, OP_WAIT_PRIVATE, 0);
+    W.copyins = 0;
+    rc = vec_fast_try(W.td, W.kt, &r);
+    CHECK(rc == VF_DEAD && W.copyins == 0);
+    world_free();
+    futex_world(); W.word = 2; W.frame_result = LKL_HOST_ENTRY_EXIT;
+    r = futex_regs(0x7f0000001000ull, OP_WAIT_PRIVATE, 0);
+    W.copyins = 0;
+    rc = vec_fast_try(W.td, W.kt, &r);
+    CHECK(rc == VF_NORMAL && W.copyins == 0);
+    world_free();
+
+    /* the table off: nothing is attempted */
+    world_reset(); W.word = 2;
+    wait_refused(futex_regs(0x7f0000001000ull, OP_WAIT_PRIVATE, 0), 0, 0);
+    world_free();
+
+    /* i386 (int 0x80, futex number 240): ebx = uaddr, ecx = op, edx = val, esi = timeout, ebp = val3; the result is eax */
+    futex_world(); W.word = 2;
+    r = mk(LKL_IA32_NR_FUTEX, 0xbad0000, 0xbad0004);
+    r.rbx = 0xfeed000000712340ull; r.rcx = 0xfeed000000000080ull; r.rdx = 0xdead000000000001ull; r.rsi = 0; r.rbp = 0;
+    r.orig_rax = LKL_NR_IA32_TAG | LKL_IA32_NR_FUTEX;
+    before = r;
+    CHECK(vec_fast_try_ia32(W.td, W.kt, &r) == VF_DONE && r.rax == 0xfffffff5ull && W.wait_uaddr == 0x712340);
+    before.rax = 0xfffffff5ull;
+    CHECK(memcmp(&r, &before, sizeof(r)) == 0);
+    r = before; r.rax = r.orig_rax; r.rsi = 0x100100;                      /* a timeout pointer */
+    before = r; W.wait_calls = 0;
+    CHECK(vec_fast_try_ia32(W.td, W.kt, &r) == VF_NORMAL && memcmp(&r, &before, sizeof(r)) == 0 && W.wait_calls == 0);
+    world_free();
+}
+
 
 int main(void)
 {
     mock_fill_kabi(&lkl_core_kabi);
     lkl_core_host_ops.time = host_time_ns;
     lkl_core_imports.copyout = mock_copyout;
+    lkl_core_imports.copyin = mock_copyin;
     lkl_core_imports.pause_sbt = (int (*)(const char *, lki_sbt, lki_sbt, int))mock_pause;
     fast_test_tsc = fake_tsc;
     test_served();
@@ -1018,6 +1188,7 @@ int main(void)
     test_futex_gates();
     test_futex_kernel_refusals();
     test_futex_quiesce();
+    test_futex_wait();
     /* quiesce with nothing in flight returns at once, no sleep */
     world_reset(); W.pauses = 0; CHECK(lkl_vec_fast_quiesce(10000) == 0); CHECK(W.pauses == 0); world_free();
     printf("{\"test\":\"core_vec_fast_glue_host\",\"checks\":%d,\"failures\":%d,\"exit\":%d}\n", g_checks, g_fail, g_fail ? 1 : 0);

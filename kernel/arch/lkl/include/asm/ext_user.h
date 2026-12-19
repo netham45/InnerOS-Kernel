@@ -141,6 +141,7 @@ int lkl_external_task_fast_ident(struct lkl_external_task *task, u32 nr, u64 *re
 #define LKL_FAST_FUTEX_NONEMPTY	5	/* the bucket has a waiter (this futex's, or an unrelated one sharing the bucket) */
 #define LKL_FAST_FUTEX_ARGS	6	/* unaligned or out-of-range address: the ordinary entry answers the error */
 int lkl_external_task_fast_futex_wake(struct lkl_external_task *task, unsigned long uaddr, u64 *ret);
+int lkl_external_task_fast_futex_wait(struct lkl_external_task *task, unsigned long uaddr);	/* the same gates without the bucket probe: the caller reads the word and answers -EAGAIN (PS5_FUTEX_WAKE_FAST.md) */
 int lkl_external_futex_fast_supported(void);
 void lkl_external_futex_fast_enable(int on);
 void lkl_external_ident_enable(int on);

@@ -97,6 +97,11 @@ struct lkl_vec_fastfutex_stats {
     lkl_u64 acct;               /* uncharged native user time */
     lkl_u64 args;               /* unaligned / out-of-range address: the ordinary entry answers the error */
     lkl_u64 attempts;           /* wake calls that reached the table (right op, table on) */
+    lkl_u64 wait_attempts;      /* private FUTEX_WAIT / WAIT_BITSET without timeout that reached the table */
+    lkl_u64 wait_hits;          /* ... answered -EAGAIN (the word differed) without the lease */
+    lkl_u64 wait_equal;         /* ... the word equalled the expected value: the caller sleeps, the ordinary entry queues it */
+    lkl_u64 wait_fault;         /* ... the word could not be read: the ordinary entry answers */
+    lkl_u64 wait_refused;       /* ... any gate refusal (policy, accounting, address, kick, signal, DEAD) */
 };
 void lkl_vec_fastfutex_stats_get(struct lkl_vec_fastfutex_stats *out);
 

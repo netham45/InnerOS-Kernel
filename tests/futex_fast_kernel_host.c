@@ -128,6 +128,14 @@ static void expect(struct lkl_external_task *handle, unsigned long addr, int rc,
     assert(probes - before == n);
 }
 
+/* the wait gate: the same admission, never a bucket probe */
+static void expect_wait(struct lkl_external_task *handle, unsigned long addr, int rc)
+{
+    unsigned before = probes;
+    assert(lkl_external_task_fast_futex_wait(handle, addr) == rc);
+    assert(probes == before);
+}
+
 static void set_ptrace(void) { t[0].ptrace = 1; }
 static void set_pending(void) { h[0].user_ns_pending = 1; }
 static void arm_group_timer(void) { sig.posix_cputimers.timers_active = true; }
@@ -241,6 +249,55 @@ static void exercise(void)
     expect(&h[0], va, LKL_FAST_FUTEX_OK, 1);
     ++t[0].thread.pending_kernel_ns;
     expect(&h[0], va, LKL_FAST_FUTEX_ACCT, 0);
+
+    /* ---- the wait gate (PS5_FUTEX_WAKE_FAST.md: the core reads the word and answers -EAGAIN) ---- */
+    t[0].thread.pending_user_ns = 0;
+    t[0].thread.pending_kernel_ns = 0;
+    t[0].thread.ia32_process = false;
+    expect_wait(&h[0], va, LKL_FAST_FUTEX_OK);
+    futex_private_key(&key, &mm[0], va);
+    shared = futex_hash(&key);
+    shared->waiters.counter = 1;
+    expect_wait(&h[0], va, LKL_FAST_FUTEX_OK);                 /* a waiter in the bucket does not matter to a wait ... */
+    expect(&h[0], va, LKL_FAST_FUTEX_NONEMPTY, 1);             /* ... and still refuses the wake */
+    shared->waiters.counter = 0;
+    expect_wait(&h[0], va + 1, LKL_FAST_FUTEX_ARGS);           /* unaligned, outside the limit */
+    expect_wait(&h[0], LKL_EXT_USER_TASK_SIZE, LKL_FAST_FUTEX_ARGS);
+    expect_wait(&h[0], LKL_EXT_USER_TASK_SIZE - 4, LKL_FAST_FUTEX_OK);
+    expect_wait(&h[0], ~3UL, LKL_FAST_FUTEX_ARGS);
+    expect_wait((void *)1, va, LKL_FAST_FUTEX_POLICY);         /* not a handle */
+    tls = NULL;
+    expect_wait(&h[0], va, LKL_FAST_FUTEX_POLICY);             /* not the bound owner */
+    tls = &b[0];
+    b[0].mapping_transaction = true;
+    expect_wait(&h[0], va, LKL_FAST_FUTEX_POLICY);
+    b[0].mapping_transaction = false;
+    t[0].ptrace = 1;
+    expect_wait(&h[0], va, LKL_FAST_FUTEX_POLICY);             /* Linux policy */
+    t[0].ptrace = 0;
+    t[0].seccomp.mode = 2;
+    expect_wait(&h[0], va, LKL_FAST_FUTEX_POLICY);
+    t[0].seccomp.mode = 0;
+    t[0].ti.flags = _TIF_RESTORE_SIGMASK;
+    expect_wait(&h[0], va, LKL_FAST_FUTEX_POLICY);
+    t[0].ti.flags = 0;
+    t[0].mm = NULL;
+    expect_wait(&h[0], va, LKL_FAST_FUTEX_POLICY);             /* exit */
+    t[0].mm = &mm[0];
+    h[0].user_ns_pending = 1;
+    expect_wait(&h[0], va, LKL_FAST_FUTEX_ACCT);               /* uncharged native time */
+    h[0].user_ns_pending = 0;
+    on_probe = NULL;
+    t[0].thread.pending_user_ns = NSEC_PER_MSEC;
+    expect_wait(&h[0], va, LKL_FAST_FUTEX_ACCT);
+    t[0].thread.pending_user_ns = 0;
+    sig.posix_cputimers.timers_active = true;
+    expect_wait(&h[0], va, LKL_FAST_FUTEX_ACCT);
+    sig.posix_cputimers.timers_active = false;
+    lkl_external_futex_fast_enable(0);
+    expect_wait(&h[0], va, LKL_FAST_FUTEX_POLICY);             /* knob off */
+    lkl_external_futex_fast_enable(1);
+    expect_wait(&h[0], va, LKL_FAST_FUTEX_OK);
 }
 #endif
 
@@ -251,6 +308,7 @@ int main(void)
     assert(!lkl_external_futex_fast_supported());
     lkl_external_futex_fast_enable(1);
     assert(lkl_external_task_fast_futex_wake((void *)1, 0, &value) == LKL_FAST_FUTEX_POLICY);
+    assert(lkl_external_task_fast_futex_wait((void *)1, 0) == LKL_FAST_FUTEX_POLICY);
     assert(value == 0x1234 && probes == 0);
 #else
     assert(lkl_external_futex_fast_supported());

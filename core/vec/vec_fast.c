@@ -35,6 +35,7 @@ int lkl_external_task_fast_recheck(void *task);                              /* 
 int lkl_external_task_fast_ident(void *task, u32 nr, u64 *ret);               /* LKL_FAST_IDENT_*: 0 = *ret is the answer */
 void lkl_external_ident_enable(int on);                                       /* the Linux-side gate/publisher knob */
 int lkl_external_task_fast_futex_wake(void *task, unsigned long uaddr, u64 *ret);   /* LKL_FAST_FUTEX_*: 0 = *ret (0) is the answer */
+int lkl_external_task_fast_futex_wait(void *task, unsigned long uaddr);                 /* LKL_FAST_FUTEX_*: 0 = admitted, the caller reads the word */
 void lkl_external_futex_fast_enable(int on);                                  /* the Linux-side knob */
 /* Mirror of LKL_FAST_FUTEX_* in kernel/arch/lkl/include/asm/ext_user.h. */
 #define FFX_OK       0
@@ -389,6 +390,7 @@ struct futex_ctx {
     void *task;
     unsigned long uaddr;
     int rc;                     /* FFX_* */
+    int wait;                   /* 1: the wait gate (no bucket probe), 0: the wake gate */
     u64 ret;
 };
 
@@ -397,7 +399,10 @@ futex_frame(void *arg)
 {
     struct futex_ctx *c = arg;
 
-    c->rc = lkl_external_task_fast_futex_wake(c->task, c->uaddr, &c->ret);
+    if (c->wait)
+        c->rc = lkl_external_task_fast_futex_wait(c->task, c->uaddr);
+    else
+        c->rc = lkl_external_task_fast_futex_wake(c->task, c->uaddr, &c->ret);
 }
 
 #define FFXS(f) __atomic_add_fetch(&ffx.f, 1, __ATOMIC_RELAXED)
@@ -408,6 +413,7 @@ futex_frame(void *arg)
 #define PF_FAST_FUTEX(outcome) do { } while (0)
 #endif
 
+static int fast_futex_wait(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32);
 /*
  * futex(uaddr, op, val, ...) with op exactly FUTEX_WAKE_PRIVATE (0x81) or FUTEX_WAKE_BITSET_PRIVATE (0x8a, val3 != 0; the ordinary entry answers -EINVAL for 0): when the futex's hash
  * bucket has no waiter the answer is 0 and nothing else happens in the kernel.  Everything else (shared futexes, other ops, FUTEX_CLOCK_REALTIME, REQUEUE, WAKE_OP, PI, a bucket with a
@@ -426,6 +432,8 @@ fast_futex(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32)
         return VF_NORMAL;
     if (kt == NULL || kt->handle == NULL || (!ia32 && (regs->orig_rax >> 32 || kt->ia32_process)))
         return VF_NORMAL;
+    if ((op == 0x80 || (op == 0x89 && bitset != 0)) && (ia32 ? (u32)regs->rsi : regs->r10) == 0)      /* a private wait without a timeout pointer */
+        return fast_futex_wait(td, kt, regs, ia32);
     if (!(op == 0x81 || (op == 0x8a && bitset != 0)))
         return VF_NORMAL;
     FFXS(attempts);
@@ -446,6 +454,7 @@ fast_futex(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32)
     c.task = kt->handle;
     c.uaddr = ia32 ? (unsigned long)(u32)regs->rbx : (unsigned long)regs->rdi;
     c.rc = FFX_POLICY;
+    c.wait = 0;
     c.ret = 0;
     r = lkl_host_entry_run(&e, futex_frame, &c);
     __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);    /* the kernel structures are not touched again */
@@ -485,6 +494,66 @@ fast_futex(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32)
     return VF_DONE;
 }
 #undef PF_FAST_FUTEX
+
+/*
+ * futex(uaddr, op, val, NULL, ...) with op exactly FUTEX_WAIT_PRIVATE (0x80) or FUTEX_WAIT_BITSET_PRIVATE (0x89, val3 != 0) and no timeout: when the aligned word differs from val the answer is -EAGAIN
+ * (what futex_wait_setup() returns after queueing and reading the word), given without the lease, the queue or a sleep.  The word is read with the task's own copyin; equal, a fault, a timeout
+ * pointer (the ordinary entry validates it first), another op, an unaligned or out-of-range address and every gate refusal are the ordinary entry's.  A wake that follows the change finds no
+ * waiter and the caller has been told the word changed, so no wakeup is lost (docs/PS5_FUTEX_WAKE_FAST.md).
+ */
+static int
+fast_futex_wait(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32)
+{
+    struct lkl_host_entry e;
+    struct futex_ctx c;
+    u32 word;
+    int r;
+    const u32 expect = (u32)regs->rdx;
+
+    FFXS(wait_attempts);
+    __atomic_add_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+    if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_FUTEX) || !fast_quiet(td, kt)) {     /* Dekker with quiesce, as above */
+        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+        FFXS(wait_refused);
+        return VF_NORMAL;
+    }
+    if (vec_user_time_due(td, kt)) {
+        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+        FFXS(wait_refused);
+        return VF_NORMAL;
+    }
+    c.task = kt->handle;
+    c.uaddr = ia32 ? (unsigned long)(u32)regs->rbx : (unsigned long)regs->rdi;
+    c.rc = FFX_POLICY;
+    c.wait = 1;
+    c.ret = 0;
+    r = lkl_host_entry_run(&e, futex_frame, &c);
+    __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);    /* the kernel structures are not touched again */
+    if (r != LKL_HOST_ENTRY_NORMAL) {
+        FFXS(wait_refused);
+        return r == LKL_HOST_ENTRY_DEAD ? VF_DEAD : VF_NORMAL;
+    }
+    if (c.rc != FFX_OK) {
+        FFXS(wait_refused);
+        return VF_NORMAL;
+    }
+    if (VI->copyin((const void *)c.uaddr, &word, sizeof(word)) != 0) {     /* unmapped or unreadable: the ordinary entry answers -EFAULT (or maps the page) */
+        FFXS(wait_fault);
+        return VF_NORMAL;
+    }
+    if (word == expect) {                       /* the caller will sleep: the ordinary entry queues it */
+        FFXS(wait_equal);
+        return VF_NORMAL;
+    }
+    if (!fast_quiet(td, kt) || vec_user_time_due(td, kt)) {      /* a kick / signal / kill arrived, or native time is due: the ordinary entry sees it first */
+        FFXS(wait_refused);
+        return VF_NORMAL;
+    }
+    regs->rax = ia32 ? (u64)(u32)-11 : (u64)(long long)-11;     /* -EAGAIN */
+    FFXS(wait_hits);
+    return VF_DONE;
+}
+
 
 static int
 fast_try_abi(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs,

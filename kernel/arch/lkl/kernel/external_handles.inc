@@ -1557,9 +1557,13 @@ lkl_external_futex_fast_enable(int on)
 #endif
 }
 
-int lkl_external_task_fast_futex_wake(struct lkl_external_task *handle, unsigned long uaddr, u64 *ret)
-{
 #ifdef LKL_FUTEX_FAST_SUPPORTED
+/*
+ * The gates both lease-free futex answers share (a wake of an empty bucket, and the -EAGAIN of a wait whose word the caller reads itself): the knob, the bound owner, native/Linux quiet, no
+ * uncharged native time, an aligned word inside the guest address limit and a task with an mm.  @probe: also require that the word's hash bucket has no waiter (the wake).
+ */
+static int lkl_fast_futex_leaf(struct lkl_external_task *handle, unsigned long uaddr, bool probe)
+{
 	struct task_struct *task;
 	struct mm_struct *mm;
 
@@ -1581,14 +1585,38 @@ int lkl_external_task_fast_futex_wake(struct lkl_external_task *handle, unsigned
 	mm = READ_ONCE(task->mm);	/* exec/exit may change it between attempts */
 	if (!mm)
 		return LKL_FAST_FUTEX_POLICY;
-	if (!lkl_futex_waiters_zero(mm, uaddr))
+	if (probe && !lkl_futex_waiters_zero(mm, uaddr))
 		return LKL_FAST_FUTEX_NONEMPTY;
 	if (!lkl_fast_task_quiet(handle, task))
 		return LKL_FAST_FUTEX_POLICY;
 	if (lkl_fast_futex_accounting_due(handle, task))
 		return LKL_FAST_FUTEX_ACCT;
-	*ret = 0;
 	return LKL_FAST_FUTEX_OK;
+}
+#endif
+
+int lkl_external_task_fast_futex_wake(struct lkl_external_task *handle, unsigned long uaddr, u64 *ret)
+{
+#ifdef LKL_FUTEX_FAST_SUPPORTED
+	int rc = lkl_fast_futex_leaf(handle, uaddr, true);
+
+	if (rc == LKL_FAST_FUTEX_OK)
+		*ret = 0;
+	return rc;
+#else
+	return LKL_FAST_FUTEX_POLICY;
+#endif
+}
+
+/*
+ * The admission of a lease-free private FUTEX_WAIT / FUTEX_WAIT_BITSET without timeout: the same gates as the wake, no bucket probe.  The caller (core/vec/vec_fast.c) then reads the word with
+ * the task's own copyin and answers -EAGAIN when it differs from the expected value, which is exactly what futex_wait_setup() answers after queueing: nothing is queued, nothing sleeps, no
+ * wake can be lost (a wake after the change finds no waiter and the caller is told the word already changed).  Equal words, faults, timeouts and every other case take the ordinary entry.
+ */
+int lkl_external_task_fast_futex_wait(struct lkl_external_task *handle, unsigned long uaddr)
+{
+#ifdef LKL_FUTEX_FAST_SUPPORTED
+	return lkl_fast_futex_leaf(handle, uaddr, false);
 #else
 	return LKL_FAST_FUTEX_POLICY;
 #endif
