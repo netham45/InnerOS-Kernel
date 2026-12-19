@@ -357,6 +357,7 @@ static int hb_phys_write(lkl_u64 pa, const void *buf, lkl_u32 len)
     return 0;
 }
 
+extern const struct lkl_host_fs_ops lkl_ps5_host_fs_ops;
 extern const struct lkl_host_exec_ops lkl_ps5_host_exec_ops;
 
 const struct lkl_host_backend lkl_ps5_host_backend = {
@@ -372,6 +373,6 @@ const struct lkl_host_backend lkl_ps5_host_backend = {
     .phys_info = hb_phys_info,
     .phys_read = hb_phys_read,
     .phys_write = hb_phys_write,
-    .fs = (const struct lkl_host_fs_ops *)0,           /* no Sony vfs entries bound yet: the host file tree is ENOSYS on the PS5 (docs/HOST_FS.md) */
+    .fs = &lkl_ps5_host_fs_ops,                        /* ps5_hostfs.c: the host file tree on Sony's kern_* entries (no symlink creation) */
     .exec = &lkl_ps5_host_exec_ops,                    /* ps5_hostfs.c: host programs through elfldr */
 };

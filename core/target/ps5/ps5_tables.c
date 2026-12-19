@@ -20,6 +20,7 @@
 #include "ps5_ad_fdnet.h"
 #include "ps5_ad_bridgenet.h"
 #include "ps5_ad_shmkq.h"
+#include "ps5_hostfs.h"
 #include "ps5_ad_shmmap.h"
 void ps5_sig_scratch_install(void);
 #include "ps5_pri.h"
@@ -441,6 +442,7 @@ void ps5_tables_build(const struct ps5_bases *b, struct lkl_kimports *imp, struc
     ps5_ad_bridgenet_install(imp);
     ps5_ad_shmkq_bind(b);                   /* ps5_ad_shmkq.c: kern_ftruncate, shm_create, shm_file_info, kq_op (OPTIONAL; shm_map/shm_unmap come from ps5_ad_shmmap below) */
     ps5_ad_shmkq_install(imp);
+    ps5_hostfs_bind(b);                     /* ps5_hostfs.c: the host file tree's Sony entries (kern_statat, kern_getdirentries, kern_mkdirat, ..., VOP_READLINK_APV) */
     ps5_ad_shmmap_bind(b);                  /* ps5_ad_shmmap.c: shm_map, shm_unmap (OPTIONAL; object-page route: docs/ps5_ad/shmmap.md) */
     ps5_ad_shmmap_install(imp);
     ps5_ad_signal_bind(b, 0);

@@ -16,7 +16,7 @@ and the ones here (HostFs: `0x180-0x1ff`) all go through it; a platform omits wh
 
 * FreeBSD backend: `kmod/lkl_loader/lkl_hostfs.c`, native kernel code compiled against the running release's headers (11.4 and 14.x), reached through
   `lkl_native_host_backend` (`lkl_hostbe.c`) and `kimports->host_backend`.
-* PS5 backend: `core/target/ps5/ps5_hostfs.c` (host programs), reached through `lkl_ps5_host_backend` (`ps5_hostbe.c`).
+* PS5 backend: `core/target/ps5/ps5_hostfs.c` (file tree and host programs), reached through `lkl_ps5_host_backend` (`ps5_hostbe.c`).
 
 Calling convention of every member: `td` is the calling thread, sleepable, no core lock held; the result is `0` or a positive host (FreeBSD-numbered) errno.  `core/host/host_fs.c`
 translates errnos, enforces the confinement root (below) and keeps per-operation counters; the guest reaches it through two host ops in `struct lkl_host_operations`
@@ -80,11 +80,7 @@ Without the helper `execve` fails `ENXIO`.
 
 ### PS5: elfldr
 
-The backend hands the file to elfldr (connect to `127.0.0.1:9021`, send the image, close) using only imports the stage already binds (`kern_openat`, `kern_preadv`, `kern_socket`,
-`kern_connectat`, `kern_sendit`, `kern_close`), so it needs no firmware fact of its own.  elfldr starts the program and tells nothing back, so **only the end is relayed, never
-output**: the program is found as the process that appeared after the hand-over (the host backend's process list before and after), its end is that process leaving the list,
-and the **status is reported as 0**.  argv / envp are not forwarded (elfldr's protocol carries only the image).  A program that never shows up within 3 s is reported as ended.
-The loader family is `ELFLDR`.
+See "PS5: host programs through elfldr" below.  The loader family is `ELFLDR`; output (merged) is relayed, the exit status is not available (reported as 0), the environment is not forwarded.
 
 ## What was run, and what was not
 
@@ -101,7 +97,47 @@ The loader family is `ELFLDR`.
   Two bugs the run found and this tree fixes: the path of a mount's root dentry carried a stray `/` and no NUL (an empty listing of `root=` mounts), and the spawn helper inherited its
   launcher's descriptors.  The helper must be started by sshd (FreeBSD `timeout(1)`, which wraps every harness command, is a reaper that waits for daemonized children too).
   The VM's disk space was exhausted on kvmhost: the slot directory was moved to tmpfs (`/dev/shm`) to run it.  Tier 11.4 was not run.
-* **PS5: nothing has run on the console** (PS5 builds are CI only).  The PS5 **file tree is not provided**: stat, directory reads and the namespace calls need Sony kernel entries
-  (`kern_statat`, `kern_getdirentries`, `kern_mkdirat`, `kern_unlinkat`, `kern_renameat`, `kern_symlinkat`, `kern_readlinkat`) that the firmware table does not bind, and adding
-  them means new discovery recipes for 10.60 and 13.60 (an ID that fails to resolve disables the whole table), so `ps5_hostbe.c` leaves `.fs` NULL and `mount -t innerhostfs`
-  fails `ENOSYS` there.  Binding those entries is the open item.  Likewise the FreeBSD 11.4 tier was not built or run.
+* **PS5: nothing has run on the console** (PS5 builds are CI only).  What was run for it is offline only: `tools/ps5-fw-gate.py` resolves all 12 new firmware IDs on both the 10.60 and
+  the 13.60 kernel images (10.60 equal to the golden record; 13.60 values below), `tests/ps5_fw_table_host.py`, `tests/ps5_fw_registry_host.py`, `tests/ps5_fw_golden_gate.py`,
+  `tests/ps5_fw_discover_host.py`, `tests/ps5_fw_literal_lint.py` and `tests/ps5_shim_host.py` (655 checks, `ps5_hostfs.c` compiled and linked into the staged blob) pass.  The
+  `struct stat` offsets were cross-read from `vn_stat` (0x6cb5f0) on 10.60; the 11.0 `dirent` layout, the `nameidata`/`vop_readlink_args` use and everything about elfldr are from
+  disassembly and the elfldr sources, not from a run.  Likewise the FreeBSD 11.4 tier was not built or run.
+
+## PS5: the file tree (`core/target/ps5/ps5_hostfs.c`)
+
+Path based and stateless like the FreeBSD backend, on Sony's own kernel entries, called with kernel paths (`UIO_SYSSPACE`) from the calling thread and its credentials (the `lkl`
+kproc / endpoint, i.e. the SYSTEM area, not the foreground app's sandbox).  Capability: `LKL_HFS_CAP_WRITE`.
+
+| operation | Sony entry | 10.60 | 13.60 |
+|---|---|---|---|
+| stat | `kern_statat(td, AT_SYMLINK_NOFOLLOW, AT_FDCWD, path, UIO_SYSSPACE, &sb, 0)` (`ps5.func.hostfs_kern_statat`) | 0x8fe640 | 0x8f8eb0 |
+| readdir | `kern_openat` + `kern_getdirentries` (`..._kern_getdirentries`) | 0x901620 | 0x8fbe70 |
+| mkdir / rmdir / unlink / rename | `kern_mkdirat` / `kern_rmdirat` / `kern_unlinkat` / `kern_renameat` | 0x9010c0 / 0x8fdfe0 / 0x8fdce0 / 0x900c30 | 0x8fb900 / 0x8f8870 / 0x8f8570 / 0x8fb470 |
+| open / read / write | `kern_openat` + `kern_preadv` / `kern_pwritev` + `kern_close` (imports the stage already binds) | | |
+| truncate | open + `kern_ftruncate` (the shmkq adapter's import) | | |
+| readlink | re-done from `sys_readlink` (Sony inlined `kern_readlinkat`): `NDINIT_ALL` / `namei` (`ps5.func.hostfs_namei` 0x618140, 0x5f8c20) / `NDFREE` / `v_type == VLNK` (`ps5.const.hostfs_vlnk` = 5) / `VOP_READLINK_APV` (`ps5.func.hostfs_vop_readlink_apv` 0x5b2030, 0x58e300, with `ps5.data.hostfs_vop_readlink_desc` 0x1ab9ec8, 0x1adc7c8) / `vput` (`ps5.func.vn_vput_hostfs` 0x570640, 0x54a440); nameidata flags `ps5.const.hostfs_readlink_nd_flags` = 0x4000104 | | |
+| **symlink** | **not provided**: `kern_symlinkat` takes its target with `copyinstr` (user space only; its path segment is the constant 0, disassembly of 0x8fd9a0 on 10.60), so a kernel string cannot be passed.  Creating a symlink is `EPERM` in the guest | | |
+
+The `sys_mkdir` / `sys_unlink` / `sys_rmdir` / `sys_rename` handlers are one-instruction stubs that tail-jump into the `kern_*` entry; the recipes find them by that shape (anchors
+`h.sys_mkdir` etc. in `ps5/fw/recipes/anchors.json`, recipes in `syscall_funcs.json`, `net_file.json`, `constants_ps5.json`; records in `ps5/fw/registry.d/hostfs.json`).  The
+firmware facts are read at bind (`ps5_hostfs_bind`, called by `ps5_tables_build`); a backend whose entries did not bind answers `ENOSYS`.  Reused, not new: `loader.NDINIT`,
+`loader.NDFREE`, `helpers.vnode.v_op`, `inline.struct.vnode.v_type`, `inline.struct.nameidata.ni_vp`.
+
+## PS5: host programs through elfldr (what is forwarded)
+
+The backend writes one request line to `127.0.0.1:9021` (elfldr `socksrv.c`): `file:/path?args=a%20b\%20c\n`.  elfldr reads the file itself and spawns it.
+
+| | on the PS5 |
+|---|---|
+| path | yes (percent-encoded) |
+| argv[1..] | **yes** (`args=`: backslash-escaped space and backslash, then percent-encoded; at most 255; empty arguments cannot be represented) |
+| argv[0] | **no**: elfldr uses the file's name |
+| envp | **no**: `elfldr_spawn` has no environment parameter; the guest's environment is dropped |
+| stdout / stderr | **yes, merged**: elfldr (default `pipe=1`) dup2s the connection onto both, so they arrive as one stream, delivered to the guest's fd 1.  Capability `LKL_HEXEC_CAP_OUTPUT` |
+| end of program | yes: EOF on the connection (elfldr closes its end, the program holds the only other one).  A program that closes its stdout early looks ended |
+| **exit status** | **no, reported as 0**: elfldr sets `SIGCHLD` to ignore, so the child is not waitable by anyone; `EVFILT_PROC`/`NOTE_EXIT` would carry it only if registered before the exit (a race for a short program) and the core's kq adapter has no such filter |
+| stdin | no (same as FreeBSD) |
+| kill | no: closing the handle only drops our end of the socket; the program keeps running (its next write fails with EPIPE) |
+| size | the request line is limited to 1023 bytes + newline (`E2BIG` beyond) |
+
+The output is read with a non-blocking `soreceive` on the connection's `struct file` (the descriptor is closed right after the request is sent, so any thread may poll).

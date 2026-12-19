@@ -14230,6 +14230,40 @@
       "notes": ""
     },
     {
+      "id": "ps5.const.hostfs_readlink_nd_flags",
+      "kind": "const",
+      "space": "none",
+      "value": "0x4000104",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostfs.c",
+          "line": 110,
+          "symbol": "nd_flags"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "The NDINIT_ALL flags word sys_readlink looks the link up with, taken verbatim from its call site."
+    },
+    {
+      "id": "ps5.const.hostfs_vlnk",
+      "kind": "const",
+      "space": "none",
+      "value": "0x5",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostfs.c",
+          "line": 111,
+          "symbol": "vlnk"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "VLNK, the v_type of a symlink vnode (cmp dword [vp+0x1d4], 5)."
+    },
+    {
       "id": "ps5.const.kern_invalid_argument",
       "kind": "const",
       "space": "none",
@@ -17327,6 +17361,23 @@
       "notes": ""
     },
     {
+      "id": "ps5.data.hostfs_vop_readlink_desc",
+      "kind": "data",
+      "space": "data",
+      "value": "0x1ab9ec8",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostfs.c",
+          "line": 106,
+          "symbol": "readlink_desc"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "vop_readlink_desc: a_gen.a_desc of the vop_readlink_args sys_readlink builds on its stack.  13.60: 0x1adc7c8."
+    },
+    {
       "id": "ps5.data.kernel_pmap",
       "kind": "data",
       "space": "data",
@@ -18136,6 +18187,142 @@
       "notes": ""
     },
     {
+      "id": "ps5.func.hostfs_kern_getdirentries",
+      "kind": "func",
+      "space": "text",
+      "value": "0x901620",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostfs.c",
+          "line": 96,
+          "symbol": "getdirentries"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "kern_getdirentries(td, fd, buf, count, basep, residp, bufseg) behind sys_getdirentries (196); 11.0 struct dirent records.  13.60: 0x8fbe70."
+    },
+    {
+      "id": "ps5.func.hostfs_kern_mkdirat",
+      "kind": "func",
+      "space": "text",
+      "value": "0x9010c0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostfs.c",
+          "line": 97,
+          "symbol": "mkdirat"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "kern_mkdirat(td, fd, path, pathseg, mode): sys_mkdir (136) is a stub that tail-jumps to it.  13.60: 0x8fb900."
+    },
+    {
+      "id": "ps5.func.hostfs_kern_renameat",
+      "kind": "func",
+      "space": "text",
+      "value": "0x900c30",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostfs.c",
+          "line": 100,
+          "symbol": "renameat"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "kern_renameat(td, oldfd, old, newfd, new, pathseg): sys_rename (128) is a stub that tail-jumps to it.  13.60: 0x8fb470."
+    },
+    {
+      "id": "ps5.func.hostfs_kern_rmdirat",
+      "kind": "func",
+      "space": "text",
+      "value": "0x8fdfe0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostfs.c",
+          "line": 99,
+          "symbol": "rmdirat"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "kern_rmdirat(td, fd, path, pathseg): sys_rmdir (137) is a stub that tail-jumps to it.  13.60: 0x8f8870."
+    },
+    {
+      "id": "ps5.func.hostfs_kern_statat",
+      "kind": "func",
+      "space": "text",
+      "value": "0x8fe640",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostfs.c",
+          "line": 95,
+          "symbol": "statat"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "kern_statat(td, flag, fd, path, pathseg, sb, hook): the body behind sys_fstatat (493); pathseg reaches NDINIT_ALL, so a kernel path (UIO_SYSSPACE) works.  13.60: 0x8f8eb0."
+    },
+    {
+      "id": "ps5.func.hostfs_kern_unlinkat",
+      "kind": "func",
+      "space": "text",
+      "value": "0x8fdce0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostfs.c",
+          "line": 98,
+          "symbol": "unlinkat"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "kern_unlinkat(td, fd, path, pathseg, oldinum): sys_unlink (10) is a stub that tail-jumps to it.  13.60: 0x8f8570."
+    },
+    {
+      "id": "ps5.func.hostfs_namei",
+      "kind": "func",
+      "space": "text",
+      "value": "0x618140",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostfs.c",
+          "line": 102,
+          "symbol": "namei"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "namei(nd).  13.60: 0x5f8c20."
+    },
+    {
+      "id": "ps5.func.hostfs_vop_readlink_apv",
+      "kind": "func",
+      "space": "text",
+      "value": "0x5b2030",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostfs.c",
+          "line": 105,
+          "symbol": "readlink_apv"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "VOP_READLINK_APV(vop_vector, vop_readlink_args): the dispatch sys_readlink calls with vp->v_op.  13.60: 0x58e300."
+    },
+    {
       "id": "ps5.func.ldt_alloc",
       "kind": "func",
       "space": "text",
@@ -18863,6 +19050,23 @@
         "loader.vm_page_alloc_contig",
         "loader.vm_page_alloc_noobj_contig"
       ]
+    },
+    {
+      "id": "ps5.func.vn_vput_hostfs",
+      "kind": "func",
+      "space": "text",
+      "value": "0x570640",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostfs.c",
+          "line": 104,
+          "symbol": "vput"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "vput(vp), as sys_readlink drops the looked-up vnode.  13.60: 0x54a440."
     },
     {
       "id": "ps5.off.cmsghdr.data",

@@ -1,249 +1,658 @@
 /*
- * ps5_hostfs.c - the PS5 backend of host programs (docs/HOST_FS.md "PS5").  Position independent, no libc; uses only imports the stage already binds
- * (kern_openat / kern_preadv / kern_close for the file, kern_socket / kern_connectat / kern_sendit for the loader), so it needs no firmware fact of its own.
+ * ps5_hostfs.c - the PS5 backend of the host file tree and of host programs (docs/HOST_FS.md "PS5").  Position independent, no libc.  Nothing here has run on the console.
  *
- *   probe  lkl_hexec_probe_ps5: ET_SCE_* types and the FreeBSD OS/ABI.
- *   start  the program is handed to elfldr, the console's ELF loader: connect to 127.0.0.1:9021, send the file's bytes, close.  elfldr starts it and says nothing back.
- *          The loader family is LKL_HEXEC_FAMILY_ELFLDR: the core refuses a start when another family was active this boot (host_fs.c).
- *   poll   elfldr relays neither output nor status, so none of it exists here: the program is found as the process that appeared after the hand-over (the host
- *          backend's process list before and after), and its end is that process disappearing.  The status is reported as 0; stdout / stderr are not relayed
- *          (caps: neither LKL_HEXEC_CAP_OUTPUT nor LKL_HEXEC_CAP_STATUS).  A program that never shows up within LOOK_MS is reported as ended.
+ * File tree: path based and stateless like the FreeBSD backend, on Sony's own entries (firmware IDs ps5.func.hostfs_*, resolved on 10.60 and 13.60 by tools/ps5-fw-gate.py):
+ *   stat       kern_statat(td, AT_SYMLINK_NOFOLLOW, AT_FDCWD, path, UIO_SYSSPACE, &sb, NULL), struct stat of FreeBSD 11 (120 bytes; vn_stat 0x6cb5f0 stores ino +4, mode +8, nlink +0xa,
+ *              uid +0xc, gid +0x10, rdev +0x14, atim +0x18, mtim +0x28, ctim +0x38, size +0x48, blocks +0x50, blksize +0x58 on 10.60)
+ *   readdir    kern_openat(O_DIRECTORY) + kern_getdirentries(..., UIO_SYSSPACE), struct dirent of FreeBSD 11 (fileno u32, reclen u16 at +4, type, namlen, name at +8)
+ *   open/read/write/truncate   kern_openat + kern_preadv / kern_pwritev + kern_close; truncate = kern_ftruncate on the descriptor (the shmkq adapter's import)
+ *   mkdir / rmdir / unlink / rename   kern_mkdirat / kern_rmdirat / kern_unlinkat / kern_renameat: Sony keeps the pathseg argument (it reaches NDINIT_ALL's segflg), so kernel
+ *              paths work.  The sys_* handlers are one-instruction stubs that tail-jump to them (found by that shape)
+ *   readlink   Sony inlined kern_readlinkat into sys_readlink, so it is re-done here from the same pieces the handler uses: NDINIT_ALL (loader.NDINIT) / namei / NDFREE (loader.NDFREE),
+ *              the vnode's v_type compared with VLNK, VOP_READLINK_APV on vp->v_op with a vop_readlink_args {a_desc = &vop_readlink_desc, a_vp, a_uio, a_cred = td_ucred} and a kernel-space
+ *              uio, then vput; every fact is read from sys_readlink's own code by a recipe
+ *   symlink    NOT provided: Sony's kern_symlinkat copies the target text with copyinstr (user space only; its 5th argument is not a segment) and its NDINIT_ALL segflg is the constant 0
+ *              (disassembly of 0x8fd9a0 on 10.60), so a kernel string cannot be passed
+ * Calls run on the calling thread and its credentials (the "lkl" kproc / endpoint: the SYSTEM area, not the foreground app's sandbox).
  *
- * The host FILE TREE is not provided on the PS5 yet (ps5_hostbe.c leaves .fs NULL, the guest gets ENOSYS): stat, directory reads and the namespace calls need Sony
- * kernel entries (kern_statat, kern_getdirentries, kern_mkdirat, ...) that no firmware table binds; see the document.  Nothing here has run on the console.
+ * Host programs, through elfldr (ps5-payload-dev/elfldr socksrv.c on 127.0.0.1:9021): a `file:/path?args=...` line makes elfldr read the file itself and spawn it with argv[0] = the
+ * file's name and argv[1..] = the decoded, space-split `args` (backslash escapes, at most 255); without `pipe=0` it dup2s the connection onto the program's stdout AND stderr (one merged
+ * stream) and closes its own end, so the program's output arrives on our socket and its end is EOF.  What elfldr does not give: the environment (elfldr_spawn has no envp), argv[0],
+ * empty arguments, stdin, a pid, and the EXIT STATUS (elfldr ignores SIGCHLD, so nothing reaps or reports it; EVFILT_PROC NOTE_EXIT carries it only if registered before the exit, a race
+ * for short programs, and the core's kq adapter has no such filter).  Status is therefore reported as 0, stdout and stderr arrive merged as stdout, and a program that closes its stdout
+ * early looks ended.  The request line is limited to 1023 bytes by socksrv.c (payload_readuri); a longer one is E2BIG.  Nothing can kill a running program from here: closing the handle
+ * only drops our end of the socket.
  */
+#include <stddef.h>
 #include "lkl_keep.h"
 #include "lkl_host.h"
 #include "lkl_host_backend.h"
-#include <stddef.h>
+#include "lkl_host_fs.h"
 #include "lkl_host_exec.h"
 #include "lkl_hexec_probe.h"
+#include "ps5_fw.h"
 #include "ps5_hostfs.h"
 
-#define ELFLDR_PORT   9021
-#define MAX_ELF_BYTES (64u << 20)
-#define CHUNK         (64u * 1024u)
-#define MAX_PROGS     4
-#define MAX_PIDS      512
-#define LOOK_MS       3000u
-#define FB_AF_INET    2
-#define FB_SOCK_STREAM 1
-#define FB_AT_FDCWD   (-100)
-#define FB_O_RDONLY   0
-#define FB_MSG_NOSIGNAL 0x00020000
-#define UIOSEG_SYS    1
+typedef lkl_u8 u8;
+typedef lkl_u16 u16;
+typedef lkl_u32 u32;
+typedef lkl_u64 u64;
+typedef lkl_s64 s64;
 
-struct fb_sockaddr_in { lkl_u8 len, family; lkl_u16 port; lkl_u32 addr; lkl_u8 zero[8]; };
-struct fb_iovec { void *base; unsigned long len; };
-struct fb_msghdr { void *name; lkl_u32 namelen, pad0; struct fb_iovec *iov; int iovlen, pad1; void *control; lkl_u32 controllen; int flags; };
-_Static_assert(sizeof(struct fb_msghdr) == 48, "FreeBSD amd64 struct msghdr");
-_Static_assert(sizeof(struct fb_sockaddr_in) == 16, "FreeBSD struct sockaddr_in");
+/* FreeBSD errno numbers (identical on the console). */
+#define E_NOENT   2
+#define E_IO      5
+#define E_2BIG    7
+#define E_NOMEM   12
+#define E_INVAL   22
+#define E_AGAIN   35
+#define E_NOSYS   78
 
-struct prog {
-    lkl_u64 handle;                     /* nonzero while in use */
-    lkl_u32 pid;                        /* the process found after the hand-over; 0 = not seen yet */
-    lkl_u64 started_ms;
-    lkl_u32 nbase;
-    lkl_u32 base[MAX_PIDS];             /* the host's pids before the hand-over */
+#define FB_AT_FDCWD       (-100)
+#define FB_AT_SYMLINK_NOFOLLOW 0x200
+#define FB_UIO_USER       0
+#define FB_UIO_SYS        1
+#define FB_UIO_READ       0
+#define FB_UIO_WRITE      1
+#define FB_O_RDONLY       0x0
+#define FB_O_WRONLY       0x1
+#define FB_O_RDWR         0x2
+#define FB_O_APPEND       0x8
+#define FB_O_CREAT        0x200
+#define FB_O_TRUNC        0x400
+#define FB_O_EXCL         0x800
+#define FB_O_DIRECTORY    0x20000
+#define FB_NDF_ONLY_PNBUF 0xffffffdfu            /* ~NDF_NO_FREE_PNBUF: sys_readlink's NDFREE argument (esi = 0xffffffdf) */
+#define FB_MSG_DONTWAIT   0x80
+#define FB_MSG_NOSIGNAL   0x20000
+#define FB_AF_INET        2
+#define FB_SOCK_STREAM    1
+#define M_WAITOK_FLAG     0x2
+#define UIO_BYTES         160
+#define IOV_MAX_HF        32
+#define ND_BYTES          0x200                  /* sys_readlink's nameidata lives in 0xe8 bytes of its frame; ours has headroom */
+
+/* ---- raw Sony entries ------------------------------------------------------------------------------------------------------------------------------------- */
+struct ps5_hfs_raw {
+    int (*statat)(void *td, int flag, int fd, const char *path, int seg, void *sb, void *hook);
+    int (*getdirentries)(void *td, int fd, char *buf, u32 count, long *basep, long *resid, int seg);
+    int (*mkdirat)(void *td, int fd, const char *path, int seg, int mode);
+    int (*unlinkat)(void *td, int fd, const char *path, int seg, u64 oldinum);
+    int (*rmdirat)(void *td, int fd, const char *path, int seg);
+    int (*renameat)(void *td, int oldfd, const char *old, int newfd, const char *new, int seg);
+    void (*ndinit_all)(void *nd, int op, long flags, int seg, const char *path, int dirfd, void *startdir, void *rights, void *td);
+    int (*namei)(void *nd);
+    void (*ndfree)(void *nd, u32 flags);
+    void (*vput)(void *vp);
+    int (*vop_readlink_apv)(void *vop, void *args);
+    void *readlink_desc;
+    u32 off_vtype, off_vop, off_nivp, nd_flags, vlnk;
 };
-static struct prog progs[MAX_PROGS];
-static lkl_u32 prog_gen;
-static lkl_u32 prog_lock;
+static struct ps5_hfs_raw raw;
 
-static void plock(void) { while (__atomic_exchange_n(&prog_lock, 1, __ATOMIC_ACQUIRE)) ; }
-static void punlock(void) { __atomic_store_n(&prog_lock, 0, __ATOMIC_RELEASE); }
-
-static lkl_u64 now_ms(void)
+void ps5_hostfs_bind(const struct ps5_bases *b)
 {
-    struct { lkl_s64 sec, nsec; } ts;
-
-    lki->nanouptime(&ts);
-    return (lkl_u64)ts.sec * 1000u + (lkl_u64)ts.nsec / 1000000u;
+    raw.statat = (int (*)(void *, int, int, const char *, int, void *, void *))ps5_fw_text(PS5_FW_PS5_FUNC_HOSTFS_KERN_STATAT, b);
+    raw.getdirentries = (int (*)(void *, int, char *, u32, long *, long *, int))ps5_fw_text(PS5_FW_PS5_FUNC_HOSTFS_KERN_GETDIRENTRIES, b);
+    raw.mkdirat = (int (*)(void *, int, const char *, int, int))ps5_fw_text(PS5_FW_PS5_FUNC_HOSTFS_KERN_MKDIRAT, b);
+    raw.unlinkat = (int (*)(void *, int, const char *, int, u64))ps5_fw_text(PS5_FW_PS5_FUNC_HOSTFS_KERN_UNLINKAT, b);
+    raw.rmdirat = (int (*)(void *, int, const char *, int))ps5_fw_text(PS5_FW_PS5_FUNC_HOSTFS_KERN_RMDIRAT, b);
+    raw.renameat = (int (*)(void *, int, const char *, int, const char *, int))ps5_fw_text(PS5_FW_PS5_FUNC_HOSTFS_KERN_RENAMEAT, b);
+    raw.ndinit_all = (void (*)(void *, int, long, int, const char *, int, void *, void *, void *))ps5_fw_text(PS5_FW_LOADER_NDINIT, b);
+    raw.namei = (int (*)(void *))ps5_fw_text(PS5_FW_PS5_FUNC_HOSTFS_NAMEI, b);
+    raw.ndfree = (void (*)(void *, u32))ps5_fw_text(PS5_FW_LOADER_NDFREE, b);
+    raw.vput = (void (*)(void *))ps5_fw_text(PS5_FW_PS5_FUNC_VN_VPUT_HOSTFS, b);
+    raw.vop_readlink_apv = (int (*)(void *, void *))ps5_fw_text(PS5_FW_PS5_FUNC_HOSTFS_VOP_READLINK_APV, b);
+    raw.readlink_desc = (void *)ps5_fw_text(PS5_FW_PS5_DATA_HOSTFS_VOP_READLINK_DESC, b);
+    raw.off_vtype = (u32)ps5_fw(PS5_FW_INLINE_STRUCT_VNODE_V_TYPE);
+    raw.off_vop = (u32)ps5_fw(PS5_FW_HELPERS_VNODE_V_OP);
+    raw.off_nivp = (u32)ps5_fw(PS5_FW_INLINE_STRUCT_NAMEIDATA_NI_VP);
+    raw.nd_flags = (u32)ps5_fw(PS5_FW_PS5_CONST_HOSTFS_READLINK_ND_FLAGS);
+    raw.vlnk = (u32)ps5_fw(PS5_FW_PS5_CONST_HOSTFS_VLNK);
 }
 
-static long td_rv0(void *td) { return *(volatile long *)((char *)td + lkl_core_kabi.thread_td_retval); }
+static long td_rv0(void *td) { return *(volatile long *)((char *)td + kab->thread_td_retval); }
 
-static int ph_probe(const lkl_u8 *hdr, lkl_u32 len) { return lkl_hexec_probe_ps5(hdr, len); }
+/* ---- the file tree ---------------------------------------------------------------------------------------------------------------------------------------- */
 
-static int host_pids(lkl_u32 *pids, lkl_u32 max, lkl_u32 *n)
+struct fb_stat11 {                              /* struct stat of FreeBSD 11 / Sony's kernel, 120 bytes */
+    u32 st_dev, st_ino;
+    u16 st_mode, st_nlink;
+    u32 st_uid, st_gid, st_rdev;
+    s64 atim[2], mtim[2], ctim[2];
+    s64 st_size, st_blocks;
+    u32 st_blksize, st_flags, st_gen;
+    int st_lspare;
+    s64 birthtim[2];
+};
+_Static_assert(sizeof(struct fb_stat11) == 120, "struct stat");
+_Static_assert(__builtin_offsetof(struct fb_stat11, st_size) == 0x48 && __builtin_offsetof(struct fb_stat11, st_blksize) == 0x58 &&
+               __builtin_offsetof(struct fb_stat11, mtim) == 0x28 && __builtin_offsetof(struct fb_stat11, st_rdev) == 0x14, "vn_stat stores");
+
+struct fb_dirent11 { u32 d_fileno; u16 d_reclen; u8 d_type, d_namlen; char d_name[]; };
+#define FB_DT_WHT 14
+
+static int hf_stat(void *td, const char *path, struct lkl_hfs_stat *o)
 {
-    const struct lkl_host_backend *be = lkl_host_backend();
-    lkl_u32 total = 0;
+    struct fb_stat11 sb;
     int e;
 
-    *n = 0;
-    if (be == NULL || be->proc_list == NULL)
-        return LKL_ENOSYS;
-    e = be->proc_list(0, pids, max, &total);
+    if (raw.statat == NULL)
+        return E_NOSYS;
+    lkl_zero(&sb, sizeof(sb));
+    e = raw.statat(td, FB_AT_SYMLINK_NOFOLLOW, FB_AT_FDCWD, path, FB_UIO_SYS, &sb, NULL);
+    if (e)
+        return e;
+    lkl_zero(o, sizeof(*o));
+    o->ino = sb.st_ino;
+    o->size = (u64)sb.st_size;
+    o->blocks = (u64)sb.st_blocks;
+    o->rdev = sb.st_rdev;
+    o->dev = sb.st_dev;
+    o->mode = sb.st_mode;
+    o->nlink = sb.st_nlink;
+    o->uid = sb.st_uid;
+    o->gid = sb.st_gid;
+    o->blksize = sb.st_blksize;
+    o->atime_sec = sb.atim[0];
+    o->atime_nsec = (u32)sb.atim[1];
+    o->mtime_sec = sb.mtim[0];
+    o->mtime_nsec = (u32)sb.mtim[1];
+    o->ctime_sec = sb.ctim[0];
+    o->ctime_nsec = (u32)sb.ctim[1];
+    return 0;
+}
+
+static int hf_oflags(u32 f)
+{
+    int fl;
+
+    switch (f & LKL_HFS_O_ACCMODE) {
+    case LKL_HFS_O_WRONLY: fl = FB_O_WRONLY; break;
+    case LKL_HFS_O_RDWR: fl = FB_O_RDWR; break;
+    default: fl = FB_O_RDONLY; break;
+    }
+    if (f & LKL_HFS_O_CREAT) fl |= FB_O_CREAT;
+    if (f & LKL_HFS_O_EXCL) fl |= FB_O_EXCL;
+    if (f & LKL_HFS_O_TRUNC) fl |= FB_O_TRUNC;
+    if (f & LKL_HFS_O_APPEND) fl |= FB_O_APPEND;
+    return fl;
+}
+
+static int hf_open_fd(void *td, const char *path, int fl, int mode, int *fdp)
+{
+    int e = lki->kern_openat(td, FB_AT_FDCWD, path, FB_UIO_SYS, fl, mode);
+
     if (e == 0)
-        *n = total < max ? total : max;
+        *fdp = (int)td_rv0(td);
     return e;
 }
 
-/* Send the whole file at @path to elfldr.  Returns 0 or an errno. */
-static int send_to_elfldr(void *td, const char *path)
+static int hf_open(void *td, const char *path, u32 flags, u32 mode)
 {
-    struct fb_sockaddr_in sa;
-    struct fb_msghdr mh;
-    struct fb_iovec iov;
-    static lkl_u8 buf[CHUNK];           /* one hand-over at a time (prog_lock) */
-    lkl_u64 off = 0;
-    int fd = -1, sock = -1, e;
+    int fd, e = hf_open_fd(td, path, hf_oflags(flags), (int)(mode & 07777), &fd);
 
-    e = lki->kern_openat(td, FB_AT_FDCWD, path, UIOSEG_SYS, FB_O_RDONLY, 0);
-    if (e)
-        return e;
-    fd = (int)td_rv0(td);
-    e = lki->kern_socket(td, FB_AF_INET, FB_SOCK_STREAM, 0);
-    if (e)
-        goto out;
-    sock = (int)td_rv0(td);
-    lkl_zero(&sa, sizeof(sa));
-    sa.len = sizeof(sa);
-    sa.family = FB_AF_INET;
-    sa.port = (lkl_u16)(((ELFLDR_PORT & 0xff) << 8) | (ELFLDR_PORT >> 8));
-    sa.addr = 0x0100007fu;              /* 127.0.0.1, network order on a little-endian host */
-    e = lki->kern_connectat(td, FB_AT_FDCWD, sock, &sa);
-    if (e)
-        goto out;
-    for (;;) {
-        lkl_u8 uio[160];
-        long got;
-
-        iov.base = buf;
-        iov.len = CHUNK;
-        lkl_zero(uio, sizeof(uio));
-        /* kern_preadv wants a struct uio: built through the kabi layout (core/dev/dev_blk_file.c does the same) */
-        *(void **)(uio + lkl_core_kabi.uio_uio_iov) = &iov;
-        *(int *)(uio + lkl_core_kabi.uio_uio_iovcnt) = 1;
-        *(lkl_s64 *)(uio + lkl_core_kabi.uio_uio_offset) = (lkl_s64)off;
-        *(lkl_s64 *)(uio + lkl_core_kabi.uio_uio_resid) = CHUNK;
-        *(int *)(uio + lkl_core_kabi.uio_uio_segflg) = UIOSEG_SYS;
-        *(int *)(uio + lkl_core_kabi.uio_uio_rw) = 0;           /* UIO_READ */
-        *(void **)(uio + lkl_core_kabi.uio_uio_td) = td;
-        e = lki->kern_preadv(td, fd, uio, (lkl_s64)off);
-        if (e)
-            goto out;
-        got = CHUNK - *(lkl_s64 *)(uio + lkl_core_kabi.uio_uio_resid);
-        if (got <= 0)
-            break;
-        if (off + (lkl_u64)got > MAX_ELF_BYTES) {
-            e = LKL_EINVAL;
-            goto out;
-        }
-        off += (lkl_u64)got;
-        iov.len = (unsigned long)got;
-        lkl_zero(&mh, sizeof(mh));
-        mh.iov = &iov;
-        mh.iovlen = 1;
-        e = lki->kern_sendit(td, sock, &mh, FB_MSG_NOSIGNAL, NULL, UIOSEG_SYS);
-        if (e)
-            goto out;
-    }
-out:
-    if (sock >= 0)
-        (void)lki->kern_close(td, sock);
-    if (fd >= 0)
+    if (e == 0)
         (void)lki->kern_close(td, fd);
     return e;
 }
 
-static int ph_start(void *td, const struct lkl_hexec_start *s, lkl_u64 *handle)
+/* A struct uio over kernel iovecs through the kabi layout (core/dev/dev_blk_file.c does the same). */
+static void uio_build(u8 *uio, struct lkl_hfs_iovec *iov, u32 cnt, u64 off, u64 resid, int rw, void *td)
 {
-    struct prog *p = NULL;
-    lkl_u32 i, n;
+    lkl_zero(uio, UIO_BYTES);
+    *(void **)(uio + kab->uio_uio_iov) = iov;
+    *(int *)(uio + kab->uio_uio_iovcnt) = (int)cnt;
+    *(s64 *)(uio + kab->uio_uio_offset) = (s64)off;
+    *(s64 *)(uio + kab->uio_uio_resid) = (s64)resid;
+    *(int *)(uio + kab->uio_uio_segflg) = FB_UIO_SYS;
+    *(int *)(uio + kab->uio_uio_rw) = rw;
+    *(void **)(uio + kab->uio_uio_td) = td;
+}
+
+static int hf_xfer(void *td, const char *path, u64 off, const struct lkl_hfs_iovec *iov, u32 cnt, u64 *done, int write)
+{
+    struct lkl_hfs_iovec v[IOV_MAX_HF];
+    u8 uio[UIO_BYTES];
+    u64 want = 0;
+    u32 i;
+    int fd, e;
+
+    *done = 0;
+    if (cnt == 0 || cnt > IOV_MAX_HF)
+        return E_INVAL;
+    for (i = 0; i < cnt; i++) {
+        v[i] = iov[i];
+        want += iov[i].len;
+    }
+    e = hf_open_fd(td, path, write ? FB_O_WRONLY : FB_O_RDONLY, 0, &fd);
+    if (e)
+        return e;
+    uio_build(uio, v, cnt, off, want, write ? FB_UIO_WRITE : FB_UIO_READ, td);
+    e = write ? lki->kern_pwritev(td, fd, uio, (s64)off) : lki->kern_preadv(td, fd, uio, (s64)off);
+    *done = want - (u64)*(s64 *)(uio + kab->uio_uio_resid);
+    (void)lki->kern_close(td, fd);
+    return e;
+}
+
+static int hf_read(void *td, const char *p, u64 o, const struct lkl_hfs_iovec *v, u32 n, u64 *d) { return hf_xfer(td, p, o, v, n, d, 0); }
+static int hf_write(void *td, const char *p, u64 o, const struct lkl_hfs_iovec *v, u32 n, u64 *d) { return hf_xfer(td, p, o, v, n, d, 1); }
+
+static int hf_truncate(void *td, const char *path, u64 len)
+{
+    int fd, e;
+
+    if (lki->kern_ftruncate == NULL)
+        return E_NOSYS;
+    e = hf_open_fd(td, path, FB_O_WRONLY, 0, &fd);
+    if (e)
+        return e;
+    e = lki->kern_ftruncate(td, fd, (s64)len);
+    (void)lki->kern_close(td, fd);
+    return e;
+}
+
+static int hf_mkdir(void *td, const char *p, u32 mode)
+{
+    return raw.mkdirat == NULL ? E_NOSYS : raw.mkdirat(td, FB_AT_FDCWD, p, FB_UIO_SYS, (int)(mode & 07777));
+}
+static int hf_rmdir(void *td, const char *p) { return raw.rmdirat == NULL ? E_NOSYS : raw.rmdirat(td, FB_AT_FDCWD, p, FB_UIO_SYS); }
+static int hf_unlink(void *td, const char *p) { return raw.unlinkat == NULL ? E_NOSYS : raw.unlinkat(td, FB_AT_FDCWD, p, FB_UIO_SYS, 0); }
+static int hf_rename(void *td, const char *a, const char *b)
+{
+    return raw.renameat == NULL ? E_NOSYS : raw.renameat(td, FB_AT_FDCWD, a, FB_AT_FDCWD, b, FB_UIO_SYS);
+}
+
+#define HF_DIRBUF 16384
+
+static int hf_readdir(void *td, const char *path, u64 first, void *out, u32 len, u32 *count, u32 *used, u32 *eof)
+{
+    char *buf;
+    u64 index = 0;
+    u32 n = 0, off = 0;
+    int fd, e, full = 0;
+
+    *count = *used = *eof = 0;
+    if (raw.getdirentries == NULL)
+        return E_NOSYS;
+    e = hf_open_fd(td, path, FB_O_RDONLY | FB_O_DIRECTORY, 0, &fd);
+    if (e)
+        return e;
+    buf = lki->malloc(HF_DIRBUF, lki->m_lkl, M_WAITOK_FLAG);
+    if (buf == NULL) {
+        (void)lki->kern_close(td, fd);
+        return E_NOMEM;
+    }
+    for (;;) {
+        long base = 0;
+        int got, pos = 0;
+
+        e = raw.getdirentries(td, fd, buf, HF_DIRBUF, &base, NULL, FB_UIO_SYS);
+        if (e)
+            break;
+        got = (int)td_rv0(td);
+        if (got <= 0) {
+            *eof = 1;
+            break;
+        }
+        while (pos < got) {
+            struct fb_dirent11 *d = (struct fb_dirent11 *)(buf + pos);
+            struct lkl_hfs_dirent *o;
+            u32 rec, nl, i;
+
+            if (d->d_reclen == 0)
+                break;
+            pos += d->d_reclen;
+            if (d->d_fileno == 0 || d->d_type == FB_DT_WHT)
+                continue;
+            nl = d->d_namlen;
+            if ((nl == 1 && d->d_name[0] == '.') || (nl == 2 && d->d_name[0] == '.' && d->d_name[1] == '.'))
+                continue;
+            if (index++ < first)
+                continue;
+            rec = (u32)((sizeof(*o) + nl + 1 + 7) & ~7u);
+            if (off + rec > len) {
+                index--;                        /* not stored: the next call starts with it */
+                full = 1;
+                break;
+            }
+            o = (struct lkl_hfs_dirent *)((char *)out + off);
+            o->ino = d->d_fileno;
+            o->reclen = rec;
+            o->type = d->d_type;
+            o->namlen = (u8)nl;
+            o->pad = 0;
+            for (i = 0; i < nl; i++)
+                o->name[i] = d->d_name[i];
+            for (i = nl; i < rec - sizeof(*o); i++)
+                o->name[i] = 0;
+            off += rec;
+            n++;
+        }
+        if (full)
+            break;
+    }
+    lki->free(buf, lki->m_lkl);
+    (void)lki->kern_close(td, fd);
+    if (e == 0 && n == 0 && full)
+        return E_INVAL;
+    *count = n;
+    *used = off;
+    return e;
+}
+
+static int hf_readlink(void *td, const char *path, char *buf, u32 len, u32 *outlen)
+{
+    u64 nd_storage[ND_BYTES / 8];
+    char *nd = (char *)nd_storage;
+    struct lkl_hfs_iovec iov;
+    u8 uio[UIO_BYTES];
+    u64 args[4];
+    void *vp;
     int e;
 
-    if (lki->kern_openat == NULL || lki->kern_socket == NULL || lki->kern_connectat == NULL || lki->kern_sendit == NULL || lki->kern_preadv == NULL)
-        return LKL_ENOSYS;
+    if (raw.ndinit_all == NULL || raw.namei == NULL || raw.ndfree == NULL || raw.vput == NULL || raw.vop_readlink_apv == NULL || raw.readlink_desc == NULL)
+        return E_NOSYS;
+    if (len == 0)
+        return E_INVAL;
+    lkl_zero(nd, ND_BYTES);
+    raw.ndinit_all(nd, 0 /* LOOKUP */, (long)raw.nd_flags, FB_UIO_SYS, path, FB_AT_FDCWD, NULL, NULL, td);
+    e = raw.namei(nd);
+    if (e)
+        return e;                               /* namei released everything on failure, as in sys_readlink */
+    raw.ndfree(nd, FB_NDF_ONLY_PNBUF);
+    vp = *(void **)(nd + raw.off_nivp);
+    if (*(u32 *)((char *)vp + raw.off_vtype) != raw.vlnk) {
+        e = E_INVAL;
+    } else {
+        iov.base = buf;
+        iov.len = len;
+        uio_build(uio, &iov, 1, 0, len, FB_UIO_READ, td);
+        args[0] = (u64)raw.readlink_desc;                                   /* a_gen.a_desc */
+        args[1] = (u64)vp;                                                  /* a_vp */
+        args[2] = (u64)uio;                                                 /* a_uio */
+        args[3] = *(u64 *)((char *)td + kab->thread_td_ucred);              /* a_cred = td->td_ucred */
+        e = raw.vop_readlink_apv(*(void **)((char *)vp + raw.off_vop), args);
+        if (e == 0)
+            *outlen = (u32)(len - (u64)*(s64 *)(uio + kab->uio_uio_resid));
+    }
+    raw.vput(vp);
+    return e;
+}
+
+const struct lkl_host_fs_ops lkl_ps5_host_fs_ops = {
+    .caps = LKL_HFS_CAP_WRITE,
+    .stat = hf_stat,
+    .readdir = hf_readdir,
+    .open = hf_open,
+    .read = hf_read,
+    .write = hf_write,
+    .truncate = hf_truncate,
+    .mkdir = hf_mkdir,
+    .rmdir = hf_rmdir,
+    .unlink = hf_unlink,
+    .rename = hf_rename,
+    .symlink = NULL,                    /* see the header comment: Sony's kern_symlinkat takes user-space strings only */
+    .readlink = hf_readlink,
+};
+
+/* ---- host programs ---------------------------------------------------------------------------------------------------------------------------------------- */
+
+#define ELFLDR_PORT   9021
+#define URI_MAX       1023u                 /* socksrv.c payload_readuri reads at most PATH_MAX (1024) bytes up to the newline */
+#define MAX_ARGS      255u
+#define MAX_PROGS     8
+
+struct fb_sockaddr_in { u8 len, family; u16 port; u32 addr; u8 zero[8]; };
+struct fb_iovec { void *base; unsigned long len; };
+struct fb_msghdr { void *name; u32 namelen, pad0; struct fb_iovec *iov; int iovlen, pad1; void *control; u32 controllen; int flags; };
+_Static_assert(sizeof(struct fb_msghdr) == 48, "FreeBSD amd64 struct msghdr");
+_Static_assert(sizeof(struct fb_sockaddr_in) == 16, "FreeBSD struct sockaddr_in");
+
+struct prog {
+    u64 handle;                         /* nonzero while in use */
+    void *fp;                           /* our reference on the socket's struct file (the descriptor is closed) */
+    void *so;                           /* its socket */
+    int ended;
+};
+static struct prog progs[MAX_PROGS];
+static u32 prog_gen;
+static u32 prog_lock;
+
+static void plock(void) { while (__atomic_exchange_n(&prog_lock, 1, __ATOMIC_ACQUIRE)) ; }
+static void punlock(void) { __atomic_store_n(&prog_lock, 0, __ATOMIC_RELEASE); }
+
+static int ph_probe(const lkl_u8 *hdr, lkl_u32 len) { return lkl_hexec_probe_ps5(hdr, len); }
+
+/* Append @n bytes of @s to the request, percent-encoded (everything but A-Za-z0-9-._~ and, for a path, '/'); returns 0 or E_2BIG. */
+static int put_enc(char *out, u32 *pos, u32 cap, const char *s, u32 n, int keep_slash)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    u32 i;
+
+    for (i = 0; i < n; i++) {
+        u8 c = (u8)s[i];
+        int plain = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~' || (keep_slash && c == '/');
+
+        if (plain) {
+            if (*pos + 1 > cap)
+                return E_2BIG;
+            out[(*pos)++] = (char)c;
+        } else {
+            if (*pos + 3 > cap)
+                return E_2BIG;
+            out[(*pos)++] = '%';
+            out[(*pos)++] = hex[c >> 4];
+            out[(*pos)++] = hex[c & 15];
+        }
+    }
+    return 0;
+}
+
+/* "file:" PATH "?args=" a1 SP a2 ... "\n".  An argument's space and backslash are backslash-escaped for socksrv's args_split, then the whole value is percent-encoded
+ * for uri_decode.  argv[0] is not sent: elfldr makes it the file's name.  Empty arguments cannot be represented (args_split drops them). */
+static int build_request(char *out, u32 *lenp, const struct lkl_hexec_start *s)
+{
+    u32 pos = 0, a, i;
+    int e;
+    const char *p = s->args;
+    const char *end = s->args + s->args_len;
+    u32 sent = 0;
+
+    static const char scheme[] = "file:";
+    for (i = 0; i + 1 < sizeof(scheme); i++)
+        out[pos++] = scheme[i];
+    for (i = 0; s->path[i]; i++)
+        ;
+    e = put_enc(out, &pos, URI_MAX, s->path, i, 1);
+    if (e)
+        return e;
+    for (a = 0; a < s->argc && p < end; a++) {
+        u32 n = 0;
+        const char *q;
+
+        while (p + n < end && p[n])
+            n++;
+        q = p;
+        p += n + 1;
+        if (a == 0 || n == 0)
+            continue;                           /* argv[0]; an empty argument */
+        if (sent == MAX_ARGS)
+            return E_2BIG;
+        if (sent == 0) {
+            static const char key[] = "?args=";
+            for (i = 0; i + 1 < sizeof(key); i++) {
+                if (pos >= URI_MAX)
+                    return E_2BIG;
+                out[pos++] = key[i];
+            }
+        } else {
+            e = put_enc(out, &pos, URI_MAX, " ", 1, 0);                 /* the separator, encoded as %20 */
+            if (e)
+                return e;
+        }
+        for (i = 0; i < n; i++) {
+            char c = q[i];
+
+            if (c == ' ' || c == '\\') {
+                e = put_enc(out, &pos, URI_MAX, "\\", 1, 0);
+                if (e)
+                    return e;
+            }
+            e = put_enc(out, &pos, URI_MAX, &c, 1, 0);
+            if (e)
+                return e;
+        }
+        sent++;
+    }
+    if (pos + 1 > URI_MAX + 1)
+        return E_2BIG;
+    out[pos++] = '\n';
+    *lenp = pos;
+    return 0;
+}
+
+static int ph_start(void *td, const struct lkl_hexec_start *s, lkl_u64 *handle)
+{
+    struct fb_sockaddr_in sa;
+    struct fb_msghdr mh;
+    struct fb_iovec iov;
+    char req[URI_MAX + 2];
+    struct prog *p = NULL;
+    void *fp = NULL;
+    u32 len = 0, i;
+    int sock = -1, e;
+
+    if (lki->kern_socket == NULL || lki->kern_connectat == NULL || lki->kern_sendit == NULL || lki->fget == NULL || lki->soreceive == NULL)
+        return E_NOSYS;
+    e = build_request(req, &len, s);
+    if (e)
+        return e;
     plock();
     for (i = 0; i < MAX_PROGS; i++)
         if (progs[i].handle == 0) {
             p = &progs[i];
-            p->handle = ~0ull;          /* reserved */
+            p->handle = ~0ull;                  /* reserved */
             break;
         }
     punlock();
     if (p == NULL)
-        return LKL_EAGAIN;
-    p->pid = 0;
-    e = host_pids(p->base, MAX_PIDS, &n);
-    p->nbase = e ? 0 : n;
-    e = send_to_elfldr(td, s->path);    /* argv / envp are not forwarded: elfldr's protocol carries only the image */
-    if (e) {
-        p->handle = 0;
-        return e;
-    }
-    p->started_ms = now_ms();
+        return E_AGAIN;
+    e = lki->kern_socket(td, FB_AF_INET, FB_SOCK_STREAM, 0);
+    if (e)
+        goto fail;
+    sock = (int)td_rv0(td);
+    lkl_zero(&sa, sizeof(sa));
+    sa.len = sizeof(sa);
+    sa.family = FB_AF_INET;
+    sa.port = (u16)(((ELFLDR_PORT & 0xff) << 8) | (ELFLDR_PORT >> 8));
+    sa.addr = 0x0100007fu;                      /* 127.0.0.1, network order on a little-endian host */
+    e = lki->kern_connectat(td, FB_AT_FDCWD, sock, &sa);
+    if (e)
+        goto fail;
+    iov.base = req;
+    iov.len = len;
+    lkl_zero(&mh, sizeof(mh));
+    mh.iov = &iov;
+    mh.iovlen = 1;
+    e = lki->kern_sendit(td, sock, &mh, FB_MSG_NOSIGNAL, NULL, FB_UIO_SYS);
+    if (e)
+        goto fail;
+    e = lki->fget(td, sock, NULL, &fp);         /* keep the file, drop the descriptor: any thread may poll it */
+    if (e)
+        goto fail;
+    (void)lki->kern_close(td, sock);
+    p->fp = fp;
+    p->so = *(void **)((char *)fp + kab->file_f_data);
+    p->ended = 0;
     plock();
-    p->handle = (lkl_u64)(p - progs + 1) | ((lkl_u64)(++prog_gen) << 8);
+    p->handle = (u64)(p - progs + 1) | ((u64)(++prog_gen) << 8);
     *handle = p->handle;
     punlock();
     return 0;
+fail:
+    if (sock >= 0)
+        (void)lki->kern_close(td, sock);
+    p->handle = 0;
+    return e;
 }
 
-static int pid_in(const lkl_u32 *v, lkl_u32 n, lkl_u32 pid)
+static struct prog *find(u64 handle)
 {
-    lkl_u32 i;
+    struct prog *p;
 
-    for (i = 0; i < n; i++)
-        if (v[i] == pid)
-            return 1;
-    return 0;
-}
-
-static int ph_poll(void *td, lkl_u64 handle, struct lkl_hexec_poll *p)
-{
-    static lkl_u32 now[MAX_PIDS];       /* serialised by prog_lock */
-    struct prog *g;
-    lkl_u32 n, i;
-    int e;
-
-    (void)td;
-    p->out_len = 0;
-    p->state = LKL_HEXEC_ST_RUNNING;
-    p->status = 0;
     if ((handle & 0xff) == 0 || (handle & 0xff) > MAX_PROGS)
-        return LKL_EINVAL;
-    g = &progs[(handle & 0xff) - 1];
-    plock();
-    if (g->handle != handle) {
-        punlock();
-        return LKL_EINVAL;
+        return NULL;
+    p = &progs[(handle & 0xff) - 1];
+    return p->handle == handle ? p : NULL;
+}
+
+/* Non-blocking: what elfldr's program has written so far, or its end (the socket's EOF). */
+static int ph_poll(void *td, lkl_u64 handle, struct lkl_hexec_poll *pl)
+{
+    struct prog *p;
+    struct fb_iovec iov;
+    u8 uio[UIO_BYTES];
+    int flags = FB_MSG_DONTWAIT, e;
+    u64 resid;
+
+    pl->out_len = 0;
+    pl->state = LKL_HEXEC_ST_RUNNING;
+    pl->status = 0;
+    p = find(handle);
+    if (p == NULL)
+        return E_INVAL;
+    if (p->ended || pl->cap == 0) {
+        pl->state = p->ended ? LKL_HEXEC_ST_EXITED : LKL_HEXEC_ST_RUNNING;
+        return 0;
     }
-    e = host_pids(now, MAX_PIDS, &n);
-    if (e) {
-        punlock();
+    iov.base = pl->out;
+    iov.len = pl->cap;
+    lkl_zero(uio, sizeof(uio));
+    *(void **)(uio + kab->uio_uio_iov) = &iov;
+    *(int *)(uio + kab->uio_uio_iovcnt) = 1;
+    *(s64 *)(uio + kab->uio_uio_offset) = 0;
+    *(s64 *)(uio + kab->uio_uio_resid) = (s64)pl->cap;
+    *(int *)(uio + kab->uio_uio_segflg) = FB_UIO_SYS;
+    *(int *)(uio + kab->uio_uio_rw) = FB_UIO_READ;
+    *(void **)(uio + kab->uio_uio_td) = td;
+    e = lki->soreceive(p->so, NULL, uio, NULL, NULL, &flags);
+    if (e == E_AGAIN)
+        return 0;                               /* EWOULDBLOCK: nothing yet */
+    if (e)
         return e;
+    resid = (u64)*(s64 *)(uio + kab->uio_uio_resid);
+    if (resid == pl->cap) {                     /* a read of nothing from a stream socket: the program's end */
+        p->ended = 1;
+        pl->state = LKL_HEXEC_ST_EXITED;
+        return 0;
     }
-    if (g->pid == 0) {
-        for (i = 0; i < n; i++)
-            if (!pid_in(g->base, g->nbase, now[i])) {
-                g->pid = now[i];
-                break;
-            }
-        if (g->pid == 0 && now_ms() - g->started_ms > LOOK_MS)
-            p->state = LKL_HEXEC_ST_EXITED;     /* never appeared: finished (or failed) before we could see it */
-    } else if (!pid_in(now, n, g->pid))
-        p->state = LKL_HEXEC_ST_EXITED;
-    punlock();
+    pl->out_len = (u32)(pl->cap - resid);
+    pl->stream = LKL_HEXEC_STREAM_OUT;          /* elfldr dup2s one socket onto stdout and stderr */
     return 0;
 }
 
 static int ph_close(void *td, lkl_u64 handle)
 {
-    (void)td;
-    if ((handle & 0xff) == 0 || (handle & 0xff) > MAX_PROGS)
-        return LKL_EINVAL;
+    struct prog *p;
+    void *fp;
+
     plock();
-    if (progs[(handle & 0xff) - 1].handle == handle)
-        progs[(handle & 0xff) - 1].handle = 0;      /* elfldr offers no way to kill the program: the handle is just forgotten */
+    p = find(handle);
+    if (p == NULL) {
+        punlock();
+        return E_INVAL;
+    }
+    fp = p->fp;
+    p->fp = NULL;
+    p->handle = 0;
     punlock();
+    (void)lki->fdrop(fp, td);                   /* drops our end; elfldr's program is not killed (nothing here can) */
     return 0;
 }
 
 const struct lkl_host_exec_ops lkl_ps5_host_exec_ops = {
-    .caps = 0,
+    .caps = LKL_HEXEC_CAP_OUTPUT,
     .family = LKL_HEXEC_FAMILY_ELFLDR,
     .probe = ph_probe,
     .start = ph_start,
