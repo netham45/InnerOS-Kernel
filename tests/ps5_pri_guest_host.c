@@ -308,11 +308,11 @@ int main(void)
         CHECK(desired.applied == 0 && norder == 0);
         CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == desired.requested);
         order[norder] = 0;
-        CHECK(strcmp(order, "LusU") == 0 && us(t, PS5_TD_PRIORITY) == 720);
+        CHECK(strcmp(order, "LusU") == 0 && us(t, PS5_TD_PRIORITY) == 740);       /* nice -20: the same 740 as nice 0 (nice is a share, not a strict priority) */
         desired.requested = 220;
         CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == desired.requested && us(t, PS5_TD_PRIORITY) == 740);
         desired.requested = 239;  /* Linux nice +19 */
-        CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == desired.requested && us(t, PS5_TD_PRIORITY) == 759);
+        CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == desired.requested && us(t, PS5_TD_PRIORITY) == 740);
         desired.requested = 2;    /* FIFO/RR priority 1 */
         CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == desired.requested && us(t, PS5_TD_PRIORITY) == 719);
         desired.requested = 100;  /* FIFO/RR priority 99 */
@@ -320,12 +320,32 @@ int main(void)
         desired.requested = 101;  /* deadline */
         CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == desired.requested && us(t, PS5_TD_PRIORITY) == 711);
         desired.requested = 240;  /* SCHED_IDLE */
+        CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == 240 && us(t, PS5_TD_PRIORITY) == 740);
+        for (unsigned nice = 200; nice <= 239; nice++) {      /* every nice, SCHED_IDLE: one priority; RT stays strict */
+            desired.requested = nice;
+            norder = 0;
+            CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == nice && us(t, PS5_TD_PRIORITY) == 740 && us(t, PS5_TD_USER_PRI) == 740);
+        }
+        for (unsigned rt = 1; rt <= 101; rt++) {
+            desired.requested = rt;
+            norder = 0;
+            CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == rt && us(t, PS5_TD_PRIORITY) < 720 && us(t, PS5_TD_PRIORITY) >= 711);
+        }
+        __atomic_store_n(&guest_nice_strict, 1u, __ATOMIC_RELAXED);   /* ps5_nice_prio=1: the old strict mapping */
+        desired.requested = 200;
+        CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == 200 && us(t, PS5_TD_PRIORITY) == 720);
+        desired.requested = 239;
+        CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == 239 && us(t, PS5_TD_PRIORITY) == 759);
+        desired.requested = 240;
         CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == 240 && us(t, PS5_TD_PRIORITY) == 765);
+        __atomic_store_n(&guest_nice_strict, 0u, __ATOMIC_RELAXED);
+        desired.requested = 239;
+        CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == 239 && us(t, PS5_TD_PRIORITY) == 740);
         *(unsigned *)(t->b + PS5_TD_FLAGS) = 1;
         *(unsigned short *)(t->b + PS5_TD_PRIORITY) = 710;
         desired.requested = 239;  /* don't overwrite the native turnstile/lease lend */
         CHECK(lkl_host_pri_apply(t, 42, 41, &desired) == desired.requested);
-        CHECK(us(t, PS5_TD_PRIORITY) == 710 && us(t, PS5_TD_USER_PRI) == 759);
+        CHECK(us(t, PS5_TD_PRIORITY) == 710 && us(t, PS5_TD_USER_PRI) == 740);
         *(unsigned *)(t->b + PS5_TD_FLAGS) = 0;
         desired.requested = 200;
         race_priority_ptr = &desired.requested;

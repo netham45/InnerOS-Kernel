@@ -1092,33 +1092,58 @@ born_dump(void)
 #endif
 
 #if LKL_PRI_GUEST != 0
-/* The guest bands are all worse than Sony's default 700 and than the core's real-time level (LKL_PRI_REALTIME 680: the lease ceiling, the halt boost, the kthreads): Linux real-time 719..711, nice 720..759.
- * The only knob for moving the Linux nice band is its base. */
+/* The guest bands are all worse than Sony's default 700 and than the core's real-time level (LKL_PRI_REALTIME 680: the lease ceiling, the halt boost, the kthreads): Linux real-time 719..711 (strict, as
+ * Linux's SCHED_FIFO/RR); every SCHED_NORMAL / BATCH / IDLE thread, whatever its nice, gets the same priority LKL_PRI_HOST_NICE_BASE (740, RR).  Linux nice is a CFS WEIGHT: a nice -5 thread gets a larger share
+ * but can never starve a nice 0 one, whereas Sony's priorities are strict, so mapping nice to 720..759 let a negative-nice thread (Wine maps ABOVE_NORMAL / HIGHEST / TIME_CRITICAL to negative nice) that spin-waits
+ * on a nice 0 thread keep it off every CPU for ever, and a SCHED_IDLE thread at 765 starve behind any spinner.  The old strict nice band (base-20..base+19, SCHED_IDLE 765) is back with `ps5_nice_prio=1` in the guest
+ * command line.  The only other knob is the base. */
 #ifndef LKL_PRI_HOST_NICE_BASE
 #define LKL_PRI_HOST_NICE_BASE 740u
 #endif
 #if LKL_PRI_HOST_NICE_BASE < 731 || LKL_PRI_HOST_NICE_BASE > 748
 #error "The guest nice band must stay worse than Sony (700) and the real-time level (680), and inside the RR user range"
 #endif
+static unsigned guest_nice_strict = ~0u;       /* ~0u = not read yet; 0 = flat (default); 1 = nice maps to strict priorities */
+static unsigned
+ps5_guest_nice_strict(void)
+{
+    unsigned v = __atomic_load_n(&guest_nice_strict, __ATOMIC_RELAXED);
+
+#ifdef LKL_SMP
+    if (v == ~0u) {
+        v = lkl_core_user_option("ps5_nice_prio", 0) != 0;
+        __atomic_store_n(&guest_nice_strict, v, __ATOMIC_RELAXED);
+    }
+#else
+    if (v == ~0u)
+        v = 0;
+#endif
+    return v;
+}
+
 static unsigned
 ps5_guest_prio(unsigned guest)
 {
     static const struct {
         unsigned first, last, best, worst;
+        int share;                              /* a share band (nice, SCHED_IDLE): flat unless ps5_nice_prio=1 */
     } map[] = {
-        { 1, 101, 719, 711 },                  /* FIFO/RR, PI and deadline */
-        { 200, 239, LKL_PRI_HOST_NICE_BASE - 20, LKL_PRI_HOST_NICE_BASE + 19 },
-        { 240, 240, 765, 765 },                   /* SCHED_IDLE */
+        { 1, 101, 719, 711, 0 },                /* FIFO/RR, PI and deadline */
+        { 200, 239, LKL_PRI_HOST_NICE_BASE - 20, LKL_PRI_HOST_NICE_BASE + 19, 1 },
+        { 240, 240, 765, 765, 1 },              /* SCHED_IDLE */
     };
     unsigned i;
 
     for (i = 0; i < sizeof(map) / sizeof(map[0]); ++i)
-        if (guest >= map[i].first && guest <= map[i].last)
+        if (guest >= map[i].first && guest <= map[i].last) {
+            if (map[i].share && !ps5_guest_nice_strict())
+                return LKL_PRI_HOST_NICE_BASE;
             return map[i].first == map[i].last ? map[i].best :
                 (unsigned)((int)map[i].best +
                 (int)(guest - map[i].first) *
                 ((int)map[i].worst - (int)map[i].best) /
                 (int)(map[i].last - map[i].first));
+        }
     return 0;
 }
 

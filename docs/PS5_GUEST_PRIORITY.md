@@ -26,13 +26,26 @@ Where the 255 comes from is open: no core code writes an endpoint's priority; a 
 ### Linux nice and RT/PI priority mirroring
 
 The SMP host priority hook maps effective Linux priority (including futex PI
-boosts and deboosts) to the PS5's existing RR endpoint class. `nice -20..19`
-maps to native `720..759` (`740 + nice`); FIFO/RR priorities 1..99 and
-deadline/PI map into `719..711`; SCHED_IDLE maps to 765. The one build-time knob
-`LKL_PRI_HOST_NICE_BASE` moves the nice range (default 740) within the safe
-guest band; never cross the native 710 lease/halt ceiling or Sony's 700
-threads. The guest remains RR, not FIFO: a CPU-bound RT guest cannot run
-forever ahead of another equal-priority guest. Native core workers at 68
+boosts and deboosts) to the PS5's existing RR endpoint class.  **Only real
+Linux real-time (SCHED_FIFO/RR priorities 1..99, deadline, and a PI boost to
+RT) is a strict priority here: `719..711`.  Every SCHED_NORMAL / BATCH / IDLE
+thread gets the same native priority `LKL_PRI_HOST_NICE_BASE` (740, RR),
+whatever its nice.**  Linux nice is a CFS weight: a nice -5 thread gets a larger
+share of a CPU but can never starve a nice 0 thread, while Sony's priorities
+are strict.  Until 2026-12-19 nice -20..19 mapped to `720..759` and SCHED_IDLE
+to 765, so a negative-nice thread (Wine maps ABOVE_NORMAL / HIGHEST /
+TIME_CRITICAL to negative nice when allowed) that spin-waits for a nice 0 thread
+kept it off every CPU for ever (a livelock Linux does not have), and any
+SCHED_IDLE or positive-nice thread starved behind a spinner.  The 2026-12-19
+BL4 census had 5 endpoints at 729 / 730 (nice -11 / -10) and 53 at 743 / 759.
+The old strict band (nice 720..759, SCHED_IDLE 765) is back with `ps5_nice_prio=1`
+in the guest command line (kill switch, default off).  By default nice affects
+nothing natively, and threads of the same priority share a CPU by the 4 ms RR
+slice (docs/PS5_SCHEDULER_RE.md section 8).
+The one build-time knob `LKL_PRI_HOST_NICE_BASE` moves the base (default 740)
+within the safe guest band; never cross the native 710 lease/halt ceiling or
+Sony's 700 threads. The guest remains RR, not FIFO: a CPU-bound RT guest cannot
+run forever ahead of another equal-priority guest. Native core workers at 68
 outrank all guests.
 
 `set_user_nice`, `sched_setscheduler`/`sched_setattr`, and
