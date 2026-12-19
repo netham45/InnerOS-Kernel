@@ -324,7 +324,7 @@ void virtio_gpu_diag_line(struct virtio_gpu_device *vgdev, bool force)
 		atomic64_read(&d->ring_wait_max_ns) / NSEC_PER_MSEC);
 
 	{
-		char kinds[416], errs[192];
+		char kinds[256], errs[192];
 
 		virtio_gpu_gem_kinds_line(&d->kinds, kinds, sizeof(kinds));
 		pr_info("%s\n", kinds);

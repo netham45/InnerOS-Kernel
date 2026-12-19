@@ -757,8 +757,7 @@ void virtio_gpu_cmd_transfer_to_host_2d(struct virtio_gpu_device *vgdev,
 
 	virtio_gpu_diag_xfer(bo);
 
-	/* every caller backs a lazily created object first (virtio_gpu_object_ensure_backing); an unbacked one here has no sg table to sync, and the device would refuse the transfer: say so */
-	if (virtio_gpu_is_shmem(bo) && use_dma_api && !WARN_ON_ONCE(virtio_gpu_gem_kind_is_lazy(&bo->gk_flags)))
+	if (virtio_gpu_is_shmem(bo) && use_dma_api)
 		dma_sync_sgtable_for_device(vgdev->vdev->dev.parent,
 					    bo->base.sgt, DMA_TO_DEVICE);
 
@@ -1281,7 +1280,7 @@ void virtio_gpu_cmd_transfer_to_host_3d(struct virtio_gpu_device *vgdev,
 
 	virtio_gpu_diag_xfer(bo);
 
-	if (virtio_gpu_is_shmem(bo) && use_dma_api && !WARN_ON_ONCE(virtio_gpu_gem_kind_is_lazy(&bo->gk_flags)))
+	if (virtio_gpu_is_shmem(bo) && use_dma_api)
 		dma_sync_sgtable_for_device(vgdev->vdev->dev.parent,
 					    bo->base.sgt, DMA_TO_DEVICE);
 
