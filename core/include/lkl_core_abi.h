@@ -140,13 +140,17 @@ _Static_assert(sizeof(struct lkl_sys_ctl_args) == 16, "sysent arg slots");
 
 /* FreeBSD errno values the core returns (identical on 11.4 and 14.4). */
 #define LKL_EPERM      1
+#define LKL_ENOENT     2
+#define LKL_ESRCH      3
 #define LKL_EINTR      4
 #define LKL_ENOMEM     12
 #define LKL_EFAULT     14
 #define LKL_EBUSY      16
+#define LKL_ENODEV     19
 #define LKL_EINVAL     22
 #define LKL_ENXIO      6
 #define LKL_EALREADY   37
+#define LKL_EAGAIN     35
 #define LKL_ENOSYS     78
 #define LKL_ENOTSUP    45
 
@@ -1229,6 +1233,218 @@ struct lkl_ctl_reset_args {
     lkl_u32 size;
     lkl_u32 flags;
     lkl_u64 reserved[2];
+};
+
+
+/* ------------------------------------------------------------------ *
+ * Host view ops (LKL_CTL_HOST_*): the guest's window onto its host.
+ *
+ * One host backend interface (core/include/lkl_host_backend.h) serves them; each platform supplies a backend (the PS5: core/target/ps5/ps5_hostbe.c;
+ * native FreeBSD: kmod/lkl_loader/lkl_hostbe.c over kimports->host_backend).  An operation the backend does not implement is ENOSYS.
+ * The ops are reachable two ways with the same argument structs: the control syscall (a controller, user or kernel pointers per the call flavour) and the
+ * guest kernel's host op `host_ctl` (kernel pointers, kernel/arch/lkl/kernel/host_view.c).  They need INIT only, not a booted guest.
+ *
+ * Op numbers: 0x100-0x17f are the process/memory ops below (HostProc); 0x180-0x1ff are the host file-tree ops (HostFs).  Every arg struct starts with
+ * `size` (the caller's sizeof) and `flags` (must be zero).  Buffers named `buf` are pointers of the call's flavour.
+ * ------------------------------------------------------------------ */
+#define LKL_CTL_HOST_BASE        0x100u
+#define LKL_CTL_HOST_PROC_LAST   0x17fu   /* HostProc range end (inclusive) */
+#define LKL_CTL_HOST_FS_BASE     0x180u   /* HostFs range */
+#define LKL_CTL_HOST_LIMIT       0x200u
+
+enum lkl_ctl_host_op {
+    LKL_CTL_HOST_MEM        = 0x100,  /* struct lkl_ctl_host_mem_args: the host's memory counters */
+    LKL_CTL_HOST_PHYS_INFO  = 0x101,  /* struct lkl_ctl_host_phys_info_args: physical view geometry, capabilities, the mmap alias */
+    LKL_CTL_HOST_PHYS_READ  = 0x102,  /* struct lkl_ctl_host_phys_args: copy len (<= 4096) bytes from host physical address pa to buf */
+    LKL_CTL_HOST_PHYS_WRITE = 0x103,  /* struct lkl_ctl_host_phys_args: copy len (<= 4096) bytes from buf to host physical address pa */
+    LKL_CTL_HOST_PROC_LIST  = 0x110,  /* struct lkl_ctl_host_proc_list_args: the host's pids, fresh on every call */
+    LKL_CTL_HOST_PROC_INFO  = 0x111,  /* struct lkl_ctl_host_proc_info_args: one process: name, state, threads, memory by type, backend extras */
+    LKL_CTL_HOST_PROC_MAPS  = 0x112,  /* struct lkl_ctl_host_proc_maps_args: a window of one process's address space map */
+    LKL_CTL_HOST_ACTIVE_GET = 0x120,  /* struct lkl_ctl_host_active_args: the foreground process */
+    LKL_CTL_HOST_ACTIVE_SET = 0x121   /* struct lkl_ctl_host_active_args: make pid the foreground process (optional backend operation) */
+};
+
+#define LKL_HOST_NAME_MAX        32u      /* process / active name buffers */
+#define LKL_HOST_PROC_MEMT_MAX   8u
+#define LKL_HOST_PROC_EXTRA_MAX  4u
+#define LKL_HOST_MAP_NAME_MAX    48u
+#define LKL_HOST_POOL_MAX        4u
+
+/* Memory counters.  `valid` bit per counter: a backend reports only what it can read. */
+#define LKL_HOST_MEM_V_TOTAL     0x1u
+#define LKL_HOST_MEM_V_FREE      0x2u
+#define LKL_HOST_MEM_V_WIRED     0x4u
+#define LKL_HOST_POOL_V_TOTAL    0x1u
+#define LKL_HOST_POOL_V_FREE     0x2u
+#define LKL_HOST_POOL_V_LARGEST  0x4u
+struct lkl_host_pool {            /* a platform pool (PS5: "direct", "flexible"), sizes in bytes */
+    char     name[16];
+    lkl_u32  valid;               /* LKL_HOST_POOL_V_* */
+    lkl_u32  pad;
+    lkl_u64  total, free, largest;
+};
+struct lkl_host_mem_info {
+    lkl_u32  valid;               /* LKL_HOST_MEM_V_* */
+    lkl_u32  npools;              /* entries of pool[] filled */
+    lkl_u64  page_size;           /* the host's page size: the unit of the three counts below */
+    lkl_u64  total_pages, free_pages, wired_pages;
+    struct lkl_host_pool pool[LKL_HOST_POOL_MAX];
+};
+
+/* Process state (struct lkl_host_proc_info.state). */
+#define LKL_HOST_PS_NEW          0u
+#define LKL_HOST_PS_NORMAL       1u
+#define LKL_HOST_PS_ZOMBIE       2u
+struct lkl_host_proc_memt {       /* one memory type of a process (PS5: "flexible", "direct", ...), bytes */
+    char     name[16];
+    lkl_u64  bytes;
+};
+struct lkl_host_proc_extra {      /* one extra field a backend supports (PS5: "titleid") */
+    char     name[16];
+    char     value[48];
+};
+struct lkl_host_proc_info {
+    lkl_u32  pid;
+    lkl_u32  state;               /* LKL_HOST_PS_* */
+    lkl_u32  nthreads;
+    lkl_u32  nmem;                /* entries of mem[] filled */
+    lkl_u32  nextra;              /* entries of extra[] filled */
+    lkl_u32  pad;
+    char     name[LKL_HOST_NAME_MAX];
+    struct lkl_host_proc_memt  mem[LKL_HOST_PROC_MEMT_MAX];
+    struct lkl_host_proc_extra extra[LKL_HOST_PROC_EXTRA_MAX];
+};
+
+/* One mapping.  prot: r 1, w 2, x 4. */
+#define LKL_HOST_MAP_R           0x1u
+#define LKL_HOST_MAP_W           0x2u
+#define LKL_HOST_MAP_X           0x4u
+#define LKL_HOST_MAP_F_SHARED    0x1u
+struct lkl_host_map_entry {
+    lkl_u64  start, end, offset;
+    lkl_u64  inode;
+    lkl_u32  prot;
+    lkl_u32  flags;               /* LKL_HOST_MAP_F_* */
+    char     name[LKL_HOST_MAP_NAME_MAX];   /* a path, or a label such as "[direct]"; empty = anonymous */
+};
+
+struct lkl_ctl_host_mem_args {
+    lkl_u32 size;
+    lkl_u32 flags;
+    struct lkl_host_mem_info info;          /* out */
+};
+
+/* PHYS_INFO.caps */
+#define LKL_HOST_PHYS_C_READ     0x1u       /* PHYS_READ and the mmap alias exist */
+#define LKL_HOST_PHYS_C_WRITE    0x2u       /* PHYS_WRITE exists (the guest still demands host.phys_rw=1) */
+/* The guest-physical alias of host physical memory (what a /proc/host/phys mmap maps): Linux address alias_base + pa resolves to host physical pa.  Chosen above every
+ * Linux RAM address and below every host kernel address (the shared-memory windows), 2^46 bytes long. */
+#define LKL_HOST_PHYS_ALIAS_BASE 0xffff400000000000ull
+#define LKL_HOST_PHYS_ALIAS_LEN  0x400000000000ull
+struct lkl_ctl_host_phys_info_args {
+    lkl_u32 size;
+    lkl_u32 flags;
+    lkl_u64 phys_max;                       /* out: first physical address past the host's addressable range (the view's size) */
+    lkl_u64 dmap_base;                      /* out: the host kernel's direct-map base (informational) */
+    lkl_u64 alias_base;                     /* out: LKL_HOST_PHYS_ALIAS_BASE */
+    lkl_u64 alias_len;                      /* out: LKL_HOST_PHYS_ALIAS_LEN */
+    lkl_u32 caps;                           /* out: LKL_HOST_PHYS_C_* */
+    lkl_u32 pad;
+};
+#define LKL_HOST_PHYS_CHUNK      4096u
+struct lkl_ctl_host_phys_args {
+    lkl_u32 size;
+    lkl_u32 flags;
+    lkl_u64 pa;                             /* in: host physical address, no range check */
+    lkl_u64 buf;                            /* in: pointer of the call's flavour */
+    lkl_u32 len;                            /* in: 1..LKL_HOST_PHYS_CHUNK */
+    lkl_u32 pad;
+};
+
+struct lkl_ctl_host_proc_list_args {
+    lkl_u32 size;
+    lkl_u32 flags;
+    lkl_u64 buf;                            /* in: lkl_u32 pids[max] */
+    lkl_u32 max;                            /* in */
+    lkl_u32 skip;                           /* in: pids to skip first (a window into the list) */
+    lkl_u32 count;                          /* out: pids stored */
+    lkl_u32 total;                          /* out: processes the host had */
+};
+struct lkl_ctl_host_proc_info_args {
+    lkl_u32 size;
+    lkl_u32 flags;
+    lkl_u32 pid;                            /* in */
+    lkl_u32 pad;
+    struct lkl_host_proc_info info;         /* out */
+};
+struct lkl_ctl_host_proc_maps_args {
+    lkl_u32 size;
+    lkl_u32 flags;
+    lkl_u32 pid;                            /* in */
+    lkl_u32 max;                            /* in: entries buf holds */
+    lkl_u64 buf;                            /* in: struct lkl_host_map_entry[max] */
+    lkl_u32 skip;                           /* in: entries to skip first */
+    lkl_u32 count;                          /* out: entries stored */
+    lkl_u32 total;                          /* out: entries the map has */
+    lkl_u32 pad;
+    lkl_u64 gen;                            /* out: the map's change stamp; equal across calls = the same map */
+};
+struct lkl_ctl_host_active_args {
+    lkl_u32 size;
+    lkl_u32 flags;
+    lkl_u32 pid;                            /* GET out; SET in */
+    lkl_u32 pad;
+    char    name[LKL_HOST_NAME_MAX];        /* GET out */
+};
+
+/* ------------------------------------------------------------------ *
+ * Host file tree and host programs (HostFs, ops 0x180-0x1ff; docs/HOST_FS.md).  The guest reaches the same code through the host ops `host_fs` / `host_exec`
+ * (kernel/arch/lkl/include/uapi/asm/host_ops.h); these control ops are the controller's side: what the backend offers, the confinement of the guest's view, and
+ * the PS5's one-loader-per-boot declaration.  Arg structs start with `size` and `flags` (must be zero); they need INIT only.
+ * ------------------------------------------------------------------ */
+#define LKL_CTL_HOST_FS_INFO      0x180u   /* struct lkl_ctl_host_fs_info_args */
+#define LKL_CTL_HOST_FS_ROOT      0x181u   /* struct lkl_ctl_host_fs_root_args: confine (or release) the guest's view of the host tree */
+#define LKL_CTL_HOST_EXEC_INFO    0x1c0u   /* struct lkl_ctl_host_exec_info_args */
+#define LKL_CTL_HOST_EXEC_PROBE   0x1c1u   /* struct lkl_ctl_host_exec_probe_args: would binfmt_host take a file that starts with these bytes? */
+#define LKL_CTL_HOST_EXEC_LOADER  0x1c2u   /* struct lkl_ctl_host_exec_loader_args: declare the loader family active this boot */
+
+#define LKL_HOST_FS_ROOT_MAX      256u
+struct lkl_ctl_host_fs_info_args {
+    lkl_u32 size;
+    lkl_u32 flags;
+    lkl_u32 present;                        /* out: 1 when the backend has a file tree */
+    lkl_u32 caps;                           /* out: LKL_HFS_CAP_* */
+    lkl_u64 calls, errors;                  /* out: guest operations since the core loaded, and those that failed */
+    lkl_u64 bytes_read, bytes_written;      /* out */
+    char    backend[16];                    /* out: the backend's name */
+    char    root[LKL_HOST_FS_ROOT_MAX];     /* out: the confinement root ("/" = none) */
+};
+struct lkl_ctl_host_fs_root_args {
+    lkl_u32 size;
+    lkl_u32 flags;
+    char    root[LKL_HOST_FS_ROOT_MAX];     /* in: absolute directory path with no ".." component; "" or "/" = no confinement.  A guest path outside it is EACCES. */
+};
+struct lkl_ctl_host_exec_info_args {
+    lkl_u32 size;
+    lkl_u32 flags;
+    lkl_u32 present;                        /* out: 1 when the backend can run programs */
+    lkl_u32 caps;                           /* out: LKL_HEXEC_CAP_* */
+    lkl_u32 family;                         /* out: the backend's loader family */
+    lkl_u32 active_family;                  /* out: the family active this boot (0 = none yet) */
+    lkl_u64 starts, refused, failed, exits; /* out */
+};
+struct lkl_ctl_host_exec_probe_args {
+    lkl_u32 size;
+    lkl_u32 flags;
+    lkl_u32 len;                            /* in: bytes of hdr used (<= 64) */
+    lkl_u32 result;                         /* out: 1 = a host program */
+    lkl_u8  hdr[64];
+};
+struct lkl_ctl_host_exec_loader_args {
+    lkl_u32 size;
+    lkl_u32 flags;
+    lkl_u32 family;                         /* in: LKL_HEXEC_FAMILY_* now active (the loader that installed this boot's hooks) */
+    lkl_u32 prev;                           /* out: the family that was active (0 = none).  Another nonzero family is EBUSY. */
 };
 
 #endif /* LKL_CORE_ABI_H */

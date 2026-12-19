@@ -16,6 +16,8 @@
  * Nothing here prints; diagnostics are the log ring (LOG_READ).
  */
 #include "lkl_keep.h"
+#include "lkl_host_backend.h"
+#include "host_fs.h"
 #include "lkl_host.h"
 #include "lkl_dev.h"
 #if LKL_TARGET_RAM_DONATION
@@ -1236,6 +1238,8 @@ static int start_pid1(void *td, unsigned cf)
         init_argv[0] = init_path_buf;
         init_argv[1] = (const char *)0;
     }
+    lkl_host_view_install();            /* the guest's host_ctl host op and the /proc/host/phys projection hook (core/entry/host_ctl.c) */
+    lkl_hostfs_install();               /* the guest's host_fs / host_exec host ops (core/host/host_fs.c) */
     lkl_zero(&pc, sizeof(pc));
     pc.host_ops = &lkl_core_host_ops;
     pc.linux64_vec = (void *)(unsigned long)lkl_keep.linux64_vec;

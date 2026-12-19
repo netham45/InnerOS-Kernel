@@ -22,6 +22,7 @@
 
 #include "lkl_host.h"
 #include "window.h"
+#include "lkl_host_backend.h"
 #include "fd_acct.h"
 
 static int g_checks, g_fail;
@@ -627,6 +628,14 @@ static void test_pool_slots(void)
 }
 #endif
 
+static int t_phys_hook(unsigned long long addr, unsigned prot, unsigned long long *pa)
+{
+    if (prot & 4u)
+        return -1;
+    *pa = addr - LKL_HOST_PHYS_ALIAS_BASE;
+    return 0;
+}
+
 int main(void)
 {
     struct lkl_host_cfg cfg = { 0, 0, 0, 0 };
@@ -696,6 +705,19 @@ int main(void)
         CHECK(lkl_win_pa(a.kva + 4096, 3, &pa) == 0 && pa == m_kextract(a.kva + 4096));
         CHECK(lkl_win_pa(a.kva + 100, 1, &pa) == -19);
         CHECK(lkl_win_pa(c.kva, 1, &pa) == 0 && lkl_win_pa(c.kva, 3, &pa) == -13 && lkl_win_pa(a.kva, 5, &pa) == -13);
+    }
+    {   /* the host-physical alias of /proc/host/phys (core/entry/host_ctl.c installs the hook; here a model of it) */
+        unsigned long long pa = 0;
+
+        CHECK(lkl_win_is_phys(LKL_HOST_PHYS_ALIAS_BASE) && lkl_win_is_phys(LKL_HOST_PHYS_ALIAS_BASE + LKL_HOST_PHYS_ALIAS_LEN - 1));
+        CHECK(!lkl_win_is_phys(LKL_HOST_PHYS_ALIAS_BASE - 1) && !lkl_win_is_phys(LKL_HOST_PHYS_ALIAS_BASE + LKL_HOST_PHYS_ALIAS_LEN) && !lkl_win_is_phys(a.kva));
+        lkl_win_phys_hook = NULL;
+        CHECK(lkl_win_pa(LKL_HOST_PHYS_ALIAS_BASE + 0x5000, 3, &pa) == -19 && lkl_win_page(LKL_HOST_PHYS_ALIAS_BASE + 0x5000, 3, &page) == -19);   /* no hook: refused */
+        lkl_win_phys_hook = t_phys_hook;
+        CHECK(lkl_win_pa(LKL_HOST_PHYS_ALIAS_BASE + 0x5000, 3, &pa) == 0 && pa == 0x5000);
+        CHECK(lkl_win_page(LKL_HOST_PHYS_ALIAS_BASE + 0x7000, 1, &page) == 0 && page == m_p2vp(0x7000));
+        CHECK(lkl_win_pa(LKL_HOST_PHYS_ALIAS_BASE + 0x5000, 5, &pa) == -19);                 /* the hook refuses execute */
+        lkl_win_phys_hook = NULL;
     }
     CHECK(lkl_win_page(0x1000, 1, &page) == -19);
 

@@ -1,0 +1,386 @@
+/*
+ * ps5_hostbe.c - the PS5 host backend: the guest's view of the console (docs/HOST_VIEW.md).  Position independent, no libc, 10.60 kernel.
+ *
+ * Locking, the rule of ps5_gpuhang.c: Sony's locks are taken the way Sony's own code takes them (allproc_lock through Sony's allproc_try_slock and the imported
+ * sx_sunlock_; the process's vm_map through the imported vm_map_lock_/vm_map_unlock_), never blocked on while another is held (the allproc lock is TRY-locked), and
+ * every datum is copied into a core buffer under the lock; formatting and the copy to the caller happen after the unlock (host_ctl.c).
+ *
+ *   process list / info   allproc under the shared lock: pid, p_comm, p_numthreads copied inside; the vmspace reference (vmspace_acquire_ref, the sysctl kern.proc
+ *                         pattern) is taken inside it so the map outlives the list lock.
+ *   maps / memory         the vm_map under vm_map_lock_, entries copied to the caller's snapshot buffer, unlock, vmspace_free.
+ *   memory counters       Sony's per-domain page counters (the stage's dump_vm_counters) and the direct-memory "available" function per dmem unit (the stage's run_dmem_available).
+ *   physical memory       the DMAP the core maps guest RAM through (ps5_mm_raw_get()->dmap): no range check, by design.
+ *
+ * Layouts used (10.60, docs/PS5_RESEARCH_ANSWERS.md 2): vm_map_entry 0x170 bytes: next +0, start +0x20, end +0x28, object +0x50, offset +0x58, eflags +0x60,
+ * prot +0x64 (u16); the header entry is the map's first member, so the walk ends back at the map address.  Entry classification by the backing object's type
+ * (ps5.off.vm_object.type) follows FreeBSD's OBJT_ numbers and is an inference for Sony's direct-memory objects (device-like): see the docs.
+ *
+ * Not provided (reported ENOSYS or absent, see docs/HOST_VIEW.md): the GPU-mapped byte count, titleid and the other app-info extras (the app-info table is unlocated),
+ * active_set (no safe kernel call exists: the foreground switch is shellcore's).
+ */
+#include "ps5_hostbe.h"
+#include "ps5_fw.h"
+#include "ps5_exit.h"
+#include "ps5_mm_adapt.h"
+#include "lkl_keep.h"
+#include "lkl_kimports.h"
+#include "lkl_host.h"
+
+#define PAGE16 16384ull
+#define KPTR(p) ((p) >= 0xffff800000000000ull)
+#define WALK_MAX 65536u
+#define ENT_MAX 65536u
+
+#define ME_START 0x20u
+#define ME_END 0x28u
+#define ME_OBJECT 0x50u
+#define ME_OFFSET 0x58u
+#define ME_EFLAGS 0x60u
+#define ME_PROT 0x64u
+#define ME_COW 0x2u
+#define ME_SUBMAP 0x1u
+
+static ps5_u64 hb_text;
+
+void ps5_hostbe_bind(const struct ps5_bases *b)
+{
+    hb_text = b->text;
+}
+
+static ps5_u64 rd64(ps5_u64 a) { return *(const volatile ps5_u64 *)(unsigned long)a; }
+static ps5_u32 rd32(ps5_u64 a) { return *(const volatile ps5_u32 *)(unsigned long)a; }
+static ps5_u32 rd16(ps5_u64 a) { return *(const volatile unsigned short *)(unsigned long)a; }
+static ps5_u32 rd8(ps5_u64 a) { return *(const volatile unsigned char *)(unsigned long)a; }
+
+#define KI (&lkl_core_imports)
+
+/* ---- allproc under the shared lock ---------------------------------------------------------------------------------------------------------------------- */
+
+typedef int (*try_slock_fn)(void *sx, const char *file, int line);
+
+static int allproc_lock(void)
+{
+    const try_slock_fn f = (try_slock_fn)(unsigned long)(hb_text + ps5_fw(PS5_FW_HELPERS_ALLPROC_TRY_SLOCK));
+    unsigned tries;
+
+    if (hb_text == 0)
+        return 0;
+    for (tries = 0; tries < 64; tries++)                 /* try-lock only: never sleep on Sony's list lock */
+        if (f((void *)(unsigned long)(hb_text + ps5_fw(PS5_FW_SYMBOL_ALLPROC_LOCK)), "lkl", 0) == 1)
+            return 1;
+    return 0;
+}
+
+static void allproc_unlock(void)
+{
+    KI->sx_sunlock_((void *)(unsigned long)(hb_text + ps5_fw(PS5_FW_SYMBOL_ALLPROC_LOCK)), "lkl", 0);
+}
+
+static ps5_u64 proc_first(void) { return rd64(hb_text + ps5_fw(PS5_FW_SYMBOL_ALLPROC)); }
+static ps5_u64 proc_next(ps5_u64 p) { return rd64(p + ps5_fw(PS5_FW_INLINE_STRUCT_PROC_P_LIST)); }
+static ps5_u32 proc_pid(ps5_u64 p) { return rd32(p + ps5_fw(PS5_FW_KABI_OFFSET_PROC_P_PID)); }
+
+static void proc_comm(ps5_u64 p, char *out)
+{
+    unsigned i;
+
+    for (i = 0; i + 1 < LKL_HOST_NAME_MAX; i++) {
+        out[i] = (char)rd8(p + ps5_fw(PS5_FW_KABI_OFFSET_PROC_P_COMM) + i);
+        if (out[i] == 0)
+            return;
+    }
+    out[i] = 0;
+}
+
+static int hb_proc_list(lkl_u32 skip, lkl_u32 *pids, lkl_u32 max, lkl_u32 *total)
+{
+    ps5_u64 p;
+    lkl_u32 n = 0, steps = 0;
+
+    if (!allproc_lock())
+        return LKL_EAGAIN;
+    for (p = proc_first(); KPTR(p) && steps < WALK_MAX; p = proc_next(p), steps++) {
+        if (n >= skip && n - skip < max)
+            pids[n - skip] = proc_pid(p);
+        n++;
+    }
+    allproc_unlock();
+    *total = n;
+    return 0;
+}
+
+/* The proc with `pid` (allproc locked by the caller). */
+static ps5_u64 proc_find(lkl_u32 pid)
+{
+    ps5_u64 p;
+    lkl_u32 steps = 0;
+
+    for (p = proc_first(); KPTR(p) && steps < WALK_MAX; p = proc_next(p), steps++)
+        if (proc_pid(p) == pid)
+            return p;
+    return 0;
+}
+
+/* ---- address space snapshot ------------------------------------------------------------------------------------------------------------------------------ */
+
+static const char *entry_label(ps5_u64 object, ps5_u32 *shared, const char **memtype)
+{
+    ps5_u32 t;
+
+    *shared = 0;
+    if (!KPTR(object)) {
+        *memtype = "flexible";                           /* an object-less entry has no backing: anonymous */
+        return "";
+    }
+    t = rd8(object + ps5_fw(PS5_FW_PS5_OFF_VM_OBJECT_TYPE));
+    switch (t) {
+    case 0: case 1: *memtype = "flexible"; return "";         /* OBJT_DEFAULT / OBJT_SWAP */
+    case 2:         *memtype = "file";     return "[file]";   /* OBJT_VNODE (the vnode's path is not resolved) */
+    case 3: case 4: case 6: case 7:
+                    *memtype = "direct";   return "[direct]"; /* OBJT_DEVICE / PHYS / SG / MGTDEVICE: how direct memory is backed (inference) */
+    default:        *memtype = "other";    return "[other]";
+    }
+}
+
+/* Walk the map of `proc` under its map lock.  Either fills ents[skip..skip+max) (ents != NULL), or adds bytes per memory type into acc[] (names: flexible, direct, file, other).
+ * Returns 0, ESRCH (gone / no address space), EAGAIN (the list lock is busy). */
+struct acc { ps5_u64 flexible, direct, file, other, mapped; };
+
+static int map_walk(lkl_u32 pid, lkl_u32 skip, struct lkl_host_map_entry *ents, lkl_u32 max, lkl_u32 *n_out, lkl_u32 *total, lkl_u64 *gen, struct acc *acc)
+{
+    ps5_u64 p, vm, map, e;
+    lkl_u32 n = 0, stored = 0, steps = 0;
+    lkl_u64 stamp = 1469598103934665603ull;
+    void *vmv;
+
+    if (!allproc_lock())
+        return LKL_EAGAIN;
+    p = proc_find(pid);
+    vmv = p ? KI->vmspace_acquire_ref((void *)(unsigned long)p) : (void *)0;     /* the kern.proc vmmap pattern: the reference outlives the list lock */
+    allproc_unlock();
+    if (vmv == (void *)0)
+        return LKL_ESRCH;
+    vm = (ps5_u64)(unsigned long)vmv;
+    map = vm + ps5_fw(PS5_FW_KABI_OFFSET_VMSPACE_VM_MAP);
+    KI->vm_map_lock_((void *)(unsigned long)map, "lkl", 0);
+    for (e = rd64(map); KPTR(e) && e != map && steps < ENT_MAX; e = rd64(e), steps++) {
+        const ps5_u64 start = rd64(e + ME_START), end = rd64(e + ME_END), obj = rd64(e + ME_OBJECT);
+        const ps5_u32 eflags = rd32(e + ME_EFLAGS), prot = rd16(e + ME_PROT);
+        const char *mt;
+        ps5_u32 shared;
+        const char *label;
+
+        if (eflags & ME_SUBMAP)
+            continue;
+        label = entry_label(obj, &shared, &mt);
+        stamp = (stamp ^ start ^ (end << 7) ^ ((ps5_u64)prot << 53)) * 1099511628211ull;
+        if (acc != (struct acc *)0) {
+            const ps5_u64 len = end - start;
+
+            acc->mapped += len;
+            if (mt[0] == 'f' && mt[1] == 'l')
+                acc->flexible += len;
+            else if (mt[0] == 'd')
+                acc->direct += len;
+            else if (mt[0] == 'f')
+                acc->file += len;
+            else
+                acc->other += len;
+        }
+        if (ents != (struct lkl_host_map_entry *)0 && n >= skip && stored < max) {
+            struct lkl_host_map_entry *o = &ents[stored++];
+            unsigned i;
+
+            o->start = start;
+            o->end = end;
+            o->offset = rd64(e + ME_OFFSET);
+            o->inode = 0;
+            o->prot = (prot & 1u ? LKL_HOST_MAP_R : 0u) | (prot & 2u ? LKL_HOST_MAP_W : 0u) | (prot & 4u ? LKL_HOST_MAP_X : 0u);
+            o->flags = (obj != 0 && !(eflags & ME_COW) && mt[0] != 'f') ? LKL_HOST_MAP_F_SHARED : 0u;
+            for (i = 0; i + 1 < LKL_HOST_MAP_NAME_MAX && label[i]; i++)
+                o->name[i] = label[i];
+            o->name[i] = 0;
+        }
+        n++;
+    }
+    KI->vm_map_unlock_((void *)(unsigned long)map, "lkl", 0);
+    KI->vmspace_free(vmv);
+    if (n_out != (lkl_u32 *)0)
+        *n_out = stored;
+    if (total != (lkl_u32 *)0)
+        *total = n;
+    if (gen != (lkl_u64 *)0)
+        *gen = stamp;
+    return 0;
+}
+
+static int hb_proc_maps(lkl_u32 pid, lkl_u32 skip, struct lkl_host_map_entry *ents, lkl_u32 max, lkl_u32 *n, lkl_u32 *total, lkl_u64 *gen)
+{
+    return map_walk(pid, skip, ents, max, n, total, gen, (struct acc *)0);
+}
+
+static void set_name(char *dst, unsigned cap, const char *src)
+{
+    unsigned i;
+
+    for (i = 0; i + 1 < cap && src[i]; i++)
+        dst[i] = src[i];
+    dst[i] = 0;
+}
+
+static void add_mem(struct lkl_host_proc_info *out, const char *name, ps5_u64 bytes)
+{
+    struct lkl_host_proc_memt *m = &out->mem[out->nmem++];
+
+    set_name(m->name, sizeof(m->name), name);
+    m->bytes = bytes;
+}
+
+static int hb_proc_info(lkl_u32 pid, struct lkl_host_proc_info *out)
+{
+    ps5_u64 p;
+    lkl_u32 nthreads;
+    struct acc acc = { 0, 0, 0, 0, 0 };
+    int e;
+
+    if (!allproc_lock())
+        return LKL_EAGAIN;
+    p = proc_find(pid);
+    if (p == 0) {
+        allproc_unlock();
+        return LKL_ESRCH;
+    }
+    out->pid = pid;
+    nthreads = rd32(p + ps5_fw(PS5_FW_KABI_OFFSET_PROC_P_NUMTHREADS));
+    out->nthreads = nthreads;
+    out->state = nthreads != 0 ? LKL_HOST_PS_NORMAL : LKL_HOST_PS_ZOMBIE;    /* an exited process keeps its entry with no threads until reaped */
+    proc_comm(p, out->name);
+    allproc_unlock();
+    e = map_walk(pid, 0, (struct lkl_host_map_entry *)0, 0, (lkl_u32 *)0, (lkl_u32 *)0, (lkl_u64 *)0, &acc);
+    if (e == 0) {
+        add_mem(out, "flexible", acc.flexible);
+        add_mem(out, "direct", acc.direct);
+        add_mem(out, "file", acc.file);
+        add_mem(out, "mapped", acc.mapped);
+    } else if (e != LKL_ESRCH) {
+        return e;                                        /* kernel process without an address space: no memory rows */
+    }
+    return 0;
+}
+
+/* ---- foreground ------------------------------------------------------------------------------------------------------------------------------------------ */
+
+/* The foreground app is the one the core is bound to (BOOT's caller: ps5_exit.c), confirmed to be on the allproc list.  There is no kernel-side foreground query and no safe
+ * switch (docs/HOST_VIEW.md "active"). */
+static int hb_active_get(lkl_u32 *pid, char name[LKL_HOST_NAME_MAX])
+{
+    void *c = ps5_exit_controller();
+    ps5_u64 p;
+    lkl_u32 steps = 0;
+    int found = 0;
+
+    if (c == (void *)0)
+        return LKL_ENOENT;
+    if (!allproc_lock())
+        return LKL_EAGAIN;
+    for (p = proc_first(); KPTR(p) && steps < WALK_MAX; p = proc_next(p), steps++)
+        if (p == (ps5_u64)(unsigned long)c) {
+            *pid = proc_pid(p);
+            proc_comm(p, name);
+            found = 1;
+            break;
+        }
+    allproc_unlock();
+    return found ? 0 : LKL_ENOENT;
+}
+
+/* ---- memory counters --------------------------------------------------------------------------------------------------------------------------------------- */
+
+static int hb_mem_info(struct lkl_host_mem_info *out)
+{
+    typedef int (*avail_fn)(int, ps5_u64 *, ps5_u64, ps5_u64, ps5_u64 *);
+    const avail_fn avail = (avail_fn)(unsigned long)(hb_text + ps5_fw(PS5_FW_PS5_FUNC_DMEM_AVAILABLE));
+    const ps5_u64 end = 0x5000000000ull;
+    ps5_u64 free_pages = 0, dtotal = 0, dlargest = 0;
+    unsigned d, n;
+    struct lkl_host_pool *pd, *pf;
+
+    for (d = 0; d < 12; d++) {                           /* the stage's dump_vm_counters: per-domain free counts (16 KiB pages), valid domains only */
+        const ps5_u64 b = hb_text + ps5_fw(PS5_FW_PS5_DATA_VM_COUNTERS) + (ps5_u64)d * ps5_fw(PS5_FW_PS5_OFF_VM_COUNTERS_STRIDE);
+        const ps5_u64 dom = hb_text + ps5_fw(PS5_FW_PS5_DATA_VM_DOMAINS) + (ps5_u64)d * ps5_fw(PS5_FW_PS5_OFF_VM_DOMAINS_STRIDE);
+
+        if (rd32(dom + ps5_fw(PS5_FW_PS5_OFF_VM_DOMAINS_VALID)) != 1)
+            continue;
+        free_pages += rd32(b + ps5_fw(PS5_FW_PS5_OFF_VM_COUNTERS_FREE));
+    }
+    out->page_size = PAGE16;
+    out->free_pages = free_pages;
+    out->valid = LKL_HOST_MEM_V_FREE;
+
+    for (n = 0; n < ps5_fw(PS5_FW_PS5_CONST_DMEM_NUNITS); n++) {       /* the stage's run_dmem_available: every free run of the unit, then the largest */
+        ps5_u64 next = 0, size, start;
+        unsigned it;
+
+        for (it = 0; it < 64; it++) {
+            start = next;
+            size = 0;
+            if (avail((int)n, &start, end, 0x4000, &size))
+                break;
+            dtotal += size;
+            if (size > dlargest)
+                dlargest = size;
+            next = start + size;
+        }
+    }
+    pd = &out->pool[0];
+    set_name(pd->name, sizeof(pd->name), "direct");
+    pd->free = dtotal;
+    pd->largest = dlargest;
+    pd->valid = LKL_HOST_POOL_V_FREE | LKL_HOST_POOL_V_LARGEST;
+    pf = &out->pool[1];
+    set_name(pf->name, sizeof(pf->name), "flexible");
+    pf->free = free_pages * PAGE16;                      /* the flexible budget is drawn from the same page allocator [inference]: its free bytes are the free pages */
+    pf->valid = LKL_HOST_POOL_V_FREE;
+    out->npools = 2;
+    return 0;
+}
+
+/* ---- physical memory ---------------------------------------------------------------------------------------------------------------------------------------- */
+
+static int hb_phys_info(lkl_u64 *phys_max, lkl_u64 *dmap_base)
+{
+    *phys_max = 1ull << 48;
+    *dmap_base = (lkl_u64)(unsigned long)ps5_mm_raw_get()->dmap(0);
+    return 0;
+}
+
+static int hb_phys_read(lkl_u64 pa, void *buf, lkl_u32 len)
+{
+    lkl_copy(buf, ps5_mm_raw_get()->dmap(pa), len);
+    return 0;
+}
+
+static int hb_phys_write(lkl_u64 pa, const void *buf, lkl_u32 len)
+{
+    lkl_copy(ps5_mm_raw_get()->dmap(pa), buf, len);
+    return 0;
+}
+
+extern const struct lkl_host_exec_ops lkl_ps5_host_exec_ops;
+
+const struct lkl_host_backend lkl_ps5_host_backend = {
+    .size = sizeof(struct lkl_host_backend),
+    .version = LKL_HOST_BACKEND_VERSION,
+    .name = "ps5",
+    .mem_info = hb_mem_info,
+    .proc_list = hb_proc_list,
+    .proc_info = hb_proc_info,
+    .proc_maps = hb_proc_maps,
+    .active_get = hb_active_get,
+    .active_set = (int (*)(lkl_u32))0,                  /* no safe kernel call (docs/HOST_VIEW.md) */
+    .phys_info = hb_phys_info,
+    .phys_read = hb_phys_read,
+    .phys_write = hb_phys_write,
+    .fs = (const struct lkl_host_fs_ops *)0,           /* no Sony vfs entries bound yet: the host file tree is ENOSYS on the PS5 (docs/HOST_FS.md) */
+    .exec = &lkl_ps5_host_exec_ops,                    /* ps5_hostfs.c: host programs through elfldr */
+};

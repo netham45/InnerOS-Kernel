@@ -344,6 +344,7 @@ class Qualification:
             'smoke': ('hello', 'ext_user_mm', 'systemd_service_proof', 'linux_signal_frame', 'process_timer_abi', 'tty_pty_abi', 'socket_abi'),
             'mm4k': ('systemd_service_proof', 'hello'),
             'balloon': ('systemd_service_proof', 'hello'),
+            'hostview': ('systemd_service_proof', 'hello'),
             'thrash': ('systemd_service_proof', 'hello'),
         }.get(self.stage.lower(), ASM_FIXTURES)
         c_names = {
@@ -354,6 +355,7 @@ class Qualification:
             'smoke': ('kmod_init', 'kmod_endpoint_probe', 'kmod_threads', 'kmod_fork_provenance', 'reap_exit', 'k5_setup'),
             'mm4k': ('kmod_init', 'page_probe', 'cow_stress', 'fork_race', 'fault_loop', 'guard_grow', 'file_map', 'futex_mmap_race', 'shared_dirty_race', 'page_dirty_race', 'page_shared_growth'),
             'balloon': ('kmod_init', 'balloon_probe'),
+            'hostview': ('kmod_init', 'host_view_probe'),
             'thrash': ('kmod_init', 'thrash_probe'),
         }.get(self.stage.lower(), C_FIXTURES)
         # Per-run directory: concurrent qualification runs (other slots/agents, other stages) must never share the fixture

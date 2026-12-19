@@ -121,6 +121,12 @@ int ps5_exit_teardown(void *td)
     }
 }
 
+/* The bound controller's struct proc * (NULL = none): /proc/host/active reads it, and only compares it against the allproc list under the list lock. */
+void *ps5_exit_controller(void)
+{
+    return ex.bound ? __atomic_load_n(&ex.controller, __ATOMIC_ACQUIRE) : (void *)0;
+}
+
 static int ps5_exit_is_controller(void *proc)
 {
     return ex.bound && proc != NULL && proc == __atomic_load_n(&ex.controller, __ATOMIC_ACQUIRE);

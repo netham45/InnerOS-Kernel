@@ -6,7 +6,7 @@ INCLUDES = -I../../core/include -I../../core/host -I../../core/net -I../../core/
 CPPFLAGS += $(INCLUDES)
 CFLAGS += -std=gnu11 -Wall -Wextra -Werror -pthread
 
-SOURCES = lklctl.c iso_boot.c k0.c ../../host/freebsd/display_rfb.c \
+SOURCES = lklctl.c hostfs_cmd.c iso_boot.c k0.c ../../host/freebsd/display_rfb.c \
 	../../host/freebsd/display_presenter.c ../../host/freebsd/console_server.c \
 	../../host/freebsd/config.c ../../src/lkl/acct.c ../../src/lkl/kobs_drain.c \
 	../../src/lkl/profile_ledger.c ../../src/lkl/profile_stdio.c ../../ps5/storage/sha256.c
@@ -21,11 +21,13 @@ HEADERS = iso_boot.h ../../core/include/lkl_core_abi.h ../../core/include/lkl_co
 ASSETS = ../../host/freebsd/xterm_assets.S ../../vendor/xterm/xterm.js \
 	../../vendor/xterm/xterm.css ../../vendor/xterm/addon-fit.js
 
-all: lklctl
+all: lklctl hostexecd
+hostexecd: hostexecd.c ../../core/include/lkl_hostexec_proto.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) hostexecd.c $(LDLIBS) -o $@
 lklctl: $(SOURCES) $(HEADERS) xterm_assets.o
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) $(SOURCES) xterm_assets.o -lpthread $(LDLIBS) -o $@
 xterm_assets.o: $(ASSETS)
 	$(CC) -Wa,-I../.. -c ../../host/freebsd/xterm_assets.S -o $@
 clean:
-	rm -f lklctl xterm_assets.o
+	rm -f lklctl hostexecd xterm_assets.o
 .PHONY: all clean

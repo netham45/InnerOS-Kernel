@@ -44,6 +44,7 @@ int ps5_exit_unbind(const struct ps5_bases *b, unsigned timeout_ms);
 int ps5_exit_bound(void);
 /* Nonzero while a controller is bound or its exit handler is still inside teardown. */
 int ps5_exit_controller_active(void);
+void *ps5_exit_controller(void);                                /* the bound controller's struct proc * or NULL */
 
 /* The teardown the handler runs (exposed for the host test): DEAD + bounded HALT with td.  Returns the HALT errno. */
 int ps5_exit_teardown(void *td);

@@ -67,6 +67,8 @@ struct lkl_host_operations lkl_core_host_ops = {
     .mem_alloc = malloc,
     .mem_free = free,
 };
+int (*lkl_win_phys_hook)(lkl_u64 addr, lkl_u32 prot, lkl_u64 *pa);
+int lkl_win_is_phys(lkl_u64 addr) { (void)addr; return 0; }
 int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
 {
     (void)td; (void)a;

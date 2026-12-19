@@ -24,13 +24,14 @@
 
 #include "lkl_core_abi.h"
 
-#define LKL_KIMPORTS_VERSION   6u
+#define LKL_KIMPORTS_VERSION   7u
 /* "LKLKIMP\0" little-endian */
 #define LKL_KIMPORTS_MAGIC     0x00504D494B4C4B4CULL
 
 typedef void              *lki_ptr;
 typedef unsigned long      lki_ulong;
 typedef lkl_s64            lki_sbt;       /* sbintime_t */
+struct lkl_host_backend;                /* lkl_host_backend.h */
 
 /* kq_op operations and the event record of its WAIT (see the contract at the `kq_op` field). */
 #define LKL_KQ_CREATE           1
@@ -407,6 +408,10 @@ struct lkl_kimports {
             int (*bfs_fbc_sync)(void *fs);
         };
     };
+
+    /* v7, OPTIONAL (not in LKL_KIMPORTS_OPTIONAL: it follows the reserved block, which the layout assert measures): the platform's host backend (lkl_host_backend.h), the one table behind /proc/host,
+     * innerhostfs, binfmt_host and the LKL_CTL_HOST_* ops.  The FreeBSD loader points it at kmod/lkl_loader/lkl_hostbe.c's table, the PS5 stage at core/target/ps5/ps5_hostbe.c's; NULL = the guest sees no host (ENOSYS). */
+    const struct lkl_host_backend *host_backend;
 };
 
 #define LKL_KIMPORTS_LEGACY_EMULDATA_EXIT 1u  /* index in reserved[] */

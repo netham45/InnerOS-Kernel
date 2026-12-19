@@ -44,6 +44,7 @@
 #include <machine/sysarch.h>
 #include <machine/fpu.h>
 #include "lkl_loader.h"
+#include "lkl_host_backend.h"
 #include "lkl_pagealloc.h"
 #include "lkl_compat110.h"	/* stock FreeBSD 11.0 adapters, selected at compile time (nothing on 11.4 / 14.4) */
 #include "../../kernel/arch/lkl/include/uapi/asm/host_ops.h"
@@ -876,6 +877,8 @@ enum native_optional_offsets {
 #endif
 };
 
+extern const struct lkl_host_backend lkl_native_host_backend;
+
 void
 lkl_native_tables(struct lkl_kimports *i, struct lkl_kabi *k)
 {
@@ -884,6 +887,7 @@ lkl_native_tables(struct lkl_kimports *i, struct lkl_kabi *k)
 	i->magic = LKL_KIMPORTS_MAGIC;
 	i->version = LKL_KIMPORTS_VERSION;
 	i->size = sizeof(*i);
+	i->host_backend = &lkl_native_host_backend;	/* lkl_hostbe.c */
 	i->target_major = __FreeBSD_version / 100000;
 	/* Opaque object pointers in the wire ABI have native pointer ABI. */
 #define BIND(field, symbol) i->field = (__typeof__(i->field))(symbol)

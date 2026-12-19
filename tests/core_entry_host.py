@@ -47,7 +47,7 @@ def main():
                '-I', str(ROOT / 'core/host'), '-I', str(ROOT / 'core/vec'), '-I', str(ROOT / 'core/mm'), '-I', str(ROOT / 'core/net'), '-I', str(ROOT / 'core/proc'), '-I', str(ROOT / 'core/console'), '-I', str(ROOT / 'core/frame'), '-I', str(ROOT / 'core/bridge'), '-I', str(ROOT / 'core/dev'), '-I', str(ROOT / 'kernel/arch/lkl/include'),
                *[str(ROOT / 'core/entry' / s) for s in SOURCES],
                *[str(ROOT / 'core/vec' / s) for s in VEC_SOURCES],
-               str(ROOT / 'core/host/host_ft.c'), str(ROOT / 'core/host/host_mw.c'),
+               str(ROOT / 'core/host/host_ft.c'), str(ROOT / 'core/host/host_mw.c'), str(ROOT / 'core/entry/host_ctl.c'), str(ROOT / 'core/host/host_fs.c'),
                str(ROOT / 'tests/core_entry_host.c'), str(ROOT / 'tests/core_entry_k1_host.c'), '-pthread', '-o', exe]
         if args.asan:
             cmd[1:1] = ['-fsanitize=address,undefined', '-fno-omit-frame-pointer']

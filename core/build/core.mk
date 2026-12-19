@@ -71,7 +71,7 @@ CORE_SOURCES = core/entry/entry.S core/entry/blob_header.c core/entry/keep.c \
 CORE_SOURCES += core/host/host_selftest.c
 CORE_SOURCES += core/host/host_ft.c
 CORE_SOURCES += core/host/fd_acct.c
-CORE_SOURCES += core/host/host_mw.c
+CORE_SOURCES += core/host/host_mw.c core/entry/host_ctl.c core/host/host_fs.c
 CORE_SOURCES += core/dev/dev_env.c core/dev/dev_errno.c core/dev/dev_iomem.c \
 	core/dev/dev_virtio.c core/dev/dev_vpci.c core/dev/dev_balloon.c core/dev/dev_blk.c core/dev/dev_blk_file.c core/dev/dev_net.c core/dev/dev_net_nic.c core/dev/dev_gpu.c core/dev/dev_gpu_scanout.c core/dev/dev_gpu_wl.c core/dev/dev_gpu_vtest.c core/dev/dev_input.c core/dev/dev_snd.c core/dev/dev_snd_pa.c
 CORE_SOURCES += core/entry/boot.c core/entry/module_meta.c core/entry/fault.c core/entry/test_k1.c core/entry/rootfs.c
@@ -110,7 +110,7 @@ ifneq ($(findstring -DLKL_PF=1,$(PS5_EXTRA_CFLAGS)),)
 CORE_SOURCES += core/target/ps5/ps5_pf.c core/target/ps5/ps5_hostwait.c core/target/ps5/ps5_vitals.c core/target/ps5/ps5_vitals_fmt.c
 endif
 CORE_SOURCES += core/target/ps5_diag/ps5_panicdiag.c core/target/ps5_diag/ps5_gpuhang.c core/target/ps5_diag/ps5_panicdump.c
-CORE_SOURCES += core/target/ps5/ps5_stage.c core/target/ps5/ps5_tables.c core/target/ps5/ps5_adapt.c core/target/ps5/ps5_ampr_diag.c
+CORE_SOURCES += core/target/ps5/ps5_hostbe.c core/target/ps5/ps5_hostfs.c core/target/ps5/ps5_stage.c core/target/ps5/ps5_tables.c core/target/ps5/ps5_adapt.c core/target/ps5/ps5_ampr_diag.c
 CORE_SOURCES += core/target/ps5/ps5_hwdiag.c core/target/ps5/ps5_hwdiag_fmt.c       # boot-time MCA/PAT/MTRR report + memory-type event log (docs/PS5_FIRST_CORE_RUN.md "Memory-type audit")
 CORE_PS5_PACK = --ps5-container $(CORE_BUILD)/lkl-core-ps5.blob
 CORE_LDS = core/build/blob-ps5.lds

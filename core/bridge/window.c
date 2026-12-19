@@ -7,6 +7,7 @@
  */
 #include <stddef.h>
 #include "window.h"
+#include "lkl_host_backend.h"
 #include "lkl_kimports.h"
 #include "lkl_kabi.h"
 #include "lkl_host.h"
@@ -1237,11 +1238,27 @@ win_resolve(lkl_u64 addr, lkl_u32 prot, lkl_u64 *kvap, lkl_u64 *poolp, lkl_u64 *
     return res;
 }
 
+/* /proc/host/phys mappings (core/entry/host_ctl.c): the Linux-visible alias of host physical memory is resolved by the host view's hook, never through a slot. */
+int (*lkl_win_phys_hook)(lkl_u64 addr, lkl_u32 prot, lkl_u64 *pa);
+
+int
+lkl_win_is_phys(lkl_u64 addr)
+{
+    return addr - LKL_HOST_PHYS_ALIAS_BASE < LKL_HOST_PHYS_ALIAS_LEN;
+}
+
 int
 lkl_win_page(lkl_u64 addr, lkl_u32 prot, void **page)
 {
-    lkl_u64 kva = 0;
+    lkl_u64 kva = 0, ppa;
     int res;
+
+    if (lkl_win_is_phys(addr)) {
+        if (lkl_win_phys_hook == NULL || KI->PHYS_TO_VM_PAGE == NULL || lkl_win_phys_hook(addr, prot, &ppa) != 0)
+            return -P_ENODEV;
+        *page = KI->PHYS_TO_VM_PAGE(ppa);
+        return *page == NULL ? -P_ENODEV : 0;      /* host memory the VM has no page for cannot be entered through pmap_enter */
+    }
 
     if (KI->PHYS_TO_VM_PAGE == NULL) {
         ST_ADD(resolves, 1);
@@ -1271,8 +1288,11 @@ int
 lkl_win_pa(lkl_u64 addr, lkl_u32 prot, lkl_u64 *pa)
 {
     lkl_u64 kva = 0, pool = 0, poff = 0;
-    int res = win_resolve(addr, prot, &kva, &pool, &poff);
+    int res;
 
+    if (lkl_win_is_phys(addr))                      /* the host physical alias: the address names the page itself */
+        return lkl_win_phys_hook != NULL && lkl_win_phys_hook(addr, prot, pa) == 0 ? 0 : -P_ENODEV;
+    res = win_resolve(addr, prot, &kva, &pool, &poff);
     if (res != 0)
         return res;
 #if LKL_TARGET_DMEM_POOL

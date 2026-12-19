@@ -258,6 +258,92 @@ struct lkl_host_socket_request {
 	unsigned int post_mask;	/* out, SENDMSG/RECVMSG: LKL_HOST_SOCKET_POST_VALID | READABLE/WRITABLE of the call's direction after it ran; 0 = unknown */
 };
 
+/* ---- the host's file tree (innerhostfs) ---------------------------------------------------------------------------------------------------------------- */
+enum lkl_host_fs_operation {
+	LKL_HOST_FS_QUERY = 1,		/* result_flags = LKL_HOST_FS_CAP_*: the backend has a file tree; 0 = none */
+	LKL_HOST_FS_STAT,		/* path -> *(struct lkl_host_fs_stat *)buffer (lstat) */
+	LKL_HOST_FS_READDIR,		/* path, offset = first entry -> buffer holds records, length = bytes, count = entries, result_flags & LKL_HOST_FS_EOF */
+	LKL_HOST_FS_OPEN,		/* path, flags (LKL_HOST_FS_O_*), mode: create / truncate / check, then close */
+	LKL_HOST_FS_READ,		/* path, offset, iov[iovcnt] (or buffer/length) -> length = bytes read */
+	LKL_HOST_FS_WRITE,		/* path, offset, iov[iovcnt] (or buffer/length) -> length = bytes written */
+	LKL_HOST_FS_TRUNCATE,		/* path, offset = new length */
+	LKL_HOST_FS_MKDIR,		/* path, mode */
+	LKL_HOST_FS_RMDIR,		/* path */
+	LKL_HOST_FS_UNLINK,		/* path */
+	LKL_HOST_FS_RENAME,		/* path -> path2 */
+	LKL_HOST_FS_SYMLINK,		/* path2 = link text, path = the new link */
+	LKL_HOST_FS_READLINK,		/* path -> buffer (no NUL), length in = capacity, out = link length */
+};
+#define LKL_HOST_FS_CAP_PRESENT	0x1
+#define LKL_HOST_FS_CAP_WRITE	0x2
+#define LKL_HOST_FS_EOF		0x1
+#define LKL_HOST_FS_O_RDONLY	0x0
+#define LKL_HOST_FS_O_WRONLY	0x1
+#define LKL_HOST_FS_O_RDWR	0x2
+#define LKL_HOST_FS_O_ACCMODE	0x3
+#define LKL_HOST_FS_O_CREAT	0x10
+#define LKL_HOST_FS_O_EXCL	0x20
+#define LKL_HOST_FS_O_TRUNC	0x40
+#define LKL_HOST_FS_O_APPEND	0x80
+
+/* Mirrors struct lkl_hfs_stat / lkl_hfs_dirent of core/include/lkl_host_fs.h (the core asserts the layouts agree). */
+struct lkl_host_fs_stat {
+	unsigned long long ino, size, blocks, rdev, dev;	/* blocks in 512-byte units */
+	unsigned int mode, nlink, uid, gid, blksize, pad;
+	long long atime_sec, mtime_sec, ctime_sec;
+	unsigned int atime_nsec, mtime_nsec, ctime_nsec, pad2;
+};
+struct lkl_host_fs_dirent {
+	unsigned long long ino;
+	unsigned int reclen;		/* multiple of 8, covers name and NUL */
+	unsigned char type, namlen;	/* DT_* */
+	unsigned short pad;
+	char name[];
+};
+
+struct lkl_host_fs_request {
+	const char *path;		/* absolute host path, NUL terminated, kernel memory */
+	const char *path2;
+	unsigned long long offset;
+	void *buffer;
+	unsigned long length;		/* in: buffer bytes / transfer length; out: bytes done */
+	struct lkl_host_iovec *iov;	/* kernel-addressable page list for READ/WRITE, or NULL for buffer */
+	unsigned int iovcnt;
+	unsigned int flags;
+	unsigned int mode;
+	unsigned int result_flags;
+	unsigned int count;		/* READDIR out: entries stored */
+};
+
+/* ---- the host's programs (binfmt_host) ------------------------------------------------------------------------------------------------------------------ */
+enum lkl_host_exec_operation {
+	LKL_HOST_EXEC_QUERY = 1,	/* result = LKL_HOST_EXEC_CAP_* (0 = the host cannot run programs) */
+	LKL_HOST_EXEC_PROBE,		/* buffer/length = the file's first bytes -> result = 1: a host program */
+	LKL_HOST_EXEC_START,		/* path, args/env -> handle */
+	LKL_HOST_EXEC_POLL,		/* handle, timeout_ms, buffer/length = output room -> length = output bytes, stream, state, status */
+	LKL_HOST_EXEC_CLOSE,		/* handle: kill if running, free */
+};
+#define LKL_HOST_EXEC_CAP_PRESENT	0x1
+#define LKL_HOST_EXEC_CAP_OUTPUT	0x2
+#define LKL_HOST_EXEC_CAP_STATUS	0x4
+#define LKL_HOST_EXEC_ST_RUNNING	0
+#define LKL_HOST_EXEC_ST_EXITED		1
+struct lkl_host_exec_request {
+	unsigned long long handle;
+	const char *path;
+	const char *args;		/* argv strings, each NUL terminated, back to back */
+	unsigned int args_len, argc;
+	const char *env;
+	unsigned int env_len, envc;
+	void *buffer;
+	unsigned long length;
+	unsigned int timeout_ms;
+	unsigned int stream;		/* out: 1 stdout, 2 stderr */
+	unsigned int state;		/* out: LKL_HOST_EXEC_ST_* */
+	int status;			/* out: Linux wait status */
+	unsigned int result;
+};
+
 /**
  * lkl_host_operations - host operations used by the Linux kernel
  *
@@ -520,6 +606,24 @@ struct lkl_host_operations {
 	 */
 	int (*munmap_lazy)(void *addr, unsigned long size);
 	void (*tlb_flush_kernel)(unsigned long start, unsigned long end);
+
+	/*
+	 * Optional: the host view (/proc/host, arch/lkl/kernel/host_view.c).  One door for the
+	 * LKL_CTL_HOST_* operations of the core: @op is the operation number (0x100-0x17f),
+	 * @args the argument structure of asm/host_view.h with KERNEL pointers.  Returns 0 or a
+	 * negative errno (-ENOSYS: the host backend does not provide it).  May sleep in the host;
+	 * the guest releases its CPU lease around the call when it can.
+	 */
+	int (*host_ctl)(unsigned int op, void *args);
+
+	/*
+	 * Optional: the host's file tree (fs/innerhostfs, arch/lkl/kernel/hostfs.c) and the host's programs (fs/binfmt_host.c).  One door each, like host_socket:
+	 * @operation is LKL_HOST_FS_* / LKL_HOST_EXEC_*, @request the matching record with KERNEL pointers.  Return 0 or a negative LINUX errno (the core translates
+	 * the host's).  May sleep in the host for as long as the host call takes; the guest releases its CPU lease around the call when it can.  NULL = no host view.
+	 */
+	void *host_fs_opaque;
+	int (*host_fs)(void *opaque, int operation, struct lkl_host_fs_request *request);
+	int (*host_exec)(void *opaque, int operation, struct lkl_host_exec_request *request);
 };
 
 #define LKL_SMP_HOST_OPS_VERSION 11U

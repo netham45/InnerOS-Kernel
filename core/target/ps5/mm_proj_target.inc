@@ -332,7 +332,7 @@ frame_pa(lkl_u64 off, unsigned acc, lkl_u64 *pa, int *werr)
         return 0;
     }
     *werr = lkl_win_pa(lkl_host_ram_base() + off, acc, pa);
-    if (*werr == 0)
+    if (*werr == 0 && !lkl_win_is_phys(lkl_host_ram_base() + off))        /* a /proc/host/phys mapping names host memory the page-ownership ledger has no state for */
         lkl_pgown_expect("proj-win-map", *pa, PAGE_SZ, PGO_BIT(PGO_LENT), 0, PGO_HERE); /* outside the donation, or a lent balloon run the controller exported (ps5_ram.c dpool_export pins it) */
     return *werr != 0 ? 2 : 0;
 }

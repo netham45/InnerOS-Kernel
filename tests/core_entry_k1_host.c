@@ -525,6 +525,10 @@ static int m_dnet_err;
 int lkl_dev_net_add_nat(const lkl_u8 *ip, int *id) { (void)ip; (void)id; T("dnet"); return m_dnet_err; }
 int lkl_dev_gpu_add(const struct lkl_gpu_cfg *cfg, int *id) { (void)cfg; (void)id; T("dgpu"); return 0; }
 /* core/bridge window: BOOT raises its wired-byte budget to an explicit gpu region after lkl_dev_gpu_add (not a traced event; no K1 scenario sets a region) */
+int (*lkl_win_phys_hook)(lkl_u64 addr, lkl_u32 prot, lkl_u64 *pa);
+int lkl_win_is_phys(lkl_u64 addr) { (void)addr; return 0; }
+struct lkl_ram_frame *lkl_ram_frame; unsigned long lkl_ram_nframes;
+unsigned long lkl_host_ram_base(void) { return 0x100000; }   /* ctl.c test op RAM_PA */
 static lkl_u64 m_win_budget;
 void lkl_win_budget_raise(lkl_u64 bytes) { if (bytes > m_win_budget) m_win_budget = bytes; }
 int lkl_dev_snd_add(const struct lkl_snd_cfg *cfg, int *id) { (void)cfg; (void)id; T("dsnd"); return 0; }

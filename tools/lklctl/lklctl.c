@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include "lkl_core_abi.h"
 #include "iso_boot.h"
+#include "hostfs_cmd.h"
 #include "lkl_core_test_abi.h"
 #include "lkl_bridge_abi.h"
 #include "lkl_host_selftest.h"
@@ -50,6 +51,7 @@ static void usage(void)
         "       lklctl gpu stats | gpu display off | gpu display on [WxH]\n"
         "       lklctl input keyboard|tablet TYPE CODE VALUE [TYPE CODE VALUE]...\n"
         "       lklctl snd stats\n"
+        "       lklctl host {mem|proc-list|proc-info PID|proc-maps PID|active [PID]|phys-info|phys-read PA LEN|ram-pa GPA}\n"
         "       lklctl balloon {query|target PAGES|get [OFF]|put OFF EPOCH|lend GROUPS HOLD_MS|wait-actual-ge PAGES MS|wait-actual-le PAGES MS|wait-reclaim MS}\n"
         "       lklctl bridge add --dir DIR --name SOCKNAME --guest PATH [--mode OCTAL] [--uid N] [--gid N] [--max-conn N] [--no-memfd-shm] | remove --id N | stats\n"
         "       lklctl logs [--follow] [--tail] [--poll-us 100..1000000] [--output FILE] (tail starts at current ring head; default reads from zero and polls at 100ms)\n"
@@ -1548,6 +1550,97 @@ static int input_cmd(int argc, char **argv)
     return 0;
 }
 
+
+/* ---- host: the controller side of the host view ops (docs/HOST_VIEW.md).  One JSON row per call (errno 0 = ok). ---------------------------------------------------------------- */
+static void host_row(const char *action, int err)
+{
+    printf("{\"operation\":\"host\",\"action\":\"%s\",\"errno\":%d", action, err);
+}
+
+static int host_cmd(int argc, char **argv)
+{
+    unsigned i;
+    int r;
+
+    if (argc >= 1 && !strcmp(argv[0], "mem")) {
+        struct lkl_ctl_host_mem_args a = { .size = sizeof(a) };
+        r = (int)syscall(ctl_number, LKL_CTL_HOST_MEM, &a);
+        host_row("mem", r ? errno : 0);
+        if (!r) {
+            printf(",\"page_size\":%llu,\"total\":%llu,\"free\":%llu,\"wired\":%llu,\"valid\":%u,\"pools\":[", (unsigned long long)a.info.page_size,
+                (unsigned long long)a.info.total_pages, (unsigned long long)a.info.free_pages, (unsigned long long)a.info.wired_pages, a.info.valid);
+            for (i = 0; i < a.info.npools && i < LKL_HOST_POOL_MAX; i++)
+                printf("%s{\"name\":\"%.16s\",\"valid\":%u,\"total\":%llu,\"free\":%llu,\"largest\":%llu}", i ? "," : "", a.info.pool[i].name, a.info.pool[i].valid,
+                    (unsigned long long)a.info.pool[i].total, (unsigned long long)a.info.pool[i].free, (unsigned long long)a.info.pool[i].largest);
+            printf("]");
+        }
+    } else if (argc >= 1 && !strcmp(argv[0], "proc-list")) {
+        static uint32_t pids[4096];
+        struct lkl_ctl_host_proc_list_args a = { .size = sizeof(a), .buf = (uint64_t)(uintptr_t)pids, .max = 4096 };
+        r = (int)syscall(ctl_number, LKL_CTL_HOST_PROC_LIST, &a);
+        host_row("proc-list", r ? errno : 0);
+        if (!r) {
+            printf(",\"total\":%u,\"pids\":[", a.total);
+            for (i = 0; i < a.count; i++)
+                printf("%s%u", i ? "," : "", pids[i]);
+            printf("]");
+        }
+    } else if (argc >= 2 && !strcmp(argv[0], "proc-info")) {
+        struct lkl_ctl_host_proc_info_args a = { .size = sizeof(a), .pid = (uint32_t)strtoul(argv[1], NULL, 0) };
+        r = (int)syscall(ctl_number, LKL_CTL_HOST_PROC_INFO, &a);
+        host_row("proc-info", r ? errno : 0);
+        if (!r)
+            printf(",\"pid\":%u,\"name\":\"%.32s\",\"state\":%u,\"nthreads\":%u,\"nmem\":%u,\"nextra\":%u", a.info.pid, a.info.name, a.info.state, a.info.nthreads, a.info.nmem, a.info.nextra);
+    } else if (argc >= 2 && !strcmp(argv[0], "proc-maps")) {
+        static struct lkl_host_map_entry ents[2048];
+        struct lkl_ctl_host_proc_maps_args a = { .size = sizeof(a), .pid = (uint32_t)strtoul(argv[1], NULL, 0), .max = 2048, .buf = (uint64_t)(uintptr_t)ents };
+        r = (int)syscall(ctl_number, LKL_CTL_HOST_PROC_MAPS, &a);
+        host_row("proc-maps", r ? errno : 0);
+        if (!r)
+            printf(",\"count\":%u,\"total\":%u,\"gen\":%llu", a.count, a.total, (unsigned long long)a.gen);
+    } else if (argc >= 1 && !strcmp(argv[0], "active")) {
+        struct lkl_ctl_host_active_args a = { .size = sizeof(a) };
+        if (argc >= 2) {
+            a.pid = (uint32_t)strtoul(argv[1], NULL, 0);
+            r = (int)syscall(ctl_number, LKL_CTL_HOST_ACTIVE_SET, &a);
+            host_row("active-set", r ? errno : 0);
+        } else {
+            r = (int)syscall(ctl_number, LKL_CTL_HOST_ACTIVE_GET, &a);
+            host_row("active", r ? errno : 0);
+            if (!r)
+                printf(",\"pid\":%u,\"name\":\"%.32s\"", a.pid, a.name);
+        }
+    } else if (argc >= 1 && !strcmp(argv[0], "phys-info")) {
+        struct lkl_ctl_host_phys_info_args a = { .size = sizeof(a) };
+        r = (int)syscall(ctl_number, LKL_CTL_HOST_PHYS_INFO, &a);
+        host_row("phys-info", r ? errno : 0);
+        if (!r)
+            printf(",\"phys_max\":%llu,\"dmap_base\":%llu,\"alias_base\":%llu,\"caps\":%u", (unsigned long long)a.phys_max, (unsigned long long)a.dmap_base, (unsigned long long)a.alias_base, a.caps);
+    } else if (argc >= 3 && !strcmp(argv[0], "phys-read")) {       /* phys-read PA LEN: prints the bytes as hex */
+        unsigned char buf[LKL_HOST_PHYS_CHUNK];
+        struct lkl_ctl_host_phys_args a = { .size = sizeof(a), .pa = strtoull(argv[1], NULL, 0), .buf = (uint64_t)(uintptr_t)buf, .len = (uint32_t)strtoul(argv[2], NULL, 0) };
+        r = (int)syscall(ctl_number, LKL_CTL_HOST_PHYS_READ, &a);
+        host_row("phys-read", r ? errno : 0);
+        if (!r) {
+            printf(",\"hex\":\"");
+            for (i = 0; i < a.len; i++)
+                printf("%02x", buf[i]);
+            printf("\"");
+        }
+    } else if (argc >= 2 && !strcmp(argv[0], "ram-pa")) {          /* test blobs only: the host physical address of a guest-physical RAM byte */
+        struct { uint32_t size, which; int64_t value; } a = { sizeof(a), 0, (int64_t)strtoull(argv[1], NULL, 0) };
+        r = (int)syscall(ctl_number, 0x1004, &a);
+        host_row("ram-pa", r ? errno : 0);
+        if (!r)
+            printf(",\"pa\":%llu", (unsigned long long)a.value);
+    } else {
+        usage();
+        return 1;
+    }
+    printf("}\n");
+    return r ? 1 : 0;
+}
+
 /* ---- balloon: the controller side of the guest's virtio-balloon (docs/PS5_GPU_BALLOON.md).  Every call prints one JSON row with its errno; a refused call is data for the
  * VM test (GET with nothing ready is EBUSY, a shrink below the floor is clamped), not a tool failure. */
 static int balloon_do(struct lkl_ctl_balloon_args *a)
@@ -1879,7 +1972,7 @@ static int command_main(int argc, char **argv)
         strcmp(command,"halt") && strcmp(command,"reset") && strcmp(command,"logs") &&
         strcmp(command,"snapshot") && strcmp(command,"test-vfs") && strcmp(command,"test-fault") &&
         strcmp(command,"test-stack") && strcmp(command,"test-lease") && strcmp(command,"test-procfail") && strcmp(command,"test-unproject") && strcmp(command,"test-prof") && strcmp(command,"test-hostops") && strcmp(command,"test-net") && strcmp(command,"test-mm") &&
-        strcmp(command,"spawn") && strcmp(command,"wait") && strcmp(command,"console") && strcmp(command,"bridge") && strcmp(command,"gpu") && strcmp(command,"input") && strcmp(command,"snd") && strcmp(command,"balloon") && strcmp(command,"rfb") && strcmp(command,"trace")) usage();
+        strcmp(command,"spawn") && strcmp(command,"wait") && strcmp(command,"console") && strcmp(command,"bridge") && strcmp(command,"gpu") && strcmp(command,"input") && strcmp(command,"snd") && strcmp(command,"balloon") && strcmp(command,"host") && strcmp(command,"rfb") && strcmp(command,"trace")) usage();
     if (attach()) return 1;
     if (lkl_config_status() != 0) {
         fprintf(stderr, "invalid controller configuration\n");
@@ -1907,6 +2000,8 @@ static int command_main(int argc, char **argv)
     if (!strcmp(command, "input")) return input_cmd(argc - 2, argv + 2);
     if (!strcmp(command, "snd")) return snd_cmd(argc - 2, argv + 2);
     if (!strcmp(command, "balloon")) return balloon_cmd(argc - 2, argv + 2);
+    if (!strcmp(command, "host")) return host_cmd(argc - 2, argv + 2);
+    if (!strcmp(command, "host-fs") || !strcmp(command, "host-exec")) return hostfs_cmd(ctl_number, command, argc - 2, argv + 2);
     if (!strcmp(command, "rfb")) return lklctl_rfb(ctl_number, argc - 2, argv + 2);
     if (!strcmp(command, "logs")) return logs(argc - 2, argv + 2);
     if (!strcmp(command, "snapshot")) return snapshot(argc - 2, argv + 2);

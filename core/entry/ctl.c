@@ -23,6 +23,8 @@
 #include "ps5_ampr_diag.h"
 #endif
 #include "lkl_balloon.h"
+#include "lkl_host_backend.h"
+#include "host_fs.h"
 #if LKL_TARGET_DMEM_POOL
 #include "window.h"
 #endif
@@ -481,10 +483,22 @@ static int op_test(unsigned op, void *arg, unsigned cf)
     case LKL_CTL_TEST_DEAD:
         lkl_core_set_dead((lkl_u32)a.value);
         return 0;
+    case LKL_CTL_TEST_RAM_PA: {
+        lkl_u64 off = (lkl_u64)a.value - lkl_host_ram_base();
+
+        if (lkl_ram_frame == (void *)0 || off / 4096 >= lkl_ram_nframes)
+            return 34;                  /* ERANGE */
+        a.value = (lkl_s64)(lkl_ram_frame[off / 4096].pa + (off & 4095));
+        return c_out(cf, &a, arg, sizeof(a));
+    }
     }
     return LKL_EINVAL;
 }
 #endif
+
+/* Host view ops (LKL_CTL_HOST_*): copy functions of a user-flavoured call (INIT is done when they run). */
+static int host_cin(void *kdst, const void *usrc, unsigned long n) { return lki->copyin(usrc, kdst, n); }
+static int host_cout(void *udst, const void *ksrc, unsigned long n) { return lki->copyout(ksrc, udst, n); }
 
 /* ------------------------------------------------------------------ */
 static int route(void *td, unsigned op, void *arg, unsigned cf)
@@ -499,6 +513,16 @@ static int route(void *td, unsigned op, void *arg, unsigned cf)
 #else
         return LKL_EINVAL;
 #endif
+    if (op >= LKL_CTL_HOST_FS_BASE && op < LKL_CTL_HOST_LIMIT) {     /* HostFs: the host file tree and host programs (core/host/host_fs.c) */
+        if (lkl_ld32(&lkl_keep.state) == LKL_STATE_SEALED || !init_done)
+            return LKL_ENXIO;
+        return lkl_hostfs_ctl(op, arg, cf, host_cin, host_cout);
+    }
+    if (op >= LKL_CTL_HOST_BASE && op < LKL_CTL_HOST_LIMIT) {
+        if (lkl_ld32(&lkl_keep.state) == LKL_STATE_SEALED || !init_done)
+            return LKL_ENXIO;
+        return lkl_host_ctl(op, arg, cf, host_cin, host_cout);
+    }
     if (op == LKL_CTL_NONE || op >= LKL_CTL_OP_MAX)
         return LKL_EINVAL;
     if (op == LKL_CTL_LIFECYCLE)

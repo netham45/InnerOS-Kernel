@@ -25,7 +25,7 @@ STAGED_SOURCES = ['core/entry/entry.S', 'core/entry/blob_header.c', 'core/entry/
 STAGED_SOURCES += ['core/target/ps5/ps5_ad_shmmap.c', 'core/target/ps5/ps5_ad_gdt.c', 'core/target/ps5/ps5_ad_ldt.c', 'core/target/ps5/ps5_pasid.c']          # ps5_netprobe.c is stubbed in ps5_shim_host.c (its own test: tests/ps5_netprobe_host.py)
 STAGED_SOURCES += ['core/mm/pgown.c']                              # the physical-page ownership ledger (core/mm/pgown.h)
 STAGED_SOURCES += ['core/target/ps5/ps5_kmap.c']                 # the core's own 4 KiB kernel-pmap mappings (docs/PS5_OWNED_PAGE_TABLES.md)
-STAGED_SOURCES += ['core/host/host_ft.c']                      # lkl_ft.h: ctl.c's function timers (docs/PS5_FN_TIMERS.md)
+STAGED_SOURCES += ['core/host/host_ft.c', 'core/entry/host_ctl.c', 'core/target/ps5/ps5_hostbe.c', 'core/target/ps5/ps5_hostfs.c', 'core/host/host_fs.c']                      # lkl_ft.h: ctl.c's function timers (docs/PS5_FN_TIMERS.md)
 
 
 def run(cmd, **kwargs):

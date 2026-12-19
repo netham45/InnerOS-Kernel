@@ -10,6 +10,7 @@
  *            stage 3 (BOOT) is refused while ps5_tables_refused() is not empty for the names BOOT needs.
  *   NULL     optional imports without a proven address (the core degrades, the plan keeps them NULL on the PS5).
  */
+#include "ps5_hostbe.h"
 #include <stddef.h>
 #include "lkl_host.h"
 #include "ps5_tables.h"
@@ -460,6 +461,8 @@ void ps5_tables_build(const struct ps5_bases *b, struct lkl_kimports *imp, struc
     ps5_mm_bind(b, imp);
     ps5_pri_bind(b->text, imp);   /* LKL_PRI_ELEVATE != 0: sched_prio under the thread lock for the kthreads and the endpoint entries (ps5_pri.c); otherwise nothing */
     lkl_host_ram_exports_live = ps5_ram_exports_live;       /* the gpu device holds in-place DETACH/UNREF while a window of a lost server lives */
+    ps5_hostbe_bind(b);           /* the host view backend (ps5_hostbe.c): kernel bases for the process list, maps and counters */
+    imp->host_backend = &lkl_ps5_host_backend;
     ps5_ram_bind(b->text);        /* ps5_mm_adapt.c: the user-pmap entries of the projector (mm_proj_target.inc, mm_pte.c); needs the raw mtx_lock_flags_/mtx_unlock_flags_ bound above */
     ps5_pasid_bind(b);            /* ps5_pasid.c: sie_iommu_unbind_pasid and the PASID table the core's process creation reads / gives back to (docs/ps5_p3/endpoint_readiness.md 5.1) */
 

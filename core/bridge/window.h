@@ -131,6 +131,7 @@ int lkl_win_page(lkl_u64 addr, lkl_u32 prot, void **page);
 /* The same lookup, for a target whose projector maps by PHYSICAL address (the PS5): the physical address of the page behind `addr` (= pmap_kextract(kva + (addr - wbase))), with the
  * same checks and the same lifetime as lkl_win_page(); 0, or a negative errno. */
 int lkl_win_pa(lkl_u64 addr, lkl_u32 prot, lkl_u64 *pa);
+int lkl_win_is_phys(lkl_u64 addr);          /* 1 = `addr` is in the host-physical alias of /proc/host/phys (core/entry/host_ctl.c): lkl_win_page / lkl_win_pa resolve it through lkl_win_phys_hook, not a slot */
 /* The kernel address (kva + (addr - wbase)) of the page behind the Linux-visible `addr` of a LIVE slot, for the guest's own copies (LKL_BRIDGE_OP_WIN_KADDR: a syscall buffer that lives in
  * a VM_PFNMAP blob mapping); the same checks and lifetime as lkl_win_page(); 0, or a negative errno. */
 int lkl_win_kva(lkl_u64 addr, lkl_u32 prot, lkl_u64 *kva);
