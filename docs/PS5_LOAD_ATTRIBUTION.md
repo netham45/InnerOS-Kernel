@@ -65,6 +65,9 @@ Per thread: every entry (count, total, longest); an entry of >= 2^18 TSC cycles 
 WAIT_BITSET, LOCK_PI, WAIT_REQUEUE_PI, LOCK_PI2 and futex_waitv: a wake is a syscall row, never a wait), **ioctl rows** (fd and request; 3); **faults** are always counted (count, time, longest, address of the longest; a fault
 never makes a row); the entry the thread is **in right now** (kind:number, age, first two arguments); a full row table keeps the longest keys (a new key replaces the smallest row when it is longer, the replaced time goes to `other`).
 Entries of >= 2^28 cycles (~168 ms) that are not voluntary waits are events in a ring of 64 with the thread, the call and its arguments: the 0.5-1 s stalls one by one.
+**32-bit processes.** `hl2_linux` is a 32-bit (i386 table) process: its entries are noted as `1024 + the i386 number` (futex 1264, poll 1192, ioctl 1078, read 1027), with the arguments in **ebx / ecx** (the first
+two of the call, as the futex address and op, the ioctl fd and request); the first console run (pf158) read rdi / rsi, which are the 5th / 4th arguments there, and printed its futex waits as `a0=0 a1=<timeout pointer>`.
+The row tables key the i386 futex (240 and futex_time64 422), ioctl (54) and futex_waitv the same as the x86-64 ones; `s` rows of an i386 call print `nr=1024+number`.
 **Idle vs busy.** A voluntary wait (futex wait ops, epoll_wait / pwait / pwait2, poll / ppoll / select / pselect6, nanosleep / clock_nanosleep, pause, wait4 / waitid, rt_sigtimedwait / sigsuspend, and the ia32
 equivalents) of >= 2^26 cycles (~42 ms at 1.6 GHz) is a thread with nothing to do: its time is `wait_total` (printed `wait_ms`), is ranked out of the thread's busy time and is no ring event (Steam's 200-250 ms futex timeouts
 filled the ring with 36,000 events).  A shorter wait is a thread waiting for another (the game's main thread for a worker, for a fence) and stays busy time; its futex row says what for.  A call that is a voluntary

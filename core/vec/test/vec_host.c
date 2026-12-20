@@ -1693,6 +1693,52 @@ static void t_wrec(void)
     g_ext[E_SYS].mutate = NULL; g_ext[E_PF].mutate = NULL;
 }
 
+/* A 32-bit game's entries (the i386 table: the arguments stay in ebx, ecx, edx, esi, edi, ebp): the recorder keys on ebx / ecx, not on rdi / rsi, which are the 5th / 4th argument there.  The first
+ * console run (pf158) printed hl2_linux's futex waits as a0=0 a1=<the timeout pointer> because it read rdi / rsi. */
+static void wrec_ia32(uint64_t nr, uint64_t ebx, uint64_t ecx, unsigned sleep_us)
+{
+    static const uint8_t i80[] = { 0xcd, 0x80 };
+    ksiginfo_t k;
+
+    reset_world(); setup_frame(); umem_clear(); umem_insn(0, 0x401000, i80, sizeof(i80));
+    g_kt.linux_tid = 4243; g_kt.linux_tgid = 4242;
+    strcpy(g_td.td_name, "hl2_linux");
+    g_ext[E_SYS].ret = 0; g_ext[E_SYS].mutate = wrec_sleep; g_wrec_sleep_us = sleep_us;
+    g_tf.tf_cs = 0x87; g_tf.tf_err = 0x402; g_tf.tf_rax = nr; g_tf.tf_rbx = ebx; g_tf.tf_rcx = ecx; g_tf.tf_rsi = 0x1111; g_tf.tf_rdi = 0x2222;
+    mk_ksi(&k, 11, 1, 9, 0); lkl_sv_sendsig(NULL, &k, NULL);
+    CHECK_EQ(g_ext[E_SYS].calls, 1);
+}
+static void t_wrec_ia32(void)
+{
+    struct lkl_wrec w;
+    struct lkl_wrec_slow ev[2];
+    lkl_u64 next, lost;
+
+    lkl_vec_wrec_clear();
+    /* futex(0xf40c0878, FUTEX_WAIT_BITSET | PRIVATE, ...): a row of the address and op in ebx / ecx, not of rdi (uaddr2) / rsi (the timeout) */
+    wrec_ia32(240, 0xf40c0878u, 9 | 128, 2000);
+    CHECK(wrec_find(&w));
+    CHECK_EQ(w.tgid, 4242);
+    CHECK_EQ(w.fx[0].key, 0xf40c0878u); CHECK_EQ(w.fx[0].aux, 9); CHECK_EQ(w.fx[0].n, 1); CHECK_EQ(w.sys[0].n, 0); CHECK_EQ(w.wait_total, 0);
+    /* ioctl(14, 0xc0406449): fd and request */
+    wrec_ia32(54, 14, 0xc0406449u, 1000);
+    CHECK(wrec_find(&w));
+    CHECK_EQ(w.io[0].key, (14ull << 32) | 0xc0406449u); CHECK_EQ(w.io[0].n, 1);
+    /* a 300 ms poll is an idle thread: wait_total, no ring event; a 300 ms pread64 is a stall, with ebx / ecx as its a0 / a1 and the tagged number, and not idle time (each wrec_ia32 starts a fresh
+     * record: reset_world frees the previous task's) */
+    wrec_ia32(168, 0xbbbb, 0xcccc, 300000);
+    CHECK(wrec_find(&w));
+    CHECK(w.wait_total >= LKL_WREC_SLOW_TSC);
+    CHECK_EQ(lkl_vec_wrec_slow_read(0, ev, 2, &next, &lost), 0);
+    wrec_ia32(180, 0xbbbb, 0xcccc, 300000);
+    CHECK_EQ(lkl_vec_wrec_slow_read(0, ev, 2, &next, &lost), 1);
+    CHECK_EQ(ev[0].nr, LKL_WREC_NR_IA32 + 180); CHECK_EQ(ev[0].a0, 0xbbbb); CHECK_EQ(ev[0].a1, 0xcccc); CHECK_EQ(ev[0].tid, 4243);
+    CHECK(wrec_find(&w));
+    CHECK_EQ(w.wait_total, 0); CHECK(w.total >= LKL_WREC_SLOW_TSC);
+    g_ext[E_SYS].mutate = NULL;
+    lkl_vec_wrec_clear();
+}
+
 static void t_futex_errno_log(void)
 {
     reset_world(); setup_frame(); g_ring_n = g_ring_lines = 0;
@@ -2363,6 +2409,7 @@ int main(void)
     t_dispatch();
     t_futex_errno_log();
     t_wrec();
+    t_wrec_ia32();
     t_perf();
     t_sclat();
     t_trace();

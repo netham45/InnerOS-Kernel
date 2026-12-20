@@ -1290,10 +1290,14 @@ vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
     if (c->kind == VC_SYSCALL) {
         kind = LKL_WREC_K_SYSCALL;
         nr = (u32)c->regs.orig_rax;
-        if (c->regs.orig_rax & LKL_NR_IA32_TAG)
+        if (c->regs.orig_rax & LKL_NR_IA32_TAG) {
             nr = LKL_WREC_NR_IA32 + (nr & 0x3ffu);
-        a0 = c->regs.rdi;
-        a1 = c->regs.rsi;
+            a0 = (u32)c->regs.rbx;              /* the i386 ABI: the arguments are in ebx, ecx, edx, esi, edi, ebp (the image keeps them there: vec_ia32) */
+            a1 = (u32)c->regs.rcx;
+        } else {
+            a0 = c->regs.rdi;
+            a1 = c->regs.rsi;
+        }
     } else if (c->kind == VC_PFAULT || c->kind == VC_FAULT) {
         kind = LKL_WREC_K_FAULT;
         nr = c->kind == VC_PFAULT ? 14u : c->trap_number;

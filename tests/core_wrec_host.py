@@ -6,8 +6,8 @@
 The real sources are compiled with tests/core_wrec_host.c (the table and the accessors are the test's own; core/vec/test/vec_host.c t_wrec drives the real dispatcher).  Then each mutant of
 them must fail the test: the coldest record not the one evicted (the hottest is), a record evicted while the pool still has free ones, the top threads ranked shortest first or by all the time
 in entries instead of the busy time, the window's figures not subtracted (since boot), the rows not against the previous window, a futex WAKE counted as a wait, epoll_wait not a voluntary
-wait, a wait of any length idle, a voluntary wait a stall of the ring, the in-flight entry not cleared, a row replaced by a shorter one, the line queue not paced, and the printer ignoring
-the calibration.
+wait, a wait of any length idle, a voluntary wait a stall of the ring, an ia32 futex / ioctl / poll that is not recognised (a 32-bit game's calls are 1024 + number, arguments in ebx / ecx),
+the in-flight entry not cleared, a row replaced by a shorter one, the line queue not paced, and the printer ignoring the calibration.
 """
 from pathlib import Path
 import re
@@ -31,7 +31,10 @@ MUTANTS = [
     ('core/vec/vec_wrec.h', 'int waiting = dur >= LKL_WREC_IDLE_TSC && wrec_is_wait(kind, nr, a1);', 'int waiting = wrec_is_wait(kind, nr, a1);', 'a short wait is idle time'),
     ('core/vec/vec_wrec.h', 'int waiting = dur >= LKL_WREC_IDLE_TSC && wrec_is_wait(kind, nr, a1);', 'int waiting = dur > LKL_WREC_IDLE_TSC && wrec_is_wait(kind, nr, a1);', 'a wait of exactly the idle length is busy time'),
     ('core/vec/vec_wrec.h', 'if (dur >= LKL_WREC_SLOW_TSC && !waiting) {', 'if (dur >= LKL_WREC_SLOW_TSC) {', 'a voluntary wait is a stall of the ring'),
-    ('core/vec/vec_wrec.h', '    case LKL_WREC_NR_FUTEX:\n        return wrec_futex_waits((lkl_u32)a1);\n    case LKL_WREC_NR_IA32 + 142', '    case LKL_WREC_NR_FUTEX:\n        return 1;\n    case LKL_WREC_NR_IA32 + 142', 'a futex wake is idle time'),
+    ('core/vec/vec_wrec.h', '    if (wrec_nr_is_futex(nr))\n        return wrec_futex_waits((lkl_u32)a1);\n    switch (nr) {', '    if (wrec_nr_is_futex(nr))\n        return 1;\n    switch (nr) {', 'a futex wake is idle time'),
+    ('core/vec/vec_wrec.h', ' || nr == LKL_WREC_NR_IA32 + LKL_WREC_NR_IA32_FUTEX ||', ' ||', 'an ia32 futex is not a futex'),
+    ('core/vec/vec_wrec.h', 'return nr == LKL_WREC_NR_IOCTL || nr == LKL_WREC_NR_IA32 + LKL_WREC_NR_IA32_IOCTL;', 'return nr == LKL_WREC_NR_IOCTL;', 'an ia32 ioctl is not an ioctl'),
+    ('core/vec/vec_wrec.h', 'case LKL_WREC_NR_IA32 + 168:', 'case LKL_WREC_NR_IA32 + 169:', 'an ia32 poll is not a voluntary wait'),
     ('core/entry/wrec.c', 'if (prev != (const struct lkl_wrec_row *)0) {', 'if (0) {', 'rows are not against the previous window'),
     ('core/vec/vec_wrec.h', 'return op == 0u || op == 6u || op == 9u || op == 11u || op == 13u;', 'return op == 0u || op == 1u || op == 6u || op == 9u || op == 11u || op == 13u;', 'a futex wake is a wait'),
     ('core/vec/vec_wrec.h', '    __atomic_store_n(&w->cur_start, 0, __ATOMIC_RELAXED);\n    w->n++;', '    w->n++;', 'the in-flight entry is not cleared'),

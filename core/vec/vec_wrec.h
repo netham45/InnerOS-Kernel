@@ -37,11 +37,15 @@
 #define LKL_WREC_K_FAULT    2u                  /* a page fault or a trap: a0 = the address */
 #define LKL_WREC_K_OTHER    3u                  /* a signal-resume, a vfork wait, a segment emulation */
 
-/* Syscall numbers of the rows that are keyed by what the call waits on (x86-64; an ia32 entry has 1024 added and gets sys rows only). */
+/* Syscall numbers of the rows that are keyed by what the call waits on.  An ia32 (i386 table) entry has 1024 added; its arguments are in ebx / ecx (the caller passes them as a0 / a1: the first two
+ * arguments of the call in either ABI).  hl2_linux is a 32-bit process: its futex is 1024 + 240, its poll 1024 + 168. */
 #define LKL_WREC_NR_IOCTL        16u
 #define LKL_WREC_NR_FUTEX        202u
 #define LKL_WREC_NR_FUTEX_WAITV  449u
 #define LKL_WREC_NR_IA32         1024u
+#define LKL_WREC_NR_IA32_IOCTL   54u
+#define LKL_WREC_NR_IA32_FUTEX   240u
+#define LKL_WREC_NR_IA32_FUTEX64 422u           /* futex_time64 */
 
 /* One row: key = syscall number (sys), futex address (fx: aux = the op), fd << 32 | request (io). */
 struct lkl_wrec_row {
@@ -243,25 +247,45 @@ wrec_futex_waits(lkl_u32 op)
     return op == 0u || op == 6u || op == 9u || op == 11u || op == 13u;
 }
 
-/* A call that is a voluntary wait (the thread sleeps until something happens): the futex waits, epoll / poll / select, the sleeps, pause, sigsuspend / sigtimedwait, wait4 / waitid (x86-64; the
- * ia32 equivalents of the same).  `wait_total` is a thread's time in such calls that lasted LKL_WREC_IDLE_TSC or more: ranked out of its busy time and kept out of the stall ring (an idle worker's
- * 250 ms futex timeout is not a stall).  A shorter wait is a thread waiting for another one (the game's main thread for a worker, a fence): that stays busy time, and its futex rows say what for. */
+static inline int
+wrec_nr_is_futex(lkl_u32 nr)
+{
+    return nr == LKL_WREC_NR_FUTEX || nr == LKL_WREC_NR_IA32 + LKL_WREC_NR_IA32_FUTEX || nr == LKL_WREC_NR_IA32 + LKL_WREC_NR_IA32_FUTEX64;
+}
+
+static inline int
+wrec_nr_is_futex_waitv(lkl_u32 nr)
+{
+    return nr == LKL_WREC_NR_FUTEX_WAITV || nr == LKL_WREC_NR_IA32 + LKL_WREC_NR_FUTEX_WAITV;
+}
+
+static inline int
+wrec_nr_is_ioctl(lkl_u32 nr)
+{
+    return nr == LKL_WREC_NR_IOCTL || nr == LKL_WREC_NR_IA32 + LKL_WREC_NR_IA32_IOCTL;
+}
+
+/* A call that is a voluntary wait (the thread sleeps until something happens): the futex waits, epoll / poll / select, the sleeps, pause, sigsuspend / sigtimedwait, wait4 / waitid, and the same
+ * calls of the ia32 table (pause 29, sigsuspend 72, select 82, wait4 114, _newselect 142, nanosleep 162, poll 168, rt_sigtimedwait 177, rt_sigsuspend 179, epoll_wait 256, clock_nanosleep 267,
+ * waitid 284, pselect6 308, ppoll 309, epoll_pwait 319, the time64 variants 407 / 413 / 414 / 421, epoll_pwait2 441).  `wait_total` is a thread's time in such calls that lasted LKL_WREC_IDLE_TSC
+ * or more: ranked out of its busy time and kept out of the stall ring (an idle worker's 250 ms futex timeout is not a stall).  A shorter wait is a thread waiting for another one (the game's main
+ * thread for a worker, a fence): that stays busy time, and its futex rows say what for. */
 static inline int
 wrec_is_wait(lkl_u32 kind, lkl_u32 nr, lkl_u64 a1)
 {
     if (kind != LKL_WREC_K_SYSCALL)
         return 0;
+    if (wrec_nr_is_futex(nr))
+        return wrec_futex_waits((lkl_u32)a1);
     switch (nr) {
     case 7: case 23: case 34: case 35: case 61: case 128: case 130: case 230: case 232: case 247: case 270: case 271: case 281: case 441:
     case LKL_WREC_NR_FUTEX_WAITV:
+    case LKL_WREC_NR_IA32 + 7: case LKL_WREC_NR_IA32 + 29: case LKL_WREC_NR_IA32 + 72: case LKL_WREC_NR_IA32 + 82: case LKL_WREC_NR_IA32 + 114:
+    case LKL_WREC_NR_IA32 + 142: case LKL_WREC_NR_IA32 + 162: case LKL_WREC_NR_IA32 + 168: case LKL_WREC_NR_IA32 + 177: case LKL_WREC_NR_IA32 + 179:
+    case LKL_WREC_NR_IA32 + 256: case LKL_WREC_NR_IA32 + 267: case LKL_WREC_NR_IA32 + 284: case LKL_WREC_NR_IA32 + 308: case LKL_WREC_NR_IA32 + 309:
+    case LKL_WREC_NR_IA32 + 319: case LKL_WREC_NR_IA32 + 407: case LKL_WREC_NR_IA32 + 413: case LKL_WREC_NR_IA32 + 414: case LKL_WREC_NR_IA32 + 421:
+    case LKL_WREC_NR_IA32 + 441: case LKL_WREC_NR_IA32 + LKL_WREC_NR_FUTEX_WAITV:
         return 1;
-    case LKL_WREC_NR_FUTEX:
-        return wrec_futex_waits((lkl_u32)a1);
-    case LKL_WREC_NR_IA32 + 142: case LKL_WREC_NR_IA32 + 168: case LKL_WREC_NR_IA32 + 162: case LKL_WREC_NR_IA32 + 256:
-    case LKL_WREC_NR_IA32 + 267: case LKL_WREC_NR_IA32 + 308: case LKL_WREC_NR_IA32 + 309: case LKL_WREC_NR_IA32 + 329:
-        return 1;
-    case LKL_WREC_NR_IA32 + 240:
-        return wrec_futex_waits((lkl_u32)a1);
     default:
         return 0;
     }
@@ -292,9 +316,11 @@ wrec_end(struct lkl_wrec_table *t, struct lkl_wrec *w, lkl_u32 kind, lkl_u32 nr,
         if (kind != LKL_WREC_K_SYSCALL) {
             w->other_n++;
             w->other_total += dur;
-        } else if ((nr == LKL_WREC_NR_FUTEX || nr == LKL_WREC_NR_FUTEX_WAITV) && (nr == LKL_WREC_NR_FUTEX_WAITV || wrec_futex_waits((lkl_u32)a1))) {
-            wrec_row(w, w->fx, LKL_WREC_FUTEX, a0, nr == LKL_WREC_NR_FUTEX_WAITV ? 0x100u : (lkl_u32)(a1 & 127u), dur);
-        } else if (nr == LKL_WREC_NR_IOCTL) {
+        } else if (wrec_nr_is_futex_waitv(nr)) {
+            wrec_row(w, w->fx, LKL_WREC_FUTEX, a0, 0x100u, dur);
+        } else if (wrec_nr_is_futex(nr) && wrec_futex_waits((lkl_u32)a1)) {
+            wrec_row(w, w->fx, LKL_WREC_FUTEX, a0, (lkl_u32)(a1 & 127u), dur);
+        } else if (wrec_nr_is_ioctl(nr)) {
             wrec_row(w, w->io, LKL_WREC_IOCTL, (a0 << 32) | (a1 & 0xffffffffull), 0, dur);
         } else {
             wrec_row(w, w->sys, LKL_WREC_SYS, nr, 0, dur);

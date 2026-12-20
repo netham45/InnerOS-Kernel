@@ -196,8 +196,25 @@ static void t_record(void)
     /* ioctl: fd and request */
     note(b, LKL_WREC_K_SYSCALL, 16, 14, 0xc0406449ull, 80, 2);
     CHECK_EQ(b->io[0].key, (14ull << 32) | 0xc0406449ull);
-    /* ia32 numbers are sys rows */
-    note(b, LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 240, 0, 9, 90, 2);
+    /* an ia32 call (1024 + number; the caller passes ebx / ecx as a0 / a1): plain calls are sys rows under the tagged number, a futex wait is a row of its address and an ioctl one of its fd and request,
+     * the same rows as the x86-64 calls make (a 32-bit game's futex and ioctl are 1024 + 240 and 1024 + 54) */
+    note(b, LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 3, 0, 0, 90, 2);
+    note(b, LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 240, 0xf40c0878ull, 9 | 128, 92, 3);
+    note(b, LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 240, 0xf40c0878ull, 1 | 128, 95, 2);            /* wake: a sys row */
+    note(b, LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 54, 14, 0xc0406449ull, 97, 2);
+    CHECK_EQ(b->fx[3].key, 0xf40c0878ull);
+    CHECK_EQ(b->fx[3].aux, 9);
+    CHECK_EQ(b->fx[3].n, 1);
+    CHECK_EQ(b->io[0].n, 2);                                                                      /* the same fd and request as the x86-64 ioctl above: one row */
+    {
+        unsigned has_read = 0, has_wake = 0, has_ioctl = 0;
+        for (i = 0; i < LKL_WREC_SYS; i++) {
+            has_read |= b->sys[i].n && b->sys[i].key == LKL_WREC_NR_IA32 + 3;
+            has_wake |= b->sys[i].n && b->sys[i].key == LKL_WREC_NR_IA32 + 240;
+            has_ioctl |= b->sys[i].n && b->sys[i].key == LKL_WREC_NR_IA32 + 54;
+        }
+        CHECK(has_read && has_wake && !has_ioctl);
+    }
     /* a fault: always counted, longest and its address; no row, however long */
     note(b, LKL_WREC_K_FAULT, 14, 0x7f0012345000ull, 0, 100, 0);
     note(b, LKL_WREC_K_FAULT, 14, 0x7f0099999000ull, 0, 101, 7);
@@ -295,8 +312,21 @@ static void t_wait(void)
     CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, 130, 0));                   /* rt_sigsuspend */
     CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 240, 9));       /* ia32 futex wait */
     CHECK(!wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 240, 1));      /* ia32 futex wake */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 422, 9 | 128)); /* ia32 futex_time64 wait */
+    CHECK(!wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 422, 1));
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 449, 0));       /* ia32 futex_waitv */
     CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 168, 0));       /* ia32 poll */
     CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 256, 0));       /* ia32 epoll_wait */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 319, 0));       /* ia32 epoll_pwait */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 441, 0));       /* ia32 epoll_pwait2 */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 142, 0));       /* ia32 _newselect */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 309, 0));       /* ia32 ppoll */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 162, 0));       /* ia32 nanosleep */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 267, 0));       /* ia32 clock_nanosleep */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 114, 0));       /* ia32 wait4 */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 7, 0));         /* ia32 waitpid */
+    CHECK(!wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 329, 0));      /* ia32 epoll_create1 */
+    CHECK(!wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 54, 0));       /* ia32 ioctl */
     CHECK(!wrec_is_wait(LKL_WREC_K_SYSCALL, 0, 0));                    /* read */
     CHECK(!wrec_is_wait(LKL_WREC_K_SYSCALL, 17, 0));                   /* pread64 */
     CHECK(!wrec_is_wait(LKL_WREC_K_SYSCALL, 16, 14));                  /* ioctl */
@@ -327,6 +357,18 @@ static void t_wait(void)
     /* the futex row of the long wait is there: the listed thread says what it waited for */
     CHECK_EQ(w->fx[0].key, 0x7f00);
     CHECK_EQ(w->fx[0].total, MS(100));
+    /* a 32-bit game's futex wait (ia32 240: ebx = the address, ecx = the op) is the same: a row of its address, idle time when long; its wake and its ioctl are not */
+    note(w, LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 240, 0xf40c0878ull, 9 | 128, 600, 100);
+    CHECK_EQ(w->wait_total, idle + MS(100));
+    CHECK_EQ(w->fx[1].key, 0xf40c0878ull);
+    CHECK_EQ(w->fx[1].aux, 9);
+    CHECK_EQ(w->fx[1].total, MS(100));
+    note(w, LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 240, 0xf40c0878ull, 1 | 128, 700, 100);
+    note(w, LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 54, 14, 0xc0406449ull, 800, 100);
+    CHECK_EQ(w->wait_total, idle + MS(100));
+    CHECK_EQ(w->fx[1].n, 1);
+    CHECK_EQ(w->io[1].key, (14ull << 32) | 0xc0406449ull);
+    CHECK_EQ(w->io[1].total, MS(100));
 }
 
 /* the pool: a thread takes any free record; only a full table evicts, and the coldest of the probed ones */
