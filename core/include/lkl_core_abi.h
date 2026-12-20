@@ -179,7 +179,8 @@ enum lkl_ctl_op {
     LKL_CTL_RAMMAP     = 18,    /* struct lkl_ctl_rammap_args: map guest RAM frames into the CALLER's own address space (zero-copy export to the foreground app); LKL_TARGET_RAM_DONATION targets, ENOSYS elsewhere */
     LKL_CTL_DMEMPOOL   = 19,    /* struct lkl_ctl_dmempool_args: export a range of the CALLER's direct memory as a physical-run POOL the guest's host-visible blobs may be backed by (LKL_TARGET_DMEM_POOL targets, ENOSYS elsewhere) */
     LKL_CTL_BALLOON   = 20,    /* struct lkl_ctl_balloon_args: bound donor's GPU loan protocol */
-    LKL_CTL_OP_MAX     = 21,
+    LKL_CTL_CPUSET    = 21,    /* struct lkl_ctl_cpuset_args: narrow the CALLING thread's CPU set (PS5 Game targets) */
+    LKL_CTL_OP_MAX     = 22,
     /* 0x1000.. reserved for test-only ops; present only when the blob has
      * LKL_BLOB_F_CORE_TEST (built with LKL_CORE_TEST=1, default 0). */
     LKL_CTL_TEST_BASE  = 0x1000
@@ -341,6 +342,27 @@ struct lkl_ctl_balloon_args {
     lkl_u64 epoch;               /* GET out; PUT in */
     lkl_u64 reclaim_off;         /* QUERY out: UINT64_MAX when no deflate needs return */
     lkl_u64 actual_pages;        /* QUERY out: driver's reported actual */
+};
+
+/* --- CPUSET (LKL_CTL_CPUSET) -----------------------------------------
+ * Narrow the CPU set of the CALLING thread, with the core's own cpuset_setthread (the call the core's kthreads use on themselves; ps5_cpu.inc), for a controller thread that may not make the kernel
+ * call itself (the console refuses a payload's pthread_setaffinity_np and cpuset_setaffinity with EPERM: pf244, the Venus ring thread changed CPU 1800 times a second).  PS5 Game targets only
+ * (LKL_TARGET_FIXED_CPU_SET; ENOSYS elsewhere); EPERM while the BOOT policy is `all` CPUs.  Any thread of the process may ask, for ITSELF only: nothing names another thread.
+ * SET: `mask` = the CPUs wanted, USER numbering (bit n = CPU n of pthread_setaffinity_np: the Game CPUs are 0..12).  The core asks for  mask & the thread's own set & the Game CPUs & what the CPU-mode
+ *      gate lets the thread run on (so never a System-only CPU 13-15, never the gated 9 / 11 for a class-0 thread), and keeps the old set (EINVAL) when that leaves fewer than LKL_TARGET_GAME_CORES_MIN CPUs
+ *      (a thread on one CPU can stall) or none; a model it does not cover (an odd CPU-mode class) is EPERM.  A refused kernel call is EAGAIN with its FreeBSD errno in `kerrno`; the set is unchanged.
+ * GET: nothing is asked.
+ * Both: `mask` out = the calling thread's set afterwards (user numbering), `allowed` out = the CPUs a SET could use (the thread's set & Game & the gate), `kerrno` out = the errno of a refused kernel call. */
+#define LKL_CPUSET_SET 1u
+#define LKL_CPUSET_GET 2u
+#define LKL_CPUSET_F_ONE_CPU 1u      /* SET may leave ONE CPU (the floor is 1, not LKL_TARGET_GAME_CORES_MIN): for a short-lived probe thread that moves itself from CPU to CPU to read what each one is */
+struct lkl_ctl_cpuset_args {
+    lkl_u32 size;
+    lkl_u32 cmd;
+    lkl_u64 mask;                /* SET in: wanted CPUs; out: the thread's set afterwards (user numbering) */
+    lkl_u64 allowed;             /* out: the CPUs the core would let this thread use now (user numbering) */
+    lkl_u32 kerrno;              /* out: FreeBSD errno of a refused kernel call, else 0 */
+    lkl_u32 flags;               /* LKL_CPUSET_F_* (SET only); other bits must be zero */
 };
 
 /* --- RAMMAP (LKL_CTL_RAMMAP) -----------------------------------------

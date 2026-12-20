@@ -172,6 +172,49 @@ int main(void)
         CHECK(cpu_td_mask(t) == 0xffffull);
     }
 
+    /* LKL_CTL_CPUSET: the calling thread narrows itself (USER numbering in and out), by the same kernel call, never beyond what it has, the Game cores and the CPU-mode gate */
+    {
+        unsigned long long after, allowed;
+        unsigned kerrno;
+        const int before = calls;
+
+        t = mk(300, 0xfff8); by_tid[11] = t;                    /* a class 0 thread with the Game set: the gate refuses it internal 4 and 6 (user 11 and 9) */
+        CHECK(lkl_target_ps5_cpu_set_self(t, 0, 0, &after, &allowed, &kerrno) == 0);
+        CHECK(after == 0x1fffull && allowed == 0x15ffull && kerrno == 0 && calls == before && mask_of(t) == 0xfff8ull);   /* GET asks nothing: user 0-12, minus the gated 9 and 11 */
+        CHECK(lkl_target_ps5_cpu_set_self(t, 1, 0x00ffull, &after, &allowed, &kerrno) == 0);   /* user 0-7 = internal 8-15 */
+        CHECK(calls == before + 1 && last_tid == 300 && last_req == 0xff00ull && mask_of(t) == 0xff00ull && after == 0x00ffull && allowed == 0x15ffull);
+        CHECK(lkl_target_ps5_cpu_set_self(t, 1, 0x00ffull, &after, &allowed, &kerrno) == 0 && calls == before + 1);     /* the same set again: no call */
+        CHECK(allowed == 0x00ffull);                            /* what it has now is what it may use */
+        CHECK(cpu_c[CC_PIN].applied == 1 && cpu_c[CC_PIN].inside == 1);
+        /* bits it does not have, System-only CPUs, the gated ones: never asked */
+        t = mk(301, 0xffff); by_tid[12] = t;
+        CHECK(lkl_target_ps5_cpu_set_self(t, 1, 0xffffull, &after, &allowed, &kerrno) == 0);
+        CHECK(last_tid == 301 && last_req == 0xffa8ull && (last_req & 0x0057ull) == 0);    /* user 13-15 (internal 0-2) and the gated internal 4, 6 are not in it */
+        CHECK(after == LKL_CPU_REV16(0xffa8ull));
+        t = mk(302, 0xffff); by_tid[13] = t;
+        CHECK(lkl_target_ps5_cpu_set_self(t, 1, 0xea00ull, &after, &allowed, &kerrno) == LKL_EINVAL);   /* user 9, 11, 13-15: nothing the thread may use is left */
+        CHECK(lkl_target_ps5_cpu_set_self(t, 1, 0x0001ull, &after, &allowed, &kerrno) == LKL_EINVAL);   /* one CPU is below the floor */
+        CHECK(lkl_target_ps5_cpu_set_self(t, 2, 0x0000ull, &after, &allowed, &kerrno) == LKL_EINVAL);   /* but none never is */
+        CHECK(mask_of(t) == 0xffffull && calls == before + 2 && cpu_c[CC_PIN].toofew == 3);
+        /* the probe's flag: one CPU is enough (user 5 = internal 10) */
+        CHECK(lkl_target_ps5_cpu_set_self(t, 2, 0x0020ull, &after, &allowed, &kerrno) == 0 && last_req == 0x0400ull && after == 0x0020ull && calls == before + 3);
+        t = mk(305, 0xffff); by_tid[14] = t;
+        /* a refused kernel call: LKL_EAGAIN with the errno, the old set */
+        mock_rc = 11;
+        CHECK(lkl_target_ps5_cpu_set_self(t, 1, 0x00ffull, &after, &allowed, &kerrno) == LKL_EAGAIN && kerrno == 11);
+        CHECK(cpu_c[CC_PIN].refused == 1 && cpu_c[CC_PIN].last_errno == 11 && mask_of(t) == 0xffffull && after == LKL_CPU_REV16(0xffffull));
+        mock_rc = 0;
+        /* a class the gate model does not cover, and no readable set */
+        t = mk(303, 0xffff); *(unsigned *)(t->b + 0x384) = 0x40;
+        CHECK(lkl_target_ps5_cpu_set_self(t, 1, 0x00ffull, &after, &allowed, &kerrno) == LKL_EPERM && calls == before + 4);
+        t = calloc(1, sizeof(*t));
+        CHECK(lkl_target_ps5_cpu_set_self(t, 1, 0x00ffull, &after, &allowed, &kerrno) == LKL_ENXIO);
+        /* the policy `all CPUs`: no native affinity action */
+        lkl_target_ps5_cpu_policy(0);
+        CHECK(lkl_target_ps5_cpu_set_self(mk(304, 0xffff), 1, 0x00ffull, &after, &allowed, &kerrno) == LKL_EPERM && calls == before + 4);
+        lkl_target_ps5_cpu_policy(1);
+    }
+
     /* the endpoint hooks only read: inherited inside / outside, never a kernel call */
     {
         const int before = calls;

@@ -96,6 +96,21 @@ class GameCores(unittest.TestCase):
     def test_mutant_unknown_class_narrowed(self):   # class 0x40 (no CPU in the model) narrowed blind
         self.killed(mutated('    if (elig == 0) {\n        CPU_ADD(k->cls);', '    if (0) {\n        CPU_ADD(k->cls);'))
 
+    def test_mutant_set_self_ignores_set_and_gate(self):    # LKL_CTL_CPUSET asks for the wanted mask itself: a System-only or gated CPU, or one the thread does not have
+        self.killed(mutated('req = LKL_CPU_REV16(want_user & 0xffffull) & allowed;', 'req = LKL_CPU_REV16(want_user & 0xffffull) & cur;'))
+
+    def test_mutant_set_self_user_numbering(self):          # the user mask is not reversed into the kernel's numbering
+        self.killed(mutated('req = LKL_CPU_REV16(want_user & 0xffffull) & allowed;', 'req = (want_user & 0xffffull) & allowed;'))
+
+    def test_mutant_set_self_floor(self):
+        self.killed(mutated('if (cpu_mask_popcount16(req) < (set == 2 ? 1u : LKL_TARGET_GAME_CORES_MIN)) {\n        CPU_ADD(k->toofew);', 'if (cpu_mask_popcount16(req) < 1u) {\n        CPU_ADD(k->toofew);'))
+
+    def test_mutant_set_self_wrong_tid(self):
+        self.killed(mutated('    mask[0] = req;\n    rc = cpuset_set_fn(*(const int *)(const void *)((const unsigned char *)td + PS5_TD_TID), mask);\n    if (rc != 0) {', '    mask[0] = req;\n    rc = cpuset_set_fn(0, mask);\n    if (rc != 0) {'))
+
+    def test_mutant_set_self_get_asks(self):                # a GET (report only) makes the kernel call
+        self.killed(mutated('    if (!set)\n        return 0;', '    if (0)\n        return 0;'))
+
     def test_mutant_special_flag_ignored(self):
         self.killed(mutated('(fl & PS5_CPUMODE_FLAG_SPECIAL) != 0 || sum > 0', '(fl & 0u) != 0 || sum > 0'))
 

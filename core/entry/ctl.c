@@ -286,6 +286,30 @@ static int op_balloon(void *td, void *arg, unsigned cf)
     return e;
 }
 
+/* CPUSET: the calling thread's own CPU set (lkl_core_abi.h, struct lkl_ctl_cpuset_args). */
+static int op_cpuset(void *td, void *arg, unsigned cf)
+{
+#if LKL_TARGET_FIXED_CPU_SET
+    struct lkl_ctl_cpuset_args a;
+    int e;
+
+    e = get_args(cf, arg, &a, sizeof(a));
+    if (e)
+        return e;
+    if ((a.cmd != LKL_CPUSET_SET && a.cmd != LKL_CPUSET_GET) || (a.flags & ~LKL_CPUSET_F_ONE_CPU) != 0 || (a.cmd == LKL_CPUSET_SET && a.mask == 0))
+        return LKL_EINVAL;
+    e = lkl_target_ps5_cpu_set_self(td, a.cmd == LKL_CPUSET_SET ? ((a.flags & LKL_CPUSET_F_ONE_CPU) ? 2 : 1) : 0, a.mask, &a.mask, &a.allowed, &a.kerrno);
+    if (c_out(cf, &a, arg, sizeof(a)) != 0 && e == 0)
+        e = LKL_EFAULT;
+    return e;
+#else
+    (void)td;
+    (void)arg;
+    (void)cf;
+    return LKL_ENOSYS;
+#endif
+}
+
 #if LKL_CORE_TEST
 int lkl_test_halt_unbooted_ready = -1;  /* host tests: -1 = the target's constant, 0/1 forces the policy */
 #define HALT_UNBOOTED_READY() (lkl_test_halt_unbooted_ready >= 0 ? lkl_test_halt_unbooted_ready : LKL_TARGET_HALT_UNBOOTED_READY)
@@ -564,6 +588,7 @@ static int route(void *td, unsigned op, void *arg, unsigned cf)
     case LKL_CTL_RAMMAP:   return op_rammap(td, arg, cf);
     case LKL_CTL_DMEMPOOL: return op_dmempool(td, arg, cf);
     case LKL_CTL_BALLOON:  return op_balloon(td, arg, cf);
+    case LKL_CTL_CPUSET:   return op_cpuset(td, arg, cf);
     case LKL_CTL_LOG_READ: return lkl_core_log_read(arg, cf);
     case LKL_CTL_SPAWN:    return lkl_core_spawn(td, arg, cf);
     case LKL_CTL_WAIT:     return lkl_core_wait(td, arg, cf);

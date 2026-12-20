@@ -166,6 +166,8 @@ void *lkl_host_kproc(void);
 void *lkl_host_anchor_td(void);
 #if LKL_TARGET_FIXED_CPU_SET
 void lkl_target_ps5_cpu_policy(int game);
+/* LKL_CTL_CPUSET: the calling thread's own set, narrowed by the core's cpuset_setthread (set 0: report only, 1: narrow to at least LKL_TARGET_GAME_CORES_MIN CPUs, 2: to at least one); LKL errno, USER-numbered masks (ps5_cpu.inc). */
+int lkl_target_ps5_cpu_set_self(void *td, int set, unsigned long long want_user, unsigned long long *after_user, unsigned long long *allowed_user, unsigned *kerrno);
 #endif
 
 /* Resolve a self-published native TID by identity (never dereference the

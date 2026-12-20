@@ -28,8 +28,8 @@
 #define PS5_CPUMODE_CLASS_PASS ps5_fw(PS5_FW_PS5_CONST_CPUMODE_CLASS_PASS)
 #define PS5_CPUMODE_CLASS_2 ps5_fw(PS5_FW_PS5_CONST_CPUMODE_CLASS_2)
 
-enum { CC_IRQ, CC_TASK, CC_FORK1, CC_THREAD, CC_N };
-static const char *const cc_name[CC_N] = { "kthread-irq", "kthread-task", "fork1", "thread" };
+enum { CC_IRQ, CC_TASK, CC_FORK1, CC_THREAD, CC_PIN, CC_N };
+static const char *const cc_name[CC_N] = { "kthread-irq", "kthread-task", "fork1", "thread", "pin" };
 
 static struct cpu_cls {
     unsigned long long seen, inside, applied, refused, toofew, gate, cls, nomask, outside, last_errno, last_req, last_cur, cur_or, cur_and;
@@ -159,6 +159,68 @@ cpu_hook(int role, void *td, const char *name)
         CPU_ST(k->last_errno, (unsigned long long)(unsigned)rc);
     }
     return rc;
+}
+
+/* LKL_CTL_CPUSET (lkl_core_abi.h): the calling thread asks for a narrower set by a control call, because the console refuses a payload's own pthread_setaffinity_np / cpuset_setaffinity (EPERM;
+ * pf244: the Venus ring thread changed CPU 1800 times a second, half across the CCXs).  The same kernel call cpu_hook makes on a kthread, on the caller's own td and tid, with
+ * request = wanted & the thread's current set & the Game CPUs & what the CPU-mode gate lets it run on, so it never names a bit outside what the thread has (no EAGAIN from the parent set), a
+ * System-only CPU or a gated one, and it keeps the old set below the floor.  `want_user` and the results are USER numbering; LKL errno values (BSD numbers).  `set` 0 = only report, 1 = narrow (the floor is LKL_TARGET_GAME_CORES_MIN CPUs), 2 = narrow with a floor of one CPU (a short-lived probe thread). */
+int
+lkl_target_ps5_cpu_set_self(void *td, int set, unsigned long long want_user, unsigned long long *after_user, unsigned long long *allowed_user, unsigned *kerrno)
+{
+    struct cpu_cls *k = &cpu_c[CC_PIN];
+    unsigned long long cur, elig, allowed, req, mask[32];
+    unsigned i;
+    int rc;
+
+    *after_user = *allowed_user = 0;
+    *kerrno = 0;
+    if (!__atomic_load_n(&cpu_game, __ATOMIC_ACQUIRE))
+        return LKL_EPERM;                        /* PS5WL_CPUS=all: no native affinity action at all */
+    if (cpuset_set_fn == NULL)
+        return LKL_ENXIO;
+    CPU_ADD(k->seen);
+    cur = cpu_td_mask(td);
+    if (cur == 0) {
+        CPU_ADD(k->nomask);
+        return LKL_ENXIO;
+    }
+    CPU_ST(k->last_cur, cur);
+    (void)__atomic_fetch_or(&k->cur_or, cur, __ATOMIC_RELAXED);
+    (void)__atomic_fetch_and(&k->cur_and, cur, __ATOMIC_RELAXED);
+    *after_user = LKL_CPU_REV16(cur) & 0xffffull;
+    elig = cpu_gate_eligible(td);
+    if (elig == 0) {
+        CPU_ADD(k->cls);                         /* a CPU-mode class the gate model does not cover: never narrow it blind */
+        return LKL_EPERM;
+    }
+    allowed = cur & elig & (unsigned long long)LKL_TARGET_GAME_CORES_MASK;
+    *allowed_user = LKL_CPU_REV16(allowed) & 0xffffull;
+    if (!set)
+        return 0;
+    req = LKL_CPU_REV16(want_user & 0xffffull) & allowed;
+    CPU_ST(k->last_req, req);
+    if (cpu_mask_popcount16(req) < (set == 2 ? 1u : LKL_TARGET_GAME_CORES_MIN)) {
+        CPU_ADD(k->toofew);                      /* fewer runnable CPUs than the floor (or none): the old set stays */
+        return LKL_EINVAL;
+    }
+    if (req == cur) {
+        CPU_ADD(k->inside);                      /* already exactly that set: nothing to ask */
+        return 0;
+    }
+    for (i = 0; i < 32; i++)
+        mask[i] = 0;
+    mask[0] = req;
+    rc = cpuset_set_fn(*(const int *)(const void *)((const unsigned char *)td + PS5_TD_TID), mask);
+    if (rc != 0) {
+        CPU_ADD(k->refused);
+        CPU_ST(k->last_errno, (unsigned long long)(unsigned)rc);
+        *kerrno = (unsigned)rc;
+        return LKL_EAGAIN;
+    }
+    CPU_ADD(k->applied);
+    *after_user = LKL_CPU_REV16(cpu_td_mask(td)) & 0xffffull;
+    return 0;
 }
 
 void
