@@ -322,6 +322,9 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "inplace_stream_single_submit") == 0) RUN(test_inplace_stream_single_submit);
     if (only == NULL || strcmp(only, "unref_inplace_waits") == 0) RUN(test_unref_inplace_waits_for_server);
     if (only == NULL || strcmp(only, "retire_stage_timers") == 0) RUN(test_retire_stage_timers);
+    if (only == NULL || strcmp(only, "retire_snapshot_later_submits") == 0) RUN(test_retire_snapshot_later_submits);
+    if (only == NULL || strcmp(only, "retire_snapshot_unref_in_place") == 0) RUN(test_retire_snapshot_unref_in_place);
+    if (only == NULL || strcmp(only, "retire_snapshot_many_while_submitting") == 0) RUN(test_retire_snapshot_many_while_submitting);
     if (only == NULL || strcmp(only, "unref_destroy_create_overtake") == 0) RUN(test_unref_destroy_create_overtake);
     if (only == NULL || strcmp(only, "retirement_independent") == 0) RUN(test_retirement_independent);
     if (only != NULL && strcmp(only, "ctx_destroy_burst") == 0) RUN(test_ctx_destroy_burst);

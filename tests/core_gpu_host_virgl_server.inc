@@ -282,6 +282,59 @@ static void srv_retire_ref_locked(struct srv_res *ref)
     ref->used = 0;
 }
 
+/* Snapshot proofs (GET_PARAM 0x10A5 = 2): a REF / BACKING / OWNER proof waits for the work the stream had started when the request arrived (the nonce is retried unchanged), not for later work.
+ * The renderer keeps up with the stream unless the test holds it (S.gpu_hold); srv_gpu_retire_upto then retires work to a given count. */
+static int srv_proof_pending(struct srv_conn *c, const u32 *p)
+{
+    u64 nonce = p[2] | ((u64)p[3] << 32), work = __atomic_load_n(&c->work_seq, __ATOMIC_SEQ_CST);
+    int pending;
+
+    pthread_mutex_lock(&S.mu);
+    if (c->ret_nonce != nonce) {
+        c->ret_nonce = nonce;
+        c->ret_snap = work;
+    }
+    if (S.gpu_hold != c->id + 1)
+        c->retired_seq = work;
+    pending = c->retired_seq < c->ret_snap;
+    pthread_mutex_unlock(&S.mu);
+    return pending;
+}
+
+static struct srv_conn *srv_conn_by_id(int id);
+/* Test control of one stream's renderer: hold it (it retires nothing by itself), retire its work up to `seq` started spans, release it, and read how many spans it has started. */
+static void srv_gpu_hold(int conn)
+{
+    pthread_mutex_lock(&S.mu);
+    S.gpu_hold = conn + 1;
+    pthread_mutex_unlock(&S.mu);
+}
+
+static void srv_gpu_retire_upto(int conn, u64 seq)
+{
+    struct srv_conn *c;
+
+    pthread_mutex_lock(&S.mu);
+    c = srv_conn_by_id(conn);
+    if (c != NULL && seq > c->retired_seq)
+        c->retired_seq = seq;
+    pthread_mutex_unlock(&S.mu);
+}
+
+static void srv_gpu_release(void)
+{
+    pthread_mutex_lock(&S.mu);
+    S.gpu_hold = 0;
+    pthread_mutex_unlock(&S.mu);
+}
+
+static u64 srv_conn_work(int conn)
+{
+    struct srv_conn *c = srv_conn_by_id(conn);
+
+    return c != NULL ? __atomic_load_n(&c->work_seq, __ATOMIC_SEQ_CST) : 0;
+}
+
 static int srv_virgl_retire(struct srv_conn *c, const u32 *p, u32 n)
 {
     const unsigned count = sizeof(c->res) / sizeof(c->res[0]);
@@ -301,6 +354,8 @@ static int srv_virgl_retire(struct srv_conn *c, const u32 *p, u32 n)
         reply[0] = 2;
     } else if (fault == 2) {
         reply[3] ^= 1u;                    /* a forged/stale DONE does not release storage */
+    } else if (p[0] >= VT_RET_REF && p[0] <= VT_RET_OWNER && srv_proof_pending(c, p)) {
+        reply[0] = 1;                      /* the work started before the request has not retired */
     } else if (__atomic_load_n(&S.retire_hold_kind, __ATOMIC_RELAXED) == (int)p[0] &&
                (__atomic_load_n(&S.retire_hold_conn, __ATOMIC_RELAXED) == -1 ||
                 __atomic_load_n(&S.retire_hold_conn, __ATOMIC_RELAXED) == c->id)) {

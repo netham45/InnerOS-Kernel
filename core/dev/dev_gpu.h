@@ -366,7 +366,8 @@ enum { RET_ABANDON_NONE = 0, RET_ABANDON_QUARANTINED, RET_ABANDON_OWNER_LOST, RE
  * the VirGL anchor: [server id, full width/height, stride, offset, format,
  * crop x/y/w/h] -> [errno, N, handle lo/hi, 23 descriptor words]. */
 #define VT_CMD_SCANOUT_BLOB_EXPORT 0x111u
-/* Matched VirGL peers: GET_PARAM(0x10A5) must return [1, 1].
+/* Matched VirGL peers: GET_PARAM(0x10A5) must return [1, 2] (2: a proof waits for the renderer work the stream started before the request, not for work submitted after it;
+ * 1, the proof that chased the newest work, is refused: the core no longer holds a context's later commands behind a pending proof).
  * RESOURCE_RETIRE [kind, id, nonce_lo, nonce_hi] returns
  * [proof, kind, id, nonce_lo, nonce_hi]. PENDING is not an acknowledgment. */
 #define VT_PARAM_RETIRE_PROOF 0x10A5u
@@ -458,6 +459,8 @@ struct vt_conn {
 #endif
 };
 static inline int vt_fixed_active(const struct vt_conn *c) { return c->fixed.len != 0; }
+/* The ordered exchange in flight is a RESOURCE_RETIRE frame (a proof poll), not a submit status, sync wait or blob reply.  A pending proof between two polls owns nothing of the wire. */
+static inline int vt_fixed_retire(const struct vt_conn *c) { return c->fixed.len != 0 && c->fixed.tx[1] == VT_CMD_RESOURCE_RETIRE; }
 static inline int vt_fixed_writing(const struct vt_conn *c) { return c->fixed.sent < c->fixed.len; }
 #if LKL_TARGET_GPU_CTX_TRACE
 #define VT_CTX_TRACE_CMD(c, op) do { (c)->trace_cmd = (op); (c)->trace_error = 0; (c)->trace_phase = NULL; (c)->tx_cmds++; } while (0)

@@ -588,7 +588,10 @@ retire_io(struct gpu_dev *g, struct gpu_ctx *c, int e)
     if (e == 0) {
         struct gpu_res *r = j->ret_res;
 
-        vc->fixed.len = 0;
+        if (c != NULL)
+            vs_pending_clear(g, c);                      /* the frame is answered: jobs of the context are no longer deferred behind it */
+        else
+            vc->fixed.len = 0;
         if (status == VT_PROOF_PENDING) {
             u32 shift = lane->pending_replies < 3 ? lane->pending_replies++ : 3;
 
@@ -623,11 +626,13 @@ retire_io(struct gpu_dev *g, struct gpu_ctx *c, int e)
         VT_TRACE_FAIL(vc, "event/retirement-proof", e);
         GPU_IO_ERR(g);
         if (c != NULL)
+            vs_pending_clear(g, c);
+        if (c != NULL)
             ctx_lose(g, c, GL_RETIRE_PROOF);
         else
             virgl_anchor_drop(g);
     } else if (!vt_fixed_active(vc)) {
-        if (c != NULL && lane->job == NULL && lane->kind != VT_RET_CLOSE)
+        if (c != NULL && lane->kind != VT_RET_CLOSE)         /* the wire is free again, also between two polls of a pending proof: the deferred jobs of the context run */
             ctx_reply_resumed(g, c);
         if (c == NULL)
             retire_replay_anchor(g);
@@ -668,7 +673,21 @@ retire_send(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c,
     GPU_PF_DO(vc->pf_job = j->pf_id);
     e = vt_retire_start(g, vc, lane->kind, lane->id, lane->nonce, j->ret_deadline);
     GPU_PF_DO(vc->pf_job = 0);
+    if (e == 0 && c != NULL && vt_fixed_active(vc))
+        vs_pending_set(g, c);                            /* a frame in flight on a context's wire: its other jobs wait in the context's queue, like behind a pending submit status */
     retire_io(g, c, e);
+}
+
+/* The wire of a context became idle with a proof still pending: send the next poll now when it is due, so a context that keeps submitting cannot keep the wire from its proof. */
+static void
+retire_poke(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    struct gpu_retire_lane *lane = &c->retire;
+    u32 budget = 1;
+
+    if (c->state != GC_LIVE || lane->job == NULL || lane->kind == VT_RET_CLOSE || vt_fixed_active(&c->c))
+        return;
+    retire_send(g, lane->job, c, lane->kind, lane->id, gpu_now_ms(), &budget);
 }
 
 static void
@@ -1116,6 +1135,18 @@ retire_queue_uses(struct gpu_dev *g, const struct gpu_job *head, const struct gp
     return 0;
 }
 
+/* A retirement whose proof asks only for the renderer work its stream started before the request (gpud capability 2): importer detach, final release and backing detach of a plain
+ * VirGL 3D resource.  The context's later commands do not wait for it: a command that names the resource waits (r->retiring), and the context's own destroy follows its retirements.
+ * Blob resources and context closes keep the old order (their commands park behind the retirement). */
+static int
+retire_snapshot_job(const struct gpu_job *q)
+{
+    const struct gpu_res *qr = q->ret_res;
+
+    return (q->ret_kind == VT_RET_REF || q->ret_kind == VT_RET_OWNER || q->ret_kind == VT_RET_BACKING) &&
+           qr != NULL && qr->kind == GRK_3D && !qr->virgl_blob;
+}
+
 static int
 retire_depends(struct gpu_dev *g, struct gpu_job *j)
 {
@@ -1126,19 +1157,27 @@ retire_depends(struct gpu_dev *g, struct gpu_job *j)
 
     if (r != NULL && r->retiring != NULL)
         dep = r->retiring;
-    if (c != NULL && c->retire.job != NULL)
+    if (c != NULL && c->retire.job != NULL &&
+        (!retire_snapshot_job(c->retire.job) || j->hdr.type == VGPU_CMD_CTX_DESTROY))
         dep = c->retire.job;
     for (q = g->retire_head; dep == NULL && q != NULL; q = q->ret_next) {
         const struct gpu_res *qr = q->ret_res;
 
         if (q->ret_failed && q->ret_ops == 0)
             continue;                                /* held for good: only a job that names its resource waits (r->retiring above), never the rest of the context */
-        if ((c != NULL && q->hdr.ctx_id == c->id && q->order < j->order) ||
-            (c != NULL && qr != NULL && res_has_import(qr, ctx_slot(g, c)) &&
-             (j->hdr.type == VGPU_CMD_SUBMIT_3D || j->hdr.type == VGPU_CMD_CTX_DESTROY)) ||
-            (qr != NULL && qr->virgl_blob && c != NULL &&
-             (j->hdr.type == VGPU_CMD_SUBMIT_3D || j->hdr.type == VGPU_CMD_CTX_DESTROY) &&
-             qr->ctx_slot == ctx_slot(g, c) && qr->ctx_gen == c->gen)) {
+        int hit;
+
+        if (retire_snapshot_job(q))
+            hit = j->hdr.type == VGPU_CMD_CTX_DESTROY && c != NULL &&
+                  (q->hdr.ctx_id == c->id || res_has_import(qr, ctx_slot(g, c)));
+        else
+            hit = (c != NULL && q->hdr.ctx_id == c->id && q->order < j->order) ||
+                  (c != NULL && qr != NULL && res_has_import(qr, ctx_slot(g, c)) &&
+                   (j->hdr.type == VGPU_CMD_SUBMIT_3D || j->hdr.type == VGPU_CMD_CTX_DESTROY)) ||
+                  (qr != NULL && qr->virgl_blob && c != NULL &&
+                   (j->hdr.type == VGPU_CMD_SUBMIT_3D || j->hdr.type == VGPU_CMD_CTX_DESTROY) &&
+                   qr->ctx_slot == ctx_slot(g, c) && qr->ctx_gen == c->gen);
+        if (hit) {
             dep = q;
         } else if (rid != 0 && retire_queue_uses(g, q->ret_head, j, rid, r)) {
             dep = q;

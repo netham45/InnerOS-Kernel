@@ -4084,8 +4084,8 @@ static void test_unref_inplace_waits_for_server(void)
     check_baseline("unref-inplace-waits");
 }
 
-/* The retire stage timers (`ps5: gpu retire` / `retire-park`): an UNREF whose first importer proof is answered 300 ms late is one OWNER retirement whose total and proof time are
- * that long and whose first proof frame went out at once (lane), and a SUBMIT_3D of an importing context that arrives meanwhile is parked behind it for about as long. */
+/* The retire stage timers (`ps5: gpu retire`): an UNREF whose first importer proof is answered 300 ms late is one OWNER retirement whose total and proof time are that long and whose first
+ * proof frame went out at once (lane); the park counters (`retire-park`) stay empty for a SUBMIT_3D of an importing context, which no longer parks behind a snapshot proof. */
 static void test_retire_stage_timers(void)
 {
     enum { W = 16, H = 8, BYTES = W * H * 4, ID = 7801 };
@@ -4119,11 +4119,162 @@ static void test_retire_stage_timers(void)
     CHECK(gpu_retire_stat(VT_RET_OWNER, 3) >= 250);             /* the first frame went out at once: the wait is proof time ... */
     CHECK(gpu_retire_stat(VT_RET_OWNER, 2) < gpu_retire_stat(VT_RET_OWNER, 3));  /* ... not lane time */
     CHECK(gpu_retire_stat(VT_RET_OWNER, 4) >= 1);               /* sends */
-    CHECK(gpu_retire_park_stat(0, VT_RET_OWNER, 0) >= 1);       /* the submit waited behind the OWNER retirement */
-    CHECK(gpu_retire_park_stat(0, VT_RET_OWNER, 1) >= 200);
+    CHECK(gpu_retire_park_stat(0, VT_RET_OWNER, 0) == 0);       /* the submit did not park behind the OWNER retirement */
     CHECK(c_ctx_destroy(41) == VR_OK && c_ctx_destroy(42) == VR_OK);
     gpu_down();
     check_baseline("retire-stage-timers");
+}
+
+static struct vreq c_res_post(u32 type, u32 ctx, u32 res)
+{
+    struct { struct vh h; u32 a, b; } c;
+
+    mkh(&c.h, type, 0, 0, ctx, 0);
+    c.a = res;
+    c.b = 0;
+    return vg_post(&c, sizeof(c), NULL, 0, 24);
+}
+
+static void snapshot_up(struct gcfg *gc)
+{
+    gc->flags = LKL_GPU_F_VIRGL;
+    srv_reset();
+    __atomic_store_n(&gpu_staging, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.fence_auto, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(gc) == 0);
+}
+
+/* Snapshot proofs: the proof of an importer detach waits for the renderer work the context's stream had started when the request arrived, and for no later work; the context's later submits are
+ * not held behind it (the stream's renderer is held by the test, so the proof stays PENDING while the submits are answered). */
+static void test_retire_snapshot_later_submits(void)
+{
+    enum { W = 16, H = 8, BYTES = W * H * 4, ID = 7810 };
+    struct gcfg gc = GC_DEFAULT;
+    struct vreq sub1, sub2, detach;
+    const struct srv_log *at;
+    u32 used, nop = 0;
+    u8 *backing;
+    int conn, present;
+
+    snapshot_up(&gc);
+    backing = ram_alloc(BYTES, 4096);
+    CHECK(c_ctx_create(41, 2) == VR_OK && c_ctx_create(42, 2) == VR_OK);
+    CHECK(virgl_create(ID, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 41, ID) == VR_OK && c_res(VC_ATTACH, 42, ID) == VR_OK);
+    CHECK(sc_attach(ID, backing, BYTES, NULL, 0) == VR_OK);
+    at = srv_nth(-1, 0x101, 0);
+    conn = at != NULL ? at->conn : -1;
+    srv_gpu_hold(conn);
+    sub1 = c_submit_post(41, 0, VF_FENCE | VF_RING, 301, &nop, 4, 4, 1);
+    CHECK(vg_wait(&sub1, &used, 2000) == 0 && resp_type(&sub1) == VR_OK);
+    CHECK(srv_conn_work(conn) == 1);
+    detach = c_res_post(VC_DETACH, 41, ID);
+    CHECK(srv_wait_count(conn, 0x110, 1, 2000));                          /* the proof is asked and the span before it has not retired */
+    CHECK(!vq_done(0, detach.head));
+    sub2 = c_submit_post(41, 0, VF_FENCE | VF_RING, 302, &nop, 4, 4, 1);
+    CHECK(vg_wait(&sub2, &used, 2000) == 0 && resp_type(&sub2) == VR_OK); /* a later submit of the context is not held behind the proof */
+    CHECK(srv_conn_work(conn) == 2 && !vq_done(0, detach.head));
+    srv_gpu_retire_upto(conn, 1);                                         /* only the span before the request retires: the proof must not wait for the later one */
+    CHECK(vg_wait(&detach, &used, 3000) == 0 && resp_type(&detach) == VR_OK);
+    CHECK(c_res(VC_UNREF, 0, ID) == VR_OK);                               /* ctx 42 still imports it: its (idle) proof, then the owner's */
+    pthread_mutex_lock(&S.mu);
+    present = srv_virgl_find_locked(ID) != NULL;
+    pthread_mutex_unlock(&S.mu);
+    CHECK(!present);
+    srv_gpu_release();
+    CHECK(c_ctx_destroy(41) == VR_OK && c_ctx_destroy(42) == VR_OK);
+    gpu_down();
+    check_baseline("retire-snapshot-later-submits");
+}
+
+/* An UNREF of a resource whose pages the renderer reads in place (a guest-RAM alias): the importing context's stream still has work the renderer has not retired.  The guest is not answered, and the
+ * server keeps the resource and its backing, until that work retires; only then may the guest's pages be reused. */
+static void test_retire_snapshot_unref_in_place(void)
+{
+    enum { W = 16, H = 8, BYTES = W * H * 4, ID = 7820 };
+    struct gcfg gc = GC_DEFAULT;
+    struct vreq sub, unref;
+    const struct srv_log *at;
+    u32 used, nop = 0;
+    u8 *backing;
+    int conn, present = 1, i;
+
+    snapshot_up(&gc);
+    backing = ram_alloc(BYTES, 4096);
+    CHECK(c_ctx_create(41, 2) == VR_OK);
+    CHECK(virgl_create(ID, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 41, ID) == VR_OK);
+    CHECK(sc_attach(ID, backing, BYTES, NULL, 0) == VR_OK);
+    at = srv_nth(-1, 0x101, 0);
+    conn = at != NULL ? at->conn : -1;
+    srv_gpu_hold(conn);
+    sub = c_submit_post(41, 0, VF_FENCE | VF_RING, 311, &nop, 4, 4, 1);                  /* the renderer is still reading the alias */
+    CHECK(vg_wait(&sub, &used, 2000) == 0 && resp_type(&sub) == VR_OK);
+    unref = c_res_post(VC_UNREF, 0, ID);
+    CHECK(srv_wait_count(conn, 0x110, 1, 2000));
+    for (i = 0; i < 20; i++) {
+        pthread_mutex_lock(&S.mu);
+        present = srv_virgl_find_locked(ID) != NULL;
+        pthread_mutex_unlock(&S.mu);
+        CHECK(present && !vq_done(0, unref.head));                                        /* not released, not answered */
+        sleep_ms(10);
+    }
+    srv_gpu_retire_upto(conn, 1);
+    CHECK(vg_wait(&unref, &used, 3000) == 0 && resp_type(&unref) == VR_OK);
+    pthread_mutex_lock(&S.mu);
+    present = srv_virgl_find_locked(ID) != NULL;
+    pthread_mutex_unlock(&S.mu);
+    CHECK(!present);
+    memset(backing, 0xa5, BYTES);                                                         /* the pages come back only now */
+    srv_gpu_release();
+    CHECK(c_ctx_destroy(41) == VR_OK);
+    gpu_down();
+    check_baseline("retire-snapshot-unref-in-place");
+}
+
+/* Many detaches while the stream keeps submitting: the proofs go through the context's one lane, each waits for the work started before its own request, the submits are all answered meanwhile,
+ * and everything completes once the renderer catches up (nothing starves behind the stream). */
+static void test_retire_snapshot_many_while_submitting(void)
+{
+    enum { N = 8, M = 20, W = 16, H = 8, BYTES = W * H * 4, BASE = 7830 };
+    struct gcfg gc = GC_DEFAULT;
+    struct vreq sub, det[N];
+    const struct srv_log *at;
+    u32 used, nop = 0, i;
+    int conn;
+
+    snapshot_up(&gc);
+    CHECK(c_ctx_create(41, 2) == VR_OK);
+    for (i = 0; i < N; i++)
+        CHECK(virgl_create(BASE + i, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 41, BASE + i) == VR_OK);
+    at = srv_nth(-1, 0x101, 0);
+    conn = at != NULL ? at->conn : -1;
+    srv_gpu_hold(conn);
+    sub = c_submit_post(41, 0, VF_FENCE | VF_RING, 321, &nop, 4, 4, 1);
+    CHECK(vg_wait(&sub, &used, 2000) == 0 && resp_type(&sub) == VR_OK);
+    for (i = 0; i < N; i++)
+        det[i] = c_res_post(VC_DETACH, 41, BASE + i);
+    CHECK(srv_wait_count(conn, 0x110, 1, 2000));
+    for (i = 0; i < M; i++) {                                                             /* the stream keeps submitting */
+        sub = c_submit_post(41, 0, VF_FENCE | VF_RING, 400 + i, &nop, 4, 4, 1);
+        CHECK(vg_wait(&sub, &used, 2000) == 0 && resp_type(&sub) == VR_OK);
+    }
+    CHECK(srv_conn_work(conn) == 1 + M);
+    for (i = 0; i < N; i++)
+        CHECK(!vq_done(0, det[i].head));
+    srv_gpu_retire_upto(conn, 1);                                                         /* the first proof's snapshot (the one span before it) retires ... */
+    CHECK(vg_wait(&det[0], &used, 3000) == 0 && resp_type(&det[0]) == VR_OK);
+    sleep_ms(100);
+    CHECK(!vq_done(0, det[1].head));                                                      /* ... the next one asked later, so it also needs the spans started since */
+    srv_gpu_retire_upto(conn, 1 + M);
+    for (i = 1; i < N; i++)
+        CHECK(vg_wait(&det[i], &used, 3000) == 0 && resp_type(&det[i]) == VR_OK);
+    srv_gpu_release();
+    for (i = 0; i < N; i++)
+        CHECK(c_res(VC_UNREF, 0, BASE + i) == VR_OK);
+    CHECK(c_ctx_destroy(41) == VR_OK);
+    gpu_down();
+    check_baseline("retire-snapshot-many");
 }
 
 static void test_retirement_independent(void)

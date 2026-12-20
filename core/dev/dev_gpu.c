@@ -1718,6 +1718,7 @@ static struct gpu_res *res_find(struct gpu_dev *g, u32 id);
 static void virgl_attach_finish(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c, struct gpu_res *r, int e, u32 status);
 static void retire_connection_lost(struct gpu_dev *g, struct gpu_ctx *c);
 static void retire_resume(struct gpu_dev *g);
+static void retire_poke(struct gpu_dev *g, struct gpu_ctx *c);
 static void retire_start_job(struct gpu_dev *g, struct gpu_job *j, struct gpu_res *r,
                              struct gpu_ctx *c, u32 kind);
 
@@ -2719,8 +2720,11 @@ ctx_reply_resumed(struct gpu_dev *g, struct gpu_ctx *c)
             ctx_lose(g, c, gpu_lost_from_errno(e, GL_WIRE_IO));
         }
     }
-    if (!vt_fixed_active(&c->c))
-        ctx_replay_deferred(g, c);
+    if (!vt_fixed_active(&c->c)) {
+        retire_poke(g, c);                      /* a pending proof gets the idle wire before the deferred jobs take it */
+        if (!vt_fixed_active(&c->c))
+            ctx_replay_deferred(g, c);
+    }
 }
 
 static void
@@ -2930,7 +2934,7 @@ lifetime_dependency(struct gpu_dev *g, const struct gpu_job *j)
         struct gpu_ctx *q = &g->ctx[i];
         const struct gpu_job *dj;
 
-        if (q->state != GC_LIVE || q->retire.job != NULL || !vt_fixed_active(&q->c))
+        if (q->state != GC_LIVE || vt_fixed_retire(&q->c) || !vt_fixed_active(&q->c))
             continue;
         if (q->vs.job != NULL && q->vs.job->order < j->order &&
             (all || (x != NULL ? q == x : res_has_import(r, i) || (r->kind == GRK_BLOB && r->ctx_slot == i))))
@@ -3022,7 +3026,7 @@ ctx_settle_status(struct gpu_dev *g, struct vt_conn *vc)
 
     /* Resource and context dependencies are parked by the reactor.
      * Do not drain a potentially slow reply on the main worker. */
-    if (c->blob.job != NULL || c->pending_wait_ring != 0 || c->c.fixed.tx[1] == VT_CMD_SYNC_CREATE)
+    if (c->blob.job != NULL || c->pending_wait_ring != 0 || c->c.fixed.tx[1] == VT_CMD_SYNC_CREATE || vt_fixed_retire(&c->c))
         return GB_EPROTO;
 
     GPU_AS_NOTE(g, drained);
@@ -3310,7 +3314,7 @@ vs_deadline_scan(struct gpu_dev *g)
         struct gpu_ctx *c = &g->ctx[i];
         u64 deadline;
 
-        if (c->state != GC_LIVE || c->retire.job != NULL || !vt_fixed_active(&c->c))
+        if (c->state != GC_LIVE || vt_fixed_retire(&c->c) || !vt_fixed_active(&c->c))
             continue;
         /* A trace checkpoint only wakes the reactor to emit diagnostics.
          * It is not the wire deadline, even if this worker woke late. */
@@ -3965,7 +3969,7 @@ flush_hold_ctx(struct gpu_dev *g, struct gpu_job *j)
         struct gpu_job *dj;
         u64 attaching[GPU_CTX_TABLE / 64u] = {0};
 
-        if (q->state != GC_LIVE || q->retire.job != NULL || !vt_fixed_active(&q->c))
+        if (q->state != GC_LIVE || vt_fixed_retire(&q->c) || !vt_fixed_active(&q->c))
             continue;
         if (q->vs.job != NULL && res_has_import(r, slot))
             return q;
@@ -4172,7 +4176,7 @@ recheck:
                     s = w * 64u + (u32)__builtin_ctzll(m);
                     m &= m - 1;
                     peer = &g->ctx[s];
-                    if (peer->state != GC_LIVE || peer->retire.job != NULL || !vt_fixed_active(&peer->c) || peer->capset_id == GPU_CAPSET_ID)
+                    if (peer->state != GC_LIVE || vt_fixed_retire(&peer->c) || !vt_fixed_active(&peer->c) || peer->capset_id == GPU_CAPSET_ID)
                         continue;
                     GPU_PF_WAIT(j, gpu_pf_fixed_reason(peer, GPF_WAIT_PEER_STATUS), peer->id);
                     ctx_park_job(g, peer, j);
@@ -4318,7 +4322,7 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
                            0
 #endif
         );
-        if (r->head != NULL && (c->retire.job != NULL || vt_fixed_active(&c->c))) {
+        if (r->head != NULL && vt_fixed_active(&c->c)) {
             GPU_PF_DO(gpu_pf_rewait_start(c, ring));
             c->rewait_rings |= 1ull << ring;        /* the next SYNC_WAIT shares the owned socket */
             return;
@@ -4347,7 +4351,7 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
         }
         c->watch_armed = 0;                         /* one-shot: consumed */
         if (vt_fixed_active(&c->c)) {
-            if (c->retire.job != NULL) {
+            if (vt_fixed_retire(&c->c)) {
                 retire_io(g, c, broken || (eof && (op == LKL_KQ_ADD_WRITE_ONESHOT || ev->data <= 0))
                           ? GB_ECONNRESET : 0);
                 return;

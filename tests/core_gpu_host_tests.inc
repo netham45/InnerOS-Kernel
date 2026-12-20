@@ -13,6 +13,7 @@ static void srv_reset(void)
     S.nconns = 0;
     S.rb_arrived = S.rb_released = 0;
     S.fake_draw_id = S.fake_draw_color = 0;
+    S.gpu_hold = 0;
     memset(S.scanout_alias, 0, sizeof(S.scanout_alias));
     pthread_mutex_unlock(&S.mu);
     srv_misbehave(0, 0, 0);

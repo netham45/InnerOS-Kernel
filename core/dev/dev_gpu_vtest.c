@@ -1043,10 +1043,10 @@ vt_probe_retirement(struct gpu_dev *g, struct vt_conn *c)
         e = GB_EPROTO;
     if (e == 0)
         e = vt_recv(g, c, r, sizeof(r));
-    if (e == 0 && r[0] == 1 && r[1] == 1)
+    if (e == 0 && r[0] == 1 && r[1] == 2)
         return 0;
     if (e != GB_ECANCELED)
-        lkl_printf("ps5: gpu BOOT VirGL retirement proof capability 0x10a5 missing or invalid (err=%d); matched gpud required\n", e);
+        lkl_printf("ps5: gpu BOOT VirGL retirement proof capability 0x10a5 missing or not version 2 (err=%d); matched gpud required\n", e);
     return e == GB_ECANCELED ? e : GB_EPROTO;
 }
 
