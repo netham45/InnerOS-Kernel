@@ -198,8 +198,8 @@ static void test_session_config(const char *dir, const char *img)
     assert(ps5wl_session_guest_ram_bytes(1024, &ram_bytes) == 0 && ram_bytes == boot_seen.ram_bytes);
     assert(unsetenv("PS5WL_LKL_PART") == 0);
 
-    /* Disk images open O_DIRECT (a filesystem that refuses it falls back to buffered and says so); `io.direct=0` and PS5WL_DISK_DIRECT=0 turn it off.  A swap disk adds zswap.enabled=0 (zswap is off by default) and sysctl.vm.page-cluster=5 (swap-in read-ahead) and virtio_blk.read_ahead_kb=128 (disk read-ahead) to the command line and nothing else. */
-    assert(strstr(cmdline_seen, " zswap.enabled=0") && strstr(cmdline_seen, " sysctl.vm.page-cluster=5") && strstr(cmdline_seen, " virtio_blk.read_ahead_kb=128") && !strstr(cmdline_seen, "sysctl.vm.page-cluster=5 sysctl"));
+    /* Disk images open O_DIRECT (a filesystem that refuses it falls back to buffered and says so); `io.direct=0` and PS5WL_DISK_DIRECT=0 turn it off.  A swap disk adds zswap.enabled=0 (zswap is off by default) and sysctl.vm.page-cluster=5 (swap-in read-ahead) to the command line and nothing else. */
+    assert(strstr(cmdline_seen, " zswap.enabled=0") && strstr(cmdline_seen, " sysctl.vm.page-cluster=5") && !strstr(cmdline_seen, "read_ahead_kb") && !strstr(cmdline_seen, "sysctl.vm.page-cluster=5 sysctl"));
     assert(((disk_fl_seen[0] & O_DIRECT) != 0 && ((disk_fl_seen[1] & O_DIRECT) != 0)) || direct_refused > 0);
     for (unsigned variant = 1; variant < 3; variant++) {
         f = fopen(cfg, "w"); assert(f);
@@ -261,7 +261,7 @@ static void test_session_config(const char *dir, const char *img)
         if (variant == 1) assert(unsetenv("PS5WL_PAGE_CLUSTER") == 0);
     }
 
-    /* disk read-ahead: virtio_blk.read_ahead_kb=128 with a swap disk, PS5WL_READ_AHEAD_KB=N overrides it, the operator's own read_ahead_kb wins, nothing without a swap disk */
+    /* disk read-ahead is opt-in: nothing by default, virtio_blk.read_ahead_kb=N with a swap disk when PS5WL_READ_AHEAD_KB=N is set, the operator's own read_ahead_kb wins, nothing without a swap disk */
     for (unsigned variant = 0; variant < 4; variant++) {
         f = fopen(cfg, "w"); assert(f);
         if (variant == 3)
@@ -270,14 +270,14 @@ static void test_session_config(const char *dir, const char *img)
             fprintf(f, "disk.0=%s:swap\ndisk.1=%s:grow\nroot.disk=1\nroot.part=1\nsock.dir=%s\n%s", images[0], img, dir,
                     variant == 2 ? "cmdline.extra=virtio_blk.read_ahead_kb=512\n" : "");
         assert(fclose(f) == 0);
-        if (variant == 1) assert(setenv("PS5WL_READ_AHEAD_KB", "32", 1) == 0);
+        if (variant == 1 || variant == 2 || variant == 3) assert(setenv("PS5WL_READ_AHEAD_KB", "128", 1) == 0);
         nops = 0;
         assert(ps5wl_session_boot_core(variant == 3 ? 0 : 1024) == 0 && nops == 2);
-        if (variant == 0) assert(strstr(cmdline_seen, " virtio_blk.read_ahead_kb=128") && !strstr(cmdline_seen, "read_ahead_kb=32"));
-        if (variant == 1) assert(strstr(cmdline_seen, " virtio_blk.read_ahead_kb=32") && !strstr(cmdline_seen, "read_ahead_kb=128"));
-        if (variant == 2) assert(strstr(cmdline_seen, "virtio_blk.read_ahead_kb=512") && !strstr(cmdline_seen, "read_ahead_kb=128") && !strstr(cmdline_seen, "read_ahead_kb=32"));
+        if (variant == 0) assert(!strstr(cmdline_seen, "read_ahead_kb"));
+        if (variant == 1) assert(strstr(cmdline_seen, " virtio_blk.read_ahead_kb=128") && !strstr(cmdline_seen, "read_ahead_kb=32"));
+        if (variant == 2) assert(strstr(cmdline_seen, "virtio_blk.read_ahead_kb=512") && !strstr(cmdline_seen, "read_ahead_kb=128"));
         if (variant == 3) assert(!strstr(cmdline_seen, "read_ahead_kb"));
-        if (variant == 1) assert(unsetenv("PS5WL_READ_AHEAD_KB") == 0);
+        if (variant >= 1) assert(unsetenv("PS5WL_READ_AHEAD_KB") == 0);
     }
 
     f = fopen(cfg, "w"); assert(f);

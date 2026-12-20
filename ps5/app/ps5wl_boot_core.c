@@ -723,14 +723,15 @@ static unsigned swap_page_cluster(void)
     return v > 8 ? 8 : v;
 }
 
-/* Disk read-ahead: the window of every virtio-blk disk (the overlay's `virtio_blk.read_ahead_kb`, 32 KiB until now: it was tuned on a VM whose disk answers in microseconds).  The console's host read takes
- * 0.5-0.8 ms for anything up to 256 KiB (the BL4 / HL2 `blk.rd<=256k` histograms: 0.69-0.80 ms, 0.59-0.74 ms for <= 16 KiB, 1.4-1.6 ms above 256 KiB) whatever its size, so a sequential read()
- * is latency-bound: with the host read modelled at that cost (docs/PS5_LOAD_ATTRIBUTION.md) a buffered sequential read ran 91 / 137 / 241 / 393 MB/s at 32 / 64 / 128 / 256 KiB.  128 KiB is
- * the kernel's own default and keeps the read-around of a random mapped file small (the kernel stops reading around a file after 100 net misses).  A swap-disk guest gets
- * `virtio_blk.read_ahead_kb=128`; PS5WL_READ_AHEAD_KB=N overrides it (32 = the old value) and a `read_ahead_kb` in cmdline.extra wins over both. */
+/* Disk read-ahead, OPT-IN: the overlay's `virtio_blk.read_ahead_kb` stays at its default (32 KiB, tuned by the thrash probe on a VM whose disk answers in microseconds: 17.4 s against 48.5 s at 128 for a
+ * squeezed mapped workload).  The console's host read costs the same (0.5-0.8 ms) from 4 KiB to 256 KiB, and in the VM with that cost modelled a buffered sequential read ran 91 / 137 / 241 / 393 MB/s at
+ * 32 / 64 / 128 / 256 KiB (docs/PS5_LOAD_ATTRIBUTION.md), but nothing measured the squeezed mapped case with the latency, and the HL2 log does not show a reader limited to 32 KiB, so it is not the
+ * default.  PS5WL_READ_AHEAD_KB=N on a swap-disk guest adds `virtio_blk.read_ahead_kb=N`; a `read_ahead_kb` in cmdline.extra wins. */
 static int read_ahead_wanted(void)
 {
     if (config.cmdline_extra && strstr(config.cmdline_extra, "read_ahead_kb"))
+        return 0;
+    if (getenv("PS5WL_READ_AHEAD_KB") == NULL)
         return 0;
     for (unsigned i = 0; i < LKL_BOOT_MAX_DISKS; i++)
         if (config.disk[i].flags & LKL_BOOT_F_DISK_SWAP)
@@ -740,7 +741,7 @@ static int read_ahead_wanted(void)
 
 static unsigned read_ahead_kb(void)
 {
-    unsigned v = (unsigned)env_uint("PS5WL_READ_AHEAD_KB", 128);
+    unsigned v = (unsigned)env_uint("PS5WL_READ_AHEAD_KB", 32);
 
     return v > 4096 ? 4096 : v;
 }

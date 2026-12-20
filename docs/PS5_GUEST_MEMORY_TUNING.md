@@ -50,7 +50,7 @@ again; the three stay available as `cmdline.extra` settings, and the `thrash_pro
 
 ## What is set, and where
 
-* **Superseded for swap-disk guests (docs/PS5_LOAD_ATTRIBUTION.md): the BOOT command line now sets `virtio_blk.read_ahead_kb=128`** (the console's host read costs the same up to 256 KiB, so 32 KiB left sequential loads at a third of the speed); `32` stays available as `PS5WL_READ_AHEAD_KB=32` / `cmdline.extra`.
+* docs/PS5_LOAD_ATTRIBUTION.md: with the console's host read cost modelled (the same 0.5-0.8 ms from 4 KiB to 256 KiB) a sequential `read()` runs 91 / 241 MB/s at 32 / 128 KiB, but the squeezed mapped case was not re-measured with that latency, so 32 stays the default; `PS5WL_READ_AHEAD_KB=N` (swap-disk guests) or `cmdline.extra` opts in.
 * `virtio_blk.read_ahead_kb=32` (module parameter, default 32; the overlay `kernel/drivers/block/virtio_blk.c` sets the disk's `bdi->ra_pages` after `device_add_disk`; 0 keeps the block
   layer's default; a write to `/sys/block/vdX/queue/read_ahead_kb` still overrides it).  The guest's mapped paks fault at random: each fault read 32 pages.  Needs a kernel build.
 * Nothing else: `vm.swappiness` (60), `vm.page-cluster` (3), `vm.watermark_scale_factor` (10), `zswap.max_pool_percent` (20), `zswap.shrinker_enabled` (N), `zswap.compressor` (zstd) stay at the kernel's values.

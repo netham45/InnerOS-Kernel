@@ -41,13 +41,10 @@ guest.  With the disk accounting for 20-30 % of the HL2 load windows and the gue
 
 ## Change
 
-`ps5wl_boot_core.c`: a swap-disk guest gets **`virtio_blk.read_ahead_kb=128`** on the BOOT command line (it was 32, set on a VM whose disk answered in microseconds; 128 is the kernel's own default).  Kill
-switches: `PS5WL_READ_AHEAD_KB=32` or `read_ahead_kb` in `cmdline.extra` (which wins).  VM effect on a latency-bound sequential read: 91 -> 241 MB/s (2.7x) at 64 KiB calls, 67 -> 230 (3.4x) at 4 KiB; a 1.47 GB
-HL2 read volume at the observed ~30-90 MB/s would take 16-50 s, at 240 MB/s ~6 s.  Host test: `tests/ps5_boot_recipe_host.c` (three variants, three mutants fail it).
-
-**Trade-off, stated plainly:** `docs/PS5_GUEST_MEMORY_TUNING.md` found 32 KiB 2.8x faster than 128 KiB for a squeezed *mapped random + streaming* workload in a VM with a free disk.  With the console's read latency
-a larger window is worth 2.7-3.4x on every sequential read, and the kernel's miss counter limits what a random mapped file wastes, but BL4 (mapped paks, squeezed guest) has not been re-measured with it.  If BL4 loads
-get worse, `virtio_blk.read_ahead_kb=32` in `cmdline.extra` restores the old behaviour.
+`ps5wl_boot_core.c`: read-ahead is **opt-in only**, default unchanged (32 KiB): `PS5WL_READ_AHEAD_KB=N` adds `virtio_blk.read_ahead_kb=N` for a swap-disk guest and a `read_ahead_kb` in `cmdline.extra` wins.
+It was first made 128 by default and reverted: the HL2 log does not show a reader limited to 32 KiB (the 1930 s load read 428 MB through ~2.6 k host reads, ~160 KiB each), and the squeezed mapped case that
+`docs/PS5_GUEST_MEMORY_TUNING.md` measured (17.4 s at 32 against 48.5 s at 128, on a VM with a free disk) was not re-measured with the console's latency.  What the model does show is only that a plain
+sequential `read()` is latency-bound: 91 / 241 MB/s at 32 / 128 KiB.  Host test: `tests/ps5_boot_recipe_host.c` (opt-in variants).
 
 ## Not done / next
 
