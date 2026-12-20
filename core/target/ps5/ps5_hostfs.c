@@ -32,6 +32,7 @@
 #include "lkl_host_backend.h"
 #include "lkl_host_fs.h"
 #include "lkl_host_exec.h"
+#include "hf_dirstream.h"
 #include "lkl_hexec_probe.h"
 #include "ps5_fw.h"
 #include "ps5_hostfs.h"
@@ -174,9 +175,6 @@ struct fb_stat11 {                              /* struct stat of FreeBSD 11 / S
 _Static_assert(sizeof(struct fb_stat11) == 120, "struct stat");
 _Static_assert(__builtin_offsetof(struct fb_stat11, st_size) == 0x48 && __builtin_offsetof(struct fb_stat11, st_blksize) == 0x58 &&
                __builtin_offsetof(struct fb_stat11, mtim) == 0x28 && __builtin_offsetof(struct fb_stat11, st_rdev) == 0x14, "vn_stat stores");
-
-struct fb_dirent11 { u32 d_fileno; u16 d_reclen; u8 d_type, d_namlen; char d_name[]; };
-#define FB_DT_WHT 14
 
 static int hf_stat(void *td, const char *path, struct lkl_hfs_stat *o)
 {
@@ -358,30 +356,23 @@ static void hf_note_fd(void *td, int fd, const char *path, u32 count)
     (void)lki->fdrop(fp, td);
 }
 
-static int hf_readdir(void *td, const char *path, u64 first, void *out, u32 len, u32 *count, u32 *used, u32 *eof)
+/* One read of the open directory: the next chunk of dirents.  The descriptor's offset is the stream position (getdirentries advances it by the filesystem's own cookies, so entries are
+ * neither repeated nor skipped however large the directory). */
+static int hfd_open(void *td, const char *path, int *fd)
 {
-    char *buf;
-    u64 index = 0;
-    u32 n = 0, off = 0;
-    int fd, e, full = 0;
-    u32 ci = 0;
-
-    *count = *used = *eof = 0;
     if (raw.getdirentries == NULL)
         return E_NOSYS;
-    e = hf_open_fd(td, path, FB_O_RDONLY | FB_O_DIRECTORY, 0, &fd);
-    if (e)
-        return e;
-    buf = lki->malloc(HF_DIRBUF, lki->m_lkl, M_WAITOK_FLAG);
-    if (buf == NULL) {
-        (void)lki->kern_close(td, fd);
-        return E_NOMEM;
-    }
+    return hf_open_fd(td, path, FB_O_RDONLY | FB_O_DIRECTORY, 0, fd);
+}
+
+static int hfd_read(void *td, const char *path, int fd, char *buf, int *got)
+{
+    u32 ci = 0;
+
     for (;;) {
         long base = 0;
-        int got, pos = 0;
+        int e = raw.getdirentries(td, fd, buf, hf_dircounts[ci], &base, NULL, FB_UIO_SYS);
 
-        e = raw.getdirentries(td, fd, buf, hf_dircounts[ci], &base, NULL, FB_UIO_SYS);
         if (e == E_INVAL && ci + 1 < HF_NCOUNTS) {      /* a filesystem's readdir may refuse the big request: ask for less (the descriptor's offset did not move) */
             hf_note_fd(td, fd, path, hf_dircounts[ci]);
             ci++;
@@ -389,60 +380,27 @@ static int hf_readdir(void *td, const char *path, u64 first, void *out, u32 len,
         }
         if (e) {
             hf_note_fd(td, fd, path, hf_dircounts[ci]);
-            break;
+            return e;
         }
-        got = (int)td_rv0(td);
-        if (got <= 0) {
-            *eof = 1;
-            break;
-        }
-        while (pos < got) {
-            struct fb_dirent11 *d = (struct fb_dirent11 *)(buf + pos);
-            struct lkl_hfs_dirent *o;
-            u32 rec, nl, i;
+        *got = (int)td_rv0(td);
+        return 0;
+    }
+}
 
-            if (d->d_reclen == 0)
-                break;
-            pos += d->d_reclen;
-            if (d->d_fileno == 0 || d->d_type == FB_DT_WHT)
-                continue;
-            nl = d->d_namlen;
-            if ((nl == 1 && d->d_name[0] == '.') || (nl == 2 && d->d_name[0] == '.' && d->d_name[1] == '.'))
-                continue;
-            if (index++ < first)
-                continue;
-            rec = (u32)((sizeof(*o) + nl + 1 + 7) & ~7u);
-            if (off + rec > len) {
-                index--;                        /* not stored: the next call starts with it */
-                full = 1;
-                break;
-            }
-            o = (struct lkl_hfs_dirent *)((char *)out + off);
-            o->ino = d->d_fileno;
-            o->reclen = rec;
-            o->type = d->d_type;
-            o->namlen = (u8)nl;
-            o->pad = 0;
-            for (i = 0; i < nl; i++)
-                o->name[i] = d->d_name[i];
-            for (i = nl; i < rec - sizeof(*o); i++)
-                o->name[i] = 0;
-            off += rec;
-            n++;
-        }
-        if (full)
-            break;
-    }
-    lki->free(buf, lki->m_lkl);
-    (void)lki->kern_close(td, fd);
-    if (e == 0 && n == 0 && full) {
-        hf_note("readdir: first entry does not fit the caller's buffer, len", (int)len, path);
-        return E_INVAL;
-    }
+static void hfd_close(void *td, int fd) { (void)lki->kern_close(td, fd); }
+static void *hfd_alloc(u32 n) { return lki->malloc(n, lki->m_lkl, M_WAITOK_FLAG); }
+static void hfd_release(void *p) { lki->free(p, lki->m_lkl); }
+static void *hfd_owner(void *td) { return *(void **)((char *)td + kab->thread_td_proc); }
+
+static const struct hfds_ops hf_dirops = { hfd_open, hfd_read, hfd_close, hfd_alloc, hfd_release, hfd_owner };
+static struct hfds hf_dirs;
+
+static int hf_readdir(void *td, const char *path, u64 first, void *out, u32 len, u32 *count, u32 *used, u32 *eof)
+{
+    int e = hfds_readdir(&hf_dirs, &hf_dirops, td, path, first, out, len, count, used, eof);
+
     if (e)
-        hf_note("readdir: getdirentries", e, path);
-    *count = n;
-    *used = off;
+        hf_note("readdir", e, path);
     return e;
 }
 
