@@ -224,13 +224,17 @@ def matrix(q):
             probes, load = lines(out, 'probe'), lines(out, 'load')
             if SAMPLER_ON:
                 q.emit(dict(kind='diskstall-freeze', scenario=scen, t0=t_sampler, samples=q.sampler_extract(t_sampler, [g for g in lines(out, 'gap') if g['ms'] >= 1500])))
+            ua, uaerr = lines(out, 'ua'), lines(out, 'uaerr')
+            q.emit(dict(kind='diskstall-ua', scenario=scen, ua=ua, uaerr=uaerr))
             q.emit(dict(kind='diskstall-lease', scenario=scen, snaps=q.snaps))
             q.emit(dict(kind='diskstall-run', scenario=scen, status=row.get('status'), probes=probes, load=load[-1] if load else None, errors=lines(out, 'error'), notes=lines(out, 'note'), gaps=lines(out, 'gap')))
             log = q.logs(f'ds-{scen}-log')                 # before any check: a failed check raises
             q.emit(dict(kind='diskstall-model', scenario=scen, lines=[line[:200] for line in log.splitlines() if 'test stall model' in line][-12:], hung_reports=sum('blocked for more than' in line for line in log.splitlines()),
                         wrec=[line[:230] for line in log.splitlines() if 'wrec slow' in line][:24], lease=[line[:230] for line in log.splitlines() if 'lease' in line.lower() and ('trip' in line or 'long' in line)][:8],
                         hung=hung_blocks(log), trim=[line[:200] for line in log.splitlines() if 'trim cap_mib' in line][-6:], freeze=[line[:200] for line in log.splitlines() if 'freezewatch' in line or 'core: timers armed' in line or (re.search(r'(thr|ept) td=', line) and ' wait=none:' not in line)][:600], famine_sites=[line[:200] for line in log.splitlines() if 'famine gate' in line][:30], wakewd=sorted({line[:230] for line in log.splitlines() if ('ps5: eptwatch' in line) or 'ps5: wakewd' in line and (' timer_late ' in line or ' word_lost ' in line or ' mutex_lost ' in line or ' sem_' in line or ' rq ' in line or 'wakewd-sched' in line)})[:200], life=[line[:400] for line in log.splitlines() if 'host thr=' in line][-1:]))
-            q.check(f'ds-{scen}-completed', row.get('status') == 0 and bool(load) and bool(probes), dict(status=row.get('status'), out=out[-600:]))
+            q.check(f'ds-{scen}-completed', row.get('status') == 0 and bool(load) and (bool(probes) or 'uaccess' in PROBES), dict(status=row.get('status'), out=out[-600:]))
+            if 'uaccess' in PROBES:                          # the uaccess stress (stall_probe.c ua_*): data integrity and only EFAULT / short counts, no SIGSEGV
+                q.check(f'ds-{scen}-uaccess-clean', bool(ua) and ua[-1].get('bad') == 0 and not uaerr, dict(ua=ua[-1:], uaerr=uaerr[:12]))
             bad = [line for line in log.splitlines() if bp.BAD_KERNEL.search(line)]
             q.check(f'ds-{scen}-kernel-log-clean', not bad, bad[:12])
             slow = {p['name']: p.get('max_in_us', 0) / 1000 for p in probes if p.get('judged') and p.get('n_in', 0) > 0 and p.get('max_in_us', 0) > MAX_MS * 1000}

@@ -40,7 +40,10 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <linux/futex.h>
 #include <sys/swap.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -510,6 +513,346 @@ static void *probe_loop(void *arg)
     return NULL;
 }
 
+/* ---- uaccess stress (probe token `uaccess`) ----
+ * Kernel accesses to user memory (read / write / readv / writev / pread / pwrite / futex) race everything that changes a page: mprotect, munmap + mmap, mremap, madvise(DONTNEED, PAGEOUT, COLD), fork
+ * (COW), compaction (migration) and the swap load of the scenario.  Region A is anonymous and written ONLY by the kernel (a worker's read() into its own slot), region B is a private file mapping whose
+ * pages are a function of their index.  A user thread touches only A (never below PROT_READ) and never B, so any SIGSEGV is a defect; every syscall must return the full length with the right bytes, a
+ * short count whose prefix is right, or EFAULT (futex: the documented results), and nothing else.  Violations are printed as `uaerr` events and fail the run. */
+#define UA_PAGES 64
+#define UA_WORKERS 4
+static char *ua_a, *ua_b;
+static int ua_bfd;
+static uint64_t ua_ops[16], ua_efault[16];
+static volatile int ua_bad;
+static uint64_t ua_v0[4];                                         /* vmstat at the start: migrations, compactions, swap traffic the stress ran under */
+enum { UO_READ, UO_WRITE, UO_READV, UO_WRITEV, UO_BREAD, UO_FUTEX_WAIT, UO_FUTEX_WAKE, UO_FORK, UO_MPROT, UO_PAGEOUT, UO_BMUT, UO_COMPACT };
+
+static void ua_fail(const char *what, long a, long b)
+{
+    if (__atomic_add_fetch(&ua_bad, 1, __ATOMIC_RELAXED) <= 40) {
+        printf("{\"fixture\":\"stall_probe\",\"event\":\"uaerr\",\"what\":\"%s\",\"a\":%ld,\"b\":%ld,\"errno\":%d}\n", what, a, b, errno);
+        fflush(stdout);
+    }
+}
+
+static void ua_fill(uint64_t *w, unsigned slot, uint64_t seed)
+{
+    unsigned i;
+
+    w[0] = seed;
+    w[1] = slot;
+    for (i = 2; i < 512; i++)
+        w[i] = seed * 0x9E3779B97F4A7C15ull ^ ((uint64_t)slot << 32) ^ i;
+}
+
+static void ua_segv(int sig, siginfo_t *si, void *ctx)
+{
+    (void)sig; (void)ctx;
+    printf("{\"fixture\":\"stall_probe\",\"event\":\"uaerr\",\"what\":\"SIGSEGV\",\"a\":%lu,\"b\":0,\"errno\":0}\n", (unsigned long)si->si_addr);
+    fflush(stdout);
+    _exit(139);
+}
+
+static void ua_count(int op, long rc)
+{
+    __atomic_add_fetch(&ua_ops[op], 1, __ATOMIC_RELAXED);
+    if (rc < 0 && errno == EFAULT)
+        __atomic_add_fetch(&ua_efault[op], 1, __ATOMIC_RELAXED);
+}
+
+/* the bytes the file mapping holds at page p */
+static void ua_bpage(uint64_t *w, unsigned p) { ua_fill(w, 1000 + p, 0xB000 + p); }
+
+static void *ua_worker(void *arg)
+{
+    unsigned slot = (unsigned)(long)arg;
+    char path[64];
+    uint64_t *src = aligned_alloc(4096, 4096), *tmp = aligned_alloc(4096, 16384), seed = (uint64_t)slot << 40, *exp = aligned_alloc(4096, 16384);
+    char *dst = ua_a + (size_t)slot * 4096;
+    int fd;
+
+    snprintf(path, sizeof(path), "/tmp/ua.%u", slot);
+    fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || src == NULL || tmp == NULL || exp == NULL) {
+        err("ua-open");
+        return NULL;
+    }
+    while (!stop) {
+        long n;
+        unsigned p = (unsigned)rand() % UA_PAGES;
+
+        seed++;
+        ua_fill(src, slot, seed);
+        if (pwrite(fd, src, 4096, 0) != 4096) { ua_fail("pwrite-src", slot, 0); continue; }
+        /* kernel writes the slot: all or EFAULT (a read-only slot) */
+        n = pread(fd, dst, 4096, 0);
+        ua_count(UO_READ, n);
+        if (n == 4096) {
+            if (memcmp(dst, src, 4096)) ua_fail("read-wrong-data", slot, (long)seed);
+        } else if (!(n < 0 && errno == EFAULT) && !(n >= 0 && n < 4096)) {
+            ua_fail("read-bad-result", slot, n);
+        }                                                        /* a failed or short read may have written part of the page (the page was protected mid-copy, as on any Linux): only a full read is checked */
+        /* kernel reads the slot into a file: what lands must be what the slot holds */
+        n = pwrite(fd, dst, 4096, 8192);
+        ua_count(UO_WRITE, n);
+        if (n == 4096) {
+            if (pread(fd, tmp, 4096, 8192) != 4096 || memcmp(tmp, dst, 4096)) ua_fail("write-wrong-data", slot, 0);
+        } else if (!(n < 0 && errno == EFAULT) && !(n >= 0 && n < 4096)) {
+            ua_fail("write-bad-result", slot, n);
+        }
+        /* vectored: slot + file page p of B in one call, both directions */
+        {
+            struct iovec iv[2] = { { dst, 4096 }, { ua_b + (size_t)p * 4096, 4096 } };
+
+            memcpy(exp, dst, 4096);
+            ua_bpage(exp + 512, p);
+            n = pwritev(fd, iv, 2, 16384);
+            ua_count(UO_WRITEV, n);
+            if (n < 0 ? errno != EFAULT : n > 8192) {
+                ua_fail("writev-bad-result", slot, n);
+            } else if (n > 0) {
+                if (pread(fd, tmp, (size_t)n, 16384) != n || memcmp(tmp, exp, (size_t)n)) ua_fail("writev-wrong-data", slot, n);
+            }
+            ua_fill(src, slot, ++seed);
+            if (pwrite(fd, src, 4096, 0) == 4096) {
+                struct iovec rv[2] = { { dst, 4096 }, { tmp + 512, 4096 } };
+
+                n = preadv(fd, rv, 1, 0);                        /* one segment: the slot */
+                ua_count(UO_READV, n);
+                if (n == 4096) {
+                    if (memcmp(dst, src, 4096)) ua_fail("readv-wrong-data", slot, (long)seed);
+                } else if (!(n < 0 && errno == EFAULT) && !(n >= 0 && n < 4096)) {
+                    ua_fail("readv-bad-result", slot, n);
+                }
+                (void)rv;
+            }
+        }
+    }
+    close(fd);
+    unlink(path);
+    return NULL;
+}
+
+/* the kernel reads file-mapping pages that other threads protect, drop, unmap, move */
+static void *ua_breader(void *arg)
+{
+    unsigned id = (unsigned)(long)arg;
+    char path[64];
+    uint64_t *tmp = aligned_alloc(4096, 4096), *exp = aligned_alloc(4096, 4096);
+    int fd;
+
+    snprintf(path, sizeof(path), "/tmp/ua.b%u", id);
+    fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || tmp == NULL || exp == NULL) {
+        err("ua-open-b");
+        return NULL;
+    }
+    while (!stop) {
+        unsigned p = (unsigned)rand() % UA_PAGES;
+        long n = pwrite(fd, ua_b + (size_t)p * 4096, 4096, 0);
+
+        ua_count(UO_BREAD, n);
+        if (n < 0 ? errno != EFAULT : n > 4096) {
+            ua_fail("bread-bad-result", p, n);
+        } else if (n > 0) {
+            ua_bpage(exp, p);
+            if (pread(fd, tmp, (size_t)n, 0) != n || memcmp(tmp, exp, (size_t)n)) ua_fail("bread-wrong-data", p, n);
+        }
+    }
+    close(fd);
+    unlink(path);
+    return NULL;
+}
+
+static void *ua_futexer(void *arg)
+{
+    unsigned id = (unsigned)(long)arg;
+    uint32_t *wa = (uint32_t *)(ua_a + (size_t)(UA_PAGES - 1) * 4096 + id * 64);          /* the last page of A: read-only at times, never written */
+    struct timespec ts = { 0, 1000000 };
+
+    while (!stop) {
+        long r = syscall(SYS_futex, wa, (rand() & 1) ? FUTEX_WAIT_PRIVATE : FUTEX_WAIT, 0, &ts, NULL, 0);
+        int e = errno;
+
+        ua_count(UO_FUTEX_WAIT, r);
+        if (r != 0 && e != ETIMEDOUT && e != EINTR && e != EFAULT) ua_fail("futex-wait-errno", e, 0);
+        r = syscall(SYS_futex, wa, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+        e = errno;
+        ua_count(UO_FUTEX_WAKE, r);
+        if (r < 0 && e != EFAULT) ua_fail("futex-wake-errno", e, 0);
+        r = syscall(SYS_futex, ua_b + (size_t)(rand() % UA_PAGES) * 4096, FUTEX_WAKE, 1, NULL, NULL, 0);   /* the file mapping, maybe PROT_NONE or gone */
+        e = errno;
+        ua_count(UO_FUTEX_WAKE, r);
+        if (r < 0 && e != EFAULT) ua_fail("futex-wake-b-errno", e, 0);
+    }
+    return NULL;
+}
+
+static void *ua_mprot_a(void *arg)
+{
+    (void)arg;
+    while (!stop) {
+        unsigned first = (unsigned)rand() % UA_PAGES, n = 1 + (unsigned)rand() % 8;
+
+        if (first >= 5 && first < 8) first = 8;                   /* pages 5-7 belong to the forker: never protected */
+        if (first < 5 && first + n > 5) n = 5 - first;
+        if (first + n > UA_PAGES) n = UA_PAGES - first;
+        mprotect(ua_a + (size_t)first * 4096, (size_t)n * 4096, rand() & 1 ? PROT_READ : PROT_READ | PROT_WRITE);
+        ua_count(UO_MPROT, 0);
+        if ((rand() & 7) == 0) {
+            madvise(ua_a + (size_t)first * 4096, (size_t)n * 4096, (rand() & 1) ? MADV_PAGEOUT : MADV_COLD);
+            ua_count(UO_PAGEOUT, 0);
+        }
+        usleep(100 + (unsigned)rand() % 400);
+    }
+    mprotect(ua_a, UA_PAGES * 4096, PROT_READ | PROT_WRITE);
+    return NULL;
+}
+
+static void *ua_bmut(void *arg)
+{
+    unsigned id = (unsigned)(long)arg;                           /* 0: protection and DONTNEED (the pages stay), 1: unmap + remap, move away and back */
+
+    while (!stop) {
+        unsigned first = (unsigned)rand() % UA_PAGES, n = 1 + (unsigned)rand() % 8;
+        char *at;
+
+        if (first + n > UA_PAGES) n = UA_PAGES - first;
+        at = ua_b + (size_t)first * 4096;
+        if (id == 0) {
+            switch (rand() % 3) {
+            case 0: mprotect(at, (size_t)n * 4096, PROT_NONE); usleep(200); mprotect(at, (size_t)n * 4096, PROT_READ); break;
+            case 1: madvise(at, (size_t)n * 4096, MADV_DONTNEED); break;
+            default: madvise(at, (size_t)n * 4096, MADV_PAGEOUT); break;
+            }
+        } else if (rand() & 1) {
+            munmap(at, (size_t)n * 4096);
+            usleep(200);
+            mmap(at, (size_t)n * 4096, PROT_READ, MAP_PRIVATE | MAP_FIXED, ua_bfd, (off_t)first * 4096);
+        } else {
+            void *moved = mremap(at, (size_t)n * 4096, (size_t)n * 4096, MREMAP_MAYMOVE);
+
+            usleep(200);
+            if (moved != MAP_FAILED && moved != (void *)at)
+                mremap(moved, (size_t)n * 4096, (size_t)n * 4096, MREMAP_MAYMOVE | MREMAP_FIXED, at);
+        }
+        ua_count(UO_BMUT, 0);
+        usleep(100 + (unsigned)rand() % 300);
+    }
+    mprotect(ua_b, UA_PAGES * 4096, PROT_READ);
+    return NULL;
+}
+
+/* fork write-protects every PTE of A (COW) while the workers' kernel writes race it; the child must see whole patterns and may write its own copy */
+static void *ua_forker(void *arg)
+{
+    uint64_t pat[512];
+    char *pg = ua_a + 6 * 4096;                                  /* owned here: the workers and the protection thread never touch it */
+    unsigned long gen = 0;
+    static char zeros[4096];
+    int zfd = open("/tmp/ua.zero", O_RDWR | O_CREAT | O_TRUNC, 0600);                   /* no /dev/zero in the guest root */
+
+    (void)arg;
+    if (zfd < 0 || pwrite(zfd, zeros, 4096, 0) != 4096)
+        err("ua-zero");
+    while (!stop) {
+        pid_t pid;
+
+        ua_fill(pat, 6, 0xF000 + ++gen);
+        memcpy(pg, pat, 4096);
+        pid = fork();
+        if (pid == 0) {
+            unsigned k;
+            int st = 0, fd = zfd;
+
+            mprotect(ua_a, UA_PAGES * 4096, PROT_READ | PROT_WRITE);
+            if (memcmp(pg, pat, 4096))
+                st = 3;                                          /* the child's COW snapshot of an untouched page */
+            if (fd < 0)
+                st = 40;
+            else if (pread(fd, pg, 4096, 0) != 4096)                /* the kernel writes a COW page of the child */
+                st = 41 + (errno & 15);
+            for (k = 0; k < 4096 && st == 0; k++)
+                if (pg[k] != 0)
+                    st = 6;
+            _exit(st);
+        } else if (pid > 0) {
+            int st = 0;
+
+            waitpid(pid, &st, 0);
+            ua_count(UO_FORK, 0);
+            if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) ua_fail("fork-child", st, 0);
+            if (memcmp(pg, pat, 4096)) ua_fail("fork-parent-page-changed", (long)gen, 0);   /* the child's write must not reach the parent */
+        }
+        usleep(20000);
+    }
+    return NULL;
+}
+
+static void *ua_compactor(void *arg)
+{
+    (void)arg;
+    while (!stop) {
+        put("/proc/sys/vm/compact_memory", "1");
+        ua_count(UO_COMPACT, 0);
+        usleep(150000);
+    }
+    return NULL;
+}
+
+static int ua_start(pthread_t *tt, int *nt)
+{
+    struct sigaction sa;
+    uint64_t pg[512];
+    unsigned i;
+    long b;
+
+    ua_v0[0] = vmstat("pgmigrate_success");
+    ua_v0[1] = vmstat("compact_stall");
+    ua_v0[2] = vmstat("pswpin");
+    ua_v0[3] = vmstat("pswpout");
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = ua_segv;
+    sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    ua_a = mmap(NULL, UA_PAGES * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ua_bfd = open("/tmp/ua.bfile", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (ua_a == MAP_FAILED || ua_bfd < 0) {
+        err("ua-map");
+        return -1;
+    }
+    memset(ua_a, 0, UA_PAGES * 4096);
+    for (i = 0; i < UA_WORKERS; i++)
+        ua_fill((uint64_t *)(ua_a + (size_t)i * 4096), i, (uint64_t)i << 40);        /* before any thread can protect a page */
+    for (i = 0; i < UA_PAGES; i++) {
+        ua_bpage(pg, i);
+        if (pwrite(ua_bfd, pg, 4096, (off_t)i * 4096) != 4096) { err("ua-bfile"); return -1; }
+    }
+    ua_b = mmap(NULL, UA_PAGES * 4096, PROT_READ, MAP_PRIVATE, ua_bfd, 0);
+    if (ua_b == MAP_FAILED) { err("ua-bmap"); return -1; }
+    for (b = 0; b < UA_WORKERS; b++) pthread_create(&tt[(*nt)++], NULL, ua_worker, (void *)b);
+    for (b = 0; b < 2; b++) pthread_create(&tt[(*nt)++], NULL, ua_breader, (void *)b);
+    for (b = 0; b < 2; b++) pthread_create(&tt[(*nt)++], NULL, ua_futexer, (void *)b);
+    pthread_create(&tt[(*nt)++], NULL, ua_mprot_a, NULL);
+    for (b = 0; b < 2; b++) pthread_create(&tt[(*nt)++], NULL, ua_bmut, (void *)b);
+    pthread_create(&tt[(*nt)++], NULL, ua_forker, NULL);
+    pthread_create(&tt[(*nt)++], NULL, ua_compactor, NULL);
+    return 0;
+}
+
+static void ua_report(void)
+{
+    static const char *const names[] = { "read", "write", "readv", "writev", "bread", "futex_wait", "futex_wake", "fork", "mprotect", "pageout", "bmut", "compact" };
+    unsigned i;
+
+    printf("{\"fixture\":\"stall_probe\",\"event\":\"ua\",\"bad\":%d", ua_bad);
+    for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        printf(",\"%s\":%" PRIu64 ",\"%s_efault\":%" PRIu64, names[i], ua_ops[i], names[i], ua_efault[i]);
+    printf(",\"pgmigrate_success\":%" PRIu64 ",\"compact_stall\":%" PRIu64 ",\"pswpin\":%" PRIu64 ",\"pswpout\":%" PRIu64 "}\n", vmstat("pgmigrate_success") - ua_v0[0], vmstat("compact_stall") - ua_v0[1], vmstat("pswpin") - ua_v0[2], vmstat("pswpout") - ua_v0[3]);
+    fflush(stdout);
+}
+
 /* ---- load ---- */
 static uint64_t load_bytes, load_fsync, load_syncs, load_swap_cycles;
 static struct stat_probe *wr_probe, *fsync_probe;
@@ -681,7 +1024,7 @@ static int run(const char *kind, const char *dev, double secs, unsigned arm_kib,
     hog_mib = mem_mib * 6 / 10 + 16;                       /* two hogs: together ~1.2x the available memory */
 
     {
-        pthread_t tt[40];
+        pthread_t tt[64];
         int nt = 0;
 
         if (fs) {
@@ -698,6 +1041,8 @@ static int run(const char *kind, const char *dev, double secs, unsigned arm_kib,
             pthread_create(&tt[nt++], NULL, probe_loop, &pp[i]);
         if (spin != NULL)
             pthread_create(&tt[nt++], NULL, probe_spin, spin);
+        if (want != NULL && strstr(want, "uaccess") != NULL && ua_start(tt, &nt) != 0)
+            stop = 1;
         while (now_ns() < run_end_ns)
             sleep_ms(100);
         stop = 1;
@@ -709,6 +1054,8 @@ static int run(const char *kind, const char *dev, double secs, unsigned arm_kib,
     }
     for (i = 0; i < nprobes; i++)
         report(&probes[i]);
+    if (want != NULL && strstr(want, "uaccess") != NULL)
+        ua_report();
     snprintf(text, sizeof(text), ",\"kind\":\"%s\",\"bytes\":%" PRIu64 ",\"fsyncs\":%" PRIu64 ",\"syncs\":%" PRIu64 ",\"swap_cycles\":%" PRIu64 ",\"pswpout\":%" PRIu64
              ",\"allocstall\":%" PRIu64 ",\"majflt\":%" PRIu64 ",\"dirtied\":%" PRIu64 ",\"mem_mib\":%" PRIu64 ",\"hog_mib\":%" PRIu64,
              kind, load_bytes, load_fsync, load_syncs, load_swap_cycles, vmstat("pswpout") - v0[0], vmstat("allocstall_normal") + vmstat("allocstall_movable") - v0[1],
@@ -742,10 +1089,28 @@ static int dirty(void)
     return 0;
 }
 
+/* uastress <seconds>: the uaccess stress alone (no disk, no extra memory load): a native Linux must report bad=0 */
+static int uastress(double secs)
+{
+    pthread_t tt[64];
+    int nt = 0, i;
+
+    if (ua_start(tt, &nt) != 0)
+        return 1;
+    sleep_ms((unsigned)(secs * 1000));
+    stop = 1;
+    for (i = 0; i < nt; i++)
+        pthread_join(tt[i], NULL);
+    ua_report();
+    return ua_bad ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     char nb[96];
 
+    if (argc >= 3 && !strcmp(argv[1], "uastress"))
+        return uastress(atof(argv[2]));
     if (argc >= 2 && !strcmp(argv[1], "dirty"))
         return dirty();
     if (argc >= 2 && !strcmp(argv[1], "devs"))

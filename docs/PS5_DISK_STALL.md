@@ -138,6 +138,21 @@ create processes (timer, alloc, thread, tmpfs, rootrd, otherfs) are unaffected i
 exec held 7.6 s against two.  The pool buys the first few creations of a stall, no more: once the parked children are used `fork1` sleeps with the host.  Thread creation (`proc_new_thread`) is not covered.
 Production has no switch (AGENTS.md: fixes are unconditional); `proc_spares=0` exists in test blobs only.
 
+### The uaccess stress (`stall_probe uastress`, probe token `uaccess`)
+
+Checks the lockless user-copy path of `kernel/arch/lkl/kernel/ext_user/uaccess.c` (`lkl_ext_user_map_lockless`) against every change a page can undergo.  Threads copy to and from user memory with
+`pread` / `pwrite` / `preadv` / `pwritev` / `futex` (private and shared) while other threads `mprotect` (PROT_READ <-> RW), `madvise(PAGEOUT / COLD / DONTNEED)`, `munmap` + `mmap(MAP_FIXED)`, `mremap` away and back,
+`fork` (COW) and write `compact_memory`, under the swap scenario's memory hog.  Region A (anonymous) is written only by the kernel, region B is a private file mapping whose page p is a function of p and is never
+touched by a user thread; each call must return the full length with exactly the right bytes, a short count whose prefix is right, or EFAULT (futex: its documented results), and a SIGSEGV or SIGBUS anywhere is
+a defect.  The fork check: the child's COW snapshot equals what the parent wrote, a kernel write into the child's COW page reads back zero, and the parent's page is unchanged afterwards.  A failed or short
+kernel write may leave a page half-written (it was protected mid-copy, as on any Linux), so only a full read is checked.
+* Oracle: native Linux (workstation, 30 s): 0 violations in 10.3 M reads, 4.5 M EFAULTs, 80 k futex waits, 1428 forks.
+* Old kernel (`dstall18`, every copy under mmap_lock) vs the lockless path (`dstall21`), swap scenario, 66 s, 3 runs each: 0 violations in all six; per run 2.4-2.8 M of each of read / write / readv / writev, 1.4-1.6 M EFAULTs
+  on read-only slots, 5.2-5.9 M file-mapping reads, 0.9-1.1 k forks, 280-420 k page migrations (`pgmigrate_success`), 0.9-1.3 M swap-ins and 1.1-1.5 M swap-outs, 5-7 k PAGEOUTs, 12-23 compaction stalls.
+* Sensitivity (mutant `dmut1`: the lockless path without its write-permission check): every fork run reports `fork-parent-page-changed` (948 of 948 forks; the kernel wrote through a COW-shared PTE into the parent's
+  page) and `read_efault` collapses from 1.5 M to 201 (the kernel wrote into read-only pages).  The fixture therefore sees the failure the check exists for.
+* Not covered: THP-backed pages (the lockless path falls back on a leaf PMD), the PS5 kernel, and stalls of the disk at the same time (`DISKSTALL_STALL_MS=0` here).
+
 ## 5. Not solved here
 
 * The host page famine itself.  When Sony's free pages are gone every host call (read, write, fsync) of the core sleeps in `vm_wait` until the page daemon catches up, and the core cannot make a page.  The
