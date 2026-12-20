@@ -398,6 +398,7 @@ enum { VT_PROOF_DONE = 0, VT_PROOF_PENDING, VT_PROOF_REFUSED };
 #define GB_ENOSPC        28
 #define GB_EPIPE         32
 #define GB_EAGAIN        35          /* == EWOULDBLOCK */
+#define GB_EOPNOTSUPP    45          /* the renderer declined a request it does not support (an import of a format or layout it cannot sample): the context is intact */
 #define GB_ECONNRESET    54
 #define GB_ENOBUFS       55
 #define GB_ETIMEDOUT     60
@@ -796,6 +797,7 @@ struct gpu_ctx {
     int can_import;
     int can_dmem;                   /* the server answered GET_PARAM(VT_PARAM_DMEM_BLOB) 1: its blob replies (Venus and virgl) carry the kind record */
     u32 renderer_status_failures;   /* consecutive nonzero 0x109 replies; reset by a good submit */
+    u32 renderer_declines;          /* nonzero 0x109 replies of GB_EOPNOTSUPP: the renderer declined an import it cannot serve; they never count toward the quarantine */
     u32 renderer_error_replies;     /* rate-limit quarantine logs, not the guest error replies */
     int renderer_error;             /* vrend's sticky in_error: no more streams until CTX_DESTROY */
     int watch_armed;                 /* zero, LKL_KQ_ADD_READ_ONESHOT, or LKL_KQ_ADD_WRITE_ONESHOT */

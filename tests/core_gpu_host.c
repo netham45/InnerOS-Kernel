@@ -282,6 +282,7 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "virgl_split_end_transfers_pad") == 0) RUN(test_virgl_split_end_transfers_pad);
     if (only == NULL || strcmp(only, "virgl_stream_status_abort") == 0) RUN(test_virgl_stream_status_abort);
     if (only == NULL || strcmp(only, "virgl_renderer_refusal") == 0) RUN(test_virgl_renderer_refusal);
+    if (only == NULL || strcmp(only, "virgl_renderer_decline") == 0) RUN(test_virgl_renderer_decline);
     if (only == NULL || strcmp(only, "virgl_scanout_silent_frame") == 0) RUN(test_virgl_scanout_silent_frame);
     if (only == NULL || strcmp(only, "virgl_scanout_headless_rebind") == 0) RUN(test_virgl_scanout_headless_rebind);
     if (only == NULL || strcmp(only, "virgl_async_readback") == 0) RUN(test_virgl_async_readback);

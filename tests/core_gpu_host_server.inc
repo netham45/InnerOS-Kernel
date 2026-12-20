@@ -30,6 +30,7 @@ enum { MB_NONE = 0,
        MB_BLOB_REFUSE_OOM,                       /* reply [0, ENOMEM] without fd (virgl and Venus wire); connection stays live */
        MB_BLOB_REFUSE_INVAL,                     /* reply [0, EINVAL] without fd (virgl and Venus wire); connection stays live */
        MB_RENDERER_REJECT,                       /* a well-framed virgl submit has a vrend decode error */
+       MB_RENDERER_DECLINE,                      /* a well-framed virgl submit is declined (SUBMIT_STATUS errno 45: an import vrend cannot serve); the renderer context stays healthy */
        MB_DELAY,                                 /* `cmd` is answered 300 ms late (the connection stays live) */
        MB_FRAGMENT,                              /* split a fixed reply inside both header and body */
        MB_STALL                                  /* after `cmd` was read the server reads NOTHING more (unlike MB_HANG, which drains the socket) until the client closes: the client's next big send blocks */
@@ -538,6 +539,10 @@ static void *srv_conn_main(void *arg)
                 c->last_submit_status = 0;
                 if (c->capset_id != 4 && srv_mb(MB_RENDERER_REJECT, 24))
                     c->renderer_in_error = 1;
+                if (c->capset_id != 4 && !c->renderer_in_error && srv_mb(MB_RENDERER_DECLINE, 24)) {
+                    c->last_submit_status = 45;      /* EOPNOTSUPP as the console's FreeBSD numbers it, whatever this host's EOPNOTSUPP is: the renderer declines, nothing is poisoned */
+                    break;
+                }
                 if (c->capset_id != 4 && c->renderer_in_error) {
                     c->last_submit_status = EINVAL;
                     break;

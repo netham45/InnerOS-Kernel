@@ -2124,7 +2124,11 @@ virgl_stream_pull(struct gpu_dev *g, struct gpu_ctx *c, struct gpu_res *r,
     return e;
 }
 
-/* The result of a SUBMIT_STATUS (0x109): 0 = the renderer accepted the stream, GPU_VIRGL_SUBMIT_REJECTED = it refused it (counted; four consecutive refusals quarantine the context). */
+/* The result of a SUBMIT_STATUS (0x109): 0 = the renderer accepted the stream, GPU_VIRGL_SUBMIT_REJECTED = it refused it (counted; four consecutive refusals with an error quarantine the context).
+ * GB_EOPNOTSUPP is a DECLINE, not an error: the renderer declined one request it cannot serve (PIPE_RESOURCE_SET_TYPE of a client's buffer in a format or layout it cannot sample: the
+ * 500x500 B10G10R10X2 dmabuf of vkcube, format 233) and the context is intact.  The submit fails for the guest as before (the importer sees its import fail), but the declines are not the
+ * four consecutive refusals of a dead renderer context: four of them in a burst (a client commits the same refused buffer every frame) quarantined KWin's context for good (pf95b sessions
+ * of 2026-12-19: KWin's every later submit answered renderer-quarantined and it retried TRANSFER_FROM_HOST_3D 13 000 times a second, the desktop frozen). */
 static int
 virgl_status_apply(struct gpu_dev *g, struct gpu_ctx *c, u32 status)
 {
@@ -2138,6 +2142,17 @@ virgl_status_apply(struct gpu_dev *g, struct gpu_ctx *c, u32 status)
         (GSS_GET(submit_status_errors) & 255u) == 0)
         lkl_printf("ps5: gpu virgl submit error id=%u count=%llu wire=0x109 check=submit-status errno=%u\n",
                    c->id, (unsigned long long)GSS_GET(submit_status_errors), status);
+    if (status == GB_EOPNOTSUPP) {
+        const u32 n = ++c->renderer_declines;
+
+        /* the 1st, 2nd, 4th, 8th ... decline of the context is logged, with the resource ring once */
+        if (n == 1)
+            GPU_RT_DUMP("first-decline", c->id);
+        if ((n & (n - 1u)) == 0)
+            lkl_printf("ps5: gpu virgl renderer declined id=%u count=%u errno=%u stream_bytes=%u parsed=%u (the context is intact; not a quarantine count; gpud logs the stream: 'virgl submit2 rejected')\n",
+                       c->id, n, status, c->vs.cmd_bytes, c->vs.pos);
+        return GPU_VIRGL_SUBMIT_REJECTED;
+    }
     if (c->renderer_status_failures == 0)
         GPU_RT_DUMP("first-refusal", c->id);
     if (c->renderer_status_failures == 0)

@@ -2123,6 +2123,37 @@ static void test_virgl_renderer_refusal(void)
     check_baseline("virgl-renderer-refusal");
 }
 
+/* pf95b 2026-12-19: vkcube's 500x500 B10G10R10X2 dmabuf was declined by vrend (PIPE_RESOURCE_SET_TYPE, SUBMIT_STATUS errno 45) once per frame, four in a row quarantined KWin's context
+ * (every later submit renderer-quarantined, a TRANSFER_FROM_HOST_3D retry loop of 13 000 a second, the desktop frozen).  A decline is not an error of the renderer context: any number of them
+ * fail their submit (the importer sees the import fail) and quarantine nothing; the four consecutive ERRORS of a dead context still do, and the declines before them are not among the four. */
+static void test_virgl_renderer_decline(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    u32 noop = 0, i;
+
+    gc.flags = LKL_GPU_F_VIRGL;
+    srv_reset();
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(c_ctx_create(64, 2) == VR_OK);
+    srv_misbehave(MB_RENDERER_DECLINE, 24, 12);
+    for (i = 0; i < 12; i++)
+        CHECK(c_submit(64, 0, 0, &noop, sizeof(noop)) == VR_BAD_PARAM);
+    CHECK(g_last_hdr.pad[0] == 7 && g_last_hdr.pad[1] == 0);                 /* GW_STREAM_REJECTED: this stream failed for the guest, as before */
+    CHECK(gpu_ss.submit_status_errors == 12 && gpu_ss.ctx_renderer_error == 0 && gs().malformed == 0 && gs().ctx_lost == 0 && srv_count(-1, 0x109) == 12);
+    CHECK(c_submit(64, 0, 0, &noop, sizeof(noop)) == VR_OK);                 /* the context is alive: the next stream reaches the renderer and is served */
+    CHECK(srv_count(-1, 24) == 13 && gpu_ss.ctx_renderer_error == 0);
+    srv_misbehave(MB_RENDERER_REJECT, 24, 1);                                /* a dead renderer context: errors, sticky */
+    for (i = 0; i < 3; i++)
+        CHECK(c_submit(64, 0, 0, &noop, sizeof(noop)) == VR_BAD_PARAM);
+    CHECK(gpu_ss.ctx_renderer_error == 0);                                   /* three errors: not yet (the 12 declines did not count) */
+    CHECK(c_submit(64, 0, 0, &noop, sizeof(noop)) == VR_BAD_PARAM);
+    CHECK(gpu_ss.ctx_renderer_error == 1 && gs().ctx_lost == 0);             /* the fourth quarantines, as before */
+    CHECK(c_ctx_destroy(64) == VR_OK);
+    gpu_down();
+    check_baseline("virgl-renderer-decline");
+}
+
 #if LKL_GPU_RES_TRACE
 /* -DLKL_GPU_RES_TRACE=1: a context's first refused stream dumps the ring of resource events; the events that led to it (create, attach, a skipped duplicate attach, detach, unref with the number of contexts told) are in it, in order. */
 static int rt_log_has(const char *needle)
