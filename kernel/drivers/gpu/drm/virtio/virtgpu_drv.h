@@ -108,6 +108,10 @@ struct virtio_gpu_object {
 	unsigned long gk_flags;		/* virtgpu_gemkind.h: VGK_F_XFER */
 	u8 gk_kind;			/* enum virtio_gpu_gem_kind, valid for shmem objects (set in virtio_gpu_object_create) */
 	uuid_t uuid;
+	/* virtgpu_prime.c: what the end of a CPU write through a mapped dma-buf (DMA_BUF_IOCTL_SYNC END|WRITE) pushes to the host: a plain SHARED 2-D virgl texture, whole,
+	 * at the stride its guest pages have; cpu_w == 0: nothing is pushed.  cpu_ctx is the guest context that created it (the one the device has the resource attached to). */
+	u32 cpu_ctx;
+	u32 cpu_w, cpu_h, cpu_stride;
 };
 #define gem_to_virtio_gpu_obj(gobj) \
 	container_of((gobj), struct virtio_gpu_object, base.base)

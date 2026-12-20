@@ -161,6 +161,7 @@ static int virtio_gpu_resource_create_ioctl(struct drm_device *dev, void *data,
 
 	if (vgdev->has_virgl_3d) {
 		virtio_gpu_create_context(dev, file);
+		params.ctx_id = file->driver_priv ? ((struct virtio_gpu_fpriv *)file->driver_priv)->ctx_id : 0;
 		params.virgl = true;
 		params.target = rc->target;
 		params.bind = rc->bind;

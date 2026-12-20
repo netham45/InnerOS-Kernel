@@ -237,9 +237,11 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 	struct virtio_gpu_mem_entry *ents = NULL;
 	unsigned int nents;
 	int ret;
+	unsigned long raw_size;
 
 	*bo_ptr = NULL;
 
+	raw_size = params->size;
 	params->size = roundup(params->size, PAGE_SIZE);
 #ifdef CONFIG_LKL_PS5_SCANOUT_CONTIG
 	if (params->dumb && !params->blob && !params->virgl)
@@ -299,6 +301,15 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 		virtio_gpu_cmd_resource_create_blob(vgdev, bo, params,
 						    ents, nents);
 	} else if (params->virgl) {
+		/* A plain SHARED (VIRGL_BIND_SHARED, 1 << 20) PIPE_TEXTURE_2D, one level and layer: the video frames and the buffers that user space fills through mmap(dma-buf) and that the GPU
+		 * then samples.  Its guest pages are laid out at raw_size / height bytes a row (Mesa aligns the row), which virtgpu_dmabuf_end_cpu_access sends as the transfer's stride. */
+		if (params->target == 2 && (params->bind & (1u << 20)) && params->height && params->depth <= 1 && params->array_size <= 1 && params->last_level == 0 &&
+		    params->nr_samples <= 1 && raw_size % params->height == 0 && raw_size / params->height >= params->width && !((raw_size / params->height) & 3)) {
+			bo->cpu_ctx = params->ctx_id;
+			bo->cpu_w = params->width;
+			bo->cpu_h = params->height;
+			bo->cpu_stride = raw_size / params->height;
+		}
 		virtio_gpu_cmd_resource_create_3d(vgdev, bo, params,
 						  objs, fence);
 		virtio_gpu_object_attach(vgdev, bo, ents, nents);
