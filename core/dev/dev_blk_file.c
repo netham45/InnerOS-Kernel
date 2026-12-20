@@ -30,27 +30,63 @@ extern int lkl_printf(const char *fmt, ...);        /* the core log ring (host_l
 #if LKL_CORE_TEST
 extern unsigned long lkl_core_user_option(const char *key, unsigned long dflt);
 __attribute__((weak)) unsigned long lkl_core_user_option(const char *key, unsigned long dflt) { (void)key; return dflt; }   /* boot.c overrides it; host tests use this default */
-/* Test-only host read latency model (the core-test blob only, never a release): `blk_read_delay_us=N` makes every host read of disk unit `blk_read_delay_unit=` (0 = vda, default 3 = vdd, 98 = every disk, 99 = every disk but vda)
- * sleep N us before the kern_preadv, `blk_read_jitter_us=J` adds a uniform 0..J us on top and `blk_read_kib_ns=K` adds K ns per KiB of the call.  The console's host read is 0.5 ms for
- * <= 16 KiB and 1.5 ms near 256 KiB (docs/PS5_BLK_PATH_ANALYSIS.md section 2b, 7) where the test host's is a few us, so the swap-in measurements of docs/PS5_SWAP_LATENCY.md run the real
- * worker, lane and virtqueue structure against a console-like read time.  The sleep is on the worker, so the in-flight cap is the worker count. */
-static void file_test_read_delay(int unit, u64 bytes)
+/* Test-only host disk model (the core-test blob only, never a release).  The delay of a host call of disk unit `blk_delay_unit=` (default: `blk_read_delay_unit=`, default 3 = vdd; 0 = vda, 98 = every disk,
+ * 99 = every disk but vda) is slept on the worker before the call:
+ *   reads   `blk_read_delay_us=N` + uniform 0..`blk_read_jitter_us=J` us + `blk_read_kib_ns=K` ns per KiB;  The console's host read is 0.5 ms for <= 16 KiB and 1.5 ms near 256 KiB
+ *           (docs/PS5_BLK_PATH_ANALYSIS.md section 2b, 7) where the test host's is a few us, so the swap-in measurements of docs/PS5_SWAP_LATENCY.md run the real worker, lane and virtqueue
+ *           structure against a console-like read time;
+ *   writes  `blk_write_delay_us=` / `blk_write_jitter_us=` / `blk_write_kib_ns=` the same way (BFS: 0.7 ms for a 4 KiB write, 13 ms for a 64 KiB hole, docs/PS5_BLK_WRITEBACK.md);
+ *   fsync   `blk_fsync_delay_us=`.
+ * `blk_delay_mask=N` selects the disks by a bit per unit instead (12 = vdc and vdd).
+ * A STALL is the other failure the console shows (writes asleep in bfstmpbu / BfsClSs2 / nsid1_wa, host calls of 5-93 s): `blk_stall_ms=S` makes every host call of the ops in `blk_stall_ops=`
+ * (bit 0 read, 1 write, 2 fsync; default 7) that starts inside a window sleep until the window ends, i.e. the disk answers nothing for S ms.  Windows start `blk_stall_after_ms=` after the model
+ * is armed and repeat every `blk_stall_period_ms=` (`blk_stall_repeat=` times, default 1 without a period).  The model is armed by a doorbell: a host read of the unit that covers byte
+ * `blk_stall_arm_kib=` KiB (a multiple of 64; offset in the part file, so a plain image disk) arms it, one that covers `blk_stall_arm_kib=` + 1024 KiB disarms it (the probe reads them with
+ * O_DIRECT); 0 = armed from the first host call.  `blk_stall_famine=1` couples the window to the host's page famine that goes with it on the console (every sleeping host allocation and
+ * every kthread creation of the core waits for the window to end: host.c host_test_stall_remaining_ns), so the lease-holder paths that block on it are exercised as well. */
+enum { FILE_OP_READ = 0, FILE_OP_WRITE = 1, FILE_OP_FSYNC = 2 };
+extern u64 host_test_stall_remaining_ns(int alloc) __attribute__((weak));
+extern void host_test_stall_arm(int on) __attribute__((weak));
+static void file_test_model(int op, int unit, u64 bytes, u64 off)
 {
-    static unsigned long base = ~0ul, jitter;
     static u64 rng = 88172645463325252ull;
-    unsigned long us, kib_ns;
-    u64 x;
+    unsigned long us, jitter, kib_ns, arm_kib;
+    u64 x, rem;
+    const unsigned long want = lkl_core_user_option("blk_delay_unit", lkl_core_user_option("blk_read_delay_unit", 3));
+    const unsigned long mask = lkl_core_user_option("blk_delay_mask", 0);
 
-    const unsigned long want = lkl_core_user_option("blk_read_delay_unit", 3);
-
-    if (want != 98 && (want == 99 ? unit == 0 : unit != (int)want))         /* 98: every disk, 99: every disk but vda (the root) */
+    if (mask != 0 ? (unit < 0 || unit > 31 || !(mask >> unit & 1)) :                  /* blk_delay_mask=N: one bit per unit (12 = vdc and vdd), instead of blk_delay_unit */
+        (want != 98 && (want == 99 ? unit == 0 : unit != (int)want)))                /* 98: every disk, 99: every disk but vda (the root) */
         return;
-    if (__atomic_load_n(&base, __ATOMIC_ACQUIRE) == ~0ul) {
-        jitter = lkl_core_user_option("blk_read_jitter_us", 0);
-        __atomic_store_n(&base, lkl_core_user_option("blk_read_delay_us", 0), __ATOMIC_RELEASE);
+    arm_kib = lkl_core_user_option("blk_stall_arm_kib", 0);
+    if (host_test_stall_arm != NULL) {
+        const u64 bell = (u64)arm_kib << 10, unbell = ((u64)arm_kib + 1024) << 10;
+
+        if (arm_kib == 0 || (op == FILE_OP_READ && bell >= off && bell < off + bytes))
+            host_test_stall_arm(1);
+        else if (op == FILE_OP_READ && unbell >= off && unbell < off + bytes)
+            host_test_stall_arm(0);
     }
-    us = __atomic_load_n(&base, __ATOMIC_ACQUIRE);
-    kib_ns = lkl_core_user_option("blk_read_kib_ns", 0);
+    if (host_test_stall_remaining_ns != NULL && (lkl_core_user_option("blk_stall_ops", 7) >> op & 1)) {
+        while ((rem = host_test_stall_remaining_ns(0)) != 0) {
+            if (rem > 20000000ull)
+                rem = 20000000ull;
+            DK(pause_sbt)("blkstl", (lkl_s64)((rem << 32) / 1000000000ull), 0, 0);
+        }
+    }
+    if (op == FILE_OP_FSYNC) {
+        us = lkl_core_user_option("blk_fsync_delay_us", 0);
+        jitter = 0;
+        kib_ns = 0;
+    } else if (op == FILE_OP_WRITE) {
+        us = lkl_core_user_option("blk_write_delay_us", 0);
+        jitter = lkl_core_user_option("blk_write_jitter_us", 0);
+        kib_ns = lkl_core_user_option("blk_write_kib_ns", 0);
+    } else {
+        us = lkl_core_user_option("blk_read_delay_us", 0);
+        jitter = lkl_core_user_option("blk_read_jitter_us", 0);
+        kib_ns = lkl_core_user_option("blk_read_kib_ns", 0);
+    }
     if (us == 0 && jitter == 0 && kib_ns == 0)
         return;
     x = __atomic_load_n(&rng, __ATOMIC_RELAXED) * 6364136223846793005ull + 1442695040888963407ull;
@@ -233,7 +269,7 @@ struct file_ctx {
     u64 fsync_n, fsync_err, fsync_lat_sum_us, fsync_lat_max_us, last_fsync_ok_ns;     /* host fsync calls (atomics) */
     struct file_bsync bs;
     struct file_bs_stats bsi;
-    u64 trim_cap;                /* swap disks: host bytes written between trims (FILE_SWAP_TRIM_BYTES); 0 = never trim */
+    u64 trim_cap;                /* writable disks: host bytes written between trims (FILE_SWAP_TRIM_BYTES); 0 = never trim (read-only) */
     u64 dirty_bytes;             /* atomic: host bytes written since the last trim started */
     u32 trimming;                /* atomic: one writer runs the trim, the others keep writing */
     u64 trim_n, trim_us_sum, trim_us_max, trim_bytes;     /* atomics, blkdiag trim line */
@@ -597,6 +633,9 @@ file_xfer(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 o
             }
 #endif
             if (is_write) {
+#if LKL_CORE_TEST
+                file_test_model(FILE_OP_WRITE, c->health != NULL ? (int)c->health->unit : -1, (u64)before, offset + done);
+#endif
                 const int hw = lkl_hw_enter(LKL_HW_WRITE, td);
 
                 error = DK(kern_pwritev)(td, c->part[part].kfd, uio, (lkl_s64)(offset + done));
@@ -640,7 +679,7 @@ file_xfer(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 o
                 int pf_sample = pf_start && lkl_pf_on(pf_start);
 #endif
 #if LKL_CORE_TEST
-                file_test_read_delay(c->health != NULL ? (int)c->health->unit : -1, (u64)before);
+                file_test_model(FILE_OP_READ, c->health != NULL ? (int)c->health->unit : -1, (u64)before, offset + done);
 #endif
                 const int hw = lkl_hw_enter(LKL_HW_READ, td);
 
@@ -726,6 +765,9 @@ file_sync_part(struct file_ctx *c, u32 part)
 
         {
             void *const td = dev_curthread();
+#if LKL_CORE_TEST
+            file_test_model(FILE_OP_FSYNC, c->health != NULL ? (int)c->health->unit : -1, 0, 0);
+#endif
             const int hw = lkl_hw_enter(LKL_HW_FSYNC, td);
 
             error = DK(kern_fsync)(td, p->kfd, 1);
@@ -2033,7 +2075,7 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
     c->part = (struct file_part *)(c->sets + nsets);
     c->read_only = (disk->flags & LKL_BOOT_F_DISK_RO) != 0;
     c->capacity = disk->size;
-    if (!c->read_only && (disk->flags & LKL_BOOT_F_DISK_SWAP) != 0) {
+    if (!c->read_only) {                    /* every writable disk: writes ignore O_DIRECT in BFS and stay dirty in Sony's buffer cache (docs/PS5_DISK_STALL.md) */
         c->trim_cap = FILE_SWAP_TRIM_BYTES;
 #ifdef LKL_DEV_TEST
         if (dev_blk_file_test_trim_bytes != 0)

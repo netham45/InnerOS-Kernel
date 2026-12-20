@@ -271,6 +271,9 @@ static void t_hostlog_rate_run(int sequential)
     uint32_t gap; int total, lines, maxlen;
     const uint64_t base = 20000ull * 1000000ull;
 
+    extern int dev_blk_file_test_trim_bytes;
+
+    dev_blk_file_test_trim_bytes = 0x7fffffff;                           /* this counts the log's records of writes and FLUSH fsyncs: no host-dirty trim in it (t_root_trimmed covers that) */
     CHECK_EQ(begin_queues(0, 1u << 20, 64ull << 30, &d, 1), 0);
     dev_blk_file_test_assume_allocated = 0;
     hl_reset_capture();
@@ -287,6 +290,7 @@ static void t_hostlog_rate_run(int sequential)
     atomic_store(&g_fake_ns, base + (uint64_t)(SECONDS + 2) * 1000000000ull);
     dev_blk_wlog_tick();
     end();
+    dev_blk_file_test_trim_bytes = 0;
     total = hl_all(rec, CALLS + 1024, &gap, &maxlen, -1, &lines);
     CHECK_EQ(total, CALLS);                                              /* every call is one record: a write, or the one fsync of a FLUSH (the dirty part) */
     CHECK_EQ(gap, 0);

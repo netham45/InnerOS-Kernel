@@ -1031,6 +1031,88 @@ static void test_pri_remote(void)
     CHECK(lkl_host_pri_apply == NULL && lkl_host_pri_remote == 0);
 }
 
+/* Spare kthreads and the host-object reserve (host_thread.c / host_obj.c): thread_create and sem/mutex alloc are called by Linux with the CPU lease held and must not wait for the host's
+ * allocator.  The pool is off in every other test (host_test_spare_target / host_test_obj_reserve are 0) so their thread counts stay exact; here it keeps 4 parked kthreads. */
+extern lkl_u32 host_test_spare_target, host_test_obj_reserve;
+void host_spare_stats(lkl_u64 *hits, lkl_u64 *misses);
+void host_obj_reserve_stats(lkl_u64 *hits, lkl_u64 *misses);
+lkl_u32 host_obj_live(void);
+static void *spare_td_seen[32];
+static int spare_ran;
+static int spare_hold;
+static void spare_body(void *p)
+{
+    int i = (int)(long)p;
+
+    spare_td_seen[i] = lkl_host_curthread();
+    __atomic_add_fetch(&spare_ran, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&spare_hold, __ATOMIC_SEQ_CST))
+        usleep(500);
+}
+static int pred_nkthread_n(void *p) { struct lkl_host_stats st; lkl_host_stats(&st); return st.nkthread == (unsigned)(long)p; }
+static int pred_spare_ran(void *p) { return __atomic_load_n(&spare_ran, __ATOMIC_SEQ_CST) == (int)(long)p; }
+static void test_spare_pool(void)
+{
+    struct lkl_host_cfg off = { 0, 0, 0, 0 };
+    lkl_thread_t t[16];
+    struct lkl_sem *sems[40];
+    lkl_u64 h0, m0, h1, m1, rh0, rm0, rh1, rm1;
+    int i, tries;
+
+    spare_ran = 0;
+    spare_hold = 0;
+    host_test_spare_target = 4;
+    host_test_obj_reserve = 1;
+    CHECK(lkl_host_init(&ki, &kabi, &off) == 0);
+    CHECK(wait_for(pred_nkthread_n, (void *)6, 5000));          /* the anchor, the refill thread and four parked spares */
+    host_spare_stats(&h0, &m0);
+
+    /* three creations are answered by parked spares: the handle is the thread's own pointer, the body runs, join works, and the pool refills */
+    for (i = 0; i < 3; i++) { t[i] = ops->thread_create(spare_body, (void *)(long)i); CHECK(t[i] != 0); }
+    host_spare_stats(&h1, &m1);
+    CHECK(h1 - h0 == 3 && m1 == m0);
+    for (i = 0; i < 3; i++) CHECK(ops->thread_join(t[i]) == 0);
+    CHECK(wait_for(pred_spare_ran, (void *)3, 3000));
+    for (i = 0; i < 3; i++) CHECK(spare_td_seen[i] == (void *)t[i]);
+    CHECK(wait_for(pred_nkthread_n, (void *)6, 5000));          /* refilled to the target */
+
+    /* a burst beyond the parked spares: the surplus is launched the old way, everything runs and joins, handles are unique */
+    spare_hold = 1;
+    for (i = 0; i < 12; i++) { t[i] = ops->thread_create(spare_body, (void *)(long)(3 + i)); CHECK(t[i] != 0); }
+    for (i = 0; i < 12; i++) { int j; for (j = 0; j < i; j++) CHECK(t[i] != t[j]); }
+    CHECK(wait_for(pred_spare_ran, (void *)15, 5000));
+    __atomic_store_n(&spare_hold, 0, __ATOMIC_SEQ_CST);
+    for (i = 0; i < 12; i++) CHECK(ops->thread_join(t[i]) == 0);
+    host_spare_stats(&h1, &m1);
+    CHECK(h1 - h0 + m1 - m0 == 15 && h1 - h0 >= 3 && m1 - m0 >= 1);
+    CHECK(wait_for(pred_nkthread_n, (void *)6, 5000));
+
+    /* the reserve: the first allocation of a kind teaches its size, the refill thread prepares blocks, later allocations are served from it; the registry counts only live objects */
+    host_obj_reserve_stats(&rh0, &rm0);
+    for (tries = 0; tries < 5000; tries++) {
+        struct lkl_sem *s = ops->sem_alloc(0);
+
+        CHECK(s != NULL);
+        ops->sem_free(s);
+        host_obj_reserve_stats(&rh1, &rm1);
+        if (rh1 > rh0)
+            break;
+        usleep(1000);
+    }
+    CHECK(rh1 > rh0);
+    for (i = 0; i < 40; i++) { sems[i] = ops->sem_alloc(i & 1); CHECK(sems[i] != NULL); }
+    CHECK(host_obj_live() == 40);
+    for (i = 0; i < 40; i++) ops->sem_free(sems[i]);
+    CHECK(host_obj_live() == 0);
+    host_obj_reserve_stats(&rh1, &rm1);
+    CHECK(rh1 - rh0 >= 20);
+
+    CHECK(lkl_host_fini() == 0);
+    CHECK(host_nkthread() == 0);
+    host_test_spare_target = 0;
+    host_test_obj_reserve = 0;
+}
+
 /* LKL_BOOT_F_ONE_HOST_CPU: with the setting every LKL kthread (the anchor and each thread_create) restricts itself, on itself, to the one CPU before it runs anything; without it the
  * import is never called; a refused / impossible request fails the init and leaves the host down. */
 extern unsigned host_test_create_bound_ms;
@@ -4171,6 +4253,7 @@ int main(void)
     test_one_host_cpu();
     test_cpu_hook();
     test_pri_remote();
+    test_spare_pool();
     test_dead_does_not_survive_reinit();
     test_stacks();
     test_stack_abandon();

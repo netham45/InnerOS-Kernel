@@ -2733,6 +2733,18 @@ blk_destroy_unregistered(struct dev_blk *b)
     blk_release(&b->dev);
 }
 
+/* The write-back ring size: the target's (PS5: 4 MiB root, 32 MiB swap; the FreeBSD tiers: none).  A test blob can ask for the PS5's ring on the VM tier with `blk_wb_kib=4096`, so the tier
+ * measures the cached-write behaviour the console has (docs/PS5_DISK_STALL.md). */
+static u32
+blk_wb_bytes(void)
+{
+#if LKL_CORE_TEST
+    return (u32)(lkl_core_user_option("blk_wb_kib", LKL_TARGET_BLK_WB_BYTES >> 10) << 10);
+#else
+    return LKL_TARGET_BLK_WB_BYTES;
+#endif
+}
+
 int
 dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
 {
@@ -2750,8 +2762,10 @@ dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
             be->release(be->ctx);
         return LKL_EINVAL;
     }
+    const u32 wb_bytes = blk_wb_bytes();
+
     njobs = nqueues * DEV_BLK_QUEUE_DEPTH +
-            (be->swap && LKL_TARGET_BLK_WB_BYTES != 0 ?
+            (be->swap && wb_bytes != 0 ?
              DEV_BLK_SWAP_WB_JOBS : DEV_BLK_WB_JOBS);
     b = dev_alloc(sizeof(*b) + njobs * sizeof(b->jobs[0]));
     if (b == NULL) {
@@ -2832,13 +2846,12 @@ dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
         b->jobs[j].next = b->available;
         b->available = &b->jobs[j];
     }
-    if (LKL_TARGET_BLK_WB_BYTES != 0 && !be->read_only && !be->write_through) {
+    if (wb_bytes != 0 && !be->read_only && !be->write_through) {
         b->swap_cache = be->swap;
         b->wb_job_limit = be->swap ? DEV_BLK_SWAP_WB_JOBS : DEV_BLK_WB_JOBS;
         b->admit_job_limit = be->swap ? BLK_SWAP_ADMIT_WRITE_JOBS : BLK_ADMIT_WRITE_JOBS;
         b->admit_byte_limit = be->swap ? BLK_SWAP_ADMIT_WRITE_BYTES : BLK_ADMIT_WRITE_BYTES;
-        b->wb_size = be->swap ? LKL_TARGET_BLK_WB_BYTES * BLK_SWAP_WB_MULTIPLIER :
-                                LKL_TARGET_BLK_WB_BYTES;
+        b->wb_size = be->swap ? wb_bytes * BLK_SWAP_WB_MULTIPLIER : wb_bytes;
         b->wb_buf = dev_alloc(b->wb_size);
         if (b->wb_buf == NULL) {
             b->swap_cache = 0;

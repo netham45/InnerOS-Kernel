@@ -1111,8 +1111,18 @@ static void wb_position_ratio(struct dirty_throttle_control *dtc)
 
 	dtc->pos_ratio = 0;
 
-	if (unlikely(dtc->dirty >= limit))
+	if (unlikely(dtc->dirty >= limit)) {
+		/*
+		 * LKL: other devices' dirty and writeback pages (a stuck disk's, and the swap device's: swap writeback is NR_WRITEBACK too) count in dtc->dirty, and
+		 * once they fill the global limit every dirtier of every device stopped at the maximum pause (a bulk writer of a healthy disk asleep for a whole stall of
+		 * another disk; scripts/core-diskstall.py `otherbulk`, docs/PS5_DISK_STALL.md).  A wb that stays well inside the share it earned by its own writeout
+		 * (bounded by the bdi's max_ratio) keeps its own pace instead: the pages of all wbs together stay under the sum of those shares, and a wb above half of
+		 * its share (the stuck one: it earns nothing) stays stopped.
+		 */
+		if (dtc->wb_dirty < wb_thresh / 2)
+			dtc->pos_ratio = 1 << RATELIMIT_CALC_SHIFT;
 		return;
+	}
 
 	/*
 	 * global setpoint

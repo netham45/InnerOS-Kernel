@@ -71,6 +71,9 @@ void *host_obj_alloc_at(unsigned long size, u32 kind, int zero, void *caller);
 int  host_alloc_audit_init(void);       /* before the first allocation; tracks only when host_cfg.flags has ALLOC_AUDIT */
 void host_alloc_audit_report(void);     /* end of lkl_host_fini: log the survivors, drop the table */
 void  host_kfree(void *p);
+#if LKL_CORE_TEST
+void host_test_famine_wait(void);       /* host.c: sleep while the test stall model's page famine is on (blk_stall_famine=1) */
+#endif
 
 /* The current thread: pcpu->pc_curthread via %gs (amd64), offset from kabi. */
 #ifdef LKL_HOST_TEST
@@ -151,6 +154,12 @@ void host_mutex_wd_peek(struct lkl_mutex *m, u32 *state, void **owner);
 struct lkl_mutex;
 int  host_obj_init(void);
 void host_obj_free(void *p);
+int  host_obj_reserve_wanted(void);                         /* host_obj.c: the reserve of semaphores and mutexes is on (the refill thread must run) */
+void host_obj_reserve_fill(void);                           /* host_obj.c: top it up; may sleep (the refill thread only) */
+void host_obj_reserve_stats(u64 *hits, u64 *misses);        /* lease-side allocations answered from the reserve / by the allocator */
+void host_spare_kick(void);                                 /* host_thread.c: wake the refill thread (spare kthreads and the object reserve) */
+int  host_spare_stopping(void);                             /* the pool is being stopped or the core is DEAD */
+void host_spare_stats(u64 *hits, u64 *misses);              /* thread_create answered from a spare kthread / launched the slow way */
 u32  host_obj_live(void);
 u32  host_obj_reclaimed_last(void);
 void host_obj_reclaim(void);

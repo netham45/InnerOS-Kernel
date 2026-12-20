@@ -4019,7 +4019,7 @@ int main(void)
     t_bfs_no_import();
     t_swap_dirty_trim();
     t_swap_dirty_trim_error();
-    t_root_not_trimmed();
+    t_root_trimmed();
     t_bfs_failed_batch();
     t_bfs_group_commit();
     t_read_cache();

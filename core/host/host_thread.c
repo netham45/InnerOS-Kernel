@@ -551,6 +551,9 @@ host_thread_create_named_budget(void (*fn)(void *), void *arg,
      * whose creator gave up (cancelled, never started) stays counted until the late thread has left, so a rollback can wait for it. */
     H_ADD(&g_nkthread, 1);
     for (tries = 0;; tries++) {
+#if LKL_CORE_TEST
+        host_test_famine_wait();        /* the kernel stack of a new kthread needs pages the stalled disk's famine has taken */
+#endif
         err = HK(kproc_kthread_add)(kthread_main, l, &g_kproc, &td, 0, (int)pages, "lkl", "%s", name);
         if (err != 12 /* ENOMEM */ || tries >= 500 ||
             (deadline && host_op_time() >= deadline))
@@ -687,11 +690,208 @@ host_thread_exit_self(void)
     lkl_host_dead(LKL_HOST_DEAD_INTERNAL);
 }
 
-/* ---- ops ------------------------------------------------------------------- */
+/* ---- spare kthreads and the host-object reserve --------------------------------------------------------------------------------------------------------------------------- */
+/*
+ * A Linux kernel thread (kthreadd's kworkers, jbd2, kswapd's helpers, io workers) becomes a host kthread through lkl_host_operations.thread_create, which Linux calls from copy_thread with the
+ * CPU lease held.  kproc_kthread_add() allocates a kernel stack and the new thread has to be scheduled and register itself before thread_create returns, so under a host page famine (every I/O
+ * thread of the core asleep in vm_wait/getblk behind a stuck BFS write, collector log pf95b: `blk hostwait` 100 % `vmwait`, `lease-long owner=kthreadd blocked_ms` 3 s to 92 s) the lease holder, and
+ * with it that CPU's whole runqueue and every kernel thread creation of the guest, waited for the page daemon.  The launch is therefore done ahead of time, off the lease: a refill kthread keeps
+ * HOST_SPARE_TARGET idle "lkl-task" kthreads parked in spare_main(); thread_create hands the function to one of them (a CAS and a wake, nothing that sleeps or allocates) and only falls back to
+ * the old launch when none is idle.  The handle is the spare's own thread pointer, as for any kthread, and the thread behaves as one created at that moment (join, detach, exit, DEAD unwinding).
+ * The same refill thread keeps the object reserve of host_obj.c (semaphores and mutexes: init_ti allocates a semaphore per task under the lease; M_WAITOK sleeps in vm_wait as well) full.
+ */
+#ifdef LKL_HOST_TEST
+u32 host_test_spare_target;                /* host tests: spares kept (0 = no pool, so their thread counts stay exact); tests of the pool set it before init */
+#define HOST_SPARE_TARGET host_test_spare_target
+#elif LKL_CORE_TEST
+extern unsigned long lkl_core_user_option(const char *key, unsigned long dflt);
+#define HOST_SPARE_TARGET (lkl_core_user_option("host_pool_off", 0) ? 0u : 12u)   /* test blobs only: `host_pool_off=1` is the "before" of the VM A/B (scripts/core-diskstall.py) */
+#else
+#define HOST_SPARE_TARGET 12u
+#endif
+#define SPARE_MAX 32u
+#define SPARE_LOW(t) ((t) / 2u)
+enum { SP_FREE = 0, SP_STARTING, SP_PARKED, SP_CLAIMED, SP_RUN, SP_STOP };
+struct spare {
+    u32 state;
+    void (*fn)(void *);
+    void *arg;
+    unsigned long tid;                  /* the parked thread's handle (curthread), valid once state is PARKED */
+};
+static struct spare g_spare[SPARE_MAX];
+static u32 g_spare_idle;                /* PARKED + STARTING: what the refill thread counts against the target */
+static u32 g_spare_stop;
+static u32 g_spare_kick;                /* the refill thread's wake word: bumped by every kick */
+static unsigned long g_spare_refill_tid;
+static u64 g_spare_hits, g_spare_misses;   /* thread_create answered from a spare / launched the slow way (host_thread_life) */
+
+int
+host_spare_stopping(void)
+{
+    return H_LOAD(&g_spare_stop) != 0 || host_is_dead();
+}
+
+void
+host_spare_stats(u64 *hits, u64 *misses)
+{
+    *hits = H_LOAD(&g_spare_hits);
+    *misses = H_LOAD(&g_spare_misses);
+}
+
+void
+host_spare_kick(void)
+{
+    H_ADD(&g_spare_kick, 1);
+    host_wake_all(&g_spare_kick);
+}
+
+static void
+spare_main(void *arg)
+{
+    struct spare *s = arg;
+    u32 st;
+    void (*fn)(void *);
+    void *farg;
+    struct host_rec *r;
+
+    s->tid = (unsigned long)host_curthread();
+    H_STORE(&s->state, SP_PARKED);          /* STARTING was counted idle already */
+    for (;;) {
+        st = H_LOAD(&s->state);
+        if (st == SP_RUN || st == SP_STOP)
+            break;
+        if (st == SP_PARKED && H_LOAD(&g_spare_stop)) {     /* the pool was stopped while this thread was still starting */
+            u32 want = SP_PARKED;
+
+            if (h_cas32(&s->state, &want, SP_STOP)) {
+                st = SP_STOP;
+                break;
+            }
+            continue;
+        }
+        if (host_wait_ne(&s->state, st)) {  /* DEAD: nobody will use this spare */
+            H_STORE(&s->state, SP_FREE);
+            host_op_thread_detach();
+            return;
+        }
+    }
+    fn = s->fn;
+    farg = s->arg;
+    s->fn = NULL;
+    s->arg = NULL;
+    if (st == SP_STOP) {
+        H_STORE(&s->state, SP_FREE);
+        host_op_thread_detach();
+        return;
+    }
+    H_STORE(&s->state, SP_FREE);            /* the slot is the refill thread's again; this thread is an ordinary kthread from here on */
+    r = host_rec_find(host_curthread());
+    if (r != NULL)
+        H_STORE(&r->fn, fn);
+    fn(farg);
+}
+
+/* Hand fn(arg) to an idle spare; 0 when there is none (the caller launches a thread itself).  Never sleeps, allocates or takes a lock. */
+static unsigned long
+spare_take(void (*fn)(void *), void *arg)
+{
+    u32 i, target = HOST_SPARE_TARGET;
+
+    if (target == 0 || H_LOAD(&g_spare_stop) || host_is_dead())
+        return 0;
+    for (i = 0; i < SPARE_MAX; i++) {
+        struct spare *s = &g_spare[i];
+        u32 want = SP_PARKED;
+        unsigned long tid;
+
+        if (H_LOAD(&s->state) != SP_PARKED || !h_cas32(&s->state, &want, SP_CLAIMED))
+            continue;
+        tid = s->tid;
+        s->fn = fn;
+        s->arg = arg;
+        H_STORE(&s->state, SP_RUN);
+        host_wake_all(&s->state);
+        if (H_SUB(&g_spare_idle, 1) - 1 < SPARE_LOW(target))
+            host_spare_kick();
+        H_ADD(&g_spare_hits, 1);
+        return tid;
+    }
+    H_ADD(&g_spare_misses, 1);
+    host_spare_kick();
+    return 0;
+}
+
+static void
+spare_refill_main(void *unused)
+{
+    (void)unused;
+    host_op_thread_detach();                /* nobody joins it: fini stops it by g_spare_stop */
+    for (;;) {
+        u32 seen = H_LOAD(&g_spare_kick), i, target = HOST_SPARE_TARGET;
+
+        if (H_LOAD(&g_spare_stop) || host_is_dead())
+            return;
+        host_obj_reserve_fill();            /* sleeps in vm_wait when the host is out of pages: that is what this thread is for */
+        while (!H_LOAD(&g_spare_stop) && !host_is_dead() && H_LOAD(&g_spare_idle) < target) {
+            struct spare *s = NULL;
+            u32 want = SP_FREE;
+
+            for (i = 0; i < SPARE_MAX; i++)
+                if (H_LOAD(&g_spare[i].state) == SP_FREE && h_cas32(&g_spare[i].state, &want, SP_STARTING)) {
+                    s = &g_spare[i];
+                    break;
+                }
+            if (s == NULL)
+                break;
+            H_ADD(&g_spare_idle, 1);
+            if (host_thread_create_named(spare_main, s, "lkl-task") == 0) {
+                H_SUB(&g_spare_idle, 1);
+                H_STORE(&s->state, SP_FREE);
+                break;                      /* the host cannot make a thread now: try again at the next kick */
+            }
+        }
+        if (host_wait_ne(&g_spare_kick, seen))
+            return;                         /* DEAD */
+    }
+}
+
+static void
+spare_pool_start(void)
+{
+    u32 i;
+
+    for (i = 0; i < SPARE_MAX; i++)
+        H_STORE(&g_spare[i].state, SP_FREE);
+    H_STORE(&g_spare_idle, 0);
+    H_STORE(&g_spare_stop, 0);
+    if (HOST_SPARE_TARGET == 0 && !host_obj_reserve_wanted())
+        return;
+    g_spare_refill_tid = host_thread_create_named(spare_refill_main, NULL, "lkl-spare");   /* a failure leaves the slow path: nothing depends on the pool */
+}
+
+static void
+spare_pool_stop(void)
+{
+    u32 i;
+
+    H_STORE(&g_spare_stop, 1);
+    host_spare_kick();
+    for (i = 0; i < SPARE_MAX; i++) {
+        u32 want = SP_PARKED;
+
+        if (h_cas32(&g_spare[i].state, &want, SP_STOP))
+            host_wake_all(&g_spare[i].state);
+    }
+    g_spare_refill_tid = 0;
+}
 
 lkl_thread_t
 host_op_thread_create(void (*f)(void *), void *arg)
 {
+    unsigned long tid = spare_take(f, arg);
+
+    if (tid != 0)
+        return (lkl_thread_t)tid;
     return (lkl_thread_t)host_thread_create_named(f, arg, "lkl-task");
 }
 
@@ -778,6 +978,7 @@ host_thread_init(void)
         return LKL_ENOMEM;
     }
     g_anchor_td = (void *)g_anchor_tid;
+    spare_pool_start();
     return 0;
 }
 
@@ -789,9 +990,10 @@ host_thread_fini(void)
 
     if (g_anchor_tid == 0)
         return 0;
+    spare_pool_stop();                  /* the parked spares and the refill thread leave on their own */
     /* A thread that was just joined still has to release its record and leave
      * (nkthread drops after the join returns): give those transients a moment. */
-    for (n = 0; n < 100 && H_LOAD(&g_nkthread) > lkl_host_irq_pump_count(); n++)
+    for (n = 0; n < 1000 && H_LOAD(&g_nkthread) > lkl_host_irq_pump_count(); n++)
         (void)HK(pause_sbt)("lklfini", HOST_SBT_1MS, 0, 0);
     if (H_LOAD(&g_nkthread) > lkl_host_irq_pump_count())
         return LKL_EBUSY;

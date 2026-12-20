@@ -118,6 +118,72 @@ host_alloc_audit_report(void)
     HK(free)(tab, HK(m_lkl));
 }
 
+#if LKL_CORE_TEST
+extern unsigned long lkl_core_user_option(const char *key, unsigned long dflt);
+__attribute__((weak)) unsigned long lkl_core_user_option(const char *key, unsigned long dflt) { (void)key; return dflt; }
+unsigned long long host_op_time(void);
+
+/* Test-only stall model of the host disk (dev_blk_file.c file_test_model documents the options).  `armed` is set by the doorbell, the windows are measured from the moment it was set.  Both
+ * the disk workers (host_test_stall_remaining_ns(0)) and, with blk_stall_famine=1, every sleeping host allocation and kthread creation (host_test_famine_wait) ask the same clock, so the
+ * page famine that goes with a stuck BFS write is reproduced without a PS5. */
+static struct { u64 origin_ns; u32 armed; } stall_model;
+
+void
+host_test_stall_arm(int on)
+{
+    u32 zero = 0;
+
+    if (!on) {
+        if (__atomic_exchange_n(&stall_model.armed, 0, __ATOMIC_SEQ_CST) != 0)
+            (void)host_log_printf("core: test stall model disarmed");
+        return;
+    }
+    if (__atomic_load_n(&stall_model.armed, __ATOMIC_SEQ_CST) != 0)
+        return;
+    __atomic_store_n(&stall_model.origin_ns, host_op_time(), __ATOMIC_SEQ_CST);
+    if (__atomic_compare_exchange_n(&stall_model.armed, &zero, 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        (void)host_log_printf("core: test stall model armed stall_ms=%lu after_ms=%lu period_ms=%lu famine=%lu", lkl_core_user_option("blk_stall_ms", 0),
+                              lkl_core_user_option("blk_stall_after_ms", 0), lkl_core_user_option("blk_stall_period_ms", 0), lkl_core_user_option("blk_stall_famine", 0));
+}
+
+/* Nanoseconds left of the window now open (0 = none; with `alloc` only while blk_stall_famine=1). */
+u64
+host_test_stall_remaining_ns(int alloc)
+{
+    u64 len, after, period, repeat, t, k, off;
+
+    if (!__atomic_load_n(&stall_model.armed, __ATOMIC_SEQ_CST))
+        return 0;
+    len = (u64)lkl_core_user_option("blk_stall_ms", 0) * 1000000ull;
+    if (len == 0 || (alloc && lkl_core_user_option("blk_stall_famine", 0) == 0))
+        return 0;
+    after = (u64)lkl_core_user_option("blk_stall_after_ms", 0) * 1000000ull;
+    period = (u64)lkl_core_user_option("blk_stall_period_ms", 0) * 1000000ull;
+    repeat = lkl_core_user_option("blk_stall_repeat", period != 0 ? 1000000ul : 1ul);
+    t = host_op_time() - __atomic_load_n(&stall_model.origin_ns, __ATOMIC_SEQ_CST);
+    if (t < after)
+        return 0;
+    t -= after;
+    k = period != 0 ? t / period : 0;
+    if (k >= repeat)
+        return 0;
+    off = t - k * period;
+    return off < len ? len - off : 0;
+}
+
+void
+host_test_famine_wait(void)
+{
+    u64 rem;
+
+    while (host_ki != NULL && (rem = host_test_stall_remaining_ns(1)) != 0) {
+        if (rem > 10000000ull)
+            rem = 10000000ull;
+        (void)HK(pause_sbt)("lklfam", (lkl_s64)((rem << 32) / 1000000000ull), 0, 0);
+    }
+}
+#endif
+
 void *
 host_kmalloc_at(unsigned long size, int zero, u32 kind, void *caller)
 {
@@ -126,6 +192,9 @@ host_kmalloc_at(unsigned long size, int zero, u32 kind, void *caller)
 
     if (host_ki == NULL)
         return NULL;
+#if LKL_CORE_TEST
+    host_test_famine_wait();            /* a stuck disk starves the host of pages: M_WAITOK sleeps until it recovers */
+#endif
     p = HK(malloc)(size, HK(m_lkl), HOST_M_WAITOK | (zero ? HOST_M_ZERO : 0));
     tab = __atomic_load_n(&audit_tab, __ATOMIC_RELAXED);
     if (p != NULL && tab != NULL)

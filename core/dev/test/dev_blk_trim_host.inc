@@ -2,7 +2,7 @@
  * dev_blk_trim_host.inc - the host-dirty bound of a swap disk (dev_blk_file.c file_trim_dirty), included by dev_blk_host.c after the BFS sync tests.
  *
  * A swap disk never sees a guest FLUSH, so its host writes stay in Sony's buffer cache until BFS writes them (BL4 load: 370-420 MiB of swap, unsynced for 2+ minutes, beside a
- * ~600 MiB flexible-memory budget).  The writer that takes the disk's host writes past the trim line fsyncs the parts with unsynced writes; a root disk is left to the guest's FLUSH.
+ * ~600 MiB flexible-memory budget).  The writer that takes the disk's host writes past the trim line fsyncs the parts with unsynced writes; a root disk is trimmed the same way (BFS ignores O_DIRECT on writes: 7 GB of shader-replay writes at 30-50 MiB/s between the guest's FLUSHes filled the host's free pages).
  * The line is 3 blocks (192 KiB) here (dev_blk_file_test_trim_bytes); the mock disk is one part.
  */
 extern int dev_blk_file_test_trim_bytes;
@@ -55,8 +55,8 @@ static void t_swap_dirty_trim_error(void)
     dev_blk_file_test_trim_bytes = 0;
 }
 
-/* A root disk is never trimmed, however much it writes: its guest sends FLUSH. */
-static void t_root_not_trimmed(void)
+/* A root disk is trimmed like a swap disk, however rarely its guest sends FLUSH: eight blocks cross a three-block line twice. */
+static void t_root_trimmed(void)
 {
     struct drv d; int used;
 
@@ -64,7 +64,7 @@ static void t_root_not_trimmed(void)
     CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
     for (unsigned b = 0; b < 8; b++)
         CHECK_EQ(hole_write(&d, b, 1, 0x80 + (int)b, &used), 0);
-    CHECK_EQ(g_fsync_calls, 0);
+    CHECK_EQ(g_fsync_calls, 2);
     end();
     dev_blk_file_test_trim_bytes = 0;
 }
