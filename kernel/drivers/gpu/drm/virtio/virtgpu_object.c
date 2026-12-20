@@ -302,13 +302,25 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 						    ents, nents);
 	} else if (params->virgl) {
 		/* A plain SHARED (VIRGL_BIND_SHARED, 1 << 20) PIPE_TEXTURE_2D, one level and layer: the video frames and the buffers that user space fills through mmap(dma-buf) and that the GPU
-		 * then samples.  Its guest pages are laid out at raw_size / height bytes a row (Mesa aligns the row), which virtgpu_dmabuf_end_cpu_access sends as the transfer's stride. */
+		 * then samples.  The rows of its guest pages are params->stride bytes apart.  Mesa (virgl_drm_winsys_resource_create: createcmd.stride = width * bytes per texel) lays the
+		 * texture out TIGHT and hands GBM, and so Chromium, that same pitch (virgl_resource_layout: util_format_get_stride); the SIZE it asks for is only an estimate for a pitch aligned to
+		 * 256 (virgl_resource_shared_tex_size: 737280 = 2048 * 360 for 1920-byte rows).  A pitch derived from size / height (2048) is therefore 128 bytes too wide per row for 480x360
+		 * and shears the picture row by row; it is the fallback only when user space gives none.  virtgpu_dmabuf_end_cpu_access sends it as the transfer's stride. */
 		if (params->target == 2 && (params->bind & (1u << 20)) && params->height && params->depth <= 1 && params->array_size <= 1 && params->last_level == 0 &&
-		    params->nr_samples <= 1 && raw_size % params->height == 0 && raw_size / params->height >= params->width && !((raw_size / params->height) & 3)) {
-			bo->cpu_ctx = params->ctx_id;
-			bo->cpu_w = params->width;
-			bo->cpu_h = params->height;
-			bo->cpu_stride = raw_size / params->height;
+		    params->nr_samples <= 1) {
+			u32 stride = params->stride ? params->stride : (raw_size % params->height == 0 ? raw_size / params->height : 0);
+			static atomic_t shared_logged = ATOMIC_INIT(0);
+			int n = atomic_inc_return(&shared_logged);
+
+			if (n <= 32 || !(n & (n - 1)))
+				pr_info("ps5: virtio-gpu shared texture: %ux%u bind=0x%x fmt=%u size=%lu stride(user space)=%u stride(used)=%u ctx=%u (#%d)\n", params->width, params->height,
+					params->bind, params->format, raw_size, params->stride, stride, params->ctx_id, n);
+			if (stride >= params->width && !(stride & 3) && (u64)stride * (params->height - 1) + params->width * 4ull <= raw_size) {
+				bo->cpu_ctx = params->ctx_id;
+				bo->cpu_w = params->width;
+				bo->cpu_h = params->height;
+				bo->cpu_stride = stride;
+			}
 		}
 		virtio_gpu_cmd_resource_create_3d(vgdev, bo, params,
 						  objs, fence);

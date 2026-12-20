@@ -85,6 +85,7 @@ struct virtio_gpu_object_params {
 	uint32_t last_level;
 	uint32_t nr_samples;
 	uint32_t flags;
+	uint32_t stride;	/* the row pitch user space laid the guest pages out with (drm_virtgpu_resource_create.stride); 0: not given */
 
 	/* blob resources only */
 	uint32_t ctx_id;

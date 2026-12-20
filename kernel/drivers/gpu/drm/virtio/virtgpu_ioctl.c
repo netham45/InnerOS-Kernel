@@ -170,6 +170,7 @@ static int virtio_gpu_resource_create_ioctl(struct drm_device *dev, void *data,
 		params.last_level = rc->last_level;
 		params.nr_samples = rc->nr_samples;
 		params.flags = rc->flags;
+		params.stride = rc->stride;
 	} else {
 		if (rc->depth > 1)
 			return -EINVAL;
