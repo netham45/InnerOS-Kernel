@@ -25,8 +25,8 @@ extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 #define EW_SLOTS     1024u               /* stranded endpoints tracked at once; a full table drops the new sample, never evicts */
 #define EW_FIRST_MS  10000ull
 #if LKL_CORE_TEST
-extern unsigned long lkl_core_user_option(const char *key, unsigned long dflt);
-#define EW_FIRST() ((lkl_u64)lkl_core_user_option("eptwatch_first_ms", EW_FIRST_MS))      /* test blobs: report a stranded endpoint after this many ms (the stall model's freezes last 2-10 s) */
+extern unsigned long lkl_core_user_option(const char *key, unsigned long dflt) __attribute__((weak));      /* weak: the host test of this file links without the boot code */
+#define EW_FIRST() (lkl_core_user_option != (void *)0 ? (lkl_u64)lkl_core_user_option("eptwatch_first_ms", EW_FIRST_MS) : EW_FIRST_MS)      /* test blobs: report a stranded endpoint after this many ms (the stall model's freezes last 2-10 s) */
 #else
 #define EW_FIRST() EW_FIRST_MS
 #endif
