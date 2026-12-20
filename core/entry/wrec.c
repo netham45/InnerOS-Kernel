@@ -1,8 +1,8 @@
 /*
  * wrec.c - prints the per-thread wait recorder (core/vec/vec_wrec.h, filled by vec_handle) from the wake watchdog thread; the line grammar is in wrec.h.
  *
- * Every 15 s the printer visits the thread records once (a bounded copy of each, LKL_WREC_SLOTS of them), takes the WR_TOP threads that spent the longest in entries into Linux since the
- * previous visit (the record's `total` minus the total the printer saw then), and prints each with its rows.  The rows of a thread that was listed in the previous window are the window's
+ * Every 15 s the printer visits the thread records once (a bounded copy of each, LKL_WREC_SLOTS of them), takes the WR_TOP threads that spent the longest in entries into Linux that were NOT
+ * voluntary waits since the previous visit (the record's `total` - `wait_total` against what the printer saw then: an idle worker's futex / epoll waits do not make a thread busy), and prints each with its rows.  The rows of a thread that was listed in the previous window are the window's
  * (against a copy of that thread's record kept here: WR_TOP copies, not one per thread); the first window a thread is listed they are since it started (cum=1).  The ring of entries of at
  * least 168 ms is read every tick.  All lines go through a small queue of formatted lines and at most WR_PER_TICK of them are printed a tick, so a dump never floods the log ring.
  * Nothing here takes a lock the guest can hold or calls into Linux; the thread that calls it is the wake watchdog's.
@@ -16,7 +16,7 @@ extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) LKL_HIDDEN;
 
 #define WR_WINDOW_NS     15000000000ull         /* the window of the thread lines */
-#define WR_TOP           4u                     /* threads listed a window */
+#define WR_TOP           6u                     /* threads listed a window */
 #define WR_ROWS_SYS      3u
 #define WR_ROWS_FX       2u
 #define WR_ROWS_IO       2u
@@ -28,12 +28,12 @@ extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) LK
 
 struct wr_top {
     struct lkl_wrec rec;
-    lkl_u64 d;                                  /* TSC cycles in entries in the window */
+    lkl_u64 d, d_in, d_wait;                    /* TSC cycles in the window: busy (the rank: time in entries that are not voluntary waits), all entries, voluntary waits */
 };
 
 static struct {
     lkl_u64 last_ns, seq, slow_next;
-    lkl_u64 prev_total[LKL_WREC_SLOTS];
+    lkl_u64 prev_total[LKL_WREC_SLOTS], prev_wait[LKL_WREC_SLOTS];
     lkl_u32 prev_tid[LKL_WREC_SLOTS];
     struct lkl_wrec prev[WR_TOP];               /* the threads listed in the previous window */
     struct wr_top top[WR_TOP];
@@ -130,8 +130,10 @@ wr_pick_rows(const struct lkl_wrec_row *cur, unsigned n, const struct lkl_wrec_r
 }
 
 static void
-wr_thread(const struct lkl_wrec *c, lkl_u64 d, lkl_u64 tsc, lkl_u64 khz)
+wr_thread(const struct wr_top *tp, lkl_u64 tsc, lkl_u64 khz)
 {
+    const struct lkl_wrec *c = &tp->rec;
+    lkl_u64 d = tp->d;
     const struct lkl_wrec *p = (const struct lkl_wrec *)0;
     unsigned j, m, k;
     lkl_u64 dn = c->n, dfn = c->fault_n, dft = c->fault_total, dother = c->other_total;
@@ -157,9 +159,9 @@ wr_thread(const struct lkl_wrec *c, lkl_u64 d, lkl_u64 tsc, lkl_u64 khz)
                       (unsigned long long)c->cur_a1);
     else
         host_snprintf(cur, sizeof(cur), "-");
-    WR_PUT("ps5: wrec t seq=%llu tid=%u tgid=%u %.15s in_ms=%llu n=%llu max_ms=%llu flt=%llu/%llu/%llu@%llx cur=%s other=%llu cum=%d\n", (unsigned long long)wr.seq, c->tid, c->tgid, c->comm,
-           (unsigned long long)(d / khz), (unsigned long long)dn, (unsigned long long)(c->max / khz), (unsigned long long)dfn, (unsigned long long)(dft / khz),
-           (unsigned long long)(c->fault_max / khz), (unsigned long long)c->fault_addr, cur, (unsigned long long)(dother / khz), p == (const struct lkl_wrec *)0);
+    WR_PUT("ps5: wrec t seq=%llu tid=%u tgid=%u %.15s busy_ms=%llu wait_ms=%llu n=%llu max_ms=%llu cum=%d flt=%llu/%llu/%llu@%llx other=%llu cur=%s\n", (unsigned long long)wr.seq, c->tid, c->tgid, c->comm,
+           (unsigned long long)(d / khz), (unsigned long long)(tp->d_wait / khz), (unsigned long long)dn, (unsigned long long)(c->max / khz), p == (const struct lkl_wrec *)0, (unsigned long long)dfn,
+           (unsigned long long)(dft / khz), (unsigned long long)(c->fault_max / khz), (unsigned long long)c->fault_addr, (unsigned long long)(dother / khz), cur);
 
     m = wr_pick_rows(c->sys, LKL_WREC_SYS, p ? p->sys : (const struct lkl_wrec_row *)0, LKL_WREC_SYS, pick, WR_ROWS_SYS);
     for (k = 0; k < m; k++)
@@ -186,18 +188,26 @@ wr_window(lkl_u64 now_ns, lkl_u64 tsc, lkl_u64 khz)
 
     wr.ntop = 0;
     for (slot = 0; slot < LKL_WREC_SLOTS; slot++) {
-        lkl_u64 d;
+        lkl_u64 d, d_in, d_wait;
 
         if (!lkl_vec_wrec_read(slot, &cur)) {
             wr.prev_tid[slot] = 0;
-            wr.prev_total[slot] = 0;
+            wr.prev_total[slot] = wr.prev_wait[slot] = 0;
             continue;
         }
         cur.comm[sizeof(cur.comm) - 1u] = 0;
         live++;
-        d = wr.prev_tid[slot] == cur.tid && cur.total >= wr.prev_total[slot] ? cur.total - wr.prev_total[slot] : cur.total;
+        if (wr.prev_tid[slot] == cur.tid && cur.total >= wr.prev_total[slot] && cur.wait_total >= wr.prev_wait[slot]) {
+            d_in = cur.total - wr.prev_total[slot];
+            d_wait = cur.wait_total - wr.prev_wait[slot];
+        } else {
+            d_in = cur.total;
+            d_wait = cur.wait_total;
+        }
         wr.prev_tid[slot] = cur.tid;
         wr.prev_total[slot] = cur.total;
+        wr.prev_wait[slot] = cur.wait_total;
+        d = d_in > d_wait ? d_in - d_wait : 0;          /* the rank: time that was not a voluntary wait (an idle thread has none) */
         if (d == 0)
             continue;
         busy++;
@@ -212,14 +222,16 @@ wr_window(lkl_u64 now_ns, lkl_u64 tsc, lkl_u64 khz)
             wrec_copy(&wr.top[j], &wr.top[j - 1u], sizeof(wr.top[j]));
         wrec_copy(&wr.top[i].rec, &cur, sizeof(cur));
         wr.top[i].d = d;
+        wr.top[i].d_in = d_in;
+        wr.top[i].d_wait = d_wait;
     }
     wr.seq++;
     lkl_vec_wrec_stats(&claims, &evicts, &slow_n);
-    WR_PUT("ps5: wrec win seq=%llu ms=%llu live=%u busy=%u in_ms=%llu top=%u claims=%llu evict=%llu slow=%llu qdrop=%llu\n", (unsigned long long)wr.seq,
+    WR_PUT("ps5: wrec win seq=%llu ms=%llu live=%u busy=%u busy_ms=%llu top=%u claims=%llu evict=%llu slow=%llu qdrop=%llu\n", (unsigned long long)wr.seq,
            (unsigned long long)((now_ns - wr.last_ns) / 1000000ull), live, busy, (unsigned long long)(sum / khz), wr.ntop, (unsigned long long)claims, (unsigned long long)evicts,
            (unsigned long long)slow_n, (unsigned long long)wr.qdrop);
     for (i = 0; i < wr.ntop; i++)
-        wr_thread(&wr.top[i].rec, wr.top[i].d, tsc, khz);
+        wr_thread(&wr.top[i], tsc, khz);
     for (i = 0; i < WR_TOP; i++) {
         if (i < wr.ntop)
             wrec_copy(&wr.prev[i], &wr.top[i].rec, sizeof(wr.prev[i]));

@@ -8,13 +8,14 @@
  *   - a syscall >= LKL_WREC_ROW_TSC:   the syscall number (sys rows), the futex address and op of a futex wait (fx rows), the fd and request of an ioctl (io rows);
  *   - a page fault / trap:  count, total, longest and the address of the longest (always, every one);
  *   - in flight:            the entry the thread is in right now (number, first two arguments, since when), so a thread that is blocked at this moment is seen too;
- *   - >= LKL_WREC_SLOW_TSC: one event in a bounded ring (thread, kind, number, arguments, duration): the 0.5-1 s stalls one by one.
+ *   - >= LKL_WREC_SLOW_TSC and not a voluntary wait: one event in a bounded ring (thread, kind, number, arguments, duration): the 0.5-1 s stalls one by one;
+ *   - the time in LONG (LKL_WREC_IDLE_TSC) voluntary waits (futex waits, epoll / poll / select, sleeps) is `wait_total`, so a thread's busy time is total - wait_total: an idle thread has none.
  * The core prints from its wake watchdog thread (core/entry/wrec.c, every 15 s: the top threads of the window and their rows; every tick: the new ring events).  Nothing prints, allocates or locks
  * on the thread's side: the record is the thread's own (plain stores of 8 aligned bytes, one writer), the reader copies it and accepts a torn read (a diagnostic, not a contract).
  *
- * Bounded: LKL_WREC_SLOTS thread records (a thread takes one at its first entry, gives it back when its ktask is unregistered; when none of the probed slots is free the coldest, by total
- * time, is evicted and counted), LKL_WREC_SYS / FUTEX / IOCTL rows in each (a new key replaces the smallest row when it is longer than it, the replaced row's time goes to `other`), a ring of
- * LKL_WREC_SLOW_RING events.  About 285 KiB of static memory in all.  The functions are inline over a table the including file owns, so the host test (tests/core_wrec_host.c) drives
+ * Bounded: LKL_WREC_SLOTS thread records (a thread takes one at its first entry, gives it back when its ktask is unregistered; when the pool is full the coldest, by total
+ * time, of LKL_WREC_PROBES slots is evicted and counted), LKL_WREC_SYS / FUTEX / IOCTL rows in each (a new key replaces the smallest row when it is longer than it, the replaced row's time goes to `other`), a ring of
+ * LKL_WREC_SLOW_RING events.  About 570 KiB of static memory in all.  The functions are inline over a table the including file owns, so the host test (tests/core_wrec_host.c) drives
  * the real code with a table of its own.
  */
 #ifndef LKL_VEC_WREC_H
@@ -22,14 +23,15 @@
 
 #include "lkl_core_abi.h"
 
-#define LKL_WREC_SLOTS      512u                /* thread records (a power of two) */
-#define LKL_WREC_PROBES     8u                  /* slots looked at for a thread's record */
+#define LKL_WREC_SLOTS      1024u               /* thread records (a power of two): a pool, a thread takes any free one */
+#define LKL_WREC_PROBES     16u                 /* when the pool is full: the slots from the thread's hash looked at for the coldest */
 #define LKL_WREC_SYS        6u
 #define LKL_WREC_FUTEX      4u
 #define LKL_WREC_IOCTL      3u
 #define LKL_WREC_SLOW_RING  64u
 #define LKL_WREC_ROW_TSC    (1ull << 18)        /* an entry this long (about 164 us at 1.6 GHz) gets a row */
 #define LKL_WREC_SLOW_TSC   (1ull << 28)        /* an entry this long (about 168 ms at 1.6 GHz) is an event of the ring */
+#define LKL_WREC_IDLE_TSC   (1ull << 26)        /* a voluntary wait this long (about 42 ms at 1.6 GHz) is a thread with nothing to do; a shorter one is a thread waiting for another and stays busy time */
 
 #define LKL_WREC_K_SYSCALL  1u
 #define LKL_WREC_K_FAULT    2u                  /* a page fault or a trap: a0 = the address */
@@ -56,6 +58,7 @@ struct lkl_wrec {
     lkl_u64 cur_start, cur_a0, cur_a1;          /* in flight: since (TSC, 0 = not in an entry), the first two arguments */
     lkl_u32 cur_nr, cur_kind;
     lkl_u64 other_total;                        /* the time of the rows that were replaced or too short to take a row's place */
+    lkl_u64 wait_total;                         /* of `total`, the time in calls that are voluntary waits (wrec_is_wait: futex waits, epoll / poll / select, sleeps): an idle thread is all of it */
     lkl_u32 other_n, pad;
     struct lkl_wrec_row sys[LKL_WREC_SYS], fx[LKL_WREC_FUTEX], io[LKL_WREC_IOCTL];
 };
@@ -66,7 +69,7 @@ struct lkl_wrec_slow {
     char comm[16];
 };
 _Static_assert(sizeof(struct lkl_wrec_slow) == 64, "wrec slow event layout");
-_Static_assert(sizeof(struct lkl_wrec_row) == 32 && sizeof(struct lkl_wrec) == 552, "wrec record layout");
+_Static_assert(sizeof(struct lkl_wrec_row) == 32 && sizeof(struct lkl_wrec) == 560, "wrec record layout");
 
 struct lkl_wrec_table {
     struct lkl_wrec slot[LKL_WREC_SLOTS];
@@ -119,18 +122,20 @@ wrec_name(struct lkl_wrec *w, const char *name)
     w->comm[i] = 0;
 }
 
-/* The record of `owner` (a ktask address; tid and tgid its Linux ids): the one it has, or a free one, or the coldest of the probed slots.  Never NULL for a nonzero owner. */
+/* The record of `owner` (a ktask address; tid and tgid its Linux ids): the one it has, or the first free one of the pool.  Only when every record is a live thread's does the coldest (by total time)
+ * of the LKL_WREC_PROBES slots from the owner's hash give its record up, and that is counted (`evicts`); its owner finds the claim word changed at its next entry and takes another. */
 static inline struct lkl_wrec *
 wrec_claim(struct lkl_wrec_table *t, lkl_u64 owner, lkl_u32 tid, lkl_u32 tgid, const char *name)
 {
-    lkl_u32 h = wrec_hash(owner), i, victim = 0;
+    lkl_u32 h = wrec_hash(owner), i, victim = h;
     struct lkl_wrec *w;
     lkl_u64 least = ~0ull;
 
-    for (i = 0; i < LKL_WREC_PROBES; i++) {
-        w = &t->slot[(h + i) & (LKL_WREC_SLOTS - 1u)];
-        lkl_u64 cur = __atomic_load_n(&w->owner, __ATOMIC_ACQUIRE);
+    for (i = 0; i < LKL_WREC_SLOTS; i++) {
+        lkl_u64 cur;
 
+        w = &t->slot[(h + i) & (LKL_WREC_SLOTS - 1u)];
+        cur = __atomic_load_n(&w->owner, __ATOMIC_ACQUIRE);
         if (cur == owner) {
             if (w->tid == 0) {                  /* the thread's Linux identity was not known at its first entry */
                 w->tid = tid;
@@ -150,12 +155,14 @@ wrec_claim(struct lkl_wrec_table *t, lkl_u64 owner, lkl_u32 tid, lkl_u32 tgid, c
             __atomic_fetch_add(&t->claims, 1, __ATOMIC_RELAXED);
             return w;
         }
+    }
+    for (i = 0; i < LKL_WREC_PROBES; i++) {
+        w = &t->slot[(h + i) & (LKL_WREC_SLOTS - 1u)];
         if (w->total < least) {
             least = w->total;
             victim = (h + i) & (LKL_WREC_SLOTS - 1u);
         }
     }
-    /* every probed slot is a live thread's: the coldest gives its record up (its owner finds the claim word changed at its next entry and takes another) */
     w = &t->slot[victim];
     __atomic_store_n(&w->owner, owner, __ATOMIC_RELEASE);
     wrec_zero((char *)w + sizeof(w->owner), sizeof(*w) - sizeof(w->owner));
@@ -236,15 +243,42 @@ wrec_futex_waits(lkl_u32 op)
     return op == 0u || op == 6u || op == 9u || op == 11u || op == 13u;
 }
 
+/* A call that is a voluntary wait (the thread sleeps until something happens): the futex waits, epoll / poll / select, the sleeps, pause, sigsuspend / sigtimedwait, wait4 / waitid (x86-64; the
+ * ia32 equivalents of the same).  `wait_total` is a thread's time in such calls that lasted LKL_WREC_IDLE_TSC or more: ranked out of its busy time and kept out of the stall ring (an idle worker's
+ * 250 ms futex timeout is not a stall).  A shorter wait is a thread waiting for another one (the game's main thread for a worker, a fence): that stays busy time, and its futex rows say what for. */
+static inline int
+wrec_is_wait(lkl_u32 kind, lkl_u32 nr, lkl_u64 a1)
+{
+    if (kind != LKL_WREC_K_SYSCALL)
+        return 0;
+    switch (nr) {
+    case 7: case 23: case 34: case 35: case 61: case 128: case 130: case 230: case 232: case 247: case 270: case 271: case 281: case 441:
+    case LKL_WREC_NR_FUTEX_WAITV:
+        return 1;
+    case LKL_WREC_NR_FUTEX:
+        return wrec_futex_waits((lkl_u32)a1);
+    case LKL_WREC_NR_IA32 + 142: case LKL_WREC_NR_IA32 + 168: case LKL_WREC_NR_IA32 + 162: case LKL_WREC_NR_IA32 + 256:
+    case LKL_WREC_NR_IA32 + 267: case LKL_WREC_NR_IA32 + 308: case LKL_WREC_NR_IA32 + 309: case LKL_WREC_NR_IA32 + 329:
+        return 1;
+    case LKL_WREC_NR_IA32 + 240:
+        return wrec_futex_waits((lkl_u32)a1);
+    default:
+        return 0;
+    }
+}
+
 /* The entry ends.  `nr` is the syscall number (ia32 entries 1024 + number); kind LKL_WREC_K_*; a0 / a1 the first two arguments (a fault: a0 = the address). */
 static inline void
 wrec_end(struct lkl_wrec_table *t, struct lkl_wrec *w, lkl_u32 kind, lkl_u32 nr, lkl_u64 a0, lkl_u64 a1, lkl_u64 t0, lkl_u64 t1)
 {
     lkl_u64 dur = t1 > t0 ? t1 - t0 : 0;
+    int waiting = dur >= LKL_WREC_IDLE_TSC && wrec_is_wait(kind, nr, a1);
 
     __atomic_store_n(&w->cur_start, 0, __ATOMIC_RELAXED);
     w->n++;
     w->total += dur;
+    if (waiting)
+        w->wait_total += dur;
     if (dur > w->max)
         w->max = dur;
     if (kind == LKL_WREC_K_FAULT) {
@@ -266,7 +300,7 @@ wrec_end(struct lkl_wrec_table *t, struct lkl_wrec *w, lkl_u32 kind, lkl_u32 nr,
             wrec_row(w, w->sys, LKL_WREC_SYS, nr, 0, dur);
         }
     }
-    if (dur >= LKL_WREC_SLOW_TSC) {
+    if (dur >= LKL_WREC_SLOW_TSC && !waiting) {
         lkl_u64 i = __atomic_fetch_add(&t->slow_n, 1, __ATOMIC_RELAXED);
         struct lkl_wrec_slow *e = &t->ring[i % LKL_WREC_SLOW_RING];
         unsigned k;

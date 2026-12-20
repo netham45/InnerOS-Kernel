@@ -1,8 +1,9 @@
 /*
- * Host test of the per-thread wait recorder: the record logic (core/vec/vec_wrec.h: claim, eviction of the coldest, release, rows by syscall / futex address / ioctl, the fault
- * counters, the in-flight entry, the ring of stalls) and its printer (core/entry/wrec.c: the window's top threads by time since the previous window, rows against that window's copy,
- * line bounds, the queue and its per-tick pace, the ring).  The table is the test's own; the accessors the printer calls are the same few lines as core/vec/vec_dispatch.c's (those are
- * driven through the real dispatcher by core/vec/test/vec_host.c, t_wrec).  Time is a number the test chooses: TSC = ns (a 1 GHz TSC, khz = 1e6).
+ * Host test of the per-thread wait recorder: the record logic (core/vec/vec_wrec.h: the pool of records and the eviction of the coldest only when it is full, release, rows by syscall / futex
+ * address / ioctl, the fault counters, the in-flight entry, which calls are voluntary waits and the idle time they make, the ring of stalls) and its printer (core/entry/wrec.c: the window's
+ * top threads by BUSY time since the previous window, rows against that window's copy, line bounds, the queue and its per-tick pace, the ring).  The table is the test's own; the accessors
+ * the printer calls are the same few lines as core/vec/vec_dispatch.c's (those are driven through the real dispatcher by core/vec/test/vec_host.c, t_wrec).  Time is a number the test
+ * chooses: TSC = ns (a 1 GHz TSC, khz = 1e6).
  */
 #include <stdarg.h>
 #include <stdio.h>
@@ -168,6 +169,7 @@ static void t_record(void)
     CHECK_EQ(b->sys[0].max, MS(9));
     CHECK_EQ(b->total, MS(12));
     CHECK_EQ(b->max, MS(9));
+    CHECK_EQ(b->wait_total, 0);
 
     /* futex: a wait is a row of its address (op in aux), a wake is an ordinary syscall row; futex_waitv has op 256 */
     note(b, LKL_WREC_K_SYSCALL, 202, 0x7f1c00a0, 9 | 128, 30, 4);
@@ -190,6 +192,7 @@ static void t_record(void)
                 wake = b->sys[i].n;
         CHECK_EQ(wake, 1);
     }
+    CHECK_EQ(b->wait_total, 0);                                             /* these waits are short: a thread waiting for another, busy time */
     /* ioctl: fd and request */
     note(b, LKL_WREC_K_SYSCALL, 16, 14, 0xc0406449ull, 80, 2);
     CHECK_EQ(b->io[0].key, (14ull << 32) | 0xc0406449ull);
@@ -235,19 +238,24 @@ static void t_record(void)
         }
         CHECK_EQ(r->other_total, other0 + MS(1) + MS(5));
     }
-    /* the ring: an entry of LKL_WREC_SLOW_TSC or more is an event of the thread; shorter ones are not */
+    /* the ring: a stalled entry (LKL_WREC_SLOW_TSC or more) that is not a voluntary wait is an event of the thread; shorter ones are not */
     lkl_vec_wrec_stats(&c0, &e0, &s0);
-    note(b, LKL_WREC_K_SYSCALL, 232, 5, 6, 200, 100);
+    note(b, LKL_WREC_K_SYSCALL, 17, 5, 6, 200, 100);
     lkl_vec_wrec_stats(&c0, &e0, &s0);
     CHECK_EQ(s0, 0);
-    wrec_end(&T, b, LKL_WREC_K_SYSCALL, 232, 5, 6, 0, LKL_WREC_SLOW_TSC);
+    wrec_end(&T, b, LKL_WREC_K_SYSCALL, 17, 5, 6, 0, LKL_WREC_SLOW_TSC);
     lkl_vec_wrec_stats(&c0, &e0, &s0);
     CHECK_EQ(s0, 1);
     CHECK_EQ(T.ring[0].tid, 778);
-    CHECK_EQ(T.ring[0].nr, 232);
+    CHECK_EQ(T.ring[0].nr, 17);
     CHECK_EQ(T.ring[0].a0, 5);
     CHECK_EQ(T.ring[0].dur, LKL_WREC_SLOW_TSC);
     CHECK(!strcmp(T.ring[0].comm, "other"));
+    /* an idle thread's 250 ms epoll_wait is the same length and is no stall */
+    wrec_end(&T, b, LKL_WREC_K_SYSCALL, 232, 5, 6, 0, LKL_WREC_SLOW_TSC);
+    lkl_vec_wrec_stats(&c0, &e0, &s0);
+    CHECK_EQ(s0, 1);
+    CHECK_EQ(b->wait_total, LKL_WREC_SLOW_TSC);
 
     /* release: the record is free again */
     firstslot = (lkl_u32)(b - T.slot);
@@ -257,51 +265,134 @@ static void t_record(void)
     CHECK(T.slot[firstslot].owner == 0);
 }
 
-/* owners that hash to the same bucket: the probed window is full of live threads and the coldest gives its record up */
-static void t_evict(void)
+/* which calls are voluntary waits, and the idle time they make */
+static void t_wait(void)
 {
-    lkl_u64 owners[16], o, c, e, s;
-    unsigned n = 0, i, h0 = 5;
-    struct lkl_wrec *w[LKL_WREC_PROBES], *x;
-    lkl_u32 coldest = 0;
+    struct lkl_wrec *w;
+    lkl_u64 idle;
+
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, 202, 0 | 128));             /* FUTEX_WAIT */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, 202, 9 | 128 | 256));       /* FUTEX_WAIT_BITSET, private, clock realtime */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, 202, 6));                   /* LOCK_PI */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, 202, 11));                  /* FUTEX_WAIT_REQUEUE_PI */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, 449, 0));                   /* futex_waitv */
+    CHECK(!wrec_is_wait(LKL_WREC_K_SYSCALL, 202, 1 | 128));            /* FUTEX_WAKE */
+    CHECK(!wrec_is_wait(LKL_WREC_K_SYSCALL, 202, 3));                  /* FUTEX_REQUEUE */
+    CHECK(!wrec_is_wait(LKL_WREC_K_SYSCALL, 202, 5 | 128));            /* FUTEX_WAKE_OP */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, 232, 0));                   /* epoll_wait */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, 281, 0));                   /* epoll_pwait */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, 441, 0));                   /* epoll_pwait2 */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, 7, 0));                     /* poll */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, 271, 0));                   /* ppoll */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, 23, 0));                    /* select */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, 270, 0));                   /* pselect6 */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, 35, 0));                    /* nanosleep */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, 230, 0));                   /* clock_nanosleep */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, 34, 0));                    /* pause */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, 61, 0));                    /* wait4 */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, 247, 0));                   /* waitid */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, 128, 0));                   /* rt_sigtimedwait */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, 130, 0));                   /* rt_sigsuspend */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 240, 9));       /* ia32 futex wait */
+    CHECK(!wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 240, 1));      /* ia32 futex wake */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 168, 0));       /* ia32 poll */
+    CHECK(wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 256, 0));       /* ia32 epoll_wait */
+    CHECK(!wrec_is_wait(LKL_WREC_K_SYSCALL, 0, 0));                    /* read */
+    CHECK(!wrec_is_wait(LKL_WREC_K_SYSCALL, 17, 0));                   /* pread64 */
+    CHECK(!wrec_is_wait(LKL_WREC_K_SYSCALL, 16, 14));                  /* ioctl */
+    CHECK(!wrec_is_wait(LKL_WREC_K_SYSCALL, 9, 0));                    /* mmap */
+    CHECK(!wrec_is_wait(LKL_WREC_K_SYSCALL, LKL_WREC_NR_IA32 + 3, 0)); /* ia32 read */
+    CHECK(!wrec_is_wait(LKL_WREC_K_FAULT, 232, 0));                    /* a fault is never one, whatever its first number is */
+    CHECK(!wrec_is_wait(LKL_WREC_K_OTHER, 232, 0));
 
     lkl_vec_wrec_clear();
-    for (o = 0x10000; n < LKL_WREC_PROBES + 1u; o += 16)
+    w = thread(0x1000, 50, "w");
+    /* a wait shorter than LKL_WREC_IDLE_TSC is a thread waiting for another: busy time; at it or longer, idle time */
+    note(w, LKL_WREC_K_SYSCALL, 232, 0, 0, 0, 30);
+    CHECK_EQ(w->wait_total, 0);
+    CHECK_EQ(w->total, MS(30));
+    wrec_end(&T, w, LKL_WREC_K_SYSCALL, 232, 0, 0, 0, LKL_WREC_IDLE_TSC - 1);
+    CHECK_EQ(w->wait_total, 0);
+    wrec_end(&T, w, LKL_WREC_K_SYSCALL, 232, 0, 0, 0, LKL_WREC_IDLE_TSC);
+    CHECK_EQ(w->wait_total, LKL_WREC_IDLE_TSC);
+    note(w, LKL_WREC_K_SYSCALL, 202, 0x7f00, 9 | 128, 10, 100);                /* a 100 ms futex wait: idle */
+    idle = LKL_WREC_IDLE_TSC + MS(100);
+    CHECK_EQ(w->wait_total, idle);
+    note(w, LKL_WREC_K_SYSCALL, 202, 0x7f00, 1 | 128, 120, 100);              /* a long wake is not */
+    note(w, LKL_WREC_K_SYSCALL, 0, 3, 0, 220, 100);                            /* nor a long read */
+    note(w, LKL_WREC_K_SYSCALL, 16, 14, 1, 320, 100);                          /* nor a long ioctl */
+    note(w, LKL_WREC_K_FAULT, 14, 0x7f0012345000ull, 0, 420, 100);            /* nor a long fault */
+    CHECK_EQ(w->wait_total, idle);
+    CHECK_EQ(w->total, MS(30) + LKL_WREC_IDLE_TSC - 1 + LKL_WREC_IDLE_TSC + MS(100) + MS(400));
+    /* the futex row of the long wait is there: the listed thread says what it waited for */
+    CHECK_EQ(w->fx[0].key, 0x7f00);
+    CHECK_EQ(w->fx[0].total, MS(100));
+}
+
+/* the pool: a thread takes any free record; only a full table evicts, and the coldest of the probed ones */
+static void t_pool(void)
+{
+    lkl_u64 owners[3 * LKL_WREC_PROBES], o, c, e, s;
+    struct lkl_wrec *w[3 * LKL_WREC_PROBES], *x;
+    unsigned n = 0, i, j, h0 = 5, h, live = 0;
+    const unsigned mask = LKL_WREC_SLOTS - 1u;
+
+    /* more owners than a probe window, all of one bucket: each gets a record, none is evicted, each finds its own again */
+    lkl_vec_wrec_clear();
+    for (o = 0x10000; n < 3 * LKL_WREC_PROBES; o += 16)
         if (wrec_hash(o) == h0)
             owners[n++] = o;
-    for (i = 0; i < LKL_WREC_PROBES; i++) {
+    for (i = 0; i < n; i++) {
         w[i] = wrec_claim(&T, owners[i], 1000 + i, 1, "t");
-        note(w[i], LKL_WREC_K_SYSCALL, 1, 0, 0, 0, 10 + (i == 3 ? 0 : 10 * (i + 1)));        /* thread 3 has the least time */
+        for (j = 0; j < i; j++)
+            CHECK(w[j] != w[i]);
     }
-    CHECK_EQ(T.claims, LKL_WREC_PROBES);
-    CHECK_EQ(T.evicts, 0);
-    for (i = 0; i < LKL_WREC_PROBES; i++)
-        if (w[i]->total < w[coldest]->total)
-            coldest = i;
-    CHECK_EQ(coldest, 3);
-    x = wrec_claim(&T, owners[LKL_WREC_PROBES], 2000, 1, "newcomer");
-    CHECK(x == w[3]);
-    CHECK_EQ(x->owner, owners[LKL_WREC_PROBES]);
-    CHECK_EQ(x->tid, 2000);
-    CHECK_EQ(x->n, 0);
     lkl_vec_wrec_stats(&c, &e, &s);
-    CHECK_EQ(c, LKL_WREC_PROBES + 1u);
+    CHECK_EQ(c, n);
+    CHECK_EQ(e, 0);
+    for (i = 0; i < n; i++)
+        CHECK(wrec_claim(&T, owners[i], 1000 + i, 1, "t") == w[i]);
+    lkl_vec_wrec_stats(&c, &e, &s);
+    CHECK_EQ(c, n);
+
+    /* every record taken, by distinct threads, with no eviction */
+    lkl_vec_wrec_clear();
+    for (i = 0; i < LKL_WREC_SLOTS; i++)
+        wrec_claim(&T, 0x100000ull + 16ull * i, 2000 + i, 1, "t");
+    for (i = 0; i < LKL_WREC_SLOTS; i++)
+        live += T.slot[i].owner != 0;
+    CHECK_EQ(live, LKL_WREC_SLOTS);
+    lkl_vec_wrec_stats(&c, &e, &s);
+    CHECK_EQ(c, LKL_WREC_SLOTS);
+    CHECK_EQ(e, 0);
+    /* the pool is full: a newcomer takes the coldest of the LKL_WREC_PROBES records from its bucket, and that is counted */
+    o = 0x7000000ull;
+    h = wrec_hash(o);
+    for (i = 0; i < LKL_WREC_SLOTS; i++)
+        T.slot[i].total = 1000;
+    T.slot[(h + 5u) & mask].total = 1;
+    T.slot[(h + LKL_WREC_PROBES) & mask].total = 0;                  /* colder, but not probed */
+    T.slot[(h + LKL_WREC_PROBES - 1u) & mask].total = 2;
+    x = wrec_claim(&T, o, 3000, 1, "newcomer");
+    CHECK(x == &T.slot[(h + 5u) & mask]);
+    CHECK_EQ(x->owner, o);
+    CHECK_EQ(x->tid, 3000);
+    CHECK_EQ(x->total, 0);
+    lkl_vec_wrec_stats(&c, &e, &s);
+    CHECK_EQ(c, LKL_WREC_SLOTS + 1u);
     CHECK_EQ(e, 1);
-    for (i = 0; i < LKL_WREC_PROBES; i++)
-        if (i != 3)
-            CHECK(w[i]->owner == owners[i] && w[i]->n == 1);
-    /* the evicted thread finds its claim word changed and takes another record (the coldest again: the newcomer's, which has nothing yet) */
-    CHECK(wrec_claim(&T, owners[3], 1003, 1, "t") == x);
+    CHECK(wrec_claim(&T, o, 3000, 1, "newcomer") == x);              /* and finds it again */
+    CHECK_EQ(T.slot[(h + LKL_WREC_PROBES - 1u) & mask].total, 2);   /* the others are left alone */
+    /* a record given back is taken before anything is evicted */
+    wrec_release(&T, (h + 9u) & mask, T.slot[(h + 9u) & mask].owner);
+    x = wrec_claim(&T, 0x7000010ull, 3001, 1, "second");
+    CHECK(x == &T.slot[(h + 9u) & mask]);
+    CHECK(x->owner == 0x7000010ull);
+    lkl_vec_wrec_stats(&c, &e, &s);
+    CHECK_EQ(e, 1);
 }
 
 /* the printer */
-static lkl_u64 acc[6];         /* the milliseconds the test noted on A..F in the window */
-static void nn(int who, struct lkl_wrec *w, lkl_u32 kind, lkl_u32 nr, lkl_u64 a0, lkl_u64 a1, lkl_u64 start_ms, lkl_u64 ms)
-{
-    note(w, kind, nr, a0, a1, start_ms, ms);
-    acc[who] += ms;
-}
-
 static const char *nth_t(const char *from, int n)
 {
     const char *p = from;
@@ -313,15 +404,12 @@ static const char *nth_t(const char *from, int n)
 
 static void t_print(void)
 {
-    struct lkl_wrec *A, *B, *C, *D, *E, *F;
+    struct lkl_wrec *A, *B, *C, *D, *E, *F, *G, *H, *I;
     const char *p, *q;
-    char want[96];
     int i;
-    lkl_u64 sum;
 
     lkl_vec_wrec_clear();
     memset(&wr, 0, sizeof(wr));
-    memset(acc, 0, sizeof(acc));
     clear_out();
     A = thread(0x4000, 100, "hl2_linux");
     B = thread(0x5000, 101, "Worker");
@@ -329,30 +417,39 @@ static void t_print(void)
     D = thread(0x7000, 103, "kworker");
     E = thread(0x8000, 104, "tiny");
     F = thread(0x9000, 105, "idle");
+    G = thread(0xa000, 106, "g");
+    H = thread(0xb000, 107, "h");
+    I = thread(0xc000, 108, "i");
     (void)F;
     tick(S(1));                                                  /* the first tick only sets the baseline */
     CHECK_EQ(nlines, 0);
-    /* the window: A waits on a futex 9 s, 0.3 s on another, ioctls 2 s and 0.1 s, syscalls 0.5 / 0.2 / 0.1 s and faults 0.3 s; B the same shape with 3 s of futex wait; C 1 s; D 0.4 s; E 0.06 s */
-    for (i = 0; i < 9; i++)
-        nn(0, A, LKL_WREC_K_SYSCALL, 202, 0x7f1c00a0, 9, 1000 + i * 1000, 1000);
-    nn(0, A, LKL_WREC_K_SYSCALL, 202, 0x7f1c00b0, 9, 10000, 300);
-    nn(0, A, LKL_WREC_K_SYSCALL, 16, 14, 0xc0406449ull, 10000, 2000);
-    nn(0, A, LKL_WREC_K_SYSCALL, 16, 15, 0xc0206440ull, 10000, 100);
-    nn(0, A, LKL_WREC_K_SYSCALL, 7, 0, 0, 12500, 500);
-    nn(0, A, LKL_WREC_K_SYSCALL, 9, 0, 0, 12500, 200);
-    nn(0, A, LKL_WREC_K_SYSCALL, 10, 0, 0, 12500, 100);
+    /* The window.  A (the game's main thread): 20 short futex waits of 50 ms (a thread waiting for a worker: busy), one 300 ms wait (idle), ioctls 2 s and 0.1 s, syscalls 0.5 / 0.2 / 0.1 s,
+     * faults 0.3 s: busy 4200 ms, idle 300.  B: 3 + 0.2 s of long futex waits (idle 3200) and 750 ms of work.  C: a 1 s epoll_wait only (idle, busy 0: NOT listed, though 1 s is more than D).
+     * D 400, G 300, H 200, E 60, I 10 ms of reads. */
+    for (i = 0; i < 20; i++)
+        note(A, LKL_WREC_K_SYSCALL, 202, 0x7f1c00a0, 9 | 128, 1000 + i * 60, 50);
+    note(A, LKL_WREC_K_SYSCALL, 202, 0x7f1c00b0, 9 | 128, 10000, 300);
+    note(A, LKL_WREC_K_SYSCALL, 16, 14, 0xc0406449ull, 10400, 2000);
+    note(A, LKL_WREC_K_SYSCALL, 16, 15, 0xc0206440ull, 10400, 100);
+    note(A, LKL_WREC_K_SYSCALL, 0, 0, 0, 12500, 500);
+    note(A, LKL_WREC_K_SYSCALL, 9, 0, 0, 12500, 200);
+    note(A, LKL_WREC_K_SYSCALL, 10, 0, 0, 12500, 100);
     for (i = 0; i < 3; i++)
-        nn(0, A, LKL_WREC_K_FAULT, 14, 0x7f0012345000ull + i, 0, 13000 + i, 100);
-    nn(1, B, LKL_WREC_K_SYSCALL, 202, 0x7f2000a0, 0, 1000, 3000);
-    nn(1, B, LKL_WREC_K_SYSCALL, 202, 0x7f2000b0, 0, 1000, 200);
-    nn(1, B, LKL_WREC_K_SYSCALL, 16, 20, 0xc0406449ull, 5000, 100);
-    nn(1, B, LKL_WREC_K_SYSCALL, 16, 21, 0xc0206440ull, 5000, 50);
-    nn(1, B, LKL_WREC_K_SYSCALL, 7, 0, 0, 6000, 300);
-    nn(1, B, LKL_WREC_K_SYSCALL, 9, 0, 0, 6000, 200);
-    nn(1, B, LKL_WREC_K_SYSCALL, 10, 0, 0, 6000, 100);
-    nn(2, C, LKL_WREC_K_SYSCALL, 232, 0, 0, 1000, 1000);
-    nn(3, D, LKL_WREC_K_SYSCALL, 7, 0, 0, 1000, 400);
-    nn(4, E, LKL_WREC_K_SYSCALL, 7, 0, 0, 1000, 60);
+        note(A, LKL_WREC_K_FAULT, 14, 0x7f0012345000ull + i, 0, 13000 + i, 100);
+    for (i = 0; i < 3; i++)
+        note(B, LKL_WREC_K_SYSCALL, 202, 0x7f2000a0, 0 | 128, 1000 + i * 1000, 1000);
+    note(B, LKL_WREC_K_SYSCALL, 202, 0x7f2000b0, 0 | 128, 4000, 200);
+    note(B, LKL_WREC_K_SYSCALL, 16, 20, 0xc0406449ull, 5000, 100);
+    note(B, LKL_WREC_K_SYSCALL, 16, 21, 0xc0206440ull, 5000, 50);
+    note(B, LKL_WREC_K_SYSCALL, 0, 0, 0, 6000, 300);
+    note(B, LKL_WREC_K_SYSCALL, 9, 0, 0, 6000, 200);
+    note(B, LKL_WREC_K_SYSCALL, 10, 0, 0, 6000, 100);
+    note(C, LKL_WREC_K_SYSCALL, 232, 0, 0, 1000, 1000);
+    note(D, LKL_WREC_K_SYSCALL, 0, 0, 0, 1000, 400);
+    note(E, LKL_WREC_K_SYSCALL, 0, 0, 0, 1000, 60);
+    note(G, LKL_WREC_K_SYSCALL, 0, 0, 0, 1000, 300);
+    note(H, LKL_WREC_K_SYSCALL, 0, 0, 0, 1000, 200);
+    note(I, LKL_WREC_K_SYSCALL, 0, 0, 0, 1000, 10);
     wrec_begin(A, LKL_WREC_K_SYSCALL, 202, 0x7f1c00a0, 9, MS(14500));    /* A is in a futex wait at the end of the window */
     wr.slow_next = T.slow_n;                                     /* the seconds-long entries above are ring events too: they are the ring test's business, not this window's */
     tick(S(10));
@@ -363,47 +460,50 @@ static void t_print(void)
     CHECK(wr.qn > 0);
     p = line_with("ps5: wrec win ", NULL);
     CHECK(p != NULL);
-    sum = acc[0] + acc[1] + acc[2] + acc[3] + acc[4];
     if (p) {
-        CHECK(!strcmp(val(p, "live"), "6"));
-        CHECK(!strcmp(val(p, "busy"), "5"));
-        CHECK(!strcmp(val(p, "top"), "4"));
+        CHECK(!strcmp(val(p, "live"), "9"));
+        CHECK(!strcmp(val(p, "busy"), "7"));                     /* C and F have no busy time */
+        CHECK(!strcmp(val(p, "top"), "6"));
         CHECK(!strcmp(val(p, "ms"), "15000"));
-        snprintf(want, sizeof(want), "%llu", (unsigned long long)sum);
-        CHECK(!strcmp(val(p, "in_ms"), want));
+        CHECK(!strcmp(val(p, "busy_ms"), "5920"));
         CHECK(!strcmp(val(p, "seq"), "1"));
     }
     for (i = 17; i < 30; i++)
         tick(S(i));
     CHECK(wr.qn == 0);
     CHECK(longest <= 199);
-    /* the top four by time, longest first; the fifth (E) and the idle one are not there */
+    /* the top six by BUSY time, longest first; I (10 ms), the idle F and the epoll waiter C are not there */
     p = line_with("ps5: wrec t ", NULL);
     CHECK(p != NULL);
     if (p) {
         CHECK(!strcmp(val(p, "tid"), "100"));
-        snprintf(want, sizeof(want), "%llu", (unsigned long long)acc[0]);
-        CHECK(!strcmp(val(p, "in_ms"), want));
-        CHECK(!strcmp(val(p, "n"), "18"));                       /* 9 + 1 futex waits, 2 ioctls, 3 syscalls, 3 faults */
+        CHECK(!strcmp(val(p, "busy_ms"), "4200"));
+        CHECK(!strcmp(val(p, "wait_ms"), "300"));
+        CHECK(!strcmp(val(p, "n"), "29"));                       /* 20 + 1 futex waits, 2 ioctls, 3 syscalls, 3 faults */
         CHECK(!strcmp(val(p, "cum"), "1"));
         CHECK(strstr(p, "hl2_linux") != NULL && strstr(p, "hl2_linux") < strchr(p, '\n'));
         CHECK(!strcmp(val(p, "flt"), "3/300/100@7f0012345000"));
         CHECK(!strcmp(val(p, "cur"), "1:202/1500/7f1c00a0/9"));  /* in a futex wait since 14.5 s, the tick is at 16 s */
         CHECK(!strcmp(val(p, "max_ms"), "2000"));
         CHECK(!strcmp(val(p, "other"), "0"));
+        CHECK(strstr(p, " cur=") > strstr(p, " other="));       /* the long field is the last: a cut line loses only it */
         q = nth_t(p, 1);
-        CHECK(q && !strcmp(val(q, "tid"), "101"));
+        CHECK(q && !strcmp(val(q, "tid"), "101") && !strcmp(val(q, "busy_ms"), "750") && !strcmp(val(q, "wait_ms"), "3200") && !strcmp(val(q, "n"), "9"));
         q = nth_t(p, 2);
-        CHECK(q && !strcmp(val(q, "tid"), "102"));
-        q = nth_t(p, 3);
         CHECK(q && !strcmp(val(q, "tid"), "103"));
+        q = nth_t(p, 3);
+        CHECK(q && !strcmp(val(q, "tid"), "106"));
         q = nth_t(p, 4);
+        CHECK(q && !strcmp(val(q, "tid"), "107"));
+        q = nth_t(p, 5);
+        CHECK(q && !strcmp(val(q, "tid"), "104"));
+        q = nth_t(p, 6);
         CHECK(q == NULL);
     }
-    CHECK(strstr(out, "tid=104") == NULL && strstr(out, "tid=105") == NULL);
-    /* A's rows: the three syscalls, the two futex addresses (longest first), the two ioctls; B's the same shape */
+    CHECK(strstr(out, "tid=102") == NULL && strstr(out, "tid=105") == NULL && strstr(out, "tid=108") == NULL);
+    /* A's rows: the three syscalls, the two futex addresses (longest first, the idle wait among them), the two ioctls; B's the same shape */
     p = line_with("ps5: wrec f seq=1 tid=100 ", NULL);
-    CHECK(p && !strcmp(val(p, "addr"), "7f1c00a0") && !strcmp(val(p, "op"), "9") && !strcmp(val(p, "n"), "9") && !strcmp(val(p, "ms"), "9000") && !strcmp(val(p, "max_ms"), "1000"));
+    CHECK(p && !strcmp(val(p, "addr"), "7f1c00a0") && !strcmp(val(p, "op"), "9") && !strcmp(val(p, "n"), "20") && !strcmp(val(p, "ms"), "1000") && !strcmp(val(p, "max_ms"), "50"));
     q = p ? line_with("ps5: wrec f seq=1 tid=100 ", strchr(p, '\n')) : NULL;
     CHECK(q && !strcmp(val(q, "addr"), "7f1c00b0") && !strcmp(val(q, "ms"), "300"));
     p = line_with("ps5: wrec i seq=1 tid=100 ", NULL);
@@ -411,52 +511,55 @@ static void t_print(void)
     q = p ? line_with("ps5: wrec i seq=1 tid=100 ", strchr(p, '\n')) : NULL;
     CHECK(q && !strcmp(val(q, "fd"), "15") && !strcmp(val(q, "req"), "c0206440") && !strcmp(val(q, "ms"), "100"));
     p = line_with("ps5: wrec s seq=1 tid=100 ", NULL);
-    CHECK(p && !strcmp(val(p, "nr"), "7") && !strcmp(val(p, "ms"), "500"));
+    CHECK(p && !strcmp(val(p, "nr"), "0") && !strcmp(val(p, "ms"), "500"));
     q = p ? line_with("ps5: wrec s seq=1 tid=100 ", strchr(p, '\n')) : NULL;
     CHECK(q && !strcmp(val(q, "nr"), "9") && !strcmp(val(q, "ms"), "200"));
     p = line_with("ps5: wrec f seq=1 tid=101 ", NULL);
-    CHECK(p && !strcmp(val(p, "addr"), "7f2000a0") && !strcmp(val(p, "op"), "0") && !strcmp(val(p, "ms"), "3000"));
+    CHECK(p && !strcmp(val(p, "addr"), "7f2000a0") && !strcmp(val(p, "op"), "0") && !strcmp(val(p, "ms"), "3000") && !strcmp(val(p, "n"), "3"));
 
-    /* window 2: A waits 4 s more on the same futex (and the wait it was in ends after 1.5 s) and 1 s on another; E 2 s; the others nothing */
+    /* window 2: A waits 4 x 50 ms more on the same futex, the wait it was in ends after 1.5 s (idle) and 60 ms on another; I (not listed in window 1) works 2 s; the others nothing */
     clear_out();
-    memset(acc, 0, sizeof(acc));
     for (i = 0; i < 4; i++)
-        nn(0, A, LKL_WREC_K_SYSCALL, 202, 0x7f1c00a0, 9, 17000 + i * 1000, 1000);
+        note(A, LKL_WREC_K_SYSCALL, 202, 0x7f1c00a0, 9 | 128, 17000 + i * 100, 50);
     wrec_end(&T, A, LKL_WREC_K_SYSCALL, 202, 0x7f1c00a0, 9, MS(14500), MS(16000));
-    nn(0, A, LKL_WREC_K_SYSCALL, 202, 0x7f1c00c0, 9, 22000, 1000);
-    nn(4, E, LKL_WREC_K_SYSCALL, 7, 0, 0, 17000, 2000);
+    note(A, LKL_WREC_K_SYSCALL, 202, 0x7f1c00c0, 9 | 128, 22000, 60);
+    note(I, LKL_WREC_K_SYSCALL, 0, 0, 0, 17000, 2000);
     wr.slow_next = T.slow_n;
     for (i = 31; i < 45; i++)
         tick(S(i));
     p = line_with("ps5: wrec win ", NULL);
-    CHECK(p && !strcmp(val(p, "seq"), "2") && !strcmp(val(p, "busy"), "2") && !strcmp(val(p, "top"), "2"));
+    CHECK(p && !strcmp(val(p, "seq"), "2") && !strcmp(val(p, "busy"), "2") && !strcmp(val(p, "top"), "2") && !strcmp(val(p, "busy_ms"), "2260"));
     p = line_with("ps5: wrec t seq=2 tid=100 ", NULL);
     CHECK(p && !strcmp(val(p, "cum"), "0"));                    /* listed before: the window's figures */
     if (p) {
         CHECK(!strcmp(val(p, "n"), "6"));                       /* 4 + the wait that ended + 1 */
         CHECK(!strcmp(val(p, "cur"), "-"));
         CHECK(!strcmp(val(p, "flt"), "0/0/100@7f0012345000"));
-        CHECK(!strcmp(val(p, "in_ms"), "6500"));
+        CHECK(!strcmp(val(p, "busy_ms"), "260"));
+        CHECK(!strcmp(val(p, "wait_ms"), "1500"));
     }
     p = line_with("ps5: wrec f seq=2 tid=100 addr=7f1c00a0 ", NULL);
-    CHECK(p && !strcmp(val(p, "n"), "5") && !strcmp(val(p, "ms"), "5500"));    /* the window's: 4 s + 1.5 s, not the 9 + 5.5 s since the start */
+    CHECK(p && !strcmp(val(p, "n"), "5") && !strcmp(val(p, "ms"), "1700"));    /* the window's: 4 x 50 ms + 1.5 s, not the 20 x 50 ms + 300 ms since the start */
     p = line_with("ps5: wrec f seq=2 tid=100 addr=7f1c00c0 ", NULL);
-    CHECK(p && !strcmp(val(p, "n"), "1") && !strcmp(val(p, "ms"), "1000"));
+    CHECK(p && !strcmp(val(p, "n"), "1") && !strcmp(val(p, "ms"), "60"));
     CHECK(line_with("ps5: wrec i seq=2 tid=100", NULL) == NULL);               /* no ioctl in the window */
     CHECK(line_with("ps5: wrec s seq=2 tid=100", NULL) == NULL);               /* and no plain syscall */
-    p = line_with("ps5: wrec t seq=2 tid=104 ", NULL);
-    CHECK(p && !strcmp(val(p, "cum"), "1") && !strcmp(val(p, "in_ms"), "2000"));       /* first time listed: the rows are since it started; it ranks by the window */
+    p = line_with("ps5: wrec t seq=2 tid=108 ", NULL);
+    CHECK(p && !strcmp(val(p, "cum"), "1") && !strcmp(val(p, "busy_ms"), "2000"));      /* first time listed: the rows are since it started; it ranks by the window */
+    CHECK(p && p < line_with("ps5: wrec t seq=2 tid=100 ", NULL));                       /* longest first */
     CHECK(longest <= 199);
 
-    /* the ring: a stall is printed at the next tick with its figures; an overrun says how many were lost */
+    /* the ring: a stall is printed at the next tick with its figures, an idle wait of the same length is not; an overrun says how many were lost */
     clear_out();
-    wrec_end(&T, B, LKL_WREC_K_SYSCALL, 202, 0x7f2000a0, 0, 0, LKL_WREC_SLOW_TSC);
+    wrec_end(&T, B, LKL_WREC_K_SYSCALL, 17, 0x7f2000a0, 0, 0, LKL_WREC_SLOW_TSC);
+    wrec_end(&T, B, LKL_WREC_K_SYSCALL, 232, 1, 2, 0, LKL_WREC_SLOW_TSC);
     tick(S(46));
     p = line_with("ps5: wrec slow ", NULL);
-    CHECK(p && !strcmp(val(p, "tid"), "101") && !strcmp(val(p, "nr"), "202") && !strcmp(val(p, "a0"), "7f2000a0") && !strcmp(val(p, "k"), "1"));
+    CHECK(p && !strcmp(val(p, "tid"), "101") && !strcmp(val(p, "nr"), "17") && !strcmp(val(p, "a0"), "7f2000a0") && !strcmp(val(p, "k"), "1"));
+    CHECK(p && line_with("ps5: wrec slow ", strchr(p, '\n')) == NULL);
     clear_out();
     for (i = 0; i < (int)LKL_WREC_SLOW_RING + 5; i++)
-        wrec_end(&T, B, LKL_WREC_K_SYSCALL, 232, 1, 2, 0, LKL_WREC_SLOW_TSC);
+        wrec_end(&T, B, LKL_WREC_K_SYSCALL, 17, 1, 2, 0, LKL_WREC_SLOW_TSC);
     tick(S(47));
     p = line_with("ps5: wrec slow lost=", NULL);
     CHECK(p != NULL);
@@ -472,7 +575,8 @@ static void t_print(void)
 int main(void)
 {
     t_record();
-    t_evict();
+    t_wait();
+    t_pool();
     t_print();
     printf("core wrec host test: %d checks, %d failures\n", checks, failures);
     printf(" %d failures\n", failures);

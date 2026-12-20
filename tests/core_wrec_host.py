@@ -4,9 +4,10 @@
     python3 tests/core_wrec_host.py
 
 The real sources are compiled with tests/core_wrec_host.c (the table and the accessors are the test's own; core/vec/test/vec_host.c t_wrec drives the real dispatcher).  Then each mutant of
-them must fail the test: the coldest record not the one evicted (the hottest is), the top threads ranked shortest first, the window's figures not subtracted (since boot), the rows not
-against the previous window, a futex WAKE counted as a wait, the in-flight entry not cleared, a row replaced by a shorter one, the line queue not paced, and the printer ignoring the
-calibration.
+them must fail the test: the coldest record not the one evicted (the hottest is), a record evicted while the pool still has free ones, the top threads ranked shortest first or by all the time
+in entries instead of the busy time, the window's figures not subtracted (since boot), the rows not against the previous window, a futex WAKE counted as a wait, epoll_wait not a voluntary
+wait, a wait of any length idle, a voluntary wait a stall of the ring, the in-flight entry not cleared, a row replaced by a shorter one, the line queue not paced, and the printer ignoring
+the calibration.
 """
 from pathlib import Path
 import re
@@ -23,14 +24,21 @@ CFLAGS = ['gcc', '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unuse
 MUTANTS = [
     ('core/vec/vec_wrec.h', 'if (w->total < least) {', 'if (w->total > least || least == ~0ull) {', 'the hottest record is evicted'),
     ('core/entry/wrec.c', 'wr.top[i - 1u].d < d;', 'wr.top[i - 1u].d > d;', 'the top threads are the shortest'),
-    ('core/entry/wrec.c', 'wr.prev_tid[slot] == cur.tid && cur.total >= wr.prev_total[slot] ? cur.total - wr.prev_total[slot] : cur.total', 'cur.total', 'the window is since boot'),
+    ('core/entry/wrec.c', 'wr.prev_tid[slot] == cur.tid && cur.total >= wr.prev_total[slot] && cur.wait_total >= wr.prev_wait[slot]', '0', 'the window is since boot'),
+    ('core/entry/wrec.c', 'd = d_in > d_wait ? d_in - d_wait : 0;', 'd = d_in;', 'the threads are ranked by all their time in entries'),
+    ('core/vec/vec_wrec.h', 'for (i = 0; i < LKL_WREC_SLOTS; i++) {\n        lkl_u64 cur;', 'for (i = 0; i < LKL_WREC_PROBES; i++) {\n        lkl_u64 cur;', 'a record is evicted while the pool has free ones'),
+    ('core/vec/vec_wrec.h', 'case 7: case 23: case 34: case 35: case 61: case 128: case 130: case 230: case 232:', 'case 7: case 23: case 34: case 35: case 61: case 128: case 130: case 230:', 'epoll_wait is not a voluntary wait'),
+    ('core/vec/vec_wrec.h', 'int waiting = dur >= LKL_WREC_IDLE_TSC && wrec_is_wait(kind, nr, a1);', 'int waiting = wrec_is_wait(kind, nr, a1);', 'a short wait is idle time'),
+    ('core/vec/vec_wrec.h', 'int waiting = dur >= LKL_WREC_IDLE_TSC && wrec_is_wait(kind, nr, a1);', 'int waiting = dur > LKL_WREC_IDLE_TSC && wrec_is_wait(kind, nr, a1);', 'a wait of exactly the idle length is busy time'),
+    ('core/vec/vec_wrec.h', 'if (dur >= LKL_WREC_SLOW_TSC && !waiting) {', 'if (dur >= LKL_WREC_SLOW_TSC) {', 'a voluntary wait is a stall of the ring'),
+    ('core/vec/vec_wrec.h', '    case LKL_WREC_NR_FUTEX:\n        return wrec_futex_waits((lkl_u32)a1);\n    case LKL_WREC_NR_IA32 + 142', '    case LKL_WREC_NR_FUTEX:\n        return 1;\n    case LKL_WREC_NR_IA32 + 142', 'a futex wake is idle time'),
     ('core/entry/wrec.c', 'if (prev != (const struct lkl_wrec_row *)0) {', 'if (0) {', 'rows are not against the previous window'),
     ('core/vec/vec_wrec.h', 'return op == 0u || op == 6u || op == 9u || op == 11u || op == 13u;', 'return op == 0u || op == 1u || op == 6u || op == 9u || op == 11u || op == 13u;', 'a futex wake is a wait'),
     ('core/vec/vec_wrec.h', '    __atomic_store_n(&w->cur_start, 0, __ATOMIC_RELAXED);\n    w->n++;', '    w->n++;', 'the in-flight entry is not cleared'),
     ('core/vec/vec_wrec.h', 'if (dur > r->total) {', 'if (1) {', 'a shorter key replaces a longer row'),
     ('core/entry/wrec.c', 'for (n = 0; n < WR_PER_TICK && wr.qn != 0; n++) {', 'for (n = 0; wr.qn != 0; n++) {', 'the queue is not paced'),
     ('core/entry/wrec.c', '    if (tsc_khz == 0)\n        return;', '    if (tsc_khz == 0)\n        tsc_khz = 1;', 'the printer ignores the calibration'),
-    ('core/vec/vec_wrec.h', 'if (dur >= LKL_WREC_SLOW_TSC) {', 'if (dur > LKL_WREC_SLOW_TSC) {', 'an entry of exactly the stall length is not an event'),
+    ('core/vec/vec_wrec.h', 'if (dur >= LKL_WREC_SLOW_TSC && !waiting) {', 'if (dur > LKL_WREC_SLOW_TSC && !waiting) {', 'an entry of exactly the stall length is not an event'),
 ]
 
 
