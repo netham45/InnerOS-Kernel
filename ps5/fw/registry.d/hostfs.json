@@ -273,6 +273,74 @@
       "origin": "fb",
       "boot_variant": false,
       "notes": "struct filedesc fd_jdir (the jail root vnode): mov rax,[r12+0x18] in namei."
+    },
+    {
+      "id": "ps5.off.file.f_vnode",
+      "kind": "off",
+      "space": "none",
+      "value": "0x18",
+      "struct": "file",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostfs.c",
+          "line": 345,
+          "symbol": "hf_note_fd"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "struct file.f_vnode: kern_getdirentries loads it from the descriptor getvnode returned."
+    },
+    {
+      "id": "ps5.off.file.f_offset",
+      "kind": "off",
+      "space": "none",
+      "value": "0x40",
+      "struct": "file",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostfs.c",
+          "line": 355,
+          "symbol": "hf_note_fd"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "struct file.f_offset: the value foffset_lock returns."
+    },
+    {
+      "id": "ps5.off.vnode.v_mount",
+      "kind": "off",
+      "space": "none",
+      "value": "0x18",
+      "struct": "vnode",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostfs.c",
+          "line": 349,
+          "symbol": "hf_note_fd"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "struct vnode.v_mount."
+    },
+    {
+      "id": "ps5.off.mount.mnt_flag",
+      "kind": "off",
+      "space": "none",
+      "value": "0x98",
+      "struct": "mount",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostfs.c",
+          "line": 351,
+          "symbol": "hf_note_fd"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": "struct mount.mnt_flag (MNT_UNION test in kern_getdirentries)."
     }
   ]
 }

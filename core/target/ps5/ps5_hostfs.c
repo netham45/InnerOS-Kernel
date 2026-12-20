@@ -94,8 +94,11 @@ struct ps5_hfs_raw {
 };
 static struct ps5_hfs_raw raw;
 
+static u64 hf_text;                                  /* the kernel text base, for printing a vnode operations vector as an offset */
+
 void ps5_hostfs_bind(const struct ps5_bases *b)
 {
+    hf_text = b->text;
     raw.statat = (int (*)(void *, int, int, const char *, int, void *, void *))ps5_fw_text(PS5_FW_PS5_FUNC_HOSTFS_KERN_STATAT, b);
     raw.getdirentries = (int (*)(void *, int, char *, u32, long *, long *, int))ps5_fw_text(PS5_FW_PS5_FUNC_HOSTFS_KERN_GETDIRENTRIES, b);
     raw.mkdirat = (int (*)(void *, int, const char *, int, int))ps5_fw_text(PS5_FW_PS5_FUNC_HOSTFS_KERN_MKDIRAT, b);
@@ -318,12 +321,39 @@ static int hf_rename(void *td, const char *a, const char *b)
 static const u32 hf_dircounts[] = { HF_DIRBUF, 4096, 1024, 512 };
 #define HF_NCOUNTS (sizeof(hf_dircounts) / sizeof(hf_dircounts[0]))
 
-/* A refused getdirentries, with the request size that was refused (the retry below asks for less). */
+/* A refused getdirentries: the request size that was refused (the retry below asks for less) and what the descriptor is, read from its struct file / vnode / mount (struct file's
+ * f_type, f_flag, f_offset and f_vnode; the vnode's v_type, v_op, v_mount; the mount's mnt_flag), so the filesystem that refuses is identifiable: v_op is printed as an offset into
+ * the kernel text (the vnode operations vector of that filesystem is a fixed object of the image). */
 static void hf_note_fd(void *td, int fd, const char *path, u32 count)
 {
-    (void)td;
-    (void)fd;
-    hf_note("readdir: getdirentries refused, count", (int)count, path);
+    u64 rights[8];
+    void *fp = NULL, *vp, *mp = NULL;
+    u64 vop = 0, mflag = 0;
+    u32 vtype = 0;
+
+    if (!hf_fresh("readdir: getdirentries refused, count", (int)count, path))
+        return;
+    if (lki->cap_rights_init_ == NULL || lki->fget == NULL || lki->fdrop == NULL) {
+        lkl_printf("ps5: hostfs: readdir: getdirentries refused: count %u (no fget), path %s\n", count, path);
+        return;
+    }
+    (void)lki->cap_rights_init_(0, rights, 0ull);
+    if (lki->fget(td, fd, rights, &fp) != 0 || fp == NULL) {
+        lkl_printf("ps5: hostfs: readdir: getdirentries refused: count %u, descriptor %d not found, path %s\n", count, fd, path);
+        return;
+    }
+    vp = *(void **)((char *)fp + ps5_fw(PS5_FW_PS5_OFF_FILE_F_VNODE));
+    if ((u64)vp >= 0xffff800000000000ull) {
+        vtype = *(u32 *)((char *)vp + raw.off_vtype);
+        vop = *(u64 *)((char *)vp + raw.off_vop);
+        mp = *(void **)((char *)vp + ps5_fw(PS5_FW_PS5_OFF_VNODE_V_MOUNT));
+        if ((u64)mp >= 0xffff800000000000ull)
+            mflag = *(u64 *)((char *)mp + ps5_fw(PS5_FW_PS5_OFF_MOUNT_MNT_FLAG));
+    }
+    lkl_printf("ps5: hostfs: readdir: getdirentries refused: count %u, f_type %u, f_flag %x, f_offset %lld, f_vnode %p, v_type %u, v_op text+%llx, v_mount %p, mnt_flag %llx, path %s\n",
+               count, (u32)*(u16 *)((char *)fp + ps5_fw(PS5_FW_PS5_OFF_FILE_F_TYPE)), *(u32 *)((char *)fp + ps5_fw(PS5_FW_PS5_OFF_FILE_F_FLAG)),
+               *(s64 *)((char *)fp + ps5_fw(PS5_FW_PS5_OFF_FILE_F_OFFSET)), vp, vtype, vop - hf_text, mp, mflag, path);
+    (void)lki->fdrop(fp, td);
 }
 
 static int hf_readdir(void *td, const char *path, u64 first, void *out, u32 len, u32 *count, u32 *used, u32 *eof)
