@@ -416,11 +416,10 @@ struct dev_blk_backend {
  * what was measured. */
 #define DEV_BLK_STRIPE_HOST_CALLS 8u
 /* Extra read-only workers per disk (on top of the 5 legacy / up to 8 striped ones; the 32-bit idle word caps a disk at 32 threads).  Never a writer: the write caps above are unchanged.  A read
- * is one synchronous host call that sleeps in the host filesystem for 0.5-2.4 ms on the console (docs/PS5_BLK_PATH_ANALYSIS.md), so the calls in flight are the read throughput: with 20 lanes a
- * plain disk may have 25 host file calls in flight and a striped one 28 (docs/PS5_SWAP_LATENCY.md), but "three of the four no-precursor console crashes ended with 19-36 in-kernel pwritev calls in
- * flight" (above) and 20 lanes never ran on a console before the 4 GB crash sessions of 2026-12-20 (docs/PS5_SYSCALL_TIMING.md 13.3).  The default is the 2 lanes of the long console sessions;
- * `blk_read_lanes=N` on the guest command line raises it (20 = the swap-in measurement). */
-#define DEV_BLK_READ_LANES 2u
+ * is one synchronous host call that sleeps in the host filesystem for 0.5-2.4 ms on the console (docs/PS5_BLK_PATH_ANALYSIS.md), so the calls in flight are the read throughput: with the
+ * old 2 lanes a plain disk served at most 5 and a striped one 10 swap-ins at once and the extra guest threads queued (docs/PS5_SWAP_LATENCY.md).  `blk_read_lanes=N` on the guest command
+ * line overrides it (2 = the old striped value). */
+#define DEV_BLK_READ_LANES 20u
 #define DEV_BLK_QUEUE_DEPTH 1024              /* ring entries; each indirect request uses one */
 #define DEV_BLK_WB_JOBS 128                    /* cached writes retained after their ring entries have been returned */
 #define DEV_BLK_SWAP_WB_JOBS 512              /* swap-only bound; root keeps the original 128 */

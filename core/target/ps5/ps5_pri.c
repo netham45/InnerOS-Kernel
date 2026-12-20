@@ -443,8 +443,7 @@ unlock:
  * (zero = the peek returns NULL at once); any other state calls sched_resched itself (or, before anything was changed, the stock sched_unlend_prio).  The lock-free read can miss a thread queued
  * in the same instant; that enqueue compares against the cached priority stored just before the fence and preempts or flags us, and with mode bit 0 only the stale TDF_NEEDRESCHED the stock tail
  * leaves set stays too, so the next return to user mode runs the scheduler regardless.  Mode bit 1 (`ps5_unlend=3`) also drops that stale request when this call set it.
- * Opt-in: `ps5_unlend=1` in the guest command line (recipe cmdline.extra) enables it, `3` also drops the stale request; default 0 (2026-12-20: it never ran on a console before the 4 GB crash sessions in which the
- * compositor was SIGKILLed 45-80 s after boot, docs/PS5_SYSCALL_TIMING.md 13.3).  UNPROVEN on the console.
+ * Kill switch: `ps5_unlend=0` in the guest command line (recipe cmdline.extra); default 1.  UNPROVEN on the console.
  */
 extern unsigned long lkl_core_user_option(const char *key, unsigned long dflt) LKL_HIDDEN;
 __attribute__((weak)) unsigned long lkl_core_user_option(const char *key, unsigned long dflt) { (void)key; return dflt; }   /* the core's boot.c overrides it; host tests use this default */
@@ -482,7 +481,7 @@ unlend_cheap(void *td)
     int cpu, flag = 0;
 
     if (mode == UNLEND_UNSET) {
-        mode = (unsigned)lkl_core_user_option("ps5_unlend", 0);
+        mode = (unsigned)lkl_core_user_option("ps5_unlend", 1);
         __atomic_store_n(&unlend_mode, mode, __ATOMIC_RELAXED);
     }
     if (!(mode & 1u) || sched_resched_fn == NULL || runq_base == NULL)
