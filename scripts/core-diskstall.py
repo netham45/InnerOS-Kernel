@@ -192,7 +192,7 @@ def lines(text, event):
     return [r for r in common.objects(text) if r.get('fixture') == 'stall_probe' and r.get('event') == event]
 
 
-def hung_blocks(log, limit=8, depth=18):
+def hung_blocks(log, limit=16, depth=44):
     """The guest's hung-task reports (5 s timeout in the shipped config) with their stacks: where the blocked tasks sit."""
     rows = log.splitlines()
     blocks = []
@@ -229,7 +229,7 @@ def matrix(q):
             log = q.logs(f'ds-{scen}-log')                 # before any check: a failed check raises
             q.emit(dict(kind='diskstall-model', scenario=scen, lines=[line[:200] for line in log.splitlines() if 'test stall model' in line][-12:], hung_reports=sum('blocked for more than' in line for line in log.splitlines()),
                         wrec=[line[:230] for line in log.splitlines() if 'wrec slow' in line][:24], lease=[line[:230] for line in log.splitlines() if 'lease' in line.lower() and ('trip' in line or 'long' in line)][:8],
-                        hung=hung_blocks(log), trim=[line[:200] for line in log.splitlines() if 'trim cap_mib' in line][-6:], freeze=[line[:200] for line in log.splitlines() if 'freezewatch' in line or 'core: timers armed' in line or (re.search(r'(thr|ept) td=', line) and ' wait=none:' not in line)][:600], famine_sites=[line[:200] for line in log.splitlines() if 'famine gate' in line][:30], life=[line[:400] for line in log.splitlines() if 'host thr=' in line][-1:]))
+                        hung=hung_blocks(log), trim=[line[:200] for line in log.splitlines() if 'trim cap_mib' in line][-6:], freeze=[line[:200] for line in log.splitlines() if 'freezewatch' in line or 'core: timers armed' in line or (re.search(r'(thr|ept) td=', line) and ' wait=none:' not in line)][:600], famine_sites=[line[:200] for line in log.splitlines() if 'famine gate' in line][:30], wakewd=sorted({line[:230] for line in log.splitlines() if ('ps5: eptwatch' in line) or 'ps5: wakewd' in line and (' timer_late ' in line or ' word_lost ' in line or ' mutex_lost ' in line or ' sem_' in line or ' rq ' in line or 'wakewd-sched' in line)})[:200], life=[line[:400] for line in log.splitlines() if 'host thr=' in line][-1:]))
             q.check(f'ds-{scen}-completed', row.get('status') == 0 and bool(load) and bool(probes), dict(status=row.get('status'), out=out[-600:]))
             bad = [line for line in log.splitlines() if bp.BAD_KERNEL.search(line)]
             q.check(f'ds-{scen}-kernel-log-clean', not bad, bad[:12])

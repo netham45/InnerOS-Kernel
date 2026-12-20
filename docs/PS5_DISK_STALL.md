@@ -80,19 +80,20 @@ Results (VM, `artifacts/diskstall-*.jsonl`, longest latency of an operation that
 * Swap scenario, pure disk stall (famine off, `diskstall-nofam-1`): `timer`, `tmpfs`, `rootrd` unaffected (< 105 ms); `alloc`, `thread`, `fork`, `exec`, `otherfs`, `otherbulk` wait 6-6.4 s: kswapd and the
   direct reclaimers sit in `swap_writepage -> submit_bio -> wbt_wait` (`blk_mq_get_tag` with blk-wbt off, `diskstall-nofam-nowbt-3`): a stuck swap disk blocks whoever needs memory, with or without wbt.  That is
   the one thing a stuck swap disk may do to a process that needs a page; it is not removable without failing swap writes.
-* **Not identified: the swap stall with the famine model on** (`diskstall-pool-5swap`, `poll-A`, `L4-*`, `Q4-2`): `timer` / `spin` (sometimes `tmpfs`, `rootrd`) freeze for 2-10 s, at the stall windows, while the lease
-  snapshots show every CPU token free.  It reproduces in about every second run of the same blob (swap, famine=1, 4 vCPUs) and does not otherwise: `timer` max in window 8.1 s, 0.14 s, 2.4 s, 0.11 s, 2.7 s, 3.9 s
-  (+ `spin` 10.8 s), 0.07 s, 0.47 s (with 0.5 s harness polling, sparse polling, none: the polling is not the switch).  Evidence so far:
-  * the test-only gate trace (`core: famine gate site=... token=... ctl=... n=...`, offsets into `__core_text_start`): the gated calls were `ft_op_mem_alloc` (the proc layer's `mem_alloc`, creators) and
-    `lkl_host_ctl_budget_set`, never with the control lock (`ctl=0`; the lock every unbound lease acquisition, the irq pumps included, queues behind) and never with a CPU token (`token=0`).  A rule that made the
-    control-lock owner's allocations `M_NOWAIT` was tried and withdrawn: the first run with it lost the FreeBSD test VM's ssh for >30 s and the trace never showed the lock held across a gate.
-  * `blk_freeze_watch=1` (test blobs): a kthread that logs every host thread with its wait, and the timer state, when the guest's clockevent handler count does not move for 1 s.  In `Q4-2` the probes froze
-    for 5.4 s and 6.5 s and the watcher wrote nothing: the guest's timer interrupts kept being delivered, so this is not a frozen guest.
-  * the guest's hung-task watchdog (5 s) reported no task in `D` state in that run: the frozen threads were not blocked in the kernel (a read from the stalled swap disk would show as `D`).
-  So what remains is a runnable (or sleeping) Linux task that is not handed a CPU although tokens are free and the clock runs: a lost wake-up / hand-off between the guest scheduler and the endpoint's host
-  thread, or the host's scheduling of that thread.  It is a property of the VM run (1 GiB guest swapping 600 MiB, 4 vCPUs, famine gating every allocation) that no console log has shown; the fixes above
-  do not touch it and its rows are not evidence for them.  Next step: a watcher trigger on a probe's wait (`wrec slow` shows 200-270 ms host waits of `rt_sigprocmask` / `clone` / `pwrite` in these runs),
-  or the lost-runnable lanes of the other agents on the same symptom.
+* **The swap stall freezing `timer` / `spin` / `tmpfs` / `rootrd` while every CPU token was free: found and fixed in `kernel/arch/lkl/kernel/ext_user/uaccess.c`.**  It was not the host (the `lkl-fzwatch`
+  thread, `blk_freeze_watch=1`, kept its 100 ms beat and the guest clock kept running; `eptwatch` at 1.5 s named no stranded endpoint; the famine-gate trace showed no gate under the control lock or a
+  token), it was the guest's `mmap_lock`.  Hung-task reports of the freezing runs (`T4-3`): the stuck `timer` thread sat in `sys_clock_nanosleep -> get_timespec64 -> raw_copy_from_user ->
+  lkl_ext_user_cached_address -> __lkl_ext_user_map_page -> down_read` (rwsem slow path), every other thread of the process in `lkl_kernel_page_fault -> down_read` or a syscall copy, and the threads of
+  the same process that held the lock in `pageout -> swap_writepage -> wbt_wait` (direct reclaim, the swap disk stalled).  Every user-memory access of the guest, a one-byte read included, took
+  `mmap_read_lock` (the translation of a user address to a kernel-addressable page needed it; the uaccess cache is reset at each syscall entry, so each syscall's first access misses): one thread
+  holding `mmap_lock` for write while it sleeps in reclaim (`fork` -> `dup_mmap` allocates page tables and VMAs under it) stopped every other thread of the process at its next syscall touching user memory.
+  A native Linux thread that only sleeps never takes the lock.  `lkl_ext_user_map_lockless` now serves a present, accessed (and, for a write, writable and dirty) ordinary RAM page from the page table under
+  the PTL alone, which the existing path already retains through the transfer; the cache-hit path only try-locks.  Anything else (swap / none PTE, a PMD leaf, window, hostshm and host-physical
+  PFNs, a write to a read-only PTE) falls back to the mmap_lock path as before.  Proof (swap, famine=1, 8 s stalls x3, 4 vCPUs, the reproducer froze `timer` in about 6 of 10 runs: 2.7, 3.9, 10.6, 6.5, 3.3,
+  3.5 s ...): with the fix `timer` max in window 13, 32, 20 ms and `tmpfs` / `rootrd` 0-10 ms (3 of 3 runs that completed), and the mm fixtures (`core-mm4k.py`: page_probe, cow_stress, fork_race,
+  fault_loop, futex_mmap_race, shared_dirty_race, ...) pass, 332 assertions.  What still waits during a stall is what needs memory or faults: `alloc`, `thread`, `fork`, `exec`, `tmpfs` writes (one 8.9 s) and
+  a `spin` thread that page-faults while a `fork` of its own process holds `mmap_lock` for write (`lkl_kernel_page_fault -> down_read`; the per-VMA first step cannot lock a VMA that fork's dup_mmap has
+  write-locked), the same as native Linux with a stuck swap disk.
 
 ### The root disk's host dirty data (the Steam shader-replay freeze)
 

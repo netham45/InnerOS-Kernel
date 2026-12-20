@@ -148,7 +148,7 @@ host_test_stall_arm(int on)
 
     if (!on) {
         if (__atomic_exchange_n(&stall_model.armed, 0, __ATOMIC_SEQ_CST) != 0)
-            (void)host_log_printf("core: test stall model disarmed");
+            (void)host_log_printf("core: test stall model disarmed\n");
         famine_report();
         return;
     }
@@ -170,19 +170,49 @@ host_test_stall_arm(int on)
 #ifndef LKL_HOST_TEST
 extern void lkl_host_timer_counts(u64 *set, u64 *callout, u64 *run);
 extern void lkl_host_threads_dump(unsigned long base);
+extern int lkl_host_thread_runstate(void *td);
+extern void lkl_host_threads_each(void (*fn)(void *td, const char *name, int kthread, void *arg), void *arg);
 extern struct lkl_blob_header lkl_blob_header;
+struct fz_census { u32 n[6]; u32 listed; };
+
+static void
+fz_census_one(void *td, const char *name, int kthread, void *arg)
+{
+    struct fz_census *c = arg;
+    int rs = lkl_host_thread_runstate(td);
+
+    c->n[rs >= 1 && rs <= 4 ? (unsigned)rs : 0]++;
+    if ((rs == 2 || rs == 3 || rs == 4) && c->listed < 24) {           /* runnable or on a CPU: the threads that could be starving the others */
+        c->listed++;
+        (void)host_log_printf("core: freezewatch thr td=%lx %s%s rs=%d\n", (unsigned long)td, name != NULL ? name : "?", kthread ? "" : " (ept)", rs);
+    }
+}
+
+/* The host's run state of every thread of the core (1 asleep, 2/3 runnable, 4 on a CPU) and the runnable ones by name. */
+static void
+fz_census_dump(const char *why, u64 ms)
+{
+    struct fz_census c = { { 0 }, 0 };
+
+    lkl_host_threads_each(fz_census_one, &c);
+    (void)host_log_printf("core: freezewatch %s %llu ms: threads asleep=%u runnable=%u/%u on_cpu=%u other=%u\n", why, (unsigned long long)ms, c.n[1], c.n[2], c.n[3], c.n[4], c.n[0]);
+}
+
 static void
 freeze_watch_main(void *arg)
 {
-    u64 set, cb, run, last_run = ~0ull, last_move = host_op_time(), now;
+    u64 set, cb, run, last_run = ~0ull, last_move = host_op_time(), now, prev = host_op_time();
     u32 dumps = 0;
 
     (void)arg;
-    (void)host_log_printf("core: freezewatch started");
+    (void)host_log_printf("core: freezewatch started\n");
     while (host_ki != NULL && __atomic_load_n(&stall_model.armed, __ATOMIC_SEQ_CST) != 0 && !lkl_host_is_dead()) {
         (void)HK(pause_sbt)("lklfzw", (lkl_s64)((100000000ull << 32) / 1000000000ull), 0, 0);
         lkl_host_timer_counts(&set, &cb, &run);
         now = host_op_time();
+        if (now - prev > 400000000ull)      /* this thread asked for 100 ms: the host's timer / scheduler gave it back late, whatever the guest is doing */
+            fz_census_dump("watcher loop late", (now - prev) / 1000000ull);
+        prev = now;
         if (run != last_run) {
             last_run = run;
             last_move = now;
@@ -190,8 +220,9 @@ freeze_watch_main(void *arg)
             continue;
         }
         if (now - last_move >= 1000000000ull * (dumps == 0 ? 1 : dumps == 1 ? 3 : 6) && dumps < 3) {
-            (void)host_log_printf("core: freezewatch clockevent handler idle %llu ms (cb=%llu run=%llu): host threads follow", (unsigned long long)((now - last_move) / 1000000ull),
+            (void)host_log_printf("core: freezewatch clockevent handler idle %llu ms (cb=%llu run=%llu): host threads follow\n", (unsigned long long)((now - last_move) / 1000000ull),
                                   (unsigned long long)cb, (unsigned long long)run);
+            fz_census_dump("clockevent idle", (now - last_move) / 1000000ull);
             lkl_host_threads_dump(lkl_blob_header.relocated_base);
             dumps++;
         }
@@ -274,7 +305,7 @@ famine_report(void)
 
     for (i = 0; i < FAM_SITES; i++)
         if (fam_site[i].key != 0) {
-            (void)host_log_printf("core: famine gate site=%lx token=%u ctl=%u n=%u", fam_site[i].key >> 3, (unsigned)(fam_site[i].key >> 2 & 1), (unsigned)(fam_site[i].key >> 1 & 1), fam_site[i].n);
+            (void)host_log_printf("core: famine gate site=%lx token=%u ctl=%u n=%u\n", fam_site[i].key >> 3, (unsigned)(fam_site[i].key >> 2 & 1), (unsigned)(fam_site[i].key >> 1 & 1), fam_site[i].n);
             fam_site[i].key = 0;
             fam_site[i].n = 0;
         }

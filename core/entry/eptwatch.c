@@ -24,6 +24,12 @@ extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 #define EW_TICK_MS   250u
 #define EW_SLOTS     1024u               /* stranded endpoints tracked at once; a full table drops the new sample, never evicts */
 #define EW_FIRST_MS  10000ull
+#if LKL_CORE_TEST
+extern unsigned long lkl_core_user_option(const char *key, unsigned long dflt);
+#define EW_FIRST() ((lkl_u64)lkl_core_user_option("eptwatch_first_ms", EW_FIRST_MS))      /* test blobs: report a stranded endpoint after this many ms (the stall model's freezes last 2-10 s) */
+#else
+#define EW_FIRST() EW_FIRST_MS
+#endif
 #define EW_LAST_MS   300000ull
 #define EW_REPEAT_MS 600000ull
 
@@ -154,7 +160,7 @@ ew_note(const struct lkl_ept_stall_sample *s, lkl_u64 now_ns)
         sl->state = (lkl_u32)s->state;
         sl->since_ns = now_ns ? now_ns : 1;
         sl->level = 0;
-        sl->next_ms = EW_FIRST_MS;
+        sl->next_ms = EW_FIRST();
         return;
     }
     age_ms = (now_ns - sl->since_ns) / 1000000ull;

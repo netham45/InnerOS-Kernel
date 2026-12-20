@@ -278,6 +278,49 @@ static bool lkl_ext_user_revalidate(struct mm_struct *mm, unsigned long address,
 	lkl_ext_user_walk_unlock(mapped, ptep, ptl, valid);
 	return valid;
 }
+
+/*
+ * A present, ordinary RAM page of the task's own address space needs neither mmap_lock nor its VMA: this is what a native access to it costs (nothing).  Every user copy of the
+ * guest used to take mmap_read_lock, so ONE thread holding mmap_lock for write (fork's dup_mmap allocates under it and can sleep in direct reclaim, a stuck swap disk made
+ * that seconds) stopped every other thread of the process at its next syscall that touches user memory, a nanosleep included (docs/PS5_DISK_STALL.md).  The page table lookup is
+ * the existing one (pte_offset_map_lock is safe against a concurrent table free), the PTL is retained through the transfer exactly as the mmap_lock path does, and the access
+ * and dirty bits must already be set (the VMA-aware path sets them).  Anything unusual falls back to that path: a leaf PMD (THP), a swap / none PTE, a read-only PTE for a write,
+ * an invalid or window / host-physical PFN (hostshm, virtio-gpu blob, /proc/host/phys have their own pin protocol, which needs the VMA).
+ */
+static bool lkl_ext_user_map_lockless(struct mm_struct *mm, unsigned long address, bool write,
+				      struct lkl_ext_user_page *mapped)
+{
+	pmd_t *pmd = lkl_ext_user_find_pmd(mm, address);
+	spinlock_t *ptl;
+	struct page *page;
+	pte_t *ptep;
+	pte_t pte;
+
+	if (!pmd || pmd_leaf(READ_ONCE(*pmd)))
+		return false;
+	ptep = pte_offset_map_lock(mm, pmd, address, &ptl);
+	if (!ptep)
+		return false;
+	pte = ptep_get(ptep);
+	if (!pte_present(pte) || !pte_read(pte) || !pte_young(pte) ||
+	    (write && !(pte_write(pte) && pte_dirty(pte))) ||
+	    !pfn_valid(pte_pfn(pte)) || lkl_hostshm_pfn_window(pte_pfn(pte)) ||
+	    lkl_host_phys_pfn(pte_pfn(pte))) {
+		pte_unmap_unlock(ptep, ptl);
+		return false;
+	}
+	page = pte_page(pte);
+	get_page(page);
+	lkl_ext_user_walk_unlock(mapped, ptep, ptl, true);
+	mapped->mm = mm;
+	mapped->page = page;
+	mapped->pin.owner = NULL;
+	mapped->address = kmap_local_page(page);
+	mapped->atomic = false;
+	mapped->locked = false;
+	mapped->switches = 0;
+	return true;
+}
 #endif
 
 static struct page *lkl_ext_user_walk_page(struct mm_struct *mm,
@@ -508,6 +551,8 @@ static int __lkl_ext_user_map_page(struct mm_struct *mm, unsigned long address,
 
 #ifdef CONFIG_LKL_SMP
 	mapped->cached = false;
+	if (!atomic && !execute && lkl_ext_user_map_lockless(mm, address, write, mapped))
+		return 0;
 #endif
 	if (atomic) {
 		if (lkl_ext_user_atomic_lock(mm, &locked, &switches))
@@ -768,7 +813,9 @@ static void *lkl_ext_user_cached_address(struct mm_struct *mm,
 	    cache->mm_id == lkl_ext_user_mm_identity_cpu_held(mm) &&
 	    cache->base == (address & PAGE_MASK) &&
 	    (!write || cache->writable)) {
-		mmap_read_lock(mm);
+		/* The revalidation is the PTL and the generation, not mmap_lock: never queue behind a writer for it (see lkl_ext_user_map_lockless). */
+		bool locked = mmap_read_trylock(mm);
+
 		generation = lkl_ext_user_uaccess_generation(mm);
 		if (cache->generation == generation &&
 		    lkl_ext_user_revalidate(mm, address, write,
@@ -779,12 +826,13 @@ static void *lkl_ext_user_cached_address(struct mm_struct *mm,
 			mapped->page = cache->page;
 			mapped->address = kmap_local_page(cache->page);
 			mapped->atomic = false;
-			mapped->locked = true;
+			mapped->locked = locked;
 			mapped->switches = 0;
 			mapped->cached = true;
 			return (char *)mapped->address + offset_in_page(address);
 		}
-		mmap_read_unlock(mm);
+		if (locked)
+			mmap_read_unlock(mm);
 	}
 	lkl_ext_user_uaccess_reset();
 	if (lkl_ext_user_map_page(mm, address, write, false, true, false,
