@@ -125,14 +125,14 @@ extern int lkl_printf(const char *fmt, ...);
 static u64 note_seen[NOTE_MAX];
 static u32 note_n, note_lock;
 
-static void hf_note(const char *stage, int e, const char *path)
+static int hf_fresh(const char *stage, int e, const char *path)
 {
     u64 h = 14695981039346656037ull ^ (u64)(unsigned)e;
     u32 i;
     int fresh = 1;
 
     if (e == E_NOENT)
-        return;
+        return 0;
     for (i = 0; stage[i]; i++)
         h = (h ^ (u8)stage[i]) * 1099511628211ull;
     for (i = 0; path[i]; i++)
@@ -147,7 +147,12 @@ static void hf_note(const char *stage, int e, const char *path)
     else
         fresh = 0;
     __atomic_store_n(&note_lock, 0, __ATOMIC_RELEASE);
-    if (fresh)
+    return fresh;
+}
+
+static void hf_note(const char *stage, int e, const char *path)
+{
+    if (hf_fresh(stage, e, path))
         lkl_printf("ps5: hostfs: %s: %d, path %s\n", stage, e, path);
 }
 
@@ -308,12 +313,26 @@ static int hf_rename(void *td, const char *a, const char *b)
 
 #define HF_DIRBUF 16384
 
+/* The request sizes tried in turn when a filesystem's readdir answers EINVAL to the larger one (UFS-family readdir routines reject a count that is not a usable multiple of their
+ * directory block; the first entry is what the guest's buffer needs, the buffer is HF_DIRBUF). */
+static const u32 hf_dircounts[] = { HF_DIRBUF, 4096, 1024, 512 };
+#define HF_NCOUNTS (sizeof(hf_dircounts) / sizeof(hf_dircounts[0]))
+
+/* A refused getdirentries, with the request size that was refused (the retry below asks for less). */
+static void hf_note_fd(void *td, int fd, const char *path, u32 count)
+{
+    (void)td;
+    (void)fd;
+    hf_note("readdir: getdirentries refused, count", (int)count, path);
+}
+
 static int hf_readdir(void *td, const char *path, u64 first, void *out, u32 len, u32 *count, u32 *used, u32 *eof)
 {
     char *buf;
     u64 index = 0;
     u32 n = 0, off = 0;
     int fd, e, full = 0;
+    u32 ci = 0;
 
     *count = *used = *eof = 0;
     if (raw.getdirentries == NULL)
@@ -330,9 +349,16 @@ static int hf_readdir(void *td, const char *path, u64 first, void *out, u32 len,
         long base = 0;
         int got, pos = 0;
 
-        e = raw.getdirentries(td, fd, buf, HF_DIRBUF, &base, NULL, FB_UIO_SYS);
-        if (e)
+        e = raw.getdirentries(td, fd, buf, hf_dircounts[ci], &base, NULL, FB_UIO_SYS);
+        if (e == E_INVAL && ci + 1 < HF_NCOUNTS) {      /* a filesystem's readdir may refuse the big request: ask for less (the descriptor's offset did not move) */
+            hf_note_fd(td, fd, path, hf_dircounts[ci]);
+            ci++;
+            continue;
+        }
+        if (e) {
+            hf_note_fd(td, fd, path, hf_dircounts[ci]);
             break;
+        }
         got = (int)td_rv0(td);
         if (got <= 0) {
             *eof = 1;
