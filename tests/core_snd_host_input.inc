@@ -4,6 +4,7 @@
 #define QI_EVT 0
 #define QI_STATUS 1
 #define IN_ID 18
+#include "lkl_mw.h"
 
 struct ievt { u16 type, code; int32_t value; };
 
@@ -196,12 +197,20 @@ static void test_input_events(void)
     in_up();
     in_drv_init(in_mmio_nth(0));
     CHECK(lkl_dev_input_post(LKL_INPUT_KEYBOARD, b, 3) == 0);                     /* no buffers yet: queued */
-    sleep_ms(5);
+    sleep_ms(12);                                                                 /* longer than LKL_MW_LATE_NS (5 ms) */
     in_bufs(r, 2);
     CHECK(in_got(&r[0], &e, 2000) && e.type == 1 && e.code == 30 && e.value == 1);
     CHECK(in_got(&r[1], &e, 2000) && e.type == 3 && e.code == 0 && e.value == 1234);
     in_bufs(r + 2, 3);                                                            /* the third event, then buffers stay held */
     CHECK(in_got(&r[2], &e, 2000) && e.type == 0 && e.code == 0 && e.value == 0);
+    {   /* the three events waited >= 12 ms for guest buffers: the "input.queue" latency site (core/dev/dev_input.c) saw them, each one late */
+        struct lkl_mw_stat st[LKL_MW_SITES];
+        unsigned ns = lkl_mw_snapshot(st, LKL_MW_SITES), k;
+
+        for (k = 0; k < ns && strcmp(st[k].name, "input.queue") != 0; k++)
+            ;
+        CHECK(k < ns && st[k].waits >= 3 && st[k].timeouts >= 3 && st[k].missed == 0);
+    }
     sleep_ms(10);
     CHECK(!vq_done(QI_EVT, r[3].head) && !vq_done(QI_EVT, r[4].head));
     {

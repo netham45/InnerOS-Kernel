@@ -19,6 +19,7 @@
  */
 #include "dev_internal.h"
 #include "lkl_ft.h"
+#include "lkl_mw.h"
 
 #define IN_RING          512u
 #define IN_CFG_LEN       136
@@ -76,6 +77,7 @@ struct in_dev {
     struct dev_vreq *held_head, *held_tail;     /* eventq buffers the guest posted (req->next) */
     struct lkl_input_event ring[IN_RING];
     u32 rd, wr;                     /* indices count up */
+    lkl_u64 ring_ts[IN_RING];       /* lkl_mw_now() when each ring slot was queued (0 = not measured): the "input.queue" latency site */
     int draining;
     int resync;                     /* a batch was dropped: SYN_DROPPED first */
     u16 generation, sent_generation;
@@ -352,6 +354,7 @@ in_drain(struct in_dev *in)
     for (;;) {
         struct dev_vreq *req;
         struct lkl_input_event ev;
+        lkl_u64 queued_at;
         const u16 generation = in->generation;
         const int lifecycle = generation != in->sent_generation;
 
@@ -367,12 +370,19 @@ in_drain(struct in_dev *in)
         req->next = NULL;
         ev = lifecycle ? (struct lkl_input_event){ VIN_PAD_LIFECYCLE, generation, generation & 1 }
                        : in->ring[in->rd % IN_RING];
+        queued_at = lifecycle ? 0 : in->ring_ts[in->rd % IN_RING];
         lkl_host_hlock_unlock(in->lock);
         {
             lkl_u64 ft0 = lkl_ft_tsc();
             int ft_ok = deliver(in, req, &ev);
 
             LKL_FT_END("inp.event", ft0);               /* function timers: one input event copied into a held guest buffer + used ring + interrupt */
+            if (ft_ok && queued_at != 0) {              /* queued by the host -> in a guest buffer: the time an event waited for a drainer or for the guest to post buffers (>= 5 ms prints a `ps5: mw input.queue` line) */
+                lkl_u64 now = lkl_mw_now();
+
+                if (now > queued_at)
+                    lkl_mw_latency(LKL_MW_SITE("input.queue"), now - queued_at);
+            }
             lkl_host_hlock_lock(in->lock);
             if (ft_ok && lifecycle)
                 in->sent_generation = generation;
@@ -514,6 +524,7 @@ lkl_dev_input_post(lkl_u32 kind, const struct lkl_input_event *ev, lkl_u32 n)
 {
     struct in_dev *in;
     u32 i, need;
+    lkl_u64 now;
 
     if (ev == NULL || n == 0 || n > IN_RING - 2)
         return LKL_EINVAL;
@@ -537,12 +548,16 @@ lkl_dev_input_post(lkl_u32 kind, const struct lkl_input_event *ev, lkl_u32 n)
         in_drain(in);
         return 0;
     }
+    now = lkl_mw_now();
     if (in->resync) {
+        in->ring_ts[in->wr % IN_RING] = now;
         in->ring[in->wr++ % IN_RING] = (struct lkl_input_event){ EV_SYN, SYN_DROPPED, 0 };
         in->resync = 0;
     }
-    for (i = 0; i < n; i++)
+    for (i = 0; i < n; i++) {
+        in->ring_ts[in->wr % IN_RING] = now;
         in->ring[in->wr++ % IN_RING] = ev[i];
+    }
     in->posted += n;
     lkl_host_hlock_unlock(in->lock);
     in_drain(in);
