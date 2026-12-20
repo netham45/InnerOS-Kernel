@@ -634,8 +634,8 @@ static void t_print(void)
     if (p) {
         CHECK(!strcmp(val(p, "tid"), "100"));
         CHECK(!strcmp(val(p, "busy_ms"), "3200"));
-        CHECK(!strcmp(val(p, "wait_ms"), "1300"));                /* 20 x 50 ms and 300 ms of futex waits: idle, however short */
-        CHECK(!strcmp(val(p, "usr_ms"), "10500"));                /* 15000 - (3200 + 1300): the time outside any entry (user code) */
+        CHECK(!strcmp(val(p, "wait_ms"), "2800"));                /* 20 x 50 ms and 300 ms of futex waits (idle, however short) and the 1.5 s of the wait it is in now */
+        CHECK(!strcmp(val(p, "usr_ms"), "9000"));                 /* 15000 - (3200 + 2800): the time outside any entry (user code) */
         CHECK(!strcmp(val(p, "n"), "29"));                       /* 20 + 1 futex waits, 2 ioctls, 3 syscalls, 3 faults */
         CHECK(!strcmp(val(p, "cum"), "1"));
         CHECK(strstr(p, "hl2_linux") != NULL && strstr(p, "hl2_linux") < strchr(p, '\n'));
@@ -710,8 +710,8 @@ static void t_print(void)
         CHECK(!strcmp(val(p, "cur"), "-"));
         CHECK(!strcmp(val(p, "flt"), "0/0/100@7f0012345000"));
         CHECK(!strcmp(val(p, "busy_ms"), "260"));
-        CHECK(!strcmp(val(p, "wait_ms"), "1760"));                /* 4 x 50 + 1500 + 60 */
-        CHECK(!strcmp(val(p, "usr_ms"), "12980"));                /* 15000 - (260 + 1760): the time outside any entry */
+        CHECK(!strcmp(val(p, "wait_ms"), "260"));                 /* 4 x 50 + 60: the 1.5 s wait that ended is not counted again (window 1 had its 1.5 s while it was in flight) */
+        CHECK(!strcmp(val(p, "usr_ms"), "14480"));                /* 15000 - (260 + 260): the time outside any entry */
     }
     p = line_with("ps5: wrec f seq=2 tid=100 addr=7f1c00a0 ", NULL);
     CHECK(p && !strcmp(val(p, "n"), "5") && !strcmp(val(p, "ms"), "1700"));    /* the window's: 4 x 50 ms + 1.5 s, not the 20 x 50 ms + 300 ms since the start */
@@ -752,6 +752,64 @@ static void t_print(void)
     CHECK_EQ(nlines, 0);
 }
 
+/* an entry in flight is credited to the windows it spans (a thread blocked a whole window in one call is all busy or all wait, not user time) and taken back when it ends */
+static void t_inflight(void)
+{
+    struct lkl_wrec *M, *W, *D, *P;
+    const char *p;
+    int i;
+
+    lkl_vec_wrec_clear();
+    memset(&wr, 0, sizeof(wr));
+    clear_out();
+    M = wrec_claim(&T, 0x30000, 400, 400, "main");
+    W = wrec_claim(&T, 0x31000, 401, 400, "worker");
+    D = solo(0x32000, 410, "disk");
+    P = solo(0x33000, 420, "pipe");
+    tick(S(1));
+    note(W, LKL_WREC_K_SYSCALL, 0, 0, 0, 5000, 100);                                          /* the worker that makes M's process ranked: M is listed as its main thread */
+    wrec_begin(M, LKL_WREC_K_SYSCALL, 202, 0x7f4000a0, 9 | 128, MS(2000));                   /* a futex wait from 2 s */
+    wrec_begin(D, LKL_WREC_K_SYSCALL, 16, 14, 0xc0406449ull, MS(1000));                      /* an ioctl from the window's start: not a wait */
+    wrec_begin(P, LKL_WREC_K_SYSCALL, 0, 3, 0, MS(1000));                                    /* a read of 15 s: parked in it, idle */
+    wr.slow_next = T.slow_n;
+    tick(S(16));
+    for (i = 17; i < 30; i++)
+        tick(S(i));
+    p = line_with("ps5: wrec win ", NULL);
+    CHECK(p && !strcmp(val(p, "live"), "4") && !strcmp(val(p, "busy"), "2") && !strcmp(val(p, "top"), "3") && !strcmp(val(p, "busy_ms"), "15100"));   /* only D and W have busy time */
+    p = line_with("ps5: wrec t seq=1 tid=410 ", NULL);
+    CHECK(p && !strcmp(val(p, "busy_ms"), "15000") && !strcmp(val(p, "wait_ms"), "0") && !strcmp(val(p, "usr_ms"), "0") && !strcmp(val(p, "cur"), "1:16/15000/e/c0406449"));
+    p = line_with("ps5: wrec t seq=1 tid=400 ", NULL);
+    CHECK(p && !strcmp(val(p, "busy_ms"), "0") && !strcmp(val(p, "wait_ms"), "14000") && !strcmp(val(p, "usr_ms"), "1000") && !strcmp(val(p, "cum"), "1"));   /* the 14 s of the wait since 2 s */
+    /* window 2: M's wait ends after 18 s (14 s of it were credited to window 1) and another begins at 25 s; D is still in its ioctl; P in its read */
+    clear_out();
+    wrec_end(&T, M, LKL_WREC_K_SYSCALL, 202, 0x7f4000a0, 9 | 128, MS(2000), MS(20000));
+    wrec_begin(M, LKL_WREC_K_SYSCALL, 202, 0x7f4000a0, 9 | 128, MS(25000));
+    note(W, LKL_WREC_K_SYSCALL, 0, 0, 0, 21000, 100);
+    wr.slow_next = T.slow_n;
+    tick(S(31));
+    for (i = 32; i < 45; i++)
+        tick(S(i));
+    p = line_with("ps5: wrec t seq=2 tid=410 ", NULL);
+    CHECK(p && !strcmp(val(p, "busy_ms"), "15000") && !strcmp(val(p, "wait_ms"), "0") && !strcmp(val(p, "usr_ms"), "0") && !strcmp(val(p, "cur"), "1:16/30000/e/c0406449"));   /* the window's 15 s, not 30 */
+    p = line_with("ps5: wrec t seq=2 tid=400 ", NULL);
+    CHECK(p && !strcmp(val(p, "busy_ms"), "0") && !strcmp(val(p, "wait_ms"), "10000") && !strcmp(val(p, "usr_ms"), "5000") && !strcmp(val(p, "cum"), "0"));   /* 18 s - 14 s credited + 6 s of the new one */
+    /* window 3: D's ioctl ends after 32 s (30 s of it credited to windows 1 and 2): 2 s; M is still in the wait begun at 25 s: 15 s more */
+    clear_out();
+    wrec_end(&T, D, LKL_WREC_K_SYSCALL, 16, 14, 0xc0406449ull, MS(1000), MS(33000));
+    note(W, LKL_WREC_K_SYSCALL, 0, 0, 0, 40000, 100);
+    wr.slow_next = T.slow_n;
+    tick(S(46));
+    for (i = 47; i < 60; i++)
+        tick(S(i));
+    p = line_with("ps5: wrec t seq=3 tid=410 ", NULL);
+    CHECK(p && !strcmp(val(p, "busy_ms"), "2000") && !strcmp(val(p, "wait_ms"), "0") && !strcmp(val(p, "usr_ms"), "13000") && !strcmp(val(p, "cur"), "-"));
+    p = line_with("ps5: wrec t seq=3 tid=400 ", NULL);
+    CHECK(p && !strcmp(val(p, "busy_ms"), "0") && !strcmp(val(p, "wait_ms"), "15000") && !strcmp(val(p, "usr_ms"), "0"));
+    CHECK(longest <= 199);
+    (void)P;
+}
+
 int main(void)
 {
     t_record();
@@ -759,6 +817,7 @@ int main(void)
     t_pool();
     t_count();
     t_print();
+    t_inflight();
     printf("core wrec host test: %d checks, %d failures\n", checks, failures);
     printf(" %d failures\n", failures);
     return failures != 0;

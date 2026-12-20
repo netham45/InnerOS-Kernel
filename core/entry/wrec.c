@@ -41,6 +41,8 @@ static struct {
     lkl_u64 prev_total[LKL_WREC_SLOTS], prev_wait[LKL_WREC_SLOTS];
     lkl_u64 win_in[LKL_WREC_SLOTS], win_wait[LKL_WREC_SLOTS];       /* this window's time in entries and in voluntary waits, by slot */
     lkl_u32 prev_tid[LKL_WREC_SLOTS];
+    lkl_u64 fl_start[LKL_WREC_SLOTS], fl_carry[LKL_WREC_SLOTS];     /* the entry in flight at the last window's end (its start TSC, 0 = none) and the cycles of it the windows so far were credited */
+    unsigned char fl_wait[LKL_WREC_SLOTS];                          /* ... and whether it was a wait */
     struct lkl_wrec prev[WR_LISTED];            /* the threads listed in the previous window */
     struct wr_top top[WR_LISTED];
     unsigned ntop;
@@ -197,28 +199,57 @@ wr_window(lkl_u64 now_ns, lkl_u64 tsc, lkl_u64 khz)
 {
     static struct lkl_wrec cur;
     lkl_u64 sum = 0, claims, evicts, slow_n, win_ms = (now_ns - wr.last_ns) / 1000000ull;
+    lkl_u64 win_start = tsc > win_ms * khz ? tsc - win_ms * khz : 0;
     lkl_u32 slot, live = 0, busy = 0;
     unsigned i, j;
 
     wr.ntop = 0;
     for (slot = 0; slot < LKL_WREC_SLOTS; slot++) {
-        lkl_u64 d, d_in, d_wait;
+        lkl_u64 d, d_in, d_wait, s, from, in_fl, carry;
+        int cont, w;
 
         if (!lkl_vec_wrec_read(slot, &cur)) {
             wr.prev_tid[slot] = 0;
             wr.prev_total[slot] = wr.prev_wait[slot] = 0;
+            wr.fl_start[slot] = wr.fl_carry[slot] = 0;
+            wr.fl_wait[slot] = 0;
             wr.win_in[slot] = wr.win_wait[slot] = 0;
             continue;
         }
         cur.comm[sizeof(cur.comm) - 1u] = 0;
         live++;
-        if (wr.prev_tid[slot] == cur.tid && cur.total >= wr.prev_total[slot] && cur.wait_total >= wr.prev_wait[slot]) {
+        cont = wr.prev_tid[slot] == cur.tid && cur.total >= wr.prev_total[slot] && cur.wait_total >= wr.prev_wait[slot];
+        if (cont) {
             d_in = cur.total - wr.prev_total[slot];
             d_wait = cur.wait_total - wr.prev_wait[slot];
         } else {
             d_in = cur.total;
             d_wait = cur.wait_total;
         }
+        /* An entry is noted when it ends, with its whole length.  One that was in flight at the last window's end and has ended since: take back what that window was credited for it (below). */
+        s = cur.cur_start;
+        if (cont && wr.fl_start[slot] != 0 && wr.fl_start[slot] != s) {
+            d_in -= wr.fl_carry[slot] < d_in ? wr.fl_carry[slot] : d_in;
+            if (wr.fl_wait[slot])
+                d_wait -= wr.fl_carry[slot] < d_wait ? wr.fl_carry[slot] : d_wait;
+        }
+        /* The entry in flight now has no total yet: credit this window with its time in it (a thread blocked the whole window in one call is all busy or all wait, not user time). */
+        carry = 0;
+        w = 0;
+        if (s != 0 && tsc > s) {
+            from = s > win_start ? s : win_start;
+            in_fl = tsc - from;
+            w = wrec_is_wait(cur.cur_kind, cur.cur_nr, cur.cur_a1) || (tsc - s >= LKL_WREC_PARK_TSC && wrec_is_park(cur.cur_kind, cur.cur_nr));
+            carry = (cont && wr.fl_start[slot] == s ? wr.fl_carry[slot] : 0) + in_fl;
+            d_in += in_fl;
+            if (w)
+                d_wait += in_fl;
+        } else {
+            s = 0;
+        }
+        wr.fl_start[slot] = s;
+        wr.fl_carry[slot] = carry;
+        wr.fl_wait[slot] = (unsigned char)w;
         wr.prev_tid[slot] = cur.tid;
         wr.prev_total[slot] = cur.total;
         wr.prev_wait[slot] = cur.wait_total;

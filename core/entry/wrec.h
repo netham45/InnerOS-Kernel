@@ -14,8 +14,9 @@
  *                f    seq tid addr op n ms max_ms   its futex waits by address (the two longest); op 256 = futex_waitv
  *                i    seq tid fd req n ms max_ms    its ioctls by fd and request (the two longest)
  *   within 250 ms  slow tid tgid comm k nr a0 a1 ms ago_ms   an entry of at least 168 ms that is not a voluntary wait (the stalls one by one); `slow lost=N` when the ring was overrun
- * A thread that was blocked the whole window in one call produces no row: an entry is noted when it ends.  Its `cur` shows it when it is listed for other reasons.  The futex wait rows of a
- * LISTED thread show who it waits for (the address is the guest's mutex / condvar).
+ * An entry is noted when it ENDS, but the printer credits the window with the time of the entry the thread is in at the print (its part in the window: a thread blocked the whole window in one call
+ * is all `busy_ms` or all `wait_ms`, not `usr_ms`) and takes that back when the entry ends; `cur` shows it.  The futex wait rows of a LISTED thread show who it waits for (the address is the
+ * guest's mutex / condvar).
  */
 #ifndef LKL_WREC_H
 #define LKL_WREC_H

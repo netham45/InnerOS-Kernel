@@ -8,7 +8,9 @@ them must fail the test: the coldest record not the one evicted (the hottest is)
 in entries instead of the busy time, the window's figures not subtracted (since boot), the rows not against the previous window, a futex WAKE counted as a wait, epoll_wait not a voluntary
 wait, a wait of any length idle, a voluntary wait a stall of the ring, an ia32 futex / ioctl / poll that is not recognised (a 32-bit game's calls are 1024 + number, arguments in ebx / ecx),
 the in-flight entry not cleared, a row replaced by a shorter one, the line queue not paced, the printer ignoring the calibration, and for the count rows (every syscall by number, of any length): the
-calls not counted, a fault counted as one, the counter that takes over a number not inheriting the count it replaces or replacing the most called one, the rows ranked by time instead of count, in ms.
+calls not counted, a fault counted as one, the counter that takes over a number not inheriting the count it replaces or replacing the most called one, the rows ranked by time instead of count, in ms;
+and for the entry in flight: not credited to the window, credited whole instead of its part in the window, its credit not carried across windows nor taken back when it ends, a wait credited as busy time,
+a parked read not idle.
 """
 from pathlib import Path
 import re
@@ -50,6 +52,13 @@ MUTANTS = [
     ('core/vec/vec_wrec.h', 'if (r->n < w->cnt[least].n)', 'if (r->n > w->cnt[least].n)', 'the most called number is the one replaced'),
     ('core/entry/wrec.c', 'rank = by_n ? (lkl_u64)dn : dt;', 'rank = dt;', 'the count rows are ranked by time'),
     ('core/entry/wrec.c', '(unsigned long long)(pick[k].dt * 1000ull / khz)', '(unsigned long long)(pick[k].dt / khz)', 'the count rows are in ms, not us'),
+    ('core/entry/wrec.c', '        if (s != 0 && tsc > s) {', '        if (0) {', 'the entry in flight is not credited to the window'),
+    ('core/entry/wrec.c', 'from = s > win_start ? s : win_start;', 'from = s > win_start ? s : s;', 'the entry in flight is credited whole every window'),
+    ('core/entry/wrec.c', 'if (cont && wr.fl_start[slot] != 0 && wr.fl_start[slot] != s) {', 'if (0) {', 'the credit of an entry that ended is not taken back'),
+    ('core/entry/wrec.c', 'if (wr.fl_wait[slot])\n                d_wait -=', 'if (0)\n                d_wait -=', 'the wait credit of an entry that ended is not taken back'),
+    ('core/entry/wrec.c', 'carry = (cont && wr.fl_start[slot] == s ? wr.fl_carry[slot] : 0) + in_fl;', 'carry = in_fl;', 'the credit of an entry in flight is not carried across windows'),
+    ('core/entry/wrec.c', '            if (w)\n                d_wait += in_fl;', '            if (0)\n                d_wait += in_fl;', 'a wait in flight is busy time'),
+    ('core/entry/wrec.c', ' || (tsc - s >= LKL_WREC_PARK_TSC && wrec_is_park(cur.cur_kind, cur.cur_nr))', '', 'a read parked in flight is busy time'),
     ('core/entry/wrec.c', 'for (n = 0; n < WR_PER_TICK && wr.qn != 0; n++) {', 'for (n = 0; wr.qn != 0; n++) {', 'the queue is not paced'),
     ('core/entry/wrec.c', '    if (tsc_khz == 0)\n        return;', '    if (tsc_khz == 0)\n        tsc_khz = 1;', 'the printer ignores the calibration'),
     ('core/vec/vec_wrec.h', 'if (dur >= LKL_WREC_SLOW_TSC && !known_wait) {', 'if (dur > LKL_WREC_SLOW_TSC && !known_wait) {', 'an entry of exactly the stall length is not an event'),

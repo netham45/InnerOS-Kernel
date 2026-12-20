@@ -94,8 +94,9 @@ ps5: wrec slow tid= tgid= <comm> k= nr= a0= a1= ms= ago_ms=      (an entry of >=
 
 `t` lines are the 8 threads with the most BUSY time (time in entries that are not voluntary waits or parked reads) since the previous window (longest first), then the MAIN thread (tid = tgid) of the process of each of
 them when it is not among them (up to 3: the game's main thread spends its window in user code and short waits and is not the busiest in syscalls); their rows are the window's against a copy of that thread's record kept
-from the previous window (cum=1: the thread is listed for the first time, its rows are since it started).  An entry is noted when it ENDS, so a thread blocked the whole window in one call produces no row; a listed
-thread's `cur` shows what it is in at the print (`cur` is last on the line so a cut line loses only it).  `busy_ms` = time in calls that are not waits (ioctl, read, mmap, ...) and faults; `wait_ms` = time in voluntary waits;
+from the previous window (cum=1: the thread is listed for the first time, its rows are since it started).  An entry is noted when it ENDS; the printer therefore credits the window with the part (in the window) of the
+entry the thread is in at the print, as busy or wait time by its kind, and takes that back when the entry ends (a thread blocked a whole window in one call is all `busy_ms` or all `wait_ms`: before this, pf233 printed
+`usr_ms=15060` for threads parked in futex_waitv for minutes); a listed thread's `cur` shows what it is in at the print (`cur` is last on the line so a cut line loses only it).  `busy_ms` = time in calls that are not waits (ioctl, read, mmap, ...) and faults; `wait_ms` = time in voluntary waits;
 `usr_ms` = the window minus both = time OUTSIDE any entry into Linux = the thread running its own code (or not scheduled).  How to read a load: find `hl2_linux`'s main thread (tid = tgid), look at `usr_ms` (the game's own
 CPU), `wait_ms` and its `f` lines (which futex address, and how long: an address that is a guest mutex/condvar waits for another thread: look at the `t` lines of the other threads), its `i` lines (DRM ioctl requests: GPU
 waits), its `s` lines (read/pread/mmap: disk and memory waits), its `c` lines (the numerous short calls) and `flt=` (page-fault wait, the guest's own faults).
@@ -105,5 +106,5 @@ usr 12.1 / 4.7 / 6.8 / 5.6 s, busy 1.0 / 3.3 / 7.2 / 2.9 s, wait 1.9 / 7.1 / 1.1
 56b1137c / 56b11380 of 110 ms at most, 5-7 s of poll with 13.7 ms a call in seq 50, clock_nanosleep of 1 s).  What Linux was busy with: virtgpu WAIT (`i fd=15 req=c0086448`: 2,809 calls / 1.8 s in seq 49, 1,262 / 1.4 s in
 seq 50, a third of the first -EBUSY), `read` (1,843 calls / 1.9 s in seq 49), page faults (114,286 / 1.3 s in seq 49), resource create (`c0386444`: 144 / 0.25 s); the rest of 3.3 s (seq 48) and ~2 s (seq 49) was
 hundreds of thousands of short entries no row named: the reason for the `c` rows.  Unproven until they are read.
-Host tests: `tests/core_wrec_host.py` (the record logic, the pool, the wait classification, parked reads, the main threads and the printer, 35 mutants killed) and `core/vec/test/vec_host.c` `t_wrec` (the real dispatcher:
+Host tests: `tests/core_wrec_host.py` (the record logic, the pool, the wait classification, parked reads, the main threads and the printer, 42 mutants killed) and `core/vec/test/vec_host.c` `t_wrec` (the real dispatcher:
 rows from a slept syscall, futex, ioctl, fault, a 300 ms epoll_wait that is idle time and no ring event, a 300 ms pread64 that is a ring event, the record freed at unregister).
