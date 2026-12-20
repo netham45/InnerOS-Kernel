@@ -130,6 +130,7 @@ struct lkl_ktask {
      * logged by vec_handle.  Written only by the task's own thread. */
     lkl_u64 fsbase_exit, fsbase_was, fsbase_now;
     lkl_u32 fsbase_known, fsbase_event;
+    lkl_u32 wrec_slot;          /* per-thread wait recorder (vec_wrec.h): 1 + the index of this thread's record, 0 = none yet.  Written only by the task's own thread. */
     #if LKL_CORE_TEST
     lkl_u32 ia32_last_cpu_plus1, ia32_migration;
     #endif

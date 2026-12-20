@@ -16,9 +16,11 @@
 #include "lkl_vec.h"
 #include "vec_fast.h"
 #include "vec_trace.h"
+#include "vec_wrec.h"
 #include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
+#include <unistd.h>
 #include "lkl_host.h"
 #include "mock_bsd.h"
 #include "ext_user_if.h"
@@ -1620,6 +1622,67 @@ static void t_segments(void)
 static void set_futex_internal_error(struct lkl_vec_regs *r) { r->rax = (uint64_t)-512; }
 static void set_futex_eagain(struct lkl_vec_regs *r) { r->rax = (uint64_t)-11; }
 
+/* ---- the per-thread wait recorder (vec_wrec.h): the real dispatcher notes every slow-path entry under the thread's record ---------------- */
+static unsigned g_wrec_sleep_us;
+static void wrec_sleep(struct lkl_vec_regs *r) { (void)r; usleep(g_wrec_sleep_us); }
+static int wrec_find(struct lkl_wrec *out)
+{
+    for (unsigned s = 0; s < LKL_WREC_SLOTS; s++)
+        if (lkl_vec_wrec_read(s, out) && out->tid == 4243)
+            return 1;
+    return 0;
+}
+static void t_wrec(void)
+{
+    struct lkl_wrec w;
+    struct lkl_wrec_slow ev[4];
+    lkl_u64 next, lost, claims, evicts, slow_n;
+
+    lkl_vec_wrec_clear();
+    reset_world(); setup_frame();
+    g_kt.linux_tid = 4243; g_kt.linux_tgid = 4242;
+    strcpy(g_td.td_name, "hl2_linux");
+    /* a short syscall is counted and makes no row */
+    g_tf.tf_rax = 39; g_ext[E_SYS].ret = 0;
+    CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);
+    CHECK(wrec_find(&w));
+    CHECK_EQ(w.n, 1); CHECK_EQ(w.tgid, 4242); CHECK(!strcmp(w.comm, "hl2_linux")); CHECK_EQ(w.sys[0].n, 0); CHECK_EQ(w.cur_start, 0);
+    /* two futex waits (FUTEX_WAIT_BITSET | PRIVATE, 2 ms each) make a row of the address; a FUTEX_WAKE of 2 ms is a syscall row */
+    g_ext[E_SYS].mutate = wrec_sleep; g_wrec_sleep_us = 2000;
+    for (int i = 0; i < 2; i++) { g_tf.tf_rax = 202; g_tf.tf_rdi = 0x7f1c00a0; g_tf.tf_rsi = 9 | 128; CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN); }
+    g_tf.tf_rax = 202; g_tf.tf_rdi = 0x7f1c00a0; g_tf.tf_rsi = 1 | 128; CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);
+    CHECK(wrec_find(&w));
+    CHECK_EQ(w.n, 4);
+    CHECK_EQ(w.fx[0].key, 0x7f1c00a0); CHECK_EQ(w.fx[0].n, 2); CHECK_EQ(w.fx[0].aux, 9); CHECK(w.fx[0].total >= 2 * LKL_WREC_ROW_TSC); CHECK_EQ(w.fx[1].n, 0);
+    CHECK_EQ(w.sys[0].key, 202); CHECK_EQ(w.sys[0].n, 1);
+    /* an ioctl: its fd and request */
+    g_wrec_sleep_us = 1000;
+    g_tf.tf_rax = 16; g_tf.tf_rdi = 14; g_tf.tf_rsi = 0xc0406449u; CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);
+    CHECK(wrec_find(&w));
+    CHECK_EQ(w.io[0].key, (14ull << 32) | 0xc0406449u); CHECK_EQ(w.io[0].n, 1);
+    /* a page fault: counted with its address, no row */
+    g_ext[E_SYS].mutate = NULL;
+    g_ext[E_PF].mutate = wrec_sleep; g_ext[E_PF].ret = 0; g_wrec_sleep_us = 1000;
+    g_tf.tf_addr = 0x7f0012345000; g_tf.tf_err = 0x6;
+    CHECK_EQ(lkl_sv_trap(&g_td), 0);
+    CHECK(wrec_find(&w));
+    CHECK_EQ(w.fault_n, 1); CHECK_EQ(w.fault_addr, 0x7f0012345000ull); CHECK(w.fault_total >= LKL_WREC_ROW_TSC); CHECK_EQ(w.n, 6);
+    /* a stall of 300 ms is an event of the ring, with the call's numbers */
+    lkl_vec_wrec_stats(&claims, &evicts, &slow_n);
+    CHECK_EQ(slow_n, 0);
+    g_ext[E_SYS].mutate = wrec_sleep; g_wrec_sleep_us = 300000;
+    g_tf.tf_rax = 232; g_tf.tf_rdi = 5; g_tf.tf_rsi = 6; CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);
+    CHECK_EQ(lkl_vec_wrec_slow_read(0, ev, 4, &next, &lost), 1);
+    CHECK_EQ(next, 1); CHECK_EQ(lost, 0);
+    CHECK_EQ(ev[0].tid, 4243); CHECK_EQ(ev[0].nr, 232); CHECK_EQ(ev[0].kind, LKL_WREC_K_SYSCALL); CHECK_EQ(ev[0].a0, 5); CHECK_EQ(ev[0].a1, 6); CHECK(ev[0].dur >= LKL_WREC_SLOW_TSC);
+    /* the ktask goes: its record is free */
+    lkl_vec_ktask_unregister(&g_kt);
+    CHECK(!wrec_find(&w));
+    lkl_vec_wrec_stats(&claims, &evicts, &slow_n);
+    CHECK_EQ(claims, 1); CHECK_EQ(evicts, 0);
+    g_ext[E_SYS].mutate = NULL; g_ext[E_PF].mutate = NULL;
+}
+
 static void t_futex_errno_log(void)
 {
     reset_world(); setup_frame(); g_ring_n = g_ring_lines = 0;
@@ -2289,6 +2352,7 @@ int main(void)
     t_translations();
     t_dispatch();
     t_futex_errno_log();
+    t_wrec();
     t_perf();
     t_sclat();
     t_trace();

@@ -80,6 +80,9 @@ extern int lkl_core_ept_watch_start(void) __attribute__((weak));
 extern int lkl_core_ept_watch_stop(void) __attribute__((weak));
 /* V1 (dev/dev_virtio.c): weak so a host test of this file links without the device layer. */
 extern void dev_virtio_vq_watch(int summary) __attribute__((weak));
+/* The per-thread wait recorder's printer (core/entry/wrec.c): weak so a host test of this file links without it. */
+extern void lkl_wrec_tick(lkl_u64 now_ns, lkl_u64 tsc, lkl_u64 tsc_khz) __attribute__((weak));
+extern void lkl_wrec_reset(void) __attribute__((weak));
 
 #if LKL_TARGET_TD_SCHED_PROBE
 /* The scheduler state of one thread of a SEM_GRANTED finding (the recipient that never ran, the thread that granted to it): is it queued behind something better, and on which CPU? */
@@ -182,6 +185,8 @@ ww_tick(lkl_u64 now_ns, lkl_u64 tsc)
         ww.rq_tick = 0;
         ww_runq(tsc);
     }
+    if (lkl_wrec_tick != 0)                     /* the per-thread wait recorder: new stalls at once, the top threads every 15 s */
+        lkl_wrec_tick(now_ns, tsc, ww.khz);
     if (now_ns - ww.beat_ns >= WW_BEAT_NS) {
         ww_beat(now_ns);
         lkl_printf("ps5: wakewd rq calls=%llu tracked=%u over=%u over_seen=%llu max_age_ms=%llu dropped=%llu ev=%llu\n", (unsigned long long)ww.rq_calls, ww.rq_tracked, ww.rq_over,
@@ -269,6 +274,8 @@ lkl_core_wake_watch_start(void)
     __atomic_store_n(&ww.stop, 0, __ATOMIC_RELEASE);
     ww.st = (struct lkl_host_wd_stats){ 0 };
     lkl_trail_reset();
+    if (lkl_wrec_reset != 0)
+        lkl_wrec_reset();
     ww.base_ns = ww.base_tsc = ww.khz = ww.beat_ns = 0;
     ww.rq_tick = ww.rq_tracked = ww.rq_over = ww.rq_cursor = 0;
     ww.rq_calls = ww.rq_events = ww.rq_over_seen = ww.rq_max_age_ns = ww.rq_dropped = 0;

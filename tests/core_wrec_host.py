@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Host test of the per-thread wait recorder (core/vec/vec_wrec.h, core/entry/wrec.c) and its mutants.
+
+    python3 tests/core_wrec_host.py
+
+The real sources are compiled with tests/core_wrec_host.c (the table and the accessors are the test's own; core/vec/test/vec_host.c t_wrec drives the real dispatcher).  Then each mutant of
+them must fail the test: the coldest record not the one evicted (the hottest is), the top threads ranked shortest first, the window's figures not subtracted (since boot), the rows not
+against the previous window, a futex WAKE counted as a wait, the in-flight entry not cleared, a row replaced by a shorter one, the line queue not paced, and the printer ignoring the
+calibration.
+"""
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+INC = ['-Icore/include', '-Icore/entry', '-Icore/host', '-Icore/proc', '-Icore/mm', '-Icore/frame', '-Ikernel/arch/lkl/include']
+CFLAGS = ['gcc', '-std=gnu11', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-fno-builtin-printf', '-DLKL_CORE_TEST=1']
+
+MUTANTS = [
+    ('core/vec/vec_wrec.h', 'if (w->total < least) {', 'if (w->total > least || least == ~0ull) {', 'the hottest record is evicted'),
+    ('core/entry/wrec.c', 'wr.top[i - 1u].d < d;', 'wr.top[i - 1u].d > d;', 'the top threads are the shortest'),
+    ('core/entry/wrec.c', 'wr.prev_tid[slot] == cur.tid && cur.total >= wr.prev_total[slot] ? cur.total - wr.prev_total[slot] : cur.total', 'cur.total', 'the window is since boot'),
+    ('core/entry/wrec.c', 'if (prev != (const struct lkl_wrec_row *)0) {', 'if (0) {', 'rows are not against the previous window'),
+    ('core/vec/vec_wrec.h', 'return op == 0u || op == 6u || op == 9u || op == 11u || op == 13u;', 'return op == 0u || op == 1u || op == 6u || op == 9u || op == 11u || op == 13u;', 'a futex wake is a wait'),
+    ('core/vec/vec_wrec.h', '    __atomic_store_n(&w->cur_start, 0, __ATOMIC_RELAXED);\n    w->n++;', '    w->n++;', 'the in-flight entry is not cleared'),
+    ('core/vec/vec_wrec.h', 'if (dur > r->total) {', 'if (1) {', 'a shorter key replaces a longer row'),
+    ('core/entry/wrec.c', 'for (n = 0; n < WR_PER_TICK && wr.qn != 0; n++) {', 'for (n = 0; wr.qn != 0; n++) {', 'the queue is not paced'),
+    ('core/entry/wrec.c', '    if (tsc_khz == 0)\n        return;', '    if (tsc_khz == 0)\n        tsc_khz = 1;', 'the printer ignores the calibration'),
+    ('core/vec/vec_wrec.h', 'if (dur >= LKL_WREC_SLOW_TSC) {', 'if (dur > LKL_WREC_SLOW_TSC) {', 'an entry of exactly the stall length is not an event'),
+]
+
+
+def build_and_run(tmp, name, mutate=None):
+    d = Path(tmp) / name
+    for rel in ('core/entry/wrec.c', 'core/entry/wrec.h', 'core/vec/vec_wrec.h', 'tests/core_wrec_host.c'):
+        (d / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / rel, d / rel)
+    if mutate:
+        rel, old, new, label = mutate
+        text = (d / rel).read_text()
+        if old not in text:
+            raise AssertionError(f'mutant "{label}": the text it changes is not in {rel} (the mutant is stale)')
+        (d / rel).write_text(text.replace(old, new, 1))
+    exe = d / 'core_wrec_host'
+    inc = [f'-I{d / "core/vec"}', f'-I{d / "core/entry"}'] + INC + ['-Icore/vec']
+    done = subprocess.run([*CFLAGS, *inc, str(d / 'tests/core_wrec_host.c'), '-o', str(exe)], cwd=ROOT, capture_output=True, text=True)
+    if done.returncode:
+        return 'compile', done.stderr
+    run = subprocess.run([str(exe)], cwd=ROOT, capture_output=True, text=True, timeout=60)
+    return ('ok' if run.returncode == 0 and ' 0 failures' in run.stdout else 'fail'), run.stdout + run.stderr
+
+
+class Wrec(unittest.TestCase):
+    def test_wrec(self):
+        (ROOT / 'build').mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / 'build') as tmp:
+            status, text = build_and_run(tmp, 'real')
+            print(text, end='')
+            self.assertEqual(status, 'ok', text)
+            survived = []
+            for m in MUTANTS:
+                status, text = build_and_run(tmp, re.sub(r'\W+', '-', m[3]), m)
+                print(f'mutant "{m[3]}": {"KILLED" if status != "ok" else "SURVIVED"} ({status})')
+                if status == 'compile':
+                    self.fail(f'mutant "{m[3]}" does not compile: {text[:600]}')
+                if status == 'ok':
+                    survived.append(m[3])
+            self.assertEqual(survived, [], 'surviving mutants')
+
+
+if __name__ == '__main__':
+    unittest.main(argv=[sys.argv[0]] + sys.argv[1:])

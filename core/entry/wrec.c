@@ -1,0 +1,269 @@
+/*
+ * wrec.c - prints the per-thread wait recorder (core/vec/vec_wrec.h, filled by vec_handle) from the wake watchdog thread; the line grammar is in wrec.h.
+ *
+ * Every 15 s the printer visits the thread records once (a bounded copy of each, LKL_WREC_SLOTS of them), takes the WR_TOP threads that spent the longest in entries into Linux since the
+ * previous visit (the record's `total` minus the total the printer saw then), and prints each with its rows.  The rows of a thread that was listed in the previous window are the window's
+ * (against a copy of that thread's record kept here: WR_TOP copies, not one per thread); the first window a thread is listed they are since it started (cum=1).  The ring of entries of at
+ * least 168 ms is read every tick.  All lines go through a small queue of formatted lines and at most WR_PER_TICK of them are printed a tick, so a dump never floods the log ring.
+ * Nothing here takes a lock the guest can hold or calls into Linux; the thread that calls it is the wake watchdog's.
+ */
+#include "lkl_keep.h"
+#include "lkl_host.h"
+#include "vec_wrec.h"
+#include "wrec.h"
+
+extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
+extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) LKL_HIDDEN;
+
+#define WR_WINDOW_NS     15000000000ull         /* the window of the thread lines */
+#define WR_TOP           4u                     /* threads listed a window */
+#define WR_ROWS_SYS      3u
+#define WR_ROWS_FX       2u
+#define WR_ROWS_IO       2u
+#define WR_LINE          200u                   /* lkl_printf's buffer: a line is at most 199 characters, the newline included */
+#define WR_QUEUE         64u                    /* formatted lines waiting to be printed */
+#define WR_PER_TICK      16u                    /* lines printed a tick */
+#define WR_DUMP_LINES    (1u + WR_TOP * (1u + WR_ROWS_SYS + WR_ROWS_FX + WR_ROWS_IO))
+#define WR_SLOW_PER_TICK 8u                     /* ring events read a tick */
+
+struct wr_top {
+    struct lkl_wrec rec;
+    lkl_u64 d;                                  /* TSC cycles in entries in the window */
+};
+
+static struct {
+    lkl_u64 last_ns, seq, slow_next;
+    lkl_u64 prev_total[LKL_WREC_SLOTS];
+    lkl_u32 prev_tid[LKL_WREC_SLOTS];
+    struct lkl_wrec prev[WR_TOP];               /* the threads listed in the previous window */
+    struct wr_top top[WR_TOP];
+    unsigned ntop;
+    char q[WR_QUEUE][WR_LINE];
+    unsigned qhead, qn;
+    lkl_u64 qdrop;
+} wr;
+
+/* The next free line of the queue to format into, or NULL (counted) when it is full. */
+static char *
+wr_line(void)
+{
+    char *l;
+
+    if (wr.qn >= WR_QUEUE) {
+        wr.qdrop++;
+        return (char *)0;
+    }
+    l = wr.q[(wr.qhead + wr.qn) % WR_QUEUE];
+    wr.qn++;
+    return l;
+}
+#define WR_PUT(...) do { char *wl_ = wr_line(); if (wl_ != (char *)0) host_snprintf(wl_, WR_LINE, __VA_ARGS__); } while (0)
+
+static void
+wr_flush(void)
+{
+    unsigned n;
+
+    for (n = 0; n < WR_PER_TICK && wr.qn != 0; n++) {
+        lkl_printf("%s", wr.q[wr.qhead]);
+        wr.qhead = (wr.qhead + 1u) % WR_QUEUE;
+        wr.qn--;
+    }
+}
+
+void
+lkl_wrec_reset(void)
+{
+    volatile lkl_u64 *d = (volatile lkl_u64 *)&wr;
+    unsigned i;
+
+    for (i = 0; i < sizeof(wr) / sizeof(lkl_u64); i++)
+        d[i] = 0;
+    lkl_vec_wrec_clear();
+}
+
+struct wr_pick {
+    unsigned idx;
+    lkl_u64 dt;
+    lkl_u32 dn;
+};
+
+/* The `want` longest rows of cur[0..n) by time since `prev` (the same rows a window ago, NULL: since the thread started), longest first; returns how many. */
+static unsigned
+wr_pick_rows(const struct lkl_wrec_row *cur, unsigned n, const struct lkl_wrec_row *prev, unsigned pn, struct wr_pick *out, unsigned want)
+{
+    unsigned i, j, m = 0;
+
+    for (i = 0; i < n; i++) {
+        lkl_u64 dt = cur[i].total;
+        lkl_u32 dn = cur[i].n;
+        unsigned at;
+
+        if (cur[i].n == 0)
+            continue;
+        if (prev != (const struct lkl_wrec_row *)0) {
+            for (j = 0; j < pn; j++) {
+                if (prev[j].n != 0 && prev[j].key == cur[i].key && prev[j].aux == cur[i].aux) {
+                    if (cur[i].total >= prev[j].total && cur[i].n >= prev[j].n) {
+                        dt = cur[i].total - prev[j].total;
+                        dn = cur[i].n - prev[j].n;
+                    }
+                    break;
+                }
+            }
+        }
+        if (dt == 0)
+            continue;
+        for (at = m; at > 0 && out[at - 1u].dt < dt; at--)
+            ;
+        if (at >= want)
+            continue;
+        if (m < want)
+            m++;
+        for (j = m - 1u; j > at; j--)
+            out[j] = out[j - 1u];
+        out[at].idx = i;
+        out[at].dt = dt;
+        out[at].dn = dn;
+    }
+    return m;
+}
+
+static void
+wr_thread(const struct lkl_wrec *c, lkl_u64 d, lkl_u64 tsc, lkl_u64 khz)
+{
+    const struct lkl_wrec *p = (const struct lkl_wrec *)0;
+    unsigned j, m, k;
+    lkl_u64 dn = c->n, dfn = c->fault_n, dft = c->fault_total, dother = c->other_total;
+    char cur[64];
+    struct wr_pick pick[WR_ROWS_SYS];
+
+    for (j = 0; j < WR_TOP; j++) {
+        if (wr.prev[j].owner != 0 && wr.prev[j].owner == c->owner && wr.prev[j].tid == c->tid) {
+            p = &wr.prev[j];
+            break;
+        }
+    }
+    if (p != (const struct lkl_wrec *)0 && c->n >= p->n && c->fault_total >= p->fault_total && c->other_total >= p->other_total) {
+        dn -= p->n;
+        dfn -= p->fault_n;
+        dft -= p->fault_total;
+        dother -= p->other_total;
+    } else {
+        p = (const struct lkl_wrec *)0;
+    }
+    if (c->cur_start != 0 && tsc >= c->cur_start)
+        host_snprintf(cur, sizeof(cur), "%u:%u/%llu/%llx/%llx", c->cur_kind, c->cur_nr, (unsigned long long)((tsc - c->cur_start) / khz), (unsigned long long)c->cur_a0,
+                      (unsigned long long)c->cur_a1);
+    else
+        host_snprintf(cur, sizeof(cur), "-");
+    WR_PUT("ps5: wrec t seq=%llu tid=%u tgid=%u %.15s in_ms=%llu n=%llu max_ms=%llu flt=%llu/%llu/%llu@%llx cur=%s other=%llu cum=%d\n", (unsigned long long)wr.seq, c->tid, c->tgid, c->comm,
+           (unsigned long long)(d / khz), (unsigned long long)dn, (unsigned long long)(c->max / khz), (unsigned long long)dfn, (unsigned long long)(dft / khz),
+           (unsigned long long)(c->fault_max / khz), (unsigned long long)c->fault_addr, cur, (unsigned long long)(dother / khz), p == (const struct lkl_wrec *)0);
+
+    m = wr_pick_rows(c->sys, LKL_WREC_SYS, p ? p->sys : (const struct lkl_wrec_row *)0, LKL_WREC_SYS, pick, WR_ROWS_SYS);
+    for (k = 0; k < m; k++)
+        WR_PUT("ps5: wrec s seq=%llu tid=%u nr=%u n=%u ms=%llu max_ms=%llu\n", (unsigned long long)wr.seq, c->tid, (unsigned)c->sys[pick[k].idx].key, pick[k].dn,
+               (unsigned long long)(pick[k].dt / khz), (unsigned long long)(c->sys[pick[k].idx].max / khz));
+    m = wr_pick_rows(c->fx, LKL_WREC_FUTEX, p ? p->fx : (const struct lkl_wrec_row *)0, LKL_WREC_FUTEX, pick, WR_ROWS_FX);
+    for (k = 0; k < m; k++)
+        WR_PUT("ps5: wrec f seq=%llu tid=%u addr=%llx op=%u n=%u ms=%llu max_ms=%llu\n", (unsigned long long)wr.seq, c->tid, (unsigned long long)c->fx[pick[k].idx].key,
+               c->fx[pick[k].idx].aux, pick[k].dn, (unsigned long long)(pick[k].dt / khz), (unsigned long long)(c->fx[pick[k].idx].max / khz));
+    m = wr_pick_rows(c->io, LKL_WREC_IOCTL, p ? p->io : (const struct lkl_wrec_row *)0, LKL_WREC_IOCTL, pick, WR_ROWS_IO);
+    for (k = 0; k < m; k++)
+        WR_PUT("ps5: wrec i seq=%llu tid=%u fd=%u req=%x n=%u ms=%llu max_ms=%llu\n", (unsigned long long)wr.seq, c->tid, (unsigned)(c->io[pick[k].idx].key >> 32),
+               (unsigned)c->io[pick[k].idx].key, pick[k].dn, (unsigned long long)(pick[k].dt / khz), (unsigned long long)(c->io[pick[k].idx].max / khz));
+}
+
+/* One visit of every record: the window line and the top threads. */
+static void
+wr_window(lkl_u64 now_ns, lkl_u64 tsc, lkl_u64 khz)
+{
+    static struct lkl_wrec cur;
+    lkl_u64 sum = 0, claims, evicts, slow_n;
+    lkl_u32 slot, live = 0, busy = 0;
+    unsigned i, j;
+
+    wr.ntop = 0;
+    for (slot = 0; slot < LKL_WREC_SLOTS; slot++) {
+        lkl_u64 d;
+
+        if (!lkl_vec_wrec_read(slot, &cur)) {
+            wr.prev_tid[slot] = 0;
+            wr.prev_total[slot] = 0;
+            continue;
+        }
+        cur.comm[sizeof(cur.comm) - 1u] = 0;
+        live++;
+        d = wr.prev_tid[slot] == cur.tid && cur.total >= wr.prev_total[slot] ? cur.total - wr.prev_total[slot] : cur.total;
+        wr.prev_tid[slot] = cur.tid;
+        wr.prev_total[slot] = cur.total;
+        if (d == 0)
+            continue;
+        busy++;
+        sum += d;
+        for (i = wr.ntop; i > 0 && wr.top[i - 1u].d < d; i--)
+            ;
+        if (i >= WR_TOP)
+            continue;
+        if (wr.ntop < WR_TOP)
+            wr.ntop++;
+        for (j = wr.ntop - 1u; j > i; j--)
+            wrec_copy(&wr.top[j], &wr.top[j - 1u], sizeof(wr.top[j]));
+        wrec_copy(&wr.top[i].rec, &cur, sizeof(cur));
+        wr.top[i].d = d;
+    }
+    wr.seq++;
+    lkl_vec_wrec_stats(&claims, &evicts, &slow_n);
+    WR_PUT("ps5: wrec win seq=%llu ms=%llu live=%u busy=%u in_ms=%llu top=%u claims=%llu evict=%llu slow=%llu qdrop=%llu\n", (unsigned long long)wr.seq,
+           (unsigned long long)((now_ns - wr.last_ns) / 1000000ull), live, busy, (unsigned long long)(sum / khz), wr.ntop, (unsigned long long)claims, (unsigned long long)evicts,
+           (unsigned long long)slow_n, (unsigned long long)wr.qdrop);
+    for (i = 0; i < wr.ntop; i++)
+        wr_thread(&wr.top[i].rec, wr.top[i].d, tsc, khz);
+    for (i = 0; i < WR_TOP; i++) {
+        if (i < wr.ntop)
+            wrec_copy(&wr.prev[i], &wr.top[i].rec, sizeof(wr.prev[i]));
+        else
+            wrec_zero(&wr.prev[i], sizeof(wr.prev[i]));
+    }
+}
+
+/* New entries of at least LKL_WREC_SLOW_TSC from the ring, a few a tick. */
+static void
+wr_slow(lkl_u64 tsc, lkl_u64 khz)
+{
+    struct lkl_wrec_slow ev[WR_SLOW_PER_TICK];
+    lkl_u64 next, lost;
+    lkl_u32 n, i;
+
+    n = lkl_vec_wrec_slow_read(wr.slow_next, ev, WR_SLOW_PER_TICK, &next, &lost);
+    if (lost != 0)
+        WR_PUT("ps5: wrec slow lost=%llu\n", (unsigned long long)lost);
+    for (i = 0; i < n; i++) {
+        ev[i].comm[sizeof(ev[i].comm) - 1u] = 0;
+        WR_PUT("ps5: wrec slow tid=%u tgid=%u %.15s k=%u nr=%u a0=%llx a1=%llx ms=%llu ago_ms=%llu\n", ev[i].tid, ev[i].tgid, ev[i].comm, ev[i].kind, ev[i].nr,
+               (unsigned long long)ev[i].a0, (unsigned long long)ev[i].a1, (unsigned long long)(ev[i].dur / khz), (unsigned long long)(tsc >= ev[i].end_tsc ? (tsc - ev[i].end_tsc) / khz : 0));
+    }
+    wr.slow_next = next;
+}
+
+void
+lkl_wrec_tick(lkl_u64 now_ns, lkl_u64 tsc, lkl_u64 tsc_khz)
+{
+    if (tsc_khz == 0)
+        return;
+    if (wr.last_ns == 0) {
+        lkl_u64 c, e, s;
+
+        wr.last_ns = now_ns;
+        lkl_vec_wrec_stats(&c, &e, &s);
+        wr.slow_next = s;                       /* the events before this boot's start are not this window's */
+        return;
+    }
+    wr_slow(tsc, tsc_khz);
+    if (now_ns > wr.last_ns && now_ns - wr.last_ns >= WR_WINDOW_NS && WR_QUEUE - wr.qn >= WR_DUMP_LINES) {
+        wr_window(now_ns, tsc, tsc_khz);
+        wr.last_ns = now_ns;
+    }
+    wr_flush();
+}

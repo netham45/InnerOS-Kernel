@@ -12,6 +12,7 @@
 #include "vec_fast.h"
 #include "vec_trace.h"
 #include "vec_perf_layout.h"
+#include "vec_wrec.h"
 #include "lkl_host.h"
 #include "lkl_prof.h"
 #include <asm/lkl_vdso32_bridge.h>
@@ -68,6 +69,61 @@ static inline u64 perf_tsc(void)
 
 static u32 perf_enabled;
 static struct lkl_vec_sysstats sysst;           /* per-syscall timing (lkl_vec.h) */
+
+/* ---- the per-thread wait recorder (vec_wrec.h; printed by core/entry/wrec.c from the wake watchdog) ----------------------------------- */
+static struct lkl_wrec_table wrec_tab;
+
+lkl_u32
+lkl_vec_wrec_read(lkl_u32 slot, struct lkl_wrec *out)
+{
+    const struct lkl_wrec *w;
+
+    if (slot >= LKL_WREC_SLOTS)
+        return 0;
+    w = &wrec_tab.slot[slot];
+    if (__atomic_load_n(&w->owner, __ATOMIC_ACQUIRE) == 0)
+        return 0;
+    wrec_copy(out, w, sizeof(*w));
+    return out->owner != 0;
+}
+
+lkl_u32
+lkl_vec_wrec_slow_read(lkl_u64 from, struct lkl_wrec_slow *out, lkl_u32 max, lkl_u64 *next, lkl_u64 *lost)
+{
+    lkl_u64 n = __atomic_load_n(&wrec_tab.slow_n, __ATOMIC_ACQUIRE), i;
+    lkl_u32 count;
+
+    *lost = 0;
+    if (from > n)
+        from = n;
+    if (n - from > LKL_WREC_SLOW_RING) {
+        *lost = n - from - LKL_WREC_SLOW_RING;
+        from = n - LKL_WREC_SLOW_RING;
+    }
+    count = (lkl_u32)(n - from < max ? n - from : max);
+    for (i = 0; i < count; i++)
+        wrec_copy(&out[i], &wrec_tab.ring[(from + i) % LKL_WREC_SLOW_RING], sizeof(out[i]));
+    *next = from + count;
+    return count;
+}
+
+void
+lkl_vec_wrec_stats(lkl_u64 *claims, lkl_u64 *evicts, lkl_u64 *slow_n)
+{
+    *claims = __atomic_load_n(&wrec_tab.claims, __ATOMIC_RELAXED);
+    *evicts = __atomic_load_n(&wrec_tab.evicts, __ATOMIC_RELAXED);
+    *slow_n = __atomic_load_n(&wrec_tab.slow_n, __ATOMIC_RELAXED);
+}
+
+void
+lkl_vec_wrec_clear(void)
+{
+    volatile lkl_u64 *d = (volatile lkl_u64 *)&wrec_tab;
+    unsigned i;
+
+    for (i = 0; i < sizeof(wrec_tab) / sizeof(lkl_u64); i++)
+        d[i] = 0;
+}
 static struct vec_perf_counters perf;
 static u64 fault_perf[4];      /* native fault entries (VC_PFAULT/VC_FAULT): calls, PRE, EXT, POST cycle sums */
 
@@ -349,6 +405,7 @@ vec_frame_entry(void *arg)
 static struct kt_slot {
     struct lkl_ktask *kt;
     u32 tid;
+    u32 wrec;                                           /* 1 + the index of the thread's wait record (vec_wrec.h), 0 = none: lets unregister free it without dereferencing the ktask */
 #if defined(LKL_PF) && LKL_PF
     /* Only the owning native thread touches these while the endpoint is live. */
     struct vec_pf_call *pf_call;
@@ -429,6 +486,10 @@ lkl_vec_ktask_unregister(struct lkl_ktask *kt)
 {
     struct kt_slot *slot = kt == NULL ? NULL : kt_find(kt);
 
+    if (slot != NULL && slot->wrec != 0) {
+        wrec_release(&wrec_tab, slot->wrec - 1u, (u64)(unsigned long)kt);       /* the thread's wait record is free for the next one */
+        slot->wrec = 0;
+    }
     if (slot != NULL) {
         __atomic_store_n(&slot->tid, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&slot->kt, KT_TOMB, __ATOMIC_RELEASE);
@@ -1184,8 +1245,69 @@ lkl_vec_ia32_migration(const struct lkl_ktask *kt)
 #endif
 }
 
+static int vec_handle_run(void *td, struct lkl_ktask *kt, struct vec_call *c);
+
+/* The thread's wait record (vec_wrec.h): the slot its ktask cached, or the one it takes now (the coldest of the probed ones when none is free). */
+static struct lkl_wrec *
+wrec_of(void *td, struct lkl_ktask *kt)
+{
+    u64 owner = (u64)(unsigned long)kt;
+    struct lkl_wrec *w;
+    const char *name = VK->thread_td_name != LKL_KABI_ABSENT ? (const char *)((u8 *)td + VK->thread_td_name) : NULL;
+    u32 s = kt->wrec_slot;
+
+    if (s != 0 && __atomic_load_n(&wrec_tab.slot[s - 1u].owner, __ATOMIC_ACQUIRE) == owner) {
+        w = &wrec_tab.slot[s - 1u];
+        if (__builtin_expect(w->tid == 0 && kt->linux_tid > 0, 0)) {
+            w->tid = (u32)kt->linux_tid;
+            w->tgid = (u32)kt->linux_tgid;
+        }
+        if (__builtin_expect((w->n & (w->n - 1u)) == 0, 0))          /* entry 0, 1, 2, 4, 8, ...: the name may have changed */
+            wrec_name(w, name);
+        return w;
+    }
+    w = wrec_claim(&wrec_tab, owner, kt->linux_tid > 0 ? (u32)kt->linux_tid : 0, kt->linux_tgid > 0 ? (u32)kt->linux_tgid : 0, name);
+    kt->wrec_slot = (u32)(w - wrec_tab.slot) + 1u;
+    {
+        struct kt_slot *ks = kt_find(kt);
+
+        if (ks != NULL)
+            ks->wrec = kt->wrec_slot;
+    }
+    return w;
+}
+
+/* Every entry into Linux (syscall, fault, trap, resume) is bracketed by two TSC reads: the duration is noted under the thread's record, with the call's number and first two arguments
+ * (the futex address and op, the ioctl fd and request, the fault address).  The slow path only: the fast tables answer without Linux and never block. */
 int
 vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
+{
+    struct lkl_wrec *w = wrec_of(td, kt);
+    u32 kind = LKL_WREC_K_OTHER, nr = (u32)c->kind;
+    u64 a0 = 0, a1 = 0, t0;
+    int r;
+
+    if (c->kind == VC_SYSCALL) {
+        kind = LKL_WREC_K_SYSCALL;
+        nr = (u32)c->regs.orig_rax;
+        if (c->regs.orig_rax & LKL_NR_IA32_TAG)
+            nr = LKL_WREC_NR_IA32 + (nr & 0x3ffu);
+        a0 = c->regs.rdi;
+        a1 = c->regs.rsi;
+    } else if (c->kind == VC_PFAULT || c->kind == VC_FAULT) {
+        kind = LKL_WREC_K_FAULT;
+        nr = c->kind == VC_PFAULT ? 14u : c->trap_number;
+        a0 = c->address;
+    }
+    t0 = perf_tsc();
+    wrec_begin(w, kind, nr, a0, a1, t0);
+    r = vec_handle_run(td, kt, c);
+    wrec_end(&wrec_tab, w, kind, nr, a0, a1, t0, perf_tsc());
+    return r;
+}
+
+static int
+vec_handle_run(void *td, struct lkl_ktask *kt, struct vec_call *c)
 {
     struct lkl_host_entry e;
     struct vec_run run;
