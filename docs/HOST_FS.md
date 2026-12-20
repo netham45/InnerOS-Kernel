@@ -156,7 +156,7 @@ Every operation of the table therefore runs between `ps5_hostview_enter` / `ps5_
 | operation | Sony entry | 10.60 | 13.60 |
 |---|---|---|---|
 | stat | `kern_statat(td, AT_SYMLINK_NOFOLLOW, AT_FDCWD, path, UIO_SYSSPACE, &sb, 0)` (`ps5.func.hostfs_kern_statat`) | 0x8fe640 | 0x8f8eb0 |
-| readdir | `kern_openat` + `kern_getdirentries` (`..._kern_getdirentries`) | 0x901620 | 0x8fbe70 |
+| readdir | `kern_openat` + `kern_getdirentries` (`..._kern_getdirentries`), asking for **64 KiB**: Sony's BFS (the filesystem of `/user`; `sys/fs/bfs`) refuses `uio_resid < 0x10000` with EINVAL (its VOP_READDIR at 0x76def0 on 10.60), so 16 KiB and smaller failed on `/user` (pf209 log: every size refused); a filesystem that refuses 64 KiB is asked for 16384, 4096, 512 in turn | 0x901620 | 0x8fbe70 |
 | mkdir / rmdir / unlink / rename | `kern_mkdirat` / `kern_rmdirat` / `kern_unlinkat` / `kern_renameat` | 0x9010c0 / 0x8fdfe0 / 0x8fdce0 / 0x900c30 | 0x8fb900 / 0x8f8870 / 0x8f8570 / 0x8fb470 |
 | open / read / write | `kern_openat` + `kern_preadv` / `kern_pwritev` + `kern_close` (imports the stage already binds) | | |
 | truncate | open + `kern_ftruncate` (the shmkq adapter's import) | | |

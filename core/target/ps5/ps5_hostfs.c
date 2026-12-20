@@ -314,11 +314,13 @@ static int hf_rename(void *td, const char *a, const char *b)
     return raw.renameat == NULL ? E_NOSYS : raw.renameat(td, FB_AT_FDCWD, a, FB_AT_FDCWD, b, FB_UIO_SYS);
 }
 
-#define HF_DIRBUF 16384
+/* Sony's BFS (the filesystem of /user and the console's data, sys/fs/bfs) refuses a directory read of less than 64 KiB: its VOP_READDIR (0x76def0 on 10.60, vector at the BFS
+ * vnops table) answers EINVAL when uio_resid < 0x10000 (and when the offset is negative; with a_ncookies set it is EOPNOTSUPP), whatever the directory holds.  The read therefore
+ * asks for 64 KiB first.  Other filesystems take it too; a filesystem that answers EINVAL to that is asked for less in turn (UFS-family readdir takes any multiple of its block). */
+#define HF_DIRBUF 65536
 
-/* The request sizes tried in turn when a filesystem's readdir answers EINVAL to the larger one (UFS-family readdir routines reject a count that is not a usable multiple of their
- * directory block; the first entry is what the guest's buffer needs, the buffer is HF_DIRBUF). */
-static const u32 hf_dircounts[] = { HF_DIRBUF, 4096, 1024, 512 };
+/* The request sizes tried in turn when a filesystem's readdir answers EINVAL to the larger one; the buffer is HF_DIRBUF. */
+static const u32 hf_dircounts[] = { HF_DIRBUF, 16384, 4096, 512 };
 #define HF_NCOUNTS (sizeof(hf_dircounts) / sizeof(hf_dircounts[0]))
 
 /* A refused getdirentries: the request size that was refused (the retry below asks for less) and what the descriptor is, read from its struct file / vnode / mount (struct file's
