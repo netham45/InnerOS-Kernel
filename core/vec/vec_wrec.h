@@ -440,14 +440,19 @@ wrec_futex(struct lkl_wrec *w, lkl_u32 nr, lkl_u64 op, lkl_s64 res, lkl_u64 dur)
     w->fxc_t[c] += dur;
 }
 
-/* The native thread's user-mode ticks at an entry (`now` = td_uticks, `tick_ns` the tick length): the first call of a record takes the baseline, later ones add the ticks since the previous. */
+/* The native thread's user-mode ticks at an entry (`now` = td_uticks, `tick_ns` the tick length): the first call of a record takes the baseline, later ones add the ticks since the previous.  A reading
+ * that is not ahead of the baseline (a different native thread behind the same record, a reading older than the baseline: vec_note_user_time guards the same way) adds nothing and takes the
+ * baseline over; the pf248 first console run printed run_ms of 2^32 ticks because a wrapped difference was added. */
 static inline void
 wrec_user(struct lkl_wrec *w, lkl_u32 now, lkl_u32 tick_ns)
 {
+    lkl_s32 d;
+
     if (tick_ns == 0)
         return;
-    if (w->n != 0)
-        w->user_ns += (lkl_u64)(lkl_u32)(now - w->last_uticks) * tick_ns;
+    d = (lkl_s32)(now - w->last_uticks);
+    if (w->n != 0 && d > 0 && d < 1000000)
+        w->user_ns += (lkl_u64)(lkl_u32)d * tick_ns;
     w->last_uticks = now;
 }
 

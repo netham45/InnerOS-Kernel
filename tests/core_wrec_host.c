@@ -616,6 +616,8 @@ static void t_print(void)
         wrec_user(&u, 5, 7813000u); CHECK_EQ(u.user_ns, 0);              /* the first call takes the baseline */
         u.n = 1; wrec_user(&u, 7, 7813000u); CHECK_EQ(u.user_ns, 2ull * 7813000u);
         wrec_user(&u, 7, 7813000u); CHECK_EQ(u.user_ns, 2ull * 7813000u);
+        wrec_user(&u, 3, 7813000u); CHECK_EQ(u.user_ns, 2ull * 7813000u);     /* a reading behind the baseline (another native thread): nothing added, no wrapped difference */
+        wrec_user(&u, 4, 7813000u); CHECK_EQ(u.user_ns, 3ull * 7813000u);     /* and the baseline moved to it */
     }
     wrec_begin(A, LKL_WREC_K_SYSCALL, 202, 0x7f1c00a0, 9, MS(14500));    /* A is in a futex wait at the end of the window */
     wr.slow_next = T.slow_n;                                     /* the seconds-long entries above are ring events too: they are the ring test's business, not this window's */
