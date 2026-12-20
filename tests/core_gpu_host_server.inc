@@ -53,6 +53,7 @@ struct srv_conn {
     u32 draw_id, draw_color;                     /* test-only fake vrend draw, made visible at the writer's fence */
     u64 work_seq, retired_seq;                   /* native work the stream has started / the renderer has retired (a proof waits for the work started before its request) */
     u64 ret_nonce, ret_snap;                     /* the proof in progress and the work_seq when its request arrived */
+    u32 jit;                                     /* S.proof_jitter: this connection's own pseudo-random state */
 };
 
 static struct {
@@ -92,6 +93,7 @@ static struct {
     struct { int conn; u32 id, handle; } scanout_alias[32];
     int retire_missing, retire_hold_kind, retire_hold_conn, retire_fault;
     int gpu_hold;                                /* conn id + 1: that stream's renderer retires nothing by itself (srv_gpu_retire_upto); 0 = it keeps up */
+    int proof_jitter;                            /* percent of proof polls (REF / BACKING / OWNER) answered PENDING although the renderer has retired the work: a slow renderer */
     int submit_status_support;                   /* GET_PARAM(0x10A2) valid=1 value=1; old servers answer invalid */
     int submit_status_probe_drop;                /* old server closes once on unknown 0x10A2; client must reconnect */
     int submit_status_reply_errno;               /* one raw gpud-framed 0x109 reply override; -1 uses renderer result */

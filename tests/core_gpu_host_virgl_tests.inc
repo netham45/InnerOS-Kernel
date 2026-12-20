@@ -4716,6 +4716,19 @@ static void test_inplace_stream_single_submit(void)
     check_baseline("inplace-stream-single-submit");
 }
 
+/* The model's own randomness: LKL_GPU_MODEL_SEED=n replays the operations of a run (printed at its start and with a failure); the worker's timing jitter is drawn from the same seed. */
+static u32 model_jit_state;
+
+static void model_jitter(unsigned point)
+{
+    u32 x = __atomic_load_n(&model_jit_state, __ATOMIC_RELAXED);
+
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;                 /* xorshift32; racing updates only add more variety */
+    __atomic_store_n(&model_jit_state, x ? x : 0x9e3779b9u, __ATOMIC_RELAXED);
+    if ((x & 3u) == 0u)                                      /* a quarter of the visits: 0 .. 400 us at the worker's proof-frame, retire-io, dispatch and resume points */
+        usleep((useconds_t)(((x >> 8) % 400u) + (point == GTH_RETIRE_SEND ? 100u : 0u)));
+}
+
 /* A model of what a stock guest does with resources and contexts (a handle closed in one context while another context's stream on the same resource is still in flight, an UNREF right behind streams that name the resource, the id reused at once), replayed against the core with every command POSTED back to back (nothing waits for an earlier answer, as in the guest's control queue),
  * late statuses, contexts that share resources, and resource ids that are reused at once: the program is valid under SET semantics (one attach per (context, resource), a detach removes it, a stream
  * names only resources its context holds, UNREF at any time: it ends every holder).  The server rejects a stream that names a resource its connection holds no reference to (like vrend's 'Illegal
@@ -4725,13 +4738,17 @@ static void test_resource_order_model(void)
     enum { W = 16, H = 8, BYTES = W * H * 4, NRES = 5, NCTX = 3, BATCH = 7, ROUNDS = 40 };
     struct gcfg gc = GC_DEFAULT;
     static const u32 ctxid[NCTX] = { 11, 12, 13 };
-    u32 seed = 24680u, round, k, used, bad = 0, nstream = 0;
+    const char *env = getenv("LKL_GPU_MODEL_SEED");
+    u32 seed = env != NULL ? (u32)strtoul(env, NULL, 0) : (u32)now_ns() ^ ((u32)getpid() * 2654435761u), seed0 = seed, round, k, used, bad = 0, nstream = 0;
     int exists[NRES] = {0}, backed[NRES] = {0}, att[NCTX][NRES] = {{0}};
     u8 *ram;
     struct vreq q[BATCH];
     char kind[BATCH];
     u32 kres[BATCH], kctx[BATCH];
 
+    fprintf(stderr, "model: seed=%u (LKL_GPU_MODEL_SEED=%u replays the operations)\n", seed0, seed0);
+    __atomic_store_n(&model_jit_state, seed0 ^ 0x5bd1e995u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gpu_test_hook, model_jitter, __ATOMIC_RELAXED);
     virgl_up(&gc);
     __atomic_store_n(&gpu_async_status, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gpu_staging, 0, __ATOMIC_SEQ_CST);
@@ -4748,6 +4765,7 @@ static void test_resource_order_model(void)
 
         seed = seed * 1103515245u + 12345u;
         srv_misbehave(MB_DELAY, 0x109, (int)((seed >> 16) & 1u));
+        __atomic_store_n(&S.proof_jitter, (int)(((seed >> 20) % 3u) * 30u), __ATOMIC_RELAXED);      /* a renderer that answers proofs late: 0, 30 or 60 percent of the polls */
         while (n < BATCH) {
             u32 r, c, op;
             u32 id;
@@ -4815,7 +4833,7 @@ static void test_resource_order_model(void)
                 u32 j;
 
                 bad++;
-                fprintf(stderr, "model: round %u op %u/%u %c ctx %u res %u answered 0x%x; batch:", round, k, n, kind[k], kctx[k], kres[k], resp_type(&q[k]));
+                fprintf(stderr, "model: seed=%u round %u op %u/%u %c ctx %u res %u answered 0x%x; batch:", seed0, round, k, n, kind[k], kctx[k], kres[k], resp_type(&q[k]));
                 for (j = 0; j < n; j++)
                     fprintf(stderr, " %c%u/%u", kind[j], kctx[j], kres[j]);
                 fprintf(stderr, "\n");
@@ -4829,12 +4847,13 @@ static void test_resource_order_model(void)
         static char bb[65536];
         lkl_u32 lost = 0, nn;
 
-        fprintf(stderr, "model: end bad=%u lost=%llu malformed=%llu nstream=%u round=%u\n", bad, (unsigned long long)gs().ctx_lost, (unsigned long long)gs().malformed, nstream, round);
+        fprintf(stderr, "model: end seed=%u bad=%u lost=%llu malformed=%llu nstream=%u round=%u\n", seed0, bad, (unsigned long long)gs().ctx_lost, (unsigned long long)gs().malformed, nstream, round);
         while ((nn = lkl_host_log_read(&cur, bb, 65535, &lost)) != 0) {
             bb[nn] = 0;
             fputs(bb, stderr);
         }
     }
+    __atomic_store_n(&gpu_test_hook, NULL, __ATOMIC_RELAXED);
     CHECK(bad == 0 && gs().ctx_lost == 0 && gs().malformed == 0 && nstream > 20);
     for (k = 0; k < NCTX; k++)
         (void)c_ctx_destroy(ctxid[k]);

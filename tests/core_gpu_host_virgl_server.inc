@@ -297,6 +297,10 @@ static int srv_proof_pending(struct srv_conn *c, const u32 *p)
     if (S.gpu_hold != c->id + 1)
         c->retired_seq = work;
     pending = c->retired_seq < c->ret_snap;
+    if (!pending && __atomic_load_n(&S.proof_jitter, __ATOMIC_RELAXED) > 0) {
+        c->jit = c->jit * 1103515245u + 12345u + (u32)c->id;
+        pending = (int)((c->jit >> 16) % 100u) < __atomic_load_n(&S.proof_jitter, __ATOMIC_RELAXED);
+    }
     pthread_mutex_unlock(&S.mu);
     return pending;
 }

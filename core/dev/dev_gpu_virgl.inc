@@ -583,6 +583,8 @@ retire_io(struct gpu_dev *g, struct gpu_ctx *c, int e)
     struct gpu_job *j = lane->job;
     u32 status;
 
+    GPU_TEST_HOOK(GTH_RETIRE_IO);
+
     if (e == 0)
         e = vt_fixed_step(g, vc, 0, &status);
     if (e == 0) {
@@ -671,6 +673,7 @@ retire_send(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c,
     else
         virgl_anchor_pause(g);
     GPU_PF_DO(vc->pf_job = j->pf_id);
+    GPU_TEST_HOOK(GTH_RETIRE_SEND);
     e = vt_retire_start(g, vc, lane->kind, lane->id, lane->nonce, j->ret_deadline);
     GPU_PF_DO(vc->pf_job = 0);
     if (e == 0 && c != NULL && vt_fixed_active(vc))

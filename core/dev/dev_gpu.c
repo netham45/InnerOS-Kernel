@@ -867,6 +867,7 @@ job_get(struct gpu_dev *g)
 
 #if LKL_CORE_TEST
 unsigned long gpu_job_leaks;
+void (*gpu_test_hook)(unsigned point);
 #endif
 
 static void
@@ -2698,6 +2699,7 @@ submit_finish_inner(struct gpu_dev *g, struct gpu_ctx *c, int e)
 static void
 ctx_reply_resumed(struct gpu_dev *g, struct gpu_ctx *c)
 {
+    GPU_TEST_HOOK(GTH_RESUMED);
     while (c->state == GC_LIVE && c->rewait_rings != 0 && !vt_fixed_active(&c->c)) {
         u32 ring = (u32)__builtin_ctzll(c->rewait_rings);
         int e;
@@ -2934,7 +2936,7 @@ lifetime_dependency(struct gpu_dev *g, const struct gpu_job *j)
         struct gpu_ctx *q = &g->ctx[i];
         const struct gpu_job *dj;
 
-        if (q->state != GC_LIVE || vt_fixed_retire(&q->c) || !vt_fixed_active(&q->c))
+        if (q->state != GC_LIVE || !vt_fixed_active(&q->c))      /* a proof frame in flight counts: the jobs deferred behind it precede a later lifetime change */
             continue;
         if (q->vs.job != NULL && q->vs.job->order < j->order &&
             (all || (x != NULL ? q == x : res_has_import(r, i) || (r->kind == GRK_BLOB && r->ctx_slot == i))))
@@ -3969,7 +3971,7 @@ flush_hold_ctx(struct gpu_dev *g, struct gpu_job *j)
         struct gpu_job *dj;
         u64 attaching[GPU_CTX_TABLE / 64u] = {0};
 
-        if (q->state != GC_LIVE || vt_fixed_retire(&q->c) || !vt_fixed_active(&q->c))
+        if (q->state != GC_LIVE || !vt_fixed_active(&q->c))
             continue;
         if (q->vs.job != NULL && res_has_import(r, slot))
             return q;
@@ -4078,6 +4080,7 @@ recheck:
     pp_type = j->hdr.type;
     pp_ctx = j->hdr.ctx_id;
 #endif
+    GPU_TEST_HOOK(GTH_DISPATCH);
     if (g->retire_head != NULL && retire_depends(g, j))
         return;
     retire_unpark(j);
@@ -4176,7 +4179,7 @@ recheck:
                     s = w * 64u + (u32)__builtin_ctzll(m);
                     m &= m - 1;
                     peer = &g->ctx[s];
-                    if (peer->state != GC_LIVE || vt_fixed_retire(&peer->c) || !vt_fixed_active(&peer->c) || peer->capset_id == GPU_CAPSET_ID)
+                    if (peer->state != GC_LIVE || !vt_fixed_active(&peer->c) || peer->capset_id == GPU_CAPSET_ID)
                         continue;
                     GPU_PF_WAIT(j, gpu_pf_fixed_reason(peer, GPF_WAIT_PEER_STATUS), peer->id);
                     ctx_park_job(g, peer, j);

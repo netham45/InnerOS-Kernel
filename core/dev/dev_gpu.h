@@ -1118,6 +1118,12 @@ extern unsigned long gpu_job_leaks;         /* host-test builds: jobs recycled w
 u64 gpu_retire_stat(u32 kind, u32 field);                       /* the retire stage counters of the current window (dev_gpu_virgl.inc) */
 u64 gpu_retire_park_stat(u32 victim, u32 kind, u32 field);
 void gpu_retire_stat_reset(void);
+/* Host tests: a hook the worker calls at the points where a race with the wire or the retirement lane could hide (the test sleeps a random time in it). */
+extern void (*gpu_test_hook)(unsigned point);
+enum { GTH_DISPATCH = 1, GTH_RETIRE_SEND, GTH_RETIRE_IO, GTH_RESUMED };
+#define GPU_TEST_HOOK(p) do { void (*h_)(unsigned) = __atomic_load_n(&gpu_test_hook, __ATOMIC_RELAXED); if (h_) h_(p); } while (0)
+#else
+#define GPU_TEST_HOOK(p) ((void)0)
 #endif
 #define GSS_ADD(f, n) __atomic_add_fetch(&gpu_ss.f, (n), __ATOMIC_RELAXED)
 /* The asynchronous SUBMIT_STATUS counters (core-internal like gpu_ss; the host tests read them): submits started pending / completed / pending again (a stream with several in-place transfers) / settled by a send on the connection
