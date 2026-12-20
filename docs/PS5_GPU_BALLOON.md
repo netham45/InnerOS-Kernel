@@ -54,10 +54,11 @@ a `lent` flag, an epoch and `pos`, the balloon's depth in 4 KiB pages when the g
 
 ## Two threads
 
-* **gpud policy** (raises).  Every 250 ms: free direct bytes, live Venus contexts, bytes the allocator could not get (`ps5wl_radv_balloon_take_starved`), loans.  Reserve (held, unlent) **256 MiB from the start of the session, with a Venus
-  context or without** (a game's first allocations arrive within milliseconds of its context, long before a guest can inflate; in the BL4 / SotTR logs the balloon was empty when a burst of 13 x 57 MB
-  buffers came and the console died), 384 MiB below 2 GiB of free direct memory, 512 MiB below 1 GiB, 1024 MiB below 256 MiB or for a minute after a starved allocation (up to 2 GiB by the measured drain);
-  plus a sixteenth for partly inflated groups (none with 2 MiB blocks), plus the loans.  Raised at once; lowered 64 MiB per 2 s after 10 s of calm memory; down to the 256 MiB floor (not to nothing) 30 s after the last context.  If the core kept a lower target than asked (cap, pressure hold) it asks again after 10 s.
+* **gpud policy** (raises).  Every 250 ms: free direct bytes, live Venus contexts, bytes the allocator could not get (`ps5wl_radv_balloon_take_starved`), loans.  Reserve (held, unlent) **64 MiB at every level of free direct memory, with a Venus
+  context or without** (user ruling 2026-12-20: "1GB balloon reserve is kind of nuts, it should be 64MB"; it was 256 MiB / 384 / 512 / 1024 MiB by tier, and SotTR on a 5 GiB guest held 1,088 MiB idle for the whole run while the guest swapped 1 GB),
+  raised by a starved allocation for a minute (up to 2 GiB) and by the measured drain (BL4: ~2 GiB in 90 s) - both follow demand, not how low the pool reads.  The cost of the small reserve is that a game's first 64 MiB buffer is served at once and the next waits
+  for the guest to inflate (host model `deps/mesa/tests/radv-balloon-place.c`: the 2nd 64 MiB buffer waited 860 ms at 100 MiB/s inflation, a cold start 900 ms);
+  plus a sixteenth for partly inflated groups (none with 2 MiB blocks), plus the loans.  Raised at once; lowered 64 MiB per 2 s after 10 s of calm memory; down to the 64 MiB floor (not to nothing) 30 s after the last context.  If the core kept a lower target than asked (cap, pressure hold) it asks again after 10 s.
 * **core worker** (lowers; the guest always wins).  Cap: 25 % of guest RAM.  A snapshot every 250 ms while the balloon is in use; the stats the Linux driver reports stand in for PSI.
   * *Hard pressure*: an OOM kill, MemAvailable under half its floor (the larger of 256 MiB and 6 % of MemTotal), the guest swapping IN (8 pages in a snapshot: a fault waiting on the swap disk is the stutter), or 2 direct-reclaim stalls in a snapshot.  The whole balloon but what is on loan goes back at once
     (this is what `F_DEFLATE_ON_OOM` would do, from the host's side), and no raise is accepted for 30 s, doubling up to 8x when it recurs within two minutes.  VM: 192 MiB deflated 0.83 s after a guest hog started (it was 3 s+ at 64 MiB a tick).
