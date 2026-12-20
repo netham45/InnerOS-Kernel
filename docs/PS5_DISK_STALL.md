@@ -80,14 +80,19 @@ Results (VM, `artifacts/diskstall-*.jsonl`, longest latency of an operation that
 * Swap scenario, pure disk stall (famine off, `diskstall-nofam-1`): `timer`, `tmpfs`, `rootrd` unaffected (< 105 ms); `alloc`, `thread`, `fork`, `exec`, `otherfs`, `otherbulk` wait 6-6.4 s: kswapd and the
   direct reclaimers sit in `swap_writepage -> submit_bio -> wbt_wait` (`blk_mq_get_tag` with blk-wbt off, `diskstall-nofam-nowbt-3`): a stuck swap disk blocks whoever needs memory, with or without wbt.  That is
   the one thing a stuck swap disk may do to a process that needs a page; it is not removable without failing swap writes.
-* **Not identified: the swap stall with the famine model on** (`diskstall-pool-5swap`, `poll-A`): `timer` and `spin` froze for the window while the lease snapshots showed every CPU token free.  It does not
-  reproduce reliably with the same blob and options: `timer` max in-window was 8.1 s (`poll-A`, harness reading the core log and console every 0.5 s), 0.14 s (`trace-2`, same polling), 2.4 s (`trace-4`) and 0.11 s
-  (`thr-2`, sparse polling), so the polling interval is not the switch.  Evidence gathered with the test-only gate trace (`core: famine gate site=... token=... ctl=... n=...`, printed when the model is
-  disarmed; offsets are into `__core_text_start`): in `trace-2` the gated calls were `ft_op_mem_alloc` (2833, the proc layer's `mem_alloc`, creators) and `lkl_host_ctl_budget_set` (198, the ctl thread's
-  host record), both with `ctl=0` -- the kernel's control lock (the lock every unbound lease acquisition, the irq pumps included, queues behind) was **not** held across a gate.  A rule making the control-lock
-  owner's allocations `M_NOWAIT` was tried and withdrawn: the first run with it lost the FreeBSD test VM's ssh for >30 s, and the trace did not show the hypothesis it was meant for.  What remains
-  unexplained is a guest-side or scheduler-side pause with free tokens; it is a property of the model run (1 GiB guest swapping 600 MiB, 4 vCPUs, one lklctl process every 0.5 s), and the guest's own
-  direct-reclaim in `swap_writepage` (every task needing a page sleeps in `wbt_wait` / `blk_mq_get_tag` while the swap disk is stuck) reproduces it without the famine coupling for `alloc` / `fork` / `exec`.
+* **Not identified: the swap stall with the famine model on** (`diskstall-pool-5swap`, `poll-A`, `L4-*`, `Q4-2`): `timer` / `spin` (sometimes `tmpfs`, `rootrd`) freeze for 2-10 s, at the stall windows, while the lease
+  snapshots show every CPU token free.  It reproduces in about every second run of the same blob (swap, famine=1, 4 vCPUs) and does not otherwise: `timer` max in window 8.1 s, 0.14 s, 2.4 s, 0.11 s, 2.7 s, 3.9 s
+  (+ `spin` 10.8 s), 0.07 s, 0.47 s (with 0.5 s harness polling, sparse polling, none: the polling is not the switch).  Evidence so far:
+  * the test-only gate trace (`core: famine gate site=... token=... ctl=... n=...`, offsets into `__core_text_start`): the gated calls were `ft_op_mem_alloc` (the proc layer's `mem_alloc`, creators) and
+    `lkl_host_ctl_budget_set`, never with the control lock (`ctl=0`; the lock every unbound lease acquisition, the irq pumps included, queues behind) and never with a CPU token (`token=0`).  A rule that made the
+    control-lock owner's allocations `M_NOWAIT` was tried and withdrawn: the first run with it lost the FreeBSD test VM's ssh for >30 s and the trace never showed the lock held across a gate.
+  * `blk_freeze_watch=1` (test blobs): a kthread that logs every host thread with its wait, and the timer state, when the guest's clockevent handler count does not move for 1 s.  In `Q4-2` the probes froze
+    for 5.4 s and 6.5 s and the watcher wrote nothing: the guest's timer interrupts kept being delivered, so this is not a frozen guest.
+  * the guest's hung-task watchdog (5 s) reported no task in `D` state in that run: the frozen threads were not blocked in the kernel (a read from the stalled swap disk would show as `D`).
+  So what remains is a runnable (or sleeping) Linux task that is not handed a CPU although tokens are free and the clock runs: a lost wake-up / hand-off between the guest scheduler and the endpoint's host
+  thread, or the host's scheduling of that thread.  It is a property of the VM run (1 GiB guest swapping 600 MiB, 4 vCPUs, famine gating every allocation) that no console log has shown; the fixes above
+  do not touch it and its rows are not evidence for them.  Next step: a watcher trigger on a probe's wait (`wrec slow` shows 200-270 ms host waits of `rt_sigprocmask` / `clone` / `pwrite` in these runs),
+  or the lost-runnable lanes of the other agents on the same symptom.
 
 ### The root disk's host dirty data (the Steam shader-replay freeze)
 

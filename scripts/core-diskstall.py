@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 
@@ -87,27 +88,35 @@ class Diskstall(bp.Blkprobe):
 exec >> /tmp/ps.log 2>&1
 while [ ! -f /tmp/ps.stop ]; do
  echo "T $(date +%s.%N | cut -c1-14)"
- ps -axH -o tid,state,wchan,pri,comm 2>/dev/null | grep ' lkl'
+ ps -axH -o tid,state,wchan,pri,comm 2>/dev/null | grep ' lkl' | awk '$5=="lkl/lkl-task"{c[$2" "$3]++;next}{print}END{for(k in c)print "task",k,c[k]}'
  sleep 0.2
 done
 """
 
     def sampler_start(self):
-        """A shell loop in the FreeBSD VM sampling the core's host threads (ps: state, wait channel, priority) five times a second into /tmp/ps.log: no ctl op, no lease."""
+        """A shell loop in the FreeBSD VM sampling the core's host threads five times a second into /tmp/ps.log: no ctl op, no lease.  Started as its own background `kvm-kmod run` (a `run` returns
+        when its command's channel closes, so it cannot start a daemon), ended by /tmp/ps.stop."""
         b64 = base64.b64encode(self.SAMPLER.encode()).decode()
-        self.run('ds-sampler-start', f'rm -f /tmp/ps.log /tmp/ps.stop; echo {b64} | b64decode -r > /tmp/ps.sh; daemon -f sh /tmp/ps.sh', limit=30, required=False)
+        self.run('ds-sampler-start', f'rm -f /tmp/ps.log /tmp/ps.stop; echo {b64} | b64decode -r > /tmp/ps.sh', limit=30, required=False)
+        self.sampler_proc = subprocess.Popen([sys.executable, str(ROOT / 'scripts/kvm-kmod.py'), 'run', '--slot', str(self.args.slot), '--host', self.args.host, '--timeout', '1700', '--', 'sh /tmp/ps.sh'],
+                                             cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(3)
         row = self.run('ds-sampler-clock', 'date +%s.%N', limit=30, required=False)
         return float((row.get('stdout') or '0').split()[0])
 
     def sampler_extract(self, t0, gaps):
-        """The samples inside each long gap the probes reported (probe-relative ms, +/- 1.5 s for the spawn offset), and stop the sampler."""
-        out = []
-        for g in gaps[:4]:
-            a, b = t0 + g['at_ms'] / 1000.0 - 1.5, t0 + (g['at_ms'] + g['ms']) / 1000.0 + 1.5
-            row = self.run('ds-sampler-extract', f"awk -v a={a:.1f} -v b={b:.1f} '/^T /{{p=($2>=a&&$2<=b)}} p' /tmp/ps.log | head -c 400000", limit=60, required=False)
-            out.append(dict(gap=g, text=row.get('stdout', '')))
+        """The whole sampler log (state / wait channel of every non-carrier thread of the core, a count per state / wait channel of the carriers, five times a second) when a probe reported a gap of 1.5 s or more;
+        aligned offline: the gaps are probe-relative, the samples absolute (t0 is the clock before the probe was spawned)."""
+        text = ''
         self.run('ds-sampler-stop', 'touch /tmp/ps.stop', limit=30, required=False)
-        return out
+        try:
+            self.sampler_proc.wait(timeout=30)
+        except Exception:
+            self.sampler_proc.kill()
+        if gaps:
+            row = self.run('ds-sampler-extract', 'head -c 3000000 /tmp/ps.log', limit=120, required=False)
+            text = row.get('stdout', '')
+        return [dict(gaps=gaps, text=text)]
 
     def long_wait(self, step, pid, seconds):
         # as core-blkprobe's, plus the CPU lease of every CPU once a second while a `run` probe is on (who holds each token, for how long, in what host operation)
@@ -220,7 +229,7 @@ def matrix(q):
             log = q.logs(f'ds-{scen}-log')                 # before any check: a failed check raises
             q.emit(dict(kind='diskstall-model', scenario=scen, lines=[line[:200] for line in log.splitlines() if 'test stall model' in line][-12:], hung_reports=sum('blocked for more than' in line for line in log.splitlines()),
                         wrec=[line[:230] for line in log.splitlines() if 'wrec slow' in line][:24], lease=[line[:230] for line in log.splitlines() if 'lease' in line.lower() and ('trip' in line or 'long' in line)][:8],
-                        hung=hung_blocks(log), trim=[line[:200] for line in log.splitlines() if 'trim cap_mib' in line][-6:], life=[line[:400] for line in log.splitlines() if 'host thr=' in line][-1:]))
+                        hung=hung_blocks(log), trim=[line[:200] for line in log.splitlines() if 'trim cap_mib' in line][-6:], freeze=[line[:200] for line in log.splitlines() if 'freezewatch' in line or 'core: timers armed' in line or (re.search(r'(thr|ept) td=', line) and ' wait=none:' not in line)][:600], famine_sites=[line[:200] for line in log.splitlines() if 'famine gate' in line][:30], life=[line[:400] for line in log.splitlines() if 'host thr=' in line][-1:]))
             q.check(f'ds-{scen}-completed', row.get('status') == 0 and bool(load) and bool(probes), dict(status=row.get('status'), out=out[-600:]))
             bad = [line for line in log.splitlines() if bp.BAD_KERNEL.search(line)]
             q.check(f'ds-{scen}-kernel-log-clean', not bad, bad[:12])

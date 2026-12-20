@@ -136,6 +136,10 @@ unsigned long long host_op_time(void);
  * page famine that goes with a stuck BFS write is reproduced without a PS5. */
 static struct { u64 origin_ns; u32 armed; } stall_model;
 static void famine_report(void);
+#ifndef LKL_HOST_TEST
+static void freeze_watch_main(void *arg);
+static u32 fz_started;
+#endif
 
 void
 host_test_stall_arm(int on)
@@ -152,9 +156,49 @@ host_test_stall_arm(int on)
         return;
     __atomic_store_n(&stall_model.origin_ns, host_op_time(), __ATOMIC_SEQ_CST);
     if (__atomic_compare_exchange_n(&stall_model.armed, &zero, 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+#ifndef LKL_HOST_TEST
+        if (lkl_core_user_option("blk_freeze_watch", 0) != 0 && __atomic_exchange_n(&fz_started, 1, __ATOMIC_SEQ_CST) == 0)
+            (void)host_thread_create_named(freeze_watch_main, NULL, "lkl-fzwatch");
+#endif
         (void)host_log_printf("core: test stall model armed stall_ms=%lu after_ms=%lu period_ms=%lu famine=%lu", lkl_core_user_option("blk_stall_ms", 0),
                               lkl_core_user_option("blk_stall_after_ms", 0), lkl_core_user_option("blk_stall_period_ms", 0), lkl_core_user_option("blk_stall_famine", 0));
 }
+
+/* Test blobs, blk_freeze_watch=1: while the stall model is armed a kthread watches the guest's clockevent handler count; when it does not move for a second (the guest's timer interrupt is not
+ * being delivered: a frozen guest, whatever its CPU tokens say) it writes every host thread of the core with its wait (kind, channel, object) and the timer state into the log ring, and again 3 s
+ * and 6 s into the same freeze.  Nothing the harness does (no ctl op, no lease) is involved. */
+#ifndef LKL_HOST_TEST
+extern void lkl_host_timer_counts(u64 *set, u64 *callout, u64 *run);
+extern void lkl_host_threads_dump(unsigned long base);
+extern struct lkl_blob_header lkl_blob_header;
+static void
+freeze_watch_main(void *arg)
+{
+    u64 set, cb, run, last_run = ~0ull, last_move = host_op_time(), now;
+    u32 dumps = 0;
+
+    (void)arg;
+    (void)host_log_printf("core: freezewatch started");
+    while (host_ki != NULL && __atomic_load_n(&stall_model.armed, __ATOMIC_SEQ_CST) != 0 && !lkl_host_is_dead()) {
+        (void)HK(pause_sbt)("lklfzw", (lkl_s64)((100000000ull << 32) / 1000000000ull), 0, 0);
+        lkl_host_timer_counts(&set, &cb, &run);
+        now = host_op_time();
+        if (run != last_run) {
+            last_run = run;
+            last_move = now;
+            dumps = 0;
+            continue;
+        }
+        if (now - last_move >= 1000000000ull * (dumps == 0 ? 1 : dumps == 1 ? 3 : 6) && dumps < 3) {
+            (void)host_log_printf("core: freezewatch clockevent handler idle %llu ms (cb=%llu run=%llu): host threads follow", (unsigned long long)((now - last_move) / 1000000ull),
+                                  (unsigned long long)cb, (unsigned long long)run);
+            lkl_host_threads_dump(lkl_blob_header.relocated_base);
+            dumps++;
+        }
+    }
+    __atomic_store_n(&fz_started, 0, __ATOMIC_SEQ_CST);
+}
+#endif
 
 /* Nanoseconds left of the window now open (0 = none; with `alloc` only while blk_stall_famine=1). */
 u64
