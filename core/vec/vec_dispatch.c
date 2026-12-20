@@ -1304,9 +1304,17 @@ vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
         a0 = c->address;
     }
     t0 = perf_tsc();
+    if (VK->thread_td_uticks != LKL_KABI_ABSENT)
+        wrec_user(w, FLD32(td, VK->thread_td_uticks), VK->k_UTICK_NS);
     wrec_begin(w, kind, nr, a0, a1, t0);
     r = vec_handle_run(td, kt, c);
-    wrec_end(&wrec_tab, w, kind, nr, a0, a1, t0, perf_tsc());
+    {
+        u64 t1 = perf_tsc();
+
+        wrec_end(&wrec_tab, w, kind, nr, a0, a1, t0, t1);
+        if (kind == LKL_WREC_K_SYSCALL && (wrec_nr_is_futex(nr) || wrec_nr_is_futex_waitv(nr)))
+            wrec_futex(w, nr, a1, nr >= LKL_WREC_NR_IA32 ? (lkl_s64)(lkl_s32)c->regs.rax : (lkl_s64)c->regs.rax, t1 > t0 ? t1 - t0 : 0);
+    }
     return r;
 }
 

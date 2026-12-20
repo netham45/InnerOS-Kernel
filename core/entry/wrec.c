@@ -24,9 +24,9 @@ extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) LK
 #define WR_ROWS_FX       2u
 #define WR_ROWS_IO       2u
 #define WR_LINE          200u                   /* lkl_printf's buffer: a line is at most 199 characters, the newline included */
-#define WR_QUEUE         128u                   /* formatted lines waiting to be printed (a full dump is WR_DUMP_LINES = 122) */
+#define WR_QUEUE         160u                   /* formatted lines waiting to be printed (a full dump is WR_DUMP_LINES = 133) */
 #define WR_PER_TICK      16u                    /* lines printed a tick */
-#define WR_DUMP_LINES    (1u + WR_LISTED * (1u + WR_ROWS_SYS + WR_ROWS_CNT + WR_ROWS_FX + WR_ROWS_IO))
+#define WR_DUMP_LINES    (1u + WR_LISTED * (1u + WR_ROWS_SYS + WR_ROWS_CNT + WR_ROWS_FX + WR_ROWS_IO + 1u))
 #define WR_SLOW_PER_TICK 8u                     /* ring events read a tick */
 _Static_assert(WR_DUMP_LINES <= WR_QUEUE, "a full dump must fit the line queue or no window is ever printed");
 _Static_assert(WR_ROWS_CNT <= WR_ROWS_SYS, "the row picks of a thread share one array");
@@ -191,6 +191,29 @@ wr_thread(const struct wr_top *tp, lkl_u64 tsc, lkl_u64 khz, lkl_u64 win_ms)
     for (k = 0; k < m; k++)
         WR_PUT("ps5: wrec i seq=%llu tid=%u fd=%u req=%x n=%u ms=%llu max_ms=%llu\n", (unsigned long long)wr.seq, c->tid, (unsigned)(c->io[pick[k].idx].key >> 32),
                (unsigned)c->io[pick[k].idx].key, pick[k].dn, (unsigned long long)(pick[k].dt / khz), (unsigned long long)(c->io[pick[k].idx].max / khz));
+    {   /* the host's side of the window and the futex entries by outcome (the lease-free fast paths answer before the record: these are the entries that went through Linux) */
+        lkl_u64 run = c->user_ns, ft[LKL_WREC_FXC];
+        lkl_u32 fn[LKL_WREC_FXC];
+        unsigned q;
+
+        for (q = 0; q < LKL_WREC_FXC; q++) {
+            fn[q] = c->fxc_n[q];
+            ft[q] = c->fxc_t[q];
+        }
+        if (p != (const struct lkl_wrec *)0 && run >= p->user_ns) {
+            run -= p->user_ns;
+            for (q = 0; q < LKL_WREC_FXC; q++) {
+                if (fn[q] >= p->fxc_n[q] && ft[q] >= p->fxc_t[q]) {
+                    fn[q] -= p->fxc_n[q];
+                    ft[q] -= p->fxc_t[q];
+                }
+            }
+        }
+        WR_PUT("ps5: wrec x tid=%u run_ms=%llu wk0=%u/%llu wk1=%u/%llu wt0=%u/%llu eag=%u/%llu tmo=%u/%llu werr=%u/%llu rq=%u/%llu oth=%u/%llu\n", c->tid,
+               (unsigned long long)(run / 1000000ull), fn[0], (unsigned long long)(ft[0] * 1000ull / khz), fn[1], (unsigned long long)(ft[1] * 1000ull / khz), fn[2],
+               (unsigned long long)(ft[2] * 1000ull / khz), fn[3], (unsigned long long)(ft[3] * 1000ull / khz), fn[4], (unsigned long long)(ft[4] * 1000ull / khz), fn[5],
+               (unsigned long long)(ft[5] * 1000ull / khz), fn[6], (unsigned long long)(ft[6] * 1000ull / khz), fn[7], (unsigned long long)(ft[7] * 1000ull / khz));
+    }
 }
 
 /* One visit of every record: the window line and the top threads. */

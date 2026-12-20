@@ -1625,6 +1625,8 @@ static void set_futex_eagain(struct lkl_vec_regs *r) { r->rax = (uint64_t)-11; }
 /* ---- the per-thread wait recorder (vec_wrec.h): the real dispatcher notes every slow-path entry under the thread's record ---------------- */
 static unsigned g_wrec_sleep_us;
 static void wrec_sleep(struct lkl_vec_regs *r) { (void)r; usleep(g_wrec_sleep_us); }
+static void wrec_rax0(struct lkl_vec_regs *r) { r->rax = 0; }
+static void wrec_rax1(struct lkl_vec_regs *r) { r->rax = 1; }
 static int wrec_find(struct lkl_wrec *out)
 {
     for (unsigned s = 0; s < LKL_WREC_SLOTS; s++)
@@ -1667,6 +1669,33 @@ static void t_wrec(void)
     CHECK_EQ(lkl_sv_trap(&g_td), 0);
     CHECK(wrec_find(&w));
     CHECK_EQ(w.fault_n, 1); CHECK_EQ(w.fault_addr, 0x7f0012345000ull); CHECK(w.fault_total >= LKL_WREC_ROW_TSC); CHECK_EQ(w.n, 6);
+    /* the futex entries by outcome, whatever their length: a wait that finds the word changed, a wake that woke nobody, a wake that woke one, a wait that slept and was woken */
+    {
+        lkl_u32 e0, w0, w1, s0;
+
+        CHECK(wrec_find(&w)); e0 = w.fxc_n[LKL_WREC_FXC_EAGAIN]; w0 = w.fxc_n[LKL_WREC_FXC_WAKE0]; w1 = w.fxc_n[LKL_WREC_FXC_WAKE1]; s0 = w.fxc_n[LKL_WREC_FXC_WAIT0];
+        g_ext[E_PF].mutate = NULL; g_ext[E_SYS].mutate = set_futex_eagain;
+        g_tf.tf_rax = 202; g_tf.tf_rdi = 0x7f1c00b0; g_tf.tf_rsi = 9 | 128; CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);
+        g_ext[E_SYS].mutate = wrec_rax0;
+        g_tf.tf_rax = 202; g_tf.tf_rdi = 0x7f1c00b0; g_tf.tf_rsi = 1 | 128; CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);
+        g_tf.tf_rax = 202; g_tf.tf_rdi = 0x7f1c00b0; g_tf.tf_rsi = 0 | 128; CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);
+        g_ext[E_SYS].mutate = wrec_rax1;
+        g_tf.tf_rax = 202; g_tf.tf_rdi = 0x7f1c00b0; g_tf.tf_rsi = 1 | 128; CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);
+        CHECK(wrec_find(&w));
+        CHECK_EQ(w.fxc_n[LKL_WREC_FXC_EAGAIN], e0 + 1); CHECK_EQ(w.fxc_n[LKL_WREC_FXC_WAKE0], w0 + 1); CHECK_EQ(w.fxc_n[LKL_WREC_FXC_WAIT0], s0 + 1); CHECK_EQ(w.fxc_n[LKL_WREC_FXC_WAKE1], w1 + 1);
+        CHECK(w.fxc_t[LKL_WREC_FXC_WAKE1] > 0 || w.fxc_n[LKL_WREC_FXC_WAKE1] > 0);
+        g_ext[E_SYS].mutate = NULL;
+    }
+    /* the native thread's user ticks: the first call takes the baseline, later ones add the ticks since */
+    {
+        struct lkl_wrec u;
+
+        wrec_zero(&u, sizeof(u));
+        wrec_user(&u, 5, 7813000u); CHECK_EQ(u.user_ns, 0);
+        u.n = 1; wrec_user(&u, 7, 7813000u); CHECK_EQ(u.user_ns, 2ull * 7813000u);
+        wrec_user(&u, 7, 7813000u); CHECK_EQ(u.user_ns, 2ull * 7813000u);
+        wrec_user(&u, 3, 0); CHECK_EQ(u.user_ns, 2ull * 7813000u);       /* no tick length: nothing is added */
+    }
     /* a stall of 300 ms is an event of the ring, with the call's numbers */
     lkl_vec_wrec_stats(&claims, &evicts, &slow_n);
     CHECK_EQ(slow_n, 0);

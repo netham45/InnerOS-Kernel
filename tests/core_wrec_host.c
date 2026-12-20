@@ -605,6 +605,18 @@ static void t_print(void)
     note(M, LKL_WREC_K_SYSCALL, 202, 0x7f3000a0, 9 | 128, 1000, 5000);
     note(M, LKL_WREC_K_SYSCALL, 9, 0, 0, 6500, 2);
     note(W2, LKL_WREC_K_SYSCALL, 0, 0, 0, 1000, 250);
+    for (i = 0; i < 5; i++)
+        wrec_futex(A, 202, 1 | 128, 1, MS(2));
+    wrec_futex(A, 202, 9 | 128, -11, MS(1));
+    A->user_ns = 7500ull * 1000000ull;
+    {
+        struct lkl_wrec u;
+
+        wrec_zero(&u, sizeof(u));
+        wrec_user(&u, 5, 7813000u); CHECK_EQ(u.user_ns, 0);              /* the first call takes the baseline */
+        u.n = 1; wrec_user(&u, 7, 7813000u); CHECK_EQ(u.user_ns, 2ull * 7813000u);
+        wrec_user(&u, 7, 7813000u); CHECK_EQ(u.user_ns, 2ull * 7813000u);
+    }
     wrec_begin(A, LKL_WREC_K_SYSCALL, 202, 0x7f1c00a0, 9, MS(14500));    /* A is in a futex wait at the end of the window */
     wr.slow_next = T.slow_n;                                     /* the seconds-long entries above are ring events too: they are the ring test's business, not this window's */
     tick(S(10));
@@ -676,6 +688,8 @@ static void t_print(void)
     CHECK(p && !strcmp(val(p, "fd"), "14") && !strcmp(val(p, "req"), "c0406449") && !strcmp(val(p, "ms"), "2000"));
     q = p ? line_with("ps5: wrec i seq=1 tid=100 ", strchr(p, '\n')) : NULL;
     CHECK(q && !strcmp(val(q, "fd"), "15") && !strcmp(val(q, "req"), "c0206440") && !strcmp(val(q, "ms"), "100"));
+    p = line_with("ps5: wrec x tid=100 ", NULL);                          /* the host's run time and the futex entries by outcome: A ran 7500 ms of the window, made five wakes that woke one (2 ms each) and a wait that found the word changed (1 ms) */
+    CHECK(p && !strcmp(val(p, "run_ms"), "7500") && !strcmp(val(p, "wk1"), "5/10000") && !strcmp(val(p, "eag"), "1/1000") && !strcmp(val(p, "wk0"), "0/0"));
     p = line_with("ps5: wrec s seq=1 tid=100 ", NULL);
     CHECK(p && !strcmp(val(p, "nr"), "0") && !strcmp(val(p, "ms"), "500"));
     q = p ? line_with("ps5: wrec s seq=1 tid=100 ", strchr(p, '\n')) : NULL;

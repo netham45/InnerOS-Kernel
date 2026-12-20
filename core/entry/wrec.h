@@ -13,6 +13,11 @@
  *                                                                              least of its 6 counters held)
  *                f    seq tid addr op n ms max_ms   its futex waits by address (the two longest); op 256 = futex_waitv
  *                i    seq tid fd req n ms max_ms    its ioctls by fd and request (the two longest)
+ *                x    tid run_ms wk0 wk1 wt0 eag tmo werr rq oth   the host's side: run_ms = the time the native thread ran in user mode in the window (td_uticks, sampled at its entries; compare
+ *                                                                              with usr_ms: the rest of usr_ms is time it was not running, descheduled by the host or interrupted), then its futex ENTRIES by
+ *                                                                              outcome as n/us (wake that woke nobody / someone, wait that slept and was woken / found the word changed / timed out / failed,
+ *                                                                              requeue and wake_op, anything else).  Only entries that went through Linux: the lease-free fast paths (wake with no waiter, wait
+ *                                                                              that finds the word changed) answer before the record and are in `ps5: fastfx`
  *   within 250 ms  slow tid tgid comm k nr a0 a1 ms ago_ms   an entry of at least 168 ms that is not a voluntary wait (the stalls one by one); `slow lost=N` when the ring was overrun
  * An entry is noted when it ENDS, but the printer credits the window with the time of the entry the thread is in at the print (its part in the window: a thread blocked the whole window in one call
  * is all `busy_ms` or all `wait_ms`, not `usr_ms`) and takes that back when the entry ends; `cur` shows it.  The futex wait rows of a LISTED thread show who it waits for (the address is the

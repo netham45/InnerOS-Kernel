@@ -48,6 +48,16 @@
 #define LKL_WREC_NR_IA32_FUTEX   240u
 #define LKL_WREC_NR_IA32_FUTEX64 422u           /* futex_time64 */
 
+#define LKL_WREC_FXC        8u                  /* futex outcome classes of a thread (wrec_futex_class) */
+#define LKL_WREC_FXC_WAKE0  0u                  /* FUTEX_WAKE / WAKE_BITSET that woke nobody: the lease-free path refused it */
+#define LKL_WREC_FXC_WAKE1  1u                  /* ... that woke one or more */
+#define LKL_WREC_FXC_WAIT0  2u                  /* FUTEX_WAIT / WAIT_BITSET that slept and was woken (0) */
+#define LKL_WREC_FXC_EAGAIN 3u                  /* ... that found the word changed */
+#define LKL_WREC_FXC_TMO    4u                  /* ... that timed out */
+#define LKL_WREC_FXC_WERR   5u                  /* ... any other error (EINTR, EFAULT) */
+#define LKL_WREC_FXC_REQ    6u                  /* REQUEUE, CMP_REQUEUE, WAKE_OP */
+#define LKL_WREC_FXC_OTHER  7u                  /* PI ops, futex_waitv, an error of a wake */
+
 /* One row: key = syscall number (sys, cnt), futex address (fx: aux = the op), fd << 32 | request (io). */
 struct lkl_wrec_row {
     lkl_u64 key, total, max;
@@ -64,9 +74,12 @@ struct lkl_wrec {
     lkl_u32 cur_nr, cur_kind;
     lkl_u64 other_total;                        /* the time of the rows that were replaced or too short to take a row's place */
     lkl_u64 wait_total;                         /* of `total`, the time in calls that are voluntary waits (wrec_is_wait: futex waits, epoll / poll / select, sleeps): an idle thread is all of it */
-    lkl_u32 other_n, pad;
+    lkl_u32 other_n, last_uticks;               /* last_uticks: the native thread's td_uticks at its previous entry (the baseline of user_ns) */
     struct lkl_wrec_row sys[LKL_WREC_SYS], fx[LKL_WREC_FUTEX], io[LKL_WREC_IOCTL];
     struct lkl_wrec_row cnt[LKL_WREC_CNT];      /* every syscall by number, of any length: the calls too short for a row of `sys` (a pf230 HL2 main thread made 800,000 entries a window, 4 us each, and no row said which) */
+    lkl_u64 user_ns;                            /* the time the native thread ran in user mode (td_uticks x the tick length), summed at its entries: what part of the window's user time (the window minus the entries) it was running, not descheduled */
+    lkl_u64 fxc_t[LKL_WREC_FXC];                /* the futex entries by outcome (LKL_WREC_FXC_*): cycles ... */
+    lkl_u32 fxc_n[LKL_WREC_FXC];                /* ... and counts, whatever the length (the entries that reach Linux: the lease-free fast paths answer before this record) */
 };
 
 struct lkl_wrec_slow {
@@ -75,7 +88,7 @@ struct lkl_wrec_slow {
     char comm[16];
 };
 _Static_assert(sizeof(struct lkl_wrec_slow) == 64, "wrec slow event layout");
-_Static_assert(sizeof(struct lkl_wrec_row) == 32 && sizeof(struct lkl_wrec) == 560 + LKL_WREC_CNT * 32, "wrec record layout");
+_Static_assert(sizeof(struct lkl_wrec_row) == 32 && sizeof(struct lkl_wrec) == 560 + LKL_WREC_CNT * 32 + 8 + LKL_WREC_FXC * 12, "wrec record layout");
 
 struct lkl_wrec_table {
     struct lkl_wrec slot[LKL_WREC_SLOTS];
@@ -392,6 +405,50 @@ wrec_end(struct lkl_wrec_table *t, struct lkl_wrec *w, lkl_u32 kind, lkl_u32 nr,
         for (k = 0; k < sizeof(e->comm); k++)
             e->comm[k] = w->comm[k];
     }
+}
+
+/* The class of a futex entry that has ended: `op` is the call's second argument (private and clock bits ignored), `res` the result Linux returned (a negative errno, or what the call
+ * returned: the number woken for a wake). */
+static inline lkl_u32
+wrec_futex_class(lkl_u32 nr, lkl_u64 op, lkl_s64 res)
+{
+    if (wrec_nr_is_futex_waitv(nr))
+        return LKL_WREC_FXC_OTHER;
+    switch ((lkl_u32)op & 127u) {
+    case 1u:                                    /* FUTEX_WAKE */
+    case 10u:                                   /* FUTEX_WAKE_BITSET */
+        return res < 0 ? LKL_WREC_FXC_OTHER : res == 0 ? LKL_WREC_FXC_WAKE0 : LKL_WREC_FXC_WAKE1;
+    case 0u:                                    /* FUTEX_WAIT */
+    case 9u:                                    /* FUTEX_WAIT_BITSET */
+        return res == 0 ? LKL_WREC_FXC_WAIT0 : res == -11 ? LKL_WREC_FXC_EAGAIN : res == -110 ? LKL_WREC_FXC_TMO : LKL_WREC_FXC_WERR;
+    case 3u:                                    /* FUTEX_REQUEUE */
+    case 4u:                                    /* FUTEX_CMP_REQUEUE */
+    case 5u:                                    /* FUTEX_WAKE_OP */
+        return LKL_WREC_FXC_REQ;
+    default:
+        return LKL_WREC_FXC_OTHER;
+    }
+}
+
+/* A futex entry ended after `dur` cycles with result `res`: counted under its class, whatever its length. */
+static inline void
+wrec_futex(struct lkl_wrec *w, lkl_u32 nr, lkl_u64 op, lkl_s64 res, lkl_u64 dur)
+{
+    lkl_u32 c = wrec_futex_class(nr, op, res);
+
+    w->fxc_n[c]++;
+    w->fxc_t[c] += dur;
+}
+
+/* The native thread's user-mode ticks at an entry (`now` = td_uticks, `tick_ns` the tick length): the first call of a record takes the baseline, later ones add the ticks since the previous. */
+static inline void
+wrec_user(struct lkl_wrec *w, lkl_u32 now, lkl_u32 tick_ns)
+{
+    if (tick_ns == 0)
+        return;
+    if (w->n != 0)
+        w->user_ns += (lkl_u64)(lkl_u32)(now - w->last_uticks) * tick_ns;
+    w->last_uticks = now;
 }
 
 #endif /* LKL_VEC_WREC_H */
