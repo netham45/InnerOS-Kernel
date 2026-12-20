@@ -71,12 +71,14 @@ The row tables key the i386 futex (240 and futex_time64 422), ioctl (54) and fut
 **Idle vs busy.** A voluntary wait (futex wait ops, epoll_wait / pwait / pwait2, poll / ppoll / select / pselect6, nanosleep / clock_nanosleep, pause, wait4 / waitid, rt_sigtimedwait / sigsuspend, and the ia32
 equivalents) of >= 2^26 cycles (~42 ms at 1.6 GHz) is a thread with nothing to do: its time is `wait_total` (printed `wait_ms`), is ranked out of the thread's busy time and is no ring event (Steam's 200-250 ms futex timeouts
 filled the ring with 36,000 events).  A shorter wait is a thread waiting for another (the game's main thread for a worker, for a fence) and stays busy time; its futex row says what for.  A call that is a voluntary
-wait but blocks the main thread >= 42 ms is therefore not in the busy figure: the `f` rows of a listed thread still show it.
+wait but blocks the main thread >= 42 ms is therefore not in the busy figure: the `f` rows of a listed thread still show it.  **Parked reads.** The first pf222 console window listed only the guest's daemons: threads blocked
+for the whole window in `accept4` (nr 288) and `read` (a command pipe) rank as busy time like any entry.  accept / accept4 / recvfrom / recvmsg / recvmmsg / semop / msgrcv / io_getevents are voluntary waits now, and one
+`read` / `readv` entry of >= 2^30 cycles (~0.67 s) is idle time too (parked in its pipe), though it stays an event of the stall ring (a file read that stalls 1 s is a stall); an ioctl never is (that is the GPU wait to find).
 
 Printed from the wake watchdog's 250 ms tick (the core trail's thread, independent of the guest), at most 16 lines a tick:
 
 ```
-ps5: wrec win seq=N ms=15000 live=<records> busy=<threads with busy time in the window> busy_ms=<their busy total> top=6 claims= evict= slow=<ring events so far> qdrop=
+ps5: wrec win seq=N ms=15000 live=<records> busy=<threads with busy time in the window> busy_ms=<their busy total> top=8 claims= evict= slow=<ring events so far> qdrop=
 ps5: wrec t seq=N tid= tgid= <comm> busy_ms=<busy time this window> wait_ms=<idle wait time this window> n= max_ms=<longest ever> cum=0|1 flt=<n>/<ms>/<longest ms>@<addr> other=<ms> cur=<kind>:<nr>/<age ms>/<a0>/<a1>|-
 ps5: wrec s seq=N tid= nr= n= ms= max_ms=            (its 3 longest syscalls of the window)
 ps5: wrec f seq=N tid= addr= op= n= ms= max_ms=      (its 2 longest futex waits; op 256 = futex_waitv)
@@ -84,11 +86,11 @@ ps5: wrec i seq=N tid= fd= req= n= ms= max_ms=       (its 2 longest ioctls)
 ps5: wrec slow tid= tgid= <comm> k= nr= a0= a1= ms= ago_ms=      (an entry of >= 168 ms, at the next tick)
 ```
 
-`t` lines are the 6 threads with the most BUSY time (time in entries that are not long voluntary waits) since the previous window (longest first); their rows are the window's against a copy of that thread's record kept
+`t` lines are the 8 threads with the most BUSY time (time in entries that are not long voluntary waits or parked reads) since the previous window (longest first); their rows are the window's against a copy of that thread's record kept
 from the previous window (cum=1: the thread is listed for the first time, its rows are since it started).  An entry is noted when it ENDS, so a thread blocked the whole window in one call produces no row; a listed
 thread's `cur` shows what it is in at the print (`cur` is last on the line so a cut line loses only it).  How to read a load: find `hl2_linux`'s main thread (the `t` line with the largest `busy_ms` and `flt`), then its `f` line
 (which futex address, and how long: an address that is a guest mutex/condvar waits for another thread: look for the thread that holds it), its `i` lines (DRM ioctl requests: GPU waits), its `s` lines (read/pread/poll/
 epoll_wait: disk and event waits) and `flt=` (page-fault wait, the guest's own faults).  `busy_ms` is wall time in entries including the lease wait; `busy_ms` / window ms is the thread's blocked-or-working share, the rest is guest
 user time.  Unproven on the console until a log has the lines.
-Host tests: `tests/core_wrec_host.py` (the record logic, the pool, the idle-wait classification and the printer, 17 mutants killed) and `core/vec/test/vec_host.c` `t_wrec` (the real dispatcher: rows from a slept syscall, futex,
-ioctl, fault, a 300 ms epoll_wait that is idle time and no ring event, a 300 ms pread64 that is a ring event, the record freed at unregister).
+Host tests: `tests/core_wrec_host.py` (the record logic, the pool, the idle-wait classification, parked reads and the printer, 25 mutants killed) and `core/vec/test/vec_host.c` `t_wrec` (the real dispatcher: rows from a slept
+syscall, futex, ioctl, fault, a 300 ms epoll_wait that is idle time and no ring event, a 300 ms pread64 that is a ring event, the record freed at unregister).

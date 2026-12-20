@@ -32,6 +32,7 @@
 #define LKL_WREC_ROW_TSC    (1ull << 18)        /* an entry this long (about 164 us at 1.6 GHz) gets a row */
 #define LKL_WREC_SLOW_TSC   (1ull << 28)        /* an entry this long (about 168 ms at 1.6 GHz) is an event of the ring */
 #define LKL_WREC_IDLE_TSC   (1ull << 26)        /* a voluntary wait this long (about 42 ms at 1.6 GHz) is a thread with nothing to do; a shorter one is a thread waiting for another and stays busy time */
+#define LKL_WREC_PARK_TSC   (1ull << 30)        /* a read this long (about 0.67 s at 1.6 GHz) is a thread parked in it (wrec_is_park) */
 
 #define LKL_WREC_K_SYSCALL  1u
 #define LKL_WREC_K_FAULT    2u                  /* a page fault or a trap: a0 = the address */
@@ -265,7 +266,8 @@ wrec_nr_is_ioctl(lkl_u32 nr)
     return nr == LKL_WREC_NR_IOCTL || nr == LKL_WREC_NR_IA32 + LKL_WREC_NR_IA32_IOCTL;
 }
 
-/* A call that is a voluntary wait (the thread sleeps until something happens): the futex waits, epoll / poll / select, the sleeps, pause, sigsuspend / sigtimedwait, wait4 / waitid, and the same
+/* A call that is a voluntary wait (the thread sleeps until something happens): the futex waits, epoll / poll / select, the sleeps, pause, sigsuspend / sigtimedwait, wait4 / waitid, accept / recv /
+ * semop / msgrcv / io_getevents (a daemon's accept4 loop), and the same
  * calls of the ia32 table (pause 29, sigsuspend 72, select 82, wait4 114, _newselect 142, nanosleep 162, poll 168, rt_sigtimedwait 177, rt_sigsuspend 179, epoll_wait 256, clock_nanosleep 267,
  * waitid 284, pselect6 308, ppoll 309, epoll_pwait 319, the time64 variants 407 / 413 / 414 / 421, epoll_pwait2 441).  `wait_total` is a thread's time in such calls that lasted LKL_WREC_IDLE_TSC
  * or more: ranked out of its busy time and kept out of the stall ring (an idle worker's 250 ms futex timeout is not a stall).  A shorter wait is a thread waiting for another one (the game's main
@@ -279,6 +281,7 @@ wrec_is_wait(lkl_u32 kind, lkl_u32 nr, lkl_u64 a1)
         return wrec_futex_waits((lkl_u32)a1);
     switch (nr) {
     case 7: case 23: case 34: case 35: case 61: case 128: case 130: case 230: case 232: case 247: case 270: case 271: case 281: case 441:
+    case 43: case 45: case 47: case 65: case 70: case 208: case 220: case 243: case 288: case 299:       /* accept, recvfrom, recvmsg, semop, msgrcv, io_getevents, semtimedop, mq_timedreceive, accept4, recvmmsg */
     case LKL_WREC_NR_FUTEX_WAITV:
     case LKL_WREC_NR_IA32 + 7: case LKL_WREC_NR_IA32 + 29: case LKL_WREC_NR_IA32 + 72: case LKL_WREC_NR_IA32 + 82: case LKL_WREC_NR_IA32 + 114:
     case LKL_WREC_NR_IA32 + 142: case LKL_WREC_NR_IA32 + 162: case LKL_WREC_NR_IA32 + 168: case LKL_WREC_NR_IA32 + 177: case LKL_WREC_NR_IA32 + 179:
@@ -291,12 +294,22 @@ wrec_is_wait(lkl_u32 kind, lkl_u32 nr, lkl_u64 a1)
     }
 }
 
+/* A call that blocks on something the thread cannot tell is idle or work (a read of a pipe, an eventfd, a socket or a file): when ONE entry lasts LKL_WREC_PARK_TSC or more the thread is parked in
+ * it (a daemon's read of its command pipe), not working; its time is idle time like a known voluntary wait's, but the entry stays an event of the stall ring (a read of a file that stalls 1 s is
+ * a stall).  read, readv and the ia32 read / readv. */
+static inline int
+wrec_is_park(lkl_u32 kind, lkl_u32 nr)
+{
+    return kind == LKL_WREC_K_SYSCALL && (nr == 0 || nr == 19 || nr == LKL_WREC_NR_IA32 + 3 || nr == LKL_WREC_NR_IA32 + 145);
+}
+
 /* The entry ends.  `nr` is the syscall number (ia32 entries 1024 + number); kind LKL_WREC_K_*; a0 / a1 the first two arguments (a fault: a0 = the address). */
 static inline void
 wrec_end(struct lkl_wrec_table *t, struct lkl_wrec *w, lkl_u32 kind, lkl_u32 nr, lkl_u64 a0, lkl_u64 a1, lkl_u64 t0, lkl_u64 t1)
 {
     lkl_u64 dur = t1 > t0 ? t1 - t0 : 0;
-    int waiting = dur >= LKL_WREC_IDLE_TSC && wrec_is_wait(kind, nr, a1);
+    int known_wait = dur >= LKL_WREC_IDLE_TSC && wrec_is_wait(kind, nr, a1);
+    int waiting = known_wait || (dur >= LKL_WREC_PARK_TSC && wrec_is_park(kind, nr));
 
     __atomic_store_n(&w->cur_start, 0, __ATOMIC_RELAXED);
     w->n++;
@@ -326,7 +339,7 @@ wrec_end(struct lkl_wrec_table *t, struct lkl_wrec *w, lkl_u32 kind, lkl_u32 nr,
             wrec_row(w, w->sys, LKL_WREC_SYS, nr, 0, dur);
         }
     }
-    if (dur >= LKL_WREC_SLOW_TSC && !waiting) {
+    if (dur >= LKL_WREC_SLOW_TSC && !known_wait) {
         lkl_u64 i = __atomic_fetch_add(&t->slow_n, 1, __ATOMIC_RELAXED);
         struct lkl_wrec_slow *e = &t->ring[i % LKL_WREC_SLOW_RING];
         unsigned k;

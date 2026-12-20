@@ -16,15 +16,16 @@ extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) LKL_HIDDEN;
 
 #define WR_WINDOW_NS     15000000000ull         /* the window of the thread lines */
-#define WR_TOP           6u                     /* threads listed a window */
+#define WR_TOP           8u                     /* threads listed a window */
 #define WR_ROWS_SYS      3u
 #define WR_ROWS_FX       2u
 #define WR_ROWS_IO       2u
 #define WR_LINE          200u                   /* lkl_printf's buffer: a line is at most 199 characters, the newline included */
-#define WR_QUEUE         64u                    /* formatted lines waiting to be printed */
+#define WR_QUEUE         96u                    /* formatted lines waiting to be printed (a full dump is WR_DUMP_LINES = 65) */
 #define WR_PER_TICK      16u                    /* lines printed a tick */
 #define WR_DUMP_LINES    (1u + WR_TOP * (1u + WR_ROWS_SYS + WR_ROWS_FX + WR_ROWS_IO))
 #define WR_SLOW_PER_TICK 8u                     /* ring events read a tick */
+_Static_assert(WR_DUMP_LINES <= WR_QUEUE, "a full dump must fit the line queue or no window is ever printed");
 
 struct wr_top {
     struct lkl_wrec rec;

@@ -28,9 +28,9 @@ MUTANTS = [
     ('core/entry/wrec.c', 'd = d_in > d_wait ? d_in - d_wait : 0;', 'd = d_in;', 'the threads are ranked by all their time in entries'),
     ('core/vec/vec_wrec.h', 'for (i = 0; i < LKL_WREC_SLOTS; i++) {\n        lkl_u64 cur;', 'for (i = 0; i < LKL_WREC_PROBES; i++) {\n        lkl_u64 cur;', 'a record is evicted while the pool has free ones'),
     ('core/vec/vec_wrec.h', 'case 7: case 23: case 34: case 35: case 61: case 128: case 130: case 230: case 232:', 'case 7: case 23: case 34: case 35: case 61: case 128: case 130: case 230:', 'epoll_wait is not a voluntary wait'),
-    ('core/vec/vec_wrec.h', 'int waiting = dur >= LKL_WREC_IDLE_TSC && wrec_is_wait(kind, nr, a1);', 'int waiting = wrec_is_wait(kind, nr, a1);', 'a short wait is idle time'),
-    ('core/vec/vec_wrec.h', 'int waiting = dur >= LKL_WREC_IDLE_TSC && wrec_is_wait(kind, nr, a1);', 'int waiting = dur > LKL_WREC_IDLE_TSC && wrec_is_wait(kind, nr, a1);', 'a wait of exactly the idle length is busy time'),
-    ('core/vec/vec_wrec.h', 'if (dur >= LKL_WREC_SLOW_TSC && !waiting) {', 'if (dur >= LKL_WREC_SLOW_TSC) {', 'a voluntary wait is a stall of the ring'),
+    ('core/vec/vec_wrec.h', 'int known_wait = dur >= LKL_WREC_IDLE_TSC && wrec_is_wait(kind, nr, a1);', 'int known_wait = wrec_is_wait(kind, nr, a1);', 'a short wait is idle time'),
+    ('core/vec/vec_wrec.h', 'int known_wait = dur >= LKL_WREC_IDLE_TSC && wrec_is_wait(kind, nr, a1);', 'int known_wait = dur > LKL_WREC_IDLE_TSC && wrec_is_wait(kind, nr, a1);', 'a wait of exactly the idle length is busy time'),
+    ('core/vec/vec_wrec.h', 'if (dur >= LKL_WREC_SLOW_TSC && !known_wait) {', 'if (dur >= LKL_WREC_SLOW_TSC) {', 'a voluntary wait is a stall of the ring'),
     ('core/vec/vec_wrec.h', '    if (wrec_nr_is_futex(nr))\n        return wrec_futex_waits((lkl_u32)a1);\n    switch (nr) {', '    if (wrec_nr_is_futex(nr))\n        return 1;\n    switch (nr) {', 'a futex wake is idle time'),
     ('core/vec/vec_wrec.h', ' || nr == LKL_WREC_NR_IA32 + LKL_WREC_NR_IA32_FUTEX ||', ' ||', 'an ia32 futex is not a futex'),
     ('core/vec/vec_wrec.h', 'return nr == LKL_WREC_NR_IOCTL || nr == LKL_WREC_NR_IA32 + LKL_WREC_NR_IA32_IOCTL;', 'return nr == LKL_WREC_NR_IOCTL;', 'an ia32 ioctl is not an ioctl'),
@@ -41,7 +41,12 @@ MUTANTS = [
     ('core/vec/vec_wrec.h', 'if (dur > r->total) {', 'if (1) {', 'a shorter key replaces a longer row'),
     ('core/entry/wrec.c', 'for (n = 0; n < WR_PER_TICK && wr.qn != 0; n++) {', 'for (n = 0; wr.qn != 0; n++) {', 'the queue is not paced'),
     ('core/entry/wrec.c', '    if (tsc_khz == 0)\n        return;', '    if (tsc_khz == 0)\n        tsc_khz = 1;', 'the printer ignores the calibration'),
-    ('core/vec/vec_wrec.h', 'if (dur >= LKL_WREC_SLOW_TSC && !waiting) {', 'if (dur > LKL_WREC_SLOW_TSC && !waiting) {', 'an entry of exactly the stall length is not an event'),
+    ('core/vec/vec_wrec.h', 'if (dur >= LKL_WREC_SLOW_TSC && !known_wait) {', 'if (dur > LKL_WREC_SLOW_TSC && !known_wait) {', 'an entry of exactly the stall length is not an event'),
+    ('core/vec/vec_wrec.h', 'int waiting = known_wait || (dur >= LKL_WREC_PARK_TSC && wrec_is_park(kind, nr));', 'int waiting = known_wait;', 'a parked read is busy time'),
+    ('core/vec/vec_wrec.h', 'int waiting = known_wait || (dur >= LKL_WREC_PARK_TSC && wrec_is_park(kind, nr));', 'int waiting = known_wait || (dur > LKL_WREC_PARK_TSC && wrec_is_park(kind, nr));', 'a read of exactly the parked length is busy time'),
+    ('core/vec/vec_wrec.h', 'if (dur >= LKL_WREC_SLOW_TSC && !known_wait) {', 'if (dur >= LKL_WREC_SLOW_TSC && !waiting) {', 'a parked read is no stall of the ring'),
+    ('core/vec/vec_wrec.h', 'nr == 0 || nr == 19 || nr == LKL_WREC_NR_IA32 + 3', 'nr == 0 || nr == 16 || nr == 19 || nr == LKL_WREC_NR_IA32 + 3', 'a long ioctl is parked'),
+    ('core/vec/vec_wrec.h', 'case 243: case 288: case 299:', 'case 243: case 299:', 'accept4 is not a voluntary wait'),
 ]
 
 
