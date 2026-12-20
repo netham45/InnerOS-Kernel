@@ -267,6 +267,10 @@ static bool balloon_uncounts_pages(struct virtio_balloon *vb)
 	return !vb->gtt && !virtio_has_feature(vb->vdev, VIRTIO_BALLOON_F_DEFLATE_ON_OOM);
 }
 
+/* The pages the balloon pins are never migrated (CONFIG_BALLOON_COMPACTION is off, and a page the host has lent to the GPU by frame number cannot move), so they are asked for UNMOVABLE: the allocator
+ * groups them in unmovable pageblocks instead of scattering them across the movable ones that compaction needs to turn free pages into order-3 blocks.  No reserves, no allocation warning. */
+#define LKL_BALLOON_GFP (GFP_HIGHUSER | __GFP_NOMEMALLOC | __GFP_NOWARN)
+
 /* GTT mode takes what the host asks for by reclaiming, with no OOM kill of its own, but it must not take the guest to its watermark: a guest left with MemFree at the min watermark and
  * nothing above order 1 (buddyinfo "7208 3539 0 0 0 ...") fails the next order-3 GFP_KERNEL allocation of any task and the OOM killer takes a process (SotTR: Steam, with 13.7 GiB of swap free).
  * So an inflation stops where MemAvailable would fall under the guest's headroom, the larger of LKL_GTT_FLOOR_MIN_PAGES (384 MiB) and LKL_GTT_FLOOR_PCT percent of RAM (the core's starved floor,
@@ -302,9 +306,7 @@ static unsigned int fill_balloon(struct virtio_balloon *vb, size_t num)
 	       num - num_pfns >= LKL_BALLOON_BLOCK_PAGES &&
 	       lkl_gtt_headroom(vb, LKL_BALLOON_BLOCK_PAGES) &&
 	       time_after_eq(jiffies, vb->block_retry)) {
-		struct page *block = alloc_pages(GFP_HIGHUSER_MOVABLE | __GFP_NOMEMALLOC |
-						 __GFP_NORETRY | __GFP_NOWARN,
-						 LKL_BALLOON_BLOCK_ORDER);
+		struct page *block = alloc_pages(LKL_BALLOON_GFP | __GFP_NORETRY, LKL_BALLOON_BLOCK_ORDER);
 		unsigned int i;
 
 		if (!block) {
@@ -317,14 +319,12 @@ static unsigned int fill_balloon(struct virtio_balloon *vb, size_t num)
 		num_pfns += LKL_BALLOON_BLOCK_PAGES;
 	}
 
-	/* GTT mode: aligned 16 KiB groups, reclaiming (swap, page cache) when memory is short.  What cannot be had as a group is taken as single pages below.  How much the guest can spare is the host's
-	 * call (the core paces a STARVED target by MemAvailable + free swap, reported in the stats below): this loop only takes what it is asked for. */
+	/* GTT mode: aligned 16 KiB groups, reclaiming (swap, page cache) when memory is short, while the guest keeps its headroom (lkl_gtt_headroom).  Only the remainder under a group (at most 3 pages) is taken
+	 * as single pages below; a group that cannot be had ends the inflation for this round (the host keeps the target, the guest gets time to reclaim). */
 	while (vb->gtt && VIRTIO_BALLOON_PAGES_PER_PAGE == 1 &&
 	       num - num_pfns >= LKL_BALLOON_GROUP_PAGES &&
 	       lkl_gtt_headroom(vb, LKL_BALLOON_GROUP_PAGES)) {
-		struct page *group = alloc_pages(GFP_HIGHUSER_MOVABLE | __GFP_NOMEMALLOC |
-						 __GFP_RETRY_MAYFAIL | __GFP_NOWARN,
-						 LKL_BALLOON_GROUP_ORDER);
+		struct page *group = alloc_pages(LKL_BALLOON_GFP | __GFP_RETRY_MAYFAIL, LKL_BALLOON_GROUP_ORDER);
 		unsigned int i;
 
 		if (!group)
@@ -337,14 +337,21 @@ static unsigned int fill_balloon(struct virtio_balloon *vb, size_t num)
 
 	for (; num_pfns < num;
 	     num_pfns += VIRTIO_BALLOON_PAGES_PER_PAGE) {
+		struct page *page;
+
+		if (vb->gtt && num - num_pfns >= LKL_BALLOON_GROUP_PAGES) {
+			/* A whole group was wanted and not had (no headroom, or no free 16 KiB block after reclaim and compaction: the guest is fragmented).  Single pages here would be pinned one by
+			 * one across the guest's free blocks and leave it with nothing above order 1 (the SotTR OOM): the inflation waits for the guest instead. */
+			dev_info_ratelimited(&vb->vdev->dev, "GTT inflation waits: no 16 KiB group to take (MemAvailable %lu pages)\n", si_mem_available());
+			msleep(200);
+			break;
+		}
 		if (vb->gtt && !lkl_gtt_headroom(vb, 1)) {
 			dev_info_ratelimited(&vb->vdev->dev, "GTT inflation stops at the guest's headroom (MemAvailable %lu pages)\n", si_mem_available());
 			msleep(200);
 			break;
 		}
-		struct page *page = vb->gtt ?
-			alloc_page(GFP_HIGHUSER_MOVABLE | __GFP_NOMEMALLOC | __GFP_RETRY_MAYFAIL | __GFP_NOWARN) :
-			balloon_page_alloc();
+		page = vb->gtt ? alloc_page(LKL_BALLOON_GFP | __GFP_RETRY_MAYFAIL) : balloon_page_alloc();
 
 		if (!page) {
 			dev_info_ratelimited(&vb->vdev->dev,

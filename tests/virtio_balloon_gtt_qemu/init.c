@@ -123,6 +123,61 @@ static int gtt_banner(void)
 	return found;
 }
 
+/* FRAG: a churn thread that keeps the guest's free memory in scattered single pages, the state a balloon that takes single pages pins in place: it maps 256 MiB, touches it, gives every other 4 KiB page back
+ * (MADV_DONTNEED), holds the holey mapping a second, drops it and starts again. */
+static volatile int frag_on;
+static void *frag_thread(void *arg)
+{
+	const size_t sz = 256ul << 20;
+
+	(void)arg;
+	for (;;) {
+		unsigned char *m;
+		size_t i;
+
+		if (!frag_on) {
+			usleep(100000);
+			continue;
+		}
+		m = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (m == MAP_FAILED) {
+			sleep(1);
+			continue;
+		}
+		for (i = 0; i < sz; i += 4096)
+			m[i] = 1;
+		for (i = 4096; i < sz; i += 8192)
+			madvise(m + i, 4096, MADV_DONTNEED);
+		sleep(1);
+		munmap(m, sz);
+	}
+	return NULL;
+}
+
+/* O3 n: the test build's kernel takes n order-3 GFP_KERNEL pages (gtt-test.patch) and logs how many it got; the line is printed back for the host. */
+static void o3_run(unsigned long n)
+{
+	char num[32];
+	int fd = open("/sys/module/virtio_balloon/parameters/o3", O_WRONLY), k;
+	char line[1024];
+	ssize_t r;
+
+	snprintf(num, sizeof(num), "%lu", n);
+	if (fd < 0 || write(fd, num, strlen(num)) < 0)
+		printf("O3 error: %s\n", strerror(errno));
+	if (fd >= 0)
+		close(fd);
+	k = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
+	while (k >= 0 && (r = read(k, line, sizeof(line) - 1)) > 0) {
+		line[r] = 0;
+		if (strstr(line, "o3test:"))
+			printf("O3 %s", strstr(line, "o3test:") + 8);
+	}
+	if (k >= 0)
+		close(k);
+	printf("O3DONE\n");
+}
+
 int main(void)
 {
 	size_t bytes = (size_t)HOG_MB << 20, i;
@@ -151,6 +206,7 @@ int main(void)
 	printf("INFO gtt_banner=%d\n", gtt_banner());
 	printf("READY hog=%d MiB\n", HOG_MB);
 	pthread_create(&th, NULL, stat_thread, NULL);
+	pthread_create(&th, NULL, frag_thread, NULL);
 	for (;;) {
 		if (!fgets(cmd, sizeof(cmd), stdin)) {
 			sleep(1);
@@ -158,6 +214,12 @@ int main(void)
 		}
 		if (!strncmp(cmd, "END", 3))
 			break;
+		if (!strncmp(cmd, "FRAG", 4)) {
+			frag_on = 1;
+			printf("FRAG on\n");
+		}
+		if (!strncmp(cmd, "O3 ", 3))
+			o3_run(strtoul(cmd + 3, NULL, 10));
 	}
 	for (i = 0; i < bytes; i += 4096)
 		if (hog[i] != (unsigned char)(i >> 12) || hog[i + 4095] != (unsigned char)(~(i >> 12)))

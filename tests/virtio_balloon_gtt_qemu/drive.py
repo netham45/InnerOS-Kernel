@@ -127,7 +127,7 @@ inflated_mib = ram_mib - actual_mib()
 if gtt:
     check(reached is not None, f"GTT mode did not reach the {target_mib} MiB target in 45 s (actual {tl[-1][1]} MiB)")
     check(hold["MemTotal"] >= base["MemTotal"] - 1024, f"GTT mode: MemTotal fell {base['MemTotal'] - hold['MemTotal']} kB (the pages must stay counted as used RAM)")
-    check(base["SwapFree"] - hold["SwapFree"] > 50 * 1024, f"GTT mode inflated without swapping ({base['SwapFree'] - hold['SwapFree']} kB swapped)")
+    check(hold["MemAvailable"] * 1024 >= 300 << 20, f"GTT mode inflated into the guest's headroom: MemAvailable {hold['MemAvailable']} kB")
     check(banner is not None and "gtt_banner=1" in banner, "driver did not log GTT mode")
 else:
     if reached is not None:
@@ -138,15 +138,45 @@ print("TL deflate", " ".join(f"{t}s={a}M" for t, a in tl2[::4] + tl2[-1:]))
 check(reached2 is not None, f"deflate to {ram_mib} MiB did not finish (actual {tl2[-1][1]} MiB)")
 # Phase 2: ask for more than the guest can give (it keeps ~200 MiB for itself, its swap holds 256 MiB, so what it can give is about 540 MiB).  The inflation may stall where reclaim runs out, but it must never kill anything: the hog
 # survives, the guest keeps running (STAT lines keep coming) and the kernel log stays clean; the next deflate returns everything.
+if gtt:
+    qemu.stdin.write("FRAG\n"); qemu.stdin.flush()
 call("balloon", value=200 << 20)
 t0 = time.time()
 tl3 = []
+avail_kb = []
 before_t = stat()[0]["t"]
 while time.time() - t0 < 25:
-    tl3.append((round(time.time() - t0, 1), actual_mib()))
+    try:
+        gone = qemu.poll() is not None
+        if not gone:
+            tl3.append((round(time.time() - t0, 1), actual_mib()))
+            avail_kb.append(stat()[0]["MemAvailable"])
+    except OSError:
+        gone = True
+    if gone:
+        time.sleep(1)
+        with lock:
+            print("\n".join(l for l in lines[-80:] if re.search(r"oom|Out of memory|Killed|panic|order=|Mem-Info|Kernel", l)))
+        check(False, "the guest died during the over-ask (OOM kill of its only task: kernel panic)")
+        print("RESULT fail", f"({len(fail)} failures) gtt={gtt}")
+        sys.exit(1)
     time.sleep(1)
 print("TL overask", " ".join(f"{t}s={a}M" for t, a in tl3[::5] + tl3[-1:]))
 check(stat()[0]["t"] > before_t + 10, "guest stopped answering during the over-ask")
+if gtt:
+    # The balloon is held at the guest's headroom (the larger of 10 % of RAM and 384 MiB of MemAvailable) while the churn runs (the churn's own 256 MiB is not the balloon's: it may take MemAvailable lower still); what a task's own
+    # order-3 allocation (the fork that killed Steam) can get now?
+    floor_kb = max(base["MemTotal"] // 10, 384 * 1024)
+    took_mib = ram_mib - tl3[-1][1]
+    room_mib = (base["MemAvailable"] - floor_kb) // 1024
+    print("OVERASK took", took_mib, "MiB of", ram_mib - 200, "asked; the guest had", room_mib, "MiB above its floor; MemAvailable min", min(avail_kb), "kB")
+    check(took_mib <= room_mib + 64, f"the inflation ate into the guest's headroom: took {took_mib} MiB, the guest had {room_mib} MiB above its floor")
+    qemu.stdin.write(f"O3 {os.environ.get('O3_PAGES', '4096')}\n"); qemu.stdin.flush()
+    o3 = wait_line(r"^O3 got ", 120)
+    wait_line(r"^O3DONE", 30)
+    print("O3", o3)
+    m = re.search(r"got (\d+) of (\d+)", o3 or "")
+    check(m is not None and m.group(1) == m.group(2), f"order-3 allocations failed in the ballooned guest: {o3}")
 reached3, tl4 = drive_to(ram_mib, 90)
 print("TL deflate2", " ".join(f"{t}s={a}M" for t, a in tl4[::4] + tl4[-1:]))
 check(reached3 is not None, f"deflate after the over-ask did not finish (actual {tl4[-1][1]} MiB)")

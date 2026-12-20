@@ -1,12 +1,38 @@
 --- a/drivers/virtio/virtio_balloon.c	2026-12-18 20:27:58.072197329 -0700
 +++ b/drivers/virtio/virtio_balloon.c	2026-12-18 20:27:58.072197329 -0700
-@@ -41,6 +41,10 @@
+@@ -41,6 +41,36 @@
  #define VIRTIO_BALLOON_F_LKL_GTT	21
  #define LKL_BALLOON_GROUP_ORDER		2
  #define LKL_BALLOON_GROUP_PAGES		(1u << LKL_BALLOON_GROUP_ORDER)
 +static bool gtt_test;
 +module_param_named(gtt, gtt_test, bool, 0444);
 +MODULE_PARM_DESC(gtt, "test build only: behave as if the host offered VIRTIO_BALLOON_F_LKL_GTT");
++
++/* test build only: write N to /sys/module/virtio_balloon/parameters/o3 and the kernel takes N order-3 GFP_KERNEL|__GFP_COMP pages (what a fork's slab page is: the allocation that fails into the OOM killer, not into
++ * an error, when no order-3 block can be made), logs how many it got and frees them. */
++static int o3_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned long n, got = 0, i;
++	struct page **p;
++
++	if (kstrtoul(val, 0, &n))
++		return -EINVAL;
++	p = kvcalloc(n, sizeof(*p), GFP_KERNEL);
++	if (!p)
++		return -ENOMEM;
++	for (i = 0; i < n; i++) {
++		p[i] = alloc_pages(GFP_KERNEL | __GFP_COMP, 3);
++		if (!p[i])
++			break;
++		got++;
++	}
++	pr_info("o3test: got %lu of %lu order-3 pages\n", got, n);
++	while (got)
++		__free_pages(p[--got], 3);
++	kvfree(p);
++	return 0;
++}
++module_param_call(o3, o3_set, NULL, NULL, 0200);
 +
  /* Maximum number of (4k) pages to deflate on OOM notifications. */
  #define VIRTIO_BALLOON_OOM_NR_PAGES 256

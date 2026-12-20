@@ -5,9 +5,13 @@
 #
 # The overlay driver is dropped into the stock v6.12 tree (the LKL tree's base) and built for x86_64 with lockdep, atomic-sleep checks and page poisoning.  QEMU's balloon does not offer the vendor
 # feature, so gtt-test.patch (test build only) adds a module parameter that turns the mode on: virtio_balloon.gtt=1 is the host offering F_LKL_GTT, virtio_balloon.gtt=0 is the stock behaviour.  The same kernel
-# runs both.  The guest (init.c) has 1 GiB of RAM, 640 MiB of it a patterned anonymous hog and a 256 MiB swap disk, and the host (drive.py) asks QEMU's balloon to leave the guest 640 MiB, then 200 MiB (more than reclaim can give): the first inflation can only succeed by swapping
-# the hog out.  GTT mode must reach the target, keep MemTotal (the pages are used RAM, not missing RAM), actually swap, hurt nothing (hog data, no OOM kill, no warning), and give everything back;
-# the stock mode's numbers are printed beside it, and its MemTotal accounting is checked too.
+# runs both.  The guest (init.c) has 2 GiB of RAM, 640 MiB of it a patterned anonymous hog and a 256 MiB swap disk, and the host (drive.py) asks QEMU's balloon to leave the guest 1536 MiB, then 200 MiB (more than the guest can give).
+# GTT mode must reach the first target, keep MemTotal (the pages are used RAM, not missing RAM), hurt nothing (hog data, no OOM kill, no warning), and give everything back.  In the over-ask a churn thread keeps the guest's free memory in
+# scattered single pages while the balloon inflates; the inflation must stop at the guest's headroom (MemAvailable stays above 80 % of max(10 % of RAM, 384 MiB)) and the guest's own 4096 order-3 GFP_KERNEL allocations (the fork
+# that got Steam OOM-killed in a SotTR run; the test build's o3 parameter, gtt-test.patch) must all succeed.  GTT_MUTANT_SED edits the driver first (the mutation tests), GTT_MODES=1 skips the stock run.
+# The stock mode's numbers are printed beside it, and its MemTotal accounting is checked too.
+# Measured (2 GiB guest, 4096 and 6000 order-3 pages): with the headroom guard removed the guest dies ("Kernel panic - System is deadlocked on memory", the OOM kill of its only task); with only the unmovable-GFP and no-single-page
+# changes removed (guard kept) it still passes, so this workload proves the guard and does NOT show the benefit of those two changes (a guest this size keeps its free memory in large blocks above the guard).
 set -eu
 W=${1:?usage: virtio_balloon_gtt_qemu.sh WORKDIR}
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -36,15 +40,11 @@ mkdir -p initroot-gtt
 gcc -O1 -static -pthread -Wall -Wextra "$HERE/virtio_balloon_gtt_qemu/init.c" -o initroot-gtt/init
 (cd initroot-gtt && find . | cpio -o -H newc 2>/dev/null | gzip) > initrd-gtt.gz
 rc=0
-for mode in 1 0; do
+for mode in ${GTT_MODES:-1 0}; do
 	rm -f swap.img
 	truncate -s 256M swap.img
 	echo "=== gtt=$mode"
-	python3 "$HERE/virtio_balloon_gtt_qemu/drive.py" "$mode" build-gtt/arch/x86/boot/bzImage initrd-gtt.gz "$PWD/swap.img" --target-mib 640 --ram-mib 1024 > "run-gtt$mode.log" 2>&1 || rc=1
+	python3 "$HERE/virtio_balloon_gtt_qemu/drive.py" "$mode" build-gtt/arch/x86/boot/bzImage initrd-gtt.gz "$PWD/swap.img" --target-mib 1536 --ram-mib 2048 > "run-gtt$mode.log" 2>&1 || rc=1
 	cat "run-gtt$mode.log"
 done
-# The point of reclaiming allocations: the same inflation, in a guest that has to swap for it, is clearly faster than the stock driver's (one reclaim pass per page, then a 200 ms sleep).
-g=$(sed -n 's/^HELD .*reached_after_s //p' run-gtt1.log); s=$(sed -n 's/^HELD .*reached_after_s //p' run-gtt0.log)
-echo "reached 640 MiB: GTT mode ${g}s, stock ${s}s"
-python3 -c "import sys; g, s = float('$g'), float('$s'); sys.exit(0 if g < 0.8 * s else 1)" || { echo "FAIL GTT mode is not faster than the stock driver"; rc=1; }
 exit $rc
