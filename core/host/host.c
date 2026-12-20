@@ -240,6 +240,8 @@ famine_report(void)
 /* Host free pages bound the dirty data the guest and the core hold (host op host_dirty_cap, called by the guest's balance_dirty_pages and by the disk trim).  Every dirty byte written to a
  * disk file sits in Sony's buffer cache until BFS writes it, and a console with no free pages sleeps every host call of the core in vm_wait (docs/PS5_DISK_STALL.md): with plenty of free
  * memory the limit is the caller's own, below PRESS_HIGH_KIB it shrinks linearly to an eighth of it at PRESS_LOW_KIB and under.  0 free KiB = the host cannot tell: the limit is unchanged. */
+unsigned long long host_op_time(void);
+
 #define PRESS_HIGH_KIB (512ul << 10)
 #define PRESS_LOW_KIB  (64ul << 10)
 #define PRESS_MIN_BYTES (1ul << 20)
