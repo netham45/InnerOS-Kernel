@@ -135,8 +135,15 @@ char *innerhostfs_host_path(struct file *file, char *buf)
 
 static int ihfs_call(int op, const char *path, struct lkl_host_fs_request *r)
 {
+	int err;
+
 	r->path = path;
-	return lkl_host_fs_call(op, r);
+	err = lkl_host_fs_call(op, r);
+	/* A host call that fails other than "not found" is named in the guest log with its operation, path and errno, so a failure is attributable to the guest side (this line, no
+	 * "ps5: hostfs:" line before it) or to the host's own call (both). */
+	if (err && err != -ENOENT)
+		pr_info_ratelimited("innerhostfs: host op %d %s: %d\n", op, path, err);
+	return err;
 }
 
 static int ihfs_stat(const char *path, struct lkl_host_fs_stat *st)
