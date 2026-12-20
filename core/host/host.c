@@ -209,10 +209,12 @@ famine_note(void *site)
 }
 
 void
-host_test_famine_wait(void *site)
+host_test_famine_wait(void *site, unsigned long size)
 {
     u64 rem;
 
+    if (size < 4096 && lkl_core_user_option("blk_stall_famine", 0) == 2)      /* famine=2: only the page-granular allocations wait (a stack, a vmspace, a slab), not the small ones a warm zone serves */
+        return;
     while (host_ki != NULL && (rem = host_test_stall_remaining_ns(1)) != 0) {
         famine_note(site);
         if (rem > 10000000ull)
@@ -235,6 +237,78 @@ famine_report(void)
 }
 #endif
 
+/* Host free pages bound the dirty data the guest and the core hold (host op host_dirty_cap, called by the guest's balance_dirty_pages and by the disk trim).  Every dirty byte written to a
+ * disk file sits in Sony's buffer cache until BFS writes it, and a console with no free pages sleeps every host call of the core in vm_wait (docs/PS5_DISK_STALL.md): with plenty of free
+ * memory the limit is the caller's own, below PRESS_HIGH_KIB it shrinks linearly to an eighth of it at PRESS_LOW_KIB and under.  0 free KiB = the host cannot tell: the limit is unchanged. */
+#define PRESS_HIGH_KIB (512ul << 10)
+#define PRESS_LOW_KIB  (64ul << 10)
+#define PRESS_MIN_BYTES (1ul << 20)
+#define PRESS_REFRESH_NS 100000000ull
+static struct { u64 at; unsigned long kib; unsigned long last_kib; u64 tight; } press;
+
+#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+extern unsigned long long lkl_target_host_free_bytes(void);
+#endif
+
+#ifdef LKL_HOST_TEST
+unsigned long host_test_free_kib;                       /* host tests: the free KiB the host reports (0 = unknown) */
+void host_test_press_flush(void) { __atomic_store_n(&press.at, 0, __ATOMIC_RELAXED); }
+#endif
+
+static unsigned long
+press_read_kib(void)
+{
+#ifdef LKL_HOST_TEST
+    return host_test_free_kib;
+#endif
+#if LKL_CORE_TEST
+    unsigned long v = lkl_core_user_option(host_test_stall_remaining_ns(1) != 0 ? "host_free_stall_kib" : "host_free_kib", 0);
+
+    if (v != 0)
+        return v;
+#endif
+#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+    return (unsigned long)(lkl_target_host_free_bytes() >> 10);
+#else
+    return 0;
+#endif
+}
+
+unsigned long
+host_op_dirty_cap(unsigned long bytes)
+{
+    u64 now = host_op_time();
+    u64 at = __atomic_load_n(&press.at, __ATOMIC_RELAXED);
+    unsigned long kib, eighths, cap;
+
+    if (at == 0 || now - at >= PRESS_REFRESH_NS) {
+        kib = press_read_kib();
+        __atomic_store_n(&press.kib, kib, __ATOMIC_RELAXED);
+        __atomic_store_n(&press.at, now | 1u, __ATOMIC_RELAXED);
+    } else {
+        kib = __atomic_load_n(&press.kib, __ATOMIC_RELAXED);
+    }
+    if (kib == 0 || kib >= PRESS_HIGH_KIB)
+        return bytes;
+    eighths = kib <= PRESS_LOW_KIB ? 1ul : 1ul + 7ul * (kib - PRESS_LOW_KIB) / (PRESS_HIGH_KIB - PRESS_LOW_KIB);
+    cap = bytes / 8 * eighths;
+    if (cap < PRESS_MIN_BYTES)
+        cap = bytes < PRESS_MIN_BYTES ? bytes : PRESS_MIN_BYTES;
+    if (cap < bytes) {
+        __atomic_store_n(&press.last_kib, kib, __ATOMIC_RELAXED);
+        (void)__atomic_fetch_add(&press.tight, 1, __ATOMIC_RELAXED);
+    }
+    return cap;
+}
+
+/* The trail line: the free MiB of the last read (0 = unknown) and how many limits were tightened. */
+void
+host_pressure_stats(u64 *free_mib, u64 *tight)
+{
+    *free_mib = __atomic_load_n(&press.kib, __ATOMIC_RELAXED) >> 10;
+    *tight = __atomic_load_n(&press.tight, __ATOMIC_RELAXED);
+}
+
 void *
 host_kmalloc_at(unsigned long size, int zero, u32 kind, void *caller)
 {
@@ -244,7 +318,7 @@ host_kmalloc_at(unsigned long size, int zero, u32 kind, void *caller)
     if (host_ki == NULL)
         return NULL;
 #if LKL_CORE_TEST
-    host_test_famine_wait(caller);      /* a stuck disk starves the host of pages: M_WAITOK sleeps until it recovers */
+    host_test_famine_wait(caller, size);  /* a stuck disk starves the host of pages: M_WAITOK sleeps until it recovers */
 #endif
     p = HK(malloc)(size, HK(m_lkl), HOST_M_WAITOK | (zero ? HOST_M_ZERO : 0));
     tab = __atomic_load_n(&audit_tab, __ATOMIC_RELAXED);

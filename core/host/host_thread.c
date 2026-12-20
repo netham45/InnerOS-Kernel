@@ -552,7 +552,7 @@ host_thread_create_named_budget(void (*fn)(void *), void *arg,
     H_ADD(&g_nkthread, 1);
     for (tries = 0;; tries++) {
 #if LKL_CORE_TEST
-        host_test_famine_wait();        /* the kernel stack of a new kthread needs pages the stalled disk's famine has taken */
+        host_test_famine_wait(__builtin_return_address(0), 1ul << 20);        /* the kernel stack of a new kthread needs pages the stalled disk's famine has taken */
 #endif
         err = HK(kproc_kthread_add)(kthread_main, l, &g_kproc, &td, 0, (int)pages, "lkl", "%s", name);
         if (err != 12 /* ENOMEM */ || tries >= 500 ||

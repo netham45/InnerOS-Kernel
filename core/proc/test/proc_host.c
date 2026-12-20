@@ -186,10 +186,12 @@ static void arena_free_all(void)
 static _Atomic int g_user_threads;                           /* simulated user threads (child_main) alive */
 static void user_thread_done(void *unused) { (void)unused; atomic_fetch_sub(&g_user_threads, 1); }
 
+static _Atomic int g_fork1_block;                            /* test: fork1 sleeps while set (a host with no free pages: vm_wait) */
 static int m_fork1(void *tdv, void *frv)
 {
     struct thread *td = tdv; struct fork_req *fr = frv;
     atomic_fetch_add(&c_fork1, 1);
+    while (atomic_load(&g_fork1_block)) usleep(1000);
     if (td->td_proc != &g_kproc) atomic_fetch_add(&c_fork1_bad_parent, 1);
     CHECK_EQ(fr->fr_flags, (1 << 4) | (1 << 12) | (1 << 17));
     CHECK(fr->fr_procp != NULL && fr->fr_pidp == NULL && fr->fr_pages == 0 && fr->fr_flags2 == 0);
@@ -1204,8 +1206,11 @@ static int g_vec_inc, g_vec_dec;
 static void vec_inc(void) { g_vec_inc++; }
 static void vec_dec(void) { g_vec_dec++; }
 
+extern int proc_test_spares;
 static void world_reset(void)
 {
+    proc_test_spares = 0;                                   /* parked children are the subject of t_prefork only: every other test counts fork1 per creation */
+    atomic_store(&g_fork1_block, 0);
     g_order_n = 0; memset(g_order, 0, sizeof(g_order));
     c_vmx_recursed = c_vm_free = 0;
     c_fork1 = c_fork1_bad_parent = c_vmspace_exec = c_map_insert = c_sigaction = c_sched_add = c_thread_lock = c_unlock_spin = 0;
@@ -2158,6 +2163,57 @@ static void t_fork(void)
 
     user_cmd(init, 231, 0, NULL);
     exit_all_and_fini();
+}
+
+/* Pre-forked children (docs/PS5_DISK_STALL.md): with fork1 asleep (no host pages) creations still succeed while children are parked, the pool refills when fork1 returns, and fini disposes every
+ * parked child (made to exit, reaped by lkl-reap) so the kproc keeps none. */
+static unsigned parked_now(void) { unsigned n; proc_lock(); n = proc_g.nspare; proc_unlock(); return n; }
+static void t_prefork(void)
+{
+    const char *argv[] = { "/sbin/init", NULL }, *envp[] = { NULL };
+    struct lkl_proc_stats st;
+    unsigned long long r1 = 0, r2 = 0;
+    struct mproc *init, *c1, *c2, *q;
+    int lerr, c0, live = 0, unreaped = 0;
+
+    world_reset();
+    proc_test_spares = 2;
+    CHECK_EQ(lkl_proc_init(&g_cfg), 0);
+    CHECK_EQ(lkl_proc_start_init("/sbin/init", argv, envp, &lerr), 0);   /* the first creation: no spare yet (the kproc catches signals in it), then lkl-fork parks two */
+    init = mproc_by_pid_l(1);                                           /* not g_mprocs: lkl-fork may have parked children since */
+    CHECK(init != NULL);
+    for (int i = 0; i < 5000 && parked_now() != 2; i++) usleep(1000);
+    CHECK_EQ(parked_now(), 2); CHECK_EQ(c_fork1, 3);
+    lkl_proc_stats_get(&st); CHECK_EQ(st.live, 1);                      /* parked children are not live processes */
+
+    atomic_store(&g_fork1_block, 1);                                    /* the famine starts */
+    c0 = c_fork1;
+    user_cmd(init, 56, 0, &r1);                                         /* a guest fork each: served by a parked child, fork1 is asleep */
+    user_cmd(init, 56, 0, &r2);
+    CHECK((long long)r1 > 1 && (long long)r2 > 1);
+    c1 = mp_by_lpid_wait((int)r1); c2 = mp_by_lpid_wait((int)r2);
+    CHECK(c1 != NULL && c2 != NULL);
+    CHECK(c_fork1 <= c0 + 2);                                           /* only the refill attempts reached fork1 (blocked), the creations did not */
+    CHECK_EQ(proc_g.spare_hit, 2);
+    lkl_proc_stats_get(&st); CHECK_EQ(st.live, 3); CHECK_EQ(st.endpoints_started, 3);
+    atomic_store(&g_fork1_block, 0);                                    /* the famine ends: lkl-fork parks two again */
+    for (int i = 0; i < 5000 && parked_now() != 2; i++) usleep(1000);
+    CHECK_EQ(parked_now(), 2);
+    if (c1) user_cmd(c1, 231, 0, NULL);
+    if (c2) user_cmd(c2, 231, 0, NULL);
+    wait_reaped(1);
+    {   /* the parked ones: fini closes parking, disposes them and refuses until lkl-reap has freed their zombies */
+        int e = -1;
+
+        if (init) user_cmd(init, 231, 0, NULL);
+        for (int i = 0; i < 5000 && (e = lkl_proc_fini()) != 0; i++) usleep(1000);
+        CHECK_EQ(e, 0);
+    }
+    CHECK_EQ(proc_g.nstray, 0); CHECK_EQ(proc_g.nspare, 0);
+    CHECK(proc_g.spare_disposed >= 2);
+    for (q = g_mprocs; q; q = q->next) { live += !q->is_thread; unreaped += !q->is_thread && !q->reaped; }
+    CHECK_EQ(unreaped, 0);                                              /* every child the kproc made, parked ones included, is gone */
+    (void)live;
 }
 
 static void t_exec(void)
@@ -4230,6 +4286,7 @@ int main(void)
     t_recycled_newborn();
     t_start_frames_end_lend();
     t_fork();
+    t_prefork();
     t_creator_early_wake();
     t_exec();
     t_pid1_crash_and_wait();

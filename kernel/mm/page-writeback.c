@@ -40,6 +40,7 @@
 #include <linux/mm_inline.h>
 #include <trace/events/writeback.h>
 
+#include <asm/host_ops.h>
 #include "internal.h"
 
 /*
@@ -80,6 +81,14 @@ static long ratelimit_pages = 32;
  * 1.1 GiB dirty+writeback, 60 hung-task reports; 32 MiB: 28 fsyncs, p50 2.7 s, max 6.2 s, dirty+writeback <= 32 MiB, 30 commits.  Default 32 MiB; lkl_dirty_mib=0 restores the stock ratios.
  */
 #define LKL_DIRTY_DEFAULT_MIB 32UL
+
+/* The host's free pages bound the byte limits (host op host_dirty_cap): tighter as the console runs out of memory, unchanged otherwise. */
+static unsigned long lkl_host_dirty_cap(unsigned long bytes)
+{
+	if (!bytes || !lkl_ops || !lkl_ops->host_dirty_cap)
+		return bytes;
+	return lkl_ops->host_dirty_cap(bytes);
+}
 
 /*
  * Start background writeback (via writeback threads) at this percentage
@@ -408,8 +417,8 @@ static void domain_dirty_limits(struct dirty_throttle_control *dtc)
 {
 	const unsigned long available_memory = dtc->avail;
 	struct dirty_throttle_control *gdtc = mdtc_gdtc(dtc);
-	unsigned long bytes = vm_dirty_bytes;
-	unsigned long bg_bytes = dirty_background_bytes;
+	unsigned long bytes = lkl_host_dirty_cap(vm_dirty_bytes);
+	unsigned long bg_bytes = lkl_host_dirty_cap(dirty_background_bytes);
 	/* convert ratios to per-PAGE_SIZE for higher precision */
 	unsigned long ratio = (vm_dirty_ratio * PAGE_SIZE) / 100;
 	unsigned long bg_ratio = (dirty_background_ratio * PAGE_SIZE) / 100;

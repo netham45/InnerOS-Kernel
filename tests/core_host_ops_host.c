@@ -1031,6 +1031,37 @@ static void test_pri_remote(void)
     CHECK(lkl_host_pri_apply == NULL && lkl_host_pri_remote == 0);
 }
 
+/* The host's free pages bound the dirty limits (host.c host_op_dirty_cap): unchanged with plenty of memory or an unknown count, an eighth of it (1 MiB at least) when the host is nearly out,
+ * linear between 512 MiB and 64 MiB free. */
+extern unsigned long host_test_free_kib;
+extern void host_test_press_flush(void);
+static unsigned long press_cap(unsigned long free_kib, unsigned long bytes)
+{
+    host_test_free_kib = free_kib;
+    host_test_press_flush();
+    return ops->host_dirty_cap(bytes);
+}
+static void test_dirty_cap(void)
+{
+    struct lkl_host_cfg off = { 0, 0, 0, 0 };
+    const unsigned long mib = 1ul << 20;
+
+    CHECK(lkl_host_init(&ki, &kabi, &off) == 0);
+    CHECK(ops->host_dirty_cap != NULL);
+    CHECK(press_cap(0, 32 * mib) == 32 * mib);                  /* unknown */
+    CHECK(press_cap(512ul << 10, 32 * mib) == 32 * mib);        /* plenty */
+    CHECK(press_cap(4096ul << 10, 32 * mib) == 32 * mib);
+    CHECK(press_cap(64ul << 10, 32 * mib) == 4 * mib);          /* the floor: an eighth */
+    CHECK(press_cap(1, 32 * mib) == 4 * mib);
+    CHECK(press_cap(288ul << 10, 32 * mib) == 16 * mib);        /* halfway */
+    CHECK(press_cap(64ul << 10, 6 * mib) == 1 * mib);           /* never below 1 MiB ... */
+    CHECK(press_cap(64ul << 10, 512ul << 10) == 512ul << 10);   /* ... nor above what the caller asked for */
+    CHECK(press_cap(100ul << 10, 32 * mib) < press_cap(300ul << 10, 32 * mib));     /* monotone */
+    host_test_free_kib = 0;
+    host_test_press_flush();
+    CHECK(lkl_host_fini() == 0);
+}
+
 /* Spare kthreads and the host-object reserve (host_thread.c / host_obj.c): thread_create and sem/mutex alloc are called by Linux with the CPU lease held and must not wait for the host's
  * allocator.  The pool is off in every other test (host_test_spare_target / host_test_obj_reserve are 0) so their thread counts stay exact; here it keeps 4 parked kthreads. */
 extern lkl_u32 host_test_spare_target, host_test_obj_reserve;
@@ -4253,6 +4284,7 @@ int main(void)
     test_one_host_cpu();
     test_cpu_hook();
     test_pri_remote();
+    test_dirty_cap();
     test_spare_pool();
     test_dead_does_not_survive_reinit();
     test_stacks();

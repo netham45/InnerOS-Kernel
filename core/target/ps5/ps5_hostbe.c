@@ -292,16 +292,15 @@ static int hb_active_get(lkl_u32 *pid, char name[LKL_HOST_NAME_MAX])
 
 /* ---- memory counters --------------------------------------------------------------------------------------------------------------------------------------- */
 
-static int hb_mem_info(struct lkl_host_mem_info *out)
+/* Free pages of every valid VM domain (16 KiB each): the counters the stage's dump_vm_counters reads. */
+static ps5_u64 hb_free_pages(void)
 {
-    typedef int (*avail_fn)(int, ps5_u64 *, ps5_u64, ps5_u64, ps5_u64 *);
-    const avail_fn avail = (avail_fn)(unsigned long)(hb_text + ps5_fw(PS5_FW_PS5_FUNC_DMEM_AVAILABLE));
-    const ps5_u64 end = 0x5000000000ull;
-    ps5_u64 free_pages = 0, dtotal = 0, dlargest = 0;
-    unsigned d, n;
-    struct lkl_host_pool *pd, *pf;
+    ps5_u64 free_pages = 0;
+    unsigned d;
 
-    for (d = 0; d < 12; d++) {                           /* the stage's dump_vm_counters: per-domain free counts (16 KiB pages), valid domains only */
+    if (hb_text == 0)
+        return 0;
+    for (d = 0; d < 12; d++) {
         const ps5_u64 b = hb_text + ps5_fw(PS5_FW_PS5_DATA_VM_COUNTERS) + (ps5_u64)d * ps5_fw(PS5_FW_PS5_OFF_VM_COUNTERS_STRIDE);
         const ps5_u64 dom = hb_text + ps5_fw(PS5_FW_PS5_DATA_VM_DOMAINS) + (ps5_u64)d * ps5_fw(PS5_FW_PS5_OFF_VM_DOMAINS_STRIDE);
 
@@ -309,6 +308,25 @@ static int hb_mem_info(struct lkl_host_mem_info *out)
             continue;
         free_pages += rd32(b + ps5_fw(PS5_FW_PS5_OFF_VM_COUNTERS_FREE));
     }
+    return free_pages;
+}
+
+/* The host's free memory in bytes for the core's own pressure policy (host.c host_op_dirty_cap); 0 = unknown.  Plain loads of the kernel's counters: no lock, never sleeps. */
+unsigned long long lkl_target_host_free_bytes(void)
+{
+    return hb_free_pages() * PAGE16;
+}
+
+static int hb_mem_info(struct lkl_host_mem_info *out)
+{
+    typedef int (*avail_fn)(int, ps5_u64 *, ps5_u64, ps5_u64, ps5_u64 *);
+    const avail_fn avail = (avail_fn)(unsigned long)(hb_text + ps5_fw(PS5_FW_PS5_FUNC_DMEM_AVAILABLE));
+    const ps5_u64 end = 0x5000000000ull;
+    ps5_u64 free_pages, dtotal = 0, dlargest = 0;
+    unsigned n;
+    struct lkl_host_pool *pd, *pf;
+
+    free_pages = hb_free_pages();
     out->page_size = PAGE16;
     out->free_pages = free_pages;
     out->valid = LKL_HOST_MEM_V_FREE;

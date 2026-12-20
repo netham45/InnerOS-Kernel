@@ -318,7 +318,7 @@ int
 lkl_host_life_line(char *buf, unsigned long n)
 {
     struct lkl_host_life l;
-    u64 spare_hit, spare_miss, rsv_hit, rsv_miss;
+    u64 spare_hit, spare_miss, rsv_hit, rsv_miss, free_mib, tight;
     int r;
 
     if (n == 0)
@@ -326,8 +326,9 @@ lkl_host_life_line(char *buf, unsigned long n)
     lkl_host_life_get(&l);
     host_spare_stats(&spare_hit, &spare_miss);
     host_obj_reserve_stats(&rsv_hit, &rsv_miss);
+    host_pressure_stats(&free_mib, &tight);
     r = host_snprintf(buf, n,
-        "host thr=%llu/%llu/%llu stk=%llu/%llu tmr=%llu/%llu/%llu sem=%llu/%llu mtx=%llu/%llu tls=%llu/%llu mem=%llu/%llu thr_retry=%llu sp=%llu/%llu rs=%llu/%llu",
+        "host thr=%llu/%llu/%llu stk=%llu/%llu tmr=%llu/%llu/%llu sem=%llu/%llu mtx=%llu/%llu tls=%llu/%llu mem=%llu/%llu thr_retry=%llu sp=%llu/%llu rs=%llu/%llu fp=%llu/%llu",
         HL_LIVE(l.thr_created, l.thr_exited), HL_LU(l.thr_created), HL_LU(l.thr_failed),
         HL_LIVE(l.stk_created, l.stk_destroyed), HL_LU(l.stk_created),
         HL_LIVE(l.tmr_created, l.tmr_destroyed), HL_LU(l.tmr_created), HL_LU(l.tmr_failed),
@@ -335,6 +336,6 @@ lkl_host_life_line(char *buf, unsigned long n)
         HL_LIVE(l.obj_created[HOST_OBJ_MUTEX], l.obj_destroyed[HOST_OBJ_MUTEX]), HL_LU(l.obj_created[HOST_OBJ_MUTEX]),
         HL_LIVE(l.obj_created[HOST_OBJ_TLSKEY], l.obj_destroyed[HOST_OBJ_TLSKEY]), HL_LU(l.obj_created[HOST_OBJ_TLSKEY]),
         HL_LIVE(l.obj_created[HOST_OBJ_MEM], l.obj_destroyed[HOST_OBJ_MEM]), HL_LU(l.obj_created[HOST_OBJ_MEM]),
-        HL_LU(l.thr_retries), HL_LU(spare_hit), HL_LU(spare_miss), HL_LU(rsv_hit), HL_LU(rsv_miss));
+        HL_LU(l.thr_retries), HL_LU(spare_hit), HL_LU(spare_miss), HL_LU(rsv_hit), HL_LU(rsv_miss), HL_LU(free_mib), HL_LU(tight));
     return r < 0 ? 0 : (int)((unsigned long)r < n ? (unsigned long)r : n - 1);
 }

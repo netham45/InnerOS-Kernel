@@ -222,6 +222,10 @@ static void rec(struct stat_probe *p, uint64_t start, uint64_t lat_ns)
             p->gt100_out++;
     }
     pthread_mutex_unlock(&p->lock);
+    if (lat_ns > 1000000000ull) {       /* when it happened, for lining up with the harness's snapshots (run start = 0) */
+        printf("{\"fixture\":\"stall_probe\",\"event\":\"gap\",\"name\":\"%s\",\"at_ms\":%" PRIu64 ",\"ms\":%" PRIu64 "}\n", p->name, (start - t0_ns) / 1000000, lat_ns / 1000000);
+        fflush(stdout);
+    }
 }
 
 static uint64_t pct_us(const struct stat_probe *p, double q)
@@ -718,10 +722,32 @@ static int run(const char *kind, const char *dev, double secs, unsigned arm_kib,
     return 0;
 }
 
+/* dirty: the guest's current writeback thresholds (pages) from /proc/vmstat: they follow the host's free pages (host op host_dirty_cap) */
+static int dirty(void)
+{
+    FILE *f = fopen("/proc/vmstat", "r");
+    char key[64];
+    unsigned long long v, thr = 0, bg = 0;
+
+    if (f == NULL)
+        { err("vmstat"); return 1; }
+    while (fscanf(f, "%63s %llu", key, &v) == 2) {
+        if (!strcmp(key, "nr_dirty_threshold"))
+            thr = v;
+        else if (!strcmp(key, "nr_dirty_background_threshold"))
+            bg = v;
+    }
+    fclose(f);
+    printf("{\"fixture\":\"stall_probe\",\"event\":\"dirty\",\"thresh_pages\":%llu,\"bg_pages\":%llu}\n", thr, bg);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     char nb[96];
 
+    if (argc >= 2 && !strcmp(argv[1], "dirty"))
+        return dirty();
     if (argc >= 2 && !strcmp(argv[1], "devs"))
         return devs();
     if (argc >= 9 && !strcmp(argv[1], "run")) {

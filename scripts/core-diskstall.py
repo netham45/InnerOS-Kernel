@@ -14,6 +14,7 @@ disk).  The verdict is the longest latency of each probe whose operation STARTED
 NOT console evidence: the tier is a VM and its disk is a file on the VM's disk; the model reproduces the SHAPE of the console's stall, not Sony's BFS.
 """
 import importlib.util
+import base64
 import json
 import os
 from pathlib import Path
@@ -41,6 +42,8 @@ SCEN = os.environ.get('DISKSTALL_SCEN', 'fs,swap').split(',')
 PROBES = os.environ.get('DISKSTALL_PROBES', '')                # comma list of probe names (default all) and the token `nowbt` (blk-wbt off on the modelled disk)
 WB_KIB = os.environ.get('DISKSTALL_WB_KIB', '4096')       # the PS5's write-back ring (root 4 MiB, swap 32 MiB); 0 = the FreeBSD tier's write-through
 LOGS_EVERY = int(os.environ.get('DISKSTALL_LOGS_EVERY', '6'))        # the harness reads the core log and the console every N polls of the probe (0.5 s each)
+SAMPLER_ON = os.environ.get('DISKSTALL_SAMPLER', '0') == '1'            # a 5 Hz sampler of the core's host threads inside the FreeBSD VM; the samples inside every >= 1.5 s gap the probes report are kept
+PROCSTAT = False
 SNAP = os.environ.get('DISKSTALL_SNAP', '1') == '1'                # lease and host-thread snapshots while the probe runs
 POOL_OFF = os.environ.get('DISKSTALL_POOL_OFF', '0') == '1'   # the "before" of the A/B: no spare kthreads, no object reserve (test blobs only)
 ARM_KIB = 1048576                  # 1 GiB: the doorbell reads of the probe
@@ -80,6 +83,65 @@ class Diskstall(bp.Blkprobe):
             time.sleep(0.2)
         self.assert_no_helpers('process-tree-before')
 
+    SAMPLER = r"""rm -f /tmp/ps.stop
+exec >> /tmp/ps.log 2>&1
+while [ ! -f /tmp/ps.stop ]; do
+ echo "T $(date +%s.%N | cut -c1-14)"
+ ps -axH -o tid,state,wchan,pri,comm 2>/dev/null | grep ' lkl'
+ sleep 0.2
+done
+"""
+
+    def sampler_start(self):
+        """A shell loop in the FreeBSD VM sampling the core's host threads (ps: state, wait channel, priority) five times a second into /tmp/ps.log: no ctl op, no lease."""
+        b64 = base64.b64encode(self.SAMPLER.encode()).decode()
+        self.run('ds-sampler-start', f'rm -f /tmp/ps.log /tmp/ps.stop; echo {b64} | b64decode -r > /tmp/ps.sh; daemon -f sh /tmp/ps.sh', limit=30, required=False)
+        row = self.run('ds-sampler-clock', 'date +%s.%N', limit=30, required=False)
+        return float((row.get('stdout') or '0').split()[0])
+
+    def sampler_extract(self, t0, gaps):
+        """The samples inside each long gap the probes reported (probe-relative ms, +/- 1.5 s for the spawn offset), and stop the sampler."""
+        out = []
+        for g in gaps[:4]:
+            a, b = t0 + g['at_ms'] / 1000.0 - 1.5, t0 + (g['at_ms'] + g['ms']) / 1000.0 + 1.5
+            row = self.run('ds-sampler-extract', f"awk -v a={a:.1f} -v b={b:.1f} '/^T /{{p=($2>=a&&$2<=b)}} p' /tmp/ps.log | head -c 400000", limit=60, required=False)
+            out.append(dict(gap=g, text=row.get('stdout', '')))
+        self.run('ds-sampler-stop', 'touch /tmp/ps.stop', limit=30, required=False)
+        return out
+
+    def long_wait(self, step, pid, seconds):
+        # as core-blkprobe's, plus the CPU lease of every CPU once a second while a `run` probe is on (who holds each token, for how long, in what host operation)
+        deadline = time.monotonic() + seconds
+        t0 = time.monotonic()
+        self.snaps = []
+        self.polls = 0
+        while True:
+            self.polls += 1
+            if self.polls % LOGS_EVERY == 0:
+                self.logs(step + '-console')
+            rows = self.control(step, 'wait', '--nohang', str(pid))
+            row = next((v for v in reversed(rows) if v.get('operation') == 'wait'), None)
+            self.check(step + '-result', row is not None, rows, blocked=True)
+            if row.get('pid') != 0:
+                self.logs(step + '-final-console')
+                return row
+            if '-run-' in step and SNAP:
+                at = round(time.monotonic() - t0, 1)
+                try:
+                    if PROCSTAT:                                    # outside the core: the host kernel's view of its threads, no ctl op, no lease
+                        row = self.run(step + '-ps', 'procstat -kka 2>&1 | grep -i lkl | cut -c1-170', limit=60, required=False)
+                        self.snaps.append((at, [], '', row.get('stdout', '')[:60000]))
+                    else:
+                        snap = self.control(step + '-lease', 'snapshot', 'lease', '--cpus')
+                        thr = self.control(step + '-thr', 'snapshot', 'core', '--threads')
+                        self.snaps.append((at, [r for r in snap if r.get('operation') != 'result'][:3], json.dumps(thr)[:30000], ''))
+                except Exception as exc:                           # a wedged lease refuses the snapshot (EBUSY after the ctl budget): that is the evidence
+                    self.snaps.append((at, str(exc)[:300], '', ''))
+            if time.monotonic() >= deadline:
+                self.check('linux-pid1-ready', False, 'PID 1 readiness marker missing: ' + console[-4000:], blocked=True)
+            time.sleep(0.2)
+        self.assert_no_helpers('process-tree-before')
+
     def long_wait(self, step, pid, seconds):
         # as core-blkprobe's, plus the CPU lease of every CPU once a second while a `run` probe is on (who holds each token, for how long, in what host operation)
         deadline = time.monotonic() + seconds
@@ -101,7 +163,8 @@ class Diskstall(bp.Blkprobe):
                 try:
                     snap = self.control(step + '-lease', 'snapshot', 'lease', '--cpus')
                     thr = self.control(step + '-thr', 'snapshot', 'core', '--threads')
-                    self.snaps.append((at, [r for r in snap if r.get('operation') != 'result'][:3], json.dumps(thr)[:30000]))
+                    ps = self.run(step + '-ps', 'procstat -kka 2>&1 | grep -i lkl | cut -c1-170', limit=400, required=False) if PROCSTAT else ''
+                    self.snaps.append((at, [r for r in snap if r.get('operation') != 'result'][:3], json.dumps(thr)[:30000], ps))
                 except Exception as exc:                           # a wedged lease refuses the snapshot (EBUSY after the ctl budget): that is the evidence
                     self.snaps.append((at, str(exc)[:300], ''))
             if time.monotonic() >= deadline:
@@ -145,14 +208,19 @@ def matrix(q):
 
     def scenario(scen):
         def run():
+            row, out = q.probe('dirty-' + scen, 'dirty', seconds=60)
+            q.emit(dict(kind='diskstall-dirty', scenario=scen, dirty=lines(out, 'dirty')))
+            t_sampler = q.sampler_start() if SAMPLER_ON else 0
             row, out = q.probe('run-' + scen, 'run', scen, nodes[scen], str(SECS), str(ARM_KIB), str(AFTER_MS), str(STALL_MS), str(PERIOD_MS), PROBES, seconds=int(SECS) + 400)
             probes, load = lines(out, 'probe'), lines(out, 'load')
+            if SAMPLER_ON:
+                q.emit(dict(kind='diskstall-freeze', scenario=scen, t0=t_sampler, samples=q.sampler_extract(t_sampler, [g for g in lines(out, 'gap') if g['ms'] >= 1500])))
             q.emit(dict(kind='diskstall-lease', scenario=scen, snaps=q.snaps))
-            q.emit(dict(kind='diskstall-run', scenario=scen, status=row.get('status'), probes=probes, load=load[-1] if load else None, errors=lines(out, 'error'), notes=lines(out, 'note')))
+            q.emit(dict(kind='diskstall-run', scenario=scen, status=row.get('status'), probes=probes, load=load[-1] if load else None, errors=lines(out, 'error'), notes=lines(out, 'note'), gaps=lines(out, 'gap')))
             log = q.logs(f'ds-{scen}-log')                 # before any check: a failed check raises
             q.emit(dict(kind='diskstall-model', scenario=scen, lines=[line[:200] for line in log.splitlines() if 'test stall model' in line][-12:], hung_reports=sum('blocked for more than' in line for line in log.splitlines()),
                         wrec=[line[:230] for line in log.splitlines() if 'wrec slow' in line][:24], lease=[line[:230] for line in log.splitlines() if 'lease' in line.lower() and ('trip' in line or 'long' in line)][:8],
-                        hung=hung_blocks(log)))
+                        hung=hung_blocks(log), trim=[line[:200] for line in log.splitlines() if 'trim cap_mib' in line][-6:], life=[line[:400] for line in log.splitlines() if 'host thr=' in line][-1:]))
             q.check(f'ds-{scen}-completed', row.get('status') == 0 and bool(load) and bool(probes), dict(status=row.get('status'), out=out[-600:]))
             bad = [line for line in log.splitlines() if bp.BAD_KERNEL.search(line)]
             q.check(f'ds-{scen}-kernel-log-clean', not bad, bad[:12])

@@ -4020,6 +4020,7 @@ int main(void)
     t_swap_dirty_trim();
     t_swap_dirty_trim_error();
     t_root_trimmed();
+    t_trim_follows_host_free_pages();
     t_bfs_failed_batch();
     t_bfs_group_commit();
     t_read_cache();

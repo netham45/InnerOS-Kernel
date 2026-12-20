@@ -109,6 +109,7 @@ struct handle_rec {
     void *handle;
 };
 
+#define PROC_SPARES 8u                  /* pre-forked stopped children kept ready (proc_core.c spare_*): process creation takes one instead of waiting in fork1 for host pages */
 #define PROC_EXITED_MAX 256u            /* reaped-but-unWAITed spawn children kept (oldest dropped): see proc_launcher_drain */
 
 struct proc_global {
@@ -155,6 +156,15 @@ struct proc_global {
     lkl_u32 drain_req;                  /* atomic: the lkl-handle kthread must reap the launcher's zombies (proc_launcher_drain) */
     struct { lkl_s32 pid, status; } exited[PROC_EXITED_MAX];   /* launcher children already reaped, not yet WAITed (g.lock) */
     lkl_u32 exited_head, exited_n;      /* oldest entry, count */
+    /* Pre-forked children (docs/PS5_DISK_STALL.md): fork1 results that no endpoint owns yet, parked RFSTOPPED, made by the lkl-fork kthread and taken by do_fork.  g.lock unless noted. */
+    void   *spare_p[PROC_SPARES];       /* struct proc * of each parked child */
+    lkl_u32 nspare;
+    lkl_u32 spare_closed;               /* fini / dead sweep: no new spare is parked, the parked ones are disposed */
+    lkl_u32 nstray;                     /* children disposed (made to exit) and not yet reaped: the reaper waits for them like for a live process */
+    lkl_u32 signals_ready;              /* atomic: the kproc catches signals (spawn_main did it once), fork1 may run on any kproc thread */
+    void   *fork_sem, *fork_gate;       /* wake the lkl-fork kthread / one fork1 at a time (the PASID table is read by fork1 and given back before the next) */
+    lkl_thread_t fork_tid;
+    lkl_u64 spare_hit, spare_miss, spare_made, spare_disposed;      /* atomics */
     struct lkl_proc_stats st;
 };
 extern struct proc_global proc_g VEC_HIDDEN;

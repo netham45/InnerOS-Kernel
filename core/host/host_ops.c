@@ -239,6 +239,7 @@ struct lkl_host_operations lkl_core_host_ops = {
     .time = host_op_time,
     .wall_time = host_op_wall_time,
     .random_bytes = host_op_random_bytes,
+    .host_dirty_cap = host_op_dirty_cap,
 
     .timer_alloc = host_op_timer_alloc,
     .timer_set_oneshot = host_op_timer_set_oneshot,

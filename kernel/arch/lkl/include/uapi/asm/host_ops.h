@@ -579,6 +579,17 @@ struct lkl_host_operations {
 	 * from bootmem_init() after RAM is mapped; 0 or no op = RAM end + 8 MiB.
 	 */
 	unsigned long (*vmalloc_base)(unsigned long ram_end);
+
+	/*
+	 * Optional: the host's free pages bound how much dirty data the guest
+	 * may hold.  Takes the limit the guest would use (bytes) and returns the
+	 * limit to use now: @bytes while the host has plenty of free memory,
+	 * less as it runs out (every dirty byte the guest writes out sits in the
+	 * host's own buffer cache until its filesystem writes it, and a host
+	 * with no free pages sleeps every call the core makes in vm_wait).
+	 * Never sleeps, cheap enough to call from balance_dirty_pages().
+	 */
+	unsigned long (*host_dirty_cap)(unsigned long bytes);
 #if defined(LKL_PF) && LKL_PF
 	/* In-image PS5 profiling callbacks; both sides are built with LKL_PF. */
 	__UINT64_TYPE__ (*pf_now_ns)(void);

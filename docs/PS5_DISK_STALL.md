@@ -97,12 +97,47 @@ copy-out, still a transient 64 KiB `getblk` buffer per read); writes ignore it a
 with dirty root buffers, free pages ran out (`vmwait` at 330-354 s), and every host call then slept in `nsid1_wa`, `a53iowcm`, `BfsGrabF`, `BfsClSs2`, `getblk`.  `file_trim_dirty` now covers every writable disk
 (`dev_blk_file.c`; host test `t_root_trimmed`, mutant "root never trimmed" fails it): at most 32 MiB of host-dirty root data between syncs.  Writes cannot bypass the cache on this BFS.
 
+### Host free pages bound the dirty limits (host op `host_dirty_cap`)
+
+The core reads the console's free memory itself: `core/target/ps5/ps5_hostbe.c` `hb_free_pages` sums the free-page counter of every valid VM domain (the same counters `LKL_CTL_HOST_MEM` reports, 16 KiB pages;
+plain loads, no lock, never sleeps), exported as `lkl_target_host_free_bytes`.  `core/host/host.c` `host_op_dirty_cap(bytes)` (a host op, `lkl_host_operations.host_dirty_cap`) turns it into a limit: unchanged at
+512 MiB free or more, or when the count is unknown (FreeBSD tier); shrinking linearly to an eighth (never below 1 MiB, never above the caller's own figure) at 64 MiB free and under.  The count is cached for
+100 ms.  Two callers:
+
+* the guest: `kernel/mm/page-writeback.c` `domain_dirty_limits` applies it to `vm_dirty_bytes` and `dirty_background_bytes` (32 MiB / 8 MiB by default, or the sysctl values), so `nr_dirty_threshold` falls as the
+  console's free pages fall and the guest throttles its writers earlier;
+* the core: `dev_blk_file.c` `file_trim_dirty` scales the host-dirty trim line (32 MiB, every writable disk) the same way, so BFS holds fewer dirty buffers when pages are scarce.
+
+Tested: host test `test_dirty_cap` (`tests/core_host_ops_host.c`: unknown / plenty / floor / halfway / 1 MiB floor / monotone), `t_trim_follows_host_free_pages` (`dev_blk_trim_host.inc`: with the op reporting an eighth the
+same writes trim four times instead of once), and in the VM with the test option `host_free_kib` (the count the host reports): `nr_dirty_threshold` 8192 pages (32 MiB) with no option (`pressA0`) and 1024 pages
+(4 MiB, background 256) with `host_free_kib=65536` (`pressA1`); the trail line carries `fp=<free MiB>/<limits tightened>`.  The cost is throughput under writers: the same 60 s fs load wrote 89.7 GB at 32 MiB and
+21.0 GB at 4 MiB.  [INFERENCE] The real counters are read only on the PS5: `hb_free_pages` is the stage's `dump_vm_counters` code moved into a function, nothing in the VM exercises it.
+
+### Process creation: pre-forked children (`core/proc/proc_core.c`)
+
+A guest `fork` / `clone` of a new process waited for `lkl-spawn`'s `fork1` (kstack, vmspace, pmap pages) and so, in a famine, for the host's pages: the stranded `init` / `systemd` / `sh` of session 62.
+Now `lkl-fork` (a kthread of the kproc) keeps `PROC_SPARES` (8) RFSTOPPED children parked (`fork_stopped_child`: fork1, PASID given back, credentials set, nothing else), and `do_fork` takes one
+(`spare_take`; a miss forks as before).  `lkl-fork` and a missing `do_fork` call `fork1` one at a time (`fork_gate`: the PASID table is read by fork1 and returned before the next).  Parking starts once the
+kproc catches signals (the first creation).  A parked child is not a live process (`live` does not count it, nothing lists it).
+
+Disposal: `spare_drain` (first thing in `lkl_proc_fini` and in `proc_dead_sweep`) closes parking and `spare_dispose`s every parked child: it gets `spare_exit` as its fork handler and a run-queue slot, so it
+runs `exit1` as the plain FreeBSD process it still is, and `nstray` makes `lkl-reap` (and `proc_fini`, `proc_dead_sweep`'s reaper check) wait for the zombie, which the reaper frees without a live record.
+The assignment named a leak of stopped children in `spawn_fail`; there is none: every failure after `fork1` returns is a child that is already gone or not the unborn state `fork1` hands over
+(`pinned != p2`, `td_state != 0`), and `lkl_endpoint_start`'s own failure runs `exit1`; `spare_dispose` declines the same cases.
+
+Tests (host, `core/proc/test`, 11.4 and 14.4 layouts, `LKL_CORE_TEST` 0 and 1, ASan+UBSan, `--native-vm-retry`): `t_prefork` - two parked, fork1 asleep (the model of a famine), two guest forks are served and
+`fork1` is not reached by them, the pool refills when fork1 returns, `lkl_proc_fini` disposes the parked ones and every child the kproc made is reaped.  Every other test runs with `proc_test_spares = 0`.
+VM (`blk_stall_famine=2`: only page-sized allocations, kthread creation and `fork1` wait for the window; `diskstall-forkB1` pool on vs `forkB0` `proc_spares=0`, ext4 disk stalled 8 s x3): the probes that do not
+create processes (timer, alloc, thread, tmpfs, rootrd, otherfs) are unaffected in both (max in window < 75 ms); `fork` completed 218 times in the windows against 137 and `exec` 45 against 28, with one fork /
+exec held 7.6 s against two.  The pool buys the first few creations of a stall, no more: once the parked children are used `fork1` sleeps with the host.  Thread creation (`proc_new_thread`) is not covered.
+Production has no switch (AGENTS.md: fixes are unconditional); `proc_spares=0` exists in test blobs only.
+
 ## 5. Not solved here
 
-* The host page famine itself.  When Sony's free pages are gone every host call (read, write, fsync) of the core sleeps in `vm_wait` until the page daemon catches up, and the core cannot make a page.
-  The guest can be kept out of it only by leaving the host headroom (a smaller guest, a balloon that follows the host's free pages: docs/PS5_MEMORY_PRESSURE_NOTE.md item 3, not built).
-* Process creation under a famine: the native endpoint of a new process (`lkl-spawn` -> `fork1`, the vmspace) still waits for the host's pages; the parent waits for it (the stranded `init` / `systemd` /
-  `sh` of session 62).  Only the creator waits, but systemd is the creator of everything.  A pool of pre-forked endpoints would remove it; it is a larger change to `core/proc`.
+* The host page famine itself.  When Sony's free pages are gone every host call (read, write, fsync) of the core sleeps in `vm_wait` until the page daemon catches up, and the core cannot make a page.  The
+  dirty limits above keep the guest from causing it with writes; a guest that fills the host some other way (RAM it holds, the GPU) is not bounded by them, and the balloon (`dev_balloon.c`) lends donated RAM
+  to the GPU owner, it does not return pages to Sony's pool.
+* Thread creation under a famine: `proc_new_thread` -> `kern_thr_new` makes the thread in the creator's own FreeBSD process, so a parked spare cannot serve it.
 
 ## 6. Console check (next run)
 
