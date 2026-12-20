@@ -267,6 +267,23 @@ static bool balloon_uncounts_pages(struct virtio_balloon *vb)
 	return !vb->gtt && !virtio_has_feature(vb->vdev, VIRTIO_BALLOON_F_DEFLATE_ON_OOM);
 }
 
+/* GTT mode takes what the host asks for by reclaiming, with no OOM kill of its own, but it must not take the guest to its watermark: a guest left with MemFree at the min watermark and
+ * nothing above order 1 (buddyinfo "7208 3539 0 0 0 ...") fails the next order-3 GFP_KERNEL allocation of any task and the OOM killer takes a process (SotTR: Steam, with 13.7 GiB of swap free).
+ * So an inflation stops where MemAvailable would fall under the guest's headroom, the larger of LKL_GTT_FLOOR_MIN_PAGES (384 MiB) and LKL_GTT_FLOOR_PCT percent of RAM (the core's starved floor,
+ * core/dev/dev_balloon.c BALLOON_STARVED_FLOOR_*): the host keeps the target, resumes when the guest has room, and the GPU waits or spills instead.  `pages` is the chunk about to be taken. */
+#define LKL_GTT_FLOOR_PCT		10
+#define LKL_GTT_FLOOR_MIN_PAGES		((384UL << 20) >> PAGE_SHIFT)
+static bool lkl_gtt_headroom(struct virtio_balloon *vb, unsigned long pages)
+{
+	unsigned long floor = totalram_pages() / 100 * LKL_GTT_FLOOR_PCT;
+
+	if (!vb->gtt)
+		return true;
+	if (floor < LKL_GTT_FLOOR_MIN_PAGES)
+		floor = LKL_GTT_FLOOR_MIN_PAGES;
+	return si_mem_available() > floor + pages;
+}
+
 static unsigned int fill_balloon(struct virtio_balloon *vb, size_t num)
 {
 	unsigned int num_allocated_pages;
@@ -283,6 +300,7 @@ static unsigned int fill_balloon(struct virtio_balloon *vb, size_t num)
 	while (virtio_has_feature(vb->vdev, VIRTIO_BALLOON_F_LKL_RUNS) &&
 	       VIRTIO_BALLOON_PAGES_PER_PAGE == 1 &&
 	       num - num_pfns >= LKL_BALLOON_BLOCK_PAGES &&
+	       lkl_gtt_headroom(vb, LKL_BALLOON_BLOCK_PAGES) &&
 	       time_after_eq(jiffies, vb->block_retry)) {
 		struct page *block = alloc_pages(GFP_HIGHUSER_MOVABLE | __GFP_NOMEMALLOC |
 						 __GFP_NORETRY | __GFP_NOWARN,
@@ -302,7 +320,8 @@ static unsigned int fill_balloon(struct virtio_balloon *vb, size_t num)
 	/* GTT mode: aligned 16 KiB groups, reclaiming (swap, page cache) when memory is short.  What cannot be had as a group is taken as single pages below.  How much the guest can spare is the host's
 	 * call (the core paces a STARVED target by MemAvailable + free swap, reported in the stats below): this loop only takes what it is asked for. */
 	while (vb->gtt && VIRTIO_BALLOON_PAGES_PER_PAGE == 1 &&
-	       num - num_pfns >= LKL_BALLOON_GROUP_PAGES) {
+	       num - num_pfns >= LKL_BALLOON_GROUP_PAGES &&
+	       lkl_gtt_headroom(vb, LKL_BALLOON_GROUP_PAGES)) {
 		struct page *group = alloc_pages(GFP_HIGHUSER_MOVABLE | __GFP_NOMEMALLOC |
 						 __GFP_RETRY_MAYFAIL | __GFP_NOWARN,
 						 LKL_BALLOON_GROUP_ORDER);
@@ -318,6 +337,11 @@ static unsigned int fill_balloon(struct virtio_balloon *vb, size_t num)
 
 	for (; num_pfns < num;
 	     num_pfns += VIRTIO_BALLOON_PAGES_PER_PAGE) {
+		if (vb->gtt && !lkl_gtt_headroom(vb, 1)) {
+			dev_info_ratelimited(&vb->vdev->dev, "GTT inflation stops at the guest's headroom (MemAvailable %lu pages)\n", si_mem_available());
+			msleep(200);
+			break;
+		}
 		struct page *page = vb->gtt ?
 			alloc_page(GFP_HIGHUSER_MOVABLE | __GFP_NOMEMALLOC | __GFP_RETRY_MAYFAIL | __GFP_NOWARN) :
 			balloon_page_alloc();

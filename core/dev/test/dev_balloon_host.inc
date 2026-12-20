@@ -402,6 +402,24 @@ static void g_stats(struct drv *d, int *posted, uint64_t total, uint64_t avail, 
     drv_notify(d, 2);
     (*posted)++;
 }
+/* The same snapshot with the vendor free-swap statistic (tag 17) added. */
+static void g_stats_swap(struct drv *d, int *posted, uint64_t total, uint64_t avail, uint64_t swapfree)
+{
+    uint8_t *s = arena_alloc(70);
+    const uint16_t tags[7] = { 0, 1, 5, 6, 10, 11, 17 };
+    const uint64_t vals[7] = { 0, 0, total, avail, 0, 0, swapfree };
+    void *v[1] = { s };
+    uint32_t len[1] = { 70 };
+
+    for (int i = 0; i < 7; i++) {
+        memcpy(s + i * 10, &tags[i], 2);
+        memcpy(s + i * 10 + 2, &vals[i], 8);
+    }
+    CHECK(*posted == 0 || drv_wait_used(d, 2, *posted, 3000));
+    drv_submit(d, 2, 1, v, len, 0);
+    drv_notify(d, 2);
+    (*posted)++;
+}
 static long g_ms(void)
 {
     struct timespec t;
@@ -750,16 +768,22 @@ static void t_balloon_starved(void)
     CHECK_EQ(eff, 0);                                                         /* a plain raise is refused */
     CHECK_EQ(s_target(&d, 512, 0, &eff), 0);
     CHECK_EQ(eff, 0);
-    /* The guest has nothing to give: MemAvailable 100 MiB of 4 GiB is under the starved floor (5 % = 204 MiB), so the starved raise gets through none of it (the guest keeps its own free memory: no process is lost). */
+    /* The guest has nothing to give: MemAvailable 100 MiB of 4 GiB is under the starved floor (10 % = 409 MiB), so the starved raise gets through none of it (the guest keeps its own free memory: no process is lost). */
     g_stats(&d, &posted, 4 * GIB, 100 * MIB_, 16 * 4096, 1 * MIB_, 3);
     usleep(150000);
     CHECK_EQ(s_target(&d, 4000, LKL_BALLOON_F_STARVED, &eff), 0);
     CHECK_EQ(eff, 0);
-    /* 3.2 MiB above the floor (5 % of 4 GiB = 204.8 MiB): the raise is limited to what the guest can give now, 819 pages. */
-    g_stats(&d, &posted, 4 * GIB, 208 * MIB_, 16 * 4096, 1 * MIB_, 3);
+    /* Free swap is not memory the balloon may take: 12 GiB of free swap with 100 MiB available is still no room (the SotTR OOM: Steam was killed by an order-3 allocation while 13 GiB of swap was free and the
+     * balloon kept inflating into a guest at its watermark; swapping out takes time the guest's own allocations do not have). */
+    g_stats_swap(&d, &posted, 4 * GIB, 100 * MIB_, 12 * GIB);
     usleep(150000);
     CHECK_EQ(s_target(&d, 4000, LKL_BALLOON_F_STARVED, &eff), 0);
-    CHECK_EQ(eff, 819);
+    CHECK_EQ(eff, 0);
+    /* 3.4 MiB above the floor (10 % of 4 GiB = 409.6 MiB): the raise is limited to what the guest can give now, 870 pages (under the starved cap of 1228). */
+    g_stats(&d, &posted, 4 * GIB, 413 * MIB_, 16 * 4096, 1 * MIB_, 3);
+    usleep(150000);
+    CHECK_EQ(s_target(&d, 4000, LKL_BALLOON_F_STARVED, &eff), 0);
+    CHECK_EQ(eff, 870);
     /* The guest frees memory (its reclaim): the worker raises toward what the GPU asked for, up to the starved cap (60 % of 2048 frames, not 25 %), with no new TARGET. */
     g_stats(&d, &posted, 4 * GIB, 1 * GIB, 16 * 4096, 1 * MIB_, 3);
     CHECK(g_wait_target(&d, 1228, 2500));

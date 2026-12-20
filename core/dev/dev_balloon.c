@@ -21,11 +21,13 @@ extern int lkl_printf(const char *fmt, ...);
 #define BALLOON_S_ALLOC_STALL 11u  /* direct-reclaim stalls (a count) */
 #define BALLOON_S_REFAULT    16u  /* vendor (kernel/drivers/virtio/virtio_balloon.c): page-cache refaults, a page count */
 #define BALLOON_S_SWAPFREE   17u  /* vendor: free swap, bytes.  What the guest can give without losing a process is MemAvailable (free + page cache) plus the swap its anonymous memory can go to */
-/* While the GPU is starved the guest's protections yield, but not past losing a process: the balloon may take what the guest can give (MemAvailable + free swap) down to this floor, the larger of
+/* While the GPU is starved the guest's protections yield, but not past losing a process: the balloon may take what the guest can give (MemAvailable) down to this floor, the larger of
  * BALLOON_STARVED_FLOOR_MIN_BYTES and BALLOON_STARVED_FLOOR_PCT percent of MemTotal.  A target above that is paced (the worker raises toward it as the guest reclaims); an inflation that reaches it
- * pauses where it is.  Without this a policy asking for a gigabyte of a guest that had 200 MiB to give ate every free page and the OOM killer took the workload (VM end-to-end test). */
-#define BALLOON_STARVED_FLOOR_PCT 5u
-#define BALLOON_STARVED_FLOOR_MIN_BYTES (64ull << 20)
+ * pauses where it is.  Without this a policy asking for a gigabyte of a guest that had 200 MiB to give ate every free page and the OOM killer took the workload (VM end-to-end test).  The floor was 5 % / 64 MiB
+ * and counted free swap as room: SotTR on a 4.7 GiB guest was inflated down to MemAvailable 277 MiB and Steam was OOM-killed (order-3 allocation, 13.7 GiB of swap free).  10 % / 384 MiB keeps the
+ * watermarks and the high-order blocks the guest's own kernel allocations need. */
+#define BALLOON_STARVED_FLOOR_PCT 10u
+#define BALLOON_STARVED_FLOOR_MIN_BYTES (384ull << 20)
 /* Guest protection (docs/PS5_GPU_BALLOON.md): the guest always wins.  The balloon holds at most BALLOON_MAX_PCT percent of guest RAM.  The guest is "short of
  * memory" when MemAvailable is under the larger of BALLOON_AVAIL_MIN_BYTES and BALLOON_AVAIL_PCT percent of MemTotal; it keeps a guard above that (the larger of
  * BALLOON_GUARD_MIN_BYTES and BALLOON_GUARD_PCT percent) that no raise may eat into. */
@@ -256,22 +258,21 @@ static u64 balloon_raise_limit_locked(const struct dev_balloon *b)
     return (u64)actual + (avail - balloon_guard_bytes(total)) / 2 / 4096u;
 }
 
-/* What the guest can give right now, in bytes above the starved floor: MemAvailable plus free swap, minus the floor.  0 when there is none; *known = 0 without a snapshot (no limit applies: the driver
- * is not up, or the host test posts none). */
+/* What the guest can give right now, in bytes above the starved floor: MemAvailable minus the floor.  0 when there is none; *known = 0 without a snapshot (no limit applies: the driver is not up, or the host
+ * test posts none).  Free swap is NOT counted: the guest can only move anonymous memory out as fast as its swap disk takes it, and the balloon takes the pages as they are freed, which leaves the guest at its
+ * min watermark with no free blocks above order 1 (the SotTR OOM report: order-3 GFP_KERNEL failed with 13 GiB of swap free and Steam was killed). */
 static u64 balloon_starved_room_locked(const struct dev_balloon *b, int *known)
 {
-    u64 avail, total, swap = 0, floor, give;
+    u64 avail, total, floor;
 
     *known = 0;
     if (!balloon_stat_get(b, BALLOON_S_MEMTOT, &total) || !balloon_stat_get(b, BALLOON_S_AVAIL, &avail))
         return 0;
     *known = 1;
-    (void)balloon_stat_get(b, BALLOON_S_SWAPFREE, &swap);
     floor = total / 100u * BALLOON_STARVED_FLOOR_PCT;
     if (floor < BALLOON_STARVED_FLOOR_MIN_BYTES)
         floor = BALLOON_STARVED_FLOOR_MIN_BYTES;
-    give = avail + swap;
-    return give > floor ? give - floor : 0;
+    return avail > floor ? avail - floor : 0;
 }
 
 /* The largest target a STARVED raise may reach now: what the guest holds plus what it can give.  A stale snapshot (none flow while the balloon is empty and idle) allows one probing step, as the plain
