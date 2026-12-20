@@ -117,6 +117,40 @@ void ps5_hostfs_bind(const struct ps5_bases *b)
 
 static long td_rv0(void *td) { return *(volatile long *)((char *)td + kab->thread_td_retval); }
 
+/* A failing call of the file tree, to the core log (read by the collector as "ps5: hostfs: ..."): the stage, Sony's errno (or the value that made it fail) and the kernel path, so the
+ * first failure of each kind is attributable.  Not found (2) is routine and silent; each (stage, value, path) is written once and at most NOTE_MAX lines in all, so a listing that fails
+ * repeatedly cannot flood the ring.  No lock of the core or of Sony's is held by the calls that reach it (the host call runs sleepable on the caller's thread). */
+extern int lkl_printf(const char *fmt, ...);
+#define NOTE_MAX 48
+static u64 note_seen[NOTE_MAX];
+static u32 note_n, note_lock;
+
+static void hf_note(const char *stage, int e, const char *path)
+{
+    u64 h = 14695981039346656037ull ^ (u64)(unsigned)e;
+    u32 i;
+    int fresh = 1;
+
+    if (e == E_NOENT)
+        return;
+    for (i = 0; stage[i]; i++)
+        h = (h ^ (u8)stage[i]) * 1099511628211ull;
+    for (i = 0; path[i]; i++)
+        h = (h ^ (u8)path[i]) * 1099511628211ull;
+    while (__atomic_exchange_n(&note_lock, 1, __ATOMIC_ACQUIRE))
+        ;
+    for (i = 0; i < note_n; i++)
+        if (note_seen[i] == h)
+            fresh = 0;
+    if (fresh && note_n < NOTE_MAX)
+        note_seen[note_n++] = h;
+    else
+        fresh = 0;
+    __atomic_store_n(&note_lock, 0, __ATOMIC_RELEASE);
+    if (fresh)
+        lkl_printf("ps5: hostfs: %s: %d, path %s\n", stage, e, path);
+}
+
 /* ---- the file tree ---------------------------------------------------------------------------------------------------------------------------------------- */
 
 struct fb_stat11 {                              /* struct stat of FreeBSD 11 / Sony's kernel, 120 bytes */
@@ -145,8 +179,10 @@ static int hf_stat(void *td, const char *path, struct lkl_hfs_stat *o)
         return E_NOSYS;
     lkl_zero(&sb, sizeof(sb));
     e = raw.statat(td, FB_AT_SYMLINK_NOFOLLOW, FB_AT_FDCWD, path, FB_UIO_SYS, &sb, NULL);
-    if (e)
+    if (e) {
+        hf_note("statat", e, path);
         return e;
+    }
     lkl_zero(o, sizeof(*o));
     o->ino = sb.st_ino;
     o->size = (u64)sb.st_size;
@@ -186,6 +222,9 @@ static int hf_oflags(u32 f)
 static int hf_open_fd(void *td, const char *path, int fl, int mode, int *fdp)
 {
     int e = lki->kern_openat(td, FB_AT_FDCWD, path, FB_UIO_SYS, fl, mode);
+
+    if (e)
+        hf_note("openat", e, path);
 
     if (e == 0)
         *fdp = (int)td_rv0(td);
@@ -338,8 +377,12 @@ static int hf_readdir(void *td, const char *path, u64 first, void *out, u32 len,
     }
     lki->free(buf, lki->m_lkl);
     (void)lki->kern_close(td, fd);
-    if (e == 0 && n == 0 && full)
+    if (e == 0 && n == 0 && full) {
+        hf_note("readdir: first entry does not fit the caller's buffer, len", (int)len, path);
         return E_INVAL;
+    }
+    if (e)
+        hf_note("readdir: getdirentries", e, path);
     *count = n;
     *used = off;
     return e;
@@ -362,11 +405,14 @@ static int hf_readlink(void *td, const char *path, char *buf, u32 len, u32 *outl
     lkl_zero(nd, ND_BYTES);
     raw.ndinit_all(nd, 0 /* LOOKUP */, (long)raw.nd_flags, FB_UIO_SYS, path, FB_AT_FDCWD, NULL, NULL, td);
     e = raw.namei(nd);
-    if (e)
+    if (e) {
+        hf_note("readlink: namei", e, path);
         return e;                               /* namei released everything on failure, as in sys_readlink */
+    }
     raw.ndfree(nd, FB_NDF_ONLY_PNBUF);
     vp = *(void **)(nd + raw.off_nivp);
     if (*(u32 *)((char *)vp + raw.off_vtype) != raw.vlnk) {
+        hf_note("readlink: not a symlink, v_type", (int)*(u32 *)((char *)vp + raw.off_vtype), path);
         e = E_INVAL;
     } else {
         iov.base = buf;
