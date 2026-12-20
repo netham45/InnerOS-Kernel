@@ -57,7 +57,7 @@ sequential `read()` is latency-bound: 91 / 241 MB/s at 32 / 128 KiB.  Host test:
 The sampling profiler (pf) shows a thread's CPU and `sysprof` sums every thread's syscalls, so the log could not say where ONE guest thread (the HL2 main thread, ~70 % of its load time unattributed) blocks.
 `core/vec/vec_wrec.h` + `core/entry/wrec.c` add an always-on, bounded recorder.  `vec_handle` (the one door of every syscall, fault, trap and signal resume that reaches Linux; the fast tables
 answer without Linux and never block) is bracketed by two TSC reads, and the duration is noted in the thread's own record: no lock, no allocation, no print on the thread's side (the record is the
-thread's, one writer, plain 8-byte stores; the wake watchdog copies it).  Cost: two `rdtsc`, one cached-slot check and ~25 stores per entry.  1024 thread records (~570 KiB static; a thread takes the
+thread's, one writer, plain 8-byte stores; the wake watchdog copies it).  Cost: two `rdtsc`, one cached-slot check and ~25 stores per entry.  1024 thread records (~770 KiB static; a thread takes the
 first free one at its first entry and gives it back when its ktask is unregistered; only when all 1024 are live threads' is the coldest by total time of 16 probed slots evicted and counted in `evict=`).
 The first console run (pf158, 512 records probed 8 at a time) showed why: 358 live threads thrashed it (claims 13,917, evict 8,341) and the top list was all idle futex / epoll waiters.
 
@@ -65,6 +65,10 @@ Per thread: every entry (count, total, longest); an entry of >= 2^18 TSC cycles 
 WAIT_BITSET, LOCK_PI, WAIT_REQUEUE_PI, LOCK_PI2 and futex_waitv: a wake is a syscall row, never a wait), **ioctl rows** (fd and request; 3); **faults** are always counted (count, time, longest, address of the longest; a fault
 never makes a row); the entry the thread is **in right now** (kind:number, age, first two arguments); a full row table keeps the longest keys (a new key replaces the smallest row when it is longer, the replaced time goes to `other`).
 Entries of >= 2^28 cycles (~168 ms) that are not voluntary waits are events in a ring of 64 with the thread, the call and its arguments: the 0.5-1 s stalls one by one.
+**Every syscall by number (count rows).** The rows above need an entry of >= ~164 us, so the calls that are short and numerous were invisible: on pf230 the HL2 main thread made 560,000-818,000 entries a 15 s window
+(~4 us each: 2-3 s of its `busy_ms`) and no row said which call.  Each record also keeps 6 counters keyed by syscall number (space-saving: a number takes the counter it has, else a free one, else the counter with the fewest
+calls, whose count and time it inherits; a number that makes more than 1/6 of the thread's calls always has one, and n / us may exceed the truth by at most what the least counter held), of any length, faults and other
+kinds excluded; printed as `c` rows (the 3 most frequent of the window, us).
 **32-bit processes.** `hl2_linux` is a 32-bit (i386 table) process: its entries are noted as `1024 + the i386 number` (futex 1264, poll 1192, ioctl 1078, read 1027), with the arguments in **ebx / ecx** (the first
 two of the call, as the futex address and op, the ioctl fd and request); the first console run (pf158) read rdi / rsi, which are the 5th / 4th arguments there, and printed its futex waits as `a0=0 a1=<timeout pointer>`.
 The row tables key the i386 futex (240 and futex_time64 422), ioctl (54) and futex_waitv the same as the x86-64 ones; `s` rows of an i386 call print `nr=1024+number`.
@@ -82,6 +86,7 @@ Printed from the wake watchdog's 250 ms tick (the core trail's thread, independe
 ps5: wrec win seq=N ms=15000 live=<records> busy=<threads with busy time in the window> busy_ms=<their busy total> top=<8 ranked + up to 3 main threads> claims= evict= slow=<ring events so far> qdrop=
 ps5: wrec t seq=N tid= tgid= <comm> busy_ms=<non-wait time this window> wait_ms=<voluntary wait time this window> usr_ms=<window - busy - wait> n= max_ms=<longest ever> cum=0|1 flt=<n>/<ms>/<longest ms>@<addr> other=<ms> cur=<kind>:<nr>/<age ms>/<a0>/<a1>|-
 ps5: wrec s seq=N tid= nr= n= ms= max_ms=            (its 3 longest syscalls of the window)
+ps5: wrec c seq=N tid= nr= n= us= max_us=            (its 3 most frequent syscalls of the window, of any length)
 ps5: wrec f seq=N tid= addr= op= n= ms= max_ms=      (its 2 longest futex waits; op 256 = futex_waitv)
 ps5: wrec i seq=N tid= fd= req= n= ms= max_ms=       (its 2 longest ioctls)
 ps5: wrec slow tid= tgid= <comm> k= nr= a0= a1= ms= ago_ms=      (an entry of >= 168 ms, at the next tick)
@@ -93,6 +98,12 @@ from the previous window (cum=1: the thread is listed for the first time, its ro
 thread's `cur` shows what it is in at the print (`cur` is last on the line so a cut line loses only it).  `busy_ms` = time in calls that are not waits (ioctl, read, mmap, ...) and faults; `wait_ms` = time in voluntary waits;
 `usr_ms` = the window minus both = time OUTSIDE any entry into Linux = the thread running its own code (or not scheduled).  How to read a load: find `hl2_linux`'s main thread (tid = tgid), look at `usr_ms` (the game's own
 CPU), `wait_ms` and its `f` lines (which futex address, and how long: an address that is a guest mutex/condvar waits for another thread: look at the `t` lines of the other threads), its `i` lines (DRM ioctl requests: GPU
-waits), its `s` lines (read/pread/mmap: disk and memory waits) and `flt=` (page-fault wait, the guest's own faults).  Unproven on the console until a log has the lines.
-Host tests: `tests/core_wrec_host.py` (the record logic, the pool, the wait classification, parked reads, the main threads and the printer, 28 mutants killed) and `core/vec/test/vec_host.c` `t_wrec` (the real dispatcher:
+waits), its `s` lines (read/pread/mmap: disk and memory waits), its `c` lines (the numerous short calls) and `flt=` (page-fault wait, the guest's own faults).
+**First console read (pf230, kernel pf165; HL2 loaded at 4,615-4,670 s, then SEGV in MatQueue0).** The game's main thread is `tid=9909 tgid=9909` and its comm printed `lkl` in all four windows (the name is the host
+thread's, not the guest's; the pool thread of the same process printed `hl2_linux`, so a search for `hl2_linux` finds only the pool threads, as in pf226): find the main thread by tid = tgid.  Its four windows (seq 47-50, 15 s each):
+usr 12.1 / 4.7 / 6.8 / 5.6 s, busy 1.0 / 3.3 / 7.2 / 2.9 s, wait 1.9 / 7.1 / 1.1 / 6.6 s: about half of its time in its own code (the game and the guest Mesa), a quarter in Linux, a quarter in voluntary waits (futex
+56b1137c / 56b11380 of 110 ms at most, 5-7 s of poll with 13.7 ms a call in seq 50, clock_nanosleep of 1 s).  What Linux was busy with: virtgpu WAIT (`i fd=15 req=c0086448`: 2,809 calls / 1.8 s in seq 49, 1,262 / 1.4 s in
+seq 50, a third of the first -EBUSY), `read` (1,843 calls / 1.9 s in seq 49), page faults (114,286 / 1.3 s in seq 49), resource create (`c0386444`: 144 / 0.25 s); the rest of 3.3 s (seq 48) and ~2 s (seq 49) was
+hundreds of thousands of short entries no row named: the reason for the `c` rows.  Unproven until they are read.
+Host tests: `tests/core_wrec_host.py` (the record logic, the pool, the wait classification, parked reads, the main threads and the printer, 35 mutants killed) and `core/vec/test/vec_host.c` `t_wrec` (the real dispatcher:
 rows from a slept syscall, futex, ioctl, fault, a 300 ms epoll_wait that is idle time and no ring event, a 300 ms pread64 that is a ring event, the record freed at unregister).

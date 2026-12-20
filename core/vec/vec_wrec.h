@@ -28,6 +28,7 @@
 #define LKL_WREC_SYS        6u
 #define LKL_WREC_FUTEX      4u
 #define LKL_WREC_IOCTL      3u
+#define LKL_WREC_CNT        6u                  /* syscall numbers counted whatever their length (wrec_cnt) */
 #define LKL_WREC_SLOW_RING  64u
 #define LKL_WREC_ROW_TSC    (1ull << 18)        /* an entry this long (about 164 us at 1.6 GHz) gets a row */
 #define LKL_WREC_SLOW_TSC   (1ull << 28)        /* an entry this long (about 168 ms at 1.6 GHz) is an event of the ring */
@@ -47,7 +48,7 @@
 #define LKL_WREC_NR_IA32_FUTEX   240u
 #define LKL_WREC_NR_IA32_FUTEX64 422u           /* futex_time64 */
 
-/* One row: key = syscall number (sys), futex address (fx: aux = the op), fd << 32 | request (io). */
+/* One row: key = syscall number (sys, cnt), futex address (fx: aux = the op), fd << 32 | request (io). */
 struct lkl_wrec_row {
     lkl_u64 key, total, max;
     lkl_u32 n, aux;
@@ -65,6 +66,7 @@ struct lkl_wrec {
     lkl_u64 wait_total;                         /* of `total`, the time in calls that are voluntary waits (wrec_is_wait: futex waits, epoll / poll / select, sleeps): an idle thread is all of it */
     lkl_u32 other_n, pad;
     struct lkl_wrec_row sys[LKL_WREC_SYS], fx[LKL_WREC_FUTEX], io[LKL_WREC_IOCTL];
+    struct lkl_wrec_row cnt[LKL_WREC_CNT];      /* every syscall by number, of any length: the calls too short for a row of `sys` (a pf230 HL2 main thread made 800,000 entries a window, 4 us each, and no row said which) */
 };
 
 struct lkl_wrec_slow {
@@ -73,7 +75,7 @@ struct lkl_wrec_slow {
     char comm[16];
 };
 _Static_assert(sizeof(struct lkl_wrec_slow) == 64, "wrec slow event layout");
-_Static_assert(sizeof(struct lkl_wrec_row) == 32 && sizeof(struct lkl_wrec) == 560, "wrec record layout");
+_Static_assert(sizeof(struct lkl_wrec_row) == 32 && sizeof(struct lkl_wrec) == 560 + LKL_WREC_CNT * 32, "wrec record layout");
 
 struct lkl_wrec_table {
     struct lkl_wrec slot[LKL_WREC_SLOTS];
@@ -239,6 +241,40 @@ wrec_row(struct lkl_wrec *w, struct lkl_wrec_row *rows, unsigned n, lkl_u64 key,
     }
 }
 
+/* Count the syscall `nr` of `dur` cycles, whatever its length: space-saving over LKL_WREC_CNT rows.  A number takes the row it has, else a free one, else the row with the fewest calls, whose
+ * count and time it inherits: a number that makes more than 1 / LKL_WREC_CNT of the thread's calls is always in a row, and a row's n and total are upper bounds that exceed the truth by at
+ * most what the least row held. */
+static inline void
+wrec_cnt(struct lkl_wrec *w, lkl_u32 nr, lkl_u64 dur)
+{
+    unsigned i, least = 0;
+    struct lkl_wrec_row *r;
+
+    for (i = 0; i < LKL_WREC_CNT; i++) {
+        r = &w->cnt[i];
+        if (r->n != 0 && r->key == nr) {
+            r->n++;
+            r->total += dur;
+            if (dur > r->max)
+                r->max = dur;
+            return;
+        }
+        if (r->n == 0) {
+            r->key = nr;
+            r->n = 1;
+            r->total = r->max = dur;
+            return;
+        }
+        if (r->n < w->cnt[least].n)
+            least = i;
+    }
+    r = &w->cnt[least];
+    r->key = nr;
+    r->n++;
+    r->total += dur;
+    r->max = dur;
+}
+
 /* FUTEX_WAIT, LOCK_PI, WAIT_BITSET, WAIT_REQUEUE_PI, LOCK_PI2 (the private and clock-realtime bits stripped): the ops a thread waits in. */
 static inline int
 wrec_futex_waits(lkl_u32 op)
@@ -317,6 +353,8 @@ wrec_end(struct lkl_wrec_table *t, struct lkl_wrec *w, lkl_u32 kind, lkl_u32 nr,
         w->wait_total += dur;
     if (dur > w->max)
         w->max = dur;
+    if (kind == LKL_WREC_K_SYSCALL)
+        wrec_cnt(w, nr, dur);
     if (kind == LKL_WREC_K_FAULT) {
         w->fault_n++;
         w->fault_total += dur;

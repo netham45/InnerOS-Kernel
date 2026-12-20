@@ -7,7 +7,8 @@ The real sources are compiled with tests/core_wrec_host.c (the table and the acc
 them must fail the test: the coldest record not the one evicted (the hottest is), a record evicted while the pool still has free ones, the top threads ranked shortest first or by all the time
 in entries instead of the busy time, the window's figures not subtracted (since boot), the rows not against the previous window, a futex WAKE counted as a wait, epoll_wait not a voluntary
 wait, a wait of any length idle, a voluntary wait a stall of the ring, an ia32 futex / ioctl / poll that is not recognised (a 32-bit game's calls are 1024 + number, arguments in ebx / ecx),
-the in-flight entry not cleared, a row replaced by a shorter one, the line queue not paced, and the printer ignoring the calibration.
+the in-flight entry not cleared, a row replaced by a shorter one, the line queue not paced, the printer ignoring the calibration, and for the count rows (every syscall by number, of any length): the
+calls not counted, a fault counted as one, the counter that takes over a number not inheriting the count it replaces or replacing the most called one, the rows ranked by time instead of count, in ms.
 """
 from pathlib import Path
 import re
@@ -42,6 +43,13 @@ MUTANTS = [
     ('core/vec/vec_wrec.h', 'return op == 0u || op == 6u || op == 9u || op == 11u || op == 13u;', 'return op == 0u || op == 1u || op == 6u || op == 9u || op == 11u || op == 13u;', 'a futex wake is a wait'),
     ('core/vec/vec_wrec.h', '    __atomic_store_n(&w->cur_start, 0, __ATOMIC_RELAXED);\n    w->n++;', '    w->n++;', 'the in-flight entry is not cleared'),
     ('core/vec/vec_wrec.h', 'if (dur > r->total) {', 'if (1) {', 'a shorter key replaces a longer row'),
+    ('core/vec/vec_wrec.h', '    if (kind == LKL_WREC_K_SYSCALL)\n        wrec_cnt(w, nr, dur);', '    if (0)\n        wrec_cnt(w, nr, dur);', 'the calls are not counted by number'),
+    ('core/vec/vec_wrec.h', '    if (kind == LKL_WREC_K_SYSCALL)\n        wrec_cnt(w, nr, dur);', '    wrec_cnt(w, nr, dur);', 'a fault is counted as a syscall'),
+    ('core/vec/vec_wrec.h', '    r->key = nr;\n    r->n++;\n    r->total += dur;\n    r->max = dur;', '    r->key = nr;\n    r->n = 1;\n    r->total += dur;\n    r->max = dur;', 'the counter taken over does not inherit the count'),
+    ('core/vec/vec_wrec.h', '    r->key = nr;\n    r->n++;\n    r->total += dur;\n    r->max = dur;', '    r->key = nr;\n    r->n++;\n    r->total = dur;\n    r->max = dur;', 'the counter taken over does not inherit the time'),
+    ('core/vec/vec_wrec.h', 'if (r->n < w->cnt[least].n)', 'if (r->n > w->cnt[least].n)', 'the most called number is the one replaced'),
+    ('core/entry/wrec.c', 'rank = by_n ? (lkl_u64)dn : dt;', 'rank = dt;', 'the count rows are ranked by time'),
+    ('core/entry/wrec.c', '(unsigned long long)(pick[k].dt * 1000ull / khz)', '(unsigned long long)(pick[k].dt / khz)', 'the count rows are in ms, not us'),
     ('core/entry/wrec.c', 'for (n = 0; n < WR_PER_TICK && wr.qn != 0; n++) {', 'for (n = 0; wr.qn != 0; n++) {', 'the queue is not paced'),
     ('core/entry/wrec.c', '    if (tsc_khz == 0)\n        return;', '    if (tsc_khz == 0)\n        tsc_khz = 1;', 'the printer ignores the calibration'),
     ('core/vec/vec_wrec.h', 'if (dur >= LKL_WREC_SLOW_TSC && !known_wait) {', 'if (dur > LKL_WREC_SLOW_TSC && !known_wait) {', 'an entry of exactly the stall length is not an event'),

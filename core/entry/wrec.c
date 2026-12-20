@@ -20,14 +20,16 @@ extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) LK
 #define WR_MAINS         3u                     /* and the main threads of their processes (up to 3) when they are not among them */
 #define WR_LISTED        (WR_TOP + WR_MAINS)
 #define WR_ROWS_SYS      3u
+#define WR_ROWS_CNT      3u
 #define WR_ROWS_FX       2u
 #define WR_ROWS_IO       2u
 #define WR_LINE          200u                   /* lkl_printf's buffer: a line is at most 199 characters, the newline included */
-#define WR_QUEUE         128u                   /* formatted lines waiting to be printed (a full dump is WR_DUMP_LINES = 89) */
+#define WR_QUEUE         128u                   /* formatted lines waiting to be printed (a full dump is WR_DUMP_LINES = 122) */
 #define WR_PER_TICK      16u                    /* lines printed a tick */
-#define WR_DUMP_LINES    (1u + WR_LISTED * (1u + WR_ROWS_SYS + WR_ROWS_FX + WR_ROWS_IO))
+#define WR_DUMP_LINES    (1u + WR_LISTED * (1u + WR_ROWS_SYS + WR_ROWS_CNT + WR_ROWS_FX + WR_ROWS_IO))
 #define WR_SLOW_PER_TICK 8u                     /* ring events read a tick */
 _Static_assert(WR_DUMP_LINES <= WR_QUEUE, "a full dump must fit the line queue or no window is ever printed");
+_Static_assert(WR_ROWS_CNT <= WR_ROWS_SYS, "the row picks of a thread share one array");
 
 struct wr_top {
     struct lkl_wrec rec;
@@ -88,19 +90,20 @@ lkl_wrec_reset(void)
 
 struct wr_pick {
     unsigned idx;
-    lkl_u64 dt;
+    lkl_u64 dt, rank;
     lkl_u32 dn;
 };
 
-/* The `want` longest rows of cur[0..n) by time since `prev` (the same rows a window ago, NULL: since the thread started), longest first; returns how many. */
+/* The `want` rows of cur[0..n) with the most time (by_n: the most calls) since `prev` (the same rows a window ago, NULL: since the thread started), most first; returns how many. */
 static unsigned
-wr_pick_rows(const struct lkl_wrec_row *cur, unsigned n, const struct lkl_wrec_row *prev, unsigned pn, struct wr_pick *out, unsigned want)
+wr_pick_rows(const struct lkl_wrec_row *cur, unsigned n, const struct lkl_wrec_row *prev, unsigned pn, struct wr_pick *out, unsigned want, int by_n)
 {
     unsigned i, j, m = 0;
 
     for (i = 0; i < n; i++) {
         lkl_u64 dt = cur[i].total;
         lkl_u32 dn = cur[i].n;
+        lkl_u64 rank;
         unsigned at;
 
         if (cur[i].n == 0)
@@ -116,9 +119,10 @@ wr_pick_rows(const struct lkl_wrec_row *cur, unsigned n, const struct lkl_wrec_r
                 }
             }
         }
-        if (dt == 0)
+        rank = by_n ? (lkl_u64)dn : dt;
+        if (rank == 0)
             continue;
-        for (at = m; at > 0 && out[at - 1u].dt < dt; at--)
+        for (at = m; at > 0 && out[at - 1u].rank < rank; at--)
             ;
         if (at >= want)
             continue;
@@ -128,6 +132,7 @@ wr_pick_rows(const struct lkl_wrec_row *cur, unsigned n, const struct lkl_wrec_r
             out[j] = out[j - 1u];
         out[at].idx = i;
         out[at].dt = dt;
+        out[at].rank = rank;
         out[at].dn = dn;
     }
     return m;
@@ -168,15 +173,19 @@ wr_thread(const struct wr_top *tp, lkl_u64 tsc, lkl_u64 khz, lkl_u64 win_ms)
            (unsigned long long)(c->max / khz), p == (const struct lkl_wrec *)0, (unsigned long long)dfn, (unsigned long long)(dft / khz), (unsigned long long)(c->fault_max / khz),
            (unsigned long long)c->fault_addr, (unsigned long long)(dother / khz), cur);
 
-    m = wr_pick_rows(c->sys, LKL_WREC_SYS, p ? p->sys : (const struct lkl_wrec_row *)0, LKL_WREC_SYS, pick, WR_ROWS_SYS);
+    m = wr_pick_rows(c->sys, LKL_WREC_SYS, p ? p->sys : (const struct lkl_wrec_row *)0, LKL_WREC_SYS, pick, WR_ROWS_SYS, 0);
     for (k = 0; k < m; k++)
         WR_PUT("ps5: wrec s seq=%llu tid=%u nr=%u n=%u ms=%llu max_ms=%llu\n", (unsigned long long)wr.seq, c->tid, (unsigned)c->sys[pick[k].idx].key, pick[k].dn,
                (unsigned long long)(pick[k].dt / khz), (unsigned long long)(c->sys[pick[k].idx].max / khz));
-    m = wr_pick_rows(c->fx, LKL_WREC_FUTEX, p ? p->fx : (const struct lkl_wrec_row *)0, LKL_WREC_FUTEX, pick, WR_ROWS_FX);
+    m = wr_pick_rows(c->cnt, LKL_WREC_CNT, p ? p->cnt : (const struct lkl_wrec_row *)0, LKL_WREC_CNT, pick, WR_ROWS_CNT, 1);
+    for (k = 0; k < m; k++)
+        WR_PUT("ps5: wrec c seq=%llu tid=%u nr=%u n=%u us=%llu max_us=%llu\n", (unsigned long long)wr.seq, c->tid, (unsigned)c->cnt[pick[k].idx].key, pick[k].dn,
+               (unsigned long long)(pick[k].dt * 1000ull / khz), (unsigned long long)(c->cnt[pick[k].idx].max * 1000ull / khz));
+    m = wr_pick_rows(c->fx, LKL_WREC_FUTEX, p ? p->fx : (const struct lkl_wrec_row *)0, LKL_WREC_FUTEX, pick, WR_ROWS_FX, 0);
     for (k = 0; k < m; k++)
         WR_PUT("ps5: wrec f seq=%llu tid=%u addr=%llx op=%u n=%u ms=%llu max_ms=%llu\n", (unsigned long long)wr.seq, c->tid, (unsigned long long)c->fx[pick[k].idx].key,
                c->fx[pick[k].idx].aux, pick[k].dn, (unsigned long long)(pick[k].dt / khz), (unsigned long long)(c->fx[pick[k].idx].max / khz));
-    m = wr_pick_rows(c->io, LKL_WREC_IOCTL, p ? p->io : (const struct lkl_wrec_row *)0, LKL_WREC_IOCTL, pick, WR_ROWS_IO);
+    m = wr_pick_rows(c->io, LKL_WREC_IOCTL, p ? p->io : (const struct lkl_wrec_row *)0, LKL_WREC_IOCTL, pick, WR_ROWS_IO, 0);
     for (k = 0; k < m; k++)
         WR_PUT("ps5: wrec i seq=%llu tid=%u fd=%u req=%x n=%u ms=%llu max_ms=%llu\n", (unsigned long long)wr.seq, c->tid, (unsigned)(c->io[pick[k].idx].key >> 32),
                (unsigned)c->io[pick[k].idx].key, pick[k].dn, (unsigned long long)(pick[k].dt / khz), (unsigned long long)(c->io[pick[k].idx].max / khz));

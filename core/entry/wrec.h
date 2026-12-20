@@ -9,6 +9,8 @@
  *                                                                              entry into Linux.  n, busy_ms, wait_ms, usr_ms, flt, other are this window's; cum=1: the first window the thread is listed, so its
  *                                                                              figures are since it started; flt = faults/ms/longest ms@address; cur = the entry it is in now (kind:number/age_ms/a0/a1) or `-`, last on the line
  *                s    seq tid nr n ms max_ms        its syscall rows (the three longest of the window); nr >= 1024: an i386 call (1024 + its number; a 32-bit game's futex is 1264)
+ *                c    seq tid nr n us max_us        its three most frequent syscalls of the window, of ANY length: the calls too short for a row of `s` (space-saving, so n and us may exceed the truth by what the
+ *                                                                              least of its 6 counters held)
  *                f    seq tid addr op n ms max_ms   its futex waits by address (the two longest); op 256 = futex_waitv
  *                i    seq tid fd req n ms max_ms    its ioctls by fd and request (the two longest)
  *   within 250 ms  slow tid tgid comm k nr a0 a1 ms ago_ms   an entry of at least 168 ms that is not a voluntary wait (the stalls one by one); `slow lost=N` when the ring was overrun

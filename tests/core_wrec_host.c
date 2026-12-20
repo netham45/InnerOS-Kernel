@@ -483,6 +483,59 @@ static void t_pool(void)
     CHECK_EQ(e, 1);
 }
 
+/* every syscall is counted by number whatever its length (the calls too short for a row of `sys`); a fault is not a syscall; the thread's heavy hitters survive a churn of rare numbers */
+static void t_count(void)
+{
+    struct lkl_wrec *w;
+    lkl_u64 t = 0;
+    lkl_u32 i, nr, has_228 = 0, has_400 = 0, total_n = 0;
+
+    lkl_vec_wrec_clear();
+    w = thread(0x5100, 800, "cnt");
+    for (i = 0; i < 1000; i++) {                                    /* 1000 calls of 4 us: far below LKL_WREC_ROW_TSC, so no row of `sys` */
+        wrec_end(&T, w, LKL_WREC_K_SYSCALL, 228, 0, 0, t, t + 4000);
+        t += 5000;
+    }
+    note(w, LKL_WREC_K_SYSCALL, 3, 0, 0, 10, 1);
+    note(w, LKL_WREC_K_SYSCALL, 3, 0, 0, 20, 3);
+    CHECK_EQ(w->cnt[0].key, 228);
+    CHECK_EQ(w->cnt[0].n, 1000);
+    CHECK_EQ(w->cnt[0].total, 4000000);
+    CHECK_EQ(w->cnt[0].max, 4000);
+    CHECK_EQ(w->cnt[1].key, 3);                                     /* a long call counts too (and has its row of `sys`) */
+    CHECK_EQ(w->cnt[1].n, 2);
+    CHECK_EQ(w->cnt[1].total, MS(4));
+    CHECK_EQ(w->cnt[1].max, MS(3));
+    CHECK_EQ(w->cnt[2].n, 0);
+    for (i = 0; i < LKL_WREC_SYS; i++)
+        CHECK(w->sys[i].n == 0 || w->sys[i].key != 228);
+    note(w, LKL_WREC_K_FAULT, 14, 0x7f0012345000ull, 0, 30, 2);     /* a fault and another kind are not syscalls */
+    note(w, LKL_WREC_K_OTHER, 2, 0, 0, 40, 2);
+    for (i = 0; i < LKL_WREC_CNT; i++)
+        total_n += w->cnt[i].n;
+    CHECK_EQ(total_n, 1002);
+    /* the counters fill with rare numbers; the next number takes the row with the fewest calls and inherits its count and time */
+    for (nr = 300; nr < 300 + LKL_WREC_CNT - 2u; nr++)
+        wrec_end(&T, w, LKL_WREC_K_SYSCALL, nr, 0, 0, t, t + 1000);
+    CHECK_EQ(w->cnt[LKL_WREC_CNT - 1u].key, 300 + LKL_WREC_CNT - 3u);
+    wrec_end(&T, w, LKL_WREC_K_SYSCALL, 400, 0, 0, t, t + 7000);
+    for (i = 0; i < LKL_WREC_CNT; i++) {
+        if (w->cnt[i].key == 400) {
+            has_400 = 1;
+            CHECK_EQ(w->cnt[i].n, 2);                                /* the 1 call of the row it took over + this one */
+            CHECK_EQ(w->cnt[i].total, 1000 + 7000);
+            CHECK_EQ(w->cnt[i].max, 7000);
+            CHECK_EQ(i, 2);                                          /* the first of the rows with the fewest calls (300) */
+        }
+    }
+    CHECK(has_400);
+    for (nr = 500; nr < 600; nr++)                                   /* a churn of 100 rare numbers: the two heavy hitters stay and their counts are exact */
+        wrec_end(&T, w, LKL_WREC_K_SYSCALL, nr, 0, 0, t, t + 1000);
+    for (i = 0; i < LKL_WREC_CNT; i++)
+        has_228 |= w->cnt[i].n != 0 && w->cnt[i].key == 228 && w->cnt[i].n == 1000 && w->cnt[i].total == 4000000;
+    CHECK(has_228);
+}
+
 /* the printer */
 static const char *nth_t(const char *from, int n)
 {
@@ -627,6 +680,13 @@ static void t_print(void)
     CHECK(p && !strcmp(val(p, "nr"), "0") && !strcmp(val(p, "ms"), "500"));
     q = p ? line_with("ps5: wrec s seq=1 tid=100 ", strchr(p, '\n')) : NULL;
     CHECK(q && !strcmp(val(q, "nr"), "9") && !strcmp(val(q, "ms"), "200"));
+    p = line_with("ps5: wrec c seq=1 tid=100 ", NULL);                   /* the most frequent calls of any length: the 21 futex waits (not the longest by time), the 2 ioctls, the first single call */
+    CHECK(p && !strcmp(val(p, "nr"), "202") && !strcmp(val(p, "n"), "21") && !strcmp(val(p, "us"), "1300000") && !strcmp(val(p, "max_us"), "300000"));
+    q = p ? line_with("ps5: wrec c seq=1 tid=100 ", strchr(p, '\n')) : NULL;
+    CHECK(q && !strcmp(val(q, "nr"), "16") && !strcmp(val(q, "n"), "2") && !strcmp(val(q, "us"), "2100000"));
+    q = q ? line_with("ps5: wrec c seq=1 tid=100 ", strchr(q, '\n')) : NULL;
+    CHECK(q && !strcmp(val(q, "nr"), "0") && !strcmp(val(q, "n"), "1") && !strcmp(val(q, "us"), "500000"));
+    CHECK(q == NULL || line_with("ps5: wrec c seq=1 tid=100 ", strchr(q, '\n')) == NULL);       /* three rows at most */
     p = line_with("ps5: wrec f seq=1 tid=101 ", NULL);
     CHECK(p && !strcmp(val(p, "addr"), "7f2000a0") && !strcmp(val(p, "op"), "0") && !strcmp(val(p, "ms"), "3000") && !strcmp(val(p, "n"), "3"));
 
@@ -660,6 +720,10 @@ static void t_print(void)
     p = line_with("ps5: wrec i seq=2 tid=100 ", NULL);
     CHECK(p && !strcmp(val(p, "fd"), "14") && !strcmp(val(p, "req"), "c0406449") && !strcmp(val(p, "ms"), "260") && !strcmp(val(p, "n"), "1"));
     CHECK(line_with("ps5: wrec s seq=2 tid=100", NULL) == NULL);               /* and no plain syscall */
+    p = line_with("ps5: wrec c seq=2 tid=100 ", NULL);                   /* the window's calls, not the 21 since the start */
+    CHECK(p && !strcmp(val(p, "nr"), "202") && !strcmp(val(p, "n"), "6") && !strcmp(val(p, "us"), "1760000"));
+    q = p ? line_with("ps5: wrec c seq=2 tid=100 ", strchr(p, '\n')) : NULL;
+    CHECK(q && !strcmp(val(q, "nr"), "16") && !strcmp(val(q, "n"), "1") && !strcmp(val(q, "us"), "260000"));
     p = line_with("ps5: wrec t seq=2 tid=110 ", NULL);
     CHECK(p && !strcmp(val(p, "cum"), "1") && !strcmp(val(p, "busy_ms"), "2000"));      /* first time listed: the rows are since it started; it ranks by the window */
     CHECK(p && p < line_with("ps5: wrec t seq=2 tid=100 ", NULL));                       /* longest first */
@@ -693,6 +757,7 @@ int main(void)
     t_record();
     t_wait();
     t_pool();
+    t_count();
     t_print();
     printf("core wrec host test: %d checks, %d failures\n", checks, failures);
     printf(" %d failures\n", failures);
