@@ -3,12 +3,13 @@
  * /proc/host: the guest's view of its host (docs/HOST_VIEW.md).
  *
  *   mem                  the host's memory counters and platform pools
- *   phys                 the host's raw physical memory: pread/pwrite in chunks of a page or less, mmap straight in; pwrite only with host.phys_rw=1
+ *   phys                 the host's raw physical memory, read like /dev/mem (stat() reports a character device, which is what tools such as dmidecode insist on): pread/pwrite in chunks of a page or less, lseek,
+ *                        mmap of the pages the host VM has a descriptor for; pwrite only with host.phys_rw=1.  A page the host's direct map does not cover reads as EFAULT, a mapping of one fails with ENXIO
  *   proc/<pid>/          one directory per host process, listed fresh on every readdir: name, state, nthreads, mem, maps, and the backend's extra fields (titleid ...)
  *   active               the foreground host process: "<pid> <name>"; writing a pid switches it (when the backend can)
  *
  * Every file is backed by one core operation (LKL_CTL_HOST_*, asm/host_view.h) through the host op `host_ctl`.  A file whose operation the host backend does not provide
- * (ENOSYS at probe time) is not created.  The calls release the CPU lease while the host works.  No range checks on /proc/host/phys: that is the point of it.
+ * (ENOSYS at probe time) is not created.  The calls release the CPU lease while the host works.  The backend, not this file, refuses an unmapped physical page (docs/HOST_VIEW.md).
  */
 #include <linux/init.h>
 #include <linux/module.h>
@@ -194,9 +195,33 @@ static const struct vm_operations_struct phys_vm_ops = {
 	.fault = phys_fault,
 };
 
+/* Ask the host whether the alias can enter every page of [pgoff, pgoff + pages): a page with no host vm_page would bus-error the reader on first touch. */
+static int phys_mappable(unsigned long pgoff, unsigned long pages)
+{
+	while (pages) {
+		struct lkl_ctl_host_phys_map_args a;
+		unsigned long n = min_t(unsigned long, pages, LKL_HOST_PHYS_MAP_PAGES);
+		int err;
+
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		ARGS_INIT(a);
+		a.pa = (u64)pgoff << PAGE_SHIFT;
+		a.npages = n;
+		err = host_call(LKL_CTL_HOST_PHYS_MAPPABLE, &a);
+		if (err)
+			return err;
+		pgoff += n;
+		pages -= n;
+		cond_resched();
+	}
+	return 0;
+}
+
 static int phys_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	unsigned long pages = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
+	int err;
 
 	if (vma->vm_pgoff + pages < vma->vm_pgoff || ((u64)(vma->vm_pgoff + pages)) << PAGE_SHIFT > phys_max)
 		return -EINVAL;
@@ -206,6 +231,9 @@ static int phys_mmap(struct file *file, struct vm_area_struct *vma)
 		if (!(vma->vm_flags & VM_SHARED))
 			return -EINVAL;		/* a private writable pfn mapping would copy-on-write host memory into guest RAM */
 	}
+	err = phys_mappable(vma->vm_pgoff, pages);
+	if (err)
+		return err;
 	vm_flags_set(vma, VM_PFNMAP | VM_IO | VM_DONTEXPAND | VM_DONTDUMP);
 	vm_flags_clear(vma, VM_MAYEXEC | VM_EXEC);
 	if (!phys_rw || !phys_can_write)
@@ -213,6 +241,19 @@ static int phys_mmap(struct file *file, struct vm_area_struct *vma)
 	vma->vm_ops = &phys_vm_ops;
 	return 0;
 }
+
+/*
+ * stat() of the file says "character device", like /dev/mem.  dmidecode (and others) run as root refuse a memory file that is not S_ISCHR ("Can't read memory from ...") before they read a
+ * byte.  Only the reported mode changes: the inode stays a regular proc file (the proc code binds its file operations by S_ISREG), so open/read/lseek/mmap are the proc_ops below.
+ */
+static int phys_getattr(struct mnt_idmap *idmap, const struct path *path, struct kstat *stat, u32 request_mask, unsigned int query_flags)
+{
+	generic_fillattr(idmap, request_mask, d_inode(path->dentry), stat);
+	stat->mode = (stat->mode & ~S_IFMT) | S_IFCHR;
+	return 0;
+}
+
+static struct inode_operations phys_iops;
 
 static const struct proc_ops phys_proc_ops = {
 	.proc_flags = PROC_ENTRY_PERMANENT,
@@ -683,8 +724,12 @@ static int __init host_view_init(void)
 		phys_alias_pages = pi.alias_len >> PAGE_SHIFT;
 		phys_can_write = pi.caps & LKL_HOST_PHYS_C_WRITE;
 		pde = proc_create("phys", 0600, dir, &phys_proc_ops);
-		if (pde)
+		if (pde) {
 			proc_set_size(pde, phys_max);
+			phys_iops = *pde->proc_iops;	/* proc's setattr stays; only the reported mode changes */
+			phys_iops.getattr = phys_getattr;
+			pde->proc_iops = &phys_iops;
+		}
 	}
 
 	ARGS_INIT(pl);

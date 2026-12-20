@@ -3956,8 +3956,10 @@ static void test_host_mem_dmap(void)
     CHECK(w != 0 && (w & ((8ull << 20) - 1)) == 0 && (w < dva || w >= dva + SZ + (8ull << 20)));
     al = lkl_core_host_ops.shmem_mmap((void *)(uintptr_t)(w + 0x10000), 0x20000, 0x8000, LKL_PROT_READ | LKL_PROT_WRITE);      /* an alias of RAM frames in the window (hosted vmalloc) */
     CHECK(al == (void *)(uintptr_t)(w + 0x10000) && kfind(w + 0x10000, 0x8000, PA + 0x20000));
+    CHECK(ps5_kmap_mapped(w + 0x10000) && ps5_kmap_mapped(w + 0x17000) && !ps5_kmap_mapped(w + 0x18000) && !ps5_kmap_mapped(w + 0xf000));   /* the read-only walk /proc/host/phys asks before it touches a DMAP address */
     CHECK(lkl_core_host_ops.shmem_mmap((void *)(uintptr_t)(dva + 0x1000), 0, 0x4000, LKL_PROT_READ | LKL_PROT_WRITE) == NULL);   /* inside RAM: refused */
     CHECK(lkl_core_host_ops.munmap(al, 0x8000) == 0 && !kfind(w + 0x10000, 0, 0));
+    CHECK(!ps5_kmap_mapped(w + 0x10000) && !ps5_kmap_mapped(w + 0x17000));
     CHECK(lkl_core_host_ops.munmap((void *)(uintptr_t)(dva), 0x4000) != 0);        /* RAM itself is not an alias */
     {   /* Linux's vunmap of a window alias is one pte_clear per page: the PTEs go at once, NO all-CPU invalidation per page, ONE for the whole run at the flush_tlb_kernel_range that follows */
         struct lkl_host_kmap_stats hs0, hs1;

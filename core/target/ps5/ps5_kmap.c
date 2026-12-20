@@ -56,6 +56,34 @@ volatile ps5_u64 *ps5_kmap_pde(ps5_u64 kva)
     return &pd[IDX(kva, 2)];
 }
 
+int ps5_kmap_mapped(ps5_u64 kva)
+{
+    void *kpmap = ps5_mm_raw_get()->kernel_pmap;
+    volatile ps5_u64 *pml4, *t;
+    ps5_u64 e;
+
+    pml4 = *(volatile ps5_u64 *const *)((char *)kpmap + PS5_PMAP_PML4);
+    if (pml4 == 0)
+        return 0;
+    e = ld(&pml4[IDX(kva, 4)]);
+    if ((e & PS5_PTE_V) == 0)
+        return 0;
+    t = tbl(e & PS5_PTE_FRAME);
+    e = ld(&t[IDX(kva, 3)]);
+    if ((e & PS5_PTE_V) == 0)
+        return 0;
+    if (e & PS5_PTE_PS)
+        return 1;                                    /* 1 GiB leaf */
+    t = tbl(e & PS5_PTE_FRAME);
+    e = ld(&t[IDX(kva, 2)]);
+    if ((e & PS5_PTE_V) == 0)
+        return 0;
+    if (e & PS5_PTE_PS)
+        return 1;                                    /* 2 MiB leaf */
+    t = tbl(e & PS5_PTE_FRAME);
+    return (ld(&t[IDX(kva, 1)]) & PS5_PTE_V) != 0;
+}
+
 /* The PTE of the 4 KiB page at kva (kernel pmap lock held), or 0 when no page-table page stands behind it (empty PDE, a leaf, no PDP / PD). */
 static volatile ps5_u64 *pte_of(ps5_u64 kva)
 {

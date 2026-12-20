@@ -27,7 +27,12 @@
 #include <vm/vm_kern.h>
 #include <vm/vm_pageout.h>
 #include <vm/vm_param.h>
+#include <vm/vm_page.h>
+#include <vm/vm_phys.h>
 #include <machine/vmparam.h>
+#include <machine/pmap.h>
+#include <machine/cpufunc.h>
+#include <machine/specialreg.h>
 #include "lkl_loader.h"
 #include "lkl_host_backend.h"
 
@@ -267,18 +272,92 @@ hb_phys_info(lkl_u64 *phys_max, lkl_u64 *dmap_base)
 	return (0);
 }
 
+/*
+ * Is the direct-map page of physical address pa present in the kernel page tables?  PHYS_TO_DMAP never checks: a read of a direct-map address no PTE covers (a hole above the
+ * last RAM, a range the kernel did not map) is a kernel page fault, i.e. a panic of the machine under the guest.  So every access walks the kernel's own tables first, the
+ * way the hardware does (read-only, no lock: a racing demotion or promotion of a direct-map entry swaps one valid entry for another).  The tables themselves are RAM the
+ * direct map covers.  An absent page is EFAULT to the guest, what /dev/mem answers for an address it cannot read.
+ */
+static int
+hb_dmap_mapped(vm_paddr_t pa)
+{
+	const volatile uint64_t *tbl;
+	uint64_t e;
+	vm_offset_t va;
+
+	if (pa >= DMAP_MAX_ADDRESS - DMAP_MIN_ADDRESS)
+		return (0);
+	va = DMAP_MIN_ADDRESS + pa;
+#if __FreeBSD_version >= 1400000
+	tbl = (const volatile uint64_t *)kernel_pmap->pm_pmltop;
+	if ((rcr4() & CR4_LA57) != 0) {		/* five-level paging: the top table is the PML5, one more step to the PML4 */
+		e = tbl[(va >> PML5SHIFT) & 0x1ff];
+		if ((e & X86_PG_V) == 0)
+			return (0);
+		tbl = (const volatile uint64_t *)(DMAP_MIN_ADDRESS + (e & PG_FRAME));
+	}
+#else
+	tbl = (const volatile uint64_t *)kernel_pmap->pm_pml4;
+#endif
+	e = tbl[(va >> PML4SHIFT) & 0x1ff];
+	if ((e & X86_PG_V) == 0)
+		return (0);
+	tbl = (const volatile uint64_t *)(DMAP_MIN_ADDRESS + (e & PG_FRAME));
+	e = tbl[(va >> PDPSHIFT) & 0x1ff];
+	if ((e & X86_PG_V) == 0)
+		return (0);
+	if ((e & X86_PG_PS) != 0)
+		return (1);			/* 1 GiB leaf */
+	tbl = (const volatile uint64_t *)(DMAP_MIN_ADDRESS + (e & PG_FRAME));
+	e = tbl[(va >> PDRSHIFT) & 0x1ff];
+	if ((e & X86_PG_V) == 0)
+		return (0);
+	if ((e & X86_PG_PS) != 0)
+		return (1);			/* 2 MiB leaf */
+	tbl = (const volatile uint64_t *)(DMAP_MIN_ADDRESS + (e & PG_FRAME));
+	e = tbl[(va >> PAGE_SHIFT) & 0x1ff];
+	return ((e & X86_PG_V) != 0);
+}
+
+/* Every page of [pa, pa + len) is in the direct map (len >= 1, wrapping already refused by the core). */
+static int
+hb_phys_span_mapped(lkl_u64 pa, lkl_u32 len)
+{
+	lkl_u64 p, end = pa + len;
+
+	for (p = pa & ~(lkl_u64)PAGE_MASK; p < end; p += PAGE_SIZE)
+		if (!hb_dmap_mapped(p))
+			return (0);
+	return (1);
+}
+
 static int
 hb_phys_read(lkl_u64 pa, void *buf, lkl_u32 len)
 {
-	bcopy((const void *)PHYS_TO_DMAP(pa), buf, len);
+	if (!hb_phys_span_mapped(pa, len))
+		return (LKL_EFAULT);
+	bcopy((const void *)(DMAP_MIN_ADDRESS + pa), buf, len);
 	return (0);
 }
 
 static int
 hb_phys_write(lkl_u64 pa, const void *buf, lkl_u32 len)
 {
-	bcopy(buf, (void *)PHYS_TO_DMAP(pa), len);
+	if (!hb_phys_span_mapped(pa, len))
+		return (LKL_EFAULT);
+	bcopy(buf, (void *)(DMAP_MIN_ADDRESS + pa), len);
 	return (0);
+}
+
+/*
+ * A page the guest may map: PHYS_TO_VM_PAGE is no test.  amd64 indexes vm_page_array densely over the whole RAM range, holes included, so for ROM or a reserved range
+ * it answers a zeroed, never initialised descriptor and pmap_enter on that crashes.  vm_phys_paddr_to_vm_page looks the address up in the physical segments (the memory the VM
+ * really manages) and answers NULL for everything else.
+ */
+static int
+hb_phys_page_ok(lkl_u64 pa)
+{
+	return (vm_phys_paddr_to_vm_page((vm_paddr_t)pa) != NULL ? 0 : LKL_ENXIO);
 }
 
 extern const struct lkl_host_fs_ops lkl_freebsd_host_fs_ops;
@@ -297,6 +376,7 @@ const struct lkl_host_backend lkl_native_host_backend = {
 	.phys_info = hb_phys_info,
 	.phys_read = hb_phys_read,
 	.phys_write = hb_phys_write,
+	.phys_page_ok = hb_phys_page_ok,
 	.fs = &lkl_freebsd_host_fs_ops,			/* lkl_hostfs.c: the host file tree (innerhostfs) */
 	.exec = &lkl_freebsd_host_exec_ops,		/* lkl_hostfs.c: host programs (binfmt_host) */
 };

@@ -164,6 +164,29 @@ static int op_phys(const struct hctx *h, const struct lkl_host_backend *be, void
     return 0;
 }
 
+/* Can the mmap alias enter every 4 KiB page of the range?  The projection enters host memory through its host page descriptor (lkl_win_page), so a page the host has no live descriptor for
+ * (BIOS ROM, device memory, reserved holes) would crash the mapper on first touch: the guest asks here at mmap time and refuses the mapping instead, and a reader falls back to pread (which
+ * only needs the direct map).  The backend decides what a live descriptor is (phys_page_ok). */
+static int op_phys_mappable(const struct hctx *h, const struct lkl_host_backend *be, void *arg)
+{
+    struct lkl_ctl_host_phys_map_args a;
+    lkl_u32 i;
+    int e = h_args(h, arg, &a, sizeof(a));
+
+    if (e)
+        return e;
+    if (a.npages == 0 || a.npages > LKL_HOST_PHYS_MAP_PAGES || (a.pa & 0xfffull) != 0 || a.pa + ((lkl_u64)a.npages << 12) < a.pa)
+        return LKL_EINVAL;
+    if (be->phys_read == NULL || be->phys_page_ok == NULL)
+        return LKL_ENOSYS;
+    for (i = 0; i < a.npages; i++) {
+        e = be->phys_page_ok(a.pa + ((lkl_u64)i << 12));
+        if (e)
+            return e;
+    }
+    return 0;
+}
+
 #define LIST_CHUNK 128u
 
 static int op_proc_list(const struct hctx *h, const struct lkl_host_backend *be, void *arg)
@@ -334,6 +357,7 @@ int lkl_host_ctl(unsigned op, void *arg, unsigned cf, lkl_host_copy_fn copy_in, 
     case LKL_CTL_HOST_PHYS_INFO:  return op_phys_info(&h, be, arg);
     case LKL_CTL_HOST_PHYS_READ:  return op_phys(&h, be, arg, 0);
     case LKL_CTL_HOST_PHYS_WRITE: return op_phys(&h, be, arg, 1);
+    case LKL_CTL_HOST_PHYS_MAPPABLE: return op_phys_mappable(&h, be, arg);
     case LKL_CTL_HOST_PROC_LIST:  return op_proc_list(&h, be, arg);
     case LKL_CTL_HOST_PROC_INFO:  return op_proc_info(&h, be, arg);
     case LKL_CTL_HOST_PROC_MAPS:  return op_proc_maps(&h, be, arg);

@@ -2,16 +2,23 @@
  *   files            read every file of /proc/host (mem, active, proc/<pid>/{name,state,nthreads,mem,maps,extras}); print the pid list
  *   hold SECONDS     allocate a page filled with a known pattern, print its guest-physical address, keep it for SECONDS
  *   phys PA          pread and mmap /proc/host/phys at host physical address PA and compare with the pattern; pwrite must be refused (no host.phys_rw)
+ *   devmem PA LEN    read [PA, PA+LEN) of /proc/host/phys exactly the way dmidecode 3.5 mem_chunk() does (util.c): open O_RDONLY, fstat, refuse a root caller's non-character-device file,
+ *                    mmap PROT_READ MAP_SHARED at the page-aligned offset, else lseek + read; compare with a plain pread of the same range
+ *   holes            stat, lseek, pread at addresses no host mapping covers (EFAULT, never a host fault), a read that straddles the end of the mapped memory, mmap refusals
  */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 static int fails;
@@ -164,6 +171,185 @@ static int phys(uint64_t pa)
     return fails != 0;
 }
 
+static sigjmp_buf bus_env;
+static void on_bus(int sig) { (void)sig; siglongjmp(bus_env, 1); }
+
+/* memcpy that reports a bus error instead of dying of it: 0 = copied, -1 = SIGBUS/SIGSEGV */
+static int guarded_copy(void *dst, const void *src, size_t n)
+{
+    struct sigaction sa, ob, os;
+    int rc = 0;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_bus;
+    sigaction(SIGBUS, &sa, &ob);
+    sigaction(SIGSEGV, &sa, &os);
+    if (sigsetjmp(bus_env, 1) == 0)
+        memcpy(dst, src, n);
+    else
+        rc = -1;
+    sigaction(SIGBUS, &ob, NULL);
+    sigaction(SIGSEGV, &os, NULL);
+    return rc;
+}
+
+static void hex16(const unsigned char *p, size_t n, char *out)
+{
+    for (size_t i = 0; i < 16 && i < n; i++)
+        sprintf(out + 2 * i, "%02x", p[i]);
+}
+
+static unsigned long sum_of(const unsigned char *p, size_t n)
+{
+    unsigned long s = 0;
+    for (size_t i = 0; i < n; i++)
+        s = s * 31 + p[i];
+    return s;
+}
+
+/* dmidecode 3.5 util.c mem_chunk(), step for step */
+static int devmem(uint64_t base, size_t len)
+{
+    const char *devmem_path = "/proc/host/phys";
+    struct stat st;
+    int fd = open(devmem_path, O_RDONLY), rfd, via_mmap = 0, ok = 0, same = -1, bus = 0, mmap_errno = 0;
+    unsigned char *p = malloc(len), *q = malloc(len);
+    char hx[40] = "";
+    off_t mmoffset;
+    void *mmp;
+    ssize_t n;
+
+    CHECK(fd >= 0 && p && q);
+    if (fd < 0 || !p || !q)
+        return 1;
+    if (fstat(fd, &st) == -1 || (geteuid() == 0 && !S_ISCHR(st.st_mode))) {          /* dmidecode: "Can't read memory from %s" */
+        EVENT("devmem", ",\"base\":%llu,\"len\":%zu,\"ok\":0,\"chr_refused\":1,\"mode\":%o", (unsigned long long)base, len, (unsigned)st.st_mode);
+        CHECK(0 && "not a character device");
+        return 1;
+    }
+    if (S_ISREG(st.st_mode) && (off_t)(base + len) > st.st_size) {
+        EVENT("devmem", ",\"base\":%llu,\"len\":%zu,\"ok\":0,\"beyond_eof\":1", (unsigned long long)base, len);
+        CHECK(0 && "beyond end of file");
+        return 1;
+    }
+    mmoffset = base % sysconf(_SC_PAGESIZE);
+    mmp = mmap(NULL, mmoffset + len, PROT_READ, MAP_SHARED, fd, base - mmoffset);
+    if (mmp != MAP_FAILED) {
+        if (guarded_copy(p, (unsigned char *)mmp + mmoffset, len) == 0) {
+            via_mmap = 1;
+            ok = 1;
+        } else {
+            bus = 1;                                        /* mapped, then a bus error on first touch: dmidecode would be killed */
+        }
+        munmap(mmp, mmoffset + len);
+    } else {
+        mmap_errno = errno;
+    }
+    if (!ok && !bus) {                                      /* try_read: lseek + read */
+        size_t got = 0;
+        if (lseek(fd, base, SEEK_SET) == -1) {
+            EVENT("devmem", ",\"base\":%llu,\"len\":%zu,\"ok\":0,\"lseek_errno\":%d", (unsigned long long)base, len, errno);
+            CHECK(0 && "lseek");
+            return 1;
+        }
+        while (got < len && (n = read(fd, p + got, len - got)) > 0)
+            got += (size_t)n;
+        ok = got == len;
+        if (!ok)
+            EVENT("devmem_read_failed", ",\"got\":%zu,\"errno\":%d", got, errno);
+    }
+    rfd = open(devmem_path, O_RDONLY);
+    if (ok && rfd >= 0) {
+        n = pread(rfd, q, len, base);
+        same = n == (ssize_t)len && !memcmp(p, q, len);
+    }
+    if (ok)
+        hex16(p, len, hx);
+    EVENT("devmem", ",\"base\":%llu,\"len\":%zu,\"ok\":%d,\"via\":\"%s\",\"mmap_errno\":%d,\"bus\":%d,\"same_as_pread\":%d,\"sum\":%lu,\"hex16\":\"%s\"",
+          (unsigned long long)base, len, ok, via_mmap ? "mmap" : "read", mmap_errno, bus, same, ok ? sum_of(p, len) : 0, hx);
+    CHECK(ok && same == 1 && !bus);
+    return fails != 0;
+}
+
+static int holes(void)
+{
+    int fd = open("/proc/host/phys", O_RDONLY);
+    struct stat st;
+    unsigned char buf[8192];
+    uint64_t b, straddle = 0;
+    void *m;
+    ssize_t n;
+
+    CHECK(fd >= 0);
+    if (fd < 0)
+        return 1;
+    CHECK(fstat(fd, &st) == 0);
+    EVENT("stat", ",\"mode\":%o,\"is_chr\":%d,\"is_reg\":%d,\"size\":%llu", (unsigned)st.st_mode, S_ISCHR(st.st_mode) ? 1 : 0, S_ISREG(st.st_mode) ? 1 : 0, (unsigned long long)st.st_size);
+    CHECK(S_ISCHR(st.st_mode));
+
+    CHECK(lseek(fd, 0xF0000, SEEK_SET) == 0xF0000);
+    CHECK(lseek(fd, 16, SEEK_CUR) == 0xF0010);
+    CHECK(lseek(fd, 0, SEEK_END) == (off_t)(1ull << 48));
+    errno = 0;
+    CHECK(lseek(fd, -1, SEEK_SET) == (off_t)-1 && errno == EINVAL);
+    EVENT("lseek", ",\"ok\":1");
+
+    /* addresses no host mapping covers: EFAULT, and the host is still alive to answer the next call */
+    static const uint64_t far[] = { 1ull << 38, 1ull << 40, 1ull << 41, 1ull << 47, (1ull << 48) - 4096 };
+    for (unsigned i = 0; i < sizeof(far) / sizeof(far[0]); i++) {
+        errno = 0;
+        n = pread(fd, buf, 4096, far[i]);
+        EVENT("pread_far", ",\"pa\":%llu,\"rc\":%zd,\"errno\":%d", (unsigned long long)far[i], n, errno);
+        CHECK(n == -1 && errno == EFAULT);
+    }
+    n = pread(fd, buf, 16, 1ull << 48);                      /* past the end of the view: EOF */
+    CHECK(n == 0);
+    errno = 0;
+    n = pread(fd, buf, 16, (1ull << 48) - 8);                /* clipped at the end of the view, then unreadable */
+    EVENT("pread_end", ",\"rc\":%zd,\"errno\":%d", n, errno);
+    CHECK(n == -1 && errno == EFAULT);
+
+    /* the first unmapped page above a mapped one, on a 1 GiB grid below 256 GiB: a read straddling it returns the mapped part, then EFAULT */
+    for (b = 1ull << 30; b <= 256ull << 30 && !straddle; b += 1ull << 30) {
+        if (pread(fd, buf, 1, b - 4096) == 1 && pread(fd, buf, 1, b) == -1 && errno == EFAULT)
+            straddle = b;
+    }
+    if (straddle) {
+        off_t pos = (off_t)(straddle - 4096);
+        ssize_t a, c;
+        errno = 0;
+        CHECK(lseek(fd, pos, SEEK_SET) == pos);
+        a = read(fd, buf, 8192);                             /* the mapped page only */
+        errno = 0;
+        c = read(fd, buf, 8192);                             /* nothing left to read: EFAULT */
+        EVENT("straddle", ",\"boundary\":%llu,\"first\":%zd,\"second\":%zd,\"errno\":%d", (unsigned long long)straddle, a, c, errno);
+        CHECK(a == 4096 && c == -1 && errno == EFAULT);
+    } else {
+        EVENT("straddle", ",\"boundary\":0");               /* no such edge found on the grid (everything below 256 GiB mapped or nothing mapped past the first page) */
+    }
+
+    /* mmap: no host page descriptor, no mapping (ENXIO); none of it may bus-error */
+    errno = 0;
+    m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 1ull << 40);
+    EVENT("mmap_far", ",\"failed\":%d,\"errno\":%d", m == MAP_FAILED, errno);
+    CHECK(m == MAP_FAILED && errno == ENXIO);
+    errno = 0;
+    m = mmap(NULL, 16 * 4096, PROT_READ, MAP_SHARED, fd, 0xF0000);          /* the legacy BIOS window dmidecode scans: ROM has no vm_page */
+    if (m == MAP_FAILED) {
+        EVENT("mmap_bios", ",\"failed\":1,\"errno\":%d", errno);
+        CHECK(errno == ENXIO);
+    } else {
+        unsigned char *copy = malloc(16 * 4096);
+        int bus = guarded_copy(copy, m, 16 * 4096);
+        EVENT("mmap_bios", ",\"failed\":0,\"bus\":%d", bus != 0);
+        CHECK(bus == 0);
+        free(copy);
+        munmap(m, 16 * 4096);
+    }
+    EVENT("done", ",\"fails\":%d", fails);
+    return fails != 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && !strcmp(argv[1], "files"))
@@ -172,6 +358,10 @@ int main(int argc, char **argv)
         return hold(atoi(argv[2]));
     if (argc >= 3 && !strcmp(argv[1], "phys"))
         return phys(strtoull(argv[2], NULL, 0));
-    fprintf(stderr, "usage: host_view_probe files | hold SECONDS | phys PA\n");
+    if (argc >= 4 && !strcmp(argv[1], "devmem"))
+        return devmem(strtoull(argv[2], NULL, 0), strtoull(argv[3], NULL, 0));
+    if (argc >= 2 && !strcmp(argv[1], "holes"))
+        return holes();
+    fprintf(stderr, "usage: host_view_probe files | hold SECONDS | phys PA | devmem PA LEN | holes\n");
     return 2;
 }

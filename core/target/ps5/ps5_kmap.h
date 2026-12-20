@@ -40,6 +40,8 @@ struct ps5_kmap_stats {
 void ps5_kmap_stats_get(struct ps5_kmap_stats *out);
 /* The page-directory entry of a kernel address (read-only walk through the DMAP; 0 when the PML4 / PDP entry is empty or a 1 GiB leaf). */
 volatile ps5_u64 *ps5_kmap_pde(ps5_u64 kva);
+/* Is the kernel virtual address translated in the kernel pmap (read-only walk through the DMAP, a leaf at any level counts)?  The only safe way to ask before dereferencing an address no code of the core mapped itself. */
+int ps5_kmap_mapped(ps5_u64 kva);
 /* One 2 MiB leaf (kva and pa 2 MiB aligned, read/write, write-back): replaces the PDE of the region, which must be the empty page-table page the kernel pre-created (the caller has saved it, see ps5_ram.c) or empty.
  * 22 / 2 / 17 as above (17: the PDE is already a leaf).  The leaf is removed by the caller restoring the saved PDE (ps5_kmap_leaf_restore). */
 int ps5_kmap_leaf2m(ps5_u64 kva, ps5_u64 pa);

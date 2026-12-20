@@ -76,6 +76,7 @@ static int m_maps(lkl_u32 pid, lkl_u32 skip, struct lkl_host_map_entry *e, lkl_u
 static int m_aget(lkl_u32 *pid, char name[LKL_HOST_NAME_MAX]) { if (!active_pid) return LKL_ENOENT; *pid = active_pid; strcpy(name, find(active_pid)->name); return 0; }
 static int m_aset(lkl_u32 pid) { if (!find(pid)) return LKL_ESRCH; active_pid = pid; return 0; }
 static int m_pinfo(lkl_u64 *max, lkl_u64 *base) { *max = sizeof(phys_mem); *base = 0xfffff80000000000ull; return 0; }
+static int m_pageok(lkl_u64 pa) { return (pa < sizeof(phys_mem) && pa != 0x3000) ? 0 : LKL_ENXIO; }
 static int m_pread(lkl_u64 pa, void *buf, lkl_u32 len) { phys_calls++; if (pa + len > sizeof(phys_mem)) return LKL_EFAULT; memcpy(buf, phys_mem + pa, len); return 0; }
 static int m_pwrite(lkl_u64 pa, const void *buf, lkl_u32 len) { phys_calls++; if (pa + len > sizeof(phys_mem)) return LKL_EFAULT; memcpy(phys_mem + pa, buf, len); return 0; }
 
@@ -139,6 +140,22 @@ static void test_phys(void)
       INIT(pi); CHECK_EQ(K(LKL_CTL_HOST_PHYS_INFO, &pi), 0); CHECK_EQ(pi.caps, LKL_HOST_PHYS_C_READ);
       INIT(a); a.buf = (unsigned long)buf; a.len = 8; CHECK_EQ(K(LKL_CTL_HOST_PHYS_WRITE, &a), LKL_ENOSYS);
       lkl_host_backend_test_set(&full); }
+    /* mappable: the host VM has a descriptor for every page below the end of the mock memory except page 3 (a hole) */
+    { struct lkl_ctl_host_phys_map_args mp;
+      INIT(mp); mp.pa = 0x1000; mp.npages = 2; CHECK_EQ(K(LKL_CTL_HOST_PHYS_MAPPABLE, &mp), 0);
+      CHECK_EQ(U(LKL_CTL_HOST_PHYS_MAPPABLE, &mp), 0);
+      INIT(mp); mp.pa = 0x2000; mp.npages = 2; CHECK_EQ(K(LKL_CTL_HOST_PHYS_MAPPABLE, &mp), LKL_ENXIO);        /* page 3 has no descriptor */
+      INIT(mp); mp.pa = 0x3000; mp.npages = 1; CHECK_EQ(K(LKL_CTL_HOST_PHYS_MAPPABLE, &mp), LKL_ENXIO);
+      INIT(mp); mp.pa = 0xf000; mp.npages = 2; CHECK_EQ(K(LKL_CTL_HOST_PHYS_MAPPABLE, &mp), LKL_ENXIO);        /* runs off the end of the mock memory */
+      INIT(mp); mp.pa = 0x1001; mp.npages = 1; CHECK_EQ(K(LKL_CTL_HOST_PHYS_MAPPABLE, &mp), LKL_EINVAL);      /* not page aligned */
+      INIT(mp); mp.pa = 0x1000; mp.npages = 0; CHECK_EQ(K(LKL_CTL_HOST_PHYS_MAPPABLE, &mp), LKL_EINVAL);
+      INIT(mp); mp.pa = 0x1000; mp.npages = LKL_HOST_PHYS_MAP_PAGES + 1; CHECK_EQ(K(LKL_CTL_HOST_PHYS_MAPPABLE, &mp), LKL_EINVAL);
+      INIT(mp); mp.pa = ~0ull & ~0xfffull; mp.npages = 2; CHECK_EQ(K(LKL_CTL_HOST_PHYS_MAPPABLE, &mp), LKL_EINVAL);   /* wraps */
+      INIT(mp); mp.pa = 0x1000; mp.npages = 1; mp.flags = 1; CHECK_EQ(K(LKL_CTL_HOST_PHYS_MAPPABLE, &mp), LKL_EINVAL);
+      { struct lkl_host_backend nook = full; nook.phys_page_ok = NULL; lkl_host_backend_test_set(&nook);
+        INIT(mp); mp.pa = 0x1000; mp.npages = 1; CHECK_EQ(K(LKL_CTL_HOST_PHYS_MAPPABLE, &mp), LKL_ENOSYS); lkl_host_backend_test_set(&full); }
+      { struct lkl_host_backend none = full; none.phys_read = NULL; lkl_host_backend_test_set(&none);
+        INIT(mp); mp.pa = 0x1000; mp.npages = 1; CHECK_EQ(K(LKL_CTL_HOST_PHYS_MAPPABLE, &mp), LKL_ENOSYS); lkl_host_backend_test_set(&full); } }
 }
 
 static void test_proc(void)
@@ -241,6 +258,7 @@ static void test_guest_door(void)
 
 int main(void)
 {
+    full.phys_page_ok = m_pageok;
     lkl_host_backend_test_set(&full);
     test_mem(); test_phys(); test_proc(); test_active(); test_dispatch(); test_guest_door();
     printf("core_host_ctl_host: %d checks, %d failures\n", checks, fails);

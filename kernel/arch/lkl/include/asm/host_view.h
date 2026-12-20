@@ -19,6 +19,7 @@ enum lkl_ctl_host_op {
     LKL_CTL_HOST_PHYS_INFO  = 0x101,  /* struct lkl_ctl_host_phys_info_args: physical view geometry, capabilities, the mmap alias */
     LKL_CTL_HOST_PHYS_READ  = 0x102,  /* struct lkl_ctl_host_phys_args: copy len (<= 4096) bytes from host physical address pa to buf */
     LKL_CTL_HOST_PHYS_WRITE = 0x103,  /* struct lkl_ctl_host_phys_args: copy len (<= 4096) bytes from buf to host physical address pa */
+    LKL_CTL_HOST_PHYS_MAPPABLE = 0x104, /* struct lkl_ctl_host_phys_map_args: can the mmap alias enter every page of [pa, pa + npages * 4096)?  0, or ENXIO when a page has no host vm_page */
     LKL_CTL_HOST_PROC_LIST  = 0x110,  /* struct lkl_ctl_host_proc_list_args: the host's pids, fresh on every call */
     LKL_CTL_HOST_PROC_INFO  = 0x111,  /* struct lkl_ctl_host_proc_info_args: one process: name, state, threads, memory by type, backend extras */
     LKL_CTL_HOST_PROC_MAPS  = 0x112,  /* struct lkl_ctl_host_proc_maps_args: a window of one process's address space map */
@@ -117,9 +118,17 @@ struct lkl_ctl_host_phys_info_args {
 struct lkl_ctl_host_phys_args {
     __u32 size;
     __u32 flags;
-    __u64 pa;                             /* in: host physical address, no range check */
+    __u64 pa;                             /* in: host physical address; a page the host's direct map does not cover is EFAULT (never a host fault) */
     __u64 buf;                            /* in: pointer of the call's flavour */
     __u32 len;                            /* in: 1..LKL_HOST_PHYS_CHUNK */
+    __u32 pad;
+};
+#define LKL_HOST_PHYS_MAP_PAGES  4096u
+struct lkl_ctl_host_phys_map_args {
+    __u32 size;
+    __u32 flags;
+    __u64 pa;                             /* in: 4 KiB aligned host physical address of the first page */
+    __u32 npages;                         /* in: 1..LKL_HOST_PHYS_MAP_PAGES 4 KiB pages */
     __u32 pad;
 };
 

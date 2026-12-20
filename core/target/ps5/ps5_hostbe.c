@@ -26,6 +26,7 @@
 #include "lkl_keep.h"
 #include "lkl_kimports.h"
 #include "lkl_host.h"
+#include "ps5_kmap.h"
 
 #define PAGE16 ps5_fw(PS5_FW_PS5_CONST_VM_PAGE_SIZE)     /* the native page: Sony's direct-memory alignment and the unit of the per-domain free counters */
 #define KPTR(p) ((p) >= 0xffff800000000000ull)
@@ -349,15 +350,55 @@ static int hb_phys_info(lkl_u64 *phys_max, lkl_u64 *dmap_base)
     return 0;
 }
 
+/* A DMAP address no PTE covers is a kernel page fault: a console panic.  So every page of the range must be translated in the kernel pmap first (ps5_kmap_mapped); a range the
+ * walk refuses is EFAULT.  Only the first 512 GiB of physical space is asked about: the console's RAM sits far below it, and a larger address would make the DMAP formula wrap
+ * into other kernel regions whose translations are not direct-map translations. */
+#define PHYS_DMAP_SPAN (1ull << 39)
+
+static int phys_span_mapped(lkl_u64 pa, lkl_u32 len)
+{
+    const lkl_u64 end = pa + len;
+    lkl_u64 p;
+
+    if (end > PHYS_DMAP_SPAN)
+        return 0;
+    for (p = pa & ~0xfffull; p < end; p += 0x1000ull)
+        if (!ps5_kmap_mapped((lkl_u64)(unsigned long)ps5_mm_raw_get()->dmap(p)))
+            return 0;
+    return 1;
+}
+
 static int hb_phys_read(lkl_u64 pa, void *buf, lkl_u32 len)
 {
+    if (!phys_span_mapped(pa, len))
+        return LKL_EFAULT;
     lkl_copy(buf, ps5_mm_raw_get()->dmap(pa), len);
     return 0;
 }
 
 static int hb_phys_write(lkl_u64 pa, const void *buf, lkl_u32 len)
 {
+    if (!phys_span_mapped(pa, len))
+        return LKL_EFAULT;
     lkl_copy(ps5_mm_raw_get()->dmap(pa), buf, len);
+    return 0;
+}
+
+/* A page the guest may map (see lkl_host_backend.h phys_page_ok): Sony's PHYS_TO_VM_PAGE must answer a descriptor whose own physical-address field (kabi vm_page_phys_addr, +0x30) names this
+ * 16 KiB group.  A descriptor of a page the kernel never initialised reads phys_addr 0, so group 0 is refused outright.  [INFERENCE] That Sony's lookup answers such a zeroed or NULL entry
+ * for holes (the amd64 FreeBSD behaviour it descends from) is not read from a console; the check is what makes the answer safe either way, and a wrong refusal only costs the mmap (pread still works). */
+static int hb_phys_page_ok(lkl_u64 pa)
+{
+    const lkl_u64 group = pa & ~(PAGE16 - 1);
+    lki_ptr m;
+
+    if (KI->PHYS_TO_VM_PAGE == 0 || kab->vm_page_phys_addr == LKL_KABI_ABSENT)
+        return LKL_ENOSYS;
+    if (group == 0)
+        return LKL_ENXIO;
+    m = KI->PHYS_TO_VM_PAGE(pa);
+    if (m == 0 || rd64((ps5_u64)(unsigned long)m + kab->vm_page_phys_addr) != group)
+        return LKL_ENXIO;
     return 0;
 }
 
@@ -421,6 +462,7 @@ const struct lkl_host_backend lkl_ps5_host_backend = {
     .phys_info = hb_phys_info,
     .phys_read = hb_phys_read,
     .phys_write = hb_phys_write,
+    .phys_page_ok = hb_phys_page_ok,
     .fs = &lkl_ps5_host_fs_ops,                        /* ps5_hostfs.c: the host file tree on Sony's kern_* entries (no symlink creation) */
     .exec = &lkl_ps5_host_exec_ops,                    /* ps5_hostfs.c: host programs through elfldr */
 };

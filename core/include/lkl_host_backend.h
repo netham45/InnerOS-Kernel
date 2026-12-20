@@ -44,17 +44,22 @@ struct lkl_host_backend {
     int (*active_get)(lkl_u32 *pid, char name[LKL_HOST_NAME_MAX]);
     int (*active_set)(lkl_u32 pid);
 
-    /* Raw physical memory through the host kernel's direct map; no range check.  `buf` is a kernel buffer, len <= LKL_HOST_PHYS_CHUNK.  phys_info reports the
+    /* Raw physical memory through the host kernel's direct map.  `buf` is a kernel buffer, len <= LKL_HOST_PHYS_CHUNK.  A backend MUST return LKL_EFAULT for a range the direct map
+     * does not cover (reading an unmapped direct-map address is a host kernel fault); there is no other range check.  phys_info reports the
      * geometry; both NULL = no physical view (ENOSYS).  phys_write NULL = read-only backend. */
     int (*phys_info)(lkl_u64 *phys_max, lkl_u64 *dmap_base);
     int (*phys_read)(lkl_u64 pa, void *buf, lkl_u32 len);
     int (*phys_write)(lkl_u64 pa, const void *buf, lkl_u32 len);
+    /* Optional: 0 when the 4 KiB aligned physical page `pa` has a live host page descriptor the projection may enter (pmap_enter) for a /proc/host/phys mmap; ENXIO when it has none (ROM, device
+     * memory, a hole: on amd64 FreeBSD PHYS_TO_VM_PAGE answers a zeroed, never initialised descriptor for such a page, and entering it crashes the pmap).  NULL = mmap of the view is refused (ENOSYS);
+     * reads and writes never need it. */
+    int (*phys_page_ok)(lkl_u64 pa);
 
     /* The host's file tree (innerhostfs, ops 0x180-0x1bf; lkl_host_fs.h) and running host programs (binfmt_host, ops 0x1c0-0x1ff; lkl_host_exec.h).  NULL = ENOSYS. */
     const struct lkl_host_fs_ops *fs;
     const struct lkl_host_exec_ops *exec;
 
-    void *reserved[6];              /* later growth; NULL */
+    void *reserved[5];              /* later growth; NULL */
 };
 
 /* The backend of this build/boot (NULL = the platform has none: every host view op is ENOSYS). */

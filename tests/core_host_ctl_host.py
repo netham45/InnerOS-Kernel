@@ -39,13 +39,13 @@ def main():
         src = ROOT / 'kernel/arch/lkl/include/asm/host_view.h'
         core = (ROOT / 'core/include/lkl_core_abi.h').read_text()
         names = ['lkl_host_pool', 'lkl_host_mem_info', 'lkl_host_proc_memt', 'lkl_host_proc_extra', 'lkl_host_proc_info', 'lkl_host_map_entry',
-                 'lkl_ctl_host_mem_args', 'lkl_ctl_host_phys_info_args', 'lkl_ctl_host_phys_args', 'lkl_ctl_host_proc_list_args',
+                 'lkl_ctl_host_mem_args', 'lkl_ctl_host_phys_info_args', 'lkl_ctl_host_phys_args', 'lkl_ctl_host_phys_map_args', 'lkl_ctl_host_proc_list_args',
                  'lkl_ctl_host_proc_info_args', 'lkl_ctl_host_proc_maps_args', 'lkl_ctl_host_active_args']
         def prog(header_incl):
             lines = ['#include <stddef.h>', '#include <stdio.h>', 'typedef unsigned int __u32; typedef unsigned long long __u64;', header_incl, 'int main(void){']
             lines += [f'printf("{n} %zu\\n", sizeof(struct {n}));' for n in names]
             lines += ['printf("maps %zu %zu %zu\\n", offsetof(struct lkl_ctl_host_proc_maps_args, skip), offsetof(struct lkl_ctl_host_proc_maps_args, gen), offsetof(struct lkl_ctl_host_proc_info_args, info));',
-                      'printf("ops %d %d %d\\n", LKL_CTL_HOST_MEM, LKL_CTL_HOST_PROC_MAPS, LKL_CTL_HOST_ACTIVE_SET); return 0; }']
+                      'printf("ops %d %d %d %d\\n", LKL_CTL_HOST_MEM, LKL_CTL_HOST_PHYS_MAPPABLE, LKL_CTL_HOST_PROC_MAPS, LKL_CTL_HOST_ACTIVE_SET); return 0; }']
             return '\n'.join(lines)
         outs = []
         for inc, flags in (('#include "lkl_core_abi.h"', ['-I', str(ROOT / 'core/include')]),
