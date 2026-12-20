@@ -634,6 +634,10 @@ struct gpu_job {
     struct gpu_res *ret_res;
     u64 ret_deadline;               /* never expires (~0): a proof waits while its connection lives; EOF / error / stop / DEAD end it */
     u64 ret_since, ret_logged;      /* gpu_now_ms() when queued / of the last progress line (one per 5 s) */
+    u64 ret_lane_ms;                /* gpu_now_ms() of the first proof frame sent for it (0: none yet): retire stage timers, see retire_stat_done */
+    u32 ret_sends, ret_pends;       /* proof frames sent / PENDING replies for it */
+    u64 park_ms;                    /* gpu_now_ms() when it was first parked behind a retirement (0: never, or already accounted) */
+    u32 park_kind;                  /* ret_kind of the retirement it first parked behind */
     u32 ret_kind, ret_slot, ret_gen, ret_ops;
     int ret_failed, ret_done;
     int ret_abandon;                /* RET_ABANDON_*: the proof cannot come (quarantined / lost context): answer the guest, keep the host object pinned */
@@ -1108,6 +1112,9 @@ struct gpu_ss_counters {
 extern struct gpu_ss_counters gpu_ss;
 #if LKL_CORE_TEST
 extern unsigned long gpu_job_leaks;         /* host-test builds: jobs recycled with a request that was never completed while the device was running */
+u64 gpu_retire_stat(u32 kind, u32 field);                       /* the retire stage counters of the current window (dev_gpu_virgl.inc) */
+u64 gpu_retire_park_stat(u32 victim, u32 kind, u32 field);
+void gpu_retire_stat_reset(void);
 #endif
 #define GSS_ADD(f, n) __atomic_add_fetch(&gpu_ss.f, (n), __ATOMIC_RELAXED)
 /* The asynchronous SUBMIT_STATUS counters (core-internal like gpu_ss; the host tests read them): submits started pending / completed / pending again (a stream with several in-place transfers) / settled by a send on the connection

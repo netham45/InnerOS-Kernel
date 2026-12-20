@@ -361,6 +361,129 @@ retire_wake_before(struct gpu_dev *g, u64 when)
         g->retire_due = when;
 }
 
+/* Retire stage timers (gpu worker thread only).  One window (GPU_RETIRE_STAT_WINDOW_MS) of completed retirements per kind: total = queued -> answered, lane = queued -> first proof
+ * frame sent (waiting for the connection's one proof lane), proof = first frame -> proof complete (round trips, PENDING polls), plus how many frames / PENDING replies it took; and the
+ * time the jobs that had to park behind a retirement waited, by victim command and by the kind of retirement they parked behind (anchor-wire: the anchor's busy wire).
+ * Printed as `ps5: gpu retire-phase` / `retire-park`. */
+#define GPU_RETIRE_STAT_WINDOW_MS 15000u
+struct retire_kstat { u64 n, total, total_max, lane, lane_max, proof, proof_max, sends, pends; };
+struct retire_pstat { u64 n, sum, max; };
+static struct retire_kstat retire_kwin[VT_RET_DUMB + 1];
+static struct retire_pstat retire_pwin[3][VT_RET_DUMB + 1];
+static u64 retire_stat_ms;
+
+static const char *const retire_kind_name[VT_RET_DUMB + 1] = {"anchor-wire", "ref", "backing", "owner", "close", "dumb"};
+
+static void
+retire_stat_done(const struct gpu_job *j, u64 now)
+{
+    struct retire_kstat *k;
+    u64 total, lane, proof;
+
+    if (j->ret_orphan || j->ret_kind == 0 || j->ret_kind > VT_RET_DUMB)
+        return;
+    k = &retire_kwin[j->ret_kind];
+    total = now - j->ret_since;
+    lane = (j->ret_lane_ms != 0 ? j->ret_lane_ms : now) - j->ret_since;
+    proof = j->ret_lane_ms != 0 ? now - j->ret_lane_ms : 0;
+    k->n++;
+    k->total += total;
+    k->lane += lane;
+    k->proof += proof;
+    k->sends += j->ret_sends;
+    k->pends += j->ret_pends;
+    if (total > k->total_max)
+        k->total_max = total;
+    if (lane > k->lane_max)
+        k->lane_max = lane;
+    if (proof > k->proof_max)
+        k->proof_max = proof;
+}
+
+/* A job that was parked behind a retirement has just been let through. */
+static void
+retire_unpark(struct gpu_job *j)
+{
+    struct retire_pstat *p;
+    u64 w;
+
+    if (j->park_ms == 0)
+        return;
+    w = gpu_now_ms() - j->park_ms;
+    p = &retire_pwin[j->hdr.type == VGPU_CMD_SUBMIT_3D ? 0 : (j->hdr.type == VGPU_CMD_CTX_ATTACH_RESOURCE || j->hdr.type == VGPU_CMD_CTX_DETACH_RESOURCE) ? 1 : 2]
+                    [j->park_kind <= VT_RET_DUMB ? j->park_kind : 0];
+    p->n++;
+    p->sum += w;
+    if (w > p->max)
+        p->max = w;
+    j->park_ms = 0;
+}
+
+static void
+retire_stat_window(void)
+{
+    static const char *const victim[3] = {"submit3d", "attach/detach", "other"};
+    u64 now = gpu_now_ms(), since = __atomic_load_n(&retire_stat_ms, __ATOMIC_RELAXED);
+    u32 i, v;
+
+    if (since == 0) {
+        __atomic_store_n(&retire_stat_ms, now, __ATOMIC_RELAXED);
+        return;
+    }
+    if (now - since < GPU_RETIRE_STAT_WINDOW_MS)
+        return;
+    for (i = 0; i <= VT_RET_DUMB; i++) {
+        const struct retire_kstat *k = &retire_kwin[i];
+
+        if (k->n != 0)                                  /* lkl_printf keeps 199 characters: avg/max in ms */
+            lkl_printf("ps5: gpu retire kind=%s n=%llu total=%llu/%llu lane=%llu/%llu proof=%llu/%llu sends=%llu pending=%llu\n",
+                       retire_kind_name[i], (unsigned long long)k->n,
+                       (unsigned long long)(k->total / k->n), (unsigned long long)k->total_max,
+                       (unsigned long long)(k->lane / k->n), (unsigned long long)k->lane_max,
+                       (unsigned long long)(k->proof / k->n), (unsigned long long)k->proof_max,
+                       (unsigned long long)k->sends, (unsigned long long)k->pends);
+        for (v = 0; v < 3; v++) {
+            const struct retire_pstat *p = &retire_pwin[v][i];
+
+            if (p->n != 0)
+                lkl_printf("ps5: gpu retire-park victim=%s behind=%s n=%llu wait=%llu/%llu\n", victim[v], retire_kind_name[i],
+                           (unsigned long long)p->n, (unsigned long long)(p->sum / p->n), (unsigned long long)p->max);
+        }
+    }
+    dev_memset(retire_kwin, 0, sizeof(retire_kwin));
+    dev_memset(retire_pwin, 0, sizeof(retire_pwin));
+    __atomic_store_n(&retire_stat_ms, now, __ATOMIC_RELAXED);
+}
+
+#if LKL_CORE_TEST
+/* Host tests read the current window: field 0 n, 1 total max, 2 lane max, 3 proof max, 4 sends, 5 PENDING replies, 6 lane sum, 7 proof sum. */
+u64
+gpu_retire_stat(u32 kind, u32 field)
+{
+    const struct retire_kstat *k = &retire_kwin[kind <= VT_RET_DUMB ? kind : 0];
+    const u64 v[8] = {k->n, k->total_max, k->lane_max, k->proof_max, k->sends, k->pends, k->lane, k->proof};
+
+    return field < 8 ? v[field] : 0;
+}
+
+/* Parked-job counters: victim 0 SUBMIT_3D, 1 attach/detach, 2 other; field 0 n, 1 max wait ms. */
+u64
+gpu_retire_park_stat(u32 victim, u32 kind, u32 field)
+{
+    const struct retire_pstat *p = &retire_pwin[victim < 3 ? victim : 2][kind <= VT_RET_DUMB ? kind : 0];
+
+    return field == 0 ? p->n : p->max;
+}
+
+void
+gpu_retire_stat_reset(void)
+{
+    dev_memset(retire_kwin, 0, sizeof(retire_kwin));
+    dev_memset(retire_pwin, 0, sizeof(retire_pwin));
+    __atomic_store_n(&retire_stat_ms, gpu_now_ms(), __ATOMIC_RELAXED);
+}
+#endif
+
 static void
 retire_hold(struct gpu_job *j, const char *why)
 {
@@ -469,6 +592,7 @@ retire_io(struct gpu_dev *g, struct gpu_ctx *c, int e)
         if (status == VT_PROOF_PENDING) {
             u32 shift = lane->pending_replies < 3 ? lane->pending_replies++ : 3;
 
+            ++j->ret_pends;
             lane->retry = gpu_now_ms() + (1u << shift); /* fast normal completions, bounded poll under contention */
         } else {
             if (status == VT_PROOF_REFUSED && c != NULL && c->renderer_error && lane->kind == VT_RET_REF && j->ret_kind == VT_RET_OWNER) {
@@ -533,6 +657,9 @@ retire_send(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c,
         lane->id = id;
         lane->pending_replies = 0;
     }
+    if (j->ret_lane_ms == 0)
+        j->ret_lane_ms = now;
+    ++j->ret_sends;
     --*budget;
     if (c != NULL)
         watch_pause(g, c);
@@ -550,6 +677,7 @@ retire_finish(struct gpu_dev *g, struct gpu_job *j)
     struct gpu_res *r = j->ret_res;
     u32 rid = r != NULL ? r->id : 0;
 
+    retire_stat_done(j, gpu_now_ms());
     if (j->ret_kind == VT_RET_OWNER) {
         int blob = r->virgl_blob;
         GPU_RT(r->kind == GRK_2D ? 'u' : 'U', 0, r->id, 0);
@@ -932,6 +1060,10 @@ static void
 retire_park(struct gpu_job *j, struct gpu_job **head, struct gpu_job **tail)
 {
     j->deferred = 1;
+    if (j->park_ms == 0) {
+        j->park_ms = gpu_now_ms();
+        j->park_kind = 0;
+    }
     if (*tail == NULL || (*tail)->order < j->order) {
         j->next = NULL;
         if (*tail != NULL)
@@ -1030,6 +1162,8 @@ retire_depends(struct gpu_dev *g, struct gpu_job *j)
             sc_flush_enter_tl0(g, j);
         GPU_PF_WAIT(j, GPF_WAIT_RETIRE_BARRIER, dep->pf_id);
         retire_park(j, &dep->ret_head, &dep->ret_tail);
+        if (j->park_kind == 0)
+            j->park_kind = dep->ret_kind;
         return 1;
     }
     return 0;

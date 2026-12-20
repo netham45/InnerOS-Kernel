@@ -4084,6 +4084,48 @@ static void test_unref_inplace_waits_for_server(void)
     check_baseline("unref-inplace-waits");
 }
 
+/* The retire stage timers (`ps5: gpu retire` / `retire-park`): an UNREF whose first importer proof is answered 300 ms late is one OWNER retirement whose total and proof time are
+ * that long and whose first proof frame went out at once (lane), and a SUBMIT_3D of an importing context that arrives meanwhile is parked behind it for about as long. */
+static void test_retire_stage_timers(void)
+{
+    enum { W = 16, H = 8, BYTES = W * H * 4, ID = 7801 };
+    struct gcfg gc = GC_DEFAULT;
+    struct { struct vh h; u32 id, pad; } un;
+    struct vreq unref, sub;
+    u32 used, nop = 0;
+    u8 *backing;
+
+    gc.flags = LKL_GPU_F_VIRGL;
+    srv_reset();
+    __atomic_store_n(&gpu_staging, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.fence_auto, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    backing = ram_alloc(BYTES, 4096);
+    CHECK(c_ctx_create(41, 2) == VR_OK && c_ctx_create(42, 2) == VR_OK);
+    CHECK(virgl_create(ID, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 41, ID) == VR_OK && c_res(VC_ATTACH, 42, ID) == VR_OK);
+    CHECK(sc_attach(ID, backing, BYTES, NULL, 0) == VR_OK);
+    gpu_retire_stat_reset();
+    srv_misbehave(MB_DELAY, 0x110, 1);
+    mkh(&un.h, VC_UNREF, 0, 0, 0, 0); un.id = ID; un.pad = 0;
+    unref = vg_post(&un, sizeof(un), NULL, 0, 24);
+    CHECK(srv_wait_count(-1, 0x110, 1, 1000));                   /* the proof is on the wire and its answer is late */
+    sub = c_submit_post(41, 0, VF_FENCE | VF_RING, 211, &nop, 4, 4, 1);
+    CHECK(vg_wait(&unref, &used, 3000) == 0 && resp_type(&unref) == VR_OK);
+    CHECK(vg_wait(&sub, &used, 3000) == 0 && resp_type(&sub) == VR_OK);
+    CHECK(gpu_retire_stat(VT_RET_OWNER, 0) == 1);
+    CHECK(gpu_retire_stat(VT_RET_OWNER, 1) >= 250);             /* total */
+    CHECK(gpu_retire_stat(VT_RET_OWNER, 3) >= 250);             /* the first frame went out at once: the wait is proof time ... */
+    CHECK(gpu_retire_stat(VT_RET_OWNER, 2) < gpu_retire_stat(VT_RET_OWNER, 3));  /* ... not lane time */
+    CHECK(gpu_retire_stat(VT_RET_OWNER, 4) >= 1);               /* sends */
+    CHECK(gpu_retire_park_stat(0, VT_RET_OWNER, 0) >= 1);       /* the submit waited behind the OWNER retirement */
+    CHECK(gpu_retire_park_stat(0, VT_RET_OWNER, 1) >= 200);
+    CHECK(c_ctx_destroy(41) == VR_OK && c_ctx_destroy(42) == VR_OK);
+    gpu_down();
+    check_baseline("retire-stage-timers");
+}
+
 static void test_retirement_independent(void)
 {
     enum { W = 64, H = 48, OLD = 7710, DISPLAY = 7711 };

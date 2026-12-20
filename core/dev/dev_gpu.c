@@ -4076,6 +4076,7 @@ recheck:
 #endif
     if (g->retire_head != NULL && retire_depends(g, j))
         return;
+    retire_unpark(j);
     if (vt_fixed_active(&g->virgl_anchor) && retire_anchor_busy(g, j))
         return;
     if (g->pending_blobs != 0 || g->pending_sync_waits != 0) {
@@ -4734,6 +4735,7 @@ gpu_worker(void *arg)
         gpu_live_tick(g);
         if (!lkl_host_is_dead()) {
             gpu_trace_window(g);
+            retire_stat_window();
             vs_deadline_scan(g);
             /* A busy owner's wire must not block releases for other owners.
              * Tickets are independent, so ready entries may be swapped out
