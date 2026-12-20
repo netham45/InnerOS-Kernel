@@ -14,6 +14,7 @@ disk).  The verdict is the longest latency of each probe whose operation STARTED
 NOT console evidence: the tier is a VM and its disk is a file on the VM's disk; the model reproduces the SHAPE of the console's stall, not Sony's BFS.
 """
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -39,6 +40,8 @@ MAX_MS = int(os.environ.get('DISKSTALL_MAX_MS', '500'))
 SCEN = os.environ.get('DISKSTALL_SCEN', 'fs,swap').split(',')
 PROBES = os.environ.get('DISKSTALL_PROBES', '')                # comma list of probe names (default all) and the token `nowbt` (blk-wbt off on the modelled disk)
 WB_KIB = os.environ.get('DISKSTALL_WB_KIB', '4096')       # the PS5's write-back ring (root 4 MiB, swap 32 MiB); 0 = the FreeBSD tier's write-through
+LOGS_EVERY = int(os.environ.get('DISKSTALL_LOGS_EVERY', '6'))        # the harness reads the core log and the console every N polls of the probe (0.5 s each)
+SNAP = os.environ.get('DISKSTALL_SNAP', '1') == '1'                # lease and host-thread snapshots while the probe runs
 POOL_OFF = os.environ.get('DISKSTALL_POOL_OFF', '0') == '1'   # the "before" of the A/B: no spare kthreads, no object reserve (test blobs only)
 ARM_KIB = 1048576                  # 1 GiB: the doorbell reads of the probe
 SECS = AFTER_MS / 1000 + PERIOD_MS / 1000 * REPEAT + 3
@@ -82,20 +85,25 @@ class Diskstall(bp.Blkprobe):
         deadline = time.monotonic() + seconds
         t0 = time.monotonic()
         self.snaps = []
+        self.polls = 0
         while True:
-            self.logs(step + '-console')
+            self.polls += 1
+            if self.polls % LOGS_EVERY == 0:
+                self.logs(step + '-console')
             rows = self.control(step, 'wait', '--nohang', str(pid))
             row = next((v for v in reversed(rows) if v.get('operation') == 'wait'), None)
             self.check(step + '-result', row is not None, rows, blocked=True)
             if row.get('pid') != 0:
                 self.logs(step + '-final-console')
                 return row
-            if '-run-' in step:
+            if '-run-' in step and SNAP:
+                at = round(time.monotonic() - t0, 1)
                 try:
                     snap = self.control(step + '-lease', 'snapshot', 'lease', '--cpus')
-                    self.snaps.append((round(time.monotonic() - t0, 1), [r for r in snap if r.get('operation') != 'result'][:3]))
+                    thr = self.control(step + '-thr', 'snapshot', 'core', '--threads')
+                    self.snaps.append((at, [r for r in snap if r.get('operation') != 'result'][:3], json.dumps(thr)[:30000]))
                 except Exception as exc:                           # a wedged lease refuses the snapshot (EBUSY after the ctl budget): that is the evidence
-                    self.snaps.append((round(time.monotonic() - t0, 1), str(exc)[:300]))
+                    self.snaps.append((at, str(exc)[:300], ''))
             if time.monotonic() >= deadline:
                 self.any_timeout = True
                 raise common.Failure(step + ': Linux WAIT deadline exceeded')

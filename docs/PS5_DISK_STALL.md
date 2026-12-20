@@ -80,8 +80,14 @@ Results (VM, `artifacts/diskstall-*.jsonl`, longest latency of an operation that
 * Swap scenario, pure disk stall (famine off, `diskstall-nofam-1`): `timer`, `tmpfs`, `rootrd` unaffected (< 105 ms); `alloc`, `thread`, `fork`, `exec`, `otherfs`, `otherbulk` wait 6-6.4 s: kswapd and the
   direct reclaimers sit in `swap_writepage -> submit_bio -> wbt_wait` (`blk_mq_get_tag` with blk-wbt off, `diskstall-nofam-nowbt-3`): a stuck swap disk blocks whoever needs memory, with or without wbt.  That is
   the one thing a stuck swap disk may do to a process that needs a page; it is not removable without failing swap writes.
-* **Not fixed: swap stall with the famine model on** (`diskstall-pool-5swap`): everything, including `timer` and `spin`, stalls for the window although the lease snapshots taken during it show every CPU token
-  free.  The cause is not identified (the model gates every `host_kmalloc` and kthread creation, so it may be a gate on a path the console does not have); the swap-famine rows are therefore not evidence either way.
+* **Not identified: the swap stall with the famine model on** (`diskstall-pool-5swap`, `poll-A`): `timer` and `spin` froze for the window while the lease snapshots showed every CPU token free.  It does not
+  reproduce reliably with the same blob and options: `timer` max in-window was 8.1 s (`poll-A`, harness reading the core log and console every 0.5 s), 0.14 s (`trace-2`, same polling), 2.4 s (`trace-4`) and 0.11 s
+  (`thr-2`, sparse polling), so the polling interval is not the switch.  Evidence gathered with the test-only gate trace (`core: famine gate site=... token=... ctl=... n=...`, printed when the model is
+  disarmed; offsets are into `__core_text_start`): in `trace-2` the gated calls were `ft_op_mem_alloc` (2833, the proc layer's `mem_alloc`, creators) and `lkl_host_ctl_budget_set` (198, the ctl thread's
+  host record), both with `ctl=0` -- the kernel's control lock (the lock every unbound lease acquisition, the irq pumps included, queues behind) was **not** held across a gate.  A rule making the control-lock
+  owner's allocations `M_NOWAIT` was tried and withdrawn: the first run with it lost the FreeBSD test VM's ssh for >30 s, and the trace did not show the hypothesis it was meant for.  What remains
+  unexplained is a guest-side or scheduler-side pause with free tokens; it is a property of the model run (1 GiB guest swapping 600 MiB, 4 vCPUs, one lklctl process every 0.5 s), and the guest's own
+  direct-reclaim in `swap_writepage` (every task needing a page sleeps in `wbt_wait` / `blk_mq_get_tag` while the swap disk is stuck) reproduces it without the famine coupling for `alloc` / `fork` / `exec`.
 
 ### The root disk's host dirty data (the Steam shader-replay freeze)
 

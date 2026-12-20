@@ -118,6 +118,14 @@ host_alloc_audit_report(void)
     HK(free)(tab, HK(m_lkl));
 }
 
+extern _Bool lkl_host_control_owned(void) __attribute__((weak));     /* kernel: this thread holds the control lock (host_internal.h host_control_owner) */
+
+int
+host_control_owner(void)
+{
+    return lkl_host_control_owned != NULL && lkl_host_control_owned();
+}
+
 #if LKL_CORE_TEST
 extern unsigned long lkl_core_user_option(const char *key, unsigned long dflt);
 __attribute__((weak)) unsigned long lkl_core_user_option(const char *key, unsigned long dflt) { (void)key; return dflt; }
@@ -127,6 +135,7 @@ unsigned long long host_op_time(void);
  * the disk workers (host_test_stall_remaining_ns(0)) and, with blk_stall_famine=1, every sleeping host allocation and kthread creation (host_test_famine_wait) ask the same clock, so the
  * page famine that goes with a stuck BFS write is reproduced without a PS5. */
 static struct { u64 origin_ns; u32 armed; } stall_model;
+static void famine_report(void);
 
 void
 host_test_stall_arm(int on)
@@ -136,6 +145,7 @@ host_test_stall_arm(int on)
     if (!on) {
         if (__atomic_exchange_n(&stall_model.armed, 0, __ATOMIC_SEQ_CST) != 0)
             (void)host_log_printf("core: test stall model disarmed");
+        famine_report();
         return;
     }
     if (__atomic_load_n(&stall_model.armed, __ATOMIC_SEQ_CST) != 0)
@@ -171,16 +181,57 @@ host_test_stall_remaining_ns(int alloc)
     return off < len ? len - off : 0;
 }
 
+/* Who the famine gate held: the call sites (offset into the blob text) of the sleeping allocations and thread creations that met an open window, and whether the caller held the kernel's control lock
+ * (`ctl`: the one host thread that every lease acquisition of a thread without a bound task queues behind), printed when the model is disarmed. */
+extern char __core_text_start[] __attribute__((weak));
+extern _Bool lkl_cpu_held_by_self(void) __attribute__((weak));
+#define FAM_SITES 32u
+static struct { unsigned long key; u32 n; } fam_site[FAM_SITES];     /* key = offset << 3 | holds a CPU token << 2 | owns the control lock << 1 | 1 */
+
+static void
+famine_note(void *site)
+{
+    unsigned long off = (unsigned long)site - (unsigned long)__core_text_start;
+    unsigned long key = off << 3 | (unsigned long)(lkl_cpu_held_by_self != NULL && lkl_cpu_held_by_self()) << 2 | (unsigned long)(host_control_owner() != 0) << 1 | 1ul;
+    u32 i;
+
+    for (i = 0; i < FAM_SITES; i++) {
+        unsigned long cur = __atomic_load_n(&fam_site[i].key, __ATOMIC_ACQUIRE);
+        unsigned long none = 0;
+
+        if (cur == 0 && __atomic_compare_exchange_n(&fam_site[i].key, &none, key, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            cur = key;
+        if (cur == key) {
+            __atomic_add_fetch(&fam_site[i].n, 1, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+}
+
 void
-host_test_famine_wait(void)
+host_test_famine_wait(void *site)
 {
     u64 rem;
 
     while (host_ki != NULL && (rem = host_test_stall_remaining_ns(1)) != 0) {
+        famine_note(site);
         if (rem > 10000000ull)
             rem = 10000000ull;
         (void)HK(pause_sbt)("lklfam", (lkl_s64)((rem << 32) / 1000000000ull), 0, 0);
     }
+}
+
+static void
+famine_report(void)
+{
+    u32 i;
+
+    for (i = 0; i < FAM_SITES; i++)
+        if (fam_site[i].key != 0) {
+            (void)host_log_printf("core: famine gate site=%lx token=%u ctl=%u n=%u", fam_site[i].key >> 3, (unsigned)(fam_site[i].key >> 2 & 1), (unsigned)(fam_site[i].key >> 1 & 1), fam_site[i].n);
+            fam_site[i].key = 0;
+            fam_site[i].n = 0;
+        }
 }
 #endif
 
@@ -193,7 +244,7 @@ host_kmalloc_at(unsigned long size, int zero, u32 kind, void *caller)
     if (host_ki == NULL)
         return NULL;
 #if LKL_CORE_TEST
-    host_test_famine_wait();            /* a stuck disk starves the host of pages: M_WAITOK sleeps until it recovers */
+    host_test_famine_wait(caller);      /* a stuck disk starves the host of pages: M_WAITOK sleeps until it recovers */
 #endif
     p = HK(malloc)(size, HK(m_lkl), HOST_M_WAITOK | (zero ? HOST_M_ZERO : 0));
     tab = __atomic_load_n(&audit_tab, __ATOMIC_RELAXED);
