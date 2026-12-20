@@ -30,7 +30,7 @@ extern int lkl_printf(const char *fmt, ...);        /* the core log ring (host_l
 #if LKL_CORE_TEST
 extern unsigned long lkl_core_user_option(const char *key, unsigned long dflt);
 __attribute__((weak)) unsigned long lkl_core_user_option(const char *key, unsigned long dflt) { (void)key; return dflt; }   /* boot.c overrides it; host tests use this default */
-/* Test-only host read latency model (the core-test blob only, never a release): `blk_read_delay_us=N` makes every host read of disk unit `blk_read_delay_unit=` (0 = vda, default 3 = vdd)
+/* Test-only host read latency model (the core-test blob only, never a release): `blk_read_delay_us=N` makes every host read of disk unit `blk_read_delay_unit=` (0 = vda, default 3 = vdd, 98 = every disk, 99 = every disk but vda)
  * sleep N us before the kern_preadv, `blk_read_jitter_us=J` adds a uniform 0..J us on top and `blk_read_kib_ns=K` adds K ns per KiB of the call.  The console's host read is 0.5 ms for
  * <= 16 KiB and 1.5 ms near 256 KiB (docs/PS5_BLK_PATH_ANALYSIS.md section 2b, 7) where the test host's is a few us, so the swap-in measurements of docs/PS5_SWAP_LATENCY.md run the real
  * worker, lane and virtqueue structure against a console-like read time.  The sleep is on the worker, so the in-flight cap is the worker count. */
@@ -41,7 +41,9 @@ static void file_test_read_delay(int unit, u64 bytes)
     unsigned long us, kib_ns;
     u64 x;
 
-    if (unit != (int)lkl_core_user_option("blk_read_delay_unit", 3))
+    const unsigned long want = lkl_core_user_option("blk_read_delay_unit", 3);
+
+    if (want != 98 && (want == 99 ? unit == 0 : unit != (int)want))         /* 98: every disk, 99: every disk but vda (the root) */
         return;
     if (__atomic_load_n(&base, __ATOMIC_ACQUIRE) == ~0ul) {
         jitter = lkl_core_user_option("blk_read_jitter_us", 0);

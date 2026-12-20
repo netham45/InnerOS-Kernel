@@ -723,6 +723,28 @@ static unsigned swap_page_cluster(void)
     return v > 8 ? 8 : v;
 }
 
+/* Disk read-ahead: the window of every virtio-blk disk (the overlay's `virtio_blk.read_ahead_kb`, 32 KiB until now: it was tuned on a VM whose disk answers in microseconds).  The console's host read takes
+ * 0.5-0.8 ms for anything up to 256 KiB (the BL4 / HL2 `blk.rd<=256k` histograms: 0.69-0.80 ms, 0.59-0.74 ms for <= 16 KiB, 1.4-1.6 ms above 256 KiB) whatever its size, so a sequential read()
+ * is latency-bound: with the host read modelled at that cost (docs/PS5_LOAD_ATTRIBUTION.md) a buffered sequential read ran 91 / 137 / 241 / 393 MB/s at 32 / 64 / 128 / 256 KiB.  128 KiB is
+ * the kernel's own default and keeps the read-around of a random mapped file small (the kernel stops reading around a file after 100 net misses).  A swap-disk guest gets
+ * `virtio_blk.read_ahead_kb=128`; PS5WL_READ_AHEAD_KB=N overrides it (32 = the old value) and a `read_ahead_kb` in cmdline.extra wins over both. */
+static int read_ahead_wanted(void)
+{
+    if (config.cmdline_extra && strstr(config.cmdline_extra, "read_ahead_kb"))
+        return 0;
+    for (unsigned i = 0; i < LKL_BOOT_MAX_DISKS; i++)
+        if (config.disk[i].flags & LKL_BOOT_F_DISK_SWAP)
+            return 1;
+    return 0;
+}
+
+static unsigned read_ahead_kb(void)
+{
+    unsigned v = (unsigned)env_uint("PS5WL_READ_AHEAD_KB", 128);
+
+    return v > 4096 ? 4096 : v;
+}
+
 static int open_image(struct lkl_boot_disk *d, const char *img, unsigned flags, int root)
 {
     char underlying[256];
@@ -971,6 +993,15 @@ int ps5wl_session_boot_core(unsigned donated_mib)
         if (swap_cluster_wanted()) {
             char arg[48];
             int alen = snprintf(arg, sizeof(arg), " sysctl.vm.page-cluster=%u", swap_page_cluster());
+
+            if (alen < 0 || n + (size_t)alen + 1 > sizeof(cmdline_buf))
+                return -E2BIG;
+            memcpy(cmdline_buf + n, arg, (size_t)alen + 1);
+            n += (size_t)alen;
+        }
+        if (read_ahead_wanted()) {
+            char arg[48];
+            int alen = snprintf(arg, sizeof(arg), " virtio_blk.read_ahead_kb=%u", read_ahead_kb());
 
             if (alen < 0 || n + (size_t)alen + 1 > sizeof(cmdline_buf))
                 return -E2BIG;

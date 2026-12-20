@@ -4,8 +4,8 @@
  *   blk_probe fill  <dev> <MiB>                          write a non-zero pattern (reads of a sparse image would be answered without a device read)
  *   blk_probe rand  <dev> <bs> <qd> <secs> <MiB> [dir]   <qd> threads, each pread()s random aligned <bs> blocks of the first <MiB>; dir=1 (default) O_DIRECT, 0 buffered
  *   blk_probe seq   <dev> <bs> <qd> <secs> <MiB> [dir]   <qd> threads, each reads its own slice of the span sequentially in <bs> blocks (wraps)
- *   blk_probe fault <dev> <threads> <secs> <MiB> <random 0|1>  mmap the device read-only; threads touch one byte of random pages: the page-fault (major fault) path
- *   blk_probe buf   <dev> <MiB> [ra_kb]                  buffered sequential read() of the span through the page cache (cache dropped first); optionally sets read_ahead_kb first
+ *   blk_probe fault <dev> <threads> <secs> <MiB> <random 0|1|2>  mmap the device read-only; threads touch one byte per page: 0 sequential with read-around, 1 random pages with MADV_RANDOM, 2 random pages with read-around
+ *   blk_probe buf   <dev> <MiB> [ra_kb] [chunk_kb]       buffered sequential read() of the span through the page cache (cache dropped first) in chunk_kb calls (default 1024: a game's fread is 4 KiB); optionally sets read_ahead_kb first
  *   blk_probe swapin <dev> <MiB> <threads> <seq|rand|run16|slotseq> [knobs]   swap-in cost: mkswap+swapon <dev>, fill <MiB> of incompressible anonymous memory, MADV_PAGEOUT all of it, then <threads> threads
  *                                                          touch every page once (seq = ascending, rand = a random permutation, run16 = random 16-page runs, ascending inside a run, slotseq = pages evicted one by one in a random order and touched in that order: consecutive swap slots, scattered addresses) while the
  *                                                          touch latency and the /proc/vmstat deltas are taken.  knobs = comma list of page-cluster=N, vma_ra=0|1, vma_ra_order=N, ra_kb=N (the swap
@@ -32,6 +32,9 @@
 
 #define BUCKETS 64                      /* log2 microsecond buckets with 4 sub-buckets: 0..2^16 us */
 #define SUB 4
+
+static uint64_t vmstat(const char *key);   /* /proc/vmstat counter (below) */
+static int put(const char *path, const char *val);
 
 static uint64_t now_ns(void)
 {
@@ -175,16 +178,17 @@ static int run(const char *mode, const char *dev, unsigned long bs, unsigned qd,
     struct job *jobs;
     pthread_t *th;
     struct hist all;
-    uint64_t bytes = 0, t0;
-    char *map = NULL;
+    uint64_t bytes = 0, t0, pgin0 = vmstat("pgpgin");
+    char *map = NULL, extra[64];
 
     if (fd < 0)
         err("open");
     if (fault) {
+        put("/proc/sys/vm/drop_caches", "3");         /* a cold page cache, or the run measures memory */
         map = mmap(NULL, span, PROT_READ, MAP_SHARED, fd, 0);
         if (map == MAP_FAILED)
             err("mmap");
-        if (madvise(map, span, random ? MADV_RANDOM : MADV_NORMAL))
+        if (madvise(map, span, random == 1 ? MADV_RANDOM : MADV_NORMAL))      /* 2: random offsets WITH the kernel's read-around (a game's mapped paks) */
             err("madvise");
     }
     jobs = calloc(qd, sizeof(*jobs));
@@ -203,7 +207,8 @@ static int run(const char *mode, const char *dev, unsigned long bs, unsigned qd,
         hist_merge(&all, &jobs[i].h);
         bytes += jobs[i].bytes;
     }
-    report(mode, dev, bs, qd, &all, (now_ns() - t0) / 1e9, bytes, NULL);
+    snprintf(extra, sizeof(extra), ",\"pgpgin_kb\":%" PRIu64, vmstat("pgpgin") - pgin0);       /* what the device was asked for, to compare with the bytes the threads used */
+    report(mode, dev, bs, qd, &all, (now_ns() - t0) / 1e9, bytes, extra);
     close(fd);
     return 0;
 }
@@ -250,13 +255,14 @@ static int set_ra(const char *dev, unsigned kb)
     return 0;
 }
 
-static int buf_seq(const char *dev, uint64_t mib, unsigned ra_kb)
+static int buf_seq(const char *dev, uint64_t mib, unsigned ra_kb, unsigned chunk_kb)
 {
     int fd;
     char *buf;
     uint64_t off, t0, t1;
     struct hist h;
-    char extra[64];
+    char extra[96];
+    const uint64_t chunk = (uint64_t)(chunk_kb ? chunk_kb : 1024) << 10;
 
     if (ra_kb && set_ra(dev, ra_kb))
         err("set-ra");
@@ -264,20 +270,20 @@ static int buf_seq(const char *dev, uint64_t mib, unsigned ra_kb)
     if (fd < 0)
         err("open");
     posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-    if (posix_memalign((void **)&buf, 4096, 1 << 20))
+    if (posix_memalign((void **)&buf, 4096, chunk))
         err("memalign");
     memset(&h, 0, sizeof(h));
     t0 = now_ns();
-    for (off = 0; off < mib << 20; off += 1 << 20) {
+    for (off = 0; off < mib << 20; off += chunk) {
         uint64_t a = now_ns();
 
-        if (pread(fd, buf, 1 << 20, (off_t)off) != (1 << 20))
+        if (pread(fd, buf, chunk, (off_t)off) != (ssize_t)chunk)
             err("pread");
         hist_add(&h, now_ns() - a);
     }
     t1 = now_ns();
-    snprintf(extra, sizeof(extra), ",\"ra_kb\":%u", ra_kb);
-    report("buf", dev, 1 << 20, 1, &h, (t1 - t0) / 1e9, mib << 20, extra);
+    snprintf(extra, sizeof(extra), ",\"ra_kb\":%u,\"chunk_kb\":%u", ra_kb, (unsigned)(chunk >> 10));
+    report("buf", dev, chunk, 1, &h, (t1 - t0) / 1e9, mib << 20, extra);
     close(fd);
     return 0;
 }
@@ -596,6 +602,89 @@ static int swapin(const char *dev, uint64_t mib, unsigned threads, const char *p
     return 0;
 }
 
+/* coldanon: a game loading levels next to idle programs.  <anon_MiB> of incompressible anonymous memory is written once and never touched again (the cold Discord / steamwebhelper / plasma heaps),
+ * then <passes> sequential buffered passes read the first <file_MiB> of <dev> in 64 KiB calls (a level's files, read again at the next load) while the page cache is short of memory.  knobs: swappiness=N,
+ * ra_kb=N.  <swapdev> (a raw disk, written with a swap header) is the swap space.  Per pass: elapsed, the file pages that had to be read again (workingset_refault_file), pswpout, pgpgin. */
+static int coldanon(const char *dev, const char *swapdev, uint64_t anon_mib, uint64_t file_mib, unsigned passes, const char *knobs)
+{
+    char ks[256], path[160];
+    const char *name = strrchr(dev, '/') ? strrchr(dev, '/') + 1 : dev;
+    uint64_t seed = 0x2545f4914f6cdd1dull, total0, t_all, t_anon;
+    char *mem, *buf;
+    int fd;
+    const uint64_t pages = anon_mib << 8, swap_pages = (anon_mib + 64) << 8;
+    unsigned char hdr[4096];
+    uint32_t h[3];
+
+    snprintf(ks, sizeof(ks), "%s", knobs ? knobs : "");
+    for (char *tok = strtok(ks, ","); tok != NULL; tok = strtok(NULL, ",")) {
+        char *eq = strchr(tok, '=');
+
+        if (eq == NULL)
+            continue;
+        *eq++ = 0;
+        if (!strcmp(tok, "swappiness"))
+            put("/proc/sys/vm/swappiness", eq);
+        else if (!strcmp(tok, "ra_kb")) {
+            snprintf(path, sizeof(path), "/sys/block/%s/queue/read_ahead_kb", name);
+            put(path, eq);
+        }
+    }
+    put("/sys/module/zswap/parameters/enabled", "N");
+    swapoff(swapdev);
+    fd = open(swapdev, O_RDWR);
+    if (fd < 0)
+        err("swapdev");
+    memset(hdr, 0, sizeof(hdr));
+    h[0] = 1;
+    h[1] = (uint32_t)(swap_pages - 1);
+    h[2] = 0;
+    memcpy(hdr + 1024, h, sizeof(h));
+    memcpy(hdr + 4096 - 10, "SWAPSPACE2", 10);
+    if (pwrite(fd, hdr, 4096, 0) != 4096)
+        err("mkswap");
+    close(fd);
+    if (swapon(swapdev, 0) != 0)
+        err("swapon");
+    mem = mmap(NULL, pages * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED)
+        err("mmap");
+    for (uint64_t i = 0; i < pages * 512; i++)
+        ((uint64_t *)mem)[i] = rnd(&seed) | 1;
+    put("/proc/sys/vm/drop_caches", "3");
+    fd = open(dev, O_RDONLY);
+    if (fd < 0 || posix_memalign((void **)&buf, 4096, 65536))
+        err("open");
+    total0 = now_ns();
+    for (unsigned pass = 0; pass < passes; pass++) {
+        uint64_t t0 = now_ns(), rf0 = vmstat("workingset_refault_file"), so0 = vmstat("pswpout"), pi0 = vmstat("pgpgin"), si0 = vmstat("pswpin");
+
+        for (uint64_t off = 0; off < file_mib << 20; off += 65536)
+            if (pread(fd, buf, 65536, (off_t)off) != 65536)
+                err("pread");
+        printf("{\"fixture\":\"blk_probe\",\"event\":\"coldpass\",\"pass\":%u,\"elapsed_ms\":%.1f,\"refault_file_pages\":%" PRIu64 ",\"pswpout\":%" PRIu64 ",\"pswpin\":%" PRIu64 ",\"pgpgin_kb\":%" PRIu64 "}\n",
+               pass, (now_ns() - t0) / 1e6, vmstat("workingset_refault_file") - rf0, vmstat("pswpout") - so0, vmstat("pswpin") - si0, vmstat("pgpgin") - pi0);
+        fflush(stdout);
+    }
+    t_all = now_ns() - total0;
+    t_anon = now_ns();
+    for (uint64_t i = 0; i < pages; i++)                        /* the idle program wakes up: what its memory costs to get back */
+        (void)*(volatile char *)(mem + i * 4096);
+    t_anon = now_ns() - t_anon;
+    snprintf(path, sizeof(path), ",\"anon_mib\":%" PRIu64 ",\"file_mib\":%" PRIu64 ",\"passes\":%u,\"knobs\":\"%s\",\"swappiness\":%d,\"ra_kb\":%d,\"passes_ms\":%.1f,\"anon_wake_ms\":%.1f,\"pswpout\":%" PRIu64,
+             anon_mib, file_mib, passes, knobs ? knobs : "", get("/proc/sys/vm/swappiness"), (snprintf(ks, sizeof(ks), "/sys/block/%s/queue/read_ahead_kb", name), get(ks)),
+             t_all / 1e6, t_anon / 1e6, vmstat("pswpout"));
+    {
+        struct hist hh;
+
+        memset(&hh, 0, sizeof(hh));
+        hist_add(&hh, t_all);
+        report("coldanon", dev, 65536, 1, &hh, t_all / 1e9, passes * (file_mib << 20), path);
+    }
+    swapoff(swapdev);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     char nb[96];
@@ -613,9 +702,14 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "fault") && argc >= 7)
         return run("fault", argv[2], 4096, (unsigned)strtoul(argv[3], NULL, 0), atof(argv[4]), strtoull(argv[5], NULL, 0) << 20, atoi(argv[6]), 0, 1);
     if (!strcmp(argv[1], "buf") && argc >= 4)
-        return buf_seq(argv[2], strtoull(argv[3], NULL, 0), argc > 4 ? (unsigned)strtoul(argv[4], NULL, 0) : 0);
+        return buf_seq(argv[2], strtoull(argv[3], NULL, 0), argc > 4 ? (unsigned)strtoul(argv[4], NULL, 0) : 0, argc > 5 ? (unsigned)strtoul(argv[5], NULL, 0) : 0);
     if (!strcmp(argv[1], "swapin") && argc >= 6)
         return swapin(argv[2], strtoull(argv[3], NULL, 0), (unsigned)strtoul(argv[4], NULL, 0), argv[5], argc > 6 ? argv[6] : "");
+    if (!strcmp(argv[1], "coldanon") && argc >= 7) {
+        char nb2[96];
+
+        return coldanon(argv[2], node(argv[3], nb2, sizeof(nb2)), strtoull(argv[4], NULL, 0), strtoull(argv[5], NULL, 0), (unsigned)strtoul(argv[6], NULL, 0), argc > 7 ? argv[7] : "");
+    }
     err("usage");
     return 2;
 }
