@@ -1670,7 +1670,7 @@ static void t_wrec(void)
     /* a stall of 300 ms is an event of the ring, with the call's numbers */
     lkl_vec_wrec_stats(&claims, &evicts, &slow_n);
     CHECK_EQ(slow_n, 0);
-    CHECK(wrec_find(&w)); CHECK_EQ(w.wait_total, 0);                /* the 2 ms futex waits are a thread waiting for another: busy time, not idle */
+    CHECK(wrec_find(&w)); CHECK(w.wait_total >= 2 * LKL_WREC_ROW_TSC); CHECK(w.wait_total < w.total);   /* the two 2 ms futex waits are idle time, however short; the wake and the syscalls are not */
     g_ext[E_SYS].mutate = wrec_sleep; g_wrec_sleep_us = 300000;
     /* a 300 ms epoll_wait is an idle thread: its time is wait_total and it is NOT a stall of the ring */
     g_tf.tf_rax = 232; g_tf.tf_rdi = 5; g_tf.tf_rsi = 6; CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);
@@ -1719,7 +1719,7 @@ static void t_wrec_ia32(void)
     wrec_ia32(240, 0xf40c0878u, 9 | 128, 2000);
     CHECK(wrec_find(&w));
     CHECK_EQ(w.tgid, 4242);
-    CHECK_EQ(w.fx[0].key, 0xf40c0878u); CHECK_EQ(w.fx[0].aux, 9); CHECK_EQ(w.fx[0].n, 1); CHECK_EQ(w.sys[0].n, 0); CHECK_EQ(w.wait_total, 0);
+    CHECK_EQ(w.fx[0].key, 0xf40c0878u); CHECK_EQ(w.fx[0].aux, 9); CHECK_EQ(w.fx[0].n, 1); CHECK_EQ(w.sys[0].n, 0); CHECK_EQ(w.wait_total, w.total);        /* its only entry is a 2 ms wait: idle time */
     /* ioctl(14, 0xc0406449): fd and request */
     wrec_ia32(54, 14, 0xc0406449u, 1000);
     CHECK(wrec_find(&w));

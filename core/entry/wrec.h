@@ -3,10 +3,11 @@
  *
  * Lines (`ps5: wrec ...`, key=value, at most 199 characters, at most 16 of them per tick so the log ring is never flooded):
  *   every 15 s   win  seq ms live busy busy_ms top claims evict slow qdrop   the window: length, live records, threads with busy time, their busy ms, the top threads printed
- *                t    seq tid tgid comm busy_ms wait_ms n max_ms cum flt other cur   one of the top WR_TOP threads by BUSY time in the window.  Busy = time in entries into Linux that are not
- *                                                                              LONG voluntary waits (a futex / epoll / poll / select / sleep call of 42 ms or more); wait_ms = the time in those.  n, busy_ms,
- *                                                                              wait_ms, flt, other are this window's; cum=1: the first window the thread is listed, so its figures are since it started;
- *                                                                              flt = faults/ms/longest ms@address; cur = the entry it is in now (kind:number/age_ms/a0/a1) or `-`, last on the line
+ *                t    seq tid tgid comm busy_ms wait_ms usr_ms n max_ms cum flt other cur   one of the top WR_TOP threads by BUSY time in the window (time in entries into Linux that are not voluntary waits:
+ *                                                                              futex / epoll / poll / select / sleep / accept / recv calls of ANY length are wait_ms), then the main thread (tid = tgid) of
+ *                                                                              the process of each of them when it is not among them (WR_MAINS).  usr_ms = the window minus busy and wait = time outside any
+ *                                                                              entry into Linux.  n, busy_ms, wait_ms, usr_ms, flt, other are this window's; cum=1: the first window the thread is listed, so its
+ *                                                                              figures are since it started; flt = faults/ms/longest ms@address; cur = the entry it is in now (kind:number/age_ms/a0/a1) or `-`, last on the line
  *                s    seq tid nr n ms max_ms        its syscall rows (the three longest of the window); nr >= 1024: an i386 call (1024 + its number; a 32-bit game's futex is 1264)
  *                f    seq tid addr op n ms max_ms   its futex waits by address (the two longest); op 256 = futex_waitv
  *                i    seq tid fd req n ms max_ms    its ioctls by fd and request (the two longest)

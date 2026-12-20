@@ -68,29 +68,31 @@ Entries of >= 2^28 cycles (~168 ms) that are not voluntary waits are events in a
 **32-bit processes.** `hl2_linux` is a 32-bit (i386 table) process: its entries are noted as `1024 + the i386 number` (futex 1264, poll 1192, ioctl 1078, read 1027), with the arguments in **ebx / ecx** (the first
 two of the call, as the futex address and op, the ioctl fd and request); the first console run (pf158) read rdi / rsi, which are the 5th / 4th arguments there, and printed its futex waits as `a0=0 a1=<timeout pointer>`.
 The row tables key the i386 futex (240 and futex_time64 422), ioctl (54) and futex_waitv the same as the x86-64 ones; `s` rows of an i386 call print `nr=1024+number`.
-**Idle vs busy.** A voluntary wait (futex wait ops, epoll_wait / pwait / pwait2, poll / ppoll / select / pselect6, nanosleep / clock_nanosleep, pause, wait4 / waitid, rt_sigtimedwait / sigsuspend, and the ia32
-equivalents) of >= 2^26 cycles (~42 ms at 1.6 GHz) is a thread with nothing to do: its time is `wait_total` (printed `wait_ms`), is ranked out of the thread's busy time and is no ring event (Steam's 200-250 ms futex timeouts
-filled the ring with 36,000 events).  A shorter wait is a thread waiting for another (the game's main thread for a worker, for a fence) and stays busy time; its futex row says what for.  A call that is a voluntary
-wait but blocks the main thread >= 42 ms is therefore not in the busy figure: the `f` rows of a listed thread still show it.  **Parked reads.** The first pf222 console window listed only the guest's daemons: threads blocked
-for the whole window in `accept4` (nr 288) and `read` (a command pipe) rank as busy time like any entry.  accept / accept4 / recvfrom / recvmsg / recvmmsg / semop / msgrcv / io_getevents are voluntary waits now, and one
-`read` / `readv` entry of >= 2^30 cycles (~0.67 s) is idle time too (parked in its pipe), though it stays an event of the stall ring (a file read that stalls 1 s is a stall); an ioctl never is (that is the GPU wait to find).
+**Idle vs busy.** A voluntary wait (futex wait ops, epoll_wait / pwait / pwait2, poll / ppoll / select / pselect6, nanosleep / clock_nanosleep, pause, wait4 / waitid, rt_sigtimedwait / sigsuspend, accept / recv /
+semop / msgrcv / io_getevents and the ia32 equivalents) is a thread with nothing to do, **whatever its length**: its time is `wait_total` (printed `wait_ms`), is ranked out of the thread's busy time and is no ring event
+(Steam's 200-250 ms futex timeouts filled the ring with 36,000 events).  A first version counted only waits of >= 42 ms as idle and left shorter ones (a thread waiting for another) as busy; the first pf226 HL2 window showed
+why that was wrong: event loops (pipewire, steamwebhelper, lkl) and the game's job-pool threads wait in calls of 1-20 ms, 5,000-30,000 a window, so every one was "busy" 15 s of 15 s with `wait_ms=0`, and hl2_linux's three
+pool threads (futex waits of ~21 ms on 57f9ec60/64, a poll of ~21 ms) sat above its main thread, which was not listed at all.  What a thread waits FOR is kept in its futex rows.  **Parked reads.** Threads blocked for the whole
+window in `accept4` (nr 288) and `read` (a command pipe) ranked as busy: accept / accept4 / recvfrom / recvmsg / recvmmsg / semop / msgrcv / io_getevents are voluntary waits, and one `read` / `readv` entry of >= 2^30 cycles
+(~0.67 s) is idle time too (parked in its pipe), though it stays an event of the stall ring (a file read that stalls 1 s is a stall); an ioctl never is (that is the GPU wait to find).
 
 Printed from the wake watchdog's 250 ms tick (the core trail's thread, independent of the guest), at most 16 lines a tick:
 
 ```
-ps5: wrec win seq=N ms=15000 live=<records> busy=<threads with busy time in the window> busy_ms=<their busy total> top=8 claims= evict= slow=<ring events so far> qdrop=
-ps5: wrec t seq=N tid= tgid= <comm> busy_ms=<busy time this window> wait_ms=<idle wait time this window> n= max_ms=<longest ever> cum=0|1 flt=<n>/<ms>/<longest ms>@<addr> other=<ms> cur=<kind>:<nr>/<age ms>/<a0>/<a1>|-
+ps5: wrec win seq=N ms=15000 live=<records> busy=<threads with busy time in the window> busy_ms=<their busy total> top=<8 ranked + up to 3 main threads> claims= evict= slow=<ring events so far> qdrop=
+ps5: wrec t seq=N tid= tgid= <comm> busy_ms=<non-wait time this window> wait_ms=<voluntary wait time this window> usr_ms=<window - busy - wait> n= max_ms=<longest ever> cum=0|1 flt=<n>/<ms>/<longest ms>@<addr> other=<ms> cur=<kind>:<nr>/<age ms>/<a0>/<a1>|-
 ps5: wrec s seq=N tid= nr= n= ms= max_ms=            (its 3 longest syscalls of the window)
 ps5: wrec f seq=N tid= addr= op= n= ms= max_ms=      (its 2 longest futex waits; op 256 = futex_waitv)
 ps5: wrec i seq=N tid= fd= req= n= ms= max_ms=       (its 2 longest ioctls)
 ps5: wrec slow tid= tgid= <comm> k= nr= a0= a1= ms= ago_ms=      (an entry of >= 168 ms, at the next tick)
 ```
 
-`t` lines are the 8 threads with the most BUSY time (time in entries that are not long voluntary waits or parked reads) since the previous window (longest first); their rows are the window's against a copy of that thread's record kept
+`t` lines are the 8 threads with the most BUSY time (time in entries that are not voluntary waits or parked reads) since the previous window (longest first), then the MAIN thread (tid = tgid) of the process of each of
+them when it is not among them (up to 3: the game's main thread spends its window in user code and short waits and is not the busiest in syscalls); their rows are the window's against a copy of that thread's record kept
 from the previous window (cum=1: the thread is listed for the first time, its rows are since it started).  An entry is noted when it ENDS, so a thread blocked the whole window in one call produces no row; a listed
-thread's `cur` shows what it is in at the print (`cur` is last on the line so a cut line loses only it).  How to read a load: find `hl2_linux`'s main thread (the `t` line with the largest `busy_ms` and `flt`), then its `f` line
-(which futex address, and how long: an address that is a guest mutex/condvar waits for another thread: look for the thread that holds it), its `i` lines (DRM ioctl requests: GPU waits), its `s` lines (read/pread/poll/
-epoll_wait: disk and event waits) and `flt=` (page-fault wait, the guest's own faults).  `busy_ms` is wall time in entries including the lease wait; `busy_ms` / window ms is the thread's blocked-or-working share, the rest is guest
-user time.  Unproven on the console until a log has the lines.
-Host tests: `tests/core_wrec_host.py` (the record logic, the pool, the idle-wait classification, parked reads and the printer, 25 mutants killed) and `core/vec/test/vec_host.c` `t_wrec` (the real dispatcher: rows from a slept
-syscall, futex, ioctl, fault, a 300 ms epoll_wait that is idle time and no ring event, a 300 ms pread64 that is a ring event, the record freed at unregister).
+thread's `cur` shows what it is in at the print (`cur` is last on the line so a cut line loses only it).  `busy_ms` = time in calls that are not waits (ioctl, read, mmap, ...) and faults; `wait_ms` = time in voluntary waits;
+`usr_ms` = the window minus both = time OUTSIDE any entry into Linux = the thread running its own code (or not scheduled).  How to read a load: find `hl2_linux`'s main thread (tid = tgid), look at `usr_ms` (the game's own
+CPU), `wait_ms` and its `f` lines (which futex address, and how long: an address that is a guest mutex/condvar waits for another thread: look at the `t` lines of the other threads), its `i` lines (DRM ioctl requests: GPU
+waits), its `s` lines (read/pread/mmap: disk and memory waits) and `flt=` (page-fault wait, the guest's own faults).  Unproven on the console until a log has the lines.
+Host tests: `tests/core_wrec_host.py` (the record logic, the pool, the wait classification, parked reads, the main threads and the printer, 28 mutants killed) and `core/vec/test/vec_host.c` `t_wrec` (the real dispatcher:
+rows from a slept syscall, futex, ioctl, fault, a 300 ms epoll_wait that is idle time and no ring event, a 300 ms pread64 that is a ring event, the record freed at unregister).

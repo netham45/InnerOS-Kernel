@@ -9,7 +9,7 @@
  *   - a page fault / trap:  count, total, longest and the address of the longest (always, every one);
  *   - in flight:            the entry the thread is in right now (number, first two arguments, since when), so a thread that is blocked at this moment is seen too;
  *   - >= LKL_WREC_SLOW_TSC and not a voluntary wait: one event in a bounded ring (thread, kind, number, arguments, duration): the 0.5-1 s stalls one by one;
- *   - the time in LONG (LKL_WREC_IDLE_TSC) voluntary waits (futex waits, epoll / poll / select, sleeps) is `wait_total`, so a thread's busy time is total - wait_total: an idle thread has none.
+ *   - the time in voluntary waits (futex waits, epoll / poll / select, sleeps, accept / recv) of any length is `wait_total`, so a thread's busy time is total - wait_total: an idle thread has none.
  * The core prints from its wake watchdog thread (core/entry/wrec.c, every 15 s: the top threads of the window and their rows; every tick: the new ring events).  Nothing prints, allocates or locks
  * on the thread's side: the record is the thread's own (plain stores of 8 aligned bytes, one writer), the reader copies it and accepts a torn read (a diagnostic, not a contract).
  *
@@ -31,7 +31,6 @@
 #define LKL_WREC_SLOW_RING  64u
 #define LKL_WREC_ROW_TSC    (1ull << 18)        /* an entry this long (about 164 us at 1.6 GHz) gets a row */
 #define LKL_WREC_SLOW_TSC   (1ull << 28)        /* an entry this long (about 168 ms at 1.6 GHz) is an event of the ring */
-#define LKL_WREC_IDLE_TSC   (1ull << 26)        /* a voluntary wait this long (about 42 ms at 1.6 GHz) is a thread with nothing to do; a shorter one is a thread waiting for another and stays busy time */
 #define LKL_WREC_PARK_TSC   (1ull << 30)        /* a read this long (about 0.67 s at 1.6 GHz) is a thread parked in it (wrec_is_park) */
 
 #define LKL_WREC_K_SYSCALL  1u
@@ -267,11 +266,11 @@ wrec_nr_is_ioctl(lkl_u32 nr)
 }
 
 /* A call that is a voluntary wait (the thread sleeps until something happens): the futex waits, epoll / poll / select, the sleeps, pause, sigsuspend / sigtimedwait, wait4 / waitid, accept / recv /
- * semop / msgrcv / io_getevents (a daemon's accept4 loop), and the same
- * calls of the ia32 table (pause 29, sigsuspend 72, select 82, wait4 114, _newselect 142, nanosleep 162, poll 168, rt_sigtimedwait 177, rt_sigsuspend 179, epoll_wait 256, clock_nanosleep 267,
- * waitid 284, pselect6 308, ppoll 309, epoll_pwait 319, the time64 variants 407 / 413 / 414 / 421, epoll_pwait2 441).  `wait_total` is a thread's time in such calls that lasted LKL_WREC_IDLE_TSC
- * or more: ranked out of its busy time and kept out of the stall ring (an idle worker's 250 ms futex timeout is not a stall).  A shorter wait is a thread waiting for another one (the game's main
- * thread for a worker, a fence): that stays busy time, and its futex rows say what for. */
+ * semop / msgrcv / io_getevents (a daemon's accept4 loop), and the same calls of the ia32 table (pause 29, sigsuspend 72, select 82, wait4 114, _newselect 142, nanosleep 162, poll 168,
+ * rt_sigtimedwait 177, rt_sigsuspend 179, epoll_wait 256, clock_nanosleep 267, waitid 284, pselect6 308, ppoll 309, epoll_pwait 319, the time64 variants 407 / 413 / 414 / 421, epoll_pwait2 441).
+ * `wait_total` is a thread's time in such calls, WHATEVER THEIR LENGTH: ranked out of its busy time and kept out of the stall ring.  (The first pf222 / pf226 console windows showed why a length
+ * threshold does not work: the event loops and job-pool threads of a desktop wait in calls of 1-20 ms, thousands a window, and every one of them was "busy" the whole window; the game's three
+ * pool threads sat above its main thread.)  What a thread waits FOR is in its futex rows, which a listed thread keeps. */
 static inline int
 wrec_is_wait(lkl_u32 kind, lkl_u32 nr, lkl_u64 a1)
 {
@@ -308,7 +307,7 @@ static inline void
 wrec_end(struct lkl_wrec_table *t, struct lkl_wrec *w, lkl_u32 kind, lkl_u32 nr, lkl_u64 a0, lkl_u64 a1, lkl_u64 t0, lkl_u64 t1)
 {
     lkl_u64 dur = t1 > t0 ? t1 - t0 : 0;
-    int known_wait = dur >= LKL_WREC_IDLE_TSC && wrec_is_wait(kind, nr, a1);
+    int known_wait = wrec_is_wait(kind, nr, a1);
     int waiting = known_wait || (dur >= LKL_WREC_PARK_TSC && wrec_is_park(kind, nr));
 
     __atomic_store_n(&w->cur_start, 0, __ATOMIC_RELAXED);
