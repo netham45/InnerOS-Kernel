@@ -1250,6 +1250,14 @@ Use `sysctl kernel.lkl_sleep_stack` to see if capture is enabled, or
 hang. It applies to subsequent sleeps; it cannot reconstruct a stack
 that was already blocked when capture was turned on.
 
+## `copy_from_kernel_nofault` has no fixup: a NULL probe killed the whole session (frame-chain watchdog, 2026-12-20)
+
+**Symptom.** The app left for the PS5 dashboard during Half-Life 2 start-up (launcher pf216, kernel pf155, frontend pf267). Collector log: `virtgpu-fence-stall fence=65224 ctrlq_work=pending-not-running`, `virtgpu-fence-stall ctrlq dequeue worker kworker/1:1/136 state=0 stack ...`, the `sched_show_task` header line, then `core: FAULT trap=c err=0 cr2=8` and `core-state: state=5 dead_reason=3`, `session: guest stopped on its own`, `compositor clean shutdown`, `EXIT 0`.
+
+**Root cause.** `virtio_gpu_fence_wd_func` calls `sched_show_task(ctrlq_task)`; `print_worker_info()` reads `&worker->current_pwq->wq` with `current_pwq == NULL` (a kworker between work items), a load from address 8. `__get_kernel_nofault()` (`asm/uaccess.h`) is a plain load and there is no exception-table fixup, so the host faulted and the core declared the guest dead. Older stalls printed `ctrlq_work=idle` (`ctrlq_task` NULL, no dump), so the path had never run before.
+
+**Fix.** `asm/lkl_nofault.h` (`lkl_nofault_addr_ok`: not below 64 KiB, no wrap) installed as `copy_from_kernel_nofault_allowed()` in `arch/lkl/kernel/stacktrace.c`; the NULL-based probes return `-ERANGE` and `print_worker_info()` prints nothing for that worker. Host test `tests/core_nofault_host.{c,py}` (plain and ASan), with the old always-true hook faulting in a forked child as the negative control. Only the null page is covered: a garbage non-NULL pointer still faults the guest.
+
 ## Windows Steam under stock Wine (v16.3 stress run, 2026-11-15; recipe `fixtures/steam/`, receipts `artifacts/steam/`)
 
 **Goal and recipe.** Official `SteamSetup.exe /S`, then `steam.exe` (self-update over the network, steamwebhelper/CEF) until the LOGIN window renders, proved by a screenshot plus the Wine/Steam logs; stock unmodified Wine and stock Ubuntu packages only.  One in-guest script (`fixtures/steam/guest.sh`: packages, `Xvfb :77`, `wineboot`, install, launch, screenshot + OCR poll, log collection) is run identically in the native Linux control VM (natvm: Ubuntu 24.04 cloud image behind a private qcow2 overlay, KVM `-cpu host`, 2 vCPUs, `fixtures/steam/native-vm.sh`) and in the LKL guest (`run-lkl.sh`), so every difference is real.  `login=yes` = OCR read "Sign in"; `login=likely` = the CEF Steam UI loaded (webhelper log) and the screen rendered for four polls (judge `login.png`; the web-font text does not render, so OCR often misses a good window).

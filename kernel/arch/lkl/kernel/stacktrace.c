@@ -7,6 +7,7 @@
 #include <linux/sysctl.h>
 #include <asm/host_ops.h>
 #include <asm/lkl_stackwalk.h>
+#include <asm/lkl_nofault.h>
 #include <asm/sections.h>
 #include <linux/stacktrace.h>
 #include <linux/sched/debug.h>
@@ -343,6 +344,12 @@ void save_stack_trace_tsk(struct task_struct *tsk, struct stack_trace *trace)
 		save_stack_trace(trace);
 }
 #endif
+
+/* Overrides the __weak hook of mm/maccess.c (asm/lkl_nofault.h: no fixup here, a bad kernel-mode load kills the guest). */
+bool copy_from_kernel_nofault_allowed(const void *unsafe_src, size_t size)
+{
+	return lkl_nofault_addr_ok((unsigned long)unsafe_src, size);
+}
 
 void show_regs(struct pt_regs *regs)
 {

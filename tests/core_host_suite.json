@@ -967,6 +967,29 @@
       "scope": "Actual bounded LKL frame walk, guard-page windows, and unbounded mutant under ASan/UBSan; host model only"
     },
     {
+      "name": "core-nofault-host-plain",
+      "command": [
+        "{python}",
+        "tests/core_nofault_host.py"
+      ],
+      "env": {
+        "CORE_NOFAULT_TEST_OUT": "{output}/nofault-plain"
+      },
+      "scope": "Actual kernel-nofault address predicate and the NULL-pwq print_worker_info read sequence, unhooked negative control; host model only"
+    },
+    {
+      "name": "core-nofault-host-asan",
+      "command": [
+        "{python}",
+        "tests/core_nofault_host.py",
+        "--asan"
+      ],
+      "env": {
+        "CORE_NOFAULT_TEST_OUT": "{output}/nofault-asan"
+      },
+      "scope": "Actual kernel-nofault address predicate and the NULL-pwq print_worker_info read sequence, unhooked negative control, under ASan/UBSan; host model only"
+    },
+    {
       "name": "freeze_staged_source_host",
       "command": [
         "{python}",
