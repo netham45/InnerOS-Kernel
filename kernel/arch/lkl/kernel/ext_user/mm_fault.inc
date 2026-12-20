@@ -193,8 +193,9 @@ static unsigned int lkl_kernel_fault_class(struct vm_area_struct *vma)
 #define LKL_FSP_COUNT(idx) do { } while (0)
 #endif
 #ifdef CONFIG_PER_VMA_LOCK
-/* Kill switch of the per-VMA lock first step of lkl_kernel_page_fault: lkl_vma_lock=0 on the guest command line (recipe cmdline.extra) or at run time in /sys/module/kernel/parameters/lkl_vma_lock. */
-static bool lkl_kernel_vma_lock = true;
+/* Opt-in switch of the per-VMA lock first step of lkl_kernel_page_fault: lkl_vma_lock=1 on the guest command line (recipe cmdline.extra) or at run time in /sys/module/kernel/parameters/lkl_vma_lock.
+ * OFF by default (2026-12-20): never ran on a console before the 4 GB crash sessions (docs/PS5_SYSCALL_TIMING.md 13.3). */
+static bool lkl_kernel_vma_lock;
 core_param(lkl_vma_lock, lkl_kernel_vma_lock, bool, 0644);
 #endif
 static struct lkl_ext_user_native_ready_profile lkl_kernel_native_ready_profile;

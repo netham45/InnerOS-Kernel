@@ -215,13 +215,14 @@ int main(void)
     ps5_pri_curcpu_override = m_cpu;
     ps5_pri_bind(0x1000, &ki);
 
-    /* the kill switch default: unset -> the option (default 1 here, the weak stub) */
+    /* the default: unset -> the option (default 0 = OFF: the weak stub returns the default passed, and the cheap path is opt-in with ps5_unlend=1 / 3, 2026-12-20) */
     CHECK(unlend_mode == UNLEND_UNSET);
     scenario();
     save = U;
     g_cur = U.td; g_ktd = U.td; memset(&g_kt, 0, sizeof(g_kt)); g_kt.pri_slept = 1;
     ceiling_end(U.td, 0);
-    CHECK(unlend_mode == 1);
+    CHECK(unlend_mode == 0);
+    CHECK(ucs.calls == 0);                                      /* off by default: the stock sched_unlend_prio ran, the cheap path was never entered */
 
     for (it = 0; it < 200000; it++) {
         unsigned mode = it % 5 == 0 ? 3 : 1;

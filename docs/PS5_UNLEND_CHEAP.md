@@ -44,7 +44,7 @@ Verified with the host engine: `tools/ps5-fw-gate.py` resolves all 18 on both im
 
 ## Switch and counters
 
-* Guest command line (recipe `cmdline.extra`): `ps5_unlend=0` kills it, `1` (default) is the exact path above, `3` additionally drops the TDF_NEEDRESCHED the call itself raised when nothing needed a switch (saves the stale-flag scheduler pass at the next return to user mode [INFERENCE that it exists]; accepts the race window above until the thread's next syscall).
+* Guest command line (recipe `cmdline.extra`): OFF by default since 2026-12-20 (docs/PS5_SYSCALL_TIMING.md 13.3: the boots with it on were SIGKILLed 45-80 s after start; the cause is one of five unproven defaults, this is the prime suspect only by what it writes).  `ps5_unlend=1` is the exact path above, `3` additionally drops the TDF_NEEDRESCHED the call itself raised when nothing needed a switch (saves the stale-flag scheduler pass at the next return to user mode [INFERENCE that it exists]; accepts the race window above until the thread's next syscall), `0` (the default) is the stock path.
 * `ps5: pri unlend mode= calls= hit= plain= nrdrop=` and `ps5: pri unlend fallback stopped= state= smt= stats= capped= band= summary= admit=` (cumulative) next to `ps5: pri ceiling cycles ... end_avg=` (which must fall from ~3,370).  Judge: `hit + plain` should be most of `calls`; a large `summary` share means another thread is usually queued on the CPU (the path then costs the stock tail plus ~100 cycles); `end_avg` is the verdict.
 * A firmware change that moves any of the facts is a discovery failure (nothing installed), never a silent misread.
 

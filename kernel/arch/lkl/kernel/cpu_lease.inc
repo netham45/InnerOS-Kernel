@@ -305,10 +305,10 @@ static void lkl_cpu_note_owner(struct lkl_cpu *cpu, struct task_struct *task)
 		WRITE_ONCE(cpu->owner_comm[i], READ_ONCE(task->comm[i]));
 }
 
-/* Kill switch of the redundant second lend (lkl_lend_once=0 on the guest command line, or /sys/module/kernel/parameters/lkl_lend_once): a get that made the real-time lend before its attempt and never
+/* Opt-in switch of the redundant second lend (lkl_lend_once=1 on the guest command line, or /sys/module/kernel/parameters/lkl_lend_once): a get that made the real-time lend before its attempt and never
  * slept for the token holds it already, and nothing between the attempt and here can end it, so the second host-op call (a thread lookup and a priority test, ~100 cycles per syscall) is skipped.  After a
- * sleep the call stays: the lend may have been lost to the kernel meanwhile. */
-static bool lkl_lend_once = true;
+ * sleep the call stays: the lend may have been lost to the kernel meanwhile.  OFF by default (2026-12-20): never ran on a console before the 4 GB crash sessions (docs/PS5_SYSCALL_TIMING.md 13.3). */
+static bool lkl_lend_once;
 core_param(lkl_lend_once, lkl_lend_once, bool, 0644);
 
 static void lkl_cpu_enter_lent(struct lkl_cpu *cpu, bool lent)

@@ -5875,10 +5875,11 @@ void lkl_sched_carrier_wake(void)
 	rq_unlock_irqrestore(rq, &rf);
 }
 /*
- * Kill switch of the lock-free park of the CURRENT task (lkl_park_fast=0 on the guest command line, or /sys/module/kernel/parameters/lkl_park_fast): `ps5: sysprof ... park=` is the console's
+ * Opt-in switch of the lock-free park of the CURRENT task (lkl_park_fast=1 on the guest command line, or /sys/module/kernel/parameters/lkl_park_fast): `ps5: sysprof ... park=` is the console's
  * verdict.  A running task cannot be dequeued, migrated (the stopper needs this CPU's token, which the caller holds) or woken by anyone else, so the runqueue lock only ordered the test and the flag.
+ * OFF by default (2026-12-20): never ran on a console before the 4 GB crash sessions (docs/PS5_SYSCALL_TIMING.md 13.3).
  */
-static bool lkl_park_fast = true;
+static bool lkl_park_fast;
 core_param(lkl_park_fast, lkl_park_fast, bool, 0644);
 
 void lkl_sched_park(struct task_struct *p)
