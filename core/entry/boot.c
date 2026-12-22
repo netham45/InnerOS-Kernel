@@ -582,6 +582,7 @@ extern int lkl_pf_stop(void);
 extern void ps5_panicdump_quiesce(void) __attribute__((weak));   /* core/target/ps5_diag/ps5_panicdump.c (PS5 builds only) */
 extern void ps5_bthid_start(void) __attribute__((weak));         /* core/target/ps5/ps5_bthid.c (PS5 builds only): feeds the raw HID device */
 extern int ps5_bthid_stop(void) __attribute__((weak));
+extern int ps5_bthid_ds4_rumble(lkl_u32 player, lkl_u64 addr, unsigned char strong, unsigned char weak) __attribute__((weak));
 extern void ps5_ds4_start(void) __attribute__((weak));           /* core/target/ps5/ps5_ds4.c (PS5 builds only): DualShock 4 for this app */
 extern int ps5_ds4_stop(void) __attribute__((weak));
 
@@ -2794,6 +2795,14 @@ int lkl_core_bridge(void *td, void *arg, unsigned cf)
             e = lkl_ld32(&lkl_keep.state) == LKL_STATE_RUNNING ? lkl_dev_pad_present(a.input_kind, a.input_n, a.pad_name) : LKL_ENXIO;
     } else if (a.action == LKL_BRIDGE_A_PAD_RUMBLE) {
         e = lkl_ld32(&lkl_keep.state) == LKL_STATE_RUNNING ? lkl_dev_pad_rumble(a.rumble) : LKL_ENXIO;
+    } else if (a.action == LKL_BRIDGE_A_PAD_DS4_RUMBLE) {
+        if (!lkl_input_is_gamepad(a.input_kind))
+            e = LKL_EINVAL;
+        else if (ps5_bthid_ds4_rumble == NULL)
+            e = LKL_ENXIO;
+        else
+            e = ps5_bthid_ds4_rumble(a.input_kind == LKL_INPUT_GAMEPAD ? 0 : a.input_kind - LKL_INPUT_GAMEPAD_2 + 1,
+                                     (lkl_u64)a.ds4.addr_hi << 32 | a.ds4.addr_lo, a.ds4.strong, a.ds4.weak);
     } else {
         e = lkl_bridge_ctl(td, &a);      /* ENXIO before BOOT is the dispatcher's; stats are filled whatever the result */
     }

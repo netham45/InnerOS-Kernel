@@ -23,6 +23,7 @@
 #define LKL_BRIDGE_A_INPUT   5u   /* post input_n events (followed by one EV_SYN SYN_REPORT) to the virtio-input device input_kind: lkl_dev_input_post */
 #define LKL_BRIDGE_A_PAD_PRESENT 6u /* set physical presence: input_kind = controller, input_n = 0 (unplug) or 1 (plug); on a plug, pad_name is the controller's model name ("" = unknown) */
 #define LKL_BRIDGE_A_PAD_RUMBLE  7u /* out: rumble[0..3], in player order; disconnected controllers return zero */
+#define LKL_BRIDGE_A_PAD_DS4_RUMBLE 8u /* input_kind = gamepad kind: that player's DualShock 4 on Bluetooth (ds4.addr_lo/hi, the address in the pad library's device record) gets ds4.strong/weak (0..255) through the Bluetooth stack's own DualShock 4 output, which Sony's pad driver leaves at zero for a PS5 app; ENXIO = not on this core or console, ENODEV = not a connected DualShock 4 the PS5 holds (a stop is always taken) */
 
 #define LKL_BRIDGE_KIND_STREAM_ABI 1u
 
@@ -161,6 +162,7 @@ struct lkl_ctl_bridge_args {
         struct lkl_input_event input[LKL_INPUT_BATCH_MAX];
         struct lkl_input_rumble rumble[LKL_INPUT_GAMEPADS];
         char pad_name[LKL_INPUT_PAD_NAME_MAX];  /* PAD_PRESENT: the guest's device name; shares the event storage, so the struct's size is unchanged */
+        struct lkl_input_ds4_rumble { lkl_u32 addr_lo, addr_hi; lkl_u8 strong, weak; } ds4;   /* PAD_DS4_RUMBLE; likewise (32-bit halves: the union keeps its alignment) */
     };
     lkl_u64 gpu_handshake_refused;           /* server accepted then closed a GPU context's handshake; distinguish resource refusal from absent device */
 };

@@ -2294,6 +2294,11 @@ static void test_bridge_input_op(void)
     CHECK_EQ(a.rumble[0].strong, 0);
     CHECK_EQ(a.rumble[3].strong, 0xabc0);
     CHECK_EQ(a.rumble[3].weak, 0x1230);
+    a.action = LKL_BRIDGE_A_PAD_DS4_RUMBLE; a.input_kind = LKL_INPUT_TABLET;
+    CHECK_EQ(ctlk(LKL_CTL_BRIDGE, &a), LKL_EINVAL);
+    a.input_kind = LKL_INPUT_GAMEPAD_2; a.ds4.addr_lo = 0x5f3d; a.ds4.strong = 0xc0;
+    CHECK_EQ(ctlk(LKL_CTL_BRIDGE, &a), LKL_ENXIO);     /* no Bluetooth poller in this build: the frontend keeps scePadSetVibration */
+    a.action = LKL_BRIDGE_A_PAD_RUMBLE;
     CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
     CHECK_EQ(ctlk(LKL_CTL_BRIDGE, &a), LKL_ENXIO);
     a.action = LKL_BRIDGE_A_INPUT;

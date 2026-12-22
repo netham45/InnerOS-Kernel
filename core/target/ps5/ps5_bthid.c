@@ -21,8 +21,20 @@
  * provably finished with it: every transfer's links are clear, or the stack holds no record of the old address (so no queue lists
  * them).  A new block is allocated only when no block is free, so memory is bounded by the controllers in use at once.
  *
+ * DualShock 4 rumble.  Sony's pad driver (10.60) builds a DualShock 4's output report with both motor bytes zero while the focused process
+ * is a PS5 one: it lets them through only for a PS4 title that has the pad open, or with a debug setting.  scePadSetVibration answers 0
+ * and nothing moves; the light bar of the same report is sent.  The Bluetooth stack takes a DualShock 4's output exactly as the driver
+ * hands it over: one output transfer of DS4_OUT_LEN bytes, the report id 0x11 first, then the driver's report fields (valid flags,
+ * motors, light bar).  It copies the fields into the connection's output state, completes the transfer at once (it is never queued) and
+ * sends that state with its own header and CRC, again and again, until the next write.  So the last write wins: the frontend's levels
+ * (ps5_bthid_ds4_rumble) are written here with only the motor flag valid, which leaves the light bar as Sony set it, and written again
+ * every DS4_REFRESH_MS while the motors run, because a report of Sony's driver (a light bar change) writes zero motors over them.  Only a
+ * controller Sony's HID layer holds and the stack lists as a connected 054c:05c4 is written to; a stop goes out when the frontend asks,
+ * when it stops asking for DS4_LEASE_MS, and at the halt.
+ *
  * Context.  Everything runs on the one poller thread; it holds no Linux CPU.  Every Sony entry takes the stack's or the HID layer's own
- * sleep lock and returns; the locks taken here are held only to read.
+ * sleep lock and returns; the locks taken here are held only to read.  ps5_bthid_ds4_rumble, called from the core's control path, only
+ * leaves a word for the poller and wakes it.
  */
 #include "ps5_bthid.h"
 #include "ps5_fw.h"
@@ -44,6 +56,14 @@ extern unsigned long long host_op_time(void);                        /* monotoni
 #define SCAN_MS         500u
 #define SETTLE_MS       2000u           /* seen this long without Sony's layer taking it: it was dropped */
 #define STATS_MS        10000u          /* a pad with output traffic logs its link figures this often */
+#define DS4_PRODUCT     0x05c4u         /* the DualShock 4 the stack's own output path takes */
+#define DS4_OUT_LEN     75u             /* the one length that path accepts, report id included */
+#define DS4_OUT_REPORT  0x11u
+#define DS4_VALID_MOTOR 0x01u           /* field 0: the valid flags; the motors are fields 3 (right, weak) and 4 (left, strong) */
+#define DS4_XFERS       2u
+#define DS4_BUF         128u            /* the stack reads DS4_OUT_LEN bytes after the report id */
+#define DS4_REFRESH_MS  50u             /* running motors are written again this often */
+#define DS4_LEASE_MS    2000u           /* running motors with no word from the frontend this long are stopped */
 
 struct block {                          /* never freed */
     lkl_u64 in[N_IN][NODE_BYTES / sizeof(lkl_u64)], out[N_OUT][NODE_BYTES / sizeof(lkl_u64)];
@@ -69,6 +89,25 @@ struct pad {
 
 struct seen { lkl_u64 addr, since; int verdict; };      /* 0 = settling, 1 = decided (claimed, or refused and said so) */
 
+/* The frontend's latest word per player: written by ps5_bthid_ds4_rumble (one writer, the frontend's input thread), read by the poller.
+ * seq is odd while it is being written. */
+struct ds4_mail { lkl_u32 seq, levels; lkl_u64 addr; };        /* levels: strong | weak << 8 */
+
+struct ds4_block {                      /* never freed, reused by its player for any controller */
+    lkl_u64 x[DS4_XFERS][NODE_BYTES / sizeof(lkl_u64)];
+    lkl_u8 buf[DS4_XFERS][DS4_BUF];
+};
+
+struct ds4 {                            /* poller-owned, per player */
+    lkl_u64 addr;                       /* the controller, 0 = none yet */
+    struct ds4_block *b;
+    lkl_u32 seen;                       /* the mail applied */
+    lkl_u32 want, sent;                 /* levels the frontend wants / the controller has from us (0 at first: Sony keeps it still) */
+    lkl_u64 heard_at, sent_at, stats_at;
+    lkl_u32 next, writes, refused;
+    int last_rc;
+};
+
 static const struct ps5_bthid_env *g_env;
 static struct ps5_bthid_env g_fw_env;
 static struct pad g_pad[LKL_RAWHID_SLOTS];
@@ -79,8 +118,12 @@ static int g_scanned;
 static struct { lkl_u32 slot, len, have; lkl_u8 type, data[LKL_RAWHID_REPORT_MAX]; } g_out;
 static lkl_u8 g_records[BT_DEVICES * BT_RECORD_MAX];
 static struct lkl_rawhid_info g_info;
+static struct ds4_mail g_ds4_mail[PS5_BTHID_DS4_PLAYERS];
+static struct ds4 g_ds4[PS5_BTHID_DS4_PLAYERS];
+static lkl_u64 g_ds4_listed[BT_DEVICES];        /* connected 054c:05c4 Sony's layer holds, as of the last scan (read by any thread) */
+static int g_ds4_busy;                          /* a DualShock 4 runs, or was just told to stop: the poller looks every DS4_REFRESH_MS */
 static lkl_thread_t g_thread;
-static lkl_u32 g_stop;
+static lkl_u32 g_stop, g_wake;                  /* g_wake: bumped to wake the poller */
 
 static lkl_u64 rd(const lkl_u8 *p, unsigned bytes)      /* little-endian field */
 {
@@ -124,9 +167,16 @@ void ps5_bthid_set_env(const struct ps5_bthid_env *env)
         g_seen[i] = (struct seen){ 0 };
         g_listed[i].addr = 0;
         g_listed[i].what = 0;
+        __atomic_store_n(&g_ds4_listed[i], 0, __ATOMIC_RELAXED);
+    }
+    for (i = 0; i < PS5_BTHID_DS4_PLAYERS; i++) {
+        g_ds4_mail[i] = (struct ds4_mail){ 0 };
+        g_ds4[i] = (struct ds4){ 0 };
     }
     g_scanned = 0;
     g_out.have = 0;
+    g_ds4_busy = 0;
+    g_stop = 0;
 }
 
 /* Every firmware fact this file uses is optional: without any one of them the feature is off. */
@@ -260,10 +310,10 @@ static void prepare(struct pad *p, lkl_u64 addr)
     p->addr = addr;
 }
 
-/* Queue a transfer.  0 = it is on the queue now. */
-static int submit(const struct pad *p, lkl_u64 *x)
+/* Queue a transfer.  0 = it is on the queue now (or, for a DualShock 4's output, taken). */
+static int submit(lkl_u64 addr, lkl_u64 *x)
 {
-    const int rc = g_env->submit(p->addr, x);
+    const int rc = g_env->submit(addr, x);
 
     return rc == 0 || (lkl_u32)rc == g_env->l.xfer_queued ? 0 : rc;
 }
@@ -355,7 +405,7 @@ static void claim(lkl_u64 addr, const lkl_u8 *rec)
 
         if (x_get64(x, l->xfer_len) != CAP)     /* completed earlier: ours again.  Still CAP = never completed, maybe still queued. */
             x_put64(x, l->xfer_len, CAP);
-        rc = submit(p, x);
+        rc = submit(p->addr, x);
         if (rc != 0) {
             drop_pad(p, "input transfer refused", rc);
             return;
@@ -368,6 +418,8 @@ static void scan(lkl_u64 now)
 {
     const struct ps5_bthid_layout *l = &g_env->l;
     lkl_u8 present[BT_DEVICES] = { 0 }, live[LKL_RAWHID_SLOTS] = { 0 };
+    lkl_u64 ds4[BT_DEVICES];
+    unsigned nds4 = 0;
     int n, i;
     unsigned k;
 
@@ -396,12 +448,15 @@ static void scan(lkl_u64 now)
                 lkl_printf("btdev: %04x %04x:%04x flags %x state %u\n", tail(addr), vendor, product, flags, st);
             }
         }
-        if (addr == 0 || (rd(rec + l->rec_flags, sizeof(lkl_u32)) & l->hid_flag) == 0 || vendor == 0 || vendor == HID_VENDOR_SONY ||
-            product == HID_PRODUCT_PSVR2_SENSE_L || product == HID_PRODUCT_PSVR2_SENSE_R)
-            continue;                   /* Sony's own controllers are Sony's */
+        if (addr == 0 || (rd(rec + l->rec_flags, sizeof(lkl_u32)) & l->hid_flag) == 0)
+            continue;
         state = (unsigned)g_env->conn_state(addr);
         if (state >= 8u * sizeof(l->ready_mask) || !(l->ready_mask >> state & 1u))
             continue;                   /* paired, not connected */
+        if (vendor == HID_VENDOR_SONY && product == DS4_PRODUCT && sony_has(addr))
+            ds4[nds4++] = addr;         /* a DualShock 4 whose rumble the frontend may ask for */
+        if (vendor == 0 || vendor == HID_VENDOR_SONY || product == HID_PRODUCT_PSVR2_SENSE_L || product == HID_PRODUCT_PSVR2_SENSE_R)
+            continue;                   /* Sony's own controllers are Sony's */
         for (k = 0; k < BT_DEVICES; k++) {
             if (g_seen[k].addr == addr)
                 s = &g_seen[k];
@@ -433,6 +488,8 @@ static void scan(lkl_u64 now)
         if ((p = pad_of(addr)) != 0 && p->live)
             live[p - g_pad] = 1;
     }
+    for (k = 0; k < BT_DEVICES; k++)
+        __atomic_store_n(&g_ds4_listed[k], k < nds4 ? ds4[k] : 0, __ATOMIC_RELAXED);
     for (k = 0; k < BT_DEVICES; k++)
         if (!present[k])
             g_seen[k] = (struct seen){ 0 };     /* gone: judge it afresh when it returns */
@@ -473,7 +530,7 @@ static void pump_input(struct pad *p, lkl_u64 now)
             (void)lkl_dev_rawhid_input(slot, p->b->in_buf[done[i]], (lkl_u32)len);     /* a guest that does not read drops reports */
         x_put64(x, len_at, CAP);
         order[keep + i] = done[i];
-        rc = submit(p, x);
+        rc = submit(p->addr, x);
         if (rc != 0) {
             x_put64(x, len_at, 0);      /* not queued */
             drop_pad(p, "input transfer refused", rc);
@@ -542,7 +599,7 @@ static void pump_output(lkl_u64 now)
 
             dev_memcpy(p->b->out_buf[at], g_out.data, g_out.len);
             x_put64(x, g_env->l.xfer_len, g_out.len);
-            rc = submit(p, x);
+            rc = submit(p->addr, x);
             if (rc != 0) {
                 drop_pad(p, "output transfer refused", rc);
             } else {
@@ -560,6 +617,143 @@ static void pump_output(lkl_u64 now)
             g_out.have = 0;
         }
     }
+}
+
+static int ds4_listed(lkl_u64 addr)
+{
+    unsigned k;
+
+    for (k = 0; k < BT_DEVICES; k++)
+        if (__atomic_load_n(&g_ds4_listed[k], __ATOMIC_RELAXED) == addr)
+            return 1;
+    return 0;
+}
+
+/* Hand the controller `levels` (strong | weak << 8) through the stack's DualShock 4 output.  0 = taken. */
+static int ds4_write(struct ds4 *d, lkl_u32 levels)
+{
+    const struct ps5_bthid_layout *l = &g_env->l;
+    lkl_u64 *x;
+    lkl_u8 *buf;
+    unsigned i, k;
+    int rc;
+
+    if (d->b == 0 && (d->b = g_env->alloc(sizeof(*d->b))) == 0)
+        return -1;
+    for (i = 0; i < DS4_XFERS && x_linked(d->b->x[(d->next + i) % DS4_XFERS]); i++)
+        ;
+    if (i == DS4_XFERS)
+        return -2;                      /* the stack queued both (a path other than the DualShock 4's): it still owns them */
+    i = (d->next + i) % DS4_XFERS;
+    d->next = (i + 1u) % DS4_XFERS;
+    x = d->b->x[i];
+    buf = d->b->buf[i];
+    for (k = 0; k < DS4_BUF; k++)
+        buf[k] = 0;
+    buf[0] = DS4_OUT_REPORT;            /* the stack clears it when it takes the fields */
+    buf[1] = DS4_VALID_MOTOR;
+    buf[4] = (lkl_u8)(levels >> 8);     /* right, the weak motor */
+    buf[5] = (lkl_u8)levels;            /* left, the strong motor */
+    for (k = 0; k < NODE_BYTES / sizeof(*x); k++)
+        x[k] = 0;
+    ((lkl_u8 *)x)[l->xfer_type] = (lkl_u8)l->xfer_type_out;
+    x_put64(x, l->xfer_buf, (lkl_u64)(unsigned long)buf);
+    x_put64(x, l->xfer_len, DS4_OUT_LEN);
+    rc = submit(d->addr, x);
+    if (rc == 0)
+        d->writes++;
+    else
+        d->refused++;
+    if (rc != d->last_rc) {
+        if (rc != 0)
+            lkl_printf("bthid: %04x: DualShock 4 rumble %02x/%02x not taken (rc=%x)\n", tail(d->addr), levels & 0xffu, levels >> 8,
+                       (unsigned)rc);
+        else if (d->last_rc != 0)
+            lkl_printf("bthid: %04x: DualShock 4 rumble taken again\n", tail(d->addr));
+        d->last_rc = rc;
+    }
+    return rc;
+}
+
+/* The frontend's words, a lapsed lease, Sony's writes over running motors: the controllers get what they should. */
+static void ds4_pump(lkl_u64 now)
+{
+    unsigned p;
+    int busy = 0;
+
+    for (p = 0; p < PS5_BTHID_DS4_PLAYERS; p++) {
+        struct ds4_mail *m = &g_ds4_mail[p];
+        struct ds4 *d = &g_ds4[p];
+        const lkl_u32 seq = __atomic_load_n(&m->seq, __ATOMIC_ACQUIRE);
+
+        if (seq != d->seen && !(seq & 1u)) {
+            const lkl_u64 addr = __atomic_load_n(&m->addr, __ATOMIC_RELAXED);
+            const lkl_u32 levels = __atomic_load_n(&m->levels, __ATOMIC_RELAXED);
+
+            if (__atomic_load_n(&m->seq, __ATOMIC_ACQUIRE) == seq) {
+                d->seen = seq;
+                if (addr != d->addr) {
+                    if (d->addr != 0 && d->sent != 0 && ds4_listed(d->addr))
+                        (void)ds4_write(d, 0);  /* another controller for this player: the old one stops */
+                    lkl_printf("bthid: %04x: DualShock 4 of player %u: rumble through the stack's DualShock 4 output\n", tail(addr), p + 1u);
+                    d->addr = addr;
+                    d->sent = 0;
+                    d->last_rc = 0;
+                    d->writes = d->refused = 0;
+                    d->stats_at = now;
+                }
+                d->want = levels;
+                d->heard_at = now;
+            }
+        }
+        if (d->addr == 0)
+            continue;
+        if (d->want != 0 && now - d->heard_at >= DS4_LEASE_MS) {
+            lkl_printf("bthid: %04x: DualShock 4 rumble: no word from the frontend for %u ms, stopped\n", tail(d->addr), DS4_LEASE_MS);
+            d->want = 0;
+        }
+        if (!ds4_listed(d->addr)) {
+            d->sent = 0;                /* gone: nothing runs; it returns still */
+            continue;
+        }
+        if (d->sent != d->want || (d->want != 0 && now - d->sent_at >= DS4_REFRESH_MS)) {
+            if (ds4_write(d, d->want) == 0) {
+                d->sent = d->want;
+                d->sent_at = now;
+            }
+        }
+        busy |= d->want != 0 || d->sent != d->want;
+        if (now - d->stats_at >= STATS_MS) {
+            if (d->writes != 0 || d->refused != 0)
+                lkl_printf("bthid: %04x: DualShock 4 rumble: %u writes, %u not taken\n", tail(d->addr), d->writes, d->refused);
+            d->writes = d->refused = 0;
+            d->stats_at = now;
+        }
+    }
+    g_ds4_busy = busy;
+}
+
+int ps5_bthid_ds4_rumble(ps5_u32 player, ps5_u64 addr, ps5_u8 strong, ps5_u8 weak)
+{
+    struct ds4_mail *m;
+    lkl_u32 seq;
+
+    if (g_env == 0 || __atomic_load_n(&g_stop, __ATOMIC_ACQUIRE) != 0)
+        return LKL_ENXIO;
+    if (player >= PS5_BTHID_DS4_PLAYERS || addr == 0)
+        return LKL_EINVAL;
+    if ((strong | weak) != 0 && !ds4_listed(addr))
+        return LKL_ENODEV;              /* not a connected DualShock 4 of Sony's (a stop is always taken) */
+    m = &g_ds4_mail[player];
+    seq = __atomic_load_n(&m->seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&m->seq, seq + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&m->addr, addr, __ATOMIC_RELAXED);
+    __atomic_store_n(&m->levels, (lkl_u32)strong | (lkl_u32)weak << 8, __ATOMIC_RELAXED);
+    __atomic_store_n(&m->seq, seq + 2u, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_wake, 1u, __ATOMIC_RELEASE);
+    lkl_host_wake(&g_wake);
+    return 0;
 }
 
 int ps5_bthid_tick(ps5_u64 now)
@@ -580,6 +774,7 @@ int ps5_bthid_tick(ps5_u64 now)
         g_last_scan = now;
         scan(now);
     }
+    ds4_pump(now);
     for (k = 0; k < LKL_RAWHID_SLOTS; k++)
         streaming |= g_pad[k].live;
     return streaming;
@@ -588,10 +783,14 @@ int ps5_bthid_tick(ps5_u64 now)
 static void poller(void *arg)
 {
     (void)arg;
-    while (__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE) == 0) {
-        const lkl_u32 ms = ps5_bthid_tick(host_op_time() / 1000000u) ? 1u : PS5_BTHID_IDLE_MS;
+    for (;;) {
+        const lkl_u32 seq = __atomic_load_n(&g_wake, __ATOMIC_ACQUIRE);
+        lkl_u32 ms;
 
-        (void)lkl_host_wait_ms_teardown(&g_stop, 0, ms);
+        if (__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE) != 0)
+            break;
+        ms = ps5_bthid_tick(host_op_time() / 1000000u) ? 1u : g_ds4_busy ? DS4_REFRESH_MS : PS5_BTHID_IDLE_MS;
+        (void)lkl_host_wait_ms_teardown(&g_wake, seq, ms);
     }
 }
 
@@ -606,13 +805,27 @@ void ps5_bthid_start(void)
 
 int ps5_bthid_stop(void)
 {
+    unsigned p;
     int rc;
 
-    if (g_thread == 0)
-        return 0;
-    __atomic_store_n(&g_stop, 1u, __ATOMIC_RELEASE);
-    rc = lkl_host_thread_join_bounded(g_thread, 3000);
-    if (rc == 0)
+    __atomic_store_n(&g_stop, 1u, __ATOMIC_RELEASE);     /* from here ps5_bthid_ds4_rumble refuses */
+    if (g_thread != 0) {
+        __atomic_add_fetch(&g_wake, 1u, __ATOMIC_RELEASE);
+        lkl_host_wake(&g_wake);
+        rc = lkl_host_thread_join_bounded(g_thread, 3000);
+        if (rc != 0)
+            return rc;                  /* the poller may still write: leave the controllers to it */
         g_thread = 0;
-    return rc;
+    }
+    if (g_env == 0)
+        return 0;
+    for (p = 0; p < PS5_BTHID_DS4_PLAYERS; p++) {
+        struct ds4 *d = &g_ds4[p];
+
+        if (d->addr != 0 && d->sent != 0 && ds4_listed(d->addr) && ds4_write(d, 0) == 0) {
+            d->sent = 0;
+            lkl_printf("bthid: %04x: DualShock 4 rumble stopped for the halt\n", tail(d->addr));
+        }
+    }
+    return 0;
 }

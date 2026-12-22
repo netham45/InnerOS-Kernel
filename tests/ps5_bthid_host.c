@@ -1,7 +1,10 @@
 /* Host test of core/target/ps5/ps5_bthid.c against a model of Sony's Bluetooth stack and HID layer, written from the 10.60 disassembly:
  * transfers are queued per device on doubly linked lists by submit (0x856570; a transfer already on the list is refused with 0x802f090f),
  * an input report fills the oldest one, unlinks it, writes the length and calls its callback only if nonzero; reports with no transfer
- * queued are dropped.  Sony's HID layer queues its own transfers (with callbacks) on the devices it keeps in its 32-entry table. */
+ * queued are dropped.  Sony's HID layer queues its own transfers (with callbacks) on the devices it keeps in its 32-entry table.
+ * An output transfer to a DualShock 4 (054c:05c4) Sony's layer holds is never queued (10.60 0xc3d2d0 -> 0xd0e030): it must be 0x4b bytes
+ * with report id 0x11 (else 0x802f090d / 0x802f090e); the stack clears the id, copies the 0x4b bytes after it into the connection's
+ * output state, which it keeps sending, and completes the transfer at once.  Sony's pad driver writes that state the same way. */
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -27,6 +30,9 @@ struct dev {
     const char *name;
     struct xfer in, out;            /* list heads */
     unsigned submits, dropped;
+    unsigned char ds4_state[0x4b];  /* a DualShock 4's output state at the stack: valid flags, ..., right motor [3], left [4], RGB [5..7] */
+    unsigned ds4_writes;            /* the state written by our transfers */
+    unsigned char strong, weak, rgb[3];     /* what the controller does: the last state that had each part valid */
 };
 
 static struct dev dev[8];
@@ -90,6 +96,19 @@ static int m_desc(ps5_u64 addr, void *buf, int cap)
     return d->desc_len;
 }
 
+static int sony_holds(const struct dev *d);
+
+/* The stack's output state of a DualShock 4 reaches the controller (it is resent until the next write: one application is enough here). */
+static void ds4_apply(struct dev *d)
+{
+    if (d->ds4_state[0] & 1) {
+        d->weak = d->ds4_state[3];
+        d->strong = d->ds4_state[4];
+    }
+    if (d->ds4_state[0] & 2)
+        memcpy(d->rgb, d->ds4_state + 5, 3);
+}
+
 static int m_submit(ps5_u64 addr, void *p)
 {
     struct dev *d = dev_of(addr);
@@ -98,6 +117,19 @@ static int m_submit(ps5_u64 addr, void *p)
     if (!d || !d->record)
         return (int)0x802f0904;
     assert(x->buf && x->type <= 1);
+    if (x->type == 1 && d->vid == 0x054c && d->pid == 0x05c4 && sony_holds(d)) {
+        if (x->len != 0x4b)
+            return (int)0x802f090d;
+        if (x->buf[0] != 0x11)
+            return (int)0x802f090e;
+        x->buf[0] = 0;
+        memcpy(d->ds4_state, x->buf + 1, sizeof(d->ds4_state));
+        d->ds4_writes++;
+        ds4_apply(d);
+        if (x->callback)
+            x->callback(x);
+        return 0;
+    }
     h = x->type == 0 ? &d->in : &d->out;
     for (struct xfer *q = h->next; q != h; q = q->next)
         if (q == x)
@@ -174,6 +206,13 @@ static void *sony_table[32];
 static int sony_reports;
 static void m_lock(void) { assert(!locked); locked = 1; }
 static void m_unlock(void) { assert(locked); locked = 0; }
+static int sony_holds(const struct dev *d)
+{
+    for (int i = 0; i < 32; i++)
+        if (sony_table[i] && sony[i].addr == d->addr)
+            return 1;
+    return 0;
+}
 
 static unsigned char sony_buf[4][1024];
 static struct xfer sony_xfer[4];
@@ -262,6 +301,8 @@ void *lkl_host_alloc_forever(unsigned long n) { return m_alloc(n); }
 lkl_thread_t lkl_host_thread_create_bounded(void (*fn)(void *), void *arg, lkl_u32 ms) { (void)fn; (void)arg; (void)ms; return 0; }
 int lkl_host_thread_join_bounded(lkl_thread_t t, lkl_u32 ms) { (void)t; (void)ms; return 0; }
 int lkl_host_wait_ms_teardown(lkl_u32 *w, lkl_u32 v, lkl_u32 ms) { (void)w; (void)v; (void)ms; return 0; }
+static unsigned wakes;
+void lkl_host_wake(const void *w) { (void)w; wakes++; }
 
 static const unsigned char pad_desc[] = { 0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x30, 0x75, 0x08, 0x95, 0x08, 0x81, 0x02, 0xc0 };
 static const unsigned char kbd_desc[] = { 0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x01, 0x09, 0x05, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, 0xc0 };
@@ -485,6 +526,153 @@ static void test_late_sony_and_halt(void)
     for (int i = 0; i < 16; i++)
         radio_in(p, "\x30\x03", 2);
     assert(p->dropped == 8 && !locked);
+}
+
+/* ---- DualShock 4 rumble: the frontend's words -> ps5_bthid_ds4_rumble -> the stack's DualShock 4 output state -> the controller ---- */
+
+/* Sony's pad driver writes the state: light bar valid, motors valid and zero (it mutes a DualShock 4 for a PS5 app). */
+static void sony_ds4_report(struct dev *d, unsigned char r, unsigned char g, unsigned char b)
+{
+    memset(d->ds4_state, 0, sizeof(d->ds4_state));
+    d->ds4_state[0] = 0x03;
+    d->ds4_state[5] = r;
+    d->ds4_state[6] = g;
+    d->ds4_state[7] = b;
+    ds4_apply(d);
+}
+
+static struct dev *ds4_setup(lkl_u64 addr, int slot)
+{
+    struct dev *d = add_dev(addr, 0x054c, 0x05c4, "Wireless Controller", pad_desc, sizeof(pad_desc));
+
+    sony_keep(d, slot);
+    return d;
+}
+
+static int running(const struct dev *d, unsigned char strong, unsigned char weak) { return d->strong == strong && d->weak == weak; }
+
+/* A game's rumble on a DualShock 4: start, Sony's light bar writes over it, change, stop, the lease, and the app quitting mid-rumble. */
+static void test_ds4_rumble(void)
+{
+    struct dev *ds4;
+    unsigned w;
+
+    reset();
+    ds4 = ds4_setup(0x5f3d, 0);
+    run(600);
+    sony_ds4_report(ds4, 0, 64, 255);           /* player 1's light bar */
+    assert(ds4->ds4_writes == 0 && running(ds4, 0, 0));
+
+    /* start: on the controller by the next pass, light bar untouched, nothing queued, Sony's own input transfer left alone */
+    assert(ps5_bthid_ds4_rumble(0, 0x5f3d, 0xc0, 0x28) == 0 && wakes);
+    run(1);
+    assert(running(ds4, 0xc0, 0x28) && ds4->ds4_writes == 1 && ds4->rgb[1] == 64 && ds4->rgb[2] == 255);
+    assert(ds4->ds4_state[0] == 0x01 && list_len(&ds4->out) == 0 && list_len(&ds4->in) == 1 && ds4->submits == 1);
+
+    /* Sony writes a light bar change (zero motors): the motors are back within a refresh, the new colour stays */
+    run(30);
+    sony_ds4_report(ds4, 255, 0, 0);
+    assert(running(ds4, 0, 0));
+    run(60);
+    assert(running(ds4, 0xc0, 0x28) && ds4->rgb[0] == 255 && ds4->rgb[2] == 0);
+
+    /* change, with the frontend's renewals: written at once, then about every 50 ms while it runs */
+    assert(ps5_bthid_ds4_rumble(0, 0x5f3d, 0x10, 0xe0) == 0);
+    run(1);
+    assert(running(ds4, 0x10, 0xe0));
+    w = ds4->ds4_writes;
+    for (int i = 0; i < 4; i++) {
+        run(500);
+        assert(ps5_bthid_ds4_rumble(0, 0x5f3d, 0x10, 0xe0) == 0);
+    }
+    assert(running(ds4, 0x10, 0xe0) && ds4->ds4_writes - w >= 35 && ds4->ds4_writes - w <= 45);
+
+    /* stop: at once, and nothing more after it */
+    assert(ps5_bthid_ds4_rumble(0, 0x5f3d, 0, 0) == 0);
+    run(1);
+    assert(running(ds4, 0, 0) && ds4->ds4_state[0] == 0x01);
+    w = ds4->ds4_writes;
+    run(5000);
+    assert(ds4->ds4_writes == w && running(ds4, 0, 0) && ds4->rgb[0] == 255);
+
+    /* the frontend falls silent while the motors run (it died): stopped after the lease */
+    assert(ps5_bthid_ds4_rumble(0, 0x5f3d, 0xff, 0xff) == 0);
+    run(1);
+    assert(running(ds4, 0xff, 0xff));
+    run(1990);
+    assert(running(ds4, 0xff, 0xff));
+    run(100);
+    assert(running(ds4, 0, 0));
+    w = ds4->ds4_writes;
+    run(3000);
+    assert(ds4->ds4_writes == w);
+
+    /* the app quits while it rumbles: the halt stops it, and nothing is taken after it */
+    assert(ps5_bthid_ds4_rumble(0, 0x5f3d, 0x80, 0x40) == 0);
+    run(1);
+    assert(running(ds4, 0x80, 0x40));
+    assert(ps5_bthid_stop() == 0);
+    assert(running(ds4, 0, 0) && list_len(&ds4->out) == 0);
+    assert(ps5_bthid_ds4_rumble(0, 0x5f3d, 0x80, 0x40) == LKL_ENXIO);
+    assert(ps5_bthid_stop() == 0 && running(ds4, 0, 0));
+    puts("ds4 rumble: start, Sony's light bar over it, change, stop, lease, halt");
+}
+
+/* What is refused, what a stop to anything does, a controller that leaves while it rumbles, two players. */
+static void test_ds4_refusals(void)
+{
+    struct dev *a, *b, *v2, *free_pad;
+    unsigned wa;
+
+    reset();
+    assert(ps5_bthid_ds4_rumble(0, 0x5f3d, 1, 1) == LKL_ENODEV);       /* nothing scanned yet */
+    a = ds4_setup(0x5f3d, 0);
+    b = ds4_setup(0x7a01, 1);
+    v2 = add_dev(0x7a02, 0x054c, 0x09cc, "Wireless Controller", pad_desc, sizeof(pad_desc));
+    sony_keep(v2, 2);
+    free_pad = add_dev(0x7a03, 0x054c, 0x05c4, "Wireless Controller", pad_desc, sizeof(pad_desc));      /* not Sony's layer's */
+    run(600);
+    assert(ps5_bthid_ds4_rumble(4, 0x5f3d, 1, 1) == LKL_EINVAL && ps5_bthid_ds4_rumble(0, 0, 1, 1) == LKL_EINVAL);
+    assert(ps5_bthid_ds4_rumble(0, 0x9999, 1, 1) == LKL_ENODEV);
+    assert(ps5_bthid_ds4_rumble(0, 0x7a02, 1, 1) == LKL_ENODEV && ps5_bthid_ds4_rumble(0, 0x7a03, 1, 1) == LKL_ENODEV);
+    assert(ps5_bthid_ds4_rumble(2, 0x9999, 0, 0) == 0 && ps5_bthid_ds4_rumble(3, 0x7a02, 0, 0) == 0);  /* a stop is always taken */
+    run(100);
+    assert(v2->ds4_writes == 0 && v2->submits == 1 && free_pad->submits == 0 && a->ds4_writes == 0);
+
+    /* two players, independent */
+    assert(ps5_bthid_ds4_rumble(0, 0x5f3d, 0x40, 0) == 0 && ps5_bthid_ds4_rumble(1, 0x7a01, 0, 0x90) == 0);
+    run(1);
+    assert(running(a, 0x40, 0) && running(b, 0, 0x90));
+    assert(ps5_bthid_ds4_rumble(1, 0x7a01, 0, 0) == 0);
+    run(1);
+    assert(running(a, 0x40, 0) && running(b, 0, 0));
+
+    /* player 1 is handed the other controller: the one it leaves stops */
+    assert(ps5_bthid_ds4_rumble(0, 0x7a01, 0x22, 0x33) == 0);
+    run(1);
+    assert(running(a, 0, 0) && running(b, 0x22, 0x33));
+    assert(ps5_bthid_ds4_rumble(0, 0x7a01, 0, 0) == 0);
+    run(1);
+
+    /* a controller drops while it rumbles: nothing is sent to it while it is away, nonzero is refused, the frontend's stop is taken */
+    assert(ps5_bthid_ds4_rumble(0, 0x5f3d, 0x70, 0x70) == 0);
+    run(1);
+    assert(running(a, 0x70, 0x70));
+    radio_disconnect(a, 1);
+    a->strong = a->weak = 0;                    /* a controller comes back still */
+    run(600);
+    wa = a->ds4_writes;
+    assert(ps5_bthid_ds4_rumble(0, 0x5f3d, 0x70, 0x70) == LKL_ENODEV && ps5_bthid_ds4_rumble(0, 0x5f3d, 0, 0) == 0);
+    run(1000);
+    assert(a->ds4_writes == wa);
+    radio_connect(a);
+    run(600);
+    assert(a->ds4_writes == wa && running(a, 0, 0));
+    assert(ps5_bthid_ds4_rumble(0, 0x5f3d, 0x55, 0x66) == 0);
+    run(1);
+    assert(running(a, 0x55, 0x66) && list_len(&a->out) == 0 && list_len(&b->out) == 0);
+    assert(ps5_bthid_stop() == 0 && running(a, 0, 0));
+    puts("ds4 rumble: refusals, stops to anything, two players, a controller that leaves while it rumbles");
 }
 
 /* ---- rumble, end to end: hid-nintendo's send path -> the guest device's queue -> ps5_bthid.c -> Sony's stack -> the pad -------- */
@@ -744,6 +932,8 @@ int main(void)
     test_eight_pads();
     test_refusals_and_slots();
     test_late_sony_and_halt();
+    test_ds4_rumble();
+    test_ds4_refusals();
     reset();
     puts("ps5_bthid_host: ok");
     return 0;
