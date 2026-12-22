@@ -714,8 +714,18 @@ static int host_retry_pause(unsigned int *rounds)
 }
 
 
-/* The blocking / non-blocking host send loop shared by host_sendmsg and the cork flush. */
-static int host_send_loop(struct socket *sock, struct lkl_host_socket_request *request, long timeo)
+/*
+ * A stream call that already moved bytes returns their count; a socket error that ended it then stays pending for the next call, as tcp_sendmsg() /
+ * tcp_recvmsg() leave sk_err (the host call that reported it consumed it).  EAGAIN and signals are not socket errors; EPIPE comes back by itself.
+ */
+static void host_keep_error(struct socket *sock, int error)
+{
+	if (error < 0 && error != -EAGAIN && error != -EPIPE && error != -EINTR && error != -ERESTARTSYS && error != -ENOMEM && error != -EFAULT)
+		WRITE_ONCE(sock->sk->sk_err, -error);
+}
+
+/* The blocking / non-blocking host send loop shared by host_sendmsg and the cork flush: one host send that moved something, or why none could. */
+static int host_send_loop(struct socket *sock, struct lkl_host_socket_request *request, long *timeo)
 {
 	int result;
 
@@ -725,9 +735,9 @@ static int host_send_loop(struct socket *sock, struct lkl_host_socket_request *r
 		request->post_mask = 0;
 		result = host_call_park(LKL_HOST_SOCKET_SENDMSG, request);
 		host_ready_used(sock, LKL_HOST_SOCKET_WRITABLE, gen, result, request->post_mask);
-		if (result != -EAGAIN || !timeo)
+		if (result != -EAGAIN || !*timeo)
 			break;
-		result = host_wait(sock, LKL_HOST_SOCKET_WRITABLE, &timeo);
+		result = host_wait(sock, LKL_HOST_SOCKET_WRITABLE, timeo);
 		if (result < 0)
 			break;
 		if (result & (LKL_HOST_SOCKET_HANGUP | LKL_HOST_SOCKET_ERROR)) {
@@ -767,11 +777,12 @@ static int host_cork_flush(struct socket *sock, bool dontwait)
 		.buffer = socket->cork_buf,
 		.length = socket->cork_len,
 	};
+	long timeo = dontwait ? 0 : MAX_SCHEDULE_TIMEOUT;
 	int result;
 
 	if (!socket->cork_len)
 		return 0;
-	result = host_send_loop(sock, &request, dontwait ? 0 : MAX_SCHEDULE_TIMEOUT);
+	result = host_send_loop(sock, &request, &timeo);
 	if (sock->type == SOCK_STREAM && (result == -EAGAIN || (result > 0 && (unsigned int)result < socket->cork_len))) {
 		if (result > 0) {
 			memmove(socket->cork_buf, socket->cork_buf + result, socket->cork_len - result);
@@ -2087,10 +2098,10 @@ static int host_stream_send_state(struct socket *sock)
 {
 	int error;
 
-	error = sock_error(sock->sk);
+	error = sock_error(sock->sk);			/* 0 or a negative errno */
 	if (sock->state != SS_UNCONNECTED)
-		return error ? -error : 0;		/* tcp_sendmsg_locked(): a pending sk_err (a deferred cork flush that failed, a reset) fails the send first */
-	return error ? -error : -EPIPE;
+		return error;				/* tcp_sendmsg_locked(): a pending sk_err (a deferred cork flush that failed, a reset) fails the send first */
+	return error ?: -EPIPE;
 }
 
 /*
@@ -2197,7 +2208,7 @@ static int host_cork_append(struct socket *sock, struct msghdr *message, size_t 
 struct host_pinned_io {
 	struct page **pages;
 	struct lkl_host_iovec *iov;	/* one entry per pinned page, in iterator order, as pinned */
-	struct lkl_host_iovec *work;	/* a recv's copy of iov: host_iov_consume moves it as bytes arrive */
+	struct lkl_host_iovec *work;	/* the list a host call gets (host_iov_rest), which the host advances in place */
 	unsigned int npages, niov;
 	size_t length;
 	bool user;
@@ -2322,8 +2333,12 @@ static void host_iov_rest(struct lkl_host_socket_request *request, const struct 
 }
 
 
-static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
-	size_t total)
+/*
+ * One chunk of a send: at most what one pin (streams) or one bounce buffer takes.  A blocking stream sends the whole chunk unless an error, a signal or the
+ * SO_SNDTIMEO budget (*timeo, spent across the chunks) ends it; *more says the chunk went out whole and the message goes on.
+ */
+static int host_send_chunk(struct socket *sock, struct msghdr *message,
+	size_t total, long *timeo, bool *more)
 {
 	struct lkl_host_sock *socket = host_sk(sock);
 	int flags = message->msg_flags;
@@ -2342,15 +2357,11 @@ static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
 	int cmsgs = 0;
 	struct host_pinned_io pin = {};
 	void *buffer = NULL;
-	bool pinned = false, pin_capable;
+	bool pinned = false, pin_capable, blocking = *timeo != 0;
 	unsigned int page_count = 0;
 	int result;
-	struct socket *local = host_dhcp(sock);
 
-	if (local)
-		return local->ops->sendmsg(local, message, total);
-
-	host_sync_reuse(sock);
+	*more = false;
 	if (dgram) {
 		if (flags & MSG_OOB)					/* udp_sendmsg */
 			return -EOPNOTSUPP;
@@ -2363,11 +2374,8 @@ static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
 			return -EMSGSIZE;
 	} else {
 		result = host_stream_send_state(sock);
-		if (result) {
-			if (result == -EPIPE && !(flags & MSG_NOSIGNAL))
-				send_sig(SIGPIPE, current, 0);
+		if (result)
 			return result;
-		}
 	}
 	if ((flags & MSG_MORE) || READ_ONCE(socket->cork_on) || READ_ONCE(socket->cork_len)) {
 		mutex_lock(&socket->cork_lock);
@@ -2382,6 +2390,7 @@ static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
 			result = -EDESTADDRREQ;
 		else
 			result = host_cork_append(sock, message, length);
+		*more = !dgram && result > 0 && (size_t)result < total;
 		goto out;
 	}
 	if (dgram && locked && held && length && held + length > HOST_IO_BYTES) {
@@ -2443,17 +2452,20 @@ static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
 		}
 		iov_iter_revert(&message->msg_iter, length);
 	}
-	/* a stream's held bytes go first: keep sending until at least one byte of THIS call went out (the partial-write contract), else the caller would see 0 */
+	/*
+	 * The host send is non-blocking and may take any prefix.  A blocking stream keeps sending until everything is out (Linux returns a partial count only
+	 * for a signal, a timeout or an error); a non-blocking one until at least one byte of THIS call went out after the held ones, else the caller would see 0.
+	 */
 	cmsgs = host_cmsg_apply(sock, message, undo);
 	do {
 		request.buffer = pinned ? NULL : (char *)buffer + sent;
 		request.length = size - sent;
 		if (pinned)
 			host_iov_rest(&request, &pin, sent);
-		result = host_send_loop(sock, &request, sock_sndtimeo(sock->sk, flags & MSG_DONTWAIT));
+		result = host_send_loop(sock, &request, timeo);
 		if (result > 0)
 			sent += result;
-	} while (!dgram && result > 0 && sent < held + (length ? 1 : 0));
+	} while (!dgram && result > 0 && sent < (blocking ? size : held + (length ? 1 : 0)));
 	host_cmsg_restore(sock, undo, cmsgs);
 	if (sent > 0)
 		host_connect_done(sock);
@@ -2468,10 +2480,13 @@ static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
 		if (!socket->cork_len)
 			cancel_delayed_work(&socket->cork_work);
 	}
-	if (result >= 0) {
+	if (result >= 0 || (!dgram && sent > held)) {
+		if (result < 0)
+			host_keep_error(sock, result);
 		result = dgram ? length : (int)(sent > held ? sent - held : 0);
 		if (result > 0)
 			iov_iter_advance(&message->msg_iter, result);
+		*more = !dgram && sent == size && length < total;
 	}
 	kvfree(buffer);
 	if (pinned)
@@ -2479,7 +2494,34 @@ static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
 out:
 	if (locked)
 		mutex_unlock(&socket->cork_lock);
-	if (result == -EPIPE && !(flags & MSG_NOSIGNAL))
+	return result;
+}
+
+static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
+	size_t total)
+{
+	struct socket *local = host_dhcp(sock);
+	size_t done = 0;
+	long timeo;
+	bool more;
+	int result;
+
+	if (local)
+		return local->ops->sendmsg(local, message, total);
+
+	host_sync_reuse(sock);
+	timeo = sock_sndtimeo(sock->sk, message->msg_flags & MSG_DONTWAIT);
+	do {
+		result = host_send_chunk(sock, message, total - done, &timeo, &more);
+		if (result > 0)
+			done += result;
+	} while (more);
+	if (done) {
+		if (result < 0)
+			host_keep_error(sock, result);
+		return done;
+	}
+	if (result == -EPIPE && !(message->msg_flags & MSG_NOSIGNAL))
 		send_sig(SIGPIPE, current, 0);
 	return result;
 }
@@ -2545,7 +2587,11 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 		.tos = -1,
 		.traffic_class = -1,
 	};
-	size_t length = min_t(size_t, total,
+	bool waitall = sock->type == SOCK_STREAM && (flags & MSG_WAITALL) &&
+		!(flags & MSG_OOB);
+	bool peek = flags & MSG_PEEK;
+	/* MSG_WAITALL gets the whole request (in several chunks); any other receive may stop at what one pin or one bounce buffer takes. */
+	size_t length = waitall && !peek && !(flags & (MSG_TRUNC | MSG_ERRQUEUE)) ? total : min_t(size_t, total,
 		sock->type == SOCK_DGRAM || (flags & (MSG_TRUNC | MSG_ERRQUEUE)) ||
 		!host_pin_supported(&message->msg_iter) ?
 		HOST_IO_BYTES : HOST_STREAM_BYTES);
@@ -2553,13 +2599,11 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 	void *buffer = NULL;
 	bool pinned = false, pin_capable, lazy;
 	size_t first = 0, chunk_start = 0;	/* bytes pinned first; bytes of the request moved by finished chunks */
+	size_t bounce = 0;			/* the bounce buffer's size */
 	unsigned int page_count = 0;
 	long timeo;
 	int result;
 	size_t received = 0;
-	bool waitall = sock->type == SOCK_STREAM && (flags & MSG_WAITALL) &&
-		!(flags & MSG_OOB);
-	bool peek = flags & MSG_PEEK;
 	struct socket *dhcp = host_dhcp(sock);
 
 	if (dhcp)
@@ -2593,14 +2637,15 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 		pinned = true;
 	} else {
 		/* The bounce buffer is filled before it is copied out: make sure the copy cannot fault and lose bytes the host already consumed. */
-		if (length && fault_in_iov_iter_writeable(&message->msg_iter, length))
+		bounce = min_t(size_t, length, HOST_IO_BYTES);
+		if (bounce && fault_in_iov_iter_writeable(&message->msg_iter, bounce))
 			return -EFAULT;
-		buffer = kvmalloc(length, GFP_KERNEL);
+		buffer = kvmalloc(bounce, GFP_KERNEL);
 		if (!buffer)
 			return -ENOMEM;
 	}
 	request.buffer = buffer;
-	request.length = length;
+	request.length = bounce;
 	timeo = sock_rcvtimeo(sock->sk, flags & MSG_DONTWAIT);
 	for (unsigned int rounds = 0;;) {
 		u32 gen = host_ready_generation(sock, LKL_HOST_SOCKET_READABLE);
@@ -2620,11 +2665,19 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 				break;
 			}
 		}
-		request.buffer = pinned ? NULL : (char *)buffer + (peek ? 0 : received);
+		if (!pinned && !peek && received - chunk_start == bounce && received < length) {
+			/* a MSG_WAITALL request larger than the bounce buffer: hand the full buffer out and fill it again */
+			if (copy_to_iter(buffer, bounce, &message->msg_iter) != bounce) {
+				result = -EFAULT;
+				break;
+			}
+			chunk_start = received;
+		}
+		request.buffer = pinned ? NULL : (char *)buffer + (peek ? 0 : received - chunk_start);
 		if (pinned)
 			host_iov_rest(&request, &pin, peek ? 0 : received - chunk_start);
 		else
-			request.length = length - (peek ? 0 : received);
+			request.length = peek ? bounce : min_t(size_t, bounce - (received - chunk_start), length - received);
 		request.post_mask = 0;
 		result = host_call_park(LKL_HOST_SOCKET_RECVMSG, &request);
 		if (!(flags & MSG_ERRQUEUE))
@@ -2659,14 +2712,17 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 		if (result)
 			break;
 	}
-	if (received)
+	if (received) {
+		if (!peek)
+			host_keep_error(sock, result);
 		result = received;
+	}
 	if (result == 0 || result == -EAGAIN) {
 		/* Linux tcp_recvmsg()/udp_recvmsg(): with nothing to copy, a pending sk_err (host_poll parks a reset's error there) beats EOF and EAGAIN */
 		int error = sock_error(sock->sk);
 
 		if (error)
-			result = -error;
+			result = error;
 	}
 	if (sock->type == SOCK_STREAM && (result == -ECONNRESET || result == -EPIPE || result == -ECONNABORTED || result == -ETIMEDOUT))
 		host_note_reset(host_sk(sock));
@@ -2683,7 +2739,7 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 			iov_iter_advance(&message->msg_iter, available - chunk_start);
 		} else {
 			u64 copy_start = lkl_pf_active() && lkl_pf_target() ? lkl_pf_now_ns() : 0;
-			size_t copied = copy_to_iter(buffer, available, &message->msg_iter);
+			size_t copied = chunk_start + copy_to_iter(buffer, available - chunk_start, &message->msg_iter);
 
 			if (copy_start)
 				lkl_pf_rec(0x707, lkl_pf_gtid(), copy_start, lkl_pf_now_ns(),

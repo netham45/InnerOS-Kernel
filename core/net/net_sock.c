@@ -1261,8 +1261,12 @@ op_send(struct net_sock *s, struct lkl_host_socket_request *r)
     e = KI->sosend(s->so, mh.name, uiob, NULL, NULL,
                    lkl_net_msgflags_to_native(r->flags) | FB_MSG_DONTWAIT | FB_MSG_NOSIGNAL, td);
     sent = (int)(r->length - *(long *)(uiob + KB->uio_uio_resid));
-    if (sent > 0 && (e == FB_EWOULDBLOCK || e == FB_EINTR || e == FB_ERESTART))
+    if (sent > 0 && e != 0) {
+        /* Bytes went out: Linux reports their count and keeps the socket error for the next call (sosend consumed so_error). */
+        if (e != FB_EWOULDBLOCK && e != FB_EINTR && e != FB_ERESTART && e != FB_EPIPE)
+            s->sticky_err = e;
         e = 0;
+    }
     if (e != 0)
         return nerr(e);
     if (s->timeout_software && sent > 0)
