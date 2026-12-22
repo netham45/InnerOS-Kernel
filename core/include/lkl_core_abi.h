@@ -497,8 +497,11 @@ struct lkl_ctl_state_args {
     lkl_u32 dead_reason;            /* out: nonzero iff DEAD (core-defined code) */
     lkl_u64 boot_generation;        /* out: bumped by every BOOT and RESET */
     lkl_u64 booted;                 /* out: 1 while BOOT owns its claim (including after HALT), else 0 */
-    lkl_u64 reserved[1];
+    /* out: the guest's CLOCK_MONOTONIC at this call, 0 unless RUNNING with its clocksource up.  A caller that brackets the call with its own
+     * clock gets the offset between the two; measure it again about once a second, the two drift. */
+    lkl_u64 guest_monotonic_ns;
 };
+#define LKL_STATE_GUEST_CLOCK 1      /* struct lkl_ctl_state_args.guest_monotonic_ns exists (was reserved) */
 
 /* --- BOOT ---------------------------------------------------------
  * All pointers are caller-space pointers per the call flags. */
@@ -1079,8 +1082,9 @@ struct lkl_snap_core {
     lkl_u64 host_one_cpu_plus1;
     /* Host memory shortage (core/mm): native MAPs refused with -EAGAIN because pmap_enter (PMAP_ENTER_NOSLEEP) found no page; 5 ms naps faulting threads took outside the lease. */
     lkl_u64 mm_map_shortage, mm_backoff_naps;
-    /* The host clock (CLOCK_MONOTONIC nanoseconds) at which this BOOT's guest CLOCK_MONOTONIC / CLOCK_MONOTONIC_RAW / CLOCK_BOOTTIME read 0 (every BOOT starts the guest's clocks at zero).
-     * A host stamp t on the host's CLOCK_MONOTONIC reads t - guest_clock_origin_ns on the guest's; 0 until the guest's clocksource is up (and in any state but RUNNING). */
+    /* The core's host clock at which this BOOT's guest CLOCK_MONOTONIC / CLOCK_MONOTONIC_RAW / CLOCK_BOOTTIME read 0 (every BOOT starts the guest's clocks at zero); 0 until the guest's clocksource is up
+     * (and in any state but RUNNING).  It is NOT an offset for the caller's CLOCK_MONOTONIC: on the PS5 the core's host clock (nanouptime) and a title's clock are seconds apart, and the guest clock drifts
+     * from both.  Convert host stamps with lkl_ctl_state_args.guest_monotonic_ns. */
     lkl_u64 guest_clock_origin_ns;
     lkl_u64 vec_segemu_redirect_count, vec_segemu_redirect_cycles;
     /* Native address-space ENOMEM (Sony PASID retirement can be delayed):

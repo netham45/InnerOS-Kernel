@@ -189,7 +189,7 @@ void virtio_gpu_vblank_phase_update(struct virtio_gpu_device *vgdev, u64 stamp)
 			u64 armed = ktime_to_ns(hrtimer_get_expires(&output->vblank_timer));
 			u64 next = virtio_gpu_vblank_rearm(phase, output->vblank_counted_ns, period);
 
-			next = virtio_gpu_vblank_advance(armed, next);
+			next = virtio_gpu_vblank_advance(armed, next, period);
 			if (next != armed)
 				hrtimer_start(&output->vblank_timer, ns_to_ktime(next), HRTIMER_MODE_ABS);
 		}

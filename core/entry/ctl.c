@@ -180,6 +180,8 @@ static int op_init(void *td, void *arg, unsigned cf)
 /* ------------------------------------------------------------------ *
  * STATE / ATTACH / HALT / RESET / LIFECYCLE
  * ------------------------------------------------------------------ */
+extern unsigned long long lkl_guest_monotonic_ns(void);         /* kernel time.c: callable without the CPU lease */
+
 static int op_state(void *arg, unsigned cf)
 {
     struct lkl_ctl_state_args a;
@@ -192,6 +194,7 @@ static int op_state(void *arg, unsigned cf)
     a.dead_reason = a.state == LKL_STATE_DEAD ? lkl_ld32(&lkl_keep.dead_reason) : 0;
     a.boot_generation = lkl_keep.boot_generation;
     a.booted = lkl_ld32(&lkl_keep.booted);
+    a.guest_monotonic_ns = a.state == LKL_STATE_RUNNING ? lkl_guest_monotonic_ns() : 0;
     return c_out(cf, &a, arg, sizeof(a));
 }
 

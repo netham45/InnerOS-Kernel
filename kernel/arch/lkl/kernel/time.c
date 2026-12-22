@@ -226,6 +226,16 @@ u64 lkl_guest_clock_origin_ns(void)
 	return __atomic_load_n(&clock_origin_ns, __ATOMIC_SEQ_CST);
 }
 
+/*
+ * The guest's CLOCK_MONOTONIC now, for a host thread without the CPU lease (LKL_CTL_STATE).  A host process cannot derive it from the
+ * origin above: its own CLOCK_MONOTONIC need not be the core's host clock (PS5: 8 to 18 s apart) and the clocksource's TSC line drifts
+ * from both (18 ppm measured), so it brackets this reading with two of its own and repeats that.  0 before the clocksource is up.
+ */
+u64 lkl_guest_monotonic_ns(void)
+{
+	return system_state < SYSTEM_RUNNING ? 0 : ktime_get_ns();
+}
+
 void read_persistent_clock64(struct timespec64 *ts)
 {
 	*ts = ns_to_timespec64(lkl_ops->wall_time ? lkl_ops->wall_time() :

@@ -72,6 +72,35 @@ static void test_flip_completion_paths(u64 anchor, u64 period)
     assert(!no_irq.done && !no_event.done);
 }
 
+/* The console refreshes at 59.94 Hz, the guest mode's timer runs a little faster, and every flip is notified shortly after it
+ * happened.  Once locked, each guest vblank IRQ must fire on the console's grid, exactly once per refresh. */
+static void test_grid_follows_videoout(u64 anchor)
+{
+    const u64 host = 16683350, guest = 16667604, latency = 500000;
+    u64 expiry = anchor + 7000000, counted = anchor;
+    unsigned slot, fired_total = 0;
+
+    for (slot = 1; slot <= 2400; ++slot) {
+        const u64 flip = anchor + slot * host, now = flip + latency;
+        u64 proposed;
+
+        while (expiry <= now) {
+            if (virtio_gpu_vblank_should_count(expiry, counted, guest)) {
+                counted = expiry;
+                if (slot > 60) {
+                    const u64 off = (expiry - anchor) % host;
+                    assert((off < host - off ? off : host - off) < 100000);
+                    ++fired_total;
+                }
+            }
+            expiry += guest;
+        }
+        proposed = virtio_gpu_vblank_rearm(virtio_gpu_vblank_last(flip, now, guest), counted, guest);
+        expiry = virtio_gpu_vblank_advance(expiry, proposed, guest);
+    }
+    assert(fired_total >= 2338 && fired_total <= 2341);
+}
+
 int main(void)
 {
     const u64 v = 16666667;
@@ -91,16 +120,17 @@ int main(void)
            anchor + 2 * v + 300000);
     /* Continuous VideoOut notifications must not move a pending timer
      * farther into the future and starve a no-flush commit's flip event. */
-    assert(virtio_gpu_vblank_advance(0, anchor + v) == anchor + v);
-    assert(virtio_gpu_vblank_advance(anchor + v, anchor + 2 * v) == anchor + v);
-    assert(virtio_gpu_vblank_advance(anchor + 2 * v, anchor + v) == anchor + v);
+    assert(virtio_gpu_vblank_advance(0, anchor + v, v) == anchor + v);
+    assert(virtio_gpu_vblank_advance(anchor + v, anchor + 2 * v, v) == anchor + v);
+    assert(virtio_gpu_vblank_advance(anchor + 2 * v, anchor + v, v) == anchor + v);
+    test_grid_follows_videoout(anchor);
     {
         u64 expiry = anchor + v;
         for (u64 slot = 1; slot < 120; ++slot) {
             u64 notification = anchor + slot * v - 1000;
             u64 proposed = virtio_gpu_vblank_rearm(
                 virtio_gpu_vblank_last(anchor, notification, v), anchor + (slot - 1) * v, v);
-            expiry = virtio_gpu_vblank_advance(expiry, proposed);
+            expiry = virtio_gpu_vblank_advance(expiry, proposed, v);
             assert(expiry <= anchor + slot * v);
             expiry = anchor + (slot + 1) * v; /* timer fired; callback rearmed */
         }

@@ -23,12 +23,15 @@ static inline u64 virtio_gpu_vblank_rearm(u64 phase, u64 last_counted, u64 perio
 	return phase + (virtio_gpu_vblank_should_count(phase, last_counted, period) ?
 			0 : period);
 }
-/* A VideoOut notification may arrive just before every timer expiry. Never
- * postpone an already armed IRQ on rephase: otherwise repeated notifications
- * can starve DRM's armed page-flip events indefinitely. */
-static inline u64 virtio_gpu_vblank_advance(u64 expiry, u64 candidate)
+/* Move the armed vblank timer onto the VideoOut grid; `candidate` is the first grid slot not yet counted.  Pulling the timer
+ * earlier is always safe.  Pushing it later is needed too: the guest mode's period is shorter than the console's refresh
+ * (16.6676 against 16.6834 ms), so the armed slot runs ahead of the grid after every flip, and a timer that may only move earlier
+ * walks a whole period before it lines up again (a commit phase that rotates against the display).  It is bounded to half a
+ * period: a slot further ahead of the candidate belongs to the previous refresh and is left to fire, so repeated notifications
+ * cannot starve DRM's armed page-flip events. */
+static inline u64 virtio_gpu_vblank_advance(u64 expiry, u64 candidate, u64 period)
 {
-	return expiry && expiry <= candidate ? expiry : candidate;
+	return expiry && expiry < candidate && candidate - expiry > period / 2 ? expiry : candidate;
 }
 
 /* Capture the armed slot before hrtimer_forward_now() skips overdue slots.

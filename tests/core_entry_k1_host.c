@@ -293,6 +293,7 @@ int lkl_cpu_get(void) { return 1; }
 static unsigned int m_cpu_prof_flags;
 void lkl_cpu_prof_configure(unsigned int flags) { m_cpu_prof_flags = flags; }
 unsigned long long lkl_guest_clock_origin_ns(void) { return 0; }
+unsigned long long lkl_guest_monotonic_ns(void) { return 0; }
 static int m_unproject_tgid = -1, m_unproject_ret = 1;
 int lkl_proc_test_unproject(int linux_tgid) { m_unproject_tgid = linux_tgid; return m_unproject_ret; }
 static unsigned m_pf_step, m_pf_count;
