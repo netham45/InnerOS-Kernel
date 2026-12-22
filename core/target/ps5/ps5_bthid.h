@@ -44,7 +44,8 @@ int ps5_bthid_tick(ps5_u64 now_ms);
 #define PS5_BTHID_IDLE_MS 100u
 /* DualShock 4 rumble (ps5_bthid.c): the frontend's levels for its player's DualShock 4 on Bluetooth, `addr` as the pad library's device
  * record gives it.  Any thread; the poller writes it to the controller.  0, LKL_EINVAL (player or address), LKL_ENXIO (no Bluetooth
- * environment, or halted) or LKL_ENODEV (nonzero levels for an address that is not a connected 054c:05c4 Sony's HID layer holds). */
+ * environment, or halted) or LKL_ENODEV (nonzero levels for an address that is not a connected 054c:05c4 or 054c:09cc Sony's HID layer
+ * holds). */
 #define PS5_BTHID_DS4_PLAYERS 4u
 int ps5_bthid_ds4_rumble(ps5_u32 player, ps5_u64 addr, ps5_u8 strong, ps5_u8 weak);
 /* Boot / halt: the poller thread.  Start is a no-op without an environment.  Stop returns only after the thread can no longer call Sony

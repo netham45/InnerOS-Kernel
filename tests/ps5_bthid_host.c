@@ -628,7 +628,7 @@ static void test_ds4_refusals(void)
     assert(ps5_bthid_ds4_rumble(0, 0x5f3d, 1, 1) == LKL_ENODEV);       /* nothing scanned yet */
     a = ds4_setup(0x5f3d, 0);
     b = ds4_setup(0x7a01, 1);
-    v2 = add_dev(0x7a02, 0x054c, 0x09cc, "Wireless Controller", pad_desc, sizeof(pad_desc));
+    v2 = add_dev(0x7a02, 0x054c, 0x0ce6, "DualSense Wireless Controller", pad_desc, sizeof(pad_desc));    /* never written */
     sony_keep(v2, 2);
     free_pad = add_dev(0x7a03, 0x054c, 0x05c4, "Wireless Controller", pad_desc, sizeof(pad_desc));      /* not Sony's layer's */
     run(600);
@@ -673,6 +673,123 @@ static void test_ds4_refusals(void)
     assert(running(a, 0x55, 0x66) && list_len(&a->out) == 0 && list_len(&b->out) == 0);
     assert(ps5_bthid_stop() == 0 && running(a, 0, 0));
     puts("ds4 rumble: refusals, stops to anything, two players, a controller that leaves while it rumbles");
+}
+
+/* A second-revision DualShock 4 (054c:09cc): the stack's DualShock 4 output does not take it, so whole reports go on its interrupt
+ * output queue.  The radio sends one every DS4_V2_SNIFF ms; the controller checks the CRC and applies the motor fields. */
+#define DS4_V2_SNIFF 15u
+static unsigned v2_reports;
+
+static unsigned crc32_ref(const unsigned char *p, unsigned n)
+{
+    unsigned c = 0xffffffffu;
+
+    while (n--) {
+        c ^= *p++;
+        for (int k = 0; k < 8; k++)
+            c = (c & 1u) ? (c >> 1) ^ 0xedb88320u : c >> 1;
+    }
+    return ~c;
+}
+
+static void v2_radio(struct dev *d)
+{
+    unsigned char frame[1 + 78];
+
+    if (!radio_out(d))
+        return;
+    v2_reports++;
+    assert(last_out_len == 78 && last_out[0] == 0x11 && last_out[1] == 0xc0 && last_out[2] == 0);
+    frame[0] = 0xa2;
+    memcpy(frame + 1, last_out, 78);
+    assert(crc32_ref(frame, 75) == (unsigned)(last_out[74] | last_out[75] << 8 | last_out[76] << 16 | (unsigned)last_out[77] << 24));
+    assert(last_out[3] == 0x01);                /* motors only: the light bar is left alone */
+    for (int i = 8; i < 74; i++)
+        assert(last_out[i] == 0);
+    d->weak = last_out[6];
+    d->strong = last_out[7];
+}
+
+static void v2_run(struct dev *d, unsigned ms, int radio)
+{
+    while (ms--) {
+        (void)ps5_bthid_tick(now);
+        if (radio && now % DS4_V2_SNIFF == 7u)
+            v2_radio(d);
+        assert(list_len(&d->out) <= 4);
+        now++;
+    }
+}
+
+static void test_ds4_v2_rumble(void)
+{
+    struct dev *v2, *ds;
+    unsigned n;
+
+    reset();
+    v2 = ds4_setup(0x9c01, 0);
+    v2->pid = 0x09cc;
+    ds = add_dev(0x1111, 0x054c, 0x0ce6, "DualSense Wireless Controller", pad_desc, sizeof(pad_desc));
+    sony_keep(ds, 1);
+    v2_run(v2, 600, 1);
+    assert(ps5_bthid_ds4_rumble(1, 0x1111, 0x80, 0x80) == LKL_ENODEV);         /* never a DualSense */
+
+    /* start, change: each goes out by the radio's next slot, renewed while it runs */
+    v2_reports = 0;
+    assert(ps5_bthid_ds4_rumble(0, 0x9c01, 0xc0, 0x28) == 0);
+    v2_run(v2, 20, 1);
+    assert(running(v2, 0xc0, 0x28) && v2->ds4_writes == 0);
+    assert(ps5_bthid_ds4_rumble(0, 0x9c01, 0x10, 0xe0) == 0);
+    v2_run(v2, 20, 1);
+    assert(running(v2, 0x10, 0xe0));
+    for (int i = 0; i < 4; i++) {
+        v2_run(v2, 500, 1);
+        assert(ps5_bthid_ds4_rumble(0, 0x9c01, 0x10, 0xe0) == 0);
+    }
+    assert(running(v2, 0x10, 0xe0) && v2_reports >= 30 && v2_reports <= 50);
+
+    /* stop: out once, nothing after */
+    assert(ps5_bthid_ds4_rumble(0, 0x9c01, 0, 0) == 0);
+    v2_run(v2, 20, 1);
+    assert(running(v2, 0, 0));
+    n = v2_reports;
+    v2_run(v2, 3000, 1);
+    assert(v2_reports == n && list_len(&v2->out) == 0);
+
+    /* the radio stalls while it runs: running levels never take the last transfer, so the stop still goes out, and last */
+    assert(ps5_bthid_ds4_rumble(0, 0x9c01, 0x77, 0x66) == 0);
+    v2_run(v2, 400, 0);
+    assert(list_len(&v2->out) == 3);
+    assert(ps5_bthid_ds4_rumble(0, 0x9c01, 0, 0) == 0);
+    v2_run(v2, 5, 0);
+    assert(list_len(&v2->out) == 4);
+    v2_run(v2, 200, 1);
+    assert(running(v2, 0, 0) && list_len(&v2->out) == 0);
+
+    /* the app quits while it rumbles and the radio is behind: the halt's stop is queued behind the rest */
+    assert(ps5_bthid_ds4_rumble(0, 0x9c01, 0xff, 0xff) == 0);
+    v2_run(v2, 300, 0);
+    assert(list_len(&v2->out) == 3);
+    assert(ps5_bthid_stop() == 0 && list_len(&v2->out) == 4);
+    while (list_len(&v2->out))
+        v2_radio(v2);
+    assert(running(v2, 0, 0));
+    assert(ds->submits == 1 && list_len(&ds->out) == 0 && ds->ds4_writes == 0);           /* the DualSense: Sony's own transfer only */
+
+    /* a 09cc that drops while it rumbles: nothing is queued for it while it is away */
+    reset();
+    v2 = ds4_setup(0x9c01, 0);
+    v2->pid = 0x09cc;
+    v2_run(v2, 600, 1);
+    assert(ps5_bthid_ds4_rumble(0, 0x9c01, 0x40, 0x40) == 0);
+    v2_run(v2, 20, 1);
+    assert(running(v2, 0x40, 0x40));
+    radio_disconnect(v2, 1);
+    n = v2->submits;
+    v2_run(v2, 1000, 0);
+    assert(v2->submits == n && ps5_bthid_ds4_rumble(0, 0x9c01, 0x40, 0x40) == LKL_ENODEV);
+    assert(ps5_bthid_stop() == 0 && v2->submits == n);
+    puts("ds4 v2 rumble: whole reports with their CRC, start, change, stop, a stalled radio, halt, never a DualSense, a drop");
 }
 
 /* ---- rumble, end to end: hid-nintendo's send path -> the guest device's queue -> ps5_bthid.c -> Sony's stack -> the pad -------- */
@@ -934,6 +1051,7 @@ int main(void)
     test_late_sony_and_halt();
     test_ds4_rumble();
     test_ds4_refusals();
+    test_ds4_v2_rumble();
     reset();
     puts("ps5_bthid_host: ok");
     return 0;
