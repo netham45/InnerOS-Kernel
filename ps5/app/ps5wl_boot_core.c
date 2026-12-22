@@ -702,27 +702,6 @@ static int zswap_enabled(void)
     return env_uint("PS5WL_ZSWAP", config.has_zswap ? config.zswap : 0) != 0;
 }
 
-/* Swap-in read-ahead window: `vm.page-cluster` is the log2 of the pages one swap-in fault reads around the target (stock 3 = 8 pages, 32 KiB).  The kernel adapts the window to the hit rate, so a
- * larger ceiling costs nothing for random faults and lets sequential ones read 128 KiB at a time: in the LKL VM with a 0.5-1.5 ms host read (docs/PS5_SWAP_LATENCY.md) sequential swap-in went
- * 6.1 k -> 17.2 k pages/s at one thread (2.8x), runs of 16 pages 5.1 k -> 9.9 k, random faults unchanged (0.87 k).  5 is the ceiling of the virtual-address read-ahead (SWAP_RA_ORDER_CEILING).  A swap
- * disk gets `sysctl.vm.page-cluster=5` on the BOOT command line; PS5WL_PAGE_CLUSTER=N overrides it (3 = the stock kernel's) and a `page-cluster` setting in cmdline.extra wins over both. */
-static int swap_cluster_wanted(void)
-{
-    if (config.cmdline_extra && strstr(config.cmdline_extra, "page-cluster"))
-        return 0;
-    for (unsigned i = 0; i < LKL_BOOT_MAX_DISKS; i++)
-        if (config.disk[i].flags & LKL_BOOT_F_DISK_SWAP)
-            return 1;
-    return 0;
-}
-
-static unsigned swap_page_cluster(void)
-{
-    unsigned v = (unsigned)env_uint("PS5WL_PAGE_CLUSTER", 5);
-
-    return v > 8 ? 8 : v;
-}
-
 /* Disk read-ahead, OPT-IN: the overlay's `virtio_blk.read_ahead_kb` stays at its default (32 KiB, tuned by the thrash probe on a VM whose disk answers in microseconds: 17.4 s against 48.5 s at 128 for a
  * squeezed mapped workload).  The console's host read costs the same (0.5-0.8 ms) from 4 KiB to 256 KiB, and in the VM with that cost modelled a buffered sequential read ran 91 / 137 / 241 / 393 MB/s at
  * 32 / 64 / 128 / 256 KiB (docs/PS5_LOAD_ATTRIBUTION.md), but nothing measured the squeezed mapped case with the latency, and the HL2 log does not show a reader limited to 32 KiB, so it is not the
@@ -990,15 +969,6 @@ int ps5wl_session_boot_core(unsigned donated_mib)
                 return -E2BIG;
             memcpy(cmdline_buf + n, zswap, zlen + 1);
             n += zlen;
-        }
-        if (swap_cluster_wanted()) {
-            char arg[48];
-            int alen = snprintf(arg, sizeof(arg), " sysctl.vm.page-cluster=%u", swap_page_cluster());
-
-            if (alen < 0 || n + (size_t)alen + 1 > sizeof(cmdline_buf))
-                return -E2BIG;
-            memcpy(cmdline_buf + n, arg, (size_t)alen + 1);
-            n += (size_t)alen;
         }
         if (read_ahead_wanted()) {
             char arg[48];

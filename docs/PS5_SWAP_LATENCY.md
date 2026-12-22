@@ -47,8 +47,7 @@ Pages/s, 128 MiB, `vma_ra` at the kernel default (virtual-address read-ahead), m
 | rand | 1 / 4 / 16 | 872 / 3.4 k / 4.7 k | 877 / 3.5 k / 4.7 k | 874 / 3.5 k / 4.7 k |
 
 * The window adapts to the hit rate: for random faults `swap_ra` is 90-260 reads in 32,768 (<= 0.8 %), so a larger ceiling costs nothing.  Sequential faults read 128 KiB per fault (one request
-  after merging).  page-cluster 4 (seq, 1 thread): 10.6 k, between 3 and 5.  Shipped: **`sysctl.vm.page-cluster=5`** on the BOOT command line when a swap disk is configured
-  (`ps5wl_boot_core.c` `swap_cluster_wanted`; `PS5WL_PAGE_CLUSTER=N` overrides, a `page-cluster` in `cmdline.extra` wins).  5 is the ceiling of the virtual-address read-ahead.
+  after merging).  page-cluster 4 (seq, 1 thread): 10.6 k, between 3 and 5.  Not shipped: the setting belongs to the guest distribution, and it also applies to the distribution's own swap devices (zram).
 * `vm.page-cluster` is not the only dial.  With `/sys/kernel/mm/swap/vma_ra_enabled=0` the kernel reads by swap slot (pages evicted together) instead of by address:
 
 | 1 thread | vma_ra on (default), pc 5 | vma_ra off, pc 3 | vma_ra off, pc 5 | vma_ra off, pc 6 |
@@ -97,14 +96,13 @@ neither is safe without a console experiment (`docs/PS5_SWAP_RE.md`).  Sony's ow
 | change | where | default | switch |
 |---|---|---|---|
 | 20 read-only host workers per disk (plain and striped) | `core/dev/dev_blk.c`, `dev_internal.h` | on | `blk_read_lanes=N` |
-| `sysctl.vm.page-cluster=5` with a swap disk | `ps5/app/ps5wl_boot_core.c` | on | `PS5WL_PAGE_CLUSTER=N`, `cmdline.extra` |
 | test-only host read latency model | `core/dev/dev_blk_file.c` (core-test blob) | off | `blk_read_delay_us=` ... |
 | swap-in probe and driver | `fixtures/blk_probe.c swapin`, `scripts/core-swapin.py` | | |
 
 Host tests: `core/dev/test/run.sh -DLKL_CORE_TEST=1` (`t_read_lanes_plain_disk`: peak 25 host reads on a plain disk; the nworkers and short-read-backlog expectations moved to `5 + DEV_BLK_READ_LANES`;
-a mutant restricting the lanes to striped disks fails two checks) and `tests/ps5_boot_recipe_host.py` (page-cluster variants; two mutants killed).
+a mutant restricting the lanes to striped disks fails two checks).
 
 ## Open
 
-* Console: reads at depth 10-25 (does BFS hold its latency?), the effect of page-cluster 5 on a BL4 load, `vma_ra_enabled`, and the 2 GiB part experiment.  The model is `0.5-1.5 ms` flat: a
+* Console: reads at depth 10-25 (does BFS hold its latency?), `vma_ra_enabled`, and the 2 GiB part experiment.  The model is `0.5-1.5 ms` flat: a
   device that slows down with depth would show less of the concurrency gain.
