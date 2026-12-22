@@ -104,6 +104,7 @@ def main():
     parser.add_argument('--ps5-stages', choices=('1', '2'), default='2', help='PS5 only: 1 = through INIT, 2 = release build through BOOT/HALT')
     parser.add_argument('--thp', choices=('0', '1'), default='0', help='opt-in PS5 guest THP kernel + core 2 MiB leaf capability (make CORE_THP=1)')
     parser.add_argument('--smp', choices=('0', '1'), default='0', help='SMP kernel and core (make CORE_SMP=1)')
+    parser.add_argument('--usbip', choices=('0', '1'), default='0', help='host USB devices over USB/IP (make CORE_USBIP=1)')
     parser.add_argument('--source', default='vendor/lkl')
     parser.add_argument('--jobs', default='2')
     parser.add_argument('--cc', default='gcc')
@@ -155,7 +156,7 @@ def main():
                    'CORE_CONTAINER_IMAGE=' + args.image, 'LKL_CORE_TEST=' + args.core_test,
                    'CORE_CONTAINERS=' + ('1' if args.containers else '0'),
                    'LKL_TARGET=' + args.target, 'PS5_CORE_STAGES=' + args.ps5_stages,
-                   'CORE_THP=' + args.thp]
+                   'CORE_THP=' + args.thp, 'CORE_USBIP=' + args.usbip]
         command.extend(('CORE_SMP=' + args.smp, 'CORE_KERNEL_BUILD=build/core' + smp_suffix, 'KCFLAGS=' + args.kcflags,
                         'CORE_KERNEL_CACHE=' + str(args.cache.expanduser().resolve()),
                         'CORE_KERNEL_CACHE_GB=' + args.cache_gb))

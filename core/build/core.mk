@@ -30,6 +30,8 @@ $(error CORE_THP=1 needs the PS5 kernel (LKL_TARGET=ps5))
 endif
 endif
 CORE_CONTAINERS ?= 0              # 1: kernel gets config/lkl-containers.fragment (container blob; default off)
+# 1: host USB devices over USB/IP: the guest kernel gets config/lkl-usb.fragment (vhci_hcd and the class drivers).
+CORE_USBIP ?= 0
 # 1: SMP kernel fragment and core-side multi-token support (default off).
 CORE_SMP ?= 0
 # Opt-in release diagnostic kernel: hung-task reports, paired with LKL_SLEEP_DIAG in ps5/release/core.env.
@@ -125,14 +127,14 @@ CORE_BUILDER = python3 core/build/build.py --build '$(CORE_BUILD)' \
 	--kernel-build '$(CORE_KERNEL_BUILD)' --source '$(CORE_LKL_SOURCE)' \
 	--jobs '$(CORE_JOBS)' --cc '$(CORE_CC)' --ld '$(CORE_LD)' \
 	--objcopy '$(CORE_OBJCOPY)' --objdump '$(CORE_OBJDUMP)' \
-	--core-test '$(LKL_CORE_TEST)' --image '$(CORE_CONTAINER_IMAGE)' --kcflags='$(KCFLAGS)' --version='$(CORE_VERSION)' --lkl-target '$(LKL_TARGET)' --ps5-kernel '$(CORE_PS5_KERNEL)' --thp '$(CORE_THP)' --ps5-stages '$(PS5_CORE_STAGES)' --ps5-extra-cflags='$(PS5_EXTRA_CFLAGS)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) \
+	--core-test '$(LKL_CORE_TEST)' --image '$(CORE_CONTAINER_IMAGE)' --kcflags='$(KCFLAGS)' --version='$(CORE_VERSION)' --lkl-target '$(LKL_TARGET)' --ps5-kernel '$(CORE_PS5_KERNEL)' --thp '$(CORE_THP)' --ps5-stages '$(PS5_CORE_STAGES)' --ps5-extra-cflags='$(PS5_EXTRA_CFLAGS)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) --usbip '$(CORE_USBIP)' \
 	--smp '$(CORE_SMP)' --diag '$(CORE_DIAG)' \
 	--cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
 CORE_PRIVATE_BUILDER = python3 core/build/private.py --name '$(PRIVATE)' \
 	--source '$(CORE_LKL_SOURCE)' --jobs '$(CORE_JOBS)' --cc '$(CORE_CC)' \
 	--ld '$(CORE_LD)' --objcopy '$(CORE_OBJCOPY)' --objdump '$(CORE_OBJDUMP)' \
 	--image '$(CORE_CONTAINER_IMAGE)' --kcflags='$(KCFLAGS)' \
-	--smp '$(CORE_SMP)' \
+	--smp '$(CORE_SMP)' --usbip '$(CORE_USBIP)' \
 	--cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
 ifneq ($(strip $(PRIVATE)),)
 ifneq ($(strip $(CORE_VERSION)),)
@@ -182,7 +184,7 @@ $(CORE_OBJECTS): $(CORE_BUILD)/.flags
 core-kernel:
 	$(CORE_BUILDER) --target core-kernel-native
 
-core-kernel-args = --output $(CORE_KERNEL_BUILD) --source $(CORE_LKL_SOURCE) --jobs $(CORE_JOBS) --cc $(CORE_CC) --kcflags='$(CORE_KCFLAGS)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) $(if $(filter 1,$(CORE_PS5_KERNEL)),--ps5-kernel) $(if $(filter 1,$(CORE_THP)),--thp) $(if $(filter 1,$(CORE_SMP)),--smp) $(if $(filter 1,$(CORE_DIAG)),--diag) --cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
+core-kernel-args = --output $(CORE_KERNEL_BUILD) --source $(CORE_LKL_SOURCE) --jobs $(CORE_JOBS) --cc $(CORE_CC) --kcflags='$(CORE_KCFLAGS)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) $(if $(filter 1,$(CORE_PS5_KERNEL)),--ps5-kernel) $(if $(filter 1,$(CORE_THP)),--thp) $(if $(filter 1,$(CORE_SMP)),--smp) $(if $(filter 1,$(CORE_DIAG)),--diag) $(if $(filter 1,$(CORE_USBIP)),--usb) --cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
 
 .PHONY: core-kernel-identity
 core-kernel-identity:

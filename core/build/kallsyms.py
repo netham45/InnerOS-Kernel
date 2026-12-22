@@ -83,14 +83,16 @@ def rebase(elf_path, elf):
 
     occurrences = Counter(item[1] for item in entries)
     # Names provided only by the LKL intermediate linker may disappear when
-    # their empty sections are discarded at the final link.  Keep these ten
+    # their empty sections are discarded at the final link.  Keep these
     # harmless boundary aliases, but require every real symbol to resolve.
+    # (builtin_fw: CONFIG_FW_LOADER with no firmware built into the image.)
     absent = {name for name in occurrences if name not in candidates}
     optional = {'__start___kcrctab', '__start___kcrctab_gpl',
                 '__start___ksymtab', '__start___ksymtab_gpl',
                 '__stop___kcrctab', '__stop___kcrctab_gpl',
                 '__stop___ksymtab', '__stop___ksymtab_gpl',
-                '__start___ex_table', '__stop___ex_table'}
+                '__start___ex_table', '__stop___ex_table',
+                '__start_builtin_fw', '__end_builtin_fw'}
     if absent - optional:
         raise ValueError(f'final core link lost kallsyms: {sorted(absent - optional)[:8]}')
 

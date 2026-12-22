@@ -169,6 +169,7 @@ def main():
     p.add_argument('--thp', action='store_true', help='opt-in: also append config/lkl-ps5-thp.config (guest THP; needs --ps5-kernel; the core must be built with LKL_PS5_MAP2M, make CORE_THP=1)')
     p.add_argument('--smp', action='store_true', help='append config/lkl-smp.fragment (make CORE_SMP=1)')
     p.add_argument('--diag', action='store_true', help='append PS5 hung-task diagnostic config (make CORE_DIAG=1)')
+    p.add_argument('--usb', action='store_true', help='append config/lkl-usb.fragment: USB/IP vhci and class drivers (make CORE_USBIP=1)')
     p.add_argument('--cache', type=Path, default=Path.home() / '.cache/lkl-core/kernel-v1')
     p.add_argument('--cache-gb', type=float, default=12)
     args = p.parse_args()
@@ -177,7 +178,7 @@ def main():
     pin = (ROOT / 'kernel/.upstream').read_text().strip()
     commit, baseline = upstream_config(args.source, pin)
     toolchain, environment = toolchain_identity(args.cc), build_environment()
-    inputs = identity(ROOT, commit, baseline, args.host_mode, args.kcflags, toolchain, environment, args.containers, args.ps5_kernel, args.thp, args.smp, args.diag)
+    inputs = identity(ROOT, commit, baseline, args.host_mode, args.kcflags, toolchain, environment, args.containers, args.ps5_kernel, args.thp, args.smp, args.diag, args.usb)
     if args.identity:
         print(content_key(inputs))
         return
@@ -209,6 +210,12 @@ def main():
         if digest(diag) != inputs['ps5_hung_task_fragment_sha256']:
             raise ValueError('PS5 hung-task diagnostic config changed while snapshotting')
         fragment += b'\n' + diag
+    usb = b''
+    if args.usb:
+        usb = (ROOT / 'config/lkl-usb.fragment').read_bytes()
+        if digest(usb) != inputs['usb_fragment_sha256']:
+            raise ValueError('USB kernel configuration changed while snapshotting')
+        fragment += b'\n' + usb
 
     def build(entry):
         src = materialize(entry, args.source, commit, ROOT / 'kernel', inputs)
@@ -239,13 +246,14 @@ def main():
             required += 'CONFIG_SCHED_DEBUG=y\nCONFIG_SLUB_DEBUG=y\nCONFIG_DEBUG_INFO_DWARF4=y\n'
         else:
             required += '\nCONFIG_SCHED_DEBUG=n\nCONFIG_SLUB_DEBUG=n\nCONFIG_DEBUG_INFO_NONE=y\nCONFIG_DETECT_HUNG_TASK=y\nCONFIG_DEFAULT_HUNG_TASK_TIMEOUT=5\n'      # SLUB_DEBUG=y (/proc/slabinfo, D2) only in the --diag branch above
+        required += '\n' + usb.decode()      # every option the USB fragment asks for must take effect
         missing = missing_required((obj / '.config').read_text(), required)
         if missing:
             raise ValueError('effective kernel config lacks required options (unmet dependency or removed from the fragment): ' + ' '.join(missing))
         run(*command, '-j' + args.jobs, 'all')
         export_builtin_metadata(entry, obj)
         (obj / '.lkl-kcflags').write_text(args.kcflags)
-        if inputs != identity(ROOT, commit, baseline, args.host_mode, args.kcflags, toolchain, environment, args.containers, args.ps5_kernel, args.thp, args.smp, args.diag):
+        if inputs != identity(ROOT, commit, baseline, args.host_mode, args.kcflags, toolchain, environment, args.containers, args.ps5_kernel, args.thp, args.smp, args.diag, args.usb):
             raise ValueError('kernel inputs changed during build; cache entry not published')
 
     cache = KernelCache(args.cache, int(args.cache_gb * 1024 ** 3))
