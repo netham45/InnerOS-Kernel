@@ -130,7 +130,7 @@ rh_out_purge(struct rh_dev *rh, u32 slot)
         if (rh->out[r % RH_OUT_RING].slot == slot)
             continue;
         if (w != r)
-            rh->out[w % RH_OUT_RING] = rh->out[r % RH_OUT_RING];
+            dev_memcpy(&rh->out[w % RH_OUT_RING], &rh->out[r % RH_OUT_RING], sizeof(rh->out[0]));
         w++;
     }
     rh->out_wr = w;

@@ -31,6 +31,7 @@
 #include "lkl_host.h"
 
 extern int lkl_printf(const char *fmt, ...);            /* the core log ring */
+extern void dev_memcpy(void *d, const void *s, unsigned long n);     /* the core's copy: the blob links no libc */
 
 #define BT_DEVICES      32              /* devices listed per scan */
 #define BT_RECORD_MAX   0x100           /* room per listed record; a larger record turns the feature off */
@@ -447,7 +448,7 @@ static void pump_output(void)
             lkl_u64 *x = p->b->out[at];
             int rc;
 
-            __builtin_memcpy(p->b->out_buf[at], g_out.data, g_out.len);
+            dev_memcpy(p->b->out_buf[at], g_out.data, g_out.len);
             x_put64(x, g_env->l.xfer_len, g_out.len);
             rc = submit(p, x);
             if (rc != 0)

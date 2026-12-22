@@ -249,6 +249,7 @@ static void guest_out(unsigned slot, unsigned char type, unsigned char tag)
 }
 
 int lkl_printf(const char *fmt, ...) { (void)fmt; return 0; }
+void dev_memcpy(void *d, const void *s, unsigned long n) { memcpy(d, s, n); }
 ps5_u64 ps5_fw_text(enum ps5_fw_id id, const struct ps5_bases *b) { (void)id; return b->text; }
 ps5_u64 ps5_fw(enum ps5_fw_id id) { (void)id; return 0; }
 void *lkl_host_alloc_forever(unsigned long n) { return m_alloc(n); }
