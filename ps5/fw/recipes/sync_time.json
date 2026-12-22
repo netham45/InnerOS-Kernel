@@ -2,10 +2,12 @@
   "schema": 1,
   "family": "sync_time",
   "helpers": [
+    {"id": "h.sync_time.hid_bt_create", "deps": [], "trunk": [{"op": "pattern", "scope": {"in": "text"}, "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 81 ec c8 01 00 00 4c 8d 25 ?? ?? ?? ?? 49 89 ff 48 8d bd ?? ?? ?? ?? be 3f 00 00 00 49 8b 04 24 48 89 45 d0", "take": "start"}], "alternates": [], "validators": [{"v": "func_start"}], "why": "Sony's CreateDeviceBt: the frame size, the stack guard load and the 0x3f clear of its info record."},
     {"id": "h.sync_time.sched_tprio", "deps": [], "trunk": [{"op": "pattern", "scope": {"in": "text"}, "bytes": "55 48 89 e5 41 57 41 56 53 50 65 4c 8b 3c 25 00 00 00 00 48 8b 07 41 89 f6 66 44 39 b7 c4 03 00 00 0f 84 ?? ?? ?? ?? 48 89 fb e8 [rel32:stopped] 85 c0 74 0b 48 89 df 44 89 f6 e8 [rel32:hook] 8b 83 00 04 00 00 83 f8 04 74 3a 83 f8 03 0f 85 ?? ?? ?? ??", "take": "start"}], "alternates": [], "validators": [{"v": "func_start"}], "why": "sched_thread_priority(td, prio): the common tail of sched_lend_prio / sched_prio: early return when td_priority (+0x3c4) already equals prio, the stop-the-world check, then the td_state (+0x400) dispatch RUNNING(4) / RUNQ(3)."},
     {"id": "h.sync_time.runq_peek", "deps": ["ps5.func.sched_resched"], "trunk": [{"op": "ref", "id": "ps5.func.sched_resched"}, {"op": "pattern", "scope": {"in": "func", "of": "$", "len": 512}, "bytes": "44 89 f7 31 f6 45 0f b7 e5 e8 [rel32:peek]", "take": "peek"}], "alternates": [], "validators": [{"v": "func_start"}], "why": "The per-CPU run queue peek called by sched_resched under the runq lock: mov edi,cpu; xor esi,esi; movzx r12d,r13w; call."}
   ],
   "recipes": [
+    {"id": "ps5.func.hid_bt_lock", "deps": ["h.sync_time.hid_bt_create"], "trunk": [{"op": "pattern", "scope": {"in": "func", "of": "h.sync_time.hid_bt_create", "len": 1536}, "bytes": "e8 [rel32:l] 85 c0 0f 85 ?? ?? ?? ?? 44 89 b5 1c fe ff ff 41 be ff ff ff ff", "take": "l"}], "alternates": [], "validators": [{"v": "func_start"}], "why": "The lock CreateDeviceBt takes before it looks for a free table slot."},
     {
       "id": "helpers.__mtx_lock_spin_flags",
       "deps": [],

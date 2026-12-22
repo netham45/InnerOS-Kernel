@@ -535,6 +535,7 @@ static lkl_u64 m_win_budget;
 void lkl_win_budget_raise(lkl_u64 bytes) { if (bytes > m_win_budget) m_win_budget = bytes; }
 int lkl_dev_snd_add(const struct lkl_snd_cfg *cfg, int *id) { (void)cfg; (void)id; T("dsnd"); return 0; }
 int lkl_dev_input_add(lkl_u32 kind, int *id) { (void)kind; (void)id; T("dinput"); return 0; }
+int lkl_dev_rawhid_add(void) { return 0; }     /* not a traced event: no K1 scenario depends on it */
 static lkl_u32 m_in_kind, m_in_n, m_in_calls; static struct lkl_input_event m_in_ev[LKL_INPUT_BATCH_MAX + 1];
 int lkl_dev_input_post(lkl_u32 kind, const struct lkl_input_event *ev, lkl_u32 n)
 {

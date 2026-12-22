@@ -414,6 +414,14 @@ host_pressure_stats(u32 d0[4], long long *lo, u64 *tight)
     return __atomic_load_n(&press.known, __ATOMIC_RELAXED) != 0;
 }
 
+/* Zeroed kernel memory that is never freed and no teardown reclaims: for buffers the host kernel may still write after the core is gone
+ * (ps5_bthid.c).  Outside the leak audit for that reason. */
+void *
+lkl_host_alloc_forever(unsigned long size)
+{
+    return host_ki == NULL ? NULL : HK(malloc)(size, HK(m_lkl), HOST_M_WAITOK | HOST_M_ZERO);
+}
+
 void *
 host_kmalloc_at(unsigned long size, int zero, u32 kind, void *caller)
 {

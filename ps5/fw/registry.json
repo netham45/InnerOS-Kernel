@@ -17383,6 +17383,23 @@
       "notes": ""
     },
     {
+      "id": "ps5.data.hid_bt_table",
+      "kind": "data",
+      "space": "data",
+      "value": "0x3b84f70",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 110,
+          "symbol": "PS5_FW_PS5_DATA_HID_BT_TABLE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
       "id": "ps5.data.hostfs_vop_readlink_desc",
       "kind": "data",
       "space": "data",
@@ -17913,6 +17930,74 @@
       "notes": ""
     },
     {
+      "id": "ps5.func.bt_conn_state",
+      "kind": "func",
+      "space": "text",
+      "value": "0x854ff0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 105,
+          "symbol": "PS5_FW_PS5_FUNC_BT_CONN_STATE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.bt_device_list",
+      "kind": "func",
+      "space": "text",
+      "value": "0x854c50",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 104,
+          "symbol": "PS5_FW_PS5_FUNC_BT_DEVICE_LIST"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.bt_hid_descriptor",
+      "kind": "func",
+      "space": "text",
+      "value": "0x856510",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 106,
+          "symbol": "PS5_FW_PS5_FUNC_BT_HID_DESCRIPTOR"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.bt_hid_submit",
+      "kind": "func",
+      "space": "text",
+      "value": "0x856570",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 107,
+          "symbol": "PS5_FW_PS5_FUNC_BT_HID_SUBMIT"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
       "id": "ps5.func.cpuset_setthread",
       "kind": "func",
       "space": "text",
@@ -18222,6 +18307,40 @@
         }
       ],
       "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.hid_bt_lock",
+      "kind": "func",
+      "space": "text",
+      "value": "0x38f5d0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 108,
+          "symbol": "PS5_FW_PS5_FUNC_HID_BT_LOCK"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.hid_bt_unlock",
+      "kind": "func",
+      "space": "text",
+      "value": "0x38f620",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 109,
+          "symbol": "PS5_FW_PS5_FUNC_HID_BT_UNLOCK"
+        }
+      ],
+      "origin": "sony",
       "boot_variant": false,
       "notes": ""
     },

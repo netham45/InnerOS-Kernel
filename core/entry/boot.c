@@ -579,11 +579,15 @@ extern int lkl_pf_quiesce(void);
 extern int lkl_pf_stop(void);
 #endif
 extern void ps5_panicdump_quiesce(void) __attribute__((weak));   /* core/target/ps5_diag/ps5_panicdump.c (PS5 builds only) */
+extern void ps5_bthid_start(void) __attribute__((weak));         /* core/target/ps5/ps5_bthid.c (PS5 builds only): feeds the raw HID device */
+extern int ps5_bthid_stop(void) __attribute__((weak));
 
 static void dev_fini_worker(void *unused)
 {
     (void)unused;
     EXIT_TRACE(PS5_EX_DEV_BEGIN, 0);
+    if (ps5_bthid_stop != NULL && ps5_bthid_stop() != 0)        /* before the device it feeds goes away */
+        lkl_printf("bthid: the poller did not stop in time\n");
     lkl_dev_fini();
     EXIT_TRACE(PS5_EX_DEV_END, 0);
     lkl_core_host_ops.thread_detach();
@@ -1674,6 +1678,8 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
             e = lkl_dev_rawhid_add();   /* controllers the target reads at report level (lkl_rawhid.h) */
         if (e)
             goto early_teardown;
+        if (ps5_bthid_start != NULL)
+            ps5_bthid_start();
     }
     if (bargs.snd_name[0] != 0) {
         struct lkl_snd_cfg scfg;

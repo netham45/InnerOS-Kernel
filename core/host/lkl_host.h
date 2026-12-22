@@ -126,6 +126,8 @@ lkl_u64 lkl_host_irq_pending(void);
 /* Extra bit of the mode argument of lkl_host_operations.mutex_alloc (core-internal, ORed with 0 / 1 recursive): the mutex polls for a bounded time before sleeping on a contended acquire
  * (host_mutex.c).  For short critical sections whose holder is running; ignored without LKL_SMP (one CPU at a time: nothing to wait for). */
 #define LKL_HOST_MUTEX_SPIN 0x100
+/* Zeroed kernel memory that is never freed (the host kernel may write it after the core is gone).  NULL before lkl_host_init. */
+void *lkl_host_alloc_forever(unsigned long size);
 /* Non-unwinding lock for short sections that call nothing and never sleep (BSD MTX_DEF).  Unlike lkl_host_operations.mutex_lock, a contended
  * acquire under DEAD does NOT unwind the caller, so teardown accounting done under it cannot be lost.  NULL on ENOMEM. */
 void *lkl_host_hlock_alloc(void);

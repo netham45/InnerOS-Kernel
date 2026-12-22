@@ -1,0 +1,454 @@
+/* Host test of core/target/ps5/ps5_bthid.c against a model of Sony's Bluetooth stack and HID layer, written from the 10.60 disassembly:
+ * transfers are queued per device on doubly linked lists by submit (0x856570; a transfer already on the list is refused with 0x802f090f),
+ * an input report fills the oldest one, unlinks it, writes the length and calls its callback only if nonzero; reports with no transfer
+ * queued are dropped.  Sony's HID layer queues its own transfers (with callbacks) on the devices it keeps in its 32-entry table. */
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ps5_bthid.h"
+#include "../core/dev/lkl_rawhid.h"
+#include "lkl_host.h"
+#include "ps5_fw.h"
+
+#define QUEUED 0x802f090f
+
+struct xfer { struct xfer *next, *prev; unsigned char type, request; unsigned short status; unsigned pad; unsigned char *buf; unsigned long long len; void (*callback)(struct xfer *); unsigned long long arg[2]; };
+
+struct dev {
+    lkl_u64 addr;
+    unsigned short vid, pid;
+    int connected, listed_hid, desc_len;
+    const unsigned char *desc;
+    const char *name;
+    struct xfer in, out;            /* list heads */
+    unsigned submits, dropped;
+};
+
+static struct dev dev[8];
+static int ndev;
+
+static void list_init(struct xfer *h) { h->next = h->prev = h; }
+static int list_len(const struct xfer *h) { int n = 0; for (const struct xfer *x = h->next; x != h; x = x->next) { assert(x->next->prev == x); n++; assert(n < 1000); } return n; }
+static struct xfer *list_pop(struct xfer *h)
+{
+    struct xfer *x = h->next;
+
+    if (x == h)
+        return NULL;
+    h->next = x->next;
+    x->next->prev = h;
+    x->next = x->prev = NULL;
+    return x;
+}
+
+static struct dev *dev_of(lkl_u64 addr)
+{
+    for (int i = 0; i < ndev; i++)
+        if (dev[i].addr == addr)
+            return &dev[i];
+    return NULL;
+}
+
+static int m_list(ps5_u64 addr, void *out, int max, int user)
+{
+    int n = 0;
+
+    assert(addr == 0 && user == 0);
+    for (int i = 0; i < ndev && n < max; i++) {
+        unsigned char *r = (unsigned char *)out + 0x100 * n;
+        const unsigned flags = dev[i].listed_hid ? 0x40 : 0;
+
+        memset(r, 0, 0x100);
+        memcpy(r, &dev[i].addr, 8);
+        memcpy(r + 0x0c, &flags, 4);
+        memcpy(r + 0x14, &dev[i].vid, 2);
+        memcpy(r + 0x16, &dev[i].pid, 2);
+        r[0x18] = 1;
+        snprintf((char *)r + 0x20, 0x78, "%s", dev[i].name);
+        n++;
+    }
+    return n;
+}
+
+static int m_state(ps5_u64 addr) { struct dev *d = dev_of(addr); return d && d->connected ? 3 : 1; }
+
+static int m_desc(ps5_u64 addr, void *buf, int cap)
+{
+    struct dev *d = dev_of(addr);
+
+    if (!d || !d->connected)
+        return (int)0x802f0904;
+    if (d->desc_len > cap)
+        return (int)0x802f0910;
+    if (d->desc_len > 0)
+        memcpy(buf, d->desc, (size_t)d->desc_len);
+    return d->desc_len;
+}
+
+static int m_submit(ps5_u64 addr, void *p)
+{
+    struct dev *d = dev_of(addr);
+    struct xfer *x = p, *h;
+
+    if (!d || !d->connected)
+        return (int)0x802f0904;
+    assert(x->buf && x->type <= 1);
+    h = x->type == 0 ? &d->in : &d->out;
+    for (struct xfer *q = h->next; q != h; q = q->next)
+        if (q == x)
+            return (int)QUEUED;
+    x->next = h;
+    x->prev = h->prev;
+    h->prev->next = x;
+    h->prev = x;
+    d->submits++;
+    return 0;
+}
+
+/* The controller sends an input report (report id first). */
+static void radio_in(struct dev *d, const void *data, unsigned n)
+{
+    struct xfer *x = list_pop(&d->in);
+
+    if (!x) {
+        d->dropped++;
+        return;
+    }
+    assert(n <= x->len);
+    memcpy(x->buf, data, n);
+    x->len = n;
+    if (x->callback)
+        x->callback(x);
+}
+
+static unsigned char last_out[1024];
+static unsigned last_out_len, n_out;
+static int radio_out(struct dev *d)
+{
+    struct xfer *x = list_pop(&d->out);
+
+    if (!x)
+        return 0;
+    last_out_len = (unsigned)x->len;
+    memcpy(last_out, x->buf, x->len);
+    n_out++;
+    if (x->callback)
+        x->callback(x);
+    return 1;
+}
+
+/* A disconnect: the stack completes what was queued with nothing received, or (flush = 0) drops the device structure with its list. */
+static void radio_disconnect(struct dev *d, int flush)
+{
+    struct xfer *x;
+
+    d->connected = 0;
+    while (flush && (x = list_pop(&d->in)) != NULL)
+        x->len = 0;
+    while (flush && list_pop(&d->out) != NULL)
+        ;
+    list_init(&d->in);
+    list_init(&d->out);
+}
+
+/* Sony's HID layer */
+struct sony_entry { unsigned type, pad; lkl_u64 addr; };
+static struct sony_entry sony[32];
+static void *sony_table[32];
+static int locked, sony_reports;
+
+static void m_lock(void) { assert(!locked); locked = 1; }
+static void m_unlock(void) { assert(locked); locked = 0; }
+
+static unsigned char sony_buf[4][1024];
+static struct xfer sony_xfer[4];
+static void sony_callback(struct xfer *x)
+{
+    sony_reports++;
+    x->len = 1024;
+    for (struct dev *d = dev; d < dev + ndev; d++)
+        if (d->addr == x->arg[0])
+            assert(m_submit(d->addr, x) == 0);
+}
+
+/* CreateDeviceBt keeping a device: table entry and its own transfer, as the 10.60 pad class does. */
+static void sony_keep(struct dev *d, int slot)
+{
+    sony[slot] = (struct sony_entry){ 2, 0, d->addr };
+    sony_table[slot] = &sony[slot];
+    sony_xfer[slot] = (struct xfer){ .type = 0, .buf = sony_buf[slot], .len = 1024, .callback = sony_callback, .arg = { d->addr, 0 } };
+    assert(m_submit(d->addr, &sony_xfer[slot]) == 0);
+}
+
+/* never freed, as in production: the ledger keeps ASan's leak check quiet and counts */
+static void *blocks[64];
+static unsigned nblocks;
+static void *m_alloc(unsigned long n) { assert(nblocks < 64); return blocks[nblocks++] = calloc(1, n); }
+
+static const struct ps5_bthid_env env = { m_list, m_state, m_desc, m_submit, m_lock, m_unlock, sony_table, m_alloc };
+
+/* the guest device */
+static struct { int plugged; struct lkl_rawhid_info info; unsigned char rdesc[LKL_RAWHID_RDESC_MAX]; char name[LKL_RAWHID_NAME_MAX]; unsigned nin, nplug; unsigned char in[64][LKL_RAWHID_REPORT_MAX]; unsigned in_len[64]; } guest[LKL_RAWHID_SLOTS];
+static struct { unsigned slot, len; unsigned char type, data[64]; } outq[64];
+static unsigned outq_head, outq_tail;
+
+int lkl_dev_rawhid_plug(lkl_u32 slot, const struct lkl_rawhid_info *info)
+{
+    assert(slot < LKL_RAWHID_SLOTS && !guest[slot].plugged && !locked);
+    guest[slot].plugged = 1;
+    guest[slot].nplug++;
+    guest[slot].info = *info;
+    return 0;
+}
+int lkl_dev_rawhid_unplug(lkl_u32 slot) { assert(slot < LKL_RAWHID_SLOTS && guest[slot].plugged); guest[slot].plugged = 0; return 0; }
+int lkl_dev_rawhid_input(lkl_u32 slot, const lkl_u8 *data, lkl_u32 len)
+{
+    assert(slot < LKL_RAWHID_SLOTS && guest[slot].plugged && len && len <= LKL_RAWHID_REPORT_MAX);
+    memcpy(guest[slot].in[guest[slot].nin % 64], data, len);
+    guest[slot].in_len[guest[slot].nin % 64] = len;
+    guest[slot].nin++;
+    return 0;
+}
+int lkl_dev_rawhid_next_output(lkl_u32 *slot, lkl_u8 *type, lkl_u8 *data, lkl_u32 *len)
+{
+    if (outq_head == outq_tail)
+        return LKL_EAGAIN;
+    *slot = outq[outq_head % 64].slot;
+    *type = outq[outq_head % 64].type;
+    *len = outq[outq_head % 64].len;
+    memcpy(data, outq[outq_head % 64].data, *len);
+    outq_head++;
+    return 0;
+}
+static void guest_out(unsigned slot, unsigned char type, unsigned char tag)
+{
+    outq[outq_tail % 64].slot = slot;
+    outq[outq_tail % 64].type = type;
+    outq[outq_tail % 64].len = 8;
+    memset(outq[outq_tail % 64].data, tag, 8);
+    outq_tail++;
+}
+
+int lkl_printf(const char *fmt, ...) { (void)fmt; return 0; }
+ps5_u64 ps5_fw_text(enum ps5_fw_id id, const struct ps5_bases *b) { (void)id; return b->text; }
+void *lkl_host_alloc_forever(unsigned long n) { return m_alloc(n); }
+lkl_thread_t lkl_host_thread_create_bounded(void (*fn)(void *), void *arg, lkl_u32 ms) { (void)fn; (void)arg; (void)ms; return 0; }
+int lkl_host_thread_join_bounded(lkl_thread_t t, lkl_u32 ms) { (void)t; (void)ms; return 0; }
+int lkl_host_wait_ms_teardown(lkl_u32 *w, lkl_u32 v, lkl_u32 ms) { (void)w; (void)v; (void)ms; return 0; }
+
+static const unsigned char pad_desc[] = { 0x05, 0x01, 0x09, 0x05, 0xa1, 0x01, 0x85, 0x30, 0x75, 0x08, 0x95, 0x08, 0x81, 0x02, 0xc0 };
+static const unsigned char kbd_desc[] = { 0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x01, 0x09, 0x05, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, 0xc0 };
+
+static ps5_u64 now;
+static void run(unsigned ms) { while (ms--) (void)ps5_bthid_tick(now++); }
+
+static struct dev *add_dev(lkl_u64 addr, unsigned short vid, unsigned short pid, const char *name, const unsigned char *desc, int desc_len)
+{
+    struct dev *d = &dev[ndev++];
+
+    *d = (struct dev){ .addr = addr, .vid = vid, .pid = pid, .connected = 1, .listed_hid = 1, .desc = desc, .desc_len = desc_len, .name = name };
+    list_init(&d->in);
+    list_init(&d->out);
+    return d;
+}
+
+static void reset(void)
+{
+    ndev = 0;
+    memset(sony, 0, sizeof(sony));
+    memset(sony_table, 0, sizeof(sony_table));
+    memset(guest, 0, sizeof(guest));
+    outq_head = outq_tail = n_out = sony_reports = 0;
+    while (nblocks)
+        free(blocks[--nblocks]);
+    ps5_bthid_set_env(&env);
+    now = 0;
+}
+
+/* Sony's own pads and the ones its layer keeps: our code never queues anything on them, and their reports keep arriving. */
+static void test_sony_path_untouched(void)
+{
+    struct dev *ds, *licensed, *ds4;
+
+    reset();
+    ds = add_dev(0x1111, 0x054c, 0x0ce6, "DualSense Wireless Controller", pad_desc, sizeof(pad_desc));
+    ds4 = add_dev(0x2222, 0x054c, 0x09cc, "Wireless Controller", pad_desc, sizeof(pad_desc));
+    licensed = add_dev(0x3333, 0x0f0d, 0x00ee, "Licensed Pad", pad_desc, sizeof(pad_desc));
+    sony_keep(ds, 0);
+    sony_keep(licensed, 1);
+    run(6000);
+    for (int i = 0; i < 100; i++) {
+        radio_in(ds, "\x31", 1);
+        radio_in(licensed, "\x01", 1);
+        run(1);
+    }
+    assert(ds->submits == 101 && licensed->submits == 101 && ds4->submits == 0);      /* Sony's own submits only */
+    assert(sony_reports == 200 && ds->dropped == 0 && licensed->dropped == 0);
+    assert(!guest[0].plugged && nblocks == 0 && n_out == 0);
+}
+
+static void test_dropped_pad(void)
+{
+    struct dev *n64;
+    unsigned char rep[50];
+
+    reset();
+    n64 = add_dev(0x4444, 0x057e, 0x2019, "Nintendo 64 Controller", pad_desc, sizeof(pad_desc));
+    run(1900);
+    assert(n64->submits == 0);              /* Sony's layer gets its time first */
+    run(700);
+    assert(guest[0].plugged && list_len(&n64->in) == 8);
+    assert(guest[0].info.vendor == 0x057e && guest[0].info.product == 0x2019 && guest[0].info.bus == 5 && guest[0].info.rdesc_len == sizeof(pad_desc));
+    assert(!strcmp(guest[0].info.name, "Nintendo 64 Controller"));
+    for (struct xfer *x = n64->in.next; x != &n64->in; x = x->next)
+        assert(x->callback == NULL);
+    for (int i = 0; i < 40; i++) {          /* several per pass: order is kept */
+        for (int k = 0; k < 5; k++) {
+            memset(rep, i * 5 + k, sizeof(rep));
+            rep[0] = 0x30;
+            radio_in(n64, rep, sizeof(rep));
+        }
+        run(1);
+        for (int k = 0; k < 5; k++)
+            assert(guest[0].in[(i * 5 + k) % 64][1] == (unsigned char)(i * 5 + k) && guest[0].in_len[(i * 5 + k) % 64] == sizeof(rep));
+        assert(list_len(&n64->in) == 8);
+    }
+    assert(guest[0].nin == 200 && n64->dropped == 0);
+
+    /* outputs reach the radio; a stalled radio holds at most the ring and loses none */
+    for (int i = 0; i < 12; i++)
+        guest_out(0, LKL_RAWHID_OUTPUT, (unsigned char)(i + 1));
+    run(3);
+    assert(list_len(&n64->out) == 8);
+    for (int i = 0; i < 12; i++) {
+        assert(radio_out(n64));
+        assert(last_out_len == 8 && last_out[0] == i + 1);
+        run(1);
+    }
+    assert(!radio_out(n64) && list_len(&n64->out) == 0);
+    /* a device record discarded with outputs still linked: they are recovered after the reconnect */
+    for (int i = 0; i < 8; i++)
+        guest_out(0, LKL_RAWHID_OUTPUT, 0x20);
+    run(2);
+    radio_disconnect(n64, 0);
+    run(600);
+    n64->connected = 1;
+    run(2600);
+    for (int i = 0; i < 9; i++)
+        guest_out(0, LKL_RAWHID_OUTPUT, 0x40);
+    for (int i = 0; i < 40; i++) {
+        run(1);
+        (void)radio_out(n64);
+    }
+    assert(last_out[0] == 0x40 && outq_head == outq_tail && list_len(&n64->out) == 0);
+    guest_out(0, LKL_RAWHID_FEATURE, 9);
+    run(2);
+    assert(list_len(&n64->out) == 0 && guest[0].plugged);
+}
+
+static void test_reconnect(int flush)
+{
+    struct dev *n64;
+
+    reset();
+    n64 = add_dev(0x4444, 0x057e, 0x2019, "Nintendo 64 Controller", pad_desc, sizeof(pad_desc));
+    run(2600);
+    assert(guest[0].plugged);
+    radio_disconnect(n64, flush);
+    guest_out(0, LKL_RAWHID_OUTPUT, 1);
+    run(600);
+    assert(!guest[0].plugged);
+    n64->connected = 1;
+    run(2600);
+    assert(guest[0].plugged && guest[0].nplug == 2 && nblocks == 1 && list_len(&n64->in) == 8);
+    radio_in(n64, "\x30\x01", 2);
+    run(1);
+    assert(guest[0].nin >= 1 && guest[0].in_len[(guest[0].nin - 1) % 64] == 2);
+    assert(list_len(&n64->in) == 8);
+}
+
+/* A state blip that is noticed while the transfers stay queued at the stack: they are not queued twice. */
+static void test_still_queued(void)
+{
+    struct dev *n64;
+
+    reset();
+    n64 = add_dev(0x4444, 0x057e, 0x2019, "N64", pad_desc, sizeof(pad_desc));
+    run(2600);
+    n64->connected = 0;
+    run(600);
+    assert(!guest[0].plugged);
+    n64->connected = 1;
+    run(2600);
+    assert(guest[0].plugged && list_len(&n64->in) == 8 && n64->submits == 8);
+    for (int i = 0; i < 20; i++) {
+        radio_in(n64, "\x30\x02", 2);
+        run(1);
+    }
+    assert(guest[0].nin == 20 && list_len(&n64->in) == 8);
+}
+
+static void test_refusals_and_slots(void)
+{
+    struct dev *k, *d[5];
+    static unsigned char junk[64];
+
+    reset();
+    k = add_dev(0x5000, 0x046d, 0xb342, "Keyboard", kbd_desc, sizeof(kbd_desc));
+    for (int i = 0; i < 5; i++)
+        d[i] = add_dev(0x6000 + i, 0x2dc8, 0x0001, "Pad", pad_desc, sizeof(pad_desc));
+    run(6000);
+    assert(k->submits == 0 && nblocks == LKL_RAWHID_SLOTS && d[4]->submits == 0);
+    for (int i = 0; i < 4; i++)
+        assert(guest[i].plugged);
+
+    /* truncated and hostile descriptors */
+    for (unsigned n = 0; n <= sizeof(pad_desc) - 1; n++) {
+        reset();
+        k = add_dev(0x7000, 0x1234, 1, "x", pad_desc, (int)(n < 5 ? n : 5));
+        run(2600);
+        assert(k->submits == 0);
+    }
+    for (unsigned seed = 1; seed < 200; seed++) {
+        reset();
+        srand(seed);
+        for (unsigned i = 0; i < sizeof(junk); i++)
+            junk[i] = (unsigned char)rand();
+        add_dev(0x7000, 0x1234, 1, "x", junk, 1 + rand() % (int)sizeof(junk));
+        run(2100);
+    }
+}
+
+/* Sony's layer takes a device late, and a halt: the stack still writes into transfers nobody frees. */
+static void test_late_sony_and_halt(void)
+{
+    struct dev *p;
+
+    reset();
+    p = add_dev(0x4444, 0x057e, 0x2019, "N64", pad_desc, sizeof(pad_desc));
+    run(2600);
+    sony[0] = (struct sony_entry){ 2, 0, p->addr };
+    sony_table[0] = &sony[0];
+    run(600);
+    assert(!guest[0].plugged);
+    assert(ps5_bthid_stop() == 0);
+    for (int i = 0; i < 16; i++)
+        radio_in(p, "\x30\x03", 2);
+    assert(p->dropped == 8 && !locked);
+}
+
+int main(void)
+{
+    test_sony_path_untouched();
+    test_dropped_pad();
+    test_reconnect(1);
+    test_reconnect(0);
+    test_still_queued();
+    test_refusals_and_slots();
+    test_late_sony_and_halt();
+    reset();
+    puts("ps5_bthid_host: ok");
+    return 0;
+}
