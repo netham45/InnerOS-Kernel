@@ -3593,7 +3593,7 @@ static void test_leavers(void)
     }
     t0 = mono_ms();
     CHECK(lkl_host_leavers_gone(20) == LKL_EBUSY);       /* bounded: still on the CPU */
-    CHECK(lkl_host_leaver_stuck()->alive == 1 && lkl_host_leaver_stuck()->tid == (lkl_u32)__atomic_load_n(&lv_td, __ATOMIC_SEQ_CST)->tid &&
+    CHECK(lkl_host_leaver_stuck()->alive == 1 && lkl_host_leaver_stuck()->tid == (lkl_u32)((struct mock_td *)__atomic_load_n(&lv_td, __ATOMIC_SEQ_CST))->tid &&
           lkl_host_leaver_stuck()->state != 0);          /* and the refusal can name it */
     CHECK(lkl_host_leavers_gone(3000) == 0);
     CHECK(mono_ms() - t0 >= 100);                        /* it waited for the 150 ms window, it did not return early */
