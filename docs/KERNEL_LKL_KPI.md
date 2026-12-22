@@ -822,6 +822,7 @@ points documented as lease-free, such as `lkl_external_task_note_user_ns`) MUST 
 `atomic64_t`, `atomic_long_t`, `refcount_t`), spinlocks, mutexes, `local_irq_*`, `preempt_*` or any other kernel primitive. Use
 compiler atomics (`__atomic_*`) on plain integers, or take the lease (`lkl_cpu_get()`/`lkl_cpu_put()`) first. Calling any of the
 former without the lease flips the global flag under the lease holder; the lease holder then trips `BUG_ON(irqs_disabled())`
+(Nor anything that spins with `cpu_relax()`, `ktime_get()` and every other seqcount reader included: on a host thread it faults in the host kernel. Read clocks with `ktime_get_mono_fast_ns()` / `ktime_get_real_fast_ns()`.)
 somewhere unrelated (`check_irqs_on()` in `__find_get_block`, random task, ~1 boot in 2). Real incident: the v9 utime feature's
 `atomic64_add(ns, &handle->user_ns_pending)` in `lkl_external_task_note_user_ns()`.
 

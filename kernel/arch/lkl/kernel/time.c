@@ -166,12 +166,13 @@ void lkl_pf_guest_rec(u32 kind, u32 tid, u64 t0, u64 t1, u64 a, u64 b, u64 c)
 }
 
 /* As with lkl_guest_clock_origin_ns(), the caller has no guest CPU lease.
- * The timekeeper readers must not look at current or change IRQ state. */
+ * The timekeeper readers must not look at current or change IRQ state, so they are the NMI-safe ones: ktime_get() spins with cpu_relax() over an update in progress,
+ * and cpu_relax() on a thread that is not Linux's reads a per-CPU pointer it does not have (a fatal fault in the host kernel). */
 void lkl_pf_guest_clocks(u64 out[2]);
 void lkl_pf_guest_clocks(u64 out[2])
 {
-	out[0] = ktime_get_ns();
-	out[1] = ktime_get_real_ns();
+	out[0] = ktime_get_mono_fast_ns();
+	out[1] = ktime_get_real_fast_ns();
 }
 #endif
 
@@ -215,9 +216,9 @@ u64 lkl_guest_clock_origin_ns(void)
 	if (o || system_state < SYSTEM_RUNNING)	/* the lkl clocksource is the timekeeper's only after clocksource_done_booting(); kernel_init sets RUNNING after every initcall */
 		return o;
 	h0 = lkl_fast_time();
-	mono = ktime_get_ns();
+	mono = ktime_get_mono_fast_ns();	/* never ktime_get_ns() here: lkl_pf_guest_clocks() */
 	h1 = lkl_fast_time();
-	o = h0 + (h1 - h0) / 2 - mono;	/* the two readings bracket one ktime_get_ns(): their midpoint minus it */
+	o = h0 + (h1 - h0) / 2 - mono;	/* the two readings bracket one clock read: their midpoint minus it */
 	/* Callers are host threads WITHOUT the CPU lease (the core's SNAPSHOT / ctl path: the compositor polls it while Linux runs).  Neither the generic UP cmpxchg() (local_irq_save/restore of the one
 	 * global irqs_enabled flag) nor pr_info() (printk's locks, irq save) may run here: the first call after kernel_init flipped the flag under the lease holder and the guest died with
 	 * `BUG: failure at fs/buffer.c:1312/check_irqs_on()` in whatever task held the lease (hwgl2 R4g, lkl-bracc; docs/KERNEL_LKL_KPI.md "Host-called Linux helpers and the CPU lease").  Compiler atomics only, no print:
@@ -233,7 +234,7 @@ u64 lkl_guest_clock_origin_ns(void)
  */
 u64 lkl_guest_monotonic_ns(void)
 {
-	return system_state < SYSTEM_RUNNING ? 0 : ktime_get_ns();
+	return system_state < SYSTEM_RUNNING ? 0 : ktime_get_mono_fast_ns();	/* never ktime_get_ns() here: lkl_pf_guest_clocks() */
 }
 
 void read_persistent_clock64(struct timespec64 *ts)
