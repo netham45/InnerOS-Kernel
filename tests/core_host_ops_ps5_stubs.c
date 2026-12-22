@@ -5,6 +5,8 @@
  * No donated RAM (lkl_target_ram_have = 0: the page allocator path is taken), no page-table pool guard (always allowed).
  */
 #include <string.h>
+#include <stdint.h>
+#include <sys/mman.h>
 #include "lkl_host.h"
 #include "lkl_mem.h"
 
@@ -18,6 +20,26 @@ void lkl_target_ram_unmap(unsigned long long kva, unsigned long long bytes) { (v
 int lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva) { (void)bytes; (void)kva; return 1; }
 void lkl_target_ram_revoke(void) {}
 int lkl_target_ram_give_back(void) { return 0; }
+/* The stack region (tests/core_host_ops_host.c test_stack_arena): none until the test offers one; "physical" addresses are offsets into the donation the test pretends to have. */
+unsigned long long stub_stack_pa, stub_stack_bytes, stub_stack_mapped, stub_stack_fail_after = ~0ull;
+int lkl_target_stack_region(unsigned long long *pa, unsigned long long *bytes)
+{
+    *pa = stub_stack_pa;
+    *bytes = stub_stack_bytes;
+    return stub_stack_bytes != 0;
+}
+int lkl_target_stack_map(unsigned long long kva, unsigned long long pa, unsigned long long bytes)
+{
+    if (stub_stack_mapped >= stub_stack_fail_after || pa < stub_stack_pa || pa + bytes > stub_stack_pa + stub_stack_bytes || mprotect((void *)(uintptr_t)kva, bytes, PROT_READ | PROT_WRITE) != 0)
+        return -1;
+    stub_stack_mapped += bytes;
+    return 0;
+}
+void lkl_target_stack_unmap(unsigned long long kva, unsigned long long bytes)
+{
+    (void)mprotect((void *)(uintptr_t)kva, bytes, PROT_NONE);
+    stub_stack_mapped = 0;
+}
 void lkl_target_ram_unmap_done(void) {}
 void lkl_target_ram_quiesce_begin(void) {}
 int lkl_target_ram_quiesce(void) { return 0; }

@@ -258,6 +258,10 @@ void lkl_target_ram_quiesce_begin(void);                                        
 int lkl_target_ram_quiesce(void);                                                                      /* 0 = the guest's RAM may be released; EBUSY = an app that holds mappings of it has not quiesced yet (HALT waits, bounded, then returns EBUSY) */
 void lkl_target_ram_revoke(void);                                                                       /* the guest's RAM is about to be released: remove every mapping of it outside the core (exports into the app's pmap) */
 int lkl_target_ram_give_back(void);                                                                     /* 0 only after every GPU loan is gone; EBUSY keeps RAM claimed */
+/* Donated, write-back memory the guest's RAM does not use, for the guest's task stacks (host_stack.c): 1 and its physical range, 0 = none.  map/unmap: read/write kernel mappings of it (0 or nonzero). */
+int  lkl_target_stack_region(unsigned long long *pa, unsigned long long *bytes);
+int  lkl_target_stack_map(unsigned long long kva, unsigned long long pa, unsigned long long bytes);
+void lkl_target_stack_unmap(unsigned long long kva, unsigned long long bytes);
 void lkl_target_ram_unmap_done(void);                                                                  /* after the last lkl_target_ram_unmap of a release (every 2 MiB leaf is back to the kernel's own page-table page), before kva_free: drops the saved PDEs */
 
 /* Base KVA of LKL RAM (0 before shmem_init/shmem_mmap) and KVA window size. */

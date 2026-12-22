@@ -2748,6 +2748,69 @@ static int readable(const volatile unsigned char *p)
     return 0;
 }
 
+#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+/* Task stacks from donated RAM (host_stack.c): 900 guest threads take no page from the page allocator, every slot has its guard, a full arena and a partly mapped one fall back to the allocator, and the
+ * window is unmapped before the donation would go back. */
+void host_stack_arena_init(void);
+int host_stack_arena_release(void);
+extern unsigned long long stub_stack_pa, stub_stack_bytes, stub_stack_mapped, stub_stack_fail_after;
+
+static void test_stack_arena(void)
+{
+    enum { SLOTS = 900 };
+    struct lkl_host_cfg cfg = { 0, 0, 32, 0 };          /* 128 KiB stacks, as on the console */
+    static struct lkl_host_stack s[SLOTS], extra;
+    const unsigned long size = 32ul * 4096;
+    long calls0, kva0;
+    int i, ok = 1;
+
+    CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
+    stub_stack_pa = 1ull << 32;
+    stub_stack_bytes = SLOTS * (unsigned long long)size + 4096;       /* a tail smaller than a stack is left unused */
+    host_stack_arena_init();
+    CHECK(stub_stack_mapped == SLOTS * (unsigned long long)size);
+    calls0 = page_block_calls;
+    kva0 = kva_live;
+    for (i = 0; i < SLOTS; i++)
+        ok &= lkl_host_stack_alloc(&s[i]) == 0 && s[i].size == size && (s[i].base & (LKL_TARGET_PMAP_GRANULE - 1)) == 0 && (i == 0 || s[i].base != s[i - 1].base);
+    CHECK(ok);
+    CHECK(page_block_calls == calls0 && kva_live == kva0);
+    for (i = 0; i < SLOTS; i++) {
+        unsigned char *p = (unsigned char *)(uintptr_t)s[i].base;
+
+        ok &= readable(p - 1) == 0 && readable(p) == 1 && readable(p + size - 1) == 1;
+        p[0] = (unsigned char)i;
+        p[size - 1] = (unsigned char)i;
+    }
+    CHECK(ok);
+    CHECK(lkl_host_stack_alloc(&extra) == 0 && page_block_calls > calls0);       /* full: the page allocator, as before */
+    CHECK(host_stack_arena_release() == LKL_EBUSY);
+    lkl_host_stack_free(&extra);
+    {
+        const unsigned long long base = s[7].base;
+
+        lkl_host_stack_free(&s[7]);
+        CHECK(lkl_host_stack_alloc(&s[7]) == 0 && s[7].base == base);             /* a freed slot is handed out again, before the pooled allocator stack */
+    }
+    for (i = 0; i < SLOTS; i++)
+        lkl_host_stack_free(&s[i]);
+    CHECK(host_stack_arena_release() == 0 && stub_stack_mapped == 0);
+    stub_stack_fail_after = 3 * (unsigned long long)size;                          /* the fourth slot cannot be mapped: three slots */
+    host_stack_arena_init();
+    CHECK(stub_stack_mapped == 3 * (unsigned long long)size);
+    calls0 = page_block_calls;
+    for (i = 0; i < 5; i++)
+        CHECK(lkl_host_stack_alloc(&s[i]) == 0);
+    CHECK(page_block_calls > calls0);                                              /* the fourth came from the kept allocator stack or the allocator */
+    for (i = 0; i < 5; i++)
+        lkl_host_stack_free(&s[i]);
+    CHECK(lkl_host_fini() == 0);
+    CHECK(blocks_live == 0 && kva_live == 0 && pages_live == 0 && stub_stack_mapped == 0);
+    stub_stack_bytes = 0;
+    stub_stack_fail_after = ~0ull;
+}
+#endif
+
 static void test_stacks(void)
 {
     struct lkl_host_cfg cfg = { 0, LKL_HOST_CFG_STACK_PAINT, 8, 0 };
@@ -4299,6 +4362,9 @@ int main(void)
     test_spare_pool();
     test_dead_does_not_survive_reinit();
     test_stacks();
+#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+    test_stack_arena();
+#endif
     test_stack_abandon();
 
     /* the in-kernel selftest, run against the mock (stack-bound checks compiled out) */

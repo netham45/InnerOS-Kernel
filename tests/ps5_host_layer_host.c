@@ -292,6 +292,9 @@ int lkl_target_ram_map(unsigned long long kva, unsigned long long off, unsigned 
 void lkl_target_ram_unmap(unsigned long long kva, unsigned long long bytes) { (void)kva; (void)bytes; }
 void lkl_target_stats_line(void) {}
 int lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva) { (void)bytes; (void)kva; return 1; }
+int lkl_target_stack_region(unsigned long long *pa, unsigned long long *bytes) { (void)pa; (void)bytes; return 0; }
+int lkl_target_stack_map(unsigned long long kva, unsigned long long pa, unsigned long long bytes) { (void)kva; (void)pa; (void)bytes; return -1; }
+void lkl_target_stack_unmap(unsigned long long kva, unsigned long long bytes) { (void)kva; (void)bytes; }
 void lkl_target_ram_revoke(void) {}
 int lkl_target_ram_give_back(void) { return 0; }
 void lkl_target_ram_unmap_done(void) {}

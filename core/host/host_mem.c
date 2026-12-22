@@ -414,6 +414,7 @@ ram_alloc(unsigned long size, int probe_headroom)
                 ram_kva = 0;
             }
         }
+        host_stack_arena_init();
     }
     for (b = 0; b < nblocks;) {
         u32 take = 1, k;
@@ -680,6 +681,10 @@ lkl_host_mem_release(void)
     }
     if (LKL_TARGET_RAM_DONATION)
         lkl_target_ram_revoke();
+#if LKL_TARGET_RAM_DONATION
+    if (ram_donated && host_stack_arena_release() != 0)
+        return LKL_EBUSY;
+#endif
     if (ram_donated && lkl_target_ram_give_back() != 0)
         return LKL_EBUSY;
 

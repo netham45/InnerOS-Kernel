@@ -10,6 +10,10 @@
  *   pmap_qenter/qremove     map the 4 KiB pages of each group into the window
  * The guard page is never entered, so it faults.
  *
+ * Donated-RAM arena (LKL_TARGET_RAM_DONATION): when the target has donated, write-back memory to spare beside the guest's RAM, stacks come from it instead of from the page allocator, which on the PS5
+ * draws on VM domain 0, the OS's small pool whose exhaustion stops every host disk read.  One KVA window of fixed slots [guard | stack], mapped once when the guest's RAM is taken and unmapped before the
+ * donation goes back; a full arena falls back to the page allocator path below.
+ *
  * lkl_call_on_stack() (core/entry/fault.c) switches onto [base, base+size) and
  * the vector dispatcher reports it to thread_stack() via lkl_host_stack_set().
  *
@@ -26,11 +30,12 @@
 #define GUARD_SZ  ((u64)LKL_TARGET_STACK_GUARD)   /* unmapped bytes in front of the stack pages; keeps every group granule-aligned */
 #define BLOCK_PG  4u                    /* 4 KiB pages per 16 KiB block */
 #define POOL_MAX  32u
+#define ARENA_SLOTS_MAX 4096u           /* 512 MiB of 128 KiB stacks: more than the guest has threads */
 
 struct host_stack_priv {
     u64 kva;                            /* start of the window (the guard page) */
     u64 npages;                         /* stack pages (guard excluded) */
-    u32 nblocks;
+    u32 nblocks;                        /* 0: a slot of the donated-RAM arena, which owns no page of its own */
     u32 pad;
     void *page[];                       /* vm_page of every stack page (nblocks * 4), then nblocks bytes: 1 = that 16 KiB group is four single pages */
 };
@@ -46,6 +51,15 @@ static unsigned long hw_task_size;
 static u32 nlive;                       /* stacks handed out and not yet freed */
 static u64 nstk_created, nstk_destroyed;    /* HL1 (host_life.h): cumulative handouts / returns, never reset */
 static u32 abandoned;                  /* lkl_host_stack_abandon(): the proc layer proved no endpoint can use a handed-out stack, so the count is leaked accounting and no longer blocks host_fini */
+
+#if LKL_TARGET_RAM_DONATION
+static struct {
+    struct host_stack_priv *slot;       /* n records without page arrays */
+    struct host_stack_priv **free;      /* stack of free slots, under pool_mtx */
+    u32 n, nfree;
+    u64 kva, bytes;                     /* the window */
+} arena;
+#endif
 
 #ifdef LKL_HOST_TEST
 /* tests/core_host_ops_host.c: hold the pool lock from outside to make the next stack free contended, deterministically. */
@@ -100,6 +114,64 @@ host_stack_init(void)
     return pool_mtx != NULL ? 0 : LKL_ENOMEM;
 }
 
+#if LKL_TARGET_RAM_DONATION
+/* BOOT, once the guest's RAM is taken (host_mem.c): map as many slots as the donated spare holds.  Any failure leaves fewer slots (or none): stacks then come from the page allocator as before. */
+void
+host_stack_arena_init(void)
+{
+    const u64 size = task_pages() * PAGE_SZ, stride = size + GUARD_SZ;
+    unsigned long long pa = 0, bytes = 0;
+    u32 n, i;
+
+    if (pool_mtx == NULL || arena.slot != NULL || !lkl_target_stack_region(&pa, &bytes))
+        return;
+    n = bytes / size > ARENA_SLOTS_MAX ? ARENA_SLOTS_MAX : (u32)(bytes / size);
+    if (n == 0)
+        return;
+    arena.slot = host_kmalloc(n * sizeof(*arena.slot), 1);
+    arena.free = host_kmalloc(n * sizeof(*arena.free), 1);
+    arena.kva = arena.slot != NULL && arena.free != NULL ? HK(kva_alloc)(n * stride) : 0;
+    if (arena.kva == 0)
+        n = 0;
+    for (i = 0; i < n; i++) {
+        if (lkl_target_stack_map(arena.kva + i * stride + GUARD_SZ, pa + i * size, size) != 0)
+            break;
+        arena.slot[i].kva = arena.kva + i * stride;
+        arena.slot[i].npages = size / PAGE_SZ;
+    }
+    arena.bytes = n * stride;
+    arena.n = arena.nfree = i;
+    while (i != 0) {
+        i--;
+        arena.free[i] = &arena.slot[arena.n - 1u - i];    /* slot 0 is handed out first */
+    }
+    host_log_printf("lkl-host: task stacks: %u of %llu KiB in donated RAM\n", arena.n, (unsigned long long)(size >> 10));
+}
+
+/* Before the donation goes back (host_mem.c) and at host_fini.  LKL_EBUSY: a slot is still handed out and nobody proved it unused. */
+int
+host_stack_arena_release(void)
+{
+    if (arena.slot == NULL && arena.free == NULL)
+        return 0;
+    if (arena.nfree != arena.n && !H_LOAD(&abandoned))
+        return LKL_EBUSY;
+    if (arena.kva != 0) {
+        lkl_target_stack_unmap(arena.kva, arena.bytes);
+        HK(kva_free)(arena.kva, arena.bytes);
+    }
+    if (arena.slot != NULL)
+        host_kfree(arena.slot);
+    if (arena.free != NULL)
+        host_kfree(arena.free);
+    arena.slot = NULL;
+    arena.free = NULL;
+    arena.n = arena.nfree = 0;
+    arena.kva = arena.bytes = 0;
+    return 0;
+}
+#endif
+
 static void
 stack_destroy(struct host_stack_priv *p)
 {
@@ -123,6 +195,9 @@ host_stack_fini(void)
     for (i = 0; i < pool_n; i++)
         stack_destroy(pool[i]);
     pool_n = 0;
+#if LKL_TARGET_RAM_DONATION
+    (void)host_stack_arena_release();
+#endif
     lkl_host_hlock_free(pool_mtx);
     pool_mtx = NULL;
 }
@@ -170,6 +245,11 @@ lkl_host_stack_alloc(struct lkl_host_stack *s)
     if (pool_mtx == NULL)
         return LKL_EINVAL;
     lkl_host_hlock_lock(pool_mtx);
+#if LKL_TARGET_RAM_DONATION
+    if (arena.nfree != 0)
+        p = arena.free[--arena.nfree];
+    else
+#endif
     if (pool_n != 0)
         p = pool[--pool_n];
     lkl_host_hlock_unlock(pool_mtx);
@@ -222,6 +302,12 @@ lkl_host_stack_free(struct lkl_host_stack *s)
     H_SUB(&nlive, 1);
     H_ADD(&nstk_destroyed, 1);
     lkl_host_hlock_lock(pool_mtx);
+#if LKL_TARGET_RAM_DONATION
+    if (p->nblocks == 0) {
+        arena.free[arena.nfree++] = p;
+        pooled = 1;
+    } else
+#endif
     if (pool_n < POOL_MAX) {
         pool[pool_n++] = p;
         pooled = 1;

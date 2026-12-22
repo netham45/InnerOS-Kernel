@@ -311,6 +311,8 @@ void host_timers_dump(void);                       /* one ring line: armed timer
 
 /* ---- host_mem.c ----------------------------------------------------------------- */
 void host_mem_fini(void);
+void host_stack_arena_init(void);                   /* host_stack.c, LKL_TARGET_RAM_DONATION: task stacks from donated RAM, once the guest's RAM is taken */
+int host_stack_arena_release(void);                 /* before the donation goes back: 0, or LKL_EBUSY while a slot is handed out */
 int host_group_alloc(lki_ptr pg[4], int *single);   /* one 16 KiB group of 4 KiB pages for a kernel stack: contiguous block, else four single pages */
 void host_group_free(lki_ptr pg[4], int single);
 

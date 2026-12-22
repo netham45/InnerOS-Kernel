@@ -75,6 +75,7 @@ static struct {
     int (*probe)(void *pmap, ps5_u64 va);
     void (*donor_free)(void);
     void *dproc;                             /* the process whose DMAP-mode donation this is: its process_exit handler must be bound (see donor_bound) */
+    ps5_u64 stack_pa, stack_bytes;           /* DMAP mode: donated memory behind the guest and its page tables, for task stacks (lkl_target_stack_region) */
 } S;
 static struct bt bt;                                  /* the balloon's group tracker (core/dev/balloon_track.h); every access under lock() */
 static struct lkl_ram_frame *balloon_frames; /* exact frame table populated by the successful RAM claim */
@@ -1374,7 +1375,7 @@ static void dmap_wb_restore(void)
  * negative = the DMAP view was asked for but cannot be honoured: BOOT must fail (ENOMEM when the mandatory page-table reserve is unavailable). */
 int lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva)
 {
-    ps5_u64 need = ((ps5_u64)bytes + PS5_GROUP_BYTES - 1) & ~(PS5_GROUP_BYTES - 1), have = 0, expect, res_bytes, res_pa, cover;
+    ps5_u64 need = ((ps5_u64)bytes + PS5_GROUP_BYTES - 1) & ~(PS5_GROUP_BYTES - 1), have = 0, expect, res_bytes, res_pa, cover, stack_bytes;
     unsigned i, why = 0;
     ps5_u64 where = 0;
     int ok;
@@ -1409,9 +1410,12 @@ int lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva)
         return -12;
     }
     res_pa = S.runs[0].pa + need;
-    cover = need + res_bytes;
+    /* What the donation holds beyond the guest and its page tables, inside the same GiB (no further leaf is switched), becomes task stacks (host_stack.c). */
+    stack_bytes = (need + res_bytes + LEAF_1G - 1) & ~(LEAF_1G - 1);
+    stack_bytes = ((have < stack_bytes ? have : stack_bytes) - need - res_bytes) & ~((ps5_u64)PS5_GROUP_BYTES - 1);
+    cover = need + res_bytes + stack_bytes;
     ok = dmap_cover(S.runs[0].pa, cover, &why, &where);
-    lkl_printf("ps5: ram direct: %llx bytes at pa %llx (+%llx bytes page-table reserve): DMAP %s (why %u at %llx)\n", need, S.runs[0].pa, res_bytes, ok ? "covers it" : "DOES NOT cover it", why, where);
+    lkl_printf("ps5: ram direct: %llx bytes at pa %llx (+%llx bytes page-table reserve, +%llx task stacks): DMAP %s (why %u at %llx)\n", need, S.runs[0].pa, res_bytes, stack_bytes, ok ? "covers it" : "DOES NOT cover it", why, where);
     if (!ok) {
         /* UC DMAP (why CACHE): switch whole 1 GiB leaves to write-back for the guest's lifetime, when the donated run covers them */
         ps5_u64 gib = (cover + LEAF_1G - 1) & ~(LEAF_1G - 1);
@@ -1443,8 +1447,48 @@ int lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva)
         if (xe != 0)
             lkl_printf("ps5: ptpool: domain 0 extension not installed (errno %d)\n", xe);
     }
+    lock();
+    S.stack_pa = res_pa + res_bytes;
+    S.stack_bytes = stack_bytes;
+    unlock();
     *kva = (ps5_u64)(unsigned long)ps5_mm_raw_get()->dmap(S.runs[0].pa);
     return 0;
+}
+
+int lkl_target_stack_region(unsigned long long *pa, unsigned long long *bytes)
+{
+    int have;
+
+    lock();
+    have = S.taken != 0 && S.stack_bytes != 0;
+    if (have) {
+        *pa = S.stack_pa;
+        *bytes = S.stack_bytes;
+    }
+    unlock();
+    return have;
+}
+
+int lkl_target_stack_map(unsigned long long kva, unsigned long long pa, unsigned long long bytes)
+{
+    ps5_u64 frame[32], off;
+    unsigned i, n;
+
+    for (off = 0; off < bytes; off += (ps5_u64)n * PS5_KMAP_PAGE) {
+        n = bytes - off < sizeof(frame) / sizeof(frame[0]) * PS5_KMAP_PAGE ? (unsigned)((bytes - off) / PS5_KMAP_PAGE) : (unsigned)(sizeof(frame) / sizeof(frame[0]));
+        for (i = 0; i < n; i++)
+            frame[i] = pa + off + (ps5_u64)i * PS5_KMAP_PAGE;
+        if (n == 0 || ps5_kmap_map(kva + off, frame, n) != 0) {
+            (void)ps5_kmap_unmap(kva, off);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+void lkl_target_stack_unmap(unsigned long long kva, unsigned long long bytes)
+{
+    (void)ps5_kmap_unmap(kva, bytes);
 }
 
 int lkl_target_ram_give_back(void)
@@ -1457,6 +1501,7 @@ int lkl_target_ram_give_back(void)
         return E_BUSY;
     }
     S.taken = 0;
+    S.stack_bytes = 0;
     old = bt.g;
     bt_stop(&bt);
     balloon_frames = 0;
