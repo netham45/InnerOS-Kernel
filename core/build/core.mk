@@ -58,6 +58,9 @@ endif
 ifeq ($(CORE_THP),1)
 CORE_CFLAGS += -DLKL_PS5_MAP2M=1
 endif
+ifeq ($(CORE_USBIP),1)
+CORE_CFLAGS += -DLKL_TARGET_USBIP=1
+endif
 ifeq ($(CORE_SMP),1)
 CORE_CFLAGS += -DLKL_SMP=1
 ifeq ($(CORE_DIAG),1)
@@ -90,6 +93,7 @@ CORE_SOURCES += core/proc/proc_core.c core/proc/proc_start.c core/proc/proc_exit
 CORE_SOURCES += core/net/net_xlate.c core/net/net_sock.c core/net/net_selftest.c
 CORE_SOURCES += core/frame/frame.c core/console/console.c
 CORE_SOURCES += core/bridge/bridge.c core/bridge/window.c
+CORE_SOURCES += core/dev/dev_usbip.c
 ifeq ($(LKL_TARGET),ps5)
 ifeq ($(filter $(PS5_CORE_STAGES),1 2),)
 $(error PS5_CORE_STAGES must be 1 or 2; the firmware-independent blob cannot build the old stage-0 shim)

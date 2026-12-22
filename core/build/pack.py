@@ -153,6 +153,10 @@ def main():
     smp_core = any(flag == '-DLKL_SMP' or flag.startswith('-DLKL_SMP=') for flag in flags.split())
     if smp_core != smp_kernel:
         raise SystemExit('kernel/blob mismatch: CONFIG_LKL_SMP and the core -DLKL_SMP define must agree (make CORE_SMP=1)')
+    usbip_kernel = 'CONFIG_LKL_USBIP=y' in config
+    usbip_core = '-DLKL_TARGET_USBIP=1' in flags.split()
+    if usbip_core != usbip_kernel:
+        raise SystemExit('kernel/blob mismatch: CONFIG_LKL_USBIP and the core -DLKL_TARGET_USBIP define must agree (make CORE_USBIP=1)')
     kernel_flags = args.config.with_name('.lkl-kcflags').read_text()
     check_pf_flags(kernel_flags, flags, is_ps5)
     if is_ps5:

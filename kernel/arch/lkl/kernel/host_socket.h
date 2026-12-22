@@ -92,6 +92,7 @@ void lkl_host_snapshot_take(struct net *net, int type, struct lkl_host_snapshot 
 void lkl_host_snapshot_put(struct lkl_host_snapshot *snapshot);
 
 int lkl_host_proc_init(void);
+struct socket *lkl_host_socket_adopt(unsigned long handle);
 
 #ifdef HOST_SOCKET_TRACE
 enum lkl_host_trace_guest_op {

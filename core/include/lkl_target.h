@@ -297,6 +297,12 @@
 #define LKL_TARGET_NET_ICMP 0
 #endif
 
+/* The host's USB devices over USB/IP (core/dev/dev_usbip.c): make CORE_USBIP=1, which also gives the guest kernel config/lkl-usb.fragment (pack.py holds
+ * the two together).  Compile-time only: once built in, the thread follows usbipd at run time. */
+#ifndef LKL_TARGET_USBIP
+#define LKL_TARGET_USBIP 0
+#endif
+
 /* PS5 BOOT selects a fixed CPU set: Game by default, or all logical CPUs.
  * Sony's resource table names user CPUs 0..12 for Game; native cpuset masks
  * use reversed 16-bit numbering (docs/PS5_SCHEDULER_RE.md). The Game hook may

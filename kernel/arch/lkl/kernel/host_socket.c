@@ -2937,6 +2937,39 @@ static const struct proto_ops host_socket_ops = {
 	.mmap = sock_no_mmap,
 };
 
+#ifdef CONFIG_LKL_USBIP
+/*
+ * A connected IPv4 stream socket the core made itself and handed over by handle (usbip_host.c): a guest socket like an accepted one, with a struct file
+ * (sockfd_put() / fput() release it).  Owns the handle: on failure it is closed.
+ */
+struct socket *lkl_host_socket_adopt(unsigned long handle)
+{
+	struct lkl_host_socket_request request = { .handle = handle };
+	struct socket *sock = sock_alloc();
+	struct file *file;
+	int result = -ENOMEM;
+
+	if (sock) {
+		sock->type = SOCK_STREAM;
+		result = host_attach(&init_net, sock, PF_INET, IPPROTO_TCP, handle, 0);
+		if (result)
+			sock_release(sock);
+	}
+	if (result) {
+		(void)host_call_park(LKL_HOST_SOCKET_CLOSE, &request);
+		return ERR_PTR(result);
+	}
+	sock->ops = &host_socket_ops;
+	__module_get(sock->ops->owner);		/* sock_release() puts it */
+	sock->state = SS_CONNECTED;
+	WRITE_ONCE(sock->sk->sk_state, TCP_ESTABLISHED);
+	host_state_update(host_sk(sock));
+	host_names_stale(host_sk(sock));
+	file = sock_alloc_file(sock, 0, NULL);	/* releases the socket (and with it the handle) when it fails */
+	return IS_ERR(file) ? ERR_CAST(file) : sock;
+}
+#endif
+
 int lkl_host_socket_create(struct net *net, int family, int type, int protocol,
 	struct socket *sock, int kern)
 {

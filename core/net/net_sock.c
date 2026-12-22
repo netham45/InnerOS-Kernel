@@ -2580,6 +2580,23 @@ net_call_dead_cancel(void)
     net_call_thread_exit(OPS->tls_get(N.call_tls));
 }
 
+/* Admit one native call while the layer is up (net_call_leave() ends it). */
+static int
+net_call_enter(void)
+{
+    lkl_u64 admission = __atomic_load_n(&net_call_admission, __ATOMIC_ACQUIRE);
+    lkl_u64 generation = admission >> 32;
+
+    for (;;) {
+        if (!(admission & 1) || admission >> 32 != generation)
+            return 0;
+        if (__atomic_compare_exchange_n(&net_call_admission, &admission,
+                                        admission + 2, 0, __ATOMIC_SEQ_CST,
+                                        __ATOMIC_ACQUIRE))
+            return 1;
+    }
+}
+
 static struct net_call *
 net_call_self(void)
 {
@@ -2709,7 +2726,6 @@ lkl_net_host_socket(void *opaque, int op, struct lkl_host_socket_request *r)
 {
     struct net_call *c;
     int result;
-    lkl_u64 admission, generation;
     lkl_u64 ft0;
 
     (void)opaque;
@@ -2722,16 +2738,8 @@ lkl_net_host_socket(void *opaque, int op, struct lkl_host_socket_request *r)
         __atomic_store_n(&N.ready, r->buffer, __ATOMIC_RELEASE);
         return 0;
     }
-    admission = __atomic_load_n(&net_call_admission, __ATOMIC_ACQUIRE);
-    generation = admission >> 32;
-    for (;;) {
-        if (!(admission & 1) || admission >> 32 != generation)
-            return -LX_EAFNOSUPPORT;
-        if (__atomic_compare_exchange_n(&net_call_admission, &admission,
-                                        admission + 2, 0, __ATOMIC_SEQ_CST,
-                                        __ATOMIC_ACQUIRE))
-            break;
-    }
+    if (!net_call_enter())
+        return -LX_EAFNOSUPPORT;
 #ifdef LKL_HOST_TEST
     if (net_test_admission_hook != NULL)
         net_test_admission_hook();
@@ -2818,6 +2826,43 @@ lkl_net_host_socket(void *opaque, int op, struct lkl_host_socket_request *r)
     if (lkl_host_is_dead())
         lkl_host_dead(lkl_host_dead_reason());
     return result;
+}
+
+int
+lkl_net_adopt(int fd, unsigned long *handle)
+{
+    struct net_sock *s;
+    int e;
+
+    if (!net_call_enter())
+        return 50;                               /* ENETDOWN */
+    e = slot_alloc(LX_AF_INET, LX_SOCK_STREAM, FB_IPPROTO_TCP, handle, &s);
+    if (e != 0) {
+        e = 24;                                  /* EMFILE: the hosted-socket table */
+    } else {
+        e = attach(s, fd, NULL);
+        if (e != 0)
+            slot_free(s);
+        else
+            ST_ADD(created, 1);
+    }
+    net_call_leave();
+    return e;
+}
+
+void
+lkl_net_drop(unsigned long handle)
+{
+    struct net_sock *s;
+
+    if (!net_call_enter())
+        return;
+    s = lookup(handle);
+    if (s != NULL && strand_claim(s)) {          /* nobody else has the handle: the strand is free */
+        (void)op_close(s);
+        net_owner_done(s);
+    }
+    net_call_leave();
 }
 
 int

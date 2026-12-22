@@ -316,6 +316,20 @@ int lkl_acct_snapshot_json(FILE *out, const struct lkl_ctl_snapshot_args *a)
         return 0;
     }
 #endif
+#ifdef LKL_SNAP_USBIP_VERSION
+    if (a->kind == LKL_SNAP_USBIP) {
+        const struct lkl_snap_usbip *s = a->buf;
+        if (a->out_len < sizeof(*s) || s->size < sizeof(*s) || s->size > a->out_len || s->version != LKL_SNAP_USBIP_VERSION) goto malformed;
+        fprintf(out, "{\"operation\":\"snapshot\",\"kind\":\"usbip\",\"version\":%u", s->version);
+        SNAP_FIELD(s, state); SNAP_FIELD(s, connected);
+        SNAP_FIELD(s, lists); SNAP_FIELD(s, refused); SNAP_FIELD(s, list_failed);
+        SNAP_FIELD(s, imports); SNAP_FIELD(s, import_failed);
+        SNAP_FIELD(s, attaches); SNAP_FIELD(s, detaches); SNAP_FIELD(s, gone); SNAP_FIELD(s, closed);
+        SNAP_FIELD(s, live); SNAP_FIELD(s, last_error);
+        fputs("}\n", out);
+        return 0;
+    }
+#endif
 #ifdef LKL_SNAP_NET_VERSION
     if (a->kind == LKL_SNAP_NET) {
         const struct lkl_snap_net *s = a->buf;

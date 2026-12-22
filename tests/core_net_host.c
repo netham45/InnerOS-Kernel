@@ -937,6 +937,54 @@ static unsigned long do_accept(unsigned long l, int *err)
 
 /* ---- tests ---------------------------------------------------------------------------------- */
 
+/* dev_usbip.c's path: a native socket the core connected itself becomes a hosted one (lkl_net_adopt), used and closed through the guest's ops; lkl_net_drop
+ * closes one nobody received.  Nothing is left open either way. */
+static void test_adopt(void)
+{
+    unsigned char ga[16], fb[16] = { 16, 2, 0x1f, 0x91, 127, 0, 0, 1 }, buf[8], from[28];
+    unsigned long srv, handle = 0, acc;
+    struct lkl_host_socket_request r;
+    struct lkl_net_stats st;
+    long fds_before = fds_live;
+    unsigned live, armed, flen = sizeof(from);
+    void *td = lkl_host_curthread();
+    int e, fd, rf, pass;
+
+    lkl_net_stats(&st);
+    live = st.sockets_live;
+    armed = st.upcalls_armed;
+    CHECK((srv = mksock(LX_AF_INET, LX_SOCK_STREAM)) != 0);
+    gaddr4(ga, 0x1f91, 127, 0, 0, 1);
+    CHECK(do_bind(srv, ga, 16) == 0);
+    r = (struct lkl_host_socket_request){ .handle = srv, .backlog = 4 };
+    CHECK(call(LKL_HOST_SOCKET_LISTEN, &r) == 0);
+    for (pass = 0; pass < 2; pass++) {
+        CHECK(ki.kern_socket(td, 2, 1 | 0x20000000, 0) == 0);           /* the mock's sockets are nonblocking from the start */
+        fd = (int)((struct mock_td *)td)->retval[0];
+        e = ((int (*)(void *, int, int, void *))(void *)ki.kern_connectat)(td, -100, fd, fb);
+        CHECK(e == 0 || e == 36);                                       /* EINPROGRESS */
+        lkl_fd_acct_open(LKL_FA_SOCK);
+        CHECK(lkl_net_adopt(fd, &handle) == 0 && handle != 0);
+        CHECK(do_poll(srv, LKL_HOST_SOCKET_READABLE) & LKL_HOST_SOCKET_READABLE);
+        CHECK((acc = do_accept(srv, &e)) != 0);
+        lkl_net_stats(&st);
+        CHECK(st.sockets_live == live + 3 && st.upcalls_armed > armed);
+        if (pass == 0) {
+            CHECK(do_send(handle, "urb", 3, NULL) == 3);
+            CHECK(do_recv(acc, buf, sizeof(buf), 0, from, &flen, &rf) == 3 && memcmp(buf, "urb", 3) == 0);
+            CHECK(do_close(handle) == 0);                               /* the guest closes what it adopted */
+        } else {
+            lkl_net_drop(handle);                                       /* nobody received it */
+        }
+        CHECK(do_close(handle) == -LX_EBADF);
+        lkl_net_drop(handle);                                           /* stale: nothing */
+        CHECK(do_close(acc) == 0);
+    }
+    CHECK(do_close(srv) == 0);
+    lkl_net_stats(&st);
+    CHECK(st.sockets_live == live && st.upcalls_armed == armed && fds_live == fds_before);
+}
+
 static void test_tcp_user_timeout(void)
 {
     const int events = LKL_HOST_SOCKET_READABLE | LKL_HOST_SOCKET_WRITABLE;
@@ -3644,6 +3692,7 @@ int main(int argc, char **argv)
     test_irq_source_routing();
     CHECK(lkl_core_host_ops.thread_self != NULL);
     test_stream();
+    test_adopt();
     test_cached_completion_sem();
     test_bind_ports();
     test_tcp_user_timeout();

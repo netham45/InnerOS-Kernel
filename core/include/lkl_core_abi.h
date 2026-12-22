@@ -797,7 +797,26 @@ enum lkl_snapshot_kind {
     LKL_SNAP_BUILD     = 8,         /* struct lkl_snap_build: the running blob's own identity (header build_id, versions) */
     LKL_SNAP_PERF      = 9,         /* struct lkl_snap_perf: per-phase vec entry timing (BOOT flag LKL_BOOT_F_PERF) */
     LKL_SNAP_TRACE     = 10,        /* struct lkl_snap_trace + events */
-    LKL_SNAP_IRQ_TIMER = 11         /* existing kernel IRQ/softirq and host timer accounting */
+    LKL_SNAP_IRQ_TIMER = 11,        /* existing kernel IRQ/softirq and host timer accounting */
+    LKL_SNAP_USBIP     = 12         /* struct lkl_snap_usbip: the host's USB devices over USB/IP (core/dev/dev_usbip.c) */
+};
+
+#define LKL_SNAP_USBIP_VERSION 1u
+/* LKL_SNAP_USBIP: only counters; zeros while the core is not built with USB/IP or not running it. */
+struct lkl_snap_usbip {
+    lkl_u32 size, version;          /* version 1 */
+    lkl_u32 state;                  /* enum lkl_state */
+    lkl_u32 connected;              /* 1: the last round got usbipd's device list */
+    lkl_u64 lists;                  /* device lists received */
+    lkl_u64 refused;                /* connection attempts refused (no usbipd) */
+    lkl_u64 list_failed;            /* other failed list exchanges */
+    lkl_u64 imports, import_failed;
+    lkl_u64 attaches, detaches;     /* events the guest received */
+    lkl_u64 gone;                   /* imports that left the list, or lost usbipd */
+    lkl_u64 closed;                 /* sockets the guest released */
+    lkl_u32 live;                   /* imports held and listed */
+    lkl_u32 last_error;             /* FreeBSD errno of the last failed exchange */
+    lkl_u64 reserved[8];
 };
 
 #define LKL_SNAP_NET_VERSION 1u

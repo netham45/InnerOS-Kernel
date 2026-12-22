@@ -72,6 +72,15 @@ int lkl_net_fini(void);
 /* lkl_host_operations.host_socket */
 int lkl_net_host_socket(void *opaque, int operation, struct lkl_host_socket_request *request);
 
+/*
+ * A connected, nonblocking native TCP socket the core made itself (dev_usbip.c) becomes a hosted socket with a handle, exactly as an accepted
+ * connection: the guest adopts it and closes it (LKL_HOST_SOCKET_CLOSE); HALT's teardown closes what is left.  `fd` is counted as LKL_FA_SOCK by
+ * the caller; on success the net layer owns it, on failure (a FreeBSD errno) the caller still does.
+ */
+int lkl_net_adopt(int fd, unsigned long *handle);
+/* Close an adopted socket whose handle nobody else has received.  Runs on the calling thread; a no-op once the layer stopped (its teardown closes). */
+void lkl_net_drop(unsigned long handle);
+
 struct lkl_net_stats {
     lkl_u64 created, accepted, closed;
     lkl_u64 sent_bytes, received_bytes;

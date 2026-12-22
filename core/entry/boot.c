@@ -31,6 +31,7 @@
 #include "lkl_fault.h"
 #include "lkl_mm.h"
 #include "lkl_net.h"
+#include "dev_usbip.h"
 #include "lkl_proc.h"
 #include "lkl_console.h"
 #include "lkl_frame.h"
@@ -682,6 +683,15 @@ static int teardown_once(lkl_u32 timeout_ms)
         lki->pause_sbt("lklproc", SBT_10MS, 0, 0);
     }
     EXIT_TRACE(PS5_EX_PROC_END, 0);
+#if LKL_TARGET_USBIP
+    while (lkl_usbip_fini() != 0) {         /* joins the lkl-usb thread; the sockets the guest holds go with the net layer below */
+        if (!teardown_left(start_ns, timeout_ms)) {
+            TEARDOWN_BUSY("usbip", 0, 0);
+            return LKL_EBUSY;
+        }
+        lki->pause_sbt("lklusb", SBT_10MS, 0, 0);
+    }
+#endif
     if (lkl_ld32(&lkl_keep.net_up)) {
         lkl_net_stats(&net_saved);          /* counters die with the fini: kept for the closing ring events */
         net_saved_valid = 1;
@@ -1712,6 +1722,11 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
             goto early_teardown;
         lkl_st32(&lkl_keep.net_up, 1);
         lkl_core_host_ops.host_socket = lkl_net_host_socket;
+#if LKL_TARGET_USBIP
+        e = lkl_usbip_init();               /* the imported devices' sockets live in the net layer's table */
+        if (e)
+            goto early_teardown;
+#endif
     }
     *step = 6;                          /* lkl_init */
 #ifdef LKL_SMP
@@ -2118,6 +2133,15 @@ int lkl_core_halt(void *td, lkl_u32 timeout_ms)
 
         lkl_net_stats(&net_saved);
         net_saved_valid = 1;
+#if LKL_TARGET_USBIP
+        while (lkl_usbip_fini() != 0) {     /* before the net layer it uses */
+            if (!teardown_left(start_ns, net_timeout_ms)) {
+                lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);
+                return LKL_EBUSY;
+            }
+            lki->pause_sbt("lklusb", SBT_10MS, 0, 0);
+        }
+#endif
         while (lkl_ld32(&lkl_keep.net_up)) {
             if (lkl_net_halt_prepare() == 0) {
                 lkl_st32(&lkl_keep.net_up, 0);
@@ -2386,7 +2410,7 @@ int lkl_core_snapshot(void *td, void *arg, unsigned cf)
         return e;
     if (a.kind != LKL_SNAP_CORE && a.kind != LKL_SNAP_TASKS && a.kind != LKL_SNAP_NET && a.kind != LKL_SNAP_LEASE &&
         a.kind != LKL_SNAP_BUILD && a.kind != LKL_SNAP_PERF && a.kind != LKL_SNAP_CPU_ACCT && a.kind != LKL_SNAP_EXT_USER &&
-        a.kind != LKL_SNAP_IRQ_TIMER && a.kind != LKL_SNAP_CENSUS && a.kind != LKL_SNAP_TRACE)
+        a.kind != LKL_SNAP_IRQ_TIMER && a.kind != LKL_SNAP_CENSUS && a.kind != LKL_SNAP_TRACE && a.kind != LKL_SNAP_USBIP)
         return LKL_ENOSYS;
     if (a.buf_len && !a.buf)
         return cf == LKL_CALL_KERNEL ? LKL_EINVAL : LKL_EFAULT;
@@ -2408,6 +2432,24 @@ int lkl_core_snapshot(void *td, void *arg, unsigned cf)
         n = a.buf_len < sizeof(sb) ? a.buf_len : (lkl_u32)sizeof(sb);
         e = c_out_buf(cf, &sb, a.buf, n);
         a.out_len = sizeof(sb);
+        if (e)
+            return e;
+        return c_out_buf(cf, &a, arg, sizeof(a));
+    }
+    if (a.kind == LKL_SNAP_USBIP) {
+        /* Counters only (no Linux call): readable in any state, zeros while USB/IP is not built or not started. */
+        struct lkl_snap_usbip su;
+
+        lkl_zero(&su, sizeof(su));
+#if LKL_TARGET_USBIP
+        lkl_usbip_snapshot(&su);
+#endif
+        su.size = sizeof(su);
+        su.version = LKL_SNAP_USBIP_VERSION;
+        su.state = st;
+        n = a.buf_len < sizeof(su) ? a.buf_len : (lkl_u32)sizeof(su);
+        e = c_out_buf(cf, &su, a.buf, n);
+        a.out_len = sizeof(su);
         if (e)
             return e;
         return c_out_buf(cf, &a, arg, sizeof(a));

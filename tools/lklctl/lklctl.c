@@ -57,7 +57,7 @@ static void usage(void)
         "       lklctl logs [--follow] [--tail] [--poll-us 100..1000000] [--output FILE] (tail starts at current ring head; default reads from zero and polls at 100ms)\n"
         "       lklctl trace [--from SEQ]        (JSONL of the syscall/process trace ring; BOOT needs --trace)\n"
         "       lklctl status                    (read-only lifecycle counters: kthreads, armed callouts/upcalls, threads in the blob, wired memory)\n"
-        "       lklctl snapshot {cpu|irq-timer|ext-user|census|core|tasks|net|lease|perf|build} [--threads|--cpus] [FILE]\n"
+        "       lklctl snapshot {cpu|irq-timer|ext-user|census|core|tasks|net|usbip|lease|perf|build} [--threads|--cpus] [FILE]\n"
         "       lklctl test-vfs {read|write} PATH [DATA]\n"
         "       lklctl test-fault {bug|null|gp}\n"
         "       lklctl test-stack\n"
@@ -889,6 +889,9 @@ static int snapshot(int argc, char **argv)
 #ifdef LKL_SNAP_NET_VERSION
     else if (!strcmp(argv[0], "net")) a.kind = LKL_SNAP_NET;
 #endif
+#ifdef LKL_SNAP_USBIP_VERSION
+    else if (!strcmp(argv[0], "usbip")) a.kind = LKL_SNAP_USBIP;
+#endif
 #ifdef LKL_SNAP_LEASE_VERSION
     else if (!strcmp(argv[0], "lease")) a.kind = LKL_SNAP_LEASE;
 #endif
@@ -946,6 +949,9 @@ static int snapshot(int argc, char **argv)
     if (a.kind == LKL_SNAP_CORE || a.kind == LKL_SNAP_TASKS
 #ifdef LKL_SNAP_NET_VERSION
         || a.kind == LKL_SNAP_NET
+#endif
+#ifdef LKL_SNAP_USBIP_VERSION
+        || a.kind == LKL_SNAP_USBIP
 #endif
 #ifdef LKL_SNAP_LEASE_VERSION
         || a.kind == LKL_SNAP_LEASE

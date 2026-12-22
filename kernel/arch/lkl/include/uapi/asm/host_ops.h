@@ -350,6 +350,31 @@ struct lkl_host_exec_request {
 	unsigned int needed_len, pad;
 };
 
+/*
+ * The host's USB devices over USB/IP (host_usb below; arch/lkl/kernel/usbip_host.c, core/dev/dev_usbip.c).  The core finds usbipd, imports what it
+ * exports and reports each connected socket here; the guest attaches it to vhci_hcd.
+ */
+enum lkl_host_usb_operation {
+	LKL_HOST_USB_START,	/* irq: the interrupt raised when events wait; every live import is reported (again) */
+	LKL_HOST_USB_POLL,	/* the next event, LKL_HOST_USB_EVENT_NONE when there is none */
+	LKL_HOST_USB_CLOSED,	/* handle: the guest has released that socket */
+};
+
+enum lkl_host_usb_event {
+	LKL_HOST_USB_EVENT_NONE,
+	LKL_HOST_USB_EVENT_ATTACH,	/* handle, busid, devid, speed: an imported device; the guest owns the socket from here */
+	LKL_HOST_USB_EVENT_DETACH,	/* handle, busid: the device is gone */
+};
+
+struct lkl_host_usb_request {
+	unsigned long handle;	/* a host socket handle, as host_socket's */
+	unsigned int event;	/* enum lkl_host_usb_event */
+	unsigned int devid;	/* busnum << 16 | devnum */
+	unsigned int speed;	/* enum usb_device_speed */
+	int irq;
+	char busid[32];
+};
+
 /**
  * lkl_host_operations - host operations used by the Linux kernel
  *
@@ -650,6 +675,11 @@ struct lkl_host_operations {
 	void *host_fs_opaque;
 	int (*host_fs)(void *opaque, int operation, struct lkl_host_fs_request *request);
 	int (*host_exec)(void *opaque, int operation, struct lkl_host_exec_request *request);
+
+	/*
+	 * Optional: the host's USB devices (enum lkl_host_usb_operation).  Returns 0 or a negative LINUX errno; never sleeps.  NULL = none.
+	 */
+	int (*host_usb)(void *opaque, int operation, struct lkl_host_usb_request *request);
 };
 
 #define LKL_SMP_HOST_OPS_VERSION 11U
