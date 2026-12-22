@@ -3,6 +3,9 @@
  * an input report fills the oldest one, unlinks it, writes the length and calls its callback only if nonzero; reports with no transfer
  * queued are dropped.  Sony's HID layer queues its own transfers (with callbacks) on the devices it keeps in its 32-entry table. */
 #include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -250,6 +253,7 @@ static void guest_out(unsigned slot, unsigned char type, unsigned char tag)
 
 int lkl_printf(const char *fmt, ...) { (void)fmt; return 0; }
 void dev_memcpy(void *d, const void *s, unsigned long n) { memcpy(d, s, n); }
+unsigned long long host_op_time(void) { return 0; }
 ps5_u64 ps5_fw_text(enum ps5_fw_id id, const struct ps5_bases *b) { (void)id; return b->text; }
 ps5_u64 ps5_fw(enum ps5_fw_id id) { (void)id; return 0; }
 void *lkl_host_alloc_forever(unsigned long n) { return m_alloc(n); }
@@ -481,8 +485,195 @@ static void test_late_sony_and_halt(void)
     assert(p->dropped == 8 && !locked);
 }
 
+/* ---- rumble, end to end: hid-nintendo's send path -> the guest device's queue -> ps5_bthid.c -> Sony's stack -> the pad -------- */
+
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+#define __packed __attribute__((packed))
+#define unlikely(x) (x)
+#define IS_ENABLED(x) 1
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define BUS_USB 3
+#define HZ 100                                  /* the guest kernel's: jiffies move every 10 ms */
+#define jiffies (now / 10u)
+#define jiffies_to_msecs(j) ((unsigned int)(j) * 10u)
+#define ktime_get() (now)
+#define ktime_to_ms(t) (t)
+#define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
+#define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
+#define hid_warn(h, ...) ((void)(h), warnings++)
+#define hid_dbg(h, ...) ((void)(h))
+#define hid_info(h, ...) ((void)(h))
+#define container_of(p, type, member) ((type *)(void *)((char *)(p) - offsetof(type, member)))
+#define clamp(v, lo, hi) ((v) < (lo) ? (lo) : (v) > (hi) ? (hi) : (v))
+#define usleep_range(lo, hi) sim_sleep((lo) / 1000u)
+#define wait_event_timeout(wq, cond, timeout) ({ unsigned left_ = (timeout) * 10u; while (!(cond) && left_) { sim_step(); left_--; } left_; })
+#define queue_work(wq, w) ((void)(wq), (void)(w), work_queued = 1)
+
+enum joycon_ctlr_state { JOYCON_CTLR_STATE_INIT, JOYCON_CTLR_STATE_READ, JOYCON_CTLR_STATE_REMOVED };
+struct hid_device { int bus; };
+struct work_struct { int pad; };
+struct joycon_input_report { u8 id, vibrator_report; };
+struct joycon_ctlr {                            /* the fields the send path uses */
+    struct hid_device *hdev;
+    int ctlr_state, lock, output_mutex, wait, received_input_report;
+    u8 subcmd_num;
+    unsigned int last_input_report_msecs, last_subcmd_sent_msecs, consecutive_valid_report_deltas;
+    u8 rumble_data[8];
+    int rumble_pending;
+    int *rumble_queue;
+    struct work_struct rumble_worker;
+    unsigned int rumble_msecs;
+    u16 rumble_ll_freq, rumble_lh_freq, rumble_rl_freq, rumble_rh_freq;
+    unsigned short rumble_zero_countdown;
+};
+
+static void sim_step(void);
+static void sim_sleep(unsigned ms) { while (ms--) sim_step(); }
+static int work_queued, warnings;
+static int __joycon_hid_send(struct hid_device *hdev, u8 *data, size_t len);
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wtype-limits"
+#include "nintendo_rumble.inc"
+#pragma GCC diagnostic pop
+
+#define PAD_SNIFF_MS    15u                     /* the pad reports, and takes one output, this often */
+#define MAX_RUMBLES     4096u
+
+static struct hid_device nin_hdev = { 5 };
+static struct joycon_ctlr ctlr;
+static struct dev *nin_pad;
+static int nin_bunched;                         /* an irregular link: input reports arrive two at once, every other slot */
+static unsigned nin_seen, nsent, npad;
+static u8 sent[MAX_RUMBLES][10];
+static struct { ps5_u64 at; u8 data[10]; } got[MAX_RUMBLES];
+static u8 silent[8];                            /* the rumble bytes of "motor off" */
+static ps5_u64 game_on_at, game_off_at;         /* the game starts rumbling / stops at these times */
+
+static int __joycon_hid_send(struct hid_device *hdev, u8 *data, size_t len)
+{
+    assert(hdev == &nin_hdev && len == 10 && nsent < MAX_RUMBLES && outq_tail - outq_head < 64);
+    memcpy(sent[nsent++], data, len);
+    outq[outq_tail % 64].slot = 0;
+    outq[outq_tail % 64].type = LKL_RAWHID_OUTPUT;
+    outq[outq_tail % 64].len = (unsigned)len;
+    memcpy(outq[outq_tail % 64].data, data, len);
+    outq_tail++;
+    return (int)len;
+}
+
+/* One millisecond: the game, the pad's radio slots, the poller, then the guest's handling of the inputs the poller delivered. */
+static void sim_step(void)
+{
+    static const unsigned char in[50] = { 0x30 };
+
+    /* a running effect changes its strength every frame, as a game's does */
+    if (now >= game_on_at && now < game_off_at && (now - game_on_at) % 16u == 0)
+        joycon_set_rumble(&ctlr, (u16)(0x4000u + (now - game_on_at) % 0x1000u * 8u), 0xffff, 1);
+    if (now == game_off_at)
+        joycon_set_rumble(&ctlr, 0, 0, 1);
+    if (nin_bunched ? now % (2u * PAD_SNIFF_MS) == 0 : now % PAD_SNIFF_MS == 0)
+        for (int i = 0; i <= nin_bunched; i++)
+            radio_in(nin_pad, in, sizeof(in));
+    if (now % PAD_SNIFF_MS == 7u && radio_out(nin_pad)) {
+        assert(last_out_len == 10 && npad < MAX_RUMBLES);
+        got[npad].at = now;
+        memcpy(got[npad].data, last_out, 10);
+        npad++;
+    }
+    (void)ps5_bthid_tick(now++);
+    for (; nin_seen < guest[0].nin; nin_seen++) {
+        struct joycon_input_report rep = { 0x30, 0xc0 };
+
+        joycon_handle_rumble_report(&ctlr, &rep);
+        joycon_track_report_delta(&ctlr);
+        ctlr.received_input_report = 1;
+    }
+}
+
+static void sim_until(ps5_u64 t)
+{
+    while (now < t) {
+        sim_step();
+        if (work_queued) {
+            work_queued = 0;
+            joycon_rumble_worker(&ctlr.rumble_worker);
+        }
+    }
+}
+
+static int motor_on(const u8 *report) { return memcmp(report + 2, silent, 8) != 0; }
+
+/* Episodes of continuous rumble: the motor must start and stop within `limit` of the game, run throughout, and stay off after. */
+static void rumble_episodes(int bunched, unsigned limit)
+{
+    unsigned worst_on = 0, worst_off = 0;
+
+    reset();
+    nin_pad = add_dev(0x4444, 0x057e, 0x2019, "N64 Controller", pad_desc, sizeof(pad_desc));
+    run(2600);
+    assert(guest[0].plugged);
+    nin_bunched = bunched;
+    nin_seen = guest[0].nin;
+    nsent = npad = 0;
+    work_queued = warnings = 0;
+    game_on_at = game_off_at = 0;
+    ctlr = (struct joycon_ctlr){ .hdev = &nin_hdev, .ctlr_state = JOYCON_CTLR_STATE_READ,
+                                 .rumble_ll_freq = 160, .rumble_lh_freq = 320, .rumble_rl_freq = 160, .rumble_rh_freq = 320 };
+    joycon_set_rumble(&ctlr, 0, 0, 0);
+    memcpy(silent, ctlr.rumble_data, 8);
+    ctlr.rumble_pending = 0;
+    sim_until(now + 500);
+
+    for (unsigned e = 0; e < 40; e++) {
+        const unsigned first = npad;
+        unsigned on = 0, off = 0, last_on = 0;
+
+        game_on_at = now + 1u + e % 17u;                        /* every phase of the pad's slots and of the rate limit */
+        game_off_at = game_on_at + 150u + e * 23u;
+        sim_until(game_off_at + 600u);
+        for (unsigned i = first; i < npad; i++) {
+            if (motor_on(got[i].data)) {
+                assert(got[i].at >= game_on_at);
+                if (!on)
+                    on = (unsigned)(got[i].at - game_on_at);
+                assert(!off);                                   /* a stopped motor stays stopped */
+                last_on = i;
+            } else if (on && !off && got[i].at >= game_off_at) {
+                off = (unsigned)(got[i].at - game_off_at);
+                assert(i == last_on + 1u);                      /* nothing turned it off while the game kept it on */
+            }
+        }
+        assert(on && off);
+        if (on > worst_on)
+            worst_on = on;
+        if (off > worst_off)
+            worst_off = off;
+    }
+    printf("rumble%s: worst start %u ms, worst stop %u ms, %u reports\n", bunched ? " (bunched inputs)" : "", worst_on, worst_off, npad);
+    assert(worst_on <= limit && worst_off <= limit);
+
+    /* every report the driver sent reached the pad once, in order, with the next packet number, no faster than the rate limit */
+    assert(npad == nsent && outq_head == outq_tail && !warnings);
+    for (unsigned i = 0; i < npad; i++) {
+        assert(!memcmp(got[i].data, sent[i], 10) && got[i].data[0] == 0x10);
+        if (i) {
+            assert(got[i].data[1] == ((got[i - 1].data[1] + 1u) & 0xfu));
+            assert(got[i].at - got[i - 1].at >= 60u - PAD_SNIFF_MS);
+        }
+    }
+    assert(nin_pad->dropped == 0 && list_len(&nin_pad->out) == 0);
+}
+
 int main(void)
 {
+    rumble_episodes(0, 100);
+    rumble_episodes(1, 200);
     test_sony_path_untouched();
     test_dropped_pad();
     test_reconnect();

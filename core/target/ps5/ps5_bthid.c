@@ -32,6 +32,7 @@
 
 extern int lkl_printf(const char *fmt, ...);            /* the core log ring */
 extern void dev_memcpy(void *d, const void *s, unsigned long n);     /* the core's copy: the blob links no libc */
+extern unsigned long long host_op_time(void);                        /* monotonic ns */
 
 #define BT_DEVICES      32              /* devices listed per scan */
 #define BT_RECORD_MAX   0x100           /* room per listed record; a larger record turns the feature off */
@@ -42,10 +43,17 @@ extern void dev_memcpy(void *d, const void *s, unsigned long n);     /* the core
 #define N_OUT           8u
 #define SCAN_MS         500u
 #define SETTLE_MS       2000u           /* seen this long without Sony's layer taking it: it was dropped */
+#define STATS_MS        10000u          /* a pad with output traffic logs its link figures this often */
 
 struct block {                          /* never freed */
     lkl_u64 in[N_IN][NODE_BYTES / sizeof(lkl_u64)], out[N_OUT][NODE_BYTES / sizeof(lkl_u64)];
     lkl_u8 in_buf[N_IN][CAP], out_buf[N_OUT][CAP];
+};
+
+/* Since the last log line.  Times are as the poller sees them (one pass per ms). */
+struct link_stats {
+    lkl_u32 in, in_bunched, in_late, in_gap_max;    /* input reports; arrived with the one before; gaps over 17 ms; longest gap */
+    lkl_u32 out, out_depth, out_ms_max, out_full;   /* outputs queued; most at Sony at once; longest until sent; passes all were busy */
 };
 
 struct pad {
@@ -54,6 +62,9 @@ struct pad {
     int live;                           /* plugged into the guest */
     lkl_u8 fifo[N_IN];                  /* input transfers in the order they were queued */
     lkl_u32 out_next;
+    lkl_u32 out_open;                   /* bit n: out transfer n is at Sony, queued at out_at[n] */
+    lkl_u64 out_at[N_OUT], in_at, stats_at;
+    struct link_stats st;
 };
 
 struct seen { lkl_u64 addr, since; int verdict; };      /* 0 = settling, 1 = decided (claimed, or refused and said so) */
@@ -210,6 +221,10 @@ static void prepare(struct pad *p, lkl_u64 addr)
         x_put64(x, l->xfer_buf, (lkl_u64)(unsigned long)p->b->out_buf[i]);
     }
     p->out_next = 0;
+    p->out_open = 0;
+    p->in_at = 0;
+    p->stats_at = 0;
+    p->st = (struct link_stats){ 0 };
     p->addr = addr;
 }
 
@@ -383,7 +398,7 @@ static void scan(lkl_u64 now)
             drop_pad(&g_pad[k], "disconnected", 0);
 }
 
-static void pump_input(struct pad *p)
+static void pump_input(struct pad *p, lkl_u64 now)
 {
     const unsigned slot = (unsigned)(p - g_pad);
     const lkl_u32 len_at = g_env->l.xfer_len;
@@ -395,6 +410,16 @@ static void pump_input(struct pad *p)
             order[keep++] = p->fifo[i];
         else
             done[ndone++] = p->fifo[i];
+    }
+    if (ndone != 0) {
+        const lkl_u32 gap = p->in_at != 0 ? (lkl_u32)(now - p->in_at) : 0;
+
+        p->in_at = now;
+        p->st.in += ndone;
+        p->st.in_bunched += ndone - 1u;
+        p->st.in_late += gap > 17u;
+        if (gap > p->st.in_gap_max)
+            p->st.in_gap_max = gap;
     }
     for (i = 0; i < ndone; i++) {
         lkl_u64 *x = p->b->in[done[i]];
@@ -416,7 +441,30 @@ static void pump_input(struct pad *p)
         p->fifo[i] = order[i];
 }
 
-static void pump_output(void)
+/* Note the output transfers Sony has finished with, and log the pad's figures. */
+static void account(struct pad *p, lkl_u64 now)
+{
+    unsigned i;
+
+    for (i = 0; i < N_OUT; i++)
+        if ((p->out_open >> i & 1u) && !x_linked(p->b->out[i])) {
+            const lkl_u32 ms = (lkl_u32)(now - p->out_at[i]);
+
+            p->out_open &= ~(1u << i);
+            if (ms > p->st.out_ms_max)
+                p->st.out_ms_max = ms;
+        }
+    if (now - p->stats_at < STATS_MS)
+        return;
+    if (p->st.out != 0)
+        lkl_printf("bthid: %04x: link: in %u (bunched %u, late %u, longest gap %u ms), out %u (depth %u, longest %u ms, all busy %u)\n",
+                   tail(p->addr), p->st.in, p->st.in_bunched, p->st.in_late, p->st.in_gap_max, p->st.out, p->st.out_depth,
+                   p->st.out_ms_max, p->st.out_full);
+    p->st = (struct link_stats){ 0 };
+    p->stats_at = now;
+}
+
+static void pump_output(lkl_u64 now)
 {
     struct pad *p;
     unsigned i;
@@ -441,6 +489,7 @@ static void pump_output(void)
             /* All waiting for the radio: keep the report.  A transfer left linked by a connection record the stack discarded is queued
              * on nothing; queueing it again frees it (the stack refuses one that really is queued). */
             (void)g_env->submit(p->addr, p->b->out[p->out_next]);
+            p->st.out_full++;
             return;
         }
         {
@@ -451,8 +500,19 @@ static void pump_output(void)
             dev_memcpy(p->b->out_buf[at], g_out.data, g_out.len);
             x_put64(x, g_env->l.xfer_len, g_out.len);
             rc = submit(p, x);
-            if (rc != 0)
+            if (rc != 0) {
                 drop_pad(p, "output transfer refused", rc);
+            } else {
+                lkl_u32 depth = 0, open;
+
+                p->out_open |= 1u << at;
+                p->out_at[at] = now;
+                p->st.out++;
+                for (open = p->out_open; open != 0; open &= open - 1u)
+                    depth++;
+                if (depth > p->st.out_depth)
+                    p->st.out_depth = depth;
+            }
             p->out_next = (at + 1u) % N_OUT;
             g_out.have = 0;
         }
@@ -467,9 +527,11 @@ int ps5_bthid_tick(ps5_u64 now)
     if (g_env == 0)
         return 0;
     for (k = 0; k < LKL_RAWHID_SLOTS; k++)
-        if (g_pad[k].live)
-            pump_input(&g_pad[k]);
-    pump_output();
+        if (g_pad[k].live) {
+            pump_input(&g_pad[k], now);
+            account(&g_pad[k], now);
+        }
+    pump_output(now);
     if (!g_scanned || now - g_last_scan >= SCAN_MS) {
         g_scanned = 1;
         g_last_scan = now;
@@ -482,14 +544,11 @@ int ps5_bthid_tick(ps5_u64 now)
 
 static void poller(void *arg)
 {
-    ps5_u64 now = 0;
-
     (void)arg;
     while (__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE) == 0) {
-        const lkl_u32 ms = ps5_bthid_tick(now) ? 1u : PS5_BTHID_IDLE_MS;
+        const lkl_u32 ms = ps5_bthid_tick(host_op_time() / 1000000u) ? 1u : PS5_BTHID_IDLE_MS;
 
         (void)lkl_host_wait_ms_teardown(&g_stop, 0, ms);
-        now += ms;
     }
 }
 
