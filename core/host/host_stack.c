@@ -117,14 +117,15 @@ host_stack_init(void)
 #if LKL_TARGET_RAM_DONATION
 /* BOOT, once the guest's RAM is taken (host_mem.c): map as many slots as the donated spare holds.  Any failure leaves fewer slots (or none): stacks then come from the page allocator as before. */
 void
-host_stack_arena_init(void)
+host_stack_arena_init(unsigned long long keep)
 {
     const u64 size = task_pages() * PAGE_SZ, stride = size + GUARD_SZ;
     unsigned long long pa = 0, bytes = 0;
     u32 n, i;
 
-    if (pool_mtx == NULL || arena.slot != NULL || !lkl_target_stack_region(&pa, &bytes))
+    if (pool_mtx == NULL || arena.slot != NULL || !lkl_target_stack_region(&pa, &bytes) || bytes < keep)
         return;
+    bytes -= keep;
     n = bytes / size > ARENA_SLOTS_MAX ? ARENA_SLOTS_MAX : (u32)(bytes / size);
     if (n == 0)
         return;

@@ -343,6 +343,36 @@ ram_headroom_probe(void)
     return got == want ? 0 : -1;
 }
 
+#if LKL_TARGET_RAM_DONATION
+static u64 ft_kva, ft_bytes;            /* the frame table's window over the tail of the donation's spare; 0: it is in the kernel heap */
+
+/* The frame table (16 bytes per guest frame: 11 MiB for a 3 GiB guest) is the guest's memory's bookkeeping, not the kernel heap's (Sony's VM domain 0): move it into the tail of the donation's
+ * spare.  Returns the bytes of spare it took, 0 when it stays in the heap. */
+static u64
+frames_to_spare(void)
+{
+    const u64 size = (lkl_ram_nframes * sizeof(*lkl_ram_frame) + BLOCK_SZ - 1) & ~(u64)(BLOCK_SZ - 1);
+    unsigned long long pa = 0, bytes = 0;
+    struct lkl_ram_frame *t;
+    u64 kva, i;
+
+    if (!lkl_target_stack_region(&pa, &bytes) || bytes < size || (kva = HK(kva_alloc)(size)) == 0)
+        return 0;
+    if (lkl_target_stack_map(kva, pa + bytes - size, size) != 0) {
+        HK(kva_free)(kva, size);
+        return 0;
+    }
+    t = (struct lkl_ram_frame *)(unsigned long)kva;
+    for (i = 0; i < lkl_ram_nframes; i++)
+        t[i] = lkl_ram_frame[i];
+    host_kfree(lkl_ram_frame);
+    lkl_ram_frame = t;
+    ft_kva = kva;
+    ft_bytes = size;
+    return size;
+}
+#endif
+
 /* Allocate the frames + KVA of LKL RAM.  0 = done, -1 = failed with everything released (ram_failed set: shmem_mmap refuses). */
 static int
 ram_alloc(unsigned long size, int probe_headroom)
@@ -414,7 +444,9 @@ ram_alloc(unsigned long size, int probe_headroom)
                 ram_kva = 0;
             }
         }
-        host_stack_arena_init();
+#if LKL_TARGET_RAM_DONATION
+        host_stack_arena_init(frames_to_spare());
+#endif
     }
     for (b = 0; b < nblocks;) {
         u32 take = 1, k;
@@ -712,6 +744,14 @@ lkl_host_mem_release(void)
         (void)stale_flush(resv_base, resv_base + resv_size);   /* lazily unmapped pages Linux had not flushed yet (its last vfree, no purge since): no CPU may keep an alias of a frame that goes back below */
     if (ram_donated)
         lkl_target_ram_unmap_done();                           /* only now: lkl_target_ram_unmap restored each leaf's saved PDE; kva_free below hands the range to Sony */
+#if LKL_TARGET_RAM_DONATION
+    if (ft_kva != 0) {          /* donated frames own no page: nothing below needs the table */
+        lkl_target_stack_unmap(ft_kva, ft_bytes);
+        HK(kva_free)(ft_kva, ft_bytes);
+        ft_kva = ft_bytes = 0;
+        lkl_ram_frame = NULL;
+    }
+#endif
     if (lkl_ram_frame != NULL) {
         for (i = 0; i < lkl_ram_nframes; i += 4) {
             if (lkl_host_ram_group_single(i / 4)) {            /* four independent pages: each is freed on its own */

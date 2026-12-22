@@ -2751,9 +2751,10 @@ static int readable(const volatile unsigned char *p)
 #if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
 /* Task stacks from donated RAM (host_stack.c): 900 guest threads take no page from the page allocator, every slot has its guard, a full arena and a partly mapped one fall back to the allocator, and the
  * window is unmapped before the donation would go back. */
-void host_stack_arena_init(void);
+void host_stack_arena_init(unsigned long long keep);
 int host_stack_arena_release(void);
 extern unsigned long long stub_stack_pa, stub_stack_bytes, stub_stack_mapped, stub_stack_fail_after;
+extern int stub_donated;
 
 static void test_stack_arena(void)
 {
@@ -2766,8 +2767,8 @@ static void test_stack_arena(void)
 
     CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
     stub_stack_pa = 1ull << 32;
-    stub_stack_bytes = SLOTS * (unsigned long long)size + 4096;       /* a tail smaller than a stack is left unused */
-    host_stack_arena_init();
+    stub_stack_bytes = SLOTS * (unsigned long long)size + 4096 + 3 * (unsigned long long)size;   /* a tail smaller than a stack is left unused; the last 3 stacks' worth is kept for the caller */
+    host_stack_arena_init(3 * (unsigned long long)size);
     CHECK(stub_stack_mapped == SLOTS * (unsigned long long)size);
     calls0 = page_block_calls;
     kva0 = kva_live;
@@ -2796,7 +2797,7 @@ static void test_stack_arena(void)
         lkl_host_stack_free(&s[i]);
     CHECK(host_stack_arena_release() == 0 && stub_stack_mapped == 0);
     stub_stack_fail_after = 3 * (unsigned long long)size;                          /* the fourth slot cannot be mapped: three slots */
-    host_stack_arena_init();
+    host_stack_arena_init(0);
     CHECK(stub_stack_mapped == 3 * (unsigned long long)size);
     calls0 = page_block_calls;
     for (i = 0; i < 5; i++)
@@ -2806,8 +2807,21 @@ static void test_stack_arena(void)
         lkl_host_stack_free(&s[i]);
     CHECK(lkl_host_fini() == 0);
     CHECK(blocks_live == 0 && kva_live == 0 && pages_live == 0 && stub_stack_mapped == 0);
-    stub_stack_bytes = 0;
     stub_stack_fail_after = ~0ull;
+
+    /* A donated guest: its frame table moves out of the heap into the tail of the spare, the stacks take what is left in front of it, and the release unmaps both. */
+    CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
+    stub_donated = 1;
+    stub_stack_bytes = 2 * (unsigned long long)size;                               /* the table of 64 MiB (16384 frames, 256 KiB) leaves no whole stack in front of 2 slots' worth ... */
+    ops->shmem_init(64ul << 20);
+    CHECK(lkl_ram_nframes == 16384 && lkl_ram_frame != NULL);
+    CHECK(stub_stack_mapped == 256ull << 10);                                      /* ... the table alone */
+    CHECK(lkl_ram_frame[16383].pa == 16383ull * 4096 && lkl_ram_frame[1].pa == 4096);
+    lkl_host_mem_release();
+    CHECK(kva_live == 0 && stub_stack_mapped == 0 && lkl_ram_frame == NULL);
+    CHECK(lkl_host_fini() == 0);
+    stub_donated = 0;
+    stub_stack_bytes = 0;
 }
 #endif
 
