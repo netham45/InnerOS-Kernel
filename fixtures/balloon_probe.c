@@ -3,7 +3,7 @@
  *
  *   balloon_probe info                     the balloon code is in the kernel (/proc/vmstat balloon_*), a bound virtio device when /sys is mounted, MemTotal/MemFree/MemAvailable, /proc/vmstat balloon_inflate / balloon_deflate / balloon_migrate
  *   balloon_probe frag PERCENT SECONDS     fragment physical memory (fill PERCENT of what is available, give back a random half of the 4 KiB pages) and hold: scattered free pages between pages in use
- *   balloon_probe hog SECONDS LEAVE_MIB [DELAY_S [cold]]    (after DELAY_S) memory pressure with integrity checking: allocate and fill 1 MiB chunks (every word = f(chunk, offset, seed)) until MemAvailable <= LEAVE_MIB, keep the
+ *   balloon_probe hog SECONDS LEAVE_MIB [DELAY_S [cold|over]]    `over`: LEAVE_MIB is instead the size to take, whatever that swaps out (a working set larger than RAM: the guest thrashes).  (after DELAY_S) memory pressure with integrity checking: allocate and fill 1 MiB chunks (every word = f(chunk, offset, seed)) until MemAvailable <= LEAVE_MIB, keep the
  *                                          pressure on for SECONDS (chunks are given back when MemAvailable falls under LEAVE_MIB/2 and taken again when it rises: the balloon moves while the hog lives),
  *                                          re-verify every chunk continuously and at the end.  Exit 0 = no corrupt word, never killed.  `cold`: fill once and leave the chunks alone (an idle
  *                                          application's memory, which the guest can swap out), verify them at the end only.
@@ -182,7 +182,7 @@ static int swap_on(const char *disk)
     return ok ? 0 : 1;
 }
 
-static int hog(unsigned seconds, uint64_t leave_mib, unsigned delay_s, int cold)
+static int hog(unsigned seconds, uint64_t leave_mib, unsigned delay_s, int cold, int over)
 {
     static uint64_t *chunk[MAXCHUNKS];
     unsigned n = 0, peak = 0, i, rounds = 0;
@@ -198,8 +198,8 @@ static int hog(unsigned seconds, uint64_t leave_mib, unsigned delay_s, int cold)
         meminfo(&total, &freekb, &avail);
         if (cold && filled) {
             usleep(100000);
-        } else if (avail / 1024 > leave_mib + 16 && n < MAXCHUNKS) {          /* room: take more */
-            unsigned k, want = (unsigned)((avail / 1024 - leave_mib) / 2) + 1;
+        } else if ((over ? n < leave_mib : avail / 1024 > leave_mib + 16) && n < MAXCHUNKS) {          /* room (or `over`: not at its size yet): take more */
+            unsigned k, want = over ? (unsigned)(leave_mib - n) : (unsigned)((avail / 1024 - leave_mib) / 2) + 1;
 
             if (want > 32)
                 want = 32;
@@ -215,7 +215,7 @@ static int hog(unsigned seconds, uint64_t leave_mib, unsigned delay_s, int cold)
                 peak = n;
         } else if (cold) {
             filled = 1;
-        } else if (avail / 1024 < leave_mib / 2 && n > 0) {            /* squeezed: give some back (the balloon needs air too) */
+        } else if (!over && avail / 1024 < leave_mib / 2 && n > 0) {   /* squeezed: give some back (the balloon needs air too) */
             unsigned k;
 
             for (k = 0; k < 8 && n > 0; k++) {
@@ -350,7 +350,8 @@ int main(int argc, char **argv)
     if (argc >= 2 && strcmp(argv[1], "info") == 0)
         return info();
     if (argc >= 4 && strcmp(argv[1], "hog") == 0)
-        return hog((unsigned)strtoul(argv[2], NULL, 0), strtoull(argv[3], NULL, 0), argc >= 5 ? (unsigned)strtoul(argv[4], NULL, 0) : 0, argc >= 6 && strcmp(argv[5], "cold") == 0);
+        return hog((unsigned)strtoul(argv[2], NULL, 0), strtoull(argv[3], NULL, 0), argc >= 5 ? (unsigned)strtoul(argv[4], NULL, 0) : 0, argc >= 6 && strcmp(argv[5], "cold") == 0,
+                   argc >= 6 && strcmp(argv[5], "over") == 0);
     if (argc >= 3 && strcmp(argv[1], "swapon") == 0)
         return swap_on(argv[2]);
     if (argc >= 4 && strcmp(argv[1], "frag") == 0)

@@ -68,11 +68,11 @@ class GpuBalloon(bal.Balloon):
         return super().control(step, *arguments, required=required)
 
 
-def run_e2e(q, label, ctl, e2e_args, leave_mib, hog_seconds=HOG_SECONDS):
+def run_e2e(q, label, ctl, e2e_args, leave_mib, hog_seconds=HOG_SECONDS, mode='cold'):
     """The hog starts first, the e2e runs under its pressure, the hog's verdict is collected last."""
     mark = len(q.console_text)
     # the trailing sleep: the harness waits at most 120 s for the hog, which ends by reading all of its memory back from swap
-    text = (f'{ctl} spawn --console /mnt/fixtures/balloon_probe-linux hog {hog_seconds} {leave_mib} 0 cold; sleep 20; {ctl} balloon query; '
+    text = (f'{ctl} spawn --console /mnt/fixtures/balloon_probe-linux hog {hog_seconds} {leave_mib} 0 {mode}; sleep 20; {ctl} balloon query; '
             f'{ctl} balloon gpu-e2e {e2e_args}; {ctl} balloon query; sleep {hog_seconds // 2}')
     row = q.run(f'bl-gpu-{label}', text, 600, required=False)
     objs = common.objects(row.get('stdout', ''))
@@ -171,13 +171,24 @@ def gpu(q):
         release('overcommit')
     q.gate('bl-gpu-overcommit', overcommit)
 
+    def thrash():
+        # The guest is already thrashing (a working set larger than its RAM, read over and over): the GPU gets next to nothing and the guest keeps what it has.
+        bo = 32
+        bos = ram * 30 // 100 // bo
+        summary, rows, avail = run_e2e(q, 'thrash', ctl, f'pool_mib=64 bo_mib={bo} bos={bos} limit_ms=8000 hold_ms=500 starved=1', ram * 110 // 100, mode='over')
+        q.check('bl-gpu-thrash-guest-keeps-its-memory', summary.get('from_balloon', 10 ** 9) * bo <= bos * bo // 4, dict(asked_mib=bos * bo, summary=summary))
+        check_returns('thrash', summary)
+        q.log_clean('thrash')
+        release('thrash')
+    q.gate('bl-gpu-thrash', thrash)
+
 
 def main():
     subprocess.run([sys.executable, str(ROOT / 'scripts/balloon-gpu-e2e-headers.py'), *[a for a in sys.argv[1:] if a.startswith('--wayland=')]], check=True)       # stages tools/lklctl/gpu_e2e before the native build syncs lklctl
     sys.argv[1:] = [a for a in sys.argv[1:] if not a.startswith('--wayland=')]
     q = GpuBalloon()
     q.args_extra = dict(pagecache_cycles=0, k0_cycles=1)
-    q.planned = ['bl-info', 'bl-gpu-control'] + [f'bl-gpu-split-{g}-{v}' for g, v, _ in SPLITS] + ['bl-gpu-overcommit']
+    q.planned = ['bl-info', 'bl-gpu-control'] + [f'bl-gpu-split-{g}-{v}' for g, v, _ in SPLITS] + ['bl-gpu-overcommit', 'bl-gpu-thrash']
 
     def workload(q):
         q.mode = '1'

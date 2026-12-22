@@ -57,6 +57,15 @@ extern int lkl_printf(const char *fmt, ...);
 #define BALLOON_REFAULT_HARD     2048u
 #endif
 #define BALLOON_STALLS           2u       /* direct-reclaim stalls in a snapshot */
+/* Thrash: the guest reading its own pages back from swap at BALLOON_THRASH_PAGES_S or more, over a window of at least BALLOON_THRASH_WINDOW_MS.  Then there is nothing left in the guest to lend that it
+ * does not need: for BALLOON_THRASH_HOLD_MS after the last such window no raise is accepted, the starved GPU's included, and everything that is not on loan goes back. */
+#define BALLOON_THRASH_PAGES_S   256u     /* 1 MiB/s */
+#ifndef BALLOON_THRASH_WINDOW_MS
+#define BALLOON_THRASH_WINDOW_MS 1000u
+#endif
+#ifndef BALLOON_THRASH_HOLD_MS
+#define BALLOON_THRASH_HOLD_MS   5000u
+#endif
 #ifndef BALLOON_STALE_STATS_MS
 #define BALLOON_STALE_STATS_MS   5000u    /* a snapshot older than this no longer says how the guest is */
 #endif
@@ -103,6 +112,7 @@ struct dev_balloon {
     u64 regrow_ns;             /* when the ceiling last fell or grew: the next step is one regrow period later (by the clock: an idle balloon has no ticks) */
     u64 last_tick_ns;
     u32 backoff, quiet;        /* hard-pressure hold multiplier (1..8), ticks since the last pressure event */
+    u64 thrash_seen, thrash_ns, thrash_until_ns;   /* the swap-in window (bytes at its start, its start) and until when the guest counts as thrashing */
     u32 pressure_events, hard_events, guard_stops;
     u32 inflate_refused;
     struct dev_balloon *next;
@@ -239,6 +249,28 @@ static int balloon_stat_get(const struct dev_balloon *b, u32 tag, u64 *value)
     return 1;
 }
 
+/* A new snapshot: close the swap-in window when it is long enough and judge its rate. */
+static void balloon_thrash_note_locked(struct dev_balloon *b)
+{
+    u64 now, in = 0, dt;
+
+    if (dev_ops->time == NULL || !balloon_stat_get(b, BALLOON_S_SWAP_IN, &in))
+        return;
+    now = dev_ops->time();
+    dt = now - b->thrash_ns;
+    if (b->thrash_ns != 0 && dt < (u64)BALLOON_THRASH_WINDOW_MS * 1000000ull)
+        return;
+    if (b->thrash_ns != 0 && in > b->thrash_seen && (in - b->thrash_seen) / 4096u * 1000000000ull / dt >= BALLOON_THRASH_PAGES_S)
+        b->thrash_until_ns = now + (u64)BALLOON_THRASH_HOLD_MS * 1000000ull;
+    b->thrash_seen = in;
+    b->thrash_ns = now;
+}
+
+static int balloon_thrashing(const struct dev_balloon *b)
+{
+    return b->thrash_until_ns != 0 && dev_ops->time != NULL && dev_ops->time() < b->thrash_until_ns;
+}
+
 /* The guest's guard: the headroom it keeps for itself, the larger of BALLOON_GUARD_MIN_BYTES and BALLOON_GUARD_PCT percent of MemTotal. */
 static u64 balloon_guard_bytes(u64 total)
 {
@@ -288,7 +320,7 @@ static u64 balloon_room_locked(const struct dev_balloon *b)
         room += spare < most ? spare : most;
     }
     room /= 4096u;
-    if (cap <= actual)
+    if (balloon_thrashing(b) || cap <= actual)
         return 0;
     return room < cap - actual ? room : cap - actual;
 }
@@ -360,6 +392,11 @@ static void balloon_pressure_locked(struct dev_balloon *b)
     }
     if (b->owner.floor != NULL)
         floor = b->owner.floor(b->owner.ctx);
+    if (balloon_thrashing(b)) {       /* starved or not: a thrashing guest gets back everything the GPU is not using */
+        if (cur > floor)
+            balloon_set_target_locked(b, (u32)floor);
+        return;
+    }
     if (hard || soft) {
         /* Mid-inflate the guest holds less than the target: start from what it holds. */
         const u32 basis = cur < actual ? cur : actual;
@@ -579,6 +616,7 @@ static int balloon_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
             b->stats = req;     /* held until the worker's tick or a target change asks for a refresh */
             b->stats_fresh = 1;
             b->stat_ns = dev_ops->time != NULL ? dev_ops->time() : 0;
+            balloon_thrash_note_locked(b);
             dev_ops->mutex_unlock(b->lock);
             balloon_signal(b);  /* the worker judges the guest's memory (guest pressure) */
         }
@@ -733,6 +771,12 @@ int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
         limit = starved ? ~0ull : balloon_raise_limit_locked(b);
         if (want > cur && want > limit)
             want = limit > cur ? limit : cur;
+        if (balloon_thrashing(b)) {   /* no more than the guest has already given up, starved or not */
+            const u32 actual = __atomic_load_n(&b->config[1], __ATOMIC_ACQUIRE);
+
+            if (want > actual)
+                want = actual;
+        }
         if (b->owner.floor != NULL)
             floor = b->owner.floor(b->owner.ctx);
         if (want < floor)

@@ -783,6 +783,34 @@ static void t_balloon_stale_stats(void)
  * The guest is short of memory (MemAvailable far under the guard): a plain raise is refused.  A starved raise is not (cap 60 %, no hold / ceiling / guard), and the target stays what was asked
  * however little the guest has: its driver reclaims to keep its headroom before it takes more.  Soft and hard pressure other than an OOM kill do not take the balloon back while it lasts,
  * an OOM kill does, and after BALLOON_STARVED_TICKS the protections are back. */
+/* ---- a thrashing guest: the GPU gets nothing more and everything not on loan goes back, starved or not ------------------------------------------------------- */
+static int s_target(struct drv *d, uint64_t want, uint32_t flags, uint32_t *effective);
+static void t_balloon_thrash(void)
+{
+    struct lkl_ctl_balloon_args q = { .size = sizeof(q), .cmd = LKL_BALLOON_QUERY };
+    struct drv d;
+    int posted = 0;
+    uint32_t eff = 0;
+
+    r_setup(&d);                                                  /* 512 pages held */
+    g_stats(&d, &posted, 4 * GIB, 2 * GIB, 0, 0, 0);
+    usleep(50000);
+    CHECK_EQ(s_target(&d, 512, LKL_BALLOON_F_STARVED, &eff), 0);
+    CHECK_EQ(eff, 512);
+    usleep(400000);                                               /* past BALLOON_THRASH_WINDOW_MS */
+    g_stats(&d, &posted, 4 * GIB, 2 * GIB, 4000 * 4096, 0, 0);    /* 4000 pages read back from swap in under half a second */
+    CHECK(g_wait_target(&d, 0, 1500));                            /* nothing is on loan: the whole balloon goes back though the GPU is starved */
+    mmio_w(&d, 0x104, 0);                                         /* the driver deflated */
+    CHECK_EQ(s_target(&d, 1024, LKL_BALLOON_F_STARVED, &eff), 0);
+    CHECK_EQ(eff, 0);                                             /* and a starved raise is refused */
+    CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &q), 0);
+    CHECK_EQ(q.room_pages, 0);
+    usleep(900000);                                               /* past BALLOON_THRASH_HOLD_MS with no swap-in */
+    CHECK_EQ(s_target(&d, 1024, LKL_BALLOON_F_STARVED, &eff), 0);
+    CHECK_EQ(eff, 1024);
+    end();
+}
+
 static int s_target(struct drv *d, uint64_t want, uint32_t flags, uint32_t *effective)
 {
     struct lkl_ctl_balloon_args a = { .size = sizeof(a), .cmd = LKL_BALLOON_TARGET, .flags = flags, .target_pages = want };
