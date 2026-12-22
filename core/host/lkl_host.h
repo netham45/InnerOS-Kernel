@@ -353,6 +353,8 @@ struct lkl_host_td_probe {
 int lkl_host_thread_probe(void *td, struct lkl_host_td_probe *o);
 /* The registered threads that are on a host CPU right now (td_state == 4): fills up to `max` entries, returns how many there were in total (may exceed max). */
 unsigned lkl_host_threads_running(struct lkl_host_td_probe *out, unsigned max);
+/* "ps5: lease-long-wait": the wait (wmesg / lock name, kernel frames) of a long lease owner that is not on a CPU (PS5 pf builds, core/target/ps5/ps5_hostwait.c). */
+void lkl_target_lease_wait_report(unsigned cpu, lkl_u64 owner);
 
 /* Thread priority policy hook: NULL (every tier) = no policy.  A target that has one installs it before any LKL kthread or endpoint runs (the PS5 INIT, LKL_PRI_ELEVATE != 0).  Called on the
  * thread itself: role LKL_PRI_ROLE_KTHREAD once at the start of every LKL kthread; LKL_PRI_ROLE_ENTRY at every endpoint entry that runs Linux (syscall / fault through vec_handle, before the

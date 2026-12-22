@@ -36,6 +36,8 @@ extern char __core_text_start[] LKL_HIDDEN, __core_data_end[] LKL_HIDDEN;      /
 #define HW_TOP        12u               /* entries printed per window */
 #define HW_TICK_NS    250000ull         /* sampler period while inside a window (the kernel's timed sleep may round it up: the total line reports the real one) */
 #define HW_IDLE_NS    1000000ull        /* between windows / recorder not armed */
+#define HW_LONG_MS    250u              /* a send to the renderer this old is reported */
+#define HW_LONG_POLL_NS 100000000ull    /* how often it is looked for between windows */
 #define HW_CPU_NONE   0xffu             /* td_oncpu NOCPU */
 #define HW_PRIORITY   767u
 
@@ -61,9 +63,10 @@ static struct {
     lkl_u64 tid;
     struct hw_env env;
     lkl_u32 windows;
+    lkl_u64 long_tsc;       /* when the last gpu-send-long line was printed */
 } hwt;
 
-static const char *const hw_op_name[LKL_HW_OPS] = { "none", "read", "write", "fsync" };
+static const char *const hw_op_name[LKL_HW_OPS] = { "none", "read", "write", "fsync", "gpusend" };
 static const char *const hw_state_name[HW_ST_COUNT] = { "run", "sleep", "lock", "inhib", "canrun", "runq", "inact", "other" };
 
 static inline int in_range(lkl_u64 a, lkl_u64 lo, lkl_u64 hi)
@@ -341,6 +344,47 @@ static void frame_str(const struct hw_env *e, lkl_u64 addr, char *dst, lkl_u32 n
     dst[len] = 0;
 }
 
+/* The frames of one sampled thread that the histogram would key on, as text offsets. */
+static void key_frames(const struct hw_env *e, const struct hw_sample *s, char f[HW_KEY_FRAMES][24])
+{
+    lkl_u32 j;
+
+    for (j = 0; j < HW_KEY_FRAMES; j++)
+        frame_str(e, HW_SKIP + j < s->nframes ? s->frame[HW_SKIP + j] : 0, f[j], 24);
+}
+
+void hw_long_send(const struct hw_env *e, lkl_u64 now_tsc, lkl_u64 *reported_tsc)
+{
+    unsigned i;
+
+    if (*reported_tsc && now_tsc - *reported_tsc < PF_TSC_KHZ * 1000ull)
+        return;
+    for (i = 0; i < LKL_HW_SLOTS; i++) {
+        const struct lkl_hw_slot *s = &lkl_hw_pub.slot[i];
+        struct hw_sample smp;
+        char f[HW_KEY_FRAMES][24];
+        lkl_u32 q1, op;
+        lkl_u64 td, tsc;
+
+        q1 = __atomic_load_n(&s->seq, __ATOMIC_ACQUIRE);
+        if (!(q1 & 1u))
+            continue;
+        td = __atomic_load_n(&s->td, __ATOMIC_RELAXED);
+        tsc = __atomic_load_n(&s->tsc, __ATOMIC_RELAXED);
+        op = __atomic_load_n(&s->op, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (q1 != __atomic_load_n(&s->seq, __ATOMIC_RELAXED) || op != LKL_HW_GPUSEND || td == 0 || now_tsc < tsc || now_tsc - tsc < PF_TSC_KHZ * (lkl_u64)HW_LONG_MS)
+            continue;
+        if (hw_read_thread(e, td, op, &smp) != HW_OK)
+            continue;                                   /* it ran while we looked: the next pass samples again */
+        key_frames(e, &smp, f);
+        lkl_printf("ps5: gpu-send-long ms=%llu state=%s wmesg=%s lock=%s f0=%s f1=%s f2=%s f3=%s f4=%s\n", LU((now_tsc - tsc) / PF_TSC_KHZ), hw_state_name[smp.state],
+                   smp.wmesg[0] ? smp.wmesg : "-", smp.lock[0] ? smp.lock : "-", f[0], f[1], f[2], f[3], f[4]);
+        *reported_tsc = now_tsc;
+        return;
+    }
+}
+
 static lkl_u64 tsc_ns(lkl_u64 tsc)
 {
     return (tsc / PF_TSC_KHZ) * 1000000ull + (tsc % PF_TSC_KHZ) * 1000000ull / PF_TSC_KHZ;
@@ -418,9 +462,9 @@ void hw_emit(const struct hw_env *e, lkl_u32 window, lkl_u32 ticks, lkl_u32 busy
             cov10 = (lkl_u32)(((lkl_u64)(hw.samples + rej) * tick_ns * 1000ull) / host_ns);
         lkl_printf("ps5: blk hostwait states run=%u sleep=%u lock=%u rej=%u td=%u stk=%u pcb=%u rip=%u race=%u full=%u lost=%llu\n", hw.state_n[HW_ST_RUN], hw.state_n[HW_ST_SLEEP],
                    hw.state_n[HW_ST_LOCK], rej, hw.rej[HW_REJ_TD] + hw.rej[HW_REJ_ONCPU], hw.rej[HW_REJ_STACK], hw.rej[HW_REJ_PCB], hw.rej[HW_REJ_RIP], hw.rej[HW_RACED], hw.full, LU(lost));
-        lkl_printf("ps5: blk hostwait total win=%u ticks=%u busy=%u samples=%u cov=%u.%u%% host_us=%llu tick_us=%llu calls=r:%llu/w:%llu/f:%llu us=r:%llu/w:%llu/f:%llu\n", window, ticks, busy,
-                   hw.samples, cov10 / 10u, cov10 % 10u, LU(host_ns / 1000ull), LU(tick_ns / 1000ull), LU(calls[LKL_HW_READ]), LU(calls[LKL_HW_WRITE]), LU(calls[LKL_HW_FSYNC]),
-                   LU(op_ns[LKL_HW_READ] / 1000ull), LU(op_ns[LKL_HW_WRITE] / 1000ull), LU(op_ns[LKL_HW_FSYNC] / 1000ull));
+        lkl_printf("ps5: blk hostwait total win=%u ticks=%u busy=%u samples=%u cov=%u.%u%% host_us=%llu tick_us=%llu calls=r:%llu/w:%llu/f:%llu/g:%llu us=r:%llu/w:%llu/f:%llu/g:%llu\n", window,
+                   ticks, busy, hw.samples, cov10 / 10u, cov10 % 10u, LU(host_ns / 1000ull), LU(tick_ns / 1000ull), LU(calls[LKL_HW_READ]), LU(calls[LKL_HW_WRITE]), LU(calls[LKL_HW_FSYNC]),
+                   LU(calls[LKL_HW_GPUSEND]), LU(op_ns[LKL_HW_READ] / 1000ull), LU(op_ns[LKL_HW_WRITE] / 1000ull), LU(op_ns[LKL_HW_FSYNC] / 1000ull), LU(op_ns[LKL_HW_GPUSEND] / 1000ull));
     }
 }
 
@@ -459,6 +503,30 @@ int hw_env_bind(struct hw_env *e, lkl_u64 text_base)
            e->o_pcb_rbp && e->o_pcb_rip && e->tds_running && e->tdi_sleeping && e->tdi_lock ? 0 : -1;
 }
 
+/* One line saying where a lease owner that is not on a CPU waits (core/entry/lease.c): the thread is pinned, so it cannot exit, and its stack cannot go, under the read. */
+static struct hw_env lease_env;
+static int lease_env_state;                 /* 0 not tried, 1 usable, -1 the firmware table lacks a field */
+
+void lkl_target_lease_wait_report(unsigned cpu, lkl_u64 owner)
+{
+    struct hw_sample s;
+    char f[HW_KEY_FRAMES][24];
+    void *proc;
+    unsigned why;
+
+    if (lease_env_state == 0)
+        lease_env_state = ps5_pri_text_base() != 0 && hw_env_bind(&lease_env, ps5_pri_text_base()) == 0 ? 1 : -1;
+    if (lease_env_state < 0 || (proc = lkl_host_thread_pin((void *)(unsigned long)owner)) == 0)
+        return;
+    why = hw_read_thread(&lease_env, owner, LKL_HW_NONE, &s);
+    lkl_host_thread_unpin(proc);
+    if (why != HW_OK)
+        return;                             /* it ran while we looked, or has no readable stack: the next report samples again */
+    key_frames(&lease_env, &s, f);
+    lkl_printf("ps5: lease-long-wait cpu=%u owner=%llx state=%s wmesg=%s lock=%s f0=%s f1=%s f2=%s f3=%s f4=%s\n", cpu, LU(owner), hw_state_name[s.state],
+               s.wmesg[0] ? s.wmesg : "-", s.lock[0] ? s.lock : "-", f[0], f[1], f[2], f[3], f[4]);
+}
+
 /* A window counts the host calls that finished inside it (counted at leave, with their time, so calls and host time always cover the same set). */
 static void pub_counters_reset(void)
 {
@@ -490,6 +558,8 @@ static void hw_thread(void *unused)
             lkl_u64 delay = (PF_PERIOD_TSC - phase) * 1000000ull / PF_TSC_KHZ;
 
             wait_ns = delay > HW_IDLE_NS ? delay : HW_IDLE_NS;
+            if (wait_ns > HW_LONG_POLL_NS)
+                wait_ns = HW_LONG_POLL_NS;
         } else {
             wait_ns = active ? HW_TICK_NS : HW_IDLE_NS;
         }
@@ -498,6 +568,7 @@ static void hw_thread(void *unused)
             break;
         if (lkl_ld32(&lkl_keep.state) != LKL_STATE_RUNNING)
             continue;
+        hw_long_send(&hwt.env, __builtin_ia32_rdtsc(), &hwt.long_tsc);
         now = lkl_pf_now_ns();
         on = lkl_pf_on(now);
         if (on) {

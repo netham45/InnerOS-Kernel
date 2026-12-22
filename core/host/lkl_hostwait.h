@@ -12,7 +12,7 @@
 #include "lkl_target.h"
 #include "lkl_core_abi.h"
 
-enum { LKL_HW_NONE, LKL_HW_READ, LKL_HW_WRITE, LKL_HW_FSYNC, LKL_HW_OPS };
+enum { LKL_HW_NONE, LKL_HW_READ, LKL_HW_WRITE, LKL_HW_FSYNC, LKL_HW_GPUSEND, LKL_HW_OPS };   /* GPUSEND: the gpu worker's send to the renderer */
 
 #if LKL_TARGET_PF
 

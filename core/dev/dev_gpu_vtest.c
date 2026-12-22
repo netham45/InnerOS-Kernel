@@ -11,6 +11,7 @@
 #include "dev_gpu.h"
 #include "lkl_ft.h"
 #include "lkl_mw.h"
+#include "lkl_hostwait.h"
 
 #define KB (dev_kabi)
 
@@ -232,8 +233,11 @@ vt_send_some(struct vt_conn *c, const void *buf, u32 len, u32 *sent, int flags)
     struct fb_msghdr mh = { .iov = &iov, .iovlen = 1 };
     void *td = dev_curthread();
     GPU_PF_VAR(pf_t, c->pf_op ? gpu_pf_stamp() : 0);
+    const int hw = lkl_hw_enter(LKL_HW_GPUSEND, td);     /* a send that stops half way through a request is reported with the wait it is in (gpu-send-long) */
     int e = DK(kern_sendit)(td, c->fd, &mh, GB_MSG_NOSIGNAL | flags, NULL, (int)KB->k_UIO_SYSSPACE);
     long n;
+
+    lkl_hw_leave(hw);
 
     if (e == 0) {
         n = td_rv0(td);

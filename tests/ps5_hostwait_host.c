@@ -355,6 +355,52 @@ static void test_race(void)
     printf("race stress: ok=%u raced=%u\n", ok, raced);
 }
 
+/* ---- the two records of a wait that went long ---- */
+static void *pinned_owner;
+static int pins, unpins;
+void *lkl_host_thread_pin(void *td) { pins++; pinned_owner = td; return (void *)1; }
+void lkl_host_thread_unpin(void *proc) { (void)proc; unpins++; }
+static int has_line(const char *needle);
+static void test_long_waits(void)
+{
+    unsigned char *td = new_td(25, 1, 2, 4, RET4);       /* asleep on vmwait */
+    const lkl_u64 ms = PF_TSC_KHZ;
+    lkl_u64 reported = 0, now;
+    int slot, blk;
+
+    memset(&lkl_hw_pub, 0, sizeof(lkl_hw_pub));
+    lkl_hw_pub.on = 1;
+    slot = lkl_hw_enter(LKL_HW_GPUSEND, td);
+    blk = lkl_hw_enter(LKL_HW_READ, new_td(26, 1, 2, 4, RET4));
+    now = lkl_hw_pub.slot[slot].tsc;
+    ring_clear();
+    hw_long_send(&env, now + 100 * ms, &reported);
+    CHECK(ring_lines == 0);                                 /* a send this young is normal */
+    hw_long_send(&env, now + 3300 * ms, &reported);
+    printf("%s", ring);
+    CHECK(ring_lines == 1 && has_line("ps5: gpu-send-long ms=3300 state=sleep wmesg=vmwait lock=- f0=+0x210 f1=+0x330 f2=+0x450 f3=+0x570 f4=-\n"));
+    hw_long_send(&env, now + 3400 * ms, &reported);
+    CHECK(ring_lines == 1);                                 /* at most one a second */
+    hw_long_send(&env, now + 4400 * ms, &reported);
+    CHECK(ring_lines == 2);
+    lkl_hw_leave(slot);
+    lkl_hw_leave(blk);                                      /* a long blk call alone is the histogram's business */
+    blk = lkl_hw_enter(LKL_HW_READ, td);
+    hw_long_send(&env, now + 100000 * ms, &reported);
+    CHECK(ring_lines == 2);
+    lkl_hw_leave(blk);
+
+    ring_clear();
+    lease_env = env;                                        /* the fake kernel's ranges instead of the bound ones */
+    lease_env_state = 1;
+    lkl_target_lease_wait_report(3, (lkl_u64)(unsigned long)td);
+    printf("%s", ring);
+    CHECK(pins == 1 && unpins == 1 && pinned_owner == (void *)td);
+    CHECK(ring_lines == 1 && has_line("ps5: lease-long-wait cpu=3 owner="));
+    CHECK(has_line(" state=sleep wmesg=vmwait lock=- f0=+0x210 f1=+0x330 f2=+0x450 f3=+0x570 f4=-\n"));
+    memset(&lkl_hw_pub, 0, sizeof(lkl_hw_pub));
+}
+
 /* ---- histogram and lines ---- */
 static void feed(unsigned char *td, unsigned n, unsigned op)
 {
@@ -396,7 +442,7 @@ static void test_histogram(void)
     CHECK(has_line("op=write state=run wmesg=- lock=- wchan=- f0=- f1=- f2=- f3=- f4=- n=1 pct=8.3 inh=0 cpu=6\n"));
     CHECK(has_line("op=read state=lock wmesg=- lock=bfs_node wchan=0xfffff800deadb000 f0=+0x210 f1=+0x330 f2=+0x450 f3=+0x570 f4=- n=1 pct=8.3 inh=8 cpu=-1\n"));
     CHECK(has_line("ps5: blk hostwait states run=3 sleep=8 lock=1 rej=0 td=0 stk=0 pcb=0 rip=0 race=0 full=0 lost=0\n"));
-    CHECK(has_line("ps5: blk hostwait total win=7 ticks=40 busy=12 samples=12 cov=100.0% host_us=3000 tick_us=250 calls=r:1/w:11/f:0 us=r:0/w:3000/f:0\n"));
+    CHECK(has_line("ps5: blk hostwait total win=7 ticks=40 busy=12 samples=12 cov=100.0% host_us=3000 tick_us=250 calls=r:1/w:11/f:0/g:0 us=r:0/w:3000/f:0/g:0\n"));
     CHECK(ring_lines == 7);
     CHECK(lkl_hw_pub.calls[LKL_HW_WRITE] == 0 && lkl_hw_pub.host_tsc[LKL_HW_WRITE] == 0);       /* the window's publish counters were consumed */
 
@@ -607,6 +653,7 @@ int main(void)
     test_rodata_names();
     test_race();
     test_histogram();
+    test_long_waits();
     test_publish();
     test_thread();
     test_start_stop();

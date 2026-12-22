@@ -221,6 +221,8 @@ static void lease_diag_sample(unsigned int cpu, const struct k_peek *p)
                (unsigned long long)(d->blocked_ns / 1000000ull),
                (unsigned long long)(unknown / 1000000ull));
     lease_diag_sched(cpu, p->owner, now);
+    if (state != (int)LKL_TARGET_TDS_RUNNING)
+        lkl_target_lease_wait_report(cpu, p->owner);
     d->pid = p->cur_pid;
     if (d->stack_requested || d->stack_reported)
         return;

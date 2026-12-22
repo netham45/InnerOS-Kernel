@@ -47,6 +47,14 @@ lkl_u64 lkl_cpu_carrier_passes(unsigned int cpu) { (void)cpu; return passes; }
 int lkl_host_thread_runstate(void *td) { (void)td; return native_state; }
 static int probe_gone;
 static unsigned running_n = 2, running_calls;
+static unsigned wait_reports;
+static lkl_u64 wait_report_owner;
+void lkl_target_lease_wait_report(unsigned cpu, lkl_u64 owner)
+{
+    (void)cpu;
+    wait_reports++;
+    wait_report_owner = owner;
+}
 int lkl_host_thread_probe(void *td, struct lkl_host_td_probe *o)
 {
     (void)td;
@@ -127,6 +135,8 @@ static void reset(void)
     native_state = 4;
     snapshot_busy = request_busy = pending_request = 0;
     requests = cancellations = 0;
+    wait_reports = 0;
+    wait_report_owner = 0;
 }
 static void sample(struct k_peek p, lkl_u64 delta_ns)
 {
@@ -149,6 +159,7 @@ int main(void)
     CHECK(strstr(output, "held_ms=300 pass=7 st=4") != NULL);
     CHECK(strstr(output, "on_ms=20 desched_ms=0 blocked_ms=0") != NULL);
     CHECK(occurrences("lease-long-stack") == 0);
+    CHECK(wait_reports == 0);                               /* a running owner has no wait to name */
     /* The scheduler view: the owner's fields and the running threads (once per 2 s). */
     CHECK(occurrences("ps5: lease-long-sched cpu=3 owner=55 st=3 oncpu=255 sel=7 pri=746 base=746 cls=2 user=746 htid=4242 ownerthread\n") == 1);
     CHECK(occurrences("ps5: lease-long-running n=2 shown=2\n") == 1);
@@ -195,6 +206,7 @@ int main(void)
     sample(holder(0x77, 100), 0);
     sample(holder(0x77, 300), 10000000);
     CHECK(strstr(output, "on_ms=0 desched_ms=0 blocked_ms=10") != NULL);
+    CHECK(wait_reports == 1 && wait_report_owner == 0x77); /* the blocked owner's wait is asked for with the long-hold report */
 
     reset();
     sample(holder(0x88, 100), 0);

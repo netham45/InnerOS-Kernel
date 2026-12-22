@@ -82,6 +82,8 @@ void hw_window_reset(void);
 unsigned hw_scan(const struct hw_env *env);
 /* Resolves the registry offsets and state values, the kernel text range and the core range into env; nonzero when the firmware table lacks a field a sample needs. */
 int hw_env_bind(struct hw_env *env, lkl_u64 text_base);
+/* The gpu worker's send to the renderer (LKL_HW_GPUSEND) older than 250 ms: the wait it is in, at most one line a second.  The sampler looks in and between windows. */
+void hw_long_send(const struct hw_env *env, lkl_u64 now_tsc, lkl_u64 *reported_tsc);
 /* The sampler thread (core BOOT pf=core_hostwait; boot.c starts it after the profile sampler and stops it in teardown). */
 int lkl_target_hostwait_start(void);
 int lkl_target_hostwait_stop(void);
