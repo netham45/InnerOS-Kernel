@@ -1465,6 +1465,28 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     cmdline[n++] = 'm'; cmdline[n++] = 'e'; cmdline[n++] = 'm'; cmdline[n++] = '=';
     n += put_u64(cmdline + n, bargs.ram_bytes / 1024);
     cmdline[n++] = 'K'; cmdline[n++] = ' ';
+    {
+        /* A guest that lends memory to the GPU (virtio-balloon) lends whole 2 MiB blocks of a movable zone, as large as the most the balloon may hold (dev_balloon.c
+         * BALLOON_MAX_PCT_STARVED): everything else in that zone can be moved, so a block can still be made after hours of use. */
+        int lends = 0;
+#if LKL_TARGET_RAM_DONATION
+        lends = ps5_ram_balloon_available();
+#elif LKL_CORE_TEST
+        static const char opt[] = "lkl_balloon_test=";
+        unsigned k;
+
+        for (k = 0; ucmd[k] && !lends; k++)
+            lends = (k == 0 || ucmd[k - 1] == ' ' || ucmd[k - 1] == '\t') && lkl_equal(ucmd + k, opt, sizeof(opt) - 1);
+#endif
+        if (lends) {
+            static const char mc[] = "movablecore=";
+
+            lkl_copy(cmdline + n, mc, sizeof(mc) - 1);
+            n += sizeof(mc) - 1;
+            n += put_u64(cmdline + n, bargs.ram_bytes / 1024 * 3 / 5);
+            cmdline[n++] = 'K'; cmdline[n++] = ' ';
+        }
+    }
 #if LKL_TARGET_FIXED_CPU_SET
     boot_vcpus = LKL_TARGET_PS5_CPU_COUNT(bargs.flags & LKL_BOOT_F_PS5_CPUS_ALL);
 #ifdef LKL_SMP

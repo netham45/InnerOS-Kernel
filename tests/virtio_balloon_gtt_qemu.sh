@@ -24,13 +24,15 @@ if [ ! -f linux/Makefile ]; then
 fi
 cp "$ROOT/kernel/drivers/virtio/virtio_balloon.c" linux/drivers/virtio/virtio_balloon.c
 [ -n "${GTT_MUTANT_SED:-}" ] && sed -i "$GTT_MUTANT_SED" linux/drivers/virtio/virtio_balloon.c
+# The overlay's mm/page_io.c counts the swap disk's reads for the driver's vendor statistic; the stock tree gets the bare counter.
+grep -q lkl_disk_swapin_pages linux/mm/page_io.c || printf 'atomic_long_t lkl_disk_swapin_pages;\n' >> linux/mm/page_io.c
 (cd linux && patch -p1 -N < "$HERE/virtio_balloon_gtt_qemu/gtt-test.patch")
 cd linux
 [ -f ../build-gtt/.config ] || {
 	mkdir -p ../build-gtt
 	make O=../build-gtt ARCH=x86_64 defconfig
 	scripts/config --file ../build-gtt/.config -e DEBUG_KERNEL -e PROVE_LOCKING -e LOCKDEP -e DEBUG_ATOMIC_SLEEP -e DEBUG_MUTEXES -e DEBUG_SPINLOCK -e DEBUG_LOCK_ALLOC \
-		-e VIRTIO_PCI -e VIRTIO_BALLOON -e VIRTIO_BLK -e BLOCK -e SWAP -e BLK_DEV_INITRD -e DEVTMPFS -e DEVTMPFS_MOUNT -e SERIAL_8250 -e SERIAL_8250_CONSOLE \
+		-e MEMCG -e VIRTIO_PCI -e VIRTIO_BALLOON -e VIRTIO_BLK -e BLOCK -e SWAP -e BLK_DEV_INITRD -e DEVTMPFS -e DEVTMPFS_MOUNT -e SERIAL_8250 -e SERIAL_8250_CONSOLE \
 		-e DEBUG_PAGEALLOC -e PAGE_POISONING -d BALLOON_COMPACTION -d RUST -d MODULES -d DEBUG_INFO_BTF -d DEBUG_INFO_DWARF5 -e DEBUG_INFO_NONE -d WERROR
 	make O=../build-gtt ARCH=x86_64 olddefconfig
 }

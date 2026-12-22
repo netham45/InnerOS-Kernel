@@ -15,7 +15,7 @@ sock = swap + ".qmp"
 if os.path.exists(sock):
     os.unlink(sock)
 qemu = subprocess.Popen(["qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-m", f"{ram_mib}M", "-smp", "4", "-kernel", kernel, "-initrd", initrd, "-append",
-                         f"console=ttyS0 panic=-1 loglevel=4 init=/init virtio_balloon.gtt={gtt}", "-nographic", "-no-reboot",
+                         f"console=ttyS0 panic=-1 loglevel=4 init=/init virtio_balloon.gtt={gtt} {f'movablecore={ram_mib * 3 // 5}M' if gtt != '0' else ''}", "-nographic", "-no-reboot",
                          "-drive", f"file={swap},if=virtio,format=raw,cache=unsafe", "-device", "virtio-balloon-pci", "-qmp", f"unix:{sock},server,nowait"],
                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
 lines, lock = [], threading.Lock()

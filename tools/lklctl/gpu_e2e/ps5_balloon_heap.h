@@ -97,6 +97,38 @@ ps5_balloon_take_run(const struct ps5_balloon_ops *ops, struct ps5_balloon_group
     return 0;
 }
 
+/* A buffer's groups taken 2 MiB at a time: each full block is one run entry (one GET_RUN, one SDK mapping, one kernel record), the rest and every block the balloon has no
+ * run for are single groups.  `groups` has room for `need` entries; *entries and *taken (groups) count what was taken, also on failure (it must be retired). */
+#define PS5_BALLOON_BLOCK_GROUPS 128u
+static inline int
+ps5_balloon_take_blocks(const struct ps5_balloon_ops *ops, struct ps5_balloon_group *groups, uint32_t need, void *base, uint32_t *entries, uint32_t *taken)
+{
+    bool runs = ops->take_run && ops->put_run;
+    *entries = 0;
+    *taken = 0;
+    while (*taken < need) {
+        struct ps5_balloon_group *group = &groups[*entries];
+        uint8_t *at = (uint8_t *)base + (uint64_t)*taken * PS5_BALLOON_GROUP_BYTES;
+        if (runs && need - *taken >= PS5_BALLOON_BLOCK_GROUPS) {
+            const int rc = ps5_balloon_take_run(ops, group, PS5_BALLOON_BLOCK_GROUPS, at);
+            if (group->taken) {
+                ++*entries;
+                *taken += PS5_BALLOON_BLOCK_GROUPS;
+                if (rc) return rc;
+            } else {
+                runs = false;
+            }
+            continue;
+        }
+        uint32_t one = 0;
+        const int rc = ps5_balloon_take_many(ops, group, 1, at, &one);
+        *entries += one;
+        *taken += one;
+        if (rc) return rc;
+    }
+    return 0;
+}
+
 /* Map every taken group; a run whose SDK offsets are consecutive is mapped with one call.  No GPU work can be submitted until the entire buffer is mapped.  A
  * failed map leaves the groups before it mapped and every group's ownership token, so the rollback can retry a failed unmap/PUT. */
 static inline int

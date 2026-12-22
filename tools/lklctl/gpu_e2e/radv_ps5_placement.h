@@ -4,8 +4,9 @@
  * Pure functions of their inputs (no console call, no Mesa include) so deps/mesa/tests/radv-balloon-place.c runs the real order and the real wait against a
  * model of the pool, the guest, the core's balloon and gpud's policy.
  *
- * Order (radv_ps5_memory_alloc_bo): the direct pool; then, for a buffer the GPU reaches page by page, scattered direct pieces; then the guest's balloon (a chain of
- * 16 KiB lent groups, or ONE run for a buffer the renderer may export); then the flexible spill (VRAM -> GTT, amdgpu's overflow).  The balloon is a standing reserve
+ * Order (radv_ps5_memory_alloc_bo): the direct pool; then, for a buffer the GPU reaches page by page, scattered direct pieces; then what the guest's balloon holds
+ * ready (a chain of 16 KiB lent groups, or ONE run for a buffer the renderer may export); then the flexible spill (VRAM -> GTT, amdgpu's overflow); and only then
+ * a wait for the balloon: no buffer waits on the guest while flexible memory could take it.  The balloon is a standing reserve
  * that gpud's policy keeps inflated (ps5_balloon_policy.h); an allocation used to take what was ready at that moment and nothing else, and the buffer that found the
  * reserve empty (the guest had held nothing for minutes: a pool that ran dry with a thrashing guest, BL4's first frame) died with the game.  It now waits for the
  * balloon, bounded: the demand is recorded the moment the reserve is short (the policy raises the target on its next tick, 250 ms), and the allocation keeps asking
@@ -25,7 +26,7 @@ enum radv_ps5_placed { RADV_PS5_PLACED_NONE = 0, RADV_PS5_PLACED_SCATTER, RADV_P
 struct radv_ps5_fallback_ops {
    void *ctx;
    bool (*scatter)(void *ctx);
-   bool (*balloon)(void *ctx);
+   bool (*balloon)(void *ctx, bool wait);   /* wait false: only what is ready now, recording no demand */
    bool (*spill)(void *ctx);
 };
 
@@ -34,9 +35,11 @@ radv_ps5_place_fallbacks(const struct radv_ps5_fallback_ops *ops, bool try_scatt
 {
    if (try_scatter && ops->scatter(ops->ctx))
       return RADV_PS5_PLACED_SCATTER;
-   if (try_balloon && ops->balloon(ops->ctx))
+   if (try_balloon && ops->balloon(ops->ctx, false))
       return RADV_PS5_PLACED_BALLOON;
-   return ops->spill(ops->ctx) ? RADV_PS5_PLACED_SPILL : RADV_PS5_PLACED_NONE;
+   if (ops->spill(ops->ctx))
+      return RADV_PS5_PLACED_SPILL;
+   return try_balloon && ops->balloon(ops->ctx, true) ? RADV_PS5_PLACED_BALLOON : RADV_PS5_PLACED_NONE;
 }
 
 /* ---- the flexible spill ---- */
@@ -55,11 +58,11 @@ radv_ps5_spill_fits(uint64_t bytes, uint64_t flexible_available)
 
 /* ---- the wait ---- */
 
-/* A buffer waits for as long as the guest keeps inflating (a guest that swaps to make room delivers 18 MiB/s and more: 1 GiB takes a minute), and gives up when
- * it stops.  The maximum is a backstop; PS5WL_BALLOON_WAIT_MS overrides it (0 = do not wait). */
-#define RADV_PS5_BALLOON_WAIT_MAX_MS 120000u
+/* A buffer waits while the guest keeps inflating, gives up when it stops, and never waits longer than the maximum: an allocation that fails lets the title drop a
+ * quality level, one that waits half a minute is a frozen game.  PS5WL_BALLOON_WAIT_MS overrides it (0 = do not wait). */
+#define RADV_PS5_BALLOON_WAIT_MAX_MS 10000u
 #define RADV_PS5_BALLOON_WAIT_ASK_MS 600u    /* the policy's tick is 250 ms: until the core has had a tick or two to answer, a short reserve is not a refusal */
-#define RADV_PS5_BALLOON_WAIT_STALL_MS 20000u /* the guest held no more than before for this long: it is not inflating.  A guest that swaps to inflate moves in bursts: one reclaim call blocked 7.9 s behind swap writeback in the VM test */
+#define RADV_PS5_BALLOON_WAIT_STALL_MS 4000u /* the guest held no more than before for this long: it is not inflating */
 #define RADV_PS5_BALLOON_WAIT_POLL_US 10000u
 
 enum radv_ps5_balloon_wait_verdict { RADV_PS5_BALLOON_WAIT_GO = 0, RADV_PS5_BALLOON_WAIT_SLEEP, RADV_PS5_BALLOON_WAIT_GIVE_UP };

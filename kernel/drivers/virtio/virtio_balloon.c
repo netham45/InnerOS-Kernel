@@ -43,11 +43,11 @@ extern atomic_long_t lkl_disk_swapin_pages;	/* mm/page_io.c */
 #define LKL_BALLOON_BLOCK_PAGES		(1u << LKL_BALLOON_BLOCK_ORDER)
 /* LKL / PS5: GPU memory from guest RAM, the way amdgpu's GTT is system RAM (docs/PS5_GPU_BALLOON.md, "GTT mode").  The host offers this when the pages it asks for are the GPU's working memory,
  * not a reserve the guest may refuse: (1) the allocations RECLAIM (__GFP_RETRY_MAYFAIL: page cache dropped, anonymous memory swapped out, no OOM kill, no reserves) instead of giving up after one
- * pass (__GFP_NORETRY), which in a swap-bound guest inflated a few pages per 200 ms; (2) the pages come in aligned 16 KiB groups (the SDK's map unit) so every inflated page completes a group; (3)
+ * pass (__GFP_NORETRY), which in a swap-bound guest inflated a few pages per 200 ms; (2) the pages come only in whole 2 MiB blocks of the movable zone: the GPU maps a block with one call and one
+ * kernel record, the loans pin nothing but whole pageblocks (16 KiB groups pinned all over the guest left it no order-3 block and the OOM killer took Steam), and every other page of that zone can be
+ * moved to make a block; (3)
  * the pages stay counted in the guest's RAM (they are in use, as a GPU driver's pinned buffers are): MemFree and MemAvailable fall, MemTotal does not. */
 #define VIRTIO_BALLOON_F_LKL_GTT	21
-#define LKL_BALLOON_GROUP_ORDER		2
-#define LKL_BALLOON_GROUP_PAGES		(1u << LKL_BALLOON_GROUP_ORDER)
 /* LKL / PS5: a deflate carries a second, device-writable buffer: a bitmap over the request's PFNs in which the host names the pages it has lent to the GPU.  Those stay in the balloon (put back at
  * the old end of the list, so the next deflate takes others) and the rest are released: a loan never blocks a deflate.  The host requires the feature. */
 #define VIRTIO_BALLOON_F_LKL_KEEP	22
@@ -358,9 +358,25 @@ static unsigned int fill_balloon(struct virtio_balloon *vb, size_t num)
 	if (vb->gtt)
 		reclaimed = lkl_gtt_reclaim(vb, num);
 
+	/* GTT mode: whole 2 MiB blocks, reclaiming and compacting when the guest is short or fragmented, while it keeps its headroom (lkl_gtt_headroom).  A block that cannot be had ends
+	 * the inflation for this round (the host keeps the target, the guest reclaims before the next one). */
+	while (vb->gtt && VIRTIO_BALLOON_PAGES_PER_PAGE == 1 &&
+	       num_pfns < num && vb->pfn_max - num_pfns >= LKL_BALLOON_BLOCK_PAGES &&
+	       lkl_gtt_headroom(vb, LKL_BALLOON_BLOCK_PAGES)) {
+		struct page *block = alloc_pages(GFP_HIGHUSER_MOVABLE | __GFP_NOMEMALLOC | __GFP_NOWARN | __GFP_RETRY_MAYFAIL, LKL_BALLOON_BLOCK_ORDER);
+		unsigned int i;
+
+		if (!block)
+			break;
+		split_page(block, LKL_BALLOON_BLOCK_ORDER);
+		for (i = 0; i < LKL_BALLOON_BLOCK_PAGES; i++)
+			balloon_page_push(&pages, block + i);
+		num_pfns += LKL_BALLOON_BLOCK_PAGES;
+	}
+
 	/* Whole 2 MiB blocks first (F_LKL_RUNS): the host lends them to the renderer as one contiguous range.  A failure (guest memory is fragmented or
 	 * tight) falls back to single pages and is not retried for a second; the allocation never reclaims hard (NORETRY) and never dips into reserves. */
-	while (virtio_has_feature(vb->vdev, VIRTIO_BALLOON_F_LKL_RUNS) &&
+	while (!vb->gtt && virtio_has_feature(vb->vdev, VIRTIO_BALLOON_F_LKL_RUNS) &&
 	       VIRTIO_BALLOON_PAGES_PER_PAGE == 1 &&
 	       num - num_pfns >= LKL_BALLOON_BLOCK_PAGES &&
 	       lkl_gtt_headroom(vb, LKL_BALLOON_BLOCK_PAGES) &&
@@ -378,31 +394,9 @@ static unsigned int fill_balloon(struct virtio_balloon *vb, size_t num)
 		num_pfns += LKL_BALLOON_BLOCK_PAGES;
 	}
 
-	/* GTT mode: aligned 16 KiB groups, reclaiming (swap, page cache) when memory is short, while the guest keeps its headroom (lkl_gtt_headroom).  Only the remainder under a group (at most 3 pages) is taken
-	 * as single pages below; a group that cannot be had ends the inflation for this round (the host keeps the target, the guest reclaims before the next one). */
-	while (vb->gtt && VIRTIO_BALLOON_PAGES_PER_PAGE == 1 &&
-	       num - num_pfns >= LKL_BALLOON_GROUP_PAGES &&
-	       lkl_gtt_headroom(vb, LKL_BALLOON_GROUP_PAGES)) {
-		struct page *group = alloc_pages(LKL_BALLOON_GFP | __GFP_RETRY_MAYFAIL, LKL_BALLOON_GROUP_ORDER);
-		unsigned int i;
-
-		if (!group)
-			break;
-		split_page(group, LKL_BALLOON_GROUP_ORDER);
-		for (i = 0; i < LKL_BALLOON_GROUP_PAGES; i++)
-			balloon_page_push(&pages, group + i);
-		num_pfns += LKL_BALLOON_GROUP_PAGES;
-	}
-
-	for (; num_pfns < num;
+	for (; !vb->gtt && num_pfns < num;
 	     num_pfns += VIRTIO_BALLOON_PAGES_PER_PAGE) {
-		struct page *page;
-
-		/* A whole group was wanted and not had (no headroom, or no free 16 KiB block after reclaim and compaction: the guest is fragmented).  Single pages here would be pinned one by
-		 * one across the guest's free blocks and leave it with nothing above order 1 (the SotTR OOM): the inflation waits for the guest instead. */
-		if (vb->gtt && (num - num_pfns >= LKL_BALLOON_GROUP_PAGES || !lkl_gtt_headroom(vb, 1)))
-			break;
-		page = vb->gtt ? alloc_page(LKL_BALLOON_GFP | __GFP_RETRY_MAYFAIL) : balloon_page_alloc();
+		page = balloon_page_alloc();
 
 		if (!page) {
 			dev_info_ratelimited(&vb->vdev->dev,
@@ -661,6 +655,8 @@ static inline s64 towards_target(struct virtio_balloon *vb)
 	 * balloon endlessly.
 	 */
 	target = ALIGN(num_pages, VIRTIO_BALLOON_PAGES_PER_PAGE);
+	if (vb->gtt)		/* inflation is in whole blocks: rounding the target up keeps a block's surplus from being given straight back */
+		target = ALIGN(target, LKL_BALLOON_BLOCK_PAGES);
 	return target - vb->num_pages;
 }
 
@@ -1164,6 +1160,8 @@ static int virtballoon_probe(struct virtio_device *vdev)
 	vb->vdev = vdev;
 	vb->pfn_max = virtio_has_feature(vdev, VIRTIO_BALLOON_F_LKL_RUNS) ? VIRTIO_BALLOON_ARRAY_PFNS_MAX : 256;
 	vb->gtt = virtio_has_feature(vdev, VIRTIO_BALLOON_F_LKL_GTT);
+	if (vb->gtt)		/* a request carries whole 2 MiB blocks */
+		vb->pfn_max = VIRTIO_BALLOON_ARRAY_PFNS_MAX;
 	vb->gtt_wait_ms = LKL_GTT_WAIT_MIN_MS;
 	ratelimit_state_init(&vb->gtt_log, 10 * HZ, 1);
 	ratelimit_set_flags(&vb->gtt_log, RATELIMIT_MSG_ON_RELEASE);

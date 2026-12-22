@@ -217,7 +217,31 @@ static int ops_put(void *opaque, uint64_t guest_off, uint64_t epoch)
     return e2e_ctl(PS5_BALLOON_CTL_OP, &a);
 }
 
-static const struct ps5_balloon_ops BALLOON_OPS = {.take = ops_take, .map = ops_map, .unmap = ops_unmap, .put = ops_put};
+static int ops_take_run(void *opaque, struct ps5_balloon_group *group, uint32_t groups)
+{
+    struct ps5_balloon_ctl a = {.size = sizeof(a), .cmd = PS5_BALLOON_GET_RUN, .target_pages = groups, .guest_off = UINT64_MAX};
+    int rc;
+
+    (void)opaque;
+    rc = e2e_ctl(PS5_BALLOON_CTL_OP, &a);
+    if (rc == 0) {
+        group->guest_off = a.guest_off;
+        group->epoch = a.epoch;
+        group->sdk_offset = a.sdk_offset;
+        group->pa = a.pa;
+    }
+    return rc ? -rc : 0;
+}
+
+static int ops_put_run(void *opaque, uint64_t guest_off, uint32_t groups, uint64_t epoch)
+{
+    struct ps5_balloon_ctl a = {.size = sizeof(a), .cmd = PS5_BALLOON_PUT_RUN, .target_pages = groups, .guest_off = guest_off, .epoch = epoch};
+
+    (void)opaque;
+    return e2e_ctl(PS5_BALLOON_CTL_OP, &a);
+}
+
+static const struct ps5_balloon_ops BALLOON_OPS = {.take = ops_take, .map = ops_map, .unmap = ops_unmap, .put = ops_put, .take_run = ops_take_run, .put_run = ops_put_run};
 
 static bool wait_query(void *ctx, uint64_t *held, uint64_t *target)
 {
@@ -268,7 +292,7 @@ static bool fb_balloon(void *ctx, bool wait)
         .query = wait_query, .runs = wait_runs, .lent = wait_lent, .now_ms = wait_now, .sleep_us = wait_sleep, .demand = wait_demand, .settle = wait_settle,
         .note = wait_note, .lock = wait_lock, .unlock = wait_unlock};
     const uint64_t groups_needed = ps5_balloon_group_count(bo->bytes);
-    uint32_t taken = 0;
+    uint32_t taken = 0, need = 0;
     int rc;
 
     if (!radv_ps5_balloon_wait_claim(wait ? &wait_ops : &ready_ops, groups_needed * PS5_BALLOON_GROUP_BYTES, false, wait ? E.wait_ms : 0))
@@ -279,11 +303,16 @@ static bool fb_balloon(void *ctx, bool wait)
         wait_unlock(NULL);
         return false;
     }
-    rc = ps5_balloon_take_many(&BALLOON_OPS, bo->groups, bo->count, (void *)(uintptr_t)0x100000000ull, &taken);
+    {
+        uint32_t entries = 0;
+        rc = ps5_balloon_take_blocks(&BALLOON_OPS, bo->groups, bo->count, (void *)(uintptr_t)0x100000000ull, &entries, &taken);
+        need = bo->count;
+        bo->count = entries;
+    }
     atomic_fetch_add(&E.lent_bytes, (uint64_t)taken * PS5_BALLOON_GROUP_BYTES);
     wait_unlock(NULL);
-    if (rc && taken < bo->count)
-        atomic_fetch_add(&E.starved_bytes, (uint64_t)(bo->count - taken) * PS5_BALLOON_GROUP_BYTES);
+    if (rc && taken < need)
+        atomic_fetch_add(&E.starved_bytes, (uint64_t)(need - taken) * PS5_BALLOON_GROUP_BYTES);
     if (!rc)
         rc = ps5_balloon_map_many(&BALLOON_OPS, bo->groups, bo->count);
     if (rc) {
@@ -334,7 +363,7 @@ static void bo_free(struct e2e_bo *bo)
         if (rc)
             e2e_row("retire-failed", "\"rc\":%d", rc);
         else
-            atomic_fetch_sub(&E.lent_bytes, (uint64_t)bo->count * PS5_BALLOON_GROUP_BYTES);
+            atomic_fetch_sub(&E.lent_bytes, ps5_balloon_group_count(bo->bytes) * (uint64_t)PS5_BALLOON_GROUP_BYTES);
         free(bo->groups);
         bo->groups = NULL;
     }
