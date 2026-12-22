@@ -163,6 +163,13 @@ kernel write may leave a page half-written (it was protected mid-copy, as on any
   to the GPU owner, it does not return pages to Sony's pool.
 * Thread creation under a famine: `proc_new_thread` -> `kern_thr_new` makes the thread in the creator's own FreeBSD process, so a parked spare cannot serve it.
 
+**What direct memory costs domain 0 (10.60 image, static).**  Claiming a segment (`0x403b10`) takes one UMA / `malloc` node; mapping it takes a `vm_map` entry (`vm_map_insert` `0x317370` ->
+`uma_zalloc` `0x47b440`); `dmem_pmap_enter` `0x40c6c0` -> `0x8f2d80` reaches no allocator: its table pages come from the fixed page-table pool (`0x8f7460`), and the pages are unmanaged (no
+`vm_page`, no pv entry).  So the cost is per allocation and per mapping, not per page, and a large game allocation does not by itself empty the pool.
+
+**Why O_DIRECT reads still wait.**  BFS has no raw read path (no `rawread` code or strings): every read goes through `getblk` -> `allocbuf` -> `vm_page_grab`, and with `IO_DIRECT` the buffer's pages
+are released after the copy (`B_RELBUF`), so each read allocates again and sleeps in `vm_wait` while domain 0 is empty.
+
 ## 6. Console check (next run)
 
 `ps5: trail d0rec+0 ...` / `d0rec+44 ...` (every 15 s, and in a deep dump) are the 34 words of domain 0's counter record from its reserve word (+0x74): +0x80 free, +0x94 and +0x9c as in `d0=`, the rest
