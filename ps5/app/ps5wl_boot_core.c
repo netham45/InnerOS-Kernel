@@ -620,6 +620,9 @@ int ps5wl_session_virgl_enabled(void)
 
 /* The floor of the core's page-table reserve, in MiB: PS5_PTRES_FLOOR_BYTES in core/target/ps5/ps5_ptpool.h (keep in step). */
 #define PS5WL_PT_RESERVE_FLOOR_MIB 96u
+/* Set aside beside the page-table reserve for the guest's task stacks (core/host/host_stack.c takes what the donation holds beyond the guest and its page tables): 768 stacks of 128 KiB that would
+ * otherwise come from Sony's VM domain 0.  Its own amount: a configured BOOT reserve that holds the page tables (the floor or more) but not the stacks as well is raised to hold both. */
+#define PS5WL_TASK_STACK_MIB 96u
 
 /* Single source of truth for both BOOT's guest memory and the pre-BOOT
  * RAMMAP self-test/range guard. A native-app override may make the guest
@@ -635,14 +638,16 @@ static int guest_ram_bytes(unsigned donated_mib, uint64_t *ram_bytes)
 #endif
     if (config.has_slack)
         reserve_mib = config.slack_mib;
-    else if (reserve_mib && donated_mib) {
-        /* The build's reserve (192 MiB, sized for a 12 GiB guest) is a ceiling: the core's page-table reserve is max(96 MiB, 1/64 of the guest RAM)
-         * (core/target/ps5/ps5_ptpool.c ps5_ptres_want, PS5_PTRES_FLOOR_BYTES: a user decision, 32 GiB of 4 KiB mappings whatever the RAM), so a 4-5 GiB donation
-         * kept 96 MiB of direct memory outside the guest that nothing used.  1/64 of the whole donation is more than 1/64 of the RAM that is left, so BOOT's
-         * "mandatory reserve" test always passes. */
+    if (reserve_mib && donated_mib) {
+        /* The core's page-table reserve is max(96 MiB, 1/64 of the guest RAM) (core/target/ps5/ps5_ptpool.c ps5_ptres_want, PS5_PTRES_FLOOR_BYTES: a user decision,
+         * 32 GiB of 4 KiB mappings whatever the RAM); 1/64 of the whole donation is more than 1/64 of the RAM that is left, so BOOT's "mandatory reserve" test
+         * always passes.  The task stacks have their own amount on top.  The build's reserve (192 MiB, sized for a 12 GiB guest) is a ceiling for a build default,
+         * not for a configured one. */
         unsigned need_mib = (donated_mib + 63) / 64;
         if (need_mib < PS5WL_PT_RESERVE_FLOOR_MIB) need_mib = PS5WL_PT_RESERVE_FLOOR_MIB;
-        if (need_mib < reserve_mib) reserve_mib = need_mib;
+        need_mib += PS5WL_TASK_STACK_MIB;
+        if (!config.has_slack && need_mib < reserve_mib) reserve_mib = need_mib;
+        else if (config.has_slack && config.slack_mib >= PS5WL_PT_RESERVE_FLOOR_MIB && need_mib > reserve_mib) reserve_mib = need_mib;
     }
     if (donated_mib != 0 && (reserve_mib >= donated_mib || donated_mib - reserve_mib <= 16))
         return -ENOMEM;

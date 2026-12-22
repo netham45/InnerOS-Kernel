@@ -196,6 +196,13 @@ static void test_session_config(const char *dir, const char *img)
     assert(!strcmp(boot_seen.root_opts, "errors=remount-ro") && boot_seen.root_fstype == NULL);
     assert(boot_seen.ram_bytes == (960ULL << 20));
     assert(ps5wl_session_guest_ram_bytes(1024, &ram_bytes) == 0 && ram_bytes == boot_seen.ram_bytes);
+    /* A configured reserve that holds only the page tables is raised to hold the task stacks too; a larger one is kept. */
+    for (unsigned slack = 96; slack <= 320; slack += 224) {
+        f = fopen(cfg, "w"); assert(f);
+        fprintf(f, "disk.0=%s\nroot.disk=0\nsock.dir=%s\nram.boot_slack_mib=%u\n", img, dir, slack);
+        assert(fclose(f) == 0);
+        assert(ps5wl_session_guest_ram_bytes(4096, &ram_bytes) == 0 && ram_bytes == (lkl_u64)(4096 - (slack < 192 ? 192 : slack)) << 20);
+    }
     assert(unsetenv("PS5WL_LKL_PART") == 0);
 
     /* Disk images open O_DIRECT (a filesystem that refuses it falls back to buffered and says so); `io.direct=0` and PS5WL_DISK_DIRECT=0 turn it off.  A swap disk adds zswap.enabled=0 (zswap is off by default) to the command line; the guest's own swap tuning (sysctl.vm.*) is never set. */
@@ -398,12 +405,13 @@ static void test_striped_part_layouts(const char *dir)
     free(absolute);
 }
 
-/* The BOOT reserve of a donation (ps5wl_boot_core.c guest_ram_bytes): the build's ceiling, or max(96 MiB, 1/64 of the donation) when that is less; none without a build reserve. */
+/* The BOOT reserve of a donation (ps5wl_boot_core.c guest_ram_bytes): page tables max(96 MiB, 1/64 of the donation) plus 96 MiB of task stacks, never above the build's ceiling; none without a build reserve. */
 static unsigned sized_reserve(unsigned donated_mib)
 {
 #if defined(PS5WL_BOOT_RESERVE_MIB)
     unsigned need = (donated_mib + 63) / 64;
     if (need < 96) need = 96;
+    need += 96;
     return need < PS5WL_BOOT_RESERVE_MIB ? need : PS5WL_BOOT_RESERVE_MIB;
 #else
     (void)donated_mib;
