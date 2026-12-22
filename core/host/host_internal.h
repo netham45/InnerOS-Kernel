@@ -71,7 +71,7 @@ void *host_obj_alloc_at(unsigned long size, u32 kind, int zero, void *caller);
 int  host_alloc_audit_init(void);       /* before the first allocation; tracks only when host_cfg.flags has ALLOC_AUDIT */
 void host_alloc_audit_report(void);     /* end of lkl_host_fini: log the survivors, drop the table */
 void  host_kfree(void *p);
-void  host_pressure_stats(u64 *free_mib, u64 *tight);       /* host.c: the last host free MiB (0 = unknown), limits tightened */
+int   host_pressure_stats(u32 d0[4], long long *lo, u64 *tight);    /* host.c: the host pool that runs out (free, cached, reserve, system threshold; pages), its lowest headroom since the last call, limits tightened; 0 = unknown */
 int   host_control_owner(void);        /* host.c: the calling thread holds the kernel's control lock (famine gate trace) */
 #if LKL_CORE_TEST
 void host_test_famine_wait(void *site, unsigned long size);   /* host.c: sleep while the test stall model's page famine is on (blk_stall_famine=1: every allocation; =2: those of a page or more, kthread and process creation) */

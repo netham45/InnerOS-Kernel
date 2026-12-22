@@ -103,21 +103,24 @@ copy-out, still a transient 64 KiB `getblk` buffer per read); writes ignore it a
 with dirty root buffers, free pages ran out (`vmwait` at 330-354 s), and every host call then slept in `nsid1_wa`, `a53iowcm`, `BfsGrabF`, `BfsClSs2`, `getblk`.  `file_trim_dirty` now covers every writable disk
 (`dev_blk_file.c`; host test `t_root_trimmed`, mutant "root never trimmed" fails it): at most 32 MiB of host-dirty root data between syncs.  Writes cannot bypass the cache on this BFS.
 
-### Host free pages bound the dirty limits (host op `host_dirty_cap`)
+### The host pool that runs out bounds the dirty limits (host op `host_dirty_cap`)
 
-The core reads the console's free memory itself: `core/target/ps5/ps5_hostbe.c` `hb_free_pages` sums the free-page counter of every valid VM domain (the same counters `LKL_CTL_HOST_MEM` reports, 16 KiB pages;
-plain loads, no lock, never sleeps), exported as `lkl_target_host_free_bytes`.  `core/host/host.c` `host_op_dirty_cap(bytes)` (a host op, `lkl_host_operations.host_dirty_cap`) turns it into a limit: unchanged at
-512 MiB free or more, or when the count is unknown (FreeBSD tier); shrinking linearly to an eighth (never below 1 MiB, never above the caller's own figure) at 64 MiB free and under.  The count is cached for
-100 ms.  Two callers:
+The pool whose allocations sleep in `vmwait` is VM domain 0: an ordinary page allocation there succeeds while `free + cached > reserve` (the counters `+0x80`, `+0x94`, `+0x74` of `vm_page_alloc`, both
+firmwares) and sleeps otherwise.  `core/target/ps5/ps5_hostbe.c` `lkl_target_host_d0` reads them (plain loads, no lock, never sleeps), and `core/host/host.c` `host_op_dirty_cap(bytes)` (a host op,
+`lkl_host_operations.host_dirty_cap`) turns them into a limit: unchanged while the pool has anything above its reserve, or when the counts are unknown (FreeBSD tier); an eighth (never below 1 MiB, never
+above the caller's own figure) when it has nothing.  The counts are cached for 100 ms.  Before, the free pages of every domain were summed and compared with 64 MiB and 512 MiB, lines the famine in domain 0
+never reached.  No line above zero is chosen: a session with a famine must show how `d0=` and `d0lo=` move before it.  Two callers:
 
 * the guest: `kernel/mm/page-writeback.c` `domain_dirty_limits` applies it to `vm_dirty_bytes` and `dirty_background_bytes` (32 MiB / 8 MiB by default, or the sysctl values), so `nr_dirty_threshold` falls as the
-  console's free pages fall and the guest throttles its writers earlier;
+  console's pool runs out and the guest throttles its writers;
 * the core: `dev_blk_file.c` `file_trim_dirty` scales the host-dirty trim line (32 MiB, every writable disk) the same way, so BFS holds fewer dirty buffers when pages are scarce.
 
-Tested: host test `test_dirty_cap` (`tests/core_host_ops_host.c`: unknown / plenty / floor / halfway / 1 MiB floor / monotone), `t_trim_follows_host_free_pages` (`dev_blk_trim_host.inc`: with the op reporting an eighth the
-same writes trim four times instead of once), and in the VM with the test option `host_free_kib` (the count the host reports): `nr_dirty_threshold` 8192 pages (32 MiB) with no option (`pressA0`) and 1024 pages
-(4 MiB, background 256) with `host_free_kib=65536` (`pressA1`); the trail line carries `fp=<free MiB>/<limits tightened>`.  The cost is throughput under writers: the same 60 s fs load wrote 89.7 GB at 32 MiB and
-21.0 GB at 4 MiB.  [INFERENCE] The real counters are read only on the PS5: `hb_free_pages` is the stage's `dump_vm_counters` code moved into a function, nothing in the VM exercises it.
+The trail's `host` line carries `d0=<free>+<cached>/<reserve>/<system-class threshold> d0lo=<lowest free+cached-reserve since the last line> tight=<limits tightened>` (16 KiB pages).
+
+Tested: host test `test_dirty_cap` (`tests/core_host_ops_host.c`: unknown / plenty / cached pages count / at the reserve / 1 MiB floor) and `t_trim_follows_host_free_pages` (`dev_blk_trim_host.inc`: with the op
+reporting an eighth the same writes trim four times instead of once).  Test blobs take `host_d0_short=1` (the pool reports nothing above its reserve) and `host_d0_stall_short=1` (the same inside the stall
+model's windows).  The cost is throughput under writers, once the limit applies: a 60 s fs load wrote 89.7 GB at 32 MiB and 21.0 GB at 4 MiB.  [INFERENCE] The counters are read only on the PS5: nothing
+in the VM exercises `lkl_target_host_d0`.
 
 ### Process creation: pre-forked children (`core/proc/proc_core.c`)
 

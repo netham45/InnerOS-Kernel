@@ -312,43 +312,70 @@ famine_report(void)
 }
 #endif
 
-/* Host free pages bound the dirty data the guest and the core hold (host op host_dirty_cap, called by the guest's balance_dirty_pages and by the disk trim).  Every dirty byte written to a
- * disk file sits in Sony's buffer cache until BFS writes it, and a console with no free pages sleeps every host call of the core in vm_wait (docs/PS5_DISK_STALL.md): with plenty of free
- * memory the limit is the caller's own, below PRESS_HIGH_KIB it shrinks linearly to an eighth of it at PRESS_LOW_KIB and under.  0 free KiB = the host cannot tell: the limit is unchanged. */
+/* The host pool that runs out bounds the dirty data the guest and the core hold (host op host_dirty_cap, called by the guest's balance_dirty_pages and by the disk trim).  Every dirty byte
+ * written to a disk file sits in Sony's buffer cache until BFS writes it, and a console with no free pages sleeps every host call of the core in vm_wait (docs/PS5_DISK_STALL.md).  On the PS5
+ * that pool is VM domain 0 (the other domains' free pages cannot serve it).  While it has pages above its reserve — the line the host's own allocator draws: a normal allocation fails, and
+ * sleeps, at or below it — the limit is the caller's own; with none, an eighth of it (1 MiB at least).  No threshold of our own: the logged counts have to show first how the pool moves
+ * before a famine.  A host that cannot tell (FreeBSD tier) changes nothing. */
 unsigned long long host_op_time(void);
 
-#define PRESS_HIGH_KIB (512ul << 10)
-#define PRESS_LOW_KIB  (64ul << 10)
 #define PRESS_MIN_BYTES (1ul << 20)
 #define PRESS_REFRESH_NS 100000000ull
-static struct { u64 at; unsigned long kib; unsigned long last_kib; u64 tight; } press;
+#define PRESS_NO_LOW 0x7fffffffffffffffll
+/* d0: the last read (free, cached, reserve, system-class threshold; 16 KiB pages); lo: the lowest headroom read since the last stats line */
+static struct { u64 at; u32 d0[4]; u32 known; long long lo; u64 tight; } press = { .lo = PRESS_NO_LOW };
 
 #if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
-extern unsigned long long lkl_target_host_free_bytes(void);
+extern int lkl_target_host_d0(unsigned int v[4]);
 #endif
 
 #ifdef LKL_HOST_TEST
-unsigned long host_test_free_kib;                       /* host tests: the free KiB the host reports (0 = unknown) */
+u32 host_test_d0[4];                                    /* host tests: the counters the host reports ... */
+u32 host_test_d0_known;                                 /* ... 0 = it cannot tell */
 void host_test_press_flush(void) { __atomic_store_n(&press.at, 0, __ATOMIC_RELAXED); }
 #endif
 
-static unsigned long
-press_read_kib(void)
+static int
+press_read_d0(u32 d0[4])
 {
 #ifdef LKL_HOST_TEST
-    return host_test_free_kib;
-#endif
+    for (unsigned i = 0; i < 4; i++)
+        d0[i] = host_test_d0[i];
+    return host_test_d0_known != 0;
+#else
 #if LKL_CORE_TEST
-    unsigned long v = lkl_core_user_option(host_test_stall_remaining_ns(1) != 0 ? "host_free_stall_kib" : "host_free_kib", 0);
-
-    if (v != 0)
-        return v;
+    /* host_d0_short=1: the pool has nothing above its reserve; host_d0_stall_short=1: the same, inside the stall model's windows */
+    if (lkl_core_user_option(host_test_stall_remaining_ns(1) != 0 ? "host_d0_stall_short" : "host_d0_short", 0) != 0) {
+        d0[0] = d0[1] = d0[2] = d0[3] = 0;
+        return 1;
+    }
 #endif
 #if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
-    return (unsigned long)(lkl_target_host_free_bytes() >> 10);
+    return lkl_target_host_d0(d0);
 #else
+    (void)d0;
     return 0;
 #endif
+#endif
+}
+
+/* Read the counters and keep them, and the lowest headroom they showed, for the limit and the stats line. */
+static void
+press_refresh(void)
+{
+    u32 d0[4], i;
+    long long headroom;
+
+    if (!press_read_d0(d0)) {
+        __atomic_store_n(&press.known, 0, __ATOMIC_RELAXED);
+        return;
+    }
+    headroom = (long long)d0[0] + d0[1] - d0[2];
+    for (i = 0; i < 4; i++)
+        __atomic_store_n(&press.d0[i], d0[i], __ATOMIC_RELAXED);
+    __atomic_store_n(&press.known, 1, __ATOMIC_RELAXED);
+    if (headroom < __atomic_load_n(&press.lo, __ATOMIC_RELAXED))
+        __atomic_store_n(&press.lo, headroom, __ATOMIC_RELAXED);
 }
 
 unsigned long
@@ -356,34 +383,35 @@ host_op_dirty_cap(unsigned long bytes)
 {
     u64 now = host_op_time();
     u64 at = __atomic_load_n(&press.at, __ATOMIC_RELAXED);
-    unsigned long kib, eighths, cap;
+    unsigned long cap;
 
     if (at == 0 || now - at >= PRESS_REFRESH_NS) {
-        kib = press_read_kib();
-        __atomic_store_n(&press.kib, kib, __ATOMIC_RELAXED);
         __atomic_store_n(&press.at, now | 1u, __ATOMIC_RELAXED);
-    } else {
-        kib = __atomic_load_n(&press.kib, __ATOMIC_RELAXED);
+        press_refresh();
     }
-    if (kib == 0 || kib >= PRESS_HIGH_KIB)
+    if (!__atomic_load_n(&press.known, __ATOMIC_RELAXED) ||
+        (long long)__atomic_load_n(&press.d0[0], __ATOMIC_RELAXED) + __atomic_load_n(&press.d0[1], __ATOMIC_RELAXED) > __atomic_load_n(&press.d0[2], __ATOMIC_RELAXED))
         return bytes;
-    eighths = kib <= PRESS_LOW_KIB ? 1ul : 1ul + 7ul * (kib - PRESS_LOW_KIB) / (PRESS_HIGH_KIB - PRESS_LOW_KIB);
-    cap = bytes / 8 * eighths;
+    cap = bytes / 8;
     if (cap < PRESS_MIN_BYTES)
         cap = bytes < PRESS_MIN_BYTES ? bytes : PRESS_MIN_BYTES;
-    if (cap < bytes) {
-        __atomic_store_n(&press.last_kib, kib, __ATOMIC_RELAXED);
+    if (cap < bytes)
         (void)__atomic_fetch_add(&press.tight, 1, __ATOMIC_RELAXED);
-    }
     return cap;
 }
 
-/* The trail line: the free MiB of the last read (0 = unknown) and how many limits were tightened. */
-void
-host_pressure_stats(u64 *free_mib, u64 *tight)
+/* The trail line's part: the pool read now, the lowest headroom since the last line and how many limits were tightened.  0 = the host cannot tell. */
+int
+host_pressure_stats(u32 d0[4], long long *lo, u64 *tight)
 {
-    *free_mib = __atomic_load_n(&press.kib, __ATOMIC_RELAXED) >> 10;
+    u32 i;
+
+    press_refresh();
+    for (i = 0; i < 4; i++)
+        d0[i] = __atomic_load_n(&press.d0[i], __ATOMIC_RELAXED);
+    *lo = __atomic_exchange_n(&press.lo, PRESS_NO_LOW, __ATOMIC_RELAXED);
     *tight = __atomic_load_n(&press.tight, __ATOMIC_RELAXED);
+    return __atomic_load_n(&press.known, __ATOMIC_RELAXED) != 0;
 }
 
 void *

@@ -1031,13 +1031,16 @@ static void test_pri_remote(void)
     CHECK(lkl_host_pri_apply == NULL && lkl_host_pri_remote == 0);
 }
 
-/* The host's free pages bound the dirty limits (host.c host_op_dirty_cap): unchanged with plenty of memory or an unknown count, an eighth of it (1 MiB at least) when the host is nearly out,
- * linear between 512 MiB and 64 MiB free. */
-extern unsigned long host_test_free_kib;
+/* The host's VM domain 0 bounds the dirty limits (host.c host_op_dirty_cap): unchanged while it has anything above its reserve (free + cached > reserve, pages) or the host cannot tell,
+ * an eighth (1 MiB at least) when it has nothing. */
+extern unsigned int host_test_d0[4], host_test_d0_known;
 extern void host_test_press_flush(void);
-static unsigned long press_cap(unsigned long free_kib, unsigned long bytes)
+static unsigned long press_cap(unsigned int free_pages, unsigned int cached, unsigned int reserve, unsigned long bytes)
 {
-    host_test_free_kib = free_kib;
+    host_test_d0[0] = free_pages;
+    host_test_d0[1] = cached;
+    host_test_d0[2] = reserve;
+    host_test_d0_known = 1;
     host_test_press_flush();
     return ops->host_dirty_cap(bytes);
 }
@@ -1048,16 +1051,15 @@ static void test_dirty_cap(void)
 
     CHECK(lkl_host_init(&ki, &kabi, &off) == 0);
     CHECK(ops->host_dirty_cap != NULL);
-    CHECK(press_cap(0, 32 * mib) == 32 * mib);                  /* unknown */
-    CHECK(press_cap(512ul << 10, 32 * mib) == 32 * mib);        /* plenty */
-    CHECK(press_cap(4096ul << 10, 32 * mib) == 32 * mib);
-    CHECK(press_cap(64ul << 10, 32 * mib) == 4 * mib);          /* the floor: an eighth */
-    CHECK(press_cap(1, 32 * mib) == 4 * mib);
-    CHECK(press_cap(288ul << 10, 32 * mib) == 16 * mib);        /* halfway */
-    CHECK(press_cap(64ul << 10, 6 * mib) == 1 * mib);           /* never below 1 MiB ... */
-    CHECK(press_cap(64ul << 10, 512ul << 10) == 512ul << 10);   /* ... nor above what the caller asked for */
-    CHECK(press_cap(100ul << 10, 32 * mib) < press_cap(300ul << 10, 32 * mib));     /* monotone */
-    host_test_free_kib = 0;
+    host_test_press_flush();
+    CHECK(ops->host_dirty_cap(32 * mib) == 32 * mib);                       /* the host cannot tell */
+    CHECK(press_cap(30000, 0, 1000, 32 * mib) == 32 * mib);                 /* plenty */
+    CHECK(press_cap(500, 600, 1000, 32 * mib) == 32 * mib);                 /* the cached pages count: above the reserve */
+    CHECK(press_cap(500, 500, 1000, 32 * mib) == 4 * mib);                  /* at it, an allocation fails: an eighth */
+    CHECK(press_cap(0, 0, 1000, 32 * mib) == 4 * mib);
+    CHECK(press_cap(0, 0, 1000, 6 * mib) == 1 * mib);                       /* never below 1 MiB ... */
+    CHECK(press_cap(0, 0, 1000, 512ul << 10) == 512ul << 10);               /* ... nor above what the caller asked for */
+    host_test_d0_known = 0;
     host_test_press_flush();
     CHECK(lkl_host_fini() == 0);
 }

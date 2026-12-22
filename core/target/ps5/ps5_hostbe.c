@@ -311,10 +311,20 @@ static ps5_u64 hb_free_pages(void)
     return free_pages;
 }
 
-/* The host's free memory in bytes for the core's own pressure policy (host.c host_op_dirty_cap); 0 = unknown.  Plain loads of the kernel's counters: no lock, never sleeps. */
-unsigned long long lkl_target_host_free_bytes(void)
+/* VM domain 0's counters for the core's own pressure policy (host.c host_op_dirty_cap): the pool the core's host calls and Sony's buffer cache draw on, and the one vm_wait sleeps for.  A normal
+ * allocation of it succeeds while free + cached > reserve (vm_page_alloc, dis 10.60 0xb82226-0xb8223b).  Plain loads: no lock, never sleeps.  0 = unknown. */
+int lkl_target_host_d0(unsigned int v[4])
 {
-    return hb_free_pages() * PAGE16;
+    ps5_u64 b;
+
+    if (hb_text == 0)
+        return 0;
+    b = hb_text + ps5_fw(PS5_FW_PS5_DATA_VM_COUNTERS);
+    v[0] = rd32(b + ps5_fw(PS5_FW_PS5_OFF_VM_COUNTERS_FREE));
+    v[1] = rd32(b + ps5_fw(PS5_FW_PS5_OFF_VM_COUNTERS_PLUS94));
+    v[2] = rd32(b + ps5_fw(PS5_FW_PS5_OFF_VM_COUNTERS_RESERVE));
+    v[3] = rd32(b + ps5_fw(PS5_FW_PS5_OFF_VM_COUNTERS_THRESH));
+    return 1;
 }
 
 static int hb_mem_info(struct lkl_host_mem_info *out)

@@ -318,17 +318,19 @@ int
 lkl_host_life_line(char *buf, unsigned long n)
 {
     struct lkl_host_life l;
-    u64 spare_hit, spare_miss, rsv_hit, rsv_miss, free_mib, tight;
-    int r;
+    u64 spare_hit, spare_miss, rsv_hit, rsv_miss, tight;
+    long long lo;
+    u32 d0[4];
+    int r, known;
 
     if (n == 0)
         return 0;
     lkl_host_life_get(&l);
     host_spare_stats(&spare_hit, &spare_miss);
     host_obj_reserve_stats(&rsv_hit, &rsv_miss);
-    host_pressure_stats(&free_mib, &tight);
+    known = host_pressure_stats(d0, &lo, &tight);
     r = host_snprintf(buf, n,
-        "host thr=%llu/%llu/%llu stk=%llu/%llu tmr=%llu/%llu/%llu sem=%llu/%llu mtx=%llu/%llu tls=%llu/%llu mem=%llu/%llu thr_retry=%llu sp=%llu/%llu rs=%llu/%llu fp=%llu/%llu",
+        "host thr=%llu/%llu/%llu stk=%llu/%llu tmr=%llu/%llu/%llu sem=%llu/%llu mtx=%llu/%llu tls=%llu/%llu mem=%llu/%llu thr_retry=%llu sp=%llu/%llu rs=%llu/%llu d0=%u+%u/%u/%u d0lo=%lld tight=%llu",
         HL_LIVE(l.thr_created, l.thr_exited), HL_LU(l.thr_created), HL_LU(l.thr_failed),
         HL_LIVE(l.stk_created, l.stk_destroyed), HL_LU(l.stk_created),
         HL_LIVE(l.tmr_created, l.tmr_destroyed), HL_LU(l.tmr_created), HL_LU(l.tmr_failed),
@@ -336,6 +338,7 @@ lkl_host_life_line(char *buf, unsigned long n)
         HL_LIVE(l.obj_created[HOST_OBJ_MUTEX], l.obj_destroyed[HOST_OBJ_MUTEX]), HL_LU(l.obj_created[HOST_OBJ_MUTEX]),
         HL_LIVE(l.obj_created[HOST_OBJ_TLSKEY], l.obj_destroyed[HOST_OBJ_TLSKEY]), HL_LU(l.obj_created[HOST_OBJ_TLSKEY]),
         HL_LIVE(l.obj_created[HOST_OBJ_MEM], l.obj_destroyed[HOST_OBJ_MEM]), HL_LU(l.obj_created[HOST_OBJ_MEM]),
-        HL_LU(l.thr_retries), HL_LU(spare_hit), HL_LU(spare_miss), HL_LU(rsv_hit), HL_LU(rsv_miss), HL_LU(free_mib), HL_LU(tight));
+        HL_LU(l.thr_retries), HL_LU(spare_hit), HL_LU(spare_miss), HL_LU(rsv_hit), HL_LU(rsv_miss),
+        known ? d0[0] : 0, known ? d0[1] : 0, known ? d0[2] : 0, known ? d0[3] : 0, known ? lo : 0ll, HL_LU(tight));
     return r < 0 ? 0 : (int)((unsigned long)r < n ? (unsigned long)r : n - 1);
 }
