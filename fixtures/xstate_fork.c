@@ -646,6 +646,10 @@ static void slab_objects(long *tasks, long *images)
 
 	sync();
 	sleep(1);	/* RCU-delayed task frees */
+	/* Return the per-CPU slabs: their free objects otherwise count as in use (about a hundred, varying with the CPU). */
+	put("/sys/kernel/slab/task_struct/shrink", "1");
+	put("/sys/kernel/slab/kmalloc-4k/shrink", "1");
+	put("/sys/kernel/slab/kmalloc-cg-4k/shrink", "1");
 	*tasks = *images = 0;
 	f = fopen("/proc/slabinfo", "r");
 	while (f && fgets(line, sizeof(line), f)) {
