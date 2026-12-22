@@ -26,6 +26,10 @@
 #include <linux/delayacct.h>
 #include <linux/zswap.h>
 #include "swap.h"
+/* LKL / PS5: pages read back from a swap DEVICE that has to be waited for (a disk or a swap file).  PSWPIN also counts zram and other synchronous devices, whose "swap-in" is a decompression
+ * in RAM: the balloon must not treat that as a guest waiting on its disk (drivers/virtio/virtio_balloon.c). */
+atomic_long_t lkl_disk_swapin_pages;
+EXPORT_SYMBOL_GPL(lkl_disk_swapin_pages);
 
 #if defined(LKL_PF) && LKL_PF
 #include <asm/lkl_pf.h>
@@ -593,6 +597,7 @@ static void sio_read_complete(struct kiocb *iocb, long ret)
 			folio_unlock(folio);
 		}
 		count_vm_events(PSWPIN, sio->pages);
+		atomic_long_add(sio->pages, &lkl_disk_swapin_pages);
 	} else {
 		for (p = 0; p < sio->pages; p++) {
 			struct folio *folio = page_folio(sio->bvec[p].bv_page);
@@ -701,6 +706,7 @@ static void swap_read_folio_bdev_async(struct folio *folio,
 	bio->bi_end_io = end_swap_bio_read;
 	bio_add_folio_nofail(bio, folio, folio_size(folio), 0);
 	count_vm_events(PSWPIN, folio_nr_pages(folio));
+	atomic_long_add(folio_nr_pages(folio), &lkl_disk_swapin_pages);
 	LKL_PF_SWAP_BIO(MEM_SWAP_READ, folio, bio, submit_bio(bio));
 }
 

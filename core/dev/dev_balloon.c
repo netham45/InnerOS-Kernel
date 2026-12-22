@@ -22,13 +22,12 @@ extern int lkl_printf(const char *fmt, ...);
 #define BALLOON_S_OOM_KILL   10u
 #define BALLOON_S_ALLOC_STALL 11u  /* direct-reclaim stalls (a count) */
 #define BALLOON_S_REFAULT    16u  /* vendor (kernel/drivers/virtio/virtio_balloon.c): page-cache refaults, a page count */
-#define BALLOON_S_SWAPFREE   17u  /* vendor: free swap, bytes.  What the guest can give without losing a process is MemAvailable (free + page cache) plus the swap its anonymous memory can go to */
+#define BALLOON_S_DISK_SWAPIN 18u /* vendor: bytes swapped in from a swap disk or file (a driver without it: BALLOON_S_SWAP_IN, which counts zram's decompressions too) */
 /* The headroom the guest driver keeps while it inflates (kernel/drivers/virtio/virtio_balloon.c LKL_GTT_FLOOR_*): MemAvailable never goes under the larger of 384 MiB and 10 % of MemTotal, and free swap
  * never under it either.  The driver enforces it (it reclaims to get back above it, and takes nothing it cannot take above it); the core only uses it to say how much more the guest can give (QUERY's
  * room_pages), with at most 1/BALLOON_ROOM_SWAP_DIV of MemTotal counted from swap. */
 #define BALLOON_GTT_FLOOR_PCT 10u
 #define BALLOON_GTT_FLOOR_MIN_BYTES (384ull << 20)
-#define BALLOON_ROOM_SWAP_DIV 8u
 /* Guest protection (docs/PS5_GPU_BALLOON.md): the guest always wins.  The balloon holds at most BALLOON_MAX_PCT percent of guest RAM.  The guest is "short of
  * memory" when MemAvailable is under the larger of BALLOON_AVAIL_MIN_BYTES and BALLOON_AVAIL_PCT percent of MemTotal; it keeps a guard above that (the larger of
  * BALLOON_GUARD_MIN_BYTES and BALLOON_GUARD_PCT percent) that no raise may eat into. */
@@ -258,6 +257,7 @@ static void balloon_thrash_note_locked(struct dev_balloon *b)
         return;
     now = dev_ops->time();
     dt = now - b->thrash_ns;
+    (void)balloon_stat_get(b, BALLOON_S_DISK_SWAPIN, &in);      /* the disk's share where the driver tells it apart */
     if (b->thrash_ns != 0 && dt < (u64)BALLOON_THRASH_WINDOW_MS * 1000000ull)
         return;
     if (b->thrash_ns != 0 && in > b->thrash_seen && (in - b->thrash_seen) / 4096u * 1000000000ull / dt >= BALLOON_THRASH_PAGES_S)
@@ -298,28 +298,21 @@ static u64 balloon_raise_limit_locked(const struct dev_balloon *b)
     return (u64)actual + (avail - balloon_guard_bytes(total)) / 2 / 4096u;
 }
 
-/* QUERY's room_pages: the pages the balloon could still grow by.  What the guest has above the driver's floor, plus the anonymous memory it can swap out (free swap above the same floor, at most
- * 1/BALLOON_ROOM_SWAP_DIV of RAM: a promise, not all the swap there is), within the starved cap.  UINT64_MAX without a current snapshot. */
+/* QUERY's room_pages: the pages the balloon could still grow by without making the guest swap: what it has above the driver's floor, within the starved cap (swap is not memory: what only
+ * swapping could free is not promised to anyone).  UINT64_MAX without a current snapshot. */
 static u64 balloon_room_locked(const struct dev_balloon *b)
 {
     const u64 cap = b->ram_frames * BALLOON_MAX_PCT_STARVED / 100u;
     const u32 actual = __atomic_load_n(&b->config[1], __ATOMIC_ACQUIRE);
-    u64 avail, total, swapfree = 0, floor, room;
+    u64 avail, total, floor, room;
 
     if (!balloon_stat_get(b, BALLOON_S_MEMTOT, &total) || !balloon_stat_get(b, BALLOON_S_AVAIL, &avail) ||
         (b->stat_ns != 0 && dev_ops->time != NULL && dev_ops->time() - b->stat_ns > BALLOON_STALE_STATS_MS * 1000000ull))
         return ~0ull;
-    (void)balloon_stat_get(b, BALLOON_S_SWAPFREE, &swapfree);
     floor = total / 100u * BALLOON_GTT_FLOOR_PCT;
     if (floor < BALLOON_GTT_FLOOR_MIN_BYTES)
         floor = BALLOON_GTT_FLOOR_MIN_BYTES;
-    room = avail > floor ? avail - floor : 0;
-    if (swapfree > floor) {
-        const u64 spare = swapfree - floor, most = total / BALLOON_ROOM_SWAP_DIV;
-
-        room += spare < most ? spare : most;
-    }
-    room /= 4096u;
+    room = (avail > floor ? avail - floor : 0) / 4096u;
     if (balloon_thrashing(b) || cap <= actual)
         return 0;
     return room < cap - actual ? room : cap - actual;
@@ -376,7 +369,7 @@ static void balloon_pressure_locked(struct dev_balloon *b)
         b->oom_seen = oom;
         b->oom_valid = 1;
     }
-    swapped_in = balloon_delta(b, BALLOON_S_SWAP_IN, &b->swapin_seen, &b->swapin_valid, 4096u);
+    swapped_in = balloon_delta(b, b->stat_seen & (1u << BALLOON_S_DISK_SWAPIN) ? BALLOON_S_DISK_SWAPIN : BALLOON_S_SWAP_IN, &b->swapin_seen, &b->swapin_valid, 4096u);
     swapped_out = balloon_delta(b, BALLOON_S_SWAP_OUT, &b->swapout_seen, &b->swapout_valid, 4096u);
     stalls = balloon_delta(b, BALLOON_S_ALLOC_STALL, &b->stall_seen, &b->stall_valid, 1u);
     refaults = balloon_refault_rate_locked(b);

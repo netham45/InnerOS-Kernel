@@ -55,23 +55,18 @@ static void t_swap_dirty_trim_error(void)
     dev_blk_file_test_trim_bytes = 0;
 }
 
-/* The host's free pages shrink the line (host op host_dirty_cap): the same eight blocks that cross a six-block line once cross it four times when the op reports an eighth. */
+/* A host short of pages (host op host_dirty_cap) does not shrink the line: the same eight blocks cross a six-block line once either way. */
 static unsigned long eighth_cap(unsigned long bytes) { return bytes / 8; }
-static void t_trim_follows_host_free_pages(void)
+static void t_trim_ignores_host_free_pages(void)
 {
     struct drv d; int used;
 
     dev_blk_file_test_trim_bytes = 6 * 65536;
+    g_ops.host_dirty_cap = eighth_cap;          /* a host nearly out of pages */
     CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
     for (unsigned b = 0; b < 8; b++)
         CHECK_EQ(hole_write(&d, b, 1, 0x80 + (int)b, &used), 0);
-    CHECK_EQ(g_fsync_calls, 1);                 /* plenty of free pages (no op): the six-block line, once */
-    end();
-    g_ops.host_dirty_cap = eighth_cap;          /* a host nearly out of pages: 48 KiB, a block's worth rounds up to every second write */
-    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
-    for (unsigned b = 0; b < 8; b++)
-        CHECK_EQ(hole_write(&d, b, 1, 0x80 + (int)b, &used), 0);
-    CHECK(g_fsync_calls >= 4);
+    CHECK_EQ(g_fsync_calls, 1);
     end();
     g_ops.host_dirty_cap = NULL;
     dev_blk_file_test_trim_bytes = 0;

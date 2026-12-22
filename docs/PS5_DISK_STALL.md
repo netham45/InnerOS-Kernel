@@ -109,16 +109,17 @@ The pool whose allocations sleep in `vmwait` is VM domain 0: an ordinary page al
 firmwares) and sleeps otherwise.  `core/target/ps5/ps5_hostbe.c` `lkl_target_host_d0` reads them (plain loads, no lock, never sleeps), and `core/host/host.c` `host_op_dirty_cap(bytes)` (a host op,
 `lkl_host_operations.host_dirty_cap`) turns them into a limit: unchanged while the pool has anything above its reserve, or when the counts are unknown (FreeBSD tier); an eighth (never below 1 MiB, never
 above the caller's own figure) when it has nothing.  The counts are cached for 100 ms.  Before, the free pages of every domain were summed and compared with 64 MiB and 512 MiB, lines the famine in domain 0
-never reached.  No line above zero is chosen: a session with a famine must show how `d0=` and `d0lo=` move before it.  Two callers:
+never reached.  No line above zero is chosen: a session with a famine must show how `d0=` and `d0lo=` move before it.  One caller:
 
 * the guest: `kernel/mm/page-writeback.c` `domain_dirty_limits` applies it to `vm_dirty_bytes` and `dirty_background_bytes` (32 MiB / 8 MiB by default, or the sysctl values), so `nr_dirty_threshold` falls as the
-  console's pool runs out and the guest throttles its writers;
-* the core: `dev_blk_file.c` `file_trim_dirty` scales the host-dirty trim line (32 MiB, every writable disk) the same way, so BFS holds fewer dirty buffers when pages are scarce.
+  console's pool runs out and the guest throttles its writers.
+
+The core's disk trim (`dev_blk_file.c` `file_trim_dirty`, 32 MiB, every writable disk) is not scaled: a smaller line meant more fsyncs exactly when each one was slowest (pf276: from 9-30 ms to 0.4-1.2 s).
 
 The trail's `host` line carries `d0=<free>+<cached>/<reserve>/<system-class threshold> d0lo=<lowest free+cached-reserve since the last line> tight=<limits tightened>` (16 KiB pages).
 
-Tested: host test `test_dirty_cap` (`tests/core_host_ops_host.c`: unknown / plenty / cached pages count / at the reserve / 1 MiB floor) and `t_trim_follows_host_free_pages` (`dev_blk_trim_host.inc`: with the op
-reporting an eighth the same writes trim four times instead of once).  Test blobs take `host_d0_short=1` (the pool reports nothing above its reserve) and `host_d0_stall_short=1` (the same inside the stall
+Tested: host test `test_dirty_cap` (`tests/core_host_ops_host.c`: unknown / plenty / cached pages count / at the reserve / 1 MiB floor) and `t_trim_ignores_host_free_pages` (`dev_blk_trim_host.inc`: with the op
+reporting an eighth the same writes still trim once).  Test blobs take `host_d0_short=1` (the pool reports nothing above its reserve) and `host_d0_stall_short=1` (the same inside the stall
 model's windows).  The cost is throughput under writers, once the limit applies: a 60 s fs load wrote 89.7 GB at 32 MiB and 21.0 GB at 4 MiB.  [INFERENCE] The counters are read only on the PS5: nothing
 in the VM exercises `lkl_target_host_d0`.
 

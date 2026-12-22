@@ -81,7 +81,7 @@ a `lent` flag and an epoch.
   * *Raise guard*: a raise takes at most half of MemAvailable above the guard (the larger of 768 MiB and 15 % of MemTotal), never more; below the guard none.  An inflation in progress stops where it is when MemAvailable falls under the guard (the driver's allocations run the guest's reclaim).
   * ***GPU starved* (`LKL_BALLOON_F_STARVED`, 2026-12-19)**.  Everything above makes the guest win, which is exactly wrong when the guest is swap-bound and the game's buffers have nowhere else to go.  gpud's policy flags a
     raise `STARVED` for 60 s after an allocation waited or was refused (`PS5_BALLOON_STARVED_MS`), and sends the same TARGET again every 5 s while the guest holds less than it (the core's own window is
-    `BALLOON_STARVED_TICKS` = 60 s).  **A thrashing guest overrides it** (console, pf276 SotTR: a 2.8 GiB guest reading 500-3000 pages/s back from swap was still being taken from): while the guest swaps in 256 pages/s or more (over at least 1 s, and for 5 s after) no raise is accepted, starved or not, everything not on loan goes back, and QUERY reports no room.  While the window is open the core caps at **60 %** of guest RAM (2 GB of VRAM on a 12 GiB console is a ~8.5 GiB guest giving the GPU ~3.9 GiB = 46 %; 512 MiB of VRAM needs 54 %),
+    `BALLOON_STARVED_TICKS` = 60 s).  **A thrashing guest overrides it** (console, pf276 SotTR: a 2.8 GiB guest reading 500-3000 pages/s back from swap was still being taken from): while the guest swaps in from disk 256 pages/s or more (over at least 1 s, and for 5 s after; zram decompressions are not counted, the driver reports the swap disk's reads apart) no raise is accepted, starved or not, everything not on loan goes back, and QUERY reports no room.  While the window is open the core caps at **60 %** of guest RAM (2 GB of VRAM on a 12 GiB console is a ~8.5 GiB guest giving the GPU ~3.9 GiB = 46 %; 512 MiB of VRAM needs 54 %),
     ignores the hold, the AIMD ceiling and the MemAvailable raise guard, treats low MemAvailable, swapping, refaults, direct-reclaim stalls and a swap-in as nothing (no shrink, no hold), and **keeps the target at what
     was asked**: the driver keeps the guest's headroom itself.  An OOM kill in the guest still gives the whole unlent balloon back at once.  A core without the flag answers EINVAL and gpud sends without it.
     The trade is deliberate: the GPU's memory comes out of a guest that is already short, so the guest swaps harder.  It cannot make a guest with less RAM than the game's working set fast; a larger donation can.
@@ -93,9 +93,10 @@ a `lent` flag and an epoch.
 * The groups are mapped one SDK call each (`sceKernelMapDirectMemory`, CPU RW + GPU RW, `MAP_FIXED`, 16 KiB alignment) back to back into one range: the device-memory region (2 MiB VA granules) or, for a 32-bit window buffer,
   the window's arena (64 KiB granules; the range is reserved again after each group's unmap so the kernel cannot place another mapping in the hole).  No physical contiguity beyond 16 KiB is needed.
 * Retirement: only the deferred-free reaper, after the submission marker, unmaps and PUTs; a refusal keeps the buffer and the loan (`ps5_balloon_heap.h`).
-* A buffer waits for as long as the guest keeps inflating (stall bound 20 s, backstop 120 s); one buffer takes its groups at a time.
-* Heap sizes: the direct pool's free bytes plus the balloon's capacity (60 % of the guest's RAM).  Budget: the balloon's part is no more than the guest can back now (QUERY's `room_pages`: MemAvailable above the floor plus at
-  most an eighth of RAM from swap, plus the unlent pages held), never under 1 GiB of the capacity left.  Logged once a minute (`radv/ps5: balloon budget: ...`).
+* A buffer the direct pool cannot place takes what the balloon holds ready, then the flexible spill, and only then waits for the balloon, while the guest keeps inflating (stall bound 4 s, maximum 10 s); one buffer takes its
+  groups at a time.
+* Heap sizes: the direct pool's free bytes plus the balloon's capacity (60 % of the guest's RAM), each byte in one of the two heaps.  Budget: the balloon's part is no more than the guest can back now (QUERY's `room_pages`:
+  MemAvailable above the floor, swap not counted, plus the unlent pages held); there is no minimum.  Logged once a minute (`radv/ps5: balloon budget: ...`).
 
 ## Runs: exportable blobs from the balloon (`GET_RUN` / `PUT_RUN` / `RUNS`)
 

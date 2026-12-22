@@ -36,6 +36,9 @@
 #define VIRTIO_BALLOON_S_LKL_REFAULT	16
 /* Vendor statistic: free swap (bytes).  With MemAvailable it is what the guest can give a GPU-starved balloon without losing a process: the anonymous memory it can swap out. */
 #define VIRTIO_BALLOON_S_LKL_SWAPFREE	17
+/* Vendor statistic: bytes swapped in from a swap disk or file (not from zram): what "the guest is waiting on its swap" means. */
+#define VIRTIO_BALLOON_S_LKL_DISK_SWAPIN	18
+extern atomic_long_t lkl_disk_swapin_pages;	/* mm/page_io.c */
 #define LKL_BALLOON_BLOCK_ORDER		9
 #define LKL_BALLOON_BLOCK_PAGES		(1u << LKL_BALLOON_BLOCK_ORDER)
 /* LKL / PS5: GPU memory from guest RAM, the way amdgpu's GTT is system RAM (docs/PS5_GPU_BALLOON.md, "GTT mode").  The host offers this when the pages it asks for are the GPU's working memory,
@@ -150,7 +153,7 @@ struct virtio_balloon {
 	u8 kept[VIRTIO_BALLOON_ARRAY_PFNS_MAX / 8];
 
 	/* Memory statistics */
-	struct virtio_balloon_stat stats[VIRTIO_BALLOON_S_NR + 2];
+	struct virtio_balloon_stat stats[VIRTIO_BALLOON_S_NR + 3];
 
 	/* Shrinker to return free pages - VIRTIO_BALLOON_F_FREE_PAGE_HINT */
 	struct shrinker *shrinker;
@@ -521,7 +524,7 @@ static unsigned int leak_balloon(struct virtio_balloon *vb, size_t num)
 static inline void update_stat(struct virtio_balloon *vb, int idx,
 			       u16 tag, u64 val)
 {
-	BUG_ON(idx >= VIRTIO_BALLOON_S_NR + 2);
+	BUG_ON(idx >= VIRTIO_BALLOON_S_NR + 3);
 	vb->stats[idx].tag = cpu_to_virtio16(vb->vdev, tag);
 	vb->stats[idx].val = cpu_to_virtio64(vb->vdev, val);
 }
@@ -601,6 +604,8 @@ static unsigned int update_balloon_stats(struct virtio_balloon *vb)
 				global_node_page_state(WORKINGSET_REFAULT_FILE));
 	update_stat(vb, idx++, VIRTIO_BALLOON_S_LKL_SWAPFREE,
 				pages_to_bytes(get_nr_swap_pages()));
+	update_stat(vb, idx++, VIRTIO_BALLOON_S_LKL_DISK_SWAPIN,
+				pages_to_bytes(atomic_long_read(&lkl_disk_swapin_pages)));
 
 	return idx;
 }

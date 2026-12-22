@@ -254,9 +254,16 @@ struct fallback {
 static bool fb_scatter(void *ctx) { (void)ctx; return false; }
 static bool fb_spill(void *ctx) { (void)ctx; return false; }
 
-static bool fb_balloon(void *ctx)
+static void wait_no_demand(void *ctx, uint64_t bytes) { (void)ctx; (void)bytes; }
+static void wait_no_note(void *ctx, bool gave_up, uint64_t waited_ms, uint64_t have, uint64_t target, uint64_t lent) { (void)ctx; (void)gave_up; (void)waited_ms; (void)have; (void)target; (void)lent; }
+
+/* radv_ps5_balloon_alloc: `wait` false takes only what is ready and records nothing. */
+static bool fb_balloon(void *ctx, bool wait)
 {
     struct e2e_bo *bo = ((struct fallback *)ctx)->bo;
+    static const struct radv_ps5_balloon_wait_ops ready_ops = {
+        .query = wait_query, .runs = wait_runs, .lent = wait_lent, .now_ms = wait_now, .sleep_us = wait_sleep, .demand = wait_no_demand, .settle = wait_no_demand,
+        .note = wait_no_note, .lock = wait_lock, .unlock = wait_unlock};
     static const struct radv_ps5_balloon_wait_ops wait_ops = {
         .query = wait_query, .runs = wait_runs, .lent = wait_lent, .now_ms = wait_now, .sleep_us = wait_sleep, .demand = wait_demand, .settle = wait_settle,
         .note = wait_note, .lock = wait_lock, .unlock = wait_unlock};
@@ -264,7 +271,7 @@ static bool fb_balloon(void *ctx)
     uint32_t taken = 0;
     int rc;
 
-    if (!radv_ps5_balloon_wait_claim(&wait_ops, groups_needed * PS5_BALLOON_GROUP_BYTES, false, E.wait_ms))
+    if (!radv_ps5_balloon_wait_claim(wait ? &wait_ops : &ready_ops, groups_needed * PS5_BALLOON_GROUP_BYTES, false, wait ? E.wait_ms : 0))
         return false;
     bo->count = (uint32_t)groups_needed;
     bo->groups = calloc(bo->count, sizeof(*bo->groups));
@@ -400,7 +407,7 @@ int balloon_gpu_e2e(int argc, char **argv, e2e_ctl_fn ctl)
     E.gpud.ctl = e2e_ctl;
     E.starved_enabled = (unsigned)arg_u64(argc, argv, "starved", 1);
     E.pool_free = pool_mib << 20;
-    E.wait_ms = limit_ms;
+    E.wait_ms = limit_ms < RADV_PS5_BALLOON_WAIT_MAX_MS ? limit_ms : RADV_PS5_BALLOON_WAIT_MAX_MS;   /* what the winsys waits at most */
     list = calloc(bos, sizeof(*list));
     if (!list || threads == 0 || threads > sizeof(game) / sizeof(game[0]))
         return 1;

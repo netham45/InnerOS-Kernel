@@ -269,7 +269,6 @@ struct file_ctx {
     u64 fsync_n, fsync_err, fsync_lat_sum_us, fsync_lat_max_us, last_fsync_ok_ns;     /* host fsync calls (atomics) */
     struct file_bsync bs;
     struct file_bs_stats bsi;
-    u64 trim_cap_now;            /* the line in force at the last write: trim_cap or less when the host is short of pages (diagnostic) */
     u64 trim_cap;                /* writable disks: host bytes written between trims (FILE_SWAP_TRIM_BYTES); 0 = never trim (read-only) */
     u64 dirty_bytes;             /* atomic: host bytes written since the last trim started */
     u32 trimming;                /* atomic: one writer runs the trim, the others keep writing */
@@ -564,7 +563,7 @@ file_parts_line(void *ctx, u32 disk_unit)
 
         if (n != 0)
             lkl_printf("ps5: blkdiag disk=vd%c trim cap_mib=%llu n=%llu mib=%llu avg_us=%llu max_us=%llu\n",
-                       (int)('a' + disk_unit), (unsigned long long)(__atomic_load_n(&c->trim_cap_now, __ATOMIC_RELAXED) >> 20), (unsigned long long)n,
+                       (int)('a' + disk_unit), (unsigned long long)(c->trim_cap >> 20), (unsigned long long)n,
                        (unsigned long long)(bytes >> 20), (unsigned long long)(us_sum / n), (unsigned long long)us_max);
     }
 }
@@ -809,16 +808,12 @@ static void
 file_trim_dirty(struct file_ctx *c, u64 bytes)
 {
     u32 idle = 0;
-    u64 dirty, t0, us, cap;
+    u64 dirty, t0, us;
 
     if (c->trim_cap == 0 || bytes == 0)
         return;
     dirty = __atomic_add_fetch(&c->dirty_bytes, bytes, __ATOMIC_RELAXED);
-    cap = c->trim_cap;
-    if (dev_ops->host_dirty_cap != NULL)        /* the host's free pages shrink the line (host.c host_op_dirty_cap) */
-        cap = (u64)dev_ops->host_dirty_cap((unsigned long)cap);
-    __atomic_store_n(&c->trim_cap_now, cap, __ATOMIC_RELAXED);
-    if (dirty < cap)
+    if (dirty < c->trim_cap)       /* not shrunk when the host is short of pages: more fsyncs exactly when each one is slowest (pf276: 9-30 ms became 0.4-1.2 s) */
         return;
     if (!__atomic_compare_exchange_n(&c->trimming, &idle, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
         return;

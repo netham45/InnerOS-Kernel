@@ -442,6 +442,24 @@ static void g_stats_swap(struct drv *d, int *posted, uint64_t total, uint64_t av
     drv_notify(d, 2);
     (*posted)++;
 }
+/* The same with both swap-in counters: everything (tag 0) and the swap disk's (vendor tag 18). */
+static void g_stats_disk(struct drv *d, int *posted, uint64_t total, uint64_t avail, uint64_t swapin, uint64_t disk_swapin)
+{
+    uint8_t *s = arena_alloc(70);
+    const uint16_t tags[7] = { 0, 1, 5, 6, 10, 11, 18 };
+    const uint64_t vals[7] = { swapin, 0, total, avail, 0, 0, disk_swapin };
+    void *v[1] = { s };
+    uint32_t len[1] = { 70 };
+
+    for (int i = 0; i < 7; i++) {
+        memcpy(s + i * 10, &tags[i], 2);
+        memcpy(s + i * 10 + 2, &vals[i], 8);
+    }
+    CHECK(*posted == 0 || drv_wait_used(d, 2, *posted, 3000));
+    drv_submit(d, 2, 1, v, len, 0);
+    drv_notify(d, 2);
+    (*posted)++;
+}
 static long g_ms(void)
 {
     struct timespec t;
@@ -797,8 +815,14 @@ static void t_balloon_thrash(void)
     usleep(50000);
     CHECK_EQ(s_target(&d, 512, LKL_BALLOON_F_STARVED, &eff), 0);
     CHECK_EQ(eff, 512);
+    g_stats_disk(&d, &posted, 4 * GIB, 2 * GIB, 0, 0);
     usleep(400000);                                               /* past BALLOON_THRASH_WINDOW_MS */
-    g_stats(&d, &posted, 4 * GIB, 2 * GIB, 4000 * 4096, 0, 0);    /* 4000 pages read back from swap in under half a second */
+    g_stats_disk(&d, &posted, 4 * GIB, 2 * GIB, 4000 * 4096, 0);  /* 4000 pages back from zram: decompressions, nobody waits on a disk */
+    usleep(150000);
+    CHECK_EQ(s_target(&d, 512, LKL_BALLOON_F_STARVED, &eff), 0);
+    CHECK_EQ(eff, 512);
+    usleep(400000);
+    g_stats_disk(&d, &posted, 4 * GIB, 2 * GIB, 8000 * 4096, 4000 * 4096);    /* 4000 pages read back from the swap disk in under half a second */
     CHECK(g_wait_target(&d, 0, 1500));                            /* nothing is on loan: the whole balloon goes back though the GPU is starved */
     mmio_w(&d, 0x104, 0);                                         /* the driver deflated */
     CHECK_EQ(s_target(&d, 1024, LKL_BALLOON_F_STARVED, &eff), 0);
@@ -852,11 +876,7 @@ static void t_balloon_starved(void)
         g_stats_swap(&d, &posted, 4 * GIB, 100 * MIB_, 12 * GIB);
         usleep(150000);
         CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &q), 0);
-        CHECK_EQ(q.room_pages, 1228);                                         /* 512 MiB from swap, bounded by the cap above actual (0) */
-        g_stats_swap(&d, &posted, 4 * GIB, 100 * MIB_, 0);
-        usleep(150000);
-        CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &q), 0);
-        CHECK_EQ(q.room_pages, 0);                                            /* at the floor with no swap: nothing */
+        CHECK_EQ(q.room_pages, 0);                                            /* under the floor: free swap is not memory, nothing is promised */
         g_stats_swap(&d, &posted, 4 * GIB, 411 * MIB_, 0);
         usleep(150000);
         CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &q), 0);
