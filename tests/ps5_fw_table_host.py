@@ -286,6 +286,7 @@ unsigned long long (*lkl_host_born_hook)(int, void *, void *, unsigned long long
 const struct lkl_host_backend lkl_ps5_host_backend;      /* the host view backend (ps5_hostbe.c, a661eae24) is not part of this standalone link */
 void ps5_hostbe_bind(const struct ps5_bases *b) { (void)b; }
 void ps5_bthid_bind(const struct ps5_bases *b) { (void)b; }   /* ps5_bthid.c: its own host test (ps5_bthid_host) */
+void ps5_ds4_bind(const struct ps5_bases *b) { (void)b; }     /* ps5_ds4.c: its own host test (ps5_ds4_host) */
 struct lkl_kimports lkl_core_imports;
 struct lkl_kabi lkl_core_kabi;
 /* CFI route specifications are bound from the golden wire table. */

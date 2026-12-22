@@ -582,6 +582,8 @@ extern int lkl_pf_stop(void);
 extern void ps5_panicdump_quiesce(void) __attribute__((weak));   /* core/target/ps5_diag/ps5_panicdump.c (PS5 builds only) */
 extern void ps5_bthid_start(void) __attribute__((weak));         /* core/target/ps5/ps5_bthid.c (PS5 builds only): feeds the raw HID device */
 extern int ps5_bthid_stop(void) __attribute__((weak));
+extern void ps5_ds4_start(void) __attribute__((weak));           /* core/target/ps5/ps5_ds4.c (PS5 builds only): DualShock 4 for this app */
+extern int ps5_ds4_stop(void) __attribute__((weak));
 
 static void dev_fini_worker(void *unused)
 {
@@ -589,6 +591,8 @@ static void dev_fini_worker(void *unused)
     EXIT_TRACE(PS5_EX_DEV_BEGIN, 0);
     if (ps5_bthid_stop != NULL && ps5_bthid_stop() != 0)        /* before the device it feeds goes away */
         lkl_printf("bthid: the poller did not stop in time\n");
+    if (ps5_ds4_stop != NULL && ps5_ds4_stop() != 0)
+        lkl_printf("ds4: the watcher did not stop in time: pad classes not restored\n");
     lkl_dev_fini();
     EXIT_TRACE(PS5_EX_DEV_END, 0);
     lkl_core_host_ops.thread_detach();
@@ -1690,6 +1694,8 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
             goto early_teardown;
         if (ps5_bthid_start != NULL)
             ps5_bthid_start();
+        if (ps5_ds4_start != NULL)
+            ps5_ds4_start();
     }
     if (bargs.snd_name[0] != 0) {
         struct lkl_snd_cfg scfg;

@@ -2,6 +2,7 @@
   "schema": 1,
   "family": "sony_misc",
   "helpers": [
+    {"id": "h.sony_misc.hid_pad_teardown", "deps": [], "trunk": [{"op": "pattern", "scope": {"in": "text"}, "bytes": "4c 8d 35 ?? ?? ?? ?? 48 89 df ba ?? 00 00 00 4c 89 f6 e8", "take": "start"}], "alternates": [], "validators": [], "why": "Sony's gamepad teardown takes the entry out of the table of connected gamepads."},
     {"id": "h.sony_misc.bt_submit_alt", "deps": ["ps5.func.bt_hid_submit"], "trunk": [{"op": "pattern", "scope": {"in": "func", "of": "ps5.func.bt_hid_submit", "len": 128}, "bytes": "48 89 f2 48 89 ce e8 [rel32:alt]", "take": "alt"}], "alternates": [], "validators": [{"v": "func_start"}], "why": "The submit wrapper's other queueing path."},
     {"id": "h.sony_misc.hid_bt_create", "deps": [], "trunk": [{"op": "pattern", "scope": {"in": "text"}, "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 81 ec c8 01 00 00 4c 8d 25 ?? ?? ?? ?? 49 89 ff 48 8d bd ?? ?? ?? ?? be 3f 00 00 00 49 8b 04 24 48 89 45 d0", "take": "start"}], "alternates": [], "validators": [{"v": "func_start"}], "why": "Sony's CreateDeviceBt: the frame size, the stack guard load and the 0x3f clear of its info record."},
     {
@@ -16,6 +17,7 @@
     }
   ],
   "recipes": [
+    {"id": "ps5.data.hid_pad_slots", "deps": ["h.sony_misc.hid_pad_teardown"], "trunk": [{"op": "pattern", "scope": {"in": "range", "from": "h.sony_misc.hid_pad_teardown", "len": 10}, "bytes": "4c 8d 35 [rel32:t] 48 89 df", "take": "t"}], "alternates": [], "validators": [{"v": "in_data"}], "why": "The table the teardown removes the entry from."},
     {"id": "ps5.func.bt_record_find", "deps": ["h.sony_misc.bt_submit_alt"], "trunk": [{"op": "pattern", "scope": {"in": "func", "of": "h.sony_misc.bt_submit_alt", "len": 64}, "bytes": "be [u32:mask] e8 [rel32:find]", "take": "find"}], "alternates": [], "validators": [{"v": "func_start"}], "why": "The connection-record lookup by address."},
     {"id": "ps5.func.bt_unlock", "deps": ["ps5.func.bt_lock"], "trunk": [{"op": "ref", "id": "ps5.func.bt_lock"}, {"op": "add", "n": "0x40"}], "alternates": [], "validators": [{"v": "func_start"}, {"v": "pattern", "scope": {"in": "range", "from": "$", "len": 8}, "bytes": "55 48 89 e5 53 50 89 fb"}], "why": "The unlock that follows the stack lock in the same source file."},
     {"id": "ps5.func.hid_bt_unlock", "deps": ["ps5.func.hid_bt_lock"], "trunk": [{"op": "ref", "id": "ps5.func.hid_bt_lock"}, {"op": "add", "n": "0x50"}], "alternates": [], "validators": [{"v": "func_start"}, {"v": "pattern", "scope": {"in": "range", "from": "$", "len": 24}, "bytes": "55 48 89 e5 48 8d 3d ?? ?? ?? ?? 31 f6 31 d2 31 c9"}], "why": "The unlock that follows the lock in the same source file."},

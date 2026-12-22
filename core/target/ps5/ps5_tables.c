@@ -12,6 +12,7 @@
  */
 #include "ps5_hostbe.h"
 #include "ps5_bthid.h"
+#include "ps5_ds4.h"
 #include <stddef.h>
 #include "lkl_host.h"
 #include "ps5_tables.h"
@@ -465,6 +466,7 @@ void ps5_tables_build(const struct ps5_bases *b, struct lkl_kimports *imp, struc
     ps5_pri_bind(b->text, imp);   /* LKL_PRI_ELEVATE != 0: sched_prio under the thread lock for the kthreads and the endpoint entries (ps5_pri.c); otherwise nothing */
     lkl_host_ram_exports_live = ps5_ram_exports_live;       /* the gpu device holds in-place DETACH/UNREF while a window of a lost server lives */
     ps5_bthid_bind(b);             /* the dropped-controller poller (ps5_bthid.c) */
+    ps5_ds4_bind(b);               /* DualShock 4 for this app (ps5_ds4.c) */
     ps5_hostbe_bind(b);           /* the host view backend (ps5_hostbe.c): kernel bases for the process list, maps and counters */
     imp->host_backend = &lkl_ps5_host_backend;
     ps5_ram_bind(b->text);        /* ps5_mm_adapt.c: the user-pmap entries of the projector (mm_proj_target.inc, mm_pte.c); needs the raw mtx_lock_flags_/mtx_unlock_flags_ bound above */

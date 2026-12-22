@@ -81,6 +81,11 @@
           "path": "core/target/ps5/ps5_bthid.c",
           "line": 127,
           "symbol": "PS5_FW_PS5_FUNC_HID_BT_LOCK"
+        },
+        {
+          "path": "core/target/ps5/ps5_ds4.c",
+          "line": 57,
+          "symbol": "PS5_FW_PS5_FUNC_HID_BT_LOCK"
         }
       ],
       "origin": "sony",
@@ -97,6 +102,11 @@
         {
           "path": "core/target/ps5/ps5_bthid.c",
           "line": 128,
+          "symbol": "PS5_FW_PS5_FUNC_HID_BT_UNLOCK"
+        },
+        {
+          "path": "core/target/ps5/ps5_ds4.c",
+          "line": 58,
           "symbol": "PS5_FW_PS5_FUNC_HID_BT_UNLOCK"
         }
       ],
@@ -506,6 +516,125 @@
           "path": "core/target/ps5/ps5_bthid.c",
           "line": 149,
           "symbol": "PS5_FW_PS5_CONST_BT_XFER_QUEUED"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.data.hid_pad_slots",
+      "kind": "data",
+      "space": "data",
+      "value": "0x3beae00",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ds4.c",
+          "line": 59,
+          "symbol": "PS5_FW_PS5_DATA_HID_PAD_SLOTS"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.hid_pad_slot_count",
+      "kind": "const",
+      "space": "none",
+      "value": "0x10",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ds4.c",
+          "line": 60,
+          "symbol": "PS5_FW_PS5_CONST_HID_PAD_SLOT_COUNT"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.hid_pad_entry",
+      "kind": "size",
+      "space": "none",
+      "value": "0x1a8",
+      "struct": "hid_pad_entry",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ds4.c",
+          "line": 61,
+          "symbol": "PS5_FW_PS5_SIZE_HID_PAD_ENTRY"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.hid_pad_entry.vendor",
+      "kind": "off",
+      "space": "none",
+      "value": "0x28",
+      "struct": "hid_pad_entry",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ds4.c",
+          "line": 62,
+          "symbol": "PS5_FW_PS5_OFF_HID_PAD_ENTRY_VENDOR"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.hid_pad_entry.product",
+      "kind": "off",
+      "space": "none",
+      "value": "0x2a",
+      "struct": "hid_pad_entry",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ds4.c",
+          "line": 63,
+          "symbol": "PS5_FW_PS5_OFF_HID_PAD_ENTRY_PRODUCT"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.hid_pad_entry.class",
+      "kind": "off",
+      "space": "none",
+      "value": "0xa4",
+      "struct": "hid_pad_entry",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ds4.c",
+          "line": 64,
+          "symbol": "PS5_FW_PS5_OFF_HID_PAD_ENTRY_CLASS"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.hid_pad_entry.class_gated",
+      "kind": "off",
+      "space": "none",
+      "value": "0xa4",
+      "struct": "hid_pad_entry",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ds4.c",
+          "line": 65,
+          "symbol": "PS5_FW_PS5_OFF_HID_PAD_ENTRY_CLASS_GATED"
         }
       ],
       "origin": "sony",

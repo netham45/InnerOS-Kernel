@@ -12,6 +12,7 @@
     {"ids": ["kabi.offset.thread.td_endcopy", "kabi.offset.thread.td_pcb"], "reason": "The copy extent marker coincides with the beginning of the embedded PCB field."},
     {"ids": ["inline.struct.thread.td_critnest", "ps5.off.thread.td_pending_interrupt"], "reason": "The inline critical-nesting field and Sony interrupt gate have independent evidence."},
     {"ids": ["inline.struct.thread.td_md", "ps5.off.thread.td_pending_trap"], "reason": "The machine-dependent field and pending-trap gate are distinct semantics at this slot."},
-    {"ids": ["helpers.vm_page_allocator_zero_flags_field", "ps5.off.vm_page.flags"], "reason": "The ledger explicitly distinguishes the allocator's zero-flags operand from vm_page.flags."}
+    {"ids": ["helpers.vm_page_allocator_zero_flags_field", "ps5.off.vm_page.flags"], "reason": "The ledger explicitly distinguishes the allocator's zero-flags operand from vm_page.flags."},
+    {"ids": ["ps5.off.hid_pad_entry.class", "ps5.off.hid_pad_entry.class_gated"], "reason": "One field, found from two different stores so that the class-2 write is proven on each firmware."}
   ]
 }

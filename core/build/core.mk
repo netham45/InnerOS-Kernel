@@ -116,6 +116,7 @@ ifneq ($(findstring -DLKL_PF=1,$(PS5_EXTRA_CFLAGS)),)
 CORE_SOURCES += core/target/ps5/ps5_pf.c core/target/ps5/ps5_hostwait.c core/target/ps5/ps5_vitals.c core/target/ps5/ps5_vitals_fmt.c
 endif
 CORE_SOURCES += core/target/ps5_diag/ps5_panicdiag.c core/target/ps5_diag/ps5_gpuhang.c core/target/ps5_diag/ps5_panicdump.c
+CORE_SOURCES += core/target/ps5/ps5_ds4.c
 CORE_SOURCES += core/target/ps5/ps5_bthid.c core/target/ps5/ps5_hostbe.c core/target/ps5/ps5_hostview.c core/target/ps5/ps5_hostfs.c core/target/ps5/ps5_stage.c core/target/ps5/ps5_tables.c core/target/ps5/ps5_adapt.c core/target/ps5/ps5_ampr_diag.c
 CORE_SOURCES += core/target/ps5/ps5_hwdiag.c core/target/ps5/ps5_hwdiag_fmt.c       # boot-time MCA/PAT/MTRR report + memory-type event log (docs/PS5_FIRST_CORE_RUN.md "Memory-type audit")
 CORE_SOURCES += core/target/ps5/ps5_hwdecomp.c core/target/ps5_hwdecomp/ps5_hwdecomp_lib.c   # opt-in hardware decompression experiment (ps5_hwdecomp=1; docs/PS5_HWDECOMP.md); the library has no firmware fact in it, so it lives outside the literal-lint tree core/target/ps5
