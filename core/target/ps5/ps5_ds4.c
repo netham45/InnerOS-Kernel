@@ -9,7 +9,11 @@
  *
  * The write is made under the HID layer's own lock, which is held whenever an entry is added to or freed from the table, and only on an
  * entry that reads as a DualShock 4 with the refused class.  The kernel assigns the class again when a pad reconnects, so the table is
- * watched for as long as the core runs; on a normal halt the pads changed here get their class back. */
+ * watched for as long as the core runs; on a normal halt the pads changed here get their class back.
+ *
+ * SceSysCore reads the class when a title starts, before this core boots, so the resident loader's step (the staged 504 call,
+ * stage INIT, in the loader's own thread right before the launcher starts the title) makes one pass first: ps5_ds4_pass, the
+ * same scan under the same lock, taken with the kernel's try variant so the launch never waits for it. */
 #include "ps5_ds4.h"
 #include "ps5_fw.h"
 #include "lkl_host.h"
@@ -18,6 +22,8 @@ extern int lkl_printf(const char *fmt, ...);            /* the core log ring */
 
 #define SLOTS_MAX       32u
 #define PERIOD_MS       100u
+#define PASS_TRIES      64u             /* ps5_ds4_pass: attempts at the HID lock, PASS_SPIN pauses apart (about 1M pauses: ms, at most ~20 ms), then it skips */
+#define PASS_SPIN       16384u
 #define SONY_VENDOR     0x054cu
 #define DS4_PRODUCT     0x05c4u         /* DualShock 4 */
 #define DS4_V2_PRODUCT  0x09ccu         /* DualShock 4, second revision */
@@ -83,14 +89,11 @@ static int is_ds4(const lkl_u8 *entry, unsigned *product)
            (*product == DS4_PRODUCT || *product == DS4_V2_PRODUCT || *product == DS4_USB_PRODUCT);
 }
 
-void ps5_ds4_tick(void)
+/* One pass over the gamepad table; the caller holds the HID lock.  Fills c with what to report and returns how many. */
+static unsigned scan(struct change *c)
 {
-    struct change c[SLOTS_MAX];
     unsigned i, n = 0;
 
-    if (g_env == 0)
-        return;
-    g_env->hid_lock();
     for (i = 0; i < g_env->slot_count; i++) {
         lkl_u8 *entry = g_env->slots[i];
         volatile lkl_u32 *cls;
@@ -108,18 +111,70 @@ void ps5_ds4_tick(void)
             *cls = PS5_DS4_CLASS_PERMITTED;
             g_changed[i] = entry;
             wrote = 1;
+        } else if (v == PS5_DS4_CLASS_PERMITTED) {
+            g_changed[i] = entry;       /* the kernel never gives a DualShock 4 this class: an earlier InnerOS run did; the halt gives it back */
         }
         if (wrote || g_seen[i] != entry)
             c[n++] = (struct change){ .slot = i, .product = product, .cls = v, .wrote = wrote };
         g_seen[i] = entry;
     }
-    g_env->hid_unlock();
+    return n;
+}
+
+static void report(const struct change *c, unsigned n)
+{
+    unsigned i;
+
     for (i = 0; i < n; i++) {
         if (c[i].wrote)
             lkl_printf("ds4: slot %u 054c:%04x class %u -> %u\n", c[i].slot, c[i].product, c[i].cls, PS5_DS4_CLASS_PERMITTED);
         else
             lkl_printf("ds4: slot %u 054c:%04x class %u, not changed\n", c[i].slot, c[i].product, c[i].cls);
     }
+}
+
+void ps5_ds4_tick(void)
+{
+    struct change c[SLOTS_MAX];
+    unsigned n;
+
+    if (g_env == 0)
+        return;
+    g_env->hid_lock();
+    n = scan(c);
+    g_env->hid_unlock();
+    report(c, n);
+}
+
+int ps5_ds4_pass(void)
+{
+    struct change c[SLOTS_MAX];
+    unsigned i, tries, spin, n;
+
+    if (!g_env || !g_env->mtx_trylock || !g_env->hid_mtx_word) {
+        lkl_printf("ds4: pass skipped: %s\n", !g_env ? "off" : "no try variant of the HID lock on this firmware");
+        return PS5_DS4_PASS_OFF;
+    }
+    if (g_thread)
+        return PS5_DS4_PASS_OFF;        /* the watcher owns the table */
+    /* Sony's lock function is mtx_lock(word, 0, 0, 0); its try variant takes the same arguments.  It never waits: busy = 0. */
+    for (tries = PASS_TRIES; !g_env->mtx_trylock(g_env->hid_mtx_word, 0, 0, 0);) {
+        if (!--tries) {
+            lkl_printf("ds4: pass skipped: the HID lock stayed busy\n");
+            return PS5_DS4_PASS_BUSY;
+        }
+        for (spin = PASS_SPIN; spin; spin--)
+            __builtin_ia32_pause();
+    }
+    /* Report every DualShock 4 the pass finds; one at class 2 is counted as changed again by scan. */
+    for (i = 0; i < SLOTS_MAX; i++)
+        g_seen[i] = g_changed[i] = 0;
+    n = scan(c);
+    g_env->hid_unlock();
+    report(c, n);
+    if (!n)
+        lkl_printf("ds4: pass: no DualShock 4 connected\n");
+    return PS5_DS4_PASS_DONE;
 }
 
 void ps5_ds4_restore(void)

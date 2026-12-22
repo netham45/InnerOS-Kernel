@@ -35,5 +35,8 @@ int ps5_ampr_diag_hb(char *buf, unsigned long len, unsigned long long sampler_td
 /* The opt-in hardware decompression experiment (ps5_hwdecomp.c, tests/ps5_hwdecomp_host.py) is bound by every stage and started by a successful BOOT; the staged harness runs neither. */
 void ps5_hwdecomp_bind(const void *bases) { (void)bases; }
 void ps5_hwdecomp_boot(void) { }
+/* The DualShock 4 class change (ps5_ds4.c, tests/ps5_ds4_host.py): bound by every stage, one pass at the end of stage INIT. */
+void ps5_ds4_bind(const void *bases) { (void)bases; }
+int ps5_ds4_pass(void) { return 0; }
 /* The stats line of ps5_ptpool.c reads the host's lazy-unmap counters (host_mem.c, struct lkl_host_kmap_stats: seven u64); the staged harness has no host layer, so all of them read zero. */
 void lkl_host_kmap_stats(void *out) { unsigned long long *p = out; for (int i = 0; i < 7; i++) p[i] = 0; }

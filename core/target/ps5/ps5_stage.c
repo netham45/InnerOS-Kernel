@@ -39,6 +39,7 @@
 #include "ps5_ampr_diag.h"
 #include "ps5_hwdecomp.h"
 #include "ps5_hwdiag.h"
+#include "ps5_ds4.h"
 #include "lkl_target.h"
 
 /* The header's `align` field is the target's value (core/entry/blob_header.c).  The check lives here, in the PS5 target code, so that the portable core files gain no new inline contract. */
@@ -1022,8 +1023,10 @@ int ps5_stage_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, cons
         return finish(td, req, req, PS5_E_OK);
     }
 #endif
-    if (req == PS5_STAGE_INIT)
+    if (req == PS5_STAGE_INIT) {
+        (void)ps5_ds4_pass();       /* the loader step, right before the title starts: a DualShock 4 the title can use (logged, never fails the step) */
         return finish(td, req, PS5_STAGE_INIT, PS5_E_OK);
+    }
 
 #if PS5_CORE_STAGE_MAX >= PS5_STAGE_BOOT
     /* ---- stage 3: BOOT + HALT ---- */

@@ -1,5 +1,6 @@
 /* core/target/ps5/ps5_ds4.c against a model of Sony's gamepad table: which entries it writes, when, and what it gives back. */
 #include <assert.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -37,6 +38,29 @@ static void unlock(void) { assert(held); held = 0; }
 static const struct ps5_ds4_env model = {
     .hid_lock = lock, .hid_unlock = unlock, .slots = slots, .slot_count = 16, .entry_size = ENTRY,
     .off_vendor = 0x28, .off_product = 0x2a, .off_class = 0xa4, .off_class_gated = 0xa4,
+};
+
+/* The kernel's try variant on the HID lock's word: busy for the first `busy` attempts (UINT_MAX = for ever). */
+static uint64_t mtx_word;
+static unsigned busy, attempts;
+static int trylock(void *word, int opts, const char *file, int line)
+{
+    assert(word == &mtx_word && opts == 0 && file == NULL && line == 0);
+    attempts++;
+    if (busy != 0) {
+        if (busy != UINT_MAX)
+            busy--;
+        return 0;
+    }
+    assert(!held);
+    held = 1;
+    return 1;
+}
+
+static const struct ps5_ds4_env loader = {
+    .hid_lock = lock, .hid_unlock = unlock, .slots = slots, .slot_count = 16, .entry_size = ENTRY,
+    .off_vendor = 0x28, .off_product = 0x2a, .off_class = 0xa4, .off_class_gated = 0xa4,
+    .mtx_trylock = trylock, .hid_mtx_word = &mtx_word,
 };
 
 static void pad(struct entry *e, unsigned vendor, unsigned product, unsigned cls)
@@ -97,6 +121,47 @@ int main(void)
     ps5_ds4_set_env(&bad);
     ps5_ds4_tick();
     assert(cls(&ds4) == 1);
+
+    /* The loader step's pass (ps5_ds4_pass): a fresh bind each step, the HID lock only through the try variant. */
+    memset(slots, 0, sizeof(slots));
+    ps5_ds4_set_env(&loader);
+    attempts = 0;
+    assert(ps5_ds4_pass() == PS5_DS4_PASS_DONE && attempts == 1 && !held);         /* no DualShock 4 */
+
+    pad(&dualsense, 0x054c, 0x0ce6, 1);                         /* DualSense only: not a byte changes */
+    before = dualsense;
+    slots[2] = &dualsense;
+    assert(ps5_ds4_pass() == PS5_DS4_PASS_DONE && !held);
+    assert(!memcmp(&dualsense, &before, sizeof(before)));
+
+    pad(&ds4, 0x054c, 0x05c4, 1);                               /* a DualShock 4 connected before the launch: class 1 -> 2 */
+    pad(&ds4v2, 0x054c, 0x09cc, 2);                             /* one a killed core left at class 2: kept, and counted as ours */
+    slots[5] = &ds4;
+    slots[11] = &ds4v2;
+    ps5_ds4_set_env(&loader);
+    assert(ps5_ds4_pass() == PS5_DS4_PASS_DONE && !held);
+    assert(cls(&ds4) == 2 && cls(&ds4v2) == 2 && !memcmp(&dualsense, &before, sizeof(before)));
+    assert(ps5_ds4_pass() == PS5_DS4_PASS_DONE && cls(&ds4) == 2);                 /* already class 2: nothing to do */
+    ps5_ds4_restore();                                          /* the core's normal halt: both get class 1 back */
+    assert(cls(&ds4) == 1 && cls(&ds4v2) == 1 && !held);
+
+    attempts = 0;                                               /* the lock held for a moment: taken on a later attempt */
+    busy = 3;
+    assert(ps5_ds4_pass() == PS5_DS4_PASS_DONE && attempts == 4 && cls(&ds4) == 2 && !held);
+
+    pad(&ds4, 0x054c, 0x05c4, 1);                               /* the lock stays busy: bounded, skipped, nothing read or written */
+    attempts = 0;
+    busy = UINT_MAX;
+    assert(ps5_ds4_pass() == PS5_DS4_PASS_BUSY && attempts == 64 && cls(&ds4) == 1 && !held);
+    busy = 0;
+
+    struct ps5_ds4_env no_try = loader;                         /* a firmware without the try variant: the pass is skipped */
+    no_try.mtx_trylock = NULL;
+    no_try.hid_mtx_word = NULL;
+    ps5_ds4_set_env(&no_try);
+    assert(ps5_ds4_pass() == PS5_DS4_PASS_OFF && cls(&ds4) == 1 && !held);
+    ps5_ds4_set_env(NULL);                                      /* the feature off (a firmware ID missing) */
+    assert(ps5_ds4_pass() == PS5_DS4_PASS_OFF && cls(&ds4) == 1);
     puts("ps5_ds4_host: ok");
     return 0;
 }
