@@ -1262,7 +1262,10 @@ static int fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, co
     FINI_STEP(12);
     e = lkl_host_leavers_gone(PS5_FINI_LEAVE_MS);
     if (e) {
-        lkl_printf("ps5: FINI: a core kernel thread has not left the blob text (errno %d): refused, retry allowed\n", e);
+        const struct lkl_host_leaver *s = lkl_host_leaver_stuck();
+
+        lkl_printf("ps5: FINI: %u core kernel thread(s) have not left the blob text, one is '%s' tid %u td_state %u (errno %d): refused, "
+                   "retry allowed\n", s->alive, s->name, s->tid, s->state, e);
         set_result(td, 0, PS5_STATUS(PS5_CORE_STAGE_MAX, 0, 0, PS5_E_DETAIL(PS5_E_FINI_LEAVERS, e)));
         return LKL_EBUSY;
     }

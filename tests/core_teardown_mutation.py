@@ -22,13 +22,16 @@ TEST_FILES = ["tests/core_entry_host.py", "tests/core_entry_host.c", "tests/core
 M = [
     (BOOT, ENTRY, "leaked stacks never abandoned (HALT refused for ever by lkl_host_fini)", "            (void)lkl_host_stack_abandon();\n", "            (void)0;\n"),
     (BOOT, ENTRY, "abandon after the guest RAM was released (the refusal comes after the release again)",
-     "            teardown_detail();\n            (void)lkl_host_stack_abandon();\n        }\n        lkl_host_mem_release();",
-     "            teardown_detail();\n        }\n        lkl_host_mem_release();\n        if (hs.ntask_stack != 0)\n            (void)lkl_host_stack_abandon();"),
+     "            (void)lkl_host_stack_abandon();\n        }\n        if (host_thread_fini() != 0) {\n            TEARDOWN_BUSY(\"host-anchor\", 0, 0);\n            return LKL_EBUSY;\n        }\n        e = lkl_host_mem_release();\n",
+     "        }\n        if (host_thread_fini() != 0) {\n            TEARDOWN_BUSY(\"host-anchor\", 0, 0);\n            return LKL_EBUSY;\n        }\n        e = lkl_host_mem_release();\n        if (hs.ntask_stack != 0 && !lkl_ld32(&lkl_keep.proc_up))\n            (void)lkl_host_stack_abandon();\n"),
     (BOOT, ENTRY, "refusals not written to the ring (the production behaviour of R39/R43t)", "#define TEARDOWN_BUSY(what, a, b) teardown_busy(what, a, b)", "#define TEARDOWN_BUSY(what, a, b) ((void)(a), (void)(b), (void)teardown_busy)"),
     (BOOT, ENTRY, "identical refusals logged every time (ring flooded at 10 retries per second)", "int changed = td_last_what != what || td_last_a != a || td_last_b != b;", "int changed = 1;"),
     (BOOT, ENTRY, "no repeat line (a stuck teardown looks dead)", "} else if (++td_same % TD_REPEAT_EVERY != 0) {", "} else if (1) {"),
     (BOOT, ENTRY, "no detail line (nkthread/nparked/ntask_stack/proc balance missing)", "    if (changed && what[0] != 'f' /* frame */ && what[0] != 'c' /* console */)\n        teardown_detail();", "    (void)teardown_detail;"),
     (BOOT, ENTRY, "spare kthreads not stopped before the kthread wait (FINI of a PREPAREd core refused after its whole bound)", "        lkl_host_spare_stop();\n", ""),
+    (BOOT, ENTRY, "spare kthreads told to stop only after the kthread wait (the wait runs out before they are told)",
+     "        lkl_host_spare_stop();\n        for (;;) {\n            host_rec_for_each(reap_one, (void *)0);\n            lkl_host_stats(&hs);\n            if (hs.nkthread <= lkl_host_irq_pump_count()) /* the IRQ pumps remain until host_thread_fini */\n                break;\n            if (!teardown_left(start_ns, timeout_ms)) {\n                TEARDOWN_BUSY(\"kthreads\", hs.nkthread, hs.nparked);\n",
+     "        for (;;) {\n            host_rec_for_each(reap_one, (void *)0);\n            lkl_host_stats(&hs);\n            if (hs.nkthread <= lkl_host_irq_pump_count()) /* the IRQ pumps remain until host_thread_fini */\n                break;\n            if (!teardown_left(start_ns, timeout_ms)) {\n                TEARDOWN_BUSY(\"kthreads\", hs.nkthread, hs.nparked);\n                lkl_host_spare_stop();\n"),
     (STK, HOSTOPS, "abandon does not release the accounting (host_fini still refuses)", "    H_STORE(&abandoned, 1);\n    return n;", "    (void)abandoned;\n    return n;"),
     (STK, HOSTOPS, "abandon flag survives the next init (clean accounting lost)", "    H_STORE(&abandoned, 0);\n    H_STORE(&hw_task_max, 0);", "    H_STORE(&hw_task_max, 0);"),
 ]

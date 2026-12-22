@@ -87,7 +87,8 @@ struct leaver {
 static struct leaver g_leave[LEAVE_RING];
 static u32 g_nleave;
 static int (*g_leave_pause)(const char *, lki_sbt, lki_sbt, int);
-static unsigned g_leave_off_tid, g_leave_off_state;
+static unsigned g_leave_off_tid, g_leave_off_state, g_leave_off_name;
+static struct lkl_host_leaver g_stuck;       /* a thread the last refused wait was still waiting for */
 
 static void
 leave_note(void)
@@ -118,6 +119,13 @@ leave_reset(void)
     g_leave_pause = host_ki->pause_sbt;
     g_leave_off_tid = (unsigned)host_kabi->thread_td_tid;
     g_leave_off_state = (unsigned)host_kabi->thread_td_state;
+    g_leave_off_name = (unsigned)host_kabi->thread_td_name;
+}
+
+const struct lkl_host_leaver *
+lkl_host_leaver_stuck(void)
+{
+    return &g_stuck;
 }
 
 int
@@ -129,6 +137,7 @@ lkl_host_leavers_gone(lkl_u32 timeout_ms)
         return 0;
     for (;;) {
         u32 i, alive = 0;
+        char *stuck = NULL;
 
         for (i = 0; i < LEAVE_RING; i++) {
             char *td = (char *)(unsigned long)H_LOAD(&g_leave[i].td);
@@ -137,13 +146,23 @@ lkl_host_leavers_gone(lkl_u32 timeout_ms)
                 continue;
             if (H_LOAD((volatile u32 *)(td + g_leave_off_tid)) != H_LOAD(&g_leave[i].tid))
                 continue;                       /* the struct thread now belongs to another thread */
-            if (H_LOAD((volatile u32 *)(td + g_leave_off_state)) != 0)
+            if (H_LOAD((volatile u32 *)(td + g_leave_off_state)) != 0) {
                 alive++;                        /* not TDS_INACTIVE: still on a CPU or runnable */
+                stuck = td;
+            }
         }
         if (alive == 0)
             return 0;
-        if (waited >= timeout_ms)
+        if (waited >= timeout_ms) {             /* say which: the struct thread stays mapped, its name with it */
+            g_stuck.tid = H_LOAD((volatile u32 *)(stuck + g_leave_off_tid));
+            g_stuck.state = H_LOAD((volatile u32 *)(stuck + g_leave_off_state));
+            g_stuck.alive = alive;
+            for (i = 0; i + 1u < sizeof(g_stuck.name) && g_leave_off_name != (unsigned)LKL_KABI_ABSENT; i++)
+                if ((g_stuck.name[i] = ((volatile char *)stuck)[g_leave_off_name + i]) == 0)
+                    break;
+            g_stuck.name[i] = 0;
             return LKL_EBUSY;
+        }
         (void)g_leave_pause("lklleave", 4294967ll /* 1 ms */, 0, 0);
         waited++;
     }

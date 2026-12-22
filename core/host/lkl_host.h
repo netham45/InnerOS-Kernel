@@ -193,6 +193,9 @@ void lkl_host_thread_unpin(void *proc);
 /* LKL_TARGET_TRACK_LEAVERS targets (the PS5 finalizer): 0 once every kthread that ever ran in this host layer has left the blob's text for good
  * (see host_thread.c, "Leavers"); LKL_EBUSY after timeout_ms.  Callable after lkl_host_fini; trivially 0 where the target does not track. */
 int lkl_host_leavers_gone(lkl_u32 timeout_ms);
+/* After LKL_EBUSY from the wait above: how many threads were still in the blob's text, and one of them. */
+struct lkl_host_leaver { lkl_u32 tid, state, alive; char name[24]; };
+const struct lkl_host_leaver *lkl_host_leaver_stuck(void);
 
 /* Each IRQ source has one pump owner. There is one pump per guest CPU.
  * Native callbacks only set their source bit and wake that pump; they never

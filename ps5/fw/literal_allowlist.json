@@ -8,6 +8,11 @@
     "ps5/iface/runtime/*.h"
   ],
   "live_entries": {
+    "core/host/host_thread.c:3438b3eaf6757b4c:0": "zero/null/init",
+    "core/host/host_thread.c:212c20fbb85a6730:0": "zero/null/init",
+    "core/host/host_thread.c:212c20fbb85a6730:1u": "unit/index",
+    "core/host/host_thread.c:aa31b1907becdd2d:0": "zero/null/init",
+    "core/host/host_thread.c:6d8206d16f61e81b:0": "zero/null/init",
     "core/host/host_thread.c:0271df3b37d3dfef:0": "zero/null/init",
     "core/host/host_thread.c:04438cb3ee7716ed:0": "zero/null/init",
     "core/host/host_thread.c:04561a09411dfdb6:0": "zero/null/init",
