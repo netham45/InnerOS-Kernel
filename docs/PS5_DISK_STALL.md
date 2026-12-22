@@ -165,6 +165,9 @@ kernel write may leave a page half-written (it was protected mid-copy, as on any
 
 ## 6. Console check (next run)
 
+`ps5: trail d0rec+0 ...` / `d0rec+44 ...` (every 15 s, and in a deep dump) are the 34 words of domain 0's counter record from its reserve word (+0x74): +0x80 free, +0x94 and +0x9c as in `d0=`, the rest
+the wire, active, inactive and laundry counts.  Compare a line taken while `d0lo` is at or below 0 with a healthy one from the same boot: the field that grew names what took the pool.
+
 `blkdiag disk=vda trim` lines (root now trims) and `blkdiag dur ... unsynced_ms` of vda staying under a few seconds during a long write; no `vmwait` windows during Steam shader replay;
 
 `ps5: trail host ... sp=<hit>/<miss> rs=<hit>/<miss>` present and `sp` hits growing; in a famine (`blk hostwait ... wmesg=vmwait` windows) `lease-long ... comm=kthreadd` with `blocked_ms` > 250 ms must be

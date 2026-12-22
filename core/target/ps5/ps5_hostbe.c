@@ -327,6 +327,31 @@ int lkl_target_host_d0(unsigned int v[4])
     return 1;
 }
 
+/* Domain 0's whole counter record for the trail (core/entry/trail.c), 0x88 bytes from the reserve word at +0x74: FreeBSD's per-domain vmmeter, where the wire, active, inactive and laundry counts sit
+ * beside free and reserve.  `d0lo=` shows the pool running out; these say which of them took it.  Two halves, one line each (a producer line holds 188 characters).  Plain loads, no lock, never sleeps. */
+static int d0_record_line(char *buf, unsigned long n, unsigned first)
+{
+    extern int host_snprintf(char *b, unsigned long size, const char *fmt, ...) __attribute__((visibility("hidden")));
+    ps5_u64 b;
+    unsigned long o;
+    unsigned i;
+    int r;
+
+    if (hb_text == 0 || n == 0)
+        return 0;
+    b = hb_text + ps5_fw(PS5_FW_PS5_DATA_VM_COUNTERS) + ps5_fw(PS5_FW_PS5_OFF_VM_COUNTERS_RESERVE);
+    r = host_snprintf(buf, n, "d0rec+%x", first * 4u);
+    for (i = first, o = r > 0 ? (unsigned long)r : 0; i < first + 17u && o + 1 < n; i++, o += (unsigned long)r) {
+        r = host_snprintf(buf + o, n - o, " %x", rd32(b + 4u * i));
+        if (r < 0)
+            break;
+    }
+    return (int)(o < n ? o : n - 1);
+}
+
+int lkl_target_d0_record_lo_line(char *buf, unsigned long n) { return d0_record_line(buf, n, 0); }
+int lkl_target_d0_record_hi_line(char *buf, unsigned long n) { return d0_record_line(buf, n, 17); }
+
 static int hb_mem_info(struct lkl_host_mem_info *out)
 {
     typedef int (*avail_fn)(int, ps5_u64 *, ps5_u64, ps5_u64, ps5_u64 *);
