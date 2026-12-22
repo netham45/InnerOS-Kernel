@@ -44,7 +44,9 @@ int lkl_trigger_irq(int irq);                    /* LKL kernel: takes the lease 
 #define LISTED_MAX 32u
 #define HOLDOFF_MAX 16u
 #define HOLDOFF_NS 2000000000ull                 /* a refused import, or one the guest dropped, is not retried at once */
-#define IO_TIMEOUT_S 1
+#define IO_TIMEOUT_S 1                           /* one socket wait: how soon a stop or DEAD is noticed */
+#define IO_IDLE_SLICES 5                         /* silent waits before an exchange fails: usbipd stalls while it claims devices */
+#define LIST_FAILURES 3                          /* lists failed in a row before the imports are given up for a usbipd that still listens */
 #define CONNECTED_MS 500u                        /* the device list is asked for this often */
 #define WAITING_MS 2000u                         /* one connection attempt this often while usbipd does not answer */
 
@@ -59,6 +61,8 @@ int lkl_trigger_irq(int irq);                    /* LKL kernel: takes the lease 
 #define FB_MSG_WAITALL 0x40
 #define FB_MSG_NOSIGNAL 0x20000
 #define FB_ECONNREFUSED 61
+#define FB_ECONNRESET 54
+#define FB_EWOULDBLOCK 35
 #define FB_EPROTO 92
 #define FB_FIONBIO 0x8004667eUL                  /* _IOW('f', 126, int) */
 #define UIOSEG_SYS 1
@@ -93,6 +97,7 @@ static struct {
     struct import imp[SLOTS];                    /* `lock`: the thread and the guest's host_usb calls */
     struct holdoff hold[HOLDOFF_MAX];            /* `lock` */
     char listed[LISTED_MAX][32];                 /* the thread only */
+    unsigned failures;                           /* the thread only: lists failed in a row */
     unsigned char record[DEVICE_BYTES + 4 * 255];
     void *lock;
     lkl_thread_t tid;
@@ -200,11 +205,12 @@ send_all(int fd, const void *data, unsigned long length)
     return 0;
 }
 
-/* `length` bytes, or an error: a peer that closed early, or nothing for IO_TIMEOUT_S. */
+/* `length` bytes, or an error: a peer that closed early, or nothing for IO_IDLE_SLICES waits of IO_TIMEOUT_S (at once when stopping). */
 static int
 recv_all(void *so, void *data, unsigned long length)
 {
     unsigned long done = 0;
+    unsigned idle = 0;
 
     while (done < length) {
         lkl_u8 uiob[160] __attribute__((aligned(8)));
@@ -221,10 +227,13 @@ recv_all(void *so, void *data, unsigned long length)
         *(void **)(uiob + KB->uio_uio_td) = cur_td();
         e = KI->soreceive(so, NULL, uiob, NULL, NULL, &flags);
         got = (long)(length - done) - *(long *)(uiob + KB->uio_uio_resid);
+        if (e == FB_EWOULDBLOCK && got == 0 && ++idle < IO_IDLE_SLICES && !__atomic_load_n(&U.stop, __ATOMIC_ACQUIRE) && !lkl_host_is_dead())
+            continue;
         if (e != 0)
             return e;
         if (got <= 0)
             return FB_EPROTO;
+        idle = 0;
         done += (unsigned long)got;
     }
     return 0;
@@ -279,7 +288,25 @@ link_open(struct link *l, unsigned code, unsigned answer, const void *body, unsi
     return e;
 }
 
-/* The exported busids into U.listed; their number, or -1 when usbipd does not answer. */
+#define LIST_GONE (-1)                           /* usbipd is not there, or has failed LIST_FAILURES times in a row */
+#define LIST_FAILED (-2)                         /* this list failed; the imports stay */
+
+/* Nobody listens, or the peer ended the exchange: gone at once.  A timeout may only be a busy usbipd. */
+static int
+list_failure(int e)
+{
+    __atomic_store_n(&U.st.last_error, (lkl_u32)e, __ATOMIC_RELAXED);
+    if (e == FB_ECONNREFUSED) {
+        COUNT(refused);
+        return LIST_GONE;
+    }
+    COUNT(list_failed);
+    if (e == FB_ECONNRESET || e == FB_EPROTO || ++U.failures >= LIST_FAILURES)
+        return LIST_GONE;
+    return LIST_FAILED;
+}
+
+/* The exported busids into U.listed; their number, or LIST_GONE / LIST_FAILED. */
 static int
 list_devices(void)
 {
@@ -289,14 +316,8 @@ list_devices(void)
     int e, n = 0;
 
     e = link_open(&l, OP_REQ_DEVLIST, OP_REP_DEVLIST, NULL, 0);
-    if (e != 0) {
-        if (e == FB_ECONNREFUSED)
-            COUNT(refused);
-        else
-            COUNT(list_failed);
-        __atomic_store_n(&U.st.last_error, (lkl_u32)e, __ATOMIC_RELAXED);
-        return -1;
-    }
+    if (e != 0)
+        return list_failure(e);
     e = recv_all(l.so, word, sizeof(word));
     count = e == 0 ? be32(word) : 0;
     for (i = 0; e == 0 && i < count && n < (int)LISTED_MAX; i++) {
@@ -312,11 +333,9 @@ list_devices(void)
         copy(U.listed[n++], U.record + 256, 32);
     }
     link_close(&l);
-    if (e != 0) {
-        COUNT(list_failed);
-        __atomic_store_n(&U.st.last_error, (lkl_u32)e, __ATOMIC_RELAXED);
-        return -1;
-    }
+    if (e != 0)
+        return list_failure(e);
+    U.failures = 0;
     COUNT(lists);
     return n;
 }
@@ -501,15 +520,17 @@ usb_main(void *unused)
         if (__atomic_load_n(&U.stop, __ATOMIC_ACQUIRE) || lkl_host_is_dead())
             break;
         count = list_devices();
-        __atomic_store_n(&U.st.connected, count >= 0, __ATOMIC_RELAXED);
-        retire(count);
+        if (count != LIST_FAILED) {
+            __atomic_store_n(&U.st.connected, count >= 0, __ATOMIC_RELAXED);
+            retire(count);
+        }
         for (j = 0; j < count && !__atomic_load_n(&U.stop, __ATOMIC_ACQUIRE) && !lkl_host_is_dead(); j++) {
             struct import *slot = wanted(U.listed[j]);
 
             if (slot != NULL)
                 import_device(slot, U.listed[j]);
         }
-        (void)lkl_mw_wait_ms_teardown(&mw, &U.kick, seen, count < 0 ? WAITING_MS : CONNECTED_MS);
+        (void)lkl_mw_wait_ms_teardown(&mw, &U.kick, seen, count == LIST_GONE ? WAITING_MS : CONNECTED_MS);
     }
     if (!lkl_host_is_dead())
         retire(-1);                              /* closes what the guest never saw; under DEAD the net layer's teardown does */

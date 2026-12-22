@@ -633,11 +633,22 @@ test_usbipd_dies_and_returns(void)
     a = next(3000);
     CHECK(a.event == LKL_HOST_USB_EVENT_ATTACH && strcmp(a.busid, "1-1") == 0);
 
-    /* a usbipd that accepts and never answers counts as gone after the receive timeout */
+    /* a usbipd that stalls through one list keeps its imports */
+    refused = snap().list_failed;
     pthread_mutex_lock(&srv_mu);
     srv_mute = 1;
     pthread_mutex_unlock(&srv_mu);
-    a = next(3000);
+    WAIT_FOR(snap().list_failed == refused + 1, 7000);
+    pthread_mutex_lock(&srv_mu);
+    srv_mute = 0;
+    pthread_mutex_unlock(&srv_mu);
+    CHECK(next(1500).event == LKL_HOST_USB_EVENT_NONE && snap().live == 1 && snap().connected == 1);
+
+    /* one that never answers counts as gone after several failed lists */
+    pthread_mutex_lock(&srv_mu);
+    srv_mute = 1;
+    pthread_mutex_unlock(&srv_mu);
+    a = next(20000);
     CHECK(a.event == LKL_HOST_USB_EVENT_DETACH);
     CHECK(net_close(a.handle) == 1);
     closed(a.handle);
