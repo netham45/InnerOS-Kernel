@@ -55,22 +55,25 @@ radv_ps5_spill_fits(uint64_t bytes, uint64_t flexible_available)
 
 /* ---- the wait ---- */
 
-#define RADV_PS5_BALLOON_WAIT_MAX_MS 12000u  /* never longer than this; PS5WL_BALLOON_WAIT_MS overrides it (0 = do not wait).  A buffer that waits for a swap-bound guest to inflate lives; one that fails kills the game */
+/* A buffer waits for as long as the guest keeps inflating (a guest that swaps to make room delivers 18 MiB/s and more: 1 GiB takes a minute), and gives up when
+ * it stops.  The maximum is a backstop; PS5WL_BALLOON_WAIT_MS overrides it (0 = do not wait). */
+#define RADV_PS5_BALLOON_WAIT_MAX_MS 120000u
 #define RADV_PS5_BALLOON_WAIT_ASK_MS 600u    /* the policy's tick is 250 ms: until the core has had a tick or two to answer, a short reserve is not a refusal */
-#define RADV_PS5_BALLOON_WAIT_STALL_MS 4000u /* the guest held no more than before for this long: it is not inflating (a guest that reclaims to inflate moves in bursts) */
+#define RADV_PS5_BALLOON_WAIT_STALL_MS 20000u /* the guest held no more than before for this long: it is not inflating.  A guest that swaps to inflate moves in bursts: one reclaim call blocked 7.9 s behind swap writeback in the VM test */
 #define RADV_PS5_BALLOON_WAIT_POLL_US 10000u
 
 enum radv_ps5_balloon_wait_verdict { RADV_PS5_BALLOON_WAIT_GO = 0, RADV_PS5_BALLOON_WAIT_SLEEP, RADV_PS5_BALLOON_WAIT_GIVE_UP };
 
 struct radv_ps5_balloon_wait_state {
    bool started;
-   uint64_t start_ms, progress_ms, best_have;
+   uint64_t start_ms, progress_ms, best_have, best_held;
 };
 
 struct radv_ps5_balloon_wait_in {
    uint64_t now_ms;
    uint64_t max_ms;        /* RADV_PS5_BALLOON_WAIT_MAX_MS unless overridden; 0 = no wait */
    uint64_t have_bytes;    /* what the balloon can lend this buffer now: the groups the guest holds and has not lent; for a run, the longest ready stretch (RUNS) */
+   uint64_t held_bytes;    /* what the guest's balloon holds: its growth is progress even while other buffers take the groups */
    uint64_t target_bytes;  /* the core's target (QUERY): what it has agreed to inflate to */
    uint64_t lent_bytes;    /* on loan to buffers already */
    uint64_t need_bytes;
@@ -85,9 +88,11 @@ radv_ps5_balloon_wait_step(struct radv_ps5_balloon_wait_state *st, const struct 
       st->started = true;
       st->start_ms = st->progress_ms = in->now_ms;
       st->best_have = in->have_bytes;
+      st->best_held = in->held_bytes;
    }
-   if (in->have_bytes > st->best_have) {
-      st->best_have = in->have_bytes;
+   if (in->have_bytes > st->best_have || in->held_bytes > st->best_held) {
+      st->best_have = in->have_bytes > st->best_have ? in->have_bytes : st->best_have;
+      st->best_held = in->held_bytes > st->best_held ? in->held_bytes : st->best_held;
       st->progress_ms = in->now_ms;
    }
    const uint64_t elapsed = in->now_ms - st->start_ms;
@@ -111,12 +116,18 @@ struct radv_ps5_balloon_wait_ops {
    uint64_t (*lent)(void *ctx);
    uint64_t (*now_ms)(void *ctx);
    void (*sleep_us)(void *ctx, unsigned microseconds);
-   void (*demand)(void *ctx, uint64_t bytes);                                 /* ps5wl_radv_balloon_take_starved's counter */
+   /* demand: this buffer needs `bytes` more from the balloon (ps5wl_radv_balloon_waiting_bytes, and the event gpud's policy wakes on); settle: the wait is over
+    * (served or given up) and takes back all it demanded. */
+   void (*demand)(void *ctx, uint64_t bytes);
+   void (*settle)(void *ctx, uint64_t bytes);
    /* Around the sleeping part of the wait (from the first sleep until the loop ends): the embedder may let go of a lock this thread holds, so that a client waiting for memory
     * does not hold up the others (gpud's renderer lock, Mesa 0136).  pause returns a token (NULL: nothing was released), resume gets it back.  Both optional. */
    void *(*pause)(void *ctx);
    void (*resume)(void *ctx, void *token);
    void (*note)(void *ctx, bool gave_up, uint64_t waited_ms, uint64_t have, uint64_t target, uint64_t lent);
+   /* Around the take (radv_ps5_balloon_wait_claim): one buffer takes its groups at a time, so two buffers that both saw enough for themselves do not split it. */
+   void (*lock)(void *ctx);
+   void (*unlock)(void *ctx);
 };
 
 static inline bool
@@ -124,7 +135,8 @@ radv_ps5_balloon_wait_for(const struct radv_ps5_balloon_wait_ops *ops, uint64_t 
 {
    struct radv_ps5_balloon_wait_state st = {0};
    const uint64_t begun_ms = ops->now_ms(ops->ctx);
-   bool demanded = false;
+   uint64_t demanded = 0;
+   bool need_more = false;
    void *paused = NULL;
    bool is_paused = false;
    for (;;) {
@@ -132,7 +144,8 @@ radv_ps5_balloon_wait_for(const struct radv_ps5_balloon_wait_ops *ops, uint64_t 
       const uint64_t lent = ops->lent(ops->ctx);
       if (!ops->query(ops->ctx, &held, &target))
          held = target = 0;
-      struct radv_ps5_balloon_wait_in in = {.now_ms = ops->now_ms(ops->ctx), .max_ms = max_ms, .have_bytes = held > lent ? held - lent : 0,
+      const uint64_t unlent = held > lent ? held - lent : 0;
+      struct radv_ps5_balloon_wait_in in = {.now_ms = ops->now_ms(ops->ctx), .max_ms = max_ms, .have_bytes = unlent, .held_bytes = held,
                                             .target_bytes = target, .lent_bytes = lent, .need_bytes = need_bytes};
       if (run && in.have_bytes >= need_bytes) {
          if (!ops->runs(ops->ctx, &stretch))
@@ -143,10 +156,17 @@ radv_ps5_balloon_wait_for(const struct radv_ps5_balloon_wait_ops *ops, uint64_t 
       if (verdict == RADV_PS5_BALLOON_WAIT_GO)
          break;
       if (!demanded) {
-         demanded = true;
+         demanded = need_bytes;
          ops->demand(ops->ctx, need_bytes);
       }
+      /* A run that the groups held do not contain in one stretch needs that many more on top of them: they are no use to it.  Asked once. */
+      if (run && !need_more && unlent >= need_bytes) {
+         need_more = true;
+         demanded += unlent;
+         ops->demand(ops->ctx, unlent);
+      }
       if (verdict == RADV_PS5_BALLOON_WAIT_GIVE_UP) {
+         ops->settle(ops->ctx, demanded);
          if (is_paused && ops->resume)
             ops->resume(ops->ctx, paused);
          ops->note(ops->ctx, true, in.now_ms - begun_ms, in.have_bytes, in.target_bytes, lent);
@@ -158,11 +178,31 @@ radv_ps5_balloon_wait_for(const struct radv_ps5_balloon_wait_ops *ops, uint64_t 
       }
       ops->sleep_us(ops->ctx, RADV_PS5_BALLOON_WAIT_POLL_US);
    }
+   if (demanded)
+      ops->settle(ops->ctx, demanded);
    if (is_paused && ops->resume)
       ops->resume(ops->ctx, paused);
    if (demanded)
       ops->note(ops->ctx, false, ops->now_ms(ops->ctx) - begun_ms, 0, 0, 0);
    return true;
+}
+
+/* Wait, then claim: true with the take lock held (the caller takes its groups, counts them as lent and unlocks), false when the wait gave up.  A buffer that
+ * finds what it saw gone to another one waits again. */
+static inline bool
+radv_ps5_balloon_wait_claim(const struct radv_ps5_balloon_wait_ops *ops, uint64_t need_bytes, bool run, uint64_t max_ms)
+{
+   for (;;) {
+      if (!radv_ps5_balloon_wait_for(ops, need_bytes, run, max_ms))
+         return false;
+      ops->lock(ops->ctx);
+      uint64_t held = 0, target = 0, stretch = 0;
+      const uint64_t lent = ops->lent(ops->ctx);
+      if (ops->query(ops->ctx, &held, &target) && held >= lent + need_bytes &&
+          (!run || !ops->runs(ops->ctx, &stretch) || stretch >= need_bytes))
+         return true;
+      ops->unlock(ops->ctx);
+   }
 }
 
 #endif

@@ -85,10 +85,10 @@ static int balloon_owner_bound(void *ctx, void *td)
     (void)ctx;
     return ps5_ram_balloon_bound(td);
 }
-static lkl_u64 balloon_owner_floor(void *ctx, lkl_u32 batch)
+static lkl_u64 balloon_owner_floor(void *ctx)
 {
     (void)ctx;
-    return ps5_ram_balloon_floor(batch);
+    return ps5_ram_balloon_floor();
 }
 static int balloon_owner_get_run(void *ctx, lkl_u64 groups, lkl_u64 *off, lkl_u64 *epoch, lkl_u64 *sdk, lkl_u64 *pa)
 {

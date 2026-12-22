@@ -11,8 +11,8 @@ struct lkl_balloon_owner {
                lkl_u64 *epoch, lkl_u64 *sdk_offset, lkl_u64 *pa);
     int (*put)(void *ctx, lkl_u64 guest_off, lkl_u64 epoch);
     int (*bound)(void *ctx, void *td);
-    /* Smallest balloon size (4 KiB pages) a shrink may ask the guest for without it reaching a lent page; NULL = 0 (core/dev/balloon_track.h). */
-    lkl_u64 (*floor)(void *ctx, lkl_u32 batch);   /* batch: the most pages the guest driver pops per request (256; 512 with the runs feature) */
+    /* Smallest balloon size (4 KiB pages) a shrink can be asked for, the pages on loan; NULL = 0 (core/dev/balloon_track.h). */
+    lkl_u64 (*floor)(void *ctx);
     /* Runs (optional; NULL = EINVAL): consecutive groups lent as one unit (LKL_BALLOON_GET_RUN / PUT_RUN / RUNS, counts in 16 KiB groups). */
     int (*get_run)(void *ctx, lkl_u64 groups, lkl_u64 *guest_off, lkl_u64 *epoch, lkl_u64 *sdk_offset, lkl_u64 *pa);
     int (*put_run)(void *ctx, lkl_u64 guest_off, lkl_u64 groups, lkl_u64 epoch);

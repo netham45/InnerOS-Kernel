@@ -18,20 +18,19 @@ reserve is small-buffer memory (buffers over 16 MiB are not balloon-backed).
 | piece | where |
 |---|---|
 | guest driver | stock `virtio_balloon`, `CONFIG_VIRTIO_BALLOON=y`, `# CONFIG_BALLOON_COMPACTION is not set` (`config/lkl-systemd.config`, pinned in `config/required-kernel-options.txt`) |
-| device | `core/dev/dev_balloon.c`: virtio-mmio id 5, inflate / deflate / stats queues, features `STATS_VQ` only |
-| ownership | `core/dev/balloon_track.h` (header only): per 16 KiB group the inflated bits, the READY queue, the LOAN list, `pos`; used by `core/target/ps5/ps5_ram.c` and by the test owner |
+| device | `core/dev/dev_balloon.c`: virtio-mmio id 5, inflate / deflate / stats queues, features `STATS_VQ`, `F_LKL_RUNS`, `F_LKL_GTT`, `F_LKL_KEEP` (required) |
+| ownership | `core/dev/balloon_track.h` (header only): per 16 KiB group the inflated bits and the READY queue; used by `core/target/ps5/ps5_ram.c` and by the test owner |
 | ctl | `LKL_CTL_BALLOON` (op 20): TARGET, GET, PUT, QUERY; bound donor only |
-| core worker (thread 1) | `balloon_worker` in `dev_balloon.c`: guest-pressure policy, deflate completion |
-| gpud policy (thread 2) | `gpu-server/core/ps5_balloon_policy.h` + `balloon_policy_main` in `gpud.c`: the standing reserve |
-| RADV | patches 0061 (loans, retirement) and the window32 / starvation / budget patch after it |
+| core worker (thread 1) | `balloon_worker` in `dev_balloon.c`: guest-pressure policy |
+| gpud policy (thread 2) | `gpu-server/core/ps5_balloon_policy.h` + `balloon_policy_main` in `gpud.c`: the target is what is needed |
+| RADV | patches 0061 (loans, retirement), 0128-0137 (the wait), 0193 (need, progress, budget, free-memory walk) |
 
 ## The stock driver, read
 
 * `fill_balloon`: up to 256 order-0 pages per round, `__GFP_NORETRY | __GFP_NOMEMALLOC` (an inflate never kills a process and never dips into reserves), `msleep(200)` when
   an allocation fails, then the work item runs again.  `leak_balloon` takes pages from the **head** of the balloon list, and `balloon_page_enqueue` adds at the head: the balloon is a
   **stack, the most recently inflated pages are deflated first**.  The host cannot choose which pages a deflate names.
-* Inflate and deflate share one work item (`update_balloon_size_func`).  A deflate that names a lent page waits in `tell_host` for the device's ack, and nothing else
-  (including an inflate) runs meanwhile.
+* Inflate and deflate share one work item (`update_balloon_size_func`).  The stock deflate names pages and the device can only take them or make the request wait; `F_LKL_KEEP` (below) is why a deflate here never waits.
 * The stats buffer is held by the device; completing it makes the driver post a fresh snapshot (`stats_request`).  The core completes it every tick while the balloon is in use.
 * `F_DEFLATE_ON_OOM` is **not offered**: the OOM notifier would deflate the newest pages and wait for an ack the GPU may not be able to give.  `F_REPORTING`, free-page hinting and poisoning are not offered
   (all mean "the host may drop the pages"; the opposite of ownership).  `BALLOON_COMPACTION` is off: migration inflates a new page and deflates the old one, with the page locked.
@@ -41,29 +40,28 @@ reserve is small-buffer memory (buffers over 16 MiB are not balloon-backed).
 the same `__GFP_NORETRY | __GFP_NOMEMALLOC`; a failure falls back to order-0 pages and is not retried for a second) and sends up to 512 PFNs per request instead of 256; (2) the stats report one extra
 tag, 16 = `WORKINGSET_REFAULT_FILE` (pages); (3) nothing else: deflate, the list, the work item are upstream's.  The balloon is still the stock list and stack.
 
-## Ownership: 16 KiB groups, oldest first, and the deflate floor
+## Ownership: 16 KiB groups, oldest first, and deflate around the loans
 
 A loan is one SDK direct-memory page: four aligned 4 KiB guest frames, all inflated.  `balloon_track.h` keeps for each group the inflated bitmask, a `ready` flag (all four set, the owner can map it),
-a `lent` flag, an epoch and `pos`, the balloon's depth in 4 KiB pages when the group became complete.
+a `lent` flag and an epoch.
 
-* GET lends the **oldest ready group** (a queue; a returned group goes back to the head).  Lent groups therefore sit at the bottom of the driver's stack.
-* `bt_floor()` = deepest lent `pos` + one driver batch (256 PFNs; 512 once the driver negotiated `F_LKL_RUNS`) (capped at what the balloon holds): the smallest size a shrink may ask for without the guest reaching a lent page.  The core
-  clamps every TARGET to it (`owner.floor`).  The stack model is `tests/balloon_track_host.c`; without the floor the same random schedules reach lent pages.
-* A deflate that does name a lent page is never acked: the request waits (`reclaim_off` names the group in QUERY) until the PUT.  The floor makes this unreachable in practice; the VM test removes the
-  floor (`lkl_balloon_test=nofloor`) to prove the wait and the release.
+* GET lends the **oldest ready group** (a queue; a returned group goes back to the head).
+* A deflate carries a second, device-writable buffer (`F_LKL_KEEP`, vendor feature bit 22): a bitmap in which the device marks the PFNs that are lent.  It releases the others, and the driver puts the marked
+  pages back at the old end of its list and takes the next ones.  A loan never blocks a deflate, and one old loan no longer pins everything inflated after it (on the console 8 MiB of loans held 535 MiB of guest RAM).
+* `bt_floor()` = the pages on loan.  The core clamps every TARGET to it (`owner.floor`).  Model: `tests/balloon_track_host.c`.
 
 ## Two threads
 
-* **gpud policy** (raises).  Every 250 ms: free direct bytes, live Venus contexts, bytes the allocator could not get (`ps5wl_radv_balloon_take_starved`), loans.  Reserve (held, unlent) **64 MiB at every level of free direct memory, with a Venus
-  context or without** (user ruling 2026-12-20: "1GB balloon reserve is kind of nuts, it should be 64MB"; it was 256 MiB / 384 / 512 / 1024 MiB by tier, and SotTR on a 5 GiB guest held 1,088 MiB idle for the whole run while the guest swapped 1 GB),
-  raised by a starved allocation for a minute (up to 2 GiB) and by the measured drain (BL4: ~2 GiB in 90 s) - both follow demand, not how low the pool reads.  The cost of the small reserve is that a game's first 64 MiB buffer is served at once and the next waits
-  for the guest to inflate (host model `deps/mesa/tests/radv-balloon-place.c`: the 2nd 64 MiB buffer waited 860 ms at 100 MiB/s inflation, a cold start 900 ms);
-  plus a sixteenth for partly inflated groups (none with 2 MiB blocks), plus the loans.  Raised at once; lowered 64 MiB per 2 s after 10 s of calm memory; down to the 64 MiB floor (not to nothing) 30 s after the last context.  If the core kept a lower target than asked (cap, pressure hold) it asks again after 10 s.
-* **core worker** (lowers; the guest always wins).  Cap: 25 % of guest RAM.  A snapshot every 250 ms while the balloon is in use; the stats the Linux driver reports stand in for PSI.
-  * *Starved floor* (2026-12-20, the SotTR OOM): even while the GPU is starved the balloon takes only MemAvailable above the larger of 384 MiB and 10 % of MemTotal (`BALLOON_STARVED_FLOOR_*`); **free swap is not counted as room**.  The old
-    floor (5 % / 64 MiB, MemAvailable + free swap) let an inflation run a 4.7 GiB guest down to MemAvailable 277 MiB with the free blocks all order 0-1 (buddyinfo `7208 3539 0 0 ...`): a plain `sh` asked for an order-3 GFP_KERNEL
-    allocation, reclaim could not make one, and the OOM killer took Steam with 13.7 GiB of swap free.  The guest driver enforces the same headroom itself (`lkl_gtt_headroom` in virtio_balloon.c: the 2 MiB, 16 KiB and single-page loops stop and sleep 200 ms
-    when `si_mem_available()` would fall under it), so a target the core accepted cannot push the guest under it between snapshots.  The GPU waits for the balloon or spills (Mesa 0128); host test `core_balloon_host.py` (free swap gives no room).
+* **gpud policy** (sets the target).  The target is the loans, plus what waiting allocations still need (`ps5wl_radv_balloon_waiting_bytes`), plus a **64 MiB** standing reserve (user ruling 2026-12-20:
+  "1GB balloon reserve is kind of nuts, it should be 64MB") and a sixteenth of it for partly inflated groups.  Nothing else: it used to ask for the loans plus twice the last refused request for a minute (one 625 MiB
+  buffer drove the balloon to 2.1 GiB with 1.4 GiB idle).  Raised at once (polled within 10 ms of a new demand).  A target the guest has not reached and nothing needs is lowered at once; pages held beyond the need
+  for 5 s go back, as much as stayed surplus for the whole time.  If the core kept a lower target than asked (cap, pressure hold) it asks again after 10 s; a waiting allocation does not wait for that.
+* **core worker** (lowers).  Cap: 25 % of guest RAM.  A snapshot every 250 ms while the balloon is in use; the stats the Linux driver reports stand in for PSI.
+  * *The guest's headroom* (2026-12-20, the SotTR OOM): the balloon takes only MemAvailable above the larger of 384 MiB and 10 % of MemTotal.  An inflation that ran a 4.7 GiB guest down to MemAvailable 277 MiB with the free
+    blocks all order 0-1 (buddyinfo `7208 3539 0 0 ...`) failed a plain `sh`'s order-3 GFP_KERNEL allocation and the OOM killer took Steam with 13.7 GiB of swap free.  The **guest driver** enforces it
+    (`lkl_gtt_headroom` in virtio_balloon.c): at the floor it **reclaims to get back above it** before it takes more (proactive reclaim on the root group, the `memory.reclaim` path, swappiness 200, while more swap than
+    the floor is free), and stops, waiting with a doubling pause, when that makes no progress.  Until 2026-12-21 the core lowered the target to what the guest held instead: nothing in the guest then freed memory, and a
+    waiting buffer gave up after 600 ms with gigabytes of swap free.  It logs `GTT inflation held back: reclaimed=N pages ...` at most once in 10 s.
     **Fragmentation** (same report): the pages the balloon pins are never migrated (`CONFIG_BALLOON_COMPACTION` is off, and a page the host lent to the GPU by frame number cannot be moved: the lent mapping is by PFN), so the driver asks for them UNMOVABLE
     (`LKL_BALLOON_GFP`: `GFP_HIGHUSER`, not `_MOVABLE`: the allocator groups them in unmovable pageblocks instead of scattering them across the movable ones compaction needs), and in GTT mode takes no single page while a whole 16 KiB group is
     wanted (a group that cannot be had after reclaim and compaction ends the round: "GTT inflation waits"; only the remainder under a group, at most 3 pages, is taken singly).  VM proof (`tests/virtio_balloon_gtt_qemu.sh`, 2 GiB guest, churn thread keeping
@@ -81,18 +79,13 @@ a `lent` flag, an epoch and `pos`, the balloon's depth in 4 KiB pages when the g
     allows one 64 MiB probing raise (snapshots flow only while the balloon is in use: the last one under a guest hog would otherwise refuse every raise for ever), and pressure that simply continues is ONE
     hold episode (the 8x backoff counts new episodes, not snapshots).
   * *Raise guard*: a raise takes at most half of MemAvailable above the guard (the larger of 768 MiB and 15 % of MemTotal), never more; below the guard none.  An inflation in progress stops where it is when MemAvailable falls under the guard (the driver's allocations run the guest's reclaim).
-  * ***GPU starved* (`LKL_BALLOON_F_STARVED`, 2026-12-19)**.  Everything above makes the guest win, which is exactly wrong when the guest is swap-bound and the game's buffers have nowhere else to go (BL4 at a 3.9 GiB guest: the
-    policy asked 278528 pages, the core kept 0 or 16384, RADV logged `balloon gave up after 609 ms: can lend 0 target 0` and the allocation fell through to the flexible spill or failed [the log has 8 such lines in that session]).  gpud's policy now flags a TARGET `STARVED` for 60 s after
-    an allocation could not be served (`PS5_BALLOON_STARVED_MS`), and sends the same TARGET again every 5 s while the guest holds less than it (the core's own window is `BALLOON_STARVED_TICKS` = 60 s).  While the window is
-    open the core: caps at **60 %** of guest RAM (2 GB of VRAM on a 12 GiB console is a ~8.5 GiB guest giving the GPU ~3.9 GiB = 46 %; 512 MiB of VRAM needs 54 %), ignores the hold, the AIMD ceiling and the MemAvailable raise guard, treats low MemAvailable, swapping, refaults, direct-reclaim stalls and a swap-in as nothing (no shrink, no hold), and
-    does not give an inflation up that the driver cannot move (the driver keeps retrying: that is the guest reclaiming, swapping, to make room).  An OOM kill in the guest still gives the whole unlent balloon back at once.  What it does NOT ignore is what the guest can
-    give without losing a process: **MemAvailable + free swap** (the driver's vendor statistic 17) above a floor of 5 % of RAM (at least 64 MiB).  A starved TARGET is limited to what the guest holds plus that room, the worker raises toward the asked target (`want_starved`) as the room grows
-    (a starved TARGET also asks for a fresh snapshot), and an inflation that reaches the floor pauses at what the guest holds (not deflated, not abandoned).  The VM end-to-end test found why: a policy asking ~1 GiB of a guest with ~200 MiB to give let the GTT driver take
-    every free page, and kthreadd's order-3 allocation invoked the OOM killer, whose victim was the workload.
-    A core without the flag answers EINVAL and gpud sends without it.  Host tests: `tests/core_balloon_host.py` (`t_balloon_starved`, `t_balloon_starved_lapses`), `gpu-server/tests/ps5-balloon-policy.c` (`poll_starved`).  Not run on the console.
+  * ***GPU starved* (`LKL_BALLOON_F_STARVED`, 2026-12-19)**.  Everything above makes the guest win, which is exactly wrong when the guest is swap-bound and the game's buffers have nowhere else to go.  gpud's policy flags a
+    raise `STARVED` for 60 s after an allocation waited or was refused (`PS5_BALLOON_STARVED_MS`), and sends the same TARGET again every 5 s while the guest holds less than it (the core's own window is
+    `BALLOON_STARVED_TICKS` = 60 s).  While the window is open the core caps at **60 %** of guest RAM (2 GB of VRAM on a 12 GiB console is a ~8.5 GiB guest giving the GPU ~3.9 GiB = 46 %; 512 MiB of VRAM needs 54 %),
+    ignores the hold, the AIMD ceiling and the MemAvailable raise guard, treats low MemAvailable, swapping, refaults, direct-reclaim stalls and a swap-in as nothing (no shrink, no hold), and **keeps the target at what
+    was asked**: the driver keeps the guest's headroom itself.  An OOM kill in the guest still gives the whole unlent balloon back at once.  A core without the flag answers EINVAL and gpud sends without it.
     The trade is deliberate: the GPU's memory comes out of a guest that is already short, so the guest swaps harder.  It cannot make a guest with less RAM than the game's working set fast; a larger donation can.
-  * A shrink is clamped to the floor under lent groups.  RADV's allocator never sets the target.
-  gpud's policy backs off from a clamped raise: 10 s, then 20, 40, 80 s while the core keeps refusing.
+  * A shrink is clamped to the pages on loan.  RADV's allocator never sets the target.
 
 ## RADV
 
@@ -100,7 +93,9 @@ a `lent` flag, an epoch and `pos`, the balloon's depth in 4 KiB pages when the g
 * The groups are mapped one SDK call each (`sceKernelMapDirectMemory`, CPU RW + GPU RW, `MAP_FIXED`, 16 KiB alignment) back to back into one range: the device-memory region (2 MiB VA granules) or, for a 32-bit window buffer,
   the window's arena (64 KiB granules; the range is reserved again after each group's unmap so the kernel cannot place another mapping in the hole).  No physical contiguity beyond 16 KiB is needed.
 * Retirement: only the deferred-free reaper, after the submission marker, unmaps and PUTs; a refusal keeps the buffer and the loan (`ps5_balloon_heap.h`).
-* Budget (honest): heaps and budget are what the direct pool has left; lent groups are already in the device's usage and add no headroom, the reserve behind them is not promised to large allocations.
+* A buffer waits for as long as the guest keeps inflating (stall bound 20 s, backstop 120 s); one buffer takes its groups at a time.
+* Heap sizes: the direct pool's free bytes plus the balloon's capacity (60 % of the guest's RAM).  Budget: the balloon's part is no more than the guest can back now (QUERY's `room_pages`: MemAvailable above the floor plus at
+  most an eighth of RAM from swap, plus the unlent pages held), never under 1 GiB of the capacity left.  Logged once a minute (`radv/ps5: balloon budget: ...`).
 
 ## Runs: exportable blobs from the balloon (`GET_RUN` / `PUT_RUN` / `RUNS`)
 
@@ -112,7 +107,7 @@ allocation by its SDK offset (the balloon's own map does it for every group; 48 
   only when the first and last group resolve in ONE donated run (so physical memory and the SDK's offsets are consecutive); `PUT_RUN` returns it; `RUNS` reports the longest ready stretch and the ready groups.
   An old core answers EINVAL.  `bt_find_run` / `bt_lend_run` / `bt_put_run` in `balloon_track.h`.
 * **Export**: `dpool_export` refuses a mapping inside a donation as before, except a BO that is wholly lent balloon groups of one donated run; it **pins** them (`bt_pin_range`): PUT / PUT_RUN of a pinned group is EBUSY,
-  so the guest cannot take the blob's memory back (a deflate naming it waits).  The registration's release (and `ps5_dmem_drop_all` at HALT / controller exit) unpins.  The ledger (`pgown`) allows a window page on a lent group.
+  so the guest cannot take the blob's memory back (a deflate keeps it, as any lent group).  The registration's release (and `ps5_dmem_drop_all` at HALT / controller exit) unpins.  The ledger (`pgown`) allows a window page on a lent group.
 * **RADV** (Mesa 0126): a buffer `ps5wl_radv_direct_export` could export (CPU access + ZERO_VRAM + not interprocess-shared, not window32) that the direct pool cannot place takes one balloon RUN (one GET_RUN, one SDK map,
   `RADV_PS5_BALLOON_RUN`) before the flexible spill; the blob's lifetime is the buffer's: release of the registration, then the deferred BO free unmaps the run and `PUT_RUN`s it.  `ps5wl_radv_direct_fits` also answers yes when
   `RUNS` reports a stretch long enough.  A run is at most 1 GiB.
@@ -134,8 +129,7 @@ from the command ring, so the guest's pages reach it through the balloon (the on
   *used* RAM, as a GPU driver's pinned buffers are on a PC.  The driver logs `GTT mode: ...` at probe.  The 2 MiB-block attempt for runs (F_LKL_RUNS) is as before (NORETRY, opportunistic).
 * **Core**: nothing new for the mapping; STARVED (above) lets the GPU's demand win over the guest's protections; the cap while starved is half of the guest's RAM (amdgpu's default GTT size).
 * **gpud**: the policy thread sleeps in 10 ms slices and polls the moment a buffer records a demand (`ps5wl_radv_balloon_starved_pending`, Mesa 0137; an older libvulkan leaves the 250 ms tick), at most 20 polls a second.
-* **RADV** (Mesa 0138): the GTT-like heap is half of the guest's RAM (was a quarter) and its **budget promises all of it** that is not on loan (was: only the pages the balloon already held, so an empty balloon left a title
-  sizing its pools from the direct pool alone at a 10 GiB guest).  A lent group is in the usage already, so the budget does not move when a buffer is placed.  A buffer waits up to 12 s for the guest (0131).
+* **RADV**: heap sizes, budget and the wait are described under "RADV" above.
 * **Tests**: `tests/virtio_balloon_gtt_qemu.sh` (real Linux 6.12 with lockdep and page poisoning, QEMU's virtio-balloon; `gtt-test.patch` is the only change, a module parameter that stands for the host offering the feature, so the
   same kernel runs GTT mode and the stock driver): a 1 GiB guest with a 640 MiB patterned anonymous hog and 256 MiB of swap, QEMU's balloon asked to leave the guest 640 MiB (the inflation can only succeed by swapping), then 200 MiB
   (more than reclaim can give).  GTT mode: reaches the first target in 1.0-1.5 s (the stock driver: 1.5-3.5 s over runs; the test's clock ticks at 0.5 s and it only requires GTT < 0.8 x stock), MemTotal unchanged at 979888 kB (stock: 586672
@@ -156,11 +150,12 @@ HALT is refused with EBUSY while a group is lent and GETs stop (`quiesce`); gpud
 
 ## Tests
 
-* `tests/balloon_track_host.py`: queue order, epochs, floor against the LIFO model.
-* `tests/core_balloon_host.py` (`core/dev/test/dev_balloon_host.inc`): protocol, cap, floor clamp, guest-pressure shrink and hold, pattern checks on a guest write into the balloon, deflate waiting on a loan, guest-wins and no-oscillation, runs (lend, pin, return, stale epoch, holes), refault pressure.
+* `tests/balloon_track_host.py`: queue order, epochs, deflate around random loans against a model of the driver's list.
+* `tests/core_balloon_host.py` (`core/dev/test/dev_balloon_host.inc`): protocol, cap, floor clamp, guest-pressure shrink and hold, pattern checks on a guest write into the balloon, a deflate over lent pages, guest-wins and no-oscillation, runs (lend, pin, return, stale epoch, holes), refault pressure.
 * `tests/core_mm_host.py --ps5 --donation`: `ps5_ram.c` over the tracker, runs never spanning two donated runs, the BO export of a lent run (refused unlent, pinned, released).
 * `gpu-server/tests/ps5-balloon-policy.c`, `ps5-balloon-heap.c`.
-* `scripts/core-balloon.py` (FreeBSD VM, real guest kernel): inflate, lend/return, 2 MiB runs (`bl-runs`), floor, page-cache refault (`bl-refault`), pressure from a guest hog, deflate waiting on a loan, HALT with a loan.
+* `scripts/core-balloon.py` (FreeBSD VM, real guest kernel): inflate, lend/return, 2 MiB runs (`bl-runs`), floor, page-cache refault (`bl-refault`), pressure from a guest hog, deflate around loans (`bl-keep`), HALT with a loan.
+* `scripts/core-balloon-gpu.py` (FreeBSD VM): the whole chain (gpud's policy, RADV's wait and claim) at the console's VRAM splits, the guest holding idle anonymous memory just above the floor with a swap disk.
 
 ## Not proven on the console
 

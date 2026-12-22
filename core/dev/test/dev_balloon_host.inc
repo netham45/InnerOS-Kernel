@@ -56,6 +56,20 @@ static void b_post(struct drv *d, unsigned queue, const uint32_t *frame, unsigne
     drv_submit(d, queue, 1, v, len, 0);
     drv_notify(d, queue);
 }
+/* A deflate as the driver posts it: the PFNs, then the writable bitmap the device marks the lent ones in (F_LKL_KEEP). */
+static const uint8_t *b_deflate(struct drv *d, const uint32_t *frame, unsigned n)
+{
+    uint32_t *p = arena_alloc(n * sizeof(*p));
+    uint8_t *kept = arena_alloc(64);
+    void *v[2] = { p, kept };
+    uint32_t len[2] = { n * sizeof(*p), 64 };
+    unsigned first = (uint32_t)((uintptr_t)g_arena >> 12);
+    for (unsigned i = 0; i < n; i++) p[i] = first + frame[i];
+    memset(kept, 0, 64);
+    drv_submit(d, 1, 2, v, len, 2);
+    drv_notify(d, 1);
+    return kept;
+}
 static void t_balloon_protocol(void)
 {
     struct drv d;
@@ -63,6 +77,7 @@ static void t_balloon_protocol(void)
     uint32_t first[] = { 0, 2, 3 }, fourth[] = { 1 };
     uint32_t deflate[] = { 0, 1, 2, 3 };
     uint64_t epoch;
+    const uint8_t *kept;
     int id = -1;
     memset(b_pages, 0, sizeof(b_pages)); b_loan = ~0ull; b_epoch = 0;
     reset_mocks();
@@ -101,7 +116,7 @@ static void t_balloon_protocol(void)
     b_post(&d, 0, fourth, 1);
     CHECK(drv_wait_used(&d, 0, 2, 100));
     /* Dropping only one of four pages makes the whole group ineligible. */
-    b_post(&d, 1, fourth, 1);
+    b_deflate(&d, fourth, 1);
     CHECK(drv_wait_used(&d, 1, 1, 100));
     a.guest_off = ~0ull;
     CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), LKL_EBUSY);
@@ -113,39 +128,55 @@ static void t_balloon_protocol(void)
     CHECK_EQ(a.sdk_offset, 0x100000);
     CHECK_EQ(a.pa, 0x200000);
     epoch = a.epoch;
-    b_post(&d, 1, deflate, 4);
-    CHECK(!drv_wait_used(&d, 1, 2, 20)); /* the guest must not reclaim GPU-owned pages */
+    kept = b_deflate(&d, deflate, 4);
+    CHECK(drv_wait_used(&d, 1, 2, 100));  /* a deflate never waits for a loan ... */
+    CHECK_EQ(kept[0], 0x0f);              /* ... and the guest must not take GPU-owned pages back */
     for (unsigned i = 0; i < 4; i++) CHECK_EQ(b_pages[i], 1);
-    a.cmd = LKL_BALLOON_QUERY;
-    for (int i = 0; i < 100 && a.reclaim_off == ~0ull; i++) {
-        CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
-        usleep(1000);
-    }
-    CHECK_EQ(a.reclaim_off, 0);
     a.cmd = LKL_BALLOON_PUT; a.guest_off = 0; a.epoch = epoch + 1;
     CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), LKL_EINVAL);
-    CHECK(!drv_wait_used(&d, 1, 2, 20));
     a.epoch = epoch;
     CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
-    CHECK(drv_wait_used(&d, 1, 2, 100));
+    kept = b_deflate(&d, deflate, 4);
+    CHECK(drv_wait_used(&d, 1, 3, 100));
+    CHECK_EQ(kept[0], 0);
+    for (unsigned i = 0; i < 4; i++) CHECK_EQ(b_pages[i], 0);
     a.cmd = LKL_BALLOON_GET; a.guest_off = ~0ull;
     CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), LKL_EBUSY);
-    for (unsigned i = 0; i < 4; i++) CHECK_EQ(b_pages[i], 0);
-    a.cmd = LKL_BALLOON_QUERY;
-    CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
-    CHECK_EQ(a.reclaim_off, ~0ull);
+    /* One request over a lent and an unlent group: the bits name the lent PFNs, the others are released. */
+    {
+        const uint32_t both[] = { 0, 1, 2, 3, 4, 5, 6, 7 }, mixed[] = { 4, 0, 5, 1 };
+
+        b_post(&d, 0, both, 8);
+        CHECK(drv_wait_used(&d, 0, 4, 100));
+        a.cmd = LKL_BALLOON_GET; a.guest_off = 0;
+        CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
+        epoch = a.epoch;
+        kept = b_deflate(&d, mixed, 4);
+        CHECK(drv_wait_used(&d, 1, 4, 100));
+        CHECK_EQ(kept[0], 0x0a);
+        CHECK_EQ(b_pages[0], 1);
+        CHECK_EQ(b_pages[1], 1);
+        CHECK_EQ(b_pages[4], 0);
+        CHECK_EQ(b_pages[5], 0);
+        a.cmd = LKL_BALLOON_PUT; a.guest_off = 0; a.epoch = epoch;
+        CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
+        const uint32_t rest[] = { 0, 1, 2, 3, 6, 7 };
+        b_deflate(&d, rest, 6);
+        CHECK(drv_wait_used(&d, 1, 5, 100));
+        for (unsigned i = 0; i < 8; i++) CHECK_EQ(b_pages[i], 0);
+    }
     /* A duplicate inside one guest descriptor is rejected atomically. */
     {
         const uint32_t duplicate[] = { 4, 4 };
         b_post(&d, 0, duplicate, 2);
-        CHECK(drv_wait_used(&d, 0, 4, 100));
+        CHECK(drv_wait_used(&d, 0, 5, 100));
         CHECK_EQ(b_pages[4], 0);
     }
     /* A valid frame followed by an out-of-RAM PFN changes no owner bit. */
     {
         const uint32_t invalid[] = { 4, 64 };
         b_post(&d, 0, invalid, 2);
-        CHECK(drv_wait_used(&d, 0, 5, 100));
+        CHECK(drv_wait_used(&d, 0, 6, 100));
         CHECK_EQ(b_pages[4], 0);
     }
     CHECK_EQ(lkl_dev_balloon_inflate_refused(), 2);
@@ -154,7 +185,7 @@ static void t_balloon_protocol(void)
         const uint32_t fail[] = { 4, 5 };
         b_fail_page = 5;
         b_post(&d, 0, fail, 2);
-        CHECK(drv_wait_used(&d, 0, 6, 100));
+        CHECK(drv_wait_used(&d, 0, 7, 100));
         CHECK_EQ(b_pages[4], 0);
         CHECK_EQ(b_pages[5], 0);
         CHECK_EQ(lkl_dev_balloon_inflate_refused(), 3);
@@ -197,22 +228,13 @@ static void t_balloon_protocol(void)
         CHECK(!drv_wait_used(&d, 2, 2, 20));
         CHECK_EQ(lkl_dev_balloon_stat(tag, &observed), LKL_ENXIO);
     }
-    /* Reset while a GPU-owned deflate is outstanding must void that head;
-     * PUT afterwards cannot publish a completion into the old used ring. */
+    /* A reset keeps the inflated pages; the new driver deflates them as usual. */
     drv_probe(&d, 0, 3, 128);
     b_post(&d, 0, deflate, 4);
     CHECK(drv_wait_used(&d, 0, 1, 100));
-    a.cmd = LKL_BALLOON_GET; a.guest_off = ~0ull;
-    CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
-    epoch = a.epoch;
-    b_post(&d, 1, deflate, 4);
-    CHECK(!drv_wait_used(&d, 1, 1, 20));
     CHECK_EQ(mmio_w(&d, 0x070, 0), 0);
-    a.cmd = LKL_BALLOON_PUT; a.guest_off = 0; a.epoch = epoch;
-    CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
-    CHECK(!drv_wait_used(&d, 1, 1, 20));
     drv_probe(&d, 0, 3, 128);
-    b_post(&d, 1, deflate, 4);
+    b_deflate(&d, deflate, 4);
     CHECK(drv_wait_used(&d, 1, 1, 100));
     for (unsigned i = 0; i < 4; i++) CHECK_EQ(b_pages[i], 0);
     end();
@@ -275,7 +297,7 @@ static void t_balloon_policy(void)
     volatile uint64_t *ram;
     int id = -1, used2 = 0;
 
-    g_drv_decline |= 1ull << 20;                         /* a stock driver: no runs feature, 256 PFNs per request (the floor's slack is 256) */
+    g_drv_decline |= 1ull << 20;                         /* a driver without the runs feature: 256 PFNs per request */
     reset_mocks();
     ram = (volatile uint64_t *)arena_alloc((uint64_t)P_FRAMES * 4096);   /* the test owner's pages: the arena bottom, lkl_host_ram_base() */
     CHECK_EQ((uintptr_t)ram, (uintptr_t)g_arena);
@@ -310,9 +332,9 @@ static void t_balloon_policy(void)
     CHECK(epoch1 != epoch0);
     CHECK_EQ(lkl_dev_balloon_test_corrupt(), 0);
 
-    /* The floor: the deepest lent group is at depth 8, plus one 256-page driver batch. A shrink to 0 stops there. */
+    /* The floor: the two groups on loan. A shrink to 0 stops there. */
     CHECK_EQ(p_target(&d, 0, &eff), 0);
-    CHECK_EQ(eff, 8 + 256);
+    CHECK_EQ(eff, 8);
     CHECK_EQ(p_target(&d, 400, &eff), 0);
     CHECK_EQ(eff, 400);
     CHECK_EQ(p_target(&d, 512, &eff), 0);
@@ -320,10 +342,10 @@ static void t_balloon_policy(void)
 
     /* Guest pressure: MemAvailable 100 MiB of 4 GiB. The worker shrinks to the floor, no raise is accepted for a few ticks, then it is. */
     p_stats(&d, 4ull << 30, 100ull << 20, 0);
-    CHECK(p_wait_target(&d, 8 + 256, 1500));
+    CHECK(p_wait_target(&d, 8, 1500));
     CHECK_EQ(lkl_dev_balloon_pressure_events(), 1);
     CHECK_EQ(p_target(&d, 512, &eff), 0);
-    CHECK_EQ(eff, 8 + 256);                              /* held */
+    CHECK_EQ(eff, 8);                                    /* held */
     {
         int raised = 0;
 
@@ -344,7 +366,7 @@ static void t_balloon_policy(void)
     CHECK_EQ(lkl_dev_balloon_pressure_events(), 1);
     CHECK(drv_wait_used(&d, 2, 2, 1500));
     p_stats(&d, 4ull << 30, 3ull << 30, 1);              /* oom_kill 0 -> 1 */
-    CHECK(p_wait_target(&d, 8 + 256, 1500));
+    CHECK(p_wait_target(&d, 8, 1500));
     CHECK_EQ(lkl_dev_balloon_pressure_events(), 2);
 
     /* A guest that writes into a page it gave away is caught on deflate (unlent) and on PUT (lent). */
@@ -353,7 +375,7 @@ static void t_balloon_policy(void)
         uint32_t u = (uint32_t)lkl_dev_balloon_test_corrupt();
 
         ram[300 * 512 + 17] ^= 0x1;                          /* frame 300, unlent */
-        b_post(&d, 1, one, 1);
+        b_deflate(&d, one, 1);
         CHECK(drv_wait_used(&d, 1, 1, 200));
         CHECK_EQ(lkl_dev_balloon_test_corrupt(), u + 1);
         b_post(&d, 0, one, 1);                               /* give it back to the balloon */
@@ -365,17 +387,17 @@ static void t_balloon_policy(void)
         (void)grp;
     }
 
-    /* Deflate of a lent group waits for the PUT. HALT with a loan out is refused until it comes back. */
+    /* A deflate of a lent group keeps it. HALT with a loan out is refused until it comes back. */
     {
         uint32_t g0[] = { 0, 1, 2, 3 };
-        int base_used = 2;
+        const uint8_t *kept;
 
         CHECK_EQ(lkl_dev_balloon_test_quiesce(), 1);
-        b_post(&d, 1, g0, 4);
-        CHECK(!drv_wait_used(&d, 1, base_used, 30));
+        kept = b_deflate(&d, g0, 4);
+        CHECK(drv_wait_used(&d, 1, 2, 200));
+        CHECK_EQ(kept[0], 0x0f);
         a.cmd = LKL_BALLOON_PUT; a.guest_off = 0; a.epoch = epoch0;
         CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
-        CHECK(drv_wait_used(&d, 1, base_used, 200));
         CHECK_EQ(lkl_dev_balloon_test_quiesce(), 0);
         a.cmd = LKL_BALLOON_GET; a.guest_off = ~0ull;
         CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), LKL_EBUSY);   /* draining: no new loans */
@@ -595,26 +617,28 @@ static void t_balloon_runs(void)
     a.cmd = LKL_BALLOON_PUT; a.guest_off = 16384; a.epoch = epoch;
     CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), LKL_EBUSY);
     CHECK_EQ(lkl_dev_balloon_test_pin(0, 100, 1), LKL_EBUSY);   /* one export per range */
-    /* a deflate naming a pinned, lent group waits (the guest cannot take it back) */
+    /* a deflate naming a pinned, lent group keeps it (the guest cannot take it back) */
+    uint32_t g0[] = { 0, 1, 2, 3 };
     {
-        uint32_t g0[] = { 0, 1, 2, 3 };
+        const uint8_t *kept = b_deflate(&d, g0, 4);
 
-        b_post(&d, 1, g0, 4);
-        CHECK(!drv_wait_used(&d, 1, 1, 30));
+        CHECK(drv_wait_used(&d, 1, 1, 200));
+        CHECK_EQ(kept[0], 0x0f);
     }
     CHECK_EQ(lkl_dev_balloon_test_pin(0, 100, 0), 0);
     a.cmd = LKL_BALLOON_PUT_RUN; a.guest_off = 0; a.target_pages = 100; a.epoch = epoch + 1;
     CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), LKL_EINVAL);  /* a stale epoch */
     a.target_pages = 100; a.epoch = epoch;
     CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
-    CHECK(drv_wait_used(&d, 1, 1, 200));                        /* the queued deflate of group 0 completes after the PUT */
+    b_deflate(&d, g0, 4);
+    CHECK(drv_wait_used(&d, 1, 2, 200));                        /* returned: group 0 goes */
     a.cmd = LKL_BALLOON_RUNS;
     CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
     CHECK_EQ(a.target_pages, 127);                              /* group 0 was deflated: the stretch starts at 1 */
     CHECK_EQ(lkl_dev_balloon_test_corrupt(), 0);
     /* a hole splits the stretch: deflate one page of group 32 */
-    b_post(&d, 1, drop, 1);
-    CHECK(drv_wait_used(&d, 1, 2, 200));
+    b_deflate(&d, drop, 1);
+    CHECK(drv_wait_used(&d, 1, 3, 200));
     a.cmd = LKL_BALLOON_RUNS;
     CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &a), 0);
     CHECK_EQ(a.target_pages, 95);                               /* groups 33..127 */
@@ -737,8 +761,9 @@ static void t_balloon_stale_stats(void)
 }
 
 /* ---- the GPU's demand wins for a while: LKL_BALLOON_F_STARVED --------------------------------------------------------------------------------------------------
- * The guest is short of memory (hold after hard pressure, MemAvailable far under the guard): a plain raise is refused.  A starved raise is not (cap 50 %, no hold / ceiling / guard), soft and hard
- * pressure other than an OOM kill do not take the balloon back while it lasts, an OOM kill does, and after BALLOON_STARVED_TICKS the protections are back. */
+ * The guest is short of memory (MemAvailable far under the guard): a plain raise is refused.  A starved raise is not (cap 60 %, no hold / ceiling / guard), and the target stays what was asked
+ * however little the guest has: its driver reclaims to keep its headroom before it takes more.  Soft and hard pressure other than an OOM kill do not take the balloon back while it lasts,
+ * an OOM kill does, and after BALLOON_STARVED_TICKS the protections are back. */
 static int s_target(struct drv *d, uint64_t want, uint32_t flags, uint32_t *effective)
 {
     struct lkl_ctl_balloon_args a = { .size = sizeof(a), .cmd = LKL_BALLOON_TARGET, .flags = flags, .target_pages = want };
@@ -768,37 +793,33 @@ static void t_balloon_starved(void)
     CHECK_EQ(eff, 0);                                                         /* a plain raise is refused */
     CHECK_EQ(s_target(&d, 512, 0, &eff), 0);
     CHECK_EQ(eff, 0);
-    /* The guest has nothing to give: MemAvailable 100 MiB of 4 GiB is under the starved floor (10 % = 409 MiB), so the starved raise gets through none of it (the guest keeps its own free memory: no process is lost). */
+    /* The guest has nothing free to give: MemAvailable 100 MiB of 4 GiB.  The starved raise is kept in full, up to the starved cap (60 % of 2048 frames, not 25 %). */
     g_stats(&d, &posted, 4 * GIB, 100 * MIB_, 16 * 4096, 1 * MIB_, 3);
     usleep(150000);
     CHECK_EQ(s_target(&d, 4000, LKL_BALLOON_F_STARVED, &eff), 0);
-    CHECK_EQ(eff, 0);
-    /* Free swap is not memory the balloon may take: 12 GiB of free swap with 100 MiB available is still no room (the SotTR OOM: Steam was killed by an order-3 allocation while 13 GiB of swap was free and the
-     * balloon kept inflating into a guest at its watermark; swapping out takes time the guest's own allocations do not have). */
-    g_stats_swap(&d, &posted, 4 * GIB, 100 * MIB_, 12 * GIB);
-    usleep(150000);
-    CHECK_EQ(s_target(&d, 4000, LKL_BALLOON_F_STARVED, &eff), 0);
-    CHECK_EQ(eff, 0);
-    /* 3.4 MiB above the floor (10 % of 4 GiB = 409.6 MiB): the raise is limited to what the guest can give now, 870 pages (under the starved cap of 1228). */
-    g_stats(&d, &posted, 4 * GIB, 413 * MIB_, 16 * 4096, 1 * MIB_, 3);
-    usleep(150000);
-    CHECK_EQ(s_target(&d, 4000, LKL_BALLOON_F_STARVED, &eff), 0);
-    CHECK_EQ(eff, 870);
-    /* The guest frees memory (its reclaim): the worker raises toward what the GPU asked for, up to the starved cap (60 % of 2048 frames, not 25 %), with no new TARGET. */
-    g_stats(&d, &posted, 4 * GIB, 1 * GIB, 16 * 4096, 1 * MIB_, 3);
-    CHECK(g_wait_target(&d, 1228, 2500));
-    /* While it lasts, soft and hard pressure (swap-in, stalls, swap-out) do not take it back. */
-    g_stats(&d, &posted, 4 * GIB, 1 * GIB, 16 * 4096, 1 * MIB_, 3);
+    CHECK_EQ(eff, 1228);
+    /* QUERY says how much more the guest can give: nothing above the floor (10 % = 409 MiB), plus free swap above that floor, at most an eighth of RAM. */
+    {
+        struct lkl_ctl_balloon_args q = { .size = sizeof(q), .cmd = LKL_BALLOON_QUERY };
+
+        g_stats_swap(&d, &posted, 4 * GIB, 100 * MIB_, 12 * GIB);
+        usleep(150000);
+        CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &q), 0);
+        CHECK_EQ(q.room_pages, 1228);                                         /* 512 MiB from swap, bounded by the cap above actual (0) */
+        g_stats_swap(&d, &posted, 4 * GIB, 100 * MIB_, 0);
+        usleep(150000);
+        CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &q), 0);
+        CHECK_EQ(q.room_pages, 0);                                            /* at the floor with no swap: nothing */
+        g_stats_swap(&d, &posted, 4 * GIB, 411 * MIB_, 0);
+        usleep(150000);
+        CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &q), 0);
+        CHECK_EQ(q.room_pages, (411 * MIB_ - (4 * GIB / 100 * 10)) / 4096);
+    }
+    /* While it lasts, soft and hard pressure (swap-in, stalls, swap-out, MemAvailable under the floor) do not move the target. */
+    g_stats(&d, &posted, 4 * GIB, 100 * MIB_, 32 * 4096, 2 * MIB_, 6);
     usleep(800000);                                                           /* more than BALLOON_STUCK_TICKS (4) ticks of an inflation that does not move: it is not abandoned while starved */
     CHECK_EQ(mmio_r(&d, 0x100), 1228);
     CHECK(lkl_dev_balloon_hard_events() == 0);
-    /* The inflation reaches the floor: it pauses at what the guest holds (0 here), it is neither deflated by a hard event nor abandoned, and it resumes when the guest has room again. */
-    g_stats(&d, &posted, 4 * GIB, 100 * MIB_, 0, 0, 0);
-    CHECK(g_wait_target(&d, 0, 2500));
-    CHECK(lkl_dev_balloon_hard_events() == 0);
-    CHECK(lkl_dev_balloon_guard_stops() >= 1);
-    g_stats(&d, &posted, 4 * GIB, 1 * GIB, 0, 0, 0);
-    CHECK(g_wait_target(&d, 1228, 2500));
     /* An OOM kill in the guest is the one thing that still wins. */
     CHECK(posted == 0 || drv_wait_used(&d, 2, posted, 3000));
     p_stats(&d, 4 * GIB, 100 * MIB_, 1);
@@ -811,7 +832,7 @@ static void t_balloon_starved(void)
     end();
 }
 
-/* The GPU lets go (gpud's plain TARGET): the worker must not raise the balloon back toward the old starved ask, even with a guest that has all the room in the world. */
+/* The GPU lets go (gpud's plain TARGET): the target stays released, even with a guest that has all the room in the world. */
 static void t_balloon_starved_release(void)
 {
     struct drv d;

@@ -9,6 +9,8 @@ extern int lkl_printf(const char *fmt, ...);
 #define BALLOON_MAX_PFNS      512u        /* 256 for a stock driver; 512 with F_RUNS (one 2 MiB block per request) */
 #define BALLOON_F_RUNS        20u         /* vendor: the guest inflates 2 MiB blocks and may send 512 PFNs (kernel/drivers/virtio/virtio_balloon.c) */
 #define BALLOON_F_GTT         21u         /* vendor: the guest's inflation is GPU memory (reclaims, counts as used RAM); see VIRTIO_BALLOON_F_LKL_GTT in the driver */
+#define BALLOON_F_KEEP        22u         /* vendor: a deflate carries a writable bitmap in which the device names the lent PFNs; the driver keeps those and takes others (required) */
+#define BALLOON_KEPT_BYTES    (BALLOON_MAX_PFNS / 8u)
 #define BALLOON_F_STATS_VQ    1u
 #define BALLOON_STATS_MAX    32u
 #define BALLOON_STAT_BYTES   10u   /* virtio_balloon_stat: le16 tag, le64 value */
@@ -21,13 +23,12 @@ extern int lkl_printf(const char *fmt, ...);
 #define BALLOON_S_ALLOC_STALL 11u  /* direct-reclaim stalls (a count) */
 #define BALLOON_S_REFAULT    16u  /* vendor (kernel/drivers/virtio/virtio_balloon.c): page-cache refaults, a page count */
 #define BALLOON_S_SWAPFREE   17u  /* vendor: free swap, bytes.  What the guest can give without losing a process is MemAvailable (free + page cache) plus the swap its anonymous memory can go to */
-/* While the GPU is starved the guest's protections yield, but not past losing a process: the balloon may take what the guest can give (MemAvailable) down to this floor, the larger of
- * BALLOON_STARVED_FLOOR_MIN_BYTES and BALLOON_STARVED_FLOOR_PCT percent of MemTotal.  A target above that is paced (the worker raises toward it as the guest reclaims); an inflation that reaches it
- * pauses where it is.  Without this a policy asking for a gigabyte of a guest that had 200 MiB to give ate every free page and the OOM killer took the workload (VM end-to-end test).  The floor was 5 % / 64 MiB
- * and counted free swap as room: SotTR on a 4.7 GiB guest was inflated down to MemAvailable 277 MiB and Steam was OOM-killed (order-3 allocation, 13.7 GiB of swap free).  10 % / 384 MiB keeps the
- * watermarks and the high-order blocks the guest's own kernel allocations need. */
-#define BALLOON_STARVED_FLOOR_PCT 10u
-#define BALLOON_STARVED_FLOOR_MIN_BYTES (384ull << 20)
+/* The headroom the guest driver keeps while it inflates (kernel/drivers/virtio/virtio_balloon.c LKL_GTT_FLOOR_*): MemAvailable never goes under the larger of 384 MiB and 10 % of MemTotal, and free swap
+ * never under it either.  The driver enforces it (it reclaims to get back above it, and takes nothing it cannot take above it); the core only uses it to say how much more the guest can give (QUERY's
+ * room_pages), with at most 1/BALLOON_ROOM_SWAP_DIV of MemTotal counted from swap. */
+#define BALLOON_GTT_FLOOR_PCT 10u
+#define BALLOON_GTT_FLOOR_MIN_BYTES (384ull << 20)
+#define BALLOON_ROOM_SWAP_DIV 8u
 /* Guest protection (docs/PS5_GPU_BALLOON.md): the guest always wins.  The balloon holds at most BALLOON_MAX_PCT percent of guest RAM.  The guest is "short of
  * memory" when MemAvailable is under the larger of BALLOON_AVAIL_MIN_BYTES and BALLOON_AVAIL_PCT percent of MemTotal; it keeps a guard above that (the larger of
  * BALLOON_GUARD_MIN_BYTES and BALLOON_GUARD_PCT percent) that no raise may eat into. */
@@ -84,11 +85,9 @@ struct dev_balloon {
     u32 wake, stopping;
     u32 config[2];             /* num_pages (device), actual (driver) */
     u64 ram_frames;
-    struct dev_vreq *deflate_head, *deflate_tail, *stats;
-    u64 reclaim_off;
+    struct dev_vreq *stats;
     u64 stat_values[BALLOON_STATS_MAX];
     u32 stat_seen;
-    u32 want_starved;          /* the target the GPU asked for while starved (capped): the worker raises toward it as the guest's headroom allows */
     u32 stats_fresh;           /* a snapshot arrived that the worker has not judged yet */
     u32 hold;                  /* ticks left in which a raise of the target is refused */
     u32 starved;               /* ticks left in which the guest's protections yield to the GPU's demand (BALLOON_STARVED_TICKS after the last LKL_BALLOON_F_STARVED raise) */
@@ -111,15 +110,10 @@ struct dev_balloon {
 static struct dev_balloon *balloons;
 static u32 balloon_ceiling_floor(const struct dev_balloon *b);
 
-/* The most PFNs one driver request carries: 512 (a 2 MiB block) once it negotiated the runs feature, else the stock 256. */
-static u32 balloon_batch(const struct dev_balloon *b)
-{
-    return (b->dev.driver_features >> BALLOON_F_RUNS) & 1u ? 512u : 256u;
-}
-
+/* F_LKL_KEEP is required: a driver without it would release pages the device reports as lent. */
 static int balloon_check_features(struct dev_vdev *dev)
 {
-    return (dev->driver_features & ~dev->device_features) ? -LKL_EINVAL : 0;
+    return (dev->driver_features & ~dev->device_features) || !(dev->driver_features & (1ull << BALLOON_F_KEEP)) ? -LKL_EINVAL : 0;
 }
 
 static int balloon_pfn(struct dev_balloon *b, u32 pfn, u64 *idx)
@@ -135,21 +129,33 @@ static int balloon_pfn(struct dev_balloon *b, u32 pfn, u64 *idx)
 }
 
 /* Check the entire chain before touching ownership. The Linux driver sends
- * device-readable u32 PFNs and does not use indirect writable data here. */
-static int balloon_pages(struct dev_balloon *b, struct dev_vreq *req, int inflate, u64 *blocked)
+ * device-readable u32 PFNs; a deflate adds one device-writable bitmap (F_LKL_KEEP) in which bit i says that PFN i is lent and stays in the balloon.
+ * The other pages of the same request are released: a deflate never waits for a loan.  `*written` = the bytes put into the bitmap. */
+static int balloon_pages(struct dev_balloon *b, struct dev_vreq *req, int inflate, u32 *written)
 {
     u32 pfn[BALLOON_MAX_PFNS], n = 0, i, j;
-    u64 index, blocked_index = ~0ull;
-    if (req->total_len == 0 || req->total_len % sizeof(u32) ||
-        req->total_len > sizeof(pfn) || req->buf_count > DEV_VIRTIO_REQ_MAX_BUFS)
+    u8 kept[BALLOON_KEPT_BYTES] = {0};
+    const struct dev_iovec *answer = NULL;
+    u64 index;
+
+    if (req->buf_count > DEV_VIRTIO_REQ_MAX_BUFS)
         return -1;
     for (i = 0; i < req->buf_count; i++) {
         const struct dev_iovec *v = &req->buf[i];
-        if (req->buf_write[i] || v->iov_len % sizeof(u32))
+
+        if (req->buf_write[i]) {
+            if (inflate || answer != NULL || i + 1 != req->buf_count)
+                return -1;
+            answer = v;
+            continue;
+        }
+        if (v->iov_len % sizeof(u32) || v->iov_len > sizeof(pfn) - n * sizeof(u32))
             return -1;
         dev_memcpy(&pfn[n], v->iov_base, v->iov_len);
         n += (u32)(v->iov_len / sizeof(u32));
     }
+    if (n == 0 || (!inflate && (answer == NULL || answer->iov_len < (n + 7u) / 8u)))
+        return -1;
     for (i = 0; i < n; i++) {
         if (!balloon_pfn(b, pfn[i], &index))
             return -1;
@@ -157,29 +163,30 @@ static int balloon_pages(struct dev_balloon *b, struct dev_vreq *req, int inflat
             if (pfn[i] == pfn[j])
                 return -1;
         int status = b->owner.check(b->owner.ctx, index, inflate);
-        if (status == LKL_EBUSY && !inflate) {
-            if (blocked_index == ~0ull)
-                blocked_index = index;
-        } else if (status != 0) {
+        if (status == LKL_EBUSY && !inflate)
+            kept[i / 8u] |= (u8)(1u << (i % 8u));
+        else if (status != 0)
             return -1;
-        }
-    }
-    if (blocked_index != ~0ull) {
-        if (blocked != NULL)
-            *blocked = (blocked_index & ~3ull) << 12;
-        return 1;
     }
     for (i = 0; i < n; i++) {
+        if (kept[i / 8u] & (1u << (i % 8u)))
+            continue;
         (void)balloon_pfn(b, pfn[i], &index);
         if (b->owner.page(b->owner.ctx, index, inflate) != 0) {
             /* The owner failed after preflight. Undo only the pages this
              * request changed; never lend a partially inflated group. */
             while (i--) {
+                if (kept[i / 8u] & (1u << (i % 8u)))
+                    continue;
                 (void)balloon_pfn(b, pfn[i], &index);
                 (void)b->owner.page(b->owner.ctx, index, !inflate);
             }
             return -1;
         }
+    }
+    if (answer != NULL) {
+        *written = (n + 7u) / 8u;
+        dev_memcpy(answer->iov_base, kept, *written);
     }
     return 0;
 }
@@ -201,7 +208,8 @@ static void balloon_signal(struct dev_balloon *b)
  *   soft pressure  MemAvailable under its floor, the guest swapping out, or refaults at BALLOON_REFAULT_SOFT pages/s: the balloon halves, hold BALLOON_HOLD_SOFT ticks.
  *   inflation guard  a balloon still inflating (target above what the guest holds) stops where it is when MemAvailable is under the guard: inflating into a tight
  *                  guest is itself reclaim (the driver's allocations run the guest's reclaim).
- * Nothing here takes more than the owner's floor allows: a lent group is not deflated. */
+ * A shrink never goes under the pages on loan (the owner's floor).  While the GPU is starved (below) only an OOM kill shrinks the balloon and no raise is limited by the guest's state: the driver
+ * keeps the guest's headroom itself, reclaiming to get back above it before it takes more, so the target stays what the GPU asked for and a waiting allocation sees it being served. */
 
 /* Complete the held snapshot: the driver posts a fresh one. */
 static void balloon_stats_kick_locked(struct dev_balloon *b)
@@ -258,36 +266,31 @@ static u64 balloon_raise_limit_locked(const struct dev_balloon *b)
     return (u64)actual + (avail - balloon_guard_bytes(total)) / 2 / 4096u;
 }
 
-/* What the guest can give right now, in bytes above the starved floor: MemAvailable minus the floor.  0 when there is none; *known = 0 without a snapshot (no limit applies: the driver is not up, or the host
- * test posts none).  Free swap is NOT counted: the guest can only move anonymous memory out as fast as its swap disk takes it, and the balloon takes the pages as they are freed, which leaves the guest at its
- * min watermark with no free blocks above order 1 (the SotTR OOM report: order-3 GFP_KERNEL failed with 13 GiB of swap free and Steam was killed). */
-static u64 balloon_starved_room_locked(const struct dev_balloon *b, int *known)
+/* QUERY's room_pages: the pages the balloon could still grow by.  What the guest has above the driver's floor, plus the anonymous memory it can swap out (free swap above the same floor, at most
+ * 1/BALLOON_ROOM_SWAP_DIV of RAM: a promise, not all the swap there is), within the starved cap.  UINT64_MAX without a current snapshot. */
+static u64 balloon_room_locked(const struct dev_balloon *b)
 {
-    u64 avail, total, floor;
-
-    *known = 0;
-    if (!balloon_stat_get(b, BALLOON_S_MEMTOT, &total) || !balloon_stat_get(b, BALLOON_S_AVAIL, &avail))
-        return 0;
-    *known = 1;
-    floor = total / 100u * BALLOON_STARVED_FLOOR_PCT;
-    if (floor < BALLOON_STARVED_FLOOR_MIN_BYTES)
-        floor = BALLOON_STARVED_FLOOR_MIN_BYTES;
-    return avail > floor ? avail - floor : 0;
-}
-
-/* The largest target a STARVED raise may reach now: what the guest holds plus what it can give.  A stale snapshot (none flow while the balloon is empty and idle) allows one probing step, as the plain
- * raise limit does; the paced raise in the worker takes over once the inflation ticks and snapshots flow. */
-static u64 balloon_starved_limit_locked(const struct dev_balloon *b)
-{
+    const u64 cap = b->ram_frames * BALLOON_MAX_PCT_STARVED / 100u;
     const u32 actual = __atomic_load_n(&b->config[1], __ATOMIC_ACQUIRE);
-    int known;
-    const u64 room = balloon_starved_room_locked(b, &known);
+    u64 avail, total, swapfree = 0, floor, room;
 
-    if (!known)
+    if (!balloon_stat_get(b, BALLOON_S_MEMTOT, &total) || !balloon_stat_get(b, BALLOON_S_AVAIL, &avail) ||
+        (b->stat_ns != 0 && dev_ops->time != NULL && dev_ops->time() - b->stat_ns > BALLOON_STALE_STATS_MS * 1000000ull))
         return ~0ull;
-    if (b->stat_ns != 0 && dev_ops->time != NULL && dev_ops->time() - b->stat_ns > BALLOON_STALE_STATS_MS * 1000000ull)
-        return (u64)actual + BALLOON_REGROW_STEP;
-    return (u64)actual + room / 4096u;
+    (void)balloon_stat_get(b, BALLOON_S_SWAPFREE, &swapfree);
+    floor = total / 100u * BALLOON_GTT_FLOOR_PCT;
+    if (floor < BALLOON_GTT_FLOOR_MIN_BYTES)
+        floor = BALLOON_GTT_FLOOR_MIN_BYTES;
+    room = avail > floor ? avail - floor : 0;
+    if (swapfree > floor) {
+        const u64 spare = swapfree - floor, most = total / BALLOON_ROOM_SWAP_DIV;
+
+        room += spare < most ? spare : most;
+    }
+    room /= 4096u;
+    if (cap <= actual)
+        return 0;
+    return room < cap - actual ? room : cap - actual;
 }
 
 /* One counter's increase since the previous snapshot, in pages (the stat is bytes for swap, a count for stalls). */
@@ -356,7 +359,7 @@ static void balloon_pressure_locked(struct dev_balloon *b)
         soft = 0;
     }
     if (b->owner.floor != NULL)
-        floor = b->owner.floor(b->owner.ctx, balloon_batch(b));
+        floor = b->owner.floor(b->owner.ctx);
     if (hard || soft) {
         /* Mid-inflate the guest holds less than the target: start from what it holds. */
         const u32 basis = cur < actual ? cur : actual;
@@ -401,23 +404,6 @@ static void balloon_pressure_locked(struct dev_balloon *b)
     if (b->starved == 0 && cur > actual && avail < balloon_guard_bytes(total)) {          /* inflation guard */
         b->guard_stops++;
         balloon_set_target_locked(b, actual > floor ? actual : (u32)floor);
-    } else if (b->starved != 0) {
-        /* The GPU is starved: raise toward what it asked for as fast as the guest can give (MemAvailable + free swap above the starved floor), and where the guest has nothing more to give the
-         * inflation pauses at what it holds: not abandoned, not deflated, just not eating the free memory the guest's own kernel needs. */
-        int known;
-        const u64 room = balloon_starved_room_locked(b, &known);
-
-        if (known && cur > actual && room == 0) {
-            b->guard_stops++;
-            balloon_set_target_locked(b, actual > floor ? actual : (u32)floor);
-        } else if (known && b->want_starved > cur) {
-            u64 next = (u64)actual + room / 4096u;
-
-            if (next > b->want_starved)
-                next = b->want_starved;
-            if (next > cur)
-                balloon_set_target_locked(b, (u32)next);
-        }
     }
 }
 
@@ -462,8 +448,8 @@ static void balloon_tick_locked(struct dev_balloon *b)
 
     if (b->hold != 0)
         b->hold--;
-    if (b->starved != 0 && --b->starved == 0)
-        b->want_starved = 0;
+    if (b->starved != 0)
+        b->starved--;
     if (b->quiet < 0xffffu)
         b->quiet++;
     {
@@ -475,7 +461,7 @@ static void balloon_tick_locked(struct dev_balloon *b)
          * what it holds, and treat it as soft pressure (the ceiling does not grow back for a while). */
         if (cur > actual && actual <= b->last_actual && b->starved == 0) {
             if (++b->stuck >= BALLOON_STUCK_TICKS) {
-                u64 floor = b->owner.floor != NULL ? b->owner.floor(b->owner.ctx, balloon_batch(b)) : 0;
+                u64 floor = b->owner.floor != NULL ? b->owner.floor(b->owner.ctx) : 0;
 
                 b->stuck = 0;
                 b->stuck_gives_up++;
@@ -505,10 +491,8 @@ static void balloon_worker(void *arg)
     struct dev_balloon *b = arg;
     int tick = 0;
     for (;;) {
-        struct dev_vreq *req;
         u32 seq, wait_ms;
         int ret;
-        u64 blocked = ~0ull;
         dev_ops->mutex_lock(b->lock);
         if (b->stopping) {
             dev_ops->mutex_unlock(b->lock);
@@ -521,21 +505,6 @@ static void balloon_worker(void *arg)
         if (tick) {
             tick = 0;
             balloon_tick_locked(b);
-        }
-        req = b->deflate_head;
-        if (req != NULL) {
-            ret = balloon_pages(b, req, 0, &blocked);
-            b->reclaim_off = ret == 1 ? blocked : ~0ull;
-            if (ret != 1) {
-                b->deflate_head = req->next;
-                if (b->deflate_head == NULL)
-                    b->deflate_tail = NULL;
-                req->next = NULL;
-                if (!b->stopping)
-                    dev_virtio_req_complete(req, 0);
-                dev_ops->mutex_unlock(b->lock);
-                continue;
-            }
         }
         seq = __atomic_load_n(&b->wake, __ATOMIC_ACQUIRE);
         wait_ms = (__atomic_load_n(&b->config[0], __ATOMIC_ACQUIRE) != 0 ||
@@ -615,25 +584,18 @@ static int balloon_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
         }
         return 0;
     }
-    if (q == BALLOON_QUEUE_INFLATE) {
+    {
+        const int inflate = q == BALLOON_QUEUE_INFLATE;
+        u32 written = 0;
+
         dev_ops->mutex_lock(b->lock);
-        if (balloon_pages(b, req, 1, NULL) != 0) {
-            if (b->inflate_refused++ == 0)
+        if (balloon_pages(b, req, inflate, &written) != 0) {
+            if (inflate && b->inflate_refused++ == 0)
                 lkl_printf("core: balloon inflate refused (invalid PFN or owner failure)\n");
         }
-        dev_virtio_req_complete(req, 0);
+        dev_virtio_req_complete(req, written);
         dev_ops->mutex_unlock(b->lock);
-        return 0;
     }
-    dev_ops->mutex_lock(b->lock);
-    req->next = NULL;
-    if (b->deflate_tail != NULL)
-        b->deflate_tail->next = req;
-    else
-        b->deflate_head = req;
-    b->deflate_tail = req;
-    dev_ops->mutex_unlock(b->lock);
-    balloon_signal(b);
     return 0;
 }
 
@@ -641,10 +603,9 @@ static void balloon_reset(struct dev_vdev *dev)
 {
     struct dev_balloon *b = (struct dev_balloon *)dev;
     dev_ops->mutex_lock(b->lock);
-    /* The transport has invalidated these heads; never complete into old rings.
+    /* The transport has invalidated the held head; never complete into old rings.
      * Inflated pages survive a driver reset until Linux explicitly deflates. */
-    b->deflate_head = b->deflate_tail = b->stats = NULL;
-    b->reclaim_off = ~0ull;
+    b->stats = NULL;
     b->stat_seen = 0;
     b->stats_fresh = 0;
     b->hold = 0;
@@ -662,7 +623,7 @@ static void balloon_shutdown(struct dev_vdev *dev)
     struct dev_balloon *b = (struct dev_balloon *)dev;
     dev_ops->mutex_lock(b->lock);
     b->stopping = 1;
-    b->deflate_head = b->deflate_tail = b->stats = NULL;
+    b->stats = NULL;
     dev_ops->mutex_unlock(b->lock);
     balloon_signal(b);
     if (b->worker != 0) {
@@ -703,17 +664,15 @@ int lkl_dev_balloon_add(const struct lkl_balloon_owner *owner, u64 ram_frames, i
     }
     b->owner = *owner;
     b->ram_frames = ram_frames;
-    b->reclaim_off = ~0ull;
     b->backoff = 1;
     b->quiet = 0xffffu;
     b->ceiling = (u32)(ram_frames * BALLOON_MAX_PCT / 100u);
     b->dev.device_id = DEV_VIRTIO_ID_BALLOON;
     /* Never advertise VIRTIO_BALLOON_F_DEFLATE_ON_OOM: an OOM-time guest
-     * deflation cannot wait for an unrelated live GPU BO to retire, and the
-     * guest picks WHICH pages it deflates (newest first).  Ordinary deflate
-     * stays asynchronous and waits for gpud's PUT; the guest's own protection
-     * is the pressure policy of balloon_worker. */
-    b->dev.device_features = (1ull << BALLOON_F_STATS_VQ) | (1ull << BALLOON_F_RUNS) | (1ull << BALLOON_F_GTT);
+     * deflation cannot wait for an unrelated live GPU BO to retire.  A deflate
+     * gives back what is not lent (F_LKL_KEEP); the guest's own protection is
+     * the pressure policy of balloon_worker. */
+    b->dev.device_features = (1ull << BALLOON_F_STATS_VQ) | (1ull << BALLOON_F_RUNS) | (1ull << BALLOON_F_GTT) | (1ull << BALLOON_F_KEEP);
     b->dev.config_data = b->config;
     b->dev.config_len = sizeof(b->config);
     b->dev.ops = &balloon_ops;
@@ -738,26 +697,6 @@ int lkl_dev_balloon_add(const struct lkl_balloon_owner *owner, u64 ram_frames, i
     return 0;
 }
 
-/* A PUT may be what a queued deflate was waiting for: retry it (the worker also does, on its next wake). */
-static void balloon_retry_deflate_locked(struct dev_balloon *b)
-{
-    if (b->deflate_head != NULL) {
-        struct dev_vreq *req = b->deflate_head;
-        u64 blocked = ~0ull;
-        int ret = balloon_pages(b, req, 0, &blocked);
-
-        b->reclaim_off = ret == 1 ? blocked : ~0ull;
-        if (ret != 1) {
-            b->deflate_head = req->next;
-            if (b->deflate_head == NULL)
-                b->deflate_tail = NULL;
-            req->next = NULL;
-            dev_virtio_req_complete(req, 0);
-        }
-    }
-    balloon_signal(b);
-}
-
 int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
 {
     struct dev_balloon *b = balloons;
@@ -772,9 +711,9 @@ int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
         e = LKL_ENXIO;
     } else switch (a->cmd) {
     case LKL_BALLOON_TARGET: {
-        /* The host asks; the core keeps the guest alive.  The balloon never holds more than BALLOON_MAX_PCT of RAM; a shrink never goes below the owner's floor (the
-         * guest would reach a lent page and block its balloon work item); while the guest is under pressure nothing raises it; and a raise takes at most half of
-         * the guest's headroom above its guard (balloon_raise_limit_locked).  The guest always wins. */
+        /* The host asks; the core keeps the guest alive.  The balloon never holds more than BALLOON_MAX_PCT of RAM; a shrink never goes below the pages on loan (the
+         * owner's floor); while the guest is under pressure nothing raises it; and a raise takes at most half of the guest's headroom above its guard
+         * (balloon_raise_limit_locked).  The guest always wins.  A STARVED raise passes those limits (not the cap): the driver keeps the guest's headroom. */
         u64 want = a->target_pages, floor = 0, limit;
         const int starved = (a->flags & LKL_BALLOON_F_STARVED) != 0;
         const u64 cap = b->ram_frames * (starved || b->starved != 0 ? BALLOON_MAX_PCT_STARVED : BALLOON_MAX_PCT) / 100u;
@@ -784,7 +723,6 @@ int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
             b->starved = BALLOON_STARVED_TICKS;
         if (want > cap)
             want = cap;
-        b->want_starved = starved ? (u32)want : 0;   /* the worker raises toward it as the guest can give; a plain TARGET (the GPU let go: gpud's release) ends it, or the worker would raise the balloon right back */
         if (want > cur && b->hold != 0 && !starved)
             want = cur;
         balloon_regrow_locked(b);
@@ -792,16 +730,14 @@ int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
             b->ceiling = (u32)cap;
         if (want > cur && want > b->ceiling)
             want = b->ceiling > cur ? b->ceiling : cur;
-        limit = starved ? balloon_starved_limit_locked(b) : balloon_raise_limit_locked(b);
+        limit = starved ? ~0ull : balloon_raise_limit_locked(b);
         if (want > cur && want > limit)
             want = limit > cur ? limit : cur;
         if (b->owner.floor != NULL)
-            floor = b->owner.floor(b->owner.ctx, balloon_batch(b));
+            floor = b->owner.floor(b->owner.ctx);
         if (want < floor)
             want = floor;
         balloon_set_target_locked(b, (u32)want);
-        if (starved)
-            balloon_stats_kick_locked(b);      /* the next judgement (the paced raise) wants a current snapshot, not the one taken before the guest started to give */
         balloon_signal(b);        /* the worker's wait depends on the target: an idle balloon sleeps a minute, a raised one ticks */
         break;
     }
@@ -811,8 +747,6 @@ int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
         break;
     case LKL_BALLOON_PUT:
         e = b->owner.put(b->owner.ctx, a->guest_off, a->epoch);
-        if (!e)
-            balloon_retry_deflate_locked(b);
         break;
     case LKL_BALLOON_GET_RUN: {
         u64 groups = a->target_pages;
@@ -831,8 +765,6 @@ int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
             break;
         }
         e = b->owner.put_run(b->owner.ctx, a->guest_off, a->target_pages, a->epoch);
-        if (!e)
-            balloon_retry_deflate_locked(b);
         break;
     case LKL_BALLOON_RUNS:
         if (b->owner.runs == NULL) {
@@ -850,7 +782,7 @@ int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
     }
     a->target_pages = __atomic_load_n(&b->config[0], __ATOMIC_ACQUIRE);
     a->actual_pages = __atomic_load_n(&b->config[1], __ATOMIC_ACQUIRE);
-    a->reclaim_off = b->reclaim_off;
+    a->room_pages = balloon_room_locked(b);
     if (have_runs) {                           /* RUNS answers in groups, in the two count fields */
         a->target_pages = runs_longest;
         a->actual_pages = runs_ready;
@@ -1075,13 +1007,13 @@ static int tst_bound(void *ctx, void *td)
     return 1;
 }
 
-/* `lkl_balloon_test=nofloor`: the owner reports no floor, so the host can shrink the balloon below a lent group and the guest's deflate has to wait for the PUT. */
+/* `lkl_balloon_test=nofloor`: the owner reports no floor, so the host can shrink the balloon below the pages on loan: the guest keeps those and gives the rest. */
 static int tst_no_floor;
 
-static u64 tst_floor(void *ctx, u32 batch)
+static u64 tst_floor(void *ctx)
 {
     (void)ctx;
-    return tst_no_floor ? 0 : bt_floor(&tst.bt, batch);
+    return tst_no_floor ? 0 : bt_floor(&tst.bt);
 }
 
 static int tst_get_run(void *ctx, u64 groups, u64 *off, u64 *epoch, u64 *sdk, u64 *pa)

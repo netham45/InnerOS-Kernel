@@ -708,7 +708,7 @@ int ps5_ram_balloon_get(ps5_u64 requested_off, ps5_u64 *guest_off, ps5_u64 *epoc
         (requested_off != ~(ps5_u64)0 && (requested_off & (PS5_GROUP_BYTES - 1)) != 0))
         return E_INVAL;
     lock();
-    /* The oldest complete group: Linux deflates the newest pages first (balloon_track.h). */
+    /* The oldest complete group (balloon_track.h). */
     if (bt_pick(&bt, requested_off == ~(ps5_u64)0 ? ~(ps5_u64)0 : requested_off / PS5_GROUP_BYTES, &chosen) == 0 &&
         sdk_lookup_locked(chosen * PS5_GROUP_BYTES, sdk_offset, pa) == 0) {
         *epoch = bt_lend(&bt, chosen);
@@ -849,23 +849,12 @@ static int balloon_pin_pa_locked(ps5_u64 pa, ps5_u64 bytes, int pin)
     return bt_pin_range(&bt, off / PS5_GROUP_BYTES, (bt_u32)(bytes / PS5_GROUP_BYTES)) == 0 ? 0 : E_BUSY;
 }
 
-ps5_u64 ps5_ram_balloon_reclaim_off(void)
-{
-    ps5_u64 off;
-
-    lock();
-    off = bt_reclaim_off(&bt);
-    unlock();
-    return off;
-}
-
-/* The smallest balloon size (4 KiB pages) a shrink may ask the guest for without it reaching a lent page. */
-ps5_u64 ps5_ram_balloon_floor(unsigned batch)
+ps5_u64 ps5_ram_balloon_floor(void)
 {
     ps5_u64 floor;
 
     lock();
-    floor = bt_floor(&bt, batch);
+    floor = bt_floor(&bt);
     unlock();
     return floor;
 }

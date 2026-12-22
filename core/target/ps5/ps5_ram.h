@@ -93,10 +93,9 @@ int ps5_ram_balloon_put_run(ps5_u64 guest_off, ps5_u64 groups, ps5_u64 epoch);
 void ps5_ram_balloon_runs(ps5_u64 *longest, ps5_u64 *ready);
 /* HALT stops new GETs before device teardown; persists across EBUSY retries. */
 void ps5_ram_balloon_quiesce_begin(void);
-ps5_u64 ps5_ram_balloon_reclaim_off(void); /* UINT64_MAX when none */
 unsigned ps5_ram_balloon_lent_count(void);
-/* Smallest balloon size (4 KiB pages) a shrink may ask the guest for without it reaching a lent page (core/dev/balloon_track.h). */
-ps5_u64 ps5_ram_balloon_floor(unsigned batch);
+/* Smallest balloon size (4 KiB pages) a shrink can be asked for: the pages on loan (core/dev/balloon_track.h). */
+ps5_u64 ps5_ram_balloon_floor(void);
 int ps5_ram_balloon_bound(void *td);
 
 /* ---- exports: guest RAM frames mapped into the CALLER's own address space at 4 KiB granularity, through page tables the core owns (LKL_CTL_RAMMAP; ps5_ownpt.h, docs/PS5_OWNED_PAGE_TABLES.md) ---------------- */

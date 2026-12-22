@@ -2157,8 +2157,7 @@ static void test_donation(void)
         CHECK(ps5_ram_balloon_get(~0ull, &off, &epoch, &sdk, &pa) == 0 &&
               off == 0 && epoch != 0 && sdk == 0x60000000 && pa == DON_PA);
         prior = epoch;
-        CHECK(ps5_ram_balloon_lent_count() == 1 &&
-              ps5_ram_balloon_reclaim_off() == 0);
+        CHECK(ps5_ram_balloon_lent_count() == 1);
         CHECK(ps5_ram_balloon_check(0, 0) == 16 &&
               ps5_ram_balloon_page(0, 0) == 16);
         CHECK(ps5_ram_balloon_get(0, &off, &epoch, &sdk, &pa) == 16);
@@ -2166,8 +2165,7 @@ static void test_donation(void)
               ps5_ram_return() == 16);
         CHECK(ps5_ram_balloon_put(0, prior) == 0 &&
               ps5_ram_balloon_put(0, prior) == 22);
-        CHECK(ps5_ram_balloon_lent_count() == 0 &&
-              ps5_ram_balloon_reclaim_off() == ~0ull);
+        CHECK(ps5_ram_balloon_lent_count() == 0);
         CHECK(ps5_ram_balloon_page(0, 0) == 0);
         CHECK(ps5_ram_balloon_get(0, &off, &epoch, &sdk, &pa) == 16);
         CHECK(ps5_ram_balloon_page(0, 1) == 0);
@@ -2183,14 +2181,11 @@ static void test_donation(void)
         prior = epoch;
         CHECK(ps5_ram_balloon_get(~0ull, &off, &epoch, &sdk, &pa) == 0 &&
               off == 16384 && sdk == 0x60004000);
-        CHECK(ps5_ram_balloon_lent_count() == 2 &&
-              ps5_ram_balloon_reclaim_off() == 16384);
-        CHECK(ps5_ram_balloon_floor(256) == 12);              /* 12 pages inflated, the deepest lent group at depth 8: 8 + 256 batch slack, capped at what the balloon holds */
-        CHECK(ps5_ram_balloon_put(0, prior) == 0 &&
-              ps5_ram_balloon_reclaim_off() == 16384);
+        CHECK(ps5_ram_balloon_lent_count() == 2);
+        CHECK(ps5_ram_balloon_floor() == 8);                  /* two groups on loan: a shrink may go down to their 8 pages */
+        CHECK(ps5_ram_balloon_put(0, prior) == 0 && ps5_ram_balloon_floor() == 4);
         CHECK(ps5_ram_balloon_put(16384, epoch) == 0 &&
-              ps5_ram_balloon_reclaim_off() == ~0ull &&
-              ps5_ram_balloon_floor(256) == 0);
+              ps5_ram_balloon_floor() == 0);
         CHECK(lkl_target_ram_give_back() == 0);
         CHECK(ps5_ram_return() == 0);
         CHECK(!ps5_ram_balloon_available());

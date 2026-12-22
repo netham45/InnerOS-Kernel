@@ -1,10 +1,8 @@
-/* Host test of core/dev/balloon_track.h: queue order, epochs, and the deflate-floor property against a model of the Linux driver's LIFO balloon list.
+/* Host test of core/dev/balloon_track.h: queue order, epochs, and the deflate property against a model of the Linux driver's balloon list.
  *
- * The model is virtio_balloon.c as built here: fill_balloon allocates up to 256 pages, pushes them on a local list, pops them (reversing the batch) and enqueues
- * each at the head of the balloon list; leak_balloon takes pages from the head, at most 256 at a time.  So the balloon is a stack and a deflate of n pages pops
- * the n most recently inflated ones.  The property: a shrink that stops at bt_floor() never pops a page of a lent group.  The test also runs the same random
- * schedules with no floor and requires violations: the property is not vacuous.  (The 256-page slack in bt_floor() is margin for a driver that pops deeper than
- * the model, for example by skipping a page it cannot lock; in this model pos alone already suffices.) */
+ * The model is virtio_balloon.c as built here with F_LKL_KEEP: inflated pages are enqueued at the head of the list, a deflate takes from the head, and a page the
+ * host reports as lent goes back to the tail while the next one is taken.  The property: a shrink to any size from bt_floor() up is reached, whatever groups are
+ * on loan and however old the loans are, and no lent page is ever released. */
 #include "balloon_track.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,20 +40,19 @@ static void basic(void)
     CHECK(bt_pick(&t, ~0ull, &at) == 0 && at == 3);
     CHECK(bt_pick(&t, 2, &at) == 0 && at == 2);                   /* a named group, not the head */
     CHECK(bt_pick(&t, 7, &at) == BT_E_BUSY);                      /* not ready */
-    CHECK(bt_floor(&t, BT_BATCH_PAGES) == 0);
+    CHECK(bt_floor(&t) == 0);
     {
         const bt_u32 e3 = bt_lend(&t, 3);
 
-        CHECK(e3 == 1 && t.lent == 1 && t.ready_count == 2 && g[3].pos == 4);
-        CHECK(bt_floor(&t, BT_BATCH_PAGES) == 12);                                /* min(4 + 256, 12) */
+        CHECK(e3 == 1 && t.lent == 1 && t.ready_count == 2);
+        CHECK(bt_floor(&t) == 4);                                 /* the pages on loan, however deep they were inflated */
         CHECK(bt_page_check(&t, 12, 0) == BT_E_BUSY);             /* a lent page cannot be deflated */
         CHECK(bt_page(&t, 12, 0, 1) == BT_E_BUSY);
         CHECK(bt_pick(&t, ~0ull, &at) == 0 && at == 1);
         CHECK(bt_put(&t, 3, e3 + 1) == BT_E_INVAL);               /* stale epoch */
         CHECK(bt_put(&t, 2, e3) == BT_E_INVAL);                   /* not lent */
-        CHECK(bt_reclaim_off(&t) == 3 * 16384);
         CHECK(bt_put(&t, 3, e3) == 0 && bt_put(&t, 3, e3) == BT_E_INVAL);
-        CHECK(t.lent == 0 && bt_floor(&t, BT_BATCH_PAGES) == 0 && t.lent_hi == 0 && bt_reclaim_off(&t) == ~0ull);
+        CHECK(t.lent == 0 && bt_floor(&t) == 0);
         CHECK(bt_pick(&t, ~0ull, &at) == 0 && at == 3);           /* a returned group is the oldest again */
     }
     /* deflating one page of a ready group removes it from the queue; completing it again requeues at the tail */
@@ -74,7 +71,7 @@ static void basic(void)
     t.epoch = 0;
     CHECK(bt_pick(&t, ~0ull, &group) == BT_E_BUSY);               /* HALT: no new loans */
     bt_stop(&t);
-    CHECK(bt_page_check(&t, 0, 1) == BT_E_NOTSUP && bt_pick(&t, ~0ull, &group) == BT_E_NOTSUP && bt_floor(&t, BT_BATCH_PAGES) == 0);
+    CHECK(bt_page_check(&t, 0, 1) == BT_E_NOTSUP && bt_pick(&t, ~0ull, &group) == BT_E_NOTSUP && bt_floor(&t) == 0);
 }
 
 static unsigned long long rng = 88172645463325252ull;
@@ -84,13 +81,15 @@ static unsigned rnd(unsigned n)
     return (unsigned)(rng % n);
 }
 
-/* One random schedule.  Returns the number of times a floor-respecting shrink popped a lent page. */
-static unsigned schedule(int use_floor, unsigned slack_pages)
+/* One random schedule.  Returns the number of pages a shrink to the floor or above failed to release (the property: none). */
+static unsigned schedule(void)
 {
     struct bt t;
     static struct bt_group g[GROUPS];
-    static unsigned stack[GROUPS * 4];
-    unsigned depth = 0, next_frame = 0, bad = 0;
+    static unsigned list[GROUPS * 4];                               /* the balloon list as a ring: head = newest */
+    static unsigned long lent_list[GROUPS];
+    unsigned head = 0, depth = 0, next_frame = 0, short_by = 0, loans = 0;
+#define AT(i) list[(head + (i)) % (GROUPS * 4)]
 
     fresh(&t, g);
     for (int step = 0; step < 400; step++) {
@@ -102,10 +101,12 @@ static unsigned schedule(int use_floor, unsigned slack_pages)
                 break;
             for (unsigned i = 0; i < n; i++)
                 batch[i] = next_frame + i;
-            /* fill_balloon pushes then pops a local list (the batch reverses), then enqueues each at the head: stack order = reversed batch */
+            /* fill_balloon pushes then pops a local list (the batch reverses), then enqueues each at the head */
             for (unsigned i = n; i-- > 0;) {
                 CHECK(bt_page(&t, batch[i], 1, 1) == 0);
-                stack[depth++] = batch[i];
+                head = (head + GROUPS * 4 - 1) % (GROUPS * 4);
+                list[head] = batch[i];
+                depth++;
             }
             next_frame += n;
             break;
@@ -114,37 +115,48 @@ static unsigned schedule(int use_floor, unsigned slack_pages)
             bt_u64 at;
             unsigned n = 1 + rnd(8);
 
-            while (n-- && bt_pick(&t, ~0ull, &at) == 0)
+            while (n-- && bt_pick(&t, ~0ull, &at) == 0) {
                 bt_lend(&t, at);
+                lent_list[loans++] = at;
+            }
             break;
         }
-        case 2: {                                                   /* gpud returns one loan */
-            if (t.loan_head != 0 && rnd(2)) {
-                const bt_u32 i = t.loan_head - 1;
+        case 2: {                                                   /* gpud returns one loan, any one */
+            if (loans != 0 && rnd(2)) {
+                const unsigned k = rnd(loans);
+                const bt_u64 i = lent_list[k];
 
                 CHECK(bt_put(&t, i, g[i].epoch) == 0);
+                lent_list[k] = lent_list[--loans];
             }
             break;
         }
-        default: {                                                  /* the host shrinks as far as its floor allows, the driver pops that many */
-            const bt_u64 fl = !use_floor || t.lent == 0 ? 0 : (t.lent_hi + slack_pages < t.inflated_pages ? t.lent_hi + slack_pages : t.inflated_pages);
-            unsigned want = depth > fl ? rnd(depth - (unsigned)fl + 1) : 0;
+        default: {                                                  /* the host shrinks to a size from the floor up */
+            const unsigned floor = (unsigned)bt_floor(&t);
+            const unsigned want = floor + rnd(depth - floor + 1);
+            unsigned tries = 2 * depth;
 
-            while (want--) {
-                const unsigned f = stack[--depth];
+            while (depth > want && tries--) {
+                const unsigned f = AT(0);
+                const int e = bt_page(&t, f, 0, 1);
 
-                if (g[f / 4].lent)
-                    bad++;
-                else
-                    CHECK(bt_page(&t, f, 0, 1) == 0);
-                if (g[f / 4].lent)
-                    break;
+                head = (head + 1) % (GROUPS * 4);
+                if (e == BT_E_BUSY)
+                    AT(depth - 1) = f;                              /* lent: back at the tail */
+                else {
+                    CHECK(e == 0);
+                    depth--;
+                }
             }
+            short_by += depth - want;
+            for (unsigned k = 0; k < loans; k++)
+                CHECK(g[lent_list[k]].inflated == 15 && g[lent_list[k]].lent);
             break;
         }
         }
     }
-    return bad;
+#undef AT
+    return short_by;
 }
 
 /* Runs: consecutive groups lent as one unit under one epoch; a pin (a registered export) blocks every way back. */
@@ -171,7 +183,7 @@ static void runs(void)
     CHECK(epoch != 0 && t.lent == 20 && t.ready_count == 6);
     for (bt_u32 j = 0; j < 20; j++)
         CHECK(g[j].lent && g[j].epoch == epoch);
-    CHECK(bt_floor(&t, BT_BATCH_PAGES) == t.inflated_pages);   /* the deepest lent pos + a batch, capped at what the balloon holds */
+    CHECK(bt_floor(&t) == 80);
     bt_runs(&t, &longest, &ready);
     CHECK(longest == 6 && ready == 6);
     CHECK(bt_run_check(&t, 0, 20, epoch + 1) == BT_E_INVAL && bt_run_check(&t, 1, 20, epoch) == BT_E_INVAL);   /* stale epoch; group 20 is not lent */
@@ -181,7 +193,7 @@ static void runs(void)
     CHECK(t.lent == 20);
     bt_unpin_range(&t, 0, 20);
     CHECK(bt_put_run(&t, 0, 19, epoch) == 0 && t.lent == 1 && g[19].lent);    /* a partial return is allowed: the groups are lent under one epoch */
-    CHECK(bt_put_run(&t, 19, 1, epoch) == 0 && t.lent == 0 && t.lent_hi == 0);
+    CHECK(bt_put_run(&t, 19, 1, epoch) == 0 && t.lent == 0);
     bt_runs(&t, &longest, &ready);
     CHECK(longest == 20 && ready == 26);                          /* back, in order, as one stretch */
     CHECK(bt_find_run(&t, 20, 0, 0, &first) == 0 && first == 0);
@@ -189,16 +201,13 @@ static void runs(void)
 
 int main(void)
 {
-    unsigned violations = 0, no_slack = 0;
+    unsigned short_by = 0;
 
     basic();
     runs();
     for (int i = 0; i < 300; i++)
-        violations += schedule(1, BT_BATCH_PAGES);
-    CHECK(violations == 0);                                         /* the floor protects every lent page */
-    for (int i = 0; i < 300; i++)
-        no_slack += schedule(0, 0);
-    CHECK(no_slack > 0);                                            /* a host that shrinks without the floor does let the guest reach lent pages: the test is sensitive */
-    printf("balloon_track host test: %d checks, %d failed (floor violations %u, without the floor %u)\n", checks, failures, violations, no_slack);
+        short_by += schedule();
+    CHECK(short_by == 0);                                           /* one old loan no longer pins what was inflated after it */
+    printf("balloon_track host test: %d checks, %d failed (pages a shrink could not release %u)\n", checks, failures, short_by);
     return failures != 0;
 }

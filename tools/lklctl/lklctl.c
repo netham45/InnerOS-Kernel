@@ -52,7 +52,7 @@ static void usage(void)
         "       lklctl input keyboard|tablet TYPE CODE VALUE [TYPE CODE VALUE]...\n"
         "       lklctl snd stats\n"
         "       lklctl host {mem|proc-list|proc-info PID|proc-maps PID|active [PID]|phys-info|phys-read PA LEN|ram-pa GPA}\n"
-        "       lklctl balloon {query|target PAGES|get [OFF]|put OFF EPOCH|lend GROUPS HOLD_MS|wait-actual-ge PAGES MS|wait-actual-le PAGES MS|wait-reclaim MS}\n"
+        "       lklctl balloon {query|target PAGES|get [OFF]|put OFF EPOCH|lend GROUPS HOLD_MS|wait-actual-ge PAGES MS|wait-actual-le PAGES MS}\n"
         "       lklctl bridge add --dir DIR --name SOCKNAME --guest PATH [--mode OCTAL] [--uid N] [--gid N] [--max-conn N] [--no-memfd-shm] | remove --id N | stats\n"
         "       lklctl logs [--follow] [--tail] [--poll-us 100..1000000] [--output FILE] (tail starts at current ring head; default reads from zero and polls at 100ms)\n"
         "       lklctl trace [--from SEQ]        (JSONL of the syscall/process trace ring; BOOT needs --trace)\n"
@@ -1657,8 +1657,8 @@ static unsigned long long balloon_elapsed_ms;          /* set by the wait loops:
 
 static void balloon_row(const char *action, int err, const struct lkl_ctl_balloon_args *a)
 {
-    printf("{\"operation\":\"balloon\",\"action\":\"%s\",\"errno\":%d,\"target\":%llu,\"actual\":%llu,\"reclaim_off\":%llu,\"guest_off\":%llu,\"epoch\":%llu,\"sdk_offset\":%llu,\"pa\":%llu,\"elapsed_ms\":%llu}\n",
-        action, err, (unsigned long long)a->target_pages, (unsigned long long)a->actual_pages, (unsigned long long)a->reclaim_off,
+    printf("{\"operation\":\"balloon\",\"action\":\"%s\",\"errno\":%d,\"target\":%llu,\"actual\":%llu,\"room\":%llu,\"guest_off\":%llu,\"epoch\":%llu,\"sdk_offset\":%llu,\"pa\":%llu,\"elapsed_ms\":%llu}\n",
+        action, err, (unsigned long long)a->target_pages, (unsigned long long)a->actual_pages, (unsigned long long)a->room_pages,
         (unsigned long long)a->guest_off, (unsigned long long)a->epoch, (unsigned long long)a->sdk_offset, (unsigned long long)a->pa, balloon_elapsed_ms);
     fflush(stdout);
 }
@@ -1806,25 +1806,6 @@ static int balloon_cmd(int argc, char **argv)
             }
             balloon_sleep_ms(left < 100 ? left : 100);
             left -= left < 100 ? left : 100;
-        }
-    }
-    /* wait-reclaim TIMEOUT_MS: until a deflate request is blocked on a lent group (reclaim_off names it). */
-    if (!strcmp(argv[0], "wait-reclaim") && argc == 2) {
-        unsigned left = (unsigned)strtoul(argv[1], NULL, 0);
-
-        for (;;) {
-            a.cmd = LKL_BALLOON_QUERY;
-            err = balloon_do(&a);
-            if (err == 0 && a.reclaim_off != ~0ull) {
-                balloon_row("reclaim-seen", 0, &a);
-                return 0;
-            }
-            if (left == 0) {
-                balloon_row("reclaim-timeout", err, &a);
-                return 1;
-            }
-            balloon_sleep_ms(left < 50 ? left : 50);
-            left -= left < 50 ? left : 50;
         }
     }
     /* lend GROUPS HOLD_MS: GET up to GROUPS groups (a gpud stand-in: the core's test owner writes the GPU's pattern into each), hold, PUT every one. */

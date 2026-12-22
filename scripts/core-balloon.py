@@ -11,12 +11,12 @@ guest gives away is filled with a pattern and re-verified on deflate, GET and PU
     bl-inflate     TARGET -> the guest's balloon reaches it (the stock driver inflates 4 KiB pages; time recorded); no page of it was written by the guest
     bl-lend        GET 16 KiB groups, hold, PUT every one: complete groups exist (dust measured), the guest never wrote into a lent page
     bl-large       a large buffer's worth of groups (4/5 of the balloon, hundreds of MiB) lent at once: the GET rate, every one returned
-    bl-floor       with groups on loan a shrink to 0 is clamped to the floor, the guest deflates down to it, no deflate is left blocked on a lent group, the loans return clean
+    bl-floor       with groups on loan a shrink to 0 is clamped to the pages on loan, the guest deflates down to them whatever their depth, the loans return clean
     bl-runs        the guest driver inflates 2 MiB blocks: runs of >= 128 consecutive groups exist; GET_RUN lends one as a unit (pattern-checked), PUT_RUN returns it, more than exist is refused
     bl-pressure    a guest memory hog (integrity-checked) squeezes the guest: the core's worker lowers the target by itself, the guest is not OOM-killed, nothing is corrupt
   boot 2 (lkl_balloon_test=nofloor: the owner reports no floor)
     bl-refault     a guest thrashing its page cache (a sparse file larger than its RAM, read over and over) with MemAvailable high: the core reads the refault statistic and the whole balloon goes back
-    bl-blocked     a shrink below a lent group: the guest's deflate waits (QUERY names the group) and completes only after the PUT
+    bl-keep        a shrink below the pages on loan (no floor): the guest keeps exactly the lent pages and gives the rest at once; the last ones go after the PUT
     bl-halt-lent   HALT with a loan out is refused (EBUSY) and goes through after the PUT
 
 Everything lands in the JSONL ledger.  NOT release evidence on its own: the blob is test-only and the tier is a VM.
@@ -39,7 +39,6 @@ sys.modules['core_smoke_base'] = base
 spec.loader.exec_module(base)
 common = base.common
 
-U64_MAX = 2 ** 64 - 1
 # The guest's hung-task report for its idle host1 / lkl-launcher kernel threads (every 5 s from ~10 s uptime) is not a balloon event: only an OOM, a crash or a balloon driver complaint is.
 BAD_KERNEL = re.compile(r'(?i)(Out of memory|oom-kill|Oops|BUG:|WARNING: CPU|Kernel panic|general protection|virtio_balloon.*(fail|error|bad)|balloon.*invalid)')
 CORRUPT = re.compile(r'core: balloon test: frame \d+ changed')
@@ -164,9 +163,8 @@ def boot1(q):
         queries = [r for r in rows if r.get('action') == 'query']
         q.emit(dict(kind='balloon-floor', target=target, got=got, put=put, waited=waited, queries=queries))
         q.check('bl-floor-loans-out', got.get('got', 0) >= 50, got)
-        q.check('bl-floor-clamped', 0 < target.get('target', 0) < inflate_pages, target)         # asked for 0, kept above the deepest lent group
+        q.check('bl-floor-clamped-to-the-loans', target.get('target', 0) == got.get('got', 0) * 4, target)         # asked for 0, kept the pages on loan
         q.check('bl-floor-guest-deflated-to-it', waited.get('action') == 'wait-ok', waited)
-        q.check('bl-floor-no-deflate-blocked', all(r.get('reclaim_off') == U64_MAX for r in queries), queries)
         q.check('bl-floor-loans-returned', put.get('put_failed') == 0 and put.get('returned') == got.get('got'), put)
         rows = q.balloon_rows('bl-floor-release', 'target', '0')
         q.check('bl-floor-released', rows and rows[-1].get('target') == 0, rows)              # nothing lent now: the floor is gone
@@ -266,26 +264,26 @@ def boot2(q):
     ctl = shlex.quote(q.ctl_path)
     pages = 8192
 
-    def blocked():
-        rows = q.balloon_rows('bl-blocked-target', 'target', str(pages))
-        rows = q.balloon_rows('bl-blocked-inflated', 'wait-actual-ge', str(pages), '60000', required=False)
-        q.check('bl-blocked-inflated', rows and rows[-1].get('action') == 'wait-ok', rows)
+    def keep():
+        rows = q.balloon_rows('bl-keep-target', 'target', str(pages))
+        rows = q.balloon_rows('bl-keep-inflated', 'wait-actual-ge', str(pages), '60000', required=False)
+        q.check('bl-keep-inflated', rows and rows[-1].get('action') == 'wait-ok', rows)
         text = (f'{ctl} balloon lend 50 12000 > /tmp/lend.out 2>&1 & ' 'sleep 3; '
-                f'{ctl} balloon target 0; {ctl} balloon wait-reclaim 30000; {ctl} balloon query; sleep 1; {ctl} balloon query; wait; cat /tmp/lend.out')
-        row, rows = q.script('bl-blocked-lend', text, 240)
+                f'{ctl} balloon target 0; {ctl} balloon wait-actual-le 200 30000; sleep 1; {ctl} balloon query; wait; cat /tmp/lend.out')
+        row, rows = q.script('bl-keep-lend', text, 240)
         got = next((r for r in rows if r.get('action') == 'lend-got'), {})
         put = next((r for r in rows if r.get('action') == 'lend-put'), {})
-        reclaim = next((r for r in rows if r.get('action') == 'reclaim-seen'), {})
-        queries = [r for r in rows if r.get('action') == 'query']
-        q.emit(dict(kind='balloon-blocked', got=got, put=put, reclaim=reclaim, queries=queries))
-        q.check('bl-blocked-loans-out', got.get('got', 0) >= 20, got)
-        q.check('bl-blocked-deflate-waits-on-a-lent-group', reclaim.get('action') == 'reclaim-seen' and reclaim.get('reclaim_off') != U64_MAX, reclaim)
-        q.check('bl-blocked-guest-still-holds-pages', queries and all(r.get('actual', 0) > 0 for r in queries), queries)
-        q.check('bl-blocked-loans-returned', put.get('put_failed') == 0 and put.get('returned') == got.get('got'), put)
-        rows = q.balloon_rows('bl-blocked-completes', 'wait-actual-le', '0', '60000', required=False)
-        q.check('bl-blocked-deflate-completes-after-put', rows and rows[-1].get('action') == 'wait-ok', rows)
-        q.log_clean('blocked')
-    q.gate('bl-blocked', blocked)
+        waited = next((r for r in rows if r.get('action', '').startswith('wait-')), {})
+        query = next((r for r in rows if r.get('action') == 'query'), {})
+        q.emit(dict(kind='balloon-keep', got=got, put=put, waited=waited, query=query))
+        q.check('bl-keep-loans-out', got.get('got', 0) == 50, got)
+        q.check('bl-keep-unlent-pages-released', waited.get('action') == 'wait-ok', waited)
+        q.check('bl-keep-guest-holds-exactly-the-loans', query.get('actual') == got.get('got', 0) * 4, query)
+        q.check('bl-keep-loans-returned', put.get('put_failed') == 0 and put.get('returned') == got.get('got'), put)
+        rows = q.balloon_rows('bl-keep-completes', 'wait-actual-le', '0', '60000', required=False)
+        q.check('bl-keep-balloon-empty-after-put', rows and rows[-1].get('action') == 'wait-ok', rows)
+        q.log_clean('keep')
+    q.gate('bl-keep', keep)
 
 
 def halt_lent(q):
@@ -327,7 +325,7 @@ def balloon(q):
 def main():
     q = Balloon()
     q.args_extra = dict(pagecache_cycles=0, k0_cycles=1)
-    q.planned = ['k0-loader', 'bl-info', 'bl-inflate', 'bl-lend', 'bl-large', 'bl-floor', 'bl-pressure', 'bl-blocked', 'bl-halt-lent']
+    q.planned = ['k0-loader', 'bl-info', 'bl-inflate', 'bl-lend', 'bl-large', 'bl-floor', 'bl-pressure', 'bl-keep', 'bl-halt-lent']
     return base.run_guarded(q, balloon)
 
 

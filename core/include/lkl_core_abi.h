@@ -340,7 +340,7 @@ struct lkl_ctl_balloon_args {
     lkl_u64 sdk_offset;          /* GET out: original donor SDK allocation offset */
     lkl_u64 pa;                  /* GET out: verified physical address, not an SDK offset */
     lkl_u64 epoch;               /* GET out; PUT in */
-    lkl_u64 reclaim_off;         /* QUERY out: UINT64_MAX when no deflate needs return */
+    lkl_u64 room_pages;          /* QUERY out: pages the balloon could still grow by (what the guest can give now: MemAvailable above its floor plus a bounded swap allowance); UINT64_MAX when unknown */
     lkl_u64 actual_pages;        /* QUERY out: driver's reported actual */
 };
 

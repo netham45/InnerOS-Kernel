@@ -9,6 +9,8 @@
 #include <linux/virtio.h>
 #include <linux/virtio_balloon.h>
 #include <linux/swap.h>
+#include <linux/memcontrol.h>
+#include <linux/ratelimit.h>
 #include <linux/workqueue.h>
 #include <linux/delay.h>
 #include <linux/slab.h>
@@ -43,6 +45,16 @@
 #define VIRTIO_BALLOON_F_LKL_GTT	21
 #define LKL_BALLOON_GROUP_ORDER		2
 #define LKL_BALLOON_GROUP_PAGES		(1u << LKL_BALLOON_GROUP_ORDER)
+/* LKL / PS5: a deflate carries a second, device-writable buffer: a bitmap over the request's PFNs in which the host names the pages it has lent to the GPU.  Those stay in the balloon (put back at
+ * the old end of the list, so the next deflate takes others) and the rest are released: a loan never blocks a deflate.  The host requires the feature. */
+#define VIRTIO_BALLOON_F_LKL_KEEP	22
+/* Pages one reclaim call of a GTT inflation asks for beyond what is missing, and the most it asks for at once (progress stays visible to the host between calls). */
+#define LKL_GTT_RECLAIM_BATCH_PAGES	((8UL << 20) >> PAGE_SHIFT)
+#define LKL_GTT_RECLAIM_MAX_PAGES	((32UL << 20) >> PAGE_SHIFT)
+/* A GTT inflation that took nothing waits before the next try: the minimum while reclaim is still freeing pages (net gain can lag: zswap keeps the first hundreds of MiB it swaps out in RAM), doubling to
+ * the maximum while it frees none (swap full, or writeback still in flight): that is not spun on. */
+#define LKL_GTT_WAIT_MIN_MS		20
+#define LKL_GTT_WAIT_MAX_MS		640
 /* Maximum number of (4k) pages to deflate on OOM notifications. */
 #define VIRTIO_BALLOON_OOM_NR_PAGES 256
 #define VIRTIO_BALLOON_OOM_NOTIFY_PRIORITY 80
@@ -75,6 +87,12 @@ struct virtio_balloon {
 	unsigned long block_retry;
 	/* VIRTIO_BALLOON_F_LKL_GTT negotiated. */
 	bool gtt;
+	/* GTT inflation: the wait after a round that moved nothing, pages reclaimed since the last log line, and that line's rate limit. */
+	unsigned int gtt_wait_ms;
+	unsigned long gtt_reclaimed;
+	struct ratelimit_state gtt_log;
+	/* F_LKL_KEEP: balloon pages the host has refused in a row; at num_pages every page held is lent. */
+	unsigned long kept_run;
 	struct virtio_device *vdev;
 	struct virtqueue *inflate_vq, *deflate_vq, *stats_vq, *free_page_vq;
 
@@ -128,6 +146,8 @@ struct virtio_balloon {
 	/* The array of pfns we tell the Host about. */
 	unsigned int num_pfns;
 	__virtio32 pfns[VIRTIO_BALLOON_ARRAY_PFNS_MAX];
+	/* F_LKL_KEEP: the host's answer to a deflate, bit i = pfns[i] is lent and stays. */
+	u8 kept[VIRTIO_BALLOON_ARRAY_PFNS_MAX / 8];
 
 	/* Memory statistics */
 	struct virtio_balloon_stat stats[VIRTIO_BALLOON_S_NR + 2];
@@ -218,6 +238,20 @@ static void tell_host(struct virtio_balloon *vb, struct virtqueue *vq)
 
 }
 
+/* A deflate: the PFNs, and the bitmap the host marks the lent ones in (F_LKL_KEEP). */
+static void tell_host_deflate(struct virtio_balloon *vb)
+{
+	struct scatterlist pfns, kept, *sgs[] = { &pfns, &kept };
+	unsigned int len;
+
+	memset(vb->kept, 0, sizeof(vb->kept));
+	sg_init_one(&pfns, vb->pfns, sizeof(vb->pfns[0]) * vb->num_pfns);
+	sg_init_one(&kept, vb->kept, sizeof(vb->kept));
+	virtqueue_add_sgs(vb->deflate_vq, sgs, 1, 1, vb, GFP_KERNEL);
+	virtqueue_kick(vb->deflate_vq);
+	wait_event(vb->acked, virtqueue_get_buf(vb->deflate_vq, &len));
+}
+
 static int virtballoon_free_page_report(struct page_reporting_dev_info *pr_dev_info,
 				   struct scatterlist *sg, unsigned int nents)
 {
@@ -277,15 +311,33 @@ static bool balloon_uncounts_pages(struct virtio_balloon *vb)
  * core/dev/dev_balloon.c BALLOON_STARVED_FLOOR_*): the host keeps the target, resumes when the guest has room, and the GPU waits or spills instead.  `pages` is the chunk about to be taken. */
 #define LKL_GTT_FLOOR_PCT		10
 #define LKL_GTT_FLOOR_MIN_PAGES		((384UL << 20) >> PAGE_SHIFT)
+static unsigned long lkl_gtt_floor(void)
+{
+	return max(totalram_pages() / 100 * LKL_GTT_FLOOR_PCT, LKL_GTT_FLOOR_MIN_PAGES);
+}
+
 static bool lkl_gtt_headroom(struct virtio_balloon *vb, unsigned long pages)
 {
-	unsigned long floor = totalram_pages() / 100 * LKL_GTT_FLOOR_PCT;
+	return !vb->gtt || si_mem_available() > lkl_gtt_floor() + pages;
+}
 
-	if (!vb->gtt)
-		return true;
-	if (floor < LKL_GTT_FLOOR_MIN_PAGES)
-		floor = LKL_GTT_FLOOR_MIN_PAGES;
-	return si_mem_available() > floor + pages;
+/* The guest is at its headroom and the GPU wants more: get back above the floor by reclaiming, anonymous memory first (page cache is already counted in MemAvailable: only swapping out raises it),
+ * with proactive reclaim (memory.reclaim on the root group), which never invokes the OOM killer and takes no reserves.  Swap keeps the same floor free: what the balloon takes must not leave the
+ * guest's own processes with nowhere to go. */
+static unsigned long lkl_gtt_reclaim(struct virtio_balloon *vb, unsigned long pages)
+{
+	const unsigned long floor = lkl_gtt_floor();
+	const long avail = si_mem_available();
+	int swappiness = MAX_SWAPPINESS;
+	unsigned long want, got;
+
+	if (avail > floor + pages || get_nr_swap_pages() <= (long)floor)
+		return 0;
+	want = min(floor + pages - avail + LKL_GTT_RECLAIM_BATCH_PAGES, LKL_GTT_RECLAIM_MAX_PAGES);
+	got = try_to_free_mem_cgroup_pages(root_mem_cgroup, want, GFP_KERNEL,
+					   MEMCG_RECLAIM_MAY_SWAP | MEMCG_RECLAIM_PROACTIVE, &swappiness);
+	vb->gtt_reclaimed += got;
+	return got;
 }
 
 static unsigned int fill_balloon(struct virtio_balloon *vb, size_t num)
@@ -293,11 +345,15 @@ static unsigned int fill_balloon(struct virtio_balloon *vb, size_t num)
 	unsigned int num_allocated_pages;
 	unsigned int num_pfns;
 	struct page *page;
+	unsigned long reclaimed = 0;
 	LIST_HEAD(pages);
 
 	/* We can only do one array worth at a time. */
 	num = min_t(size_t, num, vb->pfn_max);
 	num_pfns = 0;
+
+	if (vb->gtt)
+		reclaimed = lkl_gtt_reclaim(vb, num);
 
 	/* Whole 2 MiB blocks first (F_LKL_RUNS): the host lends them to the renderer as one contiguous range.  A failure (guest memory is fragmented or
 	 * tight) falls back to single pages and is not retried for a second; the allocation never reclaims hard (NORETRY) and never dips into reserves. */
@@ -320,7 +376,7 @@ static unsigned int fill_balloon(struct virtio_balloon *vb, size_t num)
 	}
 
 	/* GTT mode: aligned 16 KiB groups, reclaiming (swap, page cache) when memory is short, while the guest keeps its headroom (lkl_gtt_headroom).  Only the remainder under a group (at most 3 pages) is taken
-	 * as single pages below; a group that cannot be had ends the inflation for this round (the host keeps the target, the guest gets time to reclaim). */
+	 * as single pages below; a group that cannot be had ends the inflation for this round (the host keeps the target, the guest reclaims before the next one). */
 	while (vb->gtt && VIRTIO_BALLOON_PAGES_PER_PAGE == 1 &&
 	       num - num_pfns >= LKL_BALLOON_GROUP_PAGES &&
 	       lkl_gtt_headroom(vb, LKL_BALLOON_GROUP_PAGES)) {
@@ -339,18 +395,10 @@ static unsigned int fill_balloon(struct virtio_balloon *vb, size_t num)
 	     num_pfns += VIRTIO_BALLOON_PAGES_PER_PAGE) {
 		struct page *page;
 
-		if (vb->gtt && num - num_pfns >= LKL_BALLOON_GROUP_PAGES) {
-			/* A whole group was wanted and not had (no headroom, or no free 16 KiB block after reclaim and compaction: the guest is fragmented).  Single pages here would be pinned one by
-			 * one across the guest's free blocks and leave it with nothing above order 1 (the SotTR OOM): the inflation waits for the guest instead. */
-			dev_info_ratelimited(&vb->vdev->dev, "GTT inflation waits: no 16 KiB group to take (MemAvailable %lu pages)\n", si_mem_available());
-			msleep(200);
+		/* A whole group was wanted and not had (no headroom, or no free 16 KiB block after reclaim and compaction: the guest is fragmented).  Single pages here would be pinned one by
+		 * one across the guest's free blocks and leave it with nothing above order 1 (the SotTR OOM): the inflation waits for the guest instead. */
+		if (vb->gtt && (num - num_pfns >= LKL_BALLOON_GROUP_PAGES || !lkl_gtt_headroom(vb, 1)))
 			break;
-		}
-		if (vb->gtt && !lkl_gtt_headroom(vb, 1)) {
-			dev_info_ratelimited(&vb->vdev->dev, "GTT inflation stops at the guest's headroom (MemAvailable %lu pages)\n", si_mem_available());
-			msleep(200);
-			break;
-		}
 		page = vb->gtt ? alloc_page(LKL_BALLOON_GFP | __GFP_RETRY_MAYFAIL) : balloon_page_alloc();
 
 		if (!page) {
@@ -385,6 +433,22 @@ static unsigned int fill_balloon(struct virtio_balloon *vb, size_t num)
 		tell_host(vb, vb->inflate_vq);
 	mutex_unlock(&vb->balloon_lock);
 
+	if (vb->gtt) {
+		if ((num_pfns < num || vb->gtt_reclaimed) && __ratelimit(&vb->gtt_log)) {
+			dev_info(&vb->vdev->dev, "GTT inflation held back: reclaimed=%lu pages, balloon %u pages, MemAvailable %ld, floor %lu, free swap %ld pages%s\n",
+				 vb->gtt_reclaimed, vb->num_pages, si_mem_available(), lkl_gtt_floor(), get_nr_swap_pages(),
+				 num_allocated_pages ? "" : " (waiting)");
+			vb->gtt_reclaimed = 0;
+		}
+		if (num_allocated_pages || reclaimed)
+			vb->gtt_wait_ms = LKL_GTT_WAIT_MIN_MS;
+		if (!num_allocated_pages) {
+			msleep(vb->gtt_wait_ms);
+			if (!reclaimed)
+				vb->gtt_wait_ms = min(vb->gtt_wait_ms * 2, LKL_GTT_WAIT_MAX_MS);
+		}
+	}
+
 	return num_allocated_pages;
 }
 
@@ -403,8 +467,8 @@ static void release_pages_balloon(struct virtio_balloon *vb,
 
 static unsigned int leak_balloon(struct virtio_balloon *vb, size_t num)
 {
-	unsigned int num_freed_pages;
-	struct page *page;
+	unsigned int num_freed_pages, i = 0;
+	struct page *page, *next;
 	struct balloon_dev_info *vb_dev_info = &vb->vb_dev_info;
 	LIST_HEAD(pages);
 
@@ -420,7 +484,7 @@ static unsigned int leak_balloon(struct virtio_balloon *vb, size_t num)
 		if (!page)
 			break;
 		set_page_pfns(vb, vb->pfns + vb->num_pfns, page);
-		list_add(&page->lru, &pages);
+		list_add_tail(&page->lru, &pages);
 		vb->num_pages -= VIRTIO_BALLOON_PAGES_PER_PAGE;
 	}
 
@@ -430,8 +494,25 @@ static unsigned int leak_balloon(struct virtio_balloon *vb, size_t num)
 	 * virtio_has_feature(vdev, VIRTIO_BALLOON_F_MUST_TELL_HOST);
 	 * is true, we *have* to do it in this order
 	 */
-	if (vb->num_pfns != 0)
-		tell_host(vb, vb->deflate_vq);
+	if (vb->num_pfns != 0) {
+		tell_host_deflate(vb);
+		/* The lent pages go back to the old end of the list: the next deflate takes others. */
+		list_for_each_entry_safe(page, next, &pages, lru) {
+			unsigned long flags;
+
+			if (vb->kept[i / 8] & (1u << (i % 8))) {
+				list_del(&page->lru);
+				balloon_page_enqueue(vb_dev_info, page);
+				spin_lock_irqsave(&vb_dev_info->pages_lock, flags);
+				list_move_tail(&page->lru, &vb_dev_info->pages);
+				spin_unlock_irqrestore(&vb_dev_info->pages_lock, flags);
+				vb->num_pages += VIRTIO_BALLOON_PAGES_PER_PAGE;
+				num_freed_pages -= VIRTIO_BALLOON_PAGES_PER_PAGE;
+			}
+			i += VIRTIO_BALLOON_PAGES_PER_PAGE;
+		}
+		vb->kept_run = num_freed_pages ? 0 : vb->kept_run + i;
+	}
 	release_pages_balloon(vb, &pages);
 	mutex_unlock(&vb->balloon_lock);
 	return num_freed_pages;
@@ -665,10 +746,17 @@ static void update_balloon_size_func(struct work_struct *work)
 	diff = towards_target(vb);
 
 	if (diff) {
-		if (diff > 0)
+		if (diff > 0) {
 			diff -= fill_balloon(vb, diff);
-		else
-			diff += leak_balloon(vb, -diff);
+		} else {
+			const unsigned int freed = leak_balloon(vb, -diff);
+
+			diff += freed;
+			if (!freed && vb->kept_run >= vb->num_pages) {
+				vb->kept_run = 0;
+				msleep(200);	/* every page held is on loan: wait for the GPU to return some */
+			}
+		}
 		update_balloon_size(vb);
 	}
 
@@ -1071,6 +1159,9 @@ static int virtballoon_probe(struct virtio_device *vdev)
 	vb->vdev = vdev;
 	vb->pfn_max = virtio_has_feature(vdev, VIRTIO_BALLOON_F_LKL_RUNS) ? VIRTIO_BALLOON_ARRAY_PFNS_MAX : 256;
 	vb->gtt = virtio_has_feature(vdev, VIRTIO_BALLOON_F_LKL_GTT);
+	vb->gtt_wait_ms = LKL_GTT_WAIT_MIN_MS;
+	ratelimit_state_init(&vb->gtt_log, 10 * HZ, 1);
+	ratelimit_set_flags(&vb->gtt_log, RATELIMIT_MSG_ON_RELEASE);
 	if (vb->gtt)
 		dev_info(&vdev->dev, "GTT mode: inflation reclaims (swap, page cache) and the pages stay counted as used RAM\n");
 
@@ -1308,6 +1399,7 @@ static unsigned int features[] = {
 	VIRTIO_BALLOON_F_REPORTING,
 	VIRTIO_BALLOON_F_LKL_RUNS,
 	VIRTIO_BALLOON_F_LKL_GTT,
+	VIRTIO_BALLOON_F_LKL_KEEP,
 };
 
 static struct virtio_driver virtio_balloon_driver = {

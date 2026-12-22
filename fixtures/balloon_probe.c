@@ -3,9 +3,11 @@
  *
  *   balloon_probe info                     the balloon code is in the kernel (/proc/vmstat balloon_*), a bound virtio device when /sys is mounted, MemTotal/MemFree/MemAvailable, /proc/vmstat balloon_inflate / balloon_deflate / balloon_migrate
  *   balloon_probe frag PERCENT SECONDS     fragment physical memory (fill PERCENT of what is available, give back a random half of the 4 KiB pages) and hold: scattered free pages between pages in use
- *   balloon_probe hog SECONDS LEAVE_MIB [DELAY_S]    (after DELAY_S) memory pressure with integrity checking: allocate and fill 1 MiB chunks (every word = f(chunk, offset, seed)) until MemAvailable <= LEAVE_MIB, keep the
+ *   balloon_probe hog SECONDS LEAVE_MIB [DELAY_S [cold]]    (after DELAY_S) memory pressure with integrity checking: allocate and fill 1 MiB chunks (every word = f(chunk, offset, seed)) until MemAvailable <= LEAVE_MIB, keep the
  *                                          pressure on for SECONDS (chunks are given back when MemAvailable falls under LEAVE_MIB/2 and taken again when it rises: the balloon moves while the hog lives),
- *                                          re-verify every chunk continuously and at the end.  Exit 0 = no corrupt word, never killed.
+ *                                          re-verify every chunk continuously and at the end.  Exit 0 = no corrupt word, never killed.  `cold`: fill once and leave the chunks alone (an idle
+ *                                          application's memory, which the guest can swap out), verify them at the end only.
+ *   balloon_probe swapon DISK              make the whole virtio disk DISK (vdc) swap space: write the header, swapon
  *   balloon_probe refault SECONDS MIB [PATH]   page-cache thrash with plenty of MemAvailable (the cache counts as available): read a sparse MIB-MiB file front to back, over and over; MIB above the
  *                                          guest's RAM, so every pass evicts the pages the next one wants and each re-read is a workingset refault (/proc/vmstat workingset_refault_file).  Reports the refault rate
  *                                          and MemAvailable each second.
@@ -16,6 +18,11 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/swap.h>
+#include <sys/sysmacros.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -142,13 +149,46 @@ static double now_s(void)
     return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
 }
 
-static int hog(unsigned seconds, uint64_t leave_mib, unsigned delay_s)
+static int swap_on(const char *disk)
+{
+    static char text[16384];
+    static uint8_t page[4096];
+    char path[64], needle[64];
+    unsigned major_no = 0, minor_no = 0;
+    uint64_t bytes = 0;
+    const char *line;
+    int fd = -1, ok = 0;
+
+    snprintf(path, sizeof(path), "/dev/%s", disk);
+    snprintf(needle, sizeof(needle), " %s\n", disk);
+    if (slurp("/proc/partitions", text, sizeof(text)) == 0 && (line = strstr(text, needle)) != NULL) {
+        while (line > text && line[-1] != '\n')
+            line--;
+        if (sscanf(line, "%u %u", &major_no, &minor_no) == 2 && (mknod(path, S_IFBLK | 0600, makedev(major_no, minor_no)) == 0 || errno == EEXIST))
+            fd = open(path, O_RDWR);
+    }
+    if (fd >= 0 && ioctl(fd, BLKGETSIZE64, &bytes) == 0 && bytes >= 1u << 20) {
+        const uint32_t version = 1, last = (uint32_t)(bytes / 4096 - 1);
+
+        memcpy(page + 1024, &version, sizeof(version));          /* union swap_header: info.version, info.last_page */
+        memcpy(page + 1028, &last, sizeof(last));
+        memcpy(page + 4096 - 10, "SWAPSPACE2", 10);
+        ok = pwrite(fd, page, sizeof(page), 0) == sizeof(page) && fsync(fd) == 0 && swapon(path, 0) == 0;
+    }
+    printf("{\"fixture\":\"balloon_probe\",\"event\":\"swapon\",\"ok\":%s,\"errno\":%d,\"swap_mib\":%llu}\n", ok ? "true" : "false", ok ? 0 : errno, (unsigned long long)(bytes >> 20));
+    if (fd >= 0)
+        close(fd);
+    fflush(stdout);
+    return ok ? 0 : 1;
+}
+
+static int hog(unsigned seconds, uint64_t leave_mib, unsigned delay_s, int cold)
 {
     static uint64_t *chunk[MAXCHUNKS];
     unsigned n = 0, peak = 0, i, rounds = 0;
     uint64_t total, freekb, avail, corrupt = 0, seed = 0x5eed1234ull;
     double t0, last;
-    int ok = 1;
+    int ok = 1, filled = 0;
 
     if (delay_s != 0)
         sleep(delay_s);                                  /* the controller takes its memory first */
@@ -156,7 +196,9 @@ static int hog(unsigned seconds, uint64_t leave_mib, unsigned delay_s)
     last = t0;
     while (now_s() - t0 < (double)seconds) {
         meminfo(&total, &freekb, &avail);
-        if (avail / 1024 > leave_mib + 16 && n < MAXCHUNKS) {          /* room: take more */
+        if (cold && filled) {
+            usleep(100000);
+        } else if (avail / 1024 > leave_mib + 16 && n < MAXCHUNKS) {          /* room: take more */
             unsigned k, want = (unsigned)((avail / 1024 - leave_mib) / 2) + 1;
 
             if (want > 32)
@@ -171,6 +213,8 @@ static int hog(unsigned seconds, uint64_t leave_mib, unsigned delay_s)
             }
             if (n > peak)
                 peak = n;
+        } else if (cold) {
+            filled = 1;
         } else if (avail / 1024 < leave_mib / 2 && n > 0) {            /* squeezed: give some back (the balloon needs air too) */
             unsigned k;
 
@@ -306,11 +350,13 @@ int main(int argc, char **argv)
     if (argc >= 2 && strcmp(argv[1], "info") == 0)
         return info();
     if (argc >= 4 && strcmp(argv[1], "hog") == 0)
-        return hog((unsigned)strtoul(argv[2], NULL, 0), strtoull(argv[3], NULL, 0), argc >= 5 ? (unsigned)strtoul(argv[4], NULL, 0) : 0);
+        return hog((unsigned)strtoul(argv[2], NULL, 0), strtoull(argv[3], NULL, 0), argc >= 5 ? (unsigned)strtoul(argv[4], NULL, 0) : 0, argc >= 6 && strcmp(argv[5], "cold") == 0);
+    if (argc >= 3 && strcmp(argv[1], "swapon") == 0)
+        return swap_on(argv[2]);
     if (argc >= 4 && strcmp(argv[1], "frag") == 0)
         return frag((unsigned)strtoul(argv[2], NULL, 0), (unsigned)strtoul(argv[3], NULL, 0));
     if (argc >= 4 && strcmp(argv[1], "refault") == 0)
         return refault((unsigned)strtoul(argv[2], NULL, 0), strtoull(argv[3], NULL, 0), argc >= 5 ? argv[4] : "/mnt/fixtures/balloon-refault.dat");
-    fprintf(stderr, "usage: balloon_probe info | hog SECONDS LEAVE_MIB [DELAY_S] | frag PERCENT SECONDS | refault SECONDS MIB [PATH]\n");
+    fprintf(stderr, "usage: balloon_probe info | hog SECONDS LEAVE_MIB [DELAY_S [cold]] | swapon DISK | frag PERCENT SECONDS | refault SECONDS MIB [PATH]\n");
     return 2;
 }
