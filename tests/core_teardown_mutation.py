@@ -28,6 +28,7 @@ M = [
     (BOOT, ENTRY, "identical refusals logged every time (ring flooded at 10 retries per second)", "int changed = td_last_what != what || td_last_a != a || td_last_b != b;", "int changed = 1;"),
     (BOOT, ENTRY, "no repeat line (a stuck teardown looks dead)", "} else if (++td_same % TD_REPEAT_EVERY != 0) {", "} else if (1) {"),
     (BOOT, ENTRY, "no detail line (nkthread/nparked/ntask_stack/proc balance missing)", "    if (changed && what[0] != 'f' /* frame */ && what[0] != 'c' /* console */)\n        teardown_detail();", "    (void)teardown_detail;"),
+    (BOOT, ENTRY, "spare kthreads not stopped before the kthread wait (FINI of a PREPAREd core refused after its whole bound)", "        lkl_host_spare_stop();\n", ""),
     (STK, HOSTOPS, "abandon does not release the accounting (host_fini still refuses)", "    H_STORE(&abandoned, 1);\n    return n;", "    (void)abandoned;\n    return n;"),
     (STK, HOSTOPS, "abandon flag survives the next init (clean accounting lost)", "    H_STORE(&abandoned, 0);\n    H_STORE(&hw_task_max, 0);", "    H_STORE(&hw_task_max, 0);"),
 ]

@@ -778,6 +778,9 @@ static int teardown_once(lkl_u32 timeout_ms)
     if (ps5_panicdump_quiesce)
         ps5_panicdump_quiesce();
     if (lkl_ld32(&lkl_keep.host_up)) {
+        /* The spare kthreads wait for work, DEAD or this stop.  A HALT after a BOOT declared the host dead first (lkl_host_dead_nounwind), so they were gone; the FINI of a PREPAREd,
+         * never-booted core reached this wait with all of them parked (13 of 14, `teardown refused kthreads a=14`) and refused after the whole bound (collector pf95b: FINI EBUSY after 3.07 s). */
+        lkl_host_spare_stop();
         for (;;) {
             host_rec_for_each(reap_one, (void *)0);
             lkl_host_stats(&hs);

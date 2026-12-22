@@ -335,6 +335,8 @@ int lkl_host_fini(void)
     if (!m_fini_err) { m_nkthread = 0; m_is_dead = 0; }
     return m_fini_err;
 }
+static unsigned m_spares, m_spare_stops;                 /* parked spare kthreads (and their refill thread): they leave only on DEAD or lkl_host_spare_stop */
+void lkl_host_spare_stop(void) { m_spare_stops++; m_nkthread -= m_spares; m_spares = 0; }
 int lkl_host_mem_release(void) { T("mrel"); m_ram_wired = 0; return 0; }
 lkl_u32 lkl_host_stack_abandon(void) { T("abandon"); m_stack_abandoned = 1; return m_ntask_stack; }
 int lkl_host_ram_reserve(lkl_u64 bytes) { (void)bytes; return m_ram_reserve_err; }
@@ -840,7 +842,7 @@ static void mocks_reset(void)
     sc_device_bytes = sc_resize_target = 0;
     sc_resize_err = 0;
     m_mm_reg_err = 0; m_mm_live = 0; m_net_init_err = 0; m_net_fini_busy = 0; m_net_live = 0; memset(&m_net_stats, 0, sizeof(m_net_stats));
-    m_dead_reason = m_nkthread = m_nparked = m_nirq = 0; m_ram_wired = 0; m_ntask_stack = 0; m_stack_abandoned = 0;
+    m_dead_reason = m_nkthread = m_nparked = m_nirq = 0; m_ram_wired = 0; m_ntask_stack = 0; m_stack_abandoned = 0; m_spares = m_spare_stops = 0;
     m_cmdline[0] = 0; m_ndisks_added = 0; m_stack_hw = 0; log_entries_left = 0;
     fslen = fspos = 0; sc_calls = 0;
     memset(m_disks, 0, sizeof(m_disks));
@@ -1113,6 +1115,22 @@ static void test_halt_unbooted_ready(void)
         CHECK_EQ(state_now(), LKL_STATE_HALTED);
         CHECK_EQ(lkl_keep.host_up, 0);
         CHECK_EQ(lkl_keep.prepared, 0);
+    }
+    /* ... with the host layer's parked spare kthreads still there (the anchor + the refill thread + 12 spares): the teardown stops the pool before its kthread
+     * wait, so the FINI of a never-booted core does not refuse after the whole bound (collector pf95b: `teardown refused kthreads a=14`, FINI EBUSY after 3.07 s) */
+    k1_fresh(); mocks_reset();
+    lkl_test_halt_unbooted_ready = 1;
+    lkl_test_boot_needs_prepare = 1;
+    CHECK_EQ(ctlk(LKL_CTL_PREPARE, &pa), 0);
+    {
+        struct lkl_ctl_halt_args hf = { sizeof(hf), LKL_HALT_F_FINALISE, 50, 0 };
+
+        m_spares = 13;
+        m_nkthread = 1 + m_spares;
+        CHECK_EQ(ctlk(LKL_CTL_HALT, &hf), 0);
+        CHECK_EQ(state_now(), LKL_STATE_HALTED);
+        CHECK_EQ(lkl_keep.host_up, 0);
+        CHECK_EQ(m_spare_stops, 1);
     }
 
     /* BOOT refuses a half-finalized core (the target veto) instead of running: ENXIO, the claim is released, nothing created; once the veto is gone BOOT works */

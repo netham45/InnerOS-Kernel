@@ -1140,6 +1140,13 @@ static void test_spare_pool(void)
     host_obj_reserve_stats(&rh1, &rm1);
     CHECK(rh1 - rh0 >= 20);
 
+    /* the teardown's kthread wait (nkthread <= the IRQ pumps) runs before lkl_host_fini: the stop alone must make the refill thread and every parked spare leave, with the core not DEAD */
+    lkl_host_spare_stop();
+    CHECK(wait_for(pred_nkthread_n, (void *)1, 5000));          /* only the anchor (the one IRQ pump) is left */
+    t[0] = ops->thread_create(spare_body, (void *)0);            /* creation still works, the slow way */
+    CHECK(t[0] != 0);
+    CHECK(ops->thread_join(t[0]) == 0);
+    CHECK(wait_for(pred_nkthread_n, (void *)1, 5000));
     CHECK(lkl_host_fini() == 0);
     CHECK(host_nkthread() == 0);
     host_test_spare_target = 0;

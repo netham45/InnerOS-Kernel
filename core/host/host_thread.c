@@ -885,6 +885,12 @@ spare_pool_stop(void)
     g_spare_refill_tid = 0;
 }
 
+void
+lkl_host_spare_stop(void)
+{
+    spare_pool_stop();
+}
+
 lkl_thread_t
 host_op_thread_create(void (*f)(void *), void *arg)
 {

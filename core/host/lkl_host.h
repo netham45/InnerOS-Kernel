@@ -117,6 +117,9 @@ lkl_thread_t lkl_host_thread_create_bounded(void (*fn)(void *), void *arg, lkl_u
 /* Join for a bounded teardown attempt; a timeout retains the worker and all
  * objects it might still access, so a later HALT can retry. */
 int lkl_host_thread_join_bounded(lkl_thread_t tid, lkl_u32 timeout_ms);
+/* Teardown: the parked spare kthreads and their refill thread leave (they are counted in nkthread, and only DEAD or this stop makes them go).  Idempotent;
+ * the next lkl_host_init starts the pool again. */
+void lkl_host_spare_stop(void);
 /* Close the Linux CPU to new execution and wait - event-driven (the kernel wakes the waiter when the lease is freed), bounded by timeout_ms - until no
  * thread runs Linux.  confirm (optional) is the strict check, run in the caller's entry frame.  0, or -16 (-EBUSY); *last = the last check's result. */
 int lkl_host_wait_linux_quiet(lkl_u32 timeout_ms, int (*confirm)(void *), void *carg, int *last);
