@@ -2300,20 +2300,25 @@ static ssize_t host_pin_io(struct iov_iter *iter, size_t maxlen,
 	return got < 0 ? got : -EFAULT;
 }
 
-static void host_iov_consume(struct lkl_host_socket_request *request, size_t n)
+/*
+ * Give the host what is left of a pinned chunk after `done` bytes, in a list of its own.  The host's uio copy advances the list it is handed in place
+ * (FreeBSD's uiomove moves iov_base / iov_len), so that list is rebuilt from pin->iov before every call and never read back: advancing it here as well
+ * wrote a MSG_WAITALL receive at the wrong offsets and then past the end of the list.
+ */
+static void host_iov_rest(struct lkl_host_socket_request *request, const struct host_pinned_io *pin, size_t done)
 {
-	while (n && request->iovcnt) {
-		struct lkl_host_iovec *iov = request->iov;
+	unsigned int i = 0, n = 0;
 
-		if (n < iov->len) {
-			iov->base = (char *)iov->base + n;
-			iov->len -= n;
-			return;
-		}
-		n -= iov->len;
-		request->iov++;
-		request->iovcnt--;
+	request->length = pin->length - done;
+	while (i < pin->niov && done >= pin->iov[i].len)
+		done -= pin->iov[i++].len;
+	for (; i < pin->niov; i++, n++) {
+		pin->work[n].base = (char *)pin->iov[i].base + done;
+		pin->work[n].len = pin->iov[i].len - done;
+		done = 0;
 	}
+	request->iov = pin->work;
+	request->iovcnt = n;
 }
 
 
@@ -2399,7 +2404,7 @@ static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
 	/* A datagram must remain atomic: bounce it if its pages exceed the
 	 * native uio limit; splitting is valid only for a stream. */
 	if (pin_capable && (!dgram || page_count <= HOST_NATIVE_IOV_MAX)) {
-		ssize_t extracted = host_pin_io(&message->msg_iter, length, page_count, &pin, false);
+		ssize_t extracted = host_pin_io(&message->msg_iter, length, page_count, &pin, true);
 
 		if (extracted < 0) {
 			result = extracted;
@@ -2412,8 +2417,6 @@ static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
 		}
 		length = extracted;
 		size = length;
-		request.iov = pin.iov;
-		request.iovcnt = pin.niov;
 		pinned = true;
 	} else {
 		buffer = kvmalloc(max_t(size_t, size, 1), GFP_KERNEL);	/* zero-length datagrams still need a valid pointer */
@@ -2445,12 +2448,11 @@ static int host_sendmsg_impl(struct socket *sock, struct msghdr *message,
 	do {
 		request.buffer = pinned ? NULL : (char *)buffer + sent;
 		request.length = size - sent;
+		if (pinned)
+			host_iov_rest(&request, &pin, sent);
 		result = host_send_loop(sock, &request, sock_sndtimeo(sock->sk, flags & MSG_DONTWAIT));
-		if (result > 0) {
-			if (pinned)
-				host_iov_consume(&request, result);
+		if (result > 0)
 			sent += result;
-		}
 	} while (!dgram && result > 0 && sent < held + (length ? 1 : 0));
 	host_cmsg_restore(sock, undo, cmsgs);
 	if (sent > 0)
@@ -2588,8 +2590,6 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 		}
 		if (!lazy)
 			length = extracted;
-		request.iov = pin.work;
-		request.iovcnt = pin.niov;
 		pinned = true;
 	} else {
 		/* The bounce buffer is filled before it is copied out: make sure the copy cannot fault and lose bytes the host already consumed. */
@@ -2600,12 +2600,12 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 			return -ENOMEM;
 	}
 	request.buffer = buffer;
-	request.length = pinned ? pin.length : length;
+	request.length = length;
 	timeo = sock_rcvtimeo(sock->sk, flags & MSG_DONTWAIT);
 	for (unsigned int rounds = 0;;) {
 		u32 gen = host_ready_generation(sock, LKL_HOST_SOCKET_READABLE);
 
-		if (lazy && pinned && !request.iovcnt && received < length) {
+		if (lazy && pinned && received - chunk_start == pin.length && received < length) {
 			/* The pinned chunk is full and the request goes on: pin the rest of the buffer (the prefix filled, so it likely will). */
 			ssize_t more;
 
@@ -2619,21 +2619,19 @@ static int host_recvmsg_impl(struct socket *sock, struct msghdr *message,
 				result = more;		/* the bytes already received are the result */
 				break;
 			}
-			request.iov = pin.work;
-			request.iovcnt = pin.niov;
 		}
 		request.buffer = pinned ? NULL : (char *)buffer + (peek ? 0 : received);
-		request.length = pinned ? (peek ? pin.length : pin.length - (received - chunk_start)) :
-			length - (peek ? 0 : received);
+		if (pinned)
+			host_iov_rest(&request, &pin, peek ? 0 : received - chunk_start);
+		else
+			request.length = length - (peek ? 0 : received);
 		request.post_mask = 0;
 		result = host_call_park(LKL_HOST_SOCKET_RECVMSG, &request);
 		if (!(flags & MSG_ERRQUEUE))
 			host_ready_used(sock, LKL_HOST_SOCKET_READABLE, gen, result, request.post_mask);
 		if (result > 0) {
 			received = peek ? result : received + result;
-			if (pinned && !peek)
-				host_iov_consume(&request, result);
-			if (lazy && !waitall && !request.iovcnt && received < length)
+			if (lazy && !waitall && received - chunk_start == pin.length && received < length)
 				continue;		/* the chunk was filled: whatever else is queued goes into the next one, never waiting for it */
 			if (!waitall || received >= length || (peek && (flags & MSG_DONTWAIT)))
 				break;

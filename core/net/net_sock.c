@@ -1172,6 +1172,28 @@ struct fb_msghdr {
 };
 _Static_assert(sizeof(struct fb_msghdr) == 48 && sizeof(struct fb_iovec) == 16, "amd64 msghdr/iovec");
 
+/* The uio copy walks the list until `length` bytes have moved and never looks at iovcnt: a list shorter than that would make the kernel read or write past it. */
+static int
+iov_refused(const struct lkl_host_socket_request *r)
+{
+    static int logged;
+    const struct fb_iovec *iov = (const struct fb_iovec *)r->iov;
+    unsigned long sum = 0;
+    lkl_u32 i;
+
+    if (iov == NULL)
+        return 0;
+    if (r->iovcnt != 0 && r->iovcnt <= 1024) {
+        for (i = 0; i < r->iovcnt; i++)
+            sum += iov[i].len;
+        if (sum >= r->length)
+            return 0;
+    }
+    if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+        lkl_printf("lkl: host socket request refused: %u iovecs hold %lu of %lu bytes\n", (unsigned)r->iovcnt, sum, (unsigned long)r->length);
+    return 1;
+}
+
 static int
 op_send(struct net_sock *s, struct lkl_host_socket_request *r)
 {
@@ -1189,7 +1211,7 @@ op_send(struct net_sock *s, struct lkl_host_socket_request *r)
         s->sticky_err = 0;
         return -err;
     }
-    if (r->iov != NULL && (r->iovcnt == 0 || r->iovcnt > 1024))
+    if (iov_refused(r))
         return -LX_EINVAL;
     zero(&mh, sizeof(mh));
     mh.iov = r->iov != NULL ? (struct fb_iovec *)r->iov : &iov;
@@ -1424,7 +1446,7 @@ op_recv(struct net_sock *s, struct lkl_host_socket_request *r)
         if (s->dbuf == NULL)
             return -LX_ENOMEM;
     }
-    if (r->iov != NULL && (r->iovcnt == 0 || r->iovcnt > 1024 || trunc))
+    if (iov_refused(r) || (r->iov != NULL && trunc))
         return -LX_EINVAL;
     iov.base = r->buffer; /* FreeBSD does not report full UDP length for 0-byte MSG_TRUNC */
     iov.len = r->length;
