@@ -125,10 +125,38 @@ void ps5_bthid_set_env(const struct ps5_bthid_env *env)
     g_out.have = 0;
 }
 
+/* Every firmware fact this file uses is optional: without any one of them the feature is off. */
+static int firmware_has_all(void)
+{
+    static const enum ps5_fw_id ids[] = {
+        PS5_FW_PS5_FUNC_BT_DEVICE_LIST, PS5_FW_PS5_FUNC_BT_CONN_STATE, PS5_FW_PS5_FUNC_BT_HID_DESCRIPTOR, PS5_FW_PS5_FUNC_BT_HID_SUBMIT,
+        PS5_FW_PS5_FUNC_BT_LOCK, PS5_FW_PS5_FUNC_BT_UNLOCK, PS5_FW_PS5_FUNC_BT_RECORD_FIND, PS5_FW_PS5_FUNC_HID_BT_LOCK,
+        PS5_FW_PS5_FUNC_HID_BT_UNLOCK, PS5_FW_PS5_DATA_HID_BT_TABLE, PS5_FW_PS5_SIZE_BT_LIST_RECORD, PS5_FW_PS5_OFF_BT_LIST_RECORD_FLAGS,
+        PS5_FW_PS5_OFF_BT_LIST_RECORD_VENDOR, PS5_FW_PS5_OFF_BT_LIST_RECORD_PRODUCT, PS5_FW_PS5_OFF_BT_LIST_RECORD_VERSION,
+        PS5_FW_PS5_OFF_BT_LIST_RECORD_NAME, PS5_FW_PS5_SIZE_BT_LIST_NAME, PS5_FW_PS5_CONST_BT_LIST_HID_FLAG,
+        PS5_FW_PS5_CONST_BT_CONN_READY_MASK, PS5_FW_PS5_CONST_HID_BT_TABLE_COUNT, PS5_FW_PS5_CONST_HID_BT_ENTRY_BT,
+        PS5_FW_PS5_OFF_HID_BT_ENTRY_ADDR, PS5_FW_PS5_OFF_BT_XFER_PREV, PS5_FW_PS5_OFF_BT_XFER_TYPE, PS5_FW_PS5_OFF_BT_XFER_BUF,
+        PS5_FW_PS5_OFF_BT_XFER_LEN, PS5_FW_PS5_OFF_BT_XFER_CALLBACK, PS5_FW_PS5_CONST_BT_XFER_OUT, PS5_FW_PS5_CONST_BT_XFER_QUEUED,
+        PS5_FW_PS5_CONST_BT_RECORD_BY_ADDRESS,
+    };
+    unsigned i;
+
+    for (i = 0; i < sizeof(ids) / sizeof(ids[0]); i++)
+        if (!ps5_fw_has(ids[i])) {
+            lkl_printf("bthid: off: firmware ID %s did not resolve\n", ps5_fw_name(ids[i]));
+            return 0;
+        }
+    return 1;
+}
+
 void ps5_bthid_bind(const struct ps5_bases *b)
 {
     struct ps5_bthid_layout *l = &g_fw_env.l;
 
+    if (!firmware_has_all()) {
+        ps5_bthid_set_env(0);
+        return;
+    }
     g_fw_env.device_list = (int (*)(ps5_u64, void *, int, int))ps5_fw_text(PS5_FW_PS5_FUNC_BT_DEVICE_LIST, b);
     g_fw_env.conn_state = (int (*)(ps5_u64))ps5_fw_text(PS5_FW_PS5_FUNC_BT_CONN_STATE, b);
     g_fw_env.descriptor = (int (*)(ps5_u64, void *, int))ps5_fw_text(PS5_FW_PS5_FUNC_BT_HID_DESCRIPTOR, b);

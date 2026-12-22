@@ -8,6 +8,8 @@
 
 #define NAME_ROW(id, name) name,
 static const char *const names[PS5_FW_COUNT] = { PS5_FW_ID_NAMES(NAME_ROW) };
+#define OPTIONAL_ROW(name, id) [name] = 1,
+static const uint8_t optional[PS5_FW_COUNT] = { PS5_FW_OPTIONAL_IDS(OPTIONAL_ROW) };
 #undef NAME_ROW
 
 typedef struct { const char *p; size_t n; int child, next; char type; } Tok;
@@ -234,7 +236,11 @@ int ps5_fw_table_build(const char *json, size_t json_bytes, uint8_t **out, size_
         int row=field(&d,ids,names[i]);
         int status=cache>=0 ? -1 : field(&d,row,"status");
         int val=cache>=0 ? row : field(&d,row,"value");
-        if (row<0 || (cache<0 && (status<0 || !eq(&d.t[status],"resolved"))) || val<0) goto done;
+        if (row<0 || (cache<0 && (status<0 || !eq(&d.t[status],"resolved"))) || val<0) {
+            if (!optional[i]) goto done;
+            values[i]=PS5_FW_ABSENT;    /* the feature that needs it stays off */
+            continue;
+        }
         unsigned kind=ps5_fw_kinds[i];
         if (kind != PS5_FW_KIND_BYTES && kind != PS5_FW_KIND_CFI_ROUTE) {
             if (number(&d.t[val],&values[i])) goto done;

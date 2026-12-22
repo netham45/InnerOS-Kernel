@@ -12,6 +12,10 @@ struct ps5_cfi_route_spec;
 int ps5_fw_validate(const void *table, ps5_u64 size);
 int ps5_fw_bind(const void *table, ps5_u64 size);
 ps5_u64 ps5_fw(enum ps5_fw_id id);
+/* For an optional ID (PS5_FW_OPTIONAL_IDS): did it resolve on this firmware?  ps5_fw() of one that did not is PS5_FW_ABSENT. */
+int ps5_fw_has(enum ps5_fw_id id);
+/* The registry name of an optional ID, for the log line of a feature that stays off. */
+const char *ps5_fw_name(enum ps5_fw_id id);
 ps5_u64 ps5_fw_text(enum ps5_fw_id id, const struct ps5_bases *bases);
 const ps5_u8 *ps5_fw_bytes(enum ps5_fw_id id, ps5_u32 *len);
 void ps5_fw_route(enum ps5_fw_id id, struct ps5_cfi_route_spec *out);

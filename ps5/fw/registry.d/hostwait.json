@@ -68,6 +68,7 @@
       ],
       "origin": "fb",
       "boot_variant": false,
+      "optional": "hostwait",
       "notes": "turnstile_wait stores the turnstile it queues on at [td+0x118]."
     },
     {
@@ -85,6 +86,7 @@
       ],
       "origin": "fb",
       "boot_variant": false,
+      "optional": "hostwait",
       "notes": "turnstile_wait stores ts_lockobj->lo_name (the first word of the lock object) at [td+0x120]."
     },
     {

@@ -357,6 +357,9 @@ def merge(directory, corpus):
                 raise ValueError(f'{path}: {rid}: invalid struct')
             if kind == 'off' and not r.get('struct'):
                 raise ValueError(f'{path}: {rid}: offset lacks struct')
+            # "optional" names the feature that is switched off when the ID does not resolve on a firmware; every other ID is mandatory.
+            if 'optional' in r and (not isinstance(r['optional'], str) or not r['optional'] or kind not in ('func', 'data', 'off', 'size', 'const')):
+                raise ValueError(f'{path}: {rid}: invalid optional')
             if r.get('origin') not in ('fb', 'sony', 'mixed') or type(r.get('boot_variant')) is not bool or not isinstance(r.get('notes'), str):
                 raise ValueError(f'{path}: {rid}: invalid metadata')
             consumers = r.get('consumers')
@@ -379,7 +382,7 @@ def merge(directory, corpus):
                 records[rid] = dict(r, consumers=list(consumers))
             else:
                 old = records[rid]
-                if any(old[k] != r[k] for k in ('kind', 'space', 'value', 'struct')):
+                if any(old[k] != r[k] for k in ('kind', 'space', 'value', 'struct')) or old.get('optional') != r.get('optional'):
                     raise ValueError(f'{path}: conflicting duplicate {rid}')
                 if old['origin'] != r['origin']:
                     old['origin'] = 'mixed'

@@ -41,6 +41,19 @@ ps5_u64 ps5_fw(enum ps5_fw_id id)
     return ps5_fw_table_scalar(fw_storage, id);
 }
 
+int ps5_fw_has(enum ps5_fw_id id)
+{
+    return ps5_fw(id) != PS5_FW_ABSENT;
+}
+
+const char *ps5_fw_name(enum ps5_fw_id id)
+{
+#define OPTIONAL_NAME(name, text) if (id == name) return text;
+    PS5_FW_OPTIONAL_IDS(OPTIONAL_NAME)
+#undef OPTIONAL_NAME
+    return "?";
+}
+
 ps5_u64 ps5_fw_text(enum ps5_fw_id id, const struct ps5_bases *bases)
 {
     FW_ASSERT(bases);

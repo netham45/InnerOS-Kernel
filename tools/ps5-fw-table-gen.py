@@ -81,12 +81,19 @@ def header(records):
     lines += ['};', 'enum ps5_fw_id {']
     lines += [f'    {name} = {i},' for i, name in enumerate(names)]
     lines += [f'    PS5_FW_COUNT = {len(records)}', '};',
-              '/* X(ID, KIND): registry order, no optional IDs. */', '#define PS5_FW_IDS(X) \\']
+              '/* X(ID, KIND): registry order. */', '#define PS5_FW_IDS(X) \\']
     lines += [f'    X({name}, PS5_FW_KIND_{r["kind"].upper()})' + (' \\' if i != len(records) - 1 else '')
               for i, (name, r) in enumerate(zip(names, records))]
     lines += ['#define PS5_FW_ID_NAMES(X) \\']
     lines += [f'    X({name}, {json.dumps(r["id"])})' + (' \\' if i != len(records) - 1 else '')
               for i, (name, r) in enumerate(zip(names, records))]
+    # IDs a feature can do without: the table carries PS5_FW_ABSENT for one that did not resolve.
+    optional = [(name, r) for name, r in zip(names, records) if r.get('optional')]
+    lines += ['#define PS5_FW_ABSENT 0xffffffffffffffffull', '#define PS5_FW_OPTIONAL_IDS(X) \\']
+    lines += [f'    X({name}, {json.dumps(r["id"])})' + (' \\' if i != len(optional) - 1 else '')
+              for i, (name, r) in enumerate(optional)]
+    if not optional:
+        lines[-1] = '#define PS5_FW_OPTIONAL_IDS(X)'
     lines += ['#define PS5_FW_POOL_LIMITS(X) \\']
     lines += [f'    X({name}, {pool_limit(r)})' + (' \\' if i != len(records) - 1 else '')
               for i, (name, r) in enumerate(zip(names, records))]

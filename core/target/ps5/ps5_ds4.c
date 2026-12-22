@@ -60,6 +60,18 @@ void ps5_ds4_set_env(const struct ps5_ds4_env *env)
 
 void ps5_ds4_bind(const struct ps5_bases *b)
 {
+    static const enum ps5_fw_id ids[] = {
+        PS5_FW_PS5_FUNC_HID_BT_LOCK, PS5_FW_PS5_FUNC_HID_BT_UNLOCK, PS5_FW_PS5_DATA_HID_PAD_SLOTS, PS5_FW_PS5_CONST_HID_PAD_SLOT_COUNT,
+        PS5_FW_PS5_SIZE_HID_PAD_ENTRY, PS5_FW_PS5_OFF_HID_PAD_ENTRY_VENDOR, PS5_FW_PS5_OFF_HID_PAD_ENTRY_PRODUCT,
+        PS5_FW_PS5_OFF_HID_PAD_ENTRY_CLASS, PS5_FW_PS5_OFF_HID_PAD_ENTRY_CLASS_GATED,
+    };
+
+    for (unsigned i = 0; i < sizeof(ids) / sizeof(ids[0]); i++)
+        if (!ps5_fw_has(ids[i])) {
+            lkl_printf("ds4: off: firmware ID %s did not resolve\n", ps5_fw_name(ids[i]));
+            ps5_ds4_set_env(0);
+            return;
+        }
     g_fw_env.hid_lock = (void (*)(void))ps5_fw_text(PS5_FW_PS5_FUNC_HID_BT_LOCK, b);
     g_fw_env.hid_unlock = (void (*)(void))ps5_fw_text(PS5_FW_PS5_FUNC_HID_BT_UNLOCK, b);
     g_fw_env.slots = (void *const *)ps5_fw_text(PS5_FW_PS5_DATA_HID_PAD_SLOTS, b);
@@ -69,6 +81,14 @@ void ps5_ds4_bind(const struct ps5_bases *b)
     g_fw_env.off_product = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_HID_PAD_ENTRY_PRODUCT);
     g_fw_env.off_class = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_HID_PAD_ENTRY_CLASS);
     g_fw_env.off_class_gated = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_HID_PAD_ENTRY_CLASS_GATED);
+    /* Only a caller that must not wait (the loader's pass before the title starts) needs these; without them it skips its pass. */
+    if (ps5_fw_has(PS5_FW_PS5_FUNC_MTX_TRYLOCK_FLAGS) && ps5_fw_has(PS5_FW_PS5_DATA_HID_BT_MTX_WORD)) {
+        g_fw_env.mtx_trylock = (int (*)(void *, int, const char *, int))ps5_fw_text(PS5_FW_PS5_FUNC_MTX_TRYLOCK_FLAGS, b);
+        g_fw_env.hid_mtx_word = (void *)ps5_fw_text(PS5_FW_PS5_DATA_HID_BT_MTX_WORD, b);
+    } else {
+        g_fw_env.mtx_trylock = 0;
+        g_fw_env.hid_mtx_word = 0;
+    }
     ps5_ds4_set_env(&g_fw_env);
 }
 

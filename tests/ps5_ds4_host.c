@@ -22,6 +22,9 @@ int lkl_printf(const char *fmt, ...)
 
 /* The firmware table and the thread calls are not exercised here. */
 ps5_u64 ps5_fw(enum ps5_fw_id id) { (void)id; return 0; }
+static int missing_id = -1;                     /* the one ID this "firmware" did not resolve */
+int ps5_fw_has(enum ps5_fw_id id) { return (int)id != missing_id; }
+const char *ps5_fw_name(enum ps5_fw_id id) { (void)id; return "test-id"; }
 ps5_u64 ps5_fw_text(enum ps5_fw_id id, const struct ps5_bases *b) { (void)id; (void)b; return 0; }
 lkl_thread_t lkl_host_thread_create_bounded(void (*fn)(void *), void *arg, lkl_u32 ms) { (void)fn; (void)arg; (void)ms; return 0; }
 int lkl_host_thread_join_bounded(lkl_thread_t t, lkl_u32 ms) { (void)t; (void)ms; return 0; }
@@ -119,6 +122,13 @@ int main(void)
     bad = model;
     bad.entry_size = 0x80;                                      /* a field outside the entry: off */
     ps5_ds4_set_env(&bad);
+    ps5_ds4_tick();
+    assert(cls(&ds4) == 1);
+    pad(&ds4, 0x054c, 0x05c4, 1);
+    missing_id = PS5_FW_PS5_OFF_HID_PAD_ENTRY_CLASS;            /* a firmware without one of the IDs: bound off, nothing written */
+    struct ps5_bases bases = {0};
+    ps5_ds4_set_env(&model);
+    ps5_ds4_bind(&bases);
     ps5_ds4_tick();
     assert(cls(&ds4) == 1);
 

@@ -17,7 +17,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.func.bt_conn_state",
@@ -34,7 +35,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.func.bt_hid_descriptor",
@@ -51,7 +53,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.func.bt_hid_submit",
@@ -68,7 +71,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.func.hid_bt_lock",
@@ -90,7 +94,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.func.hid_bt_unlock",
@@ -112,7 +117,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.data.hid_bt_table",
@@ -129,7 +135,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.func.bt_lock",
@@ -146,7 +153,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.func.bt_unlock",
@@ -163,7 +171,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.func.bt_record_find",
@@ -180,7 +189,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.const.bt_record_by_address",
@@ -197,7 +207,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.size.bt_list_record",
@@ -214,7 +225,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.size.bt_list_name",
@@ -231,7 +243,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.off.bt_list_record.flags",
@@ -248,7 +261,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.off.bt_list_record.vendor",
@@ -265,7 +279,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.off.bt_list_record.product",
@@ -282,7 +297,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.off.bt_list_record.version",
@@ -299,7 +315,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.off.bt_list_record.name",
@@ -316,7 +333,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.const.bt_list_hid_flag",
@@ -333,7 +351,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.const.bt_conn_ready_mask",
@@ -350,7 +369,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.const.hid_bt_table_count",
@@ -367,7 +387,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.const.hid_bt_entry_bt",
@@ -384,7 +405,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.off.hid_bt_entry.addr",
@@ -401,7 +423,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.off.bt_xfer.prev",
@@ -418,7 +441,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.off.bt_xfer.type",
@@ -435,7 +459,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.off.bt_xfer.buf",
@@ -452,7 +477,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.off.bt_xfer.len",
@@ -469,7 +495,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.off.bt_xfer.callback",
@@ -486,7 +513,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.const.bt_xfer_out",
@@ -503,7 +531,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.const.bt_xfer_queued",
@@ -520,7 +549,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "bthid"
     },
     {
       "id": "ps5.data.hid_pad_slots",
@@ -537,7 +567,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "ds4"
     },
     {
       "id": "ps5.const.hid_pad_slot_count",
@@ -554,7 +585,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "ds4"
     },
     {
       "id": "ps5.size.hid_pad_entry",
@@ -571,7 +603,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "ds4"
     },
     {
       "id": "ps5.off.hid_pad_entry.vendor",
@@ -588,7 +621,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "ds4"
     },
     {
       "id": "ps5.off.hid_pad_entry.product",
@@ -605,7 +639,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "ds4"
     },
     {
       "id": "ps5.off.hid_pad_entry.class",
@@ -622,7 +657,8 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "ds4"
     },
     {
       "id": "ps5.off.hid_pad_entry.class_gated",
@@ -639,7 +675,44 @@
       ],
       "origin": "sony",
       "boot_variant": false,
-      "notes": ""
+      "notes": "",
+      "optional": "ds4"
+    },
+    {
+      "id": "ps5.func.mtx_trylock_flags",
+      "kind": "func",
+      "space": "text",
+      "value": "0x4ef8e0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ds4.c",
+          "line": 55,
+          "symbol": "PS5_FW_PS5_FUNC_MTX_TRYLOCK_FLAGS"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "",
+      "optional": "ds4"
+    },
+    {
+      "id": "ps5.data.hid_bt_mtx_word",
+      "kind": "data",
+      "space": "data",
+      "value": "0x3326ca8",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ds4.c",
+          "line": 55,
+          "symbol": "PS5_FW_PS5_DATA_HID_BT_MTX_WORD"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "",
+      "optional": "ds4"
     }
   ]
 }

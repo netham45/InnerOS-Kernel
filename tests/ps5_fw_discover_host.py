@@ -325,6 +325,41 @@ class DiscoveryHost(unittest.TestCase):
         self.assertEqual(entries(cache_dir), before)
         self.assertEqual(json.loads(before[0].read_text())['state'], 'verified')
 
+    def test_missing_optional_recipes_keep_the_firmware_usable(self):
+        _, image = require_image('10.60')
+        gone = ('ps5.off.hid_pad_entry.class', 'ps5.off.td_blocked')
+        recipes = self.root / 'recipes-without'
+        shutil.copytree(self.source / 'ps5/fw/recipes', recipes)
+        for path in recipes.glob('*.json'):
+            fragment = json.loads(path.read_text())
+            if any(r['id'] in gone for r in fragment.get('recipes', [])):
+                fragment['recipes'] = [r for r in fragment['recipes'] if r['id'] not in gone]
+                path.write_text(json.dumps(fragment))
+        build = self.root / 'build-without'
+        result = call('python3', 'ps5/build_discover.py', '--host', '--out-dir', build, '--recipes-dir', recipes,
+                      '--registry', self.source / 'ps5/fw/registry.json',
+                      '--ids-header', self.source / 'core/target/ps5/ps5_fw_ids.h',
+                      '--references-dir', self.source / 'ps5/fw/reference')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cache_dir = self.root / 'without'
+        host = call(build / 'discover-host', '--image', image, '--cache-dir', cache_dir,
+                    '--base', CORPUS['base'], '--firmware', CORPUS['firmware'],
+                    '--soc-id', CORPUS['soc_id'], '--text-end', CORPUS['text_end'], timeout=300)
+        self.assertEqual(host.returncode, 0, host.stderr)
+        entry = entries(cache_dir)[0].read_bytes()
+        cache = json.loads(entry)
+        self.assertEqual(cache['state'], 'verified')
+        for rid in gone:
+            self.assertNotIn(rid, cache['values'])
+
+        output, length = ctypes.c_void_p(), ctypes.c_size_t()
+        self.assertEqual(self.table.ps5_fw_table_build(entry, len(entry), ctypes.byref(output), ctypes.byref(length)), 0)
+        wire = ctypes.string_at(output, length.value)
+        names = [r['id'] for r in json.loads((self.source / 'ps5/fw/registry.json').read_text())['records']]
+        for rid in gone:
+            at = 96 + 8 * names.index(rid)
+            self.assertEqual(wire[at:at + 8], b'\xff' * 8, rid)     # PS5_FW_ABSENT: the feature that needs it is off
+
     def test_data_mutation_fails_reference_with_id_report(self):
         source_image = require_image('10.60')[1]
         image = self.root / 'mutated-1060.bin'
@@ -406,7 +441,7 @@ class CacheState(unittest.TestCase):
         cls.work = tempfile.TemporaryDirectory(prefix='fwcache-')
         cls.source = snapshot_sources()
         cls.libpath = Path(cls.work.name) / 'fwcache.so'
-        result = call('cc', '-shared', '-fPIC', '-std=c11', '-O2',
+        result = call('cc', '-shared', '-fPIC', '-std=c11', '-O2', '-I', cls.source / 'core/target/ps5',
                       ROOT / 'ps5/fw/discover/fwcache.c', '-o', cls.libpath)
         if result.returncode:
             raise AssertionError(f'fwcache build exit {result.returncode}: {result.stderr}')

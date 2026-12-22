@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "fwcache.h"
+#include "ps5_fw_ids.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -186,13 +187,21 @@ static int equal_reference_value(const char *want,const char *got){
     }
     return !strcmp(want,got);
 }
+/* A firmware may lack an optional ID: its feature is off there, which is not a mismatch with the reference. */
+static int optional_id(const char *id){
+#define OPTIONAL_NAME(name,text) text,
+    static const char *const ids[]={PS5_FW_OPTIONAL_IDS(OPTIONAL_NAME) NULL};
+#undef OPTIONAL_NAME
+    for(size_t i=0;ids[i];i++)if(!strcmp(ids[i],id))return 1;
+    return 0;
+}
 int fwcache_reference_compare(const fwcache *c,const struct fw_reference *ref,char **report){
     if(!c||!ref||!report)return -1;
     *report=NULL;Text differences={0},summary={0};size_t equal=0;
     for(size_t i=0;i<ref->count;i++){
         const struct fw_ref_value *row=&ref->values[i];
         char *actual=field(c->values,row->id);
-        if(equal_reference_value(row->json,actual))equal++;
+        if(equal_reference_value(row->json,actual)||(!actual&&optional_id(row->id)))equal++;
         else if(append(&differences,row->id)||append(&differences," expected=")||
                 append(&differences,row->json)||append(&differences," discovered=")||
                 append(&differences,actual?actual:"<missing>")||append(&differences,"\n")){
@@ -239,7 +248,7 @@ char *fwcache_reference_order(const fwcache *c,const struct fw_reference *ref){
             free(item);free(status);free(which);p=end;
         }
         free(row);free(lists);
-        if(!matched||append(&result,"]"))goto bad;
+        if((!matched&&!optional_id(id))||append(&result,"]"))goto bad;
     }
     if(append(&result,"}}]"))goto bad;
     free(label.s);free(ids);return result.s;

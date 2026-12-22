@@ -488,8 +488,18 @@ int hw_env_bind(struct hw_env *e, lkl_u64 text_base)
     e->o_inhib = (lkl_u32)PS5_HW_TD_INHIBITORS;
     e->o_wchan = (lkl_u32)PS5_HW_TD_WCHAN;
     e->o_wmesg = (lkl_u32)PS5_HW_TD_WMESG;
-    e->o_blocked = (lkl_u32)PS5_HW_TD_BLOCKED;
-    e->o_lockname = (lkl_u32)PS5_HW_TD_LOCKNAME;
+    /* Optional IDs: without either, the sampler is off (below). */
+    if (ps5_fw_has(PS5_FW_PS5_OFF_TD_BLOCKED) && ps5_fw_has(PS5_FW_PS5_OFF_TD_LOCKNAME)) {
+        e->o_blocked = (lkl_u32)PS5_HW_TD_BLOCKED;
+        e->o_lockname = (lkl_u32)PS5_HW_TD_LOCKNAME;
+    } else {
+        static int said;
+
+        e->o_blocked = e->o_lockname = 0;
+        if (!said)
+            lkl_printf("hostwait: off: firmware IDs ps5.off.td_blocked / ps5.off.td_lockname did not resolve\n");
+        said = 1;
+    }
     e->o_pcb_rbp = (lkl_u32)PS5_HW_PCB_RBP;
     e->o_pcb_rip = (lkl_u32)PS5_HW_PCB_RIP;
     e->tds_running = (lkl_u32)PS5_HW_TDS_RUNNING;

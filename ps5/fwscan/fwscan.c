@@ -91,7 +91,7 @@ enum {VAL_INT, VAL_BYTES, VAL_ROUTE};
 typedef struct {int kind;uint64_t n, route[4];const char *bytes;} Val;
 static int same(const Val *a,const Val *b){if(a->kind!=b->kind)return 0;if(a->kind==VAL_INT)return a->n==b->n;if(a->kind==VAL_BYTES)return !strcmp(a->bytes,b->bytes);for(int i=0;i<4;i++)if(a->route[i]!=b->route[i])return 0;return 1;}
 typedef struct {uint64_t target,source;} DataRef;
-typedef struct {Doc *d;int obj,state,status,recipe,registered;Val value;int *lststatus;size_t *matches;Val *lstvalue;int *unchecked;int nlists;const char *reason;} Rec;
+typedef struct {Doc *d;int obj,state,status,recipe,registered,optional;Val value;int *lststatus;size_t *matches;Val *lstvalue;int *unchecked;int nlists;const char *reason;} Rec;
 struct fwscan {const unsigned char *img,*pages;size_t size,text_end,data_start,page_count,page_size;uint64_t base;Doc **docs;int ndocs,dcap;Rec *rec;int nr,rcap,has_registry;unsigned char *refs,*owners,*multiple;size_t ref_len;DataRef *data_refs;size_t ndata,datacap;char **owned;int nowned,ownedcap;struct {char *key;uint64_t value;} *env;int nenv,envcap;int referenced_only;char error[160];};
 static int fail(fwscan *f,const char *s){snprintf(f->error,sizeof(f->error),"%s",s);return -1;}
 int fwscan_env(fwscan *f,const char *key,uint64_t value){if(!key||(strcmp(key,"firmware")&&strcmp(key,"soc_id")))return fail(f,"invalid environment key");for(int i=0;i<f->nenv;i++)if(!strcmp(f->env[i].key,key)){f->env[i].value=value;return 0;}if(f->nenv==f->envcap){int cap=f->envcap?f->envcap*2:4;void *p=realloc(f->env,(size_t)cap*sizeof(*f->env));if(!p)return fail(f,"out of memory");f->env=p;f->envcap=cap;}size_t len=strlen(key)+1;char *copy=malloc(len);if(!copy)return fail(f,"out of memory");memcpy(copy,key,len);f->env[f->nenv].key=copy;f->env[f->nenv++].value=value;return 0;}
@@ -111,7 +111,7 @@ int fwscan_load(fwscan *f,const char *json,size_t length){Doc *d=document(json,l
 }
 int fwscan_registry(fwscan *f,const char *json,size_t length){Doc *d=document(json,length);uint64_t s;if(!d)return fail(f,"invalid registry JSON");if(!numfield(d,0,"schema",&s)||s!=1){docfree(d);return fail(f,"invalid registry schema");}int rows=prop(d,0,"records");if(rows<0||d->v[rows].type!=JARR){docfree(d);return fail(f,"invalid registry records");}/* Registry is retained as an independent document for its IDs. */
     if(f->ndocs==f->dcap){int c=f->dcap?f->dcap*2:8;Doc **p=realloc(f->docs,(size_t)c*sizeof(*p));if(!p){docfree(d);return fail(f,"out of memory");}f->docs=p;f->dcap=c;}f->docs[f->ndocs++]=d;
-    f->has_registry=1;for(int i=d->v[rows].child;i>=0;i=d->v[i].next){const char *id=field(d,i,"id");if(!id||!strncmp(id,"h.",2))return fail(f,"invalid registry id");int idx=lookup(f,id);if(idx<0){if(addrec(f,d,i,0))return -1;idx=f->nr-1;}if(f->rec[idx].registered)return fail(f,"duplicate registry id");f->rec[idx].registered=1;}return 0;
+    f->has_registry=1;for(int i=d->v[rows].child;i>=0;i=d->v[i].next){const char *id=field(d,i,"id");if(!id||!strncmp(id,"h.",2))return fail(f,"invalid registry id");int idx=lookup(f,id);if(idx<0){if(addrec(f,d,i,0))return -1;idx=f->nr-1;}if(f->rec[idx].registered)return fail(f,"duplicate registry id");f->rec[idx].registered=1;f->rec[idx].optional=field(d,i,"optional")!=NULL;}return 0;
 }
 /* Pattern tokens are compiled once per scan, never per candidate position. */
 typedef struct {int kind,width,min,max;uint64_t extra;char name[48];unsigned char byte;} Tok;
@@ -426,7 +426,7 @@ static void emit_data_refs(Out *o,const fwscan *f,const Val *v){
     }
     append(o,"]");
 }
-char *fwscan_emit(const fwscan *f,const char sha[65]){Out o={0};int resolved=0,unresolved=0,conflict=0,norecipe=0,go=1;for(int i=0;i<f->nr;i++){Rec *r=&f->rec[i];if(!strncmp(field(r->d,r->obj,"id"),"h.",2))continue;if(r->status==1)resolved++;else if(r->status==3)conflict++;else unresolved++;if(!r->recipe)norecipe++;if((!f->has_registry||r->registered)&&r->status!=1)go=0;}
+char *fwscan_emit(const fwscan *f,const char sha[65]){Out o={0};int resolved=0,unresolved=0,conflict=0,norecipe=0,go=1;for(int i=0;i<f->nr;i++){Rec *r=&f->rec[i];if(!strncmp(field(r->d,r->obj,"id"),"h.",2))continue;if(r->status==1)resolved++;else if(r->status==3)conflict++;else unresolved++;if(!r->recipe)norecipe++;if((!f->has_registry||r->registered)&&!r->optional&&r->status!=1)go=0;}
     append(&o,"{\"schema\":1,\"image\":{\"sha256\":");quoted(&o,sha);append(&o,",\"size\":");char b[80];snprintf(b,sizeof(b),"%zu",f->size);append(&o,b);append(&o,",\"base\":");hexout(&o,f->base);append(&o,"},\"go\":");append(&o,go?"true":"false");snprintf(b,sizeof(b),",\"counts\":{\"resolved\":%d,\"unresolved\":%d,\"conflict\":%d,\"norecipe\":%d},\"ids\":{",resolved,unresolved,conflict,norecipe);append(&o,b);
     int emitted=0;
     for(int i=0;i<f->nr;i++){

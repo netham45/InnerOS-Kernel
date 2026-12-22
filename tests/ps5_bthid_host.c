@@ -256,6 +256,8 @@ void dev_memcpy(void *d, const void *s, unsigned long n) { memcpy(d, s, n); }
 unsigned long long host_op_time(void) { return 0; }
 ps5_u64 ps5_fw_text(enum ps5_fw_id id, const struct ps5_bases *b) { (void)id; return b->text; }
 ps5_u64 ps5_fw(enum ps5_fw_id id) { (void)id; return 0; }
+int ps5_fw_has(enum ps5_fw_id id) { (void)id; return 1; }
+const char *ps5_fw_name(enum ps5_fw_id id) { (void)id; return "?"; }
 void *lkl_host_alloc_forever(unsigned long n) { return m_alloc(n); }
 lkl_thread_t lkl_host_thread_create_bounded(void (*fn)(void *), void *arg, lkl_u32 ms) { (void)fn; (void)arg; (void)ms; return 0; }
 int lkl_host_thread_join_bounded(lkl_thread_t t, lkl_u32 ms) { (void)t; (void)ms; return 0; }
