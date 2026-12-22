@@ -460,3 +460,50 @@ char *fwscan_emit(const fwscan *f,const char sha[65]){Out o={0};int resolved=0,u
 static uint32_t rr(uint32_t x,unsigned n){return (x>>n)|(x<<(32-n));}
 static void block(uint32_t h[8],const unsigned char *p){static const uint32_t k[64]={0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};uint32_t w[64];for(int i=0;i<16;i++)w[i]=(uint32_t)p[4*i]<<24|(uint32_t)p[4*i+1]<<16|(uint32_t)p[4*i+2]<<8|p[4*i+3];for(int i=16;i<64;i++)w[i]=w[i-16]+(rr(w[i-15],7)^rr(w[i-15],18)^(w[i-15]>>3))+w[i-7]+(rr(w[i-2],17)^rr(w[i-2],19)^(w[i-2]>>10));uint32_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],z=h[7];for(int i=0;i<64;i++){uint32_t t1=z+(rr(e,6)^rr(e,11)^rr(e,25))+((e&f)^(~e&g))+k[i]+w[i],t2=(rr(a,2)^rr(a,13)^rr(a,22))+((a&b)^(a&c)^(b&c));z=g;g=f;f=e;e=d+t1;d=c;c=b;b=a;a=t1+t2;}h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=z;}
 void fwscan_sha256(const unsigned char *p,size_t size,char out[65]){uint32_t h[8]={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};size_t i=0;for(;size-i>=64;i+=64)block(h,p+i);unsigned char tail[128]={0};size_t rem=size-i;memcpy(tail,p+i,rem);tail[rem]=0x80;size_t total=rem+1+8<=64?64:128;uint64_t bits=(uint64_t)size*8;for(int j=0;j<8;j++)tail[total-1-j]=(unsigned char)(bits>>(8*j));block(h,tail);if(total==128)block(h,tail+64);for(int j=0;j<8;j++)snprintf(out+j*8,9,"%08x",h[j]);}
+/* Resident CFI route landings. The module loader's four pairs, the core's and
+ * the interface module's routes each rewrite an int3 landing that an unchanged
+ * `e9 rel32 cc cc cc` jump-table thunk targets, and the stub stays while its
+ * module is installed (the next session of the boot re-arms it). Every writer
+ * verifies the whole landing is int3 before writing, and the recognised forms
+ * end in int3, so the original bytes of an exactly matched stub are int3.
+ * Only operand fields vary: the movabs handler must be a canonical kernel
+ * address outside the image (module code lives in kernel-allocated memory) and
+ * each gate return PC must follow an indirect register call in text. Anything
+ * else stays as found. Only the caller's copy is written, never the kernel. */
+#define ROUTE_LANDING_BYTES 32u   /* loader FW1060_LANDING_BYTES, core/interface PS5_ROUTE_LANDING_BYTES */
+static int span(const unsigned char *pages,size_t page_size,size_t limit,size_t at,size_t n){
+    if(at>limit||n>limit-at)return 0;
+    if(!pages||!n)return 1;
+    for(size_t page=at/page_size;page<=(at+n-1)/page_size;page++)if(!pages[page])return 0;
+    return 1;}
+static int module_handler(uint64_t handler,uint64_t base,size_t size){
+    return handler>>47==0x1ffff&&!(handler>=base&&handler-base<size);}
+static int call_return(const unsigned char *img,const unsigned char *pages,size_t page_size,size_t text_end,int64_t pc){
+    return pc>=2&&(uint64_t)pc<text_end&&span(pages,page_size,text_end,(size_t)pc-2,2)&&
+           img[pc-2]==0xff&&(img[pc-1]&0xf8)==0xd0;}
+size_t fwscan_restore_landings(unsigned char *img,size_t size,size_t text_end,uint64_t base,
+                               const unsigned char *pages,size_t page_size){
+    size_t restored=0;
+    if(!img||text_end>size||(pages&&!page_size))return 0;
+    for(size_t i=0;i+8<=text_end;i+=8){
+        if(!span(pages,page_size,text_end,i,8)||img[i]!=0xe9||img[i+5]!=0xcc||img[i+6]!=0xcc||img[i+7]!=0xcc)continue;
+        int64_t target=(int64_t)(i+5)+(int32_t)le(img+i+1,4);
+        if(target<0||(uint64_t)target>=text_end)continue;
+        size_t at=(size_t)target,length=0;unsigned char want[PS5_CFI_GATED_BYTES];
+        if(span(pages,page_size,text_end,at,ROUTE_LANDING_BYTES)&&img[at]==0x48&&img[at+1]==0xb8){
+            /* movabs rax, handler; jmp rax; int3 to the end of the landing */
+            memset(want,0xcc,ROUTE_LANDING_BYTES);want[0]=0x48;want[1]=0xb8;memcpy(want+2,img+at+2,8);want[10]=0xff;want[11]=0xe0;
+            if(module_handler(le(img+at+2,8),base,size)&&!memcmp(img+at,want,ROUTE_LANDING_BYTES))length=ROUTE_LANDING_BYTES;
+        } else if(span(pages,page_size,text_end,at,PS5_CFI_GATED_BYTES)&&img[at]==0x48&&img[at+1]==0x8b){
+            /* the two-return-PC gate, re-encoded by its own writer from the observed operands */
+            int64_t first=(int64_t)at+11+(int32_t)le(img+at+7,4),second=(int64_t)at+23+(int32_t)le(img+at+19,4);
+            uint64_t handler=le(img+at+30,8);
+            if(module_handler(handler,base,size)&&
+               call_return(img,pages,page_size,text_end,first)&&call_return(img,pages,page_size,text_end,second)&&
+               !ps5_cfi_gated_bytes(want,base+at,handler,base+(uint64_t)first,base+(uint64_t)second)&&
+               !memcmp(img+at,want,PS5_CFI_GATED_BYTES))length=PS5_CFI_GATED_BYTES;
+        }
+        if(length){memset(img+at,0xcc,length);restored++;}
+    }
+    return restored;
+}

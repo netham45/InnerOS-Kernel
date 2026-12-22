@@ -19,4 +19,9 @@ char *fwscan_emit(const fwscan *, const char sha256[65]);
 void fwscan_free(fwscan *);
 const char *fwscan_error(const fwscan *);
 void fwscan_sha256(const unsigned char *, size_t, char out[65]);
+/* Rewrites, in the caller's image copy only, every exactly recognised resident
+ * InnerOS CFI route landing stub back to its original int3 bytes; returns how
+ * many. Unrecognised bytes are left unchanged. */
+size_t fwscan_restore_landings(unsigned char *image, size_t size, size_t text_end, uint64_t base,
+                               const unsigned char *pages, size_t page_size);
 #endif

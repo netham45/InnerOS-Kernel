@@ -90,6 +90,56 @@ def build_wire(table, entry):
     return result, valid
 
 
+# A handler in kernel-allocated module memory: canonical kernel half, outside every corpus image.
+MODULE_CODE = 0xffffff8012340000
+
+
+def route_stub(handler):
+    """movabs rax, handler; jmp rax; int3: the loader's CFI pairs, every core/interface route but the gate."""
+    return b'\x48\xb8' + handler.to_bytes(8, 'little') + b'\xff\xe0' + b'\xcc' * 20
+
+
+def gate_stub(landing, handler, first, second):
+    """The two-return-PC sendsig-class gate (ps5/fw/table/cfi_gated_landing.h); raw image offsets."""
+    def rel(target, end):
+        return (target - end).to_bytes(4, 'little', signed=True)
+    return (b'\x48\x8b\x04\x24\x48\x8d\x0d' + rel(first, landing + 11) + b'\x48\x39\xc8\x74\x0c\x48\x8d\x0d' +
+            rel(second, landing + 23) + b'\x48\x39\xc8\x75\x0c\x48\xb8' + handler.to_bytes(8, 'little') +
+            b'\xff\xe0' + b'\xcc' * 24)
+
+
+def session_writes(values, gate=True, iface=False):
+    """Landings a resident session leaves in kernel text: the loader's four CFI pairs and the core's seven routes
+    (sendsig is the gate since v0.1.72, a plain stub in v0.1.69), optionally the interface module's five."""
+    writes = {int(values[f'loader.profile.cfi_pair_{i}_landing'], 16): route_stub(MODULE_CODE + 0x40 * i)
+              for i in range(4)}
+    for i, name in enumerate(('syscall', 'fetch', 'trap', 'retval', 'dispatch', 'upcall')):
+        writes[int(values[f'ps5.cfi.route.core.{name}']['landing'], 16)] = route_stub(MODULE_CODE + 0x1000 + 0x40 * i)
+    landing = int(values['ps5.cfi.route.core.sendsig']['landing'], 16)
+    writes[landing] = (gate_stub(landing, MODULE_CODE + 0x2000, int(values['ps5.cfi.return.core.sendsig_0'], 16),
+                                 int(values['ps5.cfi.return.core.sendsig_1'], 16))
+                       if gate else route_stub(MODULE_CODE + 0x2000))
+    if iface:
+        for i, name in enumerate(('sysent', 'sv_retval', 'sv_trap', 'soupcall')):
+            writes[int(values[f'ps5.cfi.route.iface.{name}']['landing'], 16)] = route_stub(MODULE_CODE + 0x3000 + 0x40 * i)
+        landing = int(values['ps5.cfi.route.iface.ext_free']['landing'], 16)
+        writes[landing] = gate_stub(landing, MODULE_CODE + 0x4000, int(values['ps5.cfi.return.iface.ext_free_0'], 16),
+                                    int(values['ps5.cfi.return.iface.ext_free_1'], 16))
+    return writes
+
+
+def patched_image(source, target, writes):
+    shutil.copyfile(source, target)
+    with target.open('r+b') as fp:
+        for offset, data in writes.items():
+            fp.seek(offset)
+            if fp.read(len(data)) != b'\xcc' * len(data):
+                raise AssertionError(f'landing {offset:#x} is not int3 in the clean image')
+            fp.seek(offset)
+            fp.write(data)
+    return target
+
+
 def entries(cache_dir):
     return sorted(p for p in Path(cache_dir).glob('*.json') if re.fullmatch('[0-9a-f]{64}', p.stem))
 
@@ -131,6 +181,7 @@ class DiscoveryHost(unittest.TestCase):
                     '--base', CORPUS['base'], '--firmware', CORPUS['firmware'],
                     '--soc-id', CORPUS['soc_id'], '--text-end', CORPUS['text_end'], timeout=300)
         self.assertEqual(host.returncode, 0, host.stderr)
+        self.assertNotIn('resident route', host.stderr)
         files = entries(cache_dir)
         self.assertEqual(len(files), 1, host.stderr)
         cache = json.loads(files[0].read_text())
@@ -176,6 +227,109 @@ class DiscoveryHost(unittest.TestCase):
         self.assertEqual(entries(cache_dir), files)
         self.assertEqual(list(cache_dir.glob('*.tmp.*')), [])
 
+    def discover_1060(self, image, name):
+        cache_dir = self.root / name
+        host = call(self.exe, '--image', image, '--cache-dir', cache_dir,
+                    '--base', CORPUS['base'], '--firmware', CORPUS['firmware'],
+                    '--soc-id', CORPUS['soc_id'], '--text-end', CORPUS['text_end'], timeout=300)
+        return host, json.loads(entries(cache_dir)[0].read_text())
+
+    def assert_reads_as_clean(self, writes, name):
+        _, source_image = require_image('10.60')
+        reference = json.loads((self.source / 'ps5/fw/reference/10.60.json').read_text())
+        image = patched_image(source_image, self.root / f'{name}.bin', writes)
+        host, cache = self.discover_1060(image, name)
+        self.assertEqual(host.returncode, 0, host.stderr)
+        self.assertIn(f'{len(writes)} resident route landing(s) read as stock int3', host.stderr)
+        self.assertEqual(cache['state'], 'verified', cache['report'])
+        self.assertEqual({k: cache['values'][k] for k in reference['values']}, reference['values'])
+        # Same identity (and so the same key) as a session-free boot of this firmware.
+        self.assertEqual(cache['identity']['masked_text_sha256'], reference['identity']['masked_text_sha256'])
+
+    def test_current_session_landings_read_as_clean(self):
+        reference = json.loads((self.source / 'ps5/fw/reference/10.60.json').read_text())['values']
+        self.assert_reads_as_clean(session_writes(reference), 'session-current')
+
+    def test_older_session_landings_read_as_clean(self):
+        # v0.1.69 routed sendsig through a plain stub; an interface session leaves its own routes and gate.
+        reference = json.loads((self.source / 'ps5/fw/reference/10.60.json').read_text())['values']
+        self.assert_reads_as_clean(session_writes(reference, gate=False, iface=True), 'session-older')
+
+    def test_corrupt_landing_stub_fails_as_before(self):
+        _, source_image = require_image('10.60')
+        reference = json.loads((self.source / 'ps5/fw/reference/10.60.json').read_text())['values']
+        landing = int(reference['loader.profile.cfi_pair_0_landing'], 16)
+        stub = bytearray(route_stub(MODULE_CODE))
+        stub[11] = 0xe1                               # jmp rcx: not a stub any InnerOS writer produces
+        image = patched_image(source_image, self.root / 'corrupt-stub.bin', {landing: bytes(stub)})
+        host, cache = self.discover_1060(image, 'corrupt-stub')
+        self.assertEqual(host.returncode, 1, host.stderr)
+        self.assertNotIn('resident route', host.stderr + cache['report'])
+        self.assertEqual(cache['state'], 'failed:verify:reference')
+        self.assertIn(f'loader.profile.cfi_pair_0_landing expected="{reference["loader.profile.cfi_pair_0_landing"]}"',
+                      cache['report'])
+
+    def test_restore_accepts_only_exact_stubs(self):
+        library = self.root / 'fwscan.so'
+        built = subprocess.run(['cc', '-shared', '-fPIC', '-std=c11', '-O2', str(ROOT / 'ps5/fwscan/fwscan.c'),
+                                '-o', str(library)], capture_output=True, text=True)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        restore = ctypes.CDLL(str(library)).fwscan_restore_landings
+        restore.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_uint64,
+                            ctypes.c_char_p, ctypes.c_size_t]
+        restore.restype = ctypes.c_size_t
+        base, size, text_end, route, gate, call0, call1 = 0xffffffff80000000, 0x4000, 0x3000, 0x1000, 0x1100, 0x2003, 0x2102
+
+        def image(stubs, thunks=(route, gate)):
+            img = bytearray(b'\x90' * size)
+            img[route:route + 0x200] = b'\xcc' * 0x200
+            img[call0 - 3:call0] = b'\x41\xff\xd4'    # call r12
+            img[call1 - 2:call1] = b'\xff\xd1'        # call rcx
+            for i, target in enumerate(thunks):
+                img[0x100 + 8 * i:0x108 + 8 * i] = b'\xe9' + (target - (0x105 + 8 * i)).to_bytes(4, 'little', signed=True) + b'\xcc' * 3
+            for at, data in stubs.items():
+                img[at:at + len(data)] = data
+            return img
+
+        def run(img, pages=None):
+            buffer = ctypes.create_string_buffer(bytes(img), size)
+            count = restore(buffer, size, text_end, base, pages, 4096 if pages else 0)
+            return count, bytearray(buffer.raw)
+
+        clean = image({})
+        good = {route: route_stub(MODULE_CODE), gate: gate_stub(gate, MODULE_CODE, call0, call1)}
+        self.assertEqual(run(image(good)), (2, clean))
+
+        def corrupt(stub, at, value):
+            data = bytearray(stub)
+            data[at] = value
+            return bytes(data)
+        bad_routes = {
+            'handler in the image': route_stub(base + 0x10),
+            'non-canonical handler': route_stub(0x00007fff12340000),
+            'jmp rcx': corrupt(route_stub(MODULE_CODE), 11, 0xe1),
+            'non-int3 tail': corrupt(route_stub(MODULE_CODE), 31, 0x90),
+        }
+        bad_gates = {
+            'return not after a call': gate_stub(gate, MODULE_CODE, call0, 0x2050),
+            'equal returns': gate_stub(gate, MODULE_CODE, call0, call0),
+            'handler in the image': gate_stub(gate, base + 0x10, call0, call1),
+            'je displacement': corrupt(gate_stub(gate, MODULE_CODE, call0, call1), 15, 0x0d),
+            'non-int3 tail': corrupt(gate_stub(gate, MODULE_CODE, call0, call1), 63, 0x90),
+        }
+        cases = [(name, image({route: stub})) for name, stub in bad_routes.items()]
+        cases += [('gate ' + name, image({gate: stub})) for name, stub in bad_gates.items()]
+        cases.append(('no thunk targets it', image({route: route_stub(MODULE_CODE)}, thunks=(gate,))))
+        thunk_tail = image({route: route_stub(MODULE_CODE)})
+        thunk_tail[0x107] = 0x90
+        cases.append(('thunk without int3 tail', thunk_tail))
+        for name, img in cases:
+            with self.subTest(name):
+                self.assertEqual(run(img), (0, img))
+        absent = image({route: route_stub(MODULE_CODE)})
+        self.assertEqual(run(absent, bytes([1, 1, 1, 1]))[0], 1)
+        self.assertEqual(run(absent, bytes([1, 0, 1, 1])), (0, absent))
+
     def test_bounded_address_space(self):
         # The console does not overcommit: a parser that allocated by remaining
         # input (~6.5 GiB for the registry) failed there as "invalid registry JSON".
@@ -196,6 +350,7 @@ class DiscoveryHost(unittest.TestCase):
         host = call(self.exe, '--image', image, '--cache-dir', cache_dir,
                     '--base', CORPUS_1360['base'], '--firmware', CORPUS_1360['firmware'],
                     '--soc-id', '0', '--text-end', CORPUS_1360['text_end'], timeout=300)
+        self.assertNotIn('resident route', host.stderr)
         cache = json.loads(entries(cache_dir)[0].read_text())
         pair = 'ps5.const.cpumode_pair_excluded'
         self.assertEqual(cache['resolution']['ids'][pair]['status'], 'resolved')
@@ -207,6 +362,18 @@ class DiscoveryHost(unittest.TestCase):
         self.assertEqual((run['exit'], run['state'], run['key']),
                          (0 if expected == 'discovered' else 1, expected, entries(cache_dir)[0].stem))
         self.assertEqual(host.returncode, run['exit'], host.stderr)
+        # The same firmware with a resident session's landings at the routes this run discovered.
+        image = patched_image(image, self.root / 'session-1360.bin', session_writes(cache['values']))
+        session_dir = self.root / 'fw1360-session'
+        session = call(self.exe, '--image', image, '--cache-dir', session_dir,
+                       '--base', CORPUS_1360['base'], '--firmware', CORPUS_1360['firmware'],
+                       '--soc-id', '0', '--text-end', CORPUS_1360['text_end'], timeout=300)
+        self.assertEqual(session.returncode, host.returncode, session.stderr)
+        self.assertIn('11 resident route landing(s) read as stock int3', session.stderr)
+        restored = json.loads(entries(session_dir)[0].read_text())
+        self.assertEqual(entries(session_dir)[0].name, entries(cache_dir)[0].name)
+        self.assertEqual((restored['state'], restored['values'], restored['resolution']),
+                         (cache['state'], cache['values'], cache['resolution']))
 
     def test_unfinished_previous_run_is_reported(self):
         # A wedged run leaves snapshot-progress but no matching last-run.json.

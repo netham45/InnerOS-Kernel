@@ -369,6 +369,11 @@ static int bootstrap_failure(uint32_t fw,uint32_t soc,const char *why){
 static int resolve(unsigned char *img,const unsigned char *pages,size_t size,size_t text,uint64_t base,
                    uint32_t fw,uint32_t soc,const char *out,const char *bootstrap){
     char text_hash[65],image_hash[65],key[65],build[160];
+    /* A session earlier in this boot leaves its route stubs in kernel text;
+     * the snapshot copy gets the original bytes back before anything is
+     * hashed or scanned (the kernel itself is never written). */
+    size_t restored=fwscan_restore_landings(img,size,text,base,pages,PAGE);
+    if(restored)fprintf(stderr,"discover: %zu resident route landing(s) read as stock int3\n",restored);
     if(!build_string(img,size,build)){FAIL("no build string from kernel image");return 1;}
     sanitize_build(build);
     fwscan_sha256(img,size,image_hash);
@@ -416,6 +421,8 @@ static int resolve(unsigned char *img,const unsigned char *pages,size_t size,siz
     }
     if(!reference&&!note[0])snprintf(note,sizeof(note),"; no reference for firmware 0x%08x",fw);
     char detail[1100];snprintf(detail,sizeof(detail),"%s%s",bootstrap,note);
+    if(restored){size_t used=strlen(detail);
+        snprintf(detail+used,sizeof(detail)-used,"; %zu resident route landing(s) read as stock int3",restored);}
     const char *state=fwcache_state(cache);
     if(strcmp(state,"discovering")&&strcmp(state,"discovered")){
         int ready=!strcmp(state,"verified");
