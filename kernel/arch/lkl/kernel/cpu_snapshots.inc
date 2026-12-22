@@ -484,14 +484,15 @@ void lkl_cpu_acct_steps_commit(u64 *step, u64 release)
  * Always-on per-syscall stage profile (asm/sysprof.h).  One table per lease token, written by the token's holder with plain adds (the hold's own commit runs just before it);
  * lkl_sysprof_snapshot sums the tables lock-free, a snapshot may span one hold being added.
  */
-static struct lkl_sysprof_row sysprof_rows[NR_CPUS][LKL_SYSPROF_ROWS];
+/* One table per possible CPU in guest memory (lkl_cpu_acct_alloc_logs()): 1.7 MiB for 16, which in the core image's .bss would be the host kernel's memory. */
+static struct lkl_sysprof_row (*sysprof_rows)[LKL_SYSPROF_ROWS];
 
 int lkl_sysprof_syscall_hold(struct lkl_external_task *task, u64 nr, const u64 *step)
 {
 	struct lkl_sysprof_pending *pending = lkl_external_task_sysprof_slot(task);
 	struct lkl_ext_acct_stamps *stamps = lkl_external_task_acct_slot(task);
 
-	if (!pending || !stamps || !step)
+	if (!pending || !stamps || !step || !sysprof_rows)
 		return 0;
 	return lkl_sysprof_hold(sysprof_rows[lkl_cpu_this()->id], pending, nr, step, stamps->enter_tsc, stamps->acquired_tsc);
 }
@@ -513,10 +514,29 @@ int lkl_sysprof_snapshot(struct lkl_sysprof *out)
 	memset(out, 0, sizeof(*out));
 	out->version = LKL_SYSPROF_VERSION;
 	out->rows = LKL_SYSPROF_ROWS;
-	for (cpu = 0; cpu < NR_CPUS; cpu++)
+	for (cpu = 0; sysprof_rows && cpu < nr_cpu_ids; cpu++)
 		for (i = 0; i < LKL_SYSPROF_ROWS; i++)
 			lkl_sysprof_sum(&out->row[i], &sysprof_rows[cpu][i]);
 	return 0;
+}
+
+/*
+ * The large accounting tables (the per-hold slice logs, 4 MiB for 16 CPUs, and
+ * the per-syscall rows) live in guest memory, for the CPUs this kernel can
+ * have.  setup_arch(), once memblock serves; a hold that ran earlier, or an
+ * allocation that failed, simply logs no slices and no rows.
+ */
+void __init lkl_cpu_acct_alloc_logs(void)
+{
+	unsigned int cpu;
+
+	for_each_possible_cpu(cpu)
+		cpu_accounts[cpu].slice_log = memblock_alloc(
+			array_size(LKL_CPU_ACCT_SLICE_LOG,
+				   sizeof(*cpu_accounts[cpu].slice_log)),
+			SMP_CACHE_BYTES);
+	sysprof_rows = memblock_alloc(array_size(nr_cpu_ids, sizeof(*sysprof_rows)),
+				      SMP_CACHE_BYTES);
 }
 
 

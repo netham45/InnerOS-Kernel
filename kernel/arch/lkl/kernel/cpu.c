@@ -2,6 +2,7 @@
 #include <linux/kernel.h>
 #include <linux/hash.h>
 #include <linux/kasan.h>
+#include <linux/memblock.h>
 #include <linux/sched/stat.h>
 #include <linux/workqueue.h>
 #include <asm/host_ops.h>

@@ -47,6 +47,7 @@ u64 lkl_cpu_carrier_passes(unsigned int cpu); /* idle carrier's schedule() calls
 int lkl_cpu_self_host(void);
 void lkl_cpu_idle_release(int cpu);
 void lkl_cpu_finalize_count(void);
+void lkl_cpu_acct_alloc_logs(void);
 void lkl_cpu_flush_idle_wakes(int sender);
 /* CPU bootstrap owns its already-bound task, before this CPU accepts entrants. */
 int lkl_cpu_boot_get(int cpu);

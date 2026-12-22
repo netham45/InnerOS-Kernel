@@ -155,6 +155,9 @@ void __init setup_arch(char **cl)
 	lkl_cpu_finalize_count();
 #endif
 	bootmem_init(mem_size);
+#ifdef CONFIG_LKL_SMP
+	lkl_cpu_acct_alloc_logs();
+#endif
 	lkl_seed_random();
 }
 

@@ -69,7 +69,7 @@ struct lkl_cpu_account {
 	struct lkl_cpu_acct_irqs irqs;
 	struct lkl_cpu_acct_preempt preempt;
 	struct lkl_cpu_acct_steps steps;
-	struct lkl_cpu_acct_slice slice_log[LKL_CPU_ACCT_SLICE_LOG];
+	struct lkl_cpu_acct_slice *slice_log;	/* guest memory, from setup_arch: lkl_cpu_acct_alloc_logs() */
 	struct lkl_cpu_acct_lh_ent folded[64];
 	struct lkl_cpu_acct_site sites[LKL_CPU_ACCT_SITE_SLOTS];
 	struct lkl_cpu_acct_site site_overflow;
@@ -290,7 +290,7 @@ static void lkl_cpu_acct_seg_close_key(struct lkl_cpu *cpu,
 			memset(&acct->slice_host, 0, sizeof(acct->slice_host));
 		if (key == LKL_CPU_ACCT_KEY_EXTOTHER)
 			lkl_cpu_acct_ext_run_add(cpu, delta);
-		if (acct->slice_n < LKL_CPU_ACCT_SLICE_LOG) {
+		if (acct->slice_log && acct->slice_n < LKL_CPU_ACCT_SLICE_LOG) {
 			struct lkl_cpu_acct_slice *slice =
 				&acct->slice_log[acct->slice_n++];
 
