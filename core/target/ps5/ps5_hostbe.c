@@ -349,6 +349,19 @@ static int d0_record_line(char *buf, unsigned long n, unsigned first)
     return (int)(o < n ? o : n - 1);
 }
 
+/* Sony's record of why the console last came up (kern icc_power: the EMC's power-up cause, or the shutdown cause it saved before).  A console that dies takes the log with it and leaves no panic record;
+ * after the restart this byte is what still says how it went down.  One plain load of a byte the kernel wrote at boot. */
+int lkl_target_power_cause_line(char *buf, unsigned long n)
+{
+    extern int host_snprintf(char *b, unsigned long size, const char *fmt, ...) __attribute__((visibility("hidden")));
+    int r;
+
+    if (hb_text == 0 || n == 0)
+        return 0;
+    r = host_snprintf(buf, n, "power cause=0x%x", (unsigned)*(const volatile unsigned char *)(unsigned long)(hb_text + ps5_fw(PS5_FW_PS5_DATA_POWERUP_CAUSE)));
+    return r < 0 ? 0 : (int)((unsigned long)r < n ? (unsigned long)r : n - 1);
+}
+
 int lkl_target_d0_record_lo_line(char *buf, unsigned long n) { return d0_record_line(buf, n, 0); }
 int lkl_target_d0_record_hi_line(char *buf, unsigned long n) { return d0_record_line(buf, n, 17); }
 

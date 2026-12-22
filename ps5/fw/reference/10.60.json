@@ -813,6 +813,7 @@
     "ps5.data.kernel_pmap": "0x39b0ef8",
     "ps5.data.ldt_dt_lock": "0x3a1c2f0",
     "ps5.data.ldt_max_ldt": "0x1aa2018",
+    "ps5.data.powerup_cause": "0x38dc5f1",
     "ps5.data.pt_pool": "0x39afd90",
     "ps5.data.sched_ipi_stats_flag": "0x3799380",
     "ps5.data.sched_runq_base": "0x3794358",

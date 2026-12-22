@@ -520,6 +520,27 @@
       "why": "The EPLadder path loads the global PASID state before preparing a 0x8000-unit request, and an independent initialization write site must calculate exactly the same address."
     },
     {
+      "id": "ps5.data.powerup_cause",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "84 db 74 06 88 1d [rel32:target] 48 8d 95",
+          "take": "target"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "The ICC power-up handler stores the EMC's nonzero cause byte with test bl,bl; je; mov [rip+rel32],bl before it loads the saved context; the sequence occurs once in 10.60 and once in 13.60."
+    },
+    {
       "id": "ps5.data.vm_counters",
       "deps": [],
       "trunk": [

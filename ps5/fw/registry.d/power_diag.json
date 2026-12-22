@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "area": "power_diag",
+  "records": [
+    {
+      "id": "ps5.data.powerup_cause",
+      "kind": "data",
+      "space": "data",
+      "value": "0x38dc5f1",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 361,
+          "symbol": "lkl_target_power_cause_line"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Sony icc_power: the byte its ICC handler stores at boot (power-up cause, or the shutdown cause saved before)."
+    }
+  ]
+}

@@ -125,6 +125,7 @@ typedef int (*line_fn)(char *buf, unsigned long n);
 /* The host's memory-pool counters (core/target/ps5/ps5_hostbe.c): absent on targets that have none. */
 extern int lkl_target_d0_record_lo_line(char *buf, unsigned long n) __attribute__((weak));
 extern int lkl_target_d0_record_hi_line(char *buf, unsigned long n) __attribute__((weak));
+extern int lkl_target_power_cause_line(char *buf, unsigned long n) __attribute__((weak));
 
 /* The periodic producers, one per second of every SLOW_PERIOD.  The net line keeps a delta state: only this thread calls it. */
 static line_fn
@@ -141,6 +142,7 @@ slow_fn(unsigned i)
     case 7: return lkl_dev_gpu_line;
     case 8: return lkl_target_d0_record_lo_line;
     case 9: return lkl_target_d0_record_hi_line;
+    case 10: return lkl_target_power_cause_line;
     default: return (line_fn)0;
     }
 }
@@ -315,7 +317,7 @@ deep_next(char *buf, unsigned long cap)
         return r > 0;
     }
     case 5: {                                                   /* host, proc, win, kfds, gpu, bridge, kq, the host pool record */
-        static const unsigned order[] = { 0, 1, 4, 6, 7, 3, 5, 8, 9 };
+        static const unsigned order[] = { 0, 1, 4, 6, 7, 3, 5, 8, 9, 10 };
         line_fn fn;
 
         if (T.d_idx >= sizeof(order) / sizeof(order[0])) {
@@ -418,7 +420,7 @@ lkl_trail_tick(lkl_u64 now_ns, const struct lkl_host_wd_stats *wd)
     }
     if (lkl_target_trail_line != 0 && lkl_target_trail_line(T.buf, LKL_TRAIL_LINE - 14u) > 0)
         lkl_printf("ps5: trail t: %s\n", T.buf);
-    if ((seq % SLOW_PERIOD) < 10u)
+    if ((seq % SLOW_PERIOD) < 11u)
         emit_producer(slow_fn(seq % SLOW_PERIOD));
 
     if (ovd_ms >= ALARM_OVD_MS)
