@@ -622,6 +622,39 @@ sc_readback_main(void *arg)
 }
 
 static void sc_pump(struct gpu_dev *g);
+
+/* A frame was presented: report the pause it ends, with who submitted GPU work during it (gpu_frame_gap.h). */
+static void
+sc_frame_gap(struct gpu_dev *g)
+{
+    struct gpu_scanout *sc = &g->sc;
+    const u32 ms = gpu_frame_gap_present(&sc->gap, gpu_now_ms());
+
+    if (ms) {
+        u32 id[GPU_GAP_TOP] = { 0 }, n[GPU_GAP_TOP] = { 0 }, total = 0, ci, k, m;
+
+        for (ci = 0; ci < GPU_CTX_TABLE; ci++) {
+            const struct gpu_ctx *c = &g->ctx[ci];
+
+            if (c->state == 0 || c->gap_epoch != sc->gap.epoch || !c->gap_submits)
+                continue;
+            total += c->gap_submits;
+            for (k = 0; k < GPU_GAP_TOP && n[k] >= c->gap_submits; k++)
+                ;
+            if (k == GPU_GAP_TOP)
+                continue;
+            for (m = GPU_GAP_TOP - 1; m > k; m--) {
+                id[m] = id[m - 1];
+                n[m] = n[m - 1];
+            }
+            id[k] = c->id;
+            n[k] = c->gap_submits;
+        }
+        lkl_printf("ps5: frame-gap ms=%u submits=%u ctx=%u:%u,%u:%u,%u:%u,%u:%u\n",
+                   ms, total, id[0], n[0], id[1], n[1], id[2], n[2], id[3], n[3]);
+    }
+    sc->gap.epoch++;
+}
 static void sc_unbind(struct gpu_dev *g);
 
 /* Open the readback connection for one frame of resource r (worker only; rb_state == 0).  ONE vtest connection + virgl context serves every frame: only the resource reference (ATTACH_GLOBAL before
@@ -715,6 +748,7 @@ sc_present(struct gpu_dev *g, int idx, const struct vgpu_rect *dmg,
     }
     GPIPE_PRESENTED();
     GST_ADD(g, sc_frames, 1);
+    sc_frame_gap(g);
     sc->busy[idx] = 1;
     sc->owed_full[idx] = 0;
     dev_memset(&sc->owed[idx], 0, sizeof(sc->owed[idx]));
@@ -1137,6 +1171,7 @@ sc_zc_pump(struct gpu_dev *g, struct gpu_res *r, int src_ok)
     GTL(GTL_PR1, 0);                                   /* present sent; done(seq) measures render-release latency, not VideoOut flip latency */
     GPIPE_PRESENTED();
     GST_ADD(g, sc_frames, 1);
+    sc_frame_gap(g);
     sc->last_src = sc->bound;
     sc->infl_head = sc->wait_head;
     sc->infl_tail = sc->wait_tail;

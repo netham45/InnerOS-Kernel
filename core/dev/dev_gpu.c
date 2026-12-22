@@ -3104,6 +3104,7 @@ do_submit(struct gpu_dev *g, struct gpu_job *j)
         job_fail(g, j, VGPU_RESP_ERR_UNSPEC, GW_CTX_NOT_LIVE);
         return;
     }
+    gpu_frame_gap_submit(&g->sc.gap, &c->gap_epoch, &c->gap_submits);
     GPU_PF_DO(gpu_pf_context(c));
     GPU_PF_DO(if (c->capset_id == GPU_CAPSET_ID) gpu_pf_venus(j, cmd.size));
     ring = (j->hdr.flags & VGPU_FLAG_INFO_RING_IDX) ? j->hdr.ring_idx : 0;

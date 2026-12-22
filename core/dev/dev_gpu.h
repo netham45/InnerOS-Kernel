@@ -92,6 +92,7 @@
 #include "lkl_dev.h"
 #include "lkl_target.h"
 #include "dev_gpu_pipe.h"
+#include "gpu_frame_gap.h"
 
 #ifndef LKL_PF
 #define LKL_PF 0
@@ -829,6 +830,7 @@ struct gpu_ctx {
     u32 lost_line;                  /* the ctx_lose() call site that took it (with lost_func): the cause the GL_* class does not tell */
     const char *lost_func;
     u32 refused;                    /* SUBMIT_3D refused because the context is not live */
+    unsigned gap_epoch, gap_submits; /* gpu_frame_gap.h: SUBMIT_3Ds since the last presented frame */
 };
 enum { GR_FREE = 0, GR_CREATED = 1, GR_MAPPED = 2 };
 enum { GRK_BLOB = 0, GRK_2D = 1, GRK_3D = 2 };
@@ -932,6 +934,7 @@ struct gpu_scanout {
     u8 frame_misses;               /* consecutive missing non-image callbacks */
     u8 frame_reset_logged;         /* one recovery log until a successful callback */
     struct gpu_job *wait_head, *wait_tail;  /* flushes merged into the next frame */
+    struct gpu_frame_gap gap;       /* pauses between presented frames (gpu_frame_gap.h) */
     struct vgpu_rect wait_dmg;
     u64 wait_due_ms;               /* oldest queued flush's deadline, including a stalled presenter */
     u64 wait_writer_seq[GPU_CTX_TABLE]; /* ring-0 fence submitted BEFORE each merged flush, never later work */
