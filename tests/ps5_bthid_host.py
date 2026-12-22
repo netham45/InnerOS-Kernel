@@ -16,8 +16,10 @@ NINTENDO = [r'^#define JC_OUTPUT_\w+\s+0x\w+$', r'^#define JC_RUMBLE_DATA_SIZE.*
             r'^struct joycon_rumble_freq_data \{.*?^\};', r'^struct joycon_rumble_amp_data \{.*?^\};', r'^#define joycon_max_rumble_amp.*?$',
             r'^static const struct joycon_rumble_freq_data joycon_rumble_frequencies\[\] = \{.*?^\};',
             r'^static const struct joycon_rumble_amp_data joycon_rumble_amplitudes\[\] = \{.*?^\};',
-            r'^struct joycon_rumble_output \{.*?;$\n\} __packed;', r'^#define JC_INPUT_REPORT_MIN_DELTA.*?(?=^static void joycon_enforce)']
-FUNCTIONS = ['joycon_wait_for_input_report', 'joycon_enforce_subcmd_rate', 'joycon_handle_rumble_report', 'joycon_track_report_delta',
+            r'^struct joycon_rumble_output \{.*?;$\n\} __packed;', r'^struct joycon_subcmd_request \{.*?^\} __packed;',
+            r'^#define JC_INPUT_REPORT_MIN_DELTA.*?(?=^static void joycon_enforce)']
+FUNCTIONS = ['joycon_wait_for_input_report', 'joycon_enforce_subcmd_rate', 'joycon_hid_send_sync', 'joycon_send_subcmd',
+             'joycon_handle_rumble_report', 'joycon_track_report_delta',
              'joycon_send_rumble_data', 'joycon_rumble_worker', 'joycon_find_rumble_freq', 'joycon_find_rumble_amp', 'joycon_encode_rumble',
              'joycon_set_rumble']
 

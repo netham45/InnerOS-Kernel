@@ -823,7 +823,7 @@ static void joycon_wait_for_input_report(struct joycon_ctlr *ctlr)
 #define JC_SUBCMD_VALID_DELTA_REQ	3
 #define JC_SUBCMD_RATE_MAX_ATTEMPTS	500
 /* How long to look for a quiet slot before sending on the rate limit alone: an irregular link must not hold rumble back. */
-#define JC_SUBCMD_VALID_DELTA_WAIT_MS	100
+#define JC_SUBCMD_VALID_DELTA_WAIT_MS	30
 #define JC_SUBCMD_RATE_LIMITER_USB_MS	20
 #define JC_SUBCMD_RATE_LIMITER_BT_MS	60
 #define JC_SUBCMD_RATE_LIMITER_MS(ctlr)	((ctlr)->hdev->bus == BUS_USB ? JC_SUBCMD_RATE_LIMITER_USB_MS : JC_SUBCMD_RATE_LIMITER_BT_MS)
