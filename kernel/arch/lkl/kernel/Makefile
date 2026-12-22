@@ -12,4 +12,5 @@ obj-y += wq_acct.o
 obj-y += hostfs.o
 obj-y += wait_track.o
 obj-$(CONFIG_LKL_OBSERVABILITY) += observability.o observability_syscalls.o
+obj-$(CONFIG_LKL_USBIP) += usbip_host.o
 obj-y += ext_user/

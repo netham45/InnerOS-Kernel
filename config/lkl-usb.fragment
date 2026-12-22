@@ -9,6 +9,8 @@ CONFIG_USBIP_CORE=y
 CONFIG_USBIP_VHCI_HCD=y
 CONFIG_USBIP_VHCI_HC_PORTS=8
 CONFIG_USBIP_VHCI_NR_HCS=1
+# The glue that imports the host's devices (arch/lkl/kernel/usbip_host.c).
+CONFIG_LKL_USBIP=y
 # Device firmware from the distro's /lib/firmware (Bluetooth and network dongles), compressed or not.
 CONFIG_FW_LOADER=y
 CONFIG_FW_LOADER_COMPRESS=y

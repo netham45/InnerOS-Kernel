@@ -118,6 +118,14 @@ config LKL_PS5_SCANOUT_CONTIG
 	  runs (docs/PS5_ZERO_COPY_PRESENT.md).  Only this scanout path keeps the
 	  16 KiB rule; ordinary guest memory is 4 KiB everywhere.
 
+config LKL_USBIP
+	bool "Host USB devices over USB/IP"
+	depends on USBIP_VHCI_HCD=y && INET
+	default n
+	help
+	  Import the devices the host's usbipd exports on 127.0.0.1:3240 and
+	  attach them to vhci_hcd, as they appear and disappear.
+
 config LKL_OBSERVABILITY
 	bool "Bounded LKL kernel observability"
 	select HAVE_SYSCALL_TRACEPOINTS
