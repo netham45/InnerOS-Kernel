@@ -544,7 +544,7 @@ static int create_host_task(struct task_struct **task, bool new_process,
 	if (new_process)
 		flags &= ~CLONE_THREAD;
 	pid = kernel_task ?
-		kernel_thread(host_task_stub, NULL, "lkl-halt-host", flags) :
+		kernel_thread(host_task_stub, NULL, "inneros-halt", flags) :
 		user_mode_thread(host_task_stub, NULL, flags);
 	if (pid < 0)
 		return pid;

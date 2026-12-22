@@ -292,6 +292,7 @@ static void test_input_gamepads(void)
         in_drv_init(in_mmio_nth(i + 2));
         len = in_query(1, 0, buf);
         CHECK(len == strlen(shown[i]) && memcmp(buf, shown[i], len) == 0);
+        CHECK(in_query(3, 0, buf) == 8 && buf[4] == 7);     /* not the product the pad had under its old name */
         CHECK(in_query(0x80, 0, buf) == 1);
         len = in_query(0x11, 0x15, buf);
         CHECK(len == 11 && bit(buf, len, 0x50));

@@ -810,7 +810,7 @@ static void test_edid(void)
     srv_reset();
     CHECK(gpu_up(&gc) == 0);
     CHECK((dev_features_lo() >> 1 & 1u) == 1);
-    CHECK(edid_fetch(0, e, &size) == VR_EDID && size == 128 && edid_ok(e, 1920, 1080));
+    CHECK(edid_fetch(0, e, &size) == VR_EDID && size == 256 && edid_ok(e, 1920, 1080));     /* our own identity: base block + extension */
     CHECK(edid_fetch(1, e, &size) == VR_BAD_PARAM);                                 /* only scanout 0 exists */
     mkh(&rq.h, VC_EDID, 0, 0, 0, 0);
     CHECK(vg_sync(&rq.h, sizeof(rq.h), NULL, 0, NULL, NULL) == VR_BAD_PARAM);       /* a header only */

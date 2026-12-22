@@ -2223,8 +2223,7 @@ do_edid(struct gpu_dev *g, struct gpu_job *j)
         return;
     }
     dev_memset(&resp, 0, sizeof(resp));
-    resp.size = EDID_LEN;
-    gpu_edid_build(resp.edid, g->sc.cfg_w, g->sc.cfg_h, g->sc.monitor);
+    resp.size = gpu_edid_build(resp.edid, g->sc.cfg_w, g->sc.cfg_h, g->sc.monitor);
     job_reply(g, j, VGPU_RESP_OK_EDID, &resp, sizeof(resp));
 }
 

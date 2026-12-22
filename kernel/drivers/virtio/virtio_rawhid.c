@@ -429,4 +429,4 @@ module_virtio_driver(virtio_rawhid_driver);
 MODULE_DEVICE_TABLE(virtio, id_table);
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("LKL raw HID transport over virtio");
+MODULE_DESCRIPTION("InnerOS raw HID transport over virtio");

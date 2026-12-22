@@ -220,10 +220,10 @@ static int __init lkl_tty_initialize(void)
 		ret = PTR_ERR(dev);
 		goto unregister;
 	}
-	lkl_tty_irq_no = lkl_get_free_irq("lkl-tty");
+	lkl_tty_irq_no = lkl_get_free_irq("inneros-tty");
 	if (lkl_tty_irq_no > 0 &&
-	    request_irq(lkl_tty_irq_no, lkl_tty_interrupt, 0, "lkl-tty", &lkl_tty_port)) {
-		lkl_put_irq(lkl_tty_irq_no, "lkl-tty");
+	    request_irq(lkl_tty_irq_no, lkl_tty_interrupt, 0, "inneros-tty", &lkl_tty_port)) {
+		lkl_put_irq(lkl_tty_irq_no, "inneros-tty");
 		lkl_tty_irq_no = 0;
 	}
 	lkl_tty_driver = driver;

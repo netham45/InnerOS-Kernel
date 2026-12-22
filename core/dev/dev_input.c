@@ -140,7 +140,8 @@ in_answer(const struct in_dev *in, u8 select, u8 sub, u8 *out)
     case VIN_CFG_ID_DEVIDS:
         out[0] = 0x06;              /* bustype BUS_VIRTUAL */
         out[2] = 0xf4; out[3] = 0x1a;                       /* vendor 0x1af4 */
-        out[4] = (u8)(pad ? 5 : in->kind == LKL_INPUT_KEYBOARD ? 1 : in->kind == LKL_INPUT_TABLET ? 3 : in->kind + 2);
+        /* Pads are product 7: Steam and SDL keep names by these ids, and 5 is what the pad was when it was named otherwise. */
+        out[4] = (u8)(pad ? 7 : in->kind == LKL_INPUT_KEYBOARD ? 1 : in->kind == LKL_INPUT_TABLET ? 3 : in->kind + 2);
         out[6] = 1;                 /* version */
         return 8;
     case VIN_CFG_LKL_PAD:

@@ -1055,7 +1055,7 @@ static void test_wl_basic(void)
         u8 e[128];
         u32 size = 0;
 
-        CHECK(edid_fetch(0, e, &size) == VR_EDID && e[8] == 0x4d && e[9] == 0xd9 && e[10] == 0xd9 && e[11] == 0x82 && memcmp(&e[108 + 5], "SONY TV\n", 8) == 0);
+        CHECK(edid_fetch(0, e, &size) == VR_EDID && e[8] == 0x4d && e[9] == 0xd9 && e[10] == 1 && e[11] == 0 && memcmp(&e[108 + 5], "SONY TV\n", 8) == 0);
     }
     WM.out_desc = NULL;
     CHECK(wm_count(WMK_DISPLAY, 1) == 1 && wm_count(WMK_DISPLAY, 0) == 1);
@@ -1339,7 +1339,7 @@ static void test_input_configs(void)
         CHECK(ids[i] >= 0);
         input_query((u32)i, 1, 0, (u8)strlen(names[i]), (const u8 *)names[i]);
         data[0] = 6; data[2] = 0xf4; data[3] = 0x1a;
-        data[4] = (u8)(lkl_input_is_gamepad((u32)i) ? 5 : i == 0 ? 1 : i == 1 ? 3 : i + 2);
+        data[4] = (u8)(lkl_input_is_gamepad((u32)i) ? 7 : i == 0 ? 1 : i == 1 ? 3 : i + 2);
         data[6] = 1;
         input_query((u32)i, 3, 0, 8, data);
         memset(data, 0, sizeof(data));

@@ -318,7 +318,7 @@ static u64 clock_read(struct clocksource *cs)
 }
 
 static struct clocksource clocksource = {
-	.name	= "lkl",
+	.name	= "inneros",
 	.rating = 499,
 	.read	= clock_read,
 	.flags	= CLOCK_SOURCE_IS_CONTINUOUS,
@@ -452,7 +452,7 @@ void lkl_clockevent_init_cpu(unsigned int cpu)
 {
 	struct clock_event_device *evt = &clockevents[cpu].evt;
 
-	evt->name = "lkl";
+	evt->name = "inneros";
 	evt->features = CLOCK_EVT_FEAT_ONESHOT;
 	evt->set_next_event = clockevent_next_event;
 	evt->set_state_shutdown = clockevent_set_state_shutdown;
@@ -484,7 +484,7 @@ void lkl_clockevent_free_cpu(unsigned int cpu)
 }
 #else
 static struct clock_event_device clockevent = {
-	.name			= "lkl",
+	.name			= "inneros",
 	.features		= CLOCK_EVT_FEAT_ONESHOT,
 	.set_state_oneshot	= clockevent_set_state_oneshot,
 	.set_next_event		= clockevent_next_event,

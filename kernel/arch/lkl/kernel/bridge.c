@@ -472,7 +472,7 @@ static void br_relay_start(struct br_conn *c, struct file *file, unsigned long h
 		rl->handle = handle;
 		rl->dir = dir;
 		atomic_inc(&c->refs);		/* the caller holds its own */
-		t = kthread_run(br_relay_thread, rl, "lkl-relay");
+		t = kthread_run(br_relay_thread, rl, "inneros-relay");
 		if (!IS_ERR(t))
 			return;
 		br_conn_put(c);
@@ -828,7 +828,7 @@ static int br_pool_right(struct br_pools *ps, struct file *f, struct lkl_bridge_
 		kfree(p);
 		return -ENOMEM;
 	}
-	shadow = lkl_hostshm_memfd_create("lkl-pool");
+	shadow = lkl_hostshm_memfd_create("inneros-pool");
 	if (IS_ERR(shadow)) {
 		bitmap_free(p->nz);
 		kfree(p);
@@ -1232,14 +1232,14 @@ static void br_conn_new(struct br_endpoint *ep, struct socket *sock)
 	spin_lock_irqsave(&ep->lock, flags);
 	list_add_tail(&c->link, &ep->conns);
 	spin_unlock_irqrestore(&ep->lock, flags);
-	t = kthread_run(br_c2s, c, "lkl-brc2s");
+	t = kthread_run(br_c2s, c, "inneros-c2s");
 	if (IS_ERR(t)) {
 		br_conn_abort(c, true);
 		br_conn_put(c);		/* the s2c reference */
 		br_conn_put(c);		/* the c2s reference: its thread never ran */
 		return;
 	}
-	t = kthread_run(br_s2c, c, "lkl-brs2c");
+	t = kthread_run(br_s2c, c, "inneros-s2c");
 	if (IS_ERR(t)) {
 		br_conn_abort(c, true);
 		br_conn_put(c);		/* the s2c reference: its thread never ran */
@@ -1350,7 +1350,7 @@ static void br_cfg_work(struct work_struct *work)
 			INIT_LIST_HEAD(&ep->conns);
 			kref_get(&ep->ref);		/* the acceptor's reference */
 			list_add_tail(&ep->link, &endpoints);
-			t = kthread_run(br_acceptor, ep, "lkl-bracc");
+			t = kthread_run(br_acceptor, ep, "inneros-accept");
 			if (IS_ERR(t)) {
 				list_del(&ep->link);
 				kref_put(&ep->ref, br_ep_release);
@@ -1432,12 +1432,12 @@ static int bridge_initialize(void)
 
 	if (!READ_ONCE(bops))
 		return 0;
-	err = br_register_irq("lkl-bridge-call", br_call_interrupt, LKL_BRIDGE_IRQ_CALL, &call_irq);
+	err = br_register_irq("inneros-bridge-call", br_call_interrupt, LKL_BRIDGE_IRQ_CALL, &call_irq);
 	if (err)
 		return err;
-	err = br_register_irq("lkl-bridge", br_data_interrupt, LKL_BRIDGE_IRQ_DATA, &data_irq);
+	err = br_register_irq("inneros-bridge", br_data_interrupt, LKL_BRIDGE_IRQ_DATA, &data_irq);
 	if (err)
 		return err;
-	return br_register_irq("lkl-bridge-cfg", br_cfg_interrupt, LKL_BRIDGE_IRQ_CONFIG, &cfg_irq);
+	return br_register_irq("inneros-bridge-cfg", br_cfg_interrupt, LKL_BRIDGE_IRQ_CONFIG, &cfg_irq);
 }
 late_initcall(bridge_initialize);

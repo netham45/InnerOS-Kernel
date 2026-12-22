@@ -948,7 +948,7 @@ static void lkl_bind_who_note(struct task_struct *task)
 	unsigned int i, min = 0;
 	const char *c = task->comm;
 
-	bind_why.who_class[!strncmp(c, "lkl-", 4) ? 0 : !strncmp(c, "kworker", 7) ? 1 : !strncmp(c, "ksoftirqd", 9) ? 2 :
+	bind_why.who_class[!strncmp(c, "inneros-", 8) ? 0 : !strncmp(c, "kworker", 7) ? 1 : !strncmp(c, "ksoftirqd", 9) ? 2 :
 			   !strncmp(c, "idle_host", 9) ? 3 : !strncmp(c, "rcu", 3) ? 4 : 5]++;
 	for (i = 0; i < LKL_BIND_MID_COMM; i++) {
 		if (!bind_why.who_comm[i].comm[0]) {

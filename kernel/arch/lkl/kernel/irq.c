@@ -828,7 +828,7 @@ void init_IRQ(void)
 
 #ifdef CONFIG_LKL_SMP
 	lkl_irq_chip = dummy_irq_chip;
-	lkl_irq_chip.name = "lkl";
+	lkl_irq_chip.name = "InnerOS";
 	lkl_irq_chip.irq_set_affinity = lkl_irq_set_affinity;
 #endif
 	for (i = 0; i < NR_IRQS; i++)

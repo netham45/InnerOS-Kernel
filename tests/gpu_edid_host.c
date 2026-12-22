@@ -32,18 +32,19 @@ static int dec_dtd(const u8 *d, struct dtd *o)
 
 static void check_mode(u32 w, u32 h)
 {
-    u8 e[128];
+    u8 e[256], tv[256];
     struct dtd t, t2;
+    u32 len;
     u32 sum = 0, i, vt, ht;
     double hz;
 
-    gpu_edid_build(e, w, h, NULL);
+    len = gpu_edid_build(e, w, h, NULL);
     for (i = 0; i < 128; i++) sum += e[i];
     CHECK((sum & 255u) == 0);                                                   /* checksum */
     CHECK(e[0] == 0 && e[1] == 0xff && e[6] == 0xff && e[7] == 0 && e[18] == 1 && e[19] == 4);
     CHECK((e[20] & 0x80) != 0);                                                 /* digital */
-    CHECK(e[126] == 0);
-    CHECK(((e[8] << 8 | e[9]) >> 10 & 31) == 12 && ((e[8] << 8 | e[9]) >> 5 & 31) == 11 && ((e[8] << 8 | e[9]) & 31) == 12);   /* "LKL" */
+    CHECK(len == 128u * (1u + e[126]));
+    CHECK(e[8] == 0x39 && e[9] == 0xf3 && e[10] == 1 && e[11] == 0 && e[12] == 1);              /* "NOS", product 1, serial 1 */
     CHECK((e[24] & 0x02) != 0 && (e[24] & 0x01) != 0);                         /* preferred timing in the first descriptor, continuous frequency */
     CHECK(dec_dtd(&e[54], &t) == 1);
     CHECK(t.ha == w && t.va == h);                                              /* the preferred mode is the current mode */
@@ -55,14 +56,21 @@ static void check_mode(u32 w, u32 h)
     CHECK(t.vf == 3 && t.vs >= 4 && t.vs <= 10 && t.vb >= t.vf + t.vs + 6);
     CHECK(t.hmm == 600 && t.vmm >= 1 && t.vmm * w >= 600u * h - w && t.vmm * w <= 600u * h);   /* the physical size follows the aspect */
     CHECK(t.clk_khz <= 655350u);
-    /* the second descriptor: a strictly smaller mode or a dummy (tag 0x10) */
-    if (dec_dtd(&e[72], &t2)) {
+    /* the blank text descriptor: what keeps a maker's code out of the desktop's label */
+    CHECK(e[72] == 0 && e[73] == 0 && e[72 + 3] == 0xfe && memcmp(&e[72 + 5], "\n            ", 13) == 0);
+    /* with a screen's identity the second descriptor is detailed timing 2 (a strictly smaller mode) or a dummy; under our own the same 18 bytes are in the extension */
+    CHECK(gpu_edid_build(tv, w, h, "SNY:82d9:TV") == 128u && tv[126] == 0);
+    if (dec_dtd(&tv[72], &t2)) {
         CHECK((u64)t2.ha * t2.va < (u64)w * h);
         hz = (double)t2.clk_khz * 1000.0 / ((double)(t2.ha + t2.hb) * (t2.va + t2.vb));
         CHECK(hz > 59.0 && hz <= 60.001);
+        CHECK(e[126] == 1 && e[128] == 0x02 && e[129] == 0x03 && e[130] == 7 && memcmp(&e[135], &tv[72], 18) == 0);
+        for (sum = 0, i = 128; i < 256; i++) sum += e[i];
+        CHECK((sum & 255u) == 0);
     } else {
-        CHECK(e[72 + 3] == 0x10 && w * h <= 800u * 600u);
+        CHECK(tv[72 + 3] == 0x10 && w * h <= 800u * 600u && e[126] == 0);
     }
+    CHECK(memcmp(&e[54], &tv[54], 18) == 0 && memcmp(&e[90], &tv[90], 18) == 0 && memcmp(&e[20], &tv[20], 34) == 0);   /* the modes do not depend on the identity */
     /* range limits: vertical 24-75, horizontal 30-160 kHz, pixel clock covers the native one */
     CHECK(e[90 + 3] == 0xfd && e[90 + 5] == 24 && e[90 + 6] == 75 && e[90 + 7] == 20 && e[90 + 8] == 160 && e[90 + 10] == 0);
     CHECK((u32)e[90 + 9] * 10000u >= t.clk_khz);
@@ -82,7 +90,7 @@ int main(void)
     static const u32 modes[][2] = { { 3840, 2160 }, { 2560, 1440 }, { 1920, 1080 }, { 1920, 1200 }, { 1680, 1050 }, { 1600, 900 }, { 1366, 768 }, { 1280, 1024 }, { 1280, 720 }, { 1024, 768 },
                                     { 800, 600 }, { 640, 480 }, { 1920, 540 }, { 3840, 1600 }, { 1024, 600 } };
     unsigned i;
-    u8 a[128], b[128];
+    u8 a[256], b[256];
 
     for (i = 0; i < sizeof(modes) / sizeof(modes[0]); i++)
         if ((u64)modes[i][0] * modes[i][1] <= 3840ull * 2160ull)
@@ -95,11 +103,11 @@ int main(void)
     CHECK(memcmp(a, b, 128) == 0);
     gpu_edid_build(b, 1280, 720, NULL);
     CHECK(memcmp(a, b, 128) != 0);
-    /* a real display's identity: its manufacturer, product and name; every other byte but the checksum is ours */
+    /* a real display's identity: its maker and name; product and serial stay 1, and the modes are ours */
     gpu_edid_build(b, 1920, 1080, "SNY:82d9:SONY TV  *30 and more");
-    CHECK(b[8] == 0x4d && b[9] == 0xd9 && b[10] == 0xd9 && b[11] == 0x82);
+    CHECK(b[8] == 0x4d && b[9] == 0xd9 && b[10] == 1 && b[11] == 0 && b[126] == 0);
     CHECK(b[108 + 3] == 0xfc && memcmp(&b[108 + 5], "SONY TV  *30 ", 13) == 0);
-    CHECK(memcmp(a, b, 8) == 0 && memcmp(&a[12], &b[12], 108 + 5 - 12) == 0 && a[126] == b[126]);
+    CHECK(memcmp(a, b, 8) == 0 && memcmp(&a[12], &b[12], 72 - 12) == 0 && memcmp(&a[90], &b[90], 108 + 5 - 90) == 0);
     { u32 s = 0, k; for (k = 0; k < 128; k++) s += b[k]; CHECK((s & 255u) == 0); }
     /* anything that is not "PPP:XXXX:name" is our own identity */
     {
@@ -110,7 +118,7 @@ int main(void)
             CHECK(memcmp(a, b, 128) == 0);
         }
     }
-    CHECK(a[8] == 0x31 && a[9] == 0x6c && a[10] == 1 && a[11] == 0);
+    CHECK(a[8] == 0x39 && a[9] == 0xf3 && a[10] == 1 && a[11] == 0);
     /* the exact well-known timing of 1920x1080 CVT-RB: htotal 2080, vtotal 1111, 138.5 MHz */
     gpu_edid_build(a, 1920, 1080, NULL);
     CHECK(a[54] == 0x1a && a[55] == 0x36 && a[56] == 0x80 && a[57] == 160 && a[58] == 0x70 && a[59] == 0x38 && a[60] == 31 && a[61] == 0x40);

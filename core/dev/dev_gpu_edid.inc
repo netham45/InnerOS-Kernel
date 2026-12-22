@@ -1,14 +1,17 @@
 /*
  * dev_gpu_edid.inc - the EDID of the virtio-gpu scanout (VIRTIO_GPU_F_EDID, docs/PS5_GPU_EDID.md); included by dev_gpu.c.
  *
- * One 128-byte EDID 1.4 base block for the CURRENT mode of scanout 0, generated from (w, h): no table, no libc, integer arithmetic only.
+ * An EDID 1.4 base block (and, for our own identity, one CTA-861 extension) for the CURRENT mode of scanout 0, generated from (w, h): no table, no libc, integer arithmetic only.
  *   - detailed timing 1  the preferred mode = the current mode at 60 Hz, CVT reduced-blanking v1 timings (pixel clock up to 655.35 MHz: 3840x2160 uses 533 MHz);
  *   - detailed timing 2  the next standard mode below it (1920x1080, 1280x720, 1024x768, 800x600), or a dummy descriptor when nothing is smaller;
  *   - range limits       24-75 Hz, 20-160 kHz, default GTF, continuous-frequency flag set: the Linux EDID parser (drm_add_edid_modes) adds the DMT / GTF modes inside the range, so the guest lists
  *                        every standard mode up to the native one (1440p, 1080p, 1600x900, 1280x720, ...), the native one marked preferred;
  *   - standard timings   1920x1080, 1280x720, 1600x900, 1680x1050, 1280x800, 1440x900, 1024x768, 800x600 at 60 Hz;
- *   - identity           the real display's PNP manufacturer id, product code and monitor name when the presenter's outer compositor reports them (identity string "PPP:XXXX:name", PPP three capital
- *                        letters, XXXX the product code in hex), else manufacturer "LKL", product 1, name "InnerOS" (EDID limits the name to 13 characters).
+ *   - identity           the maker code and monitor name the presenter's outer compositor reports (identity string "PPP:XXXX:name", PPP three capital letters, XXXX hex), else "InnerOS"
+ *                        (EDID limits the name to 13 characters).  Product and serial are always 1, so the desktop keeps its settings while the maker stays the same.
+ *   - our own identity   the desktop (KWin) labels a display "<maker> <name>", the maker being the pnp.ids name, else the text of a 0xfe descriptor, else the three letters.  To be
+ *                        labelled "InnerOS" alone the maker code is one nobody has ("NOS") and descriptor 2 is a blank 0xfe text; detailed timing 2 then moves, unchanged, to the
+ *                        extension.  (edid-decode --check reports that blank text; a text it accepts would be shown.)
  * Physical size 600 mm wide (the aspect of the mode gives the height) so the guest's DPI stays near 90-120 whatever the pixel size.
  * Pure function of (w, h, identity): the mode changes (lkl_dev_gpu_display, the presenter's configure) raise the DISPLAY config event, after which the Linux driver fetches the EDID again.
  */
@@ -88,11 +91,11 @@ edid_std(u8 *d, u32 hres, u32 aspect)
     d[1] = (u8)(aspect << 6);                                    /* vertical frequency 60 Hz = 0 */
 }
 
-/* "PPP:XXXX:name" -> the manufacturer word (EDID bytes 8/9, big endian), the product code and the name.  0 = not an identity (the outputs are untouched). */
+/* The screen's maker word (EDID bytes 8/9, big endian) and name out of "PPP:XXXX:name" (PPP three capitals, XXXX hex).  0 = not an identity (the outputs are untouched). */
 static int
-edid_identity(const char *id, u32 *mfg, u32 *product, const char **name)
+edid_identity(const char *id, u32 *mfg, const char **name)
 {
-    u32 i, m = 0, p = 0;
+    u32 i, m = 0;
 
     if (id == 0)
         return 0;
@@ -104,44 +107,50 @@ edid_identity(const char *id, u32 *mfg, u32 *product, const char **name)
     if (id[3] != ':')
         return 0;
     for (i = 4; i < 8u; i++) {
-        u32 c = (u8)id[i], d = c - '0';
+        u32 c = (u8)id[i];
 
-        if (d > 9u)
-            d = (c | 0x20u) - 'a' < 6u ? (c | 0x20u) - 'a' + 10u : 16u;
-        if (d > 15u)
+        if (c - '0' > 9u && (c | 0x20u) - 'a' >= 6u)
             return 0;
-        p = p << 4 | d;
     }
     if (id[8] != ':' || id[9] == 0)
         return 0;
     *mfg = m;
-    *product = p;
     *name = id + 9;
     return 1;
 }
 
-/* Builds the base block into out[128] for the current mode w x h (32 .. 4095 per side: the callers' bounds are 32 and 3840x2160 pixels) and the display identity (NULL or "" = our own). */
 static void
+edid_checksum(u8 *block)
+{
+    u32 i, sum = 0;
+
+    for (i = 0; i < 127u; i++)
+        sum += block[i];
+    block[127] = (u8)(256u - (sum & 255u)) & 0xffu;
+}
+
+/* Builds the EDID into out[2 * EDID_LEN] for the current mode w x h (32 .. 4095 per side: the callers' bounds are 32 and 3840x2160 pixels) and the display identity (NULL or "" = our own);
+ * returns its length, one block or two. */
+static u32
 gpu_edid_build(u8 *out, u32 w, u32 h, const char *identity)
 {
-    u32 mfg = 0x316cu, product = 1;                                  /* "LKL" */
+    u32 mfg = 0x39f3u, own;                                          /* "NOS" */
     const char *name = "InnerOS";
     static const struct { u16 w, h; } below[] = { { 1920, 1080 }, { 1280, 720 }, { 1024, 768 }, { 800, 600 } };
     static const u8 chroma[10] = { 0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54 };    /* sRGB primaries */
     static const struct { u16 hres; u8 aspect; } std[8] = {
         { 1920, 3 }, { 1280, 3 }, { 1600, 3 }, { 1680, 0 }, { 1280, 0 }, { 1440, 0 }, { 1024, 1 }, { 800, 1 } };
-    u32 i, sum = 0, area = w * h, second = 0xffffffffu;
+    u32 i, area = w * h, second = 0xffffffffu, len = EDID_LEN;
     u32 vmm = (u32)((u64)600u * h / w);
     u32 cmx;
 
     for (i = 0; i < EDID_LEN; i++)
         out[i] = 0;
     out[1] = out[2] = out[3] = out[4] = out[5] = out[6] = 0xff;     /* 00 FF FF FF FF FF FF 00 */
-    (void)edid_identity(identity, &mfg, &product, &name);
+    own = !edid_identity(identity, &mfg, &name);
     out[8] = (u8)(mfg >> 8);                                         /* manufacturer */
     out[9] = (u8)mfg;
-    out[10] = (u8)product;                                           /* product code */
-    out[11] = (u8)(product >> 8);
+    out[10] = 1;                                                     /* product 1 */
     out[12] = 1;                                                     /* serial 1 */
     out[16] = 1;                                                     /* week 1 */
     out[17] = 36;                                                    /* 1990 + 36 */
@@ -165,7 +174,9 @@ gpu_edid_build(u8 *out, u32 w, u32 h, const char *identity)
             second = i;
             break;
         }
-    if (second != 0xffffffffu) {
+    if (own) {
+        edid_text(&out[72], 0xfe, "");                               /* see "our own identity" above */
+    } else if (second != 0xffffffffu) {
         edid_dtd(&out[72], below[second].w, below[second].h);
     } else {
         out[72 + 3] = 0x10;                                          /* dummy descriptor */
@@ -181,8 +192,22 @@ gpu_edid_build(u8 *out, u32 w, u32 h, const char *identity)
     for (i = 12; i < 18u; i++)
         out[90 + i] = 0x20;
     edid_text(&out[108], 0xfc, name);
-    out[126] = 0;                                                    /* no extension block */
-    for (i = 0; i < 127u; i++)
-        sum += out[i];
-    out[127] = (u8)(256u - (sum & 255u)) & 0xffu;
+    if (own && second != 0xffffffffu) {
+        u8 *ext = out + EDID_LEN;
+
+        for (i = 0; i < EDID_LEN; i++)
+            ext[i] = 0;
+        ext[0] = 0x02;                                               /* CTA-861 extension */
+        ext[1] = 0x03;                                               /* revision 3 */
+        ext[2] = 7;                                                  /* detailed timings from byte 7, after one data block */
+        ext[3] = 0x80;                                               /* underscans IT formats; RGB only, no audio */
+        ext[4] = 0xe2;                                               /* video capability data block: selectable RGB range, never overscans */
+        ext[6] = 0x4a;
+        edid_dtd(&ext[7], below[second].w, below[second].h);
+        edid_checksum(ext);
+        out[126] = 1;
+        len += EDID_LEN;
+    }
+    edid_checksum(out);
+    return len;
 }

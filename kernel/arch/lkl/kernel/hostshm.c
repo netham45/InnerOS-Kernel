@@ -1024,7 +1024,7 @@ struct file *lkl_hostshm_file_create(u64 slot, u64 kva, u64 len, u32 flags, unsi
 	inode->i_mode = S_IFREG | S_IRUSR | S_IWUSR;	/* alloc_anon_inode() leaves no file type: ftruncate() wants a regular file */
 	i_size_write(inode, len);
 	hs->inode = inode;
-	file = alloc_file_pseudo(inode, hostshm_mnt, "lkl-hostshm", oflags, &hostshm_fops);
+	file = alloc_file_pseudo(inode, hostshm_mnt, "inneros-hostshm", oflags, &hostshm_fops);
 	if (IS_ERR(file)) {
 		iput(inode);
 		kfree(hs);
@@ -1118,7 +1118,7 @@ static int hostshm_init_fs_context(struct fs_context *fc)
 }
 
 static struct file_system_type hostshm_fs_type = {
-	.name = "lkl-hostshm",
+	.name = "inneros-hostshm",
 	.init_fs_context = hostshm_init_fs_context,
 	.kill_sb = kill_anon_super,
 };
