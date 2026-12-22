@@ -1,0 +1,147 @@
+diff -r a/include/loader_reinit1060.h b/include/loader_reinit1060.h
+--- a/include/loader_reinit1060.h
++++ b/include/loader_reinit1060.h
+@@ -178,6 +178,73 @@
+   return 0;
+ }
+ 
++/*
++ * FINI of an ACTIVE module, called again while the core answers EBUSY.  EBUSY is the core's "nothing sealed, FINI may be called again": a bound of its own
++ * ran out (the HALT of what is still running, the process_exit handler drain, a kernel thread leaving the blob text) and the module keeps running; after
++ * the exit handler was unbound the core is half-finalized and only a later FINI completes it.  The condition is visible only through FINI's own return, so
++ * the loader waits and calls again, at most REINIT_FINI_TRIES calls, then REINIT_FINI_REFUSED as before.  Between two calls the module is ACTIVE again: a
++ * loader killed during the wait leaves the state every run expects.  Nothing else changes: a call that could not be issued is refused at once, any other
++ * result quarantines.  Markers: reinit-fini-busy a=call b=the FINI step the core last entered (core ps5_stage.c FINI_STEP; ~0 = unreadable),
++ * reinit-fini-wait a=call b=REINIT_FINI_TRIES (the manager shows that it waits for the previous session to stop), reinit-fini-gave-up a=calls.
++ */
++#define REINIT_FINI_TRIES 8u
++#define REINIT_FINI_RETRY_PAUSE_MS 1000u
++/* struct lkl_blob_header (core/include/lkl_core_abi.h) at the image base: total_size, fini_step_off, the header size */
++#define REINIT_CORE_TOTAL_SIZE_OFFSET 40u
++#define REINIT_CORE_FINI_STEP_OFF_OFFSET 248u
++#define REINIT_CORE_HEADER_BYTES 304u
++
++static uint64_t reinit_core_fini_step(const reinit_ops_t *o, const phase3_module_state_t *m)
++{
++  uint64_t total = 0, offset = 0;
++  uint32_t step = 0;
++  if (o->read(o->ctx, m->image_address + REINIT_CORE_TOTAL_SIZE_OFFSET, &total, sizeof(total)) ||
++      o->read(o->ctx, m->image_address + REINIT_CORE_FINI_STEP_OFF_OFFSET, &offset, sizeof(offset)) ||
++      total < REINIT_CORE_HEADER_BYTES || total > m->image_size || offset < REINIT_CORE_HEADER_BYTES || (offset & 3) ||
++      offset > total - sizeof(step) || o->read(o->ctx, m->image_address + offset, &step, sizeof(step)))
++    return ~0ULL;
++  return step;
++}
++
++static int reinit_fini_active(const reinit_ops_t *o, const reinit_env_t *e, phase2_router_global_t *g, phase3_module_state_t *m)
++{
++  for (unsigned call = 1;; ++call) {
++    reinit_fini_result_t fini;
++    int issued;
++    memset(&fini, 0, sizeof(fini));
++    if (phase3_module_transition(m, PHASE3_MODULE_ACTIVE, PHASE3_MODULE_FINALIZING) ||
++        reinit_put(o, e->module_address, m, sizeof(*m))) {
++      m->state = PHASE3_MODULE_ACTIVE;      /* best effort; nothing has been called */
++      (void)reinit_put(o, e->module_address, m, sizeof(*m));
++      return REINIT_STATE_FAILED;
++    }
++    o->mark(o->ctx, "reinit-fini-before", m->init_calls, m->hello_calls);
++    issued = !o->call_fini(o->ctx, &fini) && fini.entered;
++    o->mark(o->ctx, "reinit-fini-after", fini.rax, fini.rdx);
++    if (issued && !fini.carry && fini.rax == PHASE3_FINI_RESULT)
++      return REINIT_OK;
++    if (issued && !(fini.carry && fini.rax == PHASE3_EBUSY)) {
++      reinit_quarantine(o, e, g, m, "reinit-fini-ambiguous");
++      return REINIT_FINI_AMBIGUOUS;
++    }
++    /* EBUSY, or the module never saw the call: it keeps running, the image stays pinned. */
++    if (phase3_module_transition(m, PHASE3_MODULE_FINALIZING, PHASE3_MODULE_ACTIVE) ||
++        reinit_put(o, e->module_address, m, sizeof(*m))) {
++      reinit_quarantine(o, e, g, m, "reinit-fini-revert-failed");
++      return REINIT_FINI_AMBIGUOUS;
++    }
++    if (!issued)
++      return REINIT_FINI_REFUSED;
++    o->mark(o->ctx, "reinit-fini-busy", call, reinit_core_fini_step(o, m));
++    if (call >= REINIT_FINI_TRIES) {
++      o->mark(o->ctx, "reinit-fini-gave-up", call, 0);
++      return REINIT_FINI_REFUSED;
++    }
++    o->mark(o->ctx, "reinit-fini-wait", call, REINIT_FINI_TRIES);
++    o->pause_ms(o->ctx, REINIT_FINI_RETRY_PAUSE_MS);
++  }
++}
++
+ static int reinit_run(const reinit_ops_t *o, const reinit_env_t *e)
+ {
+   phase2_router_global_t g;
+@@ -201,32 +268,9 @@
+   }
+ 
+   if (m.state == PHASE3_MODULE_ACTIVE) {
+-    reinit_fini_result_t fini;
+-    int issued, accepted;
+-    memset(&fini, 0, sizeof(fini));
+-    if (phase3_module_transition(&m, PHASE3_MODULE_ACTIVE, PHASE3_MODULE_FINALIZING) ||
+-        reinit_put(o, e->module_address, &m, sizeof(m))) {
+-      m.state = PHASE3_MODULE_ACTIVE;       /* best effort; nothing has been called */
+-      (void)reinit_put(o, e->module_address, &m, sizeof(m));
+-      return REINIT_STATE_FAILED;
+-    }
+-    o->mark(o->ctx, "reinit-fini-before", m.init_calls, m.hello_calls);
+-    issued = !o->call_fini(o->ctx, &fini) && fini.entered;
+-    o->mark(o->ctx, "reinit-fini-after", fini.rax, fini.rdx);
+-    accepted = issued && !fini.carry && fini.rax == PHASE3_FINI_RESULT;
+-    if (!accepted) {
+-      if (!issued || (fini.carry && fini.rax == PHASE3_EBUSY)) {
+-        /* Module reported "nothing changed" or never saw the call: it keeps running, image stays pinned. */
+-        if (phase3_module_transition(&m, PHASE3_MODULE_FINALIZING, PHASE3_MODULE_ACTIVE) ||
+-            reinit_put(o, e->module_address, &m, sizeof(m))) {
+-          reinit_quarantine(o, e, &g, &m, "reinit-fini-revert-failed");
+-          return REINIT_FINI_AMBIGUOUS;
+-        }
+-        return REINIT_FINI_REFUSED;
+-      }
+-      reinit_quarantine(o, e, &g, &m, "reinit-fini-ambiguous");
+-      return REINIT_FINI_AMBIGUOUS;
+-    }
++    const int status = reinit_fini_active(o, e, &g, &m);
++    if (status)
++      return status;
+   }
+   if (m.state == PHASE3_MODULE_FINALIZING || m.state == PHASE3_MODULE_PREPARED) {
+     /* Entries first (nothing new can reach router/module), then the counters. */
+@@ -333,30 +377,9 @@
+       }
+   }
+   if (m.state == PHASE3_MODULE_ACTIVE) {
+-    reinit_fini_result_t fini;
+-    int issued, accepted;
+-    memset(&fini, 0, sizeof(fini));
+-    if (phase3_module_transition(&m, PHASE3_MODULE_ACTIVE, PHASE3_MODULE_FINALIZING) ||
+-        reinit_put(o, e->module_address, &m, sizeof(m))) {
+-      m.state = PHASE3_MODULE_ACTIVE;
+-      (void)reinit_put(o, e->module_address, &m, sizeof(m));
+-      return REINIT_STATE_FAILED;
+-    }
+-    o->mark(o->ctx, "reinit-fini-before", m.init_calls, m.hello_calls);
+-    issued = !o->call_fini(o->ctx, &fini) && fini.entered;
+-    o->mark(o->ctx, "reinit-fini-after", fini.rax, fini.rdx);
+-    accepted = issued && !fini.carry && fini.rax == PHASE3_FINI_RESULT;
+-    if (!accepted) {
+-      if (!issued || (fini.carry && fini.rax == PHASE3_EBUSY)) {
+-        if (phase3_module_transition(&m, PHASE3_MODULE_FINALIZING, PHASE3_MODULE_ACTIVE) || reinit_put(o, e->module_address, &m, sizeof(m))) {
+-          reinit_quarantine(o, e, &g, &m, "reinit-fini-revert-failed");
+-          return REINIT_FINI_AMBIGUOUS;
+-        }
+-        return REINIT_FINI_REFUSED;
+-      }
+-      reinit_quarantine(o, e, &g, &m, "reinit-fini-ambiguous");
+-      return REINIT_FINI_AMBIGUOUS;
+-    }
++    const int status = reinit_fini_active(o, e, &g, &m);
++    if (status)
++      return status;
+   }
+   if (m.state == PHASE3_MODULE_FINALIZING || m.state == PHASE3_MODULE_PREPARED) {
+     if (reinit_drain(o, e)) {

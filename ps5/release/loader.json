@@ -5,7 +5,7 @@
     "92-sync-pmap-arg", "93-bootstrap-harden", "94-prev-ring", "95-unquarantine",
     "96-dead-attachment", "97-sync-before-marker", "98-core-stage3",
     "99-session-syscall", "99h-reinit-hold", "99y-temp-route-trace",
-    "99z-fresh-path-acks", "99zs-reinit-soft", "99zt-reinit-auto",
+    "99z-fresh-path-acks", "99zs-reinit-soft", "99zsr-fini-retry", "99zt-reinit-auto",
     "99zz-local-sync", "99zzz-layout-pad", "99zzzz-layout-reload",
     "9a-drop-dead-kdlsym", "9b-fw-table", "9c-xom-guard"
   ],

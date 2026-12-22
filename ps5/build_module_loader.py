@@ -51,6 +51,7 @@ PATCH_FILES = {
     '92-sync-pmap-arg': 'standalone-92-sync-pmap-arg.patch',
     '99h-reinit-hold': 'standalone-99h-reinit-hold.patch',          # applies AFTER 99y (same file)
     '99zs-reinit-soft': 'standalone-99zs-reinit-soft.patch',        # sorts after 99y/99z, before 99zz
+    '99zsr-fini-retry': 'standalone-99zsr-fini-retry.patch',        # after 99zs (both FINI call sites), needs 60-reinit
     '99zt-reinit-auto': 'standalone-99zt-reinit-auto.patch',    # reads core booted before HOLD; SOFT follows
     '99zzz-layout-pad': 'standalone-99zzz-layout-pad.patch',        # after 99zz (it edits the gate 99zz adds)
     '99zzzz-layout-reload': 'standalone-99zzzz-layout-reload.patch',  # after local-sync and layout-pad
@@ -333,6 +334,8 @@ def build(args):
             raise SystemExit(f'9c-xom-guard needs {sorted(missing)}')
     if '80-session-loop' in patch_names and '70-session-mode' not in patch_names:
         raise SystemExit('80-session-loop needs 70-session-mode')
+    if '99zsr-fini-retry' in patch_names and '60-reinit' not in patch_names:
+        raise SystemExit('99zsr-fini-retry needs 60-reinit')
     if 'PHASE3_SESSION_MODE' in {k.split('=')[0] for k in knobs}:
         banned = {k for k in knobs if k.split('=')[0] in ('PHASE3_IFACE_MODE', 'PHASE3_CORE_STAGE')}
         if banned:
