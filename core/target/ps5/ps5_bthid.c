@@ -73,6 +73,7 @@ static const struct ps5_bthid_env *g_env;
 static struct ps5_bthid_env g_fw_env;
 static struct pad g_pad[LKL_RAWHID_SLOTS];
 static struct seen g_seen[BT_DEVICES];
+static struct { lkl_u64 addr, what; } g_listed[BT_DEVICES];     /* each listed device as last logged, Sony's own included */
 static lkl_u64 g_last_scan;
 static int g_scanned;
 static struct { lkl_u32 slot, len, have; lkl_u8 type, data[LKL_RAWHID_REPORT_MAX]; } g_out;
@@ -119,8 +120,11 @@ void ps5_bthid_set_env(const struct ps5_bthid_env *env)
     g_env = env;
     for (i = 0; i < LKL_RAWHID_SLOTS; i++)
         g_pad[i] = (struct pad){ 0 };
-    for (i = 0; i < BT_DEVICES; i++)
+    for (i = 0; i < BT_DEVICES; i++) {
         g_seen[i] = (struct seen){ 0 };
+        g_listed[i].addr = 0;
+        g_listed[i].what = 0;
+    }
     g_scanned = 0;
     g_out.have = 0;
 }
@@ -381,6 +385,17 @@ static void scan(lkl_u64 now)
         struct pad *p;
         unsigned state;
 
+        if (addr != 0) {                /* one line per change of any listed device: its ids, flags and connection state */
+            const unsigned flags = (unsigned)rd(rec + l->rec_flags, sizeof(lkl_u32));
+            const unsigned st = (unsigned)g_env->conn_state(addr);
+            const lkl_u64 what = (lkl_u64)vendor << 48 | (lkl_u64)product << 32 | (lkl_u64)(flags & 0xffffffu) << 8 | (st & 0xffu);
+
+            if (g_listed[i].addr != addr || g_listed[i].what != what) {
+                g_listed[i].addr = addr;
+                g_listed[i].what = what;
+                lkl_printf("btdev: %04x %04x:%04x flags %x state %u\n", tail(addr), vendor, product, flags, st);
+            }
+        }
         if (addr == 0 || (rd(rec + l->rec_flags, sizeof(lkl_u32)) & l->hid_flag) == 0 || vendor == 0 || vendor == HID_VENDOR_SONY ||
             product == HID_PRODUCT_PSVR2_SENSE_L || product == HID_PRODUCT_PSVR2_SENSE_R)
             continue;                   /* Sony's own controllers are Sony's */

@@ -33,6 +33,10 @@ struct change { unsigned slot, product, cls; int wrote; };
 
 static const struct ps5_ds4_env *g_env;
 static struct ps5_ds4_env g_fw_env;
+/* What each slot of the table held when last logged, whoever's pad it is: one line per change, so a log shows whether a controller
+ * reached Sony's table at all, under which ids and with which class. */
+static struct { lkl_u64 ids; lkl_u32 cls; } g_census[SLOTS_MAX];
+static int g_census_said;
 static const void *g_seen[SLOTS_MAX];           /* the DualShock 4 entry last reported per slot */
 static const void *g_changed[SLOTS_MAX];        /* the entry whose class this core changed */
 static lkl_thread_t g_thread;
@@ -54,8 +58,12 @@ void ps5_ds4_set_env(const struct ps5_ds4_env *env)
         env = 0;
     }
     g_env = env;
-    for (i = 0; i < SLOTS_MAX; i++)
+    for (i = 0; i < SLOTS_MAX; i++) {
         g_seen[i] = g_changed[i] = 0;
+        g_census[i].ids = 0;
+        g_census[i].cls = 0;
+    }
+    g_census_said = 0;
 }
 
 void ps5_ds4_bind(const struct ps5_bases *b)
@@ -141,6 +149,48 @@ static unsigned scan(struct change *c)
     return n;
 }
 
+/* Log the table's changes.  Takes the HID lock itself. */
+static void census(void)
+{
+    struct { unsigned slot, vendor, product, cls; int used; } c[SLOTS_MAX];
+    unsigned i, n = 0;
+
+    g_env->hid_lock();
+    for (i = 0; i < g_env->slot_count; i++) {
+        const lkl_u8 *entry = g_env->slots[i];
+        lkl_u64 ids = 0;
+        lkl_u32 cls = 0;
+        unsigned vendor = 0, product = 0;
+
+        if (entry != 0 && plausible(entry)) {
+            vendor = *(const volatile lkl_u16 *)(entry + g_env->off_vendor);
+            product = *(const volatile lkl_u16 *)(entry + g_env->off_product);
+            cls = *(const volatile lkl_u32 *)(entry + g_env->off_class);
+            ids = 1ull << 32 | (lkl_u32)vendor << 16 | product;
+        }
+        if (ids != g_census[i].ids || cls != g_census[i].cls) {
+            g_census[i].ids = ids;
+            g_census[i].cls = cls;
+            c[n].slot = i;
+            c[n].vendor = vendor;
+            c[n].product = product;
+            c[n].cls = cls;
+            c[n++].used = ids != 0;
+        }
+    }
+    g_env->hid_unlock();
+    if (!g_census_said) {
+        g_census_said = 1;
+        lkl_printf("padtab: watching %u slots\n", g_env->slot_count);
+    }
+    for (i = 0; i < n; i++) {
+        if (c[i].used)
+            lkl_printf("padtab: slot %u %04x:%04x class %u\n", c[i].slot, c[i].vendor, c[i].product, c[i].cls);
+        else
+            lkl_printf("padtab: slot %u free\n", c[i].slot);
+    }
+}
+
 static void report(const struct change *c, unsigned n)
 {
     unsigned i;
@@ -160,6 +210,7 @@ void ps5_ds4_tick(void)
 
     if (g_env == 0)
         return;
+    census();                           /* what the kernel put there, before this file changes anything */
     g_env->hid_lock();
     n = scan(c);
     g_env->hid_unlock();
