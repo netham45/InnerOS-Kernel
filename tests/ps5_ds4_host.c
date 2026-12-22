@@ -31,7 +31,7 @@ int lkl_host_thread_join_bounded(lkl_thread_t t, lkl_u32 ms) { (void)t; (void)ms
 int lkl_host_wait_ms_teardown(lkl_u32 *addr, lkl_u32 val, lkl_u32 ms) { (void)addr; (void)val; (void)ms; return 0; }
 
 #define ENTRY 0x1a8
-struct entry { _Alignas(8) unsigned char b[ENTRY]; };
+struct entry { _Alignas(4) unsigned char b[ENTRY]; };
 
 static void *slots[16];
 static int held;
@@ -84,7 +84,16 @@ static unsigned cls(const struct entry *e)
 
 int main(void)
 {
-    struct entry ds4, ds4v2, dualsense, other, allowed, before;
+    /* Sony's entries are 4 mod 8, as in the live 10.60 captures (0xffff8dd85191581c). */
+    static struct { _Alignas(8) unsigned char skew[4]; struct entry e; } at[5];
+#define ds4 at[0].e
+#define ds4v2 at[1].e
+#define dualsense at[2].e
+#define other at[3].e
+#define allowed at[4].e
+    struct entry before;
+
+    assert(((uintptr_t)&ds4 & 7u) == 4);
 
     pad(&ds4, 0x054c, 0x05c4, 1);
     pad(&ds4v2, 0x054c, 0x09cc, 1);
@@ -112,6 +121,14 @@ int main(void)
     ps5_ds4_restore();
     assert(cls(&ds4) == 1 && cls(&ds4v2) == 2 && cls(&allowed) == 0);    /* only what is still there and was changed */
     assert(!held);
+
+    static _Alignas(8) unsigned char odd[ENTRY + 2];           /* not a 4-aligned address: left alone, the census says why */
+    pad(&ds4, 0x054c, 0x05c4, 1);
+    memcpy(odd + 2, ds4.b, ENTRY);
+    slots[5] = odd + 2;
+    ps5_ds4_tick();
+    assert(odd[2 + 0xa4] == 1);
+    slots[5] = NULL;
 
     struct ps5_ds4_env bad = model;                             /* the two class stores disagree: off */
     bad.off_class_gated = 0xa8;

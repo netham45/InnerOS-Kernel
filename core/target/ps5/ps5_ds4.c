@@ -100,13 +100,15 @@ void ps5_ds4_bind(const struct ps5_bases *b)
     ps5_ds4_set_env(&g_fw_env);
 }
 
-/* A table pointer this file may read through: in the kernel's half of the address space and aligned.  (Host test: any aligned pointer.) */
+/* A table pointer this file may read through: in the kernel's half of the address space, and aligned for the 32-bit class field.  Sony's
+ * allocator puts these entries at addresses that are 4 mod 8 (live 10.60 captures), so nothing stronger may be asked.  (Host test: any
+ * address.) */
 static int plausible(const lkl_u8 *entry)
 {
 #ifdef PS5_DS4_HOST
-    return ((lkl_u64)entry & 7u) == 0;
+    return ((lkl_u64)entry & 3u) == 0;
 #else
-    return ((lkl_u64)entry & 7u) == 0 && (lkl_u64)entry >> 47 == ~0ull >> 47;
+    return ((lkl_u64)entry & 3u) == 0 && (lkl_u64)entry >> 47 == ~0ull >> 47;
 #endif
 }
 
@@ -152,7 +154,7 @@ static unsigned scan(struct change *c)
 /* Log the table's changes.  Takes the HID lock itself. */
 static void census(void)
 {
-    struct { unsigned slot, vendor, product, cls; int used; } c[SLOTS_MAX];
+    struct { unsigned slot, vendor, product, cls; int used; lkl_u64 rejected; } c[SLOTS_MAX];
     unsigned i, n = 0;
 
     g_env->hid_lock();
@@ -161,12 +163,16 @@ static void census(void)
         lkl_u64 ids = 0;
         lkl_u32 cls = 0;
         unsigned vendor = 0, product = 0;
+        lkl_u64 rejected = 0;
 
         if (entry != 0 && plausible(entry)) {
             vendor = *(const volatile lkl_u16 *)(entry + g_env->off_vendor);
             product = *(const volatile lkl_u16 *)(entry + g_env->off_product);
             cls = *(const volatile lkl_u32 *)(entry + g_env->off_class);
             ids = 1ull << 32 | (lkl_u32)vendor << 16 | product;
+        } else if (entry != 0) {
+            rejected = (lkl_u64)entry;          /* never skipped in silence: said once per address */
+            ids = rejected;
         }
         if (ids != g_census[i].ids || cls != g_census[i].cls) {
             g_census[i].ids = ids;
@@ -175,6 +181,7 @@ static void census(void)
             c[n].vendor = vendor;
             c[n].product = product;
             c[n].cls = cls;
+            c[n].rejected = rejected;
             c[n++].used = ids != 0;
         }
     }
@@ -184,7 +191,9 @@ static void census(void)
         lkl_printf("padtab: watching %u slots\n", g_env->slot_count);
     }
     for (i = 0; i < n; i++) {
-        if (c[i].used)
+        if (c[i].rejected)
+            lkl_printf("padtab: slot %u entry %llx skipped: not an aligned kernel address\n", c[i].slot, (unsigned long long)c[i].rejected);
+        else if (c[i].used)
             lkl_printf("padtab: slot %u %04x:%04x class %u\n", c[i].slot, c[i].vendor, c[i].product, c[i].cls);
         else
             lkl_printf("padtab: slot %u free\n", c[i].slot);
