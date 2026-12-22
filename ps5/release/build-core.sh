@@ -15,7 +15,7 @@ have=$(git -C "$src" rev-parse HEAD)
 [ "$have" = "$want" ] || { echo "LKL source $src is at $have, kernel/.upstream wants $want" >&2; exit 2; }
 exec make "${2:-core-blob}" PRIVATE= CORE_LKL_SOURCE="$src" CORE_JOBS="${CORE_JOBS:-8}" CORE_CC=gcc CORE_LD=ld CORE_OBJCOPY=objcopy \
   LKL_TARGET="$LKL_TARGET" PS5_CORE_STAGES="$PS5_CORE_STAGES" CORE_SMP="$CORE_SMP" \
-  LKL_CORE_TEST="$LKL_CORE_TEST" CORE_CONTAINERS="$CORE_CONTAINERS" \
+  LKL_CORE_TEST="$LKL_CORE_TEST" CORE_CONTAINERS="$CORE_CONTAINERS" CORE_USBIP="$CORE_USBIP" \
   CORE_OBJDUMP=objdump CORE_CONTAINER_IMAGE="${CORE_CONTAINER_IMAGE:-localhost/lklfb-ps5-build:latest}" \
   CORE_DIAG="$CORE_DIAG" KCFLAGS="$KCFLAGS" CORE_KERNEL_CACHE="${CORE_KERNEL_CACHE:-$HOME/.cache/lkl-core/kernel-v1}" CORE_KERNEL_CACHE_GB="${CORE_KERNEL_CACHE_GB:-12}" \
   CORE_BUILD="build/$1" PS5_EXTRA_CFLAGS="$PS5_EXTRA_CFLAGS"
