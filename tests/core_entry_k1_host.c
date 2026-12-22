@@ -547,9 +547,11 @@ int lkl_dev_input_post(lkl_u32 kind, const struct lkl_input_event *ev, lkl_u32 n
 }
 static lkl_u32 m_pad_kind, m_pad_calls;
 static int m_pad_present;
-int lkl_dev_pad_present(lkl_u32 kind, int present)
+static char m_pad_name[LKL_INPUT_PAD_NAME_MAX];
+int lkl_dev_pad_present(lkl_u32 kind, int present, const char *name)
 {
     m_pad_calls++; m_pad_kind = kind; m_pad_present = present;
+    memcpy(m_pad_name, name, sizeof(m_pad_name));
     return 0;
 }
 int lkl_dev_pad_rumble(struct lkl_input_rumble out[LKL_INPUT_GAMEPADS])
@@ -2280,8 +2282,10 @@ static void test_bridge_input_op(void)
       a.action = LKL_BRIDGE_A_PAD_PRESENT; a.input_kind = LKL_INPUT_GAMEPAD_4;
       a.input_n = 2; CHECK_EQ(ctlk(LKL_CTL_BRIDGE, &a), LKL_EINVAL);
       CHECK_EQ(m_pad_calls, calls0);
+      memcpy(a.pad_name, "DualSense Wireless Controller", sizeof("DualSense Wireless Controller"));
       a.input_n = 1; CHECK_EQ(ctlk(LKL_CTL_BRIDGE, &a), 0);
       CHECK_EQ(m_pad_calls, calls0 + 1); CHECK_EQ(m_pad_kind, LKL_INPUT_GAMEPAD_4); CHECK_EQ(m_pad_present, 1);
+      CHECK_EQ(strcmp(m_pad_name, "DualSense Wireless Controller"), 0);
       a.input_n = 0; CHECK_EQ(ctlk(LKL_CTL_BRIDGE, &a), 0);
       CHECK_EQ(m_pad_calls, calls0 + 2); CHECK_EQ(m_pad_present, 0); }
     a.action = LKL_BRIDGE_A_PAD_RUMBLE;

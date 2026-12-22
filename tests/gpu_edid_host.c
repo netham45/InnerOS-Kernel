@@ -37,7 +37,7 @@ static void check_mode(u32 w, u32 h)
     u32 sum = 0, i, vt, ht;
     double hz;
 
-    gpu_edid_build(e, w, h);
+    gpu_edid_build(e, w, h, NULL);
     for (i = 0; i < 128; i++) sum += e[i];
     CHECK((sum & 255u) == 0);                                                   /* checksum */
     CHECK(e[0] == 0 && e[1] == 0xff && e[6] == 0xff && e[7] == 0 && e[18] == 1 && e[19] == 4);
@@ -67,7 +67,7 @@ static void check_mode(u32 w, u32 h)
     CHECK(e[90 + 3] == 0xfd && e[90 + 5] == 24 && e[90 + 6] == 75 && e[90 + 7] == 20 && e[90 + 8] == 160 && e[90 + 10] == 0);
     CHECK((u32)e[90 + 9] * 10000u >= t.clk_khz);
     CHECK((double)t.clk_khz * 1000.0 / ht / 1000.0 <= 160.0 && (double)t.clk_khz * 1000.0 / ht / 1000.0 >= 20.0);   /* the line rate is inside the limits */
-    CHECK(memcmp(&e[108 + 5], "InnerOS Panel", 13) == 0 && e[108 + 3] == 0xfc);
+    CHECK(memcmp(&e[108 + 5], "InnerOS\n     ", 13) == 0 && e[108 + 3] == 0xfc);
     /* standard timings: (hres/8 - 31, aspect << 6 | (hz - 60)) */
     for (i = 0; i < 8; i++) {
         u32 hres = ((u32)e[38 + 2 * i] + 31u) * 8u;
@@ -87,16 +87,32 @@ int main(void)
     for (i = 0; i < sizeof(modes) / sizeof(modes[0]); i++)
         if ((u64)modes[i][0] * modes[i][1] <= 3840ull * 2160ull)
             check_mode(modes[i][0], modes[i][1]);
-    gpu_edid_build(a, 32, 32);                                                  /* the smallest legal scanout: still a valid block */
+    gpu_edid_build(a, 32, 32, NULL);                                            /* the smallest legal scanout: still a valid block */
     { u32 s = 0, k; for (k = 0; k < 128; k++) s += a[k]; CHECK((s & 255u) == 0 && a[54 + 2] == 32); }
     /* a pure function of the mode */
-    gpu_edid_build(a, 1920, 1080);
-    gpu_edid_build(b, 1920, 1080);
+    gpu_edid_build(a, 1920, 1080, NULL);
+    gpu_edid_build(b, 1920, 1080, "");
     CHECK(memcmp(a, b, 128) == 0);
-    gpu_edid_build(b, 1280, 720);
+    gpu_edid_build(b, 1280, 720, NULL);
     CHECK(memcmp(a, b, 128) != 0);
+    /* a real display's identity: its manufacturer, product and name; every other byte but the checksum is ours */
+    gpu_edid_build(b, 1920, 1080, "SNY:82d9:SONY TV  *30 and more");
+    CHECK(b[8] == 0x4d && b[9] == 0xd9 && b[10] == 0xd9 && b[11] == 0x82);
+    CHECK(b[108 + 3] == 0xfc && memcmp(&b[108 + 5], "SONY TV  *30 ", 13) == 0);
+    CHECK(memcmp(a, b, 8) == 0 && memcmp(&a[12], &b[12], 108 + 5 - 12) == 0 && a[126] == b[126]);
+    { u32 s = 0, k; for (k = 0; k < 128; k++) s += b[k]; CHECK((s & 255u) == 0); }
+    /* anything that is not "PPP:XXXX:name" is our own identity */
+    {
+        static const char *const bad[] = { "SNY", "sny:82d9:TV", "SNY:82g9:TV", "SNY:82d9:", "PS5 VideoOut 1920x1080 60.000 Hz" };
+
+        for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            gpu_edid_build(b, 1920, 1080, bad[i]);
+            CHECK(memcmp(a, b, 128) == 0);
+        }
+    }
+    CHECK(a[8] == 0x31 && a[9] == 0x6c && a[10] == 1 && a[11] == 0);
     /* the exact well-known timing of 1920x1080 CVT-RB: htotal 2080, vtotal 1111, 138.5 MHz */
-    gpu_edid_build(a, 1920, 1080);
+    gpu_edid_build(a, 1920, 1080, NULL);
     CHECK(a[54] == 0x1a && a[55] == 0x36 && a[56] == 0x80 && a[57] == 160 && a[58] == 0x70 && a[59] == 0x38 && a[60] == 31 && a[61] == 0x40);
     if (fails)
         return 1;

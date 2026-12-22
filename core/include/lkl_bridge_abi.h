@@ -21,7 +21,7 @@
 #define LKL_BRIDGE_A_STATS   3u   /* out: stats */
 #define LKL_BRIDGE_A_DISPLAY 4u   /* the virtio-gpu scanout's headless display: display_connected (0 unplug / 1 plug), display_w/h (0 = keep the mode); lkl_dev_gpu_display */
 #define LKL_BRIDGE_A_INPUT   5u   /* post input_n events (followed by one EV_SYN SYN_REPORT) to the virtio-input device input_kind: lkl_dev_input_post */
-#define LKL_BRIDGE_A_PAD_PRESENT 6u /* set physical presence: input_kind = controller, input_n = 0 (unplug) or 1 (plug) */
+#define LKL_BRIDGE_A_PAD_PRESENT 6u /* set physical presence: input_kind = controller, input_n = 0 (unplug) or 1 (plug); on a plug, pad_name is the controller's model name ("" = unknown) */
 #define LKL_BRIDGE_A_PAD_RUMBLE  7u /* out: rumble[0..3], in player order; disconnected controllers return zero */
 
 #define LKL_BRIDGE_KIND_STREAM_ABI 1u
@@ -131,6 +131,7 @@ static inline int lkl_input_is_gamepad(lkl_u32 kind)
 }
 
 #define LKL_INPUT_BATCH_MAX 8
+#define LKL_INPUT_PAD_NAME_MAX 64       /* including the NUL */
 struct lkl_input_event {
     lkl_u16 type, code;
     lkl_s32 value;
@@ -159,6 +160,7 @@ struct lkl_ctl_bridge_args {
     union {
         struct lkl_input_event input[LKL_INPUT_BATCH_MAX];
         struct lkl_input_rumble rumble[LKL_INPUT_GAMEPADS];
+        char pad_name[LKL_INPUT_PAD_NAME_MAX];  /* PAD_PRESENT: the guest's device name; shares the event storage, so the struct's size is unchanged */
     };
     lkl_u64 gpu_handshake_refused;           /* server accepted then closed a GPU context's handshake; distinguish resource refusal from absent device */
 };

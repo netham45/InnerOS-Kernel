@@ -548,7 +548,7 @@ wl_setup(struct gpu_dev *g, struct wl_pres *w)
     if (e == 0 && w->gname[GL_SEAT] != 0)
         e = wl_bind(w, t, w->gname[GL_SEAT], "wl_seat", min_u32(w->gver[GL_SEAT], 5), WK_SEAT, &w->id_seat);
     if (e == 0 && w->gname[GL_OUTPUT] != 0)
-        e = wl_bind(w, t, w->gname[GL_OUTPUT], "wl_output", min_u32(w->gver[GL_OUTPUT], 3), WK_OUTPUT, &w->id_output);
+        e = wl_bind(w, t, w->gname[GL_OUTPUT], "wl_output", min_u32(w->gver[GL_OUTPUT], 4), WK_OUTPUT, &w->id_output);
     if (e == 0 && w->gname[GL_ZC] != 0 && __atomic_load_n(&gpu_zc_present, __ATOMIC_RELAXED)) {
         if (w->gver[GL_ZC] < 2) e = GB_EPROTO;     /* the vblank clock is mandatory for this presenter */
         else e = wl_bind(w, t, w->gname[GL_ZC], "ps5_zc_scanout", 2, WK_ZC_MGR, &w->id_zc_mgr);
@@ -1069,6 +1069,18 @@ wl_event(struct gpu_dev *g, struct wl_pres *w, u32 obj, u32 op, struct wl_rd *r)
             return GB_ECONNRESET;                   /* close: the window was closed, the display is gone */
         return 0;                                   /* configure_bounds, wm_capabilities */
     case WK_OUTPUT:
+        if (op == 5) {                              /* description(string), wl_output 4: our compositor names the real display "monitor:PPP:XXXX:name" */
+            u32 len = 0, i = 0;
+            const char *s = rd_str(r, &len);
+
+            if (r->err)
+                return GB_EPROTO;
+            if (len > 8 && streq(s, "monitor:", 8))
+                for (; i + 8 < len && i + 1 < sizeof(g->sc.monitor); i++)
+                    g->sc.monitor[i] = s[8 + i];
+            g->sc.monitor[i] = 0;
+            return 0;
+        }
         if (op == 1) {                              /* mode(flags, width, height, refresh) */
             u32 fl = rd32(r), mw = rd32(r), mh = rd32(r);
 

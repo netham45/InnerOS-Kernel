@@ -2734,7 +2734,7 @@ int lkl_core_bridge(void *td, void *arg, unsigned cf)
         if (a.input_n > 1)
             e = LKL_EINVAL;
         else
-            e = lkl_ld32(&lkl_keep.state) == LKL_STATE_RUNNING ? lkl_dev_pad_present(a.input_kind, a.input_n) : LKL_ENXIO;
+            e = lkl_ld32(&lkl_keep.state) == LKL_STATE_RUNNING ? lkl_dev_pad_present(a.input_kind, a.input_n, a.pad_name) : LKL_ENXIO;
     } else if (a.action == LKL_BRIDGE_A_PAD_RUMBLE) {
         e = lkl_ld32(&lkl_keep.state) == LKL_STATE_RUNNING ? lkl_dev_pad_rumble(a.rumble) : LKL_ENXIO;
     } else {

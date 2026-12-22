@@ -81,6 +81,7 @@ struct in_dev {
     int draining;
     int resync;                     /* a batch was dropped: SYN_DROPPED first */
     u16 generation, sent_generation;
+    char pad_name[LKL_INPUT_PAD_NAME_MAX];      /* gamepads: the model plugged in now, "" = unknown */
     struct lkl_input_rumble rumble;
     u64 posted, delivered, dropped; /* events */
     u64 bufs_in;                    /* eventq buffers the guest handed over (a driver that never fills its queue has none) */
@@ -123,15 +124,12 @@ static u32
 in_answer(const struct in_dev *in, u8 select, u8 sub, u8 *out)
 {
     u32 n = 0, i;
-    static const char *const names[] = {
-        "InnerOS Keyboard", "InnerOS Tablet", "InnerOS Touchpad", "InnerOS Controller 1",
-        "InnerOS Mouse", "InnerOS Controller 2", "InnerOS Controller 3", "InnerOS Controller 4"
-    };
+    static const char *const names[] = { "InnerOS Keyboard", "InnerOS Tablet", "InnerOS Touchpad", NULL, "InnerOS Mouse" };
     int pad = lkl_input_is_gamepad(in->kind);
     dev_memset(out, 0, IN_UNION_MAX);
     switch (select) {
     case VIN_CFG_ID_NAME: {
-        const char *s = names[in->kind];
+        const char *s = !pad ? names[in->kind] : in->pad_name[0] != 0 ? in->pad_name : "InnerOS Controller";
 
         while (s[n] != '\0') {
             out[n] = (u8)s[n];
@@ -565,9 +563,10 @@ lkl_dev_input_post(lkl_u32 kind, const struct lkl_input_event *ev, lkl_u32 n)
 }
 
 int
-lkl_dev_pad_present(lkl_u32 kind, int present)
+lkl_dev_pad_present(lkl_u32 kind, int present, const char *name)
 {
     struct in_dev *in;
+    u32 i = 0;
 
     if (!lkl_input_is_gamepad(kind) || (present != 0 && present != 1))
         return LKL_EINVAL;
@@ -576,6 +575,11 @@ lkl_dev_pad_present(lkl_u32 kind, int present)
         return LKL_ENXIO;
     lkl_host_hlock_lock(in->lock);
     if ((in->generation & 1) != present) {
+        if (present) {                          /* the guest reads the name when it registers this generation */
+            for (; name != NULL && i < LKL_INPUT_PAD_NAME_MAX - 1 && name[i] != 0; i++)
+                in->pad_name[i] = name[i];
+            in->pad_name[i] = 0;
+        }
         in->generation++;
         in->rd = in->wr;             /* discard stale reports; the next event is the new lifecycle marker */
         in->resync = 0;

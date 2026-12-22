@@ -138,7 +138,8 @@ int  lkl_dev_gpu_display(int connected, lkl_u32 w, lkl_u32 h);
 int  lkl_dev_input_add(lkl_u32 kind, int *id_out);
 int  lkl_dev_input_post(lkl_u32 kind, const struct lkl_input_event *ev, lkl_u32 n);
 /* Managed gamepads have permanent transports but are published in the guest only while present. */
-int  lkl_dev_pad_present(lkl_u32 kind, int present);
+/* `name` (read on a plug, at most LKL_INPUT_PAD_NAME_MAX - 1 bytes, NULL or "" = "InnerOS Controller") is the name the guest's device gets. */
+int  lkl_dev_pad_present(lkl_u32 kind, int present, const char *name);
 int  lkl_dev_pad_rumble(struct lkl_input_rumble out[LKL_INPUT_GAMEPADS]);
 
 #define LKL_SND_F_REQUIRE_SERVER 0x1u   /* lkl_dev_snd_add fails when the PulseAudio server cannot be reached (default: add succeeds, the connection is made at the first PCM prepare) */

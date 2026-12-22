@@ -269,8 +269,11 @@ static void test_input_gamepads(void)
     unsigned i, j;
 
     in_up();
-    CHECK(lkl_dev_pad_present(LKL_INPUT_MOUSE, 1) == LKL_EINVAL);
-    CHECK(lkl_dev_pad_present(LKL_INPUT_GAMEPAD, 1) == LKL_ENXIO);
+    CHECK(lkl_dev_pad_present(LKL_INPUT_MOUSE, 1, NULL) == LKL_EINVAL);
+    CHECK(lkl_dev_pad_present(LKL_INPUT_GAMEPAD, 1, NULL) == LKL_ENXIO);
+    /* per slot: the model the presenter names, or nothing / "" for a controller it cannot tell */
+    static const char *const given[LKL_INPUT_GAMEPADS] = { "DualSense Wireless Controller", "DualShock 4 Wireless Controller", NULL, "" };
+    static const char *const shown[LKL_INPUT_GAMEPADS] = { "DualSense Wireless Controller", "DualShock 4 Wireless Controller", "InnerOS Controller", "InnerOS Controller" };
     CHECK(lkl_dev_pad_rumble(rumble) == LKL_ENXIO);
     for (i = 0; i < LKL_INPUT_GAMEPADS; i++) {
         int id = -1;
@@ -278,19 +281,17 @@ static void test_input_gamepads(void)
 
         CHECK(lkl_dev_input_add(kind, &id) == 0 && id == (int)i + 2);
         CHECK(lkl_dev_input_post(kind, &event, 1) == LKL_ENXIO);
-        CHECK(lkl_dev_pad_present(kind, 1) == 0);
+        CHECK(lkl_dev_pad_present(kind, 1, given[i]) == 0);
         event.code = 0x130 + i;
         CHECK(lkl_dev_input_post(kind, &event, 1) == 0);
     }
     for (i = 0; i < LKL_INPUT_GAMEPADS; i++) {
-        char name[32];
         u8 buf[128];
         unsigned len;
 
-        snprintf(name, sizeof(name), "InnerOS Controller %u", i + 1);
         in_drv_init(in_mmio_nth(i + 2));
         len = in_query(1, 0, buf);
-        CHECK(len == strlen(name) && memcmp(buf, name, len) == 0);
+        CHECK(len == strlen(shown[i]) && memcmp(buf, shown[i], len) == 0);
         CHECK(in_query(0x80, 0, buf) == 1);
         len = in_query(0x11, 0x15, buf);
         CHECK(len == 11 && bit(buf, len, 0x50));
@@ -308,14 +309,20 @@ static void test_input_gamepads(void)
     /* Pad four is still selected. Unplug while an event is pending: old
      * data is discarded, the other three devices and their FF are intact. */
     CHECK(lkl_dev_input_post(LKL_INPUT_GAMEPAD_4, &event, 1) == 0);
-    CHECK(lkl_dev_pad_present(LKL_INPUT_GAMEPAD_4, 0) == 0);
+    CHECK(lkl_dev_pad_present(LKL_INPUT_GAMEPAD_4, 0, NULL) == 0);
     CHECK(lkl_dev_input_post(LKL_INPUT_GAMEPAD_4, &event, 1) == LKL_ENXIO);
     CHECK(lkl_dev_pad_rumble(rumble) == 0 && rumble[0].strong == 100 &&
           rumble[3].strong == 0 && rumble[3].weak == 0);
     in_bufs(guest + 2, 2);
     CHECK(in_got(guest + 2, &e, 2000) && e.type == 0xffff && e.code == 2 && e.value == 0);
     CHECK(!vq_done(QI_EVT, guest[3].head));
-    CHECK(lkl_dev_pad_present(LKL_INPUT_GAMEPAD_4, 1) == 0);
+    CHECK(lkl_dev_pad_present(LKL_INPUT_GAMEPAD_4, 1, "DualSense Edge Wireless Controller") == 0);
+    {   /* the replacement's name, not the unplugged controller's */
+        u8 buf[128];
+        unsigned len = in_query(1, 0, buf);
+
+        CHECK(len == strlen("DualSense Edge Wireless Controller") && memcmp(buf, "DualSense Edge Wireless Controller", len) == 0);
+    }
     CHECK(in_got(guest + 3, &e, 2000) && e.type == 0xffff && e.code == 3 && e.value == 1);
     in_rumble(1, 900, 901);  /* stale Linux file/effect cannot vibrate the replacement */
     CHECK(lkl_dev_pad_rumble(rumble) == 0 && rumble[3].strong == 0 && rumble[3].weak == 0);

@@ -8,7 +8,7 @@ Header: a new `lkl_bridge_abi.h` seal (the compositor restages against it).  Tes
 
 ## Controller slots
 
-The frontend and core must be built against the same `lkl_bridge_abi.h`. `LKL_BRIDGE_A_PAD_PRESENT` attaches or detaches an `InnerOS Controller 1`–`4` input device in Linux; the underlying virtio-MMIO slots stay in place. Each connected slot has its own evdev and joydev node. Player numbers are in the device names, not the `/dev/input/event*` or `js*` suffixes. An unplug ends that device's lifetime even if another controller immediately takes its slot.
+The frontend and core must be built against the same `lkl_bridge_abi.h`. `LKL_BRIDGE_A_PAD_PRESENT` attaches or detaches a gamepad input device in Linux, named after the controller the frontend reports (`pad_name`, for example `DualSense Wireless Controller`) or `InnerOS Controller` when it cannot tell; the underlying virtio-MMIO slots stay in place. Each connected slot has its own evdev and joydev node. Neither the device names nor the `/dev/input/event*` or `js*` suffixes carry the player number. An unplug ends that device's lifetime even if another controller immediately takes its slot.
 
 Gamepad reports share the usual input posting action. Linux `FF_RUMBLE` effects go back through each slot's status queue, and `LKL_BRIDGE_A_PAD_RUMBLE` reads the latest strong/weak levels for all four slots. Disconnect invalidates effects from the old device. Neither the touchpad nor the mouse is a gamepad.
 

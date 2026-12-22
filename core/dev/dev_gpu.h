@@ -894,6 +894,7 @@ struct gpu_scanout {
     u32 cfg_w, cfg_h, pace_ms;      /* the advertised mode (num_scanouts == 1 iff cfg_w != 0) and the test presenter's frame interval */
     u32 crc_on;                     /* LKL_GPU_F_SCANOUT_CRC: crc the presented frames */
     int connected;                  /* DISPLAY_INFO enabled */
+    char monitor[32];               /* the real display's EDID identity "PPP:XXXX:name" (dev_gpu_edid.inc), "" = unknown; set by the presenter before it connects */
     u32 bound;                      /* resource id bound by SET_SCANOUT, 0 = none */
     struct vgpu_rect r;             /* its rect inside the resource */
     u32 w, h;                       /* the buffers' size (== r.w, r.h while bound) */

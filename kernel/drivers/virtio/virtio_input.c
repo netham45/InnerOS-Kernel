@@ -279,6 +279,8 @@ static int virtinput_register_input(struct virtio_input *vi)
 		return -ENOMEM;
 	input_set_drvdata(vi->idev, vi);
 
+	/* A managed pad registers again after a replug: a shorter name must not keep the last one's tail. */
+	memset(vi->name, 0, sizeof(vi->name));
 	size = virtinput_cfg_select(vi, VIRTIO_INPUT_CFG_ID_NAME, 0);
 	virtio_cread_bytes(vi->vdev, offsetof(struct virtio_input_config,
 					      u.string),

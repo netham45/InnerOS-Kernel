@@ -36,6 +36,7 @@ static struct {
     /* behaviour (set by the tests) */
     u32 conf_w, conf_h;
     int frame_delay_ms, swallow_frames, split_writes, omit_wm_base, refuse_conn, vptr_mgr;   /* vptr_mgr: advertise zwlr_virtual_pointer_manager_v1 (global 6) */
+    const char *out_desc;               /* wl_output 4 description, NULL = none */
     /* the connection's state */
     u8 okind[512];
     u32 compositor_id, shm_id, wm_id, seat_id, output_id;
@@ -263,7 +264,7 @@ static void wm_handle(u32 obj, u32 op, const u8 *a, u32 n)
             if (w[0] < 512)
                 WM.okind[w[0]] = 0;
         } else if (op == 1) {                /* get_registry(id) */
-            static const struct { const char *i; u32 v; } g[] = { { "wl_compositor", 4 }, { "wl_shm", 1 }, { "xdg_wm_base", 3 }, { "wl_seat", 5 }, { "wl_output", 3 }, { "zwlr_virtual_pointer_manager_v1", 2 }, { "ps5_zc_scanout", 2 } };
+            static const struct { const char *i; u32 v; } g[] = { { "wl_compositor", 4 }, { "wl_shm", 1 }, { "xdg_wm_base", 3 }, { "wl_seat", 5 }, { "wl_output", 4 }, { "zwlr_virtual_pointer_manager_v1", 2 }, { "ps5_zc_scanout", 2 } };
             u32 i;
 
             r = wm_rec(k, obj, op);
@@ -314,6 +315,13 @@ static void wm_handle(u32 obj, u32 op, const u8 *a, u32 n)
             if (name == 5) {
                 WM.output_id = id;
                 wm_ev(id, 1, 4, 1, 1920, 1080, 60000);   /* mode: current, 1920x1080 */
+                if (WM.out_desc != NULL && ver >= 4) {
+                    struct wm_msg m;
+
+                    wmm_begin(&m, id, 5);        /* description */
+                    wmm_str(&m, WM.out_desc);
+                    wmm_send(&m, -1);
+                }
                 wm_ev(id, 2, 0, 0, 0, 0, 0);
             }
         }
@@ -1040,8 +1048,16 @@ static void test_wl_basic(void)
     srv_reset();
     CHECK(wm_start() == 0);
     gc.sc_w = 640; gc.sc_h = 480;
+    WM.out_desc = "monitor:SNY:82d9:SONY TV";
     CHECK(wl_up(&gc) == 0);
     CHECK(WM_WAIT(wl_connected(1024, 768), 5000));
+    {   /* the guest's EDID names the display the compositor reports */
+        u8 e[128];
+        u32 size = 0;
+
+        CHECK(edid_fetch(0, e, &size) == VR_EDID && e[8] == 0x4d && e[9] == 0xd9 && e[10] == 0xd9 && e[11] == 0x82 && memcmp(&e[108 + 5], "SONY TV\n", 8) == 0);
+    }
+    WM.out_desc = NULL;
     CHECK(wm_count(WMK_DISPLAY, 1) == 1 && wm_count(WMK_DISPLAY, 0) == 1);
     CHECK(wm_get(WMK_REGISTRY, 0, 0, &r) && r.a[0] == 1 && !strcmp(r.str, "wl_compositor"));
     CHECK(wm_count(WMK_COMPOSITOR, 0) == 1 && wm_count(WMK_WMBASE, 2) == 1);
@@ -1302,8 +1318,8 @@ static void input_query(u32 kind, u8 select, u8 sub, u8 want_size, const u8 *wan
 static void test_input_configs(void)
 {
     static const char *const names[] = {
-        "InnerOS Keyboard", "InnerOS Tablet", "InnerOS Touchpad", "InnerOS Controller 1", "InnerOS Mouse",
-        "InnerOS Controller 2", "InnerOS Controller 3", "InnerOS Controller 4"
+        "InnerOS Keyboard", "InnerOS Tablet", "InnerOS Touchpad", "InnerOS Controller", "InnerOS Mouse",
+        "InnerOS Controller", "InnerOS Controller", "InnerOS Controller"
     };
     static const u16 pad_keys[] = { 0x110, 0x14a, 0x145, 0x14d };
     static const u16 game_keys[] = {
