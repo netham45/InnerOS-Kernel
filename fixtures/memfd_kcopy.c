@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /* Guest gate: kernel copies into/out of MAP_SHARED hostshm memfd window pages.
+ * With a bridge socket argument (served by bridge_memfd_peer) the memfd is sent first: only a crossed memfd is a host object.
  * Build as a static x86-64 guest executable; one JSON line, exit 0 iff all
  * byte-exact checks and the concurrent shrink/copy complete without an error.
  * PUNCH_HOLE is optional on the FreeBSD object bridge (EOPNOTSUPP).
@@ -18,6 +19,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <linux/falloc.h>
 
@@ -91,7 +93,37 @@ static void *mutate_thread(void *unused)
     return NULL;
 }
 
-int main(void)
+static int peer_line(int s, const char *want)
+{
+    char l[32];
+    size_t n = 0;
+
+    while (n + 1 < sizeof(l) && read(s, l + n, 1) == 1 && l[n] != '\n') n++;
+    l[n] = 0;
+    return strcmp(l, want) ? -1 : 0;
+}
+
+/* Send the memfd to bridge_memfd_peer (scenario "keep"); the connection stays open until exit. */
+static int cross_memfd(const char *path)
+{
+    struct sockaddr_un un = { .sun_family = AF_UNIX };
+    char hdr[64], cb[CMSG_SPACE(sizeof(int))] = {0};
+    struct iovec iov = { hdr, 0 };
+    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = cb, .msg_controllen = sizeof(cb)};
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+
+    strncpy(un.sun_path, path, sizeof(un.sun_path) - 1);
+    if (connect(s, (struct sockaddr *)&un, sizeof(un)) || peer_line(s, "READY")) return -1;
+    iov.iov_len = (size_t)snprintf(hdr, sizeof(hdr), "MFD %u 0 keep\n", SIZE);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cm), &memfd, sizeof(int));
+    return sendmsg(s, &msg, 0) == (ssize_t)iov.iov_len ? peer_line(s, "OK1") : -1;
+}
+
+int main(int argc, char **argv)
 {
     int sv[2] = {-1, -1}, pipefd[2] = {-1, -1};
     pthread_t sender, mutator;
@@ -106,6 +138,7 @@ int main(void)
     if (memfd < 0 || ftruncate(memfd, SIZE)) { fail(errno); goto finish; }
     mapping = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, 0);
     if (mapping == MAP_FAILED) { mapping = NULL; fail(errno); goto finish; }
+    if (argc > 1 && cross_memfd(argv[1])) { fail(EPROTO); goto finish; }
     if (pipe(pipefd) || socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) { fail(errno); goto finish; }
 
     /* First access faults in a completely untouched 64 KiB chunk. */

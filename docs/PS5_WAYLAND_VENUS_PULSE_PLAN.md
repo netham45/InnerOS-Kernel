@@ -90,7 +90,7 @@ Revision 4 rulings, still in force:
 
 **Memory.**
 
-- Linux memfds take their pages from FreeBSD shm objects. They are non-executable (§3.8).
+- A Linux memfd is ordinary guest memory until it is sent to the server; its content then moves into a FreeBSD shm object, and it is non-executable from then on (§3.8).
 - Server-sent SHM descriptors become Linux files over the same pages.
 
 ### What stock distributions get (no Linux-side settings)
@@ -443,9 +443,13 @@ The alternatives are worse:
 
 - `kernel/mm/memfd.c` hook; objects and a sorted slot lookup in the core window code. Default on with any endpoint;
   kernel-side and invisible to distributions.
-- Every `memfd_create` without `MFD_HUGETLB`/`MFD_EXEC` gets an `SHM_ANON` object. **`MFD_EXEC`, hugetlb and any
-  allocation failure fall back to a stock Linux memfd.**
-- Chunks of 64 KiB, mapped lazily on first touch; the FreeBSD object size is chunk-rounded.
+- **A memfd gets its `SHM_ANON` object when it first crosses the bridge, not at `memfd_create`** (host pages are wired
+  memory of a small kernel pool; a browser makes hundreds of memfds it never sends). Until then it is a stock shmem
+  memfd in every respect. At the crossing the content is copied, existing shared mappings move to the object under
+  their users and seals stay. `MFD_EXEC` and hugetlb memfds never cross; a memfd with a private, executable or
+  userfaultfd mapping, or with pinned pages, stays stock and the server gets a pool shadow (below).
+- Chunks of 64 KiB, mapped lazily on first touch; the FreeBSD object size is chunk-rounded. A fault or a `read()`/`write()`
+  that finds no free host page sleeps in Linux and asks again, without holding a CPU.
 - Limits: a 1 GiB byte budget, 2048 objects and 8192 slots.
 - **Exec is refused.**
 - **Private mappings** (changed in B9; supersedes the earlier refusal):

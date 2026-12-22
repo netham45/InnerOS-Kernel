@@ -178,6 +178,8 @@ static int m_close(void *td, int fd)
     return close(fd) == 0 ? 0 : fb_errno(errno);
 }
 
+static int mock_slow_ms;                 /* test_async_call: the bridge thread's connect / send / receive sleep this long, as for host memory */
+static void mock_slow(void) { int ms = __atomic_load_n(&mock_slow_ms, __ATOMIC_ACQUIRE); if (ms) sleep_ms(ms); }
 static int m_connectat(void *td, int dirfd, int fd, void *sav)
 {
     const unsigned char *sa = sav;
@@ -185,6 +187,7 @@ static int m_connectat(void *td, int dirfd, int fd, void *sav)
     char name[104];
     int len = sa[0] - 2;
 
+    mock_slow();
     (void)td;
     if (sa[1] != 1 || dirfd < 1000 || dirfd >= 1064 || kdirs[dirfd - 1000][0] == 0 || len < 2 || len > 104)
         return 22;
@@ -204,6 +207,8 @@ static int m_sendit(void *td, int fd, void *mhv, int flags, void *ctl, int seg)
     ssize_t n;
 
     char cbuf[256];
+
+    mock_slow();
 
     if (seg != 1 || !(flags & 0x80) || !(flags & 0x20000))
         abort();                                           /* UIO_SYSSPACE, MSG_DONTWAIT|MSG_NOSIGNAL */
@@ -249,6 +254,8 @@ static int m_soreceive(void *sov, void **psa, void *uiov, void **mp0, void **ctl
     char cbuf[256];
     struct msghdr mh = { .msg_iov = &v, .msg_iovlen = 1, .msg_control = cbuf, .msg_controllen = sizeof(cbuf) };
     ssize_t n;
+
+    mock_slow();
 
     if (psa != NULL || mp0 != NULL || !(*flagsp & 0x80))
         abort();
@@ -797,6 +804,16 @@ static int b_recv_all(unsigned long h, void *b, unsigned long n)
     return (int)got;
 }
 
+/* Poll a LKL_BRIDGE_PENDING call to its result, as the guest does when the data irq wakes it. */
+static int poll_call(struct lkl_bridge_request *r)
+{
+    int i, rc = LKL_BRIDGE_PENDING;
+
+    for (i = 0; i < 3000 && (rc = call(LKL_BRIDGE_OP_CALL_POLL, r)) == LKL_BRIDGE_PENDING; i++)
+        usleep(1000);
+    return rc;
+}
+
 static unsigned add_flags;
 static int add_ep(const char *guest, const char *name, int dirslot, unsigned max_conn, unsigned *id)
 {
@@ -856,6 +873,9 @@ static void test_registration_and_down(void)
     r.flags = LKL_BRIDGE_IRQ_CONFIG;
     r.irq = 6;
     CHECK(call(LKL_BRIDGE_OP_REGISTER_IRQ, &r) == 0);
+    r.flags = LKL_BRIDGE_IRQ_CALL;
+    r.irq = 7;
+    CHECK(call(LKL_BRIDGE_OP_REGISTER_IRQ, &r) == 0);
     r.flags = 9;
     CHECK(call(LKL_BRIDGE_OP_REGISTER_IRQ, &r) == -LX_EINVAL);
     /* nothing configured: every data-path op says ENODEV, the table is empty, fini is a no-op, stats are zero */
@@ -893,6 +913,9 @@ static void test_registration_and_down(void)
     CHECK(call(LKL_BRIDGE_OP_REGISTER_IRQ, &r) == 0);
     r.flags = LKL_BRIDGE_IRQ_CONFIG;
     r.irq = 6;
+    CHECK(call(LKL_BRIDGE_OP_REGISTER_IRQ, &r) == 0);
+    r.flags = LKL_BRIDGE_IRQ_CALL;
+    r.irq = 7;
     CHECK(call(LKL_BRIDGE_OP_REGISTER_IRQ, &r) == 0);
 }
 
@@ -1193,6 +1216,96 @@ static int b_recv_rights(unsigned long h, void *b, unsigned long n, struct lkl_b
     *nr = r.nrights;
     return e;
 }
+static int srv_send_fds(int sfd, const void *data, size_t n, const int *fds, int nfd);
+static int srv_recv_fd(int sfd, char *buf, size_t n, int *fdp);
+/* A caller that can wait in Linux (request->async) does not wait in the host for a bridge thread that sleeps: the call answers LKL_BRIDGE_PENDING at once, the call irq announces the
+ * completion, CALL_POLL hands out the result once, with the rights a RECV delivered.  A fast call answers directly.  No completion raises the data irq: a receiver that found nothing
+ * would take its own answer for new data and ask again for ever. */
+static void test_async_call(unsigned wl)
+{
+    struct lkl_bridge_request o = { .handle = wl, .async = 1 }, stale;
+    struct lkl_bridge_right rt[LKL_BRIDGE_MAX_RIGHTS];
+    char buf[64] = { 0 };
+    int lfd = srv_listen("wl0"), sfd, mfd, irqs, i, rc;
+    unsigned long h;
+    long long t0;
+
+    __atomic_store_n(&mock_slow_ms, 200, __ATOMIC_RELEASE);
+    irqs = __atomic_load_n(&irq_calls[7], __ATOMIC_SEQ_CST);
+    t0 = now_ns();
+    CHECK(call(LKL_BRIDGE_OP_OPEN, &o) == LKL_BRIDGE_PENDING && o.pending != 0);
+    CHECK(now_ns() - t0 < 150000000ll);                                        /* did not sit out the connect */
+    CHECK(poll_call(&o) == 0 && o.result_handle != 0);
+    h = o.result_handle;
+    for (i = 0; i < 1000 && __atomic_load_n(&irq_calls[7], __ATOMIC_SEQ_CST) == irqs; i++)
+        usleep(1000);
+    CHECK(__atomic_load_n(&irq_calls[7], __ATOMIC_SEQ_CST) > irqs);
+    stale = o;
+    CHECK(call(LKL_BRIDGE_OP_CALL_POLL, &stale) == -LX_EINVAL);                /* the record is gone */
+    sfd = srv_accept(lfd);
+    {   /* nothing to receive, slowly or at once: the answer must not look like socket readiness */
+        struct lkl_bridge_request rr = { .handle = h, .buffer = buf, .length = sizeof(buf), .rights = rt, .async = 1 };
+        int data;
+
+        sleep_ms(50);
+        data = __atomic_load_n(&irq_calls[5], __ATOMIC_SEQ_CST);
+        CHECK(call(LKL_BRIDGE_OP_RECV, &rr) == LKL_BRIDGE_PENDING && poll_call(&rr) == -LX_EAGAIN);
+        __atomic_store_n(&mock_slow_ms, 0, __ATOMIC_RELEASE);
+        irqs = __atomic_load_n(&irq_calls[7], __ATOMIC_SEQ_CST);
+        CHECK(call(LKL_BRIDGE_OP_RECV, &rr) == -LX_EAGAIN);
+        sleep_ms(50);
+        CHECK(__atomic_load_n(&irq_calls[5], __ATOMIC_SEQ_CST) == data);
+        CHECK(__atomic_load_n(&irq_calls[7], __ATOMIC_SEQ_CST) == irqs);        /* a caller that never left needs no wake */
+        __atomic_store_n(&mock_slow_ms, 200, __ATOMIC_RELEASE);
+    }
+    mfd = memfd_create("async", MFD_ALLOW_SEALING);
+    CHECK(sfd >= 0 && mfd >= 0 && ftruncate(mfd, 4096) == 0 && pwrite(mfd, "ASYNC", 5, 0) == 5);
+    CHECK(srv_send_fds(sfd, "FD", 2, &mfd, 1) == 0);
+    close(mfd);
+    for (i = 0, rc = -LX_EAGAIN; i < 100 && rc == -LX_EAGAIN; i++) {           /* the rights of a RECV come back through the poll */
+        struct lkl_bridge_request rr = { .handle = h, .buffer = buf, .length = sizeof(buf), .rights = rt, .async = 1 };
+
+        memset(rt, 0, sizeof(rt));
+        rc = call(LKL_BRIDGE_OP_RECV, &rr);
+        if (rc == LKL_BRIDGE_PENDING)
+            rc = poll_call(&rr);
+        if (rc == 2) {
+            CHECK(rr.nrights == 1 && rt[0].kind == LKL_BRIDGE_RIGHT_SHM && rt[0].length == 4096);
+            CHECK(rt[0].address != 0 && memcmp((void *)(unsigned long)rt[0].address, "ASYNC", 5) == 0);
+        }
+    }
+    CHECK(rc == 2 && memcmp(buf, "FD", 2) == 0);
+    {   /* SEND: the rights are read by the bridge thread after the caller left the call */
+        struct lkl_bridge_right out = { .kind = LKL_BRIDGE_RIGHT_SHM, .handle = rt[0].handle };
+        struct lkl_bridge_request sr = { .handle = h, .buffer = (void *)"BK", .length = 2, .rights = &out, .nrights = 1, .async = 1 };
+        char got[8];
+        int rfd = -1;
+
+        CHECK(call(LKL_BRIDGE_OP_SEND, &sr) == LKL_BRIDGE_PENDING && poll_call(&sr) == 2);
+        CHECK(srv_recv_fd(sfd, got, sizeof(got), &rfd) == 2 && rfd >= 0 && pread(rfd, got, 5, 0) == 5 && memcmp(got, "ASYNC", 5) == 0);
+        if (rfd >= 0)
+            close(rfd);
+    }
+    __atomic_store_n(&mock_slow_ms, 0, __ATOMIC_RELEASE);
+    {
+        struct lkl_bridge_request wr = { .handle = rt[0].handle };
+
+        CHECK(call(LKL_BRIDGE_OP_WIN_RELEASE, &wr) == 0);
+    }
+    CHECK(b_close(h) == 0);
+    close(sfd);
+    {   /* nothing slow: the same call answers without a poll */
+        struct lkl_bridge_request f = { .handle = wl, .async = 1 };
+
+        CHECK(call(LKL_BRIDGE_OP_OPEN, &f) == 0 && f.result_handle != 0);
+        sfd = srv_accept(lfd);
+        CHECK(b_close(f.result_handle) == 0);
+        close(sfd);
+    }
+    close(lfd);
+    srv_unlink("wl0");
+}
+
 static int srv_send_fds(int sfd, const void *data, size_t n, const int *fds, int nfd)
 {
     struct iovec v = { (void *)data, n };
@@ -2448,6 +2561,7 @@ int main(void)
     test_registration_and_down();
     test_endpoints(&wl, &pa);
     test_exchange(wl);
+    test_async_call(wl);
     test_rights_from_server(wl);
     test_caps_and_remove();
     test_shared_memory(wl);

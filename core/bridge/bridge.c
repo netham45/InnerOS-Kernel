@@ -119,19 +119,39 @@ struct br_call {
     void *fp;                                    /* ADD: the controller's fget() reference (dropped by the controller) */
     int result;
     lkl_u32 done;
+    lkl_u32 async;                               /* a pending record */
+    lkl_u32 parked;                              /* async: 0 the caller waits in the host, BR_PARKED it left with PENDING (the call irq announces `done`), BR_ANSWERED */
     lkl_u64 enq_ns;                              /* OPS->time() when queued: age of the head call (lkl_bridge_line) */
+};
+
+/*
+ * A call of a guest thread that can wait in Linux (request->async): the thread holds a CPU and the bridge thread may sleep for host memory (mbufs,
+ * socket and shared-memory objects, an import's pages), so after BR_FAST_MS the thread gets LKL_BRIDGE_PENDING and polls when the data irq says so.
+ * The record is core memory and holds copies of the request and its rights: nothing on the guest thread's stack is touched once it has left.
+ */
+#define BR_PEND_MAX 64u                          /* the bridge's kernel threads (two per connection, relays) and memfd callers; none free: wait in the host */
+#define BR_FAST_MS 2u                            /* an idle bridge thread answers in microseconds */
+#define BR_PARKED 1u
+#define BR_ANSWERED 2u
+
+struct br_pend {
+    struct br_call c;
+    struct lkl_bridge_request req;
+    struct lkl_bridge_right rights[LKL_BRIDGE_MAX_RIGHTS];
+    lkl_u32 used, gen;
 };
 
 static struct {
     struct br_ep eps[EP_MAX];
     struct br_conn conns[CONN_MAX];
     struct br_relay relays[RELAY_MAX];
-    int src_data, src_cfg;                       /* lkl-irq sources */
+    int src_data, src_cfg, src_call;             /* lkl-irq sources */
     void *qlock;                                 /* hlock: queue and endpoint table */
     struct br_call *qhead, *qtail;
     lkl_u32 kick;
     lkl_thread_t tid;
     lkl_u32 up, stop, inflight, version;
+    struct br_pend pend[BR_PEND_MAX];            /* under qlock: used, gen */
     struct lkl_bridge_stats st;
 #if LKL_MM_DIAG
     struct lkl_bridge_recv_diag diag;
@@ -139,7 +159,7 @@ static struct {
 } B;
 
 static lkl_u32 init_state;                       /* 0 down, 1 starting, 2 up (outside B: zero(&B) must not reset a live gate) */
-static int reg_irq[2];                           /* Linux irq numbers (atomic), survive fini: a new kernel registers again */
+static int reg_irq[3];                           /* Linux irq numbers (atomic), survive fini: a new kernel registers again */
 
 #define ST_ADD(f, n) __atomic_add_fetch(&B.st.f, (n), __ATOMIC_RELAXED)
 #define ST_SUB(f, n) __atomic_sub_fetch(&B.st.f, (n), __ATOMIC_RELAXED)
@@ -236,6 +256,7 @@ irq_fire(int kind)
 
 static void br_irq_data(void *unused) { lkl_u64 t0 = lkl_ft_tsc(); (void)unused; irq_fire(LKL_BRIDGE_IRQ_DATA); LKL_FT_END("irq.bridge", t0); }       /* lkl-irq kthread */
 static void br_irq_cfg(void *unused) { lkl_u64 t0 = lkl_ft_tsc(); (void)unused; irq_fire(LKL_BRIDGE_IRQ_CONFIG); LKL_FT_END("irq.bridge", t0); }
+static void br_irq_call(void *unused) { lkl_u64 t0 = lkl_ft_tsc(); (void)unused; irq_fire(LKL_BRIDGE_IRQ_CALL); LKL_FT_END("irq.bridge", t0); }
 
 /* Function timers (docs/PS5_FN_TIMERS.md): one request executed by the lkl-bridge thread, by operation. */
 static void
@@ -1094,6 +1115,13 @@ reap_removed(void)
             B.eps[i].state = 0;
 }
 
+/* window.c returns FreeBSD errnos for the few that differ from Linux's (ENOSYS, EAGAIN); the rest it uses are numerically equal. */
+static int
+win_errno(int e)
+{
+    return e == 78 ? LX_ENOSYS : e == 35 ? LX_EAGAIN : e;
+}
+
 static int
 br_exec(struct br_call *c)
 {
@@ -1109,6 +1137,16 @@ br_exec(struct br_call *c)
     case LKL_BRIDGE_OP_OPEN:
         res = op_open(c->req);
         break;
+    case LKL_BRIDGE_OP_OBJ_CREATE: {
+        lkl_u64 id = 0;
+        int e = lkl_win_obj_create(&id);
+
+        if (e == 0)
+            c->req->result_handle = (unsigned long)id;
+        return -win_errno(e);
+    }
+    case LKL_BRIDGE_OP_OBJ_RESIZE:
+        return -win_errno(lkl_win_obj_resize(c->req->handle, c->req->length));
     case LKL_BRIDGE_OP_RELAY_READ:
     case LKL_BRIDGE_OP_RELAY_WRITE:
     case LKL_BRIDGE_OP_RELAY_CLOSE: {
@@ -1209,11 +1247,15 @@ br_main(void *unused)
             lkl_mw_found(&mw, &B.kick);          /* a call found after a timed-out idle wait with the kick word unmoved: the caller's wake never came */
             lkl_u64 ft0 = lkl_ft_tsc();
             int ft_op = c->op;                   /* c is the caller's stack object once done is stored */
+            lkl_u32 async = c->async;
 
             c->result = br_exec(c);
             br_ft_end(ft_op, ft0);
+            lkl_u32 left = async && __atomic_exchange_n(&c->parked, BR_ANSWERED, __ATOMIC_ACQ_REL) == BR_PARKED;
             __atomic_store_n(&c->done, 1, __ATOMIC_RELEASE);
-            lkl_host_wake(&c->done);             /* c is the caller's stack object from here on */
+            lkl_host_wake(&c->done);             /* c is the caller's stack object (or a record its poll frees) from here on */
+            if (left)
+                lkl_host_irq_raise(__atomic_load_n(&B.src_call, __ATOMIC_RELAXED));
         }
         if (lkl_host_is_dead())
             break;
@@ -1254,11 +1296,23 @@ unqueue(struct br_call *c)
     return found;
 }
 
-/* window.c returns FreeBSD errnos for the few that differ from Linux's (ENOSYS); the rest it uses are numerically equal. */
-static int
-win_errno(int e)
+static void
+enqueue(struct br_call *c, lkl_u32 async)
 {
-    return e == 78 ? LX_ENOSYS : e;
+    c->next = NULL;
+    c->result = 0;
+    c->done = 0;
+    c->async = async;
+    c->parked = 0;
+    c->enq_ns = OPS->time();
+    lkl_host_hlock_lock(B.qlock);
+    if (B.qtail != NULL)
+        B.qtail->next = c;
+    else
+        B.qhead = c;
+    B.qtail = c;
+    lkl_host_hlock_unlock(B.qlock);
+    br_kick();
 }
 
 static int
@@ -1268,19 +1322,8 @@ submit(struct br_call *c)
 
     if (!__atomic_load_n(&B.up, __ATOMIC_ACQUIRE) || __atomic_load_n(&B.stop, __ATOMIC_ACQUIRE))
         return -LX_ENODEV;
-    c->next = NULL;
-    c->result = 0;
-    c->done = 0;
-    c->enq_ns = OPS->time();
     __atomic_add_fetch(&B.inflight, 1, __ATOMIC_SEQ_CST);
-    lkl_host_hlock_lock(B.qlock);
-    if (B.qtail != NULL)
-        B.qtail->next = c;
-    else
-        B.qhead = c;
-    B.qtail = c;
-    lkl_host_hlock_unlock(B.qlock);
-    br_kick();
+    enqueue(c, 0);
     for (;;) {
         int w = lkl_mw_wait_ms(&mw, &c->done, 0, 1000);
 
@@ -1298,6 +1341,88 @@ submit(struct br_call *c)
     }
     __atomic_sub_fetch(&B.inflight, 1, __ATOMIC_SEQ_CST);
     return c->result;
+}
+
+/* The finished record's result and out fields into the caller's request; the record is free again. */
+static int
+pend_finish(struct br_pend *p, struct lkl_bridge_request *r)
+{
+    int res = p->c.result;
+
+    r->result_handle = p->req.result_handle;
+    if (p->c.op == LKL_BRIDGE_OP_RECV && r->rights != NULL) {
+        r->nrights = p->req.nrights;
+        copy(r->rights, p->rights, p->req.nrights * sizeof(p->rights[0]));
+    }
+    __atomic_store_n(&p->used, 0, __ATOMIC_RELEASE);
+    return res;
+}
+
+/* A queued operation of a caller that can wait in Linux. */
+static int
+submit_async(int operation, struct lkl_bridge_request *r)
+{
+    struct lkl_mw_w mw = LKL_MW_W(LKL_MW_SITE("bridge.call_wait"));
+    struct br_pend *p = NULL;
+    lkl_u32 i;
+    int w;
+
+    if (!__atomic_load_n(&B.up, __ATOMIC_ACQUIRE) || __atomic_load_n(&B.stop, __ATOMIC_ACQUIRE))
+        return -LX_ENODEV;
+    lkl_host_hlock_lock(B.qlock);
+    for (i = 0; i < BR_PEND_MAX; i++)
+        if (!__atomic_load_n(&B.pend[i].used, __ATOMIC_ACQUIRE)) {
+            p = &B.pend[i];
+            p->used = 1;
+            p->gen++;
+            break;
+        }
+    lkl_host_hlock_unlock(B.qlock);
+    if (p == NULL) {
+        struct br_call c = { .op = operation, .req = r };
+
+        return submit(&c);
+    }
+    copy(&p->req, r, sizeof(p->req));
+    if (operation == LKL_BRIDGE_OP_SEND && r->rights != NULL && r->nrights <= LKL_BRIDGE_MAX_RIGHTS)
+        copy(p->rights, r->rights, r->nrights * sizeof(p->rights[0]));
+    if (r->rights != NULL)
+        p->req.rights = p->rights;
+    p->c.op = operation;
+    p->c.req = &p->req;
+    p->c.ctl = NULL;
+    p->c.fp = NULL;
+    enqueue(&p->c, 1);
+    w = lkl_mw_wait_ms(&mw, &p->c.done, 0, BR_FAST_MS);
+    if (!__atomic_load_n(&p->c.done, __ATOMIC_ACQUIRE)) {
+        lkl_u32 waiting = 0;
+
+        if (w != 1 && __atomic_compare_exchange_n(&p->c.parked, &waiting, BR_PARKED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            r->pending = (unsigned long)p->gen << 16 | (i + 1u);
+            return LKL_BRIDGE_PENDING;
+        }
+        while (w != 1 && !__atomic_load_n(&p->c.done, __ATOMIC_ACQUIRE))    /* answered just now: `done` follows */
+            w = lkl_mw_wait_ms(&mw, &p->c.done, 0, 1);
+        if (w == 1)                              /* DEAD: the guest is being torn down; the record goes with the bridge */
+            return -LX_EIO;
+    }
+    return pend_finish(p, r);
+}
+
+static int
+call_poll(struct lkl_bridge_request *r)
+{
+    lkl_u32 idx = (lkl_u32)(r->pending & 0xffffu) - 1u;
+    struct br_pend *p;
+
+    if (idx >= BR_PEND_MAX)
+        return -LX_EINVAL;
+    p = &B.pend[idx];
+    if (!__atomic_load_n(&p->used, __ATOMIC_ACQUIRE) || p->gen != (lkl_u32)(r->pending >> 16))
+        return -LX_EINVAL;
+    if (!__atomic_load_n(&p->c.done, __ATOMIC_ACQUIRE))
+        return LKL_BRIDGE_PENDING;
+    return pend_finish(p, r);
 }
 
 /* ---- Linux-facing entry --------------------------------------------------------------------------- */
@@ -1324,7 +1449,7 @@ br_call_op(int operation, struct lkl_bridge_request *r)
         return -LX_EINVAL;
     switch (operation) {
     case LKL_BRIDGE_OP_REGISTER_IRQ:
-        if (r->flags > LKL_BRIDGE_IRQ_CONFIG)
+        if (r->flags > LKL_BRIDGE_IRQ_CALL)
             return -LX_EINVAL;
         __atomic_store_n(&reg_irq[r->flags], r->irq, __ATOMIC_RELEASE);
         return 0;
@@ -1351,17 +1476,8 @@ br_call_op(int operation, struct lkl_bridge_request *r)
         return -lkl_win_release(r->handle) == 0 ? 0 : -LX_ENOENT;
     case LKL_BRIDGE_OP_WIN_REVOKE:
         return -lkl_win_revoke(r->handle) == 0 ? 0 : -LX_ENOENT;
-    case LKL_BRIDGE_OP_OBJ_CREATE: {
-        lkl_u64 id = 0;
-        int e = lkl_win_obj_create(&id);
-
-        if (e != 0)
-            return -win_errno(e);
-        r->result_handle = (unsigned long)id;
-        return 0;
-    }
-    case LKL_BRIDGE_OP_OBJ_RESIZE:
-        return -win_errno(lkl_win_obj_resize(r->handle, r->length));
+    case LKL_BRIDGE_OP_CALL_POLL:
+        return call_poll(r);
     case LKL_BRIDGE_OP_OBJ_MAP: {
         struct lkl_win_info info;
         int e = lkl_win_obj_map(r->handle, r->offset, r->length, &info);
@@ -1411,6 +1527,10 @@ br_call_op(int operation, struct lkl_bridge_request *r)
     case LKL_BRIDGE_OP_RELAY_READ:
     case LKL_BRIDGE_OP_RELAY_WRITE:
     case LKL_BRIDGE_OP_RELAY_CLOSE:
+    case LKL_BRIDGE_OP_OBJ_CREATE:              /* FreeBSD allocations (no no-wait form): on the bridge thread */
+    case LKL_BRIDGE_OP_OBJ_RESIZE:
+        if (r->async)
+            return submit_async(operation, r);
         c.op = operation;
         c.req = r;
         c.ctl = NULL;
@@ -1475,7 +1595,8 @@ ensure_up(void)
     B.qlock = lkl_host_hlock_alloc();
     B.src_data = lkl_host_irq_src_alloc(br_irq_data, NULL, NULL);
     B.src_cfg = lkl_host_irq_src_alloc(br_irq_cfg, NULL, NULL);
-    if (B.qlock == NULL || B.src_data < 0 || B.src_cfg < 0)
+    B.src_call = lkl_host_irq_src_alloc(br_irq_call, NULL, NULL);
+    if (B.qlock == NULL || B.src_data < 0 || B.src_cfg < 0 || B.src_call < 0)
         goto nomem;
     B.tid = OPS->thread_create(br_main, NULL);
     if (B.tid == 0)
@@ -1489,6 +1610,8 @@ nomem:
         lkl_host_irq_src_free(B.src_data);
     if (B.src_cfg >= 0)
         lkl_host_irq_src_free(B.src_cfg);
+    if (B.src_call >= 0)
+        lkl_host_irq_src_free(B.src_call);
     if (B.qlock)
         lkl_host_hlock_free(B.qlock);
     zero(&B, sizeof(B));
@@ -1673,10 +1796,12 @@ lkl_bridge_fini(void)
         __atomic_store_n(&B.up, 0, __ATOMIC_SEQ_CST);
         lkl_host_irq_src_free(B.src_data);
         lkl_host_irq_src_free(B.src_cfg);
+        lkl_host_irq_src_free(B.src_call);
         lkl_host_hlock_free(B.qlock);
         zero(&B, sizeof(B));
         __atomic_store_n(&reg_irq[0], 0, __ATOMIC_SEQ_CST);
         __atomic_store_n(&reg_irq[1], 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&reg_irq[2], 0, __ATOMIC_SEQ_CST);
         __atomic_store_n(&init_state, 0, __ATOMIC_SEQ_CST);
     }
     lkl_win_drain();                    /* Linux is gone: its files over shared-memory slots can never release them */

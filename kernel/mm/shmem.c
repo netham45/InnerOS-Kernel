@@ -82,6 +82,7 @@ static struct vfsmount *shm_mnt __ro_after_init;
 #include <linux/rcupdate_wait.h>
 
 #include <linux/uaccess.h>
+#include <asm/hostshm.h>
 #ifdef CONFIG_LKL_EXT_USER_STATS
 #include <asm/lkl_shmem_stats.h>
 #endif
@@ -1238,12 +1239,20 @@ static int shmem_setattr(struct mnt_idmap *idmap,
 					oldsize, newsize);
 			if (error)
 				return error;
-			i_size_write(inode, newsize);
+			if (info->lkl_hostshm) {
+				error = lkl_hostshm_memfd_truncate(info->lkl_hostshm, newsize);
+				if (error) {
+					shmem_reacct_size(info->flags, newsize, oldsize);
+					return error;
+				}
+			} else {
+				i_size_write(inode, newsize);
+			}
 			update_mtime = true;
 		} else {
 			update_ctime = false;
 		}
-		if (newsize <= oldsize) {
+		if (newsize <= oldsize && !info->lkl_hostshm) {
 			loff_t holebegin = round_up(newsize, PAGE_SIZE);
 			if (oldsize > holebegin)
 				unmap_mapping_range(inode->i_mapping,
@@ -1289,6 +1298,11 @@ static void shmem_evict_inode(struct inode *inode)
 	struct shmem_inode_info *info = SHMEM_I(inode);
 	struct shmem_sb_info *sbinfo = SHMEM_SB(inode->i_sb);
 	size_t freed = 0;
+
+	if (info->lkl_hostshm) {
+		lkl_hostshm_memfd_free(info->lkl_hostshm);
+		info->lkl_hostshm = NULL;
+	}
 
 	if (shmem_mapping(inode->i_mapping)) {
 		shmem_unacct_size(info->flags, inode->i_size);
@@ -2628,7 +2642,7 @@ static vm_fault_t shmem_falloc_wait(struct vm_fault *vmf, struct inode *inode)
 	return ret;
 }
 
-static vm_fault_t shmem_fault(struct vm_fault *vmf)
+static vm_fault_t __shmem_fault(struct vm_fault *vmf)
 {
 	struct inode *inode = file_inode(vmf->vma->vm_file);
 	gfp_t gfp = mapping_gfp_mask(inode->i_mapping);
@@ -2656,6 +2670,33 @@ static vm_fault_t shmem_fault(struct vm_fault *vmf)
 		ret |= VM_FAULT_LOCKED;
 	}
 	return ret;
+}
+
+static vm_fault_t shmem_fault(struct vm_fault *vmf)
+{
+	struct inode *inode = file_inode(vmf->vma->vm_file);
+	struct shmem_inode_info *info = SHMEM_I(inode);
+	vm_fault_t ret;
+
+	if (!info->lkl_share)
+		return __shmem_fault(vmf);
+	/* The crossing holds it for writing while the content moves (lkl_hostshm_memfd_promote). */
+	filemap_invalidate_lock_shared(inode->i_mapping);
+	if (info->lkl_hostshm) {
+		filemap_invalidate_unlock_shared(inode->i_mapping);
+		return lkl_hostshm_memfd_adopt_fault(vmf);
+	}
+	ret = __shmem_fault(vmf);
+	filemap_invalidate_unlock_shared(inode->i_mapping);
+	return ret;
+}
+
+static vm_fault_t shmem_map_pages(struct vm_fault *vmf, pgoff_t start_pgoff, pgoff_t end_pgoff)
+{
+	/* Under rcu_read_lock(): the crossing's synchronize_rcu() waits for a call that did not see the flag. */
+	if (READ_ONCE(SHMEM_I(file_inode(vmf->vma->vm_file))->lkl_promoting))
+		return 0;
+	return filemap_map_pages(vmf, start_pgoff, end_pgoff);
 }
 
 unsigned long shmem_get_unmapped_area(struct file *file,
@@ -2851,6 +2892,8 @@ static int shmem_mmap(struct file *file, struct vm_area_struct *vma)
 		return ret;
 
 	file_accessed(file);
+	if (smp_load_acquire(&info->lkl_hostshm))
+		return lkl_hostshm_memfd_mmap(info->lkl_hostshm, vma);
 	/* This is anonymous shared memory if it is unlinked at the time of mmap */
 	if (inode->i_nlink)
 		vma->vm_ops = &shmem_vm_ops;
@@ -3194,7 +3237,7 @@ shmem_write_end(struct file *file, struct address_space *mapping,
 	return copied;
 }
 
-static ssize_t shmem_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
+static ssize_t __shmem_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct file *file = iocb->ki_filp;
 	struct inode *inode = file_inode(file);
@@ -3329,10 +3372,36 @@ static ssize_t shmem_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	ret = file_update_time(file);
 	if (ret)
 		goto unlock;
-	ret = generic_perform_write(iocb, from);
+	if (SHMEM_I(inode)->lkl_hostshm)
+		ret = lkl_hostshm_memfd_write(SHMEM_I(inode)->lkl_hostshm, iocb, from);
+	else
+		ret = generic_perform_write(iocb, from);
 unlock:
 	inode_unlock(inode);
 	return ret;
+}
+
+/* The inode lock is shared over a memfd that may cross: the crossing drops the pages a read would copy. */
+static ssize_t shmem_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	struct shmem_inode_info *info = SHMEM_I(inode);
+	struct lkl_hostshm *hs = smp_load_acquire(&info->lkl_hostshm);
+	ssize_t ret;
+
+	if (!hs && !info->lkl_share)
+		return __shmem_file_read_iter(iocb, to);
+	if (!hs) {
+		inode_lock_shared(inode);
+		hs = info->lkl_hostshm;
+		if (!hs) {
+			ret = __shmem_file_read_iter(iocb, to);
+			inode_unlock_shared(inode);
+			return ret;
+		}
+		inode_unlock_shared(inode);
+	}
+	return lkl_hostshm_memfd_read(hs, iocb, to);
 }
 
 static bool zero_pipe_buf_get(struct pipe_inode_info *pipe,
@@ -3380,7 +3449,7 @@ static size_t splice_zeropage_into_pipe(struct pipe_inode_info *pipe,
 	return size;
 }
 
-static ssize_t shmem_file_splice_read(struct file *in, loff_t *ppos,
+static ssize_t __shmem_file_splice_read(struct file *in, loff_t *ppos,
 				      struct pipe_inode_info *pipe,
 				      size_t len, unsigned int flags)
 {
@@ -3470,11 +3539,37 @@ static ssize_t shmem_file_splice_read(struct file *in, loff_t *ppos,
 	return total_spliced ? total_spliced : error;
 }
 
+static ssize_t shmem_file_splice_read(struct file *in, loff_t *ppos,
+				      struct pipe_inode_info *pipe,
+				      size_t len, unsigned int flags)
+{
+	struct inode *inode = file_inode(in);
+	struct shmem_inode_info *info = SHMEM_I(inode);
+	ssize_t ret;
+
+	/* A crossed memfd is read through read_iter; once crossed it stays so. */
+	if (!smp_load_acquire(&info->lkl_hostshm)) {
+		if (!info->lkl_share)
+			return __shmem_file_splice_read(in, ppos, pipe, len, flags);
+		inode_lock_shared(inode);
+		if (!info->lkl_hostshm) {
+			ret = __shmem_file_splice_read(in, ppos, pipe, len, flags);
+			inode_unlock_shared(inode);
+			return ret;
+		}
+		inode_unlock_shared(inode);
+	}
+	return copy_splice_read(in, ppos, pipe, len, flags);
+}
+
 static loff_t shmem_file_llseek(struct file *file, loff_t offset, int whence)
 {
 	struct address_space *mapping = file->f_mapping;
 	struct inode *inode = mapping->host;
 
+	/* A crossed memfd has no holes to report: the object is all data. */
+	if (SHMEM_I(inode)->lkl_hostshm)
+		return generic_file_llseek(file, offset, whence);
 	if (whence != SEEK_DATA && whence != SEEK_HOLE)
 		return generic_file_llseek_size(file, offset, whence,
 					MAX_LFS_FILESIZE, i_size_read(inode));
@@ -3504,6 +3599,11 @@ static long shmem_fallocate(struct file *file, int mode, loff_t offset,
 		return -EOPNOTSUPP;
 
 	inode_lock(inode);
+
+	if (info->lkl_hostshm) {
+		error = lkl_hostshm_memfd_fallocate(info->lkl_hostshm, mode, offset, len);
+		goto out;
+	}
 
 	if (mode & FALLOC_FL_PUNCH_HOLE) {
 		struct address_space *mapping = file->f_mapping;
@@ -5021,7 +5121,7 @@ static const struct super_operations shmem_ops = {
 
 static const struct vm_operations_struct shmem_vm_ops = {
 	.fault		= shmem_fault,
-	.map_pages	= filemap_map_pages,
+	.map_pages	= shmem_map_pages,
 #ifdef CONFIG_NUMA
 	.set_policy     = shmem_set_policy,
 	.get_policy     = shmem_get_policy,
@@ -5030,7 +5130,7 @@ static const struct vm_operations_struct shmem_vm_ops = {
 
 static const struct vm_operations_struct shmem_anon_vm_ops = {
 	.fault		= shmem_fault,
-	.map_pages	= filemap_map_pages,
+	.map_pages	= shmem_map_pages,
 #ifdef CONFIG_NUMA
 	.set_policy     = shmem_set_policy,
 	.get_policy     = shmem_get_policy,

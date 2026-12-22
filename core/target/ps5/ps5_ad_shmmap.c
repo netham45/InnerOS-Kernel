@@ -52,6 +52,7 @@ static struct ps5_shmmap_stats stats;
 #define LOCK_WORD_OFF ps5_fw(PS5_FW_PS5_OFF_LOCK_WORD_OFF)
 
 #define QENTER_BATCH   32u
+#define GRAB_NOWAIT ((int)ps5_fw(PS5_FW_PS5_CONST_VM_ALLOC_NOWAIT)) /*  dis 0xb85278: a set bit 15 returns NULL instead of vm_wait / a busy sleep */
 
 static void ring(const char *what)
 {
@@ -192,8 +193,9 @@ static void xunbusy(char *m)
 /*
  * One page of the object, wired and dirty, valid contents.  The object lock is held on entry and on return (vm_page_grab and the pager release it while they sleep).
  * The sequence is uiomove_object's (dis 0x818140-0x81826f) with a wire where it holds the page and the dirty marking of its write path (0x8182b2-0x81830f).
+ * `grab` = 0 sleeps for a free page (vm_wait) and for a busied one; GRAB_NOWAIT answers EAGAIN instead.  (A paged-out page is still read by the pager: I/O, no allocation.)
  */
-static int page_wired(char *obj, ps5_u64 pindex, void **out)
+static int page_wired(char *obj, ps5_u64 pindex, int grab, void **out)
 {
     char *m;
     ps5_u64 ops, haspage, unswapped;
@@ -210,9 +212,9 @@ static int page_wired(char *obj, ps5_u64 pindex, void **out)
         ring("pager function outside its CFI table");
         return PS5_SHMMAP_EIO;
     }
-    m = raw.page_grab(obj, pindex, 0);                 /* dis 0x81814c: edx = 0, the page comes back exclusively busied (0xb85253-0xb853b8) */
+    m = raw.page_grab(obj, pindex, grab);              /* dis 0x81814c: edx = 0, the page comes back exclusively busied (0xb85253-0xb853b8) */
     if (m == 0)
-        return PS5_SHMMAP_ENOMEM;
+        return grab != 0 ? PS5_SHMMAP_EAGAIN : PS5_SHMMAP_ENOMEM;
     if (*(volatile ps5_u32 *)(m + PG_VALID) != PG_BITS_ALL) {
         if (((int (*)(void *, ps5_u64, void *, void *))haspage)(obj, pindex, 0, 0) == 0) {      /* dis 0x8181b2: call r13 (obj, idx, 0, 0) */
             raw.page_zero_invalid(m, 1);               /* dis 0x8181e0-0x8181e8: nothing backs the page: zero fill */
@@ -265,7 +267,7 @@ static void pages_unwire(char *obj, char *shmfd, ps5_u64 first, ps5_u64 n, int u
         ring("a wired page was not in its object");
 }
 
-int ps5_ki_shm_map(void *fp, unsigned long size, long long offset, void **memp)
+static int map_range(void *fp, unsigned long size, long long offset, void **memp, int grab)
 {
     char *shmfd = shmfd_of(fp), *obj;
     ps5_u64 n16, first, shm_size, base, kva, done;
@@ -303,9 +305,11 @@ int ps5_ki_shm_map(void *fp, unsigned long size, long long offset, void **memp)
     *(volatile int *)(shmfd + SHMFD_KMAP) += 1;                       /* the shrink in shm_dotruncate now answers EBUSY (0x818563) */
     obj_unlock(obj);
     base = raw.kva_alloc(n16 * PG_SZ + PG_SZ);                        /* dis 0x560901-0x560904: one guard page and the pages */
-    if (base == 0) {
+    if (base == 0) {                                                  /* never sleeps (M_NOWAIT): short of memory like the pages */
         pages_unwire(obj, shmfd, 0, 0, 1);
         slot_release(slot);
+        if (grab != 0)
+            return PS5_SHMMAP_EAGAIN;
         ring("kva_alloc failed");
         return PS5_SHMMAP_ENOMEM;
     }
@@ -315,7 +319,7 @@ int ps5_ki_shm_map(void *fp, unsigned long size, long long offset, void **memp)
         k = n16 - done > QENTER_BATCH ? QENTER_BATCH : (ps5_u32)(n16 - done);
         obj_lock(obj);
         for (i = 0; i < k; i++) {
-            e = page_wired(obj, first + done + i, &ma[i]);
+            e = page_wired(obj, first + done + i, grab, &ma[i]);
             if (e != 0)
                 break;
         }
@@ -349,6 +353,17 @@ int ps5_ki_shm_map(void *fp, unsigned long size, long long offset, void **memp)
 #endif
     *memp = (void *)kva;
     return 0;
+}
+
+int ps5_ki_shm_map(void *fp, unsigned long size, long long offset, void **memp)
+{
+    return map_range(fp, size, offset, memp, 0);
+}
+
+/* shm_map that never sleeps for memory: PS5_SHMMAP_EAGAIN (nothing mapped or wired) when a page cannot be had at once. */
+int ps5_ki_shm_map_nowait(void *fp, unsigned long size, long long offset, void **memp)
+{
+    return map_range(fp, size, offset, memp, GRAB_NOWAIT);
 }
 
 /* pmap_kextract(va) -> pa: a pass-through.  Sony's 0x8e3450 has FreeBSD's contract (docs/ps5_ad/shmmap.md "pmap_kextract"): a DMAP address gives va - DMAP_BASE, a mapped kernel address the

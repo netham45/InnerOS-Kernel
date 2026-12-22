@@ -2417,6 +2417,23 @@
       "notes": ""
     },
     {
+      "id": "ps5.const.vm_alloc_nowait",
+      "kind": "const",
+      "space": "none",
+      "value": "0x8000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_shmmap.c",
+          "line": 55,
+          "symbol": "GRAB_NOWAIT"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
       "id": "ps5.const.pg_busy_excl",
       "kind": "const",
       "space": "none",

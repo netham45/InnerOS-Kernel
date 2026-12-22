@@ -87,7 +87,7 @@ struct br_conn {
 };
 
 static const struct lkl_bridge_ops *bops;
-static int data_irq, cfg_irq;
+static int data_irq, cfg_irq, call_irq;
 static atomic_t wake_seq = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(bridge_wq);
 static LIST_HEAD(endpoints);
@@ -99,11 +99,24 @@ int lkl_bridge_register_ops(const struct lkl_bridge_ops *ops)
 	return 0;
 }
 
+/*
+ * A call the core runs on its bridge thread may take long (that thread can sleep for host memory).  This thread holds a CPU: the core answers
+ * LKL_BRIDGE_PENDING instead of keeping it asleep in the host, and it waits here for the data irq.
+ */
 static int br_call(int op, struct lkl_bridge_request *r)
 {
 	const struct lkl_bridge_ops *o = READ_ONCE(bops);
+	int ret;
 
-	return o ? o->call(op, r) : -ENODEV;
+	if (!o)
+		return -ENODEV;
+	r->async = 1;
+	ret = o->call(op, r);
+	if (ret != LKL_BRIDGE_PENDING)
+		return ret;
+	while (!wait_event_timeout(bridge_wq, (ret = o->call(LKL_BRIDGE_OP_CALL_POLL, r)) != LKL_BRIDGE_PENDING, HZ / 10))
+		;
+	return ret;
 }
 
 /* The hostshm files release/revoke their window slots through the same op table. */
@@ -931,6 +944,13 @@ static int br_collect_rights(struct br_conn *c, struct br_pools *ps, const char 
 				bool gpu = f && !lkl_hostshm_file_is(f) && br_fd_gpu_resource(fds[i], &gpu_res);
 
 				close_fd(fds[i]);
+				if (f && !err && !gpu) {
+					/* A shareable memfd crosses: its content moves into a FreeBSD object now (once).  When it cannot, the server gets a pool shadow. */
+					int moved = lkl_hostshm_memfd_promote(f);
+
+					if (moved && moved != -EINVAL && moved != -ENOSYS)
+						pr_info_ratelimited("lkl-bridge: memfd not shared (%d), the server gets a copy\n", moved);
+				}
 				if (!f) {
 					err = -EPERM;
 				} else if (!err && gpu && out->n < LKL_BRIDGE_MAX_RIGHTS) {
@@ -1369,6 +1389,13 @@ static irqreturn_t br_data_interrupt(int irq, void *opaque)
 	return IRQ_HANDLED;
 }
 
+/* A call that answered PENDING has finished: wake br_call().  Not br_wake(): a receiver that found nothing must not take its own answer for new data. */
+static irqreturn_t br_call_interrupt(int irq, void *opaque)
+{
+	wake_up_all(&bridge_wq);
+	return IRQ_HANDLED;
+}
+
 static irqreturn_t br_cfg_interrupt(int irq, void *opaque)
 {
 	schedule_work(&br_cfg);
@@ -1405,6 +1432,9 @@ static int bridge_initialize(void)
 
 	if (!READ_ONCE(bops))
 		return 0;
+	err = br_register_irq("lkl-bridge-call", br_call_interrupt, LKL_BRIDGE_IRQ_CALL, &call_irq);
+	if (err)
+		return err;
 	err = br_register_irq("lkl-bridge", br_data_interrupt, LKL_BRIDGE_IRQ_DATA, &data_irq);
 	if (err)
 		return err;

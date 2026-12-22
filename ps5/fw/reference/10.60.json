@@ -775,6 +775,7 @@
     "ps5.const.vchr": "0x4",
     "ps5.const.vm_alloc_flags": "0x260",
     "ps5.const.vm_alloc_nobusy": "0x200",
+    "ps5.const.vm_alloc_nowait": "0x8000",
     "ps5.const.vm_alloc_wired": "0x20",
     "ps5.const.vm_alloc_zero": "0x40",
     "ps5.const.vm_page_size": "0x4000",

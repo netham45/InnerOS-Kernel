@@ -20,7 +20,7 @@
  *           count (33 pools: the 33rd is refused), total (three sparse files of 200 MiB: the third passes the 512 MiB per-connection total)
  *   hot     a pool, event row "hot_ready", then PING/PONG with a write into the mapping every round until the connection breaks (the gate kills the peer): "ok" iff the error
  *           is ECONNRESET / EPIPE / end of stream, within --idle-ms.
- *   memfd VARIANT   memfd_create("wine-mapping", MFD_EXEC ...) as a pool (what Proton-GE / Arch Wine use): exec, exec-sealed, exec-wseal, exec-grow, noexec (MFD_NOEXEC_SEAL, the hostshm control);
+ *   memfd VARIANT   memfd_create("wine-mapping", MFD_EXEC ...) as a pool (what Proton-GE / Arch Wine use): exec, exec-sealed, exec-wseal, exec-grow, noexec (MFD_NOEXEC_SEAL, the hostshm control), private (a plain memfd with a private mapping: it cannot cross);
  *           pattern, stores through the mapping, a store followed by munmap, growth (exec-grow), seals, all checked by the peer; event row "memfd_held" and --hold-ms.
  * One JSON row per run (fixture bridge_pool_client); event rows (fixture bridge_pool_event) while it runs.  Never hangs: every wait has --idle-ms (default 30000).
  */
@@ -632,12 +632,14 @@ static int mode_refuse(const char *kind)
  *   exec-wseal  MFD_EXEC|MFD_ALLOW_SEALING, pattern written, unmapped, F_SEAL_WRITE|SHRINK|GROW: the sealed content must arrive
  *   exec-grow   MFD_EXEC: after the send the file grows (ftruncate + mremap, wl_shm_pool.resize) and a pattern is written at the new tail
  *   noexec      MFD_NOEXEC_SEAL: the control, a hostshm memfd (no pool)
+ *   private     a plain memfd that also has a private mapping when it is sent: the object cannot replace its pages, the server gets a shadow
  * The peer is also asked to map the object PROT_EXEC ("EXEC"): the answer is reported, not judged here. */
 static int mode_memfd(const char *variant)
 {
     const unsigned long long S = (unsigned long long)opt_size, G = 3 * 65536 + 777, FROM_B = S / 4 + 17, LEN_B = 300000, FROM_C = S / 2 + 3, LEN_C = 70000;
     int noexec = !strcmp(variant, "noexec"), sealed = !strcmp(variant, "exec-sealed"), wseal = !strcmp(variant, "exec-wseal"), grow_v = !strcmp(variant, "exec-grow");
-    unsigned flags = MFD_CLOEXEC | (noexec ? MFD_NOEXEC_SEAL : MFD_EXEC) | (sealed || wseal ? MFD_ALLOW_SEALING : 0);
+    int priv = !strcmp(variant, "private");
+    unsigned flags = MFD_CLOEXEC | (noexec ? MFD_NOEXEC_SEAL : priv ? 0 : MFD_EXEC) | (sealed || wseal ? MFD_ALLOW_SEALING : 0);
     int fd, s = -1, e, ok = 0, seal_ok = -1, initial = 0, chk_a = 0, commit_mmap = 1, edges = 1, munmap_store = 1, grow = 1, grow_keeps = 1, exec_errno = -1;
     unsigned char *m = MAP_FAILED;
     unsigned long long cur = S;
@@ -660,6 +662,10 @@ static int mode_memfd(const char *variant)
         return row_end(0);
     }
     fill(m, SEED_A, 0, S);
+    if (priv && mmap(NULL, S, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) == MAP_FAILED) {
+        add(",\"error\":\"private\",\"errno\":%d", errno);
+        return row_end(0);
+    }
     if (wseal) {
         munmap(m, S);
         m = MAP_FAILED;

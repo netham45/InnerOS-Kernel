@@ -111,6 +111,9 @@ static int wl_calls, wu_calls;
 static u64 last_alloc_size;
 static int xunbusy_waiters;              /* grab hands out pages with the waiters bit set: cmpxchg 2 -> 1 fails */
 static int grab_null;                    /* grab answers NULL (a NOWAIT-style failure the real call never gives with flags 0) */
+#define ALLOC_NOWAIT 0x8000              /* dis 0xb85278: test r14w,r14w; js */
+static int free_pages_left;              /* the host's free pages: -1 = plenty.  At 0 a NOWAIT grab answers NULL, a waiting one sleeps (vm_wait) */
+static int n_slept, n_nowait, last_flags;
 
 
 static struct fake_obj *obj_of_lockaddr(void *a)
@@ -191,11 +194,19 @@ static void *m_grab(void *op, u64 idx, int flags)
     n_grab++;
     if (grab_null) return NULL;
     VIOL_IF(!o->held || idx >= NIDX);
-    VIOL_IF(flags != 0);                                       /* dis 0x818146: edx = 0 */
+    VIOL_IF(flags != 0 && flags != ALLOC_NOWAIT);              /* dis 0x818146: edx = 0 */
     VIOL_IF(shmfd_of_obj(o)->kmappings < 1);                   /* the shrink is already blocked while pages are taken */
     if (idx >= NIDX) return NULL;
+    last_flags = flags;
+    n_nowait += flags == ALLOC_NOWAIT;
     m = o->pg[idx];
     if (m == NULL) {
+        if (free_pages_left == 0) {
+            if (flags == ALLOC_NOWAIT) return NULL;
+            n_slept++;                                         /* sleeps until the host frees a page */
+        } else if (free_pages_left > 0) {
+            free_pages_left--;
+        }
         m = new_page(o, idx);
         m->valid = 0;
     }
@@ -366,6 +377,7 @@ static void model_reset(void)
     kva_n = kva_live = kva_fail = 0; arena_next = ARENA_BASE + 0x100000;
     n_qenter = n_qremove = n_guard_qremove = 0;
     held_n = 0; xunbusy_waiters = 0; grab_null = 0;
+    free_pages_left = -1; n_slept = n_nowait = last_flags = 0;
     n_grab = n_lookup = n_haspage = n_getpages = n_zeroinv = n_unswapped = n_wire = n_unwire = n_free = n_xunb = n_lock = n_unlock = 0;
     wl_calls = wu_calls = 0;
     obj.type = 1; obj2.type = 1;
@@ -585,6 +597,39 @@ static void test_grab_null(void)
     CHECK(ps5_ki_shm_map(&fShm, PGSZ, 1ull << 46, &a) == 22 && n_grab == 0);       /* the page index does not fit the table entry */
     check_balanced("exact fit");
 }
+/* shm_map that never sleeps: a shortage half way through leaves nothing behind and says "again"; the waiting shm_map is unchanged. */
+static void test_nowait(void)
+{
+    void *a = NULL, *b = NULL;
+
+    model_reset();
+    CHECK(ps5_ki_shm_map_nowait(&fShm, 4 * PGSZ, 0, &a) == 0 && a != NULL && n_nowait == 4 && n_slept == 0);
+    CHECK(pages_wired(&obj, 0, 4, 1) && idle_ok());
+    CHECK(ps5_ki_shm_unmap(&fShm, a, 4 * PGSZ) == 0);
+    check_balanced("nowait map");
+
+    model_reset();
+    free_pages_left = 2;
+    CHECK(ps5_ki_shm_map_nowait(&fShm, 4 * PGSZ, 0, &b) == PS5_SHMMAP_EAGAIN && b == NULL && n_slept == 0 && ring_lines == 0);
+    CHECK(n_qenter == 0);
+    check_balanced("nowait shortage");
+    free_pages_left = -1;                                               /* pages are back: the same window maps */
+    CHECK(ps5_ki_shm_map_nowait(&fShm, 4 * PGSZ, 0, &b) == 0 && b != NULL);
+    CHECK(ps5_ki_shm_unmap(&fShm, b, 4 * PGSZ) == 0);
+    check_balanced("nowait after shortage");
+
+    model_reset();
+    kva_fail = 1;
+    CHECK(ps5_ki_shm_map_nowait(&fShm, PGSZ, 0, &a) == PS5_SHMMAP_EAGAIN && n_grab == 0 && ring_lines == 0);
+    check_balanced("nowait kva");
+
+    model_reset();
+    free_pages_left = 0;
+    CHECK(ps5_ki_shm_map(&fShm, PGSZ, 0, &a) == 0 && n_slept == 1 && last_flags == 0);      /* imports: the bridge thread, which may sleep */
+    CHECK(ps5_ki_shm_unmap(&fShm, a, PGSZ) == 0);
+    check_balanced("waiting map");
+}
+
 static void test_kva_failure(void)
 {
     void *a = NULL;
@@ -752,6 +797,7 @@ int main(int argc, char **argv)
     test_pagein_failure();
     test_args();
     test_grab_null();
+    test_nowait();
     test_kva_failure();
     test_cfi();
     test_xunbusy();

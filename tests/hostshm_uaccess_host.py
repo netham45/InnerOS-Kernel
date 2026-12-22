@@ -31,9 +31,9 @@ def main():
     names = ('int lkl_hostshm_user_pin(', 'void lkl_hostshm_user_unpin(',
              'void lkl_hostshm_user_wait(', 'static void hostshm_pin_stop(',
              'static void hostshm_pin_resume(')
-    truncate = function(HOST, 'static int hostshm_setattr(')
-    evict = function(HOST, 'static void hostshm_free(')
-    fallocate = function(HOST, 'static long hostshm_fallocate(')
+    truncate = function(HOST, 'int lkl_hostshm_memfd_truncate(')
+    evict = function(HOST, 'void lkl_hostshm_memfd_free(')
+    fallocate = function(HOST, 'long lkl_hostshm_memfd_fallocate(')
     assert truncate.index('hostshm_pin_stop(hs)') < truncate.index('truncate_setsize(inode, new)') < truncate.index('hostshm_zero_tail(hs, new, old)') < truncate.index('hostshm_pin_resume(hs)')
     assert evict.index('hostshm_pin_stop(hs)') < evict.index('LKL_BRIDGE_OP_WIN_RELEASE')
     assert 'mode & ~FALLOC_FL_KEEP_SIZE' in fallocate, 'hole punch remains unsupported'

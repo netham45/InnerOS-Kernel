@@ -37,7 +37,7 @@ _spec.loader.exec_module(common)
 
 # Only this gate's fixtures (the shared builder takes its lists from these module globals for an unknown stage name).
 common.ASM_FIXTURES = ()
-common.C_FIXTURES = ('kmod_init', 'bridge_client', 'wayland_probe', 'bridge_shm_client', 'bridge_memfd_client', 'bridge_relay_client', 'bridge_pool_client', 'wayland_shm_client', 'memfd_rounds', 'memfd_kcopy')
+common.C_FIXTURES = ('kmod_init', 'bridge_client', 'wayland_probe', 'bridge_shm_client', 'bridge_memfd_client', 'bridge_relay_client', 'bridge_pool_client', 'wayland_shm_client', 'memfd_kcopy')
 
 sys.path.insert(0, str(ROOT / 'scripts/kvm-kmod'))
 from k6_probes import default_key   # noqa: E402
@@ -385,8 +385,8 @@ def start_mfd_peer(q, step, *extra):
 
 
 def memfd_gate(q):
-    """memfd over FreeBSD shared memory: with an endpoint configured a guest memfd IS a FreeBSD SHM object (sparse, sealed, truncatable, never executable), and
-    sending it over the bridge hands the FreeBSD server that same object.  memfd_shm=off (an endpoint with --no-memfd-shm) keeps ordinary Linux memfds."""
+    """memfd over the bridge: a guest memfd is ordinary guest RAM until it is sent over the bridge; sending it moves its content into a FreeBSD SHM object the
+    FreeBSD server maps (sparse, sealed, truncatable, never executable from then on).  memfd_shm=off (an endpoint with --no-memfd-shm) never moves them."""
     base = q.status('baseline')
     base_fds = q.kproc_fds('baseline-fds')
     add = q.bridge('add-mfd', 'add', '--dir', SERVER_DIR, '--name', 'mfd-0', '--guest', '/run/lkl-bridge/mfd-0', '--mode', '0666', '--max-conn', '8')
@@ -403,15 +403,35 @@ def memfd_gate(q):
         st = q.bridge(step, 'stats')
         return st.get('window_slots') == 0 and st.get('window_objs') == 0 and st.get('window_bytes') == 0 and st.get('conns_live') == 0, st
 
-    # semantics without any server: the control (a stock memfd) passes the same checks, a FreeBSD-backed one additionally refuses exec / private-writable / punch
+    # semantics without any server: a memfd that was never sent is an ordinary one in every respect (nothing refused, no host object)
     r = client('memfd-local', 'local')
-    q.check('memfd-local', r.get('ok') is True and r.get('diff_exec_refused') == 1 and r.get('diff_mprotect_x') == 1 and r.get('diff_private_rw') == 1 and r.get('diff_punch') == 1 and r.get('diff_dontunmap') == 1 and r.get('diff_private_exec') == 0, r)          # 0: mprotect(+X) of a private memfd mapping works as on native Linux (Qt's QML JIT; hostshm_policy.h)
+    q.check('memfd-local', r.get('ok') is True and all(r.get(k) == 0 for k in ('diff_exec_refused', 'diff_mprotect_x', 'diff_private_rw', 'diff_punch', 'diff_dontunmap', 'diff_private_exec')), r)
     good, st = stats_clean('stats-memfd-local')
     q.check('memfd-local-released', good, st)
 
-    for scenario, size, seed in (('fill', 1 << 20, None), ('survive', 1 << 20, None), ('grow', 262144, None), ('sparse', 1 << 30, None)):
+    def wired(step):
+        out = q.run(step, 'sysctl -n vm.stats.vm.v_wire_count').get('stdout', '').strip()
+        return int(out) if out.isdigit() else None
+
+    # memfd-heavy load that never crosses (a browser's buffers): 128 MiB of populated memfds are guest RAM and take no host page and no window slot.  The FreeBSD system's
+    # wired count may move by 4096 pages (16 MiB) from unrelated work; the memfds as host objects would be 32768.
+    time.sleep(2.0)
+    before_wired = wired('memfd-heavy-wired-before')
+    pid = q.spawn('memfd-heavy', q.fixture_dir_linux + '/bridge_memfd_client-linux', 'heavy', '128', console=True)
+    ready = q.collect('memfd-heavy', 1, timeout=60, fixture='bridge_memfd_client')[0]
+    time.sleep(2.0)
+    held_wired = wired('memfd-heavy-wired-held')
+    st = q.bridge('stats-memfd-heavy', 'stats')
+    q.wait('memfd-heavy', pid, expected_status=None)
+    r = q.collect('memfd-heavy', 1, fixture='bridge_memfd_client')[0]
+    q.check('memfd-heavy-unwired', ready.get('ok') is True and ready.get('bytes') == 128 << 20 and r.get('ok') is True and before_wired is not None and held_wired is not None
+            and held_wired - before_wired < 4096 and st.get('window_slots') == 0 and st.get('window_objs') == 0 and st.get('window_bytes') == 0,
+            dict(ready=ready, result=r, wired_before=before_wired, wired_held=held_wired, stats=st))
+
+    for scenario, size, seed in (('fill', 1 << 20, None), ('cross', 1 << 20, None), ('survive', 1 << 20, None), ('grow', 262144, None), ('sparse', 1 << 30, None)):
         extra = ('--die-after-ok',) if scenario == 'survive' else ()
         start_mfd_peer(q, f'memfd-peer-{scenario}', *extra)
+        calls = q.bridge(f'stats-before-{scenario}', 'stats').get('calls', 0)
         r = client(f'memfd-{scenario}', '/run/lkl-bridge/mfd-0', scenario, '--size', str(size))
         q.check(f'memfd-{scenario}', r.get('ok') is True, r)
         if scenario == 'survive':
@@ -424,26 +444,24 @@ def memfd_gate(q):
             delta = served[0].get('wired_delta')
             # three touched 64 KiB chunks = 48 wired pages; anything near the object's 262144 pages would mean the whole object was wired.  The counter is the FreeBSD system's wired total, so the
             # chunks the earlier steps released (asynchronously) can lower the delta (25 and 30 were seen with the same 3 chunks): only 'not the whole object' is the check
-            q.check('memfd-sparse-wired', isinstance(delta, int) and 16 <= delta <= 200, dict(delta=delta))
+            q.check('memfd-sparse-wired', isinstance(delta, int) and delta < 4096, dict(delta=delta))
         good, st = stats_clean(f'stats-memfd-{scenario}')
         q.check(f'memfd-{scenario}-released', good, st)
+        # a connection that waits for the server is asleep: a few lines cost tens of bridge calls (a receiver waking itself made 100000 and more per scenario)
+        q.check(f'memfd-{scenario}-bridge-quiet', st.get('calls', 0) - calls < 2000, dict(before=calls, after=st.get('calls')))
 
-    # wired-page balance (G-H1: the leak that shm_unmap's EINVAL on merged kernel_map entries caused): ten rounds, each a fresh guest process that creates a 16 MiB memfd, touches all of its pages and
-    # drops it (round 0 is an unjudged warm-up: the first process pays one-time costs; the baseline is taken after it).  The FreeBSD system's wired page count must stay where it was
-    # (+-512 pages over the ten judged rounds, 2 s settle: the leak was +4130 pages PER round, so 41k over ten; background drift measured +122 / +149 on an idle 14.4 VM) and no window slot, object or byte may be left.
-    def wired(step):
-        out = q.run(step, 'sysctl -n vm.stats.vm.v_wire_count').get('stdout', '').strip()
-        return int(out) if out.isdigit() else None
-
+    # wired-page balance (G-H1: the leak that shm_unmap's EINVAL on merged kernel_map entries caused): ten rounds, each a fresh guest process that creates a 16 MiB memfd, fills it, sends it
+    # (every chunk becomes a host window) and drops it (round 0 is an unjudged warm-up: the first process pays one-time costs; the baseline is taken after it).  The FreeBSD system's wired page count
+    # must stay where it was (+-512 pages over the ten judged rounds, 2 s settle: the leak was +4130 pages PER round, so 41k over ten; background drift measured +122 / +149 on an idle 14.4 VM) and
+    # no window slot, object or byte may be left.
+    start_mfd_peer(q, 'memfd-peer-rounds')
     time.sleep(2.0)
     wired('memfd-wire-before')
     wire_before, series, round_ok = None, [], True
     rounds = int(os.environ.get('BRIDGE_WIRE_ROUNDS', '10'))       # 10 judged rounds; a long run (200) tells a plateau from a slow leak
     for i in range(rounds + 1):
-        pid = q.spawn(f'memfd-rounds-{i}', q.fixture_dir_linux + '/memfd_rounds-linux', '--size', str(16 << 20), console=True)
-        q.wait(f'memfd-rounds-{i}', pid, expected_status=None)
-        row = q.collect(f'memfd-rounds-{i}', 1, fixture='memfd_rounds')[0]
-        round_ok = round_ok and row.get('ok') is True and row.get('pages_touched') == 4096
+        r = client(f'memfd-rounds-{i}', '/run/lkl-bridge/mfd-0', 'fill', '--size', str(16 << 20))
+        round_ok = round_ok and r.get('ok') is True
         time.sleep(2.0)
         series.append(wired(f'memfd-wire-round-{i}'))
     wire_before, wire_after = series[0], series[-1]
@@ -453,31 +471,33 @@ def memfd_gate(q):
     q.check('memfd-wire-balance-slots', good, st)
     # kernel-side copies into / out of a MAP_SHARED mapping of a FreeBSD-backed memfd (libpulse receives audio straight into its memfd pool): recv/read INTO untouched and touched chunks, across page and 64 KiB chunk boundaries,
     # send/write OUT OF it, and a concurrent truncate-shrink / punch-hole; byte-exact, no EFAULT (the uaccess path used to refuse VM_PFNMAP pages: hostshm_policy / ext_user/uaccess.c pin)
-    pid = q.spawn('memfd-kcopy', q.fixture_dir_linux + '/memfd_kcopy-linux', console=True)
+    start_mfd_peer(q, 'memfd-peer-kcopy')
+    pid = q.spawn('memfd-kcopy', q.fixture_dir_linux + '/memfd_kcopy-linux', '/run/lkl-bridge/mfd-0', console=True)
     q.wait('memfd-kcopy', pid, expected_status=None)
     row = q.collect('memfd-kcopy', 1, fixture='memfd_kcopy')[0]
     q.check('memfd-kernel-copy', row.get('ok') is True and row.get('errno') == 0 and row.get('checks', 0) >= 9, row)
     good, st = stats_clean('stats-memfd-kernel-copy')
     q.check('memfd-kernel-copy-released', good, st)
 
-    before = q.bridge('stats-before-exec', 'stats')
-    # an exec memfd (memfd_create("wine-mapping", MFD_EXEC): what Proton-GE / Arch Wine back wl_shm pools with) is an ordinary Linux file in the guest and a POOL source: the server gets a
-    # NON-executable shadow with the same content (pattern, stores through the mapping, a store followed by munmap); the guest's own memfd stays exec-capable inside the guest
-    start_pool_peer(q, 'memfd-peer-exec', 'mfd-0')
-    pid = q.spawn('memfd-exec', q.fixture_dir_linux + '/bridge_pool_client-linux', '/run/lkl-bridge/mfd-0', 'memfd', 'exec', console=True)
-    q.wait('memfd-exec', pid, expected_status=None)
-    r = q.collect('memfd-exec', 1, fixture='bridge_pool_client')[0]
-    served = [x for x in parse_rows(q.mgmt('memfd-exec-peer-log', 'cat /tmp/bridge_pool_peer.log; pkill -9 bridge_pool_peer; true'), 'bridge_pool_peer') if x.get('event') == 'served']
-    st = q.bridge('stats-after-exec', 'stats')
-    for _ in range(20):             # the pool ends with the connection, its shadow object with the memfd's last reference
-        if st.get('conns_live') == 0 and st.get('pool_released') == st.get('pool_opened') and st.get('window_objs') == 0:
-            break
-        time.sleep(1.0)
-        st = q.bridge('stats-after-exec-again', 'stats')
-    q.check('memfd-exec-pooled', r.get('ok') is True and r.get('initial') == 1 and r.get('commit_mmap') == 1 and r.get('munmap_store') == 1 and len(served) == 1 and served[0].get('bad') == 0
-            and served[0].get('end') == 'quit' and st.get('pool_opened', 0) == before.get('pool_opened', 0) + 1 and st.get('pool_released') == st.get('pool_opened') and st.get('pool_refused') == before.get('pool_refused', 0)
-            and st.get('rights_rejected') == before.get('rights_rejected', 0), dict(client=r, peer=served, before=before, after=st))
-    q.check('memfd-exec-closed', st.get('opened') == before.get('opened', 0) + 1 and st.get('closed') == st.get('opened') and st.get('conns_live') == 0 and st.get('window_objs') == 0, dict(before=before, after=st))
+    # a memfd that cannot move is a POOL source: the server gets a NON-executable shadow with the same content (pattern, stores through the mapping, a store followed by munmap).
+    # exec: memfd_create("wine-mapping", MFD_EXEC), what Proton-GE / Arch Wine back wl_shm pools with; it stays exec-capable inside the guest.  private: a memfd that also has a private mapping.
+    for variant in ('exec', 'private'):
+        before = q.bridge(f'stats-before-{variant}', 'stats')
+        start_pool_peer(q, f'memfd-peer-{variant}', 'mfd-0')
+        pid = q.spawn(f'memfd-{variant}', q.fixture_dir_linux + '/bridge_pool_client-linux', '/run/lkl-bridge/mfd-0', 'memfd', variant, console=True)
+        q.wait(f'memfd-{variant}', pid, expected_status=None)
+        r = q.collect(f'memfd-{variant}', 1, fixture='bridge_pool_client')[0]
+        served = [x for x in parse_rows(q.mgmt(f'memfd-{variant}-peer-log', 'cat /tmp/bridge_pool_peer.log; pkill -9 bridge_pool_peer; true'), 'bridge_pool_peer') if x.get('event') == 'served']
+        st = q.bridge(f'stats-after-{variant}', 'stats')
+        for _ in range(20):             # the pool ends with the connection, its shadow object with the memfd's last reference
+            if st.get('conns_live') == 0 and st.get('pool_released') == st.get('pool_opened') and st.get('window_objs') == 0:
+                break
+            time.sleep(1.0)
+            st = q.bridge(f'stats-after-{variant}-again', 'stats')
+        q.check(f'memfd-{variant}-pooled', r.get('ok') is True and r.get('initial') == 1 and r.get('commit_mmap') == 1 and r.get('munmap_store') == 1 and len(served) == 1 and served[0].get('bad') == 0
+                and served[0].get('end') == 'quit' and st.get('pool_opened', 0) == before.get('pool_opened', 0) + 1 and st.get('pool_released') == st.get('pool_opened') and st.get('pool_refused') == before.get('pool_refused', 0)
+                and st.get('rights_rejected') == before.get('rights_rejected', 0), dict(client=r, peer=served, before=before, after=st))
+        q.check(f'memfd-{variant}-closed', st.get('opened') == before.get('opened', 0) + 1 and st.get('closed') == st.get('opened') and st.get('conns_live') == 0 and st.get('window_objs') == 0, dict(before=before, after=st))
 
     # hot server restarts with live memfds: ten cycles
     for i in range(10):
@@ -488,7 +508,7 @@ def memfd_gate(q):
     good, st = stats_clean('stats-memfd-cycles')
     q.check('memfd-cycles-released', good, st)
 
-    # memfd_shm=off: replace the endpoint by one that opted out; memfds are stock again (exec allowed, not sendable)
+    # memfd_shm=off: replace the endpoint by one that opted out; memfds never move (and are not sendable)
     q.bridge('remove-mfd', 'remove', '--id', str(add.get('id')))
     off = q.bridge('add-mfd-off', 'add', '--dir', SERVER_DIR, '--name', 'mfd-0', '--guest', '/run/lkl-bridge/mfd-0', '--mode', '0666', '--no-memfd-shm')
     q.check('memfd-off-endpoint-added', off.get('eps_live') == 1, off)
@@ -505,6 +525,23 @@ def memfd_gate(q):
     q.check('end-upcalls-zero', end['nupcall'] == base['nupcall'], dict(base=base, end=end))
     q.check('end-wired-unchanged', end['mem_wired_bytes'] == base['mem_wired_bytes'], dict(base=base, end=end))
     q.check('end-kproc-fds', q.kproc_fds('end-fds') <= base_fds + 1, dict(base=base_fds))
+
+
+def memfdshort_gate(q):
+    """A page fault and a write() into a crossed memfd while the host has no page for the new chunk: the waiter must not keep the CPU (one LKL CPU).
+    The shortage is modelled by the test blob's boot knobs win_short_ms=3000 win_short_off_kib=4096 (core/bridge/window.c test_short)."""
+    add = q.bridge('add-mfd', 'add', '--dir', SERVER_DIR, '--name', 'mfd-0', '--guest', '/run/lkl-bridge/mfd-0', '--mode', '0666', '--max-conn', '8')
+    q.check('memfdshort-endpoint-added', add.get('eps_live') == 1, add)
+    time.sleep(2.0)
+    start_mfd_peer(q, 'memfd-peer-short')
+    pid = q.spawn('memfd-short', q.fixture_dir_linux + '/bridge_memfd_client-linux', '/run/lkl-bridge/mfd-0', 'short', console=True)
+    q.wait('memfd-short', pid, expected_status=None)
+    r = q.collect('memfd-short', 1, fixture='bridge_memfd_client')[0]
+    q.check('memfdshort-cpu-free', r.get('max_gap_ms', 1e9) < 500, r)
+    q.check('memfdshort-waited', r.get('ok') is True and r.get('fault_ms', 0) >= 2500 and r.get('copy_ms', 0) >= 2000, r)
+    time.sleep(1.0)
+    st = q.bridge('stats-memfdshort', 'stats')
+    q.check('memfdshort-released', st.get('window_slots') == 0 and st.get('window_objs') == 0 and st.get('window_bytes') == 0, st)
 
 
 def wlshm_gate(q):
@@ -1318,26 +1355,28 @@ def selfcheck():
 
 
 def main():
-    gates = ('bridge', 'wayland', 'shm', 'memfd', 'wlshm', 'relay', 'filepool')
+    gates = ('bridge', 'wayland', 'shm', 'memfd', 'memfdshort', 'wlshm', 'relay', 'filepool')
     if len(sys.argv) >= 2 and sys.argv[1] == 'selfcheck':
         return selfcheck()
     if len(sys.argv) < 2 or sys.argv[1] not in gates:
-        sys.exit('usage: core-bridge.py {bridge|wayland|shm|memfd|wlshm|relay|filepool|selfcheck} [harness options: --slot N --tier 11|11.0|14 --blob ... --output ...]')
+        sys.exit('usage: core-bridge.py {bridge|wayland|shm|memfd|memfdshort|wlshm|relay|filepool|selfcheck} [harness options: --slot N --tier 11|11.0|14 --blob ... --output ...]')
     gate = sys.argv.pop(1)
     options = sys.argv[1:]
     if '--output' not in options:
         sys.argv.extend(['--output', str(ROOT / f'artifacts/core-bridge-{gate}.jsonl')])
     if '--ram-mib' not in options:
         sys.argv.extend(['--ram-mib', '512'])
+    if gate == 'memfdshort':            # one LKL CPU: a waiter that kept it would stop every other thread; the knobs model the host's page shortage
+        sys.argv.extend(['--ncpus', '1', '--cmdline', 'loglevel=7 win_short_ms=3000 win_short_off_kib=4096'])
     q = Bridge('bridge')
     q.up_args = ()
-    q.planned = (['shm-endpoint-added', 'shm-rw', 'shm-big', 'shm-ro', 'shm-revoke-sigbus', 'shm-null-inert', 'shm-null-counters', 'shm-end-no-slots', 'end-kthreads-baseline', 'end-upcalls-zero', 'end-kproc-fds'] if gate == 'shm' else ['wlshm-endpoint-added', 'wlshm-control', 'wlshm-guest-client', 'wlshm-guest-pixels-1', 'wlshm-guest-pixels-2', 'wlshm-plain-pooled', 'wlshm-plain-pixels-1', 'wlshm-plain-pixels-2', 'wlshm-plain-counters', 'wlshm-end-clean', 'end-kthreads-baseline', 'end-upcalls-zero', 'end-kproc-fds'] if gate == 'wlshm' else ['memfd-endpoint-added', 'memfd-local', 'memfd-fill', 'memfd-survive', 'memfd-grow', 'memfd-sparse', 'memfd-sparse-wired', 'memfd-exec-pooled', 'memfd-exec-closed', 'memfd-cycles-released', 'memfd-wire-balance', 'memfd-wire-balance-slots', 'memfd-kernel-copy', 'memfd-kernel-copy-released', 'memfd-off-local', 'end-kthreads-baseline', 'end-upcalls-zero', 'end-kproc-fds'] if gate == 'memfd' else ['wayland-endpoint-added', 'control-probe-ok', 'guest-probe-ok', 'globals-identical-to-native', 'hotplug-no-live-conns', 'end-kthreads-baseline', 'end-upcalls-zero', 'end-kproc-fds'] if gate == 'wayland' else ['endpoint-added', 'control-echo-ok', 'absent-reset-econnreset', 'echo-1m', 'echo-64m', 'churn-counts', 'cap-8', 'midstream-reset',
+    q.planned = (['shm-endpoint-added', 'shm-rw', 'shm-big', 'shm-ro', 'shm-revoke-sigbus', 'shm-null-inert', 'shm-null-counters', 'shm-end-no-slots', 'end-kthreads-baseline', 'end-upcalls-zero', 'end-kproc-fds'] if gate == 'shm' else ['wlshm-endpoint-added', 'wlshm-control', 'wlshm-guest-client', 'wlshm-guest-pixels-1', 'wlshm-guest-pixels-2', 'wlshm-plain-pooled', 'wlshm-plain-pixels-1', 'wlshm-plain-pixels-2', 'wlshm-plain-counters', 'wlshm-end-clean', 'end-kthreads-baseline', 'end-upcalls-zero', 'end-kproc-fds'] if gate == 'wlshm' else ['memfdshort-endpoint-added', 'memfdshort-waited', 'memfdshort-cpu-free', 'memfdshort-released'] if gate == 'memfdshort' else ['memfd-endpoint-added', 'memfd-local', 'memfd-heavy-unwired', 'memfd-fill', 'memfd-cross', 'memfd-survive', 'memfd-grow', 'memfd-sparse', 'memfd-sparse-wired', 'memfd-exec-pooled', 'memfd-exec-closed', 'memfd-private-pooled', 'memfd-private-closed', 'memfd-cycles-released', 'memfd-wire-balance', 'memfd-wire-balance-slots', 'memfd-kernel-copy', 'memfd-kernel-copy-released', 'memfd-off-local', 'end-kthreads-baseline', 'end-upcalls-zero', 'end-kproc-fds'] if gate == 'memfd' else ['wayland-endpoint-added', 'control-probe-ok', 'guest-probe-ok', 'globals-identical-to-native', 'hotplug-no-live-conns', 'end-kthreads-baseline', 'end-upcalls-zero', 'end-kproc-fds'] if gate == 'wayland' else ['endpoint-added', 'control-echo-ok', 'absent-reset-econnreset', 'echo-1m', 'echo-64m', 'churn-counts', 'cap-8', 'midstream-reset',
                  'endpoint-removed', 're-added-echo', 'chaos-no-live-conns', 'end-kthreads-baseline', 'end-upcalls-zero', 'end-kproc-fds', 'teardown-live-conn'])
     if gate == 'relay':
         q.planned = list(RELAY_STEPS)
     if gate == 'filepool':
         q.planned = list(FILEPOOL_STEPS)
-    return q.execute({'bridge': bridge_gate, 'wayland': wayland_gate, 'shm': shm_gate, 'memfd': memfd_gate, 'wlshm': wlshm_gate, 'relay': relay_gate, 'filepool': filepool_gate}[gate])
+    return q.execute({'bridge': bridge_gate, 'wayland': wayland_gate, 'shm': shm_gate, 'memfd': memfd_gate, 'memfdshort': memfdshort_gate, 'wlshm': wlshm_gate, 'relay': relay_gate, 'filepool': filepool_gate}[gate])
 
 
 if __name__ == '__main__':

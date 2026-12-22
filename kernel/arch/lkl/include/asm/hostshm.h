@@ -3,9 +3,14 @@
 #define _ASM_LKL_HOSTSHM_H
 
 #include <linux/types.h>
+#include <linux/mm_types.h>
 
 struct file;
+struct inode;
+struct kiocb;
+struct iov_iter;
 struct vm_area_struct;
+struct vm_fault;
 struct lkl_bridge_request;
 struct lkl_hostshm;
 
@@ -13,9 +18,10 @@ struct lkl_hostshm;
 int lkl_bridge_window_call(int operation, struct lkl_bridge_request *request);
 
 /*
- * Linux files whose pages are FreeBSD shared-memory objects (see core/bridge/window.h).  A hostshm file maps the object's window pages into VM_PFNMAP
- * VMAs; the PFNs are the kernel addresses of the object's kernel mapping (LKL physical == kernel virtual) and have no struct page.  Mappings are never
- * executable.  The file owns the core's window slot and releases it when the last reference goes.
+ * Linux files whose pages are FreeBSD shared-memory objects (see core/bridge/window.h): the objects a FreeBSD server sent, and the memfds that crossed
+ * the bridge to one.  Their pages are the object's window pages, mapped into VM_PFNMAP VMAs; the PFNs are the kernel addresses of the object's kernel
+ * mapping (LKL physical == kernel virtual) and have no struct page.  Mappings are never executable.  The inode owns the core's window slots and releases
+ * them when the last reference goes.
  */
 
 /* True iff `pfn` lies in a live hostshm file's window range (the only non-RAM PFNs the projection and uaccess accept). */
@@ -56,12 +62,23 @@ bool lkl_hostshm_file_is(const struct file *file);
 bool lkl_hostshm_vma_growable(const struct vm_area_struct *vma);
 /* The right to send for this file over the bridge: kind (LKL_BRIDGE_RIGHT_*) and the core handle (window slot of an import, object of a memfd). */
 bool lkl_hostshm_file_right(const struct file *file, unsigned int *kind, u64 *handle);
-/* memfd_create(): turn hostshm memfds on/off (the bridge: any live endpoint that did not opt out), and make one.  ERR_PTR(-ENOSYS): not sharing, the caller makes
- * the ordinary Linux memfd. */
+/* Memfd sharing on/off (the bridge: any live endpoint that did not opt out). */
 void lkl_hostshm_memfd_enable(bool on);
+/* memfd_create(): while sharing is on, the memfd may cross later.  It is an ordinary shmem file until then. */
+void lkl_hostshm_memfd_share(struct file *file);
+/* The memfd's descriptor is crossing the bridge: move its content into a FreeBSD object.  0 (now or before), else it is unchanged: -EINVAL not a shareable
+ * memfd, -ENOSYS sharing off, -EBUSY (private, executable or pinned), an error of the object calls. */
+int lkl_hostshm_memfd_promote(struct file *file);
+/* A new memfd that is a FreeBSD object from the start, for the kernel's own use.  ERR_PTR(-ENOSYS): not sharing. */
 struct file *lkl_hostshm_memfd_create(const char *name);
-/* The seals word of a hostshm memfd (mm/memfd.c), NULL for any other hostshm file. */
-unsigned int *lkl_hostshm_seals_ptr(struct file *file);
+/* mm/shmem.c, for a memfd that crossed (SHMEM_I(inode)->lkl_hostshm).  write, truncate and fallocate run under the inode lock. */
+int lkl_hostshm_memfd_mmap(struct lkl_hostshm *hs, struct vm_area_struct *vma);
+vm_fault_t lkl_hostshm_memfd_adopt_fault(struct vm_fault *vmf);
+ssize_t lkl_hostshm_memfd_read(struct lkl_hostshm *hs, struct kiocb *iocb, struct iov_iter *to);
+ssize_t lkl_hostshm_memfd_write(struct lkl_hostshm *hs, struct kiocb *iocb, struct iov_iter *from);
+int lkl_hostshm_memfd_truncate(struct lkl_hostshm *hs, loff_t size);
+long lkl_hostshm_memfd_fallocate(struct lkl_hostshm *hs, int mode, loff_t offset, loff_t len);
+void lkl_hostshm_memfd_free(struct lkl_hostshm *hs);
 /* Revoke every hostshm file of `owner`: their mappings are zapped (synchronously unmapped natively) and later faults raise SIGBUS.  The files and slots live on
  * until closed. */
 void lkl_hostshm_revoke_owner(unsigned long owner);

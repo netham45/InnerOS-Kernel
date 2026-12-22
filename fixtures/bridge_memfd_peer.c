@@ -7,11 +7,14 @@
  *
  * Per connection (line protocol; the guest's descriptor travels with its first line):
  *   S -> C  "READY\n"                               (the wired-page count is sampled here)
- *   C -> S  "MFD <size> <seed> <fill|sparse|grow|survive>\n" + fd
- *   fill/survive: S checks pat(seed, i) over the first min(size, 4 MiB), stores pat(seed+1), "OK1\n"; C stores pat(seed+2), "WROTE\n"; S checks, "OK2\n" | "BAD n\n"
+ *   C -> S  "MFD <size> <seed> <fill|sparse|grow|survive|cross|keep>\n" + fd
+ *   fill/survive: S checks pat(seed, i) over the first min(size, 16 MiB), stores pat(seed+1), "OK1\n"; C stores pat(seed+2), "WROTE\n"; S checks, "OK2\n" | "BAD n\n"
  *                 (survive: S closes right after OK2: the guest memfd must stay valid)
  *   sparse:       S checks three marker bytes at 4096, 5*64K+12288 and 100*64K+40960 of a (typically 1 GiB) object, "SPARSE <wired pages gained>\n"
  *   grow:         as fill for the original size ("OK1"); C grows the file and fills the new part with pat(seed+3); "GROWN <size>\n"; S remaps, checks, "OK2\n"
+ *   keep:         "OK1\n" once mapped; the object stays mapped until C closes
+ *   cross:        a memfd that was in use before it was sent: S checks pat(seed) over [0, 128K), "FARAWAY" at 768K+100 and zeros at 600K, stores pat(seed+1) over
+ *                 [4K, 8K), "OK1\n"; C stores pat(seed+2) over [8K, 12K) and writes pat(seed+3) over [12K, 16K), "WROTE\n"; S checks, "OK2\n" | "BAD n\n"
  * SIGTERM unlinks the socket and exits 0.  FreeBSD 11.x/14.x.
  */
 #define _GNU_SOURCE
@@ -111,7 +114,49 @@ static int serve(int c, int die_after_ok, long *delta_out, char *scen_out)
         rc = 4;
         goto out;
     }
-    fillsz = size < (4u << 20) ? size : (4u << 20);
+    fillsz = size < (16u << 20) ? size : (16u << 20);
+    if (!strcmp(scen, "keep")) {
+        char d;
+
+        if (write(c, "OK1\n", 4) != 4)
+            goto out;
+        while (read(c, &d, 1) > 0)
+            ;
+        rc = 0;
+        goto out;
+    }
+    if (!strcmp(scen, "cross")) {
+        size_t i;
+
+        for (i = 0; i < (128u << 10); i++)
+            if (m[i] != pat(seed, i)) {
+                rc = 12;
+                goto out;
+            }
+        if (memcmp(m + (768u << 10) + 100, "FARAWAY", 7) || m[600u << 10]) {
+            rc = 13;
+            goto out;
+        }
+        for (i = 4096; i < 8192; i++)
+            m[i] = pat(seed + 1, i);
+        if (write(c, "OK1\n", 4) != 4)
+            goto out;
+        if (read_line(c, line, sizeof(line), NULL) < 0 || strcmp(line, "WROTE") != 0) {
+            rc = 14;
+            goto out;
+        }
+        for (i = 0; i < (128u << 10); i++)
+            if (m[i] != pat(i >= 8192 && i < 12288 ? seed + 2 : i >= 12288 && i < 16384 ? seed + 3 : i >= 4096 && i < 8192 ? seed + 1 : seed, i)) {
+                rc = 15;
+                (void)!write(c, "BAD 1\n", 6);
+                goto out;
+            }
+        if (write(c, "OK2\n", 4) != 4)
+            goto out;
+        rc = 0;
+        (void)read_line(c, line, sizeof(line), NULL);
+        goto out;
+    }
     if (!strcmp(scen, "sparse")) {
         size_t offs[3] = { 4096, 5 * 65536 + 12288, 100 * 65536 + 40960 };
         int k, good = 1;

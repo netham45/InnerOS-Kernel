@@ -66,12 +66,14 @@ void ps5_ad_shmmap_install(struct lkl_kimports *imp);
 
 /* kimports-shaped adapters (lkl_kimports.h signatures; lki_ptr = void *, lki_ulong = unsigned long, lkl_s64 = long long). */
 int ps5_ki_shm_map(void *fp, unsigned long size, long long offset, void **memp);
+int ps5_ki_shm_map_nowait(void *fp, unsigned long size, long long offset, void **memp);
 int ps5_ki_shm_unmap(void *fp, void *mem, unsigned long size);
 ps5_u64 ps5_ki_pmap_kextract(ps5_u64 va);
 
 #define PS5_SHMMAP_EIO     5
 #define PS5_SHMMAP_ENOMEM  12
 #define PS5_SHMMAP_EINVAL  22
+#define PS5_SHMMAP_EAGAIN  35
 #define PS5_SHMMAP_MAX     16384u       /* live mappings (one table entry each; = LKL_WIN_MAX, the window table: every chunk of a hostshm memfd is one entry); a full table answers ENOMEM.  4096 filled once in g24 m3bm (684 refusals) */
 
 /* Counters (diagnostics; read by the host test). */

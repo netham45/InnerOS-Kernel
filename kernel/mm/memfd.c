@@ -173,9 +173,6 @@ static int memfd_wait_for_pins(struct address_space *mapping)
 
 unsigned int *memfd_file_seals_ptr(struct file *file)
 {
-	if (lkl_hostshm_file_is(file))
-		return lkl_hostshm_seals_ptr(file);
-
 	if (shmem_file(file))
 		return &SHMEM_I(file_inode(file))->seals;
 
@@ -395,24 +392,20 @@ SYSCALL_DEFINE2(memfd_create,
 					HUGETLB_ANONHUGE_INODE,
 					(flags >> MFD_HUGE_SHIFT) &
 					MFD_HUGE_MASK);
-	} else {
-		/*
-		 * LKL: with a FreeBSD-side bridge configured, a memfd's pages are a FreeBSD shared-memory object (never executable) so it can be
-		 * sent to a FreeBSD server; memfds that ask for MFD_EXEC and hugetlb stay ordinary Linux memfds (a caller that sets neither MFD_EXEC nor MFD_NOEXEC_SEAL is a data memfd), and so does everything when the object cannot be
-		 * created (not configured, table full).
-		 */
-		file = ERR_PTR(-ENOSYS);
-		if (!caller_exec)
-			file = lkl_hostshm_memfd_create(name);
-		if (IS_ERR(file))	/* not sharing, or the object table/budget is full: an ordinary memfd keeps the application working */
-			file = shmem_file_setup(name, 0, VM_NORESERVE);
-	}
+	} else
+		file = shmem_file_setup(name, 0, VM_NORESERVE);
 	if (IS_ERR(file)) {
 		error = PTR_ERR(file);
 		goto err_fd;
 	}
 	file->f_mode |= FMODE_LSEEK | FMODE_PREAD | FMODE_PWRITE;
 	file->f_flags |= O_LARGEFILE;
+	/*
+	 * LKL: a data memfd (the caller set neither MFD_EXEC nor MFD_HUGETLB) may be sent to a FreeBSD server over the bridge.  It is
+	 * stock shmem until it is, then its content moves to a FreeBSD shared-memory object (arch/lkl/kernel/hostshm.c).
+	 */
+	if (!caller_exec && !(flags & MFD_HUGETLB))
+		lkl_hostshm_memfd_share(file);
 
 	if (flags & MFD_NOEXEC_SEAL) {
 		struct inode *inode = file_inode(file);

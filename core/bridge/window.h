@@ -53,6 +53,8 @@ struct lkl_win_stats {
     lkl_u64 objs_created, objs_released, obj_grows, obj_chunks;
     lkl_u32 objs_live;
     lkl_u64 unmap_stuck;                        /* shm_unmap refused a slot that must be unmappable on its own: the slot stays pending (wired) */
+    lkl_u64 obj_bytes;                          /* of bytes_live, the chunks of memfd objects (the rest are imports) */
+    lkl_u64 short_maps;                         /* chunk maps answered EAGAIN: the host had no page */
 };
 
 #if LKL_MM_DIAG
@@ -118,7 +120,8 @@ int lkl_win_revoke(lkl_u64 id);
 /* Memfd objects.  create: a new empty anonymous object (ENOSYS without the imports; ENOSPC when the table is full).  resize: grow the FreeBSD object to
  * at least `size` bytes (a smaller or equal request succeeds without doing anything: objects never shrink; ENOMEM/EFBIG/EINVAL from FreeBSD).  map: shm_map
  * [off, off+len) (page aligned, inside the object's grown size, at most one chunk) into a slot (ENOSPC over the byte budget or with no slot).  release: the
- * object handle is dead for new maps; its file reference is dropped with the last chunk.  A slot handle is released with lkl_win_release. */
+ * object handle is dead for new maps; its file reference is dropped with the last chunk.  A slot handle is released with lkl_win_release.  create and resize allocate and may
+ * sleep (the bridge runs them on its thread); map never sleeps for host memory (on the PS5: ps5_ki_shm_map_nowait): EAGAIN (35) when there is no page. */
 int lkl_win_obj_create(lkl_u64 *id);
 int lkl_win_obj_resize(lkl_u64 id, lkl_u64 size);
 int lkl_win_obj_map(lkl_u64 id, lkl_u64 off, lkl_u64 len, struct lkl_win_info *out);

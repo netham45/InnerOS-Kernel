@@ -21,6 +21,7 @@
 enum lkl_bridge_irq_kind {
 	LKL_BRIDGE_IRQ_DATA = 0,	/* a native socket became readable/writable/closed */
 	LKL_BRIDGE_IRQ_CONFIG = 1,	/* the endpoint table changed */
+	LKL_BRIDGE_IRQ_CALL = 2,	/* a call answered LKL_BRIDGE_PENDING has finished: not socket readiness */
 };
 
 enum lkl_bridge_operation {
@@ -44,7 +45,16 @@ enum lkl_bridge_operation {
 	LKL_BRIDGE_OP_RELAY_CLOSE,	/* handle = relay: close the native descriptor and the handle (idempotent for a relay whose connection is gone) */
 	LKL_BRIDGE_OP_POOL_STAT,	/* flags = LKL_BRIDGE_POOL_STAT_*, length = the amount to add to that counter (the guest batches); no handle: -EINVAL for an unknown kind, -ENODEV when the core is down */
 	LKL_BRIDGE_OP_WIN_KADDR,	/* offset = the Linux-visible address of one page of a LIVE window slot (page aligned; for the virtio-gpu host-visible region: region base + offset), flags = the access Linux wants (bit0 read, bit1 write; execute is refused): address = the page's KERNEL address, valid while Linux keeps the slot's mapping (the caller holds the mmap_lock of a VMA over it); -ENODEV unknown/retired/revoked slot or core down, -EACCES write to a read-only object, -EINVAL bad access */
+	LKL_BRIDGE_OP_CALL_POLL,	/* pending = the record of a call that answered LKL_BRIDGE_PENDING: its result and out fields, or LKL_BRIDGE_PENDING again */
 };
+
+/*
+ * The socket operations, OBJ_CREATE and OBJ_RESIZE run on the core's bridge thread, which may sleep for host memory.  A caller that set `async` gets
+ * LKL_BRIDGE_PENDING when the thread has not answered at once; it must then wait WITHOUT holding a CPU (the data irq is raised when it answers) and
+ * CALL_POLL until another value comes back.  The request's buffer must stay allocated until then; rights and the other fields are copied.
+ * No operation sleeps for host memory on the calling thread: OBJ_MAP answers -EAGAIN instead.
+ */
+#define LKL_BRIDGE_PENDING	(-529)	/* -EIOCBQUEUED */
 
 /* Descriptors travel with data: SEND carries rights (the first byte of the chunk), RECV returns them (the first byte of the returned chunk). */
 enum lkl_bridge_right_kind {
@@ -107,6 +117,8 @@ struct lkl_bridge_request {
 	unsigned int nrights;			/* SEND: count; RECV: out, count returned */
 	unsigned long offset;			/* OBJ_MAP: byte offset into the object */
 	unsigned long address;			/* OBJ_MAP: out, the kernel address of the mapped chunk */
+	unsigned int async;			/* the caller takes LKL_BRIDGE_PENDING and polls */
+	unsigned long pending;			/* LKL_BRIDGE_PENDING: out, the core's record for CALL_POLL */
 };
 
 struct lkl_bridge_ops {

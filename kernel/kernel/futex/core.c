@@ -204,11 +204,12 @@ static u64 get_inode_sequence_number(struct inode *inode)
 }
 
 /*
- * LKL: a shared futex word in a hostshm file (memfd_create with the bridge configured, or an imported window: a FreeBSD shared-memory object mapped as a
+ * LKL: a shared futex word in a hostshm file (a memfd that crossed the bridge, or an imported window: a FreeBSD shared-memory object mapped as a
  * VM_PFNMAP|VM_IO mapping, kernel/arch/lkl/kernel/hostshm.c) has no struct page, so get_user_pages_fast() fails with -EFAULT and glibc aborts on the
  * "unexpected" errno (Firefox's canvas CrossProcessSemaphore: sem_timedwait on a memfd word).  Such a mapping needs no page: the file is its own identity.
  * The key is the file mapping key of a page-cache page, (inode sequence number, file page index, offset): vm_pgoff is the file offset for a memfd and the
- * window's first PFN for an import, which is stable and unique per inode.  Returns 1 with the key filled, 0 when this is not a hostshm mapping (the stock
+ * window's first PFN for an import, which is stable and unique per inode.  A memfd has the same key before it crosses (the stock path, a shmem page of the
+ * same inode), so a waiter queued then is found by a waker afterwards.  Returns 1 with the key filled, 0 when this is not a hostshm mapping (the stock
  * path follows).
  */
 static int lkl_futex_hostshm_key(struct mm_struct *mm, unsigned long address,
@@ -219,8 +220,7 @@ static int lkl_futex_hostshm_key(struct mm_struct *mm, unsigned long address,
 
 	mmap_read_lock(mm);
 	vma = find_vma(mm, address);
-	if (vma && vma->vm_start <= address &&
-	    (vma->vm_flags & (VM_SHARED | VM_PFNMAP)) == (VM_SHARED | VM_PFNMAP) &&
+	if (vma && vma->vm_start <= address && (vma->vm_flags & VM_MAYSHARE) &&
 	    lkl_hostshm_file_is(vma->vm_file)) {
 		key->both.offset |= FUT_OFF_INODE;
 		key->shared.i_seq = get_inode_sequence_number(file_inode(vma->vm_file));
@@ -307,10 +307,10 @@ int get_futex_key(u32 __user *uaddr, unsigned int flags, union futex_key *key,
 	key->both.offset = address & ~PAGE_MASK;
 	address &= PAGE_MASK;
 
+again:
 	if (lkl_futex_hostshm_key(mm, address, key))
 		return 0;
 
-again:
 	/* Ignore any VERIFY_READ mapping (futex common case) */
 	if (unlikely(should_fail_futex(true)))
 		return -EFAULT;
@@ -324,9 +324,12 @@ again:
 		err = get_user_pages_fast(address, 1, 0, &page);
 		ro = 1;
 	}
-	if (err < 0)
+	if (err < 0) {
+		/* The memfd may have crossed while the page was being looked up. */
+		if (err == -EFAULT && lkl_futex_hostshm_key(mm, address, key))
+			return 0;
 		return err;
-	else
+	} else
 		err = 0;
 
 	/*
@@ -380,7 +383,8 @@ again:
 		if (shmem_swizzled)
 			goto again;
 
-		return -EFAULT;
+		/* Truncated: by a crossing memfd the key is the file's still. */
+		return lkl_futex_hostshm_key(mm, address, key) ? 0 : -EFAULT;
 	}
 
 	/*

@@ -5,6 +5,9 @@
  *   bridge_memfd_client local                 memfd semantics without any server: create/truncate/map/rw/pread/reopen/fork/seals/shrink/fallocate/many
  *   bridge_memfd_client PATH fill|sparse|grow|exec|survive [--size N]
  *                                             send a memfd to bridge_memfd_peer over the bridge socket PATH and prove the sharing
+ *   bridge_memfd_client PATH cross            a memfd in use (mappings, racing stores and writes, seals, a futex waiter) is sent: it moves to a host object under its users
+ *   bridge_memfd_client PATH short            faults and writes into a crossed memfd while the host has no page (test blob knobs): the CPU stays free
+ *   bridge_memfd_client heavy N               N populated 1 MiB memfds held open: the host's wired pages must not grow
  *
  * Every check is a JSON field; "ok" is the conjunction of the checks that must hold on EVERY Linux.  Fields that legitimately differ between a stock memfd
  * and a FreeBSD-backed one (PROT_EXEC refused, MAP_PRIVATE|PROT_WRITE refused, hole punching) are reported as "diff_*" and asserted by the driver only
@@ -14,6 +17,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -26,8 +30,10 @@
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <linux/falloc.h>
+#include <linux/futex.h>
 
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 1u
@@ -665,7 +671,7 @@ static int run_peer(const char *path, const char *scenario, size_t size)
             m[offs[k]] = (unsigned char)(0x40 + k);
         touched = 1;
     } else {
-        size_t fillsz = size < (4u << 20) ? size : (4u << 20);
+        size_t fillsz = size < (16u << 20) ? size : (16u << 20);
         size_t i;
 
         for (i = 0; i < fillsz; i++)
@@ -687,7 +693,7 @@ static int run_peer(const char *path, const char *scenario, size_t size)
     }
     reply_ok = !strncmp(l, "OK1", 3) || !strncmp(l, "SPARSE", 6) || !strncmp(l, "GROWN", 5);
     if (!strcmp(scenario, "fill") || !strcmp(scenario, "survive")) {
-        size_t fillsz = size < (4u << 20) ? size : (4u << 20);
+        size_t fillsz = size < (16u << 20) ? size : (16u << 20);
         int i;
 
         for (i = 0; i < 2000 && !s2c; i++) {                              /* the server's store appears in our mapping without a syscall */
@@ -744,6 +750,363 @@ report:
     return 0;
 }
 
+/* ---- the crossing: a memfd is ordinary guest RAM until it is sent; everything that held before must hold after ---- */
+
+#define KIB(n) ((size_t)(n) << 10)
+#define CROSS_SIZE KIB(1024)
+#define W_PRE KIB(400)                 /* futex word waited on before the crossing (never touched until then) */
+#define W_POST KIB(404)
+
+static int dial_peer(const char *path, const char *who)
+{
+    struct sockaddr_un un;
+    char l[64];
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+
+    memset(&un, 0, sizeof(un));
+    un.sun_family = AF_UNIX;
+    strncpy(un.sun_path, path, sizeof(un.sun_path) - 1);
+    if (connect(s, (struct sockaddr *)&un, sizeof(un)) != 0 || read_line(s, l, sizeof(l)) < 0 || strcmp(l, "READY") != 0) {
+        printf("{\"fixture\":\"bridge_memfd_client\",\"mode\":\"%s\",\"ok\":false,\"stage\":\"dial\",\"errno\":%d}\n", who, errno);
+        exit(1);
+    }
+    return s;
+}
+
+static int send_memfd(int s, const char *scen, size_t size, unsigned seed, int fd)
+{
+    char hdr[96], l[64];
+
+    snprintf(hdr, sizeof(hdr), "MFD %zu %u %s\n", size, seed, scen);
+    return send_fd(s, hdr, strlen(hdr), fd) == 0 && read_line(s, l, sizeof(l)) >= 0 && !strcmp(l, "OK1");
+}
+
+/* A process that sleeps in FUTEX_WAIT on a shared word: 0 = woken with the word set, 1 = the wake never came. */
+static pid_t futex_child(volatile uint32_t *w)
+{
+    pid_t c = fork();
+
+    if (c == 0) {
+        struct timespec to = { 20, 0 };
+
+        while (__atomic_load_n(w, __ATOMIC_ACQUIRE) == 0)
+            if (syscall(SYS_futex, w, FUTEX_WAIT, 0, &to, NULL, 0) != 0 && errno == ETIMEDOUT)
+                _exit(1);
+        _exit(0);
+    }
+    return c;
+}
+
+static int futex_release(volatile uint32_t *w, pid_t child)
+{
+    int st = 0, woken;
+
+    __atomic_store_n(w, 1, __ATOMIC_RELEASE);
+    woken = (int)syscall(SYS_futex, w, FUTEX_WAKE, 1, NULL, NULL, 0);
+    return waitpid(child, &st, 0) == child && WIFEXITED(st) && WEXITSTATUS(st) == 0 && woken == 1;
+}
+
+/* Stores that race the crossing: every one that returned must still be there.  Each slot is written once, so a lost store cannot be healed by a later one. */
+struct racer {
+    volatile uint32_t *slot;           /* NULL: pwrite() into fd at off instead */
+    int fd;
+    off_t off;
+    volatile int stop;
+    unsigned n, cap, failed;
+};
+
+static void *racer_main(void *p)
+{
+    struct racer *r = p;
+
+    while (!r->stop && r->n < r->cap) {
+        uint32_t v = r->n + 1;
+
+        if (r->slot)
+            r->slot[r->n] = v;
+        else if (pwrite(r->fd, &v, sizeof(v), r->off + (off_t)r->n * 4) != 4)
+            r->failed++;
+        r->n++;
+        if (!(r->n & 15))
+            usleep(1000);
+    }
+    return NULL;
+}
+
+static int racer_holds(const struct racer *r, const uint32_t *at)
+{
+    unsigned i;
+
+    for (i = 0; i < r->n; i++)
+        if (at[i] != i + 1)
+            return 0;
+    return r->n > 0 && !r->failed;
+}
+
+static int range_is(const unsigned char *m, size_t from, size_t to, uint32_t seed)
+{
+    size_t i;
+
+    for (i = from; i < to; i++)
+        if (m[i] != pat(seed, i))
+            return 0;
+    return 1;
+}
+
+static void put_range(unsigned char *m, size_t from, size_t to, uint32_t seed)
+{
+    size_t i;
+
+    for (i = from; i < to; i++)
+        m[i] = pat(seed, i);
+}
+
+static int run_cross(const char *path)
+{
+    static unsigned char whole[CROSS_SIZE];
+    struct racer ra = { .cap = KIB(128) / 4 }, rw = { .cap = KIB(64) / 4, .off = KIB(256) };
+    pthread_t ta, tw;
+    unsigned char *m1, *m2, *m3, *wide, *tail, *ro;
+    unsigned seed = 51;
+    int fd, s, st = 0, pre, before_ok, sent, racing, s2c, c2s, meta, futex_pre, futex_post, forked, moved, views, refused, sealed, grown;
+    pid_t c, c2;
+
+    STAGE("cross-setup");
+    fd = memfd("cross", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0 || ftruncate(fd, CROSS_SIZE) != 0)
+        return 1;
+    m1 = mmap(NULL, CROSS_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    m2 = mmap(NULL, KIB(64), PROT_READ | PROT_WRITE, MAP_SHARED, fd, KIB(64));
+    if (m1 == MAP_FAILED || m2 == MAP_FAILED)
+        return 1;
+    put_range(m1, 0, KIB(128), seed);
+    before_ok = pwrite(fd, "FARAWAY", 7, KIB(768) + 100) == 7 && mlock(m1 + 4096, 4096) == 0 && fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) == 0;
+
+    c = futex_child((volatile uint32_t *)(m1 + W_PRE));
+    usleep(100000);                                                  /* asleep on the word */
+    ra.slot = (volatile uint32_t *)(m1 + KIB(128));
+    rw.fd = fd;
+    pthread_create(&ta, NULL, racer_main, &ra);
+    pthread_create(&tw, NULL, racer_main, &rw);
+    usleep(20000);
+
+    STAGE("cross-send");
+    s = dial_peer(path, "cross");
+    sent = send_memfd(s, "cross", CROSS_SIZE, seed, fd);
+    usleep(20000);                                                   /* and more stores after it */
+    ra.stop = rw.stop = 1;
+    pthread_join(ta, NULL);
+    pthread_join(tw, NULL);
+    STAGE("cross-check");
+    racing = racer_holds(&ra, (const uint32_t *)(m1 + KIB(128))) && pread(fd, whole, KIB(64), KIB(256)) == KIB(64) && racer_holds(&rw, (const uint32_t *)whole);
+    pre = before_ok && range_is(m1, 0, 4096, seed) && range_is(m1, 8192, KIB(128), seed) && !memcmp(m1 + KIB(768) + 100, "FARAWAY", 7) && probe_zero(m1 + KIB(600), 4096);
+    /* the server's stores reach the old mappings, ours reach the server: through a mapping and through pwrite */
+    s2c = range_is(m1, 4096, 8192, seed + 1) && !memcmp(m2, m1 + KIB(64), KIB(64));
+    m2[100] = 0x33;
+    s2c = s2c && m1[KIB(64) + 100] == 0x33;
+    m2[100] = pat(seed, KIB(64) + 100);
+    put_range(m1, 8192, 12288, seed + 2);
+    put_range(whole, 12288, 16384, seed + 3);
+    c2s = pwrite(fd, whole + 12288, 4096, 12288) == 4096;
+    (void)!write(s, "WROTE\n", 6);
+    {
+        char l[64];
+
+        c2s = c2s && read_line(s, l, sizeof(l)) >= 0 && !strcmp(l, "OK2");
+    }
+    /* size and seals */
+    {
+        struct stat sb;
+
+        errno = 0;
+        meta = fstat(fd, &sb) == 0 && sb.st_size == (off_t)CROSS_SIZE && fcntl(fd, F_GET_SEALS) == F_SEAL_SHRINK && ftruncate(fd, KIB(512)) != 0 && errno == EPERM &&
+               pread(fd, whole, 7, KIB(768) + 100) == 7 && !memcmp(whole, "FARAWAY", 7);
+    }
+    STAGE("cross-futex");
+    futex_pre = futex_release((volatile uint32_t *)(m1 + W_PRE), c);
+    c2 = fork();
+    if (c2 == 0) {                                                   /* a waiter on its own, fresh mapping */
+        unsigned char *n = mmap(NULL, CROSS_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        struct timespec to = { 20, 0 };
+
+        if (n == MAP_FAILED)
+            _exit(2);
+        while (__atomic_load_n((uint32_t *)(n + W_POST), __ATOMIC_ACQUIRE) == 0)
+            if (syscall(SYS_futex, n + W_POST, FUTEX_WAIT, 0, &to, NULL, 0) != 0 && errno == ETIMEDOUT)
+                _exit(1);
+        _exit(0);
+    }
+    usleep(100000);
+    futex_post = futex_release((volatile uint32_t *)(m1 + W_POST), c2);
+    STAGE("cross-fork");
+    c = fork();
+    if (c == 0) {                                                    /* the inherited mappings */
+        m1[KIB(900)] = 0x3c;
+        m2[0] = 0x4d;
+        _exit(0);
+    }
+    forked = c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0 && m1[KIB(900)] == 0x3c && m1[KIB(64)] == 0x4d;
+    STAGE("cross-views");
+    wide = mremap(m2, KIB(64), KIB(128), MREMAP_MAYMOVE);
+    moved = wide != MAP_FAILED && !memcmp(wide, m1 + KIB(64), KIB(128));
+    m3 = mmap(NULL, CROSS_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    views = m3 != MAP_FAILED && !memcmp(m3, m1, CROSS_SIZE) && pread(fd, whole, CROSS_SIZE, 0) == (ssize_t)CROSS_SIZE && !memcmp(whole, m1, CROSS_SIZE);
+    /* what a mapping of a host object cannot do */
+    refused = 0;
+    {
+        void *p = mmap(NULL, KIB(64), PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+
+        refused += p == MAP_FAILED;
+        p = mmap(NULL, KIB(64), PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+        refused += p == MAP_FAILED;
+        refused += mprotect(m1, KIB(64), PROT_READ | PROT_EXEC) != 0;
+        refused += fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, KIB(64)) != 0;
+        p = mmap(NULL, KIB(64), PROT_READ, MAP_PRIVATE, fd, 0);
+        refused += p != MAP_FAILED && range_is(p, 0, 4096, seed);
+        if (p != MAP_FAILED)
+            munmap(p, KIB(64));
+        refused += mremap(m1 + KIB(512), KIB(64), KIB(64), MREMAP_MAYMOVE | MREMAP_DONTUNMAP) == MAP_FAILED;
+    }
+    STAGE("cross-grow");
+    grown = ftruncate(fd, CROSS_SIZE * 2) == 0;
+    tail = grown ? mmap(NULL, CROSS_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, CROSS_SIZE) : MAP_FAILED;
+    grown = tail != MAP_FAILED && probe_zero(tail, CROSS_SIZE) && !memcmp(m1, whole, CROSS_SIZE);
+    if (tail != MAP_FAILED)
+        munmap(tail, CROSS_SIZE);
+    STAGE("cross-seal-write");
+    errno = 0;
+    sealed = fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE) != 0 && errno == EBUSY;           /* writable mappings are left */
+    munlock(m1 + 4096, 4096);
+    munmap(m1, CROSS_SIZE);
+    if (m3 != MAP_FAILED)
+        munmap(m3, CROSS_SIZE);
+    if (wide != MAP_FAILED)
+        munmap(wide, KIB(128));
+    sealed = sealed && fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE) == 0;                   /* ... and now none */
+    errno = 0;
+    sealed = sealed && mmap(NULL, KIB(64), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == MAP_FAILED && errno == EPERM;
+    errno = 0;
+    sealed = sealed && pwrite(fd, "x", 1, 0) < 0 && errno == EPERM;
+    ro = mmap(NULL, KIB(64), PROT_READ, MAP_SHARED, fd, KIB(64));
+    sealed = sealed && ro != MAP_FAILED && !memcmp(ro, whole + KIB(64), KIB(64));
+    close(s);
+    printf("{\"fixture\":\"bridge_memfd_client\",\"mode\":\"cross\",\"sent\":%d,\"before\":%d,\"racing\":%d,\"store_count\":%u,\"write_count\":%u,\"s2c\":%d,\"c2s\":%d,\"meta\":%d,"
+           "\"futex_pre\":%d,\"futex_post\":%d,\"fork\":%d,\"mremap\":%d,\"views\":%d,\"refused\":%d,\"grown\":%d,\"sealed\":%d,\"ok\":%s}\n",
+           sent, pre, racing, ra.n, rw.n, s2c, c2s, meta, futex_pre, futex_post, forked, moved, views, refused, grown, sealed,
+           sent && pre && racing && s2c && c2s && meta && futex_pre && futex_post && forked && moved && views && refused == 6 && grown && sealed ? "true" : "false");
+    return 0;
+}
+
+/* Many memfds, all populated (through a mapping and through write()), held: the driver reads the host's wired pages meanwhile. */
+static int run_heavy(int count, size_t size)
+{
+    static unsigned char block[65536];
+    int *fds = calloc((size_t)count, sizeof(*fds));
+    unsigned char **maps = calloc((size_t)count, sizeof(*maps));
+    int i, ok = fds && maps;
+    size_t k;
+
+    for (i = 0; ok && i < count; i++) {
+        fds[i] = memfd("heavy", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        ok = fds[i] >= 0 && ftruncate(fds[i], size) == 0;
+        if (!ok)
+            break;
+        if (i & 1) {
+            for (k = 0; ok && k < size; k += sizeof(block)) {
+                memset(block, i, sizeof(block));
+                ok = pwrite(fds[i], block, sizeof(block), k) == sizeof(block);
+            }
+        }
+        maps[i] = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fds[i], 0);
+        ok = ok && maps[i] != MAP_FAILED;
+        if (ok && !(i & 1))
+            memset(maps[i], i, size);
+    }
+    printf("{\"fixture\":\"bridge_memfd_client\",\"mode\":\"heavy-ready\",\"ok\":%s,\"count\":%d,\"bytes\":%zu}\n", ok ? "true" : "false", i, (size_t)i * size);
+    fflush(stdout);
+    sleep(12);
+    for (i = 0; ok && i < count; i++)
+        for (k = 0; ok && k < size; k += 4096)
+            ok = maps[i][k] == (unsigned char)i;
+    printf("{\"fixture\":\"bridge_memfd_client\",\"mode\":\"heavy\",\"ok\":%s}\n", ok ? "true" : "false");
+    return 0;
+}
+
+static double mono_ms(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+}
+
+static volatile int tick_stop;
+static double tick_gap;                      /* the longest time another thread did not run */
+static void *ticker(void *unused)
+{
+    double last = mono_ms();
+
+    (void)unused;
+    while (!tick_stop) {
+        struct timespec one = { 0, 1000000 };
+        double now;
+
+        nanosleep(&one, NULL);
+        now = mono_ms();
+        if (now - last > tick_gap)
+            tick_gap = now - last;
+        last = now;
+    }
+    return NULL;
+}
+
+struct copier { int fd; double ms; int ok; };
+static void *copier_main(void *p)
+{
+    struct copier *c = p;
+    char b[8] = "COPIED", back[8] = "";
+    double t0;
+
+    usleep(200000);
+    t0 = mono_ms();
+    c->ok = pwrite(c->fd, b, 6, KIB(6144)) == 6 && pread(c->fd, back, 6, KIB(6144)) == 6 && !memcmp(b, back, 6);
+    c->ms = mono_ms() - t0;
+    return NULL;
+}
+
+/* A page fault, and a write(), into a memfd that crossed while the host has no page for the new chunk (core boot knobs win_short_ms / win_short_off_kib=4096): both wait it out in Linux,
+ * so the CPU stays free for the other threads (one LKL CPU: a waiter that kept it would stop them all). */
+static int run_short(const char *path)
+{
+    struct copier cp = { 0 };
+    pthread_t tt, tc;
+    unsigned char *m;
+    size_t size = KIB(8192);
+    double t0, fault_ms;
+    int fd, s, sent, ok;
+
+    fd = memfd("short", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, size) != 0 || (m = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) == MAP_FAILED)
+        return 1;
+    put_range(m, 0, 4096, 61);
+    s = dial_peer(path, "short");
+    sent = send_memfd(s, "keep", size, 61, fd);
+    cp.fd = fd;
+    pthread_create(&tt, NULL, ticker, NULL);
+    pthread_create(&tc, NULL, copier_main, &cp);
+    usleep(50000);
+    t0 = mono_ms();
+    m[KIB(4096)] = 0x5a;                                             /* the first map at 4 MiB starts the shortage */
+    fault_ms = mono_ms() - t0;
+    pthread_join(tc, NULL);
+    tick_stop = 1;
+    pthread_join(tt, NULL);
+    ok = sent && m[KIB(4096)] == 0x5a && range_is(m, 0, 4096, 61) && cp.ok;
+    close(s);
+    printf("{\"fixture\":\"bridge_memfd_client\",\"mode\":\"short\",\"ok\":%s,\"sent\":%d,\"fault_ms\":%.0f,\"copy_ms\":%.0f,\"max_gap_ms\":%.0f}\n", ok ? "true" : "false", sent, fault_ms, cp.ms, tick_gap);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     struct sigaction sa;
@@ -755,9 +1118,15 @@ int main(int argc, char **argv)
     sigaction(SIGBUS, &sa, NULL);
     if (argc >= 2 && !strcmp(argv[1], "local"))
         return run_local();
+    if (argc >= 3 && !strcmp(argv[1], "heavy"))
+        return run_heavy(atoi(argv[2]), size);
     if (argc < 3)
         return 2;
     if (argc >= 5 && !strcmp(argv[3], "--size"))
         size = strtoull(argv[4], NULL, 0);
+    if (!strcmp(argv[2], "cross"))
+        return run_cross(argv[1]);
+    if (!strcmp(argv[2], "short"))
+        return run_short(argv[1]);
     return run_peer(argv[1], argv[2], size);
 }

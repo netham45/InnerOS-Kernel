@@ -51,7 +51,7 @@ static struct hs_area *xa_load(struct xarray *xa, unsigned long i)
 { return i < 4 ? xa->areas[i] : NULL; }
 struct lkl_hostshm {
     bool memfd, revoked;
-    unsigned int seals;
+    const unsigned int *seals;      /* the shmem inode's */
     struct inode *inode;
     spinlock_t pin_lock;
     wait_queue_head_t pin_wait;
@@ -149,7 +149,8 @@ static u64 lkl_ext_user_mm_identity_cpu_held(struct mm_struct *m) { (void)m; ret
 static int checks, failures;
 #define CHECK(c) do { checks++; if (!(c)) { failures++; fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
 static struct inode inode = {.size = 256 * 1024};
-static struct lkl_hostshm hs = {.memfd = true, .inode = &inode,
+static unsigned int inode_seals;
+static struct lkl_hostshm hs = {.memfd = true, .inode = &inode, .seals = &inode_seals,
     .pin_lock = PTHREAD_MUTEX_INITIALIZER,
     .pin_wait = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER}};
 static struct vm_area_struct vma = {.vm_flags = VM_PFNMAP, .vm_ops = &hostshm_vm_ops,
@@ -458,9 +459,9 @@ int main(void)
     CHECK(!walk(2, false, true, &m, &other, &blocked)); /* import */
     hs.memfd = true;
     CHECK(!walk(2, false, false, &m, &vma, &blocked)); /* futex path never accepts PFNMAP */
-    hs.seals = F_SEAL_WRITE;
+    inode_seals = F_SEAL_WRITE;
     CHECK(!walk(2, true, true, &m, &vma, &blocked));
-    hs.seals = 0;
+    inode_seals = 0;
     inode.size = PAGE_SIZE;
     CHECK(!walk(2, false, true, &m, &vma, &blocked)); /* beyond EOF */
     inode.size = valid;

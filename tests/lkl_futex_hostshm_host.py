@@ -25,6 +25,7 @@ typedef uint32_t u32; typedef uint64_t u64; typedef unsigned long pgoff_t;
 #define PAGE_SHIFT 12
 #define PAGE_SIZE 4096ul
 #define VM_SHARED 0x08ul
+#define VM_MAYSHARE 0x80ul
 #define VM_PFNMAP 0x400ul
 #define VM_WRITE 0x02ul
 #define FUT_OFF_INODE 1
@@ -50,13 +51,14 @@ int main(void)
     struct inode ia = { 11 }, ib = { 22 };
     struct file fa = { 1, &ia }, fb = { 1, &ib }, fplain = { 0, &ia };
     /* mapping 1: memfd A at 0x10000 (4 pages), file offset page 2; mapping 2: the SAME memfd mapped in another process at 0x70000 from offset 0; mapping 3: memfd B; 4: a tmpfs file; 5: private; 6: not pfn */
+    /* mapping 5: private; mapping 6: a memfd that crossed, mapped before it did and not yet adopted (still shmem's flags): the same file, so the same key */
     struct vm_area_struct v[] = {
-        { 0x10000, 0x14000, VM_SHARED | VM_PFNMAP | VM_WRITE, 2, &fa },
-        { 0x70000, 0x78000, VM_SHARED | VM_PFNMAP, 0, &fa },
-        { 0x90000, 0x91000, VM_SHARED | VM_PFNMAP, 0, &fb },
-        { 0xa0000, 0xa1000, VM_SHARED | VM_PFNMAP, 0, &fplain },
+        { 0x10000, 0x14000, VM_SHARED | VM_MAYSHARE | VM_PFNMAP | VM_WRITE, 2, &fa },
+        { 0x70000, 0x78000, VM_SHARED | VM_MAYSHARE | VM_PFNMAP, 0, &fa },
+        { 0x90000, 0x91000, VM_SHARED | VM_MAYSHARE | VM_PFNMAP, 0, &fb },
+        { 0xa0000, 0xa1000, VM_SHARED | VM_MAYSHARE | VM_PFNMAP, 0, &fplain },
         { 0xb0000, 0xb1000, VM_PFNMAP, 0, &fa },
-        { 0xc0000, 0xc1000, VM_SHARED, 0, &fa },
+        { 0xc0000, 0xc1000, VM_SHARED | VM_MAYSHARE | VM_WRITE, 1, &fa },
     };
     struct mm_struct m1 = { v, 1, 0, 0 }, m2 = { v + 1, 1, 0, 0 }, mall = { v, 6, 0, 0 };
     union futex_key k1, k2, k3;
@@ -77,13 +79,15 @@ int main(void)
     memset(&k3, 0, sizeof(k3)); k3.both.offset = 0x40;
     CHECK(lkl_futex_hostshm_key(&mall, 0x90000, &k3) == 1 && k3.shared.i_seq == 22 && k3.shared.pgoff == 0);
     /* not claimed: a plain file's mapping, a private pfn mapping, a shared non-pfn mapping, an address in no mapping, an address in a hole below the first vma */
-    for (a = 0xa0000; a <= 0xc0000; a += 0x10000) {
+    for (a = 0xa0000; a <= 0xb0000; a += 0x10000) {
         union futex_key k; memset(&k, 0xaa, sizeof(k));
         CHECK(lkl_futex_hostshm_key(&mall, a, &k) == 0);
         CHECK(k.both.a == 0xaaaaaaaaaaaaaaaaull);                                 /* a refusal writes no key */
     }
+    memset(&k3, 0, sizeof(k3));
+    CHECK(lkl_futex_hostshm_key(&mall, 0xc0000, &k3) == 1 && k3.shared.i_seq == 11 && k3.shared.pgoff == 1);
     { union futex_key k; memset(&k, 0xaa, sizeof(k)); CHECK(lkl_futex_hostshm_key(&mall, 0xd0000, &k) == 0); CHECK(lkl_futex_hostshm_key(&mall, 0x5000, &k) == 0 || 1); }
-    { struct vm_area_struct hole[] = { { 0x20000, 0x21000, VM_SHARED | VM_PFNMAP, 0, &fa } }; struct mm_struct mh = { hole, 1, 0, 0 }; union futex_key k; memset(&k, 0, sizeof(k)); CHECK(lkl_futex_hostshm_key(&mh, 0x1000, &k) == 0); }
+    { struct vm_area_struct hole[] = { { 0x20000, 0x21000, VM_SHARED | VM_MAYSHARE | VM_PFNMAP, 0, &fa } }; struct mm_struct mh = { hole, 1, 0, 0 }; union futex_key k; memset(&k, 0, sizeof(k)); CHECK(lkl_futex_hostshm_key(&mh, 0x1000, &k) == 0); }
     /* the lock is taken and released exactly once per call, found or not */
     CHECK(m1.locks == m1.unlocks && m1.locks == 3 && m2.locks == m2.unlocks && mall.locks == mall.unlocks && mall.locks > 0);
     printf("lkl_futex_hostshm_host: %d checks, %d failures\n", checks, fails);
@@ -95,8 +99,8 @@ MUTANTS = [
     ('key without the inode flag', 'key->both.offset |= FUT_OFF_INODE;', '(void)0;'),
     ('pgoff ignores vm_pgoff', 'vma->vm_pgoff +\n\t\t\t\t    ((address', '((address'),
     ('pgoff ignores the page index', ' +\n\t\t\t\t    ((address - vma->vm_start) >> PAGE_SHIFT)', ''),
-    ('claims private pfn mappings', '(VM_SHARED | VM_PFNMAP)) == (VM_SHARED | VM_PFNMAP)', '(VM_PFNMAP)) == (VM_PFNMAP)'),
-    ('claims shared non-pfn mappings', '(VM_SHARED | VM_PFNMAP)) == (VM_SHARED | VM_PFNMAP)', '(VM_SHARED)) == (VM_SHARED)'),
+    ('claims private mappings', '(vma->vm_flags & VM_MAYSHARE) &&', '1 &&'),
+    ('misses a mapping not yet adopted', '(vma->vm_flags & VM_MAYSHARE) &&', '(vma->vm_flags & VM_PFNMAP) &&'),
     ('claims any file', 'lkl_hostshm_file_is(vma->vm_file)', 'vma->vm_file != 0'),
     ('accepts an address below the mapping', 'vma->vm_start <= address &&', '1 &&'),
     ('leaves the lock held', 'mmap_read_unlock(mm);\n\treturn found;', 'return found;'),

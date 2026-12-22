@@ -15,12 +15,18 @@
 #ifdef LKL_TARGET_PS5
 #include "pgown.h"
 #endif
+#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+#include "ps5_ad_shmmap.h"
+#endif
 
 extern struct lkl_kimports lkl_core_imports __attribute__((visibility("hidden")));
 extern struct lkl_kabi lkl_core_kabi __attribute__((visibility("hidden")));
 
 #define KI (&lkl_core_imports)
 #define KB (&lkl_core_kabi)
+#if LKL_CORE_TEST
+extern unsigned long lkl_core_user_option(const char *key, unsigned long dflt);
+#endif
 
 #define W_PAGE 4096ull
 #define W_MAX_OBJECT (1ull << 30)       /* per imported object */
@@ -35,6 +41,7 @@ extern struct lkl_kabi lkl_core_kabi __attribute__((visibility("hidden")));
 #define W_EIO 5
 #define W_ENOENT 2
 #define W_EEXIST 17
+#define W_EAGAIN 35
 #define P_ENODEV 19
 #define P_EACCES 13
 
@@ -141,6 +148,28 @@ cur_td(void)
     return lkl_host_curthread();
 }
 
+#if LKL_CORE_TEST
+/* Test blobs: win_short_ms=N win_short_off_kib=O models a host out of pages: the first chunk map at byte O KiB of an object starts N ms in which no chunk map finds a page. */
+static lkl_u64 short_until;
+
+static int
+test_short(lkl_u64 off)
+{
+    unsigned long ms = lkl_core_user_option("win_short_ms", 0);
+    lkl_u64 now, until;
+
+    if (ms == 0)
+        return 0;
+    now = OPS->time();
+    until = __atomic_load_n(&short_until, __ATOMIC_RELAXED);
+    if (until == 0 && off == (lkl_u64)lkl_core_user_option("win_short_off_kib", 0) << 10) {
+        until = now + (lkl_u64)ms * 1000000ull;
+        __atomic_store_n(&short_until, until, __ATOMIC_RELAXED);
+    }
+    return now < until;
+}
+#endif
+
 void
 lkl_win_budget_raise(lkl_u64 bytes)
 {
@@ -176,6 +205,9 @@ lkl_win_init(void)
     }
 #endif
     W.budget = W_BUDGET;
+#if LKL_CORE_TEST
+    short_until = 0;
+#endif
     W.lock = lkl_host_hlock_alloc();
     if (W.lock == NULL)
         return LKL_ENOMEM;
@@ -709,6 +741,7 @@ slot_free(lkl_u32 idx, void **dropfp)
     s->fp = NULL;
     slot_unreserve(idx, s->len);
     if (oi != 0) {
+        ST_SUB(obj_bytes, s->len);
         W.objs[oi - 1].nchunks--;
         obj_put_locked(&W.objs[oi - 1], dropfp);
     }
@@ -1032,6 +1065,24 @@ lkl_win_obj_resize(lkl_u64 id, lkl_u64 size)
     return 0;
 }
 
+/*
+ * The mapping of one chunk.  It never sleeps for host memory: the caller is a guest thread that holds a CPU (a page fault, a read), and a host out
+ * of pages can take seconds to find one.  W_EAGAIN: no page right now; the guest waits without the CPU and asks again.
+ */
+static int
+obj_map_nowait(void *fp, lkl_u64 len, lkl_u64 off, void **mem)
+{
+#if LKL_CORE_TEST
+    if (test_short(off))
+        return W_EAGAIN;
+#endif
+#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+    return ps5_ki_shm_map_nowait(fp, (unsigned long)len, (long long)off, mem);
+#else
+    return KI->shm_map(fp, (lki_ulong)len, (lkl_s64)off, mem);      /* FreeBSD's has no no-wait form (the VM test tier) */
+#endif
+}
+
 int
 lkl_win_obj_map(lkl_u64 id, lkl_u64 off, lkl_u64 len, struct lkl_win_info *out)
 {
@@ -1066,12 +1117,16 @@ lkl_win_obj_map(lkl_u64 id, lkl_u64 off, lkl_u64 len, struct lkl_win_info *out)
         win_refuse(WIN_R_OBJ_SLOT, W_ENOSPC, -1, (unsigned long)__builtin_return_address(0));
         return W_ENOSPC;
     }
-    e = KI->shm_map(fp, (lki_ulong)len, (lkl_s64)off, &mem);
+    e = obj_map_nowait(fp, len, off, &mem);
     lkl_host_hlock_lock(W.lock);
     if (e != 0) {
         slot_unreserve(idx, len);
         W.objs[oi].nchunks--;
         lkl_host_hlock_unlock(W.lock);
+        if (e == W_EAGAIN) {
+            ST_ADD(short_maps, 1);
+            return W_EAGAIN;
+        }
         win_refuse(WIN_R_OBJ_MAP, e, -1, (unsigned long)__builtin_return_address(0));
         return e == W_ENOMEM ? W_ENOMEM : W_EIO;
     }
@@ -1104,6 +1159,7 @@ lkl_win_obj_map(lkl_u64 id, lkl_u64 off, lkl_u64 len, struct lkl_win_info *out)
     win_alias_report("win-memfd-range", (lkl_u64)(unsigned long)mem, alias_other, alias_bytes);
     ST_ADD(slots_live, 1);
     ST_ADD(obj_chunks, 1);
+    ST_ADD(obj_bytes, len);
     return 0;
 }
 
@@ -1341,6 +1397,8 @@ lkl_win_stats_get(struct lkl_win_stats *out)
     out->obj_chunks = __atomic_load_n(&W.st.obj_chunks, __ATOMIC_RELAXED);
     out->objs_live = __atomic_load_n(&W.st.objs_live, __ATOMIC_RELAXED);
     out->unmap_stuck = __atomic_load_n(&W.st.unmap_stuck, __ATOMIC_RELAXED);
+    out->obj_bytes = __atomic_load_n(&W.st.obj_bytes, __ATOMIC_RELAXED);
+    out->short_maps = __atomic_load_n(&W.st.short_maps, __ATOMIC_RELAXED);
 }
 
 #if LKL_MM_DIAG
@@ -1371,7 +1429,7 @@ extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) LK
 
 /*
  * WN1: one self-contained line (body only, no Linux call, lock-free):
- *   win slots=<live>/<LKL_WIN_MAX> bytes=<live> objs=<live>/<LKL_WIN_OBJ_MAX> objs_released=<n> imported=<n> released=<n> unmap_stuck=<n> oldest_slot_ms=<age of the oldest LIVE slot>
+ *   win slots=<live>/<LKL_WIN_MAX> bytes=<live> memfd=<bytes of them that are chunks of memfds that crossed: the rest is imports> short=<chunk maps that found no host page> objs=<live>/<LKL_WIN_OBJ_MAX> objs_released=<n> imported=<n> released=<n> unmap_stuck=<n> oldest_slot_ms=<age of the oldest LIVE slot>
  *       refuse=<reason>:<n>,...   (reasons: notshm empty size range slot shmmap overlap prange pref pslot oslot ocreate omap; only the nonzero ones; "-" when none)
  * A slot whose oldest_slot_ms keeps growing while unmap_stuck rises is the wired one; refusals are counted even with LKL_MM_DIAG=0.
  */
@@ -1399,8 +1457,8 @@ lkl_win_line(char *buf, unsigned long n)
     }
     lkl_win_stats_get(&ws);
     r = host_snprintf(buf, n,
-        "win slots=%u/%u bytes=%llu objs=%u/%u objs_released=%llu imported=%llu released=%llu unmap_stuck=%llu oldest_slot_ms=%llu refuse=",
-        ws.slots_live, LKL_WIN_MAX, (unsigned long long)ws.bytes_live, ws.objs_live, LKL_WIN_OBJ_MAX, (unsigned long long)ws.objs_released,
+        "win slots=%u/%u bytes=%llu memfd=%llu short=%llu objs=%u/%u objs_released=%llu imported=%llu released=%llu unmap_stuck=%llu oldest_slot_ms=%llu refuse=",
+        ws.slots_live, LKL_WIN_MAX, (unsigned long long)ws.bytes_live, (unsigned long long)ws.obj_bytes, (unsigned long long)ws.short_maps, ws.objs_live, LKL_WIN_OBJ_MAX, (unsigned long long)ws.objs_released,
         (unsigned long long)ws.imported, (unsigned long long)ws.released, (unsigned long long)ws.unmap_stuck, (unsigned long long)(oldest / 1000000ull));
     if (r < 0)
         return 0;
