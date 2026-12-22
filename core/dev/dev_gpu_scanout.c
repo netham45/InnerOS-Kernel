@@ -623,12 +623,75 @@ sc_readback_main(void *arg)
 
 static void sc_pump(struct gpu_dev *g);
 
+/* One line: how many of the animating and of the late frames each context submitted in, busiest first; then start again. */
+static void
+sc_frame_late_line(struct gpu_dev *g)
+{
+    struct gpu_scanout *sc = &g->sc;
+    u32 id[GPU_LATE_TOP] = { 0 }, late[GPU_LATE_TOP] = { 0 }, anim[GPU_LATE_TOP] = { 0 }, ci, k, m;
+
+    for (ci = 0; ci < GPU_CTX_TABLE; ci++) {
+        struct gpu_ctx *c = &g->ctx[ci];
+
+        if (c->state == 0 || !c->anim_frames)
+            continue;
+        for (k = 0; k < GPU_LATE_TOP && anim[k] >= c->anim_frames; k++)
+            ;
+        if (k < GPU_LATE_TOP) {
+            for (m = GPU_LATE_TOP - 1; m > k; m--) {
+                id[m] = id[m - 1];
+                late[m] = late[m - 1];
+                anim[m] = anim[m - 1];
+            }
+            id[k] = c->id;
+            late[k] = c->late_frames;
+            anim[k] = c->anim_frames;
+        }
+        c->anim_frames = c->late_frames = 0;
+    }
+    lkl_printf("ps5: frame-late animating=%u late=%u nobody=%u ctx=%u:%u/%u,%u:%u/%u,%u:%u/%u,%u:%u/%u,%u:%u/%u,%u:%u/%u\n",
+               sc->gap.animating, sc->gap.late, sc->gap.nobody, id[0], late[0], anim[0], id[1], late[1], anim[1],
+               id[2], late[2], anim[2], id[3], late[3], anim[3], id[4], late[4], anim[4], id[5], late[5], anim[5]);
+    sc->gap.animating = sc->gap.late = sc->gap.nobody = 0;
+}
+
+/* A presented frame's part in the late-frame counts (gpu_frame_gap.h). */
+static void
+sc_frame_late(struct gpu_dev *g, u64 now)
+{
+    struct gpu_scanout *sc = &g->sc;
+    const u32 pace = gpu_frame_gap_pace(&sc->gap, now);
+
+    if (pace & GPU_FRAME_ANIMATING) {
+        const u32 late = !!(pace & GPU_FRAME_LATE);
+        u32 ci, drew = 0;
+
+        for (ci = 0; ci < GPU_CTX_TABLE; ci++) {
+            struct gpu_ctx *c = &g->ctx[ci];
+
+            if (c->state == 0 || c->gap_epoch != sc->gap.epoch || !c->gap_submits)
+                continue;
+            c->anim_frames++;
+            c->late_frames += late;
+            drew = 1;
+        }
+        sc->gap.animating++;
+        sc->gap.late += late;
+        sc->gap.nobody += late && !drew;
+    }
+    if (gpu_frame_gap_late_due(&sc->gap, now))
+        sc_frame_late_line(g);
+}
+
 /* A frame was presented: report the pause it ends, with who submitted GPU work during it (gpu_frame_gap.h). */
 static void
 sc_frame_gap(struct gpu_dev *g)
 {
     struct gpu_scanout *sc = &g->sc;
-    const u32 ms = gpu_frame_gap_present(&sc->gap, gpu_now_ms());
+    const u64 now = gpu_now_ms();
+
+    sc_frame_late(g, now);
+    const u32 ms = gpu_frame_gap_present(&sc->gap, now);
 
     if (ms) {
         u32 id[GPU_GAP_TOP] = { 0 }, n[GPU_GAP_TOP] = { 0 }, total = 0, ci, k, m;

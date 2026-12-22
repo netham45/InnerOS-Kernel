@@ -831,6 +831,7 @@ struct gpu_ctx {
     const char *lost_func;
     u32 refused;                    /* SUBMIT_3D refused because the context is not live */
     unsigned gap_epoch, gap_submits; /* gpu_frame_gap.h: SUBMIT_3Ds since the last presented frame */
+    unsigned anim_frames, late_frames; /* animating and late frames it submitted in, since the last frame-late line */
 };
 enum { GR_FREE = 0, GR_CREATED = 1, GR_MAPPED = 2 };
 enum { GRK_BLOB = 0, GRK_2D = 1, GRK_3D = 2 };

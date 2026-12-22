@@ -60,6 +60,26 @@ int main(void)
             lines++;
     }
     assert(lines == GPU_GAP_LINES);
+
+    /* late frames: only those that follow an on-time one and are shorter than a pause */
+    struct gpu_frame_gap p = { 0 };
+    unsigned long long t = 1000;
+    static const struct { unsigned after, pace; } step[] = {
+        { 0, 0 }, { 16, 0 }, { 17, GPU_FRAME_ANIMATING }, { 33, GPU_FRAME_ANIMATING | GPU_FRAME_LATE },
+        { 33, 0 }, { 16, 0 }, { 16, GPU_FRAME_ANIMATING }, { 500, 0 }, { 16, 0 },
+    };
+    for (unsigned i = 0; i < sizeof(step) / sizeof(step[0]); i++) {
+        t += step[i].after;
+        assert(gpu_frame_gap_pace(&p, t) == step[i].pace);
+        gpu_frame_gap_present(&p, t);
+    }
+    /* one line per window, and none for a window without animation */
+    assert(!gpu_frame_gap_late_due(&p, 1000));
+    p.animating = 3;
+    assert(!gpu_frame_gap_late_due(&p, 1000 + GPU_LATE_REPORT_MS - 1));
+    assert(gpu_frame_gap_late_due(&p, 1000 + GPU_LATE_REPORT_MS));
+    p.animating = 0;
+    assert(!gpu_frame_gap_late_due(&p, 1000 + 2 * GPU_LATE_REPORT_MS));
     puts("gpu_frame_gap_host: PASS");
     return 0;
 }

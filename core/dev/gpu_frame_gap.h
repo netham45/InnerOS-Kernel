@@ -13,11 +13,46 @@
 #define GPU_GAP_LINES       512u   /* and this many a boot */
 #define GPU_GAP_TOP         4u     /* contexts named per line */
 
+/* Late frames of an animation, and who was drawing in them.  A frame that follows an on-time one by more than GPU_LATE_MS but
+ * less than a pause is late.  Every GPU_LATE_REPORT_MS with animation in it, one line says per context in how many of the late
+ * frames, and of all the animating ones, it submitted: an application that draws in late frames more often than in the others is
+ * what the display was waiting behind; "nobody" counts late frames in which no context submitted at all. */
+#define GPU_LATE_MS         25u    /* one and a half refreshes at 60 Hz */
+#define GPU_LATE_REPORT_MS  15000u
+#define GPU_LATE_TOP        6u     /* contexts named per line */
+#define GPU_FRAME_ANIMATING 1u
+#define GPU_FRAME_LATE      2u
+
 struct gpu_frame_gap {
-    unsigned long long last_ms, line_ms;
+    unsigned long long last_ms, line_ms, late_line_ms;
     unsigned epoch;                 /* advances with every frame: a context's count is valid while its epoch is this one */
     unsigned run, lines;
+    unsigned prev_step_ms, animating, late, nobody;     /* since the last late-frame line */
 };
+
+/* What the frame presented at now_ms is: GPU_FRAME_ANIMATING (the one before it was on time), and GPU_FRAME_LATE.  Call before
+ * gpu_frame_gap_present, which moves the previous frame's time. */
+static inline unsigned gpu_frame_gap_pace(struct gpu_frame_gap *s, unsigned long long now_ms)
+{
+    const unsigned long long step = s->last_ms ? now_ms - s->last_ms : 0;
+    const unsigned prev = s->prev_step_ms;
+
+    s->prev_step_ms = step > GPU_GAP_MS ? GPU_GAP_MS : (unsigned)step;
+    if (!prev || prev > GPU_LATE_MS || step >= GPU_GAP_MS)
+        return 0;
+    return GPU_FRAME_ANIMATING | (step > GPU_LATE_MS ? GPU_FRAME_LATE : 0);
+}
+
+/* True when a late-frame line is due; the counts are then the caller's to print and clear. */
+static inline int gpu_frame_gap_late_due(struct gpu_frame_gap *s, unsigned long long now_ms)
+{
+    if (!s->late_line_ms)
+        s->late_line_ms = now_ms;
+    if (now_ms - s->late_line_ms < GPU_LATE_REPORT_MS)
+        return 0;
+    s->late_line_ms = now_ms;
+    return s->animating != 0;
+}
 
 /* A SUBMIT_3D of the context that owns *epoch / *count. */
 static inline void gpu_frame_gap_submit(const struct gpu_frame_gap *s, unsigned *epoch, unsigned *count)
