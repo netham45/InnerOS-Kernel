@@ -782,6 +782,10 @@ int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
     }
     a->target_pages = __atomic_load_n(&b->config[0], __ATOMIC_ACQUIRE);
     a->actual_pages = __atomic_load_n(&b->config[1], __ATOMIC_ACQUIRE);
+    /* An idle balloon does not tick, so nothing would refresh the snapshot and room_pages would stay unknown: the owner's polling asks the driver for the next one. */
+    if (b->stat_ns != 0 && dev_ops->time != NULL && dev_ops->time() - b->stat_ns > BALLOON_STALE_STATS_MS / 4u * 1000000ull) {
+        balloon_stats_kick_locked(b);
+    }
     a->room_pages = balloon_room_locked(b);
     if (have_runs) {                           /* RUNS answers in groups, in the two count fields */
         a->target_pages = runs_longest;

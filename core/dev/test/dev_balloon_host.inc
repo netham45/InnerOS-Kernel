@@ -758,6 +758,25 @@ static void t_balloon_stale_stats(void)
     for (int i = 0; i < 300 && eff == 0; i++) { p_target(&d, 256, &eff); if (!eff) usleep(50000); }
     CHECK(eff != 0);
     end();
+
+    /* The same for QUERY's room_pages: an idle balloon gets no tick, so the owner's QUERY itself must ask the driver for a new snapshot. */
+    struct lkl_ctl_balloon_args q = { .size = sizeof(q), .cmd = LKL_BALLOON_QUERY };
+
+    posted = 0;
+    r_setup(&d);
+    CHECK_EQ(p_target(&d, 0, &eff), 0);
+    mmio_w(&d, 0x104, 0);                                         /* the driver deflated: nothing held, the worker stops ticking */
+    usleep(300000);                                               /* its last tick has passed */
+    g_stats_swap(&d, &posted, 4 * GIB, 2 * GIB, 0);
+    usleep(700000);                                               /* past BALLOON_STALE_STATS_MS */
+    CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &q), 0);
+    CHECK_EQ(q.room_pages, ~0ull);
+    CHECK(drv_wait_used(&d, 2, posted, 3000));                    /* the QUERY completed the held buffer */
+    g_stats_swap(&d, &posted, 4 * GIB, 2 * GIB, 0);
+    usleep(50000);
+    CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &q), 0);
+    CHECK(q.room_pages != ~0ull);
+    end();
 }
 
 /* ---- the GPU's demand wins for a while: LKL_BALLOON_F_STARVED --------------------------------------------------------------------------------------------------
