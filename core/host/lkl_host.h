@@ -362,6 +362,7 @@ unsigned lkl_host_threads_running(struct lkl_host_td_probe *out, unsigned max);
 #define LKL_PRI_ROLE_ENTRY 1
 #define LKL_PRI_ROLE_LEAVE 2
 #define LKL_PRI_ROLE_DYING 4    /* HALT / DEAD sweep (proc_dead_sweep), with the process lock held: `td` is the FIRST thread of a process that is about to be SIGKILLed; the policy may make its threads able to run and die.  Never returns 1, no LEAVE. */
+#define LKL_PRI_ROLE_YIELD 5    /* the calling endpoint thread's guest called sched_yield (the fast answer, or after the ordinary entry and its LEAVE): the policy may give the host CPU to a thread queued for it.  Outside any entry frame, no lock held.  Never returns 1. */
 #define LKL_PRI_ROLE_LEAK 3     /* at the START of an entry whose thread record still says it lent itself a priority during the previous entry (kt->pri_slept): LEAVE was missed; the policy ends the lend and counts it (never returns 1) */
 extern int (*lkl_host_pri_hook)(void *td, int role);
 /* Native reprioritization, installed by the target at INIT (PS5) or by the

@@ -32,6 +32,8 @@ Done under the thread lock the caller already holds (interrupts off; every other
 
 The path clears no flag, so a request that was already pending (slice expiry, affinity or priority change) is kept.  Equal priorities then rotate by the RR slice (4 ms).  A FIFO thread has no slice, so when an equal priority is queued for its CPU the path sets the flag itself: it yields as before.
 
+**The guest's `sched_yield`** used to reach the host scheduler only through that forced yield, and the lease-free answer never did.  Both now ask the policy after the call (`LKL_PRI_ROLE_YIELD`: the lease-free answer in `vec_fast.c`, the ordinary entry at the end of `vec_handle`, x86-64 and i386): with a thread of an equal or better priority queued for this CPU it calls `kern_yield` (`mi_switch(0x106)`, to the tail of its priority); otherwise it costs the read of the CPU's summary word and, when something is queued, one detail word.
+
 **Ordering against an enqueue.**  `sched_add` holds the run queue lock from the insert until its CPU chooser has read every candidate's cached priority.  The release stores the lowered priority, fences, then reads the lock word.  Free: every enqueue that released the lock is visible in the bitmaps read afterwards, and every later one acquires it after the fence, so its chooser sees the new priority and interrupts this CPU.  Held: the kernel decides.  Without the lock word read, the enqueuer's bitmap stores can still be in its store buffer while it reads the old priority (x86 store/load reordering), and both sides miss each other.
 
 ## Recipe facts (`ps5/fw/registry.d/sched_unlend.json`, recipes in `sync_time` / `layout_thread` / `layout_other` / `constants_ps5`; helpers `h.sync_time.sched_tprio`, `h.sync_time.runq_peek`)
@@ -54,11 +56,13 @@ Verified with the host engine: `tools/ps5-fw-gate.py` resolves them on both imag
 ## Switch and counters
 
 * Guest command line (recipe `cmdline.extra`): `ps5_unlend=0` is the stock path, forced yield included; `1` (default) is the path above.
-* `ps5: pri unlend mode= calls= hit= queued= plain= yield=` and `ps5: pri unlend fallback stopped= state= smt= stats= capped= band= locked= better= admit=` (cumulative) next to `ps5: pri ceiling cycles ... end_avg=`.  `hit` counts releases the path finished itself, `queued` those of them with an equal or worse priority queued; `yield` counts releases (in either mode) that left the reschedule flag set.  Judge: `yield` a small share of `calls`; `locked + better` a few percent of `calls`.  Per thread: `ps5: wrec m ... yld=` (docs/PS5_LOAD_ATTRIBUTION.md).
+* `ps5: pri unlend mode= calls= hit= queued= plain= yield= gyield=` and `ps5: pri unlend fallback stopped= state= smt= stats= capped= band= locked= better= admit=` (cumulative) next to `ps5: pri ceiling cycles ... end_avg=`.  `hit` counts releases the path finished itself, `queued` those of them with an equal or worse priority queued; `yield` counts releases (in either mode) that left the reschedule flag set; `gyield` counts guest `sched_yield` calls that gave the CPU away.  Judge: `yield` a small share of `calls`; `locked + better` a few percent of `calls`.  Per thread: `ps5: wrec m ... yld=` (docs/PS5_LOAD_ATTRIBUTION.md).
 * A firmware change that moves any of the facts is a discovery failure (nothing installed), never a silent misread.
 
 ## Tests
 
 `tests/ps5_pri_unlend_cheap_host.py`: a C transcription of the five kernel routines above (from both images' disassembly: identical control flow) against the cheap path over 200,000 random scenarios (bands, queued priorities better / equal / worse / none, some refused by admission, the lock held or free, FIFO / RR / timeshare classes, SMT, state, stats, stopped, capped, the sentinel, pending requests and signal / suspension bits): the same preemptions and the same end state, and the reschedule flag differs only as described above.  It then walks every x86-TSO interleaving of the release with another CPU's enqueue: a better thread is never left without the kernel tail or an interrupt.  Mutants (each guard and store, the fence, the order of the reads, the lock word, the classification) all die.  `tools/ps5-fw-gate.py` / `tests/ps5_fw_golden_gate.py` (images) for the recipes.
+
+`tests/ps5_sched_yield_host.py`: a guest spinning on `sched_yield` through the real dispatcher and lease-free path over the real policy on a model CPU: a queued equal or better thread runs at the first call on both paths and both ABIs; a worse one or none costs no scheduler call; other calls still release without yielding.
 
 **Not proven:** nothing here ran on a console.  The model is the disassembly, not the machine.  If the console misbehaves in the scheduler, `ps5_unlend=0` restores the stock path with no rebuild.

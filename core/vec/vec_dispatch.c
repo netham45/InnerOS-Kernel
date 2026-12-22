@@ -1320,6 +1320,9 @@ vec_handle(void *td, struct lkl_ktask *kt, struct vec_call *c)
             kt->pri_yield = 0;
         }
     }
+    /* The guest's sched_yield: Linux has had its say (the guest's own run queue), and the lease and its lend are gone; the host CPU is the other half of the yield. */
+    if (r == 0 && kind == LKL_WREC_K_SYSCALL && (nr == LKL_NR_SCHED_YIELD || nr == LKL_WREC_NR_IA32 + LKL_IA32_NR_SCHED_YIELD) && lkl_host_pri_hook != NULL)
+        (void)lkl_host_pri_hook(td, LKL_PRI_ROLE_YIELD);
     return r;
 }
 

@@ -26,6 +26,7 @@ lkl_u32 lkl_vec_host_vcpu(void *td) { (void)td; return g_vcpu_stub; }
 struct lkl_kimports lkl_core_imports;
 struct lkl_kabi lkl_core_kabi;
 struct lkl_host_operations lkl_core_host_ops;
+int (*lkl_host_pri_hook)(void *td, int role);
 void *(*vec_test_curthread)(void);
 lkl_u64 (*fast_test_tsc)(void);
 

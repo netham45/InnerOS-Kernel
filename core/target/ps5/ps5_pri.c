@@ -162,6 +162,7 @@ const volatile int *ps5_pri_stats_override;
 int (*ps5_pri_curcpu_override)(void);
 #endif
 static const char *state = "off";               /* off, armed, sig-mismatch, no-imports */
+#define PS5_PRI_UNCHANGED (-1)                  /* kern_yield's PRI_UNCHANGED */
 
 static struct {
     unsigned long long n[2], cyc[2], max[2], better[2], refused[2];
@@ -472,8 +473,10 @@ static int (*sched_admit_fn)(void *td, int cpu, unsigned cpu_byte, int *flag);
 static unsigned char *runq_base;
 static const volatile unsigned long long *runq_lock;       /* the lock word of the global run queue mutex */
 static const volatile int *stats_flag;
-/* hit / queued: the cheap path kept the thread, with nothing / only equal or worse priorities queued for the CPU.  yield: releases (cheap or stock) that left the reschedule flag set. */
-static struct { unsigned long long calls, hit, queued, plain, yield, fb_stopped, fb_state, fb_smt, fb_stats, fb_capped, fb_band, fb_locked, fb_better, fb_admit; } ucs;
+/* hit / queued: the cheap path kept the thread, with nothing / only equal or worse priorities queued for the CPU.  yield: releases (cheap or stock) that left the reschedule flag set.
+ * gyield: guest sched_yield calls that gave the CPU away. */
+static struct { unsigned long long calls, hit, queued, plain, yield, gyield, fb_stopped, fb_state, fb_smt, fb_stats, fb_capped, fb_band, fb_locked, fb_better, fb_admit; } ucs;
+static void (*kern_yield_fn)(int prio);
 
 static int
 unlend_curcpu(void)
@@ -586,6 +589,28 @@ unlend_cheap(void *td)
         t[ps5_fw(PS5_FW_PS5_OFF_TD_NR_BYTE)] |= (unsigned char)ps5_fw(PS5_FW_PS5_CONST_TD_NR_BIT);
     return 1;
 }
+
+/* The guest's own sched_yield (LKL_PRI_ROLE_YIELD, the lend over): a release never yields, so give the CPU to a thread of an equal or better priority queued for it, as Linux does.  The queue
+ * read is a hint (a thread being queued right now is found by the next call); with nothing queued the call costs these loads. */
+static void
+guest_yield(void *td)
+{
+    const volatile unsigned char *blk;
+    unsigned long long summary;
+    unsigned pri;
+
+    if (runq_base == NULL || kern_yield_fn == NULL)
+        return;
+    blk = runq_base + (unsigned long)unlend_curcpu() * ps5_fw(PS5_FW_PS5_SIZE_RUNQ_CPU_STRIDE);
+    summary = PS5_RQ_LOAD64(blk);
+    if (summary == 0)
+        return;
+    pri = *(const volatile unsigned short *)((const volatile unsigned char *)td + PS5_TD_PRIORITY);
+    if ((summary & ((1ull << (pri >> ps5_fw(PS5_FW_PS5_CONST_RUNQ_BITS_SHIFT))) - 1u)) == 0 && (runq_word(blk, pri) & ((runq_bit(pri) << 1) - 1u)) == 0)
+        return;
+    __atomic_fetch_add(&ucs.gyield, 1, __ATOMIC_RELAXED);
+    kern_yield_fn(PS5_PRI_UNCHANGED);                       /* mi_switch(SW_VOL): to the tail of its priority */
+}
 #include "ps5_rqprobe.inc"                      /* lkl_host_td_sched_read / lkl_host_rq_cpu_read for the stranded-endpoint watch (installed by ps5_pri_bind) */
 #endif
 
@@ -672,8 +697,9 @@ ceiling_cycles_print(const char *tag)
     {
         const unsigned long long queued = __atomic_load_n(&ucs.queued, __ATOMIC_RELAXED);
 
-        lkl_printf("ps5: pri %sunlend mode=%u calls=%llu hit=%llu queued=%llu plain=%llu yield=%llu\n", tag, __atomic_load_n(&unlend_mode, __ATOMIC_RELAXED), LU(__atomic_load_n(&ucs.calls, __ATOMIC_RELAXED)),
-                   LU(__atomic_load_n(&ucs.hit, __ATOMIC_RELAXED) + queued), LU(queued), LU(__atomic_load_n(&ucs.plain, __ATOMIC_RELAXED)), LU(__atomic_load_n(&ucs.yield, __ATOMIC_RELAXED)));
+        lkl_printf("ps5: pri %sunlend mode=%u calls=%llu hit=%llu queued=%llu plain=%llu yield=%llu gyield=%llu\n", tag, __atomic_load_n(&unlend_mode, __ATOMIC_RELAXED),
+                   LU(__atomic_load_n(&ucs.calls, __ATOMIC_RELAXED)), LU(__atomic_load_n(&ucs.hit, __ATOMIC_RELAXED) + queued), LU(queued), LU(__atomic_load_n(&ucs.plain, __ATOMIC_RELAXED)),
+                   LU(__atomic_load_n(&ucs.yield, __ATOMIC_RELAXED)), LU(__atomic_load_n(&ucs.gyield, __ATOMIC_RELAXED)));
     }
     lkl_printf("ps5: pri %sunlend fallback stopped=%llu state=%llu smt=%llu stats=%llu capped=%llu band=%llu locked=%llu better=%llu admit=%llu\n", tag, LU(__atomic_load_n(&ucs.fb_stopped, __ATOMIC_RELAXED)),
                LU(__atomic_load_n(&ucs.fb_state, __ATOMIC_RELAXED)), LU(__atomic_load_n(&ucs.fb_smt, __ATOMIC_RELAXED)), LU(__atomic_load_n(&ucs.fb_stats, __ATOMIC_RELAXED)),
@@ -771,6 +797,12 @@ kthread_demote(void *td)
 static int
 pri_hook(void *td, int role)
 {
+#if LKL_PRI_CEILING != 0 && defined(LKL_SMP)
+    if (role == LKL_PRI_ROLE_YIELD) {
+        guest_yield(td);
+        return 0;
+    }
+#endif
 #if LKL_PRI_KTHREAD != 0
     if (role == LKL_PRI_ROLE_KTHREAD) {
         kthread_demote(td);
@@ -990,6 +1022,8 @@ pri_hook(void *td, int role)
     struct ps5_pri p;
     const unsigned r = role == LKL_PRI_ROLE_ENTRY;
 
+    if (role == LKL_PRI_ROLE_YIELD)             /* the elevate experiment leaves the guest's yield alone (the role below is the kthreads') */
+        return 0;
     if (role == LKL_PRI_ROLE_LEAVE) {
         ki->thread_lock_flags_(td, 0, "lkl", 0);
         sched_unlend_fn(td, PS5_PRI_UNLEND_NONE);
@@ -1251,6 +1285,7 @@ ps5_pri_bind(unsigned long long text_base, const struct lkl_kimports *imp)
         runq_lock = (const volatile unsigned long long *)(unsigned long)ps5_fw_text(PS5_FW_PS5_DATA_SCHED_RUNQ_LOCK, &bases);
         stats_flag = (const volatile int *)(unsigned long)ps5_fw_text(PS5_FW_PS5_DATA_SCHED_IPI_STATS_FLAG, &bases);
     }
+    kern_yield_fn = imp->kern_yield;
 #ifdef PS5_PRI_HOST
     if (ps5_pri_stopped_override != NULL)
         sched_stopped_fn = ps5_pri_stopped_override;

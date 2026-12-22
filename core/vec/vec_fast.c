@@ -619,6 +619,8 @@ fast_yield(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32)
     }
     regs->rax = 0;
     FFXS(yield_hits);
+    if (lkl_host_pri_hook != NULL)                      /* the guest runqueue had nobody: other guest threads wait on the host's, which only the host's policy can yield to */
+        (void)lkl_host_pri_hook(td, LKL_PRI_ROLE_YIELD);
     return VF_DONE;
 }
 

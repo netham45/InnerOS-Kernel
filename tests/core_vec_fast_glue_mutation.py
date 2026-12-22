@@ -137,7 +137,7 @@ M = [
     ("yield: busy not counted apart", "        if (c.rc == FFX_BUSY)\n            FFXS(yield_busy);", "        if (0)\n            FFXS(yield_busy);"),
     ("yield: post-gate quiet / time recheck dropped", "    if (!fast_quiet(td, kt) || vec_user_time_due(td, kt)) {      /* a kick / signal / kill arrived, or native time is due: the ordinary entry sees it first */\n        FFXS(yield_refused);", "    if (0) {      /* a kick / signal / kill arrived, or native time is due: the ordinary entry sees it first */\n        FFXS(yield_refused);"),
     ("yield: result not 0", "    regs->rax = 0;\n    FFXS(yield_hits);", "    FFXS(yield_hits);"),
-    ("yield: hits not counted", "    FFXS(yield_hits);\n    return VF_DONE;", "    return VF_DONE;"),
+    ("yield: hits not counted", "    FFXS(yield_hits);\n", ""),
     ("yield: attempts not counted", "    FFXS(yield_attempts);\n", ""),
     ("yield: DEAD mapped to normal", "        FFXS(yield_refused);\n        return r == LKL_HOST_ENTRY_DEAD ? VF_DEAD : VF_NORMAL;", "        FFXS(yield_refused);\n        return VF_NORMAL;"),
     ("yield: EXIT mapped to DEAD", "        FFXS(yield_refused);\n        return r == LKL_HOST_ENTRY_DEAD ? VF_DEAD : VF_NORMAL;", "        FFXS(yield_refused);\n        return VF_DEAD;"),
