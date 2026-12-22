@@ -119,7 +119,7 @@ static void convert_to_fxsr(struct _fpstate_64 *fxsave,
 
 int lkl_ia32_fpu_save(unsigned long fx_address)
 {
-	struct lkl_ext_user_xstate *xstate = &current->thread.xstate;
+	struct lkl_ext_user_xstate *xstate = current->thread.xstate;
 	struct user_i387_ia32_struct env;
 	struct _fpstate_32 __user *fp = (void __user *)(fx_address - 112);
 	u16 magic = X86_FXSR_MAGIC;
@@ -144,7 +144,7 @@ int lkl_ia32_fpu_save(unsigned long fx_address)
 bool lkl_ia32_fpu_restore(unsigned long address)
 {
 	struct user_i387_ia32_struct env;
-	struct lkl_ext_user_xstate *xstate = &current->thread.xstate;
+	struct lkl_ext_user_xstate *xstate = current->thread.xstate;
 	if (!address) {
 		if (lkl_x64_copy_xstate_from_frame(0))
 			return false;
@@ -162,18 +162,18 @@ int lkl_ia32_fpu_begin(void)
 	int ret = lkl_ext_user_pull_xstate(current);
 	if (ret)
 		return ret;
-	return lkl_x64_valid_xstate(&current->thread.xstate) ? 0 : -EINVAL;
+	return lkl_x64_valid_xstate(current->thread.xstate) ? 0 : -EINVAL;
 }
 
 unsigned long lkl_ia32_fpu_size(void)
 {
-	unsigned long size = current->thread.xstate.size;
+	unsigned long size = current->thread.xstate->size;
 	return size + (size > 512 ? 4 : 0);
 }
 
 int lkl_ia32_fpu_clear(void)
 {
-	lkl_x64_init_xstate(&current->thread.xstate);
+	lkl_x64_init_xstate(current->thread.xstate);
 	return lkl_ext_user_push_xstate(current);
 }
 
@@ -182,13 +182,13 @@ int lkl_ia32_fpregs_read(struct task_struct *task, void *out)
 	int ret = lkl_ext_user_pull_xstate(task);
 	if (ret)
 		return ret;
-	__convert_from_fxsr(out, task, (void *)task->thread.xstate.data);
+	__convert_from_fxsr(out, task, (void *)task->thread.xstate->data);
 	return 0;
 }
 
 int lkl_ia32_fpregs_write(struct task_struct *task, const void *in)
 {
-	struct lkl_ext_user_xstate *xstate = &task->thread.xstate;
+	struct lkl_ext_user_xstate *xstate = task->thread.xstate;
 	int ret = lkl_ext_user_pull_xstate(task);
 	if (ret)
 		return ret;

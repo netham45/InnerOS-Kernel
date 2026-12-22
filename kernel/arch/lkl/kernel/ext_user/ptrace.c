@@ -199,7 +199,7 @@ static int lkl_fpregs_get(struct task_struct *target,
 			  const struct user_regset *regset,
 			  struct membuf to)
 {
-	const struct lkl_ext_user_xstate *xstate = &target->thread.xstate;
+	const struct lkl_ext_user_xstate *xstate = target->thread.xstate;
 	unsigned char legacy[LKL_XSAVE_LEGACY_BYTES];
 
 	int ret = lkl_ext_user_pull_xstate(target);
@@ -217,7 +217,7 @@ static int lkl_fpregs_set(struct task_struct *target,
 			  unsigned int pos, unsigned int count,
 			  const void *kbuf, const void __user *ubuf)
 {
-	struct lkl_ext_user_xstate *xstate = &target->thread.xstate;
+	struct lkl_ext_user_xstate *xstate = target->thread.xstate;
 	unsigned char legacy[LKL_XSAVE_LEGACY_BYTES];
 	u64 xstate_bv;
 	int ret;
@@ -259,7 +259,7 @@ static int lkl_xstate_get(struct task_struct *target,
 			  const struct user_regset *regset,
 			  struct membuf to)
 {
-	const struct lkl_ext_user_xstate *xstate = &target->thread.xstate;
+	const struct lkl_ext_user_xstate *xstate = target->thread.xstate;
 
 	int ret = lkl_ext_user_pull_xstate(target);
 
@@ -287,7 +287,7 @@ static int lkl_xstate_set(struct task_struct *target,
 			  unsigned int pos, unsigned int count,
 			  const void *kbuf, const void __user *ubuf)
 {
-	struct lkl_ext_user_xstate *xstate = &target->thread.xstate;
+	struct lkl_ext_user_xstate *xstate = target->thread.xstate;
 	unsigned char *image;
 	int ret;
 
@@ -298,7 +298,7 @@ static int lkl_xstate_set(struct task_struct *target,
 		return -ENODEV;
 	if (pos != 0 || count != xstate->size)
 		return -EINVAL;
-	image = kmemdup(xstate->data, xstate->size, GFP_KERNEL);
+	image = kvmemdup(xstate->data, xstate->size, GFP_KERNEL);
 	if (!image)
 		return -ENOMEM;
 	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, image, 0, -1);
@@ -324,11 +324,11 @@ static int lkl_xstate_set(struct task_struct *target,
 			ret = lkl_ext_user_push_xstate(target);
 		}
 	}
-	kfree(image);
+	kvfree(image);
 	return ret;
 }
 
-static const struct user_regset lkl_regsets[] = {
+static struct user_regset lkl_regsets[] __ro_after_init = {
 	[LKL_REGSET_GENERAL] = {
 		.core_note_type = NT_PRSTATUS,
 		.n = sizeof(struct user_regs_struct) / sizeof(long),
@@ -347,7 +347,6 @@ static const struct user_regset lkl_regsets[] = {
 	},
 	[LKL_REGSET_XSTATE] = {
 		.core_note_type = NT_X86_XSTATE,
-		.n = LKL_EXT_USER_XSAVE_MAX_SIZE,
 		.size = 1,
 		.align = 64,
 		.regset_get = lkl_xstate_get,
@@ -365,6 +364,15 @@ static const struct user_regset_view lkl_user_view = {
 #ifdef CONFIG_COMPAT
 #include "ia32_ptrace.inc"
 #endif
+
+/* fork_init(): the XSTATE regset is as large as this CPU's image (Linux update_regset_xstate_info()), so the length PTRACE_GETREGSET reports is one PTRACE_SETREGSET takes. */
+void __init lkl_ptrace_set_xstate_size(unsigned int size)
+{
+	lkl_regsets[LKL_REGSET_XSTATE].n = size;
+#ifdef CONFIG_COMPAT
+	lkl_regsets32[LKL_REGSET_XSTATE].n = size;
+#endif
+}
 
 const struct user_regset_view *task_user_regset_view(struct task_struct *task)
 {

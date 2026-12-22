@@ -80,7 +80,7 @@ void lkl_capture_sleep_stack(struct task_struct *p, unsigned long frame);
 struct vm_area_struct;
 struct thread_struct {
 	struct pt_regs regs;
-	struct lkl_ext_user_xstate xstate;
+	struct lkl_ext_user_xstate *xstate;	/* own allocation, not in task_struct (ext_user/xstate.c) */
 	struct lkl_ext_user_xstate_ops xstate_ops;
 	struct lkl_native_thread xstate_ctx;
 	int xstate_error;

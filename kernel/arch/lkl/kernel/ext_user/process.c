@@ -72,7 +72,7 @@ static void regs_to_external(const struct task_struct *task,
 
 static void reset_xstate(struct lkl_ext_user_xstate *xstate)
 {
-        memset(xstate, 0, sizeof(*xstate));
+        lkl_xstate_clear(xstate);
         xstate->size = LKL_X64_XSAVE_SIZE;
         xstate->xfeatures = LKL_X64_XFEATURE_FPSSE;
         *(u16 *)&xstate->data[0] = LKL_X64_FCW_DEFAULT;
@@ -148,7 +148,7 @@ void start_thread(struct pt_regs *regs, unsigned long entry,
         memset(current->thread.tls, 0, sizeof(current->thread.tls));	/* exec clears the TLS slots (flush_thread) */
         memset(current->thread.tls_alias, 0, sizeof(current->thread.tls_alias));
         current->thread.fault.pending = false;
-        reset_xstate(&current->thread.xstate);
+        reset_xstate(current->thread.xstate);
         /* start_thread cannot return errno; preserve it for the entry caller. */
         lkl_ext_user_push_xstate(current);
 
@@ -203,11 +203,8 @@ int lkl_ext_user_copy_thread(struct task_struct *task,
         ret = lkl_ext_user_pull_xstate(current);
         if (ret)
                 return ret;
-        task->thread.xstate.size = current->thread.xstate.size;
-        task->thread.xstate.reserved = current->thread.xstate.reserved;
-        task->thread.xstate.xfeatures = current->thread.xstate.xfeatures;
-        memcpy(task->thread.xstate.data, current->thread.xstate.data,
-               current->thread.xstate.size);
+        memcpy(task->thread.xstate, current->thread.xstate,
+               sizeof(*current->thread.xstate) + current->thread.xstate->size);
         task->thread.fs_base = current->thread.fs_base;
         task->thread.gs_base = current->thread.gs_base;
         task->thread.fs_sel = current->thread.fs_sel;

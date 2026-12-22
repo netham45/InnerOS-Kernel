@@ -347,6 +347,7 @@ class Qualification:
             'hostview': ('systemd_service_proof', 'hello'),
             'thrash': ('systemd_service_proof', 'hello'),
             'blkprobe': ('systemd_service_proof', 'hello'),
+            'xstate': ('systemd_service_proof', 'hello'),
             'diskstall': ('systemd_service_proof', 'hello'),
             'vmastorm': ('systemd_service_proof', 'hello'),
             'sigfault': ('systemd_service_proof', 'hello'),
@@ -364,6 +365,7 @@ class Qualification:
             'hostview': ('kmod_init', 'host_view_probe'),
             'thrash': ('kmod_init', 'thrash_probe'),
             'blkprobe': ('kmod_init', 'blk_probe'),
+            'xstate': ('kmod_init', 'xstate_fork', 'xstate_ia32'),
             'diskstall': ('kmod_init', 'stall_probe'),
             'vmastorm': ('kmod_init', 'vma_fault_storm'),
             'sigfault': ('kmod_init', 'sigfault_wine'),
@@ -404,6 +406,8 @@ class Qualification:
                 else:
                     command = [cc, '-std=gnu11', '-O2', '-g', '-static', '-pthread', '-fno-pie', '-no-pie', '-Wall', '-Wextra']
                     if name == 'kmod_threads': command += ['-mavx2']
+                    # 32-bit and freestanding: no 32-bit libc needed on the build host.
+                    if name == 'xstate_ia32': command = [cc, '-m32', '-march=i686', '-mno-sse', '-O2', '-ffreestanding', '-fno-pie', '-no-pie', '-fno-stack-protector', '-nostdlib', '-static', '-Wall', '-Wextra']
                     if name == 'desktop_guest': command += ['-I', str(ROOT / 'src/lkl')]
                     if name in ('fsbase_stress', 'sigfault_wine'): command += ['-fno-stack-protector']   # the thread moves its own FS base: no canary reads through a moved %fs
                     if name == 'wine32_sim': command += ['-fno-stack-protector', '-fcf-protection=none']   # its signal handler runs before libc's FS base is back

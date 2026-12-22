@@ -6,6 +6,7 @@ obj-y += entry.o
 obj-y += process.o
 obj-y += ptrace.o
 obj-y += signal.o
+obj-y += xstate.o
 obj-y += vdso.o
 obj-y += vdso-image-64.o
 obj-$(CONFIG_COMPAT) += ia32.o ia32_signal.o vdso-image-32.o

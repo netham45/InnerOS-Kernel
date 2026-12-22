@@ -442,14 +442,14 @@ static void lkl_ext_init_xstate(struct thread_struct *thread)
 	u32 mxcsr = LKL_X64_MXCSR_DEFAULT;
 	u32 mask = LKL_X64_MXCSR_MASK_DEFAULT;
 
-	if (thread->xstate.size)
+	if (thread->xstate->size)
 		return;
-	memset(&thread->xstate, 0, sizeof(thread->xstate));
-	thread->xstate.size = LKL_X64_FXSAVE_SIZE;
-	thread->xstate.xfeatures = LKL_X64_XFEATURE_FPSSE;
-	memcpy(thread->xstate.data + LKL_X64_FCW_OFFSET, &fcw, sizeof(fcw));
-	memcpy(thread->xstate.data + LKL_X64_MXCSR_OFFSET, &mxcsr, sizeof(mxcsr));
-	memcpy(thread->xstate.data + LKL_X64_MXCSR_MASK_OFFSET, &mask,
+	lkl_xstate_clear(thread->xstate);
+	thread->xstate->size = LKL_X64_FXSAVE_SIZE;
+	thread->xstate->xfeatures = LKL_X64_XFEATURE_FPSSE;
+	memcpy(thread->xstate->data + LKL_X64_FCW_OFFSET, &fcw, sizeof(fcw));
+	memcpy(thread->xstate->data + LKL_X64_MXCSR_OFFSET, &mxcsr, sizeof(mxcsr));
+	memcpy(thread->xstate->data + LKL_X64_MXCSR_MASK_OFFSET, &mask,
 	       sizeof(mask));
 }
 
@@ -473,7 +473,7 @@ static int lkl_ext_validate_xstate(const struct lkl_ext_user_xstate *xstate)
 	if (xstate->reserved ||
 	    (xstate->size != LKL_X64_FXSAVE_SIZE &&
 	     (xstate->size < LKL_X64_XSAVE_MIN_SIZE ||
-	      xstate->size > LKL_EXT_USER_XSAVE_MAX_SIZE)) ||
+	      xstate->size > lkl_xstate_capacity)) ||
 	    !xstate->xfeatures ||
 	    (xstate->xfeatures & LKL_X64_XFEATURE_FPSSE) !=
 	     LKL_X64_XFEATURE_FPSSE)
@@ -509,12 +509,12 @@ int lkl_ext_user_pull_xstate(struct task_struct *task)
 	lkl_ext_init_xstate(&task->thread);
 	if (task->thread.xstate_ops.get) {
 		ret = task->thread.xstate_ops.get(&task->thread.xstate_ctx,
-						&task->thread.xstate);
+						task->thread.xstate);
 		if (ret)
 			return lkl_ext_xstate_result(task, ret);
 	}
 	return lkl_ext_xstate_result(task,
-		lkl_ext_validate_xstate(&task->thread.xstate));
+		lkl_ext_validate_xstate(task->thread.xstate));
 }
 
 int lkl_ext_user_push_xstate(struct task_struct *task)
@@ -523,10 +523,10 @@ int lkl_ext_user_push_xstate(struct task_struct *task)
 
 	if (!task)
 		return -EINVAL;
-	ret = lkl_ext_validate_xstate(&task->thread.xstate);
+	ret = lkl_ext_validate_xstate(task->thread.xstate);
 	if (!ret && task->thread.xstate_ops.set)
 		ret = task->thread.xstate_ops.set(&task->thread.xstate_ctx,
-						&task->thread.xstate);
+						task->thread.xstate);
 	return lkl_ext_xstate_result(task, ret);
 }
 
@@ -548,9 +548,9 @@ int lkl_ext_user_register_xstate_ops(struct lkl_external_task *handle,
 			return ret;
 	}
 	lkl_ext_init_xstate(&task->thread);
-	ret = lkl_ext_validate_xstate(&task->thread.xstate);
+	ret = lkl_ext_validate_xstate(task->thread.xstate);
 	if (!ret)
-		ret = ops->set(ctx, &task->thread.xstate);
+		ret = ops->set(ctx, task->thread.xstate);
 	if (ret)
 		return lkl_ext_xstate_result(task, ret);
 	task->thread.xstate_ops = *ops;
@@ -744,7 +744,7 @@ struct lkl_external_task *lkl_ext_user_current_task(void)
 int lkl_ext_user_validate_xstate_cpu_held(
 	const struct lkl_ext_user_xstate *xstate)
 {
-	if (!xstate || xstate->size > sizeof(xstate->data))
+	if (!xstate)
 		return -EINVAL;
 	return lkl_ext_validate_xstate(xstate);
 }
@@ -764,10 +764,7 @@ int lkl_ext_user_set_xstate_task_cpu_held(struct task_struct *task,
 		if (ret)
 			return lkl_ext_xstate_result(task, ret);
 	}
-	task->thread.xstate.size = xstate->size;
-	task->thread.xstate.reserved = xstate->reserved;
-	task->thread.xstate.xfeatures = xstate->xfeatures;
-	memcpy(task->thread.xstate.data, xstate->data, xstate->size);
+	memcpy(task->thread.xstate, xstate, sizeof(*xstate) + xstate->size);
 	return 0;
 }
 
@@ -795,10 +792,8 @@ int lkl_ext_user_get_xstate_task_cpu_held(struct task_struct *task,
 		if (ret)
 			return ret;
 	}
-	xstate->size = task->thread.xstate.size;
-	xstate->reserved = task->thread.xstate.reserved;
-	xstate->xfeatures = task->thread.xstate.xfeatures;
-	memcpy(xstate->data, task->thread.xstate.data, xstate->size);
+	memcpy(xstate, task->thread.xstate,
+	       sizeof(*xstate) + task->thread.xstate->size);
 	return 0;
 }
 

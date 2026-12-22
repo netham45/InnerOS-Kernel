@@ -16,6 +16,7 @@
 #include <asm/cpu.h>
 #include <asm/sched.h>
 #include <asm/switch_to.h>
+#include "ext_user/xstate.h"
 
 #if defined(LKL_PF) && LKL_PF
 #include <asm/lkl_pf.h>
@@ -1616,6 +1617,8 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 	struct thread_info *ti = task_thread_info(p);
 	struct thread_bootstrap_arg *tba;
 
+	if (lkl_xstate_alloc(p))
+		return -ENOMEM;
 #ifdef CONFIG_ARCH_STACKWALK
 	p->thread.sleep_trace_n = 0;
 #endif

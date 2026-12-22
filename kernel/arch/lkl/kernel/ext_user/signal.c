@@ -149,7 +149,7 @@ static bool lkl_x64_valid_xstate(const struct lkl_ext_user_xstate *xstate)
 		return xstate->xfeatures == LKL_X64_XFEATURE_FPSSE;
 	if (xstate->size < LKL_X64_XSAVE_HEADER_OFFSET +
 			   LKL_X64_XSAVE_HEADER_SIZE ||
-	    xstate->size > LKL_EXT_USER_XSAVE_MAX_SIZE ||
+	    xstate->size > lkl_xstate_capacity ||
 	    (xstate->xfeatures & LKL_X64_XFEATURE_FPSSE) !=
 	     LKL_X64_XFEATURE_FPSSE)
 		return false;
@@ -231,7 +231,7 @@ static int lkl_x64_copy_xstate_to_frame(u64 fp_address,
 
 static int lkl_x64_copy_xstate_from_frame(u64 fp_address)
 {
-	struct lkl_ext_user_xstate *xstate = &current->thread.xstate;
+	struct lkl_ext_user_xstate *xstate = current->thread.xstate;
 	struct lkl_x64_fpx_sw_bytes sw;
 	struct lkl_x64_xsave_header *header;
 	struct lkl_x64_xsave_header user_header;
@@ -361,7 +361,7 @@ static int lkl_x64_setup_rt_frame(struct lkl_external_task *task,
 {
 	struct lkl_x64_rt_sigframe image = {};
 	struct lkl_x64_rt_sigframe __user *frame;
-	struct lkl_ext_user_xstate *xstate = &current->thread.xstate;
+	struct lkl_ext_user_xstate *xstate = current->thread.xstate;
 	unsigned long sp = regs->rsp;
 	unsigned long fp_address, frame_address;
 	unsigned long xstate_frame_size;

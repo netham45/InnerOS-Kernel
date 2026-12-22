@@ -27,7 +27,7 @@
 #define UC_FP_XSTATE 1
 #define __USER_DS (current->thread.ss64)
 #define __USER32_CS lkl_ia32_code_selector()
-#define static_cpu_has(feature) (current->thread.xstate.size > 512)
+#define static_cpu_has(feature) (current->thread.xstate->size > 512)
 #define savesegment(seg, value) ((value) = lkl_ia32_get_segment(#seg))
 #define loadsegment(seg, value) lkl_ia32_set_segment(#seg, (value))
 

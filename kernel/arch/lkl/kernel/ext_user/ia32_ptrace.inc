@@ -72,7 +72,7 @@ static int lkl_fpregs32_set(struct task_struct *task,
 	return ret ?: lkl_ia32_fpregs_write(task, &env);
 }
 
-static const struct user_regset lkl_regsets32[] = {
+static struct user_regset lkl_regsets32[] __ro_after_init = {
 	[LKL_REGSET_GENERAL] = {
 		.core_note_type = NT_PRSTATUS, .n = 17, .size = 4, .align = 4,
 		.regset_get = lkl_genregs32_get, .set = lkl_genregs32_set,
@@ -82,7 +82,7 @@ static const struct user_regset lkl_regsets32[] = {
 		.regset_get = lkl_fpregs32_get, .set = lkl_fpregs32_set,
 	},
 	[LKL_REGSET_XSTATE] = {
-		.core_note_type = NT_X86_XSTATE, .n = LKL_EXT_USER_XSAVE_MAX_SIZE,
+		.core_note_type = NT_X86_XSTATE,
 		.size = 1, .align = 64,
 		.regset_get = lkl_xstate_get, .set = lkl_xstate_set,
 	},

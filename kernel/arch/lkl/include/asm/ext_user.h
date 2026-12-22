@@ -72,14 +72,16 @@ struct lkl_ext_user_regs {
 /*
  * Worker XSAVE transport.  size is the initialized byte count, xfeatures is
  * the XCR0-style feature mask represented by data, and data begins at the
- * architectural 64-byte alignment required by XSAVE.
+ * architectural 64-byte alignment required by XSAVE.  data is as long as its
+ * owner made it: a task's image holds the host's XSAVE size
+ * (ext_user/xstate.c), a host's transport buffer LKL_EXT_USER_XSAVE_MAX_SIZE.
  */
 #define LKL_EXT_USER_XSAVE_MAX_SIZE	16384U
 struct lkl_ext_user_xstate {
 	u32 size;
 	u32 reserved;
 	u64 xfeatures;
-	u8 data[LKL_EXT_USER_XSAVE_MAX_SIZE] __aligned(64);
+	u8 data[] __aligned(64);
 };
 
 /* Copied into the Linux task, not a pointer to a host endpoint record. */
