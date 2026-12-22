@@ -74,6 +74,7 @@ static u32 rnd(void) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 17; g_rng ^= g_rn
 #include "core_snd_host_tests.inc"
 #include "core_snd_host_fuzz.inc"
 #include "core_snd_host_input.inc"
+#include "core_snd_host_rawhid.inc"
 
 /* ============================================================================================================================================================
  * Part 6: main
@@ -239,6 +240,14 @@ int main(int argc, char **argv)
     TEST("input_overflow", test_input_overflow);
     TEST("input_reset", test_input_reset);
     TEST("input_add", test_input_add);
+    TEST("rawhid_args", test_rawhid_args);
+    TEST("rawhid_plug_input", test_rawhid_plug_input);
+    TEST("rawhid_output", test_rawhid_output);
+    TEST("rawhid_overflow", test_rawhid_overflow);
+    TEST("rawhid_unplug_replug", test_rawhid_unplug_replug);
+    TEST("rawhid_four", test_rawhid_four);
+    TEST("rawhid_reset_halt", test_rawhid_reset_halt);
+    TEST("rawhid_concurrent", test_rawhid_concurrent);
     if (only != NULL && strcmp(only, "real_pulse") == 0)                                  /* manual: needs a real PulseAudio daemon (see the test) */
         RUN(test_real_pulse);
     if (only != NULL && strcmp(only, "real_pulse_pw") == 0)

@@ -136,6 +136,7 @@ lkl_dev_fini(void)
     dev_balloon_fini();
     dev_gpu_fini();
     dev_input_fini();
+    dev_rawhid_fini();
     dev_snd_fini();
     dev_virtio_registry_reset();
     dev_iomem_reset();

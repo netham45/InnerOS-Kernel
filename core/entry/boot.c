@@ -20,6 +20,7 @@
 #include "host_fs.h"
 #include "lkl_host.h"
 #include "lkl_dev.h"
+#include "lkl_rawhid.h"
 #if LKL_TARGET_RAM_DONATION
 #include "lkl_balloon.h"
 #include "ps5_ram.h"
@@ -1669,6 +1670,8 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
             e = lkl_dev_input_add(lkl_input_gamepad_kind(slot), (int *)0);
         if (!e)
             e = lkl_dev_input_add(LKL_INPUT_MOUSE, (int *)0);
+        if (!e)
+            e = lkl_dev_rawhid_add();   /* controllers the target reads at report level (lkl_rawhid.h) */
         if (e)
             goto early_teardown;
     }

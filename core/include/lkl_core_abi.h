@@ -148,6 +148,7 @@ _Static_assert(sizeof(struct lkl_sys_ctl_args) == 16, "sysent arg slots");
 #define LKL_EBUSY      16
 #define LKL_ENODEV     19
 #define LKL_EINVAL     22
+#define LKL_ENOSPC     28
 #define LKL_ENXIO      6
 #define LKL_EALREADY   37
 #define LKL_EAGAIN     35

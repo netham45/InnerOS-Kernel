@@ -89,6 +89,7 @@ void  dev_iomem_reset(void);
 #define DEV_VIRTIO_ID_BALLOON 5
 #define DEV_VIRTIO_ID_GPU    16
 #define DEV_VIRTIO_ID_INPUT  18
+#define DEV_VIRTIO_ID_RAWHID 0x4c4b4801u   /* private: "LKH" 1, dev_rawhid.c <-> kernel/drivers/virtio/virtio_rawhid.c */
 
 struct dev_iovec { void *iov_base; unsigned long iov_len; };   /* struct iovec layout */
 
@@ -451,6 +452,9 @@ void dev_input_fini(void);
 #if LKL_TARGET_GPU_CTX_TRACE
 void dev_input_trace_window(void);          /* one ring line per input device that moved since its last line (called by the gpu worker's trace window) */
 #endif
+
+/* ---- raw HID (dev_rawhid.c) ------------------------------------------------------------- */
+void dev_rawhid_fini(void);             /* waits for API calls in progress, then removes the device */
 
 /* ---- snd (dev_snd.c) ------------------------------------------------------------------ */
 void dev_snd_fini(void);
