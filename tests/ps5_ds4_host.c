@@ -122,7 +122,7 @@ int main(void)
     assert(cls(&ds4) == 1 && cls(&ds4v2) == 2 && cls(&allowed) == 0);    /* only what is still there and was changed */
     assert(!held);
 
-    static _Alignas(8) unsigned char odd[ENTRY + 2];           /* not a 4-aligned address: left alone, the census says why */
+    static _Alignas(8) unsigned char odd[ENTRY + 2];           /* not a 4-aligned address: left alone, and logged */
     pad(&ds4, 0x054c, 0x05c4, 1);
     memcpy(odd + 2, ds4.b, ENTRY);
     slots[5] = odd + 2;

@@ -120,7 +120,7 @@ static const struct ps5_bthid_env *g_env;
 static struct ps5_bthid_env g_fw_env;
 static struct pad g_pad[LKL_RAWHID_SLOTS];
 static struct seen g_seen[BT_DEVICES];
-static struct { lkl_u64 addr, what; } g_listed[BT_DEVICES];     /* each listed device as last logged, Sony's own included */
+static struct { lkl_u64 addr, what; const char *why; } g_skipped[BT_DEVICES];  /* each listed device left alone, as last logged */
 static lkl_u64 g_last_scan;
 static int g_scanned;
 static struct { lkl_u32 slot, len, have; lkl_u8 type, data[LKL_RAWHID_REPORT_MAX]; } g_out;
@@ -174,8 +174,7 @@ void ps5_bthid_set_env(const struct ps5_bthid_env *env)
         g_pad[i] = (struct pad){ 0 };
     for (i = 0; i < BT_DEVICES; i++) {
         g_seen[i] = (struct seen){ 0 };
-        g_listed[i].addr = 0;
-        g_listed[i].what = 0;
+        g_skipped[i].addr = 0;
         __atomic_store_n(&g_ds4_listed[i], 0, __ATOMIC_RELAXED);
         g_ds4_product[i] = 0;
     }
@@ -424,6 +423,8 @@ static void claim(lkl_u64 addr, const lkl_u8 *rec)
     lkl_printf("bthid: %04x %04x:%04x '%s' descriptor %d bytes: given to the guest\n", tail(addr), vendor, product, g_info.name, n);
 }
 
+static void skipped(unsigned i, lkl_u64 addr, unsigned vendor, unsigned product, unsigned state, const char *why);
+
 static void scan(lkl_u64 now)
 {
     const struct ps5_bthid_layout *l = &g_env->l;
@@ -448,28 +449,28 @@ static void scan(lkl_u64 now)
         struct pad *p;
         unsigned state;
 
-        if (addr != 0) {                /* one line per change of any listed device: its ids, flags and connection state */
-            const unsigned flags = (unsigned)rd(rec + l->rec_flags, sizeof(lkl_u32));
-            const unsigned st = (unsigned)g_env->conn_state(addr);
-            const lkl_u64 what = (lkl_u64)vendor << 48 | (lkl_u64)product << 32 | (lkl_u64)(flags & 0xffffffu) << 8 | (st & 0xffu);
-
-            if (g_listed[i].addr != addr || g_listed[i].what != what) {
-                g_listed[i].addr = addr;
-                g_listed[i].what = what;
-                lkl_printf("btdev: %04x %04x:%04x flags %x state %u\n", tail(addr), vendor, product, flags, st);
-            }
-        }
-        if (addr == 0 || (rd(rec + l->rec_flags, sizeof(lkl_u32)) & l->hid_flag) == 0)
+        if (addr == 0)
             continue;
         state = (unsigned)g_env->conn_state(addr);
-        if (state >= 8u * sizeof(l->ready_mask) || !(l->ready_mask >> state & 1u))
-            continue;                   /* paired, not connected */
+        if ((rd(rec + l->rec_flags, sizeof(lkl_u32)) & l->hid_flag) == 0) {
+            skipped(i, addr, vendor, product, state, "skipped, not a HID device");
+            continue;
+        }
+        if (state >= 8u * sizeof(l->ready_mask) || !(l->ready_mask >> state & 1u)) {
+            skipped(i, addr, vendor, product, state, "skipped, not connected");
+            continue;
+        }
         if (vendor == HID_VENDOR_SONY && (product == DS4_PRODUCT || product == DS4_V2_PRODUCT) && sony_has(addr)) {
             ds4_product[nds4] = (lkl_u16)product;
             ds4[nds4++] = addr;         /* a DualShock 4 whose rumble the frontend may ask for */
+            skipped(i, addr, vendor, product, state, "the PS5's controller (only its rumble goes through here)");
+            continue;
         }
-        if (vendor == 0 || vendor == HID_VENDOR_SONY || product == HID_PRODUCT_PSVR2_SENSE_L || product == HID_PRODUCT_PSVR2_SENSE_R)
+        if (vendor == 0 || vendor == HID_VENDOR_SONY || product == HID_PRODUCT_PSVR2_SENSE_L || product == HID_PRODUCT_PSVR2_SENSE_R) {
+            skipped(i, addr, vendor, product, state, "skipped, the PS5's own controller or no USB ids");
             continue;                   /* Sony's own controllers are Sony's */
+        }
+        g_skipped[i].addr = 0;          /* judged below, which logs its own line */
         for (k = 0; k < BT_DEVICES; k++) {
             if (g_seen[k].addr == addr)
                 s = &g_seen[k];
@@ -511,6 +512,19 @@ static void scan(lkl_u64 now)
     for (k = 0; k < LKL_RAWHID_SLOTS; k++)
         if (g_pad[k].live && !live[k])
             drop_pad(&g_pad[k], "disconnected", 0);
+}
+
+/* One line per listed device this file leaves alone, again only when what was found or why changes: nothing is passed over in silence. */
+static void skipped(unsigned i, lkl_u64 addr, unsigned vendor, unsigned product, unsigned state, const char *why)
+{
+    const lkl_u64 what = (lkl_u64)vendor << 48 | (lkl_u64)product << 32 | state;
+
+    if (g_skipped[i].addr == addr && g_skipped[i].what == what && g_skipped[i].why == why)
+        return;
+    g_skipped[i].addr = addr;
+    g_skipped[i].what = what;
+    g_skipped[i].why = why;
+    lkl_printf("bthid: %04x %04x:%04x state %u: %s\n", tail(addr), vendor, product, state, why);
 }
 
 static void pump_input(struct pad *p, lkl_u64 now)

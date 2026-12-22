@@ -29,15 +29,12 @@ extern int lkl_printf(const char *fmt, ...);            /* the core log ring */
 #define DS4_V2_PRODUCT  0x09ccu         /* DualShock 4, second revision */
 #define DS4_USB_PRODUCT 0x0ba0u         /* DualShock 4 USB wireless adaptor */
 
-struct change { unsigned slot, product, cls; int wrote; };
+struct change { unsigned slot, vendor, product, cls; int wrote, ds4; const void *rejected; };
 
 static const struct ps5_ds4_env *g_env;
 static struct ps5_ds4_env g_fw_env;
-/* What each slot of the table held when last logged, whoever's pad it is: one line per change, so a log shows whether a controller
- * reached Sony's table at all, under which ids and with which class. */
-static struct { lkl_u64 ids; lkl_u32 cls; } g_census[SLOTS_MAX];
-static int g_census_said;
 static const void *g_seen[SLOTS_MAX];           /* the DualShock 4 entry last reported per slot */
+static const void *g_rejected[SLOTS_MAX];       /* the slot pointer last reported as not readable */
 static const void *g_changed[SLOTS_MAX];        /* the entry whose class this core changed */
 static lkl_thread_t g_thread;
 static lkl_u32 g_stop;
@@ -60,10 +57,8 @@ void ps5_ds4_set_env(const struct ps5_ds4_env *env)
     g_env = env;
     for (i = 0; i < SLOTS_MAX; i++) {
         g_seen[i] = g_changed[i] = 0;
-        g_census[i].ids = 0;
-        g_census[i].cls = 0;
+        g_rejected[i] = 0;
     }
-    g_census_said = 0;
 }
 
 void ps5_ds4_bind(const struct ps5_bases *b)
@@ -119,7 +114,8 @@ static int is_ds4(const lkl_u8 *entry, unsigned *product)
            (*product == DS4_PRODUCT || *product == DS4_V2_PRODUCT || *product == DS4_USB_PRODUCT);
 }
 
-/* One pass over the gamepad table; the caller holds the HID lock.  Fills c with what to report and returns how many. */
+/* One pass over the gamepad table; the caller holds the HID lock.  Fills c with what to report (one entry per controller that appeared or
+ * was changed, any vendor, so a log says what was found and why it was used or left) and returns how many. */
 static unsigned scan(struct change *c)
 {
     unsigned i, n = 0;
@@ -131,12 +127,27 @@ static unsigned scan(struct change *c)
         lkl_u32 v;
         int wrote = 0;
 
-        if (entry == 0 || !plausible(entry) || !is_ds4(entry, &product)) {
+        if (entry != 0 && !plausible(entry)) {
+            g_seen[i] = g_changed[i] = 0;
+            if (g_rejected[i] != entry)         /* never skipped in silence: said once per address */
+                c[n++] = (struct change){ .slot = i, .rejected = entry };
+            g_rejected[i] = entry;
+            continue;
+        }
+        if (entry == 0) {
             g_seen[i] = g_changed[i] = 0;
             continue;
         }
         cls = (volatile lkl_u32 *)(entry + g_env->off_class);
         v = *cls;
+        if (!is_ds4(entry, &product)) {
+            g_changed[i] = 0;
+            if (g_seen[i] != entry)
+                c[n++] = (struct change){ .slot = i, .vendor = *(const volatile lkl_u16 *)(entry + g_env->off_vendor), .product = product,
+                                          .cls = v };
+            g_seen[i] = entry;
+            continue;
+        }
         if (v == PS5_DS4_CLASS_REFUSED) {
             *cls = PS5_DS4_CLASS_PERMITTED;
             g_changed[i] = entry;
@@ -145,59 +156,10 @@ static unsigned scan(struct change *c)
             g_changed[i] = entry;       /* the kernel never gives a DualShock 4 this class: an earlier InnerOS run did; the halt gives it back */
         }
         if (wrote || g_seen[i] != entry)
-            c[n++] = (struct change){ .slot = i, .product = product, .cls = v, .wrote = wrote };
+            c[n++] = (struct change){ .slot = i, .vendor = SONY_VENDOR, .product = product, .cls = v, .wrote = wrote, .ds4 = 1 };
         g_seen[i] = entry;
     }
     return n;
-}
-
-/* Log the table's changes.  Takes the HID lock itself. */
-static void census(void)
-{
-    struct { unsigned slot, vendor, product, cls; int used; lkl_u64 rejected; } c[SLOTS_MAX];
-    unsigned i, n = 0;
-
-    g_env->hid_lock();
-    for (i = 0; i < g_env->slot_count; i++) {
-        const lkl_u8 *entry = g_env->slots[i];
-        lkl_u64 ids = 0;
-        lkl_u32 cls = 0;
-        unsigned vendor = 0, product = 0;
-        lkl_u64 rejected = 0;
-
-        if (entry != 0 && plausible(entry)) {
-            vendor = *(const volatile lkl_u16 *)(entry + g_env->off_vendor);
-            product = *(const volatile lkl_u16 *)(entry + g_env->off_product);
-            cls = *(const volatile lkl_u32 *)(entry + g_env->off_class);
-            ids = 1ull << 32 | (lkl_u32)vendor << 16 | product;
-        } else if (entry != 0) {
-            rejected = (lkl_u64)entry;          /* never skipped in silence: said once per address */
-            ids = rejected;
-        }
-        if (ids != g_census[i].ids || cls != g_census[i].cls) {
-            g_census[i].ids = ids;
-            g_census[i].cls = cls;
-            c[n].slot = i;
-            c[n].vendor = vendor;
-            c[n].product = product;
-            c[n].cls = cls;
-            c[n].rejected = rejected;
-            c[n++].used = ids != 0;
-        }
-    }
-    g_env->hid_unlock();
-    if (!g_census_said) {
-        g_census_said = 1;
-        lkl_printf("padtab: watching %u slots\n", g_env->slot_count);
-    }
-    for (i = 0; i < n; i++) {
-        if (c[i].rejected)
-            lkl_printf("padtab: slot %u entry %llx skipped: not an aligned kernel address\n", c[i].slot, (unsigned long long)c[i].rejected);
-        else if (c[i].used)
-            lkl_printf("padtab: slot %u %04x:%04x class %u\n", c[i].slot, c[i].vendor, c[i].product, c[i].cls);
-        else
-            lkl_printf("padtab: slot %u free\n", c[i].slot);
-    }
 }
 
 static void report(const struct change *c, unsigned n)
@@ -205,10 +167,15 @@ static void report(const struct change *c, unsigned n)
     unsigned i;
 
     for (i = 0; i < n; i++) {
-        if (c[i].wrote)
-            lkl_printf("ds4: slot %u 054c:%04x class %u -> %u\n", c[i].slot, c[i].product, c[i].cls, PS5_DS4_CLASS_PERMITTED);
+        if (c[i].rejected)
+            lkl_printf("ds4: slot %u entry %llx skipped: not an aligned kernel address\n", c[i].slot, (unsigned long long)(ps5_u64)c[i].rejected);
+        else if (c[i].wrote)
+            lkl_printf("ds4: slot %u %04x:%04x class %u -> %u: this app may use it\n", c[i].slot, c[i].vendor, c[i].product, c[i].cls,
+                       PS5_DS4_CLASS_PERMITTED);
         else
-            lkl_printf("ds4: slot %u 054c:%04x class %u, not changed\n", c[i].slot, c[i].product, c[i].cls);
+            lkl_printf("ds4: slot %u %04x:%04x class %u, left as is: %s\n", c[i].slot, c[i].vendor, c[i].product, c[i].cls,
+                       !c[i].ds4 ? "not a DualShock 4" : c[i].cls == PS5_DS4_CLASS_PERMITTED ? "this app may use it already"
+                       : "not the refused class");
     }
 }
 
@@ -219,7 +186,6 @@ void ps5_ds4_tick(void)
 
     if (g_env == 0)
         return;
-    census();                           /* what the kernel put there, before this file changes anything */
     g_env->hid_lock();
     n = scan(c);
     g_env->hid_unlock();
@@ -252,7 +218,9 @@ int ps5_ds4_pass(void)
     n = scan(c);
     g_env->hid_unlock();
     report(c, n);
-    if (!n)
+    for (i = 0; i < n && !c[i].ds4; i++)
+        ;
+    if (i == n)
         lkl_printf("ds4: pass: no DualShock 4 connected\n");
     return PS5_DS4_PASS_DONE;
 }
