@@ -19,7 +19,7 @@ struct xfer { struct xfer *next, *prev; unsigned char type, request; unsigned sh
 struct dev {
     lkl_u64 addr;
     unsigned short vid, pid;
-    int connected, listed_hid, desc_len;
+    int connected, record, listed_hid, desc_len;       /* record: the stack holds a connection record (and its queues) */
     const unsigned char *desc;
     const char *name;
     struct xfer in, out;            /* list heads */
@@ -92,7 +92,7 @@ static int m_submit(ps5_u64 addr, void *p)
     struct dev *d = dev_of(addr);
     struct xfer *x = p, *h;
 
-    if (!d || !d->connected)
+    if (!d || !d->record)
         return (int)0x802f0904;
     assert(x->buf && x->type <= 1);
     h = x->type == 0 ? &d->in : &d->out;
@@ -139,26 +139,36 @@ static int radio_out(struct dev *d)
     return 1;
 }
 
-/* A disconnect: the stack completes what was queued with nothing received, or (flush = 0) drops the device structure with its list. */
-static void radio_disconnect(struct dev *d, int flush)
+/* A disconnect.  freed = the stack zeroes the connection record: the queue heads go, the transfers keep their stale links and are never
+ * touched again.  Otherwise the record and its queues stay. */
+static void radio_disconnect(struct dev *d, int freed)
 {
-    struct xfer *x;
-
     d->connected = 0;
-    while (flush && (x = list_pop(&d->in)) != NULL)
-        x->len = 0;
-    while (flush && list_pop(&d->out) != NULL)
-        ;
-    list_init(&d->in);
-    list_init(&d->out);
+    if (freed) {
+        d->record = 0;
+        list_init(&d->in);
+        list_init(&d->out);
+    }
+}
+
+static void radio_connect(struct dev *d) { d->connected = d->record = 1; }
+
+static int bt_locked, locked;
+static int m_bt_lock(void) { assert(!bt_locked && !locked); bt_locked = 1; return 0; }
+static int m_bt_unlock(int rc) { assert(bt_locked); bt_locked = 0; return rc; }
+static void *m_find(void *controller, unsigned mode, ps5_u64 addr)
+{
+    struct dev *d = dev_of(addr);
+
+    assert(bt_locked && controller == NULL && mode == 1);
+    return d && d->record ? d : NULL;
 }
 
 /* Sony's HID layer */
 struct sony_entry { unsigned type, pad; lkl_u64 addr; };
 static struct sony_entry sony[32];
 static void *sony_table[32];
-static int locked, sony_reports;
-
+static int sony_reports;
 static void m_lock(void) { assert(!locked); locked = 1; }
 static void m_unlock(void) { assert(locked); locked = 0; }
 
@@ -187,7 +197,14 @@ static void *blocks[64];
 static unsigned nblocks;
 static void *m_alloc(unsigned long n) { assert(nblocks < 64); return blocks[nblocks++] = calloc(1, n); }
 
-static const struct ps5_bthid_env env = { m_list, m_state, m_desc, m_submit, m_lock, m_unlock, sony_table, m_alloc };
+/* the values the recipes find on 10.60 and 13.60 */
+static const struct ps5_bthid_env env = {
+    m_list, m_state, m_desc, m_submit, m_bt_lock, m_bt_unlock, m_find, m_lock, m_unlock, sony_table, m_alloc,
+    { .rec_size = 0x100, .rec_flags = 0x0c, .rec_vendor = 0x14, .rec_product = 0x16, .rec_version = 0x18, .rec_name = 0x20,
+      .rec_name_len = 0x79, .hid_flag = 0x40, .ready_mask = 0x68, .table_count = 32, .entry_transport_bt = 2, .entry_addr = 8,
+      .xfer_prev = 8, .xfer_type = 0x10, .xfer_buf = 0x18, .xfer_len = 0x20, .xfer_callback = 0x28, .xfer_type_out = 1,
+      .xfer_queued = QUEUED, .find_by_address = 1 },
+};
 
 /* the guest device */
 static struct { int plugged; struct lkl_rawhid_info info; unsigned char rdesc[LKL_RAWHID_RDESC_MAX]; char name[LKL_RAWHID_NAME_MAX]; unsigned nin, nplug; unsigned char in[64][LKL_RAWHID_REPORT_MAX]; unsigned in_len[64]; } guest[LKL_RAWHID_SLOTS];
@@ -233,6 +250,7 @@ static void guest_out(unsigned slot, unsigned char type, unsigned char tag)
 
 int lkl_printf(const char *fmt, ...) { (void)fmt; return 0; }
 ps5_u64 ps5_fw_text(enum ps5_fw_id id, const struct ps5_bases *b) { (void)id; return b->text; }
+ps5_u64 ps5_fw(enum ps5_fw_id id) { (void)id; return 0; }
 void *lkl_host_alloc_forever(unsigned long n) { return m_alloc(n); }
 lkl_thread_t lkl_host_thread_create_bounded(void (*fn)(void *), void *arg, lkl_u32 ms) { (void)fn; (void)arg; (void)ms; return 0; }
 int lkl_host_thread_join_bounded(lkl_thread_t t, lkl_u32 ms) { (void)t; (void)ms; return 0; }
@@ -248,7 +266,7 @@ static struct dev *add_dev(lkl_u64 addr, unsigned short vid, unsigned short pid,
 {
     struct dev *d = &dev[ndev++];
 
-    *d = (struct dev){ .addr = addr, .vid = vid, .pid = pid, .connected = 1, .listed_hid = 1, .desc = desc, .desc_len = desc_len, .name = name };
+    *d = (struct dev){ .addr = addr, .vid = vid, .pid = pid, .connected = 1, .record = 1, .listed_hid = 1, .desc = desc, .desc_len = desc_len, .name = name };
     list_init(&d->in);
     list_init(&d->out);
     return d;
@@ -328,13 +346,13 @@ static void test_dropped_pad(void)
         run(1);
     }
     assert(!radio_out(n64) && list_len(&n64->out) == 0);
-    /* a device record discarded with outputs still linked: they are recovered after the reconnect */
+    /* a connection record discarded with outputs still linked: they are recovered after the reconnect */
     for (int i = 0; i < 8; i++)
         guest_out(0, LKL_RAWHID_OUTPUT, 0x20);
     run(2);
-    radio_disconnect(n64, 0);
+    radio_disconnect(n64, 1);
     run(600);
-    n64->connected = 1;
+    radio_connect(n64);
     run(2600);
     for (int i = 0; i < 9; i++)
         guest_out(0, LKL_RAWHID_OUTPUT, 0x40);
@@ -348,46 +366,69 @@ static void test_dropped_pad(void)
     assert(list_len(&n64->out) == 0 && guest[0].plugged);
 }
 
-static void test_reconnect(int flush)
+/* One pad dropping and returning 100 times, with its record freed or kept: always slot 0 and the one block, every report delivered. */
+static void test_reconnect(void)
 {
     struct dev *n64;
 
     reset();
     n64 = add_dev(0x4444, 0x057e, 0x2019, "Nintendo 64 Controller", pad_desc, sizeof(pad_desc));
     run(2600);
-    assert(guest[0].plugged);
-    radio_disconnect(n64, flush);
-    guest_out(0, LKL_RAWHID_OUTPUT, 1);
-    run(600);
-    assert(!guest[0].plugged);
-    n64->connected = 1;
-    run(2600);
-    assert(guest[0].plugged && guest[0].nplug == 2 && nblocks == 1 && list_len(&n64->in) == 8);
-    radio_in(n64, "\x30\x01", 2);
-    run(1);
-    assert(guest[0].nin >= 1 && guest[0].in_len[(guest[0].nin - 1) % 64] == 2);
-    assert(list_len(&n64->in) == 8);
+    for (int i = 0; i < 100; i++) {
+        const unsigned before = guest[0].nin;
+
+        assert(guest[0].plugged);
+        radio_in(n64, "\x30\x01", 2);
+        run(1);
+        assert(guest[0].nin == before + 1 && list_len(&n64->in) == 8);
+        if (i % 3 == 0)
+            guest_out(0, LKL_RAWHID_OUTPUT, (unsigned char)i);   /* left queued across the drop */
+        run(1);
+        radio_disconnect(n64, i & 1);
+        run(600);
+        assert(!guest[0].plugged);
+        radio_connect(n64);
+        run(2600);
+        while (radio_out(n64))
+            run(1);
+    }
+    assert(guest[0].plugged && guest[0].nplug == 101 && nblocks == 1 && list_len(&n64->in) == 8 && n64->dropped == 0);
+    for (unsigned k = 1; k < LKL_RAWHID_SLOTS; k++)
+        assert(guest[k].nplug == 0);
 }
 
-/* A state blip that is noticed while the transfers stay queued at the stack: they are not queued twice. */
-static void test_still_queued(void)
+/* Eight different pads one after another share the one block, whether the stack freed each record or kept it with transfers queued
+ * (then that block stays the old pad's and the next one takes another). */
+static void test_eight_pads(void)
 {
-    struct dev *n64;
+    struct dev *d;
 
     reset();
-    n64 = add_dev(0x4444, 0x057e, 0x2019, "N64", pad_desc, sizeof(pad_desc));
-    run(2600);
-    n64->connected = 0;
-    run(600);
-    assert(!guest[0].plugged);
-    n64->connected = 1;
-    run(2600);
-    assert(guest[0].plugged && list_len(&n64->in) == 8 && n64->submits == 8);
-    for (int i = 0; i < 20; i++) {
-        radio_in(n64, "\x30\x02", 2);
+    for (int i = 0; i < 8; i++) {
+        d = add_dev(0x6000 + i, 0x057e, 0x2019, "Pad", pad_desc, sizeof(pad_desc));
+        run(2600);
+        assert(guest[0].plugged && list_len(&d->in) == 8 && nblocks == 1);
+        radio_in(d, "\x30\x02", 2);
         run(1);
+        assert(guest[0].nin == (unsigned)i + 1);
+        radio_disconnect(d, 1);
+        run(600);
+        assert(!guest[0].plugged);
     }
-    assert(guest[0].nin == 20 && list_len(&n64->in) == 8);
+
+    reset();
+    d = add_dev(0x6000, 0x057e, 0x2019, "Pad", pad_desc, sizeof(pad_desc));
+    run(2600);
+    radio_disconnect(d, 0);             /* record kept: its eight transfers are still the stack's */
+    run(600);
+    d = add_dev(0x6001, 0x057e, 0x2019, "Pad", pad_desc, sizeof(pad_desc));
+    run(2600);
+    assert(nblocks == 2 && guest[1].plugged && !guest[0].plugged && list_len(&dev[0].in) == 8 && list_len(&d->in) == 8);
+    dev[0].record = 0;                  /* now freed: that block serves the next newcomer */
+    list_init(&dev[0].in);
+    d = add_dev(0x6002, 0x057e, 0x2019, "Pad", pad_desc, sizeof(pad_desc));
+    run(2600);
+    assert(nblocks == 2 && guest[0].plugged && guest[1].plugged && list_len(&d->in) == 8);
 }
 
 static void test_refusals_and_slots(void)
@@ -443,9 +484,8 @@ int main(void)
 {
     test_sony_path_untouched();
     test_dropped_pad();
-    test_reconnect(1);
-    test_reconnect(0);
-    test_still_queued();
+    test_reconnect();
+    test_eight_pads();
     test_refusals_and_slots();
     test_late_sony_and_halt();
     reset();

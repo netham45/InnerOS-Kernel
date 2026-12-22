@@ -7,6 +7,7 @@
     {"id": "h.sync_time.runq_peek", "deps": ["ps5.func.sched_resched"], "trunk": [{"op": "ref", "id": "ps5.func.sched_resched"}, {"op": "pattern", "scope": {"in": "func", "of": "$", "len": 512}, "bytes": "44 89 f7 31 f6 45 0f b7 e5 e8 [rel32:peek]", "take": "peek"}], "alternates": [], "validators": [{"v": "func_start"}], "why": "The per-CPU run queue peek called by sched_resched under the runq lock: mov edi,cpu; xor esi,esi; movzx r12d,r13w; call."}
   ],
   "recipes": [
+    {"id": "ps5.func.bt_lock", "deps": ["ps5.func.bt_hid_submit"], "trunk": [{"op": "pattern", "scope": {"in": "func", "of": "ps5.func.bt_hid_submit", "len": 128}, "bytes": "48 89 f3 49 89 fe e8 [rel32:l] 85 c0 75", "take": "l"}], "alternates": [], "validators": [{"v": "func_start"}], "why": "The stack lock the submit wrapper takes."},
     {"id": "ps5.func.hid_bt_lock", "deps": ["h.sync_time.hid_bt_create"], "trunk": [{"op": "pattern", "scope": {"in": "func", "of": "h.sync_time.hid_bt_create", "len": 1536}, "bytes": "e8 [rel32:l] 85 c0 0f 85 ?? ?? ?? ?? 44 89 b5 1c fe ff ff 41 be ff ff ff ff", "take": "l"}], "alternates": [], "validators": [{"v": "func_start"}], "why": "The lock CreateDeviceBt takes before it looks for a free table slot."},
     {
       "id": "helpers.__mtx_lock_spin_flags",

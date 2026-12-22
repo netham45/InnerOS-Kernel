@@ -13488,6 +13488,91 @@
       "notes": ""
     },
     {
+      "id": "ps5.const.bt_conn_ready_mask",
+      "kind": "const",
+      "space": "none",
+      "value": "0x68",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 139,
+          "symbol": "PS5_FW_PS5_CONST_BT_CONN_READY_MASK"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.bt_list_hid_flag",
+      "kind": "const",
+      "space": "none",
+      "value": "0x40",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 138,
+          "symbol": "PS5_FW_PS5_CONST_BT_LIST_HID_FLAG"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.bt_record_by_address",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 150,
+          "symbol": "PS5_FW_PS5_CONST_BT_RECORD_BY_ADDRESS"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.bt_xfer_out",
+      "kind": "const",
+      "space": "none",
+      "value": "0x1",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 148,
+          "symbol": "PS5_FW_PS5_CONST_BT_XFER_OUT"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.bt_xfer_queued",
+      "kind": "const",
+      "space": "none",
+      "value": "0x802f090f",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 149,
+          "symbol": "PS5_FW_PS5_CONST_BT_XFER_QUEUED"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
       "id": "ps5.const.cap_index_tag",
       "kind": "const",
       "space": "none",
@@ -14226,6 +14311,40 @@
         }
       ],
       "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.hid_bt_entry_bt",
+      "kind": "const",
+      "space": "none",
+      "value": "0x2",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 141,
+          "symbol": "PS5_FW_PS5_CONST_HID_BT_ENTRY_BT"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.const.hid_bt_table_count",
+      "kind": "const",
+      "space": "none",
+      "value": "0x20",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 140,
+          "symbol": "PS5_FW_PS5_CONST_HID_BT_TABLE_COUNT"
+        }
+      ],
+      "origin": "sony",
       "boot_variant": false,
       "notes": ""
     },
@@ -17391,7 +17510,7 @@
       "consumers": [
         {
           "path": "core/target/ps5/ps5_bthid.c",
-          "line": 110,
+          "line": 129,
           "symbol": "PS5_FW_PS5_DATA_HID_BT_TABLE"
         }
       ],
@@ -17938,7 +18057,7 @@
       "consumers": [
         {
           "path": "core/target/ps5/ps5_bthid.c",
-          "line": 105,
+          "line": 121,
           "symbol": "PS5_FW_PS5_FUNC_BT_CONN_STATE"
         }
       ],
@@ -17955,7 +18074,7 @@
       "consumers": [
         {
           "path": "core/target/ps5/ps5_bthid.c",
-          "line": 104,
+          "line": 120,
           "symbol": "PS5_FW_PS5_FUNC_BT_DEVICE_LIST"
         }
       ],
@@ -17972,7 +18091,7 @@
       "consumers": [
         {
           "path": "core/target/ps5/ps5_bthid.c",
-          "line": 106,
+          "line": 122,
           "symbol": "PS5_FW_PS5_FUNC_BT_HID_DESCRIPTOR"
         }
       ],
@@ -17989,8 +18108,59 @@
       "consumers": [
         {
           "path": "core/target/ps5/ps5_bthid.c",
-          "line": 107,
+          "line": 123,
           "symbol": "PS5_FW_PS5_FUNC_BT_HID_SUBMIT"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.bt_lock",
+      "kind": "func",
+      "space": "text",
+      "value": "0x630280",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 124,
+          "symbol": "PS5_FW_PS5_FUNC_BT_LOCK"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.bt_record_find",
+      "kind": "func",
+      "space": "text",
+      "value": "0x8d0b30",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 126,
+          "symbol": "PS5_FW_PS5_FUNC_BT_RECORD_FIND"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.bt_unlock",
+      "kind": "func",
+      "space": "text",
+      "value": "0x6302c0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 125,
+          "symbol": "PS5_FW_PS5_FUNC_BT_UNLOCK"
         }
       ],
       "origin": "sony",
@@ -18319,7 +18489,7 @@
       "consumers": [
         {
           "path": "core/target/ps5/ps5_bthid.c",
-          "line": 108,
+          "line": 127,
           "symbol": "PS5_FW_PS5_FUNC_HID_BT_LOCK"
         }
       ],
@@ -18336,7 +18506,7 @@
       "consumers": [
         {
           "path": "core/target/ps5/ps5_bthid.c",
-          "line": 109,
+          "line": 128,
           "symbol": "PS5_FW_PS5_FUNC_HID_BT_UNLOCK"
         }
       ],
@@ -19261,6 +19431,176 @@
       "notes": "vput(vp), as sys_readlink drops the looked-up vnode.  13.60: 0x54a440."
     },
     {
+      "id": "ps5.off.bt_list_record.flags",
+      "kind": "off",
+      "space": "none",
+      "value": "0xc",
+      "struct": "bt_list_record",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 132,
+          "symbol": "PS5_FW_PS5_OFF_BT_LIST_RECORD_FLAGS"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.bt_list_record.name",
+      "kind": "off",
+      "space": "none",
+      "value": "0x20",
+      "struct": "bt_list_record",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 136,
+          "symbol": "PS5_FW_PS5_OFF_BT_LIST_RECORD_NAME"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.bt_list_record.product",
+      "kind": "off",
+      "space": "none",
+      "value": "0x16",
+      "struct": "bt_list_record",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 134,
+          "symbol": "PS5_FW_PS5_OFF_BT_LIST_RECORD_PRODUCT"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.bt_list_record.vendor",
+      "kind": "off",
+      "space": "none",
+      "value": "0x14",
+      "struct": "bt_list_record",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 133,
+          "symbol": "PS5_FW_PS5_OFF_BT_LIST_RECORD_VENDOR"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.bt_list_record.version",
+      "kind": "off",
+      "space": "none",
+      "value": "0x18",
+      "struct": "bt_list_record",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 135,
+          "symbol": "PS5_FW_PS5_OFF_BT_LIST_RECORD_VERSION"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.bt_xfer.buf",
+      "kind": "off",
+      "space": "none",
+      "value": "0x18",
+      "struct": "bt_xfer",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 145,
+          "symbol": "PS5_FW_PS5_OFF_BT_XFER_BUF"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.bt_xfer.callback",
+      "kind": "off",
+      "space": "none",
+      "value": "0x28",
+      "struct": "bt_xfer",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 147,
+          "symbol": "PS5_FW_PS5_OFF_BT_XFER_CALLBACK"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.bt_xfer.len",
+      "kind": "off",
+      "space": "none",
+      "value": "0x20",
+      "struct": "bt_xfer",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 146,
+          "symbol": "PS5_FW_PS5_OFF_BT_XFER_LEN"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.bt_xfer.prev",
+      "kind": "off",
+      "space": "none",
+      "value": "0x8",
+      "struct": "bt_xfer",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 143,
+          "symbol": "PS5_FW_PS5_OFF_BT_XFER_PREV"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.bt_xfer.type",
+      "kind": "off",
+      "space": "none",
+      "value": "0x10",
+      "struct": "bt_xfer",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 144,
+          "symbol": "PS5_FW_PS5_OFF_BT_XFER_TYPE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
       "id": "ps5.off.cmsghdr.data",
       "kind": "off",
       "space": "none",
@@ -19817,6 +20157,23 @@
         }
       ],
       "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.hid_bt_entry.addr",
+      "kind": "off",
+      "space": "none",
+      "value": "0x8",
+      "struct": "hid_bt_entry",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 142,
+          "symbol": "PS5_FW_PS5_OFF_HID_BT_ENTRY_ADDR"
+        }
+      ],
+      "origin": "sony",
       "boot_variant": false,
       "notes": ""
     },
@@ -22537,6 +22894,40 @@
       "origin": "fb",
       "boot_variant": false,
       "notes": "struct vnode.v_mount."
+    },
+    {
+      "id": "ps5.size.bt_list_name",
+      "kind": "size",
+      "space": "none",
+      "value": "0x79",
+      "struct": "bt_list_record",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 137,
+          "symbol": "PS5_FW_PS5_SIZE_BT_LIST_NAME"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.size.bt_list_record",
+      "kind": "size",
+      "space": "none",
+      "value": "0x100",
+      "struct": "bt_list_record",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_bthid.c",
+          "line": 131,
+          "symbol": "PS5_FW_PS5_SIZE_BT_LIST_RECORD"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": ""
     },
     {
       "id": "ps5.size.cmsghdr_header",

@@ -2,65 +2,53 @@
  * ps5_bthid.c - a gamepad that is paired to the PS5 and that Sony's kernel drops (a Nintendo pad, any unlicensed one) is read here
  * and handed to the guest as a raw HID device.
  *
- * What Sony does (kernel 10.60; offsets are raw, the 13.60 code is the same shape):
- *   - the Bluetooth HID layer (CreateDeviceBt, 0xb57810) takes every HID device, but its pad class keeps a non-Sony one only when the
- *     descriptor has the licensed-controller feature report (0xbaa860); a device left with no collection is not put in the layer's table
- *     and nothing ever takes its reports.  The Bluetooth stack keeps the link.
- *   - reports move in transfers the owner queues on the stack by Bluetooth address (0x856570): type 0 takes the next interrupt-channel
- *     input report, type 1 sends an output report.  The stack fills the oldest queued input transfer, writes the received length over
- *     the transfer's length field (after unlinking it) and calls the transfer's callback only if it is nonzero.
+ * What Sony does:
+ *   - the Bluetooth HID layer takes every HID device, but its pad class keeps a non-Sony one only when the descriptor has the
+ *     licensed-controller feature report; a device left with no collection is not put in the layer's table and nothing ever takes its
+ *     reports.  The Bluetooth stack keeps the link.
+ *   - reports move in transfers the owner queues on the stack by Bluetooth address: an input transfer takes the next interrupt-channel
+ *     input report, an output transfer sends one.  The stack fills the oldest queued input transfer, clears its links, writes the
+ *     received length over the transfer's length field and calls the transfer's callback only if it is nonzero.
+ *   - a connection's queues live in its record.  A disconnect frees the record by zeroing it whole: transfers still queued are neither
+ *     completed nor touched again.
  *
  * So nothing of Sony's is patched or hooked: this poller lists the stack's devices, takes those Sony's table does not hold, queues
  * transfers with NO callback and polls their length fields.  Sony's devices are never submitted to, so their path is untouched.
  *
- * Lifetime.  A queued transfer belongs to the stack until it completes, and there is no call that takes one back.  Transfers and buffers
- * are therefore kernel memory that is never freed: after a halt the stack can still write into them, harmlessly.  No code of ours is
- * ever called by Sony.  A block of transfers is bound to one Bluetooth address for the life of the core, so a transfer can never be
- * queued on two devices; queueing one that is still queued is refused by the stack (BT_QUEUED).
+ * Memory.  A queued transfer belongs to the stack, and there is no call that takes one back.  Transfers and buffers are therefore kernel
+ * memory that is never freed: after a halt the stack can still write into them, harmlessly.  No code of ours is ever called by Sony.
+ * One block of transfers serves one controller.  It is reused by the same controller always, and by another one only once the stack has
+ * provably finished with it: every transfer's links are clear, or the stack holds no record of the old address (so no queue lists
+ * them).  A new block is allocated only when no block is free, so memory is bounded by the controllers in use at once.
  *
  * Context.  Everything runs on the one poller thread; it holds no Linux CPU.  Every Sony entry takes the stack's or the HID layer's own
- * sleep lock and returns; the HID layer's lock is held only to compare the 32 table entries.
+ * sleep lock and returns; the locks taken here are held only to read.
  */
 #include "ps5_bthid.h"
 #include "ps5_fw.h"
+#include "../../dev/hid_gamepad.h"
 #include "../../dev/lkl_rawhid.h"
 #include "lkl_host.h"
 
 extern int lkl_printf(const char *fmt, ...);            /* the core log ring */
 
-#define BT_DEVICES      32
-#define BT_RECORD       0x100
-#define BT_F_HID        0x40u           /* record flags (0x0c): the device has HID service data */
-#define BT_QUEUED       0x802f090f      /* submit: this transfer is already on the queue */
-#define VENDOR_SONY     0x054c
+#define BT_DEVICES      32              /* devices listed per scan */
+#define BT_RECORD_MAX   0x100           /* room per listed record; a larger record turns the feature off */
+#define TABLE_MAX       64              /* likewise for the HID layer's table */
+#define NODE_BYTES      0x40            /* room per transfer record; every field offset must fit */
 #define CAP             1024u           /* every input buffer; a length of CAP means "still queued" (a report is smaller) */
 #define N_IN            8u
 #define N_OUT           8u
 #define SCAN_MS         500u
 #define SETTLE_MS       2000u           /* seen this long without Sony's layer taking it: it was dropped */
-#define BUS_BLUETOOTH_  5u
 
-struct bt_xfer {                        /* the stack's transfer record */
-    lkl_u64 next, prev;
-    lkl_u8 type, request;
-    lkl_u16 status;
-    lkl_u32 pad;
-    lkl_u8 *buf;
-    volatile lkl_u64 len;
-    lkl_u64 callback;                   /* always 0 */
-    lkl_u64 arg[2];
-};
-_Static_assert(__builtin_offsetof(struct bt_xfer, type) == 0x10 && __builtin_offsetof(struct bt_xfer, buf) == 0x18 &&
-               __builtin_offsetof(struct bt_xfer, len) == 0x20 && __builtin_offsetof(struct bt_xfer, callback) == 0x28 &&
-               sizeof(struct bt_xfer) == 0x40, "Sony's transfer record");
-
-struct block {                          /* never freed; bound to `addr` */
-    struct bt_xfer in[N_IN], out[N_OUT];
+struct block {                          /* never freed */
+    lkl_u64 in[N_IN][NODE_BYTES / sizeof(lkl_u64)], out[N_OUT][NODE_BYTES / sizeof(lkl_u64)];
     lkl_u8 in_buf[N_IN][CAP], out_buf[N_OUT][CAP];
 };
 
 struct pad {
-    lkl_u64 addr;                       /* the block's owner, 0 = no block yet */
+    lkl_u64 addr;                       /* the controller the block serves, 0 = no block yet */
     struct block *b;
     int live;                           /* plugged into the guest */
     lkl_u8 fifo[N_IN];                  /* input transfers in the order they were queued */
@@ -76,20 +64,46 @@ static struct seen g_seen[BT_DEVICES];
 static lkl_u64 g_last_scan;
 static int g_scanned;
 static struct { lkl_u32 slot, len, have; lkl_u8 type, data[LKL_RAWHID_REPORT_MAX]; } g_out;
-static lkl_u8 g_records[BT_DEVICES][BT_RECORD];
+static lkl_u8 g_records[BT_DEVICES * BT_RECORD_MAX];
 static struct lkl_rawhid_info g_info;
 static lkl_thread_t g_thread;
 static lkl_u32 g_stop;
 
-static lkl_u16 rd16(const lkl_u8 *p) { return (lkl_u16)(p[0] | p[1] << 8); }
-static lkl_u32 rd32(const lkl_u8 *p) { return (lkl_u32)rd16(p) | (lkl_u32)rd16(p + 2) << 16; }
-static lkl_u64 rd64(const lkl_u8 *p) { return (lkl_u64)rd32(p) | (lkl_u64)rd32(p + 4) << 32; }
-static unsigned tail(lkl_u64 addr) { return (unsigned)(addr & 0xffffu); }       /* enough to tell pads apart in the log */
+static lkl_u64 rd(const lkl_u8 *p, unsigned bytes)      /* little-endian field */
+{
+    lkl_u64 v = 0;
+
+    while (bytes--)
+        v = v << 8 | p[bytes];
+    return v;
+}
+static unsigned tail(lkl_u64 addr) { return (lkl_u16)addr; }      /* enough to tell pads apart in the log */
+
+/* Transfer record fields, at the offsets this firmware uses. */
+static void x_put64(lkl_u64 *x, lkl_u32 off, lkl_u64 v) { x[off / sizeof(*x)] = v; }
+static lkl_u64 x_get64(const lkl_u64 *x, lkl_u32 off) { return __atomic_load_n(&x[off / sizeof(*x)], __ATOMIC_ACQUIRE); }
+static int x_linked(const lkl_u64 *x) { return x_get64(x, 0) != 0 || x_get64(x, g_env->l.xfer_prev) != 0; }
+
+static int word_fits(lkl_u32 off) { return off % sizeof(lkl_u64) == 0 && off + sizeof(lkl_u64) <= NODE_BYTES; }
+
+static int layout_fits(const struct ps5_bthid_layout *l)
+{
+    return l->rec_size != 0 && l->rec_size <= BT_RECORD_MAX && l->rec_flags + sizeof(lkl_u32) <= l->rec_size &&
+           l->rec_vendor + sizeof(lkl_u16) <= l->rec_size && l->rec_product + sizeof(lkl_u16) <= l->rec_size &&
+           l->rec_version + sizeof(lkl_u16) <= l->rec_size && l->rec_name < l->rec_size && l->rec_name_len <= l->rec_size - l->rec_name &&
+           l->table_count != 0 && l->table_count <= TABLE_MAX &&
+           word_fits(l->xfer_prev) && word_fits(l->xfer_buf) && word_fits(l->xfer_len) && word_fits(l->xfer_callback) &&
+           l->xfer_type < NODE_BYTES && l->xfer_prev != 0;
+}
 
 void ps5_bthid_set_env(const struct ps5_bthid_env *env)
 {
     unsigned i;
 
+    if (env != 0 && !layout_fits(&env->l)) {
+        lkl_printf("bthid: off: this firmware's Bluetooth layout does not fit\n");
+        env = 0;
+    }
     g_env = env;
     for (i = 0; i < LKL_RAWHID_SLOTS; i++)
         g_pad[i] = (struct pad){ 0 };
@@ -101,77 +115,109 @@ void ps5_bthid_set_env(const struct ps5_bthid_env *env)
 
 void ps5_bthid_bind(const struct ps5_bases *b)
 {
+    struct ps5_bthid_layout *l = &g_fw_env.l;
+
     g_fw_env.device_list = (int (*)(ps5_u64, void *, int, int))ps5_fw_text(PS5_FW_PS5_FUNC_BT_DEVICE_LIST, b);
     g_fw_env.conn_state = (int (*)(ps5_u64))ps5_fw_text(PS5_FW_PS5_FUNC_BT_CONN_STATE, b);
     g_fw_env.descriptor = (int (*)(ps5_u64, void *, int))ps5_fw_text(PS5_FW_PS5_FUNC_BT_HID_DESCRIPTOR, b);
     g_fw_env.submit = (int (*)(ps5_u64, void *))ps5_fw_text(PS5_FW_PS5_FUNC_BT_HID_SUBMIT, b);
+    g_fw_env.bt_lock = (int (*)(void))ps5_fw_text(PS5_FW_PS5_FUNC_BT_LOCK, b);
+    g_fw_env.bt_unlock = (int (*)(int))ps5_fw_text(PS5_FW_PS5_FUNC_BT_UNLOCK, b);
+    g_fw_env.record_find = (void *(*)(void *, unsigned, ps5_u64))ps5_fw_text(PS5_FW_PS5_FUNC_BT_RECORD_FIND, b);
     g_fw_env.hid_lock = (void (*)(void))ps5_fw_text(PS5_FW_PS5_FUNC_HID_BT_LOCK, b);
     g_fw_env.hid_unlock = (void (*)(void))ps5_fw_text(PS5_FW_PS5_FUNC_HID_BT_UNLOCK, b);
     g_fw_env.hid_table = (void *const *)ps5_fw_text(PS5_FW_PS5_DATA_HID_BT_TABLE, b);
     g_fw_env.alloc = lkl_host_alloc_forever;
+    l->rec_size = (ps5_u32)ps5_fw(PS5_FW_PS5_SIZE_BT_LIST_RECORD);
+    l->rec_flags = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_BT_LIST_RECORD_FLAGS);
+    l->rec_vendor = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_BT_LIST_RECORD_VENDOR);
+    l->rec_product = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_BT_LIST_RECORD_PRODUCT);
+    l->rec_version = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_BT_LIST_RECORD_VERSION);
+    l->rec_name = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_BT_LIST_RECORD_NAME);
+    l->rec_name_len = (ps5_u32)ps5_fw(PS5_FW_PS5_SIZE_BT_LIST_NAME);
+    l->hid_flag = (ps5_u32)ps5_fw(PS5_FW_PS5_CONST_BT_LIST_HID_FLAG);
+    l->ready_mask = (ps5_u32)ps5_fw(PS5_FW_PS5_CONST_BT_CONN_READY_MASK);
+    l->table_count = (ps5_u32)ps5_fw(PS5_FW_PS5_CONST_HID_BT_TABLE_COUNT);
+    l->entry_transport_bt = (ps5_u32)ps5_fw(PS5_FW_PS5_CONST_HID_BT_ENTRY_BT);
+    l->entry_addr = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_HID_BT_ENTRY_ADDR);
+    l->xfer_prev = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_BT_XFER_PREV);
+    l->xfer_type = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_BT_XFER_TYPE);
+    l->xfer_buf = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_BT_XFER_BUF);
+    l->xfer_len = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_BT_XFER_LEN);
+    l->xfer_callback = (ps5_u32)ps5_fw(PS5_FW_PS5_OFF_BT_XFER_CALLBACK);
+    l->xfer_type_out = (ps5_u32)ps5_fw(PS5_FW_PS5_CONST_BT_XFER_OUT);
+    l->xfer_queued = (ps5_u32)ps5_fw(PS5_FW_PS5_CONST_BT_XFER_QUEUED);
+    l->find_by_address = (ps5_u32)ps5_fw(PS5_FW_PS5_CONST_BT_RECORD_BY_ADDRESS);
     ps5_bthid_set_env(&g_fw_env);
 }
 
 /* Does Sony's HID layer own this address? */
 static int sony_has(lkl_u64 addr)
 {
-    int i, found = 0;
+    lkl_u32 i;
+    int found = 0;
 
     g_env->hid_lock();
-    for (i = 0; i < BT_DEVICES && !found; i++) {
+    for (i = 0; i < g_env->l.table_count && !found; i++) {
         const lkl_u8 *d = g_env->hid_table[i];
 
-        found = d != 0 && *(const volatile lkl_u32 *)d == 2u && *(const volatile lkl_u64 *)(d + 8) == addr;
+        found = d != 0 && *(const volatile lkl_u32 *)d == g_env->l.entry_transport_bt &&
+                *(const volatile lkl_u64 *)(d + g_env->l.entry_addr) == addr;
     }
     g_env->hid_unlock();
     return found;
 }
 
-/* A joystick, gamepad or multi-axis application collection.  Short items only move the global usage page and the local usage. */
-static int is_gamepad(const lkl_u8 *d, lkl_u32 n)
+/* The stack can no longer reach any transfer of this block: all unlinked, or no record (hence no queue) of its address is left. */
+static int finished(const struct pad *p)
 {
-    lkl_u32 i = 0, page = 0, usage = 0, depth = 0;
+    unsigned i, linked = 0;
+    int done;
 
-    while (i < n) {
-        const lkl_u8 item = d[i];
-        lkl_u32 size = item & 3u, value = 0, k;
+    if (g_env->bt_lock() != 0)
+        return 0;                       /* the stack is down: nothing can be said */
+    for (i = 0; i < N_IN; i++)
+        linked += (unsigned)x_linked(p->b->in[i]);
+    for (i = 0; i < N_OUT; i++)
+        linked += (unsigned)x_linked(p->b->out[i]);
+    done = linked == 0 || g_env->record_find(0, g_env->l.find_by_address, p->addr) == 0;
+    (void)g_env->bt_unlock(0);
+    return done;
+}
 
-        if (item == 0xfe) {                                     /* long item: size, tag, data */
-            if (i + 1u >= n)
-                return 0;
-            i += 3u + d[i + 1u];
-            continue;
-        }
-        if (size == 3u)
-            size = 4u;
-        if (size > n - i - 1u)
-            return 0;
-        for (k = 0; k < size; k++)
-            value |= (lkl_u32)d[i + 1u + k] << (8u * k);
-        switch (item & 0xfcu) {
-        case 0x04: page = value; break;                         /* usage page */
-        case 0x08: if (usage == 0) usage = value; break;        /* usage (the first names the collection) */
-        case 0xa0:                                              /* collection */
-            if (depth == 0 && value == 1u && page == 1u && (usage == 4u || usage == 5u || usage == 8u))
-                return 1;
-            depth++;
-            usage = 0;
-            break;
-        case 0xc0: if (depth) depth--; usage = 0; break;        /* end collection */
-        case 0x80: case 0x90: case 0xb0: usage = 0; break;      /* main items end the local state */
-        default: break;
-        }
-        i += 1u + size;
+/* Make a block the stack does not reach ready for a controller. */
+static void prepare(struct pad *p, lkl_u64 addr)
+{
+    const struct ps5_bthid_layout *l = &g_env->l;
+    unsigned i, k;
+
+    for (i = 0; i < N_IN; i++) {
+        lkl_u64 *x = p->b->in[i];
+
+        for (k = 0; k < NODE_BYTES / sizeof(*x); k++)
+            x[k] = 0;                   /* type zero: input */
+        x_put64(x, l->xfer_buf, (lkl_u64)(unsigned long)p->b->in_buf[i]);
+        x_put64(x, l->xfer_len, CAP);
+        p->fifo[i] = (lkl_u8)i;
     }
-    return 0;
+    for (i = 0; i < N_OUT; i++) {
+        lkl_u64 *x = p->b->out[i];
+
+        for (k = 0; k < NODE_BYTES / sizeof(*x); k++)
+            x[k] = 0;
+        ((lkl_u8 *)x)[l->xfer_type] = (lkl_u8)l->xfer_type_out;
+        x_put64(x, l->xfer_buf, (lkl_u64)(unsigned long)p->b->out_buf[i]);
+    }
+    p->out_next = 0;
+    p->addr = addr;
 }
 
 /* Queue a transfer.  0 = it is on the queue now. */
-static int submit(const struct pad *p, struct bt_xfer *x)
+static int submit(const struct pad *p, lkl_u64 *x)
 {
     const int rc = g_env->submit(p->addr, x);
 
-    return rc == 0 || rc == (int)BT_QUEUED ? 0 : rc;
+    return rc == 0 || (lkl_u32)rc == g_env->l.xfer_queued ? 0 : rc;
 }
 
 static void drop_pad(struct pad *p, const char *why, int rc)
@@ -195,7 +241,7 @@ static struct pad *pad_of(lkl_u64 addr)
     return 0;
 }
 
-/* The pad's block: its own from before, else a slot that never had one.  A block never changes its address. */
+/* The pad's block: its own from before, else one the stack has finished with, else a new one. */
 static struct pad *pad_for(lkl_u64 addr)
 {
     struct pad *p = pad_of(addr);
@@ -203,26 +249,27 @@ static struct pad *pad_for(lkl_u64 addr)
 
     if (p != 0)
         return p;
+    for (i = 0; i < LKL_RAWHID_SLOTS; i++)
+        if (g_pad[i].addr != 0 && !g_pad[i].live && finished(&g_pad[i])) {
+            prepare(&g_pad[i], addr);
+            return &g_pad[i];
+        }
     p = pad_of(0);
     if (p == 0)
         return 0;
     p->b = g_env->alloc(sizeof(*p->b));
     if (p->b == 0)
         return 0;
-    for (i = 0; i < N_IN; i++) {
-        p->b->in[i] = (struct bt_xfer){ .type = 0, .buf = p->b->in_buf[i], .len = CAP };
-        p->fifo[i] = (lkl_u8)i;
-    }
-    for (i = 0; i < N_OUT; i++)
-        p->b->out[i] = (struct bt_xfer){ .type = 1, .buf = p->b->out_buf[i] };
-    p->addr = addr;
+    prepare(p, addr);
     return p;
 }
 
 /* A dropped device that has settled: give it to the guest if it is a gamepad. */
 static void claim(lkl_u64 addr, const lkl_u8 *rec)
 {
-    const unsigned vendor = rd16(rec + 0x14), product = rd16(rec + 0x16);
+    const struct ps5_bthid_layout *l = &g_env->l;
+    const unsigned vendor = (unsigned)rd(rec + l->rec_vendor, sizeof(lkl_u16));
+    const unsigned product = (unsigned)rd(rec + l->rec_product, sizeof(lkl_u16));
     struct pad *p;
     unsigned i;
     int n, rc;
@@ -232,22 +279,22 @@ static void claim(lkl_u64 addr, const lkl_u8 *rec)
         lkl_printf("bthid: %04x %04x:%04x: skipped, no report descriptor (rc=%x)\n", tail(addr), vendor, product, (unsigned)n);
         return;
     }
-    if (!is_gamepad(g_info.rdesc, (lkl_u32)n)) {
+    if (!hid_is_gamepad(g_info.rdesc, (unsigned)n)) {
         lkl_printf("bthid: %04x %04x:%04x: skipped, not a gamepad (descriptor %d bytes)\n", tail(addr), vendor, product, n);
         return;
     }
     p = pad_for(addr);
     if (p == 0) {
-        lkl_printf("bthid: %04x %04x:%04x: skipped, no free block (%u controllers per boot)\n", tail(addr), vendor, product, LKL_RAWHID_SLOTS);
+        lkl_printf("bthid: %04x %04x:%04x: skipped, %u controllers are already in use\n", tail(addr), vendor, product, LKL_RAWHID_SLOTS);
         return;
     }
-    g_info.bus = BUS_BLUETOOTH_;
+    g_info.bus = HID_BUS_BLUETOOTH;
     g_info.vendor = (lkl_u16)vendor;
     g_info.product = (lkl_u16)product;
-    g_info.version = rd16(rec + 0x18);
+    g_info.version = (lkl_u16)rd(rec + l->rec_version, sizeof(lkl_u16));
     g_info.rdesc_len = (lkl_u32)n;
-    for (i = 0; i + 1u < LKL_RAWHID_NAME_MAX && i < BT_RECORD - 0x20u && rec[0x20 + i] != 0; i++)
-        g_info.name[i] = (char)rec[0x20 + i];
+    for (i = 0; i + 1u < LKL_RAWHID_NAME_MAX && i < l->rec_name_len && rec[l->rec_name + i] != 0; i++)
+        g_info.name[i] = (char)rec[l->rec_name + i];
     g_info.name[i] = 0;
     rc = lkl_dev_rawhid_plug((lkl_u32)(p - g_pad), &g_info);
     if (rc != 0) {
@@ -256,10 +303,10 @@ static void claim(lkl_u64 addr, const lkl_u8 *rec)
     }
     p->live = 1;
     for (i = 0; i < N_IN; i++) {
-        struct bt_xfer *x = &p->b->in[p->fifo[i]];
+        lkl_u64 *x = p->b->in[p->fifo[i]];
 
-        if (x->len != CAP)              /* completed earlier: it is ours again.  Still CAP = never completed, maybe still queued. */
-            x->len = CAP;
+        if (x_get64(x, l->xfer_len) != CAP)     /* completed earlier: ours again.  Still CAP = never completed, maybe still queued. */
+            x_put64(x, l->xfer_len, CAP);
         rc = submit(p, x);
         if (rc != 0) {
             drop_pad(p, "input transfer refused", rc);
@@ -271,6 +318,7 @@ static void claim(lkl_u64 addr, const lkl_u8 *rec)
 
 static void scan(lkl_u64 now)
 {
+    const struct ps5_bthid_layout *l = &g_env->l;
     lkl_u8 present[BT_DEVICES] = { 0 }, live[LKL_RAWHID_SLOTS] = { 0 };
     int n, i;
     unsigned k;
@@ -281,17 +329,19 @@ static void scan(lkl_u64 now)
     if (n > BT_DEVICES)
         n = BT_DEVICES;
     for (i = 0; i < n; i++) {
-        const lkl_u8 *rec = g_records[i];
-        const lkl_u64 addr = rd64(rec);
-        const unsigned vendor = rd16(rec + 0x14), product = rd16(rec + 0x16);
+        const lkl_u8 *rec = g_records + (lkl_u32)i * l->rec_size;
+        const lkl_u64 addr = rd(rec, sizeof(lkl_u64));
+        const unsigned vendor = (unsigned)rd(rec + l->rec_vendor, sizeof(lkl_u16));
+        const unsigned product = (unsigned)rd(rec + l->rec_product, sizeof(lkl_u16));
         struct seen *s = 0, *free_s = 0;
         struct pad *p;
-        int state;
+        unsigned state;
 
-        if (addr == 0 || (rd32(rec + 0x0c) & BT_F_HID) == 0 || vendor == 0 || vendor == VENDOR_SONY || product == 0x0e45 || product == 0x0e46)
+        if (addr == 0 || (rd(rec + l->rec_flags, sizeof(lkl_u32)) & l->hid_flag) == 0 || vendor == 0 || vendor == HID_VENDOR_SONY ||
+            product == HID_PRODUCT_PSVR2_SENSE_L || product == HID_PRODUCT_PSVR2_SENSE_R)
             continue;                   /* Sony's own controllers are Sony's */
-        state = g_env->conn_state(addr);
-        if (state != 3 && state != 5 && state != 6)
+        state = (unsigned)g_env->conn_state(addr);
+        if (state >= 8u * sizeof(l->ready_mask) || !(l->ready_mask >> state & 1u))
             continue;                   /* paired, not connected */
         for (k = 0; k < BT_DEVICES; k++) {
             if (g_seen[k].addr == addr)
@@ -335,28 +385,28 @@ static void scan(lkl_u64 now)
 static void pump_input(struct pad *p)
 {
     const unsigned slot = (unsigned)(p - g_pad);
+    const lkl_u32 len_at = g_env->l.xfer_len;
     lkl_u8 order[N_IN], done[N_IN];
     unsigned i, keep = 0, ndone = 0;
 
     for (i = 0; i < N_IN; i++) {
-        if (p->b->in[p->fifo[i]].len == CAP)
+        if (x_get64(p->b->in[p->fifo[i]], len_at) == CAP)
             order[keep++] = p->fifo[i];
         else
             done[ndone++] = p->fifo[i];
     }
     for (i = 0; i < ndone; i++) {
-        struct bt_xfer *x = &p->b->in[done[i]];
-        const lkl_u64 len = x->len;
+        lkl_u64 *x = p->b->in[done[i]];
+        const lkl_u64 len = x_get64(x, len_at);         /* acquire: the stack wrote the bytes before the length */
         int rc;
 
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);        /* the stack wrote the bytes before the length */
         if (len != 0 && len <= LKL_RAWHID_REPORT_MAX)
-            (void)lkl_dev_rawhid_input(slot, x->buf, (lkl_u32)len);     /* a guest that does not read drops reports */
-        x->len = CAP;
+            (void)lkl_dev_rawhid_input(slot, p->b->in_buf[done[i]], (lkl_u32)len);     /* a guest that does not read drops reports */
+        x_put64(x, len_at, CAP);
         order[keep + i] = done[i];
         rc = submit(p, x);
         if (rc != 0) {
-            x->len = 0;                 /* not queued */
+            x_put64(x, len_at, 0);      /* not queued */
             drop_pad(p, "input transfer refused", rc);
             return;
         }
@@ -384,23 +434,23 @@ static void pump_output(void)
             continue;
         }
         /* The stack clears a transfer's links when it is done with it; until then its buffer is the stack's. */
-        for (i = 0; i < N_OUT && __atomic_load_n(&p->b->out[(p->out_next + i) % N_OUT].next, __ATOMIC_ACQUIRE) != 0; i++)
+        for (i = 0; i < N_OUT && x_linked(p->b->out[(p->out_next + i) % N_OUT]); i++)
             ;
         if (i == N_OUT) {
-            /* All waiting for the radio: keep the report.  A transfer left linked by a device record the stack discarded is queued on
-             * nothing; queueing it again frees it (the stack refuses one that really is queued). */
-            (void)g_env->submit(p->addr, &p->b->out[p->out_next]);
+            /* All waiting for the radio: keep the report.  A transfer left linked by a connection record the stack discarded is queued
+             * on nothing; queueing it again frees it (the stack refuses one that really is queued). */
+            (void)g_env->submit(p->addr, p->b->out[p->out_next]);
             return;
         }
         {
             const unsigned at = (p->out_next + i) % N_OUT;
-            struct bt_xfer *x = &p->b->out[at];
+            lkl_u64 *x = p->b->out[at];
             int rc;
 
             __builtin_memcpy(p->b->out_buf[at], g_out.data, g_out.len);
-            x->len = g_out.len;
-            rc = g_env->submit(p->addr, x);
-            if (rc != 0 && rc != (int)BT_QUEUED)
+            x_put64(x, g_env->l.xfer_len, g_out.len);
+            rc = submit(p, x);
+            if (rc != 0)
                 drop_pad(p, "output transfer refused", rc);
             p->out_next = (at + 1u) % N_OUT;
             g_out.have = 0;
