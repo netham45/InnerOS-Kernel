@@ -804,6 +804,7 @@
     "ps5.data.pt_pool": "0x39afd90",
     "ps5.data.sched_ipi_stats_flag": "0x3799380",
     "ps5.data.sched_runq_base": "0x3794358",
+    "ps5.data.sched_runq_lock": "0x3798bf0",
     "ps5.data.shmmap_data_pager_ops": "0x1aa04f0",
     "ps5.data.th1_max_threads": "0x1a9e1b8",
     "ps5.data.vm_counters": "0x33e96a0",

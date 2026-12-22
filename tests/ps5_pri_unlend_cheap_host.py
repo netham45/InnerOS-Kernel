@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host test of the cheap unlend (core/target/ps5/ps5_pri.c, SMP, ceiling 680): a C transcription of the firmware's sched_unlend_prio / sched_thread_priority / sched_resched (read from the 10.60 and 13.60
-images, docs/PS5_UNLEND_CHEAP.md) against the cheap path over 200,000 random scenarios; the end states must be identical.  Mutants: every guard, store and the classification are needed."""
+images, docs/PS5_UNLEND_CHEAP.md) against the cheap path over 200,000 random scenarios, and every x86-TSO interleaving of the release with another CPU's enqueue.  The same preemptions, the same end
+state, and no reschedule request but a pending one.  Mutants: every guard, store, the fence, the order of the reads and the classification are needed."""
 import os
 from pathlib import Path
 import subprocess
@@ -24,30 +25,49 @@ def golden(tmp):
 
 
 def mutants(src):
-    p = '        __atomic_fetch_add(&ucs.'
+    lock = '    if ((PS5_RQ_LOAD64(runq_lock) & ~(unsigned long long)ps5_fw(PS5_FW_PS5_CONST_MTX_FLAGMASK)) != 0) {    /* owned: an enqueue may be half done */'
+    cached = '    PS5_RQ_STORE16(runq_base + ps5_fw(PS5_FW_PS5_OFF_RUNQ_CACHED_PRIO) + (unsigned long)cpu * ps5_fw(PS5_FW_PS5_SIZE_RUNQ_CACHED_STRIDE), np);\n'
+    fifo = '    if ((*(const volatile unsigned short *)(t + PS5_TD_PRI_CLASS) & (PS5_CLASS_RT_FIFO ^ PS5_CLASS_RT_RR)) != 0 && (runq_word(blk, np) & runq_bit(np)) != 0)'
+    nr = '        t[ps5_fw(PS5_FW_PS5_OFF_TD_NR_BYTE)] |= (unsigned char)ps5_fw(PS5_FW_PS5_CONST_TD_NR_BIT);\n    return 1;'
+    # the decision from the lock check to the bitmap reads, and the same with the reads moved before the lock check
+    chain = src[src.index(lock):src.index('        __atomic_fetch_add(&ucs.fb_better')]
+    early = ('    summary = PS5_RQ_LOAD64(blk);\n    const unsigned long long word = runq_word(blk, np);\n' +
+             chain.replace('(summary = PS5_RQ_LOAD64(blk)) != 0 &&', 'summary != 0 &&').replace('(runq_word(blk, np) & (runq_bit(np) - 1u))', '(word & (runq_bit(np) - 1u))'))
     return [
         ('stopped check removed', '    if (sched_stopped_fn()) {', '    if (0) {'),
         ('state check removed', '    if (*(const volatile unsigned *)(t + PS5_TD_STATE) != ps5_fw(PS5_FW_HELPERS_THREAD_RUNNING_STATE)) {', '    if (0) {'),
         ('SMT check removed', '    if (t[ps5_fw(PS5_FW_PS5_OFF_TD_SMT_BYTE)] & ps5_fw(PS5_FW_PS5_CONST_TD_SMT_BIT)) {', '    if (0) {'),
         ('stats flag check removed', '    if (*stats_flag != 0) {', '    if (0) {'),
         ('capped thread check removed', '    if (*(const volatile int *)(t + PS5_TD_FLAG5A8) < 0) {', '    if (0) {'),
-        ('TDF_NEEDRESCHED not set', '        t[ps5_fw(PS5_FW_PS5_OFF_TD_NR_BYTE)] |= nr;                 /* TDF_NEEDRESCHED, as the stock path sets it */\n', ''),
-        ('pending byte not cleared', '        runq_base[ps5_fw(PS5_FW_PS5_OFF_RUNQ_PENDING) + (unsigned)cpu] = 0;\n', ''),
-        ('cached priority not stored', '        *(volatile unsigned short *)(runq_base + ps5_fw(PS5_FW_PS5_OFF_RUNQ_CACHED_PRIO) + (unsigned long)cpu * ps5_fw(PS5_FW_PS5_SIZE_RUNQ_CACHED_STRIDE)) = np;\n', ''),
-        ('cached priority stride ignored', '(unsigned long)cpu * ps5_fw(PS5_FW_PS5_SIZE_RUNQ_CACHED_STRIDE)) = np;', '(unsigned long)cpu * 1u) = np;'),
-        ('summary word ignored', '(unsigned long)cpu * ps5_fw(PS5_FW_PS5_SIZE_RUNQ_CPU_STRIDE)) != 0) {', '(unsigned long)cpu * ps5_fw(PS5_FW_PS5_SIZE_RUNQ_CPU_STRIDE)) != 0 && 0) {'),
-        ('summary of CPU 0 read', '(unsigned long)cpu * ps5_fw(PS5_FW_PS5_SIZE_RUNQ_CPU_STRIDE)) != 0) {', '(unsigned long)0 * ps5_fw(PS5_FW_PS5_SIZE_RUNQ_CPU_STRIDE)) != 0) {'),
-        ('admission result ignored', '        if (!sched_admit_fn(td, cpu, t[ps5_fw(PS5_FW_PS5_OFF_TD_RUNQ_CPU)], &flag)) {', '        (void)sched_admit_fn(td, cpu, t[ps5_fw(PS5_FW_PS5_OFF_TD_RUNQ_CPU)], &flag);\n        if (0) {'),
+        ('the stock request set again', '    *(volatile unsigned short *)(t + PS5_TD_PRIORITY) = np;\n    /* sched_resched(td)', '    *(volatile unsigned short *)(t + PS5_TD_PRIORITY) = np;\n    t[ps5_fw(PS5_FW_PS5_OFF_TD_NR_BYTE)] |= (unsigned char)ps5_fw(PS5_FW_PS5_CONST_TD_NR_BIT);\n    /* sched_resched(td)'),
+        ('a pending request dropped', fifo, '    t[ps5_fw(PS5_FW_PS5_OFF_TD_NR_BYTE)] &= (unsigned char)~ps5_fw(PS5_FW_PS5_CONST_TD_NR_BIT);\n' + fifo),
+        ('a FIFO thread with an equal queued does not yield', nr, '        (void)0;\n    return 1;'),
+        ('every class yields to an equal', fifo, '    if ((runq_word(blk, np) & runq_bit(np)) != 0)'),
+        ('pending byte not cleared', '    PS5_RQ_STORE8(runq_base + ps5_fw(PS5_FW_PS5_OFF_RUNQ_PENDING) + (unsigned)cpu, 0);\n', ''),
+        ('cached priority not stored', cached, ''),
+        ('cached priority stride ignored', '(unsigned long)cpu * ps5_fw(PS5_FW_PS5_SIZE_RUNQ_CACHED_STRIDE), np);', '(unsigned long)cpu * 1u, np);'),
+        ('no fence', '    PS5_RQ_FENCE();\n', ''),
+        ('priority stored after the fence', cached + '    PS5_RQ_FENCE();\n', '    PS5_RQ_FENCE();\n' + cached),
+        ('run queue lock ignored', lock, '    if (0) {'),
+        ('bitmaps read before the lock word', chain, early),
+        ('lock held does not call the kernel tail', '        __atomic_fetch_add(&ucs.fb_locked, 1, __ATOMIC_RELAXED);\n        sched_resched_fn(td);', '        __atomic_fetch_add(&ucs.fb_locked, 1, __ATOMIC_RELAXED);'),
+        ('better groups ignored', '((summary & ((1ull << (np >> ps5_fw(PS5_FW_PS5_CONST_RUNQ_BITS_SHIFT))) - 1u)) != 0 ||', '(0 ||'),
+        ('better priorities in the group ignored', '|| (runq_word(blk, np) & (runq_bit(np) - 1u)) != 0)) {', '|| 0)) {'),
+        ('an equal priority counted as better', '(runq_word(blk, np) & (runq_bit(np) - 1u)) != 0)) {', '(runq_word(blk, np) & ((runq_bit(np) << 1) - 1u)) != 0)) {'),
+        ('anything queued goes to the kernel', '    } else if ((summary = PS5_RQ_LOAD64(blk)) != 0 &&', '    } else if ((summary = PS5_RQ_LOAD64(blk)) != 0 ||'),
+        ('summary of CPU 0 read', '    blk = runq_base + (unsigned long)cpu * ps5_fw(PS5_FW_PS5_SIZE_RUNQ_CPU_STRIDE);', '    blk = runq_base;'),
+        ('admission result ignored', '    } else if (!sched_admit_fn(td, cpu, t[ps5_fw(PS5_FW_PS5_OFF_TD_RUNQ_CPU)], &flag)) {', '    } else if (!sched_admit_fn(td, cpu, t[ps5_fw(PS5_FW_PS5_OFF_TD_RUNQ_CPU)], &flag) && 0) {'),
         ('admission flag not stored', '        t[ps5_fw(PS5_FW_PS5_OFF_TD_SCHED_BITS)] = (unsigned char)((', '        (void)(unsigned char)(('),
+        ('yield not recorded', "kt->pri_yield = (((const volatile unsigned char *)td)[ps5_fw(PS5_FW_PS5_OFF_TD_NR_BYTE)] & ps5_fw(PS5_FW_PS5_CONST_TD_NR_BIT)) != 0;", 'kt->pri_yield = 0;'),
+        ('release outside the thread lock', '        ki->thread_lock_flags_(td, 0, "lkl", 0);\n#ifdef LKL_SMP\n        if (*(const volatile unsigned short *)', '#ifdef LKL_SMP\n        if (*(const volatile unsigned short *)'),
         ('TDF_BORROWING not cleared', '    *(volatile unsigned *)(t + PS5_TD_FLAGS) = flags & ~(unsigned)ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT);', '    *(volatile unsigned *)(t + PS5_TD_FLAGS) = flags;'),
         ('timeshare band ignored', '    if ((base & ~(ps5_fw(PS5_FW_PS5_CONST_PRI_BAND_SIZE) - 1u)) == ps5_fw(PS5_FW_PS5_CONST_PRI_BAND_BASE))', '    if (0)'),
         ('raise treated as lowering', '    if (pri == np || pri > np) {', '    if (pri == np) {'),
-        ('mode 3 drops an earlier request too', '        if ((mode & 2u) && !had_nr) {', '        if ((mode & 2u) && !(had_nr && 0)) {'),
-        ('kill switch ignored', '    if (!(mode & 1u) || sched_resched_fn == NULL || runq_base == NULL)', '    if (sched_resched_fn == NULL || runq_base == NULL)'),
-        ('summary fallback does not call the kernel tail', '            sched_resched_fn(td);                                   /* something is queued: the kernel\'s own tail decides (preempt or not) */', '            (void)td;'),
-        ('admission fallback does not call the kernel tail', '            sched_resched_fn(td);                                   /* the admission check says this CPU may not keep the thread: the tail switches away */', '            (void)td;'),
-        ('hit not counted', '    __atomic_fetch_add(&ucs.hit, 1, __ATOMIC_RELAXED);\n    return 1;', '    return 1;'),
-        ('plain not counted', p + 'plain, 1, __ATOMIC_RELAXED);\n', ''),
+        ('kill switch ignored', '    if (mode == 0 || sched_resched_fn == NULL || runq_base == NULL)', '    if (sched_resched_fn == NULL || runq_base == NULL)'),
+        ('better fallback does not call the kernel tail', '        sched_resched_fn(td);                                   /* something better is queued', '        (void)td;                                               /* something better is queued'),
+        ('admission fallback does not call the kernel tail', '        sched_resched_fn(td);                                   /* the admission check says', '        (void)td;                                               /* the admission check says'),
+        ('hit not counted', '        __atomic_fetch_add(summary != 0 ? &ucs.queued : &ucs.hit, 1, __ATOMIC_RELAXED);\n', ''),
+        ('plain not counted', '        __atomic_fetch_add(&ucs.plain, 1, __ATOMIC_RELAXED);\n', ''),
         ('lend branch not refused', '    if (np >= (unsigned short)PS5_PRI_UNLEND_NONE) {', '    if (0) {'),
     ]
 

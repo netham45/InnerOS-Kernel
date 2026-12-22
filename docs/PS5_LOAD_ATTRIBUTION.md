@@ -89,8 +89,11 @@ ps5: wrec s seq=N tid= nr= n= ms= max_ms=            (its 3 longest syscalls of 
 ps5: wrec c seq=N tid= nr= n= us= max_us=            (its 3 most frequent syscalls of the window, of any length)
 ps5: wrec f seq=N tid= addr= op= n= ms= max_ms=      (its 2 longest futex waits; op 256 = futex_waitv)
 ps5: wrec i seq=N tid= fd= req= n= ms= max_ms=       (its 2 longest ioctls)
+ps5: wrec m tid= mig=<cpu>/<ccx> vmig= yld= same=<n>/<us> ccx=<n>/<us> xccx=<n>/<us>      (where it ran, this window)
 ps5: wrec slow tid= tgid= <comm> k= nr= a0= a1= ms= ago_ms=      (an entry of >= 168 ms, at the next tick)
 ```
+
+`m` lines answer whether a thread's migrations cost it cache.  A user interval is the time between two recorded entries (calls answered by the lease-free fast paths, preemption and time off the CPU are inside it).  It is classed by the physical CPU the entry that ends it finds the thread on against the CPU the entry before found it on: `same`, `ccx` (another CPU of the same CCX; 0-7 and 8-15 are the two) or `xccx` (the other CCX).  `mig=` is CPU changes / CCX changes, `vmig=` entries that ended on another vCPU than the one before, `yld=` entries that returned to user mode with the host reschedule flag set.  A longer mean interval in `xccx` than in `same` for one thread is the cost of the move, but an interval with time off the CPU is longer too: check `run_ms` (`x` line) against `usr_ms`.
 
 `t` lines are the 8 threads with the most BUSY time (time in entries that are not voluntary waits or parked reads) since the previous window (longest first), then the MAIN thread (tid = tgid) of the process of each of
 them when it is not among them (up to 3: the game's main thread spends its window in user code and short waits and is not the busiest in syscalls); their rows are the window's against a copy of that thread's record kept

@@ -97,6 +97,12 @@ static struct lkl_wrec *thread(lkl_u64 owner, lkl_u32 tid, const char *name)
     return wrec_claim(&T, owner, tid, tid - 1, name);
 }
 
+/* an entry of no length at `at_ms`, on CPU `cpu`, leaving on vCPU `vcpu`: the user interval since the entry before ends */
+static void placed(struct lkl_wrec *w, lkl_u32 cpu, lkl_u32 vcpu, lkl_u32 yield, lkl_u64 at_ms)
+{
+    wrec_place_enter(w, cpu, MS(at_ms));
+    wrec_place_leave(w, vcpu, yield, MS(at_ms));
+}
 /* a thread that is its own process (tgid = tid): the main thread of its process is itself */
 static struct lkl_wrec *solo(lkl_u64 owner, lkl_u32 tid, const char *name)
 {
@@ -609,6 +615,18 @@ static void t_print(void)
         wrec_futex(A, 202, 1 | 128, 1, MS(2));
     wrec_futex(A, 202, 9 | 128, -11, MS(1));
     A->user_ns = 7500ull * 1000000ull;
+    /* where A ran: user intervals of 3 ms on the same CPU, 7 ms after a move inside CCX 0, 2 ms after a move to CCX 1, 1 and 7 ms on the same CPU, 1 ms back to CPU 7 and 1 ms from 7 to 8
+     * (the CCX boundary); an entry nested in another ends no interval; three returns with the reschedule flag set */
+    placed(A, 2, 0, 0, 100);
+    placed(A, 2, 0, 1, 103);
+    placed(A, 4, 3, 0, 110);
+    placed(A, 12, 3, 1, 112);
+    placed(A, 12, 1, 0, 113);
+    wrec_place_enter(A, 12, MS(120));
+    wrec_place_enter(A, 12, MS(500));
+    wrec_place_leave(A, 1, 1, MS(500));
+    placed(A, 7, 1, 0, 501);
+    placed(A, 8, 1, 0, 502);
     {
         struct lkl_wrec u;
 
@@ -692,6 +710,9 @@ static void t_print(void)
     CHECK(q && !strcmp(val(q, "fd"), "15") && !strcmp(val(q, "req"), "c0206440") && !strcmp(val(q, "ms"), "100"));
     p = line_with("ps5: wrec x tid=100 ", NULL);                          /* the host's run time and the futex entries by outcome: A ran 7500 ms of the window, made five wakes that woke one (2 ms each) and a wait that found the word changed (1 ms) */
     CHECK(p && !strcmp(val(p, "run_ms"), "7500") && !strcmp(val(p, "wk1"), "5/10000") && !strcmp(val(p, "eag"), "1/1000") && !strcmp(val(p, "wk0"), "0/0"));
+    p = line_with("ps5: wrec m tid=100 ", NULL);
+    CHECK(p && !strcmp(val(p, "mig"), "4/3") && !strcmp(val(p, "vmig"), "2") && !strcmp(val(p, "yld"), "3") && !strcmp(val(p, "same"), "3/11000") && !strcmp(val(p, "ccx"), "1/7000") &&
+          !strcmp(val(p, "xccx"), "3/4000"));
     p = line_with("ps5: wrec s seq=1 tid=100 ", NULL);
     CHECK(p && !strcmp(val(p, "nr"), "0") && !strcmp(val(p, "ms"), "500"));
     q = p ? line_with("ps5: wrec s seq=1 tid=100 ", strchr(p, '\n')) : NULL;
@@ -714,9 +735,14 @@ static void t_print(void)
     note(A, LKL_WREC_K_SYSCALL, 202, 0x7f1c00c0, 9 | 128, 22000, 60);
     note(A, LKL_WREC_K_SYSCALL, 16, 14, 0xc0406449ull, 17500, 260);
     note(K, LKL_WREC_K_SYSCALL, 17, 0, 0, 17000, 2000);                   /* a pread64 (a 2 s read would be parked: idle time) */
+    placed(A, 8, 1, 1, 20000);                                            /* 19498 ms on the same CPU ... */
+    placed(A, 10, 2, 0, 20005);                                           /* ... then 5 ms after a move inside CCX 1, on another vCPU */
     wr.slow_next = T.slow_n;
     for (i = 31; i < 45; i++)
         tick(S(i));
+    p = line_with("ps5: wrec m tid=100 ", NULL);                          /* the window's, not since the thread started */
+    CHECK(p && !strcmp(val(p, "mig"), "1/0") && !strcmp(val(p, "vmig"), "1") && !strcmp(val(p, "yld"), "1") && !strcmp(val(p, "same"), "1/19498000") && !strcmp(val(p, "ccx"), "1/5000") &&
+          !strcmp(val(p, "xccx"), "0/0"));
     p = line_with("ps5: wrec win ", NULL);
     CHECK(p && !strcmp(val(p, "seq"), "2") && !strcmp(val(p, "busy"), "2") && !strcmp(val(p, "top"), "2") && !strcmp(val(p, "busy_ms"), "2260"));
     p = line_with("ps5: wrec t seq=2 tid=100 ", NULL);

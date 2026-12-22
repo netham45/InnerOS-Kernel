@@ -1393,6 +1393,12 @@ u64 lkl_external_task_take_user_ns(struct lkl_external_task *handle)
 	return handle ? __atomic_exchange_n(&handle->user_ns_pending, 0, __ATOMIC_RELAXED) : 0;
 }
 
+/* Lease-free: the calling endpoint's own task, between its entries (the core's wait recorder, `ps5: wrec m vmig=`). */
+unsigned int lkl_external_task_vcpu(struct lkl_external_task *handle)
+{
+	return handle && READ_ONCE(handle->magic) == LKL_EXT_MAGIC ? task_cpu(handle->task) : 0;
+}
+
 /*
  * ---- raw time fast path admission (core/vec/vec_fast.c) ----------------------------------------------------
  *

@@ -455,6 +455,7 @@ void lkl_external_task_note_user_ns(void *t, lkl_u64 ns, unsigned int cpu)
     __atomic_store_n(&m_noted_cpu, cpu, __ATOMIC_RELAXED);
 }
 int lkl_external_task_queue_signal(void *t, const void *i) { (void)t; (void)i; return 0; }
+unsigned int lkl_external_task_vcpu(void *t) { (void)t; return 0; }
 int lkl_dev_errno_bsd_to_linux(int e) { return e; }
 int lkl_net_selftest(struct lkl_ctl_test_net_args *a) { a->size = a->size; return 0; }
 int lkl_host_selftest(struct lkl_ctl_test_hostops_args *a) { a->checks = 77; return 0; }

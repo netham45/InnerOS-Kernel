@@ -80,6 +80,15 @@ struct lkl_wrec {
     lkl_u64 user_ns;                            /* the time the native thread ran in user mode (td_uticks x the tick length), summed at its entries: what part of the window's user time (the window minus the entries) it was running, not descheduled */
     lkl_u64 fxc_t[LKL_WREC_FXC];                /* the futex entries by outcome (LKL_WREC_FXC_*): cycles ... */
     lkl_u32 fxc_n[LKL_WREC_FXC];                /* ... and counts, whatever the length (the entries that reach Linux: the lease-free fast paths answer before this record) */
+    /* Where the thread ran (wrec_place_enter / _leave).  A user interval is from the end of one entry to the start of the next; it is classed by the physical CPU the next entry finds the
+     * thread on against the one the previous entry found it on (where its user code ran before): 0 the same CPU, 1 another CPU of the same CCX, 2 the other CCX.  CPU changes = ui_n[1] +
+     * ui_n[2], CCX changes = ui_n[2].  Entries answered by the lease-free fast paths are inside an interval. */
+    lkl_u64 left_tsc;                           /* the end of the last entry, 0 = none is open */
+    lkl_u64 ui_t[3];                            /* TSC cycles of the user intervals by class ... */
+    lkl_u32 ui_n[3];                            /* ... and their number */
+    lkl_u32 vmig, yields;                       /* entries that ended on another vCPU than the one before; entries that returned with the host reschedule flag set */
+    lkl_u32 cpu, vcpu;                          /* the CPU at the last entry's start + 1, the vCPU at its end + 1; 0 = none yet */
+    lkl_u32 place_pad;
 };
 
 struct lkl_wrec_slow {
@@ -88,7 +97,34 @@ struct lkl_wrec_slow {
     char comm[16];
 };
 _Static_assert(sizeof(struct lkl_wrec_slow) == 64, "wrec slow event layout");
-_Static_assert(sizeof(struct lkl_wrec_row) == 32 && sizeof(struct lkl_wrec) == 560 + LKL_WREC_CNT * 32 + 8 + LKL_WREC_FXC * 12, "wrec record layout");
+_Static_assert(sizeof(struct lkl_wrec_row) == 32 && sizeof(struct lkl_wrec) == 560 + LKL_WREC_CNT * 32 + 8 + LKL_WREC_FXC * 12 + 64, "wrec record layout");
+
+#define LKL_WREC_CCX_SHIFT  3u                  /* PS5: physical CPUs 0-7 are one CCX, 8-15 the other */
+
+/* An entry begins on physical CPU `cpu` at `t0`: the user interval before it ends.  An entry nested in another finds no interval open. */
+static inline void
+wrec_place_enter(struct lkl_wrec *w, lkl_u32 cpu, lkl_u64 t0)
+{
+    if (w->left_tsc != 0 && t0 > w->left_tsc) {
+        const lkl_u32 last = w->cpu - 1u;
+        const unsigned k = cpu == last ? 0u : (cpu >> LKL_WREC_CCX_SHIFT) == (last >> LKL_WREC_CCX_SHIFT) ? 1u : 2u;
+
+        w->ui_n[k]++;
+        w->ui_t[k] += t0 - w->left_tsc;
+    }
+    w->left_tsc = 0;
+    w->cpu = cpu + 1u;
+}
+
+/* The entry ends at `t1` on virtual CPU `vcpu`; `yield` = the return to user mode finds the host reschedule flag set. */
+static inline void
+wrec_place_leave(struct lkl_wrec *w, lkl_u32 vcpu, lkl_u32 yield, lkl_u64 t1)
+{
+    w->vmig += w->vcpu != 0 && w->vcpu != vcpu + 1u;
+    w->vcpu = vcpu + 1u;
+    w->yields += yield;
+    w->left_tsc = t1;
+}
 
 struct lkl_wrec_table {
     struct lkl_wrec slot[LKL_WREC_SLOTS];

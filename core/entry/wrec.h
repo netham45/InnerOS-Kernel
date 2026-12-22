@@ -18,6 +18,11 @@
  *                                                                              outcome as n/us (wake that woke nobody / someone, wait that slept and was woken / found the word changed / timed out / failed,
  *                                                                              requeue and wake_op, anything else).  Only entries that went through Linux: the lease-free fast paths (wake with no waiter, wait
  *                                                                              that finds the word changed) answer before the record and are in `ps5: fastfx`
+ *                m    tid mig vmig yld same ccx xccx   where it ran in the window.  A user interval is the time between two entries (lease-free fast-path calls, preemption and waits off CPU included);
+ *                                                                              same / ccx / xccx = n/us of the intervals that ended on the same physical CPU as the one before them, on another CPU of
+ *                                                                              that CCX, on the other CCX; mig = CPU changes/CCX changes (ccx+xccx / xccx); vmig = entries on another vCPU than the one
+ *                                                                              before; yld = entries that returned to user mode with the host reschedule flag set (the kernel then puts the thread at
+ *                                                                              the tail of its priority)
  *   within 250 ms  slow tid tgid comm k nr a0 a1 ms ago_ms   an entry of at least 168 ms that is not a voluntary wait (the stalls one by one); `slow lost=N` when the ring was overrun
  * An entry is noted when it ENDS, but the printer credits the window with the time of the entry the thread is in at the print (its part in the window: a thread blocked the whole window in one call
  * is all `busy_ms` or all `wait_ms`, not `usr_ms`) and takes that back when the entry ends; `cur` shows it.  The futex wait rows of a LISTED thread show who it waits for (the address is the

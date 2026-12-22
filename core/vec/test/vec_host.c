@@ -136,6 +136,8 @@ int lkl_external_task_queue_signal(void *task, const struct lkl_vec_siginfo *inf
 /* native user time + kernel acct stamps of the last entry */
 static unsigned long long g_noted_ns; static int g_noted_calls; static unsigned int g_noted_cpu;
 void lkl_external_task_note_user_ns(void *task, lkl_u64 ns, unsigned int cpu) { (void)task; g_noted_ns += ns; g_noted_calls++; g_noted_cpu = cpu; }
+static unsigned int g_task_vcpu;
+unsigned int lkl_external_task_vcpu(void *task) { (void)task; return g_task_vcpu; }
 /* raw time fast path: vec_fast.c is not linked into this test; vec_fast_try is a stub driven by g_fast_rc / g_fast_rax (the real one is
  * covered by tests/core_vec_fast_glue_host.c) */
 static int g_fast_rc = VF_NORMAL; static uint64_t g_fast_rax;
@@ -1685,6 +1687,29 @@ static void t_wrec(void)
         CHECK_EQ(w.fxc_n[LKL_WREC_FXC_EAGAIN], e0 + 1); CHECK_EQ(w.fxc_n[LKL_WREC_FXC_WAKE0], w0 + 1); CHECK_EQ(w.fxc_n[LKL_WREC_FXC_WAIT0], s0 + 1); CHECK_EQ(w.fxc_n[LKL_WREC_FXC_WAKE1], w1 + 1);
         CHECK(w.fxc_t[LKL_WREC_FXC_WAKE1] > 0 || w.fxc_n[LKL_WREC_FXC_WAKE1] > 0);
         g_ext[E_SYS].mutate = NULL;
+    }
+    /* where the thread ran: each user interval is classed by the CPU this entry finds the thread on against the one the entry before found it on (CPUs 0-7 and 8-15 are the two CCXs), the vCPU
+     * is read when an entry ends, and the reschedule flag the last lease release left is counted once */
+    {
+        static const int cpus[] = { 3, 3, 5, 12, 12 };
+        struct lkl_wrec a, b;
+        int i;
+
+        g_ext[E_PF].mutate = NULL; g_ext[E_SYS].mutate = NULL;
+        g_td.td_oncpu = 3; g_task_vcpu = 0; g_tf.tf_rax = 39; CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);      /* the CPU and vCPU compared against */
+        CHECK(wrec_find(&a));
+        for (i = 0; i < 5; i++) {
+            g_td.td_oncpu = cpus[i];
+            g_task_vcpu = i >= 2 ? 2 : 0;
+            g_kt.pri_yield = i == 1;                                 /* what ps5_pri.c leaves at the release */
+            g_tf.tf_rax = 39; CHECK_EQ(lkl_dispatch(&g_td, NULL), LKL_VEC_EJUSTRETURN);
+            CHECK_EQ(g_kt.pri_yield, 0);
+        }
+        CHECK(wrec_find(&b));
+        CHECK_EQ(b.ui_n[0] - a.ui_n[0], 3); CHECK_EQ(b.ui_n[1] - a.ui_n[1], 1); CHECK_EQ(b.ui_n[2] - a.ui_n[2], 1);
+        CHECK(b.ui_t[0] > a.ui_t[0]); CHECK(b.ui_t[1] > a.ui_t[1]); CHECK(b.ui_t[2] > a.ui_t[2]);
+        CHECK_EQ(b.vmig - a.vmig, 1); CHECK_EQ(b.yields - a.yields, 1);
+        g_td.td_oncpu = 0; g_task_vcpu = 0;
     }
     /* the native thread's user ticks: the first call takes the baseline, later ones add the ticks since */
     {

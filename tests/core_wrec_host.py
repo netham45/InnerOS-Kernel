@@ -72,6 +72,12 @@ MUTANTS = [
     ('core/vec/vec_wrec.h', 'if (dur >= LKL_WREC_SLOW_TSC && !known_wait) {', 'if (dur >= LKL_WREC_SLOW_TSC && !waiting) {', 'a parked read is no stall of the ring'),
     ('core/vec/vec_wrec.h', 'nr == 0 || nr == 19 || nr == LKL_WREC_NR_IA32 + 3', 'nr == 0 || nr == 16 || nr == 19 || nr == LKL_WREC_NR_IA32 + 3', 'a long ioctl is parked'),
     ('core/vec/vec_wrec.h', 'case 243: case 288: case 299:', 'case 243: case 299:', 'accept4 is not a voluntary wait'),
+    ('core/vec/vec_wrec.h', '== (last >> LKL_WREC_CCX_SHIFT) ? 1u : 2u', '== (last >> LKL_WREC_CCX_SHIFT) ? 2u : 1u', 'the CCX classes are swapped'),
+    ('core/vec/vec_wrec.h', '#define LKL_WREC_CCX_SHIFT  3u', '#define LKL_WREC_CCX_SHIFT  2u', 'a CCX of four CPUs'),
+    ('core/vec/vec_wrec.h', '    w->left_tsc = 0;\n    w->cpu = cpu + 1u;', '    w->cpu = cpu + 1u;', 'a nested entry ends a user interval'),
+    ('core/vec/vec_wrec.h', 'w->vmig += w->vcpu != 0 && w->vcpu != vcpu + 1u;', 'w->vmig += w->vcpu != vcpu + 1u;', 'the first vCPU seen is a change'),
+    ('core/entry/wrec.c', '            vmig -= p->vmig;\n', '', 'the vCPU changes are since the start'),
+    ('core/entry/wrec.c', '                    ut[q] -= p->ui_t[q];\n', '', 'the user intervals are since the start'),
 ]
 
 

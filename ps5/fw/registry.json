@@ -15982,6 +15982,11 @@
       "struct": null,
       "consumers": [
         {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 495,
+          "symbol": "PS5_FW_PS5_CONST_RUNQ_BITS_SHIFT"
+        },
+        {
           "path": "core/target/ps5/ps5_rqprobe.inc",
           "line": 57,
           "symbol": "PS5_FW_PS5_CONST_RUNQ_BITS_SHIFT"
@@ -17511,6 +17516,23 @@
       "origin": "sony",
       "boot_variant": false,
       "notes": "Base B of the Sony per-CPU run queue state: summary bitmap word of CPU c at B + c*0x88 (zero = nothing queued for c, runq peek 0x6d2110 returns NULL at once), pending-resched byte at B + 0x4ca0 + c, cached running priority (u16) at B + 0x4d38 + c*16."
+    },
+    {
+      "id": "ps5.data.sched_runq_lock",
+      "kind": "data",
+      "space": "data",
+      "value": "0x3798bf0",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 1251,
+          "symbol": "PS5_FW_PS5_DATA_SCHED_RUNQ_LOCK"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "The lock word (mtx_lock) of the one spin mutex of the run queue: sched_add holds it from the insert to the end of the CPU chooser, sched_resched (0x6d1a63) holds it around the store of the cached priority and the peek.  Free = only MTX_FLAGMASK bits set.  The cheap unlend reads it after its fence and never writes it."
     },
     {
       "id": "ps5.data.shmmap_data_pager_ops",
@@ -20627,6 +20649,11 @@
       "value": "0x8",
       "struct": "runq_state",
       "consumers": [
+        {
+          "path": "core/target/ps5/ps5_pri.c",
+          "line": 495,
+          "symbol": "PS5_FW_PS5_OFF_RUNQ_BITS"
+        },
         {
           "path": "core/target/ps5/ps5_rqprobe.inc",
           "line": 63,

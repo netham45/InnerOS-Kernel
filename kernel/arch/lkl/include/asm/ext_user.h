@@ -100,6 +100,8 @@ int lkl_ext_user_register_xstate_ops(struct lkl_external_task *task,
 /* Native user time since the last sample (ns), with the observed host CPU. */
 void lkl_external_task_note_user_ns(struct lkl_external_task *task, u64 ns, unsigned int cpu);
 u64 lkl_external_task_take_user_ns(struct lkl_external_task *task);
+/* The virtual CPU (lease token) the task last ran Linux code on; lease-free. */
+unsigned int lkl_external_task_vcpu(struct lkl_external_task *task);
 
 /*
  * Raw time fast path (core/vec/vec_fast.c): lease-free admission of the calling endpoint's task and the vvar pointers it reads.
