@@ -8,15 +8,14 @@
  * may write the save area. Native FreeBSD ptrace accesses a stopped tracee under its PROC_LOCK;
  * the PS5 transport is restricted to self, where the save-area/FPU ownership contract is known.
  *
- * Size and feature mask come from the CPU: CPUID.1:ECX[27] (OSXSAVE) -> XGETBV(0) = enabled feature mask,
- * CPUID.(0xD,0):EBX = save size for it.  No XSAVE: 512-byte FXSAVE image, features x87|SSE.
+ * Size and feature mask are the host layer's (host_xstate_image, core/host/host_ops.c): the same size the kernel
+ * allocates every task's image with.
  */
 #include "proc_internal.h"
 #include "../dev/lkl_dev.h"
 #include "lkl_mem.h"
 #include "lkl_target.h"
 
-#define XF_FPSSE 0x3ull
 #define LINUX_ESRCH 3
 
 #ifdef LKL_PROC_TEST
@@ -32,20 +31,7 @@ probe(u32 *size, u64 *xf)
 static void
 probe(u32 *size, u64 *xf)
 {
-    u32 a, b, c, d;
-
-    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "0"(1), "2"(0));
-    if (c & (1u << 27)) {                                  /* OSXSAVE */
-        u32 lo, hi;
-
-        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-        __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "0"(0xd), "2"(0));
-        *size = b;
-        *xf = ((u64)hi << 32) | lo;
-    } else {
-        *size = 512;
-        *xf = XF_FPSSE;
-    }
+    host_xstate_image(size, xf);
 }
 #endif
 

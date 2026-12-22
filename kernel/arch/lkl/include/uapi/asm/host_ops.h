@@ -590,6 +590,15 @@ struct lkl_host_operations {
 	 * Never sleeps, cheap enough to call from balance_dirty_pages().
 	 */
 	unsigned long (*host_dirty_cap)(unsigned long bytes);
+
+	/*
+	 * Bytes of XSAVE image the host's xstate ops transfer for a user thread
+	 * (lkl_ext_user_xstate_ops.get writes exactly this many).  The kernel
+	 * allocates every task's buffer from this figure, read once in
+	 * fork_init(), and refuses to start if it cannot hold it.  NULL: the
+	 * buffers are LKL_EXT_USER_XSAVE_MAX_SIZE.
+	 */
+	unsigned int (*xstate_size)(void);
 #if defined(LKL_PF) && LKL_PF
 	/* In-image PS5 profiling callbacks; both sides are built with LKL_PF. */
 	__UINT64_TYPE__ (*pf_now_ns)(void);

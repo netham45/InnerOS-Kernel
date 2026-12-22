@@ -22,6 +22,50 @@
 #include "lkl_ft.h"
 #include "lkl_pf.h"
 
+/*
+ * The XSAVE image of a user thread (standard, non-compacted format): CPUID.1:ECX[27] (OSXSAVE) -> XGETBV(0) = enabled feature mask,
+ * CPUID.(0xD,0):EBX = save size for it; no XSAVE: the 512-byte FXSAVE image, x87|SSE.  Read once.  The only source of the size:
+ * core/proc/proc_xstate.c get() writes this many bytes into a task's buffer, and the kernel allocates every task's buffer from the
+ * same figure (lkl_host_operations.xstate_size).
+ */
+void
+host_xstate_image(lkl_u32 *size, lkl_u64 *features)
+{
+    static lkl_u32 bytes;
+    static lkl_u64 mask;
+    lkl_u32 n = __atomic_load_n(&bytes, __ATOMIC_ACQUIRE);
+
+    if (n == 0) {
+        lkl_u32 a, b, c, d;
+
+        __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "0"(1), "2"(0));
+        if (c & (1u << 27)) {                                  /* OSXSAVE */
+            lkl_u32 lo, hi;
+
+            __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+            __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "0"(0xd), "2"(0));
+            n = b;
+            mask = ((lkl_u64)hi << 32) | lo;
+        } else {
+            n = 512;
+            mask = 0x3;
+        }
+        __atomic_store_n(&bytes, n, __ATOMIC_RELEASE);
+    }
+    *size = n;
+    *features = mask;
+}
+
+unsigned int
+host_op_xstate_size(void)
+{
+    lkl_u32 size;
+    lkl_u64 features;
+
+    host_xstate_image(&size, &features);
+    return size;
+}
+
 /* The jmp_buf ops. */
 void
 host_op_jmp_buf_set(struct lkl_jmp_buf *jmpb, void (*f)(void))
@@ -240,6 +284,7 @@ struct lkl_host_operations lkl_core_host_ops = {
     .wall_time = host_op_wall_time,
     .random_bytes = host_op_random_bytes,
     .host_dirty_cap = host_op_dirty_cap,
+    .xstate_size = host_op_xstate_size,
 
     .timer_alloc = host_op_timer_alloc,
     .timer_set_oneshot = host_op_timer_set_oneshot,

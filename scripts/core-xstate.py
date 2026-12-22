@@ -3,7 +3,8 @@
 
 `fixtures/xstate_fork.c` (plus its 32-bit companion `fixtures/xstate_ia32.c`): `state` checks FPU/AVX state across fork, clone, signal frames, context
 switches, exec, ptrace and a core dump; `frag` leaves the guest's free memory in single pages and then holds threads and forks.  A guest whose
-task_struct needs a 32 KiB block is OOM-killed in `frag`.
+task_struct needs a 32 KiB block is OOM-killed in `frag`.  XSTATE_CASES=failfork forces allocation failures inside fork; it needs a blob whose
+kernel has the fault-injection options the fixture's header names.
 
   python3 scripts/core-xstate.py --slot N --tier 14 --blob build/core-smp/lkl-core.bin --ram-mib 512 --ncpus 4 --smp 4 --output artifacts/xstate.jsonl
 """
@@ -59,6 +60,8 @@ def matrix(q):
         q.gate('xs-state', lambda: q.case('state', 'state', *os.environ.get('XSTATE_ONLY', '').split()))
     if 'frag' in CASES:
         q.gate('xs-frag', lambda: q.case('frag', 'frag', str(THREADS), str(FORKS)))
+    if 'failfork' in CASES:
+        q.gate('xs-failfork', lambda: q.case('failfork', 'failfork'))
 
 
 def main():

@@ -7,6 +7,10 @@
  *                            from a small rest, and pipe pages cannot be compacted), then hold N threads and run F forks.
  *                            Root only; meant for a throwaway guest whose thread caps allow N (LKL: lkl_thread_cap=).
  *                            "state" takes one case name to run only that one.
+ *   xstate_fork failfork     force the image allocation (and one later in the same fork) to fail: fork returns ENOMEM and
+ *                            nothing stays allocated.  Needs a test kernel with CONFIG_DEBUG_FS, CONFIG_SLUB_DEBUG
+ *                            (/proc/slabinfo), CONFIG_FAILSLAB, CONFIG_FAULT_INJECTION_DEBUG_FS and
+ *                            CONFIG_FAULT_INJECTION_STACKTRACE_FILTER; root only.
  *
  * Runs on any x86-64 Linux with AVX ("state" is also the native control).  One JSON line per case; exit 0 = all passed.
  */
@@ -24,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -595,6 +600,156 @@ static void test_frag(int threads, int forks)
 		pthread_join(t[i], NULL);
 }
 
+/* Fork failing on a forced allocation failure (CONFIG_FAILSLAB with the stacktrace filter: only allocations of this
+ * process whose stack passes through one named function fail). */
+#define FAILSLAB "/sys/kernel/debug/failslab/"
+#define FAIL_FORKS 2000
+
+static int put(const char *path, const char *value)
+{
+	int fd = open(path, O_WRONLY);
+	int ok = fd >= 0 && write(fd, value, strlen(value)) == (ssize_t)strlen(value);
+
+	if (fd >= 0)
+		close(fd);
+	return ok;
+}
+
+/* [start, end) of a kernel function: its /proc/kallsyms address and the next higher one. */
+static int function_range(const char *name, unsigned long *start, unsigned long *end)
+{
+	char line[256], symbol[128], type;
+	unsigned long address;
+	FILE *f = fopen("/proc/kallsyms", "r");
+
+	*start = 0;
+	*end = ~0UL;
+	while (f && fgets(line, sizeof(line), f))
+		if (sscanf(line, "%lx %c %127s", &address, &type, symbol) == 3 && !strcmp(symbol, name))
+			*start = address;
+	if (f)
+		rewind(f);
+	while (f && fgets(line, sizeof(line), f))
+		if (sscanf(line, "%lx", &address) == 1 && address > *start && address < *end)
+			*end = address;
+	if (f)
+		fclose(f);
+	return *start && *end != ~0UL;
+}
+
+/* Objects in use in the caches a fork allocates from that matter here: task_struct and the 4 KiB kmalloc caches (the images). */
+static void slab_objects(long *tasks, long *images)
+{
+	char line[256], name[64];
+	long active;
+	FILE *f;
+
+	sync();
+	sleep(1);	/* RCU-delayed task frees */
+	*tasks = *images = 0;
+	f = fopen("/proc/slabinfo", "r");
+	while (f && fgets(line, sizeof(line), f)) {
+		if (sscanf(line, "%63s %ld", name, &active) != 2)
+			continue;
+		if (!strcmp(name, "task_struct"))
+			*tasks += active;
+		else if (!strncmp(name, "kmalloc-", 8) && strlen(name) > 3 && !strcmp(name + strlen(name) - 3, "-4k"))
+			*images += active;
+	}
+	if (f)
+		fclose(f);
+}
+
+static void fail_in(const char *function)
+{
+	unsigned long start, end;
+	char low[32], high[32], label[96];
+	long tasks0, images0, tasks1, images1;
+	int enomem = 0, other = 0;
+
+	if (!function_range(function, &start, &end)) {
+		report(function, 0, -ENOENT);
+		return;
+	}
+	snprintf(low, sizeof(low), "0x%lx", start);
+	snprintf(high, sizeof(high), "0x%lx", end);
+	slab_objects(&tasks0, &images0);
+	if (!put(FAILSLAB "require-end", high) || !put(FAILSLAB "require-start", low) || !put(FAILSLAB "probability", "100") ||
+	    !put("/proc/self/make-it-fail", "1")) {
+		report(function, 0, -errno);
+		return;
+	}
+	for (int i = 0; i < FAIL_FORKS; i++) {
+		long pid = syscall(SYS_fork);
+
+		if (!pid)
+			_exit(0);
+		if (pid < 0 && errno == ENOMEM)
+			enomem++;
+		else
+			other++;
+		if (pid > 0)
+			wait_status(pid);
+	}
+	put("/proc/self/make-it-fail", "0");
+	put(FAILSLAB "probability", "0");
+	slab_objects(&tasks1, &images1);
+	printf("{\"fixture\":\"xstate_fork\",\"event\":\"failfork\",\"function\":\"%s\",\"forks\":%d,\"enomem\":%d,\"other\":%d,"
+	       "\"task_struct\":[%ld,%ld],\"kmalloc_4k\":[%ld,%ld]}\n", function, FAIL_FORKS, enomem, other, tasks0, tasks1, images0, images1);
+	snprintf(label, sizeof(label), "enomem-%s", function);
+	report(label, enomem == FAIL_FORKS && !other, enomem);
+	snprintf(label, sizeof(label), "no-leak-%s", function);
+	report(label, tasks1 - tasks0 < 50 && images1 - images0 < 50, images1 - images0);
+}
+
+static void test_failfork(void)
+{
+	long tasks0, images0, tasks1, images1;
+	pthread_t held[200];
+	pthread_attr_t attr;
+	int made = 0;
+
+	mount("debugfs", "/sys/kernel/debug", "debugfs", 0, NULL);
+	if (access(FAILSLAB "require-start", W_OK)) {
+		report("failslab-available", 0, errno);
+		return;
+	}
+	/* The counter used below does see the images: it moves with live threads. */
+	if (pipe(hold_pipe))
+		exit(2);
+	pthread_attr_init(&attr);
+	pthread_attr_setstacksize(&attr, 65536);
+	slab_objects(&tasks0, &images0);
+	while (made < 200 && !pthread_create(&held[made], &attr, hold_thread, NULL))
+		made++;
+	slab_objects(&tasks1, &images1);
+	printf("{\"fixture\":\"xstate_fork\",\"event\":\"control\",\"threads\":%d,\"task_struct\":[%ld,%ld],\"kmalloc_4k\":[%ld,%ld]}\n",
+	       made, tasks0, tasks1, images0, images1);
+	report("counter-sees-images", made == 200 && tasks1 - tasks0 >= 150 && images1 - images0 >= 150, images1 - images0);
+	close(hold_pipe[1]);
+	for (int i = 0; i < made; i++)
+		pthread_join(held[i], NULL);
+
+	put(FAILSLAB "probability", "0");
+	put(FAILSLAB "interval", "1");
+	put(FAILSLAB "times", "-1");
+	put(FAILSLAB "space", "0");
+	put(FAILSLAB "verbose", "0");
+	put(FAILSLAB "ignore-gfp-wait", "N");
+	put(FAILSLAB "cache-filter", "N");
+	put(FAILSLAB "task-filter", "Y");
+	put(FAILSLAB "stacktrace-depth", "32");
+	fail_in("lkl_xstate_alloc");			/* the image itself */
+	fail_in("lkl_sched_host_priority_alloc");	/* later in copy_thread: the image exists and must be freed */
+
+	/* With injection off again the same process forks. */
+	long pid = syscall(SYS_fork);
+
+	if (!pid)
+		_exit(0);
+	report("fork-after", pid > 0 && wait_status(pid) == 0, pid > 0 ? 0 : -errno);
+}
+
 int main(int argc, char **argv)
 {
 	unsigned int a, b, c, d;
@@ -609,6 +764,8 @@ int main(int argc, char **argv)
 	self[n] = 0;
 	if (argc > 1 && !strcmp(argv[1], "frag")) {
 		test_frag(argc > 2 ? atoi(argv[2]) : 1000, argc > 3 ? atoi(argv[3]) : 500);
+	} else if (argc > 1 && !strcmp(argv[1], "failfork")) {
+		test_failfork();
 	} else if (argc > 1 && !strcmp(argv[1], "state")) {
 		if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & bit_AVX) || !(c & bit_OSXSAVE)) {
 			report("avx-present", 0, 0);
@@ -629,7 +786,7 @@ int main(int argc, char **argv)
 		CASE("coredump", test_coredump());
 		CASE("ia32", test_ia32(self));
 	} else {
-		fprintf(stderr, "usage: %s state [fork|clone|signal|switch|exec|ptrace|coredump|ia32] | frag [threads forks]\n", argv[0]);
+		fprintf(stderr, "usage: %s state [fork|clone|signal|switch|exec|ptrace|coredump|ia32] | frag [threads forks] | failfork\n", argv[0]);
 		return 2;
 	}
 	printf("{\"fixture\":\"xstate_fork\",\"event\":\"done\",\"failures\":%d}\n", failures);

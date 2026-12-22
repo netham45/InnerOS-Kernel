@@ -18,4 +18,7 @@ static inline void lkl_sched_profile_event(
 
 #define lkl_puts(text) lkl_ops->print(text, strlen(text))
 
+/* A diagnostic for the host's log, whatever the guest's console state (console.c): before a console is registered printk only buffers, and a panic there loses it. */
+__printf(1, 2) void lkl_host_report(const char *fmt, ...);
+
 #endif

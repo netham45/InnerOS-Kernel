@@ -259,7 +259,7 @@ core_initcall(lkl_console_init);
  * print callback, independent of the guest's console log level; the kernel
  * log records themselves are unchanged.
  */
-static __printf(1, 2) void lkl_host_report(const char *fmt, ...)
+__printf(1, 2) void lkl_host_report(const char *fmt, ...)
 {
 	char buf[320];
 	va_list ap;
