@@ -2756,6 +2756,20 @@ int host_stack_arena_release(void);
 extern unsigned long long stub_stack_pa, stub_stack_bytes, stub_stack_mapped, stub_stack_fail_after;
 extern int stub_donated;
 
+/* A kernel thread of Linux runs its function on a window stack: thread_stack() names it, the native stack is small, the window cannot be released under it, and the slot comes back.  A device
+ * worker stays on its native stack. */
+static struct { unsigned long base, size, sp; unsigned in, go; } win_probe;
+static void win_thread(void *unused)
+{
+    (void)unused;
+    win_probe.base = (unsigned long)ops->thread_stack(&win_probe.size);
+    win_probe.sp = (unsigned long)__builtin_frame_address(0);       /* not a local's address: ASan may move locals off the stack */
+    __atomic_store_n(&win_probe.in, 1, __ATOMIC_SEQ_CST);
+    while (!__atomic_load_n(&win_probe.go, __ATOMIC_SEQ_CST))
+        sleep_ms(1);
+    ops->thread_exit();                                 /* unwinds from the window back to the native stack */
+}
+
 static void test_stack_arena(void)
 {
     enum { SLOTS = 900 };
@@ -2776,6 +2790,28 @@ static void test_stack_arena(void)
         ok &= lkl_host_stack_alloc(&s[i]) == 0 && s[i].size == size && (s[i].base & (LKL_TARGET_PMAP_GRANULE - 1)) == 0 && (i == 0 || s[i].base != s[i - 1].base);
     CHECK(ok);
     CHECK(page_block_calls == calls0 && kva_live == kva0);
+    lkl_host_stack_free(&s[SLOTS - 1]);                 /* one slot free for a kernel thread */
+    for (i = 0; i < 2; i++) {
+        const int device = i;
+        lkl_thread_t t;
+
+        memset(&win_probe, 0, sizeof(win_probe));
+        t = device ? lkl_host_device_thread_create(win_thread, NULL) : ops->thread_create(win_thread, NULL);
+        CHECK(t != 0);
+        while (!__atomic_load_n(&win_probe.in, __ATOMIC_SEQ_CST))
+            sleep_ms(1);
+        if (device) {
+            CHECK(mock_kthread_pages == LKL_HOST_KTHREAD_PAGES && win_probe.base != s[SLOTS - 1].base);
+        } else {
+            CHECK(mock_kthread_pages == (int)LKL_HOST_NATIVE_PAGES && win_probe.size == size);
+            CHECK(win_probe.sp > win_probe.base && win_probe.sp < win_probe.base + win_probe.size);
+            CHECK(lkl_host_stack_alloc(&extra) == 0 && extra.base != win_probe.base);
+            lkl_host_stack_free(&extra);
+        }
+        __atomic_store_n(&win_probe.go, 1, __ATOMIC_SEQ_CST);
+        CHECK(ops->thread_join(t) == 0);
+    }
+    CHECK(lkl_host_stack_alloc(&s[SLOTS - 1]) == 0);     /* the thread's slot came back */
     for (i = 0; i < SLOTS; i++) {
         unsigned char *p = (unsigned char *)(uintptr_t)s[i].base;
 

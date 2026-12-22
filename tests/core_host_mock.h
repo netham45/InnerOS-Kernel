@@ -402,13 +402,15 @@ static void *mk_main(void *p)
     fn(arg);
     return NULL;
 }
+static int mock_kthread_pages;                       /* `pages` of the latest kproc_kthread_add */
 static int mock_kproc_kthread_add(void (*fn)(void *), void *arg, void **procptr, void **tdptr,
                                   int flags, int pages, const char *pn, const char *fmt, ...)
 {
     struct mk_start s;
     pthread_t t;
 
-    (void)flags; (void)pages; (void)pn; (void)fmt;
+    (void)flags; (void)pn; (void)fmt;
+    __atomic_store_n(&mock_kthread_pages, pages, __ATOMIC_SEQ_CST);
     if (mock_kthread_enomem > 0) {                      /* injected: kernel stack allocation failed (memory pressure) */
         __atomic_sub_fetch(&mock_kthread_enomem, 1, __ATOMIC_SEQ_CST);
         return 12;

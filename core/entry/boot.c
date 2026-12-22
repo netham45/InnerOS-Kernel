@@ -1581,7 +1581,13 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     *step = 4;                          /* lkl_dev_init */
     /* A partial dev_init also owns resources; teardown must run its finalizer. */
     lkl_st32(&lkl_keep.dev_up, 1);
-    e = lkl_dev_init(lki, kab, &lkl_core_host_ops);
+    {
+        static struct lkl_host_operations device_ops;       /* the core's table; the workers keep native stacks */
+
+        device_ops = lkl_core_host_ops;
+        device_ops.thread_create = lkl_host_device_thread_create;
+        e = lkl_dev_init(lki, kab, &device_ops);
+    }
     if (e)
         goto early_teardown;
     *step = 5;                          /* disks */

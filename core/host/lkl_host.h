@@ -28,6 +28,7 @@ struct lkl_host_cfg {
 };
 #define LKL_HOST_CFG_ALLOC_AUDIT 0x2u   /* remember every host-layer M_LKL allocation; fini logs the survivors ("core: LEAK", default off) */
 #define LKL_HOST_CFG_STACK_PAINT 0x1u   /* paint each LKL kthread stack at start (stack watermark, K1 measurement) */
+#define LKL_HOST_NATIVE_PAGES  ((lkl_u32)LKL_TARGET_WINDOW_NATIVE_PAGES)     /* the native stack of a thread whose work runs on a window stack: entry, exit and the join wait */
 #define LKL_HOST_KTHREAD_PAGES ((lkl_u32)LKL_TARGET_KTHREAD_PAGES)   /* 128 KiB on both targets (32 x 4 KiB, 8 x 16 KiB); K1 measures the real need (plan 4.4) */
 #define LKL_HOST_KSTACK_UNIT   ((unsigned long)LKL_TARGET_KSTACK_UNIT)
 #define LKL_HOST_TASK_STACK_PAGES 32u   /* 128 KiB + guard page per external task; K1 measures */
@@ -161,6 +162,10 @@ void lkl_host_thread_forget_dead(void *td, lkl_u32 tid);
  * kernel stack while a task runs on a dedicated LKL stack (plan 4.4).
  * base == 0 clears the override. */
 void lkl_host_stack_set(unsigned long base, unsigned long size);
+
+/* thread_create for the device models' workers (boot.c puts it in their ops table): they keep their native kernel stack, unlike Linux's threads, which run on stacks in donated RAM where
+ * there is some.  A device worker issues host disk I/O, and Sony's GEOM dispatches a request directly only for a caller whose stack pointer is inside its own td_kstack. */
+lkl_thread_t lkl_host_device_thread_create(void (*f)(void *), void *arg);
 
 /* The calling thread (struct thread *), for core code that passes td to kern_* imports. */
 void *lkl_host_curthread(void);

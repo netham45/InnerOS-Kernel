@@ -26,6 +26,25 @@
 #include "host_life.h"
 #include "lkl_target.h"
 
+/* int lkl_call_on_stack(void *top, int (*fn)(void *), void *arg): run fn(arg) with rsp at top (16-byte aligned down) and return its result on the caller's stack. */
+__asm__(
+    "	.pushsection .text\n"
+    "	.globl	lkl_call_on_stack\n"
+    "	.hidden	lkl_call_on_stack\n"
+    "	.type	lkl_call_on_stack, @function\n"
+    "lkl_call_on_stack:\n"
+    "	pushq	%rbp\n"
+    "	movq	%rsp, %rbp\n"
+    "	andq	$-16, %rdi\n"
+    "	movq	%rdi, %rsp\n"
+    "	movq	%rdx, %rdi\n"
+    "	call	*%rsi\n"
+    "	movq	%rbp, %rsp\n"
+    "	popq	%rbp\n"
+    "	ret\n"
+    "	.size	lkl_call_on_stack, .-lkl_call_on_stack\n"
+    "	.popsection\n");
+
 #define PAGE_SZ   4096ul
 #define GUARD_SZ  ((u64)LKL_TARGET_STACK_GUARD)   /* unmapped bytes in front of the stack pages; keeps every group granule-aligned */
 #define BLOCK_PG  4u                    /* 4 KiB pages per 16 KiB block */
@@ -57,6 +76,7 @@ static struct {
     struct host_stack_priv *slot;       /* n records without page arrays */
     struct host_stack_priv **free;      /* stack of free slots, under pool_mtx */
     u32 n, nfree;
+    u32 kthreads;                       /* slots that are the stacks of live kernel threads (not task stacks: never abandoned) */
     u64 kva, bytes;                     /* the window */
 } arena;
 #endif
@@ -155,7 +175,7 @@ host_stack_arena_release(void)
 {
     if (arena.slot == NULL && arena.free == NULL)
         return 0;
-    if (arena.nfree != arena.n && !H_LOAD(&abandoned))
+    if (arena.kthreads != 0 || (arena.nfree != arena.n && !H_LOAD(&abandoned)))
         return LKL_EBUSY;
     if (arena.kva != 0) {
         lkl_target_stack_unmap(arena.kva, arena.bytes);
@@ -172,6 +192,52 @@ host_stack_arena_release(void)
     return 0;
 }
 #endif
+
+/* A kernel thread's stack from the window (host_thread.c): 1 and *s filled, or 0 (no donated window, or it is full: the thread runs on its native stack).  Nothing but the window: a heap or
+ * page-allocator stack would save nothing. */
+int
+host_stack_window_take(struct lkl_host_stack *s)
+{
+    struct host_stack_priv *p = NULL;
+
+    s->priv = NULL;
+    s->base = s->size = 0;
+#if LKL_TARGET_RAM_DONATION
+    if (pool_mtx == NULL)
+        return 0;
+    lkl_host_hlock_lock(pool_mtx);
+    if (arena.nfree != 0) {
+        p = arena.free[--arena.nfree];
+        arena.kthreads++;
+    }
+    lkl_host_hlock_unlock(pool_mtx);
+    if (p == NULL)
+        return 0;
+    s->base = p->kva + GUARD_SZ;
+    s->size = p->npages * PAGE_SZ;
+    s->priv = p;
+    return 1;
+#else
+    (void)p;
+    return 0;
+#endif
+}
+
+/* From a thread that no longer runs on it. */
+void
+host_stack_window_give(struct lkl_host_stack *s)
+{
+#if LKL_TARGET_RAM_DONATION
+    if (s->priv == NULL)
+        return;
+    lkl_host_hlock_lock(pool_mtx);
+    arena.free[arena.nfree++] = s->priv;
+    arena.kthreads--;
+    lkl_host_hlock_unlock(pool_mtx);
+#endif
+    s->priv = NULL;
+    s->base = s->size = 0;
+}
 
 static void
 stack_destroy(struct host_stack_priv *p)

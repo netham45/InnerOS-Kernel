@@ -65,6 +65,7 @@
 #define LKL_TARGET_TD_USER_OFF  ps5_fw(PS5_FW_PS5_OFF_TD_USER_PRI)
 #define LKL_TARGET_TD_SELCPU_OFF 0x602u           /* raw byte: the scheduler's selected CPU (docs/PS5_SCHEDULER_RE.md section 5, kernel_1060 image); td_lastcpu's offset is not known in the tree */
 #define LKL_TARGET_KTHREAD_PAGES 8
+#define LKL_TARGET_WINDOW_NATIVE_PAGES 2   /* 32 KiB; Sony's own default is one page */
 #define LKL_TARGET_VMALLOC_RESERVE (256ull << 20)   /* PS5: every 2 MiB of new kernel KVA costs the kernel one page-table page from a ~8000-page pool for the whole OS (ps5_ptpool.h): 128 pages, not 256 */
 #define LKL_TARGET_TRACK_LEAVERS 1
 #define LKL_TARGET_ENDPOINT_CRED_FROM_BOOT 0
@@ -149,6 +150,7 @@
 #define LKL_TARGET_TDS_RUNNING 4
 #define LKL_TARGET_TD_SCHED_PROBE 0
 #define LKL_TARGET_KTHREAD_PAGES 32
+#define LKL_TARGET_WINDOW_NATIVE_PAGES 8   /* 32 KiB */
 #define LKL_TARGET_VMALLOC_RESERVE (4ull << 30)
 #define LKL_TARGET_TRACK_LEAVERS 0
 #define LKL_TARGET_GPU_PRESENT_TRACE 0

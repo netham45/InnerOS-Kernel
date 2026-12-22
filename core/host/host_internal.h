@@ -210,6 +210,7 @@ struct host_rec {
     u32 pf_target;                      /* waiter's own target decision, under its semaphore bucket */
 #endif
     unsigned long stack_base, stack_size;   /* thread_stack() override */
+    unsigned long home_base, home_size;     /* a kernel thread that runs on a window stack: what the override goes back to (0: its native stack) */
     unsigned long paint_base, paint_size;   /* painted kernel stack (KTHREAD, STACK_PAINT) */
     u32 flags;                           /* HOST_REC_* (atomic) */
     u32 unwind_inhibit;                  /* owner thread only: >0 while it holds a sleepable BSD lock / host state across code that may run Linux (lkl_host_unwind_inhibit): DEAD must not abandon it there */
@@ -320,6 +321,9 @@ void host_group_free(lki_ptr pg[4], int single);
 int  host_stack_init(void);
 void host_stack_fini(void);
 u32  host_stack_live(void);
+int  host_stack_window_take(struct lkl_host_stack *s);
+void host_stack_window_give(struct lkl_host_stack *s);
+int  lkl_call_on_stack(void *top, int (*fn)(void *), void *arg);
 
 /* ---- host_log.c ----------------------------------------------------------------- */
 u64  host_log_dropped(void);

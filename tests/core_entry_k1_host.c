@@ -90,6 +90,21 @@ static lkl_thread_t mock_thread_create(void (*f)(void *), void *arg)
     if (m_defer_thread) { m_def_fn = f; m_def_arg = arg; return 7; }
     f(arg); m_thread_ran++; return 1;
 }
+lkl_thread_t lkl_host_device_thread_create(void (*f)(void *), void *arg) { return mock_thread_create(f, arg); }
+/* core/host/host_stack.c's stack switch, the same instructions: this tier does not link the host layer. */
+__asm__(".pushsection .text\n"
+        ".globl lkl_call_on_stack\n"
+        "lkl_call_on_stack:\n"
+        "	pushq	%rbp\n"
+        "	movq	%rsp, %rbp\n"
+        "	andq	$-16, %rdi\n"
+        "	movq	%rdi, %rsp\n"
+        "	movq	%rdx, %rdi\n"
+        "	call	*%rsi\n"
+        "	movq	%rbp, %rsp\n"
+        "	popq	%rbp\n"
+        "	ret\n"
+        ".popsection\n");
 /* A deferred lease sampler must not defer the independent bounded HALT worker. */
 lkl_thread_t lkl_host_thread_create_bounded(void (*f)(void *), void *arg, lkl_u32 ms)
 {

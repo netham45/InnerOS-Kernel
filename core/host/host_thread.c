@@ -45,6 +45,7 @@ struct host_launch {
     u32 started;                /* 0 pending, 1 ok, 2 failed, LAUNCH_CANCELLED creator gave up (thread must exit without running fn) */
     u32 refs;                   /* creator + the new thread; whoever drops the last one frees (the creator may give up on DEAD
                                  * while the thread has not run yet: it must not free, and must not leak either) */
+    struct lkl_host_stack win;  /* the window stack the new thread runs fn on (priv NULL: its native one); the thread owns it */
 };
 
 static void
@@ -57,6 +58,7 @@ launch_put(struct host_launch *l)
 struct body_arg {
     void (*fn)(void *);
     void *arg;
+    void *top;                  /* NULL: the native stack */
 };
 
 static void *g_kproc;
@@ -417,12 +419,24 @@ lkl_host_threads_running(struct lkl_host_td_probe *out, unsigned max)
     return a.n;
 }
 
+static int
+run_window(void *p)
+{
+    struct body_arg *b = p;
+
+    b->fn(b->arg);
+    return 0;
+}
+
 static void
 run_body(void *p)
 {
     struct body_arg *b = p;
 
-    b->fn(b->arg);
+    if (b->top != NULL)
+        (void)lkl_call_on_stack(b->top, run_window, b);
+    else
+        b->fn(b->arg);
 }
 
 /* LKL_BOOT_F_ONE_HOST_CPU: restrict the calling kthread to the one host CPU of this BOOT.  kthread_add() gave it the kernel cpuset (every CPU) - a mask set on the
@@ -443,11 +457,19 @@ pin_self(void)
     return host_ki->cpuset_setthread(*(int *)(td + host_kabi->thread_td_tid), mask);
 }
 
+static int
+tls_exit_on_window(void *r)
+{
+    host_tls_thread_exit(r);
+    return 0;
+}
+
 static void
 kthread_main(void *larg)
 {
     struct host_launch *l = larg;
-    struct body_arg body = { l->fn, l->arg };
+    struct lkl_host_stack win = l->win;
+    struct body_arg body = { l->fn, l->arg, win.priv != NULL ? (void *)(unsigned long)(win.base + win.size) : NULL };
     struct lkl_host_entry e;
     struct host_rec *r;
     /* Fetched now: after the final g_nkthread decrement fini may tear the
@@ -465,6 +487,7 @@ kthread_main(void *larg)
         H_STORE(&l->started, 2);
         host_wake_all(&l->started);
         launch_put(l);
+        host_stack_window_give(&win);
         leave_note();
         H_SUB(&g_nkthread, 1);          /* LAST */
         kexit();
@@ -476,6 +499,7 @@ kthread_main(void *larg)
         H_STORE(&l->started, 2);
         host_wake_all(&l->started);
         launch_put(l);
+        host_stack_window_give(&win);
         leave_note();
         H_SUB(&g_nkthread, 1);          /* LAST */
         kexit();
@@ -507,6 +531,7 @@ kthread_main(void *larg)
             host_rec_release(r);
             host_wake_all(&r->flags);
             launch_put(l);
+            host_stack_window_give(&win);
             leave_note();
             H_SUB(&g_nkthread, 1);      /* LAST: fini may tear the host layer down the moment the count drops (the wait buckets, the allocator) */
             kexit();
@@ -517,10 +542,21 @@ kthread_main(void *larg)
     launch_put(l);
 
     host_current_audit(r->td, &r->current, "kthread-bind", 0);
+    if (body.top != NULL) {             /* thread_stack() and the unwinder see the window from here to the end of fn */
+        r->home_base = r->stack_base = win.base;
+        r->home_size = r->stack_size = win.size;
+    }
     rc = lkl_host_entry_run(&e, run_body, &body);
     host_current_audit(r->td, &r->current, "kthread-return", 0);
-    if (rc != LKL_HOST_ENTRY_DEAD)
-        host_tls_thread_exit(r);
+    if (rc != LKL_HOST_ENTRY_DEAD) {
+        if (body.top != NULL)
+            (void)lkl_call_on_stack(body.top, tls_exit_on_window, r);     /* destructors may run Linux code */
+        else
+            host_tls_thread_exit(r);
+    }
+    r->home_base = r->stack_base = 0;
+    r->home_size = r->stack_size = 0;
+    host_stack_window_give(&win);       /* back on the native stack for good */
 
     if (rc != LKL_HOST_ENTRY_DEAD) {
         H_OR(&r->flags, HOST_REC_DONE);
@@ -547,7 +583,7 @@ kthread_main(void *larg)
 
 static unsigned long
 host_thread_create_named_budget(void (*fn)(void *), void *arg,
-                                const char *name, u32 budget_ms)
+                                const char *name, u32 budget_ms, int windowed)
 {
     struct host_launch *l;
     void *td = NULL;
@@ -563,6 +599,10 @@ host_thread_create_named_budget(void (*fn)(void *), void *arg,
     l->arg = arg;
     l->name = name;
     l->refs = 2;
+    l->win.priv = NULL;
+    l->win.base = l->win.size = 0;
+    if (windowed && host_stack_window_take(&l->win))
+        pages = LKL_HOST_NATIVE_PAGES;
     /* kthread_add() returns ENOMEM (no sleep) when the kernel stack cannot be allocated, which happens under memory
      * pressure (free pages below the reserve until the page daemon catches up).  LKL treats a failed thread_create as
      * fatal, so wait for the page daemon instead: 10 ms pauses, at most 5 s. */
@@ -583,6 +623,7 @@ host_thread_create_named_budget(void (*fn)(void *), void *arg,
     if (err != 0) {
         H_ADD(&g_thr_failed, 1);
         H_SUB(&g_nkthread, 1);          /* no thread was created */
+        host_stack_window_give(&l->win);
         host_kfree(l);                  /* nobody else holds l */
         return 0;
     }
@@ -636,13 +677,13 @@ host_thread_create_named_budget(void (*fn)(void *), void *arg,
 unsigned long
 host_thread_create_named(void (*fn)(void *), void *arg, const char *name)
 {
-    return host_thread_create_named_budget(fn, arg, name, 0);
+    return host_thread_create_named_budget(fn, arg, name, 0, 0);
 }
 
 lkl_thread_t
 lkl_host_thread_create_bounded(void (*fn)(void *), void *arg, lkl_u32 timeout_ms)
 {
-    return (lkl_thread_t)host_thread_create_named_budget(fn, arg, "lkl-halt", timeout_ms);
+    return (lkl_thread_t)host_thread_create_named_budget(fn, arg, "lkl-halt", timeout_ms, 0);
 }
 
 static int
@@ -863,7 +904,7 @@ spare_refill_main(void *unused)
             if (s == NULL)
                 break;
             H_ADD(&g_spare_idle, 1);
-            if (host_thread_create_named(spare_main, s, "lkl-task") == 0) {
+            if (host_thread_create_named_budget(spare_main, s, "lkl-task", 0, 1) == 0) {     /* a spare becomes a Linux thread: windowed */
                 H_SUB(&g_spare_idle, 1);
                 H_STORE(&s->state, SP_FREE);
                 break;                      /* the host cannot make a thread now: try again at the next kick */
@@ -917,6 +958,12 @@ host_op_thread_create(void (*f)(void *), void *arg)
 
     if (tid != 0)
         return (lkl_thread_t)tid;
+    return (lkl_thread_t)host_thread_create_named_budget(f, arg, "lkl-task", 0, 1);
+}
+
+lkl_thread_t
+lkl_host_device_thread_create(void (*f)(void *), void *arg)
+{
     return (lkl_thread_t)host_thread_create_named(f, arg, "lkl-task");
 }
 

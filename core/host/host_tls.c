@@ -445,8 +445,8 @@ lkl_host_stack_set(unsigned long base, unsigned long size)
 
     if (r == NULL)
         return;
-    r->stack_base = base;
-    r->stack_size = base ? size : 0;
+    r->stack_base = base ? base : r->home_base;
+    r->stack_size = base ? size : r->home_size;
 }
 
 /* ---- tls host ops ------------------------------------------------------------- */

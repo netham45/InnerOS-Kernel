@@ -22,22 +22,7 @@ __asm__(
     "	movl	$3, %edi\n"             /* LKL_HOST_DEAD_FAULT */
     "	call	lkl_host_dead\n"
     "	ud2\n"
-    "	.size	lkl_fault_pad, .-lkl_fault_pad\n"
-    /* int lkl_call_on_stack(void *top, int (*fn)(void *), void *arg) */
-    "	.globl	lkl_call_on_stack\n"
-    "	.hidden	lkl_call_on_stack\n"
-    "	.type	lkl_call_on_stack, @function\n"
-    "lkl_call_on_stack:\n"
-    "	pushq	%rbp\n"
-    "	movq	%rsp, %rbp\n"
-    "	andq	$-16, %rdi\n"
-    "	movq	%rdi, %rsp\n"
-    "	movq	%rdx, %rdi\n"
-    "	call	*%rsi\n"
-    "	movq	%rbp, %rsp\n"
-    "	popq	%rbp\n"
-    "	ret\n"
-    "	.size	lkl_call_on_stack, .-lkl_call_on_stack\n");
+    "	.size	lkl_fault_pad, .-lkl_fault_pad\n");
 
 extern char lkl_fault_pad[] LKL_HIDDEN;
 void lkl_fault_note(unsigned long fault_rsp) LKL_HIDDEN;

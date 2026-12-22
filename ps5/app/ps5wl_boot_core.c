@@ -620,10 +620,11 @@ int ps5wl_session_virgl_enabled(void)
 
 /* The floor of the core's page-table reserve, in MiB: PS5_PTRES_FLOOR_BYTES in core/target/ps5/ps5_ptpool.h (keep in step). */
 #define PS5WL_PT_RESERVE_FLOOR_MIB 96u
-/* Set aside beside the page-table reserve for what the core would otherwise keep in Sony's VM domain 0 (the donation holds it beyond the guest and its page tables): the guest's task stacks
- * (core/host/host_stack.c; 2048 of 128 KiB, the peak measured on the console is 1961 live) and, at its end, the guest frame table (core/host/host_mem.c; 16 bytes per 4 KiB frame).
+/* Set aside beside the page-table reserve for what the core would otherwise keep in Sony's VM domain 0 (the donation holds it beyond the guest and its page tables): the guest's task and
+ * kernel thread stacks (core/host/host_stack.c; 2432 of 128 KiB, the peaks measured on the console are 1961 guest threads and 403 kernel threads) and, at its end, the guest frame table
+ * (core/host/host_mem.c; 16 bytes per 4 KiB frame).
  * A configured BOOT reserve that holds the page tables (the floor or more) but not these as well is raised to hold them. */
-#define PS5WL_TASK_STACK_MIB 256u
+#define PS5WL_TASK_STACK_MIB 304u
 
 /* Single source of truth for both BOOT's guest memory and the pre-BOOT
  * RAMMAP self-test/range guard. A native-app override may make the guest

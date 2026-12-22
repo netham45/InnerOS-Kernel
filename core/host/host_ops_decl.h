@@ -27,7 +27,7 @@ void host_op_mutex_unlock(struct lkl_mutex *m);
 int host_op_mutex_trylock(struct lkl_mutex *m);
 #endif
 
-lkl_thread_t host_op_thread_create(void (*f)(void *), void *arg);
+lkl_thread_t host_op_thread_create(void (*f)(void *), void *arg);       /* a kernel thread of Linux or the core: its work runs on a window stack where there is one */
 void host_op_thread_detach(void);
 void host_op_thread_exit(void);
 int host_op_thread_join(lkl_thread_t tid);
