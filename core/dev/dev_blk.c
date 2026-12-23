@@ -2871,7 +2871,7 @@ dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
         w->wake = 0;
         w->idx = (u32)b->nworkers;
         w->read_only = w->idx >= b->worker_limit;
-        t = dev_ops->thread_create(blk_worker, w);
+        t = dev_thread_create(blk_worker, w);
 
         if (t == 0) {
             blk_destroy_unregistered(b);

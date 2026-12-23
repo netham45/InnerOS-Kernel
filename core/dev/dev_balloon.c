@@ -709,7 +709,7 @@ int lkl_dev_balloon_add(const struct lkl_balloon_owner *owner, u64 ram_frames, i
     b->dev.ops = &balloon_ops;
     b->dev.async = 1;
     b->dev.release = balloon_release;
-    b->worker = dev_ops->thread_create(balloon_worker, b);
+    b->worker = dev_thread_create(balloon_worker, b);
     if (!b->worker) {
         balloon_release(&b->dev);
         return LKL_ENOMEM;

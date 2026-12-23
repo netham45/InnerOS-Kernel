@@ -1365,7 +1365,7 @@ do_open(struct snd_dev *d)
     d->kq = e;
     SST_ADD(native_fds, 1);
     lkl_fd_acct_open(LKL_FA_SND);
-    d->pump = dev_ops->thread_create(snd_pump_main, d);
+    d->pump = dev_thread_create(snd_pump_main, d);
     if (d->pump == 0) {
         d->open_err = SB_ENOMEM;
         return;
@@ -1794,7 +1794,7 @@ lkl_dev_snd_add(const struct lkl_snd_cfg *cfg, int *id_out)
     if (err != 0)
         goto fail_unregistered;
     snd_dev0 = d;
-    d->worker = dev_ops->thread_create(snd_worker, d);
+    d->worker = dev_thread_create(snd_worker, d);
     if (d->worker == 0) {
         snd_dev0 = NULL;
         dev_virtio_cleanup(&d->dev);                    /* frees d */

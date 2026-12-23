@@ -4608,7 +4608,7 @@ do_open(struct gpu_dev *g)
     }
     g->kq = e;
     GST_ADD(g, native_fds, 1);
-    g->bell = dev_ops->thread_create(gpu_bell_main, g);
+    g->bell = dev_thread_create(gpu_bell_main, g);
     if (g->bell == 0) {
         g->open_err = GB_ENOMEM;
         return;
@@ -5154,7 +5154,7 @@ lkl_dev_gpu_add(const struct lkl_gpu_cfg *cfg, int *id_out)
     if (err != 0)
         goto fail_unregistered;
     gpu_dev0 = g;
-    g->worker = dev_ops->thread_create(gpu_worker, g);
+    g->worker = dev_thread_create(gpu_worker, g);
     if (g->worker == 0) {
         gft_detach();
         dev_virtio_cleanup(&g->dev);                /* frees g */

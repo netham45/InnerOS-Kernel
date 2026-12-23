@@ -53,6 +53,7 @@ typedef lkl_u64 u64;
 extern const struct lkl_kimports *dev_ki;
 extern const struct lkl_kabi *dev_kabi;
 extern struct lkl_host_operations *dev_ops;
+lkl_thread_t dev_thread_create(void (*f)(void *), void *arg);   /* a device model's worker (lkl_dev_set_worker_create) */
 #define DK(f) (dev_ki->f)
 
 void *dev_alloc(unsigned long size);          /* zeroed host mem_alloc; NULL on failure */

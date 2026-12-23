@@ -27,6 +27,7 @@
 #include "lkl_bridge_abi.h"
 #include "lkl_kimports.h"
 #include "lkl_kabi.h"
+#include "uapi/asm/host_ops.h"          /* lkl_thread_t */
 
 struct lkl_host_operations;
 
@@ -43,6 +44,10 @@ extern char lkl_dev_virtio_devs[LKL_DEV_VIRTIO_DEVS_SIZE];
  * if already initialised. */
 int  lkl_dev_init(const struct lkl_kimports *ki, const struct lkl_kabi *kabi,
                   struct lkl_host_operations *ops);
+
+/* How the device models create their worker threads (default: host_operations.thread_create).  The core passes lkl_host_device_thread_create, so the workers keep native kernel stacks.
+ * A setter and not a second ops table: lkl_dev_init() installs ioremap, iomem_access, virtio_devices and pci_ops INTO the table Linux runs on. */
+void lkl_dev_set_worker_create(lkl_thread_t (*create)(void (*f)(void *), void *arg));
 
 /* Stop and free everything created since lkl_dev_init().  Callable in every
  * state; safe after lkl_dev_init() failure.  Idempotent. */

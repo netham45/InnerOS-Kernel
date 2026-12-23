@@ -91,6 +91,7 @@ static lkl_thread_t mock_thread_create(void (*f)(void *), void *arg)
     f(arg); m_thread_ran++; return 1;
 }
 lkl_thread_t lkl_host_device_thread_create(void (*f)(void *), void *arg) { return mock_thread_create(f, arg); }
+void lkl_dev_set_worker_create(lkl_thread_t (*create)(void (*f)(void *), void *arg)) { (void)create; }   /* the device models are not linked here */
 /* core/host/host_stack.c's stack switch, the same instructions: this tier does not link the host layer. */
 __asm__(".pushsection .text\n"
         ".globl lkl_call_on_stack\n"

@@ -8,6 +8,19 @@
 const struct lkl_kimports *dev_ki;
 const struct lkl_kabi *dev_kabi;
 struct lkl_host_operations *dev_ops;
+static lkl_thread_t (*dev_worker_create)(void (*f)(void *), void *arg);
+
+void
+lkl_dev_set_worker_create(lkl_thread_t (*create)(void (*f)(void *), void *arg))
+{
+    dev_worker_create = create;
+}
+
+lkl_thread_t
+dev_thread_create(void (*f)(void *), void *arg)
+{
+    return dev_worker_create != NULL ? dev_worker_create(f, arg) : dev_ops->thread_create(f, arg);
+}
 struct lkl_dev_stats dev_stats;
 
 static int dev_inited;

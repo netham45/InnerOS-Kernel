@@ -2501,7 +2501,7 @@ sc_start(struct gpu_dev *g)
     struct gpu_scanout *sc = &g->sc;
 
     if (sc->pres != NULL && g->config[12] == 3) {
-        sc->rb_thread = dev_ops->thread_create(sc_readback_main, g);
+        sc->rb_thread = dev_thread_create(sc_readback_main, g);
         if (sc->rb_thread == 0)
             return GB_ENOMEM;
         sc->rb_thread_up = 1;
