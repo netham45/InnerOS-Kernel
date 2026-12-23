@@ -327,9 +327,7 @@ struct lkl_ctl_ram_args {
 #define LKL_BALLOON_GET_RUN 5u
 #define LKL_BALLOON_PUT_RUN 6u
 #define LKL_BALLOON_RUNS    7u
-/* TARGET with flags = LKL_BALLOON_F_STARVED: the GPU's allocations are failing for want of this memory.  The core then lets the GPU win for a minute (dev_balloon.c, BALLOON_STARVED_TICKS):
- * the cap rises from 25 % to 50 % of guest RAM, the hold / ceiling / MemAvailable guard do not refuse the raise, and only an OOM kill in the guest takes the balloon back.  A core without
- * the flag answers EINVAL: retry without it. */
+/* TARGET flag older GPU servers set while allocations wait.  Accepted and without effect: the core keeps every TARGET up to its cap unless the guest is in distress (dev_balloon.c). */
 #define LKL_BALLOON_F_STARVED 1u
 struct lkl_ctl_balloon_args {
     lkl_u32 size;
@@ -341,7 +339,7 @@ struct lkl_ctl_balloon_args {
     lkl_u64 sdk_offset;          /* GET out: original donor SDK allocation offset */
     lkl_u64 pa;                  /* GET out: verified physical address, not an SDK offset */
     lkl_u64 epoch;               /* GET out; PUT in */
-    lkl_u64 room_pages;          /* QUERY out: pages the balloon could still grow by (what the guest can give now: MemAvailable above its floor plus a bounded swap allowance); UINT64_MAX when unknown */
+    lkl_u64 room_pages;          /* QUERY out: pages the balloon could still grow by (the guest's MemAvailable above its floor, within the cap; 0 in distress); UINT64_MAX when unknown */
     lkl_u64 actual_pages;        /* QUERY out: driver's reported actual */
 };
 

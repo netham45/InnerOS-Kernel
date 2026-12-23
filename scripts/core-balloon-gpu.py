@@ -9,7 +9,7 @@ same harness as scripts/core-balloon.py, the test-only blob with the balloon tes
   2. `lklctl balloon gpu-e2e` (tools/lklctl/balloon_gpu_e2e.c) plays the GPU: a mock pool of `pool_mib` MiB that runs dry, game threads allocating `bos` buffers of `bo_mib` MiB, gpud's policy
      thread (the shipped ps5_balloon_policy.h / ps5_balloon_gpud.h, polling the real core) and RADV's placement order, wait and claim (the shipped radv_ps5_placement.h / ps5_balloon_heap.h)
      taking groups from the real core's GET and returning them with PUT: half of the balloon buffers first, then all;
-  3. gates: the control (STARVED off) is refused by the guest's guards; every split serves every buffer past the pool from guest pages, no TARGET asks for more than is needed, the guest gets its
+  3. gates: a guest under pressure but not waiting on its disk gives the memory whether or not gpud flags the raise (STARVED off); every split serves every buffer past the pool from guest pages, no TARGET asks for more than is needed, the guest gets its
      pages back after each step, the driver ran in GTT mode, the hog's data is intact, nothing was OOM-killed; an ask beyond what exists is refused without an OOM kill.
 
   python3 scripts/core-balloon-gpu.py --slot N --tier 14 --blob build/<private>/lkl-core.bin --ram-mib 3072 --output artifacts/balloon-gpu-<tier>.jsonl
@@ -118,10 +118,10 @@ def gpu(q):
         q.check(f'bl-gpu-{label}-balloon-empties', rows and rows[-1].get('action') == 'wait-ok', rows)
 
     def control():
-        # No STARVED flag: the guest's guards refuse the raise, the buffers past the pool do not get placed (the test has teeth).
+        # No STARVED flag: the arbiter does not need one; the guest's idle memory is the GPU's when asked (distress is what refuses: the thrash gate).
         summary, rows, avail = run_e2e(q, 'control', ctl, 'pool_mib=64 bo_mib=32 bos=6 limit_ms=8000 hold_ms=500 starved=0', leave, hog_seconds=45)
         q.check('bl-gpu-control-guest-under-pressure', avail and min(avail) < 768, dict(avail=avail[-12:]))
-        q.check('bl-gpu-control-refused', summary.get('failed', 0) > 0, summary)
+        q.check('bl-gpu-control-served', summary.get('failed', 0) == 0 and summary.get('from_balloon', 0) > 0, summary)
         release('control')
     q.gate('bl-gpu-control', control)
 

@@ -3850,15 +3850,8 @@ int main(void)
     if (getenv("DEV_BALLOON_ONLY")) {
         t_balloon_protocol();
         t_balloon_policy();
-        t_balloon_guest_wins();
-        t_balloon_no_oscillation();
         t_balloon_runs();
-        t_balloon_refault();
-        t_balloon_refault_soft();
-        t_balloon_stale_stats();
-        t_balloon_starved();
-        t_balloon_starved_lapses();
-        t_balloon_starved_release();
+        t_balloon_arbiter();
         t_balloon_thrash();
         goto finish;
     }

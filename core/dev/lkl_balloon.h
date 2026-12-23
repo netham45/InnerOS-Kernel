@@ -27,14 +27,8 @@ int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *args);
 int lkl_dev_balloon_stat(lkl_u16 tag, lkl_u64 *value);
 /* Cumulative rejected guest inflate requests; reset at device teardown. */
 lkl_u32 lkl_dev_balloon_inflate_refused(void);
-/* Target shrinks the guest-pressure policy made (the worker thread; see dev_balloon.c). */
-lkl_u32 lkl_dev_balloon_pressure_events(void);
-/* Of those, the hard ones (OOM kill, swap-in, direct-reclaim stalls, MemAvailable under half its floor), and inflations stopped by the guard. */
-lkl_u32 lkl_dev_balloon_hard_events(void);
-lkl_u32 lkl_dev_balloon_guard_stops(void);
-/* Inflations the worker gave up on (no progress), and the ceiling a raise may reach (AIMD: halved by pressure, regrown 64 MiB per quiet 30 s). */
-lkl_u32 lkl_dev_balloon_stuck_gives_up(void);
-lkl_u32 lkl_dev_balloon_ceiling(void);
+/* Times the guest entered distress and the unlent balloon was taken back (dev_balloon.c, the arbiter). */
+lkl_u32 lkl_dev_balloon_distress_events(void);
 #if LKL_CORE_TEST
 /* Test blobs: the same device over plain guest RAM, with pattern-checked pages (core/dev/dev_balloon.c test owner). */
 int lkl_dev_balloon_add_test(lkl_u64 ram_frames, int no_floor, int *id_out);

@@ -242,7 +242,7 @@ static void t_balloon_protocol(void)
 
 /* ---- policy: the tracker's oldest-first lending and deflate floor, the guest-pressure worker, the test owner's pattern checks ---------------------------
  * Needs -DBALLOON_TICK_MS=100u -DBALLOON_HOLD_TICKS=3u (tests/core_balloon_host.py). */
-#define P_FRAMES 2048u                         /* 8 MiB of "guest RAM" at the bottom of the arena; cap = 25 % = 512 pages */
+#define P_FRAMES 2048u                         /* 8 MiB of "guest RAM" at the bottom of the arena; cap = 60 % = 1228 pages */
 static void p_inflate(struct drv *d, unsigned first, unsigned n)
 {
     uint32_t frames[256];
@@ -306,9 +306,9 @@ static void t_balloon_policy(void)
     drv_probe(&d, 0, 3, 128);
     CHECK_EQ(d.id, 5);
 
-    /* The cap: the balloon never holds more than a quarter of RAM. */
+    /* The cap: the balloon never holds more than 60 % of RAM. */
     CHECK_EQ(p_target(&d, 100000, &eff), 0);
-    CHECK_EQ(eff, 512);
+    CHECK_EQ(eff, 1228);
     CHECK_EQ(p_target(&d, 0, &eff), 0);
     CHECK_EQ(eff, 0);
 
@@ -343,7 +343,7 @@ static void t_balloon_policy(void)
     /* Guest pressure: MemAvailable 100 MiB of 4 GiB. The worker shrinks to the floor, no raise is accepted for a few ticks, then it is. */
     p_stats(&d, 4ull << 30, 100ull << 20, 0);
     CHECK(p_wait_target(&d, 8, 1500));
-    CHECK_EQ(lkl_dev_balloon_pressure_events(), 1);
+    CHECK_EQ(lkl_dev_balloon_distress_events(), 1);
     CHECK_EQ(p_target(&d, 512, &eff), 0);
     CHECK_EQ(eff, 8);                                    /* held */
     {
@@ -363,11 +363,11 @@ static void t_balloon_policy(void)
     CHECK(drv_wait_used(&d, 2, 1, 1500));                 /* the held snapshot was completed (by the target changes / ticks) */
     p_stats(&d, 4ull << 30, 3ull << 30, 0);               /* healthy: oom counter 0 seeds the baseline */
     usleep(300000);
-    CHECK_EQ(lkl_dev_balloon_pressure_events(), 1);
+    CHECK_EQ(lkl_dev_balloon_distress_events(), 1);
     CHECK(drv_wait_used(&d, 2, 2, 1500));
     p_stats(&d, 4ull << 30, 3ull << 30, 1);              /* oom_kill 0 -> 1 */
     CHECK(p_wait_target(&d, 8, 1500));
-    CHECK_EQ(lkl_dev_balloon_pressure_events(), 2);
+    CHECK_EQ(lkl_dev_balloon_distress_events(), 2);
 
     /* A guest that writes into a page it gave away is caught on deflate (unlent) and on PUT (lent). */
     {
@@ -473,127 +473,7 @@ static int g_wait_target(struct drv *d, uint32_t value, int ms)
 }
 #define GIB (1ull << 30)
 #define MIB_ (1ull << 20)
-static void t_balloon_guest_wins(void)
-{
-    struct drv d;
-    int posted = 0, id = -1;
-    uint32_t eff;
-    long t0;
-    volatile uint64_t *ram;
 
-    reset_mocks();
-    ram = (volatile uint64_t *)arena_alloc((uint64_t)P_FRAMES * 4096);
-    (void)ram;
-    CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
-    CHECK_EQ(lkl_dev_balloon_add_test(P_FRAMES, 0, &id), 0);
-    drv_probe(&d, 0, 3, 128);
-    CHECK_EQ(p_target(&d, 512, &eff), 0);
-    mmio_w(&d, 0x104, 512);
-    p_inflate(&d, 0, 512);
-    CHECK(drv_wait_used(&d, 0, 2, 200));
-    g_stats(&d, &posted, 4 * GIB, 3 * GIB, 0, 0, 0);                     /* a healthy baseline */
-    usleep(300000);
-    CHECK_EQ(mmio_r(&d, 0x100), 512);
-    CHECK_EQ(lkl_dev_balloon_pressure_events(), 0);
-
-    /* The guest swaps IN (16 pages in one snapshot) with plenty of MemAvailable: hard pressure, the whole balloon goes back at once. */
-    t0 = g_ms();
-    g_stats(&d, &posted, 4 * GIB, 3 * GIB, 16 * 4096, 0, 0);
-    CHECK(g_wait_target(&d, 0, 1500));
-    CHECK(g_ms() - t0 < 600);                                              /* a snapshot or two (a tick is 100 ms here), not a 64 MiB step a second */
-    CHECK_EQ(lkl_dev_balloon_hard_events(), 1);
-    CHECK_EQ(p_target(&d, 512, &eff), 0);
-    CHECK_EQ(eff, 0);                                                      /* held */
-    /* The hold is 6 ticks (600 ms); a raise after it is accepted when the guest is healthy. */
-    g_stats(&d, &posted, 4 * GIB, 3 * GIB, 16 * 4096, 0, 0);
-    for (int i = 0; i < 150 && eff != 512; i++) { usleep(50000); p_target(&d, 512, &eff); }
-    CHECK_EQ(eff, 512);
-
-    /* Direct-reclaim stalls (3 in a snapshot), soon after: hard again, and the hold is twice as long. */
-    g_stats(&d, &posted, 4 * GIB, 3 * GIB, 16 * 4096, 0, 3);
-    CHECK(g_wait_target(&d, 0, 1500));
-    CHECK_EQ(lkl_dev_balloon_hard_events(), 2);
-    usleep(900000);                                                        /* 9 ticks: past the first hold (6), inside the doubled one (12) */
-    CHECK_EQ(p_target(&d, 512, &eff), 0);
-    CHECK_EQ(eff, 0);
-    for (int i = 0; i < 200 && eff != 512; i++) { usleep(50000); p_target(&d, 512, &eff); }
-    CHECK_EQ(eff, 512);
-
-    /* Soft pressure: MemAvailable under its floor (256 MiB) but not under half of it: the balloon halves. */
-    g_stats(&d, &posted, 4 * GIB, 200 * MIB_, 16 * 4096, 0, 3);
-    CHECK(g_wait_target(&d, 256, 1500));
-    CHECK_EQ(lkl_dev_balloon_hard_events(), 2);
-
-    /* The raise guard: above the guard (768 MiB) a raise takes half the excess, never more. */
-    mmio_w(&d, 0x104, 0);
-    for (int i = 0; i < 80 && eff != 0; i++) { usleep(50000); p_target(&d, 0, &eff); }
-    CHECK_EQ(eff, 0);
-    g_stats(&d, &posted, 4 * GIB, 768 * MIB_ + 800 * 1024, 16 * 4096, 0, 3);   /* excess 800 KiB: half is 100 pages */
-    usleep(300000);
-    for (int i = 0; i < 100; i++) { p_target(&d, 400, &eff); if (eff) break; usleep(50000); }
-    CHECK_EQ(eff, 100);
-    /* The inflation guard: still inflating (target 100, the guest holds 0) and MemAvailable falls under the guard: stop where it is. */
-    g_stats(&d, &posted, 4 * GIB, 700 * MIB_, 16 * 4096, 0, 3);
-    CHECK(g_wait_target(&d, 0, 1500));
-    CHECK_EQ(lkl_dev_balloon_guard_stops(), 1);
-    CHECK_EQ(lkl_dev_balloon_hard_events(), 2);
-    end();
-}
-
-/* ---- no oscillation: the ceiling halves under pressure and regrows slowly; an inflation that does not move gives up -------------------------------------------- */
-static void t_balloon_no_oscillation(void)
-{
-    struct drv d;
-    int posted = 0, id = -1;
-    uint32_t eff;
-
-    reset_mocks();
-    (void)arena_alloc((uint64_t)P_FRAMES * 4096);
-    CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
-    CHECK_EQ(lkl_dev_balloon_add_test(P_FRAMES, 0, &id), 0);
-    drv_probe(&d, 0, 3, 128);
-    CHECK_EQ(lkl_dev_balloon_ceiling(), 512);                              /* the cap: a quarter of 2048 frames */
-    CHECK_EQ(p_target(&d, 512, &eff), 0);
-    mmio_w(&d, 0x104, 512);
-    p_inflate(&d, 0, 512);
-    CHECK(drv_wait_used(&d, 0, 2, 200));
-    g_stats(&d, &posted, 4 * GIB, 3 * GIB, 0, 0, 0);
-    usleep(300000);
-    /* The guest swaps in: the balloon goes, and the ceiling is half of what it held. */
-    g_stats(&d, &posted, 4 * GIB, 3 * GIB, 16 * 4096, 0, 0);
-    CHECK(g_wait_target(&d, 0, 1500));
-    CHECK_EQ(lkl_dev_balloon_ceiling(), 256);
-    mmio_w(&d, 0x104, 0);
-    /* After the hold a raise is granted only up to the ceiling, never back to the reserve the guest just needed. */
-    g_stats(&d, &posted, 4 * GIB, 3 * GIB, 16 * 4096, 0, 0);
-    eff = 0;
-    for (int i = 0; i < 60 && eff == 0; i++) { usleep(50000); p_target(&d, 512, &eff); }
-    CHECK_EQ(eff, 256);                                                    /* the first raise after the hold: the ceiling, not the reserve */
-    mmio_w(&d, 0x104, eff);                                                /* the driver inflates to it (a driver that does not is the last case) */
-    /* A quiet stretch regrows it (5 ticks quiet, then every 5 ticks, here); it never jumps past what the cap allows. */
-    for (int i = 0; i < 160 && eff != 512; i++) { usleep(50000); p_target(&d, 512, &eff); mmio_w(&d, 0x104, eff); }
-    CHECK_EQ(eff, 512);
-    CHECK_EQ(lkl_dev_balloon_ceiling(), 512);
-    mmio_w(&d, 0x104, 512);
-    /* An inflation that does not move (the driver cannot get a page: "Out of puff") gives up at what the guest holds, and the ceiling follows it down. */
-    p_target(&d, 0, &eff);
-    mmio_w(&d, 0x104, 0);
-    for (int i = 0; i < 60 && eff != 0; i++) { usleep(50000); p_target(&d, 0, &eff); }
-    CHECK_EQ(eff, 0);
-    CHECK_EQ(lkl_dev_balloon_stuck_gives_up(), 0);
-    for (int i = 0; i < 100 && lkl_dev_balloon_stuck_gives_up() == 0; i++) { usleep(50000); p_target(&d, 300, &eff); }
-    CHECK_EQ(p_target(&d, 300, &eff), 0);
-    CHECK(lkl_dev_balloon_stuck_gives_up() >= 1);
-    CHECK(g_wait_target(&d, 0, 1500));                                     /* back to what it holds (0) */
-    CHECK_EQ(lkl_dev_balloon_ceiling(), 128);                              /* never closed completely: a quarter of this small cap (64 MiB of a real one) */
-    CHECK_EQ(p_target(&d, 300, &eff), 0);
-    CHECK_EQ(eff, 0);                                                      /* held and under the ceiling: refused */
-    /* The balloon is empty and idle now (no stats, no ticks once the hold ran out): the ceiling regrows by the CLOCK, so a raise is eventually granted.  (A tick count
-     * left it shut for ever: the raise was refused, the balloon stayed empty, nothing ticked.) */
-    for (int i = 0; i < 200 && eff != 300; i++) { usleep(50000); p_target(&d, 300, &eff); mmio_w(&d, 0x104, eff); }   /* the driver inflates to what it is granted */
-    CHECK_EQ(eff, 300);
-    end();
-}
 
 /* ---- runs: consecutive groups lent as one unit (the exportable-blob route) ----------------------------------------------------------------------------------- */
 static void t_balloon_runs(void)
@@ -718,73 +598,53 @@ static void r_setup(struct drv *d)
     p_inflate(d, 0, 512);
     CHECK(drv_wait_used(d, 0, 2, 200));
 }
-static void t_balloon_refault(void)
+
+
+/* ---- a thrashing guest: the GPU gets nothing more and everything not on loan goes back, starved or not ------------------------------------------------------- */
+static int s_target(struct drv *d, uint64_t want, uint32_t flags, uint32_t *effective);
+/* ---- the arbiter: what gpud asks is kept unless the guest is in distress ----------------------------------------------------------------------------------- */
+static void t_balloon_arbiter(void)
 {
+    struct lkl_ctl_balloon_args q = { .size = sizeof(q), .cmd = LKL_BALLOON_QUERY };
     struct drv d;
     int posted = 0;
     uint32_t eff = 0;
     uint64_t c = 1000;
 
-    r_setup(&d);
-    /* Plenty of MemAvailable throughout: only the refaults speak.  A guest refaulting 300 pages/s (a game reading its assets) is left alone. */
-    c = r_run(&d, &posted, c, 300, 800, 3 * GIB, 0);
+    r_setup(&d);                                                  /* 512 of 2048 pages held */
+    /* A guest with little free above the distress line, reading assets (300 refaults a second): the whole ask is kept, up to 60 % of RAM; no guard, halving or ceiling. */
+    c = r_run(&d, &posted, c, 300, 700, 200 * MIB_, 0);
     CHECK_EQ(mmio_r(&d, 0x100), 512);
-    CHECK_EQ(lkl_dev_balloon_pressure_events(), 0);
-    /* 5000 pages/s: hard, the whole balloon goes back and the ceiling halves; the raise that follows is clamped by it. */
+    CHECK_EQ(p_target(&d, 100000, &eff), 0);
+    CHECK_EQ(eff, 1228);
+    CHECK_EQ(p_target(&d, 512, &eff), 0);
+    CHECK_EQ(lkl_dev_balloon_distress_events(), 0);
+    /* Refaulting 5000 pages a second: the guest waits on its disk.  Everything not on loan goes back, nothing is raised, QUERY reports no room. */
     c = r_run(&d, &posted, c, 5000, 1500, 3 * GIB, 1);
     CHECK(g_wait_target(&d, 0, 1500));
-    CHECK_EQ(lkl_dev_balloon_hard_events(), 1);
-    CHECK(lkl_dev_balloon_ceiling() <= 256);
+    CHECK_EQ(lkl_dev_balloon_distress_events(), 1);
     mmio_w(&d, 0x104, 0);
-    /* The thrash stops: after the hold a raise is accepted, but never above the ceiling (it composes with the AIMD ceiling). */
-    for (int i = 0; i < 100 && eff == 0; i++) { p_target(&d, 512, &eff); if (!eff) usleep(50000); }
-    CHECK(eff != 0 && eff <= lkl_dev_balloon_ceiling());            /* a raise never exceeds the ceiling (it regrows only after quiet ticks: the hold doubles while the thrash lasts) */
-    (void)c;
-    end();
-}
-static void t_balloon_refault_soft(void)
-{
-    struct drv d;
-    int posted = 0;
-    uint64_t c = 1000;
-
-    r_setup(&d);
-    /* 1500 pages/s (the soft zone, 1024 .. 2048): the balloon halves on each snapshot, never a hard event; the ceiling follows it down. */
-    c = r_run(&d, &posted, c, 1500, 500, 3 * GIB, 0);
-    CHECK(mmio_r(&d, 0x100) < 512);
-    CHECK(lkl_dev_balloon_pressure_events() >= 1);
-    CHECK_EQ(lkl_dev_balloon_hard_events(), 0);
-    CHECK(lkl_dev_balloon_ceiling() <= 384);
-    (void)c;
-    end();
-}
-
-/* ---- a stale snapshot must not shut the balloon for ever ----------------------------------------------------------------------------------------------------- */
-static void t_balloon_stale_stats(void)
-{
-    struct drv d;
-    int posted = 0;
-    uint32_t eff = 0;
-
-    r_setup(&d);
-    /* A guest hog: MemAvailable 100 MiB of 4 GiB.  Hard pressure: the balloon goes back. */
-    r_stats(&d, &posted, 4 * GIB, 100 * MIB_, 1000);
+    CHECK_EQ(p_target(&d, 512, &eff), 0);
+    CHECK_EQ(eff, 0);
+    CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &q), 0);
+    CHECK_EQ(q.room_pages, 0);
+    /* After the hold the next ask is kept in full at once. */
+    usleep(900000);
+    CHECK_EQ(p_target(&d, 512, &eff), 0);
+    CHECK_EQ(eff, 512);
+    /* MemAvailable under 128 MiB (something is taking memory faster than reclaim gives it back): distress. */
+    c = r_run(&d, &posted, c, 0, 400, 100 * MIB_, 1);
     CHECK(g_wait_target(&d, 0, 1500));
-    mmio_w(&d, 0x104, 0);                                         /* the driver deflated */
-    /* The hog is long gone but the balloon is empty: no tick, no new snapshot.  The raise limit would stay "no headroom" for ever on that last word; a stale one
-     * allows a probing step, so the inflation starts and snapshots flow again. */
-    for (int i = 0; i < 300 && eff == 0; i++) { p_target(&d, 256, &eff); if (!eff) usleep(50000); }
-    CHECK(eff != 0);
+    CHECK_EQ(lkl_dev_balloon_distress_events(), 2);
+    (void)c;
     end();
 
-    /* The same for QUERY's room_pages: an idle balloon gets no tick, so the owner's QUERY itself must ask the driver for a new snapshot. */
-    struct lkl_ctl_balloon_args q = { .size = sizeof(q), .cmd = LKL_BALLOON_QUERY };
-
+    /* QUERY with a balloon that has not ticked: the stale snapshot is not reported, and the QUERY asks the driver for a new one. */
     posted = 0;
     r_setup(&d);
     CHECK_EQ(p_target(&d, 0, &eff), 0);
     mmio_w(&d, 0x104, 0);                                         /* the driver deflated: nothing held, the worker stops ticking */
-    usleep(300000);                                               /* its last tick has passed */
+    usleep(300000);
     g_stats_swap(&d, &posted, 4 * GIB, 2 * GIB, 0);
     usleep(700000);                                               /* past BALLOON_STALE_STATS_MS */
     CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &q), 0);
@@ -793,16 +653,10 @@ static void t_balloon_stale_stats(void)
     g_stats_swap(&d, &posted, 4 * GIB, 2 * GIB, 0);
     usleep(50000);
     CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &q), 0);
-    CHECK(q.room_pages != ~0ull);
+    CHECK_EQ(q.room_pages, (1228 - 0));                           /* 2 GiB free: the cap bounds it */
     end();
 }
 
-/* ---- the GPU's demand wins for a while: LKL_BALLOON_F_STARVED --------------------------------------------------------------------------------------------------
- * The guest is short of memory (MemAvailable far under the guard): a plain raise is refused.  A starved raise is not (cap 60 %, no hold / ceiling / guard), and the target stays what was asked
- * however little the guest has: its driver reclaims to keep its headroom before it takes more.  Soft and hard pressure other than an OOM kill do not take the balloon back while it lasts,
- * an OOM kill does, and after BALLOON_STARVED_TICKS the protections are back. */
-/* ---- a thrashing guest: the GPU gets nothing more and everything not on loan goes back, starved or not ------------------------------------------------------- */
-static int s_target(struct drv *d, uint64_t want, uint32_t flags, uint32_t *effective);
 static void t_balloon_thrash(void)
 {
     struct lkl_ctl_balloon_args q = { .size = sizeof(q), .cmd = LKL_BALLOON_QUERY };
@@ -843,107 +697,5 @@ static int s_target(struct drv *d, uint64_t want, uint32_t flags, uint32_t *effe
     *effective = mmio_r(d, 0x100);
     return e;
 }
-static void t_balloon_starved(void)
-{
-    struct drv d;
-    int posted = 0, id = -1;
-    uint32_t eff;
-    volatile uint64_t *ram;
 
-    reset_mocks();
-    ram = (volatile uint64_t *)arena_alloc((uint64_t)P_FRAMES * 4096);
-    (void)ram;
-    CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
-    CHECK_EQ(lkl_dev_balloon_add_test(P_FRAMES, 0, &id), 0);
-    drv_probe(&d, 0, 3, 128);
-    CHECK_EQ(p_target(&d, 256, &eff), 0);
-    CHECK_EQ(eff, 256);
-    g_stats(&d, &posted, 4 * GIB, 3 * GIB, 16 * 4096, 0, 0);                /* hard pressure (a swap-in): the balloon goes back and a hold starts */
-    CHECK(g_wait_target(&d, 0, 1500));
-    CHECK_EQ(p_target(&d, 512, &eff), 0);
-    CHECK_EQ(eff, 0);                                                         /* a plain raise is refused */
-    CHECK_EQ(s_target(&d, 512, 0, &eff), 0);
-    CHECK_EQ(eff, 0);
-    /* The guest has nothing free to give: MemAvailable 100 MiB of 4 GiB.  The starved raise is kept in full, up to the starved cap (60 % of 2048 frames, not 25 %). */
-    g_stats(&d, &posted, 4 * GIB, 100 * MIB_, 16 * 4096, 1 * MIB_, 3);
-    usleep(150000);
-    CHECK_EQ(s_target(&d, 4000, LKL_BALLOON_F_STARVED, &eff), 0);
-    CHECK_EQ(eff, 1228);
-    /* QUERY says how much more the guest can give: nothing above the floor (10 % = 409 MiB), plus free swap above that floor, at most an eighth of RAM. */
-    {
-        struct lkl_ctl_balloon_args q = { .size = sizeof(q), .cmd = LKL_BALLOON_QUERY };
 
-        g_stats_swap(&d, &posted, 4 * GIB, 100 * MIB_, 12 * GIB);
-        usleep(150000);
-        CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &q), 0);
-        CHECK_EQ(q.room_pages, 0);                                            /* under the floor: free swap is not memory, nothing is promised */
-        g_stats_swap(&d, &posted, 4 * GIB, 411 * MIB_, 0);
-        usleep(150000);
-        CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &q), 0);
-        CHECK_EQ(q.room_pages, (411 * MIB_ - (4 * GIB / 100 * 10)) / 4096);
-    }
-    /* While it lasts, soft and hard pressure (swap-in, stalls, swap-out, MemAvailable under the floor) do not move the target. */
-    g_stats(&d, &posted, 4 * GIB, 100 * MIB_, 32 * 4096, 2 * MIB_, 6);
-    usleep(800000);                                                           /* more than BALLOON_STUCK_TICKS (4) ticks of an inflation that does not move: it is not abandoned while starved */
-    CHECK_EQ(mmio_r(&d, 0x100), 1228);
-    CHECK(lkl_dev_balloon_hard_events() == 0);
-    /* An OOM kill in the guest is the one thing that still wins. */
-    CHECK(posted == 0 || drv_wait_used(&d, 2, posted, 3000));
-    p_stats(&d, 4 * GIB, 100 * MIB_, 1);
-    posted++;
-    CHECK(posted == 0 || drv_wait_used(&d, 2, posted, 3000));
-    p_stats(&d, 4 * GIB, 100 * MIB_, 2);
-    posted++;
-    CHECK(g_wait_target(&d, 0, 1500));
-    CHECK(lkl_dev_balloon_hard_events() == 1);
-    end();
-}
-
-/* The GPU lets go (gpud's plain TARGET): the target stays released, even with a guest that has all the room in the world. */
-static void t_balloon_starved_release(void)
-{
-    struct drv d;
-    int posted = 0, id = -1;
-    uint32_t eff;
-    volatile uint64_t *ram;
-
-    reset_mocks();
-    ram = (volatile uint64_t *)arena_alloc((uint64_t)P_FRAMES * 4096);
-    (void)ram;
-    CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
-    CHECK_EQ(lkl_dev_balloon_add_test(P_FRAMES, 0, &id), 0);
-    drv_probe(&d, 0, 3, 128);
-    g_stats(&d, &posted, 4 * GIB, 1 * GIB, 0, 0, 0);
-    usleep(300000);
-    CHECK_EQ(s_target(&d, 600, LKL_BALLOON_F_STARVED, &eff), 0);
-    CHECK_EQ(eff, 600);
-    CHECK_EQ(p_target(&d, 0, &eff), 0);
-    CHECK_EQ(eff, 0);
-    g_stats(&d, &posted, 4 * GIB, 1 * GIB, 0, 0, 0);
-    usleep(900000);
-    CHECK_EQ(mmio_r(&d, 0x100), 0);
-    end();
-}
-
-/* The demand lapses: BALLOON_STARVED_TICKS after the last starved raise the guest's protections are back (soft pressure halves the balloon again). */
-static void t_balloon_starved_lapses(void)
-{
-    struct drv d;
-    int posted = 0, id = -1;
-    uint32_t eff;
-    volatile uint64_t *ram;
-
-    reset_mocks();
-    ram = (volatile uint64_t *)arena_alloc((uint64_t)P_FRAMES * 4096);
-    (void)ram;
-    CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
-    CHECK_EQ(lkl_dev_balloon_add_test(P_FRAMES, 0, &id), 0);
-    drv_probe(&d, 0, 3, 128);
-    CHECK_EQ(s_target(&d, 800, LKL_BALLOON_F_STARVED, &eff), 0);
-    CHECK_EQ(eff, 800);
-    mmio_w(&d, 0x104, 800);                                                   /* the driver inflated */
-    usleep(3500000);                                                          /* BALLOON_STARVED_TICKS = 30 ticks of 100 ms (tests/core_balloon_host.py), and then some */
-    g_stats(&d, &posted, 4 * GIB, 200 * MIB_, 0, 0, 0);                       /* soft pressure: MemAvailable under its floor */
-    CHECK(g_wait_target(&d, 400, 2000));
-    end();
-}
