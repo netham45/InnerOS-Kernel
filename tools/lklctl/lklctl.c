@@ -52,7 +52,7 @@ static void usage(void)
         "       lklctl input keyboard|tablet TYPE CODE VALUE [TYPE CODE VALUE]...\n"
         "       lklctl snd stats\n"
         "       lklctl host {mem|proc-list|proc-info PID|proc-maps PID|active [PID]|phys-info|phys-read PA LEN|ram-pa GPA}\n"
-        "       lklctl balloon {query|target PAGES [starved]|get [OFF]|put OFF EPOCH|lend GROUPS HOLD_MS|wait-actual-ge PAGES MS|wait-actual-le PAGES MS}\n"
+        "       lklctl balloon {query|target PAGES|get [OFF]|put OFF EPOCH|lend GROUPS HOLD_MS|wait-actual-ge PAGES MS|wait-actual-le PAGES MS}\n"
         "       lklctl bridge add --dir DIR --name SOCKNAME --guest PATH [--mode OCTAL] [--uid N] [--gid N] [--max-conn N] [--no-memfd-shm] | remove --id N | stats\n"
         "       lklctl logs [--follow] [--tail] [--poll-us 100..1000000] [--output FILE] (tail starts at current ring head; default reads from zero and polls at 100ms)\n"
         "       lklctl trace [--from SEQ]        (JSONL of the syscall/process trace ring; BOOT needs --trace)\n"
@@ -1700,10 +1700,9 @@ static int balloon_cmd(int argc, char **argv)
         balloon_row("query", err, &a);
         return 0;
     }
-    if (!strcmp(argv[0], "target") && (argc == 2 || (argc == 3 && !strcmp(argv[2], "starved")))) {
+    if (!strcmp(argv[0], "target") && argc == 2) {
         a.cmd = LKL_BALLOON_TARGET;
         a.target_pages = strtoull(argv[1], NULL, 0);
-        a.flags = argc == 3 ? LKL_BALLOON_F_STARVED : 0;
         err = balloon_do(&a);
         balloon_row("target", err, &a);
         return 0;

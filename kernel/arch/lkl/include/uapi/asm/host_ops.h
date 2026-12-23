@@ -617,6 +617,14 @@ struct lkl_host_operations {
 	unsigned long (*host_dirty_cap)(unsigned long bytes);
 
 	/*
+	 * Free plus cached pages (16 KiB on the PS5) of the host pool whose
+	 * exhaustion puts every call into vm_wait, or -1 when the host cannot
+	 * tell.  Never sleeps.  The balloon arbiter lends nothing while it is
+	 * low (core/dev/dev_balloon.c).
+	 */
+	long (*host_pool_pages)(void);
+
+	/*
 	 * Bytes of XSAVE image the host's xstate ops transfer for a user thread
 	 * (lkl_ext_user_xstate_ops.get writes exactly this many).  The kernel
 	 * allocates every task's buffer from this figure, read once in

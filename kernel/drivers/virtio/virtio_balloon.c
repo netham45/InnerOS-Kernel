@@ -20,6 +20,8 @@
 #include <linux/wait.h>
 #include <linux/mm.h>
 #include <linux/page_reporting.h>
+#include <linux/psi.h>
+#include <linux/sched/loadavg.h>
 
 /*
  * Balloon device works in 4K page units.  So each page is pointed to by
@@ -38,6 +40,8 @@
 #define VIRTIO_BALLOON_S_LKL_SWAPFREE	17
 /* Vendor statistic: bytes swapped in from a swap disk or file (not from zram): what "the guest is waiting on its swap" means. */
 #define VIRTIO_BALLOON_S_LKL_DISK_SWAPIN	18
+/* Vendor statistic: the share of the last 10 s in which every non-idle task stalled on memory (PSI "memory full" avg10), in hundredths of a percent: time the guest lost. */
+#define VIRTIO_BALLOON_S_LKL_PSI_FULL		19
 extern atomic_long_t lkl_disk_swapin_pages;	/* mm/page_io.c */
 #define LKL_BALLOON_BLOCK_ORDER		9
 #define LKL_BALLOON_BLOCK_PAGES		(1u << LKL_BALLOON_BLOCK_ORDER)
@@ -153,7 +157,7 @@ struct virtio_balloon {
 	u8 kept[VIRTIO_BALLOON_ARRAY_PFNS_MAX / 8];
 
 	/* Memory statistics */
-	struct virtio_balloon_stat stats[VIRTIO_BALLOON_S_NR + 3];
+	struct virtio_balloon_stat stats[VIRTIO_BALLOON_S_NR + 4];
 
 	/* Shrinker to return free pages - VIRTIO_BALLOON_F_FREE_PAGE_HINT */
 	struct shrinker *shrinker;
@@ -518,7 +522,7 @@ static unsigned int leak_balloon(struct virtio_balloon *vb, size_t num)
 static inline void update_stat(struct virtio_balloon *vb, int idx,
 			       u16 tag, u64 val)
 {
-	BUG_ON(idx >= VIRTIO_BALLOON_S_NR + 3);
+	BUG_ON(idx >= VIRTIO_BALLOON_S_NR + 4);
 	vb->stats[idx].tag = cpu_to_virtio16(vb->vdev, tag);
 	vb->stats[idx].val = cpu_to_virtio64(vb->vdev, val);
 }
@@ -600,6 +604,10 @@ static unsigned int update_balloon_stats(struct virtio_balloon *vb)
 				pages_to_bytes(get_nr_swap_pages()));
 	update_stat(vb, idx++, VIRTIO_BALLOON_S_LKL_DISK_SWAPIN,
 				pages_to_bytes(atomic_long_read(&lkl_disk_swapin_pages)));
+#ifdef CONFIG_PSI
+	update_stat(vb, idx++, VIRTIO_BALLOON_S_LKL_PSI_FULL,
+				(u64)READ_ONCE(psi_system.avg[PSI_MEM_FULL][0]) * 100 >> FSHIFT);
+#endif
 
 	return idx;
 }

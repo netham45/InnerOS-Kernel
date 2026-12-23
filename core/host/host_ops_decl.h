@@ -49,6 +49,7 @@ unsigned long long host_op_time(void);
 unsigned long long host_op_wall_time(void);
 int host_op_random_bytes(void *buf, unsigned long len);
 unsigned long host_op_dirty_cap(unsigned long bytes);
+long host_op_pool_pages(void);
 unsigned int host_op_xstate_size(void);
 
 void *host_op_timer_alloc(void (*fn)(void));

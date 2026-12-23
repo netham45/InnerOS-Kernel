@@ -100,7 +100,7 @@ def gpu(q):
     ctl = shlex.quote(q.ctl_path)
     floor = max(384, ram // 10)                         # the guest driver's floor (kernel/drivers/virtio/virtio_balloon.c LKL_GTT_FLOOR_*)
     leave = floor + 96                                  # MemAvailable the hog leaves: the balloon gets almost nothing without swapping the hog out
-    cap = ram * 60 // 100                               # the core's cap while the GPU is starved
+    cap = ram * 60 // 100                               # the core's cap
 
     def info():
         row, out = q.probe('info', 'info')
@@ -118,8 +118,8 @@ def gpu(q):
         q.check(f'bl-gpu-{label}-balloon-empties', rows and rows[-1].get('action') == 'wait-ok', rows)
 
     def control():
-        # No STARVED flag: the arbiter does not need one; the guest's idle memory is the GPU's when asked (distress is what refuses: the thrash gate).
-        summary, rows, avail = run_e2e(q, 'control', ctl, 'pool_mib=64 bo_mib=32 bos=6 limit_ms=8000 hold_ms=500 starved=0', leave, hog_seconds=45)
+        # The guest's idle memory is the GPU's when asked (distress is what refuses: the thrash gate).
+        summary, rows, avail = run_e2e(q, 'control', ctl, 'pool_mib=64 bo_mib=32 bos=6 limit_ms=8000 hold_ms=500', leave, hog_seconds=45)
         q.check('bl-gpu-control-guest-under-pressure', avail and min(avail) < 768, dict(avail=avail[-12:]))
         q.check('bl-gpu-control-served', summary.get('failed', 0) == 0 and summary.get('from_balloon', 0) > 0, summary)
         release('control')
@@ -139,7 +139,7 @@ def gpu(q):
         need = max(0, bos * BO_MIB - pool)                     # what the balloon has to serve
         label = f'split-{guest}-{vram}'
         q.check(f'bl-gpu-{label}-fits-the-cap', need <= cap - BO_MIB, dict(need=need, cap=cap))      # a run with too little --ram-mib proves nothing
-        summary, rows, avail = run_e2e(q, label, ctl, f'pool_mib={pool} bo_mib={BO_MIB} bos={bos} limit_ms=120000 hold_ms=1500 starved=1', leave)
+        summary, rows, avail = run_e2e(q, label, ctl, f'pool_mib={pool} bo_mib={BO_MIB} bos={bos} limit_ms=120000 hold_ms=1500', leave)
         q.emit(dict(kind='balloon-gpu-split', name=name, guest_mib=guest, vram_mib=vram, scale=f, pool_mib=pool, bos=bos, balloon_need_mib=need, leave_mib=leave, summary=summary))
         q.check(f'bl-gpu-{label}-every-buffer-placed', summary.get('placed') == bos and summary.get('failed') == 0, summary)
         q.check(f'bl-gpu-{label}-from-guest-pages', summary.get('from_balloon', 0) >= need // BO_MIB, summary)
@@ -163,7 +163,7 @@ def gpu(q):
         # More than the guest can ever lend: what fits is served, the rest is refused, nothing is OOM-killed and everything comes back.
         bo = 64
         bos = (cap + 768) // bo
-        summary, rows, avail = run_e2e(q, 'overcommit', ctl, f'pool_mib=64 bo_mib={bo} bos={bos} limit_ms=120000 hold_ms=500 starved=1', leave)
+        summary, rows, avail = run_e2e(q, 'overcommit', ctl, f'pool_mib=64 bo_mib={bo} bos={bos} limit_ms=120000 hold_ms=500', leave)
         q.check('bl-gpu-overcommit-serves-what-exists', (summary.get('from_balloon', 0) + 1) * bo + RESERVE_MIB >= cap - 2 * bo, dict(cap=cap, summary=summary))
         q.check('bl-gpu-overcommit-refuses-the-rest', summary.get('failed', 0) > 0, summary)
         check_returns('overcommit', summary)
@@ -175,12 +175,25 @@ def gpu(q):
         # The guest is already thrashing (a working set larger than its RAM, read over and over): the GPU gets next to nothing and the guest keeps what it has.
         bo = 32
         bos = ram * 30 // 100 // bo
-        summary, rows, avail = run_e2e(q, 'thrash', ctl, f'pool_mib=64 bo_mib={bo} bos={bos} limit_ms=8000 hold_ms=500 starved=1', ram * 110 // 100, mode='over')
+        summary, rows, avail = run_e2e(q, 'thrash', ctl, f'pool_mib=64 bo_mib={bo} bos={bos} limit_ms=8000 hold_ms=500', ram * 110 // 100, mode='over')
         q.check('bl-gpu-thrash-guest-keeps-its-memory', summary.get('from_balloon', 10 ** 9) * bo <= bos * bo // 4, dict(asked_mib=bos * bo, summary=summary))
         check_returns('thrash', summary)
         q.log_clean('thrash')
         release('thrash')
     q.gate('bl-gpu-thrash', thrash)
+
+    def trace():
+        # A game's allocations (pf276 SotTR, scaled to this guest) while total demand fits: the hog leaves room for the GPU's peak, so nothing has to go to the swap disk.
+        peak = ram * 40 // 100
+        summary, rows, avail = run_e2e(q, 'trace', ctl, f'pool_mib=64 trace=1 peak_mib={peak}', floor + peak + 256, hog_seconds=90)
+        q.check('bl-gpu-trace-nothing-refused', summary.get('failed', 1) == 0 and summary.get('from_balloon', 0) > 100, summary)
+        q.check('bl-gpu-trace-allocations-fast', summary.get('p99_ms', 10 ** 9) < 1000 and summary.get('max_ms', 10 ** 9) < 8000, summary)
+        q.check('bl-gpu-trace-no-disk-swapout', summary.get('swapped_out_mib', 10 ** 9) <= 32, summary)
+        q.check('bl-gpu-trace-loans-return', summary.get('level_return_ms', 0) > 0 and summary.get('return_ms', 0) > 0 and summary.get('returned') == 1, summary)
+        q.check('bl-gpu-trace-no-over-ask', summary.get('over_need', 1) == 0 and summary.get('ctl_errors', 1) == 0, summary)
+        q.log_clean('trace')
+        release('trace')
+    q.gate('bl-gpu-trace', trace)
 
 
 def main():
@@ -188,7 +201,7 @@ def main():
     sys.argv[1:] = [a for a in sys.argv[1:] if not a.startswith('--wayland=')]
     q = GpuBalloon()
     q.args_extra = dict(pagecache_cycles=0, k0_cycles=1)
-    q.planned = ['bl-info', 'bl-gpu-control'] + [f'bl-gpu-split-{g}-{v}' for g, v, _ in SPLITS] + ['bl-gpu-overcommit', 'bl-gpu-thrash']
+    q.planned = ['bl-info', 'bl-gpu-control'] + [f'bl-gpu-split-{g}-{v}' for g, v, _ in SPLITS] + ['bl-gpu-overcommit', 'bl-gpu-thrash', 'bl-gpu-trace']
 
     def workload(q):
         q.mode = '1'

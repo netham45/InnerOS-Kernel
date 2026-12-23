@@ -400,6 +400,21 @@ host_op_dirty_cap(unsigned long bytes)
     return cap;
 }
 
+long
+host_op_pool_pages(void)
+{
+    u64 now = host_op_time();
+    u64 at = __atomic_load_n(&press.at, __ATOMIC_RELAXED);
+
+    if (at == 0 || now - at >= PRESS_REFRESH_NS) {
+        __atomic_store_n(&press.at, now | 1u, __ATOMIC_RELAXED);
+        press_refresh();
+    }
+    if (!__atomic_load_n(&press.known, __ATOMIC_RELAXED))
+        return -1;
+    return (long)__atomic_load_n(&press.d0[0], __ATOMIC_RELAXED) + (long)__atomic_load_n(&press.d0[1], __ATOMIC_RELAXED);
+}
+
 /* The trail line's part: the pool read now, the lowest headroom since the last line and how many limits were tightened.  0 = the host cannot tell. */
 int
 host_pressure_stats(u32 d0[4], long long *lo, u64 *tight)

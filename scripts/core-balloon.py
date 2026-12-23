@@ -235,7 +235,7 @@ def boot1(q):
         time.sleep(seconds + 5)
         pages = ram * 256 // 2                               # half of RAM, 4 KiB pages
         for cycle in range(3):
-            q.balloon_rows(f'bl-churn-target-{cycle}', 'target', str(pages), 'starved')
+            q.balloon_rows(f'bl-churn-target-{cycle}', 'target', str(pages))
             rows = q.balloon_rows(f'bl-churn-inflated-{cycle}', 'wait-actual-ge', str(pages), '40000', required=False)
             now = q.balloon_rows(f'bl-churn-query-{cycle}', 'query')[-1]
             q.emit(dict(kind='balloon-churn-lent', cycle=cycle, wait=rows[-1] if rows else None, query=now))

@@ -1,6 +1,6 @@
 /* `lklctl balloon gpu-e2e ...`: the GPU side of the guest balloon, end to end, against the REAL core balloon device and the REAL guest driver (scripts/core-balloon.py, boot 1).
  *
- * What runs here is the shipped logic, not a model of it: gpud's policy (ps5_balloon_policy.h), gpud's TARGET / STARVED-flag glue and its nap (ps5_balloon_gpud.h, the header gpud.c uses), RADV's
+ * What runs here is the shipped logic, not a model of it: gpud's policy (ps5_balloon_policy.h), gpud's TARGET glue and its nap (ps5_balloon_gpud.h, the header gpud.c uses), RADV's
  * balloon take / map / retire (ps5_balloon_heap.h), RADV's placement order and its bounded wait for the guest (radv_ps5_placement.h, from the patched Mesa tree).  What is mocked is the console:
  * the direct pool (a byte counter that runs dry), the SDK map (a no-op that checks the offsets) and the donor registry (the core's test owner).  The ctl channel is the real `syscall(ctl_number,
  * LKL_CTL_BALLOON)` into the core, exactly what gpud's bound channel does.
@@ -13,7 +13,6 @@
  *
  * Verdict (one JSON row, action "gpu-e2e"): every buffer placed, the slowest balloon-backed placement under limit_ms, no TARGET above what was needed (over_need), the guest's balloon down to
  * the loans plus the reserve after each step, everything returned at the end.
- * `starved=0` turns the STARVED flag off (gpud before the fix): the control run that shows the guest's own guards refuse the GPU.
  */
 #include <errno.h>
 #include <pthread.h>
@@ -48,7 +47,7 @@ struct e2e_bo {
 static struct {
     e2e_ctl_fn ctl;
     struct ps5_balloon_gpud gpud;
-    atomic_ullong starved_bytes;        /* ps5wl_radv_balloon_take_starved's counter */
+    atomic_ullong demand_bytes;         /* ps5wl_radv_balloon_take_starved's counter */
     atomic_ullong waiting_bytes;        /* ps5wl_radv_balloon_waiting_bytes */
     atomic_ullong over_need;            /* TARGETs above both the need and what the guest already held */
     pthread_mutex_t take_lock;          /* radv_ps5_balloon_take_lock */
@@ -57,9 +56,8 @@ static struct {
     atomic_ullong next_bo;
     atomic_ullong lent_bytes;           /* ps5wl_radv_balloon_lent_bytes */
     atomic_bool stop;
-    atomic_ullong policy_targets, policy_flagged, target_peak_pages, kept_peak_pages;
+    atomic_ullong policy_targets, target_peak_pages, kept_peak_pages;
     atomic_ullong ctl_errors;
-    unsigned starved_enabled;
     uint64_t pool_free;
     pthread_mutex_t lock;
     atomic_ullong mapped_bytes, mapped_calls;
@@ -112,8 +110,7 @@ static int pol_query(void *ctx, uint64_t *target, uint64_t *actual)
 
 static int pol_set_target(void *ctx, uint64_t want, uint64_t *kept)
 {
-    bool refused = false;
-    const int rc = ps5_balloon_gpud_set_target(ctx, want, kept, &refused);
+    const int rc = ps5_balloon_gpud_set_target(ctx, want, kept);
 
     if (rc)
         atomic_fetch_add(&E.ctl_errors, 1);
@@ -122,13 +119,8 @@ static int pol_set_target(void *ctx, uint64_t want, uint64_t *kept)
 
 static uint64_t pol_lent(void *ctx) { (void)ctx; return atomic_load(&E.lent_bytes); }
 static uint64_t pol_waiting(void *ctx) { (void)ctx; return atomic_load(&E.waiting_bytes); }
-static uint64_t pol_starved(void *ctx) { (void)ctx; return atomic_exchange(&E.starved_bytes, 0); }
+static uint64_t pol_demand(void *ctx) { (void)ctx; return atomic_exchange(&E.demand_bytes, 0); }
 static uint64_t pol_now(void *ctx) { (void)ctx; return e2e_now_ms(); }
-
-static void pol_starved_mode(void *ctx, bool starved)
-{
-    ps5_balloon_gpud_starved_mode(ctx, E.starved_enabled ? starved : false);
-}
 
 static void pol_note(void *ctx, const char *what, int rc, uint64_t a, uint64_t b, const struct ps5_balloon_policy_in *in)
 {
@@ -136,21 +128,19 @@ static void pol_note(void *ctx, const char *what, int rc, uint64_t a, uint64_t b
     if (what[0] == 'q')
         return;
     atomic_fetch_add(&E.policy_targets, 1);
-    if (((struct ps5_balloon_gpud *)ctx)->starved)
-        atomic_fetch_add(&E.policy_flagged, 1);
     if (a > atomic_load(&E.target_peak_pages))
         atomic_store(&E.target_peak_pages, a);
     if (b > atomic_load(&E.kept_peak_pages))
         atomic_store(&E.kept_peak_pages, b);
     if (a > ps5_balloon_policy_pages(in->lent_bytes, in->waiting_bytes) && a > in->actual_pages)
         atomic_fetch_add(&E.over_need, 1);
-    e2e_row("policy-target", "\"rc\":%d,\"asked_pages\":%llu,\"kept_pages\":%llu,\"actual_pages\":%llu,\"target_pages\":%llu,\"lent_mib\":%llu,\"waiting_kib\":%llu,\"flagged\":%d",
+    e2e_row("policy-target", "\"rc\":%d,\"asked_pages\":%llu,\"kept_pages\":%llu,\"actual_pages\":%llu,\"target_pages\":%llu,\"lent_mib\":%llu,\"waiting_kib\":%llu",
             rc, (unsigned long long)a, (unsigned long long)b, (unsigned long long)in->actual_pages, (unsigned long long)in->target_pages,
-            (unsigned long long)(in->lent_bytes >> 20), (unsigned long long)(in->waiting_bytes >> 10), (int)((struct ps5_balloon_gpud *)ctx)->starved);
+            (unsigned long long)(in->lent_bytes >> 20), (unsigned long long)(in->waiting_bytes >> 10));
 }
 
 static bool nap_stopped(void *ctx) { (void)ctx; return atomic_load(&E.stop); }
-static uint64_t nap_pending(void *ctx) { (void)ctx; return atomic_load(&E.starved_bytes); }
+static uint64_t nap_pending(void *ctx) { (void)ctx; return atomic_load(&E.demand_bytes); }
 
 static void nap_sleep(void *ctx, unsigned ms)
 {
@@ -164,8 +154,8 @@ static void *policy_main(void *unused)
 {
     static const struct ps5_balloon_nap nap = {.stopped = nap_stopped, .pending = nap_pending, .sleep_ms = nap_sleep};
     struct ps5_balloon_io io = {
-        .ctx = &E.gpud, .query = pol_query, .set_target = pol_set_target, .lent_bytes = pol_lent, .waiting_bytes = pol_waiting, .starved_bytes = pol_starved,
-        .now_ms = pol_now, .note = pol_note, .starved = pol_starved_mode,
+        .ctx = &E.gpud, .query = pol_query, .set_target = pol_set_target, .lent_bytes = pol_lent, .waiting_bytes = pol_waiting, .demand_bytes = pol_demand,
+        .now_ms = pol_now, .note = pol_note,
     };
     struct ps5_balloon_policy policy;
     int last_rc = 1;
@@ -259,7 +249,7 @@ static bool wait_runs(void *ctx, uint64_t *stretch) { (void)ctx; (void)stretch; 
 static uint64_t wait_lent(void *ctx) { (void)ctx; return atomic_load(&E.lent_bytes); }
 static uint64_t wait_now(void *ctx) { (void)ctx; return e2e_now_ms(); }
 static void wait_sleep(void *ctx, unsigned us) { struct timespec ts = {us / 1000000, (long)(us % 1000000) * 1000L}; (void)ctx; nanosleep(&ts, NULL); }
-static void wait_demand(void *ctx, uint64_t bytes) { (void)ctx; atomic_fetch_add(&E.waiting_bytes, bytes); atomic_fetch_add(&E.starved_bytes, bytes); }
+static void wait_demand(void *ctx, uint64_t bytes) { (void)ctx; atomic_fetch_add(&E.waiting_bytes, bytes); atomic_fetch_add(&E.demand_bytes, bytes); }
 static void wait_settle(void *ctx, uint64_t bytes) { (void)ctx; atomic_fetch_sub(&E.waiting_bytes, bytes); }
 static void wait_lock(void *ctx) { (void)ctx; pthread_mutex_lock(&E.take_lock); }
 static void wait_unlock(void *ctx) { (void)ctx; pthread_mutex_unlock(&E.take_lock); }
@@ -312,7 +302,7 @@ static bool fb_balloon(void *ctx, bool wait)
     atomic_fetch_add(&E.lent_bytes, (uint64_t)taken * PS5_BALLOON_GROUP_BYTES);
     wait_unlock(NULL);
     if (rc && taken < need)
-        atomic_fetch_add(&E.starved_bytes, (uint64_t)(need - taken) * PS5_BALLOON_GROUP_BYTES);
+        atomic_fetch_add(&E.demand_bytes, (uint64_t)(need - taken) * PS5_BALLOON_GROUP_BYTES);
     if (!rc)
         rc = ps5_balloon_map_many(&BALLOON_OPS, bo->groups, bo->count);
     if (rc) {
@@ -408,6 +398,123 @@ static uint64_t wait_returned(uint64_t limit_ms, uint64_t *held_pages)
     }
 }
 
+/* ---- `trace=1`: a game's GPU allocations shaped on the pf276 SotTR console run: a load that ramps to the peak with mostly small buffers and a few large ones, frames' worth of churn, a level change
+ * (two thirds freed, then loaded again) and exit.  Single-threaded and seeded, so every run makes the same requests. ------------------------------------------------------------------------ */
+#define TRACE_SLOTS 512u
+#define TRACE_CHURN 1500u
+
+static struct {
+    struct e2e_bo bo[TRACE_SLOTS];
+    uint32_t latency_ms[8192];
+    uint64_t live, served, failed;
+    uint32_t seed;
+} T;
+
+static uint32_t trace_random(uint32_t n)
+{
+    T.seed = T.seed * 1103515245u + 12345u;
+    return (T.seed >> 16) % n;
+}
+
+/* One allocation into a free slot, never past `peak`: false when the live set is full. */
+static bool trace_alloc(uint64_t peak)
+{
+    static const uint16_t mib[] = {4, 4, 4, 4, 8, 8, 8, 16, 16, 32, 32, 64, 128};
+    const uint64_t bytes = (uint64_t)mib[trace_random(sizeof(mib) / sizeof(mib[0]))] << 20;
+    struct e2e_bo *bo = NULL;
+
+    if (T.live + bytes > peak)
+        return false;
+    for (unsigned i = 0; i < TRACE_SLOTS && !bo; i++)
+        if (!T.bo[i].bytes)
+            bo = &T.bo[i];
+    if (!bo)
+        return false;
+    if (!bo_alloc(bo, bytes)) {
+        T.failed++;
+        e2e_row("bo", "\"placed\":false,\"mib\":%llu,\"live_mib\":%llu", (unsigned long long)(bytes >> 20), (unsigned long long)(T.live >> 20));
+        bo->bytes = 0;
+        return false;
+    }
+    if (!bo->pool && T.served < sizeof(T.latency_ms) / sizeof(T.latency_ms[0]))
+        T.latency_ms[T.served++] = (uint32_t)bo->served_ms;
+    T.live += bytes;
+    return true;
+}
+
+static void trace_free(struct e2e_bo *bo)
+{
+    if (!bo->bytes)
+        return;
+    bo_free(bo);
+    T.live -= bo->bytes;
+    bo->bytes = 0;
+}
+
+static void trace_free_to(uint64_t bytes)
+{
+    while (T.live > bytes)
+        trace_free(&T.bo[trace_random(TRACE_SLOTS)]);
+}
+
+static void trace_load(uint64_t peak)
+{
+    for (unsigned misses = 0; misses < 64;)
+        misses = trace_alloc(peak) ? 0 : misses + 1;
+}
+
+static uint64_t swapped_out_pages(void)
+{
+    char line[128];
+    uint64_t pages = 0;
+    FILE *f = fopen("/proc/vmstat", "r");
+
+    while (f && fgets(line, sizeof(line), f))
+        if (!strncmp(line, "pswpout ", 8))
+            pages = strtoull(line + 8, NULL, 10);
+    if (f)
+        fclose(f);
+    return pages;
+}
+
+static int latency_order(const void *a, const void *b)
+{
+    return (int)*(const uint32_t *)a - (int)*(const uint32_t *)b;
+}
+
+static void trace_run(uint64_t peak)
+{
+    const uint64_t swap0 = swapped_out_pages();
+    uint64_t level_ms, level_held = 0, return_ms, after_held = 0, swapped;
+
+    T.seed = 276;
+    trace_load(peak);
+    for (unsigned i = 0; i < TRACE_CHURN; i++) {
+        const struct timespec frame = {0, 4 * 1000000L};
+
+        trace_free(&T.bo[trace_random(TRACE_SLOTS)]);
+        (void)trace_alloc(peak);
+        (void)trace_alloc(peak);
+        nanosleep(&frame, NULL);
+    }
+    trace_free_to(peak / 3);
+    level_ms = wait_returned(60000, &level_held);
+    trace_load(peak);
+    trace_free_to(0);
+    return_ms = wait_returned(60000, &after_held);
+    swapped = swapped_out_pages() - swap0;
+    atomic_store(&E.stop, true);
+    qsort(T.latency_ms, T.served, sizeof(T.latency_ms[0]), latency_order);
+    e2e_row("summary",
+            "\"peak_mib\":%llu,\"from_balloon\":%llu,\"failed\":%llu,\"p50_ms\":%u,\"p99_ms\":%u,\"max_ms\":%u,\"swapped_out_mib\":%llu,\"level_return_ms\":%llu,\"level_held_mib\":%llu,"
+            "\"returned\":%d,\"return_ms\":%llu,\"held_after_mib\":%llu,\"over_need\":%llu,\"ctl_errors\":%llu",
+            (unsigned long long)(peak >> 20), (unsigned long long)T.served, (unsigned long long)T.failed, T.served ? T.latency_ms[T.served / 2] : 0,
+            T.served ? T.latency_ms[T.served * 99 / 100] : 0, T.served ? T.latency_ms[T.served - 1] : 0, (unsigned long long)(swapped * 4096u >> 20),
+            (unsigned long long)level_ms, (unsigned long long)(level_held * 4096u >> 20), (int)(atomic_load(&E.lent_bytes) == 0 && atomic_load(&E.mapped_bytes) == 0),
+            (unsigned long long)return_ms, (unsigned long long)(after_held * 4096u >> 20), (unsigned long long)atomic_load(&E.over_need),
+            (unsigned long long)atomic_load(&E.ctl_errors));
+}
+
 static uint64_t arg_u64(int argc, char **argv, const char *key, uint64_t fallback)
 {
     const size_t n = strlen(key);
@@ -434,7 +541,6 @@ int balloon_gpu_e2e(int argc, char **argv, e2e_ctl_fn ctl)
     pthread_mutex_init(&E.take_lock, NULL);
     E.ctl = ctl;
     E.gpud.ctl = e2e_ctl;
-    E.starved_enabled = (unsigned)arg_u64(argc, argv, "starved", 1);
     E.pool_free = pool_mib << 20;
     E.wait_ms = limit_ms < RADV_PS5_BALLOON_WAIT_MAX_MS ? limit_ms : RADV_PS5_BALLOON_WAIT_MAX_MS;   /* what the winsys waits at most */
     list = calloc(bos, sizeof(*list));
@@ -444,6 +550,12 @@ int balloon_gpu_e2e(int argc, char **argv, e2e_ctl_fn ctl)
     E.bos = bos;
     E.bo_bytes = bo_mib << 20;
     pthread_create(&policy, NULL, policy_main, NULL);
+    if (arg_u64(argc, argv, "trace", 0)) {
+        trace_run(arg_u64(argc, argv, "peak_mib", 1024) << 20);
+        pthread_join(policy, NULL);
+        free(list);
+        return 0;
+    }
     E.t0 = e2e_now_ms();
     for (uint64_t i = 0; i < threads; i++)
         pthread_create(&game[i], NULL, game_main, NULL);
@@ -483,12 +595,11 @@ int balloon_gpu_e2e(int argc, char **argv, e2e_ctl_fn ctl)
     atomic_store(&E.stop, true);
     pthread_join(policy, NULL);
     e2e_row("summary",
-            "\"bos\":%llu,\"placed\":%llu,\"failed\":%llu,\"from_pool\":%llu,\"from_balloon\":%llu,\"max_balloon_serve_ms\":%llu,\"limit_ms\":%llu,\"returned\":%d,\"starved_enabled\":%u,"
-            "\"policy_targets\":%llu,\"policy_flagged\":%llu,\"target_peak_mib\":%llu,\"kept_peak_mib\":%llu,\"ctl_errors\":%llu,\"map_calls\":%llu,\"total_ms\":%llu,"
+            "\"bos\":%llu,\"placed\":%llu,\"failed\":%llu,\"from_pool\":%llu,\"from_balloon\":%llu,\"max_balloon_serve_ms\":%llu,\"limit_ms\":%llu,\"returned\":%d,"
+            "\"policy_targets\":%llu,\"target_peak_mib\":%llu,\"kept_peak_mib\":%llu,\"ctl_errors\":%llu,\"map_calls\":%llu,\"total_ms\":%llu,"
             "\"over_need\":%llu,\"partial_lent_mib\":%llu,\"partial_held_mib\":%llu,\"partial_return_ms\":%llu,\"held_after_mib\":%llu,\"return_ms\":%llu",
             (unsigned long long)bos, (unsigned long long)placed, (unsigned long long)failed, (unsigned long long)from_pool, (unsigned long long)from_balloon,
-            (unsigned long long)max_ms, (unsigned long long)limit_ms, (int)returned, E.starved_enabled, (unsigned long long)atomic_load(&E.policy_targets),
-            (unsigned long long)atomic_load(&E.policy_flagged), (unsigned long long)(atomic_load(&E.target_peak_pages) * 4096u >> 20),
+            (unsigned long long)max_ms, (unsigned long long)limit_ms, (int)returned, (unsigned long long)atomic_load(&E.policy_targets),(unsigned long long)(atomic_load(&E.target_peak_pages) * 4096u >> 20),
             (unsigned long long)(atomic_load(&E.kept_peak_pages) * 4096u >> 20), (unsigned long long)atomic_load(&E.ctl_errors),
             (unsigned long long)atomic_load(&E.mapped_calls), (unsigned long long)(e2e_now_ms() - E.t0), (unsigned long long)atomic_load(&E.over_need),
             (unsigned long long)partial_lent_mib, (unsigned long long)(partial_held * 4096u >> 20), (unsigned long long)partial_ms,

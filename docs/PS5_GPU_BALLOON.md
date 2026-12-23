@@ -71,8 +71,9 @@ a `lent` flag and an epoch.
     header for what the movable / singles changes did and did not change there.
   * **The arbiter** (2026-12-23): guest RAM and GPU memory are one memory and Linux owns it, so the core keeps whatever gpud asks, up to **60 %** of guest RAM (2 GB of VRAM on a 12 GiB console is a ~8.5 GiB guest
     giving the GPU ~3.9 GiB; 512 MiB of VRAM needs 54 %), unless the guest is in **distress**: an OOM kill, MemAvailable under 128 MiB or 3 % of MemTotal, swap-ins from disk at 256 pages/s (zram decompressions are not
-    counted), or page-cache refaults at 2048 pages/s, the rates taken over at least 1 s.  In distress and for 5 s after, everything not on loan goes back, no raise is accepted and QUERY reports no room (console, pf276 SotTR:
-    a 2.8 GiB guest reading 500-3000 pages/s back from swap was still being taken from).  There is nothing else: no starved flag (still accepted on TARGET, without effect), no raise guard, soft tier, AIMD ceiling,
+    counted), page-cache refaults at 2048 pages/s (the rates taken over at least 1 s), or time lost: PSI "memory full" at 25 % over the last 10 s (the driver's statistic 19).  With the console's own pool under 900
+    pages (host op `host_pool_pages`) nothing new is inflated or lent: a pool in `vm_wait` freezes the console, and every loan costs it map entries.  In distress and for 5 s after, everything not on loan goes back, no raise is accepted and QUERY reports no room (console, pf276 SotTR:
+    a 2.8 GiB guest reading 500-3000 pages/s back from swap was still being taken from).  There is nothing else: no starved flag, no raise guard, soft tier, AIMD ceiling,
     hold back-off or give-up on a slow inflation; the guest's headroom is the driver's.
   * A shrink is clamped to the pages on loan.  RADV's allocator never sets the target.
 

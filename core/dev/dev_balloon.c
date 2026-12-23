@@ -20,6 +20,7 @@ extern int lkl_printf(const char *fmt, ...);
 #define BALLOON_S_AVAIL       6u
 #define BALLOON_S_OOM_KILL   10u
 #define BALLOON_S_REFAULT    16u  /* vendor (kernel/drivers/virtio/virtio_balloon.c): page-cache refaults, a page count */
+#define BALLOON_S_PSI_FULL   19u /* vendor: PSI memory "full" avg10, hundredths of a percent */
 #define BALLOON_S_DISK_SWAPIN 18u /* vendor: bytes swapped in from a swap disk or file (a driver without it: BALLOON_S_SWAP_IN, which counts zram's decompressions too) */
 /* The headroom the guest driver keeps while it inflates (kernel/drivers/virtio/virtio_balloon.c LKL_GTT_FLOOR_*): MemAvailable never goes under the larger of 384 MiB and 10 % of MemTotal, and free swap
  * never under it either.  The driver enforces it (it reclaims to get back above it, and takes nothing it cannot take above it); the core only uses it to say how much more the guest can give (QUERY's
@@ -31,7 +32,12 @@ extern int lkl_printf(const char *fmt, ...);
  * guest is in distress.  The guest's headroom is the driver's business (it never takes MemAvailable under its floor, and reclaims to get back above it).  Distress is
  * the guest losing a process (an OOM kill), MemAvailable under BALLOON_AVAIL_MIN (something is taking memory faster than reclaim gives it back), or the guest waiting on
  * its disk for its own pages: swap-ins from disk at BALLOON_THRASH_PAGES_S, or page-cache refaults at BALLOON_REFAULT_PAGES_S, over at least
- * BALLOON_THRASH_WINDOW_MS.  In distress, and for BALLOON_THRASH_HOLD_MS after, everything that is not on loan goes back and no raise is accepted. */
+ * BALLOON_THRASH_WINDOW_MS, or time lost: every task stalled on memory for BALLOON_PSI_FULL of the last 10 s.  In distress, and for BALLOON_THRASH_HOLD_MS after,
+ * everything that is not on loan goes back and no raise is accepted.
+ * The other side of the ledger is the console's own pool (host op host_pool_pages): every loan costs the host kernel map entries, and a host pool under
+ * BALLOON_POOL_MIN_PAGES puts every call into vm_wait (the console freezes).  Below it nothing new is inflated or lent; returning guest pages would free none of it. */
+#define BALLOON_PSI_FULL         2500u    /* 25 %, in hundredths; the balloon's own reclaim on an idle guest stays under it */
+#define BALLOON_POOL_MIN_PAGES   900      /* the PS5 kernel's v_free_min is 899 pages */
 #define BALLOON_MAX_PCT          60u      /* 2 GiB of VRAM on a 12 GiB console is a guest of ~8.5 GiB that gives the GPU ~3.9 GiB (46 %); the movable zone is this large (boot.c) */
 #define BALLOON_AVAIL_PCT        3u
 #define BALLOON_AVAIL_MIN_BYTES  (128ull << 20)
@@ -198,10 +204,20 @@ static int balloon_distressed(const struct dev_balloon *b)
     return b->distress_until_ns != 0 && dev_ops->time != NULL && dev_ops->time() < b->distress_until_ns;
 }
 
+static int balloon_host_pool_low(void)
+{
+    long pages;
+
+    if (dev_ops->host_pool_pages == NULL)
+        return 0;
+    pages = dev_ops->host_pool_pages();
+    return pages >= 0 && pages < BALLOON_POOL_MIN_PAGES;
+}
+
 /* A new snapshot: judge the guest, and take back everything not on loan if it is in distress. */
 static void balloon_judge_locked(struct dev_balloon *b)
 {
-    u64 avail, total, oom = 0, swapin = 0, refault = 0, min_avail, now, dt;
+    u64 avail, total, oom = 0, swapin = 0, refault = 0, stalled = 0, min_avail, now, dt;
     int distress = 0;
 
     if (dev_ops->time == NULL || !balloon_stat_get(b, BALLOON_S_MEMTOT, &total) || !balloon_stat_get(b, BALLOON_S_AVAIL, &avail))
@@ -216,6 +232,8 @@ static void balloon_judge_locked(struct dev_balloon *b)
     if (min_avail < BALLOON_AVAIL_MIN_BYTES)
         min_avail = BALLOON_AVAIL_MIN_BYTES;
     distress |= avail < min_avail;
+    (void)balloon_stat_get(b, BALLOON_S_PSI_FULL, &stalled);
+    distress |= stalled >= BALLOON_PSI_FULL;
     (void)balloon_stat_get(b, BALLOON_S_SWAP_IN, &swapin);
     (void)balloon_stat_get(b, BALLOON_S_DISK_SWAPIN, &swapin);      /* the disk's share where the driver tells it apart (zram's swap-ins are no disk wait) */
     (void)balloon_stat_get(b, BALLOON_S_REFAULT, &refault);
@@ -257,7 +275,7 @@ static u64 balloon_room_locked(const struct dev_balloon *b)
     if (floor < BALLOON_GTT_FLOOR_MIN_BYTES)
         floor = BALLOON_GTT_FLOOR_MIN_BYTES;
     room = (avail > floor ? avail - floor : 0) / 4096u;
-    if (balloon_distressed(b) || cap <= actual)
+    if (balloon_distressed(b) || balloon_host_pool_low() || cap <= actual)
         return 0;
     return room < cap - actual ? room : cap - actual;
 }
@@ -493,20 +511,23 @@ int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
         e = LKL_ENXIO;
     } else switch (a->cmd) {
     case LKL_BALLOON_TARGET: {
-        /* The GPU asks; a shrink never goes under the pages on loan (the owner's floor), and a guest in distress gives nothing more (balloon_judge_locked). */
+        /* The GPU asks; a shrink never goes under the pages on loan (the owner's floor), a guest in distress gives nothing more (balloon_judge_locked), and a console
+         * short of its own pages grows nothing. */
         const u64 cap = b->ram_frames * BALLOON_MAX_PCT / 100u;
         const u64 floor = b->owner.floor != NULL ? b->owner.floor(b->owner.ctx) : 0;
         u64 want = a->target_pages < cap ? a->target_pages : cap;
 
         if (balloon_distressed(b) || want < floor)
             want = floor;
+        else if (balloon_host_pool_low() && want > __atomic_load_n(&b->config[0], __ATOMIC_ACQUIRE))
+            want = __atomic_load_n(&b->config[0], __ATOMIC_ACQUIRE) > floor ? __atomic_load_n(&b->config[0], __ATOMIC_ACQUIRE) : floor;
         balloon_set_target_locked(b, (u32)want);
         balloon_signal(b);        /* the worker's wait depends on the target: an idle balloon sleeps a minute, a raised one ticks */
         break;
     }
     case LKL_BALLOON_GET:
-        e = b->owner.get(b->owner.ctx, a->guest_off, &a->guest_off,
-                         &a->epoch, &a->sdk_offset, &a->pa);
+        e = balloon_host_pool_low() ? LKL_EBUSY : b->owner.get(b->owner.ctx, a->guest_off, &a->guest_off,
+                                                               &a->epoch, &a->sdk_offset, &a->pa);
         break;
     case LKL_BALLOON_PUT:
         e = b->owner.put(b->owner.ctx, a->guest_off, a->epoch);
@@ -518,7 +539,7 @@ int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
             e = LKL_EINVAL;
             break;
         }
-        e = b->owner.get_run(b->owner.ctx, groups, &a->guest_off, &a->epoch, &a->sdk_offset, &a->pa);
+        e = balloon_host_pool_low() ? LKL_EBUSY : b->owner.get_run(b->owner.ctx, groups, &a->guest_off, &a->epoch, &a->sdk_offset, &a->pa);
         run_groups = e == 0 ? groups : 0;
         break;
     }

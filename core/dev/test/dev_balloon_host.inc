@@ -601,8 +601,26 @@ static void r_setup(struct drv *d)
 
 
 /* ---- a thrashing guest: the GPU gets nothing more and everything not on loan goes back, starved or not ------------------------------------------------------- */
-static int s_target(struct drv *d, uint64_t want, uint32_t flags, uint32_t *effective);
 /* ---- the arbiter: what gpud asks is kept unless the guest is in distress ----------------------------------------------------------------------------------- */
+static long b_pool_pages = -1;
+static long b_host_pool_pages(void) { return b_pool_pages; }
+/* A snapshot with PSI "memory full" (hundredths of a percent). */
+static void g_stats_psi(struct drv *d, int *posted, uint64_t full)
+{
+    uint8_t *s = arena_alloc(30);
+    const uint16_t tags[3] = { 5, 6, 19 };
+    const uint64_t vals[3] = { 4 * GIB, 3 * GIB, full };
+    void *v[1] = { s };
+    uint32_t len[1] = { 30 };
+
+    for (int i = 0; i < 3; i++) {
+        memcpy(s + i * 10, &tags[i], 2);
+        memcpy(s + i * 10 + 2, &vals[i], 8);
+    }
+    drv_submit(d, 2, 1, v, len, 0);
+    drv_notify(d, 2);
+    (*posted)++;
+}
 static void t_balloon_arbiter(void)
 {
     struct lkl_ctl_balloon_args q = { .size = sizeof(q), .cmd = LKL_BALLOON_QUERY };
@@ -639,6 +657,39 @@ static void t_balloon_arbiter(void)
     (void)c;
     end();
 
+    /* Time lost: a quarter of the last 10 s with every task stalled on memory is distress; a tenth is not. */
+    posted = 0;
+    r_setup(&d);
+    g_stats_psi(&d, &posted, 1000);
+    CHECK(drv_wait_used(&d, 2, posted, 3000));
+    CHECK_EQ(lkl_dev_balloon_distress_events(), 0);
+    g_stats_psi(&d, &posted, 2500);
+    CHECK(g_wait_target(&d, 0, 1500));
+    CHECK_EQ(lkl_dev_balloon_distress_events(), 1);
+    end();
+
+    /* The console's own pool is short: nothing grows and nothing new is lent; what is inflated stays (deflating guest pages frees none of it). */
+    g_ops.host_pool_pages = b_host_pool_pages;
+    b_pool_pages = 100000;
+    r_setup(&d);
+    b_pool_pages = 899;
+    CHECK_EQ(p_target(&d, 1000, &eff), 0);
+    CHECK_EQ(eff, 512);
+    {
+        struct lkl_ctl_balloon_args g = { .size = sizeof(g), .cmd = LKL_BALLOON_GET, .guest_off = ~0ull };
+
+        CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &g), LKL_EBUSY);
+        b_pool_pages = 900;
+        g.guest_off = ~0ull;
+        CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &g), 0);
+        CHECK_EQ(p_target(&d, 1000, &eff), 0);
+        CHECK_EQ(eff, 1000);
+        g.cmd = LKL_BALLOON_PUT;
+        CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &g), 0);
+    }
+    end();
+    g_ops.host_pool_pages = NULL;
+
     /* QUERY with a balloon that has not ticked: the stale snapshot is not reported, and the QUERY asks the driver for a new one. */
     posted = 0;
     r_setup(&d);
@@ -667,35 +718,27 @@ static void t_balloon_thrash(void)
     r_setup(&d);                                                  /* 512 pages held */
     g_stats(&d, &posted, 4 * GIB, 2 * GIB, 0, 0, 0);
     usleep(50000);
-    CHECK_EQ(s_target(&d, 512, LKL_BALLOON_F_STARVED, &eff), 0);
+    CHECK_EQ(p_target(&d, 512, &eff), 0);
     CHECK_EQ(eff, 512);
     g_stats_disk(&d, &posted, 4 * GIB, 2 * GIB, 0, 0);
     usleep(400000);                                               /* past BALLOON_THRASH_WINDOW_MS */
     g_stats_disk(&d, &posted, 4 * GIB, 2 * GIB, 4000 * 4096, 0);  /* 4000 pages back from zram: decompressions, nobody waits on a disk */
     usleep(150000);
-    CHECK_EQ(s_target(&d, 512, LKL_BALLOON_F_STARVED, &eff), 0);
+    CHECK_EQ(p_target(&d, 512, &eff), 0);
     CHECK_EQ(eff, 512);
     usleep(400000);
     g_stats_disk(&d, &posted, 4 * GIB, 2 * GIB, 8000 * 4096, 4000 * 4096);    /* 4000 pages read back from the swap disk in under half a second */
-    CHECK(g_wait_target(&d, 0, 1500));                            /* nothing is on loan: the whole balloon goes back though the GPU is starved */
+    CHECK(g_wait_target(&d, 0, 1500));                            /* nothing is on loan: the whole balloon goes back */
     mmio_w(&d, 0x104, 0);                                         /* the driver deflated */
-    CHECK_EQ(s_target(&d, 1024, LKL_BALLOON_F_STARVED, &eff), 0);
-    CHECK_EQ(eff, 0);                                             /* and a starved raise is refused */
+    CHECK_EQ(p_target(&d, 1024, &eff), 0);
+    CHECK_EQ(eff, 0);                                             /* and a raise is refused */
     CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &q), 0);
     CHECK_EQ(q.room_pages, 0);
     usleep(900000);                                               /* past BALLOON_THRASH_HOLD_MS with no swap-in */
-    CHECK_EQ(s_target(&d, 1024, LKL_BALLOON_F_STARVED, &eff), 0);
+    CHECK_EQ(p_target(&d, 1024, &eff), 0);
     CHECK_EQ(eff, 1024);
     end();
 }
 
-static int s_target(struct drv *d, uint64_t want, uint32_t flags, uint32_t *effective)
-{
-    struct lkl_ctl_balloon_args a = { .size = sizeof(a), .cmd = LKL_BALLOON_TARGET, .flags = flags, .target_pages = want };
-    int e = lkl_dev_balloon_ctl(&g_main_td, &a);
-
-    *effective = mmio_r(d, 0x100);
-    return e;
-}
 
 
