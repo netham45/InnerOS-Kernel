@@ -21,6 +21,7 @@
 #include <linux/string.h>
 #include <linux/sysfs.h>
 #include <asm/vcpu.h>
+#include <asm/vcpu_cache.h>
 
 static void vp_cpuid(u32 leaf, u32 subleaf, u32 *a, u32 *b, u32 *c, u32 *d)
 {
@@ -142,6 +143,7 @@ struct vp_cache {
 	u32 ways;
 	u32 sets;
 	u32 size_kb;
+	u16 sharing;		/* logical CPUs that share it (CPUID leaf 4 / 0x8000001d); 0: not said */
 };
 
 static struct {
@@ -233,6 +235,7 @@ static void __init vp_cache_probe(bool amd, u32 max_ext, u32 ext1_ecx)
 		ca->parts = ((b >> 12) & 0x3ff) + 1;
 		ca->ways = (b >> 22) + 1;
 		ca->sets = c + 1;
+		ca->sharing = ((a >> 14) & 0xfff) + 1;
 		size = (u64)ca->ways * ca->parts * ca->line * ca->sets;
 		ca->size_kb = size >> 10;
 		vp.ncache++;
@@ -566,11 +569,6 @@ static const struct vp_cache *vp_leaf(struct device *dev, unsigned int *cpu)
 	return &vp.cache[v & 0xff];
 }
 
-static bool vp_cache_shared_all(const struct vp_cache *ca)
-{
-	return ca->level >= 3;
-}
-
 #define VP_CACHE_NUM(name, field) \
 static ssize_t vp_cache_##name##_show(struct device *dev, struct device_attribute *attr, char *buf) \
 { \
@@ -585,7 +583,7 @@ VP_CACHE_NUM(coherency_line_size, ca->line);
 VP_CACHE_NUM(number_of_sets, ca->sets);
 VP_CACHE_NUM(ways_of_associativity, ca->ways);
 VP_CACHE_NUM(physical_line_partition, ca->parts);
-VP_CACHE_NUM(id, vp_cache_shared_all(ca) ? 0 : cpu);
+VP_CACHE_NUM(id, lkl_vcpu_cache_id(ca->level, ca->sharing, cpu));
 
 static ssize_t vp_cache_type_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -610,7 +608,7 @@ static ssize_t vp_cache_shared_cpu_map_show(struct device *dev, struct device_at
 	unsigned int cpu;
 	const struct vp_cache *ca = vp_leaf(dev, &cpu);
 
-	return vp_emit_mask(buf, vp_cache_shared_all(ca) ? lkl_vcpu_all_mask() : 1ULL << cpu, false);
+	return vp_emit_mask(buf, lkl_vcpu_cache_mask(ca->level, ca->sharing, cpu, lkl_vcpu_count()), false);
 }
 static DEVICE_ATTR(shared_cpu_map, 0444, vp_cache_shared_cpu_map_show, NULL);
 
@@ -619,7 +617,7 @@ static ssize_t vp_cache_shared_cpu_list_show(struct device *dev, struct device_a
 	unsigned int cpu;
 	const struct vp_cache *ca = vp_leaf(dev, &cpu);
 
-	return vp_emit_mask(buf, vp_cache_shared_all(ca) ? lkl_vcpu_all_mask() : 1ULL << cpu, true);
+	return vp_emit_mask(buf, lkl_vcpu_cache_mask(ca->level, ca->sharing, cpu, lkl_vcpu_count()), true);
 }
 static DEVICE_ATTR(shared_cpu_list, 0444, vp_cache_shared_cpu_list_show, NULL);
 
