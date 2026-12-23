@@ -34,10 +34,15 @@ extern int lkl_printf(const char *fmt, ...);
  * its disk for its own pages: swap-ins from disk at BALLOON_THRASH_PAGES_S, or page-cache refaults at BALLOON_REFAULT_PAGES_S, over at least
  * BALLOON_THRASH_WINDOW_MS, or time lost: every task stalled on memory for BALLOON_PSI_FULL of the last 10 s.  In distress, and for BALLOON_THRASH_HOLD_MS after,
  * everything that is not on loan goes back and no raise is accepted.
- * The other side of the ledger is the console's own pool (host op host_pool_pages): every loan costs the host kernel map entries, and a host pool under
- * BALLOON_POOL_MIN_PAGES puts every call into vm_wait (the console freezes).  Below it nothing new is inflated or lent; returning guest pages would free none of it. */
-#define BALLOON_PSI_FULL         2500u    /* 25 %, in hundredths; the balloon's own reclaim on an idle guest stays under it */
-#define BALLOON_POOL_MIN_PAGES   900      /* the PS5 kernel's v_free_min is 899 pages */
+ * The other side of the ledger is the console's own pool (host op host_pool_headroom: free + cached - reserve): every loan costs the host kernel map entries, and at
+ * headroom 0 every call goes into vm_wait (the console freezes).  Under BALLOON_POOL_HEADROOM_PAGES nothing new is inflated or lent; returning guest pages would free
+ * none of it. */
+/* 25 % is a backstop the console has not reached (its guest samples peak at 13 % while thrashing; the swap-in and refault rates are what act there).  At 10 % the
+ * balloon's own reclaim trips it in the VM's overcommit proof (core-balloon-gpu.py), so a lower value needs that time told apart first. */
+#define BALLOON_PSI_FULL         2500u    /* 25 %, in hundredths */
+/* 694 pages over the reserve is free + cached 900, the kernel's v_free_min (899).  pf273/pf276/pf282 trail lines (2201): the rule would have refused at 0.4 / 6.8 / 0 %
+ * of them, and at 0 / 1.35 / 0 % where the pool did not then reach the reserve in the next interval. */
+#define BALLOON_POOL_HEADROOM_PAGES 694
 #define BALLOON_MAX_PCT          60u      /* 2 GiB of VRAM on a 12 GiB console is a guest of ~8.5 GiB that gives the GPU ~3.9 GiB (46 %); the movable zone is this large (boot.c) */
 #define BALLOON_AVAIL_PCT        3u
 #define BALLOON_AVAIL_MIN_BYTES  (128ull << 20)
@@ -206,12 +211,9 @@ static int balloon_distressed(const struct dev_balloon *b)
 
 static int balloon_host_pool_low(void)
 {
-    long pages;
+    long headroom;
 
-    if (dev_ops->host_pool_pages == NULL)
-        return 0;
-    pages = dev_ops->host_pool_pages();
-    return pages >= 0 && pages < BALLOON_POOL_MIN_PAGES;
+    return dev_ops->host_pool_headroom != NULL && dev_ops->host_pool_headroom(&headroom) == 0 && headroom < BALLOON_POOL_HEADROOM_PAGES;
 }
 
 /* A new snapshot: judge the guest, and take back everything not on loan if it is in distress. */

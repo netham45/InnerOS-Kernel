@@ -617,12 +617,13 @@ struct lkl_host_operations {
 	unsigned long (*host_dirty_cap)(unsigned long bytes);
 
 	/*
-	 * Free plus cached pages (16 KiB on the PS5) of the host pool whose
-	 * exhaustion puts every call into vm_wait, or -1 when the host cannot
-	 * tell.  Never sleeps.  The balloon arbiter lends nothing while it is
-	 * low (core/dev/dev_balloon.c).
+	 * Pages (16 KiB on the PS5) the host pool that runs out has above its
+	 * reserve (free + cached - reserve; at 0 every call sleeps in vm_wait,
+	 * and it goes negative).  Returns 0 and sets @pages, or nonzero when the
+	 * host cannot tell.  Never sleeps.  The balloon arbiter lends nothing
+	 * while it is low (core/dev/dev_balloon.c).
 	 */
-	long (*host_pool_pages)(void);
+	int (*host_pool_headroom)(long *pages);
 
 	/*
 	 * Bytes of XSAVE image the host's xstate ops transfer for a user thread

@@ -602,8 +602,8 @@ static void r_setup(struct drv *d)
 
 /* ---- a thrashing guest: the GPU gets nothing more and everything not on loan goes back, starved or not ------------------------------------------------------- */
 /* ---- the arbiter: what gpud asks is kept unless the guest is in distress ----------------------------------------------------------------------------------- */
-static long b_pool_pages = -1;
-static long b_host_pool_pages(void) { return b_pool_pages; }
+static long b_pool_headroom;
+static int b_host_pool_headroom(long *pages) { *pages = b_pool_headroom; return 0; }
 /* A snapshot with PSI "memory full" (hundredths of a percent). */
 static void g_stats_psi(struct drv *d, int *posted, uint64_t full)
 {
@@ -657,10 +657,10 @@ static void t_balloon_arbiter(void)
     (void)c;
     end();
 
-    /* Time lost: a quarter of the last 10 s with every task stalled on memory is distress; a tenth is not. */
+    /* Time lost: a quarter of the last 10 s with every task stalled on memory is distress; less is not. */
     posted = 0;
     r_setup(&d);
-    g_stats_psi(&d, &posted, 1000);
+    g_stats_psi(&d, &posted, 2499);
     CHECK(drv_wait_used(&d, 2, posted, 3000));
     CHECK_EQ(lkl_dev_balloon_distress_events(), 0);
     g_stats_psi(&d, &posted, 2500);
@@ -669,17 +669,17 @@ static void t_balloon_arbiter(void)
     end();
 
     /* The console's own pool is short: nothing grows and nothing new is lent; what is inflated stays (deflating guest pages frees none of it). */
-    g_ops.host_pool_pages = b_host_pool_pages;
-    b_pool_pages = 100000;
+    g_ops.host_pool_headroom = b_host_pool_headroom;
+    b_pool_headroom = 100000;
     r_setup(&d);
-    b_pool_pages = 899;
+    b_pool_headroom = 693;
     CHECK_EQ(p_target(&d, 1000, &eff), 0);
     CHECK_EQ(eff, 512);
     {
         struct lkl_ctl_balloon_args g = { .size = sizeof(g), .cmd = LKL_BALLOON_GET, .guest_off = ~0ull };
 
         CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &g), LKL_EBUSY);
-        b_pool_pages = 900;
+        b_pool_headroom = 694;
         g.guest_off = ~0ull;
         CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &g), 0);
         CHECK_EQ(p_target(&d, 1000, &eff), 0);
@@ -688,7 +688,7 @@ static void t_balloon_arbiter(void)
         CHECK_EQ(lkl_dev_balloon_ctl(&g_main_td, &g), 0);
     }
     end();
-    g_ops.host_pool_pages = NULL;
+    g_ops.host_pool_headroom = NULL;
 
     /* QUERY with a balloon that has not ticked: the stale snapshot is not reported, and the QUERY asks the driver for a new one. */
     posted = 0;

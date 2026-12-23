@@ -400,8 +400,8 @@ host_op_dirty_cap(unsigned long bytes)
     return cap;
 }
 
-long
-host_op_pool_pages(void)
+int
+host_op_pool_headroom(long *pages)
 {
     u64 now = host_op_time();
     u64 at = __atomic_load_n(&press.at, __ATOMIC_RELAXED);
@@ -412,7 +412,9 @@ host_op_pool_pages(void)
     }
     if (!__atomic_load_n(&press.known, __ATOMIC_RELAXED))
         return -1;
-    return (long)__atomic_load_n(&press.d0[0], __ATOMIC_RELAXED) + (long)__atomic_load_n(&press.d0[1], __ATOMIC_RELAXED);
+    *pages = (long)__atomic_load_n(&press.d0[0], __ATOMIC_RELAXED) + (long)__atomic_load_n(&press.d0[1], __ATOMIC_RELAXED) -
+             (long)__atomic_load_n(&press.d0[2], __ATOMIC_RELAXED);
+    return 0;
 }
 
 /* The trail line's part: the pool read now, the lowest headroom since the last line and how many limits were tightened.  0 = the host cannot tell. */
