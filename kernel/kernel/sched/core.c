@@ -180,38 +180,6 @@ static __always_inline u32 lkl_pf_wait_delta(u64 from, u64 to, u32 mask,
 	return delta < mask ? delta : mask - 1;
 }
 
-/* One block of a PF target of at least 100 us, for the core's stutter attribution (core/entry/stutter.h): always on, not only in PF windows. */
-static void lkl_stutter_wait(struct task_struct *p, const struct lkl_pf_wait *w,
-			     u64 start, u64 now)
-{
-	struct lkl_stutter_note note;
-	struct task_struct *t;
-	u64 wake;
-
-	if (now - start < 100000 || !lkl_ops->stutter_note)
-		return;
-	wake = smp_load_acquire(&w->wake);
-	if (wake < start || wake > now)
-		wake = start;			/* preempted: it was runnable all along */
-	note.block_ns = wake - start;
-	note.run_ns = now - wake;
-	note.attrs = w->attrs;
-	note.site = w->site;
-	note.object = w->object;
-	note.tid = p->pid;
-	note.waker = wake == start ? 0 : w->waker;
-	strscpy_pad(note.comm, p->comm, sizeof(note.comm));
-	memset(note.wcomm, 0, sizeof(note.wcomm));
-	if (note.waker) {
-		rcu_read_lock();
-		t = find_task_by_pid_ns(note.waker, &init_pid_ns);
-		if (t)
-			strscpy_pad(note.wcomm, t->comm, sizeof(note.wcomm));
-		rcu_read_unlock();
-	}
-	lkl_ops->stutter_note(&note);
-}
-
 void lkl_pf_wait_finish(struct task_struct *p)
 {
 	struct thread_info *ti = task_thread_info(p);
@@ -224,8 +192,6 @@ void lkl_pf_wait_finish(struct task_struct *p)
 	WRITE_ONCE(w->start, 0);
 	WRITE_ONCE(ti->pf_sched_post, 0);
 	now = lkl_pf_now_ns();
-	if (now > start)
-		lkl_stutter_wait(p, w, start, now);	/* outside PF windows too */
 	if (now < start || (!lkl_pf_on(start) && !lkl_pf_on(now)))
 		return;
 

@@ -73,31 +73,6 @@ static struct lkl_vec_sysstats sysst;           /* per-syscall timing (lkl_vec.h
 /* ---- the per-thread wait recorder (vec_wrec.h; printed by core/entry/wrec.c from the wake watchdog) ----------------------------------- */
 static struct lkl_wrec_table wrec_tab;
 
-/* The entry `kt`'s thread is inside now, from its wait record: 0 when it is in none (the fields may be torn across an entry boundary: a diagnostic).  comm is the record's copy. */
-int
-lkl_vec_inflight(const struct lkl_ktask *kt, lkl_u32 *kind, lkl_u32 *nr, lkl_u64 *a0, lkl_u64 *a1, char comm[16])
-{
-    const u32 s = __atomic_load_n(&kt->wrec_slot, __ATOMIC_RELAXED);
-    const struct lkl_wrec *w;
-    unsigned i;
-
-    if (s == 0 || s > LKL_WREC_SLOTS)
-        return 0;
-    w = &wrec_tab.slot[s - 1u];
-    if (__atomic_load_n(&w->owner, __ATOMIC_ACQUIRE) != (u64)(unsigned long)kt)
-        return 0;
-    for (i = 0; i < 16; i++)
-        comm[i] = w->comm[i];
-    comm[15] = '\0';
-    if (__atomic_load_n(&w->cur_start, __ATOMIC_ACQUIRE) == 0)
-        return 0;
-    *kind = w->cur_kind;
-    *nr = w->cur_nr;
-    *a0 = w->cur_a0;
-    *a1 = w->cur_a1;
-    return 1;
-}
-
 lkl_u32
 lkl_vec_wrec_read(lkl_u32 slot, struct lkl_wrec *out)
 {

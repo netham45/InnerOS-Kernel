@@ -64,33 +64,13 @@ static bool pf_target_comm(const char *comm)
 	return false;
 }
 
-/* A Windows game run by Wine: its comm is the executable's name, cut to TASK_COMM_LEN - 1 bytes.  Wine's and Steam's own helper processes are
- * not games.  Targets like the configured names, so that the game is profiled without being listed. */
-static bool pf_game_comm(const char *comm)
-{
-	static const char *const helpers[] = {
-		"services.exe", "plugplay.exe", "winedevice.exe", "explorer.exe", "rpcss.exe", "tabtip.exe",
-		"conhost.exe", "svchost.exe", "wineboot.exe", "start.exe", "cmd.exe", "reg.exe", "rundll32.exe",
-		"iexplore.exe", "steam.exe", "xalia.exe",
-	};
-	size_t n = strnlen(comm, TASK_COMM_LEN), i;
-
-	if (!(n > 4 && !strncasecmp(comm + n - 4, ".exe", 4)) &&
-	    !(n == TASK_COMM_LEN - 1 && !strncasecmp(comm + n - 3, ".ex", 3) && strncasecmp(comm, "gameoverlayui", 13)))
-		return false;
-	for (i = 0; i < ARRAY_SIZE(helpers); i++)
-		if (!strcasecmp(comm, helpers[i]))
-			return false;
-	return true;
-}
-
 void lkl_pf_target_comm_changed(struct task_struct *task)
 {
 	u32 tgid = task->tgid;
 
 	if (task->group_leader != task || !tgid || tgid >= PID_MAX_LIMIT)
 		return;
-	if (pf_target_comm(task->comm) || pf_game_comm(task->comm))
+	if (pf_target_comm(task->comm))
 		set_bit(tgid, pf_target_groups);
 	else
 		clear_bit(tgid, pf_target_groups);

@@ -76,9 +76,6 @@ static void ww_runq(lkl_u64 tsc_unused);
 
 static const char *const ww_kind[] = { "?", "word_lost", "timer_late", "mutex_lost", "sem_owed", "sem_granted", "sleeper" };
 /* The stranded-endpoint watch (core/entry/eptwatch.c) runs and stops with this watchdog; weak so a host test of this file links without it. */
-/* The stutter attribution (stutter_run.c, LKL_PF builds) runs beside this watchdog. */
-extern int lkl_core_stutter_start(void) __attribute__((weak));
-extern int lkl_core_stutter_stop(void) __attribute__((weak));
 extern int lkl_core_ept_watch_start(void) __attribute__((weak));
 extern int lkl_core_ept_watch_stop(void) __attribute__((weak));
 /* V1 (dev/dev_virtio.c): weak so a host test of this file links without the device layer. */
@@ -288,8 +285,6 @@ lkl_core_wake_watch_start(void)
     ww.tid = OPS->thread_create(ww_thread, (void *)0);
     if (ww.tid != 0 && lkl_core_ept_watch_start != 0)
         (void)lkl_core_ept_watch_start();       /* a diagnostic: its failure never fails BOOT */
-    if (ww.tid != 0 && lkl_core_stutter_start != 0)
-        (void)lkl_core_stutter_start();         /* the same */
     return ww.tid == 0 ? LKL_ENOMEM : 0;
 }
 
@@ -300,8 +295,6 @@ lkl_core_wake_watch_stop(void)
     if (ww.tid == 0)
         return 0;
     if (lkl_core_ept_watch_stop != 0 && lkl_core_ept_watch_stop() != 0)
-        return LKL_EBUSY;
-    if (lkl_core_stutter_stop != 0 && lkl_core_stutter_stop() != 0)
         return LKL_EBUSY;
     __atomic_store_n(&ww.stop, 1, __ATOMIC_RELEASE);
     lkl_host_wake(&ww.stop);

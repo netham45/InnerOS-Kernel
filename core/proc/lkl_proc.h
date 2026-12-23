@@ -172,16 +172,6 @@ struct lkl_proc_pf_sample_stats {
 };
 void lkl_proc_pf_sample_stats(struct lkl_proc_pf_sample_stats *out);
 
-/* One target thread for the stutter sampler. */
-enum { LKL_STUTTER_IN_LINUX = 0, LKL_STUTTER_RUNNING, LKL_STUTTER_QUEUED, LKL_STUTTER_OFF };
-struct lkl_stutter_thread {
-    lkl_u64 a0, a1;                     /* the entry's first two arguments (in_entry) */
-    lkl_u64 rip;                        /* the user instruction pointer of a thread that is running or queued in user mode (its last kernel entry's frame: an interrupt's at most a tick old), 0 = none */
-    lkl_u32 tid, tgid, state, cpu, kind, nr, in_entry;
-    char comm[16];
-};
-void lkl_proc_stutter_sample(void (*fn)(void *ctx, const struct lkl_stutter_thread *t), void *ctx);
-
 /* LKL_CORE_TEST only: detach the vmproj of the process with this Linux tgid from its Linux mm (needs the CPU lease: call inside a guarded entry).  Returns the
  * number detached.  Reproduces the state a failed native exec leaves behind. */
 int lkl_proc_test_unproject(lkl_s32 linux_tgid);
