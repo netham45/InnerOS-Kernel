@@ -29,6 +29,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/vfs.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -293,6 +294,121 @@ static int frag(unsigned percent, unsigned seconds)
     return 0;
 }
 
+/* Hours of allocator use compressed: for SECONDS, anonymous allocations of 4 KiB to 1 MiB (most of them single pages) made and freed at random around LIVE_PERCENT of RAM, small files made and removed under DIR
+ * (kernel slab between them) and short-lived processes.  Every page carries its owner's tag, checked when the block goes (compaction moves pages under us).  Then the live set stays where it fell for HOLD
+ * seconds: the guest as fragmented as the churn left it, for the host to lend from. */
+#define CHURN_SLOTS 262144u
+static int churn(unsigned seconds, unsigned live_percent, unsigned hold, const char *dir)
+{
+    static struct { uint8_t *at; uint32_t pages, tag; } slot[CHURN_SLOTS];
+    uint64_t total, freekb, avail, live = 0, target, ops = 0, corrupt = 0, rng = 0x9e3779b97f4a7c15ull, files = 0;
+    double t0, last;
+    char path[256];
+
+    meminfo(&total, &freekb, &avail);
+    target = total / 4 * live_percent / 100;                 /* 4 KiB pages */
+    t0 = last = now_s();
+    while (now_s() - t0 < (double)seconds) {
+        uint32_t i, p;
+
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        i = (uint32_t)(rng >> 16) % CHURN_SLOTS;
+        if (slot[i].at) {
+            for (p = 0; p < slot[i].pages; p++)
+                corrupt += *(uint32_t *)(slot[i].at + (size_t)p * 4096) != slot[i].tag + p;
+            munmap(slot[i].at, (size_t)slot[i].pages * 4096);
+            live -= slot[i].pages;
+            slot[i].at = NULL;
+        } else if (live < target) {
+            const uint32_t pages = (rng & 7) < 5 ? 1u : 1u << ((rng >> 40) % 9);
+            void *m = mmap(NULL, (size_t)pages * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+            if (m != MAP_FAILED) {
+                slot[i].at = m;
+                slot[i].pages = pages;
+                slot[i].tag = (uint32_t)rng;
+                live += pages;
+                for (p = 0; p < pages; p++)
+                    *(uint32_t *)(slot[i].at + (size_t)p * 4096) = slot[i].tag + p;
+            }
+        }
+        if ((++ops & 1023) == 0) {                            /* kernel objects between the pages: dentries, inodes, small page cache; half stay */
+            unsigned k;
+
+            for (k = 0; k < 16; k++, files++) {
+                int fd;
+
+                snprintf(path, sizeof(path), "%s/churn.%llu", dir, (unsigned long long)(files % 8192));
+                fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                if (fd >= 0) {
+                    if (write(fd, path, sizeof(path)) < 0)
+                        corrupt++;
+                    close(fd);
+                }
+                if (files & 1)
+                    unlink(path);
+            }
+        }
+        if ((ops & 16383) == 0) {
+            const pid_t child = fork();
+
+            if (child == 0)
+                _exit(0);
+            if (child > 0)
+                waitpid(child, NULL, 0);
+        }
+        if ((ops & 4095) == 0 && now_s() - last >= 10.0) {
+            last = now_s();
+            meminfo(&total, &freekb, &avail);
+            printf("{\"fixture\":\"balloon_probe\",\"event\":\"churn\",\"t\":%.0f,\"ops\":%llu,\"live_mib\":%llu,\"memfree_mib\":%llu,\"corrupt_words\":%llu,\"compact_success\":%llu,\"migrated\":%llu}\n",
+                   last - t0, (unsigned long long)ops, (unsigned long long)(live >> 8), (unsigned long long)(freekb / 1024), (unsigned long long)corrupt,
+                   (unsigned long long)vmstat("compact_success"), (unsigned long long)vmstat("pgmigrate_success"));
+            fflush(stdout);
+        }
+    }
+    /* Leave it at its worst: fill what is left with single pages, then give back every second block at random, so that free memory is small holes between pages in use. */
+    meminfo(&total, &freekb, &avail);
+    for (uint32_t i = 0; i < CHURN_SLOTS && avail > total / 6; i++) {
+        void *m;
+
+        if (slot[i].at)
+            continue;
+        m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED)
+            break;
+        slot[i].at = m;
+        slot[i].pages = 1;
+        slot[i].tag = i;
+        *(uint32_t *)m = i;
+        live++;
+        if ((i & 4095) == 0)
+            meminfo(&total, &freekb, &avail);
+    }
+    for (uint32_t i = 0; i < CHURN_SLOTS; i++) {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        if (!slot[i].at || !(rng & 1))
+            continue;
+        for (uint32_t p = 0; p < slot[i].pages; p++)
+            corrupt += *(uint32_t *)(slot[i].at + (size_t)p * 4096) != slot[i].tag + p;
+        munmap(slot[i].at, (size_t)slot[i].pages * 4096);
+        live -= slot[i].pages;
+        slot[i].at = NULL;
+    }
+    meminfo(&total, &freekb, &avail);
+    printf("{\"fixture\":\"balloon_probe\",\"event\":\"churn_ready\",\"ops\":%llu,\"live_mib\":%llu,\"memfree_mib\":%llu}\n", (unsigned long long)ops, (unsigned long long)(live >> 8), (unsigned long long)(freekb / 1024));
+    fflush(stdout);
+    t0 = now_s();
+    while (now_s() - t0 < (double)hold)
+        usleep(100000);
+    for (uint32_t i = 0; i < CHURN_SLOTS; i++)
+        for (uint32_t p = 0; slot[i].at && p < slot[i].pages; p++)
+            corrupt += *(uint32_t *)(slot[i].at + (size_t)p * 4096) != slot[i].tag + p;
+    printf("{\"fixture\":\"balloon_probe\",\"event\":\"done\",\"ok\":%s,\"corrupt_words\":%llu,\"compact_success\":%llu,\"compact_fail\":%llu,\"migrated\":%llu}\n", corrupt ? "false" : "true",
+           (unsigned long long)corrupt, (unsigned long long)vmstat("compact_success"), (unsigned long long)vmstat("compact_fail"), (unsigned long long)vmstat("pgmigrate_success"));
+    fflush(stdout);
+    return corrupt ? 1 : 0;
+}
+
 static int refault(unsigned seconds, uint64_t mib, const char *path)
 {
     static char buf[CHUNK];
@@ -356,6 +472,8 @@ int main(int argc, char **argv)
         return swap_on(argv[2]);
     if (argc >= 4 && strcmp(argv[1], "frag") == 0)
         return frag((unsigned)strtoul(argv[2], NULL, 0), (unsigned)strtoul(argv[3], NULL, 0));
+    if (argc >= 5 && strcmp(argv[1], "churn") == 0)
+        return churn((unsigned)strtoul(argv[2], NULL, 0), (unsigned)strtoul(argv[3], NULL, 0), (unsigned)strtoul(argv[4], NULL, 0), argc >= 6 ? argv[5] : "/mnt/fixtures");
     if (argc >= 4 && strcmp(argv[1], "refault") == 0)
         return refault((unsigned)strtoul(argv[2], NULL, 0), strtoull(argv[3], NULL, 0), argc >= 5 ? argv[4] : "/mnt/fixtures/balloon-refault.dat");
     fprintf(stderr, "usage: balloon_probe info | hog SECONDS LEAVE_MIB [DELAY_S [cold]] | swapon DISK | frag PERCENT SECONDS | refault SECONDS MIB [PATH]\n");

@@ -1467,7 +1467,9 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     cmdline[n++] = 'K'; cmdline[n++] = ' ';
     {
         /* A guest that lends memory to the GPU (virtio-balloon) lends whole 2 MiB blocks of a movable zone, as large as the most the balloon may hold (dev_balloon.c
-         * BALLOON_MAX_PCT_STARVED): everything else in that zone can be moved, so a block can still be made after hours of use. */
+         * BALLOON_MAX_PCT_STARVED): everything else in that zone can be moved, so a block can still be made after hours of use.  The kernel's own memory cannot live in
+         * that zone, so at least 1 GiB stays outside it: in the pf276 SotTR session a 2.8 GiB guest peaked at 265 MiB of slab, kernel stacks, page tables, vmalloc and
+         * per-CPU memory, and about 0.4 GiB of everything off the LRU lists. */
         int lends = 0;
 #if LKL_TARGET_RAM_DONATION
         lends = ps5_ram_balloon_available();
@@ -1483,7 +1485,9 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
 
             lkl_copy(cmdline + n, mc, sizeof(mc) - 1);
             n += sizeof(mc) - 1;
-            n += put_u64(cmdline + n, bargs.ram_bytes / 1024 * 3 / 5);
+            const lkl_u64 most = bargs.ram_bytes / 5 * 3, outside = bargs.ram_bytes > (1ull << 30) ? bargs.ram_bytes - (1ull << 30) : 0;
+
+            n += put_u64(cmdline + n, (most < outside ? most : outside) / 1024);
             cmdline[n++] = 'K'; cmdline[n++] = ' ';
         }
     }

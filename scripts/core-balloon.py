@@ -227,6 +227,32 @@ def boot1(q):
         q.balloon_rows('bl-pressure-release', 'target', '0')
     q.gate('bl-pressure', pressure)
 
+    def churn():
+        """Lending after long use: the guest churns for --churn-seconds with 55 % of its RAM live, then lends in whole 2 MiB blocks, several times over.  The ask (half of RAM) is met, or the guest is down to its
+        headroom (room under two blocks): memory left above the floor that could not be lent would be fragmentation."""
+        seconds = q.args.churn_seconds
+        pid, mark = q.probe('churn', 'churn', str(seconds), '55', '150', wait=False)
+        time.sleep(seconds + 5)
+        pages = ram * 256 // 2                               # half of RAM, 4 KiB pages
+        for cycle in range(3):
+            q.balloon_rows(f'bl-churn-target-{cycle}', 'target', str(pages), 'starved')
+            rows = q.balloon_rows(f'bl-churn-inflated-{cycle}', 'wait-actual-ge', str(pages), '40000', required=False)
+            now = q.balloon_rows(f'bl-churn-query-{cycle}', 'query')[-1]
+            q.emit(dict(kind='balloon-churn-lent', cycle=cycle, wait=rows[-1] if rows else None, query=now))
+            q.check(f'bl-churn-blocks-recovered-{cycle}', (rows and rows[-1].get('action') == 'wait-ok') or (now.get('actual', 0) >= 128 * 512 and now.get('room', 1 << 30) < 1024), now)
+            info = q.balloon_rows(f'bl-churn-runs-{cycle}', 'runs')[-1]
+            q.emit(dict(kind='balloon-churn', cycle=cycle, asked_pages=pages, longest=info.get('target'), ready=info.get('actual')))
+            q.balloon_rows(f'bl-churn-release-{cycle}', 'target', '0')
+            q.balloon_rows(f'bl-churn-empty-{cycle}', 'wait-actual-le', '0', '60000', required=False)
+        done = q.wait('bl-churn-wait', pid, expected_status=None)
+        out = q.console_text[mark:]
+        rows = [r for r in common.objects(out) if r.get('event') in ('churn', 'churn_ready', 'done')]
+        q.emit(dict(kind='balloon-churn-guest', rows=rows[-4:]))
+        q.check('bl-churn-intact', done.get('status') == 0 and rows and rows[-1].get('ok') is True, dict(status=done.get('status'), rows=rows[-3:]))
+        q.log_clean('churn')
+    if q.args.churn_seconds:
+        q.gate('bl-churn', churn)
+
     # Last in the boot: its hard pressure holds the next raise for 30 s and more (the guest won), so a later gate's inflate would be refused.
     def refault():
         # A guest thrashing its page cache (a sparse file larger than its RAM read over and over: every pass refaults what the last one evicted) with MemAvailable high -- the cache counts
@@ -324,8 +350,13 @@ def balloon(q):
 
 def main():
     q = Balloon()
-    q.args_extra = dict(pagecache_cycles=0, k0_cycles=1)
-    q.planned = ['k0-loader', 'bl-info', 'bl-inflate', 'bl-lend', 'bl-large', 'bl-floor', 'bl-pressure', 'bl-keep', 'bl-halt-lent']
+    churn_seconds = 60
+    if '--churn-seconds' in sys.argv:
+        index = sys.argv.index('--churn-seconds')
+        churn_seconds = int(sys.argv[index + 1])
+        del sys.argv[index:index + 2]
+    q.args_extra = dict(pagecache_cycles=0, k0_cycles=1, churn_seconds=churn_seconds)
+    q.planned = ['k0-loader', 'bl-info', 'bl-inflate', 'bl-lend', 'bl-large', 'bl-floor', 'bl-pressure', 'bl-churn', 'bl-keep', 'bl-halt-lent']
     return base.run_guarded(q, balloon)
 
 

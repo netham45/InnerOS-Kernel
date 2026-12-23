@@ -64,7 +64,8 @@ a `lent` flag and an epoch.
     waiting buffer gave up after 600 ms with gigabytes of swap free.  It logs `GTT inflation held back: reclaimed=N pages ...` at most once in 10 s.
     **Fragmentation** (same report): the pages the balloon pins are never migrated (`CONFIG_BALLOON_COMPACTION` is off, and a page the host lent to the GPU by frame number cannot be moved: the lent mapping is by PFN), so in GTT mode the driver takes
     only whole 2 MiB blocks, from a **movable zone** (the core adds `movablecore=` of 60 % of RAM, the most the balloon may hold, when the guest lends; every other page of that zone can be moved, so compaction can still make a block after hours of use,
-    and the loans leave no half-used pageblock behind).  Kernel allocations (slab, page tables, kernel stacks) stay in the other 40 %.  A block that cannot be had after reclaim and compaction ends the round: "GTT inflation waits".  The target is rounded up
+    and the loans leave no half-used pageblock behind).  Kernel allocations (slab, page tables, kernel stacks) stay outside it: at least 40 % of RAM and never less than 1 GiB (pf276 SotTR, 2.8 GiB guest: kernel memory peaked
+    near 0.4 GiB).  A block that cannot be had after reclaim and compaction ends the round: "GTT inflation waits".  The target is rounded up
     to a block.  VM proof of the headroom guard (`tests/virtio_balloon_gtt_qemu.sh`, 2 GiB guest, churn thread keeping
     scattered single free pages, 4096 order-3 GFP_KERNEL allocations after an over-ask): the headroom guard is what keeps the guest alive (guard removed: `Kernel panic - System is deadlocked on memory`, the OOM kill of its only task); see the test
     header for what the movable / singles changes did and did not change there.
@@ -93,8 +94,8 @@ a `lent` flag and an epoch.
 * `RADV_PS5_BALLOON_GPU_PROVEN` is 1.  Without a ctl from the compositor (no donated-RAM balloon in the session) the balloon path returns false and the spill decides.
 * A buffer's groups are taken 2 MiB at a time (`ps5_balloon_take_blocks`: one `GET_RUN` of 128 groups per block, single groups for the rest), and each block is one `sceKernelMapDirectMemory` call (CPU RW + GPU RW, `MAP_FIXED`) back to back into one
   range: the device-memory region (2 MiB VA granules) or, for a 32-bit window buffer, the window's arena (64 KiB granules; the range is reserved again after each unmap so the kernel cannot place another mapping in the hole).
-* Buffers of up to 4 MiB share **slabs** (`radv_ps5_suballoc.h`): 32 MiB of the direct pool (one allocation, one mapping) or, with the pool short, 8 MiB of lent blocks (four mappings).  A buffer that must be one physical range (an export
-  candidate) only shares a direct slab.  The console's kernel records follow the bytes, not the buffer count (host test `deps/mesa/tests/radv-suballoc.c`).
+* Buffers of up to 4 MiB share **slabs** (`radv_ps5_suballoc.h`): 32 MiB of the direct pool (one allocation, one mapping) or, with the pool short, 8 MiB of lent blocks (four mappings).  Exportable, imported, scanout, replayable and
+  renderer-exportable buffers never share one.  The console's kernel records follow the bytes, not the buffer count (host test `deps/mesa/tests/radv-suballoc.c`).
 * Retirement: only the deferred-free reaper, after the submission marker, unmaps and PUTs; a refusal keeps the buffer and the loan (`ps5_balloon_heap.h`).
 * A buffer the direct pool cannot place takes what the balloon holds ready, then the flexible spill, and only then waits for the balloon, while the guest keeps inflating (stall bound 4 s, maximum 10 s); one buffer takes its
   groups at a time.
