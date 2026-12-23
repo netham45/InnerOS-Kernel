@@ -5,6 +5,7 @@
  */
 #include "proc_internal.h"
 #include "../vec/vec_fast.h"
+#include "../vec/vec_wrec.h"
 #include "../entry/eptwatch.h"
 
 struct proc_global proc_g;
@@ -429,6 +430,86 @@ done:
         proc_ep_put(targets[i].ep);
     }
     PF_HB_SAMP(5, n, n, NULL, 0);
+}
+
+/*
+ * The stutter attribution's state sample (core/entry/stutter_run.c, 200 Hz): every target thread.  A thread inside a Linux entry needs no look at its native thread (its wait record says what
+ * it is in, and its blocks reach the guest's wait records); one in user mode does (running or queued for a CPU), under its process lock as above, at most LKL_PF_SAMPLE_CAP a call, rotating.
+ */
+void
+lkl_proc_stutter_sample(void (*fn)(void *ctx, const struct lkl_stutter_thread *t), void *ctx)
+{
+    static struct {
+        struct lkl_native_thread native;
+        struct lkl_endpoint *ep;
+    } look[LKL_PF_SAMPLE_CAP];
+    static u32 cursor;
+    struct lkl_eproc *pr;
+    struct lkl_endpoint *ep;
+    unsigned int i, n = 0;
+    u32 user = 0, first;
+
+    if (!proc_g.ready)
+        return;
+    proc_lock();
+    first = cursor;
+    for (pr = proc_g.live; pr != NULL; pr = pr->next)
+        for (ep = pr->eps; ep != NULL; ep = ep->enext) {
+            struct lkl_stutter_thread t;
+
+            if (ep->td == NULL || ep->magic != LKL_EP_MAGIC || !lkl_pf_target_for(&ep->kt) || ep->kt.linux_tid <= 0)
+                continue;
+            t.tid = (u32)ep->kt.linux_tid;
+            t.tgid = (u32)ep->kt.linux_tgid;
+            t.cpu = 0;
+            t.rip = 0;
+            t.in_entry = lkl_vec_inflight(&ep->kt, &t.kind, &t.nr, &t.a0, &t.a1, t.comm);
+            if (t.in_entry || __atomic_load_n(&ep->kt.in_entry, __ATOMIC_ACQUIRE)) {
+                t.state = LKL_STUTTER_IN_LINUX;
+                fn(ctx, &t);
+                continue;
+            }
+            if (user++ < first || n == LKL_PF_SAMPLE_CAP)
+                continue;
+            look[n].native = ep->kt.native;
+            look[n].ep = ep;
+            __atomic_add_fetch(&ep->refs, 1, __ATOMIC_ACQ_REL);
+            n++;
+        }
+    cursor = first + n < user ? first + n : 0;
+    proc_unlock();
+    for (i = 0; i < n; i++) {
+        const struct lkl_native_thread *id = &look[i].native;
+        struct lkl_stutter_thread t;
+        void *p;
+
+        if (id->tid != 0 && (p = vec_native_lock(id)) != NULL) {
+            void *td = id->td;
+            struct lkl_ktask *kt = vec_ktask_of(td);
+
+            if (vec_usable(kt) && kt->linux_tid > 0) {
+                const u32 state = __atomic_load_n(&FLD32(td, VK->thread_td_state), __ATOMIC_RELAXED);
+
+                t.tid = (u32)kt->linux_tid;
+                t.tgid = (u32)kt->linux_tgid;
+                t.cpu = __atomic_load_n(&FLD32(td, VK->thread_td_oncpu), __ATOMIC_RELAXED) & 0xffu;
+                t.rip = 0;
+                {   /* In user mode: every kernel entry from it, a timer interrupt too, writes its registers at the top of this thread's kernel stack, where td_frame points. */
+                    void *tf = (void *)(unsigned long)__atomic_load_n(&FLD64(td, VK->thread_td_frame), __ATOMIC_RELAXED);
+
+                    if (tf != NULL && (TF64(tf, tf_cs) & 3u) == 3u)
+                        t.rip = TF64(tf, tf_rip);
+                }
+                t.state = state == LKL_TARGET_TDS_RUNNING ? LKL_STUTTER_RUNNING :
+                          state == LKL_TARGET_TDS_RUNNING - 1 || state == LKL_TARGET_TDS_RUNNING - 2 ? LKL_STUTTER_QUEUED : LKL_STUTTER_OFF;      /* RUNQ, CAN_RUN */
+                t.in_entry = 0;
+                (void)lkl_vec_inflight(kt, &t.kind, &t.nr, &t.a0, &t.a1, t.comm);
+                fn(ctx, &t);
+            }
+            proc_punlock(p);
+        }
+        proc_ep_put(look[i].ep);
+    }
 }
 
 void

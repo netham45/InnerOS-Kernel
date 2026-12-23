@@ -655,6 +655,9 @@ sc_frame_late_line(struct gpu_dev *g)
     sc->gap.animating = sc->gap.late = sc->gap.nobody = 0;
 }
 
+/* The stutter attribution (core/entry/stutter_run.c; weak: builds without it see null). */
+extern void lkl_stutter_late(unsigned int ms) __attribute__((weak));
+
 /* A presented frame's part in the late-frame counts (gpu_frame_gap.h). */
 static void
 sc_frame_late(struct gpu_dev *g, u64 now)
@@ -677,6 +680,8 @@ sc_frame_late(struct gpu_dev *g, u64 now)
         }
         sc->gap.animating++;
         sc->gap.late += late;
+        if (late && lkl_stutter_late)
+            lkl_stutter_late(sc->gap.prev_step_ms);
         sc->gap.nobody += late && !drew;
     }
     if (gpu_frame_gap_late_due(&sc->gap, now))
@@ -693,6 +698,8 @@ sc_frame_gap(struct gpu_dev *g)
     sc_frame_late(g, now);
     const u32 ms = gpu_frame_gap_present(&sc->gap, now);
 
+    if (ms && lkl_stutter_late)
+        lkl_stutter_late(ms);                   /* a pause ending an animation is a stutter too */
     if (ms) {
         u32 id[GPU_GAP_TOP] = { 0 }, n[GPU_GAP_TOP] = { 0 }, total = 0, ci, k, m;
 

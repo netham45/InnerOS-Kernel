@@ -135,6 +135,8 @@ struct lkl_wrec_table {
 
 /* The reader's side of the table in vec_dispatch.c (the table is that file's own). */
 lkl_u32 lkl_vec_wrec_read(lkl_u32 slot, struct lkl_wrec *out);      /* 1 and *out = a copy of the record in `slot`, 0 = free */
+struct lkl_ktask;
+int lkl_vec_inflight(const struct lkl_ktask *kt, lkl_u32 *kind, lkl_u32 *nr, lkl_u64 *a0, lkl_u64 *a1, char comm[16]); /* the entry kt's thread is inside: 1, 0 = none */
 lkl_u32 lkl_vec_wrec_slow_read(lkl_u64 from, struct lkl_wrec_slow *out, lkl_u32 max, lkl_u64 *next, lkl_u64 *lost);
 void lkl_vec_wrec_stats(lkl_u64 *claims, lkl_u64 *evicts, lkl_u64 *slow_n);
 void lkl_vec_wrec_clear(void);                                      /* BOOT: forget the previous boot's records */

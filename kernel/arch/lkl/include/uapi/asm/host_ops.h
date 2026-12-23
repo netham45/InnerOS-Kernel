@@ -70,6 +70,14 @@ struct lkl_cpu_lease_profile {
 	struct lkl_cpu_lease_comm_stat slots[LKL_CPU_LEASE_PROFILE_SLOTS];
 };
 
+/* One block of a PF target thread of at least 100 us, for the core's stutter attribution (core/entry/stutter.h): how long it slept until woken and how long from the wake until it ran again (a
+ * preemption has no wake: all of it is run_ns), the guest's packed wait attributes (lkl_pf_wait_begin) and who woke it (0: interrupt context). */
+struct lkl_stutter_note {
+	__UINT64_TYPE__ block_ns, run_ns, attrs, site, object;
+	unsigned int tid, waker;
+	char comm[16], wcomm[16];
+};
+
 struct lkl_jmp_buf {
 	unsigned long buf[128];
 };
@@ -647,6 +655,7 @@ struct lkl_host_operations {
 	__UINT64_TYPE__ (*pf_window)(__UINT64_TYPE__ t);
 	void (*pf_sem_bind)(struct lkl_sem *, unsigned long long *post_ns);
 	int (*pf_active)(void);
+	void (*stutter_note)(const struct lkl_stutter_note *note);
 #endif
 
 	/*

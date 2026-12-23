@@ -4071,7 +4071,8 @@ uint32_t lkl_pf_td_tid(unsigned long td) { (void)td; return 0; }
 int lkl_pf_active(void) { return 0; }
 int lkl_pf_on(uint64_t t) { (void)t; return 1; }
 uint64_t lkl_pf_window(uint64_t t) { (void)t; return 0; }
-int lkl_pf_target_for(const struct lkl_ktask *kt) { (void)kt; return 0; }
+static int pf_target_all;
+int lkl_pf_target_for(const struct lkl_ktask *kt) { (void)kt; return pf_target_all; }
 long lkl_ext_user_syscall_pf(void *task, struct lkl_vec_regs *regs,
                              struct lkl_pf_sys_stages *pf)
 { (void)pf; return lkl_ext_user_syscall(task, regs); }
@@ -4123,6 +4124,36 @@ static void *pf_sample_main(void *unused)
     return NULL;
 }
 
+static struct lkl_stutter_thread pf_stutter_seen;
+static int pf_stutter_n;
+
+static void pf_stutter_one(void *ctx, const struct lkl_stutter_thread *t)
+{
+    (void)ctx;
+    pf_stutter_seen = *t;
+    pf_stutter_n++;
+}
+
+/* The stutter sampler: a target thread in user mode is read from its native thread (state, CPU, the last entry frame's user rip); others are not listed. */
+static void t_pf_stutter(struct mproc *init)
+{
+    init->t.td_state = LKL_TARGET_TDS_RUNNING;
+    init->tf.tf_cs = 0x43;
+    init->tf.tf_rip = 0x401234;
+    lkl_proc_stutter_sample(pf_stutter_one, NULL);
+    CHECK_EQ(pf_stutter_n, 0);
+    pf_target_all = 1;
+    lkl_proc_stutter_sample(pf_stutter_one, NULL);
+    CHECK_EQ(pf_stutter_n, 1);
+    CHECK_EQ(pf_stutter_seen.tid, 1);
+    CHECK_EQ(pf_stutter_seen.state, LKL_STUTTER_RUNNING);
+    CHECK_EQ(pf_stutter_seen.rip, 0x401234);
+    init->t.td_state = 0;
+    lkl_proc_stutter_sample(pf_stutter_one, NULL);
+    CHECK_EQ(pf_stutter_seen.state, LKL_STUTTER_OFF);
+    pf_target_all = 0;
+}
+
 static void t_pf_exit_race(void)
 {
     struct mproc *init = start_init(), *child;
@@ -4132,6 +4163,7 @@ static void t_pf_exit_race(void)
     struct ucmd exit_cmd;
     pthread_t sample;
 
+    t_pf_stutter(init);
     user_cmd(init, 56, 0, &child_tid);
     child = mp_by_lpid_wait((int)child_tid);
     CHECK(child != NULL);

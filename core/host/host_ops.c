@@ -21,6 +21,7 @@
 #include "lkl_prof.h"
 #include "lkl_ft.h"
 #include "lkl_pf.h"
+extern void lkl_stutter_note_wait(const struct lkl_stutter_note *note);     /* core/entry/stutter_run.c */
 
 /*
  * The XSAVE image of a user thread (standard, non-compacted format): CPUID.1:ECX[27] (OSXSAVE) -> XGETBV(0) = enabled feature mask,
@@ -315,5 +316,6 @@ struct lkl_host_operations lkl_core_host_ops = {
     .pf_window = lkl_pf_window,
     .pf_sem_bind = host_op_pf_sem_bind,
     .pf_active = lkl_pf_active,
+    .stutter_note = lkl_stutter_note_wait,
 #endif
 };
