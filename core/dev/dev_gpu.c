@@ -1704,6 +1704,8 @@ res_forget_imports(struct gpu_dev *g, struct gpu_ctx *c)
     u32 i, slot = ctx_slot(g, c);
 
     for (i = 0; i < GPU_RES_MAX; i++)
+        g->res[i].wants[slot / 64u] &= ~(1ull << (slot % 64u));
+    for (i = 0; i < GPU_RES_MAX; i++)
         if (g->res[i].state != GR_FREE && res_has_import(&g->res[i], slot)) {
             res_clear_import(&g->res[i], slot);
             if (g->res[i].kind == GRK_BLOB)
@@ -3309,6 +3311,49 @@ gpu_pf_fixed_reason(const struct gpu_ctx *c, u32 otherwise)
 }
 #endif
 
+/* The first command stream of a context: the renderer textures of the dumb buffers it attached before (do_attach) are made and attached to it, ahead of the stream. */
+static void
+ctx_mirror_wanted(struct gpu_dev *g, struct gpu_ctx *c, const struct gpu_job *j)
+{
+    const u32 slot = ctx_slot(g, c);
+    const u64 bit = 1ull << (slot % 64u);
+    u32 i;
+
+    c->wants2d = 0;
+    for (i = 0; i < GPU_RES_MAX && c->state == GC_LIVE; i++) {
+        struct gpu_res *r = &g->res[i];
+        struct gpu_hold h;
+        u32 status = 0;
+        int e;
+
+        if (r->state == GR_FREE || r->kind != GRK_2D || !(r->wants[slot / 64u] & bit))
+            continue;
+        r->wants[slot / 64u] &= ~bit;
+        gpu_hold_begin(g, &h, &g->virgl_anchor, NULL, j);
+        h.rid = r->id;                              /* its UNREF waits */
+        e = gpu_virgl_mirror_create(g, r);
+        gpu_hold_end(g, &h);
+        if (e != 0) {
+            g->virgl_mirror_fallbacks++;            /* as for an attach: a resource the renderer cannot hold is not an error */
+            continue;
+        }
+        if (c->state != GC_LIVE || g->virgl_anchor.fd < 0 || r->ctx_gen != g->virgl_anchor_gen || res_has_import(r, slot))
+            continue;
+        watch_pause(g, c);
+        gpu_hold_begin(g, &h, &c->c, c, j);
+        h.rid = r->id;
+        e = vt_virgl_attach(g, &c->c, r->id, &status);
+        gpu_hold_end(g, &h);
+        if (e != 0 || watch_arm(g, c) != 0) {
+            GPU_IO_ERR(g);
+            ctx_lose(g, c, gpu_lost_from_errno(e, GL_ATTACH));
+        } else if (status == 0) {
+            res_set_import(r, slot);
+            ctx_share_note(g, r, slot);
+        }
+    }
+}
+
 static void
 do_submit(struct gpu_dev *g, struct gpu_job *j)
 {
@@ -3360,6 +3405,20 @@ do_submit(struct gpu_dev *g, struct gpu_job *j)
         GPU_PF_WAIT(j, gpu_pf_fixed_reason(c, GPF_WAIT_CTX_STATUS), c->id);
         ctx_park_job(g, c, j);
         return;
+    }
+    if (cmd.size != 0 && c->capset_id != GPU_CAPSET_ID) {
+        c->renders = 1;
+        if (c->wants2d) {
+            ctx_mirror_wanted(g, c, j);
+            if (c->state != GC_LIVE) {
+                job_fail(g, j, VGPU_RESP_ERR_UNSPEC, GW_CTX_NOT_LIVE);
+                return;
+            }
+            if (ctx_busy(c)) {                      /* a proof poll took the wire meanwhile */
+                ctx_park_job(g, c, j);
+                return;
+            }
+        }
     }
     vs = &c->vs;
     dev_memset(vs, 0, sizeof(*vs));
@@ -4442,6 +4501,16 @@ do_attach(struct gpu_dev *g, struct gpu_job *j, int attach)
             job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
             return;
         }
+        /* The guest kernel attaches every dumb buffer to the context of the file that opens it, whether that program ever renders or not: the texture (a copy of
+         * every later transfer) is made once the context sends a command stream (ctx_mirror_wanted). */
+        if (attach && !c->renders) {
+            r->wants[ctx_slot(g, c) / 64u] |= 1ull << (ctx_slot(g, c) % 64u);
+            c->wants2d = 1;
+            job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+            return;
+        }
+        if (!attach)
+            r->wants[ctx_slot(g, c) / 64u] &= ~(1ull << (ctx_slot(g, c) % 64u));
         if (attach)
             e = gpu_virgl_mirror_create(g, r);
         if (c->state != GC_LIVE) {

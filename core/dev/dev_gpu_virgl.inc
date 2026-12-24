@@ -213,8 +213,15 @@ gpu_virgl_mirror_create(struct gpu_dev *g, struct gpu_res *r)
         !gpu_virgl_scanout_fmt(r->fmt) ||
         (u64)r->w * r->h * 4 > GPU_VIRGL_RESOURCE_MAX)
         return GB_EINVAL;
-    if (g->virgl_anchor.fd >= 0 && r->ctx_gen == g->virgl_anchor_gen)
-        return 0;
+    if (g->virgl_anchor.fd >= 0 && r->ctx_gen == g->virgl_anchor_gen) {
+        if (!r->mirror_stale)
+            return 0;
+        r->mirror_stale = 0;                        /* transfers went by while nothing had the texture attached */
+        full.x = full.y = 0;
+        full.w = r->w;
+        full.h = r->h;
+        return r->nents != 0 ? gpu_virgl_mirror_upload(g, r, &full) : 0;
+    }
     e = virgl_anchor_open(g);
     if (e != 0)
         return e;
@@ -241,6 +248,7 @@ gpu_virgl_mirror_create(struct gpu_dev *g, struct gpu_res *r)
     r->ctx_gen = g->virgl_anchor_gen;
     r->vseq = ++g->virgl_vseq;
     r->flags = cmd.flags;
+    r->mirror_stale = 0;
     if (r->nents != 0 && r->backing_bytes >= (u64)r->w * r->h * 4) {
         full.x = full.y = 0;
         full.w = r->w;
@@ -1359,6 +1367,12 @@ anchor_needed(struct gpu_dev *g, const struct gpu_job *j, const struct gpu_res *
     int needs_anchor = 0;
 
     switch (j->hdr.type) {
+    case VGPU_CMD_SUBMIT_3D: {
+        const struct gpu_ctx *c = ctx_find(g, j->hdr.ctx_id);
+
+        needs_anchor |= c != NULL && c->wants2d;    /* ctx_mirror_wanted creates on it */
+        break;
+    }
     case VGPU_CMD_RESOURCE_CREATE_3D:
     case VGPU_CMD_LKL_CREATE_3D_STORAGE:
         needs_anchor = 1;

@@ -1838,6 +1838,21 @@ do_detach_backing(struct gpu_dev *g, struct gpu_job *j)
     reply(g, j, VGPU_RESP_OK_NODATA);
 }
 
+/* A dumb resource has a renderer texture (the "mirror") for exactly one reason: a guest GL context imported it (CTX_ATTACH_RESOURCE makes the mirror then, dev_gpu.c do_attach) and may draw into it or sample it.  A
+ * resource that no live virgl context imports is only ever the guest CPU's pixels: its flushes read the guest's pages (the shm copy) or show them in place (the zero-copy image), and its TRANSFER_TO_HOST_2D
+ * validates and returns.  Creating the mirror at the first flush anyway (the old rule) cost a full-frame upload at that flush and then a CPU copy + vtest PUT of every transfer's rectangle on the serial worker
+ * (R43t, zero-copy desktop: gpu.transfer 6.5 ms on average per frame, nothing ever read the texture). */
+static int
+sc_res_imported(struct gpu_dev *g, const struct gpu_res *r)
+{
+    u32 slot;
+
+    for (slot = 0; slot < GPU_CTX_TABLE; slot++)
+        if (g->ctx[slot].state == GC_LIVE && g->ctx[slot].capset_id != GPU_CAPSET_ID && res_has_import(r, slot))
+            return 1;
+    return 0;
+}
+
 static void
 do_transfer(struct gpu_dev *g, struct gpu_job *j)
 {
@@ -1870,7 +1885,9 @@ do_transfer(struct gpu_dev *g, struct gpu_job *j)
         reply(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
         return;
     }
-    if (g->virgl_anchor.fd >= 0 && r->ctx_gen == g->virgl_anchor_gen) {
+    if (g->virgl_anchor.fd >= 0 && r->ctx_gen == g->virgl_anchor_gen && !sc_res_imported(g, r))
+        r->mirror_stale = 1;                        /* the display shows the guest's pages; the texture is brought up to date when a context attaches it again */
+    else if (g->virgl_anchor.fd >= 0 && r->ctx_gen == g->virgl_anchor_gen) {
         int e = gpu_virgl_mirror_upload(g, r, &c.r);
 
         if (e != 0) {
@@ -2136,21 +2153,6 @@ do_set_scanout_blob(struct gpu_dev *g, struct gpu_job *j)
     gpu_trace_sc_bind(g, GPU_SC_KIND_BLOB, r->id, c.format, c.r.w, c.r.h, GPU_SC_BIND_OK);
     GST_ADD(g, sc_blob_binds, 1);
     reply(g, j, VGPU_RESP_OK_NODATA);
-}
-
-/* A dumb resource has a renderer texture (the "mirror") for exactly one reason: a guest GL context imported it (CTX_ATTACH_RESOURCE makes the mirror then, dev_gpu.c do_attach) and may draw into it or sample it.  A
- * resource that no live virgl context imports is only ever the guest CPU's pixels: its flushes read the guest's pages (the shm copy) or show them in place (the zero-copy image), and its TRANSFER_TO_HOST_2D
- * validates and returns.  Creating the mirror at the first flush anyway (the old rule) cost a full-frame upload at that flush and then a CPU copy + vtest PUT of every transfer's rectangle on the serial worker
- * (R43t, zero-copy desktop: gpu.transfer 6.5 ms on average per frame, nothing ever read the texture). */
-static int
-sc_res_imported(struct gpu_dev *g, const struct gpu_res *r)
-{
-    u32 slot;
-
-    for (slot = 0; slot < GPU_CTX_TABLE; slot++)
-        if (g->ctx[slot].state == GC_LIVE && g->ctx[slot].capset_id != GPU_CAPSET_ID && res_has_import(r, slot))
-            return 1;
-    return 0;
 }
 
 static void

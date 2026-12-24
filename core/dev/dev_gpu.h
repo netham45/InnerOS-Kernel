@@ -907,6 +907,8 @@ struct gpu_ctx {
 #if LKL_TARGET_GPU_CTX_TRACE
     u32 trace_stream_invalid;
 #endif
+    u8 renders;                     /* it sent a command stream: its attaches of dumb resources get the renderer texture at once */
+    u8 wants2d;                     /* before that: dumb resources are attached whose texture is not made yet (gpu_res.wants) */
     u8 lose_later;                  /* GL_* + 1: a loss that arrived while another thread held the connection; applied once it let go */
     u8 lost_why;                    /* GL_*: why the context is not LIVE (GC_LOST), or GL_DESTROYED while it is being destroyed */
     u32 lost_line;                  /* the ctx_lose() call site that took it (with lost_func): the cause the GL_* class does not tell */
@@ -937,6 +939,8 @@ struct gpu_res {
     u32 alias_gen;                  /* generation of the anchor with a possibly referenced scanout alias */
     u64 alias_bytes;                /* 2D: guest bytes the server maps for its scanout window (in the guest-page record while nonzero; proved gone by the DUMB proof) */
     u64 imports[GPU_CTX_TABLE / 64u]; /* one bit per context slot, including LOST ids; tests assert the table is a multiple of 64 */
+    u64 wants[GPU_CTX_TABLE / 64u]; /* 2D: context slots that attached it before they sent a command stream */
+    u32 mirror_stale;               /* 2D: the guest changed the pages while no context had the renderer texture attached */
     int virgl_blob, owner_closed;  /* HOST3D blob in the VirGL namespace; a CLOSE proof may drop the original owner */
     u64 size, offset, win_id;
     int fd;                         /* the blob's shared-memory descriptor, or -1 for a guest-page blob (gents != NULL) */

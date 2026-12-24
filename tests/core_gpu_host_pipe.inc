@@ -568,6 +568,7 @@ static void test_pipe_dumb_mirror(void)
         CHECK(round == 0 || srv_count(-1, 4) == 0);             /* shm route: the frames came from the guest's pages, no readback GET */
         CHECK(gs().sc_flushes >= 6);
         /* a guest GL context imports the framebuffer: the mirror exists from then on and transfers upload */
+        render_once(11);
         CHECK(c_res(VC_ATTACH, 11, 1) == VR_OK);
         CHECK(srv_count(-1, 0x102) == creates0 + 1);
         puts0 = srv_count(-1, 5);

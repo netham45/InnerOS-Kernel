@@ -16,6 +16,14 @@ static const struct srv_log *srv_nth_wait(int conn, u32 cmd, int nth)
     return r;
 }
 
+/* One command stream: the context renders (attaching a dumb resource makes its texture at once from then on). */
+static void render_once(u32 ctx)
+{
+    u32 mk = 0x39u;
+
+    CHECK(c_submit(ctx, 0, 0, &mk, 4) == VR_OK);
+}
+
 static u32 virgl_create_target_flags(u32 id, u32 target, u32 fmt,
                                      u32 w, u32 h, u32 flags)
 {
@@ -2596,6 +2604,7 @@ static void test_virgl_async_mirror_loss(void)
     CHECK(sc_create(700, SF_XRGB, 64, 48) == VR_OK);
     CHECK(sc_attach(700, backing, 64u * 48u * 4u, NULL, 0) == VR_OK);
     CHECK(c_ctx_create(70, 2) == VR_OK);
+    render_once(70);
     CHECK(c_res(VC_ATTACH, 70, 700) == VR_OK);
     CHECK(sc_set_scanout(0, 700, full) == VR_OK);
     anchor = srv_nth(-1, 0x102, 0);
@@ -2869,6 +2878,7 @@ static void test_virgl_mirrored_dumb(void)
     CHECK(sc_attach(200, backing, BYTES, NULL, 0) == VR_OK);
     CHECK(srv_count(-1, 0x102) == 0);           /* 2D create is lazy; the server has no global yet */
     CHECK(c_ctx_create(11, 2) == VR_OK);
+    render_once(11);
     init = srv_nth_wait(-1, 17, 0);
     CHECK(init != NULL && init->len == 1 && init->w[0] == 2);
     writer = init ? init->conn : -1;
@@ -2925,6 +2935,7 @@ static void test_virgl_mirrored_dumb(void)
     srv_kill_all();                               /* a replacement server has a fresh global namespace */
     CHECK(srv_start(g_dir) == 0);
     CHECK(c_ctx_create(12, 2) == VR_OK);
+    render_once(12);
     CHECK(c_res(VC_ATTACH, 12, 200) == VR_OK);
     CHECK(srv_count(-1, 0x102) == 2);
     CHECK(sc_flush(200, full) == VR_OK && gs().sc_crc == sc_hash(backing, BYTES));
@@ -3076,6 +3087,7 @@ static void test_virgl_scanout_real_vectors(void)
     __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
     CHECK(raw != NULL && want != NULL && gpu_up(&gc) == 0);
     CHECK(c_ctx_create(11, 2) == VR_OK);
+    render_once(11);
     for (i = 0; i < 8; i++) {                      /* first two: internal 2D mirrors, then six 3D formats */
         u32 format = i < 2 ? fmt[i] : fmt[i - 2];
         u32 group = format < 3 ? 0 : format < 5 ? 1 : 2;
@@ -3705,6 +3717,7 @@ static void test_flush_waits_for_parked_writers(void)
         memcpy(want, backing, BYTES);
         CHECK(sc_create(200, SF_XRGB, W, H) == VR_OK && sc_attach(200, backing, BYTES, NULL, 0) == VR_OK);
         CHECK(c_ctx_create(11, 2) == VR_OK && c_ctx_create(12, 2) == VR_OK);
+        render_once(11);
         init = srv_nth_wait(-1, 17, 0);
         writer = init ? init->conn : -1;
         CHECK(c_res(VC_ATTACH, 11, 200) == VR_OK);
@@ -5635,6 +5648,41 @@ static struct vreq c_simple_post(u32 type, u32 ctx, u32 a, u32 b)
     c.a = a;
     c.b = b;
     return vg_post(&c, sizeof(c), NULL, 0, 64);
+}
+
+/* The guest kernel attaches every dumb buffer to its creator's context, rendering or not: the renderer copy is made, and transfers upload, only for a context that sends command streams. */
+static void test_dumb_mirror_on_render(void)
+{
+    enum { W = 64, H = 48, BYTES = W * H * 4 };
+    struct gcfg gc = GC_DEFAULT;
+    const struct srect full = {0, 0, W, H};
+    u8 *backing;
+    int creates, attaches, puts;
+
+    virgl_up(&gc);
+    gc.sc_w = 64; gc.sc_h = 48;
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(c_ctx_create(11, 2) == VR_OK);
+    CHECK(virgl_create(90, SF_XRGB, 8, 8) == VR_OK);                                   /* the renderer anchor is open */
+    backing = ram_alloc(BYTES, 16384);
+    CHECK(sc_create(700, SF_XRGB, W, H) == VR_OK && sc_attach(700, backing, BYTES, NULL, 0) == VR_OK);
+    creates = srv_count(-1, 0x102);
+    attaches = srv_count(-1, 0x101);
+    puts = srv_count(-1, 5);
+    CHECK(c_res(VC_ATTACH, 11, 700) == VR_OK);                                          /* a program that only draws with the processor (the boot splash) */
+    CHECK(sc_xfer(700, full, 0) == VR_OK && sc_xfer(700, full, 0) == VR_OK);
+    CHECK(srv_count(-1, 0x102) == creates && srv_count(-1, 0x101) == attaches && srv_count(-1, 5) == puts);
+    render_once(11);                                                                   /* it renders after all: the texture is there before the stream */
+    CHECK(srv_count(-1, 0x102) == creates + 1 && srv_count(-1, 0x101) == attaches + 1 && srv_count(-1, 5) == puts + 1);
+    CHECK(sc_xfer(700, full, 0) == VR_OK && srv_count(-1, 5) == puts + 2);
+    CHECK(c_res(VC_DETACH, 11, 700) == VR_OK);
+    CHECK(sc_xfer(700, full, 0) == VR_OK && srv_count(-1, 5) == puts + 2);              /* nobody has it attached: not uploaded */
+    CHECK(c_res(VC_ATTACH, 11, 700) == VR_OK && srv_count(-1, 5) == puts + 3);          /* attached again: brought up to date first */
+    CHECK(c_res(VC_DETACH, 11, 700) == VR_OK && c_res(VC_ATTACH, 11, 700) == VR_OK && srv_count(-1, 5) == puts + 3);
+    CHECK(c_ctx_destroy(11) == VR_OK && gs().ctx_lost == 0);
+    gpu_down();
+    check_baseline("dumb-mirror-on-render");
 }
 
 static int g_gate_count;
