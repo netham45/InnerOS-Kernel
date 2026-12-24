@@ -16,6 +16,7 @@ unsigned int lkl_host_pri_remote;	/* a lkl_host_pri_apply on another thread's en
 int (*lkl_host_cpu_hook)(int role, void *td, const char *name);
 int (*lkl_host_ram_exports_live)(void);
 lkl_u64 lkl_host_gpu_guest_bytes;
+lkl_u32 lkl_host_donor_exiting;
 unsigned long long (*lkl_host_born_hook)(int path, void *creator_td, void *child_td, unsigned long long cookie);
 int (*lkl_host_td_sched_read)(void *td, struct lkl_host_td_sched *out);
 int (*lkl_host_rq_cpu_read)(unsigned cpu, unsigned pri, struct lkl_host_rq_cpu *out);

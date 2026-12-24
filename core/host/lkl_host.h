@@ -463,6 +463,9 @@ extern int (*lkl_host_ram_exports_live)(void);
 /* Bytes of guest RAM the GPU server may map (guest-page storage, Venus guest-memory blobs, pool chunks: docs/PS5_GPU_GUEST_MEMORY.md): the gpu device adds them when the server accepted them and
  * removes them only on its proof that it no longer maps them.  It outlives the device: the target releases no guest RAM and HALT refuses while it is nonzero.  Atomic access only. */
 extern lkl_u64 lkl_host_gpu_guest_bytes;
+/* 1 while the process that donated the guest's RAM is inside its process_exit handler, which waits for HALT (ps5_exit.c).  Only that process can map the donation, and the GPU server is part of it:
+ * its threads are gone, so no request is ever answered again, and its mappings go before the kernel frees the donated memory.  Atomic access only. */
+extern lkl_u32 lkl_host_donor_exiting;
 extern unsigned long long (*lkl_host_born_hook)(int path, void *creator_td, void *child_td, unsigned long long cookie);
 
 /* ---- log ring ------------------------------------------------------------------ */

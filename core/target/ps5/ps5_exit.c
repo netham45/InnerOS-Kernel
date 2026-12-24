@@ -149,6 +149,7 @@ static void ps5_exit_handler(void *arg, void *proc)
     lkl_printf("ps5: process_exit: the controller process %p exited (core state %u): DEAD + bounded HALT\n", proc, lkl_ld32(&lkl_keep.state));
     ps5_teardown_td = td;
     ps5_ram_quiesce_skip(1);                                         /* the process is being destroyed: its RAMMAP windows go with it, HALT does not wait for a quiesce */
+    __atomic_store_n(&lkl_host_donor_exiting, 1, __ATOMIC_RELEASE);  /* nor for a proof from the GPU server, which was threads of this process */
     e = ps5_exit_teardown(td);
     /*
      * HALT failing here means guest threads may still run (a BOOT or early init that did not reach a point where the 3 s drain could stop it).  The kernel frees the donor's direct memory the moment this
@@ -180,6 +181,7 @@ static void ps5_exit_handler(void *arg, void *proc)
     ps5_exit_trace_step(PS5_EX_EXIT_DONE, e);
     ex.last_errno = e;
     lkl_printf("ps5: process_exit: HALT returned errno %d (state %u)\n", e, lkl_ld32(&lkl_keep.state));
+    __atomic_store_n(&lkl_host_donor_exiting, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&ex.controller, NULL, __ATOMIC_RELEASE);
     __atomic_store_n(&ex.ran, e == 0 ? 1u : 2u, __ATOMIC_RELEASE);
     __atomic_sub_fetch(&ex.inside, 1, __ATOMIC_SEQ_CST);

@@ -380,6 +380,7 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "guest_blob_proof_burst") == 0) RUN(test_guest_blob_proof_burst);
     if (only == NULL || strcmp(only, "guest_blob_proof_beside_gl") == 0) RUN(test_guest_blob_proof_beside_gl);
     if (only == NULL || strcmp(only, "guest_server_killed") == 0) RUN(test_guest_server_killed);
+    if (only == NULL || strcmp(only, "guest_donor_exiting") == 0) RUN(test_guest_donor_exiting);
     if (only == NULL || strcmp(only, "virgl_backing_none") == 0) RUN(test_virgl_backing_none);
     if (only == NULL || strcmp(only, "zc_dumb") == 0) RUN(test_zc_dumb);
     if (only == NULL || strcmp(only, "virgl_boot_gate") == 0) RUN(test_virgl_boot_gate);

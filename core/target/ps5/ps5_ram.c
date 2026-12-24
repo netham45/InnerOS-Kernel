@@ -2193,8 +2193,6 @@ void ps5_ram_exit_cleanup(int halt_errno)
         (void)ps5_ram_ptres_release();          /* never return the donated pages while Sony still holds reserve nodes */
     ps5_exit_trace_step(PS5_EX_DMEM_END, 0);
     dmap_wb_restore();                       /* a crash or kill: the kernel frees the donor's direct memory right after this handler whatever HALT said, so the DMAP alias goes back to UC NOW (a guest that did not stop is already declared DEAD); the TABLE stays when HALT failed */
-    if (__atomic_load_n(&lkl_host_gpu_guest_bytes, __ATOMIC_ACQUIRE) != 0 && ps5_mm_raw_get()->invalidate_cache != 0)
-        ps5_mm_raw_get()->invalidate_cache();     /* the GPU server's write-back views of guest pages were still live at the restore: flush what they wrote since */
     ps5_exit_trace_step(PS5_EX_DMAP_END, 0);
     if (AR.mapped)
         (void)ram_arena_step(LKL_RAM_ARENA_UNMAP);                      /* a self-test arena left behind by a dying donor */

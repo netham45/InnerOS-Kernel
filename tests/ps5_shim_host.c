@@ -67,6 +67,7 @@ struct lkl_host_operations lkl_core_host_ops = {
 };
 int (*lkl_win_phys_hook)(lkl_u64 addr, lkl_u32 prot, lkl_u64 *pa);
 lkl_u64 lkl_host_gpu_guest_bytes;        /* core/host/host.c: ps5_ram.c releases no guest RAM while the GPU server may map some (no GPU device in the staged bring-up) */
+lkl_u32 lkl_host_donor_exiting;          /* core/host/host.c: set by ps5_exit.c while the controller's exit waits for HALT */
 int lkl_win_is_phys(lkl_u64 addr) { (void)addr; return 0; }
 void lkl_core_sync_dead(void) {}
 void lkl_core_ctl_mark(int on) { (void)on; }
@@ -117,6 +118,7 @@ ps5_u32 ps5_netprobe(void *td_) { (void)td_; stub_called++; fake_netprobe_calls+
 void ps5_hwdiag_report(const char *why) { (void)why; }              /* ps5_hwdiag.c executes RDMSR: real hardware only (host test: tests/ps5_hwdiag_host.py) */
 
 static int fake_prepare_err, fake_prepare_calls;
+static lkl_u32 fake_donor_exiting_in_teardown;
 int lkl_core_prepare(void *td, void *arg, unsigned cf)
 {
     (void)td; (void)arg; (void)cf;
@@ -170,6 +172,7 @@ int lkl_core_halt_boot(lkl_u32 timeout_ms)
 int lkl_core_teardown(lkl_u32 timeout_ms)
 {
     stub_called++; fake_teardown_calls++; ORDER(O_TEARDOWN);
+    fake_donor_exiting_in_teardown = lkl_host_donor_exiting;
     fake_halt_timeout = timeout_ms;
     if (fake_fail_n > 0) {
         fake_fail_n--;
@@ -1401,6 +1404,8 @@ static void test_exit_bind(void)
     CHECK_EQ(ps5_exit_ran(), 1);
     CHECK_EQ(ps5_exit_last_errno(), 0);
     CHECK(ps5_teardown_td == NULL);
+    CHECK_EQ(fake_donor_exiting_in_teardown, 1);                       /* the GPU device's teardown must not wait for a server that was threads of this process */
+    CHECK_EQ(lkl_host_donor_exiting, 0);
     read_ring();
     CHECK(strstr(ring, "process_exit: the controller process"));
     CHECK(strstr(ring, "HALT returned errno 0"));

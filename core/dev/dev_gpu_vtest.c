@@ -51,11 +51,11 @@ td_rv0(void *td)
     return *(volatile long *)((char *)td + KB->thread_td_retval);
 }
 
-/* A step that could not make progress: GB_ECANCELED when the device stops or the core is DEAD, GB_ETIMEDOUT when the deadline passed, else 0 (keep waiting). */
+/* A step that could not make progress: GB_ECANCELED when the device stops, the core is DEAD or the server's process is exiting, GB_ETIMEDOUT when the deadline passed, else 0 (keep waiting). */
 static int
 vt_expired(struct gpu_dev *g, const struct vt_conn *c, u64 deadline)
 {
-    if (!c->teardown && gpu_should_abort(g))
+    if ((!c->teardown && gpu_should_abort(g)) || __atomic_load_n(&lkl_host_donor_exiting, __ATOMIC_ACQUIRE))
         return GB_ECANCELED;
     if (vt_now_ms() >= deadline) {
         GST_ADD(g, io_timeouts, 1);
@@ -502,6 +502,8 @@ vt_server_gone(struct gpu_dev *g)
 {
     u32 i, n = 0;
 
+    if (__atomic_load_n(&lkl_host_donor_exiting, __ATOMIC_ACQUIRE))
+        return 1;                                   /* its exit waits for this teardown: it can neither answer nor become a zombie first */
     if (__atomic_load_n(&g->srv_pid_unknown, __ATOMIC_ACQUIRE))
         return 0;
     for (i = 0; i < GPU_SRV_PIDS; i++) {

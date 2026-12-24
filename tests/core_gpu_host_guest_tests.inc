@@ -706,6 +706,62 @@ static void test_guest_server_killed(void)
     check_baseline("guest-server-killed");
 }
 
+/* A listener at the server's path that nobody serves: connections succeed, no request is answered. */
+static int silent_listener(void)
+{
+    struct sockaddr_un un = { .sun_family = AF_UNIX };
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+
+    memcpy(un.sun_path, S.path, strlen(S.path) + 1);
+    CHECK(fd >= 0 && bind(fd, (struct sockaddr *)&un, sizeof(un)) == 0 && listen(fd, 32) == 0);
+    return fd;
+}
+
+/* The PS5 kills the app: gpud's threads are gone, but its sockets still accept and its process cannot become a zombie before the teardown ends, because its exit waits for the teardown
+ * (lkl_host_donor_exiting).  A request that already waits for the dead server ends too. */
+static void test_guest_donor_exiting(void)
+{
+    struct ment e, pe[64];
+    pthread_t th;
+    int done = 0, i, ls, mapped;
+    u8 *buf, *pool;
+
+    srv_reset();
+    CHECK(gpu_up(&GC_DEFAULT) == 0);
+    CHECK(c_ctx_create(1, 4) == VR_OK);
+    buf = ram_alloc(65536, GUEST_UNIT);
+    e.addr = (u64)(unsigned long)buf;
+    e.len = 65536;
+    e.pad = 0;
+    CHECK(c_blob_pages(1, 50, 0, 9, 65536, &e, 1, NULL) == VR_OK);
+    pool = ram_alloc(1u << 20, GUEST_UNIT);
+    for (i = 0; i < 64; i++) {
+        pe[i].addr = (u64)(unsigned long)pool;
+        pe[i].len = 1u << 20;
+        pe[i].pad = 0;
+    }
+    CHECK(c_pool(VC_POOL_GIVE, 2, pe, 64) == VR_OK && guest_bytes() == 65536 + (64ull << 20));
+    srv_stop();
+    srv_kill_all();
+    ls = silent_listener();
+    CHECK(pthread_create(&th, NULL, server_killed_down, &done) == 0);
+    sleep_ms(1500);
+    mapped = guest_bytes() == 65536 + (64ull << 20);
+    CHECK(!__atomic_load_n(&done, __ATOMIC_ACQUIRE) && mapped);                          /* silent, but not exiting: nothing is proved */
+    __atomic_store_n(&lkl_host_donor_exiting, 1, __ATOMIC_RELEASE);
+    for (i = 0; i < 100 && !__atomic_load_n(&done, __ATOMIC_ACQUIRE); i++)
+        sleep_ms(10);
+    CHECK(__atomic_load_n(&done, __ATOMIC_ACQUIRE) && guest_bytes() == 0);
+    if (!__atomic_load_n(&done, __ATOMIC_ACQUIRE)) {
+        fprintf(stderr, "FAIL guest_donor_exiting: the device teardown never ended\n");
+        _exit(1);
+    }
+    pthread_join(th, NULL);
+    __atomic_store_n(&lkl_host_donor_exiting, 0, __ATOMIC_RELEASE);
+    close(ls);
+    check_baseline("guest-donor-exiting");
+}
+
 static void test_guest_teardown_late(void)
 {
     struct ment e[64];

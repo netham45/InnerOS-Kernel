@@ -4863,7 +4863,7 @@ do_lkl_ctx_closing(struct gpu_dev *g, struct gpu_job *j)
 /* Teardown (the guest is stopped, every context and the anchor are closed): the server gives back every chunk and destroys every guest-page resource, scanout window and device it still has
  * (GUEST_PAGES_RELEASE, sent even when the record is empty); the record lets go only of what it proved (0 bytes still mapped).  While the record is not empty this asks again until the server proves
  * it: the device finalizer does not end, and every HALT meanwhile answers EBUSY (core/entry/boot.c) instead of giving RAM back that the GPU may still reach.  A server that cannot be reached any more
- * and whose every process has exited (vt_server_gone) proves it too: a process's mappings go with it. */
+ * and whose every process has exited, or whose process is exiting and waits for this teardown (vt_server_gone), proves it too: a process's mappings go with it. */
 static void
 gpu_guest_release_all(struct gpu_dev *g)
 {
@@ -4874,17 +4874,7 @@ gpu_guest_release_all(struct gpu_dev *g)
     for (;;) {
         int busy = 0, e;
 
-        for (i = GPU_POOL_MAX; i-- > 0;)
-            if (g->pool[i].ents != NULL && pool_take(g, i) != 0)
-                busy = 1;
-        e = mem_conn_get(g);
-        if (e == 0)
-            e = vt_guest_pages_release(g, &g->mem_conn, &st, &left);
-        if (e != 0)
-            vt_close(g, &g->mem_conn);
-        if (e == 0 && st == 0 && left == 0 && !busy)
-            break;
-        if (e != 0 && vt_server_gone(g)) {
+        if (vt_server_gone(g)) {
             for (i = 0; i < GPU_POOL_MAX; i++) {
                 struct gpu_pool_chunk *pc = &g->pool[i];
 
@@ -4898,6 +4888,16 @@ gpu_guest_release_all(struct gpu_dev *g)
             }
             break;
         }
+        for (i = GPU_POOL_MAX; i-- > 0;)
+            if (g->pool[i].ents != NULL && pool_take(g, i) != 0)
+                busy = 1;
+        e = mem_conn_get(g);
+        if (e == 0)
+            e = vt_guest_pages_release(g, &g->mem_conn, &st, &left);
+        if (e != 0)
+            vt_close(g, &g->mem_conn);
+        if (e == 0 && st == 0 && left == 0 && !busy)
+            break;
         if (!busy && __atomic_load_n(&lkl_host_gpu_guest_bytes, __ATOMIC_ACQUIRE) == 0)
             return;                                 /* nothing the server was given is recorded: the one request was enough */
         (void)lkl_host_wait_ms_teardown(&w, 0, nap);

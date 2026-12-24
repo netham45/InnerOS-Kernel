@@ -542,7 +542,7 @@ struct vt_seg_cursor { u32 seg, off; };
 /* SUBMIT_CMD2: one batch, ring, `nseg` segments of guest memory holding `cmd_bytes` (a multiple of 4) of command bytes, optional sync point (sync_id != 0). */
 int  vt_submit(struct gpu_dev *g, struct vt_conn *c, u32 ring, const struct dev_iovec *seg, u32 nseg, u32 cmd_bytes, u32 sync_id, u64 sync_value);
 int  vt_submit_next(struct gpu_dev *g, struct vt_conn *c, u32 ring, const struct dev_iovec *seg, u32 nseg, struct vt_seg_cursor *cur, u32 cmd_bytes, u32 sync_id, u64 sync_value);
-int  vt_server_gone(struct gpu_dev *g);    /* 1 = every server process that was ever connected has exited (their mappings went with them), 0 = alive or unknown */
+int  vt_server_gone(struct gpu_dev *g);    /* 1 = every server process that was ever connected has exited (their mappings went with them) or is the exiting donor (lkl_host_donor_exiting), 0 = alive or unknown */
 int  vt_sync_wait_start(struct gpu_dev *g, struct vt_conn *c, u32 sync_id, u64 value);
 int  vt_sync_wait_step(struct gpu_dev *g, struct vt_conn *c, int *fd);
 int  vt_sync_read_start(struct gpu_dev *g, struct vt_conn *c, u32 sync_id);
