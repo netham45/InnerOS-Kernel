@@ -1941,16 +1941,18 @@ readable_so(struct net_sock *s, int *eof, int *notconn)
         int r = peek_readable(s, eof, notconn);
 
         strand_release(s, ST_RCV);
+        if (s->type == LX_SOCK_STREAM && (state & SB_STATE_CANTRCVMORE))
+            *eof = 1;                                        /* the FIN, though the peek found data ahead of it */
         return r;
     }
     if (s->type == LX_SOCK_DGRAM)
         return acc > 0 || mbcnt > 0;                         /* a zero-length datagram is a record without bytes */
-    if (acc > 0)
-        return 1;
     if (state & SB_STATE_CANTRCVMORE) {
-        *eof = 1;
+        *eof = 1;                                            /* the peer's FIN is reported with unread data ahead of it (tcp_poll RCV_SHUTDOWN) */
         return 1;
     }
+    if (acc > 0)
+        return 1;
     if ((SOCK_LD16(sock + KB->socket_so_state) & SS_CONNECT_ANY) == 0)
         *notconn = 1;                                        /* soreceive: ENOTCONN, not EWOULDBLOCK */
     return 0;

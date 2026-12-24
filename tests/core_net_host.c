@@ -2891,6 +2891,20 @@ static void test_writable_arm_shutdown_nobufs(void)
     CHECK(do_close(c) == 0 && do_close(s) == 0 && do_close(l) == 0);
 }
 
+/* The peer's FIN shows in poll although unread data is queued ahead of it. */
+static void test_hangup_behind_data(void)
+{
+    unsigned long l, c, s;
+    char got[8];
+
+    stream_pair(41012, &l, &c, &s);
+    CHECK(do_send(c, "unread", 6, NULL) == 6);
+    CHECK(do_close(c) == 0);
+    CHECK(do_poll(s, LKL_HOST_SOCKET_READABLE | 0x2000) == (LKL_HOST_SOCKET_READABLE | 0x2000 /* EPOLLRDHUP */));
+    CHECK(do_recv(s, got, sizeof(got), 0, NULL, NULL, NULL) == 6 && !memcmp(got, "unread", 6));
+    CHECK(do_close(s) == 0 && do_close(l) == 0);
+}
+
 /* A failed send to another destination leaves a connected datagram socket connected to its peer. */
 static void test_resend_keeps_peer(void)
 {
@@ -3029,6 +3043,7 @@ static const struct { const char *name; void (*run)(void); } findings[] = {
     { "buffer_sizes", test_buffer_sizes }, { "listener_emfile", test_listener_emfile }, { "writable_arm_shutdown_nobufs", test_writable_arm_shutdown_nobufs },
     { "resend_keeps_peer", test_resend_keeps_peer }, { "call_records_reused", test_call_records_reused }, { "irq_batching", test_irq_batching },
     { "timer_wakes_one_worker", test_timer_wakes_one_worker }, { "alloc_never_waitok", test_alloc_never_waitok },
+    { "hangup_behind_data", test_hangup_behind_data },
 };
 
 static void test_findings(void)
@@ -3045,6 +3060,7 @@ static void test_findings(void)
     test_irq_batching();
     test_timer_wakes_one_worker();
     test_alloc_never_waitok();
+    test_hangup_behind_data();
     lkl_core_host_ops.mem_alloc = real_mem_alloc;
     CHECK(fsocks_live == 0 && fds_live == 0 && upcalls_set == 0);
 }
