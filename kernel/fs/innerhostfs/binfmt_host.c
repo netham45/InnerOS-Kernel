@@ -3,7 +3,8 @@
  * binfmt_host - run the host's own programs (docs/HOST_FS.md "Host programs").
  *
  * A built-in handler registered ahead of the others, so userspace registers nothing.  It takes a file only when
- *   - the file is on innerhostfs (its host path is then known),
+ *   - the caller's effective uid is 0 in the initial user namespace (the host program runs with the host's privileges),
+ *   - the file is on innerhostfs (its host path is known) or the backend takes the program's bytes,
  *   - it starts with an ELF header, and
  *   - the host backend recognises that header as one of the host's own programs (the PS5: ET_SCE_* / Sony's OS/ABI; FreeBSD: native FreeBSD ELFs).
  * Anything else is -ENOEXEC and the next handler (binfmt_elf) takes it: a Linux program that happens to live on the host's tree still runs as a Linux program.
@@ -15,6 +16,7 @@
  * is already active this boot).  Input is not relayed: the host program reads nothing.
  */
 #include <linux/binfmts.h>
+#include <linux/cred.h>
 #include <linux/delay.h>
 #include <linux/elf.h>
 #include <linux/file.h>
@@ -26,6 +28,7 @@
 #include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/task_work.h>
+#include <linux/user_namespace.h>
 #include <linux/vmalloc.h>
 #include <asm/hostfs.h>
 #include "innerhostfs.h"
@@ -280,6 +283,9 @@ static int hostx_load_binary(struct linux_binprm *bprm)
 	int err;
 
 	if (memcmp(bprm->buf, ELFMAG, SELFMAG))
+		return -ENOEXEC;
+	/* The caller, not bprm->cred: a set-uid bit on the file grants nothing on the host. */
+	if (current_user_ns() != &init_user_ns || !uid_eq(current_euid(), GLOBAL_ROOT_UID))
 		return -ENOEXEC;
 	err = hostx_recognise(bprm);
 	if (err <= 0)

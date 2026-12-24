@@ -54,7 +54,7 @@ def main():
     put(work / 'initramfs.list', f'dir /dev 755 0 0\nnod /dev/console 600 0 0 c 5 1\ndir /proc 755 0 0\ndir /mnt 755 0 0\nfile /init {init} 755 0 0\n')
     put(work / 'fragment', '\n'.join(['CONFIG_64BIT=y', 'CONFIG_PRINTK=y', 'CONFIG_TTY=y', 'CONFIG_STDERR_CONSOLE=y', 'CONFIG_NULL_CHAN=y',
                                       'CONFIG_BINFMT_ELF=y', 'CONFIG_PROC_FS=y', 'CONFIG_BLK_DEV_INITRD=y', 'CONFIG_FUTEX=y', 'CONFIG_POSIX_TIMERS=y',
-                                      'CONFIG_MULTIUSER=y', 'CONFIG_INNERHOSTFS_FS=y', 'CONFIG_BINFMT_HOST=y',
+                                      'CONFIG_MULTIUSER=y', 'CONFIG_NAMESPACES=y', 'CONFIG_USER_NS=y', 'CONFIG_INNERHOSTFS_FS=y', 'CONFIG_BINFMT_HOST=y',
                                       f'CONFIG_INITRAMFS_SOURCE="{work}/initramfs.list"']) + '\n')
     make = ['make', '-C', str(src), f'O={out}', 'ARCH=um', f'-j{a.jobs}']
     if not (out / '.config').exists():

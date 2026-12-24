@@ -62,7 +62,7 @@ Named so because User-Mode Linux already has `hostfs`.  Source: `kernel/fs/inner
 
 Source: `kernel/fs/innerhostfs/binfmt_host.c`; built in, registered ahead of `binfmt_elf` and `binfmt_misc`, so userspace registers nothing.
 
-1. It takes a file only if it starts with an ELF header and the backend recognises it as one of the host's own programs (`kernel/fs/innerhostfs/hostx_elfscan.h` `hostx_decide`, shared with the host test):
+1. It takes a file only if the calling process has effective uid 0 in the initial user namespace (for anyone else, root in a user namespace included, it declines and Linux handles the file as if the handler were not there), the file starts with an ELF header, and the backend recognises it as one of the host's own programs (`kernel/fs/innerhostfs/hostx_elfscan.h` `hostx_decide`, shared with the host test):
    * **Header judgement** (`probe`, `core/include/lkl_hexec_probe.h`; skipped for a header a Linux toolchain emits, OSABI System V / GNU with `ET_EXEC` / `ET_DYN`, so Linux programs cost no host call):
      * **FreeBSD**: 64-bit little-endian x86-64 `ET_EXEC` / `ET_DYN` with `EI_OSABI` = `ELFOSABI_FREEBSD` (9).
      * **PS5**: the same, or any `e_type` in Sony's `ET_SCE_*` range `0xfe00-0xfeff` (`ET_SCE_EXEC` 0xfe00, `ET_SCE_EXEC_ASLR` 0xfe10, `ET_SCE_DYNAMIC` 0xfe18).
@@ -105,7 +105,8 @@ See "PS5: host programs through elfldr" below.  The loader family is `ELFLDR`; o
 ## What was run, and what was not
 
 * `tests/ihfs_uml_host.py` (kvmhost): `fs/innerhostfs` and `binfmt_host` in a User-Mode Linux kernel over a stub host: appends beside `stat`, 64 KiB write gathering, partial
-  pages, shared mappings, `fsync`, a busy host, truncate / rename / unlink with data not yet written back, and a program start against a stuck loader.
+  pages, shared mappings, `fsync`, a busy host, truncate / rename / unlink with data not yet written back, a program start against a stuck loader, and who may start a
+  host program (root; not a normal user, not root in a user namespace).
 * `tests/ps5_hostfs_host.py`: the PS5 backend over a mock of Sony's entries (`O_DIRECT` and the gate, `fsync`, abandoned listings, the non-blocking program start).
 * `tests/core_host_fs_host.py` (plain, `--smp`, `--tsan`, `--asan` on kvmhost): the core layer against a real temporary directory with a libc test backend: confinement, errno
   translation, vector reads / writes, resumable directory reads, read-only backend, ctl ops, the ELF probes of **both** platforms (the functions the backends call), the program

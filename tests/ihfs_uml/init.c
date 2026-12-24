@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -286,12 +287,47 @@ static void stuck_loader(void)
 	ctl("stuck 0");
 }
 
+static int put_file(const char *path, const char *text)
+{
+	int fd = open(path, O_WRONLY), ok = fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text);
+
+	close(fd);
+	return ok;
+}
+
+/* 9: only root of the initial user namespace starts a host program; for anyone else the handler declines and no other takes this file. */
+static void who_may_run(void)
+{
+	enum { ROOT, USER, NS_ROOT };
+	int who, st, e;
+
+	for (who = ROOT; who <= NS_ROOT; who++) {
+		pid_t c;
+
+		ctl("reset");
+		c = fork();
+		if (c == 0) {
+			char *argv[] = { "prog", NULL };
+
+			if (who == USER && setresuid(1000, 1000, 1000))
+				_exit(100);
+			if (who == NS_ROOT && (unshare(CLONE_NEWUSER) || !put_file("/proc/self/uid_map", "0 0 1") || geteuid() != 0))
+				_exit(101);
+			execv("/mnt/prog", argv);
+			e = errno;
+			_exit(e);
+		}
+		CHECK(waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == (who == ROOT ? 0 : ENOEXEC));
+		CHECK(counter("starts") == (who == ROOT));
+	}
+}
+
 int main(void)
 {
 	static const struct { const char *name; void (*fn)(void); } all[] = {
 		{ "append_stat_race", append_stat_race }, { "gathered_writes", gathered_writes }, { "partial_page", partial_page },
 		{ "mmap_write", mmap_write }, { "fsync_reaches_host", fsync_reaches_host }, { "busy_host", busy_host },
-		{ "dirty_name_changes", dirty_name_changes }, { "stuck_loader", stuck_loader },
+		{ "dirty_name_changes", dirty_name_changes }, { "stuck_loader", stuck_loader }, { "who_may_run", who_may_run },
 	};
 	unsigned int i;
 	int total = 0;
