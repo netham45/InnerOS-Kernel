@@ -3,8 +3,8 @@
  *   tb-diskread --file PATH [--mib N] [--seconds D] [--name NAME]
  *
  * Makes PATH N MiB long (written once, synced), then reads random 4 KiB blocks of it with O_DIRECT for D seconds,
- * one at a time, as a program faulting its pages back in does. JSON line every second (reads, max ms) and at the end
- * (count, p50, p99, max, reads over 100 ms). */
+ * one at a time, as a program faulting its pages back in does. JSON line every second (reads, max ms), one per read over
+ * 100 ms (its start time, so it lines up with the host's evidence) and at the end (count, p50, p99, max, reads over 100 ms). */
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <inttypes.h>
@@ -86,7 +86,11 @@ int main(int argc, char **argv)
         double t0 = mono_ms();
         if (pread(fd, buffer, 4096, off) != 4096) { printf("{\"event\":\"fatal\",\"step\":\"pread\"}\n"); return 1; }
         lat[n] = mono_ms() - t0;
-        slow += lat[n] > 100;
+        if (lat[n] > 100) {
+            slow++;
+            printf("{\"t\":%.3f,\"name\":\"%s\",\"event\":\"slow\",\"ms\":%.1f,\"off\":%lld}\n", now_s() - lat[n] / 1e3, name, lat[n], (long long)off);
+            fflush(stdout);
+        }
         if (lat[n] > second_max)
             second_max = lat[n];
         n++;
