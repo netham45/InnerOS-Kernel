@@ -43,10 +43,12 @@ def main():
         failures.append('missing_required reports options that are present')
     for option, value in required.items():
         assignment = f'{option}={value}'
-        without = fragment.replace(assignment, f'# {option} is not set')
+        # a pinned-off option is lost by being switched on; the fragment spells it either way
+        other = f'{option}=y' if value == 'n' else f'# {option} is not set'
+        without = fragment.replace(assignment, other).replace(f'# {option} is not set\n', other + '\n')
         if fragment_missing(without, required) != [option]:
             failures.append(f'mutant: fragment without {option} went unnoticed')
-        without = effective.replace(assignment, f'# {option} is not set')
+        without = effective.replace(assignment, other)
         if kernel.missing_required(without, required_text) != [option]:
             failures.append(f'mutant: effective config without {option} went unnoticed')
     lsm = '"landlock,lockdown,yama,integrity,apparmor"'
