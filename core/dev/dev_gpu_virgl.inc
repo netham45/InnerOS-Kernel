@@ -536,6 +536,8 @@ retire_ctx_quiet(struct gpu_ctx *c)
     return c->vs.job == NULL && c->attach_job == NULL && !vt_busy(&c->c);
 }
 
+static void retire_release_parked(struct gpu_dev *g, struct gpu_job *j);
+
 static void
 retire_connection_lost(struct gpu_dev *g, struct gpu_ctx *c)
 {
@@ -549,6 +551,8 @@ retire_connection_lost(struct gpu_dev *g, struct gpu_ctx *c)
          * last-owner result can now certify all the refs really went. */
         if (lane->kind != VT_RET_REF || j->ret_kind == VT_RET_REF)
             RETIRE_HOLD(j, 1, "renderer stream lost");
+        if (j->ret_guest && c != NULL)
+            retire_release_parked(g, j);
         retire_resume(g);
     }
     if (c == NULL)
@@ -656,6 +660,8 @@ retire_io(struct gpu_dev *g, struct gpu_ctx *c, int e)
             }
             lane->job = NULL;
             --j->ret_ops;
+            if (j->ret_guest && c != NULL)
+                retire_release_parked(g, j);         /* the importer's jobs waited for its own proof, not for the pages': those can stay mapped as long as another program holds the memory */
         }
     }
     if (e == 0 || e == GB_EAGAIN)
@@ -1328,7 +1334,8 @@ retire_depends(struct gpu_dev *g, struct gpu_job *j)
     struct gpu_res *r = rid != 0 ? res_find(g, rid) : NULL;
     struct gpu_job *q, *dep = NULL;
 
-    if (r != NULL && r->retiring != NULL)
+    /* (A program closes a guest-page buffer whose proof is asked for: it only says that it is done with it.) */
+    if (r != NULL && r->retiring != NULL && !(j->hdr.type == VGPU_CMD_CTX_DETACH_RESOURCE && r->kind == GRK_BLOB && r->retiring->ret_guest))
         dep = r->retiring;
     if (c != NULL && c->retire.job != NULL &&
         (!retire_snapshot_job(c->retire.job) || j->hdr.type == VGPU_CMD_CTX_DESTROY))
@@ -1340,8 +1347,9 @@ retire_depends(struct gpu_dev *g, struct gpu_job *j)
             continue;                                /* held for good: only a job that names its resource waits (r->retiring above), never the rest of the context */
         if (q->ret_guest) {
             /* A guest-page proof keeps nothing of a context waiting (a Venus program's ring notify must reach the server for its vkFreeMemory to run): only the destroy of a virgl
-             * context still asked for its import's OWNER proof waits for it. */
-            if (j->hdr.type == VGPU_CMD_CTX_DESTROY && c != NULL && qr != NULL && res_has_import(qr, ctx_slot(g, c)))
+             * context still asked for its import's OWNER proof waits for it, and what an importer's jobs that wait for that proof (c->retire above) still use. */
+            if ((j->hdr.type == VGPU_CMD_CTX_DESTROY && c != NULL && qr != NULL && res_has_import(qr, ctx_slot(g, c))) ||
+                (rid != 0 && r != qr && retire_queue_uses(g, q->ret_head, j, rid, r)))
                 dep = q;
             continue;
         }

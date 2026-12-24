@@ -4609,6 +4609,10 @@ do_attach(struct gpu_dev *g, struct gpu_job *j, int attach)
             return;
         }
         if (!attach) {
+            if (r->retiring != NULL && r->retiring->ret_guest) {
+                job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);   /* its import is dropped by the proof, or is already */
+                return;
+            }
             if (!res_has_import(r, slot)) {
                 job_err(g, j, VGPU_RESP_ERR_INVALID_RESOURCE_ID);
                 return;
