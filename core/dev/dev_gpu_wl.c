@@ -67,7 +67,7 @@ typedef lkl_s64 s64;
 
 /* object kinds (the interface behind an id) */
 enum { WK_NONE = 0, WK_DISPLAY, WK_REGISTRY, WK_SYNC, WK_COMPOSITOR, WK_SHM, WK_WM_BASE, WK_SEAT, WK_OUTPUT, WK_SURFACE, WK_XDG_SURFACE, WK_TOPLEVEL, WK_POINTER, WK_KEYBOARD,
-       WK_CSURFACE, WK_CBUFFER, WK_CPOOL, WK_VPTR_MGR, WK_VPTR, WK_ZC_MGR, WK_ZC_IMG, WK_DEAD }; /* WK_DEAD: id reusable only after delete_id */
+       WK_CSURFACE, WK_CBUFFER, WK_CPOOL, WK_VPTR_MGR, WK_VPTR, WK_ZC_MGR, WK_ZC_IMG, WK_VIEWPORTER, WK_CVIEW, WK_DEAD }; /* WK_DEAD: id reusable only after delete_id */
 enum { WS_DOWN = 0, WS_REGISTRY = 1, WS_CONFIGURE = 2, WS_READY = 3 };
 
 /* request opcodes */
@@ -79,6 +79,8 @@ enum { WS_DOWN = 0, WS_REGISTRY = 1, WS_CONFIGURE = 2, WS_READY = 3 };
 #define WLS_COMMIT          6
 #define WLS_DAMAGE_BUFFER   9
 #define WLSHM_CREATE_POOL   0
+#define WLVPT_GET_VIEWPORT  1       /* wp_viewporter.get_viewport(id, surface) */
+#define WLVW_SET_DEST       2       /* wp_viewport.set_destination(width, height): the surface's size, applied by its commit */
 #define WLP_CREATE_BUFFER   0
 #define WLP_DESTROY         1
 #define XWM_GET_XDG_SURFACE 2
@@ -101,7 +103,7 @@ enum { WS_DOWN = 0, WS_REGISTRY = 1, WS_CONFIGURE = 2, WS_READY = 3 };
 #define WLZI_DESTROY        1
 #define WLZI_EV_DONE        0       /* done(seq): rendering has released frame seq (or a later one) */
 #define WLZI_EV_FAILED      1       /* failed(reason): the import was refused / the image is lost (terminal) */
-enum { GL_COMPOSITOR = 0, GL_SHM, GL_WM_BASE, GL_SEAT, GL_OUTPUT, GL_VPTR, GL_ZC, GL_N };
+enum { GL_COMPOSITOR = 0, GL_SHM, GL_WM_BASE, GL_SEAT, GL_OUTPUT, GL_VPTR, GL_ZC, GL_VIEWPORTER, GL_N };
 
 struct wl_iovec { void *base; unsigned long len; };
 struct wl_msghdr {
@@ -151,7 +153,7 @@ struct wl_pres {
     u32 img_w, img_h;               /* the size of the guest's mode (the scanout image, wlp_resize); 0 before the first one */
     u32 gcur_x, gcur_y;             /* the pointer position last sent to the compositor (the guest's cursor-plane position + the image's hotspot, in the guest's mode), resent to a new virtual pointer and when the mode changes */
     int gcur_known;
-    u32 gpos_x, gpos_y;             /* the cursor plane's last position as the guest sent it (MOVE_CURSOR / UPDATE_CURSOR): the image's TOP-LEFT corner */
+    s32 gpos_x, gpos_y;             /* the cursor plane's last position as the guest sent it (MOVE_CURSOR / UPDATE_CURSOR): the image's TOP-LEFT corner, negative when the hotspot is nearer to the edge than its offset in the image */
     int gpos_known;
     u32 gname[GL_N], gver[GL_N];
     u32 conf_w, conf_h;             /* the toplevel's last configure */
@@ -162,6 +164,7 @@ struct wl_pres {
     /* cursor */
     struct wl_pool cpool;
     u32 cpool_id, cbuf_id, csurf_id;
+    u32 id_viewporter, cview_id;    /* wp_viewporter (0 = none: the cursor is shown unscaled) / the cursor surface's viewport */
     u32 cur[GPU_SC_CURSOR_DIM * GPU_SC_CURSOR_DIM];
     u32 cur_hot_x, cur_hot_y;
     int cur_visible, cur_known;
@@ -505,26 +508,40 @@ min_u32(u32 a, u32 b)
     return a < b ? a : b;
 }
 
-/* The guest cursor's position to the compositor (LKL_TARGET_GUEST_POINTER): an absolute virtual-pointer motion in the display's pixels, closed by a frame.  The guest's position is in its own mode, which
- * may be smaller than the display (cfg_w x cfg_h): the compositor then shows the image scaled to the display with its aspect kept, centered (ps5_zc_fit), and the pointer goes where that pixel is shown. */
+/* How the compositor shows the guest's mode (iw x ih), which may be smaller than the display (cfg_w x cfg_h): scaled to fw x fh, the aspect kept, centered (ps5_zc_fit).  The cursor's position, image and
+ * hotspot scale the same way. */
+struct wl_fit { u32 iw, ih, fw, fh; };
+
+static struct wl_fit
+wl_fit(const struct wl_pres *w, const struct gpu_scanout *sc)
+{
+    const u32 ew = sc->cfg_w, eh = sc->cfg_h;
+    struct wl_fit f = { w->img_w ? w->img_w : ew, w->img_h ? w->img_h : eh, ew, eh };
+
+    if ((u64)ew * f.ih <= (u64)eh * f.iw)
+        f.fh = (u32)((u64)f.ih * ew / f.iw);
+    else
+        f.fw = (u32)((u64)f.iw * eh / f.ih);
+    return f;
+}
+
+/* The guest cursor's position to the compositor (LKL_TARGET_GUEST_POINTER): an absolute virtual-pointer motion in the display's pixels, closed by a frame.  The pointer goes where the guest's pixel is shown. */
 static void
 wl_vptr_motion(struct wl_tx *t, struct wl_pres *w, const struct gpu_scanout *sc)
 {
-    const u32 ew = sc->cfg_w, eh = sc->cfg_h, iw = w->img_w ? w->img_w : ew, ih = w->img_h ? w->img_h : eh;
-    u32 x = w->gcur_x, y = w->gcur_y, fw = ew, fh = eh;
+    const u32 ew = sc->cfg_w, eh = sc->cfg_h;
+    u32 x = w->gcur_x, y = w->gcur_y;
+    struct wl_fit f;
 
     if (ew == 0 || eh == 0)
         return;
-    if (x >= iw)
-        x = iw - 1;
-    if (y >= ih)
-        y = ih - 1;
-    if ((u64)ew * ih <= (u64)eh * iw)
-        fh = (u32)((u64)ih * ew / iw);
-    else
-        fw = (u32)((u64)iw * eh / ih);
-    x = (ew - fw) / 2 + (u32)((u64)x * fw / iw);
-    y = (eh - fh) / 2 + (u32)((u64)y * fh / ih);
+    f = wl_fit(w, sc);
+    if (x >= f.iw)
+        x = f.iw - 1;
+    if (y >= f.ih)
+        y = f.ih - 1;
+    x = (ew - f.fw) / 2 + (u32)((u64)x * f.fw / f.iw);
+    y = (eh - f.fh) / 2 + (u32)((u64)y * f.fh / f.ih);
     tx_begin(t, w->id_vptr, WLVP_MOTION_ABS);
     tx_put(t, (u32)gpu_now_ms());
     tx_put(t, x);
@@ -579,6 +596,8 @@ wl_setup(struct gpu_dev *g, struct wl_pres *w)
             }
         }
     }
+    if (e == 0 && w->gname[GL_VIEWPORTER] != 0)
+        e = wl_bind(w, t, w->gname[GL_VIEWPORTER], "wp_viewporter", 1, WK_VIEWPORTER, &w->id_viewporter);
     if (e != 0) {
         dev_free(t);
         return e;
@@ -646,6 +665,7 @@ wl_forget_objects(struct wl_pres *w)
     w->id_zc_mgr = 0;
     dev_memset(w->zc, 0, sizeof(w->zc));
     w->cpool_id = w->cbuf_id = w->csurf_id = 0;
+    w->id_viewporter = w->cview_id = 0;
     dev_memset(w->gname, 0, sizeof(w->gname));
     dev_memset(w->gver, 0, sizeof(w->gver));
     w->conf_w = w->conf_h = w->out_w = w->out_h = 0;
@@ -854,6 +874,7 @@ static void
 wl_apply_cursor(struct gpu_dev *g, struct wl_pres *w)
 {
     struct wl_tx *t;
+    u32 hot_x = w->cur_hot_x, hot_y = w->cur_hot_y;
     int e = 0;
 
     if (w->state != WS_READY || w->id_pointer == 0) {
@@ -889,7 +910,9 @@ wl_apply_cursor(struct gpu_dev *g, struct wl_pres *w)
                 w->cpool_id = wl_new(w, WK_CPOOL, 0);
                 w->cbuf_id = wl_new(w, WK_CBUFFER, 0);
                 w->csurf_id = wl_new(w, WK_CSURFACE, 0);
-                if (w->cpool_id == 0 || w->cbuf_id == 0 || w->csurf_id == 0)
+                if (w->id_viewporter != 0)
+                    w->cview_id = wl_new(w, WK_CVIEW, 0);
+                if (w->cpool_id == 0 || w->cbuf_id == 0 || w->csurf_id == 0 || (w->id_viewporter != 0 && w->cview_id == 0))
                     e = GB_ENOMEM;
             }
             if (e == 0) {
@@ -912,6 +935,12 @@ wl_apply_cursor(struct gpu_dev *g, struct wl_pres *w)
                 tx_begin(t, w->id_compositor, WLC_CREATE_SURFACE);
                 tx_put(t, w->csurf_id);
                 tx_end(t);
+                if (w->cview_id != 0) {
+                    tx_begin(t, w->id_viewporter, WLVPT_GET_VIEWPORT);
+                    tx_put(t, w->cview_id);
+                    tx_put(t, w->csurf_id);
+                    tx_end(t);
+                }
             }
             if (e != 0) {
                 pool_free(g, &w->cpool);
@@ -932,14 +961,25 @@ wl_apply_cursor(struct gpu_dev *g, struct wl_pres *w)
             tx_put(t, GPU_SC_CURSOR_DIM);
             tx_put(t, GPU_SC_CURSOR_DIM);
             tx_end(t);
+            if (w->cview_id != 0) {                 /* as large as the guest's picture: its pixels are scaled to the display */
+                const struct wl_fit f = wl_fit(w, &g->sc);
+                const u32 dw = (GPU_SC_CURSOR_DIM * f.fw + f.iw / 2) / f.iw, dh = (GPU_SC_CURSOR_DIM * f.fh + f.ih / 2) / f.ih;
+
+                tx_begin(t, w->cview_id, WLVW_SET_DEST);
+                tx_put(t, dw != 0 ? dw : 1);        /* 0 is a protocol error */
+                tx_put(t, dh != 0 ? dh : 1);
+                tx_end(t);
+                hot_x = (u32)((u64)hot_x * f.fw / f.iw);
+                hot_y = (u32)((u64)hot_y * f.fh / f.ih);
+            }
             tx_begin(t, w->csurf_id, WLS_COMMIT);
             tx_end(t);
         }
         tx_begin(t, w->id_pointer, WLPTR_SET_CURSOR);
         tx_put(t, w->ptr_serial);
         tx_put(t, w->csurf_id);
-        tx_put(t, w->cur_hot_x);
-        tx_put(t, w->cur_hot_y);
+        tx_put(t, hot_x);
+        tx_put(t, hot_y);
         tx_end(t);
     }
     e = wl_flush(g, w, t);
@@ -1003,6 +1043,7 @@ wl_event(struct gpu_dev *g, struct wl_pres *w, u32 obj, u32 op, struct wl_rd *r)
             else if (len == 7 && streq(iface, "wl_seat", 7)) slot = GL_SEAT;
             else if (len == 9 && streq(iface, "wl_output", 9)) slot = GL_OUTPUT;
             else if (len == 14 && streq(iface, "ps5_zc_scanout", 14)) slot = GL_ZC;
+            else if (len == 13 && streq(iface, "wp_viewporter", 13)) slot = GL_VIEWPORTER;
             else if (LKL_TARGET_GUEST_POINTER && len == 31 && streq(iface, "zwlr_virtual_pointer_manager_v1", 31)) slot = GL_VPTR;
             if (slot >= 0 && w->gname[slot] == 0 && name != 0) {
                 w->gname[slot] = name;
@@ -1452,6 +1493,8 @@ wlp_resize(struct gpu_scanout *sc, u32 w_px, u32 h_px)
     w->img_h = h_px;
     if (w->gcur_known)
         wl_vptr_send(sc, w);            /* the cursor queue does not wait for SET_SCANOUT: a position of the new mode may have been sent before it */
+    if (w->cur_known && w->cur_visible)
+        wl_apply_cursor(sc->g, w);      /* the image's size follows the mode */
     return 0;
 }
 
@@ -1698,15 +1741,11 @@ wlp_cursor(struct gpu_scanout *sc, const u32 *argb, u32 hot_x, u32 hot_y, int vi
 static void
 wl_vptr_update(struct gpu_scanout *sc, struct wl_pres *w)
 {
-    u32 hx = w->cur_visible ? w->cur_hot_x : 0, hy = w->cur_visible ? w->cur_hot_y : 0;
-    u32 ux = w->gpos_x + hx, uy = w->gpos_y + hy;
+    const s64 px = (s64)w->gpos_x + (w->cur_visible ? w->cur_hot_x : 0), py = (s64)w->gpos_y + (w->cur_visible ? w->cur_hot_y : 0);
+    const u32 ux = px < 0 ? 0 : px > 0xffffffffll ? 0xffffffffu : (u32)px, uy = py < 0 ? 0 : py > 0xffffffffll ? 0xffffffffu : (u32)py;      /* past the last pixel: clamped by wl_vptr_motion */
 
     if (!LKL_TARGET_GUEST_POINTER || !w->gpos_known)
         return;
-    if (ux < w->gpos_x)
-        ux = 0xffffffffu;                           /* overflow: clamped to the last pixel below */
-    if (uy < w->gpos_y)
-        uy = 0xffffffffu;
     if (w->gcur_known && w->gcur_x == ux && w->gcur_y == uy)
         return;
     w->gcur_x = ux;
@@ -1739,8 +1778,8 @@ wlp_cursor_move(struct gpu_scanout *sc, int x, int y)
 {
     struct wl_pres *w = wp(sc);
 
-    w->gpos_x = x < 0 ? 0 : (u32)x;
-    w->gpos_y = y < 0 ? 0 : (u32)y;
+    w->gpos_x = x;
+    w->gpos_y = y;
     w->gpos_known = 1;
     wl_vptr_update(sc, w);
 }

@@ -406,6 +406,7 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "wl_close_ping") == 0) RUN(test_wl_close_ping);
     if (only == NULL || strcmp(only, "wl_vptr") == 0) RUN(test_wl_vptr);
     if (only == NULL || strcmp(only, "wl_vptr_mode") == 0) RUN(test_wl_vptr_mode);
+    if (only == NULL || strcmp(only, "wl_cursor_scale") == 0) RUN(test_wl_cursor_scale);
     if (only == NULL || strcmp(only, "wl_caps") == 0) RUN(test_wl_caps);
     if (only == NULL || strcmp(only, "wl_resize") == 0) RUN(test_wl_resize);
     if (only == NULL || strcmp(only, "wl_frame_timeout") == 0) RUN(test_wl_frame_timeout);

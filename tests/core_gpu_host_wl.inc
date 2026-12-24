@@ -22,6 +22,8 @@
 #define WMK_VPTR 17
 #define WMK_ZCMGR 18
 #define WMK_ZCIMG 19
+#define WMK_VIEWPORTER 20
+#define WMK_VIEW 21
 #define WM_MAXREQ 8192
 
 struct wm_req { int kind; u32 obj, op, a[8], na; int fd; char str[48]; u64 hash; u32 w, h; };
@@ -52,6 +54,8 @@ static struct {
     u32 old_buf;
     int early_release;              /* the mock compositor consumes the buffer at commit: it sends wl_buffer.release of the committed buffer BEFORE the frame callback (g23: release before frame done) */
     long long vb_period_us, vb_lead_us, vb_flip_us, vb_render_us, vb_t0_ns, vb_busy_until_ns;       /* pipe measurements: > 0 = a presented frame is answered at the first vblank (t0 + k * period) that is at least lead after it arrived, plus flip_us (the done after the flip) */
+    int viewporter;                     /* advertise wp_viewporter (global 8) */
+    u32 view_id, view_surface, view_w, view_h;             /* the last viewport, its surface and set_destination: a commit of that surface records it as its size */
     int zc_global, zc_fail, zc_delay_ms, zc_swallow;      /* ps5_zc_scanout: advertise it (global 7); answer create_image with failed(22); done() delay; never answer a present */
     u32 zcmgr_id, zc_img, zc_pend;                         /* the manager / the LAST image object / its presented frame not yet answered */
     long long zc_due;                   /* ns */
@@ -264,17 +268,17 @@ static void wm_handle(u32 obj, u32 op, const u8 *a, u32 n)
             if (w[0] < 512)
                 WM.okind[w[0]] = 0;
         } else if (op == 1) {                /* get_registry(id) */
-            static const struct { const char *i; u32 v; } g[] = { { "wl_compositor", 4 }, { "wl_shm", 1 }, { "xdg_wm_base", 3 }, { "wl_seat", 5 }, { "wl_output", 4 }, { "zwlr_virtual_pointer_manager_v1", 2 }, { "ps5_zc_scanout", 2 } };
+            static const struct { const char *i; u32 v; } g[] = { { "wl_compositor", 4 }, { "wl_shm", 1 }, { "xdg_wm_base", 3 }, { "wl_seat", 5 }, { "wl_output", 4 }, { "zwlr_virtual_pointer_manager_v1", 2 }, { "ps5_zc_scanout", 2 }, { "wp_viewporter", 1 } };
             u32 i;
 
             r = wm_rec(k, obj, op);
             r->a[0] = w[0]; r->na = 1;
             if (w[0] < 512)
                 WM.okind[w[0]] = WMK_REGISTRY;
-            for (i = 0; i < 7; i++) {
+            for (i = 0; i < 8; i++) {
                 struct wm_msg m;
 
-                if ((i == 2 && WM.omit_wm_base) || (i == 5 && !WM.vptr_mgr) || (i == 6 && !WM.zc_global))
+                if ((i == 2 && WM.omit_wm_base) || (i == 5 && !WM.vptr_mgr) || (i == 6 && !WM.zc_global) || (i == 7 && !WM.viewporter))
                     continue;
                 wmm_begin(&m, w[0], 0);
                 wmm_u32(&m, i + 1);
@@ -296,9 +300,9 @@ static void wm_handle(u32 obj, u32 op, const u8 *a, u32 n)
             r->a[0] = name; r->a[1] = ver; r->a[2] = id; r->na = 3;
             snprintf(r->str, sizeof(r->str), "%s", iface);
             if (id < 512) {
-                static const u8 kinds[] = { 0, WMK_COMPOSITOR, WMK_SHM, WMK_WMBASE, WMK_SEAT, WMK_OUTPUT, WMK_VPMGR, WMK_ZCMGR };
+                static const u8 kinds[] = { 0, WMK_COMPOSITOR, WMK_SHM, WMK_WMBASE, WMK_SEAT, WMK_OUTPUT, WMK_VPMGR, WMK_ZCMGR, WMK_VIEWPORTER };
 
-                WM.okind[id] = name >= 1 && name <= 7 ? kinds[name] : 0;
+                WM.okind[id] = name >= 1 && name <= 8 ? kinds[name] : 0;
             }
             if (name == 1) WM.compositor_id = id;
             if (name == 2) {
@@ -453,6 +457,10 @@ static void wm_handle(u32 obj, u32 op, const u8 *a, u32 n)
                     r->w = b->w;
                     r->h = b->h;
                 }
+                if (WM.view_surface == obj && WM.view_w != 0) {
+                    r->w = WM.view_w;
+                    r->h = WM.view_h;
+                }
                 if (obj == WM.main_surface) {
                     WM.old_buf = WM.shown_buf;
                     WM.shown_buf = WM.attached[obj];
@@ -529,6 +537,21 @@ static void wm_handle(u32 obj, u32 op, const u8 *a, u32 n)
             for (si = 0; si < 8; si++)
                 if (WM.zci[si].id == obj)
                     memset(&WM.zci[si], 0, sizeof(WM.zci[si]));
+        }
+        return;
+    case WMK_VIEWPORTER:
+        r = wm_rec(k, obj, op);
+        if (op == 1 && w[0] < 512) {         /* get_viewport(id, surface) */
+            WM.okind[w[0]] = WMK_VIEW;
+            WM.view_id = w[0];
+            WM.view_surface = w[1];
+        }
+        return;
+    case WMK_VIEW:
+        r = wm_rec(k, obj, op);
+        if (op == 2 && obj == WM.view_id) {  /* set_destination(width, height) */
+            WM.view_w = w[0];
+            WM.view_h = w[1];
         }
         return;
     case WMK_VPMGR:
@@ -636,6 +659,7 @@ static void wm_reset_conn(void)
     WM.nrfds = 0;
     WM.late_cb = 0;
     WM.zcmgr_id = WM.zc_img = WM.zc_pend = 0;
+    WM.view_id = WM.view_surface = WM.view_w = WM.view_h = 0;
     WM.zc_due = 0;
     memset(WM.zci, 0, sizeof(WM.zci));
 }
@@ -770,7 +794,7 @@ static int wm_start(void)
     WM.conf_h = 768;
     WM.frame_delay_ms = 20;
     WM.swallow_frames = WM.split_writes = WM.omit_wm_base = WM.refuse_conn = WM.vptr_mgr = 0;
-    WM.zc_global = WM.zc_fail = WM.zc_swallow = 0;
+    WM.zc_global = WM.zc_fail = WM.zc_swallow = WM.viewporter = 0;
     WM.zc_eagain = WM.zc_max_images = 0;
     WM.zc_bad_present = 0;
     WM.zc_delay_ms = 30;
@@ -1598,6 +1622,11 @@ static void test_wl_vptr(void)
         CHECK(WM_WAIT(wm_count(WMK_VPTR, 1) == n + 2, 2000) && wm_get(WMK_VPTR, 1, n + 1, &r) && r.a[1] == 110 + hx && r.a[2] == 210 + hy);
         CHECK(sc_cursor(VC_UPDATE_CURSOR, 0, 110, 210, 3, 4, 6));                   /* the hotspot changes, the plane does not: the pointer follows */
         CHECK(WM_WAIT(wm_count(WMK_VPTR, 1) == n + 3, 2000) && wm_get(WMK_VPTR, 1, n + 2, &r) && r.a[1] == 114 && r.a[2] == 216);
+        CHECK(sc_cursor(VC_MOVE_CURSOR, 0, -3, -6, 0, 0, 0));                       /* the pointer nearer to the corner than the hotspot's offset in the image: the plane is off-screen, the pointer is not */
+        CHECK(WM_WAIT(wm_count(WMK_VPTR, 1) == n + 4, 2000) && wm_get(WMK_VPTR, 1, n + 3, &r) && r.a[1] == 1 && r.a[2] == 0);
+        CHECK(sc_cursor(VC_MOVE_CURSOR, 0, -9, -9, 0, 0, 0));                       /* the hotspot itself off-screen: clamped to the first pixel */
+        CHECK(WM_WAIT(wm_count(WMK_VPTR, 1) == n + 5, 2000) && wm_get(WMK_VPTR, 1, n + 4, &r) && r.a[1] == 0 && r.a[2] == 0);
+        n += 2;
         CHECK(sc_cursor(VC_UPDATE_CURSOR, 0, 50, 60, 0, 0, 0));                     /* hidden: no image, no hotspot */
         CHECK(WM_WAIT(wm_count(WMK_VPTR, 1) == n + 4, 2000) && wm_get(WMK_VPTR, 1, n + 3, &r) && r.a[1] == 50 && r.a[2] == 60);
         CHECK(sc_cursor(VC_UPDATE_CURSOR, 0, 1000, 760, 3, 60, 60));                /* hotspot pushes past the edge: clamped to the last pixel */
@@ -1668,6 +1697,58 @@ static void test_wl_vptr_mode(void)
     wl_down_all();
     wm_stop();
     check_baseline("wl_vptr_mode");
+}
+
+/* The cursor image is shown as large as the guest's picture: scaled with the mode, its hotspot too, and again when the mode changes under a cursor that does not.  Unscaled it was half the size of the cursor the
+ * guest draws itself (1920x1080 on a 3840x2160 display). */
+static void test_wl_cursor_scale(void)
+{
+    static const struct { u32 w, h, dw, dh, hx, hy; } m[] = {
+        { 1024, 768, 64, 64, 5, 7 },                                                /* the display's own mode: as the guest made it */
+        { 512, 384, 128, 128, 10, 14 },
+        { 640, 384, 102, 102, 8, 11 },                                              /* wider: x1.6 */
+        { 384, 384, 128, 128, 10, 14 },                                             /* narrower: x2 */
+    };
+    struct gcfg gc = GC_DEFAULT;
+    struct wm_req r;
+    u8 *img;
+    u32 i;
+    int n;
+
+    srv_reset();
+    __atomic_store_n(&gpu_zc_present, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.scanout_support, 1, __ATOMIC_SEQ_CST);
+    CHECK(wm_start() == 0);
+    wm_set(&WM.viewporter, 1);
+    wm_set(&WM.zc_global, 1);
+    gc.flags = LKL_GPU_F_VIRGL;
+    gc.sc_w = 640; gc.sc_h = 480;
+    CHECK(wl_up(&gc) == 0);
+    CHECK(WM_WAIT(wl_connected(1024, 768), 5000));
+    CHECK(WM_WAIT(WM.pointer_id != 0, 2000));
+    wm_enter(10, 10);
+    CHECK(c_ctx_create(11, 2) == VR_OK);
+    img = ram_alloc(32 * 32 * 4, 4096);
+    memset(img, 0xff, 32 * 32 * 4);
+    CHECK(sc_create(20, SF_ARGB, 32, 32) == VR_OK && sc_attach(20, img, 32 * 32 * 4, NULL, 0) == VR_OK);
+    CHECK(sc_cursor(VC_UPDATE_CURSOR, 0, 100, 100, 20, 5, 7));
+    CHECK(WM_WAIT(wm_count(WMK_POINTER, 0) == 1, 2000));
+    for (i = 0; i < sizeof(m) / sizeof(m[0]); i++) {
+        const struct srect full = { 0, 0, m[i].w, m[i].h };
+
+        n = wm_count(WMK_POINTER, 0);
+        CHECK(virgl_create_flags(1 + i, SF_XRGB, m[i].w, m[i].h, 0) == VR_OK && c_res(VC_ATTACH, 11, 1 + i) == VR_OK);
+        CHECK(sc_set_scanout(0, 1 + i, full) == VR_OK);                             /* no new image from the guest */
+        CHECK(WM_WAIT(wm_count(WMK_POINTER, 0) == n + 1, 2000) && wm_get(WMK_POINTER, 0, n, &r) && r.a[1] != 0 && r.a[2] == m[i].hx && r.a[3] == m[i].hy);
+        CHECK(wm_get(WMK_SURFACE, 6, wm_count(WMK_SURFACE, 6) - 1, &r) && r.w == m[i].dw && r.h == m[i].dh);
+    }
+    CHECK(WM.bad_msgs == 0 && wm_count(WMK_VIEWPORTER, 1) == 1);
+    CHECK(c_ctx_destroy(11) == VR_OK);
+    wl_down_all();
+    wm_stop();
+    check_baseline("wl_cursor_scale");
 }
 
 /* Seat capabilities come and go (a virtual pointer or keyboard appears and disappears): the client releases the dead objects and takes new ones, so events keep flowing. */
