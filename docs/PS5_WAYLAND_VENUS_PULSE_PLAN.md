@@ -1749,8 +1749,7 @@ lifetime question.
 - **Q-R1 — answered by the user, 2026-11-20:** O1. On the PS5 the core's lifecycle and every Linux process are tied
   to the foreground app. There is no attach/detach model for keeping Linux alive across app exits, so O2 is dropped.
   Hibernate-to-disk on app close is a future goal (§6.4).
-- **Q-R2 (console):** does Sony's home-screen "Close" go through SuspendApp first (time for an orderly guest
-  shutdown), or straight to kill? Ps5Loader/Ps5Core can observe the event order with a test donor.
+- **Q-R2:** answered in `PS5_SESSION_LIFECYCLE.md` §5: "Close" goes through SuspendApp first, then kills.
 - **Q-R3 (console):** what happens to the core's kernel threads in rest mode (`system_suspend_phase0`, "System
   suspend watchdog")? This applies to the bring-up too.
 - **Q-R4:** the S1 handler's worst-case time: unmapping 12 GiB from every endpoint pmap and the arena, with 2 MiB
@@ -1836,9 +1835,9 @@ Ps5Core, 2026-11-20.
      power-button event (`virtio_input` `KEY_POWER`; systemd-logind powers off by default). After a bounded wait
      (60 s), HALT whatever is left, `RAM_RETURN`, DETACH, FINI (≤ ~10 s, S3b), release the direct memory,
      `LoadExec("exit")`.
-   - **Home-screen close / KillApp:** whether SuspendApp precedes the kill is unknown (§6.1 Q-R2). If it does and
-     leaves time, the same Quit path runs from the suspend notification. Otherwise the core's exit handler stops the
-     guest: a power cut, and the ext4 journal replays at the next boot.
+   - **Home-screen close / KillApp:** SuspendApp precedes the kill and gives an app that asked for it up to 15 s
+     (`PS5_SESSION_LIFECYCLE.md` §5). The guest's filesystems are frozen in that time, or in the exit handler; the
+     programs in the guest are cut off.
    - **App crash:** the exit handler (power cut).
    - **Rest mode:** the app is suspended and keeps its direct memory (§6.1 F-g). What the core's threads do is
      §6.1 Q-R3.

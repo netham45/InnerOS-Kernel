@@ -40,6 +40,7 @@ static volatile sig_atomic_t stopping;
 static void usage(void)
 {
     fprintf(stderr, "usage: lklctl {init|state|status|halt|reset|k0}\n"
+        "       lklctl storage {sync|freeze}\n"
         "       lklctl boot [--iso INSTALLER.iso] [--ram-mib N [--ram-min-mib M]] [--ncpus N] [--cmdline TEXT] [--init PATH] [--init-arg A]... [--init-env K=V]... [--mount-root [--early-mounts]] [--root-disk N] [--root-part N] [--root-opts DATA] [--root-fstype T] [--mount DISK:FSTYPE:/DIR[:ro,nosuid,nodev,noexec,mkdir,part=N]]... [--xmount \"FLAGS|SOURCE|FSTYPE|/PATH[|OPTIONS]\"]... [--newroot /DIR] [--disk-ro IMAGE] [--disk-rw IMAGE] [--netdev [--net-address A.B.C.D] [--merge-loopback]] [--gpu DIR NAME [--gpu-contexts N] [--gpu-region-mib N] [--gpu-require-server] [--gpu-virgl] [--gpu-scanout WxH[@HZ] [--gpu-scanout-crc] [--gpu-display DIR NAME]]] [--snd DIR NAME [--snd-require-server]] [--no-oracle] [--perf] [--one-host-cpu[=N]] [--trace] [--alloc-audit] [--fastcall] [--fastfutex] [--fastident] [--lease-watchdog-ms N]\n"
         "       --disk-swap and --disk-grow flag the preceding disk; swap needs a writable dedicated disk, and grow needs a writable ext4 root disk.\n"
         "       --disk-stripe-set SIZE/STRIPE@P0|...|PN appends one host-only stripe set to the preceding --disk-rw disk; P0 must match that disk for the first set.\n"
@@ -1747,7 +1748,7 @@ static int command_main(int argc, char **argv)
     /* Reject unknown commands before touching a process's ABI vector. */
     const char *command = argv[1];
     if (strcmp(command,"init") && strcmp(command,"state") && strcmp(command,"status") && strcmp(command,"boot") &&
-        strcmp(command,"halt") && strcmp(command,"reset") && strcmp(command,"logs") &&
+        strcmp(command,"halt") && strcmp(command,"storage") && strcmp(command,"reset") && strcmp(command,"logs") &&
         strcmp(command,"snapshot") && strcmp(command,"test-vfs") && strcmp(command,"test-fault") &&
         strcmp(command,"test-stack") && strcmp(command,"test-lease") && strcmp(command,"test-procfail") && strcmp(command,"test-unproject") && strcmp(command,"test-prof") && strcmp(command,"test-hostops") && strcmp(command,"test-mm") &&
         strcmp(command,"spawn") && strcmp(command,"wait") && strcmp(command,"console") && strcmp(command,"bridge") && strcmp(command,"gpu") && strcmp(command,"input") && strcmp(command,"snd") && strcmp(command,"host") && strcmp(command,"host-fs") && strcmp(command,"host-exec") && strcmp(command,"rfb") && strcmp(command,"trace")) usage();
@@ -1802,6 +1803,12 @@ static int command_main(int argc, char **argv)
         struct lkl_ctl_halt_args a = { .size = sizeof(a) };
         if (argc != 2) usage();
         return control(LKL_CTL_HALT, &a, "halt");
+    }
+    if (!strcmp(command, "storage")) {
+        struct lkl_ctl_storage_args a = { .size = sizeof(a), .timeout_ms = 60000 };
+        if (argc != 3 || (strcmp(argv[2], "sync") && strcmp(argv[2], "freeze"))) usage();
+        a.cmd = !strcmp(argv[2], "freeze") ? LKL_STORAGE_FREEZE : LKL_STORAGE_SYNC;
+        return control(LKL_CTL_STORAGE, &a, "storage");
     }
     if (!strcmp(command, "reset")) {
         struct lkl_ctl_reset_args a = { .size = sizeof(a) };

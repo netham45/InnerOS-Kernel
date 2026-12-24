@@ -2,7 +2,8 @@
  * shutdown.c - HALT's mount cleanup and closing ring events (K6).
  *
  * At HALT the core releases exactly what it mounted at BOOT (rootfs.c): the extra mounts in reverse order, then the
- * root, after a sync(2); a busy mount is lazily detached (MNT_DETACH), keeping both statuses.  Nothing about any
+ * root, after a sync(2); a busy mount is lazily detached (MNT_DETACH), keeping both statuses, and what is then still
+ * mounted is frozen, so its journal is empty when Linux stops.  Nothing about any
  * particular guest userspace is known here: PID 1 (systemd) unmounts the API filesystems it mounted itself.
  * Every step is one JSON line in the log ring (the controller's LOG_READ / lklctl logs); nothing is printed.
  *
@@ -119,6 +120,12 @@ int lkl_core_shutdown_cleanup(const struct lkl_rootfs_cfg *cfg)
     r = unmount_event(&j, "/");         /* the root the core made: our own chroot, hence normally the lazy path */
     if (bad_status(r) && !first)
         first = (int)r;
+    /* Processes that still run keep a lazily detached filesystem mounted, and go on writing until Linux is stopped. */
+    if (lkl_ld32(&lkl_keep.proc_up)) {
+        r = lkl_core_storage_freeze_bound();
+        if (r && !first)
+            first = (int)r;
+    }
     return first;
 }
 

@@ -7,6 +7,7 @@
  *
  * When the controller exits (home-screen close, kill, crash, orderly quit) the handler, in that process's exit1 context (a sleepable thread context: exit1 sleeps in `_sleep` right before
  * the call), BEFORE dmem's own process_exit_vmspace_exit_done handler (priority 0x4e20) can free the app's direct memory:
+ *   0. freezes the filesystems of a guest that still runs (LKL_STORAGE_FREEZE, at most PS5_EXIT_STORAGE_MS): its written data is on the disks and its journals are empty;
  *   1. marks the core DEAD (LKL_HOST_DEAD_CONTROLLER): no Linux entry, every host sleeper unwinds, nothing new starts;
  *   2. runs the same bounded HALT as FINI (ps5_halt_bounded): guest CPUs stopped, endpoint processes killed and reaped, endpoint pmaps and the KVA arena unmapped (vmproj retire), RAM groups
  *      and kernel stacks given back, kernel threads joined, callouts drained: when HALT returns 0 nothing of the core maps or touches any guest physical page any more (LIFECYCLE

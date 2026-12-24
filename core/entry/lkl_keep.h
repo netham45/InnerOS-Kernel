@@ -157,6 +157,10 @@ struct lkl_net_stats;
 /* shutdown.c (K6): unmount what PID 1 left mounted, as ring events; closing events after the teardown. */
 struct lkl_rootfs_cfg;
 int lkl_core_shutdown_cleanup(const struct lkl_rootfs_cfg *cfg) LKL_HIDDEN;
+/* storage.c: LKL_CTL_STORAGE (lkl_core_abi.h). */
+int lkl_core_storage(lkl_u32 cmd, lkl_u32 timeout_ms) LKL_HIDDEN;
+int lkl_core_storage_busy(void) LKL_HIDDEN;      /* its thread has not left Linux yet */
+long lkl_core_storage_freeze_bound(void) LKL_HIDDEN;       /* freeze and wait, on a thread that is bound to the launcher already */
 struct lkl_lease_brief;
 void lkl_core_emit_halt_timeout_event(lkl_u32 timeout_ms);
 void lkl_core_emit_quiesce_event(int result, lkl_u32 waited_ms, int why, const struct lkl_lease_brief *lease);

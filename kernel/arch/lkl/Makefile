@@ -101,7 +101,8 @@ LKL_ENTRY_POINTS += lkl_cpu_get lkl_cpu_put \
 	lkl_external_task_get_ids \
 	lkl_external_task_adopt_orphan lkl_external_count_user_tasks \
 	lkl_ext_user_lifecycle_abort lkl_tty_bridge_attach lkl_external_console_input_wake \
-	lkl_ext_user_vfork_wait lkl_bridge_register_ops
+	lkl_ext_user_vfork_wait lkl_bridge_register_ops \
+	lkl_storage_request lkl_storage_answer
 endif
 
 ifeq ($(CONFIG_LKL_OBSERVABILITY),y)

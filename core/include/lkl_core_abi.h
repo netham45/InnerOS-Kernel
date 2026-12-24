@@ -179,7 +179,8 @@ enum lkl_ctl_op {
     LKL_CTL_RAM        = 17,    /* struct lkl_ctl_ram_args: donate / return / query guest RAM that comes from physical memory the caller (the foreground app) owns (LKL_TARGET_RAM_DONATION targets; ENOSYS elsewhere) */
     LKL_CTL_RAMMAP     = 18,    /* struct lkl_ctl_rammap_args: map guest RAM frames into the CALLER's own address space (zero-copy export to the foreground app); LKL_TARGET_RAM_DONATION targets, ENOSYS elsewhere */
     LKL_CTL_CPUSET    = 21,    /* struct lkl_ctl_cpuset_args: narrow the CALLING thread's CPU set (PS5 Game targets) */
-    LKL_CTL_OP_MAX     = 22,
+    LKL_CTL_STORAGE    = 22,    /* struct lkl_ctl_storage_args: put the guest's written data on its disks, and freeze its filesystems there */
+    LKL_CTL_OP_MAX     = 23,
     /* 0x1000.. reserved for test-only ops; present only when the blob has
      * LKL_BLOB_F_CORE_TEST (built with LKL_CORE_TEST=1, default 0). */
     LKL_CTL_TEST_BASE  = 0x1000
@@ -636,6 +637,22 @@ struct lkl_ctl_halt_args {
     lkl_u32 size;
     lkl_u32 flags;                  /* LKL_HALT_F_*; other bits are ignored */
     lkl_u32 timeout_ms;             /* 0 = core default */
+    lkl_u32 reserved;
+};
+
+/* --- STORAGE --------------------------------------------------------
+ * Make a guest that can be cut off, for a controller that is about to be suspended or killed.
+ * SYNC:   everything the guest has written so far is on its disks; the guest goes on.
+ * FREEZE: the same, then every filesystem on a disk is frozen: its journal is empty, it is marked clean, writers wait.
+ *         Cut off now, the guest needs no recovery at its next mount.  SYNC thaws it.
+ * The work goes on when the call returns EBUSY (not finished within timeout_ms; 0 = only start it), also while the controller is
+ * suspended.  ENXIO: no running guest.  EIO: Linux reported an error, nothing is frozen. */
+#define LKL_STORAGE_SYNC   1u
+#define LKL_STORAGE_FREEZE 2u
+struct lkl_ctl_storage_args {
+    lkl_u32 size;
+    lkl_u32 cmd;                    /* LKL_STORAGE_* */
+    lkl_u32 timeout_ms;
     lkl_u32 reserved;
 };
 

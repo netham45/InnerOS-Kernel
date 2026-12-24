@@ -169,6 +169,15 @@ int lkl_core_halt_boot(lkl_u32 timeout_ms)
     }
     return fake_halt_err;
 }
+static lkl_u32 fake_storage_calls, fake_storage_cmd, fake_storage_dead, fake_storage_err;
+int lkl_core_storage(lkl_u32 cmd, lkl_u32 timeout_ms)
+{
+    (void)timeout_ms;
+    fake_storage_calls++;
+    fake_storage_cmd = cmd;
+    fake_storage_dead = lkl_keep.dead_reason;
+    return fake_storage_err;
+}
 int lkl_core_teardown(lkl_u32 timeout_ms)
 {
     stub_called++; fake_teardown_calls++; ORDER(O_TEARDOWN);
@@ -1400,8 +1409,12 @@ static void test_exit_bind(void)
     feh.fn(feh.arg, NULL);
     CHECK_EQ(fake_halt_calls, 0);
     /* the controller's exit: DEAD (reason CONTROLLER) first, then the bounded HALT with the exiting thread; its pauses are not interruptible while it runs */
-    fake_halt_calls = fake_teardown_calls = 0;
+    fake_halt_calls = fake_teardown_calls = fake_storage_calls = 0;
+    fake_storage_err = LKL_EBUSY;                                      /* a freeze that does not end in time does not hold the exit up for ever */
     feh.fn(feh.arg, proc);
+    CHECK_EQ(fake_storage_calls, 1);
+    CHECK_EQ(fake_storage_cmd, LKL_STORAGE_FREEZE);
+    CHECK_EQ(fake_storage_dead, 0);                                    /* while Linux still runs: DEAD stops it */
     CHECK_EQ(lkl_keep.dead_reason, LKL_HOST_DEAD_CONTROLLER);
     CHECK_EQ(fake_halt_calls, 0);                                      /* a DEAD core goes through the drain (no orderly Linux halt body: a power cut) */
     CHECK_EQ(fake_teardown_calls, 1);

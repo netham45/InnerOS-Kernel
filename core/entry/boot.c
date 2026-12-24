@@ -571,6 +571,10 @@ static int teardown_once(lkl_u32 timeout_ms)
         TEARDOWN_BUSY("halt-body", 0, 0);
         return LKL_EBUSY;
     }
+    if (lkl_core_storage_busy()) {
+        TEARDOWN_BUSY("storage", 0, 0);
+        return LKL_EBUSY;
+    }
     if (!lkl_vec_fast_drained()) {
         TEARDOWN_BUSY("fast-inflight", 0, 0);
         return LKL_EBUSY;

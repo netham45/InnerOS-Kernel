@@ -48,3 +48,25 @@ Steps: `pr_alloc ep_alloc ep_sem ep_stack ep_ktask` (creator side, `lkl_endpoint
 - `tests/core_host_ops_host.py` (`test_stack_abandon`): `lkl_host_fini` completes after the abandon; the next init starts with clean accounting.
 - `core/proc/test/run.sh -DLKL_PROC_STEPS=1` and default: every creation step named (t_spawn_failures STEP_CASE, t_threads); knob off leaves every counter zero.
 - Mutation checks that must all die: `tests/core_teardown_mutation.py`, `tests/core_proc_steps_mutation.py`.
+
+## 5. Background, close, power off, rest mode: what the console does to the app and what the guest's disks get
+
+Read in SceShellCore, SceSysCore and libSceSystemService 10.60 (there is no 13.60 copy of them; the 13.60 kernel has the same suspend phases). Timings: 42 background events in the console logs, and the core ring of pf290 as the next loader session dumped it.
+
+| What happens | What the app gets | Time |
+|---|---|---|
+| To the background (PS button, home screen) | `isInBackgroundExecution` in `sceSystemServiceGetStatus`; no event | the app and the guest go on at full speed (2 s to 3 min seen) |
+| Close | with `sceSystemServiceEnableSuspendNotification`: event `0x20001000`, then the suspension, then SIGKILL | up to 15 s, until `sceSystemServiceDeclareReadyForSuspend`; no answer within 15 s: the app is crashed. Without the notification: killed 0.9 to 1.4 s after it went to the background |
+| Power off | the same as Close (`systemShutdown` calls `forceSuspendAllApps`), then the kill and the reboot call | the same |
+| Rest mode | the same event and suspension, no kill; event `0x10000000` on resume | the same |
+
+The event does not say which of the three follows. The core's kernel threads, the guest and the disk workers are not part of the app: only the kill stops them, through the `process_exit` handler. The handler runs before the kernel frees the app's memory and holds the exit (pf290: 10.3 s).
+
+What we do (`LKL_CTL_STORAGE`, `kernel/arch/lkl/kernel/storage.c`):
+- **Background:** SYNC is started. The guest goes on.
+- **Pre-suspend event:** FREEZE, at most 12 s, then the answer. Every filesystem on a disk is synced and frozen: the journal is empty and the filesystem is marked clean. A freeze that takes longer goes on in the core.
+- **Resume event,** or 10 s of running on after the answer: SYNC, which thaws.
+- **Kill:** the `process_exit` handler freezes a guest that still runs (at most 30 s) before it declares the core DEAD. A guest that is frozen already costs nothing. The virtio disk then writes and fsyncs what it has acknowledged.
+- **HALT of a guest that still runs** (Force off): frozen after the unmounts.
+
+A full guest shutdown does not fit: it took 20 to 59 s on the console, and before rest mode it would end the session. Programs in the guest are cut off, so journald still reports its open files as not closed.

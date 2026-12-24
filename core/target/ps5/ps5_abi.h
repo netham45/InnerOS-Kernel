@@ -102,6 +102,7 @@
 #define PS5_E_ATTACH            21          /* ATTACH failed: bits 8..15 = step (1 route, 2 attach), 16..23 = code/errno; the route is removed again */
 #define PS5_EXIT_PRIORITY       0x1000      /* core policy: run before the kernel's generic process-exit handlers */
 #define PS5_EXIT_HALT_MS        PS5_FINI_HALT_MS
+#define PS5_EXIT_STORAGE_MS     30000u      /* the guest may hold up to its dirty limit (20 % of RAM, about 2 GiB) when the app is killed without a warning */
 #define PS5_EXIT_UNBIND_MS      2000u
 #define PS5_STAGE_FLAG_SHIFT    20          /* stage argument: stage bits 0..7, MiB bits 8..19 (0..4095, 0 = 64, clamped to 32..2048), flags bits 20..31 (PS5_STAGE_F_*) */
 #define PS5_STAGE_FLAG_MASK     0xfffu

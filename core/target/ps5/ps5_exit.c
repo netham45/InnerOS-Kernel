@@ -107,6 +107,14 @@ void ps5_exit_trace_step(unsigned step, int detail)
 #endif
 }
 
+/* Killed, not quit: the guest still runs and holds data its disks do not have.  The process's memory, and so the guest's RAM, stays
+ * until the handler returns, and the disk workers are the core's own threads.  A guest that was frozen before the kill answers at once. */
+static void settle_disks(void)
+{
+    if (lkl_ld32(&lkl_keep.state) == LKL_STATE_RUNNING)
+        (void)lkl_core_storage(LKL_STORAGE_FREEZE, PS5_EXIT_STORAGE_MS);
+}
+
 int ps5_exit_teardown(void *td)
 {
     if (!ps5_exit_halt_needed())
@@ -150,6 +158,7 @@ static void ps5_exit_handler(void *arg, void *proc)
     ps5_teardown_td = td;
     ps5_ram_quiesce_skip(1);                                         /* the process is being destroyed: its RAMMAP windows go with it, HALT does not wait for a quiesce */
     __atomic_store_n(&lkl_host_donor_exiting, 1, __ATOMIC_RELEASE);  /* nor for a proof from the GPU server, which was threads of this process */
+    settle_disks();
     e = ps5_exit_teardown(td);
     /*
      * HALT failing here means guest threads may still run (a BOOT or early init that did not reach a point where the 3 s drain could stop it).  The kernel frees the donor's direct memory the moment this

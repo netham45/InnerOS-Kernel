@@ -739,6 +739,17 @@ static void sclog(const char *fmt, const char *a, const char *b)
     size_t n = strlen(sc_log);
     snprintf(sc_log + n, sizeof(sc_log) - n, fmt, a ? a : "", b ? b : "");
 }
+/* kernel/arch/lkl/kernel/storage.c: a ticket is answered after m_storage_polls looks */
+static int m_storage_freeze = -1, m_storage_polls, m_storage_err;
+static char m_storage_log[64];          /* the unmounts seen when the last request came */
+long lkl_storage_request(int freeze)
+{
+    if (no_task_eperm()) return -1;
+    m_storage_freeze = freeze;
+    snprintf(m_storage_log, sizeof(m_storage_log), "%s", strstr(sc_log, "umount:/:") ? "after-root" : "");
+    return 7;
+}
+int lkl_storage_answer(long ticket) { CHECK_EQ(ticket, 7); return m_storage_polls-- > 0 ? 1 : m_storage_err; }
 long lkl_syscall(long no, long *p)
 {
     if (no == 39 || no == 81 || sc_eperm_all) { if (no_task_eperm()) return -1; }
@@ -1279,6 +1290,58 @@ static void hm_stop(pthread_t w)
     pthread_join(w, NULL);
     hm.model = 0; hm_tree = NULL;
 }
+static void test_storage(void)
+{
+    struct lkl_ctl_boot_args b;
+    struct lkl_ctl_halt_args h = { sizeof(h), 0, 50, 0 };
+    struct lkl_ctl_reset_args r = { sizeof(r) };
+    struct lkl_ctl_storage_args s = { sizeof(s), LKL_STORAGE_SYNC, 1000, 0 };
+
+    k1_fresh(); mocks_reset();
+    CHECK_EQ(ctlk(LKL_CTL_STORAGE, &s), LKL_ENXIO);                     /* no guest */
+    b = good_boot();
+    b.flags = LKL_BOOT_F_MOUNT_ROOT; b.init_path = "/sbin/init";
+    CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
+
+    m_storage_polls = 3;
+    CHECK_EQ(ctlk(LKL_CTL_STORAGE, &s), 0);
+    CHECK_EQ(m_storage_freeze, 0);
+    CHECK(m_storage_polls < 0);                                         /* waited for the answer */
+    s.cmd = LKL_STORAGE_FREEZE;
+    CHECK_EQ(ctlk(LKL_CTL_STORAGE, &s), 0);
+    CHECK_EQ(m_storage_freeze, 1);
+    s.timeout_ms = 0; m_storage_polls = 1000;                           /* only started */
+    CHECK_EQ(ctlk(LKL_CTL_STORAGE, &s), LKL_EBUSY);
+    s.timeout_ms = 1000; m_storage_polls = 0; m_storage_err = -5;
+    CHECK_EQ(ctlk(LKL_CTL_STORAGE, &s), LKL_EIO);
+    m_storage_err = 0; s.cmd = 3;
+    CHECK_EQ(ctlk(LKL_CTL_STORAGE, &s), LKL_EINVAL);
+
+    /* a request that cannot reach Linux: the caller gets away, a second one does not pile up, teardown keeps the core for its thread */
+    s.cmd = LKL_STORAGE_FREEZE; m_storage_freeze = -1;
+    m_halt_worker_defer = 1; m_def_fn = NULL;
+    CHECK_EQ(ctlk(LKL_CTL_STORAGE, &s), LKL_EBUSY);
+    CHECK_EQ(ctlk(LKL_CTL_STORAGE, &s), LKL_EBUSY);
+    CHECK_EQ(m_storage_freeze, -1);
+    m_halt_worker_defer = 0;
+    CHECK(m_def_fn != NULL);
+    CHECK_EQ(ctlk(LKL_CTL_HALT, &h), LKL_EBUSY);
+    m_def_fn(m_def_arg);
+    CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
+    CHECK_EQ(ctlk(LKL_CTL_STORAGE, &s), LKL_ENXIO);
+    CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
+
+    /* HALT of a guest that still runs freezes what is left after the unmounts */
+    k1_fresh(); mocks_reset(); b = good_boot();
+    b.flags = LKL_BOOT_F_MOUNT_ROOT; b.init_path = "/sbin/init";
+    CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
+    m_nkthread = 1; m_storage_freeze = -1;
+    CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
+    CHECK_EQ(m_storage_freeze, 1);
+    CHECK(strcmp(m_storage_log, "after-root") == 0);
+    CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
+}
+
 static void test_halt_bounded(void)
 {
     struct lkl_ctl_boot_args b;
@@ -3472,6 +3535,7 @@ void k1_run(void)
     test_k6_shutdown_events();
     test_halt_quiesces_linux();
     test_halt_bounded();
+    test_storage();
     test_k6_orderly_stop();
     test_one_host_cpu_boot();
     test_k6_lease_watchdog();

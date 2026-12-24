@@ -267,6 +267,14 @@ static int op_cpuset(void *td, void *arg, unsigned cf)
 #endif
 }
 
+static int op_storage(void *arg, unsigned cf)
+{
+    struct lkl_ctl_storage_args a;
+    int e = get_args(cf, arg, &a, sizeof(a));
+
+    return e ? e : lkl_core_storage(a.cmd, a.timeout_ms);
+}
+
 #if LKL_CORE_TEST
 int lkl_test_halt_unbooted_ready = -1;  /* host tests: -1 = the target's constant, 0/1 forces the policy */
 #define HALT_UNBOOTED_READY() (lkl_test_halt_unbooted_ready >= 0 ? lkl_test_halt_unbooted_ready : LKL_TARGET_HALT_UNBOOTED_READY)
@@ -553,6 +561,7 @@ static int route(void *td, unsigned op, void *arg, unsigned cf)
     case LKL_CTL_BRIDGE:   return lkl_core_bridge(td, arg, cf);
     case LKL_CTL_HALT:   return op_halt(td, arg, cf);
     case LKL_CTL_RESET:  return op_reset(arg, cf);
+    case LKL_CTL_STORAGE: return op_storage(arg, cf);
     default:             return LKL_ENOSYS;
     }
 }
