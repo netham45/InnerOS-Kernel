@@ -5800,6 +5800,117 @@ static void test_worker_never_waits(void)
     check_baseline("worker-never-waits-stop");
 }
 
+/* The same for the calls that have no context of their own on the wire: renderer copies of dumb buffers, the limits, a pool chunk, the scanout's readback connection, and more unanswered calls at once
+ * than the eight threads there used to be. */
+static void test_worker_never_waits_server(void)
+{
+    enum { W = 64, H = 48, BYTES = W * H * 4, MANY = 12 };
+    struct gcfg gc = GC_DEFAULT;
+    const struct srect full = {0, 0, W, H};
+    struct { struct vh h; u64 heap, gl; } lim;
+    struct { struct vh h; u32 chunk, nr; } pool;
+    struct ment e[64];
+    struct vreq q, many[MANY];
+    u32 used, i;
+    u8 *backing, *chunk;
+
+    virgl_up(&gc);
+    gc.flags |= LKL_GPU_F_SCANOUT_CRC;
+    gc.sc_w = W; gc.sc_h = H; gc.sc_hz = 200;
+    gc.max_ctx = 64;
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(c_ctx_create(71, 2) == VR_OK && c_ctx_create(72, 2) == VR_OK);
+    render_once(71);
+    CHECK(virgl_create(90, SF_XRGB, 8, 8) == VR_OK);
+    backing = ram_alloc(BYTES, 16384);
+    CHECK(sc_create(700, SF_XRGB, W, H) == VR_OK && sc_attach(700, backing, BYTES, NULL, 0) == VR_OK);
+
+    /* the renderer copy of a dumb buffer: made, then uploaded */
+    gate_until_read(0x102);
+    q = c_res_post(VC_ATTACH, 71, 700);
+    gated_check(&q);
+    gate_until_read(5);
+    q = sc_xfer_post(700, full, 0, 0, 0);
+    gated_check(&q);
+
+    /* the first frame read back from the renderer: the readback connection is made */
+    CHECK(virgl_create_flags(91, SF_XRGB, W, H, 0) == VR_OK && c_res(VC_ATTACH, 71, 91) == VR_OK);
+    CHECK(sc_set_scanout(0, 91, full) == VR_OK);
+    gate_until_read(VT_CMD_GET_CAPSET);
+    q = sc_flush_post(91, full, 0, 0);                  /* unfenced: the program's own fences below must not queue behind it */
+    gated_check(&q);
+
+    /* the limits */
+    mkh(&lim.h, VC_SET_LIMITS, 0, 0, 0, 0);
+    lim.heap = 1ull << 30; lim.gl = 1ull << 30;
+    gate_until_read(VT_CMD_SET_LIMITS);
+    q = vg_post(&lim, sizeof(lim), NULL, 0, 24);
+    gated_check(&q);
+
+    /* a pool chunk given back */
+    chunk = ram_alloc(1u << 20, 16384);
+    for (i = 0; i < 64; i++) {
+        e[i].addr = (u64)(unsigned long)chunk;
+        e[i].len = 1u << 20;
+        e[i].pad = 0;
+    }
+    CHECK(c_pool(VC_POOL_GIVE, 0, e, 64) == VR_OK);
+    mkh(&pool.h, VC_POOL_TAKE, 0, 0, 0, 0);
+    pool.chunk = 0; pool.nr = 0;
+    gate_until_read(VT_CMD_POOL_TAKE);
+    q = vg_post(&pool, sizeof(pool), NULL, 0, 24);
+    gated_check(&q);
+
+    /* more programs waiting for the server than there were threads */
+    gate_until_read(VT_CMD_GET_CAPSET);
+    for (i = 0; i < MANY; i++)
+        many[i] = c_ctx_create_post(100 + i, 2);
+    CHECK(srv_wait_count(-1, VT_CMD_GET_CAPSET, g_gate_count + MANY - 1, 5000));
+    others_run();
+    for (i = 0; i < MANY; i++)
+        CHECK(vg_wait(&many[i], &used, 0) != 0);
+    __atomic_store_n(&S.gate_cmd, 0, __ATOMIC_SEQ_CST);
+    for (i = 0; i < MANY; i++)
+        CHECK(vg_wait(&many[i], &used, 8000) == 0 && resp_type(&many[i]) == VR_OK);
+    CHECK(gs().ctx_lost == 0 && gs().io_timeouts == 0);
+    gpu_down();
+    check_baseline("worker-never-waits-server");
+}
+
+/* A scanout image goes back to the server (its release is answered) without the device waiting for that answer. */
+static void test_release_never_waits(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    const struct srect full = {0, 0, 1024, 768}, small = {0, 0, 800, 600};
+
+    gc.flags = LKL_GPU_F_VIRGL;
+    gc.sc_w = 640; gc.sc_h = 480;
+    srv_reset();
+    __atomic_store_n(&gpu_zc_present, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.scanout_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.fence_auto, 1, __ATOMIC_SEQ_CST);
+    CHECK(wm_start() == 0);
+    wm_set(&WM.zc_global, 1);
+    CHECK(wl_up(&gc) == 0);
+    CHECK(WM_WAIT(wl_connected(1024, 768), 5000));
+    CHECK(c_ctx_create(71, 2) == VR_OK && c_ctx_create(72, 2) == VR_OK);
+    for (u32 id = 500; id < 502; id++)
+        CHECK(virgl_create_flags(id, SF_XRGB, 1024, 768, 0) == VR_OK && c_res(VC_ATTACH, 71, id) == VR_OK);
+    CHECK(sc_set_scanout(0, 500, full) == VR_OK);
+    gate_until_read(0x10C);
+    CHECK(sc_set_scanout(0, 500, small) == VR_OK);                 /* another size: the image of the old one goes back */
+    CHECK(srv_wait_count(-1, 0x10C, g_gate_count, 3000));
+    others_run();
+    __atomic_store_n(&S.gate_cmd, 0, __ATOMIC_SEQ_CST);
+    CHECK(sc_set_scanout(0, 501, full) == VR_OK && gs().ctx_lost == 0 && gs().io_errors == 0);
+    wl_down_all();
+    wm_stop();
+    check_baseline("release-never-waits");
+}
+
 /* A scanout export the server does not answer holds the scanout's jobs only. */
 static void test_export_never_waits(void)
 {

@@ -1143,18 +1143,20 @@ int
 vt_pool_read(struct gpu_dev *g, struct vt_conn *c, u32 *wanted)
 {
     for (;;) {
-        u32 m[3], got = 0;
-        int e = vt_recv_some_flags(g, c, m, sizeof(m), &got, GB_MSG_DONTWAIT);
+        u32 got = 0;
+        int e = vt_recv_some_flags(g, c, (u8 *)g->pool_rx + g->pool_got, (u32)sizeof(g->pool_rx) - g->pool_got, &got, GB_MSG_DONTWAIT);
 
         if (e == GB_EAGAIN)
-            return 0;
-        if (e == 0 && got < sizeof(m))
-            e = vt_recv(g, c, (u8 *)m + got, (u32)sizeof(m) - got);      /* a message is written whole: the rest is on its way */
+            return 0;                               /* the rest of a message comes with the next event */
         if (e != 0)
             return e;
-        if (m[0] != 1 || m[1] != VT_CMD_POOL_SUBSCRIBE)
+        g->pool_got += got;
+        if (g->pool_got < sizeof(g->pool_rx))
+            continue;
+        g->pool_got = 0;
+        if (g->pool_rx[0] != 1 || g->pool_rx[1] != VT_CMD_POOL_SUBSCRIBE)
             return GB_EPROTO;
-        *wanted = m[2];
+        *wanted = g->pool_rx[2];
     }
 }
 

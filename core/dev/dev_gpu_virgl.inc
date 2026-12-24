@@ -279,26 +279,29 @@ gpu_virgl_mirror_upload(struct gpu_dev *g, struct gpu_res *r,
     rows = (1u << 20) / stride;
     if (rows > rect->h)
         rows = rect->h;
-    if (g->sc.virgl_tmp_bytes < rows * stride) {
-        u8 *tmp = dev_alloc(rows * stride);
-
-        if (tmp == NULL)
-            return GB_ENOMEM;
-        dev_free(g->sc.virgl_tmp);
-        g->sc.virgl_tmp = tmp;
-        g->sc.virgl_tmp_bytes = rows * stride;
-    }
     for (y = 0; y < rect->h; y += rows) {
         u32 nrows = rect->h - y < rows ? rect->h - y : rows;
 
-        for (row = 0; row < nrows; row++) {
+        gpu_xfer_lock(g, g->virgl_anchor.hold);     /* released once the rows are in the socket */
+        if (g->sc.upload_tmp_bytes < nrows * stride) {
+            u8 *tmp = dev_alloc(rows * stride);
+
+            if (tmp == NULL) {
+                e = GB_ENOMEM;
+                break;
+            }
+            dev_free(g->sc.upload_tmp);
+            g->sc.upload_tmp = tmp;
+            g->sc.upload_tmp_bytes = rows * stride;
+        }
+        for (row = 0; row < nrows && e == 0; row++) {
             u64 off = ((u64)(rect->y + y + row) * r->w + rect->x) * 4;
 
-            e = sc_backing_copy(r, off, g->sc.virgl_tmp + row * stride,
+            e = sc_backing_copy(r, off, g->sc.upload_tmp + row * stride,
                                 stride, 0);
-            if (e != 0)
-                return e;
         }
+        if (e != 0)
+            break;
         dev_memset(&cmd, 0, sizeof(cmd));
         cmd.box.x = rect->x;
         cmd.box.y = rect->y + y;
@@ -308,15 +311,16 @@ gpu_virgl_mirror_upload(struct gpu_dev *g, struct gpu_res *r,
         cmd.stride = stride;
         virgl_anchor_pause(g);
         e = vt_virgl_xfer(g, &g->virgl_anchor, &cmd, r->id,
-                          g->sc.virgl_tmp, nrows * stride, 0);
+                          g->sc.upload_tmp, nrows * stride, 0);
         if (e == 0)
             e = virgl_anchor_arm(g);
         if (e != 0) {
             virgl_anchor_drop(g);
-            return e;
+            break;
         }
     }
-    return 0;
+    gpu_xfer_unlock(g, g->virgl_anchor.hold);
+    return e;
 }
 
 static void
@@ -682,8 +686,8 @@ retire_send(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c,
     struct gpu_retire_lane *lane = c != NULL ? &c->retire : &g->anchor_retire;
     int e;
 
-    if (*budget == 0 || vt_busy(vc) || (lane->job != NULL && lane->job != j))
-        return;
+    if (*budget == 0 || vt_busy(vc) || (c != NULL && c->nunref != 0) || (lane->job != NULL && lane->job != j))
+        return;                                     /* a posted UNREF goes out before a proof that depends on it */
     if (lane->job != NULL && now < lane->retry) {
         retire_wake_before(g, lane->retry);
         return;
@@ -823,6 +827,30 @@ retire_guest_blob(struct gpu_dev *g, struct gpu_job *j, struct gpu_res *r, u64 n
     }
 }
 
+/* The GUEST_BLOB polls retire_advance asked for, outside its walk (each waits for the server, so it may give the device away). */
+static void
+retire_proofs_ask(struct gpu_dev *g)
+{
+    const u64 gen = g->lead_gen;
+    struct gpu_job *j = g->retire_head;
+
+    while (j != NULL && g->lead_gen == gen) {
+        struct gpu_hold h;
+
+        if (!j->ret_ask || j->ret_done || g->mq.job != NULL || g->mem_conn.hold != NULL) {
+            j = j->ret_next;
+            continue;
+        }
+        gpu_hold_begin(g, &h, &g->mem_conn, NULL, NULL);
+        retire_guest_blob(g, j, j->ret_res, gpu_now_ms());
+        j->ret_ask = 0;
+        if (j->ret_done || j->ret_refused)
+            retire_wake_before(g, gpu_now_ms());
+        gpu_hold_end(g, &h);
+        j = g->retire_head;                      /* the list may have changed meanwhile */
+    }
+}
+
 static void
 retire_advance(struct gpu_dev *g, struct gpu_job *j, u64 now, u32 *budget)
 {
@@ -881,7 +909,7 @@ retire_advance(struct gpu_dev *g, struct gpu_job *j, u64 now, u32 *budget)
         if (have_import || j->ret_failed || *budget == 0)
             return;
         --*budget;
-        retire_guest_blob(g, j, r, now);
+        j->ret_ask = 1;                          /* asked by the worker loop: the answer is waited for, and this walk of the list must not be */
         return;
     }
     if (g->sc.rb_res == r->id && __atomic_load_n(&g->sc.rb_state, __ATOMIC_ACQUIRE) != 0) {
@@ -1655,7 +1683,13 @@ storage_step(struct gpu_dev *g, int broken)
         if (st != 0 || g->stg.next == g->stg.nruns)
             break;
         g->virgl_anchor.fixed.len = 0;              /* this chunk is answered: the next one goes out */
-        e = vt_runs_chunk_start(g, &g->virgl_anchor, VT_CMD_CREATE_GLOBAL_STORAGE, g->stg.head, 11, g->stg.runs, g->stg.nruns, g->stg.next, &g->stg.next, 1);
+        {
+            struct gpu_hold h;
+
+            gpu_hold_begin(g, &h, &g->virgl_anchor, NULL, j);
+            e = vt_runs_chunk_start(g, &g->virgl_anchor, VT_CMD_CREATE_GLOBAL_STORAGE, g->stg.head, 11, g->stg.runs, g->stg.nruns, g->stg.next, &g->stg.next, 1);
+            gpu_hold_end(g, &h);
+        }
     }
     if (st != 0) {
         GPU_IO_ERR(g);
@@ -1895,7 +1929,13 @@ virgl_attach(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c,
         }
     } else {
         GPU_PF_WAIT(j, GPF_WAIT_IMPORT_REPLY, r->id);
-        e = vt_virgl_attach(g, &c->c, r->id, &status);
+        {
+            struct gpu_hold h;
+
+            gpu_hold_begin(g, &h, &c->c, c, j);
+            e = vt_virgl_attach(g, &c->c, r->id, &status);
+            gpu_hold_end(g, &h);
+        }
         GPU_PF_UNWAIT(j);
     }
     virgl_attach_finish(g, j, c, r, e, status);
@@ -2216,11 +2256,11 @@ gpu_virgl_readback_check(struct gpu_dev *g, const struct gpu_res *r)
 
 /* Attach the resource's global reference to an open readback connection. */
 int
-gpu_virgl_readback_attach(struct gpu_dev *g, const struct gpu_res *r,
+gpu_virgl_readback_attach(struct gpu_dev *g, u32 res_id,
                           struct vt_conn *c)
 {
     u32 status = 0;
-    int e = vt_virgl_attach(g, c, r->id, &status);
+    int e = vt_virgl_attach(g, c, res_id, &status);
 
     if (e == 0 && status != 0)
         e = (int)status;
@@ -2325,40 +2365,6 @@ gpu_virgl_scanout_export_blob(struct gpu_dev *g, struct gpu_res *r,
     return 0;
 }
 
-void
-gpu_virgl_scanout_release_blob(struct gpu_dev *g, u32 slot, u32 gen, u64 handle)
-{
-    struct gpu_ctx *c;
-    u32 st = 0;
-    int e;
-
-    if (slot >= GPU_CTX_TABLE)
-        return;
-    c = &g->ctx[slot];
-    if (c->state != GC_LIVE || c->gen != gen || c->c.fd < 0)
-        return; /* gpud disowns the ticket when this connection closes */
-    if (vt_busy(&c->c)) {
-        if (g->nscanout_releases < GPU_ZC_CACHE) {
-            u32 at = g->nscanout_releases++;
-            g->scanout_releases[at].handle = handle;
-            g->scanout_releases[at].slot = slot;
-            g->scanout_releases[at].gen = gen;
-        } else {
-            /* Never discard a pinned image silently: closing this owner
-             * connection disowns all its tickets on the gpud side. */
-            GPU_CTX_LOGX(g, "ps5: gpu Venus scanout release queue full; losing ctx=%u\n", c->id);
-            ctx_lose(g, c, GL_SCANOUT_QUEUE);
-        }
-        return;
-    }
-    watch_pause(g, c);
-    e = vt_scanout_release(g, &c->c, handle, &st);
-    if (e == 0 || e == GB_E2BIG)                    /* a local refusal sent nothing: the connection (and the ticket, until it closes) stays */
-        e = watch_arm(g, c);
-    if (e != 0)
-        ctx_lose(g, c, gpu_lost_from_errno(e, GL_SCANOUT));
-}
-
 int
 gpu_virgl_scanout_export_dumb(struct gpu_dev *g, struct gpu_res *r, u32 *desc, u32 *n)
 {
@@ -2423,33 +2429,93 @@ gpu_virgl_scanout_export_dumb(struct gpu_dev *g, struct gpu_res *r, u32 *desc, u
     return 0;
 }
 
+static int
+scanout_release_queue(struct gpu_dev *g, u32 slot, u32 gen, u64 handle)
+{
+    u32 at;
+
+    if (g->nscanout_releases == 2u * GPU_ZC_CACHE)
+        return -1;
+    at = g->nscanout_releases++;
+    g->scanout_releases[at].handle = handle;
+    g->scanout_releases[at].slot = slot;
+    g->scanout_releases[at].gen = gen;
+    return 0;
+}
+
+void
+gpu_virgl_scanout_release_blob(struct gpu_dev *g, u32 slot, u32 gen, u64 handle)
+{
+    struct gpu_ctx *c;
+
+    if (slot >= GPU_CTX_TABLE)
+        return;
+    c = &g->ctx[slot];
+    if (c->state != GC_LIVE || c->gen != gen || c->c.fd < 0)
+        return; /* gpud disowns the ticket when this connection closes */
+    if (scanout_release_queue(g, slot, gen, handle) != 0) {
+        /* Never discard a pinned image silently: closing this owner
+         * connection disowns all its tickets on the gpud side. */
+        GPU_CTX_LOGX(g, "ps5: gpu Venus scanout release queue full; losing ctx=%u\n", c->id);
+        ctx_lose(g, c, GL_SCANOUT_QUEUE);
+    }
+}
+
+/* A release waits for its reply and is asked for from the middle of scanout work: queued, the worker loop sends it (scanout_releases_send). */
 void
 gpu_virgl_scanout_release(struct gpu_dev *g, u64 handle)
 {
-    u32 st = 0;
-    int e;
-
     if (!g->virgl_scanout || g->virgl_anchor.fd < 0)
         return;
-    if (vt_busy(&g->virgl_anchor)) {
-        /* No new cache entry can be exported while its wire is occupied. */
-        if (g->nscanout_releases < GPU_ZC_CACHE) {
-            u32 at = g->nscanout_releases++;
-            g->scanout_releases[at].handle = handle;
-            g->scanout_releases[at].slot = GPU_CTX_TABLE;
-            g->scanout_releases[at].gen = 0;
-        } else {
-            GPU_CTX_LOGX(g, "ps5: gpu VirGL scanout release queue full; losing anchor\n");
-            virgl_anchor_drop(g); /* gpud disowns all this connection's tickets */
-        }
-        return;
+    if (scanout_release_queue(g, GPU_CTX_TABLE, 0, handle) != 0) {
+        GPU_CTX_LOGX(g, "ps5: gpu VirGL scanout release queue full; losing anchor\n");
+        virgl_anchor_drop(g); /* gpud disowns all this connection's tickets */
     }
-    virgl_anchor_pause(g);
-    e = vt_scanout_release(g, &g->virgl_anchor, handle, &st);
-    if (e == 0)
-        e = virgl_anchor_arm(g);
-    if (e != 0)
-        virgl_anchor_drop(g);
+}
+
+/* The queued releases whose wire is idle go out; `only` != NULL: that connection's, from inside its region (before an export takes a ticket). */
+void
+scanout_releases_send(struct gpu_dev *g, const struct vt_conn *only)
+{
+    const u64 gen0 = g->lead_gen;
+    u32 at = 0;
+
+    while (at < g->nscanout_releases && (only != NULL || g->lead_gen == gen0)) {
+        const u32 slot = g->scanout_releases[at].slot, gen = g->scanout_releases[at].gen;
+        const u64 handle = g->scanout_releases[at].handle;
+        struct gpu_ctx *c = slot < GPU_CTX_TABLE ? &g->ctx[slot] : NULL;
+        struct vt_conn *vc = c != NULL ? &c->c : &g->virgl_anchor;
+        struct gpu_hold h;
+        u32 st = 0;
+        int e;
+
+        if (only != NULL ? vc != only || vc->fixed.len != 0 : vt_busy(vc) || vc->hold != NULL) {
+            at++;
+            continue;
+        }
+        g->scanout_releases[at] = g->scanout_releases[--g->nscanout_releases];
+        if (vc->fd < 0 || (c != NULL && (c->state != GC_LIVE || c->gen != gen)))
+            continue;                               /* gpud disowns the ticket when this connection closes */
+        gpu_hold_begin(g, &h, vc, c, NULL);
+        if (c != NULL)
+            watch_pause(g, c);
+        else
+            virgl_anchor_pause(g);
+        e = vt_scanout_release(g, vc, handle, &st);
+        gpu_hold_end(g, &h);
+        if (c == NULL) {
+            if (e == 0)
+                e = virgl_anchor_arm(g);
+            if (e != 0)
+                virgl_anchor_drop(g);
+        } else {
+            if (e == 0 || e == GB_E2BIG)            /* a local refusal sent nothing: the connection (and the ticket, until it closes) stays */
+                e = watch_arm(g, c);
+            if (e != 0)
+                ctx_lose(g, c, gpu_lost_from_errno(e, GL_SCANOUT));
+        }
+        at = 0;
+    }
 }
 
 /* Virgl's own TRANSFER3D command (opcode 43) reads/writes the resource's

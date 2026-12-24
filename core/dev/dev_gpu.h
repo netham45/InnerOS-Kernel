@@ -709,6 +709,7 @@ struct gpu_job {
     int ret_failed, ret_done;
     int ret_abandon;                /* RET_ABANDON_*: the proof cannot come (quarantined / lost context): answer the guest, keep the host object pinned */
     int ret_orphan;                 /* a pinned resource's own proof job: heap allocated, no guest request, never returned to the job pool */
+    int ret_ask;                    /* GUEST_BLOB is to be asked (retire_proofs_ask) */
     int ret_guest;                  /* (with ret_orphan) a guest-page resource's proof: its UNREF was answered at once, the proved id goes to LKL_PROOFS; no deadline */
     int ret_refused;                /* the server refused the guest-page proof for good: the pages stay in the record, the id never comes back */
     u64 ret_retry_at;               /* orphan: gpu_now_ms() of the next proof attempt */
@@ -896,7 +897,7 @@ struct gpu_ctx {
         u64 gbytes;
         u32 head[6];                /* the request's head words (type, flags, size, blob id) */
     } blob;
-    u32 *unref_ids;                 /* server ids of its guest-page blobs the guest unreffed while this connection owed a reply: their RESOURCE_UNREF goes out once it is free (ctx_unref_flush) */
+    u32 *unref_ids;                 /* server ids of its guest-page blobs the guest unreffed while this connection owed a reply: their RESOURCE_UNREF goes out once it is free (ctx_unref_flush; 0 = CONTEXT_CLOSING) */
     u32 nunref, unref_cap;
     struct gpu_job *attach_job;      /* outstanding RESOURCE_ATTACH_GLOBAL reply */
     u32 attach_id, attach_vseq;
@@ -997,6 +998,8 @@ struct gpu_scanout {
     u32 src_w, src_h;               /* framebuffer dimensions */
     u32 blob_stride, blob_off, blob_fmt; /* validated plane 0 layout */
     u8 *virgl_tmp;                  /* reusable damaged-rectangle readback buffer */
+    u8 *upload_tmp;                 /* mirror upload rows (under gpu_xfer_lock: a send may give the device away) */
+    u32 upload_tmp_bytes;
     u32 virgl_tmp_bytes;
     int zc;                         /* the bound resource is presented as the server's image (zero-copy route) */
     u64 img_handle;                 /* the CURRENT scanout image's handle (0 = none): a mirror of zc_ent[img_cur] */
@@ -1052,6 +1055,7 @@ struct gpu_scanout {
     u32 rb_kick, rb_state, rb_stop;
     struct vt_conn rb_conn;         /* worker sets up and closes; executor uses while rb_state == 1 */
     int rb_keep;                    /* rb_conn is the live readback connection + virgl context, kept across frames (worker only) */
+    int rb_connect;                 /* the readback thread makes the connection for this frame */
     u32 rb_keep_gen;                /* the anchor generation it was made under */
     int rb_close_after;             /* retire requested while a frame was in flight: sc_readback_done closes the connection after its GET + UNREF (worker only) */
     struct vgpu_xfer_3d rb_cmd;
@@ -1103,7 +1107,7 @@ struct gpu_ftrack {
 };
 
 /* ---- blocking waits (dev_gpu.c "the device and its threads") ------------------------------------------------------------------------------------------- */
-#define GPU_SPARES 8u               /* threads that can sit in a wait while another one serves the device */
+#define GPU_SPARES (LKL_GPU_MAX_CONTEXTS + 4u)  /* threads that can sit in a wait while another one serves the device: one per connection (contexts, anchor, mem), made as needed */
 
 /* A region of a job whose server calls may wait (on the waiting thread's stack).  At the first call that would block, the thread gives the device to another one; the jobs that would touch what the
  * region holds wait in hq_head until it ends. */
@@ -1112,7 +1116,8 @@ struct gpu_hold {
     struct vt_conn *vc;             /* the connection whose calls may wait; NULL = a nested region (does nothing) */
     struct gpu_ctx *c;              /* a context region, NULL = a region of the anchor */
     u32 ctx_id, rid;                /* the job's context and resource (0 = none) */
-    u8 anchor, sc, yielded;         /* uses the anchor / is a scanout export / this thread gave the device away */
+    u8 anchor, sc, yielded;         /* uses the anchor / works on the scanout / this thread gave the device away */
+    u8 mem, limits;                 /* uses mem_conn / changes the limits and capsets */
 };
 
 struct gpu_dev {
@@ -1157,7 +1162,7 @@ struct gpu_dev {
     struct gpu_job *anchor_head, *anchor_tail;  /* jobs waiting for the in-flight fixed anchor wire slot */
     u64 retire_due, retire_nonce;
     struct gpu_retire_lane anchor_retire;
-    struct { u64 handle; u32 slot, gen; } scanout_releases[GPU_ZC_CACHE]; /* queued until owning wire is idle */
+    struct { u64 handle; u32 slot, gen; } scanout_releases[2u * GPU_ZC_CACHE]; /* sent by the worker loop when the owning wire is idle */
     u32 nscanout_releases;
     struct gpu_evt *evq;
     u32 evq_head, evq_tail, evq_cap;    /* indices count up; entries = tail - head */
@@ -1170,6 +1175,7 @@ struct gpu_dev {
     u32 run_word, run_seq;          /* g->lock; run_seq is bumped (then woken) at every change a waiting thread looks at */
     u32 lead, resume_wait, threads_exit;    /* g->lock: a thread has the worker role / threads waiting to take the device back / the teardown is done */
     u32 nidle;                      /* spare threads waiting for the worker role */
+    u32 posts;                      /* some context has unref_ids to send */
     void *lead_td;                  /* the thread with the worker role */
     u32 lead_gen;                   /* bumped when the role is given away */
     u32 nspare;
@@ -1207,6 +1213,8 @@ struct gpu_dev {
         u32 head[11];
     } stg;
     struct vt_conn pool_sub;        /* the POOL_SUBSCRIBE connection (opened with the capsets, watched in the kqueue) */
+    u32 pool_rx[3];                 /* the change message being received */
+    u32 pool_got;
     u32 pool_sub_gen;
     int pool_sub_armed;
     struct gpu_pool_chunk { struct vgpu_mem_entry *ents; u32 n; u64 bytes; } pool[GPU_POOL_MAX];   /* chunks the guest gave (ents != NULL) */
@@ -1332,7 +1340,7 @@ void gpu_virgl_scanout_release_blob(struct gpu_dev *g, u32 slot, u32 gen, u64 ha
 void gpu_virgl_scanout_release(struct gpu_dev *g, u64 handle);                                  /* zero-copy: SCANOUT_RELEASE (a lost anchor needs none) */
 int gpu_virgl_readback_check(struct gpu_dev *g, const struct gpu_res *r);                        /* anchor generation + readable format */
 int gpu_virgl_readback_connect(struct gpu_dev *g, struct vt_conn *c);                            /* connect + handshake + capset check + CONTEXT_INIT */
-int gpu_virgl_readback_attach(struct gpu_dev *g, const struct gpu_res *r, struct vt_conn *c);    /* ATTACH_GLOBAL of the resource */
+int gpu_virgl_readback_attach(struct gpu_dev *g, u32 res_id, struct vt_conn *c);            /* ATTACH_GLOBAL of the resource */
 u64  sc_deadline_ms(struct gpu_dev *g);                             /* the worker's next timer deadline (0 = none) */
 void sc_readback_done(struct gpu_dev *g);                       /* worker consumes a completed executor transfer before other events */
 void sc_tick(struct gpu_dev *g);                                    /* run due timers */
@@ -1406,6 +1414,7 @@ void gpu_xfer_lock(struct gpu_dev *g, struct gpu_hold *h); /* the one transfer b
 void gpu_xfer_unlock(struct gpu_dev *g, const struct gpu_hold *h);
 void gpu_hold_begin(struct gpu_dev *g, struct gpu_hold *h, struct vt_conn *vc, struct gpu_ctx *c, const struct gpu_job *j);   /* calls on `vc` may give the device away until gpu_hold_end */
 void gpu_hold_end(struct gpu_dev *g, struct gpu_hold *h);
+void scanout_releases_send(struct gpu_dev *g, const struct vt_conn *only);                        /* the queued releases whose wire is idle */
 void gpu_ctx_resumed(struct gpu_dev *g, struct gpu_ctx *c);    /* after a context region that gave the device away, once nothing of the job is left to send */
 #ifdef LKL_DEV_TEST
 extern u32 gpu_hold_off;                         /* host tests: 1 = gpu_yield never gives the device away */

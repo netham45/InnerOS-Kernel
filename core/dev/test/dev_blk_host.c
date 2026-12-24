@@ -225,6 +225,7 @@ int lkl_get_free_irq(const char *u) { (void)u; g_irq_numbers_used++; return g_ir
 void lkl_put_irq(int i, const char *u) { (void)i; (void)u; g_irq_numbers_used--; }
 int lkl_is_running(void) { return g_running; }
 int lkl_host_is_dead(void) { return atomic_load(&g_dead); }
+lkl_u32 lkl_host_donor_exiting;                          /* core/host/host.c (dev_gpu_vtest.c reads it) */
 int (*lkl_host_ram_exports_live)(void);   /* the gpu device's in-place hold hook (core/host/host.c in the blob and the other host tests): no RAMMAP windows here */
 lkl_u64 lkl_host_gpu_guest_bytes;         /* the gpu device's guest-page record (core/host/host.c) */
 void *lkl_host_gpu_xferbuf(void) { return NULL; }   /* core/host/host_mem.c (not linked): the gpu device's transfer buffer, never used here */

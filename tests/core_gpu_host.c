@@ -222,6 +222,8 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "import_pending") == 0) RUN(test_import_pending);
     if (only == NULL || strcmp(only, "worker_never_waits") == 0) RUN(test_worker_never_waits);
     if (only == NULL || strcmp(only, "export_never_waits") == 0) RUN(test_export_never_waits);
+    if (only == NULL || strcmp(only, "worker_never_waits_server") == 0) RUN(test_worker_never_waits_server);
+    if (only == NULL || strcmp(only, "release_never_waits") == 0) RUN(test_release_never_waits);
     if (only == NULL || strcmp(only, "dumb_mirror_on_render") == 0) RUN(test_dumb_mirror_on_render);
     if (only == NULL || strcmp(only, "quota") == 0) RUN(test_quota);
     if (only == NULL || strcmp(only, "submit") == 0) RUN(test_submit);

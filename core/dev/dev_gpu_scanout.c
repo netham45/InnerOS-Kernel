@@ -585,6 +585,24 @@ sc_copy_pixel_row(u8 *dst, const u8 *src, u32 width, u32 fmt)
     }
 }
 
+static int
+sc_rb_frame(struct gpu_dev *g)
+{
+    struct gpu_scanout *sc = &g->sc;
+    struct vgpu_xfer_3d *cmd = &sc->rb_cmd;
+    int e = 0;
+
+    if (sc->rb_connect)
+        e = gpu_virgl_readback_connect(g, &sc->rb_conn);
+    if (e == 0)
+        e = gpu_virgl_readback_attach(g, sc->rb_res, &sc->rb_conn);
+    if (e == 0)
+        e = vt_virgl_xfer(g, &sc->rb_conn, cmd, sc->rb_res, sc->rb_pixels, cmd->box.w * cmd->box.h * 4u, 1);
+    if (e == 0)
+        e = vt_res_unref(g, &sc->rb_conn, sc->rb_res);   /* the connection and its context stay; the next frame's ATTACH_GLOBAL follows in order */
+    return e;
+}
+
 /* The readback executor owns only its vtest connection and private pixels.
  * The worker owns all jobs, resources, presenter buffers, and frame callbacks.
  * The server's ATTACH_GLOBAL reference was acquired before publication. */
@@ -607,8 +625,7 @@ sc_readback_main(void *arg)
             GPIPE_EV(GPE_RB_BEGIN);
             GPU_PF_POINT(GPU_FRAME_STAGE, sc->pf_rb_frame, GPF_FRAME_RB_BEGIN,
                          (u64)cmd->box.w * cmd->box.h * 4u);
-            sc->rb_error = vt_virgl_xfer(g, &sc->rb_conn, cmd, sc->rb_res,
-                                        sc->rb_pixels, cmd->box.w * cmd->box.h * 4u, 1);
+            sc->rb_error = sc_rb_frame(g);
             GTL(GTL_RB_END, 0);
             GPIPE_EV(GPE_RB_END);
             GPU_PF_POINT(GPU_FRAME_STAGE, sc->pf_rb_frame, GPF_FRAME_RB_END, (u32)sc->rb_error);
@@ -720,12 +737,13 @@ sc_frame_gap(struct gpu_dev *g)
 }
 static void sc_unbind(struct gpu_dev *g);
 
-/* Open the readback connection for one frame of resource r (worker only; rb_state == 0).  ONE vtest connection + virgl context serves every frame: only the resource reference (ATTACH_GLOBAL before
+/* One frame of resource r is about to be read (worker only; rb_state == 0).  ONE vtest connection + virgl context serves every frame: only the resource reference (ATTACH_GLOBAL before
  * the GET, UNREF after it) is per frame.  A connection made under another anchor generation (the server was replaced) or a dead one is dropped and rebuilt; any failure closes it; it is also closed
  * when the scanout is disabled or the renderer anchor is lost (sc_rb_retire) and at sc_stop.  A connection + CONTEXT_INIT per frame (every earlier core) cost the server a vrend context per frame
- * that gpud never gave back (~8 MiB/s of the PS5 compositor's memory at 30 fps: the glmark2 death). */
+ * that gpud never gave back (~8 MiB/s of the PS5 compositor's memory at 30 fps: the glmark2 death).  The server calls are all made by the readback thread (sc_rb_frame): none of them holds the
+ * device. */
 static int
-sc_rb_open(struct gpu_dev *g, const struct gpu_res *r)
+sc_rb_prepare(struct gpu_dev *g, const struct gpu_res *r)
 {
     struct gpu_scanout *sc = &g->sc;
     int e = gpu_virgl_readback_check(g, r);
@@ -736,20 +754,11 @@ sc_rb_open(struct gpu_dev *g, const struct gpu_res *r)
         vt_close(g, &sc->rb_conn);
         sc->rb_keep = 0;
     }
-    if (!sc->rb_keep) {
-        e = gpu_virgl_readback_connect(g, &sc->rb_conn);
-        if (e != 0)
-            return e;
-        sc->rb_keep = 1;
-        sc->rb_keep_gen = g->virgl_anchor_gen;
-    }
+    sc->rb_connect = !sc->rb_keep;
+    sc->rb_keep = 1;
+    sc->rb_keep_gen = g->virgl_anchor_gen;
     sc->rb_close_after = 0;
-    e = gpu_virgl_readback_attach(g, r, &sc->rb_conn);
-    if (e != 0) {
-        vt_close(g, &sc->rb_conn);
-        sc->rb_keep = 0;
-    }
-    return e;
+    return 0;
 }
 
 /* The scanout stops showing 3D frames (disabled) or the renderer anchor went away: the persistent connection ends.  Idle: closed now.  A frame in flight still owns it: it is closed by
@@ -857,10 +866,8 @@ sc_readback_done(struct gpu_dev *g)
     GPIPE_EV(GPE_PICK);
     GPU_PF_POINT(GPU_FRAME_STAGE, sc->pf_rb_frame, GPF_FRAME_PICKUP, 0);
     e = sc->rb_error;
-    if (e == 0 && sc->rb_keep && !sc->rb_close_after && vt_res_unref(g, &sc->rb_conn, sc->rb_res) == 0) {
-        /* the connection and its context stay; only the resource reference ends, in order on this connection (the next frame's ATTACH_GLOBAL follows it) */
-    } else {
-        vt_close(g, &sc->rb_conn);                /* a failed GET / UNREF, or a retire that arrived while this frame was in flight: the connection ends (the server drops its references) */
+    if (e != 0 || !sc->rb_keep || sc->rb_close_after) {
+        vt_close(g, &sc->rb_conn);                /* a failed connect / GET / UNREF, or a retire that arrived while this frame was in flight: the connection ends (the server drops its references) */
         sc->rb_keep = 0;
         sc->rb_close_after = 0;
     }
@@ -1112,6 +1119,7 @@ sc_export_ahead(struct gpu_dev *g, const struct gpu_job *j, struct gpu_res *r, c
     }
     gpu_hold_begin(g, &h, owner != NULL ? &owner->c : &g->virgl_anchor, owner, j);
     h.sc = 1;
+    scanout_releases_send(g, owner != NULL ? &owner->c : &g->virgl_anchor);    /* their tickets are free before another one is taken */
     sc->ahead.n = 0;
     sc->ahead.err = sc_export(g, r, v, sc->ahead.desc, &sc->ahead.n);
     gpu_hold_end(g, &h);
@@ -1499,7 +1507,7 @@ sc_pump(struct gpu_dev *g)
                 sc->rb_pixels = tmp;
                 sc->rb_capacity = n;
             }
-            readback_error = sc_rb_open(g, r);
+            readback_error = sc_rb_prepare(g, r);
             if (readback_error == 0) {
                 dev_memset(&sc->rb_cmd, 0, sizeof(sc->rb_cmd));
                 sc->rb_cmd.box.x = box.x;
@@ -1888,8 +1896,13 @@ do_transfer(struct gpu_dev *g, struct gpu_job *j)
     if (g->virgl_anchor.fd >= 0 && r->ctx_gen == g->virgl_anchor_gen && !sc_res_imported(g, r))
         r->mirror_stale = 1;                        /* the display shows the guest's pages; the texture is brought up to date when a context attaches it again */
     else if (g->virgl_anchor.fd >= 0 && r->ctx_gen == g->virgl_anchor_gen) {
-        int e = gpu_virgl_mirror_upload(g, r, &c.r);
+        struct gpu_hold h;
+        int e;
 
+        gpu_hold_begin(g, &h, &g->virgl_anchor, NULL, j);
+        h.sc = 1;
+        e = gpu_virgl_mirror_upload(g, r, &c.r);
+        gpu_hold_end(g, &h);
         if (e != 0) {
             GPU_IO_ERR(g);
             reply(g, j, VGPU_RESP_ERR_UNSPEC);
@@ -2220,8 +2233,14 @@ do_flush(struct gpu_dev *g, struct gpu_job *j)
     dmg.h = hit.h;
     /* A dumb framebuffer a guest GL context imported may predate the current server: its host texture is re-established lazily at the first visible flush.  One nobody imported has none (sc_res_imported). */
     if (r->kind == GRK_2D && g->config[12] == 3 &&
-        g->virgl_anchor.fd >= 0 && r->ctx_gen != g->virgl_anchor_gen && sc_res_imported(g, r))
+        g->virgl_anchor.fd >= 0 && r->ctx_gen != g->virgl_anchor_gen && sc_res_imported(g, r)) {
+        struct gpu_hold h;
+
+        gpu_hold_begin(g, &h, &g->virgl_anchor, NULL, j);
+        h.sc = 1;
         (void)gpu_virgl_mirror_create(g, r);
+        gpu_hold_end(g, &h);
+    }
     if (sc->wait_head == NULL) {
         sc->guest_fallback = 0;
         sc->wait_due_ms = gpu_now_ms() + sc->pace_ms * GPU_SC_FRAME_WAIT_PERIODS;
@@ -2632,6 +2651,9 @@ sc_stop(struct gpu_dev *g)
     dev_free(sc->virgl_tmp);
     sc->virgl_tmp = NULL;
     sc->virgl_tmp_bytes = 0;
+    dev_free(sc->upload_tmp);
+    sc->upload_tmp = NULL;
+    sc->upload_tmp_bytes = 0;
     sc->connected = 0;
     sc_complete_all(g);
     if (sc->pres->close != NULL)
