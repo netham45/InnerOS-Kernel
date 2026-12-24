@@ -105,6 +105,7 @@ def parse_headers(include_dir):
     one = re.search(r'#define\s+LKL_KIMPORTS_OPTIONAL\(X\)([^\n]*)', kimp)
     h['kimports_optional'] = re.findall(r'X\((\w+)\)', strip_comments(one.group(1)))
     h['kimports_required'] = re.findall(r'X\((\w+)\)', macro_body(kimp, 'LKL_KIMPORTS_REQUIRED'))
+    h['kimports_loader'] = re.findall(r'X\((\w+)\)', re.search(r'#define\s+LKL_KIMPORTS_LOADER\(X\)([^\n]*)', kimp).group(1))
     h['kabi_offsets'] = re.findall(r'X\((\w+),\s*(\w+)\)', macro_body(kabi, 'LKL_KABI_OFFSETS'))
     h['kabi_optional'] = re.findall(r'X\((\w+),\s*(\w+)\)', macro_body(kabi, 'LKL_KABI_OPTIONAL_OFFSETS'))
     h['kabi_cap_stack_syscall_args'] = int(re.search(

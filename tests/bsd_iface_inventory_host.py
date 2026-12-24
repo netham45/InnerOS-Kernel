@@ -19,6 +19,13 @@ MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
 
 
+def evidence(path):
+    """The ledgers of the native 11.x/14.x qualification runs: artifacts/ is not part of this repository."""
+    if not (ROOT / path).is_file():
+        raise unittest.SkipTest(f'qualification ledger not in this tree: {path}')
+    return json.loads((ROOT / path).read_text())
+
+
 class BsdInterfaceInventory(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -27,7 +34,8 @@ class BsdInterfaceInventory(unittest.TestCase):
     def test_tracked_outputs_match_current_source(self):
         json_path = ROOT / 'artifacts/bsd-interface-inventory.json'
         md_path = ROOT / 'docs/BSD_INTERFACE_INVENTORY.md'
-        self.assertEqual(json.loads(json_path.read_text()), self.inventory)
+        if json_path.is_file():                         # generated, not tracked (artifacts/ is ignored)
+            self.assertEqual(json.loads(json_path.read_text()), self.inventory)
         catalog_path = ROOT / 'kmod/lkl_ifacetest/iface_catalog.h'
         self.assertEqual(catalog_path.read_text(), MODULE.catalog_header(self.inventory))
         names = [entry['short_name'] for entry in self.inventory['entries']]
@@ -62,10 +70,10 @@ class BsdInterfaceInventory(unittest.TestCase):
                     if marker.exists() else ROOT)
         with tempfile.TemporaryDirectory(dir=worktree / 'build') as directory:
             snapshot = Path(directory) / 'source'
-            external = worktree.parent / 'lkl-freebsd/vendor/freebsd-src/sys/sys/param.h'
+            external = worktree / 'vendor/freebsd-src/sys/sys/param.h'
             self.assertTrue(external.is_file())
             self.assertEqual(MODULE.bsd_iface_extract.Source(external, snapshot).relative,
-                             '../lkl-freebsd/vendor/freebsd-src/sys/sys/param.h')
+                             'vendor/freebsd-src/sys/sys/param.h')
 
     def test_catalog_excludes_only_proved_name_collisions(self):
         entries = MODULE.runnable_entries(self.inventory)
@@ -187,7 +195,7 @@ class BsdInterfaceInventory(unittest.TestCase):
                         self.assertEqual(row[key], source_row[key])
 
     def test_v161_join_preserves_retirements_and_original605(self):
-        join = json.loads((ROOT / 'artifacts/bsd-interface-v161-join.json').read_text())
+        join = evidence('artifacts/bsd-interface-v161-join.json')
         entries = {id for row in join['entries'] for id in row['current_ids']}
         entries.update(row['id'] for row in join['new_contracts'])
         self.assertEqual(len(entries), join['current_retained_entries'])
@@ -210,7 +218,7 @@ class BsdInterfaceInventory(unittest.TestCase):
             self._assert_native_execution(contract['id'], contract['native_execution'])
 
     def test_v162_join_accounts_for_every_current_and_original_contract(self):
-        join = json.loads((ROOT / 'artifacts/bsd-interface-v162-join.json').read_text())
+        join = evidence('artifacts/bsd-interface-v162-join.json')
         parent_path = ROOT / join['previous_join']
         parent = json.loads(parent_path.read_text())
         self.assertEqual(join['previous_join_sha256'],
@@ -219,7 +227,7 @@ class BsdInterfaceInventory(unittest.TestCase):
                          parent['current_retained_entries'])
         self.assertEqual(join['previous_inventory_sha256'],
                          parent['current_inventory_sha256'])
-        delta = json.loads((ROOT / 'artifacts/bsd-interface-v163-checkpoint-delta.json').read_text())
+        delta = evidence('artifacts/bsd-interface-v163-checkpoint-delta.json')
         sealed = subprocess.run(
             ['git', 'show', delta['baseline_commit'] + ':artifacts/bsd-interface-inventory.json'],
             cwd=ROOT, capture_output=True, check=True).stdout
@@ -391,7 +399,7 @@ class BsdInterfaceInventory(unittest.TestCase):
                                  (item['inventory_id'], item['tier']))
 
     def test_readside_native_proof_and_tier_conditional_guard(self):
-        delta = json.loads((ROOT / 'artifacts/bsd-interface-v163-checkpoint-delta.json').read_text())
+        delta = evidence('artifacts/bsd-interface-v163-checkpoint-delta.json')
         proof = json.loads((ROOT / 'artifacts/bsd-interface-v163-readside-native-proof-v2.json').read_text())
         self._assert_readside_native_proof(delta, proof)
         # A changed claimed source digest must fail even when the current
@@ -559,7 +567,7 @@ class BsdInterfaceInventory(unittest.TestCase):
         self.assertEqual(seen, {(entry, tier) for entry in new_ids for tier in tiers})
 
     def test_hostops_native_proof_records_eight_new_ids_on_three_stock_tiers(self):
-        delta = json.loads((ROOT / 'artifacts/bsd-interface-v163-checkpoint-delta.json').read_text())
+        delta = evidence('artifacts/bsd-interface-v163-checkpoint-delta.json')
         proof = json.loads((ROOT / 'artifacts/bsd-interface-v163-hostops-native-proof.json').read_text())
         self._assert_hostops_native_proof(delta, proof)
         broken = copy.deepcopy(proof)
@@ -598,7 +606,7 @@ class BsdInterfaceInventory(unittest.TestCase):
             run(broken, False)
 
     def test_socket_bridge_layout_native_proof_records_two_ids_on_three_stock_tiers(self):
-        delta = json.loads((ROOT / 'artifacts/bsd-interface-v163-checkpoint-delta.json').read_text())
+        delta = evidence('artifacts/bsd-interface-v163-checkpoint-delta.json')
         proof_file = 'artifacts/bsd-interface-v163-wayland-bridge-phase-a-native-proof.json'
         proof = json.loads((ROOT / proof_file).read_text())
         # IDs added to the delta after this proof's baseline (the shared-memory window slice) are not its own.
@@ -613,7 +621,7 @@ class BsdInterfaceInventory(unittest.TestCase):
         self._assert_proof_is_pinned(proof, run, 'kmod/lkl_ifacetest/iface_inline.c')
 
     def test_shared_memory_window_native_proof_records_thirteen_ids_on_three_stock_tiers(self):
-        delta = json.loads((ROOT / 'artifacts/bsd-interface-v163-checkpoint-delta.json').read_text())
+        delta = evidence('artifacts/bsd-interface-v163-checkpoint-delta.json')
         proof_file = 'artifacts/bsd-interface-v163-wayland-bridge-native-proof.json'
         proof = json.loads((ROOT / proof_file).read_text())
         run = lambda p, receipts=True: self._assert_native_stream_proof(
@@ -638,7 +646,7 @@ class BsdInterfaceInventory(unittest.TestCase):
         self._assert_proof_is_pinned(proof, run, 'kmod/lkl_loader/lkl_tables.c')
 
     def test_smp_rendezvous_native_proof_records_three_ids_on_three_stock_tiers(self):
-        delta = json.loads((ROOT / 'artifacts/bsd-interface-v163-checkpoint-delta.json').read_text())
+        delta = evidence('artifacts/bsd-interface-v163-checkpoint-delta.json')
         proof_file = 'artifacts/bsd-interface-v163-smp-rendezvous-native-proof.json'
         proof = json.loads((ROOT / proof_file).read_text())
         run = lambda p, receipts=True: self._assert_native_stream_proof(
@@ -666,7 +674,7 @@ class BsdInterfaceInventory(unittest.TestCase):
                 self.assertEqual(row['detail'], '', (item['inventory_id'], item['tier']))
 
     def test_memfd_object_native_proof_records_seven_ids_on_three_stock_tiers(self):
-        delta = json.loads((ROOT / 'artifacts/bsd-interface-v163-checkpoint-delta.json').read_text())
+        delta = evidence('artifacts/bsd-interface-v163-checkpoint-delta.json')
         proof_file = 'artifacts/bsd-interface-v163-memfd-objects-native-proof.json'
         proof = json.loads((ROOT / proof_file).read_text())
         run = lambda p, receipts=True: self._assert_native_stream_proof(delta, p, proof_file, 246, self._proof_ids('smpa', 'kq', 'b3', 'fp', 'b6', 'sl', 'b9b'), receipts)
@@ -683,7 +691,7 @@ class BsdInterfaceInventory(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self._assert_b4_details(broken)
     def test_smp_rendezvous_action_hook_native_proof_on_three_stock_tiers(self):
-        delta = json.loads((ROOT / 'artifacts/bsd-interface-v163-checkpoint-delta.json').read_text())
+        delta = evidence('artifacts/bsd-interface-v163-checkpoint-delta.json')
         proof_file = 'artifacts/bsd-interface-v163-smp-rendezvous-action-native-proof.json'
         proof = json.loads((ROOT / proof_file).read_text())
         run = lambda p, receipts=True: self._assert_native_stream_proof(delta, p, proof_file, 246, self._proof_ids('kq', 'b3', 'fp', 'b6', 'sl', 'b9b'), receipts)
@@ -697,7 +705,7 @@ class BsdInterfaceInventory(unittest.TestCase):
         self._assert_proof_is_pinned(proof, run, 'core/proc/proc_xstate.c')
 
     def test_kq_op_native_proof_records_twenty_eight_ids_on_three_stock_tiers(self):
-        delta = json.loads((ROOT / 'artifacts/bsd-interface-v163-checkpoint-delta.json').read_text())
+        delta = evidence('artifacts/bsd-interface-v163-checkpoint-delta.json')
         proof_file = 'artifacts/bsd-interface-v163-kq-op-native-proof.json'
         proof = json.loads((ROOT / proof_file).read_text())
         run = lambda p, receipts=True: self._assert_native_stream_proof(delta, p, proof_file, 246, self._proof_ids('b3', 'fp', 'b6', 'sl', 'b9b'), receipts)
@@ -713,7 +721,7 @@ class BsdInterfaceInventory(unittest.TestCase):
         self._assert_proof_is_pinned(proof, run, 'kmod/lkl_loader/lkl_tables.c')
 
     def test_gpu_layout_native_proof_records_three_ids_on_three_stock_tiers(self):
-        delta = json.loads((ROOT / 'artifacts/bsd-interface-v163-checkpoint-delta.json').read_text())
+        delta = evidence('artifacts/bsd-interface-v163-checkpoint-delta.json')
         proof_file = 'artifacts/bsd-interface-v163-gpu-layout-native-proof.json'
         proof = json.loads((ROOT / proof_file).read_text())
         run = lambda p, receipts=True: self._assert_native_stream_proof(delta, p, proof_file, 253, self._proof_ids('fp', 'b6', 'sl', 'b9b'), receipts)
@@ -731,7 +739,7 @@ class BsdInterfaceInventory(unittest.TestCase):
         self._assert_proof_is_pinned(proof, run, 'kmod/lkl_ifacetest/iface_gpu_layout.c')
 
     def test_fault_profile_ext_mirror_native_proof_on_three_stock_tiers(self):
-        delta = json.loads((ROOT / 'artifacts/bsd-interface-v163-checkpoint-delta.json').read_text())
+        delta = evidence('artifacts/bsd-interface-v163-checkpoint-delta.json')
         proof_file = 'artifacts/bsd-interface-v163-fault-profile-ext-native-proof.json'
         proof = json.loads((ROOT / proof_file).read_text())
         run = lambda p, receipts=True: self._assert_native_stream_proof(delta, p, proof_file, 253, self._proof_ids('b6', 'sl', 'b9b'), receipts)
@@ -747,7 +755,7 @@ class BsdInterfaceInventory(unittest.TestCase):
         self._assert_proof_is_pinned(proof, run, 'core/entry/snap_kernel_internal.h')
 
     def test_audio_layout_native_proof_records_three_ids_on_three_stock_tiers(self):
-        delta = json.loads((ROOT / 'artifacts/bsd-interface-v163-checkpoint-delta.json').read_text())
+        delta = evidence('artifacts/bsd-interface-v163-checkpoint-delta.json')
         proof_file = 'artifacts/bsd-interface-v163-audio-layout-native-proof.json'
         proof = json.loads((ROOT / proof_file).read_text())
         run = lambda p, receipts=True: self._assert_native_stream_proof(delta, p, proof_file, 257, self._proof_ids('sl', 'b9b'), receipts)
@@ -764,7 +772,7 @@ class BsdInterfaceInventory(unittest.TestCase):
         self._assert_proof_is_pinned(proof, run, 'kmod/lkl_ifacetest/iface_snd_layout.c')
 
     def test_socket_lock_thunks_native_proof_records_sixteen_ids_on_three_stock_tiers(self):
-        delta = json.loads((ROOT / 'artifacts/bsd-interface-v163-checkpoint-delta.json').read_text())
+        delta = evidence('artifacts/bsd-interface-v163-checkpoint-delta.json')
         proof_file = 'artifacts/bsd-interface-v163-socket-lock-native-proof.json'
         proof = json.loads((ROOT / proof_file).read_text())
         run = lambda p, receipts=True: self._assert_native_stream_proof(delta, p, proof_file, 259, self._proof_ids('b9b'), receipts)
@@ -803,7 +811,7 @@ class BsdInterfaceInventory(unittest.TestCase):
             extract._expand(extract.tokens(' '.join(['b'] * 4000) + ' F6(a)'), defs)
 
     def test_relay_imports_native_proof_records_six_ids_on_three_stock_tiers(self):
-        delta = json.loads((ROOT / 'artifacts/bsd-interface-v163-checkpoint-delta.json').read_text())
+        delta = evidence('artifacts/bsd-interface-v163-checkpoint-delta.json')
         proof_file = 'artifacts/bsd-interface-v163-relay-imports-native-proof.json'
         proof = json.loads((ROOT / proof_file).read_text())
         run = lambda p, receipts=True: self._assert_native_stream_proof(delta, p, proof_file, 259, set(), receipts)

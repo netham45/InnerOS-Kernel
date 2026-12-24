@@ -339,9 +339,11 @@ def _table_members(source, name):
             start = i + 3
             end = match[i + 2]
             for j in range(start, end):
-                if ts[j].value == ';':
-                    part = ts[start:j + 1]
-                    if part:
+                if ts[j].value == '{' and [t.value for t in ts[start:j]] in (['union'], ['struct']):
+                    start = j + 1                           # an anonymous member: its fields are the table's own
+                elif ts[j].value == ';':
+                    if ts[start].value != '}':
+                        part = ts[start:j + 1]
                         yield declarator(part), part
                     start = j + 1
             return
@@ -860,7 +862,8 @@ def extract(root: Path) -> dict:
 
     required = [args[0] for args, _, _ in _x_list(imports, 'LKL_KIMPORTS_REQUIRED')]
     optional = [args[0] for args, _, _ in _x_list(imports, 'LKL_KIMPORTS_OPTIONAL')]
-    metadata = {'magic', 'version', 'size', 'target_major', 'reserved0', 'reserved'}
+    optional += [args[0] for args, _, _ in _x_list(imports, 'LKL_KIMPORTS_LOADER')]
+    metadata = {'magic', 'version', 'size', 'target_major', 'reserved0', 'reserved', 'earlier_reserved'}
     import_fields = {}
     for name, ts in _table_members(imports, 'lkl_kimports'):
         if name in metadata:

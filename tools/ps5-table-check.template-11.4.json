@@ -1,8 +1,8 @@
 {
   "target": "native",
-  "kimports_version": 5,
-  "kabi_version": 11,
-  "note": "native FreeBSD 11 table: format example, NOT PS5 values",
+  "kimports_version": 9,
+  "kabi_version": 13,
+  "note": "native FreeBSD 11 table: format example, NOT PS5 values.  sosend and so_* (kimports 8, 9) are placeholder addresses; the socket and sockbuf offsets are offsetof() over the 11.4 headers.",
   "kimports": {
     "copyin": "0xffffffff8241c7e0",
     "copyout": "0xffffffff8241c7f0",
@@ -115,7 +115,12 @@
     "soupcall_clear": "0xffffffff80b8d8f0",
     "solisten_upcall_set": "0xffffffff8241cb20",
     "printf": "0x0",
-    "m_freem": "0xffffffff80adb840"
+    "m_freem": "0xffffffff80adb840",
+    "sosend": "0xffffffff80b8a5a0",
+    "so_setsockopt": "0xffffffff8241cb40",
+    "so_getsockopt": "0xffffffff8241cb60",
+    "so_shutdown": "0xffffffff8241cb80",
+    "so_sockaddr": "0xffffffff8241cba0"
   },
   "kabi": {
     "capabilities": 0,
@@ -245,7 +250,20 @@
       "proc.p_handler": 4294967295,
       "mbuf.m_next": 0,
       "mbuf.m_data": 16,
-      "mbuf.m_len": 24
+      "mbuf.m_len": 24,
+      "socket.so_rcv": 128,
+      "socket.so_snd": 440,
+      "socket.so_state": 10,
+      "socket.so_error": 110,
+      "socket.so_oobmark": 120,
+      "sockbuf.sb_state": 144,
+      "sockbuf.sb_flags": 240,
+      "sockbuf.sb_acc": 196,
+      "sockbuf.sb_ccc": 200,
+      "sockbuf.sb_mbcnt": 208,
+      "sockbuf.sb_hiwat": 204,
+      "sockbuf.sb_lowat": 228,
+      "sockbuf.sb_mbmax": 220
     },
     "sizes": {
       "mtx": 32,

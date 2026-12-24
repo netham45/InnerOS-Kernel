@@ -415,7 +415,7 @@ struct lkl_kimports {
         };
     };
 
-    /* v7, OPTIONAL (not in LKL_KIMPORTS_OPTIONAL: it follows the reserved block, which the layout assert measures): the platform's host backend (lkl_host_backend.h), the one table behind /proc/host,
+    /* v7, OPTIONAL (LKL_KIMPORTS_LOADER): the platform's host backend (lkl_host_backend.h), the one table behind /proc/host,
      * innerhostfs, binfmt_host and the LKL_CTL_HOST_* ops.  The FreeBSD loader points it at kmod/lkl_loader/lkl_hostbe.c's table, the PS5 stage at core/target/ps5/ps5_hostbe.c's; NULL = the guest sees no host (ENOSYS). */
     const struct lkl_host_backend *host_backend;
 
@@ -438,10 +438,12 @@ struct lkl_kimports {
 #define LKL_KIMPORTS_LEGACY_EMULDATA_EXIT 1u  /* index in reserved[] */
 
 /* ---- Which imports a loader MUST fill ---------------------------------------------------------------------------
- * Every field of struct lkl_kimports above (all are pointers) is REQUIRED except those in LKL_KIMPORTS_OPTIONAL.  INIT
+ * Every field of struct lkl_kimports above (all are pointers) is REQUIRED except those in LKL_KIMPORTS_OPTIONAL and LKL_KIMPORTS_LOADER.  INIT
  * rejects (EINVAL, state unchanged) a table with a NULL required field: calling NULL inside the kernel jumps to address
  * 0 (VM panic, K2 slot5).  The lists are checked against the struct by the static asserts below. */
 #define LKL_KIMPORTS_OPTIONAL(X) X(printf) /* test builds only */ X(m_freem) X(thread_unwind_safe) X(ldt_set) X(ia32_syscall) X(arc4rand) X(cpuset_setthread) X(update_gdt_fsbase) X(update_gdt_gsbase) X(shm_map) X(shm_unmap) X(pmap_kextract) X(m_get2) X(shm_file_info) X(smp_rendezvous) X(shm_create) X(kern_ftruncate) X(kq_op) X(kern_socketpair) X(kern_writev) X(kern_readv) X(tdfind) X(bfs_fbc_sync)
+/* The optional fields after the reserved block that the loader itself provides: no kernel symbol and no firmware table entry names them. */
+#define LKL_KIMPORTS_LOADER(X) X(host_backend) X(pmap_young)
 #define LKL_KIMPORTS_REQUIRED(X) \
     X(copyin) X(copyout) X(copyinstr) X(m_lkl) X(malloc) X(free) X(page_block_alloc) X(page_block_free) \
     X(PHYS_TO_VM_PAGE) X(kva_alloc) X(kva_free) X(pmap_qenter) X(pmap_qremove) X(kmem_malloc) X(kmem_free) \

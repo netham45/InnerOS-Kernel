@@ -104,7 +104,7 @@ def audit_contract(entries, header):
         raise ValueError('duplicate interface IDs: ' + ', '.join(sorted(n for n, count in Counter(ids).items() if count > 1)))
     names = set(ids)
     expected = {
-        *(f'kimports.{name}' for name in header['kimports_required'] + header['kimports_optional']),
+        *(f'kimports.{name}' for name in header['kimports_required'] + header['kimports_optional'] + header['kimports_loader']),
         *(f'kabi.offset.{struct}.{field}' for struct, field in header['kabi_offsets'] + header['kabi_optional']),
         *(f'kabi.size.{name}' for name in header['kabi_sizes']),
         *(f'kabi.constant.{name}' for name in header['kabi_consts']),
