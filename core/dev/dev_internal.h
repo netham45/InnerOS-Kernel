@@ -314,7 +314,6 @@ struct dev_blk_profile {
     struct dev_blk_read_latency read_queue, read_start, host_read;
     struct dev_blk_read_latency write_queue, host_write;
     u64 read_writers_at_issue, read_writers_at_take;
-    u64 swap_cache_full_reads, swap_cache_partial_reads;
 };
 #else
 #define DEV_BLK_PROFILE 0
@@ -337,10 +336,9 @@ struct dev_blk_req {
     int count;
     int buf_owned;                       /* backend may consume/mutate these iovec entries */
     int fua;                             /* a WRITE: durable (the touched parts fsynced) before the status is returned */
-    int flush_one;                       /* a FLUSH for flush_part only (a striped flush fans out one piece per part) */
-    u32 flush_part;
     const struct dev_blk_wext *wext;     /* a WRITE of a backend with block_bytes: several guest writes, all inside one host part; NULL = one contiguous write of buf at sector */
     u32 nwext;
+    struct dev_blk_wtoken *wtok;         /* a WRITE: the backend's token its host calls run under (write_try / write_wait); NULL = the backend takes its own per call */
 #if DEV_BLK_PROFILE
     u64 read_issue_tsc, read_take_tsc;
     u8 read_writers_at_issue, read_writers_at_take;
@@ -349,6 +347,11 @@ struct dev_blk_req {
     u64 pf_seq;
     u32 pf_disk, pf_gtid;                /* immutable virtio request correlation through the file backend */
 #endif
+};
+
+/* The backend's write token (its ticket lives inside). */
+struct dev_blk_wtoken {
+    u64 opaque[10];
 };
 
 /* Host I/O health of one disk. Owned by the disk (struct dev_blk), written by the backend with atomics. */
@@ -387,6 +390,13 @@ struct dev_blk_backend {
     u64 (*part_off)(void *ctx, u64 offset);
     /* Optional (swap disks): the guest's live-page bitmap (DEV_BLK_F_SWAPMAP). */
     void (*swapmap)(void *ctx, u64 *bits);
+    /* Optional: whether a read needs no host call (the block cache holds it).  Called under the scheduler's lock. */
+    int  (*read_cached)(void *ctx, u64 offset, u64 len);
+    /* Optional, writable backends: the write token a worker takes before it picks a write (the backend's cap on host writes); the request then carries it in wtok.
+     * write_try never waits; write_wait queues first come, first served (`urgent`: FUA or a non-swap disk, ahead of swap). */
+    int  (*write_try)(void *ctx, struct dev_blk_wtoken *t, int urgent);
+    void (*write_wait)(void *ctx, struct dev_blk_wtoken *t, int urgent);
+    void (*write_put)(void *ctx, struct dev_blk_wtoken *t);
     /* Run in a worker kthread. Return a DEV_BLK_STATUS_*. */
     int  (*request)(void *ctx, struct dev_blk_req *req);
     /* Called once by dev_blk_add before any request: the disk's health record, which outlives every request. */
@@ -433,9 +443,7 @@ struct dev_blk_backend {
 #define DEV_BLK_QUEUE_DEPTH 128               /* ring entries; each indirect request uses one.  The guest uses 64 tags a queue (virtio_blk.c) */
 #endif
 #define DEV_BLK_WB_JOBS 128                    /* cached writes retained after their ring entries have been returned */
-#define DEV_BLK_SWAP_WB_JOBS 2048             /* swap-only bound (swap writes average 8 KiB: an 8 MiB ring of them); root keeps the original 128 */
 #define DEV_BLK_WB_MAXREQ 65536u               /* root's write-back limit */
-#define DEV_BLK_SWAP_WB_MAXREQ (128u << 10)    /* one 32-page Linux swap cluster */
 #define DEV_BLK_BATCH_BYTES (4u << 20)         /* maximum gathered host write, using up to DEV_BLK_MAX_SEGMENTS vectors */
 #define DEV_BLK_BFS_BLOCK_BYTES 65536u         /* BFS block: the file backend's host writes are whole blocks aligned to it */
 

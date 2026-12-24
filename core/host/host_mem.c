@@ -348,7 +348,7 @@ ram_headroom_probe(void)
 #if LKL_TARGET_RAM_DONATION
 /* The disk device's buffers (core/dev/dev_blk.c), mapped at the tail of the donation's spare: PS5WL_DISK_BUF_MIB of the launcher.  Handed out from the
  * front and never returned one by one: the whole region goes with the guest's RAM. */
-#define DEVBUF_BYTES (96ull << 20)
+#define DEVBUF_BYTES (112ull << 20)
 static u64 devbuf_kva, devbuf_used;
 
 /* `keep` = the bytes at the tail already taken.  Returns the tail bytes taken with the region. */

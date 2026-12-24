@@ -235,10 +235,13 @@ static void t_wide_write_edges(void)
     static uint8_t model[256 * 1024];
 
     CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
+    int done = 0;
     model_from_file(model, 0, sizeof(model));
     put4(&d, 8, 102400, 0x77);                               /* bytes 4096..106495: blocks 0 and 1, both partial */
     memset(model + 4096, 0x77, 102400);
     drv_notify(&d, 0);
+    CHECK(drv_wait_used(&d, 0, done + 1, 5000));              /* a FLUSH covers completed writes only */
+    done += 2;
     CHECK_EQ(flush_now(&d), 0);
     CHECK_EQ(g_read_calls, 2);
     CHECK_EQ(g_write_calls, 1);
@@ -246,6 +249,8 @@ static void t_wide_write_edges(void)
     put4(&d, 64, 196608, 0x78);                              /* bytes 32768..229375: blocks 0 (image) 1 2 (whole) 3 (read) */
     memset(model + 32768, 0x78, 196608);
     drv_notify(&d, 0);
+    CHECK(drv_wait_used(&d, 0, done + 1, 5000));              /* a FLUSH covers completed writes only */
+    done += 2;
     CHECK_EQ(flush_now(&d), 0);
     CHECK_EQ(g_read_calls, 3);
     CHECK_EQ(g_write_calls, 2);
@@ -413,7 +418,11 @@ static void t_merged_write_error_fails_all(void)
         r[i] = put4(&d, 16 + 8 * i, 4096, 0x41 + i);
     drv_notify(&d, 0);
     usleep(30000);
+#ifdef WB_TESTS
+    g_inj_write = (struct inject){ .err = 5, .count = 3 };     /* an acknowledged write is tried three times */
+#else
     g_inj_write = (struct inject){ .err = 5, .count = 1 };
+#endif
     atomic_store(&g_write_gate_off, -1);
 #ifdef WB_TESTS
     CHECK_EQ(flush_now(&d), 1);                              /* acknowledged early: the FLUSH reports the loss */
@@ -424,7 +433,11 @@ static void t_merged_write_error_fails_all(void)
     CHECK_EQ(*hold.status, 0);
     CHECK_EQ(flush_now(&d), 0);
 #endif
+#ifdef WB_TESTS
+    CHECK_EQ(g_write_calls, 4);
+#else
     CHECK_EQ(g_write_calls, 2);
+#endif
     uint8_t *got = file_bytes(16 * 512, 3 * 4096);
     for (int i = 0; i < 3 * 4096; i++)
         if (got[i] != pat(16 * 512 + i)) {
@@ -432,15 +445,20 @@ static void t_merged_write_error_fails_all(void)
             break;
         }
     free(got);
+#ifdef WB_TESTS
+    CHECK_EQ(g_read_calls, 3);                               /* each try reads the block: a failed write leaves no valid image */
+#else
     CHECK_EQ(g_read_calls, 1);
+#endif
     put4(&d, 48, 4096, 0x77);                                /* the failed write left no valid image: this reads the block again */
     drv_notify(&d, 0);
 #ifdef WB_TESTS
     CHECK_EQ(flush_now(&d), 1);                              /* the deferred-write error is sticky */
+    CHECK_EQ(g_read_calls, 4);
 #else
     CHECK_EQ(flush_now(&d), 0);
-#endif
     CHECK_EQ(g_read_calls, 2);
+#endif
     (void)hold; (void)r;                                     /* only the write-through build reads the statuses */
     end();
 }
@@ -459,7 +477,11 @@ static void t_merged_read_error_fails_all(void)
         r[i] = put4(&d, 16 + 8 * i, 4096, 0x41 + i);
     drv_notify(&d, 0);
     usleep(30000);
+#ifdef WB_TESTS
+    g_rf[3] = (struct rfail){ 5, 0, 65536 };                /* the block cannot be read, however often the write is tried */
+#else
     g_inj_read = (struct inject){ .err = 5, .count = 1 };
+#endif
     atomic_store(&g_write_gate_off, -1);
 #ifdef WB_TESTS
     CHECK_EQ(flush_now(&d), 1);
@@ -470,7 +492,11 @@ static void t_merged_read_error_fails_all(void)
     CHECK_EQ(flush_now(&d), 0);
 #endif
     CHECK_EQ(g_write_calls, 1);                              /* only the whole-block write reached the host */
+#ifdef WB_TESTS
+    CHECK_EQ(g_read_calls, 6);                               /* three failed block reads; the first one probed: the same block again and the two after it */
+#else
     CHECK_EQ(g_read_calls, 4);                               /* the failed block read, then its probe: the same block again and the two blocks after it (block 0 has none before) */
+#endif
     CHECK_EQ(*hold.status, 0);
     (void)hold; (void)r;
     end();

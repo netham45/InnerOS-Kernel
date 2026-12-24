@@ -583,6 +583,18 @@
       "why": "RIP-relative reference to the vm domains object inside a unique caller instruction flow; the matched instruction calculates the data address instead of assuming a firmware address."
     },
     {
+      "id": "ps5.data.bfs_map_limit",
+      "deps": [],
+      "trunk": [
+        {"op": "pattern", "scope": {"in": "text"}, "bytes": "31 f6 31 d2 31 c9 e8 ?? ?? ?? ?? 8b 05 ?? ?? ?? ?? 3b 05 [rel32:limit]", "take": "limit"}
+      ],
+      "alternates": [],
+      "validators": [
+        {"v": "in_data"}
+      ],
+      "why": "Sony BFS map-cache insert: under the list's mutex it counts the new file and compares the count of files holding block maps (the preceding word) with this limit (128); unique in the text of 10.60 (0xb392c4 -> 0x27ad54c) and 13.60 (0xb3b880 -> 0x28d438c)."
+    },
+    {
       "id": "ps5.func.bfs_fbc_sync",
       "deps": [],
       "trunk": [

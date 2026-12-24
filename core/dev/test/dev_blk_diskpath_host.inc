@@ -3,7 +3,7 @@
  * cache tests.
  */
 extern int dev_blk_file_test_no_cap;
-extern unsigned dev_blk_file_test_cache_blocks, dev_blk_file_test_wired;
+extern unsigned dev_blk_file_test_cache_blocks;
 
 #define T_BLK_F_SWAPMAP 61
 #define T_BLK_TYPE_SWAPMAP 0x20000001u
@@ -37,70 +37,6 @@ static void t_cache_join(void)
     CHECK(is_pat(pa, 5 * 65536, 4096));
     CHECK(is_pat(pb, 5 * 65536 + 32768, 4096));
     end();
-}
-
-/* At most six blocks of reads and two writes are at the host, three and one with the console's pool filling, one and one near the end.  One read at a time loads a map. */
-static void t_gate(void)
-{
-    enum { READS = 12, WRITES = 6 };
-    static const struct { unsigned wired_mib; int reads, writes; } level[] = { { 1000, 6, 2 }, { 1500, 3, 1 }, { 1700, 1, 1 } };
-
-    for (unsigned l = 0; l < 3; l++) {
-        struct drv d;
-        struct blkreq r[READS], w[WRITES];
-        uint32_t len = 65536, small = 4096;
-        void *page;
-
-        dev_blk_file_test_no_cap = 0;
-        dev_blk_file_test_wired = (level[l].wired_mib << 20) >> 14;
-        CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
-        /* No map is loaded: the first read loads it, alone, and the rest wait for it. */
-        atomic_store(&g_read_gate_off, -2);
-        for (int i = 0; i < READS; i++) {
-            page = arena_alloc(len);
-            r[i] = blk_submit(&d, 0, (uint64_t)(i * 2) * 128, 1, &page, &len, 1);
-        }
-        drv_notify(&d, 0);
-        for (long until = now_ms() + 1000; atomic_load(&g_read_calls) < 1 && now_ms() < until;)
-            usleep(1000);
-        usleep(20000);
-        CHECK_EQ(g_host_reads_peak, 1);
-        atomic_store(&g_read_gate_off, -1);
-        CHECK(drv_wait_used(&d, 0, READS, 5000));
-        /* Mapped now. */
-        atomic_store(&g_host_reads_peak, 0);
-        atomic_store(&g_read_gate_off, -2);
-        for (int i = 0; i < READS; i++) {
-            page = arena_alloc(len);
-            r[i] = blk_submit(&d, 0, (uint64_t)(i * 2 % 15) * 128, 1, &page, &len, 1);
-        }
-        drv_notify(&d, 0);
-        for (long until = now_ms() + 1000; atomic_load(&g_host_reads_peak) < level[l].reads && now_ms() < until;)
-            usleep(1000);
-        usleep(20000);
-        CHECK(atomic_load(&g_host_reads_peak) <= level[l].reads);
-        CHECK(atomic_load(&g_host_reads_peak) >= (level[l].reads > 1 ? level[l].reads - 1 : 1));
-        atomic_store(&g_read_gate_off, -1);
-        CHECK(drv_wait_used(&d, 0, 2 * READS, 5000));
-        for (int i = 0; i < READS; i++)
-            CHECK_EQ(*r[i].status, 0);
-        atomic_store(&g_write_gate_off, -2);
-        for (int i = 0; i < WRITES; i++) {
-            page = arena_alloc(small);
-            memset(page, 0x20 + i, small);
-            w[i] = blk_submit(&d, 1, (uint64_t)(i * 2) * 128, 1, &page, &small, 0);
-            drv_notify(&d, 0);
-        }
-        usleep(50000);
-        CHECK_EQ(g_host_writes_peak, level[l].writes);
-        atomic_store(&g_write_gate_off, -1);
-        CHECK(drv_wait_used(&d, 0, 2 * READS + WRITES, 5000));
-        for (int i = 0; i < WRITES; i++)
-            CHECK_EQ(*w[i].status, 0);
-        end();
-    }
-    dev_blk_file_test_no_cap = 1;
-    dev_blk_file_test_wired = 0;
 }
 
 static void swap_free_page(uint64_t *map, unsigned page)

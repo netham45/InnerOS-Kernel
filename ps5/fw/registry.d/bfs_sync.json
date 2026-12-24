@@ -3,6 +3,23 @@
   "area": "bfs_sync",
   "records": [
     {
+      "id": "ps5.data.bfs_map_limit",
+      "kind": "data",
+      "space": "data",
+      "value": "0x27ad54c",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 348,
+          "symbol": "PS5_FW_PS5_DATA_BFS_MAP_LIMIT"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Sony BFS: how many files may hold block maps at once, console-wide (128); the core raises it to 256 while a disk exists (dev_blk_file.c file_bfs_map_limit). Each file holds at most two 64 KiB maps. 13.60: 0x28d438c."
+    },
+    {
       "id": "ps5.func.bfs_fbc_sync",
       "kind": "func",
       "space": "text",

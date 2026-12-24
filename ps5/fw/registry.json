@@ -17321,6 +17321,23 @@
       "notes": ""
     },
     {
+      "id": "ps5.data.bfs_map_limit",
+      "kind": "data",
+      "space": "data",
+      "value": "0x27ad54c",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 348,
+          "symbol": "PS5_FW_PS5_DATA_BFS_MAP_LIMIT"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "Sony BFS: how many files may hold block maps at once, console-wide (128); the core raises it to 256 while a disk exists (dev_blk_file.c file_bfs_map_limit). Each file holds at most two 64 KiB maps. 13.60: 0x28d438c."
+    },
+    {
       "id": "ps5.data.bridgenet_socketops",
       "kind": "data",
       "space": "data",
@@ -18373,6 +18390,23 @@
           "path": "core/target/ps5/ps5_ad_fdnet.h",
           "line": 29,
           "symbol": "PS5_FDNET_RAW_GETSOCK"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.func.fdnet_m_uiotombuf",
+      "kind": "func",
+      "space": "text",
+      "value": "0xa1be00",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 1,
+          "symbol": "PS5_FDNET_RAW_M_UIOTOMBUF"
         }
       ],
       "origin": "fb",
@@ -20934,6 +20968,40 @@
       "notes": ""
     },
     {
+      "id": "ps5.off.pr_usrreqs.peeraddr",
+      "kind": "off",
+      "space": "none",
+      "value": "0x50",
+      "struct": "pr_usrreqs",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 1,
+          "symbol": "PS5_FDNET_PRU_PEERADDR"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.pr_usrreqs.sockaddr",
+      "kind": "off",
+      "space": "none",
+      "value": "0x90",
+      "struct": "pr_usrreqs",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 1,
+          "symbol": "PS5_FDNET_PRU_SOCKADDR"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
       "id": "ps5.off.proc.gate",
       "kind": "off",
       "space": "none",
@@ -21090,6 +21158,23 @@
           "path": "core/target/ps5/ps5_ad_bridgenet.c",
           "line": 37,
           "symbol": "PROTO_FLAGS"
+        }
+      ],
+      "origin": "fb",
+      "boot_variant": false,
+      "notes": ""
+    },
+    {
+      "id": "ps5.off.protosw.usrreqs",
+      "kind": "off",
+      "space": "none",
+      "value": "0x58",
+      "struct": "protosw",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_ad_fdnet.c",
+          "line": 1,
+          "symbol": "PS5_FDNET_PROTO_USRREQS"
         }
       ],
       "origin": "fb",

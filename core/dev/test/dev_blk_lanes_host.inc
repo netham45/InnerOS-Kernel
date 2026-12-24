@@ -1,12 +1,4 @@
-/* Striped swap disk (8 parts, 64 KiB stripes): ring writes split at stripe boundaries, the bounded linger, and the read-only lanes.  Included by dev_blk_host.c. */
-
-static unsigned long long ln_time_ns(void)
-{
-    struct timespec ts;
-
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
-}
+/* Striped swap disk (8 parts, 64 KiB stripes): the read-only lanes.  Included by dev_blk_host.c. */
 
 /* Eight 256 KiB part files, one 1 MiB stripe set, 64 KiB stripes: logical block 8*row + part. */
 static void ln_begin(struct drv *d, int nq)
@@ -36,78 +28,6 @@ static void ln_begin(struct drv *d, int nq)
     drv_probe(d, 0, nq, 1024);
 }
 
-#ifdef WB_TESTS
-/* A 128 KiB swap cluster at 4 KiB into stripe 0 covers stripes 0, 1 and 2: three single-part ring entries, so the three host writes run on three workers at once (one wide
- * write would have walked them one after the other), and every byte lands where the stripe formula puts it. */
-static void t_swap_ring_split(void)
-{
-    struct drv d;
-    uint32_t len = 128u << 10;
-    uint8_t *payload, *check = malloc(len);
-    void *data;
-    struct blkreq w;
-
-    ln_begin(&d, 1);
-    payload = arena_alloc(len);
-    for (uint32_t i = 0; i < len; i++) payload[i] = (uint8_t)(i * 7 + 3);
-    atomic_store(&g_write_delay_all_us, 30000);
-    data = payload;
-    w = blk_submit(&d, 1, 8, 1, &data, &len, 0);            /* byte 4096 */
-    drv_notify(&d, 0);
-    CHECK(drv_wait_used(&d, 0, 1, 2000));                   /* ACKed from the ring, long before the delayed host writes end */
-    CHECK_EQ(*w.status, 0);
-    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);
-    atomic_store(&g_write_delay_all_us, 0);
-    CHECK(g_host_writes_peak >= 2);
-    CHECK_EQ(pread(g_files[4].real_fd, check, 61440, 4096), 61440);          /* stripe 0, 4 KiB in */
-    CHECK(memcmp(check, payload, 61440) == 0);
-    CHECK_EQ(pread(g_files[5].real_fd, check, 65536, 0), 65536);             /* stripe 1 */
-    CHECK(memcmp(check, payload + 61440, 65536) == 0);
-    CHECK_EQ(pread(g_files[6].real_fd, check, 4096, 0), 4096);               /* the first 4 KiB of stripe 2 */
-    CHECK(memcmp(check, payload + 61440 + 65536, 4096) == 0);
-    free(check);
-    end();
-}
-
-/* The linger: two pages of one block arrive together, the block is written once; a lone write still reaches the host without any FLUSH (the timed wake), and a FLUSH
- * does not wait for the linger. */
-static void t_swap_linger(void)
-{
-    struct drv d;
-    uint32_t len = 4096;
-    uint8_t *payload;
-    void *data;
-    struct blkreq w[2];
-    long until, t0;
-
-    ln_begin(&d, 1);
-    g_ops.time = ln_time_ns;
-    payload = arena_alloc(len);
-    memset(payload, 0x5c, len);
-    data = payload;
-    w[0] = blk_submit(&d, 1, 0, 1, &data, &len, 0);
-    data = payload;
-    w[1] = blk_submit(&d, 1, 8, 1, &data, &len, 0);
-    drv_notify(&d, 0);
-    CHECK(drv_wait_used(&d, 0, 2, 2000));
-    until = now_ms() + 2000;
-    while (atomic_load(&g_write_calls) < 1 && now_ms() < until)
-        usleep(500);
-    CHECK_EQ(g_write_calls, 1);                             /* no FLUSH: the linger ran out and one call carried both pages */
-    usleep(20000);
-    CHECK_EQ(g_write_calls, 1);
-    data = payload;
-    w[0] = blk_submit(&d, 1, 16, 1, &data, &len, 0);
-    drv_notify(&d, 0);
-    CHECK(drv_wait_used(&d, 0, 3, 2000));
-    t0 = now_ms();
-    CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);  /* the FLUSH releases the lingering write at once */
-    CHECK(now_ms() - t0 < 1500);
-    CHECK_EQ(g_write_calls, 2);
-    g_ops.time = NULL;
-    end();
-}
-#endif
 
 /* With every writer lane held in the host, several reads still run at once on the read lanes (before: one lane). */
 static void t_read_lanes(void)

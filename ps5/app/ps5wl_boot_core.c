@@ -619,8 +619,8 @@ int ps5wl_session_virgl_enabled(void)
  * kernel thread stacks (core/host/host_stack.c; 2432 of 128 KiB, the peaks measured on the console are 1961 guest threads and 403 kernel threads).  The guest's RAM is the DMAP of one
  * contiguous run, so the core keeps no frame table (core/host/host_mem.c lkl_ram_linear_pa). */
 #define PS5WL_TASK_STACK_MIB 304u
-/* And for the disk device's rings, block cache and request records: DEVBUF_BYTES in core/host/host_mem.c (keep in step). */
-#define PS5WL_DISK_BUF_MIB 96u
+/* And for the disk device's rings, block cache, request records and swap page map: DEVBUF_BYTES in core/host/host_mem.c (keep in step). */
+#define PS5WL_DISK_BUF_MIB 112u
 /* And the GPU device's transfer buffer: LKL_HOST_GPU_XFER_BYTES in core/host/lkl_host.h (keep in step). */
 #define PS5WL_GPU_XFER_MIB 4u
 
@@ -659,8 +659,8 @@ int ps5wl_session_guest_ram_bytes(unsigned donated_mib, uint64_t *ram_bytes)
 }
 
 /* Guest disk images are opened O_DIRECT.  Sony's kernel honours it (kernel_1060.bin: vn_read/vn_write map f_flag O_DIRECT 0x10000 to IO_DIRECT 0x100 in the ioflag; BFS passes the ioflag to
- * its buffer queue, which marks a buffer B_NOCACHE|B_RELBUF after a read copy, so clean pages of what the guest read are not kept).  Writes ignore the flag and stay in the buffer cache
- * (the core bounds those, dev_blk_file.c file_trim_dirty).  BFS has no alignment or size rule on this path: it hands the in-block offset and length of the request to the same buffer queue
+ * its buffer queue, which marks a buffer B_NOCACHE|B_RELBUF after a read copy, so clean pages of what the guest read are not kept).  Writes ignore the flag (they are synchronous:
+ * the call returns after the SSD has the data).  BFS has no alignment or size rule on this path: it hands the in-block offset and length of the request to the same buffer queue
  * (a request is cut at 64 KiB block boundaries, the first block from the request's own offset), so sub-block reads need no rounding.  Every
  * read still gets a transient 64 KiB buffer (getblk -> allocbuf -> vm_page_grab), so a host that is out of pages can still make a read wait; what O_DIRECT removes is the cache the
  * guest's own page cache duplicates, which grew by every byte the guest read (BL4 load: 2.2 GB in 217 s).  If the open is refused the file is opened buffered and the line says so;

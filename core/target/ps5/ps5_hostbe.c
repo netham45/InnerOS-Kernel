@@ -342,10 +342,10 @@ void lkl_target_host_d0_wake(void)
             (const void *)(unsigned long)(hb_text + ps5_fw(PS5_FW_PS5_DATA_VM_COUNTERS) + ps5_fw(PS5_FW_PS5_OFF_VM_COUNTERS_FREE)));
 }
 
-/* Wired pages of domain 0 (16 KiB): v_wire_count follows v_free_count in the record.  The disk device issues fewer calls while this is high (core/dev/dev_blk_cache.inc). */
-unsigned int lkl_target_host_d0_wired(void)
+/* The word that bounds BFS's list of files holding block maps (dev_blk_file.c raises it while a disk exists). */
+volatile int *lkl_target_bfs_map_limit(void)
 {
-    return hb_text == 0 ? 0 : rd32(hb_text + ps5_fw(PS5_FW_PS5_DATA_VM_COUNTERS) + ps5_fw(PS5_FW_PS5_OFF_VM_COUNTERS_FREE) + sizeof(ps5_u32));
+    return hb_text == 0 ? 0 : (volatile int *)(unsigned long)(hb_text + ps5_fw(PS5_FW_PS5_DATA_BFS_MAP_LIMIT));
 }
 
 /* Domain 0's whole counter record for the trail (core/entry/trail.c), 0x88 bytes from the reserve word at +0x74: FreeBSD's per-domain vmmeter, where the wire, active, inactive and laundry counts sit

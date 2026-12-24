@@ -192,11 +192,12 @@ static void t_hostlog_roundtrip(void)
     CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);               /* FLUSH: one host fsync of the dirty part */
     end();
     total = hl_all(rec, 256, NULL, NULL, -1, NULL);
-    CHECK_EQ(total, 1 + 1 + 3 + 1 + 1 + 1);
+    CHECK_EQ(total, 1 + 1 + 3 + 2 + 1 + 1);
     hl_expect(&rec[k++], 0, 1, 0, 0, 4, 0, 1000);
     hl_expect(&rec[k++], 0, 0, 0, 0, 4, 0, 1005);
     for (int b = 8; b < 11; b++) hl_expect(&rec[k++], 0, 1, 0, (uint64_t)b, 1, 0, 1009);
-    hl_expect(&rec[k++], 0, 1, 0, 7, 5, 0, 1200);
+    hl_expect(&rec[k++], 0, 1, 0, 7, 4, 0, 1200);                       /* a host call carries at most four blocks */
+    hl_expect(&rec[k++], 0, 1, 0, 11, 1, 0, 1200);
     hl_expect(&rec[k++], 0, 1, 0, 12, 1, 28, 1300);
     hl_expect(&rec[k++], 1, 0, 0, 0, 0, 0, 1400);
     CHECK_EQ(rec[0].seq, 0);
@@ -271,9 +272,6 @@ static void t_hostlog_rate_run(int sequential)
     uint32_t gap; int total, lines, maxlen;
     const uint64_t base = 20000ull * 1000000ull;
 
-    extern int dev_blk_file_test_trim_bytes;
-
-    dev_blk_file_test_trim_bytes = 0x7fffffff;                           /* this counts the log's records of writes and FLUSH fsyncs: no host-dirty trim in it (t_root_trimmed covers that) */
     CHECK_EQ(begin_queues(0, 1u << 20, 64ull << 30, &d, 1), 0);
     dev_blk_file_test_assume_allocated = 0;
     hl_reset_capture();
@@ -290,7 +288,6 @@ static void t_hostlog_rate_run(int sequential)
     atomic_store(&g_fake_ns, base + (uint64_t)(SECONDS + 2) * 1000000000ull);
     dev_blk_wlog_tick();
     end();
-    dev_blk_file_test_trim_bytes = 0;
     total = hl_all(rec, CALLS + 1024, &gap, &maxlen, -1, &lines);
     CHECK_EQ(total, CALLS);                                              /* every call is one record: a write, or the one fsync of a FLUSH (the dirty part) */
     CHECK_EQ(gap, 0);
@@ -348,19 +345,20 @@ static void t_hostlog_dump(const char *path)
 }
 
 #ifdef PROF_TESTS
-/* `blkdiag dur`: dirty parts and the age of the oldest unsynced write until an fsync covers it, then the last successful fsync and the fsync counters. */
+/* `blkdiag dur`: dirty parts (filled holes) and the age of the oldest such write until an fsync covers it, then the last successful fsync and the fsync counters. */
 static void t_blkdiag_dur(void)
 {
     struct drv d; int used;
 
     CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
+    dev_blk_file_test_assume_allocated = 0;
     atomic_store(&g_fake_ns, 1000ull * 1000000000ull);
     CHECK_EQ(hole_write(&d, 0, 1, 0x61, &used), 0);
     atomic_store(&g_fake_ns, 1003ull * 1000000000ull);
     g_log[0] = 0;
     dev_blk_profile_line();
     CHECK(strstr(g_log, "ps5: blkdiag dur disk=vda now_ms=1003000 parts=1 dirty=1 unsynced_ms=3000 fsync_ok_ms=0 fsync_ago_ms=0\n") != NULL);
-    CHECK(strstr(g_log, "ps5: blkdiag dur2 disk=vda fsync=0/0/0/0 wb=0/0/0/0 cached=0/0 written_kib=0 wlog=1/0/0\n") != NULL);
+    CHECK(strstr(g_log, "ps5: blkdiag dur2 disk=vda fsync=0/0/0/0 wb=0/0/0/0 cached=0/0 written_kib=0 wlog=1/0/1\n") != NULL);
     atomic_store(&g_fake_ns, 1004ull * 1000000000ull);
     atomic_store(&g_fsync_delay_us, 20000);
     CHECK_EQ(blk_do(&d, 4, 0, 0, NULL, NULL, 0, NULL), 0);

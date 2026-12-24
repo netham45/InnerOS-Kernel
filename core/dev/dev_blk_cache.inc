@@ -3,8 +3,10 @@
  *
  *  - the block cache: 64 KiB blocks of the part files, hashed, least recently used.  Sub-block reads are served from it (one host read of the whole block, which costs what
  *    4 KiB costs), a second read of a block that is being read waits for the first, partial writes assemble in it, and no payload is copied under its lock.
- *  - the gate: at most BLKC_READ_BLOCKS 64 KiB blocks of host reads in flight over all disks (read-backs, error probes and the blocks Sony reads ahead included), at most
- *    BLKC_WRITE_CALLS host writes, and at most one read that needs a block map Sony does not hold.  All three shrink while the console's pool fills with wired pages.
+ *  - the gate: every host call of every disk (and innerhostfs, lkl_blk_gate.h) takes a ticket first.  At most BLKC_READ_BLOCKS 64 KiB blocks of reads are in flight
+ *    (read-backs, error probes and the blocks Sony reads ahead included), at most BLKC_WRITE_BLOCKS blocks of writes and fsyncs, and at most one call that loads a block
+ *    map Sony does not hold; each disk always gets one read, and swap and non-swap writes keep BLKC_WRITE_RESERVE blocks each.  A call still running after BLKC_AGE_NS
+ *    gives its share back (at most BLKC_SLOW_CALLS of them at once), so a few stuck calls never stop the rest.
  */
 
 #ifdef LKL_DEV_TEST
@@ -26,6 +28,7 @@ struct blkc_slot {
     u8 hashed;                          /* findable; a slot dropped while in use stays unhashed until it is free */
     u8 loading;                         /* data is being read or assembled */
     u8 pinned;                          /* a host write call is assembling or writing it */
+    u8 hurry;                           /* an urgent read waits for this block: its read-back goes first */
     u8 *data;
 };
 
@@ -131,6 +134,7 @@ blkc_claim(const void *owner, u32 part, u64 block)
     s->owner = owner;
     s->part = part;
     s->block = block;
+    s->hurry = 0;
     b = blkc_bucket(owner, part, block);
     s->hnext = blkc.hash[b];
     blkc.hash[b] = s;
@@ -264,13 +268,16 @@ blkc_put(const void *owner)
 /* ---- gate ------------------------------------------------------------------------------------------------------------------------------------------------- */
 
 #define BLKC_READ_BLOCKS 6u
-#define BLKC_WRITE_CALLS 2u
-#define BLKC_CALL_BLOCKS 4u             /* the most one host read call asks for */
 #define BLKC_AHEAD_BLOCKS 3u            /* BFS starts 2-4 more block reads behind a read that crosses a block or continues the file's last one, O_DIRECT or not */
-#define BLKC_MAP_SHIFT 30u              /* BFS keeps two block maps per file, each covering 1 GiB; a read outside them loads one through a single buffer of the whole volume */
-/* Wired pages of VM domain 0 (16 KiB; the domain has 2170 MiB).  Idle is about 450 MiB, a game about 1000; free pages swing widely in healthy sessions, wired ones do not. */
-#define BLKC_WIRED_HIGH ((1400u << 20) >> 14)
-#define BLKC_WIRED_FULL ((1650u << 20) >> 14)
+#define BLKC_CALL_BLOCKS (BLKC_READ_BLOCKS - BLKC_AHEAD_BLOCKS)     /* the most one host read call asks for */
+#define BLKC_WRITE_BLOCKS 12u
+#define BLKC_WRITE_CALL_BLOCKS 4u       /* the most one host write call carries */
+#define BLKC_WRITE_RESERVE 4u           /* blocks each of swap and non-swap writes can always use */
+#define BLKC_AGE_NS 50000000ull
+#define BLKC_AGE_MS 50u
+#define BLKC_SLOW_CALLS 8u              /* calls that may have given their share back at once */
+#define BLKC_MAP_SHIFT 30u              /* BFS keeps two block maps per file, each covering 1 GiB; a call outside them loads one through a single buffer of the whole volume */
+#define BLKC_D0_MARGIN 64u              /* pages above the host's reserve below which no new call starts (it would sleep in Sony's vm_wait until far more are free) */
 #define BLKC_PASS_LIMIT 16u             /* urgent reads that may overtake one other waiter */
 
 static u32
@@ -283,50 +290,63 @@ blkc_window(u64 off)
 #endif
 }
 
-__attribute__((weak)) unsigned int lkl_target_host_d0_wired(void) { return 0; }     /* ps5_hostbe.c; 0 = unknown */
+#if !(defined(LKL_TARGET_PS5) && LKL_TARGET_PS5)
+__attribute__((weak)) int lkl_target_host_d0(unsigned int v[4]) { (void)v; return 0; }     /* ps5_hostbe.c; 0 = unknown */
+#else
+extern int lkl_target_host_d0(unsigned int v[4]);
+#endif
 
 struct blkc_ticket {
-    struct blkc_ticket *next;
-    struct file_part *part;
-    u32 cost;                           /* blocks asked for, then blocks granted */
-    u32 win;                            /* map window + 1 the read starts in */
-    u32 passed;
-    u8 urgent, miss;
+    struct blkc_ticket *next;           /* the wait queue, then the running list */
+    struct file_part *part;             /* the file read or whose map is loaded; NULL: unknown (innerhostfs, probes) or a data write */
+    u32 *running;                       /* reads: the owner's count of charged reads */
+    u64 t0;                             /* queued, then granted / started */
+    u64 block;                          /* reads: first block of the part (blkc_boost) */
+    u32 cost;                           /* blocks */
+    u32 win;                            /* map window + 1 */
     u32 granted;
+    u8 write, cls;                      /* a write ticket; its class (1 = swap) */
+    u8 urgent, passed;
+    u8 miss;                            /* holds the map slot */
+    u8 map;                             /* a write's map load (no blocks) */
+    u8 aged;                            /* ran past BLKC_AGE_NS: its share is given back */
 };
+_Static_assert(sizeof(struct blkc_ticket) <= sizeof(struct dev_blk_wtoken), "dev_blk_wtoken too small");
 
 static struct {
-    void *lock;
-    u32 users;
-    u32 blocks, writes, miss_busy;
-    u32 write_seq, write_waiters;
-    struct blkc_ticket *q;
+    void *lock;                         /* allocated once; a few instructions at a time */
+    u32 users, ext;                     /* disks / innerhostfs calls using the gate */
+    u32 blocks, wblocks[2], maps, slow;
+    u32 ext_running;                    /* charged reads of innerhostfs */
+    struct blkc_ticket *rq, *wq, *run;
 } gate;
 
 #ifdef LKL_DEV_TEST
 int dev_blk_file_test_no_cap;           /* host tests of the scheduler's own concurrency */
-unsigned dev_blk_file_test_wired;       /* host tests: the wired pages the host reports */
 #endif
 
-static u32
-blkc_level(void)
+static void
+blkc_charge(const struct blkc_ticket *t)
 {
-    u32 wired = lkl_target_host_d0_wired();
-
-#ifdef LKL_DEV_TEST
-    wired = dev_blk_file_test_wired;
-#endif
-    return wired >= BLKC_WIRED_FULL ? 2 : wired >= BLKC_WIRED_HIGH ? 1 : 0;
+    if (t->write)
+        gate.wblocks[t->cls] += t->cost;
+    else if (!t->map) {
+        gate.blocks += t->cost;
+        (*t->running)++;
+    }
+    gate.maps += t->miss;
 }
 
-static u32
-blkc_read_limit(u32 level)
+static void
+blkc_uncharge(const struct blkc_ticket *t)
 {
-#ifdef LKL_DEV_TEST
-    if (dev_blk_file_test_no_cap)
-        return 1u << 20;
-#endif
-    return level == 0 ? BLKC_READ_BLOCKS : level == 1 ? BLKC_READ_BLOCKS / 2 : 1;
+    if (t->write)
+        gate.wblocks[t->cls] -= t->cost;
+    else if (!t->map) {
+        gate.blocks -= t->cost;
+        (*t->running)--;
+    }
+    gate.maps -= t->miss;
 }
 
 static int
@@ -345,34 +365,90 @@ blkc_map_loaded(struct file_part *p, u32 win)
     p->win[0] = win;
 }
 
-/* Under gate.lock: grant what fits, in queue order.  A read that needs a map while another one is loading is stepped over (hits pass); the first read that does not fit
- * the block budget stops the walk (so a wide read is not starved by narrow ones).  The words to wake go to wake[]; returns their number. */
+static int
+blkc_pool_short(void)
+{
+    unsigned int v[4];
+
+    return lkl_target_host_d0(v) && v[0] + v[1] <= v[2] + BLKC_D0_MARGIN;
+}
+
+static void
+blkc_start(struct blkc_ticket *t, u64 now)
+{
+    if (t->miss && t->part != NULL)
+        t->part->loading = 1;
+    t->t0 = now;
+    blkc_charge(t);
+    t->next = gate.run;
+    gate.run = t;
+}
+
+/* Under gate.lock: age the running calls, then grant what fits, in queue order.  Writes: per class, the first that does not fit holds back its class.  Reads: a read
+ * whose file is being written or synced (Sony's file lock), or whose file loads a map, or that needs the busy map slot, is stepped over; the first read that does not fit
+ * the block budget holds back the ones behind it, except a disk's only read and, up to BLKC_PASS_LIMIT times, urgent one-block reads.  The words to wake go to wake[];
+ * returns their number. */
 static u32
 blkc_grant(u32 **wake, u32 max)
 {
-    const u32 limit = blkc_read_limit(blkc_level());
-    struct blkc_ticket **pp = &gate.q, *t;
-    u32 n = 0;
+    const u64 now = lkl_mw_now();
+    struct blkc_ticket **pp, *t, *head = NULL;
+    u32 n = 0, rlimit = BLKC_READ_BLOCKS, wlimit = BLKC_WRITE_BLOCKS;
+    u8 stop[2] = { 0, 0 };
 
-    while ((t = *pp) != NULL && n < max) {
-        const int miss = !blkc_mapped(t->part, t->win);
-        u32 cost = t->cost < limit ? t->cost : limit;
+    for (t = gate.run; t != NULL; t = t->next)
+        if (!t->aged && gate.slow < BLKC_SLOW_CALLS && now - t->t0 >= BLKC_AGE_NS) {
+            blkc_uncharge(t);
+            t->aged = 1;
+            gate.slow++;
+        }
+    if (blkc_pool_short())
+        return 0;
+#ifdef LKL_DEV_TEST
+    if (dev_blk_file_test_no_cap)
+        rlimit = wlimit = 1u << 20;
+#endif
+    for (pp = &gate.wq; (t = *pp) != NULL && n < max;) {
+        const u32 other = gate.wblocks[!t->cls] > BLKC_WRITE_RESERVE ? gate.wblocks[!t->cls] : BLKC_WRITE_RESERVE;
+
+        if (stop[t->cls] || gate.wblocks[t->cls] + t->cost + other > wlimit) {
+            stop[t->cls] = 1;
+            pp = &t->next;
+            continue;
+        }
+        *pp = t->next;
+        blkc_start(t, now);
+        wake[n++] = &t->granted;
+        __atomic_store_n(&t->granted, 1, __ATOMIC_RELEASE);
+    }
+    for (pp = &gate.rq; (t = *pp) != NULL && n < max;) {
+        int miss = t->part == NULL || !blkc_mapped(t->part, t->win);
+        int busy = t->part != NULL && (t->part->loading || (!t->map && t->part->wbusy != 0 && now - t->t0 < BLKC_AGE_NS));
+        int fits;
 
 #ifdef LKL_DEV_TEST
-        if (miss && gate.miss_busy && !dev_blk_file_test_no_cap) {
+        if (dev_blk_file_test_no_cap)
+            busy = 0;
+        if (busy || (miss && gate.maps != 0 && !dev_blk_file_test_no_cap)) {
 #else
-        if (miss && gate.miss_busy) {
+        if (busy || (miss && gate.maps != 0)) {
 #endif
             pp = &t->next;
             continue;
         }
-        if (gate.blocks != 0 && gate.blocks + cost > limit)
-            break;
+        fits = t->map || *t->running == 0 ||
+               (gate.blocks + t->cost <= rlimit && (head == NULL || (t->urgent && t->cost == 1 && head->passed < BLKC_PASS_LIMIT)));
+        if (!fits) {
+            if (head == NULL)
+                head = t;
+            pp = &t->next;
+            continue;
+        }
+        if (head != NULL && !t->map)
+            head->passed++;
         *pp = t->next;
-        gate.blocks += cost;
-        gate.miss_busy += (u32)miss;
-        t->cost = cost;
         t->miss = (u8)miss;
+        blkc_start(t, now);
         wake[n++] = &t->granted;
         __atomic_store_n(&t->granted, 1, __ATOMIC_RELEASE);
     }
@@ -381,106 +457,236 @@ blkc_grant(u32 **wake, u32 max)
 
 #define BLKC_WAKE_BATCH 8u
 
+/* Called with gate.lock held: grant what fits, unlock, wake. */
 static void
-blkc_wake(u32 **wake, u32 n)
+blkc_unlock_grant(void)
 {
-    for (u32 i = 0; i < n; i++)
-        lkl_host_wake(wake[i]);
+    for (;;) {
+        u32 *wake[BLKC_WAKE_BATCH];
+        const u32 n = blkc_grant(wake, BLKC_WAKE_BATCH);
+
+        lkl_host_hlock_unlock(gate.lock);
+        for (u32 i = 0; i < n; i++)
+            lkl_host_wake(wake[i]);
+        if (n < BLKC_WAKE_BATCH)
+            return;
+        lkl_host_hlock_lock(gate.lock);
+    }
 }
 
-/* Wait until `blocks` 64 KiB blocks of `p` starting at part-file byte `off` may be read.  `urgent`: the guest waits for this very read. */
+/* Under gate.lock: urgent tickets go ahead of the others, but each of those only BLKC_PASS_LIMIT times. */
 static void
-blkc_read_begin(struct blkc_ticket *t, struct file_part *p, u64 off, u32 blocks, int urgent)
+blkc_queue(struct blkc_ticket **q, struct blkc_ticket *t)
 {
-    u32 *wake[BLKC_WAKE_BATCH], n;
     struct blkc_ticket **pp;
 
-    t->part = p;
-    t->win = blkc_window(off);
-    t->urgent = (u8)urgent;
-    t->passed = 0;
-    t->granted = 0;
-    lkl_host_hlock_lock(gate.lock);
-    t->cost = blocks + (blocks > 1 || off == p->ra_next ? BLKC_AHEAD_BLOCKS : 0);
-    p->ra_next = (off / DEV_BLK_BFS_BLOCK_BYTES + blocks) * DEV_BLK_BFS_BLOCK_BYTES;
-    for (pp = &gate.q; *pp != NULL; pp = &(*pp)->next)
-        if (urgent && !(*pp)->urgent && (*pp)->passed < BLKC_PASS_LIMIT)
+    for (pp = q; *pp != NULL; pp = &(*pp)->next)
+        if (t->urgent && !(*pp)->urgent && (*pp)->passed < BLKC_PASS_LIMIT)
             break;
     t->next = *pp;
     *pp = t;
-    if (t->next != NULL && urgent && !t->next->urgent)
+    if (t->next != NULL && t->urgent && !t->next->urgent)
         t->next->passed++;
-    n = blkc_grant(wake, BLKC_WAKE_BATCH);
-    lkl_host_hlock_unlock(gate.lock);
-    blkc_wake(wake, n);
-    while (__atomic_load_n(&t->granted, __ATOMIC_ACQUIRE) == 0)
-        (void)lkl_host_wait_ms_teardown(&t->granted, 0, 100);
 }
 
+/* Called with gate.lock held and the ticket queued; returns with it granted and the lock released.  A waiter re-runs the grant every BLKC_AGE_MS: nothing else does
+ * while the running calls are stuck. */
 static void
-blkc_read_end(struct blkc_ticket *t)
+blkc_wait_grant(struct blkc_ticket *t)
 {
-    u32 *wake[BLKC_WAKE_BATCH], n;
-
-    lkl_host_hlock_lock(gate.lock);
-    gate.blocks -= t->cost;
-    gate.miss_busy -= t->miss;
-    blkc_map_loaded(t->part, t->win);
-    n = blkc_grant(wake, BLKC_WAKE_BATCH);
-    lkl_host_hlock_unlock(gate.lock);
-    blkc_wake(wake, n);
-}
-
-static void
-blkc_write_begin(void)
-{
-    lkl_host_hlock_lock(gate.lock);
-    for (;;) {
-        u32 limit = blkc_level() == 0 ? BLKC_WRITE_CALLS : 1, seen;
-
-#ifdef LKL_DEV_TEST
-        if (dev_blk_file_test_no_cap)
-            limit = 1u << 20;
-#endif
-        if (gate.writes < limit)
-            break;
-        seen = gate.write_seq;
-        gate.write_waiters++;
-        lkl_host_hlock_unlock(gate.lock);
-        (void)lkl_host_wait_ms_teardown(&gate.write_seq, seen, 100);
-        lkl_host_hlock_lock(gate.lock);
-        gate.write_waiters--;
+    blkc_unlock_grant();
+    while (__atomic_load_n(&t->granted, __ATOMIC_ACQUIRE) == 0) {
+        (void)lkl_host_wait_ms_teardown(&t->granted, 0, BLKC_AGE_MS);
+        if (__atomic_load_n(&t->granted, __ATOMIC_ACQUIRE) == 0) {
+            lkl_host_hlock_lock(gate.lock);
+            blkc_unlock_grant();
+        }
     }
-    gate.writes++;
-    lkl_host_hlock_unlock(gate.lock);
 }
 
-/* A write call loads the block map of what it writes, too. */
 static void
-blkc_write_end(struct file_part *p, u64 off)
+blkc_ticket_init(struct blkc_ticket *t, struct file_part *part, u32 *running)
 {
-    int wake;
+    dev_memset(t, 0, sizeof(*t));
+    t->part = part;
+    t->running = running;
+}
+
+/* Wait until `blocks` 64 KiB blocks of `p` (NULL: an unknown file) starting at part-file byte `off` may be read.  `urgent`: the guest waits for this very read.  The
+ * blocks Sony reads ahead are charged once per sequential stream of the part. */
+static void
+blkc_read_begin(struct blkc_ticket *t, struct file_part *p, u32 *running, u64 off, u32 blocks, int urgent)
+{
+    blkc_ticket_init(t, p, running);
+    t->urgent = (u8)urgent;
+    t->block = off / DEV_BLK_BFS_BLOCK_BYTES;
+    t->win = blkc_window(off);
+    lkl_host_hlock_lock(gate.lock);
+    t->cost = blocks;
+    if (p != NULL) {
+        const int seq = off == p->ra_next;
+
+        if ((seq || blocks > 1) && !(seq && p->ra_on))
+            t->cost += BLKC_AHEAD_BLOCKS;
+        p->ra_on = (u8)(seq || blocks > 1);
+        p->ra_next = (off / DEV_BLK_BFS_BLOCK_BYTES + blocks) * DEV_BLK_BFS_BLOCK_BYTES;
+    }
+    if (t->cost > BLKC_READ_BLOCKS)
+        t->cost = BLKC_READ_BLOCKS;
+    t->t0 = lkl_mw_now();
+    blkc_queue(&gate.rq, t);
+    blkc_wait_grant(t);
+}
+
+/* A write call loads the block map of what it writes, too: it takes the map slot when Sony does not hold the map. */
+static void
+blkc_map_begin(struct blkc_ticket *t, struct file_part *p, u64 off)
+{
+    blkc_ticket_init(t, p, NULL);
+    t->map = 1;
+    t->win = blkc_window(off);
+    lkl_host_hlock_lock(gate.lock);
+    t->t0 = lkl_mw_now();
+    blkc_queue(&gate.rq, t);
+    blkc_wait_grant(t);
+}
+
+static void
+blkc_write_init(struct blkc_ticket *t, int cls, int urgent, u32 blocks)
+{
+    blkc_ticket_init(t, NULL, NULL);
+    t->write = 1;
+    t->cls = (u8)cls;
+    t->urgent = (u8)urgent;
+    t->cost = blocks;
+}
+
+static void
+blkc_write_begin(struct blkc_ticket *t, int cls, int urgent, u32 blocks)
+{
+    blkc_write_init(t, cls, urgent, blocks);
+    lkl_host_hlock_lock(gate.lock);
+    t->t0 = lkl_mw_now();
+    blkc_queue(&gate.wq, t);
+    blkc_wait_grant(t);
+}
+
+/* A write token without waiting: only when no one of the class waits and it fits now. */
+static int
+blkc_write_try(struct blkc_ticket *t, int cls, int urgent, u32 blocks)
+{
+    u32 *wake[1];
+    struct blkc_ticket *q;
+
+    blkc_write_init(t, cls, urgent, blocks);
+    lkl_host_hlock_lock(gate.lock);
+    for (q = gate.wq; q != NULL && q->cls != t->cls; q = q->next)
+        ;
+    if (q != NULL) {
+        lkl_host_hlock_unlock(gate.lock);
+        return 0;
+    }
+    t->t0 = lkl_mw_now();
+    blkc_queue(&gate.wq, t);
+    (void)blkc_grant(wake, 1);              /* no one else of the class waits: this grants us or nothing */
+    if (t->granted == 0) {
+        struct blkc_ticket **pp = &gate.wq;
+
+        while (*pp != t)
+            pp = &(*pp)->next;
+        *pp = t->next;
+        lkl_host_hlock_unlock(gate.lock);
+        return 0;
+    }
+    lkl_host_hlock_unlock(gate.lock);
+    return 1;
+}
+
+/* The granted write token starts a host call of `blocks` blocks: the age clock starts over.  `last`: no further call follows on it, so it can shrink to this one. */
+static void
+blkc_write_call(struct blkc_ticket *t, u32 blocks, int last)
+{
+    lkl_host_hlock_lock(gate.lock);
+    if (t->aged) {
+        t->aged = 0;
+        gate.slow--;
+    } else {
+        blkc_uncharge(t);
+    }
+    if (last && blocks < t->cost)
+        t->cost = blocks;
+    blkc_charge(t);
+    t->t0 = lkl_mw_now();
+    blkc_unlock_grant();
+}
+
+static void
+blkc_end(struct blkc_ticket *t)
+{
+    struct blkc_ticket **pp;
+
+    if (!t->granted)
+        return;
+    lkl_host_hlock_lock(gate.lock);
+    for (pp = &gate.run; *pp != t; pp = &(*pp)->next)
+        ;
+    *pp = t->next;
+    if (t->aged)
+        gate.slow--;
+    else
+        blkc_uncharge(t);
+    if (t->part != NULL && !t->write) {
+        if (t->miss)
+            t->part->loading = 0;
+        blkc_map_loaded(t->part, t->win);
+    }
+    t->granted = 0;
+    blkc_unlock_grant();
+}
+
+/* A write or an fsync of the file starts (+1) or ended (-1): reads of it wait at the gate, not in Sony's file lock. */
+static void
+blkc_part_busy(struct file_part *p, int d)
+{
+    lkl_host_hlock_lock(gate.lock);
+    p->wbusy += (u32)d;
+    if (d < 0 && p->wbusy == 0)
+        blkc_unlock_grant();
+    else
+        lkl_host_hlock_unlock(gate.lock);
+}
+
+/* An urgent read waits for the block being read back: that read-back becomes urgent, in the place its age gives it among the urgent ones. */
+static void
+blkc_boost(const struct file_part *p, u64 block)
+{
+    struct blkc_ticket **pp, *t;
 
     lkl_host_hlock_lock(gate.lock);
-    blkc_map_loaded(p, blkc_window(off));
-    gate.writes--;
-    wake = gate.write_waiters != 0;
-    if (wake)
-        gate.write_seq++;
-    lkl_host_hlock_unlock(gate.lock);
-    if (wake)
-        lkl_host_wake(&gate.write_seq);
+    for (pp = &gate.rq; (t = *pp) != NULL; pp = &t->next)
+        if (t->part == p && t->block == block && !t->urgent && !t->map) {
+            *pp = t->next;
+            t->urgent = 1;
+            for (pp = &gate.rq; *pp != NULL && (*pp)->urgent && (*pp)->t0 <= t->t0; pp = &(*pp)->next)
+                ;
+            t->next = *pp;
+            *pp = t;
+            break;
+        }
+    blkc_unlock_grant();
 }
 
 static int
 blkc_gate_get(void)
 {
     if (gate.users == 0) {
-        gate.lock = lkl_host_hlock_alloc();
-        if (gate.lock == NULL)
+        void *lock = lkl_host_hlock_alloc();
+
+        if (lock == NULL)
             return -1;
-        gate.blocks = gate.writes = gate.miss_busy = gate.write_waiters = 0;
-        gate.q = NULL;
+        gate.blocks = gate.wblocks[0] = gate.wblocks[1] = gate.maps = gate.slow = gate.ext_running = 0;
+        gate.rq = gate.wq = gate.run = NULL;
+        __atomic_store_n(&gate.lock, lock, __ATOMIC_SEQ_CST);
     }
     gate.users++;
     return 0;
@@ -489,8 +695,63 @@ blkc_gate_get(void)
 static void
 blkc_gate_put(void)
 {
-    if (--gate.users == 0) {
-        lkl_host_hlock_free(gate.lock);
-        gate.lock = NULL;
+    void *lock;
+    u32 seen;
+
+    if (--gate.users != 0)
+        return;
+    lock = gate.lock;
+    __atomic_store_n(&gate.lock, NULL, __ATOMIC_SEQ_CST);
+    while ((seen = __atomic_load_n(&gate.ext, __ATOMIC_SEQ_CST)) != 0)
+        (void)lkl_host_wait_ms_teardown(&gate.ext, seen, BLKC_AGE_MS);
+    lkl_host_hlock_free(lock);
+}
+
+/* ---- the gate for other host file I/O (lkl_blk_gate.h) ------------------------------------------------------------------------------------------------------ */
+
+struct blkc_ext {
+    struct blkc_ticket data, map;
+    u32 on;
+};
+_Static_assert(sizeof(struct blkc_ext) <= sizeof(struct lkl_blk_gate_io), "lkl_blk_gate_io too small");
+
+static void
+blkc_ext_release(void)
+{
+    if (__atomic_sub_fetch(&gate.ext, 1, __ATOMIC_SEQ_CST) == 0 && __atomic_load_n(&gate.lock, __ATOMIC_SEQ_CST) == NULL)
+        lkl_host_wake(&gate.ext);
+}
+
+void
+lkl_blk_gate_io_begin(struct lkl_blk_gate_io *io, unsigned long long off, unsigned long len, int write)
+{
+    struct blkc_ext *x = (struct blkc_ext *)(void *)io;
+    const u32 blocks = len == 0 ? 1 : (u32)((off + len - 1) / DEV_BLK_BFS_BLOCK_BYTES - off / DEV_BLK_BFS_BLOCK_BYTES + 1);
+
+    dev_memset(x, 0, sizeof(*x));
+    (void)__atomic_add_fetch(&gate.ext, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gate.lock, __ATOMIC_SEQ_CST) == NULL) {
+        blkc_ext_release();
+        return;
     }
+    x->on = 1;
+    if (write) {
+        blkc_write_begin(&x->data, 0, 1, blocks < BLKC_WRITE_CALL_BLOCKS ? blocks : BLKC_WRITE_CALL_BLOCKS);
+        blkc_map_begin(&x->map, NULL, off);
+    } else {
+        blkc_read_begin(&x->data, NULL, &gate.ext_running, off, blocks, 1);
+    }
+}
+
+void
+lkl_blk_gate_io_end(struct lkl_blk_gate_io *io)
+{
+    struct blkc_ext *x = (struct blkc_ext *)(void *)io;
+
+    if (!x->on)
+        return;
+    blkc_end(&x->map);
+    blkc_end(&x->data);
+    x->on = 0;
+    blkc_ext_release();
 }
