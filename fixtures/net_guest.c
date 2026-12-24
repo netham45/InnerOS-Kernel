@@ -241,10 +241,27 @@ static void writable_after_room(void)
     EXPECT(epoll_wait(ep, &got, 1, 2000) == 1 && (got.events & EPOLLOUT) && send(c, b, 1, 0) == 1);
 }
 
+/* Linux raises an edge-triggered EPOLLOUT only after a send ran out of room: an acknowledgement is no event. */
+static void no_output_event_per_ack(void)
+{
+    int c, s, ep = epoll_create1(0);
+    struct epoll_event ev = { .events = EPOLLOUT | EPOLLET }, got;
+    char b[100] = { 0 };
+
+    tcp_pair(42009, &c, &s);
+    EXPECT(ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, c, &ev) == 0);
+    EXPECT(epoll_wait(ep, &got, 1, 2000) == 1 && (got.events & EPOLLOUT));
+    for (int i = 0; i < 5; i++) {
+        EXPECT(send(c, b, sizeof(b), 0) == (ssize_t)sizeof(b) && recv(s, b, sizeof(b), MSG_WAITALL) == (ssize_t)sizeof(b));
+        EXPECT(epoll_wait(ep, &got, 1, 300) == 0);
+    }
+}
+
 static const struct { const char *name; void (*run)(void); } checks[] = {
     { "udp_datagrams", udp_datagrams }, { "shutdown_after_reset", shutdown_after_reset }, { "hangup_behind_unread_data", hangup_behind_unread_data },
     { "stuck_plain_send", stuck_plain_send }, { "stuck_corked_send", stuck_corked_send }, { "stuck_sendfile", stuck_sendfile },
     { "full_duplex", full_duplex }, { "writable_after_room", writable_after_room },
+    { "no_output_event_per_ack", no_output_event_per_ack },
 };
 
 int main(int argc, char **argv)
