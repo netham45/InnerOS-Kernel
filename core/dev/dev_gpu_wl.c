@@ -148,7 +148,8 @@ struct wl_pres {
 #endif
     } zc[GPU_ZC_CACHE];             /* handle 0 = free; id 0 = retrying import; seq = unanswered present */
     u32 id_vptr_mgr, id_vptr;       /* zwlr_virtual_pointer_manager_v1 / the virtual pointer made from it (LKL_TARGET_GUEST_POINTER only; 0 = none) */
-    u32 gcur_x, gcur_y;             /* the pointer position last sent to the compositor (the guest's cursor-plane position + the image's hotspot), resent to a new virtual pointer */
+    u32 img_w, img_h;               /* the size of the guest's mode (the scanout image, wlp_resize); 0 before the first one */
+    u32 gcur_x, gcur_y;             /* the pointer position last sent to the compositor (the guest's cursor-plane position + the image's hotspot, in the guest's mode), resent to a new virtual pointer and when the mode changes */
     int gcur_known;
     u32 gpos_x, gpos_y;             /* the cursor plane's last position as the guest sent it (MOVE_CURSOR / UPDATE_CURSOR): the image's TOP-LEFT corner */
     int gpos_known;
@@ -504,18 +505,26 @@ min_u32(u32 a, u32 b)
     return a < b ? a : b;
 }
 
-/* The guest cursor's position to the compositor (LKL_TARGET_GUEST_POINTER): an absolute virtual-pointer motion in the guest scanout's coordinate space, closed by a frame. */
+/* The guest cursor's position to the compositor (LKL_TARGET_GUEST_POINTER): an absolute virtual-pointer motion in the display's pixels, closed by a frame.  The guest's position is in its own mode, which
+ * may be smaller than the display (cfg_w x cfg_h): the compositor then shows the image scaled to the display with its aspect kept, centered (ps5_zc_fit), and the pointer goes where that pixel is shown. */
 static void
 wl_vptr_motion(struct wl_tx *t, struct wl_pres *w, const struct gpu_scanout *sc)
 {
-    u32 ew = sc->cfg_w, eh = sc->cfg_h, x = w->gcur_x, y = w->gcur_y;
+    const u32 ew = sc->cfg_w, eh = sc->cfg_h, iw = w->img_w ? w->img_w : ew, ih = w->img_h ? w->img_h : eh;
+    u32 x = w->gcur_x, y = w->gcur_y, fw = ew, fh = eh;
 
     if (ew == 0 || eh == 0)
         return;
-    if (x >= ew)
-        x = ew - 1;
-    if (y >= eh)
-        y = eh - 1;
+    if (x >= iw)
+        x = iw - 1;
+    if (y >= ih)
+        y = ih - 1;
+    if ((u64)ew * ih <= (u64)eh * iw)
+        fh = (u32)((u64)ih * ew / iw);
+    else
+        fw = (u32)((u64)iw * eh / ih);
+    x = (ew - fw) / 2 + (u32)((u64)x * fw / iw);
+    y = (eh - fh) / 2 + (u32)((u64)y * fh / ih);
     tx_begin(t, w->id_vptr, WLVP_MOTION_ABS);
     tx_put(t, (u32)gpu_now_ms());
     tx_put(t, x);
@@ -1428,13 +1437,22 @@ gpu_wl_stall_diag(struct gpu_dev *g, u64 now_ns)
     }
 }
 
+static void wl_vptr_send(struct gpu_scanout *sc, struct wl_pres *w);
+
 /* The Wayland presenter exposes only imported GPU images. In particular,
  * resize never creates a wl_shm_pool or scanout wl_buffer. */
 static int
 wlp_resize(struct gpu_scanout *sc, u32 w_px, u32 h_px)
 {
-    (void)sc;
-    return w_px && h_px ? 0 : GB_EINVAL; /* image dimensions travel with image_import */
+    struct wl_pres *w = wp(sc);
+
+    if (w_px == 0 || h_px == 0)
+        return GB_EINVAL;
+    w->img_w = w_px;                    /* image dimensions travel with image_import; the pointer needs the guest's mode */
+    w->img_h = h_px;
+    if (w->gcur_known)
+        wl_vptr_send(sc, w);            /* the cursor queue does not wait for SET_SCANOUT: a position of the new mode may have been sent before it */
+    return 0;
 }
 
 /* ---- zero-copy presentation (docs/PS5_ZERO_COPY_PRESENT.md): the core is the client of the compositor's private ps5_zc_scanout global ------------------------------------------------ */
@@ -1682,7 +1700,6 @@ wl_vptr_update(struct gpu_scanout *sc, struct wl_pres *w)
 {
     u32 hx = w->cur_visible ? w->cur_hot_x : 0, hy = w->cur_visible ? w->cur_hot_y : 0;
     u32 ux = w->gpos_x + hx, uy = w->gpos_y + hy;
-    struct wl_tx *t;
 
     if (!LKL_TARGET_GUEST_POINTER || !w->gpos_known)
         return;
@@ -1695,6 +1712,14 @@ wl_vptr_update(struct gpu_scanout *sc, struct wl_pres *w)
     w->gcur_x = ux;
     w->gcur_y = uy;
     w->gcur_known = 1;
+    wl_vptr_send(sc, w);
+}
+
+static void
+wl_vptr_send(struct gpu_scanout *sc, struct wl_pres *w)
+{
+    struct wl_tx *t;
+
     if (w->state != WS_READY || w->id_vptr == 0) {
         __atomic_add_fetch(&wl_cur_cnt[WLC_MOVE_SKIP], 1, __ATOMIC_RELAXED);
         return;

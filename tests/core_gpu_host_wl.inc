@@ -1619,6 +1619,57 @@ static void test_wl_vptr(void)
     check_baseline("wl_vptr_none");
 }
 
+/* A guest mode smaller than the display: the compositor scales the image to the display (aspect kept, centered), so the pointer must land on the shown pixel.  Sending the guest's position as if the mode were the
+ * display's drew the cursor at half of where it clicks (1920x1080 on a 3840x2160 display). */
+static void test_wl_vptr_mode(void)
+{
+    static const struct { u32 w, h, x, y, dx, dy; } m[] = {
+        { 1024, 768, 100, 50, 100, 50 },                                            /* the display's own mode */
+        { 512, 384, 101, 51, 202, 102 },                                            /* same aspect: x2 */
+        { 512, 288, 10, 20, 20, 96 + 40 },                                          /* wider: x2, bars of 96 above and below */
+        { 384, 384, 30, 40, 128 + 60, 80 },                                         /* narrower: x2, bars of 128 left and right */
+    };
+    struct gcfg gc = GC_DEFAULT;
+    struct wm_req r;
+    u32 i;
+    int n;
+
+    srv_reset();
+    __atomic_store_n(&gpu_zc_present, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.scanout_support, 1, __ATOMIC_SEQ_CST);
+    CHECK(wm_start() == 0);
+    wm_set(&WM.vptr_mgr, 1);
+    wm_set(&WM.zc_global, 1);
+    gc.flags = LKL_GPU_F_VIRGL;
+    gc.sc_w = 640; gc.sc_h = 480;
+    CHECK(wl_up(&gc) == 0);
+    CHECK(WM_WAIT(wl_connected(1024, 768), 5000));
+    CHECK(c_ctx_create(11, 2) == VR_OK);
+    for (i = 0; i < sizeof(m) / sizeof(m[0]); i++) {
+        const struct srect full = { 0, 0, m[i].w, m[i].h };
+
+        n = wm_count(WMK_VPTR, 1);
+        CHECK(sc_cursor(VC_MOVE_CURSOR, 0, m[i].x, m[i].y, 0, 0, 0));               /* the cursor queue overtakes the mode change: sent again once the mode is known */
+        CHECK(WM_WAIT(wm_count(WMK_VPTR, 1) == n + 1, 2000));
+        CHECK(virgl_create_flags(1 + i, SF_XRGB, m[i].w, m[i].h, 0) == VR_OK && c_res(VC_ATTACH, 11, 1 + i) == VR_OK);
+        CHECK(sc_set_scanout(0, 1 + i, full) == VR_OK);
+        CHECK(WM_WAIT(wm_count(WMK_VPTR, 1) == n + 2, 2000) && wm_get(WMK_VPTR, 1, n + 1, &r) &&
+              r.a[1] == m[i].dx && r.a[2] == m[i].dy && r.a[3] == 1024 && r.a[4] == 768);
+        n = wm_count(WMK_VPTR, 1);
+        CHECK(sc_cursor(VC_MOVE_CURSOR, 0, m[i].x + 1, m[i].y, 0, 0, 0));           /* a move in the mode */
+        CHECK(WM_WAIT(wm_count(WMK_VPTR, 1) == n + 1, 2000) && wm_get(WMK_VPTR, 1, n, &r) && r.a[1] == m[i].dx + (i ? 2 : 1) && r.a[2] == m[i].dy);
+    }
+    n = wm_count(WMK_VPTR, 1);
+    CHECK(sc_cursor(VC_MOVE_CURSOR, 0, 9999, 9999, 0, 0, 0));                       /* the last pixel of the mode, not of the display */
+    CHECK(WM_WAIT(wm_count(WMK_VPTR, 1) == n + 1, 2000) && wm_get(WMK_VPTR, 1, n, &r) && r.a[1] == 128 + 766 && r.a[2] == 766);
+    CHECK(c_ctx_destroy(11) == VR_OK);
+    wl_down_all();
+    wm_stop();
+    check_baseline("wl_vptr_mode");
+}
+
 /* Seat capabilities come and go (a virtual pointer or keyboard appears and disappears): the client releases the dead objects and takes new ones, so events keep flowing. */
 static void test_wl_caps(void)
 {
