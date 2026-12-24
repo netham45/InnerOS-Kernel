@@ -15,6 +15,12 @@
  * (the core maps it into the guest's host-visible region). An fd import of
  * such an object maps it and imports the mapping.
  *
+ * Host-pointer imports are reported to gpud as the console's RADV reports them (Mesa patch 0199): "imported" inside
+ * vkAllocateMemory, "retired" once the GPU has passed the last submission made before the memory was freed, by any device (the
+ * console has one queue for the whole process), and only when something looks: a free, a completed wait, or
+ * ps5wl_radv_reap_retired. Until then gpud keeps the pages mapped. lavapipe itself reports nothing.
+ * PS5WL_VULKAN_LIBRARY names this file, so that gpud finds ps5wl_radv_reap_retired (it links the loader for the rest).
+ *
  * TB_POOL_STAT names a file rewritten at every change:
  *   used_bytes cap_bytes peak_bytes failed_allocs live_allocs host_pointer_imports host_pointer_import_bytes
  * (the last two: imports of memory the host did not allocate here, i.e. guest pages; count so far and bytes live)
@@ -43,9 +49,20 @@ struct dev {
     void *key; VkDevice handle; PFN_vkGetDeviceProcAddr gdpa; PFN_vkDestroyDevice destroy;
     PFN_vkAllocateMemory alloc; PFN_vkFreeMemory free_memory; uint32_t memory_types;
     PFN_vkGetMemoryFdKHR get_fd; PFN_vkGetMemoryFdPropertiesKHR get_fd_properties;
+    PFN_vkQueueSubmit submit; PFN_vkQueueSubmit2 submit2; PFN_vkCreateFence create_fence; PFN_vkDestroyFence destroy_fence;
+    PFN_vkGetFenceStatus fence_status; PFN_vkWaitForFences wait_fences; PFN_vkWaitSemaphores wait_semaphores;
 };
 /* fd/map: the shared-memory object and its mapping behind a raw (direct) allocation or an fd import of one. */
-struct mem { uint64_t handle; VkDevice device; uint64_t size; uint64_t imported; int fd; void *map; uint64_t map_bytes; dev_t st_dev; ino_t st_ino; };
+struct mem { uint64_t handle; VkDevice device; uint64_t size; uint64_t imported; int fd; void *map; uint64_t map_bytes; dev_t st_dev; ino_t st_ino;
+             const void *pointer; };
+/* A submission's marker (a fence of its own behind it; null once it was seen signalled), oldest first. */
+struct marker { struct marker *next; VkDevice device; uint64_t seq; VkFence fence; };
+/* A freed host-pointer import gpud still has to hear about, oldest first. */
+struct retiring { struct retiring *next; uint64_t seq; const void *pointer; uint64_t bytes; };
+
+/* gpud's (gpu-server/include/ps5wl_gpu_guest.h); weak: other programs load this layer too. */
+extern void ps5wl_host_pointer_imported(const void *pointer, uint64_t bytes) __attribute__((weak));
+extern void ps5wl_host_pointer_retired(const void *pointer, uint64_t bytes) __attribute__((weak));
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct inst insts[64];
@@ -55,6 +72,9 @@ static size_t mem_count, mem_cap;
 static uint64_t used, peak, cap_bytes = UINT64_MAX, failed, host_imports, imported_bytes;
 static int stat_fd = -1;
 static int configured;
+static struct marker *markers, **markers_tail = &markers;
+static uint64_t submitted, passed;          /* submissions of the process: made, and finished up to */
+static struct retiring *retiring, **retiring_tail = &retiring;
 
 static void *key_of(const void *handle) { return *(void *const *)handle; }
 static uint64_t page_round(uint64_t bytes) { return (bytes + 4095) & ~(uint64_t)4095; }
@@ -128,15 +148,118 @@ static const VkImportMemoryFdInfoKHR *fd_import(const void *next)
     return NULL;
 }
 
-static int host_pointer_import(const void *next)
+static const void *host_pointer_import(const void *next)
 {
     for (const VkBaseInStructure *s = next; s; s = s->pNext)
         if (s->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT)
-            return 1;
-    return 0;
+            return ((const VkImportMemoryHostPointerInfoEXT *)s)->pHostPointer;
+    return NULL;
 }
 
-static void record(VkDevice device, VkDeviceMemory memory, uint64_t size, uint64_t imported, int fd, void *map, uint64_t map_bytes)
+/* Tells gpud of every freed import the queues have passed. No layer lock is held in the call: gpud unmaps the pages there. */
+static void reap(void)
+{
+    struct retiring *done = NULL, **done_tail = &done;
+    pthread_mutex_lock(&lock);
+    for (struct marker *m = markers; m; m = m->next) {
+        struct dev *d = m->fence ? find_dev(key_of(m->device)) : NULL;
+        if (d && d->fence_status(m->device, m->fence) == VK_SUCCESS) {
+            d->destroy_fence(m->device, m->fence, NULL);
+            m->fence = VK_NULL_HANDLE;
+        }
+    }
+    while (markers && !markers->fence) {
+        struct marker *m = markers;
+        passed = m->seq;
+        markers = m->next;
+        if (!markers)
+            markers_tail = &markers;
+        free(m);
+    }
+    for (struct retiring **at = &retiring; *at;) {
+        struct retiring *f = *at;
+        if (f->seq > passed)
+            break;                  /* freed later: not passed either */
+        *at = f->next;
+        if (!*at)
+            retiring_tail = at;
+        f->next = NULL;
+        *done_tail = f;
+        done_tail = &f->next;
+    }
+    pthread_mutex_unlock(&lock);
+    while (done) {
+        struct retiring *f = done;
+        done = f->next;
+        ps5wl_host_pointer_retired(f->pointer, f->bytes);
+        free(f);
+    }
+}
+
+/* What RADV exports for gpud's proofs: retires what the GPU has finished with, without waiting. */
+EXPORT void ps5wl_radv_reap_retired(void);
+EXPORT void ps5wl_radv_reap_retired(void) { reap(); }
+
+/* The marker behind a submission just made (the caller still owns the queue, as vkQueueSubmit demands). */
+static void mark_submission(struct dev *d, VkQueue queue)
+{
+    const VkFenceCreateInfo info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    struct marker *m = calloc(1, sizeof(*m));
+    if (!m || d->create_fence(d->handle, &info, NULL, &m->fence) != VK_SUCCESS || d->submit(queue, 0, NULL, m->fence) != VK_SUCCESS) {
+        fprintf(stderr, "tbpool: no marker for a submission\n");
+        abort();
+    }
+    m->device = d->handle;
+    pthread_mutex_lock(&lock);
+    m->seq = ++submitted;
+    *markers_tail = m;
+    markers_tail = &m->next;
+    pthread_mutex_unlock(&lock);
+}
+
+static struct dev *dev_of(const void *handle)
+{
+    pthread_mutex_lock(&lock);
+    struct dev *d = find_dev(key_of(handle));
+    pthread_mutex_unlock(&lock);
+    return d;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL tb_QueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo *infos, VkFence fence)
+{
+    struct dev *d = dev_of(queue);
+    const VkResult result = d->submit(queue, count, infos, fence);
+    if (result == VK_SUCCESS)
+        mark_submission(d, queue);
+    return result;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL tb_QueueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2 *infos, VkFence fence)
+{
+    struct dev *d = dev_of(queue);
+    const VkResult result = d->submit2(queue, count, infos, fence);
+    if (result == VK_SUCCESS)
+        mark_submission(d, queue);
+    return result;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL tb_WaitForFences(VkDevice device, uint32_t count, const VkFence *fences, VkBool32 all, uint64_t timeout)
+{
+    const VkResult result = dev_of(device)->wait_fences(device, count, fences, all, timeout);
+    if (result == VK_SUCCESS)
+        reap();
+    return result;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL tb_WaitSemaphores(VkDevice device, const VkSemaphoreWaitInfo *info, uint64_t timeout)
+{
+    const VkResult result = dev_of(device)->wait_semaphores(device, info, timeout);
+    if (result == VK_SUCCESS)
+        reap();
+    return result;
+}
+
+static void record(VkDevice device, VkDeviceMemory memory, uint64_t size, uint64_t imported, int fd, void *map, uint64_t map_bytes, const void *pointer)
 {
     struct stat st;
     memset(&st, 0, sizeof(st));
@@ -147,7 +270,7 @@ static void record(VkDevice device, VkDeviceMemory memory, uint64_t size, uint64
         mems = realloc(mems, mem_cap * sizeof(*mems));
     }
     imported_bytes += imported;
-    mems[mem_count++] = (struct mem){ (uint64_t)(uintptr_t)memory, device, size, imported, fd, map, map_bytes, st.st_dev, st.st_ino };
+    mems[mem_count++] = (struct mem){ (uint64_t)(uintptr_t)memory, device, size, imported, fd, map, map_bytes, st.st_dev, st.st_ino, pointer };
 }
 
 /* An exportable allocation (direct) or an fd import of one (ours): a shared-memory mapping imported as host memory. */
@@ -158,7 +281,11 @@ static VkResult raw_allocate(PFN_vkAllocateMemory next, VkDevice device, const V
     uint64_t bytes = page_round(info->allocationSize);
     int fd = import_fd;
     if (direct) {
+#ifdef SHM_ANON
         fd = shm_open(SHM_ANON, O_RDWR | O_CLOEXEC, 0600);
+#else
+        fd = memfd_create("tb-pool", MFD_CLOEXEC);
+#endif
         if (fd < 0)
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         if (ftruncate(fd, (off_t)bytes)) {
@@ -209,7 +336,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL tb_AllocateMemory(VkDevice device, const V
     PFN_vkAllocateMemory next = d->alloc;
     const VkImportMemoryFdInfoKHR *fd_in = fd_import(info->pNext);
     int ours = fd_in ? find_direct_fd(fd_in->fd) : -1;
-    int import = host_pointer_import(info->pNext) ? 2 : fd_in ? 1 : 0;
+    const void *pointer = host_pointer_import(info->pNext);
+    int import = pointer ? 2 : fd_in ? 1 : 0;
     int direct = !import && exportable(info->pNext);
     uint64_t size = info->allocationSize;
     if (!import) {
@@ -247,15 +375,25 @@ static VKAPI_ATTR VkResult VKAPI_CALL tb_AllocateMemory(VkDevice device, const V
     } else {
         if (import == 2)
             host_imports++;
-        record(device, *memory, import ? 0 : size, import == 2 ? size : 0, fd, map, map_bytes);
+        record(device, *memory, import ? 0 : size, import == 2 ? size : 0, fd, map, map_bytes, pointer);
     }
     publish();
     pthread_mutex_unlock(&lock);
+    if (result == VK_SUCCESS && pointer && ps5wl_host_pointer_imported)
+        ps5wl_host_pointer_imported(pointer, size);
     return result;
 }
 
 static void forget(size_t i)
 {
+    if (mems[i].pointer && ps5wl_host_pointer_retired) {
+        struct retiring *f = calloc(1, sizeof(*f));
+        if (!f)
+            abort();
+        *f = (struct retiring){ NULL, submitted, mems[i].pointer, mems[i].imported };
+        *retiring_tail = f;
+        retiring_tail = &f->next;
+    }
     used -= mems[i].size;
     imported_bytes -= mems[i].imported;
     if (mems[i].map)
@@ -313,6 +451,7 @@ static VKAPI_ATTR void VKAPI_CALL tb_FreeMemory(VkDevice device, VkDeviceMemory 
     publish();
     pthread_mutex_unlock(&lock);
     next(device, memory, callbacks);
+    reap();
 }
 
 static VKAPI_ATTR void VKAPI_CALL tb_DestroyDevice(VkDevice device, const VkAllocationCallbacks *callbacks)
@@ -324,6 +463,11 @@ static VKAPI_ATTR void VKAPI_CALL tb_DestroyDevice(VkDevice device, const VkAllo
     for (size_t i = mem_count; i-- > 0;)
         if (mems[i].device == device)
             forget(i);
+    pthread_mutex_unlock(&lock);
+    PFN_vkDeviceWaitIdle idle = (PFN_vkDeviceWaitIdle)d->gdpa(device, "vkDeviceWaitIdle");
+    idle(device);
+    reap();                         /* the device is idle: every fence of its markers goes */
+    pthread_mutex_lock(&lock);
     d->key = NULL;
     publish();
     pthread_mutex_unlock(&lock);
@@ -431,7 +575,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL tb_CreateDevice(VkPhysicalDevice physical,
                           (PFN_vkFreeMemory)gdpa(*device, "vkFreeMemory"),
                           (uint32_t)((1ull << memory.memoryTypeCount) - 1),
                           (PFN_vkGetMemoryFdKHR)gdpa(*device, "vkGetMemoryFdKHR"),
-                          (PFN_vkGetMemoryFdPropertiesKHR)gdpa(*device, "vkGetMemoryFdPropertiesKHR") };
+                          (PFN_vkGetMemoryFdPropertiesKHR)gdpa(*device, "vkGetMemoryFdPropertiesKHR"),
+                          (PFN_vkQueueSubmit)gdpa(*device, "vkQueueSubmit"),
+                          (PFN_vkQueueSubmit2)(gdpa(*device, "vkQueueSubmit2") ? gdpa(*device, "vkQueueSubmit2") : gdpa(*device, "vkQueueSubmit2KHR")),
+                          (PFN_vkCreateFence)gdpa(*device, "vkCreateFence"),
+                          (PFN_vkDestroyFence)gdpa(*device, "vkDestroyFence"),
+                          (PFN_vkGetFenceStatus)gdpa(*device, "vkGetFenceStatus"),
+                          (PFN_vkWaitForFences)gdpa(*device, "vkWaitForFences"),
+                          (PFN_vkWaitSemaphores)(gdpa(*device, "vkWaitSemaphores") ? gdpa(*device, "vkWaitSemaphores") : gdpa(*device, "vkWaitSemaphoresKHR")) };
     pthread_mutex_unlock(&lock);
     return VK_SUCCESS;
 }
@@ -442,6 +593,10 @@ static PFN_vkVoidFunction own_device_proc(const char *name)
     if (!strcmp(name, "vkGetMemoryFdKHR")) return (PFN_vkVoidFunction)tb_GetMemoryFdKHR;
     if (!strcmp(name, "vkGetMemoryFdPropertiesKHR")) return (PFN_vkVoidFunction)tb_GetMemoryFdPropertiesKHR;
     if (!strcmp(name, "vkFreeMemory")) return (PFN_vkVoidFunction)tb_FreeMemory;
+    if (!strcmp(name, "vkQueueSubmit")) return (PFN_vkVoidFunction)tb_QueueSubmit;
+    if (!strcmp(name, "vkQueueSubmit2") || !strcmp(name, "vkQueueSubmit2KHR")) return (PFN_vkVoidFunction)tb_QueueSubmit2;
+    if (!strcmp(name, "vkWaitForFences")) return (PFN_vkVoidFunction)tb_WaitForFences;
+    if (!strcmp(name, "vkWaitSemaphores") || !strcmp(name, "vkWaitSemaphoresKHR")) return (PFN_vkVoidFunction)tb_WaitSemaphores;
     if (!strcmp(name, "vkDestroyDevice")) return (PFN_vkVoidFunction)tb_DestroyDevice;
     return NULL;
 }
