@@ -4,11 +4,13 @@ import ctypes
 import hashlib
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from ps5_fw_corpus import require_image
@@ -775,5 +777,23 @@ class CacheState(unittest.TestCase):
             libc.free.argtypes = [ctypes.c_void_p]
             libc.free(output)
 
+
+
+def main():
+    """Every case in a process of its own, four at a time: each scans a whole kernel image (10 to 45 s), four minutes one after the other."""
+    if len(sys.argv) > 1:
+        return unittest.main()
+    if not (ROOT / 'ps5/fwscan/build/ps5-fwscan').exists():
+        subprocess.run(['make', '-C', str(ROOT / 'ps5/fwscan')], check=True, stdout=subprocess.DEVNULL)
+    names = [f'{case.__name__}.{name}' for case in (DiscoveryHost, CacheState) for name in unittest.defaultTestLoader.getTestCaseNames(case)]
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(lambda name: subprocess.run([sys.executable, __file__, name], capture_output=True, text=True), names))
+    for name, result in zip(names, results):
+        print(f'{"ok  " if result.returncode == 0 else "FAIL"} {name}{" (skipped)" if "skipped=" in result.stderr else ""}')
+        if result.returncode:
+            print(result.stdout + result.stderr)
+    return int(any(result.returncode for result in results))
+
+
 if __name__ == '__main__':
-    unittest.main()
+    sys.exit(main())
