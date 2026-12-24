@@ -327,6 +327,21 @@ int lkl_target_host_d0(unsigned int v[4])
     return 1;
 }
 
+/* Sony puts a thread to sleep for a domain-0 page at free + cached <= reserve (206 pages) and wakes it only when a page is freed with free + cached >= the minimum (+0x7c, 899 pages):
+ * vm_wait sleeps on the address of the free counter (10.60 0xb83f90, 13.60 0xb8bff0; wake test 10.60 0xb810ad / 0xb83f15, 13.60 0xb8912c / 0xb8bf65, the same rule).  Between the two
+ * lines new allocations succeed while the sleepers stay asleep, 48 s in one freeze.  The lease sampler calls this every tick: once the pool is clearly above the reserve, wake the channel.
+ * The sleeper retries its allocation and sleeps again if it still fails; nothing in Sony's memory is written, and a wakeup with no sleepers does nothing. */
+#define D0_WAKE_MARGIN 64u                               /* pages above the reserve, so that a woken thread does not find the pool back at the line */
+
+void lkl_target_host_d0_wake(void)
+{
+    unsigned int v[4];
+
+    if (lkl_target_host_d0(v) && v[0] + v[1] > v[2] + D0_WAKE_MARGIN)
+        ((void (*)(const void *))(unsigned long)(hb_text + ps5_fw(PS5_FW_KIMPORTS_WAKEUP)))(
+            (const void *)(unsigned long)(hb_text + ps5_fw(PS5_FW_PS5_DATA_VM_COUNTERS) + ps5_fw(PS5_FW_PS5_OFF_VM_COUNTERS_FREE)));
+}
+
 /* Wired pages of domain 0 (16 KiB): v_wire_count follows v_free_count in the record.  The disk device issues fewer calls while this is high (core/dev/dev_blk_cache.inc). */
 unsigned int lkl_target_host_d0_wired(void)
 {

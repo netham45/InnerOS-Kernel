@@ -11,6 +11,8 @@
  * before lookup receives no CPU credit, never a stale native dereference.
  * PF-enabled PS5 SMP builds also sample with watchdog off: long holds emit
  * bounded diagnostics and cooperative holder stacks.
+ * On the PS5 the thread always runs: each tick also wakes the host threads
+ * that sleep for a domain-0 page while pages are free (ps5_hostbe.c).
  * Other builds with the knob off create no thread and do no sampling outside SNAPSHOT.
  */
 #include "lkl_keep.h"
@@ -44,6 +46,8 @@ extern void lkl_cpu_acct_bind_snapshot(struct lkl_snap_lease_bind_acct *out);
 
 #define SAMPLE_MS 10u
 #define RUNSTATE_ON_CPU 4
+
+__attribute__((weak)) void lkl_target_host_d0_wake(void) { }     /* ps5_hostbe.c; other hosts have nothing to wake */
 #if defined(LKL_PF) && LKL_PF && LKL_SMP && LKL_TARGET_ID == 2
 #define LEASE_DIAG_ENABLED 1
 #else
@@ -365,6 +369,7 @@ static void sampler(void *unused)
 
         if (r != 2)                 /* stop requested, or the core is DEAD */
             break;
+        lkl_target_host_d0_wake();
         lease_frame_watch();
         for (unsigned int cpu = 0; cpu < ncpus; cpu++) {
             struct k_peek p;
@@ -432,6 +437,7 @@ static void sampler(void *unused)
 
         if (r != 2)                 /* stop requested, or the core is DEAD */
             break;
+        lkl_target_host_d0_wake();
         lease_frame_watch();
         if (lkl_cpu_lease_peek(&p) != 0)
             continue;
@@ -453,7 +459,7 @@ static void sampler(void *unused)
             cpu_ms += dt < 2 * SAMPLE_MS ? dt : 2 * SAMPLE_MS;
         }
         __atomic_store_n(&wd.cpu_ms, cpu_ms, __ATOMIC_RELAXED);
-        why = tripped_by(p.held_ms, prev, cpu_ms, wd.threshold_ms, wd.wall_bound_ms);
+        why = wd.threshold_ms ? tripped_by(p.held_ms, prev, cpu_ms, wd.threshold_ms, wd.wall_bound_ms) : 0;
         if (why) {
             struct lkl_lease_brief lb;
 
@@ -476,7 +482,7 @@ static void sampler(void *unused)
 
 int lkl_core_lease_start(lkl_u32 threshold_ms)
 {
-    if (threshold_ms == 0 && !LEASE_DIAG_ENABLED)
+    if (threshold_ms == 0 && !LEASE_DIAG_ENABLED && LKL_TARGET_ID != 2)
         return 0;
     wd.stop = 0;
     wd.threshold_ms = threshold_ms;
