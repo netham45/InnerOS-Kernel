@@ -797,6 +797,7 @@ static int wm_start(void)
     WM.zc_global = WM.zc_fail = WM.zc_swallow = WM.viewporter = 0;
     WM.zc_eagain = WM.zc_max_images = 0;
     WM.zc_bad_present = 0;
+    WM.bad_msgs = 0;
     WM.zc_delay_ms = 30;
     __atomic_store_n(&WM.vb_period_us, 0, __ATOMIC_RELAXED);
     WM.vb_lead_us = WM.vb_flip_us = WM.vb_render_us = WM.vb_t0_ns = WM.vb_busy_until_ns = 0;
@@ -1289,7 +1290,7 @@ static void test_wl_resize(void)
     wm_resize(1280, 720);                                                            /* the compositor resizes the window: a new mode */
     CHECK(WM_WAIT(wl_connected(1280, 720), 3000));
     CHECK(WM_WAIT(({ u32 e2 = 0; (void)mmio_rc(R_CONFIG, &e2, 4, 0); (e2 & 1u) != 0; }), 2000));
-    CHECK(wm_count(WMK_XDG, 4) == 2);                                                /* both configures were acknowledged */
+    CHECK(WM_WAIT(wm_count(WMK_XDG, 4) == 2, 2000));                                                /* both configures were acknowledged */
     img = ram_alloc(1280 * 720 * 4, 4096);
     sc_pixels(img, 1280, big, 8);
     CHECK(sc_create(2, SF_XRGB, 1280, 720) == VR_OK && sc_attach(2, img, 1280 * 720 * 4, NULL, 0) == VR_OK);
