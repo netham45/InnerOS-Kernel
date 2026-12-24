@@ -99,6 +99,9 @@ extern struct lkl_kabi lkl_core_kabi __attribute__((visibility("hidden")));
 #define NAT_HOLD_ALL (16ull << 20)
 #define NAT_TURN (256u << 10)                    /* bytes one connection may move before the next one's turn */
 #define NAT_UDP_TURN 32u
+#define NAT_UDP_BUF 212992                       /* Linux's net.core.rmem_default */
+#define NAT_UDP_WIDE 64u                         /* sockets that may have the wide receive buffer */
+#define NAT_UDP_WIDE_BUF (1 << 20)
 #define NAT_MSS4 1460u
 #define NAT_MSS6 1440u
 #define NAT_GSO 65000u                           /* payload of one frame to the guest */

@@ -5,20 +5,21 @@
 static void
 udp_sockopts(struct nat_flow *f)
 {
-    /* Linux's defaults, halved until the host takes them */
+    /* What arrives while the worker is off its CPU waits here, whatever buffer the guest's program asked for: 50 ms of a 150 Mbit/s video stream.  Linux's
+     * default once many ports are in use, and always for sending; halved until the host takes it. */
+    int size[2] = { NAT_UDP_BUF, __atomic_load_n(&N.st.sockets_live, __ATOMIC_RELAXED) <= NAT_UDP_WIDE ? NAT_UDP_WIDE_BUF : NAT_UDP_BUF };
     static const int names[2] = { FB_SO_SNDBUF, FB_SO_RCVBUF };
-    int i, size;
+    int i;
 
     for (i = 0; i < 2; i++)
-        for (size = 212992; size >= 16384 && sock_setint(f, FB_SOL_SOCKET, names[i], size) != 0; size /= 2)
+        for (; size[i] >= 16384 && sock_setint(f, FB_SOL_SOCKET, names[i], size[i]) != 0; size[i] /= 2)
             ;
     (void)sock_setint(f, FB_SOL_SOCKET, FB_SO_BROADCAST, 1);
     if (!f->v6)
         (void)sock_setint(f, FB_IPPROTO_IP, FB_IP_MULTICAST_LOOP, 0);     /* the guest's own stack loops back what it sends */
 }
 
-/* A socket for the flow, on the same port of the host if that is to be had: always for a mirrored one, else for the range Linux takes its own
- * ephemeral ports from.  0 or a FreeBSD errno. */
+/* A socket for the flow, on the same port of the host if that is to be had; a mirrored one takes no other.  0 or a FreeBSD errno. */
 static int
 udp_socket(struct nat_flow *f)
 {
