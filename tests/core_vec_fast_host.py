@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Build and run tests/core_vec_fast_host.c: core/vec/vec_fast_calc.h against the real generic vDSO (tests/core_vec_fast_ref.c,
-lib/vdso/gettimeofday.c of the pinned LKL source) at a deterministic TSC.
+kernel/lib/vdso/gettimeofday.c over the pinned LKL source) at a deterministic TSC.
 
 The kernel source tree is found through $LKL_KERNEL_SRC, then build/core/kernel-src, then ~/lkl-freebsd/vendor/lkl (any tree with
 include/vdso/datapage.h and lib/vdso/gettimeofday.c at the pinned 6.12 level).  Writes build/core-vec-fast-host/result.json with the
@@ -37,7 +37,7 @@ def main():
            "-DCONFIG_TIME_NS=1", "-DCONFIG_ARCH_HAS_VDSO_DATA=1", "-DCONFIG_GENERIC_GETTIMEOFDAY=1", "-DCONFIG_HZ=100",
            "-DCONFIG_PAGE_SHIFT=12", "-DCONFIG_GENERIC_VDSO_TIME_NS=1",
            "-I" + os.path.join(ROOT, "tests", "vdso_ref_shim"), "-I" + os.path.join(ROOT, "kernel", "arch", "lkl", "include"),
-           "-I" + os.path.join(src, "include"), "-I" + os.path.join(src, "include", "uapi"),
+           "-I" + os.path.join(ROOT, "kernel", "include"), "-I" + os.path.join(src, "include"), "-I" + os.path.join(src, "include", "uapi"),
            "-c", os.path.join(ROOT, "tests", "core_vec_fast_ref.c"), "-o", ref_o]
     br = subprocess.run(ref, capture_output=True, text=True)
     runs = []

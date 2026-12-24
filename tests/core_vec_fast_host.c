@@ -233,7 +233,7 @@ static void test_mode_none(void)
     }
 }
 
-/* odd sequence outside TIMENS: the vDSO would spin; the port refuses at once (never waits).  getres/time/getcpu do not read seq. */
+/* odd sequence outside TIMENS: the vDSO spins for a bounded time and takes the system call, whatever the writer does; the port refuses at once (never waits).  getres/time/getcpu do not read seq. */
 static void test_odd_seq(void)
 {
     int n;
@@ -250,8 +250,10 @@ static void test_odd_seq(void)
             if (c == 2 || c == 3 || (c >= 8 && c <= 10))
                 continue;
             CHECK(fast_clock_gettime(canon, canon, c, &ts) != 0);
+            CHECK(ref_clock_gettime(canon, canon, c, &s, &u) == 1);
         }
         CHECK(fast_gettimeofday(canon, canon, 1, 0, &s, &u, &mw, &d) != 0);
+        CHECK(ref_gettimeofday(canon, canon, 1, 0, &s, &u, &mw, &d) == 1);
         CHECK(fast_gettimeofday(canon, canon, 0, 1, &s, &u, &mw, &d) == 0);     /* tz only: no sequence read */
         {
             unsigned long long res;
@@ -267,11 +269,14 @@ static void test_odd_seq(void)
     canon[1].seq |= 1;
     {
         struct fast_ts ts;
+        long long s, u;
 
         CHECK(fast_clock_gettime(tns, canon, 1, &ts) != 0);
         CHECK(fast_clock_gettime(tns, canon, 6, &ts) != 0);
         CHECK(fast_clock_gettime(tns, canon, 4, &ts) != 0);
         CHECK(fast_clock_gettime(tns, canon, 0, &ts) != 0);
+        CHECK(ref_clock_gettime(tns, canon, 1, &s, &u) == 1);
+        CHECK(ref_clock_gettime(tns, canon, 6, &s, &u) == 1);
     }
 }
 

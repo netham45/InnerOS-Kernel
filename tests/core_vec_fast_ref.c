@@ -1,8 +1,8 @@
 /*
- * core_vec_fast_ref.c - the REFERENCE for tests/core_vec_fast_host.c: Linux's generic vDSO (lib/vdso/gettimeofday.c, from the pinned
- * LKL source tree) with LKL's own arch header (kernel/arch/lkl/include/asm/vdso/gettimeofday.h), compiled in user space with a
+ * core_vec_fast_ref.c - the REFERENCE for tests/core_vec_fast_host.c: Linux's generic vDSO (kernel/lib/vdso/gettimeofday.c, over the
+ * pinned LKL source tree) with LKL's own arch header (kernel/arch/lkl/include/asm/vdso/gettimeofday.h), compiled in user space with a
  * controllable TSC and with the syscall fallbacks turned into a sentinel.  The core's port (core/vec/vec_fast_calc.h) must agree
- * with it exactly wherever it answers, and may only refuse where this reference would take the syscall fallback or spin.
+ * with it exactly wherever it answers, and may only refuse where this reference would take the syscall fallback or retry.
  *
  * Built with -nostdinc against the kernel's include/ and include/uapi/ (LKL_KERNEL_SRC) plus tests/vdso_ref_shim/.
  */
