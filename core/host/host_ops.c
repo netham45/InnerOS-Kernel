@@ -163,7 +163,6 @@ ft_op_munmap_lazy(void *addr, unsigned long size)
 }
 
 #ifdef LKL_SMP
-#if LKL_TARGET_SMP_SPIN_SLEEP
 static unsigned long long spin_waits, spin_unsafe, spin_max_tsc, spin_total_tsc;
 
 void
@@ -180,12 +179,12 @@ lkl_target_spin_wait_cycles(void)
 {
     return __atomic_load_n(&spin_total_tsc, __ATOMIC_RELAXED);
 }
-#endif
 
+/* A guest CPU that spins gives its host CPU away.  It sleeps: a yield would only pass the CPU to threads of its own or a better
+ * priority, and the thread it waits for can have a worse one. */
 static unsigned long long
 host_op_thread_yield(unsigned int usec)
 {
-#if LKL_TARGET_SMP_SPIN_SLEEP
     unsigned long long start, elapsed, max;
 
     /* Virtual Linux IRQ state permits sleep; native pins and locks do not. */
@@ -208,10 +207,6 @@ host_op_thread_yield(unsigned int usec)
                                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED))
         ;
     return elapsed;
-#else
-    HK(kern_yield)(-2);
-    return 0;
-#endif
 }
 
 static unsigned int

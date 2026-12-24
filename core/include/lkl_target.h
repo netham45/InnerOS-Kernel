@@ -80,7 +80,6 @@
 #define LKL_TARGET_FIXED_CPU_SET 1                /* BOOT selects a target-defined set rather than a CPU count */
 #define LKL_TARGET_AMPR_DIAG 1                   /* read-only, 10.60-only A53MM snapshot on user control calls */
 #define LKL_TARGET_SMP_WATCHDOG_STATS 1           /* expose the watchdog count to the native SMP sampler */
-#define LKL_TARGET_SMP_SPIN_SLEEP 1                /* bounded 20us spin, graded 50-1000us sleep */
 #if defined(LKL_SMP) && defined(LKL_PRI_RESCUE) && LKL_PRI_RESCUE != 0
 #define LKL_TARGET_SMP_PRI_RESCUE 1                /* out-of-band lends may need cleanup outside the syscall frame */
 #endif
@@ -144,7 +143,6 @@
 #define LKL_TARGET_SHM_MAP_NOWAIT 0
 #define LKL_TARGET_FIXED_CPU_SET 0
 #define LKL_TARGET_SMP_WATCHDOG_STATS 0
-#define LKL_TARGET_SMP_SPIN_SLEEP 0
 #ifndef LKL_TARGET_RAM_DONATION                   /* overridable: the GPU host test builds the PS5 value over a donation of its own (tests/core_gpu_host_donation.inc) */
 #define LKL_TARGET_RAM_DONATION 0
 #endif

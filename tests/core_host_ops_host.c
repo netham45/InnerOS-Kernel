@@ -1031,6 +1031,33 @@ static void test_pri_remote(void)
     CHECK(lkl_host_pri_apply == NULL && lkl_host_pri_remote == 0);
 }
 
+#ifdef LKL_SMP
+/* A guest CPU that waits for another one must leave its host CPU also to a thread of a worse priority: a sleep, on every target, never a
+ * yield (which only serves equal and better priorities), unless the thread may not sleep. */
+static int spin_wait_unsafe(void) { return 0; }
+static int spin_wait_safe(void) { return 1; }
+static void test_spin_wait_sleeps(void)
+{
+    struct lkl_host_cfg off = { 0, 0, 0, 0 };
+    struct lkl_kimports with_safe = ki;
+    struct timespec a, b;
+    unsigned long long cycles;
+
+    with_safe.thread_unwind_safe = spin_wait_safe;
+    with_safe.kern_yield = NULL;
+    CHECK(lkl_host_init(&with_safe, &kabi, &off) == 0);
+    CHECK(lkl_host_register_smp_ops() == 0);
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    cycles = smp_host_ops->thread_yield(3000);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    CHECK(cycles != ~0ull && cycles != 0);
+    CHECK((b.tv_sec - a.tv_sec) * 1000000000ll + b.tv_nsec - a.tv_nsec >= 2500000);
+    with_safe.thread_unwind_safe = spin_wait_unsafe;
+    CHECK(smp_host_ops->thread_yield(3000) == ~0ull);
+    CHECK(lkl_host_fini() == 0);
+}
+#endif
+
 /* The host's VM domain 0 bounds the dirty limits (host.c host_op_dirty_cap): unchanged while it has anything above its reserve (free + cached > reserve, pages) or the host cannot tell,
  * an eighth (1 MiB at least) when it has nothing. */
 extern unsigned int host_test_d0[4], host_test_d0_known;
@@ -4411,6 +4438,9 @@ int main(void)
     test_one_host_cpu();
     test_cpu_hook();
     test_pri_remote();
+#ifdef LKL_SMP
+    test_spin_wait_sleeps();
+#endif
     test_dirty_cap();
     test_spare_pool();
     test_dead_does_not_survive_reinit();
