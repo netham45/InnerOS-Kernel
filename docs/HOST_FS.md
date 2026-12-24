@@ -20,7 +20,7 @@ and the ones here (HostFs: `0x180-0x1ff`) all go through it; a platform omits wh
 
 Calling convention of every member: `td` is the calling thread, sleepable, no core lock held; the result is `0` or a positive host (FreeBSD-numbered) errno.  `core/host/host_fs.c`
 translates errnos, enforces the confinement root (below) and keeps per-operation counters; the guest reaches it through two host ops in `struct lkl_host_operations`
-(`host_fs`, `host_exec`; `kernel/arch/lkl/include/uapi/asm/host_ops.h`), like `host_socket`.  On an SMP kernel the guest releases its CPU lease around the host call
+(`host_fs`, `host_exec`; `kernel/arch/lkl/include/uapi/asm/host_ops.h`).  On an SMP kernel the guest releases its CPU lease around the host call
 (`kernel/arch/lkl/kernel/hostfs.c`); a UP kernel keeps it.
 
 ### Control ops (`lkl_core_abi.h`)

@@ -1,14 +1,10 @@
 /*
- * dev_net_nic.h - the virtual router of the guest's virtio-net device (core/dev/dev_net.c).
- *
- * The guest's sockets never use the NIC (every AF_INET/AF_INET6 stream and datagram socket is a host socket, core/net/net_sock.c), so the NIC only has to look like a
- * configured link to stock network management: NetworkManager / systemd-networkd / dhclient must obtain an address, a default route and DNS servers by DHCP, find the
- * gateway by ARP and may ping it.  This module answers exactly that, per transmitted Ethernet frame, with at most one reply frame:
- *   ARP request for the gateway   -> ARP reply (the gateway MAC)
+ * dev_net_nic.h - the frames the guest's virtual router (core/net/net_nat.c) answers itself: one reply frame per transmitted Ethernet frame at most.
+ *   ARP request for the gateway      -> ARP reply (the gateway MAC); with loopback merging also for the two loopback addresses of lkl_net.h
  *   DHCP DISCOVER / REQUEST / INFORM -> OFFER / ACK (or NAK for a request of another address); RELEASE / DECLINE are ignored
  *   ICMP echo request to the gateway -> echo reply
- * Everything else (IPv6, mDNS, ARP probes of the guest's own address, traffic to other hosts) gets no reply from lkl_nic_handle; an ICMP echo request to another host is classified for the optional echo
- * proxy (LKL_TARGET_NET_ICMP, docs/PS5_NET_ICMP.md) by lkl_nic_icmp_classify below.  Pure functions: no allocation, no global state, no libc.
+ *   IPv6, while the host has it (v6_up): router solicitation -> router advertisement, neighbour solicitation for the gateway -> advertisement
+ * Everything else gets no reply here.  Pure functions: no allocation, no global state, no libc.
  */
 #ifndef LKL_DEV_NET_NIC_H
 #define LKL_DEV_NET_NIC_H
@@ -19,24 +15,30 @@ struct lkl_nic_cfg {
     lkl_u8  guest_ip[4];                /* the address DHCP leases (the BOOT netdev_ipv4, default 10.0.2.15) */
     lkl_u8  gw_ip[4];                   /* the router / DHCP server (default 10.0.2.2) */
     lkl_u8  mask[4];                    /* default 255.255.255.0 */
-    lkl_u8  dns[2][4];                  /* resolvers handed out (default 1.1.1.1, 8.8.8.8); the guest reaches them through host sockets */
+    lkl_u8  dns[2][4];                  /* resolvers handed out (default 1.1.1.1, 8.8.8.8) */
     lkl_u8  gw_mac[6];                  /* default 52:55:0a:00:02:02 */
     lkl_u32 lease_s;                    /* default 86400 */
+    lkl_u8  net6[16];                   /* the guest's /64 (default fd4c:4b4c:0:2::) */
+    lkl_u8  gw6[16];                    /* the router in it (::2) */
+    lkl_u8  gw6_link[16];               /* ... and on the link: the source of its advertisements */
+    lkl_u32 v6_up;                      /* the host has an IPv6 route */
+    lkl_u32 loopback_arp;               /* answer ARP for LKL_NET_LOOPBACK4_HOST and LKL_NET_LOOPBACK6_HOST of the guest's subnet */
 };
 
 /* Defaults (QEMU user-mode network numbering); `guest_ip` of NULL or 0.0.0.0 keeps 10.0.2.15. */
 void lkl_nic_cfg_default(struct lkl_nic_cfg *cfg, const lkl_u8 *guest_ip);
 
 #define LKL_NIC_MAX_REPLY 400           /* the largest reply lkl_nic_handle builds (DHCP ACK/OFFER) */
+#define LKL_NIC_RA_LIFETIME 1800        /* seconds a router advertisement holds */
 #define LKL_NIC_MAX_FRAME 1514          /* a full Ethernet frame: the largest frame this module builds (an ICMP echo reply of the proxy, below) */
 
 /* One frame the guest transmitted (Ethernet header first, no virtio_net_hdr).  Returns the length of the reply frame written to out[] (cap >= LKL_NIC_MAX_REPLY), or 0 for no reply. */
 lkl_u32 lkl_nic_handle(const struct lkl_nic_cfg *cfg, const lkl_u8 *frame, lkl_u32 len, lkl_u8 *out, lkl_u32 cap);
 
-/*
- * ICMP echo proxy (LKL_TARGET_NET_ICMP, core/net/net_icmp.inc).  lkl_nic_handle answers an echo to the gateway itself; an echo request to any other host is classified here and
- * forwarded by the caller (dev_net.c) to the host.  Pure functions like the rest of this module.
- */
+/* A router advertisement to all nodes (ETH + 40 + 48 bytes): `lifetime` seconds, 0 when the host's IPv6 is gone. */
+lkl_u32 lkl_nic_advertise(const struct lkl_nic_cfg *cfg, lkl_u32 lifetime, lkl_u8 *out, lkl_u32 cap);
+
+/* An echo request to any other host is classified here and sent on by the caller. */
 #define LKL_NIC_ICMP_MAX 1480           /* the largest ICMP message of an unfragmented 1500-byte-MTU packet */
 
 enum {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""In-kernel host-layer selftest (core/host/host_selftest.c) and K5 net loopback selftest (core/net/net_selftest.c) in a disposable kvm-kmod slot.
+"""In-kernel host-layer selftest (core/host/host_selftest.c) in a disposable kvm-kmod slot.
 
 Needs a blob built with LKL_CORE_TEST=1 (op 0x1010).  Each cycle: kldload the
 loader, run `lklctl test-hostops` (the selftest brings the host layer up, runs
@@ -26,7 +26,6 @@ def main():
     p.add_argument('--cycles', type=int, default=5)
     p.add_argument('--blob', type=Path, default=Path('build/core-test/lkl-core.bin'))
     p.add_argument('--no-dead', action='store_true')
-    p.add_argument('--skip-net', action='store_true', help='blob has no core/net (K5) self test')
     p.add_argument('--skip-mm', action='store_true', help='blob has no core/mm projection self test (op 0x1012)')
     p.add_argument('--no-up', action='store_true', help='VM already up')
     p.add_argument('--output', type=Path, default=ROOT / 'artifacts/core-hostops.jsonl')
@@ -95,14 +94,13 @@ def main():
         src = shlex.quote('/home/builder/lkl-kernel/' + str(rel))
         invoke('run', '--timeout', '30', '--', f'install -m 600 {src} /boot/modules/lkl-core.bin')
         flags = ' --no-dead' if a.no_dead else ''
-        net = '' if a.skip_net else '../../tools/lklctl/lklctl test-net; '
-        net += '' if a.skip_mm else '../../tools/lklctl/lklctl test-mm 2>test/mm.err; '
+        mm = '' if a.skip_mm else '../../tools/lklctl/lklctl test-mm 2>test/mm.err; '
         for cycle in range(a.cycles):
             cmd = (
                 'set -eu; cd /home/builder/lkl-kernel/kmod/lkl_loader; '
                 'if kldstat -q -m lkl_loader; then kldunload lkl_loader; fi; '
                 'kldload ./lkl_loader.ko; '
-                f'../../tools/lklctl/lklctl test-hostops{flags}; ' + net +
+                f'../../tools/lklctl/lklctl test-hostops{flags}; ' + mm +
                 # kproc "lkl" must be gone once the selftest tore the host down.  The ps output goes to a file
                 # (set -e catches a failing ps) and is parsed afterwards, so a broken ps cannot read as "gone".
                 'i=0; while :; do ps -ax -o comm= > test/proc.txt; '

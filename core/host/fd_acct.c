@@ -1,17 +1,17 @@
 /*
- * fd_acct.c - KF1 core ledger lines and the S6 periodic line set (NT1 net, BR1 bridge, KQ1 kqueue, KF1 fds).  The counters themselves are in fd_acct.h
+ * fd_acct.c - KF1 core ledger lines and the S6 periodic line set (BR1 bridge, KQ1 kqueue, KF1 fds).  The counters themselves are in fd_acct.h
  * (weak data), bumped at each install and close site:
  *   bridge  bridge.c: connection sockets, endpoint directory fds, rights received from the server (until classified)
  *   relay   bridge.c: relay socketpair ends and adopted pipe ends
  *   win     window.c: export, object create and grow installs; bridge.c counts their closes
  *   gpu     bridge.c: GPU blob exports handed to the server (dev_gpu.c's own fds are not counted: GP1 owner)
- *   sock    net_sock.c guest sockets (create, accept, READABLE pre-accept), net_icmp.inc proxy socket
+ *   sock    core/net: the router's sockets (create, accept); dev_usbip.c: connections to usbipd
  *   snd     dev_snd.c: directory fd and its kqueue
  *   kq, part: no site yet (gpu kqueues are in dev_gpu.c, partition files in dev_blk_file.c)
  *
  * lkl_fd_acct_line: kfds <owner>=<live>/<opened> ...   (live = opened - closed)
  * Producers are `int x_line(char *buf, unsigned long n)`: body only (no prefix, no newline), at most n-1 characters.  The other S6 producers are
- * lkl_net_io_line (net_sock.c), lkl_bridge_line (bridge.c), lkl_win_line (window.c) and lkl_kq_line (target/ps5/ps5_s6_lines.c); the core trail (entry/trail.c) prints all of them.
+ * lkl_bridge_line (bridge.c), lkl_win_line (window.c) and lkl_kq_line (target/ps5/ps5_s6_lines.c); the core trail (entry/trail.c) prints all of them.
  */
 #include "fd_acct.h"
 

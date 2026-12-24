@@ -64,7 +64,6 @@ measured by the missed-wake table (`host.irq_pump`, core/host/host_mw.c), not he
 | `irq.timer` | host_timer.c:313 | the guest clockevent interrupt (`t->fn()`: lease + timer interrupt, hrtimers, softirqs it runs) | 5-100 us; the tick is 1-4 ms apart |
 | `irq.net` `irq.blk` `irq.gpu` `irq.input` `irq.snd` `irq.virtio` | dev_virtio.c:210..dev_virtio.c:215 | a virtio device interrupt by device id (`irq.virtio`: any other id) | 5-200 us |
 | `irq.bridge` | bridge.c:222 | the bridge data / config interrupts | 5-100 us |
-| `irq.sock` | net_sock.c:234 | the host-socket interrupt | 5-100 us |
 | `irq.tty` | console.c:335 | the console tty interrupt | 5-50 us |
 
 ### virtio-gpu (`core/dev/dev_gpu*.c`)
@@ -109,27 +108,21 @@ here; the core's blocking point towards it is `snd.pa_block`).  The worker threa
 | `snd.pa_block` | dev_snd_pa.c:941 | the blocking write of one audio block to the server socket | 10-100 us; ms = the server's socket is full (the host is not consuming audio) |
 | `snd.pa_wait` | dev_snd_pa.c:777 | the wait for the server's reply to a control transaction (create stream, delete ...) | 0.1-5 ms |
 
-### virtio-input, virtio-net, console
+### virtio-input, console
 
 | site | file:line | what | expected |
 | --- | --- | --- | --- |
 | `inp.event` | dev_input.c:323 | one input event copied into a held guest buffer + used ring + interrupt | 3-30 us |
-| `net.tx` | dev_net.c:58 | a transmitted frame: the virtual router's handling + completion (NAT and discard devices) | 5-50 us |
-| `net.rx` | dev_net.c:138 | a reply frame copied into a held guest RX buffer + used ring + interrupt | 5-50 us |
 | `con.write` | console.c:240 | the guest's console output (tty and task stdio) into the ring + the reader's wake | 1-10 us |
 
-### host-socket bridge (`core/net/net_sock.c`) and the FreeBSD socket bridge (`core/bridge/bridge.c`)
+### the FreeBSD socket bridge (`core/bridge/bridge.c`)
 
-Both run requests on a dedicated host thread (`lkl-net`, `lkl-bridge`); the caller waits.  `sock.<op>` / `bridge.<op>` time the execution on that thread (the native kern_* call, i.e. the host wait);
-`sock.call` / `bridge.call` time the whole call as the guest's kernel sees it (queue wait + execution + wake), so call minus execution is the thread hand-off cost.  `bridge.call` also covers the inline
+It runs requests on a dedicated host thread (`lkl-bridge`); the caller waits.  `bridge.<op>` times the execution on that thread (the native kern_* call, i.e. the host wait);
+`bridge.call` times the whole call as the guest's kernel sees it (queue wait + execution + wake), so call minus execution is the thread hand-off cost.  `bridge.call` also covers the inline
 window / object operations.
-Socket payload copies are local to the Linux iterator path. They do not enqueue a diagnostic request: each successful uncorked send or receive previously queued a second `sock.other` job that did not trace or copy anything on either production host.
-A host-socket IRQ now drains the published ready-slot bitmap instead of scanning every open host socket. It retains the keyed poll wake and lifetime lock; slot bits coalesce before the shared pump runs and are not a substitute for the host readiness probe.
 
 | site | file:line | what | expected |
 | --- | --- | --- | --- |
-| `sock.connect` `sock.send` `sock.recv` `sock.poll` `sock.other` | net_sock.c:1497..net_sock.c:1501 | one request on the lkl-net thread (`other`: create, close, accept, bind, listen, names, options, shutdown, ioctl) | 5-100 us; connect to a remote host ms |
-| `sock.call` | net_sock.c:1580 | a host-socket request from the guest: enqueue -> thread wake -> execution -> semaphore | 20-300 us |
 | `bridge.open` `bridge.send` `bridge.recv` `bridge.other` | bridge.c:230..bridge.c:233 | one request on the lkl-bridge thread (`other`: shutdown, close, relay open/read/write/close, endpoint table changes) | 5-100 us |
 | `bridge.call` | bridge.c:1363 | a bridge call from the guest (Wayland / pulse / gpud sockets, hostshm window and object operations) | 20-300 us; window map ms |
 

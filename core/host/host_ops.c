@@ -13,7 +13,7 @@
  *   print/panic host_log.c    log ring; panic -> DEAD + unwind
  * Deliberately NULL (not used by the kernel-resident build): fibers
  * (plan 2.3 "deleted"), mmap/page_alloc/page_free (no-MMU only), ioremap /
- * iomem_access / pci_ops / host_socket (set by the virtio / socket backends
+ * iomem_access / pci_ops / net_port (set by the virtio / network backends
  * that own them), thread_cputime/thread_rusage/sched_profile (optional).
  */
 #include "host_internal.h"

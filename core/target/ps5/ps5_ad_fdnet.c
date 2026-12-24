@@ -3,6 +3,7 @@
  * offsets, capstone via build/ps5core-work/kdis.py).  Position independent, no libc, no recursion, nothing sleeps except through the Sony entries themselves.
  */
 #include "ps5_ad_fdnet.h"
+#include "lkl_net.h"
 #include "ps5_fw.h"
 #include "ps5_cfi.h"
 #include "lkl_kimports.h"
@@ -617,7 +618,7 @@ struct upc_rec {
 #define UPC_STATE(g)   ((g) & 3u)
 _Static_assert(sizeof(struct upc_rec) == 32, "upcall record");
 _Static_assert((PS5_FDNET_UPCALL_RECORDS & (PS5_FDNET_UPCALL_RECORDS - 1)) == 0, "upcall record count is a power of two");
-_Static_assert(PS5_FDNET_UPCALL_RECORDS >= LKL_HOST_SOCKET_SLOTS * 2 + 64 * 2 + 32 + 1, "room for host, bridge, relay and ICMP upcalls");
+_Static_assert(PS5_FDNET_UPCALL_RECORDS >= LKL_NET_FLOWS * 2 + LKL_HOST_USB_CONNECTIONS * 2 + 64 * 2 + 32, "room for the router's, USB/IP's, the bridge's and the relays' upcalls");
 static struct upc_rec upc[PS5_FDNET_UPCALL_RECORDS] __attribute__((aligned(32)));
 static ps5_u32 upc_hint;                /* where the next claim starts looking */
 #ifdef PS5_HOST_TEST

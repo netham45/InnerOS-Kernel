@@ -192,6 +192,8 @@ int  dev_vpci_attach(struct dev_vdev *dev, const char *name);     /* claims the 
 void dev_vpci_detach(struct dev_vdev *dev);                       /* releases the slot and the PCI state of dev (idempotent) */
 void dev_vpci_reset(void);                                        /* registry reset: forget the slot owner */
 void dev_virtio_req_complete(struct dev_vreq *req, u32 len);
+/* `bytes` written over n requests of one asynchronous queue, in order: published to the driver at once. */
+void dev_virtio_req_complete_all(struct dev_vreq *const *reqs, u32 n, u32 bytes);
 /* Lock-free peek at a split ring for diagnostics (any thread; values may be torn): the used index the device published, the used_event the driver last wrote
  * (EVENT_IDX: the driver's consumed count after its last get_buf / enable_cb), the avail index, the latched interrupt bits and how long the oldest unacknowledged raise has waited. */
 struct dev_vq_peek { u16 used_idx, used_event, avail_idx, last_avail; u32 int_status; u64 irq_pend_ns; };

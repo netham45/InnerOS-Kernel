@@ -19,7 +19,7 @@
 struct lkl_kimports;
 
 /* Raw 10.60 entries (raw image offsets).  The proof of each is in docs/ps5_ad/fdnet.md. */
-#define PS5_FDNET_UPCALL_RECORDS      16384u        /* power of two: two per host socket plus bridge, relay and ICMP arms */
+#define PS5_FDNET_UPCALL_RECORDS      16384u        /* power of two: two per socket: the router's, USB/IP's, the bridge's and the relays' */
 
 struct ps5_fdnet_raw {
     int (*fget)(void *td, int fd, void **out, int mode);

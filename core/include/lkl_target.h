@@ -298,13 +298,6 @@
 #endif
 #define LKL_TARGET_GPU_PIPE (LKL_GPU_PIPE != 0)
 
-/* -DLKL_TARGET_NET_ICMP=1 (default OFF): the guest NIC's virtual router forwards an ICMP echo request to a host beyond the gateway through ONE host raw ICMP socket
- * (kern_socket(AF_INET, SOCK_RAW, IPPROTO_ICMP), core/net/net_icmp.inc) and hands the matching echo reply back through the RX queue; without it only the gateway answers a ping (dev_net_nic.c).  If the
- * host refuses the raw socket (PS5: unknown) the proxy fails soft: a counter and the errno, no retry, the guest sees the same timeout as without the knob.  Counters: the `ps5: stats: net-icmp` lines. */
-#ifndef LKL_TARGET_NET_ICMP
-#define LKL_TARGET_NET_ICMP 0
-#endif
-
 /* The host's USB devices over USB/IP (core/dev/dev_usbip.c): make CORE_USBIP=1, which also gives the guest kernel config/lkl-usb.fragment (pack.py holds
  * the two together).  Compile-time only: once built in, the thread follows usbipd at run time. */
 #ifndef LKL_TARGET_USBIP

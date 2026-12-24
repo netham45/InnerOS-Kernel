@@ -333,12 +333,11 @@ int lkl_acct_snapshot_json(FILE *out, const struct lkl_ctl_snapshot_args *a)
 #ifdef LKL_SNAP_NET_VERSION
     if (a->kind == LKL_SNAP_NET) {
         const struct lkl_snap_net *s = a->buf;
-        if (a->out_len < sizeof(*s) || s->size < sizeof(*s) || s->size > a->out_len || s->version != 1) goto malformed;
+        if (a->out_len < sizeof(*s) || s->size < sizeof(*s) || s->size > a->out_len || s->version != LKL_SNAP_NET_VERSION) goto malformed;
         fprintf(out, "{\"operation\":\"snapshot\",\"kind\":\"net\",\"version\":%u", s->version);
         SNAP_FIELD(s, state); SNAP_FIELD(s, flags);
         SNAP_FIELD(s, created); SNAP_FIELD(s, accepted); SNAP_FIELD(s, closed);
         SNAP_FIELD(s, sent_bytes); SNAP_FIELD(s, received_bytes);
-        SNAP_FIELD(s, calls); SNAP_FIELD(s, errors); SNAP_FIELD(s, readiness_wakeups);
         SNAP_FIELD(s, sockets_live); SNAP_FIELD(s, upcalls_armed);
         fputs("}\n", out);
         return 0;

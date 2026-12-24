@@ -11,7 +11,7 @@
  *      with optional GPU_VIRGL in gpu_flags (not the global BOOT flags), and a KMS scanout of the PS5 screen
  *      (so the virtio-input keyboard/tablet exist: Quit's KEY_POWER needs the keyboard),
  *      virtio-snd over PulseAudio, the scanout shown as a fullscreen window of ps5wl's Wayland socket (gpu_wl_*), the
- *      host-socket NIC, RAM from the accepted donation (or native-app default);
+ *      network card, RAM from the accepted donation (or native-app default);
  *   4. LKL_CTL_BRIDGE ADD of ps5wl's Wayland socket into the guest (/run/lkl-bridge/wayland-0): bridges are added AFTER BOOT returns (the guest FS exists then), exactly like the
  *      desktop scripts (scripts/core-desktop.py).
  *
@@ -33,7 +33,8 @@
  * contract for embedded host fixtures, with PS5WL_{GPU,SND,WL}_NAME overrides.
  * PS5WL_SCANOUT_W/H default to 1920x1080.
  * PS5WL_CPUS=game (default) or all selects the fixed PS5 CPU set at BOOT.
- * Optional session key: boot.lease_watchdog_ms (default 0/off).
+ * Optional session keys: boot.lease_watchdog_ms (default 0/off); net.merge_loopback=1 lets the guest's connections to 127.0.0.1 and ::1
+ * that nothing in the guest listens for reach the PS5's own (default 0: the two loopbacks are separate).
  * Returns 0 or -errno (the BOOT/BRIDGE errno, -ENOENT for a missing image/socket directory).
  */
 #include <errno.h>
@@ -124,7 +125,7 @@ struct session_config {
     struct lkl_boot_xmount xmount[LKL_BOOT_MAX_XMOUNTS];
     const char *opts, *fstype, *newroot, *sock_dir, *cmdline_extra;
     unsigned ndisks, nxmounts, root_disk, root_part, gpu_mib, ram_mib;
-    unsigned lease_watchdog_ms;
+    unsigned lease_watchdog_ms, merge_loopback;
     int has_ram, has_io_direct, has_zswap;
     unsigned io_direct, zswap;
 };
@@ -329,6 +330,7 @@ static int config_line(struct session_config *c, char *line)
         if (config_uint(value, 3600000u, &c->lease_watchdog_ms)) return -EINVAL;
         return c->lease_watchdog_ms && c->lease_watchdog_ms < 50 ? -EINVAL : 0;
     }
+    if (!strcmp(key, "net.merge_loopback")) return config_uint(value, 1, &c->merge_loopback);
     if (!strcmp(key, "ram.mib")) {
         c->has_ram = 1;
         return config_uint(value, UINT_MAX, &c->ram_mib);
@@ -1076,7 +1078,7 @@ int ps5wl_session_boot_core(unsigned donated_mib)
      * mirrors boot printk on VT1; the LAST console keeps /dev/console on LKL.
      * m3bh's PS5 host-socket NIC gives the stock guest a NAT route and DHCP;
      * keep networkd-wait-online enabled so its dependency reflects that NIC. */
-    boot_args.netdev = 1;
+    boot_args.netdev = LKL_BOOT_NETDEV_ON | (config.merge_loopback ? LKL_BOOT_NETDEV_MERGE_LOOPBACK : 0);
     boot_args.netdev_ipv4[0] = 10;
     boot_args.netdev_ipv4[1] = 0;
     boot_args.netdev_ipv4[2] = 2;

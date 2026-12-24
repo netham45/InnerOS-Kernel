@@ -558,6 +558,8 @@ struct lkl_boot_disk {
 };
 #define LKL_BOOT_NETDEV_IPV4 1    /* lkl_ctl_boot_args.netdev_ipv4 exists */
 #define LKL_BOOT_SND_F_REQUIRE_SERVER 0x1u   /* BOOT fails when the PulseAudio server is absent (default: the connection is made at the first PCM prepare) */
+#define LKL_BOOT_NETDEV_ON             0x1u  /* a network card, behind a router to the host's network (core/net) */
+#define LKL_BOOT_NETDEV_MERGE_LOOPBACK 0x2u  /* with it: the host's 127.0.0.1 and ::1 answer the guest's connections to its own that nothing in the guest listens for */
 #define LKL_BOOT_GPU_F_REQUIRE_SERVER 0x1u   /* BOOT fails when the vtest server is absent or incompatible (default: the capset is read on first need) */
 #define LKL_BOOT_GPU_F_SCANOUT_CRC    0x2u   /* with a scanout: crc64 every presented frame (lkl_gpu_stats.sc_crc; tests) */
 #define LKL_BOOT_GPU_F_VIRGL          0x4u   /* opt in to host vrend GL capsets 1/2; Venus capset 4 remains available by default */
@@ -577,7 +579,7 @@ struct lkl_ctl_boot_args {
     lkl_u32 reserved_net_count;     /* must be zero; former host port remap count */
     struct lkl_boot_disk disks[LKL_BOOT_MAX_DISKS];
     lkl_u8 reserved_net[384];       /* former port remap storage; reserved to preserve ABI offsets */
-    lkl_u32 netdev;                 /* 0 = none, 1 = host-socket backend */
+    lkl_u32 netdev;                 /* LKL_BOOT_NETDEV_* */
     /* Root filesystem (only with LKL_BOOT_F_MOUNT_ROOT).  LKL does not mount a "real" root by itself (arch/lkl
      * setup.c fs_setup: ramfs only), so BOOT does what a boot loader would: mount the root disk at /root, mount the extra
      * mounts below it, then switch root: chdir /root, MS_MOVE '.' onto '/', chroot '.', chdir '/' (not chroot-only: /root is no longer
@@ -588,8 +590,7 @@ struct lkl_ctl_boot_args {
     const struct lkl_boot_mount *mounts;
     lkl_u32 nmounts;                /* entries of `mounts` (<= LKL_BOOT_MAX_MOUNTS) */
     lkl_u32 lease_watchdog_ms;      /* 0 = off (default); else the core goes DEAD (LKL_HOST_DEAD_WATCHDOG) when one lease hold exceeds it; never kills anything */
-    lkl_u8  netdev_ipv4[4];         /* the guest's own IPv4 address on eth0 (network byte order, 0.0.0.0 = not configured): reported as the
-                                     * local address of datagrams received on wildcard-bound sockets (IP_PKTINFO); with netdev */
+    lkl_u8  netdev_ipv4[4];         /* the IPv4 address the router's DHCP server gives the guest (network byte order, 0.0.0.0 = 10.0.2.15); with netdev */
     lkl_u32 one_host_cpu;           /* with LKL_BOOT_F_ONE_HOST_CPU: the host CPU (FreeBSD cpuid, < mp_ncpus); otherwise ignored (was reserved32, zero) */
     /* virtio-gpu over a FreeBSD-side vtest server (core/dev/dev_gpu.c, docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 3.9): the device exists iff gpu_name[0] != 0.  The device can only
      * be added before the kernel runs, hence BOOT. */
@@ -714,7 +715,7 @@ enum lkl_snapshot_kind {
     LKL_SNAP_CENSUS    = 3,
     LKL_SNAP_CORE      = 4,         /* struct lkl_snap_core: the core's counters (vec, proc, mm) */
     LKL_SNAP_TASKS     = 5,         /* struct lkl_snap_tasks: one lkl_snap_task per live endpoint thread */
-    LKL_SNAP_NET       = 6,         /* struct lkl_snap_net: host-socket counters (core/net) */
+    LKL_SNAP_NET       = 6,         /* struct lkl_snap_net: the router's counters (core/net) */
     LKL_SNAP_LEASE     = 7,         /* struct lkl_snap_lease: CPU-lease watchdog and hold histogram (core/entry/lease.c) */
     LKL_SNAP_BUILD     = 8,         /* struct lkl_snap_build: the running blob's own identity (header build_id, versions) */
     LKL_SNAP_PERF      = 9,         /* struct lkl_snap_perf: per-phase vec entry timing (BOOT flag LKL_BOOT_F_PERF) */
@@ -735,22 +736,20 @@ struct lkl_snap_usbip {
     lkl_u64 imports, import_failed;
     lkl_u64 attaches, detaches;     /* events the guest received */
     lkl_u64 gone;                   /* imports that left the list, or lost usbipd */
-    lkl_u64 closed;                 /* sockets the guest released */
+    lkl_u64 closed;                 /* connections the guest released */
     lkl_u32 live;                   /* imports held and listed */
     lkl_u32 last_error;             /* FreeBSD errno of the last failed exchange */
     lkl_u64 reserved[8];
 };
 
-#define LKL_SNAP_NET_VERSION 1u
+#define LKL_SNAP_NET_VERSION 2u
 /* LKL_SNAP_NET: only counters; zeros while the net layer is not up.  Read-only, never calls into Linux. */
 struct lkl_snap_net {
     lkl_u32 size, version;          /* version 1 */
     lkl_u32 state;                  /* enum lkl_state */
     lkl_u32 flags;                  /* 0 */
-    lkl_u64 created, accepted, closed;
-    lkl_u64 sent_bytes, received_bytes;
-    lkl_u64 calls, errors;
-    lkl_u64 readiness_wakeups;      /* socket upcalls that raised the net irq source */
+    lkl_u64 created, accepted, closed;      /* host sockets */
+    lkl_u64 sent_bytes, received_bytes;     /* of the guest's connections and datagrams */
     lkl_u32 sockets_live;
     lkl_u32 upcalls_armed;          /* soupcall_set minus soupcall_clear */
     lkl_u64 reserved[8];
@@ -760,7 +759,7 @@ struct lkl_snap_net {
 /* LKL_SNAP_BUILD: filled from the blob's own header (lkl_blob_header), readable in any state after INIT.  build_id is the
  * packer's identity (SHA-256 of the canonical manifest, see core/build/pack.py); the blob file hash is verified separately. */
 struct lkl_snap_build {
-    lkl_u32 size, version;          /* version 1 */
+    lkl_u32 size, version;          /* version 2 */
     lkl_u32 state;                  /* enum lkl_state */
     lkl_u32 flags;                  /* 0 */
     lkl_u64 build_id[4];            /* lkl_blob_header.build_id */

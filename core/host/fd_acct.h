@@ -15,7 +15,7 @@ enum lkl_fd_owner {
     LKL_FA_BRIDGE,      /* bridge: connection sockets, endpoint directory fds, rights received from the server before they are classified */
     LKL_FA_RELAY,       /* bridge pipe relays (socketpair ends, adopted pipe ends) */
     LKL_FA_WIN,         /* window objects handed to the server as rights (bridge side); window.c exports, object create and grow */
-    LKL_FA_SOCK,        /* guest sockets (net_sock.c) and the ICMP proxy socket */
+    LKL_FA_SOCK,        /* the router's sockets (core/net) and the USB/IP connections */
     LKL_FA_GPU,         /* GPU blob exports handed to the server as rights; dev_gpu.c's own fds are not counted yet (GP1 owner) */
     LKL_FA_SND,         /* virtio-snd directory fd and its kqueue */
     LKL_FA_KQ,          /* kqueues other than snd's: no site yet */
@@ -46,7 +46,6 @@ static inline void lkl_fd_acct_move(unsigned from, unsigned to)
 
 /* Line producers (body only, no prefix, no newline, always NUL-terminated, at most n-1 characters).  Return the length, 0 when there is nothing to say.  The core trail (core/entry/trail.c) prints them as `ps5: trail <body>`. */
 int lkl_fd_acct_line(char *buf, unsigned long n);      /* kfds bridge=live/opened relay=... */
-int lkl_net_io_line(char *buf, unsigned long n);       /* net q=... (net_sock.c) */
 int lkl_bridge_line(char *buf, unsigned long n);       /* bridge conns=... (bridge.c) */
 int lkl_win_line(char *buf, unsigned long n);          /* win slots=... (window.c) */
 int lkl_kq_line(char *buf, unsigned long n);           /* kq ops=... (target/ps5/ps5_s6_lines.c over ps5_ad_shmkq counters) */

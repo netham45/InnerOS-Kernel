@@ -311,7 +311,7 @@ class ProbeContracts(unittest.TestCase):
         source = (ROOT / 'scripts/core-hostops.py').read_text()
         self.assertIn("bundle / 'manifest.json'", source)
         self.assertIn('cp -R {frozen}/. /home/builder/lkl-kernel/', source)
-        for retained in ('test-hostops', 'test-net', 'test-mm', 'kproc_lkl_still_alive',
+        for retained in ('test-hostops', 'test-mm', 'kproc_lkl_still_alive',
                          'kldunload lkl_loader', 'malloc_lkl_zero'):
             self.assertIn(retained, source)
 

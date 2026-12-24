@@ -53,7 +53,7 @@ static void ledger_lines(lkl_u64 ms)
     lkl_dev_gpu_stats(&gs);
     lkl_printf("ps5: ledger +%llums blk r=%llu/%lluK w=%llu/%lluK f=%llu e=%llu\n", LU(ms), LU(ds.blk_read_ops), LU(ds.blk_read_bytes >> 10), LU(ds.blk_write_ops),
                LU(ds.blk_write_bytes >> 10), LU(ds.blk_flush_ops), LU(ds.blk_errors));
-    lkl_printf("ps5: ledger +%llums net tx=%llu sk=%u cr=%llu er=%llu | sys=%llu flt=%llu\n", LU(ms), LU(ds.net_tx_packets), (unsigned)ns.sockets_live, LU(ns.created), LU(ns.errors),
+    lkl_printf("ps5: ledger +%llums net tx=%llu sk=%u cr=%llu | sys=%llu flt=%llu\n", LU(ms), LU(ds.net_tx_packets), (unsigned)ns.sockets_live, LU(ns.created),
                LU(vs.syscalls), LU(vs.page_faults));
     lkl_printf("ps5: ledger +%llums mm at=%llu rw=%llu sh=%llu er=%llu | pt fr=%u mn=%u\n", LU(ms), LU(ms_.attached), LU(ms_.map_rw), LU(ms_.map_shortage), LU(ms_.errors),
                (unsigned)ps.last_free, (unsigned)ps.min_free);

@@ -1,14 +1,15 @@
 /*
  * dev_usbip.c - the lkl-usb thread (dev_usbip.h).
  *
- * Every round asks usbipd for its device list on one kept connection (OP_REQ_DEVLIST), imports what is new (OP_REQ_IMPORT, a connection each), adopts
- * the connected socket into the host-socket layer and reports it to the guest; a device that left the list is reported gone.  While usbipd does not
+ * Every round asks usbipd for its device list on one kept connection (OP_REQ_DEVLIST), imports what is new (OP_REQ_IMPORT, a connection each) and
+ * reports it to the guest; a device that left the list is reported gone.  While usbipd does not
  * answer, every import is gone and one connection attempt is made every WAITING_MS.  Which devices are listed is usbipd's business; nothing here
  * filters.
  *
- * Ownership of an imported socket: until the guest has received its ATTACH event it is this thread's to close; from then on the guest owns it and
- * closes it through the host-socket layer (the handle is never closed behind its back: its slot could be reused), and HALT's net teardown closes what
- * is left.  The guest polls events from the table, so a glue that starts late, or a device that left before anyone asked, need no replay queue.
+ * An imported connection is a socket of this thread's process.  Its data calls run on the guest's threads, from the socket itself and without blocking;
+ * a call that finds nothing to do asks for the direction's upcall, which interrupts the guest.  Until the guest has received the ATTACH event the
+ * connection is this thread's to close; from then on it is the guest's until CLOSED, which this thread carries out, as it does whatever is left when it
+ * ends.  The guest polls events from the table, so a glue that starts late, or a device that left before anyone asked, need no replay queue.
  *
  * Nothing here prints: failures are counters (LKL_SNAP_USBIP).
  */
@@ -17,7 +18,6 @@
 #include "dev_usbip.h"
 
 #if LKL_TARGET_USBIP
-#include "lkl_net.h"
 #include "lkl_kimports.h"
 #include "lkl_kabi.h"
 #include "lkl_host.h"
@@ -41,7 +41,7 @@ int lkl_trigger_irq(int irq);                    /* LKL kernel: takes the lease 
 #define DEVICE_BYTES 312u                        /* the device record of the two replies */
 #define IMPORT_MAX 16u                           /* the root-hub ports of one vhci controller: 8 per speed class */
 #define CLASS_MAX 8u
-#define SLOTS 32u                                /* live imports and the ones the guest has not released yet */
+#define SLOTS ((unsigned)LKL_HOST_USB_CONNECTIONS) /* live imports and the ones the guest has not released yet */
 #define LISTED_MAX 32u
 #define HOLDOFF_MAX 16u
 #define HOLDOFF_NS 2000000000ull                 /* a refused import, or one the guest dropped, is not retried at once */
@@ -66,6 +66,12 @@ int lkl_trigger_irq(int irq);                    /* LKL kernel: takes the lease 
 #define FB_ECONNREFUSED 61
 #define FB_ECONNRESET 54
 #define FB_EWOULDBLOCK 35
+#define FB_MSG_DONTWAIT 0x80
+#define LX_EAGAIN 11
+#define LX_ENODEV 19
+#define LX_EINVAL 22
+#define LX_ECONNRESET 104
+#define LX_ENOBUFS 105
 #define FB_EPROTO 92
 #define FB_EPIPE 32
 #define FB_EINPROGRESS 36
@@ -74,6 +80,7 @@ int lkl_trigger_irq(int irq);                    /* LKL kernel: takes the lease 
 #define FB_FIONBIO 0x8004667eUL                  /* _IOW('f', 126, int) */
 #define UIOSEG_SYS 1
 #define UIO_RD 0
+#define UIO_WR 1
 
 struct fb_iovec { void *base; unsigned long len; };
 struct fb_msghdr {
@@ -89,18 +96,20 @@ _Static_assert(sizeof(struct fb_msghdr) == 48 && sizeof(struct fb_iovec) == 16, 
 
 enum { IMP_FREE, IMP_LIVE, IMP_GONE, IMP_CLOSING };
 
+struct link { int fd; void *fp, *so; };
+
 struct import {
     lkl_u32 state;
     lkl_u32 reported;                            /* the guest has the ATTACH event: the socket is the guest's */
     lkl_u32 detach_sent;
     lkl_u32 devid, speed;
     unsigned long handle;
+    lkl_u32 want[2];                             /* the guest waits for data, for room */
+    struct link link;
     char busid[32];
 };
 
 struct holdoff { char busid[32]; lkl_u64 until; };
-
-struct link { int fd; void *fp, *so; };
 
 static struct {
     struct import imp[SLOTS];                    /* `lock`: the thread and the guest's host_usb calls */
@@ -115,6 +124,8 @@ static struct {
     int src;                                     /* the lkl-irq source that raises the guest's interrupt */
     int irq;                                     /* the guest's interrupt (atomic), 0 until START */
     lkl_u32 up, stop, kick, inflight;
+    lkl_u32 events, traffic;                     /* what the guest's interrupt is for: LKL_HOST_USB_READY */
+    unsigned long handles;
     struct lkl_snap_usbip st;
 } U;
 
@@ -169,7 +180,23 @@ cur_td(void)
 static void
 raise_guest(void)
 {
+    __atomic_store_n(&U.events, 1, __ATOMIC_SEQ_CST);
     lkl_host_irq_raise(U.src);
+}
+
+/* A socket upcall: its buffer's lock is held.  One interrupt for each time the guest found nothing to do. */
+static int
+usb_upcall(void *so, void *arg, int waitflag)
+{
+    struct import *m = (struct import *)((unsigned long)arg & ~1ul);
+
+    (void)so;
+    (void)waitflag;
+    if (__atomic_exchange_n(&m->want[(unsigned long)arg & 1], 0, __ATOMIC_SEQ_CST)) {
+        __atomic_fetch_or(&U.traffic, 1u << (m - U.imp), __ATOMIC_SEQ_CST);
+        lkl_host_irq_raise(U.src);
+    }
+    return 0;
 }
 
 static void
@@ -256,6 +283,15 @@ link_close(struct link *l)
     if (l->fp != NULL)
         KI->fdrop(l->fp, cur_td());
     fd_close(l->fd);
+}
+
+/* The thread's own process holds the descriptor.  No call of the guest is inside. */
+static void
+import_close(struct import *m)
+{
+    KI->soupcall_clear(m->link.so, KB->k_SO_RCV);
+    KI->soupcall_clear(m->link.so, KB->k_SO_SND);
+    link_close(&m->link);
 }
 
 /* kern_connectat sleeps with no limit of its own: connect without blocking and wait here. */
@@ -499,7 +535,6 @@ import_device(struct import *slot, const char *busid)
 {
     lkl_u8 request[32] = { 0 };
     struct link l;
-    unsigned long handle = 0;
     lkl_u32 busnum = 0, devnum = 0, speed = 0;
     int e, one = 1, full = 0;
 
@@ -519,16 +554,16 @@ import_device(struct import *slot, const char *busid)
             full = class_full(speed);
             lkl_host_hlock_unlock(U.lock);
         }
-        if (e == 0 && !full)                     /* the net layer's sockets are nonblocking */
+        if (e == 0 && !full)
             e = KI->kern_ioctl(cur_td(), l.fd, FB_FIONBIO, &one);
-        if (e != 0 || full) {
+        if (e != 0 || full)
             link_close(&l);
-        } else {
-            KI->fdrop(l.fp, cur_td());           /* the net layer takes its own reference */
-            e = lkl_net_adopt(l.fd, &handle);
-            if (e != 0)
-                fd_close(l.fd);
-        }
+    }
+    if (e == 0 && !full) {
+        slot->link = l;
+        slot->want[0] = slot->want[1] = 0;
+        KI->soupcall_set(l.so, KB->k_SO_RCV, usb_upcall, slot);
+        KI->soupcall_set(l.so, KB->k_SO_SND, usb_upcall, (char *)slot + 1);
     }
     lkl_host_hlock_lock(U.lock);
     if (e != 0 || full) {                        /* full: the list gave another speed than the import */
@@ -539,7 +574,7 @@ import_device(struct import *slot, const char *busid)
         slot->reported = slot->detach_sent = 0;
         slot->devid = busnum << 16 | (devnum & 0xffff);
         slot->speed = speed;
-        slot->handle = handle;
+        slot->handle = ++U.handles * SLOTS + (unsigned long)(slot - U.imp);
         copy(slot->busid, request, 32);
     }
     lkl_host_hlock_unlock(U.lock);
@@ -552,7 +587,7 @@ import_device(struct import *slot, const char *busid)
     }
 }
 
-/* Entries whose device is no longer listed (count < 0: usbipd is gone) become GONE; the ones the guest never saw are closed here. */
+/* Entries whose device is no longer listed (count < 0: usbipd is gone) become GONE; the ones the guest never saw, or has released, are closed. */
 static void
 retire(int count)
 {
@@ -561,7 +596,7 @@ retire(int count)
 
     for (i = 0; i < SLOTS; i++) {
         struct import *m = &U.imp[i];
-        unsigned long handle = 0;
+        int close;
 
         lkl_host_hlock_lock(U.lock);
         if (m->state == IMP_LIVE) {
@@ -574,13 +609,12 @@ retire(int count)
                 notify |= m->reported;
             }
         }
-        if (m->state == IMP_GONE && !m->reported) {
+        if (m->state == IMP_GONE && !m->reported)
             m->state = IMP_CLOSING;              /* the guest's POLL skips it */
-            handle = m->handle;
-        }
+        close = m->state == IMP_CLOSING;         /* or the guest has released it */
         lkl_host_hlock_unlock(U.lock);
-        if (handle != 0) {
-            lkl_net_drop(handle);
+        if (close) {
+            import_close(m);
             lkl_host_hlock_lock(U.lock);
             m->state = IMP_FREE;
             lkl_host_hlock_unlock(U.lock);
@@ -596,9 +630,11 @@ usb_main(void *unused)
     struct lkl_mw_w mw = LKL_MW_W(LKL_MW_SITE("usbip.worker"));
 
     (void)unused;
+    int j;
+
     for (;;) {
         lkl_u32 seen = __atomic_load_n(&U.kick, __ATOMIC_SEQ_CST);
-        int count, j;
+        int count;
 
         if (__atomic_load_n(&U.stop, __ATOMIC_ACQUIRE) || lkl_host_is_dead())
             break;
@@ -616,8 +652,15 @@ usb_main(void *unused)
         (void)lkl_mw_wait_ms_teardown(&mw, &U.kick, seen, count == LIST_GONE ? WAITING_MS : CONNECTED_MS);
     }
     list_close();
-    if (!lkl_host_is_dead())
-        retire(-1);                              /* closes what the guest never saw; under DEAD the net layer's teardown does */
+    __atomic_store_n(&U.up, 0, __ATOMIC_SEQ_CST);
+    while ((j = (int)__atomic_load_n(&U.inflight, __ATOMIC_SEQ_CST)) != 0)      /* none of these blocks */
+        (void)lkl_host_wait_ms_teardown(&U.inflight, (lkl_u32)j, 1);
+    for (j = 0; j < (int)SLOTS; j++)
+        if (U.imp[j].state != IMP_FREE) {
+            import_close(&U.imp[j]);
+            U.imp[j].state = IMP_FREE;
+        }
+    __atomic_store_n(&U.st.live, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&U.st.connected, 0, __ATOMIC_RELAXED);
 }
 
@@ -674,14 +717,68 @@ released(unsigned long handle)
                 hold_off(m->busid);
                 UNCOUNT(live);
             }
-            m->state = IMP_FREE;
+            m->state = IMP_CLOSING;
             found = 1;
         }
     }
     lkl_host_hlock_unlock(U.lock);
-    if (found)
+    if (found) {
         COUNT(closed);
+        __atomic_add_fetch(&U.kick, 1, __ATOMIC_SEQ_CST);
+        lkl_host_wake(&U.kick);
+    }
     return 0;
+}
+
+/* The connection the guest holds under this handle. */
+static struct import *
+held(unsigned long handle)
+{
+    struct import *m = &U.imp[handle % SLOTS];
+    lkl_u32 state = __atomic_load_n(&m->state, __ATOMIC_ACQUIRE);
+
+    return (state == IMP_LIVE || state == IMP_GONE) && m->reported && m->handle == handle ? m : NULL;
+}
+
+/* One non-blocking transfer.  Bytes moved, or a negative Linux errno. */
+static int
+transfer(struct import *m, int out, struct lkl_host_usb_request *r)
+{
+    int again;
+
+    for (again = 0;; again = 1) {
+        lkl_u8 uiob[160] __attribute__((aligned(8)));
+        struct fb_iovec iov[16];
+        int flags = FB_MSG_DONTWAIT, e;
+        unsigned i;
+        long got;
+
+        if (r->iovcnt > 16)
+            return -LX_EINVAL;
+        for (i = 0; i < r->iovcnt; i++) {        /* the call uses the list up */
+            iov[i].base = r->iov[i].base;
+            iov[i].len = r->iov[i].len;
+        }
+        zero(uiob, sizeof(uiob));
+        *(void **)(uiob + KB->uio_uio_iov) = iov;
+        *(int *)(uiob + KB->uio_uio_iovcnt) = (int)r->iovcnt;
+        *(long *)(uiob + KB->uio_uio_resid) = (long)r->length;
+        *(int *)(uiob + KB->uio_uio_segflg) = UIOSEG_SYS;
+        *(int *)(uiob + KB->uio_uio_rw) = out ? UIO_WR : UIO_RD;
+        *(void **)(uiob + KB->uio_uio_td) = cur_td();
+        e = out ? KI->sosend(m->link.so, NULL, uiob, NULL, NULL, flags | FB_MSG_NOSIGNAL, cur_td()) :
+                  KI->soreceive(m->link.so, NULL, uiob, NULL, NULL, &flags);
+        got = (long)r->length - *(long *)(uiob + KB->uio_uio_resid);
+        if (got > 0 || e == 0)
+            return (int)got;
+        if (e == LKL_SOSEND_NOMBUF)
+            return -LX_ENOBUFS;
+        if (e != FB_EWOULDBLOCK)
+            return -LX_ECONNRESET;
+        if (again)
+            return -LX_EAGAIN;
+        __atomic_store_n(&m->want[out], 1, __ATOMIC_SEQ_CST);     /* then look once more: what came before the flag raised nothing */
+    }
 }
 
 int
@@ -691,10 +788,10 @@ lkl_usbip_host_op(void *opaque, int operation, struct lkl_host_usb_request *r)
 
     (void)opaque;
     if (r == NULL)
-        return -22;                              /* LINUX EINVAL */
+        return -LX_EINVAL;
     __atomic_add_fetch(&U.inflight, 1, __ATOMIC_SEQ_CST);
     if (!__atomic_load_n(&U.up, __ATOMIC_SEQ_CST)) {
-        result = -19;                            /* LINUX ENODEV */
+        result = -LX_ENODEV;
     } else if (operation == LKL_HOST_USB_START) {
         unsigned i;
 
@@ -707,10 +804,22 @@ lkl_usbip_host_op(void *opaque, int operation, struct lkl_host_usb_request *r)
         raise_guest();                           /* the imports made before the glue started */
     } else if (operation == LKL_HOST_USB_POLL) {
         result = next_event(r);
+    } else if (operation == LKL_HOST_USB_READY) {
+        r->event = __atomic_exchange_n(&U.events, 0, __ATOMIC_SEQ_CST);
+        r->traffic = __atomic_exchange_n(&U.traffic, 0, __ATOMIC_SEQ_CST);
     } else if (operation == LKL_HOST_USB_CLOSED) {
         result = released(r->handle);
     } else {
-        result = -22;
+        struct import *m = held(r->handle);
+
+        if (m == NULL)
+            result = -LX_ENODEV;
+        else if (operation == LKL_HOST_USB_SEND || operation == LKL_HOST_USB_RECV)
+            result = transfer(m, operation == LKL_HOST_USB_SEND, r);
+        else if (operation == LKL_HOST_USB_SHUTDOWN)
+            (void)KI->so_shutdown(m->link.so, 2, cur_td());
+        else
+            result = -LX_EINVAL;
     }
     __atomic_sub_fetch(&U.inflight, 1, __ATOMIC_SEQ_CST);
     return result;
@@ -757,11 +866,8 @@ lkl_usbip_fini(void)
             return LKL_EBUSY;
         U.tid = 0;
     }
-    __atomic_store_n(&U.up, 0, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&U.inflight, __ATOMIC_SEQ_CST) != 0)
-        return LKL_EBUSY;
-    zero(U.imp, sizeof(U.imp));                  /* what the guest still held went with it: the counters stay */
-    __atomic_store_n(&U.st.live, 0, __ATOMIC_RELAXED);
+        return LKL_EBUSY;                        /* a guest thread is on its way out of a call that found nothing up */
     __atomic_store_n(&U.irq, 0, __ATOMIC_RELEASE);
     lkl_host_irq_src_free(U.src);
     lkl_host_hlock_free(U.lock);

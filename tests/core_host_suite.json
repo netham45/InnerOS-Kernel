@@ -170,104 +170,6 @@
       ]
     },
     {
-      "name": "net_proc_diag_host",
-      "command": [
-        "{python}",
-        "tests/net_proc_diag_host.py"
-      ]
-    },
-    {
-      "name": "net_bind_conflict_host",
-      "command": [
-        "{python}",
-        "tests/net_bind_conflict_host.py"
-      ]
-    },
-    {
-      "name": "net_recv_progress_host",
-      "command": [
-        "{python}",
-        "tests/net_recv_progress_host.py"
-      ]
-    },
-    {
-      "name": "net_validation_host",
-      "command": [
-        "{python}",
-        "tests/net_validation_host.py"
-      ]
-    },
-    {
-      "name": "net_cork_host",
-      "command": [
-        "{python}",
-        "tests/net_cork_host.py"
-      ]
-    },
-    {
-      "name": "net_udp_connected_host",
-      "command": [
-        "{python}",
-        "tests/net_udp_connected_host.py"
-      ]
-    },
-    {
-      "name": "net_epoll_race_host",
-      "command": [
-        "{python}",
-        "tests/net_epoll_race_host.py"
-      ]
-    },
-    {
-      "name": "net_timeouts_host",
-      "command": [
-        "{python}",
-        "tests/net_timeouts_host.py"
-      ]
-    },
-    {
-      "name": "net_connect_state_host",
-      "command": [
-        "{python}",
-        "tests/net_connect_state_host.py"
-      ]
-    },
-    {
-      "name": "net_sendfile_peer_close_host",
-      "command": [
-        "{python}",
-        "tests/net_sendfile_peer_close_host.py"
-      ]
-    },
-    {
-      "name": "net_irq_arm_model",
-      "command": [
-        "{python}",
-        "tests/net_irq_arm_model.py"
-      ]
-    },
-    {
-      "name": "net_post_mask_model",
-      "command": [
-        "{python}",
-        "tests/net_post_mask_model.py"
-      ]
-    },
-    {
-      "name": "net_ready_cache_model",
-      "command": [
-        "{python}",
-        "tests/net_ready_cache_model.py"
-      ]
-    },
-    {
-      "name": "net_recv_pin_model",
-      "command": [
-        "{python}",
-        "tests/net_recv_pin_model.py"
-      ]
-    },
-    {
       "name": "slot_owner_guard_host",
       "command": [
         "{python}",
@@ -493,10 +395,17 @@
       ]
     },
     {
-      "name": "core_net_host",
+      "name": "core_net_nic_host",
       "command": [
         "{python}",
-        "tests/core_net_host.py"
+        "tests/core_net_nic_host.py"
+      ]
+    },
+    {
+      "name": "core_net_nat_host",
+      "command": [
+        "{python}",
+        "tests/core_net_nat_host.py"
       ]
     },
     {
@@ -768,10 +677,10 @@
       ]
     },
     {
-      "name": "core_net_host-tsan",
+      "name": "core_net_nat_host-tsan",
       "command": [
         "{python}",
-        "tests/core_net_host.py",
+        "tests/core_net_nat_host.py",
         "--tsan"
       ]
     },

@@ -26,7 +26,6 @@
 #include "lkl_host_selftest.h"
 #include "lkl_mm.h"
 #include "lkl_net.h"
-#include "lkl_net_selftest.h"
 #include "lkl_proc.h"
 #include "lkl_console.h"
 #include "lkl_frame.h"
@@ -476,7 +475,6 @@ void lkl_external_task_note_user_ns(void *t, lkl_u64 ns, unsigned int cpu)
 int lkl_external_task_queue_signal(void *t, const void *i) { (void)t; (void)i; return 0; }
 unsigned int lkl_external_task_vcpu(void *t) { (void)t; return 0; }
 int lkl_dev_errno_bsd_to_linux(int e) { return e; }
-int lkl_net_selftest(struct lkl_ctl_test_net_args *a) { a->size = a->size; return 0; }
 int lkl_host_selftest(struct lkl_ctl_test_hostops_args *a) { a->checks = 77; return 0; }
 
 int lkl_host_entry_run(struct lkl_host_entry *e, void (*fn)(void *), void *arg)
@@ -540,7 +538,7 @@ void lkl_mm_stats(struct lkl_mm_stats *o) { memset(o, 0, sizeof(*o)); o->vmproj_
 static int m_net_init_err, m_net_fini_busy;
 static unsigned m_net_live;
 static int m_dnet_err;
-int lkl_dev_net_add_nat(const lkl_u8 *ip, int *id) { (void)ip; (void)id; T("dnet"); return m_dnet_err; }
+int lkl_dev_net_add(void) { T("dnet"); return m_dnet_err; }
 int lkl_dev_gpu_add(const struct lkl_gpu_cfg *cfg, int *id) { (void)cfg; (void)id; T("dgpu"); return 0; }
 /* core/bridge window: BOOT raises its wired-byte budget to an explicit gpu region after lkl_dev_gpu_add (not a traced event; no K1 scenario sets a region) */
 int (*lkl_win_phys_hook)(lkl_u64 addr, lkl_u32 prot, lkl_u64 *pa);
@@ -583,14 +581,13 @@ void lkl_dev_snd_stats(struct lkl_snd_stats *out) { unsigned char *p = (unsigned
 void lkl_dev_gpu_wl_cursor_counts(lkl_u64 out[9]) { unsigned i; for (i = 0; i < 9; i++) out[i] = 0; }
 void lkl_dev_gpu_stats(struct lkl_gpu_stats *out) { unsigned char *p = (unsigned char *)out; unsigned i; for (i = 0; i < sizeof(*out); i++) p[i] = 0; }
 static unsigned char m_net_ipv4[4];
-int lkl_net_init(const lkl_u8 ip[4]) { T("netinit"); memcpy(m_net_ipv4, ip, 4); return m_net_init_err; }
+static int m_net_merge;
+int lkl_net_init(const lkl_u8 ip[4], int merge) { T("netinit"); memcpy(m_net_ipv4, ip, 4); m_net_merge = merge; return m_net_init_err; }
 int lkl_net_fini(void) { if (m_net_fini_busy > 0) { m_net_fini_busy--; return LKL_EBUSY; } T("nfini"); return 0; }
 int lkl_net_halt_prepare(void) { return lkl_net_fini(); }
-int lkl_net_host_socket(void *o, int op, struct lkl_host_socket_request *r) { (void)o; (void)op; (void)r; return 0; }
+int lkl_net_port(int udp, unsigned port, int open) { (void)udp; (void)port; (void)open; return 0; }
 static struct lkl_net_stats m_net_stats;
 void lkl_net_stats(struct lkl_net_stats *o) { *o = m_net_stats; o->sockets_live = m_net_live; }
-static int m_net_dumps;
-void lkl_net_dump(void) { m_net_dumps++; }                           /* core/net: stall counters into the ring (SNAPF_THREADS) */
 static int m_pinit_err, m_pfini_busy, m_pstart_err, m_pstart_dead;
 static pthread_mutex_t fini_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t fini_changed = PTHREAD_COND_INITIALIZER;
@@ -907,7 +904,8 @@ static void test_boot_validation(void)
     BAD_BOOT(b.ndisks = 9, LKL_EINVAL);
     BAD_BOOT(b.disks[1].flags = 0x80000000u, LKL_EINVAL); /* unknown per-disk flag */
     BAD_BOOT(b.netdev = 1; b.reserved_net_count = 1, LKL_EINVAL); /* stale port remap requests must not boot */
-    BAD_BOOT(b.netdev = 2, LKL_EINVAL);
+    BAD_BOOT(b.netdev = LKL_BOOT_NETDEV_MERGE_LOOPBACK, LKL_EINVAL);        /* a loopback to merge with, and no card */
+    BAD_BOOT(b.netdev = 4 | LKL_BOOT_NETDEV_ON, LKL_EINVAL);
     BAD_BOOT(b.size = 8, LKL_EINVAL);
     BAD_BOOT(b.ncpus = LKL_BOOT_MAX_CPUS + 1, LKL_EINVAL);
 #ifndef LKL_SMP
@@ -1219,8 +1217,7 @@ static void test_k6_shutdown_events(void)
     b.flags = LKL_BOOT_F_MOUNT_ROOT; b.mounts = mounts; b.nmounts = 2; b.init_path = "/sbin/init"; b.netdev = 1;
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
     m_nkthread = 1; m_net_stats.created = 5; m_net_stats.accepted = 2; m_net_stats.closed = 5;
-    m_net_stats.sent_bytes = 1000; m_net_stats.received_bytes = 2000; m_net_stats.irq_raises = 9;
-    m_net_stats.calls = 40; m_net_stats.errors = 1; m_net_live = 0;
+    m_net_stats.sent_bytes = 1000; m_net_stats.received_bytes = 2000; m_net_live = 0;
     sc_log[0] = 0;
     CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
     a = strstr(sc_log, "umount:/var/lib/seed:0;");
@@ -1230,7 +1227,7 @@ static void test_k6_shutdown_events(void)
     CHECK(strstr(sc_log, "umount:/proc") == NULL && strstr(sc_log, "umount:/dev") == NULL);   /* only the core's own mounts */
     CHECK(strstr(m_ringcat, "{\"event\":\"core_sync\",\"result\":0}") != NULL);
     CHECK(strstr(m_ringcat, "{\"event\":\"core_mount_cleanup\",\"target\":\"/mnt\",\"initial_result\":0,\"flags\":0,\"result\":0}") != NULL);
-    CHECK(strstr(m_ringcat, "\"event\":\"core_net_stats\",\"created\":5,\"accepted\":2,\"closed\":5,\"sent_bytes\":1000,\"received_bytes\":2000,\"readiness_wakeups\":9,\"calls\":40,\"errors\":1") != NULL);
+    CHECK(strstr(m_ringcat, "\"event\":\"core_net_stats\",\"created\":5,\"accepted\":2,\"closed\":5,\"sent_bytes\":1000,\"received_bytes\":2000,\"sockets_live_at_halt\":0}") != NULL);
     CHECK(strstr(m_ringcat, "{\"event\":\"core_halt\",\"result\":0,\"teardown\":0,\"linux_halted\":0}") != NULL);   /* processes alive: Linux drained, not halted */
     CHECK(strstr(trace, "halt,") == NULL || strstr(trace, "pwake,lrun,dnu") != NULL);
     CHECK(strstr(m_ringcat, "ubuntu_") == NULL);                       /* no legacy runtime event names */
@@ -1247,7 +1244,7 @@ static void test_k6_shutdown_events(void)
     CHECK(strstr(sc_log, "umount:/:0;umount:/:2;") != NULL);
     CHECK(strstr(m_ringcat, "\"target\":\"/\",\"initial_result\":-16,\"flags\":2,\"result\":0}") != NULL);
     CHECK(strstr(m_ringcat, "\"target\":\"/mnt\",\"initial_result\":-5,\"flags\":0,\"result\":-5}") != NULL);
-    CHECK(strstr(m_ringcat, "core_net_stats") == NULL);                /* no network backend booted */
+    CHECK(strstr(m_ringcat, "core_net_stats") == NULL);                /* no network card */
     CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
 
     /* no root mounted by BOOT (bare K1 boot): no unmount calls, still the closing event */
@@ -2022,7 +2019,7 @@ static void test_boot_net(void)
     k1_fresh(); mocks_reset();
     b.netdev = 1;
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
-    CHECK(strcmp(trace, "hinit,cinit,dinit,dadd,dadd,dnet,netinit,linit,mm,start,") == 0);      /* the guest gets its eth0 link, then the socket bridge */
+    CHECK(strcmp(trace, "hinit,cinit,dinit,dadd,dadd,dnet,netinit,linit,mm,start,") == 0);      /* the card, then the router behind it */
     CHECK_EQ(lkl_keep.net_up, 1);
     CHECK(m_net_ipv4[0] == 0 && m_net_ipv4[3] == 0);                 /* no address configured: BOOT passes 0.0.0.0 */
     m_nkthread = 1; CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0); CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);
@@ -2093,6 +2090,10 @@ static void test_k1_net_halt_busy_bound(void)
     k1_fresh(); mocks_reset(); b = good_boot(); b.netdev = 1;
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
     m_nkthread = 1;
+    CHECK_EQ(m_net_merge, 0);
+    k1_fresh(); mocks_reset(); b = good_boot(); b.netdev = LKL_BOOT_NETDEV_ON | LKL_BOOT_NETDEV_MERGE_LOOPBACK;
+    CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);
+    CHECK_EQ(m_net_merge, 1);
     m_net_fini_busy = 1000000;
     trace[0] = 0;
     started = mock_time();
@@ -2454,10 +2455,10 @@ static void test_proc_and_snapshot(void)
         sn.reserved[0] = LKL_SNAPF_THREADS;
         CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), 0);
         CHECK_EQ(core.state, LKL_STATE_RUNNING);
-        CHECK_EQ(m_thread_dumps, d1 + 1); CHECK_EQ(m_net_dumps, 1);                 /* the socket bridge counters ride on the same request */
+        CHECK_EQ(m_thread_dumps, d1 + 1);
         sn.reserved[0] = 0;
         CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), 0);
-        CHECK_EQ(m_thread_dumps, d1 + 1); CHECK_EQ(m_net_dumps, 1);    /* no flag: no dump */
+        CHECK_EQ(m_thread_dumps, d1 + 1);
     }
     sn.buf_len = 16; memset(&core, 0, sizeof(core));
     CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), 0);                    /* truncated copy, out_len = full size */
@@ -2826,7 +2827,7 @@ static void test_rootfs_console_frame(void)
         memset(&sn, 0, sizeof(sn)); sn.size = sizeof(sn); sn.kind = LKL_SNAP_NET; sn.buf = &net; sn.buf_len = sizeof(net);
         m_net_live = 4;
         CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), 0);
-        CHECK_EQ(net.size, sizeof(net)); CHECK_EQ(net.version, 1); CHECK_EQ(net.state, LKL_STATE_RUNNING); CHECK_EQ(net.sockets_live, 4);
+        CHECK_EQ(net.size, sizeof(net)); CHECK_EQ(net.version, LKL_SNAP_NET_VERSION); CHECK_EQ(net.state, LKL_STATE_RUNNING); CHECK_EQ(net.sockets_live, 4);
         CHECK_EQ(sn.out_len, sizeof(net));
         sn.buf_len = 8; CHECK_EQ(ctlk(LKL_CTL_SNAPSHOT, &sn), 0); CHECK_EQ(sn.out_len, sizeof(net));          /* short buffer: truncated, full length reported */
     }

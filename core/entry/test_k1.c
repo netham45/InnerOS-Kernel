@@ -21,7 +21,6 @@
 #include "ext_task_if.h"
 #include "lkl_proc.h"
 #include "lkl_host_selftest.h"
-#include "lkl_net_selftest.h"
 #include "lkl_mm_selftest.h"
 #include "lkl_mm.h"
 #include "lkl_prof.h"
@@ -562,22 +561,6 @@ static int op_hostops(void *arg, unsigned cf)
     return lkl_caller_out(cf, &a, arg, sizeof(a));
 }
 
-static int op_net(void *arg, unsigned cf)
-{
-    static struct lkl_ctl_test_net_args a;
-    lkl_u32 have;
-    int e;
-
-    e = lkl_caller_in(cf, &have, arg, sizeof(have));
-    if (e) return e;
-    if (have < sizeof(a)) return LKL_EINVAL;
-    e = lkl_caller_in(cf, &a, arg, sizeof(a));
-    if (e) return e;
-    e = lkl_net_selftest(&a);
-    if (e) return e;
-    return lkl_caller_out(cf, &a, arg, sizeof(a));
-}
-
 static int op_mm(void *td, void *arg, unsigned cf)
 {
     static struct lkl_ctl_test_mm_args a;
@@ -598,7 +581,6 @@ int lkl_k1_test_op(void *td, unsigned op, void *arg, unsigned cf)
 {
     switch (op) {
     case LKL_CTL_TEST_MM:      return op_mm(td, arg, cf);
-    case LKL_CTL_TEST_NET:     return op_net(arg, cf);
     case LKL_CTL_TEST_HOSTOPS: return op_hostops(arg, cf);
     case LKL_CTL_TEST_VFS:     return op_vfs(td, arg, cf);
     case LKL_CTL_TEST_FAULT:   return op_fault(td, arg, cf);

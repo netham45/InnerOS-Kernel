@@ -67,7 +67,7 @@ Created at `late_initcall` when the host op exists; a file is created only if it
   `name`, `state`, `nthreads`, `mem` (`<type>: <bytes>`), `maps` (Linux `/proc/<pid>/maps` layout: `start-end rwxp offset 00:00 inode name`; `s` for shared) and one file per backend extra field.
 * `active`: `<pid> <name>`; writing a pid switches the foreground process (ENOSYS when the backend cannot).
 
-The calls run with the CPU lease released (`lkl_cpu_hostop_release`), like the host socket ops.
+The calls run with the CPU lease released (`lkl_cpu_hostop_release`).
 
 ## Backends
 

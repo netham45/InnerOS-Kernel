@@ -9,7 +9,7 @@
  *   {"event":"core_sync","result":R}
  *   {"event":"core_mount_cleanup","target":P,"initial_result":R0,"flags":F,"result":R}
  *   {"event":"core_net_stats","created":..,"accepted":..,"closed":..,"sent_bytes":..,"received_bytes":..,
- *    "readiness_wakeups":..,"calls":..,"errors":..,"sockets_live_at_halt":..}          (only when the network backend ran)
+ *    "sockets_live_at_halt":..}          (only when the guest had a network card)
  *   {"event":"core_halt","result":R,"teardown":T,"linux_halted":0|1}
  */
 #include "lkl_keep.h"
@@ -214,9 +214,6 @@ void lkl_core_emit_halt_events(int halt_result, int teardown_result, int linux_h
         jb_field(&j, "closed", (lkl_s64)ns->closed);
         jb_field(&j, "sent_bytes", (lkl_s64)ns->sent_bytes);
         jb_field(&j, "received_bytes", (lkl_s64)ns->received_bytes);
-        jb_field(&j, "readiness_wakeups", (lkl_s64)ns->irq_raises);
-        jb_field(&j, "calls", (lkl_s64)ns->calls);
-        jb_field(&j, "errors", (lkl_s64)ns->errors);
         jb_field(&j, "sockets_live_at_halt", (lkl_s64)ns->sockets_live);
         jb_str(&j, "}");
         jb_flush(&j);

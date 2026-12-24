@@ -390,7 +390,7 @@ dev_virtio_req_complete(struct dev_vreq *req, u32 len)
     if (!async)
         SET_LAST_AVAIL(q, avail_idx + 1);
 
-    if (dev->device_id == DEV_VIRTIO_ID_BLOCK) {
+    if (dev->device_id == DEV_VIRTIO_ID_BLOCK || dev->device_id == DEV_VIRTIO_ID_NET) {
         /* Consuming all available heads does not mean the driver is out of
          * buffers: other workers may still own them. Honor the driver's
          * EVENT_IDX arm; its recheck pairs with the post-index barrier. */
@@ -412,6 +412,34 @@ dev_virtio_req_complete(struct dev_vreq *req, u32 len)
                           (u32)__atomic_load_n(&dev->irq, __ATOMIC_RELAXED)));
     }
     LKL_FT_END("virtio.complete", ft0);
+}
+
+/* One frame spread over several requests of an asynchronous queue: the driver sees all of them or none.  Each is filled to the end, but for the last. */
+void
+dev_virtio_req_complete_all(struct dev_vreq *const *reqs, u32 n, u32 bytes)
+{
+    struct dev_vreq_item *item = DEV_CONTAINER_OF(reqs[0], struct dev_vreq_item, req);
+    struct dev_vdev *dev = item->dev;
+    struct dev_vq *q = item->q;
+    u16 old, used_idx;
+    u32 i;
+    int send_irq;
+
+    dev_ops->mutex_lock(q->used_lock);
+    old = used_idx = get_used_idx(q);
+    for (i = 0; i < n; i++, used_idx++) {
+        u32 len = reqs[i]->total_len < bytes ? reqs[i]->total_len : bytes;
+
+        q->used->ring[used_idx & (q->num - 1)].id = DEV_CONTAINER_OF(reqs[i], struct dev_vreq_item, req)->head;
+        q->used->ring[used_idx & (q->num - 1)].len = len;
+        bytes -= len;
+    }
+    __atomic_store_n((au16 *)&q->used->idx, used_idx, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);     /* as in dev_virtio_req_complete */
+    send_irq = need_event(get_used_event(q), used_idx, old);
+    dev_ops->mutex_unlock(q->used_lock);
+    if (send_irq)
+        deliver_irq(dev);
 }
 
 int

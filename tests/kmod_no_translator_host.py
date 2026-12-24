@@ -44,7 +44,7 @@ class AdmissionScannerTests(unittest.TestCase):
         self.assertEqual(found, set(names))
 
     def test_plain_english_translation_is_not_a_mechanism(self):
-        for name in ('core/dev/dev_blk.c', 'core/net/net_sock.c',
+        for name in ('core/dev/dev_blk.c', 'core/net/net_nat.c',
                      'core/vec/vec_dispatch.c', 'fixtures/kmod_mm_revoke.c',
                      'kernel/mm/memory.c'):
             self.source(name, '/* Linux address translation; translator is historical prose. */\nint valid;\n')

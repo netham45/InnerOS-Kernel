@@ -478,7 +478,7 @@ static void test_socket_listen_accept(void)
     CHECK(ps5_ki_kern_listen(TD, 77, -1) == 9 && last_listen[1] == 0xffffffffu);
 
     reset();
-    e = ps5_ki_kern_accept(TD, 5, NULL, NULL, &fp);              /* the core's call (net_sock.c:666) */
+    e = ps5_ki_kern_accept(TD, 5, NULL, NULL, &fp);              /* the core's call (core/net/net_nat_tcp.inc) */
     CHECK(e == 0 && fp == &fileC && fileC.f_count == 1 && TD_RET == 12 && last_accept_name == NULL && last_accept_len == NULL);
     e = ps5_ki_kern_accept(TD, 5, &name, &nl, &fp);
     CHECK(e == 0 && last_accept_name == &name && last_accept_len == &nl);

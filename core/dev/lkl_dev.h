@@ -61,10 +61,8 @@ void lkl_dev_fini(void);
  * kernel runs (EBUSY otherwise).  *id_out (optional) is the MMIO device index. */
 int  lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nqueues, int *id_out);
 
-/* Virtio-net with a virtual router (core/dev/dev_net_nic.c) that answers ARP for the gateway, DHCP (lease of `guest_ipv4`, NULL or
- * 0.0.0.0 = 10.0.2.15; router 10.0.2.2; DNS 1.1.1.1 / 8.8.8.8) and ICMP echo to the gateway through the RX queue.  Guest sockets use host sockets (core/net/net_sock.c); the NIC
- * only has to make stock network management configure a link. */
-int  lkl_dev_net_add_nat(const lkl_u8 *guest_ipv4, int *id_out);
+/* The guest's virtio-net card, one per core; the router behind it is lkl_net_init() (core/net/lkl_net.h). */
+int  lkl_dev_net_add(void);
 
 /* ---- GPU: a stock virtio-gpu device over a FreeBSD-side vtest-4 server (core/dev/dev_gpu*.c; contracts in dev_gpu.h) --------------------------------------
  * Venus capset 4 by default; opt-in host virgl capsets 1/2 when the server supports both.  One device per core.  The Linux virtio-gpu driver talks to it as to any virtio-gpu; the core turns every virtio context into one

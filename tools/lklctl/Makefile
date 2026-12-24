@@ -11,7 +11,7 @@ SOURCES = lklctl.c hostfs_cmd.c iso_boot.c k0.c ../../host/freebsd/display_rfb.c
 	../../host/freebsd/config.c ../../src/lkl/acct.c ../../src/lkl/kobs_drain.c \
 	../../src/lkl/profile_ledger.c ../../src/lkl/profile_stdio.c ../../ps5/storage/sha256.c
 HEADERS = iso_boot.h ../../core/include/lkl_core_abi.h ../../core/include/lkl_core_test_abi.h \
-	../../core/host/lkl_host_selftest.h ../../core/net/lkl_net_selftest.h \
+	../../core/host/lkl_host_selftest.h \
 	../../core/mm/lkl_mm_selftest.h ../../include/lkl_acct.h ../../include/lkl_kobs.h \
 	../../include/lkl_profile.h ../../include/lkl_profile_stdio.h \
 	../../include/lkl_console_server.h ../../include/lkl_config.h \

@@ -162,109 +162,9 @@ struct lkl_sched_profile {
 };
 #endif
 
-enum lkl_host_socket_operation {
-	LKL_HOST_SOCKET_REGISTER_IRQ = 1,
-	LKL_HOST_SOCKET_CREATE,
-	LKL_HOST_SOCKET_CLOSE,
-	LKL_HOST_SOCKET_BIND,
-	LKL_HOST_SOCKET_CONNECT,
-	LKL_HOST_SOCKET_LISTEN,
-	LKL_HOST_SOCKET_ACCEPT,
-	LKL_HOST_SOCKET_GETSOCKNAME,
-	LKL_HOST_SOCKET_GETPEERNAME,
-	LKL_HOST_SOCKET_SENDMSG,
-	LKL_HOST_SOCKET_RECVMSG,
-	LKL_HOST_SOCKET_SHUTDOWN,
-	LKL_HOST_SOCKET_SETSOCKOPT,
-	LKL_HOST_SOCKET_GETSOCKOPT,
-	LKL_HOST_SOCKET_GET_ERROR,
-	LKL_HOST_SOCKET_POLL,
-	LKL_HOST_SOCKET_IOCTL,
-};
-
-enum lkl_host_socket_event {
-	LKL_HOST_SOCKET_READABLE = 0x001,
-	LKL_HOST_SOCKET_WRITABLE = 0x004,
-	LKL_HOST_SOCKET_ERROR = 0x008,
-	LKL_HOST_SOCKET_HANGUP = 0x010,
-};
-
-/*
- * Two results of host_socket() that are not errnos (they lie below -MAX_ERRNO):
- *   BUSY    another call holds the part of the socket this one needs (same direction, or a close / connect / accept): nothing was done, call again.
- *           The core never makes a caller wait behind a busy socket, so a caller that holds a guest CPU never sleeps in the host for one.
- *   NOBUFS  a send found no host memory for its buffers and did not sleep for it: nothing was sent.  No writable event follows; retry on a timer.
- */
-#define LKL_HOST_SOCKET_BUSY		(-0x10000)
-#define LKL_HOST_SOCKET_NOBUFS		(-0x10001)
-
-#define LKL_HOST_SOCKET_SLOTS		4096
-#define LKL_HOST_SOCKET_READY_WORDS	(LKL_HOST_SOCKET_SLOTS / 64)
-#define LKL_HOST_SOCKET_READY_UNKNOWN	0x80000000U
-/* request.post_mask: set by SENDMSG/RECVMSG when the host read this direction's state after the call. Absent (0) means no information. */
-#define LKL_HOST_SOCKET_POST_VALID	0x40000000U
-
-/*
- * REGISTER_IRQ passes this guest-owned map in request.buffer. Native upcalls
- * advance a direction's generation before setting the one-based handle's
- * slot bit and word bit. The guest exchanges both bitmaps with zero and uses
- * generations to identify the waking direction and invalidate cached polls.
- * A bit is a poll hint, not a socket reference.
- *
- * IRQ mitigation: rcv_arm/snd_arm hold one one-shot bit per slot and direction.
- * The guest sets a direction's bit when it has seen that direction not ready,
- * or has just finished a data call on it (and then re-reads the generation: an
- * upcall that ran before the bit was
- * visible has already advanced it). An upcall advances the generation, issues a
- * full barrier, and only raises the IRQ (slot and word bits) if it clears a set
- * arm bit. Without the bit the generation and mask still move, and the guest's
- * next evaluation sees them.
- */
-struct lkl_host_socket_ready {
-	unsigned long long slots[LKL_HOST_SOCKET_READY_WORDS];
-	unsigned long long words;
-	unsigned int rcv_gen[LKL_HOST_SOCKET_SLOTS];
-	unsigned int snd_gen[LKL_HOST_SOCKET_SLOTS];
-	unsigned int rcv_mask[LKL_HOST_SOCKET_SLOTS];
-	unsigned int snd_mask[LKL_HOST_SOCKET_SLOTS];
-	unsigned long long rcv_arm[LKL_HOST_SOCKET_READY_WORDS];
-	unsigned long long snd_arm[LKL_HOST_SOCKET_READY_WORDS];
-};
-
 struct lkl_host_iovec {
 	void *base;
 	unsigned long len;
-};
-
-struct lkl_host_socket_request {
-	unsigned long handle;
-	unsigned long result_handle;
-	int family;
-	int type;
-	int protocol;
-	int flags;
-	int result_flags;
-	int events;
-	int backlog;
-	int how;
-	int level;
-	int option_name;
-	unsigned int command;
-	int irq;
-	void *address;
-	unsigned int address_length;
-	void *buffer;
-	unsigned long length;
-	struct lkl_host_iovec *iov;	/* kernel-addressable page list, or NULL for buffer */
-	unsigned int iovcnt;
-	void *option;
-	unsigned int option_length;
-	void *local_address;
-	unsigned int local_address_length;
-	int hoplimit;
-	int tos;		/* IP_RECVTOS: received IP TOS byte, -1 when absent */
-	int traffic_class;	/* IPV6_RECVTCLASS: received traffic class, -1 when absent */
-	unsigned int post_mask;	/* out, SENDMSG/RECVMSG: LKL_HOST_SOCKET_POST_VALID | READABLE/WRITABLE of the call's direction after it ran; 0 = unknown */
 };
 
 /* ---- the host's file tree (innerhostfs) ---------------------------------------------------------------------------------------------------------------- */
@@ -362,27 +262,37 @@ struct lkl_host_exec_request {
 
 /*
  * The host's USB devices over USB/IP (host_usb below; arch/lkl/kernel/usbip_host.c, core/dev/dev_usbip.c).  The core finds usbipd, imports what it
- * exports and reports each connected socket here; the guest attaches it to vhci_hcd.
+ * exports and reports each connection here; the guest attaches it to vhci_hcd as a socket whose data calls are SEND and RECV.
  */
 enum lkl_host_usb_operation {
 	LKL_HOST_USB_START,	/* irq: the interrupt raised when events wait; every live import is reported (again) */
+	LKL_HOST_USB_READY,	/* what the interrupt was for, once: event != 0, POLL has events; traffic, a bit per connection that can go on */
 	LKL_HOST_USB_POLL,	/* the next event, LKL_HOST_USB_EVENT_NONE when there is none */
-	LKL_HOST_USB_CLOSED,	/* handle: the guest has released that socket */
+	LKL_HOST_USB_SEND,	/* handle, iov, iovcnt, length: bytes taken; -EAGAIN: its traffic bit follows; -ENOBUFS: no memory, try again later */
+	LKL_HOST_USB_RECV,	/* handle, iov, iovcnt, length: bytes received, 0 at the end; -EAGAIN: its traffic bit follows */
+	LKL_HOST_USB_SHUTDOWN,	/* handle: both directions end */
+	LKL_HOST_USB_CLOSED,	/* handle: the guest has released the connection */
 };
+
+#define LKL_HOST_USB_CONNECTIONS 32	/* the traffic bit of a connection is handle % this */
 
 enum lkl_host_usb_event {
 	LKL_HOST_USB_EVENT_NONE,
-	LKL_HOST_USB_EVENT_ATTACH,	/* handle, busid, devid, speed: an imported device; the guest owns the socket from here */
+	LKL_HOST_USB_EVENT_ATTACH,	/* handle, busid, devid, speed: an imported device; the guest owns the connection from here */
 	LKL_HOST_USB_EVENT_DETACH,	/* handle, busid: the device is gone */
 };
 
 struct lkl_host_usb_request {
-	unsigned long handle;	/* a host socket handle, as host_socket's */
+	unsigned long handle;
 	unsigned int event;	/* enum lkl_host_usb_event */
 	unsigned int devid;	/* busnum << 16 | devnum */
 	unsigned int speed;	/* enum usb_device_speed */
 	int irq;
 	char busid[32];
+	unsigned int traffic;
+	unsigned int iovcnt;
+	struct lkl_host_iovec *iov;	/* kernel addresses */
+	unsigned long length;
 };
 
 /**
@@ -562,11 +472,6 @@ struct lkl_host_operations {
 	void (*sched_profile_event)(enum lkl_sched_profile_reason reason);
 	int (*sched_profile_snapshot)(struct lkl_sched_profile *profile);
 
-	/* Optional supervisor-owned AF_INET/AF_INET6 socket transport. */
-	void *host_socket_opaque;
-	int (*host_socket)(void *opaque, int operation,
-			   struct lkl_host_socket_request *request);
-
 	/* Optional bounded binary observability transport. */
 	unsigned char observability_run_nonce[16];
 	void *observability_opaque;
@@ -687,7 +592,7 @@ struct lkl_host_operations {
 	int (*host_ctl)(unsigned int op, void *args);
 
 	/*
-	 * Optional: the host's file tree (fs/innerhostfs, arch/lkl/kernel/hostfs.c) and the host's programs (fs/binfmt_host.c).  One door each, like host_socket:
+	 * Optional: the host's file tree (fs/innerhostfs, arch/lkl/kernel/hostfs.c) and the host's programs (fs/binfmt_host.c).  One door each:
 	 * @operation is LKL_HOST_FS_* / LKL_HOST_EXEC_*, @request the matching record with KERNEL pointers.  Return 0 or a negative LINUX errno (the core translates
 	 * the host's).  May sleep in the host for as long as the host call takes; the guest releases its CPU lease around the call when it can.  NULL = no host view.
 	 */
@@ -699,6 +604,17 @@ struct lkl_host_operations {
 	 * Optional: the host's USB devices (enum lkl_host_usb_operation).  Returns 0 or a negative LINUX errno; never sleeps.  NULL = none.
 	 */
 	int (*host_usb)(void *opaque, int operation, struct lkl_host_usb_request *request);
+
+	/*
+	 * Optional: the host listens for the guest.  The guest has started (@open) or stopped listening on a TCP or UDP port that its virtual network card
+	 * reaches (arch/lkl/kernel/net_ports.c).  Never sleeps.
+	 */
+	int (*net_port)(int udp, unsigned int port, int open);
+	/*
+	 * Nonzero when the user has merged the guest's loopback with the host's: the IPv4 addresses (network byte order) behind which the virtual router
+	 * keeps the host's 127.0.0.1 and ::1, for connections to the guest's loopback that no guest socket answers.
+	 */
+	unsigned int net_loopback[2];
 };
 
 #define LKL_SMP_HOST_OPS_VERSION 11U

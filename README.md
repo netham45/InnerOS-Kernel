@@ -51,20 +51,19 @@ lklctl boot --ram-mib 512 --disk-rw root.ext4 \
   --mount-root --root-disk 0 --init /sbin/init
 ```
 
-With `--netdev`, wildcard and external-interface Linux TCP/UDP binds use
-the same port on the host. FreeBSD enforces conflicts and reserved ports.
-UDP ports 67, 68, 546, and 547 stay on the guest network, not on the host.
-Loopback-only binds can use a different native loopback port to keep guest
-aliases distinct. Binding port zero reports the host's ephemeral assignment.
-On PS5 and FreeBSD, stock guest SSH uses TCP 22 if sshd is running and can bind.
-Guest wildcard listeners are visible on host interfaces; use a trusted network
-or configure the guest service not to listen.
-
-The socket bridge preserves Linux's millisecond `TCP_USER_TIMEOUT` value.
-It uses the host TCP progress timer where available and monitors unacknowledged
-and zero-window send data on older hosts.
-For a stalled-receiver check inside a booted guest, run
-`python3 fixtures/tcp_user_timeout.py`.
+With `--netdev` the guest has a network card, `eth0`, behind a router in the
+core (10.0.2.2; DHCP gives the guest 10.0.2.15 and two resolvers). Every guest
+socket is Linux's own, so network namespaces, container networks, firewalls
+and VPNs work as on any Linux; what leaves `eth0` leaves the host from the
+host's address.
+A TCP port the guest listens on, or a UDP port it binds by number, on the
+wildcard address or `eth0`'s, is opened on the host with the same number: stock
+guest SSH is on TCP 22 of the host if nothing there has the port. Use a trusted
+network, a guest firewall rule, or configure the guest service not to listen.
+UDP ports 67, 68, 546, and 547 stay on the guest network.
+The guest's loopback is its own, and the host's is out of its reach. With
+`--merge-loopback` a guest connection to 127.0.0.1 or ::1 that nothing in the
+guest answers goes to the host's.
 
 See [`docs/KERNEL_LKL_PLAN.md`](docs/KERNEL_LKL_PLAN.md) and [`scripts/kvm-kmod/README.md`](scripts/kvm-kmod/README.md) for the FreeBSD runtime design and VM test environment.
 

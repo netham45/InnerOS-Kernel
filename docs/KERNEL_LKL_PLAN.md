@@ -109,7 +109,7 @@ FreeBSD kernel (stock GENERIC natively; Sony kernel on PS5)
     host layer    sem/mutex/thread/tls/timer/mem/time/jmp_buf/print/panic via imports
     vectors       lkl_ctl_vec (controller processes), common LP64 Linux vector (ELF64 and ELF32)
     projection    per-mm projector set {vmspace*}; pmap_enter/protect/remove via imports
-    backends      virtio-blk on a vnode, host sockets on so*, console/log ring, vvar page, frame export
+    backends      virtio-blk on a vnode, virtio-net router on so*, console/log ring, vvar page, frame export
   LKL RAM         wired kernel pages (allocated through imports); pfn -> vm_page array
   Linux endpoints empty struct proc created by the core for each Linux thread group (child of kproc "lkl",
                   p_sysent = lkl_linux64_vec); 1 Linux task = 1 struct thread
@@ -933,9 +933,8 @@ Checks:
 
 **Deliverable.**
 
-- `core/net/net_sock.c`: host sockets over `kern_*`/`so*` plus upcalls. Bind
-  the guest's TCP/UDP port on the host and propagate native failures; a
-  zero port reports the host's ephemeral assignment.
+- `core/net/net_nat.c`: the router behind the guest's virtio-net card, over
+  `kern_*`/`so*` plus upcalls (KERNEL_LKL_KPI.md, "Guest networking").
 - The vvar page.
 - The `FRAME_READ` op plus the `lklctl` RFB presenter.
 - PTY/console relay.
@@ -1062,7 +1061,6 @@ is an i386 ELF).  Open: an intermittent Firefox shutdown hang (AsyncShutdown tim
 - `cpu.c`/`cpu_lease.inc` without spinning.
 - `threads.c` host-task switching.
 - `cpu_acct*` and observability, as `SNAPSHOT` ops.
-- The `host_socket.c` protocol.
 - The `-fPIC` build mode.
 
 **Kconfig.** `config/lkl-systemd.config` plus the new host flag.

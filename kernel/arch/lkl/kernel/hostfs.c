@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * The guest's side of the host file tree (fs/innerhostfs) and host program (fs/binfmt_host.c) host ops.  Like host_socket.c: a host call made with the CPU
+ * The guest's side of the host file tree (fs/innerhostfs) and host program (fs/binfmt_host.c) host ops: a host call made with the CPU
  * lease held stalls every guest CPU for as long as the host takes, so a sleepable caller on an SMP kernel releases the lease around it (lkl_cpu_hostop_release);
  * a UP kernel has no other CPU to run and keeps it.
  */

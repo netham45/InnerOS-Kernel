@@ -630,7 +630,7 @@ static int teardown_once(lkl_u32 timeout_ms)
     }
     EXIT_TRACE(PS5_EX_PROC_END, 0);
 #if LKL_TARGET_USBIP
-    while (lkl_usbip_fini() != 0) {         /* joins the lkl-usb thread; the sockets the guest holds go with the net layer below */
+    while (lkl_usbip_fini() != 0) {         /* joins the lkl-usb thread */
         if (!teardown_left(start_ns, timeout_ms)) {
             TEARDOWN_BUSY("usbip", 0, 0);
             return LKL_EBUSY;
@@ -643,7 +643,7 @@ static int teardown_once(lkl_u32 timeout_ms)
         net_saved_valid = 1;
     }
     while (lkl_ld32(&lkl_keep.net_up)) {
-        /* closes every host socket and stops the net kthread; EBUSY while a request is in flight */
+        /* closes every host socket and stops the router's workers */
         if (lkl_net_fini() == 0) {
             lkl_st32(&lkl_keep.net_up, 0);
             break;
@@ -957,8 +957,8 @@ static int boot_validate(void)
         return LKL_EINVAL;
     if (a->lease_watchdog_ms != 0 && (a->lease_watchdog_ms < 50 || a->lease_watchdog_ms > 3600000u))
         return LKL_EINVAL;              /* 0 = off, else 50 ms .. 1 h */
-    if (a->netdev > 1 || a->reserved_net_count != 0)
-        return LKL_EINVAL;              /* netdev 1 = same-port host-socket backend; remaps are no longer supported */
+    if (a->netdev > (LKL_BOOT_NETDEV_ON | LKL_BOOT_NETDEV_MERGE_LOOPBACK) || a->netdev == LKL_BOOT_NETDEV_MERGE_LOOPBACK || a->reserved_net_count != 0)
+        return LKL_EINVAL;
     if ((a->gpu_flags & LKL_BOOT_GPU_F_VIRGL) && a->gpu_name[0] == 0)
         return LKL_EINVAL;              /* host GL must have a virtio-gpu device */
     return 0;
@@ -1632,19 +1632,18 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
         if (e)
             goto early_teardown;
     }
-    if (bargs.netdev == 1) {
-        /* Give stock network managers a DHCP lease. TCP/UDP/DNS leave the guest through the host-socket bridge, not the NIC. */
-        e = lkl_dev_net_add_nat(bargs.netdev_ipv4, (int *)0);
+    if (bargs.netdev != 0) {
+        e = lkl_dev_net_add();
         if (e)
             goto early_teardown;
-        *step = 9;                      /* lkl_net_init */
-        e = lkl_net_init(bargs.netdev_ipv4);
+        *step = 9;                      /* lkl_net_init: the router the card's cable leads to */
+        e = lkl_net_init(bargs.netdev_ipv4, (bargs.netdev & LKL_BOOT_NETDEV_MERGE_LOOPBACK) != 0);
         if (e)
             goto early_teardown;
         lkl_st32(&lkl_keep.net_up, 1);
-        lkl_core_host_ops.host_socket = lkl_net_host_socket;
+        lkl_core_host_ops.net_port = lkl_net_port;
 #if LKL_TARGET_USBIP
-        e = lkl_usbip_init();               /* the imported devices' sockets live in the net layer's table */
+        e = lkl_usbip_init();
         if (e)
             goto early_teardown;
 #endif
@@ -2035,7 +2034,7 @@ int lkl_core_halt(void *td, lkl_u32 timeout_ms)
         lkl_net_stats(&net_saved);
         net_saved_valid = 1;
 #if LKL_TARGET_USBIP
-        while (lkl_usbip_fini() != 0) {     /* before the net layer it uses */
+        while (lkl_usbip_fini() != 0) {
             if (!teardown_left(start_ns, net_timeout_ms)) {
                 lkl_core_set_dead(LKL_HOST_DEAD_INTERNAL);
                 return LKL_EBUSY;
@@ -2365,11 +2364,10 @@ int lkl_core_snapshot(void *td, void *arg, unsigned cf)
         if (lkl_ld32(&lkl_keep.net_up))
             lkl_net_stats(&ns);
         sn.size = sizeof(sn);
-        sn.version = 1;
+        sn.version = LKL_SNAP_NET_VERSION;
         sn.state = st;
         sn.created = ns.created; sn.accepted = ns.accepted; sn.closed = ns.closed;
         sn.sent_bytes = ns.sent_bytes; sn.received_bytes = ns.received_bytes;
-        sn.calls = ns.calls; sn.errors = ns.errors; sn.readiness_wakeups = ns.irq_raises;
         sn.sockets_live = ns.sockets_live; sn.upcalls_armed = ns.upcalls_armed;
         n = a.buf_len < sizeof(sn) ? a.buf_len : (lkl_u32)sizeof(sn);
         e = c_out_buf(cf, &sn, a.buf, n);
@@ -2583,7 +2581,6 @@ int lkl_core_snapshot(void *td, void *arg, unsigned cf)
 
                     lkl_host_log_write(hdr, (int)sizeof(hdr) - 1);
                     lkl_host_threads_dump(lkl_blob_header.relocated_base);      /* asked for, or a stuck teardown: name every thread in the ring */
-                    lkl_net_dump();                                             /* the socket bridge's stall counters (self-guards when the net layer is down) */
                 }
             }
         }

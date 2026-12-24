@@ -73,7 +73,6 @@ int lkl_cpu_lease_peek_cpu(int cpu, struct k_peek *p)
 }
 static int vq_calls;
 void dev_virtio_vq_watch(int s) { if (s) vq_calls++; }
-int lkl_net_io_line(char *b, unsigned long n) { return snprintf(b, n, "net q=0 oldest_ms=0"); }
 int lkl_bridge_line(char *b, unsigned long n) { return snprintf(b, n, "bridge conns=1/64"); }
 int lkl_win_line(char *b, unsigned long n) { return snprintf(b, n, "win slots=3/64"); }
 int lkl_kq_line(char *b, unsigned long n) { return snprintf(b, n, "kq ops=1"); }
@@ -147,7 +146,7 @@ int main(void)
     a_lines = count_prefix("ps5: trail a: ");
     CHECK(a_lines >= 59 && a_lines <= 61);
     CHECK(count_prefix("ps5: trail b: ") == a_lines);
-    CHECK(count_prefix("ps5: trail host ") == 4 && count_prefix("ps5: trail proc ") == 4 && count_prefix("ps5: trail net ") == 4);
+    CHECK(count_prefix("ps5: trail host ") == 4 && count_prefix("ps5: trail proc ") == 4);
     CHECK(count_prefix("ps5: trail bridge ") == 4 && count_prefix("ps5: trail win ") == 4 && count_prefix("ps5: trail kq ") == 4);
     CHECK(count_prefix("ps5: trail kfds ") == 4 && count_prefix("ps5: trail gpu ") == 4);
     CHECK(count_prefix("ps5: trail deep=") == 0);
@@ -209,7 +208,6 @@ int main(void)
         CHECK(samp == 30);                                       /* 15 thinned samples, a and b */
         CHECK(wdl == 2 && lease == 1 && prod == 7);
         CHECK(vq_calls == 1);
-        CHECK(count_prefix("ps5: trail deep=1 net ") == 0);      /* the net line keeps a delta state: only the periodic carrier calls it */
     }
     CHECK((lkl_trail_deep_req >> 32) == 1 && (lkl_trail_deep_req & 0xff) == LKL_TRAIL_R_OVD);
     /* thinning: the samples of the dump are 4 s apart, oldest first */

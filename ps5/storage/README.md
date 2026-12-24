@@ -76,7 +76,7 @@ On the Linux host, `ps5/run-ubuntu.py` copies the checksum-verified,
 FreeBSD-built FAT12 seed and replaces `meta-data`, `user-data`, and
 `network-config` using `mcopy` (mtools). The per-run seed retains the
 provisioned SSH identity while assigning a fresh cloud-init instance-id and
-applying the current host-socket network configuration, even when the
+applying the current network configuration, even when the
 provisioned base seed has the old libslirp configuration.
 `scripts/ubuntu-image-seed.py --instance-id ID --base-image IMAGE
 --base-record RECORD` retains the CIDATA label and original builder
@@ -85,16 +85,13 @@ standalone FreeBSD callers. The runner builds a new digest-bound CIDATA
 receiver per invocation and records its upload in the run's `manifest.json`;
 `--plan` prepares the images and plan offline.
 
-The dummy `eth0` discards packets; guest IPv4/IPv6 TCP and UDP sockets use
-host sockets instead. Netplan supplies `eth0` a synthetic 10.0.2.15/24
-address and default route via 10.0.2.2 so systemd-resolved sees a routable
-network. Neither endpoint transports packets. DHCP and link-local addressing
-are disabled, and `eth0` has no per-link DNS; it remains optional so
-networkd-wait-online does not block on a nonexistent packet network.
+Netplan gives `eth0` the static address 10.0.2.15/24 and a default route via
+10.0.2.2, the router in the core (docs/KERNEL_LKL_KPI.md, "Guest networking").
+DHCP and link-local addressing are disabled, and `eth0` has no per-link DNS;
+it is optional, so networkd-wait-online does not wait for it.
 Cloud-init's early `bootcmd` writes a global `DNS=1.1.1.1` resolved drop-in
 and restarts `systemd-resolved` before later services need DNS.
-`/etc/resolv.conf` remains the image's systemd stub pointing to `127.0.0.53`;
-the upstream DNS socket uses host-socket passthrough, not eth0 packet routing.
+`/etc/resolv.conf` remains the image's systemd stub pointing to `127.0.0.53`.
 
 Ubuntu hotpath runs retain per-process cost and CPU-lease transport phases,
 per-worker `PROJECT_PAGE` publication-to-reply latency summaries, and

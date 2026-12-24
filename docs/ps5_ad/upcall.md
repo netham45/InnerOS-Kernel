@@ -5,7 +5,7 @@ Files: `core/target/ps5/ps5_ad_fdnet.{h,c}` (`ps5_ki_soupcall_set` / `ps5_ki_sou
 Nothing here has run on the console. Notation as in `fdnet.md`: `dis A-B` = `build/ps5core-work/kdis.py A B` over `~/ps5_kernel/kernel_1060.bin` (raw offsets = TEXT-relative, KNOWN_FACTS 55).
 
 ## Problem
-The core hands its own functions (`br_upcall`, `net_upcall`: `core/bridge/bridge.c:465-466, 852`, `core/net/net_sock.c:251-252, 613-618`) to `soupcall_set` / `solisten_upcall_set` as `int (*)(so, void *arg, int waitflag)`.
+The core hands its own functions (`br_upcall`, `nat_upcall`, `usb_upcall`: `core/bridge/bridge.c`, `core/net/net_nat.c`, `core/dev/dev_usbip.c`) to `soupcall_set` / `solisten_upcall_set` as `int (*)(so, void *arg, int waitflag)`.
 The 10.60 wake path calls the stored function only after a CFI range check (`ps5/iface/session2-soupcall-wedge.md`); a blob function fails it and ends in `ud2`. The previous adapter therefore refused every handler that was not already a
 thunk of the table, which made every bridge/guest socket readiness callback inert. Now ONE thunk of the table is routed (same mechanism as `sy_call`, `sv_trap`, ... in `ps5_cfi_route.h`) to a blob dispatcher, and the handler
 travels in a record.
@@ -29,7 +29,7 @@ travels in a record.
 **Definition (answer to "does the callback run under the sockbuf lock?"): yes.** The mutex `sb+0x68` is held from before `0x9244c0` is entered (taken by its callers) until after the handler returned (`0x924577` / `0x924599`).
 fn (`0x92451c`), argument (`0x924546`) and the call (`0x924555`) are all inside that window. `0x534cc0` needs the same mutex. So the adapters set and clear under `sb+0x68`, and a set/clear can never overlap a dispatch of
 the same sockbuf: once `ps5_ki_soupcall_clear` returns, no invocation of the old record is running or can start. The handler runs with that mutex held and must not sleep, take another sleepable lock or call back into set/clear of its own
-sockbuf (the core's handlers raise an interrupt and return 0, `bridge.c:199`, `net_sock.c:204`).
+sockbuf (the core's handlers raise an interrupt or wake a worker, and return 0).
 
 Producers of `sb+0x108` in the stock image: only the accept-filter transition `0x5347d0` (`0x53486e-0x534899`; R:G Q33): with `so_head = [so+0x30]` and `obj = [so_head+0x340]` it stores callback `[[obj]+0x10]` and argument `[obj+8]` and calls it at `0x5348de` under the
 same table check (`0x5348c9 cmp rcx,0xa4`; `lea rdx,[rip-0x27d210]` at `0x534879` = text+0x2b7670). The accept-filter framework exists (`accept_filter_mtx`, string at `0x10db371`) but no built-in filter does (the strings `dataready`, `httpready`, `dnsready` and `accf_` do not occur in the image), and
@@ -44,7 +44,7 @@ same table check (`0x5348c9 cmp rcx,0xa4`; `lea rdx,[rip-0x27d210]` at `0x534879
 
 ### Records (static table, `PS5_FDNET_UPCALL_RECORDS` = 16,384 × 32 bytes = 512 KiB BSS)
 
-Worst case of the core: host sockets 4,096 × 2, bridge 64 × 2, relay 32, and ICMP 1 = 8,353 records. The host-socket registry grows in 64-slot chunks and stops at 4,096 or at the native descriptor limit, whichever comes first. `ps5: stats: host-sockets` captures live and peak occupancy, separate counters for registry exhaustion and native `EMFILE`/`ENFILE`, and cumulative `opened` (created + accepted) and `closed` sockets: a leak is a growing `opened - closed` beyond `live`. `ps5: stats: host-files part_open= part_close= part_ref= part_unref=` does the same for the disk part files the block backend installs into the kproc table (`dev_blk_file.c`: `part_open`/`part_close` descriptors, `part_ref`/`part_unref` the BOOT `fget` references); it prints once a part was opened.
+Worst case of the core: the router's 4,096 flows × 2, USB/IP 32 × 2, bridge 64 × 2 and relay 32 = 8,416 records.  `ps5: stats: host-files part_open= part_close= part_ref= part_unref=` counts the disk part files the block backend installs into the kproc table (`dev_blk_file.c`: `part_open`/`part_close` descriptors, `part_ref`/`part_unref` the BOOT `fget` references); it prints once a part was opened.
 `{fn, arg, so, gen:u32, which:u32}`. `gen` = lifetime << 2 | state, state 0 free, 1 armed, 3 being released.
 * **Claim**: lock-free, one compare-and-swap free -> armed, `so` still 0 (nobody can match it); **publish**: `fn`, `arg`, `which`, then a release store of `so`. Full table: `soupcall_set` unlocks, counts `upcall_full`, writes ONE ring line, stores nothing (an
   armed buffer being re-armed keeps its old arming).

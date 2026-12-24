@@ -244,6 +244,22 @@ static void test_session_config(const char *dir, const char *img)
         if (variant >= 4) assert(unsetenv("PS5WL_ZSWAP") == 0);
     }
 
+    /* the PS5's own localhost is out of the guest's reach unless the launcher's line says otherwise; both lines are the launcher's (manager/src/session.c) or an operator's */
+    for (unsigned variant = 0; variant < 4; variant++) {
+        static const char *const line[] = { "", "net.merge_loopback=1\n", "net.merge_loopback=0\n", "net.merge_loopback=2\n" };
+
+        f = fopen(cfg, "w"); assert(f);
+        fprintf(f, "disk.0=%s\nsock.dir=%s\n%s", img, dir, line[variant]);
+        assert(fclose(f) == 0);
+        nops = 0;
+        if (variant == 3) {
+            assert(ps5wl_session_boot_core(0) == -EINVAL && nops == 0);
+            continue;
+        }
+        assert(ps5wl_session_boot_core(0) == 0 && nops == 2);
+        assert(boot_seen.netdev == (LKL_BOOT_NETDEV_ON | (variant == 1 ? LKL_BOOT_NETDEV_MERGE_LOOPBACK : 0)));
+    }
+
     /* disk read-ahead is opt-in: nothing by default, virtio_blk.read_ahead_kb=N with a swap disk when PS5WL_READ_AHEAD_KB=N is set, the operator's own read_ahead_kb wins, nothing without a swap disk */
     for (unsigned variant = 0; variant < 4; variant++) {
         f = fopen(cfg, "w"); assert(f);

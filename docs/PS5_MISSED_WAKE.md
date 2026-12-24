@@ -107,7 +107,6 @@ after full fences.  Nothing is claimed beyond that: the PS5 run decides.  What t
 | `snd.pa_recv`, `gpu.vtest_recv` | dev_snd_pa.c `spa_recv_some`, dev_gpu_vtest.c `vt_recv_some` | blocking `soreceive` with `SO_RCVTIMEO` = one 100 ms slice | waits = receives, `to` = slices that ran out (EAGAIN), `wait_ms` = time blocked | 100 ms | no (the kernel's sbwait owns the wake) |
 | `lease.sampler` | lease.c `sampler` | `wd.stop` | periodic tick by design (SAMPLE_MS) | SAMPLE_MS | only the stop word |
 | `lease.ctl_wait` | lease.c `ctl_wait` (`lkl_mw_wait_ms_intr`) | `ctl_word` | the lease was released (kernel `cpu_ctl_notify` moves the word at every release with a waiter) | the control budget (10 s) | yes + signal case |
-| `net.worker` | net_sock.c `net_main` | `N.kick` | queued guest call, a released strand with a queued call, STOP, DEAD, a software TCP_USER_TIMEOUT or ICMP deadline (worker 0) | none when idle (an untimed sleep; worker 0 sleeps to its next deadline); 100 ms while DEAD waits for in-flight direct calls | word only (an untimed sleep cannot time out, so `found` cannot fire; a lost kick would show as a stuck call: net q / oldest_ms in the stats line) |
 | `bridge.worker` | bridge.c `br_main` | `B.kick` | queued bridge call | 100 ms idle | yes (word + found) |
 | `bridge.call_wait` | bridge.c `submit` | `c->done` | call finished | 1 s slices | yes |
 | `console.read` / `console.write` | console.c `op_read` / `op_write_in` | ring `seq` | bytes / room in the ring | caller's `timeout_ms` | yes (word + found) |

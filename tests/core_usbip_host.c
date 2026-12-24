@@ -1,9 +1,9 @@
 /*
  * Host test of core/dev/dev_usbip.c (+ the real core/host): the lkl-usb thread against mocked kernel imports that map onto real libc sockets, and a
- * fake usbipd (a thread of this test) on 127.0.0.1.  The test plays the guest (host_usb calls) and the net layer (lkl_net_adopt / lkl_net_drop: the
- * handle stands for the socket; "the guest closes it" closes the descriptor, as LKL_HOST_SOCKET_CLOSE does).
+ * fake usbipd (a thread of this test) on 127.0.0.1.  The test plays the guest (host_usb calls).
  * Run by tests/core_usbip_host.py.
  */
+#define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
@@ -26,7 +26,6 @@
 #include <unistd.h>
 
 #include "lkl_host.h"
-#include "lkl_net.h"
 #include "fd_acct.h"
 #include "dev_usbip.h"
 
@@ -45,9 +44,10 @@ static int g_checks, g_fail;                         /* CHECK runs on the test, 
 #define CHECK(c) do { __atomic_add_fetch(&g_checks, 1, __ATOMIC_RELAXED); \
     if (!(c)) { __atomic_add_fetch(&g_fail, 1, __ATOMIC_RELAXED); fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #c); } } while (0)
 
-_Static_assert(sizeof(struct lkl_host_usb_request) == 56 && offsetof(struct lkl_host_usb_request, event) == 8 &&
+_Static_assert(sizeof(struct lkl_host_usb_request) == 80 && offsetof(struct lkl_host_usb_request, event) == 8 &&
                offsetof(struct lkl_host_usb_request, devid) == 12 && offsetof(struct lkl_host_usb_request, speed) == 16 &&
-               offsetof(struct lkl_host_usb_request, irq) == 20 && offsetof(struct lkl_host_usb_request, busid) == 24, "host_usb request layout");
+               offsetof(struct lkl_host_usb_request, irq) == 20 && offsetof(struct lkl_host_usb_request, busid) == 24 &&
+               offsetof(struct lkl_host_usb_request, iov) == 64, "host_usb request layout");
 _Static_assert(sizeof(struct lkl_snap_usbip) == 16 + 9 * 8 + 8 + 8 * 8, "snapshot layout");
 
 static void
@@ -210,15 +210,73 @@ static int
 m_soreceive(void *so, void **psa, void *uiov, void **mp0, void **control, int *flags)
 {
     struct muio *u = uiov;
-    struct miov *iov = u->iov;
+    struct msghdr msg = { .msg_iov = u->iov, .msg_iovlen = (size_t)u->iovcnt };
     ssize_t n;
 
-    CHECK(psa == NULL && mp0 == NULL && control == NULL && u->iovcnt == 1 && (*flags & 0x40));
-    n = recv((int)(intptr_t)so - 1, iov->base, iov->len, MSG_WAITALL);
+    CHECK(psa == NULL && mp0 == NULL && control == NULL && (*flags == 0x40 || *flags == 0x80));
+    n = recvmsg((int)(intptr_t)so - 1, &msg, *flags == 0x40 ? MSG_WAITALL : MSG_DONTWAIT);
     if (n < 0)
         return fb_errno(errno);
     u->resid -= n;
     return 0;
+}
+
+static int
+m_sosend(void *so, void *to, void *uiov, void *top, void *control, int flags, void *td)
+{
+    struct muio *u = uiov;
+    struct msghdr msg = { .msg_iov = u->iov, .msg_iovlen = (size_t)u->iovcnt };
+    ssize_t n;
+
+    (void)td;
+    CHECK(to == NULL && top == NULL && control == NULL && flags == (0x80 | 0x20000));
+    n = sendmsg((int)(intptr_t)so - 1, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (n < 0)
+        return fb_errno(errno);
+    u->resid -= n;
+    return 0;
+}
+
+static int
+m_so_shutdown(void *so, int how, void *td)
+{
+    (void)td;
+    CHECK(how == 2);
+    return shutdown((int)(intptr_t)so - 1, SHUT_RDWR) ? fb_errno(errno) : 0;
+}
+
+/* The upcalls of the imported connections; the test calls them itself. */
+#define UPCALLS 256
+static struct upcall { int (*func)(void *so, void *arg, int waitflag); void *arg; } upcalls[UPCALLS][2];      /* by descriptor, direction */
+static long armed, disarmed;
+
+static void
+m_soupcall_set(void *so, int which, int (*func)(void *so, void *arg, int waitflag), void *arg)
+{
+    CHECK((intptr_t)so < UPCALLS && which >= 1 && which <= 2);
+    upcalls[(intptr_t)so][which - 1] = (struct upcall){ func, arg };
+    __atomic_add_fetch(&armed, 1, __ATOMIC_SEQ_CST);
+}
+
+static void
+m_soupcall_clear(void *so, int which)
+{
+    CHECK(upcalls[(intptr_t)so][which - 1].func != NULL);
+    upcalls[(intptr_t)so][which - 1].func = NULL;
+    __atomic_add_fetch(&disarmed, 1, __ATOMIC_SEQ_CST);
+}
+
+/* The imports the core holds open, and the ones it has closed. */
+static long
+open_count(void)
+{
+    return (__atomic_load_n(&armed, __ATOMIC_SEQ_CST) - __atomic_load_n(&disarmed, __ATOMIC_SEQ_CST)) / 2;
+}
+
+static long
+closed_count(void)
+{
+    return __atomic_load_n(&disarmed, __ATOMIC_SEQ_CST) / 2;
 }
 
 static int
@@ -229,74 +287,6 @@ m_ioctl(void *td, int fd, unsigned long com, void *data)
     (void)td;
     CHECK(com == 0x8004667eUL);
     return fcntl(fd, F_SETFL, *(int *)data ? flags | O_NONBLOCK : flags & ~O_NONBLOCK) ? fb_errno(errno) : 0;
-}
-
-/* ---- the net layer's adoption ------------------------------------------------------------------- */
-
-#define ADOPTED_MAX 256
-static struct { unsigned long handle; int fd; } adopted[ADOPTED_MAX];
-static unsigned long next_handle = 1;
-static long adopts, drops, adopt_refuse;
-static pthread_mutex_t net_mu = PTHREAD_MUTEX_INITIALIZER;
-
-int
-lkl_net_adopt(int fd, unsigned long *handle)
-{
-    int i;
-
-    pthread_mutex_lock(&net_mu);
-    CHECK((fcntl(fd, F_GETFL) & O_NONBLOCK) != 0);  /* the net layer's sockets are nonblocking */
-    if (__atomic_load_n(&adopt_refuse, __ATOMIC_SEQ_CST)) {
-        pthread_mutex_unlock(&net_mu);
-        return 24;
-    }
-    for (i = 0; i < ADOPTED_MAX && adopted[i].handle != 0; i++)
-        ;
-    CHECK(i < ADOPTED_MAX);
-    adopted[i].handle = *handle = next_handle++;
-    adopted[i].fd = fd;
-    adopts++;
-    pthread_mutex_unlock(&net_mu);
-    return 0;
-}
-
-/* LKL_HOST_SOCKET_CLOSE of an adopted handle: 1 when it was open. */
-static int
-net_close(unsigned long handle)
-{
-    int i, found = 0;
-
-    pthread_mutex_lock(&net_mu);
-    for (i = 0; i < ADOPTED_MAX; i++)
-        if (adopted[i].handle == handle) {
-            close(adopted[i].fd);
-            __atomic_sub_fetch(&fds_open, 1, __ATOMIC_SEQ_CST);
-            lkl_fd_acct_close(LKL_FA_SOCK);
-            adopted[i].handle = 0;
-            found = 1;
-            break;
-        }
-    pthread_mutex_unlock(&net_mu);
-    return found;
-}
-
-void
-lkl_net_drop(unsigned long handle)
-{
-    CHECK(net_close(handle));                        /* only ever a handle nobody else closed */
-    __atomic_add_fetch(&drops, 1, __ATOMIC_SEQ_CST);
-}
-
-static int
-net_open_count(void)
-{
-    int i, n = 0;
-
-    pthread_mutex_lock(&net_mu);
-    for (i = 0; i < ADOPTED_MAX; i++)
-        n += adopted[i].handle != 0;
-    pthread_mutex_unlock(&net_mu);
-    return n;
 }
 
 /* ---- the fake usbipd ----------------------------------------------------------------------------- */
@@ -389,7 +379,7 @@ server(void *arg)
         pthread_mutex_lock(&srv_mu);
         p[0] = (struct pollfd){ srv_listen_fd, POLLIN, 0 };
         for (i = 0; i < CONNS; i++)
-            p[i + 1] = (struct pollfd){ sconns[i].fd, POLLIN, 0 };
+            p[i + 1] = (struct pollfd){ sconns[i].fd, sconns[i].dev < 0 ? POLLIN : POLLRDHUP, 0 };   /* an import's data is the test's */
         pthread_mutex_unlock(&srv_mu);
         if (poll(p, CONNS + 1, 20) <= 0)
             continue;
@@ -412,8 +402,13 @@ server(void *arg)
             struct sconn *c = &sconns[i];
             ssize_t got;
 
-            if (c->fd < 0 || p[i + 1].fd != c->fd || !(p[i + 1].revents & (POLLIN | POLLHUP | POLLERR)))
+            if (c->fd < 0 || p[i + 1].fd != c->fd || !(p[i + 1].revents & (POLLIN | POLLRDHUP | POLLHUP | POLLERR)))
                 continue;
+            if (c->dev >= 0) {
+                if (p[i + 1].revents & (POLLRDHUP | POLLHUP | POLLERR))
+                    sconn_close(c);
+                continue;
+            }
             got = recv(c->fd, c->in + c->have, sizeof(c->in) - c->have, MSG_DONTWAIT);
             if (got <= 0) {
                 sconn_close(c);
@@ -598,21 +593,21 @@ test_import_and_replay(void)
     a = next(1500);
     CHECK(a.event == LKL_HOST_USB_EVENT_DETACH && a.handle == b.handle && strcmp(a.busid, "2-3.1") == 0);
     CHECK(next(0).event == LKL_HOST_USB_EVENT_NONE);
-    CHECK(net_close(a.handle) == 1);
     closed(a.handle);
-    CHECK(snap().live == 1 && snap().gone == 1 && snap().closed == 1 && drops == 0);
+    CHECK(snap().live == 1 && snap().gone == 1 && snap().closed == 1);
+    WAIT_FOR(open_count() == 1, 1000);
 }
 
 static void
 test_unreported_gone(void)
 {
-    long d0 = __atomic_load_n(&drops, __ATOMIC_SEQ_CST);
+    long d0 = closed_count();
 
     /* imported and gone before the guest polled: the core closes it, the guest hears nothing */
     dev_set(2, "1-4", 1, 1);
     WAIT_FOR(dev_imports(2) == 1 && snap().live == 2, 1500);
     dev_set(2, "1-4", 1, 0);
-    WAIT_FOR(__atomic_load_n(&drops, __ATOMIC_SEQ_CST) == d0 + 1, 1500);
+    WAIT_FOR(closed_count() == d0 + 1, 1500);
     CHECK(next(0).event == LKL_HOST_USB_EVENT_NONE && snap().live == 1);
 }
 
@@ -626,8 +621,7 @@ test_guest_close_holds_off(void)
     CHECK(start() == 0);
     a = next(1000);
     CHECK(a.event == LKL_HOST_USB_EVENT_ATTACH && strcmp(a.busid, "1-1") == 0);
-    CHECK(net_close(a.handle) == 1);                 /* vhci gave the port up by itself (a bad connection, a sysfs detach) */
-    closed(a.handle);
+    closed(a.handle);                                /* vhci gave the port up by itself (a bad connection, a sysfs detach) */
     clock_gettime(CLOCK_MONOTONIC, &t0);
     closed(a.handle);                                /* a stale handle is ignored */
     b = next(5000);
@@ -654,13 +648,6 @@ test_refused_import(void)
     devs[3].refuse = 0;
     devs[3].present = 0;
     pthread_mutex_unlock(&srv_mu);
-    /* the net layer refusing the socket is a failed import too, with nothing left open */
-    msleep(600);
-    __atomic_store_n(&adopt_refuse, 1, __ATOMIC_SEQ_CST);
-    dev_set(4, "1-6", 2, 1);
-    WAIT_FOR(snap().import_failed == (lkl_u64)n + 1, 1500);
-    __atomic_store_n(&adopt_refuse, 0, __ATOMIC_SEQ_CST);
-    dev_set(4, "1-6", 2, 0);
 }
 
 static void
@@ -676,10 +663,9 @@ test_usbipd_dies_and_returns(void)
     a = next(1500);
     CHECK(a.event == LKL_HOST_USB_EVENT_DETACH && strcmp(a.busid, "1-1") == 0);
     CHECK(snap().connected == 0 && snap().live == 0);
-    CHECK(net_close(a.handle) == 1);
     closed(a.handle);
     WAIT_FOR(snap().refused > refused, 3000);
-    CHECK(net_open_count() == 0);
+    WAIT_FOR(open_count() == 0, 1000);
     srv_start();
     a = next(3000);
     CHECK(a.event == LKL_HOST_USB_EVENT_ATTACH && strcmp(a.busid, "1-1") == 0);
@@ -701,14 +687,12 @@ test_usbipd_dies_and_returns(void)
     pthread_mutex_unlock(&srv_mu);
     a = next(20000);
     CHECK(a.event == LKL_HOST_USB_EVENT_DETACH);
-    CHECK(net_close(a.handle) == 1);
     closed(a.handle);
     pthread_mutex_lock(&srv_mu);
     srv_mute = 0;
     pthread_mutex_unlock(&srv_mu);
     a = next(4000);
     CHECK(a.event == LKL_HOST_USB_EVENT_ATTACH);
-    CHECK(net_close(a.handle) == 1);
     dev_set(0, "1-1", 2, 0);
     closed(a.handle);
     msleep(700);
@@ -787,7 +771,6 @@ test_connect_deadline(void)
     r = next(12000);                                 /* several in a row: the imports are given up */
     CHECK(r.event == LKL_HOST_USB_EVENT_DETACH);
     if (r.event == LKL_HOST_USB_EVENT_DETACH) {
-        CHECK(net_close(r.handle) == 1);
         closed(r.handle);
     }
     for (i = 0; i < 4; i++)
@@ -800,7 +783,6 @@ test_connect_deadline(void)
     r = next(2000);
     CHECK(r.event == LKL_HOST_USB_EVENT_DETACH);
     if (r.event == LKL_HOST_USB_EVENT_DETACH) {
-        CHECK(net_close(r.handle) == 1);
         closed(r.handle);
     }
 }
@@ -809,7 +791,6 @@ static void
 test_class_limit(void)
 {
     struct lkl_host_usb_request r;
-    unsigned long handles[DEVS];
     unsigned i, n = 0, super = 0;
     char id[32];
 
@@ -825,9 +806,9 @@ test_class_limit(void)
             break;
         CHECK(r.event == LKL_HOST_USB_EVENT_ATTACH);
         super += r.speed == 5;
-        handles[n++] = r.handle;
+        n++;
     }
-    CHECK(n == 9 && super == 1 && net_open_count() == 9);      /* 8 on the USB2 root hub, 1 on the USB3 one */
+    CHECK(n == 9 && super == 1 && open_count() == 9);      /* 8 on the USB2 root hub, 1 on the USB3 one */
     {
         long refused = 0;
 
@@ -840,11 +821,105 @@ test_class_limit(void)
     for (i = 0; i < n; i++) {
         r = next(1500);
         CHECK(r.event == LKL_HOST_USB_EVENT_DETACH);
-        CHECK(net_close(r.handle) == 1);
         closed(r.handle);
     }
-    CHECK(snap().live == 0 && net_open_count() == 0);
-    (void)handles;
+    CHECK(snap().live == 0);
+    WAIT_FOR(open_count() == 0, 2500);
+}
+
+/* The import's connection at the server's end. */
+static int
+server_end(int dev)
+{
+    int i, fd = -1;
+
+    pthread_mutex_lock(&srv_mu);
+    for (i = 0; i < CONNS; i++)
+        if (sconns[i].fd >= 0 && sconns[i].dev == dev)
+            fd = sconns[i].fd;
+    pthread_mutex_unlock(&srv_mu);
+    return fd;
+}
+
+/* What the kernel does when a direction of the socket at `fd` moves. */
+static void
+upcall(int so, int direction)
+{
+    upcalls[so][direction].func((void *)(intptr_t)so, upcalls[so][direction].arg, 1);
+}
+
+static int
+data(int op, unsigned long handle, struct lkl_host_iovec *iov, unsigned n)
+{
+    struct lkl_host_usb_request r = { .handle = handle, .iov = iov, .iovcnt = n };
+    unsigned i;
+
+    for (i = 0; i < n; i++)
+        r.length += iov[i].len;
+    return usb(op, &r);
+}
+
+static void
+test_data(void)
+{
+    struct lkl_host_usb_request a, ready = { 0 };
+    char head[4], tail[8], out[] = "command", in[16];
+    struct lkl_host_iovec into[2] = { { head, sizeof(head) }, { tail, sizeof(tail) } }, from[2] = { { out, 3 }, { out + 3, 4 } };
+    static char block[65536];
+    struct lkl_host_iovec big = { block, sizeof(block) };
+    int so = 0, fd, n;
+    long before, sent = 0, got = 0;
+
+    dev_set(0, "1-1", 2, 1);
+    a = next(3000);
+    CHECK(a.event == LKL_HOST_USB_EVENT_ATTACH);
+    for (n = 0; n < UPCALLS; n++)
+        if (upcalls[n][0].func != NULL)
+            so = n;
+    fd = server_end(0);
+    CHECK(so != 0 && fd >= 0);
+    while (usb(LKL_HOST_USB_READY, &ready) == 0 && (ready.event || ready.traffic))
+        ;
+
+    /* nothing there: the arrival interrupts, once, and names the connection */
+    CHECK(data(LKL_HOST_USB_RECV, a.handle, into, 2) == -11);
+    CHECK(write(fd, "0123456789", 10) == 10);
+    before = __atomic_load_n(&irqs, __ATOMIC_SEQ_CST);
+    upcall(so, 0);
+    WAIT_FOR(__atomic_load_n(&irqs, __ATOMIC_SEQ_CST) == before + 1, 1000);
+    upcall(so, 0);                                   /* nobody asked */
+    upcall(so, 1);
+    msleep(50);
+    CHECK(__atomic_load_n(&irqs, __ATOMIC_SEQ_CST) == before + 1);
+    CHECK(usb(LKL_HOST_USB_READY, &ready) == 0 && ready.traffic == 1u << a.handle % LKL_HOST_USB_CONNECTIONS && ready.event == 0);
+    CHECK(usb(LKL_HOST_USB_READY, &ready) == 0 && ready.traffic == 0);
+    CHECK(data(LKL_HOST_USB_RECV, a.handle, into, 2) == 10 && memcmp(head, "0123", 4) == 0 && memcmp(tail, "456789", 6) == 0);
+
+    CHECK(data(LKL_HOST_USB_SEND, a.handle, from, 2) == 7);
+    CHECK(recv(fd, in, sizeof(in), 0) == 7 && memcmp(in, "command", 7) == 0);
+
+    /* a peer that does not read: the rest goes when there is room */
+    while ((n = data(LKL_HOST_USB_SEND, a.handle, &big, 1)) > 0)
+        sent += n;
+    CHECK(n == -11 && sent > 0);
+    while ((n = (int)recv(fd, block, sizeof(block), MSG_DONTWAIT)) > 0 || got < sent)
+        got += n > 0 ? n : 0;
+    CHECK(got == sent);
+    before = __atomic_load_n(&irqs, __ATOMIC_SEQ_CST);
+    upcall(so, 1);
+    WAIT_FOR(__atomic_load_n(&irqs, __ATOMIC_SEQ_CST) == before + 1, 1000);
+    CHECK(usb(LKL_HOST_USB_READY, &ready) == 0 && ready.traffic != 0);
+    CHECK(data(LKL_HOST_USB_SEND, a.handle, from, 2) == 7);
+
+    CHECK(data(LKL_HOST_USB_SEND, a.handle + LKL_HOST_USB_CONNECTIONS, from, 2) == -19);     /* another one's handle */
+    CHECK(usb(LKL_HOST_USB_SHUTDOWN, &a) == 0);
+    CHECK(data(LKL_HOST_USB_RECV, a.handle, into, 2) == 0);
+    CHECK(data(LKL_HOST_USB_SEND, a.handle, from, 2) == -104);
+    closed(a.handle);
+    CHECK(data(LKL_HOST_USB_RECV, a.handle, into, 2) == -19);
+    dev_set(0, "1-1", 2, 0);
+    WAIT_FOR(open_count() == 0, 1500);
+    msleep(2200);                                    /* the busid's hold-off */
 }
 
 static int
@@ -872,6 +947,8 @@ main(void)
     ki.kern_sendit = (void *)m_sendit; ki.soreceive = (void *)m_soreceive; ki.fget = (void *)m_fget; ki.fdrop = (void *)m_fdrop;
     ki.kern_setsockopt = (void *)m_setsockopt; ki.kern_ioctl = (void *)m_ioctl;
     ki.kern_getsockopt = (void *)m_getsockopt; ki.kern_getpeername = (void *)m_getpeername; ki.free_soname = free;
+    ki.sosend = (void *)m_sosend; ki.so_shutdown = (void *)m_so_shutdown; ki.soupcall_set = (void *)m_soupcall_set; ki.soupcall_clear = (void *)m_soupcall_clear;
+    kabi.k_SO_RCV = 1; kabi.k_SO_SND = 2;
     kabi.thread_td_retval = offsetof(struct mock_td, retval);
     kabi.file_f_data = 0;
     kabi.uio_uio_iov = offsetof(struct muio, iov); kabi.uio_uio_iovcnt = offsetof(struct muio, iovcnt);
@@ -900,27 +977,16 @@ main(void)
     test_class_limit();
     test_kept_list_connection();
     test_connect_deadline();
+    test_data();
 
     /* HALT with one import the guest holds and one it never saw */
     dev_set(0, "1-1", 2, 1);
     CHECK(next(3000).event == LKL_HOST_USB_EVENT_ATTACH);
     dev_set(1, "1-2", 2, 1);
-    WAIT_FOR(net_open_count() == 2, 1500);
-    {
-        long d0 = drops;
-
-        CHECK(lkl_usbip_fini() == 0);
-        CHECK(drops == d0 + 1 && net_open_count() == 1);     /* the guest's one is the net layer's to close */
-    }
+    WAIT_FOR(open_count() == 2, 1500);
+    CHECK(lkl_usbip_fini() == 0);
+    CHECK(open_count() == 0);
     CHECK(usb(LKL_HOST_USB_POLL, &r) == -19 && snap().live == 0);
-    CHECK(net_close(1) == 0);
-    {
-        int i;
-
-        for (i = 0; i < ADOPTED_MAX; i++)
-            if (adopted[i].handle != 0)
-                CHECK(net_close(adopted[i].handle) == 1);    /* the net layer's teardown */
-    }
     CHECK(files_live == 0 && fds_open == 0);
     CHECK(lkl_fd_acct[LKL_FA_SOCK][0] > 0 && lkl_fd_acct[LKL_FA_SOCK][0] == lkl_fd_acct[LKL_FA_SOCK][1]);
     srv_kill();
@@ -936,13 +1002,6 @@ main(void)
     msleep(100);
     CHECK(lkl_usbip_fini() == 0);
     lkl_host_dead_clear();
-    {
-        int i;
-
-        for (i = 0; i < ADOPTED_MAX; i++)
-            if (adopted[i].handle != 0)
-                net_close(adopted[i].handle);
-    }
     srv_kill();
     CHECK(files_live == 0 && fds_open == 0);
 

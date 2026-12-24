@@ -162,7 +162,7 @@ case $dns in
     *"1.1.1.1"*) ;;
     *) exit 1 ;;
 esac
-printf "%s\n" "PID1_STATIC_NETWORK address=10.0.2.15/24 gateway=10.0.2.2 dns=1.1.1.1 transport=host_socket_passthrough"
+printf "%s\n" "PID1_STATIC_NETWORK address=10.0.2.15/24 gateway=10.0.2.2 dns=1.1.1.1 transport=virtio_net"
 printf "%s\n" PID1_ACTIVE_QUERY_END TWO_HOP_OK
 '
 else
@@ -229,7 +229,7 @@ if [ "$server_mode" = pid1 ] && [ "$ssh_ready_only" != 1 ]; then
         grep -a -q 'PID1_SYSTEM_RUNNING_WAIT_STATUS' "$command_transcript"
         grep -a -q 'PID1_FAILED_UNITS_BEGIN' "$command_transcript"
         grep -a -q 'PID1_FAILED_UNITS_END' "$command_transcript"
-        grep -a -q 'PID1_STATIC_NETWORK address=10.0.2.15/24 gateway=10.0.2.2 dns=1.1.1.1 transport=host_socket_passthrough' "$command_transcript"
+        grep -a -q 'PID1_STATIC_NETWORK address=10.0.2.15/24 gateway=10.0.2.2 dns=1.1.1.1 transport=virtio_net' "$command_transcript"
         grep -a -q 'PID1_UNIT_TIMING_BEGIN' "$command_transcript"
         grep -a -q 'PID1_UNIT_TIMING_STATUS 0' "$command_transcript"
         grep -a -q 'PID1_UNIT_TIMING_END' "$command_transcript"

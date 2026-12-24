@@ -1,17 +1,15 @@
 /*
- * core_net_nic_host.c - host test of the guest NIC's virtual router (core/dev/dev_net_nic.c) and of the NAT virtio-net device that carries it (core/dev/dev_net.c,
- * lkl_dev_net_add_nat): DHCP DISCOVER/REQUEST/INFORM/RELEASE, ARP, ICMP echo, malformed and foreign frames, and the RX queue: replies wait for a guest buffer, buffers wait for a
- * reply, a buffer too small is handed back, reset forgets buffers.  Mock virtio transport; the real sources are linked.
+ * core_net_nic_host.c - host test of the frames the guest's virtual router answers itself (core/dev/dev_net_nic.c): DHCP DISCOVER/REQUEST/INFORM/RELEASE, ARP, ICMP echo,
+ * IPv6 router and neighbour discovery, malformed and foreign frames; and of the virtio-net card in front of the router (core/dev/dev_net.c): who holds a buffer when.
+ * Mock virtio transport and router; the real sources are linked.  The router itself: tests/core_net_nat_host.py.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "dev_internal.h"
 #include "dev_net_nic.h"
-#include "lkl_target.h"
-#if LKL_TARGET_NET_ICMP
 #include "lkl_net.h"
-#endif
+#include "net_nat.h"
 
 static int fails, checks;
 #define CHECK(c) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); } } while (0)
@@ -31,25 +29,28 @@ int lkl_host_is_dead(void) { return 0; }
 static struct dev_vdev *g_dev;
 static int g_completed, g_complete_len[64];
 static struct dev_vreq *g_complete_req[64];
-int dev_virtio_setup(struct dev_vdev *dev, u32 nq, u32 num) { (void)nq; (void)num; g_dev = dev; dev->mmio_id = 0; return 0; }
-void dev_virtio_cleanup(struct dev_vdev *dev) { (void)dev; }
+int dev_virtio_setup(struct dev_vdev *dev, u32 nq, u32 num) { CHECK(nq == 2 && num == 256); g_dev = dev; return 0; }
+void dev_virtio_cleanup(struct dev_vdev *dev) { dev->release(dev); }
 void dev_virtio_req_complete(struct dev_vreq *req, u32 len) { g_complete_req[g_completed % 64] = req; g_complete_len[g_completed % 64] = (int)len; g_completed++; }
-
-#if LKL_TARGET_NET_ICMP
-/* the lkl-net side of the proxy (core/net/net_icmp.inc) as the device sees it */
-static struct { int calls; u8 dst[4]; u8 icmp[1600]; unsigned len; int rc; } g_echo;
-static int g_refused[4];
-static lkl_net_icmp_sink_fn g_sink;
-static void *g_sink_ctx;
-static int g_sink_regs, g_sink_unregs;
-int lkl_net_icmp_echo(const lkl_u8 dst[4], const lkl_u8 *icmp, lkl_u32 len) { g_echo.calls++; memcpy(g_echo.dst, dst, 4); memcpy(g_echo.icmp, icmp, len); g_echo.len = len; return g_echo.rc; }
-void lkl_net_icmp_refused(int reason) { g_refused[reason]++; }
-void lkl_net_icmp_sink(lkl_net_icmp_sink_fn fn, void *ctx)
+void dev_virtio_req_complete_all(struct dev_vreq *const *req, u32 n, u32 len)
 {
-    if (fn) { g_sink = fn; g_sink_ctx = ctx; g_sink_regs++; return; }
-    if (g_sink_ctx == ctx) { g_sink = NULL; g_sink_ctx = NULL; g_sink_unregs++; }
+    for (u32 i = 0; i < n; i++) {
+        u32 k = len < req[i]->total_len ? len : req[i]->total_len;
+
+        dev_virtio_req_complete(req[i], k);
+        len -= k;
+    }
+    CHECK(len == 0);
 }
-#endif
+int lkl_host_wait_ms_teardown(lkl_u32 *word, lkl_u32 val, lkl_u32 ms) { CHECK(!"nobody holds a buffer"); (void)word; (void)val; (void)ms; return 0; }
+void lkl_host_wake(const void *word) { (void)word; }
+
+/* the router (core/net/net_nat.c) as the card sees it */
+static struct dev_vreq *g_sent;
+static int g_rx_ready, g_resets;
+void lkl_nat_tx(struct dev_vreq *req) { g_sent = req; }
+void lkl_nat_rx_ready(void) { g_rx_ready++; }
+void lkl_nat_reset(void) { g_resets++; }
 
 /* ---- frame builders ---- */
 static const u8 CMAC[6] = { 0x02, 0x4c, 0x4b, 0x4c, 0x00, 0x01 };
@@ -282,7 +283,7 @@ static void test_arp_icmp(const struct lkl_nic_cfg *c)
     CHECK(csum_ok(r + 14, 20) == 0 && r[34] == 0 && csum_ok(r + 34, 12) == 0 && !memcmp(r + 34 + 8, "ping", 4) && r16(r + 38) == 0x1234);
     memcpy(ip + 16, "\x01\x01\x01\x01", 4);                                   /* echo to another host: the router itself does not answer ... */
     CHECK(lkl_nic_handle(c, p, 14 + 32, r, sizeof(r)) == 0);
-    {                                                                         /* ... it is classified for the proxy (LKL_TARGET_NET_ICMP forwards it) */
+    {                                                                         /* ... it is classified for the caller */
         struct lkl_nic_echo e;
 
         memset(&e, 0, sizeof(e));
@@ -315,198 +316,125 @@ static struct dev_vreq *mk_req(int n_buf, const unsigned *lens, int write, unsig
     return req;
 }
 
+static struct dev_vreq *post(struct dev_vdev *d, unsigned bytes)
+{
+    unsigned char *mem[1];
+    struct dev_vreq *req = mk_req(1, &bytes, 1, mem);
+
+    CHECK(d->ops->enqueue(d, 0, req) == 0);
+    return req;
+}
+
 static void test_device(void)
 {
-    int id = -1;
-    CHECK(lkl_dev_net_add_nat(NULL, &id) == 0 && g_dev != NULL);
+    CHECK(lkl_dev_net_add() == 0 && g_dev != NULL);
+    CHECK(lkl_dev_net_add() != 0);                                              /* one card */
     struct dev_vdev *d = g_dev;
     CHECK(d->device_id == DEV_VIRTIO_ID_NET && d->async == 1);
+    CHECK(!memcmp(dev_net_mac(), CMAC, 6));
 
-    /* a DHCP DISCOVER sent by the guest with no RX buffer posted: the reply waits */
-    u8 fr[400];
-    unsigned fl = dhcp_frame(fr, 1, NULL, NULL, NULL, 0, CMAC);
-    unsigned txl[1] = { 12 + fl };
+    /* a driver without checksum offload and mergeable buffers cannot take what the router sends */
+    d->driver_features = d->device_features;
+    CHECK(d->ops->check_features(d) == 0);
+    d->driver_features = d->device_features & ~(1ull << 1);
+    CHECK(d->ops->check_features(d) != 0);
+    d->driver_features = d->device_features & ~(1ull << 15);
+    CHECK(d->ops->check_features(d) != 0);
+    d->driver_features = d->device_features | 1ull << 16;
+    CHECK(d->ops->check_features(d) != 0);
+
+    /* a transmitted frame is the router's until it says so */
+    unsigned txl = 12 + 60;
     unsigned char *txm[1];
-    struct dev_vreq *tx = mk_req(1, txl, 0, txm);
-    memcpy(txm[0] + 12, fr, fl);
+    struct dev_vreq *tx = mk_req(1, &txl, 0, txm);
+    CHECK(d->ops->enqueue(d, 1, tx) == 0 && g_sent == tx && g_completed == 0);
+    dev_net_tx_done(tx);
+    CHECK(g_completed == 1 && g_complete_req[0] == tx && g_complete_len[0] == 0);
+
+    /* a received frame takes as many buffers as it needs, or none */
+    struct nat_rx rx;
+    CHECK(dev_net_rx_get(&rx, 100) == 0 && rx.n == 0 && !dev_net_rx_have(1));
+    for (int i = 0; i < 3; i++)
+        post(d, 1536);
+    CHECK(g_rx_ready == 3 && g_completed == 1);
+    CHECK(dev_net_rx_have(3 * 1536) && !dev_net_rx_have(3 * 1536 + 1));
+    CHECK(dev_net_rx_get(&rx, 3 * 1536 + 1) == 0 && rx.n == 0 && dev_net_rx_have(3 * 1536));
+    CHECK(dev_net_rx_get(&rx, 1537) == 1 && rx.n == 2 && rx.req[0] != rx.req[1]);
+    CHECK(dev_net_rx_have(1536) && !dev_net_rx_have(1537));                     /* the third is still there for another worker */
+    dev_net_rx_put(&rx, 1537);
+    CHECK(g_completed == 3 && g_complete_len[1] == 1536 && g_complete_len[2] == 1);
+    CHECK(dev_net_rx_get(&rx, 1536) == 1 && rx.n == 1);
+    dev_net_rx_put(&rx, 1536);
+
+    /* buffers so small that one frame would need more of them than a frame may have: refused, and all are there afterwards */
+    for (unsigned i = 0; i < NAT_RX_BUFS + 1; i++)
+        post(d, 64);
+    CHECK(dev_net_rx_get(&rx, 64 * (NAT_RX_BUFS + 1)) == 0 && rx.n == 0);
+    CHECK(dev_net_rx_have(64 * (NAT_RX_BUFS + 1)));
+    CHECK(dev_net_rx_get(&rx, 64 * NAT_RX_BUFS) == 1 && rx.n == NAT_RX_BUFS);
+    dev_net_rx_put(&rx, 64 * NAT_RX_BUFS);
+
+    /* the driver starts over: its buffers are void, and the router hears of it */
     int before = g_completed;
-    CHECK(d->ops->enqueue(d, 1, tx) == 0);
-    CHECK(g_completed == before + 1 && g_complete_req[(g_completed - 1) % 64] == tx);   /* the TX buffer is completed at once */
-
-    /* the guest then posts an RX buffer (header + 1514 in ONE descriptor): the waiting reply fills it */
-    unsigned rxl[1] = { 12 + 1514 };
-    unsigned char *rxm[1];
-    struct dev_vreq *rx = mk_req(1, rxl, 1, rxm);
-    before = g_completed;
-    CHECK(d->ops->enqueue(d, 0, rx) == 0);
-    CHECK(g_completed == before + 1 && g_complete_req[(g_completed - 1) % 64] == rx);
-    int len = g_complete_len[(g_completed - 1) % 64];
-    CHECK(len > 12 + 14 + 20 + 8 + 240);
-    CHECK(rxm[0][10] == 1 && rxm[0][11] == 0);                                  /* num_buffers = 1 */
-    unsigned char *reply = rxm[0] + 12;
-    unsigned l;
-    const u8 *p = opt(reply, len - 12, 53, &l);
-    CHECK(p && *p == 2 && !memcmp(reply + 42 + 16, GUEST, 4));
-
-    /* an RX buffer posted first (split over header-only + data descriptors), then the guest sends a REQUEST: delivered inside the TX call */
-    unsigned rx2l[2] = { 12, 1514 };
-    unsigned char *rx2m[2];
-    struct dev_vreq *rx2 = mk_req(2, rx2l, 1, rx2m);
-    before = g_completed;
-    CHECK(d->ops->enqueue(d, 0, rx2) == 0);
-    CHECK(g_completed == before);                                               /* held */
-    fl = dhcp_frame(fr, 3, GUEST, GW, NULL, 0, CMAC);
-    unsigned txl2[2] = { 12, fl };
-    unsigned char *tx2m[2];
-    struct dev_vreq *tx2 = mk_req(2, txl2, 0, tx2m);
-    memcpy(tx2m[1], fr, fl);
-    CHECK(d->ops->enqueue(d, 1, tx2) == 0);
-    CHECK(g_completed == before + 2);
-    CHECK(g_complete_req[(g_completed - 2) % 64] == tx2 || g_complete_req[(g_completed - 1) % 64] == tx2);
-    CHECK(g_complete_req[(g_completed - 2) % 64] == rx2 || g_complete_req[(g_completed - 1) % 64] == rx2);
-    CHECK(rx2m[0][10] == 1);                                                    /* header in descriptor 0 */
-    CHECK(rx2m[1][0] == 0xff && rx2m[1][6] == 0x52);                            /* frame bytes continue in descriptor 1: dst broadcast, src gw mac */
-
-    /* an RX buffer too small for the reply is handed back unused (len 0) and the reply waits for the next */
-    fl = dhcp_frame(fr, 1, NULL, NULL, NULL, 0, CMAC);
-    unsigned txl3[1] = { 12 + fl };
-    unsigned char *tx3m[1];
-    struct dev_vreq *tx3 = mk_req(1, txl3, 0, tx3m);
-    memcpy(tx3m[0] + 12, fr, fl);
-    CHECK(d->ops->enqueue(d, 1, tx3) == 0);
-    unsigned smalll[1] = { 64 };
-    unsigned char *smallm[1];
-    struct dev_vreq *small = mk_req(1, smalll, 1, smallm);
-    before = g_completed;
-    CHECK(d->ops->enqueue(d, 0, small) == 0);
-    CHECK(g_completed == before + 1 && g_complete_req[(g_completed - 1) % 64] == small && g_complete_len[(g_completed - 1) % 64] == 0);
-    struct dev_vreq *big = mk_req(1, rxl, 1, rxm);
-    before = g_completed;
-    CHECK(d->ops->enqueue(d, 0, big) == 0);
-    CHECK(g_completed == before + 1 && g_complete_len[(g_completed - 1) % 64] > 300);
-
-    /* FIFO overflow: more replies than slots without buffers: drops are counted, nothing breaks */
-    for (int i = 0; i < 20; i++) {
-        struct dev_vreq *t = mk_req(1, txl3, 0, tx3m);
-        memcpy(tx3m[0] + 12, fr, fl);
-        d->ops->enqueue(d, 1, t);
-    }
-    /* reset forgets held buffers, queued replies stay deliverable afterwards */
-    struct dev_vreq *held = mk_req(1, smalll, 1, smallm);   /* too small: returned at once; use a big one held after the FIFO drains */
-    (void)held;
     d->ops->reset(d);
-    before = g_completed;
-    struct dev_vreq *after = mk_req(1, rxl, 1, rxm);
-    CHECK(d->ops->enqueue(d, 0, after) == 0);
-    CHECK(g_completed == before + 1 && g_complete_req[(g_completed - 1) % 64] == after);
+    CHECK(g_resets == 1 && !dev_net_rx_have(1) && dev_net_rx_get(&rx, 1) == 0 && g_completed == before);
+    post(d, 1536);
+    CHECK(dev_net_rx_get(&rx, 1000) == 1);
+    dev_net_rx_put(&rx, 1000);
 
-    /* non-reply TX (an IPv6 frame): completed, nothing queued */
-    u8 junk[60] = { 0 }; w16(junk + 12, 0x86dd);
-    unsigned jl[1] = { 12 + 60 };
-    unsigned char *jm[1];
-    struct dev_vreq *jt = mk_req(1, jl, 0, jm);
-    memcpy(jm[0] + 12, junk, 60);
-    before = g_completed;
-    CHECK(d->ops->enqueue(d, 1, jt) == 0 && g_completed == before + 1);
-    d->ops->shutdown(d);
+    dev_net_fini();
+    CHECK(lkl_dev_net_add() == 0);                                              /* the next BOOT */
+    dev_net_fini();
 }
 
-#if LKL_TARGET_NET_ICMP
-/* The NAT device with the ICMP proxy (LKL_TARGET_NET_ICMP): an echo request to another host reaches lkl_net_icmp_echo, a refused one is counted, the registered sink turns a host reply into an RX frame. */
-static void test_proxy_device(void)
+/* An IPv6 frame: ICMPv6 from `src` to `dst` with a checksum. */
+static unsigned icmp6_frame(u8 *f, const u8 *src, const u8 *dst, const u8 *msg, unsigned n)
 {
-    static const u8 far[4] = { 8, 8, 4, 4 };
-    static u8 ef[14 + 20 + 64];
-    int id = -1;
-    struct lkl_nic_cfg c;
-    unsigned char *m[1];
-    unsigned l1[1], el;
-    int before;
+    u8 ph[40 + 128];
 
-    memset(&g_echo, 0, sizeof(g_echo)); memset(g_refused, 0, sizeof(g_refused));
-    g_sink = NULL; g_sink_ctx = NULL; g_sink_regs = g_sink_unregs = 0;
-    CHECK(lkl_dev_net_add_nat(NULL, &id) == 0 && g_dev != NULL);
-    struct dev_vdev *d = g_dev;
-    CHECK(g_sink != NULL && g_sink_ctx != NULL && g_sink_regs == 1);
-    if (g_sink == NULL)
-        return;                                                                         /* nothing below can run without the sink */
-    lkl_nic_cfg_default(&c, NULL);
-
-    /* the guest pings 8.8.4.4: forwarded to the proxy, the TX buffer completed, no reply frame from the router */
-    el = echo_frame(ef, &c, far, 64, 0x4000, 56, 8);
-    l1[0] = 12 + el;
-    struct dev_vreq *tx = mk_req(1, l1, 0, m);
-    memcpy(m[0] + 12, ef, el);
-    before = g_completed;
-    CHECK(d->ops->enqueue(d, 1, tx) == 0 && g_completed == before + 1);
-    CHECK(g_echo.calls == 1 && !memcmp(g_echo.dst, far, 4) && g_echo.len == 56 && g_echo.icmp[0] == 8 && !memcmp(g_echo.icmp, ef + 34, 56));
-    /* the gateway's own echo stays the router's: answered, not forwarded */
-    el = echo_frame(ef, &c, GW, 64, 0x4000, 56, 8);
-    l1[0] = 12 + el;
-    tx = mk_req(1, l1, 0, m);
-    memcpy(m[0] + 12, ef, el);
-    CHECK(d->ops->enqueue(d, 1, tx) == 0 && g_echo.calls == 1);
-    {                                                                                       /* the router's reply to it waits for a buffer: take it so the FIFO is empty below */
-        unsigned gl[1] = { 12 + 1514 };
-        unsigned char *gm[1];
-        struct dev_vreq *grx = mk_req(1, gl, 1, gm);
-
-        before = g_completed;
-        CHECK(d->ops->enqueue(d, 0, grx) == 0 && g_completed == before + 1 && g_complete_len[(g_completed - 1) % 64] == 12 + 14 + 20 + 56 && gm[0][12 + 14 + 8] == 64);
-    }
-    /* refusals are counted by reason, nothing forwarded */
-    el = echo_frame(ef, &c, far, 1, 0x4000, 56, 8);
-    l1[0] = 12 + el; tx = mk_req(1, l1, 0, m); memcpy(m[0] + 12, ef, el);
-    CHECK(d->ops->enqueue(d, 1, tx) == 0 && g_refused[LKL_NET_ICMP_REFUSE_TTL] == 1);
-    el = echo_frame(ef, &c, (const u8 *)"\x0a\x00\x02\x63", 64, 0x4000, 56, 8);
-    l1[0] = 12 + el; tx = mk_req(1, l1, 0, m); memcpy(m[0] + 12, ef, el);
-    CHECK(d->ops->enqueue(d, 1, tx) == 0 && g_refused[LKL_NET_ICMP_REFUSE_DST] == 1);
-    el = echo_frame(ef, &c, far, 64, 0x2000, 56, 8);
-    l1[0] = 12 + el; tx = mk_req(1, l1, 0, m); memcpy(m[0] + 12, ef, el);
-    CHECK(d->ops->enqueue(d, 1, tx) == 0 && g_refused[LKL_NET_ICMP_REFUSE_FRAG] == 1 && g_echo.calls == 1);
-    /* a UDP/other frame never reaches the proxy */
-    CHECK(g_refused[LKL_NET_ICMP_REFUSE_SIZE] == 0);
-
-    /* the host's reply: the sink queues it, an RX buffer posted before or after receives it */
-    u8 rep[64];
-    memset(rep, 0, sizeof(rep)); w16(rep + 4, 0x4242); w16(rep + 6, 9); w16(rep + 2, csum_ok(rep, 64));
-    unsigned rl[1] = { 12 + 1514 };
-    unsigned char *rm[1];
-    struct dev_vreq *rx = mk_req(1, rl, 1, rm);
-    before = g_completed;
-    CHECK(d->ops->enqueue(d, 0, rx) == 0 && g_completed == before);                         /* held */
-    CHECK(g_sink(g_sink_ctx, far, 51, rep, 64) == 1);
-    CHECK(g_completed == before + 1 && g_complete_req[(g_completed - 1) % 64] == rx && g_complete_len[(g_completed - 1) % 64] == 12 + 14 + 20 + 64);
-    CHECK(rm[0][10] == 1 && !memcmp(rm[0] + 12, CMAC, 6) && rm[0][12 + 14 + 8] == 51 && !memcmp(rm[0] + 12 + 14 + 12, far, 4) && !memcmp(rm[0] + 12 + 34, rep, 64));
-    CHECK(csum_ok(rm[0] + 12 + 14, 20) == 0);
-    before = g_completed;
-    CHECK(g_sink(g_sink_ctx, far, 52, rep, 64) == 1 && g_completed == before);             /* no buffer yet: waits in the FIFO */
-    struct dev_vreq *rx2 = mk_req(1, rl, 1, rm);
-    CHECK(d->ops->enqueue(d, 0, rx2) == 0 && g_completed == before + 1 && rm[0][12 + 14 + 8] == 52);
-    /* the largest reply: a buffer too small is handed back, a full one gets all 1514 bytes */
-    static u8 big[LKL_NIC_ICMP_MAX];
-    memset(big, 0x5a, sizeof(big)); big[0] = 0; big[1] = 0;
-    CHECK(g_sink(g_sink_ctx, far, 60, big, LKL_NIC_ICMP_MAX) == 1);
-    unsigned sl[1] = { 12 + 900 };
-    unsigned char *sm[1];
-    struct dev_vreq *small = mk_req(1, sl, 1, sm);
-    before = g_completed;
-    CHECK(d->ops->enqueue(d, 0, small) == 0 && g_completed == before + 1 && g_complete_len[(g_completed - 1) % 64] == 0);
-    struct dev_vreq *full = mk_req(1, rl, 1, rm);
-    before = g_completed;
-    CHECK(d->ops->enqueue(d, 0, full) == 0 && g_completed == before + 1 && g_complete_len[(g_completed - 1) % 64] == 12 + 14 + 20 + LKL_NIC_ICMP_MAX && rm[0][12 + 14 + 8] == 60);
-    /* FIFO full (8 slots, no buffers): the ninth reply is refused and counted by the device; a malformed one is refused too */
-    int ok = 0;
-    for (int i = 0; i < 12; i++)
-        ok += g_sink(g_sink_ctx, far, 61, rep, 64);
-    CHECK(ok == 8);
-    CHECK(g_sink(g_sink_ctx, far, 61, rep, 7) == 0);
-    /* shutdown withdraws the sink (it must never be called into a released device) */
-    d->ops->shutdown(d);
-    CHECK(g_sink == NULL && g_sink_unregs == 1);
-    CHECK(g_sink_regs == 1);
+    memset(f, 0, 14 + 40 + n);
+    f[0] = f[1] = 0x33; f[5] = 2; memcpy(f + 6, CMAC, 6); w16(f + 12, 0x86dd);
+    f[14] = 0x60; w16(f + 18, n); f[20] = 58; f[21] = 255; memcpy(f + 22, src, 16); memcpy(f + 38, dst, 16);
+    memcpy(f + 54, msg, n);
+    memcpy(ph, src, 16); memcpy(ph + 16, dst, 16); memset(ph + 32, 0, 8); w16(ph + 34, n); ph[39] = 58; memcpy(ph + 40, msg, n);
+    w16(f + 56, csum_ok(ph, 40 + n));
+    return 54 + n;
 }
-#endif
+
+static unsigned csum6_ok(const u8 *f, unsigned len)
+{
+    u8 ph[40 + 400];
+    unsigned n = len - 54;
+
+    memcpy(ph, f + 22, 32); memset(ph + 32, 0, 8); w16(ph + 34, n); ph[39] = 58; memcpy(ph + 40, f + 54, n);
+    return csum_ok(ph, 40 + n);
+}
+
+static void test_ipv6(struct lkl_nic_cfg c)
+{
+    static const u8 self[16] = { 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9 }, routers[16] = { 0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
+    u8 f[256], r[LKL_NIC_MAX_REPLY], rs[8] = { 133 }, ns[24] = { 135 }, group[16];
+    unsigned n = icmp6_frame(f, self, routers, rs, 8), l;
+
+    c.v6_up = 0;
+    CHECK(lkl_nic_handle(&c, f, n, r, sizeof(r)) == 0);                       /* the host has no IPv6: the guest is not told of a router */
+    c.v6_up = 1;
+    l = lkl_nic_handle(&c, f, n, r, sizeof(r));
+    CHECK(l > 54 + 16 && r16(r + 12) == 0x86dd && r[54] == 134 && !memcmp(r + 22, c.gw6_link, 16) && r[21] == 255 && csum6_ok(r, l) == 0);
+    CHECK(r16(r + 60) == LKL_NIC_RA_LIFETIME);
+    memcpy(ns + 8, c.gw6, 16);                                                 /* who has the router's address? */
+    memcpy(group, "\xff\x02\0\0\0\0\0\0\0\0\0\x01\xff", 13); memcpy(group + 13, c.gw6 + 13, 3);
+    n = icmp6_frame(f, self, group, ns, 24);
+    l = lkl_nic_handle(&c, f, n, r, sizeof(r));
+    CHECK(l && r[54] == 136 && !memcmp(r + 62, c.gw6, 16) && !memcmp(r + 38, self, 16) && csum6_ok(r, l) == 0);
+    ns[23] ^= 1;                                                               /* somebody else's: silence, or the guest finds a duplicate */
+    n = icmp6_frame(f, self, group, ns, 24);
+    CHECK(lkl_nic_handle(&c, f, n, r, sizeof(r)) == 0);
+    for (unsigned k = 0; k < n; k++)
+        (void)lkl_nic_handle(&c, f, k, r, sizeof(r));                         /* must not read past k */
+    l = lkl_nic_advertise(&c, 0, r, sizeof(r));
+    CHECK(l && r[54] == 134 && r16(r + 60) == 0 && csum6_ok(r, l) == 0);      /* the host's IPv6 is gone */
+}
 
 int main(void)
 {
@@ -520,9 +448,7 @@ int main(void)
     test_dhcp(&c);
     test_arp_icmp(&c);
     test_device();
-#if LKL_TARGET_NET_ICMP
-    test_proxy_device();
-#endif
+    test_ipv6(c);
     printf("core_net_nic_host: %d checks, %d failures\n", checks, fails);
     return fails != 0;
 }

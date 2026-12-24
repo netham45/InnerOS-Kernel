@@ -43,7 +43,7 @@ def test_condition():
         root = Path(tmp)
         entry = root / 'core/entry/probe.c'
         entry.parent.mkdir(parents=True)
-        entry.write_text('#if LKL_TARGET_NET_ICMP\n#endif\n#if defined(LKL_TARGET_PS5)\n#endif\n')
+        entry.write_text('#if LKL_TARGET_USBIP\n#endif\n#if defined(LKL_TARGET_PS5)\n#endif\n')
         check(list(target_tests(root)) == [
             'core/entry/probe.c:3: target test in a portable directory: #if defined(LKL_TARGET_PS5)',
         ], 'portable entry allows feature gates but rejects target identity')

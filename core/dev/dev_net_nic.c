@@ -1,11 +1,14 @@
 /* dev_net_nic.c - see dev_net_nic.h. */
 #include "dev_net_nic.h"
+#include "lkl_net.h"
 
 #define ETH_LEN 14
 #define ETH_ARP 0x0806
 #define ETH_IP4 0x0800
 #define IP_UDP 17
 #define IP_ICMP 1
+#define ETH_IP6 0x86dd
+#define IP_ICMP6 58
 #define DHCP_FIXED 236          /* op .. file */
 #define DHCP_COOKIE 0x63825363u
 
@@ -47,6 +50,12 @@ void lkl_nic_cfg_default(struct lkl_nic_cfg *c, const lkl_u8 *guest_ip)
     c->dns[1][0] = 8; c->dns[1][1] = 8; c->dns[1][2] = 8; c->dns[1][3] = 8;
     cp(c->gw_mac, mac, 6);
     c->lease_s = 86400;
+    c->net6[0] = 0xfd; c->net6[1] = 0x4c; c->net6[2] = 0x4b; c->net6[3] = 0x4c; c->net6[7] = 2;
+    cp(c->gw6, c->net6, 16);
+    c->gw6[15] = 2;
+    c->gw6_link[0] = 0xfe; c->gw6_link[1] = 0x80;
+    c->gw6_link[8] = mac[0] ^ 2; c->gw6_link[9] = mac[1]; c->gw6_link[10] = mac[2]; c->gw6_link[11] = 0xff;
+    c->gw6_link[12] = 0xfe; c->gw6_link[13] = mac[3]; c->gw6_link[14] = mac[4]; c->gw6_link[15] = mac[5];
 }
 
 /* ---- ARP ---- */
@@ -57,14 +66,15 @@ static lkl_u32 arp_reply(const struct lkl_nic_cfg *c, const lkl_u8 *f, lkl_u32 l
 
     if (len < ETH_LEN + 28 || rd16(a) != 1 || rd16(a + 2) != ETH_IP4 || a[4] != 6 || a[5] != 4 || rd16(a + 6) != 1)
         return 0;
-    if (!eq(a + 24, c->gw_ip, 4))
+    if (!eq(a + 24, c->gw_ip, 4) &&
+        !(c->loopback_arp && eq(a + 24, c->gw_ip, 3) && (a[27] == LKL_NET_LOOPBACK4_HOST || a[27] == LKL_NET_LOOPBACK6_HOST)))
         return 0;                       /* only the gateway answers: the guest's own address (probes, announcements) must stay unanswered */
     cp(out, a + 8, 6);                  /* dst = requester */
     cp(out + 6, c->gw_mac, 6);
     wr16(out + 12, ETH_ARP);
     wr16(out + 14, 1); wr16(out + 16, ETH_IP4); out[18] = 6; out[19] = 4; wr16(out + 20, 2);
     cp(out + 22, c->gw_mac, 6);
-    cp(out + 28, c->gw_ip, 4);
+    cp(out + 28, a + 24, 4);
     cp(out + 32, a + 8, 6);
     cp(out + 38, a + 14, 4);
     return ETH_LEN + 28;
@@ -111,9 +121,80 @@ static lkl_u32 icmp_reply(const struct lkl_nic_cfg *c, const lkl_u8 *f, lkl_u32 
     return off + n;
 }
 
-/* ---- ICMP echo proxy (see dev_net_nic.h) ---- */
+/* ---- IPv6: neighbour discovery and router advertisements ---- */
 
-/* An address the proxy refuses to send to the host: 0/8, loopback, anything inside the guest's subnet (the guest itself, the gateway answers for itself), multicast and class E (which includes the limited broadcast). */
+static const lkl_u8 all_nodes[16] = { [0] = 0xff, [1] = 0x02, [15] = 1 };
+
+/* Ethernet + IPv6 header and checksum around the n-byte ICMPv6 message already at out + 54. */
+static lkl_u32 icmp6_frame(const struct lkl_nic_cfg *c, const lkl_u8 *dst_mac, const lkl_u8 *src, const lkl_u8 *dst, lkl_u32 n, lkl_u8 *out)
+{
+    lkl_u8 *ip = out + ETH_LEN, *m = ip + 40;
+
+    cp(out, dst_mac, 6);
+    cp(out + 6, c->gw_mac, 6);
+    wr16(out + 12, ETH_IP6);
+    zero(ip, 8);
+    ip[0] = 0x60;
+    wr16(ip + 4, n);
+    ip[6] = IP_ICMP6;
+    ip[7] = 255;
+    cp(ip + 8, src, 16);
+    cp(ip + 24, dst, 16);
+    wr16(m + 2, 0);
+    wr16(m + 2, (~csum(m, n, csum(ip + 8, 32, n + IP_ICMP6))) & 0xffff);
+    return ETH_LEN + 40 + n;
+}
+
+lkl_u32 lkl_nic_advertise(const struct lkl_nic_cfg *c, lkl_u32 lifetime, lkl_u8 *out, lkl_u32 cap)
+{
+    static const lkl_u8 mac[6] = { 0x33, 0x33, 0, 0, 0, 1 };
+    lkl_u8 *m = out + ETH_LEN + 40;
+
+    if (cap < ETH_LEN + 40 + 56)
+        return 0;
+    zero(m, 56);
+    m[0] = 134;                         /* router advertisement */
+    m[4] = 64;                          /* hop limit; no DHCPv6 */
+    wr16(m + 6, lifetime);
+    m[16] = 1; m[17] = 1;               /* source link-layer address */
+    cp(m + 18, c->gw_mac, 6);
+    m[24] = 3; m[25] = 4; m[26] = 64; m[27] = 0xc0;     /* prefix: on-link, addresses may be made from it */
+    wr32(m + 28, lifetime);
+    wr32(m + 32, lifetime);
+    cp(m + 40, c->net6, 16);
+    return icmp6_frame(c, mac, c->gw6_link, all_nodes, 56, out);
+}
+
+static lkl_u32 icmp6_reply(const struct lkl_nic_cfg *c, const lkl_u8 *f, lkl_u32 len, lkl_u8 *out, lkl_u32 cap)
+{
+    const lkl_u8 *ip = f + ETH_LEN, *m = ip + 40;
+    lkl_u32 n = rd16(ip + 4);
+    lkl_u8 *r = out + ETH_LEN + 40;
+
+    if (!c->v6_up || n < 8 || n > len - ETH_LEN - 40 || m[1] != 0)
+        return 0;
+    if (m[0] == 133)
+        return lkl_nic_advertise(c, LKL_NIC_RA_LIFETIME, out, cap);
+    if (m[0] == 135 && n >= 24 && !is_zero(ip + 8, 16) && (eq(m + 8, c->gw6, 16) || eq(m + 8, c->gw6_link, 16))) {
+        zero(r, 32);
+        r[0] = 136;
+        r[4] = 0xe0;                    /* a router, asked for, override */
+        cp(r + 8, m + 8, 16);
+        r[24] = 2; r[25] = 1;
+        cp(r + 26, c->gw_mac, 6);
+        return icmp6_frame(c, f + 6, m + 8, ip + 8, 32, out);
+    }
+    if (m[0] == 128 && (eq(ip + 24, c->gw6, 16) || eq(ip + 24, c->gw6_link, 16)) && ETH_LEN + 40 + n <= cap) {
+        cp(r, m, n);
+        r[0] = 129;                     /* echo reply */
+        return icmp6_frame(c, f + 6, ip + 24, ip + 8, n, out);
+    }
+    return 0;
+}
+
+/* ---- ICMP echo to other hosts (see dev_net_nic.h) ---- */
+
+/* An address no echo is sent to: 0/8, loopback, anything inside the guest's subnet (the guest itself, the gateway answers for itself), multicast and class E (which includes the limited broadcast). */
 static int fwd_refused_dst(const struct lkl_nic_cfg *c, const lkl_u8 *d)
 {
     lkl_u32 i;
@@ -297,5 +378,7 @@ lkl_u32 lkl_nic_handle(const struct lkl_nic_cfg *c, const lkl_u8 *f, lkl_u32 len
         if (ip[9] == IP_ICMP)
             return icmp_reply(c, f, len, out, cap);
     }
+    if (type == ETH_IP6 && len >= ETH_LEN + 48 && (f[ETH_LEN] >> 4) == 6 && f[ETH_LEN + 6] == IP_ICMP6)
+        return icmp6_reply(c, f, len, out, cap);
     return 0;
 }

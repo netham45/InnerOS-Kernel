@@ -90,7 +90,7 @@ CORE_SOURCES += core/mm/mm_proj.c core/mm/mm_selftest.c core/mm/pgown.c
 CORE_SOURCES += core/proc/proc_core.c core/proc/proc_start.c core/proc/proc_exit.c \
 	core/proc/proc_spawn.c core/proc/proc_umh.c core/proc/proc_xstate.c core/proc/proc_thread.c \
 	core/proc/proc_fork.c core/proc/proc_exec.c
-CORE_SOURCES += core/net/net_xlate.c core/net/net_sock.c core/net/net_selftest.c
+CORE_SOURCES += core/net/net_xlate.c core/net/net_nat.c
 CORE_SOURCES += core/frame/frame.c core/console/console.c
 CORE_SOURCES += core/bridge/bridge.c core/bridge/window.c
 CORE_SOURCES += core/dev/dev_usbip.c

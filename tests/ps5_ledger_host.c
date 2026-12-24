@@ -42,7 +42,7 @@ void lkl_dev_stats(struct lkl_dev_stats *o)
 void lkl_net_stats(struct lkl_net_stats *o)
 {
     memset(o, 0, sizeof(*o));
-    o->created = o->errors = fill();
+    o->created = fill();
     o->sockets_live = maxed ? 0xffffffffu : 7;
 }
 void lkl_vec_stats_get(struct lkl_vec_stats *o)

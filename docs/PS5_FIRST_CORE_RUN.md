@@ -303,13 +303,10 @@ Last stdout line: `rearm: ok blob=<sha8> prepared=1 label=<l>` / `rearm: FAIL <r
 `--check` is a read-only precheck (`rearm: check ok idle=1 resident-loader=1` = the console is at the idle baseline with exactly the resident loader).  The launcher / system host calls it
 after every app exit and before the next app's attach; a BOOT that still hits the `BOOT refused` ring line means the re-arm did not run.
 
-## Guest networking (2026-11-21, Ps5Core; host-tested `tests/core_net_nic_host.py`, console proof pending)
+## Guest networking
 
-How the FreeBSD tiers do it: BOOT `netdev=1` registers a virtio-net **discard** NIC (`lkl_dev_net_add_discard`, TX dropped, RX never delivers) and plugs the host-socket passthrough (`core/net/net_sock.c`): every guest AF_INET/AF_INET6 stream and datagram socket is a host socket (kern_socket/connectat/sendit/soreceive in the kproc `lkl`), so TCP/UDP/DNS never touch the NIC; the guest is configured statically from the cloud-init seed (`scripts/ubuntu-image-seed.py`: eth0 address, nameserver 1.1.1.1).  A stock distro that wants DHCP (NetworkManager on the Plasma image) therefore never got an address, a route or a resolver on the PS5 (apt: `Temporary failure resolving`).
-
-PS5 (`LKL_TARGET_NET_NAT 1`, `core/include/lkl_target.h`): the NIC is `lkl_dev_net_add_nat` (core/dev/dev_net.c) with a virtual router behind it (`core/dev/dev_net_nic.c`, pure functions): **DHCP** DISCOVER/REQUEST/INFORM -> OFFER/ACK/NAK (lease of the BOOT `netdev_ipv4`, default 10.0.2.15/24, router and server id 10.0.2.2, DNS 1.1.1.1 + 8.8.8.8, lease 86400 s, MTU 1500), **ARP** for the gateway (52:55:0a:00:02:02; probes of the guest's own address stay unanswered), **ICMP echo** to the gateway.  The queues are asynchronous like virtio-input's: RX buffers the guest posts are held until a reply exists, replies wait in an 8-slot FIFO for a buffer, a too-small buffer is handed back, a driver reset forgets held buffers.  FreeBSD keeps the discard NIC (constant 0).  Stock NetworkManager/systemd-networkd/dhclient then configure eth0 with no distro change; resolved gets 1.1.1.1/8.8.8.8 from the lease and its UDP/TCP queries leave through host sockets.
-
-Requirements on the session: BOOT `netdev = 1` and `netdev_ipv4 = 10.0.2.15` (WineVenus's installer); no forwards needed.  Evidence class: host-proven (frames, queue protocol, ASAN/UBSAN) + FreeBSD-tier proven socket passthrough; **the passthrough itself has never run on the PS5** (only netprobe's socketpair/SCM_RIGHTS/upcall steps): the first `netdev=1` console run is exploratory (watch the ring for `lkl-net` kthread/`net_init` failures, `ps5: fdnet ... refused`).
+BOOT `netdev = 1` and `netdev_ipv4 = 10.0.2.15`: a virtio-net card with the core as its router (`docs/KERNEL_LKL_KPI.md`, "Guest networking").  A stock distribution's network manager gets its
+address, route and resolvers by DHCP.
 
 ## Crash analysis: BOOT on a half-finalized core (2026-11-21, g24 m3bj re-arm + recovery battery; Ps5Core)
 

@@ -1,287 +1,162 @@
-/* Virtio-net link with a virtual router for DHCP, gateway ARP and ICMP.
- * Guest stream/datagram sockets use the separate host-socket bridge. */
+/*
+ * dev_net.c - the guest's virtio-net card.  Behind it is the router of core/net/net_nat.c: a transmitted frame goes to one of its threads, which gives the
+ * request back when it is done with it, and frames for the guest are written into the buffers the guest has posted (net_nat.h).
+ *
+ * The card takes unfinished checksums and segments up to 64 KiB in both directions and spreads a received frame over as many buffers as it needs, so a
+ * bulk transfer costs one frame, one copy and one checksum-free pass per 64 KiB.  The driver must take those features: the router never computes a
+ * checksum for a TCP segment or a datagram.
+ */
 #include "dev_internal.h"
-#include "dev_net_nic.h"
-#include "lkl_ft.h"
-#include "lkl_target.h"
-#if LKL_TARGET_NET_ICMP
-#include "lkl_net.h"
-#endif
+#include "net_nat.h"
 
-#define VIRTIO_NET_F_MAC   5
+#define NET_F_CSUM         (1ull << 0)
+#define NET_F_GUEST_CSUM   (1ull << 1)
+#define NET_F_MAC          (1ull << 5)
+#define NET_F_GUEST_TSO4   (1ull << 7)
+#define NET_F_GUEST_TSO6   (1ull << 8)
+#define NET_F_HOST_TSO4    (1ull << 11)
+#define NET_F_HOST_TSO6    (1ull << 12)
+#define NET_F_MRG_RXBUF    (1ull << 15)
+#define NET_F_NEEDED       (NET_F_CSUM | NET_F_GUEST_CSUM | NET_F_GUEST_TSO4 | NET_F_GUEST_TSO6 | NET_F_MRG_RXBUF)
 #define NET_CONFIG_LEN     12           /* mac[6], status, max_virtqueue_pairs, mtu */
 #define NET_QUEUE_RX       0
 #define NET_QUEUE_TX       1
-#define NET_HDR_LEN        12           /* struct virtio_net_hdr_mrg_rxbuf (VERSION_1) */
+#define NET_QUEUE_SIZE     256
+#define NET_MAX_CHAIN      64           /* descriptors of one transmitted frame: Linux uses at most 19 */
 
-#define NET_RX_FIFO     8u              /* reply frames waiting for a guest RX buffer */
-#define NET_FRAME_MAX   2048u           /* the largest guest frame this device reads (virtio_net_hdr + 1514 + slack) */
-
-struct dev_net {
+static struct dev_net {
     struct dev_vdev dev;
     u8 config[NET_CONFIG_LEN];
-    struct dev_net *next_net;
-    /* Guest RX buffers held until a reply frame is available. */
-    void *lock;                         /* lkl_host_hlock: held list, FIFO, flags */
-    struct dev_vreq *held_head, *held_tail;
-    u8 fifo[NET_RX_FIFO][LKL_NIC_MAX_FRAME];
-    u16 fifo_len[NET_RX_FIFO];
-    u32 rd, wr;                         /* indices count up */
-    int draining, stopping;
-    struct lkl_nic_cfg cfg;
-    u64 replies, reply_drops;
-};
-
-static struct dev_net *net_list;
+    void *lock;                         /* lkl_host_hlock: the posted receive buffers */
+    struct dev_vreq *posted;
+    u32 room;                           /* bytes in them */
+    u32 held;                           /* receive buffers the router is filling */
+} *net;
 
 static int
 net_check_features(struct dev_vdev *dev)
 {
-    return (dev->driver_features & ~dev->device_features) == 0 ? 0 : -LKL_EINVAL;
-}
-
-/* One reply frame (no virtio_net_hdr) into a held RX buffer chain: the 12-byte header (num_buffers 1) then the frame, scattered over the writable descriptors. */
-static int
-net_rx_deliver(struct dev_net *n, struct dev_vreq *req, const u8 *frame, u32 flen)
-{
-    u8 hdr[NET_HDR_LEN];
-    u32 i, done = 0, total = NET_HDR_LEN + flen, off;
-
-    dev_memset(hdr, 0, sizeof(hdr));
-    hdr[10] = 1;                        /* num_buffers (le16) */
-    for (i = 0, off = 0; i < req->buf_count && i < DEV_VIRTIO_REQ_MAX_BUFS && done < total; i++) {
-        u32 take, k;
-
-        if (!req->buf_write[i])
-            continue;
-        take = req->buf[i].iov_len;
-        if (take > total - done)
-            take = total - done;
-        for (k = 0; k < take; k++, off++) {
-            u8 b = off < NET_HDR_LEN ? hdr[off] : frame[off - NET_HDR_LEN];
-
-            ((volatile u8 *)req->buf[i].iov_base)[k] = b;
-        }
-        done += take;
-    }
-    if (!lkl_host_is_dead())
-        dev_virtio_req_complete(req, done == total ? total : 0);
-    if (done == total)
-        __atomic_add_fetch(&n->replies, 1, __ATOMIC_RELAXED);
-    return done == total;
-}
-
-static void
-net_drain(struct dev_net *n)
-{
-    lkl_host_hlock_lock(n->lock);
-    if (n->draining || n->stopping) {
-        lkl_host_hlock_unlock(n->lock);
-        return;
-    }
-    n->draining = 1;
-    for (;;) {
-        struct dev_vreq *req;
-        u32 flen, slot;
-
-        if (n->held_head == NULL || n->rd == n->wr || n->stopping) {
-            n->draining = 0;
-            lkl_host_hlock_unlock(n->lock);
-            return;
-        }
-        req = n->held_head;
-        n->held_head = req->next;
-        if (n->held_head == NULL)
-            n->held_tail = NULL;
-        req->next = NULL;
-        slot = n->rd % NET_RX_FIFO;
-        flen = n->fifo_len[slot];
-        lkl_host_hlock_unlock(n->lock);                 /* the slot stays ours until rd moves: net_queue_reply only fills slots wr - rd < NET_RX_FIFO, and one drainer runs at a time (draining) */
-        {
-            lkl_u64 ft0 = lkl_ft_tsc();
-            int ft_ok = net_rx_deliver(n, req, n->fifo[slot], flen);
-
-            LKL_FT_END("net.rx", ft0);              /* function timers: a reply frame copied into a held guest buffer + used ring + interrupt */
-            if (ft_ok) {
-                lkl_host_hlock_lock(n->lock);
-                n->rd++;                    /* consumed only now: a buffer too small for the frame is handed back and the frame retried with the next one */
-            } else {
-                lkl_host_hlock_lock(n->lock);
-            }
-        }
-    }
-}
-
-static void
-net_queue_reply(struct dev_net *n, const u8 *frame, u32 flen)
-{
-    lkl_host_hlock_lock(n->lock);
-    if (n->stopping || n->wr - n->rd >= NET_RX_FIFO) {
-        n->reply_drops++;
-        lkl_host_hlock_unlock(n->lock);
-        return;
-    }
-    dev_memcpy(n->fifo[n->wr % NET_RX_FIFO], frame, flen);
-    n->fifo_len[n->wr % NET_RX_FIFO] = (u16)flen;
-    n->wr++;
-    lkl_host_hlock_unlock(n->lock);
-    net_drain(n);
-}
-
-#if LKL_TARGET_NET_ICMP
-/* The ICMP proxy's sink (core/net/net_icmp.inc, on the lkl-net thread): a host's echo reply becomes an Ethernet frame built straight into the next RX FIFO slot (no stack copy) and is delivered
- * like any router reply.  1 = queued, 0 = dropped (FIFO full, shutting down, a message the builder refuses). */
-static int
-net_icmp_sink(void *ctx, const lkl_u8 src[4], lkl_u8 ttl, const lkl_u8 *icmp, lkl_u32 len)
-{
-    struct dev_net *n = ctx;
-    u32 flen;
-
-    lkl_host_hlock_lock(n->lock);
-    if (n->stopping || n->wr - n->rd >= NET_RX_FIFO) {
-        n->reply_drops++;
-        lkl_host_hlock_unlock(n->lock);
-        return 0;
-    }
-    flen = lkl_nic_icmp_frame(&n->cfg, n->config, src, ttl, icmp, len, n->fifo[n->wr % NET_RX_FIFO], LKL_NIC_MAX_FRAME);
-    if (flen == 0) {
-        lkl_host_hlock_unlock(n->lock);
-        return 0;
-    }
-    n->fifo_len[n->wr % NET_RX_FIFO] = (u16)flen;
-    n->wr++;
-    lkl_host_hlock_unlock(n->lock);
-    net_drain(n);
-    return 1;
-}
-
-/* An echo request the router does not answer itself: forward it to the host or count why not. */
-static void
-net_icmp_forward(struct dev_net *n, const u8 *frame, u32 len)
-{
-    struct lkl_nic_echo e;
-
-    switch (lkl_nic_icmp_classify(&n->cfg, frame, len, &e)) {
-    case LKL_NIC_ECHO_FORWARD:     (void)lkl_net_icmp_echo(e.dst, e.icmp, e.icmp_len); break;
-    case LKL_NIC_ECHO_REFUSE_DST:  lkl_net_icmp_refused(LKL_NET_ICMP_REFUSE_DST); break;
-    case LKL_NIC_ECHO_REFUSE_FRAG: lkl_net_icmp_refused(LKL_NET_ICMP_REFUSE_FRAG); break;
-    case LKL_NIC_ECHO_REFUSE_TTL:  lkl_net_icmp_refused(LKL_NET_ICMP_REFUSE_TTL); break;
-    case LKL_NIC_ECHO_REFUSE_SIZE: lkl_net_icmp_refused(LKL_NET_ICMP_REFUSE_SIZE); break;
-    default:                       break;
-    }
-}
-#endif
-
-/* A transmitted chain (virtio_net_hdr + Ethernet frame over the device-readable descriptors) -> the router's reply, if any. */
-static void
-net_nat_tx(struct dev_net *n, struct dev_vreq *req)
-{
-    u8 buf[NET_FRAME_MAX];
-    u8 reply[LKL_NIC_MAX_REPLY];
-    u32 i, got = 0, flen;
-
-    for (i = 0; i < req->buf_count && i < DEV_VIRTIO_REQ_MAX_BUFS; i++) {
-        u32 take = req->buf[i].iov_len;
-
-        if (req->buf_write[i])
-            continue;
-        if (take > NET_FRAME_MAX - got)
-            return;                     /* larger than the MTU allows: not ours to answer */
-        dev_memcpy(buf + got, req->buf[i].iov_base, take);
-        got += take;
-    }
-    if (got <= NET_HDR_LEN)
-        return;
-    flen = lkl_nic_handle(&n->cfg, buf + NET_HDR_LEN, got - NET_HDR_LEN, reply, sizeof(reply));
-    if (flen != 0)
-        net_queue_reply(n, reply, flen);
-#if LKL_TARGET_NET_ICMP
-    else
-        net_icmp_forward(n, buf + NET_HDR_LEN, got - NET_HDR_LEN);
-#endif
-}
-
-static int
-net_nat_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
-{
-    struct dev_net *n = (struct dev_net *)dev;
-
-    if (q == NET_QUEUE_TX) {
-        lkl_u64 ft0 = lkl_ft_tsc();
-
-        if (req->total_len > NET_HDR_LEN) {
-            DEV_ATOMIC_ADD(&dev_stats.net_tx_packets, 1);
-            DEV_ATOMIC_ADD(&dev_stats.net_tx_bytes, req->total_len - NET_HDR_LEN);
-        }
-        net_nat_tx(n, req);
-        dev_virtio_req_complete(req, 0);
-        LKL_FT_END("net.tx", ft0);      /* function timers: a transmitted frame handled by the virtual router + completion */
-        return 0;
-    }
-    lkl_host_hlock_lock(n->lock);
-    req->next = NULL;
-    if (n->held_tail != NULL)
-        n->held_tail->next = req;
-    else
-        n->held_head = req;
-    n->held_tail = req;
-    lkl_host_hlock_unlock(n->lock);
-    net_drain(n);
+    if ((dev->driver_features & ~dev->device_features) != 0 || (dev->driver_features & NET_F_NEEDED) != NET_F_NEEDED)
+        return -LKL_EINVAL;
     return 0;
 }
 
-static void
-net_nat_reset(struct dev_vdev *dev)
+const lkl_u8 *
+dev_net_mac(void)
 {
-    struct dev_net *n = (struct dev_net *)dev;
+    return net->config;
+}
 
-    lkl_host_hlock_lock(n->lock);
-    n->held_head = n->held_tail = NULL; /* the driver's queue starts again: those buffers are void; waiting replies stay (a DHCP answer survives the driver's reset) */
-    lkl_host_hlock_unlock(n->lock);
+int
+dev_net_rx_have(lkl_u32 bytes)
+{
+    return DEV_ATOMIC_LOAD(&net->room) >= bytes;
+}
+
+int
+dev_net_rx_get(struct nat_rx *rx, lkl_u32 bytes)
+{
+    u32 got = 0;
+
+    rx->n = 0;
+    lkl_host_hlock_lock(net->lock);
+    if (net->room >= bytes)
+        while (got < bytes && rx->n < NAT_RX_BUFS && net->posted != NULL) {
+            struct dev_vreq *req = net->posted;
+
+            net->posted = req->next;
+            rx->req[rx->n++] = req;
+            got += req->total_len;
+        }
+    if (got < bytes) {                  /* too few, or too small to hold the frame in NAT_RX_BUFS of them */
+        while (rx->n != 0) {
+            struct dev_vreq *req = rx->req[--rx->n];
+
+            req->next = net->posted;
+            net->posted = req;
+        }
+    } else {
+        DEV_ATOMIC_STORE(&net->room, net->room - got);
+        DEV_ATOMIC_ADD(&net->held, 1);
+    }
+    lkl_host_hlock_unlock(net->lock);
+    return rx->n != 0;
+}
+
+void
+dev_net_rx_put(struct nat_rx *rx, lkl_u32 bytes)
+{
+    dev_virtio_req_complete_all(rx->req, rx->n, bytes);
+    DEV_ATOMIC_SUB(&net->held, 1);
+    if (net->dev.status == 0)
+        lkl_host_wake(&net->held);
+}
+
+void
+dev_net_tx_done(struct dev_vreq *req)
+{
+    dev_virtio_req_complete(req, 0);
+}
+
+static int
+net_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
+{
+    (void)dev;
+    if (q == NET_QUEUE_TX) {
+        DEV_ATOMIC_ADD(&dev_stats.net_tx_packets, 1);
+        DEV_ATOMIC_ADD(&dev_stats.net_tx_bytes, req->total_len > NAT_VNET_HDR ? req->total_len - NAT_VNET_HDR : 0);
+        lkl_nat_tx(req);
+        return 0;
+    }
+    lkl_host_hlock_lock(net->lock);
+    req->next = net->posted;
+    net->posted = req;
+    DEV_ATOMIC_STORE(&net->room, net->room + req->total_len);
+    lkl_host_hlock_unlock(net->lock);
+    lkl_nat_rx_ready();
+    return 0;
+}
+
+/* The driver starts over: its buffers are void.  The router's threads may be writing into some; they are done within one copy. */
+static void
+net_reset(struct dev_vdev *dev)
+{
+    u32 held;
+
+    dev->status = 0;
+    lkl_host_hlock_lock(net->lock);
+    net->posted = NULL;
+    DEV_ATOMIC_STORE(&net->room, 0);
+    lkl_host_hlock_unlock(net->lock);
+    while ((held = DEV_ATOMIC_LOAD(&net->held)) != 0)
+        (void)lkl_host_wait_ms_teardown(&net->held, held, 1);
+    lkl_nat_reset();
 }
 
 static void
-net_nat_shutdown(struct dev_vdev *dev)
+net_release(struct dev_vdev *dev)
 {
     struct dev_net *n = (struct dev_net *)dev;
 
-    lkl_host_hlock_lock(n->lock);
-    n->stopping = 1;
-    n->held_head = n->held_tail = NULL;
-    lkl_host_hlock_unlock(n->lock);
-#if LKL_TARGET_NET_ICMP
-    lkl_net_icmp_sink((lkl_net_icmp_sink_fn)0, n);     /* waits until the lkl-net thread is out of net_icmp_sink */
-#endif
-}
-
-static void
-net_nat_release(struct dev_vdev *dev)
-{
-    struct dev_net *n = (struct dev_net *)dev;
-
-#if LKL_TARGET_NET_ICMP
-    lkl_net_icmp_sink((lkl_net_icmp_sink_fn)0, n);
-#endif
     if (n->lock != NULL)
         lkl_host_hlock_free(n->lock);
     dev_free(n);
 }
 
-static const struct dev_vdev_ops net_nat_ops = {
+static const struct dev_vdev_ops net_ops = {
     .check_features = net_check_features,
-    .enqueue = net_nat_enqueue,
-    .shutdown = net_nat_shutdown,
-    .reset = net_nat_reset,
+    .enqueue = net_enqueue,
+    .reset = net_reset,
 };
 
-/* `guest_ipv4` may be NULL to lease the default address. */
 int
-lkl_dev_net_add_nat(const lkl_u8 *guest_ipv4, int *id_out)
+lkl_dev_net_add(void)
 {
+    static const u8 mac[6] = { 0x02, 0x4c, 0x4b, 0x4c, 0x00, 0x01 };
     struct dev_net *n;
     int err;
 
-    if (dev_ki == NULL)
+    if (dev_ki == NULL || net != NULL)
         return LKL_EINVAL;
     n = dev_alloc(sizeof(*n));
     if (n == NULL)
@@ -291,39 +166,32 @@ lkl_dev_net_add_nat(const lkl_u8 *guest_ipv4, int *id_out)
         dev_free(n);
         return LKL_ENOMEM;
     }
-    lkl_nic_cfg_default(&n->cfg, guest_ipv4);
     n->dev.device_id = DEV_VIRTIO_ID_NET;
-    n->dev.device_features = 1ull << VIRTIO_NET_F_MAC;
+    n->dev.device_features = NET_F_NEEDED | NET_F_MAC | NET_F_HOST_TSO4 | NET_F_HOST_TSO6 | 1ull << DEV_VIRTIO_F_INDIRECT_DESC;
     n->dev.config_data = n->config;
     n->dev.config_len = NET_CONFIG_LEN;
-    n->dev.ops = &net_nat_ops;
+    n->dev.ops = &net_ops;
     n->dev.async = 1;
-    n->dev.release = net_nat_release;
-    n->config[0] = 0x02;
-    n->config[1] = 0x4c; n->config[2] = 0x4b; n->config[3] = 0x4c;
-    n->config[4] = 0x00; n->config[5] = 0x01;
-    err = dev_virtio_setup(&n->dev, 2, 128);
+    n->dev.bufs_lazy = 1;
+    n->dev.max_chain = NET_MAX_CHAIN;
+    n->dev.release = net_release;
+    dev_memcpy(n->config, mac, sizeof(mac));
+    err = dev_virtio_setup(&n->dev, 2, NET_QUEUE_SIZE);
     if (err != 0) {
-        net_nat_release(&n->dev);
+        net_release(&n->dev);
         return err;
     }
-    n->next_net = net_list;
-    net_list = n;
-    if (id_out != NULL)
-        *id_out = (int)n->dev.mmio_id;
-#if LKL_TARGET_NET_ICMP
-    lkl_net_icmp_sink(net_icmp_sink, n);
-#endif
+    net = n;
     return 0;
 }
 
+/* The router's threads are gone (lkl_net_fini). */
 void
 dev_net_fini(void)
 {
-    struct dev_net *n;
+    struct dev_net *n = net;
 
-    while ((n = net_list) != NULL) {
-        net_list = n->next_net;
+    net = NULL;
+    if (n != NULL)
         dev_virtio_cleanup(&n->dev);
-    }
 }

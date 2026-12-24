@@ -23,7 +23,6 @@
 #include "lkl_core_test_abi.h"
 #include "lkl_bridge_abi.h"
 #include "lkl_host_selftest.h"
-#include "lkl_net_selftest.h"
 #include "lkl_mm_selftest.h"
 #include <sys/wait.h>
 #include <setjmp.h>
@@ -41,7 +40,7 @@ static volatile sig_atomic_t stopping;
 static void usage(void)
 {
     fprintf(stderr, "usage: lklctl {init|state|status|halt|reset|k0}\n"
-        "       lklctl boot [--iso INSTALLER.iso] [--ram-mib N [--ram-min-mib M]] [--ncpus N] [--cmdline TEXT] [--init PATH] [--init-arg A]... [--init-env K=V]... [--mount-root [--early-mounts]] [--root-disk N] [--root-part N] [--root-opts DATA] [--root-fstype T] [--mount DISK:FSTYPE:/DIR[:ro,nosuid,nodev,noexec,mkdir,part=N]]... [--xmount \"FLAGS|SOURCE|FSTYPE|/PATH[|OPTIONS]\"]... [--newroot /DIR] [--disk-ro IMAGE] [--disk-rw IMAGE] [--netdev [--net-address A.B.C.D]] [--gpu DIR NAME [--gpu-contexts N] [--gpu-region-mib N] [--gpu-require-server] [--gpu-virgl] [--gpu-scanout WxH[@HZ] [--gpu-scanout-crc] [--gpu-display DIR NAME]]] [--snd DIR NAME [--snd-require-server]] [--no-oracle] [--perf] [--one-host-cpu[=N]] [--trace] [--alloc-audit] [--fastcall] [--fastfutex] [--fastident] [--lease-watchdog-ms N]\n"
+        "       lklctl boot [--iso INSTALLER.iso] [--ram-mib N [--ram-min-mib M]] [--ncpus N] [--cmdline TEXT] [--init PATH] [--init-arg A]... [--init-env K=V]... [--mount-root [--early-mounts]] [--root-disk N] [--root-part N] [--root-opts DATA] [--root-fstype T] [--mount DISK:FSTYPE:/DIR[:ro,nosuid,nodev,noexec,mkdir,part=N]]... [--xmount \"FLAGS|SOURCE|FSTYPE|/PATH[|OPTIONS]\"]... [--newroot /DIR] [--disk-ro IMAGE] [--disk-rw IMAGE] [--netdev [--net-address A.B.C.D] [--merge-loopback]] [--gpu DIR NAME [--gpu-contexts N] [--gpu-region-mib N] [--gpu-require-server] [--gpu-virgl] [--gpu-scanout WxH[@HZ] [--gpu-scanout-crc] [--gpu-display DIR NAME]]] [--snd DIR NAME [--snd-require-server]] [--no-oracle] [--perf] [--one-host-cpu[=N]] [--trace] [--alloc-audit] [--fastcall] [--fastfutex] [--fastident] [--lease-watchdog-ms N]\n"
         "       --disk-swap and --disk-grow flag the preceding disk; swap needs a writable dedicated disk, and grow needs a writable ext4 root disk.\n"
         "       --disk-stripe-set SIZE/STRIPE@P0|...|PN appends one host-only stripe set to the preceding --disk-rw disk; P0 must match that disk for the first set.\n"
         "       --no-fastfutex disables the private futex-wake fast path on SMP cores.\n"
@@ -65,7 +64,6 @@ static void usage(void)
         "       lklctl test-prof {start|stop|dump}     (test blobs: the lkl_prof event ring of core/include/lkl_prof.h)\n"
         "       lklctl test-lease HOLD_MS [BUDGET_MS [SPIN_KIND]] (test blobs: sleep holding the CPU lease; set the ctl lease budget; SPIN_KIND 1-4 spins instead: 1 plain 2 irq 3 inhibit 4 critical)\n"
         "       lklctl test-hostops [--no-dead]\n"
-        "       lklctl test-net\n"
         "       lklctl test-mm\n"
         "       lklctl rfb --port N [--png FILE] [--wav FILE] [--guest PATH] [--timeout SECONDS]\n");
     exit(2);
@@ -303,7 +301,10 @@ static int boot(int argc, char **argv)
             goto out;
         }
 #endif
-        if (!strcmp(option, "--netdev")) { a.netdev = 1; continue; }
+        if (!strcmp(option, "--netdev")) { a.netdev |= LKL_BOOT_NETDEV_ON; continue; }
+#ifdef LKL_BOOT_NETDEV_MERGE_LOOPBACK
+        if (!strcmp(option, "--merge-loopback")) { a.netdev |= LKL_BOOT_NETDEV_MERGE_LOOPBACK; continue; }
+#endif
         if (!strcmp(option, "--no-oracle")) { no_oracle = 1; continue; }
         if (!strcmp(option, "--gpu-require-server")) { a.gpu_flags |= LKL_BOOT_GPU_F_REQUIRE_SERVER; continue; }
         if (!strcmp(option, "--gpu-scanout-crc")) { a.gpu_flags |= LKL_BOOT_GPU_F_SCANOUT_CRC; continue; }
@@ -1748,7 +1749,7 @@ static int command_main(int argc, char **argv)
     if (strcmp(command,"init") && strcmp(command,"state") && strcmp(command,"status") && strcmp(command,"boot") &&
         strcmp(command,"halt") && strcmp(command,"reset") && strcmp(command,"logs") &&
         strcmp(command,"snapshot") && strcmp(command,"test-vfs") && strcmp(command,"test-fault") &&
-        strcmp(command,"test-stack") && strcmp(command,"test-lease") && strcmp(command,"test-procfail") && strcmp(command,"test-unproject") && strcmp(command,"test-prof") && strcmp(command,"test-hostops") && strcmp(command,"test-net") && strcmp(command,"test-mm") &&
+        strcmp(command,"test-stack") && strcmp(command,"test-lease") && strcmp(command,"test-procfail") && strcmp(command,"test-unproject") && strcmp(command,"test-prof") && strcmp(command,"test-hostops") && strcmp(command,"test-mm") &&
         strcmp(command,"spawn") && strcmp(command,"wait") && strcmp(command,"console") && strcmp(command,"bridge") && strcmp(command,"gpu") && strcmp(command,"input") && strcmp(command,"snd") && strcmp(command,"host") && strcmp(command,"host-fs") && strcmp(command,"host-exec") && strcmp(command,"rfb") && strcmp(command,"trace")) usage();
     if (attach()) return 1;
     if (lkl_config_status() != 0) {
@@ -1786,15 +1787,6 @@ static int command_main(int argc, char **argv)
     if (!strcmp(command, "test-mm")) {
         if (argc != 2) usage();
         return test_mm();
-    }
-    if (!strcmp(command, "test-net")) {
-        struct lkl_ctl_test_net_args a = { .size = sizeof(a) };
-        if (argc != 2) usage();
-        if (control(LKL_CTL_TEST_NET, &a, "test-net")) return 1;
-        printf("{\"operation\":\"test-net\",\"checks\":%u,\"failures\":%u,\"first_fail_line\":%u,\"phase\":%u,\"init_err\":%u,\"fini_err\":%u,\"elapsed_ns\":%llu,\"bytes_echoed\":%llu,\"irq_raises\":%llu,\"fds_open_after\":%u}\n",
-            a.checks, a.failures, a.first_fail_line, a.phase, a.init_err, a.fini_err,
-            a.elapsed_ns, a.bytes_echoed, a.irq_raises, a.fds_open_after);
-        return a.failures || a.init_err || a.fini_err || a.phase != 4 || a.fds_open_after;
     }
     if (!strcmp(command, "test-hostops")) {
         struct lkl_ctl_test_hostops_args a = { .size = sizeof(a) };

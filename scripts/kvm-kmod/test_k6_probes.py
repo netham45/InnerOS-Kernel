@@ -122,7 +122,7 @@ elif 'TWO_HOP_BOOT_GATE_BEGIN' in command:
         print('PID1_UNIT', unit, 'active')
     print('PID1_SSH_SERVICE_ACTIVE_USEC=123456')
     print('PID1_TRUE_ITERATIONS=100 PID1_TRUE_TOTAL_NS=10000000 PID1_TRUE_MEAN_NS=100000')
-    print('PID1_STATIC_NETWORK address=10.0.2.15/24 gateway=10.0.2.2 dns=1.1.1.1 transport=host_socket_passthrough')
+    print('PID1_STATIC_NETWORK address=10.0.2.15/24 gateway=10.0.2.2 dns=1.1.1.1 transport=virtio_net')
     print('PID1_ACTIVE_QUERY_END TWO_HOP_OK')
 elif 'lkl-acceptance-poweroff.service' in command:
     (root / 'powered-off').write_text('simulated orderly poweroff\n')
