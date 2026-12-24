@@ -377,6 +377,8 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "guest_donation") == 0) RUN(test_guest_donation);
 #endif
     if (only == NULL || strcmp(only, "guest_storage_3d") == 0) RUN(test_guest_storage_3d);
+    if (only == NULL || strcmp(only, "guest_storage_held") == 0) RUN(test_guest_storage_held);
+    if (only == NULL || strcmp(only, "guest_storage_detach_busy") == 0) RUN(test_guest_storage_detach_busy);
     if (only == NULL || strcmp(only, "guest_blob_virgl_import") == 0) RUN(test_guest_blob_virgl_import);
     if (only == NULL || strcmp(only, "guest_blob_importer_goes_on") == 0) RUN(test_guest_blob_importer_goes_on);
     if (only == NULL || strcmp(only, "guest_teardown_late") == 0) RUN(test_guest_teardown_late);

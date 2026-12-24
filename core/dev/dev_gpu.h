@@ -396,13 +396,14 @@ enum { RET_ABANDON_NONE = 0, RET_ABANDON_QUARANTINED, RET_ABANDON_OWNER_LOST, RE
  * the VirGL anchor: [server id, full width/height, stride, offset, format,
  * crop x/y/w/h] -> [errno, N, handle lo/hi, 23 descriptor words]. */
 #define VT_CMD_SCANOUT_BLOB_EXPORT 0x111u
-/* Matched VirGL peers: GET_PARAM(0x10A5) must return [1, 2] (2: a proof waits for the renderer work the stream started before the request, not for work submitted after it;
- * 1, the proof that chased the newest work, is refused: the core no longer holds a context's later commands behind a pending proof).
+/* Matched VirGL peers: GET_PARAM(0x10A5) must return [1, 3] (a proof waits for the renderer work the stream started before the request, not for work submitted after it;
+ * OWNER of a texture on guest pages is DONE once the server's reference is gone, its pages have a proof of their own, PAGES: one that something still uses delays no other).
  * RESOURCE_RETIRE [kind, id, nonce_lo, nonce_hi] returns
  * [proof, kind, id, nonce_lo, nonce_hi]. PENDING is not an acknowledgment. */
 #define VT_PARAM_RETIRE_PROOF 0x10A5u
 #define VT_CMD_RESOURCE_RETIRE 0x110u
-enum { VT_RET_REF = 1, VT_RET_BACKING, VT_RET_OWNER, VT_RET_CLOSE, VT_RET_DUMB, VT_RET_GUEST_BLOB };   /* GUEST_BLOB [6, server blob id]: any connection; DONE = every page of that Venus guest-page blob unmapped */
+enum { VT_RET_REF = 1, VT_RET_BACKING, VT_RET_OWNER, VT_RET_CLOSE, VT_RET_DUMB, VT_RET_GUEST_BLOB, VT_RET_PAGES };   /* GUEST_BLOB [6, server blob id], PAGES [7, resource id, after its OWNER]: any
+                                                                                                                      * connection, answered at once; DONE = every page of that Venus guest-page blob / texture unmapped */
 enum { VT_PROOF_DONE = 0, VT_PROOF_PENDING, VT_PROOF_REFUSED };
 #define VT_RUNS_RETAINED 4095u      /* failed attach may still own a native RAMMAP alias */
 #define VT_BLOB_TYPE_HOST3D       2u
@@ -580,7 +581,7 @@ int  vt_pool_take(struct gpu_dev *g, struct vt_conn *c, u32 index, u32 *status);
 int  vt_pool_subscribe(struct gpu_dev *g, struct vt_conn *c, u32 *wanted);   /* sends POOL_SUBSCRIBE and reads the first answer */
 int  vt_pool_read(struct gpu_dev *g, struct vt_conn *c, u32 *wanted);       /* the subscription is readable: every complete change message, *wanted = the newest (unchanged when none was complete) */
 int  vt_guest_pages_release(struct gpu_dev *g, struct vt_conn *c, u32 *status, u64 *bytes);
-int  vt_guest_blob_proof(struct gpu_dev *g, struct vt_conn *c, u32 srv_id, u64 nonce, u32 *status);
+int  vt_pages_proof(struct gpu_dev *g, struct vt_conn *c, u32 kind, u32 id, u64 nonce, u32 *status);   /* VT_RET_GUEST_BLOB or VT_RET_PAGES */
 int  vt_context_closing(struct gpu_dev *g, struct vt_conn *c);
 struct vt_virgl_layout {
     u32 status, bytes, row_bytes, rows, stride, layer_stride;
@@ -709,7 +710,9 @@ struct gpu_job {
     int ret_failed, ret_done;
     int ret_abandon;                /* RET_ABANDON_*: the proof cannot come (quarantined / lost context): answer the guest, keep the host object pinned */
     int ret_orphan;                 /* a pinned resource's own proof job: heap allocated, no guest request, never returned to the job pool */
-    int ret_ask;                    /* GUEST_BLOB is to be asked (retire_proofs_ask) */
+    int ret_ask;                    /* GUEST_BLOB / PAGES is to be asked (retire_proofs_ask) */
+    int ret_dropped;                /* (with ret_guest) a texture's OWNER proof is done: only its pages are waited for (PAGES) */
+    int ret_answered;               /* a detach's proof (VT_RET_REF) on a heap job of its own: the guest was answered at once */
     int ret_guest;                  /* (with ret_orphan) a guest-page resource's proof: its UNREF was answered at once, the proved id goes to LKL_PROOFS; no deadline */
     int ret_refused;                /* the server refused the guest-page proof for good: the pages stay in the record, the id never comes back */
     u64 ret_retry_at;               /* orphan: gpu_now_ms() of the next proof attempt */

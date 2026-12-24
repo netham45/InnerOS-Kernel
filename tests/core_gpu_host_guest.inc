@@ -23,6 +23,9 @@ static struct {
     int hidden;                                  /* connections moved out of the numbering (srv_guest_hide) */
     u32 last_first;                              /* the first byte of the first run of the last completed request (what the guest wrote there) */
     struct { u32 id; u64 bytes; int gone; } blobs[256];   /* BLOB_PAGES resources the server knows (server-wide ids): mapped, or unmapped (gone) until GUEST_BLOB answered DONE once */
+    u32 pages_hold;                              /* something keeps using the pages of this texture after its last reference went: PAGES stays PENDING */
+    u32 held_id;                                 /* (it went; held_bytes are still mapped) */
+    u64 held_bytes;
     int closing;                                 /* CONTEXT_CLOSING received */
     int pages_delay_ms;                          /* every BLOB_PAGES chunk is answered this late (the server mapping its pages): only that connection waits */
     int mem_delay_ms;                            /* every SIZE_3D, CREATE_GLOBAL_STORAGE chunk and POOL_GIVE chunk is answered this late (the renderer lock, the mapping) */
@@ -134,8 +137,13 @@ static void srv_guest_reset(void)
     pthread_mutex_unlock(&S.mu);
 }
 
-static void srv_guest_storage_gone_locked(u64 bytes)
+static void srv_guest_storage_gone_locked(u32 id, u64 bytes)
 {
+    if (bytes != 0 && id == G.pages_hold) {
+        G.held_id = id;
+        G.held_bytes = bytes;
+        return;
+    }
     G.mapped -= bytes;
 }
 
@@ -191,7 +199,7 @@ static int srv_guest_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
     u32 r[4] = { 0, 0, 0, 0 }, st = 0;
     int last = 0;
 
-    if (cmd == 0x120 || cmd == 0x121 || cmd == 0x124 || cmd == 0x125 || cmd == 0x127 || (cmd == 0x110 && n == 4 && p[0] == 6))
+    if (cmd == 0x120 || cmd == 0x121 || cmd == 0x124 || cmd == 0x125 || cmd == 0x127 || (cmd == 0x110 && n == 4 && (p[0] == 6 || p[0] == 7)))
         srv_guest_hide(c);
 
     switch (cmd) {
@@ -363,13 +371,23 @@ static int srv_guest_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
         pthread_mutex_unlock(&S.mu);
         srv_reply(c, cmd, r, 3);
         return 1;
-    case 0x110: {                                /* RESOURCE_RETIRE kind GUEST_BLOB (6), any connection: every page of that Venus guest-page blob unmapped? */
+    case 0x110: {                                /* RESOURCE_RETIRE kinds GUEST_BLOB (6) and PAGES (7), any connection: every page of that Venus guest-page blob unmapped? */
         u32 rep[5], k;
 
-        if (n != 4 || p[0] != 6)
+        if (n != 4 || (p[0] != 6 && p[0] != 7))
             return -1;                           /* the other kinds: the connection's renderer (core_gpu_host_virgl_server.inc) */
         memcpy(rep + 1, p, 4 * sizeof(*p));
         pthread_mutex_lock(&S.mu);
+        if (p[0] == 7) {                         /* PAGES: a texture's pages, after its OWNER */
+            if (G.held_id != 0 && G.pages_hold != G.held_id) {
+                G.mapped -= G.held_bytes;
+                G.held_id = 0;
+            }
+            rep[0] = G.held_id == p[1];
+            pthread_mutex_unlock(&S.mu);
+            srv_reply(c, cmd, rep, 5);
+            return 1;
+        }
         for (k = 0; k < 256 && G.blobs[k].id != p[1]; k++)
             ;
         if (k == 256 || G.proof_refuse) {

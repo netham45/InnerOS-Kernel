@@ -4315,14 +4315,13 @@ static void test_retire_snapshot_later_submits(void)
     CHECK(vg_wait(&sub1, &used, 2000) == 0 && resp_type(&sub1) == VR_OK);
     CHECK(srv_conn_work(conn) == 1);
     detach = c_res_post(VC_DETACH, 41, ID);
-    CHECK(srv_wait_count(conn, 0x110, 1, 2000));                          /* the proof is asked and the span before it has not retired */
-    CHECK(!vq_done(0, detach.head));
+    CHECK(vg_wait(&detach, &used, 2000) == 0 && resp_type(&detach) == VR_OK);   /* answered at once ... */
+    CHECK(srv_wait_count(conn, 0x110, 1, 2000));                          /* ... its proof is asked and the span before it has not retired */
     sub2 = c_submit_post(41, 0, VF_FENCE | VF_RING, 302, &nop, 4, 4, 1);
     CHECK(vg_wait(&sub2, &used, 2000) == 0 && resp_type(&sub2) == VR_OK); /* a later submit of the context is not held behind the proof */
-    CHECK(srv_conn_work(conn) == 2 && !vq_done(0, detach.head));
+    CHECK(srv_conn_work(conn) == 2);
     srv_gpu_retire_upto(conn, 1);                                         /* only the span before the request retires: the proof must not wait for the later one */
-    CHECK(vg_wait(&detach, &used, 3000) == 0 && resp_type(&detach) == VR_OK);
-    CHECK(c_res(VC_UNREF, 0, ID) == VR_OK);                               /* ctx 42 still imports it: its (idle) proof, then the owner's */
+    CHECK(c_res(VC_UNREF, 0, ID) == VR_OK);                               /* follows that proof; ctx 42 still imports it: its (idle) proof, then the owner's */
     pthread_mutex_lock(&S.mu);
     present = srv_virgl_find_locked(ID) != NULL;
     pthread_mutex_unlock(&S.mu);
@@ -4383,7 +4382,7 @@ static void test_retire_snapshot_many_while_submitting(void)
 {
     enum { N = 8, M = 20, W = 16, H = 8, BYTES = W * H * 4, BASE = 7830 };
     struct gcfg gc = GC_DEFAULT;
-    struct vreq sub, det[N];
+    struct vreq sub, det[N], un[2];
     const struct srv_log *at;
     u32 used, nop = 0, i;
     int conn;
@@ -4399,23 +4398,24 @@ static void test_retire_snapshot_many_while_submitting(void)
     CHECK(vg_wait(&sub, &used, 2000) == 0 && resp_type(&sub) == VR_OK);
     for (i = 0; i < N; i++)
         det[i] = c_res_post(VC_DETACH, 41, BASE + i);
+    for (i = 0; i < N; i++)                                                               /* the detaches are answered, whatever the renderer does ... */
+        CHECK(vg_wait(&det[i], &used, 3000) == 0 && resp_type(&det[i]) == VR_OK);
     CHECK(srv_wait_count(conn, 0x110, 1, 2000));
     for (i = 0; i < M; i++) {                                                             /* the stream keeps submitting */
         sub = c_submit_post(41, 0, VF_FENCE | VF_RING, 400 + i, &nop, 4, 4, 1);
         CHECK(vg_wait(&sub, &used, 2000) == 0 && resp_type(&sub) == VR_OK);
     }
     CHECK(srv_conn_work(conn) == 1 + M);
-    for (i = 0; i < N; i++)
-        CHECK(!vq_done(0, det[i].head));
+    for (i = 0; i < 2; i++)
+        un[i] = c_res_post(VC_UNREF, 0, BASE + i);                                        /* an UNREF waits for its importer's proof */
     srv_gpu_retire_upto(conn, 1);                                                         /* the first proof's snapshot (the one span before it) retires ... */
-    CHECK(vg_wait(&det[0], &used, 3000) == 0 && resp_type(&det[0]) == VR_OK);
+    CHECK(vg_wait(&un[0], &used, 3000) == 0 && resp_type(&un[0]) == VR_OK);
     sleep_ms(100);
-    CHECK(!vq_done(0, det[1].head));                                                      /* ... the next one asked later, so it also needs the spans started since */
+    CHECK(!vq_done(0, un[1].head));                                                      /* ... the next one asked later, so it also needs the spans started since */
     srv_gpu_retire_upto(conn, 1 + M);
-    for (i = 1; i < N; i++)
-        CHECK(vg_wait(&det[i], &used, 3000) == 0 && resp_type(&det[i]) == VR_OK);
+    CHECK(vg_wait(&un[1], &used, 3000) == 0 && resp_type(&un[1]) == VR_OK);
     srv_gpu_release();
-    for (i = 0; i < N; i++)
+    for (i = 2; i < N; i++)
         CHECK(c_res(VC_UNREF, 0, BASE + i) == VR_OK);
     CHECK(c_ctx_destroy(41) == VR_OK);
     gpu_down();
@@ -4603,7 +4603,7 @@ static void test_retirement_refused_ref_drop_answered(void)
     held = vg_post(&d, sizeof(d), NULL, 0, 24);
     for (i = 0; i < 3; i++)
         behind[i] = c_submit_post(65, 0, 0, 0, &noop, sizeof(noop), sizeof(noop), 1);
-    CHECK(vg_wait(&held, &used, 3000) == 0 && resp_type(&held) != VR_OK);
+    CHECK(vg_wait(&held, &used, 3000) == 0 && resp_type(&held) == VR_OK);   /* a detach is answered before its proof */
     for (i = 0; i < 3; i++)
         CHECK(vg_wait(&behind[i], &used, 3000) == 0 && resp_type(&behind[i]) == VR_OK);
     CHECK(ctrlq_outstanding() == 0);

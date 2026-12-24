@@ -600,6 +600,45 @@ retire_unref(struct gpu_dev *g, struct gpu_job *j, struct gpu_res *r)
     return 0;
 }
 
+/* A context's detach of a 3D resource.  The guest is answered at once: nothing it does next depends on the detach, and a wait for that context's GPU work would hold a control-queue slot (a
+ * program that closes many textures while the GPU is busy filled the queue, and KWin waited for a slot).  The import bit stays until the proof, so a later UNREF still waits for it. */
+static void
+retire_detach(struct gpu_dev *g, struct gpu_job *j, struct gpu_res *r, struct gpu_ctx *c)
+{
+    struct gpu_job *o;
+
+    for (o = g->retire_head; o != NULL; o = o->ret_next)
+        if (o->ret_answered && o->ret_res == r && o->ret_slot == ctx_slot(g, c) && o->ret_gen == c->gen)
+            break;                               /* already on its way */
+    if (o == NULL) {
+        o = dev_alloc(sizeof(*o));
+        if (o == NULL) {
+            retire_start_job(g, j, r, c, VT_RET_REF);
+            return;
+        }
+        dev_memset(o, 0, sizeof(*o));
+        dev_memcpy(&o->hdr, &j->hdr, sizeof(o->hdr));
+        o->order = j->order;
+        o->ret_answered = 1;
+        retire_start_job(g, o, r, c, VT_RET_REF);
+    }
+    job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+}
+
+/* A detach's proof ends: r follows the newest other retirement that still names it (several contexts may be detaching it, and it may be on its way out). */
+static void
+retire_ref_ended(struct gpu_dev *g, struct gpu_job *j)
+{
+    struct gpu_res *r = j->ret_res;
+
+    if (r == NULL || r->retiring != j)
+        return;
+    r->retiring = NULL;
+    for (struct gpu_job *q = g->retire_head; q != NULL; q = q->ret_next)
+        if (q != j && q->ret_res == r)
+            r->retiring = q;
+}
+
 /* The server proved a 2D resource's scanout window gone: its pages leave the record. */
 static void
 virgl_alias_proved(struct gpu_res *r)
@@ -656,7 +695,10 @@ retire_io(struct gpu_dev *g, struct gpu_ctx *c, int e)
                     r->alias_gen = 0;
                     virgl_alias_proved(r);
                 }
-                j->ret_done = 1;
+                if (j->ret_guest && lane->kind == VT_RET_OWNER)
+                    j->ret_dropped = 1;          /* a texture on guest pages: PAGES comes next, on the server-global connection */
+                else
+                    j->ret_done = 1;
             }
             lane->job = NULL;
             --j->ret_ops;
@@ -774,10 +816,14 @@ retire_finish(struct gpu_dev *g, struct gpu_job *j)
         ctx_free(g, &g->ctx[j->ret_slot]);
         GST_ADD(g, ctx_destroyed, 1);
     } else {
-        r->retiring = NULL;
+        retire_ref_ended(g, j);
     }
     if (j->ret_head != NULL)
         replay_jobs(g, j->ret_head, j->ret_tail);
+    if (j->ret_answered) {
+        dev_free(j);
+        return;
+    }
     if (j->ret_guest) {                           /* the guest's UNREF was answered at once: its pages come back through LKL_PROOFS */
         guest_proof_push(g, rid);
         dev_free(j);
@@ -796,7 +842,7 @@ retire_finish(struct gpu_dev *g, struct gpu_job *j)
         job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
 }
 
-/* One GUEST_BLOB poll on the server-global connection (the server answers at once).  A wire error closes that connection; the next tick asks again on a new one. */
+/* One GUEST_BLOB or PAGES poll on the server-global connection (the server answers at once).  A wire error closes that connection; the next tick asks again on a new one. */
 static void
 retire_guest_blob(struct gpu_dev *g, struct gpu_job *j, struct gpu_res *r, u64 now)
 {
@@ -811,7 +857,8 @@ retire_guest_blob(struct gpu_dev *g, struct gpu_job *j, struct gpu_res *r, u64 n
     e = mem_conn_get(g);
 
     if (e == 0)
-        e = vt_guest_blob_proof(g, &g->mem_conn, r->srv_id, ++g->retire_nonce, &st);
+        e = j->ret_dropped ? vt_pages_proof(g, &g->mem_conn, VT_RET_PAGES, r->id, ++g->retire_nonce, &st)
+                           : vt_pages_proof(g, &g->mem_conn, VT_RET_GUEST_BLOB, r->srv_id, ++g->retire_nonce, &st);
     if (e != 0)
         vt_close(g, &g->mem_conn);
     ++j->ret_sends;
@@ -821,7 +868,7 @@ retire_guest_blob(struct gpu_dev *g, struct gpu_job *j, struct gpu_res *r, u64 n
     }
     if (e == 0 && st == VT_PROOF_REFUSED) {
         j->ret_refused = 1;                      /* never reuse: the pages stay in the record */
-        RETIRE_HOLD(j, 8, "guest-page blob proof refused");
+        RETIRE_HOLD(j, 8, "guest-page proof refused");
         return;
     }
     {
@@ -916,6 +963,13 @@ retire_advance(struct gpu_dev *g, struct gpu_job *j, u64 now, u32 *budget)
             return;
         --*budget;
         j->ret_ask = 1;                          /* asked by the worker loop: the answer is waited for, and this walk of the list must not be */
+        return;
+    }
+    if (j->ret_dropped) {                        /* only the pages are left: each texture's are asked for by id, whatever happened to the anchor since */
+        if (*budget != 0) {
+            --*budget;
+            j->ret_ask = 1;
+        }
         return;
     }
     if (g->sc.rb_res == r->id && __atomic_load_n(&g->sc.rb_state, __ATOMIC_ACQUIRE) != 0) {
@@ -1208,12 +1262,14 @@ retire_tick(struct gpu_dev *g)
             *at = j->ret_next;
             if (j->ret_next == NULL)
                 g->retire_tail = at;
-            if (j->ret_res != NULL && j->ret_res->retiring == j)
-                j->ret_res->retiring = NULL;
+            retire_ref_ended(g, j);
             j->ret_head = j->ret_tail = NULL;
             if (h != NULL)
                 replay_jobs(g, h, t);
-            job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+            if (j->ret_answered)
+                dev_free(j);
+            else
+                job_err(g, j, VGPU_RESP_ERR_UNSPEC);
         } else {
             if (!j->ret_failed || j->ret_ops != 0)
                 retire_wake_before(g, now + GPU_RETIRE_RETRY_MS);
@@ -1326,6 +1382,14 @@ retire_snapshot_job(const struct gpu_job *q)
            qr != NULL && qr->kind == GRK_3D && !qr->virgl_blob;
 }
 
+/* While contexts are still detaching r: another context's detach, and the UNREF of a texture on guest pages (answered at once; its own proof waits for the detaches), do not wait for them. */
+static int
+retire_passes_detach(const struct gpu_job *j, const struct gpu_res *r)
+{
+    return r->kind == GRK_3D && r->retiring->ret_answered &&
+           (j->hdr.type == VGPU_CMD_CTX_DETACH_RESOURCE || (j->hdr.type == VGPU_CMD_RESOURCE_UNREF && r->gents != NULL));
+}
+
 static int
 retire_depends(struct gpu_dev *g, struct gpu_job *j)
 {
@@ -1335,7 +1399,7 @@ retire_depends(struct gpu_dev *g, struct gpu_job *j)
     struct gpu_job *q, *dep = NULL;
 
     /* (A program closes a guest-page buffer whose proof is asked for: it only says that it is done with it.) */
-    if (r != NULL && r->retiring != NULL && !(j->hdr.type == VGPU_CMD_CTX_DETACH_RESOURCE && r->kind == GRK_BLOB && r->retiring->ret_guest))
+    if (r != NULL && r->retiring != NULL && !(j->hdr.type == VGPU_CMD_CTX_DETACH_RESOURCE && r->kind == GRK_BLOB && r->retiring->ret_guest) && !retire_passes_detach(j, r))
         dep = r->retiring;
     if (c != NULL && c->retire.job != NULL &&
         (!retire_snapshot_job(c->retire.job) || j->hdr.type == VGPU_CMD_CTX_DESTROY))
@@ -1917,7 +1981,7 @@ virgl_attach(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c,
         return;
     }
     if (!attach) {
-        retire_start_job(g, j, r, c, VT_RET_REF);
+        retire_detach(g, j, r, c);
         return;
     }
     watch_pause(g, c);

@@ -6272,8 +6272,8 @@ do_teardown(struct gpu_dev *g)
             j->ret_head = d->next;
             job_put(g, d);
         }
-        if (j->ret_orphan)
-            dev_free(j);                          /* a pinned resource's proof job: not from the job pool */
+        if (j->ret_orphan || j->ret_answered)
+            dev_free(j);                          /* a pinned resource's or an answered detach's proof job: not from the job pool */
         else
             job_put(g, j);                        /* no used entry without terminal proof */
     }

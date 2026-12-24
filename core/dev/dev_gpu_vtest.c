@@ -1181,9 +1181,9 @@ vt_guest_pages_release(struct gpu_dev *g, struct vt_conn *c, u32 *status, u64 *b
 
 /* RESOURCE_RETIRE [GUEST_BLOB, blob id, nonce] on the server-global connection: *status = VT_PROOF_DONE / PENDING / REFUSED (the server answers at once). */
 int
-vt_guest_blob_proof(struct gpu_dev *g, struct vt_conn *c, u32 srv_id, u64 nonce, u32 *status)
+vt_pages_proof(struct gpu_dev *g, struct vt_conn *c, u32 kind, u32 id, u64 nonce, u32 *status)
 {
-    const u32 args[4] = { VT_RET_GUEST_BLOB, srv_id, (u32)nonce, (u32)(nonce >> 32) };
+    const u32 args[4] = { kind, id, (u32)nonce, (u32)(nonce >> 32) };
     u32 words = 0, r[5];
     int e = vt_send_cmd(g, c, VT_CMD_RESOURCE_RETIRE, args, 4);
 
@@ -1287,10 +1287,10 @@ vt_probe_retirement(struct gpu_dev *g, struct vt_conn *c)
         e = GB_EPROTO;
     if (e == 0)
         e = vt_recv(g, c, r, sizeof(r));
-    if (e == 0 && r[0] == 1 && r[1] == 2)
+    if (e == 0 && r[0] == 1 && r[1] == 3)
         return 0;
     if (e != GB_ECANCELED)
-        lkl_printf("ps5: gpu BOOT VirGL retirement proof capability 0x10a5 missing or not version 2 (err=%d); matched gpud required\n", e);
+        lkl_printf("ps5: gpu BOOT VirGL retirement proof capability 0x10a5 missing or not version 3 (err=%d); matched gpud required\n", e);
     return e == GB_ECANCELED ? e : GB_EPROTO;
 }
 
