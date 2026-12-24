@@ -2104,7 +2104,7 @@ pool_sub_open(struct gpu_dev *g, struct vt_conn *c)
         vt_close(g, c);
         return e;
     }
-    g->pool_sub = *c;
+    dev_memcpy(&g->pool_sub, c, sizeof(g->pool_sub));
     e = socket_watch_arm(g, &g->pool_sub, GPU_CK_POOL, 0, &g->pool_sub_armed, &g->pool_sub_gen);
     if (e != 0) {
         vt_close(g, &g->pool_sub);
