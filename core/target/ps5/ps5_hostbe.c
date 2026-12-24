@@ -327,6 +327,12 @@ int lkl_target_host_d0(unsigned int v[4])
     return 1;
 }
 
+/* Wired pages of domain 0 (16 KiB): v_wire_count follows v_free_count in the record.  The disk device issues fewer calls while this is high (core/dev/dev_blk_cache.inc). */
+unsigned int lkl_target_host_d0_wired(void)
+{
+    return hb_text == 0 ? 0 : rd32(hb_text + ps5_fw(PS5_FW_PS5_DATA_VM_COUNTERS) + ps5_fw(PS5_FW_PS5_OFF_VM_COUNTERS_FREE) + sizeof(ps5_u32));
+}
+
 /* Domain 0's whole counter record for the trail (core/entry/trail.c), 0x88 bytes from the reserve word at +0x74: FreeBSD's per-domain vmmeter, where the wire, active, inactive and laundry counts sit
  * beside free and reserve.  `d0lo=` shows the pool running out; these say which of them took it.  Two halves, one line each (a producer line holds 188 characters).  Plain loads, no lock, never sleeps. */
 static int d0_record_line(char *buf, unsigned long n, unsigned half)

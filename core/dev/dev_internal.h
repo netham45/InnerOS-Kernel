@@ -241,6 +241,11 @@ void dev_virtio_registry_reset(void);
  * /sys/block/vda/queue/rotational = 1; swap on it is treated as a spinning disk: cluster read-ahead of 8 physically adjacent slots, no per-CPU allocation clusters, no large-folio swap
  * out).  A guest that negotiates this bit clears the flag (kernel/drivers/block/virtio_blk.c).  Optional like FUA. */
 #define DEV_BLK_F_NONROT        62
+/* Vendor extension, offered by a writable swap disk: the guest hands the device a bitmap in its own memory, one bit per 4 KiB page of the disk, by one request of type
+ * DEV_BLK_TYPE_SWAPMAP whose data buffer is the bitmap.  The device sets the bit of every page the guest writes; the guest clears it when its swap code frees the slot.
+ * A clear bit means the page's old content is dead, so completing a partly written host block need not read it back.  Optional. */
+#define DEV_BLK_F_SWAPMAP       61
+#define DEV_BLK_TYPE_SWAPMAP    0x20000001u
 #define DEV_BLK_T_FUA           (1u << 30)
 #define DEV_BLK_STATUS_OK       0
 #define DEV_BLK_STATUS_IOERR    1
@@ -381,6 +386,8 @@ struct dev_blk_backend {
     /* Same locking and striped-only: the byte offset inside that part file at which logical offset lives. Writes of one part at file-adjacent offsets
      * (stripe k and k+parts) may share a host call. */
     u64 (*part_off)(void *ctx, u64 offset);
+    /* Optional (swap disks): the guest's live-page bitmap (DEV_BLK_F_SWAPMAP). */
+    void (*swapmap)(void *ctx, u64 *bits);
     /* Run in a worker kthread. Return a DEV_BLK_STATUS_*. */
     int  (*request)(void *ctx, struct dev_blk_req *req);
     /* Called once by dev_blk_add before any request: the disk's health record, which outlives every request. */
@@ -417,14 +424,17 @@ struct dev_blk_backend {
  * the four no-precursor console crashes ended with 19-36 in-kernel pwritev calls in flight.  Never above
  * what was measured. */
 #define DEV_BLK_STRIPE_HOST_CALLS 8u
-/* Extra read-only workers per disk (on top of the 5 legacy / up to 8 striped ones; the 32-bit idle word caps a disk at 32 threads).  Never a writer: the write caps above are unchanged.  A read
- * is one synchronous host call that sleeps in the host filesystem for 0.5-2.4 ms on the console (docs/PS5_BLK_PATH_ANALYSIS.md), so the calls in flight are the read throughput: with the
- * old 2 lanes a plain disk served at most 5 and a striped one 10 swap-ins at once and the extra guest threads queued (docs/PS5_SWAP_LATENCY.md).  `blk_read_lanes=N` on the guest command
- * line overrides it (2 = the old striped value). */
-#define DEV_BLK_READ_LANES 20u
-#define DEV_BLK_QUEUE_DEPTH 1024              /* ring entries; each indirect request uses one */
+/* Extra read-only workers per disk (on top of the 5 legacy / up to 8 striped ones; the 32-bit idle word caps a disk at 32 threads).  Never a writer: the write caps above are unchanged.  They serve
+ * cache hits and wait for the gate's turn (dev_blk_cache.inc: 6 blocks of host reads over all disks), so there are as many as the gate lets through.  `blk_read_lanes=N` on the guest command
+ * line overrides it. */
+#define DEV_BLK_READ_LANES 6u
+#ifdef LKL_DEV_TEST
+#define DEV_BLK_QUEUE_DEPTH 1024              /* the host harness queues a few hundred requests with direct descriptors */
+#else
+#define DEV_BLK_QUEUE_DEPTH 128               /* ring entries; each indirect request uses one.  The guest uses 64 tags a queue (virtio_blk.c) */
+#endif
 #define DEV_BLK_WB_JOBS 128                    /* cached writes retained after their ring entries have been returned */
-#define DEV_BLK_SWAP_WB_JOBS 512              /* swap-only bound; root keeps the original 128 */
+#define DEV_BLK_SWAP_WB_JOBS 2048             /* swap-only bound (swap writes average 8 KiB: an 8 MiB ring of them); root keeps the original 128 */
 #define DEV_BLK_WB_MAXREQ 65536u               /* root's write-back limit */
 #define DEV_BLK_SWAP_WB_MAXREQ (128u << 10)    /* one 32-page Linux swap cluster */
 #define DEV_BLK_BATCH_BYTES (4u << 20)         /* maximum gathered host write, using up to DEV_BLK_MAX_SEGMENTS vectors */
@@ -435,6 +445,21 @@ struct dev_blk_backend {
  * workers were running and the core is not DEAD). */
 int  dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out);
 void dev_blk_fini(void);
+/* Zeroed memory for the disk device's buffers: from the donated RAM's device region (core/host/host_mem.c) where there is one, else from the host heap.  dev_blk_donated
+ * returns NULL instead of using the heap.  dev_blk_free takes either. */
+void *dev_blk_donated(unsigned long size);
+void *dev_blk_alloc(unsigned long size);
+void dev_blk_free(void *p);
+#if LKL_CORE_TEST
+/* dev_blk_model.inc: block commands the modelled Sony filesystem has issued. */
+struct dev_blk_model_stats {
+    u64 read_cmds, ahead_cmds, map_reads, map_waits, write_cmds;
+    u64 reading, reading_peak;          /* 64 KiB blocks of host reads under way (read-ahead included), now and at most */
+};
+void dev_blk_model_stats(struct dev_blk_model_stats *out);
+void dev_blk_model_peak_reset(void);
+void dev_blk_model_reset(void);
+#endif
 /* Seal and print every disk's pending write-log line that is 1 s old.  Called each pass of the PS5 profile sampler (core/target/ps5/ps5_prof.c), which runs until before device teardown. */
 void dev_blk_wlog_tick(void);
 

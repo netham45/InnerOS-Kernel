@@ -16,8 +16,8 @@
  *
  * Write-back cache (LKL_TARGET_BLK_WB_BYTES != 0; PS5 only, docs/PS5_BLK_WRITEBACK.md):
  * directly admitted writes up to DEV_BLK_WB_MAXREQ bytes are copied into a
- * bounded ring and ACKed to the guest. Swap gets its own 32 MiB ring with at
- * most 512 cached heads; old data is never returned on a cache hit or after
+ * bounded ring and ACKed to the guest. Swap gets its own 8 MiB ring with at
+ * most 2048 cached heads; old data is never returned on a cache hit or after
  * a deferred host error. Root retains its 4 MiB cache and 128-head limit.
  * Parked/oversize writes stay write-through, and overlap and FLUSH still
  * order all requests. HALT / DEAD drain acknowledged bytes before close.
@@ -49,6 +49,34 @@ enum {
 #endif
 
 extern int lkl_printf(const char *fmt, ...);        /* the core log ring (host_log.c); mocked by the host tests */
+
+__attribute__((weak)) void *lkl_host_devbuf_alloc(unsigned long size) { (void)size; return NULL; }    /* host_mem.c */
+__attribute__((weak)) int lkl_host_devbuf_owns(const void *p) { (void)p; return 0; }
+
+void *
+dev_blk_donated(unsigned long size)
+{
+    void *p = lkl_host_devbuf_alloc(size);
+
+    if (p != NULL)
+        dev_memset(p, 0, size);
+    return p;
+}
+
+void *
+dev_blk_alloc(unsigned long size)
+{
+    void *p = dev_blk_donated(size);
+
+    return p != NULL ? p : dev_alloc(size);
+}
+
+void
+dev_blk_free(void *p)
+{
+    if (p != NULL && !lkl_host_devbuf_owns(p))
+        dev_free(p);
+}
 
 #define VIRTIO_BLK_F_SEG_MAX 2
 #define VIRTIO_BLK_F_RO     5
@@ -112,8 +140,8 @@ struct blk_job {
 #define BLK_MIXED_BATCH_BYTES (256u << 10)
 #define BLK_ADMIT_WRITE_JOBS 128u       /* queued plus running, including acknowledged WB obligations */
 #define BLK_SWAP_ADMIT_WRITE_JOBS DEV_BLK_SWAP_WB_JOBS
-#define BLK_SWAP_ADMIT_WRITE_BYTES (32u << 20)
-#define BLK_SWAP_WB_MULTIPLIER 8u       /* 4 MiB root ring -> 32 MiB bounded volatile swap ring */
+#define BLK_SWAP_ADMIT_WRITE_BYTES (8u << 20)
+#define BLK_SWAP_WB_MULTIPLIER 2u       /* 4 MiB root ring -> 8 MiB bounded volatile swap ring */
 #define BLK_ADMIT_WRITE_BYTES (8u << 20)
 #define BLK_MERGE_SCAN 512u             /* queued writes examined for ones that fall inside the blocks of a picked write */
 #define BLK_COALESCE_SCAN 128u          /* queued writes examined, per pass, for ones file-adjacent to a picked write inside its part */
@@ -198,6 +226,7 @@ struct dev_blk {
     u64 wb_cached_total, wb_cached_bytes, wb_written_bytes;     /* cached writes accepted / their bytes / bytes the host calls have written (the drain proof at teardown) */
     u32 wb_errs;                        /* deferred host writes that failed */
     struct dev_blk_health health;       /* host I/O error count, set by the backend */
+    u64 *swapmap;                       /* the guest's live-page bits (DEV_BLK_F_SWAPMAP), NULL until it sends them */
     u16 dirty[BLK_DIRTY_BUCKETS];
     struct blk_worker inline_workers[DEV_BLK_WORKERS];
     struct blk_worker *workers;
@@ -374,7 +403,8 @@ static int
 blk_check_features(struct dev_vdev *dev)
 {
     const u64 optional = (1ull << VIRTIO_BLK_F_SEG_MAX) | (1ull << VIRTIO_BLK_F_MQ) |
-                         (1ull << DEV_VIRTIO_F_INDIRECT_DESC) | (1ull << DEV_BLK_F_FUA) | (1ull << DEV_BLK_F_NONROT);
+                         (1ull << DEV_VIRTIO_F_INDIRECT_DESC) | (1ull << DEV_BLK_F_FUA) | (1ull << DEV_BLK_F_NONROT) |
+                         (1ull << DEV_BLK_F_SWAPMAP);
 
     return (dev->driver_features | (dev->device_features & optional)) == dev->device_features ? 0 : -LKL_EINVAL;
 }
@@ -2388,6 +2418,17 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
         type = DEV_BLK_TYPE_WRITE;
         fua = 1;
     }
+    if (type == DEV_BLK_TYPE_SWAPMAP && (b->dev.driver_features & (1ull << DEV_BLK_F_SWAPMAP)) != 0) {
+        if (req->buf_count != 3 || req->buf[1].iov_len < (b->be.capacity / 4096 + 63) / 64 * 8)
+            goto out;
+        lkl_host_hlock_lock(b->lock);
+        b->swapmap = req->buf[1].iov_base;
+        b->be.swapmap(b->be.ctx, b->swapmap);
+        lkl_host_hlock_unlock(b->lock);
+        *t = DEV_BLK_STATUS_OK;
+        dev_virtio_req_complete(req, 1);
+        return 0;
+    }
     if (type != DEV_BLK_TYPE_READ && type != DEV_BLK_TYPE_WRITE &&
         type != DEV_BLK_TYPE_FLUSH && type != DEV_BLK_TYPE_FLUSH_OUT)
         goto unsupported;
@@ -2398,6 +2439,10 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
         if (bytes != 0 && (bytes & 511) == 0 && h->sector <= (0x7fffffffffffffffull >> 9) &&
             h->sector < b->be.capacity / 512 && bytes <= b->be.capacity - h->sector * 512)
             write_bytes = bytes;
+        /* Live from now on: before the write can reach the file, and before the guest can free the slot again. */
+        if (b->swapmap != NULL && write_bytes != 0)
+            for (u64 page = h->sector / 8; page <= (h->sector + write_bytes / 512 - 1) / 8; page++)
+                (void)__atomic_fetch_or(&b->swapmap[page / 64], 1ull << (page % 64), __ATOMIC_SEQ_CST);
         cacheable = b->wb_buf != NULL && !b->be.read_only && !fua && write_bytes != 0 &&
                     (b->swap_cache ? write_bytes <= DEV_BLK_SWAP_WB_MAXREQ :
                      write_bytes <= DEV_BLK_WB_MAXREQ && req->buf_count <= DEV_VIRTIO_REQ_MAX_BUFS);
@@ -2707,15 +2752,14 @@ blk_release(struct dev_vdev *dev)
         b->be.release(b->be.ctx);
     if (b->lock != NULL)
         lkl_host_hlock_free(b->lock);
-    if (b->wb_buf != NULL)
-        dev_free(b->wb_buf);
+    dev_blk_free(b->wb_buf);
     if (b->part_writer != NULL)
         dev_free(b->part_writer);
     if (b->part_queues != NULL)
         dev_free(b->part_queues);
     if (b->workers != NULL && b->workers != b->inline_workers)
-        dev_free(b->workers);
-    dev_free(b);
+        dev_blk_free(b->workers);
+    dev_blk_free(b);
 }
 
 static const struct dev_vdev_ops blk_vdev_ops = {
@@ -2767,7 +2811,7 @@ dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
     njobs = nqueues * DEV_BLK_QUEUE_DEPTH +
             (be->swap && wb_bytes != 0 ?
              DEV_BLK_SWAP_WB_JOBS : DEV_BLK_WB_JOBS);
-    b = dev_alloc(sizeof(*b) + njobs * sizeof(b->jobs[0]));
+    b = dev_blk_alloc(sizeof(*b) + njobs * sizeof(b->jobs[0]));
     if (b == NULL) {
         if (be->release != NULL)
             be->release(be->ctx);
@@ -2804,7 +2848,7 @@ dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
     }
     b->read_lanes = blk_read_lanes(b->worker_limit);     /* read-only workers on top: reads queue behind neither the writers' lanes nor the five legacy workers */
     if (b->worker_limit + b->read_lanes > DEV_BLK_WORKERS) {
-        b->workers = dev_alloc((b->worker_limit + b->read_lanes) * sizeof(*b->workers));
+        b->workers = dev_blk_alloc((b->worker_limit + b->read_lanes) * sizeof(*b->workers));
         if (b->workers == NULL) {
             blk_release(&b->dev);
             return LKL_ENOMEM;
@@ -2829,6 +2873,8 @@ dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
         b->dev.device_features |= 1ull << DEV_BLK_F_FUA;
     if (be->solid_state)
         b->dev.device_features |= 1ull << DEV_BLK_F_NONROT;
+    if (be->swapmap != NULL && !be->read_only)
+        b->dev.device_features |= 1ull << DEV_BLK_F_SWAPMAP;
     if (nqueues > 1) {
         b->dev.device_features |= 1ull << VIRTIO_BLK_F_MQ;
         *(u16 *)(b->config + BLK_CONFIG_NQUEUES) = (u16)nqueues;
@@ -2852,7 +2898,7 @@ dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out)
         b->admit_job_limit = be->swap ? BLK_SWAP_ADMIT_WRITE_JOBS : BLK_ADMIT_WRITE_JOBS;
         b->admit_byte_limit = be->swap ? BLK_SWAP_ADMIT_WRITE_BYTES : BLK_ADMIT_WRITE_BYTES;
         b->wb_size = be->swap ? wb_bytes * BLK_SWAP_WB_MULTIPLIER : wb_bytes;
-        b->wb_buf = dev_alloc(b->wb_size);
+        b->wb_buf = dev_blk_alloc(b->wb_size);
         if (b->wb_buf == NULL) {
             b->swap_cache = 0;
             b->wb_size = 0;

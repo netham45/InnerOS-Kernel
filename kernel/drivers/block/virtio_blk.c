@@ -5,6 +5,7 @@
 #include <linux/blkdev.h>
 #include <linux/backing-dev.h>
 #include <linux/hdreg.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/interrupt.h>
@@ -43,8 +44,9 @@ static unsigned int poll_queues;
 module_param(poll_queues, uint, 0644);
 MODULE_PARM_DESC(poll_queues, "The number of dedicated virtqueues for polling I/O");
 
-/* InnerOS overlay: read-ahead window of every virtio-blk disk in KiB (virtio_blk.read_ahead_kb= on the command line); 0 keeps the block layer's default. */
-static unsigned int read_ahead_kb = 32;
+/* InnerOS overlay: read-ahead window of every virtio-blk disk in KiB (virtio_blk.read_ahead_kb= on the command line); 0 keeps the block layer's default.  64 KiB is the
+ * host's block: a read of any part of it costs the same, and the device keeps the whole block for the next one. */
+static unsigned int read_ahead_kb = 64;
 module_param(read_ahead_kb, uint, 0444);
 MODULE_PARM_DESC(read_ahead_kb, "Read-ahead window of the disk in KiB (0 = the block layer's default)");
 
@@ -69,6 +71,13 @@ static struct workqueue_struct *virtblk_wq;
  * VMA read-ahead and per-CPU allocation clusters instead of the spinning-disk paths.
  */
 #define VIRTIO_BLK_F_INNEROS_NONROT	62	/* device-specific range; must equal DEV_BLK_F_NONROT */
+
+/*
+ * InnerOS overlay: live swap pages.  Offered by a swap disk (core/dev/dev_internal.h DEV_BLK_F_SWAPMAP).  The driver hands the device a bitmap, one bit per page of the
+ * disk: the device sets the bit of every page written, swap_slot_free_notify clears it.  The device need not read back the dead pages of a host block it rewrites.
+ */
+#define VIRTIO_BLK_F_INNEROS_SWAPMAP	61	/* must equal DEV_BLK_F_SWAPMAP */
+#define VIRTIO_BLK_T_INNEROS_SWAPMAP	0x20000001U	/* bit 0: the device reads the buffer */
 
 struct virtio_blk_vq {
 	struct virtqueue *vq;
@@ -107,6 +116,10 @@ struct virtio_blk {
 
 	/* For zoned device */
 	unsigned int zone_sectors;
+
+	/* InnerOS overlay: VIRTIO_BLK_F_INNEROS_SWAPMAP, NULL if not negotiated or refused. */
+	unsigned long *swapmap;
+	size_t swapmap_bytes;
 };
 
 struct virtblk_req {
@@ -329,6 +342,9 @@ static blk_status_t virtblk_setup_cmd(struct virtio_device *vdev,
 		 * Out header has already been prepared by the caller (virtblk_get_id()
 		 * or virtblk_submit_zone_report()), nothing to do here.
 		 */
+		return 0;
+	case REQ_OP_DRV_OUT:
+		/* InnerOS overlay: prepared by virtblk_send_swapmap(). */
 		return 0;
 	default:
 		WARN_ON_ONCE(1);
@@ -902,11 +918,58 @@ static void virtblk_free_disk(struct gendisk *disk)
 	kfree(vblk);
 }
 
+/* InnerOS overlay: see VIRTIO_BLK_F_INNEROS_SWAPMAP.  Without the map the device reads every partly written block back, as before. */
+static void virtblk_send_swapmap(struct virtio_blk *vblk)
+{
+	struct request_queue *q = vblk->disk->queue;
+	struct virtblk_req *vbr;
+	struct request *req;
+	unsigned long *map;
+	size_t bytes;
+
+	bytes = BITS_TO_LONGS(get_capacity(vblk->disk) >> (PAGE_SHIFT - SECTOR_SHIFT)) * sizeof(long);
+	map = alloc_pages_exact(bytes, GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN);
+	if (!map)
+		return;
+	req = blk_mq_alloc_request(q, REQ_OP_DRV_OUT, 0);
+	if (IS_ERR(req))
+		goto free;
+	vbr = blk_mq_rq_to_pdu(req);
+	vbr->in_hdr_len = sizeof(vbr->in_hdr.status);
+	vbr->out_hdr.type = cpu_to_virtio32(vblk->vdev, VIRTIO_BLK_T_INNEROS_SWAPMAP);
+	vbr->out_hdr.sector = 0;
+	if (blk_rq_map_kern(q, req, map, bytes, GFP_KERNEL))
+		goto put;
+	blk_execute_rq(req, false);
+	if (vbr->in_hdr.status != VIRTIO_BLK_S_OK)
+		goto put;
+	blk_mq_free_request(req);
+	vblk->swapmap = map;
+	vblk->swapmap_bytes = bytes;
+	/* A host block is 64 KiB and costs what 4 KiB costs: swap-in reads ahead up to that much (a distribution's vm.page-cluster setting still overrides). */
+	page_cluster = 16 - PAGE_SHIFT;
+	return;
+put:
+	blk_mq_free_request(req);
+free:
+	free_pages_exact(map, bytes);
+}
+
+/* InnerOS overlay: called under swap's spinlocks for every freed slot of swap on this disk. */
+static void virtblk_swap_slot_free(struct block_device *bdev, unsigned long offset)
+{
+	struct virtio_blk *vblk = bdev->bd_disk->private_data;
+
+	if (vblk->swapmap)
+		clear_bit(offset + (bdev->bd_start_sect >> (PAGE_SHIFT - SECTOR_SHIFT)), vblk->swapmap);
+}
+
 static const struct block_device_operations virtblk_fops = {
 	.owner  	= THIS_MODULE,
 	.getgeo		= virtblk_getgeo,
 	.free_disk	= virtblk_free_disk,
 	.report_zones	= virtblk_report_zones,
+	.swap_slot_free_notify = virtblk_swap_slot_free,
 };
 
 static int index_to_minor(int index)
@@ -1583,13 +1646,16 @@ static int virtblk_probe(struct virtio_device *vdev)
 			goto out_cleanup_disk;
 	}
 
+	/* Before the disk can be opened: every write must be marked in the map. */
+	if (virtio_has_feature(vdev, VIRTIO_BLK_F_INNEROS_SWAPMAP))
+		virtblk_send_swapmap(vblk);
+
 	err = device_add_disk(&vdev->dev, vblk->disk, virtblk_attr_groups);
 	if (err)
 		goto out_cleanup_disk;
 
 	/* InnerOS overlay: the disk's read-ahead window.  The block layer's 128 KiB default is for a disk with RAM to spare; in a guest squeezed by a title's mapped paks every
-	 * random mapped fault pulled in 32 pages it mostly did not need (docs/PS5_GUEST_MEMORY_TUNING.md: the same squeeze takes 48 s at 128 KiB, 30 s at 64, 17 s at 32 and 14 s
-	 * at 16, and a cold sequential read() runs 1.9 GiB/s at every value from 16 up).  virtio_blk.read_ahead_kb=0 keeps the block layer's value; a write to
+	 * random mapped fault pulled in pages it mostly did not need.  virtio_blk.read_ahead_kb=0 keeps the block layer's value; a write to
 	 * /sys/block/vdX/queue/read_ahead_kb still overrides this at run time. */
 	if (read_ahead_kb)
 		vblk->disk->bdi->ra_pages = DIV_ROUND_UP(read_ahead_kb, PAGE_SIZE / 1024);
@@ -1631,6 +1697,8 @@ static void virtblk_remove(struct virtio_device *vdev)
 
 	vdev->config->del_vqs(vdev);
 	kfree(vblk->vqs);
+	if (vblk->swapmap)
+		free_pages_exact(vblk->swapmap, vblk->swapmap_bytes);
 
 	mutex_unlock(&vblk->vdev_mutex);
 
@@ -1692,7 +1760,7 @@ static unsigned int features[] = {
 	VIRTIO_BLK_F_FLUSH, VIRTIO_BLK_F_TOPOLOGY, VIRTIO_BLK_F_CONFIG_WCE,
 	VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_WRITE_ZEROES,
 	VIRTIO_BLK_F_SECURE_ERASE, VIRTIO_BLK_F_ZONED,
-	VIRTIO_BLK_F_INNEROS_FUA, VIRTIO_BLK_F_INNEROS_NONROT,
+	VIRTIO_BLK_F_INNEROS_FUA, VIRTIO_BLK_F_INNEROS_NONROT, VIRTIO_BLK_F_INNEROS_SWAPMAP,
 };
 
 static struct virtio_driver virtio_blk = {

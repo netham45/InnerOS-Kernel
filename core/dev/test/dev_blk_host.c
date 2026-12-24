@@ -623,8 +623,10 @@ static int drv_setup_queue(struct drv *d, int qi, int qnum)
  * writable disk probed).  The FUA test clears this to negotiate FUA. */
 #define T_BLK_F_FUA 63          /* = DEV_BLK_F_FUA (core/dev/dev_internal.h); this file does not include it */
 #define T_BLK_F_NONROT 62       /* = DEV_BLK_F_NONROT: the solid-state bit, also declined by a stock driver */
-#define T_DECLINE_VENDOR ((1ull << T_BLK_F_FUA) | (1ull << T_BLK_F_NONROT))
+#define T_DECLINE_VENDOR ((1ull << T_BLK_F_FUA) | (1ull << T_BLK_F_NONROT) | (1ull << 61))    /* 61 = DEV_BLK_F_SWAPMAP */
 static uint64_t g_drv_decline = T_DECLINE_VENDOR;
+extern int dev_blk_file_test_no_cap;
+extern unsigned dev_blk_file_test_cache_blocks;
 
 static void drv_probe(struct drv *d, int index, int nqueues, int qnum)
 {
@@ -1128,7 +1130,7 @@ static void t_short_reads_yield_to_write_and_flush(void)
     CHECK_EQ(begin_queues(LKL_BOOT_F_DISK_SWAP, DISK, DISK, &d, 1), 0);
     source = arena_alloc(small);
     memset(source, 0x5a, small);
-    atomic_store(&g_read_delay_all_us, 5000);
+    atomic_store(&g_read_delay_all_us, 50000);              /* long enough that no call of the first batch ends before they are counted */
     for (int i = 0; i < READS; i++) {
         page = arena_alloc(small);
         reads[i] = blk_submit_q(&d, 0, 0, 24 * (1 << 20) / 512, 1, &page, &small, 1);
@@ -2203,7 +2205,7 @@ static void t_swap_deferred_error_fails_read(void)
     end();
 }
 
-/* The swap ring uses 8x the configured root ring, but neither its bytes nor
+/* The swap ring uses 2x the configured root ring, but neither its bytes nor
  * detached-job pool can grow while host writes are blocked. Full-ring heads
  * retain write-through semantics, and all bytes reach the file at FLUSH. */
 static void t_swap_cache_bounded(void)
@@ -2221,9 +2223,9 @@ static void t_swap_cache_bounded(void)
     for (int i = 0; i < WRITES; i++)
         req[i] = blk_submit(&d, 1, (uint64_t)i * (BYTES / 512), 1, &src, &len, 0);
     drv_notify(&d, 0);
-    CHECK(drv_wait_used(&d, 0, 16, 1000));
+    CHECK(drv_wait_used(&d, 0, 4, 1000));
     CHECK_EQ(__atomic_load_n(&d.q[0].used->idx, __ATOMIC_ACQUIRE),
-             (LKL_TARGET_BLK_WB_BYTES * 8) / BYTES);
+             (LKL_TARGET_BLK_WB_BYTES * 2) / BYTES);
     atomic_store(&g_write_gate_off, -1);
     CHECK(drv_wait_used(&d, 0, WRITES, 10000));
     for (int i = 0; i < WRITES; i++)
@@ -2518,6 +2520,7 @@ extern void dev_blk_wlog_tick(void);
 
 #include "dev_blk_bfs_sync_host.inc"                        /* BFS batch writes: coalesced holes, the bitmap sync, group commit, failure */
 #include "dev_blk_readcache_host.inc"                       /* the sub-block read cache */
+#include "dev_blk_diskpath_host.inc"                        /* joined reads, the gate, the swap page map */
 #include "dev_blk_trim_host.inc"                           /* the swap disk's host-dirty bound (trim) */
 
 static void t_concurrent_reads(void)
@@ -3839,6 +3842,8 @@ int main(void)
     g_ops.thread_create = mock_thread_create_maybe_fail; g_ops.thread_join = mock_thread_join; g_ops.panic = mock_panic;
     g_ops.time = mock_time_ns;
     dev_test_curthread = mock_curthread;
+    dev_blk_file_test_no_cap = 1;           /* the tests below pin the scheduler's own concurrency; t_gate_* turn the gate on */
+    dev_blk_file_test_cache_blocks = 64;    /* small enough for the eviction tests */
     g_irq_thread_run = 1;
     pthread_create(&g_irq_thread, NULL, irq_thread, NULL);
 #ifdef PROF_TESTS
@@ -4018,6 +4023,9 @@ int main(void)
     t_bfs_failed_batch();
     t_bfs_group_commit();
     t_read_cache();
+    t_cache_join();
+    t_gate();
+    t_swapmap();
     t_concurrent_reads();
     t_read_only();
     t_bad_rings();
