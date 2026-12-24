@@ -4,14 +4,21 @@
  *
  * Presents frames of one known colour to an X11 window (Xwayland) through Venus' X11 WSI, then reads the
  * window back with XGetImage: Xwayland/glamor reads the presented Vulkan image through OpenGL (virgl), so a
- * Venus buffer is read back through the desktop's GL. Every tenth frame the 16x16 grid of the window must show
- * the colour of that frame within 2 s (max_shown_ms: the slowest). One JSON line every second and at the end;
- * exit 0 only if every check matched and no Vulkan call failed. */
+ * Venus buffer is read back through the desktop's GL. After every tenth frame no more are presented until the
+ * window shows it. Until then every read must be one whole frame, never older than the one read before; a check
+ * fails on any other colour, on two frames at once, on a step back, or when the window stands still for 30 s.
+ * How long it takes is not a failure (max_shown_ms: the slowest): on a busy host with a software GPU the four
+ * queued frames and the reads themselves take seconds. One JSON line every second and at the end; exit 0 only if
+ * every check matched and no Vulkan call failed.
+ *
+ * "older than before" with a guest Mesa before 26.0 can be Mesa's own fault: its Venus driver draws into an image
+ * again without waiting for the X server's copy of it, so a newer frame shows early (fixed by Mesa 849e3552e805). */
 #define _GNU_SOURCE
 #define VK_USE_PLATFORM_XLIB_KHR 1
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,12 +31,18 @@ static const char *name = "tb-vkwsi";
 static volatile sig_atomic_t stop;
 static struct { uint64_t frames, checks, mismatched_checks, bad_pixels, vk_errors; int last_error; double max_shown_ms; } st;
 
-static double now_s(void)
+#define STILL_S 30.0                        /* a window that shows no newer frame for this long is stuck */
+#define STILL_NS 30000000000ull
+
+static double clock_s(clockid_t id)
 {
     struct timespec t;
-    clock_gettime(CLOCK_REALTIME, &t);
+    clock_gettime(id, &t);
     return t.tv_sec + t.tv_nsec / 1e9;
 }
+
+static double now_s(void) { return clock_s(CLOCK_REALTIME); }           /* the reports' time, shared with the host */
+static double mono_s(void) { return clock_s(CLOCK_MONOTONIC); }         /* durations: the guest's time may be set */
 
 static void on_signal(int sig) { (void)sig; stop = 1; }
 
@@ -57,6 +70,18 @@ static void colour(uint64_t frame, uint8_t rgb[3])
     rgb[0] = (uint8_t)(frame * 37 + 11);
     rgb[1] = (uint8_t)(frame * 91 + 23);
     rgb[2] = (uint8_t)(frame * 13 + 47);
+}
+
+/* How many frames before `last` had this colour, -1 if none of the last 256 (the colours repeat after that). */
+static int frames_back(unsigned long pixel, uint64_t last)
+{
+    for (uint64_t back = 0; back < 256 && back <= last; back++) {
+        uint8_t rgb[3];
+        colour(last - back, rgb);
+        if (pixel == (((unsigned long)rgb[0] << 16) | ((unsigned long)rgb[1] << 8) | rgb[2]))
+            return (int)back;
+    }
+    return -1;
 }
 
 int main(int argc, char **argv)
@@ -163,12 +188,12 @@ int main(int argc, char **argv)
            now_s(), name, dp.deviceName, format.format, nimages, size);
     fflush(stdout);
 
-    double start = now_s(), last = start;
-    while (!stop && now_s() - start < seconds) {
+    double start = mono_s(), last = start;
+    while (!stop && mono_s() - start < seconds) {
         uint8_t rgb[3];
         colour(st.frames, rgb);
         uint32_t index;
-        if (!ok(vkAcquireNextImageKHR(device, swapchain, 5000000000ull, acquired, VK_NULL_HANDLE, &index), "vkAcquireNextImageKHR"))
+        if (!ok(vkAcquireNextImageKHR(device, swapchain, STILL_NS, acquired, VK_NULL_HANDLE, &index), "vkAcquireNextImageKHR"))
             break;
         VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
         vkBeginCommandBuffer(cmd, &bi);
@@ -197,20 +222,25 @@ int main(int argc, char **argv)
             .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &index };
         if (!ok(vkQueuePresentKHR(queue, &present), "vkQueuePresentKHR"))
             break;
-        if (!ok(vkWaitForFences(device, 1, &fence, VK_TRUE, 5000000000ull), "vkWaitForFences"))
+        if (!ok(vkWaitForFences(device, 1, &fence, VK_TRUE, STILL_NS), "vkWaitForFences"))
             break;
         vkResetFences(device, 1, &fence);
         st.frames++;
         if (st.frames % 10 == 0) {
             /* Presentation is queued (FIFO): the window shows the last presented frame once the X server has taken every
-             * frame before it. Read the window back until it does, for at most 2 s. */
+             * frame before it. Read the window back until it does. */
             vkQueueWaitIdle(queue);
-            uint64_t bad = 0;
-            unsigned long want = ((unsigned long)rgb[0] << 16) | ((unsigned long)rgb[1] << 8) | rgb[2], got = 0;
-            double shown_ms = -1, t_check = now_s();
-            while (now_s() - t_check < 2.0) {
+            uint64_t bad;
+            unsigned long want = ((unsigned long)rgb[0] << 16) | ((unsigned long)rgb[1] << 8) | rgb[2], got;
+            const char *wrong = NULL;
+            int seen = INT_MAX;             /* frames back at the last read */
+            double t_check = mono_s(), t_moved = t_check;
+            for (;;) {
                 XImage *image = XGetImage(display, window, 0, 0, (unsigned)size, (unsigned)size, AllPlanes, ZPixmap);
+                unsigned long first = image ? XGetPixel(image, size / 32, size / 32) & 0xffffff : 0;
+                int whole = image != NULL;
                 bad = image ? 0 : 256;
+                got = first;
                 for (int y = 0; image && y < 16; y++)
                     for (int x = 0; x < 16; x++) {
                         unsigned long pixel = XGetPixel(image, x * size / 16 + size / 32, y * size / 16 + size / 32) & 0xffffff;
@@ -219,26 +249,38 @@ int main(int argc, char **argv)
                                 got = pixel;
                             bad++;
                         }
+                        whole &= pixel == first;
                     }
                 if (image)
                     XDestroyImage(image);
-                if (!bad) {
-                    shown_ms = (now_s() - t_check) * 1e3;
+                if (!bad)
+                    break;
+                int back = whole ? frames_back(first, st.frames - 1) : -1;
+                if (back < 0 || back > seen) {
+                    wrong = !image ? "unreadable" : !whole ? "torn" : back < 0 ? "no frame" : "older than before";
+                    break;
+                }
+                if (back < seen) {
+                    seen = back;
+                    t_moved = mono_s();
+                } else if (mono_s() - t_moved > STILL_S) {
+                    wrong = "stuck";
                     break;
                 }
                 usleep(20000);
             }
-            if (shown_ms > st.max_shown_ms)
+            double shown_ms = (mono_s() - t_check) * 1e3;
+            if (!wrong && shown_ms > st.max_shown_ms)
                 st.max_shown_ms = shown_ms;
             st.checks++;
-            st.mismatched_checks += bad != 0;
+            st.mismatched_checks += wrong != NULL;
             st.bad_pixels += bad;
-            if (bad && st.mismatched_checks <= 10)
-                printf("{\"t\":%.3f,\"name\":\"%s\",\"event\":\"mismatch\",\"frame\":%" PRIu64 ",\"bad_pixels\":%" PRIu64 ",\"got\":\"%06lx\",\"want\":\"%06lx\"}\n",
-                       now_s(), name, st.frames, bad, got, want);
+            if (wrong && st.mismatched_checks <= 10)
+                printf("{\"t\":%.3f,\"name\":\"%s\",\"event\":\"mismatch\",\"wrong\":\"%s\",\"frame\":%" PRIu64 ",\"bad_pixels\":%" PRIu64
+                       ",\"got\":\"%06lx\",\"want\":\"%06lx\"}\n", now_s(), name, wrong, st.frames, bad, got, want);
         }
-        if (now_s() - last >= 1) {
-            last = now_s();
+        if (mono_s() - last >= 1) {
+            last = mono_s();
             report("progress");
         }
     }
