@@ -308,6 +308,10 @@ static int is_adapter(ps5_u64 v)
            v == (ps5_u64)ps5_ki_kern_setsockopt ||
            v == (ps5_u64)ps5_ki_kern_getsockopt ||
            v == (ps5_u64)ps5_ki_kern_shutdown ||
+           v == (ps5_u64)ps5_ki_so_setsockopt ||
+           v == (ps5_u64)ps5_ki_so_getsockopt ||
+           v == (ps5_u64)ps5_ki_so_shutdown ||
+           v == (ps5_u64)ps5_ki_so_sockaddr ||
            v == (ps5_u64)ps5_ki_soupcall_set ||
            v == (ps5_u64)ps5_ki_soupcall_clear ||
            v == (ps5_u64)ps5_ki_solisten_upcall_set;

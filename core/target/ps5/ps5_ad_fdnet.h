@@ -42,6 +42,7 @@ struct ps5_fdnet_raw {
     ps5_u64 upcall_lo;                  /* address of the first CFI thunk of the upcall table */
     ps5_u32 upcall_n;                   /* number of thunks */
     ps5_u32 uio_sysspace;               /* UIO_SYSSPACE (1) */
+    void *(*m_uiotombuf)(void *uio, int how, int len, int align, int flags);
 };
 
 /* Fills the raw table from text + raw offsets and installs it. */
@@ -75,6 +76,10 @@ int ps5_ki_kern_recvit(void *td, int s, void *msghdr, int fromseg, void **contro
 int ps5_ki_kern_setsockopt(void *td, int s, int level, int name, const void *val, int valseg, unsigned int valsize);
 int ps5_ki_kern_getsockopt(void *td, int s, int level, int name, void *val, int valseg, unsigned int *valsize);
 int ps5_ki_kern_shutdown(void *td, int s, int how);
+int ps5_ki_so_setsockopt(void *so, int level, int name, const void *val, unsigned int valsize, void *td);
+int ps5_ki_so_getsockopt(void *so, int level, int name, void *val, unsigned int *valsize, void *td);
+int ps5_ki_so_shutdown(void *so, int how, void *td);
+int ps5_ki_so_sockaddr(void *so, int peer, void **sa);
 void ps5_ki_soupcall_set(void *so, int which, int (*func)(void *so, void *arg, int waitflag), void *arg);
 void ps5_ki_soupcall_clear(void *so, int which);
 void ps5_ki_solisten_upcall_set(void *so, int (*func)(void *so, void *arg, int waitflag), void *arg);

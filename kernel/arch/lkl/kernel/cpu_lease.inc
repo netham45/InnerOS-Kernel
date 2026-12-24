@@ -1247,7 +1247,7 @@ static void lkl_cpu_release_locked(struct lkl_cpu *cpu)
 	__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
 }
 
-static void lkl_cpu_release(struct lkl_cpu *cpu, struct task_struct *detached)
+static void lkl_cpu_release(struct lkl_cpu *cpu, struct task_struct *detached, bool keep_lend)
 {
 	lkl_thread_t self = lkl_cpu_owner_tid(cpu);
 
@@ -1260,8 +1260,9 @@ static void lkl_cpu_release(struct lkl_cpu *cpu, struct task_struct *detached)
 	lkl_cpu_clear_owner_pinned(cpu, self, false);
 	__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
 	/* The token is released (every lkl_cpu_put, put_for_bind, put_blocked, hostop_release): the thread returns to the priority its own mapping gives it.  The host
-	 * op ends the self-lend made at the acquisition or at a lease sleep (sleep_pri sites 1-3, 6); a thread that is not lent returns at once. */
-	if (lkl_ops->sleep_pri)
+	 * op ends the self-lend made at the acquisition or at a lease sleep (sleep_pri sites 1-3, 6); a thread that is not lent returns at once.
+	 * Not around a host operation: that call still holds what it took (a socket, a kernel lock), so it finishes at the raised priority. */
+	if (!keep_lend && lkl_ops->sleep_pri)
 		lkl_ops->sleep_pri(7);
 }
 
@@ -1327,7 +1328,7 @@ static void lkl_cpu_put_internal(bool release_control, unsigned int reason)
 	lkl_cpu_acct_hold_end(cpu);
 	pf_token_release(cpu->id, reason);
 	lkl_thread_token_leave();
-	lkl_cpu_release(cpu, detached);
+	lkl_cpu_release(cpu, detached, reason == 3 /* hostop_release */);
 	if (drop_control)
 		lkl_cpu_release_control();
 }
@@ -1361,7 +1362,7 @@ void lkl_cpu_put_blocked(void)
 	lkl_irq_enable_for_release(cpu->id);
 	lkl_thread_set_current(NULL);
 
-	lkl_cpu_release(cpu, NULL);
+	lkl_cpu_release(cpu, NULL, false);
 }
 
 int lkl_cpu_resume_detached(struct task_struct *p, int pinned_cpu)
@@ -1431,6 +1432,8 @@ void lkl_cpu_yield_detached(struct task_struct *p)
 		return;
 	if (unlikely(!lkl_cpu_hostop_release(&state)))
 		return;
+	if (lkl_ops->sleep_pri)
+		lkl_ops->sleep_pri(7);		/* a yield: not a host operation that must finish first */
 	lkl_cpu_hostop_reacquire(&state);
 }
 #else

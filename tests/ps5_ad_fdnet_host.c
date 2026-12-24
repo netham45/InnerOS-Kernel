@@ -101,13 +101,15 @@ static int listen_ret; static unsigned last_listen[2];
 static int accept_ret_override; static void **last_accept_name; static unsigned *last_accept_len; static int accept_fd = 12;
 static int shutdown_ret; static int last_how; static void *last_shutdown_so;
 static unsigned long long expect_rights0;     /* the lookup of the operation under test must carry exactly these rights */
-static int sosend_err, sosend_consume;        /* scripted sosend result; bytes it consumes before failing/succeeding */
+static int sosend_err;                        /* scripted sosend result */
+static int uiotombuf_fail;                    /* this many m_uiotombuf calls find no memory */
+static int n_uiotombuf, n_pause, last_how_mbuf, last_align, last_len;
+static unsigned char chain[4];                /* the mbuf chain: a token */
 static struct { void *so, *to, *top, *control, *td7; int flags; unsigned long long iov, iovcnt, resid0, offset; unsigned segflg, rw; unsigned long long uio_td; } last_send;
 static int control_live;                      /* 1 while a control mbuf has not been consumed; 2 after */
 static int sosetopt_ret, sogetopt_ret; static unsigned sogetopt_valsize_out = 4;
 static struct { void *so; unsigned dir, level, name; unsigned long long val, valsize, td; void *td3; unsigned char bytes[16]; } last_set, last_get;
 static unsigned char get_out[16] = { 1, 2, 3, 4 };
-static int sosend_sets_flag12 = 1;
 
 static struct fake_file *fd_lookup(int fd)
 {
@@ -211,21 +213,51 @@ static int m_soshutdown(void *so, int how)
     last_shutdown_so = so; last_how = how;
     return shutdown_ret;
 }
-static int m_sosend(void *so, void *to, void *uio, void *top, void *control, int flags, void *td7)
-{
-    struct { unsigned long long iov, iovcnt, offset, resid; unsigned segflg, rw; unsigned long long td; } *u = uio;
+struct muio { unsigned long long iov, iovcnt, offset, resid; unsigned segflg, rw; unsigned long long td; };
 
-    n_sosend++;
-    VIOL_IF(u == NULL);
-    last_send.so = so; last_send.to = to; last_send.top = top; last_send.control = control; last_send.flags = flags; last_send.td7 = td7;
+static void *m_uiotombuf(void *uio, int how, int len, int align, int flags)
+{
+    struct muio *u = uio;
+
+    n_uiotombuf++;
+    last_how_mbuf = how; last_align = align; last_len = len;
+    VIOL_IF(flags != 2);                              /* M_PKTHDR */
     last_send.iov = u->iov; last_send.iovcnt = u->iovcnt; last_send.resid0 = u->resid; last_send.offset = u->offset; last_send.segflg = u->segflg; last_send.rw = u->rw;
     last_send.uio_td = u->td;
-    VIOL_IF(top != NULL);
-    VIOL_IF(td7 != TD || u->td != (unsigned long long)TD);
-    if (sosend_sets_flag12) ((unsigned char *)so)[0x12] |= 0x80;
+    if (uiotombuf_fail != 0) { uiotombuf_fail--; return NULL; }          /* nothing consumed */
+    u->resid -= (unsigned long long)len < u->resid ? (unsigned long long)len : u->resid;
+    return chain;
+}
+static int m_sosend(void *so, void *to, void *uio, void *top, void *control, int flags, void *td7)
+{
+    n_sosend++;
+    last_send.so = so; last_send.to = to; last_send.top = top; last_send.control = control; last_send.flags = flags; last_send.td7 = td7;
+    VIOL_IF(uio != NULL || top != (void *)chain);     /* the chain is built outside sosend, which therefore never sleeps for memory */
+    VIOL_IF(td7 != TD);
+    ((unsigned char *)so)[0x12] |= 0x80;
     if (control) { VIOL_IF(control_live != 1); control_live = 2; }      /* sosend consumes the control mbuf */
-    u->resid -= (unsigned long long)sosend_consume;
     return sosend_err;
+}
+static int m_pause(const char *wmesg, long long sbt, long long pr, int flags)
+{
+    (void)wmesg; (void)pr; (void)flags;
+    VIOL_IF(sbt <= 0);
+    n_pause++;
+    return 0;
+}
+
+/* the socket the send length is read from: so_proto->pr_flags and so_snd's counters */
+struct lkl_kabi lkl_core_kabi = { .socket_so_snd = 0x1d0, .sockbuf_sb_hiwat = 0, .sockbuf_sb_ccc = 4, .sockbuf_sb_mbmax = 8, .sockbuf_sb_mbcnt = 12,
+                                        .sockbuf_sb_lowat = 16 };
+static unsigned char protosw[0x100] __attribute__((aligned(16)));
+
+static void model_sndbuf(unsigned char *so, unsigned hiwat, unsigned used, unsigned lowat, int atomic)
+{
+    unsigned *sb = (unsigned *)(so + 0x1d0);
+
+    *(void **)(so + ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_PROTO)) = protosw;
+    *(unsigned short *)(protosw + ps5_fw(PS5_FW_PS5_OFF_PROTOSW_FLAGS)) = atomic ? 1 : 0;
+    sb[0] = hiwat; sb[1] = used; sb[2] = 8 * hiwat; sb[3] = 0; sb[4] = lowat;
 }
 static int m_sosetopt(void *so, void *sopt, void *td)
 {
@@ -284,7 +316,7 @@ static void bind_mocks(void)
 {
     mocks.fget = m_fget; mocks.fdrop = m_fdrop; mocks.openat = m_openat; mocks.fsync = m_fsync;
     mocks.socket_body = m_socket; mocks.listen_body = m_listen; mocks.accept4 = m_accept; mocks.getsock = m_getsock;
-    mocks.soshutdown = m_soshutdown; mocks.sosend = m_sosend; mocks.sosetopt = m_sosetopt; mocks.sogetopt = m_sogetopt;
+    mocks.soshutdown = m_soshutdown; mocks.sosend = m_sosend; mocks.m_uiotombuf = m_uiotombuf; mocks.sosetopt = m_sosetopt; mocks.sogetopt = m_sogetopt;
     mocks.m_freem = m_freem; mocks.soupcall_clear = m_soupcall_clear; mocks.mtx_lock = m_lock; mocks.mtx_unlock = m_unlock; mocks.tdsignal = m_tdsignal;
     mocks.upcall_lo = (unsigned long long)(void *)thunks; mocks.upcall_n = 0xa5; mocks.uio_sysspace = 1;
     ps5_ad_fdnet_bind_raw(&mocks);
@@ -298,11 +330,11 @@ static void reset(void)
     fileA.f_data = soA; fileA.f_type = 2; fileB.f_data = soB; fileB.f_type = 0; fileC.f_data = soC; fileC.f_type = 2;
     *(void **)(td_mem + 8) = proc_mem;
     held_n = 0;
-    sosend_err = 0; sosend_consume = 0; control_live = 0; sosetopt_ret = 0; sogetopt_ret = 0; sogetopt_valsize_out = 4;
+    sosend_err = 0; control_live = 0; sosetopt_ret = 0; sogetopt_ret = 0; sogetopt_valsize_out = 4;
     shutdown_ret = 0; socket_ret = 0; listen_ret = 0; accept_ret_override = 0; openat_ret = 0; fsync_ret = 0;
     n_fget = n_fdrop = n_openat = n_fsync = n_socket = n_listen = n_accept = n_getsock = n_shutdown = n_sosend = n_setopt = n_getopt = n_freem = n_clear = n_sig = 0;
+    n_uiotombuf = n_pause = uiotombuf_fail = 0;
     lock_calls = unlock_calls = 0;
-    sosend_sets_flag12 = 1;
 }
 
 static int files_balanced(void) { return fileA.f_count == 0 && fileB.f_count == 0; }
@@ -357,6 +389,7 @@ static void test_bind_install(void)
     CHECK(!ps5_ad_fdnet_upcall_ok(0));
     CHECK(!ps5_ad_fdnet_upcall_ok(b.text + 0x2b5a30ull));        /* the loader's own thunks lie outside the table */
     memset(&imp, 0, sizeof(imp));
+    k->pause_sbt = (void *)m_pause;                       /* what the channel sends pause with */
     ps5_ad_fdnet_install(k);
     typecheck(k);
     CHECK(*(unsigned long long *)(void *)&k->fget == (unsigned long long)ps5_ki_fget);
@@ -545,6 +578,7 @@ static void test_setopt(void)
 static void sendcase_reset(void)
 {
     reset();
+    model_sndbuf(soA, 65536, 0, 2048, 0);
     expect_rights0 = 0x0200000000000002ull;
 }
 
@@ -565,17 +599,22 @@ static void test_sendit(void)
     sendcase_reset();
     TD_RET = 99;
     e = ps5_ki_kern_sendit(TD, 5, &m, 0x80 | 0x20000, NULL, 1);
-    CHECK(e == 0 && n_sosend == 1 && last_send.so == soA && last_send.to == NULL && last_send.top == NULL && last_send.control == NULL);
-    CHECK(last_send.iov == m.iov && last_send.iovcnt == 1 && last_send.resid0 == 5 && last_send.offset == 0 && last_send.segflg == 1 && last_send.rw == 1 && last_send.flags == (0x80 | 0x20000));
-    CHECK(sosend_consume == 0 && TD_RET == 0);                    /* nothing consumed by the mock: len - resid = 0 */
-    sendcase_reset();
-    sosend_consume = 5;
-    e = ps5_ki_kern_sendit(TD, 5, &m, 0x80, NULL, 1);
-    CHECK(e == 0 && TD_RET == 5 && (soA[0x12] & 0x80) == 0 && files_balanced() && n_fdrop == 1 && n_freem == 0);
+    CHECK(e == 0 && n_sosend == 1 && last_send.so == soA && last_send.to == NULL && last_send.control == NULL && last_send.flags == (0x80 | 0x20000));
+    CHECK(last_send.iov == m.iov && last_send.iovcnt == 1 && last_send.resid0 == 5 && last_send.offset == 0 && last_send.segflg == 1 && last_send.rw == 1 && last_send.uio_td == (unsigned long long)TD);
+    CHECK(TD_RET == 5 && (soA[0x12] & 0x80) == 0 && files_balanced() && n_fdrop == 1 && n_freem == 0);
+    CHECK(last_how_mbuf == (0x1 | 0x400) && last_align == 0);      /* M_NOWAIT | M_USE_RESERVE: never an unbounded sleep for memory */
     sendcase_reset();                                              /* three iovecs, summed */
-    m.iovlen = 3; sosend_consume = 16;
+    m.iovlen = 3;
     e = ps5_ki_kern_sendit(TD, 5, &m, 0, NULL, 1);
     CHECK(e == 0 && last_send.resid0 == 16 && last_send.iovcnt == 3 && TD_RET == 16);
+    sendcase_reset();                                              /* a stream takes what the send buffer holds; an atomic protocol all of it */
+    model_sndbuf(soA, 32, 20, 4, 0);
+    e = ps5_ki_kern_sendit(TD, 5, &m, 0, NULL, 1);
+    CHECK(e == 0 && last_len == 12 && TD_RET == 12);
+    sendcase_reset();
+    model_sndbuf(soA, 32, 20, 4, 1);
+    e = ps5_ki_kern_sendit(TD, 5, &m, 0, NULL, 1);
+    CHECK(e == 0 && last_len == 16 && TD_RET == 16 && last_align != 0);
     sendcase_reset();                                              /* explicit zero iovlen / negative iovlen: nothing summed, no overrun */
     m.iovlen = 0;
     e = ps5_ki_kern_sendit(TD, 5, &m, 0, NULL, 1);
@@ -588,7 +627,7 @@ static void test_sendit(void)
     sendcase_reset();                                              /* a destination name, a control mbuf (consumed by sosend, not freed by the adapter) */
     m.name = 0x2000;
     expect_rights0 = 0x0200000080000002ull;
-    control_live = 1; sosend_consume = 5;
+    control_live = 1;
     e = ps5_ki_kern_sendit(TD, 5, &m, 0, ctl, 1);
     CHECK(e == 0 && last_send.to == (void *)0x2000 && last_send.control == ctl && control_live == 2 && n_freem == 0);
     m.name = 0;
@@ -597,51 +636,25 @@ static void test_sendit(void)
     e = ps5_ki_kern_sendit(TD, 5, &m, 0, NULL, 0);
     CHECK(e == 0 && last_send.segflg == 0);
 
-    /* errors */
+    /* no mbufs: pause and try again; a non-blocking send gives up after one pause, a blocking one after its bound; the control mbuf is freed once */
     sendcase_reset();
-    sosend_err = 54; sosend_consume = 0; TD_RET = 77;
-    e = ps5_ki_kern_sendit(TD, 5, &m, 0, NULL, 1);                 /* nothing sent: the error */
+    uiotombuf_fail = 3;
+    e = ps5_ki_kern_sendit(TD, 5, &m, 0, NULL, 1);
+    CHECK(e == 0 && TD_RET == 5 && n_uiotombuf == 4 && n_pause == 3 && n_sosend == 1);
+    sendcase_reset();
+    uiotombuf_fail = 100; control_live = 1; TD_RET = 77;
+    e = ps5_ki_kern_sendit(TD, 5, &m, 0x80, ctl, 1);
+    CHECK(e == 35 && TD_RET == 77 && n_pause == 1 && n_sosend == 0 && n_freem == 1 && files_balanced());
+    sendcase_reset();
+    uiotombuf_fail = 1000000;
+    e = ps5_ki_kern_sendit(TD, 5, &m, 0, NULL, 1);
+    CHECK(e == 35 && n_pause > 1000 && n_sosend == 0 && files_balanced());
+
+    /* errors: nothing was queued */
+    sendcase_reset();
+    sosend_err = 54; TD_RET = 77;
+    e = ps5_ki_kern_sendit(TD, 5, &m, 0, NULL, 1);
     CHECK(e == 54 && TD_RET == 77 && (soA[0x12] & 0x80) == 0 && files_balanced() && n_sig == 0);
-    {
-        static const int soft[3] = { 35, 4, -1 };               /* EWOULDBLOCK, EINTR, ERESTART */
-        int k;
-
-        for (k = 0; k < 3; k++) {
-            sendcase_reset();
-            sosend_err = soft[k]; sosend_consume = 0; TD_RET = 77;
-            e = ps5_ki_kern_sendit(TD, 5, &m, 0x80, NULL, 1);
-            CHECK(e == soft[k] && TD_RET == 77 && files_balanced()); /* no progress: retain the error */
-        }
-        for (k = 0; k < 3; k++) {
-            sendcase_reset();
-            sosend_err = soft[k]; sosend_consume = 3; TD_RET = 0;
-            e = ps5_ki_kern_sendit(TD, 5, &m, 0, NULL, 1);
-            CHECK(e == 0 && TD_RET == 3 && files_balanced() && (soA[0x12] & 0x80) == 0);
-        }
-    }
-    sendcase_reset();
-    sosend_err = 54; sosend_consume = 3; TD_RET = 77;              /* a hard error after a partial transfer stays an error */
-    e = ps5_ki_kern_sendit(TD, 5, &m, 0, NULL, 1);
-    CHECK(e == 54 && TD_RET == 77);
-
-    /* Sony errno 167 with a partial transfer.  so+0x10 bit 0x800000 IS bit 7 of the byte at so+0x12 that the body clears afterwards (dis 0x558016 vs 0x557f97):
-     * the 167 branch tests it and sets 0x10000 first, the unconditional clear follows. */
-    sendcase_reset();
-    sosend_err = 167; sosend_consume = 2; sosend_sets_flag12 = 0; *(unsigned *)(soA + 0x10) = 0x800000;
-    e = ps5_ki_kern_sendit(TD, 5, &m, 0, NULL, 1);
-    CHECK(e == 0 && TD_RET == 2 && *(unsigned *)(soA + 0x10) == 0x010000);
-    sendcase_reset();
-    sosend_err = 167; sosend_consume = 2; sosend_sets_flag12 = 0; *(unsigned *)(soA + 0x10) = 0x1;
-    e = ps5_ki_kern_sendit(TD, 5, &m, 0, NULL, 1);
-    CHECK(e == 0 && TD_RET == 2 && *(unsigned *)(soA + 0x10) == 0x1);
-    sendcase_reset();                                              /* the model's sosend raises the bit itself */
-    sosend_err = 167; sosend_consume = 2; *(unsigned *)(soA + 0x10) = 0x1;
-    e = ps5_ki_kern_sendit(TD, 5, &m, 0, NULL, 1);
-    CHECK(e == 0 && TD_RET == 2 && *(unsigned *)(soA + 0x10) == 0x010001);
-    sendcase_reset();                                              /* 167 with nothing sent: an error */
-    sosend_err = 167; sosend_consume = 0; TD_RET = 5;
-    e = ps5_ki_kern_sendit(TD, 5, &m, 0, NULL, 1);
-    CHECK(e == 167 && TD_RET == 5);
 
     /* EPIPE and SIGPIPE */
     {
@@ -662,13 +675,9 @@ static void test_sendit(void)
         e = ps5_ki_kern_sendit(TD, 5, &m, 0x80, NULL, 1);
         CHECK(e == 32 && n_sig == 0 && lock_calls == 0);
         sendcase_reset();
-        sosend_err = 32; sosend_consume = 2; *(unsigned *)(soA + 8) = 0x4;  /* other so_options bits do not suppress it */
+        sosend_err = 32; *(unsigned *)(soA + 8) = 0x4;                   /* other so_options bits do not suppress it */
         e = ps5_ki_kern_sendit(TD, 5, &m, 0, NULL, 1);
-        CHECK(e == 32 && n_sig == 1 && TD_RET == 0);                    /* partial + EPIPE: still the error */
-        sendcase_reset();
-        sosend_err = 54;
-        e = ps5_ki_kern_sendit(TD, 5, &m, 0, NULL, 1);
-        CHECK(n_sig == 0);
+        CHECK(e == 32 && n_sig == 1);
     }
 
     /* early exits free the control mbuf exactly once and call no sosend */
@@ -708,20 +717,19 @@ static void test_sosend_direct(void)
     uio.segflg = 1;
     uio.rw = 1;
     uio.td = (unsigned long long)(void *)TD;
-    sosend_consume = 16;
     e = ps5_ki_sosend(soA, NULL, &uio, NULL, NULL, 0x80 | 0x20000, TD);
-    CHECK(e == 0 && uio.resid == 0 && n_sosend == 1 && n_getsock == 0 &&
-          n_fdrop == 0 && last_send.iovcnt == 2 && last_send.iov == uio.iov &&
-          (soA[0x12] & 0x80) == 0);
-    sendcase_reset();
+    CHECK(e == 0 && uio.resid == 0 && n_sosend == 1 && n_getsock == 0 && n_fdrop == 0 && last_send.iovcnt == 2 && (soA[0x12] & 0x80) == 0 &&
+          last_how_mbuf == 0x1);                                          /* M_NOWAIT, no reserve: a guest socket */
+    sendcase_reset();                                                     /* no memory: told at once, nothing consumed, no pause */
     uio.resid = 16;
-    sosend_err = 167;
-    sosend_consume = 2;
-    sosend_sets_flag12 = 0;
-    *(unsigned *)(soA + 0x10) = 0x800000;
-    e = ps5_ki_sosend(soA, NULL, &uio, NULL, NULL, 0x80 | 0x20000, TD);
-    CHECK(e == 0 && uio.resid == 14 && n_sosend == 1 && n_getsock == 0 &&
-          n_fdrop == 0 && *(unsigned *)(soA + 0x10) == 0x010000);
+    uiotombuf_fail = 1;
+    e = ps5_ki_sosend(soA, NULL, &uio, NULL, NULL, 0x80, TD);
+    CHECK(e == LKL_SOSEND_NOMBUF && uio.resid == 16 && n_sosend == 0 && n_pause == 0);
+    sendcase_reset();                                                     /* a refused send leaves the whole request */
+    uio.resid = 16;
+    sosend_err = 54;
+    e = ps5_ki_sosend(soA, NULL, &uio, NULL, NULL, 0x80, TD);
+    CHECK(e == 54 && uio.resid == 16);
 }
 
 

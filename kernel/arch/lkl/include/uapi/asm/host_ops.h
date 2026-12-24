@@ -189,6 +189,15 @@ enum lkl_host_socket_event {
 	LKL_HOST_SOCKET_HANGUP = 0x010,
 };
 
+/*
+ * Two results of host_socket() that are not errnos (they lie below -MAX_ERRNO):
+ *   BUSY    another call holds the part of the socket this one needs (same direction, or a close / connect / accept): nothing was done, call again.
+ *           The core never makes a caller wait behind a busy socket, so a caller that holds a guest CPU never sleeps in the host for one.
+ *   NOBUFS  a send found no host memory for its buffers and did not sleep for it: nothing was sent.  No writable event follows; retry on a timer.
+ */
+#define LKL_HOST_SOCKET_BUSY		(-0x10000)
+#define LKL_HOST_SOCKET_NOBUFS		(-0x10001)
+
 #define LKL_HOST_SOCKET_SLOTS		4096
 #define LKL_HOST_SOCKET_READY_WORDS	(LKL_HOST_SOCKET_SLOTS / 64)
 #define LKL_HOST_SOCKET_READY_UNKNOWN	0x80000000U

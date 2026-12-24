@@ -89,6 +89,8 @@ MUTANTS = [
     ('rsv order', '    rsv[0] = fd1;\n    rsv[1] = fd2;', '    rsv[0] = fd2;\n    rsv[1] = fd1;'),
     ('m_get2 argument order', 'return raw.m_get2(size, how, type, flags);', 'return raw.m_get2(size, flags, type, how);'),
     ('m_get2 size', 'return raw.m_get2(size, how, type, flags);', 'return raw.m_get2(size + 8, how, type, flags);'),
+    ('m_get2 may sleep for memory', 'm = raw.m_get2(size, (how & ~0x0002) | 0x0401 /* M_NOWAIT | M_USE_RESERVE */, type, flags);', 'm = raw.m_get2(size, how, type, flags);'),
+    ('m_get2 spins', '(void)mbuf_pause("lklmbuf", (lki_sbt)((1000000ull << 32) / 1000000000ull), 0, 0);', '(void)mbuf_pause;'),
     ('install skips readv', 'U64(imp->kern_readv) = (ps5_u64)ps5_ki_kern_readv;', '(void)imp;'),
     ('install skips m_get2', 'U64(imp->m_get2) = (ps5_u64)ps5_ki_m_get2;', '(void)imp;'),
     ('bind offset dofileread', 'r.dofileread = (int (*)(void *, int, void *, void *, long long, int))(ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_DOFILEREAD, b));', 'r.dofileread = (int (*)(void *, int, void *, void *, long long, int))(ps5_fw_text(PS5_FW_KIMPORTS_FGET, b));'),

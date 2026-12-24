@@ -327,10 +327,22 @@ static int m_dofilewrite(void *td, int fd, void *fp, void *uio, long long off, i
 static unsigned char mbuf_mem[0x100];
 static struct { int size, how, type, flags; } last_get2;
 static void *get2_ret;
+static int get2_fail, n_get2_pause;           /* this many calls find no mbuf; 1 ms pauses taken */
+static int m_pause(const char *wmesg, long long sbt, long long pr, int flags)
+{
+    (void)wmesg; (void)pr; (void)flags;
+    VIOL_IF(sbt <= 0);
+    n_get2_pause++;
+    return 0;
+}
 static void *m_get2m(int size, int how, short type, int flags)
 {
     n_get2++;
     last_get2.size = size; last_get2.how = how; last_get2.type = type; last_get2.flags = flags;
+    if (get2_fail != 0) {
+        get2_fail--;
+        return NULL;
+    }
     return get2_ret;
 }
 
@@ -399,6 +411,7 @@ static void test_bind_install(void)
     CHECK((unsigned long long)(void *)r.m_get2 == ps5_fw_text(PS5_FW_PS5_FUNC_BRIDGENET_M_GET2, &b));
     CHECK(r.socketops == ps5_fw_text(PS5_FW_PS5_DATA_BRIDGENET_SOCKETOPS, &b));
     memset(&imp, 0, sizeof(imp));
+    k->pause_sbt = (void *)m_pause;                       /* what an M_WAITOK mbuf pauses with */
     ps5_ad_bridgenet_install(k);
     {
         static struct lkl_kimports tc;          /* typed assignment on a scratch table: the installed one must keep what install stored */
@@ -659,10 +672,15 @@ static void test_m_get2(void)
     reset();
     get2_ret = mbuf_mem;
     m = ps5_ki_m_get2(24, 2, 14, 0);
-    CHECK(m == mbuf_mem && n_get2 == 1 && last_get2.size == 24 && last_get2.how == 2 && last_get2.type == 14 && last_get2.flags == 0);
+    CHECK(m == mbuf_mem && n_get2 == 1 && last_get2.size == 24 && last_get2.how == 0x401 && last_get2.type == 14 && last_get2.flags == 0);
     get2_ret = NULL;
     m = ps5_ki_m_get2(0x3000, 1, 14, 0);
     CHECK(m == NULL && n_get2 == 2 && last_get2.size == 0x3000 && last_get2.how == 1);
+    get2_ret = mbuf_mem;                                  /* M_WAITOK never sleeps in the page allocator: M_NOWAIT with the reserve, again after a pause */
+    get2_fail = 3;
+    n_get2 = n_get2_pause = 0;
+    m = ps5_ki_m_get2(24, 2, 14, 0);
+    CHECK(m == mbuf_mem && n_get2 == 4 && n_get2_pause == 3 && (last_get2.how & 2) == 0 && (last_get2.how & 1) && (last_get2.how & 0x400));
     CHECK(viol == 0);
 }
 

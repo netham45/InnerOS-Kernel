@@ -35,7 +35,6 @@ extern int net_test_skip_close_all;
 extern void net_test_abandon(void);
 extern void (*net_test_admission_hook)(void);
 extern lkl_u32 net_test_inflight(void);
-extern lkl_u32 net_test_stop_busy_count(void);
 extern lkl_u32 net_test_queued_calls(void);
 extern int net_test_dead_all_workers_seen(void);
 extern lkl_u32 net_test_direct_count(int op);
@@ -105,6 +104,7 @@ struct fsock {
     int urgent;                          /* TCP urgent byte waiting (a send with FB_MSG_OOB): soreceive(MSG_OOB) returns it, MSG_PEEK leaves it */
     int dgconn;                          /* datagram socket connected: a send with an explicit destination is EISCONN (FreeBSD) */
     unsigned short so_state;             /* SS_* bits the core reads from the socket: ISCONNECTED 0x2, ISCONNECTING 0x4 (mock_sync) */
+    int sndbuf_req, rcvbuf_req;          /* the last accepted SO_SNDBUF / SO_RCVBUF */
     struct { int level, name, val; } sopts[16];      /* options the core forwarded (last value per level/name) */
     int nsopts;
     struct m_sockbuf rcv, snd;
@@ -112,11 +112,17 @@ struct fsock {
 struct ffile { struct fsock *so; int refs; };          /* f_data at offset 0 */
 struct muio { void *iov; int iovcnt; long long offset; long resid; int segflg; int rw; void *td; };
 
+static struct fsock *last_socket_so;          /* native socket of the most recent socket() */
+static int g_sbuf_max;                   /* test: the host refuses a larger SO_SNDBUF / SO_RCVBUF with ENOBUFS (its maxsockbuf) */
+static int g_mbcnt_scale = 1;            /* test: each queued byte charges this many bytes of mbufs */
+static int g_accept_err;                 /* test: accept() fails with this errno (24 = EMFILE), the connection stays queued */
+static int g_sosend_nombuf;              /* test: the PS5 adapter's sosend finds no mbufs without sleeping */
+static int g_shutdown_err;               /* test: soshutdown answers this errno (54 = ECONNRESET) */
+static int g_tcp_pending;              /* the native TCP send queue that ACKs drain */
 static pthread_mutex_t fmu = PTHREAD_MUTEX_INITIALIZER;
 static struct ffile *fdt[MAXFD];
 static long fsocks_live, fds_live, upcalls_set;
 static int next_port = 40000, g_privileged_bind_err;
-static int g_tcp_pending;              /* the native TCP send queue that ACKs drain */
 
 static struct mock_td *td_of(void *td) { return td; }
 static int ret_fd(void *td, int fd) { td_of(td)->retval[0] = fd; return 0; }
@@ -168,13 +174,22 @@ static void mock_sync(struct fsock *s)
     }
     /* The core reads these without any lock (like the native stack's readiness reads): relaxed atomic stores on this side. */
     __atomic_store_n(&s->rcv.acc, acc, __ATOMIC_RELAXED);
-    __atomic_store_n(&s->rcv.mbcnt, s->type == 2 ? s->qlen : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->rcv.mbcnt, (s->type == 2 || g_mbcnt_scale > 1 ? s->qlen : 0) * (unsigned)g_mbcnt_scale, __ATOMIC_RELAXED);
     __atomic_store_n(&s->rcv.state, (unsigned short)(s->peer_gone || s->shut_rd || (s->peer && s->peer->shut_wr) ? 0x20 : 0), __ATOMIC_RELAXED);
     __atomic_store_n(&s->so_oobmark, s->urgent ? 1ul : 0ul, __ATOMIC_RELAXED);
     __atomic_store_n(&s->snd.state, (unsigned short)(s->shut_wr ? 0x10 : 0), __ATOMIC_RELAXED);
-    __atomic_store_n(&s->snd.ccc, s->peer ? s->peer->qlen : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->snd.ccc, g_tcp_pending ? (unsigned)g_tcp_pending : s->peer ? s->peer->qlen : 0, __ATOMIC_RELAXED);
     __atomic_store_n(&s->snd.mbcnt, s->peer ? s->peer->qlen : 0, __ATOMIC_RELAXED);
     __atomic_store_n(&s->so_state, (unsigned short)((s->state == S_CONN ? 2 : 0) | (s->connect_to ? 4 : 0) | (s->type == 2 && s->dgconn ? 2 : 0)), __ATOMIC_RELAXED);
+}
+static void set_pending(int bytes)
+{
+    pthread_mutex_lock(&fmu);
+    g_tcp_pending = bytes;
+    for (int fd = 3; fd < MAXFD; fd++)
+        if (fdt[fd] && fdt[fd]->so->type == 1)
+            mock_sync(fdt[fd]->so);
+    pthread_mutex_unlock(&fmu);
 }
 static void upcall(struct fsock *s)
 {
@@ -215,6 +230,7 @@ static int m_socket(void *td, int dom, int type, int proto)
         return g_socket_err;
     pthread_mutex_lock(&fmu);
     s = fs_new(dom, type & 0xff);
+    last_socket_so = s;
     s->nonblock = 1;
     s->v6only = 1;                                        /* the FreeBSD default */
     ret_fd(td, fd_install(s, NULL));
@@ -301,13 +317,17 @@ static void finish_connect_locked(struct fsock *c, struct fsock *l)
     l->backlog[l->nback++] = srv;
 }
 static int g_connect_err;                                   /* test: the host's routing answers connect() at once with this errno (51 = ENETUNREACH) */
+static int g_connect_err_port;                              /* test: ... only for this destination port (0: every one) */
 static int m_connectat(void *td, int dirfd, int fd, void *sav)
 {
     unsigned char *sa = sav;
     struct fsock *c = fdt[fd]->so, *l = NULL;
     int i, e = 0;
     (void)td; (void)dirfd;
-    if (g_connect_err) return g_connect_err;
+    if (g_connect_err && (!g_connect_err_port || port_of(sa) == g_connect_err_port)) {
+        if (c->type == 2) { c->dgconn = 0; memset(c->addr + 64, 0, 28); mock_sync(c); }   /* FreeBSD disconnects before the failing connect */
+        return g_connect_err;
+    }
     if (c->fam == 28 && sa[1] == 28 && !memcmp(sa + 8, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12) && c->v6only)
         return 22;                                                                      /* FreeBSD: v4-mapped destination on a V6ONLY socket = EINVAL */
     pthread_mutex_lock(&fmu);
@@ -360,6 +380,7 @@ static int m_accept(void *td, int fd, void **name, unsigned *namelen, void **fp)
     (void)name; (void)namelen;
     pthread_mutex_lock(&fmu);
     if (!l->nback) { pthread_mutex_unlock(&fmu); return 35; }
+    if (g_accept_err) { pthread_mutex_unlock(&fmu); return g_accept_err; }
     n = l->backlog[0];
     memmove(l->backlog, l->backlog + 1, sizeof(l->backlog[0]) * (size_t)--l->nback);
     nfd = fd_install(n, &f);
@@ -531,6 +552,8 @@ static int m_sosend(void *sov, void *to, void *uiov, void *top, void *ctl, int f
         abort();
     if (direct_call_seen != NULL)
         ++*direct_call_seen;
+    if (g_sosend_nombuf)
+        return LKL_SOSEND_NOMBUF;
     e = m_sendit_core(td, sov, &msg, flags, ctl, u->segflg);
     if (e == 0)
         u->resid -= td_of(td)->retval[0];
@@ -698,17 +721,19 @@ static int g_host_ip_on_v6_einval;       /* FreeBSD: an IP-level option on a v6-
 static long g_sopt_calls;
 static int g_sopt_fail_name = -1, g_sopt_fail_errno;          /* fault injection: the host refuses this option with this errno */
 static _Atomic int g_fwd_level = -1, g_fwd_name = -1, g_fwd_val = -1; /* last option handed to the fake host */
-static int m_setsockopt(void *td, int fd, int level, int name, const void *val, int seg, unsigned sz)
+static int so_setopt_mock(struct fsock *s, int level, int name, const void *val, unsigned sz)
 {
-    (void)td; (void)sz;
-    if (seg != 1) abort();
+    if (level == 0xffff && (name == 0x1001 || name == 0x1002) && sz >= 4) {
+        if (g_sbuf_max && *(const int *)val > g_sbuf_max) return 55;            /* ENOBUFS */
+        if (name == 0x1001) s->sndbuf_req = *(const int *)val; else s->rcvbuf_req = *(const int *)val;
+    }
     if (level == 0xffff && name == 0xdead) return 42;
     __atomic_add_fetch(&g_sopt_calls, 1, __ATOMIC_RELAXED);
     if (name == g_sopt_fail_name && g_sopt_fail_errno != 0) return g_sopt_fail_errno;
     g_fwd_level = level; g_fwd_name = name; g_fwd_val = sz >= 4 ? *(const int *)val : -1;
-    if (level == 0 && fdt[fd]->so->fam == 28 && g_host_ip_on_v6_einval) return 22;
+    if (level == 0 && s->fam == 28 && g_host_ip_on_v6_einval) return 22;
     if (sz >= 4 && level != 0xffff) {
-        struct fsock *so = fdt[fd]->so;
+        struct fsock *so = s;
         int i, v;
 
         memcpy(&v, val, 4);
@@ -717,15 +742,18 @@ static int m_setsockopt(void *td, int fd, int level, int name, const void *val, 
         if (i < 16) { so->sopts[i].level = level; so->sopts[i].name = name; so->sopts[i].val = v; if (i == so->nsopts) so->nsopts++; }
         pthread_mutex_unlock(&fmu);
     }
-    if (level == 41 && name == 27) { pthread_mutex_lock(&fmu); fdt[fd]->so->v6only = *(const int *)val; pthread_mutex_unlock(&fmu); }
+    if (level == 41 && name == 27) { pthread_mutex_lock(&fmu); s->v6only = *(const int *)val; pthread_mutex_unlock(&fmu); }
     return 0;
 }
-static int m_getsockopt(void *td, int fd, int level, int name, void *val, int seg, unsigned *sz)
+static int m_setsockopt(void *td, int fd, int level, int name, const void *val, int seg, unsigned sz)
 {
-    struct fsock *s = fdt[fd]->so;
-    int v = 0;
     (void)td;
     if (seg != 1) abort();
+    return so_setopt_mock(fdt[fd]->so, level, name, val, sz);
+}
+static int so_getopt_mock(struct fsock *s, int level, int name, void *val, unsigned *sz)
+{
+    int v = 0;
     if (level == 0 && s->fam == 28 && g_host_ip_on_v6_einval) return 22;
     if (level == 6 && name == 32 && *sz >= 1) {
         *(unsigned char *)val = s->state == S_CONN ? 4 : s->state == S_LISTEN ? 1 : 0;
@@ -749,10 +777,17 @@ static int m_getsockopt(void *td, int fd, int level, int name, void *val, int se
     *sz = 4;
     return 0;
 }
-static int m_shutdown(void *td, int fd, int how)
+static int m_getsockopt(void *td, int fd, int level, int name, void *val, int seg, unsigned *sz)
 {
-    struct fsock *s = fdt[fd]->so, *p;
     (void)td;
+    if (seg != 1) abort();
+    return so_getopt_mock(fdt[fd]->so, level, name, val, sz);
+}
+static int so_shutdown_mock(struct fsock *s, int how)
+{
+    struct fsock *p;
+
+    if (g_shutdown_err) return g_shutdown_err;
     pthread_mutex_lock(&fmu);
     if (s->state != S_CONN) { pthread_mutex_unlock(&fmu); return 57; }
     if (how == 0 || how == 2) s->shut_rd = 1;
@@ -763,9 +798,14 @@ static int m_shutdown(void *td, int fd, int how)
     if (p) upcall(p);
     return 0;
 }
-static int name_of(int fd, void **sa, unsigned *alen, int peer)
+static int m_shutdown(void *td, int fd, int how)
 {
-    struct fsock *s = fdt[fd]->so, *src = peer ? s->peer : s;
+    (void)td;
+    return so_shutdown_mock(fdt[fd]->so, how);
+}
+static int name_of_so(struct fsock *s, void **sa, unsigned *alen, int peer)
+{
+    struct fsock *src = peer ? s->peer : s;
     unsigned char *o;
     pthread_mutex_lock(&fmu);
     if (!src || !src->alen) { pthread_mutex_unlock(&fmu); return peer ? 57 : 0 /* unbound: zero address */; }
@@ -776,8 +816,25 @@ static int name_of(int fd, void **sa, unsigned *alen, int peer)
     pthread_mutex_unlock(&fmu);
     return 0;
 }
-static int m_getsockname(void *td, int fd, void **sa, unsigned *alen) { (void)td; return name_of(fd, sa, alen, 0); }
-static int m_getpeername(void *td, int fd, void **sa, unsigned *alen) { (void)td; return name_of(fd, sa, alen, 1); }
+static int m_getsockname(void *td, int fd, void **sa, unsigned *alen) { (void)td; return name_of_so(fdt[fd]->so, sa, alen, 0); }
+static int m_getpeername(void *td, int fd, void **sa, unsigned *alen) { (void)td; return name_of_so(fdt[fd]->so, sa, alen, 1); }
+static int m_so_setsockopt(void *so, int level, int name, const void *val, unsigned sz, void *td) { (void)td; return so_setopt_mock(so, level, name, val, sz); }
+static int m_so_getsockopt(void *so, int level, int name, void *val, unsigned *sz, void *td) { (void)td; return so_getopt_mock(so, level, name, val, sz); }
+static int m_so_shutdown(void *so, int how, void *td) { (void)td; return so_shutdown_mock(so, how); }
+static int m_so_sockaddr(void *so, int peer, void **sa)
+{
+    struct fsock *s = so;
+    unsigned len = 0;
+    int e = name_of_so(s, sa, &len, peer);
+
+    if (e == 0 && *sa == NULL) {                  /* unbound: the zero address of the family, as the protocol's pru_sockaddr gives it */
+        unsigned char *o = calloc(1, 128);
+
+        o[0] = s->fam == 28 ? 28 : 16; o[1] = (unsigned char)s->fam;
+        *sa = o;
+    }
+    return e;
+}
 static int m_ioctl(void *td, int fd, unsigned long com, void *data)
 {
     struct fsock *s = fdt[fd]->so;
@@ -861,7 +918,16 @@ static void arm_both(unsigned long handle)
 
 /* ---- test helpers ----------------------------------------------------------------------- */
 
-static int call(int op, struct lkl_host_socket_request *r) { return lkl_net_host_socket(NULL, op, r); }
+static int call_raw(int op, struct lkl_host_socket_request *r) { return lkl_net_host_socket(NULL, op, r); }
+/* The guest's host_call(): a busy socket is answered at once, never waited behind. */
+static int call(int op, struct lkl_host_socket_request *r)
+{
+    int e;
+
+    while ((e = call_raw(op, r)) == LKL_HOST_SOCKET_BUSY)
+        usleep(200);
+    return e;
+}
 static unsigned long mksock(int fam, int type)
 {
     struct lkl_host_socket_request r = { .family = fam, .type = type };
@@ -1029,10 +1095,10 @@ static void test_tcp_user_timeout(void)
     CHECK((do_poll(client, events) & LKL_HOST_SOCKET_HANGUP) == 0);
     ms = 0;
     CHECK(call(LKL_HOST_SOCKET_GETSOCKOPT, &opt) == 0 && ms == 180);
-    __atomic_store_n(&g_tcp_pending, 4, __ATOMIC_RELAXED);
+    set_pending(4);
     CHECK(do_send(client, "ping", 4, NULL) == 4);
     sleep_ms(105);
-    __atomic_store_n(&g_tcp_pending, 2, __ATOMIC_RELAXED);
+    set_pending(2);
     sleep_ms(105);
     CHECK((do_poll(client, events) & LKL_HOST_SOCKET_HANGUP) == 0);
     ms = 0;
@@ -1052,7 +1118,7 @@ static void test_tcp_user_timeout(void)
     CHECK((do_poll(client, events) & (LKL_HOST_SOCKET_ERROR | LKL_HOST_SOCKET_HANGUP)) == LKL_HOST_SOCKET_HANGUP);
     ms = 0;
     CHECK(call(LKL_HOST_SOCKET_GETSOCKOPT, &opt) == 0 && ms == 40);
-    __atomic_store_n(&g_tcp_pending, 0, __ATOMIC_RELAXED);
+    set_pending(0);
     g_sopt_fail_name = -1;
     g_sopt_fail_errno = 0;
     CHECK(do_close(client) == 0 && do_close(peer) == 0 && do_close(listener) == 0);
@@ -1755,7 +1821,7 @@ static void test_admission_fini_race(void)
 static unsigned char dead_send_addr[16];
 struct dead_call {
     unsigned long socket;
-    int send, recv, result;
+    int send, recv, connect, result;
     int entry_result;
     int pause_forget, unwound, release_forget;
 };
@@ -1766,6 +1832,8 @@ static void dead_call_body(void *arg)
 
     if (c->send)
         c->result = do_send(c->socket, "dead", 4, dead_send_addr);
+    else if (c->connect)
+        c->result = do_connect(c->socket, dead_send_addr);
     else if (c->recv) {
         char byte;
         c->result = do_recv(c->socket, &byte, 1, 0, NULL, NULL, NULL);
@@ -1799,8 +1867,8 @@ static void test_dead_queued_and_running(void)
     CHECK(lkl_net_init(NULL) == 0);
     running.socket = mksock(LX_AF_INET, LX_SOCK_DGRAM);
     independent = mksock(LX_AF_INET, LX_SOCK_STREAM);
-    queued.socket = running.socket;           /* same strand: a second call must remain queued even with spare workers */
-    running.send = 1;
+    queued.socket = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+    running.send = queued.send = 1;
     CHECK(running.socket != 0 && independent != 0);
     gaddr4(dead_send_addr, 10003, 127, 0, 0, 1);
     /* Keep this specific DEAD fixture on the existing fd-based worker path:
@@ -1808,6 +1876,7 @@ static void test_dead_queued_and_running(void)
      * call.  Its blocked worker must remain abandonable by both callers. */
     gaddr4(worker_peer, 10004, 127, 0, 0, 1);
     CHECK(do_connect(running.socket, worker_peer) == 0);
+    CHECK(do_connect(queued.socket, worker_peer) == 0);
     __atomic_store_n(&g_user_send_entered, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_user_send_block, 1, __ATOMIC_RELEASE);
     CHECK(pthread_create(&send_thread, NULL, dead_caller, &running) == 0);
@@ -1894,13 +1963,28 @@ static void test_dead_direct_inflight(void)
 static void test_k1_native_recv_halt(void)
 {
     pthread_t native, queued_thread;
-    struct dead_call running = { .recv = 1 }, queued = { 0 };
+    struct dead_call running = { .recv = 1 }, queued = { .connect = 1 };
     long long started;
+
+    struct dead_call busy[3];
+    pthread_t busy_threads[3];
+    unsigned char peer[16];
 
     CHECK(lkl_net_init(NULL) == 0);
     running.socket = mksock(LX_AF_INET, LX_SOCK_DGRAM);
-    queued.socket = running.socket;
+    queued.socket = mksock(LX_AF_INET, LX_SOCK_STREAM);
     CHECK(running.socket != 0);
+    gaddr4(dead_send_addr, 10003, 127, 0, 0, 1);
+    gaddr4(peer, 10004, 127, 0, 0, 1);
+    for (int i = 0; i < 3; i++) {
+        busy[i] = (struct dead_call){ .send = 1, .socket = mksock(LX_AF_INET, LX_SOCK_DGRAM) };
+        CHECK(do_connect(busy[i].socket, peer) == 0);
+    }
+    __atomic_store_n(&g_user_send_block, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < 3; i++)
+        CHECK(pthread_create(&busy_threads[i], NULL, dead_caller, &busy[i]) == 0);
+    for (int i = 0; i < 3000 && (net_test_inflight() < 3 || net_test_queued_calls() != 0); i++)
+        usleep(1000);
     __atomic_store_n(&g_user_recv_entered, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_user_recv_block, 1, __ATOMIC_RELEASE);
     CHECK(pthread_create(&native, NULL, dead_caller, &running) == 0);
@@ -1919,58 +2003,16 @@ static void test_k1_native_recv_halt(void)
     CHECK(queued.entry_result == LKL_HOST_ENTRY_NORMAL &&
           queued.result == -LX_EAFNOSUPPORT);
     CHECK(do_poll(running.socket, LKL_HOST_SOCKET_READABLE) == -LX_EAFNOSUPPORT);
-    CHECK(net_test_inflight() == 1 && fds_live == 1 && upcalls_set != 0);
+    CHECK(net_test_inflight() == 4 && fds_live == 5 && upcalls_set != 0);
     __atomic_store_n(&g_user_recv_block, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_user_send_block, 0, __ATOMIC_RELEASE);
+    for (int i = 0; i < 3; i++)
+        pthread_join(busy_threads[i], NULL);
     pthread_join(native, NULL);
     CHECK(running.entry_result == LKL_HOST_ENTRY_NORMAL);
     CHECK(lkl_net_halt_prepare() == 0);
     CHECK(fds_live == 0 && fsocks_live == 0 && upcalls_set == 0);
 }
-
-/* STOP must sleep when the only queued call belongs to an occupied strand;
- * otherwise every idle worker spins until the direct caller returns. */
-static void test_stop_busy_strand(void)
-{
-    pthread_t first, second;
-    struct dead_call running = { .send = 1 }, queued = { .send = 1 };
-    lkl_u32 before;
-
-    CHECK(lkl_net_init(NULL) == 0);
-    running.socket = mksock(LX_AF_INET, LX_SOCK_DGRAM);
-    queued.socket = running.socket;
-    CHECK(running.socket != 0);
-    gaddr4(dead_send_addr, 10003, 127, 0, 0, 1);
-    __atomic_store_n(&g_user_send_entered, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_user_send_block, 1, __ATOMIC_RELEASE);
-    CHECK(pthread_create(&first, NULL, dead_caller, &running) == 0);
-    for (int i = 0; i < 3000 &&
-         !__atomic_load_n(&g_user_send_entered, __ATOMIC_ACQUIRE); i++)
-        usleep(1000);
-    CHECK(__atomic_load_n(&g_user_send_entered, __ATOMIC_ACQUIRE));
-    CHECK(pthread_create(&second, NULL, dead_caller, &queued) == 0);
-    for (int i = 0; i < 3000 && net_test_inflight() < 2; i++)
-        usleep(1000);
-    CHECK(net_test_inflight() == 2);
-    for (int i = 0; i < 3000 && net_test_queued_calls() == 0; i++)
-        usleep(1000);
-    CHECK(net_test_queued_calls() != 0);
-    before = net_test_stop_busy_count();
-    CHECK(lkl_net_fini() == LKL_EBUSY);
-    for (int i = 0; i < 3000 && net_test_stop_busy_count() == before; i++)
-        usleep(1000);
-    CHECK(net_test_stop_busy_count() > before);
-    before = net_test_stop_busy_count();
-    usleep(50000);
-    CHECK(net_test_stop_busy_count() - before < 32);
-    __atomic_store_n(&g_user_send_block, 0, __ATOMIC_RELEASE);
-    pthread_join(first, NULL);
-    pthread_join(second, NULL);
-    CHECK(lkl_net_fini() == 0);
-    CHECK(fds_live == 0 && fsocks_live == 0 && upcalls_set == 0);
-}
-
-
-
 
 /* No route on the host (an IPv6 destination with no IPv6 default route): connect() must fail IMMEDIATELY with the Linux errno, never sit in a pending connect
  * (the guest's applications fall back to IPv4 only after the AAAA attempt fails).  TCP and UDP, blocking handle, and the socket stays usable for IPv4. */
@@ -2569,16 +2611,19 @@ static void test_socket_isolation(void)
           fast_send.result == 1 &&
           !__atomic_load_n(&slow_send.done, __ATOMIC_ACQUIRE) &&
           !__atomic_load_n(&later_send.done, __ATOMIC_ACQUIRE));
-    for (int i = 0; i < 3000 && net_test_queued_calls() == 0; i++)
-        usleep(1000);
-    CHECK(net_test_queued_calls() != 0);
+    {
+        struct lkl_host_socket_request busy = { .handle = bulk, .buffer = &later_send.payload, .length = 1,
+                                                .address = later_send.dst, .address_length = 16 };
+        CHECK(call_raw(LKL_HOST_SOCKET_SENDMSG, &busy) == LKL_HOST_SOCKET_BUSY);
+    }
+    CHECK(net_test_queued_calls() == 0);
     __atomic_store_n(&g_bulk_block, 0, __ATOMIC_RELEASE);
     pthread_join(fast_thread, NULL);
     pthread_join(slow_thread, NULL);
     pthread_join(later_thread, NULL);
     CHECK(slow_send.result == 1 && later_send.result == 1);
     CHECK(slow_send.native_direct == 1 && fast_send.native_direct == 1 &&
-          later_send.native_direct == 0);
+          later_send.native_direct == 1);
     for (int i = 0; i < 3; i++)
         CHECK(do_recv(sink, arrivals + i, 1, 0, NULL, NULL, NULL) == 1);
     CHECK(arrivals[0] == 'C' && arrivals[1] == 'A' && arrivals[2] == 'B');
@@ -2597,6 +2642,412 @@ static void test_socket_isolation(void)
     CHECK(do_close(bulk) == 0 && do_close(fast) == 0 && do_close(sink) == 0);
 }
 
+
+
+/* ---- one test per network finding ------------------------------------------------------------------------------------------------------------------- */
+
+static int g_count_allocs, g_allocs;
+static void *(*real_mem_alloc)(unsigned long);
+static int g_chunk_probe, g_chunk_probe_ok = -1;
+static unsigned long g_probe_tx;
+static unsigned char g_probe_dst[16];
+
+static void *probe_send(void *arg)
+{
+    (void)arg;
+    (void)do_send(g_probe_tx, "p", 1, g_probe_dst);             /* a datagram with an address: the port lookup takes the table lock */
+    return NULL;
+}
+
+static void *watch_alloc(unsigned long size)
+{
+    if (__atomic_load_n(&g_count_allocs, __ATOMIC_ACQUIRE))
+        __atomic_add_fetch(&g_allocs, 1, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&g_chunk_probe, __ATOMIC_ACQUIRE) && size > 20000) {       /* a block of socket slots */
+        pthread_t t;
+        struct timespec until;
+
+        __atomic_store_n(&g_chunk_probe, 0, __ATOMIC_RELEASE);
+        pthread_create(&t, NULL, probe_send, NULL);
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += 2;
+        g_chunk_probe_ok = pthread_timedjoin_np(t, NULL, &until) == 0;
+        if (!g_chunk_probe_ok)
+            pthread_detach(t);
+    }
+    return real_mem_alloc(size);
+}
+
+static unsigned long bound_dgram(unsigned port)
+{
+    unsigned long h = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+    unsigned char a[16];
+
+    gaddr4(a, port, 127, 0, 0, 1);
+    CHECK(h != 0 && do_bind(h, a, 16) == 0);
+    return h;
+}
+
+static void stream_pair(unsigned port, unsigned long *listener, unsigned long *client, unsigned long *server)
+{
+    unsigned char a[16];
+    struct lkl_host_socket_request r;
+    int err = 0;
+
+    *listener = mksock(LX_AF_INET, LX_SOCK_STREAM);
+    *client = mksock(LX_AF_INET, LX_SOCK_STREAM);
+    gaddr4(a, port, 127, 0, 0, 1);
+    CHECK(do_bind(*listener, a, 16) == 0);
+    r = (struct lkl_host_socket_request){ .handle = *listener, .backlog = 4 };
+    CHECK(call(LKL_HOST_SOCKET_LISTEN, &r) == 0);
+    CHECK(do_connect(*client, a) == -LX_EINPROGRESS);
+    *server = do_accept(*listener, &err);
+    CHECK(err == 0);
+}
+
+/* A MSG_TRUNC receive measures the datagram without allocating (it slept for minutes for that buffer). */
+static void test_trunc_no_alloc(void)
+{
+    unsigned long rx = bound_dgram(41001), tx = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+    static char big[3000], got[100];
+    unsigned char to[16];
+    struct lkl_host_socket_request r = { .handle = rx, .buffer = got, .length = sizeof(got), .flags = LX_MSG_TRUNC };
+
+    for (unsigned i = 0; i < sizeof(big); i++)
+        big[i] = (char)(i * 7);
+    gaddr4(to, 41001, 127, 0, 0, 1);
+    CHECK(do_send(tx, big, sizeof(big), to) == (int)sizeof(big));
+    CHECK(do_poll(rx, LKL_HOST_SOCKET_READABLE) == LKL_HOST_SOCKET_READABLE);
+    __atomic_store_n(&g_allocs, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_count_allocs, 1, __ATOMIC_RELEASE);
+    CHECK(call(LKL_HOST_SOCKET_RECVMSG, &r) == (int)sizeof(big));
+    __atomic_store_n(&g_count_allocs, 0, __ATOMIC_RELEASE);
+    CHECK(g_allocs == 0);
+    CHECK((r.result_flags & LX_MSG_TRUNC) && !memcmp(got, big, sizeof(got)));
+    CHECK(do_close(rx) == 0 && do_close(tx) == 0);
+}
+
+/* The socket table grows without holding the lock every socket shares. */
+static void test_table_alloc_unlocked(void)
+{
+    unsigned long sink = bound_dgram(41002), h[80];
+    int n = 0;
+
+    void *(*before)(unsigned long) = lkl_core_host_ops.mem_alloc;
+
+    if (before != watch_alloc) {
+        real_mem_alloc = before;
+        lkl_core_host_ops.mem_alloc = watch_alloc;
+    }
+    g_probe_tx = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+    gaddr4(g_probe_dst, 41002, 127, 0, 0, 1);
+    CHECK(do_send(g_probe_tx, "w", 1, g_probe_dst) == 1);
+    __atomic_store_n(&g_chunk_probe, 1, __ATOMIC_RELEASE);
+    while (n < 80 && __atomic_load_n(&g_chunk_probe, __ATOMIC_ACQUIRE))
+        h[n++] = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+    CHECK(g_chunk_probe_ok == 1);
+    while (n)
+        CHECK(do_close(h[--n]) == 0);
+    CHECK(do_close(sink) == 0 && do_close(g_probe_tx) == 0);
+    lkl_core_host_ops.mem_alloc = before;
+}
+
+struct busy_probe { unsigned long h, other; int second, connect, recv, opt, name, done; };
+
+static void *busy_probe_thread(void *arg)
+{
+    struct busy_probe *p = arg;
+    unsigned char a[16], name[28];
+    char c = 'x';
+    int v = 1;
+    struct lkl_host_socket_request send = { .handle = p->h, .buffer = &c, .length = 1 };
+    struct lkl_host_socket_request conn = { .handle = p->h, .address = a, .address_length = 16 };
+    struct lkl_host_socket_request recv = { .handle = p->h, .buffer = &c, .length = 1 };
+    struct lkl_host_socket_request opt = { .handle = p->h, .level = LX_SOL_SOCKET, .option_name = 8, .option = &v, .option_length = sizeof(v) };
+    struct lkl_host_socket_request gn = { .handle = p->h, .address = name, .address_length = sizeof(name) };
+
+    gaddr4(a, 41004, 127, 0, 0, 1);
+    v = 65536;
+    p->second = call_raw(LKL_HOST_SOCKET_SENDMSG, &send);
+    p->recv = call_raw(LKL_HOST_SOCKET_RECVMSG, &recv);
+    p->opt = call_raw(LKL_HOST_SOCKET_SETSOCKOPT, &opt);
+    p->name = call_raw(LKL_HOST_SOCKET_GETSOCKNAME, &gn);
+    p->connect = call_raw(LKL_HOST_SOCKET_CONNECT, &conn);
+    __atomic_store_n(&p->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static struct busy_probe g_busy;
+static int busy_done(void) { return __atomic_load_n(&g_busy.done, __ATOMIC_ACQUIRE); }
+
+/* While a send is inside the host, another send is told BUSY at once (it waited, freezing a guest CPU), and a receive, an option and a name run beside it. */
+static void test_busy_not_queued(void)
+{
+    unsigned long bulk = bound_dgram(41003), sink = bound_dgram(41004);
+    struct isolated_send slow = { .socket = bulk, .payload = 'A' };
+    pthread_t slow_thread, probe;
+
+    gaddr4(slow.dst, 41004, 127, 0, 0, 1);
+    g_bulk_block_port = 41003;
+    __atomic_store_n(&g_bulk_entered, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_bulk_block, 1, __ATOMIC_RELEASE);
+    CHECK(pthread_create(&slow_thread, NULL, isolated_send_thread, &slow) == 0);
+    CHECK(wait_for(bulk_entered, 2000));
+    g_busy = (struct busy_probe){ .h = bulk };
+    CHECK(pthread_create(&probe, NULL, busy_probe_thread, &g_busy) == 0);
+    CHECK(wait_for(busy_done, 1000));
+    CHECK(g_busy.second == LKL_HOST_SOCKET_BUSY && g_busy.recv == -LX_EAGAIN && g_busy.opt == 0 && g_busy.name == 0 &&
+          g_busy.connect == LKL_HOST_SOCKET_BUSY);
+    __atomic_store_n(&g_bulk_block, 0, __ATOMIC_RELEASE);
+    pthread_join(slow_thread, NULL);
+    pthread_join(probe, NULL);
+    CHECK(slow.result == 1);
+    CHECK(do_close(bulk) == 0 && do_close(sink) == 0);
+}
+
+/* Guest UDP gets Linux's buffer sizes, a refused size the largest the host takes, and new sockets small ones once the budget is used. */
+static void test_buffer_sizes(void)
+{
+    unsigned long d, t;
+    struct fsock *fs;
+    int v = 400000;
+    struct lkl_host_socket_request opt = { .level = LX_SOL_SOCKET, .option_name = 7, .option = &v, .option_length = sizeof(v) };
+
+    d = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+    fs = last_socket_so;
+    CHECK(d != 0 && fs->sndbuf_req == 212992 && fs->rcvbuf_req == 212992);
+    g_sbuf_max = 100000;
+    opt.handle = d;
+    CHECK(call(LKL_HOST_SOCKET_SETSOCKOPT, &opt) == 0);
+    CHECK(fs->sndbuf_req > 50000 && fs->sndbuf_req <= 100000);
+    g_sbuf_max = 0;
+    CHECK(do_close(d) == 0);
+
+    {
+        unsigned long rx = bound_dgram(41005), tx = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+        static char pkt[32000];
+        unsigned char to[16];
+
+        gaddr4(to, 41005, 127, 0, 0, 1);
+        g_mbcnt_scale = 4096;                              /* 32 KB queued stand for 128 MiB of mbufs */
+        CHECK(do_send(tx, pkt, sizeof(pkt), to) == (int)sizeof(pkt));
+        t = mksock(LX_AF_INET, LX_SOCK_STREAM);
+        CHECK(t != 0 && last_socket_so->rcvbuf_req == 32768 && last_socket_so->sndbuf_req == 32768);
+        CHECK(do_close(t) == 0 && do_close(rx) == 0 && do_close(tx) == 0);
+        g_mbcnt_scale = 1;
+        t = mksock(LX_AF_INET, LX_SOCK_STREAM);
+        CHECK(t != 0 && last_socket_so->rcvbuf_req == 0);      /* the charge left with the socket */
+        CHECK(do_close(t) == 0);
+    }
+}
+
+/* An accept that fails (EMFILE) leaves the connection queued: the listener reports it, so the program's accept gets the error. */
+static void test_listener_emfile(void)
+{
+    unsigned long l = mksock(LX_AF_INET, LX_SOCK_STREAM), c = mksock(LX_AF_INET, LX_SOCK_STREAM), a;
+    unsigned char addr[16];
+    struct lkl_host_socket_request r = { .handle = l, .backlog = 4 };
+    int err = 0;
+
+    gaddr4(addr, 41006, 127, 0, 0, 1);
+    CHECK(do_bind(l, addr, 16) == 0 && call(LKL_HOST_SOCKET_LISTEN, &r) == 0);
+    CHECK(do_connect(c, addr) == -LX_EINPROGRESS);
+    g_accept_err = 24;
+    CHECK(do_poll(l, LKL_HOST_SOCKET_READABLE) == LKL_HOST_SOCKET_READABLE);
+    g_accept_err = 0;
+    a = do_accept(l, &err);
+    CHECK(err == 0 && do_close(a) == 0 && do_close(c) == 0 && do_close(l) == 0);
+}
+
+/* WRITABLE means a send would take something: room up to the low-water mark.  An ACK that leaves less does not consume the one-shot arm bit.  A reset
+ * connection's shutdown is ENOTCONN.  A send without host memory says so instead of sleeping. */
+static void test_writable_arm_shutdown_nobufs(void)
+{
+    unsigned long l, c, s;
+    static char fill[65536], sink[65536];
+    struct fsock *cs;
+    struct lkl_host_socket_request r = { .how = 1 };
+    int total = 0, n;
+
+    stream_pair(41007, &l, &c, &s);
+    cs = last_accept_so->peer;                                   /* the client's native socket */
+    cs->snd.lowat = 2048;
+    while (total < 65536 - 100 && (n = do_send(c, fill, (unsigned long)(65536 - 100 - total), NULL)) > 0)
+        total += n;
+    CHECK(total == 65536 - 100);
+    CHECK(do_poll(c, LKL_HOST_SOCKET_WRITABLE) == 0);
+    arm_dir(c, 1);
+    CHECK(do_recv(s, sink, 10, 0, NULL, NULL, NULL) == 10);      /* the peer's ACK: 110 bytes of room */
+    CHECK(armed_dir(c, 1) == 1);
+    CHECK(do_recv(s, sink, sizeof(sink), 0, NULL, NULL, NULL) > 2048);
+    CHECK(armed_dir(c, 1) == 0 && do_poll(c, LKL_HOST_SOCKET_WRITABLE) == LKL_HOST_SOCKET_WRITABLE);
+    g_sosend_nombuf = 1;
+    CHECK(do_send(c, "x", 1, NULL) == LKL_HOST_SOCKET_NOBUFS);
+    g_sosend_nombuf = 0;
+    r.handle = c;
+    g_shutdown_err = 54;
+    CHECK(call(LKL_HOST_SOCKET_SHUTDOWN, &r) == -LX_ENOTCONN);
+    g_shutdown_err = 0;
+    CHECK(do_close(c) == 0 && do_close(s) == 0 && do_close(l) == 0);
+}
+
+/* A failed send to another destination leaves a connected datagram socket connected to its peer. */
+static void test_resend_keeps_peer(void)
+{
+    unsigned long rx = bound_dgram(41008), tx = mksock(LX_AF_INET, LX_SOCK_DGRAM);
+    unsigned char peer[16], other[16];
+    char got[8];
+
+    gaddr4(peer, 41008, 127, 0, 0, 1);
+    gaddr4(other, 41009, 127, 0, 0, 1);
+    CHECK(do_connect(tx, peer) == 0);
+    g_connect_err = 51;
+    g_connect_err_port = 41009;
+    CHECK(do_send(tx, "other", 5, other) == -LX_ENETUNREACH);
+    g_connect_err = g_connect_err_port = 0;
+    CHECK(do_send(tx, "back", 4, NULL) == 4);
+    CHECK(do_recv(rx, got, sizeof(got), 0, NULL, NULL, NULL) == 4 && !memcmp(got, "back", 4));
+    CHECK(do_close(rx) == 0 && do_close(tx) == 0);
+}
+
+struct short_lived { unsigned long h; };
+
+static void short_lived_body(void *arg) { (void)do_poll(((struct short_lived *)arg)->h, LKL_HOST_SOCKET_READABLE); }
+static void *short_lived_thread(void *arg)
+{
+    struct lkl_host_entry frame;
+
+    (void)lkl_host_entry_run(&frame, short_lived_body, arg);
+    lkl_host_thread_forget();
+    return NULL;
+}
+
+/* A thread's call record serves the next thread instead of staying until HALT. */
+static void test_call_records_reused(void)
+{
+    struct short_lived c = { mksock(LX_AF_INET, LX_SOCK_DGRAM) };
+    unsigned before;
+
+    before = __atomic_load_n(&sem_alloc_calls, __ATOMIC_RELAXED);
+    for (int i = 0; i < 20; i++) {
+        pthread_t t;
+
+        CHECK(pthread_create(&t, NULL, short_lived_thread, &c) == 0);
+        pthread_join(t, NULL);
+    }
+    CHECK(__atomic_load_n(&sem_alloc_calls, __ATOMIC_RELAXED) - before <= 1);
+    CHECK(do_close(c.h) == 0);
+}
+
+static int g_irq_batches;
+static int counting_pause(const char *wm, long long sbt, long long pr, int fl)
+{
+    if (!strcmp(wm, "lklnirq"))
+        __atomic_add_fetch(&g_irq_batches, 1, __ATOMIC_RELAXED);
+    return mock_pause(wm, sbt, pr, fl);
+}
+
+/* A streaming socket's arrivals wait briefly for more before the guest is interrupted; anything else interrupts at once. */
+static void test_irq_batching(void)
+{
+    unsigned long l, c, s;
+    static char data[60000];
+    int (*saved)(const char *, long long, long long, int) = (void *)lkl_core_imports.pause_sbt;
+    int before;
+
+    stream_pair(41010, &l, &c, &s);
+    lkl_core_imports.pause_sbt = (void *)counting_pause;
+    CHECK(do_send(c, "a", 1, NULL) == 1 && do_recv(s, data, sizeof(data), 0, NULL, NULL, NULL) == 1);
+    before = __atomic_load_n(&g_irq_batches, __ATOMIC_RELAXED);
+    arm_dir(s, 0);
+    CHECK(do_send(c, "b", 1, NULL) == 1);
+    sleep_ms(20);
+    CHECK(__atomic_load_n(&g_irq_batches, __ATOMIC_RELAXED) == before);      /* a trickle: at once */
+    CHECK(do_recv(s, data, sizeof(data), 0, NULL, NULL, NULL) == 1);
+    for (int i = 0; i < 4; i++)
+        CHECK(do_send(c, data, sizeof(data), NULL) == (int)sizeof(data) &&
+              do_recv(s, data, sizeof(data), 0, NULL, NULL, NULL) == (int)sizeof(data));
+    sleep_ms(1);
+    before = __atomic_load_n(&g_irq_batches, __ATOMIC_RELAXED);
+    arm_dir(s, 0);
+    CHECK(do_send(c, "c", 1, NULL) == 1);
+    sleep_ms(20);
+    CHECK(__atomic_load_n(&g_irq_batches, __ATOMIC_RELAXED) > before);       /* a stream: batched */
+    lkl_core_imports.pause_sbt = (void *)saved;
+    CHECK(do_close(c) == 0 && do_close(s) == 0 && do_close(l) == 0);
+}
+
+/* A send arming a fractional TCP_USER_TIMEOUT wakes the timer worker, not every worker. */
+static void test_timer_wakes_one_worker(void)
+{
+    unsigned long l, c, s;
+    int ms = 120500;
+    struct lkl_host_socket_request opt = { .level = LX_IPPROTO_TCP, .option_name = 18, .option = &ms, .option_length = sizeof(ms) };
+    lkl_u32 before;
+
+    stream_pair(41011, &l, &c, &s);
+    opt.handle = c;
+    CHECK(call(LKL_HOST_SOCKET_SETSOCKOPT, &opt) == 0);
+    sleep_ms(100);
+    set_pending(4);
+    before = net_test_idle_wake_count();
+    CHECK(do_send(c, "ping", 4, NULL) == 4);
+    sleep_ms(8);
+    CHECK(net_test_idle_wake_count() - before <= 1);
+    set_pending(0);
+    CHECK(do_close(c) == 0 && do_close(s) == 0 && do_close(l) == 0);
+}
+
+static int g_nowait_fail, g_nowait_tries, g_waitok;
+static void *famine_malloc(unsigned long size, void *type, int flags)
+{
+    if (size >= 12345 && size < 12345 + 256) {          /* the host adds its object header */
+        if (flags & 2)
+            g_waitok++;
+        else if (g_nowait_tries++ < g_nowait_fail)
+            return NULL;
+    }
+    return mock_malloc(size, type, flags);
+}
+
+/* The host allocator does not sleep in the page allocator: it asks again shortly. */
+static void test_alloc_never_waitok(void)
+{
+    void *p;
+
+    g_nowait_fail = 3;
+    g_nowait_tries = g_waitok = 0;
+    ki.malloc = famine_malloc;
+    p = lkl_core_host_ops.mem_alloc(12345);
+    ki.malloc = mock_malloc;
+    CHECK(p != NULL && g_waitok == 0 && g_nowait_tries == 4);
+    lkl_core_host_ops.mem_free(p);
+}
+
+static const struct { const char *name; void (*run)(void); } findings[] = {
+    { "trunc_no_alloc", test_trunc_no_alloc }, { "table_alloc_unlocked", test_table_alloc_unlocked }, { "busy_not_queued", test_busy_not_queued },
+    { "buffer_sizes", test_buffer_sizes }, { "listener_emfile", test_listener_emfile }, { "writable_arm_shutdown_nobufs", test_writable_arm_shutdown_nobufs },
+    { "resend_keeps_peer", test_resend_keeps_peer }, { "call_records_reused", test_call_records_reused }, { "irq_batching", test_irq_batching },
+    { "timer_wakes_one_worker", test_timer_wakes_one_worker }, { "alloc_never_waitok", test_alloc_never_waitok },
+};
+
+static void test_findings(void)
+{
+    real_mem_alloc = lkl_core_host_ops.mem_alloc;
+    lkl_core_host_ops.mem_alloc = watch_alloc;
+    test_trunc_no_alloc();
+    test_busy_not_queued();
+    test_buffer_sizes();
+    test_listener_emfile();
+    test_writable_arm_shutdown_nobufs();
+    test_resend_keeps_peer();
+    test_call_records_reused();
+    test_irq_batching();
+    test_timer_wakes_one_worker();
+    test_alloc_never_waitok();
+    lkl_core_host_ops.mem_alloc = real_mem_alloc;
+    CHECK(fsocks_live == 0 && fds_live == 0 && upcalls_set == 0);
+}
 
 #if LKL_TARGET_NET_ICMP
 /* ---- the ICMP echo proxy (core/net/net_icmp.inc, LKL_TARGET_NET_ICMP) ---------------------------------------------------------------------------------------------------- */
@@ -3653,6 +4104,8 @@ int main(int argc, char **argv)
     ki.kern_getsockopt = (void *)m_getsockopt; ki.kern_shutdown = (void *)m_shutdown;
     ki.kern_getsockname = (void *)m_getsockname; ki.kern_getpeername = (void *)m_getpeername;
     ki.kern_ioctl = (void *)m_ioctl; ki.free_soname = m_free_soname;
+    ki.so_setsockopt = (void *)m_so_setsockopt; ki.so_getsockopt = (void *)m_so_getsockopt;
+    ki.so_shutdown = (void *)m_so_shutdown; ki.so_sockaddr = (void *)m_so_sockaddr;
     kabi.thread_td_retval = offsetof(struct mock_td, retval);
     kabi.thread_td_ucred = offsetof(struct mock_td, ucred);
     kabi.file_f_data = 0;
@@ -3670,6 +4123,23 @@ int main(int argc, char **argv)
         CHECK(lkl_host_irq_configure(4) == 0);
         test_k1_native_recv_halt();
         printf("{\"test\":\"k1_native_recv_halt\",\"checks\":%d,\"failures\":%d}\n", g_checks, g_fail);
+        fflush(stdout);
+        _exit(g_fail ? 1 : 0);
+    }
+
+    if (argc == 3 && strcmp(argv[1], "finding") == 0) {       /* one finding's test alone: tests/core_net_host NAME */
+        CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
+        CHECK(lkl_host_irq_configure(4) == 0);
+        real_sem_alloc = lkl_core_host_ops.sem_alloc;
+        lkl_core_host_ops.sem_alloc = count_sem_alloc;
+        CHECK(lkl_net_init(NULL) == 0);
+        CHECK(lkl_net_host_socket(NULL, LKL_HOST_SOCKET_REGISTER_IRQ, &reg) == 0);
+        real_mem_alloc = lkl_core_host_ops.mem_alloc;
+        lkl_core_host_ops.mem_alloc = watch_alloc;
+        for (i = 0; i < (int)(sizeof(findings) / sizeof(findings[0])); i++)
+            if (strcmp(findings[i].name, argv[2]) == 0)
+                findings[i].run();
+        printf("{\"test\":\"%s\",\"checks\":%d,\"failures\":%d}\n", argv[2], g_checks, g_fail);
         fflush(stdout);
         _exit(g_fail ? 1 : 0);
     }
@@ -3714,6 +4184,7 @@ int main(int argc, char **argv)
     test_hot_counters();
     test_udp_hash();
     test_dgram_peer_direct();
+    test_findings();
     lkl_net_stats(&st);
     CHECK(st.sockets_live == 0 && st.upcalls_armed == 0 && __atomic_load_n(&upcalls_set, __ATOMIC_RELAXED) == 0);
     CHECK(fsocks_live == 0 && fds_live == 0);
@@ -3728,10 +4199,12 @@ int main(int argc, char **argv)
     CHECK(fds_live == 0 && fsocks_live == 0 && upcalls_set == 0);
     CHECK(lkl_net_host_socket(NULL, LKL_HOST_SOCKET_CREATE, &reg) == -LX_EAFNOSUPPORT);
     test_admission_fini_race();
+    CHECK(lkl_net_init(NULL) == 0);                              /* a fresh table: its second block is not allocated yet */
+    test_table_alloc_unlocked();
+    CHECK(lkl_net_fini() == 0);
     test_dead_queued_and_running();
     test_dead_direct_inflight();
     test_k1_native_recv_halt();
-    test_stop_busy_strand();
     test_idle_workers_untimed();
 
 

@@ -14425,23 +14425,6 @@
       "notes": ""
     },
     {
-      "id": "ps5.const.kern_sendit_sony_errno",
-      "kind": "const",
-      "space": "none",
-      "value": "0xa7",
-      "struct": null,
-      "consumers": [
-        {
-          "path": "core/target/ps5/ps5_ad_fdnet.c",
-          "line": 26,
-          "symbol": "kern_sendit_sony_errno"
-        }
-      ],
-      "origin": "sony",
-      "boot_variant": false,
-      "notes": ""
-    },
-    {
       "id": "ps5.const.kernel_image_bytes",
       "kind": "const",
       "space": "none",
@@ -16534,40 +16517,6 @@
           "path": "core/target/ps5/ps5_ad_fdnet.c",
           "line": 464,
           "symbol": "socket_send_clear_mask"
-        }
-      ],
-      "origin": "sony",
-      "boot_variant": false,
-      "notes": ""
-    },
-    {
-      "id": "ps5.const.socket_send_gate",
-      "kind": "const",
-      "space": "none",
-      "value": "0x800000",
-      "struct": null,
-      "consumers": [
-        {
-          "path": "core/target/ps5/ps5_ad_fdnet.c",
-          "line": 452,
-          "symbol": "socket_send_gate"
-        }
-      ],
-      "origin": "sony",
-      "boot_variant": false,
-      "notes": ""
-    },
-    {
-      "id": "ps5.const.socket_send_setflag",
-      "kind": "const",
-      "space": "none",
-      "value": "0x10000",
-      "struct": null,
-      "consumers": [
-        {
-          "path": "core/target/ps5/ps5_ad_fdnet.c",
-          "line": 453,
-          "symbol": "socket_send_setflag"
         }
       ],
       "origin": "sony",

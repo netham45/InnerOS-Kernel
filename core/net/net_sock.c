@@ -1,9 +1,12 @@
 /*
  * net_sock.c - in-kernel host sockets.  See lkl_net.h for the design.
  *
- * Native socket calls execute on a pool of kthreads in one process (and one
- * descriptor table). A socket has one in-flight call at a time; idle workers
- * skip calls for busy sockets rather than waiting behind another socket.
+ * Calls that need the socket's descriptor (create, close, bind, connect, listen,
+ * accept, a listener's poll) execute on a pool of kthreads in one process (and
+ * one descriptor table); everything else runs on the caller's thread from the
+ * socket pointer.  A send, a receive, a poll and an option call on one socket
+ * run at the same time; a call whose part of the socket is taken answers
+ * LKL_HOST_SOCKET_BUSY and nobody ever waits behind another call.
  * Nothing here prints.
  */
 #include <stddef.h>
@@ -49,7 +52,15 @@ _Static_assert(SOCK_LIMIT == 64u * SOCK_CHUNK, "socket summary bitmap width");
 #define FB_IP_RECVTOS      68                    /* netinet/in.h, identical on 11.0, 11.4 and 14.4: delivers the TOS byte (u_char) */
 #define FB_IPV6_TCLASS     61                    /* netinet6/in6.h: IPV6_RECVTCLASS delivers the traffic class (int) as this message */
 #define FB_IPV6_V6ONLY     27
-#define DGRAM_BUF 65536u
+#define DISCARD_PAGE 4096u
+#define DISCARD_PAGES 16u                        /* 64 KiB: the largest datagram a MSG_TRUNC receive measures beyond the caller's buffer */
+#define DGRAM_DEFAULT_BUF 212992                 /* Linux net.core.{r,w}mem_default: the guest's UDP sockets get what it reports */
+#define SOCKET_BUDGET (64ull << 20)              /* bytes queued in all guest sockets above which new sockets get small fixed buffers */
+#define BUDGET_BUF 32768
+#define BUDGET_DGRAM_SEND 65536                  /* the largest datagram still has to fit */
+#define STREAM_BYTES (64u << 10)                 /* a stream socket that received this much within one window is streaming */
+#define STREAM_WINDOW_NS 4000000ull
+#define IRQ_BATCH_NS 200000ull                   /* the longest a streaming socket's arrival waits for more before the guest is interrupted */
 #define PEND_MAX 16u                             /* connections a listener pre-accepts to answer READABLE */
 #define FB_EINPROGRESS 36
 #define FB_ETIMEDOUT 60
@@ -58,6 +69,10 @@ _Static_assert(SOCK_LIMIT == 64u * SOCK_CHUNK, "socket summary bitmap width");
 #define FB_TCPS_ESTABLISHED 4
 #define FB_TCPS_TIME_WAIT 10
 #define LX_TCP_USER_TIMEOUT 18
+#define FB_ENOBUFS 55
+#define FB_ECONNRESET 54
+#define FB_SO_SNDBUF 0x1001
+#define FB_SO_RCVBUF 0x1002
 #define TIMEOUT_POLL_MS 20u
 #define NS_PER_MS 1000000ull
 #define BOUND_BUCKETS 256u                        /* guest-bound / native-bound port hash (rewrite_dest / rewrite_source) */
@@ -93,15 +108,16 @@ struct net_sock {
     lkl_u32 peer_len;
     lkl_u8 native_bound[128] __attribute__((aligned(8)));     /* native sockaddr bytes (sa_len at 0) */
     lkl_u32 native_bound_len;
-    lkl_u8 *dbuf;                                /* MSG_TRUNC scratch belongs to its socket */
     /* Hash links of the guest-bound / native-bound lookups (table_lock): 1-based slot of the next socket in the bucket, 0 = end of chain. */
     lkl_u16 guest_next, native_next, guest_bucket, native_bucket;
     lkl_u32 tracked;                              /* bit 0: in the guest chain, bit 1: in the native chain */
+    lkl_u32 charge[2];                            /* bytes of mbufs queued per direction (rcv, snd), part of N.buffered */
+    lkl_u32 rx_bytes, streaming;                  /* received in the current window; streaming: the last window moved STREAM_BYTES */
+    lkl_u64 rx_mark;                              /* the current window's start (RCV holder) */
     /* Written by every direct caller: kept off the line the upcalls read (slot, type, listening). */
     lkl_u32 pad_strand[12];
-    lkl_u32 strand;                               /* STRAND_BUSY serialises this slot's native calls (CAS, no lock); STRAND_RETIRED: the slot waits for its last call */
-    lkl_u32 pending;                              /* calls queued for this slot: direct callers defer to them, a worker decrements it when it claims one */
-    lkl_u32 pad_end[12];
+    lkl_u32 strand;                               /* ST_*: who is inside the socket (CAS, no lock) */
+    lkl_u32 pad_end[13];
 };
 
 /* One record per native caller, held by TLS until the guest has stopped.
@@ -114,6 +130,8 @@ struct net_call {
     struct lkl_host_socket_request req;
     lkl_u8 address[128], option[256], local_address[128];
     lkl_u32 address_cap, option_cap, local_address_cap;
+    lkl_u32 direct_mask;                          /* the ST_* bits `direct_owner` holds */
+    struct net_call *free_next;                   /* records of exited threads, for the next new one */
     struct lkl_sem *done;
     lkl_u64 queued_ns;
     lkl_u64 enq_ns;                               /* OPS->time() at enqueue: the age of the oldest queued call (lkl_net_io_line) */
@@ -137,9 +155,12 @@ static struct {
     void *qlock;                                 /* lkl_host_hlock: a few instructions, never unwinds the lkl-net thread under DEAD */
     void *table_lock;                            /* slot and bound-address summaries */
     struct net_call *qhead, *qtail;
-    struct net_call *call_records;
+    struct net_call *call_records, *call_free;
     struct lkl_tls_key *call_tls;
-    lkl_u32 kick;                                /* moved before every enqueue or strand release */
+    lkl_u32 kick;                                /* moved before every enqueue */
+    lkl_u32 timer_kick;                          /* worker 0's word when it has one of its own (deadlines, the ICMP proxy) */
+    lkl_u32 irq_now;                             /* an arrival that must not wait for a batch claimed an arm bit since the last interrupt */
+    lkl_u64 buffered;                            /* bytes queued in all guest sockets (SOCKET_BUDGET) */
     lkl_thread_t tids[64];
     unsigned nworkers;
     lkl_u32 active_workers;
@@ -267,26 +288,36 @@ static int
 slot_alloc(int family, int type, int protocol, unsigned long *handle, struct net_sock **out)
 {
     unsigned word, bit;
-    struct net_sock *chunk, *s;
+    struct net_sock *chunk, *s, *spare = NULL;
     lkl_u32 live;
 
-    lkl_host_hlock_lock(N.table_lock);
-    if (N.free_chunks == 0) {
-        ST_ADD(slots_full, 1);
-        lkl_host_hlock_unlock(N.table_lock);
-        return -LX_EMFILE;
-    }
-    word = __builtin_ctzll(N.free_chunks);
-    chunk = N.chunks[word];
-    if (chunk == NULL) {
-        chunk = OPS->mem_alloc(sizeof(*chunk) * SOCK_CHUNK);
-        if (chunk == NULL) {
+    /* table_lock is a mutex nobody may sleep under (the allocator sleeps; a waiter on a sleeping owner panics the host): allocate the block outside it and
+     * publish it under it. */
+    for (;;) {
+        lkl_host_hlock_lock(N.table_lock);
+        if (N.free_chunks == 0) {
+            ST_ADD(slots_full, 1);
             lkl_host_hlock_unlock(N.table_lock);
-            return -LX_ENOMEM;
+            if (spare != NULL)
+                OPS->mem_free(spare);
+            return -LX_EMFILE;
         }
-        zero(chunk, sizeof(*chunk) * SOCK_CHUNK);
-        N.free_slots[word] = ~0ull;
-        __atomic_store_n(&N.chunks[word], chunk, __ATOMIC_RELEASE);
+        word = __builtin_ctzll(N.free_chunks);
+        chunk = N.chunks[word];
+        if (chunk != NULL)
+            break;
+        if (spare != NULL) {
+            chunk = spare;
+            spare = NULL;
+            N.free_slots[word] = ~0ull;
+            __atomic_store_n(&N.chunks[word], chunk, __ATOMIC_RELEASE);
+            break;
+        }
+        lkl_host_hlock_unlock(N.table_lock);
+        spare = OPS->mem_alloc(sizeof(*spare) * SOCK_CHUNK);
+        if (spare == NULL)
+            return -LX_ENOMEM;
+        zero(spare, sizeof(*spare) * SOCK_CHUNK);
     }
     bit = __builtin_ctzll(N.free_slots[word]);
     N.free_slots[word] &= ~(1ull << bit);
@@ -310,8 +341,9 @@ slot_alloc(int family, int type, int protocol, unsigned long *handle, struct net
     s->connecting = s->sticky_err = s->shut_wr = 0;
     s->user_timeout_ms = s->timeout_software = 0;
     s->timeout_active = 0;
-    s->dbuf = NULL;
     s->npend = 0;
+    s->rx_bytes = s->streaming = 0;
+    s->rx_mark = 0;
     *handle = make_handle(s->slot, s->gen);
     *out = s;
     __atomic_store_n(&s->live, 1, __ATOMIC_RELEASE);
@@ -319,7 +351,33 @@ slot_alloc(int family, int type, int protocol, unsigned long *handle, struct net
     if (live > __atomic_load_n(&N.st.sockets_peak, __ATOMIC_RELAXED))
         __atomic_store_n(&N.st.sockets_peak, live, __ATOMIC_RELAXED);
     lkl_host_hlock_unlock(N.table_lock);
+    if (spare != NULL)
+        OPS->mem_free(spare);
     return 0;
+}
+
+/* Guest socket memory: each direction's queued mbuf bytes, as last seen under its sockbuf lock or after a call that moved data. */
+static void
+net_charge(struct net_sock *s, int snd, lkl_u32 bytes)
+{
+    lkl_u32 old = __atomic_exchange_n(&s->charge[snd], bytes, __ATOMIC_RELAXED);
+
+    if (old != bytes)
+        __atomic_add_fetch(&N.buffered, (lkl_u64)bytes - (lkl_u64)old, __ATOMIC_RELAXED);
+}
+
+static void
+net_charge_so(struct net_sock *s, int snd)
+{
+    if (KB->sockbuf_sb_lowat != LKL_KABI_ABSENT && s->so != NULL && !s->listening)
+        net_charge(s, snd, SOCK_LD32((const char *)s->so + (snd ? KB->socket_so_snd : KB->socket_so_rcv) + KB->sockbuf_sb_mbcnt));
+}
+
+/* The consumed pending socket error: send, receive and poll run at the same time and each error is handed out once. */
+static int
+take_sticky(struct net_sock *s)
+{
+    return __atomic_exchange_n(&s->sticky_err, 0, __ATOMIC_ACQ_REL);
 }
 
 static void
@@ -338,21 +396,38 @@ timeout_disarm(struct net_sock *s)
 
 /* ---- slot strands and the bound-address hash ---------------------------------------------------------------- */
 
-#define STRAND_BUSY 1u
-#define STRAND_RETIRED 2u
+#define ST_SND     1u                            /* a send */
+#define ST_RCV     2u                            /* a receive */
+#define ST_CTL     4u                            /* options, shutdown, names, ioctl */
+#define ST_EXCL    8u                            /* alone: close, bind, connect, listen, accept, a listener's poll */
+#define ST_RETIRED 16u                           /* closed: the slot waits for its holder */
+#define ST_WANT    32u                           /* an exclusive call was told BUSY: nothing new enters until it got in */
+#define ST_READER  0x100u                        /* one of any number of polls */
 
-static void net_owner_done(struct net_sock *s);
-
-/* Take the slot's strand (one native call at a time): lock-free, no queue lock. */
+/* Take the parts of the socket `mask` names (ST_READER: one more reader), lock-free.  0: taken by someone else; the caller never waits for it.
+ * A refused ST_EXCL leaves ST_WANT behind, so steady polls and reads cannot starve a close or connect: its caller must come back (BUSY says so). */
 static int
-strand_claim(struct net_sock *s)
+strand_claim(struct net_sock *s, lkl_u32 mask)
 {
-    lkl_u32 old = __atomic_load_n(&s->strand, __ATOMIC_RELAXED);
+    lkl_u32 old = __atomic_load_n(&s->strand, __ATOMIC_RELAXED), new;
 
-    while (!(old & STRAND_BUSY))
-        if (__atomic_compare_exchange_n(&s->strand, &old, old | STRAND_BUSY, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+    for (;;) {
+        if (mask == ST_EXCL) {
+            if ((old & ~ST_WANT) != 0) {
+                if (!(old & (ST_WANT | ST_RETIRED)) &&
+                    !__atomic_compare_exchange_n(&s->strand, &old, old | ST_WANT, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+                    continue;
+                return 0;
+            }
+            new = ST_EXCL;
+        } else {
+            if (old & (ST_EXCL | ST_WANT | ST_RETIRED | (mask == ST_READER ? 0 : mask)))
+                return 0;
+            new = mask == ST_READER ? old + ST_READER : old | mask;
+        }
+        if (__atomic_compare_exchange_n(&s->strand, &old, new, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
             return 1;
-    return 0;
+    }
 }
 
 static struct net_sock *
@@ -420,10 +495,12 @@ static void
 slot_release(struct net_sock *s)
 {
     unsigned word = s->slot / SOCK_CHUNK;
-    lkl_u32 expect = STRAND_RETIRED;
+    lkl_u32 expect = ST_RETIRED;
 
-    if (!__atomic_compare_exchange_n(&s->strand, &expect, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
-        return;
+    /* A call refused while the closing one held the socket left ST_WANT: its retry finds the handle gone. */
+    while (!__atomic_compare_exchange_n(&s->strand, &expect, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+        if ((expect & ~ST_WANT) != ST_RETIRED)
+            return;
     lkl_host_hlock_lock(N.table_lock);
     N.free_slots[word] |= 1ull << (s->slot % SOCK_CHUNK);
     N.free_chunks |= 1ull << word;
@@ -431,21 +508,29 @@ slot_release(struct net_sock *s)
 }
 
 static void
+strand_release(struct net_sock *s, lkl_u32 mask)
+{
+    lkl_u32 new = mask == ST_READER ? __atomic_sub_fetch(&s->strand, ST_READER, __ATOMIC_SEQ_CST)
+                                    : __atomic_and_fetch(&s->strand, ~mask, __ATOMIC_SEQ_CST);
+
+    if ((new & ~ST_WANT) == ST_RETIRED)
+        slot_release(s);
+}
+
+static void
 slot_free(struct net_sock *s)
 {
-    if (s->dbuf != NULL) {
-        OPS->mem_free(s->dbuf);
-        s->dbuf = NULL;
-    }
     timeout_disarm(s);
+    net_charge(s, 0, 0);
+    net_charge(s, 1, 0);
     lkl_host_hlock_lock(N.table_lock);
     __atomic_store_n(&s->live, 0, __ATOMIC_RELEASE);
     untrack_binding(s);
     s->guest_bound_len = s->native_bound_len = 0;
     lkl_host_hlock_unlock(N.table_lock);
     ST_SUB(sockets_live, 1);
-    /* The caller usually owns the strand (close): the slot is then freed by its net_owner_done. */
-    if (!(__atomic_fetch_or(&s->strand, STRAND_RETIRED, __ATOMIC_SEQ_CST) & STRAND_BUSY))
+    /* The caller usually holds the socket (close): the slot is then freed by its strand_release. */
+    if (__atomic_fetch_or(&s->strand, ST_RETIRED, __ATOMIC_SEQ_CST) == 0)
         slot_release(s);
 }
 
@@ -573,6 +658,8 @@ net_upcall(void *so, void *arg, int waitflag)
 
         mask = s->listening || so == NULL ? LKL_HOST_SOCKET_READY_UNKNOWN :
                net_sockbuf_mask(so, s, snd);
+        if (so != NULL)
+            net_charge_so(s, snd);
         if (snd) {
             __atomic_store_n(&ready->snd_mask[slot], mask, __ATOMIC_RELEASE);
             generation = __atomic_add_fetch(&ready->snd_gen[slot], 1, __ATOMIC_SEQ_CST);
@@ -581,8 +668,15 @@ net_upcall(void *so, void *arg, int waitflag)
             generation = __atomic_add_fetch(&ready->rcv_gen[slot], 1, __ATOMIC_SEQ_CST);
         }
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        if ((__atomic_load_n(&arm[word], __ATOMIC_SEQ_CST) & bit) &&
+        /* The one-shot bit is claimed only by a change that satisfies the arming side: an ACK that leaves the send buffer below its low-water mark,
+         * or data below the receive one, would consume it and leave the waiter with nothing to raise the next interrupt. */
+        if ((mask & (snd ? LKL_HOST_SOCKET_WRITABLE | LKL_HOST_SOCKET_ERROR | LKL_HOST_SOCKET_READY_UNKNOWN :
+                     LKL_HOST_SOCKET_READABLE | LKL_HOST_SOCKET_ERROR | LKL_HOST_SOCKET_READY_UNKNOWN | 0x2000 /* RDHUP */)) &&
+            (__atomic_load_n(&arm[word], __ATOMIC_SEQ_CST) & bit) &&
             (__atomic_fetch_and(&arm[word], ~bit, __ATOMIC_SEQ_CST) & bit)) {
+            if (snd || !__atomic_load_n(&s->streaming, __ATOMIC_RELAXED) ||
+                (mask & (LKL_HOST_SOCKET_ERROR | LKL_HOST_SOCKET_READY_UNKNOWN)))
+                __atomic_store_n(&N.irq_now, 1, __ATOMIC_RELEASE);
             __atomic_fetch_or(&ready->slots[word], bit, __ATOMIC_RELEASE);
             /* If a drain took the slot bit early, the new summary bit can be
              * empty. If it missed the slot, this OR schedules the next drain. */
@@ -619,6 +713,10 @@ net_irq_fn(void *unused)                        /* lkl-irq kthread */
         return;
     }
     __atomic_add_fetch(&N.dbg.trigger, 1, __ATOMIC_RELAXED);
+    /* Only streaming sockets' arrivals so far: give the stream IRQ_BATCH_NS to queue more, so one interrupt and one receive take them all.  The source's
+     * words stay set meanwhile, so nothing raises again; anything else that arrives waits at most that long. */
+    if (!__atomic_exchange_n(&N.irq_now, 0, __ATOMIC_ACQ_REL))
+        (void)KI->pause_sbt("lklnirq", (lkl_s64)((IRQ_BATCH_NS << 32) / 1000000000ull), 0, 0);
     ft0 = lkl_ft_tsc();
     e = lkl_trigger_irq(irq);
     LKL_FT_END("irq.sock", ft0);                 /* function timers: the lkl-irq thread running the guest's host-socket interrupt (lease + handler) */
@@ -838,6 +936,42 @@ static int timeout_set(struct net_sock *s, int ms);
 static void timeout_sent(struct net_sock *s, unsigned sent);
 static void net_kick(void);
 static void net_kick_all(void);
+static void net_kick_timer(void);
+
+static int
+so_setopt(struct net_sock *s, int level, int name, const void *val, unsigned len)
+{
+    return KI->so_setsockopt(s->so, level, name, val, len, cur_td());
+}
+
+/* SO_SNDBUF / SO_RCVBUF: a size the host refuses (FreeBSD's sbreserve answers ENOBUFS above its limits) is retried halved, so the socket gets the largest it takes. */
+static int
+set_buffer(struct net_sock *s, int name, int value)
+{
+    int e;
+
+    for (;;) {
+        e = so_setopt(s, FB_SOL_SOCKET, name, &value, sizeof(value));
+        if (e != FB_ENOBUFS || value <= 4096)
+            return e;
+        value /= 2;
+    }
+}
+
+/* A new socket: datagrams get Linux's default buffers (FreeBSD's are 9 KiB to send and 42 KiB to receive); once guest sockets hold SOCKET_BUDGET bytes, new ones get small fixed buffers. */
+static void
+size_buffers(struct net_sock *s)
+{
+    int over = __atomic_load_n(&N.buffered, __ATOMIC_RELAXED) > SOCKET_BUDGET;
+
+    if (s->type == LX_SOCK_DGRAM) {
+        (void)set_buffer(s, FB_SO_SNDBUF, over ? BUDGET_DGRAM_SEND : DGRAM_DEFAULT_BUF);
+        (void)set_buffer(s, FB_SO_RCVBUF, over ? BUDGET_BUF : DGRAM_DEFAULT_BUF);
+    } else if (over) {
+        (void)set_buffer(s, FB_SO_SNDBUF, BUDGET_BUF);
+        (void)set_buffer(s, FB_SO_RCVBUF, BUDGET_BUF);
+    }
+}
 
 /*
  * Every TCP socket the core owns runs with TCP_NODELAY.  Linux's receiver ACKs as soon as the application has read the data (quickack / ICSK_ACK_PUSHED), which hides
@@ -898,6 +1032,7 @@ op_create(struct lkl_host_socket_request *r)
             lkl_fd_acct_close(LKL_FA_SOCK);
             return nerr(e);
         }
+        size_buffers(s);
     }
     ST_ADD(created, 1);
     return 0;
@@ -913,13 +1048,25 @@ op_close(struct net_sock *s)
     return nerr(e);
 }
 
+/* The local (peer 0) or remote name, from the socket: any thread.  *len: the sockaddr's sa_len. */
+static int
+so_name(struct net_sock *s, int peer, void **sa, unsigned *len)
+{
+    int e = KI->so_sockaddr(s->so, peer, sa);
+
+    if (e == 0 && *sa == NULL)
+        e = FB_ENOTCONN;
+    if (e == 0)
+        *len = *(const lkl_u8 *)*sa;
+    return e;
+}
+
 static int
 save_native_name(struct net_sock *s)
 {
-    void *td = cur_td();
     void *sa = NULL;
-    unsigned len = sizeof(s->native_bound);
-    int e = KI->kern_getsockname(td, s->fd, &sa, &len);
+    unsigned len;
+    int e = so_name(s, 0, &sa, &len);
 
     if (e != 0)
         return e;
@@ -1120,6 +1267,7 @@ op_accept(struct net_sock *l, struct lkl_host_socket_request *r)
         KI->fdrop(fp, td);
         return nerr(e);
     }
+    size_buffers(s);
     if (l->user_timeout_ms != 0 && (e = timeout_set(s, l->user_timeout_ms)) != 0) {
         (void)detach_close(s);
         slot_free(s);
@@ -1135,9 +1283,8 @@ op_accept(struct net_sock *l, struct lkl_host_socket_request *r)
 static int
 op_name(struct net_sock *s, struct lkl_host_socket_request *r, int peer)
 {
-    void *td = cur_td();
     void *sa = NULL;
-    unsigned len = 128;
+    unsigned len = 0;
     int e;
 
     if (!peer && s->guest_bound_len != 0) {
@@ -1147,7 +1294,7 @@ op_name(struct net_sock *s, struct lkl_host_socket_request *r, int peer)
         r->address_length = s->guest_bound_len;
         return 0;
     }
-    e = peer ? KI->kern_getpeername(td, s->fd, &sa, &len) : KI->kern_getsockname(td, s->fd, &sa, &len);
+    e = so_name(s, peer, &sa, &len);
     if (e != 0)
         return nerr(e);
     if (peer) {
@@ -1194,84 +1341,83 @@ iov_refused(const struct lkl_host_socket_request *r)
     return 1;
 }
 
+/* One non-blocking sosend of the request's buffers to `to`.  s->fp holds the socket independent of the caller's native fd table: a kernel-space uio lets
+ * the guest caller execute this without a worker. */
 static int
-op_send(struct net_sock *s, struct lkl_host_socket_request *r)
+send_uio(struct net_sock *s, void *to, struct lkl_host_socket_request *r)
 {
     void *td = cur_td();
-    lkl_u8 nat[128] __attribute__((aligned(8)));
     lkl_u8 uiob[160] __attribute__((aligned(8)));
-    unsigned natlen = 0;
     struct fb_iovec iov = { r->buffer, r->length };
-    struct fb_msghdr mh;
     int e, sent;
 
-    if (s->sticky_err != 0) {                              /* Linux sock_error(): a pending socket error fails the next send once */
-        int err = lkl_net_errno_to_linux(s->sticky_err);
-
-        s->sticky_err = 0;
-        return -err;
-    }
-    if (iov_refused(r))
-        return -LX_EINVAL;
-    zero(&mh, sizeof(mh));
-    mh.iov = r->iov != NULL ? (struct fb_iovec *)r->iov : &iov;
-    mh.iovlen = r->iov != NULL ? (int)r->iovcnt : 1;
-    if (r->address != NULL && r->address_length != 0) {
-        e = lkl_net_sockaddr_to_native(r->address, r->address_length, nat, &natlen);
-        if (e != 0)
-            return e;
-        rewrite_dest(s->type, r->address, r->address_length, nat, &natlen);
-        mh.name = nat;
-        mh.namelen = natlen;
-        if (s->type == LX_SOCK_DGRAM && s->peer_len != 0) {
-            /* Linux lets a connected datagram socket send to an explicit destination (sendto/sendmsg with msg_name); FreeBSD answers EISCONN.  The peer itself:
-             * send as connected.  Another destination: reconnect to it (connect on a connected datagram socket disconnects first), send, reconnect to the peer.
-             * Window: while connected to the other destination, datagrams from the peer are filtered out and the new destination's accepted (Linux filters on the
-             * peer only); the peer is restored before this op returns. */
-            if (natlen == s->peer_len && memeq(nat, s->peer_nat, natlen)) {
-                mh.name = NULL;
-                mh.namelen = 0;
-            } else {
-                int rv, e2 = KI->kern_connectat(td, FB_AT_FDCWD, s->fd, nat);
-
-                if (e2 != 0)
-                    return nerr(e2);
-                mh.name = NULL;
-                mh.namelen = 0;
-                e = KI->kern_sendit(td, s->fd, &mh, lkl_net_msgflags_to_native(r->flags) | FB_MSG_DONTWAIT | FB_MSG_NOSIGNAL, NULL, UIOSEG_SYS);
-                rv = (int)td_rv0(td);
-                (void)KI->kern_connectat(td, FB_AT_FDCWD, s->fd, s->peer_nat);
-                if (e != 0)
-                    return nerr(e);
-                HOT_ADD(sent_bytes, (lkl_u64)rv);
-                return rv;
-            }
-        }
-    }
-    /* s->fp holds the socket independent of the caller's native fd table.
-     * A kernel-space uio lets the guest caller execute this without a worker. */
     zero(uiob, sizeof(uiob));
-    *(void **)(uiob + KB->uio_uio_iov) = mh.iov;
-    *(int *)(uiob + KB->uio_uio_iovcnt) = mh.iovlen;
+    *(void **)(uiob + KB->uio_uio_iov) = r->iov != NULL ? (void *)r->iov : (void *)&iov;
+    *(int *)(uiob + KB->uio_uio_iovcnt) = r->iov != NULL ? (int)r->iovcnt : 1;
     *(long long *)(uiob + KB->uio_uio_offset) = 0;
     *(long *)(uiob + KB->uio_uio_resid) = (long)r->length;
     *(int *)(uiob + KB->uio_uio_segflg) = UIOSEG_SYS;
     *(int *)(uiob + KB->uio_uio_rw) = UIO_WR;
     *(void **)(uiob + KB->uio_uio_td) = td;
-    e = KI->sosend(s->so, mh.name, uiob, NULL, NULL,
+    e = KI->sosend(s->so, to, uiob, NULL, NULL,
                    lkl_net_msgflags_to_native(r->flags) | FB_MSG_DONTWAIT | FB_MSG_NOSIGNAL, td);
     sent = (int)(r->length - *(long *)(uiob + KB->uio_uio_resid));
+    if (e == LKL_SOSEND_NOMBUF)
+        return LKL_HOST_SOCKET_NOBUFS;
     if (sent > 0 && e != 0) {
         /* Bytes went out: Linux reports their count and keeps the socket error for the next call (sosend consumed so_error). */
         if (e != FB_EWOULDBLOCK && e != FB_EINTR && e != FB_ERESTART && e != FB_EPIPE)
-            s->sticky_err = e;
+            __atomic_store_n(&s->sticky_err, e, __ATOMIC_RELEASE);
         e = 0;
     }
+    return e != 0 ? nerr(e) : sent;
+}
+
+static int
+op_send(struct net_sock *s, struct lkl_host_socket_request *r)
+{
+    void *td = cur_td();
+    lkl_u8 nat[128] __attribute__((aligned(8)));
+    unsigned natlen = 0;
+    void *to = NULL;
+    int e, sent, reconnect = 0;
+
+    e = take_sticky(s);                                    /* Linux sock_error(): a pending socket error fails the next send once */
     if (e != 0)
-        return nerr(e);
+        return -lkl_net_errno_to_linux(e);
+    if (iov_refused(r))
+        return -LX_EINVAL;
+    if (r->address != NULL && r->address_length != 0) {
+        e = lkl_net_sockaddr_to_native(r->address, r->address_length, nat, &natlen);
+        if (e != 0)
+            return e;
+        rewrite_dest(s->type, r->address, r->address_length, nat, &natlen);
+        to = nat;
+        if (s->type == LX_SOCK_DGRAM && s->peer_len != 0) {
+            /* Linux lets a connected datagram socket send to an explicit destination (sendto/sendmsg with msg_name); FreeBSD answers EISCONN.  The peer itself:
+             * send as connected.  Another destination: reconnect to it (connect on a connected datagram socket disconnects first), send, reconnect to the peer.
+             * Window: while connected to the other destination, datagrams from the peer are filtered out and the new destination's accepted (Linux filters on the
+             * peer only); the peer is restored before this op returns. */
+            to = NULL;
+            if (natlen != s->peer_len || !memeq(nat, s->peer_nat, natlen)) {
+                e = KI->kern_connectat(td, FB_AT_FDCWD, s->fd, nat);
+                if (e != 0) {
+                    (void)KI->kern_connectat(td, FB_AT_FDCWD, s->fd, s->peer_nat);   /* the failed connect dissolved the association */
+                    return nerr(e);
+                }
+                reconnect = 1;
+            }
+        }
+    }
+    sent = send_uio(s, to, r);
+    if (reconnect)
+        (void)KI->kern_connectat(td, FB_AT_FDCWD, s->fd, s->peer_nat);
+    if (sent < 0)
+        return sent;
     if (s->timeout_software && sent > 0)
         timeout_sent(s, (unsigned)sent);
     HOT_ADD(sent_bytes, (lkl_u64)sent);
+    net_charge_so(s, 1);
     r->post_mask = net_post_mask(s, 1);
     return sent;
 }
@@ -1428,42 +1574,60 @@ fill_local_address(const struct net_sock *s, const lkl_u8 *psa, const struct rec
     r->local_address_length = 16;
 }
 
+/* Bytes a MSG_TRUNC receive measures but does not return land here; shared by every socket, never read. */
+static lkl_u8 net_discard[DISCARD_PAGE];
+
+/* A stream that received STREAM_BYTES within one window has its interrupts batched (net_irq_fn). */
+static void
+net_note_received(struct net_sock *s, lkl_u32 got)
+{
+    lkl_u64 now = OPS->time();
+
+    if (now - s->rx_mark > STREAM_WINDOW_NS) {
+        __atomic_store_n(&s->streaming, now - s->rx_mark <= 2 * STREAM_WINDOW_NS && s->rx_bytes >= STREAM_BYTES, __ATOMIC_RELAXED);
+        s->rx_mark = now;
+        s->rx_bytes = 0;
+    }
+    s->rx_bytes += got;
+    if (s->rx_bytes >= STREAM_BYTES)
+        __atomic_store_n(&s->streaming, 1, __ATOMIC_RELAXED);
+}
+
 static int
 op_recv(struct net_sock *s, struct lkl_host_socket_request *r)
 {
     void *td = cur_td();
     lkl_u8 uiob[160] __attribute__((aligned(8)));
-    struct fb_iovec iov;
+    struct fb_iovec iov, parts[1 + DISCARD_PAGES];
     void *psa = NULL, *control = NULL;
     struct recv_ctl ctl;
-    int flags = lkl_net_msgflags_to_native(r->flags) | FB_MSG_DONTWAIT, e, trunc;
+    int flags = lkl_net_msgflags_to_native(r->flags) | FB_MSG_DONTWAIT, e, trunc, iovcnt = 1;
     long resid, got;
     unsigned long cap;
     /* FreeBSD 14.4's soreceive WAITALL loop can call sbwait even with
-     * MSG_DONTWAIT.  This worker serves every hosted socket: a split write
-     * must never park it.  The guest implements stream WAITALL across calls. */
+     * MSG_DONTWAIT: a split write must never park the caller.  The guest
+     * implements stream WAITALL across calls. */
     flags &= ~FB_MSG_WAITALL;
 
     trunc = s->type == LX_SOCK_DGRAM && (r->flags & LX_MSG_TRUNC) != 0;
-    if (trunc && s->dbuf == NULL) {
-        s->dbuf = OPS->mem_alloc(DGRAM_BUF);
-        if (s->dbuf == NULL)
-            return -LX_ENOMEM;
-    }
     if (iov_refused(r) || (r->iov != NULL && trunc))
         return -LX_EINVAL;
-    iov.base = r->buffer; /* FreeBSD does not report full UDP length for 0-byte MSG_TRUNC */
+    iov.base = r->buffer;
     iov.len = r->length;
     cap = r->length;
     if (trunc) {
-        iov.base = s->dbuf;
-        iov.len = cap = DGRAM_BUF;
-    }
-    if (trunc)
+        /* The full datagram length comes from the residual count: the caller's buffer, then the discard page often enough to hold any datagram. */
+        parts[0] = iov;
+        for (iovcnt = 1; iovcnt <= (int)DISCARD_PAGES; iovcnt++) {
+            parts[iovcnt].base = net_discard;
+            parts[iovcnt].len = DISCARD_PAGE;
+        }
+        cap += (unsigned long)DISCARD_PAGES * DISCARD_PAGE;
         flags &= ~FB_MSG_TRUNC;
+    }
     zero(uiob, sizeof(uiob));
-    *(void **)(uiob + KB->uio_uio_iov) = r->iov != NULL ? (void *)r->iov : (void *)&iov;
-    *(int *)(uiob + KB->uio_uio_iovcnt) = r->iov != NULL ? (int)r->iovcnt : 1;
+    *(void **)(uiob + KB->uio_uio_iov) = r->iov != NULL ? (void *)r->iov : trunc ? (void *)parts : (void *)&iov;
+    *(int *)(uiob + KB->uio_uio_iovcnt) = r->iov != NULL ? (int)r->iovcnt : iovcnt;
     *(long long *)(uiob + KB->uio_uio_offset) = 0;
     *(long *)(uiob + KB->uio_uio_resid) = (long)cap;
     *(int *)(uiob + KB->uio_uio_segflg) = UIOSEG_SYS;
@@ -1472,7 +1636,7 @@ op_recv(struct net_sock *s, struct lkl_host_socket_request *r)
     if (r->flags & LX_MSG_ERRQUEUE) {
         /* No error queue exists behind a FreeBSD socket: report it empty and drain the parked error, otherwise POLL keeps
          * reporting ERROR and a guest that reads the queue on POLLERR spins on EAGAIN forever. */
-        s->sticky_err = 0;
+        (void)take_sticky(s);
         return -LX_EAGAIN;
     }
     ctl.have_dst = 0;
@@ -1483,30 +1647,25 @@ op_recv(struct net_sock *s, struct lkl_host_socket_request *r)
     e = KI->soreceive(s->so, &psa, uiob, NULL, ctl_available() ? &control : NULL, &flags);
     if (control != NULL)                                    /* the control mbufs are ours whatever the result */
         ctl_parse_free(control, &ctl);
-    if (e == FB_EWOULDBLOCK && s->sticky_err != 0) {
+    if (e == FB_EWOULDBLOCK) {
         /* The error POLL already pulled out of the socket (reading so_error consumes it): Linux's sock_error() returns it to the
          * next recv exactly once.  Leaving it parked made POLL report READABLE|ERROR for ever while recv said EAGAIN. */
-        int err = lkl_net_errno_to_linux(s->sticky_err);
+        int sticky = take_sticky(s);
 
-        s->sticky_err = 0;
-        return -err;
+        if (sticky != 0)
+            return -lkl_net_errno_to_linux(sticky);
     }
     if (e != 0)
         return nerr(e);
     resid = *(long *)(uiob + KB->uio_uio_resid);
     got = (long)cap - resid;
-    if (got == 0 && cap != 0 && s->sticky_err != 0) {
+    if (got == 0 && cap != 0 && (e = take_sticky(s)) != 0) {
         /* Linux tcp_recvmsg()/udp: with nothing to copy a pending socket error beats the end-of-file.  POLL (readable|RDHUP) had already read the
          * RST's so_error out of the socket, so soreceive answered a clean EOF: hand the parked ECONNRESET out once instead (Steam's CEF websocket). */
-        int err = lkl_net_errno_to_linux(s->sticky_err);
-
-        s->sticky_err = 0;
         if (psa != NULL)
             KI->free_soname(psa);
-        return -err;
+        return -lkl_net_errno_to_linux(e);
     }
-    if (trunc && got > 0 && r->length != 0)
-        copy(r->buffer, s->dbuf, (unsigned long)got < r->length ? (unsigned long)got : r->length);
     if (r->address != NULL && psa != NULL)
         rewrite_source(s->type, psa, ((lkl_u8 *)psa)[0], r->address, &r->address_length);
     else
@@ -1524,6 +1683,9 @@ op_recv(struct net_sock *s, struct lkl_host_socket_request *r)
     r->result_flags = lkl_net_msgflags_to_linux(flags) |
         ((trunc && (unsigned long)got > r->length) ? LX_MSG_TRUNC : 0);
     HOT_ADD(received_bytes, (lkl_u64)got);
+    if (s->type == LX_SOCK_STREAM && got > 0)
+        net_note_received(s, (lkl_u32)got);
+    net_charge_so(s, 0);
     r->post_mask = net_post_mask(s, 0);
     return (int)got;
 }
@@ -1545,7 +1707,7 @@ read_so_error(struct net_sock *s)
     int v = 0;
     unsigned len = sizeof(v);
 
-    if (s->sticky_err == 0 && KI->kern_getsockopt(cur_td(), s->fd, FB_SOL_SOCKET, FB_SO_ERROR, &v, UIOSEG_SYS, &len) == 0 &&
+    if (s->sticky_err == 0 && KI->so_getsockopt(s->so, FB_SOL_SOCKET, FB_SO_ERROR, &v, &len, cur_td()) == 0 &&
         v != 0)
         s->sticky_err = v;
     return s->sticky_err;
@@ -1627,13 +1789,17 @@ op_poll(struct net_sock *s, int events)
     if (s->listening) {
         if (events & LKL_HOST_SOCKET_READABLE) {
             if (s->npend == 0) {
-                int fd = -1;
+                int fd = -1, e;
                 void *fp = NULL;
 
-                if (accept_native(s, &fd, &fp) == 0) {
+                e = accept_native(s, &fd, &fp);
+                if (e == 0) {
                     s->pend[0].fd = fd;
                     s->pend[0].fp = fp;
                     s->npend = 1;
+                } else if (e != FB_EWOULDBLOCK) {
+                    /* EMFILE and the like leave the connection queued and no further wake comes for it: report it, the program's accept gets the error. */
+                    rev |= LKL_HOST_SOCKET_READABLE;
                 }
             }
             if (s->npend != 0)
@@ -1648,9 +1814,9 @@ op_poll(struct net_sock *s, int events)
     }
     if (s->connecting) {
         void *sa = NULL;
-        unsigned len = 128;
+        unsigned len;
 
-        if (KI->kern_getpeername(td, s->fd, &sa, &len) != 0)
+        if (so_name(s, 1, &sa, &len) != 0)
             return 0;                                        /* still connecting */
         KI->free_soname(sa);
         s->connecting = 0;
@@ -1702,14 +1868,15 @@ read_so_error_so(struct net_sock *s)
     char *sock = s->so;
     int v;
 
-    if (s->sticky_err != 0)
-        return s->sticky_err;
+    v = __atomic_load_n(&s->sticky_err, __ATOMIC_ACQUIRE);
+    if (v != 0)
+        return v;
     v = (int)__atomic_exchange_n((lkl_u16 *)(sock + KB->socket_so_error), 0, __ATOMIC_ACQ_REL);
     if (v == 0 && KB->socket_so_rerror != LKL_KABI_ABSENT)
         v = (int)__atomic_exchange_n((lkl_u32 *)(sock + KB->socket_so_rerror), 0, __ATOMIC_ACQ_REL);
     if (v != 0)
-        s->sticky_err = v;
-    return s->sticky_err;
+        __atomic_store_n(&s->sticky_err, v, __ATOMIC_RELEASE);
+    return v;
 }
 
 /* FIONSPACE: sbspace(so_snd), 0 when the buffer is over its limits. */
@@ -1730,6 +1897,23 @@ so_sndspace(const char *sock)
     return space < mbspace ? space : mbspace;
 }
 
+/* What a send would get now: room up to the send low-water mark (as the upcall and sosend see it), or an error a send must return. */
+static int
+so_writable(const struct net_sock *s)
+{
+    const char *sock = s->so;
+    const char *sb = sock + KB->socket_so_snd;
+    lkl_u16 state = SOCK_LD16(sock + KB->socket_so_state);
+
+    if (SOCK_LD16(sb + KB->sockbuf_sb_state) & 0x10)           /* SBS_CANTSENDMORE: shutdown(SHUT_WR) or a reset */
+        return 1;
+    if (s->type == LX_SOCK_STREAM && !(state & SS_CONNECT_ANY))
+        return 1;                                              /* never connected: tcp_poll() on TCP_CLOSE says POLLOUT|POLLHUP */
+    if (s->type == LX_SOCK_STREAM && !(state & SS_CONNECTED_STATE))
+        return 0;
+    return so_sndspace(sock) >= (int)SOCK_LD32(sb + KB->sockbuf_sb_lowat);
+}
+
 /* Out-of-band state exists: only then can the OOB peek find anything (tcp_usr_rcvoob answers EINVAL while so_oobmark is 0 and the socket is not at the mark). */
 static int
 urgent_possible(const char *sock)
@@ -1740,7 +1924,8 @@ urgent_possible(const char *sock)
            (SOCK_LD16(sb + KB->sockbuf_sb_state) & SB_STATE_RCVATMARK) != 0;
 }
 
-/* peek_readable from the fields: bytes queued, a datagram record queued, the peer's FIN, or nothing; the soreceive peek decides everything exceptional. */
+/* peek_readable from the fields: bytes queued, a datagram record queued, the peer's FIN, or nothing; the soreceive peek decides everything exceptional.
+ * A receive in progress holds the socket's receive lock, which the peek would read as "nothing": the fields answer then. */
 static int
 readable_so(struct net_sock *s, int *eof, int *notconn)
 {
@@ -1751,9 +1936,13 @@ readable_so(struct net_sock *s, int *eof, int *notconn)
     lkl_u32 acc = SOCK_LD32(sb + KB->sockbuf_sb_acc);
     lkl_u32 mbcnt = SOCK_LD32(sb + KB->sockbuf_sb_mbcnt);
 
-    if ((s->type != LX_SOCK_STREAM && s->type != LX_SOCK_DGRAM) || so_error_pending(sock) || (flags & SB_FLAG_SPLICED) ||
-        urgent_possible(sock))
-        return peek_readable(s, eof, notconn);
+    if (((s->type != LX_SOCK_STREAM && s->type != LX_SOCK_DGRAM) || so_error_pending(sock) || (flags & SB_FLAG_SPLICED) ||
+         urgent_possible(sock)) && strand_claim(s, ST_RCV)) {
+        int r = peek_readable(s, eof, notconn);
+
+        strand_release(s, ST_RCV);
+        return r;
+    }
     if (s->type == LX_SOCK_DGRAM)
         return acc > 0 || mbcnt > 0;                         /* a zero-length datagram is a record without bytes */
     if (acc > 0)
@@ -1783,7 +1972,7 @@ op_poll_so(struct net_sock *s, int events)
             return 0;                                        /* still connecting */
         s->connecting = 0;
     }
-    if ((events & LKL_HOST_SOCKET_WRITABLE) && so_sndspace(sock) > 0)
+    if ((events & LKL_HOST_SOCKET_WRITABLE) && so_writable(s))
         rev |= LKL_HOST_SOCKET_WRITABLE;
     if ((events & LKL_HOST_SOCKET_READABLE) && readable_so(s, &eof, &notconn)) {
         rev |= LKL_HOST_SOCKET_READABLE;
@@ -1845,14 +2034,19 @@ static int
 timeout_state(struct net_sock *s, lkl_u8 *state)
 {
     unsigned len = sizeof(*state);
-    int e = KI->kern_getsockopt(cur_td(), s->fd, FB_IPPROTO_TCP, FB_TCP_INFO, state, UIOSEG_SYS, &len);
+    int e = KI->so_getsockopt(s->so, FB_IPPROTO_TCP, FB_TCP_INFO, state, &len, cur_td());
 
     return e != 0 ? e : len == sizeof(*state) ? 0 : 42 /* ENOPROTOOPT */;
 }
 
+/* FIONWRITE: the send buffer's bytes, unsent and unacknowledged. */
 static int
 timeout_queue(struct net_sock *s, int *pending)
 {
+    if (poll_so_capable()) {
+        *pending = (int)SOCK_LD32((const char *)s->so + KB->socket_so_snd + KB->sockbuf_sb_ccc);
+        return 0;
+    }
     return KI->kern_ioctl(cur_td(), s->fd, FB_FIONWRITE, pending);
 }
 
@@ -1872,6 +2066,7 @@ static void
 timeout_arm(struct net_sock *s, unsigned pending, lkl_u64 now)
 {
     lkl_u64 due = now + TIMEOUT_POLL_MS * NS_PER_MS;
+    int earlier = 0;
 
     if (!s->timeout_active)
         s->timeout_progress = now;
@@ -1884,10 +2079,13 @@ timeout_arm(struct net_sock *s, unsigned pending, lkl_u64 now)
         s->timeout_active = 1;
         N.timeout_count++;
     }
-    if (N.timeout_check == 0 || due < N.timeout_check)
+    if (N.timeout_check == 0 || due < N.timeout_check) {
         N.timeout_check = due;
+        earlier = 1;
+    }
     lkl_host_hlock_unlock(N.timeout_lock);
-    net_kick_all();                             /* wake worker 0 for an earlier deadline */
+    if (earlier)
+        net_kick_timer();                       /* worker 0 sleeps to a later deadline, or none */
 }
 
 static void
@@ -1924,8 +2122,7 @@ timeout_set(struct net_sock *s, int ms)
             return nerr(e);
         /* Exact seconds use the host timer. For fractional seconds we also
          * enforce the millisecond deadline; round the host timer up. */
-        e = KI->kern_setsockopt(cur_td(), s->fd, FB_IPPROTO_TCP,
-                               FB_TCP_MAXUNACKTIME, &secs, UIOSEG_SYS, sizeof(secs));
+        e = so_setopt(s, FB_IPPROTO_TCP, FB_TCP_MAXUNACKTIME, &secs, sizeof(secs));
         if (e != 0 && e != 42 /* ENOPROTOOPT */ && e != 45 /* EOPNOTSUPP */)
             return nerr(e);
         if (ms != 0 && e != 0 && !software) {
@@ -1964,8 +2161,7 @@ timeout_abort(struct net_sock *s)
     lkl_host_hlock_lock(N.table_lock);
     untrack_binding(s);
     lkl_host_hlock_unlock(N.table_lock);
-    (void)KI->kern_setsockopt(cur_td(), s->fd, FB_SOL_SOCKET, FB_SO_LINGER,
-                             linger, UIOSEG_SYS, sizeof(linger));
+    (void)so_setopt(s, FB_SOL_SOCKET, FB_SO_LINGER, linger, sizeof(linger));
     (void)detach_close(s);
     s->sticky_err = FB_ETIMEDOUT;
     (void)net_upcall(NULL, s, 0);        /* wake epoll and blocking send/recv */
@@ -2001,8 +2197,10 @@ timeout_pump(unsigned wait_ms)
                 int pending;
 
                 bits &= bits - 1;
-                if (!strand_claim(s))
-                    continue;
+                lkl_u32 idle = 0;
+
+                if (!__atomic_compare_exchange_n(&s->strand, &idle, ST_EXCL, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+                    continue;                       /* in use: the next tick */
                 if (!s->timeout_active)
                     goto next_socket;
                 if (timeout_queue(s, &pending) != 0 || pending <= 0) {
@@ -2033,7 +2231,7 @@ timeout_pump(unsigned wait_ms)
                     N.timeout_check = due;
                 lkl_host_hlock_unlock(N.timeout_lock);
 next_socket:
-                net_owner_done(s);
+                strand_release(s, ST_EXCL);
             }
         }
         lkl_host_hlock_lock(N.timeout_lock);
@@ -2079,7 +2277,7 @@ op_setopt(struct net_sock *s, struct lkl_host_socket_request *r)
             return -LX_EINVAL;
         copy(lg, r->option, sizeof(lg));
         if (lg[0] != 0 && lg[1] == 0)
-            return nerr(KI->kern_setsockopt(cur_td(), s->fd, FB_SOL_SOCKET, FB_SO_LINGER, lg, UIOSEG_SYS, sizeof(lg)));
+            return nerr(so_setopt(s, FB_SOL_SOCKET, FB_SO_LINGER, lg, sizeof(lg)));
         return 0;
     }
     e = lkl_net_sockopt_to_native(r->level, r->option_name, &nl, &nn, &ign);
@@ -2097,7 +2295,7 @@ op_setopt(struct net_sock *s, struct lkl_host_socket_request *r)
         if (!kept_get(s, r->level, other, &on))
             on = 0;
         nv = (v != 0) || on;                        /* the host's one switch: on while either Linux option is on */
-        e = KI->kern_setsockopt(cur_td(), s->fd, nl, nn, &nv, UIOSEG_SYS, sizeof(nv));
+        e = so_setopt(s, nl, nn, &nv, sizeof(nv));
         if (e == 0 || (e == FB_EINVAL && r->level == LX_IPPROTO_IP && s->family == LX_AF_INET6)) {
             kept_set(s, r->level, r->option_name, v != 0);      /* remembered only once the host accepted it (or, v6-only socket, cannot do it) */
             return 0;
@@ -2112,14 +2310,18 @@ op_setopt(struct net_sock *s, struct lkl_host_socket_request *r)
             if (v < 0 || v > 3)
                 return -LX_EINVAL;
             nv = (v == 2 || v == 3);                /* IP_PMTUDISC_DO / PROBE: set the don't-fragment bit */
-            e = KI->kern_setsockopt(cur_td(), s->fd, nl, nn, &nv, UIOSEG_SYS, sizeof(nv));
+            e = so_setopt(s, nl, nn, &nv, sizeof(nv));
             if (e != 0 && !(e == FB_EINVAL && r->level == LX_IPPROTO_IP && s->family == LX_AF_INET6))
                 return nerr(e);
         }
         kept_set(s, r->level, r->option_name, v);
         return 0;
     }
-    e = KI->kern_setsockopt(cur_td(), s->fd, nl, nn, r->option, UIOSEG_SYS, r->option_length);
+    if (nl == FB_SOL_SOCKET && (nn == FB_SO_SNDBUF || nn == FB_SO_RCVBUF) && r->option != NULL && r->option_length >= sizeof(v)) {
+        copy(&v, r->option, sizeof(v));
+        return nerr(set_buffer(s, nn, v));
+    }
+    e = so_setopt(s, nl, nn, r->option, r->option_length);
     if (e == FB_EINVAL && r->level == LX_IPPROTO_IP && s->family == LX_AF_INET6) {
         if (r->option != NULL && r->option_length >= sizeof(v))
             copy(&v, r->option, sizeof(v));
@@ -2195,7 +2397,7 @@ op_getopt(struct net_sock *s, struct lkl_host_socket_request *r)
         r->option_length = sizeof(v);
         return 0;
     }
-    e = KI->kern_getsockopt(cur_td(), s->fd, nl, nn, r->option, UIOSEG_SYS, &len);
+    e = KI->so_getsockopt(s->so, nl, nn, r->option, &len, cur_td());
     if (e == FB_EINVAL && r->level == LX_IPPROTO_IP && s->family == LX_AF_INET6) {
         v = (r->option_name == 2 /* IP_TTL */) ? 64 : 0;
         if (r->option == NULL || r->option_length < sizeof(v))
@@ -2224,9 +2426,13 @@ op_ioctl(struct net_sock *s, struct lkl_host_socket_request *r)
 
     if (r->command != LX_SIOCINQ)
         return -LX_ENOTTY;
-    e = KI->kern_ioctl(cur_td(), s->fd, FB_FIONREAD, &n);
-    if (e != 0)
-        return nerr(e);
+    if (poll_so_capable() && !s->listening) {
+        n = (int)SOCK_LD32((const char *)s->so + KB->socket_so_rcv + KB->sockbuf_sb_acc);   /* FIONREAD: sbavail */
+    } else {
+        e = KI->kern_ioctl(cur_td(), s->fd, FB_FIONREAD, &n);
+        if (e != 0)
+            return nerr(e);
+    }
     copy(r->option, &n, sizeof(n));
     return 0;
 }
@@ -2299,11 +2505,16 @@ net_exec(int op, struct lkl_host_socket_request *r)
     case LKL_HOST_SOCKET_GETPEERNAME: res = op_name(s, r, 1); break;
     case LKL_HOST_SOCKET_SENDMSG: res = op_send(s, r); break;
     case LKL_HOST_SOCKET_RECVMSG: res = op_recv(s, r); break;
-    case LKL_HOST_SOCKET_SHUTDOWN:
-        res = nerr(KI->kern_shutdown(cur_td(), s->fd, r->how));
+    case LKL_HOST_SOCKET_SHUTDOWN: {
+        int e = KI->so_shutdown(s->so, r->how, cur_td());
+
+        if (e == FB_ECONNRESET)
+            e = FB_ENOTCONN;                       /* a reset connection: Linux says it is not connected */
+        res = nerr(e);
         if (res == 0 && (r->how == 1 || r->how == 2))
             s->shut_wr = 1;
         break;
+    }
     case LKL_HOST_SOCKET_SETSOCKOPT: res = op_setopt(s, r); break;
     case LKL_HOST_SOCKET_GETSOCKOPT: res = op_getopt(s, r); break;
     case LKL_HOST_SOCKET_GET_ERROR:
@@ -2318,7 +2529,7 @@ net_exec(int op, struct lkl_host_socket_request *r)
     case LKL_HOST_SOCKET_IOCTL: res = op_ioctl(s, r); break;
     default: res = -LX_EINVAL; break;
     }
-    if (res < 0) {
+    if (res < 0 && res != LKL_HOST_SOCKET_NOBUFS) {
         HOT_ADD(errors, 1);
         if (op >= 0 && op < 16)
             __atomic_add_fetch(&N.hist[op][(-res) & 127], 1, __ATOMIC_RELAXED);
@@ -2338,27 +2549,26 @@ close_all(void)
             if (N.chunks[i][j].live == 1)
                 (void)op_close(&N.chunks[i][j]);
 }
-static struct net_call *
-pop_call(lkl_u32 *seen)
+/* With more than one worker, worker 0 sleeps on its own word: its deadlines and the ICMP proxy wake it, queued calls wake the others. */
+static lkl_u32 *
+worker_word(unsigned worker)
 {
-    struct net_call *c, *prev = NULL;
+    return worker == 0 && N.nworkers > 1 ? &N.timer_kick : &N.kick;
+}
 
-    /* The wake word is read BEFORE the scan: a strand released (and kicked) after this load moves the word, so a worker that scanned past a busy owner
-     * cannot go to sleep on the value it saw; a producer that enqueues after the scan advances it too. */
-    *seen = __atomic_load_n(&N.kick, __ATOMIC_SEQ_CST);
+static struct net_call *
+pop_call(const lkl_u32 *word, lkl_u32 *seen)
+{
+    struct net_call *c;
+
+    /* The wake word is read BEFORE the scan: a producer that enqueues after the scan advances it. */
+    *seen = __atomic_load_n(word, __ATOMIC_SEQ_CST);
     lkl_host_hlock_lock(N.qlock);
-    for (c = N.qhead; c != NULL; prev = c, c = c->next)
-        if (c->owner == NULL || strand_claim(c->owner))
-            break;
+    c = N.qhead;
     if (c != NULL) {
-        if (prev != NULL)
-            prev->next = c->next;
-        else
-            N.qhead = c->next;
+        N.qhead = c->next;
         if (N.qtail == c)
-            N.qtail = prev;
-        if (c->owner != NULL)
-            __atomic_sub_fetch(&c->owner->pending, 1, __ATOMIC_SEQ_CST);
+            N.qtail = NULL;
     }
     lkl_host_hlock_unlock(N.qlock);
     return c;
@@ -2396,16 +2606,10 @@ int net_test_dead_all_workers_seen(void)
 
     return n != 0 && (__atomic_load_n(&N.dead_seen, __ATOMIC_ACQUIRE) & mask) == mask;
 }
-/* Counts stopped-worker passes with a queue blocked by an in-flight strand. */
-static lkl_u32 net_test_stop_busy_loops;
-lkl_u32 net_test_stop_busy_count(void)
-{
-    return __atomic_load_n(&net_test_stop_busy_loops, __ATOMIC_RELAXED);
-}
 #endif
 
 /* The word moves before its wake; only the worker needed for an ordinary
- * socket call is woken. Stop and earlier timer deadlines wake all workers. */
+ * socket call is woken. Stop wakes all workers. */
 static void
 net_kick(void)
 {
@@ -2418,21 +2622,18 @@ net_kick_all(void)
 {
     __atomic_add_fetch(&N.kick, 1, __ATOMIC_SEQ_CST);
     lkl_host_wake(&N.kick);
+    __atomic_add_fetch(&N.timer_kick, 1, __ATOMIC_SEQ_CST);
+    lkl_host_wake(&N.timer_kick);
 }
 
-/* The strand's holder is done.  A retired slot is released once nothing is queued for it; a queued call that was skipped while the strand was busy
- * is picked up by waking a worker.  The pending count is read after the strand word moves (both seq_cst): an enqueuer increments it before it
- * publishes the call, so either this sees the call or the worker that scanned the queue saw the strand free. */
+/* Worker 0 only: an earlier deadline, or work for the ICMP proxy. */
 static void
-net_owner_done(struct net_sock *s)
+net_kick_timer(void)
 {
-    lkl_u32 old = __atomic_fetch_and(&s->strand, ~STRAND_BUSY, __ATOMIC_SEQ_CST);
-    lkl_u32 pend = __atomic_load_n(&s->pending, __ATOMIC_SEQ_CST);
+    lkl_u32 *word = worker_word(0);
 
-    if ((old & STRAND_RETIRED) && pend == 0)
-        slot_release(s);
-    if (pend != 0)
-        net_kick();
+    __atomic_add_fetch(word, 1, __ATOMIC_SEQ_CST);
+    lkl_host_wake(word);
 }
 
 
@@ -2469,6 +2670,7 @@ static void
 net_main(void *unused)
 {
     unsigned worker = (unsigned)(unsigned long)unused;
+    lkl_u32 *word = worker_word(worker);
     struct lkl_mw_w mw = LKL_MW_W(LKL_MW_SITE("net.worker"));
 
     for (;;) {
@@ -2476,14 +2678,18 @@ net_main(void *unused)
         unsigned batch = 0;
         lkl_u32 seen = 0;
 
-        while (!lkl_host_is_dead() && (c = pop_call(&seen)) != NULL) {
-            lkl_mw_found(&mw, &N.kick);              /* a call found after a timed-out idle wait with the kick word unmoved: the caller's wake never came */
+        while (!lkl_host_is_dead() && (c = pop_call(word, &seen)) != NULL) {
+            lkl_mw_found(&mw, word);                 /* a call found after a timed-out idle wait with the kick word unmoved: the caller's wake never came */
             struct lkl_sem *done = c->done;
+            struct net_sock *owner = NULL;
             lkl_u64 ft0 = lkl_ft_tsc();
             lkl_u64 exec_ns = lkl_pf_active() ? lkl_pf_now_ns() : 0;
             int ft_op = c->op;
             if (__atomic_load_n(&N.cancel_unstarted, __ATOMIC_ACQUIRE)) {
                 c->result = -LX_EAFNOSUPPORT;
+            } else if (!__atomic_load_n(&c->abandoned, __ATOMIC_ACQUIRE) && c->owner != NULL && lookup(c->req.handle) != NULL &&
+                       (owner = strand_claim(c->owner, ST_EXCL) ? c->owner : NULL) == NULL) {
+                c->result = LKL_HOST_SOCKET_BUSY;        /* never wait behind the socket: the caller retries */
             } else if (!__atomic_load_n(&c->abandoned, __ATOMIC_ACQUIRE)) {
                 if (c->queued_ns && lkl_pf_on(c->queued_ns))
                     lkl_pf_rec(0x702, lkl_pf_btid(), c->queued_ns, exec_ns,
@@ -2501,8 +2707,8 @@ net_main(void *unused)
             /* The semaphore and record outlive both threads until fini.
              * In particular, a DEAD caller cannot leave a stale stack frame
              * or free the semaphore under the worker's completion. */
-            if (c->owner != NULL)
-                net_owner_done(c->owner);
+            if (owner != NULL)
+                strand_release(owner, ST_EXCL);
             if (!__atomic_load_n(&c->abandoned, __ATOMIC_ACQUIRE))
                 OPS->sem_up(done);
             if (worker == 0 && (++batch & 31u) == 0)
@@ -2518,8 +2724,8 @@ net_main(void *unused)
             if (!(__atomic_load_n(&net_call_admission, __ATOMIC_ACQUIRE) &
                   0xfffffffeull))
                 break;
-            seen = __atomic_load_n(&N.kick, __ATOMIC_SEQ_CST);
-            (void)lkl_mw_wait_ms_teardown(&mw, &N.kick, seen, NET_DEAD_POLL_MS);
+            seen = __atomic_load_n(word, __ATOMIC_SEQ_CST);
+            (void)lkl_mw_wait_ms_teardown(&mw, word, seen, NET_DEAD_POLL_MS);
             continue;
         }
 #if LKL_TARGET_NET_ICMP
@@ -2534,10 +2740,6 @@ net_main(void *unused)
                 !(__atomic_load_n(&net_call_admission, __ATOMIC_ACQUIRE) &
                   0xfffffffeull))
                 break;
-#ifdef LKL_HOST_TEST
-            if (c != NULL)
-                __atomic_add_fetch(&net_test_stop_busy_loops, 1, __ATOMIC_RELAXED);
-#endif
         }
         {
             lkl_u32 wait_ms = NET_WAIT_FOREVER_MS;
@@ -2556,9 +2758,9 @@ net_main(void *unused)
             }
             /* Every producer moves N.kick before waking: net_kick (a call, a released strand), net_kick_all (stop, a timer deadline, the ICMP proxy),
              * net_call_leave (the last in-flight call under STOP or DEAD).  DEAD itself wakes this sleeper, and the wait then answers 1. */
-            rc = lkl_mw_wait_ms(&mw, &N.kick, seen, wait_ms);
+            rc = lkl_mw_wait_ms(&mw, word, seen, wait_ms);
             if (rc == 1 && !lkl_host_is_dead())             /* no host layer to wake it: never spin */
-                (void)lkl_mw_wait_ms_teardown(&mw, &N.kick, seen, NET_DEAD_POLL_MS);
+                (void)lkl_mw_wait_ms_teardown(&mw, word, seen, NET_DEAD_POLL_MS);
 #ifdef LKL_HOST_TEST
             __atomic_add_fetch(&net_test_idle_wakes, 1, __ATOMIC_RELAXED);
 #endif
@@ -2591,11 +2793,27 @@ net_call_thread_exit(void *p)
 
     __atomic_store_n(&c->abandoned, 1, __ATOMIC_RELEASE);
     if (c->direct_owner != NULL) {
-        net_owner_done(c->direct_owner);
+        strand_release(c->direct_owner, c->direct_mask);
         c->direct_owner = NULL;
     }
     if (__atomic_exchange_n(&c->active, 0, __ATOMIC_ACQ_REL))
         net_call_leave();
+}
+
+/* A native thread exits: its record (and semaphore) serves the next new one, so the pool is bounded by the threads alive at once.  Never under DEAD: a
+ * worker may still name the record of an unwound caller. */
+static void
+net_call_tls_destroy(void *p)
+{
+    struct net_call *c = p;
+
+    net_call_thread_exit(c);
+    if (lkl_host_is_dead())
+        return;
+    lkl_host_hlock_lock(N.qlock);
+    c->free_next = N.call_free;
+    N.call_free = c;
+    lkl_host_hlock_unlock(N.qlock);
 }
 
 /* host_sem_down unlinks its waiter before calling this on DEAD. TLS records
@@ -2630,6 +2848,20 @@ net_call_self(void)
 
     if (c != NULL)
         return c;
+    lkl_host_hlock_lock(N.qlock);
+    c = N.call_free;
+    if (c != NULL)
+        N.call_free = c->free_next;
+    lkl_host_hlock_unlock(N.qlock);
+    if (c != NULL) {
+        if (OPS->tls_set(N.call_tls, c) == 0)
+            return c;
+        lkl_host_hlock_lock(N.qlock);
+        c->free_next = N.call_free;
+        N.call_free = c;
+        lkl_host_hlock_unlock(N.qlock);
+        return NULL;
+    }
     c = OPS->mem_alloc(sizeof(*c));
     if (c == NULL)
         return NULL;
@@ -2720,28 +2952,59 @@ net_send_direct_ok(const struct net_sock *s, const struct lkl_host_socket_reques
     return natlen == s->peer_len && memeq(nat, s->peer_nat, natlen);
 }
 
-/* A call that may run on the caller's thread: send, recv, and a poll answerable from the socket pointer.  Returns the socket with its strand claimed
- * (and recorded for the DEAD unwind), or NULL: queue the call.  No lock is taken. */
-static struct net_sock *
-net_direct_claim(int op, struct lkl_host_socket_request *r, struct net_call *c)
+/* The part of the socket a call that runs on the caller's thread needs, 0 for a call that needs the descriptor table (create, close, bind, connect,
+ * listen, accept), which a worker runs alone on the socket. */
+static lkl_u32
+direct_need(int op, const struct lkl_host_socket_request *r)
 {
-    struct net_sock *s = lookup(r->handle);
+    switch (op) {
+    case LKL_HOST_SOCKET_SENDMSG:
+        return ST_SND;
+    case LKL_HOST_SOCKET_RECVMSG:
+        return ST_RCV;
+    case LKL_HOST_SOCKET_POLL:
+        return poll_so_capable() ? ST_READER : 0;
+    case LKL_HOST_SOCKET_SETSOCKOPT:              /* the user timeout's deadline state is the senders' too */
+        return r->level == LX_IPPROTO_TCP && r->option_name == LX_TCP_USER_TIMEOUT ? ST_CTL | ST_SND : ST_CTL;
+    case LKL_HOST_SOCKET_GETSOCKOPT:
+    case LKL_HOST_SOCKET_GET_ERROR:
+    case LKL_HOST_SOCKET_SHUTDOWN:
+    case LKL_HOST_SOCKET_GETSOCKNAME:
+    case LKL_HOST_SOCKET_GETPEERNAME:
+        return ST_CTL;
+    case LKL_HOST_SOCKET_IOCTL:
+        return poll_so_capable() ? ST_CTL : 0;
+    default:
+        return 0;
+    }
+}
 
-    if (s == NULL ||
+/* Run the call on the caller's thread: the socket with its part claimed (and recorded for the DEAD unwind).  NULL with *busy 0: queue the call; *busy 1:
+ * that part is taken and the caller is told to come back.  No lock is taken. */
+static struct net_sock *
+net_direct_claim(int op, struct lkl_host_socket_request *r, struct net_call *c, int *busy)
+{
+    lkl_u32 need = direct_need(op, r);
+    struct net_sock *s;
+
+    *busy = 0;
+    if (need == 0 || (s = lookup(r->handle)) == NULL ||
         (r->address != NULL && r->address_length > sizeof(c->address)) ||
         (r->option != NULL && r->option_length > sizeof(c->option)) ||
         (r->local_address != NULL && r->local_address_length > sizeof(c->local_address)) ||
-        (op == LKL_HOST_SOCKET_POLL && !poll_so_capable()))
+        ((op == LKL_HOST_SOCKET_POLL || op == LKL_HOST_SOCKET_IOCTL) && s->listening))
         return NULL;
-    /* Calls already queued for this slot go first. */
-    if (__atomic_load_n(&s->pending, __ATOMIC_SEQ_CST) != 0 || !strand_claim(s))
+    if (!strand_claim(s, need)) {
+        *busy = lookup(r->handle) == s;               /* a closed one is queued and answers EBADF */
         return NULL;
+    }
     c->direct_owner = s;
-    /* The slot may have been closed and reused between the lookup and the claim: validate again with the strand held (a close needs it). */
-    if (lookup(r->handle) != s || (op == LKL_HOST_SOCKET_POLL && s->listening) ||
+    c->direct_mask = need;
+    /* The slot may have been closed and reused between the lookup and the claim: validate again with the part held (a close needs the whole socket). */
+    if (lookup(r->handle) != s || ((op == LKL_HOST_SOCKET_POLL || op == LKL_HOST_SOCKET_IOCTL) && s->listening) ||
         (op == LKL_HOST_SOCKET_SENDMSG && !net_send_direct_ok(s, r))) {
         c->direct_owner = NULL;
-        net_owner_done(s);
+        strand_release(s, need);
         return NULL;
     }
     return s;
@@ -2780,15 +3043,22 @@ lkl_net_host_socket(void *opaque, int op, struct lkl_host_socket_request *r)
     }
     c->direct_owner = NULL;
     __atomic_store_n(&c->active, 1, __ATOMIC_RELEASE);
-    if (op == LKL_HOST_SOCKET_SENDMSG || op == LKL_HOST_SOCKET_RECVMSG || op == LKL_HOST_SOCKET_POLL) {
-        struct net_sock *s = net_direct_claim(op, r, c);
+    {
+        int busy;
+        struct net_sock *s = net_direct_claim(op, r, c, &busy);
 
+        if (busy) {
+            __atomic_store_n(&c->active, 0, __ATOMIC_RELEASE);
+            net_call_leave();
+            return LKL_HOST_SOCKET_BUSY;
+        }
         if (s != NULL) {
             lkl_u64 exec_ns = lkl_pf_active() ? lkl_pf_now_ns() : 0;
             lkl_u64 ft_exec = lkl_ft_tsc();
 
 #ifdef LKL_HOST_TEST
-            __atomic_add_fetch(&net_test_direct[op == LKL_HOST_SOCKET_SENDMSG ? 0 : op == LKL_HOST_SOCKET_RECVMSG ? 1 : 2], 1, __ATOMIC_RELAXED);
+            if (op == LKL_HOST_SOCKET_SENDMSG || op == LKL_HOST_SOCKET_RECVMSG || op == LKL_HOST_SOCKET_POLL)
+                __atomic_add_fetch(&net_test_direct[op == LKL_HOST_SOCKET_SENDMSG ? 0 : op == LKL_HOST_SOCKET_RECVMSG ? 1 : 2], 1, __ATOMIC_RELAXED);
 #endif
             result = net_exec(op, r);
             if (exec_ns && lkl_pf_on(exec_ns)) {
@@ -2799,7 +3069,7 @@ lkl_net_host_socket(void *opaque, int op, struct lkl_host_socket_request *r)
                            ((lkl_u64)(result > 0 ? result : 0) << 32));
             }
             net_ft_end(op, ft_exec);
-            net_owner_done(s);
+            strand_release(s, c->direct_mask);
             c->direct_owner = NULL;
             __atomic_store_n(&c->active, 0, __ATOMIC_RELEASE);
             net_call_leave();
@@ -2832,9 +3102,6 @@ lkl_net_host_socket(void *opaque, int op, struct lkl_host_socket_request *r)
         c->owner = chunk != NULL ? &chunk[idx % SOCK_CHUNK] : NULL;
     } else
         c->owner = NULL;
-    /* Counted before it is visible: a direct caller that sees 0 may claim the strand, and the strand's holder reads this count after releasing it. */
-    if (c->owner != NULL)
-        __atomic_add_fetch(&c->owner->pending, 1, __ATOMIC_SEQ_CST);
     lkl_host_hlock_lock(N.qlock);
     if (N.qtail != NULL)
         N.qtail->next = c;
@@ -2884,9 +3151,9 @@ lkl_net_drop(unsigned long handle)
     if (!net_call_enter())
         return;
     s = lookup(handle);
-    if (s != NULL && strand_claim(s)) {          /* nobody else has the handle: the strand is free */
+    if (s != NULL && strand_claim(s, ST_EXCL)) { /* nobody else has the handle: the socket is free */
         (void)op_close(s);
-        net_owner_done(s);
+        strand_release(s, ST_EXCL);
     }
     net_call_leave();
 }
@@ -2899,10 +3166,10 @@ lkl_net_init(const lkl_u8 guest_ipv4[4])
     if (KB->sizeof_msghdr != 48 || KB->sizeof_iovec != 16 || KB->sizeof_sockaddr_in != 16 ||
         KB->sizeof_sockaddr_in6 != 28 || KB->sizeof_sockaddr_storage != 128 || KB->sizeof_uio > 160 ||
         !KI->kern_socket || !KI->kern_bindat || !KI->kern_connectat || !KI->kern_listen || !KI->kern_accept ||
-        !KI->sosend || !KI->kern_sendit || !KI->kern_setsockopt || !KI->kern_getsockopt || !KI->kern_shutdown ||
-        !KI->kern_close || !KI->kern_getsockname || !KI->kern_getpeername || !KI->free_soname ||
+        !KI->sosend || !KI->kern_sendit || !KI->kern_setsockopt || !KI->kern_close || !KI->free_soname ||
         !KI->kern_ioctl || !KI->soreceive || !KI->fget || !KI->fdrop || !KI->soupcall_set ||
-        !KI->soupcall_clear || !KI->solisten_upcall_set)
+        !KI->soupcall_clear || !KI->solisten_upcall_set || !KI->so_setsockopt || !KI->so_getsockopt ||
+        !KI->so_shutdown || !KI->so_sockaddr || !KI->pause_sbt)
         return LKL_ENOSYS;
     zero(&N, sizeof(N));
     if (guest_ipv4 != NULL)
@@ -2917,7 +3184,7 @@ lkl_net_init(const lkl_u8 guest_ipv4[4])
     N.timeout_lock = lkl_host_hlock_alloc();
     if (N.timeout_lock == NULL)
         goto nomem;
-    N.call_tls = OPS->tls_alloc(net_call_thread_exit);
+    N.call_tls = OPS->tls_alloc(net_call_tls_destroy);
     if (N.call_tls == NULL)
         goto nomem;
     N.src = lkl_host_irq_src_alloc(net_irq_fn, NULL, NULL);
@@ -3051,10 +3318,7 @@ net_cancel_queued(void)
     lkl_host_hlock_unlock(N.qlock);
     while (c != NULL) {
         struct net_call *next = c->next;
-        struct net_sock *owner = c->owner;
 
-        if (owner != NULL)
-            __atomic_sub_fetch(&owner->pending, 1, __ATOMIC_SEQ_CST);
         c->result = -LX_EAFNOSUPPORT;
         if (!__atomic_load_n(&c->abandoned, __ATOMIC_ACQUIRE))
             OPS->sem_up(c->done);

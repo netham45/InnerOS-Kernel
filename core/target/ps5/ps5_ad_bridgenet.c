@@ -43,6 +43,8 @@ static struct ps5_bridgenet_stats stats;
 #define SET_RAW(f) raw.f = r->f
 #define SET_RAW_TO(f) r->f = raw.f
 
+static int (*mbuf_pause)(const char *wmesg, lki_sbt sbt, lki_sbt pr, int flags);
+
 void ps5_ad_bridgenet_bind_raw(const struct ps5_bridgenet_raw *r)
 {
     SET_RAW(fget);
@@ -109,6 +111,7 @@ void ps5_ad_bridgenet_install(struct lkl_kimports *imp)
     U64(imp->kern_writev) = (ps5_u64)ps5_ki_kern_writev;
     U64(imp->kern_readv) = (ps5_u64)ps5_ki_kern_readv;
     U64(imp->m_get2) = (ps5_u64)ps5_ki_m_get2;
+    mbuf_pause = imp->pause_sbt;
 }
 
 void ps5_ad_bridgenet_stats(struct ps5_bridgenet_stats *out)
@@ -268,9 +271,19 @@ close_socks:
 
 /* 0x4683d0 is FreeBSD 11's m_get2 (size <= MLEN without a packet header: the mbuf zone; <= 0x800: the packet+cluster zone; <= 0x2000: mbuf + jumbo page; else
  * NULL, dis 0x4683f4-0x468490) and is what the Sony sendit calls for its control mbuf (0x557ba4-0x557bb6: edi = size, esi = 2 = M_WAITOK, edx = 0xe = MT_CONTROL,
- * ecx = 0), followed by the same `m_len = size` / data-pointer use the core makes through the kabi (mbuf+0x18, +0x10: 0x557bbb, 0x557bcf).  Same arguments, same
- * result: forwarded untouched. */
+ * ecx = 0), followed by the same `m_len = size` / data-pointer use the core makes through the kabi (mbuf+0x18, +0x10: 0x557bbb, 0x557bcf).
+ * An M_WAITOK request (the core's control messages) does not sleep in the page allocator: M_NOWAIT, drawing on the kernel's page reserve like the core's
+ * channel sends (ps5_ad_fdnet.c), again after a 1 ms pause until it is there.  Every other request is forwarded untouched. */
 void *ps5_ki_m_get2(int size, int how, short type, int flags)
 {
-    return raw.m_get2(size, how, type, flags);
+    void *m;
+
+    if ((how & 0x0002 /* M_WAITOK */) == 0 || size > 0x2000 /* too big for any mbuf: NULL at once */)
+        return raw.m_get2(size, how, type, flags);
+    for (;;) {
+        m = raw.m_get2(size, (how & ~0x0002) | 0x0401 /* M_NOWAIT | M_USE_RESERVE */, type, flags);
+        if (m != 0)
+            return m;
+        (void)mbuf_pause("lklmbuf", (lki_sbt)((1000000ull << 32) / 1000000000ull), 0, 0);
+    }
 }

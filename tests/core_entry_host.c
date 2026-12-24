@@ -235,8 +235,9 @@ static void fill_tables(void)
     memset(m, 0, sizeof(*m));
     m->magic = LKL_KIMPORTS_MAGIC; m->version = LKL_KIMPORTS_VERSION; m->size = sizeof(*m);
     /* every function pointer = fake_fn, then the real copy routines */
-    for (i = 6 * 4; i + 8 <= sizeof(*m) - sizeof(m->reserved); i += 8)
+    for (i = 6 * 4; i + 8 <= sizeof(*m); i += 8)
         *(void **)((char *)m + i) = (void *)fake_fn;
+    memset(m->reserved, 0, sizeof(m->reserved));
     m->mp_ncpus = &g_mp_ncpus;
     m->copyin = fake_copyin; m->copyout = fake_copyout;
     m->malloc = fake_malloc; m->free = fake_free;

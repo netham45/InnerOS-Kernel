@@ -197,12 +197,9 @@ INLINE_LAYOUT = {
 }
 INLINE_CONST = {
     'ps5_ad_fdnet.c': {
-        26: [('kern_sendit_sony_errno', '167')],
         31: [('msg_nosignal_bit', '0x00020000')],
         33: [('so_nosigpipe_bit', '0x800')],
         34: [('accept4_inherit', '1')],
-        452: [('socket_send_gate', '0x800000')],
-        453: [('socket_send_setflag', '0x10000')],
         464: [('socket_send_clear_mask', '0x7f')],
     },
     'ps5_ad_bridgenet.c': {

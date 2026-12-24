@@ -424,6 +424,22 @@ lkl_host_alloc_forever(unsigned long size)
     return host_ki == NULL ? NULL : HK(malloc)(size, HK(m_lkl), HOST_M_WAITOK | HOST_M_ZERO);
 }
 
+/* Never fails, like M_WAITOK, but does not sleep in the page allocator: that sleep ends only when the console's free pages pass the pagedaemon's target
+ * (899), long after an allocation would succeed again (206).  M_NOWAIT and a pause of 1 ms, growing to 10, instead. */
+static void *
+host_malloc_retry(unsigned long size, int flags)
+{
+    lkl_u64 pause = 1000000ull;
+    void *p;
+
+    while ((p = HK(malloc)(size, HK(m_lkl), HOST_M_NOWAIT | flags)) == NULL) {
+        (void)HK(pause_sbt)("lklalc", (lkl_s64)((pause << 32) / 1000000000ull), 0, 0);
+        if (pause < 10000000ull)
+            pause *= 2;
+    }
+    return p;
+}
+
 void *
 host_kmalloc_at(unsigned long size, int zero, u32 kind, void *caller)
 {
@@ -435,7 +451,7 @@ host_kmalloc_at(unsigned long size, int zero, u32 kind, void *caller)
 #if LKL_CORE_TEST
     host_test_famine_wait(caller, size);  /* a stuck disk starves the host of pages: M_WAITOK sleeps until it recovers */
 #endif
-    p = HK(malloc)(size, HK(m_lkl), HOST_M_WAITOK | (zero ? HOST_M_ZERO : 0));
+    p = host_malloc_retry(size, zero ? HOST_M_ZERO : 0);
     tab = __atomic_load_n(&audit_tab, __ATOMIC_RELAXED);
     if (p != NULL && tab != NULL)
         audit_add(tab, p, size, kind, __builtin_return_address(0), caller);

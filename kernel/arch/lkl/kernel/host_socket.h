@@ -8,7 +8,7 @@
  * socket inode, which is what `socket:[ino]` in /proc/PID/fd and st_ino show); what the views need is the bound/peer address and a TCP state, which this mirror keeps in
  * the standard struct sock / struct inet_sock fields, so the stock inet_diag helpers (inet_diag_bc_sk, inet_sk_diag_fill with icsk == NULL) work unchanged.
  *
- * Names are mirrored LAZILY: bind/connect/accept only mark them stale (LKL_HS_NAMES_STALE); the next view asks the host once (GETSOCKNAME/GETPEERNAME), so the socket
+ * Names are mirrored LAZILY: bind/connect/accept only mark them stale (LKL_HS_{LOCAL,PEER}_STALE); the next view asks the host once (GETSOCKNAME/GETPEERNAME), so the socket
  * fast paths never pay a host round trip for an observer that may never come.  The state (sk_state) is kept eagerly where the Linux side already learns the result.
  */
 #ifndef _LKL_HOST_SOCKET_H
@@ -30,8 +30,9 @@
  */
 /* #define HOST_SOCKET_TRACE 1 */
 
-#define LKL_HS_NAMES_STALE 0	/* bit numbers of lkl_host_sock.flags */
+#define LKL_HS_LOCAL_STALE 0	/* bit numbers of lkl_host_sock.flags */
 #define LKL_HS_PEER_EOF 1	/* recv() returned 0 on a stream socket: the peer's FIN arrived */
+#define LKL_HS_PEER_STALE 2
 
 struct lkl_host_sock {
 	struct inet_sock inet;		/* FIRST: &inet.sk is the struct sock (host_sk(), inet_sk()) */
@@ -70,6 +71,8 @@ struct lkl_host_sock {
 	bool cork_on;			/* TCP_CORK / UDP_CORK */
 	int cork_shutdown;		/* shutdown(2) waiting for the held bytes to be sent first: how + 1, 0 = none (the work item issues it) */
 	struct delayed_work cork_work;
+	struct delayed_work retry_work;	/* a non-blocking send found no host memory: no writable event follows, this one does */
+	struct mutex name_mutex;	/* one reader refreshes the mirrored names at a time */
 #ifdef HOST_SOCKET_TRACE
 	unsigned int ht_poll_last;	/* event ring: the last poll result logged for this socket (+1; 0 = none) */
 #endif

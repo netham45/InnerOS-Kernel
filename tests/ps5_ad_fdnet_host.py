@@ -52,29 +52,32 @@ MUTANTS = [
     ('shutdown swallows ENOTCONN', '    e = raw.soshutdown(file_so(fp), how);\n    (void)raw.fdrop(fp, td);\n    return e;', '    e = raw.soshutdown(file_so(fp), how);\n    (void)raw.fdrop(fp, td);\n    return e == 57 ? 0 : e;'),
     ('shutdown leaks the file', '    e = raw.soshutdown(file_so(fp), how);\n    (void)raw.fdrop(fp, td);', '    e = raw.soshutdown(file_so(fp), how);'),
     ('shutdown passes the file, not the socket', 'e = raw.soshutdown(file_so(fp), how);', 'e = raw.soshutdown(fp, how);'),
-    ('setsockopt uses the user segment for kernel data', 'FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_TD) = valseg == UIO_USER ? (ps5_u64)td : 0;\n    rights[0] = RIGHTS_SETSOCKOPT0;', 'FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_TD) = (ps5_u64)td;\n    rights[0] = RIGHTS_SETSOCKOPT0;'),
-    ('setsockopt direction', 'FIELD32(sopt, PS5_FW_PS5_OFF_SOCKOPT_DIR) = 1;', 'FIELD32(sopt, PS5_FW_PS5_OFF_SOCKOPT_DIR) = 0;'),
+    ('setsockopt uses the user segment for kernel data', 'e = fdnet_sopt(file_so(fp), 1, level, name, val, &valsize, valseg == UIO_USER ? td : 0, td);', 'e = fdnet_sopt(file_so(fp), 1, level, name, val, &valsize, td, td);'),
+    ('setsockopt direction', 'e = fdnet_sopt(file_so(fp), 1, level, name, val, &valsize, valseg == UIO_USER ? td : 0, td);', 'e = fdnet_sopt(file_so(fp), 0, level, name, val, &valsize, valseg == UIO_USER ? td : 0, td);'),
     ('setsockopt valsize sign check', 'if ((int)valsize < 0)\n        return E_INVAL;                 /* dis 0x558b40-0x558be4 */', 'if (0)\n        return E_INVAL;'),
-    ('setsockopt engine third argument', 'e = raw.sosetopt(file_so(fp), sopt, td);', 'e = raw.sosetopt(file_so(fp), sopt, 0);'),
-    ('getsockopt never writes the length back', 'if (e == 0 && valsize != 0)\n        *valsize = (ps5_u32)FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_VALSIZE);', 'if (0)\n        *valsize = (ps5_u32)FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_VALSIZE);'),
-    ('getsockopt uses the setter direction', 'FIELD32(sopt, PS5_FW_PS5_OFF_SOCKOPT_DIR) = 0;', 'FIELD32(sopt, PS5_FW_PS5_OFF_SOCKOPT_DIR) = 1;'),
-    ('getsockopt leaks the file', '    e = raw.sogetopt(file_so(fp), sopt);\n    (void)raw.fdrop(fp, td);', '    e = raw.sogetopt(file_so(fp), sopt);'),
+    ('setsockopt engine third argument', 'return raw.sosetopt(so, sopt, td);', '{ (void)td; return raw.sosetopt(so, sopt, 0); }'),
+    ('getsockopt never writes the length back', 'if (e == 0 && valsize != 0)\n        *valsize = in;', 'if (0)\n        *valsize = in;'),
+    ('getsockopt uses the setter direction', 'e = fdnet_sopt(file_so(fp), 0, level, name, val, &in, valseg == UIO_USER ? td : 0, td);', 'e = fdnet_sopt(file_so(fp), 1, level, name, val, &in, valseg == UIO_USER ? td : 0, td);'),
+    ('getsockopt leaks the file', 'e = fdnet_sopt(file_so(fp), 0, level, name, val, &in, valseg == UIO_USER ? td : 0, td);\n    (void)raw.fdrop(fp, td);', 'e = fdnet_sopt(file_so(fp), 0, level, name, val, &in, valseg == UIO_USER ? td : 0, td);'),
     ('sendit builds a user uio', 'FIELD32(uio, PS5_FW_KABI_OFFSET_UIO_UIO_SEGFLG) = (ps5_u32)segflg;', 'FIELD32(uio, PS5_FW_KABI_OFFSET_UIO_UIO_SEGFLG) = UIO_USER;'),
     ('sendit wrong uio direction', 'FIELD32(uio, PS5_FW_KABI_OFFSET_UIO_UIO_RW) = UIO_WRITE_RW;', 'FIELD32(uio, PS5_FW_KABI_OFFSET_UIO_UIO_RW) = 0;'),
-    ('sendit forgets the sosend td', 'err = ps5_ki_sosend(so, (void *)mp->name, uio, 0, control, flags, td);', 'err = ps5_ki_sosend(so, (void *)mp->name, uio, 0, control, flags, 0);'),
-    ('sendit forgets the control mbuf', 'err = ps5_ki_sosend(so, (void *)mp->name, uio, 0, control, flags, td);', 'err = ps5_ki_sosend(so, (void *)mp->name, uio, 0, 0, flags, td);'),
-    ('sendit EWOULDBLOCK after a partial send is an error', 'err == E_RESTART || err == E_INTR || err == E_AGAIN)) {', 'err == E_RESTART || err == E_INTR)) {'),
-    ('sendit soft errors without a partial send are success', 'if (partial && (err == E_RESTART', 'if ((partial | 1) && (err == E_RESTART'),
-    ('sendit no SIGPIPE lock', '            raw.mtx_lock(proc + PROC_MTX, 0, 0, 0);\n            raw.tdsignal', '            raw.tdsignal'),
-    ('sendit ignores MSG_NOSIGNAL', '(flags & MSG_NOSIGNAL_BIT) == 0) {\n            char *proc', '1) {\n            char *proc'),
     ('sendit ignores SO_NOSIGPIPE', '(*(volatile ps5_u32 *)((char *)so + SO_OPTIONS) & SO_NOSIGPIPE_BIT) == 0 &&', '1 &&'),
     ('sendit keeps the so+0x12 bit', '*(volatile ps5_u8 *)((char *)so + SO_FLAGS12) &= ps5_fw(PS5_FW_PS5_CONST_SOCKET_SEND_CLEAR_MASK);', '(void)so;'),
+    ('sendit forgets the control mbuf', 'err = fdnet_send(so, (void *)mp->name, uio, control, flags, td, FB_M_NOWAIT | FB_M_USE_RESERVE);', 'err = fdnet_send(so, (void *)mp->name, uio, 0, flags, td, FB_M_NOWAIT | FB_M_USE_RESERVE);'),
+    ('channel send loses its reserve', 'err = fdnet_send(so, (void *)mp->name, uio, control, flags, td, FB_M_NOWAIT | FB_M_USE_RESERVE);', 'err = fdnet_send(so, (void *)mp->name, uio, control, flags, td, FB_M_NOWAIT);'),
+    ('guest send may sleep for memory', 'return fdnet_send(so, to, uio, control, flags, td, FB_M_NOWAIT);', 'return fdnet_send(so, to, uio, control, flags, td, 2u);'),
+    ('channel send spins without pausing', '        (void)fdnet_pause("lklsnd", (lki_sbt)SEND_RETRY_TICK, 0, 0);\n', ''),
+    ('channel nonblocking send keeps trying', '(flags & FB_MSG_DONTWAIT) != 0 || tries', 'tries'),
+    ('refused chain not given back to the uio', '        FIELD64(uio, PS5_FW_KABI_OFFSET_UIO_UIO_RESID) = before;', '        (void)before;'),
+    ('stream send ignores the buffer space', '    if (space > SEND_CHUNK_MAX)\n', '    space = SEND_CHUNK_MAX;\n    if (space > SEND_CHUNK_MAX)\n'),
+    ('atomic send is cut', '    if (*atomic)\n        return resid;', '    if (0)\n        return resid;'),
+    ('sendit no SIGPIPE lock', '        raw.mtx_lock(proc + PROC_MTX, 0, 0, 0);\n        raw.tdsignal', '        raw.tdsignal'),
+    ('sendit ignores MSG_NOSIGNAL', '(flags & MSG_NOSIGNAL_BIT) == 0) {\n        char *proc', '1) {\n        char *proc'),
     ('sendit loses the result count', 'retval_set(td, len - FIELD64(uio, PS5_FW_KABI_OFFSET_UIO_UIO_RESID));', 'retval_set(td, len);'),
     ('sendit does not free control on a failed lookup', '    if (e != 0) {\n        if (control != 0)\n            raw.m_freem(control);\n        return e;', '    if (e != 0) {\n        return e;'),
     ('sendit drops the Sony-flag refusal', 'if ((flags & MSG_SONY_BIT) != 0 ||', 'if (0 ||'),
     ('sendit does not drop the file', '    (void)raw.fdrop(fp, td);\n    return err;', '    return err;'),
     ('sendit accepts a negative iov sum', 'if ((long long)len < 0) {', 'if (0) {'),
-    ('sendit 167 flag bit', '*(volatile ps5_u32 *)((char *)so + SO_FLAGS10) = f | ps5_fw(PS5_FW_PS5_CONST_SOCKET_SEND_SETFLAG);', '*(volatile ps5_u32 *)((char *)so + SO_FLAGS10) = f | 0x20000u;'),
     ('recvit stops refusing', '    PS5_STAT_INC(stats.refused);\n    lkl_printf("ps5: fdnet kern_recvit refused (receive through soreceive)\\n");\n    return PS5_FDNET_ENOSYS;', '    return 0;'),
     # ---- socket upcalls: the routed thunk, the record table, the dispatcher ----
     ('upcall route check lost', 'thunk == 0 || !ps5_ad_fdnet_upcall_ok(thunk)', '0'),
@@ -165,7 +168,7 @@ def check_blob(tmp):
         return ['blob-flag build failed: ' + b.stderr]
     nm = run(['nm', '-u', str(obj)]).stdout.split()
     undefined = sorted(x for x in nm if x not in ('U',))
-    return [] if set(undefined) == set(['lkl_printf', 'ps5_cfi_thunk', 'ps5_fw', 'ps5_fw_text']) else ['undefined symbols in the blob build: %s' % undefined]
+    return [] if set(undefined) == set(['lkl_core_kabi', 'lkl_printf', 'ps5_cfi_thunk', 'ps5_fw', 'ps5_fw_text']) else ['undefined symbols in the blob build: %s' % undefined]
 
 
 def route_spec():

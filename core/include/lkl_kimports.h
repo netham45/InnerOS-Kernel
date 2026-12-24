@@ -24,7 +24,7 @@
 
 #include "lkl_core_abi.h"
 
-#define LKL_KIMPORTS_VERSION   8u
+#define LKL_KIMPORTS_VERSION   9u
 /* "LKLKIMP\0" little-endian */
 #define LKL_KIMPORTS_MAGIC     0x00504D494B4C4B4CULL
 
@@ -244,6 +244,8 @@ struct lkl_kimports {
      * socket after dropping the guest CPU token, without the kproc fd table. */
     int   (*sosend)(lki_ptr so, lki_ptr to, lki_ptr uio, lki_ptr top,
                     lki_ptr control, int flags, lki_ptr td);
+/* The PS5 adapter's own sosend result: no mbufs without sleeping (nothing was consumed or sent).  No FreeBSD errno. */
+#define LKL_SOSEND_NOMBUF (-1000)
     /* OPTIONAL (v4): `void m_freem(struct mbuf *)`, both tiers.  With the kabi mbuf_m_next/m_data/m_len it lets core/net take the
      * ancillary data soreceive returns (IP_RECVDSTADDR = the real destination address, IP_RECVTTL/IPV6_HOPLIMIT) and free the
      * control mbuf chain.  NULL (or any of the three mbuf offsets ABSENT): receive asks for no control data and the guest's
@@ -423,6 +425,14 @@ struct lkl_kimports {
      * busy: FreeBSD frees its page-table pages under that lock, so no walk is safe without it.  No invalidation (x86 Linux skips it too).  The PS5 walks its own tables
      * (core/target/ps5) and leaves this NULL. */
     int (*pmap_young)(lki_ptr pmap, lkl_u64 sva, lkl_u64 eva);
+
+    /* v9: socket operations on the socket itself (no descriptor lookup), so core/net runs them on the calling guest thread, which has no descriptor table of
+     * the sockets.  Kernel-space values; a FreeBSD errno.  so_sockaddr gives the local (peer 0) or remote (peer 1, ENOTCONN when not connected) name as a
+     * malloc(M_SONAME) sockaddr for free_soname.  THUNKS on the FreeBSD tiers, adapters on the PS5 (core/target/ps5/ps5_ad_fdnet.c). */
+    int   (*so_setsockopt)(lki_ptr so, int level, int name, const void *val, unsigned int valsize, lki_ptr td);
+    int   (*so_getsockopt)(lki_ptr so, int level, int name, void *val, unsigned int *valsize, lki_ptr td);
+    int   (*so_shutdown)(lki_ptr so, int how, lki_ptr td);
+    int   (*so_sockaddr)(lki_ptr so, int peer, lki_ptr *sa);
 };
 
 #define LKL_KIMPORTS_LEGACY_EMULDATA_EXIT 1u  /* index in reserved[] */
@@ -450,11 +460,11 @@ struct lkl_kimports {
     X(fdrop) X(kern_socket) X(kern_bindat) X(kern_connectat) X(kern_listen) X(kern_accept) X(kern_sendit) \
     X(kern_recvit) X(kern_setsockopt) X(kern_getsockopt) X(kern_shutdown) X(kern_getsockname) \
     X(kern_getpeername) X(free_soname) X(kern_ioctl) X(sopoll) X(soreceive) X(sosend) X(soupcall_set) X(soupcall_clear) \
-    X(solisten_upcall_set)
+    X(solisten_upcall_set) X(so_setsockopt) X(so_getsockopt) X(so_shutdown) X(so_sockaddr)
 
 #define LKI_COUNT_(f) + 1
 _Static_assert(__builtin_offsetof(struct lkl_kimports, reserved) ==
-               __builtin_offsetof(struct lkl_kimports, reserved0) + 4 + 8 * (0 LKL_KIMPORTS_REQUIRED(LKI_COUNT_) LKL_KIMPORTS_OPTIONAL(LKI_COUNT_) - 2),
+               __builtin_offsetof(struct lkl_kimports, reserved0) + 4 + 8 * (0 LKL_KIMPORTS_REQUIRED(LKI_COUNT_) LKL_KIMPORTS_OPTIONAL(LKI_COUNT_) - 6),
                "LKL_KIMPORTS_REQUIRED/OPTIONAL must list every kimports field exactly once");
 #undef LKI_COUNT_
 

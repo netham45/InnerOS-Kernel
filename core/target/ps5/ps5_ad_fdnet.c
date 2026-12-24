@@ -7,7 +7,10 @@
 #include "ps5_cfi.h"
 #include "lkl_kimports.h"
 #include "lkl_keep.h"
+#include "lkl_kabi.h"
 #include "uapi/asm/host_ops.h"
+
+extern struct lkl_kabi lkl_core_kabi __attribute__((visibility("hidden")));
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 
@@ -16,6 +19,7 @@ typedef ps5_u64 __attribute__((may_alias)) fdnet_u64a;
 
 static struct ps5_fdnet_raw raw;
 static struct ps5_fdnet_stats stats;
+static int (*fdnet_pause)(const char *wmesg, lki_sbt sbt, lki_sbt pr, int flags);
 /* Keep the freestanding adapter independent of libc memset. */
 static void fdnet_clear(ps5_u8 *bytes, ps5_u64 length)
 {
@@ -29,10 +33,21 @@ static void fdnet_clear(ps5_u8 *bytes, ps5_u64 length)
 #define E_FAULT  14
 #define E_INVAL  22
 #define E_PIPE   32
-#define E_INTR   4
 #define E_AGAIN  35             /* EWOULDBLOCK */
-#define E_RESTART (-1)          /* ERESTART */
-#define E_SONY167 ((int)ps5_fw(PS5_FW_PS5_CONST_KERN_SENDIT_SONY_ERRNO))
+#define E_NOTCONN 57
+
+/* malloc(9) / mbuf(9) flags and protocol flags (FreeBSD ABI values; the Sony m_uiotombuf takes `how` as sosend passes it, dis 0x530802-0x53080a). */
+#define FB_M_NOWAIT       0x0001u
+#define FB_M_USE_RESERVE  0x0400u
+#define FB_M_PKTHDR       0x0002
+#define FB_PR_ATOMIC      0x01u
+#define FB_MSG_DONTWAIT   0x80
+#define FB_SS_ISCONNECTED 0x0002u
+#define FB_SS_ISCONFIRMING 0x0400u
+#define SEND_CHUNK_MAX    (256u << 10)   /* one stream chain: a longer one is likelier to fail a non-sleeping allocation */
+#define SEND_ALIGN_ATOMIC 0x60           /* room for the headers ahead of a datagram (Sony passes max_hdr, dis 0x5301c8) */
+#define SEND_RETRY_TICK   ((1000000ull << 32) / 1000000000ull)   /* 1 ms as sbintime */
+#define SEND_RETRY_MAX    5000u          /* a blocking channel send keeps trying this many ticks before EAGAIN */
 
 #define UIO_USER 0
 #define SOCK_CLOEXEC_BIT ps5_fw(PS5_FW_PS5_CONST_SOCK_CLOEXEC_BIT) /*  dis 0x5558b9: cleared from the type and never turned into a descriptor flag (falloc gets 0) */
@@ -48,7 +63,6 @@ static void fdnet_clear(ps5_u8 *bytes, ps5_u64 length)
 #define PROC_MTX ps5_fw(PS5_FW_PS5_OFF_PROC_LOCK_WORD) /*  dis 0x557fd8-0x557fe0, 0x557ff2-0x558003: [td+8]+0x148 around tdsignal */
 #define FILE_DATA ps5_fw(PS5_FW_KABI_OFFSET_FILE_F_DATA) /*  struct file: f_data, R:G Q34 / dis 0x7497fb.. and 0x5556ff-0x556716 */
 #define SO_OPTIONS ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_OPTIONS) /*  dis 0x557fae-0x557fb6 */
-#define SO_FLAGS10 ps5_fw(PS5_FW_PS5_OFF_SOCKET_FLAGS10) /*  dis 0x558016-0x558039 */
 #define SO_FLAGS12 ps5_fw(PS5_FW_PS5_OFF_SOCKET_FLAGS12) /*  dis 0x557f97, 0x558052: bit 0x80 cleared after every sosend */
 
 /* The empty rights set cap_rights_init(&r) writes (dis 0x3089fe-0x308a05) and the rights records of the syscall bodies (movabs operands, dis 0x558b7f,
@@ -120,6 +134,7 @@ void ps5_ad_fdnet_bind_raw(const struct ps5_fdnet_raw *r)
     SET_RAW(upcall_lo);
     SET_RAW(upcall_n);
     SET_RAW(uio_sysspace);
+    SET_RAW(m_uiotombuf);
 }
 
 void ps5_ad_fdnet_raw_get(struct ps5_fdnet_raw *r)
@@ -144,6 +159,7 @@ void ps5_ad_fdnet_raw_get(struct ps5_fdnet_raw *r)
     SET_RAW_TO(upcall_lo);
     SET_RAW_TO(upcall_n);
     SET_RAW_TO(uio_sysspace);
+    SET_RAW_TO(m_uiotombuf);
 }
 
 void ps5_ad_fdnet_bind(const struct ps5_bases *b)
@@ -170,6 +186,7 @@ void ps5_ad_fdnet_bind(const struct ps5_bases *b)
     r.upcall_lo = ps5_fw_text(PS5_FW_PS5_CFI_TABLE_UPCALL, b);
     r.upcall_n = ps5_fw(PS5_FW_PS5_CONST_UPCALL_THUNKS);
     r.uio_sysspace = ps5_fw(PS5_FW_KABI_CONSTANT_UIO_SYSSPACE);
+    r.m_uiotombuf = (void *(*)(void *, int, int, int, int))(ps5_fw_text(PS5_FW_PS5_FUNC_FDNET_M_UIOTOMBUF, b));
     ps5_ad_fdnet_bind_raw(&r);
 }
 
@@ -190,6 +207,11 @@ void ps5_ad_fdnet_install(struct lkl_kimports *imp)
     U64(imp->soupcall_set) = (ps5_u64)ps5_ki_soupcall_set;
     U64(imp->soupcall_clear) = (ps5_u64)ps5_ki_soupcall_clear;
     U64(imp->solisten_upcall_set) = (ps5_u64)ps5_ki_solisten_upcall_set;
+    U64(imp->so_setsockopt) = (ps5_u64)ps5_ki_so_setsockopt;
+    U64(imp->so_getsockopt) = (ps5_u64)ps5_ki_so_getsockopt;
+    U64(imp->so_shutdown) = (ps5_u64)ps5_ki_so_shutdown;
+    U64(imp->so_sockaddr) = (ps5_u64)ps5_ki_so_sockaddr;
+    fdnet_pause = imp->pause_sbt;
 }
 
 void ps5_ad_fdnet_stats(struct ps5_fdnet_stats *out)
@@ -287,6 +309,28 @@ int ps5_ki_kern_accept(void *td, int s, void **name, unsigned int *namelen, void
     return raw.accept4(td, s, name, namelen, ACCEPT4_INHERIT, fp);
 }
 
+int ps5_ki_so_shutdown(void *so, int how, void *td)
+{
+    (void)td;
+    return raw.soshutdown(so, how);
+}
+
+/* The protocol's name call, as kern_getsockname / kern_getpeername make it (dis 0x558e3c-0x558e77, 0x559123-0x559165): so->so_proto->pr_usrreqs->
+ * pru_sockaddr / pru_peeraddr (so, &sa), the peer only of a connected socket. */
+int ps5_ki_so_sockaddr(void *so, int peer, void **sa)
+{
+    char *proto, *usrreqs;
+    int (*name)(void *, void **);
+
+    if (peer && (*(volatile ps5_u16 *)((char *)so + lkl_core_kabi.socket_so_state) & (FB_SS_ISCONNECTED | FB_SS_ISCONFIRMING)) == 0)
+        return E_NOTCONN;
+    proto = *(char *volatile *)((char *)so + ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_PROTO));
+    usrreqs = *(char *volatile *)(proto + ps5_fw(PS5_FW_PS5_OFF_PROTOSW_USRREQS));
+    name = *(int (*volatile *)(void *, void **))(usrreqs + ps5_fw(peer ? PS5_FW_PS5_OFF_PR_USRREQS_PEERADDR : PS5_FW_PS5_OFF_PR_USRREQS_SOCKADDR));
+    *sa = 0;
+    return name(so, sa);
+}
+
 /* ---- shutdown ---- */
 
 /* Same lookup / soshutdown / drop as the Sony body 0x558a30, but WITHOUT its ENOTCONN -> 0 normalisation (0x558abb): the FreeBSD 11.4 and 14.4 tiers return
@@ -309,9 +353,41 @@ int ps5_ki_kern_shutdown(void *td, int s, int how)
 
 /* ---- socket options ---- */
 
-int ps5_ki_kern_setsockopt(void *td, int s, int level, int name, const void *val, int valseg, unsigned int valsize)
+/* sosetopt / sogetopt on the socket; sopt_td names the thread whose user memory `val` is, 0 for kernel memory. */
+static int fdnet_sopt(void *so, int dir, int level, int name, const void *val, ps5_u32 *valsize, void *sopt_td, void *td)
 {
     ps5_u8 sopt[ps5_fw(PS5_FW_PS5_SIZE_SOCKOPT)] __attribute__((aligned(8)));
+    int e;
+
+    fdnet_clear(sopt, ps5_fw(PS5_FW_PS5_SIZE_SOCKOPT));
+    FIELD32(sopt, PS5_FW_PS5_OFF_SOCKOPT_DIR) = (ps5_u32)dir;
+    FIELD32(sopt, PS5_FW_PS5_OFF_SOCKOPT_LEVEL) = (ps5_u32)level;
+    FIELD32(sopt, PS5_FW_PS5_OFF_SOCKOPT_NAME) = (ps5_u32)name;
+    FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_VAL) = (ps5_u64)val;
+    FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_VALSIZE) = *valsize;
+    FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_TD) = (ps5_u64)sopt_td;
+    if (dir != 0)
+        return raw.sosetopt(so, sopt, td);
+    e = raw.sogetopt(so, sopt);
+    if (e == 0)
+        *valsize = (ps5_u32)FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_VALSIZE);       /* the Sony wrapper stores the low 32 bits (dis 0x558d20) */
+    return e;
+}
+
+int ps5_ki_so_setsockopt(void *so, int level, int name, const void *val, unsigned int valsize, void *td)
+{
+    ps5_u32 size = valsize;
+
+    return fdnet_sopt(so, 1, level, name, val, &size, 0, td);
+}
+
+int ps5_ki_so_getsockopt(void *so, int level, int name, void *val, unsigned int *valsize, void *td)
+{
+    return fdnet_sopt(so, 0, level, name, val, valsize, 0, td);
+}
+
+int ps5_ki_kern_setsockopt(void *td, int s, int level, int name, const void *val, int valseg, unsigned int valsize)
+{
     ps5_u64 rights[2];
     void *fp = 0;
     int e;
@@ -325,26 +401,18 @@ int ps5_ki_kern_setsockopt(void *td, int s, int level, int name, const void *val
         lkl_printf("ps5: fdnet kern_setsockopt refused: segment %d\n", valseg);
         return PS5_FDNET_ENOSYS;
     }
-    fdnet_clear(sopt, ps5_fw(PS5_FW_PS5_SIZE_SOCKOPT));
-    FIELD32(sopt, PS5_FW_PS5_OFF_SOCKOPT_DIR) = 1;
-    FIELD32(sopt, PS5_FW_PS5_OFF_SOCKOPT_LEVEL) = (ps5_u32)level;
-    FIELD32(sopt, PS5_FW_PS5_OFF_SOCKOPT_NAME) = (ps5_u32)name;
-    FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_VAL) = (ps5_u64)val;
-    FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_VALSIZE) = valsize;
-    FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_TD) = valseg == UIO_USER ? (ps5_u64)td : 0;
     rights[0] = RIGHTS_SETSOCKOPT0;
     rights[1] = RIGHTS_W1;
     e = raw.getsock(td, s, rights, &fp, 0, 0);
     if (e != 0)
         return e;
-    e = raw.sosetopt(file_so(fp), sopt, td);
+    e = fdnet_sopt(file_so(fp), 1, level, name, val, &valsize, valseg == UIO_USER ? td : 0, td);
     (void)raw.fdrop(fp, td);
     return e;
 }
 
 int ps5_ki_kern_getsockopt(void *td, int s, int level, int name, void *val, int valseg, unsigned int *valsize)
 {
-    ps5_u8 sopt[ps5_fw(PS5_FW_PS5_SIZE_SOCKOPT)] __attribute__((aligned(8)));
     ps5_u64 rights[2];
     ps5_u32 in = 0;
     void *fp = 0;
@@ -359,45 +427,73 @@ int ps5_ki_kern_getsockopt(void *td, int s, int level, int name, void *val, int 
         in = *valsize;
     if ((int)in < 0)
         return E_INVAL;                 /* dis 0x558c81-0x558c88 */
-    fdnet_clear(sopt, ps5_fw(PS5_FW_PS5_SIZE_SOCKOPT));
-    FIELD32(sopt, PS5_FW_PS5_OFF_SOCKOPT_DIR) = 0;
-    FIELD32(sopt, PS5_FW_PS5_OFF_SOCKOPT_LEVEL) = (ps5_u32)level;
-    FIELD32(sopt, PS5_FW_PS5_OFF_SOCKOPT_NAME) = (ps5_u32)name;
-    FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_VAL) = val != 0 ? (ps5_u64)val : 0;
-    FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_VALSIZE) = in;
-    FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_TD) = valseg == UIO_USER ? (ps5_u64)td : 0;
     rights[0] = RIGHTS_GETSOCKOPT0;
     rights[1] = RIGHTS_W1;
     e = raw.getsock(td, s, rights, &fp, 0, 0);
     if (e != 0)
         return e;
-    e = raw.sogetopt(file_so(fp), sopt);
+    e = fdnet_sopt(file_so(fp), 0, level, name, val, &in, valseg == UIO_USER ? td : 0, td);
     (void)raw.fdrop(fp, td);
     if (e == 0 && valsize != 0)
-        *valsize = (ps5_u32)FIELD64(sopt, PS5_FW_PS5_OFF_SOCKOPT_VALSIZE);       /* the Sony wrapper stores the low 32 bits (dis 0x558d20) */
+        *valsize = in;
     return e;
 }
 
 /* ---- send / receive ---- */
 
-/* Direct endpoint sends use the same Sony sosend entry discovered for
- * kern_sendit.  Preserve its partial-send bit and per-call flag cleanup
- * without looking up an fd in the caller's (non-kproc) descriptor table. */
+/* How much of `resid` one send takes: all of it for an atomic protocol (a datagram or record goes whole or not at all), else what the send buffer
+ * holds now, at least the low-water mark (sosend then waits or answers EWOULDBLOCK as it would for its own chain). */
+static ps5_u64 fdnet_send_length(void *so, ps5_u64 resid, int *atomic)
+{
+    const struct lkl_kabi *k = &lkl_core_kabi;
+    const char *proto = *(char *volatile *)((char *)so + ps5_fw(PS5_FW_PS5_OFF_SOCKET_SO_PROTO));
+    const char *sb = (const char *)so + k->socket_so_snd;
+    long long space, mbspace, lowat;
+
+    *atomic = (*(const volatile ps5_u16 *)(proto + ps5_fw(PS5_FW_PS5_OFF_PROTOSW_FLAGS)) & FB_PR_ATOMIC) != 0;
+    if (*atomic)
+        return resid;
+    space = (long long)*(const volatile ps5_u32 *)(sb + k->sockbuf_sb_hiwat) - (long long)*(const volatile ps5_u32 *)(sb + k->sockbuf_sb_ccc);
+    mbspace = (long long)*(const volatile ps5_u32 *)(sb + k->sockbuf_sb_mbmax) - (long long)*(const volatile ps5_u32 *)(sb + k->sockbuf_sb_mbcnt);
+    if (mbspace < space)
+        space = mbspace;
+    lowat = *(const volatile ps5_u32 *)(sb + k->sockbuf_sb_lowat);
+    if (space < lowat)
+        space = lowat;
+    if (space < 1)
+        space = 1;
+    if (space > SEND_CHUNK_MAX)
+        space = SEND_CHUNK_MAX;
+    return resid < (ps5_u64)space ? resid : (ps5_u64)space;
+}
+
+/* One sosend without sleeping for memory: Sony's sosend builds its mbufs with a fixed "may sleep" (dis 0x530802, 0x5301d1), which no MSG_DONTWAIT or
+ * send timeout bounds, so the chain is built here with `how` and handed over as `top` (sosend consumes it, sent or not).  LKL_SOSEND_NOMBUF: no memory,
+ * nothing consumed.  Preserves the partial-send bit and per-call flag cleanup of the Sony sendit. */
+static int fdnet_send(void *so, void *to, void *uio, void *control, int flags, void *td, unsigned how)
+{
+    ps5_u64 before = FIELD64(uio, PS5_FW_KABI_OFFSET_UIO_UIO_RESID), len;
+    int atomic, err;
+    void *m;
+
+    len = fdnet_send_length(so, before, &atomic);
+    m = raw.m_uiotombuf(uio, (int)how, (int)len, atomic ? SEND_ALIGN_ATOMIC : 0, FB_M_PKTHDR);
+    if (m == 0)
+        return LKL_SOSEND_NOMBUF;
+    err = raw.sosend(so, to, 0, m, control, flags, td);
+    if (err != 0)
+        FIELD64(uio, PS5_FW_KABI_OFFSET_UIO_UIO_RESID) = before;           /* a chain is queued whole or not at all */
+    *(volatile ps5_u8 *)((char *)so + SO_FLAGS12) &= ps5_fw(PS5_FW_PS5_CONST_SOCKET_SEND_CLEAR_MASK);
+    return err;
+}
+
+/* Guest sends (core/net, on the guest's own thread): never wait for memory; the guest retries on a timer. */
 int ps5_ki_sosend(void *so, void *to, void *uio, void *top,
                   void *control, int flags, void *td)
 {
-    ps5_u64 before = FIELD64(uio, PS5_FW_KABI_OFFSET_UIO_UIO_RESID);
-    int err = raw.sosend(so, to, uio, top, control, flags, td);
-
-    if (err == E_SONY167 && FIELD64(uio, PS5_FW_KABI_OFFSET_UIO_UIO_RESID) != before) {
-        ps5_u32 f = *(volatile ps5_u32 *)((char *)so + SO_FLAGS10);
-
-        if ((f & ps5_fw(PS5_FW_PS5_CONST_SOCKET_SEND_GATE)) != 0)
-            *(volatile ps5_u32 *)((char *)so + SO_FLAGS10) = f | ps5_fw(PS5_FW_PS5_CONST_SOCKET_SEND_SETFLAG);
-        err = 0;
-    }
-    *(volatile ps5_u8 *)((char *)so + SO_FLAGS12) &= ps5_fw(PS5_FW_PS5_CONST_SOCKET_SEND_CLEAR_MASK);
-    return err;
+    if (top != 0)
+        return raw.sosend(so, to, uio, top, control, flags, td);
+    return fdnet_send(so, to, uio, control, flags, td, FB_M_NOWAIT);
 }
 
 /* kern_sendit over sosend with a caller-chosen segment: the Sony 0x557b00 is `sendit` (it copies name/control in from user memory and hardcodes UIO_USERSPACE,
@@ -413,6 +509,7 @@ int ps5_ki_kern_sendit(void *td, int s, void *msghdr, int flags, void *control, 
     ps5_u64 rights[2], len = 0;
     void *fp = 0, *so;
     int e, err, i, n;
+    unsigned tries;
 
     if ((flags & MSG_SONY_BIT) != 0 || (segflg != (int)raw.uio_sysspace && segflg != UIO_USER)) {
         PS5_STAT_INC(stats.refused);
@@ -449,20 +546,28 @@ int ps5_ki_kern_sendit(void *td, int s, void *msghdr, int flags, void *control, 
     FIELD32(uio, PS5_FW_KABI_OFFSET_UIO_UIO_SEGFLG) = (ps5_u32)segflg;
     FIELD32(uio, PS5_FW_KABI_OFFSET_UIO_UIO_RW) = UIO_WRITE_RW;
     FIELD64(uio, PS5_FW_KABI_OFFSET_UIO_UIO_TD) = (ps5_u64)td;
-    err = ps5_ki_sosend(so, (void *)mp->name, uio, 0, control, flags, td);
-    if (err != 0) {
-        int partial = FIELD64(uio, PS5_FW_KABI_OFFSET_UIO_UIO_RESID) != len;
-
-        if (partial && (err == E_RESTART || err == E_INTR || err == E_AGAIN)) {
-            err = 0;                                    /* jump table 0x1589cb4: entries -1, 4, 35 -> 0x557f86 */
-        } else if (err == E_PIPE && (*(volatile ps5_u32 *)((char *)so + SO_OPTIONS) & SO_NOSIGPIPE_BIT) == 0 && (flags & MSG_NOSIGNAL_BIT) == 0) {
-            char *proc = *(char *volatile *)((char *)td + TD_PROC);        /* dis 0x557fa7-0x558003 */
-
-            raw.mtx_lock(proc + PROC_MTX, 0, 0, 0);
-            raw.tdsignal(td, SIGPIPE_NO);
-            raw.mtx_unlock(proc + PROC_MTX, 0, 0, 0);
-            PS5_STAT_INC(stats.sigpipe);
+    /* The core's own channels (GPU, sound, display, bridge, USB): they may draw on the kernel's page reserve (M_USE_RESERVE), which guest sockets
+     * cannot, and wait for memory in short pauses instead of an unbounded sleep in the page allocator. */
+    for (tries = 0;; tries++) {
+        err = fdnet_send(so, (void *)mp->name, uio, control, flags, td, FB_M_NOWAIT | FB_M_USE_RESERVE);
+        if (err != LKL_SOSEND_NOMBUF)
+            break;
+        (void)fdnet_pause("lklsnd", (lki_sbt)SEND_RETRY_TICK, 0, 0);
+        if ((flags & FB_MSG_DONTWAIT) != 0 || tries >= SEND_RETRY_MAX) {
+            if (control != 0)
+                raw.m_freem(control);
+            (void)raw.fdrop(fp, td);
+            return E_AGAIN;
         }
+    }
+    /* A chain is queued whole or not at all (fdnet_send), so there is no partial transfer to report over an error (the Sony body's 0x557f86 path). */
+    if (err == E_PIPE && (*(volatile ps5_u32 *)((char *)so + SO_OPTIONS) & SO_NOSIGPIPE_BIT) == 0 && (flags & MSG_NOSIGNAL_BIT) == 0) {
+        char *proc = *(char *volatile *)((char *)td + TD_PROC);        /* dis 0x557fa7-0x558003 */
+
+        raw.mtx_lock(proc + PROC_MTX, 0, 0, 0);
+        raw.tdsignal(td, SIGPIPE_NO);
+        raw.mtx_unlock(proc + PROC_MTX, 0, 0, 0);
+        PS5_STAT_INC(stats.sigpipe);
     }
     if (err == 0)
         retval_set(td, len - FIELD64(uio, PS5_FW_KABI_OFFSET_UIO_UIO_RESID));

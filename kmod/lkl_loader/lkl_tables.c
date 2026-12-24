@@ -22,6 +22,8 @@
 #include <sys/filedesc.h>
 #include <sys/socket.h>
 #include <sys/socketvar.h>
+#include <sys/protosw.h>
+#include <net/vnet.h>
 #include <sys/mbuf.h>
 #include <sys/mman.h>
 #include <sys/event.h>
@@ -785,6 +787,53 @@ native_solisten_upcall_set(void *socket,
 #endif
 }
 
+/* lkl_kimports.h v9: kern_setsockopt / getsockopt / shutdown / getsockname / getpeername without the descriptor lookup (kernel-space values: sopt_td NULL). */
+static int
+native_so_setsockopt(void *socket, int level, int name, const void *val, unsigned int valsize, void *thread)
+{
+	struct sockopt sopt = { .sopt_dir = SOPT_SET, .sopt_level = level, .sopt_name = name,
+	    .sopt_val = __DECONST(void *, val), .sopt_valsize = valsize };
+
+	return (sosetopt(socket, &sopt));
+}
+
+static int
+native_so_getsockopt(void *socket, int level, int name, void *val, unsigned int *valsize, void *thread)
+{
+	struct sockopt sopt = { .sopt_dir = SOPT_GET, .sopt_level = level, .sopt_name = name,
+	    .sopt_val = val, .sopt_valsize = *valsize };
+	int error = sogetopt(socket, &sopt);
+
+	if (error == 0)
+		*valsize = sopt.sopt_valsize;
+	return (error);
+}
+
+static int
+native_so_shutdown(void *socket, int how, void *thread)
+{
+	return (soshutdown(socket, how));
+}
+
+static int
+native_so_sockaddr(void *socket, int peer, void **sa)
+{
+	struct socket *so = socket;
+	int error;
+
+	if (peer && (so->so_state & (SS_ISCONNECTED | SS_ISCONFIRMING)) == 0)
+		return (ENOTCONN);
+	*sa = NULL;
+	CURVNET_SET(so->so_vnet);
+#if __FreeBSD_version >= 1400000
+	error = (peer ? so->so_proto->pr_peeraddr : so->so_proto->pr_sockaddr)(so, (struct sockaddr **)sa);
+#else
+	error = (peer ? so->so_proto->pr_usrreqs->pru_peeraddr : so->so_proto->pr_usrreqs->pru_sockaddr)(so, (struct sockaddr **)sa);
+#endif
+	CURVNET_RESTORE();
+	return (error);
+}
+
 /* The caller owns a stopped fork child and holds no native locks. */
 static int
 native_endpoint_cred_set(void *process, void *thread, void *credential)
@@ -1067,6 +1116,10 @@ lkl_native_tables(struct lkl_kimports *i, struct lkl_kabi *k)
 	i->soupcall_set = native_soupcall_set;
 	i->soupcall_clear = native_soupcall_clear;
 	i->solisten_upcall_set = native_solisten_upcall_set;
+	i->so_setsockopt = native_so_setsockopt;
+	i->so_getsockopt = native_so_getsockopt;
+	i->so_shutdown = native_so_shutdown;
+	i->so_sockaddr = native_so_sockaddr;
 	i->endpoint_cred_set = native_endpoint_cred_set;
 	/* K2/K3/K4 imports (endpoint processes, threads, vector entry, projection): real symbols, identical on both tiers. */
 	i->copyinstr = native_copyinstr;
