@@ -78,7 +78,7 @@ def main():
             (inside if ps5_depth is not None else outside).append(line)
     check(inside and not outside, f'core/target sources outside the PS5 conditional: {outside}')
     out = subprocess.run(['git', '-C', str(ROOT), 'ls-files', 'core/target'], capture_output=True, text=True).stdout.split()
-    check(all(p.startswith('core/target/ps5/') for p in out), 'only core/target/ps5 exists')
+    check(all(re.match(r'core/target/ps5(_\w+)?/', p) for p in out), 'only the PS5 target (ps5/ and its ps5_* libraries) exists')
     print(f'core_target_policy_host: {len(failures)} failures')
     return 1 if failures else 0
 

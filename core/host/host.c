@@ -327,7 +327,7 @@ unsigned long long host_op_time(void);
 /* d0: the last read (free, cached, reserve, system-class threshold; 16 KiB pages); lo: the lowest headroom read since the last stats line */
 static struct { u64 at; u32 d0[4]; u32 known; long long lo; u64 tight; } press = { .lo = PRESS_NO_LOW };
 
-#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+#if LKL_TARGET_HOST_D0
 extern int lkl_target_host_d0(unsigned int v[4]);
 #endif
 
@@ -352,7 +352,7 @@ press_read_d0(u32 d0[4])
         return 1;
     }
 #endif
-#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+#if LKL_TARGET_HOST_D0
     return lkl_target_host_d0(d0);
 #else
     (void)d0;

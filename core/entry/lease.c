@@ -22,7 +22,7 @@
 #include "lkl_mw.h"
 #include "lkl_target.h"
 
-#if defined(LKL_PF) && LKL_PF && LKL_SMP && LKL_TARGET_ID == 2
+#if defined(LKL_PF) && LKL_PF && LKL_SMP && LKL_TARGET_LEASE_STACKS
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 extern lkl_u64 lkl_cpu_carrier_passes(unsigned int cpu);
 extern void lkl_cpu_sample_configure(unsigned long lo, unsigned long hi);
@@ -48,7 +48,7 @@ extern void lkl_cpu_acct_bind_snapshot(struct lkl_snap_lease_bind_acct *out);
 #define RUNSTATE_ON_CPU 4
 
 __attribute__((weak)) void lkl_target_host_d0_wake(void) { }     /* ps5_hostbe.c; other hosts have nothing to wake */
-#if defined(LKL_PF) && LKL_PF && LKL_SMP && LKL_TARGET_ID == 2
+#if defined(LKL_PF) && LKL_PF && LKL_SMP && LKL_TARGET_LEASE_STACKS
 #define LEASE_DIAG_ENABLED 1
 #else
 #define LEASE_DIAG_ENABLED 0
@@ -482,7 +482,7 @@ static void sampler(void *unused)
 
 int lkl_core_lease_start(lkl_u32 threshold_ms)
 {
-    if (threshold_ms == 0 && !LEASE_DIAG_ENABLED && LKL_TARGET_ID != 2)
+    if (threshold_ms == 0 && !LEASE_DIAG_ENABLED && !LKL_TARGET_HOST_D0)
         return 0;
     wd.stop = 0;
     wd.threshold_ms = threshold_ms;

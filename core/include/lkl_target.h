@@ -39,6 +39,11 @@
  *   LKL_TARGET_RAM_HEADROOM  bytes the host must still be able to allocate (and immediately gives back) after BOOT has taken the guest's RAM: a BOOT that would leave the
  *                          console with nothing free fails with ENOMEM instead of starving the kernel's own allocations (docs/PS5_MEMORY_PRESSURE_NOTE.md item 3, plain
  *                          allocation probe: no free-count symbol is needed).  FreeBSD 0: no probe, unchanged.
+ *   LKL_TARGET_HOST_D0       1 = the target reports the free pages of the host's VM domain 0 and can wake the threads asleep for one (lkl_target_host_d0, lkl_target_host_d0_wake): the lease sampler
+ *                          then always runs, for the wakes.  0 = the host's pool is unknown.
+ *   LKL_TARGET_LEASE_STACKS  1 = profiling builds sample the lease holder's stack from the lease sampler.
+ *   LKL_TARGET_PGOWN         1 = the target keeps the physical-page ownership ledger (core/mm/pgown.h).
+ *   LKL_TARGET_SHM_MAP_NOWAIT  1 = the target's adapter maps a shared-memory object without waiting (ps5_ki_shm_map_nowait).
  *   LKL_TARGET_G0_PROBE  1 = run the PS5 stage-G0 page-table probe after BOOT when PS5_G0_PROBE is enabled; 0 = no probe.
  */
 #ifndef LKL_TARGET_H
@@ -68,6 +73,10 @@
 #define LKL_TARGET_ENDPOINT_CRED_FROM_BOOT 0
 #define LKL_TARGET_REMOTE_XSTATE 0                /* Sony's FPU save/restore contract is verified only for the current thread */
 #define LKL_TARGET_BOOT_NEEDS_PREPARE 1
+#define LKL_TARGET_HOST_D0       1
+#define LKL_TARGET_LEASE_STACKS  1
+#define LKL_TARGET_PGOWN         1
+#define LKL_TARGET_SHM_MAP_NOWAIT 1
 #define LKL_TARGET_FIXED_CPU_SET 1                /* BOOT selects a target-defined set rather than a CPU count */
 #define LKL_TARGET_AMPR_DIAG 1                   /* read-only, 10.60-only A53MM snapshot on user control calls */
 #define LKL_TARGET_SMP_WATCHDOG_STATS 1           /* expose the watchdog count to the native SMP sampler */
@@ -129,6 +138,10 @@
 #define LKL_TARGET_AMPR_DIAG 0
 #define LKL_TARGET_REMOTE_XSTATE 1                /* FreeBSD supports stopped tracees under PROC_LOCK */
 #define LKL_TARGET_BOOT_NEEDS_PREPARE 0
+#define LKL_TARGET_HOST_D0       0
+#define LKL_TARGET_LEASE_STACKS  0
+#define LKL_TARGET_PGOWN         0
+#define LKL_TARGET_SHM_MAP_NOWAIT 0
 #define LKL_TARGET_FIXED_CPU_SET 0
 #define LKL_TARGET_SMP_WATCHDOG_STATS 0
 #define LKL_TARGET_SMP_SPIN_SLEEP 0

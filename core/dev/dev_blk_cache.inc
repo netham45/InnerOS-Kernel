@@ -290,7 +290,7 @@ blkc_window(u64 off)
 #endif
 }
 
-#if !(defined(LKL_TARGET_PS5) && LKL_TARGET_PS5)
+#if !LKL_TARGET_HOST_D0
 __attribute__((weak)) int lkl_target_host_d0(unsigned int v[4]) { (void)v; return 0; }     /* ps5_hostbe.c; 0 = unknown */
 #else
 extern int lkl_target_host_d0(unsigned int v[4]);

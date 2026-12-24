@@ -12,10 +12,10 @@
 #include "lkl_kabi.h"
 #include "lkl_host.h"
 #include "fd_acct.h"
-#ifdef LKL_TARGET_PS5
+#if LKL_TARGET_PGOWN
 #include "pgown.h"
 #endif
-#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+#if LKL_TARGET_SHM_MAP_NOWAIT
 #include "ps5_ad_shmmap.h"
 #endif
 
@@ -355,7 +355,7 @@ win_overlaps(lkl_u64 wbase, lkl_u64 wlen)
 
 /* hlock held: another live slot that covers the SAME MEMORY as the slot being made (self) - the same shm object (fp) or an overlapping range of the same memfd object.  Two Linux-visible windows over one
  * piece of memory are one page handed to two owners.  Returns the other slot's wbase and the overlap in *bytes, or 0 (diagnostic only: pgown.h; the import proceeds either way). */
-#ifdef LKL_TARGET_PS5
+#if LKL_TARGET_PGOWN
 static lkl_u64
 win_alias_find(lkl_u32 self, const void *fp, lkl_u32 obj, lkl_u64 off, lkl_u64 len, lkl_u64 *bytes)
 {
@@ -947,7 +947,7 @@ obj_map_nowait(void *fp, lkl_u64 len, lkl_u64 off, void **mem)
     if (test_short(off))
         return W_EAGAIN;
 #endif
-#if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
+#if LKL_TARGET_SHM_MAP_NOWAIT
     return ps5_ki_shm_map_nowait(fp, (unsigned long)len, (long long)off, mem);
 #else
     return KI->shm_map(fp, (lki_ulong)len, (lkl_s64)off, mem);      /* FreeBSD's has no no-wait form (the VM test tier) */

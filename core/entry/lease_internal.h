@@ -5,6 +5,7 @@
 #ifndef LKL_LEASE_INTERNAL_H
 #define LKL_LEASE_INTERNAL_H
 #include "lkl_core_abi.h"
+#include "lkl_target.h"
 
 #define HIST_KINDS   LKL_LEASE_KINDS
 #define HIST_BUCKETS LKL_LEASE_HIST
@@ -26,7 +27,7 @@ struct k_peek {
 _Static_assert(sizeof(struct k_holdhist) == 8 + 2 * 8 * HIST_KINDS * HIST_BUCKETS + 5 * 8, "holdhist mirror");
 _Static_assert(sizeof(struct k_peek) == 184, "peek mirror");
 
-#if defined(LKL_PF) && LKL_PF && LKL_SMP && LKL_TARGET_ID == 2
+#if defined(LKL_PF) && LKL_PF && LKL_SMP && LKL_TARGET_LEASE_STACKS
 /* Mirror of the asynchronous holder stack ring in asm/cpu_acct.h. */
 #define LEASE_STACK_DEPTH 10u
 #define LEASE_STACK_RING 64u
