@@ -106,7 +106,7 @@ MUTANTS = [
     ('unknown capability bits accepted', 'if (kb->capabilities & ~LKL_KABI_CAP_ALL)', 'if (0)'),
     ('absent td_sa accepted without the capability', 'if (!(kb->capabilities & LKL_KABI_CAP_STACK_SYSCALL_ARGS) && kb->thread_td_sa == LKL_KABI_ABSENT)', 'if (0)'),
     ('absent td_sa refused even with the capability', 'if (!(kb->capabilities & LKL_KABI_CAP_STACK_SYSCALL_ARGS) && kb->thread_td_sa == LKL_KABI_ABSENT)', 'if (kb->thread_td_sa == LKL_KABI_ABSENT)'),
-    ('required offsets not checked', 'if (kb->s##_##f == LKL_KABI_ABSENT || kb->s##_##f >= KABI_STRUCT_LIMIT)', 'if (0)'),
+    ('required offsets not checked', 'if (kb->s##_##f >= KABI_STRUCT_LIMIT && \\\n', 'if (0 && \\\n'),
 ]
 
 

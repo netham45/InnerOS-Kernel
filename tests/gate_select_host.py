@@ -24,7 +24,7 @@ def main():
     kind, sel = gs.select(["tests/never_heard_of_this.c"])
     assert kind == "ALL", "unknown test file must select everything"
     kind, sel = gs.select(["tests/core_gpu_host_tests.inc"])
-    assert kind == "SOME" and set(sel) == {"core_gpu_host", "core_gpu_host-tsan"}, sel
+    assert kind == "SOME" and set(sel) == {n for n in names if n.startswith("core_gpu_host")} and len(sel) == 4, sel
     kind, sel = gs.select(["scripts/core-b9.py"])
     assert kind == "SOME" and "core_b9_host" in sel and "core_gpu_host" not in sel
     kind, sel = gs.select(["tests/ps5_loader_deploy_host.py", "tools/lkl-ifacetest/ps5_run1_catalog.py"])

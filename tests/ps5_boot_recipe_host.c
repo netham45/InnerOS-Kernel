@@ -156,7 +156,7 @@ static void test_session_config(const char *dir, const char *img)
             img, images[0], images[1], images[2], dir);
     assert(fclose(f) == 0);
     nops = 0;
-    assert(ps5wl_session_boot_core(1024) == 0 && nops == 2);
+    assert(ps5wl_session_boot_core(2048) == 0 && nops == 2);
     assert(boot_seen.ndisks == 4 && boot_seen.root_disk == 0 && boot_seen.root_part == 0);
     assert(!strcmp(boot_seen.root_fstype, "squashfs") && boot_seen.gpu_region_mib == 2048);
     assert(boot_seen.ram_bytes == (512ULL << 20));
@@ -170,18 +170,18 @@ static void test_session_config(const char *dir, const char *img)
     assert(fclose(f) == 0);
     nops = 0;
     assert(setenv("PS5WL_CPUS", "4", 1) == 0);
-    assert(ps5wl_session_boot_core(1024) == -EINVAL && nops == 0);
+    assert(ps5wl_session_boot_core(2048) == -EINVAL && nops == 0);
     assert(setenv("PS5WL_CPUS", "", 1) == 0);
-    assert(ps5wl_session_boot_core(1024) == -EINVAL && nops == 0);
+    assert(ps5wl_session_boot_core(2048) == -EINVAL && nops == 0);
     assert(setenv("PS5WL_CPUS", "all", 1) == 0);
     report_smp = 1;
-    assert(ps5wl_session_boot_core(1024) == 0 && nops == 2);
+    assert(ps5wl_session_boot_core(2048) == 0 && nops == 2);
     assert(boot_seen.ncpus == 0 && boot_seen.lease_watchdog_ms == 2500);
     assert(boot_seen.flags & LKL_BOOT_F_PS5_CPUS_ALL);
     assert(!(boot_seen.flags & (LKL_BOOT_F_FASTIDENT | LKL_BOOT_F_FASTFUTEX)));
     nops = 0;
     assert(setenv("PS5WL_CPUS", "game", 1) == 0);
-    assert(ps5wl_session_boot_core(1024) == 0 && nops == 2);
+    assert(ps5wl_session_boot_core(2048) == 0 && nops == 2);
     assert(boot_seen.ncpus == 0 && !(boot_seen.flags & LKL_BOOT_F_PS5_CPUS_ALL));
     report_smp = 0;
 
@@ -192,12 +192,12 @@ static void test_session_config(const char *dir, const char *img)
     assert(fclose(f) == 0);
     assert(setenv("PS5WL_LKL_PART", "2", 1) == 0);
     nops = 0; direct_refused = 0;
-    assert(ps5wl_session_boot_core(1024) == 0 && nops == 2);
+    assert(ps5wl_session_boot_core(2048) == 0 && nops == 2);
     assert(boot_seen.root_disk == 1 && boot_seen.root_part == 2 && boot_seen.ndisks == 2);
     assert(boot_seen.disks[0].flags == LKL_BOOT_F_DISK_SWAP && boot_seen.disks[1].flags == LKL_BOOT_F_DISK_GROW);
     assert(!strcmp(boot_seen.root_opts, "errors=remount-ro") && boot_seen.root_fstype == NULL);
-    assert(boot_seen.ram_bytes == (lkl_u64)(1024 - sized_reserve(1024)) << 20);
-    assert(ps5wl_session_guest_ram_bytes(1024, &ram_bytes) == 0 && ram_bytes == boot_seen.ram_bytes);
+    assert(boot_seen.ram_bytes == (lkl_u64)(2048 - sized_reserve(2048)) << 20);
+    assert(ps5wl_session_guest_ram_bytes(2048, &ram_bytes) == 0 && ram_bytes == boot_seen.ram_bytes);
     assert(unsetenv("PS5WL_LKL_PART") == 0);
 
     /* Disk images open O_DIRECT (a filesystem that refuses it falls back to buffered and says so); `io.direct=0` and PS5WL_DISK_DIRECT=0 turn it off.  A swap disk adds zswap.enabled=0 (zswap is off by default) to the command line; the guest's own swap tuning (sysctl.vm.*) is never set. */
@@ -210,7 +210,7 @@ static void test_session_config(const char *dir, const char *img)
         assert(fclose(f) == 0);
         if (variant == 2) assert(setenv("PS5WL_DISK_DIRECT", "0", 1) == 0);
         nops = 0; direct_refused = 0;
-        assert(ps5wl_session_boot_core(1024) == 0 && nops == 2);
+        assert(ps5wl_session_boot_core(2048) == 0 && nops == 2);
         assert(!(disk_fl_seen[0] & O_DIRECT) && !(disk_fl_seen[1] & O_DIRECT) && direct_refused == 0);
         if (variant == 2) assert(unsetenv("PS5WL_DISK_DIRECT") == 0);
     }
@@ -219,7 +219,7 @@ static void test_session_config(const char *dir, const char *img)
     assert(fclose(f) == 0);
     assert(setenv("PS5WL_DISK_DIRECT", "0", 1) == 0);        /* the environment wins over the config */
     nops = 0;
-    assert(ps5wl_session_boot_core(1024) == 0 && !(disk_fl_seen[0] & O_DIRECT));
+    assert(ps5wl_session_boot_core(2048) == 0 && !(disk_fl_seen[0] & O_DIRECT));
     assert(unsetenv("PS5WL_DISK_DIRECT") == 0);
 
     /* zswap: off by default (an explicit zswap.enabled=0 with a swap disk), on with `swap.zswap=1` in the session config or PS5WL_ZSWAP=1, the environment wins over the config,
@@ -472,7 +472,7 @@ int main(void)
     /* The reserve is the core's need (page tables, stacks, disk buffers, GPU transfer buffer, page ledger), whatever the build's says. */
     assert(boot_seen.ram_bytes == ((lkl_u64)(PS5WL_BOOT_DEFAULT_RAM_MIB + 192 - sized_reserve(PS5WL_BOOT_DEFAULT_RAM_MIB + 192)) << 20));
     nops = 0;
-    assert(ps5wl_session_boot_core(sized_reserve(4096) ? 416 : 16) == -ENOMEM && nops == 0);   /* nothing would be left for the guest (the reserve of 416 MiB is larger) */
+    assert(ps5wl_session_boot_core(sized_reserve(4096) ? 416 : 16) == -ENOMEM && nops == 0);   /* less than the reserve: nothing would be left for the guest */
     assert(setenv("PS5WL_LKL_RAM_MIB", "4097", 1) == 0);
     assert(ps5wl_session_boot_core(sized_reserve(4096) + 4096) == -EINVAL && nops == 0);
     assert(setenv("PS5WL_LKL_RAM_MIB", "128", 1) == 0);

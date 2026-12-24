@@ -195,7 +195,7 @@ def source_violations():
                      r'set_current_state\(TASK_IDLE\);', jump):
         bad.append('source: a synthetic host jump must wait in TASK_IDLE')
 
-    direct = region('lkl_try_direct_block(struct task_struct *p)', 'lkl_thread_wait_blocked(p, pinned_cpu);')
+    direct = region('lkl_try_direct_block(struct task_struct *p PF_SITE_DECL)', 'lkl_thread_wait_blocked(p, pinned_cpu);')
     fresh = direct.find('p->sched_contributes_to_load = (state & TASK_UNINTERRUPTIBLE)')
     block = direct.find('__block_task(rq, p);')
     if direct and not 0 <= fresh < block:
@@ -206,13 +206,13 @@ def source_violations():
         bad.append('source: the direct wake must undo the direct block\'s nr_uninterruptible count')
 
     loop = region('static __always_inline void __schedule_loop(int sched_mode)', '} while (need_resched());')
-    if loop and not 0 <= loop.find('lkl_schedule_detached(current)') < loop.find('__schedule(sched_mode)'):
+    if loop and not 0 <= loop.find('lkl_schedule_detached(current PF_SITE(_RET_IP_))') < loop.find('__schedule(sched_mode PF_SITE(_RET_IP_))'):
         bad.append('source: all voluntary scheduler entries must handle a detached endpoint before __schedule()')
     pi = region('void rt_mutex_schedule(void)', 'void rt_mutex_post_schedule(void)')
     if pi and '__schedule_loop(SM_NONE)' not in pi:
         bad.append('source: PI futex wait must use the detached-aware scheduler entry')
-    detached = region('lkl_schedule_detached(struct task_struct *tsk)\n{', '#endif')
-    if detached and not 0 <= detached.find('lkl_try_direct_block(tsk)') < detached.find('lkl_thread_attach(LKL_HOST_BIND_SLEEP)'):
+    detached = region('lkl_schedule_detached(struct task_struct *tsk PF_SITE_DECL)\n{', '#endif')
+    if detached and not 0 <= detached.find('lkl_try_direct_block(tsk PF_SITE(pf_site))') < detached.find('lkl_thread_attach(LKL_HOST_BIND_SLEEP)'):
         bad.append('source: sleeping PI waiter must direct-block or attach before using the carrier')
     processor = read_source(ROOT, 'kernel/arch/lkl/include/asm/processor.h')
     irq = read_source(ROOT, 'kernel/arch/lkl/kernel/irq.c')
@@ -241,12 +241,12 @@ def source_violations():
     if not 0 <= idle.find('!lkl_cpu_owner(cpu)') < idle.find('vcpu_is_preempted(cpu)'):
         bad.append('source: a free LKL token must remain available to idle placement')
     lease = read_source(ROOT, 'kernel/arch/lkl/kernel/cpu_lease.inc')
-    begin = lease.find('static void lkl_cpu_release(struct lkl_cpu *cpu, struct task_struct *detached)')
-    put_begin = lease.find('static void lkl_cpu_put_internal(bool release_control)', begin)
+    begin = lease.find('static void lkl_cpu_release(struct lkl_cpu *cpu, struct task_struct *detached, bool keep_lend)')
+    put_begin = lease.find('static void lkl_cpu_put_internal(bool release_control, unsigned int reason)', begin)
     put_end = lease.find('\nvoid lkl_cpu_put(void)', put_begin)
     release = lease[begin:put_begin] if 0 <= begin < put_begin else ''
     put = lease[put_begin:put_end] if 0 <= put_begin < put_end else ''
-    if ('lkl_cpu_release(cpu, detached);' not in put or
+    if ('lkl_cpu_release(cpu, detached, ' not in put or
         not 0 <= release.find('smp_store_release(&detached->on_cpu, 0)') <
         release.find('lkl_cpu_clear_owner_pinned(cpu, self, false);')):
         bad.append('source: publish detached on_cpu=0 before freeing the token')

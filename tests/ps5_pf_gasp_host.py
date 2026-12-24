@@ -116,7 +116,7 @@ static struct {
     void *allocation;
     unsigned stop, wake;
     uint64_t armed_start_plus1;
-    lkl_thread_t coordinator, printer, hb;
+    lkl_thread_t coordinator, printer, hb, gc;
 } pf;
 
 static unsigned waits[64], nwaits, wait_budget;
@@ -136,6 +136,9 @@ static lkl_thread_t host_thread_create_named(void (*fn)(void *), void *arg, cons
     created_fn[ncreated] = (void *)fn;
     return (lkl_thread_t)(uintptr_t)(++ncreated * 16);
 }
+static unsigned (*ps5_gpuhang_report)(void);                /* weak in the core: ps5_diag is linked only into some builds */
+static unsigned gpuhang_none(void) { return 0; }
+static void pf_gc(void *unused) { (void)unused; }
 static int windows_started;
 static int pf_start_windows(void) { windows_started++; pf.allocation = (void *)1; pf.printer = (lkl_thread_t)1; if (enabled & LKL_PF_CORE_COORD) pf.coordinator = (lkl_thread_t)2; return 0; }
 
@@ -185,6 +188,16 @@ int main(void)
     assert(ncreated == 1 && !strcmp(created[0], "lkl-pf-hb") && created_fn[0] == (void *)pf_hb && pf.hb != 0);
     assert(pf.stop == 0);
     assert(lkl_pf_start() == 0 && ncreated == 1);       /* idempotent */
+
+    /* the GPU hang watch has a thread of its own, with every pf layer off; quiesce joins it */
+    reset(0);
+    ps5_gpuhang_report = gpuhang_none;
+    assert(lkl_pf_start() == 0 && ncreated == 1 && created_fn[0] == (void *)pf_gc && pf.gc != 0 && pf.hb == 0);
+    joins = 0;
+    assert(lkl_pf_quiesce() == 0 && joins == 1 && pf.gc == 0);
+    ps5_gpuhang_report = 0;
+    reset(LKL_PF_CORE_GASP);
+    assert(lkl_pf_start() == 0 && ncreated == 1);
 
     /* the thread, run as the host would: window-less lines on the idle cadence, vitals every second pass (50 ms passes, 100 ms cadence), crash detector each pass */
     wait_budget = 6;
@@ -256,8 +269,8 @@ int main(void)
 # the stop path of a gasp-only pf is a source contract (lkl_pf_stop needs the whole bank model)
 stop = PF[PF.index('\nlkl_pf_stop(void)'):]
 stop = stop[:stop.index('\n}\n')]
-assert 'return pf.hb ? lkl_pf_quiesce() : 0;' in stop
-assert 'if (!pf.allocation && !pf.hb)' in function(PF, 'lkl_pf_quiesce')
+assert 'return pf.hb || pf.gc ? lkl_pf_quiesce() : 0;' in stop
+assert 'if (!pf.allocation && !pf.hb && !pf.gc)' in function(PF, 'lkl_pf_quiesce')
 
 with tempfile.TemporaryDirectory(prefix='ps5-pf-gasp-') as directory:
     source = Path(directory) / 'pf.c'

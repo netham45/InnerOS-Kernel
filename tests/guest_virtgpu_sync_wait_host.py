@@ -20,7 +20,7 @@ class SyncWait(unittest.TestCase):
 
     def test_the_sync_helper_waits_with_it(self):
         b = body('int virtio_gpu_cmd_sync')
-        self.assertIn('wait_for_completion_timeout(&w->done, LKL_VIRTGPU_SYNC_WAIT)', b)
+        self.assertIn('wait_for_completion_killable_timeout(&w->done, LKL_VIRTGPU_SYNC_WAIT)', b)
         self.assertIn('-ETIMEDOUT', b)
 
     def test_sync_commands_use_the_helper(self):
@@ -32,7 +32,7 @@ class SyncWait(unittest.TestCase):
             self.assertIn('virtio_gpu_cmd_sync(', b, fn)
 
     def test_no_bare_10_second_wait_left(self):
-        self.assertIsNone(re.search(r'wait_for_completion_timeout\([^)]*10 \* HZ', SRC))
+        self.assertIsNone(re.search(r'wait_for_completion\w*_timeout\([^)]*10 \* HZ', SRC))
 
 
 if __name__ == '__main__':

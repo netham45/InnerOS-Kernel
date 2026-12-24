@@ -187,6 +187,12 @@ int lkl_host_leavers_gone(lkl_u32 timeout_ms)
     fake_leave_timeout = timeout_ms;
     return fake_leave_err;
 }
+const struct lkl_host_leaver *lkl_host_leaver_stuck(void)
+{
+    static const struct lkl_host_leaver one = { .tid = 100, .state = 4, .alive = 1, .name = "fake-leaver" };
+
+    return &one;
+}
 static void fakes_reset(void)
 {
     fake_boot_err = fake_boot_dead = fake_boot_calls = fake_halt_err = fake_halt_calls = fake_halt_boot_calls = fake_teardown_calls = 0;
@@ -527,7 +533,7 @@ static void test_tables(void)
 #undef X
     printf("info: required=%u raw=%u adapted=%u refused=%u optional bound=%u null=%u\n", required, st.raw, st.adapted, st.refused, st.optional_bound, st.optional_null);
     CHECK_EQ(st.raw + st.adapted + st.refused, required);
-    CHECK_EQ(st.adapted, 37);       /* includes the fd-free sosend wrapper */
+    CHECK_EQ(st.adapted, 41);       /* includes the fd-free socket calls: sosend and the four of kimports v9 */
     /* kabi: proven values, hand-decided values with their documented reasons, ABSENT where the survey says absent */
     CHECK_EQ(abi.thread_td_proc, 8);
     CHECK_EQ(abi.proc_p_sysent, 0xa00);

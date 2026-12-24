@@ -13,6 +13,8 @@
 #include "lkl_dev.h"
 #include "window.h"
 #include "ps5_tables.h"
+#include "lkl_host_backend.h"
+#include "ps5_kmap.h"
 #include "lkl_keep.h"
 struct lkl_keep lkl_keep;
 #include "ps5_fw_golden.h"
@@ -37,6 +39,28 @@ static long long now_ns(void)
 }
 #include "core_host_mock.h"
 
+/* The core's own kernel page-table writer (ps5_kmap.c, tested by tests/core_host_ops_host.c), over the mock's memory: a frame's address is its offset in memfd. */
+int ps5_kmap_map(ps5_u64 kva, const ps5_u64 *pa, unsigned n)
+{
+    for (unsigned i = 0; i < n; i++)
+        if (mmap((void *)(uintptr_t)(kva + i * 4096ull), 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, memfd, (off_t)pa[i]) == MAP_FAILED)
+            return -1;
+    return 0;
+}
+ps5_u64 ps5_kmap_unmap(ps5_u64 kva, ps5_u64 bytes)
+{
+    mock_qremove(kva, (int)(bytes / 4096));
+    return bytes / 4096;
+}
+ps5_u64 ps5_kmap_unmap_lazy(ps5_u64 kva, ps5_u64 bytes) { return ps5_kmap_unmap(kva, bytes); }
+void ps5_kmap_flush(ps5_u64 kva, ps5_u64 bytes) { (void)kva; (void)bytes; }
+unsigned long long lkl_target_kmap_unmap_lazy(unsigned long long kva, unsigned long long bytes) { return ps5_kmap_unmap_lazy(kva, bytes); }
+void lkl_target_kmap_flush(unsigned long long kva, unsigned long long bytes) { ps5_kmap_flush(kva, bytes); }
+void ps5_kmap_stats_get(struct ps5_kmap_stats *out) { memset(out, 0, sizeof(*out)); }
+volatile ps5_u64 *ps5_kmap_pde(ps5_u64 kva) { (void)kva; return NULL; }                 /* 2 MiB leaves map donated RAM only: none here */
+int ps5_kmap_leaf2m(ps5_u64 kva, ps5_u64 pa) { (void)kva; (void)pa; return -1; }
+int ps5_kmap_leaf_restore(ps5_u64 kva, ps5_u64 saved, int (*pa_ok)(ps5_u64 pa)) { (void)kva; (void)saved; (void)pa_ok; return 1; }
+
 static int irq_calls[16];
 static pthread_mutex_t irq_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t irq_cv = PTHREAD_COND_INITIALIZER;
@@ -55,6 +79,13 @@ int lkl_trigger_irq(int irq)
 int lkl_get_free_irq(const char *name) { (void)name; return 7; }
 void lkl_put_irq(int n, const char *name) { (void)n; (void)name; }
 void ps5_exit_trace_step(unsigned step, int detail) { (void)step; (void)detail; }   /* the exit trace (core/target/ps5/ps5_exit.c, not linked): ps5_ram.c's teardown steps */
+/* ps5_tables.c binds these; none is part of this link, each has its own test (ps5_bthid, ps5_ds4, ps5_hostfs, ps5_hostview hosts). */
+void ps5_bthid_bind(const struct ps5_bases *b) { (void)b; }
+void ps5_ds4_bind(const struct ps5_bases *b) { (void)b; }
+void ps5_hostfs_bind(const struct ps5_bases *b) { (void)b; }
+void ps5_hostbe_bind(const struct ps5_bases *b) { (void)b; }
+const struct lkl_host_backend lkl_ps5_host_backend;
+int lkl_target_host_d0(unsigned int v[4]) { (void)v; return 0; }                    /* ps5_hostbe.c: the host's page counters, unknown here */
 static int wait_irq(int number, int before)
 {
     struct timespec deadline;
@@ -180,19 +211,13 @@ static void *server_feed(void *arg)
 }
 
 /* A server on the mock AF_UNIX namespace, not the host's socket(2).  It
- * processes the Wayland subset used by dev_gpu_wl and checks SCM_RIGHTS by
- * inspecting the same shared object's physical frames. */
+ * answers the Wayland requests dev_gpu_wl makes to connect and configure its window. */
 enum { WL_DISPLAY = 1, WL_REGISTRY, WL_COMPOSITOR, WL_SHM, WL_WM, WL_SURFACE,
-       WL_XDG, WL_TOPLEVEL, WL_POOL, WL_BUFFER, WL_CALLBACK };
+       WL_XDG, WL_TOPLEVEL, WL_CALLBACK };
 static struct wl_sim {
     int listener, fd, pending_fd, stop, kill, connections, errors;
-    int registry, configured, acked, pools, buffers, attaches, damages, commits, frames;
-    int pixel_checked;
-    int releases, callbacks;
-    uint32_t kind[512], surface, xdg, toplevel, pool_id, buffer[3], attached, cb;
-    uint32_t offset[3], width[3], height[3], stride[3], shown;
-    unsigned char *pool;
-    size_t pool_size;
+    int registry, configured, acked;
+    uint32_t kind[512], xdg, toplevel;
     unsigned char rx[65536];
     size_t n;
     pthread_t thread;
@@ -276,7 +301,6 @@ static void wl_request(uint32_t id, uint16_t op, const unsigned char *arg, size_
     case WL_COMPOSITOR:
         if (op != 0 || a >= 512) { wl.errors++; break; }
         wl.kind[a] = WL_SURFACE;
-        wl.surface = a;
         break;
     case WL_WM:
         if (op == 2 && a < 512) { wl.kind[a] = WL_XDG; wl.xdg = a; }
@@ -286,47 +310,10 @@ static void wl_request(uint32_t id, uint16_t op, const unsigned char *arg, size_
         else if (op == 4) wl.acked++;
         break;
     case WL_TOPLEVEL: break;
-    case WL_SHM:
-        if (op != 0 || n < 8 || a >= 512 || wl.pending_fd < 0) { wl.errors++; break; }
-        wl.pool_id = a;
-        wl.kind[a] = WL_POOL;
-        wl.pool = sk_shm_view(sk_srv_file(&sk_proc_srv2, wl.pending_fd), &wl.pool_size);
-        if (!wl.pool || wl.pool_size != wl_word(arg + 4)) wl.errors++;
-        wl.pools++;
-        (void)sk_srv_close(&sk_proc_srv2, wl.pending_fd);
-        wl.pending_fd = -1;
-        break;
-    case WL_POOL:
-        if (op == 0 && n >= 24) {
-            for (i = 0; i < 3 && wl.buffer[i] != 0; i++) {}
-            if (i == 3 || a >= 512) { wl.errors++; break; }
-            wl.buffer[i] = a;
-            wl.kind[a] = WL_BUFFER;
-            wl.offset[i] = wl_word(arg + 4);
-            wl.width[i] = wl_word(arg + 8);
-            wl.height[i] = wl_word(arg + 12);
-            wl.stride[i] = wl_word(arg + 16);
-            wl.buffers++;
-        } else if (op == 1) {
-            wl.kind[id] = 0;
-            if (wl.pool) sk_shm_unview(wl.pool, wl.pool_size);
-            wl.pool = NULL;
-            wl_event(1, 1, id);
-        }
-        break;
-    case WL_BUFFER:
-        if (op == 0) {
-            for (i = 0; i < 3; i++) if (wl.buffer[i] == id) wl.buffer[i] = 0;
-            wl.kind[id] = 0;
-            wl_event(1, 1, id);
-        }
-        break;
+    case WL_SHM: wl.errors++; break;            /* the presenter shows GPU images only: no pool, no upload */
     case WL_SURFACE:
-        if (op == 1) { wl.attached = a; wl.attaches++; }
-        if (op == 9) wl.damages++;
-        if (op == 3) { wl.cb = a; wl.kind[a] = WL_CALLBACK; wl.callbacks++; }
+        if (op == 1 || op == 9) wl.errors++;    /* nothing to show here: no attach, no damage */
         if (op == 6) {
-            wl.commits++;
             if (!wl.configured && wl.toplevel != 0) {
                 wl.configured = 1;
                 packet_begin(&p, wl.toplevel, 0);
@@ -335,34 +322,6 @@ static void wl_request(uint32_t id, uint16_t op, const unsigned char *arg, size_
                 packet_word(&p, 0);
                 if (packet_send(&p) != 0) wl.errors++;
                 wl_event(wl.xdg, 0, 101);
-            } else if (wl.attached) {
-                unsigned slot;
-                for (slot = 0; slot < 3 && wl.buffer[slot] != wl.attached; slot++) {}
-                if (slot == 3 || !wl.pool || (size_t)wl.offset[slot] + wl.stride[slot] * wl.height[slot] > wl.pool_size)
-                    wl.errors++;
-                else {
-                    size_t byte;
-                    if (wl.width[slot] != 64 || wl.height[slot] != 64 || wl.stride[slot] != 256) wl.errors++;
-                    else {
-                        for (byte = 0; byte < 64u * 64u * 4u; byte++)
-                            if (wl.pool[wl.offset[slot] + byte] != (unsigned char)(byte * 13u + (byte >> 6))) break;
-                        if (byte != 64u * 64u * 4u) wl.errors++;
-                        else wl.pixel_checked++;
-                    }
-                }
-                if (wl.shown && wl.shown != wl.attached) {
-                    packet_begin(&p, wl.shown, 0);
-                    if (packet_send(&p) != 0) wl.errors++;
-                    wl.releases++;
-                }
-                wl.shown = wl.attached;
-                wl.frames++;
-                if (wl.cb) {
-                    wl_event(wl.cb, 0, (uint32_t)wl.frames);
-                    wl_event(1, 1, wl.cb);
-                    wl.kind[wl.cb] = 0;
-                    wl.cb = 0;
-                }
             }
         }
         break;
@@ -372,16 +331,12 @@ static void wl_request(uint32_t id, uint16_t op, const unsigned char *arg, size_
 }
 static void wl_reset(void)
 {
-    if (wl.pool) sk_shm_unview(wl.pool, wl.pool_size);
     if (wl.pending_fd >= 0) (void)sk_srv_close(&sk_proc_srv2, wl.pending_fd);
     memset(wl.kind, 0, sizeof(wl.kind));
     wl.kind[1] = WL_DISPLAY;
-    wl.pool = NULL;
-    wl.pool_size = 0;
     wl.pending_fd = -1;
     wl.n = 0;
-    wl.surface = wl.xdg = wl.toplevel = wl.pool_id = wl.attached = wl.cb = wl.shown = 0;
-    memset(wl.buffer, 0, sizeof(wl.buffer));
+    wl.xdg = wl.toplevel = 0;
     wl.configured = 0;
 }
 static void *wl_server(void *unused)
@@ -527,7 +482,8 @@ static uint32_t gpu_command(const void *command, unsigned size, const void *extr
     memcpy(&response, guest.resp, 4);
     return response;
 }
-static int gpu_prepare_pixels(void)
+/* A 2D framebuffer with guest memory behind it, bound to the scanout with no renderer to export it: made, but refused as a scanout (it would have to be copied). */
+static int gpu_dumb_refused(void)
 {
     struct { struct gpu_head h; uint32_t id, format, w, height; } create = { .h = { .type = 0x101 },
                                                                               .id = 37, .format = 2, .w = 64, .height = 64 };
@@ -535,18 +491,15 @@ static int gpu_prepare_pixels(void)
     struct { uint64_t addr; uint32_t len, pad; } backing = { (uint64_t)(uintptr_t)guest.pixels, 64 * 64 * 4, 0 };
     struct { struct gpu_head h; struct gpu_rect r; uint32_t scanout, id; } set = {
         .h = { .type = 0x103 }, .r = { 0, 0, 64, 64 }, .scanout = 0, .id = 37 };
-    unsigned i;
-    for (i = 0; i < 64 * 64 * 4; i++) guest.pixels[i] = (unsigned char)(i * 13u + (i >> 6));
-    if (gpu_command(&create, sizeof(create), NULL, 0) != 0x1100 ||
-        gpu_command(&attach, sizeof(attach), &backing, sizeof(backing)) != 0x1100 ||
-        gpu_command(&set, sizeof(set), NULL, 0) != 0x1100) return -1;
+    uint32_t r[3];
+    r[0] = gpu_command(&create, sizeof(create), NULL, 0);
+    r[1] = gpu_command(&attach, sizeof(attach), &backing, sizeof(backing));
+    r[2] = gpu_command(&set, sizeof(set), NULL, 0);
+    if (r[0] != 0x1100 || r[1] != 0x1100 || r[2] != 0x1200) {
+        fprintf(stderr, "PRESENTER create=%x attach=%x set=%x\n", r[0], r[1], r[2]);
+        return -1;
+    }
     return 0;
-}
-static uint32_t gpu_flush(void)
-{
-    struct { struct gpu_head h; struct gpu_rect r; uint32_t id, pad; } flush = {
-        .h = { .type = 0x104 }, .r = { 0, 0, 64, 64 }, .id = 37 };
-    return gpu_command(&flush, sizeof(flush), NULL, 0);
 }
 
 
@@ -821,20 +774,11 @@ int main(void)
     e = gpu_guest_init();
     if (e != 0) fprintf(stderr, "PRESENTER gpu_guest_init=%d\n", e);
     REQUIRE(e == 0);
-    REQUIRE(gpu_prepare_pixels() == 0);
-    REQUIRE(gpu_flush() == 0x1100);
-    REQUIRE(wl_wait(&wl.frames, 1, 4000));
-    REQUIRE(wl_wait(&wl.pixel_checked, 1, 4000));
-    REQUIRE(wl.attaches >= 1 && wl.damages >= 1 && wl.callbacks >= 1);
-    REQUIRE(gpu_flush() == 0x1100);
-    REQUIRE(wl_wait(&wl.frames, 2, 4000));
-    REQUIRE(wl.releases >= 1 && wl.errors == 0);
+    REQUIRE(gpu_dumb_refused() == 0);
     __atomic_store_n(&wl.kill, 1, __ATOMIC_RELEASE);
     REQUIRE(wl_wait(&wl.connections, 2, 7000));
     REQUIRE(wl_wait(&wl.acked, 2, 4000));
-    REQUIRE(gpu_flush() == 0x1100);
-    REQUIRE(wl_wait(&wl.frames, 3, 4000));
-    REQUIRE(wl.pixel_checked >= 3 && wl.errors == 0);
+    REQUIRE(wl.errors == 0);
     printf("PASS PRESENTER\n"); fflush(stdout);
 
     stage = "LEAKS";

@@ -57,6 +57,11 @@ static int kernel_copyout(uint64_t a, void *d, size_t n)
   memcpy(d, (const uint8_t *)entries + (a - base), n);
   return 0;
 }
+static int p3phase(int client, const char *what, uint64_t a, uint64_t b)      /* the loader's progress line; nonzero = the client is gone */
+{
+  (void)client; (void)what; (void)a; (void)b;
+  return 0;
+}
 static int rd(void *ctx, uint64_t a, void *d, size_t n)
 {
   (void)ctx;
@@ -142,12 +147,17 @@ static void init_journal(const phase3_blob_view_t *v)
     entries[i].final = loader_segment_final_leaf(v, i, original & ~(NX | FW1060_PAGE_XOTEXT));
   }
 }
+static const phase2_router_global_t router = {
+  .code_size = (uint64_t)PAGES * 0x1000,
+  .state_address = 0xffffffffb0000000ULL - PHASE3_JOURNAL_OFFSET,
+  .state_size = PHASE3_JOURNAL_OFFSET + offsetof(phase3_code_journal_t, entries) + sizeof(entries),
+};
 static void transition(reinit_prod_t *rp, phase3_blob_view_t *v, uint64_t old, uint64_t next, int finalized)
 {
   reinit_ops_t ops = {.read = rd, .write = wr};
   unsigned expect = finalized ? PAGES - 1 : (unsigned)((old > next ? old - next : next - old) / 0x1000);
   rp->blob = v;
-  assert(rp_collect_role_changes(rp, finalized) == 0);
+  assert(rp_collect_role_changes(rp, &router, finalized) == 0);
   assert(rp->role_count == expect);
   assert(!reinit_retarget_journal(&ops, journal_address + offsetof(phase3_code_journal_t, entries),
                                   rp->journal_pages, v, loader_segment_final_leaf, loader_segment_page_is_zero));
@@ -194,7 +204,7 @@ int main(void)
   for (unsigned pass = 0; pass != 2; ++pass) {
     reinit_ops_t ops = {.read = rd, .write = wr};
     rp.blob = pass ? &ro : &a;
-    assert(!rp_collect_role_changes(&rp, 0));
+    assert(!rp_collect_role_changes(&rp, &router, 0));
     assert(rp.role_count == (0x4000000ULL - m13) / 0x1000);
     assert(!reinit_retarget_journal(&ops, journal_address + offsetof(phase3_code_journal_t, entries),
                                     rp.journal_pages, rp.blob, loader_segment_final_leaf,

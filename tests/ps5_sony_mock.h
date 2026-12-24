@@ -19,6 +19,7 @@
 #define PS5_SONY_MOCK_H
 
 #define _GNU_SOURCE
+#include <limits.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -363,7 +364,7 @@ static void *sk_m_get2(int size, int how, short type, int flags)
 {
     struct sk_mbuf *m;
 
-    SK_VIOL_IF(how != 2);                                     /* M_WAITOK: the Sony sendit and the core pass 2 */
+    SK_VIOL_IF(how != 2 && how != 0x401);                     /* M_WAITOK (the Sony sendit); the core asks with M_NOWAIT | M_USE_RESERVE */
     SK_VIOL_IF(type != 14);                                   /* MT_CONTROL */
     SK_VIOL_IF(flags != 0);
     if (size <= 0 || size > (int)sizeof(m->buf))
@@ -383,6 +384,22 @@ static void sk_m_freem(void *mv)
         free(m);
         __atomic_sub_fetch(&sk_mbufs_live, 1, __ATOMIC_RELAXED);
     }
+}
+
+/* m_uiotombuf(uio, how, len, align, flags): the core builds each send's chain itself.  One mbuf holds the whole chain; m_pkthdr.len is `len` here. */
+struct sk_chain { sk_u64 next; long len; unsigned char *data; };
+static long sk_gather(void *uio, long limit, unsigned char **out);
+static void *sk_m_uiotombuf(void *uio, int how, int len, int align, int flags)
+{
+    struct sk_chain *m;
+
+    SK_VIOL_IF((how & 0x2) != 0 || (how & 0x1) == 0);         /* never M_WAITOK */
+    SK_VIOL_IF(flags != 0x2);                                 /* M_PKTHDR */
+    SK_VIOL_IF(len < 0 || (align != 0 && align != 0x60));
+    m = calloc(1, sizeof(*m));
+    m->len = sk_gather(uio, len, &m->data);
+    __atomic_add_fetch(&sk_mbufs_live, 1, __ATOMIC_RELAXED);
+    return m;
 }
 
 /* ---------------------------------------------------------------------------------------------------------------------------------------------------- sockets */
@@ -433,6 +450,9 @@ static struct sk_so *sk_so_new(void)
     so->rcv_cap = so->snd_cap = 8192;                           /* net.local.stream.recvspace / sendspace */
     P64(so, 0x18) = (sk_u64)(uintptr_t)so;                      /* so_pcb: any non-NULL pointer (the unp) */
     P64(so, 0x28) = (sk_u64)(uintptr_t)&sk_proto_stream;
+    P32(so, 0x29c) = 8192;                                      /* so_snd: sb_hiwat, sb_mbmax, sb_lowat */
+    P32(so, 0x2ac) = 8192 * 8;
+    P32(so, 0x2b4) = 2048;
     so->created_ms = sk_now_ms();
     __atomic_add_fetch(&sk_socks_live, 1, __ATOMIC_RELAXED);
     return so;
@@ -591,7 +611,19 @@ static size_t sk_uio_total(void *uio)
 }
 
 /* ---- send (G held): data + optional rights to the peer.  Returns bytes accepted (>= 0) or -errno. ---- */
-static long sk_so_send(struct sk_so *so, const unsigned char *buf, size_t len, struct sk_file **files, int nfiles, int dontwait)
+/* The sender's so_snd counters, which the core's send reads for a chain's length: what the peer still holds, against its receive buffer. */
+static void sk_snd_sync(struct sk_so *receiver)
+{
+    struct sk_so *so = receiver->peer;
+
+    if (so == NULL)
+        return;
+    P32(so, 0x298) = P32(so, 0x2a0) = (sk_u32)receiver->rq_bytes;               /* sb_ccc, sb_mbcnt */
+    P32(so, 0x29c) = (sk_u32)receiver->rcv_cap;                                 /* sb_hiwat */
+    P32(so, 0x2ac) = (sk_u32)receiver->rcv_cap * 8;                             /* sb_mbmax */
+}
+/* whole: a chain the caller built is queued whole once there is any room. */
+static long sk_so_send(struct sk_so *so, const unsigned char *buf, size_t len, struct sk_file **files, int nfiles, int dontwait, int whole)
 {
     struct sk_so *p;
     long long deadline;
@@ -620,7 +652,7 @@ static long sk_so_send(struct sk_so *so, const unsigned char *buf, size_t len, s
             return -SKE_AGAIN;
     }
     n = len < space ? len : space;
-    if (nfiles != 0 && n < len && n != 0)
+    if ((whole || nfiles != 0) && n < len && n != 0)
         n = len;                                               /* rights ride with their record: the record goes whole */
     if (nfiles != 0 || p->rq_tail == NULL || p->rq_tail->nfiles != 0 || 1) {
         /* a message with rights starts a new record; plain data merges into the last record when it has no rights yet to deliver */
@@ -647,6 +679,7 @@ static long sk_so_send(struct sk_so *so, const unsigned char *buf, size_t len, s
         p->rq_tail = r;
     }
     p->rq_bytes += n;
+    sk_snd_sync(p);
     so->bytes_out += n;
     p->bytes_in += n;
     sk_wq_add(p, 1);
@@ -694,6 +727,7 @@ static long sk_so_recv(struct sk_so *so, unsigned char *out, size_t cap, struct 
     memcpy(out, r->buf + r->off, n);
     r->off += n;
     so->rq_bytes -= n;
+    sk_snd_sync(so);
     if (r->off == r->len) {
         so->rq_head = r->next;
         if (so->rq_head == NULL)
@@ -1583,21 +1617,31 @@ static int sk_r_soshutdown(void *sov, int how)
     return 0;
 }
 
-static long sk_gather(void *uio, unsigned char **out)
+static long sk_gather(void *uio, long limit, unsigned char **out)
 {
-    const struct sk_iov *iov = (const struct sk_iov *)(uintptr_t)P64(uio, 0);
+    struct sk_iov *iov = (struct sk_iov *)(uintptr_t)P64(uio, 0);
     int n = (int)P64(uio, 8), i;
     size_t total = (size_t)P64(uio, 0x18), pos = 0;
     unsigned char *b;
 
     SK_VIOL_IF(P32(uio, 0x20) != 1);                            /* UIO_SYSSPACE: a kernel thread has no user buffers */
+    SK_VIOL_IF(P32(uio, 0x24) != 1);                            /* uio_rw = UIO_WRITE */
+    if (total > (size_t)limit)
+        total = (size_t)limit;
     b = malloc(total + 1);
-    for (i = 0; i < n && pos < total; i++) {
+    for (i = 0; i < n && pos < total; i++) {                    /* uiomove: the uio and its iovecs move past what was taken */
         size_t k = iov[i].len < total - pos ? iov[i].len : total - pos;
 
         memcpy(b + pos, iov[i].base, k);
         pos += k;
+        iov[i].base = (char *)iov[i].base + k;
+        iov[i].len -= k;
+        if (iov[i].len == 0) {
+            P64(uio, 0) = (sk_u64)(uintptr_t)&iov[i + 1];
+            P64(uio, 8) -= 1;
+        }
     }
+    P64(uio, 0x18) -= (sk_u64)pos;
     *out = b;
     return (long)pos;
 }
@@ -1610,10 +1654,14 @@ static int sk_r_sosend(void *sov, void *to, void *uio, void *top, void *control,
     int nfiles = 0, e = 0, first = 1;
     int dontwait = (flags & 0x80) != 0;
 
-    SK_VIOL_IF(to != NULL || top != NULL);
-    SK_VIOL_IF(P32(uio, 0x24) != 1);                            /* uio_rw = UIO_WRITE */
-    SK_VIOL_IF(P64(uio, 0x28) != (sk_u64)(uintptr_t)td);
-    total = sk_gather(uio, &buf);
+    struct sk_chain *chain = top;
+
+    /* the core hands over a chain it built (sosend's own allocation may sleep): never a uio */
+    SK_VIOL_IF(to != NULL || top == NULL || uio != NULL || td != sk_curthread());
+    buf = chain->data;
+    total = chain->len;
+    free(chain);
+    __atomic_sub_fetch(&sk_mbufs_live, 1, __ATOMIC_RELAXED);
     SK_LOCK();
     if (control != NULL) {
         e = sk_internalize(sk_proc_of(td), control, &files, &nfiles);
@@ -1625,7 +1673,7 @@ static int sk_r_sosend(void *sov, void *to, void *uio, void *top, void *control,
         }
     }
     while (sent < total || (total == 0 && first && nfiles != 0)) {
-        long n = sk_so_send(so, buf + sent, (size_t)(total - sent), first ? files : NULL, first ? nfiles : 0, dontwait);
+        long n = sk_so_send(so, buf + sent, (size_t)(total - sent), first ? files : NULL, first ? nfiles : 0, dontwait, 1);
 
         if (n < 0) {
             e = (int)-n;
@@ -1649,7 +1697,6 @@ static int sk_r_sosend(void *sov, void *to, void *uio, void *top, void *control,
             sk_fdrop_locked(files[i]);
         free(files);
     }
-    P64(uio, 0x18) = (sk_u64)(total - sent);
     SK_UNLOCK();
     if (control != NULL)
         sk_m_freem(control);
@@ -1796,6 +1843,7 @@ static int sk_r_dofileread(void *td, int fd, void *fp, void *uio, long long off,
 static int sk_r_dofilewrite(void *td, int fd, void *fp, void *uio, long long off, int flags)
 {
     struct sk_file *f = fp;
+    struct sk_chain *chain;
     int e;
     size_t resid = (size_t)P64(uio, 0x18);
 
@@ -1805,7 +1853,12 @@ static int sk_r_dofilewrite(void *td, int fd, void *fp, void *uio, long long off
     P64(uio, 0x28) = (sk_u64)(uintptr_t)td;
     if (F_TYPE(f) != SK_DTYPE_UNIX && F_TYPE(f) != SK_DTYPE_SOCKET)
         return SKE_OPNOTSUPP;
-    e = sk_r_sosend((void *)(uintptr_t)F_DATA(f), NULL, uio, NULL, NULL, 0, td);
+    chain = calloc(1, sizeof(*chain));
+    chain->len = sk_gather(uio, LONG_MAX, &chain->data);
+    __atomic_add_fetch(&sk_mbufs_live, 1, __ATOMIC_RELAXED);
+    e = sk_r_sosend((void *)(uintptr_t)F_DATA(f), NULL, NULL, chain, NULL, 0, td);
+    if (e != 0)
+        P64(uio, 0x18) = resid;
     if (e == SKE_PIPE && !(SO_OPTIONS((void *)(uintptr_t)F_DATA(f)) & 0x800))
         __atomic_add_fetch(&sk_sigpipes, 1, __ATOMIC_RELAXED);
     if (e == 0)
@@ -1987,7 +2040,7 @@ static void *sk_r_page_grab(void *op, sk_u64 idx, int flags)
     struct sk_page *m;
 
     SK_VIOL_IF(!sk_lw_held(o->hdr + 0x18));
-    SK_VIOL_IF(flags != 0);
+    SK_VIOL_IF(flags != 0 && flags != 0x8000);                  /* VM_ALLOC_NOWAIT: NULL instead of vm_wait */
     SK_VIOL_IF(SHM_KMAP(sk_shmfd_of_obj(o)) < 1);               /* the shrink is already blocked while pages are taken */
     SK_LOCK();
     m = sk_obj_page(o, idx, 1);
@@ -2370,6 +2423,15 @@ static void sk_r_nanotime(void *out)
     P64(out, 8) = (sk_u64)now.tv_nsec;
 }
 
+/* The priority hook (ps5_pri.c kthread_demote) lowers each core kthread as it starts, on the thread itself: the thread lock has nobody to exclude here. */
+static void sk_r_thread_lock(void *td, int opts, const char *file, int line) { (void)opts; (void)file; (void)line; SK_VIOL_IF(td != sk_curthread()); }
+static void sk_r_mtx_unlock_spin(void *lockword, int opts, const char *file, int line) { (void)lockword; (void)opts; (void)file; (void)line; }
+static void sk_r_sched_prio(void *td, unsigned prio)
+{
+    SK_VIOL_IF(td != sk_curthread());
+    P16(td, 0x3c2) = P16(td, 0x3c4) = (unsigned short)prio;     /* td_base_pri, td_priority */
+}
+
 /* ---------------------------------------------------------------------------------------------------------------------------------------------------- registration */
 struct sk_entry { sk_u64 off; void *fn; const char *name; };
 static const struct sk_entry sk_entries[] = {
@@ -2404,12 +2466,16 @@ static const struct sk_entry sk_entries[] = {
     { 0x5877a0, sk_r_tdsignal, "tdsignal" },
     { 0x4eec40, sk_r_mtx_lock, "mtx_lock" },
     { 0x4ef1d0, sk_r_mtx_unlock, "mtx_unlock" },
+    { 0x4efaf0, sk_r_thread_lock, "thread_lock_flags" },
+    { 0x4ef760, sk_r_mtx_unlock_spin, "mtx_unlock_spin_flags" },
+    { 0x6d0610, sk_r_sched_prio, "sched_prio" },
     { 0xc02780, sk_r_wakeup, "wakeup" },
     { 0xacd080, sk_r_nanotime, "nanotime" },
     { 0xaccdb0, sk_r_nanouptime, "nanouptime" },
     { 0x534cc0, sk_r_soupcall_clear, "soupcall_clear" },
     { 0x4689c0, sk_m_freem, "m_freem" },
     { 0x4683d0, sk_m_get2, "m_get2" },
+    { 0xa1be00, sk_m_uiotombuf, "m_uiotombuf" },
     { 0x3089c0, sk_r_cap_rights_init, "cap_rights_init_" },
     { 0x514330, sk_r_ftruncate, "kern_ftruncate" },
     { 0x818ea0, sk_r_shm_open_body, "shm_open_body" },
@@ -2575,7 +2641,7 @@ static int sk_srv_send(struct sk_proc *p, int fd, const void *data, size_t len, 
         }
     }
     while (sent < len || (len == 0 && first)) {
-        long n = sk_so_send((struct sk_so *)(uintptr_t)F_DATA(f), (const unsigned char *)data + sent, len - sent, first ? files : NULL, first ? nfds : 0, 1);
+        long n = sk_so_send((struct sk_so *)(uintptr_t)F_DATA(f), (const unsigned char *)data + sent, len - sent, first ? files : NULL, first ? nfds : 0, 1, 0);
 
         if (n == -SKE_AGAIN) {
             if (sk_now_ms() >= deadline)
