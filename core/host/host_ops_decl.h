@@ -47,6 +47,7 @@ void *host_op_mem_alloc(unsigned long size);
 void host_op_mem_free(void *p);
 unsigned long long host_op_time(void);
 unsigned long long host_op_wall_time(void);
+void host_op_set_wall_time(unsigned long long ns);
 int host_op_random_bytes(void *buf, unsigned long len);
 unsigned long host_op_dirty_cap(unsigned long bytes);
 unsigned int host_op_xstate_size(void);

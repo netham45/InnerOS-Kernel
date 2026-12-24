@@ -342,6 +342,15 @@ void lkl_target_host_d0_wake(void)
             (const void *)(unsigned long)(hb_text + ps5_fw(PS5_FW_PS5_DATA_VM_COUNTERS) + ps5_fw(PS5_FW_PS5_OFF_VM_COUNTERS_FREE)));
 }
 
+/* Sony's store of the external network clock (clock ids 16 and 19): what its clock_settime(16) calls after the privilege check.  It takes the network clock's lock and
+ * writes the offset from the RTC to the registry; it sends no event and starts no synchronisation. */
+int lkl_target_network_clock_set(const long long ts[2])
+{
+    if (hb_text == 0 || !ps5_fw_has(PS5_FW_PS5_FUNC_NETWORK_CLOCK_SET))
+        return -1;
+    return ((int (*)(int, const long long *))(unsigned long)(hb_text + ps5_fw(PS5_FW_PS5_FUNC_NETWORK_CLOCK_SET)))(0 /* external network */, ts);
+}
+
 /* The word that bounds BFS's list of files holding block maps (dev_blk_file.c raises it while a disk exists). */
 volatile int *lkl_target_bfs_map_limit(void)
 {

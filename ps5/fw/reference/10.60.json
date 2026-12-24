@@ -876,6 +876,7 @@
     "ps5.func.ldt_alloc": "0x4b9390",
     "ps5.func.ldt_store": "0x4b9620",
     "ps5.func.mtx_trylock_flags": "0x4ef8e0",
+    "ps5.func.network_clock_set": "0x978d90",
     "ps5.func.page_zero": "0x8ece20",
     "ps5.func.pasid_unbind": "0x5201f0",
     "ps5.func.pmap_change_attr": "0x8e2940",

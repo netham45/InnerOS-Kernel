@@ -8,6 +8,10 @@
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/sched/clock.h>
+#include <linux/irq_work.h>
+#include <linux/pvclock_gtod.h>
+#include <linux/timekeeping.h>
+#include <linux/workqueue.h>
 #include <linux/smp.h>
 #include <linux/delay.h>
 #include <asm/host_ops.h>
@@ -242,6 +246,59 @@ void read_persistent_clock64(struct timespec64 *ts)
 	*ts = ns_to_timespec64(lkl_ops->wall_time ? lkl_ops->wall_time() :
 			       lkl_ops->time());
 }
+
+/*
+ * The guest's clock is written back to the host's (host_ops set_wall_time):
+ * the boot value came from the host, so nothing is written until userspace has
+ * synchronised the clock.  The first synchronisation and the ~11 minute
+ * updates after it arrive through the NTP code's persistent-clock hook (which
+ * is how a slow slew is followed); a step set by hand marks the clock
+ * unsynchronised and never reaches that hook, so the timekeeper's notifier reports
+ * it.  One work item does every write, so a step seen by both is one write.
+ */
+static bool host_clock_synced;
+
+static void host_clock_write(struct work_struct *work)
+{
+	lkl_ops->set_wall_time(ktime_get_real_ns());
+}
+static DECLARE_WORK(host_clock_work, host_clock_write);
+
+/* The notifier runs inside the timekeeper's write section: no queueing there. */
+static void host_clock_kick(struct irq_work *work)
+{
+	schedule_work(&host_clock_work);
+}
+static DEFINE_IRQ_WORK(host_clock_irq_work, host_clock_kick);
+
+static int host_clock_changed(struct notifier_block *nb, unsigned long was_set,
+			      void *tk)
+{
+	if (was_set && READ_ONCE(host_clock_synced))
+		irq_work_queue(&host_clock_irq_work);
+	return NOTIFY_OK;
+}
+static struct notifier_block host_clock_notifier = {
+	.notifier_call = host_clock_changed,
+};
+
+/* Called by the NTP code only while the clock is synchronised. */
+int update_persistent_clock64(struct timespec64 now)
+{
+	if (!lkl_ops->set_wall_time)
+		return -ENODEV;
+	WRITE_ONCE(host_clock_synced, true);
+	schedule_work(&host_clock_work);
+	return 0;
+}
+
+static int __init host_clock_init(void)
+{
+	if (lkl_ops->set_wall_time)
+		pvclock_gtod_register_notifier(&host_clock_notifier);
+	return 0;
+}
+late_initcall(host_clock_init);
 
 /*
  * Scheduler clock - returns current time in nanosec units.

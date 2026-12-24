@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "area": "netclock",
+  "records": [
+    {
+      "id": "ps5.func.network_clock_set",
+      "kind": "func",
+      "space": "text",
+      "value": "0x978d90",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_hostbe.c",
+          "line": 351,
+          "symbol": "lkl_target_network_clock_set"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "int (int type, const struct timespec *): Sony's network clock store, what clock_settime(16/17) calls after priv_check(PRIV_CLOCK_SETTIME); type 0 = external network (ids 16 and 19).",
+      "optional": "setting the console's network clock"
+    }
+  ]
+}

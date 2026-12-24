@@ -598,6 +598,15 @@ struct lkl_host_operations {
 	unsigned long long (*wall_time)(void);
 
 	/*
+	 * Optional: the guest's CLOCK_REALTIME, nanoseconds since the epoch,
+	 * to keep the host's clock by.  Called from a guest kernel thread once
+	 * userspace has synchronised the clock (NTP), about every 11 minutes
+	 * from then on, and after each later time step.  The host decides
+	 * whether the difference is worth a write.
+	 */
+	void (*set_wall_time)(unsigned long long ns);
+
+	/*
 	 * Optional: fill @buf with @len (<= 256) bytes from the host's CSPRNG;
 	 * returns 0, or nonzero if it could not.  Called once from setup_arch()
 	 * to seed the guest's crng (add_bootloader_randomness, which credits the

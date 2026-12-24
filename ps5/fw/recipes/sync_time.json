@@ -1376,6 +1376,42 @@
     {"id": "ps5.data.sched_runq_lock", "deps": ["ps5.func.sched_resched"], "trunk": [{"op": "ref", "id": "ps5.func.sched_resched"}, {"op": "pattern", "scope": {"in": "func", "of": "$", "len": 512}, "bytes": "48 8d 3d [rel32:lock] 31 f6 31 d2 31 c9 e8 ?? ?? ?? ?? c7 45 cc 00 00 00 00", "take": "lock"}], "alternates": [], "validators": [{"v": "in_data"}], "why": "sched_resched takes the run queue's spin lock: lea rdi,[rip+lock word]; three zero arguments; call; then it clears the admission flag local (mov dword [rbp-0x34],0), which tells this lea apart from the one before the unlock."},
     {"id": "ps5.data.sched_ipi_stats_flag", "deps": ["ps5.func.sched_resched"], "trunk": [{"op": "ref", "id": "ps5.func.sched_resched"}, {"op": "pattern", "scope": {"in": "func", "of": "$", "len": 512}, "bytes": "83 3d [rel32:flag@1] 00 4c 63 f0 0f 85 ?? ?? ?? ??", "take": "flag"}], "alternates": [], "validators": [{"v": "in_data"}], "why": "sched_resched tests this global right after sign-extending the CPU id (cmp dword [rip+x],0; movsxd r14,eax; jne)."},
     {"id": "ps5.func.mtx_trylock_flags", "deps": [], "trunk": [{"op": "pattern", "scope": {"in": "text"}, "bytes": "55 48 89 e5 41 57 41 56 41 54 53 49 89 ff 65 48 8b 3c 25 00 00 00 00 66 83 bf 14 01 00 00 00 bb 01 00 00 00 0f 85 ?? ?? ?? ?? 83 bf 38 01 00 00 00 0f 85 ?? ?? ?? ?? 66 ff 87 0a 01 00 00 49 8b 07 48 83 e0 f8 48 39 f8", "take": "start"}], "alternates": [{"added_for": "13.60", "why": "13.60 branches to the recursion path with a short jump.", "steps": [{"op": "pattern", "scope": {"in": "text"}, "bytes": "55 48 89 e5 41 57 41 56 41 54 53 49 89 ff 65 48 8b 3c 25 00 00 00 00 66 83 bf 14 01 00 00 00 bb 01 00 00 00 75 ?? 83 bf 38 01 00 00 00 0f 85 ?? ?? ?? ?? 66 ff 87 0a 01 00 00 49 8b 07 48 83 e0 f8 48 39 f8", "take": "start"}]}], "validators": [{"v": "func_start"}], "why": "_mtx_trylock_flags_: the kernel's own non-blocking acquire of a sleep mutex."},
-    {"id": "ps5.data.hid_bt_mtx_word", "deps": ["ps5.func.hid_bt_lock", "h.sony_misc.hid_bt_lock_call", "h.sony_misc.hid_bt_unlock_word"], "trunk": [{"op": "pattern", "scope": {"in": "range", "from": "ps5.func.hid_bt_lock", "len": 24}, "bytes": "55 48 89 e5 48 8d 3d [rel32:w] 31 f6 31 d2 31 c9 e8", "take": "w"}], "alternates": [], "validators": [{"v": "in_data"}, {"v": "agree", "id": "h.sony_misc.hid_bt_unlock_word"}], "why": "The mutex word Sony's HID lock wrapper passes to mtx_lock."}
-  ]
+    {"id": "ps5.data.hid_bt_mtx_word", "deps": ["ps5.func.hid_bt_lock", "h.sony_misc.hid_bt_lock_call", "h.sony_misc.hid_bt_unlock_word"], "trunk": [{"op": "pattern", "scope": {"in": "range", "from": "ps5.func.hid_bt_lock", "len": 24}, "bytes": "55 48 89 e5 48 8d 3d [rel32:w] 31 f6 31 d2 31 c9 e8", "take": "w"}], "alternates": [], "validators": [{"v": "in_data"}, {"v": "agree", "id": "h.sony_misc.hid_bt_unlock_word"}], "why": "The mutex word Sony's HID lock wrapper passes to mtx_lock."},
+  {
+   "id": "ps5.func.network_clock_set",
+   "deps": [],
+   "trunk": [
+    {
+     "op": "pattern",
+     "scope": {
+      "in": "text"
+     },
+     "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 38 4c 8d 25 ?? ?? ?? ?? bb 16 00 00 00 49 8b 04 24 48 89 45 d0 83 ff 02 0f 8f ?? ?? ?? ?? 41 89 fe",
+     "take": "start"
+    }
+   ],
+   "alternates": [
+    {
+     "added_for": "13.60",
+     "why": "13.60 keeps the error status in r14d and the clock type in ebx, the other way round.",
+     "steps": [
+      {
+       "op": "pattern",
+       "scope": {
+        "in": "text"
+       },
+       "bytes": "55 48 89 e5 41 57 41 56 41 55 41 54 53 48 83 ec 38 4c 8d 25 ?? ?? ?? ?? 41 be 16 00 00 00 49 8b 04 24 48 89 45 d0 83 ff 02 0f 8f ?? ?? ?? ?? 89 fb",
+       "take": "start"
+      }
+     ]
+    }
+   ],
+   "validators": [
+    {
+     "v": "func_start"
+    }
+   ],
+   "why": "The network clock setter: its frame, the EINVAL preload and the signed test of the clock type against 2. The sibling that clears an offset has a smaller frame."
+  }
+ ]
 }

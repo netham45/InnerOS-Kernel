@@ -596,13 +596,45 @@ host_op_time(void)
 
 /* The host's wall clock: the guest's boot wall time (read_persistent_clock64).  The guest's own clock is monotonic from there.
  *
- * The PS5 kernel's CLOCK_REALTIME (nanotime) is NOT the real time: on the console this runs on it is 48 min 21 s fast, the same at every boot, and the dashboard shows the
- * right time.  Sony's kern_clock_gettime (kernel_1060.bin 0x6d5e60) takes clock ids 0..21: 0 and 9 call nanotime, 16..19 are Sony's CLOCK_EXT_NETWORK / DEBUG_NETWORK /
- * AD_NETWORK / RAW_NETWORK, answered by 0x978f40(type, ts): the network clock the shell keeps in step (a stored base + nanouptime).  Id 19 has no permission check.  The
- * guest takes that clock when the kernel answers it with a calendar date; any error (an old kernel, stock FreeBSD where 19 is invalid) or a nonsense value falls back to nanotime.
- * [INFERENCE] that id 19 is the corrected UTC: read from the disassembly, not yet seen on a console (the first boot logs both values). */
+ * The PS5 kernel's CLOCK_REALTIME (nanotime) is NOT the real time on every console (the one this runs on is 48 min fast).  Sony's kern_clock_gettime (kernel_1060.bin 0x6d5e60)
+ * takes clock ids 0..21: 0 and 9 call nanotime, 16..19 are Sony's CLOCK_EXT_NETWORK / DEBUG_NETWORK / AD_NETWORK / RAW_NETWORK, answered by 0x978f40(type, ts): a stored offset
+ * from the RTC + nanouptime, error 5 while nothing has set it.  Id 19 reads the external network clock with no permission check.  The guest takes that clock when the kernel
+ * answers it with a calendar date; any error (never set, stock FreeBSD where 19 is invalid) or a nonsense value falls back to nanotime. */
 #define HOST_CLOCK_NETWORK 19
 #define HOST_WALL_MIN_SEC 1577836800ll          /* 2020-01-01: a calendar date, not an uptime or a zeroed base */
+#define HOST_WALL_SET_MIN_SEC 1704067200ll      /* 2024-01-01: an older guest clock is never written to the console */
+
+extern int lkl_target_network_clock_set(const long long ts[2]) __attribute__((weak));
+
+static int
+host_net_clock(struct host_timespec *net)
+{
+    return HK(kern_clock_gettime) &&
+           HK(kern_clock_gettime)(host_curthread(), HOST_CLOCK_NETWORK, net) == 0 &&
+           net->tv_sec >= HOST_WALL_MIN_SEC && net->tv_nsec >= 0 && net->tv_nsec < (long long)NSEC_PER_SEC;
+}
+
+/* The guest's clock was synchronised or set: store it in the network clock, unless that already reads within a second of it.
+ *
+ * Only the network clock is written.  It is what Sony's own clock_settime(16) stores (a registry offset from the RTC and a copy in memory): nothing is stepped, so no
+ * timer or sleeping thread notices, and the next boot reads it back.  The system clock (id 0) is not touched: Sony's settime path tells no sleeper about a step, and a
+ * thread with an absolute CLOCK_REALTIME deadline would oversleep a step backwards by its whole size.  nanouptime, the core's and the guest's monotonic base, does not move. */
+void
+host_op_set_wall_time(unsigned long long ns)
+{
+    struct host_timespec net;
+    long long ts[2] = { (long long)(ns / NSEC_PER_SEC), (long long)(ns % NSEC_PER_SEC) };
+
+    if (!lkl_target_network_clock_set || ts[0] < HOST_WALL_SET_MIN_SEC)
+        return;
+    if (host_net_clock(&net)) {
+        long long ahead = (net.tv_sec - ts[0]) * (long long)NSEC_PER_SEC + (net.tv_nsec - ts[1]);
+
+        if (ahead > -(long long)NSEC_PER_SEC && ahead < (long long)NSEC_PER_SEC)
+            return;
+    }
+    lkl_target_network_clock_set(ts);
+}
 
 unsigned long long
 host_op_wall_time(void)
@@ -611,9 +643,7 @@ host_op_wall_time(void)
     static int logged;
 
     HK(nanotime)(&ts);
-    if (HK(kern_clock_gettime) &&
-        HK(kern_clock_gettime)(host_curthread(), HOST_CLOCK_NETWORK, &net) == 0 &&
-        net.tv_sec >= HOST_WALL_MIN_SEC && net.tv_nsec >= 0 && net.tv_nsec < (long long)NSEC_PER_SEC) {
+    if (host_net_clock(&net)) {
         if (!H_XCHG(&logged, 1))
             host_log_printf("core: wall clock net=%lld.%09lld nanotime=%lld.%09lld nanotime_ahead_ms=%lld (guest boots on net)\n",
                             net.tv_sec, net.tv_nsec, ts.tv_sec, ts.tv_nsec,
