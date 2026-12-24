@@ -378,7 +378,9 @@ int main(int argc, char **argv)
 #endif
     if (only == NULL || strcmp(only, "guest_storage_3d") == 0) RUN(test_guest_storage_3d);
     if (only == NULL || strcmp(only, "guest_blob_virgl_import") == 0) RUN(test_guest_blob_virgl_import);
+    if (only == NULL || strcmp(only, "guest_blob_importer_goes_on") == 0) RUN(test_guest_blob_importer_goes_on);
     if (only == NULL || strcmp(only, "guest_teardown_late") == 0) RUN(test_guest_teardown_late);
+    if (only == NULL || strcmp(only, "venus_order_model") == 0) RUN(test_venus_order_model);
     if (only == NULL || strcmp(only, "guest_ctx_closing") == 0) RUN(test_guest_ctx_closing);
     if (only == NULL || strcmp(only, "guest_free_idle_ring") == 0) RUN(test_guest_free_idle_ring);
     if (only == NULL || strcmp(only, "guest_unref_beside_create") == 0) RUN(test_guest_unref_beside_create);

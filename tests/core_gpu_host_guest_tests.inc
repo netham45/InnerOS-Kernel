@@ -377,7 +377,7 @@ static void test_guest_donation(void)
     struct gcfg gc = GC_DEFAULT;
     struct ment e;
     u32 srv = 0, ids[4], n = 0;
-    const unsigned long long v0 = td_violations();
+    unsigned long long v0;
     u8 *buf;
 
     gc.flags = LKL_GPU_F_VIRGL;
@@ -386,6 +386,8 @@ static void test_guest_donation(void)
     __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.fence_auto, 1, __ATOMIC_SEQ_CST);
+    td_ledger_boot();
+    v0 = td_violations();
     CHECK(gpu_up(&gc) == 0);
     CHECK(c_ctx_create(1, 4) == VR_OK && c_ctx_create(31, 2) == VR_OK);
     (void)ram_alloc(RAM_BYTES / 2 - 32768 - g_ram_off, 1);
@@ -410,6 +412,131 @@ static void test_guest_donation(void)
     check_baseline("guest-donation");
 }
 #endif
+
+/* The answer of a job of a sliding window: descriptor heads are reused as soon as a job is answered, so the head's completion count tells, not vq_done. */
+static u32 model_answer(const struct vreq *r)
+{
+    for (int t = 0; t < 40000; t++) {
+        vq_reap(0);
+        if (g_vq[r->q].turn[r->head] != r->turn)
+            return resp_type(r);
+        usleep(200);
+    }
+    return 0;
+}
+
+/* A Venus program's jobs reach the server in the order the guest posted them, whatever waits in between: buffers mapped in chunks, fences, full sockets, UNREFs and proofs.  (Its command ring waits for a
+ * stream that the control queue carries, and a later stream waits for that ring: a stream or a create that overtakes hangs the renderer for good.) */
+static void test_venus_order_model(void)
+{
+    enum { NCTX = 3, GL = 9, JOBS = 1500, WINDOW = 48, UNITS = 260, LIVE = 64 };
+    struct gcfg gc = GC_DEFAULT;
+    const char *env = getenv("LKL_GPU_MODEL_SEED");
+    u32 seed = env != NULL ? (u32)strtoul(env, NULL, 0) : (u32)now_ns() ^ ((u32)getpid() * 2654435761u), seed0 = seed;
+    struct { struct vh h; u32 res, mem, flags, nr; u64 blob_id, size; } c;
+    struct { struct vh h; u32 a, b; } ab;
+    struct ment e[130];
+    struct vreq q[WINDOW];
+    struct { u32 id, ctx; int attached; } live[LIVE];
+    u32 seq[NCTX + 1] = { 0 }, seen[NCTX + 1] = { 0 }, next_id = 7000, nlive = 0, i, bad = 0;
+    u64 fence = 0;
+    u8 *buf;
+
+    fprintf(stderr, "model: seed=%u (LKL_GPU_MODEL_SEED=%u replays the operations)\n", seed0, seed0);
+    __atomic_store_n(&model_jit_state, seed0 ^ 0x5bd1e995u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gpu_test_hook, model_jitter, __ATOMIC_RELAXED);
+    virgl_up(&gc);
+    __atomic_store_n(&gpu_staging, LKL_GPU_STAGING, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, !LKL_GPU_STAGING, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    for (i = 1; i <= NCTX; i++)
+        CHECK(c_ctx_create(i, 4) == VR_OK);
+    CHECK(c_ctx_create(GL, 2) == VR_OK && virgl_create(6990, SF_XRGB, 16, 8) == VR_OK && virgl_attach_runs_n(6990, ram_alloc(4096, 4096), 1, 16 * 8 * 4) == VR_OK && c_res(VC_ATTACH, GL, 6990) == VR_OK);
+    buf = ram_alloc(UNITS * GUEST_UNIT, GUEST_UNIT);
+    for (i = 0; i < 130; i++) {
+        e[i].addr = (u64)(unsigned long)(buf + 2u * i * GUEST_UNIT);
+        e[i].len = GUEST_UNIT;
+        e[i].pad = 0;
+    }
+    __atomic_store_n(&g_send_full_pct, 40, __ATOMIC_RELAXED);
+    for (u32 n = 0; n < JOBS + WINDOW && bad == 0;) {          /* WINDOW jobs in the control queue at any time */
+        if ((n & 63u) == 0)
+            GSET(pages_delay_ms, (int)(n >> 6 & 1u));
+        if (n >= WINDOW && model_answer(&q[n % WINDOW]) != VR_OK) {
+            fprintf(stderr, "model: job %u of the window: no OK answer (0x%x)\n", n, resp_type(&q[n % WINDOW]));
+            bad++;
+        }
+        if (n >= JOBS) {
+            n++;
+            continue;
+        }
+        {
+            u32 ctx, op, w[2];
+            static u32 gl[14];
+
+            seed = seed * 1103515245u + 12345u;
+            ctx = 1 + (seed >> 12) % NCTX;
+            op = (seed >> 24) % 8u;
+            if (op < 3 && nlive < LIVE) {
+                const u32 nr = (seed >> 16 & 7u) == 0 ? 130 : 1 + (seed >> 16) % 6u;
+
+                mkh(&c.h, VC_BLOB, 0, 0, ctx, 0);
+                c.res = next_id++; c.mem = 2; c.flags = 0x80000000u; c.nr = nr; c.size = (u64)nr * GUEST_UNIT;
+                c.blob_id = 0x5a000000u | ctx << 20 | ++seq[ctx];
+                live[nlive].id = c.res; live[nlive].ctx = ctx; live[nlive++].attached = 1;
+                q[n++ % WINDOW] = vg_post(&c, sizeof(c), e, nr * sizeof(e[0]), 512);
+            } else if (op == 3 && nlive != 0) {                                  /* the guest closes a buffer: DETACH, UNREF */
+                const u32 k = (seed >> 16) % nlive;
+
+                mkh(&ab.h, VC_DETACH, 0, 0, live[k].ctx, 0);
+                ab.a = live[k].id; ab.b = 0;
+                q[n++ % WINDOW] = vg_post(&ab, sizeof(ab), NULL, 0, 24);
+                if (n >= WINDOW && model_answer(&q[n % WINDOW]) != VR_OK)
+                    bad++;
+                mkh(&ab.h, VC_UNREF, 0, 0, 0, 0);
+                q[n++ % WINDOW] = vg_post(&ab, sizeof(ab), NULL, 0, 24);
+                live[k] = live[--nlive];
+            } else if (op == 4) {                                                 /* a desktop program's frame: a stream whose status the server owes */
+                virgl_stream_cmd(gl, 6990, 0, 0, 16, 8, 16 * 4, 0, 1);
+                q[n++ % WINDOW] = c_submit_post(GL, 0, 0, 0, gl, sizeof(gl), sizeof(gl), 1);
+            } else {
+                w[0] = w[1] = 0x5a000000u | ctx << 20 | ++seq[ctx];
+                q[n++ % WINDOW] = c_submit_post(ctx, op & 1u, op == 7 ? VF_FENCE | VF_RING : 0, op == 7 ? ++fence : 0, w, sizeof(w), sizeof(w), 1);
+            }
+        }
+    }
+    CHECK(bad == 0 && gs().ctx_lost == 0);
+    __atomic_store_n(&g_send_full_pct, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&gpu_test_hook, NULL, __ATOMIC_RELAXED);
+    GSET(pages_delay_ms, 0);
+    usleep(20000);
+    pthread_mutex_lock(&S.mu);
+    for (int l = 0; l < S.nlog; l++) {
+        const struct srv_log *L = &S.log[l];
+        u32 m = 0;
+
+        if (L->cmd == 0x123 && L->w[7] + L->w[8] == L->w[6])
+            m = L->w[4];
+        else if (L->cmd == 24)
+            for (i = 0; i < L->len && m == 0; i++)
+                if (L->w[i] >> 24 == 0x5au)
+                    m = L->w[i];
+        if (m == 0)
+            continue;
+        if ((m & 0xfffffu) != seen[m >> 20 & 0xfu] + 1u && bad++ < 4)
+            fprintf(stderr, "context %u: job %u reached the server after job %u\n", m >> 20 & 0xfu, m & 0xfffffu, seen[m >> 20 & 0xfu]);
+        seen[m >> 20 & 0xfu] = m & 0xfffffu;
+    }
+    pthread_mutex_unlock(&S.mu);
+    CHECK(bad == 0 && S.nlog < SRV_MAXLOG);
+    for (i = 1; i <= NCTX; i++) {
+        CHECK(seen[i] == seq[i]);
+        CHECK(c_ctx_destroy(i) == VR_OK);
+    }
+    CHECK(c_ctx_destroy(GL) == VR_OK);
+    gpu_down();
+    check_baseline("venus-order-model");
+}
 
 /* The guest's DRM file is closing: CONTEXT_CLOSING reaches that context's connection before its buffers' UNREFs, and those are proved at once (the server dropped the devices). */
 static void test_guest_ctx_closing(void)
@@ -646,6 +773,52 @@ static void test_guest_blob_virgl_import(void)
     CHECK(c_ctx_destroy(31) == VR_OK && c_ctx_destroy(1) == VR_OK);
     gpu_down();
     check_baseline("guest-blob-virgl-import");
+}
+
+/* An X server that showed a Vulkan program's buffer: the program frees the buffer but its memory stays mapped (another allocation of the program holds it).  The X server's jobs wait for its own proof (its
+ * GL work with the buffer), never for the pages', and run in order. */
+static void test_guest_blob_importer_goes_on(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    static u32 gl[14];
+    struct vreq q[4], dt;
+    struct { struct vh h; u32 a, b; } ab;
+    struct ment e;
+    u32 srv = 0, ids[4], n = 0, used, i;
+    u8 *buf;
+
+    virgl_up(&gc);
+    __atomic_store_n(&gpu_staging, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.import_support, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(c_ctx_create(1, 4) == VR_OK && c_ctx_create(31, 2) == VR_OK);
+    CHECK(virgl_create(90, SF_XRGB, 16, 8) == VR_OK && virgl_attach_runs_n(90, ram_alloc(4096, 4096), 1, 16 * 8 * 4) == VR_OK && c_res(VC_ATTACH, 31, 90) == VR_OK);
+    buf = ram_alloc(65536, GUEST_UNIT);
+    e.addr = (u64)(unsigned long)buf;
+    e.len = 65536;
+    e.pad = 0;
+    CHECK(c_blob_pages(1, 50, 2 /* SHAREABLE */, 9, 65536, &e, 1, &srv) == VR_OK && c_res(VC_ATTACH, 31, 50) == VR_OK);
+    virgl_stream_cmd(gl, 90, 0, 0, 16, 8, 16 * 4, 0, 1);
+    GSET(proof_pending, -1);                                                         /* the pages stay mapped */
+    srv_misbehave(MB_DELAY, 0x110, 1);                                               /* the X server's own proof takes 300 ms */
+    CHECK(c_res(VC_UNREF, 0, 50) == VR_OK && srv_wait_count(-1, 0x110, 1, 3000));
+    for (i = 0; i < 3; i++)
+        q[i] = c_submit_post(31, 0, 0, 0, gl, sizeof(gl), sizeof(gl), 1);
+    mkh(&ab.h, VC_DETACH, 0, 0, 31, 0);
+    ab.a = 50; ab.b = 0;
+    dt = vg_post(&ab, sizeof(ab), NULL, 0, 24);
+    for (i = 0; i < 3; i++)
+        CHECK(vg_wait(&q[i], &used, 2000) == 0 && resp_type(&q[i]) == VR_OK);
+    CHECK(vg_wait(&dt, &used, 2000) == 0 && resp_type(&dt) == VR_OK);
+    CHECK(c_res(VC_DETACH, 31, 90) == VR_OK && c_ctx_destroy(31) == VR_OK);          /* the X server ends: nothing of it is left behind */
+    CHECK(gs().resp_err == 0 && gs().ctx_lost == 0 && guest_bytes() == 65536);
+    GSET(proof_pending, 0);
+    proofs_wait(ids, &n, 1, 3000);
+    CHECK(n == 1 && ids[0] == 50 && guest_bytes() == 0);
+    CHECK(c_ctx_destroy(1) == VR_OK);
+    gpu_down();
+    check_baseline("guest-blob-importer-goes-on");
 }
 
 /* A server that proves the release only later: the device teardown asks again (with every HALT waiting meanwhile) until it does; the record is then empty. */

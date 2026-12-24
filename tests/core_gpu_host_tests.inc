@@ -1134,10 +1134,10 @@ static void test_blobs(void)
     CHECK(c_blob(1, 20, 2, 0x100, 1, 4096, 0) == VR_BAD_PARAM);                             /* unknown flag */
     CHECK(c_blob(99, 20, 2, 3, 1, 4096, 0) == VR_BAD_CTX);
     {
-        struct vh h;
+        struct { struct vh hd; u8 rest[8]; } h = { 0 };
 
-        mkh(&h, VC_BLOB, 0, 0, 1, 0);
-        CHECK(vg_sync(&h, sizeof(h), NULL, 0, NULL, NULL) == VR_BAD_PARAM);
+        mkh(&h.hd, VC_BLOB, 0, 0, 1, 0);
+        CHECK(vg_sync(&h, sizeof(h.hd), NULL, 0, NULL, NULL) == VR_BAD_PARAM);
         CHECK(vg_sync(&h, 30, NULL, 0, NULL, NULL) == VR_BAD_PARAM);
     }
     CHECK(srv_count(1, 18) == 5);                                                           /* blobs 5, 6, 7, 8, 9 only */
@@ -2340,7 +2340,11 @@ static void test_leak_growth(void)
     /* The pooled per-thread records are a high-water mark: one more can appear late when, under a slow scheduler (TSAN), more helper threads than ever before overlap in one cycle
      * (a failing run: 21 .. 22 .. 23 .. 24, a step of one every ten or twenty cycles).  A real per-cycle leak grows by at least one EVERY cycle: 24 or more between cycle 23 and 47. */
     {
+#if defined(__SANITIZE_ADDRESS__)
+        int plateau = live[47] <= g_baseline_mock + MOCK_SLACK;       /* the address index grows with ASan's quarantine (MOCK_SLACK): no plateau there */
+#else
         int plateau = live[47] <= live[23] + 2 && live[23] <= live[11] + 2;
+#endif
 
         if (!plateau) {
             fprintf(stderr, "leak-growth series:");

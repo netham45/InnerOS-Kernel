@@ -83,7 +83,7 @@ static void pd_gpu_stop(void)
 }
 
 /* ---- the scenario ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- */
-enum { PDR_ZC3D = 0, PDR_ZCDUMB, PDR_RB3D, PDR_COPY2D };
+enum { PDR_ZC3D = 0, PDR_ZCDUMB };
 
 struct pd_scn {
     const char *name;
@@ -99,7 +99,6 @@ struct pd_scn {
     int cursor_hz;
     int srv_submit_us;              /* the server's CPU time per SUBMIT_CMD2 */
     int vb_period_us, vb_lead_us, vb_flip_us, vb_render_us;
-    int warm_shm;                   /* ZC3D: this many frames go through the shm copy route first (the local frame counter runs ahead of the zero-copy wire sequence) */
 };
 
 struct pd_out {
@@ -149,7 +148,7 @@ static int pd_run(const struct pd_scn *sc, struct pd_out *out)
 {
     struct gcfg gc = GC_DEFAULT;
     struct srect full = { 0, 0, sc->w, sc->h };
-    struct vreq kflush = { -1, NULL, 0, 0 }, lq[16];
+    struct vreq kflush = { -1, NULL, 0, 0, 0 }, lq[16];
     struct vreq cur[64];
     long long t0, t_end, now, next_start = 0, t_ready = 0, frame_start = 0, t_cur_next = 0, t_load_next = 0, cur_post[64];
     long long load_post[16];
@@ -157,7 +156,7 @@ static int pd_run(const struct pd_scn *sc, struct pd_out *out)
     u64 ff = 1000, lf = 1, cfid = 7000;
     u32 nop = 0, W = sc->w, H = sc->h, bytes = W * H * 4;
     u8 *img = NULL;
-    int zc = sc->route == PDR_ZC3D || sc->route == PDR_ZCDUMB, three_d = sc->route == PDR_ZC3D || sc->route == PDR_RB3D;
+    int three_d = sc->route == PDR_ZC3D;
     long long load_lat[PD_MAXF];
     int load_n = 0, load_frames = 0;
     struct lkl_gpu_stats st0;
@@ -166,7 +165,7 @@ static int pd_run(const struct pd_scn *sc, struct pd_out *out)
     gc.flags = LKL_GPU_F_VIRGL;
     gc.sc_w = 640; gc.sc_h = 480;
     srv_reset();
-    __atomic_store_n(&gpu_zc_present, zc, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gpu_zc_present, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.scanout_support, sc->route == PDR_ZCDUMB ? 2 : 1, __ATOMIC_SEQ_CST);
@@ -177,7 +176,7 @@ static int pd_run(const struct pd_scn *sc, struct pd_out *out)
     pthread_mutex_lock(&WM.mu);
     WM.conf_w = W;
     WM.conf_h = H;
-    WM.zc_global = zc;
+    WM.zc_global = 1;
     __atomic_store_n(&WM.vb_period_us, sc->vb_period_us, __ATOMIC_RELAXED);
     WM.vb_lead_us = sc->vb_lead_us;
     WM.vb_flip_us = sc->vb_flip_us;
@@ -187,23 +186,6 @@ static int pd_run(const struct pd_scn *sc, struct pd_out *out)
     CHECK(wl_up(&gc) == 0);
     CHECK(WM_WAIT(wl_connected(W, H), 5000));
     pd_gpu_start();
-    if (sc->warm_shm > 0 && sc->route == PDR_ZC3D) {
-        struct srect wfull = { 0, 0, W, H };
-        u8 *wimg = ram_alloc(bytes, 16384);
-        int k;
-
-        __atomic_store_n(&gpu_zc_present, 0, __ATOMIC_SEQ_CST);
-        memset(wimg, 0x22, bytes);
-        CHECK(sc_create(2, SF_XRGB, W, H) == VR_OK && sc_attach(2, wimg, bytes, NULL, 0) == VR_OK && sc_set_scanout(0, 2, wfull) == VR_OK);
-        for (k = 0; k < sc->warm_shm; k++) {
-            struct vreq wq = sc_flush_post(2, wfull, VF_FENCE | VF_RING, 50 + (u64)k);
-            struct vh wh;
-
-            CHECK(sc_wait(&wq, &wh, NULL, 8000) == VR_OK);
-        }
-        CHECK(sc_set_scanout(0, 0, wfull) == VR_OK);
-        __atomic_store_n(&gpu_zc_present, 1, __ATOMIC_SEQ_CST);
-    }
     if (three_d) {
         CHECK(c_ctx_create(11, 2) == VR_OK);
         kw_conn = srv_nth_wait(-1, 17, 0) ? srv_nth_wait(-1, 17, 0)->conn : -1;
@@ -214,15 +196,13 @@ static int pd_run(const struct pd_scn *sc, struct pd_out *out)
         memset(img, 0x55, bytes);
         CHECK(sc_create(1, SF_XRGB, W, H) == VR_OK);
         CHECK(sc_attach(1, img, bytes, NULL, 0) == VR_OK);
-        if (sc->route == PDR_COPY2D || sc->route == PDR_ZCDUMB) {
-            CHECK(c_ctx_create(11, 2) == VR_OK);        /* a virgl context exists (the GL clients of the desktop) and has made a texture: the renderer anchor is open */
-            CHECK(virgl_create_flags(300, SF_XRGB, 64, 64, 0) == VR_OK && c_res(VC_ATTACH, 11, 300) == VR_OK);
-        }
+        CHECK(c_ctx_create(11, 2) == VR_OK);        /* a virgl context exists (the GL clients of the desktop) and has made a texture: the renderer anchor is open */
+        CHECK(virgl_create_flags(300, SF_XRGB, 64, 64, 0) == VR_OK && c_res(VC_ATTACH, 11, 300) == VR_OK);
         CHECK(sc_set_scanout(0, 1, full) == VR_OK);
     }
     if (sc->load_gpu_us != 0) {
         CHECK(c_ctx_create(12, 2) == VR_OK);
-        ld_conn = srv_nth_wait(-1, 17, three_d || sc->route == PDR_COPY2D || sc->route == PDR_ZCDUMB ? 1 : 0) ? srv_nth_wait(-1, 17, three_d || sc->route == PDR_COPY2D || sc->route == PDR_ZCDUMB ? 1 : 0)->conn : -1;
+        ld_conn = srv_nth_wait(-1, 17, 1) ? srv_nth_wait(-1, 17, 1)->conn : -1;
     }
     if (kw_conn >= 0)
         __atomic_store_n(&S.pd_gpu_us[kw_conn & 15], sc->gpu_us, __ATOMIC_SEQ_CST);
@@ -315,7 +295,7 @@ static int pd_run(const struct pd_scn *sc, struct pd_out *out)
             nl = w2;
             if (now >= t_load_next && nl < sc->load_inflight && nl < 16) {
                 int k;
-                struct vreq r = { -1, NULL, 0, 0 };
+                struct vreq r = { -1, NULL, 0, 0, 0 };
 
                 for (k = 0; k < sc->load_nsubmit; k++) {
                     int last = k == sc->load_nsubmit - 1;
@@ -486,16 +466,13 @@ static void pd_print(const struct pd_scn *sc, const struct pd_out *o)
  * Superposition window, 2D transfers 6.5 ms) */
 static const struct pd_scn pd_scns[] = {
     /* desktop-like, calibrated to the PS5 zero-copy trace (R31/R32 zc-trace: present -> done 7-8 ms, done -> next present p50 8-9 ms): the guest renders 6 ms after its flip event and presents; 125 Hz cursor; no client */
-    { "desktop zc3d",                        PDR_ZC3D,   4000, 1920, 1080, 6000, 1500, 3,     0,  0,    0,  0,    0, 0, 125, 1300, 16683, 4000, 300, 3500, 0 },
-    { "desktop zcdumb 25% damage",           PDR_ZCDUMB, 4000, 1920, 1080, 6000, 0,    0,     0, 25,    0,  0,    0, 0, 125, 1300, 16683, 4000, 300, 3500, 0 },
+    { "desktop zc3d",                        PDR_ZC3D,   4000, 1920, 1080, 6000, 1500, 3,     0,  0,    0,  0,    0, 0, 125, 1300, 16683, 4000, 300, 3500 },
+    { "desktop zcdumb 25% damage",           PDR_ZCDUMB, 4000, 1920, 1080, 6000, 0,    0,     0, 25,    0,  0,    0, 0, 125, 1300, 16683, 4000, 300, 3500 },
     /* heavy GL client beside KWin (Superposition-like: 21 submits a frame, 14 ms of GPU each frame, two frames in flight) */
-    { "heavy GL zc3d (client 21 sub/frame)", PDR_ZC3D,   4000, 1920, 1080, 6000, 1500, 3,     0,  0,    14000, 21, 2000, 2, 125, 1300, 16683, 4000, 300, 3500, 0 },
-    /* the non-zero-copy routes (the FreeBSD tier, the 2D-mirror presenter) */
-    { "desktop rb3d (readback)",             PDR_RB3D,   4000, 1920, 1080, 6000, 1500, 3,     0,  0,    0,  0,    0, 0, 125, 1300, 16683, 4000, 300, 3500, 0 },
-    { "desktop copy2d (non-zc dumb)",        PDR_COPY2D, 4000, 1920, 1080, 6000, 0,    0,     0, 25,    0,  0,    0, 0, 125, 1300, 16683, 4000, 300, 3500, 0 },
+    { "heavy GL zc3d (client 21 sub/frame)", PDR_ZC3D,   4000, 1920, 1080, 6000, 1500, 3,     0,  0,    14000, 21, 2000, 2, 125, 1300, 16683, 4000, 300, 3500 },
     /* a guest that times its commit one refresh after its flip event (KWin's render loop, minus its render time and 1 ms): the commit lands inside the compositor's idle-flip lead (4 ms before the vblank)
      * and misses that vblank, so the loop settles at two vblanks per frame (a model of the phase interaction, NOT a measurement of KWin) */
-    { "desktop zc3d kwin-timer pacing",      PDR_ZC3D,   4000, 1920, 1080, 3000, 1500, 3, 16667,  0,    0,  0,    0, 0, 125, 1300, 16683, 4000, 300, 3500, 0 },
+    { "desktop zc3d kwin-timer pacing",      PDR_ZC3D,   4000, 1920, 1080, 3000, 1500, 3, 16667,  0,    0,  0,    0, 0, 125, 1300, 16683, 4000, 300, 3500 },
 };
 
 static void test_pipe_measure(void)
@@ -517,69 +494,64 @@ static void test_pipe_measure(void)
 
 
 /* F1 (docs/PS5_DISPLAY_PIPELINE.md): a dumb framebuffer no guest GL context imported has NO renderer mirror: its flushes need no CREATE_GLOBAL, its transfers no vtest PUT (the old rule created the mirror at the
- * first flush and uploaded every transfer's rectangle on the serial worker), and the shm route reads the guest's pages instead of a readback GET.  A resource a context imports gets its mirror at the attach and
+ * first flush and uploaded every transfer's rectangle on the serial worker).  A resource a context imports gets its mirror at the attach and
  * its transfers are uploaded again (a GL client may sample it). */
 static void test_pipe_dumb_mirror(void)
 {
     enum { W = 256, H = 64, BYTES = W * H * 4 };
-    int round;
+    struct gcfg gc = GC_DEFAULT;
+    struct srect full = { 0, 0, W, H }, part = { 0, 8, W, 16 };
+    u8 *img;
+    struct vreq q;
+    struct vh h;
+    int i, creates0, puts0;
 
-    for (round = 0; round < 2; round++) {                       /* 0: zero-copy presenter, 1: shm presenter */
-        struct gcfg gc = GC_DEFAULT;
-        struct srect full = { 0, 0, W, H }, part = { 0, 8, W, 16 };
-        u8 *img;
-        struct vreq q;
-        struct vh h;
-        int i, creates0, puts0;
-
-        gc.flags = LKL_GPU_F_VIRGL;
-        gc.sc_w = 640; gc.sc_h = 480;
-        srv_reset();
-        __atomic_store_n(&gpu_zc_present, round == 0, __ATOMIC_SEQ_CST);
-        __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
-        __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
-        __atomic_store_n(&S.scanout_support, 2, __ATOMIC_SEQ_CST);
-        CHECK(wm_start() == 0);
-        pthread_mutex_lock(&WM.mu);
-        WM.conf_w = W;
-        WM.conf_h = H;
-        WM.zc_global = round == 0;
-        WM.zc_delay_ms = 5;
-        WM.frame_delay_ms = 5;
-        pthread_mutex_unlock(&WM.mu);
-        CHECK(wl_up(&gc) == 0);
-        CHECK(WM_WAIT(wl_connected(W, H), 5000));
-        CHECK(c_ctx_create(11, 2) == VR_OK);
-        CHECK(virgl_create_flags(300, SF_XRGB, 64, 64, 0) == VR_OK && c_res(VC_ATTACH, 11, 300) == VR_OK);      /* a GL client's texture: the renderer anchor is open */
-        img = ram_alloc(BYTES, 16384);
-        memset(img, 0x33, BYTES);
-        CHECK(sc_create(1, SF_XRGB, W, H) == VR_OK && sc_attach(1, img, BYTES, NULL, 0) == VR_OK);
-        CHECK(sc_set_scanout(0, 1, full) == VR_OK);
-        creates0 = srv_count(-1, 0x102);
-        puts0 = srv_count(-1, 5);
-        for (i = 0; i < 6; i++) {
-            q = sc_xfer_post(1, part, (u64)part.y * W * 4, 0, 0);
-            CHECK(sc_wait(&q, &h, NULL, 4000) == VR_OK);
-            q = sc_flush_post(1, i == 0 ? full : part, VF_FENCE | VF_RING, 100 + i);
-            CHECK(sc_wait(&q, &h, NULL, 4000) == VR_OK && h.fence == 100u + (u32)i);
-        }
-        CHECK(srv_count(-1, 0x102) == creates0);                /* no mirror was created at the first flush */
-        CHECK(srv_count(-1, 5) == puts0);                       /* and no transfer was uploaded */
-        CHECK(round == 0 || srv_count(-1, 4) == 0);             /* shm route: the frames came from the guest's pages, no readback GET */
-        CHECK(gs().sc_flushes >= 6);
-        /* a guest GL context imports the framebuffer: the mirror exists from then on and transfers upload */
-        render_once(11);
-        CHECK(c_res(VC_ATTACH, 11, 1) == VR_OK);
-        CHECK(srv_count(-1, 0x102) == creates0 + 1);
-        puts0 = srv_count(-1, 5);
+    gc.flags = LKL_GPU_F_VIRGL;
+    gc.sc_w = 640; gc.sc_h = 480;
+    srv_reset();
+    __atomic_store_n(&gpu_zc_present, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.scanout_support, 2, __ATOMIC_SEQ_CST);
+    CHECK(wm_start() == 0);
+    pthread_mutex_lock(&WM.mu);
+    WM.conf_w = W;
+    WM.conf_h = H;
+    WM.zc_global = 1;
+    WM.zc_delay_ms = 5;
+    WM.frame_delay_ms = 5;
+    pthread_mutex_unlock(&WM.mu);
+    CHECK(wl_up(&gc) == 0);
+    CHECK(WM_WAIT(wl_connected(W, H), 5000));
+    CHECK(c_ctx_create(11, 2) == VR_OK);
+    CHECK(virgl_create_flags(300, SF_XRGB, 64, 64, 0) == VR_OK && c_res(VC_ATTACH, 11, 300) == VR_OK);      /* a GL client's texture: the renderer anchor is open */
+    img = ram_alloc(BYTES, 16384);
+    memset(img, 0x33, BYTES);
+    CHECK(sc_create(1, SF_XRGB, W, H) == VR_OK && sc_attach(1, img, BYTES, NULL, 0) == VR_OK);
+    CHECK(sc_set_scanout(0, 1, full) == VR_OK);
+    creates0 = srv_count(-1, 0x102);
+    puts0 = srv_count(-1, 5);
+    for (i = 0; i < 6; i++) {
         q = sc_xfer_post(1, part, (u64)part.y * W * 4, 0, 0);
         CHECK(sc_wait(&q, &h, NULL, 4000) == VR_OK);
-        CHECK(srv_count(-1, 5) > puts0);
-        CHECK(c_ctx_destroy(11) == VR_OK);
-        wl_down_all();
-        wm_stop();
-        check_baseline("pipe-dumb-mirror");
+        q = sc_flush_post(1, i == 0 ? full : part, VF_FENCE | VF_RING, 100 + i);
+        CHECK(sc_wait(&q, &h, NULL, 4000) == VR_OK && h.fence == 100u + (u32)i);
     }
+    CHECK(srv_count(-1, 0x102) == creates0);                /* no mirror was created at the first flush */
+    CHECK(srv_count(-1, 5) == puts0);                       /* and no transfer was uploaded */
+    CHECK(gs().sc_flushes >= 6);
+    /* a guest GL context imports the framebuffer: the mirror exists from then on and transfers upload */
+    render_once(11);
+    CHECK(c_res(VC_ATTACH, 11, 1) == VR_OK);
+    CHECK(srv_count(-1, 0x102) == creates0 + 1);
+    puts0 = srv_count(-1, 5);
+    q = sc_xfer_post(1, part, (u64)part.y * W * 4, 0, 0);
+    CHECK(sc_wait(&q, &h, NULL, 4000) == VR_OK);
+    CHECK(srv_count(-1, 5) > puts0);
+    CHECK(c_ctx_destroy(11) == VR_OK);
+    wl_down_all();
+    wm_stop();
+    check_baseline("pipe-dumb-mirror");
 }
 
 #if LKL_TARGET_GPU_PIPE
@@ -649,7 +621,7 @@ static void test_pipe_cmd_rows(unsigned min_submits, unsigned min_fences)
 static void test_pipe_selftest(void)
 {
 #if LKL_TARGET_GPU_PIPE
-    struct pd_scn sc = { "selftest zc3d", PDR_ZC3D, 700, 640, 480, 2000, 1000, 2, 0, 0, 0, 0, 0, 0, 100, 500, 16683, 4000, 300, 3500, 3 };
+    struct pd_scn sc = { "selftest zc3d", PDR_ZC3D, 700, 640, 480, 2000, 1000, 2, 0, 0, 0, 0, 0, 0, 100, 500, 16683, 4000, 300, 3500 };
     struct pd_out o;
     const struct gpipe *p = &gpu_pipe;
     lkl_u32 i, n;

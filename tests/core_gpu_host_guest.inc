@@ -21,8 +21,6 @@ static struct {
     int releases;                                /* GUEST_PAGES_RELEASE received */
     int release_stuck;                           /* GUEST_PAGES_RELEASE unmaps nothing (a server that never proves) */
     int hidden;                                  /* connections moved out of the numbering (srv_guest_hide) */
-    u64 pending_bytes;                           /* a chunked request in progress (any connection: the tests send one at a time) */
-    u32 pending_have;
     u32 last_first;                              /* the first byte of the first run of the last completed request (what the guest wrote there) */
     struct { u32 id; u64 bytes; int gone; } blobs[256];   /* BLOB_PAGES resources the server knows (server-wide ids): mapped, or unmapped (gone) until GUEST_BLOB answered DONE once */
     int closing;                                 /* CONTEXT_CLOSING received */
@@ -70,7 +68,7 @@ static long long srv_pa_off(u64 pa, u32 len)
 }
 
 /* One chunk of a runs request [head (nhead words), total, start, k, runs]: 0 = valid and counted, else an errno.  Runs must be 16 KiB aligned guest RAM. */
-static u32 srv_runs_chunk(const u32 *p, u32 n, u32 nhead, int *last)
+static u32 srv_runs_chunk(struct srv_conn *c, const u32 *p, u32 n, u32 nhead, int *last)
 {
     u32 total, start, k, i;
 
@@ -79,29 +77,29 @@ static u32 srv_runs_chunk(const u32 *p, u32 n, u32 nhead, int *last)
     total = p[nhead];
     start = p[nhead + 1];
     k = p[nhead + 2];
-    if (!total || !k || k > 128u || n != nhead + 3u + 3u * k || start + k > total || (start != 0 && start != G.pending_have)) {
-        G.pending_have = 0;                      /* a failed chunk drops the partial set (gpud does the same); start 0 begins a fresh one */
+    if (!total || !k || k > 128u || n != nhead + 3u + 3u * k || start + k > total || (start != 0 && start != c->pending_have)) {
+        c->pending_have = 0;                      /* a failed chunk drops the partial set (gpud does the same); start 0 begins a fresh one */
         return EINVAL;
     }
     if (start == 0)
-        G.pending_bytes = 0;
+        c->pending_bytes = 0;
     for (i = 0; i < k; i++) {
         const u64 pa = p[nhead + 3 + 3 * i] | ((u64)p[nhead + 4 + 3 * i] << 32);
         const u32 len = p[nhead + 5 + 3 * i];
         const long long off = srv_pa_off(pa, len);
 
         if (off < 0) {
-            G.pending_have = 0;
+            c->pending_have = 0;
             return EINVAL;
         }
         if (start == 0 && i == 0)
             G.last_first = *(const u32 *)((const u8 *)lkl_host_ram_base() + off);
-        G.pending_bytes += len;
+        c->pending_bytes += len;
     }
-    G.pending_have = start + k;
-    *last = G.pending_have == total;
+    c->pending_have = start + k;
+    *last = c->pending_have == total;
     if (*last)
-        G.pending_have = 0;
+        c->pending_have = 0;
     return 0;
 }
 
@@ -227,7 +225,7 @@ static int srv_guest_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
             return 0;
         srv_mem_delay();
         pthread_mutex_lock(&S.mu);
-        st = srv_runs_chunk(p, n, 11, &last);
+        st = srv_runs_chunk(c, p, n, 11, &last);
         if (st == 0 && last && G.create_status != 0) {
             st = (u32)G.create_status;
             G.create_status = 0;
@@ -248,8 +246,8 @@ static int srv_guest_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
             struct srv_virgl_res *vr = srv_virgl_find_locked(p[0]);
 
             if (vr != NULL && vr->storage == 0) {
-                vr->storage = G.pending_bytes;
-                G.mapped += G.pending_bytes;
+                vr->storage = c->pending_bytes;
+                G.mapped += c->pending_bytes;
             }
         }
         pthread_mutex_unlock(&S.mu);
@@ -267,8 +265,8 @@ static int srv_guest_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
             usleep((useconds_t)delay * 1000u);
         size = p[2] | ((u64)p[3] << 32);
         pthread_mutex_lock(&S.mu);
-        st = srv_runs_chunk(p, n, 6, &last);
-        if (st == 0 && last && G.pending_bytes < size)
+        st = srv_runs_chunk(c, p, n, 6, &last);
+        if (st == 0 && last && c->pending_bytes < size)
             st = EINVAL;
         if (st == 0 && last && G.create_status != 0) {
             st = (u32)G.create_status;
@@ -292,8 +290,8 @@ static int srv_guest_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
                 c->res[i].size = size;
                 G.blobs[k].id = r[1];
                 G.blobs[k].gone = 0;
-                G.blobs[k].bytes = G.pending_bytes;
-                G.mapped += G.pending_bytes;
+                G.blobs[k].bytes = c->pending_bytes;
+                G.mapped += c->pending_bytes;
             }
         }
         pthread_mutex_unlock(&S.mu);
@@ -306,14 +304,14 @@ static int srv_guest_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
             return 0;
         srv_mem_delay();
         pthread_mutex_lock(&S.mu);
-        st = G.pool[p[0]] != 0 ? EEXIST : srv_runs_chunk(p, n, 1, &last);
+        st = G.pool[p[0]] != 0 ? EEXIST : srv_runs_chunk(c, p, n, 1, &last);
         if (st == 0 && last && G.create_status != 0) {
             st = (u32)G.create_status;
             G.create_status = 0;
         }
         if (st == 0 && last) {
-            G.pool[p[0]] = G.pending_bytes;
-            G.mapped += G.pending_bytes;
+            G.pool[p[0]] = c->pending_bytes;
+            G.mapped += c->pending_bytes;
         }
         pthread_mutex_unlock(&S.mu);
         r[0] = st;

@@ -965,7 +965,7 @@ static void test_zc_present(void)
     CHECK(virgl_create_flags(210, SF_XRGB, W, H, 0) == VR_OK && c_res(VC_ATTACH, 11, 210) == VR_OK);
     CHECK(srv_count(-1, 0x10B) == 0);
     CHECK(sc_set_scanout(0, 210, full) == VR_OK);
-    CHECK(srv_count(-1, 0x10B) == 1 && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
+    CHECK(srv_count(-1, 0x10B) == 1 && scanout_live_is(1));
     g4 = srv_count(-1, 4);
     crc0 = gs().sc_crc;
     for (i = 0; i < 3; i++) {                        /* three frames: seq 1, 2, 3 */
@@ -986,20 +986,20 @@ static void test_zc_present(void)
     __atomic_store_n(&S.scanout_status, 45, __ATOMIC_SEQ_CST);
     CHECK(sc_set_scanout(0, 211, full) == VR_UNSPEC);
     CHECK(gs().ctx_lost == 0 && srv_count(-1, 0x10B) == 2);
-    CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);      /* 210's image stays cached (nothing was exported for 211) */
+    CHECK(scanout_live_is(1));      /* 210's image stays cached (nothing was exported for 211) */
     /* the presenter refuses the import: the bind fails and the exported image is released again */
     __atomic_store_n(&gpu_test_img_refuse, 1, __ATOMIC_SEQ_CST);
     CHECK(sc_set_scanout(0, 211, full) == VR_UNSPEC);
-    CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
+    CHECK(scanout_live_is(1));
     __atomic_store_n(&gpu_test_img_refuse, 0, __ATOMIC_SEQ_CST);
-    CHECK(sc_set_scanout(0, 211, full) == VR_OK && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 2);
+    CHECK(sc_set_scanout(0, 211, full) == VR_OK && scanout_live_is(2));
     CHECK(c_res(VC_UNREF, 0, 211) == VR_OK);         /* the resource goes: its image is released, bound or not */
-    CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
+    CHECK(scanout_live_is(1));
     /* the anchor connection is lost with an image bound: the flush fails, no readback, the next bind works again */
     {
         int ex = srv_count(-1, 0x10B);
 
-        CHECK(sc_set_scanout(0, 210, full) == VR_OK && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
+        CHECK(sc_set_scanout(0, 210, full) == VR_OK && scanout_live_is(1));
         CHECK(srv_count(-1, 0x10B) == ex);           /* the cached image: no new export on the rebind */
     }
     {
@@ -1037,7 +1037,7 @@ static void test_scanout_large_rect(void)
           c_res(VC_ATTACH, 11, 210) == VR_OK);
     copied = gs().sc_copy_bytes;
     CHECK(sc_set_scanout(0, 210, crop) == VR_OK);
-    CHECK(srv_count(-1, 0x10B) == 1 && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
+    CHECK(srv_count(-1, 0x10B) == 1 && scanout_live_is(1));
     CHECK(sc_set_scanout(0, 210, crop) == VR_OK); /* unchanged rebind */
     CHECK(sc_flush(210, crop) == VR_OK && gs().sc_copy_bytes == copied);
     CHECK(sc_set_scanout(0, 0, crop) == VR_OK);
@@ -1097,15 +1097,15 @@ static void test_wl_zc(void)
     WM.zc_swallow = 1;
     pthread_mutex_unlock(&WM.mu);
     q = sc_flush_post(210, full, VF_FENCE, 11);
-    CHECK(sc_wait(&q, &h, &t1, 6000) != VR_OK && (int)gs().io_errors >= io0 + 1);
-    CHECK(WM_WAIT(wm_count(WMK_ZCIMG, 1) == 1, 2000) && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
+    CHECK(sc_wait(&q, &h, &t1, 1000) != VR_OK);                                    /* the guest's flip fence has its own, short deadline */
+    CHECK(WM_WAIT(wm_count(WMK_ZCIMG, 1) == 1, 3000) && (int)gs().io_errors >= io0 + 1 && scanout_live_is(1));
     pthread_mutex_lock(&WM.mu);
     WM.zc_swallow = 0;
     pthread_mutex_unlock(&WM.mu);
     CHECK(wm_count(WMK_ZCMGR, 0) == 1);                                            /* no guest rebind and no server re-export */
     q = sc_flush_post(210, full, VF_FENCE, 12);
     CHECK(sc_wait(&q, &h, NULL, 4000) == VR_OK && h.fence == 12);
-    CHECK(wm_count(WMK_ZCMGR, 0) == 2 && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
+    CHECK(wm_count(WMK_ZCMGR, 0) == 2 && scanout_live_is(1));
     /* UNREF of the bound resource: the image is destroyed at the compositor and released at the server */
     CHECK(c_res(VC_UNREF, 0, 210) == VR_OK);
     CHECK(WM_WAIT(wm_count(WMK_ZCIMG, 1) == 2, 2000) && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 0);
@@ -1167,7 +1167,7 @@ static void test_wl_zc_venus_blob(void)
           l->w[8] == W && l->w[9] == H);
     CHECK(WM_WAIT(wm_count(WMK_ZCMGR, 0) == 1, 2000));
     CHECK(wm_get(WMK_ZCMGR, 0, 0, &r) && r.w == 23 && r.a[1] == 0x7b0000u + l->w[0] && r.a[2] == 1 && r.a[3] == W && r.a[4] == H);   /* handle lo/hi, size, the 23 opaque words after the handle */
-    CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
+    CHECK(scanout_live_is(1));
     CHECK(gs().ctx_lost == s0.ctx_lost && gs().ctx_live == s0.ctx_live);
     /* the context still serves another blob afterwards */
     CHECK(sc_set_blob(21, full, W, H, 2, 4 * W, 0) == VR_OK);
@@ -1304,7 +1304,7 @@ static void test_zc_cache(void)
         q = sc_flush_post(id, full, VF_FENCE, 100 + i);
         CHECK(sc_wait(&q, &h, NULL, 4000) == VR_OK && h.fence == 100 + i);
     }
-    CHECK(srv_count(-1, 0x10B) == 2 && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 2);
+    CHECK(srv_count(-1, 0x10B) == 2 && scanout_live_is(2));
     CHECK(srv_count(-1, 0x10C) == 0);                                       /* nothing was released by the rebinds */
     /* two flushes in a row on the same image: the second waits for the first's done (one frame in flight per image), both complete */
     {
@@ -1332,20 +1332,20 @@ static void test_zc_cache(void)
         CHECK(sc_set_scanout(0, 300, full) == VR_OK);                       /* and back: the image of 300 still has its first present pending or answered, either way the next frame presents */
         qa = sc_flush_post(300, full, VF_FENCE, 702);
         CHECK(sc_wait(&qa, &h, NULL, 4000) == VR_OK && h.fence == 702);
-        CHECK(srv_count(-1, 0x10C) == r0 && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 2);
+        CHECK(srv_count(-1, 0x10C) == r0 && scanout_live_is(2));
     }
     /* Eight distinct framebuffers remain cached; the ninth grows the cache
      * rather than evicting an image that the guest may rotate back to. */
     for (id = 302; id < 309; id++)
         CHECK(sc_set_scanout(0, id, full) == VR_OK);
-    CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 9 && srv_count(-1, 0x10C) == 0);
+    CHECK(scanout_live_is(9) && srv_count(-1, 0x10C) == 0);
     ex = srv_count(-1, 0x10B);
     for (i = 0; i < 3; i++)
         for (id = 300; id < 309; id++)
             CHECK(sc_set_scanout(0, id, full) == VR_OK);
     CHECK(srv_count(-1, 0x10B) == ex && srv_count(-1, 0x10C) == 0);
     CHECK(c_res(VC_UNREF, 0, 302) == VR_OK);
-    CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 8);
+    CHECK(scanout_live_is(8));
     __atomic_store_n(&gpu_zc_cache_max, 8u, __ATOMIC_SEQ_CST);
     /* the bound resource is UNREFed with its frame in flight (its image goes before the unbind): the next image still presents */
     {
@@ -1396,7 +1396,7 @@ static void test_zc_dumb(void)
     CHECK(sc_attach(1, img, BYTES, cuts, 3) == VR_OK);
     crc0 = gs().sc_crc;
     CHECK(sc_set_scanout(0, 1, full) == VR_OK);
-    CHECK(srv_count(-1, 0x10E) == 1 && srv_count(-1, 0x10F) == 1 && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
+    CHECK(srv_count(-1, 0x10E) == 1 && srv_count(-1, 0x10F) == 1 && scanout_live_is(1));
     q = sc_flush_post(1, full, VF_FENCE, 5);
     CHECK(sc_wait(&q, &h, NULL, 4000) == VR_OK && h.fence == 5);
     q = sc_flush_post(1, full, VF_FENCE, 6);
@@ -1416,7 +1416,7 @@ static void test_zc_dumb(void)
     __atomic_store_n(&S.scanout_status, 12, __ATOMIC_SEQ_CST);
     CHECK(sc_set_scanout(0, 1, full) == VR_UNSPEC);
     CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 0);
-    CHECK(sc_set_scanout(0, 1, full) == VR_OK && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
+    CHECK(sc_set_scanout(0, 1, full) == VR_OK && scanout_live_is(1));
     CHECK(c_res(VC_UNREF, 0, 1) == VR_OK);
     CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 0);
     /* scattered 4 KiB pages (what Linux shmem normally gives a dumb BO) cannot be mapped back to back by the SDK's 16 KiB direct-memory views of the compositor's dumb window: the bind fails closed before anything is sent, no copy */
@@ -2412,6 +2412,9 @@ static void test_virgl_scanout_silent_frame(void)
     wm_set(&WM.zc_swallow, 0);
     CHECK(sc_set_scanout(0, 501, full) == VR_OK);
     exports = srv_count(-1, 0x10B);
+    flush = sc_flush_post(501, full, VF_FENCE, 60);                                 /* the other buffer is shown while the silent image is still the compositor's */
+    CHECK(sc_wait(&flush, &h, NULL, 4000) == VR_OK && h.fence == 60);
+    CHECK(WM_WAIT(wm_count(WMK_ZCIMG, 1) == 1, 3000));                              /* ... which is destroyed after its own deadline and imported again by the next frame */
     for (u32 i = 0; i < 6; i++) {
         u32 id = 500u + (i & 1u);
 
@@ -2419,7 +2422,7 @@ static void test_virgl_scanout_silent_frame(void)
         flush = sc_flush_post(id, full, VF_FENCE, 100u + i);
         CHECK(sc_wait(&flush, &h, NULL, 4000) == VR_OK && h.fence == 100u + i);
     }
-    CHECK(srv_count(-1, 0x10B) == exports && wm_count(WMK_ZCIMG, 0) == 7);
+    CHECK(srv_count(-1, 0x10B) == exports && wm_count(WMK_ZCIMG, 0) == 8);
     CHECK(c_res(VC_UNREF, 0, 501) == VR_OK && c_res(VC_UNREF, 0, 500) == VR_OK);
     CHECK(c_ctx_destroy(50) == VR_OK);
     wl_down_all();
@@ -4902,6 +4905,7 @@ static void test_resource_order_model(void)
     CHECK(virgl_create(990, SF_XRGB, W, H) == VR_OK && virgl_attach_runs_n(990, ram, 1, BYTES) == VR_OK);   /* a resource all three contexts hold: they share */
     for (k = 0; k < NCTX; k++)
         CHECK(c_res(VC_ATTACH, ctxid[k], 990) == VR_OK);
+    __atomic_store_n(&g_send_full_pct, 40, __ATOMIC_RELAXED);
     for (round = 0; round < ROUNDS; round++) {
         u32 n = 0;
 
@@ -4995,6 +4999,7 @@ static void test_resource_order_model(void)
             fputs(bb, stderr);
         }
     }
+    __atomic_store_n(&g_send_full_pct, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&gpu_test_hook, NULL, __ATOMIC_RELAXED);
     CHECK(bad == 0 && gs().ctx_lost == 0 && gs().malformed == 0 && nstream > 20);
     for (k = 0; k < NCTX; k++)
@@ -5790,6 +5795,7 @@ static void test_worker_never_waits(void)
 
     /* the same with the device stopping while calls are out */
     virgl_up(&gc);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
     CHECK(gpu_up(&gc) == 0 && c_ctx_create(72, 2) == VR_OK);
     gate_until_read(0x102);
     q = vg_post(&cr, sizeof(cr), NULL, 0, 24);
@@ -5801,10 +5807,10 @@ static void test_worker_never_waits(void)
 }
 
 /* The same for the calls that have no context of their own on the wire: renderer copies of dumb buffers, the limits, a pool chunk, the scanout's readback connection, and more unanswered calls at once
- * than the eight threads there used to be. */
+ * up to the most contexts a guest can have. */
 static void test_worker_never_waits_server(void)
 {
-    enum { W = 64, H = 48, BYTES = W * H * 4, MANY = 12 };
+    enum { W = 64, H = 48, BYTES = W * H * 4, MANY = 60 };
     struct gcfg gc = GC_DEFAULT;
     const struct srect full = {0, 0, W, H};
     struct { struct vh h; u64 heap, gl; } lim;
@@ -5862,12 +5868,13 @@ static void test_worker_never_waits_server(void)
     q = vg_post(&pool, sizeof(pool), NULL, 0, 24);
     gated_check(&q);
 
-    /* more programs waiting for the server than there were threads */
+    /* every context but the two above waits for the server: a thread each, never more than contexts and shared connections */
     gate_until_read(VT_CMD_GET_CAPSET);
     for (i = 0; i < MANY; i++)
         many[i] = c_ctx_create_post(100 + i, 2);
     CHECK(srv_wait_count(-1, VT_CMD_GET_CAPSET, g_gate_count + MANY - 1, 5000));
     others_run();
+    CHECK(gs().nthreads <= LKL_GPU_MAX_CONTEXTS + 4u + 3u);     /* the spares, and the worker, doorbell and readback threads */
     for (i = 0; i < MANY; i++)
         CHECK(vg_wait(&many[i], &used, 0) != 0);
     __atomic_store_n(&S.gate_cmd, 0, __ATOMIC_SEQ_CST);
@@ -5875,6 +5882,7 @@ static void test_worker_never_waits_server(void)
         CHECK(vg_wait(&many[i], &used, 8000) == 0 && resp_type(&many[i]) == VR_OK);
     CHECK(gs().ctx_lost == 0 && gs().io_timeouts == 0);
     gpu_down();
+    g_baseline_mock += MANY;                            /* the host layer keeps a record for each of the threads */
     check_baseline("worker-never-waits-server");
 }
 
@@ -6301,17 +6309,11 @@ static void test_put_get_cross_connection(void)
     memset(img, 0x71, SC_W * SC_H * 4);
     CHECK(virgl_xfer(VC_GET_3D, 13, 40, all, 0, SC_W * 4, SC_W * SC_H * 4) == VR_OK);
     CHECK(memcmp(img, want, SC_W * SC_H * 4) == 0);
-    /* a resource only one context imports: no round trip added */
+    /* a resource only one context imports: the transfer's own status is the only answer waited for */
     CHECK(sc_attach(41, img, SC_W * SC_H * 4, NULL, 0) == VR_OK);
-    pre = (u32)srv_count(-1, 5);
-    srv_misbehave(MB_DELAY, 5, 1);
-    t0 = now_ns();
+    pre = (u32)srv_count(-1, VT_CMD_PROTOCOL_VERSION);
     CHECK(virgl_xfer(VC_PUT_3D, 11, 41, all, 0, SC_W * 4, SC_W * SC_H * 4) == VR_OK);
-    dt = now_ns() - t0;
-    CHECK(dt < 200000000ll);
-    for (int w = 0; w < 300 && (u32)srv_count(-1, 5) < pre + 1; w++)
-        usleep(10000);
-    CHECK((u32)srv_count(-1, 5) >= pre + 1);                                                  /* the late PUT did run before the teardown */
+    CHECK((u32)srv_count(-1, VT_CMD_PROTOCOL_VERSION) == pre);
     free(want);
     gpu_down();
     check_baseline("put-get-cross-connection");

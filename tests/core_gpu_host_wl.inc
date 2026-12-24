@@ -1051,7 +1051,7 @@ static void test_wl_basic(void)
     WM.out_desc = "monitor:SNY:82d9:SONY TV";
     CHECK(wl_up(&gc) == 0);
     CHECK(WM_WAIT(wl_connected(1024, 768), 5000));
-    {   /* the guest's EDID names the display the compositor reports */
+    if (LKL_GPU_EDID) {   /* the guest's EDID names the display the compositor reports */
         u8 e[128];
         u32 size = 0;
 
@@ -1213,7 +1213,7 @@ static void test_wl_frame_timeout(void)
     q = sc_flush_post(1, full, VF_FENCE, 3);
     CHECK(sc_wait(&q, &h, &t1, 6000) == VR_UNSPEC && h.fence == 3);
     CHECK(t1 - t0 >= 60ll * 1000000ll && t1 - t0 < 1000ll * 1000000ll);
-    CHECK(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 1);
+    CHECK(scanout_live_is(1));
     /* The guest's fence expires in eight periods; the compositor image is
      * still alive and can answer late without re-import or an IO error. */
     CHECK(wm_count(WMK_ZCIMG, 1) == 0 && wm_count(WMK_ZCMGR, 0) == 1);

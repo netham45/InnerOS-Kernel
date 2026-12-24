@@ -180,6 +180,7 @@ struct vq {
     u16 chain_n[VQ_NUM];
     int done[VQ_NUM];
     u32 done_len[VQ_NUM];
+    u32 turn[VQ_NUM];                             /* completed requests of the head: tells a request from a later one on the same head */
     int order[4096], norder;                      /* heads in completion order */
 };
 static struct vq g_vq[2];
@@ -251,6 +252,7 @@ static int vq_reap(int q)
         int i, cn = v->chain_n[id];
 
         v->done[id] = 1;
+        v->turn[id]++;
         v->done_len[id] = len;
         if (v->norder < 4096)
             v->order[v->norder++] = (int)id;
@@ -332,12 +334,12 @@ _Static_assert(sizeof(struct vh) == 24, "vh");
 #define VF_FENCE 1u
 #define VF_RING 2u
 
-struct vreq { int head; u8 *resp; u32 resp_cap; int q; };
+struct vreq { int head; u8 *resp; u32 resp_cap; int q; u32 turn; };
 
 /* Post a request: the out bytes (cmd + extra) split into `so` descriptors, a response area of `cap` bytes split into `si` descriptors (0 = none). */
 static struct vreq vg_post_q(int q, const void *cmd, u32 cmdlen, const void *extra, u32 extralen, u32 cap, int so, int si)
 {
-    struct vreq r = { -1, NULL, cap, q };
+    struct vreq r = { -1, NULL, cap, q, 0 };
     u32 total = cmdlen + extralen, off = 0, i;
     u8 *out = scratch(total + 8);
     struct seg segs[300];
@@ -381,6 +383,8 @@ static struct vreq vg_post_q(int q, const void *cmd, u32 cmdlen, const void *ext
     }
     (void)i;
     r.head = vq_post(q, segs, n);
+    if (r.head >= 0)
+        r.turn = g_vq[q].turn[r.head];
     return r;
 }
 static struct vreq vg_post(const void *cmd, u32 cmdlen, const void *extra, u32 extralen, u32 cap)
@@ -393,6 +397,14 @@ static int vg_wait(const struct vreq *r, u32 *used, int timeout_ms)
 }
 static u32 resp_type(const struct vreq *r) { u32 t; memcpy(&t, r->resp, 4); return t; }
 static void resp_hdr(const struct vreq *r, struct vh *h) { memcpy(h, r->resp, sizeof(*h)); }
+
+/* The server holds `n` exported scanout images.  A release is queued by the job that drops the image and sent by the worker's loop after it, so it may come just behind the job's answer. */
+static int scanout_live_is(int n)
+{
+    for (int i = 0; i < 2000 && __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) != n; i++)
+        usleep(500);
+    return __atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == n;
+}
 
 static void mkh(struct vh *h, u32 type, u32 flags, u64 fence, u32 ctx, u32 ring)
 {
@@ -627,7 +639,11 @@ static char g_dir[64];
  * keeps its released td-hash records pooled until host_fini; this covers
  * their high-water mark across the full suite, not device allocations.
  * g_dev_live, native fds, mappings and final MOCK_LIVE()==0 stay exact. */
+#if defined(__SANITIZE_ADDRESS__)
+#define MOCK_SLACK 1024             /* ASan keeps freed thread objects back, so new threads have new addresses and the core's address index (host_tls.c cur_slot) grows; MOCK_LIVE()==0 at the end is still exact */
+#else
 #define MOCK_SLACK 32
+#endif
 static int g_baseline_fds, g_baseline_mock;
 static int g_added;
 

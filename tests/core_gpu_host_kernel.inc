@@ -53,6 +53,7 @@ static long kq_waits, kq_adds, kq_dels, kq_wakes;
 static int kq_old_write, kq_old_write_refused;
 static int kq_tx_short_next, kq_tx_fd = -1, kq_tx_paused;
 static int kq_tx_kq = -1;
+static u32 g_send_full_pct;                           /* this share of the non-blocking sends finds the socket full (a FreeBSD unix socket takes 8 KiB) */
 static unsigned long kq_tx_cookie, kq_injected_cookie;
 /* Preserve the pre-destroy slot-0 cookies: the test can deliver a kqueue
  * result after the registration has been removed and its fd reused. */
@@ -453,6 +454,7 @@ static int m_kern_sendit(void *td, int fd, void *mhv, int flags, void *ctl, int 
     char control[CMSG_SPACE(sizeof(int))];
     ssize_t n;
     int fe, short_tx = 0;
+    u32 cmd = 0;
 
     char cbuf[CMSG_SPACE(sizeof(int) * 4)];
 
@@ -468,12 +470,23 @@ static int m_kern_sendit(void *td, int fd, void *mhv, int flags, void *ctl, int 
         return GB_EAGAIN;
     }
     /* a fixed request (RESOURCE_ATTACH_GLOBAL, SUBMIT_STATUS), not the command stream in front of it */
-    if ((flags & GB_MSG_DONTWAIT) && iov.iov_len >= 8 && (((const u32 *)iov.iov_base)[1] == 0x101 || ((const u32 *)iov.iov_base)[1] == 0x109) &&
+    if (iov.iov_len >= 8)
+        memcpy(&cmd, (const char *)iov.iov_base + 4, 4);
+    if ((flags & GB_MSG_DONTWAIT) && (cmd == 0x101 || cmd == 0x109) &&
         __atomic_exchange_n(&kq_tx_short_next, 0, __ATOMIC_ACQ_REL)) {
         if (iov.iov_len < 4)
             abort();
         short_tx = 1;
         iov.iov_len = 3;                 /* fragment even the fixed-size request header */
+    }
+    if ((flags & GB_MSG_DONTWAIT) && ctl == NULL && __atomic_load_n(&g_send_full_pct, __ATOMIC_RELAXED) != 0) {
+        static u32 state = 1;
+        const u32 x = __atomic_add_fetch(&state, 0x9e3779b9u, __ATOMIC_RELAXED);
+
+        if (((x ^ x >> 15) * 0x2c1b3c6du >> 16) % 100u < __atomic_load_n(&g_send_full_pct, __ATOMIC_RELAXED)) {
+            usleep(x % 300u);
+            return GB_EAGAIN;
+        }
     }
     if (ctl != NULL) {                                /* SCM_RIGHTS in the FreeBSD layout (u32 len, int level, int type, ints at 16): the Wayland client sends pool descriptors; consumed whatever happens */
         struct mmbuf *c = ctl;

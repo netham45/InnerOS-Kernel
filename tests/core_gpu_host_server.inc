@@ -42,6 +42,8 @@ struct srv_res { int used; u32 id; int fd; u64 size; int imported; };
 struct srv_conn {
     int used, fd, alive, created, version_ok, ctx_inited, id;
     u32 capset_id, last_submit_status;
+    u64 pending_bytes;                           /* its chunked runs request in progress */
+    u32 pending_have;
     int transfer_status_enabled;                 /* GET_PARAM(0x10A6): raw status precedes every GET/PUT result */
     int renderer_in_error;                       /* vrend marks its own GL context sticky on decode error */
     pthread_t th;

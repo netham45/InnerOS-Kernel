@@ -81,17 +81,13 @@ void lkl_target_ram_frames(struct lkl_ram_frame *f, unsigned long nframes)
     }
 }
 
-int lkl_target_ram_take(unsigned long bytes, struct lkl_ram_frame *f, unsigned long nframes)
+/* The ledger as BOOT leaves it: the taken bytes are the guest's.  A device's stop gives everything back at once and the RAM with it (dev_gpu.c gpu_guest_release_all), so a page whose record was
+ * still open then keeps its class until the next BOOT: a test that reads classes after other devices have come and gone starts from here. */
+static void td_ledger_boot(void)
 {
-    unsigned long long left = bytes;
+    unsigned long long left = TD.taken;
     unsigned i;
 
-    td_setup();
-    if (TD.taken != 0 || bytes > RAM_BYTES || (unsigned long long)nframes * 4096 != bytes)
-        return -1;
-    TD.taken = bytes;
-    if (TD.ledger == NULL)
-        TD.ledger = malloc(lkl_pgown_bytes(TD.run, TD.nruns));   /* the test's own memory, as the PS5 gives the donation's tail: not the dev layer's */
     lkl_pgown_arm(TD.run, TD.nruns, TD.ledger);
     for (i = 0; i < TD.nruns && left != 0; i++) {
         const unsigned long long take = TD.run[i].bytes < left ? TD.run[i].bytes : left;
@@ -99,6 +95,17 @@ int lkl_target_ram_take(unsigned long bytes, struct lkl_ram_frame *f, unsigned l
         lkl_pgown_claim("ram-take", TD.run[i].pa, take, PGO_FREE, PGO_GUEST, 0, PGO_HERE);
         left -= take;
     }
+}
+
+int lkl_target_ram_take(unsigned long bytes, struct lkl_ram_frame *f, unsigned long nframes)
+{
+    td_setup();
+    if (TD.taken != 0 || bytes > RAM_BYTES || (unsigned long long)nframes * 4096 != bytes)
+        return -1;
+    TD.taken = bytes;
+    if (TD.ledger == NULL)
+        TD.ledger = malloc(lkl_pgown_bytes(TD.run, TD.nruns));   /* the test's own memory, as the PS5 gives the donation's tail: not the dev layer's */
+    td_ledger_boot();
     if (f != NULL)
         lkl_target_ram_frames(f, nframes);
     return 0;
