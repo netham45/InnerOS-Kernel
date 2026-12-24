@@ -877,79 +877,42 @@ vt_probe_transfer_status(struct gpu_dev *g, struct vt_conn *c)
     return e == 0 && !c->transfer_status_supported ? GB_EPROTO : e;
 }
 
-/* ONE data byte carrying SCM_RIGHTS for `fd` of OUR table, in its own message (FreeBSD control layout: u32 len, int level, int type, the ints at offset 16).  kern_sendit consumes
+/* ONE data byte carrying SCM_RIGHTS for `fd` of OUR table, in its own message (FreeBSD control layout: u32 len, int level, int type, the ints at offset 16).  One attempt: kern_sendit consumes
  * the control mbuf whatever the outcome, so every attempt builds a new one. */
 static int
-vt_send_fd(struct gpu_dev *g, struct vt_conn *c, int fd)
+vt_send_fd(struct gpu_dev *g, struct vt_conn *c, int fd, int flags)
 {
     void *td = dev_curthread();
-    u64 deadline = vt_deadline(g, c);
-
-    for (;;) {
-        struct fb_iovec iov;
-        struct fb_msghdr mh;
-        u8 byte = 0, *d;
-        u32 len = 16 + 4, space = (len + 7u) & ~7u, level = GB_SOL_SOCKET, type = GB_SCM_RIGHTS;
-        void *m;
-        int e;
-
-        if (DK(m_get2) == NULL)
-            return GB_ENOSYS;
-        m = DK(m_get2)((int)space, 0x0002 /* M_WAITOK */, 14 /* MT_CONTROL */, 0);
-        if (m == NULL)
-            return GB_ENOMEM;
-        d = *(u8 **)((u8 *)m + KB->mbuf_m_data);
-        dev_memset(d, 0, space);
-        dev_memcpy(d, &len, 4);
-        dev_memcpy(d + 4, &level, 4);
-        dev_memcpy(d + 8, &type, 4);
-        dev_memcpy(d + 16, &fd, 4);
-        *(int *)((u8 *)m + KB->mbuf_m_len) = (int)space;
-        iov.base = &byte;
-        iov.len = 1;
-        dev_memset(&mh, 0, sizeof(mh));
-        mh.iov = &iov;
-        mh.iovlen = 1;
-        GPU_PF_VAR(pf_t, gpu_pf_stamp());
-        e = DK(kern_sendit)(td, c->fd, &mh, GB_MSG_NOSIGNAL, m, (int)KB->k_UIO_SYSSPACE);
-        VT_PF_IO(GPU_VTEST_SEND, c, pf_t, e, e == 0 && td_rv0(td) == 1 ? 1 : 0);
-        if (e == 0) {
-            long n = td_rv0(td);
-
-            return n == 1 ? 0 : GB_EPIPE;
-        }
-        if (e == GB_EAGAIN || e == GB_EINTR || e == DEV_B_ERESTART) {
-            int x = vt_expired(g, c, deadline);
-
-            if (x != 0)
-                return x;
-            continue;
-        }
-        return e;
-    }
-}
-
-int
-vt_res_import(struct gpu_dev *g, struct vt_conn *c, u32 res_id, u64 size, int fd, u32 *status)
-{
-    u32 req[4], words = 0, r = 0;
+    struct fb_iovec iov;
+    struct fb_msghdr mh;
+    u8 byte = 0, *d;
+    u32 len = 16 + 4, space = (len + 7u) & ~7u, level = GB_SOL_SOCKET, type = GB_SCM_RIGHTS;
+    void *m;
     int e;
 
-    req[0] = res_id;
-    req[1] = (u32)size;
-    req[2] = (u32)(size >> 32);
-    req[3] = fd < 0 ? VT_IMPORT_GUEST_PAGES : 0;
-    e = vt_send_cmd(g, c, VT_CMD_RESOURCE_IMPORT, req, 4);
-    if (e == 0 && fd >= 0)
-        e = vt_send_fd(g, c, fd);
-    if (e == 0)
-        e = vt_reply(g, c, VT_CMD_RESOURCE_IMPORT, 1, &words);
-    if (e == 0 && words != 1)
-        e = GB_EPROTO;
-    if (e == 0)
-        e = vt_recv(g, c, &r, 4);
-    if (e == 0)
-        *status = r;
+    (void)g;
+    if (DK(m_get2) == NULL)
+        return GB_ENOSYS;
+    m = DK(m_get2)((int)space, 0x0002 /* M_WAITOK */, 14 /* MT_CONTROL */, 0);
+    if (m == NULL)
+        return GB_ENOMEM;
+    d = *(u8 **)((u8 *)m + KB->mbuf_m_data);
+    dev_memset(d, 0, space);
+    dev_memcpy(d, &len, 4);
+    dev_memcpy(d + 4, &level, 4);
+    dev_memcpy(d + 8, &type, 4);
+    dev_memcpy(d + 16, &fd, 4);
+    *(int *)((u8 *)m + KB->mbuf_m_len) = (int)space;
+    iov.base = &byte;
+    iov.len = 1;
+    dev_memset(&mh, 0, sizeof(mh));
+    mh.iov = &iov;
+    mh.iovlen = 1;
+    GPU_PF_VAR(pf_t, gpu_pf_stamp());
+    e = DK(kern_sendit)(td, c->fd, &mh, GB_MSG_NOSIGNAL | flags, m, (int)KB->k_UIO_SYSSPACE);
+    VT_PF_IO(GPU_VTEST_SEND, c, pf_t, e, e == 0 && td_rv0(td) == 1 ? 1 : 0);
+    if (e == 0 && td_rv0(td) != 1)
+        e = GB_EPIPE;
     return e;
 }
 
@@ -1097,7 +1060,7 @@ vt_global_words(u32 *w, const struct vgpu_res_create_3d *cmd)
     w[8] = cmd->last_level; w[9] = cmd->nr_samples; w[10] = cmd->flags;
 }
 
-static int vt_fixed_request(struct gpu_dev *g, struct vt_conn *c, u32 op, const u32 *args, u32 nargs, u32 nreply, u64 deadline_ms);
+static int vt_fixed_request(struct gpu_dev *g, struct vt_conn *c, u32 op, const u32 *args, u32 nargs, u32 nreply, u64 deadline_ms, int fd);
 
 int
 vt_size_3d_start(struct gpu_dev *g, struct vt_conn *c, const struct vgpu_res_create_3d *cmd)
@@ -1106,7 +1069,7 @@ vt_size_3d_start(struct gpu_dev *g, struct vt_conn *c, const struct vgpu_res_cre
 
     vt_global_words(head, cmd);
     head[0] = 0;
-    return vt_fixed_request(g, c, VT_CMD_SIZE_3D, head, 11, 4, vt_deadline(g, c));
+    return vt_fixed_request(g, c, VT_CMD_SIZE_3D, head, 11, 4, vt_deadline(g, c), -1);
 }
 
 int
@@ -1552,12 +1515,28 @@ vt_fixed_send_step(struct gpu_dev *g, struct vt_conn *c, int block)
         if (!block)
             return GB_EAGAIN;
     }
+    while (x->fd1 != 0) {
+        int e = vt_send_fd(g, c, x->fd1 - 1, block ? 0 : GB_MSG_DONTWAIT);
+
+        if (e == 0) {
+            x->fd1 = 0;
+            break;
+        }
+        if (e != GB_EAGAIN && e != GB_EINTR && e != DEV_B_ERESTART)
+            return e;
+        if (!block)
+            return GB_EAGAIN;
+        if (gpu_should_abort(g))
+            return GB_ECANCELED;
+        if (vt_now_ms() >= x->deadline_ms)
+            return GB_ETIMEDOUT;
+    }
     return 0;
 }
 
 static int
 vt_fixed_request(struct gpu_dev *g, struct vt_conn *c, u32 op, const u32 *args,
-                 u32 nargs, u32 nreply, u64 deadline_ms)
+                 u32 nargs, u32 nreply, u64 deadline_ms, int fd)
 {
     struct vt_fixed *x = &c->fixed;
     int e;
@@ -1572,6 +1551,7 @@ vt_fixed_request(struct gpu_dev *g, struct vt_conn *c, u32 op, const u32 *args,
     x->len = (u8)((2u + nargs) * sizeof(u32));
     x->rx_len = (u8)((2u + nreply) * sizeof(u32));
     x->sent = x->received = 0;
+    x->fd1 = fd + 1;
     x->deadline_ms = deadline_ms;
 #if LKL_TARGET_GPU_CTX_TRACE
     x->started_ms = vt_now_ms();
@@ -1609,7 +1589,7 @@ vt_blob_start(struct gpu_dev *g, struct vt_conn *c, u32 flags, u64 size, u64 blo
     const u32 req[7] = { VT_BLOB_TYPE_HOST3D, flags, (u32)size, (u32)(size >> 32),
                          (u32)blob_id, (u32)(blob_id >> 32), virgl_res_id };
 
-    return vt_fixed_request(g, c, VT_CMD_RESOURCE_CREATE_BLOB, req, virgl_res_id ? 7 : 6, 0, vt_deadline(g, c));
+    return vt_fixed_request(g, c, VT_CMD_RESOURCE_CREATE_BLOB, req, virgl_res_id ? 7 : 6, 0, vt_deadline(g, c), -1);
 }
 
 /* The host can split any field, including the data byte that carries the
@@ -1644,7 +1624,7 @@ vt_sync_create_start(struct gpu_dev *g, struct vt_conn *c)
 {
     const u32 req[2] = {0, 0};
 
-    return vt_fixed_request(g, c, VT_CMD_SYNC_CREATE, req, 2, 1, vt_deadline(g, c));
+    return vt_fixed_request(g, c, VT_CMD_SYNC_CREATE, req, 2, 1, vt_deadline(g, c), -1);
 }
 
 int
@@ -1687,14 +1667,14 @@ vt_sync_wait_start(struct gpu_dev *g, struct vt_conn *c, u32 sync_id, u64 value)
 {
     const u32 req[] = {0, VT_WAIT_INFINITE, sync_id, (u32)value, (u32)(value >> 32)};
 
-    return vt_fixed_request(g, c, VT_CMD_SYNC_WAIT, req, 5, 0, vt_deadline(g, c));
+    return vt_fixed_request(g, c, VT_CMD_SYNC_WAIT, req, 5, 0, vt_deadline(g, c), -1);
 }
 
 /* The sync's current value: one ordered round trip that covers every fence already reached (the doorbell of the oldest fires; the rest need no wait of their own). */
 int
 vt_sync_read_start(struct gpu_dev *g, struct vt_conn *c, u32 sync_id)
 {
-    return vt_fixed_request(g, c, VT_CMD_SYNC_READ, &sync_id, 1, 2, vt_deadline(g, c));
+    return vt_fixed_request(g, c, VT_CMD_SYNC_READ, &sync_id, 1, 2, vt_deadline(g, c), -1);
 }
 
 int
@@ -1766,7 +1746,15 @@ vt_blob_step(struct gpu_dev *g, struct vt_conn *c, struct vt_blob_reply *out)
 int
 vt_fixed_start(struct gpu_dev *g, struct vt_conn *c, u32 op, const u32 *arg)
 {
-    return vt_fixed_request(g, c, op, arg, arg != NULL, 1, vt_deadline(g, c));
+    return vt_fixed_request(g, c, op, arg, arg != NULL, 1, vt_deadline(g, c), -1);
+}
+
+int
+vt_import_start(struct gpu_dev *g, struct vt_conn *c, u32 res_id, u64 size, int fd)
+{
+    const u32 args[4] = {res_id, (u32)size, (u32)(size >> 32), fd < 0 ? VT_IMPORT_GUEST_PAGES : 0};
+
+    return vt_fixed_request(g, c, VT_CMD_RESOURCE_IMPORT, args, 4, 1, vt_deadline(g, c), fd);
 }
 
 int
@@ -1775,7 +1763,7 @@ vt_retire_start(struct gpu_dev *g, struct vt_conn *c, u32 kind, u32 id, u64 nonc
 {
     const u32 args[4] = {kind, id, (u32)nonce, (u32)(nonce >> 32)};
 
-    return vt_fixed_request(g, c, VT_CMD_RESOURCE_RETIRE, args, 4, 5, deadline_ms);
+    return vt_fixed_request(g, c, VT_CMD_RESOURCE_RETIRE, args, 4, 5, deadline_ms, -1);
 }
 
 int

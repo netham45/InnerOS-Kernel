@@ -1816,6 +1816,7 @@ ctx_release(struct gpu_dev *g, struct gpu_ctx *c)
         struct gpu_job *j = c->attach_job;
 
         c->attach_job = NULL;
+        c->attach_import = 0;
         g->pending_attaches--;
         if (__atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE))
             job_put(g, j);
@@ -2608,6 +2609,7 @@ static int virgl_status_apply(struct gpu_dev *g, struct gpu_ctx *c, u32 status);
 /* Register the single worker-owned continuation and its absolute deadline. */
 static int ctx_settle_status(struct gpu_dev *g, struct vt_conn *vc);
 static void vs_status_fail(struct gpu_dev *g, struct gpu_ctx *c, const char *phase, int err);
+static struct gpu_res *res_find_blob(struct gpu_dev *g, u32 id);
 static void blob_status_step(struct gpu_dev *g, struct gpu_ctx *c);
 static void
 vs_pending_set(struct gpu_dev *g, struct gpu_ctx *c)
@@ -2906,6 +2908,41 @@ gpu_pf_submit_wait(struct gpu_vsub *vs, u32 reason, u32 ctx)
 }
 #endif
 
+/* The server answered the RESOURCE_IMPORT of c->attach_job.  The blob may have gone meanwhile (its owner was destroyed): the server's alias is then dropped again. */
+static void
+import_finish(struct gpu_dev *g, struct gpu_ctx *c, u32 status)
+{
+    struct gpu_job *j = c->attach_job;
+    struct gpu_res *r = res_find_blob(g, c->attach_id);
+    const u32 srv_id = c->attach_import, slot = ctx_slot(g, c);
+    int e = 0;
+
+    GPU_PF_UNWAIT(j);
+    c->attach_job = NULL;
+    c->attach_import = 0;
+    g->pending_attaches--;
+    if (r != NULL && (r->srv_id != srv_id || r->state == GR_FREE))
+        r = NULL;
+    if (r == NULL && status == 0)
+        e = vt_res_unref(g, &c->c, srv_id);
+    if (e != 0 || watch_arm(g, c) != 0) {
+        ctx_lose(g, c, GL_WATCH_ARM);
+        job_err(g, j, VGPU_RESP_ERR_UNSPEC);
+        return;
+    }
+    if (status != 0 || r == NULL) {
+        GST_ADD(g, import_errors, 1);
+        job_err(g, j, status == (u32)GB_ENOMEM ? VGPU_RESP_ERR_OUT_OF_MEMORY : VGPU_RESP_ERR_INVALID_RESOURCE_ID);
+        return;
+    }
+    res_set_import(r, slot);
+    ctx_share_note(g, r, slot);
+    GST_ADD(g, imports, 1);
+    GST_ADD(g, imports_live, 1);
+    gpu_pk32(&gpu_gx.pk_imports, (u32)GST_GET(g, imports_live));
+    job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+}
+
 /* Resume the fixed wire transaction, then release its guest continuation.
  * A legacy synchronous operation on this same socket can drain it in place. */
 static int
@@ -2918,6 +2955,14 @@ vs_status_step(struct gpu_dev *g, struct gpu_ctx *c, int block)
         if (!vt_fixed_active(&c->c))
             return 0;
         watch_pause(g, c);
+        if (c->attach_job != NULL && c->attach_import != 0 && c->c.fixed.fd1 != 0) {   /* the socket was full: the descriptor still goes out, so the blob it belongs to must still be there */
+            const struct gpu_res *r = res_find_blob(g, c->attach_id);
+
+            if (r == NULL || r->srv_id != c->attach_import || r->fd != c->c.fixed.fd1 - 1) {
+                vs_status_fail(g, c, "import/resource-gone", GB_ENOENT);
+                return GB_ENOENT;
+            }
+        }
         if (c->vs.stage == VS_STAGE_REPLY) {        /* a staged transfer's SYNC_WAIT: its doorbell goes on the pump and the wire is free until it fires */
             e = virgl_stage_arm(g, c);
             if (e == GB_EAGAIN) {
@@ -2967,6 +3012,11 @@ vs_status_step(struct gpu_dev *g, struct gpu_ctx *c, int block)
             return e;
         }
         vs_pending_clear(g, c);
+        if (c->attach_job != NULL && c->attach_import != 0) {
+            import_finish(g, c, status);
+            ctx_reply_resumed(g, c);
+            return c->state == GC_LIVE ? 0 : GB_ECONNRESET;
+        }
         if (c->attach_job != NULL) {
             struct gpu_job *j = c->attach_job;
             struct gpu_res *r = res_find(g, c->attach_id);
@@ -3205,6 +3255,8 @@ vs_status_fail(struct gpu_dev *g, struct gpu_ctx *c, const char *phase, int err)
     if (err == GB_EINVAL)                           /* a watcher/transport error is not a malformed guest stream */
         err = GB_EPROTO;
     VT_TRACE_FAIL(&c->c, phase, err);
+    if (c->attach_job != NULL && c->attach_import != 0)
+        GST_ADD(g, import_errors, 1);
     vs_pending_clear(g, c);
     GPU_AS_NOTE(g, failed);
     watch_pause(g, c);
@@ -4401,7 +4453,7 @@ do_attach(struct gpu_dev *g, struct gpu_job *j, int attach)
          * separate renderer contexts.  Import under the Venus server ID:
          * guest PIPE_RESOURCE_SET_TYPE refers to that high-half ID.  Keep
          * the import until DETACH, UNREF, or connection teardown. */
-        u32 status = 0, slot = ctx_slot(g, c);
+        u32 slot = ctx_slot(g, c);
         int e;
 
         if (c->state != GC_LIVE || !c->can_import || r->state == GR_FREE ||
@@ -4432,10 +4484,9 @@ do_attach(struct gpu_dev *g, struct gpu_job *j, int attach)
             job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
             return;
         }
+        /* The server answers only once the producer's submitted GPU work finished, which may need this worker (a ring notify): the importing context alone waits. */
         watch_pause(g, c);
-        GPU_PF_WAIT(j, GPF_WAIT_IMPORT_REPLY, r->id);
-        e = vt_res_import(g, &c->c, r->srv_id, r->size, r->gents != NULL ? -1 : r->fd, &status);
-        GPU_PF_UNWAIT(j);
+        e = vt_import_start(g, &c->c, r->srv_id, r->size, r->gents != NULL ? -1 : r->fd);
         if (e != 0) {
             if (e != GB_ECANCELED)
                 GPU_IO_ERR(g);
@@ -4444,21 +4495,15 @@ do_attach(struct gpu_dev *g, struct gpu_job *j, int attach)
             job_err(g, j, VGPU_RESP_ERR_UNSPEC);
             return;
         }
-        if (watch_arm(g, c) != 0)
-            ctx_lose(g, c, GL_WATCH_ARM);
-        if (status != 0) {
-            GST_ADD(g, import_errors, 1);
-            job_err(g, j, status == (u32)GB_ENOMEM ? VGPU_RESP_ERR_OUT_OF_MEMORY : VGPU_RESP_ERR_INVALID_RESOURCE_ID);
-            return;
-        }
-        if (c->state == GC_LIVE) {
-            res_set_import(r, slot);
-            ctx_share_note(g, r, slot);
-            GST_ADD(g, imports, 1);
-            GST_ADD(g, imports_live, 1);
-            gpu_pk32(&gpu_gx.pk_imports, (u32)GST_GET(g, imports_live));
-        }
-        job_reply(g, j, c->state == GC_LIVE ? VGPU_RESP_OK_NODATA : VGPU_RESP_ERR_UNSPEC, NULL, 0);
+        c->attach_job = j;
+        c->attach_id = r->id;
+        c->attach_import = r->srv_id;
+        GPU_PF_WAIT(j, GPF_WAIT_IMPORT_REPLY, r->id);
+        g->pending_attaches++;
+        vs_pending_set(g, c);
+        e = watch_arm(g, c);
+        if (e != 0)
+            vs_status_fail(g, c, "event/import-watch", e);
         return;
     }
     if (c->state != GC_LIVE) {

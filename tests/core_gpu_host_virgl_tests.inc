@@ -4264,16 +4264,6 @@ static void test_retire_stage_timers(void)
     check_baseline("retire-stage-timers");
 }
 
-static struct vreq c_res_post(u32 type, u32 ctx, u32 res)
-{
-    struct { struct vh h; u32 a, b; } c;
-
-    mkh(&c.h, type, 0, 0, ctx, 0);
-    c.a = res;
-    c.b = 0;
-    return vg_post(&c, sizeof(c), NULL, 0, 24);
-}
-
 static void snapshot_up(struct gcfg *gc)
 {
     gc->flags = LKL_GPU_F_VIRGL;

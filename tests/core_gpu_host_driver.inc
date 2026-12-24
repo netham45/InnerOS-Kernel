@@ -499,6 +499,17 @@ static u32 c_res(u32 type, u32 ctx, u32 res)
 struct ment { u64 addr; u32 len, pad; } __attribute__((packed));
 struct c3d { struct vh h; u32 res, target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags, pad; } __attribute__((packed));
 
+/* c_res without waiting for the answer. */
+static struct vreq c_res_post(u32 type, u32 ctx, u32 res)
+{
+    struct { struct vh h; u32 a, b; } c;
+
+    mkh(&c.h, type, 0, 0, ctx, 0);
+    c.a = res;
+    c.b = 0;
+    return vg_post(&c, sizeof(c), NULL, 0, 24);
+}
+
 static u32 c_set_limits(u64 heap, u64 gl)
 {
     struct { struct vh h; u64 heap, gl; } c;

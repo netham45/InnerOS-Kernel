@@ -466,6 +466,7 @@ struct vt_fixed {
     u64 deadline_ms;
     u32 tx[13], rx[10];              /* SIZE_3D sends 11 words; blob receives header, id, kind record and fd byte */
     u8 len, sent, received, rx_len;  /* byte cursors; len == 0 means idle */
+    int fd1;                         /* a descriptor + 1 still to be sent behind the request bytes (SCM_RIGHTS), 0 = none */
 #if LKL_TARGET_GPU_CTX_TRACE
     u32 stall_stage;
     u64 started_ms;
@@ -501,7 +502,7 @@ struct vt_conn {
 static inline int vt_fixed_active(const struct vt_conn *c) { return c->fixed.len != 0; }
 /* The ordered exchange in flight is a RESOURCE_RETIRE frame (a proof poll), not a submit status, sync wait or blob reply.  A pending proof between two polls owns nothing of the wire. */
 static inline int vt_fixed_retire(const struct vt_conn *c) { return c->fixed.len != 0 && c->fixed.tx[1] == VT_CMD_RESOURCE_RETIRE; }
-static inline int vt_fixed_writing(const struct vt_conn *c) { return c->fixed.sent < c->fixed.len; }
+static inline int vt_fixed_writing(const struct vt_conn *c) { return c->fixed.len != 0 && (c->fixed.sent < c->fixed.len || c->fixed.fd1 != 0); }
 #if LKL_TARGET_GPU_CTX_TRACE
 #define VT_CTX_TRACE_CMD(c, op) do { (c)->trace_cmd = (op); (c)->trace_error = 0; (c)->trace_phase = NULL; (c)->tx_cmds++; } while (0)
 #define VT_TRACE_FAIL(c, phase, err) do { if ((c)->trace_error == 0) { (c)->trace_error = (err); (c)->trace_phase = (phase); } } while (0)
@@ -558,9 +559,9 @@ int  vt_ping(struct gpu_dev *g, struct vt_conn *c);
 int  vt_probe_import(struct gpu_dev *g, struct vt_conn *c, int *supported);  /* GET_PARAM(RESOURCE_IMPORT); *supported = 1 only when the server says so AND the m_get2 import exists */
 int  vt_probe_submit_status(struct gpu_dev *g, struct vt_conn *c); /* old-server EOF/timeout reconnects without querying 0x109 */
 int  vt_probe_transfer_status(struct gpu_dev *g, struct vt_conn *c);
-/* RESOURCE_IMPORT: sends `fd` (a descriptor of the kproc table; it stays ours) with the command, or no descriptor for a guest-page blob (fd < 0: VT_IMPORT_GUEST_PAGES); *status = the server's errno
- * (0 = imported).  A nonzero RETURN means the connection broke. */
-int  vt_res_import(struct gpu_dev *g, struct vt_conn *c, u32 res_id, u64 size, int fd, u32 *status);
+/* RESOURCE_IMPORT as a fixed transaction (the server answers only after the producer's submitted GPU work finished): sends `fd` (a descriptor of the kproc table; it stays ours) with the command, or
+ * no descriptor for a guest-page blob (fd < 0: VT_IMPORT_GUEST_PAGES); the answer's status = the server's errno (0 = imported) (vt_fixed_step). */
+int  vt_import_start(struct gpu_dev *g, struct vt_conn *c, u32 res_id, u64 size, int fd);
 /* Guest memory (docs/PS5_GPU_GUEST_MEMORY.md); `runs` are wire runs (gpu_guest_runs).  A nonzero return means the connection broke; *status = the server's errno. */
 int  vt_probe_guest_gpu(struct gpu_dev *g, struct vt_conn *c);              /* GET_PARAM(VT_PARAM_GUEST_GPU): 0 only for [1, 1], else GB_EPROTO (or the wire error) */
 int  vt_set_limits(struct gpu_dev *g, struct vt_conn *c, u64 heap, u64 gl_vram, u32 *status);
@@ -895,6 +896,7 @@ struct gpu_ctx {
     u32 nunref, unref_cap;
     struct gpu_job *attach_job;      /* outstanding RESOURCE_ATTACH_GLOBAL reply */
     u32 attach_id, attach_vseq;
+    u32 attach_import;              /* the pending attach is a RESOURCE_IMPORT of this server id (0 = RESOURCE_ATTACH_GLOBAL) */
     struct gpu_job *dq_head, *dq_tail;  /* jobs of this context that arrived while its status was pending, in arrival order (and, behind them, the jobs of contexts that SHARE a resource with it: see `share`) */
     u64 share[GPU_CTX_TABLE / 64u];     /* the context slots that have imported a resource this context has imported too (symmetric, kept until either context is released): a job of one of them must not run before this context's pending stream executed */
     u64 rewait_rings;               /* rings whose next SYNC_WAIT was due while the status was pending (their doorbell fired) */

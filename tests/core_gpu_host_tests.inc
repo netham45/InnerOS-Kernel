@@ -1564,6 +1564,34 @@ static void test_import(void)
     check_baseline("import-teardown");
 }
 
+/* The server answers RESOURCE_IMPORT only once the producer's submitted GPU work finished: the importing program waits, nobody else does. */
+static void test_import_pending(void)
+{
+    struct vreq att, sub2, sub3;
+    u32 used, cmd[2] = { 0, 0 };
+
+    srv_reset();
+    __atomic_store_n(&S.import_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.fence_auto, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&GC_DEFAULT) == 0);
+    CHECK(c_ctx_create(1, 4) == VR_OK && c_ctx_create(2, 4) == VR_OK && c_ctx_create(3, 4) == VR_OK);
+    CHECK(c_blob(1, 50, 2, 7, 1, 4096, 0) == VR_OK);
+    __atomic_store_n(&S.import_gate, 1, __ATOMIC_SEQ_CST);
+    att = c_res_post(VC_ATTACH, 2, 50);
+    CHECK(srv_wait_count(2, 0x100, 1, 3000));
+    sub2 = c_submit_post(2, 0, 1, 7, cmd, sizeof(cmd), sizeof(cmd), 0);      /* the importer's own later work waits behind the import */
+    sub3 = c_submit_post(3, 0, 1, 8, cmd, sizeof(cmd), sizeof(cmd), 0);
+    CHECK(vg_wait(&sub3, &used, 3000) == 0 && resp_type(&sub3) == VR_OK);
+    CHECK(c_ctx_create(4, 4) == VR_OK && c_blob(1, 51, 2, 7, 2, 4096, 0) == VR_OK);
+    CHECK(!vq_done(0, att.head) && !vq_done(0, sub2.head));
+    __atomic_store_n(&S.import_gate, 0, __ATOMIC_SEQ_CST);
+    CHECK(vg_wait(&att, &used, 3000) == 0 && resp_type(&att) == VR_OK);
+    CHECK(vg_wait(&sub2, &used, 3000) == 0 && resp_type(&sub2) == VR_OK);
+    CHECK(gs().imports == 1 && gs().imports_live == 1 && gs().ctx_lost == 0);
+    gpu_down();
+    check_baseline("import-pending");
+}
+
 /* A high-index LIVE context after many LOST create ids must have its own
  * importer bit; slot 64 cannot alias slot 0 (the original 64-bit mask did). */
 static void test_import_upper_slots(void)

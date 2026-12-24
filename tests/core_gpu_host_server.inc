@@ -100,6 +100,7 @@ static struct {
     u32 runs_status_at;
     int import_support;                          /* S1: GET_PARAM(0x100) answers 1 and RESOURCE_IMPORT works; resource ids are then unique across connections */
     int import_status;                           /* S1: force this status in the RESOURCE_IMPORT reply (0 = the server's own checks) */
+    int import_gate;                             /* S1: RESOURCE_IMPORT is not answered while nonzero (the producer's GPU work has not finished) */
     int virgl_mode;                              /* fake vrend with global 3D ids and pixel transfers */
     int rb_delay_ms;                            /* hold only virgl GET after decoding, without blocking any other vtest socket */
     int rb_active;                              /* the delayed GET is inside the server */
@@ -778,6 +779,8 @@ static void *srv_conn_main(void *arg)
                 break;
             }
             case 0x100: {                               /* RESOURCE_IMPORT [id, size lo, size hi, 0] + the descriptor message */
+                while (__atomic_load_n(&S.import_gate, __ATOMIC_SEQ_CST))
+                    usleep(1000);
                 struct stat st;
                 u64 size;
                 int fd, k, found = 0;
