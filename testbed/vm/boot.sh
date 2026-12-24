@@ -2,6 +2,8 @@
 # FreeBSD slot VM, as root: start gpud under the pool layer and boot the Ubuntu guest on this side's core.
 #   boot.sh SIDE RUN RAM_MIB CAP_MIB REGION_MIB ROOT_IMAGE [GROW_BYTES]
 # TB_CMDLINE_EXTRA (environment): core options for the guest command line, e.g. blk_bfs=1 (the console's disk model).
+# TB_SCANOUT (environment): WIDTHxHEIGHT of a display for the guest (KMS on virtio-gpu); none without it.
+# TB_HOLD_BYTES (environment): the layer never lets go of the first freed import of this size.
 # TB_GPUD_KTRACE=1 (environment): trace gpud's system calls, their I/O and path lookups into RUN/gpud.ktrace (ktrace -t cin).
 # REGION_MIB: the guest's host-visible blob window. lavapipe has only host-visible memory, so every Venus allocation
 # is mapped there; it is as large as the whole pool so that the pool, not the window, is what runs out.
@@ -33,7 +35,8 @@ fi
 daemon -f -p "$server/gpud.pid" -o "$run/gpud.log" env $mesa_env \
     PS5WL_GPUD_TEST_VIRGL=1 EGL_PLATFORM=surfaceless MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink LIBGL_ALWAYS_SOFTWARE=true \
     VK_DRIVER_FILES="$vk_icd" VK_ADD_LAYER_PATH="$base/layer" VK_INSTANCE_LAYERS=VK_LAYER_TESTBED_pool \
-    TB_POOL_CAP_MIB="$cap" TB_POOL_STAT="$server/pool.stat" \
+    PS5WL_VULKAN_LIBRARY="$base/layer/libtb_pool_layer.so" \
+    TB_POOL_CAP_MIB="$cap" TB_POOL_STAT="$server/pool.stat" TB_HOLD_BYTES="${TB_HOLD_BYTES:-}" \
     "$base/ps5_wayland/build/gpud/host/gpud-host" "$server/gpu-0" "$server/render"
 for n in $(seq 1 20); do test -S "$server/gpu-0" && break; sleep 0.5; done
 test -S "$server/gpu-0" || { tail -40 "$run/gpud.log"; echo BOOT_STATUS=no-gpud; exit 2; }
@@ -58,7 +61,7 @@ echo "$side ram_mib=$ram cap_mib=$cap region_mib=$region image=$image blob_sha25
     --init /sbin/init --init-arg /sbin/init --init-env PATH=/usr/sbin:/usr/bin:/sbin:/bin \
     --init-env SYSTEMD_LOG_LEVEL=info --init-env SYSTEMD_LOG_TARGET=kmsg \
     --netdev --net-address 10.0.2.15 --lease-watchdog-ms 1500 \
-    --no-oracle --gpu "$server" gpu-0 --gpu-virgl --gpu-require-server --gpu-region-mib "$region" >> "$run/boot.log" 2>&1
+    --no-oracle --gpu "$server" gpu-0 --gpu-virgl --gpu-require-server --gpu-region-mib "$region" ${TB_SCANOUT:+--gpu-scanout "$TB_SCANOUT"} >> "$run/boot.log" 2>&1
 status=$?
 "$ctl" state >> "$run/boot.log" 2>&1
 echo "BOOT_STATUS=$status"

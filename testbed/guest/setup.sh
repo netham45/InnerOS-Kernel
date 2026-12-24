@@ -5,7 +5,7 @@ set -eu
 sudo -n apt-get -o APT::Update::Error-Mode=any update
 sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
   gcc libc6-dev pkg-config libvulkan-dev mesa-vulkan-drivers vulkan-tools mesa-utils libgl-dev libx11-dev \
-  weston xwayland x11-utils xauth procps systemd-oomd
+  weston xwayland x11-utils xauth procps systemd-oomd libgbm-dev libegl-dev libgles-dev libdrm-dev
 # systemd-oomd with Ubuntu's defaults (as on a desktop install): it acts on memory pressure and swap, and R5 records what it does
 sudo -n systemctl enable --now systemd-oomd
 sudo -n usermod -aG render,video "$(id -un)"
