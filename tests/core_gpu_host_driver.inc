@@ -430,7 +430,7 @@ static u32 c_simple(u32 type, u32 ctx, u32 a, u32 b)
     return vg_sync(&c, sizeof(c), NULL, 0, NULL, NULL);
 }
 
-static u32 c_ctx_create(u32 ctx, u32 init)
+static struct vreq c_ctx_create_post(u32 ctx, u32 init)
 {
     struct vgc { struct vh h; u32 nlen, init; char name[64]; } c;
 
@@ -439,7 +439,14 @@ static u32 c_ctx_create(u32 ctx, u32 init)
     c.nlen = 4;
     c.init = init;
     memcpy(c.name, "test", 4);
-    return vg_sync(&c, sizeof(c), NULL, 0, NULL, NULL);
+    return vg_post(&c, sizeof(c), NULL, 0, 24);
+}
+static u32 c_ctx_create(u32 ctx, u32 init)
+{
+    struct vreq q = c_ctx_create_post(ctx, init);
+    u32 used;
+
+    return vg_wait(&q, &used, 8000) == 0 ? resp_type(&q) : 0;
 }
 static u32 c_ctx_destroy(u32 ctx)
 {

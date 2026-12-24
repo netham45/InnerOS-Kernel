@@ -3477,7 +3477,7 @@ static void test_async_status_overtake(void)
     CHECK(vg_wait(&qa, &used, 5000) == 0 && resp_type(&qa) == VR_OK && now_ns() - t0 >= 280000000ll);
     CHECK(gpu_as.started >= 2 && gpu_as.completed == gpu_as.started && gpu_as.failed == 0 && gs().ctx_lost == 0);
     CHECK(c_ctx_destroy(71) == VR_OK && c_ctx_destroy(72) == VR_OK);
-    /* the legacy blocking mode: the worker sits in the status, the second context waits (the knob works) */
+    /* the legacy mode: the status is read in place by the submit's own thread; the second context still does not wait */
     __atomic_store_n(&gpu_async_status, 0, __ATOMIC_SEQ_CST);
     srv_misbehave(MB_DELAY, 0x109, 1);
     CHECK(c_ctx_create(73, 2) == VR_OK && c_ctx_create(74, 2) == VR_OK);
@@ -3485,7 +3485,7 @@ static void test_async_status_overtake(void)
     qa = c_submit_post(73, 0, 0, 0, &ma, 4, 4, 1);
     usleep(60000);
     CHECK(c_submit(74, 0, 0, &mb, 4) == VR_OK);
-    CHECK(now_ns() - t0 >= 280000000ll);                                               /* it waited behind 73's status */
+    CHECK(now_ns() - t0 < 250000000ll);
     CHECK(vg_wait(&qa, &used, 5000) == 0 && resp_type(&qa) == VR_OK);
     CHECK(c_ctx_destroy(73) == VR_OK && c_ctx_destroy(74) == VR_OK);
     __atomic_store_n(&gpu_async_status, LKL_GPU_ASYNC_STATUS, __ATOMIC_SEQ_CST);
@@ -5627,7 +5627,6 @@ static void test_fence_latency_histogram(void)
 }
 #endif
 
-/* ---- docs/PS5_GPU_LANES.md: targeted settle (L2) and the cursor lane (L1) ----------------------------------------------------------------------- */
 static struct vreq c_simple_post(u32 type, u32 ctx, u32 a, u32 b)
 {
     struct { struct vh h; u32 a, b; } c;
@@ -5637,6 +5636,156 @@ static struct vreq c_simple_post(u32 type, u32 ctx, u32 a, u32 b)
     c.b = b;
     return vg_post(&c, sizeof(c), NULL, 0, 64);
 }
+
+static int g_gate_count;
+static u64 g_others_fence = 1000;
+/* The worker never waits for the server: with any one command unanswered (or unread) only the program that issued it waits. */
+static void others_run(void)
+{
+    struct vreq q = c_simple_post(VGPU_CMD_GET_DISPLAY_INFO, 0, 0, 0), s;
+    u32 used, mk = as_stream_marker(9);
+
+    s = c_submit_post(72, 0, VF_FENCE, ++g_others_fence, &mk, 4, 4, 1);
+    CHECK(vg_wait(&q, &used, 3000) == 0 && resp_type(&q) == VGPU_RESP_OK_DISPLAY_INFO);
+    CHECK(vg_wait(&s, &used, 3000) == 0 && resp_type(&s) == VR_OK);
+}
+
+static void gate_until_read(u32 cmd)
+{
+    const int before = srv_count(-1, cmd);
+
+    __atomic_store_n(&S.gate_cmd, cmd, __ATOMIC_SEQ_CST);
+    g_gate_count = before + 1;
+}
+
+static void gated_check(struct vreq *q)
+{
+    u32 used;
+
+    CHECK(srv_wait_count(-1, S.gate_cmd, g_gate_count, 3000));
+    others_run();
+    CHECK(vg_wait(q, &used, 0) != 0);
+    __atomic_store_n(&S.gate_cmd, 0, __ATOMIC_SEQ_CST);
+    CHECK(vg_wait(q, &used, 8000) == 0 && resp_type(q) == VR_OK);
+}
+
+static void test_worker_never_waits(void)
+{
+    enum { W = 16, H = 8, BYTES = W * H * 4, BIG = 1 << 20 };
+    struct gcfg gc = GC_DEFAULT;
+    struct { struct vh hd; u32 id, target, fmt, bind, w, h, depth, array, level, samples, flags, pad; } cr;
+    struct { struct vh hd; u32 id, n; } att;
+    struct { u64 addr; u32 len, pad; } entry;
+    struct { struct vh hd; struct virgl_box box; u64 offset; u32 id, level, stride, layer_stride; } xf;
+    struct vreq q, q2;
+    u32 used, *big;
+    u8 *backing;
+
+    virgl_up(&gc);
+    __atomic_store_n(&gpu_staging, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(c_ctx_create(71, 2) == VR_OK && c_ctx_create(72, 2) == VR_OK && c_ctx_create(73, 4) == VR_OK);
+    CHECK(virgl_create(90, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 71, 90) == VR_OK);
+    backing = ram_alloc(BYTES, 4096);
+
+    /* a small resource's creation on the anchor */
+    memset(&cr, 0, sizeof(cr));
+    mkh(&cr.hd, VC_CREATE_3D, 0, 0, 0, 0);
+    cr.id = 91; cr.target = 2; cr.fmt = SF_XRGB; cr.bind = 1; cr.w = W; cr.h = H; cr.depth = cr.array = 1;
+    gate_until_read(0x102);
+    q = vg_post(&cr, sizeof(cr), NULL, 0, 24);
+    CHECK(srv_wait_count(-1, 0x102, g_gate_count, 3000));
+    q2 = c_res_post(VC_ATTACH, 71, 91);                 /* names the resource being created: waits, does not fail */
+    gated_check(&q);
+    CHECK(vg_wait(&q2, &used, 8000) == 0 && resp_type(&q2) == VR_OK);
+
+    /* ATTACH_RUNS */
+    mkh(&att.hd, VC_ATTACH_BACKING, 0, 0, 0, 0);
+    att.id = 90; att.n = 1;
+    entry.addr = (u64)(unsigned long)backing; entry.len = BYTES; entry.pad = 0;
+    gate_until_read(0x10A);
+    q = vg_post(&att, sizeof(att), &entry, sizeof(entry), 24);
+    gated_check(&q);
+
+    /* TRANSFER_PUT's status and TRANSFER_GET */
+    memset(&xf, 0, sizeof(xf));
+    xf.box.w = W; xf.box.h = H; xf.box.d = 1; xf.id = 90; xf.stride = W * 4;
+    mkh(&xf.hd, VC_PUT_3D, 0, 0, 71, 0);
+    gate_until_read(5);
+    q = vg_post(&xf, sizeof(xf), NULL, 0, 24);
+    gated_check(&q);
+    mkh(&xf.hd, VC_GET_3D, 0, 0, 71, 0);
+    gate_until_read(4);
+    q = vg_post(&xf, sizeof(xf), NULL, 0, 24);
+    gated_check(&q);
+
+    /* a command stream the server does not read: the socket fills, its program waits */
+    big = calloc(1, BIG);
+    __atomic_store_n(&S.gate_capset, 4, __ATOMIC_SEQ_CST);                                  /* the Venus program's connection only */
+    gate_until_read(24);
+    CHECK(c_submit(73, 0, 0, big, 4) == VR_OK);
+    CHECK(srv_wait_count(-1, 24, g_gate_count, 3000));
+    q = c_submit_post(73, 0, 0, 0, big, BIG, BIG, 1);
+    q2 = c_res_post(VC_ATTACH, 73, 4242);               /* the same program's next job stays behind it */
+    usleep(100000);
+    others_run();
+    CHECK(vg_wait(&q, &used, 0) != 0 && vg_wait(&q2, &used, 0) != 0);
+    __atomic_store_n(&S.gate_cmd, 0, __ATOMIC_SEQ_CST);
+    CHECK(vg_wait(&q, &used, 8000) == 0 && resp_type(&q) == VR_OK);
+    CHECK(vg_wait(&q2, &used, 8000) == 0 && resp_type(&q2) == VR_BAD_RES);
+    __atomic_store_n(&S.gate_capset, 0, __ATOMIC_SEQ_CST);
+    free(big);
+    CHECK(gs().ctx_lost == 0 && gs().io_timeouts == 0);
+    gpu_down();
+    check_baseline("worker-never-waits");
+
+    /* the same with the device stopping while calls are out */
+    virgl_up(&gc);
+    CHECK(gpu_up(&gc) == 0 && c_ctx_create(72, 2) == VR_OK);
+    gate_until_read(0x102);
+    q = vg_post(&cr, sizeof(cr), NULL, 0, 24);
+    CHECK(srv_wait_count(-1, 0x102, g_gate_count, 3000));
+    others_run();
+    gpu_down();
+    __atomic_store_n(&S.gate_cmd, 0, __ATOMIC_SEQ_CST);
+    check_baseline("worker-never-waits-stop");
+}
+
+/* A scanout export the server does not answer holds the scanout's jobs only. */
+static void test_export_never_waits(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    const struct srect full = {0, 0, 1024, 768};
+    struct { struct vh h; struct srect r; u32 scanout, res; } c;
+    struct vreq q;
+    u32 used;
+
+    virgl_up(&gc);
+    gc.sc_w = 640; gc.sc_h = 480;
+    __atomic_store_n(&gpu_zc_present, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.scanout_support, 1, __ATOMIC_SEQ_CST);
+    CHECK(wm_start() == 0);
+    wm_set(&WM.zc_global, 1);
+    CHECK(wl_up(&gc) == 0);
+    CHECK(WM_WAIT(wl_connected(1024, 768), 5000));
+    CHECK(c_ctx_create(72, 2) == VR_OK);
+    CHECK(virgl_create(500, SF_XRGB, 1024, 768) == VR_OK);
+    memset(&c, 0, sizeof(c));
+    mkh(&c.h, VC_SET_SCANOUT, 0, 0, 0, 0);
+    c.r = full;
+    c.res = 500;
+    gate_until_read(0x10B);
+    q = vg_post(&c, sizeof(c), NULL, 0, 24);
+    gated_check(&q);
+    CHECK(gs().ctx_lost == 0);
+    gpu_down();
+    wm_stop();
+    check_baseline("export-never-waits");
+}
+
+/* ---- docs/PS5_GPU_LANES.md: targeted settle (L2) and the cursor lane (L1) ----------------------------------------------------------------------- */
 
 /* the response of a posted request and the time it took (ns since t0), -1 when it did not answer in 8 s */
 static long long lane_answer(struct vreq *r, long long t0, u32 *type)
@@ -5873,6 +6022,7 @@ static void lane_cursor_run(int lane, int svc)
     virgl_up(&gc);
     gc.sc_w = 64; gc.sc_h = 48; gc.sc_hz = 50;
     __atomic_store_n(&gpu_wait_service_off, !svc, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gpu_hold_off, 1, __ATOMIC_SEQ_CST);                                                       /* no thread to hand the device to: the worker waits in the status */
     __atomic_store_n(&gpu_async_status, 0, __ATOMIC_SEQ_CST);                                                   /* the worker blocks in each stream's status: the heavy client */
     __atomic_store_n(&gpu_cursor_lane, lane, __ATOMIC_SEQ_CST);
     CHECK(gpu_up(&gc) == 0);
@@ -5947,6 +6097,7 @@ static void lane_cursor_run(int lane, int svc)
     __atomic_store_n(&gpu_cursor_lane, LKL_GPU_CURSOR_LANE, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gpu_wait_service_off, 0, __ATOMIC_SEQ_CST);
     gpu_down();
+    __atomic_store_n(&gpu_hold_off, 0, __ATOMIC_SEQ_CST);
     check_baseline(svc ? (lane ? "cursor-svc-lane" : "cursor-svc-fifo") : lane ? "cursor-lane" : "cursor-fifo");
 }
 

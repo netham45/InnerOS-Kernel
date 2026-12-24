@@ -252,6 +252,27 @@ vt_send_some(struct vt_conn *c, const void *buf, u32 len, u32 *sent, int flags)
     return 0;
 }
 
+/* One send of a connection inside a gpu_hold region: a socket that would block the send gives the device to another thread first. */
+static int
+vt_send_yield(struct gpu_dev *g, struct vt_conn *c, const void *buf, u32 len, u32 *sent)
+{
+    int e = vt_send_some(c, buf, len, sent, GB_MSG_DONTWAIT);
+
+    if (e != GB_EAGAIN)
+        return e;
+    if (!gpu_yield(g, c->hold))
+        return vt_send_some(c, buf, len, sent, 0);
+    {
+        const u64 deadline = vt_deadline(g, c);
+
+        do
+            e = vt_send_some(c, buf, len, sent, 0);
+        while ((e == GB_EAGAIN || e == GB_EINTR || e == DEV_B_ERESTART) && vt_expired(g, c, deadline) == 0);
+    }
+    gpu_resume(g);
+    return e;
+}
+
 static int
 vt_send_io(struct gpu_dev *g, struct vt_conn *c, const void *buf, u64 len)
 {
@@ -266,7 +287,10 @@ vt_send_io(struct gpu_dev *g, struct vt_conn *c, const void *buf, u64 len)
             VT_TRACE_FAIL(c, "send/probe-timeout", GB_ETIMEDOUT);
             return vt_expired(g, c, c->probe_deadline_ms);
         }
-        e = vt_send_some(c, p, len > VT_IOV_CHUNK ? VT_IOV_CHUNK : (u32)len, &n, 0);
+        if (c->hold != NULL)
+            e = vt_send_yield(g, c, p, len > VT_IOV_CHUNK ? VT_IOV_CHUNK : (u32)len, &n);
+        else
+            e = vt_send_some(c, p, len > VT_IOV_CHUNK ? VT_IOV_CHUNK : (u32)len, &n, 0);
         if (e == 0) {
             p += n;
             len -= (u64)n;
@@ -361,6 +385,27 @@ vt_recv_some(struct gpu_dev *g, struct vt_conn *c, void *buf, u32 want, u32 *got
     return vt_recv_some_flags(g, c, buf, want, got, 0);
 }
 
+/* One receive of a connection inside a gpu_hold region: with nothing to read yet, the device goes to another thread while this one waits. */
+static int
+vt_recv_yield(struct gpu_dev *g, struct vt_conn *c, void *buf, u32 want, u32 *got)
+{
+    int e = vt_recv_some_flags(g, c, buf, want, got, GB_MSG_DONTWAIT);
+
+    if (e != GB_EAGAIN)
+        return e;
+    if (!gpu_yield(g, c->hold))
+        return vt_recv_some(g, c, buf, want, got);
+    {
+        const u64 deadline = vt_deadline(g, c);
+
+        do
+            e = vt_recv_some(g, c, buf, want, got);
+        while ((e == GB_EAGAIN || e == GB_EINTR || e == DEV_B_ERESTART) && vt_expired(g, c, deadline) == 0);
+    }
+    gpu_resume(g);
+    return e;
+}
+
 static int
 vt_recv_io(struct gpu_dev *g, struct vt_conn *c, void *buf, u32 len)
 {
@@ -379,7 +424,7 @@ vt_recv_io(struct gpu_dev *g, struct vt_conn *c, void *buf, u32 len)
             VT_TRACE_FAIL(c, "receive/probe-timeout", GB_ETIMEDOUT);
             return vt_expired(g, c, c->probe_deadline_ms);
         }
-        e = vt_recv_some(g, c, p, len, &got);
+        e = c->hold != NULL ? vt_recv_yield(g, c, p, len, &got) : vt_recv_some(g, c, p, len, &got);
 
         if (e == 0) {
             p += got;
@@ -850,9 +895,13 @@ vt_probe_submit_status(struct gpu_dev *g, struct vt_conn *c)
     if (e == GB_EPIPE || e == GB_ECONNRESET || e == GB_ETIMEDOUT) {
         GPU_PF_VAR(pf_ctx, c->pf_ctx);
         GPU_PF_VAR(pf_job, c->pf_job);
+        struct gpu_hold *hold = c->hold;    /* a region's connection stays its own across the reconnect */
+        const u8 held = c->held;
 
         vt_close(g, c);                 /* probe socket cannot be reused */
         e = vt_connect(g, c);
+        c->hold = hold;
+        c->held = held;
         if (e == 0) {
             GPU_PF_DO(c->pf_ctx = (u32)pf_ctx; c->pf_job = pf_job);
             GST_ADD(g, connects, 1);
@@ -1880,6 +1929,8 @@ vt_virgl_xfer(struct gpu_dev *g, struct vt_conn *c, const struct vgpu_xfer_3d *c
 
     if (e == 0 && !readback)
         e = vt_send(g, c, data, bytes);
+    if (!readback && c->hold != NULL)
+        gpu_xfer_unlock(g, c->hold);            /* the bytes are in the socket: the buffer is free while the server answers */
     if (e == 0 && c->transfer_status_supported) {
         u32 status;
         e = vt_recv(g, c, &status, sizeof(status));
@@ -1888,7 +1939,10 @@ vt_virgl_xfer(struct gpu_dev *g, struct vt_conn *c, const struct vgpu_xfer_3d *c
         if (e == 0 && status)
             return status;
     }
-    if (e == 0 && readback)
+    if (e == 0 && readback) {
+        if (c->hold != NULL)
+            gpu_xfer_lock(g, c->hold);          /* only now: the server's answer may be long in coming (the caller unlocks once it read the bytes) */
         e = vt_recv(g, c, data, bytes);
+    }
     return e;
 }

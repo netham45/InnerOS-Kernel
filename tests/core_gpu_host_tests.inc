@@ -1757,12 +1757,20 @@ static void test_server_hang(void)
     srv_reset();
     gc.io_ms = 300;
     CHECK(gpu_up(&gc) == 0);
-    /* the server never answers a handshake step: the context is lost after the step timeout */
+    /* the server does not answer a handshake step: only that program waits, without a deadline, and the server closing the connection ends it */
+    CHECK(c_ctx_create(5, 4) == VR_OK);
     srv_misbehave(MB_HANG, 11, 1);
-    t0 = now_ns();
-    CHECK(c_ctx_create(1, 4) == VR_UNSPEC);
-    CHECK(now_ns() - t0 > 250000000ll && now_ns() - t0 < 4000000000ll);
-    CHECK(gs().io_timeouts >= 1 && gs().ctx_lost == 1);
+    {
+        struct vreq slow = c_ctx_create_post(1, 4);
+
+        CHECK(srv_wait_count(-1, 11, 2, 2000));
+        CHECK(c_ctx_create(6, 4) == VR_OK && c_ctx_destroy(6) == VR_OK && c_ctx_destroy(5) == VR_OK);
+        usleep(700000);                                                                 /* >> io_ms = 300 */
+        CHECK(vg_wait(&slow, &used, 0) != 0 && gs().io_timeouts == 0 && gs().ctx_lost == 0);
+        srv_kill_conn(__atomic_load_n(&S.hung_conn, __ATOMIC_SEQ_CST) - 1);
+        CHECK(vg_wait(&slow, &used, 8000) == 0 && resp_type(&slow) == VR_OOM);
+        CHECK(gs().ctx_lost == 1);
+    }
     CHECK(c_ctx_destroy(1) == VR_OK);
     /* ... and a SYNC_WAIT that is never answered: an established connection has NO deadline, it stays pending while the server lives, and the server closing ends it at once */
     CHECK(c_ctx_create(2, 4) == VR_OK);
@@ -1866,16 +1874,6 @@ static void test_long_wait(void)
     gpu_down();
     check_baseline("long-wait");
 
-    srv_reset();                                                            /* the handshake is not stretched: a hung step is lost at the short bound even with a long wait */
-    CHECK(gpu_up(&gc) == 0);
-    srv_misbehave(MB_HANG, 11, 1);
-    t0 = now_ns();
-    CHECK(c_ctx_create(1, 4) == VR_UNSPEC);
-    CHECK(now_ns() - t0 > 80000000ll && now_ns() - t0 < 2500000000ll);
-    CHECK(gs().io_timeouts >= 1 && gs().ctx_lost == 1);
-    CHECK(c_ctx_destroy(1) == VR_OK);
-    gpu_down();
-    check_baseline("long-wait-handshake");
 }
 
 static void test_fixed_wait_checkpoints(void)

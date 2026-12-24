@@ -220,6 +220,8 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "guest_capset_after_limits") == 0) RUN(test_guest_capset_after_limits);
     if (only == NULL || strcmp(only, "contexts") == 0) RUN(test_contexts);
     if (only == NULL || strcmp(only, "import_pending") == 0) RUN(test_import_pending);
+    if (only == NULL || strcmp(only, "worker_never_waits") == 0) RUN(test_worker_never_waits);
+    if (only == NULL || strcmp(only, "export_never_waits") == 0) RUN(test_export_never_waits);
     if (only == NULL || strcmp(only, "quota") == 0) RUN(test_quota);
     if (only == NULL || strcmp(only, "submit") == 0) RUN(test_submit);
     if (only == NULL || strcmp(only, "fences") == 0) RUN(test_fences);

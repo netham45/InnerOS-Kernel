@@ -467,7 +467,9 @@ static int m_kern_sendit(void *td, int fd, void *mhv, int flags, void *ctl, int 
             usleep(1000);
         return GB_EAGAIN;
     }
-    if ((flags & GB_MSG_DONTWAIT) && __atomic_exchange_n(&kq_tx_short_next, 0, __ATOMIC_ACQ_REL)) {
+    /* a fixed request (RESOURCE_ATTACH_GLOBAL, SUBMIT_STATUS), not the command stream in front of it */
+    if ((flags & GB_MSG_DONTWAIT) && iov.iov_len >= 8 && (((const u32 *)iov.iov_base)[1] == 0x101 || ((const u32 *)iov.iov_base)[1] == 0x109) &&
+        __atomic_exchange_n(&kq_tx_short_next, 0, __ATOMIC_ACQ_REL)) {
         if (iov.iov_len < 4)
             abort();
         short_tx = 1;

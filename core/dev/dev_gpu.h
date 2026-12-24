@@ -486,6 +486,8 @@ struct vt_conn {
     int submit_status_supported;    /* opt-in 0x109: probed once after handshake on a virgl connection */
     int transfer_status_supported;  /* per-connection GET/PUT status, required for virgl sockets */
     struct vt_fixed fixed;
+    struct gpu_hold *hold;          /* a region in which this connection's calls hand the device to another thread instead of waiting for the server (gpu_hold_begin) */
+    u8 held;                        /* such a call did: the connection is owned by that thread until its region ends */
     int (*settle)(struct gpu_dev *g, struct vt_conn *c);     /* legacy synchronous caller: finish the ordered transaction before touching its wire */
 #if LKL_PF
     u32 pf_conn, pf_ctx, pf_op, pf_ordinal;
@@ -500,6 +502,8 @@ struct vt_conn {
 #endif
 };
 static inline int vt_fixed_active(const struct vt_conn *c) { return c->fixed.len != 0; }
+/* The wire is taken: a fixed exchange is in flight, or a thread that gave up the device is in a call on it. */
+static inline int vt_busy(const struct vt_conn *c) { return c->fixed.len != 0 || c->held; }
 /* The ordered exchange in flight is a RESOURCE_RETIRE frame (a proof poll), not a submit status, sync wait or blob reply.  A pending proof between two polls owns nothing of the wire. */
 static inline int vt_fixed_retire(const struct vt_conn *c) { return c->fixed.len != 0 && c->fixed.tx[1] == VT_CMD_RESOURCE_RETIRE; }
 static inline int vt_fixed_writing(const struct vt_conn *c) { return c->fixed.len != 0 && (c->fixed.sent < c->fixed.len || c->fixed.fd1 != 0); }
@@ -865,7 +869,7 @@ struct gpu_retire_lane {
     u32 kind, id;
 };
 
-enum { GC_FREE = 0, GC_LIVE = 1, GC_LOST = 2 };
+enum { GC_FREE = 0, GC_LIVE = 1, GC_LOST = 2, GC_CREATING = 3 };
 struct gpu_ctx {
     u32 state, id, gen;             /* generation of this context slot */
     u32 capset_id;                  /* 1/2 = virgl, 4 = Venus */
@@ -903,6 +907,7 @@ struct gpu_ctx {
 #if LKL_TARGET_GPU_CTX_TRACE
     u32 trace_stream_invalid;
 #endif
+    u8 lose_later;                  /* GL_* + 1: a loss that arrived while another thread held the connection; applied once it let go */
     u8 lost_why;                    /* GL_*: why the context is not LIVE (GC_LOST), or GL_DESTROYED while it is being destroyed */
     u32 lost_line;                  /* the ctx_lose() call site that took it (with lost_func): the cause the GL_* class does not tell */
     const char *lost_func;
@@ -971,6 +976,9 @@ struct gpu_pres_ops {
  * commit timeout. Both scanout and Wayland use the advertised frame period. */
 #define GPU_SC_FRAME_WAIT_PERIODS 8u
 
+/* What a scanout image shows of a resource: the rectangle, and for a blob the guest's plane layout. */
+struct gpu_sc_view { u32 src_w, src_h, stride, off, fmt; struct vgpu_rect r; };
+
 struct gpu_scanout {
     struct gpu_dev *g;
     u32 cfg_w, cfg_h, pace_ms;      /* the advertised mode (num_scanouts == 1 iff cfg_w != 0) and the test presenter's frame interval */
@@ -1002,6 +1010,12 @@ struct gpu_scanout {
         u32 ctx_slot, ctx_gen, blob_stride, blob_off, blob_fmt, src_w, src_h;
         struct vgpu_rect crop;
     } zc_ent[GPU_ZC_CACHE];
+    struct {                        /* an image exported ahead of its bind (sc_export_ahead) */
+        u32 res, n;
+        int err;
+        u8 valid;
+        u32 desc[VT_SCANOUT_DESC_MAX];
+    } ahead;
     u32 zc_limit;                   /* adaptive cache occupancy target, initially eight */
     u32 zc_clock;
     const struct gpu_pres_ops *pres;
@@ -1084,6 +1098,19 @@ struct gpu_ftrack {
     u64 t_ns[GFT_NSTAGE];           /* lkl_mw_now() on entry to each stage */
 };
 
+/* ---- blocking waits (dev_gpu.c "the device and its threads") ------------------------------------------------------------------------------------------- */
+#define GPU_SPARES 8u               /* threads that can sit in a wait while another one serves the device */
+
+/* A region of a job whose server calls may wait (on the waiting thread's stack).  At the first call that would block, the thread gives the device to another one; the jobs that would touch what the
+ * region holds wait in hq_head until it ends. */
+struct gpu_hold {
+    struct gpu_hold *next;
+    struct vt_conn *vc;             /* the connection whose calls may wait; NULL = a nested region (does nothing) */
+    struct gpu_ctx *c;              /* a context region, NULL = a region of the anchor */
+    u32 ctx_id, rid;                /* the job's context and resource (0 = none) */
+    u8 anchor, sc, yielded;         /* uses the anchor / is a scanout export / this thread gave the device away */
+};
+
 struct gpu_dev {
     struct dev_vdev dev;            /* first member: dev_virtio's release frees the container */
     u8 config[40] __attribute__((aligned(8)));   /* virtio_gpu_config (16), private ABI v1 at 16, phase sequence at 20, vblank ns at 24, lkl_pool_chunks_wanted at 32, lkl_backing_wanted_res at 36 */
@@ -1135,6 +1162,19 @@ struct gpu_dev {
     u32 pending_attaches;           /* worker-owned count of outstanding attach replies */
     u32 pending_blobs;              /* skip resource-order scans when no blob replies are pending */
     u32 pending_sync_waits;         /* outstanding doorbell-descriptor replies */
+    /* The device runs on one thread at a time (run_word).  The one that runs the worker loop gives that role to a spare thread when a server call of a job would block (gpu_yield). */
+    u32 run_word, run_seq;          /* g->lock; run_seq is bumped (then woken) at every change a waiting thread looks at */
+    u32 lead, resume_wait, threads_exit;    /* g->lock: a thread has the worker role / threads waiting to take the device back / the teardown is done */
+    u32 nidle;                      /* spare threads waiting for the worker role */
+    void *lead_td;                  /* the thread with the worker role */
+    u32 lead_gen;                   /* bumped when the role is given away */
+    u32 nspare;
+    lkl_thread_t spare[GPU_SPARES];
+    struct gpu_hold *holds;
+    struct gpu_job *hq_head, *hq_tail;  /* jobs waiting for a region to end, in arrival order */
+    struct gpu_hold *xfer_owner;    /* the region using lkl_host_gpu_xferbuf() */
+    u32 ctx_creating;
+    u8 lose_pending, anchor_lose;   /* losses deferred by a held connection */
     u8 capset[GPU_CAPSET_MAX];
     u32 capset_len;                 /* 0 = not read yet (atomic: the stats reader looks at it) */
     struct gpu_ctx ctx[GPU_CTX_TABLE];
@@ -1283,7 +1323,7 @@ int bk_write(struct bk_cur *c, u64 off, const u8 *src, u64 len);
 int sc_backing_copy(const struct gpu_res *r, u64 off, void *data, u32 bytes, int write_guest);
 int gpu_virgl_scanout_export_dumb(struct gpu_dev *g, struct gpu_res *r, u32 *desc, u32 *n);   /* zero-copy: the 2D resource's backing pages exported as an image (SCANOUT_DUMB_BEGIN/RUNS) */
 int gpu_virgl_scanout_export(struct gpu_dev *g, struct gpu_res *r, u32 *desc, u32 *n);          /* zero-copy: SCANOUT_EXPORT of the resource on the anchor (0 or a FreeBSD errno) */
-int gpu_virgl_scanout_export_blob(struct gpu_dev *g, struct gpu_res *r, const struct gpu_scanout *sc, u32 *desc, u32 *n);
+int gpu_virgl_scanout_export_blob(struct gpu_dev *g, struct gpu_res *r, const struct gpu_sc_view *v, u32 *desc, u32 *n);
 void gpu_virgl_scanout_release_blob(struct gpu_dev *g, u32 slot, u32 gen, u64 handle);
 void gpu_virgl_scanout_release(struct gpu_dev *g, u64 handle);                                  /* zero-copy: SCANOUT_RELEASE (a lost anchor needs none) */
 int gpu_virgl_readback_check(struct gpu_dev *g, const struct gpu_res *r);                        /* anchor generation + readable format */
@@ -1356,7 +1396,15 @@ int gpu_should_abort(struct gpu_dev *g);
  * blocked server step (context create, ping barrier, blob create, layout query ...).  Only cursor requests: they touch the presenter and read a cursor image from guest memory, nothing a
  * blocked outer job is in the middle of changing (no vtest wait sits between a resource's backing being freed and its owner being told).  A no-op on any other thread (the readback executor). */
 void gpu_wait_service(struct gpu_dev *g);
+int  gpu_yield(struct gpu_dev *g, struct gpu_hold *h);     /* before a call that would block: 1 = the device was given up (gpu_resume after the call) */
+void gpu_resume(struct gpu_dev *g);
+void gpu_xfer_lock(struct gpu_dev *g, struct gpu_hold *h); /* the one transfer buffer */
+void gpu_xfer_unlock(struct gpu_dev *g, const struct gpu_hold *h);
+void gpu_hold_begin(struct gpu_dev *g, struct gpu_hold *h, struct vt_conn *vc, struct gpu_ctx *c, const struct gpu_job *j);   /* calls on `vc` may give the device away until gpu_hold_end */
+void gpu_hold_end(struct gpu_dev *g, struct gpu_hold *h);
+void gpu_ctx_resumed(struct gpu_dev *g, struct gpu_ctx *c);    /* after a context region that gave the device away, once nothing of the job is left to send */
 #ifdef LKL_DEV_TEST
+extern u32 gpu_hold_off;                         /* host tests: 1 = gpu_yield never gives the device away */
 extern u32 gpu_wait_service_off;                 /* host tests: 1 = gpu_wait_service does nothing */
 #endif
 

@@ -949,22 +949,22 @@ sc_readback_done(struct gpu_dev *g)
 /* A cached blob view is valid only for its backing generation and exact plane
  * layout/crop, even if the guest rebinds the same resource at the same size. */
 static int
-sc_zc_find(struct gpu_scanout *sc, const struct gpu_res *r)
+sc_zc_find(struct gpu_scanout *sc, const struct gpu_res *r, const struct gpu_sc_view *v)
 {
     u32 i;
 
     for (i = 0; i < GPU_ZC_CACHE; i++) {
         const struct gpu_zc_ent *e = &sc->zc_ent[i];
-        if (!e->used || e->res != r->id || e->w != sc->w || e->h != sc->h)
+        if (!e->used || e->res != r->id || e->w != v->r.w || e->h != v->r.h)
             continue;
         if (r->kind != GRK_BLOB)
             return (int)i;
         if (e->ctx_gen == r->ctx_gen && e->ctx_slot == r->ctx_slot &&
-            e->blob_stride == sc->blob_stride && e->blob_off == sc->blob_off &&
-            e->blob_fmt == sc->blob_fmt && e->src_w == sc->src_w &&
-            e->src_h == sc->src_h && e->crop.x == sc->r.x &&
-            e->crop.y == sc->r.y && e->crop.w == sc->r.w &&
-            e->crop.h == sc->r.h)
+            e->blob_stride == v->stride && e->blob_off == v->off &&
+            e->blob_fmt == v->fmt && e->src_w == v->src_w &&
+            e->src_h == v->src_h && e->crop.x == v->r.x &&
+            e->crop.y == v->r.y && e->crop.w == v->r.w &&
+            e->crop.h == v->r.h)
             return (int)i;
     }
     return -1;
@@ -1086,12 +1086,67 @@ gpu_sc_zc_desc(struct gpu_dev *g, u64 handle, const u32 **desc, u32 *n, u32 *w, 
     return GB_ENOENT;
 }
 
+static int
+sc_export(struct gpu_dev *g, struct gpu_res *r, const struct gpu_sc_view *v, u32 *desc, u32 *n)
+{
+    return r->kind == GRK_2D ? gpu_virgl_scanout_export_dumb(g, r, desc, n) :
+           r->kind == GRK_BLOB ? gpu_virgl_scanout_export_blob(g, r, v, desc, n) :
+           gpu_virgl_scanout_export(g, r, desc, n);
+}
+
+/* The image a bind is about to need is not cached: exported now, while nothing of the scanout has changed yet.  The server may take long: only the jobs of the scanout wait (gpu_hold, sc).
+ * sc_zc_bind takes the result. */
+static void
+sc_export_ahead(struct gpu_dev *g, const struct gpu_job *j, struct gpu_res *r, const struct gpu_sc_view *v)
+{
+    struct gpu_scanout *sc = &g->sc;
+    struct gpu_ctx *owner = NULL;
+    struct gpu_hold h;
+
+    if (sc->pres == NULL || sc->pres->img_import == NULL || sc->pres->img_ready == NULL || sc_zc_find(sc, r, v) >= 0)
+        return;
+    if (r->kind == GRK_BLOB) {
+        if (r->ctx_slot >= GPU_CTX_TABLE || g->ctx[r->ctx_slot].state != GC_LIVE || g->ctx[r->ctx_slot].gen != r->ctx_gen)
+            return;
+        owner = &g->ctx[r->ctx_slot];
+    }
+    gpu_hold_begin(g, &h, owner != NULL ? &owner->c : &g->virgl_anchor, owner, j);
+    h.sc = 1;
+    sc->ahead.n = 0;
+    sc->ahead.err = sc_export(g, r, v, sc->ahead.desc, &sc->ahead.n);
+    gpu_hold_end(g, &h);
+    sc->ahead.res = r->id;
+    sc->ahead.valid = 1;
+    if (owner != NULL && h.yielded)
+        gpu_ctx_resumed(g, owner);
+}
+
+/* The bind did not take the image exported ahead (it failed before): the server's image goes back. */
+static void
+sc_export_drop(struct gpu_dev *g, const struct gpu_res *r)
+{
+    struct gpu_scanout *sc = &g->sc;
+    u64 handle;
+
+    if (!sc->ahead.valid)
+        return;
+    sc->ahead.valid = 0;
+    if (sc->ahead.err != 0)
+        return;
+    handle = (u64)sc->ahead.desc[0] | (u64)sc->ahead.desc[1] << 32;
+    if (r->kind == GRK_BLOB)
+        gpu_virgl_scanout_release_blob(g, r->ctx_slot, r->ctx_gen, handle);
+    else
+        gpu_virgl_scanout_release(g, handle);
+}
+
 /* The bound resource becomes the scanout image: the cached image of (resource, size), or a fresh export handed to the presenter.  0 or a FreeBSD errno; the caller fails the bind (never a readback). */
 static int
 sc_zc_bind(struct gpu_dev *g, struct gpu_res *r)
 {
     struct gpu_scanout *sc = &g->sc;
     struct gpu_zc_ent *e;
+    struct gpu_sc_view view;
     u32 n = 0, i, lim = __atomic_load_n(&gpu_zc_cache_max, __ATOMIC_RELAXED);
     int idx, err;
 
@@ -1103,7 +1158,15 @@ sc_zc_bind(struct gpu_dev *g, struct gpu_res *r)
         sc->zc_limit = 8u;
     if (lim > sc->zc_limit)
         sc->zc_limit = lim;
-    idx = sc_zc_find(sc, r);
+    view.src_w = sc->src_w;
+    view.src_h = sc->src_h;
+    view.stride = sc->blob_stride;
+    view.off = sc->blob_off;
+    view.fmt = sc->blob_fmt;
+    view.r = sc->r;
+    view.r.w = sc->w;
+    view.r.h = sc->h;
+    idx = sc_zc_find(sc, r, &view);
     if (idx < 0) {
         u32 used = 0;
 
@@ -1134,9 +1197,14 @@ sc_zc_bind(struct gpu_dev *g, struct gpu_res *r)
         idx = (int)i;
         e = &sc->zc_ent[idx];
         dev_memset(e, 0, sizeof(*e));
-        err = r->kind == GRK_2D ? gpu_virgl_scanout_export_dumb(g, r, e->desc, &n) :
-              r->kind == GRK_BLOB ? gpu_virgl_scanout_export_blob(g, r, sc, e->desc, &n) :
-              gpu_virgl_scanout_export(g, r, e->desc, &n);
+        if (sc->ahead.valid && sc->ahead.res == r->id) {
+            sc->ahead.valid = 0;
+            err = sc->ahead.err;
+            n = sc->ahead.n;
+            dev_memcpy(e->desc, sc->ahead.desc, sizeof(e->desc));
+        } else {
+            err = sc_export(g, r, &view, e->desc, &n);
+        }
         if (err != 0)
             return err;
         e->used = 1;
@@ -1911,9 +1979,15 @@ do_set_scanout(struct gpu_dev *g, struct gpu_job *j)
         reply(g, j, VGPU_RESP_OK_NODATA);
         return;
     }
+    if (__atomic_load_n(&gpu_zc_present, __ATOMIC_RELAXED)) {
+        const struct gpu_sc_view view = { .r = c.r };
+
+        sc_export_ahead(g, j, r, &view);
+    }
     sc_unbind(g);
     e = sc_prepare_size(g, c.r.w, c.r.h);
     if (e != 0) {
+        sc_export_drop(g, r);
         sc_log_set_reject(g, &c, r, "presenter-resize", VGPU_RESP_ERR_OUT_OF_MEMORY, e);
         gpu_trace_sc_bind(g, r->kind == GRK_3D ? GPU_SC_KIND_3D : GPU_SC_KIND_2D,
                           r->id, r->fmt, c.r.w, c.r.h, GPU_SC_BIND_MEMORY);
@@ -1927,6 +2001,7 @@ do_set_scanout(struct gpu_dev *g, struct gpu_job *j)
     sc->last_src = 0;                               /* a new source: the next frame copies everything */
     if (__atomic_load_n(&gpu_zc_present, __ATOMIC_RELAXED)) {
         e = sc_zc_bind(g, r);
+        sc_export_drop(g, r);
         if (e != 0) {
             sc_log_set_reject(g, &c, r, "image-export-or-import", VGPU_RESP_ERR_UNSPEC, e);
             gpu_trace_sc_bind(g, r->kind == GRK_3D ? GPU_SC_KIND_3D : GPU_SC_KIND_2D,
@@ -2026,9 +2101,15 @@ do_set_scanout_blob(struct gpu_dev *g, struct gpu_job *j)
         reply(g, j, VGPU_RESP_ERR_UNSPEC);
         return;
     }
+    {
+        const struct gpu_sc_view view = { c.width, c.height, c.strides[0], c.offsets[0], c.format, c.r };
+
+        sc_export_ahead(g, j, r, &view);
+    }
     sc_unbind(g);
     e = sc_prepare_size(g, c.r.w, c.r.h);
     if (e != 0) {
+        sc_export_drop(g, r);
         gpu_trace_sc_bind(g, GPU_SC_KIND_BLOB, r->id, c.format, c.r.w, c.r.h, GPU_SC_BIND_MEMORY);
         reply(g, j, VGPU_RESP_ERR_OUT_OF_MEMORY);
         return;
@@ -2043,6 +2124,7 @@ do_set_scanout_blob(struct gpu_dev *g, struct gpu_job *j)
     sc->r = c.r;
     sc->last_src = 0;
     e = sc_zc_bind(g, r);
+    sc_export_drop(g, r);
     if (e != 0) {
         lkl_printf("ps5: gpu Venus blob scanout export refused res=%u server=%u err=%d (never copied)\n",
                    r->id, r->srv_id, e);

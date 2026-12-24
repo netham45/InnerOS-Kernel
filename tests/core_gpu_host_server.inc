@@ -101,6 +101,8 @@ static struct {
     int import_support;                          /* S1: GET_PARAM(0x100) answers 1 and RESOURCE_IMPORT works; resource ids are then unique across connections */
     int import_status;                           /* S1: force this status in the RESOURCE_IMPORT reply (0 = the server's own checks) */
     int import_gate;                             /* S1: RESOURCE_IMPORT is not answered while nonzero (the producer's GPU work has not finished) */
+    u32 gate_cmd;                                /* a connection that read this command neither handles it nor reads further while it stays set (0 = none) */
+    u32 gate_capset;                             /* gate_cmd holds only connections of this capset (0 = all) */
     int virgl_mode;                              /* fake vrend with global 3D ids and pixel transfers */
     int rb_delay_ms;                            /* hold only virgl GET after decoding, without blocking any other vtest socket */
     int rb_active;                              /* the delayed GET is inside the server */
@@ -390,6 +392,8 @@ static void *srv_conn_main(void *arg)
             break;
         }
         srv_log_cmd(c, cmd, n, p, bytes);
+        while (__atomic_load_n(&S.gate_cmd, __ATOMIC_SEQ_CST) == cmd && (__atomic_load_n(&S.gate_capset, __ATOMIC_SEQ_CST) == 0 || __atomic_load_n(&S.gate_capset, __ATOMIC_SEQ_CST) == c->capset_id))
+            usleep(1000);
         if (srv_mb(MB_DIE, (int)cmd)) {
             free(p);
             break;

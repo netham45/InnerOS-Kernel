@@ -1917,6 +1917,12 @@ ctx_lose_at(struct gpu_dev *g, struct gpu_ctx *c, unsigned why, const char *func
 
     if (c->state != GC_LIVE)
         return;
+    if (c->c.held) {                                /* another thread is in a call on the connection: the worker loop applies the loss when it is done */
+        if (c->lose_later == 0)
+            c->lose_later = (u8)(why + 1u);
+        g->lose_pending = 1;
+        return;
+    }
     c->lost_why = (u8)why;
     c->lost_func = func;
     c->lost_line = line;
@@ -2061,7 +2067,7 @@ ring_catch_up(struct gpu_dev *g, struct gpu_ctx *c, u32 ring)
     struct gpu_ring *r = &c->rings[ring];
     int e;
 
-    if (!__atomic_load_n(&gpu_sync_read, __ATOMIC_RELAXED) || r->head == NULL || r->head->next == NULL || r->bell_fd >= 0 || vt_fixed_active(&c->c))
+    if (!__atomic_load_n(&gpu_sync_read, __ATOMIC_RELAXED) || r->head == NULL || r->head->next == NULL || r->bell_fd >= 0 || vt_busy(&c->c))
         return ring_wait(g, c, ring);
     r->bell_seq = r->head->seq;
     e = vt_sync_read_start(g, &c->c, r->sync_id);
@@ -2377,6 +2383,7 @@ do_ctx_create(struct gpu_dev *g, struct gpu_job *j)
 {
     struct vgpu_ctx_create cmd;
     struct gpu_ctx *c = NULL;
+    struct gpu_hold h;
     struct vt_conn conn;
     u8 buf[GPU_CAPSET_MAX];
     u32 i, len = 0, timelines = 0;
@@ -2437,7 +2444,7 @@ do_ctx_create(struct gpu_dev *g, struct gpu_job *j)
         goto lost;                                  /* retain the id until CTX_DESTROY */
     }
     GPU_CREATE_STAGE(ctx_capacity);
-    if (GST_GET(g, ctx_live) >= g->cfg.max_contexts) {
+    if (GST_GET(g, ctx_live) + g->ctx_creating >= g->cfg.max_contexts) {
         GST_ADD(g, ctx_rejected, 1);
         e = GB_ENOSPC;
         goto lost;
@@ -2457,6 +2464,11 @@ do_ctx_create(struct gpu_dev *g, struct gpu_job *j)
     conn.up_ms = gpu_now_ms();
     dev_memcpy(&c->c, &conn, sizeof(conn));        /* no libc in the core: a struct this size would emit memcpy */
     GPU_PF_DO(c->c.pf_ctx = c->id; c->c.pf_job = j->pf_id);
+    /* The server may take long to answer a new connection: this program waits for it, without a deadline and without holding the device. */
+    c->state = GC_CREATING;
+    g->ctx_creating++;
+    c->c.established = 1;
+    gpu_hold_begin(g, &h, &c->c, c, j);
     GPU_CREATE_STAGE(handshake);
     e = vt_handshake(g, &c->c);
     if (e == 0 && c->capset_id != GPU_CAPSET_ID)
@@ -2502,6 +2514,8 @@ do_ctx_create(struct gpu_dev *g, struct gpu_job *j)
         GPU_CREATE_STAGE(context_init);
     if (e == 0)
         e = vt_context_init_id(g, &c->c, c->capset_id);
+    gpu_hold_end(g, &h);
+    g->ctx_creating--;
     if (e == 0)
         GPU_CREATE_STAGE(allocate_rings);
     if (e == 0) {
@@ -2841,7 +2855,7 @@ static void
 ctx_reply_resumed(struct gpu_dev *g, struct gpu_ctx *c)
 {
     GPU_TEST_HOOK(GTH_RESUMED);
-    while (c->state == GC_LIVE && c->rewait_rings != 0 && !vt_fixed_active(&c->c)) {
+    while (c->state == GC_LIVE && c->rewait_rings != 0 && !vt_busy(&c->c)) {
         u32 ring = (u32)__builtin_ctzll(c->rewait_rings);
         int e;
 
@@ -2863,14 +2877,21 @@ ctx_reply_resumed(struct gpu_dev *g, struct gpu_ctx *c)
             ctx_lose(g, c, gpu_lost_from_errno(e, GL_WIRE_IO));
         }
     }
-    if (!vt_fixed_active(&c->c)) {
+    if (!vt_busy(&c->c)) {
         ctx_unref_flush(g, c);                  /* the RESOURCE_UNREFs of guest-page blobs answered while the wire was taken */
         retire_poke(g, c);                      /* a pending proof gets the idle wire before the deferred jobs take it */
-        if (c->vs.stage == VS_STAGE_FIRED && !vt_fixed_active(&c->c))
+        if (c->vs.stage == VS_STAGE_FIRED && !vt_busy(&c->c))
             virgl_stage_resume(g, c);           /* the staged transfer ran while the wire was taken: its stream goes on now */
         else if (!ctx_busy(c))
             ctx_replay_deferred(g, c);
     }
+}
+
+void
+gpu_ctx_resumed(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    if (c->state == GC_LIVE)
+        ctx_reply_resumed(g, c);
 }
 
 static void
@@ -3492,7 +3513,11 @@ submit_dispatch(struct gpu_dev *g, struct gpu_ctx *c)
 
     GPU_PF_DO(c->c.pf_job = vs->job->pf_id);
     if (c->capset_id == GPU_CAPSET_ID) {
+        struct gpu_hold h;
+
+        gpu_hold_begin(g, &h, &c->c, c, vs->job);
         e = vt_submit(g, &c->c, vs->ring, vs->seg, vs->nseg, vs->cmd_bytes, vs->sync_id, vs->sync_value);
+        gpu_hold_end(g, &h);
         GPU_PF_DO(c->c.pf_job = 0);
     } else {
         e = virgl_submit_run(g, c);
@@ -4991,6 +5016,296 @@ flush_hold_ctx(struct gpu_dev *g, struct gpu_job *j)
     return NULL;
 }
 
+/* ---- the device and its threads ------------------------------------------------------------------------------------------------------------------- */
+
+/* The device is served by one thread at a time (run_word).  That thread never sleeps in a server call of a job: the call runs in a gpu_hold region, and when its socket would block, the thread gives the worker
+ * role to a spare one and only keeps its own job (gpu_yield / gpu_resume).  The jobs that would touch what such a region holds wait in hq_head until it ends. */
+
+static void gpu_worker(void *arg);
+
+static void
+gpu_seq(struct gpu_dev *g)
+{
+    __atomic_add_fetch(&g->run_seq, 1, __ATOMIC_SEQ_CST);
+    lkl_host_wake(&g->run_seq);
+}
+
+/* Sleep until something changed since `seen` (bounded: a lost wake only delays). */
+static void
+gpu_run_sleep(struct gpu_dev *g, u32 seen)
+{
+    struct lkl_mw_w mw = LKL_MW_W(LKL_MW_SITE("gpu.run"));
+
+    (void)lkl_mw_wait_ms_teardown(&mw, &g->run_seq, seen, 10);
+}
+
+static void
+gpu_run_drop(struct gpu_dev *g)
+{
+    lkl_host_hlock_lock(g->lock);
+    g->run_word = 0;
+    lkl_host_hlock_unlock(g->lock);
+    gpu_seq(g);
+}
+
+static void
+gpu_run_take(struct gpu_dev *g)
+{
+    for (;;) {
+        const u32 seen = __atomic_load_n(&g->run_seq, __ATOMIC_SEQ_CST);
+        int got;
+
+        lkl_host_hlock_lock(g->lock);
+        got = g->run_word == 0;
+        g->run_word = 1;
+        lkl_host_hlock_unlock(g->lock);
+        if (got)
+            return;
+        gpu_run_sleep(g, seen);
+    }
+}
+
+/* A thread that can take the worker role: an idle spare, or a new one. */
+static int
+gpu_spare_ready(struct gpu_dev *g)
+{
+    lkl_thread_t t;
+
+    if (__atomic_load_n(&g->nidle, __ATOMIC_ACQUIRE) != 0)
+        return 1;
+    if (g->nspare == GPU_SPARES)
+        return 0;
+    t = dev_thread_create(gpu_worker, g);
+    if (t == 0)
+        return 0;
+    g->spare[g->nspare++] = t;
+    GST_ADD(g, nthreads, 1);
+    DEV_ATOMIC_ADD(&dev_stats.nworkers, 1);
+    return 1;
+}
+
+#ifdef LKL_DEV_TEST
+u32 gpu_hold_off;                               /* host tests: 1 = every call waits in place, as with no spare thread left */
+#endif
+
+int
+gpu_yield(struct gpu_dev *g, struct gpu_hold *h)
+{
+#ifdef LKL_DEV_TEST
+    if (__atomic_load_n(&gpu_hold_off, __ATOMIC_RELAXED))
+        return 0;
+#endif
+    if (dev_curthread() == g->lead_td) {
+        if (g->in_service || !gpu_spare_ready(g))
+            return 0;                               /* nobody to hand the device to: this call waits with it */
+        g->lead_td = NULL;
+        g->lead_gen++;
+        lkl_host_hlock_lock(g->lock);
+        g->lead = 0;
+        lkl_host_hlock_unlock(g->lock);
+    }
+    if (!h->yielded) {
+        h->yielded = 1;
+        h->vc->held = 1;
+        h->next = g->holds;
+        g->holds = h;
+    }
+    gpu_run_drop(g);
+    return 1;
+}
+
+void
+gpu_resume(struct gpu_dev *g)
+{
+    __atomic_add_fetch(&g->resume_wait, 1, __ATOMIC_SEQ_CST);
+    gpu_kick(g);
+    gpu_run_take(g);
+    __atomic_sub_fetch(&g->resume_wait, 1, __ATOMIC_SEQ_CST);
+    gpu_seq(g);
+}
+
+void
+gpu_xfer_lock(struct gpu_dev *g, struct gpu_hold *h)
+{
+    if (h == NULL)
+        return;
+    while (g->xfer_owner != NULL && g->xfer_owner != h) {
+        const int yielded = gpu_yield(g, h);
+        u32 seen;
+
+        if (!yielded)
+            gpu_run_drop(g);
+        seen = __atomic_load_n(&g->run_seq, __ATOMIC_SEQ_CST);
+        gpu_run_sleep(g, seen);
+        if (yielded)
+            gpu_resume(g);
+        else
+            gpu_run_take(g);
+    }
+    g->xfer_owner = h;
+}
+
+void
+gpu_xfer_unlock(struct gpu_dev *g, const struct gpu_hold *h)
+{
+    if (h != NULL && g->xfer_owner == h) {
+        g->xfer_owner = NULL;
+        gpu_seq(g);
+    }
+}
+
+void
+gpu_hold_begin(struct gpu_dev *g, struct gpu_hold *h, struct vt_conn *vc, struct gpu_ctx *c, const struct gpu_job *j)
+{
+    dev_memset(h, 0, sizeof(*h));
+    if (vc->hold != NULL)
+        return;                                     /* inside a region of this connection already */
+    h->vc = vc;
+    h->c = c;
+    h->anchor = vc == &g->virgl_anchor;
+    if (j != NULL) {
+        h->ctx_id = j->hdr.ctx_id;
+        h->rid = job_resource(j);
+    }
+    if (c != NULL)
+        h->ctx_id = c->id;
+    vc->hold = h;
+}
+
+void
+gpu_hold_end(struct gpu_dev *g, struct gpu_hold *h)
+{
+    struct gpu_hold **at;
+    struct gpu_job *head, *tail;
+
+    if (h->vc == NULL)
+        return;
+    h->vc->hold = NULL;
+    gpu_xfer_unlock(g, h);
+    if (!h->yielded)
+        return;
+    h->vc->held = 0;
+    for (at = &g->holds; *at != h; at = &(*at)->next)
+        ;
+    *at = h->next;
+    head = g->hq_head;
+    tail = g->hq_tail;
+    g->hq_head = g->hq_tail = NULL;
+    if (head != NULL && !__atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE))
+        replay_jobs(g, head, tail);                 /* each is checked again against the regions that are left */
+    else
+        while (head != NULL) {
+            struct gpu_job *n = head->next;
+
+            job_put(g, head);
+            head = n;
+        }
+    retire_resume(g);                               /* proofs that found the wire taken */
+}
+
+/* Losses that arrived while a thread was in a call on the connection. */
+static void
+gpu_apply_lost(struct gpu_dev *g)
+{
+    u32 i;
+
+    g->lose_pending = 0;
+    for (i = 0; i < GPU_CTX_TABLE; i++) {
+        struct gpu_ctx *c = &g->ctx[i];
+
+        if (c->lose_later == 0)
+            continue;
+        if (c->c.held) {
+            g->lose_pending = 1;
+        } else {
+            const unsigned why = c->lose_later - 1u;
+
+            c->lose_later = 0;
+            ctx_lose(g, c, why);
+        }
+    }
+    if (g->anchor_lose) {
+        if (g->virgl_anchor.held) {
+            g->lose_pending = 1;
+        } else {
+            g->anchor_lose = 0;
+            virgl_anchor_drop(g);
+        }
+    }
+}
+
+static int
+scanout_job(u32 type)
+{
+    switch (type) {
+    case VGPU_CMD_SET_SCANOUT:
+    case VGPU_CMD_SET_SCANOUT_BLOB:
+    case VGPU_CMD_RESOURCE_FLUSH:
+    case VGPU_CMD_TRANSFER_TO_HOST_2D:
+    case VGPU_CMD_RESOURCE_UNREF:
+    case VGPU_CMD_DETACH_BACKING:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Must `j` wait for a region to end: it is a job of the region's context or resource, it would use what the region holds, or an earlier job that waits comes before it. */
+static int
+gpu_hold_blocks(struct gpu_dev *g, const struct gpu_job *j)
+{
+    const u32 type = j->hdr.type, cid = j->hdr.ctx_id, rid = job_resource(j);
+    const struct gpu_res *r = rid != 0 ? gpu_res_find(g, rid) : NULL;
+    const struct gpu_ctx *pc = cid != 0 ? ctx_find(g, cid) : NULL;
+    const int writes = lifetime_job(j) || type == VGPU_CMD_RESOURCE_FLUSH || type == VGPU_CMD_SET_SCANOUT || type == VGPU_CMD_SET_SCANOUT_BLOB;
+    const int anchor = anchor_needed(g, j, r, rid) || (type == VGPU_CMD_RESOURCE_FLUSH && r != NULL && r->kind == GRK_2D && r->ctx_gen != g->virgl_anchor_gen);
+    const struct gpu_hold *h;
+    const struct gpu_job *q;
+
+    for (h = g->holds; h != NULL; h = h->next) {
+        u32 hs;
+
+        if ((cid != 0 && cid == h->ctx_id) || (rid != 0 && rid == h->rid) || (h->anchor && anchor) || (h->sc && scanout_job(type)))
+            return 1;
+        if (h->c == NULL)
+            continue;
+        hs = ctx_slot(g, h->c);
+        if (r != NULL && r->kind == GRK_BLOB && r->ctx_slot == hs && r->ctx_gen == h->c->gen)
+            return 1;                               /* the request goes out on the held connection */
+        if (r != NULL && writes && res_has_import(r, hs))
+            return 1;
+        /* as in handle_job: a job of a context that shares a resource with a stream that is not out yet */
+        if (pc != NULL && pc != h->c && pc->capset_id != GPU_CAPSET_ID && h->c->capset_id != GPU_CAPSET_ID && (pc->share[hs / 64u] >> (hs % 64u) & 1u))
+            return 1;
+    }
+    for (q = g->hq_head; q != NULL && q->order < j->order; q = q->next) {
+        const struct gpu_ctx *writer;
+
+        if ((cid != 0 && cid == q->hdr.ctx_id) || (rid != 0 && rid == job_resource(q)) || (scanout_job(type) && scanout_job(q->hdr.type)) || (anchor && q->hdr.ctx_id == 0))
+            return 1;
+        if (r != NULL && writes && q->hdr.type == VGPU_CMD_SUBMIT_3D && (writer = ctx_find(g, q->hdr.ctx_id)) != NULL && res_has_import(r, ctx_slot(g, writer)))
+            return 1;
+    }
+    return 0;
+}
+
+static void
+gpu_hold_park(struct gpu_dev *g, struct gpu_job *j)
+{
+    struct gpu_job **at = &g->hq_head;
+
+    j->deferred = 1;
+    if (g->hq_tail != NULL && g->hq_tail->order < j->order)
+        at = &g->hq_tail->next;
+    else
+        while (*at != NULL && (*at)->order < j->order)
+            at = &(*at)->next;
+    j->next = *at;
+    *at = j;
+    if (j->next == NULL)
+        g->hq_tail = j;
+}
+
 static void
 handle_job(struct gpu_dev *g, struct gpu_job *j)
 {
@@ -5068,6 +5383,13 @@ recheck:
     pp_ctx = j->hdr.ctx_id;
 #endif
     GPU_TEST_HOOK(GTH_DISPATCH);
+    if (g->holds != NULL && gpu_hold_blocks(g, j)) {
+        if (j->hdr.type == VGPU_CMD_RESOURCE_FLUSH)
+            sc_flush_enter_tl0(g, j);
+        GPU_PF_WAIT(j, GPF_WAIT_CTX_ORDER, 0);
+        gpu_hold_park(g, j);
+        return;
+    }
     if (g->retire_head != NULL && retire_depends(g, j))
         return;
     retire_unpark(j);
@@ -5379,7 +5701,7 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
                            0
 #endif
         );
-        if (r->head != NULL && vt_fixed_active(&c->c)) {
+        if (r->head != NULL && vt_busy(&c->c)) {
             GPU_PF_DO(gpu_pf_rewait_start(c, ring));
             c->rewait_rings |= 1ull << ring;        /* the next SYNC_WAIT shares the owned socket */
             return;
@@ -5413,7 +5735,7 @@ handle_event(struct gpu_dev *g, const struct gpu_evt *ev)
         vt_fd_close(g, c->vs.stage_fd);
         c->vs.stage_fd = -1;
         c->vs.stage = VS_STAGE_FIRED;
-        if (!vt_fixed_active(&c->c))                /* else the exchange that holds the wire resumes it when it ends (ctx_reply_resumed) */
+        if (!vt_busy(&c->c))                        /* else the exchange that holds the wire resumes it when it ends (ctx_reply_resumed) */
             virgl_stage_resume(g, c);
         return;
     }
@@ -5797,14 +6119,14 @@ do_teardown(struct gpu_dev *g)
 
 /* The worker's idle wait is DEAD-agnostic (HALT flags the core DEAD before the devices go): under DEAD it takes no more guest work (completing a request would run
  * Linux) and only serves the stop, whose teardown closes the kproc descriptors that nobody else can. */
-static void
-gpu_worker(void *arg)
+/* The worker role.  Returns 0 after the teardown (the device stops), 1 when a job of this thread gave the role away. */
+static int
+gpu_lead(struct gpu_dev *g)
 {
-    struct gpu_dev *g = arg;
+    const u32 gen = g->lead_gen;
     struct lkl_mw_w mw = LKL_MW_W(LKL_MW_SITE("gpu.worker"));
     u32 event_burst = 0;
 
-    __atomic_store_n(&g->worker_td, dev_curthread(), __ATOMIC_RELEASE);
     for (;;) {
         GPU_PF_DO(lkl_pf_thread_cpu_tick(LKL_PF_NATIVE_GPU_WORKER));
         u32 seen = __atomic_load_n(&g->kick, __ATOMIC_SEQ_CST);
@@ -5813,6 +6135,14 @@ gpu_worker(void *arg)
         struct gpu_job *j;
         int stop, open;
 
+        if (__atomic_load_n(&g->resume_wait, __ATOMIC_SEQ_CST) != 0) {       /* a thread whose call returned finishes its job first */
+            gpu_run_drop(g);
+            while (__atomic_load_n(&g->resume_wait, __ATOMIC_SEQ_CST) != 0)
+                gpu_run_sleep(g, __atomic_load_n(&g->run_seq, __ATOMIC_SEQ_CST));
+            gpu_run_take(g);
+        }
+        if (g->lose_pending)
+            gpu_apply_lost(g);
         lkl_host_hlock_lock(g->lock);
         open = g->open_req == 1;
         if (open)
@@ -5842,8 +6172,8 @@ gpu_worker(void *arg)
                 --at;
                 const u32 slot = g->scanout_releases[at].slot;
                 if (slot < GPU_CTX_TABLE ?
-                    vt_fixed_active(&g->ctx[slot].c) :
-                    vt_fixed_active(&g->virgl_anchor))
+                    vt_busy(&g->ctx[slot].c) :
+                    vt_busy(&g->virgl_anchor))
                     continue;
                 const u64 handle = g->scanout_releases[at].handle;
                 const u32 gen = g->scanout_releases[at].gen;
@@ -5874,6 +6204,8 @@ gpu_worker(void *arg)
                     GPU_PF_BUSY(GPW_EVENT, GPF_WORK_EVENT, ev.cookie, handle_event(g, &ev));
                     LKL_FT_END("gpu.event", ft0);
                 }
+                if (g->lead_gen != gen)
+                    return 1;
                 continue;
             }
             j = inbox_pop(g);
@@ -5884,6 +6216,8 @@ gpu_worker(void *arg)
                 GPU_PF_DO(g->pf_worker_job = j->pf_id);
                 GPU_PF_BUSY(GPW_JOB, GPF_WORK_JOB, j->pf_id, handle_job(g, j));
                 GPU_PF_DO(g->pf_worker_job = 0);
+                if (g->lead_gen != gen)
+                    return 1;
                 continue;
             }
             if (event_burst == 8) {
@@ -5909,12 +6243,60 @@ gpu_worker(void *arg)
                     ms = (u32)d;
             }
             __atomic_store_n(&g->worker_wait, 1, __ATOMIC_RELAXED);
+            gpu_run_drop(g);
             GPU_PF_IDLE((void)lkl_mw_wait_ms_teardown(&mw, &g->kick, seen, ms));
             __atomic_store_n(&g->worker_wait, 0, __ATOMIC_RELAXED);
+            gpu_run_take(g);
         }
+    }
+    while (g->holds != NULL) {                      /* their calls end with ECANCELED */
+        gpu_run_drop(g);
+        gpu_run_sleep(g, __atomic_load_n(&g->run_seq, __ATOMIC_SEQ_CST));
+        gpu_run_take(g);
     }
     __atomic_store_n(&g->worker_td, NULL, __ATOMIC_RELEASE);
     do_teardown(g);
+    return 0;
+}
+
+/* The device's threads (the one dev_add made and the spares): the one without a job in a wait takes the worker role. */
+static void
+gpu_worker(void *arg)
+{
+    struct gpu_dev *g = arg;
+
+    __atomic_add_fetch(&g->nidle, 1, __ATOMIC_SEQ_CST);
+    for (;;) {
+        const u32 seen = __atomic_load_n(&g->run_seq, __ATOMIC_SEQ_CST);
+        int lead, done, more;
+
+        lkl_host_hlock_lock(g->lock);
+        done = g->threads_exit != 0;
+        lead = !done && g->lead == 0 && __atomic_load_n(&g->resume_wait, __ATOMIC_SEQ_CST) == 0;
+        if (lead)
+            g->lead = 1;
+        lkl_host_hlock_unlock(g->lock);
+        if (done)
+            break;
+        if (!lead) {
+            gpu_run_sleep(g, seen);
+            continue;
+        }
+        __atomic_sub_fetch(&g->nidle, 1, __ATOMIC_SEQ_CST);
+        gpu_run_take(g);
+        g->lead_td = dev_curthread();
+        __atomic_store_n(&g->worker_td, g->lead_td, __ATOMIC_RELEASE);
+        more = gpu_lead(g);
+        if (!more) {
+            g->lead_td = NULL;
+            lkl_host_hlock_lock(g->lock);
+            g->threads_exit = 1;
+            lkl_host_hlock_unlock(g->lock);
+        }
+        __atomic_add_fetch(&g->nidle, 1, __ATOMIC_SEQ_CST);
+        gpu_run_drop(g);
+    }
+    __atomic_sub_fetch(&g->nidle, 1, __ATOMIC_SEQ_CST);
 }
 
 /* ---- the virtio side -------------------------------------------------------------------------------------------------------------------------------- */
@@ -6039,6 +6421,13 @@ gpu_shutdown(struct dev_vdev *dev)
         g->worker_up = 0;
         GST_SUB(g, nthreads, 1);
         DEV_ATOMIC_SUB(&dev_stats.nworkers, 1);
+        while (g->nspare != 0) {                    /* no new ones after the teardown */
+            while (dev_ops->thread_join(g->spare[g->nspare - 1u]) != 0)
+                ;
+            g->nspare--;
+            GST_SUB(g, nthreads, 1);
+            DEV_ATOMIC_SUB(&dev_stats.nworkers, 1);
+        }
     }
 }
 
