@@ -29,7 +29,7 @@ ifneq ($(CORE_PS5_KERNEL),1)
 $(error CORE_THP=1 needs the PS5 kernel (LKL_TARGET=ps5))
 endif
 endif
-CORE_CONTAINERS ?= 0              # 1: kernel gets config/lkl-containers.fragment (container blob; default off)
+CORE_CONTAINERS ?= 0              # 1: kernel gets config/lkl-containers.fragment (container runtimes, guest firewalls, VPNs; the PS5 release has it)
 # 1: host USB devices over USB/IP: the guest kernel gets config/lkl-usb.fragment (vhci_hcd and the class drivers).
 CORE_USBIP ?= 0
 # 1: SMP kernel fragment and core-side multi-token support (default off).
@@ -139,7 +139,7 @@ CORE_PRIVATE_BUILDER = python3 core/build/private.py --name '$(PRIVATE)' \
 	--source '$(CORE_LKL_SOURCE)' --jobs '$(CORE_JOBS)' --cc '$(CORE_CC)' \
 	--ld '$(CORE_LD)' --objcopy '$(CORE_OBJCOPY)' --objdump '$(CORE_OBJDUMP)' \
 	--image '$(CORE_CONTAINER_IMAGE)' --kcflags='$(KCFLAGS)' \
-	--smp '$(CORE_SMP)' --usbip '$(CORE_USBIP)' \
+	--smp '$(CORE_SMP)' $(if $(filter 1,$(CORE_CONTAINERS)),--containers) --usbip '$(CORE_USBIP)' \
 	--cache '$(CORE_KERNEL_CACHE)' --cache-gb '$(CORE_KERNEL_CACHE_GB)'
 ifneq ($(strip $(PRIVATE)),)
 ifneq ($(strip $(CORE_VERSION)),)

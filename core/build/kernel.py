@@ -185,6 +185,7 @@ def main():
     fragment = (ROOT / 'config/lkl-systemd.config').read_bytes()
     if digest(fragment) != inputs['config_fragment_sha256']:
         raise ValueError('kernel configuration changed while snapshotting')
+    containers = b''
     if args.containers:
         containers = (ROOT / 'config/lkl-containers.fragment').read_bytes()
         if digest(containers) != inputs['containers_fragment_sha256']:
@@ -246,7 +247,7 @@ def main():
             required += 'CONFIG_SCHED_DEBUG=y\nCONFIG_SLUB_DEBUG=y\nCONFIG_DEBUG_INFO_DWARF4=y\n'
         else:
             required += '\nCONFIG_SCHED_DEBUG=n\nCONFIG_SLUB_DEBUG=n\nCONFIG_DEBUG_INFO_NONE=y\nCONFIG_DETECT_HUNG_TASK=y\nCONFIG_DEFAULT_HUNG_TASK_TIMEOUT=5\n'      # SLUB_DEBUG=y (/proc/slabinfo, D2) only in the --diag branch above
-        required += '\n' + usb.decode()      # every option the USB fragment asks for must take effect
+        required += '\n' + containers.decode() + '\n' + usb.decode()      # every option these fragments ask for must take effect
         missing = missing_required((obj / '.config').read_text(), required)
         if missing:
             raise ValueError('effective kernel config lacks required options (unmet dependency or removed from the fragment): ' + ' '.join(missing))
