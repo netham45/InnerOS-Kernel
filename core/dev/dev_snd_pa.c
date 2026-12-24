@@ -718,6 +718,8 @@ spa_read(struct snd_dev *d, struct snd_pa *p, u32 avail, u32 *events)
         e = spa_push(d, p, tmp, got, events);
         if (e != 0)
             return e;
+        if (p->have_reply)                  /* a setup reply: taken before what follows overwrites it */
+            break;
     }
     return 0;
 }
@@ -766,7 +768,6 @@ spa_wait_reply_io(struct snd_dev *d, struct snd_pa *p, u32 tag)
         p->wait_tag = 0;
         return e;
     }
-    p->wait_tag = 0;
     return 0;
 }
 
@@ -793,79 +794,59 @@ spa_tag(struct snd_pa *p)
     return t;
 }
 
-/* Send a command and wait for its reply; on success a reader positioned after the (cmd, tag) pair, or an errno (SB_EACCES / SB_EPROTO for an ERROR reply). */
+/* Send a command whose reply is expected (p->wait_tag). */
 static int
-spa_transact(struct snd_dev *d, struct snd_pa *p, struct spa_w *w, u32 tag, struct spa_ts *t)
+spa_request(struct snd_dev *d, struct snd_pa *p, struct spa_w *w, u32 tag)
 {
-    u32 total = w_finish_control(w), cmd, rtag;
-    int e;
+    u32 total = w_finish_control(w);
 
     if (total == 0)
         return SB_EINVAL;
-    e = spa_send(d, p, w->b, total);
-    if (e != 0)
-        return e;
-    e = spa_wait_reply(d, p, tag);
-    if (e != 0)
-        return e;
-    t->d = p->pl;
-    t->len = p->reply_len;
-    t->pos = 0;
-    if (t_u32(t, &cmd) != 0 || t_u32(t, &rtag) != 0 || rtag != tag)
-        return SB_EPROTO;
-    if (p->reply_cmd == SPA_CMD_ERROR) {
-        u32 code = 0;
-
-        (void)t_u32(t, &code);
-        return code == 1 /* PA_ERR_ACCESS */ || code == 9 /* PA_ERR_AUTHKEY */ ? SB_EACCES : SB_EPROTO;
-    }
-    return 0;
+    p->wait_tag = tag;
+    p->have_reply = 0;
+    return spa_send(d, p, w->b, total);
 }
 
 int
-spa_auth(struct snd_dev *d, struct snd_pa *p)
+spa_auth_send(struct snd_dev *d, struct snd_pa *p)
 {
     u8 buf[SPA_DESC_LEN + 360];
     u8 cookie[SPA_COOKIE_LEN];
     struct spa_w w;
-    struct spa_ts t;
-    u32 tag, ver;
-    int e;
+    u32 tag;
 
     dev_memset(cookie, 0, sizeof(cookie));
     tag = spa_tag(p);
     w_command(&w, buf, sizeof(buf), SPA_CMD_AUTH, tag);
     w_u32(&w, SPA_VERSION);
     w_arb(&w, cookie, sizeof(cookie));
-    e = spa_transact(d, p, &w, tag, &t);
-    if (e != 0)
-        return e;
-    if (t_u32(&t, &ver) != 0 || (ver & 0xffffu) < SPA_VERSION_MIN)
-        return SB_EPROTO;
-    tag = spa_tag(p);
+    p->open_stage = SPA_OPEN_AUTH;
+    return spa_request(d, p, &w, tag);
+}
+
+static int
+spa_name_send(struct snd_dev *d, struct snd_pa *p)
+{
+    u8 buf[SPA_DESC_LEN + 360];
+    struct spa_w w;
+    u32 tag = spa_tag(p);
+
     w_command(&w, buf, sizeof(buf), SPA_CMD_SET_CLIENT_NAME, tag);
     w_u8raw(&w, 'P');
     w_prop(&w, "application.name", "InnerOS Audio");
     w_prop(&w, "application.id", "org.lkl.virtio-snd");
     w_str(&w, NULL);
-    e = spa_transact(d, p, &w, tag, &t);
-    if (e != 0)
-        return e;
-    if (t_u32(&t, &ver) != 0)                           /* the client index */
-        return SB_EPROTO;
-    return 0;
+    p->open_stage = SPA_OPEN_NAME;
+    return spa_request(d, p, &w, tag);
 }
 
-int
-spa_create(struct snd_dev *d, struct snd_pa *p, const struct spa_attr *a)
+static int
+spa_create_send(struct snd_dev *d, struct snd_pa *p, const struct spa_attr *a)
 {
     u8 buf[SPA_DESC_LEN + 512];
     struct spa_w w;
-    struct spa_ts t;
-    u32 tag, chan, sink_input, missing, maxl, tl, pre, mr, sink_idx, rate;
-    u64 lat_us;
-    u8 fmt, ch;
-    int e, b;
+    u32 tag;
+    int b;
 
     tag = spa_tag(p);
     w_command(&w, buf, sizeof(buf), SPA_CMD_CREATE_PLAYBACK, tag);
@@ -896,12 +877,49 @@ spa_create(struct snd_dev *d, struct snd_pa *p, const struct spa_attr *a)
     w_bool(&w, 0);                                                               /* relative_volume */
     w_bool(&w, 0);                                                               /* passthrough */
     w_u8(&w, 0);                                                                 /* n_formats */
-    e = spa_transact(d, p, &w, tag, &t);
-    if (e != 0)
-        return e;
-    if (t_u32(&t, &chan) != 0 || t_u32(&t, &sink_input) != 0 || t_u32(&t, &missing) != 0 || t_u32(&t, &maxl) != 0 || t_u32(&t, &tl) != 0 ||
-        t_u32(&t, &pre) != 0 || t_u32(&t, &mr) != 0 || t_sample_spec(&t, &fmt, &ch, &rate) != 0 || t_channel_map(&t) != 0 || t_u32(&t, &sink_idx) != 0 ||
-        t_str(&t, 512, NULL) != 0 || t_bool(&t, &b) != 0 || t_usec(&t, &lat_us) != 0 || t_format_info(&t) != 0)
+    p->open_stage = SPA_OPEN_CREATE;
+    return spa_request(d, p, &w, tag);
+}
+
+int
+spa_open_step(struct snd_dev *d, struct snd_pa *p, const struct spa_attr *a)
+{
+    struct spa_ts ts = { p->pl, p->reply_len, 0 }, *t = &ts;
+    u32 cmd, rtag, ver, chan, sink_input, missing, maxl, tl, pre, mr, sink_idx, rate;
+    u64 lat_us;
+    u8 fmt, ch;
+    int b;
+
+    p->have_reply = 0;
+    if (t_u32(t, &cmd) != 0 || t_u32(t, &rtag) != 0 || rtag != p->wait_tag)
+        return SB_EPROTO;
+    p->wait_tag = 0;
+    if (p->reply_cmd == SPA_CMD_ERROR) {
+        u32 code = 0;
+
+        (void)t_u32(t, &code);
+        return code == 1 /* PA_ERR_ACCESS */ || code == 9 /* PA_ERR_AUTHKEY */ ? SB_EACCES : SB_EPROTO;
+    }
+    switch (p->open_stage) {
+    case SPA_OPEN_AUTH:
+        if (t_u32(t, &ver) != 0 || (ver & 0xffffu) < SPA_VERSION_MIN)
+            return SB_EPROTO;
+        return spa_name_send(d, p);
+    case SPA_OPEN_NAME:
+        if (t_u32(t, &ver) != 0)                        /* the client index */
+            return SB_EPROTO;
+        if (a != NULL)
+            return spa_create_send(d, p, a);
+        p->open_stage = 0;
+        return 0;
+    case SPA_OPEN_CREATE:
+        break;
+    default:
+        return SB_EPROTO;
+    }
+    if (t_u32(t, &chan) != 0 || t_u32(t, &sink_input) != 0 || t_u32(t, &missing) != 0 || t_u32(t, &maxl) != 0 || t_u32(t, &tl) != 0 ||
+        t_u32(t, &pre) != 0 || t_u32(t, &mr) != 0 || t_sample_spec(t, &fmt, &ch, &rate) != 0 || t_channel_map(t) != 0 || t_u32(t, &sink_idx) != 0 ||
+        t_str(t, 512, NULL) != 0 || t_bool(t, &b) != 0 || t_usec(t, &lat_us) != 0 || t_format_info(t) != 0)
         return SB_EPROTO;
     if (fmt != SPA_SAMPLE_S16LE || ch != 2 || rate != SPA_RATE || tl == 0 || maxl == 0 || tl > maxl)
         return SB_EPROTO;                               /* not the stream we asked for */
@@ -915,9 +933,23 @@ spa_create(struct snd_dev *d, struct snd_pa *p, const struct spa_attr *a)
     p->credit = missing;
     if (p->credit > spa_credit_cap(p))
         return SB_EPROTO;
+    p->open_stage = 0;
     p->stream = 1;
     SST_ADD(pa_streams_created, 1);
     return 0;
+}
+
+int
+spa_auth(struct snd_dev *d, struct snd_pa *p)
+{
+    int e = spa_auth_send(d, p);
+
+    while (e == 0 && p->open_stage != 0) {
+        e = spa_wait_reply(d, p, p->wait_tag);
+        if (e == 0)
+            e = spa_open_step(d, p, NULL);
+    }
+    return e;
 }
 
 int

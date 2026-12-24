@@ -579,6 +579,10 @@ stream_lost(struct snd_dev *d, int e)
     if (p->stream != 0) {
         SST_ADD(pa_streams_lost, 1);
         SST_SUB(streams_live, 1);
+    } else if (p->open_stage != 0) {
+        if (e != SB_ECANCELED)
+            SST_ADD(pa_connect_failures, 1);
+        d->lazy_open = 1;                               /* as when the connect itself failed: the guest may START again */
     }
     if (e != 0 && e != SB_ECONNRESET && e != SB_ETIMEDOUT && e != SB_ECANCELED)
         SST_ADD(io_errors, 1);
@@ -603,7 +607,8 @@ stream_retire(struct snd_dev *d)
     d->lazy_open = 0;
     if (p->fd < 0)
         return;
-    if (p->stream == 0) {
+    if (p->stream == 0) {                               /* still being set up */
+        watch_pause(d, p);
         spa_close(d, p);
         return;
     }
@@ -663,51 +668,64 @@ stream_rewind(struct snd_dev *d)
     return 0;
 }
 
-/* connect + AUTH + SET_CLIENT_NAME + CREATE_PLAYBACK_STREAM from the SET_PARAMS values, then the kqueue registration.  0 or a FreeBSD errno (the connection is closed). */
+/* CREATE_PLAYBACK_STREAM's attributes from the SET_PARAMS values. */
+static void
+stream_attr(const struct snd_dev *d, struct spa_attr *a)
+{
+    u32 t = (d->buffer_bytes / 2 / d->period_bytes) * d->period_bytes;      /* half the guest buffer, at least two periods, at most buffer - period */
+
+    if (t < 2 * d->period_bytes)
+        t = 2 * d->period_bytes;
+    if (t > d->buffer_bytes - d->period_bytes)
+        t = d->buffer_bytes - d->period_bytes;
+    a->tlength = t;
+    a->maxlength = 2 * t;
+    a->minreq = t >= 2 * d->period_bytes ? d->period_bytes : d->period_bytes / 2;
+    /* Fill the target before playback.  PulseAudio clamps 16384 requested bytes to 14340 at the default 48 kHz stream: this costs only START/restart latency, not steady-state latency (tlength/minreq are unchanged). */
+    a->prebuf = a->tlength;
+}
+
+/* connect + AUTH, then the kqueue registration: SET_CLIENT_NAME and CREATE_PLAYBACK_STREAM follow as the replies arrive (stream_opened), without a time limit: a server that stalls delays the
+ * sound, it does not cost the stream, and no control request waits for it.  0 or a FreeBSD errno (the connection is closed). */
 static int
 stream_open(struct snd_dev *d)
 {
     struct snd_pa *p = &d->pa;
-    struct spa_attr a;
     int e;
 
     if (__atomic_load_n(&d->kq_broken, __ATOMIC_ACQUIRE))
         return SB_ECONNRESET;                           /* no event could ever be delivered */
     e = spa_connect(d, p);
     if (e == 0)
-        e = spa_auth(d, p);
-    if (e == 0) {
-        u32 t = (d->buffer_bytes / 2 / d->period_bytes) * d->period_bytes;      /* half the guest buffer, at least two periods, at most buffer - period */
-
-        if (t < 2 * d->period_bytes)
-            t = 2 * d->period_bytes;
-        if (t > d->buffer_bytes - d->period_bytes)
-            t = d->buffer_bytes - d->period_bytes;
-        a.tlength = t;
-        a.maxlength = 2 * t;
-        a.minreq = t >= 2 * d->period_bytes ? d->period_bytes : d->period_bytes / 2;
-        /* Fill the target before playback.  PulseAudio clamps 16384 requested bytes to 14340 at the default 48 kHz stream: this costs only START/restart latency, not steady-state latency (tlength/minreq are unchanged). */
-        a.prebuf = a.tlength;
-        e = spa_create(d, p, &a);
-    }
+        e = spa_auth_send(d, p);
+    if (e == 0)
+        e = watch_arm(d, p, SND_CK_SOCK);
     if (e != 0) {
         if (e != SB_ECANCELED)
             SST_ADD(pa_connect_failures, 1);
         spa_close(d, p);
         return e;
     }
-    SST_ADD(streams_live, 1);
-    e = watch_arm(d, p, SND_CK_SOCK);
-    if (e != 0) {
-        SST_SUB(streams_live, 1);
-        (void)spa_send_delete(d, p);
-        spa_close(d, p);
-        SST_ADD(pa_connect_failures, 1);
-        return e;
-    }
     pl_reset(d);
-    d->stall_since = snd_now_ms();
     return 0;
+}
+
+/* A reply of the setup arrived: the next request, or the stream is there. */
+static int
+stream_opened(struct snd_dev *d)
+{
+    struct snd_pa *p = &d->pa;
+    struct spa_attr a;
+    int e;
+
+    stream_attr(d, &a);
+    e = spa_open_step(d, p, &a);
+    if (e == 0 && p->stream != 0) {
+        SST_ADD(streams_live, 1);
+        pl_reset(d);
+        d->stall_since = snd_now_ms();
+    }
+    return e;
 }
 
 /* How far the guest's pointer may run ahead of playback: ALSA reads "hw_ptr == appl_ptr" (every buffer completed) as an underrun when stop_threshold is the buffer size, so the server may never hold the whole
@@ -960,7 +978,7 @@ do_set_params(struct snd_dev *d, struct snd_job *j)
     SND_TR_CODE(6);
     tx_fail_all(d, SND_WHY_RELEASED);                   /* a prepared stream is released first */
     d->release_deadline_ms = 0;
-    if (d->pa.stream != 0 && (d->buffer_bytes != p.buffer_bytes || d->period_bytes != p.period_bytes))
+    if (d->pa.fd >= 0 && (d->buffer_bytes != p.buffer_bytes || d->period_bytes != p.period_bytes))
         stream_retire(d);                               /* only a real PCM configuration change replaces the host stream */
     else if (stream_rewind(d) != 0) {
         ctl_reply(d, j, VSND_S_IO_ERR);
@@ -1014,7 +1032,7 @@ do_pcm_simple(struct snd_dev *d, struct snd_job *j, u32 code)
             status = VSND_S_IO_ERR;
             break;
         }
-        d->lazy_open = d->pa.stream == 0;                /* a prepared-but-never-started PCM still opens lazily */
+        d->lazy_open = d->pa.fd < 0;                     /* a prepared-but-never-started PCM still opens lazily */
         SND_TR_CODE(3);
         d->state = SS_PREPARED;
         break;
@@ -1027,7 +1045,7 @@ do_pcm_simple(struct snd_dev *d, struct snd_job *j, u32 code)
             status = VSND_S_IO_ERR;
             break;
         }
-        if (d->pa.stream == 0 && d->lazy_open) {
+        if (d->pa.fd < 0 && d->lazy_open) {
             if (stream_open(d) != 0) {                  /* held buffers stay held: the guest may START again */
                 d->lazy_open = 1;
                 status = VSND_S_IO_ERR;
@@ -1036,7 +1054,7 @@ do_pcm_simple(struct snd_dev *d, struct snd_job *j, u32 code)
             }
             d->lazy_open = 0;
         }
-        if (d->pa.stream == 0) {
+        if (d->pa.fd < 0) {
             status = VSND_S_IO_ERR;
             SND_TR_CODE(15);
             break;
@@ -1153,7 +1171,7 @@ do_tx(struct snd_dev *d, struct snd_job *j)
     }
     j->len = (u32)data;
     j->off = 0;
-    if (d->pa.stream == 0 && !d->lazy_open) {           /* the server stream is gone: nothing can consume it */
+    if (d->pa.fd < 0 && (!d->lazy_open || d->state == SS_RUNNING)) {    /* no server stream and none to come: nothing can consume it */
         SND_TR_WHY(SND_WHY_NOSTREAM, 1);
         tx_complete(d, j, VSND_S_IO_ERR);
         return;
@@ -1208,6 +1226,8 @@ handle_event(struct snd_dev *d, const struct snd_evt *ev)
         SND_TR_CODE(10);
     } else
         e = spa_read(d, p, ev->data > 0x7fffffff ? 0x7fffffffu : (u32)ev->data, &events);
+    if (e == 0 && kind == SND_CK_SOCK && p->open_stage != 0 && p->have_reply)
+        e = stream_opened(d);
     if (e == 0 && (events & SPA_EV_DRAIN_ACK) != 0)
         SND_TR_CODE(11);
     if (e == 0 && kind == SND_CK_ZOMB && (events & SPA_EV_DRAIN_ACK) != 0) {
@@ -1437,7 +1457,7 @@ check_deadlines(struct snd_dev *d)
         SST_ADD(io_timeouts, 1);
         stream_lost(d, SB_ETIMEDOUT);
     }
-    if (d->pa.fd >= 0 && d->pa.rx_since_ms != 0 && now - d->pa.rx_since_ms >= io) {
+    if (d->pa.stream != 0 && d->pa.rx_since_ms != 0 && now - d->pa.rx_since_ms >= io) {
         SST_ADD(io_timeouts, 1);
         stream_lost(d, SB_ETIMEDOUT);
     }
@@ -1467,7 +1487,7 @@ next_wait_ms(struct snd_dev *d)
     t = wb_due_in(d, now);                              /* the head written buffer becomes due (completion timer): about every period */
     if (t != ~0ull && t < best)
         best = t;
-    if (d->pa.fd >= 0 && d->pa.rx_since_ms != 0) {
+    if (d->pa.stream != 0 && d->pa.rx_since_ms != 0) {
         t = d->pa.rx_since_ms + io;
         best = t > now ? (t - now < best ? t - now : best) : 1;
     }

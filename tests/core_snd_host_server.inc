@@ -103,6 +103,7 @@ static struct {
     int req_in_prebuf;                              /* REQUEST for every memblock received while prebuffering (PulseAudio / pa_peer: "or while prebuffering") */
     u64 lat_us;                                     /* the sink latency the CREATE reply reports (0 = 20000): with the minreq it bounds how far playback can run ahead of the REQUESTs */
     int no_replies_after_create;                    /* answer nothing after the CREATE reply (REQUEST flow only) */
+    int create_gate;                                 /* CREATE is not answered while nonzero (a stalled server) */
 } S = { .mu = PTHREAD_MUTEX_INITIALIZER, .mbmu = PTHREAD_MUTEX_INITIALIZER, .lfd = -1 };
 
 static void srv_misbehave(int kind, int cmd, int count, u32 arg)
@@ -636,6 +637,8 @@ static void srv_handle_ctl(struct srv_conn *c, const u8 *pl, u32 len)
         return;
     }
     case PA_CMD_CREATE: {
+        while (__atomic_load_n(&S.create_gate, __ATOMIC_SEQ_CST))
+            usleep(1000);
         u32 fmt, ch, rate, nch, i, sink_index, maxl, tl, pre, mr, syncid, vch, n_formats;
         char sink_name[64], mn[64] = "";
         int corked, isnull, b[16];

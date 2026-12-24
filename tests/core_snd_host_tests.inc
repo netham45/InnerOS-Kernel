@@ -1061,21 +1061,18 @@ static void test_hang(void)
     srv_free_clock();
     CHECK(snd_up(&sc) == 0);
     CHECK(c_params_def() == VS_OK);
-    for (k = 0; k < 3; k++) {                                                          /* AUTH, SET_CLIENT_NAME, CREATE never answered */
+    for (k = 0; k < 3; k++) {                                                          /* AUTH, SET_CLIENT_NAME, CREATE never answered: the guest is not held, the setup has no deadline */
         static const u32 steps[] = { 8, 9, 3 };
 
         srv_misbehave(MB_HANG, (int)steps[k], 1, 0);
         t0 = now_ns();
-        CHECK(c_prepare() == VS_OK && c_start() == VS_IOERR);
-        CHECK(now_ns() - t0 >= 350000000ll && now_ns() - t0 < 1500000000ll);
-        CHECK(gs().io_timeouts >= (u64)k + 1 && gs().native_fds == 2);
+        CHECK(c_prepare() == VS_OK && c_start_now() == VS_OK);
+        CHECK(now_ns() - t0 < 300000000ll);
+        sleep_ms(600);                                                                 /* >> io_ms = 400 */
+        CHECK(gs().io_timeouts == 0 && gs().native_fds == 3 && gs().pa_connect_failures == 0);
+        CHECK(c_stop() == VS_OK && c_release() == VS_OK);
+        CHECK(WAIT_COND(gs().native_fds == 2, 2000));
     }
-    /* slow drip: 40 ms per byte; the reply cannot complete in 400 ms */
-    srv_misbehave(MB_SLOW_DRIP, 8, 1, 0);
-    t0 = now_ns();
-    CHECK(c_prepare() == VS_OK && c_start() == VS_IOERR);
-    CHECK(now_ns() - t0 >= 350000000ll && now_ns() - t0 < 1500000000ll);
-    srv_misbehave(0, 0, 0, 0);
     /* running, no credit: a waiting buffer times out after io_timeout_ms without progress and the stream is lost */
     CHECK(c_prepare() == VS_OK && c_start() == VS_OK);
     {
@@ -1145,6 +1142,37 @@ static void test_hang(void)
     }
     snd_down();
     check_baseline("hang-c");
+}
+
+/* A server that stalls while a stream is set up: START answers at once, other control requests are served, and the stream plays when the server goes on, however late. */
+static void test_slow_open(void)
+{
+    struct scfg sc = { 400, 0, 1 };
+    struct sreq r[3];
+    u32 s, lat;
+    long long t0;
+    int i;
+
+    srv_reset();
+    srv_free_clock();
+    CHECK(snd_up(&sc) == 0);
+    CHECK(c_params_def() == VS_OK && c_prepare() == VS_OK);
+    __atomic_store_n(&S.create_gate, 1, __ATOMIC_SEQ_CST);
+    t0 = now_ns();
+    CHECK(c_start_now() == VS_OK);
+    CHECK(c_stop() == VS_OK && c_start_now() == VS_OK);
+    CHECK(now_ns() - t0 < 300000000ll);
+    for (i = 0; i < 3; i++)
+        r[i] = tx_post(4096);
+    sleep_ms(1000);                                                                    /* >> io_ms = 400 */
+    CHECK(!is_done(&r[0]) && gs().io_timeouts == 0 && gs().pa_streams_lost == 0);
+    __atomic_store_n(&S.create_gate, 0, __ATOMIC_SEQ_CST);
+    for (i = 0; i < 3; i++)
+        CHECK(tx_wait(&r[i], &s, &lat, 3000) == 0 && s == VS_OK);
+    CHECK(gs().pa_streams_created == 1 && gs().pa_connects == 1 && gs().io_timeouts == 0);
+    CHECK(c_stop() == VS_OK && c_release() == VS_OK);
+    snd_down();
+    check_baseline("slow-open");
 }
 
 static void test_no_progress(void)

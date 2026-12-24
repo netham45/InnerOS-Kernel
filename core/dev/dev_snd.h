@@ -154,6 +154,8 @@ _Static_assert(sizeof(struct vsnd_query) == 16 && sizeof(struct vsnd_set_params)
 #define SPA_EV_UNDERFLOW  0x2u
 #define SPA_EV_DRAIN_ACK  0x4u                      /* every outstanding drain was acknowledged */
 
+enum { SPA_OPEN_AUTH = 1, SPA_OPEN_NAME, SPA_OPEN_CREATE };
+
 struct snd_dev;
 
 struct snd_pa {
@@ -161,7 +163,8 @@ struct snd_pa {
     void *fp, *so;                  /* fget() reference and the socket behind it */
     u32 stream;                     /* 0 none, 1 stream created (channel/credit valid) */
     u32 next_tag;
-    u32 wait_tag;                   /* the tag a blocking waiter expects a reply for (0 = none) */
+    u32 wait_tag;                   /* the tag a reply is expected for (0 = none) */
+    u32 open_stage;                 /* SPA_OPEN_*: the reply the connection setup waits for, 0 = not opening */
     int have_reply;
     u32 reply_cmd, reply_tag, reply_len;
     u32 rx_stage, rx_have;          /* 0 = descriptor, 1 = payload */
@@ -199,8 +202,11 @@ struct spa_attr { u32 maxlength, tlength, prebuf, minreq; };
  * SB_EPROTO = the server sent something the protocol subset does not allow, SB_ECONNRESET/SB_EPIPE/... = the connection broke.  After ANY nonzero return the connection is unusable: spa_close(). */
 void spa_init(struct snd_pa *p);                                                        /* fd = -1, everything zero */
 int  spa_connect(struct snd_dev *d, struct snd_pa *p);                                   /* socket + timeouts + connectat(dirfd, name); p->fd >= 0 on success only */
-int  spa_auth(struct snd_dev *d, struct snd_pa *p);                                      /* AUTH(35) + SET_CLIENT_NAME */
-int  spa_create(struct snd_dev *d, struct snd_pa *p, const struct spa_attr *a);          /* CREATE_PLAYBACK_STREAM: p->channel, p->credit (the initial request), the granted attributes */
+int  spa_auth(struct snd_dev *d, struct snd_pa *p);                                      /* AUTH(35) + SET_CLIENT_NAME, waiting for both replies (the BOOT check of the server) */
+/* The setup of a stream without waiting: spa_auth_send, then spa_open_step for every reply (p->have_reply), until p->open_stage is 0: AUTH, SET_CLIENT_NAME and, when `a` is not NULL,
+ * CREATE_PLAYBACK_STREAM (p->channel, p->credit = the initial request, the granted attributes, p->stream). */
+int  spa_auth_send(struct snd_dev *d, struct snd_pa *p);
+int  spa_open_step(struct snd_dev *d, struct snd_pa *p, const struct spa_attr *a);
 int  spa_send_block(struct snd_dev *d, struct snd_pa *p, u8 *frame, u32 len);            /* frame[0..19] reserved; frame[20..20+len) = PCM (a multiple of 4, <= credit) */
 int  spa_send_drain(struct snd_dev *d, struct snd_pa *p);                                /* fire and forget (the ack is an event) */
 int  spa_send_reset(struct snd_dev *d, struct snd_pa *p, int prebuf); /* FLUSH old PCM; re-enable prebuffering after DRAIN */

@@ -341,7 +341,8 @@ static u32 c_simple(u32 code, u32 sid)
     return ctl_sync(r, 8, 4);
 }
 #define c_prepare() c_simple(VC_PREPARE, 0)
-#define c_start() c_simple(VC_START, 0)
+#define c_start_now() c_simple(VC_START, 0)     /* the answer alone: the stream is set up behind it */
+static u32 c_start(void);
 #define c_stop() c_simple(VC_STOP, 0)
 #define c_release() c_simple(VC_RELEASE, 0)
 
@@ -472,6 +473,29 @@ static struct lkl_snd_stats gs(void)
 
     lkl_dev_snd_stats(&s);
     return s;
+}
+
+/* START, then wait until a stream setup it began has ended: VS_IOERR (and the guest stopped again) when it failed. */
+static u32 c_start(void)
+{
+    const struct lkl_snd_stats a = gs();
+    const u32 r = c_start_now();
+    int i;
+
+    if (r != VS_OK || gs().pa_connects == a.pa_connects)
+        return r;
+    for (i = 0; i < 8000; i++) {
+        const struct lkl_snd_stats b = gs();
+
+        if (b.pa_streams_created > a.pa_streams_created)
+            return r;
+        if (b.pa_connect_failures > a.pa_connect_failures) {
+            (void)c_stop();
+            return VS_IOERR;
+        }
+        usleep(1000);
+    }
+    return r;
 }
 static int g_wait_off;
 static u64 g_wait_min;
