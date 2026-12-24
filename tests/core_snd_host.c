@@ -68,6 +68,9 @@ static u32 rnd(void) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 17; g_rng ^= g_rn
 
 #include "core_host_mock.h"
 
+/* No network card here: lkl_dev_fini() ends it. */
+void dev_net_fini(void) { }
+
 #include "core_snd_host_kernel.inc"
 #include "core_snd_host_server.inc"
 #include "core_snd_host_driver.inc"

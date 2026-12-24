@@ -131,8 +131,8 @@ static struct so *so_new(int fd, int type)
     s->fd = fd;
     s->type = type;
     pthread_mutex_init(&s->lock, NULL);
+    pthread_mutex_lock(&sos_lock);               /* also orders this after whoever used and closed the number before */
     __atomic_store_n(&files[fd].data, s, __ATOMIC_RELEASE);
-    pthread_mutex_lock(&sos_lock);
     __atomic_store_n(&sos[fd], s, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&sos_lock);
     return s;
@@ -555,7 +555,7 @@ int main(int argc, char **argv)
             lkl_net_stats(&st);
             printf("{\"live\": %u, \"upcalls\": %u, \"created\": %llu, \"mbufs\": %ld, \"tx_live\": %lu, \"posted\": %u, \"dropped\": %lu}\n",
                    st.sockets_live, st.upcalls_armed, st.created, __atomic_load_n(&mbufs, __ATOMIC_SEQ_CST), __atomic_load_n(&tx_live, __ATOMIC_SEQ_CST),
-                   __atomic_load_n(&posted, __ATOMIC_SEQ_CST), dropped);
+                   __atomic_load_n(&posted, __ATOMIC_SEQ_CST), __atomic_load_n(&dropped, __ATOMIC_SEQ_CST));
             fflush(stdout);
             continue;
         } else if (!strncmp(line, "quit", 4)) {

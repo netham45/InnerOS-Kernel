@@ -1,6 +1,6 @@
 /*
  * dev_blk_host.c - user-space harness for core/dev (virtio-mmio transport,
- * virtio-blk over the kernel-descriptor backend, virtio-net with a virtual router, the
+ * virtio-blk over the kernel-descriptor backend, the virtio-net card, the
  * virtio-PCI transport on a fake device: dev_vpci_host.inc)
  * against MOCK imports.  The core/dev sources are compiled unchanged with
  * -DLKL_DEV_TEST; this file plays the guest virtio driver (negotiation, ring
@@ -29,6 +29,7 @@
 #include "lkl_dev.h"
 #include "lkl_host.h"
 #include "dev_internal.h"                                   /* DEV_BLK_READ_LANES */
+#include "net_nat.h"
 
 /* ---- tiny assertion framework --------------------------------------------------- */
 static int g_failed, g_checks;
@@ -1194,7 +1195,7 @@ static void t_active_read_caps_write_merge(void)
     r[3] = blk_submit(&d, 1, DATA_SECTOR + mid / 512, 1, &p, &big, 0);
     drv_notify(&d, 0);
     long until = now_ms() + 1000;
-    while ((g_read_calls == 0 || g_write_calls == 0) && now_ms() < until)
+    while ((g_read_calls < 2 || g_write_calls == 0) && now_ms() < until)
         usleep(1000);
     CHECK_EQ(g_read_calls, 2);      /* the held read, and the block read the held 4 KiB write needs to fill its 64 KiB block */
     until = now_ms() + 1000;
@@ -2362,53 +2363,66 @@ static void t_bad_rings(void)
     end();
 }
 
-static void t_net_router(void)
+/* The router behind the card (core/net/net_nat.c has its own test): it holds the frames the guest sends until the test lets go of them. */
+static struct dev_vreq *g_nat_tx[8];
+static atomic_int g_nat_ntx, g_nat_ready, g_nat_resets;
+void lkl_nat_tx(struct dev_vreq *req) { int k = atomic_fetch_add(&g_nat_ntx, 1); g_nat_tx[k % 8] = req; }
+void lkl_nat_rx_ready(void) { atomic_fetch_add(&g_nat_ready, 1); }
+void lkl_nat_reset(void) { atomic_fetch_add(&g_nat_resets, 1); }
+
+/* The card over the real transport: what goes on the rings, and when. */
+static void t_net_card(void)
 {
-    struct drv n; int id = -1;
+    struct drv n;
+    struct nat_rx rx;
+    uint8_t *rb[3];
+    int i;
+
     reset_mocks(); fresh_backing(512);
+    atomic_store(&g_nat_ntx, 0);
     CHECK_EQ(lkl_dev_init(&g_ki, &g_kabi, &g_ops), 0);
-    CHECK_EQ(lkl_dev_net_add_nat(NULL, &id), 0);
-    CHECK_EQ(id, 0);
+    CHECK_EQ(lkl_dev_net_add(), 0);
     drv_probe(&n, 0, 2, 64);
     CHECK_EQ(n.id, 1);
     uint8_t mac[6]; CHECK_EQ(lkl_dev_iomem_access((void *)(n.base + 0x100), mac, 6, 0), 0);
-    CHECK_EQ(mac[0], 0x02);
-    /* The RX buffer is held until the virtual router has a reply. */
-    void *rb[1] = { arena_alloc(2048) }; uint32_t rl[1] = { 2048 };
-    drv_submit(&n, 0, 1, rb, rl, 1);
-    drv_notify(&n, 0);
-    usleep(20000);
-    CHECK_EQ(*(volatile uint16_t *)&n.q[0].used->idx, 0);
-    /* Unknown TX frames complete without generating a reply. */
-    for (int i = 0; i < 5; i++) {
+    CHECK(memcmp(mac, dev_net_mac(), 6) == 0 && mac[0] == 0x02);
+
+    /* transmitted frames stay the router's, and come back in any order */
+    for (i = 0; i < 3; i++) {
         uint8_t *frame = arena_alloc(12 + 60); memset(frame, i, 72);
         void *tb[1] = { frame }; uint32_t tl[1] = { 72 };
         drv_submit(&n, 1, 1, tb, tl, 0);
         drv_notify(&n, 1);
-        CHECK(drv_wait_used(&n, 1, i + 1, 2000));
     }
+    for (i = 0; i < 2000 && atomic_load(&g_nat_ntx) < 3; i++) usleep(1000);
+    CHECK_EQ(atomic_load(&g_nat_ntx), 3);
+    CHECK_EQ(*(volatile uint16_t *)&n.q[1].used->idx, 0);
+    dev_net_tx_done(g_nat_tx[2]); dev_net_tx_done(g_nat_tx[0]); dev_net_tx_done(g_nat_tx[1]);
+    CHECK(drv_wait_used(&n, 1, 3, 2000));
     struct lkl_dev_stats st; lkl_dev_stats(&st);
-    CHECK_EQ(st.net_tx_packets, 5); CHECK_EQ(st.net_tx_bytes, 5 * 60);
+    CHECK_EQ(st.net_tx_packets, 3); CHECK_EQ(st.net_tx_bytes, 3 * 60);
+
+    /* a frame over two of the three posted buffers: both are published together, in order, with the bytes each holds */
+    for (i = 0; i < 3; i++) {
+        void *b[1] = { rb[i] = arena_alloc(2048) }; uint32_t l[1] = { 2048 };
+        memset(rb[i], 0, 2048);
+        drv_submit(&n, 0, 1, b, l, 1);
+        drv_notify(&n, 0);
+    }
+    for (i = 0; i < 2000 && !dev_net_rx_have(3 * 2048); i++) usleep(1000);
+    CHECK(dev_net_rx_have(3 * 2048) && atomic_load(&g_nat_ready) > 0);
+    CHECK_EQ(dev_net_rx_get(&rx, 3000), 1); CHECK_EQ(rx.n, 2);
     CHECK_EQ(*(volatile uint16_t *)&n.q[0].used->idx, 0);
-    const uint8_t arp[] = {
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0x4c, 0x4b, 0x4c, 0, 1, 8, 6,
-        0, 1, 8, 0, 6, 4, 0, 1, 0x02, 0x4c, 0x4b, 0x4c, 0, 1, 10, 0, 2, 15,
-        0, 0, 0, 0, 0, 0, 10, 0, 2, 2,
-    };
-    uint8_t *frame = arena_alloc(12 + sizeof(arp));
-    memset(frame, 0, 12);
-    memcpy(frame + 12, arp, sizeof(arp));
-    void *tb[] = { frame }; uint32_t tl[] = { 12 + sizeof(arp) };
-    drv_submit(&n, 1, 1, tb, tl, 0);
-    drv_notify(&n, 1);
-    CHECK(drv_wait_used(&n, 1, 6, 2000));
-    CHECK(drv_wait_used(&n, 0, 1, 2000));
-    const uint8_t *reply = rb[0];
-    CHECK_EQ(reply[10], 1);
-    CHECK(memcmp(reply + 12, mac, sizeof(mac)) == 0);
-    CHECK_EQ(reply[12 + 21], 2);    /* ARP reply opcode */
-    CHECK(memcmp(reply + 12 + 28, arp + 38, 4) == 0);   /* sender IP = gateway */
+    dev_net_rx_put(&rx, 3000);
+    CHECK(drv_wait_used(&n, 0, 2, 2000));
+    CHECK_EQ(n.q[0].used->ring[0].len, 2048); CHECK_EQ(n.q[0].used->ring[1].len, 952);
+    CHECK(n.q[0].used->ring[0].id != n.q[0].used->ring[1].id);
     CHECK(wait_triggers(1));
+
+    /* the driver starts over while the last buffer is posted: it is void */
+    CHECK(dev_net_rx_have(2048));
+    mmio_w(&n, 0x070, 0);
+    CHECK(atomic_load(&g_nat_resets) > 0 && !dev_net_rx_have(1));
     end();
 }
 
@@ -3775,7 +3789,7 @@ int main(void)
     t_concurrent_reads();
     t_read_only();
     t_bad_rings();
-    t_net_router();
+    t_net_card();
     t_add_failures();
     t_vpci_setup();
     t_vpci_no_region();

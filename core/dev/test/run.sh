@@ -11,7 +11,7 @@ mkdir -p "$out"
 build() {
     name=$1; shift
     cc -std=gnu11 -O1 -g -Wall -Wextra -DLKL_DEV_TEST -DLKL_CORE_TEST=1 "$@" \
-       -I"$root/core/include" -I"$root/core/host" -I"$root/core/dev" -I"$root/core/bridge" -I"$root/kernel/arch/lkl/include" "$root/core/host/host_ft.c" \
+       -I"$root/core/include" -I"$root/core/host" -I"$root/core/dev" -I"$root/core/bridge" -I"$root/core/net" -I"$root/kernel/arch/lkl/include" "$root/core/host/host_ft.c" \
        "$root"/core/dev/dev_*.c "$root/core/host/host_mw.c" "$here/dev_blk_host.c" -lpthread -o "$out/$name"
 }
 build dev_blk_host "$@"

@@ -80,6 +80,9 @@ typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 
+/* No network card here: lkl_dev_fini() ends it. */
+void dev_net_fini(void) { }
+
 #include "core_gpu_host_kernel.inc"
 #include "core_gpu_host_server.inc"
 #include "core_gpu_host_driver.inc"
