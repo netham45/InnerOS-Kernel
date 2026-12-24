@@ -380,6 +380,18 @@ take_sticky(struct net_sock *s)
     return __atomic_exchange_n(&s->sticky_err, 0, __ATOMIC_ACQ_REL);
 }
 
+static int
+peek_sticky(const struct net_sock *s)
+{
+    return __atomic_load_n(&s->sticky_err, __ATOMIC_ACQUIRE);
+}
+
+static void
+park_sticky(struct net_sock *s, int e)
+{
+    __atomic_store_n(&s->sticky_err, e, __ATOMIC_RELEASE);
+}
+
 static void
 timeout_disarm(struct net_sock *s)
 {
@@ -625,7 +637,7 @@ net_post_mask(const struct net_sock *s, int snd)
     lkl_u32 m;
 
     if (KB->sockbuf_sb_lowat == LKL_KABI_ABSENT || __atomic_load_n(&N.ready, __ATOMIC_ACQUIRE) == NULL ||
-        s->listening || s->so == NULL || s->fd < 0 || s->connecting || s->sticky_err != 0)
+        s->listening || s->so == NULL || s->fd < 0 || s->connecting || peek_sticky(s) != 0)
         return 0;
     m = net_sockbuf_mask(s->so, s, snd);
     if (m & (LKL_HOST_SOCKET_READY_UNKNOWN | LKL_HOST_SOCKET_ERROR | 0x2000 /* FB_EPOLLRDHUP */))
@@ -1367,7 +1379,7 @@ send_uio(struct net_sock *s, void *to, struct lkl_host_socket_request *r)
     if (sent > 0 && e != 0) {
         /* Bytes went out: Linux reports their count and keeps the socket error for the next call (sosend consumed so_error). */
         if (e != FB_EWOULDBLOCK && e != FB_EINTR && e != FB_ERESTART && e != FB_EPIPE)
-            __atomic_store_n(&s->sticky_err, e, __ATOMIC_RELEASE);
+            park_sticky(s, e);
         e = 0;
     }
     return e != 0 ? nerr(e) : sent;
@@ -1707,10 +1719,10 @@ read_so_error(struct net_sock *s)
     int v = 0;
     unsigned len = sizeof(v);
 
-    if (s->sticky_err == 0 && KI->so_getsockopt(s->so, FB_SOL_SOCKET, FB_SO_ERROR, &v, &len, cur_td()) == 0 &&
+    if (peek_sticky(s) == 0 && KI->so_getsockopt(s->so, FB_SOL_SOCKET, FB_SO_ERROR, &v, &len, cur_td()) == 0 &&
         v != 0)
-        s->sticky_err = v;
-    return s->sticky_err;
+        park_sticky(s, v);
+    return peek_sticky(s);
 }
 
 /*
@@ -1747,7 +1759,7 @@ peek_readable(struct net_sock *s, int *eof, int *notconn)
         return 0;
     }
     if (e != 0) {
-        s->sticky_err = e;                                   /* soreceive consumed so_error: keep it for the guest */
+        park_sticky(s, e);                                   /* soreceive consumed so_error: keep it for the guest */
         return 1;
     }
     *eof = *(long *)(uiob + KB->uio_uio_resid) == 1 && s->type == LX_SOCK_STREAM;
@@ -1825,7 +1837,7 @@ op_poll(struct net_sock *s, int events)
         rev |= LKL_HOST_SOCKET_WRITABLE;
     if ((events & LKL_HOST_SOCKET_READABLE) && peek_readable(s, &eof, &notconn)) {
         rev |= LKL_HOST_SOCKET_READABLE;
-        if (s->sticky_err != 0)
+        if (peek_sticky(s) != 0)
             rev |= LKL_HOST_SOCKET_ERROR | (s->type == LX_SOCK_STREAM ? LKL_HOST_SOCKET_HANGUP : 0);
         else if (eof && s->shut_wr)
             rev |= LKL_HOST_SOCKET_HANGUP;
@@ -1868,14 +1880,14 @@ read_so_error_so(struct net_sock *s)
     char *sock = s->so;
     int v;
 
-    v = __atomic_load_n(&s->sticky_err, __ATOMIC_ACQUIRE);
+    v = peek_sticky(s);
     if (v != 0)
         return v;
     v = (int)__atomic_exchange_n((lkl_u16 *)(sock + KB->socket_so_error), 0, __ATOMIC_ACQ_REL);
     if (v == 0 && KB->socket_so_rerror != LKL_KABI_ABSENT)
         v = (int)__atomic_exchange_n((lkl_u32 *)(sock + KB->socket_so_rerror), 0, __ATOMIC_ACQ_REL);
     if (v != 0)
-        __atomic_store_n(&s->sticky_err, v, __ATOMIC_RELEASE);
+        park_sticky(s, v);
     return v;
 }
 
@@ -1978,7 +1990,7 @@ op_poll_so(struct net_sock *s, int events)
         rev |= LKL_HOST_SOCKET_WRITABLE;
     if ((events & LKL_HOST_SOCKET_READABLE) && readable_so(s, &eof, &notconn)) {
         rev |= LKL_HOST_SOCKET_READABLE;
-        if (s->sticky_err != 0)
+        if (peek_sticky(s) != 0)
             rev |= LKL_HOST_SOCKET_ERROR | (s->type == LX_SOCK_STREAM ? LKL_HOST_SOCKET_HANGUP : 0);
         else if (eof && s->shut_wr)
             rev |= LKL_HOST_SOCKET_HANGUP;
@@ -2165,7 +2177,7 @@ timeout_abort(struct net_sock *s)
     lkl_host_hlock_unlock(N.table_lock);
     (void)so_setopt(s, FB_SOL_SOCKET, FB_SO_LINGER, linger, sizeof(linger));
     (void)detach_close(s);
-    s->sticky_err = FB_ETIMEDOUT;
+    park_sticky(s, FB_ETIMEDOUT);
     (void)net_upcall(NULL, s, 0);        /* wake epoll and blocking send/recv */
 }
 
@@ -2347,11 +2359,10 @@ op_getopt(struct net_sock *s, struct lkl_host_socket_request *r)
         r->option_length = sizeof(synthetic);
         return 0;
     }
-    if (r->level == LX_SOL_SOCKET && r->option_name == 4 && s->sticky_err != 0 && r->option != NULL &&
-        r->option_length >= sizeof(int)) {                   /* so_error already read by POLL: hand it out once */
-        int err = lkl_net_errno_to_linux(s->sticky_err);
+    if (r->level == LX_SOL_SOCKET && r->option_name == 4 && r->option != NULL && r->option_length >= sizeof(int) &&
+        (v = take_sticky(s)) != 0) {                         /* so_error already read by POLL: hand it out once */
+        int err = lkl_net_errno_to_linux(v);
 
-        s->sticky_err = 0;
         copy(r->option, &err, sizeof(err));
         r->option_length = sizeof(err);
         return 0;
@@ -2448,11 +2459,10 @@ timeout_closed(struct net_sock *s, int op, struct lkl_host_socket_request *r)
     switch (op) {
     case LKL_HOST_SOCKET_POLL:
         return (r->events & (LKL_HOST_SOCKET_READABLE | LKL_HOST_SOCKET_WRITABLE | FB_EPOLLRDHUP)) |
-               LKL_HOST_SOCKET_HANGUP | (s->sticky_err != 0 ? LKL_HOST_SOCKET_ERROR : 0);
+               LKL_HOST_SOCKET_HANGUP | (peek_sticky(s) != 0 ? LKL_HOST_SOCKET_ERROR : 0);
     case LKL_HOST_SOCKET_SENDMSG:
     case LKL_HOST_SOCKET_RECVMSG:
-        err = s->sticky_err;
-        s->sticky_err = 0;
+        err = take_sticky(s);
         return err != 0 ? -LX_ETIMEDOUT : op == LKL_HOST_SOCKET_RECVMSG ? 0 : -LX_EPIPE;
     case LKL_HOST_SOCKET_GETSOCKOPT:
         if (r->level == LX_IPPROTO_TCP && r->option_name == LX_TCP_USER_TIMEOUT)
@@ -2463,10 +2473,9 @@ timeout_closed(struct net_sock *s, int op, struct lkl_host_socket_request *r)
     case LKL_HOST_SOCKET_GET_ERROR:
         if (r->option == NULL || r->option_length < sizeof(err))
             return -LX_EINVAL;
-        err = lkl_net_errno_to_linux(s->sticky_err);
+        err = lkl_net_errno_to_linux(take_sticky(s));
         copy(r->option, &err, sizeof(err));
         r->option_length = sizeof(err);
-        s->sticky_err = 0;
         return 0;
     case LKL_HOST_SOCKET_GETSOCKNAME:
         if (s->guest_bound_len != 0)
@@ -3559,7 +3568,7 @@ lkl_net_dump(void)
             listening += s->listening != 0;
             connecting += s->connecting != 0;
             pend += s->npend != 0;
-            sticky += s->sticky_err != 0;
+            sticky += peek_sticky(s) != 0;
             shut += s->shut_wr != 0;
         }
     }

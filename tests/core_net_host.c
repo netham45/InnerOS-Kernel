@@ -589,10 +589,9 @@ static int m_soreceive(void *sov, void **psa, void *uiov, void **mp0, void **ctl
         return 0;
     }
     if (s->type == 1) {
-        if (!s->qlen && s->so_error) {                               /* soreceive reports (and clears) so_error */
-            int er = s->so_error;
+        int er = s->qlen ? 0 : (int)__atomic_exchange_n((unsigned short *)&s->so_error, 0, __ATOMIC_ACQ_REL);     /* soreceive reports (and clears) so_error; the core's poll reads it without this lock */
 
-            s->so_error = 0;
+        if (er) {
             pthread_mutex_unlock(&fmu);
             return er;
         }
@@ -769,7 +768,7 @@ static int so_getopt_mock(struct fsock *s, int level, int name, void *val, unsig
         pthread_mutex_unlock(&fmu);
         if (i < s->nsopts) { memcpy(val, &v, 4); *sz = 4; return 0; }
     }
-    if (level == 0xffff && name == 0x1007) { pthread_mutex_lock(&fmu); v = s->so_error; s->so_error = 0; pthread_mutex_unlock(&fmu); }   /* reading clears it */
+    if (level == 0xffff && name == 0x1007) { pthread_mutex_lock(&fmu); v = (int)__atomic_exchange_n((unsigned short *)&s->so_error, 0, __ATOMIC_ACQ_REL); pthread_mutex_unlock(&fmu); }   /* reading clears it */
     else if (level == 0xffff && name == 0x1008) v = s->type;
     else if (level == 6 && name == 1) v = 1;
     else return 42;
@@ -2966,11 +2965,9 @@ static void test_irq_batching(void)
 {
     unsigned long l, c, s;
     static char data[60000];
-    int (*saved)(const char *, long long, long long, int) = (void *)lkl_core_imports.pause_sbt;
     int before;
 
     stream_pair(41010, &l, &c, &s);
-    lkl_core_imports.pause_sbt = (void *)counting_pause;
     CHECK(do_send(c, "a", 1, NULL) == 1 && do_recv(s, data, sizeof(data), 0, NULL, NULL, NULL) == 1);
     before = __atomic_load_n(&g_irq_batches, __ATOMIC_RELAXED);
     arm_dir(s, 0);
@@ -2987,7 +2984,6 @@ static void test_irq_batching(void)
     CHECK(do_send(c, "c", 1, NULL) == 1);
     sleep_ms(20);
     CHECK(__atomic_load_n(&g_irq_batches, __ATOMIC_RELAXED) > before);       /* a stream: batched */
-    lkl_core_imports.pause_sbt = (void *)saved;
     CHECK(do_close(c) == 0 && do_close(s) == 0 && do_close(l) == 0);
 }
 
@@ -4132,6 +4128,7 @@ int main(int argc, char **argv)
     kabi.mbuf_m_next = offsetof(struct mmbuf, next); kabi.mbuf_m_data = offsetof(struct mmbuf, data); kabi.mbuf_m_len = offsetof(struct mmbuf, len);
     kabi.sizeof_uio = sizeof(struct muio); kabi.sizeof_msghdr = 48; kabi.sizeof_iovec = 16;
     kabi.sizeof_sockaddr_in = 16; kabi.sizeof_sockaddr_in6 = 28; kabi.sizeof_sockaddr_storage = 128;
+    ki.pause_sbt = counting_pause;
     lkl_core_imports = ki;
     lkl_core_kabi = kabi;
     if (argc == 2 && strcmp(argv[1], "k1_native_recv_halt") == 0) {
