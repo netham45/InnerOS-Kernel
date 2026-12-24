@@ -907,6 +907,24 @@ static bool vgtt_settle_failed(struct virtio_gpu_gtt *g, int ret, u32 id)
 	return false;
 }
 
+/*
+ * The answer to a create that gave the device @ptr (a struct virtio_gpu_gtt) under @id, after its waiter left (virtio_gpu_sync_late): if the device may hold
+ * the resource, the pages wait for their proof and the resource is unref'd so that the proof comes; a refusal means it holds nothing.
+ */
+static void vgtt_create_late(struct virtio_gpu_device *vgdev, const struct virtio_gpu_ctrl_hdr *resp, void *ptr, u32 id)
+{
+	struct virtio_gpu_gtt *g = ptr;
+	int ret = vgtt_answer_errno(le32_to_cpu(resp->type));
+
+	if (ret == 0 || vgtt_failure_keeps_pages(ret)) {
+		vgtt_pend(g, id);
+		virtio_gpu_cmd_unref_id(vgdev, id, false);
+		return;
+	}
+	virtio_gpu_gtt_free(g);
+	virtio_gpu_resource_id_put(vgdev, id);
+}
+
 /* UNREF of @bo was answered (or could not be sent): its storage waits for its proof.  Called from virtio_gpu_cleanup_object; bo's id stays reserved. */
 void virtio_gpu_gtt_release(struct virtio_gpu_object *bo)
 {
@@ -942,7 +960,7 @@ static void vgtt_proofs_work(struct work_struct *work)
 	if (!resp)
 		return;
 	do {
-		if (virtio_gpu_cmd_sync(vgtt.vgdev, &cmd, sizeof(cmd), NULL, 0, resp, sizeof(*resp)) ||
+		if (virtio_gpu_cmd_sync(vgtt.vgdev, &cmd, sizeof(cmd), NULL, 0, resp, sizeof(*resp), NULL) ||
 		    resp->hdr.type != cpu_to_le32(VIRTIO_GPU_RESP_LKL_PROOFS))
 			break;
 		n = min_t(u32, le32_to_cpu(resp->count), VGTT_PROOF_IDS);
@@ -1083,6 +1101,7 @@ int virtio_gpu_gtt_blob_create(struct virtio_gpu_device *vgdev, struct virtio_gp
 {
 	/* Device memory is the game's; the context's rings and reply memory (blob_id 0) are its means of talking, kept with the desktop's */
 	enum vgtt_class cls = params->blob_id ? VGTT_GAME : VGTT_DESKTOP;
+	struct virtio_gpu_sync_late late;
 	struct drm_gem_shmem_object *shmem;
 	struct virtio_gpu_mem_entry *ents;
 	struct virtio_gpu_object *bo;
@@ -1121,10 +1140,12 @@ int virtio_gpu_gtt_blob_create(struct virtio_gpu_device *vgdev, struct virtio_gp
 		goto err_put_id;
 	}
 	params->size = size;
-	ret = virtio_gpu_cmd_resource_create_blob_sync(vgdev, bo, params, ents, g->npieces);
+	late = (struct virtio_gpu_sync_late){ .fn = vgtt_create_late, .ptr = g, .id = bo->hw_res_handle };
+	ret = virtio_gpu_cmd_resource_create_blob_sync(vgdev, bo, params, ents, g->npieces, &late);
 	if (ret) {
 		kvfree(pages);
-		if (!vgtt_settle_failed(g, ret, bo->hw_res_handle))
+		/* the waiter left: @g and the id are vgtt_create_late's */
+		if (!virtio_gpu_sync_left(ret) && !vgtt_settle_failed(g, ret, bo->hw_res_handle))
 			virtio_gpu_resource_id_put(vgdev, bo->hw_res_handle);
 		drm_gem_shmem_free(shmem);
 		return ret == -EIO ? -ENODEV : ret;
@@ -1243,7 +1264,7 @@ static int vgtt_size_3d(struct virtio_gpu_device *vgdev, const struct virtio_gpu
 	if (vgtt_size_lookup(&shape, hash, bytes, alignment))
 		return 0;
 	vgtt_fill_create_3d(&cmd, VIRTIO_GPU_CMD_LKL_SIZE_3D, 0, p);
-	ret = virtio_gpu_cmd_sync(vgdev, &cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp));
+	ret = virtio_gpu_cmd_sync(vgdev, &cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp), NULL);
 	if (ret)
 		return ret;
 	if (resp.hdr.type != cpu_to_le32(VIRTIO_GPU_RESP_LKL_SIZE))
@@ -1295,10 +1316,14 @@ int virtio_gpu_gtt_storage_3d(struct virtio_gpu_device *vgdev, struct virtio_gpu
 	return vgtt_alloc(round_up(bytes, piece), params->venus ? VGTT_GAME : VGTT_DESKTOP, contig, gtt_ptr);
 }
 
-/* LKL_CREATE_3D_STORAGE in place of RESOURCE_CREATE_3D.  Consumes @g: bo's storage on success, freed or pended (bo's id then stays reserved) otherwise. */
+/*
+ * LKL_CREATE_3D_STORAGE in place of RESOURCE_CREATE_3D.  Consumes @g: bo's storage on success, freed or pended (bo's id then stays reserved) otherwise, or, when
+ * the waiter left before the answer, vgtt_create_late's with the id (which stays reserved).
+ */
 int virtio_gpu_gtt_create_3d_storage(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *bo,
 				     struct virtio_gpu_object_params *params, struct virtio_gpu_gtt *g)
 {
+	const struct virtio_gpu_sync_late late = { .fn = vgtt_create_late, .ptr = g, .id = bo->hw_res_handle };
 	struct vgtt_cmd_create_3d_storage cmd = { 0 };
 	struct virtio_gpu_mem_entry *ents = vgtt_entries(g);
 	struct virtio_gpu_ctrl_hdr resp;
@@ -1310,11 +1335,11 @@ int virtio_gpu_gtt_create_3d_storage(struct virtio_gpu_device *vgdev, struct vir
 	}
 	vgtt_fill_create_3d(&cmd.c, VIRTIO_GPU_CMD_LKL_CREATE_3D_STORAGE, bo->hw_res_handle, params);
 	cmd.nr_entries = cpu_to_le32(g->npieces);
-	ret = virtio_gpu_cmd_sync(vgdev, &cmd, sizeof(cmd), ents, g->npieces, &resp, sizeof(resp));
+	ret = virtio_gpu_cmd_sync(vgdev, &cmd, sizeof(cmd), ents, g->npieces, &resp, sizeof(resp), &late);
 	if (!ret)
 		ret = vgtt_answer_errno(le32_to_cpu(resp.type));
 	if (ret) {
-		if (vgtt_settle_failed(g, ret, bo->hw_res_handle))
+		if (virtio_gpu_sync_left(ret) || vgtt_settle_failed(g, ret, bo->hw_res_handle))
 			bo->id_reserved = true;
 		return ret == -EIO ? -ENODEV : ret;
 	}
@@ -1362,7 +1387,7 @@ static void vgtt_backing_work(struct work_struct *work)
 	if (!ret)
 		return;
 	cmd.resource_id = cpu_to_le32(id);
-	virtio_gpu_cmd_sync(vgtt.vgdev, &cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp));
+	virtio_gpu_cmd_sync(vgtt.vgdev, &cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp), NULL);
 }
 
 /* ---- pool chunks ---- */
@@ -1401,7 +1426,7 @@ static int vgtt_pool_give(u32 index)
 	cmd.hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_LKL_POOL_GIVE);
 	cmd.chunk_index = cpu_to_le32(index);
 	cmd.nr_entries = cpu_to_le32(g->npieces);
-	ret = virtio_gpu_cmd_sync(vgtt.vgdev, &cmd, sizeof(cmd), ents, g->npieces, &resp, sizeof(resp));
+	ret = virtio_gpu_cmd_sync(vgtt.vgdev, &cmd, sizeof(cmd), ents, g->npieces, &resp, sizeof(resp), NULL);
 	if (!ret)
 		ret = vgtt_answer_errno(le32_to_cpu(resp.type));
 	if (ret) {
@@ -1422,7 +1447,7 @@ static int vgtt_pool_take(u32 index)
 
 	cmd.hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_LKL_POOL_TAKE);
 	cmd.chunk_index = cpu_to_le32(index);
-	ret = virtio_gpu_cmd_sync(vgtt.vgdev, &cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp));
+	ret = virtio_gpu_cmd_sync(vgtt.vgdev, &cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp), NULL);
 	if (ret)
 		return ret;
 	if (resp.type != cpu_to_le32(VIRTIO_GPU_RESP_OK_NODATA))
@@ -1514,7 +1539,7 @@ static int vgtt_set_limits(struct virtio_gpu_device *vgdev)
 	cmd.hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_LKL_SET_LIMITS);
 	cmd.game_heap_bytes = cpu_to_le64(vgtt.led.game_heap);
 	cmd.gl_vram_bytes = cpu_to_le64(vgtt.led.gl_vram);
-	ret = virtio_gpu_cmd_sync(vgdev, &cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp));
+	ret = virtio_gpu_cmd_sync(vgdev, &cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp), NULL);
 	if (ret)
 		return ret;
 	return resp.type == cpu_to_le32(VIRTIO_GPU_RESP_OK_NODATA) ? 0 : -ENODEV;

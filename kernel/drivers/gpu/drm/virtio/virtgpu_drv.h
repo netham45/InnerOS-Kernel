@@ -351,7 +351,7 @@ struct virtio_gpu_fpriv {
 	bool guest_vram;	/* asked GET_CAPS for a Venus capset that covers use_guest_vram: its HOST3D blobs get guest pages (virtgpu_gtt.c) */
 	uint32_t num_rings;
 	uint64_t base_fence_ctx;
-	uint64_t exec_fence_ctx;	/* LKL: the dma-fence context of this file's render (execbuffer) fences without a ring: allocated on the first one (docs/PS5_FENCE_TIMELINES.md "Per-file render timelines") */
+	uint64_t exec_fence_ctx;	/* LKL: the dma-fence context of this file's fences without a ring (execbuffer, 3D transfers): virtio_gpu_file_fence_ctx (docs/PS5_FENCE_TIMELINES.md "Per-file render timelines") */
 	uint64_t ring_idx_mask;
 	struct mutex context_lock;
 	char debug_name[DEBUG_NAME_MAX_LEN];
@@ -427,9 +427,11 @@ void virtio_gpu_object_attach(struct virtio_gpu_device *vgdev,
 			      struct virtio_gpu_object *obj,
 			      struct virtio_gpu_mem_entry *ents,
 			      unsigned int nents);
-/* ATTACH_BACKING, waiting for the answer: 0 = attached; @ents is owned by the command */
+/* ATTACH_BACKING, waiting for the answer: 0 = attached; @ents is owned by the command.  -EINTR / -ETIMEDOUT (virtio_gpu_sync_left): the waiter left, the
+ * answer comes later (a refusal then clears obj->backing_attached) */
 int virtio_gpu_object_attach_sync(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj,
 				  struct virtio_gpu_mem_entry *ents, unsigned int nents);
+void virtio_gpu_cmd_unref_id(struct virtio_gpu_device *vgdev, u32 id, bool put_id);
 void virtio_gpu_cursor_ping(struct virtio_gpu_device *vgdev,
 			    struct virtio_gpu_output *output);
 int virtio_gpu_cmd_get_display_info(struct virtio_gpu_device *vgdev);
@@ -514,15 +516,33 @@ int virtio_gpu_cmd_map(struct virtio_gpu_device *vgdev,
 void virtio_gpu_cmd_unmap(struct virtio_gpu_device *vgdev,
 			  struct virtio_gpu_object *bo);
 
+/*
+ * What finishes a synchronous command whose waiter left before the answer: @fn runs from a work item with the answer (never if the device never answers) and
+ * owns whatever the caller handed it in @ptr / @id from the moment the waiter returned -EINTR or -ETIMEDOUT.
+ */
+struct virtio_gpu_sync_late {
+	void (*fn)(struct virtio_gpu_device *vgdev, const struct virtio_gpu_ctrl_hdr *resp, void *ptr, u32 id);
+	void *ptr;
+	u32 id;
+};
+
 /* Synchronous control command: @ents (kvmalloc'd, may be NULL) is owned by the command from here on; the response is copied to @resp.
- * 0 = answered, -ETIMEDOUT = no answer (the device may still act on it), other errors = never sent. */
+ * 0 = answered; -EINTR (fatal signal) / -ETIMEDOUT (no answer in time) = the waiter left: the device may still act on the command, and with @late its answer
+ * goes to @late->fn; other errors = never sent. */
 int virtio_gpu_cmd_sync(struct virtio_gpu_device *vgdev, const void *cmd, int cmd_size,
-			struct virtio_gpu_mem_entry *ents, u32 nents, void *resp, int resp_size);
-/* -ETIMEDOUT = no answer; -EIO = the device may have created it (ERR_UNSPEC); -ENOMEM = the host could not map / no memory; other errors = refused or never sent */
+			struct virtio_gpu_mem_entry *ents, u32 nents, void *resp, int resp_size,
+			const struct virtio_gpu_sync_late *late);
+static inline bool virtio_gpu_sync_left(int ret)
+{
+	return ret == -EINTR || ret == -ETIMEDOUT;
+}
+/* -EINTR / -ETIMEDOUT = no answer yet (with @late: @late owns the id and pages); -EIO = the device may have created it (ERR_UNSPEC); -ENOMEM = the host could not
+ * map / no memory; other errors = refused or never sent */
 int virtio_gpu_cmd_resource_create_blob_sync(struct virtio_gpu_device *vgdev,
 					     struct virtio_gpu_object *bo,
 					     struct virtio_gpu_object_params *params,
-					     struct virtio_gpu_mem_entry *ents, u32 nents);
+					     struct virtio_gpu_mem_entry *ents, u32 nents,
+					     const struct virtio_gpu_sync_late *late);
 static inline uint32_t virtio_gpu_user_res_handle(const struct virtio_gpu_object *bo)
 {
 	return bo->srv_res_handle ? bo->srv_res_handle : bo->hw_res_handle;
@@ -556,6 +576,7 @@ struct drm_plane *virtio_gpu_plane_init(struct virtio_gpu_device *vgdev,
 struct virtio_gpu_fence *virtio_gpu_fence_alloc(struct virtio_gpu_device *vgdev,
 						uint64_t base_fence_ctx,
 						uint32_t ring_idx);
+u64 virtio_gpu_file_fence_ctx(struct virtio_gpu_fpriv *vfpriv);
 void virtio_gpu_fence_emit(struct virtio_gpu_device *vgdev,
 			  struct virtio_gpu_ctrl_hdr *cmd_hdr,
 			  struct virtio_gpu_fence *fence);

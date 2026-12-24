@@ -1173,16 +1173,24 @@ void virtio_gpu_cmd_context_create(struct virtio_gpu_device *vgdev, uint32_t id,
  * How long the two SYNCHRONOUS controlq commands (CTX_CREATE, and CREATE_BLOB with VIRTIO_GPU_BLOB_FLAG_LKL_REPORT_ID) wait for the device's answer.  The core runs one gpu worker per
  * device that completes controlq jobs in order and waits for the render server inside the long ones (SUBMIT_3D, flush, transfer): on the PS5 the server answered some of those after 3-6 s and a
  * command queued behind several of them timed out at the old 10 s (Superposition: CREATE_BLOB -ETIMEDOUT, Mesa "can't map vertices buffer").  A late answer is latency, an expired wait is a
- * failed GL call: wait long enough to outlast any server stall, short enough to still end for a dead device.
+ * failed GL call: wait long enough to outlast any server stall, short enough to still end for a dead device.  A fatal signal ends the wait at once.
  */
 #define LKL_VIRTGPU_SYNC_WAIT (120 * HZ)
 
 /*
- * A synchronous control command: queued, then the caller waits for the device's answer, which is copied out.  The reply handler runs from the control queue's dequeue work;
- * the shared state is reference counted so a waiter that gives up (timeout) leaves nothing dangling.
+ * A synchronous control command: queued, then the caller waits for the device's answer, which is copied out.  The wait ends early on a fatal signal (a killed
+ * process does not sit in D state behind a slow server) or after LKL_VIRTGPU_SYNC_WAIT.  The reply handler runs from the control queue's dequeue work; the shared
+ * state is reference counted, and exactly one side owns the answer: the waiter (it came in time) or, once the waiter left, the caller's late handler, which then
+ * runs from a work item with the answer (it may queue commands and sleep).
  */
+enum { VIRTIO_GPU_SYNC_WAITING, VIRTIO_GPU_SYNC_ANSWERED, VIRTIO_GPU_SYNC_LEFT };
+
 struct virtio_gpu_sync_wait {
 	struct completion done;
+	struct work_struct late_work;
+	struct virtio_gpu_device *vgdev;
+	struct virtio_gpu_sync_late late;
+	atomic_t state;
 	refcount_t ref;
 	int resp_size;
 	u8 resp[];
@@ -1194,22 +1202,39 @@ static void virtio_gpu_sync_wait_put(struct virtio_gpu_sync_wait *w)
 		kfree(w);
 }
 
+static void virtio_gpu_sync_late_work(struct work_struct *work)
+{
+	struct virtio_gpu_sync_wait *w = container_of(work, struct virtio_gpu_sync_wait, late_work);
+
+	w->late.fn(w->vgdev, (const struct virtio_gpu_ctrl_hdr *)w->resp, w->late.ptr, w->late.id);
+	virtio_gpu_sync_wait_put(w);
+}
+
 static void virtio_gpu_sync_resp(struct virtio_gpu_device *vgdev,
 				 struct virtio_gpu_vbuffer *vbuf)
 {
 	struct virtio_gpu_sync_wait *w = vbuf->resp_cb_data;
 
 	memcpy(w->resp, vbuf->resp_buf, w->resp_size);
-	complete(&w->done);
+	if (atomic_cmpxchg(&w->state, VIRTIO_GPU_SYNC_WAITING, VIRTIO_GPU_SYNC_ANSWERED) == VIRTIO_GPU_SYNC_WAITING) {
+		complete(&w->done);
+	} else if (w->late.fn) {
+		/* the waiter left: its late handler finishes the command (the work holds this reference) */
+		INIT_WORK(&w->late_work, virtio_gpu_sync_late_work);
+		queue_work(system_wq, &w->late_work);
+		return;
+	}
 	virtio_gpu_sync_wait_put(w);
 }
 
 int virtio_gpu_cmd_sync(struct virtio_gpu_device *vgdev, const void *cmd, int cmd_size,
-			struct virtio_gpu_mem_entry *ents, u32 nents, void *resp, int resp_size)
+			struct virtio_gpu_mem_entry *ents, u32 nents, void *resp, int resp_size,
+			const struct virtio_gpu_sync_late *late)
 {
 	struct virtio_gpu_vbuffer *vbuf;
 	struct virtio_gpu_sync_wait *w;
 	void *resp_buf = NULL, *cmd_p;
+	long left;
 	int ret;
 
 	w = kzalloc(sizeof(*w) + resp_size, GFP_KERNEL);
@@ -1222,6 +1247,10 @@ int virtio_gpu_cmd_sync(struct virtio_gpu_device *vgdev, const void *cmd, int cm
 		return -ENOMEM;
 	}
 	init_completion(&w->done);
+	w->vgdev = vgdev;
+	if (late)
+		w->late = *late;
+	atomic_set(&w->state, VIRTIO_GPU_SYNC_WAITING);
 	refcount_set(&w->ref, 2);		/* the waiter and the reply handler */
 	w->resp_size = resp_size;
 
@@ -1238,10 +1267,12 @@ int virtio_gpu_cmd_sync(struct virtio_gpu_device *vgdev, const void *cmd, int cm
 	}
 	virtio_gpu_notify(vgdev);
 
-	if (!wait_for_completion_timeout(&w->done, LKL_VIRTGPU_SYNC_WAIT)) {
+	left = wait_for_completion_killable_timeout(&w->done, LKL_VIRTGPU_SYNC_WAIT);
+	if (left <= 0 && atomic_cmpxchg(&w->state, VIRTIO_GPU_SYNC_WAITING, VIRTIO_GPU_SYNC_LEFT) == VIRTIO_GPU_SYNC_WAITING) {
 		virtio_gpu_sync_wait_put(w);
-		return -ETIMEDOUT;
+		return left ? -EINTR : -ETIMEDOUT;
 	}
+	/* answered, possibly just as the wait ended: the handler copied the answer before it marked it */
 	memcpy(resp, w->resp, resp_size);
 	virtio_gpu_sync_wait_put(w);
 	return 0;
@@ -1265,7 +1296,7 @@ int virtio_gpu_cmd_context_create_wait(struct virtio_gpu_device *vgdev, uint32_t
 	cmd.nlen = cpu_to_le32(nlen);
 	cmd.context_init = cpu_to_le32(context_init);
 	strscpy(cmd.debug_name, name, sizeof(cmd.debug_name));
-	ret = virtio_gpu_cmd_sync(vgdev, &cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp));
+	ret = virtio_gpu_cmd_sync(vgdev, &cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp), NULL);
 	if (ret)
 		return ret;
 	if (resp.type == cpu_to_le32(VIRTIO_GPU_RESP_OK_NODATA))
@@ -1459,9 +1490,21 @@ void virtio_gpu_object_attach(struct virtio_gpu_device *vgdev,
 					       ents, nents, NULL);
 }
 
+/* The waiter of an ATTACH_BACKING left before the answer (virtio_gpu_object_ensure_backing counted the backing as attached): a refusal undoes that. */
+static void virtio_gpu_attach_late(struct virtio_gpu_device *vgdev, const struct virtio_gpu_ctrl_hdr *resp, void *ptr, u32 id)
+{
+	struct virtio_gpu_object *obj = ptr;
+
+	if (resp->type != cpu_to_le32(VIRTIO_GPU_RESP_OK_NODATA))
+		WRITE_ONCE(obj->backing_attached, false);
+	drm_gem_object_put(&obj->base.base);
+}
+
+/* -EINTR / -ETIMEDOUT: the waiter left before the answer; the command stays queued and its answer is applied when it comes. */
 int virtio_gpu_object_attach_sync(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj,
 				  struct virtio_gpu_mem_entry *ents, unsigned int nents)
 {
+	const struct virtio_gpu_sync_late late = { .fn = virtio_gpu_attach_late, .ptr = obj };
 	struct virtio_gpu_resource_attach_backing cmd = { 0 };
 	struct virtio_gpu_ctrl_hdr resp;
 	int ret;
@@ -1469,10 +1512,36 @@ int virtio_gpu_object_attach_sync(struct virtio_gpu_device *vgdev, struct virtio
 	cmd.hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING);
 	cmd.resource_id = cpu_to_le32(obj->hw_res_handle);
 	cmd.nr_entries = cpu_to_le32(nents);
-	ret = virtio_gpu_cmd_sync(vgdev, &cmd, sizeof(cmd), ents, nents, &resp, sizeof(resp));
+	drm_gem_object_get(&obj->base.base);		/* the late handler's, if the waiter leaves */
+	ret = virtio_gpu_cmd_sync(vgdev, &cmd, sizeof(cmd), ents, nents, &resp, sizeof(resp), &late);
+	if (virtio_gpu_sync_left(ret))
+		return ret;
+	drm_gem_object_put(&obj->base.base);
 	if (ret)
 		return ret;
 	return resp.type == cpu_to_le32(VIRTIO_GPU_RESP_OK_NODATA) ? 0 : -EIO;
+}
+
+static void virtio_gpu_cmd_unref_id_cb(struct virtio_gpu_device *vgdev, struct virtio_gpu_vbuffer *vbuf)
+{
+	virtio_gpu_resource_id_put(vgdev, (u32)(uintptr_t)vbuf->resp_cb_data);
+}
+
+/* RESOURCE_UNREF of an id no object holds (a create whose waiter left); @put_id: the id is free again once the UNREF is answered. */
+void virtio_gpu_cmd_unref_id(struct virtio_gpu_device *vgdev, u32 id, bool put_id)
+{
+	struct virtio_gpu_resource_unref *cmd_p;
+	struct virtio_gpu_vbuffer *vbuf;
+
+	cmd_p = virtio_gpu_alloc_cmd_cb(vgdev, &vbuf, sizeof(*cmd_p), put_id ? virtio_gpu_cmd_unref_id_cb : NULL);
+	memset(cmd_p, 0, sizeof(*cmd_p));
+	cmd_p->hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_RESOURCE_UNREF);
+	cmd_p->resource_id = cpu_to_le32(id);
+	vbuf->resp_cb_data = (void *)(uintptr_t)id;
+	if (virtio_gpu_queue_ctrl_buffer(vgdev, vbuf) == 0)
+		virtio_gpu_notify(vgdev);
+	else if (put_id)
+		virtio_gpu_resource_id_put(vgdev, id);	/* never sent (the device is gone) */
 }
 
 void virtio_gpu_cursor_ping(struct virtio_gpu_device *vgdev,
@@ -1648,11 +1717,12 @@ struct virtio_gpu_resp_blob_id {
 	__le32 padding;
 };
 
-/* @ents: the guest pages of a Venus guest-page blob (virtgpu_gtt.c), NULL for a host-memory blob */
+/* @ents: the guest pages of a Venus guest-page blob (virtgpu_gtt.c), NULL for a host-memory blob; @late: who owns the id (and pages) if the waiter leaves */
 int virtio_gpu_cmd_resource_create_blob_sync(struct virtio_gpu_device *vgdev,
 					     struct virtio_gpu_object *bo,
 					     struct virtio_gpu_object_params *params,
-					     struct virtio_gpu_mem_entry *ents, u32 nents)
+					     struct virtio_gpu_mem_entry *ents, u32 nents,
+					     const struct virtio_gpu_sync_late *late)
 {
 	struct virtio_gpu_resource_create_blob cmd = { 0 };
 	struct virtio_gpu_resp_blob_id resp;
@@ -1666,7 +1736,7 @@ int virtio_gpu_cmd_resource_create_blob_sync(struct virtio_gpu_device *vgdev,
 	cmd.blob_id = cpu_to_le64(params->blob_id);
 	cmd.size = cpu_to_le64(params->size);
 	cmd.nr_entries = cpu_to_le32(nents);
-	ret = virtio_gpu_cmd_sync(vgdev, &cmd, sizeof(cmd), ents, nents, &resp, sizeof(resp));
+	ret = virtio_gpu_cmd_sync(vgdev, &cmd, sizeof(cmd), ents, nents, &resp, sizeof(resp), late);
 	if (ret)
 		return ret;
 	switch (le32_to_cpu(resp.hdr.type)) {

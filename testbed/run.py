@@ -54,8 +54,8 @@ HOST_MIN_MIB = 736 // 2                     # compositor + display (224) and gpu
 # old: the guest donation of the console session each scenario comes from, halved (R1 26,914 s 10 GiB; R2 27,273 s 6 GiB; pf282/pf276 3 GiB;
 # BL4 6 GiB; pf286 6 GiB); acceptance runs the no-split sizing on both sides.
 OLD_GUEST_MIB = {'s1': 5120, 's2': 3072, 's3': 1536, 'r3': 1536, 'r4': 1536, 'r5': 3072, 'r6': 3072, 'r7': 3072, 'r8': 3072, 'oom': 3072, 'zink': 3072,
-                 'acceptance': POOL_TOTAL_MIB - HOST_MIN_MIB}
-SCENARIOS = ('s1', 's2', 's3', 'acceptance', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'oom', 'zink')
+                 'readback': 3072, 'killwait': 3072, 'acceptance': POOL_TOTAL_MIB - HOST_MIN_MIB}
+SCENARIOS = ('s1', 's2', 's3', 'acceptance', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'oom', 'zink', 'readback', 'killwait')
 SCENARIO_SECONDS = {'r7': 600, 'oom': 900}            # longest a scenario may run before it counts as hung (default 1500 s)
 CMDLINE_EXTRA = {'r4': 'blk_bfs=1'}       # the console's disk: 64 KiB blocks through one serial stage (core/dev/dev_blk_model.inc)
 
@@ -281,6 +281,7 @@ def scenario(side, name, side_dir):
               'sudo -n cc -O2 -Wall -Wextra -Werror -o /opt/tb/tb-hog tb-hog.c && '
               'sudo -n cc -O2 -Wall -Wextra -Werror -o /opt/tb/tb-vkwsi tb-vkwsi.c -lvulkan -lX11 && '
               'sudo -n cc -O2 -Wall -Wextra -Werror -o /opt/tb/tb-gk-blob tb-gk-blob.c && '
+              'sudo -n cc -O2 -Wall -Wextra -Werror -o /opt/tb/tb-gk-kill tb-gk-kill.c && '
               'sudo -n cc -O2 -Wall -Wextra -Werror -o /opt/tb/tb-winlat tb-winlat.c -lGL -lX11 && '
               'sudo -n cc -O2 -Wall -Wextra -Werror -o /opt/tb/tb-vkchurn tb-vkchurn.c -lvulkan -lpthread -lm && '
               'sudo -n cc -O2 -Wall -Wextra -Werror -o /opt/tb/tb-diskread tb-diskread.c && '
@@ -324,6 +325,13 @@ def scenario(side, name, side_dir):
                     proc.kill()
                     proc.wait()
                     break
+                if name == 'killwait':
+                    # tb-gk-kill asks for the render server to be stopped and resumed (SIGSTOP / SIGCONT), and waits for the acknowledgement
+                    asked = guest('ls ~/tb-run', check=False, timeout=60).stdout.split()
+                    for want, sig, ack in (('stop-gpud', 'STOP', 'gpud-stopped'), ('cont-gpud', 'CONT', 'gpud-continued')):
+                        if want in asked and ack not in asked:
+                            vm(f'pkill -{sig} -f gpud-host', check=False)
+                            guest(f'touch ~/tb-run/{ack}', check=False, timeout=60)
                 if name == 'r7' and not gpud_killed and '"kill-gpud"' in guest('cat ~/tb-run/events.jsonl', check=False, timeout=60).stdout:
                     # the GPU server dies while the guest holds GPU memory (R7)
                     r = vm('pkill -9 -f gpud-host; sleep 1; pgrep -f gpud-host; date +%s.%N', check=False)
@@ -346,6 +354,8 @@ def scenario(side, name, side_dir):
     finally:
         if name == 'r4':
             vm('pkill -f testbed/vm/tb-wire; pkill -f layer/tb-wire', check=False)
+        if name == 'killwait':
+            vm('pkill -CONT -f gpud-host', check=False)
         (out / 'halt.txt').write_text(halt(side, run_dir))
         if KTRACE_GPUD:
             # gpud's unmaps with their returns, and every reply it wrote (first 16 bytes: the command answered and its status),
@@ -768,6 +778,25 @@ def evaluate(out):
         v['passed'] = bool(victims) and victims[0] == 'tb-vkalloc' and survivors.get('steam') == 1
         v['failure_shown'] = not v['passed']
         v['summary'] = f"out of memory: killed {victims or 'nothing'}; still alive: GPU holder {survivors.get('game')}, the 25 % program {survivors.get('steam')}"
+    elif name == 'killwait':
+        rows = jsonl(g / 'gk-kill.jsonl')
+        check = next((r for r in rows if r.get('check') == 'killed-wait'), None)
+        v['checks'] = {'killed_wait': check}
+        v['passed'] = bool(check and check.get('pass'))
+        v['failure_shown'] = not v['passed']
+        v['summary'] = (f"killed in a GPU command: reaped after {check.get('reaped_s')} s; MemFree {check.get('mem_free_kb_before')} -> "
+                        f"{check.get('while_stopped')} (server stopped) -> {check.get('after')} kB" if check else 'no result')
+    elif name == 'readback':
+        gl = gl_results(g, 'a')
+        winlat_done = next((r for r in jsonl(g / 'winlat-control.jsonl') if r['event'] == 'done'), None)
+        checks = {'programs': {k: {'clean': r['clean'], 'stale_frames': r['stale_frames'], 'done': r['done'], 'exit': r['exit']} for k, r in gl.items()},
+                  'resizing_window': winlat_done}
+        v['checks'] = checks
+        v['passed'] = bool(gl) and all(r['clean'] and not r['stale_frames'] for r in gl.values()) and bool(winlat_done)
+        v['failure_shown'] = not v['passed']
+        v['summary'] = ('every window read-back was the frame just drawn' if v['passed'] else
+                        'window read-backs wrong: ' + ', '.join(f"{k}: stale {r['stale_frames']}, bad pixels {(r['done'] or {}).get('bad_pixels')}, exit {r['exit']}"
+                                                                for k, r in gl.items()))
     elif name == 'zink':
         rows = jsonl(g / 'glstream.jsonl')
         t_created = next((r['t'] for r in rows if r['event'] == 'created'), None)

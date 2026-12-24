@@ -217,7 +217,8 @@ int virtio_gpu_object_ensure_backing(struct virtio_gpu_device *vgdev, struct vir
 		ret = virtio_gpu_object_shmem_init(vgdev, bo, &ents, &nents);
 		if (!ret)
 			ret = virtio_gpu_object_attach_sync(vgdev, bo, ents, nents);
-		if (!ret)
+		/* a waiter that left (killed, or no answer in time) still sent the ATTACH, ahead of every later use: it counts as attached until its answer says otherwise */
+		if (!ret || virtio_gpu_sync_left(ret))
 			smp_store_release(&bo->backing_attached, true);
 	}
 	mutex_unlock(&bo->backing_lock);

@@ -91,7 +91,7 @@ void virtio_gpu_ctx_closing(struct drm_device *dev, struct drm_file *file)
 		return;
 	cmd.type = cpu_to_le32(VIRTIO_GPU_CMD_LKL_CTX_CLOSING);
 	cmd.ctx_id = cpu_to_le32(vfpriv->ctx_id);
-	virtio_gpu_cmd_sync(vgdev, &cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp));
+	virtio_gpu_cmd_sync(vgdev, &cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp), NULL);
 }
 
 void virtio_gpu_create_context(struct drm_device *dev, struct drm_file *file)
@@ -299,7 +299,8 @@ static int virtio_gpu_transfer_from_host_ioctl(struct drm_device *dev,
 	if (ret != 0)
 		goto err_put_free;
 
-	fence = virtio_gpu_fence_alloc(vgdev, vgdev->fence_drv.context, 0);
+	/* on the file's own timeline: a newer fence of another file must not signal it before its data is in the guest pages */
+	fence = virtio_gpu_fence_alloc(vgdev, virtio_gpu_file_fence_ctx(vfpriv), 0);
 	if (!fence) {
 		ret = -ENOMEM;
 		goto err_unlock;
@@ -363,8 +364,7 @@ static int virtio_gpu_transfer_to_host_ioctl(struct drm_device *dev, void *data,
 			goto err_put_free;
 
 		ret = -ENOMEM;
-		fence = virtio_gpu_fence_alloc(vgdev, vgdev->fence_drv.context,
-					       0);
+		fence = virtio_gpu_fence_alloc(vgdev, virtio_gpu_file_fence_ctx(vfpriv), 0);	/* the file's own timeline, as from-host */
 		if (!fence)
 			goto err_unlock;
 

@@ -227,10 +227,28 @@ err_remove_node:
 	return ret;
 }
 
+/* The answer to a host-memory blob create whose waiter left (virtio_gpu_sync_late): a blob the device may have made is unref'd, and @id is free again once that
+ * is answered; after a refusal at once. */
+static void virtio_gpu_vram_create_late(struct virtio_gpu_device *vgdev, const struct virtio_gpu_ctrl_hdr *resp, void *ptr, u32 id)
+{
+	switch (le32_to_cpu(resp->type)) {
+	case VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY:
+	case VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID:
+	case VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID:
+	case VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID:
+	case VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER:
+		virtio_gpu_resource_id_put(vgdev, id);
+		break;
+	default:
+		virtio_gpu_cmd_unref_id(vgdev, id, true);
+	}
+}
+
 int virtio_gpu_vram_create(struct virtio_gpu_device *vgdev,
 			   struct virtio_gpu_object_params *params,
 			   struct virtio_gpu_object **bo_ptr)
 {
+	struct virtio_gpu_sync_late late;
 	struct drm_gem_object *obj;
 	struct virtio_gpu_object_vram *vram;
 	int ret;
@@ -259,9 +277,12 @@ int virtio_gpu_vram_create(struct virtio_gpu_device *vgdev,
 	}
 
 	/* LKL L3: wait for the device's answer, which carries the renderer's id of the blob */
-	ret = virtio_gpu_cmd_resource_create_blob_sync(vgdev, &vram->base, params, NULL, 0);
+	late = (struct virtio_gpu_sync_late){ .fn = virtio_gpu_vram_create_late, .id = vram->base.hw_res_handle };
+	ret = virtio_gpu_cmd_resource_create_blob_sync(vgdev, &vram->base, params, NULL, 0, &late);
 	if (ret) {
-		virtio_gpu_cleanup_object(&vram->base);		/* nothing exists on the device: release the id, the mmap offset and the object */
+		/* nothing exists on the device, or (the waiter left) the id is virtio_gpu_vram_create_late's */
+		vram->base.id_reserved = virtio_gpu_sync_left(ret);
+		virtio_gpu_cleanup_object(&vram->base);		/* the mmap offset, the object and (unless reserved) the id */
 		return ret;
 	}
 	if (params->blob_flags & VIRTGPU_BLOB_FLAG_USE_MAPPABLE) {

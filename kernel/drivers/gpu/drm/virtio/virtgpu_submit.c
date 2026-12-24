@@ -560,24 +560,12 @@ int virtio_gpu_execbuffer_ioctl(struct drm_device *dev, void *data,
 
 	/*
 	 * LKL: a render fence without a ring does NOT go on the device-wide
-	 * dma-fence context.  virtio_gpu_fence_event_process() signals every
-	 * older fence of the signalled fence's context, and this device does
-	 * not complete the fences of different guest contexts in fence-id order
-	 * (each virgl context retires when its own GPU work is done): a newer
-	 * fence of one process would signal an older, still executing fence of
-	 * another process, whose waiter (the compositor sampling the client's
-	 * buffer) would read a half-rendered image.  Every DRM file gets a
-	 * context of its own (ring 0); the fence then carries INFO_RING_IDX and
-	 * the device answers it on that file's context.  A fence of another
-	 * file is also not "same context" any more, so virtio_gpu_do_fence_wait
-	 * really waits for it.
+	 * dma-fence context but on the file's own (virtio_gpu_file_fence_ctx).
+	 * A fence of another file is also not "same context" any more, so
+	 * virtio_gpu_do_fence_wait really waits for it.
 	 */
-	if (!(exbuf->flags & VIRTGPU_EXECBUF_RING_IDX)) {
-		if (unlikely(!READ_ONCE(vfpriv->exec_fence_ctx)))
-			cmpxchg64(&vfpriv->exec_fence_ctx, 0,
-				  dma_fence_context_alloc(1));
-		fence_ctx = READ_ONCE(vfpriv->exec_fence_ctx);
-	}
+	if (!(exbuf->flags & VIRTGPU_EXECBUF_RING_IDX))
+		fence_ctx = virtio_gpu_file_fence_ctx(vfpriv);
 
 	ret = virtio_gpu_init_submit(&submit, exbuf, dev, file,
 				     fence_ctx, ring_idx);

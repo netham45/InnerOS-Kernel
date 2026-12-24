@@ -111,6 +111,20 @@ struct virtio_gpu_fence *virtio_gpu_fence_alloc(struct virtio_gpu_device *vgdev,
 	return fence;
 }
 
+/*
+ * LKL: the dma-fence context of a DRM file's own fences on its context's ring 0, allocated on first use.  virtio_gpu_fence_event_process() signals every
+ * older fence of the signalled fence's context, and this device answers the fences of different guest contexts in no common order (each in its context's
+ * ring order): on the device-wide context a newer fence of one process would signal an older, still pending fence of another, and its waiter (a
+ * glReadPixels after TRANSFER_FROM_HOST_3D, the compositor sampling a client's buffer) would read the buffer before the device wrote it.  A fence on this
+ * context carries INFO_RING_IDX (ring 0) and the file's ctx_id, so the device answers it in order with the file's other fences.
+ */
+u64 virtio_gpu_file_fence_ctx(struct virtio_gpu_fpriv *vfpriv)
+{
+	if (unlikely(!READ_ONCE(vfpriv->exec_fence_ctx)))
+		cmpxchg64(&vfpriv->exec_fence_ctx, 0, dma_fence_context_alloc(1));
+	return READ_ONCE(vfpriv->exec_fence_ctx);
+}
+
 void virtio_gpu_fence_emit(struct virtio_gpu_device *vgdev,
 			  struct virtio_gpu_ctrl_hdr *cmd_hdr,
 			  struct virtio_gpu_fence *fence)

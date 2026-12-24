@@ -267,6 +267,20 @@ oom)    # programs and GPU memory together exceed memory without swap: the kill 
     sudo -n dmesg | grep -E 'Out of memory|Killed process|oom-kill' > oom-kills.txt
     sudo -n swapon -a
     ;;
+killwait)   # a process killed in a synchronous GPU command (the server stopped by the test bed) dies at once; the late answer returns its memory
+    ev killwait
+    "$tb/tb-gk-kill" "$out" --mib 256 > gk-kill.jsonl 2> gk-kill.err
+    ev killwait-done "\"exit\":$?"
+    ;;
+readback)   # window read-backs while another window keeps resizing over them (r3's control phase, no game): every read must be the frame just drawn
+    desktop
+    gl a1 16 512 75; gl a2 16 512 75
+    sleep 5
+    ev winlat
+    "$tb/tb-winlat" --name control --seconds 60 > winlat-control.jsonl 2> winlat-control.err
+    ev winlat-done "\"exit\":$?"
+    gl_wait
+    ;;
 zink)   # review RvDesktopGl #9: GL resources with guest storage, then overwritten while busy / used in a new way
     desktop
     sleep 5
