@@ -3,6 +3,7 @@
 #include <linux/spinlock.h>
 #include <linux/slab.h>
 #include <linux/blkdev.h>
+#include "../../block/blk-wbt.h"
 #include <linux/backing-dev.h>
 #include <linux/hdreg.h>
 #include <linux/mm.h>
@@ -927,7 +928,8 @@ static void virtblk_send_swapmap(struct virtio_blk *vblk)
 	unsigned long *map;
 	size_t bytes;
 
-	bytes = BITS_TO_LONGS(get_capacity(vblk->disk) >> (PAGE_SHIFT - SECTOR_SHIFT)) * sizeof(long);
+	/* Whole sectors: blk_rq_map_kern() would hand the device a temporary copy of anything else, and the device keeps the address. */
+	bytes = round_up(BITS_TO_LONGS(get_capacity(vblk->disk) >> (PAGE_SHIFT - SECTOR_SHIFT)) * sizeof(long), SECTOR_SIZE);
 	map = alloc_pages_exact(bytes, GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN);
 	if (!map)
 		return;
@@ -1333,8 +1335,8 @@ static const struct blk_mq_ops virtio_mq_ops = {
  * LKL: the host disk drains ~30 MiB/s through at most seven concurrent 64 KiB writers (core/dev/dev_blk.c), so tags beyond the few dozen that keep those writers busy only
  * queue requests in the device in front of the journal's synchronous writes: a ring-deep queue (1024 tags) held up to 768 buffered writes (writeback throttling admits
  * 3/4 of the depth) and every jbd2 commit and fsync waited seconds behind them (blk.qw_wr 4-7 s average).  Little's law: 30 MiB/s x 0.1 s of queueing = 3 MiB = ~24
- * requests of 128 KiB; 64 tags leave a margin of 2.5x for the seven workers and cap writeback throttling at 48 buffered writes in flight.  Measured together with the 32 MiB
- * dirty bound (see mm/page-writeback.c): fsync max 124 s -> 6.2 s with no throughput change.  virtio_blk.queue_depth=0 on the kernel command line restores the ring-sized queue.
+ * requests of 128 KiB; 64 tags leave a margin of 2.5x.  Measured together with the 32 MiB dirty bound (see mm/page-writeback.c): fsync max 124 s -> 6.2 s with no throughput
+ * change.  virtio_blk.queue_depth=0 on the kernel command line restores the ring-sized queue.
  */
 #define LKL_VIRTBLK_QUEUE_DEPTH 64
 static unsigned int virtblk_queue_depth = LKL_VIRTBLK_QUEUE_DEPTH;
@@ -1363,6 +1365,8 @@ static int virtblk_read_limits(struct virtio_blk *vblk,
 
 	/* Prevent integer overflows and honor max vq size */
 	sg_elems = min_t(u32, sg_elems, VIRTIO_BLK_MAX_SG_ELEMS - 2);
+	/* InnerOS overlay: virtio forbids a chain longer than the queue (two entries are the headers).  Without its indirect table (GFP_ATOMIC) a longer request would never fit. */
+	sg_elems = min_t(u32, sg_elems, virtqueue_get_vring_size(vblk->vqs[0].vq) - 2);
 
 	/* We can handle whatever the host told us to handle. */
 	lim->max_segments = sg_elems;
@@ -1602,6 +1606,10 @@ static int virtblk_probe(struct virtio_device *vdev)
 	if (err)
 		goto out_free_tags;
 
+	/* InnerOS overlay: a swap request stays within one 64 KiB host block's worth: the device caches and acknowledges each at once instead of writing it through. */
+	if (virtio_has_feature(vdev, VIRTIO_BLK_F_INNEROS_SWAPMAP))
+		lim.chunk_sectors = SZ_64K >> SECTOR_SHIFT;
+
 	/* InnerOS overlay: the host file is on solid-state storage. */
 	if (virtio_has_feature(vdev, VIRTIO_BLK_F_INNEROS_NONROT))
 		lim.features &= ~BLK_FEAT_ROTATIONAL;
@@ -1653,6 +1661,15 @@ static int virtblk_probe(struct virtio_device *vdev)
 	err = device_add_disk(&vdev->dev, vblk->disk, virtblk_attr_groups);
 	if (err)
 		goto out_cleanup_disk;
+
+	/* InnerOS overlay: no write throttle on a swap disk.  Its waiters are whoever needs memory, the wait cannot be killed, and with a volatile write cache they are
+	 * woken only when the disk is completely idle.  The device bounds and orders swap writes itself.  queue/wbt_lat_usec still turns it on.  (Latency 0 rather than
+	 * wbt_disable_default(): that keeps the latency value, so writing the default back would be a no-op, and an elevator change would turn the throttle on again.) */
+	if (virtio_has_feature(vdev, VIRTIO_BLK_F_INNEROS_SWAPMAP)) {
+		blk_mq_quiesce_queue(vblk->disk->queue);
+		wbt_set_min_lat(vblk->disk->queue, 0);
+		blk_mq_unquiesce_queue(vblk->disk->queue);
+	}
 
 	/* InnerOS overlay: the disk's read-ahead window.  The block layer's 128 KiB default is for a disk with RAM to spare; in a guest squeezed by a title's mapped paks every
 	 * random mapped fault pulled in pages it mostly did not need.  virtio_blk.read_ahead_kb=0 keeps the block layer's value; a write to

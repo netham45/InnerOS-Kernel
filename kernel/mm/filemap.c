@@ -3197,7 +3197,12 @@ static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
 	 * mmap read-around
 	 */
 	fpin = maybe_unlock_mmap_for_io(vmf, fpin);
-	ra->start = max_t(long, 0, vmf->pgoff - ra->ra_pages / 2);
+	/* InnerOS: start on a 64 KiB host block.  A window centred on the fault spans two, and the fault waits for both. */
+	if (ra->ra_pages >= SZ_64K / PAGE_SIZE)
+		ra->start = round_down(max_t(long, 0, vmf->pgoff - (ra->ra_pages - SZ_64K / PAGE_SIZE) / 2),
+				       SZ_64K / PAGE_SIZE);
+	else
+		ra->start = max_t(long, 0, vmf->pgoff - ra->ra_pages / 2);
 	ra->size = ra->ra_pages;
 	ra->async_size = ra->ra_pages / 4;
 	ractl._index = ra->start;

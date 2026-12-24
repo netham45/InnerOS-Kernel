@@ -5848,6 +5848,21 @@ split:
  * The mmap_lock may have been released depending on flags and our return value.
  * See filemap_fault() and __folio_lock_or_retry().
  */
+/*
+ * InnerOS: the first write to a clean page that still has its swap slot gives the slot up.  Writing the page back to the same slot costs a whole 64 KiB host block for
+ * 4 KiB; a fresh slot lies beside the other pages swapped out with it.  The write faults here anyway (the projection maps a clean page read-only), and do_wp_page()
+ * does the same for a write-protected one.
+ */
+static void free_rewritten_swap(struct vm_fault *vmf, pte_t entry)
+{
+	struct folio *folio = vm_normal_folio(vmf->vma, vmf->address, entry);
+
+	if (folio && folio_test_swapcache(folio) && folio_trylock(folio)) {
+		folio_free_swap(folio);
+		folio_unlock(folio);
+	}
+}
+
 static vm_fault_t handle_pte_fault(struct vm_fault *vmf)
 {
 	pte_t entry;
@@ -5899,8 +5914,11 @@ static vm_fault_t handle_pte_fault(struct vm_fault *vmf)
 	if (vmf->flags & (FAULT_FLAG_WRITE|FAULT_FLAG_UNSHARE)) {
 		if (!pte_write(entry))
 			return do_wp_page(vmf);
-		else if (likely(vmf->flags & FAULT_FLAG_WRITE))
+		else if (likely(vmf->flags & FAULT_FLAG_WRITE)) {
+			if (!pte_dirty(entry))
+				free_rewritten_swap(vmf, entry);
 			entry = pte_mkdirty(entry);
+		}
 	}
 	entry = pte_mkyoung(entry);
 	if (ptep_set_access_flags(vmf->vma, vmf->address, vmf->pte, entry,
