@@ -76,6 +76,8 @@ fb_errno(int e)
     case ECONNRESET: return 54;
     case EAGAIN: return 35;
     case EPIPE: return 32;
+    case EINPROGRESS: return 36;
+    case ETIMEDOUT: return 60;
     default: return e;
     }
 }
@@ -128,7 +130,45 @@ m_connectat(void *td, int dirfd, int fd, void *sa)
     CHECK(dirfd == -100 && b[0] == 16 && b[1] == 2 && (b[2] << 8 | b[3]) == 3240 && b[4] == 127 && b[7] == 1);
     a.sin_port = htons((uint16_t)__atomic_load_n(&g_port, __ATOMIC_SEQ_CST));
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    return connect(fd, (struct sockaddr *)&a, sizeof(a)) ? fb_errno(errno) : 0;
+    {
+        struct timeval none = { 0, 0 }, kept;
+        socklen_t length = sizeof(kept);
+        int e;
+
+        /* FreeBSD's connect takes no limit from SO_SNDTIMEO (Linux's does): only a nonblocking socket is not held. */
+        CHECK(getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &kept, &length) == 0);
+        CHECK(setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &none, sizeof(none)) == 0);
+        e = connect(fd, (struct sockaddr *)&a, sizeof(a)) ? fb_errno(errno) : 0;
+        CHECK(setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &kept, sizeof(kept)) == 0);
+        return e;
+    }
+}
+
+static int
+m_getsockopt(void *td, int fd, int level, int name, void *val, int seg, unsigned *len)
+{
+    int err = 0;
+    socklen_t length = sizeof(err);
+
+    (void)td;
+    CHECK(level == 0xffff && name == 0x1007 && seg == 1 && *len == sizeof(err));
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &length))
+        return fb_errno(errno);
+    *(int *)val = err ? fb_errno(err) : 0;
+    return 0;
+}
+
+static int
+m_getpeername(void *td, int fd, void **sa, unsigned *len)
+{
+    struct sockaddr_storage a;
+    socklen_t length = sizeof(a);
+
+    (void)td; (void)len;
+    if (getpeername(fd, (struct sockaddr *)&a, &length))
+        return fb_errno(errno);
+    *sa = malloc(16);
+    return 0;
 }
 
 static int
@@ -184,9 +224,11 @@ m_soreceive(void *so, void **psa, void *uiov, void **mp0, void **control, int *f
 static int
 m_ioctl(void *td, int fd, unsigned long com, void *data)
 {
-    (void)td; (void)data;
+    int flags = fcntl(fd, F_GETFL);
+
+    (void)td;
     CHECK(com == 0x8004667eUL);
-    return fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) ? fb_errno(errno) : 0;
+    return fcntl(fd, F_SETFL, *(int *)data ? flags | O_NONBLOCK : flags & ~O_NONBLOCK) ? fb_errno(errno) : 0;
 }
 
 /* ---- the net layer's adoption ------------------------------------------------------------------- */
@@ -264,6 +306,9 @@ net_open_count(void)
 static struct fdev { char busid[32]; unsigned speed, devnum; int present, refuse; long imports; } devs[DEVS];
 static pthread_mutex_t srv_mu = PTHREAD_MUTEX_INITIALIZER;
 static int srv_listen_fd = -1, srv_stop, srv_mute;   /* mute: accept and never answer */
+static int srv_one_list;                             /* close after each list, as a usbipd that serves one per connection */
+static int srv_slam;                                 /* this many connections are closed on accept: a usbipd with no room */
+static long srv_accepts;
 static struct sconn { int fd, dev; unsigned char in[64]; unsigned have; } sconns[CONNS];
 static pthread_t srv_thread;
 
@@ -308,7 +353,9 @@ serve(struct sconn *c)                               /* srv_mu held */
             }
         put32(out + 8, n);
         CHECK(send(c->fd, out, off, MSG_NOSIGNAL) == (ssize_t)off);
-        sconn_close(c);
+        c->have = 0;                                  /* the connection takes the next request */
+        if (srv_one_list)
+            sconn_close(c);
         return;
     }
     CHECK(code == 0x8003);
@@ -352,7 +399,11 @@ server(void *arg)
 
             for (i = 0; i < CONNS && sconns[i].fd >= 0; i++)
                 ;
-            if (fd >= 0 && i < CONNS)
+            srv_accepts += fd >= 0;
+            if (fd >= 0 && srv_slam) {
+                srv_slam--;
+                close(fd);
+            } else if (fd >= 0 && i < CONNS)
                 sconns[i] = (struct sconn){ .fd = fd, .dev = -1 };
             else if (fd >= 0)
                 close(fd);
@@ -663,6 +714,97 @@ test_usbipd_dies_and_returns(void)
     msleep(700);
 }
 
+static long
+srv_accepted(void)
+{
+    long n;
+
+    pthread_mutex_lock(&srv_mu);
+    n = srv_accepts;
+    pthread_mutex_unlock(&srv_mu);
+    return n;
+}
+
+/* The list is asked for on one kept connection; a usbipd that closes it after each list is served on new ones without a failure. */
+static void
+test_kept_list_connection(void)
+{
+    long accepted;
+    lkl_u64 lists, failed;
+
+    dev_set(0, "1-1", 2, 1);
+    CHECK(next(3000).event == LKL_HOST_USB_EVENT_ATTACH);
+    accepted = srv_accepted();
+    lists = snap().lists;
+    msleep(1800);
+    CHECK(snap().lists >= lists + 3 && srv_accepted() == accepted);
+
+    failed = snap().list_failed;
+    pthread_mutex_lock(&srv_mu);
+    srv_one_list = 1;
+    pthread_mutex_unlock(&srv_mu);
+    lists = snap().lists;
+    msleep(1800);
+    CHECK(snap().lists >= lists + 3 && snap().list_failed == failed && srv_accepted() >= accepted + 2);
+    CHECK(next(0).event == LKL_HOST_USB_EVENT_NONE && snap().live == 1);
+
+    /* a connection closed without an answer (a usbipd with no room) is a failed list, not a usbipd that is gone */
+    pthread_mutex_lock(&srv_mu);
+    srv_slam = 2;
+    pthread_mutex_unlock(&srv_mu);
+    WAIT_FOR(snap().list_failed >= failed + 1, 2000);
+    CHECK(next(1800).event == LKL_HOST_USB_EVENT_NONE && snap().live == 1 && snap().connected == 1);
+    pthread_mutex_lock(&srv_mu);
+    srv_one_list = 0;
+    pthread_mutex_unlock(&srv_mu);
+}
+
+/* A usbipd that no longer accepts: the connect has a deadline of its own, so the thread keeps counting failures and still stops. */
+static void
+test_connect_deadline(void)
+{
+    struct sockaddr_in a = { .sin_family = AF_INET };
+    int one = 1, listener, waiting[4];
+    lkl_u64 failed;
+    struct lkl_host_usb_request r;
+    unsigned i;
+
+    CHECK(snap().live == 1);
+    srv_kill();
+    msleep(100);                                     /* the server thread's poll still holds the old listener */
+    listener = socket(AF_INET, SOCK_STREAM, 0);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons((uint16_t)g_port);
+    setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    CHECK(bind(listener, (struct sockaddr *)&a, sizeof(a)) == 0 && listen(listener, 0) == 0);
+    for (i = 0; i < 4; i++) {                        /* fill the queue: further connects get no answer */
+        waiting[i] = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        (void)connect(waiting[i], (struct sockaddr *)&a, sizeof(a));
+    }
+    msleep(200);
+    failed = snap().list_failed;
+    WAIT_FOR(snap().list_failed > failed, 8000);
+    r = next(12000);                                 /* several in a row: the imports are given up */
+    CHECK(r.event == LKL_HOST_USB_EVENT_DETACH);
+    if (r.event == LKL_HOST_USB_EVENT_DETACH) {
+        CHECK(net_close(r.handle) == 1);
+        closed(r.handle);
+    }
+    for (i = 0; i < 4; i++)
+        close(waiting[i]);
+    close(listener);
+    srv_start();
+    r = next(6000);
+    CHECK(r.event == LKL_HOST_USB_EVENT_ATTACH);
+    dev_set(0, "1-1", 2, 0);
+    r = next(2000);
+    CHECK(r.event == LKL_HOST_USB_EVENT_DETACH);
+    if (r.event == LKL_HOST_USB_EVENT_DETACH) {
+        CHECK(net_close(r.handle) == 1);
+        closed(r.handle);
+    }
+}
+
 static void
 test_class_limit(void)
 {
@@ -686,6 +828,14 @@ test_class_limit(void)
         handles[n++] = r.handle;
     }
     CHECK(n == 9 && super == 1 && net_open_count() == 9);      /* 8 on the USB2 root hub, 1 on the USB3 one */
+    {
+        long refused = 0;
+
+        msleep(1200);
+        for (i = 0; i < 9; i++)
+            refused += dev_imports((int)i) == 0;
+        CHECK(refused == 1);                                   /* the ninth stays with usbipd: never claimed to be dropped */
+    }
     devs_clear();
     for (i = 0; i < n; i++) {
         r = next(1500);
@@ -721,6 +871,7 @@ main(void)
     ki.kern_socket = (void *)m_socket; ki.kern_close = (void *)m_close; ki.kern_connectat = (void *)m_connectat;
     ki.kern_sendit = (void *)m_sendit; ki.soreceive = (void *)m_soreceive; ki.fget = (void *)m_fget; ki.fdrop = (void *)m_fdrop;
     ki.kern_setsockopt = (void *)m_setsockopt; ki.kern_ioctl = (void *)m_ioctl;
+    ki.kern_getsockopt = (void *)m_getsockopt; ki.kern_getpeername = (void *)m_getpeername; ki.free_soname = free;
     kabi.thread_td_retval = offsetof(struct mock_td, retval);
     kabi.file_f_data = 0;
     kabi.uio_uio_iov = offsetof(struct muio, iov); kabi.uio_uio_iovcnt = offsetof(struct muio, iovcnt);
@@ -747,6 +898,8 @@ main(void)
     test_refused_import();
     test_usbipd_dies_and_returns();
     test_class_limit();
+    test_kept_list_connection();
+    test_connect_deadline();
 
     /* HALT with one import the guest holds and one it never saw */
     dev_set(0, "1-1", 2, 1);

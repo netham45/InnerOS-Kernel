@@ -1,9 +1,10 @@
 /*
  * dev_usbip.c - the lkl-usb thread (dev_usbip.h).
  *
- * Every round asks usbipd for its device list on a fresh connection (OP_REQ_DEVLIST), imports what is new (OP_REQ_IMPORT), adopts the connected socket
- * into the host-socket layer and reports it to the guest; a device that left the list is reported gone.  While usbipd does not answer, every import is
- * gone and one connection attempt is made every LKL_USBIP_WAITING_MS.  Which devices are listed is usbipd's business; nothing here filters.
+ * Every round asks usbipd for its device list on one kept connection (OP_REQ_DEVLIST), imports what is new (OP_REQ_IMPORT, a connection each), adopts
+ * the connected socket into the host-socket layer and reports it to the guest; a device that left the list is reported gone.  While usbipd does not
+ * answer, every import is gone and one connection attempt is made every WAITING_MS.  Which devices are listed is usbipd's business; nothing here
+ * filters.
  *
  * Ownership of an imported socket: until the guest has received its ATTACH event it is this thread's to close; from then on the guest owns it and
  * closes it through the host-socket layer (the handle is never closed behind its back: its slot could be reused), and HALT's net teardown closes what
@@ -46,6 +47,8 @@ int lkl_trigger_irq(int irq);                    /* LKL kernel: takes the lease 
 #define HOLDOFF_NS 2000000000ull                 /* a refused import, or one the guest dropped, is not retried at once */
 #define IO_TIMEOUT_S 1                           /* one socket wait: how soon a stop or DEAD is noticed */
 #define IO_IDLE_SLICES 5                         /* silent waits before an exchange fails: usbipd stalls while it claims devices */
+#define CONNECT_MS 3000u                         /* loopback: past this usbipd is not accepting.  The console's own limit is TCP's 75 s */
+#define CONNECT_STEP_MS 5u
 #define LIST_FAILURES 3                          /* lists failed in a row before the imports are given up for a usbipd that still listens */
 #define CONNECTED_MS 500u                        /* the device list is asked for this often */
 #define WAITING_MS 2000u                         /* one connection attempt this often while usbipd does not answer */
@@ -64,6 +67,10 @@ int lkl_trigger_irq(int irq);                    /* LKL kernel: takes the lease 
 #define FB_ECONNRESET 54
 #define FB_EWOULDBLOCK 35
 #define FB_EPROTO 92
+#define FB_EPIPE 32
+#define FB_EINPROGRESS 36
+#define FB_ETIMEDOUT 60
+#define FB_SO_ERROR 0x1007
 #define FB_FIONBIO 0x8004667eUL                  /* _IOW('f', 126, int) */
 #define UIOSEG_SYS 1
 #define UIO_RD 0
@@ -93,10 +100,14 @@ struct import {
 
 struct holdoff { char busid[32]; lkl_u64 until; };
 
+struct link { int fd; void *fp, *so; };
+
 static struct {
     struct import imp[SLOTS];                    /* `lock`: the thread and the guest's host_usb calls */
     struct holdoff hold[HOLDOFF_MAX];            /* `lock` */
-    char listed[LISTED_MAX][32];                 /* the thread only */
+    struct link list;                            /* the thread only: the device-list connection, while `listing` */
+    int listing;
+    struct { char busid[32]; lkl_u32 speed; } listed[LISTED_MAX]; /* the thread only */
     unsigned failures;                           /* the thread only: lists failed in a row */
     unsigned char record[DEVICE_BYTES + 4 * 255];
     void *lock;
@@ -239,8 +250,6 @@ recv_all(void *so, void *data, unsigned long length)
     return 0;
 }
 
-struct link { int fd; void *fp, *so; };
-
 static void
 link_close(struct link *l)
 {
@@ -249,13 +258,45 @@ link_close(struct link *l)
     fd_close(l->fd);
 }
 
-/* Connect, send the operation request (with `body`) and read the reply header.  0, or a FreeBSD errno with nothing left open. */
+/* kern_connectat sleeps with no limit of its own: connect without blocking and wait here. */
 static int
-link_open(struct link *l, unsigned code, unsigned answer, const void *body, unsigned long length)
+connect_deadline(int fd, void *sa)
+{
+    void *td = cur_td();
+    lkl_u32 word = 0, waited;
+    int on = 1, off = 0, e;
+
+    e = KI->kern_ioctl(td, fd, FB_FIONBIO, &on);
+    if (e == 0)
+        e = KI->kern_connectat(td, FB_AT_FDCWD, fd, sa);
+    if (e == FB_EINPROGRESS) {
+        for (waited = 0;; waited += CONNECT_STEP_MS) {
+            void *peer = NULL;
+            unsigned length = sizeof(e), peer_length = 128;
+
+            e = 0;
+            if (KI->kern_getsockopt(td, fd, FB_SOL_SOCKET, FB_SO_ERROR, &e, UIOSEG_SYS, &length) != 0)
+                return FB_ECONNRESET;
+            if (e != 0)
+                return e;
+            if (KI->kern_getpeername(td, fd, &peer, &peer_length) == 0) {
+                KI->free_soname(peer);
+                break;
+            }
+            if (waited >= CONNECT_MS || __atomic_load_n(&U.stop, __ATOMIC_ACQUIRE) || lkl_host_is_dead())
+                return FB_ETIMEDOUT;
+            (void)lkl_host_wait_ms(&word, 0, CONNECT_STEP_MS);
+        }
+    }
+    return e != 0 ? e : KI->kern_ioctl(td, fd, FB_FIONBIO, &off);
+}
+
+/* A connected socket to usbipd.  0, or a FreeBSD errno with nothing left open. */
+static int
+link_connect(struct link *l)
 {
     void *td = cur_td();
     lkl_u8 sa[16] = { 16, FB_AF_INET, USBIPD_PORT >> 8, USBIPD_PORT & 0xff, 127, 0, 0, 1 };
-    lkl_u8 op[8] = { USBIP_VERSION >> 8, USBIP_VERSION & 0xff, (lkl_u8)(code >> 8), (lkl_u8)code, 0, 0, 0, 0 };
     long timeout[2] = { IO_TIMEOUT_S, 0 };       /* struct timeval */
     int one = 1, e;
 
@@ -270,28 +311,37 @@ link_open(struct link *l, unsigned code, unsigned answer, const void *body, unsi
     if (e == 0)
         e = KI->kern_setsockopt(td, l->fd, FB_SOL_SOCKET, FB_SO_SNDTIMEO, timeout, UIOSEG_SYS, sizeof(timeout));
     if (e == 0)
-        e = KI->kern_connectat(td, FB_AT_FDCWD, l->fd, sa);
+        e = connect_deadline(l->fd, sa);
     if (e == 0)
         e = KI->fget(td, l->fd, NULL, &l->fp);
-    if (e == 0) {
-        l->so = *(void **)((char *)l->fp + KB->file_f_data);
-        e = send_all(l->fd, op, sizeof(op));
+    if (e != 0) {
+        link_close(l);
+        return e;
     }
+    l->so = *(void **)((char *)l->fp + KB->file_f_data);
+    return 0;
+}
+
+/* Send the operation request (with `body`) and read the reply header.  0, or a FreeBSD errno. */
+static int
+link_ask(struct link *l, unsigned code, unsigned answer, const void *body, unsigned long length)
+{
+    lkl_u8 op[8] = { USBIP_VERSION >> 8, USBIP_VERSION & 0xff, (lkl_u8)(code >> 8), (lkl_u8)code, 0, 0, 0, 0 };
+    int e = send_all(l->fd, op, sizeof(op));
+
     if (e == 0 && length != 0)
         e = send_all(l->fd, body, length);
     if (e == 0)
         e = recv_all(l->so, op, sizeof(op));
     if (e == 0 && ((unsigned)(op[2] << 8 | op[3]) != answer || be32(op + 4) != 0))
         e = FB_EPROTO;
-    if (e != 0)
-        link_close(l);
     return e;
 }
 
 #define LIST_GONE (-1)                           /* usbipd is not there, or has failed LIST_FAILURES times in a row */
 #define LIST_FAILED (-2)                         /* this list failed; the imports stay */
 
-/* Nobody listens, or the peer ended the exchange: gone at once.  A timeout may only be a busy usbipd. */
+/* Nobody listens: gone at once.  Anything else - a timeout, a connection closed without an answer - may be a busy or full usbipd. */
 static int
 list_failure(int e)
 {
@@ -301,43 +351,73 @@ list_failure(int e)
         return LIST_GONE;
     }
     COUNT(list_failed);
-    if (e == FB_ECONNRESET || e == FB_EPROTO || ++U.failures >= LIST_FAILURES)
-        return LIST_GONE;
-    return LIST_FAILED;
+    return ++U.failures >= LIST_FAILURES ? LIST_GONE : LIST_FAILED;
 }
 
-/* The exported busids into U.listed; their number, or LIST_GONE / LIST_FAILED. */
+/* One list on the kept connection: the exported devices into U.listed, their number into *n.  0 or a FreeBSD errno. */
 static int
-list_devices(void)
+read_list(int *n)
 {
-    struct link l;
     lkl_u8 word[4];
     lkl_u32 count, i;
-    int e, n = 0;
+    int e;
 
-    e = link_open(&l, OP_REQ_DEVLIST, OP_REP_DEVLIST, NULL, 0);
-    if (e != 0)
-        return list_failure(e);
-    e = recv_all(l.so, word, sizeof(word));
+    *n = 0;
+    e = link_ask(&U.list, OP_REQ_DEVLIST, OP_REP_DEVLIST, NULL, 0);
+    if (e == 0)
+        e = recv_all(U.list.so, word, sizeof(word));
     count = e == 0 ? be32(word) : 0;
-    for (i = 0; e == 0 && i < count && n < (int)LISTED_MAX; i++) {
+    for (i = 0; e == 0 && i < count; i++) {      /* every record is read: the connection is used again */
         unsigned interfaces;
 
-        e = recv_all(l.so, U.record, DEVICE_BYTES);
+        e = recv_all(U.list.so, U.record, DEVICE_BYTES);
         if (e != 0)
             break;
         interfaces = U.record[DEVICE_BYTES - 1];
         if (interfaces != 0)
-            e = recv_all(l.so, U.record + DEVICE_BYTES, 4ul * interfaces);
-        U.record[256 + 31] = 0;
-        copy(U.listed[n++], U.record + 256, 32);
+            e = recv_all(U.list.so, U.record + DEVICE_BYTES, 4ul * interfaces);
+        if (*n < (int)LISTED_MAX) {
+            U.record[256 + 31] = 0;
+            copy(U.listed[*n].busid, U.record + 256, 32);
+            U.listed[*n].speed = be32(U.record + 296);
+            ++*n;
+        }
     }
-    link_close(&l);
-    if (e != 0)
-        return list_failure(e);
-    U.failures = 0;
-    COUNT(lists);
-    return n;
+    return e;
+}
+
+static void
+list_close(void)
+{
+    if (U.listing)
+        link_close(&U.list);
+    U.listing = 0;
+}
+
+/* The exported devices into U.listed; their number, or LIST_GONE / LIST_FAILED. */
+static int
+list_devices(void)
+{
+    for (;;) {
+        int kept = U.listing, n = 0, e = 0;
+
+        if (!kept) {
+            e = link_connect(&U.list);
+            U.listing = e == 0;
+        }
+        if (e == 0)
+            e = read_list(&n);
+        if (e == 0) {
+            U.failures = 0;
+            COUNT(lists);
+            return n;
+        }
+        list_close();
+        /* usbipd may have closed the kept connection since the last list (it restarted, or dropped an idle one): ask again on a new one before
+         * counting a failure. */
+        if (!kept || (e != FB_EPROTO && e != FB_ECONNRESET && e != FB_EPIPE))
+            return list_failure(e);
+    }
 }
 
 /* ---- the table ------------------------------------------------------------------------------------ */
@@ -379,9 +459,20 @@ speed_class(lkl_u32 speed)
     return speed >= 5;                           /* USB_SPEED_SUPER and up sit on vhci's USB3 root hub */
 }
 
-/* The listed busid `busid` should be imported now: not live, not held off, and a free entry. */
+static int
+class_full(lkl_u32 speed)                        /* lock held */
+{
+    unsigned i, n = 0;
+
+    for (i = 0; i < SLOTS; i++)
+        n += U.imp[i].state == IMP_LIVE && speed_class(U.imp[i].speed) == speed_class(speed);
+    return n >= CLASS_MAX;
+}
+
+/* The listed device should be imported now: not live, not held off, a port of its speed and a free entry.  One whose root hub is full is left with
+ * usbipd until a port frees: importing it would only claim it and give it back. */
 static struct import *
-wanted(const char *busid)
+wanted(const char *busid, lkl_u32 speed)
 {
     struct import *slot = NULL;
     unsigned i, live = 0;
@@ -397,20 +488,10 @@ wanted(const char *busid)
             have |= same_busid(U.imp[i].busid, busid);
         }
     }
-    if (have || live >= IMPORT_MAX || held_off(busid))
+    if (have || live >= IMPORT_MAX || class_full(speed) || held_off(busid))
         slot = NULL;
     lkl_host_hlock_unlock(U.lock);
     return slot;                                 /* only this thread fills free entries */
-}
-
-static int
-class_full(lkl_u32 speed)                        /* lock held */
-{
-    unsigned i, n = 0;
-
-    for (i = 0; i < SLOTS; i++)
-        n += U.imp[i].state == IMP_LIVE && speed_class(U.imp[i].speed) == speed_class(speed);
-    return n >= CLASS_MAX;
 }
 
 static void
@@ -423,9 +504,11 @@ import_device(struct import *slot, const char *busid)
     int e, one = 1, full = 0;
 
     copy(request, busid, 31);
-    e = link_open(&l, OP_REQ_IMPORT, OP_REP_IMPORT, request, sizeof(request));
+    e = link_connect(&l);
     if (e == 0) {
-        e = recv_all(l.so, U.record, DEVICE_BYTES);
+        e = link_ask(&l, OP_REQ_IMPORT, OP_REP_IMPORT, request, sizeof(request));
+        if (e == 0)
+            e = recv_all(l.so, U.record, DEVICE_BYTES);
         busnum = be32(U.record + 288);
         devnum = be32(U.record + 292);
         speed = be32(U.record + 296);
@@ -448,9 +531,9 @@ import_device(struct import *slot, const char *busid)
         }
     }
     lkl_host_hlock_lock(U.lock);
-    if (e != 0) {
+    if (e != 0 || full) {                        /* full: the list gave another speed than the import */
         hold_off(busid);
-    } else if (!full) {
+    } else {
         slot->state = IMP_LIVE;
         COUNT(live);
         slot->reported = slot->detach_sent = 0;
@@ -482,7 +565,7 @@ retire(int count)
 
         lkl_host_hlock_lock(U.lock);
         if (m->state == IMP_LIVE) {
-            for (j = 0; j < count && !same_busid(U.listed[j], m->busid); j++)
+            for (j = 0; j < count && !same_busid(U.listed[j].busid, m->busid); j++)
                 ;
             if (j >= count) {
                 m->state = IMP_GONE;
@@ -525,13 +608,14 @@ usb_main(void *unused)
             retire(count);
         }
         for (j = 0; j < count && !__atomic_load_n(&U.stop, __ATOMIC_ACQUIRE) && !lkl_host_is_dead(); j++) {
-            struct import *slot = wanted(U.listed[j]);
+            struct import *slot = wanted(U.listed[j].busid, U.listed[j].speed);
 
             if (slot != NULL)
-                import_device(slot, U.listed[j]);
+                import_device(slot, U.listed[j].busid);
         }
         (void)lkl_mw_wait_ms_teardown(&mw, &U.kick, seen, count == LIST_GONE ? WAITING_MS : CONNECTED_MS);
     }
+    list_close();
     if (!lkl_host_is_dead())
         retire(-1);                              /* closes what the guest never saw; under DEAD the net layer's teardown does */
     __atomic_store_n(&U.st.connected, 0, __ATOMIC_RELAXED);
