@@ -5229,7 +5229,9 @@ gpu_spare_ready(struct gpu_dev *g)
     if (g->nspare == GPU_SPARES)
         return 0;
     __atomic_add_fetch(&g->nidle, 1, __ATOMIC_SEQ_CST);     /* counted from here: it has not run yet */
-    t = dev_thread_create(gpu_worker, g);
+    /* As a Linux kernel thread's: a parked host thread when there is one (no allocation here), its stack in the donated window, not the host's own memory.  It issues no disk I/O, the reason the
+     * other device workers have native stacks (host_thread.c lkl_host_device_thread_create). */
+    t = dev_ops->thread_create(gpu_worker, g);
     if (t == 0) {
         __atomic_sub_fetch(&g->nidle, 1, __ATOMIC_SEQ_CST);
         return 0;
