@@ -1768,10 +1768,19 @@ ctx_busy(const struct gpu_ctx *c)
     return vt_fixed_active(&c->c) || c->vs.hold_res != 0 || c->vs.stage != VS_STAGE_NONE;
 }
 
+/* Jobs that arrived earlier than a new one may be parked behind a context: one is busy, or a job is inside a call that gave the device away (gpu_hold). */
 static u32
 gpu_vs_busy(struct gpu_dev *g)
 {
-    return __atomic_load_n(&g->vs_pending, __ATOMIC_ACQUIRE) | g->vs_held | g->vs_staged;
+    return __atomic_load_n(&g->vs_pending, __ATOMIC_ACQUIRE) | g->vs_held | g->vs_staged | (g->holds != NULL);
+}
+
+/* The context's queue counts for the jobs that come later: it is busy, or jobs wait in the queue.  (A context that is not busy with jobs in its queue is between two steps of the transaction they wait for,
+ * in a call that gave the device away: its end replays them, ctx_reply_resumed.) */
+static int
+ctx_queued(const struct gpu_ctx *c)
+{
+    return ctx_busy(c) || c->dq_head != NULL;
 }
 
 static void
@@ -2710,8 +2719,7 @@ ctx_replay_deferred(struct gpu_dev *g, struct gpu_ctx *c)
     retire_resume(g);
 }
 
-/* The queue that holds an earlier job of context `id` (a parked job waits in its own context's queue or in a PEER's: handle_job), NULL when none of its jobs is parked.  Only a queue whose owner still has a status
- * pending counts: that status is what replays it. */
+/* The queue that holds an earlier job of context `id` (a parked job waits in its own context's queue or in a PEER's: handle_job), NULL when none of its jobs is parked. */
 static struct gpu_ctx *
 ctx_parked_queue(struct gpu_dev *g, const struct gpu_job *j)
 {
@@ -2721,7 +2729,7 @@ ctx_parked_queue(struct gpu_dev *g, const struct gpu_job *j)
         struct gpu_ctx *q = &g->ctx[i];
         struct gpu_job *dj;
 
-        if (q->state != GC_LIVE || !ctx_busy(q))
+        if (q->state != GC_LIVE)
             continue;
         for (dj = q->dq_head; dj != NULL && dj->order < j->order; dj = dj->next)
             if (dj->hdr.ctx_id == j->hdr.ctx_id)
@@ -2865,6 +2873,8 @@ ctx_unref_flush(struct gpu_dev *g, struct gpu_ctx *c)
     dev_free(ids);
     if (c->state == GC_LIVE && (e != 0 || watch_arm(g, c) != 0))
         ctx_lose(g, c, GL_BLOB);
+    else if (h.yielded)
+        gpu_ctx_resumed(g, c);                          /* a fence wait that found the wire taken */
 }
 
 /* A message without an answer (RESOURCE_UNREF, CONTEXT_CLOSING) from inside other work: it goes out from the worker loop, or before the context's next job. */
@@ -3210,7 +3220,7 @@ lifetime_dependency(struct gpu_dev *g, const struct gpu_job *j)
         struct gpu_ctx *q = &g->ctx[i];
         const struct gpu_job *dj;
 
-        if (q->state != GC_LIVE || !ctx_busy(q))                 /* a proof frame in flight counts: the jobs deferred behind it precede a later lifetime change */
+        if (q->state != GC_LIVE || !ctx_queued(q))               /* a proof frame in flight counts: the jobs deferred behind it precede a later lifetime change */
             continue;
         if (q->vs.job != NULL && q->vs.job->order < j->order &&
             (all || (x != NULL ? q == x : res_has_import(r, i) || (r->kind == GRK_BLOB && r->ctx_slot == i))))
@@ -3251,8 +3261,6 @@ parked_lifetime_dependency(struct gpu_dev *g, const struct gpu_job *j)
         struct gpu_ctx *q = &g->ctx[i];
         const struct gpu_job *dj;
 
-        if (!ctx_busy(q))
-            continue;
         for (dj = q->dq_head; dj != NULL && dj->order < j->order; dj = dj->next) {
             struct gpu_res *r;
             u32 barrier;
@@ -5140,7 +5148,7 @@ flush_hold_ctx(struct gpu_dev *g, struct gpu_job *j)
         struct gpu_job *dj;
         u64 attaching[GPU_CTX_TABLE / 64u] = {0};
 
-        if (q->state != GC_LIVE || !ctx_busy(q))
+        if (q->state != GC_LIVE || !ctx_queued(q))
             continue;
         if (q->vs.job != NULL && res_has_import(r, slot))
             return q;
@@ -5426,20 +5434,21 @@ gpu_hold_blocks(struct gpu_dev *g, const struct gpu_job *j)
     const struct gpu_job *q;
 
     for (h = g->holds; h != NULL; h = h->next) {
+        const struct gpu_ctx *hc = h->c != NULL ? h->c : h->ctx_id != 0 ? ctx_find(g, h->ctx_id) : NULL;    /* the context whose job is inside, whatever connection it uses */
         u32 hs;
 
         if ((cid != 0 && cid == h->ctx_id) || (rid != 0 && rid == h->rid) || (h->anchor && anchor) || (h->sc && scanout_job(type)) || (h->mem && mem_job(type)) ||
             (h->limits && (type == VGPU_CMD_CTX_CREATE || type == VGPU_CMD_GET_CAPSET || type == VGPU_CMD_GET_CAPSET_INFO)))
             return 1;
-        if (h->c == NULL)
+        if (hc == NULL)
             continue;
-        hs = ctx_slot(g, h->c);
-        if (r != NULL && r->kind == GRK_BLOB && r->ctx_slot == hs && r->ctx_gen == h->c->gen)
+        hs = ctx_slot(g, hc);
+        if (h->c != NULL && r != NULL && r->kind == GRK_BLOB && r->ctx_slot == hs && r->ctx_gen == hc->gen)
             return 1;                               /* the request goes out on the held connection */
         if (r != NULL && writes && res_has_import(r, hs))
             return 1;
         /* as in handle_job: a job of a context that shares a resource with a stream that is not out yet */
-        if (pc != NULL && pc != h->c && pc->capset_id != GPU_CAPSET_ID && h->c->capset_id != GPU_CAPSET_ID && (pc->share[hs / 64u] >> (hs % 64u) & 1u))
+        if (pc != NULL && pc != hc && pc->capset_id != GPU_CAPSET_ID && hc->capset_id != GPU_CAPSET_ID && (pc->share[hs / 64u] >> (hs % 64u) & 1u))
             return 1;
     }
     for (q = g->hq_head; q != NULL && q->order < j->order; q = q->next) {
