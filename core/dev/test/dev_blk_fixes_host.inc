@@ -131,6 +131,34 @@ static void t_fx_stuck_reads_age(void)
     dev_blk_file_test_no_cap = 1;
 }
 
+/* Wired console memory no longer cuts the disk to one read at a time. */
+static void t_fx_no_wired_levels(void)
+{
+    extern unsigned dev_blk_file_test_wired __attribute__((weak));
+    struct drv d;
+    void *p[6];
+
+    dev_blk_file_test_no_cap = 0;
+    if (&dev_blk_file_test_wired != NULL)
+        dev_blk_file_test_wired = (1700u << 20) >> 14;          /* 1700 MiB of the console's pool wired */
+    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
+    fx_read_now(&d, 15 * 128, 4096);
+    const unsigned used = fx_used(&d);
+
+    atomic_store(&g_host_reads_peak, 0);
+    atomic_store(&g_read_gate_off, -2);
+    for (int i = 0; i < 6; i++)
+        (void)fx_req(&d, 0, (uint64_t)i * 2 * 128, 4096, &p[i]);
+    usleep(30000);
+    CHECK(atomic_load(&g_host_reads_peak) >= 5);
+    atomic_store(&g_read_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, used + 6, 5000));
+    end();
+    if (&dev_blk_file_test_wired != NULL)
+        dev_blk_file_test_wired = 0;
+    dev_blk_file_test_no_cap = 1;
+}
+
 /* A disk whose reads are all stuck does not hold up the first read of another, even before the stuck ones age. */
 static void t_fx_disk_read_reserve(void)
 {

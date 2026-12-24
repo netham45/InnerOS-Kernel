@@ -3750,6 +3750,7 @@ int main(void)
     t_read_cache();
     t_cache_join();
     t_fx_stuck_reads_age();
+    t_fx_no_wired_levels();
     t_fx_disk_read_reserve();
     t_fx_write_class_reserve();
     t_fx_read_ahead_once();
