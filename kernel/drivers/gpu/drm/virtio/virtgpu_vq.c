@@ -728,6 +728,57 @@ void virtio_gpu_cmd_create_resource(struct virtio_gpu_device *vgdev,
 	bo->created = true;
 }
 
+/*
+ * The device answers the UNREF of an object with a backing only once the renderer can no longer reach that memory.  At most this many use
+ * the ring meanwhile, however long that takes; the others wait here, unsent.  Otherwise they fill the 128 commands the ring holds, and the
+ * desktop waits for a slot with its next command.  (Guest-page storage is not counted: its UNREF is answered at once.)
+ */
+#define VIRTIO_GPU_UNREFS_SENT 64
+
+static DEFINE_SPINLOCK(virtio_gpu_unref_lock);
+static LIST_HEAD(virtio_gpu_unrefs);		/* vbufs not sent yet, oldest first */
+static unsigned int virtio_gpu_unrefs_sent;	/* sent and not answered */
+
+static void virtio_gpu_unref_send(struct virtio_gpu_vbuffer *vbuf)
+{
+	struct virtio_gpu_object *bo = vbuf->resp_cb_data;
+	struct virtio_gpu_device *vgdev = bo->base.base.dev->dev_private;
+
+	if (virtio_gpu_queue_ctrl_buffer(vgdev, vbuf) < 0) {
+		spin_lock(&virtio_gpu_unref_lock);
+		virtio_gpu_unrefs_sent--;
+		spin_unlock(&virtio_gpu_unref_lock);
+		virtio_gpu_cleanup_object(bo);
+	}
+}
+
+/* On a worker of its own: sending may wait for ring space, which the worker that handles the answers makes. */
+static void virtio_gpu_unref_work(struct work_struct *work)
+{
+	for (;;) {
+		struct virtio_gpu_vbuffer *vbuf = NULL;
+		struct virtio_gpu_object *bo;
+		struct virtio_gpu_device *vgdev;
+
+		spin_lock(&virtio_gpu_unref_lock);
+		if (virtio_gpu_unrefs_sent < VIRTIO_GPU_UNREFS_SENT) {
+			vbuf = list_first_entry_or_null(&virtio_gpu_unrefs, struct virtio_gpu_vbuffer, list);
+			if (vbuf) {
+				list_del(&vbuf->list);
+				virtio_gpu_unrefs_sent++;
+			}
+		}
+		spin_unlock(&virtio_gpu_unref_lock);
+		if (!vbuf)
+			return;
+		bo = vbuf->resp_cb_data;
+		vgdev = bo->base.base.dev->dev_private;
+		virtio_gpu_unref_send(vbuf);
+		virtio_gpu_notify(vgdev);
+	}
+}
+static DECLARE_WORK(virtio_gpu_unref_worker, virtio_gpu_unref_work);
+
 static void virtio_gpu_cmd_unref_cb(struct virtio_gpu_device *vgdev,
 				    struct virtio_gpu_vbuffer *vbuf)
 {
@@ -736,6 +787,16 @@ static void virtio_gpu_cmd_unref_cb(struct virtio_gpu_device *vgdev,
 	bo = vbuf->resp_cb_data;
 	vbuf->resp_cb_data = NULL;
 
+	if (!bo->gtt) {
+		bool more;
+
+		spin_lock(&virtio_gpu_unref_lock);
+		virtio_gpu_unrefs_sent--;
+		more = !list_empty(&virtio_gpu_unrefs);
+		spin_unlock(&virtio_gpu_unref_lock);
+		if (more)
+			queue_work(system_unbound_wq, &virtio_gpu_unref_worker);
+	}
 	/* guest-page storage, whatever the answer, waits for its proof (virtio_gpu_gtt_release) */
 	virtio_gpu_cleanup_object(bo);
 }
@@ -755,6 +816,20 @@ void virtio_gpu_cmd_unref_resource(struct virtio_gpu_device *vgdev,
 	cmd_p->resource_id = cpu_to_le32(bo->hw_res_handle);
 
 	vbuf->resp_cb_data = bo;
+	if (!bo->gtt) {
+		bool wait;
+
+		spin_lock(&virtio_gpu_unref_lock);
+		wait = virtio_gpu_unrefs_sent >= VIRTIO_GPU_UNREFS_SENT || !list_empty(&virtio_gpu_unrefs);
+		if (wait)
+			list_add_tail(&vbuf->list, &virtio_gpu_unrefs);
+		else
+			virtio_gpu_unrefs_sent++;
+		spin_unlock(&virtio_gpu_unref_lock);
+		if (!wait)
+			virtio_gpu_unref_send(vbuf);
+		return;
+	}
 	ret = virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
 	if (ret < 0)
 		virtio_gpu_cleanup_object(bo);

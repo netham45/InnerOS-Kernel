@@ -2,7 +2,7 @@
 """InnerOS memory test bed: the console's memory arrangement on kvmhost, old build against new.
 
     testbed/run.py old [--scenario s1 --scenario s2 ...]     # `git archive` of the commits in testbed/archives/*-old.rev
-    testbed/run.py new [...]                                  # the working trees of ~/lkl-freebsd and ~/ps5_wayland, now
+    testbed/run.py new [...]                                  # the working trees of ~/lkl-freebsd and ~/ps5_wayland (or $TB_FRONTEND), now
     testbed/run.py evaluate testbed/artifacts/old/s1-...      # recompute one verdict from saved evidence
     testbed/run.py down                                       # reset the slot VM
     testbed/run.py vm 'COMMAND' | guest 'COMMAND'             # a shell command in the slot VM (root) / the running guest
@@ -21,12 +21,15 @@ Scenarios (local://memory-design.md 5.1, profiling review 1.0/H0). `old` uses th
   s3  desktop GL programs lose their graphics under a filled pool (pf282 728 s: 3 GiB guest)
   acceptance  A1 GPU allocations come from guest memory with no host waits, A2 memory flows back on free,
               A3 GL renders pixel-correct (uploads, window and texture read-backs), A4 a killed process returns everything
+  modeswitch  the screen stays black after a mode change (pf295 20,532 s): a compositor that draws through one offscreen texture, as
+              KWin does with its zoom effect, changes modes while programs make, share and free many buffers
 Evidence goes to testbed/artifacts/SIDE/SCENARIO-STAMP/ (guest/, host/, verdict.json); summary.json per side.
 """
 import argparse
 import gzip
 import io
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -37,7 +40,7 @@ from pathlib import Path
 
 TESTBED = Path(__file__).resolve().parent
 ROOT = TESTBED.parent
-FRONTEND = Path.home() / 'ps5_wayland'
+FRONTEND = Path(os.environ.get('TB_FRONTEND') or Path.home() / 'ps5_wayland')
 HOST = 'kvmhost'
 KVM = '/root/testbed'
 VM_TB = '/home/builder/tb'
@@ -54,9 +57,12 @@ HOST_MIN_MIB = 736 // 2                     # compositor + display (224) and gpu
 # old: the guest donation of the console session each scenario comes from, halved (R1 26,914 s 10 GiB; R2 27,273 s 6 GiB; pf282/pf276 3 GiB;
 # BL4 6 GiB; pf286 6 GiB); acceptance runs the no-split sizing on both sides.
 OLD_GUEST_MIB = {'s1': 5120, 's2': 3072, 's3': 1536, 'r3': 1536, 'r4': 1536, 'r5': 3072, 'r6': 3072, 'r7': 3072, 'r8': 3072, 'oom': 3072, 'zink': 3072,
-                 'readback': 3072, 'killwait': 3072, 'acceptance': POOL_TOTAL_MIB - HOST_MIN_MIB}
-SCENARIOS = ('s1', 's2', 's3', 'acceptance', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'oom', 'zink', 'readback', 'killwait')
-SCENARIO_SECONDS = {'r7': 600, 'oom': 900}            # longest a scenario may run before it counts as hung (default 1500 s)
+                 'readback': 3072, 'killwait': 3072, 'modeswitch': 3072, 'acceptance': POOL_TOTAL_MIB - HOST_MIN_MIB}
+SCENARIOS = ('s1', 's2', 's3', 'acceptance', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'oom', 'zink', 'readback', 'killwait', 'modeswitch')
+SCENARIO_SECONDS = {'r7': 600, 'oom': 900, 'modeswitch': 1300}            # longest a scenario may run before it counts as hung (default 1500 s)
+SCANOUT = {'modeswitch': '3840x2160'}     # the guest gets a display of this size
+# tb-modeswitch's HELD_W x HELD_H texture: the layer never lets go of it (TB_HOLD=0 in the environment: it does, like any other)
+HOLD_BYTES = {'modeswitch': 1024 * 704 * 4} if os.environ.get('TB_HOLD') != '0' else {}
 CMDLINE_EXTRA = {'r4': 'blk_bfs=1'}       # the console's disk: 64 KiB blocks through one serial stage (core/dev/dev_blk_model.inc)
 
 sys.path.insert(0, str(ROOT / 'scripts/kvm-kmod'))
@@ -215,9 +221,10 @@ def push_guest_sources():
     guest('sudo -n mkdir -p /opt/tb/src && sudo -n tar -xf - -C /opt/tb/src', input=data.getvalue())
 
 
-def boot(side, run_dir, ram, cap, image, grow=None, cmdline=''):
+def boot(side, run_dir, ram, cap, image, grow=None, cmdline='', name=''):
     log(f'boot {side}: guest {ram} MiB, host pool cap {cap} MiB{", " + cmdline if cmdline else ""}')
-    r = vm(f'TB_GPUD_KTRACE={KTRACE_GPUD} TB_CMDLINE_EXTRA={shlex.quote(cmdline)} sh {VM_TB}/testbed/vm/boot.sh {side} {run_dir} {ram} {cap} {POOL_TOTAL_MIB} {image} '
+    scanout = SCANOUT.get(name, '')
+    r = vm(f'TB_GPUD_KTRACE={KTRACE_GPUD} TB_CMDLINE_EXTRA={shlex.quote(cmdline)} TB_SCANOUT={scanout} TB_HOLD_BYTES={HOLD_BYTES.get(name, "")} sh {VM_TB}/testbed/vm/boot.sh {side} {run_dir} {ram} {cap} {POOL_TOTAL_MIB} {image} '
            f'{grow or ""}', timeout=900)
     if 'BOOT_STATUS=0' not in r.stdout:
         halt(side, run_dir)
@@ -270,7 +277,7 @@ def scenario(side, name, side_dir):
     (out / 'parameters.json').write_text(json.dumps({'side': side, 'scenario': name, 'guest_mib': ram, 'host_pool_cap_mib': cap,
                                                      'pool_total_mib': POOL_TOTAL_MIB, 'host_min_mib': HOST_MIN_MIB,
                                                      'vm_mem_mib': VM_MEM_MIB}, indent=1))
-    boot(side, run_dir, ram, cap, f'{VM_TB}/golden.ext4', cmdline=CMDLINE_EXTRA.get(name, ''))
+    boot(side, run_dir, ram, cap, f'{VM_TB}/golden.ext4', cmdline=CMDLINE_EXTRA.get(name, ''), name=name)
     if name == 'r4':
         # The VM's free memory held in its page daemon's band, as domain 0 is on the console under load.
         vm(f'daemon -f -p /var/run/tb/wire.pid {VM_TB}/{side}/layer/tb-wire {run_dir}/wire.log')
@@ -286,6 +293,11 @@ def scenario(side, name, side_dir):
               'sudo -n cc -O2 -Wall -Wextra -Werror -o /opt/tb/tb-vkchurn tb-vkchurn.c -lvulkan -lpthread -lm && '
               'sudo -n cc -O2 -Wall -Wextra -Werror -o /opt/tb/tb-diskread tb-diskread.c && '
               'sudo -n cc -O2 -Wall -Wextra -Werror -o /opt/tb/tb-glstream tb-glstream.c -lGL -lX11')
+        if name == 'modeswitch':
+            guest('dpkg -s libgbm-dev libegl-dev libgles-dev libdrm-dev >/dev/null 2>&1 || { sudo -n apt-get update && '
+                  'sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libgbm-dev libegl-dev libgles-dev '
+                  'libdrm-dev; } && cd /opt/tb/src && sudo -n cc -O2 -Wall -Wextra -Werror -I/usr/include/libdrm -o /opt/tb/tb-modeswitch '
+                  'tb-modeswitch.c -lgbm -lEGL -lGLESv2 -ldrm', timeout=1200)
         log(f'{side} {name}: running')
         game_mib = cap - 192 if side == 'old' else 16384
         command = [*GUEST_SSH, f'rm -rf ~/tb-run && TB_GAME_MIB={game_mib} bash /opt/tb/src/scenario.sh {name} ~/tb-run']
@@ -786,6 +798,30 @@ def evaluate(out):
         v['failure_shown'] = not v['passed']
         v['summary'] = (f"killed in a GPU command: reaped after {check.get('reaped_s')} s; MemFree {check.get('mem_free_kb_before')} -> "
                         f"{check.get('while_stopped')} (server stopped) -> {check.get('after')} kB" if check else 'no result')
+    elif name == 'modeswitch':
+        rows = jsonl(g / 'modeswitch.jsonl')
+        modes = [r for r in rows if r['event'] == 'mode']
+        done = next((r for r in rows if r['event'] == 'done'), None)
+        bad = [r for r in rows if r['event'] in ('failure', 'fatal')]
+        ring = out / 'host' / 'core-ring.log'
+        ring = ring.read_text(errors='replace') if ring.exists() else gzip.decompress((out / 'host' / 'core-ring.log.gz').read_bytes()).decode(errors='replace')
+        owner = [tuple(map(int, m)) for m in re.findall(r'gpu retire kind=owner n=(\d+) total=(\d+)/(\d+)', ring)]
+        waiting = {}
+        for res, ms in re.findall(r'gpu retire proof still waiting kind=3 res=(\d+) waited_ms=(\d+)', ring):
+            waiting[int(res)] = max(waiting.get(int(res), 0), int(ms))
+        held = 'never retired' in gpud_text
+        level = [r['available_mib'] for r in modes[2::2]]          # the same mode each time, after both were shown once
+        v['checks'] = {'modes': len(modes), 'black': [f"{r['n']}: {r['size']}" for r in modes if not r['lit_percent']],
+                       'slowest_mode_s': max((r['seconds'] for r in modes), default=None), 'failures': len(bad), 'first_failures': bad[:8],
+                       'core_gpu_errors': [line[-60:] for line in re.findall(r'.*gpu io_error #.*', ring)][:8],
+                       'freed_buffers': sum(n for n, _, _ in owner), 'freed_buffer_wait_ms_max': max((m for _, _, m in owner), default=None),
+                       'held_texture': held, 'pages_waited_over_5_s': waiting, 'available_mib': level, 'done': done}
+        v['passed'] = (bool(done) and not done['black'] and not done['failures'] and len(waiting) == held and not v['checks']['core_gpu_errors'] and
+                       len(level) > 2 and level[0] - level[-1] < 64)
+        v['failure_shown'] = bool(modes) and not v['passed']
+        v['summary'] = (f"{len(v['checks']['black'])} of {len(modes)} modes ended with a black screen; {len(bad)} buffers, textures or framebuffers failed; "
+                        f"{len(waiting)} freed textures waited over 5 s for their pages ({int(held)} held on purpose); free memory {level[:1]} -> {level[-1:]} MiB" if modes else
+                        f'no mode shown: {bad[:1]}')
     elif name == 'readback':
         gl = gl_results(g, 'a')
         winlat_done = next((r for r in jsonl(g / 'winlat-control.jsonl') if r['event'] == 'done'), None)

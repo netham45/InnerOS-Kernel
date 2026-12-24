@@ -75,7 +75,7 @@ with socket.socket(socket.AF_UNIX) as sock:
                 raise RuntimeError(f'gpud refused VirGL capset {capset}: {reply[:1]}, {size} bytes')
             previous = size
             print(f'gpud preflight: VirGL capset {capset} = {size} bytes')
-        if request(15, 0x10A5) != (1, 1):  # GET_PARAM: retirement proof required by the core.
+        if request(15, 0x10A5) != (1, 3):  # GET_PARAM: retirement proof required by the core.
             raise RuntimeError('gpud refused VirGL retirement proof')
 '''
 

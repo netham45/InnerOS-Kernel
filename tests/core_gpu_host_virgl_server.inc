@@ -13,7 +13,7 @@ struct srv_virgl_res {
     u32 runs_total, runs_have;
 };
 static struct srv_virgl_res srv_virgl_res[SRV_VIRGL_MAX];
-static void srv_guest_storage_gone_locked(u64 bytes);
+static void srv_guest_storage_gone_locked(u32 id, u64 bytes);
 static void srv_guest_res_gone_locked(u32 id);
 static long long srv_pa_off(u64 pa, u32 len);
 
@@ -55,7 +55,7 @@ static void srv_virgl_unref_locked(u32 id)
     struct srv_virgl_res *r = srv_virgl_find_locked(id);
 
     if (r && r->refs && --r->refs == 0) {
-        srv_guest_storage_gone_locked(r->storage);
+        srv_guest_storage_gone_locked(id, r->storage);
         srv_virgl_backing_bytes -= r->backing_bytes;
         free(r->staging);
         free(r->runs);

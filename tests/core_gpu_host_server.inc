@@ -465,7 +465,7 @@ static void *srv_conn_main(void *arg)
                         r[1] = 1;
                     } else if (p[0] == 0x10A5 && !__atomic_load_n(&S.retire_missing, __ATOMIC_RELAXED)) {
                         r[0] = 1;
-                        r[1] = 2;
+                        r[1] = 3;
                     } else {
                         r[0] = p[0] == 1 && __atomic_load_n(&S.timelines, __ATOMIC_RELAXED) != 0;
                         r[1] = r[0] ? __atomic_load_n(&S.timelines, __ATOMIC_RELAXED) : 0;

@@ -33,7 +33,7 @@ env PS5WL_BUILD_ENV=1 JOBS="$(sysctl -n hw.ncpu)" python3 gpu-server/build.py ho
 test -x build/gpud/host/gpud-host
 mkdir -p "$base/layer"
 cc -O2 -g -Wall -Wextra -Werror -shared -fPIC -I/usr/local/include -o "$base/layer/libtb_pool_layer.so" \
-    "$tb/testbed/layer/tb_pool_layer.c" -lpthread
+    "$tb/testbed/layer/tb_pool_layer.c" -L/usr/local/lib -Wl,--no-as-needed -lvulkan -lpthread
 sed "s|@LIBRARY@|$base/layer/libtb_pool_layer.so|" "$tb/testbed/layer/VK_LAYER_TESTBED_pool.json.in" > "$base/layer/VK_LAYER_TESTBED_pool.json"
 cc -O2 -Wall -Wextra -Werror -o "$base/layer/tb-wire" "$tb/testbed/vm/tb-wire.c"
 echo "BUILD_OK side=$side blob_sha256=$(sha256 -q "$blob/lkl-core.bin")"

@@ -678,7 +678,7 @@ static void test_guest_blob_proof_beside_gl(void)
     proofs_wait(ids, &n, N, 5000);
     dt = (now_ns() - t0) / 1000000;
     CHECK(n == N && dt < 1000);
-    CHECK(ctrlq_outstanding() > 0);                                                     /* the GL retirements were still going on meanwhile */
+    CHECK(srv_wait_count(-1, 0x110, srv_count(-1, 0x110) + 20, 2000));                  /* the GL retirements are still going on (their detaches were answered) */
     __atomic_store_n(&S.proof_jitter, 0, __ATOMIC_SEQ_CST);
     for (i = 0; i < 800 && ctrlq_outstanding() != 0; i++)                               /* (an early answer's descriptor is reused: wait for the queue, not for each request) */
         sleep_ms(10);
@@ -732,6 +732,95 @@ static void test_guest_storage_3d(void)
     gpu_down();
     CHECK(guest_bytes() == 0);
     check_baseline("guest-storage-3d");
+}
+
+/* One texture's pages stay in use for good: every other freed texture's pages come back, whatever number of them, and nothing holds a control-queue slot. */
+static void test_guest_storage_held(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    struct ment e;
+    u32 ids[4], n = 0;
+    u8 *buf;
+
+    gc.flags = LKL_GPU_F_VIRGL;
+    srv_reset();
+    __atomic_store_n(&gpu_staging, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.fence_auto, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(c_ctx_create(31, 2) == VR_OK);
+    buf = ram_alloc(2 * 65536, GUEST_UNIT);
+    e.len = 65536;
+    e.pad = 0;
+    GSET(pages_hold, 0x7001);
+    e.addr = (u64)(unsigned long)buf;
+    CHECK(c_storage_3d(0x7001, 100, 100, &e, 1) == VR_OK);
+    CHECK(c_res(VC_ATTACH, 31, 0x7001) == VR_OK && c_res(VC_DETACH, 31, 0x7001) == VR_OK && c_res(VC_UNREF, 0, 0x7001) == VR_OK);
+    e.addr += 65536;
+    for (u32 i = 0; i < 150; i++) {                     /* more than the control queue has slots */
+        CHECK(c_storage_3d(0x7100 + i, 100, 100, &e, 1) == VR_OK);
+        CHECK(c_res(VC_ATTACH, 31, 0x7100 + i) == VR_OK && c_res(VC_DETACH, 31, 0x7100 + i) == VR_OK && c_res(VC_UNREF, 0, 0x7100 + i) == VR_OK);
+        n = 0;
+        proofs_wait(ids, &n, 1, 3000);
+        CHECK(n == 1 && ids[0] == 0x7100 + i);
+    }
+    CHECK(guest_bytes() == 65536 && srv_mapped() == 65536);   /* only the held one's */
+    GSET(pages_hold, 0);
+    n = 0;
+    proofs_wait(ids, &n, 1, 3000);
+    CHECK(n == 1 && ids[0] == 0x7001 && guest_bytes() == 0 && srv_mapped() == 0);
+    CHECK(c_ctx_destroy(31) == VR_OK);
+    gpu_down();
+    check_baseline("guest-storage-held");
+}
+
+/* An importer whose GPU work does not end: its detaches and the UNREFs that follow are answered at once, the pages come back only after its proofs. */
+static void test_guest_storage_detach_busy(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    struct ment e;
+    u32 ids[4], n = 0;
+    u8 *buf;
+    const struct srv_log *at;
+    u32 nop = 0;
+    int conn;
+
+    gc.flags = LKL_GPU_F_VIRGL;
+    srv_reset();
+    __atomic_store_n(&gpu_staging, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.fence_auto, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(c_ctx_create(31, 2) == VR_OK && c_ctx_create(32, 2) == VR_OK);
+    buf = ram_alloc(4 * 65536, GUEST_UNIT);
+    e.len = 65536;
+    e.pad = 0;
+    for (u32 i = 0; i < 3; i++) {
+        e.addr = (u64)(unsigned long)buf + i * 65536;
+        CHECK(c_storage_3d(0x7001 + i, 100, 100, &e, 1) == VR_OK);
+        CHECK(c_res(VC_ATTACH, 31, 0x7001 + i) == VR_OK && c_res(VC_ATTACH, 32, 0x7001 + i) == VR_OK);
+    }
+    at = srv_nth(-1, 0x101, 0);
+    conn = at != NULL ? at->conn : -1;
+    srv_gpu_hold(conn);
+    CHECK(c_submit(31, 0, 0, &nop, 4) == VR_OK);
+    for (u32 i = 0; i < 3; i++)
+        CHECK(c_res(VC_DETACH, 31, 0x7001 + i) == VR_OK && c_res(VC_DETACH, 32, 0x7001 + i) == VR_OK && c_res(VC_UNREF, 0, 0x7001 + i) == VR_OK);
+    proofs_wait(ids, &n, 1, 100);
+    CHECK(n == 0 && guest_bytes() == 3 * 65536);           /* answered, not given back: the importer's work can still reach them */
+    srv_gpu_release();
+    while (n < 3) {
+        u32 before = n;
+        proofs_wait(ids, &n, n + 1, 3000);
+        if (n == before)
+            break;
+    }
+    CHECK(n == 3 && guest_bytes() == 0 && srv_mapped() == 0);
+    CHECK(c_ctx_destroy(31) == VR_OK && c_ctx_destroy(32) == VR_OK);
+    gpu_down();
+    check_baseline("guest-storage-detach-busy");
 }
 
 /* A Venus guest-page blob imported into a virgl context (KWin showing a game's swapchain): the import is forwarded without a descriptor; DETACH keeps it (only a proof may drop a GL alias); the

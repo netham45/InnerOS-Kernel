@@ -272,6 +272,11 @@ killwait)   # a process killed in a synchronous GPU command (the server stopped 
     "$tb/tb-gk-kill" "$out" --mib 256 > gk-kill.jsonl 2> gk-kill.err
     ev killwait-done "\"exit\":$?"
     ;;
+modeswitch) # the compositor changes modes while two programs make, share and free buffers (pf295: Steam's web helper and System Settings)
+    ev modeswitch
+    timeout 900 sudo -n "$tb/tb-modeswitch" --switches 20 --frames 30 --clients 2 > modeswitch.jsonl 2> modeswitch.err
+    ev modeswitch-done "\"exit\":$?"
+    ;;
 readback)   # window read-backs while another window keeps resizing over them (r3's control phase, no game): every read must be the frame just drawn
     desktop
     gl a1 16 512 75; gl a2 16 512 75

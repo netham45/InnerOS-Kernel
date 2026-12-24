@@ -79,11 +79,15 @@ static struct retiring *retiring, **retiring_tail = &retiring;
 static void *key_of(const void *handle) { return *(void *const *)handle; }
 static uint64_t page_round(uint64_t bytes) { return (bytes + 4095) & ~(uint64_t)4095; }
 
+static uint64_t hold_bytes;         /* TB_HOLD_BYTES: the first freed import of this size is never retired, as if something used it for ever */
+
 static void configure(void)
 {
     if (configured)
         return;
     configured = 1;
+    const char *hold = getenv("TB_HOLD_BYTES");
+    hold_bytes = hold ? strtoull(hold, NULL, 10) : 0;
     const char *cap = getenv("TB_POOL_CAP_MIB");
     if (cap && *cap)
         cap_bytes = strtoull(cap, NULL, 0) << 20;
@@ -386,7 +390,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL tb_AllocateMemory(VkDevice device, const V
 
 static void forget(size_t i)
 {
-    if (mems[i].pointer && ps5wl_host_pointer_retired) {
+    if (hold_bytes && mems[i].pointer && mems[i].imported == hold_bytes) {
+        fprintf(stderr, "tbpool: a freed import of %" PRIu64 " bytes is never retired\n", hold_bytes);
+        hold_bytes = 0;
+    } else if (mems[i].pointer && ps5wl_host_pointer_retired) {
         struct retiring *f = calloc(1, sizeof(*f));
         if (!f)
             abort();
