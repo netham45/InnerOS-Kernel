@@ -490,6 +490,8 @@ static void *srv_conn_main(void *arg)
                     }
                 }
                 invalid = srv_mb(MB_CAPSET_INVALID, 16);
+                if (p[0] == 4 && __atomic_load_n(&G.venus_after_limits, __ATOMIC_RELAXED) && __atomic_load_n(&G.limits_n, __ATOMIC_RELAXED) == 0)
+                    invalid = 1;
                 huge = srv_mb(MB_CAPSET_HUGE, 16);
                 pthread_mutex_lock(&S.mu);
                 words = 1 + (p[0] == 4 ? S.cap_len : p[0] == 1 ? 308u : 1408u) / 4;

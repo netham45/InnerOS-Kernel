@@ -5,6 +5,7 @@
 
 static struct {
     int missing;                                 /* GET_PARAM(0x10A7) answers [0, 0] */
+    int venus_after_limits;                      /* the PS5's gpud: GET_CAPSET(4) is valid = 0 until SET_LIMITS */
     int limits_n;                                /* SET_LIMITS received */
     u64 heap, glvram;
     u64 size_bytes;                              /* SIZE_3D answer (0: width * height * 4 rounded to 64 KiB) */

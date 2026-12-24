@@ -52,7 +52,7 @@ Config space is 40 bytes: `le32 lkl_pool_chunks_wanted` at 32, `le32 lkl_backing
 
 The server's devices allocate only from guest pages, so nothing virgl runs before the guest gave them:
 
-1. BOOT: the core connects, requires `GET_PARAM(VT_PARAM_GUEST_GPU 0x10A7) = [1,1]` (no server without guest memory: BOOT fails), reads the Venus capset, then turns that connection into the pool subscription (`POOL_SUBSCRIBE`); its first answer is in the config before the guest's driver probes.  Only the Venus capset is published.
+1. BOOT: the core connects, requires `GET_PARAM(VT_PARAM_GUEST_GPU 0x10A7) = [1,1]` (no server without guest memory: BOOT fails), reads the Venus capset if the server offers it already (the PS5's offers none before SET_LIMITS), then turns that connection into the pool subscription (`POOL_SUBSCRIBE`); its first answer is in the config before the guest's driver probes.  Only the Venus capset is published.
 2. Guest probe: POOL_GIVE chunks 0..wanted-1, then LKL_SET_LIMITS, then capsets.
 3. On SET_LIMITS the core forwards the limits and re-reads the capsets (virgl 1/2, the retire / runs / scanout probes) on its connection for server-global requests; only then are virgl and the scanout gate (0x10A4) available, and `num_capsets` becomes 3.  A lost pool subscription is re-opened on the next SET_LIMITS.
 

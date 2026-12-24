@@ -2114,9 +2114,10 @@ pool_sub_open(struct gpu_dev *g, struct vt_conn *c)
     return 0;
 }
 
-/* The server's capsets.  BOOT (refresh 0): the server must offer guest memory (VT_PARAM_GUEST_GPU), the Venus capset is cached and the pool subscription opened (its first answer is in the
- * config before the guest's driver probes).  LKL_SET_LIMITS (refresh 1): the guest has given its pool chunks and limits, so the server's devices can exist now: the Venus capset is read again
- * and, with the BOOT opt-in, the virgl capsets and the zero-copy gate (in-place backing, scanout export) run; a gate that fails refuses the SET_LIMITS. */
+/* The server's capsets.  BOOT (refresh 0): the server must offer guest memory (VT_PARAM_GUEST_GPU), the Venus capset is cached if it is offered already (the PS5's server offers none before
+ * SET_LIMITS) and the pool subscription opened (its first answer is in the config before the guest's driver probes).  LKL_SET_LIMITS (refresh 1): the guest has given its pool chunks and
+ * limits, so the server's devices can exist now: the Venus capset is read again, now mandatory, and, with the BOOT opt-in, the virgl capsets and the zero-copy gate (in-place backing, scanout
+ * export) run; a gate that fails refuses the SET_LIMITS. */
 static int
 capset_fetch(struct gpu_dev *g, int refresh)
 {
@@ -2140,8 +2141,11 @@ capset_fetch(struct gpu_dev *g, int refresh)
 #define c (*cp)
     if (e == 0)
         e = vt_probe_guest_gpu(g, &c);             /* no server without guest memory */
-    if (e == 0)
-        e = vt_get_capset(g, &c, buf, sizeof(buf), &len);
+    if (e == 0) {
+        e = vt_get_capset_id(g, &c, GPU_CAPSET_ID, buf, sizeof(buf), &len);
+        if (e == GB_ENOENT)
+            e = refresh ? GB_EPROTO : 0;           /* not offered: `len` stays 0 */
+    }
     if (e == 0 && refresh && (g->cfg.flags & LKL_GPU_F_VIRGL) != 0)
         c.probe_deadline_ms = gpu_now_ms() + GPU_VIRGL_PROBE_MS;
     for (i = 0; e == 0 && c.probe_deadline_ms != 0 && i < 2; i++) {
@@ -2219,9 +2223,12 @@ capset_fetch(struct gpu_dev *g, int refresh)
 static int
 capset_ensure(struct gpu_dev *g)
 {
+    int e;
+
     if (__atomic_load_n(&g->capset_len, __ATOMIC_ACQUIRE) != 0)
         return 0;
-    return capset_fetch(g, 0);
+    e = capset_fetch(g, 0);
+    return e == 0 && __atomic_load_n(&g->capset_len, __ATOMIC_ACQUIRE) == 0 ? GB_ENOENT : e;
 }
 
 /* ---- request handlers ------------------------------------------------------------------------------------------------------------------------------- */
@@ -5640,6 +5647,7 @@ do_open(struct gpu_dev *g)
     DEV_ATOMIC_ADD(&dev_stats.nworkers, 1);
     e = capset_fetch(g, 0);                                   /* BOOT-time capset cache and pool subscription */
     if (e != 0 && (e == GB_EPROTO || !absent_server(e) || (g->cfg.flags & LKL_GPU_F_REQUIRE_SERVER) != 0)) {
+        lkl_printf("ps5: gpu: BOOT refused: the GPU server failed the handshake, guest memory, capset or pool request (errno %d)\n", e);     /* 92 is also LKL_BOOT_ERR_SWAP: BOOT's result alone does not say which */
         g->open_err = e;
         return;
     }

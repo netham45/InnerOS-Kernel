@@ -337,7 +337,7 @@ static void test_capset_boot(void)
 
     /* (d) invalid capset answers at BOOT: the add fails */
     {
-        static const int kinds[] = { MB_CAPSET_INVALID, MB_CAPSET_HUGE, MB_WRONG_ID, MB_GARBAGE };
+        static const int kinds[] = { MB_CAPSET_HUGE, MB_WRONG_ID, MB_GARBAGE };
         unsigned k;
 
         for (k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {

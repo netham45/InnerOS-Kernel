@@ -217,6 +217,7 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "identity") == 0) RUN(test_identity);
     if (only == NULL || strcmp(only, "capset") == 0) RUN(test_capset);
     if (only == NULL || strcmp(only, "capset_boot") == 0) RUN(test_capset_boot);
+    if (only == NULL || strcmp(only, "guest_capset_after_limits") == 0) RUN(test_guest_capset_after_limits);
     if (only == NULL || strcmp(only, "contexts") == 0) RUN(test_contexts);
     if (only == NULL || strcmp(only, "quota") == 0) RUN(test_quota);
     if (only == NULL || strcmp(only, "submit") == 0) RUN(test_submit);

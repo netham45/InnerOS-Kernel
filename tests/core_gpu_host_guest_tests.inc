@@ -67,6 +67,45 @@ static void test_guest_param_required(void)
     check_baseline("guest-param-required");
 }
 
+/* The PS5's server offers Venus only once it has the guest's limits: BOOT succeeds without the capset (and publishes the pool count), SET_LIMITS makes Venus and virgl available, and a server
+ * that still offers no Venus then refuses the SET_LIMITS. */
+static void test_guest_capset_after_limits(void)
+{
+    struct { struct vh hd; u32 index, pad; } ci;
+    struct gcfg gc = GC_DEFAULT;
+    struct vreq q;
+    u32 used;
+
+    srv_reset();
+    GSET(venus_after_limits, 1);
+    GSET(pool_wanted, 2);
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(cfg_word(32) == 2 && cfg_word(12) == 1 && G.sub_conn == 1 && gs().capset_size == 0);
+    mkh(&ci.hd, VC_CAPSET_INFO, 0, 0, 0, 0);
+    ci.index = ci.pad = 0;
+    q = vg_post(&ci, sizeof(ci), NULL, 0, 64);
+    CHECK(vg_wait(&q, &used, 3000) == 0 && resp_type(&q) == VR_UNSPEC);              /* asked too early */
+    CHECK(c_set_limits(5ull << 30, 3ull << 30) == VR_OK && gs().capset_size == 44);
+    CHECK(c_ctx_create(1, 4) == VR_OK && c_ctx_destroy(1) == VR_OK);
+    gpu_down();
+    check_baseline("guest-capset-after-limits");
+
+    srv_reset();
+    GSET(venus_after_limits, 1);
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    gc.flags = LKL_GPU_F_VIRGL | LKL_GPU_F_REQUIRE_SERVER;
+    CHECK(gpu_up(&gc) == 0 && cfg_word(12) == 3);                                    /* gpu_up sends SET_LIMITS, as the guest's probe does */
+    gpu_down();
+    check_baseline("guest-capset-after-limits-virgl");
+
+    srv_reset();
+    CHECK(gpu_up(&GC_DEFAULT) == 0);
+    srv_misbehave(MB_CAPSET_INVALID, 16, 1);
+    CHECK(c_set_limits(5ull << 30, 3ull << 30) == VR_UNSPEC);
+    gpu_down();
+    check_baseline("guest-capset-refused-at-limits");
+}
+
 /* The ids the guest learns through LKL_PROOFS (event 1 << 10) within `ms`, appended to ids[*n]. */
 static void proofs_wait(u32 *ids, u32 *n, u32 want, int ms)
 {
