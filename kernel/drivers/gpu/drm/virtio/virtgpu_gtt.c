@@ -7,7 +7,7 @@
  * - Venus guest-page blobs: RESOURCE_CREATE_BLOB (HOST3D) with entries.  Only clients that read use_guest_vram from the Venus capset get a Venus context.
  *   The CPU view is the same pages, mapped write-back through the shmem helpers.
  * - virgl textures and buffers of 64 KiB or more: LKL_SIZE_3D (cached per shape), then LKL_CREATE_3D_STORAGE with the pages.  Screen-sized scanout or
- *   shared window buffers get one physically contiguous piece, 2 MiB aligned and sized, when one can be had.
+ *   shared window buffers get one physically contiguous piece, 2 MiB aligned and sized, when one can be had (virtgpu_contig.c).
  * - Pool chunks of 64 MiB the device asks for in config space (its driver-internal arena), and the CPU backing of shared window textures on first use.
  *
  * Pages come from Linux only as whole 2 MiB blocks of the movable zone; a buffer takes whole blocks, and its tail (and every buffer under 2 MiB) is cut from
@@ -42,6 +42,7 @@
 #include <linux/xarray.h>
 #include <asm/virtgpu_export.h>
 
+#include "virtgpu_contig.h"
 #include "virtgpu_drv.h"
 #include "virtgpu_gtt_policy.h"
 
@@ -53,10 +54,8 @@
 static_assert(VGTT_BUDDY_UNITS == VGTT_BLOCK / VGTT_UNIT);
 #define VGTT_READY_BLOCKS	32				/* each stock: 64 MiB of cleared 2 MiB blocks */
 #define VGTT_REFILL_BATCH	8				/* blocks per refill run */
-#define VGTT_SCREEN_PIECES	4				/* screen-sized contiguous pieces kept from driver start */
 #define VGTT_GAME_STOCK_ROOM	(128ULL << 20)			/* the games' stock is not refilled while the game heap has less room */
 #define VGTT_OOM_HOLD		(5 * HZ)			/* the OOM killer waits this long for a killed process's GPU pages */
-#define VGTT_CONTIG_TRIES	4				/* positions a contiguous search migrates at most */
 #define VGTT_BLOCK_PATIENCE	(2 * HZ)			/* a buffer reclaims for its blocks while it got one within this long ... */
 #define VGTT_BLOCK_DEADLINE	(15 * HZ)			/* ... and for this long in all; then it takes only what is free */
 #define VGTT_PENDING_YOUNG	(3 * HZ)			/* a freed buffer is "about to come back" this long */
@@ -64,7 +63,7 @@ static_assert(VGTT_BUDDY_UNITS == VGTT_BLOCK / VGTT_UNIT);
 #define VGTT_OOM_WAIT		HZ				/* longest the OOM killer waits for it */
 #define VGTT_RETRY_MIN		(HZ / 10)			/* failed refill / pool give: retry after this, doubling ... */
 #define VGTT_RETRY_MAX		(2 * HZ)			/* ... up to this, and at once when GPU memory is freed */
-#define VGTT_SCREEN_RETRY_MAX	(30 * HZ)			/* a screen piece search that migrated in vain: not again before this */
+#define VGTT_SCREEN_RETRY_MAX	(30 * HZ)			/* no position left for a screen piece: not searched again before this */
 #define VGTT_POOL_CHUNK		(64ULL << 20)			/* LKL_GPU_POOL_CHUNK */
 #define VGTT_POOL_ID		0x80000000u			/* LKL_PROOFS id of pool chunk i: VGTT_POOL_ID | i */
 #define VGTT_PROOF_IDS		64
@@ -122,11 +121,6 @@ struct vgtt_size {
 	struct vgtt_shape shape;
 	u64 bytes;
 	u32 alignment;
-};
-
-struct vgtt_screen {
-	struct list_head node;
-	unsigned long pfn, npages;
 };
 
 /* How long a buffer may reclaim for its blocks: while it got one within VGTT_BLOCK_PATIENCE, at most VGTT_BLOCK_DEADLINE in all. */
@@ -195,19 +189,12 @@ static struct {
 	spinlock_t sub_lock;
 	struct rb_root_cached runs[VGTT_BUDDY_ORDERS - 1];	/* shared blocks with a free run of order o, lowest address first */
 
-	spinlock_t ready_lock;		/* the stocks and the screen pieces */
+	spinlock_t ready_lock;		/* the stocks */
 	struct list_head ready[2];	/* cleared 2 MiB blocks by page->lru: [0] desktop, [1] game */
 	unsigned int nready[2];
-	struct list_head screens;
-	unsigned int nscreens;
-	unsigned long screen_pages;	/* the size the screen pieces were cut for */
-	unsigned long screen_retry_at, screen_delay;	/* a failed search for a screen piece is not repeated before then */
+	unsigned long screen_retry_at, screen_delay;	/* with no position left for a screen piece, none is searched before then */
 	struct delayed_work refill_work;
 	unsigned long refill_delay;
-
-	struct zone *movable;
-	unsigned long mz_start, mz_slots;
-	unsigned long *mz_gpu;		/* 2 MiB slots of the movable zone holding GPU pages: a contiguous search skips them */
 
 	struct mutex pool_lock;
 	struct virtio_gpu_gtt **chunks;	/* chunks[i]: index i held (or pended) */
@@ -377,22 +364,6 @@ static void vgtt_uncharge(enum vgtt_class cls, u64 bytes, u32 pieces)
 
 /* ---- blocks from Linux ---- */
 
-static void vgtt_mark(unsigned long pfn, unsigned long npages, bool gpu)
-{
-	unsigned long s, e;
-
-	if (!vgtt.mz_gpu || pfn < vgtt.mz_start || pfn >= vgtt.mz_start + (vgtt.mz_slots << VGTT_BLOCK_ORDER))
-		return;
-	s = (pfn - vgtt.mz_start) >> VGTT_BLOCK_ORDER;
-	e = min((pfn + npages - 1 - vgtt.mz_start) >> VGTT_BLOCK_ORDER, vgtt.mz_slots - 1);
-	for (; s <= e; s++) {
-		if (gpu)
-			set_bit(s, vgtt.mz_gpu);
-		else
-			clear_bit(s, vgtt.mz_gpu);
-	}
-}
-
 static void vgtt_kick(struct delayed_work *work)
 {
 	if (READ_ONCE(vgtt.running))
@@ -430,7 +401,7 @@ static struct page *vgtt_block_get(enum vgtt_class cls, bool zero, struct vgtt_c
 	gfp |= vgtt_clock_patient(clock) ? __GFP_RETRY_MAYFAIL : __GFP_NORETRY | __GFP_NOMEMALLOC;
 	page = alloc_pages(gfp, VGTT_BLOCK_ORDER);
 	if (page) {
-		vgtt_mark(page_to_pfn(page), VGTT_BLOCK_PAGES, true);
+		virtio_gpu_contig_mark(page_to_pfn(page), VGTT_BLOCK_PAGES, true);
 		clock->last = jiffies;
 	}
 	return page;
@@ -438,7 +409,7 @@ static struct page *vgtt_block_get(enum vgtt_class cls, bool zero, struct vgtt_c
 
 static void vgtt_block_put(struct page *page)
 {
-	vgtt_mark(page_to_pfn(page), VGTT_BLOCK_PAGES, false);
+	virtio_gpu_contig_mark(page_to_pfn(page), VGTT_BLOCK_PAGES, false);
 	__free_pages(page, VGTT_BLOCK_ORDER);
 }
 
@@ -535,60 +506,6 @@ static void vgtt_sub_free(struct vgtt_sblk *s, unsigned int first, unsigned int 
 	}
 }
 
-/*
- * One contiguous range of @n pages (a multiple of 2 MiB) in the movable zone, 2 MiB aligned.  Positions holding GPU pages are skipped without touching them;
- * at most VGTT_CONTIG_TRIES others are tried (each migrates what lives there).  The pages are not cleared.
- */
-static unsigned long vgtt_contig_search(unsigned long n)
-{
-	unsigned long pfn, end, last, slot, nslots = n >> VGTT_BLOCK_ORDER;
-	int tries = 0;
-
-	if (!vgtt.mz_gpu)
-		return 0;
-	end = vgtt.mz_start + (vgtt.mz_slots << VGTT_BLOCK_ORDER);
-	for (slot = 0; slot + nslots <= vgtt.mz_slots && tries < VGTT_CONTIG_TRIES;) {
-		last = find_next_bit(vgtt.mz_gpu, slot + nslots, slot);
-		if (last < slot + nslots) {
-			slot = last + 1;
-			continue;
-		}
-		pfn = vgtt.mz_start + (slot << VGTT_BLOCK_ORDER);
-		if (pfn < vgtt.movable->zone_start_pfn || pfn + n > end || pfn + n > zone_end_pfn(vgtt.movable)) {
-			slot++;
-			continue;
-		}
-		tries++;
-		if (!alloc_contig_range(pfn, pfn + n, MIGRATE_MOVABLE, GFP_HIGHUSER_MOVABLE | __GFP_NOWARN)) {
-			vgtt_mark(pfn, n, true);
-			return pfn;
-		}
-		slot += nslots;
-		cond_resched();
-	}
-	return 0;
-}
-
-static void vgtt_contig_put(unsigned long pfn, unsigned long npages)
-{
-	struct vgtt_screen *sc = NULL;
-
-	spin_lock(&vgtt.ready_lock);
-	if (vgtt.nscreens < VGTT_SCREEN_PIECES && npages == vgtt.screen_pages)
-		sc = kmalloc(sizeof(*sc), GFP_ATOMIC);
-	if (sc) {
-		sc->pfn = pfn;
-		sc->npages = npages;
-		list_add(&sc->node, &vgtt.screens);
-		vgtt.nscreens++;
-	}
-	spin_unlock(&vgtt.ready_lock);
-	if (sc)
-		return;
-	vgtt_mark(pfn, npages, false);
-	free_contig_range(pfn, npages);
-}
-
 /* ---- storage ---- */
 
 static void vgtt_free_blocks(struct virtio_gpu_gtt *g)
@@ -603,7 +520,7 @@ static void vgtt_free_blocks(struct virtio_gpu_gtt *g)
 		else if (b->kind == VGTT_SUB)
 			vgtt_sub_free(b->sblk, (b->pfn - b->sblk->pfn) / VGTT_UNIT_PAGES, ilog2(b->npages / VGTT_UNIT_PAGES));
 		else
-			vgtt_contig_put(b->pfn, b->npages);
+			virtio_gpu_contig_put(b->pfn, b->npages);
 	}
 	g->nblks = 0;
 	g->filled = 0;
@@ -620,30 +537,14 @@ static void vgtt_blk_add(struct virtio_gpu_gtt *g, unsigned long pfn, unsigned l
 	g->filled += npages << PAGE_SHIFT;
 }
 
-/* One contiguous piece for a screen buffer: a kept screen piece of exactly this size, else a search. */
-static bool vgtt_alloc_contig(struct virtio_gpu_gtt *g)
+/* One contiguous piece for a screen buffer. */
+static bool vgtt_alloc_contig(struct virtio_gpu_gtt *g, bool scanout)
 {
-	unsigned long n = g->bytes >> PAGE_SHIFT, pfn = 0;
-	struct vgtt_screen *sc, *found = NULL;
+	unsigned long n = g->bytes >> PAGE_SHIFT, pfn = virtio_gpu_contig_get(n, scanout);
 
-	spin_lock(&vgtt.ready_lock);
-	list_for_each_entry(sc, &vgtt.screens, node)
-		if (sc->npages == n) {
-			found = sc;
-			list_del(&sc->node);
-			vgtt.nscreens--;
-			break;
-		}
-	spin_unlock(&vgtt.ready_lock);
-	if (found) {
-		pfn = found->pfn;
-		kfree(found);
-		vgtt_kick(&vgtt.refill_work);
-	} else {
-		pfn = vgtt_contig_search(n);
-		if (!pfn)
-			return false;
-	}
+	vgtt_kick(&vgtt.refill_work);
+	if (!pfn)
+		return false;
 	vgtt_clear(pfn, n);
 	vgtt_blk_add(g, pfn, n, VGTT_CONTIG, NULL);
 	return true;
@@ -815,9 +716,9 @@ static int vgtt_finish(struct virtio_gpu_gtt *g)
 
 /*
  * @bytes (a multiple of 16 KiB) of cleared guest pages for class @cls.  @contig: one physically contiguous piece if one can be had (@bytes is then a multiple of
- * 2 MiB), the usual pieces otherwise.
+ * 2 MiB), the usual pieces otherwise; @scanout: of a buffer made to be shown.
  */
-static int vgtt_alloc(u64 bytes, enum vgtt_class cls, bool contig, struct virtio_gpu_gtt **out)
+static int vgtt_alloc(u64 bytes, enum vgtt_class cls, bool contig, bool scanout, struct virtio_gpu_gtt **out)
 {
 	struct virtio_gpu_gtt *g;
 	int ret;
@@ -825,7 +726,7 @@ static int vgtt_alloc(u64 bytes, enum vgtt_class cls, bool contig, struct virtio
 	ret = vgtt_begin(bytes, cls, &g);
 	if (ret)
 		return ret;
-	if (!contig || !vgtt_alloc_contig(g))
+	if (!contig || !vgtt_alloc_contig(g, scanout))
 		ret = vgtt_alloc_scattered(g);
 	if (!ret)
 		ret = vgtt_finish(g);
@@ -990,23 +891,44 @@ static int vgtt_oom_notify(struct notifier_block *nb, unsigned long unused, void
 
 /* ---- the stocks: cleared 2 MiB blocks for the desktop and for games, and screen-sized pieces ---- */
 
+/* The size of a buffer the display can show: 4 bytes a pixel, in the host's 64 KiB tiles of 128x128 pixels. */
 static unsigned long vgtt_screen_npages(void)
 {
 	struct virtio_gpu_device *vgdev = vgtt.vgdev;
-	u64 bytes;
+	u64 w, h;
 
 	if (!vgdev->num_scanouts)
 		return 0;
 	spin_lock(&vgdev->display_info_lock);
-	bytes = (u64)le32_to_cpu(vgdev->outputs[0].info.r.width) * le32_to_cpu(vgdev->outputs[0].info.r.height) * 4;
+	w = le32_to_cpu(vgdev->outputs[0].info.r.width);
+	h = le32_to_cpu(vgdev->outputs[0].info.r.height);
 	spin_unlock(&vgdev->display_info_lock);
-	return round_up(bytes, VGTT_BLOCK) >> PAGE_SHIFT;
+	return round_up(round_up(w, 128) * round_up(h, 128) * 4, VGTT_BLOCK) >> PAGE_SHIFT;
+}
+
+/* One step towards the kept screen pieces: true when one is missing and none came of this step (try again after a delay). */
+static bool vgtt_refill_screens(bool *more)
+{
+	int ret;
+
+	virtio_gpu_contig_keep(vgtt_screen_npages());
+	if (time_before(jiffies, vgtt.screen_retry_at))
+		return true;
+	ret = virtio_gpu_contig_refill();
+	*more = ret > 0;
+	if (ret == -ENOSPC) {
+		vgtt.screen_delay = clamp(vgtt.screen_delay * 2, (unsigned long)VGTT_RETRY_MIN, (unsigned long)VGTT_SCREEN_RETRY_MAX);
+		vgtt.screen_retry_at = jiffies + vgtt.screen_delay;
+	} else if (ret >= 0) {
+		vgtt.screen_delay = 0;
+	}
+	return ret < 0;
 }
 
 /*
- * A few blocks per run, a short pause between runs.  The desktop's stock reclaims to refill (KWin gets a window buffer while a game makes the guest swap); the
- * games' stock takes only what is free.  Screen pieces are cut while the movable zone is still empty, and kept.  A failure retries after a growing delay, and at
- * once when GPU memory is freed.
+ * A few blocks per run, a short pause between runs.  Screen pieces come first: at driver start the movable zone is still empty.  The desktop's stock reclaims to
+ * refill (KWin gets a window buffer while a game makes the guest swap); the games' stock takes only what is free.  A failure retries after a growing delay, and
+ * at once when GPU memory is freed.
  */
 static void vgtt_refill_work(struct work_struct *work)
 {
@@ -1015,8 +937,9 @@ static void vgtt_refill_work(struct work_struct *work)
 		GFP_HIGHUSER_MOVABLE | __GFP_COMP | __GFP_ZERO | __GFP_NOWARN | __GFP_NORETRY | __GFP_NOMEMALLOC,
 	};
 	unsigned int done = 0, stock;
-	unsigned long screen;
-	bool failed = false, more, want[2] = { true, true };
+	bool failed = false, more, screens = false, screens_failed, want[2] = { true, true };
+
+	screens_failed = vgtt_refill_screens(&screens);
 
 	/* near its limit a game takes the stock's last blocks, and none are put aside for it again */
 	spin_lock(&vgtt.lock);
@@ -1030,7 +953,7 @@ static void vgtt_refill_work(struct work_struct *work)
 				failed = true;
 				break;
 			}
-			vgtt_mark(page_to_pfn(page), VGTT_BLOCK_PAGES, true);
+			virtio_gpu_contig_mark(page_to_pfn(page), VGTT_BLOCK_PAGES, true);
 			spin_lock(&vgtt.ready_lock);
 			list_add_tail(&page->lru, &vgtt.ready[stock]);
 			vgtt.nready[stock]++;
@@ -1038,34 +961,12 @@ static void vgtt_refill_work(struct work_struct *work)
 			done++;
 		}
 
-	screen = vgtt_screen_npages();
-	if (!failed && screen && READ_ONCE(vgtt.running)) {
-		spin_lock(&vgtt.ready_lock);
-		if (screen != vgtt.screen_pages && !vgtt.nscreens)
-			vgtt.screen_pages = screen;
-		more = vgtt.screen_pages == screen && vgtt.nscreens < VGTT_SCREEN_PIECES;
-		spin_unlock(&vgtt.ready_lock);
-		if (more && time_after_eq(jiffies, vgtt.screen_retry_at)) {
-			unsigned long pfn = vgtt_contig_search(screen);
-
-			if (pfn) {
-				vgtt_contig_put(pfn, screen);
-				vgtt.screen_delay = 0;
-			} else {
-				vgtt.screen_delay = clamp(vgtt.screen_delay * 2, (unsigned long)VGTT_RETRY_MIN, (unsigned long)VGTT_SCREEN_RETRY_MAX);
-				vgtt.screen_retry_at = jiffies + vgtt.screen_delay;
-				failed = true;
-			}
-		}
-	}
-
 	if (!READ_ONCE(vgtt.running))
 		return;
 	spin_lock(&vgtt.ready_lock);
-	more = vgtt.nready[0] < VGTT_READY_BLOCKS || (want[1] && vgtt.nready[1] < VGTT_READY_BLOCKS) ||
-	       (screen && vgtt.screen_pages == screen && vgtt.nscreens < VGTT_SCREEN_PIECES);
+	more = screens || vgtt.nready[0] < VGTT_READY_BLOCKS || (want[1] && vgtt.nready[1] < VGTT_READY_BLOCKS);
 	spin_unlock(&vgtt.ready_lock);
-	if (failed) {
+	if (failed || (screens_failed && !more)) {
 		vgtt.refill_delay = clamp(vgtt.refill_delay * 2, (unsigned long)VGTT_RETRY_MIN, (unsigned long)VGTT_RETRY_MAX);
 		queue_delayed_work(system_unbound_wq, &vgtt.refill_work, vgtt.refill_delay);
 	} else {
@@ -1116,7 +1017,7 @@ int virtio_gpu_gtt_blob_create(struct virtio_gpu_device *vgdev, struct virtio_gp
 	if (params->size > vgtt.led.gpu_total)
 		return -ENOMEM;
 	size = round_up(params->size, VGTT_UNIT);
-	ret = vgtt_alloc(size, cls, false, &g);
+	ret = vgtt_alloc(size, cls, false, false, &g);
 	if (ret)
 		return ret;
 	g->cpu_view = true;
@@ -1313,7 +1214,7 @@ int virtio_gpu_gtt_storage_3d(struct virtio_gpu_device *vgdev, struct virtio_gpu
 	contig = vgtt_screen_sized(vgdev, params);
 	if (contig)
 		piece = VGTT_BLOCK;		/* VideoOut shows it in place: 2 MiB aligned and sized */
-	return vgtt_alloc(round_up(bytes, piece), params->venus ? VGTT_GAME : VGTT_DESKTOP, contig, gtt_ptr);
+	return vgtt_alloc(round_up(bytes, piece), params->venus ? VGTT_GAME : VGTT_DESKTOP, contig, params->bind & VIRGL_BIND_SCANOUT, gtt_ptr);
 }
 
 /*
@@ -1564,7 +1465,6 @@ int virtio_gpu_gtt_init(struct virtio_gpu_device *vgdev)
 	spin_lock_init(&vgtt.ready_lock);
 	INIT_LIST_HEAD(&vgtt.ready[0]);
 	INIT_LIST_HEAD(&vgtt.ready[1]);
-	INIT_LIST_HEAD(&vgtt.screens);
 	INIT_DELAYED_WORK(&vgtt.refill_work, vgtt_refill_work);
 	mutex_init(&vgtt.pool_lock);
 	INIT_DELAYED_WORK(&vgtt.pool_work, vgtt_pool_work);
@@ -1574,15 +1474,10 @@ int virtio_gpu_gtt_init(struct virtio_gpu_device *vgdev)
 	vgtt.proofs_wq = alloc_workqueue("virtio_gpu_proofs", WQ_MEM_RECLAIM | WQ_UNBOUND, 1);
 	if (!vgtt.proofs_wq)
 		return -ENOMEM;
-	vgtt.movable = mz;
 	vgtt_ledger_init(&vgtt.led, (u64)zone_managed_pages(mz) << PAGE_SHIFT);
-	if (populated_zone(mz)) {
-		vgtt.mz_start = round_down(mz->zone_start_pfn, VGTT_BLOCK_PAGES);
-		vgtt.mz_slots = DIV_ROUND_UP(zone_end_pfn(mz) - vgtt.mz_start, VGTT_BLOCK_PAGES);
-		vgtt.mz_gpu = bitmap_zalloc(vgtt.mz_slots, GFP_KERNEL);
-		if (!vgtt.mz_gpu)
-			return -ENOMEM;
-	}
+	ret = virtio_gpu_contig_init(mz);
+	if (ret)
+		return ret;
 	vgtt.max_chunks = div64_u64(vgtt.led.gpu_total, VGTT_POOL_CHUNK);
 	vgtt.chunks = kvcalloc(max(vgtt.max_chunks, 1u), sizeof(*vgtt.chunks), GFP_KERNEL);
 	if (!vgtt.chunks)
@@ -1608,7 +1503,6 @@ int virtio_gpu_gtt_init(struct virtio_gpu_device *vgdev)
 
 void virtio_gpu_gtt_fini(struct virtio_gpu_device *vgdev)
 {
-	struct vgtt_screen *sc, *tsc;
 	struct page *page, *tmp;
 	int stock;
 
@@ -1630,11 +1524,5 @@ void virtio_gpu_gtt_fini(struct virtio_gpu_device *vgdev)
 		}
 		vgtt.nready[stock] = 0;
 	}
-	list_for_each_entry_safe(sc, tsc, &vgtt.screens, node) {
-		list_del(&sc->node);
-		vgtt_mark(sc->pfn, sc->npages, false);
-		free_contig_range(sc->pfn, sc->npages);
-		kfree(sc);
-	}
-	vgtt.nscreens = 0;
+	virtio_gpu_contig_fini();
 }
