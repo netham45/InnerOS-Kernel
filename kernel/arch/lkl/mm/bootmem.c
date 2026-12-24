@@ -3,6 +3,7 @@
 #include <linux/mm.h>
 #include <linux/swap.h>
 #include <asm/host_ops.h>
+#include <asm/virtgpu_export.h>
 
 unsigned long memory_start, memory_end;
 unsigned long lkl_vmalloc_start;
@@ -77,6 +78,9 @@ void __init bootmem_init(unsigned long mem_sz)
 		if (movable->spanned_pages != 0)
 			lkl_clear_boundary = (unsigned long)__va(movable->zone_start_pfn << PAGE_SHIFT);
 	}
+#ifdef CONFIG_DRM_VIRTIO_GPU
+	virtio_gpu_contig_reserve();
+#endif
 }
 
 void __init mem_init(void)

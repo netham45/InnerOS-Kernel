@@ -2,20 +2,25 @@
 #ifndef VIRTGPU_CONTIG_H
 #define VIRTGPU_CONTIG_H
 
+#include <linux/jiffies.h>
+#include <linux/math.h>
+#include <linux/sizes.h>
 #include <linux/types.h>
 
-struct zone;
+#define VGTT_CONTIG_CHAIN	3			/* the buffers of a compositor's swapchain */
+#define VGTT_CONTIG_PIECES	(VGTT_CONTIG_CHAIN + 1)	/* CMA areas of one buffer each: one more for a change of mode */
+#define VGTT_CONTIG_WAIT	msecs_to_jiffies(50)	/* longest a buffer waits for its piece */
+#define VGTT_CONTIG_LINGER	(30 * HZ)		/* unused pieces stay ready this long: KWin takes an unconfirmed mode back after 15 s */
 
-#define VGTT_SCREEN_PIECES	4	/* pieces of the screen's buffer size kept from driver start */
-#define VGTT_SCREEN_RESERVE	3	/* of those, only for buffers made for scanout: the compositor's next swapchain */
-#define VGTT_CONTIG_TRIES	4	/* positions the thread that wants a piece migrates at most */
+/* The size of a buffer the display can show: 4 bytes a pixel, in the host's 64 KiB tiles of 128x128 pixels, in 2 MiB units. */
+static inline u64 vgtt_screen_bytes(u32 width, u32 height)
+{
+	return round_up((u64)round_up(width, 128) * round_up(height, 128) * 4, SZ_2M);
+}
 
-int virtio_gpu_contig_init(struct zone *mz);
-void virtio_gpu_contig_fini(void);
-void virtio_gpu_contig_mark(unsigned long pfn, unsigned long npages, bool gpu);	/* the 2 MiB slots of [pfn, pfn + npages) hold GPU pages, or no longer do */
-unsigned long virtio_gpu_contig_get(unsigned long npages, bool scanout);
+void virtio_gpu_contig_reserve(void);
+unsigned long virtio_gpu_contig_get(unsigned long npages);
 void virtio_gpu_contig_put(unsigned long pfn, unsigned long npages);
-void virtio_gpu_contig_keep(unsigned long npages);
-int virtio_gpu_contig_refill(void);
+void virtio_gpu_contig_fini(void);
 
 #endif

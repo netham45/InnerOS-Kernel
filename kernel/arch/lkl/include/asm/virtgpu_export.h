@@ -17,6 +17,8 @@ struct vm_area_struct;
 struct task_struct;
 
 #if IS_ENABLED(CONFIG_DRM_VIRTIO_GPU)
+/* Boot: the CMA area for the screen's buffers, at the start of the movable zone (virtgpu_contig.c). */
+void virtio_gpu_contig_reserve(void);
 bool lkl_virtgpu_dmabuf_resource(struct dma_buf *buf, u32 *hw_res_handle);
 /* The guest pages a task's process holds as GPU memory (virtgpu_gtt.c): counted in its OOM badness (mm/oom_kill.c). */
 unsigned long lkl_virtgpu_task_gpu_pages(struct task_struct *p);

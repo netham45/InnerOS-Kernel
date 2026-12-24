@@ -10,6 +10,7 @@ For guest RAM `T`:
 
 - the floor kept for programs and the kernel's own memory is `min(2560 MiB, T/2)`;
 - `gpu_total = T - floor`, at most `T - 1 GiB`.  BOOT puts exactly that into a movable zone (`movablecore=` on the guest command line, `core/entry/boot.c`, the only place it is computed); the guest driver takes the zone's managed size as its GPU total.  GPU pages come from that zone, so whole 2 MiB blocks can still be made after hours of use;
+- with a display, the zone starts with four CMA areas of one screen buffer each (`lkl_screen=WxH` from BOOT; 4 x 32 MiB at 3840x2160): ordinary movable pages use them until the compositor makes scanout buffers of the display's size, which then are one physical piece each.  GPU blocks are never placed there (`PF_MEMALLOC_NOCMA`).  A buffer whose piece is not empty within 50 ms is made of ordinary blocks and composited by the host (`drivers/gpu/drm/virtio/virtgpu_contig.c`);
 - the desktop and driver reserve is 2,592 MiB (1,600 MiB desktop GL + 992 MiB game driver internals: the server's pool chunks), or `gpu_total / 2` when `gpu_total` is less than twice that;
 - `game_heap = gpu_total - reserve`: the most one game may allocate;
 - the desktop's GL video memory is `reserve x 1600 / 2592` (1,600 MiB on the console; 903 MiB with the test bed's 5,488 MiB guest: `gpu_total` 2,928, reserve 1,464, `game_heap` 1,464).

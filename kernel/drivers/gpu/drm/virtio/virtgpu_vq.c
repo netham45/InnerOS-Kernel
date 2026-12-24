@@ -961,7 +961,6 @@ static void virtio_gpu_cmd_get_display_info_cb(struct virtio_gpu_device *vgdev,
 	vgdev->display_info_pending = false;
 	spin_unlock(&vgdev->display_info_lock);
 	wake_up(&vgdev->resp_wq);
-	virtio_gpu_gtt_display_changed(vgdev);
 
 	/*
 	 * The ctrlq dequeue work signals the flush fences of every response behind this one. drm_kms_helper_hotplug_event() takes clientlist_mutex, which

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * kernel/drivers/gpu/drm/virtio/virtgpu_contig.c in a running kernel (tests/virtgpu_contig_uml_host.py): the real page allocator, compaction and movable zone.
- * The zone (1 GiB) is fragmented the way a used guest's is: page cache with holes (shmem: it migrates), single pages that do not migrate (pinned), and 2 MiB
- * GPU blocks.
+ * kernel/drivers/gpu/drm/virtio/virtgpu_contig.c in a running kernel (tests/virtgpu_contig_uml_host.py): the real page allocator, migration and CMA.
+ * The movable zone (1 GiB, with the CMA area of a 3840x2160 display at its start) is filled the way a used guest's is: page cache with holes (shmem: it
+ * migrates), 2 MiB GPU blocks that never move, long-term pins, and pages somebody holds for a while.
  */
+#include <linux/cma.h>
 #include <linux/delay.h>
 #include <linux/file.h>
 #include <linux/gfp.h>
@@ -14,232 +15,251 @@
 #include <linux/pagemap.h>
 #include <linux/prandom.h>
 #include <linux/reboot.h>
+#include <linux/sched/mm.h>
 #include <linux/shmem_fs.h>
 #include <linux/vmalloc.h>
 
 #include "virtgpu_contig.h"
 
-#define SLOT		512UL			/* pages of 2 MiB */
-#define SCREEN		(16 * SLOT)		/* a 3840x2160 buffer: 32 MiB */
-#define CHAIN		3			/* the compositor's swapchain */
+#define SLOT		512UL				/* pages of 2 MiB */
+#define SCREEN		(16 * SLOT)			/* a 3840x2160 buffer: 32 MiB */
+#define AREA		(VGTT_CONTIG_PIECES * SCREEN)
+#define PINS		2048
 
 static int failures;
 #define CHECK(c, fmt, ...) do { if (!(c)) { failures++; pr_emerg("FAIL %d: %s: " fmt "\n", __LINE__, #c, ##__VA_ARGS__); } } while (0)
 
 static struct zone *mz;
-static unsigned long first, nwin;		/* the zone's 32 MiB windows from its first whole 2 MiB slot */
 static struct file *cache;
-static unsigned long cache_pages;
+static unsigned long cache_pages, area_pfn;
 static struct rnd_state rnd;
 
-/* The search this replaced: from the zone's start, at most four positions, no memory of the last call.  Gives back what it finds. */
-static bool first_four_positions(void)
+static bool in_area(unsigned long pfn)
 {
-	unsigned long w;
+	return pfn >= area_pfn && pfn < area_pfn + AREA;
+}
 
-	for (w = 0; w < 4 && w < nwin; w++) {
-		unsigned long pfn = first + w * SCREEN;
+static unsigned long area_in_use(void)
+{
+	return AREA - zone_page_state(mz, NR_FREE_CMA_PAGES);
+}
 
-		if (!alloc_contig_range(pfn, pfn + SCREEN, MIGRATE_MOVABLE, GFP_HIGHUSER_MOVABLE | __GFP_NOWARN)) {
-			free_contig_range(pfn, SCREEN);
-			return true;
-		}
-	}
-	return false;
+static struct page *cache_page(unsigned long index)
+{
+	struct page *page = shmem_read_mapping_page(cache->f_mapping, index);
+
+	if (!IS_ERR(page))
+		set_page_dirty(page);
+	return page;
 }
 
 static void cache_fill(unsigned long leave_free)
 {
 	while (zone_page_state(mz, NR_FREE_PAGES) > leave_free) {
-		struct page *page = shmem_read_mapping_page(cache->f_mapping, cache_pages);
+		struct page *page = cache_page(cache_pages);
 
 		if (IS_ERR(page))
 			break;
-		set_page_dirty(page);
 		put_page(page);
 		cache_pages++;
 	}
 }
 
-static void cache_punch(unsigned long holes)
-{
-	while (holes--) {
-		loff_t at = (loff_t)prandom_u32_state(&rnd) % cache_pages << PAGE_SHIFT;
-
-		shmem_truncate_range(file_inode(cache), at, at + PAGE_SIZE - 1);
-	}
-}
-
-/* Pages read again where holes were: new pages, wherever the allocator has room. */
-static void cache_touch(unsigned long n)
+/* Pages dropped at random, and as many read again: new pages, wherever the allocator has room. */
+static void cache_churn(unsigned long n)
 {
 	while (n--) {
-		struct page *page = shmem_read_mapping_page(cache->f_mapping, prandom_u32_state(&rnd) % cache_pages);
+		loff_t at = (loff_t)(prandom_u32_state(&rnd) % cache_pages) << PAGE_SHIFT;
+		struct page *page;
 
-		if (!IS_ERR(page)) {
-			set_page_dirty(page);
+		shmem_truncate_range(file_inode(cache), at, at + PAGE_SIZE - 1);
+		page = cache_page(prandom_u32_state(&rnd) % cache_pages);
+		if (!IS_ERR(page))
 			put_page(page);
-		}
 	}
-}
-
-static int refill_all(void)
-{
-	int ret, steps = 0;
-
-	while ((ret = virtio_gpu_contig_refill()) && ret != -ENOSPC && steps++ < 1000)
-		;
-	return ret;
 }
 
 static bool whole(unsigned long pfn)
 {
-	return pfn && !(pfn % SLOT) && pfn >= mz->zone_start_pfn && pfn + SCREEN <= zone_end_pfn(mz);
+	return pfn && !(pfn % SLOT) && in_area(pfn) && in_area(pfn + SCREEN - 1);
+}
+
+/* A swapchain for the display's mode: how many of its buffers are one piece; the longest wait for one. */
+static unsigned long chain_get(unsigned long *chain, u64 *worst)
+{
+	unsigned long i, n = 0;
+
+	for (i = 0; i < VGTT_CONTIG_CHAIN; i++) {
+		u64 t = ktime_get_ns();
+
+		chain[i] = virtio_gpu_contig_get(SCREEN);
+		*worst = max(*worst, ktime_get_ns() - t);
+		n += whole(chain[i]);
+	}
+	return n;
+}
+
+static void chain_put(unsigned long *chain)
+{
+	unsigned long i;
+
+	for (i = 0; i < VGTT_CONTIG_CHAIN; i++)
+		if (chain[i])
+			virtio_gpu_contig_put(chain[i], SCREEN);
+}
+
+/* As after VGTT_CONTIG_LINGER: the ready pieces are Linux's again. */
+static void expire(void)
+{
+	virtio_gpu_contig_fini();
 }
 
 static int __init contig_test(void)
 {
-	unsigned long win[6], chain[CHAIN] = { 0 }, next[CHAIN], pins[64], before, i, r, got = 0, asked = 0, npins = 0;
-	struct page *gpu[24];
-	u64 t, worst = 0;
-	int ret;
+	unsigned long chain[VGTT_CONTIG_CHAIN], extra, before, i, r, got, asked, stray = 0;
+	struct page *gpu[64], **held;
+	struct folio **pins;
+	u64 worst = 0;
+	long npins = 0;
 
 	mz = &NODE_DATA(0)->node_zones[ZONE_MOVABLE];
-	first = round_up(mz->zone_start_pfn, SLOT);
-	nwin = (zone_end_pfn(mz) - first) / SCREEN;
+	area_pfn = ALIGN(mz->zone_start_pfn, CMA_MIN_ALIGNMENT_PAGES);
 	prandom_seed_state(&rnd, 1);
-	pr_emerg("movable zone %lu MiB, %lu windows\n", zone_managed_pages(mz) >> 8, nwin);
-	if (nwin < 24) {
-		pr_emerg("FAIL: no usable movable zone\n");
-		failures++;
+	pr_emerg("movable zone %lu MiB, CMA %lu MiB\n", zone_managed_pages(mz) >> 8, zone_cma_pages(mz) >> 8);
+	CHECK(vgtt_screen_bytes(3840, 2160) == SCREEN << PAGE_SHIFT && vgtt_screen_bytes(1920, 1080) == 10 << 20, "screen sizes");
+	CHECK(zone_cma_pages(mz) == AREA, "the area of a 3840x2160 display");
+	if (failures)
 		goto out;
-	}
 	lru_add_drain_all();
 	before = zone_page_state(mz, NR_FREE_PAGES);
 	cache = shmem_file_setup("contig-test", 1LL << 32, VM_NORESERVE);
-	CHECK(!IS_ERR(cache), "shmem");
+	pins = vmalloc(array_size(PINS, sizeof(*pins)));
+	held = vzalloc(array_size(VGTT_CONTIG_PIECES, sizeof(*held)));
+	CHECK(!IS_ERR(cache) && pins && held, "setup");
 
-	/* 1. driver start: the pieces are set aside */
-	CHECK(!virtio_gpu_contig_init(mz), "init");
-	virtio_gpu_contig_keep(SCREEN);
-	CHECK(refill_all() == 0, "start");
-	CHECK(before - zone_page_state(mz, NR_FREE_PAGES) >= VGTT_SCREEN_PIECES * SCREEN, "pieces kept");
+	/* 1. GPU blocks stay out of the area even when it is all that is free; ordinary pages use it */
+	{
+		unsigned int flags = memalloc_flags_save(PF_MEMALLOC_NOCMA);
+		struct page *page, *tmp;
+		LIST_HEAD(blocks);
 
-	/* 2. the lowest eight windows get a page that never moves, the rest of the zone GPU blocks and page cache with holes */
-	for (i = 0; i < nwin && npins < 8; i++) {
-		unsigned long pfn = first + i * SCREEN + 3 * SLOT + 7;
-
-		if (!alloc_contig_range(pfn, pfn + 1, MIGRATE_MOVABLE, GFP_HIGHUSER_MOVABLE | __GFP_NOWARN))
-			pins[npins++] = pfn;
+		for (r = 0; (page = alloc_pages(GFP_HIGHUSER_MOVABLE | __GFP_COMP | __GFP_NOWARN | __GFP_NORETRY, 9)); r++) {
+			stray += in_area(page_to_pfn(page));
+			list_add_tail(&page->lru, &blocks);
+		}
+		memalloc_flags_restore(flags);
+		i = 0;
+		list_for_each_entry_safe(page, tmp, &blocks, lru) {
+			list_del(&page->lru);
+			if (i < ARRAY_SIZE(gpu))
+				gpu[i++] = page;
+			else
+				__free_pages(page, 9);
+		}
+		pr_emerg("%lu GPU blocks until none was left, %lu in the area\n", r, stray);
+		CHECK(i == ARRAY_SIZE(gpu) && r * SLOT + AREA + 4096 > before, "GPU blocks did not fill the zone: %lu", r);
 	}
-	CHECK(npins == 8, "%lu pins", npins);
-	for (i = 0; i < ARRAY_SIZE(gpu); i++) {
-		gpu[i] = alloc_pages(GFP_HIGHUSER_MOVABLE | __GFP_COMP | __GFP_NOWARN, 9);
-		CHECK(gpu[i], "gpu block %lu", i);
-		if (gpu[i])
-			virtio_gpu_contig_mark(page_to_pfn(gpu[i]), SLOT, true);
-	}
-	cache_fill(8 << 8);
-	cache_punch(cache_pages / 2);
+	cache_fill(24 << 8);
 	lru_add_drain_all();
-	pr_emerg("fragmented: %lu MiB free, cache %lu MiB with holes\n", zone_page_state(mz, NR_FREE_PAGES) >> 8, cache_pages >> 8);
-	CHECK(!first_four_positions(), "the layout must defeat a search of the first four positions");
+	pr_emerg("zone full: %lu MiB free, %lu of %lu MiB of the area hold page cache\n", zone_page_state(mz, NR_FREE_PAGES) >> 8, area_in_use() >> 8, AREA >> 8);
+	CHECK(area_in_use() > AREA / 2, "Linux does not use the area: %lu pages", area_in_use());
+	{
+		unsigned int flags = memalloc_flags_save(PF_MEMALLOC_NOCMA);
 
-	/* 3. program windows as large as the screen do not take the compositor's pieces */
-	for (i = 0; i < ARRAY_SIZE(win); i++)
-		win[i] = virtio_gpu_contig_get(SCREEN, false);
-	t = ktime_get_ns();
-	for (i = 0; i < CHAIN; i++) {
-		chain[i] = virtio_gpu_contig_get(SCREEN, true);
-		CHECK(whole(chain[i]), "swapchain buffer %lu after %zu windows", i, ARRAY_SIZE(win));
-	}
-	pr_emerg("three swapchain buffers from the kept pieces in %llu us\n", (ktime_get_ns() - t) / 1000);
-	for (i = 0, r = 0; i < ARRAY_SIZE(win); i++) {
-		r += whole(win[i]);
-		if (win[i])
-			virtio_gpu_contig_put(win[i], SCREEN);
-	}
-	pr_emerg("%lu of %zu windows in one piece\n", r, ARRAY_SIZE(win));
+		shmem_truncate_range(file_inode(cache), 0, (loff_t)cache_pages / 4 * PAGE_SIZE - 1);
+		for (i = 0; i < 4096; i++) {
+			struct page *page = alloc_page(GFP_HIGHUSER_MOVABLE | __GFP_NOWARN);
 
-	/* 4. mode changes: a new swapchain before the old one is given back, page cache moving about, the worker's steps between two of them */
-	for (r = 0; r < 100; r++) {
-		for (i = 0; i < 8 && (ret = virtio_gpu_contig_refill()) && ret != -ENOSPC; i++)
-			;
-		cache_touch(2000);
-		cache_punch(2000);
-		t = ktime_get_ns();
-		for (i = 0; i < CHAIN; i++) {
-			next[i] = virtio_gpu_contig_get(SCREEN, true);
-			asked++;
-			got += whole(next[i]);
+			if (page) {
+				stray += in_area(page_to_pfn(page));
+				__free_page(page);
+			}
 		}
-		worst = max(worst, ktime_get_ns() - t);
-		for (i = 0; i < CHAIN; i++) {
-			if (chain[i])
-				virtio_gpu_contig_put(chain[i], SCREEN);
-			chain[i] = next[i];
-		}
+		memalloc_flags_restore(flags);
 	}
-	pr_emerg("mode changes: %lu of %lu buffers in one piece, slowest swapchain %llu us\n", got, asked, worst / 1000);
+	CHECK(!stray, "%lu pages that do not move in the area", stray);
+	cache_churn(cache_pages / 2);
+
+	/* 2. long-term pins (io_uring buffers, udmabuf): their pages leave the area */
+	npins = memfd_pin_folios(cache, (loff_t)cache_pages / 2 * PAGE_SIZE, ((loff_t)cache_pages / 2 + PINS) * PAGE_SIZE - 1, pins, PINS, &(pgoff_t){ 0 });
+	for (i = 0, stray = 0; npins > 0 && i < npins; i++)
+		stray += in_area(folio_pfn(pins[i]));
+	pr_emerg("%ld pages pinned for good, %lu in the area\n", npins, stray);
+	CHECK(npins == PINS && !stray, "long-term pins");
+
+	/* 3. a hundred changes to the display's mode; between two of them the pieces are Linux's and fill up again */
+	for (r = got = asked = 0; r < 100; r++) {
+		cache_churn(20000);
+		got += chain_get(chain, &worst);
+		asked += VGTT_CONTIG_CHAIN;
+		chain_put(chain);
+		if (r % 4)
+			expire();	/* every fourth change comes back while the pieces are still ready */
+	}
+	pr_emerg("mode changes: %lu of %lu buffers in one piece, longest wait %llu us\n", got, asked, worst / 1000);
 	CHECK(got == asked, "%lu of %lu", got, asked);
 
-	/* 5. every window pinned but the kept pieces, and programs ask for screen-sized windows first: the reserve alone carries the mode changes */
-	refill_all();
-	{
-		unsigned long *more = vmalloc(array_size(nwin, sizeof(*more))), nmore = 0;
+	/* 4. the piece for a mode change on top of a swapchain in use, and no fifth */
+	expire();
+	CHECK(chain_get(chain, &worst) == VGTT_CONTIG_CHAIN, "swapchain");
+	extra = virtio_gpu_contig_get(SCREEN);
+	CHECK(whole(extra), "one more buffer");
+	CHECK(!virtio_gpu_contig_get(SCREEN), "a fifth piece of four");
+	virtio_gpu_contig_put(extra, SCREEN);
+	chain_put(chain);
+	expire();
 
-		for (i = 0; i < nwin; i++) {
-			unsigned long pfn = first + i * SCREEN + 9 * SLOT + 5;
+	/* 5. pages in the area held by somebody (I/O under way): the buffer is refused in bounded time and nothing is lost */
+	cache_churn(cache_pages / 2);
+	for (i = r = 0; i < cache_pages && r < VGTT_CONTIG_PIECES; i++) {
+		struct page *page = cache_page(i);
 
-			if (!alloc_contig_range(pfn, pfn + 1, MIGRATE_MOVABLE, GFP_HIGHUSER_MOVABLE | __GFP_NOWARN))
-				more[nmore++] = pfn;
+		if (IS_ERR(page))
+			continue;
+		if (in_area(page_to_pfn(page)) && !held[(page_to_pfn(page) - area_pfn) / SCREEN]) {
+			held[(page_to_pfn(page) - area_pfn) / SCREEN] = page;
+			r++;
+		} else {
+			put_page(page);
 		}
-		for (i = 0; i < ARRAY_SIZE(win); i++)
-			win[i] = virtio_gpu_contig_get(SCREEN, false);
-		for (got = asked = r = 0; r < 20; r++) {
-			for (i = 0; i < CHAIN; i++, asked++)
-				got += whole(next[i] = virtio_gpu_contig_get(SCREEN, true));
-			for (i = 0; i < CHAIN; i++) {
-				if (chain[i])
-					virtio_gpu_contig_put(chain[i], SCREEN);
-				chain[i] = next[i];
-			}
-			virtio_gpu_contig_refill();
-		}
-		pr_emerg("pinned zone (%lu more pins): %lu of %lu buffers in one piece\n", nmore, got, asked);
-		CHECK(got == asked, "%lu of %lu", got, asked);
-		for (i = 0; i < ARRAY_SIZE(win); i++)
-			if (win[i])
-				virtio_gpu_contig_put(win[i], SCREEN);
-		for (i = 0; i < nmore; i++)
-			free_contig_range(more[i], 1);
-		vfree(more);
 	}
+	CHECK(r == VGTT_CONTIG_PIECES, "a page held in every piece: %lu", r);
+	worst = 0;
+	got = chain_get(chain, &worst);
+	pr_emerg("a held page in every piece: %lu buffers in one piece, longest wait %llu us\n", got, worst / 1000);
+	CHECK(!got && worst < 200 * NSEC_PER_MSEC, "%lu, %llu us", got, worst / 1000);
+	chain_put(chain);
+	for (i = 0; i < VGTT_CONTIG_PIECES; i++)
+		if (held[i])
+			put_page(held[i]);
+	/* the worker may still be trying pieces of the refused swapchain; soon after, all are whole again */
+	for (r = 0; (got = chain_get(chain, &worst)) != VGTT_CONTIG_CHAIN && r < 20; r++) {
+		chain_put(chain);
+		msleep(50);
+	}
+	pr_emerg("let go: whole again at try %lu\n", r + 1);
+	CHECK(got == VGTT_CONTIG_CHAIN, "after they are let go: %lu", got);
+	chain_put(chain);
 
-	/* 6. another display size drops the old pieces; everything comes back at the end */
-	virtio_gpu_contig_keep(5 * SLOT);
-	CHECK(refill_all() == 0, "new size");
-	r = virtio_gpu_contig_get(5 * SLOT, true);
-	CHECK(r, "a piece of the new size");
-	if (r)
-		virtio_gpu_contig_put(r, 5 * SLOT);
-	for (i = 0; i < CHAIN; i++)
-		if (chain[i])
-			virtio_gpu_contig_put(chain[i], SCREEN);
+	/* 6. another size drops the ready pieces; everything comes back at the end */
+	extra = virtio_gpu_contig_get(5 * SLOT);
+	CHECK(extra && in_area(extra), "a piece of another size");
+	if (extra)
+		virtio_gpu_contig_put(extra, 5 * SLOT);
+	expire();
+	if (npins > 0)
+		unpin_folios(pins, npins);
 	for (i = 0; i < ARRAY_SIZE(gpu); i++)
-		if (gpu[i]) {
-			virtio_gpu_contig_mark(page_to_pfn(gpu[i]), SLOT, false);
+		if (gpu[i])
 			__free_pages(gpu[i], 9);
-		}
-	virtio_gpu_contig_fini();
-	while (npins)
-		free_contig_range(pins[--npins], 1);
 	shmem_truncate_range(file_inode(cache), 0, -1);
 	fput(cache);
+	flush_delayed_fput();
 	lru_add_drain_all();
 	drain_all_pages(mz);
 	i = zone_page_state(mz, NR_FREE_PAGES);
 	CHECK(i + 256 >= before, "%lu pages free, %lu before", i, before);
+	CHECK(area_in_use() < 256, "%lu pages of the area still in use", area_in_use());
 out:
 	pr_emerg("DONE %d\n", failures);
 	kernel_power_off();

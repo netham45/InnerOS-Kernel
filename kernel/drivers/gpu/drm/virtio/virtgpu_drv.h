@@ -660,7 +660,6 @@ struct virtio_gpu_lkl_config {
 int virtio_gpu_gtt_init(struct virtio_gpu_device *vgdev);
 void virtio_gpu_gtt_fini(struct virtio_gpu_device *vgdev);
 void virtio_gpu_gtt_event(struct virtio_gpu_device *vgdev, u32 events);
-void virtio_gpu_gtt_display_changed(struct virtio_gpu_device *vgdev);
 void virtio_gpu_gtt_caps_asked(struct virtio_gpu_fpriv *vfpriv, u32 cap_set_id, u32 size);
 bool virtio_gpu_gtt_venus_allowed(struct virtio_gpu_fpriv *vfpriv);
 bool virtio_gpu_gtt_blob_wanted(struct virtio_gpu_device *vgdev, struct virtio_gpu_fpriv *vfpriv,

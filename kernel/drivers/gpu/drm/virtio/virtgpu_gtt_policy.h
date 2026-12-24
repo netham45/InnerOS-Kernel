@@ -10,7 +10,7 @@
 
 /*
  * What virgl contexts and the device's pool chunks are guaranteed (user decision): desktop GL measured peak 1569 MiB, kept at 1600 with its ready blocks and
- * screen pieces, plus the game's driver internals (pool chunks: gpud's game driver objects, 479 MiB measured, and the 416 MiB its host heap gave up), kept at 992.
+ * the screen's CMA area, plus the game's driver internals (pool chunks: gpud's game driver objects, 479 MiB measured, and the 416 MiB its host heap gave up), kept at 992.
  */
 #define VGTT_DESKTOP_GL		(1600ULL << 20)
 #define VGTT_RESERVE		(VGTT_DESKTOP_GL + (992ULL << 20))

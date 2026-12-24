@@ -3072,7 +3072,9 @@ struct page *rmqueue(struct zone *preferred_zone,
 {
 	struct page *page;
 
-	if (likely(pcp_allowed_order(order))) {
+	/* The movable per-CPU lists hold CMA pages too: PF_MEMALLOC_NOCMA must not take from them. */
+	if (likely(pcp_allowed_order(order) &&
+		   (!IS_ENABLED(CONFIG_CMA) || (alloc_flags & ALLOC_CMA) || migratetype != MIGRATE_MOVABLE))) {
 		page = rmqueue_pcplist(preferred_zone, zone, order,
 				       migratetype, alloc_flags);
 		if (likely(page))
@@ -3323,7 +3325,7 @@ static inline unsigned int gfp_to_alloc_flags_cma(gfp_t gfp_mask,
 						  unsigned int alloc_flags)
 {
 #ifdef CONFIG_CMA
-	if (gfp_migratetype(gfp_mask) == MIGRATE_MOVABLE)
+	if (gfp_migratetype(gfp_mask) == MIGRATE_MOVABLE && !(current->flags & PF_MEMALLOC_NOCMA))
 		alloc_flags |= ALLOC_CMA;
 #endif
 	return alloc_flags;

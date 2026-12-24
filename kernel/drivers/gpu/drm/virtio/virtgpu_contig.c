@@ -1,261 +1,247 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Physically contiguous pieces of the movable zone for screen buffers (virtgpu_gtt.c): the display shows a buffer in place only when it is one piece.
+ * Physically contiguous memory for screen buffers (virtgpu_gtt.c): the display shows a buffer in place only when it is one piece.
  *
- * VGTT_SCREEN_PIECES pieces of the display's buffer size are set aside while the zone is still empty and kept for the driver's life: a screen buffer takes one,
- * gives it back when it is freed, and a worker finds a new one meanwhile.  VGTT_SCREEN_RESERVE of them only go to buffers made for scanout: the windows of
- * programs as large as the screen would take them all, and the compositor's next set of buffers (a mode change) would find none.
+ * The pieces are CMA areas at the start of the movable zone, reserved at boot for the display the core names (lkl_screen=WxH): one swapchain of its largest
+ * mode and one more buffer.  Linux uses them for movable pages as long as no screen buffer needs them; GPU blocks, which cannot move, are allocated outside
+ * (PF_MEMALLOC_NOCMA, vgtt_block_alloc), and long-term pins leave by themselves (FOLL_LONGTERM).  Each piece is an area of its own: in a common one a single
+ * page that does not move would make cma_alloc try every 2 MiB offset around it.
  *
- * Finding a piece: every 2 MiB slot of the zone is known to hold GPU memory (it cannot move), to be free, or neither.  Of the positions without GPU memory the
- * one with the most free slots is tried, so that the least has to be migrated.  The slot whose pages did not migrate is remembered and its positions are left
- * out until nothing else is left to try, so each search goes on where the last one failed.
+ * Emptying a piece means copying up to 32 MiB elsewhere, and waiting for pages under I/O.  A worker does it: the first buffer of a swapchain makes it empty a
+ * whole swapchain's pieces, so the next buffers find theirs ready.  A buffer waits VGTT_CONTIG_WAIT at most, then it is made of ordinary GPU blocks, which the
+ * host composites.  Pieces nobody took and pieces given back stay ready for VGTT_CONTIG_LINGER (a compositor that takes a mode change back wants them again)
+ * and then return to Linux.
  */
-#include <linux/bitmap.h>
-#include <linux/gfp.h>
+#include <linux/cma.h>
+#include <linux/init.h>
+#include <linux/jiffies.h>
+#include <linux/kernel.h>
 #include <linux/list.h>
+#include <linux/memblock.h>
 #include <linux/mm.h>
 #include <linux/mmzone.h>
-#include <linux/mutex.h>
 #include <linux/pfn.h>
+#include <linux/sched/mm.h>
 #include <linux/sizes.h>
 #include <linux/spinlock.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
 
 #include "virtgpu_contig.h"
 
-#define SLOT_ORDER	(21 - PAGE_SHIFT)
-#define SLOT_PAGES	(1UL << SLOT_ORDER)
+#define PIECE_ORDER	(21 - PAGE_SHIFT)	/* 2 MiB: the alignment of a piece, and the areas' unit */
+
+static struct cma *areas[VGTT_CONTIG_PIECES] __ro_after_init;	/* one per piece; none without a display or a movable zone to put them in */
+
+static void contig_fill_work(struct work_struct *work);
+static void contig_expire_work(struct work_struct *work);
 
 static struct {
-	unsigned long start, slots;	/* the zone in 2 MiB slots; 0 slots: no movable zone, no pieces */
-	unsigned long *gpu;		/* slots holding GPU pages, and those not wholly in the zone */
-	struct mutex search;		/* one search at a time: two would fail on each other's isolated pages */
-	unsigned long *stuck;		/* @search: slots with pages that did not migrate */
-	unsigned long *free;		/* @search: scratch, the slots free at the last look */
+	spinlock_t lock;
+	struct list_head ready;		/* emptied pieces nobody uses: their first pages by page->lru */
+	unsigned int nready;
+	unsigned long npages;		/* the size of the ready pieces */
+	unsigned int todo;		/* pieces the worker still has to empty */
+	bool filling;			/* the worker is at it */
+	unsigned long expires;		/* the ready pieces go back to Linux then */
+	wait_queue_head_t wait;
+	struct work_struct fill;
+	struct delayed_work expire;
+} contig = {
+	.lock = __SPIN_LOCK_UNLOCKED(contig.lock),
+	.ready = LIST_HEAD_INIT(contig.ready),
+	.wait = __WAIT_QUEUE_HEAD_INITIALIZER(contig.wait),
+	.fill = __WORK_INITIALIZER(contig.fill, contig_fill_work),
+	.expire = __DELAYED_WORK_INITIALIZER(contig.expire, contig_expire_work, 0),
+};
 
-	spinlock_t lock;		/* the kept pieces */
-	struct list_head kept;		/* their first pages by page->lru */
-	unsigned int nkept;
-	unsigned long npages;		/* their size; 0: none wanted */
-} contig;
+static unsigned int screen_width __initdata, screen_height __initdata;
 
-void virtio_gpu_contig_mark(unsigned long pfn, unsigned long npages, bool gpu)
+static int __init contig_screen_param(char *arg)
 {
-	unsigned long s, e;
-
-	if (pfn < contig.start || pfn >= contig.start + (contig.slots << SLOT_ORDER))
-		return;
-	s = (pfn - contig.start) >> SLOT_ORDER;
-	e = min((pfn + npages - 1 - contig.start) >> SLOT_ORDER, contig.slots - 1);
-	for (; s <= e; s++) {
-		if (gpu)
-			set_bit(s, contig.gpu);
-		else
-			clear_bit(s, contig.gpu);
-	}
+	if (!arg || sscanf(arg, "%ux%u", &screen_width, &screen_height) != 2 || screen_width > 16384 || screen_height > 16384)
+		screen_width = screen_height = 0;
+	return 0;
 }
+early_param("lkl_screen", contig_screen_param);
 
-/* Is the slot inside one free block?  Read without the zone's lock: a wrong answer only makes a position look better or worse than it is. */
-static bool contig_slot_free(unsigned long slot)
+/* Called once by the architecture when the zones are laid out and before their pages are given to the page allocator. */
+void __init virtio_gpu_contig_reserve(void)
 {
-	unsigned long pfn = contig.start + (slot << SLOT_ORDER);
-	unsigned int order;
+	const struct zone *mz = &NODE_DATA(0)->node_zones[ZONE_MOVABLE];
+	phys_addr_t base = ALIGN(PFN_PHYS((phys_addr_t)mz->zone_start_pfn), CMA_MIN_ALIGNMENT_BYTES);
+	phys_addr_t size = ALIGN((phys_addr_t)vgtt_screen_bytes(screen_width, screen_height), CMA_MIN_ALIGNMENT_BYTES);
+	int i;
 
-	for (order = SLOT_ORDER; order <= MAX_PAGE_ORDER; order++) {
-		unsigned long head = round_down(pfn, 1UL << order);
-		struct page *page;
-
-		if (head < contig.start || !pfn_valid(head))
-			break;
-		page = pfn_to_page(head);
-		if (PageBuddy(page) && READ_ONCE(page_private(page)) >= order)
-			return true;
-	}
-	return false;
-}
-
-/* The position of @n slots with no GPU or stuck slot and the most free ones; contig.slots when there is none. */
-static unsigned long contig_best(unsigned long n)
-{
-	unsigned long slot, best = contig.slots;
-	long blocked = 0, nfree = 0, most = -1;
-
-	for (slot = 0; slot < contig.slots; slot++) {
-		if (!test_bit(slot, contig.gpu) && contig_slot_free(slot)) {
-			__set_bit(slot, contig.free);
-			__clear_bit(slot, contig.stuck);
-		} else {
-			__clear_bit(slot, contig.free);
-			if (test_bit(slot, contig.gpu))
-				__set_bit(slot, contig.stuck);	/* one answer for the whole pass; dropped again below */
+	if (!size || !mz->spanned_pages || base + 4 * VGTT_CONTIG_PIECES * size > PFN_PHYS((phys_addr_t)zone_end_pfn(mz)))
+		return;		/* screen buffers are then ordinary GPU blocks */
+	for (i = 0; i < VGTT_CONTIG_PIECES; i++, base += size) {
+		if (memblock_reserve(base, size))
+			return;
+		if (cma_init_reserved_mem(base, size, PIECE_ORDER, "screen", &areas[i])) {
+			memblock_phys_free(base, size);
+			areas[i] = NULL;
+			return;
 		}
 	}
-	for (slot = 0; slot < contig.slots; slot++) {
-		blocked += test_bit(slot, contig.stuck);
-		nfree += test_bit(slot, contig.free);
-		if (slot >= n) {
-			blocked -= test_bit(slot - n, contig.stuck);
-			nfree -= test_bit(slot - n, contig.free);
-		}
-		if (slot + 1 >= n && !blocked && nfree > most) {
-			most = nfree;
-			best = slot + 1 - n;
-			if (nfree == n)
-				break;
-		}
-	}
-	bitmap_andnot(contig.stuck, contig.stuck, contig.gpu, contig.slots);
-	return best;
 }
 
-/* One try at a piece of @npages: its first page, 0 when the position did not come free (*@more: others are left), not cleared. */
-static unsigned long contig_try(unsigned long npages, bool *more)
+static void contig_release(struct page *page, unsigned long npages)
 {
-	unsigned long n = npages >> SLOT_ORDER, slot, pfn = 0, s;
+	int i;
 
-	mutex_lock(&contig.search);
-	slot = contig_best(n);
-	*more = slot < contig.slots;
-	if (!*more) {
-		bitmap_zero(contig.stuck, contig.slots);	/* everything was tried: what was stuck may have moved by the next search */
-		goto out;
-	}
-	pfn = contig.start + (slot << SLOT_ORDER);
-	if (!alloc_contig_range(pfn, pfn + npages, MIGRATE_MOVABLE, GFP_HIGHUSER_MOVABLE | __GFP_NOWARN)) {
-		virtio_gpu_contig_mark(pfn, npages, true);
-		goto out;
-	}
-	pfn = 0;
-	/* pages migrate in address order: the first slot that is not free now holds the page that did not */
-	for (s = slot; s < slot + n - 1 && contig_slot_free(s); s++)
-		;
-	__set_bit(s, contig.stuck);
-out:
-	mutex_unlock(&contig.search);
-	return pfn;
+	for (i = 0; i < VGTT_CONTIG_PIECES; i++)
+		if (areas[i] && cma_release(areas[i], page, npages))
+			return;
 }
 
-static unsigned long contig_kept_take(unsigned long npages, bool scanout)
+static struct page *contig_take_locked(unsigned long npages)
 {
-	unsigned long pfn = 0;
+	struct page *page;
+
+	if (!contig.nready || contig.npages != npages)
+		return NULL;
+	page = list_first_entry(&contig.ready, struct page, lru);
+	list_del(&page->lru);
+	contig.nready--;
+	return page;
+}
+
+static struct page *contig_take(unsigned long npages)
+{
+	struct page *page;
 
 	spin_lock(&contig.lock);
-	if (npages == contig.npages && contig.nkept > (scanout ? 0 : VGTT_SCREEN_RESERVE)) {
-		struct page *page = list_first_entry(&contig.kept, struct page, lru);
+	page = contig_take_locked(npages);
+	spin_unlock(&contig.lock);
+	return page;
+}
 
-		list_del(&page->lru);
-		contig.nkept--;
-		pfn = page_to_pfn(page);
+/* The ready pieces go back to Linux. */
+static void contig_drop(void)
+{
+	struct page *page, *tmp;
+	unsigned long npages;
+	LIST_HEAD(drop);
+
+	spin_lock(&contig.lock);
+	list_splice_init(&contig.ready, &drop);
+	contig.nready = 0;
+	npages = contig.npages;
+	spin_unlock(&contig.lock);
+	list_for_each_entry_safe(page, tmp, &drop, lru)
+		contig_release(page, npages);
+}
+
+/* @page, @npages long, is ready for the next buffer of that size; false: pieces of another size are kept now. */
+static bool contig_ready(struct page *page, unsigned long npages)
+{
+	bool same;
+
+	spin_lock(&contig.lock);
+	same = contig.npages == npages;
+	if (same) {
+		list_add(&page->lru, &contig.ready);
+		contig.nready++;
+		contig.expires = jiffies + VGTT_CONTIG_LINGER;
 	}
 	spin_unlock(&contig.lock);
-	return pfn;
-}
-
-/* The first page of @npages (a multiple of 2 MiB) in one piece, 2 MiB aligned and not cleared, or 0.  @scanout: made to be shown, it may take the last pieces. */
-unsigned long virtio_gpu_contig_get(unsigned long npages, bool scanout)
-{
-	unsigned long pfn;
-	bool more = contig.slots;
-	int tries;
-
-	for (tries = 0;; tries++) {
-		pfn = contig_kept_take(npages, scanout);
-		if (pfn || !more || tries == VGTT_CONTIG_TRIES)
-			return pfn;
-		pfn = contig_try(npages, &more);
-		if (pfn)
-			return pfn;
-		cond_resched();
+	if (same) {
+		wake_up_all(&contig.wait);
+		queue_delayed_work(system_unbound_wq, &contig.expire, VGTT_CONTIG_LINGER);
 	}
+	return same;
 }
 
-static void contig_release(unsigned long pfn, unsigned long npages)
+static void contig_fill_work(struct work_struct *work)
 {
-	virtio_gpu_contig_mark(pfn, npages, false);
-	free_contig_range(pfn, npages);
+	/* what is moved out of one piece must not go into the next */
+	unsigned int flags = memalloc_flags_save(PF_MEMALLOC_NOCMA);
+	unsigned long npages;
+	struct page *page;
+	int i;
+
+	for (i = 0; i < VGTT_CONTIG_PIECES; i++) {
+		spin_lock(&contig.lock);
+		npages = contig.npages;
+		if (!contig.todo) {
+			spin_unlock(&contig.lock);
+			break;
+		}
+		spin_unlock(&contig.lock);
+
+		page = cma_alloc(areas[i], npages, PIECE_ORDER, true);
+		if (!page)
+			continue;	/* in use, or a page in it did not move */
+		spin_lock(&contig.lock);
+		contig.todo--;
+		spin_unlock(&contig.lock);
+		if (!contig_ready(page, npages))
+			contig_release(page, npages);
+	}
+	memalloc_flags_restore(flags);
+	spin_lock(&contig.lock);
+	contig.todo = 0;
+	contig.filling = false;
+	spin_unlock(&contig.lock);
+	wake_up_all(&contig.wait);
+}
+
+static void contig_expire_work(struct work_struct *work)
+{
+	long left = (long)(READ_ONCE(contig.expires) - jiffies);
+
+	if (left > 0)
+		queue_delayed_work(system_unbound_wq, &contig.expire, left);
+	else
+		contig_drop();
+}
+
+/*
+ * The first page of @npages (a multiple of 2 MiB) in one piece, 2 MiB aligned and not cleared, or 0 when none can be had soon: the areas are in use, or their
+ * pages take too long to move.
+ */
+unsigned long virtio_gpu_contig_get(unsigned long npages)
+{
+	struct page *page;
+	bool other;
+
+	if (!areas[0])
+		return 0;
+	spin_lock(&contig.lock);
+	other = contig.npages != npages && contig.nready;
+	spin_unlock(&contig.lock);
+	if (other)
+		contig_drop();
+
+	spin_lock(&contig.lock);
+	if (!contig.nready)
+		contig.npages = npages;
+	page = contig_take_locked(npages);
+	if (!page && contig.npages == npages && !contig.filling) {
+		contig.todo = VGTT_CONTIG_CHAIN;
+		contig.filling = true;
+		queue_work(system_unbound_wq, &contig.fill);
+	}
+	spin_unlock(&contig.lock);
+	if (!page) {
+		wait_event_killable_timeout(contig.wait, (page = contig_take(npages)) || !READ_ONCE(contig.filling), VGTT_CONTIG_WAIT);
+		if (!page)
+			page = contig_take(npages);	/* the worker's last piece may have come after the look and before it was seen to end */
+	}
+	return page ? page_to_pfn(page) : 0;
 }
 
 void virtio_gpu_contig_put(unsigned long pfn, unsigned long npages)
 {
-	bool keep;
-
-	spin_lock(&contig.lock);
-	keep = npages == contig.npages && contig.nkept < VGTT_SCREEN_PIECES;
-	if (keep) {
-		list_add(&pfn_to_page(pfn)->lru, &contig.kept);
-		contig.nkept++;
-	}
-	spin_unlock(&contig.lock);
-	if (!keep)
-		contig_release(pfn, npages);
+	if (!contig_ready(pfn_to_page(pfn), npages))
+		contig_release(pfn_to_page(pfn), npages);
 }
 
-/* The size of the pieces to keep, in pages (0: none).  Kept pieces of another size go back to Linux. */
-void virtio_gpu_contig_keep(unsigned long npages)
-{
-	struct page *page, *tmp;
-	unsigned long old;
-	LIST_HEAD(drop);
-
-	spin_lock(&contig.lock);
-	old = contig.npages;
-	if (old != npages) {
-		contig.npages = npages;
-		list_splice_init(&contig.kept, &drop);
-		contig.nkept = 0;
-	}
-	spin_unlock(&contig.lock);
-	list_for_each_entry_safe(page, tmp, &drop, lru)
-		contig_release(page_to_pfn(page), old);
-}
-
-/* Finds one missing piece.  0: none is missing now; 1: others are; -EBUSY: this position did not come free, try again; -ENOSPC: no position is left. */
-int virtio_gpu_contig_refill(void)
-{
-	unsigned long npages = READ_ONCE(contig.npages), pfn;
-	bool more;
-
-	if (!contig.slots || !npages || READ_ONCE(contig.nkept) >= VGTT_SCREEN_PIECES)
-		return 0;
-	pfn = contig_try(npages, &more);
-	if (!pfn)
-		return more ? -EBUSY : -ENOSPC;
-	virtio_gpu_contig_put(pfn, npages);
-	return READ_ONCE(contig.nkept) < VGTT_SCREEN_PIECES;
-}
-
-int virtio_gpu_contig_init(struct zone *mz)
-{
-	unsigned long slot, pfn;
-
-	mutex_init(&contig.search);
-	spin_lock_init(&contig.lock);
-	INIT_LIST_HEAD(&contig.kept);
-	if (!populated_zone(mz))
-		return 0;
-	contig.start = round_down(mz->zone_start_pfn, SLOT_PAGES);
-	contig.slots = DIV_ROUND_UP(zone_end_pfn(mz) - contig.start, SLOT_PAGES);
-	contig.gpu = bitmap_zalloc(contig.slots, GFP_KERNEL);
-	contig.stuck = bitmap_zalloc(contig.slots, GFP_KERNEL);
-	contig.free = bitmap_zalloc(contig.slots, GFP_KERNEL);
-	if (!contig.gpu || !contig.stuck || !contig.free) {
-		virtio_gpu_contig_fini();
-		return -ENOMEM;
-	}
-	for (slot = 0; slot < contig.slots; slot++) {
-		pfn = contig.start + (slot << SLOT_ORDER);
-		if (pfn < mz->zone_start_pfn || pfn + SLOT_PAGES > zone_end_pfn(mz))
-			__set_bit(slot, contig.gpu);
-	}
-	return 0;
-}
-
-/* Every piece that was taken is back. */
+/* No buffer is left, and none is asked for. */
 void virtio_gpu_contig_fini(void)
 {
-	virtio_gpu_contig_keep(0);
-	contig.slots = 0;
-	bitmap_free(contig.gpu);
-	bitmap_free(contig.stuck);
-	bitmap_free(contig.free);
-	contig.gpu = contig.stuck = contig.free = NULL;
+	cancel_work_sync(&contig.fill);
+	contig_drop();
+	cancel_delayed_work_sync(&contig.expire);
 }

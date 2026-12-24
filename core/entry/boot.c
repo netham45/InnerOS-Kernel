@@ -1415,6 +1415,17 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
             cmdline[n++] = 'K'; cmdline[n++] = ' ';
         }
     }
+    if (bargs.gpu_scanout_w != 0 && bargs.gpu_scanout_h != 0) {
+        /* The display's size: the guest kernel sets aside a CMA area in the movable zone for its screen buffers (virtgpu_contig.c), before any device is probed. */
+        static const char sc[] = "lkl_screen=";
+
+        lkl_copy(cmdline + n, sc, sizeof(sc) - 1);
+        n += sizeof(sc) - 1;
+        n += put_u64(cmdline + n, bargs.gpu_scanout_w);
+        cmdline[n++] = 'x';
+        n += put_u64(cmdline + n, bargs.gpu_scanout_h);
+        cmdline[n++] = ' ';
+    }
 #if LKL_TARGET_FIXED_CPU_SET
     boot_vcpus = LKL_TARGET_PS5_CPU_COUNT(bargs.flags & LKL_BOOT_F_PS5_CPUS_ALL);
 #ifdef LKL_SMP

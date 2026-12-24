@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""The virtio-gpu driver's screen pieces (virtgpu_contig.c) in a real kernel: a User-Mode Linux build of the pinned tree with the driver's own file and
-tests/virtgpu_contig_uml/test.c, whose movable zone is fragmented with page cache, pinned pages and GPU blocks.
+"""The virtio-gpu driver's screen buffers (virtgpu_contig.c) in a real kernel: a User-Mode Linux build of the pinned tree with the driver's own file, this repo's
+PF_MEMALLOC_NOCMA, and tests/virtgpu_contig_uml/test.c, whose movable zone is full of page cache, pinned pages and GPU blocks.
 
 Usage: tests/virtgpu_contig_uml_host.py --source LINUX_TREE --work DIR [--jobs N]
   LINUX_TREE  an extracted copy of the pinned upstream commit (kernel/.upstream), e.g. `git -C vendor/lkl archive <pin> | tar x -C DIR`; files are added to it.
 Exit status 0 = every check passed.  Run on kvmhost (1.5 GiB of memory, no VM).
 """
-import argparse, os, subprocess, sys
+import argparse, os, re, subprocess, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,6 +46,27 @@ def main():
         assert arch.count('\tpaging_init();\n' + copy) == 1
         (src / 'arch/um/kernel/um_arch.c').write_text(arch.replace('\tpaging_init();\n' + copy, copy + '\tparse_early_param();\n\tpaging_init();\n'))
 
+    # The allocator's side of PF_MEMALLOC_NOCMA: the lines of this repo's kernel, in place of the pinned tree's
+    for name, old, new in (
+            ('include/linux/sched.h', r'#define PF__HOLE__00010000\t0x00010000\n', r'#define PF_MEMALLOC_NOCMA\t0x00010000.*\n'),
+            ('mm/page_alloc.c', r'\tif \(gfp_migratetype\(gfp_mask\) == MIGRATE_MOVABLE\)\n(?=\t\talloc_flags \|= ALLOC_CMA;)',
+             r'\tif \(gfp_migratetype\(gfp_mask\) == MIGRATE_MOVABLE && .*\n(?=\t\talloc_flags \|= ALLOC_CMA;)'),
+            ('mm/page_alloc.c', r'\tif \(likely\(pcp_allowed_order\(order\)\)\) \{\n(?=\t\tpage = rmqueue_pcplist)',
+             r'\tif \(likely\(pcp_allowed_order\(order\) &&\n.*\n(?=\t\tpage = rmqueue_pcplist)')):
+        ours = re.findall(new, (ROOT / 'kernel' / name).read_text())
+        assert len(ours) == 1, (name, new)
+        text = (src / name).read_text()
+        if ours[0] not in text:
+            text, n = re.subn(old, lambda _: ours[0], text)
+            assert n == 1, (name, old)
+            put(src / name, text)
+    mem = (src / 'arch/um/kernel/mem.c').read_text()
+    if 'virtio_gpu_contig_reserve' not in mem:
+        zones = '\tfree_area_init(max_zone_pfn);\n'
+        assert mem.count(zones) == 1
+        mem = mem.replace(zones, zones + '\tvirtio_gpu_contig_reserve();\n').replace('void __init paging_init(void)', 'void virtio_gpu_contig_reserve(void);\nvoid __init paging_init(void)')
+        put(src / 'arch/um/kernel/mem.c', mem)
+
     put(work / 'fragment', '\n'.join(CONFIG) + '\n')
     make = ['make', '-C', str(src), f'O={out}', 'ARCH=um', f'-j{a.jobs}']
     if not (out / '.config').exists():
@@ -60,7 +81,7 @@ def main():
         sys.stderr.write(build.stderr[-4000:])
         return 1
 
-    p = subprocess.run(['timeout', '200', str(out / 'linux'), 'mem=1408M', 'movablecore=1024M', 'con=null', 'con0=null,fd:1', 'console=tty0', 'loglevel=5', 'panic=-1'],
+    p = subprocess.run(['timeout', '200', str(out / 'linux'), 'mem=1408M', 'movablecore=1024M', 'lkl_screen=3840x2160', 'con=null', 'con0=null,fd:1', 'console=tty0', 'loglevel=5', 'panic=-1'],
                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, TMPDIR=str(work)), text=True, errors='replace')
     print(p.stdout)
     bad = 'BUG' in p.stdout or 'WARNING' in p.stdout or 'FAIL' in p.stdout
