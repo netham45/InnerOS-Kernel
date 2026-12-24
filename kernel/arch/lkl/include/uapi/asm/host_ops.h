@@ -273,6 +273,7 @@ enum lkl_host_fs_operation {
 	LKL_HOST_FS_RENAME,		/* path -> path2 */
 	LKL_HOST_FS_SYMLINK,		/* path2 = link text, path = the new link */
 	LKL_HOST_FS_READLINK,		/* path -> buffer (no NUL), length in = capacity, out = link length */
+	LKL_HOST_FS_FSYNC,		/* path (a file or directory): the host makes its data and size durable */
 };
 #define LKL_HOST_FS_CAP_PRESENT	0x1
 #define LKL_HOST_FS_CAP_WRITE	0x2
@@ -319,7 +320,7 @@ struct lkl_host_fs_request {
 enum lkl_host_exec_operation {
 	LKL_HOST_EXEC_QUERY = 1,	/* result = LKL_HOST_EXEC_CAP_* (0 = the host cannot run programs) */
 	LKL_HOST_EXEC_PROBE,		/* buffer/length = the file's first bytes -> result = 1: a host program */
-	LKL_HOST_EXEC_START,		/* path, args/env -> handle */
+	LKL_HOST_EXEC_START,		/* path, args/env -> handle.  -EINPROGRESS: not all sent yet; wait and call again with that handle (result = bytes sent so far), or CLOSE it */
 	LKL_HOST_EXEC_POLL,		/* handle, timeout_ms, buffer/length = output room -> length = output bytes, stream, state, status */
 	LKL_HOST_EXEC_CLOSE,		/* handle: kill if running, free */
 	LKL_HOST_EXEC_PROBE_DYN,	/* an ELF with no PT_INTERP that is not on the host's tree: buffer/length = first bytes, needed/needed_len = DT_NEEDED names -> result = 1: a host program */

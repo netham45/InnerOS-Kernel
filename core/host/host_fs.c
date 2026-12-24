@@ -277,6 +277,10 @@ int lkl_host_fs_op(void *opaque, int op, struct lkl_host_fs_request *r)
         if (r->path2 == NULL || hf_strlen(r->path2) >= HF_PATH_MAX)
             return hf_fail(HF_L_EINVAL);
         return hf_ret(f->symlink(td, r->path2, r->path));
+    case LKL_HOST_FS_FSYNC:
+        if (f->fsync == NULL)
+            return hf_fail(HF_L_ENOSYS);
+        return hf_ret(f->fsync(td, r->path));
     case LKL_HOST_FS_READLINK: {
         lkl_u32 out = 0;
 
@@ -342,7 +346,7 @@ int lkl_host_exec_op(void *opaque, int op, struct lkl_host_exec_request *r)
         return 0;
     case LKL_HOST_EXEC_START: {
         struct lkl_hexec_start s;
-        lkl_u64 handle = 0;
+        lkl_u64 handle = r->handle, progress = 0;
 
         if (x->start == NULL)
             return -HF_L_ENOSYS;
@@ -369,7 +373,12 @@ int lkl_host_exec_op(void *opaque, int op, struct lkl_host_exec_request *r)
         s.pad = 0;
         s.image = r->path == NULL ? r->image : NULL;
         s.image_len = r->path == NULL ? r->image_len : 0;
-        e = x->start(td, &s, &handle);
+        e = x->start(td, &s, &handle, &progress);
+        if (e == 36) {                           /* EINPROGRESS */
+            r->handle = handle;
+            r->result = (lkl_u32)progress;
+            return -hf_errno(e);
+        }
         if (e) {
             ADD(st.xfailed, 1);
             return -hf_errno(e);

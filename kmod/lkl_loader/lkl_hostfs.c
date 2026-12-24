@@ -297,6 +297,18 @@ hf_readdir(void *tdp, const char *path, lkl_u64 first, void *out, lkl_u32 len, l
 	return (error);
 }
 
+static int
+hf_fsync(void *td, const char *path)
+{
+	int fd, error = hf_open_fd(td, path, O_RDONLY, 0, &fd);
+
+	if (error != 0)
+		return (error);
+	error = kern_fsync(td, fd, true);
+	(void)kern_close(td, fd);
+	return (error);
+}
+
 const struct lkl_host_fs_ops lkl_freebsd_host_fs_ops = {
 	.caps = LKL_HFS_CAP_WRITE,
 	.stat = hf_stat,
@@ -311,6 +323,7 @@ const struct lkl_host_fs_ops lkl_freebsd_host_fs_ops = {
 	.rename = hf_rename,
 	.symlink = hf_symlink,
 	.readlink = hf_readlink,
+	.fsync = hf_fsync,
 };
 
 /* ---- host programs -------------------------------------------------------------------------------------------------------------------------------------- */
@@ -366,7 +379,7 @@ hx_send_all(struct socket *so, struct thread *td, const void *p, size_t n)
 }
 
 static int
-hx_start(void *tdp, const struct lkl_hexec_start *s, lkl_u64 *handle)
+hx_start(void *tdp, const struct lkl_hexec_start *s, lkl_u64 *handle, lkl_u64 *progress __unused)
 {
 	struct thread *td = tdp;
 	struct sockaddr_un sun;

@@ -72,6 +72,8 @@ struct lkl_host_fs_ops {
     int (*symlink)(void *td, const char *target, const char *path);   /* `path` is the new link, `target` its text */
     /* The link text of `path` into buf (no NUL); *outlen = its length (<= len; len means possibly truncated). */
     int (*readlink)(void *td, const char *path, char *buf, lkl_u32 len, lkl_u32 *outlen);
+    /* The data and size of the file or directory `path` are durable when this returns. */
+    int (*fsync)(void *td, const char *path);
 };
 
 #endif /* LKL_HOST_FS_H */

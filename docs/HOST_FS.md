@@ -11,7 +11,7 @@ and the ones here (HostFs: `0x180-0x1ff`) all go through it; a platform omits wh
 
 | member | header | what |
 |---|---|---|
-| `fs` | `lkl_host_fs.h` (`struct lkl_host_fs_ops`) | the file tree: `stat readdir open read write truncate mkdir rmdir unlink rename symlink readlink` |
+| `fs` | `lkl_host_fs.h` (`struct lkl_host_fs_ops`) | the file tree: `stat readdir open read write truncate mkdir rmdir unlink rename symlink readlink fsync` |
 | `exec` | `lkl_host_exec.h` (`struct lkl_host_exec_ops`) | host programs: `probe start poll close` |
 
 * FreeBSD backend: `kmod/lkl_loader/lkl_hostfs.c`, native kernel code compiled against the running release's headers (11.4 and 14.x), reached through
@@ -49,10 +49,13 @@ Named so because User-Mode Linux already has `hostfs`.  Source: `kernel/fs/inner
 * **Modes are shown as the host has them; permissions are not enforced** here beyond read-only and the execute bit of a regular file (a file with no `x` bit cannot be executed).  The
   host enforces its own on the call (the call runs with the compositor's credentials and root, "The user's view" below).  `chmod` / `chown` are refused (`EPERM`, unless a no-op); time changes are accepted
   and not sent to the host; there are no hard links, device nodes (a host device node shows, opening it is `ENXIO`) or `statfs` sizes (they read 0).
-* Every operation is a host call; they are **path based and stateless** (the backend opens what it needs and closes it again), so no host descriptor outlives a call.  Reads use
-  the guest's page cache (`read_folio`, and `readahead` batches up to 32 pages into one host call); writes go through the page cache and are written to the host at once
-  (`write_end`; a shared mmap writes back through `writepage`).  A cached dentry is revalidated with one host `stat`, `open` refreshes the file (close-to-open), so a host change
-  shows at the next use; the cached pages of a file whose size or mtime changed are dropped.
+* Every operation is a host call; they are **path based and stateless** (the backend opens what it needs and closes it again), so no host descriptor outlives a call.  Reads and
+  writes go through the guest's page cache.  Dirty pages reach the host by normal writeback, **at the latest when the file is closed** (the last descriptor or mapping), and `fsync`
+  writes them back and then has the host make the file or directory durable.  One host transfer covers consecutive pages inside one 64 KiB aligned block (the block size of the
+  PS5's filesystem: a smaller write makes it read and rewrite a whole block).  A cached dentry is revalidated with one host `stat`, `open` refreshes the file (close-to-open), so
+  a host change shows at the next use; the cached pages of a file whose size or mtime changed are dropped.  While a write or truncate is running, or data has not reached the host
+  yet, the guest's size and mtime win over the host's.
+* A host that is momentarily busy (`EAGAIN`: the PS5's process list lock, which every call try-locks) is asked again; programs never see it.
 * Directory reads resume by entry number (the backend skips that many entries), so a directory that changes while it is read can repeat or skip an entry.
 
 ## binfmt_host
@@ -73,6 +76,9 @@ Source: `kernel/fs/innerhostfs/binfmt_host.c`; built in, registered ahead of `bi
    Anything else is `ENOEXEC` and the next handler runs: a Linux program, on the mounted tree or anywhere else, still runs as a Linux program.
    **Why `./ftpsrv-ps5.elf` crashed on pf135**: `CONFIG_INNERHOSTFS_FS=y` and `CONFIG_BINFMT_HOST=y` were in the shipped kernel (and `/proc/config.gz` of the guest confirms it), but the file lives in
    the guest's own disk, which binfmt_host skipped (it only took files on innerhostfs), and its OSABI is 0 anyway, so `binfmt_elf` mapped a PS5 PIE with Sony module imports and it died with SIGSEGV.
+A start never waits inside the host: while the host's loader is not taking the program the call returns `EINPROGRESS` and the guest waits, so `kill -9` works; 30 s with no
+progress fails `execve` with `ETIMEDOUT`.
+
 2. Where the file lives decides how the host gets it.  **On innerhostfs** its host path is known: the core sends the path, argv and envp (`host_exec` START).  **Anywhere else** (the guest's own disk)
    the host cannot see it: the guest reads the whole file (at most 32 MiB; larger is `E2BIG`) and the core hands the bytes to a backend that advertises `LKL_HEXEC_CAP_IMAGE` (`START` with `path` NULL and
    `image` / `image_len`, at most 64 MiB); a backend without it leaves the file to Linux.  On the PS5 the bytes are sent to elfldr in its **raw ELF format** (elfldr reads the header, takes the size
@@ -98,6 +104,9 @@ See "PS5: host programs through elfldr" below.  The loader family is `ELFLDR`; o
 
 ## What was run, and what was not
 
+* `tests/ihfs_uml_host.py` (kvmhost): `fs/innerhostfs` and `binfmt_host` in a User-Mode Linux kernel over a stub host: appends beside `stat`, 64 KiB write gathering, partial
+  pages, shared mappings, `fsync`, a busy host, truncate / rename / unlink with data not yet written back, and a program start against a stuck loader.
+* `tests/ps5_hostfs_host.py`: the PS5 backend over a mock of Sony's entries (`O_DIRECT` and the gate, `fsync`, abandoned listings, the non-blocking program start).
 * `tests/core_host_fs_host.py` (plain, `--smp`, `--tsan`, `--asan` on kvmhost): the core layer against a real temporary directory with a libc test backend: confinement, errno
   translation, vector reads / writes, resumable directory reads, read-only backend, ctl ops, the ELF probes of **both** platforms (the functions the backends call), the program
   life cycle and the one-family rule; and the **PS5 payload recognizer** (the real `hostx_decide` / `hostx_elf_scan` of the guest kernel and the PS5 / FreeBSD judgements): the real
@@ -156,9 +165,10 @@ Every operation of the table therefore runs between `ps5_hostview_enter` / `ps5_
 | operation | Sony entry | 10.60 | 13.60 |
 |---|---|---|---|
 | stat | `kern_statat(td, AT_SYMLINK_NOFOLLOW, AT_FDCWD, path, UIO_SYSSPACE, &sb, 0)` (`ps5.func.hostfs_kern_statat`) | 0x8fe640 | 0x8f8eb0 |
-| readdir | `kern_openat` + `kern_getdirentries` (`..._kern_getdirentries`), asking for **64 KiB**: Sony's BFS (the filesystem of `/user`; `sys/fs/bfs`) refuses `uio_resid < 0x10000` with EINVAL (its VOP_READDIR at 0x76def0 on 10.60), so 16 KiB and smaller failed on `/user` (pf209 log: every size refused); a filesystem that refuses 64 KiB is asked for 16384, 4096, 512 in turn | 0x901620 | 0x8fbe70 |
+| readdir | `kern_openat` + `kern_getdirentries` (`..._kern_getdirentries`), asking for **64 KiB**: Sony's BFS (the filesystem of `/user`; `sys/fs/bfs`) refuses `uio_resid < 0x10000` with EINVAL (its VOP_READDIR at 0x76def0 on 10.60), so 16 KiB and smaller failed on `/user` (pf209 log: every size refused); a filesystem that refuses 64 KiB is asked for 16384, 4096, 512 in turn; between calls only the chunk's directory offset is remembered (the next call opens again and sets `f_offset`), so an abandoned listing holds no descriptor or memory | 0x901620 | 0x8fbe70 |
 | mkdir / rmdir / unlink / rename | `kern_mkdirat` / `kern_rmdirat` / `kern_unlinkat` / `kern_renameat` | 0x9010c0 / 0x8fdfe0 / 0x8fdce0 / 0x900c30 | 0x8fb900 / 0x8f8870 / 0x8f8570 / 0x8fb470 |
-| open / read / write | `kern_openat` + `kern_preadv` / `kern_pwritev` + `kern_close` (imports the stage already binds) | | |
+| open / read / write | `kern_openat` + `kern_preadv` / `kern_pwritev` + `kern_close` (imports the stage already binds); data transfers open with `O_DIRECT` and run through the disk gate (`lkl_blk_gate.h`) | | |
+| fsync | open + `kern_fsync` + close | | |
 | truncate | open + `kern_ftruncate` (the shmkq adapter's import) | | |
 | readlink | re-done from `sys_readlink` (Sony inlined `kern_readlinkat`): `NDINIT_ALL` / `namei` (`ps5.func.hostfs_namei` 0x618140, 0x5f8c20) / `NDFREE` / `v_type == VLNK` (`ps5.const.hostfs_vlnk` = 5) / `VOP_READLINK_APV` (`ps5.func.hostfs_vop_readlink_apv` 0x5b2030, 0x58e300, with `ps5.data.hostfs_vop_readlink_desc` 0x1ab9ec8, 0x1adc7c8) / `vput` (`ps5.func.vn_vput_hostfs` 0x570640, 0x54a440); nameidata flags `ps5.const.hostfs_readlink_nd_flags` = 0x4000104 | | |
 | **symlink** | **not provided**: `kern_symlinkat` takes its target with `copyinstr` (user space only; its path segment is the constant 0, disassembly of 0x8fd9a0 on 10.60), so a kernel string cannot be passed.  Creating a symlink is `EPERM` in the guest | | |
@@ -185,4 +195,4 @@ The backend writes one request line to `127.0.0.1:9021` (elfldr `socksrv.c`): `f
 | kill | no: closing the handle only drops our end of the socket; the program keeps running (its next write fails with EPIPE) |
 | size | the request line is limited to 1023 bytes + newline (`E2BIG` beyond) |
 
-The output is read with a non-blocking `soreceive` on the connection's `struct file` (the descriptor is closed right after the request is sent, so any thread may poll).
+The connection is non-blocking from the start: the request or image is handed over with `sosend` and the output read with `soreceive` on the connection's `struct file` (the descriptor is closed right after `connect`, so any thread may continue or poll).

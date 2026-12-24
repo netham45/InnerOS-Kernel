@@ -19,7 +19,7 @@
 
 #include "lkl_core_abi.h"
 
-#define LKL_HOST_BACKEND_VERSION 2u
+#define LKL_HOST_BACKEND_VERSION 3u
 
 struct lkl_host_fs_ops;             /* lkl_host_fs.h */
 struct lkl_host_exec_ops;           /* lkl_host_exec.h */

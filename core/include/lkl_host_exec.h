@@ -4,6 +4,8 @@
  *
  *   probe  decides from the first bytes of a file whether it is a host program (the platform's own executable format) and not a Linux one.
  *   start  runs the program on the host: the PS5 hands the file to its ELF loader (elfldr), FreeBSD spawns it through the spawn helper (tools/lklctl/hostexecd.c).
+ *          It never waits for a loader that is not taking the program: it returns EINPROGRESS with *handle set and *progress = the bytes handed over so far, and
+ *          the caller calls again with the same request and that handle (or closes it).  Any other error leaves no handle.
  *   poll   waits (bounded) for the program's output and exit; the guest's stand-in process loops on it, relays the output to its own stdout/stderr and exits with
  *          the status.  A backend that cannot relay output (LKL_HEXEC_CAP_OUTPUT clear) only ever reports the end; one that cannot learn the status reports 0.
  *   close  kills the program if it is still running and frees the handle (the stand-in was killed, or the program ended and its end was read).
@@ -60,7 +62,7 @@ struct lkl_host_exec_ops {
     /* An ELF the guest holds itself (not on the host's tree) that has no PT_INTERP: hdr = its first bytes, needed = its DT_NEEDED names (NUL separated).  Optional
      * (NULL: such files are never host programs); only meaningful with LKL_HEXEC_CAP_IMAGE. */
     int (*probe_dyn)(const lkl_u8 *hdr, lkl_u32 len, const char *needed, lkl_u32 needed_len);
-    int (*start)(void *td, const struct lkl_hexec_start *s, lkl_u64 *handle);
+    int (*start)(void *td, const struct lkl_hexec_start *s, lkl_u64 *handle, lkl_u64 *progress);   /* *handle: 0 = a new start */
     int (*poll)(void *td, lkl_u64 handle, struct lkl_hexec_poll *p);
     int (*close)(void *td, lkl_u64 handle);
 };

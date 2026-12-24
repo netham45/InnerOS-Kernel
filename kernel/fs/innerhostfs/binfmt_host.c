@@ -34,6 +34,7 @@
 #define HOSTX_ARGS_MAX	(256 * 1024)
 #define HOSTX_OUT_BUF	4096
 #define HOSTX_IMAGE_MAX	(32UL << 20)	/* the largest guest-held program handed to the host */
+#define HOSTX_START_STALL_MS	30000	/* a host loader that takes nothing for this long is not going to */
 
 struct hostx {
 	struct callback_head work;
@@ -239,6 +240,36 @@ static int hostx_read_image(struct file *file, void **imagep, size_t *lenp)
 	return 0;
 }
 
+/*
+ * START, which the host may answer with -EINPROGRESS while its loader is not taking the program: wait here rather than in the host, so kill -9 works, and give up
+ * when nothing moves.  A start that is given up is closed.
+ */
+static int hostx_start(struct lkl_host_exec_request *r)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(HOSTX_START_STALL_MS);
+	unsigned int sent = 0, ms = 1;
+	int err;
+
+	while ((err = lkl_host_exec_call(LKL_HOST_EXEC_START, r)) == -EINPROGRESS) {
+		if (r->result != sent) {
+			sent = r->result;
+			deadline = jiffies + msecs_to_jiffies(HOSTX_START_STALL_MS);
+			ms = 1;
+		}
+		if (fatal_signal_pending(current) || time_after(jiffies, deadline)) {
+			struct lkl_host_exec_request c = { .handle = r->handle };
+
+			err = fatal_signal_pending(current) ? -EINTR : -ETIMEDOUT;
+			(void)lkl_host_exec_call(LKL_HOST_EXEC_CLOSE, &c);
+			break;
+		}
+		schedule_timeout_killable(msecs_to_jiffies(ms));
+		if (ms < 20)
+			ms *= 2;
+	}
+	return err;
+}
+
 static int hostx_load_binary(struct linux_binprm *bprm)
 {
 	struct lkl_host_exec_request r = { };
@@ -283,7 +314,7 @@ static int hostx_load_binary(struct linux_binprm *bprm)
 		.args = buf, .args_len = args_len, .argc = bprm->argc,
 		.env = buf + args_len, .env_len = env_len, .envc = bprm->envc,
 	};
-	err = lkl_host_exec_call(LKL_HOST_EXEC_START, &r);	/* before the point of no return: a refusal leaves the caller's image intact */
+	err = hostx_start(&r);				/* before the point of no return: a refusal leaves the caller's image intact */
 	vfree(image);					/* the backend has sent or copied what it needs */
 	image = NULL;
 	if (err)

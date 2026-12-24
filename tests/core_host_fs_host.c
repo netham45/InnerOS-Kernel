@@ -150,9 +150,24 @@ static int t_readlink(void *td, const char *p, char *buf, lkl_u32 len, lkl_u32 *
     return 0;
 }
 
+static int fsynced;
+static int t_fsync(void *td, const char *p)
+{
+    int fd = open(p, O_RDONLY), e;
+
+    (void)td;
+    if (fd < 0)
+        return be_err();
+    e = fsync(fd) ? be_err() : 0;
+    close(fd);
+    fsynced++;
+    return e;
+}
+
 static struct lkl_host_fs_ops fs_rw = {
     .caps = LKL_HFS_CAP_WRITE, .stat = t_stat, .readdir = t_readdir, .open = t_open, .read = t_read, .write = t_write, .truncate = t_truncate,
     .mkdir = t_mkdir, .rmdir = t_rmdir, .unlink = t_unlink, .rename = t_rename, .symlink = t_symlink, .readlink = t_readlink,
+    .fsync = t_fsync,
 };
 static struct lkl_host_fs_ops fs_ro = { .caps = 0, .stat = t_stat, .readdir = t_readdir, .open = t_open, .read = t_read, .readlink = t_readlink };
 
@@ -163,11 +178,18 @@ static int started, closed;
 
 static int x_probe_bsd(const lkl_u8 *h, lkl_u32 l) { return lkl_hexec_probe_freebsd(h, l); }
 static int x_probe_ps5(const lkl_u8 *h, lkl_u32 l) { return lkl_hexec_probe_ps5(h, l); }
-static int x_start(void *td, const struct lkl_hexec_start *s, lkl_u64 *h)
+static int stuck;                       /* the loader takes nothing: start answers EINPROGRESS with a handle and the bytes so far */
+static int x_start(void *td, const struct lkl_hexec_start *s, lkl_u64 *h, lkl_u64 *progress)
 {
     int i;
 
     (void)td;
+    if (stuck) {
+        CHECK(*h == 0 || *h == 77);
+        *h = 77;
+        *progress = 5;
+        return 36;                      /* FreeBSD EINPROGRESS */
+    }
     if (!strcmp(s->path, "/nonexistent"))
         return ENOENT;
     CHECK(s->argc == 2 && s->args_len == 9 && !memcmp(s->args, "prog\0one\0", 9) && s->envc == 1 && s->env_len == 4 && !strcmp(s->env, "A=b"));
@@ -288,6 +310,14 @@ static void test_files(void)
     memset(buf, 0, sizeof(buf));
     r = (struct lkl_host_fs_request){ .buffer = buf, .length = sizeof(buf) };
     CHECK_EQ(fs(LKL_HOST_FS_READLINK, P("/d/l"), &r), 0);
+    {
+        struct lkl_host_fs_request y = { };
+
+        CHECK_EQ(fs(LKL_HOST_FS_FSYNC, P("/d/g"), &y), 0);           /* a file and a directory both reach the backend */
+        CHECK_EQ(fs(LKL_HOST_FS_FSYNC, P("/d"), &y), 0);
+        CHECK_EQ(fsynced, 2);
+        CHECK_EQ(fs(LKL_HOST_FS_FSYNC, P("/d/absent"), &y), -2);
+    }
     CHECK_EQ(r.length, 1);
     CHECK_EQ(buf[0], 'g');
     r = (struct lkl_host_fs_request){ .buffer = &st, .length = sizeof(st) };
@@ -744,6 +774,16 @@ static void test_exec(void)
     r = (struct lkl_host_exec_request){ .path = "/bin/prog", .args = args, .args_len = 9, .argc = 2, .env = env, .env_len = 4, .envc = 1 };
     CHECK_EQ(lkl_host_exec_op(NULL, LKL_HOST_EXEC_START, &r), 0);
     CHECK(r.handle >= 100);
+    {
+        /* a loader that is not taking the program: -EINPROGRESS with the handle to continue with and the bytes handed over; not counted as a start */
+        struct lkl_host_exec_request w = { .path = "/bin/prog", .args = args, .args_len = 9, .argc = 2, .env = env, .env_len = 4, .envc = 1 };
+
+        stuck = 1;
+        CHECK_EQ(lkl_host_exec_op(NULL, LKL_HOST_EXEC_START, &w), -115);
+        CHECK(w.handle == 77 && w.result == 5);
+        CHECK_EQ(lkl_host_exec_op(NULL, LKL_HOST_EXEC_START, &w), -115);
+        stuck = 0;
+    }
     for (;;) {
         struct lkl_host_exec_request p = { .handle = r.handle, .buffer = out, .length = sizeof(out) };
 

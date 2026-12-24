@@ -23,6 +23,8 @@
  * for short programs, and the core's kq adapter has no such filter).  Status is therefore reported as 0, stdout and stderr arrive merged as stdout, and a program that closes its stdout
  * early looks ended.  The request line is limited to 1023 bytes by socksrv.c (payload_readuri); a longer one is E2BIG.  Nothing can kill a running program from here: closing the handle
  * only drops our end of the socket.
+ * Nothing waits inside the host for elfldr: the connection is non-blocking and start hands over only what the socket takes, so a loader that is stuck leaves the
+ * guest's execve in a killable wait with a no-progress limit (binfmt_host).
  * A payload that is the guest's own file (not on the host's tree; binfmt_host recognises it by its Sony `*.sprx` DT_NEEDED entries) has no host path: its bytes are sent as elfldr's raw
  * ELF format instead (LKL_HEXEC_CAP_IMAGE).  elfldr then uses argv[0] "payload.elf" and no arguments; output and end are relayed the same way.
  */
@@ -33,6 +35,7 @@
 #include "lkl_host_fs.h"
 #include "lkl_host_exec.h"
 #include "hf_dirstream.h"
+#include "lkl_blk_gate.h"
 #include "lkl_hexec_probe.h"
 #include "ps5_fw.h"
 #include "ps5_hostfs.h"
@@ -67,6 +70,10 @@ typedef lkl_s64 s64;
 #define FB_O_TRUNC        0x400
 #define FB_O_EXCL         0x800
 #define FB_O_DIRECTORY    0x20000
+#define FB_O_DIRECT       0x10000
+#define FB_SOCK_NONBLOCK  0x20000000
+#define FB_ENOTCONN       57
+#define FB_EINPROGRESS    36
 #define FB_NDF_ONLY_PNBUF 0xffffffdfu            /* ~NDF_NO_FREE_PNBUF: sys_readlink's NDFREE argument (esi = 0xffffffdf) */
 #define FB_MSG_DONTWAIT   0x80
 #define FB_MSG_NOSIGNAL   0x20000
@@ -263,6 +270,7 @@ static int hf_xfer(void *td, const char *path, u64 off, const struct lkl_hfs_iov
 {
     struct lkl_hfs_iovec v[IOV_MAX_HF];
     u8 uio[UIO_BYTES];
+    struct lkl_blk_gate_io io;
     u64 want = 0;
     u32 i;
     int fd, e;
@@ -274,11 +282,14 @@ static int hf_xfer(void *td, const char *path, u64 off, const struct lkl_hfs_iov
         v[i] = iov[i];
         want += iov[i].len;
     }
-    e = hf_open_fd(td, path, write ? FB_O_WRONLY : FB_O_RDONLY, 0, &fd);
+    /* O_DIRECT, or BFS keeps every block read here in its buffer cache.  The transfer goes through the disk gate, which bounds what host I/O may wire at once. */
+    e = hf_open_fd(td, path, (write ? FB_O_WRONLY : FB_O_RDONLY) | FB_O_DIRECT, 0, &fd);
     if (e)
         return e;
     uio_build(uio, v, cnt, off, want, write ? FB_UIO_WRITE : FB_UIO_READ, td);
+    lkl_blk_gate_io_begin(&io, off, want, write);
     e = write ? lki->kern_pwritev(td, fd, uio, (s64)off) : lki->kern_preadv(td, fd, uio, (s64)off);
+    lkl_blk_gate_io_end(&io);
     *done = want - (u64)*(s64 *)(uio + kab->uio_uio_resid);
     (void)lki->kern_close(td, fd);
     return e;
@@ -297,6 +308,19 @@ static int hf_truncate(void *td, const char *path, u64 len)
     if (e)
         return e;
     e = lki->kern_ftruncate(td, fd, (s64)len);
+    (void)lki->kern_close(td, fd);
+    return e;
+}
+
+/* A file or directory: BFS has a write's data on the SSD when pwritev returns, but not necessarily the new size or name. */
+static int hf_fsync(void *td, const char *path)
+{
+    int fd, e;
+
+    e = hf_open_fd(td, path, FB_O_RDONLY, 0, &fd);
+    if (e)
+        return e;
+    e = lki->kern_fsync(td, fd, 1);
     (void)lki->kern_close(td, fd);
     return e;
 }
@@ -365,7 +389,7 @@ static int hfd_open(void *td, const char *path, int *fd)
     return hf_open_fd(td, path, FB_O_RDONLY | FB_O_DIRECTORY, 0, fd);
 }
 
-static int hfd_read(void *td, const char *path, int fd, char *buf, int *got)
+static int hfd_read(void *td, const char *path, int fd, char *buf, int *got, lkl_s64 *at)
 {
     u32 ci = 0;
 
@@ -383,16 +407,29 @@ static int hfd_read(void *td, const char *path, int fd, char *buf, int *got)
             return e;
         }
         *got = (int)td_rv0(td);
+        *at = base;
         return 0;
     }
+}
+
+/* The position of a directory stream is its descriptor's offset (the filesystem's own cookie, which getdirentries gave as the chunk's base). */
+static int hfd_seek(void *td, int fd, lkl_s64 off)
+{
+    void *fp = NULL;
+    int e = lki->fget(td, fd, NULL, &fp);
+
+    if (e)
+        return e;
+    *(s64 *)((char *)fp + ps5_fw(PS5_FW_PS5_OFF_FILE_F_OFFSET)) = off;
+    (void)lki->fdrop(fp, td);
+    return 0;
 }
 
 static void hfd_close(void *td, int fd) { (void)lki->kern_close(td, fd); }
 static void *hfd_alloc(u32 n) { return lki->malloc(n, lki->m_lkl, M_WAITOK_FLAG); }
 static void hfd_release(void *p) { lki->free(p, lki->m_lkl); }
-static void *hfd_owner(void *td) { return *(void **)((char *)td + kab->thread_td_proc); }
 
-static const struct hfds_ops hf_dirops = { hfd_open, hfd_read, hfd_close, hfd_alloc, hfd_release, hfd_owner };
+static const struct hfds_ops hf_dirops = { hfd_open, hfd_read, hfd_seek, hfd_close, hfd_alloc, hfd_release };
 static struct hfds hf_dirs;
 
 static int hf_readdir(void *td, const char *path, u64 first, void *out, u32 len, u32 *count, u32 *used, u32 *eof)
@@ -446,7 +483,7 @@ static int hf_readlink(void *td, const char *path, char *buf, u32 len, u32 *outl
     return e;
 }
 
-/* Every operation of the table runs between enter and leave of the user's view.  EAGAIN when Sony's list lock was busy (the guest retries). */
+/* Every operation of the table runs between enter and leave of the user's view.  EAGAIN when Sony's list lock was busy (innerhostfs waits and retries). */
 #define VIEWED(name, params, args)                                                                                                                      \
     static int v_##name params                                                                                                                          \
     {                                                                                                                                                   \
@@ -471,6 +508,7 @@ VIEWED(rmdir, (void *td, const char *p), (td, p))
 VIEWED(unlink, (void *td, const char *p), (td, p))
 VIEWED(rename, (void *td, const char *a, const char *b), (td, a, b))
 VIEWED(readlink, (void *td, const char *p, char *buf, u32 len, u32 *outlen), (td, p, buf, len, outlen))
+VIEWED(fsync, (void *td, const char *p), (td, p))
 
 const struct lkl_host_fs_ops lkl_ps5_host_fs_ops = {
     .caps = LKL_HFS_CAP_WRITE,
@@ -486,6 +524,7 @@ const struct lkl_host_fs_ops lkl_ps5_host_fs_ops = {
     .rename = v_rename,
     .symlink = NULL,                    /* see the header comment: Sony's kern_symlinkat takes user-space strings only */
     .readlink = v_readlink,
+    .fsync = v_fsync,
 };
 
 /* ---- host programs ---------------------------------------------------------------------------------------------------------------------------------------- */
@@ -498,14 +537,13 @@ const struct lkl_host_fs_ops lkl_ps5_host_fs_ops = {
 
 struct fb_sockaddr_in { u8 len, family; u16 port; u32 addr; u8 zero[8]; };
 struct fb_iovec { void *base; unsigned long len; };
-struct fb_msghdr { void *name; u32 namelen, pad0; struct fb_iovec *iov; int iovlen, pad1; void *control; u32 controllen; int flags; };
-_Static_assert(sizeof(struct fb_msghdr) == 48, "FreeBSD amd64 struct msghdr");
 _Static_assert(sizeof(struct fb_sockaddr_in) == 16, "FreeBSD struct sockaddr_in");
 
 struct prog {
     u64 handle;                         /* nonzero while in use */
     void *fp;                           /* our reference on the socket's struct file (the descriptor is closed) */
     void *so;                           /* its socket */
+    u64 sent;                           /* bytes of the request or image the socket has taken */
     int ended;
 };
 static struct prog progs[MAX_PROGS];
@@ -606,96 +644,16 @@ static int build_request(char *out, u32 *lenp, const struct lkl_hexec_start *s)
     return 0;
 }
 
-static int ph_start(void *td, const struct lkl_hexec_start *s, lkl_u64 *handle)
+/* The uio of a one-buffer socket transfer. */
+static void sock_uio(u8 *uio, struct fb_iovec *iov, u64 n, int rw, void *td)
 {
-    struct fb_sockaddr_in sa;
-    struct fb_msghdr mh;
-    struct fb_iovec iov;
-    char req[URI_MAX + 2];
-    struct prog *p = NULL;
-    void *fp = NULL;
-    u32 len = 0, i;
-    int sock = -1, e;
-
-    if (lki->kern_socket == NULL || lki->kern_connectat == NULL || lki->kern_sendit == NULL || lki->fget == NULL || lki->soreceive == NULL)
-        return E_NOSYS;
-    if (s->path != NULL) {
-        e = build_request(req, &len, s);
-        if (e)
-            return e;
-    } else if (s->image == NULL || s->image_len < 64) {
-        return E_INVAL;
-    }
-    plock();
-    for (i = 0; i < MAX_PROGS; i++)
-        if (progs[i].handle == 0) {
-            p = &progs[i];
-            p->handle = ~0ull;                  /* reserved */
-            break;
-        }
-    punlock();
-    if (p == NULL)
-        return E_AGAIN;
-    e = lki->kern_socket(td, FB_AF_INET, FB_SOCK_STREAM, 0);
-    if (e)
-        goto fail;
-    sock = (int)td_rv0(td);
-    lkl_zero(&sa, sizeof(sa));
-    sa.len = sizeof(sa);
-    sa.family = FB_AF_INET;
-    sa.port = (u16)(((ELFLDR_PORT & 0xff) << 8) | (ELFLDR_PORT >> 8));
-    sa.addr = 0x0100007fu;                      /* 127.0.0.1, network order on a little-endian host */
-    e = lki->kern_connectat(td, FB_AT_FDCWD, sock, &sa);
-    if (e)
-        goto fail;
-    lkl_zero(&mh, sizeof(mh));
-    mh.iov = &iov;
-    mh.iovlen = 1;
-    if (s->path != NULL) {
-        iov.base = req;
-        iov.len = len;
-        e = lki->kern_sendit(td, sock, &mh, FB_MSG_NOSIGNAL, NULL, FB_UIO_SYS);
-        if (e)
-            goto fail;
-    } else {
-        /* The program is the guest's own file: elfldr's raw ELF format (the connection starts with 0x7f 'E' 'L' 'F'); it reads the ELF header, takes the size from the
-         * section headers and spawns with argv[0] "payload.elf" and no arguments.  Stdout / stderr come back on this connection exactly as for a file: request. */
-        u64 off = 0;
-
-        while (off < s->image_len) {
-            u64 n = s->image_len - off;
-
-            if (n > IMAGE_CHUNK)
-                n = IMAGE_CHUNK;
-            iov.base = (char *)s->image + off;
-            iov.len = n;
-            e = lki->kern_sendit(td, sock, &mh, FB_MSG_NOSIGNAL, NULL, FB_UIO_SYS);
-            if (e)
-                goto fail;
-            if (td_rv0(td) <= 0) {
-                e = E_IO;
-                goto fail;
-            }
-            off += (u64)td_rv0(td);
-        }
-    }
-    e = lki->fget(td, sock, NULL, &fp);         /* keep the file, drop the descriptor: any thread may poll it */
-    if (e)
-        goto fail;
-    (void)lki->kern_close(td, sock);
-    p->fp = fp;
-    p->so = *(void **)((char *)fp + kab->file_f_data);
-    p->ended = 0;
-    plock();
-    p->handle = (u64)(p - progs + 1) | ((u64)(++prog_gen) << 8);
-    *handle = p->handle;
-    punlock();
-    return 0;
-fail:
-    if (sock >= 0)
-        (void)lki->kern_close(td, sock);
-    p->handle = 0;
-    return e;
+    lkl_zero(uio, UIO_BYTES);
+    *(void **)(uio + kab->uio_uio_iov) = iov;
+    *(int *)(uio + kab->uio_uio_iovcnt) = 1;
+    *(s64 *)(uio + kab->uio_uio_resid) = (s64)n;
+    *(int *)(uio + kab->uio_uio_segflg) = FB_UIO_SYS;
+    *(int *)(uio + kab->uio_uio_rw) = rw;
+    *(void **)(uio + kab->uio_uio_td) = td;
 }
 
 static struct prog *find(u64 handle)
@@ -729,14 +687,7 @@ static int ph_poll(void *td, lkl_u64 handle, struct lkl_hexec_poll *pl)
     }
     iov.base = pl->out;
     iov.len = pl->cap;
-    lkl_zero(uio, sizeof(uio));
-    *(void **)(uio + kab->uio_uio_iov) = &iov;
-    *(int *)(uio + kab->uio_uio_iovcnt) = 1;
-    *(s64 *)(uio + kab->uio_uio_offset) = 0;
-    *(s64 *)(uio + kab->uio_uio_resid) = (s64)pl->cap;
-    *(int *)(uio + kab->uio_uio_segflg) = FB_UIO_SYS;
-    *(int *)(uio + kab->uio_uio_rw) = FB_UIO_READ;
-    *(void **)(uio + kab->uio_uio_td) = td;
+    sock_uio(uio, &iov, pl->cap, FB_UIO_READ, td);
     e = lki->soreceive(p->so, NULL, uio, NULL, NULL, &flags);
     if (e == E_AGAIN)
         return 0;                               /* EWOULDBLOCK: nothing yet */
@@ -769,6 +720,115 @@ static int ph_close(void *td, lkl_u64 handle)
     p->handle = 0;
     punlock();
     (void)lki->fdrop(fp, td);                   /* drops our end; elfldr's program is not killed (nothing here can) */
+    return 0;
+}
+
+/* A new connection to elfldr in a free slot.  Nothing here waits: the socket is non-blocking and the descriptor is dropped at once, keeping the file. */
+static int ph_connect(void *td, struct prog **out)
+{
+    struct fb_sockaddr_in sa;
+    struct prog *p = NULL;
+    void *fp = NULL;
+    u32 i;
+    int sock, e;
+
+    plock();
+    for (i = 0; i < MAX_PROGS; i++)
+        if (progs[i].handle == 0) {
+            p = &progs[i];
+            p->handle = ~0ull;                  /* reserved */
+            break;
+        }
+    punlock();
+    if (p == NULL)
+        return E_AGAIN;
+    e = lki->kern_socket(td, FB_AF_INET, FB_SOCK_STREAM | FB_SOCK_NONBLOCK, 0);
+    if (e)
+        goto fail;
+    sock = (int)td_rv0(td);
+    lkl_zero(&sa, sizeof(sa));
+    sa.len = sizeof(sa);
+    sa.family = FB_AF_INET;
+    sa.port = (u16)(((ELFLDR_PORT & 0xff) << 8) | (ELFLDR_PORT >> 8));
+    sa.addr = 0x0100007fu;                      /* 127.0.0.1, network order on a little-endian host */
+    e = lki->kern_connectat(td, FB_AT_FDCWD, sock, &sa);
+    if (e == 0 || e == FB_EINPROGRESS)
+        e = lki->fget(td, sock, NULL, &fp);     /* keep the file, drop the descriptor: any thread may use it */
+    (void)lki->kern_close(td, sock);
+    if (e)
+        goto fail;
+    p->fp = fp;
+    p->so = *(void **)((char *)fp + kab->file_f_data);
+    p->sent = 0;
+    p->ended = 0;
+    plock();
+    p->handle = (u64)(p - progs + 1) | ((u64)(++prog_gen) << 8);
+    punlock();
+    *out = p;
+    return 0;
+fail:
+    p->handle = 0;
+    return e;
+}
+
+/* Hand elfldr what its socket takes now.  EINPROGRESS: the rest waits (the caller comes back with *handle and decides how long it is worth waiting). */
+static int ph_start(void *td, const struct lkl_hexec_start *s, lkl_u64 *handle, lkl_u64 *progress)
+{
+    char req[URI_MAX + 2];
+    const char *data;
+    u64 total;
+    struct prog *p;
+    u32 len = 0;
+    int e;
+
+    if (lki->kern_socket == NULL || lki->kern_connectat == NULL || lki->sosend == NULL || lki->fget == NULL || lki->soreceive == NULL)
+        return E_NOSYS;
+    if (s->path != NULL) {
+        e = build_request(req, &len, s);
+        if (e)
+            return e;
+        data = req;
+        total = len;
+    } else {
+        /* The program is the guest's own file: elfldr's raw ELF format (the connection starts with 0x7f 'E' 'L' 'F'); it reads the ELF header, takes the size from the
+         * section headers and spawns with argv[0] "payload.elf" and no arguments.  Stdout / stderr come back on this connection exactly as for a file: request. */
+        if (s->image == NULL || s->image_len < 64)
+            return E_INVAL;
+        data = s->image;
+        total = s->image_len;
+    }
+    if (*handle == 0) {
+        e = ph_connect(td, &p);
+        if (e)
+            return e;
+        *handle = p->handle;
+    } else {
+        p = find(*handle);
+        if (p == NULL)
+            return E_INVAL;
+    }
+    while (p->sent < total) {
+        u64 n = total - p->sent;
+        struct fb_iovec iov;
+        u8 uio[UIO_BYTES];
+
+        if (n > IMAGE_CHUNK)
+            n = IMAGE_CHUNK;
+        iov.base = (void *)(unsigned long)(data + p->sent);
+        iov.len = n;
+        sock_uio(uio, &iov, n, FB_UIO_WRITE, td);
+        e = lki->sosend(p->so, NULL, uio, NULL, NULL, FB_MSG_DONTWAIT | FB_MSG_NOSIGNAL, td);
+        p->sent += n - (u64)*(s64 *)(uio + kab->uio_uio_resid);
+        if (e == E_AGAIN || (e == FB_ENOTCONN && p->sent == 0)) {       /* the buffer is full, or the connect has not finished */
+            *progress = p->sent;
+            return FB_EINPROGRESS;
+        }
+        if (e) {
+            (void)ph_close(td, *handle);
+            *handle = 0;
+            return e;
+        }
+    }
     return 0;
 }
 

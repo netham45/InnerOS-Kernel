@@ -10,8 +10,11 @@
  *
  * Read-only unless mounted writable (`write`; a plain VFS `rw` is honoured where the mount tool passes it to the kernel, but mount(8) strips it, hence the option) and
  * unless the backend can write.  File modes are shown as the host has them; the owner is the uid= / gid= of the mount (default 0 / 0) and permissions are not enforced
- * here beyond read-only and the execute bit (the host enforces its own on the call).  Reads and writes go through the guest's page cache; writes are written
- * through to the host at once.
+ * here beyond read-only and the execute bit (the host enforces its own on the call).
+ *
+ * Reads and writes go through the guest's page cache.  Dirty pages go to the host through normal writeback, at the latest when the file is closed; consecutive
+ * pages are gathered into one host call that stays inside one 64 KiB aligned block (the host filesystem's block: smaller writes make it read and rewrite that
+ * much each time).  While a file has data the host has not seen, the guest's size and mtime are the authoritative ones.
  */
 #include <linux/fs.h>
 #include <linux/fs_context.h>
@@ -20,6 +23,8 @@
 #include <linux/mm.h>
 #include <linux/namei.h>
 #include <linux/pagemap.h>
+#include <linux/rwsem.h>
+#include <linux/sched/signal.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/statfs.h>
@@ -30,7 +35,8 @@
 #include "innerhostfs.h"
 
 #define IHFS_DIR_BUF	(32 * 1024)
-#define IHFS_RA_FOLIOS	32
+#define IHFS_BLOCK_SHIFT	16			/* one host transfer: a naturally aligned 64 KiB block of the file, or part of it */
+#define IHFS_BLOCK_PAGES	(1 << (IHFS_BLOCK_SHIFT - PAGE_SHIFT))
 
 struct ihfs_sb {
 	char *root;			/* host path of the mount's root, no trailing slash ("" = "/") */
@@ -38,6 +44,7 @@ struct ihfs_sb {
 	kuid_t uid;
 	kgid_t gid;
 	bool write;			/* requested by an option */
+	struct rw_semaphore move;	/* readers: a writeback from the path lookup to the host write; writers: whatever changes what a path names or how long it is */
 };
 
 struct ihfs_param {			/* fs_context private */
@@ -51,6 +58,8 @@ struct ihfs_inode {
 	u64 hsize;			/* size and mtime the host last reported: a change drops the cached pages */
 	s64 hmtime_sec;
 	u32 hmtime_nsec;
+	u32 wseq;			/* under i_lock: bumped by every change of the data or the size made here */
+	u32 truncating;			/* under i_lock */
 };
 
 static struct kmem_cache *ihfs_inode_cache;
@@ -105,18 +114,6 @@ static char *ihfs_dentry_path(struct dentry *dentry)
 	return name;
 }
 
-static char *ihfs_inode_path(struct inode *inode)
-{
-	struct dentry *dentry = d_find_alias(inode);
-	char *name;
-
-	if (!dentry)
-		return NULL;
-	name = ihfs_dentry_path(dentry);
-	dput(dentry);
-	return name;
-}
-
 char *innerhostfs_host_path(struct file *file, char *buf)
 {
 	char *name;
@@ -133,12 +130,26 @@ char *innerhostfs_host_path(struct file *file, char *buf)
 
 /* ---- host calls ----------------------------------------------------------------------------------------------------------------------------------------- */
 
+/*
+ * -EAGAIN is the host being unable to take a momentary try-lock (the PS5's process list, which every call reads): nothing was done, so wait and ask again.
+ * A killed task gives up, except on a write, whose data would be lost.
+ */
 static int ihfs_call(int op, const char *path, struct lkl_host_fs_request *r)
 {
+	unsigned int ms = 1;
 	int err;
 
 	r->path = path;
-	err = lkl_host_fs_call(op, r);
+	while ((err = lkl_host_fs_call(op, r)) == -EAGAIN) {
+		if (op != LKL_HOST_FS_WRITE && fatal_signal_pending(current))
+			return -EINTR;
+		if (op == LKL_HOST_FS_WRITE)
+			schedule_timeout_uninterruptible(msecs_to_jiffies(ms));
+		else
+			schedule_timeout_killable(msecs_to_jiffies(ms));
+		if (ms < 20)
+			ms *= 2;
+	}
 	/* A host call that fails other than "not found" is named in the guest log with its operation, path and errno, so a failure is attributable to the guest side (this line, no
 	 * "ps5: hostfs:" line before it) or to the host's own call (both). */
 	if (err && err != -ENOENT)
@@ -156,28 +167,76 @@ static int ihfs_stat(const char *path, struct lkl_host_fs_stat *st)
 
 /* ---- inodes --------------------------------------------------------------------------------------------------------------------------------------------- */
 
-static void ihfs_refresh(struct inode *inode, const struct lkl_host_fs_stat *st)
+/* Under i_lock: data or a size the host has not been told yet, or is being told right now. */
+static bool ihfs_local(struct inode *inode)
+{
+	return IHFS_I(inode)->truncating || mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) ||
+	       mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK);
+}
+
+static void ihfs_changed(struct inode *inode)
+{
+	spin_lock(&inode->i_lock);
+	IHFS_I(inode)->wseq++;
+	spin_unlock(&inode->i_lock);
+}
+
+#define IHFS_STALE	(~0ULL)
+
+/* Taken before a host stat of @inode: what ihfs_refresh() needs to tell whether a write or truncate ran beside it. */
+static u64 ihfs_snapshot(struct inode *inode)
+{
+	u64 snap;
+
+	spin_lock(&inode->i_lock);
+	snap = ihfs_local(inode) ? IHFS_STALE : IHFS_I(inode)->wseq;
+	spin_unlock(&inode->i_lock);
+	return snap;
+}
+
+/*
+ * Apply a host stat taken after @snap.  Its size, mtime and block count are dropped when a write or truncate ran meanwhile or data is still on its way to the
+ * host: they would describe the file from before it, and a size set back under an append makes the next append overwrite the last one.
+ */
+static void ihfs_refresh(struct inode *inode, const struct lkl_host_fs_stat *st, u64 snap)
 {
 	struct ihfs_inode *hi = IHFS_I(inode);
 	bool changed = false;
 
 	spin_lock(&inode->i_lock);
-	if (S_ISREG(inode->i_mode) &&
-	    (hi->hsize != st->size || hi->hmtime_sec != st->mtime_sec || hi->hmtime_nsec != st->mtime_nsec))
-		changed = true;
-	hi->hsize = st->size;
-	hi->hmtime_sec = st->mtime_sec;
-	hi->hmtime_nsec = st->mtime_nsec;
 	inode->i_mode = (inode->i_mode & S_IFMT) | (st->mode & ~S_IFMT & 07777);
 	set_nlink(inode, st->nlink ? st->nlink : 1);
 	inode_set_atime(inode, st->atime_sec, st->atime_nsec);
-	inode_set_mtime(inode, st->mtime_sec, st->mtime_nsec);
 	inode_set_ctime(inode, st->ctime_sec, st->ctime_nsec);
-	i_size_write(inode, st->size);
-	inode->i_blocks = st->blocks;
+	if (snap == hi->wseq && !ihfs_local(inode)) {
+		if (S_ISREG(inode->i_mode) &&
+		    (hi->hsize != st->size || hi->hmtime_sec != st->mtime_sec || hi->hmtime_nsec != st->mtime_nsec))
+			changed = true;
+		hi->hsize = st->size;
+		hi->hmtime_sec = st->mtime_sec;
+		hi->hmtime_nsec = st->mtime_nsec;
+		inode_set_mtime(inode, st->mtime_sec, st->mtime_nsec);
+		i_size_write(inode, st->size);
+		inode->i_blocks = st->blocks;
+	}
 	spin_unlock(&inode->i_lock);
 	if (changed)
-		invalidate_mapping_pages(inode->i_mapping, 0, -1);	/* clean pages only; our own writes are written through */
+		invalidate_mapping_pages(inode->i_mapping, 0, -1);	/* clean pages only */
+}
+
+static bool ihfs_same_file(struct inode *inode, const struct lkl_host_fs_stat *st)
+{
+	return inode->i_ino == st->ino && IHFS_I(inode)->dev == st->dev && (inode->i_mode & S_IFMT) == (st->mode & S_IFMT);
+}
+
+/* Stat @path and, when it still names @inode's file, refresh the inode from it. */
+static void ihfs_restat(struct inode *inode, const char *path)
+{
+	u64 snap = ihfs_snapshot(inode);
+	struct lkl_host_fs_stat st;
+
+	if (ihfs_stat(path, &st) == 0 && ihfs_same_file(inode, &st))
+		ihfs_refresh(inode, &st, snap);
 }
 
 struct ihfs_key {
@@ -234,27 +293,26 @@ static int ihfs_set(struct inode *inode, void *data)
 	return 0;
 }
 
-static struct inode *ihfs_iget(struct super_block *sb, const struct lkl_host_fs_stat *st)
-{
-	struct ihfs_key key = { .ino = st->ino, .dev = st->dev, .st = st };
-	struct inode *inode = iget5_locked(sb, (unsigned long)(st->ino ^ (st->dev << 24)), ihfs_test, ihfs_set, &key);
-
-	if (!inode)
-		return ERR_PTR(-ENOMEM);
-	if (inode->i_state & I_NEW)
-		unlock_new_inode(inode);
-	ihfs_refresh(inode, st);
-	return inode;
-}
-
 static struct inode *ihfs_iget_path(struct super_block *sb, const char *path)
 {
 	struct lkl_host_fs_stat st;
+	struct ihfs_key key;
+	struct inode *inode;
 	int err = ihfs_stat(path, &st);
 
 	if (err)
 		return ERR_PTR(err);
-	return ihfs_iget(sb, &st);
+	key = (struct ihfs_key){ .ino = st.ino, .dev = st.dev, .st = &st };
+	inode = iget5_locked(sb, (unsigned long)(st.ino ^ (st.dev << 24)), ihfs_test, ihfs_set, &key);
+	if (!inode)
+		return ERR_PTR(-ENOMEM);
+	if (inode->i_state & I_NEW) {
+		ihfs_refresh(inode, &st, 0);		/* nobody can have written to it yet */
+		unlock_new_inode(inode);
+	} else {
+		ihfs_restat(inode, path);		/* in use: the stat above may predate a write */
+	}
+	return inode;
 }
 
 static struct inode *ihfs_alloc_inode(struct super_block *sb)
@@ -267,6 +325,8 @@ static struct inode *ihfs_alloc_inode(struct super_block *sb)
 	hi->hsize = ~0ULL;
 	hi->hmtime_sec = 0;
 	hi->hmtime_nsec = 0;
+	hi->wseq = 0;
+	hi->truncating = 0;
 	return &hi->vfs_inode;
 }
 
@@ -316,6 +376,7 @@ static int ihfs_d_revalidate(struct dentry *dentry, unsigned int flags)
 {
 	struct lkl_host_fs_stat st;
 	struct inode *inode;
+	u64 snap = 0;
 	char *path;
 	int err, ok = 1;
 
@@ -326,17 +387,19 @@ static int ihfs_d_revalidate(struct dentry *dentry, unsigned int flags)
 	path = ihfs_dentry_path(dentry);
 	if (!path)
 		return 1;
+	inode = d_inode(dentry);
+	if (inode)
+		snap = ihfs_snapshot(inode);
 	err = ihfs_stat(path, &st);
 	__putname(path);
-	inode = d_inode(dentry);
 	if (!inode)
 		return err == -ENOENT ? 1 : 0;			/* a negative dentry stays valid while the name is absent */
 	if (err)
 		return err == -ENOENT ? 0 : 1;			/* gone; any other error keeps the dentry (the use will report it) */
-	if (inode->i_ino != st.ino || IHFS_I(inode)->dev != st.dev || (inode->i_mode & S_IFMT) != (st.mode & S_IFMT))
+	if (!ihfs_same_file(inode, &st))
 		ok = 0;
 	else
-		ihfs_refresh(inode, &st);
+		ihfs_refresh(inode, &st, snap);
 	return ok;
 }
 
@@ -414,7 +477,15 @@ static int ihfs_simple(int op, struct dentry *dentry)
 
 static int ihfs_unlink(struct inode *dir, struct dentry *dentry)
 {
-	return ihfs_simple(LKL_HOST_FS_UNLINK, dentry);
+	struct ihfs_sb *sbi = IHFS_SB(dir->i_sb);
+	int err;
+
+	down_write(&sbi->move);
+	err = ihfs_simple(LKL_HOST_FS_UNLINK, dentry);
+	if (!err)
+		d_drop(dentry);		/* a writeback after us finds no name and drops the deleted file's pages */
+	up_write(&sbi->move);
+	return err;
 }
 
 static int ihfs_rmdir(struct inode *dir, struct dentry *dentry)
@@ -440,6 +511,7 @@ static int ihfs_symlink(struct mnt_idmap *idmap, struct inode *dir, struct dentr
 static int ihfs_rename(struct mnt_idmap *idmap, struct inode *old_dir, struct dentry *old_dentry, struct inode *new_dir, struct dentry *new_dentry,
 		       unsigned int flags)
 {
+	struct ihfs_sb *sbi = IHFS_SB(old_dir->i_sb);
 	struct lkl_host_fs_request r = { };
 	char *from, *to;
 	int err;
@@ -461,7 +533,11 @@ static int ihfs_rename(struct mnt_idmap *idmap, struct inode *old_dir, struct de
 		}
 	}
 	r.path2 = to;
+	down_write(&sbi->move);
 	err = ihfs_call(LKL_HOST_FS_RENAME, from, &r);
+	if (!err)
+		d_move(old_dentry, new_dentry);	/* FS_RENAME_DOES_D_MOVE: no writeback sees the old name after the host's rename */
+	up_write(&sbi->move);
 out:
 	if (from)
 		__putname(from);
@@ -482,15 +558,51 @@ static int ihfs_getattr(struct mnt_idmap *idmap, const struct path *path, struct
 {
 	struct dentry *dentry = path->dentry;
 	struct inode *inode = d_inode(dentry);
-	struct lkl_host_fs_stat st;
 	char *name = ihfs_dentry_path(dentry);
 
 	if (name) {
-		if (ihfs_stat(name, &st) == 0 && st.ino == inode->i_ino && IHFS_I(inode)->dev == st.dev)
-			ihfs_refresh(inode, &st);
+		ihfs_restat(inode, name);
 		__putname(name);
 	}
 	generic_fillattr(&nop_mnt_idmap, request_mask, inode, stat);
+	return 0;
+}
+
+static int ihfs_setsize(struct dentry *dentry, loff_t size)
+{
+	struct inode *inode = d_inode(dentry);
+	struct ihfs_sb *sbi = IHFS_SB(inode->i_sb);
+	struct lkl_host_fs_request r = { .offset = size };
+	loff_t old;
+	char *path;
+	int err;
+
+	if (!S_ISREG(inode->i_mode)) {
+		truncate_setsize(inode, size);
+		return 0;
+	}
+	path = ihfs_dentry_path(dentry);
+	if (!path)
+		return -ENOMEM;
+	down_write(&sbi->move);			/* a writeback must not extend the host file again behind the truncate */
+	spin_lock(&inode->i_lock);
+	IHFS_I(inode)->truncating++;
+	spin_unlock(&inode->i_lock);
+	err = ihfs_call(LKL_HOST_FS_TRUNCATE, path, &r);
+	spin_lock(&inode->i_lock);
+	old = i_size_read(inode);
+	if (!err)
+		i_size_write(inode, size);
+	IHFS_I(inode)->truncating--;
+	IHFS_I(inode)->wseq++;
+	spin_unlock(&inode->i_lock);
+	up_write(&sbi->move);
+	__putname(path);
+	if (err)
+		return err;
+	if (size > old)
+		pagecache_isize_extended(inode, old, size);
+	truncate_pagecache(inode, size);
 	return 0;
 }
 
@@ -507,20 +619,9 @@ static int ihfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry, struct i
 	    ((attr->ia_valid & ATTR_GID) && !gid_eq(attr->ia_gid, inode->i_gid)))
 		return -EPERM;
 	if (attr->ia_valid & ATTR_SIZE) {
-		struct lkl_host_fs_request r = { .offset = attr->ia_size };
-
-		if (S_ISREG(inode->i_mode)) {
-			char *path = ihfs_dentry_path(dentry);
-
-			if (!path)
-				return -ENOMEM;
-			err = ihfs_call(LKL_HOST_FS_TRUNCATE, path, &r);
-			__putname(path);
-			if (err)
-				return err;
-		}
-		if (attr->ia_size != i_size_read(inode))
-			truncate_setsize(inode, attr->ia_size);
+		err = ihfs_setsize(dentry, attr->ia_size);
+		if (err)
+			return err;
 	}
 	setattr_copy(&nop_mnt_idmap, inode, attr);
 	return 0;
@@ -626,7 +727,6 @@ out:
 static int ihfs_open(struct inode *inode, struct file *file)
 {
 	struct lkl_host_fs_request r = { .flags = LKL_HOST_FS_O_RDONLY };
-	struct lkl_host_fs_stat st;
 	char *path = ihfs_dentry_path(file_dentry(file));
 	int err;
 
@@ -635,95 +735,137 @@ static int ihfs_open(struct inode *inode, struct file *file)
 	if (file->f_mode & FMODE_WRITE)
 		r.flags = LKL_HOST_FS_O_RDWR;
 	err = ihfs_call(LKL_HOST_FS_OPEN, path, &r);	/* the host's own verdict on this open */
-	if (!err && ihfs_stat(path, &st) == 0 && st.ino == inode->i_ino && IHFS_I(inode)->dev == st.dev)
-		ihfs_refresh(inode, &st);			/* close-to-open: a host change shows from here */
+	if (!err)
+		ihfs_restat(inode, path);			/* close-to-open: a host change shows from here */
 	__putname(path);
 	return err;
 }
 
-static char *ihfs_file_path(struct file *file, struct inode *inode)
+/* One host transfer of @r->iov at @r->offset, repeated after a short write so the host's own error comes back. */
+static int ihfs_write_iov(const char *path, struct lkl_host_fs_request *r, struct lkl_host_iovec *iov, unsigned int n, size_t len)
 {
-	return file ? ihfs_dentry_path(file_dentry(file)) : ihfs_inode_path(inode);
-}
+	loff_t pos = r->offset;
+	unsigned int first = 0;
 
-/* Read the folios in fol[0..n) (consecutive, locked, not uptodate) with one host call and finish them. */
-static void ihfs_read_folios(struct file *file, struct inode *inode, struct folio **fol, unsigned int n)
-{
-	struct lkl_host_iovec iov[IHFS_RA_FOLIOS];
-	struct lkl_host_fs_request r = { .offset = folio_pos(fol[0]), .iov = iov, .iovcnt = n };
-	unsigned long got = 0, off;
-	char *path = ihfs_file_path(file, inode);
-	unsigned int i;
-	int err = -ENOMEM;
+	while (len) {
+		size_t done;
+		int err;
 
-	if (path) {
-		for (i = 0; i < n; i++) {
-			iov[i].base = folio_address(fol[i]);
-			iov[i].len = folio_size(fol[i]);
-			r.length += folio_size(fol[i]);
+		r->offset = pos;
+		r->iov = iov + first;
+		r->iovcnt = n - first;
+		r->length = len;
+		err = ihfs_call(LKL_HOST_FS_WRITE, path, r);
+		if (err)
+			return err;
+		done = r->length;
+		if (!done)
+			return -EIO;
+		pos += done;
+		len -= done;
+		while (first < n && done >= iov[first].len)
+			done -= iov[first++].len;
+		if (done) {
+			iov[first].base += done;
+			iov[first].len -= done;
 		}
-		err = ihfs_call(LKL_HOST_FS_READ, path, &r);
-		__putname(path);
-		got = r.length;
 	}
-	for (i = 0, off = 0; i < n; i++) {
-		size_t sz = folio_size(fol[i]);
-		size_t have = err ? 0 : (got > off ? min_t(unsigned long, got - off, sz) : 0);
-
-		if (!err && have < sz)
-			memset(folio_address(fol[i]) + have, 0, sz - have);	/* the host file is shorter than the cache believed: zeros past its end */
-		folio_end_read(fol[i], err == 0);
-		off += sz;
-	}
-}
-
-static int ihfs_read_folio(struct file *file, struct folio *folio)
-{
-	ihfs_read_folios(file, folio->mapping->host, &folio, 1);
 	return 0;
 }
 
-static void ihfs_readahead(struct readahead_control *rac)
+/* Read the folios in fol[0..n) (consecutive, locked, inside one 64 KiB block) with one host call; past the host file's end they are zeros. */
+static int ihfs_fill(struct file *file, struct folio **fol, unsigned int n)
 {
-	struct folio *fol[IHFS_RA_FOLIOS], *f;
-	unsigned int n = 0;
-
-	while ((f = readahead_folio(rac))) {
-		if (n && folio_index(f) != folio_index(fol[n - 1]) + folio_nr_pages(fol[n - 1])) {
-			ihfs_read_folios(rac->file, rac->mapping->host, fol, n);
-			n = 0;
-		}
-		fol[n++] = f;
-		if (n == IHFS_RA_FOLIOS) {
-			ihfs_read_folios(rac->file, rac->mapping->host, fol, n);
-			n = 0;
-		}
-	}
-	if (n)
-		ihfs_read_folios(rac->file, rac->mapping->host, fol, n);
-}
-
-static int ihfs_write_through(struct file *file, struct inode *inode, loff_t pos, void *data, size_t len)
-{
-	struct lkl_host_iovec iov = { .base = data, .len = len };
-	struct lkl_host_fs_request r = { .offset = pos, .iov = &iov, .iovcnt = 1, .length = len };
-	char *path = ihfs_file_path(file, inode);
+	struct lkl_host_iovec iov[IHFS_BLOCK_PAGES];
+	struct lkl_host_fs_request r = { .offset = folio_pos(fol[0]), .iov = iov, .iovcnt = n };
+	unsigned long got, off;
+	char *path = ihfs_dentry_path(file_dentry(file));
+	unsigned int i;
 	int err;
 
 	if (!path)
 		return -ENOMEM;
-	err = ihfs_call(LKL_HOST_FS_WRITE, path, &r);
+	for (i = 0; i < n; i++) {
+		iov[i].base = folio_address(fol[i]);
+		iov[i].len = folio_size(fol[i]);
+		r.length += folio_size(fol[i]);
+	}
+	err = ihfs_call(LKL_HOST_FS_READ, path, &r);
 	__putname(path);
 	if (err)
 		return err;
-	return r.length;
+	got = r.length;
+	for (i = 0, off = 0; i < n; i++) {
+		size_t sz = folio_size(fol[i]);
+		size_t have = got > off ? min_t(unsigned long, got - off, sz) : 0;
+
+		if (have < sz)
+			memset(folio_address(fol[i]) + have, 0, sz - have);
+		off += sz;
+	}
+	return 0;
+}
+
+static void ihfs_read_folios(struct file *file, struct folio **fol, unsigned int n)
+{
+	int err = ihfs_fill(file, fol, n);
+	unsigned int i;
+
+	for (i = 0; i < n; i++)
+		folio_end_read(fol[i], err == 0);
+}
+
+static int ihfs_read_folio(struct file *file, struct folio *folio)
+{
+	ihfs_read_folios(file, &folio, 1);
+	return 0;
+}
+
+/* Does @next go into the same host transfer as the @n folios already in fol[]? */
+static bool ihfs_joins(struct folio **fol, unsigned int n, struct folio *next)
+{
+	return folio_index(next) == folio_index(fol[n - 1]) + folio_nr_pages(fol[n - 1]) &&
+	       folio_pos(next) >> IHFS_BLOCK_SHIFT == folio_pos(fol[0]) >> IHFS_BLOCK_SHIFT;
+}
+
+static void ihfs_readahead(struct readahead_control *rac)
+{
+	struct folio *fol[IHFS_BLOCK_PAGES], *f;
+	unsigned int n = 0;
+
+	while ((f = readahead_folio(rac))) {
+		if (n && !ihfs_joins(fol, n, f)) {
+			ihfs_read_folios(rac->file, fol, n);
+			n = 0;
+		}
+		fol[n++] = f;
+	}
+	if (n)
+		ihfs_read_folios(rac->file, fol, n);
 }
 
 static int ihfs_write_begin(struct file *file, struct address_space *mapping, loff_t pos, unsigned int len, struct folio **foliop, void **fsdata)
 {
-	*foliop = __filemap_get_folio(mapping, pos >> PAGE_SHIFT, FGP_WRITEBEGIN, mapping_gfp_mask(mapping));
-	if (IS_ERR(*foliop))
-		return PTR_ERR(*foliop);
+	struct folio *folio = __filemap_get_folio(mapping, pos >> PAGE_SHIFT, FGP_WRITEBEGIN, mapping_gfp_mask(mapping));
+	int err;
+
+	if (IS_ERR(folio))
+		return PTR_ERR(folio);
+	*foliop = folio;
+	if (folio_test_uptodate(folio) || len == folio_size(folio))
+		return 0;
+	/* Part of a page: the rest of it must be what the file holds, since the whole page is written back. */
+	if (folio_pos(folio) >= i_size_read(mapping->host)) {
+		folio_zero_range(folio, 0, folio_size(folio));
+	} else {
+		err = ihfs_fill(file, &folio, 1);
+		if (err) {
+			folio_unlock(folio);
+			folio_put(folio);
+			return err;
+		}
+	}
+	folio_mark_uptodate(folio);
 	return 0;
 }
 
@@ -731,60 +873,143 @@ static int ihfs_write_end(struct file *file, struct address_space *mapping, loff
 			  void *fsdata)
 {
 	struct inode *inode = mapping->host;
-	size_t from = offset_in_folio(folio, pos);
-	int done = ihfs_write_through(file, inode, pos, folio_address(folio) + from, copied);
 
-	if (done > 0) {
-		if (!folio_test_uptodate(folio) && done == folio_size(folio))
+	if (!folio_test_uptodate(folio)) {
+		if (copied < len)
+			copied = 0;		/* a whole page that did not arrive whole: retried */
+		else
 			folio_mark_uptodate(folio);
-		if (pos + done > i_size_read(inode))
-			i_size_write(inode, pos + done);
+	}
+	if (copied) {
+		folio_mark_dirty(folio);
+		spin_lock(&inode->i_lock);
+		if (pos + copied > i_size_read(inode))
+			i_size_write(inode, pos + copied);
+		IHFS_I(inode)->wseq++;
+		spin_unlock(&inode->i_lock);
+		inode_set_mtime_to_ts(inode, inode_set_ctime_current(inode));
 	}
 	folio_unlock(folio);
 	folio_put(folio);
-	return done;
+	return copied;
 }
 
-/* A shared mmap dirtied a page: write it back through. */
-static int ihfs_writepage(struct page *page, struct writeback_control *wbc)
+/* Write the folios in fol[0..n) (under writeback, consecutive, inside one 64 KiB block) with one host call, as far as the file reaches. */
+static int ihfs_write_folios(struct inode *inode, struct folio **fol, unsigned int n)
 {
-	struct folio *folio = page_folio(page);
-	struct inode *inode = folio->mapping->host;
-	loff_t pos = folio_pos(folio), size = i_size_read(inode);
-	size_t len = folio_size(folio);
+	struct ihfs_sb *sbi = IHFS_SB(inode->i_sb);
+	struct lkl_host_iovec iov[IHFS_BLOCK_PAGES];
+	struct lkl_host_fs_request r = { .offset = folio_pos(fol[0]) };
+	struct dentry *dentry;
+	size_t len = 0;
+	unsigned int i, cnt = 0;
+	loff_t size;
+	char *path;
 	int err = 0;
 
-	if (pos >= size) {
-		folio_unlock(folio);
-		return 0;
+	down_read(&sbi->move);
+	size = i_size_read(inode);
+	for (i = 0; i < n && folio_pos(fol[i]) < size; i++, cnt++) {
+		iov[i].base = folio_address(fol[i]);
+		iov[i].len = min_t(loff_t, folio_size(fol[i]), size - folio_pos(fol[i]));
+		len += iov[i].len;
 	}
-	if (pos + len > size)
-		len = size - pos;
-	folio_start_writeback(folio);
-	err = ihfs_write_through(NULL, inode, pos, folio_address(folio), len);
-	if (err != (int)len) {
-		mapping_set_error(folio->mapping, err < 0 ? err : -EIO);
-		/* the caller cleared the dirty bit; the error is reported through the mapping */
-		err = err < 0 ? err : -EIO;
-	} else
-		err = 0;
-	folio_end_writeback(folio);
-	folio_unlock(folio);
+	dentry = d_find_alias(inode);		/* none: the file was deleted, nothing can read the data back */
+	if (dentry && len) {
+		path = ihfs_dentry_path(dentry);
+		if (path) {
+			err = ihfs_write_iov(path, &r, iov, cnt, len);
+			__putname(path);
+		} else {
+			err = -ENOMEM;
+		}
+	}
+	dput(dentry);
+	up_read(&sbi->move);
+	if (err)
+		mapping_set_error(inode->i_mapping, err);
+	ihfs_changed(inode);
+	for (i = 0; i < n; i++)
+		folio_end_writeback(fol[i]);
+	return err;
+}
+
+static int ihfs_writepages(struct address_space *mapping, struct writeback_control *wbc)
+{
+	struct folio *fol[IHFS_BLOCK_PAGES], *folio = NULL;
+	unsigned int n = 0;
+	int error = 0, ret = 0, err;
+
+	while ((folio = writeback_iter(mapping, wbc, folio, &error))) {
+		if (n && !ihfs_joins(fol, n, folio)) {
+			err = ihfs_write_folios(mapping->host, fol, n);
+			ret = ret ?: err;
+			n = 0;
+		}
+		folio_start_writeback(folio);
+		folio_unlock(folio);
+		fol[n++] = folio;
+	}
+	if (n) {
+		err = ihfs_write_folios(mapping->host, fol, n);
+		ret = ret ?: err;
+	}
+	return ret ?: error;
+}
+
+/*
+ * close() and the last reference (which a mapping holds after the descriptor is gone) both write the file back: host calls are by path, and the name is certain
+ * to be known only while the file is open.
+ */
+static int ihfs_flush(struct file *file, fl_owner_t id)
+{
+	return file->f_mode & FMODE_WRITE ? filemap_write_and_wait(file->f_mapping) : 0;
+}
+
+static int ihfs_release(struct inode *inode, struct file *file)
+{
+	if (file->f_mode & FMODE_WRITE)
+		filemap_write_and_wait(inode->i_mapping);
+	return 0;
+}
+
+/* The host makes the file (or directory) durable: a new size may still be only in its memory. */
+static int ihfs_host_fsync(struct file *file)
+{
+	struct lkl_host_fs_request r = { };
+	char *path;
+	int err;
+
+	if (d_unlinked(file_dentry(file)))
+		return 0;
+	path = ihfs_dentry_path(file_dentry(file));
+	if (!path)
+		return -ENOMEM;
+	err = ihfs_call(LKL_HOST_FS_FSYNC, path, &r);
+	__putname(path);
 	return err;
 }
 
 static int ihfs_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 {
-	return file_write_and_wait_range(file, start, end);	/* writes are written through; nothing more to flush on the host */
+	int err = file_write_and_wait_range(file, start, end);
+
+	return err ? err : ihfs_host_fsync(file);
+}
+
+static int ihfs_dir_fsync(struct file *file, loff_t start, loff_t end, int datasync)
+{
+	return ihfs_host_fsync(file);
 }
 
 static const struct address_space_operations ihfs_aops = {
 	.read_folio	= ihfs_read_folio,
 	.readahead	= ihfs_readahead,
-	.writepage	= ihfs_writepage,
+	.writepages	= ihfs_writepages,
 	.dirty_folio	= filemap_dirty_folio,
 	.write_begin	= ihfs_write_begin,
 	.write_end	= ihfs_write_end,
+	.migrate_folio	= filemap_migrate_folio,
 };
 
 static const struct file_operations ihfs_file_fops = {
@@ -793,6 +1018,8 @@ static const struct file_operations ihfs_file_fops = {
 	.write_iter	= generic_file_write_iter,
 	.mmap		= generic_file_mmap,
 	.open		= ihfs_open,
+	.flush		= ihfs_flush,
+	.release	= ihfs_release,
 	.fsync		= ihfs_fsync,
 	.splice_read	= filemap_splice_read,
 	.splice_write	= iter_file_splice_write,
@@ -803,7 +1030,7 @@ static const struct file_operations ihfs_dir_fops = {
 	.read		= generic_read_dir,
 	.iterate_shared	= ihfs_readdir,
 	.open		= ihfs_open,
-	.fsync		= noop_fsync,
+	.fsync		= ihfs_dir_fsync,
 };
 
 /* ---- mounting ------------------------------------------------------------------------------------------------------------------------------------------- */
@@ -928,6 +1155,7 @@ static int ihfs_get_tree(struct fs_context *fc)
 	} else
 		sbi->root = kstrdup("", GFP_KERNEL);
 	sbi->write = !(fc->sb_flags & SB_RDONLY);
+	init_rwsem(&sbi->move);
 	fc->s_fs_info = sbi;
 	return get_tree_nodev(fc, ihfs_fill_super);
 }
@@ -992,6 +1220,7 @@ static struct file_system_type ihfs_type = {
 	.name			= "innerhostfs",
 	.init_fs_context	= ihfs_init_fs_context,
 	.kill_sb		= ihfs_kill_sb,
+	.fs_flags		= FS_RENAME_DOES_D_MOVE,
 };
 MODULE_ALIAS_FS("innerhostfs");
 

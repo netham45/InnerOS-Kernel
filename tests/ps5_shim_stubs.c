@@ -41,3 +41,6 @@ void ps5_ds4_bind(const void *bases) { (void)bases; }
 int ps5_ds4_pass(void) { return 0; }
 /* The stats line of ps5_ptpool.c reads the host's lazy-unmap counters (host_mem.c, struct lkl_host_kmap_stats: seven u64); the staged harness has no host layer, so all of them read zero. */
 void lkl_host_kmap_stats(void *out) { unsigned long long *p = out; for (int i = 0; i < 7; i++) p[i] = 0; }
+/* The disk gate (core/dev) around ps5_hostfs.c's host transfers (its own test: tests/ps5_hostfs_host.py). */
+void lkl_blk_gate_io_begin(void *io, unsigned long long off, unsigned long len, int write) { (void)io; (void)off; (void)len; (void)write; }
+void lkl_blk_gate_io_end(void *io) { (void)io; }

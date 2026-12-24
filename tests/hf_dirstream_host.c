@@ -2,7 +2,8 @@
  * hf_dirstream_host.c - core/include/hf_dirstream.h (the resumable directory stream of the PS5 hostfs readdir) against a synthetic FreeBSD 11 directory.
  * The fake "filesystem" hands out getdirentries chunks of up to 64 KiB of struct dirent (padded long reclen, whiteouts, fileno 0, "." and ".."), counts opens and reads, and
  * the checks are: every entry exactly once and in order through small caller buffers, through a caller that takes fewer entries than it was given, linear read count on a large
- * directory, a fresh listing never served from a stale chunk, interleaved listings beyond the slot count, another owner, a too-small buffer.
+ * directory, no descriptor or buffer held between calls (an abandoned listing pins nothing), a fresh listing from the start, interleaved listings beyond the slot count, a
+ * too-small buffer.
  * Output: one JSON line; exit status 0 = all checks passed.
  */
 #include <stdio.h>
@@ -17,7 +18,7 @@ static int fails;
 #define NFD 64
 static struct { int used; char path[64]; long raw; } fds[NFD];
 static long n_open, n_read, n_close, n_live_bufs;
-static int owner_a, owner_b;
+static int td_a;
 
 static long entries_of(const char *p) { return strcmp(p, "/big") == 0 ? 200000 : 700; }
 
@@ -80,7 +81,7 @@ static int b_open(void *td, const char *path, int *fd)
     return 24;
 }
 
-static int b_read(void *td, const char *path, int fd, char *buf, int *got)
+static int b_read(void *td, const char *path, int fd, char *buf, int *got, lkl_s64 *base)
 {
     long n = entries_of(fds[fd].path);
     int pos = 0, rl;
@@ -89,6 +90,7 @@ static int b_read(void *td, const char *path, int fd, char *buf, int *got)
     (void)td; (void)path;
     n_read++;
     CHECK(fds[fd].used);
+    *base = fds[fd].raw;                /* the fake's directory offset is the raw record number */
     while (pos + 600 <= (int)HFDS_BUF && raw_rec(fds[fd].raw, n, buf + pos, &rl, &en)) {
         memset(buf + pos + 8 + (unsigned char)buf[pos + 7] + 1, 0, rl - (8 + (unsigned char)buf[pos + 7] + 1) > 0 ? rl - (8 + (unsigned char)buf[pos + 7] + 1) : 0);
         pos += rl;
@@ -98,16 +100,25 @@ static int b_read(void *td, const char *path, int fd, char *buf, int *got)
     return 0;
 }
 
+static int b_seek(void *td, int fd, lkl_s64 off) { (void)td; CHECK(fds[fd].used); fds[fd].raw = (long)off; return 0; }
 static void b_close(void *td, int fd) { (void)td; CHECK(fds[fd].used); fds[fd].used = 0; n_close++; }
 static void *b_alloc(lkl_u32 n) { n_live_bufs++; return malloc(n); }
 static void b_release(void *p) { n_live_bufs--; free(p); }
-static void *b_owner(void *td) { return td; }
 
-static const struct hfds_ops ops = { b_open, b_read, b_close, b_alloc, b_release, b_owner };
+static const struct hfds_ops ops = { b_open, b_read, b_seek, b_close, b_alloc, b_release };
 static struct hfds ds;
 
 /* One listing through callers' buffers of `len` bytes; the caller keeps at most `take` entries of each answer (0 = all).  Returns entries seen, -1 on error. */
-static long list(void *own, const char *path, unsigned len, int take, long expect)
+static int live_fds(void)
+{
+    int i, n = 0;
+
+    for (i = 0; i < NFD; i++)
+        n += fds[i].used;
+    return n;
+}
+
+static long list(void *td, const char *path, unsigned len, int take, long expect)
 {
     char *buf = malloc(len);
     long idx = 0;
@@ -116,7 +127,9 @@ static long list(void *own, const char *path, unsigned len, int take, long expec
     for (;;) {
         lkl_u32 count, used, eof, j;
         struct lkl_hfs_dirent *d = (struct lkl_hfs_dirent *)buf;
-        int e = hfds_readdir(&ds, &ops, own, path, (lkl_u64)idx, buf, len, &count, &used, &eof), keep;
+        int e = hfds_readdir(&ds, &ops, td, path, (lkl_u64)idx, buf, len, &count, &used, &eof), keep;
+
+        CHECK(live_fds() == 0 && n_live_bufs == 0);
 
         if (e) {
             free(buf);
@@ -148,46 +161,35 @@ static long list(void *own, const char *path, unsigned len, int take, long expec
     return idx;
 }
 
-static int live_fds(void)
-{
-    int i, n = 0;
-
-    for (i = 0; i < NFD; i++)
-        n += fds[i].used;
-    return n;
-}
-
 int main(void)
 {
-    long big = entries_of("/big"), r0, o0, cl0;
+    long big = entries_of("/big");
     int i;
     char p[16];
 
-    /* 1: a large directory through small buffers: one open, reads linear in the directory (chunks), not in the number of calls */
+    /* 1: a large directory through small buffers: reads linear in the number of calls, not quadratic in the directory */
     n_open = n_read = 0;
-    CHECK(list(&owner_a, "/big", 4096, 0, big) == big);
-    o0 = n_open;
-    r0 = n_read;
-    CHECK(o0 <= 2);                                  /* the listing, plus at most the final "nothing after the last entry" rescan */
-    CHECK(r0 < 2 * (big / 1500 + 2) + 8);            /* ~100+ chunks; a re-read from the start would be tens of thousands */
-    CHECK(live_fds() == 0 && n_live_bufs == 0);
+    CHECK(list(&td_a, "/big", 4096, 0, big) == big);
+    CHECK(n_read <= n_open + big / 500 + 8);        /* one chunk per call; a re-read from the start would be millions */
 
     /* 2: the caller keeps fewer entries than it was given (asks for a position behind the last returned one) */
     n_open = n_read = 0;
-    CHECK(list(&owner_a, "/big", 4096, 5, big) == big);
-    CHECK(n_open < 400);                             /* a reopen only when it falls behind a chunk boundary */
-    CHECK(live_fds() == 0 && n_live_bufs == 0);
+    CHECK(list(&td_a, "/big", 4096, 5, big) == big);
+    CHECK(n_read <= n_open + big / 500 + 8);
 
-    /* 3: a listing abandoned half way, then a fresh one (first == 0) is served from the new descriptor, never the stale chunk */
+    /* 3: a listing abandoned half way (its process may be gone) holds nothing; a fresh one starts from the beginning */
     {
         char buf[4096];
-        lkl_u32 c, u, e;
+        lkl_u32 c, u, e, k;
+        lkl_u64 at = 0;
 
-        CHECK(hfds_readdir(&ds, &ops, &owner_a, "/big", 0, buf, sizeof(buf), &c, &u, &e) == 0 && c > 0 && !e);
-        CHECK(live_fds() == 1);
+        for (k = 0; k < 200; k++) {
+            CHECK(hfds_readdir(&ds, &ops, &td_a, "/big", at, buf, sizeof(buf), &c, &u, &e) == 0 && c > 0 && !e);
+            at += c;
+        }
+        CHECK(live_fds() == 0 && n_live_bufs == 0);
     }
-    CHECK(list(&owner_a, "/big", 4096, 0, big) == big);
-    CHECK(live_fds() == 0 && n_live_bufs == 0);      /* the abandoned stream's descriptor was the slot reused */
+    CHECK(list(&td_a, "/big", 4096, 0, big) == big);
 
     /* 4: more concurrent listings than slots, interleaved, each complete */
     {
@@ -207,7 +209,7 @@ int main(void)
                 if (done[i])
                     continue;
                 snprintf(p, sizeof(p), "/s%d", i);
-                CHECK(hfds_readdir(&ds, &ops, &owner_a, p, (lkl_u64)idx[i], bufs[i], 2048, &c, &u, &e) == 0);
+                CHECK(hfds_readdir(&ds, &ops, &td_a, p, (lkl_u64)idx[i], bufs[i], 2048, &c, &u, &e) == 0);
                 d = (struct lkl_hfs_dirent *)bufs[i];
                 for (j = 0; j < c; j++) {
                     char want[16];
@@ -227,22 +229,17 @@ int main(void)
             CHECK(idx[i] == 700);
             free(bufs[i]);
         }
-        CHECK(live_fds() <= HFDS_NCUR);
+        CHECK(live_fds() == 0 && n_live_bufs == 0);
     }
-    /* 5: another owner never uses (or closes) this owner's descriptors; a full table falls back to the stateless read */
-    CHECK(list(&owner_b, "/big", 4096, 0, big) == big);
-    CHECK(list(&owner_a, "/big", 4096, 0, big) == big);
 
-    /* 6: a first entry that does not fit the caller's buffer */
+    /* 5: a first entry that does not fit the caller's buffer */
     {
         char tiny[16];
         lkl_u32 c, u, e;
 
-        CHECK(hfds_readdir(&ds, &ops, &owner_a, "/s1", 0, tiny, sizeof(tiny), &c, &u, &e) == HFDS_EINVAL);
+        CHECK(hfds_readdir(&ds, &ops, &td_a, "/s1", 0, tiny, sizeof(tiny), &c, &u, &e) == HFDS_EINVAL);
     }
-    /* drain what the table still holds: every held descriptor belongs to a slot, nothing leaks beyond the slots */
-    CHECK(live_fds() <= HFDS_NCUR);
-    cl0 = n_close;
-    printf("{\"test\":\"hf_dirstream_host\",\"opens\":%ld,\"reads\":%ld,\"closes\":%ld,\"fails\":%d}\n", n_open, n_read, cl0, fails);
+    CHECK(live_fds() == 0 && n_live_bufs == 0);
+    printf("{\"test\":\"hf_dirstream_host\",\"opens\":%ld,\"reads\":%ld,\"closes\":%ld,\"fails\":%d}\n", n_open, n_read, n_close, fails);
     return fails ? 1 : 0;
 }
