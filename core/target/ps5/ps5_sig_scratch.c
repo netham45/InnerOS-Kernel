@@ -9,6 +9,7 @@
 #include "ps5_fw.h"
 #include "ps5_mm_adapt.h"
 #include "ps5_ownpt.h"
+#include "mm_pte.h"
 #include "lkl_keep.h"
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
@@ -65,7 +66,7 @@ static int sc_map(void *ctx, void **kva, ps5_u64 *uva)
     pa = *(ps5_u64 *)((char *)desc + kab->vm_page_phys_addr);
     for (unsigned k = 0; k < SCRATCH_PAGES; k++) {
         frame[k] = pa + (ps5_u64)k * 4096;
-        acc[k] = 3;                              /* R|W */
+        acc[k] = PS5_ACC_R | PS5_ACC_W | PS5_ACC_A;   /* nothing ages the scratch page: installed accessed, as before */
     }
     e = ps5_own_as_set(slot[i].pmap, SCRATCH_UVA, frame, acc, SCRATCH_PAGES);
     if (e != 0) {

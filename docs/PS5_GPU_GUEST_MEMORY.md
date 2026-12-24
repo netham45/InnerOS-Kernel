@@ -1,0 +1,89 @@
+# GPU memory is guest memory (core side)
+
+System RAM and GPU memory are the same memory on the PS5.  The guest is given all direct memory except the host's own minimum (compositor and display, the GPU server's heap and stacks).  Every GPU buffer (game, desktop GL, driver internals) lives in guest Linux pages that the guest hands to the GPU server; the host maps only pages it was given.  There is no fixed guest/VRAM split and no second GPU memory pool on the host: GPU memory the guest frees is free Linux memory as soon as the server proved it unmapped.
+
+This document covers the core (`core/dev/dev_gpu*.c`, `dev_gpu_vtest.c`, `dev_gpu_virgl.inc`), which sits between the guest's virtio-gpu driver and the GPU server (gpud, vtest protocol).  The guest kernel's virtio-gpu driver owns the limits and allocation policy; gpud owns the host mapping of the pages.
+
+## How much is GPU memory
+
+For guest RAM `T`:
+
+- the floor kept for programs and the kernel's own memory is `min(2560 MiB, T/2)`;
+- `gpu_total = T - floor`, at most `T - 1 GiB`.  BOOT puts exactly that into a movable zone (`movablecore=` on the guest command line, `core/entry/boot.c`, the only place it is computed); the guest driver takes the zone's managed size as its GPU total.  GPU pages come from that zone, so whole 2 MiB blocks can still be made after hours of use;
+- the desktop and driver reserve is 2,592 MiB (1,600 MiB desktop GL + 992 MiB game driver internals: the server's pool chunks), or `gpu_total / 2` when `gpu_total` is less than twice that;
+- `game_heap = gpu_total - reserve`: the most one game may allocate;
+- the desktop's GL video memory is `reserve x 1600 / 2592` (1,600 MiB on the console; 903 MiB with the test bed's 5,488 MiB guest: `gpu_total` 2,928, reserve 1,464, `game_heap` 1,464).
+
+The guest sends `game_heap` and the desktop's GL video memory size with `LKL_SET_LIMITS`; the server advertises them to its drivers.
+
+## Guest <-> core: private virtio-gpu commands
+
+Every entry is a `struct virtio_gpu_mem_entry`; addresses are multiples of 16 KiB.  None of these commands holds the core's GPU worker while the server works on it (maps pages, takes its renderer lock): guest-page blobs wait on their context's connection, `LKL_SIZE_3D` and `LKL_POOL_GIVE` on the server-global connection, `LKL_CREATE_3D_STORAGE` on the virgl anchor; only the commands that need the same connection wait behind them, in order.
+
+| command | request | answer |
+|---|---|---|
+| `0x0f00 LKL_SET_LIMITS` | `game_heap_bytes`, `gl_vram_bytes` | OK_NODATA after the server took them and the core re-read the capsets |
+| `0x0f01 LKL_SIZE_3D` | the fields of RESOURCE_CREATE_3D (`resource_id` 0) | `0x1180 LKL_RESP_SIZE {le64 bytes; le32 alignment}`; 0 bytes = use the normal create |
+| `0x0f02 LKL_CREATE_3D_STORAGE` | a complete RESOURCE_CREATE_3D (hdr.ctx_id = the creating context), `nr_entries`, entries | the resource's GPU storage IS those pages |
+| RESOURCE_CREATE_BLOB, HOST3D, `nr_entries > 0`, Venus context | entries follow | never MAP_BLOB: the guest maps its own pages.  The core sends the request one chunk at a time and waits for each answer without holding its worker: only that context waits while the server maps the pages |
+| `0x0f03 LKL_POOL_GIVE` | `chunk_index`, `nr_entries`, entries (64 MiB per chunk) | OK_NODATA |
+| `0x0f04 LKL_POOL_TAKE` | `chunk_index` | OK_NODATA = the pages are the guest's again; ERR_UNSPEC = still in use, retry at the next pool event |
+| `0x0f05 LKL_BACKING_NONE` | `resource_id` | OK_NODATA: no CPU backing will come for it (see BACKING hold) |
+| `0x0f06 LKL_PROOFS` | - | `0x1181 LKL_RESP_PROOFS {le32 count, pad; le32 resource_ids[count <= 64]}`: resources whose pages the server proved unmapped since the last read |
+| `0x0f07 LKL_CTX_CLOSING` | hdr.ctx_id | OK_NODATA: the guest's DRM file is closing; the server drops that context's devices at once (before CTX_DESTROY, which may wait for proofs) |
+
+**Errors of a create that gives pages** (CREATE_3D_STORAGE, guest-page blob, POOL_GIVE):
+
+- `ERR_OUT_OF_MEMORY`: the server did not map the pages; they stay the guest's.
+- `ERR_INVALID_CONTEXT_ID` (the context's connection is gone) and `ERR_INVALID_PARAMETER` (malformed request; CREATE_3D_STORAGE without virgl): nothing was sent, the pages stay the guest's.
+- `ERR_UNSPEC`: uncertain.  The server may have mapped some of the pages (an EIO answer on the final chunk, a connection lost mid-request).  The pages are counted in the record and the guest must keep them until a proof names the resource id (pool chunks: until a POOL_TAKE succeeds).
+
+**UNREF of a resource with guest-page storage** (CREATE_3D_STORAGE, Venus guest-page blobs) is answered OK_NODATA at once; the pages stay the server's until a proof.  It does not wait for the owner's connection either: while that connection owes an answer (the program's next blob being mapped, a ring wait), the blob's RESOURCE_UNREF is kept and goes out as soon as the connection is free.  The core asks the server to prove that the GPU can no longer reach them: virgl resources with RESOURCE_RETIRE kind OWNER on every virgl connection that imported them, then on the creator's; Venus blobs with kind GUEST_BLOB (6) on the core's connection for server-global requests, retried with backoff (8 ms up to 512 ms) while the server answers "not yet".  There is no deadline: a GPU that never finishes keeps its pages.  A proved resource's id is queued for `LKL_PROOFS` and `1<<10` is raised; the guest frees the pages only then.  A REFUSED proof (or a connection lost before DONE) never reports the id: the guest keeps those pages reserved for the rest of the session.  A context destroyed while its guest-page resources wait for proofs is destroyed at once, except that the CTX_DESTROY of a virgl context that imported a resource still waiting for its proof is held until that proof.
+
+**BACKING hold.**  An in-stream transfer (TRANSFER_3D, COPY_TRANSFER3D on its guest side) naming a resource without CPU backing holds that context's command stream: the bytes before it reach the server, the rest waits.  The core publishes the resource id at config offset 36 and raises `1<<9`.  The guest answers every such request with either the normal ATTACH_BACKING (never queued behind the stream that waits for it) or `LKL_BACKING_NONE`; with NONE, or a refused attach, or an UNREF of the held resource, or no answer within 5 s, the held transfer is left out and the stream resumes in order.  One wanted id at a time.
+
+The guest keeps 16 control-queue descriptors for ATTACH_BACKING, UNREF, `LKL_BACKING_NONE`, `LKL_PROOFS` and `LKL_CTX_CLOSING`, so the answers that let a held stream or a proof move on never wait behind the commands they unblock; a command waiting for queue space drops its buffers' reservation locks meanwhile.
+
+Config space is 40 bytes: `le32 lkl_pool_chunks_wanted` at 32, `le32 lkl_backing_wanted_res` at 36.  Events: `1<<8` POOL (the wanted chunk count changed; the guest holds chunks 0..n-1 and moves n towards it, LIFO), `1<<9` BACKING, `1<<10` PROOFS.
+
+**Old Mesa clients** (Venus HOST3D blobs without entries) still work: the server allocates them from the pool chunks, which are guest pages too.
+
+## Boot ordering
+
+The server's devices allocate only from guest pages, so nothing virgl runs before the guest gave them:
+
+1. BOOT: the core connects, requires `GET_PARAM(VT_PARAM_GUEST_GPU 0x10A7) = [1,1]` (no server without guest memory: BOOT fails), reads the Venus capset, then turns that connection into the pool subscription (`POOL_SUBSCRIBE`); its first answer is in the config before the guest's driver probes.  Only the Venus capset is published.
+2. Guest probe: POOL_GIVE chunks 0..wanted-1, then LKL_SET_LIMITS, then capsets.
+3. On SET_LIMITS the core forwards the limits and re-reads the capsets (virgl 1/2, the retire / runs / scanout probes) on its connection for server-global requests; only then are virgl and the scanout gate (0x10A4) available, and `num_capsets` becomes 3.  A lost pool subscription is re-opened on the next SET_LIMITS.
+
+## Core <-> server (vtest, private)
+
+Runs are `[offset lo, offset hi, length]` in chunks of `VT_RUNS_CHUNK` (128), any order: offset = guest address - RAM base on the PS5 (the FreeBSD test build sends physical addresses, its RAM frames are not contiguous).  Every non-final chunk is answered with one errno; an error on it drops the partial set.  EIO is only ever the final chunk's answer and means "uncertain" (the core answers the guest ERR_UNSPEC).
+
+| command | words | answer |
+|---|---|---|
+| `0x120 SET_LIMITS` | heap lo/hi, gl vram lo/hi | errno |
+| `0x121 SIZE_3D` | the 11 words of RESOURCE_CREATE_GLOBAL, id 0 | errno, bytes lo/hi, alignment |
+| `0x122 CREATE_GLOBAL_STORAGE` (a virgl context's connection) | 11 create words, total, start, n, runs | errno per chunk |
+| `0x123 RESOURCE_CREATE_BLOB_PAGES` (the Venus context's connection) | type, flags, size lo/hi, blob id lo/hi, total, start, n, runs | errno per chunk; final: errno, res_id (two words even on error) |
+| `0x124 POOL_GIVE` | index, total, start, n, runs | errno |
+| `0x125 POOL_TAKE` | index | errno (EBUSY = in use) |
+| `0x126 POOL_SUBSCRIBE` (the BOOT connection) | - | wanted chunks, then one unsolicited word per change |
+| `0x127 GUEST_PAGES_RELEASE` | - | errno (EBUSY = not yet), bytes lo/hi still mapped |
+| `0x128 CONTEXT_CLOSING` (the Venus context's connection) | - | none |
+| RESOURCE_RETIRE `[6 GUEST_BLOB, srv_id, nonce]` | - | the retire answer; DONE = every page of that blob unmapped |
+| RESOURCE_IMPORT `[srv_id, size lo, size hi, 1]`, no fd | - | the server's guest-page resource imported into another virgl context |
+
+The server checks with `LKL_CTL_RAM` `LKL_RAM_MAP_ROOM` (bytes in `donated`, answer in `taken`) that Sony's page-table pool keeps its floor before it maps guest pages; no room = ENOMEM for that create.
+
+## The record and teardown
+
+`lkl_host_gpu_guest_bytes` (core/host) counts the guest bytes the server may map: added when the server accepted them (or answered "uncertain"), removed only on its proof (or a pool TAKE it accepted).  It outlives the device.  While it is nonzero the target releases no guest RAM and HALT refuses (`gpu-guest-pages`).  On the PS5 the pages are recorded in the page-ownership ledger as class `gpu` (`gpu-guest-pages`).  2D dumb scanout windows the server maps count too.
+
+At device teardown the core takes back every pool chunk and asks the server to release the rest (`GUEST_PAGES_RELEASE`), retrying (10 ms up to 250 ms) until the server answers that nothing is mapped; only then is the record cleared.  Meanwhile HALT returns EBUSY.  A server that cannot be reached proves it only once every server process the core ever connected to has exited: the core learns each one's pid from its connection (`LOCAL_PEERCRED`) and asks the kernel whether it still exists (`kq_op` `LKL_KQ_PROC_GONE`: no such process, or a zombie, whose address space is gone).  A server that is alive but silent, or whose pid the core cannot learn or check (the PS5 tables answer neither), keeps the guest's RAM claimed: HALT refuses rather than hand pages the GPU may still write to back to the host.
+
+## The donation on the PS5
+
+The launcher donates one contiguous run of direct memory, 2 MiB aligned and a multiple of 2 MiB, through Sony's DMAP (`LKL_RAM_F_DMAP`).  Sony maps direct memory uncached in 1 GiB DMAP leaves; BOOT switches exactly the guest's 2 MiB-rounded range (guest RAM, page-table reserve, task stacks) to write-back with Sony's `pmap_change_attr` (recipe `ps5.func.pmap_change_attr`), which splits a partly covered GiB into 2 MiB leaves with one page of domain 0's page-table pool.  The switch is refused while that pool is at its floor (`PS5_PTPOOL_FLOOR`, 1024 pages) or when a leaf is neither uncached nor write-back; HALT puts the range back to uncached (a split GiB stays split: Sony never re-promotes).
+
+The guest's RAM is that one physical run, so the core keeps no frame table: guest frame `i` is at `base + i * 4 KiB` (`lkl_ram_linear_pa`).  The core's own share of the donation is the page-table reserve (96 MiB whatever the RAM size), the task stacks, the disk buffers, the GPU device's one 4 MiB transfer buffer (guest transfers go through it in pieces) and the page-ownership ledger (4 bytes per 4 KiB of the donation, the last pages of the write-back range).  When the GPU server maps guest pages (RAMMAP exports), every whole 2 MiB of contiguous, 2 MiB-aligned frames at a 2 MiB-aligned address is one 2 MiB leaf and takes no page table from the reserve; the server should place its mappings of large buffers 2 MiB aligned.

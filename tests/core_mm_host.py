@@ -19,26 +19,23 @@ def main():
     ap.add_argument("--tsan", action="store_true")
     ap.add_argument("--timeout", type=int, default=150)
     ap.add_argument("--ps5", action="store_true", help="MOCK_PS5 build: the PS5 projector (core/target/ps5) over a scripted Sony pmap model")
-    ap.add_argument("--dmem", action="store_true", help="run only the PS5 Direct registration fixture")
     ap.add_argument("--rammap-quiesce", action="store_true", help="run only the PS5 RAMMAP HALT fixture")
     ap.add_argument("--map-slots", action="store_true", help="run only the independent 4 KiB frame PS5 projector fixture (scattered frames, one-page MAPs)")
     ap.add_argument("--donation", action="store_true", help="run only the PS5 donor/SDK offset registry fixture")
-    ap.add_argument("--host-mem-dmap", action="store_true", help="PS5: donated host RAM release with pinned GPU loan")
+    ap.add_argument("--host-mem-dmap", action="store_true", help="PS5: donated host RAM through the DMAP view, released at HALT")
     ap.add_argument("--rammap", action="store_true", help="run only the PS5 RAMMAP owned-page-table fixtures (windows, mapping, budget, teardown, HALT barrier); with --smp the production core's variants")
     ap.add_argument("--smp", action="store_true", help="PS5: build with -DLKL_SMP=1 (the production core's SMP variants of the projector, reserve guard and RAMMAP)")
     ap.add_argument("--pt-pressure", action="store_true", help="PS5: page-table reserve, pool and projection pressure cases")
     a = ap.parse_args()
-    if a.rammap and (not a.ps5 or a.dmem or a.rammap_quiesce):
-        ap.error("--rammap requires --ps5 without --dmem / --rammap-quiesce")
-    if a.dmem and not a.ps5:
-        ap.error("--dmem requires --ps5")
-    if a.rammap_quiesce and (not a.ps5 or a.dmem):
-        ap.error("--rammap-quiesce requires --ps5 without --dmem")
-    if a.map_slots and (not a.ps5 or a.dmem or a.rammap_quiesce):
+    if a.rammap and (not a.ps5 or a.rammap_quiesce):
+        ap.error("--rammap requires --ps5 without --rammap-quiesce")
+    if a.rammap_quiesce and not a.ps5:
+        ap.error("--rammap-quiesce requires --ps5")
+    if a.map_slots and (not a.ps5 or a.rammap_quiesce):
         ap.error("--map-slots requires --ps5 without another fixture selection")
-    if a.donation and (not a.ps5 or a.dmem or a.rammap_quiesce or a.map_slots):
+    if a.donation and (not a.ps5 or a.rammap_quiesce or a.map_slots):
         ap.error("--donation requires --ps5 without another fixture selection")
-    if a.host_mem_dmap and (not a.ps5 or a.dmem or a.rammap_quiesce or a.map_slots or a.donation):
+    if a.host_mem_dmap and (not a.ps5 or a.rammap_quiesce or a.map_slots or a.donation):
         ap.error("--host-mem-dmap requires --ps5 without another fixture selection")
     os.makedirs(OUT, exist_ok=True)
     exe = os.path.join(OUT, "core_mm_host" + ("_ps5" if a.ps5 else "") + ("_smp" if a.smp else "") + ("_tsan" if a.tsan else ""))
@@ -67,8 +64,6 @@ def main():
     runs = []
     if b.returncode == 0:
         cmd = ["setarch", "-R", exe] if a.tsan else [exe]
-        if a.dmem:
-            cmd.append("--dmem")
         if a.rammap:
             cmd.append("--rammap")
         if a.rammap_quiesce:

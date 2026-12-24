@@ -1,0 +1,143 @@
+{
+ "acceptance": [
+  {
+   "run": "acceptance-20261223T230912",
+   "summary": "A1 FAIL, A2 FAIL, A3 FAIL, A4 FAIL, A5 FAIL; window read-backs of an earlier frame (count, frames back): {'c1': [1, 2], 'c2': [3, 2], 'c4': [1, 2], 'c5': [2, 2]}",
+   "failure_shown": true,
+   "passed": false
+  }
+ ],
+ "oom": [
+  {
+   "run": "oom-20261224T001940",
+   "summary": "out of memory: killed nothing; still alive: GPU holder 1, the 25 % program 1",
+   "failure_shown": true,
+   "passed": false
+  }
+ ],
+ "r3": [
+  {
+   "run": "r3-20261223T231352",
+   "summary": "NOT A MEASUREMENT: virtio-gpu wedged: ps5: vq dev=16/3 q=0 kind=done avail=7725 taken=7725 used=7597 unproc=0 owned=128 stuck_ms=60225 step=3 int=0 irq_pend_ms=0",
+   "failure_shown": false,
+   "passed": false,
+   "wedged": true
+  },
+  {
+   "run": "r3-20261223T231859",
+   "summary": "NOT A MEASUREMENT: virtio-gpu wedged: ps5: vq dev=16/3 q=0 kind=done avail=7748 taken=7748 used=7620 unproc=0 owned=128 stuck_ms=60211 step=3 int=0 irq_pend_ms=0",
+   "failure_shown": false,
+   "passed": false,
+   "wedged": true
+  },
+  {
+   "run": "r3-20261223T232356",
+   "summary": "NOT A MEASUREMENT: virtio-gpu wedged: ps5: vq dev=16/3 q=0 kind=done avail=7728 taken=7728 used=7600 unproc=0 owned=128 stuck_ms=60184 step=3 int=0 irq_pend_ms=0",
+   "failure_shown": false,
+   "passed": false,
+   "wedged": true
+  }
+ ],
+ "r4": [
+  {
+   "run": "r4-20261223T232853",
+   "summary": "NOT A MEASUREMENT: virtio-gpu wedged: ps5: vq dev=16/3 q=0 kind=done avail=7645 taken=7645 used=7517 unproc=0 owned=128 stuck_ms=60042 step=3 int=0 irq_pend_ms=0",
+   "failure_shown": false,
+   "passed": false,
+   "wedged": true
+  },
+  {
+   "run": "r4-20261223T233352",
+   "summary": "NOT A MEASUREMENT: virtio-gpu wedged: ps5: vq dev=16/3 q=0 kind=done avail=1173 taken=1173 used=1057 unproc=0 owned=116 stuck_ms=60099 step=3 int=0 irq_pend_ms=0",
+   "failure_shown": false,
+   "passed": false,
+   "wedged": true
+  },
+  {
+   "run": "r4-20261223T233901",
+   "summary": "NOT A MEASUREMENT: virtio-gpu wedged: ps5: vq dev=16/3 q=0 kind=done avail=7564 taken=7564 used=7437 unproc=0 owned=127 stuck_ms=60040 step=3 int=0 irq_pend_ms=0",
+   "failure_shown": false,
+   "passed": false,
+   "wedged": true
+  }
+ ],
+ "r5": [
+  {
+   "run": "r5-20261223T234407",
+   "summary": "NOT A MEASUREMENT: virtio-gpu wedged: ps5: vq dev=16/3 q=0 kind=done avail=7290 taken=7290 used=7163 unproc=0 owned=127 stuck_ms=60262 step=3 int=0 irq_pend_ms=0",
+   "failure_shown": false,
+   "passed": false,
+   "wedged": true
+  },
+  {
+   "run": "r5-20261223T234916",
+   "summary": "NOT A MEASUREMENT: virtio-gpu wedged: ps5: vq dev=16/3 q=0 kind=done avail=836 taken=836 used=712 unproc=0 owned=124 stuck_ms=60125 step=3 int=0 irq_pend_ms=0",
+   "failure_shown": false,
+   "passed": false,
+   "wedged": true
+  },
+  {
+   "run": "r5-20261223T235412",
+   "summary": "NOT A MEASUREMENT: virtio-gpu wedged: ps5: vq dev=16/3 q=0 kind=done avail=7279 taken=7279 used=7151 unproc=0 owned=128 stuck_ms=60241 step=3 int=0 irq_pend_ms=0",
+   "failure_shown": false,
+   "passed": false,
+   "wedged": true
+  }
+ ],
+ "r6": [
+  {
+   "run": "r6-20261223T235908",
+   "summary": "after 5 min of churn at ~90 %: 0 of 64 2 MiB GPU pieces failed, alloc p99/max [0.3, 0.4] ms; page moves failed None; churn {'t': 1798095901.426, 'event': 'done', 'allocs': 658527, 'frees': 658527, 'failures': 0, 'corrupt': 0, 'live_mib': 0.0, 'mem_available_kb': 1513248}",
+   "failure_shown": false,
+   "passed": true
+  }
+ ],
+ "r7": [
+  {
+   "run": "r7-20261224T000524",
+   "summary": "killed mid-frame holding 1024 MiB: 1025 MiB back (guest + host pool) 2 s later; after the GPU server died: a new Vulkan program exited 1 (124 = hung), holder alive 1; session end with GPU memory held: {'ORDERLY_POWEROFF': 'pid1-exited', 'HALT': '0', 'RESET': '0', 'UNLOAD': '0'}",
+   "failure_shown": false,
+   "passed": true
+  }
+ ],
+ "r8": [
+  {
+   "run": "r8-20261224T000843",
+   "summary": "10 min of 16 devices churning small buffers: memory not owned by a live buffer 0.003 of the live amount; after: MemAvailable 2787.9 -> 2815.7 MiB, pool {'used_mib': 30, 'cap_mib': 2784, 'failed': 0} -> {'used_mib': 30, 'cap_mib': 2784, 'failed': 0}",
+   "failure_shown": false,
+   "passed": true
+  }
+ ],
+ "s1": [
+  {
+   "run": "s1-20261223T163739",
+   "summary": "1 of 11 GPU allocations failed (program exit 134); first at 640 MiB held of a 10205 MiB heap with 4724.5 MiB available in the guest; host pool refused 64 MiB at 723/736 MiB used",
+   "failure_shown": true,
+   "passed": false
+  }
+ ],
+ "s2": [
+  {
+   "run": "s2-20261223T164114",
+   "summary": "7615.3 MiB swapped out while running 3072 MiB of programs; the host pool had at least 1986 MiB idle the whole time",
+   "failure_shown": true,
+   "passed": false
+  }
+ ],
+ "s3": [
+  {
+   "run": "s3-20261223T165335",
+   "summary": "6 of 6 desktop GL programs lost their graphics after the game filled the pool (pool {'used_mib': 4262, 'cap_mib': 4320, 'failed': 0}); 0 clean; window read-backs of an earlier frame (count, frames back): {'a1': [1, None], 'a3': [2, None]}",
+   "failure_shown": true,
+   "passed": false
+  }
+ ],
+ "zink": [
+  {
+   "run": "zink-20261224T002238",
+   "summary": "192 MiB of GL resources: host memory taken beside their guest storage while streaming 308 MiB (pool 30 -> 52 -> max 360 MiB); guest MemAvailable 2791.3 -> 2589.5 MiB",
+   "failure_shown": null,
+   "passed": true
+  }
+ ]
+}

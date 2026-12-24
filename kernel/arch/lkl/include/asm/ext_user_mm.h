@@ -74,6 +74,9 @@ bool lkl_ext_user_pmd_clear(struct mm_struct *mm, unsigned long address,
 #endif
 void lkl_ext_user_tlb_flush(struct mm_struct *mm, unsigned long start,
 			    unsigned long end);
+/* Read and clear the native accessed bit of [address, address + length) in every projector of mm (PTE lock held; never sleeps).  True when one was set. */
+bool lkl_ext_user_native_young(struct mm_struct *mm, unsigned long address,
+			       unsigned long length);
 
 int lkl_ext_user_prepare_unmap(struct mm_struct *mm, unsigned long start,
 			       unsigned long end);

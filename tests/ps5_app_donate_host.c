@@ -247,10 +247,19 @@ int main(void)
     CHECK(ps5wl_donation_return(&ops, &d) == 0 && !d.donated && !core_donated);
     CHECK(ps5wl_donation_release(&ops, &d) == 0 && live_allocs() == 0 && pool_left == pool_total && bad_unmap == 0 && bad_release == 0 && d.n == 0);
     CHECK(ps5wl_donation_return(&ops, &d) == 0 && ps5wl_donation_release(&ops, &d) == 0);                                                  /* idempotent on an empty donation */
-    /* the 12 GiB desktop donation (docs/PS5_PT_CAPACITY_DESIGN.md L0): twelve whole 1 GiB-aligned, physically contiguous GiB; above 16 GiB refused */
+    /* the 12 GiB desktop donation (docs/PS5_PT_CAPACITY_DESIGN.md L0): twelve GiB extents of one 2 MiB-aligned, physically contiguous run; above 16 GiB refused */
     reset(16ll << 30);
     CHECK(ps5wl_donation_alloc(&ops, &d, 12288, 1024) == 0 && d.n == 12 && d.total == (12ull << 30) && live_allocs() == 12 && live_maps() == 12);
-    CHECK(fa[11].phys == fa[0].phys + (11ll << 30) && (fa[0].phys & ((1ll << 30) - 1)) == 0);
+    CHECK(fa[11].phys == fa[0].phys + (11ll << 30) && (fa[0].phys & ((2ll << 20) - 1)) == 0);
+    CHECK(ps5wl_donation_release(&ops, &d) == 0 && live_allocs() == 0 && pool_left == pool_total);
+    /* the DMAP donation is any whole number of 2 MiB: 10 GiB + 736 MiB is ten GiB extents and a 736 MiB tail, back to back; an odd MiB count is refused */
+    reset(16ll << 30);
+    CHECK(ps5wl_donation_alloc(&ops, &d, 10976, 1024) == 0 && d.n == 11 && d.total == (10976ull << 20) && d.ext[10].len == (736ull << 20));
+    CHECK(fa[10].phys == fa[0].phys + (10ll << 30));
+    CHECK(ps5wl_donation_release(&ops, &d) == 0 && live_allocs() == 0 && pool_left == pool_total);
+    CHECK(ps5wl_donation_alloc(&ops, &d, 10977, 1024) == -EINVAL && live_allocs() == 0);
+    reset(16ll << 30);
+    CHECK(ps5wl_donation_alloc(&ops, &d, 12288, 1024) == 0);
     CHECK(ps5wl_donation_release(&ops, &d) == 0 && live_allocs() == 0 && live_maps() == 0 && pool_left == pool_total && bad_release == 0);
     reset(32ll << 30);
     CHECK(ps5wl_donation_alloc(&ops, &d, 16385, 1024) == -EINVAL && live_allocs() == 0);
@@ -258,7 +267,7 @@ int main(void)
     reset(16ll << 30);
     gap_before_alloc = 5;
     CHECK(ps5wl_donation_alloc(&ops, &d, 12288, 1024) == -ENOMEM && live_allocs() == 0 && live_maps() == 0 && pool_left == pool_total && d.n == 0);
-    CHECK(strstr(last_log, "not 1 GiB aligned / not contiguous") != NULL || strstr(last_log, "released") != NULL);
+    CHECK(strstr(last_log, "not 2 MiB aligned / not contiguous") != NULL || strstr(last_log, "released") != NULL);
     gap_before_alloc = 0;
     /* An unrelated direct allocation can stay live while the donated
      * extents are returned. Only account for this donation's own releases. */
@@ -349,13 +358,12 @@ int main(void)
     }
     CHECK(ps5wl_donation_return(&window_ops, &d) == 0 &&
           ps5wl_donation_release(&window_ops, &d) == 0 && pool_left == pool_total);
-    /* Whole GiB extents must request physical GiB alignment for the
-     * core's guest-lifetime WB switch of the direct-map PDPE leaves. */
+    /* The DMAP donation's extents request 2 MiB physical alignment: the core's guest-lifetime write-back switch of the direct map works in 2 MiB units. */
     reset(12ll << 30);
     CHECK(ps5wl_donation_alloc(&ops, &d, 4096, 1024) == 0 &&
-          d.n == 4 && last_alloc_align == (1ull << 30));
+          d.n == 4 && last_alloc_align == (2ull << 20));
     for (unsigned i = 0; i < d.n; i++)
-        CHECK((d.ext[i].phys % (1ll << 30)) == 0 &&
+        CHECK((d.ext[i].phys % (2ll << 20)) == 0 &&
               d.ext[i].len == (1ull << 30));
     CHECK(ps5wl_donation_donate_ex(&ops, &d, LKL_RAM_F_DMAP) == 0 &&
           core_donate_calls == 1 && core_runs == 4 &&

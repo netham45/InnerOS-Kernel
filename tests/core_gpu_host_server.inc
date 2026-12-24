@@ -54,6 +54,7 @@ struct srv_conn {
     u64 work_seq, retired_seq;                   /* native work the stream has started / the renderer has retired (a proof waits for the work started before its request) */
     u64 ret_nonce, ret_snap;                     /* the proof in progress and the work_seq when its request arrived */
     u32 jit;                                     /* S.proof_jitter: this connection's own pseudo-random state */
+    u32 reply_as;                                /* nonzero: srv_reply answers under this command (a request served by another command's handler) */
 };
 
 static struct {
@@ -77,10 +78,6 @@ static struct {
     int slow_ms;                                 /* delay before every reply */
     int stream_delay_ms;                         /* execute a submitted vrend command stream this many ms after receiving it (the transfer then runs late) */
     int stream_exec;                             /* command streams executed so far */
-    int dmem_support;                            /* GET_PARAM(0x10A3) answers 1: Venus RESOURCE_CREATE_BLOB replies carry the 24-byte kind record (docs/PS5_DMEM_BLOB_POOL.md) */
-    u64 dmem_pool, dmem_next;                    /* the pool handle a kind-1 reply names and the next slice offset (advances by the blob's size rounded to 16 KiB) */
-    int dmem_kind;                               /* -1 = kind 1 for a MAPPABLE blob without SHAREABLE / CROSS_DEVICE, kind 0 otherwise; 0 / 1 = forced for every blob */
-    int dmem_bad;                                /* 1 = reserved word nonzero, 2 = slice offset not 16 KiB aligned, 3 = unknown kind 7 */
     int runs_support;                            /* GET_PARAM(0x10A1) answers 1 and RESOURCE_ATTACH_RUNS (0x10A) works: the fake renderer's iov is the test guest RAM itself */
     int scanout_support;                         /* GET_PARAM(0x10A4) answers 1 and SCANOUT_EXPORT (0x10B) / SCANOUT_RELEASE (0x10C) work (the zero-copy presentation) */
     int scanout_status;                          /* nonzero: the next SCANOUT_EXPORT answers this errno */
@@ -240,7 +237,11 @@ static int srv_send_fds(int sock, const int *fds, int nfds)
 static void srv_reply(struct srv_conn *c, u32 cmd, const void *data, u32 words)
 {
     u32 h[2];
-    int junk = srv_mb(MB_GARBAGE, (int)cmd);
+    int junk;
+
+    if (c->reply_as != 0)
+        cmd = c->reply_as;
+    junk = srv_mb(MB_GARBAGE, (int)cmd);
 
     if (__atomic_load_n(&S.slow_ms, __ATOMIC_RELAXED))
         usleep((useconds_t)__atomic_load_n(&S.slow_ms, __ATOMIC_RELAXED) * 1000);
@@ -355,6 +356,7 @@ static int srv_recv_fd(int sock)
 }
 static u64 g_last_blob_id;
 #include "core_gpu_host_virgl_server.inc"
+#include "core_gpu_host_guest.inc"
 
 #if LKL_PDISP_TESTS
 static void pd_retire_later(int conn, u32 sync, u64 value);       /* core_gpu_host_pipe.inc: the modelled GPU retires the sync point later */
@@ -439,9 +441,8 @@ static void *srv_conn_main(void *arg)
                     if (p[0] == 0x100 && __atomic_load_n(&S.import_support, __ATOMIC_RELAXED)) {
                         r[0] = 1;
                         r[1] = 1;
-                    } else if (p[0] == 0x10A3 && __atomic_load_n(&S.dmem_support, __ATOMIC_RELAXED)) {
-                        r[0] = 1;
-                        r[1] = 1;
+                    } else if (p[0] == 0x10A7) {
+                        r[0] = r[1] = !__atomic_load_n(&G.missing, __ATOMIC_RELAXED);     /* guest memory (core_gpu_host_guest.inc) */
                     } else if (p[0] == 0x10A4 && __atomic_load_n(&S.scanout_support, __ATOMIC_RELAXED)) {
                         r[0] = 1;
                         r[1] = (u32)__atomic_load_n(&S.scanout_support, __ATOMIC_RELAXED);    /* 1 = 3D images, 2 = 3D + dumb pages */
@@ -754,35 +755,6 @@ static void *srv_conn_main(void *arg)
                     }
                 pthread_mutex_unlock(&S.mu);
                 srv_reply(c, cmd, r, 1);
-                if (__atomic_load_n(&S.dmem_support, __ATOMIC_RELAXED)) {
-                    const int forced = __atomic_load_n(&S.dmem_kind, __ATOMIC_RELAXED);
-                    const int pool_ok = (p[1] & 1u) != 0 && (p[1] & 6u) == 0;     /* MAPPABLE, neither SHAREABLE nor CROSS_DEVICE */
-                    const int kind1 = forced >= 0 ? forced == 1 : pool_ok;
-                    const int bad = __atomic_load_n(&S.dmem_bad, __ATOMIC_RELAXED);
-                    u32 rec[6] = { kind1 ? 1u : 0u, 0, 0, 0, 0, 0 };
-                    u64 off = __atomic_load_n(&S.dmem_next, __ATOMIC_RELAXED);
-
-                    if (kind1) {
-                        const u64 h = __atomic_load_n(&S.dmem_pool, __ATOMIC_RELAXED);
-
-                        __atomic_store_n(&S.dmem_next, off + ((size + 16383u) & ~16383ull), __ATOMIC_RELAXED);
-                        rec[2] = (u32)h; rec[3] = (u32)(h >> 32);
-                        if (bad == 2)
-                            off += 4096;
-                        rec[4] = (u32)off; rec[5] = (u32)(off >> 32);
-                    }
-                    if (bad == 1)
-                        rec[1] = 1;
-                    if (bad == 3)
-                        rec[0] = 7;
-                    srv_send_all(c->fd, rec, sizeof(rec));
-                    if (kind1 && bad == 0) {
-                        close(fd);
-                        fd = -1;
-                        nsend = 0;
-                        break;
-                    }
-                }
                 fl[0] = fd;
                 if (srv_mb(MB_NO_FD, 18)) {
                     char b = 0;
@@ -812,6 +784,32 @@ static void *srv_conn_main(void *arg)
                 ok = c->ctx_inited && n == 4 && __atomic_load_n(&S.import_support, __ATOMIC_RELAXED);
                 if (!ok)
                     break;
+                if (p[3] == 1) {                        /* a guest-page blob: no descriptor, registered server-wide under its id */
+                    pthread_mutex_lock(&S.mu);
+                    status = (u32)__atomic_load_n(&S.import_status, __ATOMIC_RELAXED);
+                    if (status == 0 && !srv_guest_blob_live_locked(p[0]))
+                        status = ENOENT;
+                    for (i = 0; i < SRV_MAXRES && status == 0; i++)
+                        if (c->res[i].used && c->res[i].id == p[0])
+                            status = 17;
+                    if (status == 0) {
+                        for (i = 0; i < SRV_MAXRES && c->res[i].used; i++)
+                            ;
+                        if (i == SRV_MAXRES) {
+                            status = 12;
+                        } else {
+                            c->res[i].used = 1;
+                            c->res[i].imported = 1;
+                            c->res[i].id = p[0];
+                            c->res[i].fd = -3;
+                            c->res[i].size = p[1] | ((u64)p[2] << 32);
+                        }
+                    }
+                    pthread_mutex_unlock(&S.mu);
+                    r[0] = status;
+                    srv_reply(c, cmd, r, 1);
+                    break;
+                }
                 fd = srv_recv_fd(c->fd);
                 if (fd < 0) {
                     ok = 0;
@@ -857,13 +855,8 @@ static void *srv_conn_main(void *arg)
                 ok = c->ctx_inited && n == 1 && p[0] != 0;
                 pthread_mutex_lock(&S.mu);
                 for (i = 0; ok && i < SRV_MAXRES; i++)
-                    if (c->res[i].used && c->res[i].id == p[0]) {
-                        if (c->res[i].fd >= 0)
-                            close(c->res[i].fd);
-                        else
-                            srv_virgl_unref_locked(c->res[i].id);
-                        c->res[i].used = 0;
-                    }
+                    if (c->res[i].used && c->res[i].id == p[0])
+                        srv_retire_ref_locked(&c->res[i]);
                 pthread_mutex_unlock(&S.mu);
                 break;
             }
@@ -906,9 +899,12 @@ static void *srv_conn_main(void *arg)
                     srv_reply(c, cmd, &st, 1);
                 }
                 break;
-            default:
-                ok = srv_virgl_dispatch(c, cmd, p, n);
+            default: {
+                const int gm = srv_guest_dispatch(c, cmd, p, n);
+
+                ok = gm >= 0 ? gm : srv_virgl_dispatch(c, cmd, p, n);
                 break;
+            }
             }
             free(p);
             if (!ok)
@@ -930,13 +926,8 @@ done:
                 c->waits[i].used = 0;
             }
         for (i = 0; i < SRV_MAXRES; i++)
-            if (c->res[i].used) {
-                if (c->res[i].fd >= 0)
-                    close(c->res[i].fd);
-                else
-                    srv_virgl_unref_locked(c->res[i].id);
-                c->res[i].used = 0;
-            }
+            if (c->res[i].used)
+                srv_retire_ref_locked(&c->res[i]);
     }
     close(c->fd);
     c->fd = -1;

@@ -56,8 +56,6 @@ struct ps5_ram_stats {
 #define PS5_RAM_WHY_OVERLAP     6   /* overlaps an earlier donation */
 #define PS5_RAM_WHY_FULL        7   /* more than PS5_RAM_MAX_RUNS runs */
 #define PS5_RAM_WHY_BUSY        8   /* RAM is in use by a booted guest */
-#define PS5_RAM_WHY_NOT_CONTROLLER 9 /* a pool export by a process that is not the bound controller */
-#define PS5_RAM_WHY_POOLS_FULL  10  /* more than LKL_DMEMPOOL_MAX_POOLS pools / LKL_DMEMPOOL_MAX_BYTES bytes */
 
 /* Bind the kernel image base (domain structs for the ownership check).  Tests bind a scripted image. */
 void ps5_ram_bind(ps5_u64 text_base);
@@ -74,29 +72,6 @@ const struct ps5_ram_run *ps5_ram_runs(unsigned *n);
 /* Pure: is [pa, pa+bytes) inside a range the page allocator owns (any valid domain)?  1 = yes. */
 int ps5_ram_kernel_owns(ps5_u64 pa, ps5_u64 bytes);
 
-/* Resolve recorded metadata for a reserved 16 KiB guest group. Not a lend or GPU grant. */
-int ps5_ram_sdk_lookup(ps5_u64 guest_off, ps5_u64 *sdk_offset, ps5_u64 *pa);
-/* Balloon ownership: frame_index is relative to lkl_ram_frame, in 4 KiB units.
- * Four adjacent frames form one indivisible SDK-mappable 16 KiB group.
- * The owner bitmap is allocated at guest RAM claim, before Linux starts: page()
- * cannot fail an inflate for lack of memory after a successful check().
- * Deflation while lent returns EBUSY; the virtqueue must wait until PUT. */
-int ps5_ram_balloon_available(void); /* SDK-backed guest RAM claimed and tracker allocated */
-int ps5_ram_balloon_check(ps5_u64 frame_index, int inflate);
-int ps5_ram_balloon_page(ps5_u64 frame_index, int inflate);
-int ps5_ram_balloon_get(ps5_u64 requested_off, ps5_u64 *guest_off, ps5_u64 *epoch,
-                        ps5_u64 *sdk_offset, ps5_u64 *pa);
-int ps5_ram_balloon_put(ps5_u64 guest_off, ps5_u64 epoch);
-/* Runs: `groups` consecutive 16 KiB groups (one donated run: contiguous in physical memory and in the SDK's offsets) lent / returned as one unit under one epoch. */
-int ps5_ram_balloon_get_run(ps5_u64 groups, ps5_u64 *guest_off, ps5_u64 *epoch, ps5_u64 *sdk_offset, ps5_u64 *pa);
-int ps5_ram_balloon_put_run(ps5_u64 guest_off, ps5_u64 groups, ps5_u64 epoch);
-void ps5_ram_balloon_runs(ps5_u64 *longest, ps5_u64 *ready);
-/* HALT stops new GETs before device teardown; persists across EBUSY retries. */
-void ps5_ram_balloon_quiesce_begin(void);
-unsigned ps5_ram_balloon_lent_count(void);
-/* Smallest balloon size (4 KiB pages) a shrink can be asked for: the pages on loan (core/dev/balloon_track.h). */
-ps5_u64 ps5_ram_balloon_floor(void);
-int ps5_ram_balloon_bound(void *td);
 
 /* ---- exports: guest RAM frames mapped into the CALLER's own address space at 4 KiB granularity, through page tables the core owns (LKL_CTL_RAMMAP; ps5_ownpt.h, docs/PS5_OWNED_PAGE_TABLES.md) ---------------- */
 #define PS5_RAM_MAX_EXPORTS 32768u   /* one slot per RAMMAP call (a 40-byte record in a static table + a 4-byte hash bucket per 2 slots: 1.4 MiB of blob bss); 2x GPU_RES_MAX, so every live resource can hold two calls.  Every slot operation is O(1) */
@@ -126,11 +101,10 @@ void ps5_ram_quiesce_reset(void);        /* host tests / re-init: forget the arm
 void ps5_ram_export_totals(ps5_u64 *bytes, unsigned *n);
 void ps5_ram_window_totals(unsigned *windows, unsigned *pt_pages);
 void ps5_ram_export_ops(ps5_u64 *maps, ps5_u64 *forgets);   /* cumulative RAMMAP exports mapped / forgotten (lock-free, for the vitals line) */
-/* RAMMAP / dmem / balloon gauges (metrics R1).  balloon_held_unlent = pages the guest's balloon holds that no GPU loan covers (partly inflated groups are never lent). */
+/* RAMMAP gauges (metrics R1). */
 struct ps5_ram_gauges {
-    ps5_u64 map_bytes, map_hw_bytes, refused_nomem, refused_busy, win_opens, win_closes, dmem_bytes;
-    ps5_u32 map_slots, map_hw_slots, windows, dmem_pools, dmem_slots;
-    ps5_u32 balloon_inflated, balloon_lent_pages, balloon_held_unlent;
+    ps5_u64 map_bytes, map_hw_bytes, refused_nomem, refused_busy, win_opens, win_closes;
+    ps5_u32 map_slots, map_hw_slots, windows;
 };
 void ps5_ram_gauges_get(struct ps5_ram_gauges *g);
 int ps5_ram_exports_live(void);          /* number of live RAMMAP mappings (the device's lkl_host_ram_exports_live) */
@@ -147,21 +121,5 @@ int ps5_ram_audit(void);
 /* Tests: replace the "is va mapped in this pmap" probe; the hook that frees a self-donor's pages. */
 void ps5_ram_set_probe(int (*present)(void *pmap, ps5_u64 va));
 void ps5_ram_set_donor_free(void (*fn)(void));
-
-/* ---- direct-memory POOLS (LKL_CTL_DMEMPOOL, docs/PS5_DMEM_BLOB_POOL.md): physical runs of the controller's own direct memory that guest host-visible blobs may be backed by ------------------------- */
-/* Export [va, va+len) of the caller's pmap as a pool (the donation's walk: plain, write-back, 16 KiB-aligned, not kernel RAM; no overlap with the donation or another pool).  `proc` = the caller's process: it must be the
- * BOUND controller.  0 or a positive errno; *handle (nonzero) and *nruns are set on success. */
-int ps5_dmem_export(void *pmap, void *proc, ps5_u64 va, ps5_u64 len, ps5_u64 *handle, unsigned *nruns);
-/* Forget a pool: 22 stale handle format, 2 ENOENT stale/unknown, 1 EPERM another process, 16 EBUSY while a window slot maps it. */
-int ps5_dmem_release(void *proc, ps5_u64 handle);
-int ps5_dmem_range_check(void *proc, ps5_u64 handle, ps5_u64 off, ps5_u64 len);
-void ps5_dmem_totals(ps5_u64 *bytes, unsigned *pools, unsigned *slots);
-/* Window side (core/bridge/window.c through lkl_target_dmem_pool_*): a slot over [off, off + len) of the pool (live, owner still the bound controller, 16 KiB-aligned `off`, inside the pool) takes / gives back a reference; resolve a
- * pool offset (4 KiB granular, inside the pool) to its physical address. */
-int lkl_target_dmem_pool_ref(ps5_u64 handle, ps5_u64 off, ps5_u64 len);
-void lkl_target_dmem_pool_unref(ps5_u64 handle);
-int lkl_target_dmem_pool_pa(ps5_u64 handle, ps5_u64 off, ps5_u64 *pa);
-/* HALT / exit: drop every pool (slots still referencing one are counted in the ring line: their resolution fails from now on).  Idempotent. */
-void ps5_dmem_drop_all(void);
 
 #endif

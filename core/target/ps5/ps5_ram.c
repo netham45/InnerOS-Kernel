@@ -17,7 +17,6 @@
 #include "lkl_kabi.h"
 #include "lkl_mm.h"
 #include "pgown.h"
-#include "balloon_track.h"
 
 extern int lkl_printf(const char *fmt, ...) LKL_HIDDEN;
 
@@ -76,10 +75,9 @@ static struct {
     void (*donor_free)(void);
     void *dproc;                             /* the process whose DMAP-mode donation this is: its process_exit handler must be bound (see donor_bound) */
     ps5_u64 stack_pa, stack_bytes;           /* DMAP mode: donated memory behind the guest and its page tables, for task stacks (lkl_target_stack_region) */
+    ps5_u64 led_pa, led_bytes;               /* DMAP mode: the page ledger (pgown.h) at the end of the write-back range, below the 2 MiB boundary the range ends on; 0 = in the kernel heap */
 } S;
-static struct bt bt;                                  /* the balloon's group tracker (core/dev/balloon_track.h); every access under lock() */
-static struct lkl_ram_frame *balloon_frames; /* exact frame table populated by the successful RAM claim */
-/* RAMMAP / balloon gauges (metrics R1): the ctl path only, relaxed adds.  Refusals by errno class, high-water marks and window open/close counts survive until the core is unloaded. */
+/* RAMMAP gauges (metrics R1): the ctl path only, relaxed adds.  Refusals by errno class, high-water marks and window open/close counts survive until the core is unloaded. */
 static ps5_u64 g_hw_bytes, g_ref_nomem, g_ref_busy, g_win_open, g_win_close;
 static ps5_u32 g_hw_slots;
 
@@ -172,16 +170,6 @@ static int donor_bound(void *proc)
 {
     return proc != 0 && bound_check != 0 && bound_check(proc) != 0;
 }
-int ps5_ram_balloon_bound(void *td)
-{
-    void *proc;
-
-    if (td == 0)
-        return 0;
-    proc = *(void *const *)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC));
-    return donor_bound(proc);
-}
-
 
 static void lock(void)
 {
@@ -425,8 +413,6 @@ static int collect_add(struct collect *c, ps5_u64 pa, ps5_u64 bytes)
     return 0;
 }
 
-static int dpool_overlaps(ps5_u64 pa, ps5_u64 bytes);
-
 static unsigned collect_extent(void *pmap, const struct ps5_ram_extent *x, struct collect *c)
 {
     ps5_u64 va = x->va, end = x->va + x->len;
@@ -523,8 +509,6 @@ int ps5_ram_donate(void *pmap, const struct ps5_ram_extent *ext, unsigned count,
         for (j = 0; why == 0 && j < S.n; j++)
             if (c.run[i].pa < S.runs[j].pa + S.runs[j].bytes && c.run[i].pa + c.run[i].bytes > S.runs[j].pa)
                 why = why_set(c.run[i].pa, PS5_RAM_WHY_OVERLAP);
-        if (why == 0 && dpool_overlaps(c.run[i].pa, c.run[i].bytes))
-            why = why_set(c.run[i].pa, PS5_RAM_WHY_OVERLAP);
         for (j = 0; why == 0 && j < i; j++)
             if (c.run[i].pa < c.run[j].pa + c.run[j].bytes && c.run[i].pa + c.run[i].bytes > c.run[j].pa)
                 why = why_set(c.run[i].pa, PS5_RAM_WHY_OVERLAP);
@@ -588,7 +572,7 @@ int ps5_ram_return(void)
     xlock();                            /* exclude a RAMMAP MAP / window operation while the donation table is judged */
 #endif
     lock();
-    if (S.taken != 0 || bt.lent != 0 || dmap_wb_switched() != 0 || ps5_ptres_active() || ps5_ram_exports_live() != 0) {
+    if (S.taken != 0 || __atomic_load_n(&lkl_host_gpu_guest_bytes, __ATOMIC_ACQUIRE) != 0 || dmap_wb_switched() != 0 || ps5_ptres_active() || ps5_ram_exports_live() != 0) {
         e = E_BUSY;
     } else {
         S.n = 0;
@@ -602,272 +586,6 @@ int ps5_ram_return(void)
     xunlock();
 #endif
     return e;
-}
-
-static int sdk_lookup_locked(ps5_u64 guest_off, ps5_u64 *sdk_offset, ps5_u64 *pa)
-{
-    ps5_u64 frame, physical;
-    unsigned i, k;
-
-    if (balloon_frames == 0 || guest_off >= S.taken ||
-        S.taken - guest_off < PS5_GROUP_BYTES)
-        return E_INVAL;
-    frame = guest_off / PS5_SLOT_BYTES;
-    physical = balloon_frames[frame].pa;
-    if ((physical & (PS5_GROUP_BYTES - 1)) != 0)
-        return E_INVAL;
-    for (k = 0; k < 4; k++)
-        if (balloon_frames[frame + k].page != 0 ||
-            balloon_frames[frame + k].pa != physical + k * PS5_SLOT_BYTES)
-            return E_INVAL;
-    for (i = 0; i < S.n; i++)
-        if (S.sdk[i].valid && physical >= S.runs[i].pa &&
-            physical - S.runs[i].pa <= S.runs[i].bytes - PS5_GROUP_BYTES) {
-            *sdk_offset = S.sdk[i].sdk_offset + physical - S.runs[i].pa;
-            *pa = physical;
-            return 0;
-        }
-    return E_INVAL;
-}
-
-int ps5_ram_sdk_lookup(ps5_u64 guest_off, ps5_u64 *sdk_offset, ps5_u64 *pa)
-{
-    int result;
-
-    if ((guest_off & (PS5_GROUP_BYTES - 1)) != 0 || sdk_offset == 0 || pa == 0)
-        return E_INVAL;
-    lock();
-    result = sdk_lookup_locked(guest_off, sdk_offset, pa);
-    unlock();
-    return result;
-}
-
-
-int ps5_ram_balloon_available(void)
-{
-    int available;
-
-    lock();
-    available = S.taken != 0 && bt.g != 0 && balloon_frames != 0;
-    unlock();
-    return available;
-}
-
-static int balloon_check_locked(ps5_u64 frame_index, int inflate)
-{
-    if ((inflate != 0 && inflate != 1) || S.taken == 0 || frame_index >= S.taken / PS5_SLOT_BYTES)
-        return E_INVAL;
-    return bt_page_check(&bt, frame_index, inflate);
-}
-
-int ps5_ram_balloon_check(ps5_u64 frame_index, int inflate)
-{
-    int result;
-
-    lock();
-    result = balloon_check_locked(frame_index, inflate);
-    unlock();
-    return result;
-}
-
-int ps5_ram_balloon_page(ps5_u64 frame_index, int inflate)
-{
-    int result;
-
-    lock();
-    result = balloon_check_locked(frame_index, inflate);
-    if (result == 0) {
-        ps5_u64 sdk, pa;
-        /* A group on a non-SDK run is counted but never queued for a loan. */
-        const int lendable = inflate != 0 && sdk_lookup_locked((frame_index & ~(ps5_u64)3) * PS5_SLOT_BYTES, &sdk, &pa) == 0;
-
-        result = bt_page(&bt, frame_index, inflate, lendable);
-    }
-    unlock();
-    return result;
-}
-
-void ps5_ram_balloon_quiesce_begin(void)
-{
-    lock();
-    bt.draining = 1;
-    unlock();
-}
-void lkl_target_ram_quiesce_begin(void)
-{
-    ps5_ram_balloon_quiesce_begin();
-}
-
-
-int ps5_ram_balloon_get(ps5_u64 requested_off, ps5_u64 *guest_off, ps5_u64 *epoch,
-                        ps5_u64 *sdk_offset, ps5_u64 *pa)
-{
-    ps5_u64 chosen = 0;
-    int result = E_BUSY;
-
-    if (guest_off == 0 || epoch == 0 || sdk_offset == 0 || pa == 0 ||
-        (requested_off != ~(ps5_u64)0 && (requested_off & (PS5_GROUP_BYTES - 1)) != 0))
-        return E_INVAL;
-    lock();
-    /* The oldest complete group (balloon_track.h). */
-    if (bt_pick(&bt, requested_off == ~(ps5_u64)0 ? ~(ps5_u64)0 : requested_off / PS5_GROUP_BYTES, &chosen) == 0 &&
-        sdk_lookup_locked(chosen * PS5_GROUP_BYTES, sdk_offset, pa) == 0) {
-        *epoch = bt_lend(&bt, chosen);
-        *guest_off = chosen * PS5_GROUP_BYTES;
-        result = 0;
-    }
-    unlock();
-    if (result == 0)
-        lkl_pgown_claim("balloon-lend", *pa, PS5_GROUP_BYTES, PGO_GUEST, PGO_LENT, 0, PGO_HERE);
-    return result;
-}
-
-int ps5_ram_balloon_put(ps5_u64 guest_off, ps5_u64 epoch)
-{
-    int result = E_INVAL;
-    ps5_u64 lent_pa = 0, lent_sdk;
-
-    if ((guest_off & (PS5_GROUP_BYTES - 1)) != 0 || epoch == 0 || epoch > 0xffffffffu)
-        return E_INVAL;
-    lock();
-    result = bt_put(&bt, guest_off / PS5_GROUP_BYTES, epoch);
-    if (result == 0) {
-        if (sdk_lookup_locked(guest_off, &lent_sdk, &lent_pa) != 0)
-            lent_pa = 0;
-    } else {
-        result = result == BT_E_BUSY ? E_BUSY : E_INVAL;     /* BUSY: a registered export still maps the group */
-    }
-    unlock();
-    if (result == 0 && lent_pa != 0)
-        lkl_pgown_release("balloon-return", lent_pa, PS5_GROUP_BYTES, PGO_LENT, PGO_GUEST, 0, PGO_HERE);
-    return result;
-}
-
-/* ---- runs: consecutive groups lent as one unit (core/dev/balloon_track.h) ---- */
-
-/* The index of the donated run holding `pa`, and the group's guest offset: frames are filled run by run, in order (ram claim above). */
-static int run_of_pa_locked(ps5_u64 pa, unsigned *run, ps5_u64 *guest_off)
-{
-    ps5_u64 before = 0;
-    unsigned r;
-
-    for (r = 0; r < S.n; r++) {
-        if (pa >= S.runs[r].pa && pa - S.runs[r].pa < S.runs[r].bytes) {
-            if (before + (pa - S.runs[r].pa) >= S.taken)
-                return E_INVAL;
-            *run = r;
-            *guest_off = before + (pa - S.runs[r].pa);
-            return 0;
-        }
-        before += S.runs[r].bytes;
-    }
-    return E_INVAL;
-}
-
-/* One run is lendable when its first and last groups resolve, in ONE donated run (so every group between is consecutive in physical memory and in the SDK's offsets). */
-static int balloon_run_ok(void *ctx, bt_u64 first, bt_u32 k)
-{
-    ps5_u64 sdk0, pa0, sdk1, pa1, off;
-    unsigned r0, r1;
-
-    (void)ctx;
-    if (sdk_lookup_locked(first * PS5_GROUP_BYTES, &sdk0, &pa0) != 0 ||
-        sdk_lookup_locked((first + k - 1) * PS5_GROUP_BYTES, &sdk1, &pa1) != 0)
-        return 0;
-    if (pa1 - pa0 != (ps5_u64)(k - 1) * PS5_GROUP_BYTES || sdk1 - sdk0 != pa1 - pa0)
-        return 0;
-    return run_of_pa_locked(pa0, &r0, &off) == 0 && run_of_pa_locked(pa1, &r1, &off) == 0 && r0 == r1;
-}
-
-#define LKL_BALLOON_RUN_MAX_GROUPS ((1ull << 30) / PS5_GROUP_BYTES)   /* one run: at most 1 GiB (the largest buffer Mesa 0120 builds from the balloon) */
-
-int ps5_ram_balloon_get_run(ps5_u64 groups, ps5_u64 *guest_off, ps5_u64 *epoch, ps5_u64 *sdk_offset, ps5_u64 *pa)
-{
-    ps5_u64 first = 0;
-    int result = E_BUSY;
-
-    if (guest_off == 0 || epoch == 0 || sdk_offset == 0 || pa == 0 || groups == 0 || groups > 0xffffffffu || groups > LKL_BALLOON_RUN_MAX_GROUPS)
-        return E_INVAL;
-    lock();
-    if (bt_find_run(&bt, (bt_u32)groups, balloon_run_ok, 0, &first) == 0 &&
-        sdk_lookup_locked(first * PS5_GROUP_BYTES, sdk_offset, pa) == 0) {
-        *epoch = bt_lend_run(&bt, first, (bt_u32)groups);
-        *guest_off = first * PS5_GROUP_BYTES;
-        result = 0;
-    }
-    unlock();
-    if (result == 0)
-        lkl_pgown_claim("balloon-lend-run", *pa, groups * PS5_GROUP_BYTES, PGO_GUEST, PGO_LENT, 0, PGO_HERE);
-    return result;
-}
-
-int ps5_ram_balloon_put_run(ps5_u64 guest_off, ps5_u64 groups, ps5_u64 epoch)
-{
-    ps5_u64 lent_pa = 0, lent_sdk;
-    int result;
-
-    if ((guest_off & (PS5_GROUP_BYTES - 1)) != 0 || groups == 0 || groups > 0xffffffffu || epoch == 0 || epoch > 0xffffffffu)
-        return E_INVAL;
-    lock();
-    result = bt_put_run(&bt, guest_off / PS5_GROUP_BYTES, (bt_u32)groups, epoch);
-    if (result == 0) {
-        if (sdk_lookup_locked(guest_off, &lent_sdk, &lent_pa) != 0)
-            lent_pa = 0;
-    } else {
-        result = result == BT_E_BUSY ? E_BUSY : E_INVAL;
-    }
-    unlock();
-    if (result == 0 && lent_pa != 0)
-        lkl_pgown_release("balloon-return-run", lent_pa, groups * PS5_GROUP_BYTES, PGO_LENT, PGO_GUEST, 0, PGO_HERE);
-    return result;
-}
-
-void ps5_ram_balloon_runs(ps5_u64 *longest, ps5_u64 *ready)
-{
-    bt_u32 l = 0, r = 0;
-
-    lock();
-    bt_runs(&bt, &l, &r);
-    unlock();
-    *longest = l;
-    *ready = r;
-}
-
-/* LKL_CTL_DMEMPOOL EXPORT_BO of a mapping that lies in a donated run: allowed only when every group of it is a lent balloon group; the export pins them (no PUT while it exists).  Lock held. */
-static int balloon_pin_pa_locked(ps5_u64 pa, ps5_u64 bytes, int pin)
-{
-    ps5_u64 off;
-    unsigned r;
-
-    if (bt.g == 0 || balloon_frames == 0 || (pa & (PS5_GROUP_BYTES - 1)) != 0 || (bytes & (PS5_GROUP_BYTES - 1)) != 0 || bytes == 0)
-        return E_INVAL;
-    if (run_of_pa_locked(pa, &r, &off) != 0 || pa + bytes > S.runs[r].pa + S.runs[r].bytes || off + bytes > S.taken)
-        return E_INVAL;
-    if (!pin) {
-        bt_unpin_range(&bt, off / PS5_GROUP_BYTES, (bt_u32)(bytes / PS5_GROUP_BYTES));
-        return 0;
-    }
-    return bt_pin_range(&bt, off / PS5_GROUP_BYTES, (bt_u32)(bytes / PS5_GROUP_BYTES)) == 0 ? 0 : E_BUSY;
-}
-
-ps5_u64 ps5_ram_balloon_floor(void)
-{
-    ps5_u64 floor;
-
-    lock();
-    floor = bt_floor(&bt);
-    unlock();
-    return floor;
-}
-
-unsigned ps5_ram_balloon_lent_count(void)
-{
-    unsigned count;
-
-    lock();
-    count = bt.lent;
-    unlock();
-    return count;
 }
 
 const struct ps5_ram_run *ps5_ram_runs(unsigned *n)
@@ -911,49 +629,27 @@ int lkl_target_ram_have(unsigned long bytes)
 
 int lkl_target_ram_take(unsigned long bytes, struct lkl_ram_frame *f, unsigned long nframes)
 {
-    ps5_u64 want = ((ps5_u64)bytes + PS5_GROUP_BYTES - 1) & ~(PS5_GROUP_BYTES - 1), left, i;
+    ps5_u64 want = ((ps5_u64)bytes + PS5_GROUP_BYTES - 1) & ~(PS5_GROUP_BYTES - 1), left;
     const ps5_u64 groups = want / PS5_GROUP_BYTES;
-    struct bt_group *fresh = 0;
-    int sdk_needed;
     unsigned r;
 
     if (groups == 0 || groups > 0xffffffffu)
         return -1;
-    lock();
-    for (r = 0; r < S.n && !S.sdk[r].valid; r++)
-        ;
-    sdk_needed = r != S.n;
-    unlock();
-    if (sdk_needed) {
-        fresh = lkl_core_host_ops.mem_alloc(groups * sizeof(*fresh));
-        if (fresh == 0)
-            return -1;
-        for (i = 0; i < groups; i++)
-            bt_group_clear(&fresh[i]);
-    }
 #ifdef LKL_SMP
     xlock();
     if (xcount != 0) {
         xunlock();
-        if (fresh != 0)
-            lkl_core_host_ops.mem_free(fresh);
         return -1;
     }
 #endif
     lock();
-    for (r = 0; r < S.n && !S.sdk[r].valid; r++)
-        ;
-    if (S.taken != 0 || bt.g != 0 || (r != S.n) != sdk_needed ||
-        want > S.total || (ps5_u64)nframes * PS5_SLOT_BYTES != want || f == 0) {
+    if (S.taken != 0 || want > S.total || (ps5_u64)nframes * PS5_SLOT_BYTES != want) {
         unlock();
 #ifdef LKL_SMP
         xunlock();
 #endif
-        if (fresh != 0)
-            lkl_core_host_ops.mem_free(fresh);
         return -1;
     }
-    bt_start(&bt, fresh, groups);
 #ifdef LKL_SMP
     /* Publishing taken freezes the run table until BOOT gives it back.
      * Filling millions of frames does not need the spin or export lock. */
@@ -963,34 +659,62 @@ int lkl_target_ram_take(unsigned long bytes, struct lkl_ram_frame *f, unsigned l
 #endif
     {
         struct lkl_pgown_run pr[PS5_RAM_MAX_RUNS];
+        ps5_u64 span = 0, led;
 
         for (r = 0; r < S.n; r++) {
             pr[r].pa = S.runs[r].pa;
             pr[r].bytes = S.runs[r].bytes;
         }
-        lkl_pgown_arm(pr, S.n);
+        for (r = 0; r < S.n && S.runs[r].pa == S.runs[0].pa + span; r++)
+            span += S.runs[r].bytes;     /* the contiguous span from the first run: what the DMAP view uses */
+        /* The DMAP view: the ledger is donated memory too, the last pages of the range the write-back switch covers (lkl_target_ram_direct keeps it out of the task stacks), never the
+         * kernel heap of the whole OS (4 bytes per 4 KiB: 11 MiB for 11 GiB). */
+        led = (lkl_pgown_bytes(pr, S.n) + PS5_GROUP_BYTES - 1) & ~(PS5_GROUP_BYTES - 1);
+        span &= ~(LEAF_2M - 1);
+        S.led_pa = S.led_bytes = 0;
+        if (S.mode == 2 && span >= want + led) {
+            S.led_pa = S.runs[0].pa + span - led;
+            S.led_bytes = led;
+            lkl_pgown_arm(pr, S.n, ps5_mm_raw_get()->dmap(S.led_pa));
+            lkl_pgown_claim("pgown-ledger", S.led_pa, led, PGO_FREE, PGO_META, 0, PGO_HERE);
+        } else {
+            lkl_pgown_arm(pr, S.n, 0);
+        }
     }
     left = want;
-    i = 0;
     for (r = 0; r < S.n && left != 0; r++) {
-        ps5_u64 take = S.runs[r].bytes < left ? S.runs[r].bytes : left, o;
+        ps5_u64 take = S.runs[r].bytes < left ? S.runs[r].bytes : left;
 
-        for (o = 0; o < take; o += PS5_SLOT_BYTES, i++) {
-            f[i].pa = S.runs[r].pa + o;
-            f[i].page = 0;
-        }
         lkl_pgown_claim("ram-take", S.runs[r].pa, take, PGO_FREE, PGO_GUEST, 0, PGO_HERE);
         left -= take;
     }
-#ifdef LKL_SMP
-    lock();
-#endif
-    balloon_frames = fresh != 0 ? f : 0; /* exact frame table; only SDK-backed donations may lend */
 #ifndef LKL_SMP
     S.taken = want;
-#endif
     unlock();
+#endif
+    if (f != 0)
+        lkl_target_ram_frames(f, nframes);
     return 0;
+}
+
+void lkl_target_ram_frames(struct lkl_ram_frame *f, unsigned long nframes)
+{
+    ps5_u64 i = 0;
+    unsigned r;
+
+    for (r = 0; r < S.n && i < nframes; r++) {
+        ps5_u64 o;
+
+        for (o = 0; o < S.runs[r].bytes && i < nframes; o += PS5_SLOT_BYTES, i++) {
+            f[i].pa = S.runs[r].pa + o;
+            f[i].page = 0;
+        }
+    }
+}
+
+unsigned long long lkl_target_ram_base(void)
+{
+    return S.runs[0].pa;
 }
 
 static void hist_note(ps5_u64 kva, ps5_u64 bytes)
@@ -1026,7 +750,7 @@ static int map_run(ps5_u64 kva, ps5_u64 pa, ps5_u64 bytes)
     /* 2 MiB leaves only where the page-table page behind every whole region could be saved (kleaf_save): a leaf whose PDE cannot be restored would hand Sony an empty PDE when the window is freed; those regions get 4 KiB PTEs */
     const int leaves = S.mode == 1 && ((kva - pa) & (LEAF_2M - 1)) == 0 && kleaf_save(kva, bytes);
 
-    lkl_pgown_expect("ram-map", pa, bytes, PGO_BIT(PGO_GUEST), 0, PGO_HERE);
+    lkl_pgown_expect("ram-map", pa, bytes, PGO_BIT(PGO_GUEST) | PGO_BIT(PGO_GPU), 0, PGO_HERE);
     while (bytes != 0) {
         if (leaves && (kva & (LEAF_2M - 1)) == 0 && (pa & (LEAF_2M - 1)) == 0 && bytes >= LEAF_2M) {
             if (ps5_kmap_leaf2m(kva, pa) != 0)
@@ -1088,7 +812,7 @@ int lkl_target_ram_map(unsigned long long kva, unsigned long long off, unsigned 
 }
 
 /* Map nframes frames by their own physical addresses (RAM that is not donated: the guest's frames come from the page allocator, in any order).  0, or -1 with the pages already mapped left for the caller's unmap. */
-int lkl_target_kmap_frames(unsigned long long kva, const struct lkl_ram_frame *f, unsigned long n)
+int lkl_target_kmap_frames(unsigned long long kva, unsigned long first, unsigned long n)
 {
     ps5_u64 pas[KMAP_BATCH];
 
@@ -1097,13 +821,13 @@ int lkl_target_kmap_frames(unsigned long long kva, const struct lkl_ram_frame *f
         unsigned i;
 
         for (i = 0; i < k; i++) {
-            pas[i] = f[i].pa;
-            lkl_pgown_expect("kmap-frame", pas[i], PS5_KMAP_PAGE, PGO_BIT(PGO_GUEST), 0, PGO_HERE);
+            pas[i] = lkl_ram_frame_pa(first + i);
+            lkl_pgown_expect("kmap-frame", pas[i], PS5_KMAP_PAGE, PGO_BIT(PGO_GUEST) | PGO_BIT(PGO_GPU), 0, PGO_HERE);
         }
         if (ps5_kmap_map(kva, pas, k) != 0)
             return -1;
         kva += (ps5_u64)k * PS5_KMAP_PAGE;
-        f += k;
+        first += k;
         n -= k;
     }
     return 0;
@@ -1256,16 +980,17 @@ static int dmap_cover(ps5_u64 pa, ps5_u64 bytes, unsigned *why, ps5_u64 *where)
 }
 
 /*
- * DMAP-WB: the DMAP of direct memory is a set of 1 GiB PDPE leaves with PWT|PCD (UNCACHED; console g20 `leaf shift 30`).  RAM through the DMAP needs write-back, so the PDPEs of the donated run are switched
- * (PWT|PCD cleared, under the kernel pmap lock), the translation dropped on every CPU (0x8e2a40) and the caches flushed globally (0x8e3140), and put back by the same steps when the guest's RAM is
- * released (lkl_target_ram_revoke: HALT, failed BOOT, process exit, crash).  A 1 GiB leaf covers its neighbours, so only runs that cover WHOLE, 1 GiB-aligned leaves qualify.  The donor's own view of the
- * pages was write-back already (type-12 direct memory) while this alias was UC: the donor's views are gone before BOOT, so afterwards the DMAP is the ONE mapping, write-back.  No page-table page and no
- * kernel KVA is needed: the cost of a 12 GiB guest in the pool is zero.
+ * DMAP-WB: the DMAP of direct memory is a set of 1 GiB PDPE leaves with PWT|PCD (UNCACHED; console g20 `leaf shift 30`).  RAM through the DMAP needs write-back, so the 2 MiB-rounded range the guest uses
+ * (its RAM, the page-table reserve, the task stacks) is switched with Sony's own pmap_change_attr (mode 6, write-back), the call Sony's direct-memory code makes on DMAP ranges at run time: under the
+ * kernel pmap lock it demotes a 1 GiB leaf the range only partly covers into 512 2 MiB leaves (one page of domain 0's pool, the rest of that GiB keeps its UC bits exactly), rewrites the bits and drops
+ * the translations; the core then flushes every cache itself (0x8e3140: Sony skips that with CPU self-snoop) and reads the entries back.  When the guest's RAM is released (lkl_target_ram_revoke:
+ * HALT, failed BOOT, process exit, crash) the same call with mode 0 (uncached) puts it back, then the flush.  A split GiB is never re-promoted (Sony leaves the same state behind).  The donor's own
+ * views of the pages were write-back already (type-12 direct memory): they are gone before BOOT, so afterwards the DMAP is the ONE mapping, write-back.
  */
-#define PS5_DMAP_SW_MAX 16u
+#define PS5_DMAP_MODE_UC 0
+#define PS5_DMAP_MODE_WB 6
 static struct {
-    ps5_u64 va[PS5_DMAP_SW_MAX], old[PS5_DMAP_SW_MAX];
-    unsigned n;
+    ps5_u64 pa, bytes;                       /* the switched range (bytes 0: nothing switched) */
 } DW;
 
 /* Memory-type change events for the last-gasp stream (ps5_hwdiag.c ps5_mt_event: PF ring `pf core mt` lines: step, physical range, old/new entry and type, CPU, TSC).  Weak: host tests link without it. */
@@ -1274,101 +999,86 @@ extern void ps5_mt_event(const char *op, const char *step, unsigned long long pa
 
 static unsigned dmap_wb_switched(void)
 {
-    return DW.n;
+    return DW.bytes != 0;
 }
 
-/* Pointer to the PDPE of a KERNEL va (the DMAP), or 0 when the PML4 slot is empty. */
-static volatile ps5_u64 *kpdpe_locate(void *kpmap, ps5_u64 va)
-{
-    const struct ps5_mm_raw *r = ps5_mm_raw_get();
-    volatile ps5_u64 *pml4, *pdp;
-    ps5_u64 e;
-
-    pml4 = *(volatile ps5_u64 *const *)((char *)kpmap + PS5_PMAP_PML4);
-    if (pml4 == 0)
-        return 0;
-    e = ld(&pml4[(va >> 39) & 0x1ff]);
-    if ((e & PS5_PTE_SEEN) == 0)
-        return 0;
-    pdp = (volatile ps5_u64 *)r->dmap(e & PS5_PTE_FRAME);
-    return &pdp[(va >> 30) & 0x1ff];
-}
-
-/* 0 = the DMAP of [pa, pa + bytes) is write-back now (switched, or it was); -1 = refused, nothing changed. */
-static int dmap_wb_switch(ps5_u64 pa, ps5_u64 bytes)
-{
-    const struct ps5_mm_raw *r = ps5_mm_raw_get();
-    void *kpmap = r->kernel_pmap;
-    volatile ps5_u64 *pe[PS5_DMAP_SW_MAX];
-    ps5_u64 va[PS5_DMAP_SW_MAX], cur[PS5_DMAP_SW_MAX];
-    unsigned n = bytes >> 30, i, uc = 0;
-
-    if (DW.n != 0 || bytes == 0 || (pa & (LEAF_1G - 1)) != 0 || (bytes & (LEAF_1G - 1)) != 0 || n > PS5_DMAP_SW_MAX || r->invalidate_cache == 0)
-        return -1;
-    for (i = 0; i < n; i++) {
-        va[i] = (ps5_u64)(unsigned long)r->dmap(pa + ((ps5_u64)i << 30));
-        pe[i] = kpdpe_locate(kpmap, va[i]);
-        if (pe[i] == 0)
-            return -1;
-        cur[i] = ld(pe[i]);
-        if ((cur[i] & PS5_PTE_V) == 0 || (cur[i] & PS5_PTE_PS) == 0 || (cur[i] & PS5_PTE_RW) == 0 || (cur[i] & PTE_MANAGED) != 0 || (cur[i] & LEAF_1G_FRAME) != pa + ((ps5_u64)i << 30) ||
-            (cur[i] & PTE_PAT_LARGE) != 0)
-            return -1;
-        if ((cur[i] & (PTE_PWT | PTE_PCD)) == (PTE_PWT | PTE_PCD))
-            uc++;
-        else if ((cur[i] & (PTE_PWT | PTE_PCD)) != 0)
-            return -1;                                     /* write-through / UC-minus: not what we know how to restore */
-    }
-    if (uc == 0)
-        return 0;                                          /* already write-back */
-    MT_EVENT("dmap-switch", "begin", pa, bytes, cur[0], cur[0] & ~(PTE_PWT | PTE_PCD));
-    pmap_lock(kpmap);
-    for (i = 0; i < n; i++) {
-        if ((cur[i] & (PTE_PWT | PTE_PCD)) != (PTE_PWT | PTE_PCD))
-            continue;
-        DW.va[DW.n] = va[i];
-        DW.old[DW.n] = cur[i];
-        DW.n++;
-        (void)__atomic_exchange_n((volatile u64a *)pe[i], cur[i] & ~(PTE_PWT | PTE_PCD), __ATOMIC_SEQ_CST);
-    }
-    pmap_unlock(kpmap);
-    MT_EVENT("dmap-switch", "stored", pa, bytes, cur[0], cur[0] & ~(PTE_PWT | PTE_PCD));
-    for (i = 0; i < DW.n; i++)
-        r->invalidate_4k(kpmap, DW.va[i]);
-    MT_EVENT("dmap-switch", "tlb", pa, bytes, cur[0], cur[0] & ~(PTE_PWT | PTE_PCD));
-    r->invalidate_cache();
-    MT_EVENT("dmap-switch", "flushed", pa, bytes, cur[0], cur[0] & ~(PTE_PWT | PTE_PCD));
-    lkl_printf("ps5: ram dmap: %u of %u GiB switched UC -> write-back (pa %llx)\n", DW.n, n, pa);
-    return 0;
-}
-
-/* Put the switched PDPEs back (UC) and flush: before the pages go back to the system.  Safe to call when nothing is switched. */
+/* Put the switched range back to uncached and flush: before the pages go back to the system.  Safe to call when nothing is switched. */
 static void dmap_wb_restore(void)
 {
     const struct ps5_mm_raw *r = ps5_mm_raw_get();
-    void *kpmap = r->kernel_pmap;
-    unsigned i, n = DW.n;
+    ps5_u64 pa = DW.pa, bytes = DW.bytes;
+    int e;
 
-    if (n == 0)
+    if (bytes == 0)
         return;
-    MT_EVENT("dmap-restore", "begin", DW.old[0] & LEAF_1G_FRAME, (ps5_u64)n << 30, DW.old[0] & ~(PTE_PWT | PTE_PCD), DW.old[0]);
-    pmap_lock(kpmap);
-    for (i = 0; i < n; i++) {
-        volatile ps5_u64 *pe = kpdpe_locate(kpmap, DW.va[i]);
+    MT_EVENT("dmap-restore", "begin", pa, bytes, PS5_DMAP_MODE_WB, PS5_DMAP_MODE_UC);
+    e = r->change_attr((ps5_u64)(unsigned long)r->dmap(pa), bytes, PS5_DMAP_MODE_UC);
+    r->invalidate_cache();                   /* lines of the write-back period must not linger in front of an uncached alias */
+    MT_EVENT("dmap-restore", "flushed", pa, bytes, PS5_DMAP_MODE_WB, PS5_DMAP_MODE_UC);
+    DW.bytes = 0;
+    lkl_printf("ps5: ram dmap: %llx bytes at pa %llx restored to uncached (errno %d)\n", bytes, pa, e);
+}
 
-        if (pe != 0)
-            (void)__atomic_exchange_n((volatile u64a *)pe, DW.old[i], __ATOMIC_SEQ_CST);
+/* 1 = every DMAP leaf over [pa, pa + bytes) is a 1 GiB or 2 MiB leaf that is write-back or uncached (what the switch and its restore know how to set back); 0 = something else (write-through, a 4 KiB table). */
+static int dmap_uc_or_wb(ps5_u64 pa, ps5_u64 bytes)
+{
+    const struct ps5_mm_raw *r = ps5_mm_raw_get();
+    volatile ps5_u64 *pml4 = *(volatile ps5_u64 *const *)((char *)r->kernel_pmap + PS5_PMAP_PML4);
+    ps5_u64 off;
+
+    for (off = 0; pml4 != 0 && off < bytes; off += LEAF_2M) {
+        const ps5_u64 va = (ps5_u64)(unsigned long)r->dmap(pa + off);
+        volatile ps5_u64 *t;
+        ps5_u64 e = ld(&pml4[(va >> 39) & 0x1ff]), c;
+
+        if ((e & PS5_PTE_SEEN) == 0)
+            return 0;
+        t = (volatile ps5_u64 *)r->dmap(e & PS5_PTE_FRAME);
+        e = ld(&t[(va >> 30) & 0x1ff]);
+        if ((e & PS5_PTE_SEEN) == 0)
+            return 0;
+        if ((e & PS5_PTE_PS) == 0) {
+            t = (volatile ps5_u64 *)r->dmap(e & PS5_PTE_FRAME);
+            e = ld(&t[(va >> 21) & 0x1ff]);
+            if ((e & PS5_PTE_SEEN) == 0 || (e & PS5_PTE_PS) == 0)
+                return 0;
+        }
+        c = e & (PTE_PWT | PTE_PCD | PTE_PAT_LARGE);
+        if (c != 0 && c != (PTE_PWT | PTE_PCD))
+            return 0;
     }
-    pmap_unlock(kpmap);
-    MT_EVENT("dmap-restore", "stored", DW.old[0] & LEAF_1G_FRAME, (ps5_u64)n << 30, DW.old[0] & ~(PTE_PWT | PTE_PCD), DW.old[0]);
-    for (i = 0; i < n; i++)
-        r->invalidate_4k(kpmap, DW.va[i]);
-    MT_EVENT("dmap-restore", "tlb", DW.old[0] & LEAF_1G_FRAME, (ps5_u64)n << 30, DW.old[0] & ~(PTE_PWT | PTE_PCD), DW.old[0]);
-    if (r->invalidate_cache != 0)
-        r->invalidate_cache();                             /* lines of the write-back period must not linger in front of an uncached alias */
-    MT_EVENT("dmap-restore", "flushed", DW.old[0] & LEAF_1G_FRAME, (ps5_u64)n << 30, DW.old[0] & ~(PTE_PWT | PTE_PCD), DW.old[0]);
-    DW.n = 0;
-    lkl_printf("ps5: ram dmap: %u GiB restored to the original (UC) entries\n", n);
+    return pml4 != 0;
+}
+
+/* 0 = the DMAP of [pa, pa + bytes) (2 MiB aligned) is write-back now; -1 = refused (nothing switched).  Only an uncached range is switched: dmap_cover told the caller why it is not write-back. */
+static int dmap_wb_switch(ps5_u64 pa, ps5_u64 bytes)
+{
+    const struct ps5_mm_raw *r = ps5_mm_raw_get();
+    struct ps5_ptpool pool;
+    unsigned why = 0;
+    ps5_u64 where = 0;
+    int e;
+
+    if (DW.bytes != 0 || bytes == 0 || ((pa | bytes) & (LEAF_2M - 1)) != 0 || r->change_attr == 0 || r->invalidate_cache == 0 || !dmap_uc_or_wb(pa, bytes))
+        return -1;
+    /* A split takes one page of domain 0's pool per partly covered GiB (two at most: the ends are 2 MiB aligned, so no 2 MiB leaf is demoted) and an empty pool panics: keep the floor. */
+    if (ps5_ptpool_read(&pool) != 0 || pool.unsure || pool.free < PS5_PTPOOL_FLOOR + 2u) {
+        lkl_printf("ps5: ram dmap: domain 0 page-table pool too low for the write-back switch\n");
+        return -1;
+    }
+    MT_EVENT("dmap-switch", "begin", pa, bytes, PS5_DMAP_MODE_UC, PS5_DMAP_MODE_WB);
+    e = r->change_attr((ps5_u64)(unsigned long)r->dmap(pa), bytes, PS5_DMAP_MODE_WB);
+    r->invalidate_cache();
+    MT_EVENT("dmap-switch", "flushed", pa, bytes, PS5_DMAP_MODE_UC, PS5_DMAP_MODE_WB);
+    DW.pa = pa;
+    DW.bytes = bytes;                        /* also after a failure: part of it may be switched, the restore puts all of it back */
+    if (e != 0 || !dmap_cover(pa, bytes, &why, &where)) {
+        lkl_printf("ps5: ram dmap: write-back switch failed (errno %d, why %u at %llx)\n", e, why, where);
+        dmap_wb_restore();
+        return -1;
+    }
+    lkl_printf("ps5: ram dmap: %llx bytes at pa %llx switched UC -> write-back\n", bytes, pa);
+    return 0;
 }
 
 /* host_mem hook: 1 = the donation does not ask for the DMAP view (use the arena), 0 = RAM [*kva, +bytes) is the DMAP address of the donated frames (nothing to map, nothing to unmap),
@@ -1403,31 +1113,25 @@ int lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva)
         return -1;
     /* The private page-table reserve follows the guest RAM in the contiguous donation.
      * It must be write-back through the DMAP before its pages become hardware tables. */
-    res_bytes = ps5_ptres_want(need);
-    if (have - need < res_bytes || ps5_ptres_active()) {
+    res_bytes = PS5_PTRES_BYTES;
+    /* The switched range is the guest, its page tables and, up to the last 2 MiB boundary inside the contiguous donation, the task stacks (host_stack.c). */
+    cover = have & ~(LEAF_2M - 1);
+    if (cover < need || cover - need < res_bytes + S.led_bytes || ps5_ptres_active()) {
         lkl_printf("ps5: ram direct: mandatory page-table reserve unavailable (slack %llx, need %llx, active %d)\n",
                    have - need, res_bytes, ps5_ptres_active());
         return -12;
     }
     res_pa = S.runs[0].pa + need;
-    /* What the donation holds beyond the guest and its page tables, inside the same GiB (no further leaf is switched), becomes task stacks (host_stack.c). */
-    stack_bytes = (need + res_bytes + LEAF_1G - 1) & ~(LEAF_1G - 1);
-    stack_bytes = ((have < stack_bytes ? have : stack_bytes) - need - res_bytes) & ~((ps5_u64)PS5_GROUP_BYTES - 1);
-    cover = need + res_bytes + stack_bytes;
+    stack_bytes = cover - need - res_bytes - S.led_bytes;     /* the page ledger is the range's last pages */
+    if ((S.runs[0].pa & (LEAF_2M - 1)) != 0) {
+        lkl_printf("ps5: ram direct: the donated run is not 2 MiB aligned\n");
+        return -1;
+    }
     ok = dmap_cover(S.runs[0].pa, cover, &why, &where);
     lkl_printf("ps5: ram direct: %llx bytes at pa %llx (+%llx bytes page-table reserve, +%llx task stacks): DMAP %s (why %u at %llx)\n", need, S.runs[0].pa, res_bytes, stack_bytes, ok ? "covers it" : "DOES NOT cover it", why, where);
-    if (!ok) {
-        /* UC DMAP (why CACHE): switch whole 1 GiB leaves to write-back for the guest's lifetime, when the donated run covers them */
-        ps5_u64 gib = (cover + LEAF_1G - 1) & ~(LEAF_1G - 1);
-
-        if (have < gib) {
-            lkl_printf("ps5: ram direct: mandatory reserve needs a whole write-back GiB\n");
-            return -12;
-        }
-        if (why != PS5_RAM_WHY_CACHE || dmap_wb_switch(S.runs[0].pa, gib) != 0) {
-            lkl_printf("ps5: ram direct: no write-back switch possible (needs a run of whole, 1 GiB-aligned GiB of UC DMAP leaves)\n");
-            return -1;
-        }
+    if (!ok && (why != PS5_RAM_WHY_CACHE || dmap_wb_switch(S.runs[0].pa, cover) != 0)) {
+        lkl_printf("ps5: ram direct: no write-back switch possible\n");
+        return -1;
     }
     {
         struct ps5_ptres_plan plan;
@@ -1440,12 +1144,6 @@ int lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva)
             dmap_wb_restore();
             return -12;
         }
-    }
-    {   /* Upper tables (PD/PDP) only come from domain 0: give it a permanent second array, once per boot.  Best effort. */
-        int xe = ps5_ptpool_extend0();
-
-        if (xe != 0)
-            lkl_printf("ps5: ptpool: domain 0 extension not installed (errno %d)\n", xe);
     }
     lock();
     S.stack_pa = res_pa + res_bytes;
@@ -1493,22 +1191,14 @@ void lkl_target_stack_unmap(unsigned long long kva, unsigned long long bytes)
 
 int lkl_target_ram_give_back(void)
 {
-    struct bt_group *old;
-
+    if (__atomic_load_n(&lkl_host_gpu_guest_bytes, __ATOMIC_ACQUIRE) != 0)
+        return E_BUSY;                       /* the GPU server may still map guest pages */
     lock();
-    if (bt.lent != 0) {
-        unlock();
-        return E_BUSY;
-    }
     S.taken = 0;
     S.stack_bytes = 0;
-    old = bt.g;
-    bt_stop(&bt);
-    balloon_frames = 0;
     unlock();
-    if (old != 0)
-        lkl_core_host_ops.mem_free(old);
     lkl_pgown_disarm();
+    S.led_pa = S.led_bytes = 0;
     ps5_ptpool_sample("ram given back");
     return 0;
 }
@@ -1637,7 +1327,7 @@ static int ram_arena_step(unsigned step)
     case LKL_RAM_ARENA_UNMAP:
         if (!AR.mapped)
             return E_INVAL;
-        if (bt.lent != 0)
+        if (__atomic_load_n(&lkl_host_gpu_guest_bytes, __ATOMIC_ACQUIRE) != 0)
             return E_BUSY;
         lkl_target_ram_unmap(AR.base, AR.bytes);
         kleaf_forget();                                   /* every leaf is restored (kleaf_remove): the saved page-table pages are no longer needed, and the kva_free below hands the range back */
@@ -1718,6 +1408,15 @@ int lkl_target_ram_ctl(void *td, struct lkl_ctl_ram_args *a)
     case LKL_RAM_ARENA:
         e = ram_arena_step(a->count);
         break;
+    case LKL_RAM_MAP_ROOM: {
+        struct ps5_ptpool pool;
+        const ps5_u64 need = (a->donated + LEAF_2M - 1) / LEAF_2M + 1;   /* one table page per 2 MiB the mapping touches, and one more */
+
+        if (ps5_ptpool_read(&pool) != 0 || pool.unsure)
+            return 6;                                /* ENXIO: unreadable, the caller refuses */
+        a->taken = pool.free >= PS5_PTPOOL_FLOOR && pool.free - PS5_PTPOOL_FLOOR >= need;
+        return 0;                                    /* the other outputs stay what the caller passed */
+    }
     case LKL_RAM_PROBE: {
         void *vm, *proc;
         unsigned i;
@@ -1817,9 +1516,9 @@ static int rammap_guest_ready(void)
 
     return (state == LKL_STATE_RUNNING ||
             (state == LKL_STATE_BOOTING && lkl_ld32(&lkl_keep.booted) && lkl_ld32(&lkl_keep.dev_up))) &&
-           lkl_ram_frame != 0 && lkl_ram_nframes != 0;
+           lkl_ram_present();
 #else
-    return lkl_ram_frame != 0 && lkl_ram_nframes != 0;
+    return lkl_ram_present();
 #endif
 }
 
@@ -2027,12 +1726,32 @@ int ps5_ram_export_map(void *pmap, ps5_u64 va, const struct ps5_ram_seg *seg, un
         ps5_u64 off = seg[i].frame_off, left = seg[i].len / PS5_SLOT_BYTES;
 
         while (left != 0 && e == 0) {
-            const unsigned c = left > 128 ? 128u : (unsigned)left;
+            const ps5_u64 leaf_slots = LEAF_2M / PS5_SLOT_BYTES, to_leaf = (LEAF_2M - (cur & (LEAF_2M - 1))) / PS5_SLOT_BYTES;
+            unsigned c = left > 128 ? 128u : (unsigned)left;
 
+            if ((cur & (LEAF_2M - 1)) == 0 && left >= leaf_slots) {
+                /* A whole 2 MiB of physically contiguous, 2 MiB-aligned guest frames at a 2 MiB-aligned address is one leaf: no page table from the reserve (GPU buffers are such blocks) */
+                const ps5_u64 pa0 = lkl_ram_frame_pa(off / PS5_SLOT_BYTES);
+
+                for (k = 1; (pa0 & (LEAF_2M - 1)) == 0 && k < leaf_slots && lkl_ram_frame_pa(off / PS5_SLOT_BYTES + k) == pa0 + (ps5_u64)k * PS5_SLOT_BYTES; k++)
+                    ;
+                if ((pa0 & (LEAF_2M - 1)) == 0 && k == leaf_slots) {
+                    lkl_pgown_expect("rammap-export", pa0, LEAF_2M, PGO_BIT(PGO_GUEST) | PGO_BIT(PGO_GPU), 0, PGO_HERE);
+                    e = ps5_own_map_2m(&w->own, cur, pa0, prot);
+                    if (e != 0)
+                        break;
+                    cur += LEAF_2M;
+                    off += LEAF_2M;
+                    left -= leaf_slots;
+                    continue;
+                }
+            }
+            if (c > to_leaf)
+                c = (unsigned)to_leaf;                                 /* never across a 2 MiB boundary: the next 2 MiB may be a leaf */
             for (k = 0; k < c; k++)
-                pa[k] = lkl_ram_frame[off / PS5_SLOT_BYTES + k].pa;
+                pa[k] = lkl_ram_frame_pa(off / PS5_SLOT_BYTES + k);
             for (k = 0; k < c; k++)
-                lkl_pgown_expect("rammap-export", pa[k], PS5_SLOT_BYTES, PGO_BIT(PGO_GUEST), 0, PGO_HERE);
+                lkl_pgown_expect("rammap-export", pa[k], PS5_SLOT_BYTES, PGO_BIT(PGO_GUEST) | PGO_BIT(PGO_GPU), 0, PGO_HERE);
             e = ps5_own_map(&w->own, cur, pa, c, prot);
             if (e != 0)
                 break;
@@ -2107,18 +1826,11 @@ void ps5_ram_export_ops(ps5_u64 *maps, ps5_u64 *forgets)
 
 void ps5_ram_gauges_get(struct ps5_ram_gauges *g)
 {
-    ps5_u64 xb = 0, db = 0;
-    unsigned xn = 0, nw = 0, np = 0, ds = 0, held;
+    ps5_u64 xb = 0;
+    unsigned xn = 0, nw = 0;
 
     ps5_ram_export_totals(&xb, &xn);
     ps5_ram_window_totals(&nw, 0);
-    ps5_dmem_totals(&db, &np, &ds);
-    lock();
-    held = bt.inflated_pages > 4u * bt.lent ? bt.inflated_pages - 4u * bt.lent : 0;
-    g->balloon_inflated = bt.inflated_pages;
-    g->balloon_lent_pages = 4u * bt.lent;
-    g->balloon_held_unlent = held;
-    unlock();
     g->map_bytes = xb;
     g->map_slots = xn;
     g->map_hw_bytes = __atomic_load_n(&g_hw_bytes, __ATOMIC_RELAXED);
@@ -2128,9 +1840,6 @@ void ps5_ram_gauges_get(struct ps5_ram_gauges *g)
     g->windows = nw;
     g->win_opens = __atomic_load_n(&g_win_open, __ATOMIC_RELAXED);
     g->win_closes = __atomic_load_n(&g_win_close, __ATOMIC_RELAXED);
-    g->dmem_bytes = db;
-    g->dmem_pools = np;
-    g->dmem_slots = ds;
 }
 
 int ps5_ram_exports_live(void)
@@ -2186,7 +1895,6 @@ void lkl_target_ram_revoke(void)
 {
     ps5_ram_revoke_exports();                /* FIRST: every RAMMAP window's PDPE goes back to Sony's empty entry, is invalidated on every CPU, and its table pages return to the reserve; only then may the reserve go (ps5_ptres_remove refuses while a page is out) */
     (void)ps5_ram_ptres_release();            /* before anything frees or restores the memory behind it */
-    ps5_dmem_drop_all();                     /* the controller's pools: no slot may resolve a pool page once the guest's memory goes back */
     dmap_wb_restore();                       /* the guest's RAM is about to be released: the DMAP alias goes back to what the kernel had */
     ps5_ram_quiesce_reset();                 /* the mappings are gone: the barrier's armed process is forgotten (a later BOOT arms again) */
 }
@@ -2239,8 +1947,8 @@ void ps5_ram_quiesce_reset(void)
 int lkl_target_ram_quiesce(void)
 {
     unsigned n;
-    if (ps5_ram_balloon_lent_count() != 0)
-        return LKL_EBUSY; /* neither HALT nor donor return can outrun a GPU mapping */
+    if (__atomic_load_n(&lkl_host_gpu_guest_bytes, __ATOMIC_ACQUIRE) != 0)
+        return LKL_EBUSY; /* neither HALT nor donor return can outrun a GPU mapping of guest pages */
 
 #ifdef LKL_SMP
     unsigned state, report = 0;
@@ -2399,7 +2107,7 @@ int lkl_target_rammap_ctl(void *td, struct lkl_ctl_rammap_args *a)
          * DEAD and device-worker teardown must still expose REQUESTED with
          * live windows. BOOTING before dev_up may have a partial frame table. */
         if (a->cmd == LKL_RAMMAP_QUERY && n == 0 &&
-            (lkl_ram_frame == 0 || lkl_ram_nframes == 0 ||
+            (!lkl_ram_present() ||
              (lkl_ld32(&lkl_keep.state) == LKL_STATE_BOOTING && !lkl_ld32(&lkl_keep.dev_up))))
             e = LKL_ENXIO;
 #ifdef LKL_SMP
@@ -2446,14 +2154,13 @@ int ps5_ram_audit(void)
         struct ps5_ram_gauges g;
 
         ps5_ram_gauges_get(&g);
-        lkl_printf("ps5: ram gauges: map live=%llx bytes/%u slots hw=%llx/%u refused nomem=%llu busy=%llu windows=%u opens=%llu closes=%llu dmem=%llx bytes/%u pools/%u slots balloon inflated=%u lent=%u held-unlent=%u pages\n",
-                   g.map_bytes, g.map_slots, g.map_hw_bytes, g.map_hw_slots, g.refused_nomem, g.refused_busy, g.windows, g.win_opens, g.win_closes, g.dmem_bytes, g.dmem_pools, g.dmem_slots, g.balloon_inflated,
-                   g.balloon_lent_pages, g.balloon_held_unlent);
+        lkl_printf("ps5: ram gauges: map live=%llx bytes/%u slots hw=%llx/%u refused nomem=%llu busy=%llu windows=%u opens=%llu closes=%llu\n",
+                   g.map_bytes, g.map_slots, g.map_hw_bytes, g.map_hw_slots, g.refused_nomem, g.refused_busy, g.windows, g.win_opens, g.win_closes);
     }
     if (st.taken != 0)
         problems++;
-    if (DW.n != 0) {
-        lkl_printf("ps5: ram audit: %u GiB of DMAP entries are still switched to write-back\n", DW.n);
+    if (DW.bytes != 0) {
+        lkl_printf("ps5: ram audit: %llx bytes of DMAP entries are still switched to write-back\n", DW.bytes);
         problems++;
     }
     {
@@ -2476,34 +2183,18 @@ int ps5_ram_audit(void)
     return (int)problems;
 }
 
-/* The GPU/compositor holds WRITE-BACK SDK views of balloon groups while they are lent.  Flushing the DMAP back to UC with such a view live would let a later write leave dirty lines for pages the kernel is about to free.
- * So: close the lending (no new GET), give the compositor a bounded time to PUT (unmap its views), and only then restore.  A view that outlives the wait is reported; the restore still runs (the donor's memory is freed
- * right after this handler either way), followed by one more flush. */
-static void exit_wait_balloon_views(void)
-{
-    unsigned i;
-
-    ps5_ram_balloon_quiesce_begin();
-    for (i = 0; i < 200 && ps5_ram_balloon_lent_count() != 0 && lkl_core_imports.pause_sbt != 0; i++)
-        (void)lkl_core_imports.pause_sbt("lklram", 4294967ll /* 1 ms */, 0, 0);
-    if (ps5_ram_balloon_lent_count() != 0)
-        lkl_printf("ps5: ram exit: %u balloon group(s) still lent after the wait: restoring the DMAP with their views live\n", ps5_ram_balloon_lent_count());
-}
-
 void ps5_ram_exit_cleanup(int halt_errno)
 {
     ps5_ram_revoke_exports();
     ps5_ram_drop_parked();                   /* the process is going: the parked entries and vmspace references go before the kernel tears its address space down */
     ps5_exit_trace_step(PS5_EX_EXPORTS_END, 0);
     ps5_ram_quiesce_reset();
-    ps5_dmem_drop_all();                     /* the controller is gone: the kernel frees its direct memory right after this handler */
     if (halt_errno == 0)
         (void)ps5_ram_ptres_release();          /* never return the donated pages while Sony still holds reserve nodes */
     ps5_exit_trace_step(PS5_EX_DMEM_END, 0);
-    exit_wait_balloon_views();
     dmap_wb_restore();                       /* a crash or kill: the kernel frees the donor's direct memory right after this handler whatever HALT said, so the DMAP alias goes back to UC NOW (a guest that did not stop is already declared DEAD); the TABLE stays when HALT failed */
-    if (ps5_ram_balloon_lent_count() != 0 && ps5_mm_raw_get()->invalidate_cache != 0)
-        ps5_mm_raw_get()->invalidate_cache();     /* the views were still live at the restore: flush what they wrote since */
+    if (__atomic_load_n(&lkl_host_gpu_guest_bytes, __ATOMIC_ACQUIRE) != 0 && ps5_mm_raw_get()->invalidate_cache != 0)
+        ps5_mm_raw_get()->invalidate_cache();     /* the GPU server's write-back views of guest pages were still live at the restore: flush what they wrote since */
     ps5_exit_trace_step(PS5_EX_DMAP_END, 0);
     if (AR.mapped)
         (void)ram_arena_step(LKL_RAM_ARENA_UNMAP);                      /* a self-test arena left behind by a dying donor */
@@ -2518,437 +2209,4 @@ void ps5_ram_exit_cleanup(int halt_errno)
     }
     (void)ps5_ram_audit();
     ps5_exit_trace_step(PS5_EX_RAM_END, 0);
-}
-
-/* ---- direct-memory pools (LKL_CTL_DMEMPOOL) ---------------------------------------------------------------------------------------------------------- */
-
-struct dpool {
-    void *proc;                              /* non-NULL while registered */
-    ps5_u64 bytes;
-    ps5_u32 gen, nslots;
-};
-static struct dpool DP[LKL_DMEMPOOL_MAX_POOLS];
-static struct {
-    unsigned nruns;
-    struct ps5_ram_run run[LKL_DMEMPOOL_MAX_RUNS];
-} DPrun[LKL_DMEMPOOL_MAX_POOLS];
-
-/* The native winsys allocates/owns the memory. We only index registrations.
- * As in the window table, the compact order array permits binary searches. */
-#define DBO_TAG (1ull << 63)
-static struct {
-    struct dpool pool;
-    ps5_u64 pa;
-    unsigned next;
-    ps5_u32 pinned;                  /* the registration maps lent balloon groups of a donated run: they are pinned until it is released */
-} DBO[LKL_DMEMPOOL_MAX_BOS];
-static lkl_u16 DBOorder[LKL_DMEMPOOL_MAX_BOS];
-static unsigned DBOn, DBOused, DBOfree, DBOrefs;
-static ps5_u64 DBObytes;
-
-/* lock() held */
-static unsigned dbo_lower_bound(ps5_u64 pa)
-{
-    unsigned lo = 0, hi = DBOn;
-
-    while (lo < hi) {
-        const unsigned mid = lo + (hi - lo) / 2;
-
-        if (DBO[DBOorder[mid]].pa < pa)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    return lo;
-}
-
-static struct dpool *dpool_by_handle(ps5_u64 h)
-{
-    const unsigned idx = (unsigned)(h & 0xffffu);
-    struct dpool *d;
-
-    if (idx == 0)
-        return 0;
-    if (h & DBO_TAG) {
-        if (((h & ~DBO_TAG) >> 48) != 0 || idx > DBOused)
-            return 0;
-        d = &DBO[idx - 1].pool;
-    } else {
-        if ((h >> 32) != 0 || idx > LKL_DMEMPOOL_MAX_POOLS)
-            return 0;
-        d = &DP[idx - 1];
-    }
-    return d->proc != 0 && d->gen == (ps5_u32)(h >> 16) ? d : 0;
-}
-
-/* lock() held */
-static int dpool_overlaps(ps5_u64 pa, ps5_u64 bytes)
-{
-    unsigned i, j;
-    const unsigned pos = dbo_lower_bound(pa);
-
-    if ((pos < DBOn && DBO[DBOorder[pos]].pa < pa + bytes) ||
-        (pos != 0 && DBO[DBOorder[pos - 1]].pa + DBO[DBOorder[pos - 1]].pool.bytes > pa))
-        return 1;
-    for (i = 0; i < LKL_DMEMPOOL_MAX_POOLS; i++) {
-        if (DP[i].proc == 0)
-            continue;
-        for (j = 0; j < DPrun[i].nruns; j++)
-            if (pa < DPrun[i].run[j].pa + DPrun[i].run[j].bytes && pa + bytes > DPrun[i].run[j].pa)
-                return 1;
-    }
-    return 0;
-}
-
-static int dpool_export(void *pmap, void *proc, ps5_u64 va, ps5_u64 len, ps5_u64 *handle, unsigned *nruns, int bo)
-{
-    static struct collect pc;                /* one walk at a time (S.donating); ~4 KiB kept off the LKL stack */
-    struct ps5_ram_extent x;
-    unsigned i, j, why = 0, slot;
-    ps5_u64 total = 0;
-    int e = 0, pinned = 0;
-
-    if (handle)
-        *handle = 0;
-    if (nruns)
-        *nruns = 0;
-    if (pmap == 0 || proc == 0 || handle == 0)
-        return E_INVAL;
-    if ((va & (PS5_GROUP_BYTES - 1)) != 0 || (len & (PS5_GROUP_BYTES - 1)) != 0 || len == 0 || va + len < va || va + len > USER_END || len > LKL_DMEMPOOL_MAX_BYTES) {
-        PS5_STAT_INC(S.st.refused);
-        why_set(va, PS5_RAM_WHY_ARGS);
-        return E_INVAL;
-    }
-    if (!donor_bound(proc)) {
-        PS5_STAT_INC(S.st.refused);
-        why_set(va, PS5_RAM_WHY_NOT_CONTROLLER);
-        lkl_printf("ps5: dmem pool export refused: the caller is not the bound controller process\n");
-        return E_PERM;
-    }
-    if (__atomic_exchange_n(&S.donating, 1, __ATOMIC_ACQUIRE) != 0) {
-        PS5_STAT_INC(S.st.refused);
-        why_set(0, PS5_RAM_WHY_BUSY);
-        return E_BUSY;
-    }
-    pc.n = 0;
-    pc.bytes = 0;
-    x.va = va;
-    x.len = len;
-    why = collect_extent(pmap, &x, &pc);                 /* collect_add refuses beyond PS5_RAM_MAX_RUNS runs (WHY_FULL); the pool limit is smaller, checked below */
-    lock();
-    if (why == 0 && pc.n > (bo ? 1u : LKL_DMEMPOOL_MAX_RUNS))
-        why = why_set(va, PS5_RAM_WHY_FULL);
-    for (i = 0; why == 0 && i < pc.n; i++) {
-        if (ps5_ram_kernel_owns(pc.run[i].pa, pc.run[i].bytes))
-            why = why_set(pc.run[i].pa, PS5_RAM_WHY_KERNEL_RAM);
-        for (j = 0; why == 0 && j < S.n; j++)
-            if (pc.run[i].pa < S.runs[j].pa + S.runs[j].bytes && pc.run[i].pa + pc.run[i].bytes > S.runs[j].pa) {
-                /* A donation is refused, except a BO that is wholly lent balloon groups: the guest gave them away and this export keeps them out of the guest's hands. */
-                if (bo && pc.n == 1 && balloon_pin_pa_locked(pc.run[i].pa, pc.run[i].bytes, 1) == 0)
-                    pinned = 1;
-                else
-                    why = why_set(pc.run[i].pa, PS5_RAM_WHY_OVERLAP);
-            }
-        if (why == 0 && dpool_overlaps(pc.run[i].pa, pc.run[i].bytes))
-            why = why_set(pc.run[i].pa, PS5_RAM_WHY_OVERLAP);
-    }
-    if (bo) {
-        if (why == 0 && (DBOn == LKL_DMEMPOOL_MAX_BOS || len > LKL_DMEMPOOL_MAX_BYTES - DBObytes))
-            why = why_set(va, PS5_RAM_WHY_POOLS_FULL);
-        slot = 0;
-    } else {
-        for (slot = 0; why == 0 && slot < LKL_DMEMPOOL_MAX_POOLS && DP[slot].proc != 0; slot++)
-            ;
-        if (why == 0 && slot == LKL_DMEMPOOL_MAX_POOLS)
-            why = why_set(0, PS5_RAM_WHY_POOLS_FULL);
-    }
-    if (why != 0 && pinned)
-        (void)balloon_pin_pa_locked(pc.run[0].pa, pc.run[0].bytes, 0);
-    if (why != 0) {
-        PS5_STAT_INC(S.st.refused);
-        e = why == PS5_RAM_WHY_FULL || why == PS5_RAM_WHY_POOLS_FULL ? E_FBIG : why == PS5_RAM_WHY_OVERLAP ? E_EXIST : why == PS5_RAM_WHY_NOT_MAPPED ? E_FAULT :
-            why == PS5_RAM_WHY_KERNEL_RAM ? E_PERM : why == PS5_RAM_WHY_CACHE ? E_NOTSUP : E_INVAL;
-        lkl_printf("ps5: dmem pool export refused why=%u at %llx (errno %d)\n", why, PS5_STAT_GET(S.st.last_refusal_va), e);
-    } else if (bo) {
-        const unsigned pos = dbo_lower_bound(pc.run[0].pa);
-        struct dpool *d;
-
-        if (DBOfree) {
-            slot = DBOfree - 1;
-            DBOfree = DBO[slot].next;
-        } else {
-            slot = DBOused++;
-        }
-        d = &DBO[slot].pool;
-        if (++d->gen == 0)
-            d->gen = 1;
-        d->proc = proc;
-        d->bytes = len;
-        d->nslots = 0;
-        DBO[slot].pa = pc.run[0].pa;
-        DBO[slot].pinned = (ps5_u32)pinned;
-        for (i = DBOn; i > pos; i--)
-            DBOorder[i] = DBOorder[i - 1];
-        DBOorder[pos] = (lkl_u16)slot;
-        DBOn++;
-        DBObytes += len;
-        *handle = DBO_TAG | ((ps5_u64)d->gen << 16) | (slot + 1u);
-        if (nruns)
-            *nruns = 1;
-    } else {
-        struct dpool *d = &DP[slot];
-
-        d->gen = (d->gen + 1u) & 0xffffu;
-        if (d->gen == 0)
-            d->gen = 1;
-        d->proc = proc;
-        d->bytes = pc.bytes;
-        d->nslots = 0;
-        DPrun[slot].nruns = pc.n;
-        for (i = 0; i < pc.n; i++)
-            DPrun[slot].run[i] = pc.run[i];
-        *handle = ((ps5_u64)d->gen << 16) | (slot + 1u);
-        if (nruns)
-            *nruns = pc.n;
-        for (i = 0; i < LKL_DMEMPOOL_MAX_POOLS; i++)
-            if (DP[i].proc != 0)
-                total += DP[i].bytes;
-        lkl_printf("ps5: dmem pool %llx exported: %llx bytes in %u runs (va %llx, pools %llx bytes)\n", *handle, pc.bytes, pc.n, va, total);
-    }
-    unlock();
-    __atomic_store_n(&S.donating, 0, __ATOMIC_RELEASE);
-    return e;
-}
-
-int ps5_dmem_export(void *pmap, void *proc, ps5_u64 va, ps5_u64 len, ps5_u64 *handle, unsigned *nruns)
-{
-    return dpool_export(pmap, proc, va, len, handle, nruns, 0);
-}
-
-int ps5_dmem_release(void *proc, ps5_u64 handle)
-{
-    struct dpool *d;
-    int e = 0;
-
-    lock();
-    d = dpool_by_handle(handle);
-    if (d == 0)
-        e = E_NOENT;
-    else if (d->proc != proc)
-        e = E_PERM;
-    else if (d->nslots != 0)
-        e = E_BUSY;
-    else {
-        if (handle & DBO_TAG) {
-            const unsigned slot = (unsigned)(handle & 0xffffu) - 1;
-            unsigned i = dbo_lower_bound(DBO[slot].pa);
-
-            if (DBO[slot].pinned)
-                (void)balloon_pin_pa_locked(DBO[slot].pa, d->bytes, 0);
-            DBO[slot].pinned = 0;
-            DBOn--;
-            for (; i < DBOn; i++)
-                DBOorder[i] = DBOorder[i + 1];
-            DBObytes -= d->bytes;
-            DBO[slot].next = DBOfree;
-            DBOfree = slot + 1;
-        }
-        d->proc = 0;
-    }
-    unlock();
-    if (e == 0 && !(handle & DBO_TAG))
-        lkl_printf("ps5: dmem pool %llx released\n", handle);
-    return e;
-}
-
-/* LKL_DMEMPOOL_BUSY precondition (the slot count itself is the window's: core/entry/ctl.c): the pool exists, belongs to the caller, and [off, off + len) is a non-empty 16 KiB aligned range inside it. */
-int ps5_dmem_range_check(void *proc, ps5_u64 handle, ps5_u64 off, ps5_u64 len)
-{
-    struct dpool *d;
-    int e = 0;
-
-    lock();
-    d = dpool_by_handle(handle);
-    if (d == 0)
-        e = E_NOENT;
-    else if (d->proc != proc)
-        e = E_PERM;
-    else if (len == 0 || ((off | len) & 16383ull) != 0 || off + len < off || off + len > d->bytes)
-        e = E_INVAL;
-    unlock();
-    return e;
-}
-
-void ps5_dmem_totals(ps5_u64 *bytes, unsigned *pools, unsigned *slots)
-{
-    unsigned i, p = 0, n = 0;
-    ps5_u64 b = 0;
-
-    lock();
-    b = DBObytes;
-    p = DBOn;
-    n = DBOrefs;
-    for (i = 0; i < LKL_DMEMPOOL_MAX_POOLS; i++)
-        if (DP[i].proc != 0) {
-            b += DP[i].bytes;
-            p++;
-            n += DP[i].nslots;
-        }
-    unlock();
-    if (bytes)
-        *bytes = b;
-    if (pools)
-        *pools = p;
-    if (slots)
-        *slots = n;
-}
-
-int lkl_target_dmem_pool_ref(ps5_u64 handle, ps5_u64 off, ps5_u64 len)
-{
-    struct dpool *d;
-    int e = 0;
-
-    lock();
-    d = dpool_by_handle(handle);
-    if (d == 0)
-        e = E_NOENT;
-    else if (!donor_bound(d->proc))
-        e = E_PERM;                          /* the controller is no longer bound: nothing new may map its memory */
-    else if ((off & (PS5_GROUP_BYTES - 1)) != 0 || len == 0 || off > d->bytes || len > d->bytes - off ||
-             /* a BO is mapped from its start and only as itself: the guest sizes its blob to 4 KiB while the BO is registered at the 16 KiB group, so any len that rounds up to the registration names it (len <= bytes here: no overflow) */
-             ((handle & DBO_TAG) && (off != 0 || ((len + (PS5_GROUP_BYTES - 1)) & ~(ps5_u64)(PS5_GROUP_BYTES - 1)) != d->bytes)))
-        e = E_INVAL;
-    else {
-        d->nslots++;
-        if (handle & DBO_TAG)
-            DBOrefs++;
-    }
-    unlock();
-    return e;
-}
-
-void lkl_target_dmem_pool_unref(ps5_u64 handle)
-{
-    struct dpool *d;
-
-    lock();
-    d = dpool_by_handle(handle);
-    if (d != 0 && d->nslots != 0) {
-        d->nslots--;
-        if (handle & DBO_TAG)
-            DBOrefs--;
-    }
-    unlock();
-}
-
-int lkl_target_dmem_pool_pa(ps5_u64 handle, ps5_u64 off, ps5_u64 *pa)
-{
-    const struct dpool *d;
-    unsigned i;
-    int e = E_NOENT;
-
-    lock();
-    d = dpool_by_handle(handle);
-    if (d != 0) {
-        const unsigned idx = (unsigned)(handle & 0xffffu) - 1;
-
-        e = E_INVAL;
-        if (handle & DBO_TAG) {
-            if (off < d->bytes) {
-                *pa = DBO[idx].pa + off;
-                e = 0;
-            }
-        } else {
-            ps5_u64 base = 0;
-
-            for (i = 0; i < DPrun[idx].nruns; i++) {
-                if (off - base < DPrun[idx].run[i].bytes) {
-                    *pa = DPrun[idx].run[i].pa + (off - base);
-                    e = 0;
-                    break;
-                }
-                base += DPrun[idx].run[i].bytes;
-            }
-        }
-    }
-    unlock();
-    return e;
-}
-
-void ps5_dmem_drop_all(void)
-{
-    unsigned i, pools = 0, slots = 0;
-
-    lock();
-    for (i = 0; i < LKL_DMEMPOOL_MAX_POOLS; i++)
-        if (DP[i].proc != 0) {
-            pools++;
-            slots += DP[i].nslots;
-            DP[i].proc = 0;
-            DP[i].nslots = 0;
-        }
-    pools += DBOn;
-    slots += DBOrefs;
-    for (i = 0; i < DBOn; i++) {
-        if (DBO[DBOorder[i]].pinned)
-            (void)balloon_pin_pa_locked(DBO[DBOorder[i]].pa, DBO[DBOorder[i]].pool.bytes, 0);
-        DBO[DBOorder[i]].pinned = 0;
-        DBO[DBOorder[i]].pool.proc = 0;
-    }
-    DBOn = DBOused = DBOfree = DBOrefs = 0;
-    DBObytes = 0;
-    unlock();
-    if (pools != 0)
-        lkl_printf("ps5: dmem pools dropped: %u pool(s), %u window slot(s) still referenced them (they no longer resolve)\n", pools, slots);
-}
-
-int lkl_target_dmempool_ctl(void *td, struct lkl_ctl_dmempool_args *a)
-{
-    int e = 0;
-    void *proc = *(void *const *)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC));
-
-    switch (a->cmd) {
-    case LKL_DMEMPOOL_EXPORT_BO:
-    case LKL_DMEMPOOL_EXPORT: {
-        void *vm = lkl_core_imports.vmspace_acquire_ref(proc);
-        unsigned nruns = 0;
-        ps5_u64 h = 0;
-
-        if (vm == 0) {
-            e = LKL_EINVAL;
-            break;
-        }
-        e = dpool_export((char *)vm + lkl_core_kabi.vmspace_vm_pmap, proc, a->va, a->len, &h, &nruns,
-                         a->cmd == LKL_DMEMPOOL_EXPORT_BO);
-        lkl_core_imports.vmspace_free(vm);                      /* nothing is mapped: the pool is physical, the caller's own mapping stays the caller's */
-        a->handle = h;
-        a->nruns = nruns;
-        break;
-    }
-    case LKL_DMEMPOOL_RELEASE:
-        e = ps5_dmem_release(proc, a->handle);
-        break;
-    case LKL_DMEMPOOL_BUSY:
-        e = ps5_dmem_range_check(proc, a->handle, a->va, a->len);       /* the slot count is added by the caller (ctl.c: the window owns the slots) */
-        break;
-    default:
-        break;
-    }
-    {
-        struct ps5_ram_stats st;
-
-        ps5_ram_stats_get(&st);
-        a->why = st.last_refusal;
-        a->why_va = st.last_refusal_va;
-        if (a->cmd == LKL_DMEMPOOL_EXPORT_BO || a->cmd == LKL_DMEMPOOL_QUERY_BO) {
-            lock();
-            a->pool_bytes = DBObytes;
-            a->npools = DBOn;
-            a->nslots = DBOrefs;
-            unlock();
-        } else {
-            ps5_dmem_totals(&a->pool_bytes, &a->npools, &a->nslots);
-        }
-    }
-    return e;
 }

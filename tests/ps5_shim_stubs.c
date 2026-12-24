@@ -16,6 +16,7 @@ STUB(lkl_win_obj_map) STUB(lkl_win_pa) STUB(lkl_win_release) STUB(lkl_win_obj_re
 char lkl_mm_ops[1024];
 void *lkl_ram_frame;
 unsigned long lkl_ram_nframes;
+unsigned long long lkl_ram_linear_pa;
 
 /* Link fixes for the staged harness (the pieces of the core the staged flows reference but never run): the policy module (ps5_pri.c is tested by tests/ps5_pri_*_host.py), the in-place export probe the
  * tables install, the window pool probe of ctl.c and the target memory primitives host_str.c forwards to.  None bumps ps5_stub_called: the staged code legitimately references them. */

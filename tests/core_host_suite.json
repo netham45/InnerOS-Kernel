@@ -76,6 +76,23 @@
       ]
     },
     {
+      "name": "core_gpu_host-donation",
+      "command": [
+        "{python}",
+        "tests/core_gpu_host.py",
+        "--donation"
+      ]
+    },
+    {
+      "name": "core_gpu_host-donation-arena",
+      "command": [
+        "{python}",
+        "tests/core_gpu_host.py",
+        "--donation",
+        "--arena"
+      ]
+    },
+    {
       "name": "core_vpci_host",
       "command": [
         "{python}",
@@ -473,20 +490,6 @@
       "command": [
         "{python}",
         "tests/core_mm_host.py"
-      ]
-    },
-    {
-      "name": "core_balloon_host",
-      "command": [
-        "{python}",
-        "tests/core_balloon_host.py"
-      ]
-    },
-    {
-      "name": "balloon_track_host",
-      "command": [
-        "{python}",
-        "tests/balloon_track_host.py"
       ]
     },
     {
@@ -1066,6 +1069,20 @@
       "command": [
         "{python}",
         "tests/core_cpu_hook_mutation.py"
+      ]
+    },
+    {
+      "name": "ps5_boot_recipe_host",
+      "command": [
+        "{python}",
+        "tests/ps5_boot_recipe_host.py"
+      ]
+    },
+    {
+      "name": "ps5_app_donate_host",
+      "command": [
+        "{python}",
+        "tests/ps5_app_donate_host.py"
       ]
     }
   ]

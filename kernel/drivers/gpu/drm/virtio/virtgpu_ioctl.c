@@ -80,6 +80,20 @@ static int virtio_gpu_create_context_locked(struct virtio_gpu_device *vgdev,
 	return 0;
 }
 
+/* LKL_CTX_CLOSING: the file's context is going; its GEM handles are released next (virtio_gpu_release_file). */
+void virtio_gpu_ctx_closing(struct drm_device *dev, struct drm_file *file)
+{
+	struct virtio_gpu_device *vgdev = dev->dev_private;
+	struct virtio_gpu_fpriv *vfpriv = file->driver_priv;
+	struct virtio_gpu_ctrl_hdr cmd = { 0 }, resp;
+
+	if (!vfpriv || !vfpriv->context_created)
+		return;
+	cmd.type = cpu_to_le32(VIRTIO_GPU_CMD_LKL_CTX_CLOSING);
+	cmd.ctx_id = cpu_to_le32(vfpriv->ctx_id);
+	virtio_gpu_cmd_sync(vgdev, &cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp));
+}
+
 void virtio_gpu_create_context(struct drm_device *dev, struct drm_file *file)
 {
 	struct virtio_gpu_device *vgdev = dev->dev_private;
@@ -162,6 +176,8 @@ static int virtio_gpu_resource_create_ioctl(struct drm_device *dev, void *data,
 	if (vgdev->has_virgl_3d) {
 		virtio_gpu_create_context(dev, file);
 		params.ctx_id = file->driver_priv ? ((struct virtio_gpu_fpriv *)file->driver_priv)->ctx_id : 0;
+		params.venus = file->driver_priv &&
+			(((struct virtio_gpu_fpriv *)file->driver_priv)->context_init & VIRTIO_GPU_CONTEXT_INIT_CAPSET_ID_MASK) == VIRTIO_GPU_CAPSET_VENUS;
 		params.virgl = true;
 		params.target = rc->target;
 		params.bind = rc->bind;
@@ -275,6 +291,10 @@ static int virtio_gpu_transfer_from_host_ioctl(struct drm_device *dev,
 		goto err_put_free;
 	}
 
+	ret = virtio_gpu_object_ensure_backing(vgdev, bo);
+	if (ret)
+		goto err_put_free;
+
 	ret = virtio_gpu_array_lock_resv(objs);
 	if (ret != 0)
 		goto err_put_free;
@@ -333,6 +353,10 @@ static int virtio_gpu_transfer_to_host_ioctl(struct drm_device *dev, void *data,
 			ret = -EINVAL;
 			goto err_put_free;
 		}
+
+		ret = virtio_gpu_object_ensure_backing(vgdev, bo);
+		if (ret)
+			goto err_put_free;
 
 		ret = virtio_gpu_array_lock_resv(objs);
 		if (ret != 0)
@@ -425,6 +449,8 @@ static int virtio_gpu_get_caps_ioctl(struct drm_device *dev,
 	host_caps_size = vgdev->capsets[found_valid].max_size;
 	/* only copy to user the minimum of the host caps size or the guest caps size */
 	size = min(args->size, host_caps_size);
+	if (file->driver_priv)
+		virtio_gpu_gtt_caps_asked(file->driver_priv, args->cap_set_id, args->size);
 
 	list_for_each_entry(cache_ent, &vgdev->cap_cache, head) {
 		if (cache_ent->id == args->cap_set_id &&
@@ -552,7 +578,9 @@ static int virtio_gpu_resource_create_blob_ioctl(struct drm_device *dev,
 
 	if (guest_blob)
 		ret = virtio_gpu_object_create(vgdev, &params, &bo, NULL);
-	else if (!guest_blob && host3d_blob)
+	else if (host3d_blob && virtio_gpu_gtt_blob_wanted(vgdev, vfpriv, &params))
+		ret = virtio_gpu_gtt_blob_create(vgdev, vfpriv, &params, &bo);
+	else if (host3d_blob)
 		ret = virtio_gpu_vram_create(vgdev, &params, &bo);
 	else
 		return -EINVAL;
@@ -647,6 +675,12 @@ static int virtio_gpu_context_init_ioctl(struct drm_device *dev,
 			/* Context capset ID already set */
 			if (vfpriv->context_init &
 			    VIRTIO_GPU_CONTEXT_INIT_CAPSET_ID_MASK) {
+				ret = -EINVAL;
+				goto out_unlock;
+			}
+
+			/* Venus memory is guest pages: a client that never read use_guest_vram, or a guest with no game heap, gets no Venus context */
+			if (value == VIRTIO_GPU_CAPSET_VENUS && !virtio_gpu_gtt_venus_allowed(vfpriv)) {
 				ret = -EINVAL;
 				goto out_unlock;
 			}

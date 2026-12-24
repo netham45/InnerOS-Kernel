@@ -613,7 +613,9 @@ In every case, Linux has already done the semantic work inside LKL. The core onl
 "guest text NX + validated RX fragments" (README "Linux execution") is retired.
 
 **Accessed/dirty.** Dirty tracking is exact, because writable mappings are installed only by faults. Accessed
-tracking is conservative (R6).
+tracking reads the native bit: Linux's test-and-clear-young (`asm/pgtable-mmu-3level.h`) reports the software bit OR
+the native accessed bit of every projector (projection op `young`, lock-free, no flush) and clears both; a MAP sets the
+native bit only when Linux's entry is young, and an identical re-projection leaves the native entry alone.
 
 ### 4.3 uaccess
 

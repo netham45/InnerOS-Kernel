@@ -160,8 +160,8 @@ kernel write may leave a page half-written (it was protected mid-copy, as on any
 ## 5. Not solved here
 
 * The host page famine itself.  When Sony's free pages are gone every host call (read, write, fsync) of the core sleeps in `vm_wait` until the page daemon catches up, and the core cannot make a page.  The
-  dirty limits above keep the guest from causing it with writes; a guest that fills the host some other way (RAM it holds, the GPU) is not bounded by them, and the balloon (`dev_balloon.c`) lends donated RAM
-  to the GPU owner, it does not return pages to Sony's pool.
+  dirty limits above keep the guest from causing it with writes; a guest that fills the host some other way (RAM it holds, the GPU) is not bounded by them, and the guest's GPU pages (docs/PS5_GPU_GUEST_MEMORY.md) are donated RAM
+  the GPU server maps, not pages returned to Sony's pool.
 * Thread creation under a famine: `proc_new_thread` -> `kern_thr_new` makes the thread in the creator's own FreeBSD process, so a parked spare cannot serve it.
 
 **What direct memory costs domain 0 (10.60 image, static).**  Claiming a segment (`0x403b10`) takes one UMA / `malloc` node; mapping it takes a `vm_map` entry (`vm_map_insert` `0x317370` ->

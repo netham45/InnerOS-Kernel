@@ -68,13 +68,6 @@ static int virtio_gpu_pci_quirk(struct drm_device *dev)
 	return 0;
 }
 
-struct virtio_gpu_vblank_config {
-	struct virtio_gpu_config gpu;
-	__le32 abi;
-	__le32 sequence;
-	__le64 timestamp_ns;
-};
-
 static void virtio_gpu_vblank_phase_work(struct work_struct *work)
 {
 	struct virtio_gpu_device *vgdev =
@@ -83,18 +76,18 @@ static void virtio_gpu_vblank_phase_work(struct work_struct *work)
 	__le64 stamp;
 	int retry;
 
-	virtio_cread_le(vgdev->vdev, struct virtio_gpu_vblank_config, abi, &abi);
+	virtio_cread_le(vgdev->vdev, struct virtio_gpu_lkl_config, abi, &abi);
 	if (abi != 1) {
 		virtio_gpu_vblank_phase_update(vgdev, 0);
 		return;
 	}
 	for (retry = 0; retry < 4; retry++) {
-		virtio_cread_le(vgdev->vdev, struct virtio_gpu_vblank_config,
+		virtio_cread_le(vgdev->vdev, struct virtio_gpu_lkl_config,
 				sequence, &before);
 		if (before & 1)
 			continue;
-		virtio_cread_bytes(vgdev->vdev, 24, &stamp, sizeof(stamp));
-		virtio_cread_le(vgdev->vdev, struct virtio_gpu_vblank_config,
+		virtio_cread_bytes(vgdev->vdev, offsetof(struct virtio_gpu_lkl_config, timestamp_ns), &stamp, sizeof(stamp));
+		virtio_cread_le(vgdev->vdev, struct virtio_gpu_lkl_config,
 				sequence, &after);
 		if (before == after && !(after & 1)) {
 			virtio_gpu_vblank_phase_update(vgdev, le64_to_cpu(stamp));
@@ -283,13 +276,30 @@ static long virtio_gpu_pf_compat_ioctl(struct file *filp, unsigned int cmd,
 }
 #endif
 
+#define virtio_gpu_fops_ioctl	virtio_gpu_pf_ioctl
+#define virtio_gpu_fops_compat_ioctl	virtio_gpu_pf_compat_ioctl
+#else
+#define virtio_gpu_fops_ioctl	drm_ioctl
+#define virtio_gpu_fops_compat_ioctl	drm_compat_ioctl
+#endif
+
+/* The last close of a DRM file: the device learns that its context is closing BEFORE DRM releases the file's GEM handles (LKL_CTX_CLOSING), so the
+ * guest-page storage those handles free is proved at once instead of after the device's timeout. */
+static int virtio_gpu_release_file(struct inode *inode, struct file *filp)
+{
+	struct drm_file *file = filp->private_data;
+
+	virtio_gpu_ctx_closing(file->minor->dev, file);
+	return drm_release(inode, filp);
+}
+
 static const struct file_operations virtio_gpu_driver_fops = {
 	.owner		= THIS_MODULE,
 	.open		= drm_open,
-	.release	= drm_release,
-	.unlocked_ioctl	= virtio_gpu_pf_ioctl,
+	.release	= virtio_gpu_release_file,
+	.unlocked_ioctl	= virtio_gpu_fops_ioctl,
 #ifdef CONFIG_COMPAT
-	.compat_ioctl	= virtio_gpu_pf_compat_ioctl,
+	.compat_ioctl	= virtio_gpu_fops_compat_ioctl,
 #endif
 	.poll		= drm_poll,
 	.read		= drm_read,
@@ -297,9 +307,6 @@ static const struct file_operations virtio_gpu_driver_fops = {
 	.mmap		= drm_gem_mmap,
 	.fop_flags	= FOP_UNSIGNED_OFFSET,
 };
-#else
-DEFINE_DRM_GEM_FOPS(virtio_gpu_driver_fops);
-#endif
 
 static const struct drm_driver driver = {
 	/*

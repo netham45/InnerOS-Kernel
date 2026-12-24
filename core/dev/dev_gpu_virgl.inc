@@ -39,6 +39,7 @@ virgl_anchor_arm(struct gpu_dev *g)
     return e;
 }
 
+static void storage_end(struct gpu_dev *g, int uncertain, u32 err);
 static void
 virgl_anchor_drop(struct gpu_dev *g)
 {
@@ -81,6 +82,8 @@ virgl_anchor_drop(struct gpu_dev *g)
                 j->resp_type = VGPU_RESP_ERR_UNSPEC; /* detached GET belongs to the lost renderer, too */
             sc_res_gone(g, &g->res[i]);
         }
+    if (g->stg.job != NULL)
+        storage_end(g, 1, VGPU_RESP_ERR_UNSPEC);     /* a storage create in flight: whether the server mapped its pages is unknown */
 }
 
 static int
@@ -312,6 +315,7 @@ virgl_free_res(struct gpu_dev *g, struct gpu_res *r)
     virgl_backing_stats(g);
     sc_res_gone(g, r);
     dev_free(r->ents);
+    gpu_guest_drop(r, 0);                       /* not proved (retire_finish proves first): its storage pages stay in the record */
     gpu_res_put(g, r);
     dev_memset(r, 0, sizeof(*r));
     r->fd = -1;
@@ -551,15 +555,7 @@ retire_start_job(struct gpu_dev *g, struct gpu_job *j, struct gpu_res *r,
         if (kind != VT_RET_REF)
             sc_res_gone(g, r);
         if (r->virgl_blob && kind == VT_RET_OWNER)
-            res_unmap(g, r);                     /* revoke the Linux projection before returning the native slice */
-    } else if (kind == VT_RET_CLOSE) {
-        for (u32 i = 0; i < GPU_RES_MAX; i++) {
-            struct gpu_res *owned = &g->res[i];
-
-            if (owned->state != GR_FREE && owned->virgl_blob && owned->pool != 0 &&
-                owned->ctx_slot == j->ret_slot && owned->ctx_gen == j->ret_gen)
-                res_unmap(g, owned);
-        }
+            res_unmap(g, r);                     /* revoke the Linux projection before the server's object goes */
     }
     retire_resume(g);
 }
@@ -567,12 +563,25 @@ retire_start_job(struct gpu_dev *g, struct gpu_job *j, struct gpu_res *r,
 static int
 retire_unref(struct gpu_dev *g, struct gpu_job *j, struct gpu_res *r)
 {
+    if (r->kind == GRK_3D && r->gents != NULL) {
+        guest_proof_start(g, j, r);                  /* storage in guest pages: answered now, proved by OWNER on the anchor, reported through LKL_PROOFS */
+        return 1;
+    }
     if (r->kind == GRK_3D || r->virgl_blob ||
         (r->kind == GRK_2D && (r->ctx_gen != 0 || r->alias_gen != 0))) {
         retire_start_job(g, j, r, NULL, VT_RET_OWNER);
         return 1;
     }
     return 0;
+}
+
+/* The server proved a 2D resource's scanout window gone: its pages leave the record. */
+static void
+virgl_alias_proved(struct gpu_res *r)
+{
+    if (r->alias_bytes != 0)
+        gpu_guest_record(r->ents, r->nents, r->alias_bytes, 0);
+    r->alias_bytes = 0;
 }
 
 static void
@@ -603,8 +612,11 @@ retire_io(struct gpu_dev *g, struct gpu_ctx *c, int e)
             if (status == VT_PROOF_REFUSED && c != NULL && c->renderer_error && lane->kind == VT_RET_REF && j->ret_kind == VT_RET_OWNER) {
                 /* A dead vrend context (it went into error after this proof was sent) refuses by design: its ref is not dropped, and the next advance pins the resource on it instead of holding the guest's UNREF. */
             } else if (status == VT_PROOF_REFUSED) {
+                if (j->ret_guest && c == NULL)
+                    j->ret_refused = 1;          /* guest-page storage the server cannot prove unmapped: never reused */
                 RETIRE_HOLD(j, 2, "renderer refused proof");
-            } else if (lane->kind == VT_RET_REF) {
+            } else if (lane->kind == VT_RET_REF || (lane->kind == VT_RET_OWNER && r != NULL && r->kind == GRK_BLOB && r->gents != NULL)) {
+                /* An importer's reference is gone (a virgl importer of guest pages proves it with OWNER: its GL work finished, the alias dropped) */
                 GPU_RT('D', c->id, r->id, 0);
                 res_clear_import(r, ctx_slot(g, c));
                 if (r->kind == GRK_BLOB)
@@ -612,10 +624,13 @@ retire_io(struct gpu_dev *g, struct gpu_ctx *c, int e)
                 j->ret_done = j->ret_kind == VT_RET_REF;
             } else if (lane->kind == VT_RET_DUMB) {
                 r->alias_gen = 0;
+                virgl_alias_proved(r);
                 j->ret_done = j->ret_kind == VT_RET_DUMB;
             } else {
-                if (r != NULL)
+                if (r != NULL) {
                     r->alias_gen = 0;
+                    virgl_alias_proved(r);
+                }
                 j->ret_done = 1;
             }
             lane->job = NULL;
@@ -704,6 +719,7 @@ retire_finish(struct gpu_dev *g, struct gpu_job *j)
         int blob = r->virgl_blob;
         GPU_RT(r->kind == GRK_2D ? 'u' : 'U', 0, r->id, 0);
 
+        gpu_guest_drop(r, 1);                    /* proved: the guest gets its storage pages back (with this answer, or through LKL_PROOFS) */
         if (blob) {
             u32 remaining = 0;
 
@@ -712,6 +728,8 @@ retire_finish(struct gpu_dev *g, struct gpu_job *j)
                 for (u64 bits = r->imports[i]; bits != 0; bits &= bits - 1)
                     remaining++;
             GST_SUB(g, imports_live, remaining);
+            GST_ADD(g, blobs_unref, 1);
+        } else if (r->kind == GRK_BLOB) {
             GST_ADD(g, blobs_unref, 1);
         }
         res_free(g, r);
@@ -733,6 +751,11 @@ retire_finish(struct gpu_dev *g, struct gpu_job *j)
     }
     if (j->ret_head != NULL)
         replay_jobs(g, j->ret_head, j->ret_tail);
+    if (j->ret_guest) {                           /* the guest's UNREF was answered at once: its pages come back through LKL_PROOFS */
+        guest_proof_push(g, rid);
+        dev_free(j);
+        return;
+    }
     if (j->ret_orphan) {                          /* the guest was answered long ago: only the host object was left, and it is gone now */
         __atomic_sub_fetch(&gpu_ss.retire_orphans, 1, __ATOMIC_RELAXED);
         lkl_printf("ps5: gpu orphan released resource=%u after %llu ms (orphans=%llu)\n", rid,
@@ -744,6 +767,43 @@ retire_finish(struct gpu_dev *g, struct gpu_job *j)
         job_err(g, j, j->resp_type);              /* failed attach, now proved safe to return */
     else
         job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+}
+
+/* One GUEST_BLOB poll on the server-global connection (the server answers at once).  A wire error closes that connection; the next tick asks again on a new one. */
+static void
+retire_guest_blob(struct gpu_dev *g, struct gpu_job *j, struct gpu_res *r, u64 now)
+{
+    u32 st = VT_PROOF_PENDING;
+    int e;
+
+    if (g->mq.job != NULL) {                     /* the wire carries a SIZE_3D / POOL_GIVE: ask when it is free (mem_end resumes the retirements) */
+        j->ret_retry_at = now + GPU_RETIRE_RETRY_MS;
+        retire_wake_before(g, j->ret_retry_at);
+        return;
+    }
+    e = mem_conn_get(g);
+
+    if (e == 0)
+        e = vt_guest_blob_proof(g, &g->mem_conn, r->srv_id, ++g->retire_nonce, &st);
+    if (e != 0)
+        vt_close(g, &g->mem_conn);
+    ++j->ret_sends;
+    if (e == 0 && st == VT_PROOF_DONE) {
+        j->ret_done = 1;
+        return;
+    }
+    if (e == 0 && st == VT_PROOF_REFUSED) {
+        j->ret_refused = 1;                      /* never reuse: the pages stay in the record */
+        RETIRE_HOLD(j, 8, "guest-page blob proof refused");
+        return;
+    }
+    {
+        const u32 shift = j->ret_pends < 6 ? j->ret_pends : 6;   /* 8 ms doubling to 512 ms: a long-pending proof costs one round trip now and then */
+
+        ++j->ret_pends;
+        j->ret_retry_at = now + ((u64)GPU_RETIRE_RETRY_MS << shift);
+        retire_wake_before(g, j->ret_retry_at);
+    }
 }
 
 static void
@@ -783,6 +843,30 @@ retire_advance(struct gpu_dev *g, struct gpu_job *j, u64 now, u32 *budget)
             retire_send(g, j, c, kind, r != NULL ? r->id : 0, now, budget);
         return;
     }
+    if (r->kind == GRK_BLOB && r->gents != NULL) {
+        /* A Venus guest-page blob: its owner's connection (while it lived) received the UNREF.  The virgl contexts that imported it are asked first: OWNER on each one's connection proves its
+         * GL work done and its alias dropped (blob_drop_imports kept those imports).  Then GUEST_BLOB on the server-global connection, by the blob's id: DONE = every page of it unmapped,
+         * whatever happened to the contexts. */
+        owner = res_owner(g, r);                 /* may be gone: the proof does not need its connection */
+        for (u32 s = 0; s < GPU_CTX_TABLE; s++) {
+            struct gpu_ctx *c = &g->ctx[s];
+
+            if (!res_has_import(r, s) || c == owner)
+                continue;
+            if (c->state != GC_LIVE) {
+                res_clear_import(r, s);              /* the connection is gone: the server drops its import with it, GUEST_BLOB covers that */
+                GST_SUB(g, imports_live, 1);
+                continue;
+            }
+            have_import = 1;
+            retire_send(g, j, c, VT_RET_OWNER, r->srv_id, now, budget);
+        }
+        if (have_import || j->ret_failed || *budget == 0)
+            return;
+        --*budget;
+        retire_guest_blob(g, j, r, now);
+        return;
+    }
     if (g->sc.rb_res == r->id && __atomic_load_n(&g->sc.rb_state, __ATOMIC_ACQUIRE) != 0) {
         GPU_PF_DO(if (j->pf_wait != GPF_WAIT_RETIRE_RB) GPU_PF_WAIT(j, GPF_WAIT_RETIRE_RB, r->id));
         return;
@@ -812,6 +896,10 @@ retire_advance(struct gpu_dev *g, struct gpu_job *j, u64 now, u32 *budget)
         if (r->alias_gen != 0) {
             RETIRE_HOLD(j, 7, "scanout alias lost its owner stream");
             return;                              /* export count does not prove presenter sample-done */
+        }
+        if (r->gents != NULL) {
+            RETIRE_HOLD(j, 9, "guest-page storage lost its owner stream");
+            return;                              /* nothing can prove the storage mapping gone */
         }
         /* Reaping a lost renderer's RAM window can only be established by
          * the kernel. Staging and an unmirrored dumb resource own no alias. */
@@ -968,6 +1056,23 @@ retire_abandon(struct gpu_dev *g, struct gpu_job **at, u64 now)
     return 1;
 }
 
+/* The proof lanes a retirement holds between two polls are given up (a frame in flight keeps its lane until its reply). */
+static void
+retire_lanes_drop(struct gpu_dev *g, struct gpu_job *j)
+{
+    for (u32 s = 0; s <= GPU_CTX_TABLE && j->ret_ops != 0; s++) {
+        struct gpu_retire_lane *lane = s < GPU_CTX_TABLE ? &g->ctx[s].retire : &g->anchor_retire;
+        const struct vt_conn *vc = s < GPU_CTX_TABLE ? &g->ctx[s].c : &g->virgl_anchor;
+
+        if (lane->job == j && !vt_fixed_retire(vc)) {
+            lane->job = NULL;
+            --j->ret_ops;
+        }
+    }
+}
+
+static void virgl_hold_tick(struct gpu_dev *g, u64 now);
+
 static void
 retire_tick(struct gpu_dev *g)
 {
@@ -983,6 +1088,25 @@ retire_tick(struct gpu_dev *g)
     for (at = &g->retire_head; *at != NULL;) {
         struct gpu_job *j = *at;
 
+        if (j->ret_guest && j->ret_refused && j->ret_ops == 0) {
+            struct gpu_res *r = j->ret_res;
+
+            *at = j->ret_next;                   /* refused for good: the pages stay in the record, the id never comes back to the guest */
+            if (j->ret_next == NULL)
+                g->retire_tail = at;
+            retire_release_parked(g, j);
+            if (r != NULL) {
+                r->retiring = NULL;
+                res_free(g, r);
+            }
+            dev_free(j);
+            continue;
+        }
+        if (j->ret_guest && !j->ret_failed && !j->ret_done && j->ret_ops == 0 && now < j->ret_retry_at) {
+            retire_wake_before(g, j->ret_retry_at);   /* its next GUEST_BLOB poll is not due */
+            at = &j->ret_next;
+            continue;
+        }
         if (j->ret_orphan && j->ret_failed && j->ret_ops == 0) {
             if (now < j->ret_retry_at) {         /* pinned: asked again now and then (its context may have been destroyed meanwhile) */
                 retire_wake_before(g, j->ret_retry_at);
@@ -1075,6 +1199,7 @@ retire_tick(struct gpu_dev *g)
     }
     if (g->retire_head == NULL)
         g->retire_due = 0;
+    virgl_hold_tick(g, now);                     /* after the reset: it re-arms the wake for the holds still within their time limit */
     GPU_PF_SPAN(GPU_WORKER, pf_t, GPF_WORK_RETIRE, 0, 0);
 }
 
@@ -1168,6 +1293,13 @@ retire_depends(struct gpu_dev *g, struct gpu_job *j)
 
         if (q->ret_failed && q->ret_ops == 0)
             continue;                                /* held for good: only a job that names its resource waits (r->retiring above), never the rest of the context */
+        if (q->ret_guest) {
+            /* A guest-page proof keeps nothing of a context waiting (a Venus program's ring notify must reach the server for its vkFreeMemory to run): only the destroy of a virgl
+             * context still asked for its import's OWNER proof waits for it. */
+            if (j->hdr.type == VGPU_CMD_CTX_DESTROY && c != NULL && qr != NULL && res_has_import(qr, ctx_slot(g, c)))
+                dep = q;
+            continue;
+        }
         int hit;
 
         if (retire_snapshot_job(q))
@@ -1230,6 +1362,7 @@ retire_anchor_busy(struct gpu_dev *g, struct gpu_job *j)
         needs_anchor = 1;
     switch (j->hdr.type) {
     case VGPU_CMD_RESOURCE_CREATE_3D:
+    case VGPU_CMD_LKL_CREATE_3D_STORAGE:
         needs_anchor = 1;
         break;
     case VGPU_CMD_ATTACH_BACKING:
@@ -1266,20 +1399,18 @@ retire_anchor_busy(struct gpu_dev *g, struct gpu_job *j)
     return needs_anchor;
 }
 
-static void
-virgl_create(struct gpu_dev *g, struct gpu_job *j)
+/* The arguments of a 3D create (RESOURCE_CREATE_3D, LKL_CREATE_3D_STORAGE): 1 = valid and the id is free, 0 = answered with the error. */
+static int
+virgl_create_args(struct gpu_dev *g, struct gpu_job *j, struct vgpu_res_create_3d *out)
 {
     struct vgpu_res_create_3d cmd;
-    struct gpu_res *r;
     u64 bytes;
     u32 pixel_bytes;
-    u32 status = 0;
-    int e;
 
     if (jr(j, 0, &cmd, sizeof(cmd)) < sizeof(cmd)) {
         GST_ADD(g, malformed, 1);
         job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
-        return;
+        return 0;
     }
     /* PIPE_BUFFER width is a BYTE count, not a texture dimension.  Stock Mesa
      * allocates multi-MiB staging buffers for COPY_TRANSFER3D (glamor does
@@ -1297,7 +1428,7 @@ virgl_create(struct gpu_dev *g, struct gpu_job *j)
              cmd.depth > 2048 || cmd.array_size > 2048))) {
         GST_ADD(g, malformed, 1);
         job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
-        return;
+        return 0;
     }
     if (cmd.target != 0) {
         /* Known 32-bit scanout formats need four bytes per texel.  For other
@@ -1310,13 +1441,48 @@ virgl_create(struct gpu_dev *g, struct gpu_job *j)
         if (bytes > GPU_VIRGL_RESOURCE_MAX) {
             GST_ADD(g, malformed, 1);
             job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
-            return;
+            return 0;
         }
     }
     if (gpu_res_id_taken(g, cmd.resource_id)) {
         job_err(g, j, VGPU_RESP_ERR_INVALID_RESOURCE_ID);
-        return;
+        return 0;
     }
+    *out = cmd;
+    return 1;
+}
+
+/* A created 3D resource enters the table. */
+static void
+virgl_res_init(struct gpu_dev *g, struct gpu_res *r, const struct vgpu_res_create_3d *cmd)
+{
+    r->state = GR_CREATED;
+    r->kind = GRK_3D;
+    r->id = cmd->resource_id;
+    r->srv_id = cmd->resource_id;
+    r->fmt = cmd->format;
+    r->w = cmd->width;
+    r->h = cmd->height;
+    r->depth = cmd->depth;
+    r->array_size = cmd->array_size;
+    r->last_level = cmd->last_level;
+    r->flags = cmd->flags;
+    r->target = cmd->target;
+    r->ctx_gen = g->virgl_anchor_gen;
+    r->vseq = ++g->virgl_vseq;
+    gpu_res_publish(g, r);
+}
+
+static void
+virgl_create(struct gpu_dev *g, struct gpu_job *j)
+{
+    struct vgpu_res_create_3d cmd;
+    struct gpu_res *r;
+    u32 status = 0;
+    int e;
+
+    if (!virgl_create_args(g, j, &cmd))
+        return;
     r = gpu_res_get(g);
     if (r == NULL) {
         job_err(g, j, VGPU_RESP_ERR_OUT_OF_MEMORY);
@@ -1338,22 +1504,147 @@ virgl_create(struct gpu_dev *g, struct gpu_job *j)
         job_err(g, j, status == GB_ENOMEM ? VGPU_RESP_ERR_OUT_OF_MEMORY : VGPU_RESP_ERR_UNSPEC);
         return;
     }
-    r->state = GR_CREATED;
-    r->kind = GRK_3D;
-    r->id = cmd.resource_id;
-    r->srv_id = cmd.resource_id;
-    r->fmt = cmd.format;
-    r->w = cmd.width;
-    r->h = cmd.height;
-    r->depth = cmd.depth;
-    r->array_size = cmd.array_size;
-    r->last_level = cmd.last_level;
-    r->flags = cmd.flags;
-    r->target = cmd.target;
-    r->ctx_gen = g->virgl_anchor_gen;
-    r->vseq = ++g->virgl_vseq;
-    gpu_res_publish(g, r);
+    virgl_res_init(g, r, &cmd);
     job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+}
+
+/* LKL_CREATE_3D_STORAGE (docs/PS5_GPU_GUEST_MEMORY.md): RESOURCE_CREATE_3D whose GPU memory is the guest's pages (CREATE_GLOBAL_STORAGE on the anchor, a virgl context).  The request goes out one
+ * chunk at a time and each answer is awaited without holding the worker (the server maps the chunk's pages, and takes its renderer lock, before it answers); the jobs that need the anchor
+ * meanwhile wait in anchor_head (retire_anchor_busy).  The pages stay in the record until the resource's UNREF is proved (retire_finish).  A refusal leaves them the guest's (OUT_OF_MEMORY); EIO or a
+ * broken wire leaves it uncertain whether the server mapped them: they stay in the record (UNSPEC: never reuse). */
+static void storage_step(struct gpu_dev *g, int broken);
+
+/* The pending storage create ends without a resource: its pages are recorded when the server may hold them (uncertain), its job is answered, the anchor's waiting jobs run. */
+static void
+storage_end(struct gpu_dev *g, int uncertain, u32 err)
+{
+    struct gpu_job *j = g->stg.job;
+
+    if (uncertain)
+        gpu_guest_record(g->stg.ents, g->stg.nents, g->stg.bytes, 1);   /* the server may hold a partial mapping: never given back */
+    dev_free(g->stg.ents);
+    dev_free(g->stg.runs);
+    g->res_free[g->res_nfree++] = (u32)(g->stg.res - g->res);
+    GPU_RT('c', 0, g->stg.cmd.resource_id, err);
+    dev_memset(&g->stg, 0, sizeof(g->stg));
+    g->virgl_anchor.fixed.len = 0;
+    if (__atomic_load_n(&g->stopping, __ATOMIC_ACQUIRE)) {
+        job_put(g, j);                              /* the teardown drops the waiting jobs itself */
+        return;
+    }
+    job_err(g, j, err);
+    retire_replay_anchor(g);
+    retire_resume(g);
+}
+
+static void
+virgl_create_storage(struct gpu_dev *g, struct gpu_job *j)
+{
+    struct vgpu_res_create_3d cmd;
+    struct vgpu_mem_entry *ents, *runs;
+    struct gpu_res *r;
+    u32 nr = 0, nruns = 0, err;
+    u64 bytes = 0;
+    int e;
+
+    if (!virgl_create_args(g, j, &cmd))
+        return;
+    if (jr(j, sizeof(cmd), &nr, sizeof(nr)) != sizeof(nr)) {
+        GST_ADD(g, malformed, 1);
+        job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
+        return;
+    }
+    err = gpu_guest_entries(g, j, sizeof(cmd) + 8u, nr, &ents, &runs, &nruns, &bytes);
+    if (err != 0) {
+        job_err(g, j, err);
+        return;
+    }
+    r = gpu_res_get(g);
+    if (r == NULL) {
+        dev_free(ents);
+        dev_free(runs);
+        job_err(g, j, VGPU_RESP_ERR_OUT_OF_MEMORY);
+        return;
+    }
+    e = virgl_anchor_open(g);
+    if (e != 0) {                                   /* nothing was sent: the pages are the guest's */
+        g->res_free[g->res_nfree++] = (u32)(r - g->res);
+        dev_free(ents);
+        dev_free(runs);
+        GPU_IO_ERR(g);
+        GPU_RT('c', 0, cmd.resource_id, (u32)e);
+        job_err(g, j, VGPU_RESP_ERR_OUT_OF_MEMORY);
+        return;
+    }
+    g->stg.job = j;
+    g->stg.res = r;
+    g->stg.cmd = cmd;
+    g->stg.ents = ents;
+    g->stg.runs = runs;
+    g->stg.nents = nr;
+    g->stg.nruns = nruns;
+    g->stg.bytes = bytes;
+    vt_global_words(g->stg.head, &cmd);
+    virgl_anchor_pause(g);
+    e = vt_runs_chunk_start(g, &g->virgl_anchor, VT_CMD_CREATE_GLOBAL_STORAGE, g->stg.head, 11, runs, nruns, 0, &g->stg.next, 1);
+    if (e != 0) {
+        GPU_IO_ERR(g);
+        virgl_anchor_drop(g);                       /* ends the create: part of it may be out */
+        return;
+    }
+    storage_step(g, 0);
+}
+
+static void
+storage_step(struct gpu_dev *g, int broken)
+{
+    struct gpu_job *j = g->stg.job;
+    struct gpu_res *r = g->stg.res;
+    u32 st = 0;
+    int e = broken ? GB_ECONNRESET : 0;
+
+    for (;;) {
+        if (e == 0)
+            e = vt_fixed_step(g, &g->virgl_anchor, 0, &st);
+        if (e == GB_EAGAIN) {
+            e = virgl_anchor_arm(g);
+            if (e == 0)
+                return;
+        }
+        if (e != 0) {
+            GPU_IO_ERR(g);
+            virgl_anchor_drop(g);                   /* ends the create: the server may hold part of it */
+            return;
+        }
+        if (st != 0 || g->stg.next == g->stg.nruns)
+            break;
+        g->virgl_anchor.fixed.len = 0;              /* this chunk is answered: the next one goes out */
+        e = vt_runs_chunk_start(g, &g->virgl_anchor, VT_CMD_CREATE_GLOBAL_STORAGE, g->stg.head, 11, g->stg.runs, g->stg.nruns, g->stg.next, &g->stg.next, 1);
+    }
+    if (st != 0) {
+        GPU_IO_ERR(g);
+        g->virgl_anchor.fixed.len = 0;
+        if (virgl_anchor_arm(g) != 0) {
+            virgl_anchor_drop(g);                   /* ends the create (uncertain) */
+            return;
+        }
+        storage_end(g, st == GB_EIO, st == GB_EIO ? VGPU_RESP_ERR_UNSPEC : VGPU_RESP_ERR_OUT_OF_MEMORY);   /* EIO: the server could not unmap what it placed */
+        return;
+    }
+    g->virgl_anchor.fixed.len = 0;
+    dev_free(g->stg.runs);
+    r->gents = g->stg.ents;
+    r->ngents = g->stg.nents;
+    r->gbytes = g->stg.bytes;
+    gpu_guest_record(r->gents, r->ngents, r->gbytes, 1);
+    virgl_res_init(g, r, &g->stg.cmd);
+    GPU_RT('C', 0, g->stg.cmd.resource_id, 0);
+    dev_memset(&g->stg, 0, sizeof(g->stg));
+    job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+    if (virgl_anchor_arm(g) != 0)
+        virgl_anchor_drop(g);
+    retire_replay_anchor(g);
+    retire_resume(g);
 }
 
 /* Backing descriptors are Linux-owned RAM (not native file descriptors).
@@ -1376,12 +1667,15 @@ virgl_backing(struct gpu_dev *g, struct gpu_job *j, int attach)
     if (r == NULL || r->kind != GRK_3D)
         return 0;
     if (!attach) {
+        r->backing_refused = 0;
         if (r->nents != 0)
             retire_start_job(g, j, r, NULL, VT_RET_BACKING);
         else
             job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
         return 1;
     }
+    if (r->nents == 0)
+        r->backing_refused = 1;                    /* until this attach succeeds */
     bytes = (u64)cmd.nr_entries * sizeof(*ents);
     if (r->nents != 0 || cmd.nr_entries == 0 || cmd.nr_entries > GPU_BACKING_MAX ||
         cmd.nr_entries > GPU_VIRGL_BACKING_ENTRIES_MAX - g->virgl_backing_entries ||
@@ -1432,7 +1726,17 @@ virgl_backing(struct gpu_dev *g, struct gpu_job *j, int attach)
     if (g->virgl_runs) {
         /* Only a refusal that certifies no residual RAMMAP alias can fall
          * back to staging on a target that already supports staging. */
-        e = vt_virgl_backing_runs(g, &g->virgl_anchor, r->id, ents, cmd.nr_entries, ram_base, &status);
+        struct vgpu_mem_entry *runs = NULL;
+        u32 nruns = 0;
+        u64 rbytes = 0;
+        const int x = gpu_guest_runs(ents, cmd.nr_entries, 1, &runs, &nruns, &rbytes);
+
+        if (x == 0) {
+            e = vt_virgl_backing_runs(g, &g->virgl_anchor, r->id, runs, nruns, &status);
+            dev_free(runs);
+        } else {
+            status = (u32)x;                           /* not guest RAM, or no memory for the runs: nothing was sent */
+        }
         runs_uncertain = e != 0 || status == VT_RUNS_RETAINED;
         if (e == 0 && status == 0)
             inplace = 1;
@@ -1626,11 +1930,11 @@ virgl_transfer_large(struct gpu_dev *g, struct gpu_ctx *c, struct gpu_res *r,
     u64 off;
     int e = 0;
 
-    if (r->target != 0 && l->rows != cmd->box.h)
-        return GB_EINVAL; /* compressed block height is not supplied by vtest layout */
-    /* A failed GET must leave guest pages untouched: retain all received
-     * chunks until the last socket reply, then commit only the live rows. */
-    data = dev_ops->mem_alloc(readback ? l->bytes : GPU_VIRGL_XFER_MAX);
+    if (r->target != 0 && (l->rows != cmd->box.h || l->row_bytes > GPU_XFER_PIECE))
+        return GB_EINVAL; /* compressed block height is not supplied by vtest layout; a texture row is one piece */
+    /* One piece of at most GPU_XFER_PIECE at a time through the device's one transfer buffer (donated memory on the PS5, never the system's pool): a read-back commits each
+     * piece's live rows as soon as it arrived, so a GET that fails part-way (the context is then lost) may have written part of its destination box. */
+    data = lkl_host_gpu_xferbuf();
     if (data == NULL)
         return GB_ENOMEM;
     bk_init(&cur, r);
@@ -1643,8 +1947,8 @@ virgl_transfer_large(struct gpu_dev *g, struct gpu_ctx *c, struct gpu_res *r,
             part.stride = l->stride;
             part.layer_stride = l->layer_stride;
             off = (u64)z * l->layer_stride + (u64)y * l->stride;
-            rows = l->row_bytes > GPU_VIRGL_XFER_MAX ? 1 :
-                   1u + (GPU_VIRGL_XFER_MAX - l->row_bytes) / l->stride;
+            rows = l->row_bytes > GPU_XFER_PIECE ? 1 :
+                   1u + (GPU_XFER_PIECE - l->row_bytes) / l->stride;
             if (rows > l->rows - y)
                 rows = l->rows - y;
             part.box.h = rows;
@@ -1652,8 +1956,8 @@ virgl_transfer_large(struct gpu_dev *g, struct gpu_ctx *c, struct gpu_res *r,
                 rows = 1;
             for (x = 0; x < l->row_bytes && e == 0; x += n) {
                 n = l->row_bytes - x;
-                if (n > GPU_VIRGL_XFER_MAX)
-                    n = GPU_VIRGL_XFER_MAX;
+                if (n > GPU_XFER_PIECE)
+                    n = GPU_XFER_PIECE;
                 width = part.box.w;
                 part.offset = cmd->offset + off + x;
                 if (r->target == 0) {
@@ -1666,22 +1970,21 @@ virgl_transfer_large(struct gpu_dev *g, struct gpu_ctx *c, struct gpu_res *r,
                     e = GB_EINVAL;
                     break;
                 }
-                e = vt_virgl_xfer(g, &c->c, &part, r->id,
-                                 readback ? data + off + x : data, n, readback);
+                e = vt_virgl_xfer(g, &c->c, &part, r->id, data, n, readback);
                 part.box.w = width;
+                if (e == 0 && readback) {
+                    if (r->target == 0)
+                        e = bk_write(&cur, part.offset, data, n);
+                    else
+                        for (row = 0; row < rows && e == 0; row++)    /* the live rows of the piece, not the stride's padding */
+                            e = bk_write(&cur, part.offset + (u64)row * l->stride, data + (u64)row * l->stride, l->row_bytes);
+                }
                 if (r->target != 0)
                     break;
             }
         }
     if (e == 0 && !readback)
         e = virgl_put_barrier(g, c, r);
-    if (e == 0 && readback)
-        for (z = 0; z < cmd->box.d && e == 0; z++)
-            for (row = 0; row < l->rows && e == 0; row++) {
-                off = (u64)z * l->layer_stride + (u64)row * l->stride;
-                e = bk_write(&cur, cmd->offset + off, data + off, l->row_bytes);
-            }
-    dev_free(data);
     return e;
 }
 
@@ -1775,7 +2078,7 @@ virgl_transfer(struct gpu_dev *g, struct gpu_job *j, int readback)
         }
         return;
     }
-    if (layout.bytes > GPU_VIRGL_XFER_MAX) {
+    if (layout.bytes > GPU_XFER_PIECE) {
         e = virgl_transfer_large(g, c, r, &cmd, &layout, readback);
         if (e == GB_EINVAL || e == GB_ENOMEM) {
             if (watch_arm(g, c) != 0)
@@ -1793,7 +2096,7 @@ virgl_transfer(struct gpu_dev *g, struct gpu_job *j, int readback)
         return;
     }
     bytes = layout.bytes;
-    data = dev_alloc(bytes);
+    data = lkl_host_gpu_xferbuf();
     if (data == NULL) {
         if (watch_arm(g, c) != 0) {
             ctx_lose(g, c, GL_WATCH_ARM);
@@ -1804,7 +2107,6 @@ virgl_transfer(struct gpu_dev *g, struct gpu_job *j, int readback)
         return;
     }
     if (!readback && sc_backing_copy(r, cmd.offset, data, bytes, 0) != 0) {
-        dev_free(data);
         if (watch_arm(g, c) != 0)
             ctx_lose(g, c, GL_WATCH_ARM);
         job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
@@ -1824,7 +2126,6 @@ virgl_transfer(struct gpu_dev *g, struct gpu_job *j, int readback)
                 e = bk_write(&cur, cmd.offset + off, data + off, layout.row_bytes);
             }
     }
-    dev_free(data);
     if ((e == GB_EINVAL || e == GB_ENOMEM) && watch_arm(g, c) == 0) {
         job_err(g, j, e == GB_ENOMEM ? VGPU_RESP_ERR_OUT_OF_MEMORY :
                 VGPU_RESP_ERR_INVALID_PARAMETER);
@@ -2031,9 +2332,23 @@ gpu_virgl_scanout_export_dumb(struct gpu_dev *g, struct gpu_res *r, u32 *desc, u
             }
         }
     }
-    virgl_anchor_pause(g);
-    r->alias_gen = g->virgl_anchor_gen;             /* failed reply can have followed a partial native map */
-    e = vt_scanout_dumb(g, &g->virgl_anchor, r->id, r->w, r->h, 4u * r->w, r->fmt, r->ents, r->nents, lkl_host_ram_base(), desc, n, &st);
+    {
+        struct vgpu_mem_entry *runs = NULL;
+        u32 nruns = 0;
+        u64 bytes = 0;
+
+        e = gpu_guest_runs(r->ents, r->nents, 1, &runs, &nruns, &bytes);
+        if (e != 0)
+            return e;
+        virgl_anchor_pause(g);
+        r->alias_gen = g->virgl_anchor_gen;         /* failed reply can have followed a partial native map */
+        if (r->alias_bytes == 0) {
+            r->alias_bytes = bytes;                 /* the server maps these guest pages for the window: in the record until the DUMB proof (HALT must not release them) */
+            gpu_guest_record(r->ents, r->nents, bytes, 1);
+        }
+        e = vt_scanout_dumb(g, &g->virgl_anchor, r->id, r->w, r->h, 4u * r->w, r->fmt, runs, nruns, desc, n, &st);
+        dev_free(runs);
+    }
     if (e == 0)
         e = virgl_anchor_arm(g);
     if (e != 0) {
@@ -2114,18 +2429,124 @@ virgl_stream_take(const struct dev_iovec *seg, u32 nseg, struct vt_seg_cursor *c
     return bytes == 0 ? 0 : GB_EINVAL;
 }
 
-/* Does this TRANSFER3D / COPY_TRANSFER3D name a (3D) resource that exists but holds no backing?  (TRANSFER3D: v[0] is the resource; COPY_TRANSFER3D: the guest side is its staging buffer v[11], v[0] is the host resource.) */
+/* The (3D) resource whose CPU backing this TRANSFER3D / COPY_TRANSFER3D reads or writes, when it exists but has no backing yet (and the guest was not refused one); 0 otherwise.  (TRANSFER3D: v[0]; COPY_TRANSFER3D: the guest side is its
+ * staging buffer v[11], v[0] is the host resource.) */
 static int
+virgl_transfer_refused(struct gpu_dev *g, u32 opcode, const u32 v[14])
+{
+    const struct gpu_res *r = res_find(g, opcode == VIRGL_STREAM_COPY_TRANSFER3D ? v[11] : v[0]);
+
+    return r != NULL && r->kind == GRK_3D && r->nents == 0 && r->backing_refused;
+}
+
+static u32
 virgl_transfer_unbacked(struct gpu_dev *g, u32 opcode, const u32 v[14])
 {
-    struct gpu_res *r;
+    const u32 id = opcode == VIRGL_STREAM_COPY_TRANSFER3D ? v[11] : v[0];
+    const struct gpu_res *r = res_find(g, id);
 
-    if (opcode == VIRGL_STREAM_COPY_TRANSFER3D) {       /* the guest side is the staging buffer v[11]; the destination v[0] is a host resource and never has backing */
-        r = res_find(g, v[11]);
-        return r != NULL && r->kind == GRK_3D && r->nents == 0;
+    return r != NULL && r->kind == GRK_3D && r->nents == 0 && !r->backing_refused ? id : 0;
+}
+
+/* ---- CPU backing on first use (docs/PS5_GPU_GUEST_MEMORY.md, LKL_EVENT_BACKING) ----
+ * A stream that reaches a transfer of a resource without CPU backing is HELD there (never dropped): the commands before it went out, the transfer and everything after it wait; the
+ * context's later jobs park behind it like behind a pending status.  The guest learns the resource from config lkl_backing_wanted_res (one at a time), allocates its backing and sends
+ * the ordinary ATTACH_BACKING, which is never parked behind the held stream; when it is attached, every stream held for it goes on. */
+static void
+backing_want_set(struct gpu_dev *g, u32 id)
+{
+    g->backing_want = id;
+    __atomic_store_n((u32 *)&g->config[GPU_CFG_BACKING_WANTED], id, __ATOMIC_RELEASE);
+    if (id != 0)
+        gpu_cfg_event(g, VGPU_EVENT_LKL_BACKING);
+}
+
+static void
+backing_want_next(struct gpu_dev *g)
+{
+    u32 i, next = 0;
+
+    for (i = 0; i < GPU_CTX_TABLE; i++) {
+        const u32 h = g->ctx[i].state == GC_LIVE ? g->ctx[i].vs.hold_res : 0;
+
+        if (h != 0 && h == g->backing_want)
+            return;                                     /* the guest is still asked for this one */
+        if (h != 0 && next == 0)
+            next = h;
     }
-    r = res_find(g, v[0]);
-    return r != NULL && r->kind == GRK_3D && r->nents == 0;
+    if (next != g->backing_want)
+        backing_want_set(g, next);
+}
+
+static int
+virgl_hold(struct gpu_dev *g, struct gpu_ctx *c, u32 id)
+{
+    c->vs.hold_res = id;
+    c->vs.hold_until = gpu_now_ms() + GPU_BACKING_HOLD_MS;
+    retire_wake_before(g, c->vs.hold_until);
+    g->vs_held++;
+    if (g->backing_want == 0)
+        backing_want_set(g, id);
+    return GPU_VIRGL_SUBMIT_HELD;
+}
+
+static void submit_continue(struct gpu_dev *g, struct gpu_ctx *c, int e);
+
+/* A held stream goes on: with the backing (`ok`), or without it, leaving out that one transfer (BACKING_NONE, the resource's UNREF, a refused attach, the hold's time limit). */
+static void
+virgl_hold_release(struct gpu_dev *g, struct gpu_ctx *c, int ok)
+{
+    c->vs.hold_res = 0;
+    c->vs.hold_skip = !ok;
+    g->vs_held--;
+    watch_pause(g, c);
+    submit_continue(g, c, virgl_submit_run(g, c));
+}
+
+/* ATTACH_BACKING of `id` answered (`ok` = it has backing now), or no backing will come for it (`ok` = 0): every stream held for it goes on. */
+static void
+virgl_backing_arrived(struct gpu_dev *g, u32 id, int ok)
+{
+    u32 i;
+
+    for (i = 0; i < GPU_CTX_TABLE; i++) {
+        struct gpu_ctx *c = &g->ctx[i];
+
+        if (c->state == GC_LIVE && c->vs.hold_res == id)
+            virgl_hold_release(g, c, ok);
+    }
+    backing_want_next(g);
+}
+
+/* 1 = some held stream waits for this resource's backing (its ATTACH_BACKING / BACKING_NONE is never parked behind them). */
+static int
+virgl_held_on(const struct gpu_dev *g, u32 id)
+{
+    u32 i;
+
+    for (i = 0; id != 0 && i < GPU_CTX_TABLE; i++)
+        if (g->ctx[i].state == GC_LIVE && g->ctx[i].vs.hold_res == id)
+            return 1;
+    return 0;
+}
+
+/* The worker's tick: a hold past its time limit leaves its transfer out. */
+static void
+virgl_hold_tick(struct gpu_dev *g, u64 now)
+{
+    u32 i;
+
+    for (i = 0; g->vs_held != 0 && i < GPU_CTX_TABLE; i++) {
+        struct gpu_ctx *c = &g->ctx[i];
+
+        if (c->state != GC_LIVE || c->vs.hold_res == 0)
+            continue;
+        if (now >= c->vs.hold_until)
+            virgl_hold_release(g, c, 0);
+        else
+            retire_wake_before(g, c->vs.hold_until);
+    }
+    backing_want_next(g);
 }
 
 static int
@@ -2202,70 +2623,68 @@ virgl_copy_layout(struct gpu_dev *g, struct gpu_ctx *c, const u32 v[14],
 }
 
 
-/* Submit's FROM_HOST command is asynchronous on gpud.  Wait on a private
- * native kqueue, not the device pump's queue: stealing the pump's event
- * would strand guest fences.  Timeout/EOF loses the context without copying
- * renderer staging into Linux RAM. */
+/* A staged transfer went out with sync point (`sync`, `value`); the renderer runs it later (gpud decodes asynchronously).  The stream stops here and the worker goes on with the
+ * other contexts: the SYNC_WAIT reply arms the doorbell on the device pump (GPU_CK_STAGE), the doorbell resumes the stream (virgl_stage_resume), which releases the server's staging
+ * pages (TO_HOST) or pulls the renderer's bytes (FROM_HOST).  No deadline: the wait ends on the doorbell, its EOF, the context's loss or destruction, or the device's stop.  Until then
+ * the context is busy (ctx_busy): its later jobs, and the jobs that must follow them, park. */
 static int
-virgl_stream_wait(struct gpu_dev *g, struct gpu_ctx *c, u32 sync, u64 seq)
+virgl_stage_wait(struct gpu_dev *g, struct gpu_ctx *c, u32 sync, u64 value, u32 res,
+                 u32 direction, const struct vgpu_xfer_3d *x, const struct vt_virgl_layout *l)
 {
-    struct lkl_kq_event event;
-    u64 since, logged;
-    void *td = dev_curthread();
-    int fd = -1, n, e = vt_sync_wait(g, &c->c, sync, seq, &fd);
+    struct gpu_vsub *vs = &c->vs;
+    int e = vt_sync_wait_start(g, &c->c, sync, value);
 
     if (e != 0)
         return e;
-    since = logged = gpu_now_ms();
-    if (g->virgl_wait_kq < 0) {
-        n = DK(kq_op)(td, LKL_KQ_CREATE, -1, -1, NULL, NULL, 0, 0);
-        if (n < 0) {
-            e = -n;
-            goto done;
-        }
-        g->virgl_wait_kq = n;
-        GST_ADD(g, native_fds, 1);
-    }
-    n = DK(kq_op)(td, LKL_KQ_ADD_READ_ONESHOT, g->virgl_wait_kq, fd,
-                  (void *)1, NULL, 0, 0);
-    if (n < 0) {
-        e = -n;
-        goto done;
-    }
-    for (;;) {
-        u64 now = gpu_now_ms();
-        int ms;
+    vs->stage = VS_STAGE_REPLY;
+    vs->stage_res = res;
+    vs->stage_dir = direction;
+    vs->stage_x = *x;
+    vs->stage_l = *l;
+    vs->resume = VSR_AFTER_STAGE;
+    g->vs_staged++;
+    vs_pending_set(g, c);
+    return GPU_VIRGL_SUBMIT_PENDING;
+}
 
-        if (gpu_should_abort(g)) {
-            e = GB_ECANCELED;
-            break;
-        }
-        if (now - logged >= 5000u) {                /* no deadline: the wait ends on the doorbell, EOF, an error, stop or DEAD */
-            logged = now;
-            lkl_printf("ps5: gpu sync wait still pending ctx=%u waited_ms=%llu\n", c->id, (unsigned long long)(now - since));
-        }
-        ms = GPU_SLICE_MS;
-        n = DK(kq_op)(td, LKL_KQ_WAIT, g->virgl_wait_kq, -1, NULL, &event, 1, ms);
-        if (n == -GB_EINTR)
-            continue;
-        if (n < 0) {
-            e = -n;
-            break;
-        }
-        if (n == 1) {
-            e = (event.flags & LKL_KQ_EV_ERROR) != 0 ||
-                ((event.flags & LKL_KQ_EV_EOF) != 0 && event.data <= 0) ?
-                GB_ECONNRESET : 0;
-            break;
-        }
-    }
-    (void)DK(kq_op)(td, LKL_KQ_DEL, g->virgl_wait_kq, fd, NULL, NULL, 0, 0);
-done:
+/* The SYNC_WAIT reply of a staged transfer: its descriptor goes on the pump (0), GB_EAGAIN while the reply is incomplete. */
+static int
+virgl_stage_arm(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    struct gpu_vsub *vs = &c->vs;
+    int fd, e = vt_sync_wait_step(g, &c->c, &fd);
+
     if (e != 0)
-        VT_TRACE_FAIL(&c->c, e == GB_ETIMEDOUT ? "sync/timeout" :
-                      e == GB_ECONNRESET ? "sync/doorbell-EOF" : "sync/kqueue", e);
-    vt_fd_close(g, fd);
-    return e;
+        return e;
+    vs->stage_fd = fd;
+    vs->stage_gen = gpu_next_gen(g);
+    vs->stage = VS_STAGE_BELL;
+    return kq_add(g, fd, GPU_CK_MAKE(GPU_CK_STAGE, ctx_slot(g, c), 0, vs->stage_gen));
+}
+
+/* The context lets go of its staged wait (the stream goes on, or the context is released). */
+static void
+virgl_stage_clear(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    struct gpu_vsub *vs = &c->vs;
+
+    if (vs->stage == VS_STAGE_NONE)
+        return;
+    if (vs->stage == VS_STAGE_BELL)
+        vt_fd_close(g, vs->stage_fd);
+    vs->stage = VS_STAGE_NONE;
+    vs->stage_fd = -1;
+    vs->stage_gen = 0;
+    g->vs_staged--;
+}
+
+/* The staged transfer ran and the context's wire is free: the stream goes on from it. */
+static void
+virgl_stage_resume(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    virgl_stage_clear(g, c);
+    watch_pause(g, c);
+    submit_continue(g, c, virgl_submit_run(g, c));
 }
 
 static int
@@ -2273,30 +2692,33 @@ virgl_stream_pull(struct gpu_dev *g, struct gpu_ctx *c, struct gpu_res *r,
                   const struct vgpu_xfer_3d *x, const struct vt_virgl_layout *l)
 {
     struct bk_cur cur;
-    u8 *data = dev_ops->mem_alloc(l->bytes); /* PULL overwrites before any guest write */
-    u32 status = 0, z, y;
-    int e;
+    u8 *data = lkl_host_gpu_xferbuf();
+    u32 status = 0, z, y, n;
+    u64 p;
+    int e = 0;
 
     if (data == NULL) {
         VT_TRACE_FAIL(&c->c, "staging-pull/alloc", GB_ENOMEM);
         return GB_ENOMEM;
     }
-    /* On error the guest backing remains byte-for-byte unchanged. */
-    e = vt_virgl_stage_pull(g, &c->c, r->id, x->offset, data, l->bytes, &status);
-    if (e == 0 && status != 0) {
-        VT_TRACE_FAIL(&c->c, "staging-pull/server-status", (int)status);
-        e = GB_EPROTO;
-    }
-    if (e == 0) {
-        bk_init(&cur, r);
+    /* In pieces of the device's one transfer buffer: each piece's share of the live rows is written as soon as it arrived (a failed pull, which loses the context, may have written part). */
+    bk_init(&cur, r);
+    for (p = 0; p < l->bytes && e == 0; p += n) {
+        n = l->bytes - p > GPU_XFER_PIECE ? GPU_XFER_PIECE : (u32)(l->bytes - p);
+        e = vt_virgl_stage_pull(g, &c->c, r->id, x->offset + p, data, n, &status);
+        if (e == 0 && status != 0) {
+            VT_TRACE_FAIL(&c->c, "staging-pull/server-status", (int)status);
+            e = GB_EPROTO;
+        }
         for (z = 0; z < x->box.d && e == 0; z++)
             for (y = 0; y < l->rows && e == 0; y++) {
-                u64 row = (u64)z * l->layer_stride + (u64)y * l->stride;
+                const u64 row = (u64)z * l->layer_stride + (u64)y * l->stride, lo = row > p ? row : p,
+                          hi = row + l->row_bytes < p + n ? row + l->row_bytes : p + n;
 
-                e = bk_write(&cur, x->offset + row, data + row, l->row_bytes);
+                if (lo < hi)
+                    e = bk_write(&cur, x->offset + lo, data + (lo - p), (u32)(hi - lo));
             }
     }
-    dev_free(data);
     return e;
 }
 
@@ -2390,8 +2812,8 @@ virgl_submit_next(struct gpu_dev *g, struct gpu_ctx *c,
 }
 
 /* The split-stream walk over c->vs: everything the loop needs between calls lives there, so it can stop at a pending status (GPU_VIRGL_SUBMIT_PENDING, vs->resume says where it goes on) and be
- * entered again once the reply was applied.  Only the two sites that are not followed by a wait for the renderer (the in-place transfer and the final remainder) may pend; the staging push / pull sites keep
- * their blocking status and fence waits. */
+ * entered again once the reply was applied.  The staging push / pull sites keep their blocking status replies (the server answers them at once) and stop the stream at their fence wait
+ * (virgl_stage_wait: VSR_AFTER_STAGE). */
 static int
 virgl_submit_run(struct gpu_dev *g, struct gpu_ctx *c)
 {
@@ -2405,15 +2827,38 @@ virgl_submit_run(struct gpu_dev *g, struct gpu_ctx *c)
         vs->resume = VSR_NONE;
         return 0;
     }
-    if (vs->resume == VSR_AFTER_SKIP) {                     /* the bytes before a skipped transfer went out; now step the sent cursor over the transfer itself */
+    if (vs->resume == VSR_HOLD)                             /* the bytes before an unbacked transfer went out: the transfer is parsed again (held, or sent when it has backing now) */
+        vs->resume = VSR_NONE;
+    if (vs->resume == VSR_AFTER_SKIP) {                     /* the bytes before a left-out transfer went out; now step the sent cursor over the transfer itself */
         vs->resume = VSR_NONE;
         e = virgl_stream_take(seg, nseg, &vs->sent, NULL, vs->skip_bytes);
         if (e != 0)
             return e;
         vs->sent_bytes = vs->pos;
     }
+    if (vs->resume == VSR_AFTER_STAGE) {                    /* the staged transfer ran: the server's staging pages go back (TO_HOST), or its bytes come to the guest (FROM_HOST) */
+        struct gpu_res *r = res_find(g, vs->stage_res);
+
+        vs->resume = VSR_NONE;
+        if (r == NULL) {
+            VT_TRACE_FAIL(&c->c, "staging/resource-gone", GB_EINVAL);
+            return GB_EINVAL;
+        }
+        if (vs->stage_dir == VIRGL_STREAM_TO_HOST) {
+            status = 0;
+            e = vt_virgl_stage_release(g, &c->c, r->id, vs->stage_x.offset, vs->stage_l.bytes, &status);
+            if (e == 0 && status != 0)
+                e = GB_EPROTO;
+        } else {
+            e = virgl_stream_pull(g, c, r, &vs->stage_x, &vs->stage_l);
+        }
+        if (e != 0)
+            return e;
+        vs->sent_bytes = vs->pos;
+    }
     while (vs->pos < cmd_bytes) {
-        u32 n, i, before, opcode, direction;
+        const struct vt_seg_cursor at = vs->parse;
+        u32 n, i, before, opcode, direction, want;
 
         e = virgl_stream_take(seg, nseg, &vs->parse, &header, 4);
         if (e != 0)
@@ -2444,15 +2889,12 @@ virgl_submit_run(struct gpu_dev *g, struct gpu_ctx *c)
                 return e;
         }
         vs->pos += n * 4u;
-        if (!__atomic_load_n(&gpu_staging, __ATOMIC_RELAXED) && virgl_transfer_unbacked(g, opcode, v)) {
-            /* Zero-copy target: this transfer names a resource whose backing was refused (or never attached).  Forwarding it makes vrend report a context error, which virglrenderer latches
-             * for the rest of the session (vrend_report_context_error_internal), and failing the WHOLE stream drops the CREATE_OBJECT / state commands around it so the next streams hit
-             * "Illegal handle" and latch the same error.  So only this one command is left out (never sent: the commands before and after it are forwarded unchanged and in order). */
-            static u32 nlog;
-            u32 skip = (n + 1u) * 4u, before2 = vs->pos - vs->sent_bytes - skip;
+        if (vs->hold_skip || virgl_transfer_refused(g, opcode, v)) {
+            /* No backing will come for this transfer's resource: only this one command is left out (never sent: the commands before and after it go out unchanged and in order; failing the
+             * whole stream would drop the object creations around it, and vrend latches the first context error for the session). */
+            const u32 skip = (n + 1u) * 4u, before2 = vs->pos - vs->sent_bytes - skip;
 
-            if (__atomic_add_fetch(&gpu_skipped_transfers, 1, __ATOMIC_RELAXED) && __atomic_add_fetch(&nlog, 1, __ATOMIC_RELAXED) <= 16u)
-                lkl_printf("ps5: gpu virgl transfer skipped ctx=%u res=%u op=%u reason=no-backing (the resource's ATTACH_RUNS was refused)\n", c->id, v[0], opcode);
+            vs->hold_skip = 0;
             if (before2 != 0) {
                 e = virgl_submit_next_d(g, c, seg, nseg, &vs->sent, before2, 0, 0, &pend);
                 if (e != 0)
@@ -2468,6 +2910,25 @@ virgl_submit_run(struct gpu_dev *g, struct gpu_ctx *c)
                 return e;
             vs->sent_bytes = vs->pos;
             continue;
+        }
+        want = virgl_transfer_unbacked(g, opcode, v);
+        if (want != 0) {
+            /* The resource has no CPU backing yet (the guest gives it on first use): the commands before the transfer go out, the stream is held at the transfer (never dropped). */
+            const u32 before2 = vs->pos - (n + 1u) * 4u - vs->sent_bytes;
+
+            vs->parse = at;
+            vs->pos -= (n + 1u) * 4u;
+            if (before2 != 0) {
+                e = virgl_submit_next_d(g, c, seg, nseg, &vs->sent, before2, 0, 0, &pend);
+                if (e != 0)
+                    return e;
+                vs->sent_bytes = vs->pos;
+                if (pend) {
+                    vs->resume = VSR_HOLD;
+                    return GPU_VIRGL_SUBMIT_PENDING;
+                }
+            }
+            return virgl_hold(g, c, want);
         }
         {
             struct gpu_res *r;
@@ -2518,17 +2979,8 @@ virgl_submit_run(struct gpu_dev *g, struct gpu_ctx *c)
                     value = ring->seq_sub + 1u;
                     e = virgl_submit_next(g, c, seg, nseg, &vs->sent,
                                           (n + 1u) * 4u, ring->sync_id, value);
-                    if (e == 0) {
-                        ring->seq_sub = value;
-                        e = virgl_stream_wait(g, c, ring->sync_id, value);
-                    }
-                    if (e == 0) {
-                        status = 0;
-                        e = vt_virgl_stage_release(g, &c->c, r->id,
-                                                   x.offset, layout.bytes, &status);
-                        if (e == 0 && status != 0)
-                            e = GB_EPROTO;
-                    }
+                    if (e == 0)
+                        return virgl_stage_wait(g, c, ring->sync_id, value, r->id, direction, &x, &layout);
                 }
             } else {
                 struct gpu_ring *ring = &c->rings[0];
@@ -2546,12 +2998,8 @@ virgl_submit_run(struct gpu_dev *g, struct gpu_ctx *c)
                 value = ring->seq_sub + 1u;
                 e = virgl_submit_next(g, c, seg, nseg, &vs->sent,
                                       before + (n + 1u) * 4u, ring->sync_id, value);
-                if (e == 0) {
-                    ring->seq_sub = value;
-                    e = virgl_stream_wait(g, c, ring->sync_id, value);
-                }
                 if (e == 0)
-                    e = virgl_stream_pull(g, c, r, &x, &layout);
+                    return virgl_stage_wait(g, c, ring->sync_id, value, r->id, direction, &x, &layout);
             }
             if (e != 0)
                 return e;

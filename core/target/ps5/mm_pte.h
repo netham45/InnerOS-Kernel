@@ -35,6 +35,7 @@ void ps5_pte_fw_bind(void);
 #define PS5_ACC_R 1u
 #define PS5_ACC_W 2u
 #define PS5_ACC_X 4u
+#define PS5_ACC_A 8u                                          /* ps5_ownpt.c installs only: the entry starts with its accessed bit set (Linux's entry is young, LKL_MM_PROJECT_F_YOUNG) */
 
 /* Pure encoders (host-tested without a kernel). */
 unsigned ps5_pte_access(ps5_u64 pte);                         /* user access a PTE grants: 0 for V=0 or U=0 */

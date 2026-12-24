@@ -410,6 +410,11 @@ static int madvise_cold_or_pageout_pte_range(pmd_t *pmd,
 			set_pmd_at(mm, addr, pmd, orig_pmd);
 			tlb_remove_pmd_tlb_entry(tlb, pmd, addr);
 		}
+#ifdef CONFIG_LKL_EXT_USER_THP
+		/* LKL: the native accessed bit of the leaf goes too (pmdp_test_and_clear_young reads and clears it; the software bit is already clear here). */
+		if (!pageout)
+			pmdp_test_and_clear_young(vma, addr, pmd);
+#endif
 
 		folio_clear_referenced(folio);
 		folio_test_clear_young(folio);
@@ -519,10 +524,14 @@ restart:
 		if (pageout_anon_only_filter && !folio_test_anon(folio))
 			continue;
 
-		if (!pageout && pte_young(ptent)) {
+		/* LKL: the native accessed bit survives a clear software bit (pgtable-mmu-3level.h), so the clear always runs; only a software bit needs the flush. */
+		if (!pageout) {
+			bool young = pte_young(ptent);
+
 			clear_young_dirty_ptes(vma, addr, pte, nr,
 					       CYDP_CLEAR_YOUNG);
-			tlb_remove_tlb_entries(tlb, pte, nr, addr);
+			if (young)
+				tlb_remove_tlb_entries(tlb, pte, nr, addr);
 		}
 
 		/*

@@ -15,6 +15,7 @@ unsigned int (*lkl_host_pri_apply)(void *td, lkl_u32 native_tid, lkl_s32 native_
 unsigned int lkl_host_pri_remote;	/* a lkl_host_pri_apply on another thread's endpoint can succeed (FreeBSD); 0: only the caller's own (PS5) */
 int (*lkl_host_cpu_hook)(int role, void *td, const char *name);
 int (*lkl_host_ram_exports_live)(void);
+lkl_u64 lkl_host_gpu_guest_bytes;
 unsigned long long (*lkl_host_born_hook)(int path, void *creator_td, void *child_td, unsigned long long cookie);
 int (*lkl_host_td_sched_read)(void *td, struct lkl_host_td_sched *out);
 int (*lkl_host_rq_cpu_read)(unsigned cpu, unsigned pri, struct lkl_host_rq_cpu *out);
@@ -400,23 +401,6 @@ host_op_dirty_cap(unsigned long bytes)
     return cap;
 }
 
-int
-host_op_pool_headroom(long *pages)
-{
-    u64 now = host_op_time();
-    u64 at = __atomic_load_n(&press.at, __ATOMIC_RELAXED);
-
-    if (at == 0 || now - at >= PRESS_REFRESH_NS) {
-        __atomic_store_n(&press.at, now | 1u, __ATOMIC_RELAXED);
-        press_refresh();
-    }
-    if (!__atomic_load_n(&press.known, __ATOMIC_RELAXED))
-        return -1;
-    *pages = (long)__atomic_load_n(&press.d0[0], __ATOMIC_RELAXED) + (long)__atomic_load_n(&press.d0[1], __ATOMIC_RELAXED) -
-             (long)__atomic_load_n(&press.d0[2], __ATOMIC_RELAXED);
-    return 0;
-}
-
 /* The trail line's part: the pool read now, the lowest headroom since the last line and how many limits were tightened.  0 = the host cannot tell. */
 int
 host_pressure_stats(u32 d0[4], long long *lo, u64 *tight)
@@ -602,7 +586,7 @@ lkl_host_fini(void)
 
     if (!host_up)
         return host_unpin();
-    if (lkl_ram_frame != NULL || host_stack_live() != 0)
+    if (lkl_ram_present() || host_stack_live() != 0)
         return LKL_EBUSY;
     err = host_thread_fini();
     if (err != 0)

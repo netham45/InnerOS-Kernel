@@ -18877,6 +18877,23 @@
       "notes": "sie_iommu_unbind_pasid(pasid): per active GPU device clears [dev+0x6040][pasid] (0x520290), then clears the bitmap bit under the allocator mutex; pmap_release (0x8e42b0) calls it when [pmap+0x27c] != 0 (0x8e42be-0x8e42c8), 13.60: 0x4f8c80 from 0x8df180."
     },
     {
+      "id": "ps5.func.pmap_change_attr",
+      "kind": "func",
+      "space": "text",
+      "value": "0x8e2940",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_mm_adapt.c",
+          "line": 65,
+          "symbol": "PS5_FW_PS5_FUNC_PMAP_CHANGE_ATTR"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "pmap_change_attr(va, size, mode): kernel pmap lock (kernel_pmap + 0x18), the change-properties walk 0x8f11d0 (demotes a partly covered 1 GiB DMAP leaf through 0x8f1ce0, one domain-0 pool page), unlock; Sony's dmem code calls it with mode 6 (write-back) / 0 (uncached) on DMAP ranges. The core switches the guest's 2 MiB-rounded donated run with it (ps5_ram.c dmap_wb_switch / dmap_wb_restore). 13.60: 0x8dd800."
+    },
+    {
       "id": "ps5.func.pmap_invalidate_4k",
       "kind": "func",
       "space": "text",

@@ -27,7 +27,7 @@ Everything stays single-threaded on the worker: no new threads, no new locks (th
 
 ## Tests (`tests/core_gpu_host_virgl_tests.inc`)
 
-`python3 tests/core_gpu_host.py` (default = async ON, the PS5 value; `--legacy-status` or `--no-dmem` = the FreeBSD value 0):
+`python3 tests/core_gpu_host.py` (default = async ON, the PS5 value; `--legacy-status` or `--freebsd` = the FreeBSD value 0):
 
 - `test_async_status_overtake`: a 300 ms late status of context A; context B's submit completes in < 250 ms while A is pending and A completes afterwards; in the legacy mode B waits (the knob works).
 - `test_async_status_deferred_order`: four submits of one context, the first with a late status: they are deferred, replayed in order (the server sees the four SUBMIT_CMD2 streams in the posted order), all OK.

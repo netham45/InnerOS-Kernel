@@ -116,6 +116,8 @@ struct lkl_gpu_cfg {
 /* Server-accepted GPU context sockets closed during negotiation (resource refusals). */
 lkl_u64 lkl_dev_gpu_handshake_refused(void);
 int  lkl_dev_gpu_add(const struct lkl_gpu_cfg *cfg, int *id_out);
+/* Bytes of guest RAM the GPU server may still map (guest-page storage, Venus guest-memory blobs, pool chunks handed to it and not yet proved released).  Kept across the device's teardown (which
+ * asks the server to release everything and clears what it proved): nonzero after it means the guest's RAM must not be released.  Any thread, lock-free. */
 
 /* S2: the FreeBSD shared-memory object of the virtio-gpu blob whose GUEST resource id (hw_res_handle) is `res_id`, as a NEW descriptor of the kproc table (the caller sends it with
  * SCM_RIGHTS and closes it; the device keeps its own reference until the guest's RESOURCE_UNREF).  Thread-safe: called from the bridge thread.  0, or a FreeBSD errno: ENOENT (no such

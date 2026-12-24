@@ -875,6 +875,7 @@
     "ps5.func.mtx_trylock_flags": "0x4ef8e0",
     "ps5.func.page_zero": "0x8ece20",
     "ps5.func.pasid_unbind": "0x5201f0",
+    "ps5.func.pmap_change_attr": "0x8e2940",
     "ps5.func.pmap_invalidate_4k": "0x8e2a40",
     "ps5.func.pmap_invalidate_all": "0x8e2ef0",
     "ps5.func.pmap_invalidate_pg": "0x8e2ba0",

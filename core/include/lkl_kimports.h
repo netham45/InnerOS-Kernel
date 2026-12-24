@@ -24,7 +24,7 @@
 
 #include "lkl_core_abi.h"
 
-#define LKL_KIMPORTS_VERSION   7u
+#define LKL_KIMPORTS_VERSION   8u
 /* "LKLKIMP\0" little-endian */
 #define LKL_KIMPORTS_MAGIC     0x00504D494B4C4B4CULL
 
@@ -41,6 +41,7 @@ struct lkl_host_backend;                /* lkl_host_backend.h */
 #define LKL_KQ_WAKE             5
 #define LKL_KQ_ADD_WRITE_ONESHOT 6
 #define LKL_KQ_DEL_WRITE        7
+#define LKL_KQ_PROC_GONE        8
 #define LKL_KQ_WAKE_IDENT       1        /* EVFILT_USER ident the thunk registers in LKL_KQ_CREATE */
 #define LKL_KQ_EV_EOF           0x1u
 #define LKL_KQ_EV_ERROR         0x2u
@@ -360,6 +361,9 @@ struct lkl_kimports {
      *                            a signal -> -EINTR (the core retries).  Several threads may call ADD/DEL/WAKE on the kqueue while one thread sits in WAIT.
      *   LKL_KQ_WAKE              trigger the EVFILT_USER wake-up (NOTE_TRIGGER) of `kqfd`; a WAIT that is blocked or that starts later returns (the trigger stays pending until a WAIT
      *                            consumed it).  Never sleeps beyond kqueue locks.  fd, udata, ready ignored.  Returns 0.
+     *   LKL_KQ_PROC_GONE         a probe, not a registration: `fd` is a process id.  Returns 1 when no process has that id or it is a zombie (exit1 finished: its address space
+     *                            and descriptors are gone), 0 while it lives or is still exiting.  kqfd, udata, ready ignored.  Tables without it return -EINVAL (the caller then knows
+     *                            nothing about the process).
      * Event record of WAIT: `udata` = the registered cookie; `data` = the number of bytes readable at the time (kevent.data; for an eventfd the counter, for a pipe the
      * bytes, for a socket the receive-buffer bytes); `flags` = LKL_KQ_EV_EOF if kevent.flags had EV_EOF (pipe: every write end closed; socket: peer closed / shut down for
      * reading), LKL_KQ_EV_ERROR if EV_ERROR (then `data` is the errno).  A pipe whose writer wrote and closed reports data > 0 AND EOF: that is "readable" (the core
@@ -412,6 +416,13 @@ struct lkl_kimports {
     /* v7, OPTIONAL (not in LKL_KIMPORTS_OPTIONAL: it follows the reserved block, which the layout assert measures): the platform's host backend (lkl_host_backend.h), the one table behind /proc/host,
      * innerhostfs, binfmt_host and the LKL_CTL_HOST_* ops.  The FreeBSD loader points it at kmod/lkl_loader/lkl_hostbe.c's table, the PS5 stage at core/target/ps5/ps5_hostbe.c's; NULL = the guest sees no host (ENOSYS). */
     const struct lkl_host_backend *host_backend;
+
+    /* v8, OPTIONAL (after the reserved block, like host_backend): the accessed bit of the FreeBSD targets (core/mm/mm_proj.c mm_young; memory-design 3.6.1).  THUNK in
+     * kmod/lkl_loader: for every valid 4 KiB or 2 MiB leaf of [sva, eva) in `pmap` (an endpoint's struct pmap), atomically clear PG_A; returns 1 when one of them had it set,
+     * 0 when none had.  It only TRIES the pmap lock (the caller holds a Linux PTE spinlock under the CPU lease: it must not sleep) and returns 1 ("used") when the lock is
+     * busy: FreeBSD frees its page-table pages under that lock, so no walk is safe without it.  No invalidation (x86 Linux skips it too).  The PS5 walks its own tables
+     * (core/target/ps5) and leaves this NULL. */
+    int (*pmap_young)(lki_ptr pmap, lkl_u64 sva, lkl_u64 eva);
 };
 
 #define LKL_KIMPORTS_LEGACY_EMULDATA_EXIT 1u  /* index in reserved[] */

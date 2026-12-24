@@ -29,6 +29,10 @@ extern ps5_u32 ps5_pt_pool_lock, ps5_pt_pool_head, ps5_pt_pool_nodes, ps5_pt_poo
 #define PS5_PT_POOL_COUNT ps5_pt_pool_count
 #define PS5_PT_NODE_BYTES ps5_pt_node_bytes
 
+/* Pages of domain 0's pool the core never takes the last of: a DMAP leaf split (pmap_change_attr) and a mapping by the GPU server (LKL_RAM_MAP_ROOM) are refused when they would leave fewer free
+ * (an empty pool is Sony's panic "page table memory exhausted", see above). */
+#define PS5_PTPOOL_FLOOR       1024u
+
 /* Labelled free-count samples are bounded. */
 #define PS5_PTPOOL_SAMPLES     64u
 
@@ -60,20 +64,12 @@ extern ps5_u32 ps5_pt_ext_domain, ps5_pmap_domain, ps5_pt_pool_enabled, ps5_pt_p
 #define PS5_PT_POOL_QUOTA ps5_pt_pool_quota
 #define PS5_PT_POOL_RESERVED ps5_pt_pool_reserved
 #define PS5_PT_POOL_PA ps5_pt_pool_pa
-#define PS5_PTRES_FLOOR_BYTES  (96ull << 20)    /* user decision: size the page tables for 32 GiB of 4 KiB mappings whatever the RAM size: 16384 PT pages + PD/PDP and headroom = 96 MiB (24.5k pages) */
+#define PS5_PTRES_BYTES  (96ull << 20)    /* the reserve, whatever the RAM size (a user decision): page tables for 32 GiB of 4 KiB mappings, 16384 PT pages + PD/PDP and headroom = 96 MiB (24.5k pages).  RAM exports of
+                                         * GPU buffers are 2 MiB leaves (ps5_ram_export_map) and need no page table, so nothing grows with the guest's RAM; the desktop measured ~4.5k pages in use */
 #define PS5_PTRES_SLACK        64u       /* minimum free private PT pages (no domain-0 fallback) */
 #define PS5_PTRES_MIN_BYTES    (4ull << 20)    /* a reserve smaller than this is not worth installing */
-#define PS5_PTRES_MAX_BYTES    (1ull << 30)
-/* The second node array of a pool record (docs/PS5_PT_CAPACITY_DESIGN.md: +0x30 nodes2, +0x48 PA of array 2, +0x54 count2): 8 bytes after
- * the array-1 PA, 4 after the array-1 count. */
-#define PS5_PT_POOL_PA_B    (PS5_PT_POOL_PA + 8u)
+/* The second node array of a pool record (docs/PS5_PT_CAPACITY_DESIGN.md: +0x30 nodes2, +0x54 count2): 4 bytes after the array-1 count. */
 #define PS5_PT_POOL_COUNT_B (PS5_PT_POOL_COUNT + 4u)
-#define PS5_PT0_EXT_MAX_BYTES (16ull << 20)   /* the permanent domain-0 extension: ~4000 more upper-table pages */
-/* Give Sony's domain-0 pool (where every PD/PDP page comes from) a permanent second array of kernel-owned, wired, physically
- * contiguous pages (16 MiB, down to 4 MiB if that cannot be had).  Once per console boot: when the record already has a second
- * array (an earlier session installed it) nothing is added.  Never removed: Sony's processes may hold its pages.  0, 6 (unbound),
- * 12 (no contiguous run), 16 (the record has a second array that is not ours or changed under us). */
-int ps5_ptpool_extend0(void);
 
 struct ps5_ptres_plan {
     ps5_u64 res_pa;         /* physical start of the carved run */
@@ -90,8 +86,6 @@ struct ps5_ptres_stats {
     ps5_u32 min_free;       /* lowest observed reserve free count (0xffffffff: no sample yet) */
 };
 
-/* Policy size of a reserve for a guest of `ram_bytes`: max(1/64 of it (1.56 %), PS5_PTRES_FLOOR_BYTES = 96 MiB: enough PT pages for 32 GiB of 4 KiB mappings), at most PS5_PTRES_MAX_BYTES, 16 KiB multiple.  Pure. */
-ps5_u64 ps5_ptres_want(ps5_u64 ram_bytes);
 /* Pure: lay out nodes + pages inside [pa, pa + bytes) (pa 16 KiB aligned).  0, or 22 when the run is smaller than PS5_PTRES_MIN_BYTES or misaligned. */
 int ps5_ptres_plan(ps5_u64 pa, ps5_u64 bytes, struct ps5_ptres_plan *out);
 /* Fill the record of PS5_PT_EXT_DOMAIN (under its mutex, one critical section).  The run must be reachable through the DMAP (ps5_mm_raw_get()->dmap) and write-back.  0, 6 (pool unreadable/unbound),

@@ -123,9 +123,9 @@ struct session_config {
     } disk[LKL_BOOT_MAX_DISKS];
     struct lkl_boot_xmount xmount[LKL_BOOT_MAX_XMOUNTS];
     const char *opts, *fstype, *newroot, *sock_dir, *cmdline_extra;
-    unsigned ndisks, nxmounts, root_disk, root_part, gpu_mib, ram_mib, slack_mib;
+    unsigned ndisks, nxmounts, root_disk, root_part, gpu_mib, ram_mib;
     unsigned lease_watchdog_ms;
-    int has_ram, has_slack, has_io_direct, has_zswap;
+    int has_ram, has_io_direct, has_zswap;
     unsigned io_direct, zswap;
 };
 
@@ -332,11 +332,6 @@ static int config_line(struct session_config *c, char *line)
     if (!strcmp(key, "ram.mib")) {
         c->has_ram = 1;
         return config_uint(value, UINT_MAX, &c->ram_mib);
-    }
-    if (!strcmp(key, "ram.boot_slack_mib")) {
-        c->has_slack = 1;
-        if (config_uint(value, UINT_MAX, &c->slack_mib)) return -EINVAL;
-        return c->slack_mib && c->slack_mib < 4 ? -EINVAL : 0;
     }
     if (!strcmp(key, "root.fstype")) c->fstype = value;
     else if (!strcmp(key, "root.opts")) c->opts = value;
@@ -618,13 +613,16 @@ int ps5wl_session_virgl_enabled(void)
     return env_uint("PS5WL_GPU_VIRGL", 0) == 1;
 }
 
-/* The floor of the core's page-table reserve, in MiB: PS5_PTRES_FLOOR_BYTES in core/target/ps5/ps5_ptpool.h (keep in step). */
-#define PS5WL_PT_RESERVE_FLOOR_MIB 96u
+/* The core's page-table reserve, in MiB: PS5_PTRES_BYTES in core/target/ps5/ps5_ptpool.h (keep in step). */
+#define PS5WL_PT_RESERVE_MIB 96u
 /* Set aside beside the page-table reserve for what the core would otherwise keep in Sony's VM domain 0 (the donation holds it beyond the guest and its page tables): the guest's task and
- * kernel thread stacks (core/host/host_stack.c; 2432 of 128 KiB, the peaks measured on the console are 1961 guest threads and 403 kernel threads) and, at its end, the guest frame table
- * (core/host/host_mem.c; 16 bytes per 4 KiB frame).
- * A configured BOOT reserve that holds the page tables (the floor or more) but not these as well is raised to hold them. */
+ * kernel thread stacks (core/host/host_stack.c; 2432 of 128 KiB, the peaks measured on the console are 1961 guest threads and 403 kernel threads).  The guest's RAM is the DMAP of one
+ * contiguous run, so the core keeps no frame table (core/host/host_mem.c lkl_ram_linear_pa). */
 #define PS5WL_TASK_STACK_MIB 304u
+/* And for the disk device's rings, block cache and request records: DEVBUF_BYTES in core/host/host_mem.c (keep in step). */
+#define PS5WL_DISK_BUF_MIB 96u
+/* And the GPU device's transfer buffer: LKL_HOST_GPU_XFER_BYTES in core/host/lkl_host.h (keep in step). */
+#define PS5WL_GPU_XFER_MIB 4u
 
 /* Single source of truth for both BOOT's guest memory and the pre-BOOT
  * RAMMAP self-test/range guard. A native-app override may make the guest
@@ -638,16 +636,10 @@ static int guest_ram_bytes(unsigned donated_mib, uint64_t *ram_bytes)
 #else
         0;
 #endif
-    if (config.has_slack)
-        reserve_mib = config.slack_mib;
     if (reserve_mib && donated_mib) {
-        /* The core's page-table reserve is max(96 MiB, 1/64 of the guest RAM) (core/target/ps5/ps5_ptpool.c ps5_ptres_want, PS5_PTRES_FLOOR_BYTES: a user decision,
-         * 32 GiB of 4 KiB mappings whatever the RAM); 1/64 of the whole donation is more than 1/64 of the RAM that is left, so BOOT's "mandatory reserve" test
-         * always passes.  The task stacks and the frame table have their own amounts on top.  The build's reserve only says that there is one. */
-        unsigned need_mib = (donated_mib + 63) / 64;
-        if (need_mib < PS5WL_PT_RESERVE_FLOOR_MIB) need_mib = PS5WL_PT_RESERVE_FLOOR_MIB;
-        need_mib += PS5WL_TASK_STACK_MIB + (donated_mib + 255) / 256;
-        if (!config.has_slack || (config.slack_mib >= PS5WL_PT_RESERVE_FLOOR_MIB && need_mib > reserve_mib)) reserve_mib = need_mib;
+        /* The core's page-table reserve (96 MiB whatever the RAM, a user decision: core/target/ps5/ps5_ptpool.h PS5_PTRES_BYTES), the task stacks, the disk buffers, the GPU transfer buffer and the page ledger
+         * (4 bytes per 4 KiB of the donation, core/mm/pgown.h).  The build's reserve only says that there is one. */
+        reserve_mib = PS5WL_PT_RESERVE_MIB + PS5WL_TASK_STACK_MIB + PS5WL_DISK_BUF_MIB + PS5WL_GPU_XFER_MIB + (donated_mib + 1023) / 1024;
     }
     if (donated_mib != 0 && (reserve_mib >= donated_mib || donated_mib - reserve_mib <= 16))
         return -ENOMEM;

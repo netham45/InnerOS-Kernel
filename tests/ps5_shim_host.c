@@ -27,7 +27,6 @@ int ps5_dispatch(const struct ps5_module_ctx *ctx, unsigned op, void *td, const 
 
 #include "lkl_keep.h"
 #include "lkl_host.h"
-#include "lkl_balloon.h"
 #include "ps5_tables.h"
 #include "ps5_fw_golden.h"
 
@@ -61,20 +60,14 @@ extern struct lkl_log_ring lkl_core_log;
 void *ps5_host_curthread;                      /* %gs:0 stand-in for ps5_adapt.c */
 extern int ps5_stub_called;                     /* tests/ps5_shim_stubs.c: bumped by every stub of BOOT/host/process code */
 #define stub_called ps5_stub_called
-/* Stage-1/2 link the real PS5 RAM and ctl code, but never start a guest or
- * register a virtio balloon. Keep both references typed and detect any call. */
+/* Stage-1/2 link the real PS5 RAM and ctl code, but never start a guest. */
 struct lkl_host_operations lkl_core_host_ops = {
     .mem_alloc = malloc,
     .mem_free = free,
 };
 int (*lkl_win_phys_hook)(lkl_u64 addr, lkl_u32 prot, lkl_u64 *pa);
+lkl_u64 lkl_host_gpu_guest_bytes;        /* core/host/host.c: ps5_ram.c releases no guest RAM while the GPU server may map some (no GPU device in the staged bring-up) */
 int lkl_win_is_phys(lkl_u64 addr) { (void)addr; return 0; }
-int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a)
-{
-    (void)td; (void)a;
-    stub_called++;
-    return LKL_ENOSYS;
-}
 void lkl_core_sync_dead(void) {}
 void lkl_core_ctl_mark(int on) { (void)on; }
 void lkl_core_counts(struct lkl_core_counts *c)         /* the real one sums the host layer's registrations; here the test sets them */

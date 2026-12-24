@@ -20,7 +20,7 @@ def main():
     ap.add_argument("--timeout", type=int, default=150)
     a = ap.parse_args()
     os.makedirs(OUT, exist_ok=True)
-    variants = [("", [])] if a.tsan else [("", []), ("_pool", ["-DLKL_TARGET_DMEM_POOL=1"])]   # the FreeBSD configuration (pool code absent) and the pool one (the PS5 value)
+    variants = [("", [])]
     runs, build_stderr, build_exit = [], "", 0
     for suffix, defs in variants:
         exe = os.path.join(OUT, "core_window_host" + suffix + ("_tsan" if a.tsan else ""))

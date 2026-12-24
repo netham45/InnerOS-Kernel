@@ -53,7 +53,6 @@ int lkl_target_rammap_ctl(void *td, struct lkl_ctl_rammap_args *a);
 int lkl_target_ram_quiesce(void);
 void ps5_ram_quiesce_skip(int on);
 void ps5_ram_quiesce_reset(void);
-int lkl_target_dmempool_ctl(void *td, struct lkl_ctl_dmempool_args *a);
 
 #define PT_PA_BASE   0x40000000ull
 #define PT_POOL      512u
@@ -761,9 +760,52 @@ static void w_remove(void *pmap, unsigned long long sva, unsigned long long eva)
     m_remove(pmap, sva, eva);
     sony_walk--;
 }
+/* Sony's pmap_change_attr (0x8e2940) on the kernel model: per 2 MiB of [va, va + size) the memory type of its DMAP leaf (mode 6 write-back: PWT|PCD cleared; 0 uncached: both set).  A 1 GiB leaf the
+ * range covers only partly is demoted first into a page of 512 2 MiB leaves with its bits (one node of domain 0's pool, Sony's pmap_demote_pdpe); every changed leaf is one invalidation. */
+static long k_change_attr_calls, k_demotes;
+static int m_change_attr(unsigned long long va, unsigned long long size, int mode)
+{
+    const unsigned long long G = 1ull << 30, M2 = 2ull << 20, UCB = (1ull << 3) | (1ull << 4);
+    unsigned char *pool = fake_text + 0x39afd90ull;
+    unsigned long long off;
+
+    k_change_attr_calls++;
+    for (off = 0; off < size; off += M2) {
+        const unsigned long long a = va + off;
+        unsigned long long *pdpe = slot_lvl(ktree, a, 1), *pde, e;
+
+        if ((*pdpe & (1ull << 7)) != 0) {
+            if ((a & (G - 1)) == 0 && size - off >= G) {         /* the whole leaf: changed in place */
+                e = *pdpe;
+                *pdpe = mode == 6 ? (e & ~UCB) : (e | UCB);
+                k_invalidates += *pdpe != e;
+                off += G - M2;
+                continue;
+            }
+            {
+                unsigned long long *pd = pt_page(ktree), head = *(unsigned long long *)(pool + 0x20);
+
+                if (head == 0)
+                    return 12;                                    /* Sony would panic: the core must never get here (its floor check) */
+                *(unsigned long long *)(pool + 0x20) = *(unsigned long long *)(uintptr_t)head;
+                e = *pdpe;
+                for (unsigned i = 0; i < 512; i++)
+                    pd[i] = e + (unsigned long long)i * M2;           /* PS, frame + i * 2 MiB, the same bits */
+                *pdpe = pt_pa(ktree, pd) | 0x7ull;
+                k_demotes++;
+            }
+        }
+        pde = slot_lvl(ktree, a, 2);
+        e = *pde;
+        *pde = mode == 6 ? (e & ~UCB) : (e | UCB);
+        k_invalidates += *pde != e;
+    }
+    return 0;
+}
+
 static void bind_model(void)
 {
-    struct ps5_mm_raw r = { w_enter, w_remove, m_inv4k, m_invpg, m_invrange, m_lock, m_unlock, m_dmap2, &kmodel, m_invcache, m_read_user, m_invlocal };
+    struct ps5_mm_raw r = { w_enter, w_remove, m_inv4k, m_invpg, m_invrange, m_lock, m_unlock, m_dmap2, &kmodel, m_invcache, m_read_user, m_invlocal, m_change_attr };
 
     ps5_mm_bind_raw(&r);
 }
@@ -1180,6 +1222,88 @@ static void test_map_unmap_protect(void)
     CHECK(mm_release_all(mm) == 0);
     CHECK(lkl_mm_vmproj_destroy(vp[0]) == 0);
     free_vm(vm[0]);
+    free(mm);
+}
+
+/* ---- accessed bit (memory-design 3.6.1, review A3/A4): the native entry starts accessed only when Linux's is young, an identical re-projection is left alone, young reads and clears every projector's
+ * own bit without a lock, and the lock-free walk follows reserve pages only ------------------------------------------------------------------------------------------------------------- */
+static int mm_map_young(struct mm_model *mm, int target, unsigned long long va, unsigned long long off, unsigned acc, int young)
+{
+    struct lkl_mm_projection o = { .kind = LKL_MM_PROJECT_MAP, .prot = acc, .flags = young ? LKL_MM_PROJECT_F_YOUNG : 0, .address = va, .length = 4096, .physical_offset = off, .mm_id = mm->id };
+    int e;
+
+    pthread_mutex_lock(&mm->projection_lock);
+    e = lkl_mm_ops.project(mm->vp[target], &o, 1);
+    pthread_mutex_unlock(&mm->projection_lock);
+    return e;
+}
+static unsigned long long *pte_at(struct spmap *pm, unsigned long long va)
+{
+    unsigned long long *g = walk(pm, va & ~16383ull, 0);
+
+    return g ? &g[(va >> 12) & 3] : NULL;
+}
+static void test_accessed_bit(void)
+{
+    struct mproc pr[2];
+    struct mvm *vm[2];
+    struct lkl_vmproj *vp[2];
+    struct mm_model *mm = new_mm(43, 2, vm, pr, vp);
+    const unsigned long long A = 0x20ull, va = SV(60, 0), far = SV(60, 0) + (2ull << 20);
+    unsigned long long *p, *q, saved;
+    long inv;
+
+    /* fault-around (A4): a neighbour whose Linux entry is old is installed without the accessed bit, the faulting page (young) with it */
+    CHECK(mm_map_young(mm, 0, va, 30 * 4096ull, R, 0) == 0 && mm_map_young(mm, 0, va + 4096, 31 * 4096ull, R, 1) == 0);
+    p = pte_at(&vm[0]->pmap, va);
+    q = pte_at(&vm[0]->pmap, va + 4096);
+    CHECK(p && q && (*p & 1) && !(*p & A) && (*q & A));
+    CHECK(lkl_mm_ops.young(vp[0], 43, va, 4096) == 0);                                  /* untouched since it was mapped */
+    CHECK(lkl_mm_ops.young(vp[0], 43, va + 4096, 4096) == 1 && !(*q & A));                /* read and cleared */
+    CHECK(lkl_mm_ops.young(vp[0], 43, va + 4096, 4096) == 0);
+    /* the program touches the page: the CPU sets the bit in the native entry, the next scan sees it once */
+    *p |= A;
+    CHECK(lkl_mm_ops.young(vp[0], 43, va, 2 * 4096) == 1 && !(*p & A) && lkl_mm_ops.young(vp[0], 43, va, 2 * 4096) == 0);
+    /* an identical re-projection (same frame, same access) is left alone, whatever Linux's bit says: no rewrite, no invalidate, the CPU's mark survives */
+    *p |= A;
+    inv = n_inv4k + n_invpg + n_invrange;
+    saved = *p;
+    CHECK(mm_map_young(mm, 0, va, 30 * 4096ull, R, 0) == 0 && *p == saved && n_inv4k + n_invpg + n_invrange == inv);
+    CHECK(lkl_mm_ops.young(vp[0], 43, va, 4096) == 1);
+    CHECK(mm_map_young(mm, 0, va, 30 * 4096ull, R, 1) == 0 && !(*p & A));                /* Linux's own bit carries this one: the scan ORs both */
+    /* an access change of the same page keeps the mark the CPU made; another frame starts from Linux's bit */
+    *p |= A;
+    CHECK(mm_map_young(mm, 0, va, 30 * 4096ull, R | W, 0) == 0 && (*p & 2) && (*p & A));
+    CHECK(mm_map_young(mm, 0, va, 32 * 4096ull, R | W, 0) == 0 && (*p & 0x000ffffffffff000ull) == RAM_PA + 32 * 4096ull && !(*p & A));
+    /* processes sharing the mm have separate native tables: each projector reports and clears its own bit */
+    CHECK(mm_map_young(mm, 1, va, 32 * 4096ull, R, 0) == 0);
+    q = pte_at(&vm[1]->pmap, va);
+    CHECK(q && q != p && !(*q & A));
+    *q |= A;
+    CHECK(lkl_mm_ops.young(vp[0], 43, va, 4096) == 0 && lkl_mm_ops.young(vp[1], 43, va, 4096) == 1 && !(*q & A));
+    CHECK(lkl_mm_ops.young(vp[1], 44, va, 4096) == 0 && lkl_mm_ops.young(vp[1], 43, va + 1, 4096) == -22);   /* another mm's id; an unaligned range */
+    /* lock-free safety: an entry is followed only to a page of the reserve.  Model a walker that read a PDE just before its page table was freed: the page is back in Sony's pool (not
+     * ours), holding whatever Sony put there; the walk must not follow it, so nothing in it is touched */
+    CHECK(mm_map_young(mm, 0, far, 40 * 4096ull, R, 1) == 0);                            /* keeps the page directory alive */
+    {
+        unsigned long long *pde = pd_slot(&vm[0]->pmap, va, 0), old_pde = pde ? *pde : 0, pt_pa = old_pde & 0x000ffffffffff000ull, *pt;
+
+        CHECK(pde != NULL && pt_pa != 0 && ps5_ptres_page_owned(pt_pa));
+        CHECK(mm_revoke(mm, LKL_MM_PROJECT_UNMAP, va, 2 * 4096, 0) == 0 && *pde == 0 && !ps5_ptres_page_owned(pt_pa));
+        pt = m_dmap2(pt_pa);                                                               /* the model's DMAP: what the walker reads through */
+        pt[(va >> 12) & 0x1ff] = (RAM_PA + 50 * 4096ull) | 0x27ull;                     /* "Sony's" entry, accessed */
+        *pde = old_pde;                                                                    /* the stale pointer the racing walker holds */
+        CHECK(lkl_mm_ops.young(vp[0], 43, va, 4096) == 0 && pt[(va >> 12) & 0x1ff] == ((RAM_PA + 50 * 4096ull) | 0x27ull));
+        *pde = 0;
+        pt[(va >> 12) & 0x1ff] = 0;
+    }
+    CHECK(lkl_mm_ops.young(vp[0], 43, far, 4096) == 1 && lkl_mm_ops.young(vp[0], 43, 0, 1ull << 47) == 0);   /* the whole user half: nothing else is marked */
+    CHECK(VIOLATIONS() == 0);
+    CHECK(mm_release_all(mm) == 0);
+    CHECK(lkl_mm_ops.young(vp[0], 43, far, 4096) == 0);                                  /* released: nothing is read */
+    CHECK(lkl_mm_vmproj_destroy(vp[0]) == 0 && lkl_mm_vmproj_destroy(vp[1]) == 0);
+    free_vm(vm[0]);
+    free_vm(vm[1]);
     free(mm);
 }
 
@@ -2073,12 +2197,6 @@ static void bind_donation_model(void)
     CHECK(ps5_fw(PS5_FW_KABI_OFFSET_VM_PAGE_PHYS_ADDR) == 0x30ull);
 }
 
-static void *balloon_alloc_fail(unsigned long bytes)
-{
-    (void)bytes;
-    return NULL;
-}
-
 static void test_donation(void)
 {
     struct mvm *vm = new_vm();
@@ -2099,137 +2217,12 @@ static void test_donation(void)
     ps5_ram_stats_get(&st);
     CHECK(st.nruns == 0 && st.total == 0);
 
-    /* SDK allocation offsets follow the donor's authenticated extent order,
-     * not the numerical hardware PA. No record means no GPU offset lookup. */
+    /* SDK allocation offsets are validated at donation (16 KiB aligned, inside the 63-bit range); a second donation of the same SDK range is refused. */
     {
-        struct lkl_ram_frame frames[32];
-        unsigned long long sdk = 0, pa = 0;
-        unsigned long long off = 0, epoch = 0, prior = 0;
-
-        donor_4k(pm, DON_VA, DON_PA, 4, F_PLAIN);
-        DON(DON_VA, 4 * 16384);
-        CHECK(ps5_ram_donate(pm, x, 1, 0, &total) == 0);
-        {
-            void *(*saved_alloc)(unsigned long) = lkl_core_host_ops.mem_alloc;
-            lkl_core_host_ops.mem_alloc = balloon_alloc_fail;
-            CHECK(lkl_target_ram_take(4 * 16384, frames, 16) == 0); /* no GPU metadata: no bitmap allocation */
-            lkl_core_host_ops.mem_alloc = saved_alloc;
-        }
-        CHECK(!ps5_ram_balloon_available());
-        CHECK(ps5_ram_sdk_lookup(0, &sdk, &pa) == 22);
-        CHECK(ps5_ram_balloon_check(0, 1) == 95 &&
-              ps5_ram_balloon_page(0, 1) == 95 &&
-              ps5_ram_balloon_page(0, 0) == 95);
-        CHECK(ps5_ram_balloon_get(~0ull, &off, &epoch, &sdk, &pa) == 16);
-        CHECK(lkl_target_ram_give_back() == 0);
-        CHECK(ps5_ram_return() == 0);
-
-        DON(DON_VA, 4 * 16384);
-        x[0].sdk_valid = 1;
-        x[0].sdk_offset = 0x60000000;
-        CHECK(ps5_ram_donate(pm, x, 1, 0, &total) == 0);
-        {
-            void *(*saved_alloc)(unsigned long) = lkl_core_host_ops.mem_alloc;
-
-            lkl_core_host_ops.mem_alloc = balloon_alloc_fail;
-            CHECK(lkl_target_ram_take(4 * 16384, frames, 16) == -1);
-            lkl_core_host_ops.mem_alloc = saved_alloc;
-            CHECK(lkl_target_ram_have(4 * 16384));
-        }
-        CHECK(lkl_target_ram_take(4 * 16384, frames, 16) == 0);
-        CHECK(ps5_ram_balloon_available());
-        CHECK(ps5_ram_sdk_lookup(16384, &sdk, &pa) == 0 &&
-              sdk == 0x60004000 && pa == DON_PA + 16384);
-        frames[5].pa += 4096;
-        CHECK(ps5_ram_sdk_lookup(16384, &sdk, &pa) == 22); /* never trust an inconsistent 16 KiB run */
-        frames[5].pa -= 4096;
-        frames[4].pa += 1ull << 20;
-        CHECK(ps5_ram_sdk_lookup(16384, &sdk, &pa) == 22); /* never invent a PA→SDK inverse */
-        frames[4].pa -= 1ull << 20;
-        CHECK(ps5_ram_sdk_lookup(1, &sdk, &pa) == 22 &&
-              ps5_ram_sdk_lookup(4 * 16384, &sdk, &pa) == 22);
-        CHECK(ps5_ram_balloon_check(0, 1) == 0);
-        CHECK(ps5_ram_balloon_page(0, 1) == 0);
-        CHECK(ps5_ram_balloon_page(1, 1) == 0);
-        CHECK(ps5_ram_balloon_page(2, 1) == 0);
-        CHECK(ps5_ram_balloon_get(~0ull, &off, &epoch, &sdk, &pa) == 16);
-        CHECK(ps5_ram_balloon_page(3, 1) == 0);
-        CHECK(ps5_ram_balloon_get(~0ull, &off, &epoch, &sdk, &pa) == 0 &&
-              off == 0 && epoch != 0 && sdk == 0x60000000 && pa == DON_PA);
-        prior = epoch;
-        CHECK(ps5_ram_balloon_lent_count() == 1);
-        CHECK(ps5_ram_balloon_check(0, 0) == 16 &&
-              ps5_ram_balloon_page(0, 0) == 16);
-        CHECK(ps5_ram_balloon_get(0, &off, &epoch, &sdk, &pa) == 16);
-        CHECK(ps5_ram_balloon_put(0, prior + 1) == 22 &&
-              ps5_ram_return() == 16);
-        CHECK(ps5_ram_balloon_put(0, prior) == 0 &&
-              ps5_ram_balloon_put(0, prior) == 22);
-        CHECK(ps5_ram_balloon_lent_count() == 0);
-        CHECK(ps5_ram_balloon_page(0, 0) == 0);
-        CHECK(ps5_ram_balloon_get(0, &off, &epoch, &sdk, &pa) == 16);
-        CHECK(ps5_ram_balloon_page(0, 1) == 0);
-        CHECK(ps5_ram_balloon_page(0, 1) == 17);
-        CHECK(ps5_ram_balloon_get(0, &off, &epoch, &sdk, &pa) == 0 &&
-              epoch != prior && ps5_ram_balloon_put(0, prior) == 22);
-        CHECK(ps5_ram_balloon_put(0, epoch) == 0);
-        for (i = 4; i < 12; i++)
-            CHECK(ps5_ram_balloon_page(i, 1) == 0);
-        /* Oldest complete group first; a returned group goes back to the head of the queue (balloon_track.h). */
-        CHECK(ps5_ram_balloon_get(~0ull, &off, &epoch, &sdk, &pa) == 0 &&
-              off == 0 && sdk == 0x60000000);
-        prior = epoch;
-        CHECK(ps5_ram_balloon_get(~0ull, &off, &epoch, &sdk, &pa) == 0 &&
-              off == 16384 && sdk == 0x60004000);
-        CHECK(ps5_ram_balloon_lent_count() == 2);
-        CHECK(ps5_ram_balloon_floor() == 8);                  /* two groups on loan: a shrink may go down to their 8 pages */
-        CHECK(ps5_ram_balloon_put(0, prior) == 0 && ps5_ram_balloon_floor() == 4);
-        CHECK(ps5_ram_balloon_put(16384, epoch) == 0 &&
-              ps5_ram_balloon_floor() == 0);
-        CHECK(lkl_target_ram_give_back() == 0);
-        CHECK(ps5_ram_return() == 0);
-        CHECK(!ps5_ram_balloon_available());
-        /* Two independent allocations remain distinct even when guest offsets
-         * are adjacent; PA and SDK offset are never treated as equal. */
-        DON(DON_VA, 4 * 16384);
-        x[0].sdk_valid = 1;
-        x[0].sdk_offset = 0x60000000;
-        donor_4k(pm, DON_VA + (1ull << 36), DON_PA + (1ull << 20), 4, F_PLAIN);
-        x[1] = (struct ps5_ram_extent){
-            DON_VA + (1ull << 36), 4 * 16384, 0x70000000, 1
-        };
-        CHECK(ps5_ram_donate(pm, x, 2, PS5_RAM_F_KLEAVES, &total) == 0 &&
-              total == 8 * 16384);
-        CHECK(lkl_target_ram_take(8 * 16384, frames, 32) == 0);
-        CHECK(ps5_ram_sdk_lookup(4 * 16384, &sdk, &pa) == 0 &&
-              sdk == 0x70000000 && pa == DON_PA + (1ull << 20));
-        for (i = 0; i < 4; i++) {
-            CHECK(ps5_ram_balloon_page(i, 1) == 0);
-            CHECK(ps5_ram_balloon_page(i + 16, 1) == 0);
-        }
-        CHECK(ps5_ram_balloon_get(0, &off, &epoch, &sdk, &pa) == 0 &&
-              off == 0 && sdk == 0x60000000 && pa == frames[0].pa);
-        prior = epoch;
-        CHECK(ps5_ram_balloon_get(4 * 16384, &off, &epoch, &sdk, &pa) == 0 &&
-              off == 4 * 16384 && sdk == 0x70000000 && pa == frames[16].pa);
-        CHECK(ps5_ram_balloon_put(0, prior) == 0 &&
-              ps5_ram_balloon_put(4 * 16384, epoch) == 0);
-        /* a run never spans two donated runs: 8 consecutive ready groups, 4 + 4 in separate SDK allocations */
-        for (i = 4; i < 16; i++) {
-            CHECK(ps5_ram_balloon_page(i, 1) == 0);
-            CHECK(ps5_ram_balloon_page(i + 16, 1) == 0);
-        }
-        CHECK(ps5_ram_balloon_get_run(5, &off, &epoch, &sdk, &pa) == 16);
-        CHECK(ps5_ram_balloon_get_run(4, &off, &epoch, &sdk, &pa) == 0 && off == 0 && sdk == 0x60000000);
-        prior = epoch;
-        CHECK(ps5_ram_balloon_get_run(4, &off, &epoch, &sdk, &pa) == 0 && off == 4 * 16384 && sdk == 0x70000000 && pa == frames[16].pa);
-        CHECK(ps5_ram_balloon_put_run(0, 4, prior) == 0 && ps5_ram_balloon_put_run(4 * 16384, 4, epoch) == 0);
-        CHECK(lkl_target_ram_give_back() == 0);
-        CHECK(ps5_ram_return() == 0);
-
         DON(DON_VA, 4 * 16384);
         x[0].sdk_valid = 1;
         x[0].sdk_offset = 0x60000001;
+        donor_4k(pm, DON_VA, DON_PA, 4, F_PLAIN);
         CHECK(ps5_ram_donate(pm, x, 1, 0, &total) == 22);
         x[0].sdk_offset = (1ull << 63) - 16384;
         CHECK(ps5_ram_donate(pm, x, 1, 0, &total) == 22);
@@ -2900,7 +2893,7 @@ static void test_pgown_projection(void)
     /* 1. guest frames: frame 5 was handed out as a page-table page (owner 7), and the group of frames 4..7 maps it for the guest */
     run.pa = RAM_PA;
     run.bytes = RAM_BYTES;
-    lkl_pgown_arm(&run, 1);
+    lkl_pgown_arm(&run, 1, NULL);
     CHECK(lkl_pgown_armed());
     lkl_pgown_claim("take", RAM_PA, 5 * 4096ull, PGO_FREE, PGO_GUEST, 0, PGO_HERE);
     lkl_pgown_claim("ptget", RAM_PA + 5 * 4096ull, 4096, PGO_FREE, PGO_PT, 7, PGO_HERE);
@@ -2915,13 +2908,13 @@ static void test_pgown_projection(void)
     pgo_injected += 1;
     lkl_pgown_flush();
     CHECK(ring_has(cur, "kind=proj-map pa=0x100005000 new=frame_pa:") == 1);
-    CHECK(ring_has(cur, "want=guest found=pt old_owner=7 old_site=test_pgown_projection:") == 1);
+    CHECK(ring_has(cur, "want=guest|gpu found=pt old_owner=7 old_site=test_pgown_projection:") == 1);
     CHECK(mm_revoke(mm, LKL_MM_PROJECT_UNMAP, GV(0), 2 * 16384, 0) == 0);
     /* 2. a window whose pages lie inside donated memory (the object's pages are also somebody's RAM), and the same object imported twice */
     lkl_pgown_disarm();
     run.pa = WIN_PA;
     run.bytes = 65536;
-    lkl_pgown_arm(&run, 1);
+    lkl_pgown_arm(&run, 1, NULL);
     lkl_core_imports.fget = w_fget;
     lkl_core_imports.fdrop = w_fdrop;
     lkl_core_imports.shm_file_info = w_info;
@@ -2944,7 +2937,7 @@ static void test_pgown_projection(void)
     CHECK(pgo_viol() == v0 + 3);                                                /* three accessible pages, each a window page that is also a donated page */
     pgo_injected += 3;
     lkl_pgown_flush();
-    CHECK(ring_has(cur, "kind=proj-win-map pa=0x500004000 new=frame_pa:") == 1 && ring_has(cur, "owner=0 want=lent found=free") >= 1);
+    CHECK(ring_has(cur, "kind=proj-win-map pa=0x500004000 new=frame_pa:") == 1 && ring_has(cur, "owner=0 want=untracked found=free") >= 1);
     ring_count("", &cur);
     v0 = pgo_viol();
     CHECK(lkl_win_import_fd_at(7, wi.wbase + (24ull << 20), 12288, &wj) == 0);  /* the same shm object again: two Linux-visible windows over one memory (a different window address: an identical line is not repeated) */
@@ -2992,33 +2985,6 @@ static void test_ptpool(void)
     pool_setup(2000, 1500);
     *(unsigned long long *)(fake_text + 0x39afd90ull + 0x30) = 0x1000;                   /* a second node array we do not know: a lower bound */
     CHECK(ps5_ptpool_read(&p) == 0 && p.unsure == 1 && p.free == 1500);
-    /* the permanent domain-0 extension: a second array of kernel pages in front of the free list, counted by the walk, once per boot */
-    pool_setup(2000, 1500);
-    *(unsigned long long *)(fake_text + 0x39afd90ull + 0x30) = 0;
-    *(unsigned long long *)(fake_text + 0x39afd90ull + 0x48) = 0;
-    *(unsigned *)(fake_text + 0x39afd90ull + 0x54) = 0;
-    {
-        struct ps5_raw rr = { ra_alloc, st_unwire, ra_free, st_zero, st_qenter, st_qremove, st_sleep };
-        unsigned cap_ext;
-        int xe;
-
-        ps5_adapt_bind(&rr);                                     /* contiguous runs of descriptors that carry their PA */
-        xe = ps5_ptpool_extend0();
-
-        if (xe != 0)
-            fprintf(stderr, "ps5_ptpool_extend0 = %d\n", xe);
-        CHECK(xe == 0);
-        CHECK(ps5_ptpool_read(&p) == 0 && p.unsure == 0 && p.capacity > 2000 && p.free == 1500 + (p.capacity - 2000) && n_poollock == 0);
-        cap_ext = p.capacity;
-        CHECK(*(unsigned *)(fake_text + 0x39afd90ull + 0x54) == cap_ext - 2000 &&
-              *(unsigned long long *)(fake_text + 0x39afd90ull + 0x48) != 0);
-        CHECK(ps5_ptpool_extend0() == 0 && ps5_ptpool_read(&p) == 0 && p.capacity == cap_ext);   /* a second session adds nothing */
-        {
-            struct ps5_raw sr = { st_alloc, st_unwire, st_free, st_zero, st_qenter, st_qremove, st_sleep };
-
-            ps5_adapt_bind(&sr);                                 /* back to the allocator the rest of this fixture expects */
-        }
-    }
     *(unsigned long long *)(fake_text + 0x39afd90ull + 0x30) = 0;
     *(unsigned *)(fake_text + 0x39afd90ull + 0x54) = 0;
     pool_setup(0, 0);
@@ -3421,327 +3387,9 @@ static void test_kernel_views(void)
 static int test_bound_yes(void *proc) { return proc != NULL; }
 static int test_bound_no(void *proc) { (void)proc; return 0; }
 
-/* ---- direct-memory pools (LKL_CTL_DMEMPOOL): export, overlap with donations and other pools, refusals, references, release / drop ---------------------------------------------------------------------------------- */
-static int dpool_bound_flag;
-static int test_dpool_bound(void *proc) { return proc != NULL && dpool_bound_flag; }
-
-static void test_dmem_pool(void)
-{
-    struct mvm *vm = new_vm();
-    struct spmap *pm = &vm->pmap;
-    struct ps5_ram_extent x[1];
-    struct ps5_ram_stats st;
-    struct { char pad[8]; void *proc; char pad2[0x400]; } td;
-    struct mproc pr = { vm };
-    struct lkl_ctl_dmempool_args a;
-    const unsigned long long PPA = DON_PA + (64ull << 20), PVA = DON_VA + (32ull << 20);
-    unsigned long long h = 0, h2 = 0, pa = 0, bytes;
-    unsigned nruns = 0, pools, slots, i;
-    void *proc = &pr;
-    int e;
-
-    bind_arena(vm);
-    (void)ps5_ram_return();
-    ps5_dmem_drop_all();
-    ps5_ram_set_bound_check(test_dpool_bound);
-    memset(&td, 0, sizeof(td));
-    td.proc = &pr;
-
-    /* not the bound controller: refused before anything is walked */
-    dpool_bound_flag = 0;
-    donor_4k(pm, PVA, PPA, 64, F_PLAIN);                                                   /* 1 MiB of plain direct memory, one physical run */
-    e = ps5_dmem_export(pm, proc, PVA, 64 * 16384, &h, &nruns);
-    ps5_ram_stats_get(&st);
-    CHECK(e == 1 && h == 0 && st.last_refusal == PS5_RAM_WHY_NOT_CONTROLLER);
-    ps5_dmem_totals(&bytes, &pools, &slots);
-    CHECK(bytes == 0 && pools == 0 && slots == 0);
-    dpool_bound_flag = 1;
-
-    /* a plain 1 MiB range: one pool, one coalesced run, nothing mapped */
-    CHECK(v_nolock == 0 && pm->held == 0);
-    e = ps5_dmem_export(pm, proc, PVA, 64 * 16384, &h, &nruns);
-    CHECK(e == 0 && h != 0 && nruns == 1 && (h >> 32) == 0 && (h & 0xffff) == 1 && pm->held == 0 && v_recursive == 0);
-    ps5_dmem_totals(&bytes, &pools, &slots);
-    CHECK(bytes == (1ull << 20) && pools == 1 && slots == 0);
-    CHECK(lkl_target_dmem_pool_pa(h, 0, &pa) == 0 && pa == PPA);
-    CHECK(lkl_target_dmem_pool_pa(h, 0x5000, &pa) == 0 && pa == PPA + 0x5000);
-    CHECK(lkl_target_dmem_pool_pa(h, (1ull << 20) - 4096, &pa) == 0 && pa == PPA + (1ull << 20) - 4096);
-    CHECK(lkl_target_dmem_pool_pa(h, 1ull << 20, &pa) == 22 && lkl_target_dmem_pool_pa(h + 1, 0, &pa) == 2 && lkl_target_dmem_pool_pa(h ^ 0x10000, 0, &pa) == 2);   /* beyond the pool; wrong slot; stale generation */
-    {   /* the ledger (core/mm/pgown.h): two live windows over overlapping runs of ONE pool are the same direct memory handed to two owners; disjoint runs are not */
-        struct lkl_win_info wa, wb, wc;
-        const struct lkl_pgown_run tiny = { 0x300000000ull, 4096 };
-        unsigned long long cur = 0, v0;
-        const int was_armed = lkl_pgown_armed();
-
-        if (!was_armed)
-            lkl_pgown_arm(&tiny, 1);
-        CHECK(lkl_win_init() == 0 && lkl_pgown_armed());
-        v0 = pgo_viol();
-        ring_count("", &cur);
-        CHECK(lkl_win_import_pool_at(h, 0x4000, 0x7000000000ull, 0x8000, &wa) == 0);
-        CHECK(lkl_win_import_pool_at(h, 0x10000, 0x7100000000ull, 0x4000, &wc) == 0);              /* disjoint: silent */
-        CHECK(pgo_viol() == v0);
-        CHECK(lkl_win_import_pool_at(h, 0x8000, 0x7200000000ull, 0x8000, &wb) == 0);               /* [0x8000, 0x10000) overlaps [0x4000, 0xc000) by 0x4000 bytes: the import still succeeds */
-        CHECK(pgo_viol() == v0 + 1);
-        pgo_injected += 1;
-        lkl_pgown_flush();
-        CHECK(ring_has(cur, "kind=win-pool-run alias a=0x7200000000 b=0x7000000000 bytes=0x4000") == 1);
-        CHECK(lkl_win_release(wa.id) == 0 && lkl_win_release(wb.id) == 0 && lkl_win_release(wc.id) == 0);
-        if (!was_armed)
-            lkl_pgown_disarm();
-    }
-
-    /* overlaps: a donation over the pool's memory, a second pool over it, and a pool over a donation */
-    donor_4k(pm, DON_VA + (40ull << 20), PPA + 0x40000, 4, F_PLAIN);
-    x[0] = (struct ps5_ram_extent){ DON_VA + (40ull << 20), 4 * 16384, 0, 0 };
-    e = ps5_ram_donate(pm, x, 1, 0, NULL);
-    ps5_ram_stats_get(&st);
-    CHECK(e == 17 && st.last_refusal == PS5_RAM_WHY_OVERLAP && st.nruns == 0);
-    e = ps5_dmem_export(pm, proc, DON_VA + (40ull << 20), 4 * 16384, &h2, &nruns);
-    CHECK(e == 17 && h2 == 0);
-    donor_4k(pm, DON_VA + (48ull << 20), DON_PA + (200ull << 20), 8, F_PLAIN);
-    x[0] = (struct ps5_ram_extent){ DON_VA + (48ull << 20), 8 * 16384, 0, 0 };
-    CHECK(ps5_ram_donate(pm, x, 1, 0, NULL) == 0);
-    e = ps5_dmem_export(pm, proc, DON_VA + (48ull << 20), 8 * 16384, &h2, &nruns);
-    CHECK(e == 17 && h2 == 0);                                                             /* a donated run cannot also be a pool */
-    CHECK(ps5_ram_return() == 0);
-
-    {   /* balloon runs: consecutive lent groups are one contiguous direct range; a registered BO export of it is allowed and pins it, a plain donation or unlent groups are refused */
-        struct lkl_ram_frame frames[32];
-        const unsigned long long bva = DON_VA + (56ull << 20), bpa = DON_PA + (300ull << 20);
-        unsigned long long off = 0, epoch = 0, sdk = 0, rpa = 0, tot = 0, longest = 0, ready = 0, hb = 0;
-
-        donor_4k(pm, bva, bpa, 8, F_PLAIN);
-        x[0] = (struct ps5_ram_extent){ bva, 8 * 16384, 0x60000000, 1 };
-        CHECK(ps5_ram_donate(pm, x, 1, 0, &tot) == 0 && lkl_target_ram_take(8 * 16384, frames, 32) == 0);
-        a = (struct lkl_ctl_dmempool_args){ .size = sizeof(a), .cmd = LKL_DMEMPOOL_EXPORT_BO, .va = bva, .len = 4 * 16384 };
-        CHECK(lkl_target_dmempool_ctl(&td, &a) == 17 && !a.handle);                        /* guest memory, not lent: refused as before */
-        for (i = 0; i < 32; i++)
-            CHECK(ps5_ram_balloon_page(i, 1) == 0);
-        ps5_ram_balloon_runs(&longest, &ready);
-        CHECK(longest == 8 && ready == 8);
-        CHECK(lkl_target_dmempool_ctl(&td, &a) == 17 && !a.handle);                        /* inflated but still ready: refused */
-        CHECK(ps5_ram_balloon_get_run(9, &off, &epoch, &sdk, &rpa) == 16 && ps5_ram_balloon_get_run(0, &off, &epoch, &sdk, &rpa) == 22);
-        CHECK(ps5_ram_balloon_get_run(4, &off, &epoch, &sdk, &rpa) == 0 && off == 0 && sdk == 0x60000000 && rpa == bpa && epoch != 0);
-        ps5_ram_balloon_runs(&longest, &ready);
-        CHECK(longest == 4 && ready == 4);
-        CHECK(ps5_ram_balloon_lent_count() == 4);
-        a.cmd = LKL_DMEMPOOL_EXPORT_BO;
-        CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && a.handle != 0 && a.nruns == 1);     /* the run's mapping: the groups are pinned */
-        hb = a.handle;
-        CHECK(ps5_ram_balloon_put_run(0, 4, epoch) == 16 && ps5_ram_balloon_put(0, epoch) == 16);   /* EBUSY while the export lives */
-        a.va = bva + 2 * 16384; a.len = 2 * 16384;
-        CHECK(lkl_target_dmempool_ctl(&td, &a) == 17);                                     /* overlaps the registration */
-        a.va = bva + 4 * 16384; a.len = 2 * 16384;
-        CHECK(lkl_target_dmempool_ctl(&td, &a) == 17);                                     /* groups 4..5 are ready, not lent */
-        CHECK(ps5_dmem_release(proc, hb) == 0);
-        CHECK(ps5_ram_balloon_put_run(0, 4, epoch) == 0 && ps5_ram_balloon_lent_count() == 0);
-        CHECK(ps5_ram_balloon_get_run(4, &off, &epoch, &sdk, &rpa) == 0);
-        CHECK(ps5_ram_balloon_put_run(0, 4, epoch) == 0);
-        CHECK(lkl_target_ram_give_back() == 0);
-        CHECK(ps5_ram_return() == 0);
-    }
-
-    /* every walk refusal maps like the donation's and leaves the table as it was */
-#define EXPORT_REFUSED(va_, len_, err_, why_) do { \
-        e = ps5_dmem_export(pm, proc, (va_), (len_), &h2, &nruns); \
-        ps5_ram_stats_get(&st); \
-        ps5_dmem_totals(&bytes, &pools, &slots); \
-        CHECK(e == (err_) && h2 == 0 && st.last_refusal == (why_) && bytes == (1ull << 20) && pools == 1); \
-    } while (0)
-    EXPORT_REFUSED(DON_VA + (50ull << 20), 16384, 14, PS5_RAM_WHY_NOT_MAPPED);                // not mapped
-    donor_4k(pm, DON_VA + (51ull << 20), DON_PA + (300ull << 20), 4, F_PLAIN & ~2ull);
-    EXPORT_REFUSED(DON_VA + (51ull << 20), 4 * 16384, 22, PS5_RAM_WHY_NOT_PLAIN);          // read-only
-    donor_4k(pm, DON_VA + (52ull << 20), DON_PA + (300ull << 20), 4, F_PLAIN | (1ull << 3));
-    EXPORT_REFUSED(DON_VA + (52ull << 20), 4 * 16384, 95, PS5_RAM_WHY_CACHE);              // not write-back (PWT)
-    donor_4k(pm, DON_VA + (53ull << 20), 0x10000000ull, 4, F_PLAIN);
-    EXPORT_REFUSED(DON_VA + (53ull << 20), 4 * 16384, 1, PS5_RAM_WHY_KERNEL_RAM);          // the kernel's own allocator memory
-    donor_4k(pm, DON_VA + (54ull << 20), DON_PA + (301ull << 20), 4, F_PLAIN);
-    EXPORT_REFUSED(DON_VA + (54ull << 20) + 4096, 16384, 22, PS5_RAM_WHY_ARGS);            // unaligned va
-    EXPORT_REFUSED(DON_VA + (54ull << 20), 0, 22, PS5_RAM_WHY_ARGS);
-    EXPORT_REFUSED(DON_VA + (54ull << 20), 4096, 22, PS5_RAM_WHY_ARGS);                    // len not a 16 KiB multiple
-    EXPORT_REFUSED(0x00007ffffffff000ull, 1ull << 20, 22, PS5_RAM_WHY_ARGS);               // beyond the user range
-    EXPORT_REFUSED(DON_VA, (LKL_DMEMPOOL_MAX_BYTES + 16384), 22, PS5_RAM_WHY_ARGS);        // over the per-pool byte cap
-    CHECK(ps5_dmem_export(NULL, proc, DON_VA, 16384, &h2, &nruns) == 22 && ps5_dmem_export(pm, NULL, DON_VA, 16384, &h2, &nruns) == 22 && ps5_dmem_export(pm, proc, DON_VA, 16384, NULL, &nruns) == 22);
-    /* more than LKL_DMEMPOOL_MAX_RUNS runs: 65 groups with a physical gap after each (nothing coalesces) */
-    for (i = 0; i < LKL_DMEMPOOL_MAX_RUNS + 1; i++)
-        donor_4k(pm, DON_VA + (60ull << 20) + (unsigned long long)i * 16384, DON_PA + (400ull << 20) + (unsigned long long)i * 32768, 1, F_PLAIN);
-    EXPORT_REFUSED(DON_VA + (60ull << 20), (LKL_DMEMPOOL_MAX_RUNS + 1) * 16384ull, 27, PS5_RAM_WHY_FULL);
-    CHECK(ps5_dmem_export(pm, proc, DON_VA + (60ull << 20), LKL_DMEMPOOL_MAX_RUNS * 16384ull, &h2, &nruns) == 0 && nruns == LKL_DMEMPOOL_MAX_RUNS);   /* exactly the limit is fine */
-    CHECK(lkl_target_dmem_pool_pa(h2, 63 * 16384ull + 4096, &pa) == 0 && pa == DON_PA + (400ull << 20) + 63 * 32768ull + 4096);   /* the offset is the concatenation of the runs */
-    CHECK(ps5_dmem_release(proc, h2) == 0);
-
-    /* window references: the slice must be 16 KiB aligned and inside the pool; the pool must belong to the bound controller */
-    CHECK(lkl_target_dmem_pool_ref(h, 0x4000, 0x8000) == 0 && lkl_target_dmem_pool_ref(h, 0, (1ull << 20)) == 0);
-    ps5_dmem_totals(&bytes, &pools, &slots);
-    CHECK(slots == 2);
-    CHECK(lkl_target_dmem_pool_ref(h, 0x1000, 0x4000) == 22 && lkl_target_dmem_pool_ref(h, 0, (1ull << 20) + 4096) == 22 && lkl_target_dmem_pool_ref(h, (1ull << 20) + 16384, 4096) == 22
-          && lkl_target_dmem_pool_ref(h, 0x4000, 0) == 22 && lkl_target_dmem_pool_ref(h + 1, 0, 4096) == 2);
-    ps5_dmem_totals(&bytes, &pools, &slots);
-    CHECK(slots == 2);                                                                     /* refusals take no reference */
-    CHECK(ps5_dmem_release(proc, h) == 16);                                                /* EBUSY while a slot maps it */
-    dpool_bound_flag = 0;
-    CHECK(lkl_target_dmem_pool_ref(h, 0, 4096 * 4) == 1);                                  /* the controller is no longer bound: nothing new may map the memory */
-    CHECK(lkl_target_dmem_pool_pa(h, 0, &pa) == 0);                                        /* existing slots keep resolving until the drop */
-    dpool_bound_flag = 1;
-    lkl_target_dmem_pool_unref(h);
-    lkl_target_dmem_pool_unref(h);
-    lkl_target_dmem_pool_unref(h);                                                         /* an extra unref never underflows */
-    ps5_dmem_totals(&bytes, &pools, &slots);
-    CHECK(slots == 0);
-    CHECK(ps5_dmem_release(&td, h) == 1);                                                  /* another process: EPERM */
-    CHECK(ps5_dmem_release(proc, h + 1) == 2 && ps5_dmem_release(proc, 0) == 2);
-    CHECK(ps5_dmem_release(proc, h) == 0 && ps5_dmem_release(proc, h) == 2);               /* released once; the handle is stale now */
-    CHECK(lkl_target_dmem_pool_pa(h, 0, &pa) == 2);
-
-    /* a released pool's generation is not reused: the same slot gets a new handle */
-    CHECK(ps5_dmem_export(pm, proc, PVA, 64 * 16384, &h2, &nruns) == 0 && h2 != h && (h2 & 0xffff) == (h & 0xffff));
-    /* pools are limited in number; the ninth is refused with FBIG */
-    for (i = 0; i < LKL_DMEMPOOL_MAX_POOLS - 1; i++) {
-        unsigned long long hh;
-
-        donor_4k(pm, DON_VA + (80ull << 20) + (unsigned long long)i * 16384, DON_PA + (500ull << 20) + (unsigned long long)i * 16384, 1, F_PLAIN);
-        CHECK(ps5_dmem_export(pm, proc, DON_VA + (80ull << 20) + (unsigned long long)i * 16384, 16384, &hh, &nruns) == 0);
-    }
-    donor_4k(pm, DON_VA + (90ull << 20), DON_PA + (600ull << 20), 1, F_PLAIN);
-    e = ps5_dmem_export(pm, proc, DON_VA + (90ull << 20), 16384, &h, &nruns);
-    ps5_ram_stats_get(&st);
-    CHECK(e == 27 && h == 0 && st.last_refusal == PS5_RAM_WHY_POOLS_FULL);
-    ps5_dmem_totals(&bytes, &pools, &slots);
-    CHECK(pools == LKL_DMEMPOOL_MAX_POOLS);
-
-    /* HALT / exit: every pool is dropped (slots still referencing one stop resolving); the exit cleanup does it even when HALT failed */
-    CHECK(lkl_target_dmem_pool_ref(h2, 0, 16384) == 0);
-    ps5_dmem_drop_all();
-    ps5_dmem_totals(&bytes, &pools, &slots);
-    CHECK(bytes == 0 && pools == 0 && slots == 0 && lkl_target_dmem_pool_pa(h2, 0, &pa) == 2 && lkl_target_dmem_pool_ref(h2, 0, 16384) == 2);
-    CHECK(ps5_dmem_export(pm, proc, PVA, 64 * 16384, &h2, &nruns) == 0);
-    ps5_ram_exit_cleanup(16);
-    ps5_dmem_totals(&bytes, &pools, &slots);
-    CHECK(pools == 0 && lkl_target_dmem_pool_pa(h2, 0, &pa) == 2);
-    CHECK(ps5_dmem_export(pm, proc, PVA, 64 * 16384, &h2, &nruns) == 0);
-    lkl_target_ram_revoke();
-    ps5_dmem_totals(&bytes, &pools, &slots);
-    CHECK(pools == 0);
-
-    /* Independent BOs do not consume the eight legacy pool slots. Export in
-     * reverse PA order and free out of order. */
-    {
-        unsigned long long bo[9];
-        const unsigned long long va = DON_VA + (96ull << 20);
-        const unsigned long long phys = DON_PA + (512ull << 20);
-
-        a = (struct lkl_ctl_dmempool_args){ .size = sizeof(a), .cmd = LKL_DMEMPOOL_QUERY_BO };
-        CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && a.npools == 0 && a.pool_bytes == 0);
-        a.cmd = LKL_DMEMPOOL_EXPORT_BO;
-        a.len = 2 * 16384;
-        for (i = 0; i < 9; i++) {
-            a.va = va + (8 - i) * 2 * 16384;
-            donor_4k(pm, a.va, phys + (8 - i) * 2 * 16384, 2, F_PLAIN);
-            CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && a.handle != 0 && a.nruns == 1 && a.npools == i + 1);
-            bo[i] = a.handle;
-            CHECK(lkl_target_dmem_pool_ref(bo[i], 0, a.len) == 0);
-            CHECK(lkl_target_dmem_pool_pa(bo[i], 32767, &pa) == 0 && pa == phys + (8 - i) * 32768 + 32767);
-        }
-        CHECK(lkl_target_dmem_pool_ref(bo[0], 16384, 16384) == 22);
-        CHECK(lkl_target_dmem_pool_ref(bo[0], 0, 16384) == 22);
-        CHECK(ps5_dmem_release(proc, bo[4]) == 16);
-        a.cmd = LKL_DMEMPOOL_QUERY_BO;
-        CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && a.npools == 9 && a.nslots == 9 && a.pool_bytes == 9 * 32768);
-
-        a.cmd = LKL_DMEMPOOL_EXPORT_BO;
-        a.va = va;
-        CHECK(lkl_target_dmempool_ctl(&td, &a) == 17 && !a.handle);
-        CHECK(ps5_dmem_export(pm, proc, va, 32768, &h, &nruns) == 17 && !h);
-        a.va = va + (1 << 20);
-        donor_4k(pm, a.va, phys + (1 << 20), 1, F_PLAIN);
-        donor_4k(pm, a.va + 16384, phys + (2 << 20), 1, F_PLAIN);
-        CHECK(lkl_target_dmempool_ctl(&td, &a) == 27 && !a.handle);
-
-        lkl_target_dmem_pool_unref(bo[4]);
-        CHECK(ps5_dmem_release(proc, bo[4]) == 0);
-        a.va = va + 4 * 32768;
-        CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && a.handle != bo[4] && a.npools == 9 && a.nslots == 8);
-        CHECK(lkl_target_dmem_pool_pa(bo[4], 0, &pa) == 2);
-        h = a.handle;
-        ps5_dmem_drop_all();
-        CHECK(lkl_target_dmem_pool_pa(h, 0, &pa) == 2 && lkl_target_dmem_pool_pa(bo[0], 0, &pa) == 2);
-        a.cmd = LKL_DMEMPOOL_QUERY_BO;
-        CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && !a.npools && !a.nslots && !a.pool_bytes);
-    }
-
-    /* A direct BO whose guest-visible blob size is not a 16 KiB multiple: gpud registers the 16 KiB rounded allocation (PoE2: a 82743296 byte blob is a
-     * 82755584 byte BO) while the guest blob and its window slot are 4 KiB granular. The mapping must cover exactly the blob (never the whole
-     * registration's tail), must never pass the registration, and a span that does not belong to this registration stays refused. */
-    {
-        const unsigned long long blob = 82743296ull, bytes = (blob + 16383) & ~16383ull;
-        const unsigned long long va = DON_VA + (2ull << 30), phys = DON_PA + (4096ull << 20);
-        unsigned long long bo;
-
-        CHECK(blob % 4096 == 0 && blob % 16384 != 0 && bytes == 5051ull * 16384);
-        donor_4k(pm, va, phys, (unsigned)(bytes / 16384), F_PLAIN);
-        a = (struct lkl_ctl_dmempool_args){ .size = sizeof(a), .cmd = LKL_DMEMPOOL_EXPORT_BO, .va = va, .len = bytes };
-        CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && a.handle != 0 && a.nruns == 1);
-        bo = a.handle;
-        CHECK(lkl_target_dmem_pool_ref(bo, 0, blob) == 0);                                     /* the guest's blob size */
-        CHECK(lkl_target_dmem_pool_pa(bo, blob - 1, &pa) == 0 && pa == phys + blob - 1);
-        CHECK(lkl_target_dmem_pool_ref(bo, 0, bytes) == 0);                                    /* the registered size itself */
-        CHECK(lkl_target_dmem_pool_ref(bo, 0, bytes - 12288) == 0);                            /* any 4 KiB length that rounds up to the registration */
-        CHECK(lkl_target_dmem_pool_ref(bo, 0, bytes - 16384) == 22);                           /* belongs to a smaller registration */
-        CHECK(lkl_target_dmem_pool_ref(bo, 0, 16384) == 22 && lkl_target_dmem_pool_ref(bo, 0, bytes + 4096) == 22);
-        CHECK(lkl_target_dmem_pool_ref(bo, 16384, bytes - 16384) == 22 && lkl_target_dmem_pool_ref(bo, 0, 0) == 22);
-        a.cmd = LKL_DMEMPOOL_QUERY_BO;
-        CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && a.npools == 1 && a.nslots == 3 && a.pool_bytes == bytes);
-        lkl_target_dmem_pool_unref(bo);
-        lkl_target_dmem_pool_unref(bo);
-        lkl_target_dmem_pool_unref(bo);
-        CHECK(ps5_dmem_release(proc, bo) == 0);
-        a.cmd = LKL_DMEMPOOL_QUERY_BO;
-        CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && !a.npools && !a.nslots && !a.pool_bytes);
-    }
-
-    /* the ctl entry: in the caller's own pmap through the vmspace, the QUERY counters, RELEASE, refusal reporting */
-    memset(&a, 0, sizeof(a));
-    a.size = sizeof(a);
-    a.cmd = LKL_DMEMPOOL_EXPORT;
-    a.va = PVA;
-    a.len = 64 * 16384;
-    CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && a.handle != 0 && a.nruns == 1 && a.pool_bytes == (1ull << 20) && a.npools == 1 && a.nslots == 0);
-    h = a.handle;
-    a.cmd = LKL_DMEMPOOL_QUERY;
-    CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && a.pool_bytes == (1ull << 20) && a.npools == 1);
-    a.cmd = LKL_DMEMPOOL_EXPORT;
-    a.va = DON_VA + (50ull << 20);                                                          /* not mapped: the refusal reason is reported */
-    a.len = 16384;
-    CHECK(lkl_target_dmempool_ctl(&td, &a) == 14 && a.handle == 0 && a.why == PS5_RAM_WHY_NOT_MAPPED && a.why_va == DON_VA + (50ull << 20));
-    /* BUSY precondition: the pool exists, is the caller's, the range is a non-empty 16 KiB aligned range inside it (the slot count is the window's, added by ctl.c) */
-    a.cmd = LKL_DMEMPOOL_BUSY;
-    a.handle = h;
-    a.va = 0; a.len = 16384;
-    CHECK(lkl_target_dmempool_ctl(&td, &a) == 0);
-    a.va = 63 * 16384; a.len = 16384;
-    CHECK(lkl_target_dmempool_ctl(&td, &a) == 0);                                          /* the last 16 KiB */
-    a.va = 63 * 16384; a.len = 2 * 16384;
-    CHECK(lkl_target_dmempool_ctl(&td, &a) == 22);                                          /* beyond the pool */
-    a.va = 1; a.len = 16384;
-    CHECK(lkl_target_dmempool_ctl(&td, &a) == 22);                                          /* unaligned */
-    a.va = 0; a.len = 0;
-    CHECK(lkl_target_dmempool_ctl(&td, &a) == 22);                                          /* empty */
-    a.va = ~0ull & ~16383ull; a.len = 16384;
-    CHECK(lkl_target_dmempool_ctl(&td, &a) == 22);                                          /* wraps */
-    a.va = 0; a.len = 16384; a.handle = h + 1;
-    CHECK(lkl_target_dmempool_ctl(&td, &a) == 2);                                           /* stale handle */
-    a.handle = h;
-    a.cmd = LKL_DMEMPOOL_RELEASE;
-    a.handle = h;
-    CHECK(lkl_target_dmempool_ctl(&td, &a) == 0 && a.npools == 0 && a.pool_bytes == 0);
-    CHECK(lkl_target_dmempool_ctl(&td, &a) == 2);
-    ps5_ram_set_bound_check(test_bound_yes);
-    ps5_dmem_drop_all();
-}
-
-/* DMAP-WB: the DMAP of direct memory is 1 GiB PDPE leaves with PWT|PCD (UC, console g20).  RAM through the DMAP switches whole leaves to write-back for the guest's lifetime and restores them at
- * release / exit; runs that do not cover whole aligned GiB, and entries that are neither UC nor WB, are refused with nothing changed. */
+/* DMAP-WB: the DMAP of direct memory is 1 GiB PDPE leaves with PWT|PCD (UC, console g20).  RAM through the DMAP switches the guest's 2 MiB-rounded range to write-back with Sony's pmap_change_attr
+ * for the guest's lifetime (a partly covered GiB is demoted to 2 MiB leaves) and restores it at release / exit; entries that are neither UC nor WB, a run off a 2 MiB boundary and a page-table pool at its
+ * floor are refused with nothing changed. */
 static void test_dmap_wb(void)
 {
     struct mvm *vm = new_vm();
@@ -3758,7 +3406,7 @@ static void test_dmap_wb(void)
 
     bind_arena(vm);
     kmodel_reset(pm);
-    pool_setup(0, 0);
+    pool_setup(4096, 2048);                                                      /* domain 0 has pages above the floor: the write-back switch may split a GiB */
     ps5_ram_set_probe(NULL);
     memset(&td, 0, sizeof(td));
     td.proc = &pr;
@@ -3828,18 +3476,18 @@ static void test_dmap_wb(void)
     CHECK(ps5_ram_return() != 0);
     lkl_target_ram_revoke();
     CHECK(ps5_ram_return() == 0 && *slot_lvl(pm, dva, 1) == e0);
-    /* a run that does not cover a whole GiB (starts 16 MiB into a leaf) is refused, nothing touched */
+    /* a run that leaves no room for the page-table reserve is refused, nothing touched */
     fl0 = k_cache_flushes;
     a.ext[0].va = v + (16ull << 20);
     a.ext[0].len = G - (16ull << 20);
     CHECK(lkl_target_ram_ctl(&td, &a) == 0);
     CHECK(lkl_target_ram_direct(G - (16ull << 20), &kva) == -12 && *slot_lvl(pm, dva, 1) == e0 && k_cache_flushes == fl0);
     CHECK(ps5_ram_return() == 0);
-    /* a whole-GiB run that is bigger than BOOT's RAM only switches the GiB BOOT needs */
+    /* a run bigger than BOOT's RAM: what is left after the guest and its page tables becomes task stacks, inside the same switch */
     a.ext[0].va = v;
     a.ext[0].len = 2 * G;
     CHECK(lkl_target_ram_ctl(&td, &a) == 0);
-    CHECK(lkl_target_ram_direct(G - (96ull << 20), &kva) == 0 && *slot_lvl(pm, dva, 1) == (e0 & ~UC) && *slot_lvl(pm, dva + G, 1) == e1);
+    CHECK(lkl_target_ram_direct(G - (96ull << 20), &kva) == 0 && *slot_lvl(pm, dva, 1) == (e0 & ~UC) && *slot_lvl(pm, dva + G, 1) == (e1 & ~UC));
     {   /* the donation's slack after the guest's RAM (96 MiB = the reserve floor) became the private page-table reserve, inside the switched GiB */
         struct ps5_ptres_stats prs;
         unsigned char *rec9 = fake_text + 0x39afd90ull + (unsigned long long)PS5_PT_EXT_DOMAIN * 0x68;
@@ -3899,9 +3547,59 @@ static void test_dmap_wb(void)
     CHECK(lkl_target_ram_ctl(&td, &a) == 0 && lkl_target_ram_direct(2 * G - (96ull << 20), &kva) == 0 && k_cache_flushes == fl0);
     lkl_target_ram_revoke();
     CHECK(k_cache_flushes == fl0 && ps5_ram_return() == 0 && ps5_ram_audit() == 0);
+    {   /* a run that starts 16 MiB into a GiB: only its own 2 MiB leaves become write-back (the GiB is split, one pool page), the first 16 MiB keep their type exactly; the restore puts the range back */
+        const unsigned long long M2 = 2ull << 20;
+        long d0 = k_demotes;
+        struct ps5_ptpool pl0, pl1;
+
+        *slot_lvl(pm, dva, 1) = e0;
+        *slot_lvl(pm, dva + G, 1) = e1;
+        a.ext[0].va = v + (16ull << 20);
+        a.ext[0].len = G - (16ull << 20);
+        fl0 = k_cache_flushes;
+        CHECK(ps5_ptpool_read(&pl0) == 0);
+        CHECK(lkl_target_ram_ctl(&td, &a) == 0 && lkl_target_ram_direct(G - (112ull << 20), &kva) == 0 && kva == dva + (16ull << 20));
+        CHECK(ps5_ptpool_read(&pl1) == 0 && pl1.free == pl0.free - 1);
+        CHECK(k_demotes == d0 + 1 && (*slot_lvl(pm, dva, 1) & (1ull << 7)) == 0 && k_cache_flushes == fl0 + 1);
+        for (i = 0; i < 512; i++)
+            CHECK(*slot_lvl(pm, dva + i * M2, 2) == (i < 8 ? e0 + i * M2 : (e0 + i * M2) & ~UC));
+        lkl_target_ram_revoke();
+        for (i = 0; i < 512; i++)
+            CHECK(*slot_lvl(pm, dva + i * M2, 2) == e0 + i * M2);                                     /* back to uncached; the split stays (Sony never re-promotes) */
+        CHECK(k_cache_flushes == fl0 + 2 && ps5_ram_return() == 0 && ps5_ram_audit() == 0);
+        /* the pool at its floor: no split, nothing switched */
+        *slot_lvl(pm, dva, 1) = e0;
+        pool_setup(4096, PS5_PTPOOL_FLOOR);
+        fl0 = k_cache_flushes;
+        CHECK(lkl_target_ram_ctl(&td, &a) == 0 && lkl_target_ram_direct(G - (112ull << 20), &kva) == -1);
+        CHECK(*slot_lvl(pm, dva, 1) == e0 && k_demotes == d0 + 1 && k_cache_flushes == fl0 && ps5_ram_return() == 0);
+    }
     kmodel_reset(NULL);
     CHECK(VIOLATIONS() == 0);
     free_vm(vm);
+}
+
+/* LKL_RAM_MAP_ROOM (the GPU server asks before it maps guest pages): room = domain 0's pool keeps PS5_PTPOOL_FLOOR free pages after one table page per 2 MiB (+1); an unreadable pool is ENXIO. */
+static void test_map_room(void)
+{
+    struct lkl_ctl_ram_args a;
+    struct { char pad[8]; void *proc; char pad2[0x400]; } td;
+
+    memset(&td, 0, sizeof(td));
+    memset(&a, 0, sizeof(a));
+    a.size = sizeof(a);
+    a.cmd = LKL_RAM_MAP_ROOM;
+    pool_setup(4096, PS5_PTPOOL_FLOOR + 76);
+    a.donated = 64ull << 20;                                                     /* 32 + 1 pages */
+    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 1);
+    a.donated = 150ull << 20;                                                    /* 75 + 1: exactly the room */
+    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 1);
+    a.donated = 152ull << 20;                                                    /* 76 + 1: one page into the floor */
+    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 0);
+    pool_setup(4096, PS5_PTPOOL_FLOOR - 1);
+    a.donated = 2ull << 20;
+    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 0);
+    pool_setup(0, 0);
 }
 
 /* host_mem.c end to end with RAM = the DMAP: BOOT's reserve, shmem_init/mmap, Linux's vmalloc window as its own reservation, an alias in the window, release */
@@ -3909,7 +3607,7 @@ static void test_host_mem_dmap(void)
 {
     struct mvm *vm = new_vm();
     struct spmap *pm = &vm->pmap;
-    const unsigned long long v = 0x00006f0000000000ull, PA = 0x600000000ull, SZ = 16ull << 20, DON_SIZE = SZ + (96ull << 20), dva = DMAP_FAKE_BASE + PA;
+    const unsigned long long v = 0x00006f0000000000ull, PA = 0x600000000ull, SZ = 16ull << 20, DON_SIZE = SZ + (98ull << 20), dva = DMAP_FAKE_BASE + PA;   /* the guest, its page tables, 2 MiB for the ledger and the stacks */
     struct { char pad[8]; void *proc; char pad2[0x400]; } td;
     struct mproc pr = { vm };
     struct lkl_ctl_ram_args a;
@@ -3940,12 +3638,21 @@ static void test_host_mem_dmap(void)
     a.flags = LKL_RAM_F_DMAP;
     CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.nruns == 1);
     kv0 = kva_live;
+    lkl_pgown_disarm();                                                            /* an earlier fixture's ledger (it never gave its RAM back) */
     CHECK(lkl_host_ram_reserve(SZ) == 0);
-    CHECK(lkl_ram_nframes == SZ / 4096 && lkl_ram_frame[0].pa == PA && lkl_ram_frame[0].page == NULL && lkl_ram_frame[SZ / 4096 - 1].pa == PA + SZ - 4096);
-    CHECK(kva_live == kv0 + 1);                                                    /* only the vmalloc window was reserved (no RAM-sized KVA) */
+    CHECK(lkl_ram_nframes == SZ / 4096 && lkl_ram_frame == NULL && lkl_ram_linear_pa == PA && lkl_ram_frame_pa(0) == PA && lkl_ram_frame_pa(SZ / 4096 - 1) == PA + SZ - 4096);   /* one run: no frame table */
+    {   /* the page ledger is donated memory: the last 128 KiB of the write-back range (4 bytes per 4 KiB of the 114 MiB, 16 KiB pages), out of the task stacks, never the kernel heap */
+        unsigned long long spa = 0, sb = 0;
+        const unsigned long long led = 128ull << 10;
+
+        CHECK(lkl_pgown_armed() && lkl_pgown_class_of(PA + DON_SIZE - 4096) == PGO_META && lkl_pgown_class_of(PA + DON_SIZE - led) == PGO_META);
+        CHECK(lkl_pgown_class_of(PA + DON_SIZE - led - 4096) == PGO_FREE && lkl_pgown_class_of(PA) == PGO_GUEST);
+        CHECK(lkl_target_stack_region(&spa, &sb) && spa == PA + SZ + (96ull << 20) && spa + sb == PA + DON_SIZE - led);
+    }
+    CHECK(kva_live == kv0 + 2);                                                    /* the vmalloc window and the task stacks' window were reserved (no RAM-sized KVA) */
     lkl_core_host_ops.shmem_init(SZ);
     ram = lkl_core_host_ops.shmem_mmap((void *)0x50000000, 0, SZ, LKL_PROT_READ | LKL_PROT_WRITE);
-    CHECK((unsigned long long)(uintptr_t)ram == dva && kmodel.n == 0);             /* RAM is the DMAP address: nothing was mapped */
+    CHECK((unsigned long long)(uintptr_t)ram == dva);                               /* RAM is the DMAP address: nothing was mapped (no RAM-sized KVA above) */
     CHECK((unsigned long long)lkl_host_ram_base() == dva && lkl_host_ram_size() == SZ);   /* the guest-visible RAM range (devices validate ring/buffer addresses against it) is the DMAP range, not the vmalloc window */
     w = lkl_core_host_ops.vmalloc_base ? lkl_core_host_ops.vmalloc_base((unsigned long)(dva + SZ)) : 0;
     CHECK(w != 0 && (w & ((8ull << 20) - 1)) == 0 && (w < dva || w >= dva + SZ + (8ull << 20)));
@@ -4004,29 +3711,22 @@ static void test_host_mem_dmap(void)
      * no-op (console g20 D1-1g: host_obj_free on it faulted at HALT, `core: FAULT trap=c cr2=ffffffffffffffff`); the real release comes later from lkl_host_mem_release */
     lkl_core_host_ops.mem_free(ram);
     lkl_core_host_ops.mem_free(NULL);
-    CHECK(ram == (void *)(uintptr_t)dva && lkl_ram_frame != NULL);                  /* still alive after Linux's own halt-time free */
+    CHECK(ram == (void *)(uintptr_t)dva && lkl_ram_present());                      /* still alive after Linux's own halt-time free */
     {
-        unsigned long long off = 0, epoch = 0, sdk = 0, physical = 0;
-
-        for (i = 0; i < 4; i++)
-            CHECK(ps5_ram_balloon_page(i, 1) == 0);
-        CHECK(ps5_ram_balloon_get(~0ull, &off, &epoch, &sdk, &physical) == 0 &&
-              off == 0 && sdk == 0x50000000 && physical == PA);
-        CHECK(lkl_host_mem_release() == 16 && lkl_ram_frame != NULL &&
-              kva_live == kv0 + 1); /* lost gpud/queue cannot free lent RAM */
+        __atomic_store_n(&lkl_host_gpu_guest_bytes, 65536, __ATOMIC_RELEASE);    /* the GPU server may still map guest pages (gpud lost before it proved the release) */
+        CHECK(lkl_host_mem_release() == 16 && lkl_ram_present() && kva_live == kv0 + 2);
         ps5_ram_stats_get(&rs);
-        CHECK(rs.taken == SZ && ps5_ram_balloon_lent_count() == 1);
+        CHECK(rs.taken == SZ);
         ps5_kmap_stats_get(&ks1);
         CHECK(ks1.flush_calls == ks0.flush_calls);                                  /* the refused release changed nothing: the pending page is still pending */
-        CHECK(ps5_ram_balloon_get(~0ull, &off, &epoch, &sdk, &physical) == 16);
-        CHECK(ps5_ram_balloon_put(0, epoch) == 0);
+        __atomic_store_n(&lkl_host_gpu_guest_bytes, 0, __ATOMIC_RELEASE);        /* the server's proof */
         CHECK(lkl_host_mem_release() == 0);
         ps5_kmap_stats_get(&ks1);
         CHECK(ks1.flush_calls - ks0.flush_calls == 1 && ks1.flush_pages - ks0.flush_pages == 1);   /* the release invalidated it, before the frames and the KVA went back */
     }
     CHECK(kva_live == kv0);
     ps5_ram_stats_get(&rs);
-    CHECK(rs.taken == 0 && ps5_ram_return() == 0 && lkl_ram_frame == NULL);
+    CHECK(rs.taken == 0 && ps5_ram_return() == 0 && !lkl_ram_present() && lkl_ram_linear_pa == 0);
     /* the same donation WITHOUT the DMAP flag: the ordinary arena, window behind the RAM, vmalloc_base answers 0 (Linux's own formula) */
     for (i = 0; i < DON_SIZE; i += 16384)
         donor_4k(pm, v + i, PA + i, 1, F_PLAIN);
@@ -4039,7 +3739,7 @@ static void test_host_mem_dmap(void)
     memset(slot_lvl(pm, dva + (4ull << 20), 2), 0, 8);
     a.flags = LKL_RAM_F_DMAP;
     CHECK(lkl_target_ram_ctl(&td, &a) == 0);
-    CHECK(lkl_host_ram_reserve(SZ) != 0 && lkl_ram_frame == NULL && kva_live == kv0);
+    CHECK(lkl_host_ram_reserve(SZ) != 0 && !lkl_ram_present() && kva_live == kv0);
     ps5_ram_stats_get(&rs);
     CHECK(rs.taken == 0 && ps5_ram_return() == 0);
     /* BOOT does not consult Sony's page-table pool: a nearly empty pool refuses nothing */
@@ -4216,10 +3916,7 @@ static void test_ptres(void)
     memset(rec, 0, 0x68);
     *(unsigned long long *)(rec + 0x18) = 4;                                                      /* the unlocked mutex word the console survey showed */
     CHECK(!ps5_ptres_active() && ps5_ptres_free() == 0xffffffffu && !ps5_ptres_room(1));
-    /* policy: 1/64 of the guest, 64 MiB minimum, 1 GiB maximum, 16 KiB multiples */
-    CHECK(ps5_ptres_want(1ull << 30) == (96ull << 20) && ps5_ptres_want(4ull << 30) == (96ull << 20) && ps5_ptres_want(12ull << 30) == (192ull << 20) && ps5_ptres_want(1ull << 40) == (1ull << 30) && ps5_ptres_want(0) == (96ull << 20));   /* floor = page tables for 32 GiB of 4 KiB mappings */
-    CHECK(ps5_ptres_want(32ull << 30) == (512ull << 20) && (96ull << 20) / 4096 >= 16384 + 32 + 8);
-    CHECK(ps5_ptres_want((12ull << 30) + 4096) % 16384 == 0);
+    CHECK(PS5_PTRES_BYTES / 4096 >= 16384 + 32 + 8 && PS5_PTRES_BYTES % 16384 == 0);                 /* page tables for 32 GiB of 4 KiB mappings */
     /* layout: nodes first, 4 KiB aligned pages after, everything inside the run */
     CHECK(ps5_ptres_plan(PA + 4096, 64ull << 20, &plan) == 22 && ps5_ptres_plan(PA, (4ull << 20) - 16384, &plan) == 22 && ps5_ptres_plan(PA, 8ull << 20, NULL) == 22);
     CHECK(ps5_ptres_plan(PA, 64ull << 20, &plan) == 0 && plan.pages > 16000 && plan.pages_pa % 4096 == 0 && plan.nodes_pa == PA);
@@ -4380,7 +4077,7 @@ static void test_pgown_ledger(void)
     lkl_pgown_claim("take", runs[0].pa, 4096, PGO_FREE, PGO_GUEST, 0, PGO_HERE);          /* disarmed: nothing is recorded */
     lkl_pgown_expect("map", runs[0].pa, 4096, PGO_BIT(PGO_PT), 0, PGO_HERE);
     CHECK(pgo_viol() == v0 && !lkl_pgown_armed() && lkl_pgown_class_of(runs[0].pa) == PGO_CLASSES);
-    lkl_pgown_arm(runs, 2);
+    lkl_pgown_arm(runs, 2, NULL);
     lkl_pgown_stats_get(&s);
     CHECK(lkl_pgown_armed() && s.armed_pages == 512 && lkl_pgown_class_of(runs[0].pa) == PGO_FREE && lkl_pgown_class_of(runs[1].pa + 4096) == PGO_FREE && lkl_pgown_class_of(0x1000) == PGO_CLASSES);
     ring_count("", &cur);
@@ -4475,7 +4172,7 @@ static void test_pgown_ledger(void)
     {
         const struct lkl_pgown_run big = { PA, 4ull << 20 };
 
-        lkl_pgown_arm(&big, 1);
+        lkl_pgown_arm(&big, 1, NULL);
     }
     v0 = pgo_viol();
     CHECK(ps5_ptres_install(&plan) == 0);
@@ -4562,6 +4259,16 @@ static void test_leaf_projection(void)
     CHECK(leaf_pde(pm, LB) != 0 && hw_access(pm, LB + 0x1000) == (R | W) && hw_access(pm, LB + MB2 - 4096) == (R | W) && hw_pa(pm, LB + 0x5000) == PA0 + 0x5000 && PAGES(pm) == 512);
     lkl_mm_leaf_counts(c);
     CHECK(c[0] == c0[0] + 1 && VIOLATIONS() == 0);
+    {   /* the accessed bit of a leaf (memory-design 3.6.1): one bit for the whole window, installed only for a young Linux PMD, read and cleared through any page of it; the same leaf again is left alone */
+        unsigned long long *pde = pd_slot(pm, LB, 0), saved;
+        long inv = n_inv4k + n_invpg + n_invrange;
+
+        CHECK(pde != NULL && !(*pde & 0x20ull) && lkl_mm_ops.young(vp[0], 31, LB, MB2) == 0);
+        *pde |= 0x20ull;                                                                     /* the program touched some page of it */
+        saved = *pde;
+        CHECK(mm_map2m(mm, LB, 0, R | W) == 0 && *pde == saved && n_inv4k + n_invpg + n_invrange == inv);
+        CHECK(lkl_mm_ops.young(vp[0], 31, LB + 0x5000, 4096) == 1 && !(*pde & 0x20ull) && lkl_mm_ops.young(vp[0], 31, LB, MB2) == 0);
+    }
     /* replaced by another leaf (other frames, read-only): the old one goes whole */
     CHECK(mm_map2m(mm, LB, 512, R) == 0 && hw_pa(pm, LB) == PA0 + 512 * 4096ull && hw_access(pm, LB + 0x7000) == R && PAGES(pm) == 512 && VIOLATIONS() == 0);
     /* refusals: nothing installed */
@@ -4632,7 +4339,7 @@ static void test_leaf_projection(void)
 }
 
 
-/* The 12 GiB desktop step: 12 whole 1 GiB-aligned GiB donated with DMAP, BOOT 12096 MiB (= 12288 - 12288/64): the slack becomes the page-table reserve inside the same write-back switch of all 12 leaves. */
+/* The 12 GiB desktop step: 12 whole 1 GiB-aligned GiB donated with DMAP, BOOT 12096 MiB: the page-table reserve (96 MiB) and the task stacks (the rest) lie inside the same write-back switch of all 12 leaves. */
 static void test_dmap_12g(void)
 {
     struct mvm *vm = new_vm();
@@ -4650,7 +4357,7 @@ static void test_dmap_12g(void)
 
     bind_arena(vm);
     kmodel_reset(pm);
-    pool_setup(0, 0);
+    pool_setup(4096, 2048);                                                      /* domain 0 has pages above the floor: the write-back switch may split a GiB */
     ps5_ram_bind((unsigned long long)(unsigned long)fake_text), ps5_ptpool_bind((unsigned long long)(unsigned long)fake_text);
     ps5_ram_set_probe(NULL);
     memset(rec9, 0, 0x68);
@@ -4677,9 +4384,9 @@ static void test_dmap_12g(void)
     CHECK(k_cache_flushes == fl0 + 1 && ps5_ptres_active() == 1);
     ps5_ptres_stats_get(&prs);
     pa1 = *(unsigned long long *)(rec9 + 0x40);
-    CHECK(prs.pages > 45000 && prs.pages < 50000 && *(unsigned *)(rec9 + 0x50) == prs.pages);
+    CHECK(prs.pages > 24000 && prs.pages < 24600 && *(unsigned *)(rec9 + 0x50) == prs.pages);                /* 96 MiB whatever the RAM */
     CHECK(pa1 >= PA + boot && pa1 + (unsigned long long)prs.pages * 4096 <= PA + 12 * G);        /* after the guest's 12096 MiB, inside the donation */
-    CHECK(ps5_ptres_free() == prs.pages && ps5_ptres_room(40000) == 1);
+    CHECK(ps5_ptres_free() == prs.pages && ps5_ptres_room(20000) == 1);
     lkl_target_ram_revoke();                                                                    /* HALT: reserve emptied, every leaf back to UC */
     CHECK(ps5_ptres_active() == 0 && *(unsigned long long *)(rec9 + 0x20) == 0 && *(unsigned *)(rec9 + 0x50) == 0);
     for (i = 0; i < 12; i++)
@@ -4715,7 +4422,7 @@ static void test_boot_failure_cleanup_11g(void)
 
     bind_arena(vm);
     kmodel_reset(pm);
-    pool_setup(0, 0);
+    pool_setup(4096, 2048);                                                      /* domain 0 has pages above the floor: the write-back switch may split a GiB */
     ps5_ram_bind((unsigned long long)(unsigned long)fake_text), ps5_ptpool_bind((unsigned long long)(unsigned long)fake_text);
     ps5_ram_set_probe(NULL);
     memset(rec9, 0, 0x68);
@@ -4798,7 +4505,7 @@ static void baseline_reserve_install(void)
     const struct lkl_pgown_run runs[2] = { { RAM_PA, RAM_BYTES }, { 0x700000000ull, 4ull << 20 } };
 
     lkl_pgown_disarm();                                  /* the ledger over the fixture's frames and the reserve: every projector test from here on is checked against it (the run ends with no violation but the injected ones) */
-    lkl_pgown_arm(runs, 2);
+    lkl_pgown_arm(runs, 2, NULL);
     lkl_pgown_claim("fixture-frames", RAM_PA, RAM_BYTES, PGO_FREE, PGO_GUEST, 0, PGO_HERE);
 
     ps5_ram_bind((unsigned long long)(uintptr_t)fake_text);
@@ -5167,8 +4874,9 @@ static void test_ownpt_core(void)
         unsigned long long *p, *q, masks[] = { 0, 1, 0x7, 0x1f, 0x1ffull, 0x1fffull }, fanwant[PS5_FAN_BUCKETS] = { 2, 1, 1, 1, 1 }, fansum = 0, chgsum = 0;
         unsigned k, calls = 0;
         long inv, loc, vs;
-        unsigned char acc_r = PS5_ACC_R, acc_rw = PS5_ACC_R | PS5_ACC_W, acc_rx = PS5_ACC_R | PS5_ACC_X, acc_rwx = 7, acc_none = 0;
-        const unsigned char two_rw_ro[2] = { PS5_ACC_R | PS5_ACC_W, PS5_ACC_R }, two_ro_rw[2] = { PS5_ACC_R, PS5_ACC_R | PS5_ACC_W }, two_ro[2] = { PS5_ACC_R, PS5_ACC_R };
+        /* young installs (PS5_ACC_A): the accessed bit set, as the expected entries below have it */
+        unsigned char acc_r = PS5_ACC_R | PS5_ACC_A, acc_rw = PS5_ACC_R | PS5_ACC_W | PS5_ACC_A, acc_rx = PS5_ACC_R | PS5_ACC_X | PS5_ACC_A, acc_rwx = 7 | PS5_ACC_A, acc_none = 0;
+        const unsigned char two_rw_ro[2] = { PS5_ACC_R | PS5_ACC_W | PS5_ACC_A, PS5_ACC_R | PS5_ACC_A }, two_ro_rw[2] = { PS5_ACC_R | PS5_ACC_A, PS5_ACC_R | PS5_ACC_W | PS5_ACC_A }, two_ro[2] = { PS5_ACC_R | PS5_ACC_A, PS5_ACC_R | PS5_ACC_A };
         const unsigned long long two_pa[2] = { pa[0], pa[1] };
 
         local_cpu_pmap = NULL;
@@ -5182,9 +4890,9 @@ static void test_ownpt_core(void)
         inv = n_invrange;
         CHECK(ps5_own_set(&o, va, pa, &acc_r, 1) == 0);
         ps5_mm_stats(&s1);
-        CHECK(n_invrange == inv && *p == (pa[0] | 0x25ull | NXBIT));                                    /* D-only: written, no shootdown */
+        CHECK(n_invrange == inv && *p == (pa[0] | 0x65ull | NXBIT));                                    /* D-only: the same frame and access, left alone (the CPU's bits included), no shootdown */
         CHECK(s1.inval_kind[PS5_INVAL_MAP] == s0.inval_kind[PS5_INVAL_MAP] + 1 && s1.inval_kind[PS5_INVAL_SLOTS] == s0.inval_kind[PS5_INVAL_SLOTS]);
-        CHECK(s1.inval_skip[PS5_CHG_DONLY] == s0.inval_skip[PS5_CHG_DONLY] + 1 && s1.inval_skip[PS5_CHG_WIDEN] == s0.inval_skip[PS5_CHG_WIDEN] && s1.inval_local == s0.inval_local);
+        CHECK(s1.inval_skip[PS5_CHG_DONLY] == s0.inval_skip[PS5_CHG_DONLY] && s1.inval_skip[PS5_CHG_WIDEN] == s0.inval_skip[PS5_CHG_WIDEN] && s1.inval_local == s0.inval_local);
         CHECK(s1.inval_pages == s0.inval_pages + 1);                                                    /* pages = translations rewritten (the map); span = ranges handed to the kernel */
         CHECK(s1.inval_span >= s0.inval_span + 1 && s1.inval_max_span >= 1);
         /* same-frame widening (RO -> RW): no shootdown; this CPU drops its copy when the pmap is current here, another CPU's narrower copy stays and is legal */
@@ -5248,7 +4956,7 @@ static void test_ownpt_core(void)
         ps5_mm_stats(&s1);
         CHECK(s1.inval_skip[PS5_CHG_WIDEN] == s0.inval_skip[PS5_CHG_WIDEN] + 1 && *q == (pa[1] | 0x67ull | NXBIT));
         *p |= 0x40ull;                                                                                  /* slot 0: the CPU set Dirty on its read-only entry */
-        CHECK(ps5_own_set(&o, va, two_pa, two_ro_rw, 2) == 0 && n_invrange == inv);                     /* slot 0 D-only (counted once), slot 1 unchanged */
+        CHECK(ps5_own_set(&o, va, two_pa, two_ro_rw, 2) == 0 && n_invrange == inv);                     /* slot 0 D-only (left alone), slot 1 unchanged */
         CHECK(ps5_own_set(&o, va, two_pa, two_rw_ro, 2) == 0 && n_invrange == inv + 1);                 /* slot 0 widens, slot 1 narrows: shootdown */
         ps5_mm_stats(&s1);
         CHECK(s1.inval_chg_calls[PS5_CHG_NARROW] == s0.inval_chg_calls[PS5_CHG_NARROW] + 1);
@@ -5611,6 +5319,30 @@ static void test_rammap_budget(void)
         if (rm_win(&f, &a, LKL_RAMMAP_UNMAP, RM_WIN + (unsigned long long)c * LKL_RAMMAP_MAX_SEGS * 4096) != 0)
             bad++;
     CHECK(bad == 0 && a.mapped_bytes == 0 && a.nmaps == 0 && a.pt_pages == 2 && ps5_ptres_free() == free0 - 2);
+    {   /* physically contiguous 2 MiB-aligned guest frames at a 2 MiB-aligned address are 2 MiB leaves: 16 MiB + 8 KiB of a GPU buffer cost ONE page table (the 8 KiB tail), not nine */
+        const unsigned long long M2 = 2ull << 20, gpu[1][2] = { { M2, 8 * M2 + 8192 } }, odd[1][2] = { { 4096, M2 } }, va = RM_WIN + M2, va_odd = RM_WIN + 64 * M2, va_shift = RM_WIN + 128 * M2 + 4096;
+        const unsigned long long *p;
+
+        CHECK(rm_map(&f, &a, va, LKL_RAMMAP_F_WRITE, 1, gpu) == 0 && a.mapped_bytes == 8 * M2 + 8192 && a.pt_pages == 2 + 1 && ps5_ptres_free() == free0 - 3);
+        for (j = 0; j < 8; j++) {
+            p = o_entry(&f.vm->pmap, va + j * M2, 2);
+            CHECK(p != NULL && *p == ((RAM_PA + (j + 1) * M2) | 0x80ull | 0x67ull | NXBIT));       /* a leaf PDE: PS, V|RW|U|A|D, write-back, no exec */
+        }
+        p = o_entry(&f.vm->pmap, va + 8 * M2 + 4096, 1);
+        CHECK(p != NULL && *p == ((RAM_PA + 9 * M2 + 4096) | 0x67ull | NXBIT));
+        CHECK(rm_map(&f, &a, va + 2 * M2, 0, 1, odd) == 17 && a.mapped_bytes == 8 * M2 + 8192);          /* a leaf is there: all or nothing */
+        /* frames off a 2 MiB boundary, or an address congruent to nothing: 4 KiB PTEs as before */
+        CHECK(rm_map(&f, &a, va_odd, 0, 1, odd) == 0 && a.pt_pages == 3 + 1);
+        CHECK(rm_map(&f, &a, va_shift, 0, 1, gpu) == 0 && a.pt_pages == 4 + 9);                                     /* 4 KiB off: nine page tables */
+        p = o_entry(&f.vm->pmap, va_odd, 1);
+        CHECK(p != NULL && *p == ((RAM_PA + 4096) | 0x25ull | NXBIT));
+        CHECK(rm_win(&f, &a, LKL_RAMMAP_UNMAP, va) == 0 && rm_win(&f, &a, LKL_RAMMAP_UNMAP, va_odd) == 0 && rm_win(&f, &a, LKL_RAMMAP_UNMAP, va_shift) == 0);
+        CHECK(a.mapped_bytes == 0 && a.nmaps == 0 && a.pt_pages == 2 && ps5_ptres_free() == free0 - 2);
+        for (j = 0; j < 9; j++) {
+            p = o_entry(&f.vm->pmap, va + j * M2, 2);
+            CHECK(p != NULL && *p == 0);
+        }
+    }
     tlb4k_audit(&f.vm->pmap);
     rm_end(&f, 1);
     lkl_ram_frame = saved;
@@ -5915,6 +5647,7 @@ int main(int argc, char **argv)
         ps5_ram_set_bound_check(test_bound_yes);
         test_ptpool();
         test_dmap_wb();
+        test_map_room();
         test_ptres();
         test_dmap_12g();
         test_boot_failure_cleanup_11g();
@@ -5945,12 +5678,6 @@ int main(int argc, char **argv)
         CHECK(VIOLATIONS() == 0);
         goto finish;
     }
-    if (argc == 2 && strcmp(argv[1], "--dmem") == 0) {
-        bind_donation_model();
-        test_dmem_pool();
-        CHECK(VIOLATIONS() == 0);
-        goto finish;
-    }
     if (argc == 2 && (strcmp(argv[1], "--rammap-quiesce") == 0 || strcmp(argv[1], "--rammap") == 0)) {
         if (strcmp(argv[1], "--rammap") == 0)
             test_rammap_all();
@@ -5968,6 +5695,7 @@ int main(int argc, char **argv)
     /* Projection requires private PT backing; Sony supplies upper tables. */
     baseline_reserve_install();
     test_map_unmap_protect();
+    test_accessed_bit();
     test_vplock_stats();
     test_batched_invalidate();
     test_map_slots();
@@ -5981,7 +5709,6 @@ int main(int argc, char **argv)
     CHECK(ps5_ram_ptres_release() == 0);
     test_donation();
     test_ram_ctl();
-    test_dmem_pool();
     baseline_reserve_install();
     test_donated_projection();
     CHECK(ps5_ram_ptres_release() == 0);   /* donor-only RAM tests must not retain the projector reserve */
@@ -5997,6 +5724,7 @@ int main(int argc, char **argv)
     test_leaf_policy_and_arena_steps();
     test_kernel_views();
     test_dmap_wb();
+    test_map_room();
     test_ptres();
     test_pgown_ledger();
     baseline_reserve_install();

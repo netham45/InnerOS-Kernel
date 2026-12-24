@@ -77,6 +77,68 @@ bool lkl_ext_user_pte_clear(struct mm_struct *mm, unsigned long address,
 	return true;
 }
 
+/*
+ * Accessed bit (memory-design 3.6.1).  The program's loads and stores mark the NATIVE entry; Linux's software bit only records faults and system-call copies.  Linux's
+ * "test and clear young" (asm/pgtable-mmu-3level.h) therefore asks every projector of the mm to read and clear the native bit of the range too, and reports software OR
+ * native.  The core walks its tables without a lock that can sleep (the caller holds a PTE spinlock); nothing is queued, unmapped or flushed, and the uaccess generation
+ * is untouched: the translation did not change.  Each projector is pinned like a fault's (SMP: under RCU; detach waits for the pin), and EVERY projector is visited
+ * and cleared: processes sharing an mm have separate native tables.
+ */
+bool lkl_ext_user_native_young(struct mm_struct *mm, unsigned long address,
+	unsigned long length)
+{
+	struct lkl_ext_mm *context;
+	struct lkl_kernel_projector *projector;
+	bool young = false;
+
+	if (!lkl_ext_user_mm_managed(mm) || !lkl_kernel_projection_ops ||
+	    address >= LKL_EXT_USER_TASK_SIZE)
+		return false;
+	context = mm->context.ext_user;
+	address &= PAGE_MASK;
+	length = PAGE_ALIGN(min_t(unsigned long, address + length,
+				  LKL_EXT_USER_TASK_SIZE)) - address;
+#ifdef CONFIG_LKL_SMP
+	rcu_read_lock();
+	list_for_each_entry_rcu(projector, &context->projectors, link) {
+		atomic_inc(&projector->busy);
+		if (!READ_ONCE(projector->detached) &&
+		    lkl_kernel_projection_ops->young(projector->opaque, context->id,
+						     address, length) > 0)
+			young = true;
+		lkl_kernel_projector_unpin(projector);
+	}
+	rcu_read_unlock();
+#else
+	/* UP: the CPU lease is held and the core call never yields it, so no attach or detach can run while the list is walked. */
+	list_for_each_entry(projector, &context->projectors, link)
+		if (lkl_kernel_projection_ops->young(projector->opaque, context->id,
+						     address, length) > 0)
+			young = true;
+#endif
+	return young;
+}
+
+/*
+ * A present file page leaving the page table (zap of a private file mapping, reclaim): the native entry may still be there (its UNMAP is queued, not yet drained), and
+ * its accessed bit is the only record that the program used the page.  Fold it into the returned entry so zap_present_folio_ptes() marks the folio accessed like x86
+ * Linux would.  Anonymous pages are skipped: nothing reads their bit there.  A mapping already revoked (strict START, exit) has no native entry left: nothing to add.
+ */
+pte_t lkl_ext_user_ptep_get_and_clear(struct mm_struct *mm, unsigned long address,
+	pte_t *ptep)
+{
+	pte_t pte = ptep_get(ptep);
+
+	if (pte_get_bits(pte, _PAGE_PRESENT) && !pte_young(pte) &&
+	    lkl_ext_user_mm_managed(mm) && pfn_valid(pte_pfn(pte)) &&
+	    !folio_test_anon(page_folio(pte_page(pte))) &&
+	    lkl_ext_user_native_young(mm, address, PAGE_SIZE))
+		pte = pte_mkyoung(pte);
+	pte_clear(mm, address, ptep);
+	page_table_check_pte_clear(mm, pte);
+	return pte;
+}
+
 #ifdef CONFIG_LKL_EXT_USER_THP
 static u32 lkl_kernel_pmd_prot(pmd_t pmd)
 {
@@ -129,6 +191,21 @@ bool lkl_ext_user_pmd_clear(struct mm_struct *mm, unsigned long address,
 	pmd_t old)
 {
 	return lkl_ext_user_pmd_update(mm, address, old, __pmd(0));
+}
+
+/* A PMD leaf: the native side holds either one 2 MiB leaf or up to 512 4 KiB entries for it; both are read and cleared over the whole 2 MiB. */
+int lkl_ext_user_pmdp_test_and_clear_young(struct vm_area_struct *vma,
+	unsigned long address, pmd_t *pmdp)
+{
+	pmd_t pmd = READ_ONCE(*pmdp);
+	int young = pmd_young(pmd);
+
+	if (young)
+		WRITE_ONCE(*pmdp, pmd_mkold(pmd));	/* no hook: the translation did not change */
+	if ((pmd_val(pmd) & _PAGE_PRESENT) && pmd_leaf(pmd) &&
+	    lkl_ext_user_native_young(vma->vm_mm, address & PMD_MASK, PMD_SIZE))
+		young = 1;
+	return young;
 }
 #endif
 

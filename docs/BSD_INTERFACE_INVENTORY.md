@@ -848,7 +848,6 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
   - `core/bridge/window.c:869` caller in lkl_win_obj_resize: `(void)KI->kern_close(td, fd);`
   - `core/dev/dev_blk_file.c:188` caller in file_close: `(void)DK(kern_close)(dev_curthread(), c->kfd);`
   - `core/dev/dev_blk_file.c:219` reader in lkl_dev_blk_add_file: `ki->kern_close == NULL || ki->fget == NULL || ki->finstall == NULL || ki->fdrop == NULL ||`
-  - `core/dev/dev_gpu.c:3342` caller in do_teardown: `(void)DK(kern_close)(td, g->virgl_wait_kq);`
   - `core/dev/dev_gpu.c:3347` caller in do_teardown: `(void)DK(kern_close)(td, g->kq);`
   - `core/dev/dev_gpu.c:3352` caller in do_teardown: `(void)DK(kern_close)(td, g->dir_fd);`
   - `core/dev/dev_gpu.c:3357` caller in do_teardown: `(void)DK(kern_close)(td, g->wl_dir_fd);`
@@ -1604,7 +1603,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: LKL host callback / worker, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/host/host.c:152` reader in imports_ok: `ki->kva_alloc && ki->kva_free && ki->pmap_qenter && ki->pmap_qremove;`
-  - `core/host/host_mem.c:374` caller in ram_alloc: `resv_raw = HK(kva_alloc)(resv_size + DONATED_KVA_ALIGN);`
+  - `core/host/host_mem.c:374` caller in ram_alloc: `resv_raw = HK(kva_alloc)(resv_size + RAM_KVA_ALIGN);`
   - `core/host/host_mem.c:386` caller in ram_alloc: `resv_base = HK(kva_alloc)(resv_size);`
   - `core/host/host_stack.c:133` caller in stack_create: `p->kva = HK(kva_alloc)(npages * PAGE_SZ + GUARD_SZ);`
   - `core/include/lkl_kimports.h:427` reader in lkl_kimports_first_missing: `LKL_KIMPORTS_REQUIRED(LKI_CHECK_)`
@@ -1627,7 +1626,7 @@ Native loader cdev/ioctl check: no cdev creation or d_ioctl handler in native lo
 - Context: LKL host callback / worker, native loader (not the portable blob).
 - Source call/access/provider sites:
   - `core/host/host.c:152` reader in imports_ok: `ki->kva_alloc && ki->kva_free && ki->pmap_qenter && ki->pmap_qremove;`
-  - `core/host/host_mem.c:545` caller in lkl_host_mem_release: `HK(kva_free)(resv_raw, resv_size + DONATED_KVA_ALIGN);`
+  - `core/host/host_mem.c:545` caller in lkl_host_mem_release: `HK(kva_free)(resv_raw, resv_size + RAM_KVA_ALIGN);`
   - `core/host/host_mem.c:551` caller in lkl_host_mem_release: `HK(kva_free)(resv_base, resv_size);`
   - `core/host/host_stack.c:103` caller in stack_destroy: `HK(kva_free)(p->kva, p->npages * PAGE_SZ + GUARD_SZ);`
   - `core/host/host_stack.c:139` caller in stack_create: `HK(kva_free)(p->kva, npages * PAGE_SZ + GUARD_SZ); /* the page-table pool is near its floor: no new thread stack (ENOMEM), never a panic */`

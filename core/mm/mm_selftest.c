@@ -112,7 +112,7 @@ cmd_begin(struct lkl_ctl_test_mm_args *a)
         return 0;
     OPS->shmem_init(8ul << 20);
     base = OPS->shmem_mmap((void *)0x50000000, 0, 8ul << 20, LKL_PROT_READ | LKL_PROT_WRITE);
-    CHECK(base != NULL && lkl_ram_frame != NULL && lkl_ram_nframes >= 2048);
+    CHECK(base != NULL && lkl_ram_present() && lkl_ram_nframes >= 2048);
     if (base == NULL) {
         lkl_host_mem_release();
         (void)lkl_host_fini();

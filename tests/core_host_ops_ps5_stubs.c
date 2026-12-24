@@ -15,19 +15,25 @@ void *lkl_target_mem_move(void *dest, const void *src, unsigned long n) { return
 void *lkl_target_mem_set(void *s, int c, unsigned long n) { return memset(s, c, n); }
 int stub_donated;
 int lkl_target_ram_have(unsigned long bytes) { (void)bytes; return stub_donated; }
-int lkl_target_ram_take(unsigned long bytes, struct lkl_ram_frame *f, unsigned long nframes)
+void lkl_target_ram_frames(struct lkl_ram_frame *f, unsigned long nframes)
 {
     unsigned long i;
 
-    (void)bytes;
-    if (!stub_donated)
-        return -1;
     for (i = 0; i < nframes; i++) {
         f[i].pa = i * 4096ull;
         f[i].page = 0;
     }
+}
+int lkl_target_ram_take(unsigned long bytes, struct lkl_ram_frame *f, unsigned long nframes)
+{
+    (void)bytes;
+    if (!stub_donated)
+        return -1;
+    if (f != NULL)
+        lkl_target_ram_frames(f, nframes);
     return 0;
 }
+unsigned long long lkl_target_ram_base(void) { return 0; }
 int lkl_target_ram_map(unsigned long long kva, unsigned long long off, unsigned long long bytes) { (void)kva; (void)off; (void)bytes; return -1; }
 void lkl_target_ram_unmap(unsigned long long kva, unsigned long long bytes) { (void)kva; (void)bytes; }
 int lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva) { (void)bytes; (void)kva; return 1; }

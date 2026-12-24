@@ -215,6 +215,9 @@ struct lkl_ext_user_lifecycle {
 #define LKL_EXT_USER_PROJECT_FILE_MISALIGNED	(1U << 5)
 #define LKL_EXT_USER_PROJECT_EXEC_CONTENT	(1U << 6)
 #define LKL_EXT_USER_PROJECT_CONTENT_PRESERVED	(1U << 7)
+/* MAP / MAP2M: Linux's entry is young.  The native entry starts with its accessed bit set only then, so re-projecting a page nobody touched (fault-around) does not
+ * make it look used; a native entry that already maps the same frame with the same access is left as it is. */
+#define LKL_EXT_USER_PROJECT_YOUNG		(1U << 8)
 
 enum lkl_ext_user_projection_kind {
 	LKL_EXT_USER_PROJECT_MAP = 1,
@@ -277,6 +280,9 @@ struct lkl_ext_user_projection_ops {
 	int (*project_checked)(void *opaque,
 			       const struct lkl_ext_user_projection *operations,
 			       u32 count, const u64 *seq, u64 expected);
+	/* Accessed bit: reads and clears the native accessed bit of every leaf entry in [address, address + length) of this projector.  1 = one of them was set,
+	 * 0 = none (or nothing mapped), < 0 = bad arguments.  Called under a PTE lock (it never sleeps and takes no lock that can sleep) by a pinned projector. */
+	int (*young)(void *opaque, u64 mm_id, u64 address, u64 length);
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
 	/* Append-only diagnostic ABI: size must cover this optional operation. */
 	u32 size;
@@ -298,14 +304,15 @@ LKL_PROJECTION_OPS_ABI_ASSERT(attach, 0);
 LKL_PROJECTION_OPS_ABI_ASSERT(project, 1);
 LKL_PROJECTION_OPS_ABI_ASSERT(release, 2);
 LKL_PROJECTION_OPS_ABI_ASSERT(project_checked, 3);
+LKL_PROJECTION_OPS_ABI_ASSERT(young, 4);
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
-_Static_assert(offsetof(struct lkl_ext_user_projection_ops, audit_next) == 40,
+_Static_assert(offsetof(struct lkl_ext_user_projection_ops, audit_next) == 48,
 	       "audit callback offset");
-_Static_assert(sizeof(struct lkl_ext_user_projection_ops) == 56,
+_Static_assert(sizeof(struct lkl_ext_user_projection_ops) == 64,
 	       "audit projection callback table size");
 #else
 _Static_assert(sizeof(struct lkl_ext_user_projection_ops) ==
-	       4 * sizeof(void (*)(void)), "kernel projection callback table size");
+	       5 * sizeof(void (*)(void)), "kernel projection callback table size");
 #endif
 #undef LKL_PROJECTION_OPS_ABI_ASSERT
 

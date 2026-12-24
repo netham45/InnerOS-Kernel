@@ -94,7 +94,7 @@ static void km_add(unsigned long long *a, int *n, unsigned long long v)
     if (km_find(a, *n, v) < 0 && *n < KM_MAX)
         a[(*n)++] = v;
 }
-int lkl_target_kmap_frames(unsigned long long kva, const struct lkl_ram_frame *f, unsigned long n)
+int lkl_target_kmap_frames(unsigned long long kva, unsigned long first, unsigned long n)
 {
     unsigned long i;
 
@@ -102,7 +102,7 @@ int lkl_target_kmap_frames(unsigned long long kva, const struct lkl_ram_frame *f
     for (i = 0; i < n; i++) {
         if (km_find(km_pend, km_pend_n, kva + i * 4096) >= 0)
             km_map_pending++;
-        if (mmap((void *)(uintptr_t)(kva + i * 4096), 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, memfd, (off_t)f[i].pa) == MAP_FAILED) {
+        if (mmap((void *)(uintptr_t)(kva + i * 4096), 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, memfd, (off_t)lkl_ram_frame_pa(first + i)) == MAP_FAILED) {
             pthread_mutex_unlock(&km_mu);
             return -1;
         }

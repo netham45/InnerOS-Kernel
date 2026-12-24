@@ -50,6 +50,7 @@ struct pgo_rec {
 
 static struct {
     unsigned *led;                  /* NULL = disarmed */
+    int led_heap;                   /* the ledger is the kernel heap's (freed at disarm), not memory of the caller's */
     unsigned long long pages;
     unsigned nruns;
     struct pgo_run run[PGO_MAX_RUNS];
@@ -65,7 +66,7 @@ static struct {
     const char *recent_what[PGO_RECENT];
 } G;
 
-static const char *const class_name[PGO_CLASSES + 1] = { "free", "guest", "reserve", "meta", "pt", "lent", "untracked" };
+static const char *const class_name[PGO_CLASSES + 1] = { "free", "guest", "reserve", "meta", "pt", "gpu", "untracked" };
 
 #define ADD(f, n) __atomic_fetch_add(&G.st.f, (n), __ATOMIC_RELAXED)
 
@@ -144,14 +145,24 @@ record(const char *what, const char *func, int line, unsigned long long pa, unsi
     __atomic_store_n(&r->state, 2u, __ATOMIC_RELEASE);
 }
 
+unsigned long long
+lkl_pgown_bytes(const struct lkl_pgown_run *runs, unsigned n)
+{
+    unsigned long long pages = 0;
+
+    for (unsigned i = 0; runs != 0 && i < n; i++)
+        pages += runs[i].bytes / PGO_PAGE;
+    return pages * sizeof(unsigned);
+}
+
 void
-lkl_pgown_arm(const struct lkl_pgown_run *runs, unsigned n)
+lkl_pgown_arm(const struct lkl_pgown_run *runs, unsigned n, void *mem)
 {
     unsigned long long pages = 0;
     unsigned i;
     unsigned *led;
 
-    if (led_get() != 0 || runs == 0 || n == 0 || n > PGO_MAX_RUNS || lkl_core_host_ops.mem_alloc == 0)
+    if (led_get() != 0 || runs == 0 || n == 0 || n > PGO_MAX_RUNS || (mem == 0 && lkl_core_host_ops.mem_alloc == 0))
         return;
     for (i = 0; i < n; i++) {
         if (runs[i].bytes == 0 || (runs[i].pa & (PGO_PAGE - 1)) != 0 || (runs[i].bytes & (PGO_PAGE - 1)) != 0 || runs[i].bytes / PGO_PAGE > 0x40000000ull)
@@ -163,9 +174,10 @@ lkl_pgown_arm(const struct lkl_pgown_run *runs, unsigned n)
     }
     if (pages > 0x20000000ull)
         return;
-    led = lkl_core_host_ops.mem_alloc((unsigned long)(pages * sizeof(unsigned)));
+    led = mem != 0 ? (unsigned *)mem : lkl_core_host_ops.mem_alloc((unsigned long)(pages * sizeof(unsigned)));
     if (led == 0)
         return;
+    G.led_heap = mem == 0;
     for (unsigned long long p = 0; p < pages; p++)
         led[p] = W_MAKE(PGO_FREE, 0, 0);
     G.nruns = n;
@@ -179,7 +191,7 @@ lkl_pgown_disarm(void)
 {
     unsigned *led = __atomic_exchange_n(&G.led, (unsigned *)0, __ATOMIC_ACQ_REL);
 
-    if (led != 0 && lkl_core_host_ops.mem_free != 0)
+    if (led != 0 && G.led_heap && lkl_core_host_ops.mem_free != 0)
         lkl_core_host_ops.mem_free(led);
     G.nruns = 0;
     G.pages = 0;

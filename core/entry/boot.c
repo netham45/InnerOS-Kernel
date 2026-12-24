@@ -22,11 +22,7 @@
 #include "lkl_dev.h"
 #include "lkl_rawhid.h"
 #if LKL_TARGET_RAM_DONATION
-#include "lkl_balloon.h"
 #include "ps5_ram.h"
-#endif
-#if LKL_CORE_TEST
-#include "lkl_balloon.h"
 #endif
 #include "lkl_fault.h"
 #include "lkl_mm.h"
@@ -60,61 +56,6 @@ extern long lkl_test_k1_shutdown_mounts(void);
 #endif
 extern int lkl_set_initrd(const void *data, unsigned long size);
 extern int lkl_module_meta_install(void *unused);
-#if LKL_TARGET_RAM_DONATION
-static int balloon_owner_check(void *ctx, lkl_u64 frame, int inflate)
-{
-    (void)ctx;
-    return ps5_ram_balloon_check(frame, inflate);
-}
-static int balloon_owner_page(void *ctx, lkl_u64 frame, int inflate)
-{
-    (void)ctx;
-    return ps5_ram_balloon_page(frame, inflate);
-}
-static int balloon_owner_get(void *ctx, lkl_u64 requested, lkl_u64 *off,
-                             lkl_u64 *epoch, lkl_u64 *sdk, lkl_u64 *pa)
-{
-    (void)ctx;
-    return ps5_ram_balloon_get(requested, off, epoch, sdk, pa);
-}
-static int balloon_owner_put(void *ctx, lkl_u64 off, lkl_u64 epoch)
-{
-    (void)ctx;
-    return ps5_ram_balloon_put(off, epoch);
-}
-static int balloon_owner_bound(void *ctx, void *td)
-{
-    (void)ctx;
-    return ps5_ram_balloon_bound(td);
-}
-static lkl_u64 balloon_owner_floor(void *ctx)
-{
-    (void)ctx;
-    return ps5_ram_balloon_floor();
-}
-static int balloon_owner_get_run(void *ctx, lkl_u64 groups, lkl_u64 *off, lkl_u64 *epoch, lkl_u64 *sdk, lkl_u64 *pa)
-{
-    (void)ctx;
-    return ps5_ram_balloon_get_run(groups, off, epoch, sdk, pa);
-}
-static int balloon_owner_put_run(void *ctx, lkl_u64 off, lkl_u64 groups, lkl_u64 epoch)
-{
-    (void)ctx;
-    return ps5_ram_balloon_put_run(off, groups, epoch);
-}
-static void balloon_owner_runs(void *ctx, lkl_u64 *longest, lkl_u64 *ready)
-{
-    (void)ctx;
-    ps5_ram_balloon_runs(longest, ready);
-}
-static const struct lkl_balloon_owner ps5_balloon_owner = {
-    .check = balloon_owner_check, .page = balloon_owner_page,
-    .get = balloon_owner_get, .put = balloon_owner_put,
-    .bound = balloon_owner_bound, .floor = balloon_owner_floor,
-    .get_run = balloon_owner_get_run, .put_run = balloon_owner_put_run, .runs = balloon_owner_runs,
-};
-#endif
-
 #define INIT_MAX_ARGS   32
 #define INIT_ARG_BYTES  4096
 #define INIT_ENV_BYTES  8192
@@ -721,24 +662,6 @@ static int teardown_once(lkl_u32 timeout_ms)
         }
         lki->pause_sbt("lklbridge", SBT_10MS, 0, 0);
     }
-#if LKL_TARGET_RAM_DONATION
-    if (lkl_ld32(&lkl_keep.host_up)) {
-        ps5_ram_balloon_quiesce_begin();
-        if (ps5_ram_balloon_lent_count() != 0) {
-            TEARDOWN_BUSY("gpu-balloon", ps5_ram_balloon_lent_count(), 0);
-            return LKL_EBUSY; /* gpud retires/unmaps and PUTs before device shutdown */
-        }
-    }
-#elif LKL_CORE_TEST
-    if (lkl_ld32(&lkl_keep.host_up)) {
-        const lkl_u32 lent = lkl_dev_balloon_test_quiesce();
-
-        if (lent != 0) {
-            TEARDOWN_BUSY("gpu-balloon", lent, 0);
-            return LKL_EBUSY;     /* the test controller PUTs before device shutdown, as gpud does */
-        }
-    }
-#endif
     /* A device finalizer can join a worker stuck in a native/Sony wait.
      * Leave both its thread and backing objects intact across a timeout. */
     if (lkl_ld32(&lkl_keep.dev_up)) {
@@ -768,6 +691,11 @@ static int teardown_once(lkl_u32 timeout_ms)
         }
         /* The detached worker completed; a later BOOT must start a new finalizer. */
         __atomic_store_n(&dev_worker_started, 0, __ATOMIC_RELEASE);
+    }
+    /* The GPU server may still map guest pages (docs/PS5_GPU_GUEST_MEMORY.md): the device teardown asked it to release every one; until its record is empty the guest's RAM is not released. */
+    if (__atomic_load_n(&lkl_host_gpu_guest_bytes, __ATOMIC_ACQUIRE) != 0) {
+        TEARDOWN_BUSY("gpu-guest-pages", (lkl_u32)(__atomic_load_n(&lkl_host_gpu_guest_bytes, __ATOMIC_ACQUIRE) >> 14), 0);
+        return LKL_EBUSY;
     }
     if (lkl_console_fini() != 0) {      /* host memory: must go before the host layer is released; EBUSY = a ring user is still inside */
         TEARDOWN_BUSY("console", 0, 0);
@@ -1466,28 +1394,20 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     n += put_u64(cmdline + n, bargs.ram_bytes / 1024);
     cmdline[n++] = 'K'; cmdline[n++] = ' ';
     {
-        /* A guest that lends memory to the GPU (virtio-balloon) lends whole 2 MiB blocks of a movable zone, as large as the most the balloon may hold (dev_balloon.c
-         * BALLOON_MAX_PCT_STARVED): everything else in that zone can be moved, so a block can still be made after hours of use.  The kernel's own memory cannot live in
-         * that zone, so at least 1 GiB stays outside it: in the pf276 SotTR session a 2.8 GiB guest peaked at 265 MiB of slab, kernel stacks, page tables, vmalloc and
-         * per-CPU memory, and about 0.4 GiB of everything off the LRU lists. */
-        int lends = 0;
-#if LKL_TARGET_RAM_DONATION
-        lends = ps5_ram_balloon_available();
-#elif LKL_CORE_TEST
-        static const char opt[] = "lkl_balloon_test=";
-        unsigned k;
+        /* GPU buffers are guest pages the guest kernel allocates from a movable zone (docs/PS5_GPU_GUEST_MEMORY.md), so whole 2 MiB blocks can still be made after hours of use.  The zone IS the
+         * guest's GPU total, T - min(2560 MiB, T/2): the floor is kept for programs and for the kernel's own memory, which cannot live in the zone, so at least 1 GiB always stays outside (in the pf276
+         * SotTR session a 2.8 GiB guest peaked at 265 MiB of slab, kernel stacks, page tables, vmalloc and per-CPU memory).  This is the only place it is computed: the guest driver takes the movable
+         * zone's size as its GPU total. */
+        const lkl_u64 t = bargs.ram_bytes, floor = t / 2 < (2560ull << 20) ? t / 2 : (2560ull << 20);
+        const lkl_u64 gpu = t - floor, outside = t > (1ull << 30) ? t - (1ull << 30) : 0;
+        const lkl_u64 movable = gpu < outside ? gpu : outside;
 
-        for (k = 0; ucmd[k] && !lends; k++)
-            lends = (k == 0 || ucmd[k - 1] == ' ' || ucmd[k - 1] == '\t') && lkl_equal(ucmd + k, opt, sizeof(opt) - 1);
-#endif
-        if (lends) {
+        if (movable != 0) {
             static const char mc[] = "movablecore=";
 
             lkl_copy(cmdline + n, mc, sizeof(mc) - 1);
             n += sizeof(mc) - 1;
-            const lkl_u64 most = bargs.ram_bytes / 5 * 3, outside = bargs.ram_bytes > (1ull << 30) ? bargs.ram_bytes - (1ull << 30) : 0;
-
-            n += put_u64(cmdline + n, (most < outside ? most : outside) / 1024);
+            n += put_u64(cmdline + n, movable / 1024);
             cmdline[n++] = 'K'; cmdline[n++] = ' ';
         }
     }
@@ -1625,42 +1545,6 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
             goto early_teardown;
     }
     /* After the disks: rootfs.c finds disk N at virtio-mmio.N (vd<a+N>). */
-#if LKL_TARGET_RAM_DONATION
-    /* Only retained donated RAM has authenticated SDK allocation offsets.
-     * The device binds stock Linux; gpud's GET lends 16 KiB groups. */
-    {
-        struct ps5_ram_stats ram_stats;
-        ps5_ram_stats_get(&ram_stats);
-        if (ram_stats.taken == (lkl_u64)lkl_ram_nframes * 4096u &&
-            ps5_ram_balloon_available()) {
-            e = lkl_dev_balloon_add(&ps5_balloon_owner, lkl_ram_nframes, (int *)0);
-            if (e)
-                goto early_teardown;
-        }
-    }
-#elif LKL_CORE_TEST
-    /* Test blobs without donated RAM (the FreeBSD VM tier): `lkl_balloon_test=1` (or `=nofloor`: no deflate floor) on the BOOT command line adds the balloon over plain
-     * guest RAM (core/dev/dev_balloon.c test owner).  Linux ignores the unknown option. */
-    {
-        static const char opt[] = "lkl_balloon_test=";
-        unsigned k;
-
-        for (k = 0; ucmd[k]; k++) {
-            if ((k == 0 || ucmd[k - 1] == ' ' || ucmd[k - 1] == '\t') && lkl_equal(ucmd + k, opt, sizeof(opt) - 1)) {
-                const char *v = ucmd + k + sizeof(opt) - 1;
-                const int no_floor = lkl_equal(v, "nofloor", 7);
-                const char end = no_floor ? v[7] : (v[0] == '1' ? v[1] : 'x');
-
-                if (end == 0 || end == ' ' || end == '\t') {
-                    e = lkl_dev_balloon_add_test(lkl_ram_nframes, no_floor, (int *)0);
-                    if (e)
-                        goto early_teardown;
-                    break;
-                }
-            }
-        }
-    }
-#endif
     if (bargs.gpu_name[0] != 0) {
         struct lkl_gpu_cfg gcfg;
         unsigned k;
@@ -2110,26 +1994,6 @@ int lkl_core_halt(void *td, lkl_u32 timeout_ms)
     lkl_u64 start_ns = lkl_core_host_ops.time ? lkl_core_host_ops.time() : 0;
     int e, linux_halt;
 
-    /* A loan out is refused BEFORE the state changes: the controller (gpud: retire, unmap, PUT) retries HALT afterwards.  A refusal after the CAS would leave the core
-     * HALTING, which no later HALT continues. */
-#if LKL_TARGET_RAM_DONATION
-    if (lkl_ld32(&lkl_keep.host_up) && lkl_ld32(&lkl_keep.state) == LKL_STATE_RUNNING) {
-        ps5_ram_balloon_quiesce_begin();
-        if (ps5_ram_balloon_lent_count() != 0) {
-            TEARDOWN_BUSY("gpu-balloon", ps5_ram_balloon_lent_count(), 0);
-            return LKL_EBUSY;
-        }
-    }
-#elif LKL_CORE_TEST
-    if (lkl_ld32(&lkl_keep.host_up) && lkl_ld32(&lkl_keep.state) == LKL_STATE_RUNNING) {
-        const lkl_u32 lent = lkl_dev_balloon_test_quiesce();
-
-        if (lent != 0) {
-            TEARDOWN_BUSY("gpu-balloon", lent, 0);
-            return LKL_EBUSY;
-        }
-    }
-#endif
     if (!lkl_state_cas(LKL_STATE_RUNNING, LKL_STATE_HALTING))
         return LKL_EBUSY;
     lkl_core_ctl_lease_arm(0);          /* the hooks point into this blob: gone before Linux is stopped */

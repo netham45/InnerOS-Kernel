@@ -47,7 +47,7 @@ assert 'PS5_HWDIAG_MTRR_VAR 8u' in (ROOT / 'core/target/ps5/ps5_hwdiag.h').read_
 stage = (ROOT / 'core/target/ps5/ps5_stage.c').read_text()
 assert 'ps5_hwdiag_report("init");' in stage
 ram = (ROOT / 'core/target/ps5/ps5_ram.c').read_text()
-for fn, steps in (('dmap_wb_switch', ('begin', 'stored', 'tlb', 'flushed')), ('dmap_wb_restore', ('begin', 'stored', 'tlb', 'flushed'))):
+for fn, steps in (('dmap_wb_switch', ('begin', 'flushed')), ('dmap_wb_restore', ('begin', 'flushed'))):
     body = ram[ram.index(f'static {"int" if fn.endswith("switch") else "void"} {fn}('):]
     body = body[:body.index('\n}\n')]
     op = 'dmap-switch' if fn.endswith('switch') else 'dmap-restore'

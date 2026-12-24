@@ -288,6 +288,8 @@ int main(void)
  * the plain (page allocator) path of host_mem.c runs.  The kva precheck admits everything (the plain KVA window is the only one). */
 int lkl_target_ram_have(unsigned long bytes) { (void)bytes; return 0; }
 int lkl_target_ram_take(unsigned long bytes, struct lkl_ram_frame *f, unsigned long nframes) { (void)bytes; (void)f; (void)nframes; return -1; }
+void lkl_target_ram_frames(struct lkl_ram_frame *f, unsigned long nframes) { (void)f; (void)nframes; }
+unsigned long long lkl_target_ram_base(void) { return 0; }
 int lkl_target_ram_map(unsigned long long kva, unsigned long long off, unsigned long long bytes) { (void)kva; (void)off; (void)bytes; return -1; }
 void lkl_target_ram_unmap(unsigned long long kva, unsigned long long bytes) { (void)kva; (void)bytes; }
 void lkl_target_stats_line(void) {}
@@ -301,12 +303,12 @@ void lkl_target_ram_unmap_done(void) {}
 int lkl_target_ram_quiesce(void) { return 0; }
 void lkl_target_ram_quiesce_begin(void) {}
 /* LKL_TARGET_KMAP: the 4 KiB kernel aliases of the frames, mapped from the memfd like s_qenter does (the file offset of a frame is its pa) */
-int lkl_target_kmap_frames(unsigned long long kva, const struct lkl_ram_frame *f, unsigned long n)
+int lkl_target_kmap_frames(unsigned long long kva, unsigned long first, unsigned long n)
 {
     unsigned long i;
 
     for (i = 0; i < n; i++)
-        if (mmap((void *)(uintptr_t)(kva + i * 4096), 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, memfd, (off_t)f[i].pa) == MAP_FAILED)
+        if (mmap((void *)(uintptr_t)(kva + i * 4096), 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, memfd, (off_t)lkl_ram_frame_pa(first + i)) == MAP_FAILED)
             return -1;
     s_mapped_groups += (int)(n / 4);
     return 0;

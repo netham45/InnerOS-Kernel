@@ -13,6 +13,7 @@
  *            UNMAP  pmap_remove(va, va+len)
  *            PROTECT pmap_protect(va, va+len, prot)   (prot = what remains allowed)
  *   release  removes every native entry (terminal); destroy drops the vmspace reference
+ *   young    reads and clears the native accessed bit of [va, va+len) without a lock that can sleep (called under a Linux PTE lock)
  *
  * Native entries are always direct 4 KiB PTEs with exactly Linux's R/W/X; a
  * write mapping exists only if Linux sent WRITE (it does so only on a write fault
@@ -35,6 +36,8 @@
 #define LKL_MM_GRANULE_F_2M     (1ull << 32)    /* ORed into the granule reply of attach: this projector accepts MAP2M (Linux masks it off) */
 #define LKL_MM_E_LEAF_INELIGIBLE 31             /* EMLINK: MAP2M refused for a PHYSICAL reason (PA run not 2 MiB aligned/contiguous, not donated RAM, the window could not be cleared); nothing installed, resend as 4 KiB pages */
 
+#define LKL_MM_PROJECT_F_YOUNG  (1u << 8)       /* MAP / MAP2M flags: Linux's entry is young (LKL_EXT_USER_PROJECT_YOUNG); the native entry gets its accessed bit only then */
+
 #define LKL_MM_PROT_READ        1u      /* == LKL_EXT_USER_PROT_* == VM_PROT_READ/WRITE/EXECUTE */
 #define LKL_MM_PROT_WRITE       2u
 #define LKL_MM_PROT_EXEC        4u
@@ -56,13 +59,17 @@ struct lkl_mm_projection {
 };
 _Static_assert(sizeof(struct lkl_mm_projection) == 48, "mirror of struct lkl_ext_user_projection");
 
-/* ---- ops table registered with Linux (4 slots, mirrored by ext_user.h) ---- */
+/* ---- ops table registered with Linux (5 slots, mirrored by ext_user.h) ---- */
 struct lkl_mm_ops {
     int (*attach)(void *opaque, lkl_u64 mm_id, lkl_s32 pid, lkl_s32 tid, lkl_u64 *granule);
     int (*project)(void *opaque, const struct lkl_mm_projection *ops, lkl_u32 count);
     int (*release)(void *opaque, lkl_u64 mm_id);
     int (*project_checked)(void *opaque, const struct lkl_mm_projection *ops,
                            lkl_u32 count, const lkl_u64 *seq, lkl_u64 expected);
+    /* Accessed bit (memory-design 3.6.1): 1 when a native leaf entry of [address, address + length) had its accessed bit set (all of them are cleared), 0 when none had
+     * (or nothing is mapped, or the projector is not attached), -EINVAL for a bad range.  Linux calls it with a PTE spinlock held, on a projector it pinned: no vmproj lock,
+     * no sleep, no allocation, no invalidate (x86 Linux skips the flush too: a stale cached translation only delays the next mark). */
+    int (*young)(void *opaque, lkl_u64 mm_id, lkl_u64 address, lkl_u64 length);
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
     lkl_u32 size;
     int (*audit_next)(void *opaque, lkl_u64 start, lkl_u64 end,
@@ -71,6 +78,7 @@ struct lkl_mm_ops {
     int (*audit_frame)(lkl_u64 physical_offset, lkl_u64 *native_pa);
 #endif
 };
+_Static_assert(__builtin_offsetof(struct lkl_mm_ops, young) == 4 * sizeof(void *), "mirror of lkl_ext_user_projection_ops: young is slot 4");
 extern const struct lkl_mm_ops lkl_mm_ops;
 
 /* BOOT: register lkl_mm_ops with Linux (lkl_ext_user_register_projection_ops). */

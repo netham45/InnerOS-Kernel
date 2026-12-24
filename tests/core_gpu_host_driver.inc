@@ -309,6 +309,16 @@ _Static_assert(sizeof(struct vh) == 24, "vh");
 #define VC_SUBMIT 0x0207
 #define VC_MAP 0x0208
 #define VC_UNMAP 0x0209
+#define VC_SET_LIMITS 0x0f00
+#define VC_SIZE_3D 0x0f01
+#define VC_STORAGE_3D 0x0f02
+#define VC_POOL_GIVE 0x0f03
+#define VC_POOL_TAKE 0x0f04
+#define VC_BACKING_NONE 0x0f05
+#define VC_PROOFS 0x0f06
+#define VC_CTX_CLOSING 0x0f07
+#define VR_LKL_SIZE 0x1180
+#define VR_LKL_PROOFS 0x1181
 #define VR_OK 0x1100
 #define VR_DISPLAY 0x1101
 #define VR_CAPSET_INFO 0x1102
@@ -485,6 +495,96 @@ static u32 c_res(u32 type, u32 ctx, u32 res)
     return c_simple(type, ctx, res, 0);
 }
 
+/* ---- guest memory (docs/PS5_GPU_GUEST_MEMORY.md): what the guest kernel sends ---- */
+struct ment { u64 addr; u32 len, pad; } __attribute__((packed));
+struct c3d { struct vh h; u32 res, target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags, pad; } __attribute__((packed));
+
+static u32 c_set_limits(u64 heap, u64 gl)
+{
+    struct { struct vh h; u64 heap, gl; } c;
+
+    mkh(&c.h, VC_SET_LIMITS, 0, 0, 0, 0);
+    c.heap = heap;
+    c.gl = gl;
+    return vg_sync(&c, sizeof(c), NULL, 0, NULL, NULL);
+}
+static void c3d_init(struct c3d *c, u32 type, u32 res, u32 w, u32 h)
+{
+    memset(c, 0, sizeof(*c));
+    mkh(&c->h, type, 0, 0, 0, 0);
+    c->res = res; c->target = 2; c->format = 1; c->bind = 2; c->width = w; c->height = h; c->depth = 1; c->array_size = 1;
+}
+static u32 c_size_3d(u32 w, u32 h, u64 *bytes, u32 *align)
+{
+    struct c3d c;
+    struct vreq r;
+    u32 t;
+
+    c3d_init(&c, VC_SIZE_3D, 0, w, h);
+    t = vg_sync(&c, sizeof(c), NULL, 0, NULL, &r);
+    if (t == VR_LKL_SIZE) {
+        memcpy(bytes, r.resp + sizeof(struct vh), 8);
+        memcpy(align, r.resp + sizeof(struct vh) + 8, 4);
+    }
+    return t;
+}
+static u32 c_storage_3d(u32 res, u32 w, u32 h, const struct ment *e, u32 n)
+{
+    struct { struct c3d c; u32 nr, pad; } c;
+
+    c3d_init(&c.c, VC_STORAGE_3D, res, w, h);
+    c.nr = n;
+    c.pad = 0;
+    return vg_sync(&c, sizeof(c), e, n * (u32)sizeof(*e), NULL, NULL);
+}
+static u32 c_blob_pages(u32 ctx, u32 res, u32 flags, u64 blob_id, u64 size, const struct ment *e, u32 n, u32 *srv_id)
+{
+    struct { struct vh h; u32 res, mem, flags, nr; u64 blob_id, size; } c;
+    struct vreq r;
+    u32 t;
+
+    mkh(&c.h, VC_BLOB, 0, 0, ctx, 0);
+    c.res = res; c.mem = 2; c.flags = flags | (srv_id != NULL ? 0x80000000u : 0); c.nr = n; c.blob_id = blob_id; c.size = size;
+    t = vg_sync(&c, sizeof(c), e, n * (u32)sizeof(*e), NULL, &r);
+    if (t == VR_OK && srv_id != NULL)
+        memcpy(srv_id, r.resp + sizeof(struct vh), 4);
+    return t;
+}
+/* LKL_PROOFS: the ids proved since the last read (at most `max` copied); the count, or -1 when the answer is not VR_LKL_PROOFS. */
+static int c_proofs(u32 *ids, u32 max)
+{
+    struct vh c;
+    struct vreq r;
+    u32 n;
+
+    mkh(&c, VC_PROOFS, 0, 0, 0, 0);
+    if (vg_sync(&c, sizeof(c), NULL, 0, NULL, &r) != VR_LKL_PROOFS)
+        return -1;
+    memcpy(&n, r.resp + sizeof(struct vh), 4);
+    if (n > 64)
+        return -1;
+    memcpy(ids, r.resp + sizeof(struct vh) + 8, (n < max ? n : max) * 4u);
+    return (int)n;
+}
+static u32 c_backing_none(u32 res)
+{
+    struct { struct vh h; u32 res, pad; } c;
+
+    mkh(&c.h, VC_BACKING_NONE, 0, 0, 0, 0);
+    c.res = res;
+    c.pad = 0;
+    return vg_sync(&c, sizeof(c), NULL, 0, NULL, NULL);
+}
+static u32 c_pool(u32 type, u32 chunk, const struct ment *e, u32 n)
+{
+    struct { struct vh h; u32 chunk, nr; } c;
+
+    mkh(&c.h, type, 0, 0, 0, 0);
+    c.chunk = chunk;
+    c.nr = n;
+    return vg_sync(&c, sizeof(c), e, n * (u32)sizeof(*e), NULL, NULL);
+}
+
 static struct lkl_gpu_stats gs(void)
 {
     struct lkl_gpu_stats s;
@@ -618,7 +718,7 @@ static int pci_probe(void)
     CHECK(ttl != 0);
     CHECK(g_cap_common[3] && g_cap_common[0] == 0 && g_cap_common[1] == PCI_COMMON && g_cap_common[2] >= 56);
     CHECK(g_cap_isr[3] && g_cap_isr[0] == 0 && g_cap_isr[1] == PCI_ISR && g_cap_isr[2] >= 1);
-    CHECK(g_cap_dev[3] && g_cap_dev[0] == 0 && g_cap_dev[1] == PCI_DEVCFG && g_cap_dev[2] == 32);
+    CHECK(g_cap_dev[3] && g_cap_dev[0] == 0 && g_cap_dev[1] == PCI_DEVCFG && g_cap_dev[2] == 40);
     CHECK(g_cap_notify[3] && g_cap_notify[0] == 0 && g_cap_notify[1] == PCI_NOTIFY && g_notify_mult == 4 && notify_len >= 4 * 2);
     CHECK(g_shm_found && g_shm_off == 0 && g_shm_len > 0 && g_bar2_size >= g_shm_len && (g_bar2_size & (g_bar2_size - 1)) == 0);
     {
@@ -699,6 +799,8 @@ static int gpu_up(const struct gcfg *gc)
     if (err == 0) {
         CHECK(id == 0 && parse_pci() == 0);
         drv_init();
+        if ((gc->flags & LKL_GPU_F_VIRGL) != 0 && gc->server && c_set_limits(1ull << 30, 1ull << 30) != VR_OK)
+            err = -1;                                   /* the guest's probe (docs/PS5_GPU_GUEST_MEMORY.md, boot ordering): virgl exists only after SET_LIMITS, whose capset fetch runs the virgl gate */
     }
     return err;
 }
@@ -718,10 +820,15 @@ static void (*real_mem_free)(void *);
 static struct lkl_mutex *(*real_mutex_alloc)(int);
 static void (*real_mutex_free)(struct lkl_mutex *);
 static long g_dev_live;
+static unsigned long g_dev_alloc_max;            /* the largest single allocation of the dev layer since the test last cleared it */
 static int g_fail_wl_tx_alloc;
 static void *w_mem_alloc(unsigned long n)
 {
     void *p;
+    unsigned long m = __atomic_load_n(&g_dev_alloc_max, __ATOMIC_RELAXED);
+
+    while (n > m && !__atomic_compare_exchange_n(&g_dev_alloc_max, &m, n, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
 
     if (n == 4096u + 3u * sizeof(u32) + sizeof(int) &&
         __atomic_exchange_n(&g_fail_wl_tx_alloc, 0, __ATOMIC_SEQ_CST))
@@ -759,6 +866,8 @@ static void check_baseline(const char *what)
 
     (void)what;
     CHECK(__atomic_load_n(&gpu_job_leaks, __ATOMIC_SEQ_CST) == 0);          /* no request was ever recycled uncompleted */
+    CHECK(__atomic_load_n(&lkl_host_gpu_guest_bytes, __ATOMIC_SEQ_CST) == 0);   /* the device teardown got the server's proof for every guest page it was given */
+    __atomic_store_n(&lkl_host_gpu_guest_bytes, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gpu_job_leaks, 0, __ATOMIC_SEQ_CST);
     srv_stop();
     srv_kill_all();

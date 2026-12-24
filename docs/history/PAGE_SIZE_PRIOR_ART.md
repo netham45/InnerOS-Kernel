@@ -196,7 +196,7 @@ Our design, for reference (IMPLEMENTATION_PLAN.md §3; INTEGRATION_16K.md "Nativ
 - 16K leaks only into host-owned shared windows:
   - virtio-gpu blob mmap(MAP_SHARED|MAP_FIXED) (libkrun src/devices/src/virtio/gpu/virtio_gpu.rs resource_map_blob/resource_unmap_blob). It relies on 16K-multiple BOs, and Sergio López's blog reports a keymap blob misalignment bug fixed in sommelier.
   - virtio-fs DAX setupmapping/removemapping, safe by construction because Linux fs/fuse/dax.c uses 2 MiB chunks (FUSE_DAX_SHIFT 21).
-  - balloon MADV_DONTNEED on 64K-multiple ranges.
+  - virtio memory-reclaim MADV_DONTNEED on 64K-multiple ranges.
 
 ### Holes, splits, SMC, fork, ELF
 - **FEX on 16K:** unsupported. Single-4K munmap and mprotect EINVAL.

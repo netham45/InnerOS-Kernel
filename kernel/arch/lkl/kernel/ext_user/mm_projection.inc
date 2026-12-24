@@ -773,7 +773,7 @@ int lkl_ext_user_register_projection_ops(
 	const struct lkl_ext_user_projection_ops *ops)
 {
 	if (!ops || !ops->attach || !ops->project || !ops->release ||
-	    !ops->project_checked)
+	    !ops->project_checked || !ops->young)
 		return -EINVAL;
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
 	/* Legacy registration cannot establish the appended callback's size. */
@@ -790,7 +790,8 @@ int lkl_ext_user_register_projection_ops_audit(
 {
 	if (!ops || size != sizeof(*ops) || ops->size != size ||
 	    !ops->attach || !ops->project || !ops->release ||
-	    !ops->project_checked || !ops->audit_next || !ops->audit_frame)
+	    !ops->project_checked || !ops->young || !ops->audit_next ||
+	    !ops->audit_frame)
 		return -EINVAL;
 	if (lkl_kernel_projection_ops && lkl_kernel_projection_ops != ops)
 		return -EBUSY;

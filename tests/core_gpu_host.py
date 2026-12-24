@@ -13,7 +13,7 @@ HOST = os.path.join(ROOT, "core", "host")
 DEV = os.path.join(ROOT, "core", "dev")
 HOST_SRC = ["host.c", "host_wait.c", "host_mw.c", "host_sem.c", "host_mutex.c", "host_dead.c", "host_thread.c",
             "host_tls.c", "host_timer.c", "host_mem.c", "host_log.c", "host_str.c", "host_ops.c", "host_stack.c", "host_obj.c", "host_ft.c", "host_jmp.S"]
-DEV_SRC = ["dev_env.c", "dev_errno.c", "dev_iomem.c", "dev_virtio.c", "dev_vpci.c", "dev_balloon.c", "dev_blk.c", "dev_blk_file.c", "dev_net.c", "dev_net_nic.c", "dev_gpu.c", "dev_gpu_scanout.c", "dev_gpu_wl.c", "dev_gpu_vtest.c", "dev_input.c", "dev_rawhid.c", "dev_snd.c", "dev_snd_pa.c"]
+DEV_SRC = ["dev_env.c", "dev_errno.c", "dev_iomem.c", "dev_virtio.c", "dev_vpci.c", "dev_blk.c", "dev_blk_file.c", "dev_net.c", "dev_net_nic.c", "dev_gpu.c", "dev_gpu_scanout.c", "dev_gpu_wl.c", "dev_gpu_vtest.c", "dev_input.c", "dev_rawhid.c", "dev_snd.c", "dev_snd_pa.c"]
 
 
 def main():
@@ -24,7 +24,7 @@ def main():
     ap.add_argument("--blob-trace", action="store_true", help="build with LKL_GPU_BLOB_TRACE=1 (the refused-blob ring lines)")
     ap.add_argument("--region-stats", action="store_true", help="build with LKL_GPU_REGION_STATS=1 (the host-visible region occupancy ring lines)")
     ap.add_argument("--slow-job", action="store_true", help="build with LKL_GPU_SLOW_JOB=1 LKL_GPU_SLOW_JOB_MS=100 (the queued-job wait ring lines)")
-    ap.add_argument("--no-dmem", action="store_true", help="build with LKL_TARGET_DMEM_POOL=0 (the FreeBSD value: no pool code at all)")
+    ap.add_argument("--freebsd", action="store_true", help="build with the FreeBSD values of LKL_GPU_ASYNC_STATUS, LKL_GPU_STAGING and LKL_GPU_EDID")
     ap.add_argument("--staging", action="store_true", help="build with LKL_GPU_STAGING=1 (the FreeBSD value: a resource whose server cannot map it in place is copied through staging)")
     ap.add_argument("--no-edid", action="store_true", help="build with LKL_GPU_EDID=0 (the FreeBSD value: no VIRTIO_GPU_F_EDID, GET_EDID is ERR_UNSPEC)")
     ap.add_argument("--legacy-status", action="store_true", help="build with LKL_GPU_ASYNC_STATUS=0 (the FreeBSD value: a virgl submit blocks the worker in the ordered SUBMIT_STATUS reply)")
@@ -32,6 +32,8 @@ def main():
     ap.add_argument("--res-trace", action="store_true", help="compile -DLKL_GPU_RES_TRACE=1 (the resource create/attach/detach/unref ring, dumped at a context's first refused stream)")
     ap.add_argument("--fence-trace", action="store_true", help="compile -DLKL_TARGET_GPU_CTX_TRACE=1 -DLKL_GPU_FENCE_TRACE=1 (the per-window fence ledger and the receive -> answered latency histogram)")
     ap.add_argument("--no-lanes", action="store_true", help="build with LKL_GPU_SETTLE_TARGETED=0 LKL_GPU_CURSOR_LANE=0 (the FreeBSD values: today's blanket settle and FIFO inbox)")
+    ap.add_argument("--donation", action="store_true", help="build with the PS5 values LKL_TARGET_RAM_DONATION=1 and LKL_TARGET_KMAP=1: the guest's RAM is a donation (tests/core_gpu_host_donation.inc), its pages and their ownership ledger (core/mm/pgown.c) are the PS5's")
+    ap.add_argument("--arena", action="store_true", help="with --donation: the donation's arena view (two runs, a frame table) instead of the DMAP view")
     ap.add_argument("--timeout", type=int, default=280)
     ap.add_argument("--only", default=None)
     a = ap.parse_args()
@@ -40,12 +42,11 @@ def main():
     cc = ["gcc", "-O1", "-g", "-pthread", "-Wall", "-Wextra", "-DLKL_HOST_TEST", "-DLKL_DEV_TEST", "-DLKL_CORE_TEST=1", "-DLKL_TARGET_GUEST_POINTER=1", "-std=gnu11",
           "-I" + os.path.join(ROOT, "core", "bridge"), "-I" + DEV, "-I" + HOST, "-I" + os.path.join(ROOT, "core", "include"),
           "-I" + os.path.join(ROOT, "kernel", "arch", "lkl", "include")]
-    cc.append("-DLKL_TARGET_DMEM_POOL=0" if a.no_dmem else "-DLKL_TARGET_DMEM_POOL=1")   # the PS5 value by default; --no-dmem builds the FreeBSD value
-    cc.append("-DLKL_GPU_ASYNC_STATUS=0" if (a.no_dmem or a.legacy_status) else "-DLKL_GPU_ASYNC_STATUS=1")   # the PS5 value by default (the asynchronous SUBMIT_STATUS); the FreeBSD value with --no-dmem or --legacy-status
-    cc.append("-DLKL_GPU_STAGING=1" if (a.no_dmem or a.staging) else "-DLKL_GPU_STAGING=0")   # the PS5 value by default (zero-copy only); the FreeBSD value with --no-dmem or --staging
-    cc.append("-DLKL_GPU_EDID=0" if (a.no_dmem or a.no_edid) else "-DLKL_GPU_EDID=1")   # the PS5 value by default (VIRTIO_GPU_F_EDID + a generated EDID); the FreeBSD value with --no-dmem or --no-edid
-    if a.no_dmem:
-        exe += "_nodmem"
+    cc.append("-DLKL_GPU_ASYNC_STATUS=0" if (a.freebsd or a.legacy_status) else "-DLKL_GPU_ASYNC_STATUS=1")   # the PS5 value by default (the asynchronous SUBMIT_STATUS); the FreeBSD value with --freebsd or --legacy-status
+    cc.append("-DLKL_GPU_STAGING=1" if (a.freebsd or a.staging) else "-DLKL_GPU_STAGING=0")   # the PS5 value by default (zero-copy only); the FreeBSD value with --freebsd or --staging
+    cc.append("-DLKL_GPU_EDID=0" if (a.freebsd or a.no_edid) else "-DLKL_GPU_EDID=1")   # the PS5 value by default (VIRTIO_GPU_F_EDID + a generated EDID); the FreeBSD value with --freebsd or --no-edid
+    if a.freebsd:
+        exe += "_freebsd"
     if a.no_edid:
         exe += "_noedid"
     if a.legacy_status:
@@ -70,12 +71,17 @@ def main():
     if a.res_trace:
         cc.append("-DLKL_GPU_RES_TRACE=1")
         exe += "_restrace"
+    extra = []
+    if a.donation:
+        cc += ["-DLKL_TARGET_RAM_DONATION=1", "-DLKL_TARGET_KMAP=1", "-I" + os.path.join(ROOT, "core", "mm")]
+        extra.append(os.path.join(ROOT, "core", "mm", "pgown.c"))
+        exe += "_donation"
     if a.tsan:
         cc.append("-fsanitize=thread")
     if a.asan:
         cc += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
     cc += [os.path.join(ROOT, "tests", "core_gpu_host.c")] + [os.path.join(HOST, s) for s in HOST_SRC] + [os.path.join(DEV, s) for s in DEV_SRC]
-    cc += [os.path.join(ROOT, "core", "bridge", "window.c"), "-o", exe]
+    cc += [os.path.join(ROOT, "core", "bridge", "window.c")] + extra + ["-o", exe]
     b = subprocess.run(cc, capture_output=True, text=True)
     runs = []
     if b.returncode == 0:
@@ -84,7 +90,7 @@ def main():
             t0 = time.time()
             timed_out = False
             try:
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=a.timeout)
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=a.timeout, env=dict(os.environ, LKL_GPU_TEST_ARENA="1") if a.arena else None)
                 rc, out, err = r.returncode, r.stdout, r.stderr
             except subprocess.TimeoutExpired as e:
                 rc, out, err, timed_out = -9, (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or ""), \

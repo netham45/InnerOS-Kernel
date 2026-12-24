@@ -324,16 +324,16 @@ range_refused(unsigned why, const struct lkl_mm_projection *o, lkl_u64 a, lkl_u6
 static int
 frame_pa(lkl_u64 off, unsigned acc, lkl_u64 *pa, int *werr)
 {
-    if (lkl_ram_frame == NULL)
+    if (!lkl_ram_present())
         return 1;
     if (off / PAGE_SZ < lkl_ram_nframes) {
-        *pa = lkl_ram_frame[off / PAGE_SZ].pa;
-        lkl_pgown_expect("proj-map", *pa, PAGE_SZ, PGO_BIT(PGO_GUEST), 0, PGO_HERE);
+        *pa = lkl_ram_frame_pa(off / PAGE_SZ);
+        lkl_pgown_expect("proj-map", *pa, PAGE_SZ, PGO_BIT(PGO_GUEST) | PGO_BIT(PGO_GPU), 0, PGO_HERE);   /* a guest page the GPU also maps is still the guest's page */
         return 0;
     }
     *werr = lkl_win_pa(lkl_host_ram_base() + off, acc, pa);
     if (*werr == 0 && !lkl_win_is_phys(lkl_host_ram_base() + off))        /* a /proc/host/phys mapping names host memory the page-ownership ledger has no state for */
-        lkl_pgown_expect("proj-win-map", *pa, PAGE_SZ, PGO_BIT(PGO_LENT), 0, PGO_HERE); /* outside the donation, or a lent balloon run the controller exported (ps5_ram.c dpool_export pins it) */
+        lkl_pgown_untracked("proj-win-map", *pa, PGO_HERE);               /* a window page is never a donated page */
     return *werr != 0 ? 2 : 0;
 }
 
@@ -341,7 +341,7 @@ static int
 target_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
 {
     const unsigned prot = o->prot;
-    unsigned char acc = (unsigned char)prot;
+    unsigned char acc = (unsigned char)(prot | ((o->flags & LKL_MM_PROJECT_F_YOUNG) ? PS5_ACC_A : 0u));   /* the accessed bit starts as Linux's (A4) */
     lkl_u64 pa = 0;
     int werr = 0, why, e;
 
@@ -388,15 +388,15 @@ leaf_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
     if ((va & (LEAF_BYTES - 1)) != 0 || (o->physical_offset & (LEAF_BYTES - 1)) != 0 || o->length != LEAF_BYTES || o->reserved != 0 || (prot & ~7u) != 0 || (prot & LKL_MM_PROT_READ) == 0 ||
         va + LEAF_BYTES > USER_MAX)
         return -E_INVAL;
-    if (lkl_ram_frame == NULL || idx + LEAF_SLOTS > lkl_ram_nframes)
+    if (!lkl_ram_present() || idx + LEAF_SLOTS > lkl_ram_nframes)
         return -E_RANGE;
-    pa0 = lkl_ram_frame[idx].pa;
+    pa0 = lkl_ram_frame_pa(idx);
     if ((pa0 & (LEAF_BYTES - 1)) != 0)
         goto ineligible;
     for (i = 0; i < LEAF_SLOTS; i++)                                      /* one physically contiguous, 2 MiB aligned run of frames: what a leaf can express */
-        if (lkl_ram_frame[idx + i].pa != pa0 + (lkl_u64)i * PAGE_SZ)
+        if (lkl_ram_frame_pa(idx + i) != pa0 + (lkl_u64)i * PAGE_SZ)
             goto ineligible;
-    lkl_pgown_expect("proj-leaf", pa0, LEAF_BYTES, PGO_BIT(PGO_GUEST), 0, PGO_HERE);
+    lkl_pgown_expect("proj-leaf", pa0, LEAF_BYTES, PGO_BIT(PGO_GUEST) | PGO_BIT(PGO_GPU), 0, PGO_HERE);
     if (vp->state == ST_RELEASED) {
         STAT_ADD(stale_ops, 1);
         return -E_NODEV;
@@ -405,7 +405,7 @@ leaf_map(struct lkl_vmproj *vp, const struct lkl_mm_projection *o)
         shortage_note();
         return -E_AGAIN;
     }
-    WITH_RECLAIM(vp, va, e, ps5_own_as_set_2m(vp->pmap, va, pa0, prot));
+    WITH_RECLAIM(vp, va, e, ps5_own_as_set_2m(vp->pmap, va, pa0, prot | ((o->flags & LKL_MM_PROJECT_F_YOUNG) ? PS5_ACC_A : 0u)));
     if (e == E_NOMEM) {
         ps5_ptres_exhausted();
         shortage_note();
@@ -498,4 +498,11 @@ static void
 target_remove_all(struct lkl_vmproj *vp)
 {
     (void)ps5_own_as_release(vp->pmap);
+}
+
+/* Accessed bit (mm_proj.c mm_young): the lock-free walk of the tables this pmap's owned slots hold (ps5_own_as_young).  No vmproj lock, no pmap lock, no invalidate. */
+static int
+target_young(struct lkl_vmproj *vp, lkl_u64 address, lkl_u64 length)
+{
+    return ps5_own_as_young(vp->pmap, address, length) != 0;
 }

@@ -367,6 +367,7 @@ void k1_set_pinned_threads(unsigned n) { m_pinned_threads = n; }
 lkl_u32 lkl_host_pinned_threads(void) { return m_pinned_threads; }
 int lkl_host_is_dead(void) { return m_is_dead; }
 int (*lkl_host_pri_hook)(void *td, int role);
+lkl_u64 lkl_host_gpu_guest_bytes;                   /* core/host/host.c: the GPU server's record of guest pages (boot.c's HALT refuses while nonzero) */
 lkl_u32 lkl_host_dead_reason(void) { return m_is_dead ? m_dead_reason : 0; }
 /* Model of HALT against a running Linux worker (test_halt_quiesces_linux).  The Linux hrtimer tree holds the node of an endpoint thread that sleeps
  * in an hrtimer: that node lives on the endpoint's own host stack.  Declaring the core dead lets the endpoint threads unwind and exit, which frees
@@ -521,10 +522,7 @@ int lkl_dev_init(const struct lkl_kimports *ki, const struct lkl_kabi *kb, struc
 }
 void lkl_dev_fini(void) { T("dfini"); }
 void lkl_dev_stats(struct lkl_dev_stats *o) { memset(o, 0, sizeof(*o)); o->nirq_src = m_nirq; }
-lkl_u32 lkl_dev_balloon_test_quiesce(void) { return 0; }       /* boot.c's HALT refuses while a GPU loan is out (core/dev/dev_balloon.c); no balloon in this fixture */
 unsigned long lkl_ram_nframes;
-int lkl_dev_balloon_add_test(lkl_u64 ram_frames, int no_floor, int *id_out) { (void)ram_frames; (void)no_floor; (void)id_out; T("dballoon"); return 0; }
-int lkl_dev_balloon_ctl(void *td, struct lkl_ctl_balloon_args *a) { (void)td; (void)a; return LKL_ENXIO; }
 int lkl_dev_blk_add_file(void *btd, const struct lkl_boot_disk *d, lkl_u32 nqueues, int *id)
 {
     (void)btd; (void)nqueues;
@@ -547,7 +545,7 @@ int lkl_dev_gpu_add(const struct lkl_gpu_cfg *cfg, int *id) { (void)cfg; (void)i
 /* core/bridge window: BOOT raises its wired-byte budget to an explicit gpu region after lkl_dev_gpu_add (not a traced event; no K1 scenario sets a region) */
 int (*lkl_win_phys_hook)(lkl_u64 addr, lkl_u32 prot, lkl_u64 *pa);
 int lkl_win_is_phys(lkl_u64 addr) { (void)addr; return 0; }
-struct lkl_ram_frame *lkl_ram_frame; unsigned long lkl_ram_nframes;
+struct lkl_ram_frame *lkl_ram_frame; unsigned long lkl_ram_nframes; lkl_u64 lkl_ram_linear_pa;
 unsigned long lkl_host_ram_base(void) { return 0x100000; }   /* ctl.c test op RAM_PA */
 static lkl_u64 m_win_budget;
 void lkl_win_budget_raise(lkl_u64 bytes) { if (bytes > m_win_budget) m_win_budget = bytes; }
@@ -1115,8 +1113,13 @@ static void test_halt_unbooted_ready(void)
     CHECK_EQ(state_now(), LKL_STATE_BOOTING);
     CHECK_EQ(ctlk(LKL_CTL_BOOT, &b), 0);                         /* the next controller boots without a re-prepare */
     CHECK_EQ(state_now(), LKL_STATE_RUNNING);
-    CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);                         /* a booted core halts as always */
-    CHECK_EQ(state_now(), LKL_STATE_HALTED);
+    __atomic_store_n(&lkl_host_gpu_guest_bytes, 16384, __ATOMIC_SEQ_CST);   /* the GPU server may still map a guest page: HALT keeps the guest's RAM, every HALT asks again */
+    CHECK_EQ(ctlk(LKL_CTL_HALT, &h), LKL_EBUSY);
+    CHECK(state_now() != LKL_STATE_HALTED);
+    CHECK_EQ(ctlk(LKL_CTL_HALT, &h), LKL_EBUSY);
+    __atomic_store_n(&lkl_host_gpu_guest_bytes, 0, __ATOMIC_SEQ_CST);       /* the server's proof came: the next HALT goes through */
+    CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);                         /* (the refused HALT already declared the core dead: it stays DEAD until RESET) */
+    CHECK_EQ(state_now(), LKL_STATE_DEAD);
 
     /* FINI (LKL_HALT_F_FINALISE) finalises a prepared, never-booted core even under that policy: the host layer goes, HALTED */
     k1_fresh(); mocks_reset();

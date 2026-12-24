@@ -83,7 +83,7 @@ def test_launch_window():
     assert abs(r["gt1ms_pct"] - 7.75) < 1e-9
     assert r["swin_mib"] == 2048 * 4 / 1024 and r["swout_mib"] == 256144 * 4 / 1024
     assert abs(r["refault_mib"] - 512000 * 4 / 1024) < 1e-9 and r["majflt"] == 10000
-    assert (r["memtotal_min"], r["memtotal_max"]) == (4293, 4839)       # the balloon's share is the difference
+    assert (r["memtotal_min"], r["memtotal_max"]) == (4293, 4839)       # RAM taken from the guest during the window is the difference
 
 
 def test_window_ends_with_the_boot():

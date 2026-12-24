@@ -178,8 +178,6 @@ enum lkl_ctl_op {
     LKL_CTL_PREPARE    = 16,    /* struct lkl_ctl_prepare_args: create the host layer (the kproc "lkl" and its anchor thread) in the CALLER's context, without booting */
     LKL_CTL_RAM        = 17,    /* struct lkl_ctl_ram_args: donate / return / query guest RAM that comes from physical memory the caller (the foreground app) owns (LKL_TARGET_RAM_DONATION targets; ENOSYS elsewhere) */
     LKL_CTL_RAMMAP     = 18,    /* struct lkl_ctl_rammap_args: map guest RAM frames into the CALLER's own address space (zero-copy export to the foreground app); LKL_TARGET_RAM_DONATION targets, ENOSYS elsewhere */
-    LKL_CTL_DMEMPOOL   = 19,    /* struct lkl_ctl_dmempool_args: export a range of the CALLER's direct memory as a physical-run POOL the guest's host-visible blobs may be backed by (LKL_TARGET_DMEM_POOL targets, ENOSYS elsewhere) */
-    LKL_CTL_BALLOON   = 20,    /* struct lkl_ctl_balloon_args: bound donor's GPU loan protocol */
     LKL_CTL_CPUSET    = 21,    /* struct lkl_ctl_cpuset_args: narrow the CALLING thread's CPU set (PS5 Game targets) */
     LKL_CTL_OP_MAX     = 22,
     /* 0x1000.. reserved for test-only ops; present only when the blob has
@@ -288,6 +286,8 @@ struct lkl_ctl_prepare_args {
 #define LKL_RAM_ARENA_UNMAP   4u   /* remove the mapping and free the window */
 #define LKL_RAM_ARENA_DMAPWALK 5u  /* READ-ONLY: walk the kernel page tables for the DMAP address of every donated run and report whether it is covered (present, writable, write-back, linear); never dereferences the DMAP, cannot fault */
 #define LKL_RAM_PROBE         5u   /* READ-ONLY: for each of `count` (<= 8) 16 KiB-aligned VAs of the CALLER'S own address space, report how it is mapped: lvl[i] = 12 (4 KiB PTEs), 21 (2 MiB leaf), 30 (1 GiB leaf), 0 (not mapped); pte[i] = the raw entry (PTE0 of the group / the leaf PDE: V, RW, cache bits PWT/PCD/PAT, managed bit 0x400, NX ...); ext[i].len = the physical address it maps (0 when not mapped).  Never changes anything; usable before BOOT. Answers "what does the SDK's view of direct memory look like" (leaf or 4 KiB, write-back or not) */
+#define LKL_RAM_MAP_ROOM      6u   /* READ-ONLY, any time: may a mapping of `donated` bytes be made in the caller's process (the GPU server placing guest pages)?  `taken` = 1 when domain 0's page-table pool keeps
+                                    * PS5_PTPOOL_FLOOR pages free after one table page per 2 MiB of it (+1), 0 = refuse the mapping (ENOMEM); returns ENXIO when the pool cannot be read (refuse too), ENOSYS off the PS5 */
 #define LKL_RAM_MAX_EXTENTS   16u
 struct lkl_ram_extent {
     lkl_u64 va;
@@ -308,37 +308,6 @@ struct lkl_ctl_ram_args {
     lkl_u64 why_va;                 /* out: where */
     lkl_u64 pte[8];                 /* out (PROBE): the raw entry of VA i */
     lkl_u32 lvl[8];                 /* out (PROBE): 12 / 21 / 30, or 0 when not mapped */
-};
-
-/* A balloon GET transfers one fully inflated 16 KiB donated guest group to
- * the bound donor; PUT is legal only after GPU retirement and SDK unmap.
- * TARGET is a pressure demand measured in 4 KiB Linux balloon pages.
- * QUERY reports the group whose pending deflate needs a PUT; UINT64_MAX
- * means none.  GET with guest_off=UINT64_MAX chooses any free group. */
-#define LKL_BALLOON_TARGET 1u
-#define LKL_BALLOON_GET    2u
-#define LKL_BALLOON_PUT    3u
-#define LKL_BALLOON_QUERY  4u
-/* RUNS: a buffer the renderer exports to the guest needs ONE direct-memory range.  Guest RAM is one donation, so groups that are consecutive in guest RAM are a
- * contiguous range of direct memory.  GET_RUN lends `target_pages` consecutive groups (in; a count of 16 KiB groups, not pages) as one unit under ONE epoch:
- * guest_off / sdk_offset / pa out are the first group's (the run is contiguous in all three), actual_pages out = the groups lent.  PUT_RUN returns it
- * (guest_off, epoch, target_pages = groups in); EBUSY while an export (LKL_CTL_DMEMPOOL EXPORT_BO of the run's mapping) still pins it.  RUNS reports the longest
- * stretch of consecutive ready groups (target_pages out) and the ready groups (actual_pages out), in groups.  A core without these answers EINVAL. */
-#define LKL_BALLOON_GET_RUN 5u
-#define LKL_BALLOON_PUT_RUN 6u
-#define LKL_BALLOON_RUNS    7u
-struct lkl_ctl_balloon_args {
-    lkl_u32 size;
-    lkl_u32 cmd;
-    lkl_u32 flags;                /* must be zero */
-    lkl_u32 pad;                  /* must be zero */
-    lkl_u64 target_pages;        /* TARGET in; QUERY out */
-    lkl_u64 guest_off;           /* GET out (or UINT64_MAX in); PUT in */
-    lkl_u64 sdk_offset;          /* GET out: original donor SDK allocation offset */
-    lkl_u64 pa;                  /* GET out: verified physical address, not an SDK offset */
-    lkl_u64 epoch;               /* GET out; PUT in */
-    lkl_u64 room_pages;          /* QUERY out: pages the balloon could still grow by (the guest's MemAvailable above its floor, within the cap; 0 in distress or with the console's pool low); UINT64_MAX when unknown */
-    lkl_u64 actual_pages;        /* QUERY out: driver's reported actual */
 };
 
 /* --- CPUSET (LKL_CTL_CPUSET) -----------------------------------------
@@ -419,49 +388,6 @@ struct lkl_ctl_rammap_args {
     lkl_u32 quiesce;                /* out: LKL_RAMMAP_Q_* (the barrier state) */
     lkl_u32 nwindows;               /* out: open windows */
     lkl_u32 pt_pages;               /* out: page-table pages the open windows hold */
-};
-
-/* --- DMEMPOOL (LKL_CTL_DMEMPOOL) -------------------------------------
- * EXPORT:  [va, va + len) in the CALLER's own address space (16 KiB aligned, len a multiple of 16 KiB) must be direct memory the caller allocated and mapped (every page present, writable, plain,
- *          write-back, 16 KiB-aligned physical memory the kernel's page allocator does not own: the walk DONATE uses).  The core records the physical runs (nothing is mapped, no page-table page
- *          is used) and returns a nonzero 64-bit `handle` (generation << 16 | slot).  The caller must be the BOUND controller process (EPERM otherwise).  Refusals: EINVAL (arguments, not plain), EFAULT (not
- *          mapped), ENOTSUP (not write-back), EPERM (kernel RAM / not the controller), EEXIST (overlaps a donation or another pool), EFBIG (more than LKL_DMEMPOOL_MAX_RUNS runs, LKL_DMEMPOOL_MAX_BYTES bytes,
- *          LKL_DMEMPOOL_MAX_POOLS pools).  `nruns` = the pool's runs, `pool_bytes` = bytes exported now.
- * RELEASE: forget the pool `handle`.  EBUSY while a guest blob slot still maps it (UNMAP/UNREF it first), ENOENT for a stale handle, EPERM for another process.
- * QUERY:   counters only.
- * BUSY:    `nslots` = the guest blob slots (live, or revoked but not yet unmapped) that map the pool `handle` anywhere in the byte range [va, va + len) of the POOL (va = a pool offset, not an address; both 16 KiB
- *          multiples, len != 0, the range inside the pool): 0 means no guest mapping can still reach those bytes, so the owner may recycle them.  A guest that mapped a blob keeps the mapping when the
- *          server's connection dies (the blob is stale, not gone): the owner must not recycle a slice before BUSY says 0 (or HALT).  EPERM for another process, ENOENT for a stale handle, EINVAL for a bad range.
- * Lifetime: the VA range must stay mapped until RELEASE returned 0 or the core is HALTed / the controller exited: HALT and the process-exit handler drop every slot and pool BEFORE the kernel frees the
- * memory (the donation's ordering).  A guest blob slot over a pool slice is mapped write-back, resolved by physical address; it has no descriptor (no S2 export, no scanout, no kernel address). */
-/* EXPORT_BO registers one independently owned contiguous BO, with the same validation
- * and lifetime as EXPORT. Its handles use the same window/RELEASE/BUSY operations.
- * QUERY_BO probes support and reports registration count, bytes and mapped slots
- * for BOs only. The separate BO table has a 4 GiB aggregate byte limit. */
-#define LKL_DMEMPOOL_EXPORT   1u
-#define LKL_DMEMPOOL_RELEASE  2u
-#define LKL_DMEMPOOL_QUERY    3u
-#define LKL_DMEMPOOL_BUSY     4u
-#define LKL_DMEMPOOL_EXPORT_BO 5u
-#define LKL_DMEMPOOL_QUERY_BO  6u
-#define LKL_DMEMPOOL_MAX_RUNS  64u
-#define LKL_DMEMPOOL_MAX_POOLS 8u
-#define LKL_DMEMPOOL_MAX_BYTES (4ull << 30)
-#define LKL_DMEMPOOL_MAX_BOS   16384u
-struct lkl_ctl_dmempool_args {
-    lkl_u32 size;
-    lkl_u32 cmd;                    /* LKL_DMEMPOOL_* */
-    lkl_u32 flags;                  /* must be 0 */
-    lkl_u32 pad;
-    lkl_u64 va;                     /* EXPORT */
-    lkl_u64 len;                    /* EXPORT */
-    lkl_u64 handle;                 /* EXPORT out, RELEASE in */
-    lkl_u64 pool_bytes;             /* out: bytes exported now (all pools) */
-    lkl_u32 npools;                 /* out: live pools */
-    lkl_u32 nslots;                 /* out: guest blob slots that map a pool */
-    lkl_u32 nruns;                  /* out: runs of the pool just exported */
-    lkl_u32 why;                    /* out: reason code of the most recent refusal (target-defined, PS5_RAM_WHY_*) */
-    lkl_u64 why_va;                 /* out: where */
 };
 
 /* --- LIFECYCLE -----------------------------------------------------

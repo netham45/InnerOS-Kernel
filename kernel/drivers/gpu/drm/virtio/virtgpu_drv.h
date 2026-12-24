@@ -87,6 +87,9 @@ struct virtio_gpu_object_params {
 	uint32_t flags;
 	uint32_t stride;	/* the row pitch user space laid the guest pages out with (drm_virtgpu_resource_create.stride); 0: not given */
 
+	/* the creating context is a Venus context (virtgpu_gtt.c: game class) */
+	bool venus;
+
 	/* blob resources only */
 	uint32_t ctx_id;
 	uint32_t blob_mem;
@@ -94,11 +97,21 @@ struct virtio_gpu_object_params {
 	uint64_t blob_id;
 };
 
+struct virtio_gpu_gtt;
+
 struct virtio_gpu_object {
 	struct drm_gem_shmem_object base;
 	uint32_t hw_res_handle;
 	bool dumb;
 	bool created;
+	/* virtgpu_gtt.c: guest pages the host maps as this resource's GPU storage (a Venus guest-page blob, whose CPU view is the same pages, or a virgl resource created with
+	 * LKL_CREATE_3D_STORAGE).  After UNREF it waits for its proof (LKL_PROOFS) before the pages are Linux's again. */
+	struct virtio_gpu_gtt *gtt;
+	bool id_reserved;		/* the device may still hold pages under hw_res_handle: the id comes back with the proof */
+	/* A shared window texture gets its CPU backing (shmem pages + ATTACH_BACKING) on first use: mmap, a transfer ioctl, or the host's BACKING event. */
+	bool backing_lazy;
+	bool backing_attached;		/* read with smp_load_acquire: set once the device accepted the ATTACH_BACKING */
+	struct mutex backing_lock;	/* one first use at a time, per object */
 	bool host3d_blob, guest_blob;
 	uint32_t blob_mem, blob_flags;
 	/* LKL L3: a host-3D blob has two ids.  hw_res_handle (an ida entry, unique on the device) names it in every virtio command; srv_res_handle is the number the
@@ -335,6 +348,7 @@ struct virtio_gpu_fpriv {
 	uint32_t ctx_id;
 	uint32_t context_init;
 	bool context_created;
+	bool guest_vram;	/* asked GET_CAPS for a Venus capset that covers use_guest_vram: its HOST3D blobs get guest pages (virtgpu_gtt.c) */
 	uint32_t num_rings;
 	uint64_t base_fence_ctx;
 	uint64_t exec_fence_ctx;	/* LKL: the dma-fence context of this file's render (execbuffer) fences without a ring: allocated on the first one (docs/PS5_FENCE_TIMELINES.md "Per-file render timelines") */
@@ -348,6 +362,7 @@ struct virtio_gpu_fpriv {
 #define DRM_VIRTIO_NUM_IOCTLS 12
 extern struct drm_ioctl_desc virtio_gpu_ioctls[DRM_VIRTIO_NUM_IOCTLS];
 void virtio_gpu_create_context(struct drm_device *dev, struct drm_file *file);
+void virtio_gpu_ctx_closing(struct drm_device *dev, struct drm_file *file);
 
 /* virtgpu_kms.c */
 int virtio_gpu_init(struct virtio_device *vdev, struct drm_device *dev);
@@ -412,6 +427,9 @@ void virtio_gpu_object_attach(struct virtio_gpu_device *vgdev,
 			      struct virtio_gpu_object *obj,
 			      struct virtio_gpu_mem_entry *ents,
 			      unsigned int nents);
+/* ATTACH_BACKING, waiting for the answer: 0 = attached; @ents is owned by the command */
+int virtio_gpu_object_attach_sync(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj,
+				  struct virtio_gpu_mem_entry *ents, unsigned int nents);
 void virtio_gpu_cursor_ping(struct virtio_gpu_device *vgdev,
 			    struct virtio_gpu_output *output);
 int virtio_gpu_cmd_get_display_info(struct virtio_gpu_device *vgdev);
@@ -496,9 +514,15 @@ int virtio_gpu_cmd_map(struct virtio_gpu_device *vgdev,
 void virtio_gpu_cmd_unmap(struct virtio_gpu_device *vgdev,
 			  struct virtio_gpu_object *bo);
 
+/* Synchronous control command: @ents (kvmalloc'd, may be NULL) is owned by the command from here on; the response is copied to @resp.
+ * 0 = answered, -ETIMEDOUT = no answer (the device may still act on it), other errors = never sent. */
+int virtio_gpu_cmd_sync(struct virtio_gpu_device *vgdev, const void *cmd, int cmd_size,
+			struct virtio_gpu_mem_entry *ents, u32 nents, void *resp, int resp_size);
+/* -ETIMEDOUT = no answer; -EIO = the device may have created it (ERR_UNSPEC); -ENOMEM = the host could not map / no memory; other errors = refused or never sent */
 int virtio_gpu_cmd_resource_create_blob_sync(struct virtio_gpu_device *vgdev,
 					     struct virtio_gpu_object *bo,
-					     struct virtio_gpu_object_params *params);
+					     struct virtio_gpu_object_params *params,
+					     struct virtio_gpu_mem_entry *ents, u32 nents);
 static inline uint32_t virtio_gpu_user_res_handle(const struct virtio_gpu_object *bo)
 {
 	return bo->srv_res_handle ? bo->srv_res_handle : bo->hw_res_handle;
@@ -548,6 +572,7 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 			     struct virtio_gpu_fence *fence);
 
 bool virtio_gpu_is_shmem(struct virtio_gpu_object *bo);
+int virtio_gpu_object_ensure_backing(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *bo);
 
 /* The object's guest pages were the source or target of a transfer command (virtgpu_gemkind.h): it is no longer "cold" in the "ps5: vgpu kinds" line. */
 static inline void virtio_gpu_diag_xfer(struct virtio_gpu_object *bo)
@@ -558,6 +583,7 @@ static inline void virtio_gpu_diag_xfer(struct virtio_gpu_object *bo)
 
 int virtio_gpu_resource_id_get(struct virtio_gpu_device *vgdev,
 			       uint32_t *resid);
+void virtio_gpu_resource_id_put(struct virtio_gpu_device *vgdev, uint32_t id);
 /* virtgpu_prime.c */
 int virtio_gpu_resource_assign_uuid(struct virtio_gpu_device *vgdev,
 				    struct virtio_gpu_object *bo);
@@ -583,6 +609,51 @@ struct sg_table *virtio_gpu_vram_map_dma_buf(struct virtio_gpu_object *bo,
 void virtio_gpu_vram_unmap_dma_buf(struct device *dev,
 				   struct sg_table *sgt,
 				   enum dma_data_direction dir);
+
+/* virtgpu_gtt.c: GPU memory is guest Linux pages (docs: the memory contract, section A) */
+#define VIRTIO_GPU_CMD_LKL_SET_LIMITS		0x0f00
+#define VIRTIO_GPU_CMD_LKL_SIZE_3D		0x0f01
+#define VIRTIO_GPU_CMD_LKL_CREATE_3D_STORAGE	0x0f02
+#define VIRTIO_GPU_CMD_LKL_POOL_GIVE		0x0f03
+#define VIRTIO_GPU_CMD_LKL_POOL_TAKE		0x0f04
+#define VIRTIO_GPU_CMD_LKL_BACKING_NONE		0x0f05
+#define VIRTIO_GPU_CMD_LKL_PROOFS		0x0f06
+#define VIRTIO_GPU_CMD_LKL_CTX_CLOSING		0x0f07
+#define VIRTIO_GPU_RESP_LKL_SIZE		0x1180
+#define VIRTIO_GPU_RESP_LKL_PROOFS		0x1181
+#define VIRTIO_GPU_EVENT_LKL_POOL		(1u << 8)
+#define VIRTIO_GPU_EVENT_LKL_BACKING		(1u << 9)
+#define VIRTIO_GPU_EVENT_LKL_PROOFS		(1u << 10)
+#define VIRTIO_GPU_EVENT_LKL			(VIRTIO_GPU_EVENT_LKL_POOL | VIRTIO_GPU_EVENT_LKL_BACKING | VIRTIO_GPU_EVENT_LKL_PROOFS)
+
+/* The device's config space: the stock fields, the VideoOut phase (private ABI v1) and the guest-memory words. */
+struct virtio_gpu_lkl_config {
+	struct virtio_gpu_config gpu;
+	__le32 abi;
+	__le32 sequence;
+	__le64 timestamp_ns;
+	__le32 lkl_pool_chunks_wanted;
+	__le32 lkl_backing_wanted_res;
+};
+
+int virtio_gpu_gtt_init(struct virtio_gpu_device *vgdev);
+void virtio_gpu_gtt_fini(struct virtio_gpu_device *vgdev);
+void virtio_gpu_gtt_event(struct virtio_gpu_device *vgdev, u32 events);
+void virtio_gpu_gtt_display_changed(struct virtio_gpu_device *vgdev);
+void virtio_gpu_gtt_caps_asked(struct virtio_gpu_fpriv *vfpriv, u32 cap_set_id, u32 size);
+bool virtio_gpu_gtt_venus_allowed(struct virtio_gpu_fpriv *vfpriv);
+bool virtio_gpu_gtt_blob_wanted(struct virtio_gpu_device *vgdev, struct virtio_gpu_fpriv *vfpriv,
+				const struct virtio_gpu_object_params *params);
+int virtio_gpu_gtt_blob_create(struct virtio_gpu_device *vgdev, struct virtio_gpu_fpriv *vfpriv,
+			       struct virtio_gpu_object_params *params, struct virtio_gpu_object **bo_ptr);
+int virtio_gpu_gtt_storage_3d(struct virtio_gpu_device *vgdev, struct virtio_gpu_object_params *params,
+			      struct virtio_gpu_gtt **gtt_ptr);
+int virtio_gpu_gtt_create_3d_storage(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *bo,
+				     struct virtio_gpu_object_params *params, struct virtio_gpu_gtt *gtt);
+void virtio_gpu_gtt_release(struct virtio_gpu_object *bo);
+void virtio_gpu_gtt_free(struct virtio_gpu_gtt *gtt);
+int virtio_gpu_gtt_lazy_add(struct virtio_gpu_object *bo);
+void virtio_gpu_gtt_lazy_del(struct virtio_gpu_object *bo);
 
 /* virtgpu_submit.c */
 int virtio_gpu_execbuffer_ioctl(struct drm_device *dev, void *data,

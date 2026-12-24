@@ -7,16 +7,21 @@
 struct dma_buf;
 
 /*
- * S2 (docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 3.11): a dma-buf that the virtio-gpu driver exported is the guest face of a host-3D blob whose pages are a FreeBSD shared-memory object
- * (the core keeps it, core/dev/dev_gpu.c lkl_gpu_blob_export).  The bridge uses this to send such a dma-buf to a Wayland server as that object.
+ * S2 (docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 3.11): a dma-buf that the virtio-gpu driver exported is the guest face of a host-3D blob: host memory, or guest pages the driver gave the
+ * device (a Venus guest-page blob, virtgpu_gtt.c).  The core exports either from its blob table; the bridge uses this to send such a dma-buf to a Wayland server as that object.
  *
  * True iff `buf` is a dma-buf exported by virtio-gpu for a HOST-3D blob (not a dumb / 2D / guest blob: those have no host object); *hw_res_handle = its virtio resource id (the
  * id of every virtio command, which is what the core's blob table is keyed by).  The caller holds a reference on `buf`.
  */
 struct vm_area_struct;
+struct task_struct;
 
 #if IS_ENABLED(CONFIG_DRM_VIRTIO_GPU)
 bool lkl_virtgpu_dmabuf_resource(struct dma_buf *buf, u32 *hw_res_handle);
+/* The guest pages a task's process holds as GPU memory (virtgpu_gtt.c): counted in its OOM badness (mm/oom_kill.c). */
+unsigned long lkl_virtgpu_task_gpu_pages(struct task_struct *p);
+/* True while an OOM victim's process still holds GPU pages, for a bounded time: the OOM killer picks no second victim meanwhile (mm/oom_kill.c). */
+bool lkl_virtgpu_oom_victim_holds(struct task_struct *p);
 /* True iff `vma` maps a virtio-gpu host-visible blob (the driver's io_remap_pfn_range VMA, its vm_ops): the one non-hostshm VM_PFNMAP the external-user copy path may reach. */
 bool lkl_virtgpu_blob_vma(const struct vm_area_struct *vma);
 #else
@@ -25,6 +30,14 @@ static inline bool lkl_virtgpu_dmabuf_resource(struct dma_buf *buf, u32 *hw_res_
 	return false;
 }
 static inline bool lkl_virtgpu_blob_vma(const struct vm_area_struct *vma)
+{
+	return false;
+}
+static inline unsigned long lkl_virtgpu_task_gpu_pages(struct task_struct *p)
+{
+	return 0;
+}
+static inline bool lkl_virtgpu_oom_victim_holds(struct task_struct *p)
 {
 	return false;
 }

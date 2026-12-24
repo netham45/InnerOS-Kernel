@@ -55,7 +55,7 @@ int virtio_gpu_resource_id_get(struct virtio_gpu_device *vgdev, uint32_t *resid)
 	return 0;
 }
 
-static void virtio_gpu_resource_id_put(struct virtio_gpu_device *vgdev, uint32_t id)
+void virtio_gpu_resource_id_put(struct virtio_gpu_device *vgdev, uint32_t id)
 {
 	if (!virtio_gpu_virglrenderer_workaround) {
 		ida_free(&vgdev->resource_ida, id - 1);
@@ -66,12 +66,17 @@ void virtio_gpu_cleanup_object(struct virtio_gpu_object *bo)
 {
 	struct virtio_gpu_device *vgdev = bo->base.base.dev->dev_private;
 
-	virtio_gpu_resource_id_put(vgdev, bo->hw_res_handle);
+	/* guest-page storage waits for its proof, and its id with it */
+	if (bo->gtt)
+		virtio_gpu_gtt_release(bo);
+	if (!bo->id_reserved)
+		virtio_gpu_resource_id_put(vgdev, bo->hw_res_handle);
 	if (virtio_gpu_is_shmem(bo)) {
 		atomic_dec(&virtio_gpu_diag.gem_live);
 		atomic64_sub(bo->base.base.size, &virtio_gpu_diag.gem_bytes);
 		atomic64_inc(&virtio_gpu_diag.gem_freed);
 		virtio_gpu_gem_kind_remove(&virtio_gpu_diag.kinds, bo->gk_kind, bo->base.base.size, &bo->gk_flags);
+		mutex_destroy(&bo->backing_lock);
 		drm_gem_shmem_free(&bo->base);
 	} else if (virtio_gpu_is_vram(bo)) {
 		struct virtio_gpu_object_vram *vram = to_virtio_gpu_vram(bo);
@@ -93,6 +98,8 @@ static void virtio_gpu_free_object(struct drm_gem_object *obj)
 	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
 	struct virtio_gpu_device *vgdev = bo->base.base.dev->dev_private;
 
+	if (bo->backing_lazy)
+		virtio_gpu_gtt_lazy_del(bo);
 	if (bo->created) {
 		virtio_gpu_cmd_unref_resource(vgdev, bo);
 		virtio_gpu_notify(vgdev);
@@ -100,6 +107,16 @@ static void virtio_gpu_free_object(struct drm_gem_object *obj)
 		return;
 	}
 	virtio_gpu_cleanup_object(bo);
+}
+
+/* A CPU mapping is a first use of a shared window texture's guest copy: it gets its pages and ATTACH_BACKING now. */
+static int virtio_gpu_shmem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
+{
+	int ret = virtio_gpu_object_ensure_backing(obj->dev->dev_private, gem_to_virtio_gpu_obj(obj));
+
+	if (ret)
+		return ret;
+	return drm_gem_shmem_object_mmap(obj, vma);
 }
 
 static const struct drm_gem_object_funcs virtio_gpu_shmem_funcs = {
@@ -113,7 +130,7 @@ static const struct drm_gem_object_funcs virtio_gpu_shmem_funcs = {
 	.get_sg_table = drm_gem_shmem_object_get_sg_table,
 	.vmap = drm_gem_shmem_object_vmap,
 	.vunmap = drm_gem_shmem_object_vunmap,
-	.mmap = drm_gem_shmem_object_mmap,
+	.mmap = virtio_gpu_shmem_mmap,
 	.vm_ops = &drm_gem_shmem_vm_ops,
 };
 
@@ -134,6 +151,7 @@ struct drm_gem_object *virtio_gpu_create_object(struct drm_device *dev,
 
 	dshmem = &shmem->base.base;
 	dshmem->base.funcs = &virtio_gpu_shmem_funcs;
+	mutex_init(&shmem->base.backing_lock);
 	return &dshmem->base;
 }
 
@@ -179,6 +197,31 @@ static int virtio_gpu_object_shmem_init(struct virtio_gpu_device *vgdev,
 	}
 
 	return 0;
+}
+
+/*
+ * The CPU backing of a lazy (shared window) texture: its shmem pages and the ATTACH_BACKING, waiting for the device's answer; attached only when it accepted.
+ * A refusal or no memory is the caller's error, and the next first use tries again.  Called from mmap, the transfer ioctls, the dma-buf CPU-write push and the
+ * host's BACKING event; one at a time per object, so one program's reclaim never delays another's window.
+ */
+int virtio_gpu_object_ensure_backing(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *bo)
+{
+	struct virtio_gpu_mem_entry *ents;
+	unsigned int nents;
+	int ret = 0;
+
+	if (!bo->backing_lazy || smp_load_acquire(&bo->backing_attached))
+		return 0;
+	mutex_lock(&bo->backing_lock);
+	if (!bo->backing_attached) {
+		ret = virtio_gpu_object_shmem_init(vgdev, bo, &ents, &nents);
+		if (!ret)
+			ret = virtio_gpu_object_attach_sync(vgdev, bo, ents, nents);
+		if (!ret)
+			smp_store_release(&bo->backing_attached, true);
+	}
+	mutex_unlock(&bo->backing_lock);
+	return ret;
 }
 
 #ifdef CONFIG_LKL_PS5_SCANOUT_CONTIG
@@ -235,9 +278,12 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 	struct drm_gem_shmem_object *shmem_obj;
 	struct virtio_gpu_object *bo;
 	struct virtio_gpu_mem_entry *ents = NULL;
-	unsigned int nents;
+	struct virtio_gpu_gtt *gtt = NULL;
+	unsigned int nents = 0;
 	int ret;
 	unsigned long raw_size;
+	/* A shared (VIRGL_BIND_SHARED) virgl texture, which is every window buffer: its guest copy is used only when a program writes or reads the window with the CPU. */
+	bool lazy = params->virgl && !params->blob && params->target != 0 && (params->bind & (1u << 20));
 
 	*bo_ptr = NULL;
 
@@ -247,9 +293,18 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 	if (params->dumb && !params->blob && !params->virgl)
 		params->size = roundup(params->size, SZ_16K);
 #endif
+	/* virgl textures and buffers of 64 KiB or more: GPU storage in guest pages (LKL_SIZE_3D, then LKL_CREATE_3D_STORAGE) */
+	if (params->virgl && !params->blob) {
+		ret = virtio_gpu_gtt_storage_3d(vgdev, params, &gtt);
+		if (ret)
+			return ret;
+	}
 	shmem_obj = drm_gem_shmem_create(vgdev->ddev, params->size);
-	if (IS_ERR(shmem_obj))
+	if (IS_ERR(shmem_obj)) {
+		if (gtt)
+			virtio_gpu_gtt_free(gtt);
 		return PTR_ERR(shmem_obj);
+	}
 	bo = gem_to_virtio_gpu_obj(&shmem_obj->base);
 #ifdef CONFIG_LKL_PS5_SCANOUT_CONTIG
 	if (params->dumb && !params->blob && !params->virgl) {
@@ -265,9 +320,11 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 
 	bo->dumb = params->dumb;
 
-	ret = virtio_gpu_object_shmem_init(vgdev, bo, &ents, &nents);
-	if (ret != 0)
-		goto err_put_id;
+	if (!lazy) {
+		ret = virtio_gpu_object_shmem_init(vgdev, bo, &ents, &nents);
+		if (ret != 0)
+			goto err_put_id;
+	}
 #ifdef CONFIG_LKL_PS5_SCANOUT_CONTIG
 	if (params->dumb && !params->blob && !params->virgl) {
 		/*
@@ -282,7 +339,15 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 	}
 #endif
 
-	if (fence) {
+	if (lazy) {
+		bo->backing_lazy = true;
+		ret = virtio_gpu_gtt_lazy_add(bo);
+		if (ret)
+			goto err_free_entry;
+	}
+
+	/* a creation with guest storage is synchronous: no fence */
+	if (fence && !gtt) {
 		ret = -ENOMEM;
 		objs = virtio_gpu_array_alloc(1);
 		if (!objs)
@@ -322,9 +387,18 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 				bo->cpu_stride = stride;
 			}
 		}
-		virtio_gpu_cmd_resource_create_3d(vgdev, bo, params,
-						  objs, fence);
-		virtio_gpu_object_attach(vgdev, bo, ents, nents);
+		if (gtt) {
+			/* consumes the storage: attached to bo on success, freed or (no answer) never reused otherwise */
+			ret = virtio_gpu_gtt_create_3d_storage(vgdev, bo, params, gtt);
+			gtt = NULL;
+			if (ret)
+				goto err_free_entry;
+		} else {
+			virtio_gpu_cmd_resource_create_3d(vgdev, bo, params,
+							  objs, fence);
+		}
+		if (!lazy)
+			virtio_gpu_object_attach(vgdev, bo, ents, nents);
 	} else {
 		virtio_gpu_cmd_create_resource(vgdev, bo, params,
 					       objs, fence);
@@ -344,9 +418,14 @@ err_put_objs:
 	virtio_gpu_array_put_free(objs);
 err_free_entry:
 	kvfree(ents);
+	if (bo->backing_lazy)
+		virtio_gpu_gtt_lazy_del(bo);
 err_put_id:
-	virtio_gpu_resource_id_put(vgdev, bo->hw_res_handle);
+	if (!bo->id_reserved)
+		virtio_gpu_resource_id_put(vgdev, bo->hw_res_handle);
 err_free_gem:
+	if (gtt)
+		virtio_gpu_gtt_free(gtt);
 	drm_gem_shmem_free(shmem_obj);
 	return ret;
 }

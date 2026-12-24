@@ -415,6 +415,69 @@ native_kmem_free(void *arena, lkl_u64 addr, lkl_u64 size)
 
 static void *native_phys_to_page(lkl_u64 pa) { return (PHYS_TO_VM_PAGE(pa)); }
 
+/*
+ * Accessed bit of an endpoint pmap (lkl_kimports.h v8 pmap_young; core/mm/mm_proj.c mm_young; memory-design 3.6.1).  The caller holds the LKL CPU lease and a Linux PTE
+ * spinlock: it must not sleep, so the pmap lock is only TRIED and a busy lock answers "used" (1).  Under that lock FreeBSD cannot free a page-table page, so the walk reads
+ * the tables through the direct map.  Every valid 4 KiB PTE or 2 MiB / 1 GiB leaf of [sva, eva) loses PG_A with one atomic and; nothing is invalidated (x86 Linux skips that
+ * flush too: a cached translation only delays the next mark).  Endpoint pmaps are ordinary x86 page tables (PT_X86), LA57 or not as the kernel runs them.
+ */
+#define NATIVE_PT_INDEX(va, shift) (((va) >> (shift)) & (NPTEPG - 1))
+static int
+native_pmap_young(void *pmapp, lkl_u64 sva, lkl_u64 eva)
+{
+	pmap_t pmap = pmapp;
+	vm_offset_t va = trunc_page(sva);
+	uint64_t *top;
+	int young = 0, top_shift = PML4SHIFT;
+
+	if (pmap->pm_type != PT_X86)
+		return (0);
+	if (!PMAP_TRYLOCK(pmap))
+		return (1);
+#if __FreeBSD_version >= 1300000
+	top = (uint64_t *)pmap->pm_pmltop;
+	if (la57)
+		top_shift = PML5SHIFT;
+#else
+	top = (uint64_t *)pmap->pm_pml4;
+#endif
+	while (va < eva) {
+		uint64_t *t = top, e;
+		int shift = top_shift;
+		vm_offset_t next;
+
+		for (;;) {
+			e = t[NATIVE_PT_INDEX(va, shift)];
+			if ((e & X86_PG_V) == 0 || shift == PAGE_SHIFT || (e & X86_PG_PS) != 0)
+				break;
+			t = (uint64_t *)PHYS_TO_DMAP(e & PG_FRAME);
+			shift -= PAGE_SHIFT - 3;
+		}
+		if ((e & X86_PG_V) != 0 && shift == PAGE_SHIFT) {	/* a page table: every entry of the range it holds */
+			vm_offset_t stop = MIN(eva, (va | (NBPDR - 1)) + 1);
+
+			for (; va < stop; va += PAGE_SIZE) {
+				volatile uint64_t *p = &t[NATIVE_PT_INDEX(va, PAGE_SHIFT)];
+
+				if ((*p & (X86_PG_V | X86_PG_A)) == (X86_PG_V | X86_PG_A) &&
+				    (__atomic_fetch_and(p, ~(uint64_t)X86_PG_A, __ATOMIC_RELAXED) & X86_PG_A) != 0)
+					young = 1;
+			}
+			continue;
+		}
+		if ((e & (X86_PG_V | X86_PG_PS | X86_PG_A)) == (X86_PG_V | X86_PG_PS | X86_PG_A) &&
+		    (__atomic_fetch_and(&t[NATIVE_PT_INDEX(va, shift)], ~(uint64_t)X86_PG_A, __ATOMIC_RELAXED) & X86_PG_A) != 0)
+			young = 1;				/* a large leaf: one bit for all of it */
+		next = (va | ((1ul << shift) - 1)) + 1;		/* past the entry that ended the walk */
+		if (next <= va)
+			break;
+		va = next;
+	}
+	PMAP_UNLOCK(pmap);
+	return (young);
+}
+#undef NATIVE_PT_INDEX
+
 /* 14's plain malloc rejects M_EXEC and small UMA objects remain NX. */
 void *
 lkl_native_malloc(size_t size, struct malloc_type *type, int flags)
@@ -627,6 +690,16 @@ native_kq_op(void *tdp, int op, int kqfd, int fd, void *udata, struct lkl_kq_eve
 	case LKL_KQ_WAKE:
 		error = kq_change(td, kqfd, LKL_KQ_WAKE_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, NULL);
 		return (error);
+	case LKL_KQ_PROC_GONE: {
+		struct proc *p = pfind((pid_t)fd);
+		int gone;
+
+		if (p == NULL)
+			return (1);
+		gone = p->p_state == PRS_ZOMBIE;
+		PROC_UNLOCK(p);
+		return (gone);
+	}
 	default:
 		return (-EINVAL);
 	}
@@ -888,6 +961,7 @@ lkl_native_tables(struct lkl_kimports *i, struct lkl_kabi *k)
 	i->version = LKL_KIMPORTS_VERSION;
 	i->size = sizeof(*i);
 	i->host_backend = &lkl_native_host_backend;	/* lkl_hostbe.c */
+	i->pmap_young = native_pmap_young;		/* the accessed bit of the endpoints' pmaps */
 	i->target_major = __FreeBSD_version / 100000;
 	/* Opaque object pointers in the wire ABI have native pointer ABI. */
 #define BIND(field, symbol) i->field = (__typeof__(i->field))(symbol)

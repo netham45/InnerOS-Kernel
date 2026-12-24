@@ -23,12 +23,8 @@
 #include "ps5_ampr_diag.h"
 #include "ps5_hwdecomp.h"
 #endif
-#include "lkl_balloon.h"
 #include "lkl_host_backend.h"
 #include "host_fs.h"
-#if LKL_TARGET_DMEM_POOL
-#include "window.h"
-#endif
 #if LKL_TARGET_G0_PROBE
 #include "ps5_mm_selftest.h"
 extern int lkl_printf(const char *fmt, ...);
@@ -221,7 +217,7 @@ static int op_ram(void *td, void *arg, unsigned cf)
     e = get_args(cf, arg, &a, sizeof(a));
     if (e)
         return e;
-    if (a.cmd < LKL_RAM_DONATE || a.cmd > LKL_RAM_PROBE || (a.cmd == LKL_RAM_PROBE && (a.count == 0 || a.count > 8)) || (a.flags & ~(LKL_RAM_F_LEAVES | LKL_RAM_F_DMAP | LKL_RAM_F_KLEAVES)) != 0 || (a.cmd == LKL_RAM_DONATE && (a.count == 0 || a.count > LKL_RAM_MAX_EXTENTS)) || (a.cmd == LKL_RAM_ARENA && (a.count < LKL_RAM_ARENA_MAP || a.count > LKL_RAM_ARENA_DMAPWALK)))
+    if (a.cmd < LKL_RAM_DONATE || a.cmd > LKL_RAM_MAP_ROOM || (a.cmd == LKL_RAM_PROBE && (a.count == 0 || a.count > 8)) || (a.flags & ~(LKL_RAM_F_LEAVES | LKL_RAM_F_DMAP | LKL_RAM_F_KLEAVES)) != 0 || (a.cmd == LKL_RAM_DONATE && (a.count == 0 || a.count > LKL_RAM_MAX_EXTENTS)) || (a.cmd == LKL_RAM_ARENA && (a.count < LKL_RAM_ARENA_MAP || a.count > LKL_RAM_ARENA_DMAPWALK)))
         return LKL_EINVAL;
     e = lkl_target_ram_ctl(td, &a);
     if (c_out(cf, &a, arg, sizeof(a)) != 0 && e == 0)
@@ -242,48 +238,6 @@ static int op_rammap(void *td, void *arg, unsigned cf)
     if (a.cmd < LKL_RAMMAP_MAP || a.cmd > LKL_RAMMAP_WINDOW_CLOSE || (a.flags & ~LKL_RAMMAP_F_WRITE) != 0 || (a.cmd == LKL_RAMMAP_MAP && (a.count == 0 || a.count > LKL_RAMMAP_MAX_SEGS)))
         return LKL_EINVAL;
     e = lkl_target_rammap_ctl(td, &a);
-    if (c_out(cf, &a, arg, sizeof(a)) != 0 && e == 0)
-        e = LKL_EFAULT;
-    return e;
-}
-
-static int op_dmempool(void *td, void *arg, unsigned cf)
-{
-    struct lkl_ctl_dmempool_args a;
-    int e;
-
-#if !LKL_TARGET_DMEM_POOL
-    (void)td; (void)arg; (void)cf; (void)a; (void)e;
-    return LKL_ENOSYS;
-#else
-    e = get_args(cf, arg, &a, sizeof(a));
-    if (e)
-        return e;
-    if (a.cmd < LKL_DMEMPOOL_EXPORT || a.cmd > LKL_DMEMPOOL_QUERY_BO || a.flags != 0)
-        return LKL_EINVAL;
-    e = lkl_target_dmempool_ctl(td, &a);
-    if (e == 0 && a.cmd == LKL_DMEMPOOL_BUSY)
-        a.nslots = lkl_win_pool_busy(a.handle, a.va, a.len);          /* after the target's range check; the window owns the slots */
-    if (c_out(cf, &a, arg, sizeof(a)) != 0 && e == 0)
-        e = LKL_EFAULT;
-    return e;
-#endif
-}
-
-static int op_balloon(void *td, void *arg, unsigned cf)
-{
-    struct lkl_ctl_balloon_args a;
-    int e;
-
-    if (!LKL_TARGET_RAM_DONATION && !LKL_CORE_TEST)   /* test blobs: the VM tier's test owner (core/dev/dev_balloon.c) */
-        return LKL_ENOSYS;
-    e = get_args(cf, arg, &a, sizeof(a));
-    if (e)
-        return e;
-    if (a.cmd < LKL_BALLOON_TARGET || a.cmd > LKL_BALLOON_RUNS ||
-        a.flags != 0 || a.pad != 0)
-        return LKL_EINVAL;
-    e = lkl_dev_balloon_ctl(td, &a);
     if (c_out(cf, &a, arg, sizeof(a)) != 0 && e == 0)
         e = LKL_EFAULT;
     return e;
@@ -514,9 +468,9 @@ static int op_test(unsigned op, void *arg, unsigned cf)
     case LKL_CTL_TEST_RAM_PA: {
         lkl_u64 off = (lkl_u64)a.value - lkl_host_ram_base();
 
-        if (lkl_ram_frame == (void *)0 || off / 4096 >= lkl_ram_nframes)
+        if (!lkl_ram_present() || off / 4096 >= lkl_ram_nframes)
             return 34;                  /* ERANGE */
-        a.value = (lkl_s64)(lkl_ram_frame[off / 4096].pa + (off & 4095));
+        a.value = (lkl_s64)(lkl_ram_frame_pa(off / 4096) + (off & 4095));
         return c_out(cf, &a, arg, sizeof(a));
     }
     }
@@ -589,8 +543,6 @@ static int route(void *td, unsigned op, void *arg, unsigned cf)
     case LKL_CTL_PREPARE:  return lkl_core_prepare(td, arg, cf);
     case LKL_CTL_RAM:      return op_ram(td, arg, cf);
     case LKL_CTL_RAMMAP:   return op_rammap(td, arg, cf);
-    case LKL_CTL_DMEMPOOL: return op_dmempool(td, arg, cf);
-    case LKL_CTL_BALLOON:  return op_balloon(td, arg, cf);
     case LKL_CTL_CPUSET:   return op_cpuset(td, arg, cf);
     case LKL_CTL_LOG_READ: return lkl_core_log_read(arg, cf);
     case LKL_CTL_SPAWN:    return lkl_core_spawn(td, arg, cf);

@@ -661,12 +661,6 @@ static void test_state_machine(void)
     CHECK(lkl_equal(&lkl_core_imports, &g_imp, sizeof(g_imp)));
     CHECK_EQ(lkl_keep.reset_active, 0);
     CHECK_EQ(lkl_keep.inflight, 0);
-    {                                                           /* LKL_CTL_DMEMPOOL: a FreeBSD-target core has no pools (ENOSYS, before it reads its arguments); the op is in range, so it is not EINVAL */
-        struct lkl_ctl_dmempool_args dp = { sizeof(dp) };
-
-        dp.cmd = LKL_DMEMPOOL_QUERY;
-        CHECK_EQ(ctl(LKL_CTL_DMEMPOOL, &dp), LKL_TARGET_DMEM_POOL ? 0 : LKL_ENOSYS);
-    }
 
     /* DEAD: reports a reason; RESET allowed once drained */
     CHECK_EQ(test_op(LKL_CTL_TEST_SET_STATE, 0, LKL_STATE_RUNNING), 0);

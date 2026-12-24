@@ -412,6 +412,10 @@ mm_attach(void *opaque, lkl_u64 mm_id, lkl_s32 pid, lkl_s32 tid, lkl_u64 *granul
         err = -E_BUSY;
     } else if (vp->state == ST_RELEASED) {
         err = -E_SHUTDOWN;
+#ifndef MM_PROJ_TARGET_HOOKS
+    } else if (KI->pmap_young == NULL) {
+        err = -E_NOSYS;                         /* a FreeBSD loader without the accessed-bit thunk (lkl_kimports.h v8) cannot age the endpoint's pages */
+#endif
     } else {
         vm = KI->vmspace_acquire_ref(vp->proc);
         if (vm == NULL) {
@@ -683,6 +687,27 @@ mm_release(void *opaque, lkl_u64 mm_id)
     return err;
 }
 
+/*
+ * Accessed bit (lkl_mm.h `young`).  Linux holds a PTE spinlock and has pinned this projector (detach and release wait for the pin), so the vmproj mutex is never taken:
+ * state and pmap were published before the attach's release store and stay until release, which cannot run while the pin is held.  The target reads and clears the
+ * bits: the PS5 walks the tables it owns without a lock (mm_proj_target.inc); the FreeBSD targets ask the loader's pmap thunk, which only TRIES the pmap lock.
+ */
+static int
+mm_young(void *opaque, lkl_u64 mm_id, lkl_u64 address, lkl_u64 length)
+{
+    struct lkl_vmproj *vp = opaque;
+
+    if (vp == NULL || !range_ok(address, length))
+        return -E_INVAL;
+    if (__atomic_load_n(&vp->state, __ATOMIC_ACQUIRE) != ST_ATTACHED || vp->mm_id != mm_id)
+        return 0;
+#ifdef MM_PROJ_TARGET_HOOKS
+    return target_young(vp, address, length);
+#else
+    return KI->pmap_young(vp->pmap, address, address + length) != 0;
+#endif
+}
+
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
 /* Diagnostic-only read-only walk: vp->lock precedes the native pmap lock. */
 static int mm_audit_next(void *opaque, lkl_u64 start, lkl_u64 end,
@@ -710,7 +735,7 @@ static int mm_audit_frame(lkl_u64 offset, lkl_u64 *pa)
         return -E_INVAL;
     idx = offset / PAGE_SZ;
     if (idx < lkl_ram_nframes) {
-        *pa = lkl_ram_frame[idx].pa;
+        *pa = lkl_ram_frame_pa(idx);
         return 0;
     }
 #ifdef MM_PROJ_TARGET_HOOKS
@@ -725,6 +750,7 @@ const struct lkl_mm_ops lkl_mm_ops = {
     .project = mm_project,
     .release = mm_release,
     .project_checked = mm_project_checked,
+    .young = mm_young,
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
     .size = sizeof(struct lkl_mm_ops),
     .audit_next = mm_audit_next,

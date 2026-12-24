@@ -7,8 +7,10 @@ static void srv_reset(void)
 {
     srv_stop();
     srv_kill_all();
+    __atomic_store_n(&g_srv_exited, 0, __ATOMIC_RELEASE);
     srv_release_keepalive();
     srv_free_log();
+    srv_guest_reset();
     pthread_mutex_lock(&S.mu);
     S.nconns = 0;
     S.rb_arrived = S.rb_released = 0;
@@ -91,7 +93,9 @@ static void test_identity(void)
     CHECK(mmio_rc(R_CONFIG + 20, &v, 4, 0) == 0 && v == 0);                       /* publication sequence */
     CHECK(mmio_rc(R_CONFIG + 24, &v, 4, 0) == 0 && v == 0);                       /* no VideoOut phase yet */
     CHECK(mmio_rc(R_CONFIG + 28, &v, 4, 0) == 0 && v == 0);
-    CHECK(mmio_rc(R_CONFIG + 32, &v, 4, 0) != 0);
+    CHECK(mmio_rc(R_CONFIG + 32, &v, 4, 0) == 0 && v == 0);                       /* lkl_pool_chunks_wanted (the mock server wants none) */
+    CHECK(mmio_rc(R_CONFIG + 36, &v, 4, 0) == 0 && v == 0);                       /* lkl_backing_wanted_res */
+    CHECK(mmio_rc(R_CONFIG + 40, &v, 4, 0) != 0);
     CHECK(mmio_rc(R_CONFIG + 4, &v, 4, 1) == 0);                                    /* events_clear */
     /* the shared memory regions: id 1 = the host-visible blob window, everything else absent (length ~0) */
     mmio_w(R_SHM_SEL, 1);
@@ -107,10 +111,10 @@ static void test_identity(void)
     CHECK(mmio_r(R_SHM_LEN_LO) == 0xffffffffu && mmio_r(R_SHM_LEN_HI) == 0xffffffffu);
     mmio_w(R_SHM_SEL, 1);
     CHECK(mmio_rc(R_SHM_LEN_LO, &v, 2, 0) != 0);                                     /* registers are 32 bit */
-    /* BOOT: one throw-away Venus-only connection, no implicit virgl probing. */
+    /* BOOT: one Venus-only connection, no implicit virgl probing; it stays open as the pool subscription (dir, kq, that socket). */
     st = gs();
-    CHECK(st.capset_size == 44 && st.nthreads == 2 && st.native_fds == 2 && st.connects == 1 && st.ctx_live == 0);
-    CHECK(conn_cmds(0, cmds, 16) == 3 && cmds[0] == 8 && cmds[1] == 11 && cmds[2] == 16);
+    CHECK(st.capset_size == 44 && st.nthreads == 2 && st.native_fds == 3 && st.connects == 1 && st.ctx_live == 0);
+    CHECK(conn_cmds(0, cmds, 16) == 5 && cmds[0] == 8 && cmds[1] == 11 && cmds[2] == 15 && cmds[3] == 16 && cmds[4] == 0x126);
     {
         const struct srv_log *l = srv_nth(0, 8, 0);
 
@@ -265,7 +269,7 @@ static void test_capset(void)
         CHECK(head >= 0 && vq_wait(1, head, &len, 4000) == 0 && len == 0);
     }
     st = gs();
-    CHECK(st.cursor_requests == 1 && st.malformed >= 6 && st.ctx_live == 0 && st.native_fds == 2);
+    CHECK(st.cursor_requests == 1 && st.malformed >= 6 && st.ctx_live == 0 && st.native_fds == 3);
     CHECK(st.requests == st.resp_ok + st.resp_err);
     CHECK(__atomic_load_n(&g_irq_triggers, __ATOMIC_RELAXED) > 0);                   /* completions raise the virtio irq */
     CHECK(mmio_r(R_INT_STATUS) != 0);
@@ -396,13 +400,7 @@ static void test_contexts(void)
     for (c = 1; c <= N; c += 37) {
         const struct srv_log *l;
 
-#if LKL_TARGET_DMEM_POOL
-        CHECK(conn_cmds(c, cmds, 16) == 7 && cmds[0] == 8 && cmds[1] == 11 && cmds[2] == 16 && cmds[3] == 15 && cmds[4] == 15 && cmds[5] == 15 && cmds[6] == 17);   /* + GET_PARAM(0x10A3) */
-        l = srv_nth(c, 15, 2);
-        CHECK(l != NULL && l->len == 1 && l->w[0] == 0x10A3);
-#else
         CHECK(conn_cmds(c, cmds, 16) == 6 && cmds[0] == 8 && cmds[1] == 11 && cmds[2] == 16 && cmds[3] == 15 && cmds[4] == 15 && cmds[5] == 17);
-#endif
         l = srv_nth(c, 11, 0);
         CHECK(l != NULL && l->w[0] == 4);
         l = srv_nth(c, 15, 0);
@@ -410,7 +408,7 @@ static void test_contexts(void)
         l = srv_nth(c, 17, 0);
         CHECK(l != NULL && l->len == 1 && l->w[0] == 4);                              /* CONTEXT_INIT(4) */
     }
-    CHECK(WAIT_STAT32(native_fds, 2, 3000));                                          /* the sockets are closed again */
+    CHECK(WAIT_STAT32(native_fds, 3, 3000));                                          /* the sockets are closed again */
     CHECK(wait_for(srv_alive_conns, 3000) == 1 || srv_alive_conns() == 0);
     /* id rules */
     CHECK(c_ctx_create(0, 4) == VR_BAD_CTX);
@@ -465,7 +463,7 @@ static void test_quota(void)
     CHECK(st.ctx_live == 2 && st.ctx_lost_live == 1 && st.ctx_rejected == 1 && st.ctx_lost == 1 && srv_total_conns() == 3);   /* BOOT + 2 contexts */
     mkh(&h, VC_CTX_CREATE, 0, 0, 3, 0);
     CHECK(c_submit(3, 0, 0, "abcd", 4) == VR_UNSPEC);                                /* later commands on a LOST context fail at once */
-    CHECK(c_blob(3, 1, 2, 3, 1, 4096, 0) == VR_UNSPEC);
+    CHECK(c_blob(3, 1, 2, 3, 1, 4096, 0) == VR_BAD_CTX);                                  /* nothing is sent for a lost context */
     CHECK(c_res(VC_ATTACH, 3, 1) == VR_BAD_RES || c_res(VC_ATTACH, 3, 1) == VR_UNSPEC);
     CHECK(c_ctx_create(3, 4) == VR_BAD_CTX);                                          /* the LOST id still exists */
     CHECK(c_ctx_destroy(3) == VR_OK && gs().ctx_lost_live == 0);
@@ -510,7 +508,7 @@ static void test_quota(void)
     for (i = 66; i <= 128; i++)
         CHECK(c_ctx_destroy((u32)i) == VR_OK);
     st = gs();
-    CHECK(st.ctx_live == 0 && st.ctx_lost_live == 0 && st.native_fds == 2);
+    CHECK(st.ctx_live == 0 && st.ctx_lost_live == 0 && st.native_fds == 3);
     gpu_down();
     check_baseline("quota-table");
 }
@@ -747,7 +745,7 @@ static void test_fences(void)
     CHECK(WAIT_STAT32(fences_pending, 0, 2000));
     st = gs();
     CHECK(st.fences_submitted == 1 && st.fences_completed == 1 && st.doorbells_fired == 1 && st.waits_armed == 1);
-    CHECK(WAIT_STAT32(native_fds, 3, 2000));                                              /* the doorbell was closed again: dir, kq, the context's socket */
+    CHECK(WAIT_STAT32(native_fds, 4, 2000));                                              /* the doorbell was closed again: dir, kq, the pool subscription, the context's socket */
 
     /* several outstanding on one ring: a wait for the OLDEST pending fence at a time; each fence completes when its own sync point is reached, in order */
     g_vq[0].norder = 0;
@@ -865,7 +863,7 @@ static void test_fences(void)
     }
     st = gs();
     CHECK(st.fences_submitted == 200 && st.fences_completed == 200 && st.fences_pending == 0 && st.doorbells_fired >= 100);
-    CHECK(WAIT_STAT32(native_fds, 3, 2000));
+    CHECK(WAIT_STAT32(native_fds, 4, 2000));
     CHECK(c_ctx_destroy(1) == VR_OK);
     gpu_down();
     check_baseline("fences-auto");
@@ -913,14 +911,14 @@ static void test_lost(void)
             CHECK(ph == 1 || st.doorbell_eof + st.socket_eof >= 1);
             CHECK(c_submit(1, 0, 0, "abcd", 4) == VR_UNSPEC);                             /* later commands fail at once */
             CHECK(g_last_hdr.pad[0] == 3 && (g_last_hdr.pad[1] == 8 || g_last_hdr.pad[1] == 9));    /* GW_CTX_NOT_LIVE, and why it is gone */
-            CHECK(c_blob(1, 8, 2, 3, 1, 4096, 0) == VR_UNSPEC);
+            CHECK(c_blob(1, 8, 2, 3, 1, 4096, 0) == VR_BAD_CTX);
             CHECK(c_ctx_destroy(1) == VR_OK);
             CHECK(c_submit(1, 0, 0, "abcd", 4) == VR_BAD_CTX && g_last_hdr.pad[0] == 2 && g_last_hdr.pad[1] == 0);    /* GW_CTX_UNKNOWN */
         } else {
             CHECK(st.ctx_lost == 0 && st.ctx_destroyed == 1);
             CHECK(c_submit(1, 0, 0, "abcd", 4) == VR_BAD_CTX && g_last_hdr.pad[0] == 2 && g_last_hdr.pad[1] == 0);
         }
-        CHECK(WAIT_STAT32(native_fds, 4, 3000));                                          /* dir, kq, context 2's socket and doorbell: context 1's are closed */
+        CHECK(WAIT_STAT32(native_fds, 5, 3000));                                          /* dir, kq, the pool subscription, context 2's socket and doorbell: context 1's are closed */
         srv_signal(2, 1, 1);
         CHECK(vg_wait(&a[5], &used, 4000) == 0 && expect_fence(&a[5], VR_OK, 90, 2, 0));
         CHECK(c_ctx_destroy(2) == VR_OK);
@@ -1092,7 +1090,7 @@ static void test_blobs(void)
         CHECK(l != NULL && l->len == 6 && l->w[0] == 2 && l->w[1] == 3 && l->w[2] == 8292 && l->w[3] == 0 && l->w[4] == (u32)id5 && l->w[5] == (u32)(id5 >> 32));
     }
     st = gs();
-    CHECK(st.blobs_created == 1 && st.blobs_live == 1 && st.blob_bytes_live == 8292 && st.blobs_mapped_live == 0 && st.native_fds == 5);
+    CHECK(st.blobs_created == 1 && st.blobs_live == 1 && st.blob_bytes_live == 8292 && st.blobs_mapped_live == 0 && st.native_fds == 6);
     CHECK(srv_live_res(1) == 1);
     lkl_win_stats_get(&ws);
     CHECK(ws.slots_live == 0);                                                             /* nothing is wired before MAP_BLOB */
@@ -1128,9 +1126,9 @@ static void test_blobs(void)
     CHECK(c_res(VC_UNREF, 0, 0) == VR_BAD_RES);
     /* CREATE_BLOB rejections: nothing reaches the server */
     CHECK(c_blob(1, 5, 2, 3, 1, 4096, 0) == VR_BAD_RES && c_blob(1, 0, 2, 3, 1, 4096, 0) == VR_BAD_RES);   /* exists / id 0 */
-    CHECK(c_blob(1, 20, 1, 3, 1, 4096, 0) == VR_UNSPEC && c_blob(1, 20, 3, 3, 1, 4096, 0) == VR_UNSPEC);   /* GUEST, HOST3D_GUEST */
-    CHECK(c_blob(1, 20, 1, 3, 1, 4096, 5) == VR_UNSPEC && c_blob(1, 20, 3, 3, 1, 4096, 5) == VR_UNSPEC);   /* with backing entries */
-    CHECK(c_blob(1, 20, 0, 3, 1, 4096, 0) == VR_UNSPEC && c_blob(1, 20, 99, 3, 1, 4096, 0) == VR_UNSPEC);
+    CHECK(c_blob(1, 20, 1, 3, 1, 4096, 0) == VR_BAD_PARAM && c_blob(1, 20, 3, 3, 1, 4096, 0) == VR_BAD_PARAM);   /* GUEST, HOST3D_GUEST */
+    CHECK(c_blob(1, 20, 1, 3, 1, 4096, 5) == VR_BAD_PARAM && c_blob(1, 20, 3, 3, 1, 4096, 5) == VR_BAD_PARAM);   /* with backing entries */
+    CHECK(c_blob(1, 20, 0, 3, 1, 4096, 0) == VR_BAD_PARAM && c_blob(1, 20, 99, 3, 1, 4096, 0) == VR_BAD_PARAM);
     CHECK(c_blob(1, 20, 2, 3, 1, 4096, 1) == VR_BAD_PARAM);                                 /* HOST3D with entries */
     CHECK(c_blob(1, 20, 2, 3, 1, 0, 0) == VR_BAD_PARAM && c_blob(1, 20, 2, 3, 1, (1ull << 30) + 1, 0) == VR_BAD_PARAM);
     CHECK(c_blob(1, 20, 2, 0x100, 1, 4096, 0) == VR_BAD_PARAM);                             /* unknown flag */
@@ -1178,7 +1176,7 @@ static void test_blobs(void)
     CHECK(c_res(VC_UNREF, 0, 6) == VR_BAD_RES);
     CHECK(c_map(6, 0xf000, &mi) == VR_BAD_RES);
     st = gs();
-    CHECK(st.blobs_live == 4 && st.blobs_unref == 1 && st.blob_bytes_live == 8292 + 4096 + 8192 + 4096 && st.native_fds == 8);
+    CHECK(st.blobs_live == 4 && st.blobs_unref == 1 && st.blob_bytes_live == 8292 + 4096 + 8192 + 4096 && st.native_fds == 9);
     /* ctx destroy: the blobs stay (resources are independent of contexts); unref afterwards sends nothing */
     CHECK(c_ctx_destroy(1) == VR_OK);
     CHECK(page_ok(0x40000, id5, 8292, 1) && lkl_win_page(LKL_GPU_REGION_BASE + 0x13000, 1, &pg) == 0);
@@ -1190,7 +1188,7 @@ static void test_blobs(void)
     CHECK(st.blobs_live == 0 && st.blob_bytes_live == 0 && st.blobs_mapped_live == 0 && st.blobs_created == 5 && st.blobs_unref == 5);
     lkl_win_stats_get(&ws);
     CHECK(ws.slots_live == 0 && ws.bytes_live == 0 && __atomic_load_n(&shm_maps_live, __ATOMIC_SEQ_CST) == 0);
-    CHECK(WAIT_STAT32(native_fds, 3, 3000));                                                /* dir, kq, context 2's socket */
+    CHECK(WAIT_STAT32(native_fds, 4, 3000));                                                /* dir, kq, the pool subscription, context 2's socket */
     CHECK(c_ctx_destroy(2) == VR_OK);
     /* a failing shm_map: OUT_OF_MEMORY, the blob stays created and can be mapped later */
     CHECK(c_ctx_create(3, 4) == VR_OK && c_blob(3, 50, 2, 3, 50, 4096, 0) == VR_OK);
@@ -1215,7 +1213,7 @@ static void test_blobs(void)
             }
             CHECK(c_blob(3, 50000, 2, 2, 1, 4096, 0) == VR_OOM);
             st = gs();
-            CHECK(st.blobs_live == T_RES_MAX && st.blob_bytes_live == (u64)T_RES_MAX * 4096u && st.native_fds == 2 + 1 + T_RES_MAX);
+            CHECK(st.blobs_live == T_RES_MAX && st.blob_bytes_live == (u64)T_RES_MAX * 4096u && st.native_fds == 3 + 1 + T_RES_MAX);
             for (i = (int)T_RES_MAX; i >= 2; i -= 2)                                           /* free the even ones, newest first */
                 if (c_res(VC_UNREF, 0, 1000 + (u32)i) != VR_OK) {
                     CHECK(!"blob table churn free");
@@ -1240,7 +1238,7 @@ static void test_blobs(void)
         }
     }
     CHECK(c_ctx_destroy(3) == VR_OK);
-    CHECK(WAIT_STAT32(native_fds, 2, 3000));
+    CHECK(WAIT_STAT32(native_fds, 3, 3000));
     gpu_down();
     check_baseline("blobs");
 }
@@ -1470,11 +1468,7 @@ static void test_import(void)
     srv_reset();
     CHECK(gpu_up(&GC_DEFAULT) == 0);
     CHECK(c_ctx_create(1, 4) == VR_OK && c_ctx_create(2, 4) == VR_OK);
-#if LKL_TARGET_DMEM_POOL
-    CHECK(srv_count(1, 15) == 3 && srv_count(2, 15) == 3);                                  /* MAX_TIMELINE_COUNT, the import probe, the direct-blob probe (0x10A3) */
-#else
     CHECK(srv_count(1, 15) == 2 && srv_count(2, 15) == 2);                                  /* MAX_TIMELINE_COUNT, then the import probe */
-#endif
     CHECK(c_blob(1, 50, 2, 7, 1, 4096, 0) == VR_OK);
     CHECK(c_res(VC_ATTACH, 2, 50) == VR_BAD_RES && c_res(VC_DETACH, 2, 50) == VR_BAD_RES);
     CHECK(srv_count(-1, 0x100) == 0 && gs().imports == 0 && gs().import_errors == 0);
@@ -1596,7 +1590,7 @@ static void test_import_upper_slots(void)
     CHECK(c_ctx_destroy(1) == VR_OK && c_ctx_destroy(65) == VR_OK);
     for (i = 2; i <= 64; i++)
         CHECK(c_ctx_destroy((u32)i) == VR_OK);
-    CHECK(gs().ctx_live == 0 && gs().ctx_lost_live == 0 && gs().native_fds == 2);
+    CHECK(gs().ctx_live == 0 && gs().ctx_lost_live == 0 && gs().native_fds == 3);
     gpu_down();
     check_baseline("import-upper-slots");
 }
@@ -1644,7 +1638,7 @@ static void test_blob_server(void)
             }
             CHECK(WAIT_STAT32(ctx_lost_live, 1, 3000));
             CHECK(WAIT_STAT32(native_fds, base_fds - 1, 3000));                                                       /* the socket and any received descriptors are gone */
-            CHECK(c_blob(2, 200 + (u32)i, 2, 3, 5, 4096, 0) == VR_UNSPEC);                                           /* a lost context: fails at once */
+            CHECK(c_blob(2, 200 + (u32)i, 2, 3, 5, 4096, 0) == VR_BAD_CTX);                                           /* a lost context: fails at once */
             CHECK(c_ctx_destroy(2) == VR_OK);
         }
     }
@@ -1717,7 +1711,7 @@ static void test_server_fails(void)
         CHECK(c_ctx_destroy(1) == VR_OK);
         srv_misbehave(0, 0, 0);
         CHECK(c_ctx_create(2, 4) == VR_OK && c_ctx_destroy(2) == VR_OK);                        /* the device recovers */
-        CHECK(WAIT_STAT32(native_fds, 2, 3000));
+        CHECK(WAIT_STAT32(native_fds, 3, 3000));
         gpu_down();
         check_baseline("server-fails");
     }
@@ -1762,7 +1756,7 @@ static void test_server_hang(void)
     srv_kill_later(18, 500);
     CHECK(c_blob(3, 1, 2, 3, 1, 4096, 0) == VR_UNSPEC);
     CHECK(c_ctx_destroy(3) == VR_OK);
-    CHECK(WAIT_STAT32(native_fds, 2, 3000));
+    CHECK(WAIT_STAT32(native_fds, 3, 3000));
     /* a server that answers slowly (below the timeout) is fine */
     __atomic_store_n(&S.slow_ms, 40, __ATOMIC_SEQ_CST);
     CHECK(c_ctx_create(4, 4) == VR_OK && c_ctx_destroy(4) == VR_OK);
@@ -2144,7 +2138,7 @@ static void test_fuzz_server(void)
     srv_misbehave(0, 0, 0);
     CHECK(WAIT_STAT32(fences_pending, 0, 5000));
     CHECK(c_ctx_create(77, 4) == VR_OK && c_submit(77, 0, 0, "abcd", 4) == VR_OK && c_ctx_destroy(77) == VR_OK);
-    CHECK(WAIT_STAT32(native_fds, 2, 5000) && gs().ctx_live == 0);
+    CHECK(WAIT_STAT32(native_fds, 3, 5000) && gs().ctx_live == 0);
     gpu_down();
     check_baseline("fuzz-server");
 }
@@ -2435,258 +2429,3 @@ static void test_add_failures(void)
 /* END_OF_PART_4D */
 /* END_OF_PART_4A */
 
-#if LKL_TARGET_DMEM_POOL
-/* ---- direct-memory pool blobs (docs/PS5_DMEM_BLOB_POOL.md): the target's pool table is faked here ---------------------------------------------------------------------------------------------- */
-static struct dmp { unsigned long long handle; int live, refs; unsigned nruns; struct { unsigned long long pa, bytes; } run[4]; } dp;
-
-int lkl_target_dmem_pool_ref(lkl_u64 handle, lkl_u64 off, lkl_u64 len)
-{
-    unsigned long long total = 0;
-    unsigned i;
-
-    if (!dp.live || handle != dp.handle)
-        return 2;
-    for (i = 0; i < dp.nruns; i++)
-        total += dp.run[i].bytes;
-    if ((off & 16383) != 0 || len == 0 || off > total || len > total - off)
-        return 22;
-    dp.refs++;
-    return 0;
-}
-void lkl_target_dmem_pool_unref(lkl_u64 handle)
-{
-    if (dp.live && handle == dp.handle && dp.refs > 0)
-        dp.refs--;
-}
-int lkl_target_dmem_pool_pa(lkl_u64 handle, lkl_u64 off, lkl_u64 *pa)
-{
-    unsigned long long base = 0;
-    unsigned i;
-
-    if (!dp.live || handle != dp.handle)
-        return 2;
-    for (i = 0; i < dp.nruns; i++) {
-        if (off >= base && off - base < dp.run[i].bytes) {
-            *pa = dp.run[i].pa + (off - base);
-            return 0;
-        }
-        base += dp.run[i].bytes;
-    }
-    return 22;
-}
-
-static void dmem_reset(void)
-{
-    memset(&dp, 0, sizeof(dp));
-    dp.handle = 0x50003;
-    dp.live = 1;
-    dp.nruns = 2;
-    dp.run[0].pa = 0x80000000ull;
-    dp.run[0].bytes = 0x400000;
-    dp.run[1].pa = 0xC0000000ull;
-    dp.run[1].bytes = 0x400000;
-    __atomic_store_n(&S.dmem_support, 1, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&S.dmem_pool, dp.handle, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&S.dmem_next, 0, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&S.dmem_kind, -1, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&S.dmem_bad, 0, __ATOMIC_SEQ_CST);
-}
-
-#define REGION_ADDR(off) (LKL_GPU_REGION_BASE + (off))
-static void test_dmem_blobs(void)
-{
-    struct gcfg gc = GC_DEFAULT;
-    struct lkl_gpu_stats st0, st;
-    struct lkl_win_stats ws;
-    u32 mi = 0;
-    u64 pa = 0, kva = 0;
-    void *pg = NULL;
-    int fd = -1;
-
-    srv_reset();
-    dmem_reset();
-    gc.region = 1ull << 24;
-    CHECK(gpu_up(&gc) == 0);
-    CHECK(c_ctx_create(1, 4) == VR_OK);
-    CHECK(srv_count(-1, 15) >= 1);                                                         /* GET_PARAM probes ran (incl. 0x10A3) */
-    st0 = gs();
-
-    /* kind 1: MAPPABLE only -> a slice of the pool, no descriptor, no wired memory */
-    CHECK(c_blob(1, 60, 2, 1, 600, 0x8000, 0) == VR_OK);
-    st = gs();
-    CHECK(st.blobs_live == 1 && st.native_fds == st0.native_fds && dp.refs == 0);          /* no descriptor in the kproc table; the pool is referenced by the MAP, not by the create */
-    CHECK(c_map(60, 0x10000, &mi) == VR_MAP_INFO && mi == 1 && dp.refs == 1);
-    lkl_win_stats_get(&ws);
-    CHECK(ws.slots_live == 1 && ws.bytes_live == 0);                                       /* nothing wired: the budget is untouched */
-    CHECK(lkl_win_pa(REGION_ADDR(0x10000), 3, &pa) == 0 && pa == 0x80000000ull);
-    CHECK(lkl_win_pa(REGION_ADDR(0x10000 + 0x7000), 3, &pa) == 0 && pa == 0x80007000ull);
-    CHECK(lkl_win_pa(REGION_ADDR(0x10000 + 0x8000), 1, &pa) == -19);                       /* beyond the blob */
-    CHECK(lkl_win_pa(REGION_ADDR(0x10000), 4, &pa) == -13);                                /* never executable */
-    CHECK(lkl_win_page(REGION_ADDR(0x10000), 1, &pg) == -19 && lkl_win_kva(REGION_ADDR(0x10000), 1, &kva) == -19);   /* no vm_page, no kernel address */
-    CHECK(lkl_gpu_blob_export(60, &fd) != 0 && fd < 0);                                     /* S2: no descriptor to hand out */
-
-    /* a second slice continues the pool; a size that is not a multiple of 16 KiB still takes whole 16 KiB of pool; the pool slice is the blob's, not shared */
-    CHECK(c_blob(1, 61, 2, 1, 601, 0x2800, 0) == VR_OK && c_map(61, 0x20000, &mi) == VR_MAP_INFO && dp.refs == 2);
-    CHECK(lkl_win_pa(REGION_ADDR(0x20000), 3, &pa) == 0 && pa == 0x80008000ull);           /* slice offset 0x8000 */
-    CHECK(lkl_win_pa(REGION_ADDR(0x20000 + 0x2000), 3, &pa) == 0 && pa == 0x8000a000ull);
-    CHECK(lkl_win_pa(REGION_ADDR(0x20000 + 0x3000), 1, &pa) == -19);                       /* the slot is exactly roundup(size, 4096) */
-
-    /* MAP_BLOB refusals take no pool reference and leave the blob unmapped */
-    CHECK(c_blob(1, 62, 2, 1, 602, 0x4000, 0) == VR_OK);
-    CHECK(c_map(62, 0x31000, &mi) == VR_BAD_PARAM && dp.refs == 2);                        /* guest offset not 16 KiB aligned (the projector's owner granule) */
-    CHECK(c_map(62, 0x20000, &mi) == VR_BAD_PARAM && dp.refs == 2);                        /* overlaps blob 61 */
-    dp.live = 0;
-    CHECK(c_map(62, 0x30000, &mi) == VR_BAD_PARAM && dp.refs == 2);                        /* the pool is gone (HALT order broken / released): INVALID_PARAMETER, never a stale mapping */
-    dp.live = 1;
-    CHECK(c_map(62, 0x30000, &mi) == VR_MAP_INFO && dp.refs == 3);
-    CHECK(lkl_win_pa(REGION_ADDR(0x30000), 3, &pa) == 0 && pa == 0x8000c000ull);
-
-    /* a shareable blob stays legacy (kind 0 = SHM descriptor), whatever the pool offers */
-    CHECK(c_blob(1, 63, 2, 3, 603, 0x4000, 0) == VR_OK);
-    st = gs();
-    CHECK(st.native_fds == st0.native_fds + 1);
-    CHECK(c_map(63, 0x40000, &mi) == VR_MAP_INFO && dp.refs == 3);
-    CHECK(lkl_win_page(REGION_ADDR(0x40000), 3, &pg) == 0);
-    CHECK(lkl_gpu_blob_export(63, &fd) == 0 && fd >= 0);
-    if (fd >= 0)
-        close(fd);
-
-    /* UNMAP / UNREF give the references back exactly once, in any order */
-    CHECK(c_res(VC_UNMAP, 0, 60) == VR_OK && dp.refs == 2 && lkl_win_pa(REGION_ADDR(0x10000), 1, &pa) == -19);
-    CHECK(c_res(VC_UNMAP, 0, 60) == VR_UNSPEC && dp.refs == 2);                           /* not mapped any more */
-    CHECK(c_map(60, 0x10000, &mi) == VR_MAP_INFO && dp.refs == 3);                         /* the same slice maps again */
-    CHECK(c_res(VC_UNREF, 0, 61) == VR_OK && dp.refs == 2);                                /* UNREF of a mapped blob unmaps it first */
-    CHECK(c_res(VC_UNREF, 0, 62) == VR_OK && dp.refs == 1);
-    CHECK(c_res(VC_UNREF, 0, 63) == VR_OK && dp.refs == 1);
-    CHECK(c_res(VC_UNREF, 0, 60) == VR_OK && dp.refs == 0);
-    lkl_win_stats_get(&ws);
-    CHECK(ws.slots_live == 0 && gs().blobs_live == 0 && gs().native_fds == st0.native_fds);
-
-    /* a live kind-1 slot at teardown: the window drains it (the pool reference goes back) */
-    CHECK(c_blob(1, 64, 2, 1, 604, 0x4000, 0) == VR_OK && c_map(64, 0x50000, &mi) == VR_MAP_INFO && dp.refs == 1);
-    CHECK(c_ctx_destroy(1) == VR_OK);
-    gpu_down();
-    CHECK(dp.refs == 0);
-    check_baseline("dmem-blobs");
-
-    /* the server breaks the contract: the context is lost (nothing reaches Linux as a mapping), a later context is fine */
-    srv_reset();
-    dmem_reset();
-    gc = (struct gcfg)GC_DEFAULT;
-    gc.region = 1ull << 24;
-    CHECK(gpu_up(&gc) == 0 && c_ctx_create(1, 4) == VR_OK);
-    __atomic_store_n(&S.dmem_kind, 1, __ATOMIC_SEQ_CST);
-    CHECK(c_blob(1, 70, 2, 3, 700, 0x4000, 0) == VR_UNSPEC);                                /* kind 1 for a SHAREABLE blob */
-    CHECK(gs().ctx_live == 0);
-    CHECK(c_ctx_create(2, 4) == VR_OK);
-    CHECK(c_blob(2, 71, 2, 2, 701, 0x4000, 0) == VR_UNSPEC);                                /* kind 1 for a blob that is not MAPPABLE */
-    CHECK(c_ctx_create(3, 4) == VR_OK);
-    __atomic_store_n(&S.dmem_kind, -1, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&S.dmem_bad, 1, __ATOMIC_SEQ_CST);                                     /* reserved word nonzero */
-    CHECK(c_blob(3, 72, 2, 1, 702, 0x4000, 0) == VR_UNSPEC);
-    CHECK(c_ctx_create(4, 4) == VR_OK);
-    __atomic_store_n(&S.dmem_bad, 2, __ATOMIC_SEQ_CST);                                     /* slice offset not 16 KiB aligned */
-    CHECK(c_blob(4, 73, 2, 1, 703, 0x4000, 0) == VR_UNSPEC);
-    CHECK(c_ctx_create(5, 4) == VR_OK);
-    __atomic_store_n(&S.dmem_bad, 3, __ATOMIC_SEQ_CST);                                     /* unknown kind */
-    CHECK(c_blob(5, 74, 2, 1, 704, 0x4000, 0) == VR_UNSPEC);
-    __atomic_store_n(&S.dmem_bad, 0, __ATOMIC_SEQ_CST);
-    CHECK(gs().blobs_live == 0 && dp.refs == 0);
-    CHECK(c_ctx_create(6, 4) == VR_OK && c_blob(6, 75, 2, 1, 705, 0x4000, 0) == VR_OK && c_map(75, 0x10000, &mi) == VR_MAP_INFO && dp.refs == 1);
-    CHECK(c_res(VC_UNREF, 0, 75) == VR_OK && dp.refs == 0);
-    gpu_down();
-    check_baseline("dmem-blobs-contract");
-
-    /* a server that never answered the probe keeps today's wire: no kind record, descriptors only */
-    srv_reset();
-    dmem_reset();
-    __atomic_store_n(&S.dmem_support, 0, __ATOMIC_SEQ_CST);
-    gc = (struct gcfg)GC_DEFAULT;
-    gc.region = 1ull << 24;
-    CHECK(gpu_up(&gc) == 0 && c_ctx_create(1, 4) == VR_OK);
-    CHECK(c_blob(1, 80, 2, 1, 800, 0x4000, 0) == VR_OK && c_map(80, 0x10000, &mi) == VR_MAP_INFO && dp.refs == 0);
-    CHECK(lkl_win_page(REGION_ADDR(0x10000), 3, &pg) == 0);
-    CHECK(c_res(VC_UNREF, 0, 80) == VR_OK);
-    gpu_down();
-    check_baseline("dmem-blobs-off");
-}
-
-/* The same pool path for a virgl HOST3D blob (Superposition's 0x2d000-byte GLParticles vertex buffer failed with the server's shm-map ENOMEM, flexible budget): the seven-word virgl wire, the
- * success reply [res id] + the kind record when the connection negotiated GET_PARAM(0x10A3); the [0, errno] refusal reply is unchanged. */
-static void test_dmem_virgl_blobs(void)
-{
-    struct gcfg gc = GC_DEFAULT;
-    struct lkl_gpu_stats st0, st;
-    const struct srv_log *req;
-    u32 mi = 0;
-    u64 pa = 0;
-    void *pg = NULL;
-    int conn;
-
-    srv_reset();
-    dmem_reset();
-    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
-    gc.flags = LKL_GPU_F_VIRGL;
-    gc.region = 1ull << 24;
-    CHECK(gpu_up(&gc) == 0);
-    CHECK(c_ctx_create(11, 2) == VR_OK);
-    req = srv_nth(-1, 17, 0);
-    conn = req ? req->conn : -1;
-    CHECK(conn >= 0);
-    st0 = gs();
-
-    /* MAPPABLE-only virgl blob: a slice of the pool, the Linux resource id is still the id the server echoed */
-    CHECK(c_blob(11, 1900, 2, 1, 0, 0x2d000, 0) == VR_OK);
-    req = srv_nth(conn, 18, 0);
-    CHECK(req != NULL && req->len == 7 && req->w[0] == 2 && req->w[1] == 1 && req->w[2] == 0x2d000 && req->w[6] == 1900);
-    st = gs();
-    CHECK(st.blobs_live == 1 && st.native_fds == st0.native_fds && dp.refs == 0);
-    CHECK(c_map(1900, 0x10000, &mi) == VR_MAP_INFO && dp.refs == 1);
-    CHECK(lkl_win_pa(REGION_ADDR(0x10000), 3, &pa) == 0 && pa == 0x80000000ull);
-    CHECK(lkl_win_pa(REGION_ADDR(0x10000 + 0x2c000), 3, &pa) == 0 && pa == 0x8002c000ull);
-    CHECK(lkl_win_pa(REGION_ADDR(0x10000 + 0x2d000), 1, &pa) == -19);                      /* exactly the blob */
-    CHECK(lkl_win_page(REGION_ADDR(0x10000), 1, &pg) == -19);                              /* no vm_page: it is not host memory */
-
-    /* the next slice continues the pool at the 16 KiB-rounded end of the first (0x30000) */
-    CHECK(c_blob(11, 1901, 2, 1, 0, 0x2d000, 0) == VR_OK && c_map(1901, 0x50000, &mi) == VR_MAP_INFO && dp.refs == 2);
-    CHECK(lkl_win_pa(REGION_ADDR(0x50000), 3, &pa) == 0 && pa == 0x80030000ull);
-
-    /* a SHAREABLE virgl blob keeps the descriptor (kind 0) */
-    CHECK(c_blob(11, 1902, 2, 3, 0, 0x4000, 0) == VR_OK);
-    CHECK(gs().native_fds == st0.native_fds + 1);
-    CHECK(c_map(1902, 0x90000, &mi) == VR_MAP_INFO && dp.refs == 2 && lkl_win_page(REGION_ADDR(0x90000), 3, &pg) == 0);
-
-    /* the server's own refusal reply is untouched by the negotiation, and the connection stays usable */
-    srv_misbehave(MB_BLOB_REFUSE_OOM, 18, 1);
-    CHECK(c_blob(11, 1903, 2, 1, 0, 0x2d000, 0) == VR_OOM);
-    CHECK(c_blob(11, 1903, 2, 1, 0, 0x2d000, 0) == VR_OK);
-
-    CHECK(c_res(VC_UNREF, 0, 1900) == VR_OK && dp.refs == 1);
-    CHECK(c_res(VC_UNREF, 0, 1901) == VR_OK && dp.refs == 0);
-    CHECK(c_res(VC_UNREF, 0, 1902) == VR_OK && c_res(VC_UNREF, 0, 1903) == VR_OK);
-    CHECK(gs().blobs_live == 0 && gs().native_fds == st0.native_fds);
-
-    /* contract violation on the virgl wire: kind 1 for a SHAREABLE blob loses the context */
-    __atomic_store_n(&S.dmem_kind, 1, __ATOMIC_SEQ_CST);
-    CHECK(c_blob(11, 1910, 2, 3, 0, 0x4000, 0) == VR_UNSPEC);
-    CHECK(gs().ctx_live == 0 && dp.refs == 0);
-    gpu_down();
-    CHECK(dp.refs == 0);
-    check_baseline("dmem-virgl-blobs");
-
-    /* a server that did not answer the probe: today's virgl wire, descriptor only */
-    srv_reset();
-    dmem_reset();
-    __atomic_store_n(&S.dmem_support, 0, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
-    gc = (struct gcfg)GC_DEFAULT;
-    gc.flags = LKL_GPU_F_VIRGL;
-    gc.region = 1ull << 24;
-    CHECK(gpu_up(&gc) == 0 && c_ctx_create(11, 2) == VR_OK);
-    CHECK(c_blob(11, 1920, 2, 1, 0, 0x4000, 0) == VR_OK && c_map(1920, 0x10000, &mi) == VR_MAP_INFO && dp.refs == 0);
-    CHECK(lkl_win_page(REGION_ADDR(0x10000), 3, &pg) == 0);
-    CHECK(c_res(VC_UNREF, 0, 1920) == VR_OK);
-    gpu_down();
-    check_baseline("dmem-virgl-blobs-off");
-}
-#endif

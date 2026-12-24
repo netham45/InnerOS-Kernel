@@ -97,6 +97,7 @@ struct lkl_ext_user_lifecycle {
 #define LKL_EXT_USER_PROJECT_FILE_MISALIGNED (1U << 5)
 #define LKL_EXT_USER_PROJECT_EXEC_CONTENT (1U << 6)
 #define LKL_EXT_USER_PROJECT_CONTENT_PRESERVED (1U << 7)
+#define LKL_EXT_USER_PROJECT_YOUNG (1U << 8)
 
 enum lkl_ext_user_projection_kind {
 	LKL_EXT_USER_PROJECT_MAP = 1,
@@ -141,6 +142,9 @@ struct lkl_ext_user_projection_ops {
 	int (*attach)(void *, uint64_t, int32_t, int32_t, uint64_t *);
 	int (*project)(void *, const struct lkl_ext_user_projection *, uint32_t);
 	int (*release)(void *, uint64_t);
+	int (*project_checked)(void *, const struct lkl_ext_user_projection *,
+			       uint32_t, const uint64_t *, uint64_t);
+	int (*young)(void *, uint64_t, uint64_t, uint64_t);
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
 	uint32_t size;
 	int (*audit_next)(void *, uint64_t, uint64_t, uint64_t *,
@@ -164,12 +168,14 @@ struct lkl_ext_user_projection_ops {
 LKL_PROJECTION_OPS_ABI_ASSERT(attach, 0);
 LKL_PROJECTION_OPS_ABI_ASSERT(project, 1);
 LKL_PROJECTION_OPS_ABI_ASSERT(release, 2);
+LKL_PROJECTION_OPS_ABI_ASSERT(project_checked, 3);
+LKL_PROJECTION_OPS_ABI_ASSERT(young, 4);
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
 LKL_PROJECTION_OPS_STATIC_ASSERT(sizeof(struct lkl_ext_user_projection_ops) ==
-	       48, "audit projection callback table size");
+	       64, "audit projection callback table size");
 #else
 LKL_PROJECTION_OPS_STATIC_ASSERT(sizeof(struct lkl_ext_user_projection_ops) ==
-	       3 * sizeof(void (*)(void)), "projection callback table size");
+	       5 * sizeof(void (*)(void)), "projection callback table size");
 #endif
 #undef LKL_PROJECTION_OPS_ABI_ASSERT
 #undef LKL_PROJECTION_OPS_STATIC_ASSERT

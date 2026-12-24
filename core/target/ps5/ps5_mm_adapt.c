@@ -62,6 +62,7 @@ void ps5_mm_bind(const struct ps5_bases *b, const struct lkl_kimports *imp)
     raw.invalidate_range = (void (*)(void *, ps5_u64, ps5_u64))ps5_fw_text(PS5_FW_PS5_FUNC_PMAP_INVALIDATE_RANGE, b);
     raw.kernel_pmap = (void *)(b->text + ps5_fw(PS5_FW_PS5_DATA_KERNEL_PMAP));
     raw.invalidate_cache = (void (*)(void))ps5_fw_text(PS5_FW_PS5_FUNC_ALL_CORE_INSTRUCTION, b);
+    raw.change_attr = (int (*)(ps5_u64, ps5_u64, int))ps5_fw_text(PS5_FW_PS5_FUNC_PMAP_CHANGE_ATTR, b);
     raw.mtx_lock = (void (*)(void *, int, const char *, int))(*(const ps5_u64a *)&imp->mtx_lock_flags_);
     raw.mtx_unlock = (void (*)(void *, int, const char *, int))(*(const ps5_u64a *)&imp->mtx_unlock_flags_);
     user_copyin = (int (*)(const void *, void *, unsigned long))(*(const ps5_u64a *)&imp->copyin);

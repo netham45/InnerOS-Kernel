@@ -92,6 +92,8 @@ static int virtgpu_dmabuf_end_cpu_access(struct dma_buf *buf, enum dma_data_dire
 
 	if ((dir != DMA_TO_DEVICE && dir != DMA_BIDIRECTIONAL) || !bo->cpu_w || !vgdev->has_virgl_3d)
 		return 0;
+	if (virtio_gpu_object_ensure_backing(vgdev, bo))
+		return 0;
 
 	objs = virtio_gpu_array_alloc(1);
 	if (!objs)

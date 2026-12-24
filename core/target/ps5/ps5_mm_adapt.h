@@ -47,6 +47,7 @@ struct ps5_mm_raw {
     /* Same-CPU invlpg of [sva, eva) when `pmap` is the address space loaded on THIS CPU (CR3 frame == the pmap's PML4 frame); returns 1 when it was current and the pages were flushed, 0 when not (nothing done).  Never a remote
      * broadcast.  NULL in tests that do not model it. */
     int (*invalidate_local)(void *pmap, ps5_u64 sva, ps5_u64 eva);
+    int (*change_attr)(ps5_u64 va, ps5_u64 size, int mode);                      /* Sony's pmap_change_attr (0x8e2940): the kernel pmap's memory type of [va, va + size), demoting leaves; 0 or an errno.  NULL in tests that do not model it */
 };
 
 struct lkl_kimports;

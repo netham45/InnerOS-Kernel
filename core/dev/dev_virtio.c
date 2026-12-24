@@ -199,7 +199,6 @@ irq_site(const struct dev_vdev *dev)
     case DEV_VIRTIO_ID_BLOCK: return LKL_MW_SITE("irq.ack.blk");
     case DEV_VIRTIO_ID_GPU:   return LKL_MW_SITE("irq.ack.gpu");
     case DEV_VIRTIO_ID_INPUT: return LKL_MW_SITE("irq.ack.input");
-    case DEV_VIRTIO_ID_BALLOON: return LKL_MW_SITE("irq.ack.balloon");
     case 25:                  return LKL_MW_SITE("irq.ack.snd");        /* VIRTIO_ID_SOUND */
     default:                  return LKL_MW_SITE("irq.ack.virtio");
     }
@@ -862,11 +861,7 @@ virtio_write_unlocked(void *data, int offset, void *res, int size)
         offset -= MMIO_CONFIG;
         if (offset + size > dev->config_len)
             return -LKL_EINVAL;
-        /* Only the driver-owned actual field of virtio-balloon and GPU's
-         * events_clear may be written through config space. */
-        if (dev->device_id == DEV_VIRTIO_ID_BALLOON &&
-            (offset < 4 || offset + size > 8))
-            return -LKL_EINVAL;
+        /* Only GPU's events_clear may be written through config space. */
         if (dev->device_id == DEV_VIRTIO_ID_GPU &&
             (offset < 4 || offset + size > 8))
             return -LKL_EINVAL;

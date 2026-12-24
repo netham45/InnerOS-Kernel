@@ -584,6 +584,27 @@
       "why": "The all-core instruction synchronization routine surrounds wbinvd with cross-core rendezvous calls and critical-section accounting. The masked instruction sequence includes interior field/branch/call instructions, not just a prologue."
     },
     {
+      "id": "ps5.func.pmap_change_attr",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "55 48 89 e5 41 57 41 56 41 54 53 4c 8d 25 [rel32:lock] 49 89 ff 89 d3 49 89 f6 31 f6 31 d2 31 c9 4c 89 e7 e8 [rel32:mtx_lock] 4c 89 ff 4c 89 f6 89 da e8 [rel32:change_props] 4c 89 e7 89 c3",
+          "take": "start"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "func_start"
+        }
+      ],
+      "why": "pmap_change_attr(va, size, mode): takes the kernel pmap lock (lea of kernel_pmap + the lock word), calls the change-properties walk with (va, size, mode) and unlocks, returning its errno. The masked sequence covers the whole lock/call/unlock body, not just a prologue; it matches once in 10.60 (0x8e2940) and 13.60 (0x8dd800). Sony's dmem code calls it to switch DMAP memory types; the core uses it to make the guest's donated run write-back in 2 MiB units (it demotes a partly covered 1 GiB DMAP leaf itself)."
+    },
+    {
       "id": "ps5.func.page_zero",
       "deps": [],
       "trunk": [

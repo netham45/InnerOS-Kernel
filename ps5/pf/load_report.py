@@ -14,7 +14,7 @@ For the WINDOW seconds (default 300) after a launch the row gives, from the gues
   swap in/out MiB       /proc/vmstat pswpin/pswpout (pages x 4 KiB; with zswap a page the pool took is not counted)
   refault MiB           workingset_refault_file: page-cache pages evicted and read again (a guest that thrashes its cache)
   majflt                pgmajfault
-  MemTotal min/max MiB  /proc/meminfo MemTotal: the difference is what the balloon held
+  MemTotal min/max MiB  /proc/meminfo MemTotal: the difference is RAM taken from or given to the guest during the window
 Steam startup is the boot's first `gpu ctx create ... name=steam` and `name=steamwebhelper` in seconds after the boot line.
 
 The extraction shells out to `grep -a -b` (an 18 GB log is 1-2 minutes that way, minutes more in Python); --no-grep reads in

@@ -14,7 +14,7 @@ HOST = os.path.join(ROOT, "core", "host")
 DEV = os.path.join(ROOT, "core", "dev")
 HOST_SRC = ["host.c", "host_wait.c", "host_mw.c", "host_sem.c", "host_mutex.c", "host_dead.c", "host_thread.c",
             "host_tls.c", "host_timer.c", "host_mem.c", "host_log.c", "host_str.c", "host_ops.c", "host_stack.c", "host_obj.c", "host_ft.c", "host_jmp.S"]
-DEV_SRC = ["dev_env.c", "dev_errno.c", "dev_iomem.c", "dev_virtio.c", "dev_vpci.c", "dev_balloon.c", "dev_blk.c", "dev_blk_file.c", "dev_net.c", "dev_net_nic.c", "dev_gpu.c", "dev_gpu_scanout.c", "dev_gpu_wl.c",
+DEV_SRC = ["dev_env.c", "dev_errno.c", "dev_iomem.c", "dev_virtio.c", "dev_vpci.c", "dev_blk.c", "dev_blk_file.c", "dev_net.c", "dev_net_nic.c", "dev_gpu.c", "dev_gpu_scanout.c", "dev_gpu_wl.c",
            "dev_gpu_vtest.c", "dev_input.c", "dev_rawhid.c", "dev_snd.c", "dev_snd_pa.c"]
 
 
@@ -65,7 +65,7 @@ def main():
             open(fp, "w").write(src.replace(old, new))
     cc = ["gcc", "-O1", "-g", "-pthread", "-Wall", "-Wextra", "-DLKL_HOST_TEST", "-DLKL_DEV_TEST", "-DLKL_CORE_TEST=1", "-DLKL_TARGET_GUEST_POINTER=1", "-std=gnu11",
           "-I" + os.path.join(ROOT, "core", "bridge"), "-I" + dev, "-I" + HOST, "-I" + os.path.join(ROOT, "core", "include"), "-I" + os.path.join(ROOT, "kernel", "arch", "lkl", "include"),
-          "-DLKL_TARGET_DMEM_POOL=1", "-DLKL_GPU_ASYNC_STATUS=1", "-DLKL_GPU_STAGING=0", "-DLKL_GPU_EDID=1", "-DLKL_PDISP_TESTS=1", "-DRAM_BYTES=(96ul<<20)"]
+          "-DLKL_GPU_ASYNC_STATUS=1", "-DLKL_GPU_STAGING=0", "-DLKL_GPU_EDID=1", "-DLKL_PDISP_TESTS=1", "-DRAM_BYTES=(96ul<<20)"]
     if not a.no_pipe:
         cc.append("-DLKL_GPU_PIPE=1")
     if a.mutant:

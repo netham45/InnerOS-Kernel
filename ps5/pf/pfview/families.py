@@ -365,8 +365,7 @@ host-memory: own-threads | hostmem15 | | status:g pid:g live:g returned:g
 host-memory: own-vmmap | hostmem15 | | status:g regions:g page_size:g:B default_virtual:g:B default_resident:g:B shm_virtual:g:B shm_resident:g:B direct_virtual:g:B direct_resident:g:B file_virtual:g:B file_resident:g:B other_virtual:g:B other_resident:g:B
 host-memory: | hostmem15 | | mallctl_rc:g allocated:g:B active:g:B resident:g:B mapped:g:B venus_direct_bytes:g:B registrations:g mapped:g direct_pool_bytes:g:B direct_largest_free:g:B direct_largest_start:g direct_query_rc:g direct_free_sample_bytes:g:B direct_free_sample_complete:g
 # gpu-server/core/venus_metrics.c
-gpud venus backing | hostmem15 | | direct_blob_bytes:g:B fd_blob_bytes:g:B direct_refusals:c retained_bos:g flexible_available:g:B
-gpud venus linear | hostmem15 | | shared_live:g pending:g refused:c
+gpud venus backing | hostmem15 | | fd_blob_bytes:g:B guest_mapped_bytes:g:B
 # InnerOS-Frontend common/census/ps5wl_heap_account.c: host heap by owner/thread/module.  Bytes are malloc_usable_size of the hooked blocks (the executable and the
 # Mesa DSOs built with the allocation wrappers); ctx = the gpud/Venus/virgl context id a thread works for (0 = the process); the 5 s beacon line is census-only
 # (no allocator call on the watchdog thread), the 15 s memory sample adds Sony libc's in-use total.  src=ps5wl_heap_account.c text_locked / ps5wl_heap_account_summary
@@ -376,8 +375,8 @@ heap-owner: | hostmem15 | key=ctx | live:g:B peak:g:B threads:g allocs:c
 heap-module: | hostmem15 | label | live:g:B blocks:g allocs:c
 heap-thread: | hostmem15 | key=slot | owner:g role:g live:g:B peak:g:B allocs:c xfree:c:B
 heap-site: | hostmem15 | key=rank | live:g:B blocks:g
-# common/bigheap (large blocks of the process heap in direct memory): chunks mapped, bytes mapped / live, fallbacks to the SDK allocator by reason
-heap-big: | hostmem15 | | chunks:g peak_chunks:g mapped:g:B live:g:B live_peak:g:B allocs:c frees:c maps:c unmaps:c map_failed:c fb_cap:c fb_headroom:c fb_busy:c fb_full:c cap:g:B reserve:g:B
+# common/bigheap (large blocks of the process heap: its direct budget, then its flexible part; compositor/src/backend/ps5/alloc_site.c): units mapped, bytes mapped / live, fallbacks by reason
+heap-big: | hostmem15 | key=heap | units:g peak_units:g mapped:g:B live:g:B live_peak:g:B allocs:c frees:c maps:c unmaps:c map_failed:c unmap_failed:c fb_cap:c fb_map:c fb_busy:c fb_full:c budget:g:B
 stderr: radv/ps5 submissions: window | radv10 | | count:i kwords:i claim_ms:i:ms copy_ms:i:ms flush_ms:i:ms agc_ms:i:ms suspend_ms:i:ms
 """
 

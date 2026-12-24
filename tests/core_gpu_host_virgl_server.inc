@@ -8,10 +8,14 @@ struct srv_virgl_res {
     u8 *pixels;
     u64 pix_bytes;                           /* the mapping's size (pixels come from mmap(MAP_NORESERVE), see srv_pix_alloc) */
     u8 *staging;
-    struct { u64 off; u32 len; } *runs;      /* ATTACH_RUNS: frame offsets into the test guest RAM (the iov IS the guest pages) */
+    struct { u64 off; u32 len; } *runs;      /* ATTACH_RUNS: offsets into the test guest RAM (the iov IS the guest pages; the wire carries their physical addresses, srv_pa_off) */
+    u64 storage;                             /* CREATE_GLOBAL_STORAGE: guest bytes its GPU memory is (core_gpu_host_guest.inc) */
     u32 runs_total, runs_have;
 };
 static struct srv_virgl_res srv_virgl_res[SRV_VIRGL_MAX];
+static void srv_guest_storage_gone_locked(u64 bytes);
+static void srv_guest_res_gone_locked(u32 id);
+static long long srv_pa_off(u64 pa, u32 len);
 
 /* The mock renderer's pixels are LAZY zero pages (mmap MAP_NORESERVE), not a committed calloc(): the create-limits test makes a 1 GiB resource whose pixels it never touches, and a real 1 GiB calloc under TSAN /
  * a loaded gate returned NULL (ENOMEM) and failed the test for a reason outside the code under test.  A failure is still reported as the server's ENOMEM. */
@@ -51,6 +55,7 @@ static void srv_virgl_unref_locked(u32 id)
     struct srv_virgl_res *r = srv_virgl_find_locked(id);
 
     if (r && r->refs && --r->refs == 0) {
+        srv_guest_storage_gone_locked(r->storage);
         srv_virgl_backing_bytes -= r->backing_bytes;
         free(r->staging);
         free(r->runs);
@@ -273,12 +278,15 @@ static unsigned srv_scanout_drop_locked(struct srv_conn *c, u32 id, u32 handle, 
     return dropped;
 }
 
+/* A connection's reference goes: a blob's object, a vrend reference, a guest-page blob (fd -2: unmapped with it) or an import of one (fd -3: nothing of its own). */
 static void srv_retire_ref_locked(struct srv_res *ref)
 {
     if (ref->fd >= 0)
         close(ref->fd);
-    else
+    else if (ref->fd == -1)
         srv_virgl_unref_locked(ref->id);
+    else if (ref->fd == -2)
+        srv_guest_res_gone_locked(ref->id);
     ref->used = 0;
 }
 
@@ -541,13 +549,9 @@ static int srv_virgl_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
         pthread_mutex_lock(&S.mu);
         if (st == 0 && p[2] != (u32)S.scanout_dumb_have)
             st = EINVAL;
-        for (i = 0; st == 0 && i < k; i++) {
-            u64 off = p[4 + 3 * i] | ((u64)p[5 + 3 * i] << 32);
-            u32 len = p[6 + 3 * i];
-
-            if (!len || off > lkl_host_ram_size() || len > lkl_host_ram_size() - off)
-                st = EINVAL;
-        }
+        for (i = 0; st == 0 && i < k; i++)
+            if (srv_pa_off(p[4 + 3 * i] | ((u64)p[5 + 3 * i] << 32), p[6 + 3 * i]) < 0)
+                st = EINVAL;                /* physical runs of the test guest RAM (srv_pa_off) */
         if (st == 0) {
             S.scanout_dumb_have += k;
             last = S.scanout_dumb_have == S.scanout_dumb_total;
@@ -613,7 +617,8 @@ static int srv_virgl_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
                 status = (u32)__atomic_load_n(&S.runs_status, __ATOMIC_RELAXED);
             } else {
                 for (i = 0; i < k && status == 0; i++) {
-                    u64 off = p[4 + 3 * i] | ((u64)p[5 + 3 * i] << 32);
+                    const long long o = srv_pa_off(p[4 + 3 * i] | ((u64)p[5 + 3 * i] << 32), p[6 + 3 * i]);
+                    u64 off = o >= 0 ? (u64)o : ~0ull;
                     u32 len = p[6 + 3 * i];
 
                     if (!len || off > lkl_host_ram_size() || len > lkl_host_ram_size() - off) {

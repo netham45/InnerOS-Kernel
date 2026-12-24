@@ -1,7 +1,8 @@
 /*
  * pgown.h - the physical-page ownership ledger (diagnostic only: it logs, it never changes what the core does).
  *
- * The core hands physical pages out to several owners that must never share one: guest RAM frames, the page-table reserve (and its node array), page-table pages in use by a pmap, balloon-lent groups.  Memory the
+ * The core hands physical pages out to several owners that must never share one: guest RAM frames, the page-table reserve (and its node array), page-table pages in use by a pmap.  Guest frames the GPU server
+ * maps (core/dev/dev_gpu.c: guest-page storage, Venus guest-memory blobs, pool chunks) move GUEST -> GPU while it may map them and back when it proved it no longer can.  Memory the
  * core only maps (window pages of shared-memory objects, direct-memory BO pages) must lie OUTSIDE the donated runs.  The ledger holds one 32-bit word per 4 KiB page of the donated runs: class, owner and the
  * call site of the last transition.  Every transition and every native mapping is checked against it:
  *
@@ -27,7 +28,7 @@ enum lkl_pgown_class {
     PGO_RESERVE = 2,    /* a page of the private page-table reserve, on the free list */
     PGO_META = 3,       /* the reserve's node array */
     PGO_PT = 4,         /* a page-table page in use (owner = its pmap) */
-    PGO_LENT = 5,       /* a guest frame lent away by the balloon */
+    PGO_GPU = 5,        /* a guest frame the GPU server maps (still the guest's page; released only on the server's proof) */
     PGO_CLASSES = 6
 };
 #define PGO_BIT(c) (1u << (c))
@@ -44,9 +45,12 @@ struct lkl_pgown_stats {
 unsigned lkl_pgown_owner(const void *object);
 
 #if LKL_PGOWN
-/* Start tracking the donated runs (every page FREE).  A no-op when already armed or when memory is short (the detector is then simply off). */
-void lkl_pgown_arm(const struct lkl_pgown_run *runs, unsigned n);
-/* Stop tracking and free the ledger. */
+/* The ledger's size for these runs: 4 bytes per 4 KiB page. */
+unsigned long long lkl_pgown_bytes(const struct lkl_pgown_run *runs, unsigned n);
+/* Start tracking the donated runs (every page FREE), the ledger in `mem` (lkl_pgown_bytes of it, write-back memory the caller keeps until the disarm: on the PS5 the donation's own tail), or in the
+ * kernel heap when mem is NULL.  A no-op when already armed or when memory is short (the detector is then simply off). */
+void lkl_pgown_arm(const struct lkl_pgown_run *runs, unsigned n, void *mem);
+/* Stop tracking (a heap ledger is freed). */
 void lkl_pgown_disarm(void);
 int lkl_pgown_armed(void);
 /* Move [pa, pa + bytes) from class `from` to `to` for `owner`; every page not in `from` is a violation (kind `what`). */
@@ -68,7 +72,8 @@ void lkl_pgown_stats_get(struct lkl_pgown_stats *out);
 /* The class of the page of `pa` (PGO_CLASSES when it is not tracked). */
 unsigned lkl_pgown_class_of(unsigned long long pa);
 #else
-static inline void lkl_pgown_arm(const struct lkl_pgown_run *r, unsigned n) { (void)r; (void)n; }
+static inline unsigned long long lkl_pgown_bytes(const struct lkl_pgown_run *r, unsigned n) { (void)r; (void)n; return 0; }
+static inline void lkl_pgown_arm(const struct lkl_pgown_run *r, unsigned n, void *m) { (void)r; (void)n; (void)m; }
 static inline void lkl_pgown_disarm(void) {}
 static inline int lkl_pgown_armed(void) { return 0; }
 static inline void lkl_pgown_claim(const char *w, unsigned long long p, unsigned long long b, unsigned f, unsigned t, unsigned o, const char *s, int l) { (void)w; (void)p; (void)b; (void)f; (void)t; (void)o; (void)s; (void)l; }

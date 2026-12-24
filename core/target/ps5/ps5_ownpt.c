@@ -118,10 +118,13 @@ static void learn_pml4(volatile ps5_u64 *pml4)
     }
 }
 
+/* prot: PS5_ACC_R/W/X and PS5_ACC_A (the accessed bit starts set: the guest's own entry is young, or a mapping nobody ages). */
 static ps5_u64 leaf_pte(ps5_u64 pa, unsigned prot)
 {
-    ps5_u64 p = (pa & PS5_PTE_FRAME) | PS5_PTE_V | PS5_PTE_U | PS5_PTE_ACCESSED;        /* write-back (no PWT/PCD/PAT), unmanaged (no software bits) */
+    ps5_u64 p = (pa & PS5_PTE_FRAME) | PS5_PTE_V | PS5_PTE_U;                          /* write-back (no PWT/PCD/PAT), unmanaged (no software bits) */
 
+    if (prot & PS5_ACC_A)
+        p |= PS5_PTE_ACCESSED;
     if (prot & PS5_ACC_W)
         p |= PS5_PTE_RW | OWN_PTE_DIRTY;
     if ((prot & PS5_ACC_X) == 0)
@@ -159,7 +162,7 @@ static ps5_u64 pte_with_access(ps5_u64 pte, unsigned acc)
     return n;
 }
 
-/* The CPU sets Accessed and Dirty itself and nothing here tracks either: a difference in those bits alone never makes a cached translation wrong. */
+/* The CPU sets Accessed and Dirty itself (ps5_own_as_young reads and clears Accessed for the guest's page aging): a difference in those bits alone never makes a cached translation wrong. */
 #define OWN_PTE_CPUBITS (OWN_PTE_DIRTY | PS5_PTE_ACCESSED)
 
 /* What replacing the live entry `old` (non-zero) by `nw` (non-zero, built by leaf_pte, or 0 = cleared) does to a translation another CPU may have cached (PS5_CHG_*).  WIDEN is only an access gain on the same frame and the same
@@ -768,7 +771,7 @@ int ps5_own_map(struct ps5_own *o, ps5_u64 va, const ps5_u64 *pa, unsigned n, un
             err = e2 != 0 ? e2 : E_NOMEM;
             break;
         }
-        st(s, leaf_pte(pa[i], prot));
+        st(s, leaf_pte(pa[i], prot | PS5_ACC_A));               /* window and RAM mappings of the core: nothing ages them */
         count_up(ptpa);
         o->ptes++;
         done++;
@@ -778,6 +781,44 @@ int ps5_own_map(struct ps5_own *o, ps5_u64 va, const ps5_u64 *pa, unsigned n, un
     else if (err == 0) {
         inval(o->pmap, va, va + (ps5_u64)n * PS5_OWN_PAGE_BYTES, n, PS5_INVAL_MAP, PS5_CHG_OTHER);
         ps5_mm_stat_edit(n, 0);
+    }
+    ps5_pte_group_unlock(o->pmap);
+    if (need != 0)
+        room_drop(need);
+    return err;
+}
+
+int ps5_own_map_2m(struct ps5_own *o, ps5_u64 va, ps5_u64 pa, unsigned prot)
+{
+    ps5_u32 need;
+    ps5_u64 tpa;
+    volatile ps5_u64 *p;
+    int err, e2 = 0;
+
+    if ((va & (LEAF_2M - 1)) != 0 || (pa & (LEAF_2M - 1)) != 0 || (pa & ~PS5_PTE_FRAME) != 0 || !in_range(o, va, LEAF_2M) || (prot & ~7u) != 0 || (prot & PS5_ACC_R) == 0)
+        return E_INVAL;
+    need = ps5_own_pt_need(o, va, LEAF_2M);
+    if (need > 0)                                           /* the upper tables only: a leaf needs no page table */
+        need--;
+    if (need != 0 && !room(need))
+        return E_NOMEM;
+    ps5_pte_group_lock(o->pmap);
+    err = verify(o);
+    if (err == 0) {
+        p = own_entry(o, va, 0, 2, &tpa, &e2, 0);
+        if (p != 0 && ld(p) != 0)
+            err = E_EXIST;                                  /* a leaf, or a page table (of mapped pages: an empty one is never left behind) */
+    }
+    if (err == 0) {
+        p = own_entry(o, va, 1, 2, &tpa, &e2, 0);
+        if (p == 0) {
+            err = e2 != 0 ? e2 : E_NOMEM;
+        } else {
+            st(p, leaf_2m(pa, prot | PS5_ACC_A));          /* window and RAM mappings of the core: nothing ages them */
+            count_up(tpa);
+            inval(o->pmap, va, va + LEAF_2M, LEAF_2M / PS5_OWN_PAGE_BYTES, PS5_INVAL_MAP, PS5_CHG_OTHER);
+            ps5_mm_stat_edit(1, 0);
+        }
     }
     ps5_pte_group_unlock(o->pmap);
     if (need != 0)
@@ -797,7 +838,7 @@ int ps5_own_set(struct ps5_own *o, ps5_u64 va, const ps5_u64 *pa, const unsigned
     if (pa == 0 || acc == 0 || n == 0 || !in_range(o, va, (ps5_u64)n * PS5_OWN_PAGE_BYTES))
         return E_INVAL;
     for (i = 0; i < n; i++)
-        if ((acc[i] & ~7u) != 0 || (acc[i] != 0 && ((acc[i] & PS5_ACC_R) == 0 || (pa[i] & (PS5_OWN_PAGE_BYTES - 1)) != 0 || (pa[i] & ~PS5_PTE_FRAME) != 0)))
+        if ((acc[i] & ~(7u | PS5_ACC_A)) != 0 || (acc[i] != 0 && ((acc[i] & PS5_ACC_R) == 0 || (pa[i] & (PS5_OWN_PAGE_BYTES - 1)) != 0 || (pa[i] & ~PS5_PTE_FRAME) != 0)))
             return E_INVAL;
     need = ps5_own_pt_need(o, va, (ps5_u64)n * PS5_OWN_PAGE_BYTES);
     if (need != 0 && !room(need))
@@ -836,8 +877,10 @@ int ps5_own_set(struct ps5_own *o, ps5_u64 va, const ps5_u64 *pa, const unsigned
             continue;
         }
         nw = leaf_pte(pa[i], acc[i]);
-        if (old == nw)
-            continue;
+        if (old != 0 && ((old ^ nw) & ~OWN_PTE_CPUBITS) == 0)
+            continue;                                       /* the same frame with the same access: left alone, its accessed bit included (a fault-around re-projection must not make an unused page look used) */
+        if (old != 0 && ((old ^ nw) & PS5_PTE_FRAME) == 0)
+            nw |= old & PS5_PTE_ACCESSED;                   /* an access change of the same page keeps the use the CPU recorded */
         if (old != 0) {
             const unsigned k = pte_change(old, nw);
 
@@ -880,7 +923,7 @@ int ps5_own_set_2m(struct ps5_own *o, ps5_u64 va, ps5_u64 pa, unsigned prot)
     volatile ps5_u64 *p;
     int err, e2 = 0;
 
-    if ((va & (LEAF_2M - 1)) != 0 || (pa & (LEAF_2M - 1)) != 0 || (pa & ~PS5_PTE_FRAME) != 0 || !in_range(o, va, LEAF_2M) || (prot & ~7u) != 0 || (prot & PS5_ACC_R) == 0)
+    if ((va & (LEAF_2M - 1)) != 0 || (pa & (LEAF_2M - 1)) != 0 || (pa & ~PS5_PTE_FRAME) != 0 || !in_range(o, va, LEAF_2M) || (prot & ~(7u | PS5_ACC_A)) != 0 || (prot & PS5_ACC_R) == 0)
         return E_INVAL;
     need = ps5_own_pt_need(o, va, LEAF_2M);
     if (need > 0 && !room(need))
@@ -888,6 +931,12 @@ int ps5_own_set_2m(struct ps5_own *o, ps5_u64 va, ps5_u64 pa, unsigned prot)
     fl_open(&fl, fpa, 0);
     ps5_pte_group_lock(o->pmap);
     err = verify(o);
+    if (err == 0 && (p = leaf_of(o, va, &tpa)) != 0 && ((ld(p) ^ leaf_2m(pa, prot)) & ~OWN_PTE_CPUBITS) == 0) {
+        ps5_pte_group_unlock(o->pmap);                      /* the same leaf with the same access: left alone, its accessed bit included */
+        if (need > 0)
+            room_drop(need);
+        return 0;
+    }
     if (err == 0) {
         (void)drop_leaf(o, va, &fl, va, va + LEAF_2M);
         fl_flush(o, &fl, va, va + LEAF_2M);
@@ -1404,6 +1453,58 @@ int ps5_own_as_next(void *pmap, ps5_u64 start, ps5_u64 end, ps5_u64 *va, ps5_u64
         }
     }
     return E_NOENT;
+}
+
+/*
+ * Accessed bit (memory-design 3.6.1; ps5_ownpt.h).  No lock at all: the caller holds a Linux PTE spinlock, and Sony's pmap mutex can sleep.  It is safe because an entry is
+ * followed only to a frame of the page-table reserve (ps5_ptres_page_owned, itself lock-free): reserve pages only ever hold page tables, stay mapped in the DMAP until the
+ * guest has stopped, and keep their free-list links outside the page (ps5_ptpool.c res_node).  A table unlinked, freed or reused while it is walked is still a page table, and
+ * the only store is one atomic AND of the accessed bit of a valid entry: the worst a race can do is give one page a wrong age, never change a translation.
+ */
+int ps5_own_as_young(void *pmap, ps5_u64 va, ps5_u64 bytes)
+{
+    volatile ps5_u64 *pml4;
+    const ps5_u64 end = va + bytes, abit = PS5_PTE_ACCESSED;
+    ps5_u64 a = va & ~(PS5_OWN_PAGE_BYTES - 1);
+    int young = 0;
+
+    if (pmap == 0 || bytes == 0 || end < va || end > (1ull << 47))
+        return 0;
+    pml4 = *(volatile ps5_u64 *const *)((char *)pmap + PS5_PMAP_PML4);
+    if (pml4 == 0)
+        return 0;
+    while (a < end) {
+        volatile ps5_u64 *t = pml4;
+        unsigned lvl = 4;
+        ps5_u64 e = ld(&t[IDX(a, 4)]);
+
+        if ((e & PS5_PTE_V) != 0 && ps5_ptres_page_owned(e & PS5_PTE_FRAME)) {   /* only a slot of ours: never a Sony table */
+            for (;;) {
+                t = tbl(e & PS5_PTE_FRAME);
+                lvl--;
+                e = ld(&t[IDX(a, lvl)]);
+                if ((e & PS5_PTE_V) == 0 || lvl == 1 || (e & PS5_PTE_PS) != 0 || !ps5_ptres_page_owned(e & PS5_PTE_FRAME))
+                    break;
+            }
+            if (lvl == 1) {                                 /* a page table: every entry of the range it holds */
+                const ps5_u64 t_end = (a | (ENTRY_SPAN(2) - 1)) + 1, stop = t_end < end ? t_end : end;
+
+                for (; a < stop; a += PS5_OWN_PAGE_BYTES) {
+                    volatile ps5_u64 *p = &t[IDX(a, 1)];
+                    const ps5_u64 pte = ld(p);
+
+                    if ((pte & PS5_PTE_V) != 0 && (pte & abit) != 0 && (__atomic_fetch_and((volatile u64a *)p, ~abit, __ATOMIC_RELAXED) & abit) != 0)
+                        young = 1;
+                }
+                continue;
+            }
+            if (lvl == 2 && (e & PS5_PTE_V) != 0 && (e & PS5_PTE_PS) != 0 && (e & abit) != 0 &&
+                (__atomic_fetch_and((volatile u64a *)&t[IDX(a, 2)], ~abit, __ATOMIC_RELAXED) & abit) != 0)
+                young = 1;                                  /* a 2 MiB leaf: one bit for the whole window */
+        }
+        a = (a | (ENTRY_SPAN(lvl) - 1)) + 1;                /* past the entry that ended the walk (absent, a leaf, not ours) */
+    }
+    return young;
 }
 
 ps5_u64 ps5_own_as_resident(void *pmap)

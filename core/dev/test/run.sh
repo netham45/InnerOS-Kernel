@@ -10,8 +10,7 @@ out=${DEV_TEST_OUT:-/tmp/lkl-dev-host-test}
 mkdir -p "$out"
 build() {
     name=$1; shift
-    cc -std=gnu11 -O1 -g -Wall -Wextra -DLKL_DEV_TEST -DLKL_CORE_TEST=1 -DBALLOON_TICK_MS=100u \
-       -DBALLOON_STALE_STATS_MS=600u -DBALLOON_THRASH_WINDOW_MS=300u -DBALLOON_THRASH_HOLD_MS=800u "$@" \
+    cc -std=gnu11 -O1 -g -Wall -Wextra -DLKL_DEV_TEST -DLKL_CORE_TEST=1 "$@" \
        -I"$root/core/include" -I"$root/core/host" -I"$root/core/dev" -I"$root/core/bridge" -I"$root/kernel/arch/lkl/include" "$root/core/host/host_ft.c" \
        "$root"/core/dev/dev_*.c "$root/core/host/host_mw.c" "$here/dev_blk_host.c" -lpthread -o "$out/$name"
 }

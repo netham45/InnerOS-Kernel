@@ -243,26 +243,47 @@ struct lkl_ram_frame {
  * has no such block (fragmented memory) it is four independent 4 KiB pages ("single" group: frames of the group are NOT physically adjacent).  Linux needs only
  * per-frame pages (RAM is mapped page by page into one KVA range), so the difference matters only to the allocator and to release. */
 int lkl_host_ram_group_single(unsigned long group);
-extern struct lkl_ram_frame *lkl_ram_frame;      /* [lkl_ram_nframes], indexed by pfn - first pfn */
+extern struct lkl_ram_frame *lkl_ram_frame;      /* [lkl_ram_nframes], indexed by pfn - first pfn; NULL while lkl_ram_linear_pa is set */
 extern unsigned long lkl_ram_nframes;
+/* Nonzero: the guest's RAM is the one physically contiguous run [lkl_ram_linear_pa, + lkl_ram_nframes * 4 KiB) (the PS5's DMAP view of the donation) and there is no frame table
+ * (it would be 16 bytes per frame: 44 MiB for 11 GiB). */
+extern lkl_u64 lkl_ram_linear_pa;
+static inline int lkl_ram_present(void)
+{
+    return lkl_ram_nframes != 0 && (lkl_ram_linear_pa != 0 || lkl_ram_frame != 0);
+}
+/* The physical address of guest frame i (< lkl_ram_nframes, RAM present). */
+static inline lkl_u64 lkl_ram_frame_pa(unsigned long i)
+{
+    return lkl_ram_linear_pa != 0 ? lkl_ram_linear_pa + ((lkl_u64)i << 12) : lkl_ram_frame[i].pa;
+}
+
+/* The disk device's part of the donation (host_mem.c; NULL without donated RAM or when it is used up).  Never freed one by one. */
+void *lkl_host_devbuf_alloc(unsigned long size);
+int  lkl_host_devbuf_owns(const void *p);
+/* The GPU device's transfer buffer (host_mem.c): LKL_HOST_GPU_XFER_BYTES while the guest's RAM is reserved (donated memory when the donation has write-back memory to spare, else the kernel heap); NULL otherwise.
+ * One user: the GPU worker's transfers, in pieces of at most this size. */
+#define LKL_HOST_GPU_XFER_BYTES (4u << 20)
+void *lkl_host_gpu_xferbuf(void);
 
 /* Donated RAM (LKL_TARGET_RAM_DONATION; implemented by the target, never referenced when the constant is 0).  Frames of donated RAM have page == NULL (no vm_page exists). */
 int  lkl_target_ram_have(unsigned long bytes);                                                         /* donated, unused RAM covers `bytes` */
-int  lkl_target_ram_take(unsigned long bytes, struct lkl_ram_frame *f, unsigned long nframes);         /* claim it, fill pa/page for the nframes frames: 0, or -1 with nothing claimed */
+int  lkl_target_ram_take(unsigned long bytes, struct lkl_ram_frame *f, unsigned long nframes);         /* claim it, fill pa/page for the nframes frames (f NULL: claim only): 0, or -1 with nothing claimed */
+void lkl_target_ram_frames(struct lkl_ram_frame *f, unsigned long nframes);                            /* after a take: fill pa/page of the nframes frames */
+unsigned long long lkl_target_ram_base(void);                                                          /* after a take: the physical address of frame 0 (the linear RAM of the DMAP view) */
 int  lkl_target_ram_map(unsigned long long kva, unsigned long long off, unsigned long long bytes);     /* map RAM bytes [off, off+bytes) RW write-back at kva (4 KiB aligned): 0 or -1 */
 void lkl_target_ram_unmap(unsigned long long kva, unsigned long long bytes);                            /* remove such a mapping */
 /* LKL_TARGET_KMAP (implemented by the target, never referenced when the constant is 0): the 4 KiB kernel aliases of RAM frames that are not donated (hosted vmalloc, per-CPU data, RAM from the page allocator). */
-int  lkl_target_kmap_frames(unsigned long long kva, const struct lkl_ram_frame *f, unsigned long n);     /* map the n frames' pages (their pa) RW write-back at kva (4 KiB aligned): 0, or -1 with the pages already mapped left for the caller's unmap */
+int  lkl_target_kmap_frames(unsigned long long kva, unsigned long first, unsigned long n);             /* map guest frames first..first+n-1 (lkl_ram_frame_pa) RW write-back at kva (4 KiB aligned): 0, or -1 with the pages already mapped left for the caller's unmap */
 void lkl_target_kmap_unmap(unsigned long long kva, unsigned long long bytes);                            /* remove such a mapping (every CPU invalidated before it returns) */
 unsigned long long lkl_target_kmap_unmap_lazy(unsigned long long kva, unsigned long long bytes);        /* as lkl_target_kmap_unmap but the translations may stay cached on OTHER CPUs until lkl_target_kmap_flush covers them; returns the PTEs cleared (0: nothing was cached) */
 void lkl_target_kmap_flush(unsigned long long kva, unsigned long long bytes);                            /* invalidate [kva, kva + bytes) on every CPU before returning (needs interrupts enabled) */
 void lkl_target_stats_line(void);                                                                     /* LKL_TARGET_STATS_PERIOD_NS != 0: one counters-only ring line (no lease/locks taken, no kernel memory read) */
 void lkl_target_boot_ledger(unsigned long long now_ns);                                                    /* LKL_TARGET_BOOT_LEDGER: the first 3 s of the guest's tick programming: cumulative-counter ring lines every 50 ms (no lock, no kernel memory read) */
 int  lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva);                                 /* LKL_TARGET_RAM_DONATION: 1 = use arena, 0 = DMAP RAM at *kva, negative = refuse BOOT (-ENOMEM when the mandatory private PT reserve is unavailable) */
-void lkl_target_ram_quiesce_begin(void);                                                               /* reject new GPU GETs before checking outstanding loans */
 int lkl_target_ram_quiesce(void);                                                                      /* 0 = the guest's RAM may be released; EBUSY = an app that holds mappings of it has not quiesced yet (HALT waits, bounded, then returns EBUSY) */
 void lkl_target_ram_revoke(void);                                                                       /* the guest's RAM is about to be released: remove every mapping of it outside the core (exports into the app's pmap) */
-int lkl_target_ram_give_back(void);                                                                     /* 0 only after every GPU loan is gone; EBUSY keeps RAM claimed */
+int lkl_target_ram_give_back(void);                                                                     /* 0 only once the GPU server maps no guest page (lkl_host_gpu_guest_bytes); EBUSY keeps RAM claimed */
 /* Donated, write-back memory the guest's RAM does not use, for the guest's task stacks (host_stack.c): 1 and its physical range, 0 = none.  map/unmap: read/write kernel mappings of it (0 or nonzero). */
 int  lkl_target_stack_region(unsigned long long *pa, unsigned long long *bytes);
 int  lkl_target_stack_map(unsigned long long kva, unsigned long long pa, unsigned long long bytes);
@@ -273,7 +294,7 @@ void lkl_target_ram_unmap_done(void);                                           
 unsigned long lkl_host_ram_base(void);
 unsigned long lkl_host_ram_size(void);
 
-/* RESET / failed BOOT: release RAM only when no LKL thread or balloon GPU loan remains.
+/* RESET / failed BOOT: release RAM only when no LKL thread remains and no guest page is handed to the GPU server.
  * EBUSY retains every mapping and frame table entry. */
 int lkl_host_mem_release(void);
 
@@ -439,6 +460,9 @@ extern int (*lkl_host_cpu_hook)(int role, void *td, const char *name);
 /* How many RAMMAP windows (guest RAM mapped into an app's address space) are live: the gpu device holds a guest's DETACH/UNREF of an in-place resource after its server connection was lost while any is (fail closed: the
  * guest must not reuse pages a stuck server may still map).  NULL = no such windows (the default and the FreeBSD tier). */
 extern int (*lkl_host_ram_exports_live)(void);
+/* Bytes of guest RAM the GPU server may map (guest-page storage, Venus guest-memory blobs, pool chunks: docs/PS5_GPU_GUEST_MEMORY.md): the gpu device adds them when the server accepted them and
+ * removes them only on its proof that it no longer maps them.  It outlives the device: the target releases no guest RAM and HALT refuses while it is nonzero.  Atomic access only. */
+extern lkl_u64 lkl_host_gpu_guest_bytes;
 extern unsigned long long (*lkl_host_born_hook)(int path, void *creator_td, void *child_td, unsigned long long cookie);
 
 /* ---- log ring ------------------------------------------------------------------ */

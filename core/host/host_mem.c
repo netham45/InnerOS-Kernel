@@ -38,6 +38,7 @@ unsigned long long host_op_time(void);       /* host_timer.c: monotonic ns (allo
 
 struct lkl_ram_frame *lkl_ram_frame;
 unsigned long lkl_ram_nframes;
+lkl_u64 lkl_ram_linear_pa;
 
 #define CHUNK_BLOCKS   64u              /* 1 MiB per page_block_alloc call while it keeps succeeding */
 #define RAM_SLOW_NS    10000000ull      /* an allocation call slower than this counts as slow (reclaim scan) */
@@ -52,11 +53,12 @@ static u32 diag_step;                   /* shmem_init failure step (0 none) */
 static u64 resv_base, resv_size;
 static u32 ram_donated_v;                   /* the RAM is donated physical memory (LKL_TARGET_RAM_DONATION): no vm_page, mapped with the target's physical-range mapper */
 #define ram_donated   (LKL_TARGET_RAM_DONATION && ram_donated_v)
-#define DONATED_KVA_ALIGN (8ull << 20)      /* donated RAM: the arena base is 8 MiB aligned (2 MiB leaves where a target allows them; Linux's vmalloc start rounds to 8 MiB) */
+#define RAM_KVA_ALIGN (8ull << 20)          /* the reservation (RAM first) is 8 MiB aligned on every target: the guest's pages are handed to the GPU server as 16 KiB / 2 MiB pieces of offsets into RAM, a donated
+                                             * arena gets 2 MiB leaves where a target allows them, and Linux's vmalloc start rounds to 8 MiB */
 static u64 ram_kva;                         /* donated + DMAP view: the kernel address of RAM byte 0 (the DMAP address of the first donated frame); 0 otherwise */
 #define RAM_IN_RESV (LKL_TARGET_RAM_DONATION ? ram_in_resv : ram_size)
 static u64 ram_in_resv;                     /* bytes of RAM inside the KVA reservation: ram_size, or 0 when RAM is the DMAP */
-static u64 resv_raw;                        /* full kva_alloc range when RAM's mapped base must be aligned (donation) */
+static u64 resv_raw;                        /* the full kva_alloc range behind the aligned reservation */
 static u32 ram_mapped, ram_failed;
 static unsigned long *map_bits;            /* 1 bit per page of the reservation: currently mapped */
 /* LKL_TARGET_KMAP: 1 bit per page of the reservation whose PTE a LAZY unmap (munmap_lazy) cleared and that no flush has covered yet: another CPU may still translate the address to the old frame.  See stale_flush. */
@@ -93,7 +95,7 @@ qenter_frames(u64 va, u64 first_frame, u64 n)
 {
     bits_set((va - resv_base) / PAGE_SZ, n, 1);
     if (LKL_TARGET_KMAP)
-        return lkl_target_kmap_frames(va, &lkl_ram_frame[first_frame], n);
+        return lkl_target_kmap_frames(va, (unsigned long)first_frame, (unsigned long)n);
     while (n != 0) {
         lki_ptr ma[QENTER_BATCH];
         u32 k = n > QENTER_BATCH ? QENTER_BATCH : (u32)n, i;
@@ -344,34 +346,78 @@ ram_headroom_probe(void)
 }
 
 #if LKL_TARGET_RAM_DONATION
-static u64 ft_kva, ft_bytes;            /* the frame table's window over the tail of the donation's spare; 0: it is in the kernel heap */
+/* The disk device's buffers (core/dev/dev_blk.c), mapped at the tail of the donation's spare: PS5WL_DISK_BUF_MIB of the launcher.  Handed out from the
+ * front and never returned one by one: the whole region goes with the guest's RAM. */
+#define DEVBUF_BYTES (96ull << 20)
+static u64 devbuf_kva, devbuf_used;
 
-/* The frame table (16 bytes per guest frame: 11 MiB for a 3 GiB guest) is the guest's memory's bookkeeping, not the kernel heap's (Sony's VM domain 0): move it into the tail of the donation's
- * spare.  Returns the bytes of spare it took, 0 when it stays in the heap. */
+/* `keep` = the bytes at the tail already taken.  Returns the tail bytes taken with the region. */
 static u64
-frames_to_spare(void)
+devbuf_from_spare(u64 keep)
 {
-    const u64 size = (lkl_ram_nframes * sizeof(*lkl_ram_frame) + BLOCK_SZ - 1) & ~(u64)(BLOCK_SZ - 1);
     unsigned long long pa = 0, bytes = 0;
-    struct lkl_ram_frame *t;
-    u64 kva, i;
+    u64 kva;
 
-    if (!lkl_target_stack_region(&pa, &bytes) || bytes < size || (kva = HK(kva_alloc)(size)) == 0)
-        return 0;
-    if (lkl_target_stack_map(kva, pa + bytes - size, size) != 0) {
-        HK(kva_free)(kva, size);
-        return 0;
+    devbuf_used = 0;
+    if (!lkl_target_stack_region(&pa, &bytes) || bytes < keep + DEVBUF_BYTES || (kva = HK(kva_alloc)(DEVBUF_BYTES)) == 0)
+        return keep;
+    if (lkl_target_stack_map(kva, pa + bytes - keep - DEVBUF_BYTES, DEVBUF_BYTES) != 0) {
+        HK(kva_free)(kva, DEVBUF_BYTES);
+        return keep;
     }
-    t = (struct lkl_ram_frame *)(unsigned long)kva;
-    for (i = 0; i < lkl_ram_nframes; i++)
-        t[i] = lkl_ram_frame[i];
-    host_kfree(lkl_ram_frame);
-    lkl_ram_frame = t;
-    ft_kva = kva;
-    ft_bytes = size;
-    return size;
+    devbuf_kva = kva;
+    return keep + DEVBUF_BYTES;
+}
+
+void *
+lkl_host_devbuf_alloc(unsigned long size)
+{
+    const u64 n = ((u64)size + PAGE_SZ - 1) & ~(u64)(PAGE_SZ - 1);
+    u64 at;
+
+    if (devbuf_kva == 0 || n > DEVBUF_BYTES - devbuf_used)
+        return NULL;
+    at = devbuf_kva + devbuf_used;
+    devbuf_used += n;
+    return (void *)(unsigned long)at;
+}
+
+/* The GPU device's transfer buffer (core/dev/dev_gpu_virgl.inc): mapped below the disk buffers.  `keep` = the tail bytes taken; returns them with this one. */
+static u64 xferbuf_kva;
+
+static u64
+xferbuf_from_spare(u64 keep)
+{
+    unsigned long long pa = 0, bytes = 0;
+    u64 kva;
+
+    if (!lkl_target_stack_region(&pa, &bytes) || bytes < keep + LKL_HOST_GPU_XFER_BYTES || (kva = HK(kva_alloc)(LKL_HOST_GPU_XFER_BYTES)) == 0)
+        return keep;
+    if (lkl_target_stack_map(kva, pa + bytes - keep - LKL_HOST_GPU_XFER_BYTES, LKL_HOST_GPU_XFER_BYTES) != 0) {
+        HK(kva_free)(kva, LKL_HOST_GPU_XFER_BYTES);
+        return keep;
+    }
+    xferbuf_kva = kva;
+    return keep + LKL_HOST_GPU_XFER_BYTES;
+}
+
+int
+lkl_host_devbuf_owns(const void *p)
+{
+    const u64 at = (u64)(unsigned long)p;
+
+    return devbuf_kva != 0 && at >= devbuf_kva && at < devbuf_kva + DEVBUF_BYTES;
 }
 #endif
+
+/* The GPU device's one transfer buffer (LKL_HOST_GPU_XFER_BYTES): the donation's when it has write-back memory to spare (the DMAP view), else the kernel heap's.  Lives as long as the guest's RAM. */
+static void *xferbuf;
+
+void *
+lkl_host_gpu_xferbuf(void)
+{
+    return xferbuf;
+}
 
 /* Allocate the frames + KVA of LKL RAM.  0 = done, -1 = failed with everything released (ram_failed set: shmem_mmap refuses). */
 static int
@@ -379,6 +425,7 @@ ram_alloc(unsigned long size, int probe_headroom)
 {
     u64 nblocks, b, pa;
     u32 i, want_single = 0, single_mode = 0, singles_refused = 0;
+    int donated;
 
     ram_failed = 0;
     diag_step = 0;
@@ -386,10 +433,14 @@ ram_alloc(unsigned long size, int probe_headroom)
     ram_size = (size + BLOCK_SZ - 1) & ~(BLOCK_SZ - 1);
     nblocks = ram_size / BLOCK_SZ;
     lkl_ram_nframes = ram_size / PAGE_SZ;
-    lkl_ram_frame = host_kmalloc(lkl_ram_nframes * sizeof(*lkl_ram_frame), 1);
-    if (lkl_ram_frame == NULL) {
-        diag_step = 1;
-        goto fail;
+    lkl_ram_linear_pa = 0;
+    donated = LKL_TARGET_RAM_DONATION && lkl_target_ram_have(ram_size);
+    if (!donated) {                         /* donated RAM: the table only when it is not linear (below) */
+        lkl_ram_frame = host_kmalloc(lkl_ram_nframes * sizeof(*lkl_ram_frame), 1);
+        if (lkl_ram_frame == NULL) {
+            diag_step = 1;
+            goto fail;
+        }
     }
     resv_size = ram_size + VMALLOC_SLACK + VMALLOC_WINDOW + PAGE_SZ;
     if (LKL_TARGET_RAM_DONATION) {
@@ -420,9 +471,9 @@ ram_alloc(unsigned long size, int probe_headroom)
      * does a contiguous request that merely took over RAM_SLOW_NS (see want_single below).
      */
     ram_stat_reset();
-    if (LKL_TARGET_RAM_DONATION && lkl_target_ram_have(ram_size)) {
+    if (donated) {
         /* Donated RAM covers the request: frames are physical addresses only (no vm_page), every group a contiguous, 16 KiB-aligned owner. */
-        if (lkl_target_ram_take(ram_size, lkl_ram_frame, lkl_ram_nframes) != 0) {
+        if (lkl_target_ram_take(ram_size, NULL, lkl_ram_nframes) != 0) {
             diag_step = 6;
             goto fail;
         }
@@ -439,13 +490,21 @@ ram_alloc(unsigned long size, int probe_headroom)
             if (dr == 0) {
                 ram_in_resv = 0;
                 resv_size -= ram_size;
+                lkl_ram_linear_pa = lkl_target_ram_base();    /* one physical run: no frame table */
                 host_log_printf("lkl-host: RAM is the DMAP: kva %llx, vmalloc window reserved separately\n", (unsigned long long)ram_kva);
             } else {
                 ram_kva = 0;
+                lkl_ram_frame = host_kmalloc(lkl_ram_nframes * sizeof(*lkl_ram_frame), 1);
+                if (lkl_ram_frame == NULL) {
+                    diag_step = 1;
+                    goto fail;
+                }
+                lkl_target_ram_frames(lkl_ram_frame, lkl_ram_nframes);
             }
         }
 #if LKL_TARGET_RAM_DONATION
-        host_stack_arena_init(frames_to_spare());
+        host_stack_arena_init(xferbuf_from_spare(devbuf_from_spare(0)));
+        xferbuf = (void *)(unsigned long)xferbuf_kva;
 #endif
     }
     for (b = 0; b < nblocks;) {
@@ -533,19 +592,15 @@ ram_alloc(unsigned long size, int probe_headroom)
         diag_blocks_done = nblocks;
         goto fail;
     }
-    if (ram_donated) {
-        resv_raw = HK(kva_alloc)(resv_size + DONATED_KVA_ALIGN);
-        if (resv_raw == 0) {
-            diag_step = 4;
-            goto fail;
-        }
-        resv_base = (resv_raw + DONATED_KVA_ALIGN - 1) & ~(DONATED_KVA_ALIGN - 1);
-        return 0;
-    }
-    resv_base = HK(kva_alloc)(resv_size);
-    if (resv_base == 0) {
+    resv_raw = HK(kva_alloc)(resv_size + RAM_KVA_ALIGN);
+    if (resv_raw == 0) {
         diag_step = 4;
         diag_blocks_done = nblocks;
+        goto fail;
+    }
+    resv_base = (resv_raw + RAM_KVA_ALIGN - 1) & ~(RAM_KVA_ALIGN - 1);
+    if (xferbuf == NULL && (xferbuf = host_kmalloc(LKL_HOST_GPU_XFER_BYTES, 0)) == NULL) {
+        diag_step = 1;
         goto fail;
     }
     return 0;
@@ -568,7 +623,7 @@ host_op_shmem_init(unsigned long size)
 {
     u64 want = ((u64)size + BLOCK_SZ - 1) & ~(BLOCK_SZ - 1);
 
-    if (lkl_ram_frame != NULL || resv_base != 0) {
+    if (lkl_ram_present() || resv_base != 0) {
         if (ram_size != want) {             /* reserved for another size: refuse (shmem_mmap fails) rather than hand out the wrong RAM */
             host_log_printf("lkl-host: shmem_init(%lu) refused: %lu bytes were reserved\n", (unsigned long)want, (unsigned long)ram_size);
             ram_failed = 1;
@@ -583,7 +638,7 @@ lkl_host_ram_reserve(lkl_u64 bytes)
 {
     if (host_cold())
         return LKL_ENXIO;
-    if (lkl_ram_frame != NULL || resv_base != 0)
+    if (lkl_ram_present() || resv_base != 0)
         return LKL_EBUSY;
     return ram_alloc((unsigned long)bytes, 1) == 0 ? 0 : LKL_ENOMEM;     /* BOOT: with the headroom probe (shmem_init, Linux's own late request, has none) */
 }
@@ -604,9 +659,9 @@ host_op_shmem_mmap(void *addr, unsigned long pg_off, unsigned long size, enum lk
     u64 va = (u64)(unsigned long)addr;
 
     (void)prot;                             /* kernel mappings are always RW */
-    if (ram_failed || lkl_ram_frame == NULL || resv_base == 0) {
+    if (ram_failed || !lkl_ram_present() || resv_base == 0) {
         host_log_printf("lkl-host: shmem_mmap without RAM (failed=%u frames=%u kva=%u size=%lx)\n", ram_failed,
-            lkl_ram_frame != NULL, resv_base != 0, size);
+            lkl_ram_present(), resv_base != 0, size);
         return NULL;
     }
     if (!ram_mapped && pg_off == 0 && size == ram_size && LKL_TARGET_RAM_DONATION && ram_kva != 0) {
@@ -707,7 +762,6 @@ lkl_host_mem_release(void)
     if (host_cold())
         return 0;
     if (LKL_TARGET_RAM_DONATION && ram_donated) {
-        lkl_target_ram_quiesce_begin();
         if (lkl_target_ram_quiesce() != 0)
             return LKL_EBUSY; /* retain every mapping, KVA and frame record */
     }
@@ -745,13 +799,25 @@ lkl_host_mem_release(void)
     if (ram_donated)
         lkl_target_ram_unmap_done();                           /* only now: lkl_target_ram_unmap restored each leaf's saved PDE; kva_free below hands the range to Sony */
 #if LKL_TARGET_RAM_DONATION
-    if (ft_kva != 0) {          /* donated frames own no page: nothing below needs the table */
-        lkl_target_stack_unmap(ft_kva, ft_bytes);
-        HK(kva_free)(ft_kva, ft_bytes);
-        ft_kva = ft_bytes = 0;
-        lkl_ram_frame = NULL;
+    if (devbuf_kva != 0) {      /* the devices are gone: their teardown precedes this */
+        lkl_target_stack_unmap(devbuf_kva, DEVBUF_BYTES);
+        HK(kva_free)(devbuf_kva, DEVBUF_BYTES);
+        devbuf_kva = devbuf_used = 0;
     }
 #endif
+    if (xferbuf != NULL) {      /* the GPU device is gone too */
+#if LKL_TARGET_RAM_DONATION
+        if (xferbuf_kva != 0) {
+            lkl_target_stack_unmap(xferbuf_kva, LKL_HOST_GPU_XFER_BYTES);
+            HK(kva_free)(xferbuf_kva, LKL_HOST_GPU_XFER_BYTES);
+            xferbuf_kva = 0;
+        } else
+#endif
+        {
+            host_kfree(xferbuf);
+        }
+        xferbuf = NULL;
+    }
     if (lkl_ram_frame != NULL) {
         for (i = 0; i < lkl_ram_nframes; i += 4) {
             if (lkl_host_ram_group_single(i / 4)) {            /* four independent pages: each is freed on its own */
@@ -771,15 +837,13 @@ lkl_host_mem_release(void)
         host_kfree(grp_single);
         grp_single = NULL;
     }
+    lkl_ram_linear_pa = 0;
     lkl_ram_nframes = 0;
+    if (resv_raw != 0)
+        HK(kva_free)(resv_raw, resv_size + RAM_KVA_ALIGN);
     if (ram_donated) {
-        if (resv_raw != 0)
-            HK(kva_free)(resv_raw, resv_size + DONATED_KVA_ALIGN);
         ram_donated_v = 0;
-        resv_raw = 0;
         ram_kva = 0;
-    } else if (resv_base != 0) {
-        HK(kva_free)(resv_base, resv_size);
     }
     if (map_bits != NULL) {
         host_kfree(map_bits);

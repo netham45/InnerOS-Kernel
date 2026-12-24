@@ -48,6 +48,7 @@
 
 
 #include <asm/tlb.h>
+#include <asm/virtgpu_export.h>
 #include "internal.h"
 #include "slab.h"
 
@@ -231,6 +232,8 @@ long oom_badness(struct task_struct *p, unsigned long totalpages)
 	 */
 	points = get_mm_rss(p->mm) + get_mm_counter(p->mm, MM_SWAPENTS) +
 		mm_pgtables_bytes(p->mm) / PAGE_SIZE;
+	/* LKL: GPU buffers are guest pages the process's GPU driver allocated (drivers/gpu/drm/virtio/virtgpu_gtt.c); no mm counter holds them */
+	points += lkl_virtgpu_task_gpu_pages(p);
 	task_unlock(p);
 
 	/* Normalize to oom_score_adj units */
@@ -326,7 +329,8 @@ static int oom_evaluate_task(struct task_struct *task, void *arg)
 	 * any memory is quite low.
 	 */
 	if (!is_sysrq_oom(oc) && tsk_is_oom_victim(task)) {
-		if (test_bit(MMF_OOM_SKIP, &task->signal->oom_mm->flags))
+		/* LKL: a reaped victim's GPU pages come back only when its last thread has closed its files (drivers/gpu/drm/virtio/virtgpu_gtt.c): wait for them, briefly */
+		if (test_bit(MMF_OOM_SKIP, &task->signal->oom_mm->flags) && !lkl_virtgpu_oom_victim_holds(task))
 			goto next;
 		goto abort;
 	}

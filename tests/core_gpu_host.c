@@ -83,10 +83,15 @@ typedef uint32_t u32;
 #include "core_gpu_host_kernel.inc"
 #include "core_gpu_host_server.inc"
 #include "core_gpu_host_driver.inc"
+#if LKL_TARGET_RAM_DONATION
+#include "pgown.h"
+#include "core_gpu_host_donation.inc"
+#endif
 #include "core_gpu_host_tests.inc"
 #include "core_gpu_host_scanout.inc"
 #include "core_gpu_host_wl.inc"
 #include "core_gpu_host_virgl_tests.inc"
+#include "core_gpu_host_guest_tests.inc"
 #include "core_gpu_host_pci.inc"
 #include "core_gpu_host_pipe.inc"
 #include "core_gpu_host_pipe2.inc"
@@ -158,6 +163,7 @@ int main(int argc, char **argv)
     ki2.kern_socket = (void *)m_kern_socket; ki2.kern_close = (void *)m_kern_close; ki2.kern_shutdown = (void *)m_kern_shutdown; ki2.kern_connectat = (void *)m_kern_connectat;
     ki2.kern_sendit = (void *)m_kern_sendit; ki2.soreceive = (void *)m_soreceive; ki2.m_freem = (void *)m_m_freem; ki2.m_get2 = (void *)m_m_get2;
     ki2.kern_setsockopt = (void *)m_kern_setsockopt; ki2.fget = (void *)m_fget; ki2.fdrop = (void *)m_fdrop; ki2.finstall = (void *)m_finstall;
+    ki2.kern_getsockopt = (void *)m_kern_getsockopt;
     ki2.cap_rights_init_ = (void *)m_cap_rights_init;
     ki2.shm_map = (void *)m_shm_map; ki2.shm_unmap = (void *)m_shm_unmap; ki2.pmap_kextract = (void *)m_kextract;
     ki2.shm_file_info = (void *)m_shm_file_info; ki2.PHYS_TO_VM_PAGE = (void *)m_p2vp;
@@ -173,6 +179,7 @@ int main(int argc, char **argv)
     lkl_core_host_ops.shmem_init(RAM_BYTES);
     g_ram = lkl_core_host_ops.shmem_mmap((void *)0x50000000, 0, RAM_BYTES, LKL_PROT_READ | LKL_PROT_WRITE);
     CHECK(g_ram != NULL && lkl_host_ram_base() == (unsigned long)g_ram && lkl_host_ram_size() == RAM_BYTES);
+    CHECK((lkl_host_ram_base() & ((8ul << 20) - 1)) == 0);       /* the guest's RAM starts 8 MiB aligned on every target: its 16 KiB / 2 MiB GPU pieces are aligned offsets of it */
     CHECK(lkl_win_init() == 0);
     {   /* warm-up cycles: the host layer allocates its per-thread records and wait buckets lazily and keeps them pooled; run every kind of thread/event once so the
          * baseline is the steady state (a real leak keeps growing over the repeated cycles of the tests themselves) */
@@ -269,6 +276,7 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "virgl_stream") == 0) RUN(test_virgl_stream);
     if (only == NULL || strcmp(only, "virgl_stage_chunk_limit") == 0) RUN(test_virgl_stage_chunk_limit);
     if (only == NULL || strcmp(only, "virgl_copy_transfer") == 0) RUN(test_virgl_copy_transfer);
+    if (only == NULL || strcmp(only, "virgl_stage_async") == 0) RUN(test_virgl_stage_async);
     if (only == NULL || strcmp(only, "virgl_large_backing") == 0) RUN(test_virgl_large_backing);
     if (only == NULL || strcmp(only, "virgl_backing_server_oom") == 0) RUN(test_virgl_backing_server_oom);
     if (only == NULL || strcmp(only, "virgl_submit_status_legacy") == 0) RUN(test_virgl_submit_status_legacy);
@@ -294,10 +302,6 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "virgl_scanout_writer_formats") == 0) RUN(test_virgl_scanout_writer_formats);
     if (only == NULL || strcmp(only, "virgl_scanout_real_vectors") == 0) RUN(test_virgl_scanout_real_vectors);
     if (only == NULL || strcmp(only, "virgl_scanout_rb_persist") == 0) RUN(test_virgl_scanout_rb_persist);
-#if LKL_TARGET_DMEM_POOL
-    if (only == NULL || strcmp(only, "dmem_blobs") == 0) RUN(test_dmem_blobs);
-    if (only == NULL || strcmp(only, "dmem_virgl_blobs") == 0) RUN(test_dmem_virgl_blobs);
-#endif
 #if LKL_GPU_BLOB_TRACE
     if (only == NULL || strcmp(only, "blob_trace") == 0) RUN(test_blob_trace);
 #endif
@@ -356,7 +360,25 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "inplace_orphan_hold") == 0) RUN(test_inplace_orphan_hold);
     if (only == NULL || strcmp(only, "zc_present") == 0) RUN(test_zc_present);
     if (only == NULL || strcmp(only, "zc_cache") == 0) RUN(test_zc_cache);
-    if (only == NULL || strcmp(only, "virgl_skip_unbacked_transfer") == 0) RUN(test_virgl_skip_unbacked_transfer);
+    if (only == NULL || strcmp(only, "virgl_hold_unbacked_transfer") == 0) RUN(test_virgl_hold_unbacked_transfer);
+    if (only == NULL || strcmp(only, "guest_pool") == 0) RUN(test_guest_pool);
+    if (only == NULL || strcmp(only, "guest_param_required") == 0) RUN(test_guest_param_required);
+    if (only == NULL || strcmp(only, "guest_venus_blob") == 0) RUN(test_guest_venus_blob);
+    if (only == NULL || strcmp(only, "guest_blob_async") == 0) RUN(test_guest_blob_async);
+    if (only == NULL || strcmp(only, "guest_mem_async") == 0) RUN(test_guest_mem_async);
+#if LKL_TARGET_RAM_DONATION
+    if (only == NULL || strcmp(only, "guest_donation") == 0) RUN(test_guest_donation);
+#endif
+    if (only == NULL || strcmp(only, "guest_storage_3d") == 0) RUN(test_guest_storage_3d);
+    if (only == NULL || strcmp(only, "guest_blob_virgl_import") == 0) RUN(test_guest_blob_virgl_import);
+    if (only == NULL || strcmp(only, "guest_teardown_late") == 0) RUN(test_guest_teardown_late);
+    if (only == NULL || strcmp(only, "guest_ctx_closing") == 0) RUN(test_guest_ctx_closing);
+    if (only == NULL || strcmp(only, "guest_free_idle_ring") == 0) RUN(test_guest_free_idle_ring);
+    if (only == NULL || strcmp(only, "guest_unref_beside_create") == 0) RUN(test_guest_unref_beside_create);
+    if (only == NULL || strcmp(only, "guest_blob_proof_burst") == 0) RUN(test_guest_blob_proof_burst);
+    if (only == NULL || strcmp(only, "guest_blob_proof_beside_gl") == 0) RUN(test_guest_blob_proof_beside_gl);
+    if (only == NULL || strcmp(only, "guest_server_killed") == 0) RUN(test_guest_server_killed);
+    if (only == NULL || strcmp(only, "virgl_backing_none") == 0) RUN(test_virgl_backing_none);
     if (only == NULL || strcmp(only, "zc_dumb") == 0) RUN(test_zc_dumb);
     if (only == NULL || strcmp(only, "virgl_boot_gate") == 0) RUN(test_virgl_boot_gate);
     if (only == NULL || strcmp(only, "virgl_runs_refused_staging_fallback") == 0) RUN(test_virgl_runs_refused_staging_fallback);

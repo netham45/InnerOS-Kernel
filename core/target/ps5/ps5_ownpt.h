@@ -48,6 +48,8 @@ int ps5_own_install(struct ps5_own *o, void *pmap, ps5_u64 va, unsigned level);
 /* Map n frames: the 4 KiB page va + 4096*i -> pa[i] (4 KiB aligned physical addresses), protection `prot` (PS5_ACC_R is required; W and X optional), write-back, user, unmanaged.  All or nothing: 17 when any
  * PTE of the range is already present, 12 when a table page cannot be had, 22 for a range outside the anchor, 19 when the anchor is lost. */
 int ps5_own_map(struct ps5_own *o, ps5_u64 va, const ps5_u64 *pa, unsigned n, unsigned prot);
+/* ps5_own_map of one 2 MiB leaf PDE (va, pa 2 MiB aligned): no page table, so a large RAM export costs the reserve nothing below its window's PD.  17 when anything of the 2 MiB is mapped already. */
+int ps5_own_map_2m(struct ps5_own *o, ps5_u64 va, ps5_u64 pa, unsigned prot);
 /* Clear every present PTE of [va, va + bytes); a table left empty is unlinked, invalidated on every CPU and given back.  Returns the number of PTEs cleared. */
 ps5_u64 ps5_own_unmap(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes);
 /* Set the protection of every present PTE in [va, va + bytes) to `prot` (R required): never creates a mapping.  Returns the number of PTEs changed, or a negative errno. */
@@ -60,10 +62,11 @@ int ps5_own_read(struct ps5_own *o, ps5_u64 va, ps5_u64 *pte);
 int ps5_own_release(struct ps5_own *o);
 
 /* ---- the projector's operations ---- */
-/* Set n consecutive 4 KiB pages: page i -> pa[i] with access acc[i] (R|W|X bits; 0 = no mapping: an existing entry of that page is cleared).  An existing entry is REPLACED (frame, protection) and the change invalidated
+/* Set n consecutive 4 KiB pages: page i -> pa[i] with access acc[i] (R|W|X bits, plus PS5_ACC_A: the entry starts with its accessed bit set; 0 = no mapping: an existing entry of that page is cleared).  An existing entry
+ * with the same frame and access is left alone (the accessed and dirty bits the CPU set included); any other is REPLACED (frame, protection; the same frame keeps its accessed bit) and the change invalidated
  * on every CPU; a first install needs none.  A page whose 2 MiB window holds a leaf drops that leaf whole first.  12 when the reserve cannot give a table page, 19 when the anchor is lost. */
 int ps5_own_set(struct ps5_own *o, ps5_u64 va, const ps5_u64 *pa, const unsigned char *acc, unsigned n);
-/* One 2 MiB leaf PDE (va, pa 2 MiB aligned; prot with READ): an existing leaf or page table of the window goes first. */
+/* One 2 MiB leaf PDE (va, pa 2 MiB aligned; prot with READ, PS5_ACC_A as for ps5_own_set): the same leaf with the same access is left alone; any other leaf or page table of the window goes first. */
 int ps5_own_set_2m(struct ps5_own *o, ps5_u64 va, ps5_u64 pa, unsigned prot);
 /* For every present entry of [va, va + bytes): access &= allowed (never an upgrade); no READ left clears it; a leaf in the range is dropped whole.  Returns the entries changed or a negative errno. */
 int ps5_own_restrict(struct ps5_own *o, ps5_u64 va, ps5_u64 bytes, unsigned allowed);
@@ -110,6 +113,10 @@ unsigned ps5_own_as_release(void *pmap);
 unsigned ps5_own_as_evict(void *pmap, ps5_u64 avoid, ps5_u64 *cursor);
 /* The first mapped 4 KiB page at or after `start` below `end` (audit): 0 and its VA, frame and access, or 2 (none). */
 int ps5_own_as_next(void *pmap, ps5_u64 start, ps5_u64 end, ps5_u64 *va, ps5_u64 *pa, unsigned *prot);
+/* Accessed bit (memory-design 3.6.1): read and clear the accessed bit of every leaf entry (4 KiB or 2 MiB) of [va, va + bytes) in the owned slots of pmap.  1 = one was set.
+ * LOCK-FREE (the caller holds a Linux PTE spinlock): only reserve pages are followed and the only store is an atomic AND of the accessed bit, so a concurrent edit or table
+ * free costs at most one wrong age.  Nothing is invalidated (x86 Linux skips that flush too). */
+int ps5_own_as_young(void *pmap, ps5_u64 va, ps5_u64 bytes);
 /* Native 4 KiB pages mapped in the owned address space (a leaf counts 512). */
 ps5_u64 ps5_own_as_resident(void *pmap);
 /* The PML4E of the 512 GiB slot of va goes back to empty (invalidated, its PDP page freed) when nothing is mapped below it any more: a pmap that Sony will tear down must not keep an empty subtree of ours.  1 = released. */

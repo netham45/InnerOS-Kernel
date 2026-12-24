@@ -1,6 +1,6 @@
 # Where the PS5's 16 GiB goes, and how our title's budget is set (kernel_1060 appmgr, offline)
 
-Owner: BalloonHeapReview.  Source: `~/ps5_kernel/kernel_1060.bin` (raw offsets; rip-relative data resolves the same way as in `docs/PS5_DIRECT_MEMORY_NOTE.md`), the SceShellCore log lines captured inside that image, and
+Source: `~/ps5_kernel/kernel_1060.bin` (raw offsets; rip-relative data resolves the same way as in `docs/PS5_DIRECT_MEMORY_NOTE.md`), the SceShellCore log lines captured inside that image, and
 the console surveys already in `docs/PS5_GUEST_RAM_SOURCE_NOTE.md` (3c).  Nothing here ran on the console.  **V** = read from instructions/data or measured before; **I** = inference.
 
 ## 1. Our title's budget (V, `appmgr` 0xa02880 and 0x9fb180)

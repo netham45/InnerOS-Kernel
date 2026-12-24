@@ -47,11 +47,6 @@ extern unsigned long lkl_core_user_option(const char *key, unsigned long dflt);
 
 enum { WS_FREE = 0, WS_LIVE = 1, WS_REVOKED = 2 };
 
-#if LKL_TARGET_DMEM_POOL
-#define LKL_WIN_SLOT_POOL(sl) ((sl)->pool != 0)
-#else
-#define LKL_WIN_SLOT_POOL(sl) 0
-#endif
 #define W_NONE LKL_WIN_MAX              /* "no slot" in the chain candidate variables */
 
 struct win_slot {
@@ -66,9 +61,6 @@ struct win_slot {
     lkl_u32 claim;                      /* a thread is unmapping it (alone or inside a chain) */
     lkl_u16 cnext;                      /* while claimed in a chain: next slot index + 1 (0 = last) */
     lkl_u64 born_ns;                    /* OPS->time() when the slot went LIVE: lkl_win_line's oldest_slot_ms (a slot that never goes away is the stuck one) */
-#if LKL_TARGET_DMEM_POOL
-    lkl_u64 pool, poff;                 /* a physical-run slot (lkl_win_import_pool_at): the pool handle (0 = a shm slot) and the pool offset of wbase */
-#endif
 };
 
 struct win_obj {
@@ -89,7 +81,7 @@ static struct {
 } W;
 
 static lkl_u32 w_up;
-static lkl_u64 refuse_n[13];            /* refusals by enum win_refuse_reason, counted whether or not LKL_MM_DIAG is on (the diag tables are compiled out in production) */
+static lkl_u64 refuse_n[10];            /* refusals by enum win_refuse_reason, counted whether or not LKL_MM_DIAG is on (the diag tables are compiled out in production) */
 #define OPS (&lkl_core_host_ops)
 
 #define ST_ADD(f, n) __atomic_add_fetch(&W.st.f, (n), __ATOMIC_RELAXED)
@@ -97,8 +89,7 @@ static lkl_u64 refuse_n[13];            /* refusals by enum win_refuse_reason, c
 
 enum win_refuse_reason {
     WIN_R_NOT_SHM, WIN_R_EMPTY, WIN_R_SIZE, WIN_R_RANGE, WIN_R_SLOT,
-    WIN_R_SHM_MAP, WIN_R_OVERLAP, WIN_R_POOL_RANGE, WIN_R_POOL_REF,
-    WIN_R_POOL_SLOT, WIN_R_OBJ_SLOT, WIN_R_OBJ_CREATE, WIN_R_OBJ_MAP
+    WIN_R_SHM_MAP, WIN_R_OVERLAP, WIN_R_OBJ_SLOT, WIN_R_OBJ_CREATE, WIN_R_OBJ_MAP
 };
 
 #if LKL_MM_DIAG
@@ -314,10 +305,6 @@ slot_reserve(lkl_u64 len)
             W.slots[i].dead = 0;
             W.slots[i].claim = 0;
             W.slots[i].cnext = 0;
-#if LKL_TARGET_DMEM_POOL
-            W.slots[i].pool = 0;
-            W.slots[i].poff = 0;
-#endif
             ST_ADD(bytes_live, len);
             return i;
         }
@@ -366,11 +353,11 @@ win_overlaps(lkl_u64 wbase, lkl_u64 wlen)
     return 0;
 }
 
-/* hlock held: another live slot that covers the SAME MEMORY as the slot being made (self) - the same shm object (fp), an overlapping range of the same memfd object, or an overlapping run of the same pool.  Two Linux-visible windows over one
+/* hlock held: another live slot that covers the SAME MEMORY as the slot being made (self) - the same shm object (fp) or an overlapping range of the same memfd object.  Two Linux-visible windows over one
  * piece of memory are one page handed to two owners.  Returns the other slot's wbase and the overlap in *bytes, or 0 (diagnostic only: pgown.h; the import proceeds either way). */
 #ifdef LKL_TARGET_PS5
 static lkl_u64
-win_alias_find(lkl_u32 self, const void *fp, lkl_u32 obj, lkl_u64 off, lkl_u64 len, lkl_u64 pool, lkl_u64 poff, lkl_u64 *bytes)
+win_alias_find(lkl_u32 self, const void *fp, lkl_u32 obj, lkl_u64 off, lkl_u64 len, lkl_u64 *bytes)
 {
     lkl_u32 i;
 
@@ -380,7 +367,7 @@ win_alias_find(lkl_u32 self, const void *fp, lkl_u32 obj, lkl_u64 off, lkl_u64 l
 
         if (i == self || s->state == WS_FREE || s->dead)
             continue;
-        if (fp != NULL && s->fp == fp && s->obj == 0 && !LKL_WIN_SLOT_POOL(s)) {
+        if (fp != NULL && s->fp == fp && s->obj == 0) {
             *bytes = len < s->len ? len : s->len;
             return s->wbase;
         }
@@ -392,19 +379,6 @@ win_alias_find(lkl_u32 self, const void *fp, lkl_u32 obj, lkl_u64 off, lkl_u64 l
                 return s->wbase;
             }
         }
-#if LKL_TARGET_DMEM_POOL
-        if (pool != 0 && s->pool == pool) {
-            lo = poff > s->poff ? poff : s->poff;
-            hi = poff + len < s->poff + s->wlen ? poff + len : s->poff + s->wlen;
-            if (lo < hi) {
-                *bytes = hi - lo;
-                return s->wbase;
-            }
-        }
-#else
-        (void)pool;
-        (void)poff;
-#endif
     }
     return 0;
 }
@@ -417,9 +391,9 @@ win_alias_report(const char *what, lkl_u64 mine, lkl_u64 other, lkl_u64 bytes)
 }
 #else
 static lkl_u64
-win_alias_find(lkl_u32 self, const void *fp, lkl_u32 obj, lkl_u64 off, lkl_u64 len, lkl_u64 pool, lkl_u64 poff, lkl_u64 *bytes)
+win_alias_find(lkl_u32 self, const void *fp, lkl_u32 obj, lkl_u64 off, lkl_u64 len, lkl_u64 *bytes)
 {
-    (void)self; (void)fp; (void)obj; (void)off; (void)len; (void)pool; (void)poff; (void)bytes;
+    (void)self; (void)fp; (void)obj; (void)off; (void)len; (void)bytes;
     return 0;
 }
 
@@ -514,7 +488,7 @@ import_common(int kfd, int at, lkl_u64 wbase, lkl_u64 wlen, struct lkl_win_info 
         e = W_EEXIST;
         goto refuse;
     }
-    alias_other = win_alias_find(idx, fp, 0, 0, len, 0, 0, &alias_bytes);
+    alias_other = win_alias_find(idx, fp, 0, 0, len, &alias_bytes);
     {
         struct win_slot *s = &W.slots[idx];
 
@@ -560,93 +534,6 @@ lkl_win_import_fd_at(int kfd, lkl_u64 wbase, lkl_u64 wlen, struct lkl_win_info *
     return import_common(kfd, 1, wbase, wlen, out, (unsigned long)__builtin_return_address(0));
 }
 
-#if LKL_TARGET_DMEM_POOL
-#define W_GROUP 16384ull                /* the projector's owner granule: slices start 16 KiB aligned both in the pool and in the Linux-visible range */
-
-int
-lkl_win_import_pool_at(lkl_u64 pool, lkl_u64 poff, lkl_u64 wbase, lkl_u64 wlen, struct lkl_win_info *out)
-{
-    lkl_u32 idx;
-    lkl_u64 alias_other = 0, alias_bytes = 0;
-    int e;
-
-    if (!__atomic_load_n(&w_up, __ATOMIC_ACQUIRE))
-        return LKL_EINVAL;
-    if (pool == 0 || wlen == 0 || ((wbase | wlen) & (W_PAGE - 1)) != 0 || ((wbase | poff) & (W_GROUP - 1)) != 0 || wbase + wlen < wbase || poff + wlen < poff || wlen > W_MAX_OBJECT) {
-        win_refuse(WIN_R_POOL_RANGE, W_EINVAL, -1, (unsigned long)__builtin_return_address(0));
-        return W_EINVAL;
-    }
-    if (lkl_target_dmem_pool_ref(pool, poff, wlen) != 0) {   /* the target's table has its own lock: never taken under W.lock */
-        win_refuse(WIN_R_POOL_REF, W_EINVAL, -1, (unsigned long)__builtin_return_address(0));
-        return W_EINVAL;
-    }
-    lkl_host_hlock_lock(W.lock);
-    idx = slot_reserve(0);                              /* nothing is wired: the byte budget does not apply */
-    if (idx == LKL_WIN_MAX) {
-        e = W_ENOSPC;
-    } else if (win_overlaps(wbase, wlen)) {
-        slot_unreserve(idx, 0);
-        idx = LKL_WIN_MAX;
-        e = W_EEXIST;
-    } else {
-        struct win_slot *s = &W.slots[idx];
-
-        alias_other = win_alias_find(idx, NULL, 0, 0, wlen, pool, poff, &alias_bytes);
-
-        s->gen = (s->gen + 1u) & 0xffffu;
-        if (s->gen == 0)
-            s->gen = 1;
-        s->fp = NULL;
-        s->kva = 0;
-        s->len = wlen;
-        s->wbase = wbase;
-        s->wlen = wlen;
-        s->flags = 0;
-        s->pool = pool;
-        s->poff = poff;
-        s->born_ns = OPS->time();
-        s->state = WS_LIVE;
-        ord_insert(idx);
-        out->id = make_id(idx, s->gen);
-        out->kva = 0;
-        out->len = wlen;
-        out->flags = 0;
-        out->pad = 0;
-        out->wbase = wbase;
-        e = 0;
-    }
-    lkl_host_hlock_unlock(W.lock);
-    win_alias_report("win-pool-run", wbase, alias_other, alias_bytes);
-    if (e != 0) {
-        lkl_target_dmem_pool_unref(pool);
-        win_refuse(WIN_R_POOL_SLOT, e, -1, (unsigned long)__builtin_return_address(0));
-        return e;
-    }
-    ST_ADD(imported, 1);
-    ST_ADD(slots_live, 1);
-    return 0;
-}
-
-#if LKL_TARGET_DMEM_POOL
-lkl_u32
-lkl_win_pool_busy(lkl_u64 pool, lkl_u64 off, lkl_u64 len)
-{
-    lkl_u32 i, n = 0;
-
-    if (!__atomic_load_n(&w_up, __ATOMIC_ACQUIRE) || pool == 0 || len == 0 || off + len < off)
-        return 0;
-    lkl_host_hlock_lock(W.lock);
-    for (i = 0; i < LKL_WIN_MAX; i++) {
-        const struct win_slot *s = &W.slots[i];
-
-        if (s->state != WS_FREE && s->pool == pool && s->poff < off + len && off < s->poff + s->wlen)
-            n++;
-    }
-    lkl_host_hlock_unlock(W.lock);
-    return n;
-}
-#endif
-#endif
 
 int
 lkl_win_export(lkl_u64 id, int *kfd)
@@ -902,22 +789,6 @@ lkl_win_release(lkl_u64 id)
         return W_ENOENT;
     lkl_host_hlock_lock(W.lock);
     s = by_id(id);
-#if LKL_TARGET_DMEM_POOL
-    if (s != NULL && s->state != WS_FREE && s->pool != 0) {        /* a physical-run slot: nothing was mapped, nothing to unmap */
-        const lkl_u64 pool = s->pool;
-
-        idx = (lkl_u32)(s - W.slots);
-        ord_remove(idx);
-        s->pool = 0;
-        s->poff = 0;
-        s->state = WS_FREE;
-        lkl_host_hlock_unlock(W.lock);
-        lkl_target_dmem_pool_unref(pool);
-        ST_ADD(released, 1);
-        ST_SUB(slots_live, 1);
-        return 0;
-    }
-#endif
     if (s != NULL && s->state != WS_FREE && (s->fp != NULL || s->obj != 0)) {
         idx = (lkl_u32)(s - W.slots);
         oi = s->obj;
@@ -1130,7 +1001,7 @@ lkl_win_obj_map(lkl_u64 id, lkl_u64 off, lkl_u64 len, struct lkl_win_info *out)
         win_refuse(WIN_R_OBJ_MAP, e, -1, (unsigned long)__builtin_return_address(0));
         return e == W_ENOMEM ? W_ENOMEM : W_EIO;
     }
-    alias_other = win_alias_find(idx, NULL, oi + 1u, off, len, 0, 0, &alias_bytes);
+    alias_other = win_alias_find(idx, NULL, oi + 1u, off, len, &alias_bytes);
     {
         struct win_slot *s = &W.slots[idx];
 
@@ -1196,7 +1067,7 @@ lkl_win_drain(void)
         lkl_u64 id = 0;
 
         lkl_host_hlock_lock(W.lock);
-        if (W.slots[i].state != WS_FREE && (W.slots[i].fp != NULL || W.slots[i].obj != 0 || LKL_WIN_SLOT_POOL(&W.slots[i])))
+        if (W.slots[i].state != WS_FREE && (W.slots[i].fp != NULL || W.slots[i].obj != 0))
             id = make_id(i, W.slots[i].gen);
         lkl_host_hlock_unlock(W.lock);
         if (id != 0)
@@ -1246,17 +1117,13 @@ lkl_win_drain(void)
     }
 }
 
-/* The kernel address behind the Linux-visible `addr` of a LIVE slot (counts the resolve); a negative errno otherwise.  A physical-run slot has no kernel address: with poolp != NULL it reports
- * (pool, pool offset of addr) and *kvap = 0, otherwise -ENODEV (lkl_win_page / lkl_win_kva). */
+/* The kernel address behind the Linux-visible `addr` of a LIVE slot (counts the resolve); a negative errno otherwise. */
 static int
-win_resolve(lkl_u64 addr, lkl_u32 prot, lkl_u64 *kvap, lkl_u64 *poolp, lkl_u64 *poffp)
+win_resolve(lkl_u64 addr, lkl_u32 prot, lkl_u64 *kvap)
 {
     lkl_u32 pos;
     int res = -P_ENODEV;
 
-#if !LKL_TARGET_DMEM_POOL
-    (void)poffp;
-#endif
     ST_ADD(resolves, 1);
     if (!__atomic_load_n(&w_up, __ATOMIC_ACQUIRE) || (addr & (W_PAGE - 1)) != 0) {
         ST_ADD(resolve_fail, 1);
@@ -1270,21 +1137,9 @@ win_resolve(lkl_u64 addr, lkl_u32 prot, lkl_u64 *kvap, lkl_u64 *poolp, lkl_u64 *
         if (s->state == WS_LIVE && addr - s->wbase < s->wlen) {
             if (((prot & 2u) && (s->flags & LKL_WIN_F_RO)) || (prot & 4u))      /* read-only object written, or ANY execute: never */
                 res = -P_EACCES;
-#if LKL_TARGET_DMEM_POOL
-            else if (s->pool != 0) {
-                if (poolp != NULL) {
-                    res = 0;
-                    *kvap = 0;
-                    *poolp = s->pool;
-                    *poffp = s->poff + (addr - s->wbase);
-                }
-            }
-#endif
             else if (KI->pmap_kextract != NULL) {
                 res = 0;
                 *kvap = s->kva + (addr - s->wbase);
-                if (poolp != NULL)
-                    *poolp = 0;
             }
         }
     }
@@ -1321,7 +1176,7 @@ lkl_win_page(lkl_u64 addr, lkl_u32 prot, void **page)
         ST_ADD(resolve_fail, 1);
         return -P_ENODEV;
     }
-    res = win_resolve(addr, prot, &kva, NULL, NULL);
+    res = win_resolve(addr, prot, &kva);
     if (res != 0)
         return res;
     /* The slot cannot be retired under us: Linux removes every mapping (a projection UNMAP, serialised with this MAP by the projection lock) before it
@@ -1337,29 +1192,20 @@ lkl_win_page(lkl_u64 addr, lkl_u32 prot, void **page)
 int
 lkl_win_kva(lkl_u64 addr, lkl_u32 prot, lkl_u64 *kva)
 {
-    return win_resolve(addr, prot, kva, NULL, NULL);
+    return win_resolve(addr, prot, kva);
 }
 
 int
 lkl_win_pa(lkl_u64 addr, lkl_u32 prot, lkl_u64 *pa)
 {
-    lkl_u64 kva = 0, pool = 0, poff = 0;
+    lkl_u64 kva = 0;
     int res;
 
     if (lkl_win_is_phys(addr))                      /* the host physical alias: the address names the page itself */
         return lkl_win_phys_hook != NULL && lkl_win_phys_hook(addr, prot, pa) == 0 ? 0 : -P_ENODEV;
-    res = win_resolve(addr, prot, &kva, &pool, &poff);
+    res = win_resolve(addr, prot, &kva);
     if (res != 0)
         return res;
-#if LKL_TARGET_DMEM_POOL
-    if (pool != 0) {                                /* the slot's pool pages are the controller's direct memory: they stay valid until the slot is released (a pool is never released under a slot) */
-        if (lkl_target_dmem_pool_pa(pool, poff, pa) != 0 || *pa == 0) {
-            ST_ADD(resolve_fail, 1);
-            return -P_ENODEV;
-        }
-        return 0;
-    }
-#endif
     *pa = (lkl_u64)KI->pmap_kextract(kva);          /* same lifetime rule as lkl_win_page: the slot's pages stay wired until Linux has removed its mappings */
     if (*pa == 0) {
         ST_ADD(resolve_fail, 1);
@@ -1436,7 +1282,7 @@ extern int host_snprintf(char *buf, unsigned long size, const char *fmt, ...) LK
 int
 lkl_win_line(char *buf, unsigned long n)
 {
-    static const char *const names[13] = { "notshm", "empty", "size", "range", "slot", "shmmap", "overlap", "prange", "pref", "pslot", "oslot", "ocreate", "omap" };
+    static const char *const names[10] = { "notshm", "empty", "size", "range", "slot", "shmmap", "overlap", "oslot", "ocreate", "omap" };
     struct lkl_win_stats ws;
     lkl_u64 now, oldest = 0;
     unsigned long o;
@@ -1463,7 +1309,7 @@ lkl_win_line(char *buf, unsigned long n)
     if (r < 0)
         return 0;
     o = (unsigned long)r < n ? (unsigned long)r : n - 1;
-    for (i = 0; i < 13 && o + 1 < n; i++) {
+    for (i = 0; i < 10 && o + 1 < n; i++) {
         lkl_u64 c = __atomic_load_n(&refuse_n[i], __ATOMIC_RELAXED);
 
         if (c == 0)

@@ -283,8 +283,8 @@ static bool lkl_ext_user_revalidate(struct mm_struct *mm, unsigned long address,
  * A present, ordinary RAM page of the task's own address space needs neither mmap_lock nor its VMA: this is what a native access to it costs (nothing).  Every user copy of the
  * guest used to take mmap_read_lock, so ONE thread holding mmap_lock for write (fork's dup_mmap allocates under it and can sleep in direct reclaim, a stuck swap disk made
  * that seconds) stopped every other thread of the process at its next syscall that touches user memory, a nanosleep included (docs/PS5_DISK_STALL.md).  The page table lookup is
- * the existing one (pte_offset_map_lock is safe against a concurrent table free), the PTL is retained through the transfer exactly as the mmap_lock path does, and the access
- * and dirty bits must already be set (the VMA-aware path sets them).  Anything unusual falls back to that path: a leaf PMD (THP), a swap / none PTE, a read-only PTE for a write,
+ * the existing one (pte_offset_map_lock is safe against a concurrent table free), the PTL is retained through the transfer exactly as the mmap_lock path does, a write needs the
+ * dirty bit already set (the VMA-aware path sets it) and the accessed bit is set here.  Anything unusual falls back to that path: a leaf PMD (THP), a swap / none PTE, a read-only PTE for a write,
  * an invalid or window / host-physical PFN (hostshm, virtio-gpu blob, /proc/host/phys have their own pin protocol, which needs the VMA).
  */
 static bool lkl_ext_user_map_lockless(struct mm_struct *mm, unsigned long address, bool write,
@@ -302,13 +302,17 @@ static bool lkl_ext_user_map_lockless(struct mm_struct *mm, unsigned long addres
 	if (!ptep)
 		return false;
 	pte = ptep_get(ptep);
-	if (!pte_present(pte) || !pte_read(pte) || !pte_young(pte) ||
+	if (!pte_present(pte) || !pte_read(pte) ||
 	    (write && !(pte_write(pte) && pte_dirty(pte))) ||
 	    !pfn_valid(pte_pfn(pte)) || lkl_hostshm_pfn_window(pte_pfn(pte)) ||
 	    lkl_host_phys_pfn(pte_pfn(pte))) {
 		pte_unmap_unlock(ptep, ptl);
 		return false;
 	}
+	/* The copy uses the page: mark it like the VMA-aware path does.  Only the accessed bit changes, in place under the PTL (the scan clears it the same way,
+	 * pgtable-mmu-3level.h), so nothing is queued and no cached translation goes stale. */
+	if (!pte_young(pte))
+		WRITE_ONCE(*ptep, pte_mkyoung(pte));
 	page = pte_page(pte);
 	get_page(page);
 	lkl_ext_user_walk_unlock(mapped, ptep, ptl, true);

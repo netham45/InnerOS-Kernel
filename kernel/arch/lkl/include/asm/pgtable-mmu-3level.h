@@ -345,6 +345,23 @@ static inline pmd_t pmdp_huge_get_and_clear(struct mm_struct *mm,
 
 #define pmdp_establish generic_pmdp_establish
 
+/* Accessed bit of a PMD leaf: software OR native, both cleared, no flush (lkl_ext_user_native_young; the generic pair would go through set_pmd_at and a range flush). */
+#define __HAVE_ARCH_PMDP_TEST_AND_CLEAR_YOUNG
+int lkl_ext_user_pmdp_test_and_clear_young(struct vm_area_struct *vma,
+					   unsigned long address, pmd_t *pmdp);
+static inline int pmdp_test_and_clear_young(struct vm_area_struct *vma,
+					    unsigned long address, pmd_t *pmdp)
+{
+	return lkl_ext_user_pmdp_test_and_clear_young(vma, address, pmdp);
+}
+
+#define __HAVE_ARCH_PMDP_CLEAR_YOUNG_FLUSH
+static inline int pmdp_clear_flush_young(struct vm_area_struct *vma,
+					 unsigned long address, pmd_t *pmdp)
+{
+	return lkl_ext_user_pmdp_test_and_clear_young(vma, address, pmdp);
+}
+
 static inline void update_mmu_cache_pmd(struct vm_area_struct *vma,
 					unsigned long address, pmd_t *pmdp)
 {
@@ -609,6 +626,42 @@ static inline void __set_ptes(struct mm_struct *mm, unsigned long addr,
 	}
 }
 #define set_ptes(mm, addr, ptep, pte, nr) __set_ptes(mm, addr, ptep, pte, nr)
+
+/*
+ * Accessed bit (memory-design 3.6.1): a native mapping's loads and stores set the accessed bit of the NATIVE entry, never this one.  Young = software OR native, and
+ * both are cleared.  The software bit is cleared in place, not through set_ptes: the translation did not change, so nothing is queued and cached user-access
+ * translations stay valid.  No flush, like x86 Linux (a translation another CPU still caches only delays the next mark).
+ */
+#define __HAVE_ARCH_PTEP_TEST_AND_CLEAR_YOUNG
+static inline int ptep_test_and_clear_young(struct vm_area_struct *vma,
+					    unsigned long address, pte_t *ptep)
+{
+	pte_t pte = READ_ONCE(*ptep);
+	int young = pte_young(pte);
+
+	if (young)
+		WRITE_ONCE(*ptep, pte_mkold(pte));
+	if (pte_get_bits(pte, _PAGE_PRESENT) &&
+	    lkl_ext_user_native_young(vma->vm_mm, address, PAGE_SIZE))
+		young = 1;
+	return young;
+}
+
+#define __HAVE_ARCH_PTEP_CLEAR_YOUNG_FLUSH
+static inline int ptep_clear_flush_young(struct vm_area_struct *vma,
+					 unsigned long address, pte_t *ptep)
+{
+	return ptep_test_and_clear_young(vma, address, ptep);
+}
+
+/* A file page leaving the table keeps the native accessed bit in the returned entry (zap marks the folio accessed from it). */
+#define __HAVE_ARCH_PTEP_GET_AND_CLEAR
+pte_t lkl_ext_user_ptep_get_and_clear(struct mm_struct *mm, unsigned long address, pte_t *ptep);
+static inline pte_t ptep_get_and_clear(struct mm_struct *mm,
+				       unsigned long address, pte_t *ptep)
+{
+	return lkl_ext_user_ptep_get_and_clear(mm, address, ptep);
+}
 static inline pte_t ptep_modify_prot_start(struct vm_area_struct *vma,
 		unsigned long addr, pte_t *ptep)
 {

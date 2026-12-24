@@ -223,6 +223,7 @@ static int lkl_kernel_pte_op(struct mm_struct *mm, struct vm_area_struct *vma,
 		*op = (struct lkl_ext_user_projection) {
 			.kind = LKL_EXT_USER_PROJECT_MAP,
 			.prot = prot,
+			.flags = pte_young(pte) ? LKL_EXT_USER_PROJECT_YOUNG : 0,
 			.address = address & PAGE_MASK,
 			.length = PAGE_SIZE,
 			.physical_offset = physical - memory_start,
@@ -235,9 +236,11 @@ static int lkl_kernel_pte_op(struct mm_struct *mm, struct vm_area_struct *vma,
 		return -ERANGE;
 	*page = pte_page(pte);
 	get_page(*page);
+	/* YOUNG: the native accessed bit starts as Linux's (a fault just made the faulting page young; a fault-around neighbour keeps the age the scan gave it). */
 	*op = (struct lkl_ext_user_projection) {
 		.kind = LKL_EXT_USER_PROJECT_MAP,
 		.prot = prot,
+		.flags = pte_young(pte) ? LKL_EXT_USER_PROJECT_YOUNG : 0,
 		.address = address & PAGE_MASK,
 		.length = PAGE_SIZE,
 		.physical_offset = physical - memory_start,
@@ -465,6 +468,7 @@ static int lkl_kernel_lookup_map2m(struct mm_struct *mm, pmd_t *pmd,
 	*op = (struct lkl_ext_user_projection) {
 		.kind = LKL_EXT_USER_PROJECT_MAP2M,
 		.prot = prot,
+		.flags = pmd_young(entry) ? LKL_EXT_USER_PROJECT_YOUNG : 0,
 		.address = base,
 		.length = PMD_SIZE,
 		.physical_offset = physical - memory_start,

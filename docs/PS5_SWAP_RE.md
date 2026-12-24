@@ -1,6 +1,6 @@
 # How the PS5 kernel swaps (kernel_1060, offline) and what the guest's swap can take from it
 
-Owner: BalloonHeapReview.  Source: `~/ps5_kernel/kernel_1060.bin` (raw offsets; data pointers resolve with the image's own base, see `docs/PS5_MEMORY_MAP.md`).  Nothing here ran on the console.
+Source: `~/ps5_kernel/kernel_1060.bin` (raw offsets; data pointers resolve with the image's own base, see `docs/PS5_MEMORY_MAP.md`).  Nothing here ran on the console.
 **V** = read from instructions, strings or tables; **I** = inference.
 
 ## 1. Two swap systems, not one

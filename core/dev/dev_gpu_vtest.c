@@ -53,9 +53,9 @@ td_rv0(void *td)
 
 /* A step that could not make progress: GB_ECANCELED when the device stops or the core is DEAD, GB_ETIMEDOUT when the deadline passed, else 0 (keep waiting). */
 static int
-vt_expired(struct gpu_dev *g, u64 deadline)
+vt_expired(struct gpu_dev *g, const struct vt_conn *c, u64 deadline)
 {
-    if (gpu_should_abort(g))
+    if (!c->teardown && gpu_should_abort(g))
         return GB_ECANCELED;
     if (vt_now_ms() >= deadline) {
         GST_ADD(g, io_timeouts, 1);
@@ -264,7 +264,7 @@ vt_send_io(struct gpu_dev *g, struct vt_conn *c, const void *buf, u64 len)
 
         if (c->probe_deadline_ms && vt_now_ms() >= c->probe_deadline_ms) {
             VT_TRACE_FAIL(c, "send/probe-timeout", GB_ETIMEDOUT);
-            return vt_expired(g, c->probe_deadline_ms);
+            return vt_expired(g, c, c->probe_deadline_ms);
         }
         e = vt_send_some(c, p, len > VT_IOV_CHUNK ? VT_IOV_CHUNK : (u32)len, &n, 0);
         if (e == 0) {
@@ -275,7 +275,7 @@ vt_send_io(struct gpu_dev *g, struct vt_conn *c, const void *buf, u64 len)
             continue;
         }
         if (e == GB_EAGAIN || e == GB_EINTR || e == DEV_B_ERESTART) {
-            int x = vt_expired(g, deadline);
+            int x = vt_expired(g, c, deadline);
 
             if (x != 0) {
                 VT_TRACE_FAIL(c, x == GB_ECANCELED ? "send/cancel" : "send/timeout", x);
@@ -377,7 +377,7 @@ vt_recv_io(struct gpu_dev *g, struct vt_conn *c, void *buf, u32 len)
 
         if (c->probe_deadline_ms && vt_now_ms() >= c->probe_deadline_ms) {
             VT_TRACE_FAIL(c, "receive/probe-timeout", GB_ETIMEDOUT);
-            return vt_expired(g, c->probe_deadline_ms);
+            return vt_expired(g, c, c->probe_deadline_ms);
         }
         e = vt_recv_some(g, c, p, len, &got);
 
@@ -388,7 +388,7 @@ vt_recv_io(struct gpu_dev *g, struct vt_conn *c, void *buf, u32 len)
             continue;
         }
         if (e == GB_EAGAIN || e == GB_EINTR || e == DEV_B_ERESTART) {
-            int x = vt_expired(g, deadline);
+            int x = vt_expired(g, c, deadline);
 
             if (x != 0) {
                 VT_TRACE_FAIL(c, x == GB_ECANCELED ? "receive/cancel" : "receive/timeout", x);
@@ -420,26 +420,6 @@ vt_recv(struct gpu_dev *g, struct vt_conn *c, void *buf, u32 len)
     return e;
 }
 
-/* The vtest "descriptor message": ONE data byte carrying SCM_RIGHTS.  Always consume the byte; the descriptor may have been collected by an earlier read when a server
- * merged it with the data before it. */
-static int
-vt_take_fd(struct gpu_dev *g, struct vt_conn *c, int *fd)
-{
-    u8 b;
-    int e = vt_recv(g, c, &b, 1);
-    u32 i;
-
-    if (e != 0)
-        return e;
-    if (c->nfds == 0)
-        return GB_EPROTO;                               /* the message carried no descriptor */
-    *fd = c->fds[0];
-    for (i = 1; i < c->nfds; i++)
-        c->fds[i - 1] = c->fds[i];
-    c->nfds--;
-    return 0;
-}
-
 /* ---- connection --------------------------------------------------------------------------------------------------------------------------------- */
 
 void
@@ -469,10 +449,71 @@ vt_close(struct gpu_dev *g, struct vt_conn *c)
     c->settle = NULL;
 }
 
+static void vt_server_note(struct gpu_dev *g, struct vt_conn *c);
+
 int
 vt_connect(struct gpu_dev *g, struct vt_conn *c)
 {
-    return vt_connect_at(g, c, g->dir_fd, g->cfg.socket_name);
+    int e = vt_connect_at(g, c, g->dir_fd, g->cfg.socket_name);
+
+    if (e == 0)
+        vt_server_note(g, c);
+    return e;
+}
+
+/* FreeBSD struct xucred (LOCAL_PEERCRED): the pid shares a union with a pointer, at offset 80. */
+struct fb_xucred {
+    u32 version, uid;
+    u16 ngroups, pad0;
+    u32 groups[16];
+    u32 pad1;
+    int pid;
+    u32 pad2;
+};
+_Static_assert(sizeof(struct fb_xucred) == 88 && __builtin_offsetof(struct fb_xucred, pid) == 80, "FreeBSD xucred");
+
+/* The process at the other end of a new server connection: the one that listened (gpud). */
+static void
+vt_server_note(struct gpu_dev *g, struct vt_conn *c)
+{
+    struct fb_xucred cr;
+    unsigned int len = sizeof(cr);
+    int e = GB_ENOSYS;
+    u32 i;
+
+    dev_memset(&cr, 0, sizeof(cr));
+    if (DK(kern_getsockopt) != NULL)
+        e = DK(kern_getsockopt)(dev_curthread(), c->fd, GB_SOL_LOCAL, GB_LOCAL_PEERCRED, &cr, (int)KB->k_UIO_SYSSPACE, &len);
+    if (e == 0 && len == sizeof(cr) && cr.version == 0 && cr.pid > 0) {
+        for (i = 0; i < GPU_SRV_PIDS; i++) {        /* the worker and the readback executor connect: a slot is claimed once */
+            int cur = __atomic_load_n(&g->srv_pid[i], __ATOMIC_ACQUIRE);
+
+            if (cur == 0 && __atomic_compare_exchange_n(&g->srv_pid[i], &cur, cr.pid, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return;
+            if (cur == cr.pid)
+                return;
+        }
+    }
+    __atomic_store_n(&g->srv_pid_unknown, 1, __ATOMIC_RELEASE);   /* a server we cannot name (or one more than fits): its exit can never be told */
+}
+
+int
+vt_server_gone(struct gpu_dev *g)
+{
+    u32 i, n = 0;
+
+    if (__atomic_load_n(&g->srv_pid_unknown, __ATOMIC_ACQUIRE))
+        return 0;
+    for (i = 0; i < GPU_SRV_PIDS; i++) {
+        const int pid = __atomic_load_n(&g->srv_pid[i], __ATOMIC_ACQUIRE);
+
+        if (pid == 0)
+            continue;
+        if (DK(kq_op)(dev_curthread(), LKL_KQ_PROC_GONE, -1, pid, NULL, NULL, 0, 0) != 1)
+            return 0;
+        n++;
+    }
+    return n != 0;
 }
 
 int
@@ -745,45 +786,6 @@ vt_submit(struct gpu_dev *g, struct vt_conn *c, u32 ring, const struct dev_iovec
 }
 
 int
-vt_sync_wait(struct gpu_dev *g, struct vt_conn *c, u32 sync_id, u64 value, int *doorbell_fd)
-{
-    u32 req[5], words = 0;
-    int e;
-
-    req[0] = 0;                                         /* flags: wait for all (there is one point) */
-    req[1] = VT_WAIT_INFINITE;
-    req[2] = sync_id;
-    req[3] = (u32)value;
-    req[4] = (u32)(value >> 32);
-    e = vt_send_cmd(g, c, VT_CMD_SYNC_WAIT, req, 5);
-    if (e == 0)
-        e = vt_reply(g, c, VT_CMD_SYNC_WAIT, 0, &words);
-    if (e == 0)
-        e = vt_take_fd(g, c, doorbell_fd);
-    return e;
-}
-
-
-#if LKL_TARGET_DMEM_POOL
-int
-vt_probe_dmem(struct gpu_dev *g, struct vt_conn *c, int *supported)
-{
-    u32 param = VT_PARAM_DMEM_BLOB, words = 0, r[2];
-    int e = vt_send_cmd(g, c, VT_CMD_GET_PARAM, &param, 1);
-
-    if (e == 0)
-        e = vt_reply(g, c, VT_CMD_GET_PARAM, 2, &words);
-    if (e == 0 && words != 2)
-        e = GB_EPROTO;
-    if (e == 0)
-        e = vt_recv(g, c, r, sizeof(r));
-    if (e == 0)
-        *supported = r[0] != 0 && r[1] == 1;
-    return e;
-}
-#endif
-
-int
 vt_res_unref(struct gpu_dev *g, struct vt_conn *c, u32 res_id)
 {
     return vt_send_cmd(g, c, VT_CMD_RESOURCE_UNREF, &res_id, 1);
@@ -917,7 +919,7 @@ vt_send_fd(struct gpu_dev *g, struct vt_conn *c, int fd)
             return n == 1 ? 0 : GB_EPIPE;
         }
         if (e == GB_EAGAIN || e == GB_EINTR || e == DEV_B_ERESTART) {
-            int x = vt_expired(g, deadline);
+            int x = vt_expired(g, c, deadline);
 
             if (x != 0)
                 return x;
@@ -936,9 +938,9 @@ vt_res_import(struct gpu_dev *g, struct vt_conn *c, u32 res_id, u64 size, int fd
     req[0] = res_id;
     req[1] = (u32)size;
     req[2] = (u32)(size >> 32);
-    req[3] = 0;
+    req[3] = fd < 0 ? VT_IMPORT_GUEST_PAGES : 0;
     e = vt_send_cmd(g, c, VT_CMD_RESOURCE_IMPORT, req, 4);
-    if (e == 0)
+    if (e == 0 && fd >= 0)
         e = vt_send_fd(g, c, fd);
     if (e == 0)
         e = vt_reply(g, c, VT_CMD_RESOURCE_IMPORT, 1, &words);
@@ -965,6 +967,228 @@ vt_virgl_status(struct gpu_dev *g, struct vt_conn *c, u32 cmd, u32 *status)
     if (e == 0)
         e = vt_recv(g, c, status, 4);
     return e;
+}
+
+/* Wire runs into a message: [offset lo, offset hi, length] each. */
+static void
+vt_runs_put(u32 *w, const struct vgpu_mem_entry *runs, u32 k)
+{
+    u32 i;
+
+    for (i = 0; i < k; i++) {
+        w[3 * i] = (u32)runs[i].addr;
+        w[3 * i + 1] = (u32)(runs[i].addr >> 32);
+        w[3 * i + 2] = runs[i].length;
+    }
+}
+
+/* Send one chunk of a runs request: [head..., total, start, k, runs] with k = at most VT_RUNS_CHUNK runs from `start`.  *k gets the count. */
+static int
+vt_runs_chunk_send(struct gpu_dev *g, struct vt_conn *c, u32 cmd, const u32 *head, u32 nhead, const struct vgpu_mem_entry *runs, u32 n, u32 start, u32 *k)
+{
+    u32 msg[2 + 11 + 3 + 3 * VT_RUNS_CHUNK];
+
+    if (start >= n || nhead > 11)
+        return GB_EINVAL;
+    *k = n - start > VT_RUNS_CHUNK ? VT_RUNS_CHUNK : n - start;
+    msg[0] = nhead + 3u + 3u * *k;
+    msg[1] = cmd;
+    dev_memcpy(msg + 2, head, nhead * 4u);
+    msg[2 + nhead] = n;
+    msg[3 + nhead] = start;
+    msg[4 + nhead] = *k;
+    vt_runs_put(msg + 5 + nhead, runs + start, *k);
+    VT_TRACE_CMD(c, cmd);
+    return vt_send(g, c, msg, (2u + msg[0]) * 4u);
+}
+
+/* A chunked runs request: [head..., total, start, n, runs] per chunk of at most VT_RUNS_CHUNK runs, in index order, each answered [errno].
+ * Stops at the first nonzero errno (*status; GB_EIO: pages the server placed stay mapped). */
+static int
+vt_runs_send(struct gpu_dev *g, struct vt_conn *c, u32 cmd, const u32 *head, u32 nhead, const struct vgpu_mem_entry *runs, u32 n, u32 *status)
+{
+    u32 start = 0;
+
+    *status = 0;
+    if (n == 0)
+        return GB_EINVAL;
+    while (start < n) {
+        u32 k = 0, words = 0, r = 0;
+        int e = vt_runs_chunk_send(g, c, cmd, head, nhead, runs, n, start, &k);
+
+        if (e == 0)
+            e = vt_reply(g, c, cmd, 1, &words);
+        if (e == 0 && words != 1)
+            e = GB_EPROTO;
+        if (e == 0)
+            e = vt_recv(g, c, &r, 4u);
+        if (e != 0)
+            return e;
+        if (r != 0) {
+            *status = r;
+            return 0;
+        }
+        start += k;
+    }
+    return 0;
+}
+
+int
+vt_runs_chunk_start(struct gpu_dev *g, struct vt_conn *c, u32 cmd, const u32 *head, u32 nhead, const struct vgpu_mem_entry *runs, u32 n, u32 start, u32 *next, u32 final_words)
+{
+    struct vt_fixed *x = &c->fixed;
+    u32 k = 0;
+    int e;
+
+    if (vt_fixed_active(c))
+        return GB_EPROTO;
+    e = vt_runs_chunk_send(g, c, cmd, head, nhead, runs, n, start, &k);
+    if (e != 0)
+        return e;
+    *next = start + k;
+    /* The request is out: the fixed transaction only reads its answer ([errno], the final chunk [errno, id] with final_words 2). */
+    x->tx[0] = 0;
+    x->tx[1] = cmd;
+    x->len = x->sent = (u8)(2u * sizeof(u32));
+    x->rx_len = (u8)((2u + (*next == n ? final_words : 1u)) * sizeof(u32));
+    x->rx[3] = 0;                                   /* the resource id of a final answer */
+    x->received = 0;
+    x->deadline_ms = vt_deadline(g, c);
+#if LKL_TARGET_GPU_CTX_TRACE
+    x->started_ms = vt_now_ms();
+    x->stall_stage = 0;
+#endif
+    return 0;
+}
+
+/* ---- guest memory (docs/PS5_GPU_GUEST_MEMORY.md) ---- */
+
+int
+vt_probe_guest_gpu(struct gpu_dev *g, struct vt_conn *c)
+{
+    u32 param = VT_PARAM_GUEST_GPU, words = 0, r[2];
+    int e = vt_send_cmd(g, c, VT_CMD_GET_PARAM, &param, 1);
+
+    if (e == 0)
+        e = vt_reply(g, c, VT_CMD_GET_PARAM, 2, &words);
+    if (e == 0 && words != 2)
+        e = GB_EPROTO;
+    if (e == 0)
+        e = vt_recv(g, c, r, sizeof(r));
+    if (e == 0 && (r[0] != 1 || r[1] != 1))
+        e = GB_EPROTO;
+    return e;
+}
+
+int
+vt_set_limits(struct gpu_dev *g, struct vt_conn *c, u64 heap, u64 gl_vram, u32 *status)
+{
+    const u32 req[4] = { (u32)heap, (u32)(heap >> 32), (u32)gl_vram, (u32)(gl_vram >> 32) };
+    int e = vt_send_cmd(g, c, VT_CMD_SET_LIMITS, req, 4);
+
+    return e == 0 ? vt_virgl_status(g, c, VT_CMD_SET_LIMITS, status) : e;
+}
+
+void
+vt_global_words(u32 *w, const struct vgpu_res_create_3d *cmd)
+{
+    w[0] = cmd->resource_id; w[1] = cmd->target; w[2] = cmd->format; w[3] = cmd->bind;
+    w[4] = cmd->width; w[5] = cmd->height; w[6] = cmd->depth; w[7] = cmd->array_size;
+    w[8] = cmd->last_level; w[9] = cmd->nr_samples; w[10] = cmd->flags;
+}
+
+static int vt_fixed_request(struct gpu_dev *g, struct vt_conn *c, u32 op, const u32 *args, u32 nargs, u32 nreply, u64 deadline_ms);
+
+int
+vt_size_3d_start(struct gpu_dev *g, struct vt_conn *c, const struct vgpu_res_create_3d *cmd)
+{
+    u32 head[11];
+
+    vt_global_words(head, cmd);
+    head[0] = 0;
+    return vt_fixed_request(g, c, VT_CMD_SIZE_3D, head, 11, 4, vt_deadline(g, c));
+}
+
+int
+vt_pool_take(struct gpu_dev *g, struct vt_conn *c, u32 index, u32 *status)
+{
+    int e = vt_send_cmd(g, c, VT_CMD_POOL_TAKE, &index, 1);
+
+    return e == 0 ? vt_virgl_status(g, c, VT_CMD_POOL_TAKE, status) : e;
+}
+
+int
+vt_pool_subscribe(struct gpu_dev *g, struct vt_conn *c, u32 *wanted)
+{
+    int e = vt_send_cmd(g, c, VT_CMD_POOL_SUBSCRIBE, NULL, 0);
+
+    return e == 0 ? vt_virgl_status(g, c, VT_CMD_POOL_SUBSCRIBE, wanted) : e;
+}
+
+int
+vt_pool_read(struct gpu_dev *g, struct vt_conn *c, u32 *wanted)
+{
+    for (;;) {
+        u32 m[3], got = 0;
+        int e = vt_recv_some_flags(g, c, m, sizeof(m), &got, GB_MSG_DONTWAIT);
+
+        if (e == GB_EAGAIN)
+            return 0;
+        if (e == 0 && got < sizeof(m))
+            e = vt_recv(g, c, (u8 *)m + got, (u32)sizeof(m) - got);      /* a message is written whole: the rest is on its way */
+        if (e != 0)
+            return e;
+        if (m[0] != 1 || m[1] != VT_CMD_POOL_SUBSCRIBE)
+            return GB_EPROTO;
+        *wanted = m[2];
+    }
+}
+
+int
+vt_guest_pages_release(struct gpu_dev *g, struct vt_conn *c, u32 *status, u64 *bytes)
+{
+    u32 words = 0, r[3];
+    int e = vt_send_cmd(g, c, VT_CMD_GUEST_PAGES_RELEASE, NULL, 0);
+
+    if (e == 0)
+        e = vt_reply(g, c, VT_CMD_GUEST_PAGES_RELEASE, 3, &words);
+    if (e == 0 && words != 3)
+        e = GB_EPROTO;
+    if (e == 0)
+        e = vt_recv(g, c, r, sizeof(r));
+    if (e == 0) {
+        *status = r[0];
+        *bytes = (u64)r[1] | (u64)r[2] << 32;
+    }
+    return e;
+}
+
+/* RESOURCE_RETIRE [GUEST_BLOB, blob id, nonce] on the server-global connection: *status = VT_PROOF_DONE / PENDING / REFUSED (the server answers at once). */
+int
+vt_guest_blob_proof(struct gpu_dev *g, struct vt_conn *c, u32 srv_id, u64 nonce, u32 *status)
+{
+    const u32 args[4] = { VT_RET_GUEST_BLOB, srv_id, (u32)nonce, (u32)(nonce >> 32) };
+    u32 words = 0, r[5];
+    int e = vt_send_cmd(g, c, VT_CMD_RESOURCE_RETIRE, args, 4);
+
+    if (e == 0)
+        e = vt_reply(g, c, VT_CMD_RESOURCE_RETIRE, 5, &words);
+    if (e == 0 && words != 5)
+        e = GB_EPROTO;
+    if (e == 0)
+        e = vt_recv(g, c, r, sizeof(r));
+    if (e == 0 && (r[1] != args[0] || r[2] != args[1] || r[3] != args[2] || r[4] != args[3] || r[0] > VT_PROOF_REFUSED))
+        e = GB_EPROTO;                              /* not this request's answer */
+    if (e == 0)
+        *status = r[0];
+    return e;
+}
+
+/* CONTEXT_CLOSING on a Venus context's connection: nothing comes back. */
+int
+vt_context_closing(struct gpu_dev *g, struct vt_conn *c)
+{
+    return vt_send_cmd(g, c, VT_CMD_CONTEXT_CLOSING, NULL, 0);
 }
 
 int
@@ -1108,7 +1332,7 @@ vt_scanout_blob_export(struct gpu_dev *g, struct vt_conn *c, const u32 req[10],
 }
 
 int
-vt_scanout_dumb(struct gpu_dev *g, struct vt_conn *c, u32 id, u32 w, u32 h, u32 stride, u32 fmt, const struct vgpu_mem_entry *ents, u32 n, u64 ram_base, u32 *desc, u32 *ndesc, u32 *status)
+vt_scanout_dumb(struct gpu_dev *g, struct vt_conn *c, u32 id, u32 w, u32 h, u32 stride, u32 fmt, const struct vgpu_mem_entry *runs, u32 n, u32 *desc, u32 *ndesc, u32 *status)
 {
     u32 req[6] = { w, h, stride, fmt, n, id }, words = 0, r[3], start = 0, handle[2];
     int e = vt_send_cmd(g, c, VT_CMD_SCANOUT_DUMB_BEGIN, req, 6);
@@ -1131,7 +1355,7 @@ vt_scanout_dumb(struct gpu_dev *g, struct vt_conn *c, u32 id, u32 w, u32 h, u32 
     handle[0] = r[1];
     handle[1] = r[2];
     while (start < n) {
-        u32 msg[2 + 4 + 3 * VT_RUNS_CHUNK], k = n - start > VT_RUNS_CHUNK ? VT_RUNS_CHUNK : n - start, i, rw[2 + VT_SCANOUT_DESC_MAX];
+        u32 msg[2 + 4 + 3 * VT_RUNS_CHUNK], k = n - start > VT_RUNS_CHUNK ? VT_RUNS_CHUNK : n - start, rw[2 + VT_SCANOUT_DESC_MAX];
         int last = start + k == n;
 
         msg[0] = 4u + 3u * k;
@@ -1140,13 +1364,7 @@ vt_scanout_dumb(struct gpu_dev *g, struct vt_conn *c, u32 id, u32 w, u32 h, u32 
         msg[3] = handle[1];
         msg[4] = start;
         msg[5] = k;
-        for (i = 0; i < k; i++) {
-            u64 off = ents[start + i].addr - ram_base;
-
-            msg[6 + 3 * i] = (u32)off;
-            msg[7 + 3 * i] = (u32)(off >> 32);
-            msg[8 + 3 * i] = ents[start + i].length;
-        }
+        vt_runs_put(msg + 6, runs + start, k);
         VT_TRACE_CMD(c, VT_CMD_SCANOUT_DUMB_RUNS);
         e = vt_send(g, c, msg, (2u + 4u + 3u * k) * 4u);
         if (e == 0)
@@ -1184,41 +1402,13 @@ vt_scanout_release(struct gpu_dev *g, struct vt_conn *c, u64 handle, u32 *status
     return e == 0 ? vt_virgl_status(g, c, VT_CMD_SCANOUT_RELEASE, status) : e;
 }
 
-/* RESOURCE_ATTACH_RUNS: the entries (guest addresses inside [ram_base, ram_base + RAM size), already validated by the caller) as frame offsets, in chunks.  The first
- * chunk fixes the total.  A nonzero *status is the server's errno of the failing chunk (the server drops the partial table). */
+/* RESOURCE_ATTACH_RUNS: the wire runs (gpu_guest_runs) in chunks.  The first chunk fixes the total.  A nonzero *status is the server's errno of the failing chunk (the server drops the partial table). */
 int
-vt_virgl_backing_runs(struct gpu_dev *g, struct vt_conn *c, u32 id, const struct vgpu_mem_entry *ents, u32 n, u64 ram_base, u32 *status)
+vt_virgl_backing_runs(struct gpu_dev *g, struct vt_conn *c, u32 id, const struct vgpu_mem_entry *runs, u32 n, u32 *status)
 {
-    u32 msg[2 + 4 + 3 * VT_RUNS_CHUNK];
-    u32 start = 0;
+    const u32 head[1] = { id };
 
-    *status = 0;
-    while (start < n) {
-        u32 k = n - start > VT_RUNS_CHUNK ? VT_RUNS_CHUNK : n - start, i;
-        int e;
-
-        msg[0] = 4u + 3u * k;
-        msg[1] = VT_CMD_RESOURCE_ATTACH_RUNS;
-        msg[2] = id;
-        msg[3] = n;
-        msg[4] = start;
-        msg[5] = k;
-        for (i = 0; i < k; i++) {
-            u64 off = ents[start + i].addr - ram_base;
-
-            msg[6 + 3 * i] = (u32)off;
-            msg[7 + 3 * i] = (u32)(off >> 32);
-            msg[8 + 3 * i] = ents[start + i].length;
-        }
-        VT_TRACE_CMD(c, VT_CMD_RESOURCE_ATTACH_RUNS);
-        e = vt_send(g, c, msg, (2u + 4u + 3u * k) * 4u);
-        if (e == 0)
-            e = vt_virgl_status(g, c, VT_CMD_RESOURCE_ATTACH_RUNS, status);
-        if (e != 0 || *status != 0)
-            return e;
-        start += k;
-    }
-    return 0;
+    return vt_runs_send(g, c, VT_CMD_RESOURCE_ATTACH_RUNS, head, 1, runs, n, status);
 }
 
 /* The server stages virgl command-stream TRANSFER3D against its own iov.
@@ -1543,7 +1733,7 @@ vt_sync_wait_step(struct gpu_dev *g, struct vt_conn *c, int *fd)
 }
 
 int
-vt_blob_step(struct gpu_dev *g, struct vt_conn *c, int dmem, struct vt_blob_reply *out)
+vt_blob_step(struct gpu_dev *g, struct vt_conn *c, struct vt_blob_reply *out)
 {
     struct vt_fixed *x = &c->fixed;
     u32 *r = x->rx;
@@ -1570,31 +1760,6 @@ vt_blob_step(struct gpu_dev *g, struct vt_conn *c, int dmem, struct vt_blob_repl
     if (r[2] == 0 || (wanted != 0 && r[2] != wanted))
         return GB_EPROTO;
     out->res_id = r[2];
-#if LKL_TARGET_DMEM_POOL
-    if (dmem) {
-        end += 24;
-        e = fixed_read_until(g, c, end);
-        if (e != 0)
-            return e;
-        if (r[4] != 0)
-            return GB_EPROTO;
-        if (r[3] == VT_DMEM_KIND_POOL) {
-            u32 flags = x->tx[3];
-            u64 handle = (u64)r[5] | ((u64)r[6] << 32), off = (u64)r[7] | ((u64)r[8] << 32);
-
-            if (c->nfds != 0 || handle == 0 || (off & 16383ull) != 0 ||
-                flags != VGPU_BLOB_FLAG_MAPPABLE)
-                return GB_EPROTO;
-            out->pool = handle;
-            out->pool_off = off;
-            return 0;
-        }
-        if (r[3] != VT_DMEM_KIND_FD || (r[5] | r[6] | r[7] | r[8]) != 0)
-            return GB_EPROTO;
-    }
-#else
-    (void)dmem;
-#endif
     return fixed_read_fd(g, c, end, &out->fd);
 }
 
@@ -1634,6 +1799,9 @@ vt_fixed_step(struct gpu_dev *g, struct vt_conn *c, int block, u32 *status)
             return GB_EPROTO;
         if (e == 0) {
             x->received += got;
+            if (x->received >= 2u * sizeof(u32) && x->rx[0] == 1u &&
+                ((x->tx[1] == VT_CMD_RESOURCE_CREATE_BLOB_PAGES && x->rx_len == 4u * sizeof(u32)) || (x->tx[1] == VT_CMD_SIZE_3D && x->rx_len == 6u * sizeof(u32))))
+                x->rx_len = 3u * sizeof(u32);       /* a refusal may carry the errno only (a final chunk refused before the server knew it was the last, a SIZE_3D refused) */
             if (x->received >= 2u * sizeof(u32) &&
                 (x->rx[0] != x->rx_len / sizeof(u32) - 2u || x->rx[1] != x->tx[1]))
                 return GB_EPROTO;

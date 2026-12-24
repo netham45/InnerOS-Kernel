@@ -6,7 +6,7 @@ at the end are a latency model (docs/PS5_SWAP_LATENCY.md), not console evidence.
 
 ## The install
 
-`vda` root = 96 part files (the 2 GiB-layout budget), `vdb` swap = 8 parts, guest 5.7 GiB (`mem=6094848K`), balloon `actual=0 lent=0` (no RAM taken), `sysctl.vm.page-cluster=5`.  The guest command
+`vda` root = 96 part files (the 2 GiB-layout budget), `vdb` swap = 8 parts, guest 5.7 GiB (`mem=6094848K`), no guest RAM lent to the GPU, `sysctl.vm.page-cluster=5`.  The guest command
 line also carries `lkl_vma_lock=0 blk_read_lanes=2 ps5_unlend=0 lkl_park_fast=0 lkl_lend_once=0` (the install's `cmdline.extra`): the per-VMA fault lock, the 20 read lanes, the cheap unlend, the lock-free
 park and the lend-once cut are all **off** on this boot (`fsplit mm ... vma=0/0/0`).  Their measured cost here is small (below), but they are not what the user thinks they are running.
 

@@ -36,9 +36,6 @@
  *   LKL_TARGET_BOOT_NEEDS_PREPARE  1 = BOOT refuses (ENXIO) unless LKL_CTL_PREPARE created the host layer (the kproc) first: the BOOT caller is the foreground app, which must never create a process.
  *   LKL_TARGET_RAM_DONATION  1 = guest RAM may come from physical memory DONATED to the core (core/target/ps5/ps5_ram.c, docs/PS5_FULL_SYSTEM_RAM_DESIGN.md): host_mem takes the frames from the lkl_target_ram_* hooks
  *                          (core/host/lkl_host.h) when donated RAM covers the request, and maps them with the target's physical-range mapper; 0 = the page allocator only (the hooks are never referenced).
- *   LKL_TARGET_DMEM_POOL     1 = the host-visible blob window may be backed by PHYSICAL RUNS of direct memory the controller exported (LKL_CTL_DMEMPOOL, core/target/ps5/ps5_ram.c, docs/PS5_DMEM_BLOB_POOL.md):
- *                          core/bridge/window.c then also resolves slots by pool offset (lkl_target_dmem_*), dev_gpu.c accepts the zero-descriptor kind-1 blob reply.  0 = SHM descriptors only (the symbols are never referenced; the
- *                          FreeBSD blob is unchanged).  Overridable for the host tests.
  *   LKL_TARGET_RAM_HEADROOM  bytes the host must still be able to allocate (and immediately gives back) after BOOT has taken the guest's RAM: a BOOT that would leave the
  *                          console with nothing free fails with ENOMEM instead of starving the kernel's own allocations (docs/PS5_MEMORY_PRESSURE_NOTE.md item 3, plain
  *                          allocation probe: no free-count symbol is needed).  FreeBSD 0: no probe, unchanged.
@@ -80,9 +77,6 @@
 #endif
 #define LKL_TARGET_RAM_DONATION 1
 #define LKL_TARGET_KMAP 1
-#ifndef LKL_TARGET_DMEM_POOL
-#define LKL_TARGET_DMEM_POOL 1
-#endif
 #define LKL_TARGET_HALT_UNBOOTED_READY 1           /* HALT of a core that never booted (INIT/PREPARE only: an app whose RAM donation or attach failed) is a no-op that leaves it BOOTING+prepared, ready for the next BIND/BOOT without the loader re-preparing it (FreeBSD: HALTED) */
 #if defined(PS5_G0_PROBE) && PS5_G0_PROBE
 #define LKL_TARGET_G0_PROBE 1
@@ -138,10 +132,11 @@
 #define LKL_TARGET_FIXED_CPU_SET 0
 #define LKL_TARGET_SMP_WATCHDOG_STATS 0
 #define LKL_TARGET_SMP_SPIN_SLEEP 0
+#ifndef LKL_TARGET_RAM_DONATION                   /* overridable: the GPU host test builds the PS5 value over a donation of its own (tests/core_gpu_host_donation.inc) */
 #define LKL_TARGET_RAM_DONATION 0
+#endif
+#ifndef LKL_TARGET_KMAP
 #define LKL_TARGET_KMAP 0
-#ifndef LKL_TARGET_DMEM_POOL
-#define LKL_TARGET_DMEM_POOL 0
 #endif
 #define LKL_TARGET_PMAP_GRANULE 4096
 #define LKL_TARGET_STACK_GUARD  4096

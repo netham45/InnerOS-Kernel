@@ -316,14 +316,16 @@ void virtio_gpu_dequeue_ctrl_func(struct work_struct *work)
 #endif
 
 		if (resp->type != cpu_to_le32(VIRTIO_GPU_RESP_OK_NODATA)) {
-			if (le32_to_cpu(resp->type) >= VIRTIO_GPU_RESP_ERR_UNSPEC) {
-				struct virtio_gpu_ctrl_hdr *cmd;
-				cmd = virtio_gpu_vbuf_ctrl_hdr(entry);
+			struct virtio_gpu_ctrl_hdr *cmd = virtio_gpu_vbuf_ctrl_hdr(entry);
+			u32 cmd_type = le32_to_cpu(cmd->type);
+
+			/* The private guest-memory commands (0x0fxx) answer "no memory" and "still in use" as results their caller acts on. */
+			if (le32_to_cpu(resp->type) >= VIRTIO_GPU_RESP_ERR_UNSPEC && (cmd_type & 0xff00) != 0x0f00) {
 				virtio_gpu_resp_err_note(&virtio_gpu_diag.resp_errs, le32_to_cpu(resp->type), le32_to_cpu(cmd->type),
 							 resp->padding[0], resp->padding[1], entry->pid);
 				DRM_ERROR_RATELIMITED("response 0x%x (command 0x%x) from pid %d (%.16s) why=%s lost=%s\n",
 						      le32_to_cpu(resp->type),
-						      le32_to_cpu(cmd->type), entry->pid, entry->comm,
+						      cmd_type, entry->pid, entry->comm,
 						      virtio_gpu_why_name(resp->padding[0]), virtio_gpu_lost_name(resp->padding[1]));
 			} else
 				DRM_DEBUG("response 0x%x\n", le32_to_cpu(resp->type));
@@ -429,6 +431,59 @@ static struct sg_table *vmalloc_to_sgt(char *data, uint32_t size, int *sg_ents)
 	return sgt;
 }
 
+/*
+ * Ring descriptors only the commands that free a held command stream or memory may use: ATTACH_BACKING, LKL_BACKING_NONE, UNREF, LKL_PROOFS and
+ * LKL_CTX_CLOSING.  Commands the device parks behind a held stream can then never take the ring the answer needs.
+ */
+#define VIRTIO_GPU_RING_RESERVE 16
+
+static bool virtio_gpu_ring_reserve_ok(struct virtio_gpu_vbuffer *vbuf)
+{
+	switch (le32_to_cpu(virtio_gpu_vbuf_ctrl_hdr(vbuf)->type)) {
+	case VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING:
+	case VIRTIO_GPU_CMD_RESOURCE_UNREF:
+	case VIRTIO_GPU_CMD_LKL_BACKING_NONE:
+	case VIRTIO_GPU_CMD_LKL_PROOFS:
+	case VIRTIO_GPU_CMD_LKL_CTX_CLOSING:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* The reservation locks again after a wait for ring space without them; never interrupted, the command is already built. */
+static void virtio_gpu_array_relock_resv(struct virtio_gpu_object_array *objs)
+{
+	int contended = -1, i, j;
+
+	if (objs->nents == 1) {
+		dma_resv_lock(objs->objs[0]->resv, NULL);
+		goto reserve;
+	}
+	ww_acquire_init(&objs->ticket, &reservation_ww_class);
+retry:
+	if (contended != -1)
+		dma_resv_lock_slow(objs->objs[contended]->resv, &objs->ticket);
+	for (i = 0; i < objs->nents; i++) {
+		if (i == contended)
+			continue;
+		if (dma_resv_lock(objs->objs[i]->resv, &objs->ticket)) {	/* -EDEADLK: back off, take the contended one first */
+			for (j = 0; j < i; j++)
+				dma_resv_unlock(objs->objs[j]->resv);
+			if (contended != -1 && contended >= i)
+				dma_resv_unlock(objs->objs[contended]->resv);
+			contended = i;
+			goto retry;
+		}
+	}
+	ww_acquire_done(&objs->ticket);
+reserve:
+	/* the fence slots reserved before the wait are still allocated: this cannot fail */
+	for (i = 0; i < objs->nents; i++)
+		if (dma_resv_reserve_fences(objs->objs[i]->resv, 1))
+			break;
+}
+
 static int virtio_gpu_queue_ctrl_sgs(struct virtio_gpu_device *vgdev,
 				     struct virtio_gpu_vbuffer *vbuf,
 				     struct virtio_gpu_fence *fence,
@@ -438,7 +493,7 @@ static int virtio_gpu_queue_ctrl_sgs(struct virtio_gpu_device *vgdev,
 				     int incnt)
 {
 	struct virtqueue *vq = vgdev->ctrlq.vq;
-	int ret, idx;
+	int ret, idx, needed;
 
 	if (!drm_dev_enter(vgdev->ddev, &idx)) {
 		if (fence && vbuf->objs)
@@ -449,11 +504,12 @@ static int virtio_gpu_queue_ctrl_sgs(struct virtio_gpu_device *vgdev,
 
 	if (vgdev->has_indirect)
 		elemcnt = 1;
+	needed = elemcnt + (virtio_gpu_ring_reserve_ok(vbuf) ? 0 : VIRTIO_GPU_RING_RESERVE);
 
 again:
 	spin_lock(&vgdev->ctrlq.qlock);
 
-	if (vq->num_free < elemcnt) {
+	if (vq->num_free < needed) {
 #if defined(LKL_PF) && LKL_PF
 		u64 pf_start;
 #endif
@@ -464,9 +520,14 @@ again:
 #if defined(LKL_PF) && LKL_PF
 		pf_start = pf_drm_start();
 #endif
+		/* Not with the buffers' reservation locks held: the work that answers a held stream (its CPU backing) needs them. */
+		if (fence && vbuf->objs)
+			virtio_gpu_array_unlock_resv(vbuf->objs);
 		wait_start = virtio_gpu_diag_ring_wait_begin(&virtio_gpu_diag.ctrlq_waiters, &virtio_gpu_diag.ctrlq_waits);
-		wait_event(vgdev->ctrlq.ack_queue, vq->num_free >= elemcnt);
+		wait_event(vgdev->ctrlq.ack_queue, vq->num_free >= needed);
 		virtio_gpu_diag_ring_wait_end(&virtio_gpu_diag.ctrlq_waiters, wait_start);
+		if (fence && vbuf->objs)
+			virtio_gpu_array_relock_resv(vbuf->objs);
 #if defined(LKL_PF) && LKL_PF
 		pf_vq_desc_wait(pf_start, vq, elemcnt, virtio_gpu_vbuf_ctrl_hdr(vbuf));
 #endif
@@ -526,6 +587,7 @@ static int virtio_gpu_queue_fenced_ctrl_buffer(struct virtio_gpu_device *vgdev,
 			if (!sgt) {
 				if (fence && vbuf->objs)
 					virtio_gpu_array_unlock_resv(vbuf->objs);
+				free_vbuf(vgdev, vbuf);
 				return -ENOMEM;
 			}
 
@@ -674,6 +736,7 @@ static void virtio_gpu_cmd_unref_cb(struct virtio_gpu_device *vgdev,
 	bo = vbuf->resp_cb_data;
 	vbuf->resp_cb_data = NULL;
 
+	/* guest-page storage, whatever the answer, waits for its proof (virtio_gpu_gtt_release) */
 	virtio_gpu_cleanup_object(bo);
 }
 
@@ -823,6 +886,7 @@ static void virtio_gpu_cmd_get_display_info_cb(struct virtio_gpu_device *vgdev,
 	vgdev->display_info_pending = false;
 	spin_unlock(&vgdev->display_info_lock);
 	wake_up(&vgdev->resp_wq);
+	virtio_gpu_gtt_display_changed(vgdev);
 
 	/*
 	 * The ctrlq dequeue work signals the flush fences of every response behind this one. drm_kms_helper_hotplug_event() takes clientlist_mutex, which
@@ -1114,71 +1178,101 @@ void virtio_gpu_cmd_context_create(struct virtio_gpu_device *vgdev, uint32_t id,
 #define LKL_VIRTGPU_SYNC_WAIT (120 * HZ)
 
 /*
- * LKL L1: a context-init ioctl must fail cleanly when the device cannot create the context (no server behind it, over its quota).  Stock Linux queues CTX_CREATE
- * and never looks at the answer, so a refused context would only show up when the user-space driver's ring watchdog gives up seconds later.  This variant waits for
- * the response and maps it to an errno.  The reply handler runs from the control queue's dequeue work; the shared state is reference counted so a waiter that
- * gives up (timeout) leaves nothing dangling.
+ * A synchronous control command: queued, then the caller waits for the device's answer, which is copied out.  The reply handler runs from the control queue's dequeue work;
+ * the shared state is reference counted so a waiter that gives up (timeout) leaves nothing dangling.
  */
-struct virtio_gpu_ctx_wait {
+struct virtio_gpu_sync_wait {
 	struct completion done;
 	refcount_t ref;
-	u32 type;
+	int resp_size;
+	u8 resp[];
 };
 
-static void virtio_gpu_ctx_wait_put(struct virtio_gpu_ctx_wait *w)
+static void virtio_gpu_sync_wait_put(struct virtio_gpu_sync_wait *w)
 {
 	if (refcount_dec_and_test(&w->ref))
 		kfree(w);
 }
 
-static void virtio_gpu_ctx_create_resp(struct virtio_gpu_device *vgdev,
-				       struct virtio_gpu_vbuffer *vbuf)
+static void virtio_gpu_sync_resp(struct virtio_gpu_device *vgdev,
+				 struct virtio_gpu_vbuffer *vbuf)
 {
-	struct virtio_gpu_ctrl_hdr *resp = (struct virtio_gpu_ctrl_hdr *)vbuf->resp_buf;
-	struct virtio_gpu_ctx_wait *w = vbuf->resp_cb_data;
+	struct virtio_gpu_sync_wait *w = vbuf->resp_cb_data;
 
-	w->type = le32_to_cpu(resp->type);
+	memcpy(w->resp, vbuf->resp_buf, w->resp_size);
 	complete(&w->done);
-	virtio_gpu_ctx_wait_put(w);
+	virtio_gpu_sync_wait_put(w);
 }
 
+int virtio_gpu_cmd_sync(struct virtio_gpu_device *vgdev, const void *cmd, int cmd_size,
+			struct virtio_gpu_mem_entry *ents, u32 nents, void *resp, int resp_size)
+{
+	struct virtio_gpu_vbuffer *vbuf;
+	struct virtio_gpu_sync_wait *w;
+	void *resp_buf = NULL, *cmd_p;
+	int ret;
+
+	w = kzalloc(sizeof(*w) + resp_size, GFP_KERNEL);
+	if (resp_size > MAX_INLINE_RESP_SIZE)
+		resp_buf = kzalloc(resp_size, GFP_KERNEL);	/* the vbuf frees it */
+	if (!w || (resp_size > MAX_INLINE_RESP_SIZE && !resp_buf)) {
+		kfree(w);
+		kfree(resp_buf);
+		kvfree(ents);
+		return -ENOMEM;
+	}
+	init_completion(&w->done);
+	refcount_set(&w->ref, 2);		/* the waiter and the reply handler */
+	w->resp_size = resp_size;
+
+	cmd_p = virtio_gpu_alloc_cmd_resp(vgdev, virtio_gpu_sync_resp, &vbuf, cmd_size, resp_size, resp_buf);
+	memcpy(cmd_p, cmd, cmd_size);
+	vbuf->data_buf = ents;
+	vbuf->data_size = sizeof(*ents) * nents;
+	vbuf->resp_cb_data = w;
+	ret = virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
+	if (ret) {
+		/* never queued (the vbuf and the entries are freed): the reply handler will not run */
+		kfree(w);
+		return ret;
+	}
+	virtio_gpu_notify(vgdev);
+
+	if (!wait_for_completion_timeout(&w->done, LKL_VIRTGPU_SYNC_WAIT)) {
+		virtio_gpu_sync_wait_put(w);
+		return -ETIMEDOUT;
+	}
+	memcpy(resp, w->resp, resp_size);
+	virtio_gpu_sync_wait_put(w);
+	return 0;
+}
+
+/*
+ * LKL L1: a context-init ioctl must fail cleanly when the device cannot create the context (no server behind it, over its quota).  Stock Linux queues CTX_CREATE
+ * and never looks at the answer, so a refused context would only show up when the user-space driver's ring watchdog gives up seconds later.  This variant waits for
+ * the response and maps it to an errno.
+ */
 int virtio_gpu_cmd_context_create_wait(struct virtio_gpu_device *vgdev, uint32_t id,
 				       uint32_t context_init, uint32_t nlen,
 				       const char *name)
 {
-	struct virtio_gpu_ctx_create *cmd_p;
-	struct virtio_gpu_vbuffer *vbuf;
-	struct virtio_gpu_ctx_wait *w;
+	struct virtio_gpu_ctx_create cmd = { 0 };
+	struct virtio_gpu_ctrl_hdr resp;
 	int ret;
 
-	w = kzalloc(sizeof(*w), GFP_KERNEL);
-	if (!w)
-		return -ENOMEM;
-	init_completion(&w->done);
-	refcount_set(&w->ref, 2);		/* the waiter and the reply handler */
-
-	cmd_p = virtio_gpu_alloc_cmd_cb(vgdev, &vbuf, sizeof(*cmd_p), virtio_gpu_ctx_create_resp);
-	memset(cmd_p, 0, sizeof(*cmd_p));
-	cmd_p->hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_CTX_CREATE);
-	cmd_p->hdr.ctx_id = cpu_to_le32(id);
-	cmd_p->nlen = cpu_to_le32(nlen);
-	cmd_p->context_init = cpu_to_le32(context_init);
-	strscpy(cmd_p->debug_name, name, sizeof(cmd_p->debug_name));
-	vbuf->resp_cb_data = w;
-	virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
-	virtio_gpu_notify(vgdev);
-
-	if (!wait_for_completion_timeout(&w->done, LKL_VIRTGPU_SYNC_WAIT)) {
-		ret = -ETIMEDOUT;
-	} else if (w->type == VIRTIO_GPU_RESP_OK_NODATA) {
-		ret = 0;
-	} else if (w->type == VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY) {
-		ret = -ENOSPC;
-	} else {
-		ret = -ENODEV;
-	}
-	virtio_gpu_ctx_wait_put(w);
-	return ret;
+	cmd.hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_CTX_CREATE);
+	cmd.hdr.ctx_id = cpu_to_le32(id);
+	cmd.nlen = cpu_to_le32(nlen);
+	cmd.context_init = cpu_to_le32(context_init);
+	strscpy(cmd.debug_name, name, sizeof(cmd.debug_name));
+	ret = virtio_gpu_cmd_sync(vgdev, &cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp));
+	if (ret)
+		return ret;
+	if (resp.type == cpu_to_le32(VIRTIO_GPU_RESP_OK_NODATA))
+		return 0;
+	if (resp.type == cpu_to_le32(VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY))
+		return -ENOSPC;
+	return -ENODEV;
 }
 
 void virtio_gpu_cmd_context_destroy(struct virtio_gpu_device *vgdev,
@@ -1365,6 +1459,22 @@ void virtio_gpu_object_attach(struct virtio_gpu_device *vgdev,
 					       ents, nents, NULL);
 }
 
+int virtio_gpu_object_attach_sync(struct virtio_gpu_device *vgdev, struct virtio_gpu_object *obj,
+				  struct virtio_gpu_mem_entry *ents, unsigned int nents)
+{
+	struct virtio_gpu_resource_attach_backing cmd = { 0 };
+	struct virtio_gpu_ctrl_hdr resp;
+	int ret;
+
+	cmd.hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING);
+	cmd.resource_id = cpu_to_le32(obj->hw_res_handle);
+	cmd.nr_entries = cpu_to_le32(nents);
+	ret = virtio_gpu_cmd_sync(vgdev, &cmd, sizeof(cmd), ents, nents, &resp, sizeof(resp));
+	if (ret)
+		return ret;
+	return resp.type == cpu_to_le32(VIRTIO_GPU_RESP_OK_NODATA) ? 0 : -EIO;
+}
+
 void virtio_gpu_cursor_ping(struct virtio_gpu_device *vgdev,
 			    struct virtio_gpu_output *output)
 {
@@ -1532,83 +1642,50 @@ virtio_gpu_cmd_resource_create_blob(struct virtio_gpu_device *vgdev,
  */
 #define VIRTIO_GPU_BLOB_FLAG_LKL_REPORT_ID	0x80000000u
 
-struct virtio_gpu_blob_wait {
-	struct completion done;
-	refcount_t ref;
-	u32 type, srv_id;
-};
-
 struct virtio_gpu_resp_blob_id {
 	struct virtio_gpu_ctrl_hdr hdr;
 	__le32 resource_id;
 	__le32 padding;
 };
 
-static void virtio_gpu_blob_wait_put(struct virtio_gpu_blob_wait *w)
-{
-	if (refcount_dec_and_test(&w->ref))
-		kfree(w);
-}
-
-static void virtio_gpu_blob_sync_resp(struct virtio_gpu_device *vgdev,
-				      struct virtio_gpu_vbuffer *vbuf)
-{
-	struct virtio_gpu_resp_blob_id *resp = (struct virtio_gpu_resp_blob_id *)vbuf->resp_buf;
-	struct virtio_gpu_blob_wait *w = vbuf->resp_cb_data;
-
-	w->type = le32_to_cpu(resp->hdr.type);
-	w->srv_id = le32_to_cpu(resp->resource_id);
-	complete(&w->done);
-	virtio_gpu_blob_wait_put(w);
-}
-
+/* @ents: the guest pages of a Venus guest-page blob (virtgpu_gtt.c), NULL for a host-memory blob */
 int virtio_gpu_cmd_resource_create_blob_sync(struct virtio_gpu_device *vgdev,
 					     struct virtio_gpu_object *bo,
-					     struct virtio_gpu_object_params *params)
+					     struct virtio_gpu_object_params *params,
+					     struct virtio_gpu_mem_entry *ents, u32 nents)
 {
-	struct virtio_gpu_resource_create_blob *cmd_p;
-	struct virtio_gpu_vbuffer *vbuf;
-	struct virtio_gpu_blob_wait *w;
-	struct virtio_gpu_resp_blob_id *resp_buf;
+	struct virtio_gpu_resource_create_blob cmd = { 0 };
+	struct virtio_gpu_resp_blob_id resp;
 	int ret;
 
-	w = kzalloc(sizeof(*w), GFP_KERNEL);
-	resp_buf = kzalloc(sizeof(*resp_buf), GFP_KERNEL);	/* larger than the inline response space: the vbuf frees it */
-	if (!w || !resp_buf) {
-		kfree(w);
-		kfree(resp_buf);
-		return -ENOMEM;
-	}
-	init_completion(&w->done);
-	refcount_set(&w->ref, 2);		/* the waiter and the reply handler */
-
-	cmd_p = virtio_gpu_alloc_cmd_resp(vgdev, virtio_gpu_blob_sync_resp, &vbuf, sizeof(*cmd_p),
-					  sizeof(*resp_buf), resp_buf);
-	memset(cmd_p, 0, sizeof(*cmd_p));
-	cmd_p->hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB);
-	cmd_p->hdr.ctx_id = cpu_to_le32(params->ctx_id);
-	cmd_p->resource_id = cpu_to_le32(bo->hw_res_handle);
-	cmd_p->blob_mem = cpu_to_le32(params->blob_mem);
-	cmd_p->blob_flags = cpu_to_le32(params->blob_flags | VIRTIO_GPU_BLOB_FLAG_LKL_REPORT_ID);
-	cmd_p->blob_id = cpu_to_le64(params->blob_id);
-	cmd_p->size = cpu_to_le64(params->size);
-	vbuf->resp_cb_data = w;
-	virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
-	virtio_gpu_notify(vgdev);
-
-	if (!wait_for_completion_timeout(&w->done, LKL_VIRTGPU_SYNC_WAIT)) {
-		ret = -ETIMEDOUT;
-	} else if (w->type == VIRTIO_GPU_RESP_OK_NODATA && w->srv_id != 0) {
-		bo->srv_res_handle = w->srv_id;
+	cmd.hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB);
+	cmd.hdr.ctx_id = cpu_to_le32(params->ctx_id);
+	cmd.resource_id = cpu_to_le32(bo->hw_res_handle);
+	cmd.blob_mem = cpu_to_le32(params->blob_mem);
+	cmd.blob_flags = cpu_to_le32(params->blob_flags | VIRTIO_GPU_BLOB_FLAG_LKL_REPORT_ID);
+	cmd.blob_id = cpu_to_le64(params->blob_id);
+	cmd.size = cpu_to_le64(params->size);
+	cmd.nr_entries = cpu_to_le32(nents);
+	ret = virtio_gpu_cmd_sync(vgdev, &cmd, sizeof(cmd), ents, nents, &resp, sizeof(resp));
+	if (ret)
+		return ret;
+	switch (le32_to_cpu(resp.hdr.type)) {
+	case VIRTIO_GPU_RESP_OK_NODATA:
+		if (!resp.resource_id)
+			return -EIO;
+		bo->srv_res_handle = le32_to_cpu(resp.resource_id);
 		bo->created = true;
-		ret = 0;
-	} else if (w->type == VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY) {
-		ret = -ENOMEM;
-	} else {
-		ret = -ENODEV;
+		return 0;
+	case VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY:
+		return -ENOMEM;
+	case VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID:
+	case VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID:
+	case VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID:
+	case VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER:
+		return -EINVAL;
+	default:
+		return -EIO;	/* the device may have created it (ERR_UNSPEC) */
 	}
-	virtio_gpu_blob_wait_put(w);
-	return ret;
 }
 
 void virtio_gpu_cmd_set_scanout_blob(struct virtio_gpu_device *vgdev,

@@ -93,19 +93,6 @@ int lkl_win_import_fd(int kfd, struct lkl_win_info *out);
  * chunks included; nothing stays mapped); the other errors as lkl_win_import_fd.  Everything else (release, revoke, stats, the R-4 order, the byte budget)
  * is unchanged: the slot owns the whole object mapping, only the address Linux resolves is different. */
 int lkl_win_import_fd_at(int kfd, lkl_u64 wbase, lkl_u64 wlen, struct lkl_win_info *out);
-#if LKL_TARGET_DMEM_POOL
-/* A slot over PHYSICAL RUNS of a direct-memory pool the controller exported (LKL_CTL_DMEMPOOL): [poff, poff + wlen) of pool `pool`, resolved at the Linux-visible range [wbase, wbase + wlen) (4 KiB aligned;
- * `poff` and `wbase` 16 KiB aligned like every projector owner).  Nothing is mapped or wired and no descriptor exists: out->kva = 0, out->len = wlen, out->flags = 0 (writable), lkl_win_pa() answers run PA + offset,
- * lkl_win_page()/lkl_win_kva() fail ENODEV, lkl_win_export() ENOENT.  The slot holds a reference on the pool (RELEASE of the pool is EBUSY meanwhile); lkl_win_release()/lkl_win_drain() give it back.
- * Errors: EINVAL (alignment, range, pool unknown/stale, not the bound controller), EEXIST (the range overlaps another slot), ENOSPC (no free slot). */
-int lkl_win_import_pool_at(lkl_u64 pool, lkl_u64 poff, lkl_u64 wbase, lkl_u64 wlen, struct lkl_win_info *out);
-/* How many slots (live, or revoked and not yet unmapped) map any byte of [off, off + len) of pool `pool` (LKL_DMEMPOOL_BUSY): 0 = the owner may recycle that range.  Scans the table under the window lock. */
-lkl_u32 lkl_win_pool_busy(lkl_u64 pool, lkl_u64 off, lkl_u64 len);
-/* The target's pool table (core/target/ps5/ps5_ram.c; tests provide their own): reference the slice, give the reference back, resolve a pool offset to a physical address.  Positive errno / 0. */
-int lkl_target_dmem_pool_ref(lkl_u64 handle, lkl_u64 off, lkl_u64 len);
-void lkl_target_dmem_pool_unref(lkl_u64 handle);
-int lkl_target_dmem_pool_pa(lkl_u64 handle, lkl_u64 off, lkl_u64 *pa);
-#endif
 /* Unmap the object and free the slot.  Linux must have removed every mapping first.  Idempotent for stale handles (returns ENOENT). */
 int lkl_win_release(lkl_u64 id);
 /* SEND side (slot or object handle): install the native file into the CALLING kthread's descriptor table (the caller sends it and closes the descriptor). */

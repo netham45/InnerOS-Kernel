@@ -14,6 +14,8 @@ static long files_live, mbufs_live, shm_maps_live, shm_calls;
 static int g_dirfd = -1;
 static int g_kq_add_fail, g_kq_add_skip;                                                                         /* test hook: after g_kq_add_skip good ones, the next N read-watch registrations fail with ENOMEM */
 static int g_fail_bell, g_kq_create_fail, g_finstall_fail, g_irq_fail, g_running;      /* test hooks */
+#define M_SRV_PID 4242                                                                                         /* the mock server's "process" (LOCAL_PEERCRED of every server connection) */
+static int g_srv_exited;                                                                                        /* test hook: that process has exited (LKL_KQ_PROC_GONE) */
 
 /* the SHM registry: (dev, ino) of every object the mock server created as a "FreeBSD shared-memory object" */
 static struct { dev_t dev; ino_t ino; } shm_reg[131072];
@@ -118,6 +120,8 @@ static int m_kq_op(void *td, int op, int kqfd, int fd, void *udata, struct lkl_k
     (void)td;
     if (op == LKL_KQ_CREATE)
         return kq_create();
+    if (op == LKL_KQ_PROC_GONE)
+        return fd == M_SRV_PID ? __atomic_load_n(&g_srv_exited, __ATOMIC_ACQUIRE) : 1;
     q = kq_get(kqfd);
     if (q == NULL)
         return -9;
@@ -391,6 +395,22 @@ static int m_kern_setsockopt(void *td, int fd, int level, int name, const void *
     if ((o == SO_SNDTIMEO || o == SO_RCVTIMEO) && size != 16)
         abort();                                      /* struct timeval on amd64 FreeBSD */
     return setsockopt(fd, SOL_SOCKET, o, val, size) == 0 ? 0 : fb_errno(errno);
+}
+
+/* LOCAL_PEERCRED only: the FreeBSD struct xucred of the process that listened (the mock server is a thread of this process: it stands for process M_SRV_PID). */
+static int m_kern_getsockopt(void *td, int fd, int level, int name, void *val, int seg, unsigned *size)
+{
+    unsigned char cr[88];
+    int pid = M_SRV_PID;
+
+    (void)td;
+    (void)fd;
+    if (level != 0 || name != 1 || seg != 1 || *size != sizeof(cr))
+        abort();
+    memset(cr, 0, sizeof(cr));                       /* cr_version 0 */
+    memcpy(cr + 80, &pid, sizeof(pid));
+    memcpy(val, cr, sizeof(cr));
+    return 0;
 }
 
 static int g_connect_calls, g_connect_fail;

@@ -87,7 +87,8 @@ int ps5wl_donation_alloc(const struct ps5wl_dmem_ops *ops, struct ps5wl_donation
     uint64_t left;
 
     memset(d, 0, sizeof(*d));
-    if (mib < 32 || mib > 16384 || extent_mib < 2 || extent_mib > 1024)       /* 16 GiB: the 12 GiB desktop step with the page-table reserve (the windowed donation keeps its 4 GiB cap) */
+    if (mib < 32 || mib > 16384 || extent_mib < 2 || extent_mib > 1024 ||       /* 16 GiB: the 12 GiB desktop step with the page-table reserve (the windowed donation keeps its 4 GiB cap) */
+        (extent_mib == 1024 && (mib & 1u) != 0))                               /* the DMAP donation is whole 2 MiB */
         return -EINVAL;
     count = (mib + extent_mib - 1) / extent_mib;
     if (count > PS5WL_DONATE_MAX_EXTENTS)
@@ -95,8 +96,7 @@ int ps5wl_donation_alloc(const struct ps5wl_dmem_ops *ops, struct ps5wl_donation
     left = (uint64_t)mib * MIB;
     for (i = 0; i < count; i++) {
         const size_t len = (size_t)(left < (uint64_t)extent_mib * MIB ? left : (uint64_t)extent_mib * MIB);
-        const size_t align = len >= (1ull << 30) ? (1ull << 30) :
-                             len >= PS5WL_DMEM_ALIGN ? PS5WL_DMEM_ALIGN : 0x10000;
+        const size_t align = len >= PS5WL_DMEM_ALIGN ? PS5WL_DMEM_ALIGN : 0x10000;
         int64_t phys = -1;
         void *va = NULL;
         int r = ops->alloc(len, align, &phys);
@@ -113,11 +113,12 @@ int ps5wl_donation_alloc(const struct ps5wl_dmem_ops *ops, struct ps5wl_donation
         d->n = i + 1;
         d->allocated |= 1u << i;
         if (extent_mib == 1024) {
-            /* whole-GiB extents are the DMAP donation: the core switches the DMAP's 1 GiB leaves to write-back and needs ONE 1 GiB-aligned, physically contiguous run.  Check before anything is mapped or donated. */
+            /* GiB extents are the DMAP donation: the core switches the DMAP over it to write-back in 2 MiB units (Sony's pmap_change_attr) and needs ONE 2 MiB-aligned, physically contiguous run.
+             * Check before anything is mapped or donated. */
             const int64_t expect = i == 0 ? phys : d->ext[i - 1].phys + (int64_t)d->ext[i - 1].len;
 
-            if (((uint64_t)phys & ((1ull << 30) - 1)) != 0 || phys != expect) {
-                ops->log("ps5wl_donate: extent %u phys=0x%llx is not 1 GiB aligned / not contiguous with the previous one (expected 0x%llx): releasing the donation before DONATE",
+            if (((uint64_t)phys & (PS5WL_DMEM_ALIGN - 1)) != 0 || phys != expect) {
+                ops->log("ps5wl_donate: extent %u phys=0x%llx is not 2 MiB aligned / not contiguous with the previous one (expected 0x%llx): releasing the donation before DONATE",
                          i + 1, (unsigned long long)(uint64_t)phys, (unsigned long long)(uint64_t)expect);
                 (void)ps5wl_donation_release(ops, d);
                 return -ENOMEM;

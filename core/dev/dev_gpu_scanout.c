@@ -2495,20 +2495,31 @@ sc_init(struct gpu_dev *g)
     sc_reset_buffers(sc);
 }
 
+/* The 3D readback executor exists once virgl does (the capsets of the guest's SET_LIMITS, docs/PS5_GPU_GUEST_MEMORY.md). */
 int
-sc_start(struct gpu_dev *g)
+sc_rb_thread_start(struct gpu_dev *g)
 {
     struct gpu_scanout *sc = &g->sc;
 
-    if (sc->pres != NULL && g->config[12] == 3) {
-        sc->rb_thread = dev_thread_create(sc_readback_main, g);
-        if (sc->rb_thread == 0)
-            return GB_ENOMEM;
-        sc->rb_thread_up = 1;
-        GST_ADD(g, nthreads, 1);
-        DEV_ATOMIC_ADD(&dev_stats.nworkers, 1);
-    }
-    sc->started = 1;
+    if (sc->pres == NULL || g->config[12] != 3 || sc->rb_thread_up)
+        return 0;
+    sc->rb_thread = dev_thread_create(sc_readback_main, g);
+    if (sc->rb_thread == 0)
+        return GB_ENOMEM;
+    sc->rb_thread_up = 1;
+    GST_ADD(g, nthreads, 1);
+    DEV_ATOMIC_ADD(&dev_stats.nworkers, 1);
+    return 0;
+}
+
+int
+sc_start(struct gpu_dev *g)
+{
+    int e = sc_rb_thread_start(g);
+
+    if (e != 0)
+        return e;
+    g->sc.started = 1;
     return 0;
 }
 

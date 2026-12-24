@@ -196,7 +196,7 @@ ps5_u32 ps5_mm_projtest(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pma
     checks = 0;
     failed_first = 0;
     proc = rd((const volatile ps5_u64 *)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC)));
-    if (!PS5_KPTR_OK(proc) || lkl_ram_frame == 0 || lkl_ram_nframes < 8)
+    if (!PS5_KPTR_OK(proc) || !lkl_ram_present() || lkl_ram_nframes < 8)
         return PS5_MEMSELF_NOPMAP;
     vp = lkl_mm_vmproj_create((void *)(unsigned long)proc);
     if (vp == 0)
@@ -226,7 +226,7 @@ ps5_u32 ps5_mm_projtest(void *td, ps5_u32 proc_p_vmspace, ps5_u32 vmspace_vm_pma
         ps5_u64 pa = 0;
 
         acc[i] = own_acc(pmap, PROJ_VA + (ps5_u64)i * 4096, &pa);
-        CHECK(acc[i] == 0xff || pa == lkl_ram_frame[i].pa, "PTE frame = LKL RAM frame");
+        CHECK(acc[i] == 0xff || pa == lkl_ram_frame_pa(i), "PTE frame = LKL RAM frame");
     }
     CHECK(acc[0] == 1 && acc[1] == 3 && acc[2] == 5 && acc[3] == 0xff, "page accesses R,RW,RX, the fourth page has no PTE");
     lkl_printf("ps5: memproj page accesses: %x %x %x %x resident_pages=%llu (was %llu)\n", acc[0], acc[1], acc[2], acc[3], lkl_mm_vmproj_resident(vp), res0);

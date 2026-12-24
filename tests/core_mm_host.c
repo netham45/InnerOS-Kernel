@@ -57,7 +57,8 @@ struct mpmap_stats { long resident_count, wired_count; };
 struct mpmap {
     struct mpmap_stats stats;           /* offset 0: pm_stats.resident_count, like struct pmap's pm_stats */
     pthread_mutex_t mu;
-    struct { unsigned long long va; void *page; unsigned prot; int used; } e[MAX_ENT];
+    struct { unsigned long long va; void *page; unsigned prot; int used, accessed; } e[MAX_ENT];
+    int busy;                           /* test: the pmap lock is held elsewhere (the young thunk only tries it) */
 };
 struct mvm {
     long refs;
@@ -130,8 +131,39 @@ static int mock_pmap_enter(void *pmap, unsigned long long va, void *m, unsigned 
         pm->stats.resident_count++;
     }
     pm->e[slot].va = va; pm->e[slot].page = m; pm->e[slot].prot = prot;
+    pm->e[slot].accessed = 1;                                   /* FreeBSD's pmap_enter sets PG_A */
     pthread_mutex_unlock(&pm->mu);
     return 0;
+}
+/* The loader's accessed-bit thunk (lkl_kimports.h pmap_young): try-lock, clear every accessed bit of [sva, eva), 1 when one was set or the lock was busy. */
+static long young_calls;
+static int mock_pmap_young(void *pmap, unsigned long long sva, unsigned long long eva)
+{
+    struct mpmap *pm = pmap;
+    int i, young = 0;
+
+    __atomic_add_fetch(&young_calls, 1, __ATOMIC_SEQ_CST);
+    if (!pmap_live(pm))
+        return 0;
+    if (pm->busy || pthread_mutex_trylock(&pm->mu) != 0)
+        return 1;
+    for (i = 0; i < MAX_ENT; i++)
+        if (pm->e[i].used && pm->e[i].va >= sva && pm->e[i].va < eva && pm->e[i].accessed) {
+            pm->e[i].accessed = 0;
+            young = 1;
+        }
+    pthread_mutex_unlock(&pm->mu);
+    return young;
+}
+static void pmap_touch(struct mvm *vm, unsigned long long va)       /* the program's CPU access sets the native accessed bit */
+{
+    int i;
+
+    pthread_mutex_lock(&vm->pmap.mu);
+    for (i = 0; i < MAX_ENT; i++)
+        if (vm->pmap.e[i].used && vm->pmap.e[i].va == va)
+            vm->pmap.e[i].accessed = 1;
+    pthread_mutex_unlock(&vm->pmap.mu);
 }
 static void mock_pmap_remove(void *pmap, unsigned long long sva, unsigned long long eva)
 {
@@ -598,11 +630,67 @@ static void test_fault_prot(void)
     CHECK(lkl_kernel_fault_prot(3, 1, 1, 0, 1) == (LKL_MM_PROT_READ | LKL_MM_PROT_WRITE));
 }
 
+/* Accessed bit on the FreeBSD targets (memory-design 3.6.1): young reads and clears the native bit of ONE projector, only while it is attached to that mm; Linux asks
+ * every projector of a shared mm (two vmspaces here). */
+static void test_young(void)
+{
+    struct mproc pr[2];
+    struct mvm *vm[2];
+    struct lkl_vmproj *vp[2];
+    struct mm_model mm = { .id = 9, .projection_lock = PTHREAD_MUTEX_INITIALIZER };
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        vm[i] = new_vm();
+        pr[i].vm = vm[i];
+        vp[i] = lkl_mm_vmproj_create(&pr[i]);
+    }
+    CHECK(lkl_mm_ops.young(vp[0], 9, VA(0), 4096) == 0);                       /* not attached: nothing to read, and nothing touched */
+    for (i = 0; i < 2; i++)
+        CHECK(mm_attach(&mm, vp[i], 300 + i) == 0);
+    CHECK(mm_map(&mm, 0, VA(1), 1 * 4096, LKL_MM_PROT_READ) == 0);
+    CHECK(mm_map(&mm, 1, VA(1), 1 * 4096, LKL_MM_PROT_READ) == 0);
+    CHECK(lkl_mm_ops.young(vp[0], 9, VA(1), 4096) == 1);                       /* installed accessed */
+    CHECK(lkl_mm_ops.young(vp[0], 9, VA(1), 4096) == 0);                       /* cleared by the first read */
+    CHECK(lkl_mm_ops.young(vp[1], 9, VA(1), 4096) == 1);                       /* the other vmspace has its own bit */
+    pmap_touch(vm[1], VA(1));
+    CHECK(lkl_mm_ops.young(vp[0], 9, VA(1), 4096) == 0 && lkl_mm_ops.young(vp[1], 9, VA(1), 4096) == 1);
+    CHECK(lkl_mm_ops.young(vp[0], 9, VA(0), 16 * 4096) == 0);                  /* a range: nothing left */
+    pmap_touch(vm[0], VA(1));
+    CHECK(lkl_mm_ops.young(vp[0], 10, VA(1), 4096) == 0);                      /* another mm's id: not this projection */
+    CHECK(lkl_mm_ops.young(vp[0], 9, VA(0), 16 * 4096) == 1);
+    vm[0]->pmap.busy = 1;
+    CHECK(lkl_mm_ops.young(vp[0], 9, VA(1), 4096) == 1);                       /* a busy pmap lock counts as used, it is never waited for */
+    vm[0]->pmap.busy = 0;
+    CHECK(lkl_mm_ops.young(vp[0], 9, VA(1) + 1, 4096) == -22 && lkl_mm_ops.young(vp[0], 9, VA(1), 0) == -22);
+    CHECK(mm_release_all(&mm) == 0);
+    {
+        long before = young_calls;
+
+        CHECK(lkl_mm_ops.young(vp[0], 9, VA(1), 4096) == 0 && young_calls == before);   /* released: the pmap is never touched again */
+    }
+    for (i = 0; i < 2; i++) {
+        CHECK(lkl_mm_vmproj_destroy(vp[i]) == 0);
+        mock_vmspace_free(vm[i]);
+    }
+    {
+        struct mproc p = { new_vm() };
+        struct lkl_vmproj *v = lkl_mm_vmproj_create(&p);
+        struct mm_model m2 = { .id = 11, .projection_lock = PTHREAD_MUTEX_INITIALIZER };
+
+        lkl_core_imports.pmap_young = NULL;
+        CHECK(mm_attach(&m2, v, 400) == -38);                                    /* a loader without the thunk cannot age pages: refused, never a NULL call */
+        lkl_core_imports.pmap_young = (void *)mock_pmap_young;
+        CHECK(lkl_mm_vmproj_destroy(v) == 0);
+        mock_vmspace_free(p.vm);
+    }
+}
+
 static void test_register(void)
 {
     CHECK(lkl_mm_register() == 0);
     CHECK(registered_ops == &lkl_mm_ops);
-    CHECK(lkl_mm_ops.attach && lkl_mm_ops.project && lkl_mm_ops.release);
+    CHECK(lkl_mm_ops.attach && lkl_mm_ops.project && lkl_mm_ops.release && lkl_mm_ops.young);
 }
 
 static void *watchdog_fn(void *unused)
@@ -627,6 +715,7 @@ int main(void)
     ki.pmap_enter = (void *)mock_pmap_enter;
     ki.pmap_remove = (void *)mock_pmap_remove;
     ki.pmap_protect = (void *)mock_pmap_protect;
+    ki.pmap_young = (void *)mock_pmap_young;
     kabi.vmspace_vm_pmap = offsetof(struct mvm, pmap);
     kabi.pmap_pm_stats = offsetof(struct mpmap, stats);
     lkl_core_imports = ki;
@@ -642,6 +731,7 @@ int main(void)
     test_release_race();
     test_map_enomem();
     test_map_shortage();
+    test_young();
 
     lkl_host_mem_release();
     CHECK(lkl_host_fini() == 0);

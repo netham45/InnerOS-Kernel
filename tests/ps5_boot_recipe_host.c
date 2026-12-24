@@ -92,6 +92,8 @@ int ps5wl_core_ctl(unsigned op, void *args)
     return bridge_rc;
 }
 
+static unsigned sized_reserve(unsigned donated_mib);
+
 static void test_session_config(const char *dir, const char *img)
 {
     char cfg[300], pulse[300], images[3][300];
@@ -150,7 +152,7 @@ static void test_session_config(const char *dir, const char *img)
     f = fopen(cfg, "w"); assert(f);
     fprintf(f, "disk.0=%s:ro\ndisk.1=%s:ro\ndisk.2=%s\ndisk.3=%s\nroot.fstype=squashfs\n"
                "cmdline.extra=inneros.config_raw=/dev/vdb inneros.result_raw=/dev/vdd\n"
-               "sock.dir=%s\ngpu.region_mib=2048\nram.mib=512\nram.boot_slack_mib=32\n",
+               "sock.dir=%s\ngpu.region_mib=2048\nram.mib=512\n",
             img, images[0], images[1], images[2], dir);
     assert(fclose(f) == 0);
     nops = 0;
@@ -185,7 +187,7 @@ static void test_session_config(const char *dir, const char *img)
 
     f = fopen(cfg, "w"); assert(f);
     fprintf(f, "disk.0=%s:swap\ndisk.1=%s:grow\nroot.disk=1\nroot.part=1\n"
-               "root.opts=errors=remount-ro\nsock.dir=%s\nram.boot_slack_mib=64\n",
+               "root.opts=errors=remount-ro\nsock.dir=%s\n",
             images[0], img, dir);
     assert(fclose(f) == 0);
     assert(setenv("PS5WL_LKL_PART", "2", 1) == 0);
@@ -194,15 +196,8 @@ static void test_session_config(const char *dir, const char *img)
     assert(boot_seen.root_disk == 1 && boot_seen.root_part == 2 && boot_seen.ndisks == 2);
     assert(boot_seen.disks[0].flags == LKL_BOOT_F_DISK_SWAP && boot_seen.disks[1].flags == LKL_BOOT_F_DISK_GROW);
     assert(!strcmp(boot_seen.root_opts, "errors=remount-ro") && boot_seen.root_fstype == NULL);
-    assert(boot_seen.ram_bytes == (960ULL << 20));
+    assert(boot_seen.ram_bytes == (lkl_u64)(1024 - sized_reserve(1024)) << 20);
     assert(ps5wl_session_guest_ram_bytes(1024, &ram_bytes) == 0 && ram_bytes == boot_seen.ram_bytes);
-    /* A configured reserve that holds only the page tables is raised to hold the stacks and the frame table too (96 + 304 + 16 at 4 GiB); a larger one is kept. */
-    for (unsigned slack = 96; slack <= 512; slack += 416) {
-        f = fopen(cfg, "w"); assert(f);
-        fprintf(f, "disk.0=%s\nroot.disk=0\nsock.dir=%s\nram.boot_slack_mib=%u\n", img, dir, slack);
-        assert(fclose(f) == 0);
-        assert(ps5wl_session_guest_ram_bytes(4096, &ram_bytes) == 0 && ram_bytes == (lkl_u64)(4096 - (slack < 416 ? 416 : slack)) << 20);
-    }
     assert(unsetenv("PS5WL_LKL_PART") == 0);
 
     /* Disk images open O_DIRECT (a filesystem that refuses it falls back to buffered and says so); `io.direct=0` and PS5WL_DISK_DIRECT=0 turn it off.  A swap disk adds zswap.enabled=0 (zswap is off by default) to the command line; the guest's own swap tuning (sysctl.vm.*) is never set. */
@@ -405,13 +400,11 @@ static void test_striped_part_layouts(const char *dir)
     free(absolute);
 }
 
-/* The BOOT reserve of a donation (ps5wl_boot_core.c guest_ram_bytes): page tables max(96 MiB, 1/64 of the donation), 304 MiB of stacks and the frame table (1/256); none without a build reserve. */
+/* The BOOT reserve of a donation (ps5wl_boot_core.c guest_ram_bytes): page tables (96 MiB), the task stacks, the disk buffers, the GPU transfer buffer and the page ledger (1/1024); none without a build reserve. */
 static unsigned sized_reserve(unsigned donated_mib)
 {
 #if defined(PS5WL_BOOT_RESERVE_MIB)
-    unsigned need = (donated_mib + 63) / 64;
-    if (need < 96) need = 96;
-    return need + 304 + (donated_mib + 255) / 256;
+    return PS5WL_PT_RESERVE_MIB + PS5WL_TASK_STACK_MIB + PS5WL_DISK_BUF_MIB + PS5WL_GPU_XFER_MIB + (donated_mib + 1023) / 1024;
 #else
     (void)donated_mib;
     return 0;
@@ -476,10 +469,10 @@ int main(void)
     assert(boot_seen.ram_bytes == ((lkl_u64)PS5WL_BOOT_DEFAULT_RAM_MIB << 20));
     nops = 0;
     assert(ps5wl_session_boot_core(PS5WL_BOOT_DEFAULT_RAM_MIB + 192) == 0 && nops == 2);
-    /* The reserve is sized to the core's page-table need (96 MiB floor, 1/64 of the donation), never above the build's. */
+    /* The reserve is the core's need (page tables, stacks, disk buffers, GPU transfer buffer, page ledger), whatever the build's says. */
     assert(boot_seen.ram_bytes == ((lkl_u64)(PS5WL_BOOT_DEFAULT_RAM_MIB + 192 - sized_reserve(PS5WL_BOOT_DEFAULT_RAM_MIB + 192)) << 20));
     nops = 0;
-    assert(ps5wl_session_boot_core(sized_reserve(4096) ? 416 : 16) == -ENOMEM && nops == 0);   /* 16 MiB or less would be left for the guest (416 - 96 - 304 - 2 = 14) */
+    assert(ps5wl_session_boot_core(sized_reserve(4096) ? 416 : 16) == -ENOMEM && nops == 0);   /* nothing would be left for the guest (the reserve of 416 MiB is larger) */
     assert(setenv("PS5WL_LKL_RAM_MIB", "4097", 1) == 0);
     assert(ps5wl_session_boot_core(sized_reserve(4096) + 4096) == -EINVAL && nops == 0);
     assert(setenv("PS5WL_LKL_RAM_MIB", "128", 1) == 0);

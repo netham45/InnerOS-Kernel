@@ -1,0 +1,116 @@
+{
+ "acceptance": [
+  {
+   "run": "acceptance-20261223T230144",
+   "summary": "A1 pass, A2 pass, A3 pass, A4 FAIL, A5 pass; window read-backs of an earlier frame (count, frames back): {'c2': [1, 2]}",
+   "failure_shown": true,
+   "passed": false
+  },
+  {
+   "run": "acceptance-20261223T230442",
+   "summary": "A1 pass, A2 pass, A3 pass, A4 FAIL, A5 FAIL; window read-backs of an earlier frame (count, frames back): {'c4': [1, 2], 'c5': [1, 2], 'c6': [1, 2]}",
+   "failure_shown": true,
+   "passed": false
+  },
+  {
+   "run": "acceptance-20261224T012255",
+   "summary": "A1 pass, A2 pass, A3 pass, A4 pass, A5 pass",
+   "failure_shown": false,
+   "passed": true
+  },
+  {
+   "run": "acceptance-20261224T012844",
+   "summary": "A1 pass, A2 pass, A3 pass, A4 pass, A5 pass",
+   "failure_shown": false,
+   "passed": true
+  }
+ ],
+ "oom": [
+  {
+   "run": "oom-20261223T220614",
+   "summary": "out of memory: killed ['tb-vkalloc']; still alive: GPU holder 0, the 25 % program 1",
+   "failure_shown": false,
+   "passed": true
+  }
+ ],
+ "r3": {
+  "summary": "window p99 resize/texture ms: control 217.9/40.6, game holding its limit 178.5/45.9, game at its limit and asking 190.4/40.5 (max 351.3/54.2, timer late p99 1.3 ms, GL errors 0); game held 1408 MiB, exit 3; window read-backs of an earlier frame (count, frames back): {'a1': [23, 2], 'a2': [10, 2]}",
+  "failure_shown": true,
+  "passed": false
+ },
+ "r4": {
+  "summary": "window p99 resize/texture ms: control 369.8/85.3, game holding its limit 302.9/93.6, game at its limit and asking 277.6/101.8 (max 336.3/136.3, timer late p99 0.7 ms, GL errors 0); game held 1408 MiB, exit 3; disk reads {'t': 1798102188.199, 'name': 'disk', 'event': 'done', 'reads': 45039, 'p50_ms': 1.19, 'p99_ms': 4.35, 'max_ms': 173.9, 'over_100ms': 6}; window read-backs of an earlier frame (count, frames back): {'a1': [18, 2], 'a2': [18, 2]}",
+  "failure_shown": true,
+  "passed": false
+ },
+ "r5": [
+  {
+   "run": "r5-20261223T225627",
+   "summary": "window p99 resize/texture ms: control 191.8/24.7, game at its limit and asking 263.0/96.2 (max 446.8/199.8, timer late p99 1.9 ms, GL errors 0); game held 1408 MiB, exit 143; PSI some/full max 55.02/21.82, weston major faults 258; window read-backs of an earlier frame (count, frames back): {'a1': [11, 2]}",
+   "failure_shown": true,
+   "passed": false
+  },
+  {
+   "run": "r5-20261224T010639",
+   "summary": "window p99 resize/texture ms: control 186.6/24.1, game at its limit and asking 230.0/52.9 (max 324.0/2275.5, timer late p99 2.3 ms, GL errors 0); game held 1408 MiB, exit 143; PSI some/full max 44.24/19.47, weston major faults 193; window read-backs of an earlier frame (count, frames back): {'a1': [11, 2]}",
+   "failure_shown": true,
+   "passed": false
+  }
+ ],
+ "r6": {
+  "summary": "after 5 min of churn at ~90 %: 0 of 64 2 MiB GPU pieces failed, alloc p99/max [3.5, 3.8] ms; page moves failed None; churn {'t': 1798102732.859, 'event': 'done', 'allocs': 966091, 'frees': 966091, 'failures': 0, 'corrupt': 0, 'live_mib': 0.0, 'mem_available_kb': 1656212}",
+  "failure_shown": false,
+  "passed": true
+ },
+ "r7": {
+  "summary": "killed mid-frame holding 1024 MiB: 1046 MiB back (guest + host pool) 2 s later; after the GPU server died: a new Vulkan program exited 1 (124 = hung), holder alive 1; session end with GPU memory held: {'ORDERLY_POWEROFF': 'pid1-exited', 'HALT': '0', 'RESET': '0', 'UNLOAD': '0'}",
+  "failure_shown": false,
+  "passed": true
+ },
+ "r8": [
+  {
+   "run": "r8-20261224T011134",
+   "summary": "10 min of 16 devices churning small buffers: memory not owned by a live buffer 0.106 of the live amount; after: MemAvailable 4669.7 -> 4685.1 MiB, pool {'used_mib': 30, 'cap_mib': 368, 'failed': 0} -> {'used_mib': 30, 'cap_mib': 368, 'failed': 0}",
+   "failure_shown": true,
+   "passed": false
+  }
+ ],
+ "s1": [
+  {
+   "run": "s1-20261223T201527",
+   "summary": "1408 MiB held: every allocation within the 1464 MiB heap succeeded",
+   "failure_shown": false,
+   "passed": true
+  }
+ ],
+ "s2": [
+  {
+   "run": "s2-20261223T201729",
+   "summary": "0.0 MiB swapped out while running 3072 MiB of programs; the host pool had at least 338 MiB idle the whole time",
+   "failure_shown": false,
+   "passed": true
+  }
+ ],
+ "s3": [
+  {
+   "run": "s3-20261223T212913",
+   "summary": "0 of 6 desktop GL programs lost their graphics after the game filled the pool (pool {'used_mib': 44, 'cap_mib': 368, 'failed': 0}); 6 clean",
+   "failure_shown": false,
+   "passed": true
+  },
+  {
+   "run": "s3-20261223T213235",
+   "summary": "0 of 6 desktop GL programs lost their graphics after the game filled the pool (pool {'used_mib': 36, 'cap_mib': 368, 'failed': 0}); 6 clean; window read-backs of an earlier frame (count, frames back): {'a3': [1, 3], 'b3': [2, 2]}",
+   "failure_shown": false,
+   "passed": true
+  }
+ ],
+ "zink": [
+  {
+   "run": "zink-20261223T212350",
+   "summary": "192 MiB of GL resources: host memory taken beside their guest storage while streaming 0 MiB (pool 30 -> 36 -> max 36 MiB); guest MemAvailable 4673.4 -> 4526.2 MiB",
+   "failure_shown": null,
+   "passed": true
+  }
+ ]
+}
