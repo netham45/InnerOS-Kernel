@@ -352,6 +352,7 @@ class Qualification:
             'vmastorm': ('systemd_service_proof', 'hello'),
             'sigfault': ('systemd_service_proof', 'hello'),
             'swapint': ('systemd_service_proof', 'hello'),
+            'swapout': ('systemd_service_proof', 'hello'),
             'fsbase': ('systemd_service_proof', 'hello'),
         }.get(self.stage.lower(), ASM_FIXTURES)
         c_names = {
@@ -370,6 +371,7 @@ class Qualification:
             'vmastorm': ('kmod_init', 'vma_fault_storm'),
             'sigfault': ('kmod_init', 'sigfault_wine'),
             'swapint': ('kmod_init', 'swap_integrity'),
+            'swapout': ('kmod_init', 'swapout_probe'),
             'fsbase': ('kmod_init', 'fsbase_stress'),
         }.get(self.stage.lower(), C_FIXTURES)
         # Per-run directory: concurrent qualification runs (other slots/agents, other stages) must never share the fixture

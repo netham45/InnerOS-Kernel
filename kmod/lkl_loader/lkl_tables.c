@@ -424,43 +424,51 @@ static void *native_phys_to_page(lkl_u64 pa) { return (PHYS_TO_VM_PAGE(pa)); }
  * flush too: a cached translation only delays the next mark).  Endpoint pmaps are ordinary x86 page tables (PT_X86), LA57 or not as the kernel runs them.
  */
 #define NATIVE_PT_INDEX(va, shift) (((va) >> (shift)) & (NPTEPG - 1))
+
+/* The entry of va that ends the walk (pmap lock held): a PTE (*shift == PAGE_SHIFT, valid or not), a large leaf, or an absent entry above. */
+static uint64_t *
+native_pt_entry(pmap_t pmap, vm_offset_t va, int *shift)
+{
+	uint64_t *t, *e;
+
+	*shift = PML4SHIFT;
+#if __FreeBSD_version >= 1300000
+	t = (uint64_t *)pmap->pm_pmltop;
+	if (la57)
+		*shift = PML5SHIFT;
+#else
+	t = (uint64_t *)pmap->pm_pml4;
+#endif
+	for (;;) {
+		e = &t[NATIVE_PT_INDEX(va, *shift)];
+		if (*shift == PAGE_SHIFT || (*e & X86_PG_V) == 0 || (*e & X86_PG_PS) != 0)
+			return (e);
+		t = (uint64_t *)PHYS_TO_DMAP(*e & PG_FRAME);
+		*shift -= PAGE_SHIFT - 3;
+	}
+}
+
 static int
 native_pmap_young(void *pmapp, lkl_u64 sva, lkl_u64 eva)
 {
 	pmap_t pmap = pmapp;
 	vm_offset_t va = trunc_page(sva);
-	uint64_t *top;
-	int young = 0, top_shift = PML4SHIFT;
+	int young = 0;
 
 	if (pmap->pm_type != PT_X86)
 		return (0);
 	if (!PMAP_TRYLOCK(pmap))
 		return (1);
-#if __FreeBSD_version >= 1300000
-	top = (uint64_t *)pmap->pm_pmltop;
-	if (la57)
-		top_shift = PML5SHIFT;
-#else
-	top = (uint64_t *)pmap->pm_pml4;
-#endif
 	while (va < eva) {
-		uint64_t *t = top, e;
-		int shift = top_shift;
+		int shift;
+		uint64_t *entry = native_pt_entry(pmap, va, &shift), e = *entry;
 		vm_offset_t next;
 
-		for (;;) {
-			e = t[NATIVE_PT_INDEX(va, shift)];
-			if ((e & X86_PG_V) == 0 || shift == PAGE_SHIFT || (e & X86_PG_PS) != 0)
-				break;
-			t = (uint64_t *)PHYS_TO_DMAP(e & PG_FRAME);
-			shift -= PAGE_SHIFT - 3;
-		}
-		if ((e & X86_PG_V) != 0 && shift == PAGE_SHIFT) {	/* a page table: every entry of the range it holds */
+		if (shift == PAGE_SHIFT) {	/* a page table: every entry of the range it holds */
 			vm_offset_t stop = MIN(eva, (va | (NBPDR - 1)) + 1);
+			volatile uint64_t *p = entry;
 
-			for (; va < stop; va += PAGE_SIZE) {
-				volatile uint64_t *p = &t[NATIVE_PT_INDEX(va, PAGE_SHIFT)];
-
+			for (; va < stop; va += PAGE_SIZE, p++) {
 				if ((*p & (X86_PG_V | X86_PG_A)) == (X86_PG_V | X86_PG_A) &&
 				    (__atomic_fetch_and(p, ~(uint64_t)X86_PG_A, __ATOMIC_RELAXED) & X86_PG_A) != 0)
 					young = 1;
@@ -468,7 +476,7 @@ native_pmap_young(void *pmapp, lkl_u64 sva, lkl_u64 eva)
 			continue;
 		}
 		if ((e & (X86_PG_V | X86_PG_PS | X86_PG_A)) == (X86_PG_V | X86_PG_PS | X86_PG_A) &&
-		    (__atomic_fetch_and(&t[NATIVE_PT_INDEX(va, shift)], ~(uint64_t)X86_PG_A, __ATOMIC_RELAXED) & X86_PG_A) != 0)
+		    (__atomic_fetch_and(entry, ~(uint64_t)X86_PG_A, __ATOMIC_RELAXED) & X86_PG_A) != 0)
 			young = 1;				/* a large leaf: one bit for all of it */
 		next = (va | ((1ul << shift) - 1)) + 1;		/* past the entry that ended the walk */
 		if (next <= va)
@@ -477,6 +485,73 @@ native_pmap_young(void *pmapp, lkl_u64 sva, lkl_u64 eva)
 	}
 	PMAP_UNLOCK(pmap);
 	return (young);
+}
+
+/*
+ * pmap_remove of many ranges with one shootdown (lkl_kimports.h v10 pmap_remove_ranges).  What pmap_remove does for a 4 KiB mapping of guest RAM (an unmanaged page: no pv
+ * entry, no dirty or referenced state to pass on) is done here: the entry, the pmap's counts and the page table's own reference.  The rest goes to pmap_remove itself: large
+ * leaves, managed pages (shared-memory windows), and the last entry of a page table, whose page only pmap.c can free.
+ */
+static void
+native_pmap_remove_ranges(void *pmapp, const struct lkl_pmap_range *range, unsigned int count)
+{
+	pmap_t pmap = pmapp;
+	uint64_t left = 0;
+	unsigned int i;
+
+#if __FreeBSD_version >= 1400000
+	vm_offset_t gone_va = 0;
+	unsigned long gone = 0;
+
+	PMAP_LOCK(pmap);
+	for (i = 0; i < count; i++) {
+		vm_offset_t va = range[i].start, end = range[i].end, next;
+
+		while (va < end) {
+			int shift;
+			uint64_t *pte = native_pt_entry(pmap, va, &shift), old;
+			vm_page_t table;
+
+			if (shift != PAGE_SHIFT) {
+				if ((*pte & X86_PG_V) != 0)
+					left |= 1ull << i;
+				next = (va | ((1ul << shift) - 1)) + 1;
+				if (next <= va)
+					break;
+				va = next;
+				continue;
+			}
+			table = PHYS_TO_VM_PAGE(DMAP_TO_PHYS(trunc_page((vm_offset_t)pte)));
+			next = MIN(end, (va | (NBPDR - 1)) + 1);
+			for (; va < next; va += PAGE_SIZE, pte++) {
+				old = *pte;
+				if ((old & X86_PG_V) == 0)
+					continue;
+				if ((old & (PG_MANAGED | X86_PG_G)) != 0 || table->ref_count == 1) {
+					left |= 1ull << i;
+					continue;
+				}
+				old = atomic_swap_long(pte, 0);
+				if ((old & PG_W) != 0)
+					pmap->pm_stats.wired_count--;
+				pmap->pm_stats.resident_count--;
+				table->ref_count--;
+				gone_va = va;
+				gone++;
+			}
+		}
+	}
+	if (gone == 1)
+		pmap_invalidate_page(pmap, gone_va);
+	else if (gone != 0)
+		pmap_invalidate_all(pmap);
+	PMAP_UNLOCK(pmap);
+#else
+	left = ~0ull;
+#endif
+	for (i = 0; i < count; i++)
+		if ((left & (1ull << i)) != 0)
+			pmap_remove(pmap, range[i].start, range[i].end);
 }
 #undef NATIVE_PT_INDEX
 
@@ -1011,6 +1086,7 @@ lkl_native_tables(struct lkl_kimports *i, struct lkl_kabi *k)
 	i->size = sizeof(*i);
 	i->host_backend = &lkl_native_host_backend;	/* lkl_hostbe.c */
 	i->pmap_young = native_pmap_young;		/* the accessed bit of the endpoints' pmaps */
+	i->pmap_remove_ranges = native_pmap_remove_ranges;
 	i->target_major = __FreeBSD_version / 100000;
 	/* Opaque object pointers in the wire ABI have native pointer ABI. */
 #define BIND(field, symbol) i->field = (__typeof__(i->field))(symbol)

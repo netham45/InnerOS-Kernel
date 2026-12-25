@@ -978,12 +978,13 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 		struct lkl_kernel_projector *target;
 		struct lkl_ext_user_projection single;
 		struct lkl_ext_user_projection *op = &single;
+		u64 *const revoke_seq = lkl_kernel_revoke_seq(context, address);	/* a 2 MiB leaf's too */
 		u64 seq;
 		int error;
 		u64 t_start = lkl_cpu_acct_tsc(), t_sample;
 		struct page *page = NULL;
 		unsigned int busy;
-		bool gate, block_busy;
+		bool block_busy;
 
 		target = lkl_kernel_projector_pin(context, task_tgid_nr(current));
 		if (!target || READ_ONCE(context->dying)) {
@@ -993,7 +994,7 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 		}
 		busy = lkl_busy_bucket(atomic_read(&target->busy));
 		/* Acquire pairs with the release increments (queue, START): a reader that sees START's value sees its range, looked up next.  The sample below is ordered after that. */
-		seq = __atomic_load_n(&context->revoke_seq, __ATOMIC_ACQUIRE);
+		seq = __atomic_load_n(revoke_seq, __ATOMIC_ACQUIRE);
 		block_busy = lkl_kernel_block_invalidating(context, address);
 		if (block_busy && lkl_inval_overlaps(&context->inval, address & PAGE_MASK, (address & PAGE_MASK) + PAGE_SIZE)) {
 			lkl_kernel_projector_unpin(target);
@@ -1007,11 +1008,7 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 			return -EBUSY;
 		}
 		t_sample = lkl_cpu_acct_tsc();
-		/* pending_count, revoke_all, then draining, in this order (smp_rmb between): the drain stores draining before it zeroes the count (N1) */
-		gate = READ_ONCE(context->pending_count) || READ_ONCE(context->revoke_all);
-		smp_rmb();
-		gate = gate || READ_ONCE(context->draining);
-		if (!error && gate) {
+		if (!error && lkl_kernel_revoke_queued(context, op->address, op->address + op->length)) {
 			error = -ESTALE;
 			lkl_kernel_projector_unpin(target);
 			if (page)
@@ -1030,7 +1027,7 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 		}
 		if (!error)
 			error = lkl_kernel_projection_ops->project_checked(
-				target->opaque, op, 1, &context->revoke_seq, seq);
+				target->opaque, op, 1, revoke_seq, seq);
 		lkl_kernel_projector_unpin(target);
 		if (page)
 			put_page(page);
@@ -1142,7 +1139,18 @@ retry_after_split:
 #endif
 	target = NULL;
 	LKL_MEM_PROJECT_LOCK(context, P_INSTALL);
+#ifdef CONFIG_LKL_SMP
+	{
+		/* the block of a 2 MiB leaf, or the page and what is projected with it */
+		const unsigned long mask = IS_ENABLED(CONFIG_LKL_EXT_USER_THP) ? PMD_MASK : PAGE_MASK;
+		const unsigned long start = address & mask;
+
+		if (lkl_kernel_revoke_queued(context, start, max(range_end, start + ~mask + 1)))
+			lkl_kernel_flush_locked(context);
+	}
+#else
 	lkl_kernel_flush_locked(context);
+#endif
 	list_for_each_entry(projector, &context->projectors, link)
 		if (projector->tgid == task_tgid_nr(current)) {
 			target = projector;

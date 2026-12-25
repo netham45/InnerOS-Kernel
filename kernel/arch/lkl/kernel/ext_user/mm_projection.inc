@@ -251,6 +251,80 @@ lkl_kernel_projector_pin(struct lkl_ext_mm *context, pid_t tgid)
 	return target;
 }
 
+/*
+ * projection_lock held, around a drain or the release of a projector: until it ends, a revocation that is no longer queued (a drain took it, or the PTE hook found no
+ * projector left to queue it for) may not have reached the native side.  Set before the pending_lock section that makes it so, see lkl_kernel_drained().
+ */
+static void lkl_kernel_draining(struct lkl_ext_mm *context, bool draining)
+{
+	if (draining) {
+		WRITE_ONCE(context->draining, true);
+		smp_wmb();
+	} else {
+		/* Release: the host calls above are ordered before the clear. */
+		smp_store_release(&context->draining, false);
+	}
+}
+
+/*
+ * No lock held: has every revocation this task queued before (or learnt of under a PTL) reached the native side?  False may only mean that somebody is at it; taking
+ * projection_lock waits for him.  The order of the reads is the order the drain writes in: who sees the emptied queue sees draining too, until the native side is done.
+ */
+static bool lkl_kernel_drained(struct lkl_ext_mm *context)
+{
+#if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
+	return false;	/* every drain point audits */
+#else
+	if (READ_ONCE(context->pending_count) || READ_ONCE(context->revoke_all))
+		return false;
+	smp_rmb();
+	return !smp_load_acquire(&context->draining);
+#endif
+}
+
+/* The sequence that every revocation of address's 2 MiB block increments. */
+static u64 *lkl_kernel_revoke_seq(struct lkl_ext_mm *context, unsigned long address)
+{
+	return &context->revoke_seq[(address >> PMD_SHIFT) % LKL_KERNEL_REVOKE_SEQS];
+}
+
+/*
+ * Release, not SEQ_CST: for a queued revocation the increment is inside the pending_lock section, so a drainer that takes pending_lock afterwards (and then the vmproj
+ * lock the checked install compares under) sees it by the lock chain; the PTE change that follows is under the same PTL as the sample, so a sample of the old entry is
+ * ordered before this by the PTL.  A reader that loaded the sequence before the increment is rejected by the compare under the vmproj lock, or its MAP lands before the
+ * drain's UNMAP and is revoked by it.  For a notifier START the range is visible to a reader that loads (acquire) this value.
+ */
+static void lkl_kernel_revoke_stamp(struct lkl_ext_mm *context, unsigned long start, unsigned long end)
+{
+	unsigned long block = start >> PMD_SHIFT, last = (end - 1) >> PMD_SHIFT;
+
+	if (last - block >= LKL_KERNEL_REVOKE_SEQS)
+		last = block + LKL_KERNEL_REVOKE_SEQS - 1;
+	for (; block <= last; block++)
+		__atomic_add_fetch(&context->revoke_seq[block % LKL_KERNEL_REVOKE_SEQS], 1, __ATOMIC_RELEASE);
+}
+
+/*
+ * Is a revocation of [start, end) queued?  A fault that installs such an address drains first: the queued UNMAP would only take its new mapping away again.  Revocations of
+ * other addresses are none of its business; while programs are swapped out there are always some.  Not needed for correctness: revoke_seq is what refuses an old sample.
+ */
+static bool lkl_kernel_revoke_queued(struct lkl_ext_mm *context, unsigned long start, unsigned long end)
+{
+	const struct lkl_ext_user_projection *op;
+	bool found;
+	u32 n;
+
+	if (!READ_ONCE(context->pending_count) && !READ_ONCE(context->revoke_all))
+		return false;
+	spin_lock(&context->pending_lock);
+	n = context->pending_count;
+	found = context->revoke_all || n > LKL_KERNEL_PENDING_SCAN;
+	for (op = context->pending + context->pending_offset; n && !found; n--, op++)
+		found = op->address < end && start < op->address + op->length;
+	spin_unlock(&context->pending_lock);
+	return found;
+}
+
 /* projection_lock held; the detached check excludes new users. */
 static void lkl_kernel_projector_detach(struct lkl_ext_mm *context,
 					struct lkl_kernel_projector *projector)
@@ -296,21 +370,47 @@ static void lkl_kernel_audit_range_locked(struct lkl_ext_mm *context,
 static void lkl_kernel_audit_installs_locked(struct lkl_ext_mm *context);
 #endif
 
+#ifdef CONFIG_LKL_SMP
+static int lkl_kernel_op_order(const void *a, const void *b)
+{
+	const struct lkl_ext_user_projection *x = a, *y = b;
+
+	return x->address < y->address ? -1 : x->address > y->address;
+}
+
+/*
+ * Joins what several CPUs unmapped side by side: fewer ranges for the core to walk and invalidate.  The order does not matter, UNMAP and PROTECT only ever take access
+ * away.  Returns the new count.
+ */
+static u32 lkl_kernel_join_ops(struct lkl_ext_user_projection *ops, u32 count)
+{
+	u32 i, last = 0;
+
+	for (i = 1; i < count && ops[i - 1].address <= ops[i].address; i++)
+		;
+	if (i < count)
+		sort(ops, count, sizeof(*ops), lkl_kernel_op_order, NULL);
+	for (i = 1; i < count; i++) {
+		struct lkl_ext_user_projection *op = &ops[last];
+
+		if (op->kind == ops[i].kind && op->prot == ops[i].prot && ops[i].address <= op->address + op->length)
+			op->length = max(op->address + op->length, ops[i].address + ops[i].length) - op->address;
+		else if (++last != i)
+			ops[last] = ops[i];
+	}
+	return last + 1;
+}
+#endif
+
 static void lkl_kernel_flush_locked(struct lkl_ext_mm *context)
 {
 #ifdef CONFIG_LKL_SMP
-	const struct lkl_ext_user_projection *pending = NULL;
+	struct lkl_ext_user_projection *pending = NULL;
 	u32 count;
 	bool revoke_all;
 
 	spin_lock(&context->pending_lock);
-	/*
-	 * N1: publish before zeroing count, in the same producer-lock section.  The lockless reader (lkl_kernel_project_checked_page) loads pending_count, then
-	 * revoke_all, then draining, with an smp_rmb() between: a reader that sees the zeroed count sees draining too.  That needs store-store order only (smp_wmb()
-	 * here, a compiler barrier on x86 TSO), not the full fence of a SEQ_CST store.
-	 */
-	__atomic_store_n(&context->draining, true, __ATOMIC_RELAXED);
-	smp_wmb();
+	lkl_kernel_draining(context, true);	/* before the count is zeroed, in the same producer-lock section */
 	revoke_all = context->revoke_all;
 	count = context->pending_count;
 	if (!revoke_all && count) {
@@ -333,6 +433,7 @@ static void lkl_kernel_flush_locked(struct lkl_ext_mm *context)
 		lkl_kernel_revoke(context, &op, 1);
 	} else if (pending) {
 		/* projection_lock pins this half; producers write the other half. */
+		count = lkl_kernel_join_ops(pending, count);
 		lkl_kernel_revoke(context, pending, count);
 	}
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT
@@ -347,8 +448,7 @@ static void lkl_kernel_flush_locked(struct lkl_ext_mm *context)
 	}
 	lkl_kernel_audit_installs_locked(context);
 #endif
-	/* Release: every revocation of this drain (the host calls above) is ordered before the clear; a reader that sees it clear never sees them half applied. */
-	__atomic_store_n(&context->draining, false, __ATOMIC_RELEASE);
+	lkl_kernel_draining(context, false);
 #else
 	if (context->revoke_all) {
 		struct lkl_ext_user_projection op = {
@@ -375,11 +475,53 @@ int lkl_ext_user_flush_mm(struct mm_struct *mm, bool defer_on_eagain)
 	if (!lkl_ext_user_mm_managed(mm))
 		return 0;
 	context = mm->context.ext_user;
+#ifdef CONFIG_LKL_SMP
+	if (lkl_kernel_drained(context))
+		return 0;
+#endif
 	lkl_projection_lock(context, P_FLUSH);
 	lkl_kernel_flush_locked(context);
 	lkl_projection_unlock(context);
 	return 0;
 }
+
+#ifdef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
+bool lkl_ext_user_batch_prepare(struct mm_struct *mm)
+{
+	struct arch_tlbflush_unmap_batch *batch = &current->tlb_ubc.arch;
+
+	if (!lkl_ext_user_mm_managed(mm))
+		return false;
+	if (batch->count == LKL_TLBBATCH_MMS)
+		lkl_ext_user_batch_flush(batch);
+	/* An overflow would revoke the whole address space. */
+	if (READ_ONCE(mm->context.ext_user->pending_count) >= LKL_KERNEL_PENDING_OPS / 2)
+		lkl_ext_user_flush_mm(mm, false);
+	return true;
+}
+
+/* PTL held: the page is still mapped by mm's rmap, so mm is alive. */
+void lkl_ext_user_batch_add(struct arch_tlbflush_unmap_batch *batch, struct mm_struct *mm)
+{
+	unsigned int i;
+
+	for (i = batch->count; i--; )
+		if (batch->mm[i] == mm)
+			return;
+	mmgrab(mm);
+	batch->mm[batch->count++] = mm;
+}
+
+void lkl_ext_user_batch_flush(struct arch_tlbflush_unmap_batch *batch)
+{
+	while (batch->count) {
+		struct mm_struct *mm = batch->mm[--batch->count];
+
+		lkl_ext_user_flush_mm(mm, false);
+		mmdrop(mm);
+	}
+}
+#endif
 
 #ifdef CONFIG_LKL_SMP
 static bool lkl_kernel_projection_pending(struct mm_struct *mm, u32 threshold)
@@ -595,13 +737,7 @@ static void lkl_kernel_queue(struct mm_struct *mm,
 	if (READ_ONCE(context->dying))
 		return;
 	spin_lock(&context->pending_lock);
-	/*
-	 * Release, not SEQ_CST: the increment is inside the pending_lock section, so a drainer that takes pending_lock afterwards (and then the vmproj lock the checked
-	 * install compares under) sees it by the lock chain; the PTE change that follows is under the same PTL as the sample, so a sample of the old entry is ordered
-	 * before this increment's critical section by the PTL.  A reader that loaded seq before the increment is rejected by the compare under the vmproj lock, or its MAP
-	 * lands before the drain's UNMAP and is revoked by it.
-	 */
-	__atomic_add_fetch(&context->revoke_seq, 1, __ATOMIC_RELEASE);
+	lkl_kernel_revoke_stamp(context, op.address, op.address + op.length);
 	if (context->dying || list_empty(&context->projectors) ||
 	    context->revoke_all)
 		goto unlock;
@@ -665,7 +801,6 @@ int lkl_ext_user_mm_init(struct task_struct *task, struct mm_struct *mm)
 	mutex_init(&context->projection_lock);
 #ifdef CONFIG_LKL_SMP
 	spin_lock_init(&context->pending_lock);
-	__atomic_store_n(&context->revoke_seq, 1, __ATOMIC_SEQ_CST);
 	init_waitqueue_head(&context->invalidate_wait);
 #endif
 	INIT_LIST_HEAD(&context->projectors);
@@ -1164,12 +1299,15 @@ int lkl_ext_user_detach_vmspace(u64 mm_id, void *opaque)
 		if (projector->opaque != opaque)
 			continue;
 #ifdef CONFIG_LKL_SMP
+		lkl_kernel_draining(context, true);
 		lkl_kernel_projector_detach(context, projector);
 #endif
 		error = lkl_kernel_projection_ops->release(opaque, context->id);
 		if (unlikely(error))
 			panic("LKL projector detach failed: %d", error);
-#ifndef CONFIG_LKL_SMP
+#ifdef CONFIG_LKL_SMP
+		lkl_kernel_draining(context, false);
+#else
 		list_del(&projector->link);
 #endif
 #ifdef CONFIG_LKL_EXT_USER_THP

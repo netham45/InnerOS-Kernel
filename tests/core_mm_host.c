@@ -180,6 +180,14 @@ static void mock_pmap_remove(void *pmap, unsigned long long sva, unsigned long l
         }
     pthread_mutex_unlock(&pm->mu);
 }
+static long remove_rounds;
+static void mock_pmap_remove_ranges(void *pmap, const struct lkl_pmap_range *range, unsigned int count)
+{
+    CHECK(count > 0 && count <= LKL_PMAP_RANGES);
+    __atomic_add_fetch(&remove_rounds, 1, __ATOMIC_SEQ_CST);
+    while (count--)
+        mock_pmap_remove(pmap, range[count].start, range[count].end);
+}
 static void mock_pmap_protect(void *pmap, unsigned long long sva, unsigned long long eva, unsigned char prot)
 {
     struct mpmap *pm = pmap;
@@ -367,6 +375,28 @@ static void test_lifecycle_and_fanout(void)
         CHECK(pmap_find(vm[0], VA(12), NULL, NULL));
         CHECK(mm_revoke(&mm, LKL_MM_PROJECT_UNMAP, VA(12), 4096, 0) == 0);
         CHECK(!pmap_find(vm[0], VA(12), NULL, NULL));
+    }
+
+    /* the UNMAPs of one call are removed in one round, all of them before it returns; a MAP behind an UNMAP of its address stays */
+    {
+        struct lkl_mm_projection o[LKL_PMAP_RANGES + 2] = {{ 0 }};
+        long before;
+        unsigned n;
+
+        for (n = 12; n < 15; n++)
+            CHECK(mm_map(&mm, 0, VA(n), n * 4096, LKL_MM_PROT_READ) == 0);
+        for (n = 0; n < LKL_PMAP_RANGES + 2; n++)
+            o[n] = (struct lkl_mm_projection){ .kind = LKL_MM_PROJECT_UNMAP, .address = VA(2 * n), .length = 4096, .mm_id = 7 };
+        o[1].address = VA(13);
+        before = remove_rounds;
+        CHECK(lkl_mm_ops.project(vp[0], o, 3) == 0 && remove_rounds == before + 1);
+        CHECK(!pmap_find(vm[0], VA(13), NULL, NULL) && pmap_find(vm[0], VA(12), NULL, NULL) && pmap_find(vm[0], VA(14), NULL, NULL));
+        CHECK(lkl_mm_ops.project(vp[0], o, LKL_PMAP_RANGES + 2) == 0 && remove_rounds == before + 3);
+        CHECK(!pmap_find(vm[0], VA(12), NULL, NULL) && !pmap_find(vm[0], VA(14), NULL, NULL));
+        o[2] = (struct lkl_mm_projection){ .kind = LKL_MM_PROJECT_MAP, .address = VA(13), .length = 4096, .physical_offset = 9 * 4096, .prot = LKL_MM_PROT_READ, .mm_id = 7 };
+        CHECK(lkl_mm_ops.project(vp[0], o, 3) == 0);
+        CHECK(pmap_find(vm[0], VA(13), NULL, &page) && page == lkl_ram_frame[9].page);
+        CHECK(mm_revoke(&mm, LKL_MM_PROJECT_UNMAP, VA(13), 4096, 0) == 0);
     }
 
     /* validation: every rejection happens before any pmap call */
@@ -681,6 +711,9 @@ static void test_young(void)
         lkl_core_imports.pmap_young = NULL;
         CHECK(mm_attach(&m2, v, 400) == -38);                                    /* a loader without the thunk cannot age pages: refused, never a NULL call */
         lkl_core_imports.pmap_young = (void *)mock_pmap_young;
+        lkl_core_imports.pmap_remove_ranges = NULL;
+        CHECK(mm_attach(&m2, v, 400) == -38);
+        lkl_core_imports.pmap_remove_ranges = (void *)mock_pmap_remove_ranges;
         CHECK(lkl_mm_vmproj_destroy(v) == 0);
         mock_vmspace_free(p.vm);
     }
@@ -716,6 +749,7 @@ int main(void)
     ki.pmap_remove = (void *)mock_pmap_remove;
     ki.pmap_protect = (void *)mock_pmap_protect;
     ki.pmap_young = (void *)mock_pmap_young;
+    ki.pmap_remove_ranges = (void *)mock_pmap_remove_ranges;
     kabi.vmspace_vm_pmap = offsetof(struct mvm, pmap);
     kabi.pmap_pm_stats = offsetof(struct mpmap, stats);
     lkl_core_imports = ki;

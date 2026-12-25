@@ -770,6 +770,21 @@ static bool should_defer_flush(struct mm_struct *mm, enum ttu_flags flags)
 #endif /* CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH */
 
 /*
+ * LKL: decided before the notifiers run, since START revokes a program's mapping and takes its revocation lock: when the flush is deferred they do nothing, and
+ * try_to_unmap_flush() revokes the whole batch.  Not for what a PMD maps (one revocation for 512 pages already, and hugetlb and MADV_FREE clear it without a batch), nor
+ * for a file's page that this program may write through its mapping: once it is unlocked, writeback cleans it without asking for our flush, and a later store would be lost.
+ */
+static bool try_to_defer_flush(struct folio *folio, struct vm_area_struct *vma, enum ttu_flags flags)
+{
+	if (folio_test_hugetlb(folio) || folio_test_pmd_mappable(folio))
+		return false;
+	if (!folio_test_anon(folio) && !folio_test_swapbacked(folio) &&
+	    (vma->vm_flags & (VM_SHARED | VM_WRITE)) == (VM_SHARED | VM_WRITE))
+		return false;
+	return should_defer_flush(vma->vm_mm, flags);
+}
+
+/*
  * At what user virtual address is page expected in vma?
  * Caller should check the page is actually part of the vma.
  */
@@ -1654,6 +1669,7 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
 	struct mmu_notifier_range range;
 	bool native_reclaim;
 	enum ttu_flags flags = (enum ttu_flags)(long)arg;
+	const bool defer = try_to_defer_flush(folio, vma, flags);
 	unsigned long pfn;
 	unsigned long hsz = 0;
 
@@ -1676,7 +1692,8 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
 	 */
 	range.end = vma_address_end(&pvmw);
 	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR,
-			LKL_EXT_USER_RMAP_CLEAR_INVALIDATION,
+			defer ? LKL_EXT_USER_BATCHED_INVALIDATION :
+				LKL_EXT_USER_RMAP_CLEAR_INVALIDATION,
 			vma->vm_mm,
 				address, range.end);
 	if (folio_test_hugetlb(folio)) {
@@ -1693,7 +1710,7 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
 	/* Snapshot before START: fail_mm may clear vmspace while native death is
 	 * still in flight. An ignored blockable START error must not free a PFN
 	 * which a surviving endpoint can still reach through its old mapping. */
-	native_reclaim = lkl_ext_user_rmap_reclaim_requires_ack(mm);
+	native_reclaim = !defer && lkl_ext_user_rmap_reclaim_requires_ack(mm);
 	mmu_notifier_invalidate_range_start(&range);
 	if (native_reclaim && !range.lkl_ext_user_rmap_acked) {
 		/* The notifier dispatch already ran all START subscribers. Balance
@@ -1794,7 +1811,7 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
 		} else {
 			flush_cache_page(vma, address, pfn);
 			/* Nuke the page table entry. */
-			if (should_defer_flush(mm, flags)) {
+			if (defer) {
 				/*
 				 * We clear the PTE but do not flush so potentially
 				 * a remote CPU could still be writing to the folio.
@@ -2031,6 +2048,7 @@ static bool try_to_migrate_one(struct folio *folio, struct vm_area_struct *vma,
 	bool anon_exclusive, ret = true;
 	struct mmu_notifier_range range;
 	enum ttu_flags flags = (enum ttu_flags)(long)arg;
+	const bool defer = try_to_defer_flush(folio, vma, flags);
 	unsigned long pfn;
 	unsigned long hsz = 0;
 
@@ -2060,7 +2078,8 @@ static bool try_to_migrate_one(struct folio *folio, struct vm_area_struct *vma,
 	 */
 	range.end = vma_address_end(&pvmw);
 	mmu_notifier_range_init(&range, MMU_NOTIFY_CLEAR,
-			LKL_EXT_USER_MIGRATION_INVALIDATION,
+			defer ? LKL_EXT_USER_BATCHED_INVALIDATION :
+				LKL_EXT_USER_MIGRATION_INVALIDATION,
 			vma->vm_mm,
 				address, range.end);
 	if (folio_test_hugetlb(folio)) {
@@ -2173,7 +2192,7 @@ static bool try_to_migrate_one(struct folio *folio, struct vm_area_struct *vma,
 		} else {
 			flush_cache_page(vma, address, pfn);
 			/* Nuke the page table entry. */
-			if (should_defer_flush(mm, flags)) {
+			if (defer) {
 				/*
 				 * We clear the PTE but do not flush so potentially
 				 * a remote CPU could still be writing to the folio.

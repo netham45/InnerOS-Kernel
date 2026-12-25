@@ -24,6 +24,8 @@ struct vm_area_struct;
 #define LKL_EXT_USER_RMAP_CLEAR_INVALIDATION	(1U << 2)
 /* Drain-only notifications require a site-specific safety proof. */
 #define LKL_EXT_USER_RELAXED_INVALIDATION	(1U << 4)
+/* The caller defers the revocation to try_to_unmap_flush(): the PTE hooks queue it, START and END do nothing. */
+#define LKL_EXT_USER_BATCHED_INVALIDATION	(1U << 5)
 
 /* A copy_page_range() notification, distinct from other protection changes. */
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
@@ -53,6 +55,15 @@ struct vm_area_struct;
 
 
 int lkl_ext_user_flush_mm(struct mm_struct *mm, bool defer_on_eagain);
+
+#ifdef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
+struct arch_tlbflush_unmap_batch;
+/* Before the PTL is taken; may sleep.  True: the task's batch has room for mm, and mm's queue has room for more revocations. */
+bool lkl_ext_user_batch_prepare(struct mm_struct *mm);
+void lkl_ext_user_batch_add(struct arch_tlbflush_unmap_batch *batch, struct mm_struct *mm);
+/* On return no program reaches a page unmapped since the last flush.  Sleeps. */
+void lkl_ext_user_batch_flush(struct arch_tlbflush_unmap_batch *batch);
+#endif
 
 /* May be queried immediately after dropping a PTE lock; never under it. */
 bool lkl_ext_user_projection_near_full(struct mm_struct *mm);

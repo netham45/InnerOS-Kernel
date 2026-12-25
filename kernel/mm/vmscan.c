@@ -1096,6 +1096,9 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
 	struct folio_batch free_folios;
 	LIST_HEAD(ret_folios);
 	LIST_HEAD(demote_folios);
+	LIST_HEAD(unmapped_folios);	/* LKL: locked, dirty and unmapped: written out together, after one flush */
+	unsigned int nr_unmapped = 0;
+	bool write_unmapped = false;
 	unsigned int nr_reclaimed = 0;
 	unsigned int pgactivate = 0;
 	bool do_demote_pass;
@@ -1107,7 +1110,7 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
 	do_demote_pass = can_demote(pgdat->node_id, sc);
 
 retry:
-	while (!list_empty(folio_list)) {
+	while (!list_empty(folio_list) || nr_unmapped) {
 		struct address_space *mapping;
 		struct folio *folio;
 		enum folio_references references = FOLIOREF_RECLAIM;
@@ -1116,6 +1119,17 @@ retry:
 		int removed = 0;
 
 		cond_resched();
+
+		/* no more than a batch waits locked: a program may want one of them back */
+		write_unmapped = nr_unmapped && (write_unmapped || nr_unmapped >= SWAP_CLUSTER_MAX || list_empty(folio_list));
+		if (write_unmapped) {
+			folio = lru_to_folio(&unmapped_folios);
+			list_del(&folio->lru);
+			nr_unmapped--;
+			nr_pages = folio_nr_pages(folio);
+			mapping = folio_mapping(folio);
+			goto write;
+		}
 
 		folio = lru_to_folio(folio_list);
 		list_del(&folio->lru);
@@ -1414,6 +1428,12 @@ retry:
 			 * potentially exists to avoid CPU writes after I/O
 			 * starts and then write it out here.
 			 */
+			if (folio_test_swapbacked(folio)) {	/* a file system may wait for the lock of one of its own */
+				list_add(&folio->lru, &unmapped_folios);
+				nr_unmapped++;
+				continue;
+			}
+write:
 			try_to_unmap_flush_dirty();
 			switch (pageout(folio, mapping, &plug, folio_list)) {
 			case PAGE_KEEP:

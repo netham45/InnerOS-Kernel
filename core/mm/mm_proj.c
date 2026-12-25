@@ -254,10 +254,24 @@ static int target_audit_next(struct lkl_vmproj *vp, lkl_u64 start, lkl_u64 end,
 #endif
 
 #ifndef MM_PROJ_TARGET_HOOKS
-/* The FreeBSD targets run every op against the native pmap on its own: no batching of invalidates. */
-struct target_batch { char unused; };
-static void target_batch_init(struct target_batch *b) { (void)b; }
-static void target_batch_end(struct target_batch *b) { (void)b; }
+/* The FreeBSD targets: the UNMAPs of one project() call are removed together, with one TLB shootdown (lkl_kimports.h pmap_remove_ranges).  An installing op removes them first. */
+struct target_batch {
+    char *pmap;
+    unsigned count;
+    struct lkl_pmap_range range[LKL_PMAP_RANGES];
+};
+static void
+target_batch_init(struct target_batch *b)
+{
+    b->count = 0;
+}
+static void
+target_batch_end(struct target_batch *b)
+{
+    if (b->count != 0)
+        KI->pmap_remove_ranges(b->pmap, b->range, b->count);
+    b->count = 0;
+}
 #endif
 
 #ifndef MM_PROJ_ATTACH_GRANULE
@@ -413,8 +427,8 @@ mm_attach(void *opaque, lkl_u64 mm_id, lkl_s32 pid, lkl_s32 tid, lkl_u64 *granul
     } else if (vp->state == ST_RELEASED) {
         err = -E_SHUTDOWN;
 #ifndef MM_PROJ_TARGET_HOOKS
-    } else if (KI->pmap_young == NULL) {
-        err = -E_NOSYS;                         /* a FreeBSD loader without the accessed-bit thunk (lkl_kimports.h v8) cannot age the endpoint's pages */
+    } else if (KI->pmap_young == NULL || KI->pmap_remove_ranges == NULL) {
+        err = -E_NOSYS;                         /* a FreeBSD loader without the pmap thunks (lkl_kimports.h v8, v10) cannot age or revoke the endpoint's pages */
 #endif
     } else {
         vm = KI->vmspace_acquire_ref(vp->proc);
@@ -455,8 +469,6 @@ one_op(struct lkl_vmproj *vp, struct target_batch *tb, const struct lkl_mm_proje
     lkl_u64 end;
     lkl_u32 prot = o->prot;
 
-    (void)tb;
-
     if (o->mm_id != vp->mm_id)
         return -E_INVAL;
     if ((prot & ~7u) != 0)
@@ -487,6 +499,7 @@ one_op(struct lkl_vmproj *vp, struct target_batch *tb, const struct lkl_mm_proje
             if (lkl_win_page(lkl_host_ram_base() + o->physical_offset, prot, &page) != 0)
                 return -E_RANGE;
         }
+        target_batch_end(tb);
         /* flags = the access type (== prot) | NOSLEEP: never sleep for a page under the lease; no WIRED: evictable only by us */
         e = shortage_injected() ? KERN_RESOURCE_SHORTAGE : KI->pmap_enter(vp->pmap, o->address, page, (lkl_u8)prot, prot | PMAP_ENTER_NOSLEEP, 0);
         if (e == KERN_RESOURCE_SHORTAGE) {
@@ -508,8 +521,10 @@ one_op(struct lkl_vmproj *vp, struct target_batch *tb, const struct lkl_mm_proje
             STAT_ADD(stale_ops, 1);
             return 0;
         }
-        end = o->address + o->length;
-        KI->pmap_remove(vp->pmap, o->address, end);
+        if (tb->count == LKL_PMAP_RANGES)
+            target_batch_end(tb);
+        tb->pmap = vp->pmap;
+        tb->range[tb->count++] = (struct lkl_pmap_range){ o->address, o->address + o->length };
         STAT_ADD(unmap_calls, 1);
         STAT_ADD(unmap_pages, o->length / PAGE_SZ);
         return 0;
@@ -565,7 +580,7 @@ op_slot(lkl_u32 kind)
     return kind == LKL_MM_PROJECT_MAP ? 0u : kind == LKL_MM_PROJECT_UNMAP ? 1u : kind == LKL_MM_PROJECT_PROTECT ? 2u : 3u;
 }
 
-/* End of a batch (vp->lock held): the target issues what the batch's ops deferred (the PS5: ONE invalidate for the whole call).  Its time is charged to the last op's kind (cycles only, not a call: `ps5: lease: ops`). */
+/* End of a batch (vp->lock held): the target issues what the batch's ops deferred (ONE invalidate for the whole call).  Its time is charged to the last op's kind (cycles only, not a call: `ps5: lease: ops`). */
 static void
 batch_end(struct target_batch *tb, const struct lkl_mm_projection *ops, lkl_u32 count)
 {

@@ -23,6 +23,30 @@ static inline void flush_tlb_page(struct vm_area_struct *vma,
 	lkl_ext_user_tlb_flush(vma->vm_mm, address, address + PAGE_SIZE);
 }
 
+#ifdef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
+static inline bool arch_tlbbatch_should_defer(struct mm_struct *mm)
+{
+	return lkl_ext_user_batch_prepare(mm);
+}
+
+/* PTL held: the PTE hook has queued the revocation of this address. */
+static inline void arch_tlbbatch_add_pending(struct arch_tlbflush_unmap_batch *batch,
+					     struct mm_struct *mm, unsigned long uaddr)
+{
+	lkl_ext_user_batch_add(batch, mm);
+}
+
+static inline void arch_tlbbatch_flush(struct arch_tlbflush_unmap_batch *batch)
+{
+	lkl_ext_user_batch_flush(batch);
+}
+
+/* PTL held, so nothing can be revoked here.  Every caller ends with a notifier END or a gather flush, which drains the mm's queue, this batch's part included. */
+static inline void arch_flush_tlb_batched_pending(struct mm_struct *mm)
+{
+}
+#endif
+
 void lkl_kernel_tlb_flush(unsigned long start, unsigned long end);
 
 /*

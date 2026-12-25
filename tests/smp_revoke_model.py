@@ -21,6 +21,11 @@ range and acknowledges it; END drains again before closing its window. Reuse
 is after END (mm_pte_notifier.inc:171-225; mm/rmap.c:1677-1705,1794-1811,1961-1979).
 Two overlapping STARTs test that one END does not unblock faults prematurely.
 
+A flush without a range of its own (a gather's, or a batch of reclaim's, whose
+START and END do nothing) takes no lock when the queue is empty and nobody is
+draining: another thread's drain has then done its work. A fault drains only
+when its own address is queued; the model lets it skip the drain at any time.
+
 The fault drains, checks the invalidation count, samples/pins under the PTL and
 installs under projection_lock (mm_fault.inc:805-838,912-964,990-997). A remover
 can clear the sampled PTE before installation, but cannot finish the revoke
@@ -109,6 +114,12 @@ def steps(s, notifier, mutation):
             elif pc == REVOKE_READY:
                 yield f'revoke-ready-{i}', begin(s, END if notifier else GATHER, i), None
 
+    draining = s.op != NONE and s.phase == APPLY
+    if not notifier and not s.queued and not s.revoke_all and (not draining or mutation == 'free_while_draining'):
+        for i, pc in enumerate(s.producers):
+            if pc == REVOKE_READY:
+                yield 'already-drained', producer(s, i, FREE), None
+
     if s.op == NONE:
         if not s.swept:
             yield 'standalone-flush', begin(s, SWEEP, swept=True), None
@@ -118,6 +129,8 @@ def steps(s, notifier, mutation):
         return
 
     if s.phase == SNAPSHOT:
+        if s.op == MAP:
+            yield 'fault-skips-drain', s._replace(phase=FINISH), None
         # Atomically steal the batch and reset the producer's count/overflow.
         batch = ALL if s.revoke_all else s.write_half if s.queued else NONE
         swap = batch in (0, 1) and mutation != 'no_buffer_swap'
@@ -195,6 +208,7 @@ MUTANTS = {
     'end_clears_count': (True, 'MAP_DURING_INVALIDATION'),
     'drop_on_overflow': (False, 'NATIVE_PFN_AFTER_FREE'),
     'no_buffer_swap': (False, 'NATIVE_PFN_AFTER_FREE'),
+    'free_while_draining': (False, 'NATIVE_PFN_AFTER_FREE'),
 }
 
 
@@ -352,8 +366,9 @@ def validated_install_model():
         return not revoke_passed
 
     def bridge_case(mutation=None):
-        # Producer queue held one op before a drainer swaps. The installer
-        # samples pending_count, revoke_all, draining in that exact order.
+        # Producer queue held one op before a drainer swaps. A flush that
+        # finds nothing to do (lkl_kernel_drained) samples pending_count,
+        # revoke_all, draining in that exact order.
         pending, overflow, draining = 1, False, False
         if mutation == 'n1_reverse':
             saw_draining = draining  # premature read

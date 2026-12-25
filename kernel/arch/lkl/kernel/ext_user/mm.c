@@ -9,9 +9,12 @@
  * - PTE hooks never call the host or allocate. They queue exact downgrades;
  *   notifier END, PTL-unlock queue-pressure and mmu_gather boundaries drain
  *   them before frame reuse. flush_tlb_* itself may run under PTL.
+ * - Reclaim and migration unmap a batch of pages with only those queued
+ *   revocations, and try_to_unmap_flush() drains each mm once, before the
+ *   first of the pages is written out, copied or freed (rmap.c).
  * - A fault pins its projector under RCU, reads revoke_seq then the strict
- *   gate, samples the PTE under PTL and retains a page reference. After the
- *   pending/count/draining check the core compares the sequence under the
+ *   gate, samples the PTE under PTL and retains a page reference. The core
+ *   compares the sequence of the address (its 2 MiB block's) under the
  *   vmproj lock before installing. Revokes take that same vmproj lock; a
  *   stale sample cannot survive its synchronous drain. After three stale
  *   attempts the old projection_lock protocol handles the install.
@@ -41,6 +44,7 @@
 #include <linux/sched/signal.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/sort.h>
 #include <linux/spinlock.h>
 #include <linux/swap.h>
 #include <linux/userfaultfd_k.h>
@@ -68,6 +72,10 @@ long lkl_ext_user_resume_in_hold(struct lkl_external_task *handle, struct lkl_ex
 
 #define LKL_KERNEL_PENDING_OPS 1024U
 #define LKL_KERNEL_PROJECT_CHUNK 128U
+/* A fault looks through this many queued revocations for its own address; with more it drains them all. */
+#define LKL_KERNEL_PENDING_SCAN 128U
+/* A revocation makes only the installs under way in its own 2 MiB blocks sample again (addresses share a sequence every 128 MiB). */
+#define LKL_KERNEL_REVOKE_SEQS 64U
 
 struct lkl_kernel_projector {
 	/* Walked on every fault under RCU (link, tgid, detached): written only at attach and detach. */
@@ -115,9 +123,10 @@ struct lkl_ext_mm {
 	u32 pending_count;
 	bool revoke_all;
 #ifdef CONFIG_LKL_SMP
-	/* A plain aligned word shared with the core: the increment precedes
-	 * queue publication, and the core compares under the vmproj lock. */
-	u64 revoke_seq;
+	/* Plain aligned words shared with the core, one per 2 MiB block of
+	 * addresses (lkl_kernel_revoke_seq): the increment precedes queue
+	 * publication, and the core compares under the vmproj lock. */
+	u64 revoke_seq[LKL_KERNEL_REVOKE_SEQS];
 #endif
 	struct mutex projection_lock ____cacheline_aligned_in_smp;
 #ifdef CONFIG_LKL_EXT_USER_STATS
@@ -126,7 +135,7 @@ struct lkl_ext_mm {
 	unsigned int projection_stage;
 #endif
 #ifdef CONFIG_LKL_SMP
-	bool draining;
+	bool draining;	/* a drain, or the release of a projector, has not finished with the native side */
 	wait_queue_head_t invalidate_wait;
 	struct lkl_inval_ranges inval ____cacheline_aligned_in_smp;	/* changed under projection_lock */
 #endif

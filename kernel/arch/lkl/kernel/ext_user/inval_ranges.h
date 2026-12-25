@@ -6,7 +6,7 @@
  * A native mapping must not be installed while its own address is being invalidated.  A fault used to wait until the mm had no invalidation at all, and while the game's
  * pages are swapped out there is always one: reclaim unmaps page after page from several CPUs, so its threads waited for seconds on addresses nobody was touching.
  *
- * begin and end run under projection_lock.  A reader without it loads revoke_seq (acquire) first; each begin is followed by a release increment of revoke_seq, so either the
+ * begin and end run under projection_lock.  A reader without it loads revoke_seq (acquire) first; each begin is followed by a release increment of its addresses' revoke_seq, so either the
  * reader sees the range here or its install is refused by the sequence.  That also covers a slot reused while it is being read.  end's release pairs with the reader's
  * acquire: a reader that no longer sees a range sees the page table as that invalidation left it.
  */

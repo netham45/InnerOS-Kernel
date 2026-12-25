@@ -24,7 +24,7 @@
 
 #include "lkl_core_abi.h"
 
-#define LKL_KIMPORTS_VERSION   9u
+#define LKL_KIMPORTS_VERSION   10u
 /* "LKLKIMP\0" little-endian */
 #define LKL_KIMPORTS_MAGIC     0x00504D494B4C4B4CULL
 
@@ -32,6 +32,7 @@ typedef void              *lki_ptr;
 typedef unsigned long      lki_ulong;
 typedef lkl_s64            lki_sbt;       /* sbintime_t */
 struct lkl_host_backend;                /* lkl_host_backend.h */
+struct lkl_pmap_range { lkl_u64 start, end; };
 
 /* kq_op operations and the event record of its WAIT (see the contract at the `kq_op` field). */
 #define LKL_KQ_CREATE           1
@@ -433,6 +434,11 @@ struct lkl_kimports {
     int   (*so_getsockopt)(lki_ptr so, int level, int name, void *val, unsigned int *valsize, lki_ptr td);
     int   (*so_shutdown)(lki_ptr so, int how, lki_ptr td);
     int   (*so_sockaddr)(lki_ptr so, int peer, lki_ptr *sa);
+
+    /* v10, a loader field like pmap_young and NULL on the PS5 like it: pmap_remove of many ranges with one TLB shootdown for all of them.  On return no CPU reaches a page
+     * of the ranges.  FreeBSD interrupts every CPU that runs the pmap once per pmap_remove call, for each of the pages Linux swaps out. */
+#define LKL_PMAP_RANGES 64u
+    void  (*pmap_remove_ranges)(lki_ptr pmap, const struct lkl_pmap_range *range, unsigned int count);     /* at most LKL_PMAP_RANGES */
 };
 
 #define LKL_KIMPORTS_LEGACY_EMULDATA_EXIT 1u  /* index in reserved[] */
@@ -443,7 +449,7 @@ struct lkl_kimports {
  * 0 (VM panic, K2 slot5).  The lists are checked against the struct by the static asserts below. */
 #define LKL_KIMPORTS_OPTIONAL(X) X(printf) /* test builds only */ X(m_freem) X(thread_unwind_safe) X(ldt_set) X(ia32_syscall) X(arc4rand) X(cpuset_setthread) X(update_gdt_fsbase) X(update_gdt_gsbase) X(shm_map) X(shm_unmap) X(pmap_kextract) X(m_get2) X(shm_file_info) X(smp_rendezvous) X(shm_create) X(kern_ftruncate) X(kq_op) X(kern_socketpair) X(kern_writev) X(kern_readv) X(tdfind) X(bfs_fbc_sync)
 /* The optional fields after the reserved block that the loader itself provides: no kernel symbol and no firmware table entry names them. */
-#define LKL_KIMPORTS_LOADER(X) X(host_backend) X(pmap_young)
+#define LKL_KIMPORTS_LOADER(X) X(host_backend) X(pmap_young) X(pmap_remove_ranges)
 #define LKL_KIMPORTS_REQUIRED(X) \
     X(copyin) X(copyout) X(copyinstr) X(m_lkl) X(malloc) X(free) X(page_block_alloc) X(page_block_free) \
     X(PHYS_TO_VM_PAGE) X(kva_alloc) X(kva_free) X(pmap_qenter) X(pmap_qremove) X(kmem_malloc) X(kmem_free) \

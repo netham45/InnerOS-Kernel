@@ -12,7 +12,9 @@
  * allocation or host calls, serialized by pending_lock on SMP and by the
  * CPU lease on UP. Notifier END or gather flushes under projection_lock
  * before old frames become reusable. START synchronously revokes for rmap,
- * collapse and external invalidations.
+ * collapse and external invalidations. For a batch of rmap removals
+ * (LKL_EXT_USER_BATCHED_INVALIDATION) START and END do nothing: the batch
+ * drains the queue before its first frame is written out, copied or freed.
  * Partial unmap/protect, MADV_DONTNEED/FREE and swap/reclaim pass through
  * these hooks or notifier START; fork WP changes the parent here while the
  * child's mm has no native mapping yet. Exit releases every projector.
@@ -269,6 +271,8 @@ static int lkl_kernel_invalidate_start(struct mmu_notifier *notifier,
 
 	if (!mmu_notifier_range_blockable(range))
 		return -EAGAIN;
+	if (range->flags & LKL_EXT_USER_BATCHED_INVALIDATION)
+		return 0;
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
 	if (range->flags & LKL_EXT_USER_RELAXED_INVALIDATION)
 		LKL_DIAG_ADD(relaxed_starts, 1);
@@ -278,11 +282,16 @@ static int lkl_kernel_invalidate_start(struct mmu_notifier *notifier,
 		LKL_DIAG_ADD(fork_starts, 1);
 #endif
 	atomic64_inc(&context->uaccess_generation);
+#ifdef CONFIG_LKL_SMP
+	if ((range->flags & LKL_EXT_USER_RELAXED_INVALIDATION) && lkl_kernel_drained(context))
+		return 0;
+#endif
 	lkl_projection_lock(context, P_INVALIDATE_START);
 #ifdef CONFIG_LKL_SMP
 	if (!(range->flags & LKL_EXT_USER_RELAXED_INVALIDATION)) {
 		lkl_inval_begin(&context->inval, range->start, range->end);
-		__atomic_add_fetch(&context->revoke_seq, 1, __ATOMIC_RELEASE);	/* release: the range is visible to a reader that loads (acquire) this value */
+		if (range->end > range->start)
+			lkl_kernel_revoke_stamp(context, range->start, range->end);
 	}
 #endif
 	lkl_kernel_flush_locked(context);
@@ -313,8 +322,12 @@ static void lkl_kernel_invalidate_end(struct mmu_notifier *notifier,
 	const bool strict = !(range->flags & LKL_EXT_USER_RELAXED_INVALIDATION);
 #endif
 
+	if (range->flags & LKL_EXT_USER_BATCHED_INVALIDATION)
+		return;
 	if (mmu_notifier_range_blockable(range)) {
 #ifdef CONFIG_LKL_SMP
+		if (!strict && lkl_kernel_drained(context))
+			return;
 		lkl_projection_lock(context, P_INVALIDATE_END);
 #if defined(LKL_MM_DIAG) && LKL_MM_DIAG
 		if (range->flags & LKL_EXT_USER_FORK_INVALIDATION) {
@@ -408,6 +421,7 @@ void lkl_ext_user_exit_mmap(struct mm_struct *mm)
 
 	lkl_projection_lock(context, P_EXIT);
 #ifdef CONFIG_LKL_SMP
+	lkl_kernel_draining(context, true);
 	spin_lock(&context->pending_lock);
 	WRITE_ONCE(context->dying, true);
 	spin_unlock(&context->pending_lock);
@@ -415,6 +429,9 @@ void lkl_ext_user_exit_mmap(struct mm_struct *mm)
 	context->dying = true;
 #endif
 	lkl_kernel_release_locked(context);
+#ifdef CONFIG_LKL_SMP
+	lkl_kernel_draining(context, false);
+#endif
 	context->notifier = NULL;
 	lkl_projection_unlock(context);
 #ifdef CONFIG_LKL_SMP

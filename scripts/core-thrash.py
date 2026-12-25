@@ -45,6 +45,8 @@ SHAPE = (300, 900, 600, 4_000_000)
 
 
 class Thrash(base.Smoke):
+    swap_dir = ''                   # a directory below the run's for the swap image
+
     def __init__(self):
         common.Qualification.__init__(self, 'thrash')
         self.profile = 'full'
@@ -53,10 +55,11 @@ class Thrash(base.Smoke):
 
     def boot_fixture_init(self):
         w = self.work
-        self.run('thrash-images', f'rm -f {w}/data.img {w}/swap.img && truncate -s {DATA_MIB}m {w}/data.img && truncate -s {SWAP_MIB}m {w}/swap.img', 120)
+        swap = f'{w}/{self.swap_dir}swap.img'
+        self.run('thrash-images', f'rm -f {w}/data.img {swap} && truncate -s {DATA_MIB}m {w}/data.img && truncate -s {SWAP_MIB}m {swap}', 120)
         self.args.cmdline = (self.args.cmdline + ' zswap.enabled=1').strip()
         boot = ['boot', '--ram-mib', str(self.args.ram_mib), '--cmdline', self.args.cmdline, '--mount-root', '--early-mounts', '--root-disk', '0', '--root-fstype', 'ext4', '--mount', '1:ext4:/mnt',
-                '--disk-ro', self.args.root_image, '--disk-rw', self.scratch, '--disk-rw', w + '/data.img', '--disk-rw', w + '/swap.img', '--disk-swap',
+                '--disk-ro', self.args.root_image, '--disk-rw', self.scratch, '--disk-rw', w + '/data.img', '--disk-rw', swap, '--disk-swap',
                 '--init', self.args.init, '--init-arg', self.args.init,
                 '--init-arg', '--service', '--init-arg', self.fixture_dir_linux + '/systemd_service_proof-linux']
         self.control('boot', *boot)

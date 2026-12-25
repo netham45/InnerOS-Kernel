@@ -46,9 +46,9 @@ STOCK_MAJFLT_FACTOR, STOCK_MAJFLT_SLACK = 2.0, 256
 MUTANTS = {
     # (sed programs on kmod/lkl_loader/lkl_tables.c (FreeBSD sed: -i ''), a fixed string that must be gone afterwards)
     'never-cleared': ([r's/__atomic_fetch_and(p, ~(uint64_t)X86_PG_A, __ATOMIC_RELAXED)/__atomic_load_n(p, __ATOMIC_RELAXED)/',
-                       r's/__atomic_fetch_and(&t\[NATIVE_PT_INDEX(va, shift)\], ~(uint64_t)X86_PG_A, __ATOMIC_RELAXED)/__atomic_load_n(\&t[NATIVE_PT_INDEX(va, shift)], __ATOMIC_RELAXED)/'],
+                       r's/__atomic_fetch_and(entry, ~(uint64_t)X86_PG_A, __ATOMIC_RELAXED)/__atomic_load_n(entry, __ATOMIC_RELAXED)/'],
                       '__atomic_fetch_and('),
-    'always-set': ([r's/int young = 0, top_shift = PML4SHIFT;/int young = 1, top_shift = PML4SHIFT;/'], 'int young = 0, top_shift'),
+    'always-set': ([r's/int young = 0;/int young = 1;/'], 'int young = 0;'),
     'ignored': ([r's/return (young);/return (young \& 0);/'], 'return (young);'),
 }
 BAD_KERNEL = re.compile(r'(?i)(Out of memory|oom-kill|Oops|BUG:|WARNING: CPU|Kernel panic|general protection|Killed process)')
