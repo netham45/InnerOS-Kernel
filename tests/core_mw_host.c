@@ -417,7 +417,7 @@ static void test_cap_and_order(void)
 
 int main(int argc, char **argv)
 {
-    if (argc < 2) {
+    if (argc < 2 || (strcmp(argv[1], "table") != 0 && strcmp(argv[1], "stats") != 0)) {
         printf("usage: core_mw_host table|stats\n");
         return 2;
     }

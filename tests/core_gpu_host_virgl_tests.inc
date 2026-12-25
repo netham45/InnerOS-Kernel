@@ -3719,7 +3719,7 @@ static void test_fence_completion_stress(void)
  * never shows its content).  Found as the 1-in-300 failure of test_virgl_mirrored_dumb (the staging tier, legacy readback route). */
 /* A frame made of several streams of one context: the first stream's status is pending when the others and the flip's RESOURCE_FLUSH (context 0, fenced) arrive, so the others sit in the context's async-status
  * queue.  The flush must show the frame only after ALL of them ran at the server (readback after the last stream) -- the guest does not wait for the frame's render fences before the flip.  Second case: the
- * writer's stream is parked in a SHARE PEER's queue (the peer owes a status), same demand. */
+ * writer's stream is parked in a SHARE PEER's queue (the peer owes a status), same demand.  Each with the parked streams merged into one submit (the console's setting) and without. */
 static void test_flush_waits_for_parked_writers(void)
 {
     enum { W = 64, H = 48, BYTES = W * H * 4 };
@@ -3727,12 +3727,15 @@ static void test_flush_waits_for_parked_writers(void)
     struct gcfg gc = GC_DEFAULT;
     struct vreq d[3], flush, other;
     struct vh h;
-    const struct srv_log *init, *last_submit, *get;
+    const struct srv_log *init, *l, *last_submit, *get;
     u8 *backing, *want;
-    u32 nop = 0, used, k;
-    int writer, g4, g24, peer_case;
+    u32 nop = 0, used, k, streams;
+    int writer, g4, g24, variant, i;
 
-    for (peer_case = 0; peer_case < 2; peer_case++) {
+    for (variant = 0; variant < 4; variant++) {
+        const int peer_case = variant & 1;
+
+        __atomic_store_n(&gpu_coalesce_max, variant & 2 ? 8 : 0, __ATOMIC_SEQ_CST);
         gc.flags = LKL_GPU_F_VIRGL | LKL_GPU_F_SCANOUT_CRC;
         gc.sc_w = W; gc.sc_h = H; gc.sc_hz = 50;
         srv_reset();
@@ -3801,9 +3804,16 @@ static void test_flush_waits_for_parked_writers(void)
         CHECK(sc_wait(&flush, &h, NULL, 6000) == VR_OK && h.fence == 803);
         for (k = 0; k < 3; k++)
             CHECK(vg_wait(&d[k], &used, 4000) == 0 && resp_type(&d[k]) == VR_OK);
-        last_submit = srv_nth(-1, 24, g24 + 2);
+        last_submit = NULL;
+        streams = 0;
+        for (i = g24; (l = srv_nth(-1, 24, i)) != NULL && streams < 3; i++)
+            if (l->conn == writer) {
+                streams += l->w[3];                                                     /* its command words: one per stream */
+                last_submit = l;
+            }
         get = srv_nth(-1, 4, g4);
-        CHECK(last_submit != NULL && get != NULL && get > last_submit);                 /* the frame was read back after the third stream ran at the server */
+        CHECK(streams == 3 && get != NULL && get > last_submit);                        /* the frame was read back after the third stream ran at the server */
+        CHECK((gpu_as.coalesced != 0) == ((variant & 2) != 0));
         virgl_fake_frame(want, W, H, 0x76543210u, SF_XRGB);
         CHECK(gs().sc_crc == sc_hash(want, BYTES));
         pthread_mutex_lock(&S.mu);
@@ -3815,6 +3825,7 @@ static void test_flush_waits_for_parked_writers(void)
             CHECK(c_res(VC_UNREF, 0, 300) == VR_OK);
         free(want);
         __atomic_store_n(&gpu_async_status, LKL_GPU_ASYNC_STATUS, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&gpu_coalesce_max, LKL_GPU_COALESCE, __ATOMIC_SEQ_CST);
         gpu_down();
         check_baseline("flush-parked-writers");
     }
@@ -5039,32 +5050,48 @@ static void test_resource_order_model(void)
     check_baseline("resource-order-model");
 }
 
-static void test_async_status_deferred_order(void)
+/* `maxn` 0: each stream is a submit of its own; 8 (the console's value): the three that waited together go out as one. */
+static void deferred_order(u32 maxn)
 {
     struct gcfg gc = GC_DEFAULT;
-    u32 m[4] = { as_stream_marker(1), as_stream_marker(2), as_stream_marker(3), as_stream_marker(4) }, used;
+    u32 m[4] = { as_stream_marker(1), as_stream_marker(2), as_stream_marker(3), as_stream_marker(4) }, used, k, n = 0;
+    const u32 submits = maxn != 0 ? 2 : 4;
     struct vreq q[4];
     unsigned i;
 
     virgl_up(&gc);
     __atomic_store_n(&gpu_async_status, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gpu_coalesce_max, maxn, __ATOMIC_SEQ_CST);
     CHECK(gpu_up(&gc) == 0 && c_ctx_create(75, 2) == VR_OK);
-    srv_misbehave(MB_DELAY, 0x109, 1);
-    for (i = 0; i < 4; i++)
+    __atomic_store_n(&S.status_gate, 1, __ATOMIC_SEQ_CST);
+    q[0] = c_submit_post(75, 0, 0, 0, &m[0], 4, 4, 1);
+    CHECK(srv_wait_count(-1, 24, 1, 2000));                                            /* it is on its way alone: nothing to merge it with yet */
+    for (i = 1; i < 4; i++)
         q[i] = c_submit_post(75, 0, 0, 0, &m[i], 4, 4, 1);
+    usleep(100000);                                                                    /* the three others wait for the first one's status */
+    __atomic_store_n(&S.status_gate, 0, __ATOMIC_SEQ_CST);
     for (i = 0; i < 4; i++)
         CHECK(vg_wait(&q[i], &used, 5000) == 0 && resp_type(&q[i]) == VR_OK);
-    CHECK(gpu_as.deferred >= 2 && gpu_as.started == 4 && gpu_as.completed == 4);
-    for (i = 0; i < 4; i++) {
+    CHECK(gpu_as.deferred >= 2 && gpu_as.started == submits && gpu_as.completed == submits);
+    for (i = 0; i < submits; i++) {
         const struct srv_log *l = srv_nth(-1, 24, (int)i);                       /* SUBMIT_CMD2: [count][batch: flags, cmd_offset, cmd_size, ...][command words] */
 
-        CHECK(l != NULL && l->len > 9 && l->w[9] == m[i]);                           /* the order the guest posted them */
+        CHECK(l != NULL && l->len > 9);
+        for (k = 0; l != NULL && k < l->w[3]; k++, n++)
+            CHECK(n < 4 && 9 + k < l->len && l->w[9 + k] == m[n]);                /* the order the guest posted them */
     }
-    CHECK(srv_count(-1, 0x109) == 4 && gs().ctx_lost == 0);
+    CHECK(n == 4 && srv_count(-1, 0x109) == (int)submits && gs().ctx_lost == 0);
     CHECK(c_ctx_destroy(75) == VR_OK);
     __atomic_store_n(&gpu_async_status, LKL_GPU_ASYNC_STATUS, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gpu_coalesce_max, LKL_GPU_COALESCE, __ATOMIC_SEQ_CST);
     gpu_down();
     check_baseline("async-status-order");
+}
+
+static void test_async_status_deferred_order(void)
+{
+    deferred_order(0);
+    deferred_order(8);
 }
 
 /* The server answers the pending status with an error: the submit fails for that stream only (the context lives); a hang never times out (the context waits while the connection lives; EOF loses ONLY that context) while another context keeps being served;
@@ -5405,7 +5432,7 @@ static void test_blob_trace(void)
     CHECK(blob_log_has("ps5: gpu blob refused (malformed) ctx=11 res=1801"));
     srv_misbehave(MB_BLOB_REFUSE_INVAL, 18, 1);
     CHECK(c_blob(11, 1802, 2, 3, 0, 12288, 0) == VR_BAD_PARAM);                             /* the server's EINVAL for a virgl blob (the Superposition case) */
-    CHECK(blob_log_has("ps5: gpu blob refused by server ctx=11 res=1802 v=1802 size=3000 fl=3 mem=2") && blob_log_has("errno=22"));
+    CHECK(blob_log_has("ps5: gpu blob refused by server ctx=11 res=1802 size=3000 flags=3 errno=22"));
     CHECK(c_blob(1, 92, 2, 3, 902, 8192, 0) == VR_OK);
     CHECK(c_map(92, 0x1000000ull, &mi) == VR_BAD_PARAM);                                    /* beyond the region: the window refuses */
     CHECK(blob_log_has("ps5: gpu blob map refused res=92 off=1000000"));
@@ -5502,6 +5529,7 @@ static void test_slow_job(void)
     mkh(&blob.h, VC_BLOB, 0, 0, 1, 0);
     blob.res = 200; blob.mem = 2; blob.flags = 1; blob.nr = 0; blob.blob_id = 2000; blob.size = 0x4000;
     srv_misbehave(MB_DELAY, 11, 1);
+    __atomic_store_n(&S.delay_ms, LKL_GPU_SLOW_JOB_MS + 100, __ATOMIC_SEQ_CST);       /* past the build's own threshold */
     r1 = vg_post(&create, sizeof(create), NULL, 0, 24);
     r2 = vg_post(&blob, sizeof(blob), NULL, 0, 24);
     CHECK(vg_wait(&r1, NULL, 5000) == 0 && vg_wait(&r2, NULL, 5000) == 0);
@@ -5651,24 +5679,24 @@ static void test_fence_latency_histogram(void)
     gpu_fl_print_reset(g);
     CHECK(fl_log_has("ps5: gpu fence latency n=1 p50_us<=1023 p99_us<=1023 max_us=1000 max_type=0x200 max_ctx=9\n"));
     /* an empty window prints nothing */
-    g->trace_lines = 0;
+    g->trace_wlines = 0;
     gpu_fl_print_reset(g);
-    CHECK(g->trace_lines == 0);
+    CHECK(g->trace_wlines == 0);
     /* the real path: a fenced request through the device is stamped on receipt and counted when answered; an unfenced one is not */
     mkh(&ci.h, VC_CAPSET_INFO, 0, 0, 0, 0);
     ci.idx = 0; ci.pad = 0;
     r = vg_post(&ci, sizeof(ci), NULL, 0, 64);
     CHECK(vg_wait(&r, &used, 4000) == 0);
-    g->trace_lines = 0;
+    g->trace_wlines = 0;
     gpu_fl_print_reset(g);
-    CHECK(g->trace_lines == 0);                                                       /* unfenced: not in the histogram */
+    CHECK(g->trace_wlines == 0);                                                      /* unfenced: not in the histogram */
     mkh(&ci.h, VC_CAPSET_INFO, VF_FENCE | VF_RING, 0x77ull, 7, 3);
     r = vg_post(&ci, sizeof(ci), NULL, 0, 64);
     CHECK(vg_wait(&r, &used, 4000) == 0 && resp_type(&r) == VR_CAPSET_INFO);
     resp_hdr(&r, &h);
     CHECK(h.flags == (VF_FENCE | VF_RING) && h.fence == 0x77ull);
     gpu_fl_print_reset(g);
-    CHECK(g->trace_lines == 1 && fl_log_has("ps5: gpu fence latency n=1 ") && fl_log_has("max_type=0x"));
+    CHECK(g->trace_wlines == 1 && fl_log_has("ps5: gpu fence latency n=1 ") && fl_log_has("max_type=0x"));
     free(g);
     gpu_down();
     check_baseline("fence-latency-histogram");

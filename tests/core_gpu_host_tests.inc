@@ -24,6 +24,7 @@ static void srv_reset(void)
     __atomic_store_n(&S.keepalive, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.fence_auto, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.slow_ms, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.delay_ms, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.rb_delay_ms, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.rb_active, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.timelines, 64, __ATOMIC_SEQ_CST);

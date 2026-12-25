@@ -85,11 +85,14 @@ void dev_net_fini(void) { }
 
 static void *exit_probe(void *unused) { (void)unused; pthread_exit(NULL); }
 
+static int g_ran;
+
 static void run(const char *name, void (*fn)(void))
 {
     long long t0 = now_ns();
     int f0 = __atomic_load_n(&g_fail, __ATOMIC_RELAXED);
 
+    g_ran++;
     g_lat_default = 0;
     fn();
     fprintf(stderr, "[%s] %s %.2fs\n", __atomic_load_n(&g_fail, __ATOMIC_RELAXED) == f0 ? " ok " : "FAIL", name, (double)(now_ns() - t0) / 1e9);
@@ -259,6 +262,10 @@ int main(int argc, char **argv)
     if (only != NULL && strcmp(only, "real_pulse_events") == 0)
         RUN(test_real_pulse_events);
     /* END_OF_TESTS */
+    if (g_ran == 0) {
+        fprintf(stderr, "no test is called %s\n", only);
+        return 2;
+    }
 
     CHECK(fd_count() == fds0);
     free(g_exp);

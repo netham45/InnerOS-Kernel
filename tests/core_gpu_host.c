@@ -105,11 +105,14 @@ void dev_net_fini(void) { }
 
 static void *exit_probe(void *unused) { (void)unused; pthread_exit(NULL); }
 
+static int g_ran;
+
 static void run(const char *name, void (*fn)(void))
 {
     long long t0 = now_ns();
     int f0 = __atomic_load_n(&g_fail, __ATOMIC_RELAXED);
 
+    g_ran++;
     fn();
     __atomic_store_n(&gpu_staging, LKL_GPU_STAGING, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gpu_zc_present, LKL_GPU_ZC_PRESENT, __ATOMIC_SEQ_CST);
@@ -428,6 +431,10 @@ int main(int argc, char **argv)
     if (only != NULL && strcmp(only, "pipe_measure") == 0) RUN(test_pipe_measure);
 #endif
     /* END_OF_TESTS */
+    if (g_ran == 0) {
+        fprintf(stderr, "no test is called %s\n", only);
+        return 2;
+    }
 
     CHECK(fd_count() == fds0);
     CHECK(lkl_win_fini() == 0);
