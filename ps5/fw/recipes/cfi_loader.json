@@ -1098,6 +1098,50 @@
       "why": "After allocating a resized pipe buffer, the pipe resize routine stores its pointer at this field; its independent read of the previous buffer before freeing agrees with the store displacement. The loader dereferences the same pipe object after pipe2."
     },
     {
+      "id": "loader.profile.hv_proof_cave",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "env",
+          "key": "firmware"
+        },
+        {
+          "op": "eq",
+          "mask": "0xffff0000",
+          "value": "0x10600000"
+        },
+        {
+          "op": "const",
+          "value": "0x2ae3000"
+        }
+      ],
+      "alternates": [
+        {
+          "steps": [
+            {
+              "op": "env",
+              "key": "firmware"
+            },
+            {
+              "op": "eq",
+              "mask": "0xffff0000",
+              "value": "0x13600000"
+            },
+            {
+              "op": "const",
+              "value": "0x2d39000"
+            }
+          ]
+        }
+      ],
+      "validators": [
+        {
+          "v": "in_data"
+        }
+      ],
+      "why": "byepervisor picks an unused data region for each firmware (include/offsets/10_60.h and 13_60.h DATA_CAVE); no kernel code refers to it, so the firmware selects it."
+    },
+    {
       "id": "loader.profile.pipe_buffer_capacity",
       "deps": ["h.cfi_loader.pipe_resize", "h.cfi_loader.pipe_read_capacity"],
       "trunk": [

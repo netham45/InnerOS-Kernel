@@ -43,7 +43,7 @@ intptr_t kernel_get_proc(pid_t pid) { return pid == 0 ? (intptr_t)PROC : 0; }
 /* byepervisor's post-resume proof in the data cave (hv_1060.c check_results): oracle[8] at +0x440, stash[7] at +0x3400, armed state at +0x3000. */
 static int cave_read(uint64_t addr, void *destination, size_t count)
 {
-    const uint64_t cave = TEXT + 0x2AE3000ull;
+    const uint64_t cave = TEXT + p3_fw_value(PS5_FW_LOADER_PROFILE_HV_PROOF_CAVE);
     uint64_t oracle[8] = { 0x454e544552454431ull, 0x31454b4952545356ull, 0, 0x444f4e452d415031ull, 0, 0, 16, 16 };
     uint64_t stash[7] = { 0, 0, 1, 16, 0, 16, 16 }, state = 0;
     if (hv_state == 1) memset(oracle, 0, sizeof(oracle));
@@ -66,7 +66,8 @@ int32_t kernel_copyout(intptr_t source, void *destination, size_t count)
     const uint64_t addr = (uint64_t)source;
     uint64_t value;
     if (addr >= TEXT && addr < TEXT + TEXT_BYTES) { ++text_reads; return -1; }      /* a text read must never be attempted */
-    if (addr >= TEXT + 0x2AE3000ull && addr < TEXT + 0x2AE3000ull + 0x4000) return cave_read(addr, destination, count);
+    const uint64_t cave = TEXT + p3_fw_value(PS5_FW_LOADER_PROFILE_HV_PROOF_CAVE);
+    if (addr >= cave && addr < cave + 0x4000) return cave_read(addr, destination, count);
     if (addr == PROC + ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_KABI_OFFSET_PROC_P_VMSPACE)) { if (vmspace_fail) return -1; value = VM; }
     else if (addr == VM + ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_HELPERS_VM_MAP_PMAP)) value = PMAP;
     else if (addr == PMAP + ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_PS5_OFF_PMAP_PM_PML4)) value = UINT64_C(0xffff800000100000);
@@ -113,6 +114,7 @@ int main(void)
     g_loader_fw_table = table;
     assert(fw1060_profile_bind(table, TEXT, (uint64_t)KERNEL_ADDRESS_DATA_BASE) == 0);
     assert(p3_fw_value(PS5_FW_PS5_CONST_KERNEL_TEXT_BYTES) == TEXT_BYTES);
+    assert(p3_fw_value(PS5_FW_LOADER_PROFILE_HV_PROOF_CAVE) == 0x2AE3000ull);
 
     /* The user ordered this stop.  2026-12-25: "telling the user to bypervise is not telling them to reboot and is not covered by that rule and you just removed something I directly ordered be in place"
      * 1. XOM still active: refuse with the PTE, never read text, say so to the user */

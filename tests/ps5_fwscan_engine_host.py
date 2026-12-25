@@ -93,6 +93,14 @@ class Engine(unittest.TestCase):
     def test_const_and_add_signed(self):
         self.good(None, [recipe("r", [c(0x31), {"op": "add", "n": "-0x8"}])], value=0x29)
 
+    def test_eq_selects_by_firmware(self):
+        by = lambda fw, value: [{"op": "env", "key": "firmware"}, {"op": "eq", "mask": "0xffff0000", "value": fw}, c(value)]
+        row = recipe("r", by("0x10600000", 5), alternates=[{"steps": by("0x13600000", 6)}])
+        self.good(None, [row], value=5, env={"firmware": 0x10600006})
+        self.good(None, [row], value=6, env={"firmware": 0x13600000})
+        _, report = self.run_scan(None, [row], env={"firmware": 0x11400000})
+        self.assertEqual(report["ids"]["r"]["reason"], "nomatch")
+
     def test_ref_forward_helper(self):
         self.good(None, [recipe("r", [{"op": "ref", "id": "h.k"}], deps=["h.k"]),
                          recipe("h.k", [c(0x37)])], value=0x37)

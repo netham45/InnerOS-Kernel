@@ -276,6 +276,7 @@ static int steps(fwscan *,Doc *,int,Val *,size_t *,int);
 static int step(fwscan *f,Doc *d,int o,Val *v,size_t *matches,int depth){const char *op=field(d,o,"op");uint64_t n,a,b,x,y;if(!op)return LS_NOMATCH;
     if(!strcmp(op,"ref")){int r=lookup(f,field(d,o,"id"));if(r<0||f->rec[r].status!=1)return LS_DEP;*v=f->rec[r].value;return LS_MATCH;}
     if(!strcmp(op,"const")){if(!numfield(d,o,"value",&v->n))return LS_NOMATCH;v->kind=VAL_INT;return LS_MATCH;}
+    if(!strcmp(op,"eq")){uint64_t mask=UINT64_MAX;if(v->kind!=VAL_INT||!numfield(d,o,"value",&n)||(prop(d,o,"mask")>=0&&!numfield(d,o,"mask",&mask))||(v->n&mask)!=n)return LS_NOMATCH;return LS_MATCH;}
     if(!strcmp(op,"env")){const char *key=field(d,o,"key");if(!key)return LS_NOMATCH;for(int i=0;i<f->nenv;i++)if(!strcmp(f->env[i].key,key)){v->kind=VAL_INT;v->n=f->env[i].value;return LS_MATCH;}return LS_NOMATCH;}
     if(!strcmp(op,"image")){const char *key=field(d,o,"key");if(!key)return LS_NOMATCH;
         if(!strcmp(key,"size"))v->n=f->size;

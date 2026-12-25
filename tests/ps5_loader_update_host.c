@@ -124,6 +124,20 @@ static void launches(void)
 }
 
 static void after_stop(void) { installed(); old_session_ran("released launch"); update(); launches(); }
+/* The released loader's own end of a session: told so, it leaves on its own and touches nothing. */
+static void after_clean_end(void)
+{
+  installed();
+  old_session_ran("released launch");
+  {
+    const int fd = open(PHASE3_SESSION_PATH, O_WRONLY | O_TRUNC);
+    assert(fd >= 0 && write(fd, "mode=end\n", 9) == 9);
+    close(fd);
+  }
+  old_launch("the released loader ends");
+  update();
+  launches();
+}
 static void after_two(void) { installed(); old_session_ran("released launch"); old_session_ran("released relaunch"); update(); launches(); }
 static void after_thread_inside(void)
 {
@@ -188,8 +202,9 @@ static void update_dies(void)
 }
 
 static const struct { const char *name; void (*run)(void); } scenarios[] = {
-  {"session stopped", after_stop},
-  {"two sessions", after_two},
+  {"stopped cleanly", after_clean_end},
+  {"crash, the app is gone", after_stop},
+  {"crash after two sessions", after_two},
   {"crash, a thread stays in the core", after_thread_inside},
   {"crash, the core never stops", after_core_stuck},
   {"failed launch", after_failed_launch},

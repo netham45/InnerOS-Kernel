@@ -48,7 +48,7 @@ diff -urN a/loader_xom_guard1060.inc b/loader_xom_guard1060.inc
 + * entered and struck, marked DONE, wrote and verified all 16 VMCBs, and the carrier cleared its armed state.  The XOTEXT bit alone is cleared BEFORE rest
 + * (enable_kernel_text_writes), so a refused or rolled-back rest, a failed AP, or no rest at all leaves readable-looking PTEs while text is still execute-only.
 + * The carrier itself reads this cave before the defeat, so these are data reads only. */
-+#define LOADER_XOM_CAVE_OFFSET 0x2AE3000ULL  /* byepervisor include/offsets/10_60.h DATA_CAVE, from the text base */
++#define LOADER_XOM_CAVE_OFFSET p3_fw_value(PS5_FW_LOADER_PROFILE_HV_PROOF_CAVE)  /* byepervisor's DATA_CAVE for this firmware, from the text base */
 +static int loader_xom_hv_done(uint64_t *why,int *armed)
 +{
 +  const uint64_t cave=(uint64_t)KERNEL_ADDRESS_TEXT_BASE+LOADER_XOM_CAVE_OFFSET;

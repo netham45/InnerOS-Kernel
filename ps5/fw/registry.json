@@ -11942,6 +11942,23 @@
       "notes": ""
     },
     {
+      "id": "loader.profile.hv_proof_cave",
+      "kind": "data",
+      "space": "data",
+      "value": "0x2ae3000",
+      "struct": null,
+      "consumers": [
+        {
+          "path": "ps5/loader-patches/standalone-9c-xom-guard.patch",
+          "line": 51,
+          "symbol": "PS5_FW_LOADER_PROFILE_HV_PROOF_CAVE"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "byepervisor's kernel data cave (include/offsets/10_60.h and 13_60.h DATA_CAVE), from the text base; the loader reads the hypervisor defeat's proof there."
+    },
+    {
       "id": "loader.profile.pipe_buffer_capacity",
       "kind": "off",
       "space": "none",

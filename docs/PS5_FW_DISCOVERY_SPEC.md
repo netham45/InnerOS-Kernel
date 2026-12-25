@@ -87,6 +87,7 @@ are raw offsets.
 |---|---|---|
 | `{"op":"ref","id":ID}` | | the resolved value of a dep |
 | `{"op":"pattern","scope":SCOPE,"bytes":"..","take":"start\|end\|<capture>","align":N?}` | must match **exactly once** in scope (else the step list fails: 0 → `nomatch`, >1 → `ambiguous`) | match start / end / capture value |
+| `{"op":"eq","value":"0x..","mask":"0x..?"}` | `$ & mask` must equal `value`, else the step list fails (`nomatch`): selects a value no image holds by the firmware (`env`) | `$`, unchanged |
 | `{"op":"thunk"}` | `$` must point at `e9 rel32` | the jump target |
 | `{"op":"read","width":1\|2\|4\|8,"at_off":N?,"end_ptr":bool?}` | read image bytes at `$+N`; 8-byte reads of kernel pointers are converted to raw offsets (`ptr - base`) when they fall in `[base, base+size)`. With `"end_ptr":true` (width 8 only) the value must be a kernel pointer in `[base, base+size]` (one-past-the-end allowed) and is always converted | value |
 | `{"op":"table","base":ID,"stride":S,"index":I,"field":F}` | reads u64 at `base + S*I + F`, converts pointer → raw | value |

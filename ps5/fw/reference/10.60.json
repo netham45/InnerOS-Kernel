@@ -465,6 +465,7 @@
     "loader.profile.cfi_pair_3_thunk_bytes": "e9339bddffcccccc",
     "loader.profile.cpu_count": "0x10",
     "loader.profile.firmware": "0x10600006",
+    "loader.profile.hv_proof_cave": "0x2ae3000",
     "loader.profile.pipe_buffer_capacity": "0xc",
     "loader.profile.pipe_file_buffer": "0x10",
     "loader.profile.router_path_1": "0x42cfb0",
