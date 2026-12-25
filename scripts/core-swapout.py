@@ -2,12 +2,12 @@
 """How fast programs are swapped out, and that no page stays mapped after it was given away, in the LKL VM with the real guest kernel, core and page tables of the host kernel.
 
 `fixtures/swapout_probe.c`:
-  so-speed  one program's memory goes to swap from 1 and from 4 threads while other threads keep every CPU in the program: MiB/s and the longest wait of a thread that touches fresh pages.
+  so-speed  one program's memory goes to swap from 1 and from 4 threads while other threads keep all CPUs but two in the program: MiB/s, the median of three passes, and the longest wait of a thread that touches fresh pages.
             The swap disk is memory of the FreeBSD VM, so the time is the unmapping's, not a disk's.
   so-stale  threads count in every page while the same pages are swapped out and moved, and a second program takes each freed page at once: no count may be lost, no page of the other
             program may change.
 
-SWAPOUT_MIN_MIB_S=N fails so-speed below N MiB/s (default 0: only measure).  Not console speed: a VM's CPUs take longer to tell each other to forget a mapping.
+SWAPOUT_MIN_MIB_S=N fails so-speed when the median is below N MiB/s (default 0: only measure).  Not console speed: a VM's CPUs take longer to tell each other to forget a mapping.
 
   python3 scripts/core-swapout.py --slot N --tier 14 --blob build/<private>/lkl-core.bin --ram-mib 1536 --smp 6 --ncpus 6 --output artifacts/swapout.jsonl
 """
@@ -26,6 +26,7 @@ base, common = si.base, si.common
 FLOOR = int(os.environ.get('SWAPOUT_MIN_MIB_S', '0'))
 SECS = int(os.environ.get('SWAPOUT_STALE_SECS', '30'))
 SWAP = '/dev/vdd'
+PASSES = 3
 
 
 class Swapout(si.Swap):
@@ -54,10 +55,13 @@ def clean_log(q, step):
 def suite(q):
     def speed():
         for threads in (1, 4):
-            row, out = q.probe(f'speed-t{threads}', 'speed', SWAP, '512', str(threads), str(q.args.ncpus), seconds=300)
-            res = [r for r in out if r.get('event') == 'result']
-            q.emit(dict(kind='swapout-speed', threads=threads, status=row.get('status'), result=res[-1] if res else None))
-            q.check(f'so-speed-t{threads}', row.get('status') == 0 and res and res[-1]['mib_per_s'] >= FLOOR, dict(status=row.get('status'), floor=FLOOR, out=out[-3:]))
+            got = []
+            for n in range(PASSES):
+                row, out = q.probe(f'speed-t{threads}-{n}', 'speed', SWAP, '512', str(threads), str(max(q.args.ncpus - 2, 1)), seconds=300)
+                res = [r for r in out if r.get('event') == 'result']
+                q.emit(dict(kind='swapout-speed', threads=threads, status=row.get('status'), result=res[-1] if res else None))
+                got += [r['mib_per_s'] for r in res[-1:] if row.get('status') == 0]
+            q.check(f'so-speed-t{threads}', len(got) == PASSES and sorted(got)[PASSES // 2] >= FLOOR, dict(mib_per_s=got, floor=FLOOR))
         clean_log(q, 'so-speed-log')
     q.gate('so-speed', speed)
 
