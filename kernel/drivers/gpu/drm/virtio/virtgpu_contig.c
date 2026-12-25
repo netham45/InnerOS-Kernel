@@ -562,7 +562,7 @@ static unsigned long vacate_find(struct zone *zone, atomic_t *cursor, unsigned i
 	return best;
 }
 
-/* The free pages alloc_migration_target finds without reclaim. */
+/* The free pages lkl_move_target finds (mm/page_alloc.c): in the movable zone all of them. */
 static long vacate_room(void)
 {
 	long room = 0;
@@ -572,7 +572,8 @@ static long vacate_room(void)
 		struct zone *zone = &NODE_DATA(0)->node_zones[i];
 
 		if (populated_zone(zone))
-			room += max((long)zone_page_state(zone, NR_FREE_PAGES) - (long)min_wmark_pages(zone) - zone->lowmem_reserve[ZONE_MOVABLE], 0L);
+			room += max((long)zone_page_state(zone, NR_FREE_PAGES) -
+				    (i == ZONE_MOVABLE ? 0L : (long)min_wmark_pages(zone) + zone->lowmem_reserve[ZONE_MOVABLE]), 0L);
 	}
 	return room;
 }

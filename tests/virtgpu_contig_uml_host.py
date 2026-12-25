@@ -62,6 +62,11 @@ def main():
             put(src / name, text)
     text = (src / 'mm/page_alloc.c').read_text()
     # what __GFP_NORETRY means for it
+    move = re.search(r'\n/\*\n \* LKL: a page to move @src to.*?\n}\n', (ROOT / 'kernel/mm/page_alloc.c').read_text(), re.S).group(0)
+    text = re.sub(r'\n/\*\n \* LKL: a page to move @src to.*?\n}\n', '', text, flags=re.S)
+    before = '\n/*\n * [start, end) must belong to a single zone.\n'
+    assert text.count(before) == 1
+    text = text.replace(before, move + before)
     for part in (r'\nint __alloc_contig_migrate_range\(.*?\n}\n', r'\nint alloc_contig_range_noprof\(.*?\n}\n'):
         ours = re.findall(part, (ROOT / 'kernel/mm/page_alloc.c').read_text(), re.S)
         assert len(ours) == 1, part

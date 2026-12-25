@@ -180,6 +180,9 @@ struct scan_control {
 	/* LKL: active folios stay active (lkl_reclaim_pages) */
 	unsigned int inactive_only:1;
 
+	/* LKL: no more than is asked for, over all groups together: a game's thread does the work while its buffer waits */
+	unsigned int exact:1;
+
 	/* LKL: a small program's folios may go, too: the alternative is to kill a program */
 	unsigned int any_folio:1;
 
@@ -5868,7 +5871,9 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	 * dropped to zero at the first pass.
 	 */
 	proportional_reclaim = (!cgroup_reclaim(sc) && !current_is_kswapd() &&
-				sc->priority == DEF_PRIORITY);
+				sc->priority == DEF_PRIORITY && !sc->exact);
+	if (sc->exact)
+		nr_to_reclaim -= min(nr_to_reclaim, sc->nr_reclaimed);
 
 	blk_start_plug(&plug);
 	while (nr[LRU_INACTIVE_ANON] || nr[LRU_ACTIVE_FILE] ||
@@ -5890,6 +5895,8 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 
 		if (nr_reclaimed < nr_to_reclaim || proportional_reclaim)
 			continue;
+		if (sc->exact)
+			break;
 
 		/*
 		 * For kswapd and memcg, reclaim at least the number of pages
@@ -7572,6 +7579,7 @@ unsigned long lkl_reclaim_pages(unsigned long nr)
 		.reclaim_idx = MAX_NR_ZONES - 1,
 		.priority = DEF_PRIORITY,
 		.inactive_only = 1,
+		.exact = 1,
 	};
 	pg_data_t *pgdat = NODE_DATA(numa_node_id());
 	unsigned int flags = memalloc_noreclaim_save();

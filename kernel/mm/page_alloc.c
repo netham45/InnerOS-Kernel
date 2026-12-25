@@ -55,6 +55,7 @@
 #include <linux/delayacct.h>
 #include <linux/cacheinfo.h>
 #include <linux/pgalloc_tag.h>
+#include <linux/sizes.h>
 #include <asm/div64.h>
 #include <asm/cpu_acct.h>
 #include "internal.h"
@@ -6054,6 +6055,8 @@ static void setup_per_zone_lowmem_reserve(void)
 	calculate_totalreserve_pages();
 }
 
+#define LKL_MOVE_PAGES	(SZ_32M >> PAGE_SHIFT)	/* what lkl_move_target has to itself */
+
 static void __setup_per_zone_wmarks(void)
 {
 	unsigned long pages_min = min_free_kbytes >> (PAGE_SHIFT - 10);
@@ -6087,6 +6090,8 @@ static void __setup_per_zone_wmarks(void)
 
 			min_pages = zone_managed_pages(zone) / 1024;
 			min_pages = clamp(min_pages, SWAP_CLUSTER_MAX, 128UL);
+			if (zone_idx(zone) == ZONE_MOVABLE)
+				min_pages += min_t(unsigned long, LKL_MOVE_PAGES, zone_managed_pages(zone) / 64);
 			zone->_watermark[WMARK_MIN] = min_pages;
 		} else {
 			/*
@@ -6446,6 +6451,33 @@ static void alloc_contig_dump_pages(struct list_head *page_list)
 }
 
 /*
+ * LKL: a page to move @src to, for a place that is emptied for the GPU.  Below the movable zone's low mark (LKL_MOVE_PAGES) only these moves take pages: when memory is short
+ * every page that is freed is taken at once, and the threads that make room for a game's buffers would free memory for everybody else, over and over.  Reclaim comes last.
+ */
+static struct folio *lkl_move_target(struct folio *src, unsigned long private)
+{
+	struct zone *zone = &page_zone(&src->page)->zone_pgdat->node_zones[ZONE_MOVABLE];
+	const gfp_t gfp = GFP_HIGHUSER_MOVABLE & ~__GFP_RECLAIM;
+	struct migration_target_control *mtc = (struct migration_target_control *)private, now = *mtc;
+	struct folio *dst;
+
+	now.gfp_mask = (now.gfp_mask & ~(__GFP_DIRECT_RECLAIM | __GFP_RETRY_MAYFAIL)) | __GFP_NOWARN;
+	dst = alloc_migration_target(src, (unsigned long)&now);
+	if (!dst && !folio_test_large(src) && populated_zone(zone)) {
+		const unsigned int cma = current->flags & PF_MEMALLOC_NOCMA ? 0 : ALLOC_CMA;
+		struct page *page = rmqueue(zone, zone, 0, gfp, ALLOC_NO_WATERMARKS | cma, MIGRATE_MOVABLE);
+
+		if (page) {
+			prep_new_page(page, 0, gfp, 0);
+			dst = page_folio(page);
+		}
+	}
+	if (!dst && mtc->gfp_mask & __GFP_DIRECT_RECLAIM)
+		dst = alloc_migration_target(src, private);
+	return dst;
+}
+
+/*
  * [start, end) must belong to a single zone.
  * @migratetype: using migratetype to filter the type of migration in
  *		trace_mm_alloc_contig_migrate_range_info.
@@ -6508,7 +6540,7 @@ int __alloc_contig_migrate_range(struct compact_control *cc,
 			}
 		}
 
-		ret = migrate_pages(&cc->migratepages, alloc_migration_target,
+		ret = migrate_pages(&cc->migratepages, lkl_move_target,
 			NULL, (unsigned long)&mtc, cc->mode == MIGRATE_SYNC ? MIGRATE_SYNC : MIGRATE_ASYNC, MR_CONTIG_RANGE, NULL);
 
 		if (trace_mm_alloc_contig_migrate_range_info_enabled() && !ret)
