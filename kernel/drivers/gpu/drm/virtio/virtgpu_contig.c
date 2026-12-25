@@ -27,6 +27,7 @@
 #include <linux/memblock.h>
 #include <linux/mm.h>
 #include <linux/mmzone.h>
+#include <linux/page_idle.h>
 #include <linux/pfn.h>
 #include <linux/sched/mm.h>
 #include <linux/sizes.h>
@@ -186,7 +187,25 @@ static void contig_linger(void)
 }
 
 /*
- * What emptying the pageblock at @pfn costs, in pages: free pages and clean page cache nobody maps or used lately cost nothing, the cache is dropped where it is;
+ * May this clean page cache, which nobody maps or read twice, be dropped?  Not what was read ahead and is still to be read, nor what was read since the last look at
+ * this place: a game that loads looks at all of memory several times a second, and its next read may want the page again.
+ */
+static bool vacate_done_with(struct page *page, struct folio *folio)
+{
+	if (!folio_test_referenced(folio))
+		return false;
+	if (folio_test_idle(folio))
+		return true;
+	if (folio_try_get(folio)) {	/* a free page must not get the mark */
+		if (page_folio(page) == folio && folio_test_lru(folio))
+			folio_set_idle(folio);
+		folio_put(folio);
+	}
+	return false;
+}
+
+/*
+ * What emptying the pageblock at @pfn costs, in pages: free pages and page cache nobody needs any more (vacate_done_with) cost nothing, the cache is dropped where it is;
  * the rest is copied elsewhere, pages in use by programs count more.  UINT_MAX: something in it does not move, or not before some I/O is done.  *@used: not all of it is free.  The
  * pages may change meanwhile: a guide only.
  */
@@ -214,7 +233,8 @@ static unsigned int vacate_cost(unsigned long pfn, bool *used)
 				return UINT_MAX;	/* it would have to be waited for */
 			if (folio_mapped(folio))
 				cost += 4 * n;
-			else if (__folio_test_movable(folio) || folio_test_swapbacked(folio) || folio_test_dirty(folio) || folio_test_active(folio))
+			else if (__folio_test_movable(folio) || folio_test_swapbacked(folio) || folio_test_dirty(folio) || folio_test_active(folio) ||
+				 !vacate_done_with(page, folio))
 				cost += n;		/* zram's compressed pages move too, though they are on no list */
 		}
 		pfn += n;
@@ -495,10 +515,10 @@ void virtio_gpu_contig_fini(void)
 #define VACATE_WINDOW	64	/* pageblocks looked at for the cheapest one: about a millisecond */
 
 /*
- * The cheapest pageblock of @zone to empty: of the next VACATE_WINDOW from *@cursor on, or of the first window that has one that costs no more than @cost.  0: none
- * in the whole zone.
+ * The cheapest pageblock of @zone to empty: of the next VACATE_WINDOW from *@cursor on, or of the first window that has one that costs no more than *@cost, which
+ * is then what it costs.  0: none in the whole zone.
  */
-static unsigned long vacate_find(struct zone *zone, atomic_t *cursor, unsigned int cost)
+static unsigned long vacate_find(struct zone *zone, atomic_t *cursor, unsigned int *cost)
 {
 	unsigned long start = pageblock_align(zone->zone_start_pfn), blocks, i, at, best = 0;
 	unsigned int least = UINT_MAX;
@@ -518,28 +538,33 @@ static unsigned long vacate_find(struct zone *zone, atomic_t *cursor, unsigned i
 			best = pfn;
 		}
 		if (!(i % VACATE_WINDOW)) {
-			if (best && least <= cost)
+			if (best && least <= *cost)
 				break;
 			cond_resched();
 		}
 	}
-	return least <= cost ? best : 0;
+	if (least > *cost)
+		return 0;
+	*cost = least;
+	return best;
 }
 
 /*
  * Empties one pageblock of zone @idx, the cheapest there is, if it costs no more than @cost, and hands it over as VGTT_VACATE_BLOCKS blocks of 2 MiB, not cleared.
- * Compaction gathers free pages and backs off after failures; this makes room out of page cache, at once, and nobody else can take it.
+ * Compaction gathers free pages and backs off after failures; this makes room out of page cache, at once, and nobody else can take it.  Cache is dropped only from a
+ * place where nobody needs any of it (cost 0); elsewhere it is copied, and mm's lists decide what goes, oldest first (lkl_reclaim_pages).
  */
 enum vgtt_vacated virtio_gpu_vacate(enum zone_type idx, unsigned int cost, struct page **blocks)
 {
 	static atomic_t cursor[MAX_NR_ZONES];
-	unsigned long pfn = vacate_find(&NODE_DATA(0)->node_zones[idx], &cursor[idx], cost);
+	unsigned long pfn = vacate_find(&NODE_DATA(0)->node_zones[idx], &cursor[idx], &cost);
+	gfp_t gfp = cost ? GFP_KERNEL & ~__GFP_DIRECT_RECLAIM : GFP_KERNEL;
 	unsigned int i;
 	int ret;
 
 	if (!pfn)
 		return VGTT_VACATE_NONE;
-	ret = lkl_alloc_pageblock(pfn, VGTT_VACATE_ORDER, GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
+	ret = lkl_alloc_pageblock(pfn, VGTT_VACATE_ORDER, gfp | __GFP_NORETRY | __GFP_NOWARN);
 	if (ret)
 		return ret == -ENOMEM ? VGTT_VACATE_NOMEM : VGTT_VACATE_BUSY;
 	for (i = 0; i < VGTT_VACATE_BLOCKS; i++)

@@ -176,6 +176,9 @@ struct scan_control {
 	/* Proactive reclaim invoked by userspace through memory.reclaim */
 	unsigned int proactive:1;
 
+	/* LKL: active folios stay active (lkl_reclaim_pages) */
+	unsigned int inactive_only:1;
+
 	/*
 	 * Cgroup memory below memory.low is protected as long as we
 	 * don't threaten to OOM. If any cgroup is reclaimed at
@@ -1609,8 +1612,9 @@ keep:
 }
 
 /*
- * LKL: page cache in use stays (upstream drops all that is clean): what programs map or read again (active) is copied by the caller, like any other page.  GPU buffers
- * empty thousands of blocks while a game loads: dropping the code that runs made every program wait for the disk, for as long as the disk took.
+ * LKL: page cache in use stays (upstream drops all that is clean): what programs map or read again (active), and what was read ahead and is still to be read (not
+ * referenced), is copied by the caller, like any other page.  GPU buffers empty thousands of blocks while a game loads: dropping the code that runs made every program
+ * wait for the disk, for as long as the disk took.
  */
 unsigned int reclaim_clean_pages_from_list(struct zone *zone,
 					   struct list_head *folio_list)
@@ -1628,7 +1632,7 @@ unsigned int reclaim_clean_pages_from_list(struct zone *zone,
 		if (!folio_test_hugetlb(folio) && folio_is_file_lru(folio) &&
 		    !folio_test_dirty(folio) && !__folio_test_movable(folio) &&
 		    !folio_test_unevictable(folio) && !folio_test_active(folio) &&
-		    !folio_mapped(folio)) {
+		    folio_test_referenced(folio) && !folio_mapped(folio)) {
 			list_move(&folio->lru, &clean_folios);
 		}
 	}
@@ -2240,6 +2244,8 @@ static unsigned long shrink_list(enum lru_list lru, unsigned long nr_to_scan,
 				 struct lruvec *lruvec, struct scan_control *sc)
 {
 	if (is_active_lru(lru)) {
+		if (sc->inactive_only)
+			return 0;
 		if (sc->may_deactivate & (1 << is_file_lru(lru)))
 			shrink_active_list(nr_to_scan, lruvec, sc, lru);
 		else
@@ -7435,8 +7441,9 @@ void wakeup_kswapd(struct zone *zone, gfp_t gfp_flags, int order,
 
 /*
  * LKL: room for a GPU buffer (drivers/gpu/drm/virtio/virtgpu_gtt.c), @nr pages and no more.  Whatever the swappiness, clean page cache that nobody maps or read
- * twice goes first, as long as a sixteenth of the lists has enough of it; only then are programs' pages swapped out.  Pages on their way to the disk count, and are
- * waited for: do_try_to_free_pages would swap out more and more until the first of them are written.
+ * twice goes first, as long as a sixteenth of the lists has enough of it; only then are programs' pages swapped out.  What was read twice, or thrown out and soon read
+ * back (workingset_refault made it active), is not made inactive for that: a small cache would lose what is in use to save pages nobody touches.  Pages on their way to
+ * the disk count, and are waited for: do_try_to_free_pages would swap out more and more until the first of them are written.
  */
 unsigned long lkl_reclaim_pages(unsigned long nr)
 {
@@ -7445,6 +7452,7 @@ unsigned long lkl_reclaim_pages(unsigned long nr)
 		.gfp_mask = GFP_HIGHUSER_MOVABLE,
 		.reclaim_idx = MAX_NR_ZONES - 1,
 		.priority = DEF_PRIORITY,
+		.inactive_only = 1,
 	};
 	pg_data_t *pgdat = NODE_DATA(numa_node_id());
 	unsigned int flags = memalloc_noreclaim_save();
@@ -7455,6 +7463,7 @@ unsigned long lkl_reclaim_pages(unsigned long nr)
 		shrink_node(pgdat, &sc);
 	if (sc.nr_reclaimed < nr) {
 		sc.may_writepage = sc.may_unmap = sc.may_swap = 1;
+		sc.inactive_only = 0;
 		before = node_page_state(pgdat, NR_WRITEBACK);
 		for (sc.priority = DEF_PRIORITY; sc.priority >= 0 && sc.nr_reclaimed + written < nr; sc.priority--) {
 			shrink_node(pgdat, &sc);

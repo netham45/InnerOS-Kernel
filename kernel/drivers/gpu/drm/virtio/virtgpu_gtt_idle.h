@@ -9,6 +9,7 @@
  * Linux's own lists do not say which pages are in use: they are only sorted when memory is short.  So a sample of 4096 pages spread over all memory is looked at every
  * 3 s: was it touched since the last time (page tables' accessed bits, read(), a new page)?  The share of untouched ones is the share of memory that is idle.
  * Page cache that was read once and is mapped nowhere is idle at once: a game streams gigabytes of files through it in the very seconds in which it takes its buffers.
+ * What was read ahead for it is in use until it is read.
  */
 #ifdef __KERNEL__
 #include <linux/errno.h>

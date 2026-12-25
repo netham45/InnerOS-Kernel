@@ -613,7 +613,7 @@ static bool vgtt_wait_returning(void)
 
 /*
  * A 2 MiB block for class @cls: its stock, what is free, for a window the games' stock, and for a game what games just freed.  Then, while @clock allows it, this
- * thread makes room in the movable zone: it empties the cheapest place (virtio_gpu_vacate: page cache is dropped, programs' pages move, also to the normal zone),
+ * thread makes room in the movable zone: it empties the cheapest place (virtio_gpu_vacate: page cache nobody needs is dropped, the rest moves, also to the normal zone),
  * else in the normal zone.  Only when there is nowhere to move pages Linux frees page cache or swaps programs out: free memory in pieces needs no more of it.  Last,
  * for a game, the screen areas nobody uses.
  * NULL: everything left is in use, or @clock is out.  Compound: the CPU mapping's fault path may take and drop references on any of its pages.

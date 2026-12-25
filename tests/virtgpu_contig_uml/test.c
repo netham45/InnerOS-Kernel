@@ -120,17 +120,20 @@ static void expire(void)
 }
 
 /*
- * Page cache of a disk's files, by turns: mapped by a program (its code), read again and again, read once.  Every place it lies in is emptied for GPU blocks: what is
- * in use is still there afterwards, without the disk, and what was read once is gone.  A thread of its own: it has the program's address space.
+ * Page cache of a disk's files, by turns: mapped by a program (its code), read again and again, read once, read ahead.  Every place it lies in is emptied for GPU
+ * blocks: what is in use or still to be read is there afterwards, without the disk, and what was read once is gone.  Then files that were just read once: a place of
+ * theirs is not given at the first look, only at the next.  A thread of its own: it has the program's address space.
  */
 #define FILE_PAGES	(64 * SLOT)
-#define FILE_USE(i)	((i) / 16 % 4)			/* 0 mapped, 1 read again, else read once; a page fault maps its neighbours in 64 KiB too */
+#define FILE_USE(i)	((i) / 16 % 4)			/* 0 mapped, 1 read again, 2 read once, 3 read ahead; a page fault maps its neighbours in 64 KiB too */
 
 static int file_cache_test(void *arg)
 {
 	struct mm_struct *mm = mm_alloc();
 	struct file *disk = bdev_file_open_by_dev(MKDEV(RAMDISK_MAJOR, 0), BLK_OPEN_READ, NULL, NULL);
-	unsigned long at, i, emptied = 0, lost[3] = { }, unmapped = 0;
+	unsigned long at, i, r, emptied = 0, lost[4] = { }, unmapped = 0, there[2] = { };
+	struct page *blocks[VGTT_VACATE_BLOCKS];
+	enum vgtt_vacated look[2];
 	struct address_space *mapping;
 	struct folio *folio;
 
@@ -147,6 +150,7 @@ static int file_cache_test(void *arg)
 		CHECK(!IS_ERR(folio), "read");
 		if (IS_ERR(folio))
 			goto unuse;
+		folio_clear_referenced(folio);		/* read_mapping_folio read it: as read ahead, nobody has */
 		folio_put(folio);
 	}
 	lru_add_drain_all();
@@ -155,10 +159,11 @@ static int file_cache_test(void *arg)
 			mmap_read_lock(mm);
 			CHECK(!fixup_user_fault(mm, at + i * PAGE_SIZE, 0, NULL), "fault");
 			mmap_read_unlock(mm);
-		} else if (FILE_USE(i) == 1) {
+		} else if (FILE_USE(i) < 3) {
 			folio = filemap_get_folio(mapping, i);
 			folio_mark_accessed(folio);
-			folio_mark_accessed(folio);
+			if (FILE_USE(i) == 1)
+				folio_mark_accessed(folio);
 			folio_put(folio);
 		}
 	}
@@ -182,19 +187,42 @@ static int file_cache_test(void *arg)
 	for (i = 0; i < FILE_PAGES; i++) {
 		folio = filemap_get_folio(mapping, i);
 		if (IS_ERR(folio)) {
-			lost[min(FILE_USE(i), 2UL)]++;
+			lost[FILE_USE(i)]++;
 			continue;
 		}
 		unmapped += FILE_USE(i) == 0 && !folio_mapped(folio);
 		folio_put(folio);
 	}
-	pr_emerg("%lu places of page cache emptied: dropped %lu of %lu mapped pages, %lu of %lu read again, %lu of %lu read once\n", emptied, lost[0], FILE_PAGES / 4,
-		 lost[1], FILE_PAGES / 4, lost[2], FILE_PAGES / 2);
+	pr_emerg("%lu places of page cache emptied: of %lu pages each it dropped %lu mapped, %lu read again, %lu read once, %lu read ahead\n", emptied, FILE_PAGES / 4,
+		 lost[0], lost[1], lost[2], lost[3]);
 	CHECK(emptied >= FILE_PAGES / pageblock_nr_pages / 2, "%lu", emptied);
 	CHECK(!lost[0] && !unmapped, "code in use went back to the disk: %lu, %lu unmapped", lost[0], unmapped);
 	CHECK(!lost[1], "%lu", lost[1]);
-	CHECK(lost[2] > FILE_PAGES / 4, "cache nobody uses was copied instead: %lu", lost[2]);
+	CHECK(lost[2] > FILE_PAGES / 8, "cache nobody uses was copied instead: %lu", lost[2]);
+	CHECK(!lost[3], "%lu pages went back to the disk before they were read", lost[3]);
 	vm_munmap(at, FILE_PAGES * PAGE_SIZE);
+
+	/* in places of its own */
+	invalidate_mapping_pages(mapping, 0, -1);
+	shmem_truncate_range(file_inode(cache), 0, -1);
+	lru_add_drain_all();
+	for (i = 0; i < FILE_PAGES; i++) {
+		folio = read_mapping_folio(mapping, i, NULL);
+		CHECK(!IS_ERR(folio), "read");
+		if (IS_ERR(folio))
+			goto unuse;
+		folio_put(folio);
+	}
+	lru_add_drain_all();
+	for (r = 0; r < 2; r++) {
+		look[r] = virtio_gpu_vacate(ZONE_MOVABLE, 0, blocks);
+		for (i = 0; look[r] == VGTT_VACATED && i < VGTT_VACATE_BLOCKS; i++)
+			__free_pages(blocks[i], VGTT_VACATE_ORDER);
+		there[r] = mapping->nrpages;
+	}
+	pr_emerg("files just read: %lu of %lu pages there after the first look, %lu after the second\n", there[0], FILE_PAGES, there[1]);
+	CHECK(look[0] == VGTT_VACATE_NONE && there[0] == FILE_PAGES, "%d, %lu", look[0], there[0]);
+	CHECK(look[1] == VGTT_VACATED && there[1] < FILE_PAGES && there[1] >= FILE_PAGES - pageblock_nr_pages, "%d, %lu", look[1], there[1]);
 unuse:
 	kthread_unuse_mm(mm);
 	invalidate_mapping_pages(mapping, 0, -1);

@@ -6493,8 +6493,9 @@ int __alloc_contig_migrate_range(struct compact_control *cc,
 			break;
 		}
 
-		nr_reclaimed = reclaim_clean_pages_from_list(cc->zone,
-							&cc->migratepages);
+		/* LKL: a caller that must not reclaim has page cache copied too */
+		nr_reclaimed = cc->gfp_mask & __GFP_DIRECT_RECLAIM ?
+			reclaim_clean_pages_from_list(cc->zone, &cc->migratepages) : 0;
 		cc->nr_migratepages -= nr_reclaimed;
 
 		if (trace_mm_alloc_contig_migrate_range_info_enabled()) {

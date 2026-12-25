@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FILES = {'virtgpu_contig.c': 'kernel/drivers/gpu/drm/virtio/virtgpu_contig.c', 'virtgpu_contig.h': 'kernel/drivers/gpu/drm/virtio/virtgpu_contig.h',
          'test.c': 'tests/virtgpu_contig_uml/test.c'}
 CONFIG = ['CONFIG_64BIT=y', 'CONFIG_PRINTK=y', 'CONFIG_TTY=y', 'CONFIG_STDERR_CONSOLE=y', 'CONFIG_NULL_CHAN=y', 'CONFIG_BLOCK=y', 'CONFIG_SHMEM=y', 'CONFIG_TMPFS=y',
-          'CONFIG_BLK_DEV=y', 'CONFIG_BLK_DEV_RAM=y', 'CONFIG_BLK_DEV_RAM_COUNT=1', 'CONFIG_BLK_DEV_RAM_SIZE=262144', 'CONFIG_COMPACTION=y', 'CONFIG_MIGRATION=y', 'CONFIG_CMA=y', 'CONFIG_CMA_AREAS=16', 'CONFIG_DEBUG_LIST=y', 'CONFIG_DEBUG_VM=y', 'CONFIG_DEBUG_ATOMIC_SLEEP=y', 'CONFIG_DEBUG_KERNEL=y']
+          'CONFIG_BLK_DEV=y', 'CONFIG_BLK_DEV_RAM=y', 'CONFIG_BLK_DEV_RAM_COUNT=1', 'CONFIG_BLK_DEV_RAM_SIZE=262144', 'CONFIG_COMPACTION=y', 'CONFIG_MIGRATION=y', 'CONFIG_CMA=y', 'CONFIG_CMA_AREAS=16', 'CONFIG_IDLE_PAGE_TRACKING=y', 'CONFIG_PAGE_IDLE_FLAG=y', 'CONFIG_PROC_FS=y', 'CONFIG_SYSFS=y', 'CONFIG_DEBUG_LIST=y', 'CONFIG_DEBUG_VM=y', 'CONFIG_DEBUG_ATOMIC_SLEEP=y', 'CONFIG_DEBUG_KERNEL=y']
 
 
 def put(path, text):

@@ -157,8 +157,8 @@ static void idle_recount(void)
 		for (a = 0; a < VGTT_IDLE_GAME; a++)
 			if (folio_test_swapbacked(folio))
 				c.anon[a] += age > a;
-			else				/* read again (active) or mapped, and lately */
-				c.file_used[a] += age <= a && (folio_mapped(folio) || folio_test_active(folio));
+			else				/* read again (active), mapped, or read ahead and still to be read, and lately */
+				c.file_used[a] += age <= a && (folio_mapped(folio) || folio_test_active(folio) || !folio_test_referenced(folio));
 	}
 	for (a = 0; a < VGTT_IDLE_GAME; a++) {
 		c.anon[a] = (u64)c.anon[a] * span / VGTT_IDLE_SLOTS;
