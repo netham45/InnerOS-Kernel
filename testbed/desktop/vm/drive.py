@@ -391,8 +391,9 @@ def boot(disk, load=True):
                     '-L', f'module-native-protocol-unix socket={SERVER}/pulse auth-anonymous=1'], 'pulse.log')
     mesa = FRONTEND / 'mesa'
     # As on the console: one process shows the picture and serves the guest's GPU.
-    shutil.rmtree(FRONTEND / 'data', ignore_errors=True)       # the shader cache: the first login after an update has none
-    (FRONTEND / 'data').mkdir()
+    if load:                                                # the shader cache: the first login after an update has none, the next one keeps it
+        shutil.rmtree(FRONTEND / 'data', ignore_errors=True)
+        (FRONTEND / 'data').mkdir()
     (SERVER / 'session.conf').write_text(f'sock.dir={SERVER}\nresult.path={RUN}/session-result.json\n')
     (SERVER / 'pad').write_bytes(bytes(16))                 # no controller plugged in (bed/sony.c)
     layer = str(FRONTEND / 'layer/libtb_pool_layer.so')

@@ -175,6 +175,12 @@ def killed_session(disk):
     drive.RUN.mkdir()
     try:
         seen = up(disk, True)
+        # What KWin draws only now and then, once: the software driver compiles its shaders for up to 20 s and shows nothing meanwhile, which beside the
+        # game would count as the game's late frames. The next session has them from the cache, as the console does.
+        for act in (mode(CONFIG['small']), zoom_in, zoom_out, mode(CONFIG['display']), lambda: keys(META, W), lambda: keys(ESC)):
+            act()
+            time.sleep(1.5)
+        wait_for('the compiled shaders', lambda: len(drive.stats) > 4 and all(r['gpu'] and waiting(r['gpu']) == 0 for r in drive.stats[-4:]), 90)
         freeze()
         kill()
         bad, seen['halt_s'] = stop()
