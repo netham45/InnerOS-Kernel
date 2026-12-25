@@ -294,10 +294,12 @@ static blk_status_t virtblk_setup_cmd(struct virtio_device *vdev,
 		type = VIRTIO_BLK_T_IN;
 		sector = blk_rq_pos(req);
 		/*
-		 * InnerOS overlay: the device serves these first.  The block layer gives a thread its priority class only if the thread has an I/O context, and few do.  Without
-		 * an I/O scheduler the thread that reads is the one that is here.
+		 * InnerOS overlay: the device serves a realtime thread's reads first, and last what nobody waits for yet.  The block layer gives a thread its priority class
+		 * only if the thread has an I/O context, and few do.  Without an I/O scheduler the thread that reads is the one that is here.
 		 */
-		if (in_task() && rt_or_dl_task_policy(current))
+		if (in_task() && current->reads_surroundings)
+			vbr->out_hdr.ioprio = cpu_to_virtio32(vdev, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0));
+		else if (in_task() && rt_or_dl_task_policy(current))
 			vbr->out_hdr.ioprio = cpu_to_virtio32(vdev, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_RT, 0));
 		break;
 	case REQ_OP_WRITE:

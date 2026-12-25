@@ -917,6 +917,7 @@ static void swap_bring_back(struct vm_fault *vmf, swp_entry_t target, struct mem
 	if (in_ram && !swap_disk_neighbours(target, chunk))
 		return;
 	seen[n++] = in_ram ? chunk[0] : round_down(swp_offset(target), SWAP_DISK_CHUNK);
+	current->reads_surroundings = 1;
 	blk_start_plug(&plug);
 	for (d = 1; d <= SWAP_BACK_SPAN && n <= SWAP_BACK_BLOCKS; d = d > 0 ? -d : -d + 1) {
 		const unsigned long addr = (vmf->address & PAGE_MASK) + d * PAGE_SIZE;
@@ -968,6 +969,7 @@ static void swap_bring_back(struct vm_fault *vmf, swp_entry_t target, struct mem
 		}
 	}
 	blk_finish_plug(&plug);
+	current->reads_surroundings = 0;
 	if (n > 1)
 		lru_add_drain();
 }

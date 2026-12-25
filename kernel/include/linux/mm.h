@@ -1648,7 +1648,7 @@ static inline int folio_nid(const struct folio *folio)
 
 /*
  * LKL: when reclaim last cleared a page's accessed bits and found it used, or the page was moved: the low bits of jiffies, in the unused middle of the flags word.  A second
- * look says something only once the program had time to use the page again (mm/vmscan.c).  A new page may still have an old page's time: that delays its first look at most.
+ * look says something only once the program had time to use the page again (mm/vmscan.c lkl_folio_stays()).  A new page may still have an old page's time: it stays longer.
  */
 #ifdef CONFIG_64BIT
 #define FOLIO_LOOKED_WIDTH	20

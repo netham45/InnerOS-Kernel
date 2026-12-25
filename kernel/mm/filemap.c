@@ -3167,6 +3167,7 @@ static void filemap_bring_back(struct file *file, struct address_space *mapping,
 	struct blk_plug plug;
 	long d;
 
+	current->reads_surroundings = 1;
 	blk_start_plug(&plug);
 	for (d = block; d <= SWAP_BACK_SPAN && n < SWAP_BACK_BLOCKS; d = d > 0 ? -d : -d + block) {
 		DEFINE_READAHEAD(ractl, file, &file->f_ra, mapping, at + d);
@@ -3179,6 +3180,7 @@ static void filemap_bring_back(struct file *file, struct address_space *mapping,
 		n++;
 	}
 	blk_finish_plug(&plug);
+	current->reads_surroundings = 0;
 }
 
 /*

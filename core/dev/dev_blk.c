@@ -126,6 +126,7 @@ struct blk_job {
     u64 ft_enq;                         /* TSC when the lease holder queued it (function timers) */
     u8 ft_dirty;                        /* a read that was skipped at least once because a write touching its sectors was incomplete (function timers: where the read's queue wait went) */
     u8 on_lane, miss;                   /* a read picked by a read lane; one that needs a host call */
+    u8 passed;                          /* a waiting short read: more urgent ones that came later and went ahead */
 };
 
 #define BLK_DIRTY_BUCKETS 1024u         /* 64 KiB buckets are a fast negative filter for read/write overlap */
@@ -143,7 +144,8 @@ struct blk_job {
 #define BLK_WRITE_TRIES 3u              /* host writes of data the guest was already told about, before it is given up */
 #define BLK_RETRY_MS 10u
 #define BLK_READ_MISS_MAX 8u            /* reads of a disk waiting for or in host calls; past it only reads the cache holds are picked */
-#define BLK_READ_MISS_RT 2u             /* ... and this many more for the guest's realtime threads */
+#define BLK_READ_MISS_RT 2u             /* ... and this many more for the guest's realtime threads, and this many fewer for what nobody waits for yet */
+#define BLK_READ_PASSES 16u             /* reads that may overtake one that nobody waited for when it came: somebody may by now */
 #define BLK_IDLE_MS 5000u               /* safety bound of an idle wait; every producer wakes a worker, so this is not a poll */
 
 struct swl;                             /* a swap disk's layout, dev_blk_swap.inc */
@@ -908,6 +910,30 @@ extern int dev_blk_file_test_no_cap;
 int dev_blk_test_no_layout;             /* host tests of the scheduler on a swap disk: its guest sectors stay the file's */
 #endif
 
+static u32
+blk_miss_max(const struct blk_job *j)
+{
+    return BLK_READ_MISS_MAX + dev_blk_urgency(j->io.prio) * BLK_READ_MISS_RT - BLK_READ_MISS_RT;
+}
+
+/* Under b->lock.  Short reads wait in the order of their urgency, and then of their arrival. */
+static void
+blk_small_read_queue(struct blk_queue *q, struct blk_job *job)
+{
+    const u32 urgency = dev_blk_urgency(job->io.prio);
+    struct blk_job **pp = &q->first;
+
+    while (*pp != NULL && (dev_blk_urgency((*pp)->io.prio) >= urgency || (*pp)->passed >= BLK_READ_PASSES))
+        pp = &(*pp)->next;
+    job->passed = 0;
+    job->next = *pp;
+    *pp = job;
+    if (job->next == NULL)
+        q->last = job;
+    for (struct blk_job *j = job->next; j != NULL; j = j->next)
+        j->passed += j->passed < BLK_READ_PASSES;
+}
+
 static struct blk_job *
 blk_pick_read(struct dev_blk *b, int urgent_only)
 {
@@ -931,9 +957,9 @@ blk_pick_read(struct dev_blk *b, int urgent_only)
                 continue;
             }
 #ifdef LKL_DEV_TEST
-            if (b->read_misses >= BLK_READ_MISS_MAX + (dev_blk_prio_rt(j->io.prio) ? BLK_READ_MISS_RT : 0) && !dev_blk_file_test_no_cap) {
+            if (b->read_misses >= blk_miss_max(j) && !dev_blk_file_test_no_cap) {
 #else
-            if (b->read_misses >= BLK_READ_MISS_MAX + (dev_blk_prio_rt(j->io.prio) ? BLK_READ_MISS_RT : 0)) {
+            if (b->read_misses >= blk_miss_max(j)) {
 #endif
                 if (!small || !blk_cached(b, j))
                     continue;           /* a read the cache holds need not wait behind reads that need the host */
@@ -2395,15 +2421,8 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
 #endif
     if (pending == &b->writes)
         job->write_prev = pending->last;
-    if (pending == &b->small_reads && dev_blk_prio_rt(job->io.prio)) {
-        struct blk_job **pp = &pending->first;  /* a realtime thread waits for it: ahead of all but the older ones of its kind */
-
-        while (*pp != NULL && dev_blk_prio_rt((*pp)->io.prio))
-            pp = &(*pp)->next;
-        job->next = *pp;
-        *pp = job;
-        if (job->next == NULL)
-            pending->last = job;
+    if (pending == &b->small_reads) {
+        blk_small_read_queue(pending, job);
     } else {
         if (pending->last != NULL)
             pending->last->next = job;

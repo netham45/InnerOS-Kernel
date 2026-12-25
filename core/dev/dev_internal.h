@@ -333,11 +333,14 @@ struct dev_blk_wext {
     u32 count;
 };
 
-/* A request of one of the guest's realtime threads (its virtio_blk.c says so for reads): Linux's IOPRIO_CLASS_RT. */
-static inline int
-dev_blk_prio_rt(u32 ioprio)
+/* How urgent a read is, by Linux's ioprio class (the guest's virtio_blk.c sets it): 2 = a realtime thread waits for it, 1 = the guest waits for it, 0 = nobody does yet: it
+ * was asked for along with one that somebody waits for. */
+static inline u32
+dev_blk_urgency(u32 ioprio)
 {
-    return ioprio >> 13 == 1u;
+    const u32 cls = ioprio >> 13;
+
+    return cls == 1u ? 2u : cls == 3u ? 0u : 1u;
 }
 
 struct dev_blk_req {

@@ -1010,6 +1010,8 @@ struct task_struct {
 	/* delay due to memory thrashing */
 	unsigned                        in_thrashing:1;
 #endif
+	/* InnerOS: what it reads now nobody waits for yet (mm/filemap.c, mm/swap_state.c); drivers/block/virtio_blk.c passes that on. */
+	unsigned			reads_surroundings:1;
 #ifdef CONFIG_PREEMPT_RT
 	struct netdev_xmit		net_xmit;
 #endif

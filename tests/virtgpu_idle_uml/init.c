@@ -292,7 +292,7 @@ static void choice(void)
 	end(other);
 }
 
-#define TICK 24l	/* MiB of a program that uses a page in 24 every 10 ms: UML needs 0.1 ms for each whose accessed bit was cleared */
+#define TICK 2l		/* MiB of a program that uses a page in 4 every 10 ms: UML needs 0.1 ms for each whose accessed bit was cleared */
 #define QUIET 2l	/* MiB of the realtime program */
 #define CROWD 700l	/* MiB of each of the two programs that push all others out */
 
@@ -319,14 +319,13 @@ static pid_t member(const char *group, long mib, void (*use)(uint64_t *m, long p
 
 static void tick(uint64_t *m, long pages)
 {
-	struct sched_param p = { .sched_priority = 5 };		/* it is about its memory, not about the one CPU; it is too large for the rule of quiet() */
 	struct rusage before, after;
 
-	CHECK(sched_setscheduler(0, SCHED_FIFO, &p) == 0, "SCHED_FIFO");
+	CHECK(nice(-20) == -20, "nice");	/* it is about its memory, not about the one CPU */
 	for (getrusage(RUSAGE_SELF, &before); ; usleep(10000)) {
 		double t = now();
 
-		for (long i = 0; i < pages; i += 24)
+		for (long i = 0; i < pages; i += 4)
 			sh->bad += m[i * 512] != (uint64_t)i;
 		if ((now() - t) * 1000 > sh->worst_ms)
 			sh->worst_ms = (now() - t) * 1000;

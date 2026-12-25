@@ -3767,7 +3767,8 @@ int main(void)
     t_striped_part_writers_and_short_read();
     t_read_lanes();
     t_read_lanes_plain_disk();
-    t_realtime_read_first();
+    t_urgent_read_first(0, 1);
+    t_urgent_read_first(3, 0);
     t_read_parents_never_run_write_pieces();
     t_call_areas_wait_not_fail();
 #ifdef WB_TESTS

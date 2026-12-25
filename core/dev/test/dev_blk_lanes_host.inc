@@ -104,8 +104,9 @@ static void t_read_lanes_plain_disk(void)
     end();
 }
 
-/* A realtime thread's page does not wait for the forty another program asked for first: it is read beside the eight that are in the host already. */
-static void t_realtime_read_first(void)
+/* A realtime thread's page does not wait for the forty another program asked for first: it is read beside the eight that are in the host already.  Nor does any thread's page
+ * for forty that nobody waits for yet, but those have their turn after BLK_READ_PASSES (16) others. */
+static void t_urgent_read_first(uint32_t first_class, uint32_t then_class)
 {
     enum { READS = 40, DISK = 32 << 20 };
     struct drv d;
@@ -121,12 +122,13 @@ static void t_realtime_read_first(void)
     for (int i = 0; i < READS; i++) {
         page = arena_alloc(small);
         reads[i] = blk_submit_q(&d, 0, 0, (uint64_t)(i + 1) * 128, 1, &page, &small, 1);
+        reads[i].hdr->prio = first_class << 13;
     }
     drv_notify(&d, 0);
     usleep(5000);
     page = arena_alloc(small);
     rt = blk_submit_q(&d, 0, 0, (uint64_t)(READS + 1) * 128, 1, &page, &small, 1);
-    rt.hdr->prio = 1u << 13;
+    rt.hdr->prio = then_class << 13;
     drv_notify(&d, 0);
     until = now_ms() + 5000;
     while (*rt.status == 0xaa && now_ms() < until)

@@ -1127,13 +1127,6 @@ file_slice(const struct dev_iovec *src, int cnt, u64 skip, u64 n, struct dev_iov
     return m;
 }
 
-/* The gate's urgency of a read the guest waits for. */
-static int
-file_read_urgency(const struct dev_blk_req *r)
-{
-    return dev_blk_prio_rt(r->prio) ? 2 : 1;
-}
-
 /* One gated host read of `n` bytes at `offset` of the part into the slice [skip, skip + n) of the request.  Not inlined, like file_read_run: each has a vector of 4 KiB,
  * and only one of them may be on the worker's stack. */
 static __attribute__((noinline)) int
@@ -1147,7 +1140,7 @@ file_read_host(struct file_ctx *c, const struct dev_blk_req *r, u32 part, u64 n,
     t.buf = iov;
     t.count = file_slice(r->buf, r->count, skip, n, iov);
     t.buf_owned = 1;
-    blkc_read_begin(&k, &c->part[part], &c->gate_reads, offset, (u32)((offset + n - 1) / FILE_BLOCK_BYTES - offset / FILE_BLOCK_BYTES + 1), file_read_urgency(r));
+    blkc_read_begin(&k, &c->part[part], &c->gate_reads, offset, (u32)((offset + n - 1) / FILE_BLOCK_BYTES - offset / FILE_BLOCK_BYTES + 1), (int)dev_blk_urgency(r->prio));
     error = file_xfer(c, &t, part, n, offset, flags, NULL, &k);
     blkc_end(&k);
     return error;
@@ -1176,10 +1169,10 @@ file_read_run(struct file_ctx *c, const struct dev_blk_req *r, u32 part, u64 lef
             break;
         if (!boosted) {                 /* a read-back of this block must not wait behind other urgent reads */
             boosted = 1;
-            if (s->hurry < file_read_urgency(r))
-                s->hurry = (u8)file_read_urgency(r);
+            if (s->hurry < dev_blk_urgency(r->prio))
+                s->hurry = (u8)dev_blk_urgency(r->prio);
             lkl_host_hlock_unlock(blkc.lock);
-            blkc_boost(&c->part[part], blk, file_read_urgency(r));
+            blkc_boost(&c->part[part], blk, (int)dev_blk_urgency(r->prio));
             lkl_host_hlock_lock(blkc.lock);
             continue;
         }
@@ -1235,7 +1228,7 @@ file_read_run(struct file_ctx *c, const struct dev_blk_req *r, u32 part, u64 lef
         iov[t.count].iov_base = tail->data;
         iov[t.count++].iov_len = (unsigned long)(to - stop);
     }
-    blkc_read_begin(&k, &c->part[part], &c->gate_reads, bs, (u32)((to - 1) / FILE_BLOCK_BYTES - blk + 1), file_read_urgency(r));
+    blkc_read_begin(&k, &c->part[part], &c->gate_reads, bs, (u32)((to - 1) / FILE_BLOCK_BYTES - blk + 1), (int)dev_blk_urgency(r->prio));
     error = file_xfer(c, &t, part, to - bs, bs, flags, NULL, &k);      /* no FX_EOF_OK: a host file shorter than the geometry is an error here, never zeros */
     blkc_end(&k);
     for (u32 i = 0; i < 2; i++) {
