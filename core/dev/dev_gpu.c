@@ -4248,7 +4248,8 @@ do_blob_create(struct gpu_dev *g, struct gpu_job *j)
         report = (cmd.blob_flags & VGPU_BLOB_FLAG_LKL_REPORT_ID) != 0;
         cmd.blob_flags &= ~VGPU_BLOB_FLAG_LKL_REPORT_ID;
     }
-    if (cmd.size == 0 || cmd.size > GPU_BLOB_MAX ||
+    /* a blob over the guest's pages is as big as those pages: the driver offers games allocations of up to 4 GiB */
+    if (cmd.size == 0 || (cmd.nr_entries == 0 && cmd.size > GPU_BLOB_MAX) ||
         (cmd.blob_flags & ~(VGPU_BLOB_FLAG_MAPPABLE | VGPU_BLOB_FLAG_SHAREABLE | VGPU_BLOB_FLAG_CROSS_DEVICE)) != 0) {
         GST_ADD(g, malformed, 1);
         GPU_BLOB_LOG("ps5: gpu blob refused (malformed) ctx=%u res=%u mem=%u fl=%x size=%llx nr=%u\n", j->hdr.ctx_id, cmd.resource_id, cmd.blob_mem, cmd.blob_flags,
