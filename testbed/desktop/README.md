@@ -10,7 +10,8 @@ Each REV is a commit or tag of `~/ps5_wayland`, `~/lkl-freebsd`, `~/inneros/inne
 repo's HEAD. Uncommitted changes are not in it. The launcher isn't tested: its commit only goes into the result, and publishing needs it.
 
 - The run takes about 10 minutes, building a new version before it 3 to 10 more. What was built is used again.
-- It builds under the lock `/root/lanes/build.lock` on kvmhost, in a VM of its own (4 GiB, once 8 are free), and holds `desk.lock` only for the run, which needs 20 GiB there. It waits for all of them.
+- It builds the core in one of kvmhost's three build places (`build-place.sh`: 2 GiB and 4 CPUs each, once 6 GiB are free), everything else in one build VM (4 GiB, once 8 are free, `build-vm.lock`), and holds `desk.lock` only for the run, which needs 20 GiB there. It waits for all of them.
+- Any other build on kvmhost goes through the same places: `ssh kvmhost /root/lanes/build make -j4 ...`.
 - At the end it writes `testbed/artifacts/desktop/release-check-LABEL.json`, or the file `--result` names.
 - Only once, on a kvmhost that has no Bazzite disk yet: `testbed/desktop/check.py image` (about 35 minutes).
 

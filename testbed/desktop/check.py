@@ -7,7 +7,7 @@
     testbed/desktop/check.py judge testbed/artifacts/desktop/RUN      # judges saved evidence again
 
 REV is a commit or tag (default: HEAD) of ~/ps5_wayland, ~/lkl-freebsd, ~/inneros/inneros-usbipd and ~/inneros/InnerOS-Launcher. The run itself is
-vm/run.py. It builds under the lock /root/lanes/build.lock and runs under desk.lock. What runs, all of it the real thing unless said:
+vm/run.py. It builds in one of three places (build-place.sh) and runs under /root/lanes/desk.lock. What runs, all of it the real thing unless said:
 Bazzite with KWin, Plasma and Steam, installed by the InnerOS installer -> the guest's Mesa -> our guest kernel (SMP) -> our core ->
 gpud with our virglrenderer patches -> Zink with our Mesa patches -> a Vulkan layer with RADV's own code for freed buffers -> lavapipe.
 gpud runs inside our compositor, built as for the PS5, and the pictures are what that compositor puts out, the pointer included.
@@ -44,10 +44,10 @@ HOST = 'kvmhost'
 STORE = '/root/dgate'                       # on kvmhost: the installed Bazzite disk, the FreeBSD base, built pieces
 TB = '/home/builder/tb'                     # in the VM
 SLOT = int(os.environ.get('TB_SLOT') or 2)  # kvm-kmod.py's VM slot
-BUILD_SLOT, BUILD_VM_MIB, BUILD_ROOM_MIB, BUILD_CPUS, VM_CPUS = 6, 4096, 8192, 4, 6
+BUILD_SLOT, BUILD_VM_MIB, BUILD_ROOM_MIB, BUILD_CPUS, VM_CPUS = 4, 4096, 8192, 4, 6
 GUEST_MIB, HOST_MIB = int(os.environ.get('TB_GUEST_MIB') or 10240), 736     # the guest's memory as on the console, GPU memory included; the host's own GPU memory
 VM_MIB = GUEST_MIB + 2560
-OTHER_LIMIT = 'systemd-run --scope -q -p MemoryMax=2G'
+OTHER_LIMIT = 'systemd-run --scope -q --slice=build.slice -p MemoryMax=2G -p CPUQuota=400%'
 SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
             '-o', 'LogLevel=ERROR', '-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=8']
 VM_KEY = str(resolve_ssh_key(ROOT))
@@ -199,33 +199,45 @@ def prepare(core_rev, frontend_rev, usbipd_rev):
     pieces = (core, mesa, frontend, usbipd)
     if all(map(have, pieces)):
         return pieces
-    lock, slot = lane('build'), SLOT
+    held, slot = [], SLOT
     try:
-        room(BUILD_ROOM_MIB)                                # a session's swap disk may still be growing
-        use_slot(BUILD_SLOT)
-        build_pieces(core_rev, frontend_rev, usbipd_rev, options, pieces, [n for n in pieces if not have(n)])      # someone else may have built them meanwhile
+        if not have(core):
+            held.append(hold(f'the build of {core}', f'mkdir -p {STORE}/src && flock {STORE}/src/{core}.lock'))
+            if not have(core):                              # someone else may have built it meanwhile
+                place = hold('a build place', f'bash -c {shlex.quote((HERE / "build-place.sh").read_text())} build-place')
+                try:
+                    log(f'building the core {core_rev[:12]}')
+                    core_blob(core_rev, core, options)
+                finally:
+                    place.terminate()
+        # the rest is made in the build VM, by one check at a time
+        held.append(lane('build-vm'))
+        missing = [n for n in pieces if not have(n)]
+        if missing:
+            room(BUILD_ROOM_MIB)                            # a session's swap disk may still be growing
+            use_slot(BUILD_SLOT)
+            try:
+                build_pieces(usbipd_rev, frontend_rev, pieces, missing)
+            finally:
+                harness('reset', timeout=300)
+                use_slot(slot)
     finally:
-        harness('reset', timeout=300)
-        use_slot(slot)
-        lock.terminate()
+        for lock in held:
+            lock.terminate()
     return pieces
 
 
-def build_pieces(core_rev, frontend_rev, usbipd_rev, options, pieces, missing):
+def build_pieces(usbipd_rev, frontend_rev, pieces, missing):
     core, mesa, frontend, usbipd = pieces
-    if core in missing:
-        log(f'building the core {core_rev[:12]}')
-        core_blob(core_rev, core, options)
-    if missing:
-        vm_up(BUILD_VM_MIB, BUILD_CPUS, disks=False)
-        kvm(f'renice -n 10 -g $(ps -o pgid= -p $(cat /root/klkl/slot{SLOT}/qemu.pid)) >/dev/null; renice -n 10 -p $(cat /root/klkl/slot{SLOT}/qemu.pid) >/dev/null', check=False)
-        load([n for n in pieces if n not in missing])
-        build(core, mesa, frontend, frontend_rev, missing)
-        if usbipd in missing:
-            stage_sources(USBIPD, usbipd_rev, f'{STORE}/src/{usbipd}')
-            kvm(f'tar -C {STORE}/src -cf - {usbipd} | {HOST_TO_VM} root@127.0.0.1 "tar -C {TB} -xf - && cd {TB}/{usbipd} && gmake freebsd && cp build/freebsd/usbipd tests/usbip.py ." && '
-                f'{HOST_TO_VM} root@127.0.0.1 tar -C {TB} -cf - {usbipd} > {STORE}/pieces/{usbipd}.new && mv {STORE}/pieces/{usbipd}.new {STORE}/pieces/{usbipd}.tar '
-                f'&& rm -rf {STORE}/src/{usbipd}')
+    vm_up(BUILD_VM_MIB, BUILD_CPUS, disks=False)
+    kvm(f'renice -n 10 -g $(ps -o pgid= -p $(cat /root/klkl/slot{SLOT}/qemu.pid)) >/dev/null; renice -n 10 -p $(cat /root/klkl/slot{SLOT}/qemu.pid) >/dev/null', check=False)
+    load([n for n in pieces if n not in missing])
+    build(core, mesa, frontend, frontend_rev, missing)
+    if usbipd in missing:
+        stage_sources(USBIPD, usbipd_rev, f'{STORE}/src/{usbipd}')
+        kvm(f'tar -C {STORE}/src -cf - {usbipd} | {HOST_TO_VM} root@127.0.0.1 "tar -C {TB} -xf - && cd {TB}/{usbipd} && gmake freebsd && cp build/freebsd/usbipd tests/usbip.py ." && '
+            f'{HOST_TO_VM} root@127.0.0.1 tar -C {TB} -cf - {usbipd} > {STORE}/pieces/{usbipd}.new && mv {STORE}/pieces/{usbipd}.new {STORE}/pieces/{usbipd}.tar '
+            f'&& rm -rf {STORE}/src/{usbipd}')
 
 
 def load(pieces):
@@ -341,22 +353,27 @@ def room(mib):
 
 def lane(name):
     """Holds /root/lanes/NAME.lock on kvmhost until the returned process ends."""
-    holder = subprocess.Popen(['ssh', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', HOST, f"flock /root/lanes/{name}.lock sh -c 'echo got; cat > /dev/null'"],
+    return hold(f'the lock {name}', f'flock /root/lanes/{name}.lock')
+
+
+def hold(what, command):
+    """Runs `command COMMAND...` on kvmhost, which holds something for as long as its command runs: until the returned process ends."""
+    holder = subprocess.Popen(['ssh', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', HOST, f"{command} sh -c 'echo got; cat > /dev/null'"],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    note = threading.Timer(3, log, (f'waiting for the lock {name} on {HOST}',))
+    note = threading.Timer(3, log, (f'waiting for {what} on {HOST}',))
     note.start()
     got = holder.stdout.readline().strip()
     note.cancel()
     if got != 'got':
-        raise Broken(f'no lock {name} on {HOST}')
+        raise Broken(f'{what}: not on {HOST}')
     return holder
 
 
 def idle_cpus():
-    """How many of kvmhost's CPUs did nothing during three seconds."""
+    """How many of kvmhost's CPUs did nothing during three seconds, or only builds, which give way (build-place.sh)."""
     a, b = ([int(n) for n in line.split()[1:9]] for line in kvm("grep '^cpu ' /proc/stat; sleep 3; grep '^cpu ' /proc/stat").stdout.splitlines())
     spent = [y - x for x, y in zip(a, b)]
-    return (spent[3] + spent[4]) / sum(spent) * int(kvm('nproc').stdout)
+    return (spent[1] + spent[3] + spent[4]) / sum(spent) * int(kvm('nproc').stdout)
 
 
 def wait_for_cpus():
