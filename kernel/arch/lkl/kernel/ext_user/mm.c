@@ -59,6 +59,7 @@
 #include <asm/page.h>
 #include <asm/tlb.h>
 #include "ldt.h"
+#include "inval_ranges.h"
 
 /* Entry helpers share the CPU lease with entry.c. */
 int lkl_ext_user_begin_cpu_held(struct lkl_external_task *task);
@@ -125,9 +126,9 @@ struct lkl_ext_mm {
 	unsigned int projection_stage;
 #endif
 #ifdef CONFIG_LKL_SMP
-	unsigned int invalidations;	/* under projection_lock */
 	bool draining;
 	wait_queue_head_t invalidate_wait;
+	struct lkl_inval_ranges inval ____cacheline_aligned_in_smp;	/* changed under projection_lock */
 #endif
 	atomic64_t uaccess_generation ____cacheline_aligned_in_smp;
 #if defined(LKL_PROJ_AUDIT) && LKL_PROJ_AUDIT

@@ -27,6 +27,14 @@
       ]
     },
     {
+      "name": "ext_user_inval_host",
+      "command": [
+        "{python}",
+        "tests/ext_user_inval_host.py"
+      ],
+      "scope": "A page fault waits only for an invalidation of its own address"
+    },
+    {
       "name": "storage_host",
       "command": [
         "{python}",

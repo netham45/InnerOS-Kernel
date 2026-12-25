@@ -6277,6 +6277,25 @@ static void snapshot_refaults(struct mem_cgroup *target_memcg, pg_data_t *pgdat)
 }
 
 /*
+ * InnerOS: a thread that needs a page for a program and has sent some to the swap disk waits for those, not for more.  Each further priority would send twice as many, one
+ * after the other through a queue that is full already: 16 MiB at 200 MB/s in front of one page fault.  Written pages are at the end of the list, so the same priority frees
+ * them.  Returns true after a wait; *enough is then set if a program's page is there without reclaim.
+ */
+static bool wait_for_swap_out(struct scan_control *sc, bool *enough)
+{
+	pg_data_t *pgdat = NODE_DATA(numa_node_id());
+
+	if (cgroup_reclaim(sc) || sc->order || gfp_zone(sc->gfp_mask) != ZONE_MOVABLE || !(sc->gfp_mask & __GFP_FS))
+		return false;
+	/* It ends when 32 pages per waiting thread are written; without that many under way it would last until its timeout. */
+	if (node_page_state(pgdat, NR_WRITEBACK) < 2 * SWAP_CLUSTER_MAX * (atomic_read(&pgdat->nr_writeback_throttled) + 1))
+		return false;
+	reclaim_throttle(pgdat, VMSCAN_THROTTLE_WRITEBACK);
+	*enough = user_pages_above(WMARK_MIN);
+	return true;
+}
+
+/*
  * This is the main entry point to direct page reclaim.
  *
  * If a full scan of the inactive list fails to free enough memory then we
@@ -6295,6 +6314,8 @@ static void snapshot_refaults(struct mem_cgroup *target_memcg, pg_data_t *pgdat)
 static unsigned long do_try_to_free_pages(struct zonelist *zonelist,
 					  struct scan_control *sc)
 {
+	unsigned int waits = 16;
+	bool enough;
 	int initial_priority = sc->priority;
 	pg_data_t *last_pgdat;
 	struct zoneref *z;
@@ -6333,6 +6354,17 @@ retry:
 
 		if (sc->compaction_ready)
 			break;
+
+		if (waits && wait_for_swap_out(sc, &enough)) {
+			if (enough || fatal_signal_pending(current)) {
+				delayacct_freepages_end();
+				LKL_PF_RECLAIM_DONE();
+				return 1;
+			}
+			waits--;
+			sc->priority++;		/* the loop takes it down again */
+			continue;
+		}
 
 		/*
 		 * If we're getting trouble reclaiming, start doing

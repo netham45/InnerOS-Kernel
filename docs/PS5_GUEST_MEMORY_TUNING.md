@@ -53,7 +53,9 @@ again; the three stay available as `cmdline.extra` settings, and the `thrash_pro
 * docs/PS5_LOAD_ATTRIBUTION.md: with the console's host read cost modelled (the same 0.5-0.8 ms from 4 KiB to 256 KiB) a sequential `read()` runs 91 / 241 MB/s at 32 / 128 KiB, but the squeezed mapped case was not re-measured with that latency, so 32 stays the default; `PS5WL_READ_AHEAD_KB=N` (swap-disk guests) or `cmdline.extra` opts in.
 * `virtio_blk.read_ahead_kb=32` (module parameter, default 32; the overlay `kernel/drivers/block/virtio_blk.c` sets the disk's `bdi->ra_pages` after `device_add_disk`; 0 keeps the block
   layer's default; a write to `/sys/block/vdX/queue/read_ahead_kb` still overrides it).  The guest's mapped paks fault at random: each fault read 32 pages.  Needs a kernel build.
-* Nothing else: `vm.swappiness` (60), `vm.page-cluster` (3), `vm.watermark_scale_factor` (10), `zswap.max_pool_percent` (20), `zswap.shrinker_enabled` (N), `zswap.compressor` (zstd) stay at the kernel's values.
+* `vm.watermark_scale_factor` 100 and `vm.lowmem_reserve_ratio` 128 for the Normal zone (`kernel/mm/page_alloc.c`): kswapd starts 79 MiB before programs have to reclaim themselves, not 8, and 63 MiB
+  of the kernel's zone are kept from programs, not 247 (10 GiB guest, 7.9 GiB of it movable).  A distribution's own sysctl settings win.  Test: `tests/swap_reclaim_uml_host.py`.
+* Nothing else: `vm.swappiness` (60), `vm.page-cluster` (3; 4 with a swap disk of ours), `zswap.max_pool_percent` (20), `zswap.shrinker_enabled` (N), `zswap.compressor` (zstd) stay at the kernel's values.
   `sysctl.*` boot parameters do work in this 6.12 kernel (read back in a guest: page-cluster 3 -> 0, watermark_scale_factor 10 -> 100, pool 20 -> 40), so any of them can be set from `cmdline.extra` for a trial.
 
 ## Caveats

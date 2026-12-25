@@ -281,8 +281,8 @@ static int lkl_kernel_invalidate_start(struct mmu_notifier *notifier,
 	lkl_projection_lock(context, P_INVALIDATE_START);
 #ifdef CONFIG_LKL_SMP
 	if (!(range->flags & LKL_EXT_USER_RELAXED_INVALIDATION)) {
-		WRITE_ONCE(context->invalidations, context->invalidations + 1);
-		__atomic_add_fetch(&context->revoke_seq, 1, __ATOMIC_RELEASE);	/* release: the invalidations store above is visible to a reader that loads (acquire) this value */
+		lkl_inval_begin(&context->inval, range->start, range->end);
+		__atomic_add_fetch(&context->revoke_seq, 1, __ATOMIC_RELEASE);	/* release: the range is visible to a reader that loads (acquire) this value */
 	}
 #endif
 	lkl_kernel_flush_locked(context);
@@ -310,7 +310,7 @@ static void lkl_kernel_invalidate_end(struct mmu_notifier *notifier,
 {
 #ifdef CONFIG_LKL_SMP
 	struct lkl_ext_mm *context = range->mm->context.ext_user;
-	bool wake;
+	const bool strict = !(range->flags & LKL_EXT_USER_RELAXED_INVALIDATION);
 #endif
 
 	if (mmu_notifier_range_blockable(range)) {
@@ -353,15 +353,10 @@ static void lkl_kernel_invalidate_end(struct mmu_notifier *notifier,
 			min_t(unsigned long, range->end, LKL_EXT_USER_TASK_SIZE));
 		lkl_kernel_audit_installs_locked(context);
 #endif
-		if (!(range->flags & LKL_EXT_USER_RELAXED_INVALIDATION)) {
-			WRITE_ONCE(context->invalidations,
-				   context->invalidations - 1);
-			wake = !context->invalidations;
-		} else {
-			wake = false;
-		}
+		if (strict)
+			lkl_inval_end(&context->inval, range->start, range->end);
 		lkl_projection_unlock(context);
-		if (wake)
+		if (strict && wq_has_sleeper(&context->invalidate_wait))
 			wake_up_all(&context->invalidate_wait);
 #else
 		lkl_ext_user_flush_mm(range->mm, false);

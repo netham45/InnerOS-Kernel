@@ -722,9 +722,10 @@ static unsigned long lkl_kernel_prefault(struct vm_area_struct *vma,
 	    !(vma_is_anonymous(vma) || vma_is_shmem(vma)) || userfaultfd_armed(vma) ||
 	    vma_pages(vma) < LKL_PREFAULT_MIN_VMA_PAGES)
 		return 0;
-	/* Speculative allocation must never be what pushes the system into reclaim/OOM: only prefault while more than 1/64 of RAM is free and the task's memory
-	 * cgroups (every level) keep headroom for a window; a memcg charge failure inside handle_mm_fault would otherwise leave a pending memcg OOM behind. */
-	if (global_zone_page_state(NR_FREE_PAGES) < (totalram_pages() >> 6) || !lkl_kernel_prefault_memcg_ok())
+	/* Speculative allocation must never be what pushes the system into reclaim/OOM: only prefault while a program's page still comes from above the low watermark (the
+	 * free pages of the whole system include those kept for the kernel) and the task's memory cgroups (every level) keep headroom for a window; a memcg charge failure
+	 * inside handle_mm_fault would otherwise leave a pending memcg OOM behind. */
+	if (!user_pages_above(WMARK_LOW) || !lkl_kernel_prefault_memcg_ok())
 		return 0;
 	if (t->pf_last + 1 != page) {
 		t->pf_last = page;
@@ -954,6 +955,14 @@ static int __init lkl_faultaround_init(void)
 }
 late_initcall(lkl_faultaround_init);
 #ifdef CONFIG_LKL_SMP
+/* The 2 MiB block a leaf of a THP build would cover, else the page. */
+static bool lkl_kernel_block_invalidating(struct lkl_ext_mm *context, unsigned long address)
+{
+	const unsigned long mask = IS_ENABLED(CONFIG_LKL_EXT_USER_THP) ? PMD_MASK : PAGE_MASK;
+
+	return lkl_inval_overlaps(&context->inval, address & mask, (address & mask) + ~mask + 1);
+}
+
 /* The PTE sample holds page references, not projection_lock. The checked host
  * call compares revoke_seq while owning the same vmproj lock as every revoke.
  * -ESTALE asks the caller to use the original locked path after three races. */
@@ -974,7 +983,7 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 		u64 t_start = lkl_cpu_acct_tsc(), t_sample;
 		struct page *page = NULL;
 		unsigned int busy;
-		bool gate;
+		bool gate, block_busy;
 
 		target = lkl_kernel_projector_pin(context, task_tgid_nr(current));
 		if (!target || READ_ONCE(context->dying)) {
@@ -983,13 +992,20 @@ static int lkl_kernel_project_checked_page(struct mm_struct *mm,
 			return -ENODEV;
 		}
 		busy = lkl_busy_bucket(atomic_read(&target->busy));
-		/* Acquire pairs with the release increments (queue, START): a reader that sees START's value sees its `invalidations` store, loaded next.  The sample below is ordered after this load. */
+		/* Acquire pairs with the release increments (queue, START): a reader that sees START's value sees its range, looked up next.  The sample below is ordered after that. */
 		seq = __atomic_load_n(&context->revoke_seq, __ATOMIC_ACQUIRE);
-		if (READ_ONCE(context->invalidations)) {
+		block_busy = lkl_kernel_block_invalidating(context, address);
+		if (block_busy && lkl_inval_overlaps(&context->inval, address & PAGE_MASK, (address & PAGE_MASK) + PAGE_SIZE)) {
 			lkl_kernel_projector_unpin(target);
 			return -EBUSY;
 		}
 		error = lkl_kernel_sample(mm, address, flags, op, &page);
+		if (!error && block_busy && op->length > PAGE_SIZE) {
+			lkl_kernel_projector_unpin(target);
+			if (page)
+				put_page(page);
+			return -EBUSY;
+		}
 		t_sample = lkl_cpu_acct_tsc();
 		/* pending_count, revoke_all, then draining, in this order (smp_rmb between): the drain stores draining before it zeroes the count (N1) */
 		gate = READ_ONCE(context->pending_count) || READ_ONCE(context->revoke_all);
@@ -1137,11 +1153,21 @@ retry_after_split:
 		goto out;
 	}
 #ifdef CONFIG_LKL_SMP
-	if (context->invalidations) {
+	if (lkl_inval_overlaps(&context->inval, address & PAGE_MASK, (address & PAGE_MASK) + PAGE_SIZE)) {
 		error = -EBUSY;
 		goto out;
 	}
+	page = NULL;
 	error = lkl_kernel_sample(mm, address, flags, &op, &page);
+	if (!error && op.length > PAGE_SIZE && lkl_kernel_block_invalidating(context, address)) {
+		if (page)
+			put_page(page);
+		error = -EBUSY;
+		goto out;
+	}
+	/* The faulting page is what the task waits for: its neighbours can fault on their own. */
+	if (range_end > (address & PAGE_MASK) + PAGE_SIZE && lkl_inval_overlaps(&context->inval, address & PAGE_MASK, range_end))
+		range_end = 0;
 #else
 	error = lkl_kernel_sample(mm, address, write_fault, &op, &page);
 #endif
@@ -1232,10 +1258,10 @@ out:
 #ifdef CONFIG_LKL_SMP
 /* Only after dropping mmap_lock and projection_lock: END needs to finish
  * taking the caller's MM locks and drain its revocations before waking us. */
-static int lkl_kernel_wait_invalidation(struct lkl_ext_mm *context)
+static int lkl_kernel_wait_invalidation(struct lkl_ext_mm *context, unsigned long address)
 {
 	return wait_event_killable(context->invalidate_wait,
-		!READ_ONCE(context->invalidations) || READ_ONCE(context->dying));
+		!lkl_kernel_block_invalidating(context, address) || READ_ONCE(context->dying));
 }
 #endif
 
@@ -1257,7 +1283,7 @@ retry:
 	mmap_read_unlock(mm);
 #ifdef CONFIG_LKL_SMP
 	if (error == -EBUSY) {
-		error = lkl_kernel_wait_invalidation(mm->context.ext_user);
+		error = lkl_kernel_wait_invalidation(mm->context.ext_user, address);
 		if (!error)
 			goto retry;
 		return error;
@@ -1653,7 +1679,7 @@ projected:
 #if defined(LKL_PF) && LKL_PF
 		pf_leg = LKL_MEM_STAMP();
 #endif
-		error = lkl_kernel_wait_invalidation(mm->context.ext_user);
+		error = lkl_kernel_wait_invalidation(mm->context.ext_user, address);
 		LKL_MEM_LEG(LKL_PF_FAULT_INVALIDATE, pf_leg);
 		if (!error)
 			goto retry;

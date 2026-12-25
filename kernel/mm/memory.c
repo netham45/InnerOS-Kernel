@@ -3386,6 +3386,41 @@ vm_fault_t __vmf_anon_prepare(struct vm_fault *vmf)
 static bool wp_can_reuse_anon_folio(struct folio *folio,
 				    struct vm_area_struct *vma);
 
+/*
+ * InnerOS: a fault that needs a page when there is none reclaims it with no lock held, then starts over (VM_FAULT_RETRY, as for I/O).  Reclaim writes to the swap disk and
+ * waits for it.  Done under the VMA's lock, the next mprotect() or mmap() of that VMA (malloc growing an arena) waited for it with mmap_lock held for writing, and every
+ * other thread of the program behind that one.  The page tables are not touched yet.  It starts over as often as others took the page first: it waits for memory each time,
+ * without a lock.
+ */
+static vm_fault_t vmf_make_room(struct vm_fault *vmf)
+{
+	struct folio *folio;
+
+	if (likely(user_pages_above(WMARK_MIN)))
+		return 0;
+	if ((vmf->flags & (FAULT_FLAG_ALLOW_RETRY | FAULT_FLAG_RETRY_NOWAIT)) != FAULT_FLAG_ALLOW_RETRY || (current->flags & PF_MEMALLOC) ||
+	    tsk_is_oom_victim(current))
+		return 0;
+	/* A realtime task gets its page from below the watermark. */
+	if ((vmf->flags & FAULT_FLAG_TRIED) && rt_or_dl_task(current))
+		return 0;
+	release_fault_lock(vmf);
+	folio = folio_alloc(GFP_HIGHUSER_MOVABLE | __GFP_NOWARN, 0);
+	if (folio)
+		folio_put(folio);
+	return VM_FAULT_RETRY;
+}
+
+/* InnerOS: the same for shared memory (memfd, /dev/shm), whose pages are missing or swapped out like a program's own.  A file's fault lets go of the lock itself. */
+static vm_fault_t vmf_make_room_shmem(struct vm_fault *vmf)
+{
+	void *entry;
+
+	if (!vma_is_shmem(vmf->vma))
+		return 0;
+	entry = xa_load(&vmf->vma->vm_file->f_mapping->i_pages, vmf->pgoff);
+	return entry && !xa_is_value(entry) ? 0 : vmf_make_room(vmf);
+}
 
 /*
  * Handle the case of a page which we actually need to copy to a new page,
@@ -3422,6 +3457,8 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
 	if (vmf->page)
 		old_folio = page_folio(vmf->page);
 	ret = vmf_anon_prepare(vmf);
+	if (!ret)
+		ret = vmf_make_room(vmf);
 	if (unlikely(ret))
 		goto out;
 
@@ -4366,6 +4403,9 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	swapcache = folio;
 
 	if (!folio) {
+		ret = vmf_make_room(vmf);
+		if (ret)
+			goto out;
 		if (data_race(si->flags & SWP_SYNCHRONOUS_IO) &&
 		    __swap_count(entry) == 1) {
 			/* skip swapcache */
@@ -4894,6 +4934,8 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 
 	/* Allocate our own private page. */
 	ret = vmf_anon_prepare(vmf);
+	if (!ret)
+		ret = vmf_make_room(vmf);
 	if (ret)
 		return ret;
 	folio = alloc_anon_folio(vmf);
@@ -5410,6 +5452,8 @@ static vm_fault_t do_read_fault(struct vm_fault *vmf)
 	}
 
 	ret = vmf_can_call_fault(vmf);
+	if (!ret)
+		ret = vmf_make_room_shmem(vmf);
 	if (ret)
 		return ret;
 
@@ -5434,6 +5478,8 @@ static vm_fault_t do_cow_fault(struct vm_fault *vmf)
 	ret = vmf_can_call_fault(vmf);
 	if (!ret)
 		ret = vmf_anon_prepare(vmf);
+	if (!ret)
+		ret = vmf_make_room(vmf);
 	if (ret)
 		return ret;
 
@@ -5474,6 +5520,8 @@ static vm_fault_t do_shared_fault(struct vm_fault *vmf)
 	struct folio *folio;
 
 	ret = vmf_can_call_fault(vmf);
+	if (!ret)
+		ret = vmf_make_room_shmem(vmf);
 	if (ret)
 		return ret;
 

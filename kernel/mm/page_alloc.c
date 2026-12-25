@@ -234,7 +234,11 @@ static int sysctl_lowmem_reserve_ratio[MAX_NR_ZONES] = {
 #ifdef CONFIG_ZONE_DMA32
 	[ZONE_DMA32] = 256,
 #endif
-	[ZONE_NORMAL] = 32,
+	/*
+	 * InnerOS: of the zone the kernel's memory lives in, a 128th of the movable zone is kept from programs, not a 32nd.  A PC's guest has no movable zone and keeps
+	 * none; ours (three quarters of memory, for GPU buffers) kept 247 MiB idle while programs were swapped out.  Program pages there can be reclaimed like any other.
+	 */
+	[ZONE_NORMAL] = 128,
 #ifdef CONFIG_HIGHMEM
 	[ZONE_HIGHMEM] = 0,
 #endif
@@ -274,7 +278,11 @@ const char * const migratetype_names[MIGRATE_TYPES] = {
 int min_free_kbytes = 1024;
 int user_min_free_kbytes = -1;
 static int watermark_boost_factor __read_mostly = 15000;
-static int watermark_scale_factor = 10;
+/*
+ * InnerOS: kswapd starts with 1 % of a zone left before allocations have to reclaim themselves, not 0.1 %.  8 MiB were gone in 20 ms of a game loading, less than one round
+ * of swap writes takes, and from then on its threads swapped pages out themselves.  The memory comes out of what lowmem_reserve_ratio no longer keeps idle.
+ */
+static int watermark_scale_factor = 100;
 
 /* movable_zone is the "real" zone pages in ZONE_MOVABLE are taken from */
 int movable_zone;
@@ -3206,6 +3214,19 @@ bool zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
 {
 	return __zone_watermark_ok(z, order, mark, highest_zoneidx, alloc_flags,
 					zone_page_state(z, NR_FREE_PAGES));
+}
+
+/* InnerOS: would a page for a program come from above this watermark?  A hint (other CPUs allocate meanwhile).  Below WMARK_MIN the allocation has to reclaim first. */
+bool user_pages_above(enum zone_watermarks mark)
+{
+	const enum zone_type highest = gfp_zone(GFP_HIGHUSER_MOVABLE);
+	struct zoneref *z;
+	struct zone *zone;
+
+	for_each_zone_zonelist(zone, z, node_zonelist(numa_node_id(), GFP_HIGHUSER_MOVABLE), highest)
+		if (zone_watermark_ok(zone, 0, wmark_pages(zone, mark), highest, ALLOC_CMA))
+			return true;
+	return false;
 }
 
 static inline bool zone_watermark_fast(struct zone *z, unsigned int order,

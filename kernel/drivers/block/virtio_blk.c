@@ -1060,6 +1060,7 @@ static int init_vq(struct virtio_blk *vblk)
 	struct virtqueue **vqs;
 	unsigned short num_vqs;
 	unsigned short num_poll_vqs;
+	bool swap;
 	struct virtio_device *vdev = vblk->vdev;
 	struct irq_affinity desc = { 0, };
 
@@ -1074,14 +1075,21 @@ static int init_vq(struct virtio_blk *vblk)
 		return -EINVAL;
 	}
 
+	/*
+	 * InnerOS overlay: a swap disk has one queue for writes and reads on the others.  Reclaim fills every tag it can get with writes, which take their turn at the
+	 * disk's 200 MB/s; a page fault that shared the tags waited for as many of them before its read was even sent.  One queue of 64 writes of up to 128 KiB keeps the
+	 * disk busy and is 40 ms long; one per CPU held half a second of writes in front of a thread that had to reclaim a page itself.
+	 */
+	swap = virtio_has_feature(vdev, VIRTIO_BLK_F_INNEROS_SWAPMAP) && num_vqs > 1;
 	num_vqs = min_t(unsigned int,
-			min_not_zero(num_request_queues, nr_cpu_ids),
+			min_not_zero(num_request_queues, swap ? max(nr_cpu_ids, 2U) : nr_cpu_ids),
 			num_vqs);
+	swap = swap && num_vqs > 1;
 
-	num_poll_vqs = min_t(unsigned int, poll_queues, num_vqs - 1);
+	num_poll_vqs = swap ? 0 : min_t(unsigned int, poll_queues, num_vqs - 1);
 
-	vblk->io_queues[HCTX_TYPE_DEFAULT] = num_vqs - num_poll_vqs;
-	vblk->io_queues[HCTX_TYPE_READ] = 0;
+	vblk->io_queues[HCTX_TYPE_READ] = swap ? num_vqs - 1 : 0;
+	vblk->io_queues[HCTX_TYPE_DEFAULT] = num_vqs - num_poll_vqs - vblk->io_queues[HCTX_TYPE_READ];
 	vblk->io_queues[HCTX_TYPE_POLL] = num_poll_vqs;
 
 	dev_info(&vdev->dev, "%d/%d/%d default/read/poll queues\n",
@@ -1278,7 +1286,7 @@ static void virtblk_map_queues(struct blk_mq_tag_set *set)
 		if (i == HCTX_TYPE_POLL)
 			blk_mq_map_queues(&set->map[i]);
 		else
-			blk_mq_virtio_map_queues(&set->map[i], vblk->vdev, 0);
+			blk_mq_virtio_map_queues(&set->map[i], vblk->vdev, map->queue_offset);
 	}
 }
 
@@ -1595,6 +1603,8 @@ static int virtblk_probe(struct virtio_device *vdev)
 	vblk->tag_set.driver_data = vblk;
 	vblk->tag_set.nr_hw_queues = vblk->num_vqs;
 	vblk->tag_set.nr_maps = 1;
+	if (vblk->io_queues[HCTX_TYPE_READ])
+		vblk->tag_set.nr_maps = 2;
 	if (vblk->io_queues[HCTX_TYPE_POLL])
 		vblk->tag_set.nr_maps = 3;
 

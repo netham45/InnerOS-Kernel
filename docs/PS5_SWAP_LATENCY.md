@@ -96,6 +96,10 @@ neither is safe without a console experiment (`docs/PS5_SWAP_RE.md`).  Sony's ow
 | change | where | default | switch |
 |---|---|---|---|
 | 20 read-only host workers per disk (plain and striped) | `core/dev/dev_blk.c`, `dev_internal.h` | on | `blk_read_lanes=N` |
+| a swap disk writes on one queue of 64 requests and reads on the others: a read never waits for a write's tag | `kernel/drivers/block/virtio_blk.c` | on | |
+| a page fault without a free page reclaims with no lock held | `kernel/mm/memory.c` `vmf_make_room` | on | |
+| a thread that sent pages to the swap disk waits for those instead of sending more | `kernel/mm/vmscan.c` `wait_for_swap_out` | on | |
+| a page fault waits only for an invalidation of its own address | `kernel/arch/lkl/kernel/ext_user/inval_ranges.h` | on | |
 | test-only host read latency model | `core/dev/dev_blk_file.c` (core-test blob) | off | `blk_read_delay_us=` ... |
 | swap-in probe and driver | `fixtures/blk_probe.c swapin`, `scripts/core-swapin.py` | | |
 
