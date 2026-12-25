@@ -61,6 +61,7 @@ extern int ps5_panicdiag_remove(const struct ps5_bases *b) __attribute__((weak))
 /* 10.60 GPU hang capture (core/target/ps5_diag/ps5_gpuhang.c); absent in host builds that do not link it. */
 extern int ps5_gpuhang_install(const struct ps5_bases *b) __attribute__((weak));
 extern void ps5_gpuhang_remove(void) __attribute__((weak));
+extern void ps5_panicdiag_leave(const struct ps5_bases *b) __attribute__((weak));
 extern int lkl_blob_ctl(void *td, unsigned op, void *arg, unsigned cf) LKL_HIDDEN;
 
 int lkl_target_boot_blocked(void);
@@ -1122,6 +1123,9 @@ static int ps5_halt_finalise(void *td, unsigned timeout_ms)
  * Nothing is left that the kernel can call into the blob: no event handler, sysent hook, socket upcall or callout is ever registered outside the core's
  * counted registrations, and the core attaches no process vector in this flow (stage 2 only copies the runtime process's vector).  The one thread that
  * still runs blob text is this dispatch itself, which the loader's in-flight counters cover. */
+/* FINI_BESIDE (op 4): the loader left this core aside and a newer one runs.  Steps 1 to 3 as above, except that nothing is stopped: a core that still has anything running is refused (EBUSY) before
+ * anything changes, its own exit handler finishes it.  Of what a core puts into the kernel, the newest one owns it: a landing that leads to the newer core stays, so do the crash report's patches and
+ * the GPU register. */
 /* An observer reads header.fini_step_off + image base as an aligned u32 while
  * syscall 504 is in flight.  Each value identifies the operation ENTERED, not
  * one that returned; a stuck call needs no post-FINI ring readout.
@@ -1138,10 +1142,9 @@ static int fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, co
     struct lkl_ctl_state_args st;
     int e;
     const ps5_u8 *wire;
-    const int bound = lkl_ld32(&lkl_keep.reloc_state) != 0 && ps5_saved_bases.text != 0;
+    const int bound = lkl_ld32(&lkl_keep.reloc_state) != 0 && ps5_saved_bases.text != 0, beside = op == PS5_OP_FINI_BESIDE;
 
-    (void)op;
-    if (!kptr((ps5_u64)(unsigned long)td) || !kptr((ps5_u64)(unsigned long)ctx) || uap[PS5_UAP_OP] != PS5_OP_FINI)
+    if (!kptr((ps5_u64)(unsigned long)td) || !kptr((ps5_u64)(unsigned long)ctx) || uap[PS5_UAP_OP] != op)
         return 22;
     /* Only a core that never got to BIND needs the loader's table, for td_retval.  Any other core uses its own: after an update the
      * loader's table is made for the new core's ID set, and refusing it left the old core unstoppable (console, 2026-12-25). */
@@ -1172,6 +1175,17 @@ static int fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, co
     e = lkl_blob_ctl(td, LKL_CTL_STATE, &st, LKL_CALL_KERNEL);
     if (e)
         return e;
+    if (beside) {
+        lkl_zero(&lc, sizeof(lc));
+        lc.size = sizeof(lc);
+        e = lkl_blob_ctl(td, LKL_CTL_LIFECYCLE, &lc, LKL_CALL_KERNEL);
+        if (e)
+            return e;
+        if (lc.nkthread || lc.ncallout || lc.nupcall || lc.mem_wired_bytes) {
+            set_result(td, 0, PS5_STATUS(PS5_CORE_STAGE_MAX, 0, 0, PS5_E_DETAIL(PS5_E_FINI_BUSY, lc.state)));
+            return LKL_EBUSY;
+        }
+    }
     FINI_STEP(3);
     PS5_CENSUS(td, "fini start");
     FINI_STEP(4);
@@ -1245,11 +1259,17 @@ static int fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, co
             return LKL_EBUSY;
         }
         FINI_STEP(11);
-        if (ps5_panicdiag_remove)
-            (void)ps5_panicdiag_remove(&ps5_saved_bases);   /* stock bytes back (the patch holds no pointer into the image, so a failure here is only logged) */
-        if (ps5_gpuhang_remove)
-            ps5_gpuhang_remove();
-        left = ps5_cfi_remove_all(&ps5_saved_bases);
+        if (beside) {
+            if (ps5_panicdiag_leave)
+                ps5_panicdiag_leave(&ps5_saved_bases);
+            left = ps5_cfi_remove_own(&ps5_saved_bases, ctx->module_base, ctx->image_size);
+        } else {
+            if (ps5_panicdiag_remove)
+                (void)ps5_panicdiag_remove(&ps5_saved_bases);   /* stock bytes back (the patch holds no pointer into the image, so a failure here is only logged) */
+            if (ps5_gpuhang_remove)
+                ps5_gpuhang_remove();
+            left = ps5_cfi_remove_all(&ps5_saved_bases);
+        }
 
         if (left) {
             lkl_printf("ps5: FINI: %u CFI route(s) could not be verified removed: refused, retry allowed\n", left);

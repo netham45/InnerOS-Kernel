@@ -73,6 +73,25 @@ unsigned ps5_cfi_remove_all(const struct ps5_bases *b)
     return failed ? norder : 0;
 }
 
+unsigned ps5_cfi_remove_own(const struct ps5_bases *b, ps5_u64 image, ps5_u64 size)
+{
+    for (; norder > 0; norder--) {
+        const unsigned id = order[norder - 1], at = id == PS5_ROUTE_SENDSIG ? 30u : 2u;     /* the movabs operand of the stub (ps5_cfi_gated_bytes, ps5_route_landing_bytes) */
+        struct ps5_cfi_route *r = &routes[id];
+        ps5_u64 handler = 0;
+        unsigned i;
+
+        for (i = 0; i < 8; i++)
+            handler |= (ps5_u64)env->rd8(r->landing_va + at + i) << (8 * i);
+        r->mapping_changed = 0;
+        if (handler - image < size && ps5_cfi_route_remove(env, b->text, r))
+            return norder;
+        r->installed = 0;
+        routed_mask &= ~(1u << id);
+    }
+    return 0;
+}
+
 int ps5_cfi_verify_landing(const struct ps5_bases *b, unsigned id, ps5_u64 handler, int routed)
 {
     const struct ps5_cfi_route_spec *sp;

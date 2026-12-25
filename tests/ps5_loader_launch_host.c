@@ -17,8 +17,10 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/cpuset.h>
 #include <ps5/kernel.h>
@@ -42,6 +44,7 @@ const intptr_t KERNEL_ADDRESS_ALLPROC = (intptr_t)ALLPROC;
 #define NX FW1060_PAGE_NX
 #define STUCK 0x7fffffffu
 #define FINI 3u
+#define BESIDE 4u
 #define FINI_RESULT UINT64_C(0x0301060a1f)
 #define MODULE_OFFSET 0x600ULL
 
@@ -63,6 +66,11 @@ static struct sim {
   unsigned nallocs;
   uint64_t live[8];              /* images whose core has started and not been stopped */
   unsigned busy, vector_stuck;   /* FINI answers EBUSY this many times */
+  struct { int pid; uint64_t image; } kproc[16];        /* the kernel process "lkl" of each core, until its host layer is gone */
+  int next_kproc, zombie;        /* a process that has left allproc and is not reaped */
+  unsigned asked;                /* FINI calls so far, of every core */
+  uint64_t skipped_ms;           /* added to the monotonic clock */
+  uint64_t opened[7];            /* the core that found this landing read-only: its plain FINI makes it so again */
   int core_error;                /* the next stage calls fail */
   char panic[256];
 } *S;
@@ -164,6 +172,7 @@ static uint64_t kalloc(uint64_t size, uint64_t owner)
   S->allocs[S->nallocs++] = (alloc_t){va, bytes, owner, 1};
   return va;
 }
+static void still_reached(uint64_t va, uint64_t size);
 static void kfree(uint64_t va)
 {
   for (unsigned i = 0; i < S->nallocs; ++i)
@@ -175,6 +184,7 @@ static void kfree(uint64_t va)
         *e = 0;
       }
       S->allocs[i].live = 0;
+      still_reached(va, S->allocs[i].size);
       for (unsigned k = 0; k < 8; ++k)
         if (S->live[k] >= va && S->live[k] < va + S->allocs[i].size)
           die("the memory of a running core is freed");
@@ -194,6 +204,7 @@ static uint64_t proc_new(int pid)
   S->procs[i].proc = proc;
   wr(proc, rd(ALLPROC));
   wr(proc + F(KABI_OFFSET_PROC_P_SYSENT), TEXT + F(LOADER_PROFILE_SYSENTVEC_OFFSET));
+  wr32(proc + F(KABI_OFFSET_PROC_P_PID), (uint32_t)pid);
   wr(ALLPROC, proc);
   return proc;
 }
@@ -226,6 +237,106 @@ intptr_t kernel_get_proc_file(pid_t pid, int fd)
   wr32(file + F(LOADER_PROFILE_PIPE_BUFFER_CAPACITY), 0x10000);
   return (intptr_t)file;
 }
+
+/* The loader asks with signal 0 whether the kernel still knows a pid, zombies included. */
+int kill(pid_t pid, int signal)
+{
+  if (signal)
+    return (int)syscall(SYS_kill, pid, signal);
+  if (pid == S->zombie || kernel_get_proc(pid))
+    return 0;
+  errno = ESRCH;
+  return -1;
+}
+int clock_gettime(clockid_t id, struct timespec *t)
+{
+  const int e = (int)syscall(SYS_clock_gettime, id, t);
+  if (!e && id == CLOCK_MONOTONIC && S)
+    t->tv_sec += (time_t)(S->skipped_ms / 1000);
+  return e;
+}
+
+/* ---- the landings a core routes to itself (core/target/ps5/ps5_cfi_route.h) ---- */
+#define ROUTES 7u
+#define SENDSIG 4u
+static uint64_t route_landing(unsigned i)
+{
+  static const enum ps5_fw_id id[ROUTES] = {PS5_FW_PS5_CFI_ROUTE_CORE_SYSCALL, PS5_FW_PS5_CFI_ROUTE_CORE_FETCH, PS5_FW_PS5_CFI_ROUTE_CORE_TRAP, PS5_FW_PS5_CFI_ROUTE_CORE_RETVAL,
+                                            PS5_FW_PS5_CFI_ROUTE_CORE_SENDSIG, PS5_FW_PS5_CFI_ROUTE_CORE_DISPATCH, PS5_FW_PS5_CFI_ROUTE_CORE_UPCALL};
+  struct ps5_fw_route route;
+  assert(!ps5_fw_table_route(golden, id[i], &route));
+  return TEXT + route.landing;
+}
+/* The handler a route leads to, 0 when it is stock. */
+static uint64_t route_target(unsigned i)
+{
+  const unsigned at = i == SENDSIG ? 28 : 0;
+  uint8_t b[10];
+  uint64_t target = 0;
+  assert(!copy(route_landing(i) + at, b, sizeof(b), 0));
+  if (b[0] == 0x48 && b[1] == 0xb8) memcpy(&target, b + 2, 8);
+  return target;
+}
+static void route_set(unsigned i, uint64_t target)
+{
+  const unsigned at = i == SENDSIG ? 28 : 0, size = i == SENDSIG ? 64 : 32;
+  uint8_t b[64];
+  memset(b, 0xcc, sizeof(b));
+  if (target) {
+    if (at) b[0] = 0x48;
+    b[at] = 0x48; b[at + 1] = 0xb8; memcpy(b + at + 2, &target, 8); b[at + 10] = 0xff; b[at + 11] = 0xe0;
+  }
+  for (unsigned k = 0; k < size; ++k)                    /* the carrier made the text writable for the kernel; the loader's own writes still need W */
+    phys[(*pte(route_landing(i) + k, 0) & 0x000ffffffffff000ULL) + ((route_landing(i) + k) & 0xfff)] = b[k];
+}
+static void routes_writable(int on)
+{
+  for (unsigned i = 0; i < ROUTES; ++i) {
+    uint64_t *e = pte(route_landing(i), 0);
+    *e = on ? *e | W : *e & ~W;
+  }
+}
+static void routes_open(uint64_t image)
+{
+  for (unsigned i = 0; i < ROUTES; ++i) {
+    uint64_t *e = pte(route_landing(i), 0);
+    if (!(*e & W)) S->opened[i] = image;
+    *e |= W;
+  }
+}
+static void routes_restore(uint64_t image)
+{
+  for (unsigned i = 0; i < ROUTES; ++i)
+    if (S->opened[i] == image) {
+      *pte(route_landing(i), 0) &= ~W;
+      S->opened[i] = 0;
+    }
+}
+static int runs(uint64_t image) { for (unsigned i = 0; i < 8; ++i) if (S->live[i] == image) return 1; return 0; }
+static uint64_t image_of(uint64_t address) { for (unsigned i = 0; i < 8; ++i) if (S->live[i] && address - S->live[i] < SIM_IMAGE) return S->live[i]; return 0; }
+
+/* What the kernel would run into after this memory is given back. */
+static void still_reached(uint64_t va, uint64_t size)
+{
+  static const enum ps5_fw_id pair[4] = {PS5_FW_LOADER_PROFILE_CFI_PAIR_0_LANDING, PS5_FW_LOADER_PROFILE_CFI_PAIR_1_LANDING, PS5_FW_LOADER_PROFILE_CFI_PAIR_2_LANDING, PS5_FW_LOADER_PROFILE_CFI_PAIR_3_LANDING};
+  for (unsigned i = 0; i < ROUTES; ++i)
+    if (route_target(i) - va < size) die("route %u leads into freed memory %llx", i, (unsigned long long)va);
+  for (unsigned i = 0; i < 4; ++i)
+    if (rd(TEXT + ps5_fw_table_scalar(golden, pair[i]) + 2) - va < size) die("landing %u leads into freed memory %llx", i, (unsigned long long)va);
+  for (unsigned i = 0; i < 64; ++i)
+    if (S->procs[i].proc && rd(S->procs[i].proc + F(KABI_OFFSET_PROC_P_SYSENT)) - va < size) die("the vector of process %d is in freed memory", S->procs[i].pid);
+  for (unsigned i = 0; i < 16; ++i)
+    if (S->kproc[i].pid && S->kproc[i].image - va < size) die("a core is freed under its kernel threads");
+}
+static void core_threads_gone(uint64_t image)
+{
+  for (unsigned i = 0; i < 16; ++i)
+    if (S->kproc[i].pid && S->kproc[i].image == image) {
+      proc_gone(S->kproc[i].pid);
+      S->kproc[i].pid = 0;
+    }
+}
+static int core_threads(uint64_t image) { for (unsigned i = 0; i < 16; ++i) if (S->kproc[i].pid && S->kproc[i].image == image) return 1; return 0; }
 
 /* ---- code ---- */
 static uint64_t executable(uint64_t va, const char *what)
@@ -277,16 +388,45 @@ static int core_dispatch(uint64_t image, unsigned op, regs_t *r, uint64_t retval
       if (!S->live[i]) free_slot = i;
     assert(free_slot < 8);
     S->live[free_slot] = image;
+    routes_open(image);
+    for (unsigned i = 0; i < ROUTES; ++i)
+      route_set(i, image + 0x1200 + 0x10 * i);
+    for (unsigned i = 0; i < 16; ++i)
+      if (!S->kproc[i].pid) {
+        const uint64_t proc = proc_new(S->kproc[i].pid = 50000 + S->next_kproc++);
+        assert(!copy(proc + F(KABI_OFFSET_PROC_P_COMM), "lkl", 4, 1));
+        wr32(proc + F(KABI_OFFSET_PROC_P_FLAG), 0x204);
+        S->kproc[i].image = image;
+        break;
+      }
     retval[0] = PHASE3_HELLO_RESULT;
     retval[1] = (UINT64_C(0x5035) << 48) | (stage << 32) | (stage << 24) | (S->core_error ? 9u : 0u);
     return 0;
   }
+  if (op != FINI && (op != BESIDE || rd32(image + CORE_STYLE) == 0))
+    return 22;
+  ++S->asked;
   if (rd32(image + CORE_STYLE) == 0 && !own_table(image, r->r10))
     return 32;
+  if (op == BESIDE && core_threads(image))
+    return 16;
   if (S->busy) {
     if (S->busy != STUCK) --S->busy;
     return 16;
   }
+  core_threads_gone(image);
+  for (unsigned i = 0; i < ROUTES; ++i) {
+    const uint64_t to = route_target(i), other = image_of(to);
+    if (to && to - image >= SIM_IMAGE && op == BESIDE)
+      continue;
+    if (other && other != image)
+      die("an old core takes route %u away from a running one", i);
+    if (!(*pte(route_landing(i), 0) & W))
+      die("a core writes landing %u, which is read-only", i);
+    route_set(i, 0);
+  }
+  if (op == FINI)
+    routes_restore(image);
   wr32(data + D_STEP, 17);
   wr(data + D_SEALED, 1);
   for (unsigned i = 0; i < 8; ++i)
@@ -369,6 +509,21 @@ static void handler(uint64_t target, regs_t *r)
     }
     return;
   }
+  if (!memcmp(c, "\x48\x83\xec\x08\x48\x89\xfa\x48\xbf", 9) && c[17] == 0xbe && !memcmp(c + 22, "\x48\xb9", 2) && !memcmp(c + 32, "\x48\xb8", 2) && !memcmp(c + 42, "\xff\xd0\x48\x83\xc4\x08\xc3", 7)) {
+    uint64_t uap[6], retval[2] = {0, r->rdx};
+    module_context_v1 context;
+    uint32_t op;
+    int error;
+    memcpy(&a, c + 9, 8); memcpy(&op, c + 18, 4); memcpy(&b, c + 24, 8); memcpy(&f, c + 34, 8);
+    if (copy(a, &context, sizeof(context), 0) || copy(b, uap, sizeof(uap), 0) || uap[0] != op || uap[1] != TEXT || uap[5] || executable(f, "the direct call") != context.module_base + 0x1140)
+      die("a core is called with the wrong arguments");
+    r->r10 = uap[3];
+    error = core_dispatch(context.module_base, op, r, retval);
+    r->cf = error != 0;
+    r->rax = error ? (uint64_t)error : retval[0];
+    if (!error) r->rdx = retval[1];
+    return;
+  }
   die("unknown handler code %02x %02x %02x %02x %02x", c[0], c[1], c[2], c[3], c[4]);
 }
 
@@ -447,6 +602,9 @@ static void boot(void)
     *pte(TEXT + at, 0) &= ~W;
   for (unsigned i = 0; i < F(LOADER_PROFILE_SYSCALL_COUNT); ++i)
     wr(stock + i * F(KABI_SIZE_SYSENT) + F(KABI_OFFSET_SYSENT_SY_CALL), TEXT + (i == 20 ? 0x2000 : 0x1000));
+  for (unsigned i = 0; i < ROUTES; ++i)
+    route_set(i, 0);
+  routes_writable(1);                                      /* the carrier opened the text */
   wr(vec, F(LOADER_PROFILE_SYSCALL_COUNT));
   wr(vec + F(KABI_OFFSET_SYSENTVEC_SV_TABLE), stock);
   wr32(TEXT + F(KIMPORTS_MP_NCPUS), (uint32_t)F(LOADER_PROFILE_CPU_COUNT));
@@ -463,6 +621,7 @@ static void boot(void)
     wr(vm + F(HELPERS_VM_MAP_PMAP), S->pmap);
   }
   (void)unlink(PHASE3_FW_LOCATOR_PATH);
+  (void)unlink(PHASE3_FW_LOCATOR_PATH ".old");
 }
 
 /* ---- the manager's side ---- */
@@ -614,6 +773,11 @@ static void ready_for_app(const char *what)
     printf("FAIL %s: router=%u module=%u quarantined=%u attachments=%u\n", what, g.state, m.state, g.quarantined | m.quarantined, g.attachment_count);
     exit(1);
   }
+  for (unsigned i = 0; i < ROUTES; ++i)
+    if (route_target(i) - m.image_address >= m.image_size) {
+      printf("FAIL %s: route %u leads to %llx, not into the running core\n", what, i, (unsigned long long)route_target(i));
+      exit(1);
+    }
 }
 static unsigned kept_blocks(void)
 {
@@ -667,6 +831,30 @@ static void disks_open(void)
 }
 static uint32_t disk_flag(unsigned i) { return rd32(disk_files + 0x100 * i + F(PS5_OFF_FILE_F_FLAG)); }
 
+/* ---- cores left aside ---- */
+#define CORE_BLOCKS 5u                                  /* image, router state, clone, scratch, firmware table */
+static unsigned core_memory(void) { unsigned n = 0; for (unsigned i = 0; i < S->nallocs; ++i) n += S->allocs[i].live && !S->allocs[i].owner; return n; }
+/* The installed core does not stop at this launch and is left aside.  Its image. */
+static uint64_t leave_aside(const char *what)
+{
+  const uint64_t image = M().image_address;
+  S->busy = STUCK;
+  launch(what);
+  S->busy = 0;
+  assert(saw("old-core-aside-done") && saw("old-core-recorded") && runs(image) && core_threads(image) && M().image_address != image);
+  return image;
+}
+/* The resident loader looks once more, or enough time passes that it would have. */
+static void loader_looks(unsigned memory)
+{
+  usleep(1300000);                                      /* it wakes up once a second: this once starts its clock, the next one finds the time over */
+  S->skipped_ms += 31000;
+  usleep(1300000);
+  for (unsigned i = 0; i < 300 && core_memory() != memory; ++i) usleep(10000);
+  if (S->panic[0]) { printf("PANIC while Linux runs: %s\n", S->panic); exit(1); }
+  if (core_memory() != memory) { printf("FAIL while Linux runs: %u blocks, expected %u\n", core_memory(), memory); exit(1); }
+  ready_for_app("while Linux runs");
+}
 static void before_relaunch(void);
 static void before_relaunch_resident(void) { blob("new"); launch("first"); session_killed(); }
 static void tests(void)
@@ -757,8 +945,142 @@ static void tests(void)
   assert(kept_blocks() == 2);
 }
 
+static void old_core_tests(void)
+{
+  uint64_t a, b, c;
+  unsigned asked;
+
+  scenario("an old core of the last release stops after it was left aside: the next launch gets its memory back");
+  old_session();
+  a = leave_aside("beside it");
+  assert(core_memory() == 2 * CORE_BLOCKS);
+  session_killed();
+  asked = S->asked;
+  launch("the old core still runs");
+  assert(saw("old-core-busy") && S->asked == asked + 1 && core_memory() == 2 * CORE_BLOCKS);     /* only the current core was asked to stop */
+  core_threads_gone(a);
+  loader_looks(2 * CORE_BLOCKS);                        /* it does not know how to stop beside a newer one */
+  assert(runs(a));
+  session_killed();
+  launch("the old core has stopped");
+  assert(saw("old-core-freed") && !runs(a) && core_memory() == CORE_BLOCKS);
+  session_killed();
+  launch("nothing left to look at");
+  assert(!saw("old-core-busy") && !saw("old-core-freed") && core_memory() == CORE_BLOCKS);
+
+  scenario("a core of this release stops while Linux runs: its memory comes back at once, and the running core keeps its routes");
+  blob("new");
+  launch("first");
+  session_killed();
+  a = leave_aside("beside it");
+  loader_looks(2 * CORE_BLOCKS);
+  core_threads_gone(a);
+  loader_looks(CORE_BLOCKS);
+  assert(!runs(a));
+
+  scenario("its app is not reaped yet, or its pid belongs to a new process");
+  blob("new");
+  launch("first");
+  session_killed();
+  a = leave_aside("beside it");
+  core_threads_gone(a);
+  S->zombie = 9999;
+  loader_looks(2 * CORE_BLOCKS);
+  S->zombie = 0;
+  (void)proc_new(9999);
+  loader_looks(CORE_BLOCKS);
+
+  scenario("a process still has the old core's vector");
+  blob("new");
+  launch("first");
+  session_killed();
+  a = leave_aside("beside it");
+  core_threads_gone(a);
+  wr(proc_new(777) + F(KABI_OFFSET_PROC_P_SYSENT), a + 0x5000);
+  loader_looks(2 * CORE_BLOCKS);
+  proc_gone(777);
+  loader_looks(CORE_BLOCKS);
+
+  scenario("a thread is still inside the old core");
+  old_session();
+  a = G().state_address;
+  { phase3_module_state_t m = M(); m.inflight = 1; assert(!copy(a + MODULE_OFFSET, &m, sizeof(m), 1)); }
+  { const uint64_t image = M().image_address; launch("beside it"); core_threads_gone(image); }
+  session_killed();
+  launch("the thread is still there");
+  assert(saw("old-core-busy") && core_memory() == 2 * CORE_BLOCKS);
+  wr32(a + MODULE_OFFSET + offsetof(phase3_module_state_t, inflight), 0);
+  session_killed();
+  launch("the thread has left");
+  assert(core_memory() == CORE_BLOCKS);
+
+  scenario("several in a row, which stop in another order");
+  blob("new");
+  launch("first");
+  session_killed(); a = leave_aside("second");
+  session_killed(); b = leave_aside("third");
+  session_killed(); c = leave_aside("fourth");
+  assert(core_memory() == 4 * CORE_BLOCKS);
+  core_threads_gone(b);
+  loader_looks(3 * CORE_BLOCKS);
+  assert(runs(a) && !runs(b) && runs(c));
+  core_threads_gone(c);
+  end_loader();                                         /* a new loader process: it has to prepare its own page */
+  session_killed();
+  launch("fifth");
+  assert(runs(a) && !runs(c) && core_memory() == 2 * CORE_BLOCKS);
+  end_loader();
+  session_killed();
+  launch("sixth, with nothing to free yet");
+  assert(runs(a) && core_memory() == 2 * CORE_BLOCKS);
+  core_threads_gone(a);
+  loader_looks(CORE_BLOCKS);
+
+  scenario("an old core of the last release makes the landings read-only: the next one is not asked before a running core opened them");
+  routes_writable(0);
+  old_session();
+  blob("new");
+  a = leave_aside("beside it");
+  session_killed();
+  b = leave_aside("beside both");
+  core_threads_gone(a);
+  session_killed();
+  launch("the first has stopped");
+  assert(!runs(a) && runs(b) && core_memory() == 2 * CORE_BLOCKS);
+  core_threads_gone(b);
+  session_killed();
+  launch("the second has stopped");
+  assert(saw("old-core-routes-closed") && runs(b) && core_memory() == 2 * CORE_BLOCKS);
+  loader_looks(CORE_BLOCKS);
+  assert(!runs(b));
+
+  scenario("two old cores of the last release stopped before the same launch");
+  routes_writable(0);
+  old_session();
+  a = leave_aside("the first one");
+  blob("old");
+  session_killed();
+  b = leave_aside("the second one");
+  blob("new");
+  core_threads_gone(a);
+  core_threads_gone(b);
+  session_killed();
+  launch("both have stopped");
+  assert(saw("old-core-freed") && !runs(a) && !runs(b) && core_memory() == CORE_BLOCKS);
+
+  scenario("the old core's records are damaged after it was left aside: nothing is freed");
+  blob("new");
+  launch("first");
+  session_killed();
+  { const uint64_t old = G().state_address;
+    a = leave_aside("beside it");
+    core_threads_gone(a);
+    wr(old + 0x1000 + offsetof(phase3_code_journal_t, entries) + 0x18, 0); }
+  loader_looks(2 * CORE_BLOCKS);
+}
+
 /* A loader is killed after every marker in turn; the launch after it works, and nothing on the way breaks the kernel. */
-static void sweep(const char *name, void (*before)(void), unsigned stride)
+static unsigned sweep(const char *name, void (*before)(void), unsigned stride)
 {
   unsigned total, aside = 0;
   scenario(name);
@@ -776,6 +1098,7 @@ static void sweep(const char *name, void (*before)(void), unsigned stride)
   }
   quiet = 0;
   printf("%s: killed at %u markers, every next launch works (%u beside the old core)\n", name, (total + stride - 2) / stride, aside);
+  return aside;
 }
 static void before_first(void) { blob("new"); }
 static void before_relaunch(void) { blob("new"); launch("first"); session_killed(); end_loader(); }
@@ -783,6 +1106,19 @@ static void before_update(void) { old_session(); }
 static void before_stuck(void) { old_session(); disks_open(); S->busy = STUCK; }
 static void before_stuck_resident(void) { before_relaunch_resident(); disks_open(); S->busy = STUCK; }
 static void before_quarantined(void) { old_session(); expect("the failure", step(old_loader_main, 0), 62); }
+
+static void aside_and_stopped(const char *name)
+{
+  blob(name);
+  launch("first");
+  session_killed();
+  core_threads_gone(leave_aside("beside it"));
+  session_killed();
+  end_loader();
+  blob("new");
+}
+static void before_free(void) { aside_and_stopped("new"); }
+static void before_free_update(void) { aside_and_stopped("old"); }
 
 int main(int argc, char **argv)
 {
@@ -797,12 +1133,15 @@ int main(int argc, char **argv)
   phys = mmap(NULL, PHYS_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   assert(golden != MAP_FAILED && S != MAP_FAILED && phys != MAP_FAILED);
   tests();
+  old_core_tests();
   sweep("first launch", before_first, (unsigned)atoi(argv[2]));
   sweep("relaunch", before_relaunch, (unsigned)atoi(argv[2]));
   sweep("update", before_update, (unsigned)atoi(argv[2]));
   sweep("launch after the failure", before_quarantined, (unsigned)atoi(argv[2]));
   sweep("launch beside a core that never stops", before_stuck, (unsigned)atoi(argv[2]));
   sweep("the same, in the loader that started it", before_stuck_resident, (unsigned)atoi(argv[2]));
+  assert(!sweep("relaunch that frees an old core", before_free, (unsigned)atoi(argv[2])));
+  assert(!sweep("update that frees an old core", before_free_update, (unsigned)atoi(argv[2])));
   end_loader();
   printf("loader-launch-host: PASS\n");
   return 0;

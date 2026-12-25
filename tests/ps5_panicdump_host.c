@@ -865,6 +865,20 @@ static void test_mode_and_hooks(void)
     memcpy(&slot, image + PD_PAD_SLOT, 8);
     assert(slot == 0 && !pd_c.armed);
 
+    /* an older core leaves: its own pad slot is zeroed, a newer core's stays */
+    for (int newer = 0; newer < 2; ++newer) {
+        const ps5_u64 other = 0xffffff8012345678ull;
+
+        fresh();
+        memset(&pd_c, 0, sizeof(pd_c));
+        assert(ps5_panicdump_arm(&b) == 0);
+        if (newer)
+            memcpy(image + PD_PAD_SLOT, &other, 8);
+        ps5_panicdump_leave();
+        memcpy(&slot, image + PD_PAD_SLOT, 8);
+        assert(slot == (newer ? other : 0) && !pd_c.armed && pd_desc.magic == 0 && pd_desc.entry == 0);
+    }
+
     /* arm when the rescue thread cannot start: still armed (IMMEDIATE-style reset on a GRACEFUL panic) */
     fresh();
     fail_thread_start = 1;

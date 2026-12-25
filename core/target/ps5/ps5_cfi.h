@@ -34,6 +34,8 @@ unsigned ps5_cfi_routed(void);                      /* bit mask of routed ids */
 /* Remove every route, newest first (landings back to 32 x int3, mapping restored).  0 = all removed; else the number of routes still routed (the first one that could not be verified restored,
  * and everything installed before it). */
 unsigned ps5_cfi_remove_all(const struct ps5_bases *b);
+/* The same for a core that is not the newest: only a landing that still leads into [image, image + size) gets its stock bytes back, and the mappings stay open for the newer core's routes. */
+unsigned ps5_cfi_remove_own(const struct ps5_bases *b, ps5_u64 image, ps5_u64 size);
 
 /* Verification used by the ROUTE stage test: routed = 1: the landing holds `movabs rax, handler; jmp rax; int3...`; routed = 0: the thunk is still stock (the removed landing is not read here).
  * 0 = ok. */

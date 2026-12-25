@@ -5,7 +5,7 @@
  * GOT, so the code is correct at the loader's base before a single relocation was applied (entry.S rule).
  *
  *   ps5_init(ctx, 0, 0)            validate the module context, return 0 (loader: one shot)
- *   ps5_dispatch(ctx, op, td, uap) op 2 = hello/stage run, op 3 = FINI;
+ *   ps5_dispatch(ctx, op, td, uap) op 2 = hello/stage run, op 3 = FINI, op 4 = FINI beside a newer core;
  *   the C stage uses the validated wire table for td_retval[0..1].
  * An old loader without the wire-table contract is rejected without writing
  * td_retval, since its location is not known until the table is validated.
@@ -50,6 +50,8 @@ ps5_dispatch:
 	cmpl	$PS5_OP_HELLO, %esi
 	je	.Ldisp_op2
 	cmpl	$PS5_OP_FINI, %esi
+	je	.Ldisp_fini
+	cmpl	$PS5_OP_FINI_BESIDE, %esi
 	je	.Ldisp_fini
 	movl	$22, %eax
 	ret

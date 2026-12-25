@@ -62,9 +62,10 @@ static ps5_u64 clock_stub(void) { return fake_now; }
 static void sync_stub(ps5_u64 text) { assert(text == (ps5_u64)(uintptr_t)image); ++syncs; }
 
 /* ps5_panicdiag_install arms the panic dump and remove disarms it first; that module has its own test (ps5_panicdump_host.c), here it is replaced by counting stubs. */
-static unsigned arms, disarms;
+static unsigned arms, disarms, leaves;
 int ps5_panicdump_arm(const struct ps5_bases *b) { (void)b; ++arms; return 1; }
 void ps5_panicdump_disarm(const struct ps5_bases *b) { (void)b; ++disarms; }
+void ps5_panicdump_leave(void) { ++leaves; }
 
 struct stock { uint32_t off; unsigned len; const char *hex; };
 static const struct stock stocks[] = {
@@ -257,6 +258,11 @@ int main(void)
         sinkbuf[0] = 0; sink_lines = 0;
         assert(ps5_panicdiag_crash_report(sink) == 7 && strstr(sinkbuf, "n=4 state=7 ") && !strstr(sinkbuf, "rec+0 "));   /* from the fourth on: registers and text only */
     }
+    /* a newer core's patches survive the older one leaving, which reads nothing any more */
+    memcpy(snapshot, image, sizeof(image));
+    ps5_panicdiag_leave(&b);
+    ps5_panicdiag_leave(&b);
+    assert(leaves == 1 && memcmp(snapshot, image, sizeof(image)) == 0);
     /* after remove the detector is silent again */
     assert(ps5_panicdiag_remove(&b) == 0);
     sinkbuf[0] = 0; sink_lines = 0;

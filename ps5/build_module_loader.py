@@ -59,7 +59,8 @@ PATCH_FILES = {
     '9a-drop-dead-kdlsym': 'standalone-9a-drop-dead-kdlsym.patch',
     '9b-fw-table': 'standalone-9b-fw-table.patch',
     '9c-xom-guard': 'standalone-9c-xom-guard.patch',                # applies AFTER 9b and 99z (it edits their preflight and diagnostic read)
-    '9d-old-core': 'standalone-9d-old-core.patch',                  # applies LAST: an old core is stopped with its own table, or left aside for a new one
+    '9d-old-core': 'standalone-9d-old-core.patch',                  # after 9c: an old core is stopped with its own table, or left aside for a new one
+    '9e-old-core-free': 'standalone-9e-old-core-free.patch',        # after 9d: a core left aside gives its memory back once it has stopped
 }
 RELEASE_CFLAGS = ('-O2', '-g0', '-DNDEBUG')
 KNOBS = {  # knob -> (required patch, extra cflags)

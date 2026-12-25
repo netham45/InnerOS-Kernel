@@ -323,6 +323,14 @@ int ps5_panicdiag_remove(const struct ps5_bases *b)
     return rc;
 }
 
+void ps5_panicdiag_leave(const struct ps5_bases *b)
+{
+    (void)b;
+    if (!__atomic_exchange_n(&pd_installed, 0, __ATOMIC_ACQ_REL))
+        return;
+    ps5_panicdump_leave();
+}
+
 static ps5_u64 pd_rd(ps5_u64 off)
 {
     return *(const volatile ps5_u64 *)(unsigned long)(pd_text + off);

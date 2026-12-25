@@ -33,6 +33,8 @@
 int ps5_panicdiag_install(const struct ps5_bases *b);
 /* Put the stock bytes back and verify.  0 = stock (or never installed), else the install-style code; a failure leaves the (heap-free) patch in place. */
 int ps5_panicdiag_remove(const struct ps5_bases *b);
+/* A core that is not the newest stops reading and gives the pad up if the pad still leads to it; the patches belong to the newer core. */
+void ps5_panicdiag_leave(const struct ps5_bases *b);
 /* Report a panic once panicstr is set (cheap when it is not).  Called from the guest's timer programming (host_timer.c); does nothing unless install succeeded. */
 void ps5_panicdiag_poll(void);
 /* Crash report for the pf heartbeat thread, independent of the guest (no timer hook, no lease, no lkl_printf): reads panicstr, the dump-owner word and a hash of Sony's crash

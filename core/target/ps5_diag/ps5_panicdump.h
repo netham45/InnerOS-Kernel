@@ -46,6 +46,8 @@ int ps5_panicdump_arm(const struct ps5_bases *b);
 void ps5_panicdump_quiesce(void);
 /* Zero the pad slot first, then stop and join the rescue thread.  Always succeeds. */
 void ps5_panicdump_disarm(const struct ps5_bases *b);
+/* The same for a core that is not the newest: the pad slot is only zeroed when it still leads to this core. */
+void ps5_panicdump_leave(void);
 /* Runtime mode switch (PDF_MODE_*).  Also installs/removes the stop_cpus_hard patch (PARK and GRACEFUL keep the other CPUs running, IMMEDIATE needs Sony's stop).  Returns 0 or -1. */
 int ps5_panicdump_set_mode(unsigned mode);
 unsigned ps5_panicdump_mode(void);

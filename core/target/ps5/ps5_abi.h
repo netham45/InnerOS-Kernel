@@ -16,6 +16,8 @@
                                              * EBUSY (16) means the module keeps running (a retry is allowed).  td_retval[1] carries the status word.
                                              * Must finish within 10 s and sleep only interruptibly: HALT bounded by PS5_FINI_HALT_MS (drain, Linux halt body) plus the core's 2 s
                                              * quiesce, then PS5_FINI_LEAVE_MS for the last kernel threads to leave the text: at most about 9.5 s. */
+#define PS5_OP_FINI_BESIDE      4           /* the same answer for a core that was left aside while a newer one runs: only a core with nothing left to stop is finished (EBUSY otherwise),
+                                             * and what the two share in the kernel (routes, crash report, GPU register) is left to the newer one.  Older cores answer EINVAL. */
 #define PS5_FINI_RESULT         0x0301060a1f
 #define PS5_FINI_HALT_MS        3000u
 #define PS5_FINI_LEAVE_MS       1500u

@@ -1,0 +1,652 @@
+diff -r a/loader_ack_channel1060.inc b/loader_ack_channel1060.inc
+--- a/loader_ack_channel1060.inc
++++ b/loader_ack_channel1060.inc
+@@ -40,6 +40,7 @@
+ #define LOADER_ACK_IO_SECONDS 30
+ 
+ static int g_loader_ack_client = -1;
++static void (*g_loader_idle)(void);          /* called about once a second while the loader waits for a collector */
+ 
+ static int loader_ack_send_all(int client, const char *text)
+ {
+@@ -93,6 +94,8 @@
+       client = accept(listener, NULL, NULL);
+       break;
+     }
++    if (!ready && g_loader_idle)
++      g_loader_idle();
+   }
+   if (client >= 0) {
+     setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+diff -r a/loader_fw_locator1060.inc b/loader_fw_locator1060.inc
+--- a/loader_fw_locator1060.inc
++++ b/loader_fw_locator1060.inc
+@@ -60,9 +60,8 @@
+   return 1;
+ }
+ 
+-static int loader_fw_locator_write(uint64_t scratch, const phase2_locator_t *locator)
++static int loader_fw_file_write(const char *path, const void *record, size_t size)
+ {
+-  loader_fw_locator_record_t record = {0};
+   char tmp[sizeof(PHASE3_FW_LOCATOR_PATH) + 32];
+   char parent[sizeof(PHASE3_FW_LOCATOR_PATH)];
+   const char *slash = strrchr(PHASE3_FW_LOCATOR_PATH, '/');
+@@ -71,17 +70,14 @@
+   if (!parent_length) return -1;
+   memcpy(parent, PHASE3_FW_LOCATOR_PATH, parent_length);
+   parent[parent_length] = '\0';
+-  if (loader_fw_boot_key(&record)) return -1;
+-  record.scratch_base = scratch;
+-  record.global_address = locator->global_address;
+-  if (snprintf(tmp, sizeof(tmp), "%s.tmp.%u", PHASE3_FW_LOCATOR_PATH,
++  if (snprintf(tmp, sizeof(tmp), "%s.tmp.%u", path,
+                (unsigned)getpid()) >= (int)sizeof(tmp)) return -1;
+   fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
+   if (fd < 0) return -1;
+-  if (write(fd, &record, sizeof(record)) != sizeof(record) || fsync(fd)) goto out;
++  if (write(fd, record, size) != (ssize_t)size || fsync(fd)) goto out;
+   if (close(fd)) { fd = -1; goto out; }
+   fd = -1;
+-  if (rename(tmp, PHASE3_FW_LOCATOR_PATH)) goto out;
++  if (rename(tmp, path)) goto out;
+   dir = open(parent, O_RDONLY);
+   if (dir < 0 || fsync(dir)) goto out;
+   result = 0;
+@@ -91,3 +87,12 @@
+   if (result) unlink(tmp);
+   return result;
+ }
++
++static int loader_fw_locator_write(uint64_t scratch, const phase2_locator_t *locator)
++{
++  loader_fw_locator_record_t record = {0};
++  if (loader_fw_boot_key(&record)) return -1;
++  record.scratch_base = scratch;
++  record.global_address = locator->global_address;
++  return loader_fw_file_write(PHASE3_FW_LOCATOR_PATH, &record, sizeof(record));
++}
+diff -r a/loader_old_cores1060.inc b/loader_old_cores1060.inc
+--- a/loader_old_cores1060.inc
++++ b/loader_old_cores1060.inc
+@@ -0,0 +1,488 @@
++/* The memory of cores that were left aside (patch 9e-old-core-free; needs 9d-old-core).
++ *
++ * p3_set_core_aside leaves a core that did not stop where it is.  Such a core usually stops a little later: its app's exit handler keeps stopping it until that worked (core ps5_exit.c).  Then nobody but
++ * this file knows that its memory (the image, its router and records, the scratch and the firmware table: about 65 MiB) can go back.  Every core left aside is written down next to the module locator.  A launch
++ * looks at each of them at the moment when the current core is stopped too and the new one has not started; the resident loader looks again every OLD_CORES_TICK_MS while Linux runs.
++ *
++ * What must be true before anything is freed, in this order:
++ *   1. its kernel process "lkl" is gone from allproc, so none of its kernel threads exists (they all belong to it); its app is gone from allproc and the kernel does not know its pid any more, so it is not a
++ *      zombie either; no process has a syscall vector in its memory; both in-flight counters are 0;
++ *   2. the core says so itself: its own FINI succeeded, now or earlier.  FINI proves that no thread, callout, socket upcall, wired page, guest process or exit handler is left, takes the exit handler out of the
++ *      kernel's list and gives back the callback landings, and refuses every later entry.  It is the same proof the loader needs before it overwrites a core;
++ *   3. 1 holds again after a pause, and none of the landings that lead out of the kernel leads into its memory;
++ *   4. its page-table entries are the ones its journal describes, and have their original permissions again.
++ * Anything else leaves the core as it is, for the next look.  FINI is asked as operation 4, which leaves alone what belongs to a newer core (routes, crash report, GPU register).  A core built before operation 4
++ * refuses it and is only asked at a launch, when no newer core runs: its FINI makes every landing stock, whoever's stub is in it.  A core writes its landings through the mapping the last one left, so it is asked
++ * only while that is writable: an older core that finished may have closed it, and the next core opens it again.  The newest is asked first, as each restores the mapping it found.
++ * The record goes before the memory: a loader killed in between leaves at most this memory behind, and never frees anything twice. */
++#define OLD_CORES_PATH PHASE3_FW_LOCATOR_PATH ".old"
++#define OLD_CORES_MAX 16u
++#define OLD_CORE_KPROCS 4u
++#define OLD_CORE_SCRATCH_BYTES 0x1a000ULL        /* loader_run_allocations */
++#define OLD_CORE_FINI_BESIDE 4u                  /* core/target/ps5/ps5_abi.h PS5_OP_FINI_BESIDE */
++#define OLD_CORE_EINVAL 22u
++#define OLD_ROUTES 7u
++#ifndef OLD_CORES_TICK_MS
++#define OLD_CORES_TICK_MS 30000u
++#endif
++
++typedef struct { uint64_t proc, pid; } old_core_proc_t;
++typedef struct {
++  uint64_t global_address;
++  old_core_proc_t app, kproc[OLD_CORE_KPROCS];
++  uint64_t launch_only;                          /* it does not know operation 4 */
++} old_core_t;
++typedef struct {
++  loader_fw_locator_record_t boot;
++  uint64_t count;
++  old_core_t core[OLD_CORES_MAX];
++} old_cores_t;
++typedef struct { uint64_t address, size; } old_block_t;
++enum { OLD_CODE, OLD_CLONE, OLD_TABLE, OLD_STATE, OLD_SCRATCH, OLD_BLOCKS };
++
++static unsigned g_old_cores;                     /* how many are written down, for the resident loader */
++static old_core_proc_t g_core_app;               /* the app of the installed core, before anything clears its attachment */
++
++static uint64_t old_pid(uint64_t proc)
++{
++  uint32_t pid = 0;
++  return proc && !kernel_copyout(proc + p3_fw_value(PS5_FW_KABI_OFFSET_PROC_P_PID), &pid, 4) ? pid : 0;
++}
++
++static void old_core_note_app(const phase2_router_global_t *g)
++{
++  phase3_module_state_t m;
++  g_core_app.proc = g->attached_proc;
++  if (!g_core_app.proc && !kernel_copyout(g->state_address + PHASE3_MODULE_OFFSET, &m, sizeof(m)))
++    g_core_app.proc = m.attached_proc;
++  g_core_app.pid = old_pid(g_core_app.proc);
++}
++
++/* 0 = read (count may be 0), -1 = this boot cannot be told from another one, or the file cannot be read: nothing is touched then. */
++static int old_cores_read(old_cores_t *r)
++{
++  loader_fw_locator_record_t now = {0};
++  ssize_t n;
++  int fd;
++  memset(r, 0, sizeof(*r));
++  if (loader_fw_boot_key(&now))
++    return -1;
++  fd = open(OLD_CORES_PATH, O_RDONLY);
++  if (fd < 0 && errno != ENOENT)
++    return -1;
++  n = fd < 0 ? 0 : read(fd, r, sizeof(*r));
++  if (fd >= 0)
++    close(fd);
++  if (n != (ssize_t)sizeof(*r) || memcmp(&r->boot, &now, sizeof(now)) || r->count > OLD_CORES_MAX) {
++    memset(r, 0, sizeof(*r));                    /* none, or of another boot */
++    r->boot = now;
++  }
++  g_old_cores = (unsigned)r->count;
++  return 0;
++}
++
++static int old_cores_write(const old_cores_t *r)
++{
++  if (loader_fw_file_write(OLD_CORES_PATH, r, sizeof(*r)))
++    return -1;
++  g_old_cores = (unsigned)r->count;
++  return 0;
++}
++
++static int old_core_kproc(uint64_t proc)
++{
++  char comm[4] = {0};
++  uint32_t flag = 0;
++  return !kernel_copyout(proc + p3_fw_value(PS5_FW_KABI_OFFSET_PROC_P_COMM), comm, 4) && !memcmp(comm, "lkl", 4) &&
++         !kernel_copyout(proc + p3_fw_value(PS5_FW_KABI_OFFSET_PROC_P_FLAG), &flag, 4) && (flag & p3_fw_value(PS5_FW_HELPERS_KPROC_P_FLAG_REQUIRED_MASK));
++}
++
++/* Written down before the new core exists: every "lkl" process that no earlier core left aside owns is this core's. */
++static void old_core_record(int client, uint64_t global_address)
++{
++  old_cores_t r;
++  old_core_t c = {.global_address = global_address, .app = g_core_app};
++  uint64_t walk = 0;
++  unsigned n = 0, at;
++  if (old_cores_read(&r) || kernel_copyout(KERNEL_ADDRESS_ALLPROC, &walk, 8))
++    goto lost;
++  for (at = 0; at < r.count && r.core[at].global_address != global_address; ++at) ;
++  if (at == OLD_CORES_MAX)
++    goto lost;
++  for (unsigned hops = 0; walk; ++hops) {
++    if (hops == 8192)
++      goto lost;
++    if (old_core_kproc(walk)) {
++      const old_core_proc_t p = {walk, old_pid(walk)};
++      int known = 0;
++      for (unsigned i = 0; i < r.count; ++i)
++        for (unsigned k = 0; i != at && k < OLD_CORE_KPROCS; ++k)
++          known |= !memcmp(&r.core[i].kproc[k], &p, sizeof(p));
++      if (!known) {
++        if (n == OLD_CORE_KPROCS)
++          goto lost;
++        c.kproc[n++] = p;
++      }
++    }
++    if (kernel_copyout(walk, &walk, 8))
++      goto lost;
++  }
++  if (at < r.count && !c.app.proc)
++    c.app = r.core[at].app;                      /* an interrupted launch already cleared the attachment */
++  r.core[at] = c;
++  if (at == r.count)
++    ++r.count;
++  if (old_cores_write(&r))
++    goto lost;
++  (void)p3phase(client, "old-core-recorded", global_address, ((uint64_t)n << 32) | r.count);
++  return;
++lost:
++  (void)p3phase(client, "old-core-not-recorded", global_address, r.count);
++}
++
++static int old_cores_drop(old_cores_t *r, unsigned index)
++{
++  memmove(&r->core[index], &r->core[index + 1], (OLD_CORES_MAX - 1 - index) * sizeof(r->core[0]));
++  memset(&r->core[OLD_CORES_MAX - 1], 0, sizeof(r->core[0]));
++  --r->count;
++  return old_cores_write(r);
++}
++
++static int old_inside(const old_block_t b[OLD_BLOCKS], uint64_t p)
++{
++  for (unsigned i = 0; i < OLD_BLOCKS; ++i)
++    if (p - b[i].address < b[i].size)
++      return 1;
++  return 0;
++}
++
++/* The core's records are whole, and its blocks are five separate ranges of the kernel. */
++static int old_core_blocks(const old_core_t *c, phase2_router_global_t *g, phase3_module_state_t *m, old_block_t b[OLD_BLOCKS])
++{
++  uint64_t table = 0;
++  if (kernel_copyout(c->global_address, g, sizeof(*g)) || phase2_global_validate(g) || g->state_address != c->global_address ||
++      kernel_copyout(g->state_address + PHASE3_MODULE_OFFSET, m, sizeof(*m)) || m->magic != 0x33454c55444f4d50ULL || m->generation != PHASE3_GENERATION ||
++      m->image_address != g->code_address + PHASE3_BLOB_IMAGE_OFFSET || m->image_size > g->code_size - PHASE3_BLOB_IMAGE_OFFSET ||
++      m->dispatch_address - m->image_address >= m->image_size || m->context.scratch_size != OLD_CORE_SCRATCH_BYTES ||
++      kernel_copyout(g->state_address + PHASE3_FW_SLOT, &table, 8))
++    return -1;
++  b[OLD_CODE] = (old_block_t){g->code_address, g->code_size};
++  b[OLD_CLONE] = (old_block_t){g->clone_address, g->clone_size};
++  b[OLD_TABLE] = (old_block_t){table, PS5_FW_TABLE_BYTES_MAX};
++  b[OLD_STATE] = (old_block_t){g->state_address, g->state_size};
++  b[OLD_SCRATCH] = (old_block_t){m->context.scratch_base, OLD_CORE_SCRATCH_BYTES};
++  for (unsigned i = 0; i < OLD_BLOCKS; ++i) {
++    if (b[i].address < 0xffff800000000000ULL || (b[i].address & 0xfff) || !b[i].size || b[i].address + b[i].size < b[i].address)
++      return -1;
++    for (unsigned k = 0; k < i; ++k)
++      if (b[i].address < b[k].address + b[k].size && b[k].address < b[i].address + b[i].size)
++        return -1;
++  }
++  return 0;
++}
++
++/* Point 1 above.  0 = quiet, else what is not: 1 records or process list unreadable, 2 a thread is inside, 3 its kernel process, 4 its app, 5 a process with its vector. */
++static int old_core_busy(const old_core_t *c, const old_block_t b[OLD_BLOCKS])
++{
++  phase2_router_global_t g;
++  phase3_module_state_t m;
++  uint64_t walk = 0;
++  int pid_in_use = 0;
++  if (kernel_copyout(c->global_address, &g, sizeof(g)) || kernel_copyout(c->global_address + PHASE3_MODULE_OFFSET, &m, sizeof(m)) || kernel_copyout(KERNEL_ADDRESS_ALLPROC, &walk, 8))
++    return 1;
++  if (g.inflight || m.inflight)
++    return 2;
++  for (unsigned hops = 0; walk; ++hops) {
++    const old_core_proc_t p = {walk, old_pid(walk)};
++    uint64_t vector = 0;
++    if (hops == 8192 || kernel_copyout(walk + g_fw1060_profile.proc_p_sysent_offset, &vector, 8))
++      return 1;
++    for (unsigned k = 0; k < OLD_CORE_KPROCS; ++k)
++      if (!memcmp(&c->kproc[k], &p, sizeof(p)))
++        return 3;
++    if (!memcmp(&c->app, &p, sizeof(p)))
++      return 4;
++    if (old_inside(b, vector))
++      return 5;
++    pid_in_use |= p.pid && p.pid == c->app.pid;
++    if (kernel_copyout(walk, &walk, 8))
++      return 1;
++  }
++  /* Off allproc and still known: a zombie, whose vector the kernel may still read (process listings).  A new process with the same pid is on allproc. */
++  if (c->app.pid && !pid_in_use && (!kill((pid_t)c->app.pid, 0) || errno != ESRCH))
++    return 4;
++  return 0;
++}
++
++/* sy_call(td, uap) that calls the core's dispatcher itself: the landings lead to the newer core.  The dispatcher reads its arguments behind the code. */
++#define OLD_FINI_ARGUMENTS 128u
++static size_t old_core_fini_handler(uint8_t out[TEMP_HANDLER_MAX], uint64_t page, const phase3_module_state_t *m, uint64_t context, uint32_t operation, uint64_t table)
++{
++  static const uint8_t enter[] = {0x48,0x83,0xec,0x08,0x48,0x89,0xfa}, mov_rdi[] = {0x48,0xbf}, mov_esi[] = {0xbe}, mov_rcx[] = {0x48,0xb9}, mov_rax[] = {0x48,0xb8};
++  static const uint8_t leave[] = {0xff,0xd0,0x48,0x83,0xc4,0x08,0xc3};
++  const uint64_t arguments = page + OLD_FINI_ARGUMENTS;
++  const uint64_t uap[6] = {operation, KERNEL_ADDRESS_TEXT_BASE, 0, table, (uint32_t)getpid(), 0};
++  size_t at = 0;
++  _Static_assert(OLD_FINI_ARGUMENTS + sizeof(uap) <= TEMP_HANDLER_MAX, "the arguments fit behind the code");
++  at = append(out, at, enter, sizeof(enter));
++  at = append(out, at, mov_rdi, sizeof(mov_rdi)); at = append(out, at, &context, 8);
++  at = append(out, at, mov_esi, sizeof(mov_esi)); at = append(out, at, &operation, 4);
++  at = append(out, at, mov_rcx, sizeof(mov_rcx)); at = append(out, at, &arguments, 8);
++  at = append(out, at, mov_rax, sizeof(mov_rax)); at = append(out, at, &m->dispatch_address, 8);
++  (void)append(out, at, leave, sizeof(leave));
++  memcpy(out + OLD_FINI_ARGUMENTS, uap, sizeof(uap));
++  return OLD_FINI_ARGUMENTS + sizeof(uap);
++}
++
++static uint64_t old_route_landing(unsigned index)
++{
++  static const enum ps5_fw_id routes[OLD_ROUTES] = {
++    PS5_FW_PS5_CFI_ROUTE_CORE_SYSCALL, PS5_FW_PS5_CFI_ROUTE_CORE_FETCH, PS5_FW_PS5_CFI_ROUTE_CORE_TRAP, PS5_FW_PS5_CFI_ROUTE_CORE_RETVAL,
++    PS5_FW_PS5_CFI_ROUTE_CORE_SENDSIG, PS5_FW_PS5_CFI_ROUTE_CORE_DISPATCH, PS5_FW_PS5_CFI_ROUTE_CORE_UPCALL,
++  };
++  struct ps5_fw_route r;
++  return ps5_fw_table_route(g_loader_fw_table, routes[index], &r) ? 0 : KERNEL_ADDRESS_TEXT_BASE + r.landing;
++}
++
++/* A core can write every landing it may have routed. */
++static int old_routes_open(uint64_t pmap)
++{
++  static uint64_t (*const find[4])(uint64_t, uint64_t, uint64_t *) = {find_pml4e, find_pdpe, find_pde, find_pte};
++  for (unsigned i = 0; i < OLD_ROUTES; ++i) {
++    const uint64_t landing = old_route_landing(i);
++    for (unsigned level = 0; level < 4; ++level) {
++      uint64_t value = 0;
++      if (!landing || find[level](pmap, landing, &value) == UINT64_MAX || !(value & FW1060_PAGE_PRESENT) || !(value & FW1060_PAGE_WRITABLE) || (value & FW1060_PAGE_XOTEXT))
++        return 0;
++      if ((level == 1 || level == 2) && (value & (1ULL << PDE_PS)))
++        break;
++    }
++  }
++  return 1;
++}
++
++/* Point 2.  0 = finished. */
++static int old_core_finish(int client, uint64_t cave, uint64_t pmap, old_core_t *c, phase3_module_state_t *m, int beside)
++{
++  const uint64_t ma = c->global_address + PHASE3_MODULE_OFFSET;
++  const reinit_ops_t ops = {.read = rp_read};
++  uint64_t table = 0;
++  int found;
++  if (m->state == PHASE3_MODULE_FINALIZED || (m->state >= PHASE3_MODULE_PREPARED && m->state <= PHASE3_MODULE_FAILED && m->state != PHASE3_MODULE_ACTIVE))
++    return 0;                                    /* stopped before it was left aside, or no core operation ever ran (rp_reopen_core) */
++  if (m->state != PHASE3_MODULE_ACTIVE && m->state != PHASE3_MODULE_FINALIZING)
++    return 1;
++  found = reinit_core_table(&ops, m, &table);
++  if (!found && reinit_core_never_ran(&ops, m))
++    goto finished;
++  if (found <= 0)
++    return 1;
++  if (!old_routes_open(pmap)) {
++    (void)p3phase(client, "old-core-routes-closed", c->global_address, 0);
++    return 1;
++  }
++  for (uint32_t operation = OLD_CORE_FINI_BESIDE;; operation = PHASE3_OPERATION_FINI) {
++    temporary_route_t route = {.client = client, .cave = cave};
++    uint8_t handler[TEMP_HANDLER_MAX] = {0};
++    uint64_t rdx = 0, answer;                    /* the core returns a second word */
++    unsigned char carry;
++    if (temporary_route_open(&route, &g_keep_boot.page, handler,
++                             old_core_fini_handler(handler, g_keep_boot.page.address, m, ma + offsetof(phase3_module_state_t, context), operation, table))) {
++      (void)temporary_route_close(&route);
++      return 1;
++    }
++    {
++      register uint64_t rax __asm__("rax") = TEMP_SYSCALL;
++      __asm__ volatile("syscall\n\tsetc %[cf]" : "+a"(rax), "+d"(rdx), [cf] "=qm"(carry) : : "rcx", "r11", "memory", "cc");
++      answer = rax;
++    }
++    if (temporary_route_close(&route))
++      return 1;
++    (void)p3phase(client, "old-core-fini", ((uint64_t)operation << 40) | ((uint64_t)carry << 32) | (uint32_t)answer, rdx);
++    if (carry ? answer == REINIT_CORE_ENXIO : answer == PHASE3_FINI_RESULT)
++      break;
++    if (operation == OLD_CORE_FINI_BESIDE && carry && answer == OLD_CORE_EINVAL)
++      c->launch_only = 1;
++    if (operation == PHASE3_OPERATION_FINI || beside)
++      return 1;
++  }
++finished:
++  m->state = PHASE3_MODULE_FINALIZED;            /* the next look does not ask again */
++  return write_module(ma, m) ? 1 : 0;
++}
++
++/* Point 3: a landing that still leads into the core (the stubs of build_landing and of the core's routes: the address is at 2, or at 30 behind the two checks of its signal route). */
++static int old_core_reached(const old_block_t b[OLD_BLOCKS])
++{
++  for (unsigned i = 0; i < FW1060_CFI_PAIR_COUNT + OLD_ROUTES; ++i) {
++    const uint64_t landing = i < FW1060_CFI_PAIR_COUNT ? KERNEL_ADDRESS_TEXT_BASE + g_fw1060_profile.cfi_pairs[i].landing_offset : old_route_landing(i - FW1060_CFI_PAIR_COUNT);
++    uint8_t bytes[38];
++    uint64_t first, gated;
++    if (!landing || !loader_xom_text_ok(landing) || kernel_copyout(landing, bytes, sizeof(bytes)))
++      return 1;
++    memcpy(&first, bytes + 2, 8);
++    memcpy(&gated, bytes + 30, 8);
++    if (old_inside(b, first) || old_inside(b, gated))
++      return 1;
++  }
++  return 0;
++}
++
++/* Point 4: every journal entry names the page-table entry of its page, the same physical page, and an ordinary data page as what it was; the other blocks are ordinary data pages. */
++static int old_core_pages_ok(uint64_t pmap, const phase2_router_global_t *g, const old_block_t b[OLD_BLOCKS])
++{
++  for (unsigned i = OLD_CODE + 1; i < OLD_BLOCKS; ++i)
++    for (uint64_t at = 0; at < b[i].size; at += 0x1000) {
++      uint64_t leaf = 0, value = 0;
++      unsigned levels = 0;
++      if (find_mapping_leaf(pmap, b[i].address + at, &leaf, &value, &levels) || !(value & FW1060_PAGE_PRESENT) || !(value & FW1060_PAGE_WRITABLE) || !(value & FW1060_PAGE_NX))
++        return 0;
++    }
++  phase3_code_journal_t h;
++  const uint64_t journal = g->state_address + PHASE3_JOURNAL_OFFSET, pages = g->code_size / 0x1000;
++  if (kernel_copyout(journal, &h, offsetof(phase3_code_journal_t, entries)) || h.magic != PHASE3_JOURNAL_MAGIC || h.count != pages ||
++      pages > (g->state_size - PHASE3_JOURNAL_OFFSET - offsetof(phase3_code_journal_t, entries)) / sizeof(phase3_code_page_entry_t))
++    return 0;
++  for (uint64_t i = 0; i < pages; ++i) {
++    phase3_code_page_entry_t e;
++    uint64_t leaf = 0, value = 0;
++    unsigned levels = 0;
++    if (kernel_copyout(journal + offsetof(phase3_code_journal_t, entries) + i * sizeof(e), &e, sizeof(e)) ||
++        find_mapping_leaf(pmap, g->code_address + i * 0x1000, &leaf, &value, &levels) || levels != 4 || leaf != e.leaf_address ||
++        ((value ^ e.original) & 0x000ffffffffff000ULL) || !(e.original & FW1060_PAGE_PRESENT) || !(e.original & FW1060_PAGE_WRITABLE) || !(e.original & FW1060_PAGE_NX))
++      return 0;
++  }
++  return 1;
++}
++
++static int old_core_free(int client, uint64_t cave, uint64_t pmap, old_cores_t *r, unsigned index, const phase2_router_global_t *g, const old_block_t b[OLD_BLOCKS])
++{
++  const uint64_t type = KERNEL_ADDRESS_TEXT_BASE + g_fw1060_profile.malloc_type_offset;
++  temporary_route_t route = {.client = client, .cave = cave};
++  uint8_t handler[TEMP_HANDLER_MAX] = {0};
++  reinit_prod_t rp;
++  uint64_t bytes = 0;
++  unsigned freed = 0;
++  memset(&rp, 0, sizeof(rp));
++  rp.client = client;
++  rp.cave = cave;
++  rp.pmap = pmap;
++  rp.page = &g_keep_boot.page;
++  rp.ga = g->state_address;
++  rp.ma = g->state_address + PHASE3_MODULE_OFFSET;
++  rp.journal_address = g->state_address + PHASE3_JOURNAL_OFFSET;
++  rp.journal_pages = g->code_size / 0x1000;
++  if (!old_core_pages_ok(pmap, g, b) || rp_leaves(&rp, 0))
++    return -1;
++  if (temporary_route_open(&route, &g_keep_boot.page, handler, loader_build_free_handler(handler, b[0].address, type))) {
++    (void)temporary_route_close(&route);
++    return -1;
++  }
++  if (!old_cores_drop(r, index))
++    for (; freed < OLD_BLOCKS && !loader_free_call(&route, b[freed].address, type); ++freed)
++      bytes += b[freed].size;
++  (void)temporary_route_close(&route);
++  (void)p3phase(client, freed == OLD_BLOCKS ? "old-core-freed" : "old-core-partly-freed", g->code_address, bytes);
++  return 0;
++}
++
++static int old_cores_page(int client, uint64_t cave)
++{
++  if (!g_keep_boot_valid) {
++    loader_bootstrap_t boot;
++    if (loader_prepare_exec_page(cave, &boot))
++      return -1;
++    if (boot.clone_pipe_read >= 0) {
++      close(boot.clone_pipe_read);
++      boot.clone_pipe_read = -1;
++    }
++    g_keep_boot = boot;
++    g_keep_boot_valid = 1;
++  }
++  return validate_mapping_contracts(client, &g_keep_boot.page) || local_sync_pin(client, cave, &g_keep_boot.page);
++}
++
++/* One look at every core left aside.  cave and current: the scratch and the router of the installed core. */
++static void p3_old_cores(int client, uint64_t cave, uint64_t current, int beside)
++{
++  old_cores_t r;
++  uint64_t pmap = 0;
++  int ready = 0;
++  if (old_cores_read(&r) || !r.count || loader_xom_pmap(&pmap))
++    return;
++  for (unsigned i = (unsigned)r.count; i-- > 0;) {
++    old_core_t *c = &r.core[i];
++    phase2_router_global_t g;
++    phase3_module_state_t m;
++    old_block_t b[OLD_BLOCKS];
++    int busy;
++    if (c->global_address == current) {          /* the launch that left it aside was interrupted, and it is in use again */
++      if (old_cores_drop(&r, i))
++        break;
++      continue;
++    }
++    if (beside && c->launch_only)
++      continue;
++    if (old_core_blocks(c, &g, &m, b) || old_inside(b, cave) || old_inside(b, current)) {
++      (void)p3phase(client, "old-core-unreadable", c->global_address, 0);
++      continue;
++    }
++    busy = old_core_busy(c, b);
++    if (busy) {
++      (void)p3phase(client, "old-core-busy", c->global_address, (uint64_t)busy);
++      continue;
++    }
++    if (!ready) {
++      if (old_cores_page(client, cave)) {
++        (void)p3phase(client, "old-core-no-page", c->global_address, 0);
++        break;
++      }
++      ready = 1;
++    }
++    if (old_core_finish(client, cave, pmap, c, &m, beside)) {
++      if (c->launch_only && old_cores_write(&r))
++        break;
++      continue;
++    }
++    rp_pause(NULL, 200);
++    if (old_core_busy(c, b) || old_core_reached(b)) {
++      (void)p3phase(client, "old-core-still-reached", c->global_address, 0);
++      continue;
++    }
++    if (old_core_free(client, cave, pmap, &r, i, &g, b)) {
++      (void)p3phase(client, "old-core-pages-changed", c->global_address, 0);
++      continue;
++    }
++    if (old_cores_read(&r) || i > r.count)
++      break;
++  }
++  if (!beside && !ready && r.count)
++    (void)old_cores_page(client, cave);          /* a loader with its page prepared stays after the launch and looks again */
++  local_sync_unpin(client);
++}
++
++/* The resident loader between two launches, once a second (loader_ack_open).  There is no collector to tell. */
++static void old_cores_idle(void)
++{
++  static uint64_t due;
++  struct timespec t;
++  uint64_t now, cave = 0;
++  phase2_locator_t locator;
++  if (!g_old_cores || !g_keep_boot_valid || clock_gettime(CLOCK_MONOTONIC, &t))
++    return;
++  now = (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
++  if (!due)
++    due = now + OLD_CORES_TICK_MS;
++  if (now < due)
++    return;
++  g_loader_ack_client = -1;
++  if (!loader_fw_table_open(kernel_get_fw_version(), sceKernelGetMainSocId(), &g_loader_fw_table_owned, &g_loader_fw_table_size)) {
++    g_loader_fw_table = g_loader_fw_table_owned;
++    if (loader_fw_locator_read(&cave, &locator) == 1)
++      p3_old_cores(-1, cave, locator.global_address, 1);
++    free(g_loader_fw_table_owned);
++    g_loader_fw_table_owned = NULL; g_loader_fw_table = NULL; g_loader_fw_table_size = 0;
++  }
++  (void)clock_gettime(CLOCK_MONOTONIC, &t);
++  due = (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000 + OLD_CORES_TICK_MS;
++}
+diff -r a/loader_reinit1060.inc b/loader_reinit1060.inc
+--- a/loader_reinit1060.inc
++++ b/loader_reinit1060.inc
+@@ -564,6 +564,11 @@
+   return 0;
+ }
+ 
++#if defined(PHASE3_SESSION_LOOP) && defined(PHASE3_LOCAL_SYNC)
++#define PHASE3_OLD_CORES
++static void p3_old_cores(int client, uint64_t cave, uint64_t current, int beside);
++#endif
++
+ /* Entry point used by main() instead of p3_resume when a module is already present on this boot. */
+ static int p3_reinit(int client, uint64_t cave, const phase2_locator_t *locator, const uint8_t *flat,
+                      size_t flat_size)
+@@ -682,6 +687,9 @@
+       return sstatus;
+     if (kernel_copyout(rp.ga, &g, sizeof(g)) || kernel_copyout(rp.ma, &m, sizeof(m)) || m.state != PHASE3_MODULE_PREPARED || m.init_calls || m.hello_calls)
+       return REINIT_STATE_FAILED;
++#ifdef PHASE3_OLD_CORES
++    p3_old_cores(client, cave, rp.ga, 0);    /* no core runs now: an old one can take what it put into the kernel out again */
++#endif
+     if (p3_attach_and_run(client, &g, rp.ga, &m, rp.ma, &blob))
+       return 52;
+     if (kernel_copyout(rp.ga, &g, sizeof(g)) || kernel_copyout(rp.ma, &m, sizeof(m)) || g.attachment_count || g.inflight || m.attached_proc || m.inflight || m.quarantined)
+@@ -777,6 +785,9 @@
+   if (kernel_copyout(rp.ga, &g, sizeof(g)) || kernel_copyout(rp.ma, &m, sizeof(m)) ||
+       m.state != PHASE3_MODULE_PREPARED || m.init_calls || m.hello_calls)
+     return REINIT_STATE_FAILED;
++#ifdef PHASE3_OLD_CORES
++  p3_old_cores(client, cave, rp.ga, 0);
++#endif
+   if (p3_attach_and_run(client, &g, rp.ga, &m, rp.ma, &blob))
+     return 52;
+   if (kernel_copyout(rp.ga, &g, sizeof(g)) || kernel_copyout(rp.ma, &m, sizeof(m)) || g.attachment_count ||
+diff -r a/phase3_runtime1060.c b/phase3_runtime1060.c
+--- a/phase3_runtime1060.c
++++ b/phase3_runtime1060.c
+@@ -899,7 +899,7 @@
+ 
+ /*
+  * The installed core cannot be used again (it did not stop, or its memory did not take the new image): leave it and everything it holds where it is, and let the caller install a new one in new
+- * kernel memory.  About 65 MiB stay with the old one.  The two do not disturb each other: p3_install takes the landings over, the old core's routes are overwritten by the new core's own
++ * kernel memory.  About 65 MiB stay with the old one until it has stopped (loader_old_cores1060.inc).  The two do not disturb each other: p3_install takes the landings over, the old core's routes are overwritten by the new core's own
+  * (ps5_cfi_route.h accepts its own stub), and each core answers only for the threads, sockets and controller process it knows.  What the old core was doing is reported first: if the
+  * new core does not come up, this is what is left to find out why.  0 = the failure is not the old core's, or this process is still on a core's vector and only another one can go on.
+  */
+@@ -944,6 +944,10 @@
+ #undef V
+ }
+ 
++#ifdef PHASE3_OLD_CORES
++#include "loader_old_cores1060.inc"
++#endif
++
+ static int p3_set_core_aside(int client,const phase2_locator_t *locator,int status){
+   phase2_router_global_t g;phase3_module_state_t m;uint64_t proc=kernel_get_proc(getpid()),vector=0;
+   if(!((status>=60&&status<=68)||status==74))return 0;
+@@ -958,6 +962,9 @@
+     LOADER_MARK("old-core-router",((uint64_t)g.state<<32)|g.attachment_count,((uint64_t)g.inflight<<32)|g.quarantined);
+     LOADER_MARK("old-core-module",((uint64_t)m.state<<32)|m.inflight,m.attached_proc);
+     LOADER_MARK("old-core-memory",g.code_address,g.state_address);
++#ifdef PHASE3_OLD_CORES
++    old_core_record(client,locator->global_address);
++#endif
+ #ifdef PHASE3_REINIT
+     {
+       const reinit_ops_t ops={.read=rp_read};
+@@ -1089,8 +1096,13 @@
+       status=74;
+     } else
+ #ifdef PHASE3_REINIT
++    {
++#ifdef PHASE3_OLD_CORES
++    old_core_note_app(&g);
++#endif
+     /* Module already present on this boot: finalize it, overwrite the pinned block with this blob, re-run. */
+     status=p3_reinit(client,cave,&locator,flat,flat_size);
++    }
+ #else
+     status=p3_resume(client,&locator,flat,flat_size);
+ #endif
+@@ -1187,6 +1199,9 @@
+ #ifdef PHASE3_SESSION_LOOP
+ int main(void){
+   int status;
++#ifdef PHASE3_OLD_CORES
++  g_loader_idle=old_cores_idle;
++#endif
+   do{g_loop_more=0;status=loader_run_once();}while(g_loop_more);
+   return status;
+ }

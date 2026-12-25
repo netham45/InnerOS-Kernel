@@ -1469,12 +1469,12 @@ void ps5_panicdump_quiesce(void)
     pd_c.alive = 0;
 }
 
-void ps5_panicdump_disarm(const struct ps5_bases *b)
+static void pd_disarm(int only_own)
 {
-    (void)b;
     if (!pd_c.armed)
         return;
-    pd_wr64(pd_t(PD_PAD_SLOT), 0);                                           /* first: no new entry reaches the core */
+    if (!only_own || *(const volatile ps5_u64 *)(unsigned long)pd_t(PD_PAD_SLOT) == (ps5_u64)(unsigned long)&pd_desc)
+        pd_wr64(pd_t(PD_PAD_SLOT), 0);                                       /* first: no new entry reaches the core */
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     pd_desc.magic = 0;
     pd_c.armed = 0;
@@ -1483,4 +1483,15 @@ void ps5_panicdump_disarm(const struct ps5_bases *b)
     pd_c.thread_up = 0;
     pd_desc.entry = pd_desc.rec_entry = pd_desc.stack_top = pd_desc.rec_stack_top = 0;
     pd_c.alive = 0;
+}
+
+void ps5_panicdump_disarm(const struct ps5_bases *b)
+{
+    (void)b;
+    pd_disarm(0);
+}
+
+void ps5_panicdump_leave(void)
+{
+    pd_disarm(1);
 }

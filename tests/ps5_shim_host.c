@@ -1145,6 +1145,34 @@ static void test_route_stage(void)
     CHECK_EQ(ps5_sealed, 1);
     CHECK_EQ(cfi_fake_landing(PS5_ROUTE_SYSCALL, &h), 2);
     CHECK(cfi_fake_mapping_stock());
+    /* FINI beside a newer core: refused without a change while anything of the core runs; then only the landings that still lead into its own image become stock again */
+    cfi_fake_setup(TEXT_BASE);
+    core_reset();
+    kernel_reset();
+    CHECK_EQ(run_stage(2), ST(2, 2, PS5_E_OK));
+    {
+        const struct ps5_bases b = { TEXT_BASE, TEXT_BASE };
+
+        CHECK_EQ(ps5_cfi_route(&b, PS5_ROUTE_SYSCALL, ctx.module_base + 0x40), 0);
+        CHECK_EQ(ps5_cfi_route(&b, PS5_ROUTE_SENDSIG, ctx.module_base + ctx.image_size), 0);    /* the newer core's: just past this image */
+        CHECK_EQ(ps5_cfi_route(&b, PS5_ROUTE_TRAP, ctx.module_base - 8), 0);
+    }
+    uap[PS5_UAP_MAGIC] = 0;
+    uap[PS5_UAP_OP] = PS5_OP_FINI;
+    CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_FINI_BESIDE, td, uap), 22);
+    uap[PS5_UAP_OP] = PS5_OP_FINI_BESIDE;
+    lkl_keep.life[LKL_LIFE_KTHREAD] = 1;
+    CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_FINI_BESIDE, td, uap), LKL_EBUSY);
+    CHECK_EQ(cfi_fake_landing(PS5_ROUTE_SYSCALL, &h), 1);
+    CHECK_EQ(ps5_fini_partial, 0);
+    lkl_keep.life[LKL_LIFE_KTHREAD] = 0;
+    CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_FINI_BESIDE, td, uap), 0);
+    CHECK_EQ(retval0(), PS5_FINI_RESULT);
+    CHECK_EQ(ps5_sealed, 1);
+    CHECK_EQ(ps5_cfi_routed(), 0);
+    CHECK_EQ(cfi_fake_landing(PS5_ROUTE_SYSCALL, &h), 2);
+    CHECK_EQ(cfi_fake_landing(PS5_ROUTE_SENDSIG, &h), 0);                        /* the gated stub, not stock */
+    CHECK_EQ(cfi_fake_landing(PS5_ROUTE_TRAP, &h), 1);
     /* FINI with socket upcalls still armed: refused (EBUSY, PS5_E_FINI_ROUTES, detail 0x100 | min(live, 0xff), the ring line), the route stays installed and nothing is sealed (removing it would leave the armed
      * sockbufs on the stock thunk, whose landing is Sony's stripped int3 stub); once they are cleared FINI succeeds and removes the route */
     cfi_fake_setup(TEXT_BASE);
