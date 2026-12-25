@@ -1,7 +1,30 @@
 name: Test InnerOS Kernel
+run-name: Tests ${{ inputs.label }}
 
+# Dispatch with tools/ci-test.py, which builds the patch from the working tree.
 on:
   workflow_dispatch:
+    inputs:
+      patch:
+        description: base64 of an xz compressed diff applied to the head before the tests
+        type: string
+      jobs:
+        description: 'Jobs to run: core loader uml asan vm'
+        type: string
+        default: core loader uml asan
+      tests:
+        description: Only these tests (tests/*_host.py names, separated by spaces); empty runs every test of the chosen jobs
+        type: string
+      label:
+        description: Name of the run
+        type: string
+      scenario:
+        description: 'vm job: testbed/run.py scenarios, separated by spaces'
+        type: string
+        default: acceptance
+      frontend_patch:
+        description: 'vm job: like patch, for InnerOS-Frontend main'
+        type: string
 
 permissions:
   contents: read
@@ -11,7 +34,40 @@ defaults:
     shell: bash
 
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      uml: ${{ steps.plan.outputs.uml }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/apply-patch
+        with:
+          patch: ${{ inputs.patch }}
+      - id: plan
+        env:
+          TESTS: ${{ inputs.tests }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          from pathlib import Path
+          wanted = {Path(t).stem for t in os.environ['TESTS'].split()}
+          shards = 1 if wanted else 4
+          uml = sorted(p.stem for p in Path('tests').glob('*_uml_host.py') if not wanted or p.stem in wanted)
+          print('shards=' + json.dumps([f'{i}/{shards}' for i in range(1, shards + 1)]))
+          print('uml=' + json.dumps(uml))
+          PY
+
   core:
+    needs: plan
+    if: contains(inputs.jobs, 'core')
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
@@ -27,6 +83,9 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - uses: ./.github/actions/apply-patch
+        with:
+          patch: ${{ inputs.patch }}
       - name: Install host dependencies
         run: |
           sudo apt-get update
@@ -50,7 +109,7 @@ jobs:
           rootfs['battery_busybox'](Path('build/ps5core-p3'))
           PY
       - name: Save the verified BusyBox test fixture
-        if: steps.busybox-cache.outputs.cache-hit != 'true' && github.event_name == 'workflow_dispatch'
+        if: steps.busybox-cache.outputs.cache-hit != 'true' && strategy.job-index == 0
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: build/ps5core-p3/battery-deps/busybox
@@ -75,11 +134,14 @@ jobs:
       - name: Run snapshot-compatible host tests
         env:
           LKL_KERNEL_SRC: ${{ runner.temp }}/lkl-upstream
+          TESTS: ${{ inputs.tests }}
+          SHARD: ${{ matrix.shard }}
         run: |
           ccache --zero-stats
-          python3 ps5/release/test-core-ci.py
+          python3 ps5/release/test-core-ci.py --shard "$SHARD" $TESTS
           ccache --show-stats > "$RUNNER_TEMP/kernel-host-ccache.stats"
       - name: Save the host compiler seed
+        if: strategy.job-index == 0
         uses: ./.github/actions/build-cache
         with:
           mode: save
@@ -92,13 +154,14 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: inneros-sound-host-test-failure
+          name: inneros-sound-host-test-failure-${{ strategy.job-index }}
           path: |
             build/core-snd-host/result.json
             build/core-snd-host/failure.log
           if-no-files-found: ignore
 
   loader:
+    if: contains(inputs.jobs, 'loader')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -108,17 +171,108 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0 # the update test builds the released loaders from their own files
+      - uses: ./.github/actions/apply-patch
+        with:
+          patch: ${{ inputs.patch }}
       - uses: ./.github/actions/loader-source
         with:
           repository: ${{ vars.INNEROS_MODULE_LOADER_REPOSITORY }}
           token: ${{ secrets.INNEROS_MODULE_LOADER_TOKEN }}
       - name: Run loader source host tests
+        env:
+          TESTS: ${{ inputs.tests }}
         run: |
           ln -s "$GITHUB_WORKSPACE/loader-source" "$HOME/ps5_module_loader"
           mkdir -p "$HOME/inneros"
           ln -s "$GITHUB_WORKSPACE/loader-source" "$HOME/inneros/InnerOS-Loader"
           mkdir -p build
-          for name in auto hold localsync pad soft layout_reload fini_retry xom_guard launch; do
-            python3 "tests/ps5_loader_${name}_host.py"
+          for file in tests/ps5_loader_*_host.py; do
+            test=$(basename "$file" .py)
+            [[ -z "$TESTS" || " $TESTS " == *"$test"* ]] || continue
+            python3 "$file" $([[ $test != ps5_loader_deploy_host ]] || echo LoaderRunHost)
           done
-          python3 tests/ps5_loader_deploy_host.py LoaderRunHost
+
+  uml:
+    needs: plan
+    if: contains(inputs.jobs, 'uml') && needs.plan.outputs.uml != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        test: ${{ fromJSON(needs.plan.outputs.uml) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/apply-patch
+        with:
+          patch: ${{ inputs.patch }}
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bc bison flex
+      - uses: ./.github/actions/lkl-source
+      - name: Boot the User-Mode Linux test
+        env:
+          TEST: ${{ matrix.test }}
+        run: python3 "tests/$TEST.py" --source "$RUNNER_TEMP/lkl-upstream" --work "$RUNNER_TEMP/uml" --jobs "$(nproc)"
+
+  asan:
+    if: contains(inputs.jobs, 'asan')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/apply-patch
+        with:
+          patch: ${{ inputs.patch }}
+      - name: Device models under AddressSanitizer and UBSan
+        env:
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: core/dev/test/run.sh -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
+
+  vm:
+    if: contains(inputs.jobs, 'vm')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      TB_POOL_MIB: '4096'
+      TB_VM_MEM_MIB: '8192'
+      TB_VM_SMP: '4'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/apply-patch
+        with:
+          patch: ${{ inputs.patch }}
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: netham45/InnerOS-Frontend
+          ref: main
+          path: frontend
+          persist-credentials: false
+      - uses: ./.github/actions/apply-patch
+        with:
+          patch: ${{ inputs.frontend_patch }}
+          directory: frontend
+      - uses: ./.github/actions/lkl-source
+      - name: Make this machine the VM host
+        run: testbed/ci/host.sh "$RUNNER_TEMP/lkl-upstream"
+      - name: Run the test bed
+        env:
+          SCENARIO: ${{ inputs.scenario }}
+        run: |
+          mv frontend "$RUNNER_TEMP/frontend"
+          args=()
+          for name in $SCENARIO; do args+=(--scenario "$name"); done
+          KVM_KMOD_KEY="$HOME/.ssh/tb" TB_INPUTS="$RUNNER_TEMP/tb-inputs" TB_FRONTEND="$RUNNER_TEMP/frontend" python3 testbed/run.py new "${args[@]}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: testbed
+          path: testbed/artifacts/new/
+          if-no-files-found: ignore

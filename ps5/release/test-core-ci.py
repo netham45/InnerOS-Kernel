@@ -64,7 +64,13 @@ def main():
     sys.path.insert(0, str(ROOT / 'tests'))
     Path('build/ps5core-work').mkdir(parents=True, exist_ok=True)
     failures = []
-    tests = [Path(path) for path in sys.argv[1:]] or sorted(Path('tests').glob('*_host.py'))
+    args = sys.argv[1:]
+    shard, shards = 1, 1
+    if args[:1] == ['--shard']:     # --shard I/N: every Nth test of the list, so that N machines share the suite
+        shard, shards = map(int, args[1].split('/'))
+        args = args[2:]
+    tests = [Path(path) for path in args] or sorted(Path('tests').glob('*_host.py'))
+    tests = tests[shard - 1::shards]
     for test in tests:
         name = test.stem
         if name in SKIP:

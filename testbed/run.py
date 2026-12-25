@@ -48,11 +48,11 @@ SLOT = 1
 KTRACE_GPUD = ''   # '1': boot.sh traces gpud's system calls (--ktrace-gpud)
 MGMT_PORT = 2300 + SLOT * 10
 GUEST_PORT = MGMT_PORT + 2
-VM_MEM_MIB = 10240
-VM_SMP = 6
+VM_MEM_MIB = int(os.environ.get('TB_VM_MEM_MIB') or 10240)     # smaller on a smaller machine (the CI job)
+VM_SMP = int(os.environ.get('TB_VM_SMP') or 6)
 HOST_KEY = '/root/klkl/id_ed25519'          # the harness key on kvmhost (same key as the workstation's)
 
-POOL_TOTAL_MIB = 11712 // 2                 # the console's direct pool, halved
+POOL_TOTAL_MIB = int(os.environ.get('TB_POOL_MIB') or 11712 // 2)      # the console's direct pool, halved
 HOST_MIN_MIB = 736 // 2                     # compositor + display (224) and gpud heap + stacks (512), halved
 # old: the guest donation of the console session each scenario comes from, halved (R1 26,914 s 10 GiB; R2 27,273 s 6 GiB; pf282/pf276 3 GiB;
 # BL4 6 GiB; pf286 6 GiB); acceptance runs the no-split sizing on both sides.
@@ -181,7 +181,12 @@ def harness(*argv, timeout=900):
 def vm_up():
     harness('up', '--tier', '14', '--mem-mib', str(VM_MEM_MIB), '--smp', str(VM_SMP), '--forward', f'{GUEST_PORT}:22', '--timeout', '300')
     if vm('test -f /home/builder/lkl-inputs/rootfs.base.ext4 && test -x /usr/local/bin/meson', check=False).returncode:
-        harness('stage-inputs', '--timeout', '900')
+        inputs = os.environ.get('TB_INPUTS')   # a folder with rootfs.base.ext4 and cidata.img, instead of the host's shared pinned ones
+        if inputs:
+            vm('mkdir -p /home/builder/lkl-inputs')
+            run(['rsync', '-aS', '-e', shlex.join(VM_SSH[:-1]), f'{inputs}/', 'root@127.0.0.1:/home/builder/lkl-inputs/'], timeout=900)
+        else:
+            harness('stage-inputs', '--timeout', '900')
         vm('env ASSUME_ALWAYS_YES=yes pkg install -y ca_root_nss meson ninja pkgconf python3 py312-pyyaml vulkan-headers '
            'vulkan-loader libdrm libepoxy libepoll-shim mesa-libs mesa-dri git gmake', timeout=1800)
 
@@ -917,6 +922,7 @@ def main():
     vm_stage(a.side, side_dir, build=not a.skip_build)
     golden(a.side)
     results = {}
+    failed = False
     for name in a.scenario or SCENARIOS:
         for attempt in range(3):
             results[name] = scenario(a.side, name, side_dir)
@@ -930,7 +936,8 @@ def main():
     for k, v in results.items():
         expected = v['failure_shown'] if a.side == 'old' else v['passed']
         print(f"{a.side} {k}: {'AS EXPECTED' if expected else 'NOT AS EXPECTED'}: {v['summary']}")
-    return 0
+        failed |= not expected
+    return int(failed)
 
 
 if __name__ == '__main__':

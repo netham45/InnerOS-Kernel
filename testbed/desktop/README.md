@@ -80,3 +80,9 @@ Each session has a directory in `testbed/artifacts/desktop/`: `verdict.json`, `s
 `steps.jsonl`, `stats.jsonl`, `core-ring.log`, `gpud.log`, `guest-journal.txt`, and `compositor-backtrace.txt` after a crash.
 
 What stands in for the console, and what the check can't see, is at the top of `check.py`.
+# Tests on GitHub
+
+`tools/ci-test.py core/dev/dev_blk.c tests/storage_host.py` runs the kernel's jobs on GitHub with your files on top of the pushed head: no branch, tag or commit.
+`--jobs 'core loader uml asan vm'` and `--tests tests/x_host.py` narrow or widen the run; `vm` is `testbed/run.py new` in a FreeBSD VM on the runner.
+`--frontend` does the same for InnerOS-Frontend: jobs `compositor gpud asan`, `--tests` names meson tests of gpud.
+Inputs are limited to 64 KB (compressed); commit in smaller pieces if yours is bigger. The locks for kvmhost: `flock /root/lanes/{desk,game,small}.lock`.
