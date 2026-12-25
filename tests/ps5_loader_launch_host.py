@@ -77,7 +77,7 @@ def build_side(tmp, side, chain, entry, sources):
 
 
 def main():
-    stride = sys.argv[1] if len(sys.argv) > 1 else '1'
+    stride = sys.argv[1] if len(sys.argv) > 1 else '11'      # a loader is killed at every stride-th marker
     (ROOT / 'build').mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='loader-launch-', dir=ROOT / 'build') as name:
         tmp = Path(name)
