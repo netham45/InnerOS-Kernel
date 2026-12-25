@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""The desktop release check: the user's Bazzite desktop on the whole stack, on kvmhost. One command, one result, about 15 minutes.
+"""The desktop release check: the user's Bazzite desktop on the whole stack, on kvmhost. One command, one result, about 25 minutes.
 
-    testbed/desktop/check.py --frontend v0.1.67-pf353 --core v0.1.72-pf209
+    testbed/desktop/check.py --frontend v0.1.67-pf355 --core v0.1.72-pf210
     testbed/desktop/check.py --frontend REV --core REV --keep        # leaves the VM up afterwards
     testbed/desktop/check.py image                                   # once: installs Bazzite on kvmhost, about 35 minutes
     testbed/desktop/check.py judge testbed/artifacts/desktop/RUN      # judges saved evidence again
@@ -25,6 +25,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -132,9 +133,11 @@ def prepare(core_rev, frontend_rev):
     options = CORE_OPTIONS + CONSOLE_GPU
     if kvm(f'test -f {STORE}/image/deployment.json', check=False).returncode:
         raise Broken('there is no Bazzite disk on kvmhost yet: run `testbed/desktop/check.py image` once')
-    core, frontend = f'core-{core_rev[:12]}-{digest(options, CORE_EDIT)}', f'frontend-{frontend_rev[:12]}-{bed_id()}'
+    core = f'core-{core_rev[:12]}-{digest(options, CORE_EDIT)}'
     mesa = 'mesa-' + digest(*(git(FRONTEND, 'rev-parse', f'{frontend_rev}:{p}') for p in ('deps/mesa/patches', 'deps/versions.lock.json')),
-                            (HERE.parent / 'vm/mesa.sh').read_text(), (HERE / 'vm/pieces.sh').read_text(), (HERE / 'layer/radv_retire.py').read_text())
+                            (HERE.parent / 'vm/mesa.sh').read_text(), (HERE / 'vm/pieces.sh').read_text(), (HERE / 'layer/radv_retire.py').read_text(),
+                            *(p.read_text() for p in sorted((HERE.parent / 'vm/mesa-patches').glob('*.patch'))))
+    frontend = f'frontend-{frontend_rev[:12]}-{digest(bed_id(), mesa)}'          # it is linked to that Mesa by its path
     missing = [n for n in (core, mesa, frontend) if not have(n)]
     if core in missing:
         log(f'building the core {core_rev[:12]}')
@@ -145,7 +148,7 @@ def prepare(core_rev, frontend_rev):
         build(core, mesa, frontend, frontend_rev, missing)
     vm_up(VM_MIB)
     load((core, mesa, frontend))
-    return core, frontend
+    return core, mesa, frontend
 
 
 def load(pieces):
@@ -261,18 +264,20 @@ def make_image():
 
 
 # ---- one session --------------------------------------------------------------------------------------------------------
-def session(core, frontend, a):
+def session(core, frontend, a, label, login=False):
     ostree, mounts = bazzite_boot(json.loads(kvm(f'cat {STORE}/image/deployment.json').stdout))
     config = {'core': core, 'frontend': frontend, 'guest_mib': GUEST_MIB, 'host_mib': HOST_MIB, 'guest_cpus': VM_CPUS, 'swap_mib': 4096,
-              'display': a.display, 'small': a.small, 'rounds': a.rounds, 'settle_s': 12, 'mounts': mounts,
+              'display': a.display, 'small': a.small, 'rounds': a.rounds, 'settle_s': 12, 'contexts': a.contexts, 'login': login,
+              'force_order': login and not a.unforced, 'mounts': mounts,
               'cmdline': f'loglevel=7 printk.devkmsg=on console=ttyLKL0 {ostree} zswap.enabled=0'}
-    out = ROOT / 'testbed/artifacts/desktop' / f'{time.strftime("%Y%m%dT%H%M%S")}-{a.label}'
+    out = ROOT / 'testbed/artifacts/desktop' / f'{time.strftime("%Y%m%dT%H%M%S")}-{label}'
     out.mkdir(parents=True)
     (out / 'config.json').write_text(json.dumps({**config, 'frontend_rev': a.frontend, 'core_rev': a.core}, indent=1))
     remote = f'{TB}/runs/session'
     vm(f'rm -rf {remote} && mkdir -p {remote} && cat > {remote}/config.json', input=json.dumps(config))
     kvm(f'{HOST_TO_VM} root@127.0.0.1 "umask 077; cat > /root/guest_key" < {STORE}/image/guest_key')
-    log('session: boot, drive, halt')
+    if not login:
+        log('session: boot, drive, halt')
     with subprocess.Popen([*VM_SSH, 'root@127.0.0.1', f'python3 {TB}/testbed/desktop/vm/drive.py {remote}/config.json {remote}'],
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
         # SIGINT: it saves the evidence and halts the guest
@@ -294,9 +299,47 @@ def session(core, frontend, a):
     return out
 
 
+def logins(core, frontend, pieces, a):
+    """Boot, log in, halt, each time in a new VM: does the desktop come up, and does the core keep the order of a program's commands? Ends at the
+    third failure."""
+    bad, held, programs = [], 0, 0
+    for n in range(1, a.logins + 1):
+        vm_up(VM_MIB)
+        load(pieces)
+        out = session(core, frontend, a, f'{a.label}-login{n:02}', login=True)
+        text = lambda name: (out / name).read_text(errors='replace') if (out / name).exists() else ''
+        outcome = json.loads(text('outcome.json') or '{"dead": "it was cut off"}')
+        if outcome.get('broken'):
+            raise Broken(f'{outcome["broken"]}; see {out}')
+        held += text('hold.log').count('\n')
+        programs += len(json.loads(text('queries.json') or '{"lost": []}')['lost'])
+        halted = [k for k in ('halt', 'reset', 'unload') if (outcome.get('halt') or {}).get(k) != 0]
+        why = outcome.get('dead') or (halted and f'no clean halt: {outcome.get("halt")}')
+        log(f'  login {n}: {why or "ok"}, {outcome.get("seconds")} s')
+        if why:
+            bad.append(f'login {n}: {why}; {out}')
+        else:
+            shutil.rmtree(out)
+        if len(bad) == 3:
+            break
+    print(f'\n{"FAIL" if bad else "ok  "} the desktop comes up: {len(bad)} of {n} logins failed' +
+          ('' if a.unforced else f' ({programs} runs of the query program, {held} replies held for the order)'))
+    print(''.join(f'       {line}\n' for line in bad), end='')
+    return 1 if bad else 0
+
+
 # ---- the verdict: only from what the product and the desktop already print ---------------------------------------------------
 def jsonl(path):
     return [json.loads(line) for line in path.read_text().splitlines() if line.startswith('{')] if path.exists() else []
+
+
+def software_driver_compiles(stacks):
+    """The one standstill that is the test bed's own: lavapipe holds its queue lock while LLVM compiles a shader inside a submission, and another
+    thread waits for that lock to create an object. The console has no lavapipe. Both threads must be in the recording."""
+    threads = re.split(r'\n(?=\s*\*? ?thread #\d+)', stacks[stacks.find('thread backtrace all'):])
+    busy = [t for t in threads if all(f in t for f in ('lvp_queue_submit', 'gallivm_jit_function', 'llvm::'))]
+    waiting = [t for t in threads if re.search(r'futex_wait.*\n.*lvp_\w*init.*\n.*lvp_Create|futex_wait.*\n.*lvp_Create', t)]
+    return bool(busy and waiting)
 
 
 def judge(out):
@@ -304,10 +347,14 @@ def judge(out):
     text = lambda name: (out / name).read_text(errors='replace') if (out / name).exists() else ''
     outcome, steps, stats = json.loads(text('outcome.json') or '{}'), jsonl(out / 'steps.jsonl'), jsonl(out / 'stats.jsonl')
     ring, gpud, journal = text('core-ring.log'), text('gpud.log'), text('guest-journal.txt')
-    if not steps:
-        raise Broken(f'the desktop never came up: {outcome.get("dead", "no outcome")}; see {out}')
+    if not steps and not outcome.get('ssh_s'):
+        raise Broken(f'the guest never came up: {outcome.get("dead", "no outcome")}; see {out}')
+    if outcome.get('broken'):
+        raise Broken(f'{outcome["broken"]}; see {out}')
     if not outcome:
         outcome = {'dead': 'it was cut off'}
+    if 'llvmpipe_clear_sample_functions_cache' in text('compositor-backtrace.txt').split('thread backtrace all')[0]:
+        raise Broken(f'the software Vulkan driver crashed (a lock missing in llvmpipe, which the console does not use): run it again; see {out}')
     checks = {}
 
     def check(name, bad, seen):
@@ -319,23 +366,45 @@ def judge(out):
         refused[cmd] += int(count)
     creates = {c: n for c, n in refused.items() if c in ('0x101', '0x10c', '0x204', '0xf02', '0xf03')}
     check('no GPU buffer refused', creates, f'refused creates {creates or 0}; other failed commands { {c: n for c, n in refused.items() if c not in creates} or 0}')
+    skipped = re.findall(r'context error reported[^\n]*|context \d+: \w+ at dword \d+ of \d+ failed[^\n]*', gpud)
+    check('gpud runs every GL command', skipped, f'{len(skipped)} errors' + (f', first: {skipped[0][:120]}' if skipped else ''))
     fb = re.findall(r'Invalid framebuffer status[^\n]*|Framebuffer incomplete[^\n]*|GL_FRAMEBUFFER_UNSUPPORTED|GL_OUT_OF_MEMORY[^\n]*', journal)
     check('no broken framebuffer', fb, f'{len(fb)} lines' + (f', first: {fb[0][:120]}' if fb else ''))
 
     # cursor commands are answered without the response counters (do_cursor in core/dev/dev_gpu_scanout.c)
     behind = lambda g: g['requests'] - g['resp_ok'] - g['resp_err'] - g['cursor_requests']
-    longest = start = 0
+    still, begin = [], None                 # [from, to]: requests waited and none came back between two samples
     for before, after in zip(gpu, gpu[1:]):
-        # the queue holds requests and none came back between two samples
         if behind(after['gpu']) > 0 and behind(before['gpu']) > 0 and after['gpu']['resp_ok'] == before['gpu']['resp_ok']:
-            start = start or before['t']
-            longest = max(longest, after['t'] - start)
+            begin = begin or before['t']
+            if still and still[-1][0] == begin:
+                still[-1][1] = after['t']
+            else:
+                still.append([begin, after['t']])
         else:
-            start = 0
-    check('the GPU command queue keeps moving', longest >= 10, f'longest standstill with requests waiting {longest:.0f} s, most requests waiting '
-                                                               f'{max((behind(r["gpu"]) for r in gpu), default=None)}')
-    waits = [int(m) for m in re.findall(r'gpu retire proof still waiting kind=\d+ res=\d+ waited_ms=(\d+)', ring)]
-    check('freed textures come back', waits and max(waits) >= 5000, f'{len(waits)} waits over the limit, longest {max(waits, default=0)} ms')
+            begin = None
+    recorded = [(float(t.split('\n', 1)[0]), t) for t in (f.read_text(errors='replace') for f in out.glob('standstill-*.txt'))]
+    long = [(a, b) for a, b in still if b - a >= 10]
+    # lldb needs a few seconds before the driver stamps the file
+    excused = [(a, b) for a, b in long if any(a <= at <= b + 10 and software_driver_compiles(text) for at, text in recorded)]
+    check('the GPU command queue keeps moving', len(excused) < len(long),
+          f'longest standstill with requests waiting {max((b - a for a, b in still), default=0):.0f} s, most requests waiting '
+          f'{max((behind(r["gpu"]) for r in gpu), default=None)}; {len(long)} of 10 s or more, {len(excused)} of them the software driver compiling a '
+          f'shader (its stacks say so)')
+    # A freed resource's proofs are asked one at a time per connection, so a burst of frees queues for 5 to 15 s on this slow GPU (measured: up to
+    # 13 s in the queue, under 1 s for one proof); the code has no limit of its own. What is held longer, or at the end, isn't in that queue.
+    longest = {}
+    for res, ms in re.findall(r'gpu retire proof still waiting kind=\d+ res=(\d+) waited_ms=(\d+)', ring):
+        longest[res] = max(longest.get(res, 0), int(ms))
+    leaked = sum(ms >= 30000 for ms in longest.values())
+    at_end = ring[steps[-1].get('ring', len(ring)):] if steps else ''
+    at_end = len(set(re.findall(r'still waiting kind=\d+ res=(\d+)', at_end[:m.start()] if (m := re.search(r'Stopping|Reached target .*(?:hutdown|ower)', at_end)) else at_end)))
+    # gpud logs the shape of most resources: a buffer's width is its bytes, a texture counts 4 bytes a pixel
+    shape = {m[0]: int(m[2]) * (1 if m[1] == '0' else 4 * int(m[3])) for m in
+             re.findall(r'res create id=(\d+) serial=\d+ target=(\d+) fmt=\d+ (\d+)x(\d+)', gpud)}
+    known = [shape[r] for r in longest if r in shape]
+    check('freed memory comes back', leaked or at_end, f'{leaked} held for 30 s or more, {at_end} at the end; slow (5 s or more): {len(longest)}, '
+          f'longest {max(longest.values(), default=0) / 1000:.0f} s, {sum(known) >> 20} MiB in the {len(known)} of known size')
     end = outcome.get('gpu_end')
     check('nothing waits at the end', end is None or behind(end) > 0, f'{behind(end) if end else "no answer"} requests unanswered')
 
@@ -364,7 +433,11 @@ def judge(out):
           f'running after the guest\'s end: {alive.get("compositor")}, exit status {left}')
     check('the kernel stays quiet', (bad := re.findall(r'BUG: [^\n]*|Oops[^\n]*|blocked for more than (?:[3-9]\d|\d{3,}) seconds[^\n]*|Kernel panic[^\n]*|core DEAD[^\n]*', ring)),
           f'{len(bad)} lines' + (f', first: {bad[0][:140]}' if bad else ''))
-    verdict = {'passed': all(c['passed'] for c in checks.values()), 'steps': len(steps), 'seconds': outcome.get('seconds'), 'checks': checks}
+    # what the compositor with gpud in it holds, from its own log: at rest, halfway, and with everything closed
+    rss = [int(kb) >> 10 for kb in re.findall(r'fe: beacon seq=\d+ up_ms=\d+ rss_kb=(\d+)', gpud)]
+    first, last = (next((i for i, r in enumerate(stats) if r['t'] >= s['t']), 0) / max(len(stats), 1) for s in ((steps[0], steps[-1]) if steps else ({'t': 0}, {'t': 0})))
+    memory = [rss[min(int(len(rss) * at), len(rss) - 1)] for at in (first, (first + last) / 2, last)] if rss else []
+    verdict = {'compositor_mib': memory, 'passed': all(c['passed'] for c in checks.values()), 'steps': len(steps), 'seconds': outcome.get('seconds'), 'checks': checks}
     (out / 'verdict.json').write_text(json.dumps(verdict, indent=1))
     return verdict
 
@@ -372,6 +445,7 @@ def judge(out):
 def show(verdict, out):
     for name, c in verdict['checks'].items():
         print(f"{'ok  ' if c['passed'] else 'FAIL'} {name}: {c['seen']}")
+    print(f"     compositor with gpud: {' MiB, '.join(map(str, verdict['compositor_mib']))} MiB resident at rest, halfway and at the end")
     print(f"\n{'PASS' if verdict['passed'] else 'FAIL'}: {verdict['steps']} steps in {verdict['seconds']} s; evidence in {out}")
     host = Path(out) / 'host.json'
     if host.exists() and (pressure := json.loads(host.read_text())['cpu_pressure_300s']) > 15:
@@ -386,6 +460,10 @@ def main():
     p.add_argument('--frontend', default='HEAD', help='commit or tag of ps5_wayland')
     p.add_argument('--core', default='HEAD', help='commit or tag of lkl-freebsd')
     p.add_argument('--rounds', type=int, default=3)
+    p.add_argument('--contexts', type=int, default=0, metavar='N', help='instead of the desktop script: N rounds of tiling and zoom while GL contexts come and go')
+    p.add_argument('--logins', type=int, default=3, metavar='N', help='after the session: N logins, each in a new VM, with the order forced that froze KWin (vm/hold_order.c)')
+    p.add_argument('--only-logins', action='store_true', help='no desktop session')
+    p.add_argument('--unforced', action='store_true', help='the logins without the forced order')
     p.add_argument('--display', default='3840x2160')
     p.add_argument('--small', default='1920x1080')
     p.add_argument('--limit', type=int, default=1500, help='seconds after which the session counts as hung')
@@ -401,14 +479,19 @@ def main():
         a.label = a.label or re.sub(r'[^A-Za-z0-9.-]+', '-', a.frontend)
         a.frontend, a.core = git(FRONTEND, 'rev-parse', a.frontend + '^{commit}'), git(ROOT, 'rev-parse', a.core + '^{commit}')
         started = time.monotonic()
-        core, frontend = prepare(a.core, a.frontend)
-        wait_for_cpus()
+        pieces = core, _, frontend = prepare(a.core, a.frontend)
+        code = 0
         try:
-            out = session(core, frontend, a)
+            if not a.only_logins:
+                wait_for_cpus()
+                out = session(core, frontend, a, a.label)
+                code = show(judge(out), out)
+            if a.logins:
+                code |= logins(core, frontend, pieces, a)
         finally:
             if not a.keep:
                 harness('reset', timeout=300)
-        code = show(judge(out), out)
+        print('\n' + ('FAIL' if code else 'PASS'))
         print(f'whole run: {(time.monotonic() - started) / 60:.1f} min')
         return code
     except (Broken, subprocess.TimeoutExpired) as error:

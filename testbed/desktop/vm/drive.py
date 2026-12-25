@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import socket
 import struct
@@ -161,7 +162,16 @@ def gpu_stats():
         return None
 
 
+def stacks():
+    """No GPU request came back for 4 s: what every thread of the compositor with gpud waits for (at most 5 times in a session)."""
+    n = len(list(RUN.glob('standstill-*.txt')))
+    if n < 5 and children['compositor'].poll() is None:
+        r = sh(['lldb', '-b', '-p', str(children['compositor'].pid), '-o', 'thread backtrace all', '-o', 'detach'], timeout=180)
+        (RUN / f'standstill-{n + 1}.txt').write_text(f'{time.time():.1f}\n{r.stdout}{r.stderr}')
+
+
 def sampler():
+    recording = threading.Thread()
     with open(RUN / 'stats.jsonl', 'a') as out:
         while not stopping.wait(2):
             row = {'t': round(time.time(), 2), 'gpu': gpu_stats()}
@@ -172,6 +182,11 @@ def sampler():
             out.write(json.dumps(row) + '\n')
             out.flush()
             stats.append(row)
+            standing = [r['gpu'] for r in stats[-3:] if r['gpu']]
+            if len(standing) == 3 and len({g['resp_ok'] + g['resp_err'] for g in standing}) == 1 and all(waiting(g) > 0 for g in standing):
+                if not recording.is_alive():        # beside the samples: attaching takes seconds
+                    recording = threading.Thread(target=stacks, daemon=True)
+                    recording.start()
 
 
 def waiting(g):
@@ -194,7 +209,7 @@ def step(name, action, changes=True, settle=1.0, seconds=25):
     global count, last_shot, still
     count += 1
     before, start = picture() or last_shot, time.time()
-    row = {'n': count, 't': round(start, 2), 'step': name}
+    row = {'n': count, 't': round(start, 2), 'step': name, 'ring': (RUN / 'core-ring.log').stat().st_size}
     value = action()
     if value is not None:
         row['result'] = str(value).strip()[:200]
@@ -361,6 +376,81 @@ def follow_log():
             time.sleep(0.2)
 
 
+def spins():
+    """Requests come and go by the thousand while no new frame appears: a program in the guest asks for something that never comes."""
+    recent = [r for r in stats[-4:] if r['gpu']]
+    if len(recent) < 4:
+        return False
+    a, b = recent[0], recent[-1]
+    return b['gpu']['sc_frames'] == a['gpu']['sc_frames'] and b['gpu']['requests'] - a['gpu']['requests'] > 3000 * (b['t'] - a['t'])
+
+
+def spin_evidence():
+    """What KWin and gpud are doing, with what the guest's image has."""
+    stacks()
+    root = lambda command, seconds: guest(f"echo {USER} | sudo -S -p '' sh -c {shlex.quote(command)} 2>&1", seconds) or 'no answer'
+    pid = (guest('pgrep -x kwin_wayland') or '').strip()
+    (RUN / 'kwin-stacks.txt').write_text(
+        root(f'command -v gdb eu-stack; for t in /proc/{pid}/task/*; do echo "== $t $(cat $t/comm) $(cat $t/syscall)"; cat $t/stack; done; top -H -b -n 1 -p {pid} | head -20', 40)
+        + '\n' + root(f'if command -v gdb >/dev/null; then gdb -p {pid} -batch -ex "thread apply all bt"; else eu-stack -p {pid}; fi', 150))
+
+
+def login():
+    """Only the login: is the picture there and does it stay alive?"""
+    end = time.monotonic() + (300 if CONFIG['force_order'] else 150)
+    quiet = 0
+    while time.monotonic() < end:
+        time.sleep(2)
+        if spins() or 'Illegal resource' in (RUN / 'gpud.log').read_text(errors='replace'):
+            time.sleep(6)
+            spin_evidence()
+            raise Dead('KWin spins at login' if spins() else 'gpud skipped a command, KWin does not spin')
+        shot = picture()
+        quiet = quiet + 1 if shot and lit(shot) > 0.8 else 0
+        if quiet >= 8:
+            break
+    else:
+        raise Dead('no desktop, and nothing spins')
+    if CONFIG['force_order']:
+        queries(2, 60)
+
+
+def queries(programs, seconds):
+    """Programs in the guest that repeat KWin's order of commands (gl_queries.py), one after the other in each of `programs` loops."""
+    guest_file = '/tmp/gl_queries.py'
+    sh([*SSH, f'cat > {guest_file}'], input=Path(__file__).with_name('gl_queries.py').read_text(), check=True)
+    loop = f'while [ $SECONDS -lt {seconds} ]; do python3 {guest_file} 2>&1 || break; done'
+    running = [subprocess.Popen([*SSH, f'{ENV} {loop}'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+               for _ in range(programs)]
+    said = []
+    for program in running:
+        try:
+            said += program.communicate(timeout=seconds + 240)[0].splitlines()
+        except subprocess.TimeoutExpired:
+            program.kill()
+            said.append('no end')
+    lost = [int(line.split()[1]) for line in said if line.startswith('lost ')]
+    illegal = (RUN / 'gpud.log').read_text(errors='replace').count('Illegal resource')
+    (RUN / 'queries.json').write_text(json.dumps({'lost': lost, 'illegal': illegal, 'said': said}))
+    print('queries lost by each program:', lost, 'illegal:', illegal, flush=True)
+    if illegal or any(lost):
+        raise Dead(f'{illegal} streams overtook the attach of their buffer (Illegal resource); {sum(lost)} of {64 * len(lost)} queries never got a result')
+    if len(lost) != len(said) or not lost:
+        raise Dead(f'the GL programs did not run: {said[-4:]}')
+
+
+def contexts(rounds):
+    """Zoom and tiling while a program makes and drops GL contexts without a pause."""
+    step('open Konsole', app('konsole', "konsole -e bash -c 'while :; do date +%T.%N; ls -la --color /usr/bin | head -40; sleep 0.3; done'"), settle=3)
+    step('open Dolphin', app('dolphin', 'dolphin /usr/share'), settle=3)
+    step('contexts', app('contexts', "bash -c 'while :; do glxinfo -B; done'"), changes=False)
+    for _ in range(rounds):
+        step('tile the window', resize_windows)
+        step('zoom in', zoom_in)
+        step('zoom out', zoom_out)
+    step('close everything', close('contexts', 'dolphin', 'konsole'), settle=2)
+
+
 # ---- the machine ----------------------------------------------------------------------------------------------------
 def room_for_guest(mib):
     """The core takes the guest's memory in 16 KiB pieces, the console's mapping unit, only while there are free ones: the file cache goes
@@ -381,7 +471,8 @@ def room_for_guest(mib):
 
 def boot():
     c = CONFIG
-    SERVER.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(SERVER, ignore_errors=True)
+    SERVER.mkdir(parents=True)
     (RUN / 'shots').mkdir(parents=True, exist_ok=True)
     # The installed Bazzite disk stays as it is: writes go to a sparse file over it.
     size = int(sh(['diskinfo', '/dev/vtbd2'], check=True).stdout.split()[2])
@@ -398,13 +489,18 @@ def boot():
 
     mesa = FRONTEND / 'mesa'
     # As on the console: one process shows the picture and serves the guest's GPU.
-    (FRONTEND / 'data').mkdir(exist_ok=True)
+    shutil.rmtree(FRONTEND / 'data', ignore_errors=True)       # the shader cache: the first login after an update has none
+    (FRONTEND / 'data').mkdir()
     (SERVER / 'session.conf').write_text(f'sock.dir={SERVER}\nresult.path={RUN}/session-result.json\n')
     layer = str(FRONTEND / 'layer/libtb_pool_layer.so')
+    preload = layer
+    if c['force_order']:
+        sh(['cc', '-O2', '-shared', '-fPIC', '-o', str(RUN / 'hold_order.so'), str(Path(__file__).with_name('hold_order.c'))], check=True, timeout=60)
+        preload = f'{layer}:{RUN}/hold_order.so'
     spawn('compositor', [FRONTEND / 'compositor'], 'compositor-stderr.log', {
         'LD_LIBRARY_PATH': str(mesa / 'lib'), 'EGL_PLATFORM': 'surfaceless', 'MESA_LOADER_DRIVER_OVERRIDE': 'zink', 'GALLIUM_DRIVER': 'zink',
         'LIBGL_ALWAYS_SOFTWARE': 'true', 'VK_DRIVER_FILES': str(mesa / 'share/vulkan/icd.d/lvp_icd.x86_64.json'),
-        'VK_ADD_LAYER_PATH': str(FRONTEND / 'layer'), 'VK_INSTANCE_LAYERS': 'VK_LAYER_TESTBED_pool', 'PS5WL_VULKAN_LIBRARY': layer, 'LD_PRELOAD': layer,
+        'VK_ADD_LAYER_PATH': str(FRONTEND / 'layer'), 'VK_INSTANCE_LAYERS': 'VK_LAYER_TESTBED_pool', 'PS5WL_VULKAN_LIBRARY': layer, 'LD_PRELOAD': preload, 'TB_HOLD_LOG': str(RUN / 'hold.log'),
         'TB_POOL_CAP_MIB': str(c['host_mib']), 'TB_POOL_STAT': str(SERVER / 'pool.stat'), 'PS5WL_GPUD_TEST_VIRGL': '1',
         'VTEST_SOCKET_NAME': str(SERVER / 'gpu-0'), 'PS5WL_SESSION_CONFIG': str(SERVER / 'session.conf'), 'BED_DISPLAY': c['display'],
         'BED_SCREEN': str(SERVER / 'screen'), 'BED_READY': str(SERVER / 'ready'), 'BED_HALTED': str(SERVER / 'halted')})
@@ -485,6 +581,10 @@ def main():
         boot()
         wait_for('guest ssh', lambda: guest('true', 15) is not None, 240, 2)
         outcome['ssh_s'] = round(time.time() - outcome['started'], 1)
+        if CONFIG['login']:
+            login()
+            step('desktop at rest', lambda: None, changes=False)
+            return
         wait_for('the Plasma session', lambda: guest('pgrep -u 1000 -x plasmashell && pgrep -u 1000 -x kwin_wayland', 20), 240, 2)
         wait_for('a picture', lambda: (shot := picture()) and lit(shot) > 0.2, 120, 2)
         outcome['desktop_s'] = round(time.time() - outcome['started'], 1)
@@ -492,8 +592,11 @@ def main():
         step('desktop at rest', lambda: None, changes=False)
         outcome['memory_before'] = memory()
         big, small = CONFIG['display'], CONFIG['small']
-        for n in range(1, CONFIG['rounds'] + 1):
-            desktop(n, big, small)
+        if CONFIG['contexts']:
+            contexts(CONFIG['contexts'])
+        else:
+            for n in range(1, CONFIG['rounds'] + 1):
+                desktop(n, big, small)
         step('close Steam', lambda: guest('steam -shutdown; sleep 8; systemctl --user stop dg-steam.service; pkill -u 1000 steam; true', 60) and None,
              changes=False)
         time.sleep(CONFIG['settle_s'])
@@ -505,6 +608,9 @@ def main():
         print('DEAD:', error, flush=True)
         # what it looks like a little later: does the queue come back by itself?
         time.sleep(20)
+    except Exception as error:
+        outcome['broken'] = repr(error)             # the check's own fault: no verdict
+        raise
     finally:
         collect()
         outcome['gpu_end'] = gpu_stats()
@@ -526,6 +632,9 @@ def main():
         for core in RUN.glob('*.core'):         # the compositor crashed: where, in every thread
             bt = sh(['lldb', '-b', '-c', str(core), '-o', 'bt', '-o', 'thread backtrace all', str(FRONTEND / 'compositor')], timeout=300)
             (RUN / 'compositor-backtrace.txt').write_text(bt.stdout + bt.stderr)
+        sh(['gunion', 'destroy', '-f', 'md0-vtbd2.union'])          # so that another session can follow in this VM
+        sh(['mdconfig', '-d', '-u', 'md0'])
+        (RUN / 'upper.img').unlink(missing_ok=True)
         outcome['seconds'] = round(time.time() - outcome['started'], 1)
         (RUN / 'outcome.json').write_text(json.dumps(outcome, indent=1))
         print('OUTCOME', json.dumps(outcome), flush=True)
