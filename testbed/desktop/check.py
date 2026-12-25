@@ -7,7 +7,7 @@
     testbed/desktop/check.py judge testbed/artifacts/desktop/RUN      # judges saved evidence again
 
 REV is a commit or tag (default: HEAD) of ~/ps5_wayland, ~/lkl-freebsd, ~/inneros/inneros-usbipd and ~/inneros/InnerOS-Launcher. The run itself is
-vm/run.py. It builds under the lock /root/lanes/small.lock and runs under desk.lock. What runs, all of it the real thing unless said:
+vm/run.py. It builds under the lock /root/lanes/build.lock and runs under desk.lock. What runs, all of it the real thing unless said:
 Bazzite with KWin, Plasma and Steam, installed by the InnerOS installer -> the guest's Mesa -> our guest kernel (SMP) -> our core ->
 gpud with our virglrenderer patches -> Zink with our Mesa patches -> a Vulkan layer with RADV's own code for freed buffers -> lavapipe.
 gpud runs inside our compositor, built as for the PS5, and the pictures are what that compositor puts out, the pointer included.
@@ -43,7 +43,7 @@ HOST = 'kvmhost'
 STORE = '/root/dgate'                       # on kvmhost: the installed Bazzite disk, the FreeBSD base, built pieces
 TB = '/home/builder/tb'                     # in the VM
 SLOT = int(os.environ.get('TB_SLOT') or 2)  # kvm-kmod.py's VM slot
-BUILD_SLOT, BUILD_VM_MIB, BUILD_CPUS, VM_CPUS = 6, 4096, 4, 6
+BUILD_SLOT, BUILD_VM_MIB, BUILD_ROOM_MIB, BUILD_CPUS, VM_CPUS = 6, 4096, 6144, 4, 6
 GUEST_MIB, HOST_MIB = int(os.environ.get('TB_GUEST_MIB') or 10240), 736     # the guest's memory as on the console, GPU memory included; the host's own GPU memory
 VM_MIB = GUEST_MIB + 2560
 OTHER_LIMIT = 'systemd-run --scope -q -p MemoryMax=2G'
@@ -194,14 +194,17 @@ def prepare(core_rev, frontend_rev, usbipd_rev):
     pieces = (core, mesa, frontend, usbipd)
     if all(map(have, pieces)):
         return pieces
-    small, slot = lane('small'), SLOT
+    lock, slot = lane('build'), SLOT
     try:
+        while int(kvm("awk '/MemAvailable/ { print $2 }' /proc/meminfo").stdout) >> 10 < BUILD_ROOM_MIB:         # a session's VM may be growing
+            log(f'waiting until {HOST} has {BUILD_ROOM_MIB} MiB free')
+            time.sleep(30)
         use_slot(BUILD_SLOT)
         build_pieces(core_rev, frontend_rev, usbipd_rev, options, pieces, [n for n in pieces if not have(n)])      # someone else may have built them meanwhile
     finally:
         harness('reset', timeout=300)
         use_slot(slot)
-        small.terminate()
+        lock.terminate()
     return pieces
 
 

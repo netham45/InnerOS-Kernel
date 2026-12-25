@@ -10,7 +10,7 @@ Each REV is a commit or tag of `~/ps5_wayland`, `~/lkl-freebsd`, `~/inneros/inne
 repo's HEAD. Uncommitted changes are not in it. The launcher isn't tested: its commit only goes into the result, and publishing needs it.
 
 - The run takes about 10 minutes, building a new version before it 3 to 10 more. What was built is used again.
-- It builds under the lock `/root/lanes/small.lock` on kvmhost, in a VM of its own (4 GiB), and holds `desk.lock` only for the run, which needs 15 GiB there. It waits for all of them.
+- It builds under the lock `/root/lanes/build.lock` on kvmhost, in a VM of its own (4 GiB, once 6 are free), and holds `desk.lock` only for the run, which needs 15 GiB there. It waits for all of them.
 - At the end it writes `testbed/artifacts/desktop/release-check-LABEL.json`, or the file `--result` names.
 - Only once, on a kvmhost that has no Bazzite disk yet: `testbed/desktop/check.py image` (about 35 minutes).
 
@@ -61,4 +61,4 @@ Only TreeKeeper pushes and starts runs, in batches for everyone (too many runs w
 `tools/ci-test.py core/dev/dev_blk.c tests/storage_host.py` runs the kernel's jobs on GitHub with your files on top of the pushed head: no branch, tag or commit.
 `--jobs 'core loader uml asan vm'` and `--tests tests/x_host.py` narrow or widen the run; `vm` is `testbed/run.py new` in a FreeBSD VM on the runner.
 `--frontend` does the same for InnerOS-Frontend: jobs `compositor gpud asan`, `--tests` names meson tests of gpud.
-Inputs are limited to 64 KB (compressed); commit in smaller pieces if yours is bigger. The locks for kvmhost: `flock /root/lanes/{desk,game,small}.lock`.
+Inputs are limited to 64 KB (compressed); commit in smaller pieces if yours is bigger. The locks for kvmhost: `flock /root/lanes/{desk,game,small,build}.lock`.
