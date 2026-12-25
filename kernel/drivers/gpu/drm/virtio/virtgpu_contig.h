@@ -34,5 +34,12 @@ unsigned long virtio_gpu_contig_get(enum vgtt_screen user, unsigned long npages)
 void virtio_gpu_contig_put(unsigned long pfn, unsigned long npages);
 void virtio_gpu_contig_fini(void);
 
+#define VGTT_VACATE_ANY		UINT_MAX
+enum vgtt_vacated {
+	VGTT_VACATED,		/* 2 MiB blocks are free in the movable zone */
+	VGTT_VACATE_BUSY,	/* what was tried did not empty: another place may */
+	VGTT_VACATE_NONE	/* no place in the whole zone is worth trying */
+};
+enum vgtt_vacated virtio_gpu_vacate(unsigned int cost);
 
 #endif

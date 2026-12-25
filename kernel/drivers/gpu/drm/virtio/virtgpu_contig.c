@@ -11,7 +11,7 @@
  * Programs share VGTT_CONTIG_PROGRAMS more: a fullscreen GL window goes to the display without a copy too.  Xwayland makes buffers of its own beside those of an
  * X11 program, which the display never shows: buffers that are not marked for scanout get none while a program's marked ones have some.
  *
- * Emptying a piece means copying up to 32 MiB elsewhere, and waiting for pages under I/O.  A worker does it: the first buffer of a swapchain makes it empty a
+ * Emptying a piece means copying up to 32 MiB elsewhere, and waiting for pages under I/O.  A worker does it, the cheapest first: the first buffer of a swapchain makes it empty a
  * whole swapchain's pieces, so the next buffers find theirs ready.  The buffers of a swapchain together wait VGTT_CONTIG_WAIT at most, then they are made of ordinary GPU
  * blocks, which the host composites.  Pieces nobody took and pieces given back stay ready for VGTT_CONTIG_LINGER (a compositor that takes a mode change back wants them again)
  * and then return to Linux.
@@ -186,20 +186,77 @@ static void contig_linger(void)
 	queue_delayed_work(system_unbound_wq, &contig.expire, VGTT_CONTIG_LINGER);
 }
 
+/*
+ * What emptying the pageblock at @pfn costs, in pages: free pages and clean page cache nobody maps or used lately cost nothing, the cache is dropped where it is;
+ * the rest is copied elsewhere, pages in use by programs or under I/O count more.  UINT_MAX: something in it does not move.  *@used: not all of it is free.  The
+ * pages may change meanwhile: a guide only.
+ */
+static unsigned int vacate_cost(unsigned long pfn, bool *used)
+{
+	unsigned long end = pfn + pageblock_nr_pages;
+	unsigned int cost = 0;
+
+	while (pfn < end) {
+		struct page *page = pfn_to_page(pfn);
+		unsigned long n = 1;
+
+		if (PageReserved(page))
+			return UINT_MAX;
+		if (PageBuddy(page)) {
+			n = 1UL << min_t(unsigned long, READ_ONCE(page_private(page)), MAX_PAGE_ORDER);
+		} else if (page_count(page)) {
+			struct folio *folio = page_folio(page);
+
+			if (!folio_test_lru(folio))
+				return UINT_MAX;	/* a GPU block, or the kernel's */
+			*used = true;
+			n = min(1UL << min_t(unsigned int, folio_order(folio), MAX_PAGE_ORDER), pageblock_nr_pages);
+			if (folio_test_writeback(folio) || folio_mapped(folio))
+				cost += 4 * n;
+			else if (folio_test_swapbacked(folio) || folio_test_dirty(folio) || folio_test_active(folio))
+				cost += n;
+		}
+		pfn += n;
+	}
+	return cost;
+}
+
+/* What emptying area @i costs; one with a page that does not move now comes last. */
+static u64 contig_cost(int i)
+{
+	unsigned long pfn = PHYS_PFN(cma_get_base(areas[i])), end = pfn + (cma_get_size(areas[i]) >> PAGE_SHIFT);
+	bool used;
+	u64 cost = 0;
+
+	for (; pfn < end; pfn += pageblock_nr_pages)
+		cost += vacate_cost(pfn, &used);
+	return cost;
+}
+
 static void contig_fill_work(struct work_struct *work)
 {
 	/* what is moved out of one piece must not go into the next */
 	unsigned int flags = memalloc_flags_save(PF_MEMALLOC_NOCMA), asked;
-	int i;
+	u64 cost[VGTT_CONTIG_PIECES];
+	int i, k;
 
-	spin_lock(&contig.lock);
 again:
+	for (i = 0; i < VGTT_CONTIG_PIECES; i++)
+		cost[i] = READ_ONCE(contig.piece[i].page) ? U64_MAX : contig_cost(i);
+	spin_lock(&contig.lock);
 	asked = contig.asked;
-	for (i = 0; i < VGTT_CONTIG_PIECES && contig.todo; i++) {
-		struct contig_piece *p = &contig.piece[i];
+	while (contig.todo) {
+		struct contig_piece *p;
 		unsigned long npages = contig.npages;
 		struct page *page;
 
+		for (i = 0, k = 1; k < VGTT_CONTIG_PIECES; k++)		/* the cheapest one not tried yet */
+			if (cost[k] < cost[i])
+				i = k;
+		if (cost[i] == U64_MAX)
+			break;
+		cost[i] = U64_MAX;
+		p = &contig.piece[i];
 		if (p->page)
 			continue;
 		spin_unlock(&contig.lock);
@@ -218,8 +275,10 @@ again:
 		contig_linger();
 		wake_up_all(&contig.wait);
 	}
-	if (contig.todo && contig.asked != asked)
+	if (contig.todo && contig.asked != asked) {
+		spin_unlock(&contig.lock);
 		goto again;
+	}
 	contig.todo = 0;
 	contig.filling = false;
 	spin_unlock(&contig.lock);
@@ -306,4 +365,52 @@ void virtio_gpu_contig_fini(void)
 	cancel_work_sync(&contig.fill);
 	contig_drop(0);
 	cancel_delayed_work_sync(&contig.expire);
+}
+
+/* ---- room for 2 MiB blocks ---- */
+
+#define VACATE_WINDOW	64	/* pageblocks looked at for the cheapest one: about a millisecond */
+
+/*
+ * Empties one pageblock of the movable zone for 2 MiB blocks: the cheapest of the next VACATE_WINDOW, or of the first window that has one at all, if it costs
+ * no more than @cost.  Compaction gathers free pages and backs off after failures; this makes room out of page cache, at once.
+ */
+enum vgtt_vacated virtio_gpu_vacate(unsigned int cost)
+{
+	static unsigned long cursor;
+	struct zone *zone = &NODE_DATA(0)->node_zones[ZONE_MOVABLE];
+	unsigned long start = ALIGN(zone->zone_start_pfn, pageblock_nr_pages);
+	unsigned long blocks = (zone_end_pfn(zone) - start) / pageblock_nr_pages, i, at, best = 0;
+	unsigned int least = UINT_MAX;
+
+	if (!zone->spanned_pages || !blocks)
+		return VGTT_VACATE_NONE;
+	at = READ_ONCE(cursor) % blocks;
+	for (i = 1; i <= blocks && least; i++) {
+		unsigned long pfn = start + at * pageblock_nr_pages;
+		bool used = false;
+		unsigned int c = get_pageblock_migratetype(pfn_to_page(pfn)) == MIGRATE_MOVABLE ? vacate_cost(pfn, &used) : UINT_MAX;
+
+		if (!used)
+			c = UINT_MAX;		/* the screen's, or free already */
+
+		at = (at + 1) % blocks;
+		if (c < least) {
+			least = c;
+			best = pfn;
+		}
+		if (!(i % VACATE_WINDOW)) {
+			if (least <= cost && least != UINT_MAX)
+				break;
+			cond_resched();
+		}
+	}
+	WRITE_ONCE(cursor, at);
+	if (least == UINT_MAX || least > cost)
+		return VGTT_VACATE_NONE;
+	if (alloc_contig_range(best, best + pageblock_nr_pages, MIGRATE_MOVABLE, GFP_KERNEL | __GFP_NOWARN))
+		return VGTT_VACATE_BUSY;
+	free_contig_range(best, pageblock_nr_pages);
+	drain_all_pages(zone);		/* from the per-CPU list to one free piece */
+	return VGTT_VACATED;
 }

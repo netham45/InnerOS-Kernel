@@ -46,6 +46,19 @@ static inline void vgtt_ledger_init(struct vgtt_ledger *l, u64 gpu_total)
 				   .gl_vram = ((reserve >> 20) * (VGTT_DESKTOP_GL >> 20) / (VGTT_RESERVE >> 20)) << 20 };
 }
 
+/*
+ * The desktop's ready blocks with @available bytes of memory free or reclaimable (MemAvailable): an eighth of it, 64 to 256 MiB.  A KWin overview takes 150 to
+ * 200 MiB of textures in 0.2 s; a guest short of memory keeps it for programs, and buffers then make their own room (virtio_gpu_vacate).
+ */
+#define VGTT_STOCK_MIN	32u
+#define VGTT_STOCK_MAX	128u
+static inline unsigned int vgtt_stock_blocks(u64 available)
+{
+	u64 n = available >> (21 + 3);
+
+	return n < VGTT_STOCK_MIN ? VGTT_STOCK_MIN : n > VGTT_STOCK_MAX ? VGTT_STOCK_MAX : (unsigned int)n;
+}
+
 /* Would @bytes more of class @cls fit if @less[class] bytes were given back first (NULL: as things are)? */
 static inline bool vgtt_ledger_fits_less(const struct vgtt_ledger *l, enum vgtt_class cls, u64 bytes, const u64 *less)
 {

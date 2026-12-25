@@ -264,7 +264,49 @@ static int __init contig_test(void)
 	CHECK(got == VGTT_CONTIG_CHAIN, "after they are let go: %lu", got);
 	chain_put(chain);
 
-	/* 6. another size drops the ready pieces; everything comes back at the end */
+	/* 6. a burst of 2 MiB blocks out of a zone full of page cache that nothing gathered: each found by emptying a place, and none in the screen's areas */
+	expire();
+	cache_fill(24 << 8);
+	cache_churn(cache_pages / 2);
+	{
+		unsigned int flags = memalloc_flags_save(PF_MEMALLOC_NOCMA);
+		struct page *page, *tmp;
+		LIST_HEAD(blocks);
+		u64 t, slowest = 0, all = 0;
+
+		while ((page = alloc_pages(GFP_NOWAIT | __GFP_HIGHMEM | __GFP_MOVABLE | __GFP_COMP | __GFP_NOWARN, 9)))
+			list_add_tail(&page->lru, &blocks);	/* what is free in one piece already */
+		for (r = got = stray = 0; r < 96; r++) {
+			shmem_truncate_range(file_inode(cache), (loff_t)r * 2 * SLOT * PAGE_SIZE, (loff_t)(r * 2 + 1) * SLOT * PAGE_SIZE - 1);
+			t = ktime_get_ns();
+			page = alloc_pages(GFP_NOWAIT | __GFP_HIGHMEM | __GFP_MOVABLE | __GFP_COMP | __GFP_NOWARN, 9);
+			for (i = 0; !page && i < 8; i++) {
+				memalloc_flags_restore(flags);
+				virtio_gpu_vacate(VGTT_VACATE_ANY);
+				flags = memalloc_flags_save(PF_MEMALLOC_NOCMA);
+				page = alloc_pages(GFP_NOWAIT | __GFP_HIGHMEM | __GFP_MOVABLE | __GFP_COMP | __GFP_NOWARN, 9);
+			}
+			if (!page)	/* nothing is free beside the reserve: what the driver does last */
+				page = alloc_pages(GFP_HIGHUSER_MOVABLE | __GFP_COMP | __GFP_NOWARN | __GFP_RETRY_MAYFAIL, 9);
+			t = ktime_get_ns() - t;
+			all += t;
+			slowest = max(slowest, t);
+			if (!page)
+				continue;
+			got++;
+			stray += in_area(page_to_pfn(page));
+			list_add_tail(&page->lru, &blocks);
+		}
+		memalloc_flags_restore(flags);
+		pr_emerg("burst: %lu of 96 blocks, %llu us each, %llu us the slowest, %lu in the area\n", got, all / 96000, slowest / 1000, stray);
+		CHECK(got == 96 && !stray, "%lu, %lu", got, stray);
+		list_for_each_entry_safe(page, tmp, &blocks, lru) {
+			list_del(&page->lru);
+			__free_pages(page, 9);
+		}
+	}
+
+	/* 7. another size drops the ready pieces; everything comes back at the end */
 	msleep(1000);	/* the worker is through with what step 5 left it */
 	extra = virtio_gpu_contig_get(VGTT_SCREEN_COMPOSITOR, 5 * SLOT);
 	CHECK(extra && in_area(extra), "a piece of another size");

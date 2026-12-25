@@ -15,6 +15,8 @@ For guest RAM `T`:
 - `game_heap = gpu_total - reserve`: the most one game may allocate;
 - the desktop's GL video memory is `reserve x 1472 / 2464` (1,472 MiB on the console; 779 MiB with the test bed's 5,488 MiB guest and a 3840x2160 display: `gpu_total` 2,608, reserve 1,304, `game_heap` 1,304).
 
+GPU buffers are made of 2 MiB blocks. The desktop has cleared blocks ready (an eighth of the available memory, 64 to 256 MiB), games have 64 MiB; a worker refills them from free memory and page cache nobody uses, and Linux takes back what is too much for the memory there is. A buffer that finds none, not even in the games' stock, makes room itself: it empties the cheapest 4 MiB of the zone in place (clean page cache is dropped, the rest is moved), then reclaims and swaps, and fails only when nothing is left to empty (`vgtt_block_get`, `virtio_gpu_vacate`).
+
 The guest sends `game_heap` and the desktop's GL video memory size with `LKL_SET_LIMITS`; the server advertises them to its drivers.
 
 ## Guest <-> core: private virtio-gpu commands

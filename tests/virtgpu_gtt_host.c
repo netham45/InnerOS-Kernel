@@ -139,6 +139,16 @@ static void test_small_guest(void)
     assert(l.game_heap == 0 && !vgtt_ledger_fits(&l, VGTT_GAME, U) && !vgtt_ledger_fits(&l, VGTT_DESKTOP, U));
 }
 
+/* The desktop's stock follows the memory there is: whole on the console with 6.9 GiB of page cache, the least in a small guest with 480 MiB available. */
+static void test_stock(void)
+{
+    assert(vgtt_stock_blocks(7 * GiB) == 128);
+    assert(vgtt_stock_blocks(2 * GiB) == 128);
+    assert(vgtt_stock_blocks(1 * GiB) == 64);
+    assert(vgtt_stock_blocks(480 * MiB) == 32);
+    assert(vgtt_stock_blocks(0) == 32);
+}
+
 /* Random charges and frees never break the limits: nothing promised twice, nothing without backing. */
 static void test_random(void)
 {
@@ -396,6 +406,7 @@ int main(void)
     test_game_first();
     test_reserve_withheld();
     test_small_guest();
+    test_stock();
     test_random();
     test_wait_only_if_it_helps();
     test_piece_cap();
