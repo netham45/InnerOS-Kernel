@@ -1352,29 +1352,46 @@ static struct {
     int prio, regs, deregs, finds, unlocks, locked, reg_fail, dead;
     char name[32];
     unsigned runcount, pauses, runcount_drop_after;          /* the runcount reaches 0 after that many pauses (0xffff: never) */
+    void (*reboot_fn)(void *, void *);                       /* the second event, shutdown_pre_sync */
+    int reboot_locked;
 } feh;
-static char feh_list[16], feh_entry[16];
+static char feh_list[16], feh_entry[16], feh_reboot_list[16], feh_reboot_entry[16];
 static void *feh_reg(const char *name, void (*fn)(void *, void *), const char *meta, void *arg, int prio)
 {
     (void)meta;
     if (feh.reg_fail)
         return NULL;
+    if (!strcmp(name, "shutdown_pre_sync")) {
+        CHECK(feh.reboot_fn == NULL);
+        feh.reboot_fn = fn;
+        return feh_reboot_entry;
+    }
     feh.regs++; feh.fn = fn; feh.arg = arg; feh.prio = prio; feh.dead = 0;
     strncpy(feh.name, name, sizeof(feh.name) - 1);
     return feh_entry;
 }
-static void *feh_find(const char *name) { feh.finds++; if (strcmp(name, "process_exit")) return NULL; feh.locked = 1; return feh_list; }
+static void *feh_find(const char *name)
+{
+    if (!strcmp(name, "shutdown_pre_sync")) { feh.reboot_locked = 1; return feh_reboot_list; }
+    feh.finds++; if (strcmp(name, "process_exit")) return NULL; feh.locked = 1; return feh_list;
+}
 /* 10.60's eventhandler_deregister (raw 0x7593d0): list locked by the caller; it UNLOCKS it at its end; with runcount != 0 it marks the entry dead and SLEEPS until the runcount is 0 (modelled: a
  * call with runcount != 0 is a test failure, the code under test must not reach it: it would sleep inside FINI, and a self-deregistration from inside the handler would never wake). */
 static void feh_dereg(void *list, void *tag)
 {
+    if (list == feh_reboot_list) {
+        CHECK(tag == feh_reboot_entry && feh.reboot_locked && feh.reboot_fn != NULL);
+        feh.reboot_fn = NULL;
+        feh.reboot_locked = 0;
+        return;
+    }
     CHECK(list == feh_list && tag == feh_entry && feh.locked);
     CHECK_EQ(feh.runcount, 0);
     feh.deregs++;
     feh.dead = 1;
     feh.locked = 0;                                                     /* consumed */
 }
-static unsigned feh_runcount(void *list) { CHECK(list == feh_list && feh.locked); return feh.runcount; }
+static unsigned feh_runcount(void *list) { if (list == feh_reboot_list) return 0; CHECK(list == feh_list && feh.locked); return feh.runcount; }
 static void feh_unlock(void *list) { CHECK(list == feh_list && feh.locked); feh.locked = 0; feh.unlocks++; }
 static void feh_pause(void) { if (++feh.pauses >= feh.runcount_drop_after) feh.runcount = 0; }
 static const struct ps5_exit_env feh_env = { feh_reg, feh_find, feh_dereg, feh_runcount, feh_unlock, feh_pause };
@@ -1416,6 +1433,15 @@ static void test_exit_bind(void)
     CHECK_EQ(ps5_exit_ran(), 0);
     feh.fn(feh.arg, NULL);
     CHECK_EQ(fake_halt_calls, 0);
+    /* power off: the disks are frozen and the guest stays as it is; a panic (RB_NOSYNC) must not sleep */
+    fake_storage_calls = 0;
+    CHECK(feh.reboot_fn != NULL);
+    feh.reboot_fn(feh.arg, (void *)0x104ul);
+    CHECK_EQ(fake_storage_calls, 0);
+    feh.reboot_fn(feh.arg, (void *)0x4000ul);
+    CHECK_EQ(fake_storage_calls, 1);
+    CHECK_EQ(fake_storage_cmd, LKL_STORAGE_FREEZE);
+    CHECK_EQ(lkl_keep.state, LKL_STATE_RUNNING);
     /* the controller's exit: DEAD (reason CONTROLLER) first, then the bounded HALT with the exiting thread; its pauses are not interruptible while it runs */
     fake_halt_calls = fake_teardown_calls = fake_storage_calls = 0;
     fake_storage_err = LKL_EBUSY;                                      /* a freeze that does not end in time does not hold the exit up for ever */
@@ -1482,6 +1508,7 @@ static void test_exit_bind(void)
     CHECK_EQ(feh.unlocks, 0);                                         /* the deregister released the lock itself; nothing unlocked it again */
     CHECK_EQ(feh.locked, 0);
     CHECK_EQ(ps5_exit_bound(), 0);
+    CHECK(feh.reboot_fn == NULL);
     CHECK_EQ(ps5_sealed, 1);
 
     /* A still-bound controller refuses FINI even if unrelated exits drain. */

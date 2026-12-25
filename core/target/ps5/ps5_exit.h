@@ -15,7 +15,10 @@
  *      to the same teardown (Ps5Mem), the handler does not change.
  * It returns only after HALT FINISHED: a failed bounded HALT (PS5_EXIT_HALT_MS) is retried until it succeeds, because the kernel frees the donor's memory as soon as the handler returns and a guest that may still run must not be left on it (a stuck exiting process is the lesser evil; the ring says so).
  *
- * FINI unbinds: eventhandler_deregister (raw 0x7593d0, list locked by the finder) marks an entry dead when runcount != 0, so it also waits until the list's runcount is 0: after that no
+ * Power off suspends the app and reboots without killing it, so no process_exit comes.  A second handler, on `shutdown_pre_sync` (kern_reboot 10.60 0x7fd250, 13.60 0x7e4870: invoked with
+ * howto before the buffers are synced and the filesystems unmounted; RB_NOSYNC = a panic), does step 0 there.
+ *
+ * FINI unbinds both: eventhandler_deregister (raw 0x7593d0, list locked by the finder) marks an entry dead when runcount != 0, so it also waits until the list's runcount is 0: after that no
  * thread is inside or about to enter the handler (the invoker increments runcount before the call and decrements after the return, in kernel text).
  *
  * Host tests replace the kernel side with ps5_exit_set_env.

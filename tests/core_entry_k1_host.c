@@ -742,14 +742,21 @@ static void sclog(const char *fmt, const char *a, const char *b)
 /* kernel/arch/lkl/kernel/storage.c: a ticket is answered after m_storage_polls looks */
 static int m_storage_freeze = -1, m_storage_polls, m_storage_err;
 static char m_storage_log[64];          /* the unmounts seen when the last request came */
-long lkl_storage_request(int freeze)
+static lkl_u32 m_storage_want, m_storage_ticket, m_storage_kicked;
+lkl_u32 lkl_storage_want(int freeze) { m_storage_want = (lkl_u32)freeze; return ++m_storage_ticket; }
+long lkl_storage_kick(void)
 {
     if (no_task_eperm()) return -1;
-    m_storage_freeze = freeze;
+    m_storage_freeze = (int)m_storage_want;
+    m_storage_kicked = m_storage_ticket;
     snprintf(m_storage_log, sizeof(m_storage_log), "%s", strstr(sc_log, "umount:/:") ? "after-root" : "");
-    return 7;
+    return 0;
 }
-int lkl_storage_answer(long ticket) { CHECK_EQ(ticket, 7); return m_storage_polls-- > 0 ? 1 : m_storage_err; }
+int lkl_storage_answer(lkl_u32 ticket)
+{
+    if ((lkl_s32)(m_storage_kicked - ticket) < 0) return 1;
+    return m_storage_polls-- > 0 ? 1 : m_storage_err;
+}
 long lkl_syscall(long no, long *p)
 {
     if (no == 39 || no == 81 || sc_eperm_all) { if (no_task_eperm()) return -1; }
@@ -1289,6 +1296,8 @@ static void test_storage(void)
     struct lkl_ctl_halt_args h = { sizeof(h), 0, 50, 0 };
     struct lkl_ctl_reset_args r = { sizeof(r) };
     struct lkl_ctl_storage_args s = { sizeof(s), LKL_STORAGE_SYNC, 1000, 0 };
+    unsigned long long started;
+    int creates;
 
     k1_fresh(); mocks_reset();
     CHECK_EQ(ctlk(LKL_CTL_STORAGE, &s), LKL_ENXIO);                     /* no guest */
@@ -1310,16 +1319,24 @@ static void test_storage(void)
     m_storage_err = 0; s.cmd = 3;
     CHECK_EQ(ctlk(LKL_CTL_STORAGE, &s), LKL_EINVAL);
 
-    /* a request that cannot reach Linux: the caller gets away, a second one does not pile up, teardown keeps the core for its thread */
-    s.cmd = LKL_STORAGE_FREEZE; m_storage_freeze = -1;
+    /* a sync that cannot reach Linux yet: the caller gets away in time, a freeze that follows does not pile up a second thread and is carried along
+     * by the first, teardown keeps the core for that thread */
+    s.cmd = LKL_STORAGE_SYNC; s.timeout_ms = 60; m_storage_freeze = -1;
     m_halt_worker_defer = 1; m_def_fn = NULL;
+    started = mock_time();
     CHECK_EQ(ctlk(LKL_CTL_STORAGE, &s), LKL_EBUSY);
+    creates = m_thread_creates;
+    s.cmd = LKL_STORAGE_FREEZE;
     CHECK_EQ(ctlk(LKL_CTL_STORAGE, &s), LKL_EBUSY);
+    CHECK_EQ(m_thread_creates, creates);
+    CHECK(mock_time() - started < 1000000000ull);
     CHECK_EQ(m_storage_freeze, -1);
     m_halt_worker_defer = 0;
     CHECK(m_def_fn != NULL);
     CHECK_EQ(ctlk(LKL_CTL_HALT, &h), LKL_EBUSY);
     m_def_fn(m_def_arg);
+    CHECK_EQ(m_storage_freeze, 1);
+    CHECK_EQ(m_storage_kicked, m_storage_ticket);
     CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
     CHECK_EQ(ctlk(LKL_CTL_STORAGE, &s), LKL_ENXIO);
     CHECK_EQ(ctlk(LKL_CTL_RESET, &r), 0);

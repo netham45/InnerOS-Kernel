@@ -646,7 +646,8 @@ struct lkl_ctl_halt_args {
  * FREEZE: the same, then every filesystem on a disk is frozen: its journal is empty, it is marked clean, writers wait.
  *         Cut off now, the guest needs no recovery at its next mount.  SYNC thaws it.
  * The work goes on when the call returns EBUSY (not finished within timeout_ms; 0 = only start it), also while the controller is
- * suspended.  ENXIO: no running guest.  EIO: Linux reported an error, nothing is frozen. */
+ * suspended.  ENXIO: no running guest.  EIO: Linux reported an error on a filesystem; the others are done.
+ * A filesystem that hangs keeps the call waiting, but holds up neither the others nor a later SYNC's thaw. */
 #define LKL_STORAGE_SYNC   1u
 #define LKL_STORAGE_FREEZE 2u
 struct lkl_ctl_storage_args {

@@ -27,6 +27,14 @@
       ]
     },
     {
+      "name": "storage_host",
+      "command": [
+        "{python}",
+        "tests/storage_host.py"
+      ],
+      "scope": "The guest's disks are frozen and thawed as asked; one that hangs holds up neither the others nor a later request"
+    },
+    {
       "name": "bsd_iface_drain_host",
       "command": [
         "{python}",

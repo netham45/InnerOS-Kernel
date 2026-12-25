@@ -98,11 +98,11 @@ ifeq ($(CONFIG_LKL_HOST_FREEBSD_KERNEL),y)
 LKL_ENTRY_POINTS += lkl_cpu_get lkl_cpu_put \
 	lkl_ext_user_register_xstate_ops lkl_ext_user_detach_vmspace \
 	lkl_external_task_set_reap_notifier lkl_external_task_get_comm lkl_external_task_get_exe_path \
-	lkl_external_task_get_ids \
+	lkl_external_task_get_ids lkl_external_task_take_stack \
 	lkl_external_task_adopt_orphan lkl_external_count_user_tasks \
 	lkl_ext_user_lifecycle_abort lkl_tty_bridge_attach lkl_external_console_input_wake \
 	lkl_ext_user_vfork_wait lkl_bridge_register_ops \
-	lkl_storage_request lkl_storage_answer
+	lkl_storage_want lkl_storage_kick lkl_storage_answer
 endif
 
 ifeq ($(CONFIG_LKL_OBSERVABILITY),y)

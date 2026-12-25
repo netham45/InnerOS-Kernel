@@ -17,11 +17,14 @@ extern int ps5_exit_halt_needed(void);                                 /* ps5_st
 extern volatile void *ps5_teardown_td;                                /* ps5_adapt.c: this thread's bounded sleeps are not interruptible */
 
 #define PS5_EXIT_RETRY_LOG 10u                  /* ring line on the first failed HALT and then every 10th retry (each retry is one bounded HALT: ~PS5_EXIT_HALT_MS) */
+#define RB_NOSYNC 0x4u                          /* kern_reboot's howto of a panic: nothing may sleep any more */
 static const char event_name[] = "process_exit";
+static const char reboot_event[] = "shutdown_pre_sync";      /* kern_reboot, before Sony's filesystems are synced and unmounted */
 static const char event_meta[] = "lkl core";
 
 static struct {
-    void *list_tag;                     /* eventhandler entry */
+    void *list_tag;                     /* eventhandler entries */
+    void *reboot_tag;
     void *controller;                   /* struct proc * of the bound process; NULL once the handler has fired */
     unsigned bound;
     unsigned armed;
@@ -113,6 +116,17 @@ static void settle_disks(void)
 {
     if (lkl_ld32(&lkl_keep.state) == LKL_STATE_RUNNING)
         (void)lkl_core_storage(LKL_STORAGE_FREEZE, PS5_EXIT_STORAGE_MS);
+}
+
+/* Power off suspends the app and reboots without killing it: no process_exit.  What a freeze before the suspension did not finish ends here. */
+static void ps5_reboot_handler(void *arg, void *howto)
+{
+    (void)arg;
+    if ((unsigned)(unsigned long)howto & RB_NOSYNC)
+        return;
+    __atomic_add_fetch(&ex.inside, 1, __ATOMIC_SEQ_CST);
+    settle_disks();
+    __atomic_sub_fetch(&ex.inside, 1, __ATOMIC_SEQ_CST);
 }
 
 int ps5_exit_teardown(void *td)
@@ -247,6 +261,7 @@ int ps5_exit_bind(const struct ps5_bases *b, void *td)
         return 2;
     }
     ex.list_tag = tag;
+    ex.reboot_tag = env->reg(reboot_event, ps5_reboot_handler, event_meta, &ex, PS5_EXIT_PRIORITY);
     ex.bound = 1;
     ps5_ram_set_bound_check(ps5_exit_is_controller);
     lkl_printf("ps5: process_exit handler bound to process %p (priority %#x)\n", proc, (unsigned)PS5_EXIT_PRIORITY);
@@ -276,10 +291,41 @@ int ps5_exit_last_errno(void)
     return ex.last_errno;
 }
 
+/* 10.60's eventhandler_deregister (raw 0x7593d0, disassembly 2026-11-20) expects the list LOCKED by the finder and UNLOCKS it itself at its end (`add rbx,0x28 ... jmp 0x4ef1d0`), and when
+ * list+0xc (runcount) is not 0 it marks the entry dead and then SLEEPS until the runcount drops to 0 (`_sleep(list, list+0x10, ...)` loop, woken only when an invoker frees a dead entry).
+ * The first version of this function unlocked the list AGAIN after the deregister (a double unlock of a sleep mutex the dying exit1 threads also take: both console freezes in FINI
+ * after a fired handler, boots E and G2) and could have slept inside the deregister.  So: look under the list lock, and only when runcount is 0 (nobody is inside any handler of the
+ * event, ours included; invokers raise it under the same lock) deregister, which then takes the immediate path (unlink, free, unlock).  Otherwise unlock, pause, retry. */
+static int drop_handler(const char *name, void **tag, unsigned timeout_ms)
+{
+    unsigned waited;
+
+    if (*tag == NULL)
+        return 0;
+    for (waited = 0; ; waited++) {
+        void *list = env->find(name);
+        unsigned rc;
+
+        if (list == NULL)
+            return 16;                                                   /* the event list vanished: cannot prove anything */
+        rc = env->runcount(list);
+        if (rc == 0 && __atomic_load_n(&ex.inside, __ATOMIC_SEQ_CST) == 0) {
+            env->dereg(list, *tag);                                      /* consumes the lock */
+            *tag = NULL;
+            return 0;
+        }
+        env->unlock(list);
+        if (waited >= timeout_ms) {
+            lkl_printf("ps5: %s unbind: runcount %u inside %u after %u ms\n", name, rc, __atomic_load_n(&ex.inside, __ATOMIC_SEQ_CST), waited);
+            return 16;
+        }
+        env->pause();
+    }
+}
+
 int ps5_exit_unbind(const struct ps5_bases *b, unsigned timeout_ms)
 {
     unsigned waited;
-    void *list;
 
     ps5_ram_drop_parked();                                          /* FINI: no handler will fire for this controller any more, so nothing may stay parked (a vm entry and a vmspace reference per RAMMAP window) */
     if (!ex.bound) {                                                /* never bound: only a handler still running matters (none can: it needs the registration) */
@@ -296,30 +342,9 @@ int ps5_exit_unbind(const struct ps5_bases *b, unsigned timeout_ms)
     (void)b;
 #endif
     __atomic_store_n(&ex.armed, 0, __ATOMIC_SEQ_CST);               /* a registered handler that nobody may start any more */
-    /* 10.60's eventhandler_deregister (raw 0x7593d0, disassembly 2026-11-20) expects the list LOCKED by the finder and UNLOCKS it itself at its end (`add rbx,0x28 ... jmp 0x4ef1d0`), and when
-     * list+0xc (runcount) is not 0 it marks the entry dead and then SLEEPS until the runcount drops to 0 (`_sleep(list, list+0x10, ...)` loop, woken only when an invoker frees a dead entry).
-     * The first version of this function unlocked the list AGAIN after the deregister (a double unlock of a sleep mutex the dying exit1 threads also take: both console freezes in FINI
-     * after a fired handler, boots E and G2) and could have slept inside the deregister.  So: look under the list lock, and only when runcount is 0 (nobody is inside any process_exit
-     * handler, ours included; invokers raise it under the same lock) deregister, which then takes the immediate path (unlink, free, unlock).  Otherwise unlock, pause, retry. */
-    for (waited = 0; ; waited++) {
-        unsigned rc;
-
-        list = env->find(event_name);
-        if (list == NULL)
-            return 16;                                                   /* the event list vanished: cannot prove anything */
-        rc = env->runcount(list);
-        if (rc == 0 && __atomic_load_n(&ex.inside, __ATOMIC_SEQ_CST) == 0) {
-            env->dereg(list, ex.list_tag);                               /* consumes the lock */
-            ex.bound = 0;
-            ps5_ram_set_bound_check(NULL);
-            ex.list_tag = NULL;
-            return 0;
-        }
-        env->unlock(list);
-        if (waited >= timeout_ms) {
-            lkl_printf("ps5: process_exit unbind: runcount %u inside %u after %u ms\n", rc, __atomic_load_n(&ex.inside, __ATOMIC_SEQ_CST), waited);
-            return 16;
-        }
-        env->pause();
-    }
+    if (drop_handler(reboot_event, &ex.reboot_tag, timeout_ms) || drop_handler(event_name, &ex.list_tag, timeout_ms))
+        return 16;
+    ex.bound = 0;
+    ps5_ram_set_bound_check(NULL);
+    return 0;
 }

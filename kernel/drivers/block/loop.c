@@ -545,6 +545,21 @@ static inline int is_loop_device(struct file *file)
 	return i && S_ISBLK(i->i_mode) && imajor(i) == LOOP_MAJOR;
 }
 
+/*
+ * LKL: the filesystem that holds the file behind this device (on an overlay: the one that really does), NULL = not a loop device.
+ * For arch/lkl/kernel/storage.c, which has it mounted writable: the file stays the same.
+ */
+struct super_block *loop_backing_sb(struct block_device *bdev);
+struct super_block *loop_backing_sb(struct block_device *bdev)
+{
+	const struct loop_device *lo;
+
+	if (bdev->bd_disk->major != LOOP_MAJOR)
+		return NULL;
+	lo = bdev->bd_disk->private_data;
+	return d_real_inode(file_dentry(lo->lo_backing_file))->i_sb;
+}
+
 static int loop_validate_file(struct file *file, struct block_device *bdev)
 {
 	struct inode	*inode = file->f_mapping->host;
