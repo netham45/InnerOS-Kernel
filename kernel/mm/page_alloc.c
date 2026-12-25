@@ -6508,7 +6508,7 @@ int __alloc_contig_migrate_range(struct compact_control *cc,
 		}
 
 		ret = migrate_pages(&cc->migratepages, alloc_migration_target,
-			NULL, (unsigned long)&mtc, cc->mode, MR_CONTIG_RANGE, NULL);
+			NULL, (unsigned long)&mtc, cc->mode == MIGRATE_SYNC ? MIGRATE_SYNC : MIGRATE_ASYNC, MR_CONTIG_RANGE, NULL);
 
 		if (trace_mm_alloc_contig_migrate_range_info_enabled() && !ret)
 			total_migrated += cc->nr_migratepages;
@@ -6699,8 +6699,8 @@ done:
 EXPORT_SYMBOL(alloc_contig_range_noprof);
 
 /*
- * LKL: alloc_contig_range for one movable pageblock, as compound pages of @order (drivers/gpu/drm/virtio/virtgpu_contig.c).  With __GFP_NORETRY it waits for no I/O and
- * reclaims nothing to move the block's pages to: -EBUSY or -ENOMEM instead.
+ * LKL: alloc_contig_range for one movable pageblock, as compound pages of @order (drivers/gpu/drm/virtio/virtgpu_contig.c).  With __GFP_NORETRY it waits for no I/O
+ * and no page lock (whoever holds it may wait for the disk) and reclaims nothing to move the block's pages to: -EBUSY or -ENOMEM instead.
  */
 int lkl_alloc_pageblock(unsigned long start, unsigned int order, gfp_t gfp_mask)
 {

@@ -658,6 +658,7 @@ static struct page *vgtt_block_get(enum vgtt_class cls, bool zero, struct vgtt_c
 		if (!freed) {			/* other threads are at the same pages, or they are still being written out */
 			if (vgtt_idle(cls, clock->told) < VGTT_BLOCK)
 				return NULL;
+			lru_add_drain_all();	/* a page a CPU has yet to put on the lists does not move */
 			schedule_timeout_killable(msecs_to_jiffies(10));
 		}
 	}
