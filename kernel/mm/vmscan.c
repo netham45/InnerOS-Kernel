@@ -2419,19 +2419,23 @@ static void prepare_scan_control(pg_data_t *pgdat, struct scan_control *sc)
 }
 
 /*
- * LKL: each memory cgroup has lists of its own, and they say nothing about each other: upstream takes the same share of all of them, so the desktop loses pages it used
- * seconds ago while another program keeps some nobody touched for minutes.  Here a group is looked at as much as it has of the pages that went unused longest
- * (virtgpu_gtt_idle.c measures it).  When that does not free enough (a priority below DEF_PRIORITY - 8), the size alone counts, as upstream.
+ * LKL: each memory cgroup has lists of its own, one kind for program pages and one for page cache, and they say nothing about each other.  Upstream takes the same share
+ * of every group's, and more page cache than program pages: the desktop loses the code it ran seconds ago while another program keeps memory nobody touched for minutes.
+ * Here a list is looked at as much as it has of the pages that went unused longest (virtgpu_gtt_idle.c measures it).  When that does not free enough (a priority below
+ * DEF_PRIORITY - 8), or nobody measures, it is upstream's way.
  */
-u16 lkl_cold_weight[2][LKL_COLD_GROUPS] = { [0 ... 1] = { [0 ... LKL_COLD_GROUPS - 1] = LKL_COLD_EVEN } };
+u16 lkl_cold_weight[2][LKL_COLD_GROUPS];
+
+static bool lkl_by_age(struct scan_control *sc)
+{
+	return !cgroup_reclaim(sc) && sc->priority >= DEF_PRIORITY - 8 && READ_ONCE(lkl_cold_weight[0][0]);
+}
 
 static unsigned long lkl_scan_by_age(unsigned long scan, struct mem_cgroup *memcg, bool file, struct scan_control *sc)
 {
 	unsigned int id = memcg ? mem_cgroup_id(memcg) : 0;
 
-	if (cgroup_reclaim(sc) || sc->priority < DEF_PRIORITY - 8)
-		return scan;
-	return scan * READ_ONCE(lkl_cold_weight[file][id < LKL_COLD_GROUPS ? id : 0]) / LKL_COLD_EVEN;
+	return lkl_by_age(sc) ? scan * READ_ONCE(lkl_cold_weight[file][id < LKL_COLD_GROUPS ? id : 0]) / LKL_COLD_EVEN : scan;
 }
 
 /*
@@ -2478,6 +2482,12 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
 	 * (unless the swappiness setting disagrees with swapping).
 	 */
 	if (!sc->priority && swappiness) {
+		scan_balance = SCAN_EQUAL;
+		goto out;
+	}
+
+	/* LKL: how much of each kind is in the weights */
+	if (lkl_by_age(sc)) {
 		scan_balance = SCAN_EQUAL;
 		goto out;
 	}

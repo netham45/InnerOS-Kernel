@@ -35,7 +35,7 @@ struct vgtt_cold_count {
 	u16 group[VGTT_IDLE_SLOTS];		/* a memory cgroup's place in lkl_cold_weight */
 	u8 kind[VGTT_IDLE_SLOTS], age[VGTT_IDLE_SLOTS];
 	unsigned int n;
-	u16 ages[2][VGTT_IDLE_AGES];
+	u16 ages[VGTT_IDLE_AGES];
 	u16 all[2][LKL_COLD_GROUPS], cold[2][LKL_COLD_GROUPS];
 };
 static struct vgtt_cold_count cold;
@@ -158,26 +158,24 @@ static void cold_add(struct folio *folio, bool file, unsigned int age)
 	cold.group[cold.n] = id < LKL_COLD_GROUPS ? id : 0;
 	cold.kind[cold.n] = file;
 	cold.age[cold.n++] = age;
-	cold.ages[file][age]++;
+	cold.ages[age]++;
 }
 
 static void cold_publish(void)
 {
-	unsigned int from[2] = { vgtt_cold_age(cold.ages[0]), vgtt_cold_age(cold.ages[1]) }, all[2] = { }, all_cold[2] = { };
-	unsigned int i, file;
+	unsigned int from = vgtt_cold_age(cold.ages), all_cold = 0, i, file;
 
 	for (i = 0; i < cold.n; i++) {
-		bool is = cold.age[i] >= from[cold.kind[i]];
+		bool is = cold.age[i] >= from;
 
 		file = cold.kind[i];
-		all[file]++;
-		all_cold[file] += is;
+		all_cold += is;
 		cold.all[file][cold.group[i]]++;
 		cold.cold[file][cold.group[i]] += is;
 	}
 	for (file = 0; file < 2; file++)
 		for (i = 0; i < LKL_COLD_GROUPS; i++)
-			WRITE_ONCE(lkl_cold_weight[file][i], vgtt_cold_weight(cold.cold[file][i], cold.all[file][i], all_cold[file], all[file], LKL_COLD_EVEN));
+			WRITE_ONCE(lkl_cold_weight[file][i], vgtt_cold_weight(cold.cold[file][i], cold.all[file][i], all_cold, cold.n, LKL_COLD_EVEN));
 }
 
 /* The sample's idle program pages that are still there and its page cache in use, scaled to all memory.  The counters are read first: what goes meanwhile is subtracted, not granted twice. */
@@ -253,11 +251,8 @@ void vgtt_idle_start(void)
 
 void vgtt_idle_stop(void)
 {
-	unsigned int i;
-
 	cancel_delayed_work_sync(&idle.work);
-	for (i = 0; i < LKL_COLD_GROUPS; i++)			/* nobody looks any more */
-		lkl_cold_weight[0][i] = lkl_cold_weight[1][i] = LKL_COLD_EVEN;
+	WRITE_ONCE(lkl_cold_weight[0][0], 0);
 }
 
 static struct zone *idle_zone(enum zone_type idx)

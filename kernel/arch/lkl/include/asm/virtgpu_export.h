@@ -22,9 +22,9 @@ unsigned long lkl_swap_free_in_ram(void);
 /* Frees @nr pages if there are any to free, page cache nobody uses before programs' pages (mm/vmscan.c). */
 unsigned long lkl_reclaim_pages(unsigned long nr);
 /*
- * How much of its program pages [0] and page cache [1] a memory cgroup gives when memory is short, by its id (mm/vmscan.c): LKL_COLD_EVEN as much as its size says, less
- * if they are used more recently than the others', more if they are not.  Place 0 is for groups without a place of their own.  Written four times a second by
- * virtgpu_gtt_idle.c, which looks at when pages were used.
+ * How much of its program pages [0] and page cache [1] a memory cgroup gives when memory is short, by its id (mm/vmscan.c): LKL_COLD_EVEN as much as their number says,
+ * less if they are used more recently than all others, more if they are not.  Place 0 is for groups without a place of their own; 0 there: nobody measures.  Written
+ * four times a second by virtgpu_gtt_idle.c, which looks at when pages were used.
  */
 #define LKL_COLD_GROUPS	1024
 #define LKL_COLD_EVEN	256

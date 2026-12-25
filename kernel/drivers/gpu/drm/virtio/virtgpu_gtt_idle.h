@@ -11,7 +11,7 @@
  * Page cache that was read once and is mapped nowhere is idle at once: a game streams gigabytes of files through it in the very seconds in which it takes its buffers.
  * What was read ahead for it is in use until it is read.
  *
- * The same looks say which programs' pages go when room is made: those that went unused longest (vgtt_cold_weight, mm/vmscan.c).
+ * The same looks say whose pages go when room is made, and of which kind: those that went unused longest (vgtt_cold_weight, mm/vmscan.c).
  */
 #ifdef __KERNEL__
 #include <linux/errno.h>
@@ -70,14 +70,15 @@ static inline unsigned int vgtt_cold_age(const u16 ages[VGTT_IDLE_AGES])
 }
 
 /*
- * How much a group with @n sampled pages, @cold of them cold, gives compared to what its size says (@even), when all groups have @all and @all_cold.  A small group is
- * hardly in the sample: the fewer pages, the more it counts as the average.  At most 16 times, so that a 16th of the lists (mm/vmscan.c) is never more than all.
+ * How much a list with @n sampled pages, @cold of them cold, gives compared to what its length says (@even), when all lists have @all and @all_cold.  One that is too
+ * short to be in the sample gives next to nothing: there is little to gain, and it is the sound server's.  At most 16 times, so that a 16th of a list (mm/vmscan.c) is
+ * never more than all.  Never 0: that says that nobody measures.
  */
 static inline unsigned int vgtt_cold_weight(unsigned int cold, unsigned int n, unsigned int all_cold, unsigned int all, unsigned int even)
 {
-	u64 weight = all_cold ? (u64)even * ((u64)cold * all + all_cold) / ((u64)all_cold * (n + 1)) : even;
+	u64 weight = !all_cold ? even : n ? (u64)even * cold * all / ((u64)all_cold * n) : 0;
 
-	return weight < 16 * even ? weight : 16 * even;
+	return !weight ? 1 : weight < 16 * even ? weight : 16 * even;
 }
 
 static inline unsigned int vgtt_idle_min_age(enum vgtt_class cls)

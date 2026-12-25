@@ -5,8 +5,8 @@
  *  3. When a program stops using its memory the game may take it seconds later; when it ends, at once.
  *  4. A game that reads files at RATE while it takes its buffers gets the memory they were read into.
  *  5. The normal zone: with how little room left there the kernel survives growing by GROWTH.
- *  6. Whose pages go: a desktop comes back to each of its pages every SLOW seconds, another program never does.  Buffers that need less than that one has take it from
- *     that one, although the desktop's memory cgroup is as large.
+ *  6. Whose pages go: a desktop comes back to each of its pages and to each page of its code every SLOW seconds, another program never does.  Buffers that need less
+ *     than that one has take it from that one, although the desktop's memory cgroup is as large and its code could be dropped without writing it anywhere.
  *  7. What went to swap comes back 64 KiB per read, in whatever order it is used.
  */
 #include <errno.h>
@@ -199,7 +199,10 @@ static long swapped_mib(pid_t pid)
 	return number(file, "VmSwap:", 0) / 1024;
 }
 
-/* MIB of memory in the memory cgroup @group.  Every page is used each @every seconds, a bit of it all the time; 0: when it gets a signal, all of them in no order. */
+/*
+ * MIB of memory in the memory cgroup @group.  Every page of it, and of a mapped file, is used each @every seconds, a bit of it all the time; 0: no file, and when it gets
+ * a signal all pages in no order.
+ */
 static volatile sig_atomic_t go;
 static void on_go(int sig) { (void)sig; go = 1; }
 
@@ -224,9 +227,15 @@ static pid_t grouped(const char *group, long mib, int every)
 			m[i * 512] = i ^ mib;
 		if (write(p[1], "x", 1) != 1)
 			_exit(1);
-		for (long at = 0; every; usleep(50000))
-			for (long n = 0; n < part; n++, at = (at + 1) % pages)
-				sh->bad += m[at * 512] != (uint64_t)(at ^ mib);
+		if (every) {
+			volatile char *code = mmap(NULL, CODE * MIB, PROT_READ, MAP_SHARED, open("/dev/ubdb", O_RDONLY), 0);
+
+			for (long at = 0; ; usleep(50000))
+				for (long n = 0; n < part; n++, at = (at + 1) % pages) {
+					sh->bad += m[at * 512] != (uint64_t)(at ^ mib);
+					(void)code[at * (CODE * 256) / pages * PAGE];
+				}
+		}
 		while (!go)
 			usleep(10000);
 		for (long i = 0, at = 0; i < pages; i++, at = (at + 40503) % pages)		/* a prime: every page once */
@@ -243,7 +252,7 @@ static pid_t grouped(const char *group, long mib, int every)
 static void choice(void)
 {
 	pid_t desktop, other;
-	long took, reads, pages;
+	long took, reads, pages, file;
 
 	mkdir("/cg", 0755);
 	mkdir("/sys", 0755);
@@ -254,12 +263,17 @@ static void choice(void)
 	desktop = grouped("/cg/desktop", COLD, SLOW);
 	sleep(4 * SLOW);
 
+	file = number("/sys/block/ubdb/stat", "", 2);
 	/* in two parts: the first look at any page finds it used */
 	took = meminfo("MemFree:") + COLD / 4;
 	CHECK(command("take %ld", took) == 0, "no room");
 	sleep(SLOW / 2);
 	CHECK(command("take %ld", COLD / 4) == 0, "no room");
-	printf("RESULT whose pages went: the desktop's %ld MiB, the other program's %ld MiB, of %ld each\n", swapped_mib(desktop), swapped_mib(other), COLD);
+	sleep(SLOW * 3 / 2);
+	file = (number("/sys/block/ubdb/stat", "", 2) - file) / 2048;
+	printf("RESULT whose pages went: the desktop's %ld MiB, the other program's %ld MiB, of %ld each; of the desktop's code %ld MiB were read again\n", swapped_mib(desktop),
+	       swapped_mib(other), COLD, file);
+	CHECK(file <= CODE / 10, "%ld", file);
 	CHECK(swapped_mib(other) >= COLD / 2, "%ld", swapped_mib(other));
 	CHECK(swapped_mib(desktop) <= COLD / 20, "%ld", swapped_mib(desktop));
 	command("free", 0);

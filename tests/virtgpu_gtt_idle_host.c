@@ -152,12 +152,14 @@ static void test_cold(void)
     assert(vgtt_cold_weight(0, 80, 500, 1600, 256) < 256 / 64);  /* KWin */
     assert(vgtt_cold_weight(100, 200, 500, 1600, 256) > 256);    /* half of it cold: more than its size says */
     assert(vgtt_cold_weight(400, 420, 500, 1600, 256) > 2 * vgtt_cold_weight(100, 250, 500, 1600, 256));
-    assert(vgtt_cold_weight(0, 0, 500, 1600, 256) == 256);       /* too small to be sampled */
+    assert(vgtt_cold_weight(0, 0, 500, 1600, 256) == 1);         /* too small to be sampled: PipeWire */
+    assert(vgtt_cold_weight(0, 3, 500, 1600, 256) == 1);
     ages[0] = 1500;                                             /* few are old: still only those */
     ages[3] = 0;
     ages[100] = 100;
     assert(vgtt_cold_age(ages) == VGTT_IDLE_GAME);
     assert(vgtt_cold_weight(1, 1, 1, 1600, 256) == 16 * 256);
+    assert(vgtt_cold_weight(0, 4000, 1, 4096, 256) == 1);        /* 0 is for "not measured" */
 }
 
 int main(void)
