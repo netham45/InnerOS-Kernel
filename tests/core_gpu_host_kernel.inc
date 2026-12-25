@@ -53,6 +53,7 @@ static long kq_waits, kq_adds, kq_dels, kq_wakes;
 static int kq_old_write, kq_old_write_refused;
 static int kq_tx_short_next, kq_tx_fd = -1, kq_tx_paused;
 static int kq_tx_kq = -1;
+static u32 kq_tx_hold_cmd;                            /* test: the next non-blocking send of this command finds its socket full, which stays full until kq_tx_release */
 static u32 g_send_full_pct;                           /* this share of the non-blocking sends finds the socket full (a FreeBSD unix socket takes 8 KiB) */
 static unsigned long kq_tx_cookie, kq_injected_cookie;
 /* Preserve the pre-destroy slot-0 cookies: the test can deliver a kqueue
@@ -472,6 +473,12 @@ static int m_kern_sendit(void *td, int fd, void *mhv, int flags, void *ctl, int 
     /* a fixed request (RESOURCE_ATTACH_GLOBAL, SUBMIT_STATUS), not the command stream in front of it */
     if (iov.iov_len >= 8)
         memcpy(&cmd, (const char *)iov.iov_base + 4, 4);
+    if ((flags & GB_MSG_DONTWAIT) && cmd != 0 && cmd == __atomic_load_n(&kq_tx_hold_cmd, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&kq_tx_hold_cmd, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&kq_tx_fd, fd, __ATOMIC_RELEASE);
+        __atomic_store_n(&kq_tx_paused, 1, __ATOMIC_RELEASE);
+        return GB_EAGAIN;
+    }
     if ((flags & GB_MSG_DONTWAIT) && (cmd == 0x101 || cmd == 0x109) &&
         __atomic_exchange_n(&kq_tx_short_next, 0, __ATOMIC_ACQ_REL)) {
         if (iov.iov_len < 4)

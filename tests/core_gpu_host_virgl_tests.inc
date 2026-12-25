@@ -4896,6 +4896,8 @@ static void test_resource_order_model(void)
     __atomic_store_n(&gpu_test_hook, model_jitter, __ATOMIC_RELAXED);
     virgl_up(&gc);
     __atomic_store_n(&gpu_async_status, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gpu_coalesce_max, 8, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gpu_settle_targeted, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gpu_staging, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
     CHECK(gpu_up(&gc) == 0);
@@ -5000,6 +5002,8 @@ static void test_resource_order_model(void)
         }
     }
     __atomic_store_n(&g_send_full_pct, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&gpu_coalesce_max, LKL_GPU_COALESCE, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gpu_settle_targeted, LKL_GPU_SETTLE_TARGETED, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gpu_test_hook, NULL, __ATOMIC_RELAXED);
     CHECK(bad == 0 && gs().ctx_lost == 0 && gs().malformed == 0 && nstream > 20);
     for (k = 0; k < NCTX; k++)
@@ -6429,11 +6433,133 @@ static void coal_peer(void)
     check_baseline("coalesce-peer");
 }
 
+static u32 g_merge_dispatches;
+/* At the second job that runs after the create's answer, the attach, the status the context waits for arrives: the earlier stream comes back to the inbox right in front of the later one. */
+static void merge_status_arrives(unsigned point)
+{
+    if (point == GTH_DISPATCH && __atomic_add_fetch(&g_merge_dispatches, 1, __ATOMIC_SEQ_CST) == 2) {
+        __atomic_store_n(&S.status_gate, 0, __ATOMIC_SEQ_CST);
+        usleep(100000);
+    }
+}
+
+static struct vreq coal_backing_post(u32 id, void *p, u32 bytes)
+{
+    struct { struct vh hd; u32 id, n; } c;
+    struct ment e = { .addr = (u64)(unsigned long)p, .len = bytes };
+
+    mkh(&c.hd, VC_ATTACH_BACKING, 0, 0, 0, 0);
+    c.id = id;
+    c.n = 1;
+    return vg_post(&c, sizeof(c), &e, sizeof(e), 24);
+}
+
+/* A stream is merged into an earlier one only while nothing it depends on waits (KWin's query buffer was attached after the stream that uses it, and KWin polled the result for ever): the attach waits for
+ * the buffer's backing, which the server has not answered, when the context's earlier stream and the one that names the buffer meet in the inbox. */
+static void coal_attach_waiting(void)
+{
+    enum { BYTES = 16 * 8 * 4 };
+    struct gcfg gc = GC_DEFAULT;
+    struct c3d cr;
+    u32 m0 = as_stream_marker(1), mj = as_stream_marker(2), mf = as_stream_marker(3), used, k;
+    struct vreq q[6];
+    int base;
+    u8 *ram;
+
+    virgl_up(&gc);
+    __atomic_store_n(&gpu_async_status, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gpu_staging, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gpu_coalesce_max, 8, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gpu_settle_targeted, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0 && c_ctx_create(71, 2) == VR_OK && virgl_create(950, SF_XRGB, 16, 8) == VR_OK);
+    ram = ram_alloc(BYTES, 4096);
+    base = coal_submit_total();
+    __atomic_store_n(&S.status_gate, 1, __ATOMIC_SEQ_CST);
+    q[0] = c_submit_post(71, 0, 0, 0, &m0, 4, 4, 1);
+    CHECK(srv_wait_count(-1, 0x109, 1, 3000));
+    q[1] = c_submit_post(71, 0, 0, 0, &mj, 4, 4, 1);                                   /* waits for that status */
+    gate_until_read(0x102);
+    c3d_init(&cr, VC_CREATE_3D, 951, 16, 8);
+    q[2] = vg_post(&cr, sizeof(cr), NULL, 0, 24);
+    CHECK(srv_wait_count(-1, 0x102, g_gate_count, 3000));
+    q[3] = coal_backing_post(951, ram, BYTES);                                         /* these three wait for the create */
+    q[4] = c_res_post(VC_ATTACH, 71, 951);
+    q[5] = c_submit_post(71, 0, 0, 0, &mf, 4, 4, 1);                                   /* names 951 */
+    usleep(100000);
+    __atomic_store_n(&g_merge_dispatches, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gpu_test_hook, merge_status_arrives, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.gate_cmd, 0x10A, __ATOMIC_SEQ_CST);                             /* the create is answered, the backing is not */
+    CHECK(srv_wait_count(-1, 24, base + 2, 3000));
+    __atomic_store_n(&gpu_test_hook, NULL, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.gate_cmd, 0, __ATOMIC_SEQ_CST);
+    for (k = 0; k < 6; k++)
+        CHECK(vg_wait(&q[k], &used, 8000) == 0 && resp_type(&q[k]) == VR_OK);
+    CHECK(srv_attach_res_before_submit(951, mf));
+    CHECK(coal_submit_total() == base + 3 && gpu_as.failed == 0 && gs().ctx_lost == 0);
+    CHECK(c_ctx_destroy(71) == VR_OK);
+    __atomic_store_n(&gpu_coalesce_max, LKL_GPU_COALESCE, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gpu_settle_targeted, LKL_GPU_SETTLE_TARGETED, __ATOMIC_SEQ_CST);
+    gpu_down();
+    check_baseline("coalesce-attach-waiting");
+}
+
+/* The same order while a texture is made on guest pages in several chunks: the attach waits for the server-global connection, and the next chunk finds its socket full. */
+static void test_attach_between_storage_chunks(void)
+{
+    enum { N = 130, UNIT = 16384, BYTES = 16 * 8 * 4 };
+    struct gcfg gc = GC_DEFAULT;
+    struct { struct c3d c; u32 nr, pad; } st;
+    static struct ment e[N];
+    u32 mf = as_stream_marker(3), used, k;
+    struct vreq q[4];
+    int base;
+    u8 *buf, *ram;
+
+    virgl_up(&gc);
+    __atomic_store_n(&gpu_async_status, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gpu_staging, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0 && c_ctx_create(71, 2) == VR_OK && virgl_create(951, SF_XRGB, 16, 8) == VR_OK);
+    ram = ram_alloc(BYTES, 4096);
+    buf = ram_alloc(2 * N * UNIT, UNIT);
+    for (k = 0; k < N; k++) {                                                            /* runs that do not merge: two chunks */
+        e[k].addr = (u64)(unsigned long)(buf + 2 * k * UNIT);
+        e[k].len = UNIT;
+    }
+    base = coal_submit_total();
+    c3d_init(&st.c, VC_STORAGE_3D, 0x7001, 100, 100);
+    st.nr = N;
+    st.pad = 0;
+    gate_until_read(VT_CMD_CREATE_GLOBAL_STORAGE);
+    q[0] = vg_post(&st, sizeof(st), e, sizeof(e), 24);
+    CHECK(srv_wait_count(-1, VT_CMD_CREATE_GLOBAL_STORAGE, g_gate_count, 3000));
+    q[1] = coal_backing_post(951, ram, BYTES);
+    q[2] = c_res_post(VC_ATTACH, 71, 951);
+    usleep(100000);
+    __atomic_store_n(&kq_tx_hold_cmd, VT_CMD_CREATE_GLOBAL_STORAGE, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.gate_cmd, 0, __ATOMIC_SEQ_CST);
+    for (k = 0; k < 3000 && !__atomic_load_n(&kq_tx_paused, __ATOMIC_ACQUIRE); k++)
+        usleep(1000);
+    CHECK(__atomic_load_n(&kq_tx_paused, __ATOMIC_ACQUIRE));
+    q[3] = c_submit_post(71, 0, 0, 0, &mf, 4, 4, 1);
+    usleep(100000);
+    CHECK(coal_submit_total() == base);
+    kq_tx_release();
+    for (k = 0; k < 4; k++)
+        CHECK(vg_wait(&q[k], &used, 8000) == 0 && resp_type(&q[k]) == VR_OK);
+    CHECK(srv_attach_res_before_submit(951, mf));
+    CHECK(gs().ctx_lost == 0 && c_ctx_destroy(71) == VR_OK);
+    gpu_down();
+    check_baseline("attach-between-storage-chunks");
+}
+
 static void test_coalesce(void)
 {
     coal_one(8);
     coal_one(0);
     coal_peer();
+    coal_attach_waiting();
 }
 
 /* docs/PS5_FENCE_TIMELINES.md "Per-file render timelines": two contexts, the OLDER fence (A, id 800) is still executing when the NEWER fence of the other context (K, id 801) retires.  The device answers K at once

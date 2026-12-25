@@ -352,6 +352,7 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "put_get_cross_connection") == 0) RUN(test_put_get_cross_connection);
     if (only == NULL || strcmp(only, "cursor_lane") == 0) RUN(test_cursor_lane);
     if (only == NULL || strcmp(only, "coalesce") == 0) RUN(test_coalesce);
+    if (only == NULL || strcmp(only, "attach_between_storage_chunks") == 0) RUN(test_attach_between_storage_chunks);
     if (only == NULL || strcmp(only, "fence_timelines") == 0) RUN(test_fence_timelines);
 #if LKL_GPU_FENCE_TRACE
     if (only == NULL || strcmp(only, "fence_latency_histogram") == 0) RUN(test_fence_latency_histogram);
