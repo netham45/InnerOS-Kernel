@@ -17,7 +17,7 @@ import loader_blob  # noqa: E402
 
 RELEASE = json.loads((ROOT / 'ps5/release/loader.json').read_text())
 IMAGE = 0x40000
-OLD_CHAIN = [p for p in RELEASE['patches'] if p != '9d-old-core']
+OLD_CHAIN = RELEASE['patches'][:RELEASE['patches'].index('9d-old-core')]      # the last release's chain, whatever is added after 9d
 SOURCES = ('phase3_module1060.c', 'phase2_router1060.c', 'firmware_profile1060.c', 'kdlsym.c', 'paging.c', 'util.c')
 
 
@@ -51,6 +51,31 @@ def run(*command):
     subprocess.run([str(c) for c in command], check=True)
 
 
+def build_side(tmp, side, chain, entry, sources):
+    """One loader, staged and patched into tmp/side: (flags, objects of `sources`, object of its main, renamed to `entry`)."""
+    defines = [f'-D{k}="{tmp / v}"' for k, v in (('PHASE3_BLOB_PATH', 'core.blob'), ('PHASE3_SESSION_PATH', 'session.cfg'), ('PHASE3_FW_LOCATOR_PATH', 'module.locator'), ('SIM_DIR', '.'))]
+    defines += [f'-DLOADER_ACK_PORT={20000 + os.getpid() % 20000}', f'-DSIM_IMAGE={IMAGE}ULL', f'-DSIM_BLOB={IMAGE + 0x1000}']
+    knobs = ['-D' + k for k in RELEASE['knobs']] + ['-DLOADER_ACK_ACCEPT_MS=43200000']
+    names = sorted(['00-build-knobs', *chain])
+    (tmp / side).mkdir()
+    src, _ = bml.stage_source(bml.DEFAULT_SOURCE, tmp / side, names)
+    bml.apply_patches(src, names)
+    for path in (*src.glob('*.inc'), src / 'phase3_runtime1060.c'):
+        text = path.read_text().replace('nanosleep(&delay, NULL)', 'sim_nap(&delay)')
+        text = text.replace('__asm__("r8") = (uint32_t)getpid()', '__asm__("r8") = (uint32_t)sim_pid')      # a call between register variables is clang's to keep, not gcc's
+        text = text.replace('raw_syscall(SYS_getpid,', 'raw_syscall(20,')
+        path.write_text(text.replace('"syscall\\n\\tsetc', '"call sim_syscall_entry\\n\\tsetc'))
+    include = [f'-I{ROOT}/tests/ps5_loader_sim_sdk', f'-I{ROOT}/tests/ps5_loader_fake_sdk', f'-I{src}', f'-I{src}/include']
+    flags = ['-std=gnu11', '-D_GNU_SOURCE', '-O1', '-g', '-mno-red-zone', '-fcf-protection=none', '-Wall', '-Werror', '-Wno-unused-function', '-Wno-format-truncation', '-Wno-misleading-indentation', *knobs, *defines, *include]
+    parts = []
+    for source in sources:
+        parts.append(tmp / side / f'{source}.o')
+        run('cc', *flags, '-c', src / source, '-o', parts[-1])
+    main_o = tmp / f'{side}.o'
+    run('cc', *flags, f'-Dmain={entry}', '-Dsim_nap(d)=((void)(d),0)', '-Wno-unused-value', '-c', src / 'phase3_runtime1060.c', '-o', main_o)
+    return flags, parts, main_o
+
+
 def main():
     stride = sys.argv[1] if len(sys.argv) > 1 else '1'
     (ROOT / 'build').mkdir(exist_ok=True)
@@ -61,32 +86,12 @@ def main():
         ids = golden.read_bytes()[16:48]
         (tmp / 'old.blob').write_bytes(core('old', 0x3000, 0, ids))
         (tmp / 'new.blob').write_bytes(core('new', 0x5000, 1, ids))
-        defines = [f'-D{k}="{tmp / v}"' for k, v in (('PHASE3_BLOB_PATH', 'core.blob'), ('PHASE3_SESSION_PATH', 'session.cfg'), ('PHASE3_FW_LOCATOR_PATH', 'module.locator'), ('SIM_DIR', '.'))]
-        defines += [f'-DLOADER_ACK_PORT={20000 + os.getpid() % 20000}', f'-DSIM_IMAGE={IMAGE}ULL', f'-DSIM_BLOB={IMAGE + 0x1000}']
-        knobs = ['-D' + k for k in RELEASE['knobs']] + ['-DLOADER_ACK_ACCEPT_MS=43200000']
         objects = []
-        for side, chain in (('old', OLD_CHAIN), ('new', RELEASE['patches'])):
-            names = sorted(['00-build-knobs', *chain])
-            src, _ = bml.stage_source(bml.DEFAULT_SOURCE, tmp / side, names) if (tmp / side).mkdir() is None else None
-            bml.apply_patches(src, names)
-            for path in (*src.glob('*.inc'), src / 'phase3_runtime1060.c'):
-                text = path.read_text().replace('nanosleep(&delay, NULL)', 'sim_nap(&delay)')
-                text = text.replace('__asm__("r8") = (uint32_t)getpid()', '__asm__("r8") = (uint32_t)sim_pid')      # a call between register variables is clang's to keep, not gcc's
-                text = text.replace('raw_syscall(SYS_getpid,', 'raw_syscall(20,')
-                path.write_text(text.replace('"syscall\\n\\tsetc', '"call sim_syscall_entry\\n\\tsetc'))
-            include = [f'-I{ROOT}/tests/ps5_loader_sim_sdk', f'-I{ROOT}/tests/ps5_loader_fake_sdk', f'-I{src}', f'-I{src}/include']
-            flags = ['-std=gnu11', '-D_GNU_SOURCE', '-O1', '-g', '-mno-red-zone', '-fcf-protection=none', '-Wall', '-Werror', '-Wno-unused-function', '-Wno-format-truncation', '-Wno-misleading-indentation', *knobs, *defines, *include]
-            # nothing of either loader but its main may meet the other's: one relocatable object each, every other symbol local
-            parts = []
-            for source in SOURCES if side == 'new' else ():
-                parts.append(tmp / f'{source}.o')
-                run('cc', *flags, '-c', src / source, '-o', parts[-1])
-            objects += parts
-            main_o = tmp / f'{side}.o'
-            entry = 'loader_main' if side == 'new' else 'old_loader_main'
-            run('cc', *flags, f'-Dmain={entry}', '-Dsim_nap(d)=((void)(d),0)', '-Wno-unused-value', '-c', src / 'phase3_runtime1060.c', '-o', main_o)
+        # nothing of either loader but its main may meet the other's: the new one's other sources serve both, and each main keeps only its entry
+        for side, chain, entry, sources in (('old', OLD_CHAIN, 'old_loader_main', ()), ('new', RELEASE['patches'], 'loader_main', SOURCES)):
+            flags, parts, main_o = build_side(tmp, side, chain, entry, sources)
             run('objcopy', f'--keep-global-symbol={entry}', main_o)
-            objects.append(main_o)
+            objects += [*parts, main_o]
         binary = tmp / 'launch'
         run('cc', *flags, '-Wextra', '-Wno-unused-function', ROOT / 'tests/ps5_loader_launch_host.c', *objects, '-no-pie', '-o', binary)
         run(binary, golden, stride)
