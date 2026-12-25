@@ -1608,12 +1608,15 @@ keep:
 	return nr_reclaimed;
 }
 
+/*
+ * LKL: page cache in use stays (upstream drops all that is clean): what programs map or read again (active) is copied by the caller, like any other page.  GPU buffers
+ * empty thousands of blocks while a game loads: dropping the code that runs made every program wait for the disk, for as long as the disk took.
+ */
 unsigned int reclaim_clean_pages_from_list(struct zone *zone,
 					   struct list_head *folio_list)
 {
 	struct scan_control sc = {
 		.gfp_mask = GFP_KERNEL,
-		.may_unmap = 1,
 	};
 	struct reclaim_stat stat;
 	unsigned int nr_reclaimed;
@@ -1624,8 +1627,8 @@ unsigned int reclaim_clean_pages_from_list(struct zone *zone,
 	list_for_each_entry_safe(folio, next, folio_list, lru) {
 		if (!folio_test_hugetlb(folio) && folio_is_file_lru(folio) &&
 		    !folio_test_dirty(folio) && !__folio_test_movable(folio) &&
-		    !folio_test_unevictable(folio)) {
-			folio_clear_active(folio);
+		    !folio_test_unevictable(folio) && !folio_test_active(folio) &&
+		    !folio_mapped(folio)) {
 			list_move(&folio->lru, &clean_folios);
 		}
 	}
