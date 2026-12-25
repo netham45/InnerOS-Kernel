@@ -45,6 +45,7 @@
 #include <linux/plist.h>
 
 #include <asm/tlbflush.h>
+#include <asm/virtgpu_export.h>
 #include <linux/swapops.h>
 #include <linux/swap_cgroup.h>
 #include "internal.h"
@@ -122,6 +123,19 @@ static struct swap_info_struct *swap_type_to_swap_info(int type)
 		return NULL;
 
 	return READ_ONCE(swap_info[type]); /* rcu_dereference() */
+}
+
+/* Free pages of the swap devices that keep what they hold in memory, compressed (zram): of get_nr_swap_pages(), those that free less than a page each. */
+unsigned long lkl_swap_free_in_ram(void)
+{
+	struct swap_info_struct *si;
+	unsigned long n = 0;
+	int type;
+
+	for (type = 0; (si = swap_type_to_swap_info(type)); type++)
+		if ((READ_ONCE(si->flags) & (SWP_WRITEOK | SWP_SYNCHRONOUS_IO)) == (SWP_WRITEOK | SWP_SYNCHRONOUS_IO))
+			n += READ_ONCE(si->pages) - READ_ONCE(si->inuse_pages);
+	return n;
 }
 
 static inline unsigned char swap_count(unsigned char ent)

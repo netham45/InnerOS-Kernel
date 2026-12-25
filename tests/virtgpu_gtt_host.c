@@ -1,6 +1,6 @@
-/* Host-only test of the guest's GPU page allocator decisions (kernel/drivers/gpu/drm/virtio/virtgpu_gtt_policy.h): the limits at their edges (game heap, the
- * reserve for virgl contexts and pool chunks, small guests), waiting only when it helps, the piece cap, which device answers free pages and which keep them,
- * and how blocks become mem entries.
+/* Host-only test of the guest's GPU page allocator decisions (kernel/drivers/gpu/drm/virtio/virtgpu_gtt_policy.h): what of Linux's memory a GPU buffer may
+ * have, against a model of a guest whose programs, page cache and swap share it; the piece cap, which device answers free pages and which keep them, and how
+ * blocks become mem entries.
  * cc -std=gnu11 -Wall -Wextra -Werror tests/virtgpu_gtt_host.c -o virtgpu-gtt && ./virtgpu-gtt */
 #include <assert.h>
 #include <errno.h>
@@ -22,121 +22,157 @@ typedef uint64_t u64;
 #define MiB (1ULL << 20)
 #define GiB (1ULL << 30)
 #define U (16 * 1024ULL)
-#define R VGTT_RESERVE
 
-#define AREAS (10 * 32 * MiB)	/* the screen buffers' CMA areas with a 3840x2160 display (virtgpu_contig.c), in a zone at least four times as large */
-
-/* The core's movable zone (core/entry/boot.c): programs keep min(2560 MiB, T/2), at least 1 GiB; the GPU total is the rest less the screen buffers' areas. */
-static u64 gpu_total(u64 t)
-{
-    u64 floor = t / 2 < 2560 * MiB ? t / 2 : 2560 * MiB;
-
-    if (floor < GiB)
-        floor = GiB;
-    return t - floor - (t - floor >= 4 * AREAS ? AREAS : 0);
-}
-
-/* A probe: the limits, then the pool chunks the device wants. */
-static void probe(struct vgtt_ledger *l, u64 t, unsigned chunks)
-{
-    vgtt_ledger_init(l, gpu_total(t));
-    for (unsigned i = 0; i < chunks; i++)
-        assert(vgtt_ledger_charge(l, VGTT_POOL, 64 * MiB));
-}
-
-/* The limits on the console's guest (Linux given 9736 MiB for a 10 GiB donation). */
-static void test_console_limits(void)
-{
+/* A guest: the kernel's own memory, programs' pages in memory, page cache, GPU buffers and free memory make up @ram.  Freeing memory swaps programs. */
+struct guest {
     struct vgtt_ledger l;
+    u64 ram, kernel, anon, cache, swap_free, gpu[VGTT_CLASSES];
+};
 
-    probe(&l, 9736 * MiB, 4);
-    assert(R == 2464 * MiB && VGTT_DESKTOP_GL == 1472 * MiB);
-    assert(l.gpu_total == 7176 * MiB - AREAS);
-    assert(l.game_heap == 7176 * MiB - AREAS - R);
-
-    /* a game up to exactly its heap, not one unit more, although the GPU total has room */
-    assert(vgtt_ledger_charge(&l, VGTT_GAME, l.game_heap - U));
-    assert(vgtt_ledger_charge(&l, VGTT_GAME, U));
-    assert(!vgtt_ledger_charge(&l, VGTT_GAME, U));
-    /* the desktop and the driver share the whole reserve (4 chunks given at probe), and nothing beyond the total */
-    assert(vgtt_ledger_charge(&l, VGTT_DESKTOP, 1472 * MiB));
-    assert(vgtt_ledger_charge(&l, VGTT_POOL, R - 1472 * MiB - 256 * MiB));
-    assert(!vgtt_ledger_charge(&l, VGTT_DESKTOP, U));
-    assert(!vgtt_ledger_charge(&l, VGTT_POOL, 64 * MiB));
-    /* screen buffers in their own areas are not counted against any of it */
-    assert(vgtt_ledger_charge(&l, VGTT_SCREENS, 32 * MiB));
-    assert(!vgtt_ledger_charge(&l, VGTT_DESKTOP, U));
-    vgtt_ledger_uncharge(&l, VGTT_SCREENS, 32 * MiB, 0);
-    /* freeing returns exactly what was charged */
-    vgtt_ledger_uncharge(&l, VGTT_GAME, U, 0);
-    assert(vgtt_ledger_charge(&l, VGTT_POOL, U));
-    assert(!vgtt_ledger_charge(&l, VGTT_GAME, U));
-}
-
-/* A game that fills its heap first leaves the desktop and the driver the whole reserve (the arena must still grow). */
-static void test_game_first(void)
+static u64 gpu(const struct guest *g)
 {
-    struct vgtt_ledger l;
-
-    probe(&l, 9736 * MiB, 0);
-    assert(vgtt_ledger_charge(&l, VGTT_GAME, l.game_heap));
-    assert(vgtt_ledger_charge(&l, VGTT_DESKTOP, 1472 * MiB));
-    for (int i = 0; i < 15; i++)
-        assert(vgtt_ledger_charge(&l, VGTT_POOL, 64 * MiB));
-    assert(!vgtt_ledger_charge(&l, VGTT_POOL, 64 * MiB));
-    assert(vgtt_ledger_charge(&l, VGTT_POOL, 32 * MiB));
-    assert(l.used[VGTT_GAME] + l.used[VGTT_DESKTOP] + l.used[VGTT_POOL] == l.gpu_total);
+    return g->gpu[VGTT_GAME] + g->gpu[VGTT_DESKTOP] + g->gpu[VGTT_POOL] + g->gpu[VGTT_SCREENS];
 }
 
-/* The unused reserve is withheld from the game; virgl and pool chunks beyond the reserve take from the game's share. */
-static void test_reserve_withheld(void)
+/* vgtt_available: free memory, page cache, and programs' pages swap has room for */
+static u64 available(const struct guest *g)
 {
-    struct vgtt_ledger l;
-
-    probe(&l, 9736 * MiB, 2);
-    assert(vgtt_ledger_charge(&l, VGTT_DESKTOP, 3000 * MiB));
-    /* game + max(virgl + pool, reserve) <= total: the game now gets total - 128 - 3000 */
-    assert(vgtt_ledger_charge(&l, VGTT_GAME, l.gpu_total - 128 * MiB - 3000 * MiB));
-    assert(!vgtt_ledger_charge(&l, VGTT_GAME, U));
-    vgtt_ledger_uncharge(&l, VGTT_DESKTOP, 3000 * MiB, 0);
-    /* back under the reserve: the game grows to its heap and never into the reserve */
-    assert(vgtt_ledger_charge(&l, VGTT_GAME, l.game_heap - l.used[VGTT_GAME]));
-    assert(!vgtt_ledger_charge(&l, VGTT_GAME, U));
-    assert(l.used[VGTT_GAME] + R <= l.gpu_total);
-    /* pool chunks beyond what the reserve has left come out of what the game holds back */
-    assert(vgtt_ledger_charge(&l, VGTT_POOL, R - 128 * MiB));
-    assert(!vgtt_ledger_charge(&l, VGTT_POOL, 64 * MiB));
+    return g->ram - g->kernel - gpu(g) - g->anon + (g->anon < g->swap_free ? g->anon : g->swap_free);
 }
 
-/* A guest too small for the whole reserve splits its GPU total in half between the game and the reserve; the console's numbers stay. */
+static bool get(struct guest *g, enum vgtt_class cls, u64 bytes)
+{
+    u64 unused;
+
+    if (!vgtt_ledger_fits(&g->l, cls, bytes, available(g)))
+        return false;
+    g->gpu[cls] += bytes;
+    unused = g->ram - g->kernel - g->anon;
+    if (gpu(g) > unused) {						/* programs make room */
+        assert(gpu(g) - unused <= g->swap_free);
+        g->swap_free -= gpu(g) - unused;
+        g->anon -= gpu(g) - unused;
+    }
+    return true;
+}
+
+/* As much as @cls gets in steps of @step. */
+static u64 fill(struct guest *g, enum vgtt_class cls, u64 step)
+{
+    u64 got = 0;
+
+    while (get(g, cls, step))
+        got += step;
+    return got;
+}
+
+/* The console: 10,263 MiB, 350 of them the kernel's, 12 GiB of swap. */
+static struct guest console(u64 programs)
+{
+    return (struct guest){ .l = { .total = 10263 * MiB }, .ram = 10263 * MiB, .kernel = 350 * MiB, .anon = programs, .swap_free = 12 * GiB };
+}
+
+static u64 heap(const struct guest *g)
+{
+    return vgtt_heap(vgtt_ledger_room(&g->l, VGTT_GAME, available(g)));
+}
+
+/* What a program is told when it starts is what it then gets. */
+static void test_console(void)
+{
+    struct guest g = console(4000 * MiB);
+    u64 told;
+
+    assert(get(&g, VGTT_DESKTOP, 1200 * MiB) && get(&g, VGTT_SCREENS, 96 * MiB));
+    told = heap(&g);
+    assert(told == 7296 * MiB);
+    /* Shadow of the Tomb Raider: five sixths of that, its driver's memory, and a desktop that grows to its measured peak meanwhile */
+    assert(get(&g, VGTT_GAME, told / 6 * 5) && get(&g, VGTT_POOL, 479 * MiB) && get(&g, VGTT_DESKTOP, 401 * MiB));
+    g.gpu[VGTT_GAME] = g.gpu[VGTT_POOL] = 0;
+    g.gpu[VGTT_DESKTOP] = 1200 * MiB;
+    /* nothing is kept from anyone but the floor: a greedy game gets all it was told */
+    assert(fill(&g, VGTT_GAME, U) >= told);
+    assert(g.ram - g.kernel - gpu(&g) - (VGTT_KEEP + VGTT_KEEP_DESKTOP) < U);
+    /* a second program still gets a device; KWin still gets its buffers, the screen always does, and programs keep the floor */
+    assert(heap(&g) == VGTT_HEAP_MIN);
+    assert(fill(&g, VGTT_DESKTOP, U) >= VGTT_KEEP_DESKTOP - U && !get(&g, VGTT_POOL, U));
+    assert(g.ram - g.kernel - gpu(&g) >= VGTT_KEEP);
+    assert(get(&g, VGTT_SCREENS, 32 * MiB));
+    /* the game ends: programs, the desktop or the next game may have all of it */
+    g.gpu[VGTT_GAME] = 0;
+    assert(fill(&g, VGTT_DESKTOP, 64 * MiB) > 7000 * MiB);
+}
+
+/* The desktop check's guest keeps a quarter. */
 static void test_small_guest(void)
 {
-    struct vgtt_ledger l;
+    struct guest g = { .l = { .total = 3480 * MiB }, .ram = 3480 * MiB, .kernel = 200 * MiB, .anon = 900 * MiB, .swap_free = 4 * GiB };
+    u64 told;
 
-    probe(&l, 9736 * MiB, 0);
-    assert(l.reserve == R && l.gl_vram == VGTT_DESKTOP_GL);
+    assert(get(&g, VGTT_DESKTOP, 600 * MiB));
+    told = heap(&g);
+    assert(told == 1536 * MiB && fill(&g, VGTT_GAME, MiB) >= told);
+    assert(g.ram - g.kernel - gpu(&g) >= g.l.total / 4);
+}
 
-    probe(&l, 5488 * MiB, 1);						/* the test bed's guest */
-    assert(l.gpu_total == 2928 * MiB - AREAS);
-    assert(l.reserve == 1304 * MiB && l.game_heap == 1304 * MiB);
-    assert(l.gl_vram == 779 * MiB);					/* the desktop's share of the smaller reserve */
-    assert(vgtt_ledger_charge(&l, VGTT_GAME, 64 * MiB));
-    assert(vgtt_ledger_charge(&l, VGTT_GAME, l.game_heap - 64 * MiB));
-    assert(!vgtt_ledger_charge(&l, VGTT_GAME, U));
-    assert(vgtt_ledger_charge(&l, VGTT_DESKTOP, l.reserve - 64 * MiB));
-    assert(!vgtt_ledger_charge(&l, VGTT_DESKTOP, U));
+/* Programs' memory is taken only as far as swap has room for it. */
+static void test_no_swap_left(void)
+{
+    struct guest g = console(6 * GiB);
 
-    vgtt_ledger_init(&l, 2 * R);					/* the edge: exactly the whole reserve and as much again */
-    assert(l.reserve == R && l.game_heap == R);
-    vgtt_ledger_init(&l, 2 * R - 2 * U);
-    assert(l.reserve == R - U && l.game_heap == R - U);
-    vgtt_ledger_init(&l, 2 * R + 2 * U);
-    assert(l.reserve == R && l.game_heap == R + 2 * U);
+    g.swap_free = 0;
+    fill(&g, VGTT_GAME, U);
+    assert(g.anon == 6 * GiB && g.ram - g.kernel - gpu(&g) - g.anon >= VGTT_KEEP);
+    g = console(6 * GiB);
+    g.swap_free = GiB;
+    fill(&g, VGTT_GAME, U);
+    assert(g.anon >= 5 * GiB && g.ram - g.kernel - gpu(&g) - g.anon + g.swap_free >= VGTT_KEEP);
+}
 
-    probe(&l, 2 * GiB, 0);						/* the core keeps at least 1 GiB for programs */
-    assert(l.gpu_total == GiB && l.reserve == GiB / 2 && l.game_heap == GiB / 2);
-    vgtt_ledger_init(&l, 0);						/* no movable zone: nothing for anyone */
-    assert(l.game_heap == 0 && !vgtt_ledger_fits(&l, VGTT_GAME, U) && !vgtt_ledger_fits(&l, VGTT_DESKTOP, U));
+/* Two buffers asked for at once do not get the same memory: a promise counts until its pages are taken. */
+static void test_promises(void)
+{
+    struct guest g = console(0);
+    u64 room = available(&g) - vgtt_keep(g.l.total, VGTT_GAME);
+
+    assert(vgtt_ledger_fits(&g.l, VGTT_GAME, room, available(&g)) && !vgtt_ledger_fits(&g.l, VGTT_GAME, room + 1, available(&g)));
+    g.l.promised = room - 64 * MiB;
+    assert(vgtt_ledger_fits(&g.l, VGTT_GAME, 64 * MiB, available(&g)) && !vgtt_ledger_fits(&g.l, VGTT_GAME, 64 * MiB + 1, available(&g)));
+    assert(!vgtt_ledger_fits(&g.l, VGTT_GAME, 1, 0) && vgtt_ledger_fits(&g.l, VGTT_SCREENS, 32 * MiB, 0));
+}
+
+/* Programs, page cache and buffers come and go: buffers never take the floor, and never what swap has no room for. */
+static void test_random(void)
+{
+    struct guest g = console(2 * GiB);
+
+    srand(1);
+    for (int i = 0; i < 200000; i++) {
+        enum vgtt_class c = rand() % 3;
+        u64 b = (u64)(rand() % 4096 + 1) * U * (rand() % 8 ? 1 : 64), before = available(&g), kept = vgtt_keep(g.l.total, c);
+
+        switch (rand() % 4) {
+        case 0:
+            g.gpu[c] -= g.gpu[c] < b ? g.gpu[c] : b;
+            break;
+        case 1: {							/* programs grow, into memory or swap */
+            u64 unused = g.ram - g.kernel - gpu(&g) - g.anon, in = b < unused ? b : unused, out = b - in < g.swap_free ? b - in : g.swap_free;
+
+            g.anon += in;
+            g.swap_free -= out;
+            break;
+        }
+        case 2:								/* ... and exit */
+            g.anon -= g.anon < b ? g.anon : b;
+            g.swap_free = g.swap_free + b > 12 * GiB ? 12 * GiB : g.swap_free + b;
+            break;
+        default:
+            if (get(&g, c, b))
+                assert(available(&g) >= kept && available(&g) <= before);
+            else
+                assert(before < b + kept);
+        }
+    }
 }
 
 /* The desktop's stock follows the memory there is: whole on the console with 6.9 GiB of page cache, the least in a small guest with 480 MiB available. */
@@ -149,59 +185,15 @@ static void test_stock(void)
     assert(vgtt_stock_blocks(0) == 32);
 }
 
-/* Random charges and frees never break the limits: nothing promised twice, nothing without backing. */
-static void test_random(void)
-{
-    struct vgtt_ledger l;
-
-    srand(1);
-    probe(&l, 9736 * MiB, 3);
-    for (int i = 0; i < 200000; i++) {
-        enum vgtt_class c = rand() % 3;
-        u64 b = (u64)(rand() % 4096 + 1) * U * (rand() % 8 ? 1 : 64);
-
-        if (rand() % 3 == 0) {
-            if (l.used[c] >= b)
-                vgtt_ledger_uncharge(&l, c, b, 0);
-        } else {
-            vgtt_ledger_charge(&l, c, b);
-        }
-        u64 game = l.used[VGTT_GAME], rest = l.used[VGTT_DESKTOP] + l.used[VGTT_POOL];
-
-        assert(game + rest <= l.gpu_total);
-        assert(game <= l.game_heap);
-        assert(game + (rest > l.reserve ? rest : l.reserve) <= l.gpu_total);
-    }
-}
-
-/* An allocation over the limit waits only when memory freed moments ago would make it fit: otherwise it fails at once. */
-static void test_wait_only_if_it_helps(void)
-{
-    struct vgtt_ledger l;
-    u64 young[VGTT_CLASSES] = { 0 };
-
-    probe(&l, 9736 * MiB, 0);
-    assert(vgtt_ledger_charge(&l, VGTT_GAME, l.game_heap));
-    young[VGTT_GAME] = U;						/* a 16 KiB buffer pending its proof */
-    assert(!vgtt_ledger_fits(&l, VGTT_GAME, 64 * MiB));
-    assert(!vgtt_ledger_fits_less(&l, VGTT_GAME, 64 * MiB, young));	/* would not help: ENOMEM at once */
-    young[VGTT_GAME] = 64 * MiB;					/* a 64 MiB buffer pending: worth waiting for */
-    assert(vgtt_ledger_fits_less(&l, VGTT_GAME, 64 * MiB, young));
-    young[VGTT_GAME] = 0;
-    young[VGTT_DESKTOP] = 64 * MiB;				/* the desktop's frees never make room in the game heap */
-    assert(!vgtt_ledger_fits_less(&l, VGTT_GAME, 64 * MiB, young));
-}
-
 static void test_piece_cap(void)
 {
-    struct vgtt_ledger l;
+    struct vgtt_ledger l = { 0 };
 
-    probe(&l, 9736 * MiB, 0);
     assert(vgtt_ledger_pieces(&l, VGTT_GAME, VGTT_MAX_PIECES - VGTT_DESKTOP_PIECES));
     assert(!vgtt_ledger_pieces(&l, VGTT_GAME, 1));			/* the desktop's pieces stay */
     assert(vgtt_ledger_pieces(&l, VGTT_DESKTOP, VGTT_DESKTOP_PIECES));
     assert(!vgtt_ledger_pieces(&l, VGTT_POOL, 1));
-    vgtt_ledger_uncharge(&l, VGTT_GAME, 0, 1);
+    l.pieces--;
     assert(vgtt_ledger_pieces(&l, VGTT_POOL, 1));
 }
 
@@ -402,13 +394,12 @@ static void test_walk(void)
 
 int main(void)
 {
-    test_console_limits();
-    test_game_first();
-    test_reserve_withheld();
+    test_console();
     test_small_guest();
-    test_stock();
+    test_no_swap_left();
+    test_promises();
     test_random();
-    test_wait_only_if_it_helps();
+    test_stock();
     test_piece_cap();
     test_answers();
     test_walk();

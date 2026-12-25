@@ -16,6 +16,9 @@ struct dma_buf;
 struct vm_area_struct;
 struct task_struct;
 
+/* Free pages of swap devices that keep what they hold in memory, compressed (mm/swapfile.c): for what GPU buffers could get. */
+unsigned long lkl_swap_free_in_ram(void);
+
 #if IS_ENABLED(CONFIG_DRM_VIRTIO_GPU)
 /* Boot: the CMA area for the screen's buffers, at the start of the movable zone (virtgpu_contig.c). */
 void virtio_gpu_contig_reserve(void);

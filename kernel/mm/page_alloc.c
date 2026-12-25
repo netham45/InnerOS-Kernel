@@ -6672,6 +6672,29 @@ done:
 }
 EXPORT_SYMBOL(alloc_contig_range_noprof);
 
+/* LKL: alloc_contig_range for one movable pageblock, as compound pages of @order (drivers/gpu/drm/virtio/virtgpu_contig.c). */
+int lkl_alloc_pageblock(unsigned long start, unsigned int order, gfp_t gfp_mask)
+{
+	int ret = alloc_contig_range(start, start + pageblock_nr_pages, MIGRATE_MOVABLE, gfp_mask);
+	unsigned long i;
+
+	if (ret)
+		return ret;
+	/* tail pages have no references of their own: a page somebody looks at just now (get_page_unless_zero on a pfn) must keep his */
+	for (i = 0; i < pageblock_nr_pages; i++)
+		if (!page_ref_freeze(pfn_to_page(start + i), 1)) {
+			while (i--)
+				page_ref_unfreeze(pfn_to_page(start + i), 1);
+			free_contig_range(start, pageblock_nr_pages);
+			return -EBUSY;
+		}
+	for (i = 0; i < pageblock_nr_pages; i += 1UL << order) {
+		prep_compound_page(pfn_to_page(start + i), order);
+		page_ref_unfreeze(pfn_to_page(start + i), 1);
+	}
+	return 0;
+}
+
 static int __alloc_contig_pages(unsigned long start_pfn,
 				unsigned long nr_pages, gfp_t gfp_mask)
 {

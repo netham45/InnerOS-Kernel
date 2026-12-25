@@ -9,41 +9,36 @@
  */
 
 /*
- * What virgl contexts and the device's pool chunks are guaranteed (user decision): desktop GL measured peak 1569 MiB, 96 of it the compositor's screen buffers,
- * which have areas of their own now (virtgpu_contig.c): kept at 1472 with its ready blocks, plus the game's driver internals (pool chunks: gpud's game driver objects, 479 MiB measured, and the 416 MiB its host heap gave up), kept at 992.
+ * All memory is Linux's; programs and GPU buffers share it.  A buffer is granted from what Linux has or can free at that moment (vgtt_available) as long as this
+ * much of it is left: what the desktop and a game's own code need in memory to stay alive while the rest of the programs is swapped out.  A small guest keeps a quarter.
  */
-#define VGTT_DESKTOP_GL		(1472ULL << 20)
-#define VGTT_RESERVE		(VGTT_DESKTOP_GL + (992ULL << 20))
+#define VGTT_KEEP		(1024ULL << 20)
+#define VGTT_KEEP_DESKTOP	(256ULL << 20)	/* and this much from games: a KWin overview takes 150 to 200 MiB while a game holds all it can get */
+#define VGTT_HEAP_UNIT		(64ULL << 20)	/* what games are told is a multiple of this */
+#define VGTT_HEAP_MIN		(256ULL << 20)	/* and at least this: a program that starts beside a full game still gets the GPU, not the CPU renderer */
 #define VGTT_MAX_PIECES		24576
 #define VGTT_DESKTOP_PIECES	2048		/* of those, kept for virgl contexts and pool chunks */
 #define VGTT_ENTRY_MAX		(1ULL << 30)	/* the longest run one mem entry carries */
 
 enum vgtt_class {
-	VGTT_GAME,	/* Venus device memory: inside the game heap */
-	VGTT_DESKTOP,	/* virgl contexts and Venus rings / reply memory: inside the reserve, beyond it whatever of the GPU total is free */
-	VGTT_POOL,	/* the device's pool chunks: the same */
-	VGTT_SCREENS,	/* screen buffers in their own areas, which are not part of the GPU total, and the compositor's wherever they are */
+	VGTT_GAME,	/* Venus device memory */
+	VGTT_DESKTOP,	/* virgl contexts and Venus rings / reply memory */
+	VGTT_POOL,	/* the device's pool chunks: its driver-internal memory */
+	VGTT_SCREENS,	/* screen buffers in their own areas, and the compositor's wherever they are: never refused */
 	VGTT_CLASSES
 };
 
-/*
- * The GPU total is the movable zone the core sized (programs keep min(2560 MiB, T/2)) less the screen buffers' areas.  The reserve is VGTT_RESERVE, or half the GPU total on a guest too
- * small for it (the game keeps the other half); OpenGL is told the desktop's share of it.  The game heap is the GPU total less the reserve, fixed at probe.  Venus
- * memory stays inside the game heap and never takes the unused part of the reserve (max(0, reserve - virgl - pool)); virgl contexts and pool chunks may use
- * whatever of the total is free.
- */
+/* @total: Linux's memory.  @promised: granted buffers whose pages are not taken yet, which is not visible in what Linux has.  @pieces: of all buffers. */
 struct vgtt_ledger {
-	u64 gpu_total, reserve, game_heap, gl_vram;
-	u64 used[VGTT_CLASSES];
+	u64 total, promised;
 	u32 pieces;
 };
 
-static inline void vgtt_ledger_init(struct vgtt_ledger *l, u64 gpu_total)
+static inline u64 vgtt_keep(u64 total, enum vgtt_class cls)
 {
-	u64 reserve = gpu_total / 2 < VGTT_RESERVE ? gpu_total / 2 : VGTT_RESERVE;
+	u64 keep = total / 4 < VGTT_KEEP ? total / 4 : VGTT_KEEP;
 
-	*l = (struct vgtt_ledger){ .gpu_total = gpu_total, .reserve = reserve, .game_heap = gpu_total - reserve,
-				   .gl_vram = ((reserve >> 20) * (VGTT_DESKTOP_GL >> 20) / (VGTT_RESERVE >> 20)) << 20 };
+	return cls == VGTT_GAME ? keep + VGTT_KEEP_DESKTOP : keep;
 }
 
 /*
@@ -59,41 +54,23 @@ static inline unsigned int vgtt_stock_blocks(u64 available)
 	return n < VGTT_STOCK_MIN ? VGTT_STOCK_MIN : n > VGTT_STOCK_MAX ? VGTT_STOCK_MAX : (unsigned int)n;
 }
 
-/* Would @bytes more of class @cls fit if @less[class] bytes were given back first (NULL: as things are)? */
-static inline bool vgtt_ledger_fits_less(const struct vgtt_ledger *l, enum vgtt_class cls, u64 bytes, const u64 *less)
+/* How much a class may have of the @available bytes Linux has or can free now. */
+static inline u64 vgtt_ledger_room(const struct vgtt_ledger *l, enum vgtt_class cls, u64 available)
 {
-	u64 game = l->used[VGTT_GAME] - (less ? less[VGTT_GAME] : 0);
-	u64 rest = l->used[VGTT_DESKTOP] + l->used[VGTT_POOL] - (less ? less[VGTT_DESKTOP] + less[VGTT_POOL] : 0);
+	u64 not = l->promised + vgtt_keep(l->total, cls);
 
-	if (cls == VGTT_SCREENS)
-		return true;
-	if (cls == VGTT_GAME)
-		game += bytes;
-	else
-		rest += bytes;
-	if (game + rest > l->gpu_total)
-		return false;
-	/* game <= game_heap = total - reserve, with game + rest <= total, is game + max(rest, reserve) <= total: the unused reserve stays withheld */
-	return cls != VGTT_GAME || game <= l->game_heap;
+	return available > not ? available - not : 0;
 }
 
-static inline bool vgtt_ledger_fits(const struct vgtt_ledger *l, enum vgtt_class cls, u64 bytes)
+static inline bool vgtt_ledger_fits(const struct vgtt_ledger *l, enum vgtt_class cls, u64 bytes, u64 available)
 {
-	return vgtt_ledger_fits_less(l, cls, bytes, NULL);
+	return cls == VGTT_SCREENS || bytes <= vgtt_ledger_room(l, cls, available);
 }
 
-static inline bool vgtt_ledger_charge(struct vgtt_ledger *l, enum vgtt_class cls, u64 bytes)
+/* The Vulkan heap a program that could hold @room bytes now is told, and OpenGL's video memory. */
+static inline u64 vgtt_heap(u64 room)
 {
-	if (!vgtt_ledger_fits(l, cls, bytes))
-		return false;
-	l->used[cls] += bytes;
-	return true;
-}
-
-static inline void vgtt_ledger_uncharge(struct vgtt_ledger *l, enum vgtt_class cls, u64 bytes, u32 pieces)
-{
-	l->used[cls] -= bytes;
-	l->pieces -= pieces;
+	return room < VGTT_HEAP_MIN ? VGTT_HEAP_MIN : room / VGTT_HEAP_UNIT * VGTT_HEAP_UNIT;
 }
 
 /* @n more pieces for class @cls, unless that passes its share of the cap. */

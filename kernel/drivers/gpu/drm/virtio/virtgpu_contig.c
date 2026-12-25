@@ -57,6 +57,7 @@ static struct {
 	bool filling;			/* the worker is at it */
 	unsigned long since;		/* the first request of what it is at: the whole swapchain waits VGTT_CONTIG_WAIT from here */
 	unsigned long expires;		/* the ready pieces go back to Linux then */
+	unsigned long full_since;	/* programs have all they may and ask for more: one wait of VGTT_CONTIG_WAIT for all such buffers within a second */
 	wait_queue_head_t wait;
 	struct work_struct fill;
 	struct delayed_work expire;
@@ -94,12 +95,6 @@ void __init virtio_gpu_contig_reserve(void)
 		if (cma_init_reserved_mem(base + i * size, size, PIECE_ORDER, "screen", &made[i]))
 			return;		/* what is not an area stays reserved; an area nobody allocates from is ordinary memory */
 	memcpy(areas, made, sizeof(areas));
-}
-
-/* What GPU blocks cannot use of the movable zone. */
-u64 virtio_gpu_contig_bytes(void)
-{
-	return areas[0] ? VGTT_CONTIG_PIECES * (u64)cma_get_size(areas[0]) : 0;
 }
 
 /* How many more pieces to have ready for @user that finds none; 0: it may not have more.  contig.lock */
@@ -207,14 +202,14 @@ static unsigned int vacate_cost(unsigned long pfn, bool *used)
 		} else if (page_count(page)) {
 			struct folio *folio = page_folio(page);
 
-			if (!folio_test_lru(folio))
+			if (!folio_test_lru(folio) && !__folio_test_movable(folio))
 				return UINT_MAX;	/* a GPU block, or the kernel's */
 			*used = true;
 			n = min(1UL << min_t(unsigned int, folio_order(folio), MAX_PAGE_ORDER), pageblock_nr_pages);
 			if (folio_test_writeback(folio) || folio_mapped(folio))
 				cost += 4 * n;
-			else if (folio_test_swapbacked(folio) || folio_test_dirty(folio) || folio_test_active(folio))
-				cost += n;
+			else if (__folio_test_movable(folio) || folio_test_swapbacked(folio) || folio_test_dirty(folio) || folio_test_active(folio))
+				cost += n;		/* zram's compressed pages move too, though they are on no list */
 		}
 		pfn += n;
 	}
@@ -321,7 +316,9 @@ unsigned long virtio_gpu_contig_get(enum vgtt_screen user, unsigned long npages)
 		contig.filling = true;
 		contig.asked++;
 	}
-	left = room ? (long)(contig.since + VGTT_CONTIG_WAIT - jiffies) : VGTT_CONTIG_WAIT;
+	if (!room && time_after(jiffies, contig.full_since + HZ))
+		contig.full_since = jiffies;
+	left = (long)((room ? contig.since : contig.full_since) + VGTT_CONTIG_WAIT - jiffies);
 	spin_unlock(&contig.lock);
 	if (page)
 		return page_to_pfn(page);
@@ -372,45 +369,53 @@ void virtio_gpu_contig_fini(void)
 #define VACATE_WINDOW	64	/* pageblocks looked at for the cheapest one: about a millisecond */
 
 /*
- * Empties one pageblock of the movable zone for 2 MiB blocks: the cheapest of the next VACATE_WINDOW, or of the first window that has one at all, if it costs
- * no more than @cost.  Compaction gathers free pages and backs off after failures; this makes room out of page cache, at once.
+ * The cheapest pageblock of @zone to empty: of the next VACATE_WINDOW from *@cursor on, or of the first window that has one that costs no more than @cost.  0: none
+ * in the whole zone.
  */
-enum vgtt_vacated virtio_gpu_vacate(unsigned int cost)
+static unsigned long vacate_find(struct zone *zone, unsigned long *cursor, unsigned int cost)
 {
-	static unsigned long cursor;
-	struct zone *zone = &NODE_DATA(0)->node_zones[ZONE_MOVABLE];
-	unsigned long start = ALIGN(zone->zone_start_pfn, pageblock_nr_pages);
-	unsigned long blocks = (zone_end_pfn(zone) - start) / pageblock_nr_pages, i, at, best = 0;
+	unsigned long start = pageblock_align(zone->zone_start_pfn), blocks, i, at, best = 0;
 	unsigned int least = UINT_MAX;
 
-	if (!zone->spanned_pages || !blocks)
-		return VGTT_VACATE_NONE;
-	at = READ_ONCE(cursor) % blocks;
+	if (!populated_zone(zone) || zone_end_pfn(zone) < start + pageblock_nr_pages)
+		return 0;
+	blocks = (zone_end_pfn(zone) - start) / pageblock_nr_pages;
+	at = READ_ONCE(*cursor) % blocks;
 	for (i = 1; i <= blocks && least; i++) {
 		unsigned long pfn = start + at * pageblock_nr_pages;
 		bool used = false;
 		unsigned int c = get_pageblock_migratetype(pfn_to_page(pfn)) == MIGRATE_MOVABLE ? vacate_cost(pfn, &used) : UINT_MAX;
 
-		if (!used)
-			c = UINT_MAX;		/* the screen's, or free already */
-
 		at = (at + 1) % blocks;
-		if (c < least) {
+		if (used && c < least) {	/* not the screen's, not the kernel's, and not free already */
 			least = c;
 			best = pfn;
 		}
 		if (!(i % VACATE_WINDOW)) {
-			if (least <= cost && least != UINT_MAX)
+			if (best && least <= cost)
 				break;
 			cond_resched();
 		}
 	}
-	WRITE_ONCE(cursor, at);
-	if (least == UINT_MAX || least > cost)
+	WRITE_ONCE(*cursor, at);
+	return least <= cost ? best : 0;
+}
+
+/*
+ * Empties one pageblock of zone @idx, the cheapest there is, if it costs no more than @cost, and hands it over as VGTT_VACATE_BLOCKS blocks of 2 MiB, not cleared.
+ * Compaction gathers free pages and backs off after failures; this makes room out of page cache, at once, and nobody else can take it.
+ */
+enum vgtt_vacated virtio_gpu_vacate(enum zone_type idx, unsigned int cost, struct page **blocks)
+{
+	static unsigned long cursor[MAX_NR_ZONES];
+	unsigned long pfn = vacate_find(&NODE_DATA(0)->node_zones[idx], &cursor[idx], cost);
+	unsigned int i;
+
+	if (!pfn)
 		return VGTT_VACATE_NONE;
-	if (alloc_contig_range(best, best + pageblock_nr_pages, MIGRATE_MOVABLE, GFP_KERNEL | __GFP_NOWARN))
+	if (lkl_alloc_pageblock(pfn, VGTT_VACATE_ORDER, GFP_KERNEL | __GFP_NOWARN))
 		return VGTT_VACATE_BUSY;
-	free_contig_range(best, pageblock_nr_pages);
-	drain_all_pages(zone);		/* from the per-CPU list to one free piece */
+	for (i = 0; i < VGTT_VACATE_BLOCKS; i++)
+		blocks[i] = pfn_to_page(pfn + ((unsigned long)i << VGTT_VACATE_ORDER));
 	return VGTT_VACATED;
 }

@@ -6,18 +6,21 @@ This document covers the core (`core/dev/dev_gpu*.c`, `dev_gpu_vtest.c`, `dev_gp
 
 ## How much is GPU memory
 
-For guest RAM `T`:
+All of it, as far as programs can spare it. Nothing is set aside for the GPU, a game or the desktop: programs and GPU buffers use the same memory, in both directions, and Linux owns it.
 
-- the floor kept for programs and the kernel's own memory is `min(2560 MiB, T/2)`;
-- `gpu_total = T - floor`, at most `T - 1 GiB`.  `gpu_total` is then less by the screen buffers' areas (below).  BOOT puts exactly `T - floor` into a movable zone (`movablecore=` on the guest command line, `core/entry/boot.c`, the only place it is computed); the guest driver takes the zone's managed size less the areas as its GPU total.  GPU pages come from that zone, so whole 2 MiB blocks can still be made after hours of use;
-- with a display, the zone starts with ten CMA areas of one screen buffer each (`lkl_screen=WxH` from BOOT; 10 x 32 MiB at 3840x2160): ordinary movable pages use them until a buffer of exactly the display's size is made to be shown, which then is one physical piece and can go to the display without a copy. The display server (KWin: known by its authenticated file of the display node, not by any flag) always finds two swapchains of three, the old and the new one of a mode change; programs share four more, for a fullscreen OpenGL window, X11 or Wayland (Venus windows are linear, and the host composites those). GPU blocks are never placed there (`PF_MEMALLOC_NOCMA`), so the areas are not part of `gpu_total`, and buffers in them are not charged to it. A buffer whose piece is not empty within 50 ms is made of ordinary blocks and composited by the host (`drivers/gpu/drm/virtio/virtgpu_contig.c`);
-- the desktop and driver reserve is 2,464 MiB (1,472 MiB desktop GL beside its screen buffers + 992 MiB game driver internals: the server's pool chunks), or `gpu_total / 2` when `gpu_total` is less than twice that;
-- `game_heap = gpu_total - reserve`: the most one game may allocate;
-- the desktop's GL video memory is `reserve x 1472 / 2464` (1,472 MiB on the console; 779 MiB with the test bed's 5,488 MiB guest and a 3840x2160 display: `gpu_total` 2,608, reserve 1,304, `game_heap` 1,304).
+- A buffer is granted in the ioctl that asks for it, against the real state at that moment (`vgtt_charge`, `vgtt_available`, `virtgpu_gtt_policy.h`): `MemAvailable`, plus the programs' pages that swap has room for (two thirds of those that would go to zram, which stays in memory), plus the blocks kept ready, less what was granted to others and not taken yet.
+- 1 GiB of that is never given to a GPU buffer (a quarter of a guest smaller than 4 GiB): the desktop's and the game's own code runs in it while the rest is swapped out. Games stop 256 MiB earlier, so KWin still gets window buffers beside a game that took all it could. The compositor's screen buffers are never refused.
+- What does not fit is an out-of-memory error at once, or after at most 2 s when memory freed moments ago would make it fit. A GPU buffer never invokes the OOM killer.
+- Programs that grow while a game holds most of the memory are swapped. Buffers are not moved, swapped or taken away.
+- A freed buffer is free Linux memory as soon as the server proved it unmapped.
 
-GPU buffers are made of 2 MiB blocks. The desktop has cleared blocks ready (an eighth of the available memory, 64 to 256 MiB), games have 64 MiB; a worker refills them from free memory and page cache nobody uses, and Linux takes back what is too much for the memory there is. A buffer that finds none, not even in the games' stock, makes room itself: it empties the cheapest 4 MiB of the zone in place (clean page cache is dropped, the rest is moved), then reclaims and swaps, and fails only when nothing is left to empty (`vgtt_block_get`, `virtio_gpu_vacate`).
+The movable zone (`movablecore=` on the guest command line, computed in `core/entry/boot.c`) is three quarters of the guest's memory. It limits only the kernel's own memory, which can be neither moved nor swapped: kept out of the zone, it cannot break up the 2 MiB blocks there. GPU buffers, programs and page cache use both zones; GPU buffers take the normal zone last and leave 768 MiB of it clear for the kernel (`VGTT_KERNEL_ROOM`), which is part of the 1 GiB no buffer gets.
 
-The guest sends `game_heap` and the desktop's GL video memory size with `LKL_SET_LIMITS`; the server advertises them to its drivers.
+With a display, the zone starts with eleven CMA areas of one screen buffer each (`lkl_screen=WxH` from BOOT; 11 x 32 MiB at 3840x2160): ordinary movable pages use them until a buffer of exactly the display's size is made to be shown, which then is one physical piece and can go to the display without a copy. The display server (KWin: known by its authenticated file of the display node, not by any flag) always finds two swapchains of three, the old and the new one of a mode change; programs share five more, for a fullscreen OpenGL window, X11 or Wayland (Venus windows are linear, and the host composites those). GPU blocks are never placed there (`PF_MEMALLOC_NOCMA`). A buffer whose piece is not empty within 50 ms is made of ordinary blocks and composited by the host (`drivers/gpu/drm/virtio/virtgpu_contig.c`).
+
+GPU buffers are made of 2 MiB blocks. The desktop has cleared blocks ready (an eighth of the available memory, 64 to 256 MiB), games have 64 MiB; a worker refills them from free memory and page cache nobody uses, and Linux takes back what is too much for the memory there is. A buffer that finds none, not even in the games' stock, makes room itself: it empties the cheapest 4 MiB of the movable zone in place (clean page cache is dropped, the rest is moved, also to the normal zone), has programs swapped out when there is nowhere to move them, then takes the normal zone, and fails only when nothing is left to free (`vgtt_block_get`, `virtio_gpu_vacate`).
+
+A program reads its Vulkan heaps once, when it starts. So the guest measures at that moment, when the Venus context is made, what a game could get (the same sum as above plus what the program holds already, in steps of 64 MiB, at least 256 MiB) and sends it with `LKL_SET_LIMITS`; the server reports it as the heaps and as OpenGL's video memory. It is no limit: a game may get more later, or less when others took memory that swap has no room for.
 
 ## Guest <-> core: private virtio-gpu commands
 
@@ -25,7 +28,7 @@ Every entry is a `struct virtio_gpu_mem_entry`; addresses are multiples of 16 Ki
 
 | command | request | answer |
 |---|---|---|
-| `0x0f00 LKL_SET_LIMITS` | `game_heap_bytes`, `gl_vram_bytes` | OK_NODATA after the server took them and the core re-read the capsets |
+| `0x0f00 LKL_SET_LIMITS` | `game_heap_bytes`, `gl_vram_bytes` | OK_NODATA after the server took them; the first one also makes the core re-read the capsets |
 | `0x0f01 LKL_SIZE_3D` | the fields of RESOURCE_CREATE_3D (`resource_id` 0) | `0x1180 LKL_RESP_SIZE {le64 bytes; le32 alignment}`; 0 bytes = use the normal create |
 | `0x0f02 LKL_CREATE_3D_STORAGE` | a complete RESOURCE_CREATE_3D (hdr.ctx_id = the creating context), `nr_entries`, entries | the resource's GPU storage IS those pages |
 | RESOURCE_CREATE_BLOB, HOST3D, `nr_entries > 0`, Venus context | entries follow | never MAP_BLOB: the guest maps its own pages.  The core sends the request one chunk at a time and waits for each answer without holding its worker: only that context waits while the server maps the pages |

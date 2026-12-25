@@ -699,8 +699,8 @@ static int virtio_gpu_context_init_ioctl(struct drm_device *dev,
 				goto out_unlock;
 			}
 
-			/* Venus memory is guest pages: a client that never read use_guest_vram, or a guest with no game heap, gets no Venus context */
-			if (value == VIRTIO_GPU_CAPSET_VENUS && !virtio_gpu_gtt_venus_allowed(vfpriv)) {
+			/* Venus memory is guest pages: a client that never read use_guest_vram gets no Venus context */
+			if (value == VIRTIO_GPU_CAPSET_VENUS && !virtio_gpu_gtt_venus_allowed(vgdev, vfpriv)) {
 				ret = -EINVAL;
 				goto out_unlock;
 			}

@@ -1398,13 +1398,11 @@ static int boot_impl(void *td, void *arg, unsigned cf, int *step)
     n += put_u64(cmdline + n, bargs.ram_bytes / 1024);
     cmdline[n++] = 'K'; cmdline[n++] = ' ';
     {
-        /* GPU buffers are guest pages the guest kernel allocates from a movable zone (docs/PS5_GPU_GUEST_MEMORY.md), so whole 2 MiB blocks can still be made after hours of use.  The zone IS the
-         * guest's GPU total, T - min(2560 MiB, T/2): the floor is kept for programs and for the kernel's own memory, which cannot live in the zone, so at least 1 GiB always stays outside (in the pf276
-         * SotTR session a 2.8 GiB guest peaked at 265 MiB of slab, kernel stacks, page tables, vmalloc and per-CPU memory).  This is the only place it is computed: the guest driver takes the movable
-         * zone's size as its GPU total. */
-        const lkl_u64 t = bargs.ram_bytes, floor = t / 2 < (2560ull << 20) ? t / 2 : (2560ull << 20);
-        const lkl_u64 gpu = t - floor, outside = t > (1ull << 30) ? t - (1ull << 30) : 0;
-        const lkl_u64 movable = gpu < outside ? gpu : outside;
+        /* All of the guest's memory serves programs and GPU buffers alike (docs/PS5_GPU_GUEST_MEMORY.md).  Three quarters are a movable zone: the kernel's own memory, which can be neither moved nor
+         * swapped, stays out of it, so whole 2 MiB blocks for GPU buffers can still be made there after hours of use.  The other quarter, at least 1 GiB, takes the kernel's memory (300 MiB on a
+         * desktop, 265 MiB at the peak of the pf276 SotTR session) and, like the zone, programs' pages and GPU buffers.  No limit is computed from this size. */
+        const lkl_u64 t = bargs.ram_bytes, normal = t / 4 > (1ull << 30) ? t / 4 : (1ull << 30);
+        const lkl_u64 movable = t > normal ? t - normal : 0;
 
         if (movable != 0) {
             static const char mc[] = "movablecore=";

@@ -60,6 +60,13 @@ def main():
             text, n = re.subn(old, lambda _: ours[0], text)
             assert n == 1, (name, old)
             put(src / name, text)
+    text = (src / 'mm/page_alloc.c').read_text()
+    ours = re.search(r'\n/\* LKL: alloc_contig_range for one movable pageblock.*?\n}\n', (ROOT / 'kernel/mm/page_alloc.c').read_text(), re.S).group(0)
+    after = 'EXPORT_SYMBOL(alloc_contig_range_noprof);\n'
+    assert text.count(after) == 1
+    if ours not in text:
+        text = re.sub(r'\n/\* LKL: alloc_contig_range for one movable pageblock.*?\n}\n', '', text, flags=re.S)
+        put(src / 'mm/page_alloc.c', text.replace(after, after + ours + '\n', 1))
     mem = (src / 'arch/um/kernel/mem.c').read_text()
     if 'virtio_gpu_contig_reserve' not in mem:
         zones = '\tfree_area_init(max_zone_pfn);\n'

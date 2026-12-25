@@ -4715,7 +4715,7 @@ do_lkl_set_limits(struct gpu_dev *g, struct gpu_job *j)
 {
     struct vgpu_lkl_set_limits cmd;
     u32 st = 0;
-    int e;
+    int e, again;
 
     if (jr(j, 0, &cmd, sizeof(cmd)) < sizeof(cmd)) {
         GST_ADD(g, malformed, 1);
@@ -4734,8 +4734,13 @@ do_lkl_set_limits(struct gpu_dev *g, struct gpu_job *j)
         job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
         return;
     }
+    again = g->game_heap != 0 && g->pool_sub.fd >= 0;
     g->game_heap = cmd.game_heap;
     g->gl_vram = cmd.gl_vram;
+    if (again) {                                    /* what the next program is told: the capsets do not depend on it */
+        job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+        return;
+    }
     /* The server's capsets follow the limits, and its devices can exist now that the guest gave its pool chunks: Venus is read again, virgl initialised (contract: boot ordering). */
     e = capset_fetch(g, 1);
     if (e == 0)

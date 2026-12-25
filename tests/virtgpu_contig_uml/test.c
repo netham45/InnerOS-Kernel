@@ -119,7 +119,7 @@ static int __init contig_test(void)
 	unsigned long chain[VGTT_CONTIG_CHAIN], next[VGTT_CONTIG_CHAIN], program[VGTT_CONTIG_PROGRAMS + 1], extra, before, i, r, got, asked, stray = 0;
 	struct page *gpu[64], **held;
 	struct folio **pins;
-	u64 worst = 0;
+	u64 worst = 0, t0;
 	long npins = 0;
 
 	mz = &NODE_DATA(0)->node_zones[ZONE_MOVABLE];
@@ -207,7 +207,11 @@ static int __init contig_test(void)
 		got += whole(program[i]);
 	}
 	CHECK(got == VGTT_CONTIG_PROGRAMS, "%lu pieces for a program", got);
-	CHECK(!virtio_gpu_contig_get(VGTT_SCREEN_PROGRAM, SCREEN), "a program takes the compositor's pieces");
+	t0 = ktime_get_ns();
+	for (i = 0; i < 4; i++)
+		CHECK(!virtio_gpu_contig_get(VGTT_SCREEN_PROGRAM, SCREEN), "a program takes the compositor's pieces");
+	t0 = ktime_get_ns() - t0;
+	CHECK(t0 < 110 * NSEC_PER_MSEC, "a second program's swapchain waited %llu ms", t0 / NSEC_PER_MSEC);
 	expire();	/* nothing is ready when the change comes */
 	got = chain_get(next, &worst);
 	pr_emerg("a second swapchain beside the first and a program's: %lu of %d in one piece\n", got, VGTT_CONTIG_CHAIN);
@@ -281,10 +285,14 @@ static int __init contig_test(void)
 			t = ktime_get_ns();
 			page = alloc_pages(GFP_NOWAIT | __GFP_HIGHMEM | __GFP_MOVABLE | __GFP_COMP | __GFP_NOWARN, 9);
 			for (i = 0; !page && i < 8; i++) {
+				struct page *two[VGTT_VACATE_BLOCKS];
+
 				memalloc_flags_restore(flags);
-				virtio_gpu_vacate(VGTT_VACATE_ANY);
+				if (virtio_gpu_vacate(ZONE_MOVABLE, VGTT_VACATE_ANY, two) == VGTT_VACATED) {
+					page = two[0];
+					__free_pages(two[1], 9);
+				}
 				flags = memalloc_flags_save(PF_MEMALLOC_NOCMA);
-				page = alloc_pages(GFP_NOWAIT | __GFP_HIGHMEM | __GFP_MOVABLE | __GFP_COMP | __GFP_NOWARN, 9);
 			}
 			if (!page)	/* nothing is free beside the reserve: what the driver does last */
 				page = alloc_pages(GFP_HIGHUSER_MOVABLE | __GFP_COMP | __GFP_NOWARN | __GFP_RETRY_MAYFAIL, 9);
