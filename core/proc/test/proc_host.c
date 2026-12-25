@@ -2175,6 +2175,7 @@ static void t_prefork(void)
     unsigned long long r1 = 0, r2 = 0;
     struct mproc *init, *c1, *c2, *q;
     int lerr, c0, live = 0, unreaped = 0;
+    lkl_u64 hit0;
 
     world_reset();
     proc_test_spares = 2;
@@ -2188,13 +2189,14 @@ static void t_prefork(void)
 
     atomic_store(&g_fork1_block, 1);                                    /* the famine starts */
     c0 = c_fork1;
+    hit0 = proc_g.spare_hit;                                            /* init itself took one if lkl-fork parked it before the creation asked */
     user_cmd(init, 56, 0, &r1);                                         /* a guest fork each: served by a parked child, fork1 is asleep */
     user_cmd(init, 56, 0, &r2);
     CHECK((long long)r1 > 1 && (long long)r2 > 1);
     c1 = mp_by_lpid_wait((int)r1); c2 = mp_by_lpid_wait((int)r2);
     CHECK(c1 != NULL && c2 != NULL);
     CHECK(c_fork1 <= c0 + 2);                                           /* only the refill attempts reached fork1 (blocked), the creations did not */
-    CHECK_EQ(proc_g.spare_hit, 2);
+    CHECK_EQ(proc_g.spare_hit - hit0, 2);
     lkl_proc_stats_get(&st); CHECK_EQ(st.live, 3); CHECK_EQ(st.endpoints_started, 3);
     atomic_store(&g_fork1_block, 0);                                    /* the famine ends: lkl-fork parks two again */
     for (int i = 0; i < 5000 && parked_now() != 2; i++) usleep(1000);
