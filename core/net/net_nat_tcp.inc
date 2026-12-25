@@ -71,7 +71,7 @@ tcp_emit(struct nat_worker *w, struct nat_flow *f, lkl_u32 seq, lkl_u32 flags, l
             f->t.cur_off = 0;
         }
     }
-    dev_net_rx_put(&w->rx, l4 + 20 + opt + len);
+    w->irq |= dev_net_rx_put(&w->rx, l4 + 20 + opt + len);
     if (flags & TH_ACK)
         f->t.need_ack = 0;
     return 1;
@@ -104,7 +104,7 @@ tcp_refuse(struct nat_worker *w, const struct nat_pkt *p)
     o[12] = 5 << 4;
     put16(o + 16, sum_pseudo(p->dst, p->src, p->v6, P_TCP, 20));
     frame_put(&out, h, l4 + 20);
-    dev_net_rx_put(&w->rx, l4 + 20);
+    w->irq |= dev_net_rx_put(&w->rx, l4 + 20);
 }
 
 /* End both sides at once.  The guest's reset may find no buffer: its next segment then meets no flow and gets one. */

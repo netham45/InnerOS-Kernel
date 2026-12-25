@@ -2,6 +2,7 @@
 """The guest's router (core/net/net_nat.c) between two Linux network namespaces: see tests/core_net_nat_host.c.
 
 Runs unprivileged (a user namespace); needs /dev/net/tun and iproute2.  Usage: tests/core_net_nat_host.py [--asan | --tsan] [--speed] [TEST...]
+--speed also prints transfer rates and round-trip times.
 """
 import ctypes, errno, fcntl, hashlib, json, os, random, select, socket, struct, subprocess, sys, threading, time, unittest
 from contextlib import contextmanager
@@ -251,6 +252,51 @@ class Router(unittest.TestCase):
             self.assertEqual(c.recv(64), b'%4d' % i)
         self.assertLess(time.time() - t, 2)
 
+    # What a round trip wakes once everything between the two programs has gone to sleep: the worker for the question and for the answer.
+    WAKES = 2.2, .1
+
+    def round_trips(self, kind, ask, answer, back, pause=.002):
+        def serve():
+            for _ in range(n):
+                got = answer()
+                time.sleep(pause)
+                got()
+        n, times = 300, []
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        for i in range(n):
+            if i == 50:
+                before = self.net.stats()
+            time.sleep(pause)
+            start = time.perf_counter()
+            ask(), back()
+            times.append(time.perf_counter() - start - pause)
+        after = self.net.stats()
+        t.join()
+        worker, pump = ((after[k] - before[k]) / (n - 50) for k in ('worker_wakes', 'pump_wakes'))
+        if SPEED:
+            times = sorted(times[50:])
+            print(f'{self.id()}: {kind} {worker:.2f} worker and {pump:.2f} interrupt thread wakes a round trip, '
+                  f'median {times[len(times) // 2] * 1e6:.0f} us, 90 % {times[len(times) * 9 // 10] * 1e6:.0f} us', file=sys.stderr)
+        self.assertGreater(worker, 1)                   # or nothing was counted
+        self.assertLessEqual(worker, self.WAKES[0])
+        self.assertLessEqual(pump, self.WAKES[1])
+
+    def test_wakes_of_a_round_trip(self):
+        c, s, _ = self.pair()
+        for x in (c, s):
+            x.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.round_trips('TCP', lambda: c.sendall(b'x' * 64), lambda: s.recv(64) and (lambda: s.sendall(b'y' * 64)), lambda: c.recv(64))
+        s = self.keep(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        s.bind((HOST, 0))
+        c = self.keep(self.net.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        c.connect(s.getsockname())
+
+        def answer():
+            data, peer = s.recvfrom(64)
+            return lambda: s.sendto(data, peer)
+        self.round_trips('UDP', lambda: c.send(b'x' * 64), answer, lambda: c.recv(64))
+
     def test_refused(self):
         l = listener(HOST)
         address = l.getsockname()
@@ -345,6 +391,21 @@ class Router(unittest.TestCase):
             s.sendto(data, peer)
             got, back = c.recvfrom(70000)
             self.assertEqual((got, back), (data, s.getsockname()))
+
+    def test_datagrams_that_never_become_whole(self):
+        with self.net.inside():
+            raw = self.keep(socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0))
+            raw.bind(('eth0', 0))
+
+        def fragment(ident, offset, more):
+            ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 100, ident, more << 13 | offset // 8, 64, 17, 0, bytes([10, 0, 2, 15]), socket.inet_aton(HOST))
+            raw.send(bytes.fromhex('52550a000202') + bytes.fromhex('024c4b4c0001') + b'\x08\x00' + ip + bytes(80))
+        for ident in range(1, 8):                       # more than are put together at a time
+            fragment(ident, 0, 1)
+        fragment(7, 160, 1)                             # not the next one
+        fragment(99, 80, 0)                             # of a datagram nobody has begun
+        fragment(6, 0, 1)                               # begun again
+        # tearDown: every request goes back to the guest, the last ones after a second
 
     def test_one_host_port_per_guest_port(self):
         a, b = (self.keep(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) for _ in range(2))
@@ -483,6 +544,15 @@ class Lossy(Router):
         self.assertGreater(self.net.stats()['dropped'], 0)
 
     for name in [n for n in dir(Router) if n.startswith('test_') and n not in ('test_bulk_both_ways', 'test_many_connections', 'test_full_duplex')]:
+        locals()[name] = None
+
+
+class Pump(Router):
+    """Every completion wakes the interrupt thread, as before the router took the guest's interrupts itself: the measure for it."""
+    ARGS = ('pump=1',)
+    WAKES = 9, 9
+
+    for name in [n for n in dir(Router) if n.startswith('test_') and n != 'test_wakes_of_a_round_trip']:
         locals()[name] = None
 
 

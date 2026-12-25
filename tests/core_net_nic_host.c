@@ -32,7 +32,9 @@ static struct dev_vreq *g_complete_req[64];
 int dev_virtio_setup(struct dev_vdev *dev, u32 nq, u32 num) { CHECK(nq == 2 && num == 256); g_dev = dev; return 0; }
 void dev_virtio_cleanup(struct dev_vdev *dev) { dev->release(dev); }
 void dev_virtio_req_complete(struct dev_vreq *req, u32 len) { g_complete_req[g_completed % 64] = req; g_complete_len[g_completed % 64] = (int)len; g_completed++; }
-void dev_virtio_req_complete_all(struct dev_vreq *const *req, u32 n, u32 len)
+static int g_irq_here = -1;
+void dev_virtio_interrupt(struct dev_vdev *dev, int here) { CHECK(dev == g_dev); g_irq_here = here; }
+int dev_virtio_req_complete_all(struct dev_vreq *const *req, u32 n, u32 len)
 {
     for (u32 i = 0; i < n; i++) {
         u32 k = len < req[i]->total_len ? len : req[i]->total_len;
@@ -41,6 +43,7 @@ void dev_virtio_req_complete_all(struct dev_vreq *const *req, u32 n, u32 len)
         len -= k;
     }
     CHECK(len == 0);
+    return n == 2;                                                              /* the driver asks for some interrupts only */
 }
 int lkl_host_wait_ms_teardown(lkl_u32 *word, lkl_u32 val, lkl_u32 ms) { CHECK(!"nobody holds a buffer"); (void)word; (void)val; (void)ms; return 0; }
 void lkl_host_wake(const void *word) { (void)word; }
@@ -348,7 +351,7 @@ static void test_device(void)
     unsigned char *txm[1];
     struct dev_vreq *tx = mk_req(1, &txl, 0, txm);
     CHECK(d->ops->enqueue(d, 1, tx) == 0 && g_sent == tx && g_completed == 0);
-    dev_net_tx_done(tx);
+    CHECK(dev_net_tx_done(tx) == 0);
     CHECK(g_completed == 1 && g_complete_req[0] == tx && g_complete_len[0] == 0);
 
     /* a received frame takes as many buffers as it needs, or none */
@@ -361,7 +364,9 @@ static void test_device(void)
     CHECK(dev_net_rx_get(&rx, 3 * 1536 + 1) == 0 && rx.n == 0 && dev_net_rx_have(3 * 1536));
     CHECK(dev_net_rx_get(&rx, 1537) == 1 && rx.n == 2 && rx.req[0] != rx.req[1]);
     CHECK(dev_net_rx_have(1536) && !dev_net_rx_have(1537));                     /* the third is still there for another worker */
-    dev_net_rx_put(&rx, 1537);
+    CHECK(dev_net_rx_put(&rx, 1537) != 0 && g_irq_here == -1);                  /* whoever filled it says when */
+    dev_net_irq(1);
+    CHECK(g_irq_here == 1);
     CHECK(g_completed == 3 && g_complete_len[1] == 1536 && g_complete_len[2] == 1);
     CHECK(dev_net_rx_get(&rx, 1536) == 1 && rx.n == 1);
     dev_net_rx_put(&rx, 1536);

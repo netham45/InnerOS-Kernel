@@ -83,19 +83,27 @@ dev_net_rx_get(struct nat_rx *rx, lkl_u32 bytes)
     return rx->n != 0;
 }
 
-void
+int
 dev_net_rx_put(struct nat_rx *rx, lkl_u32 bytes)
 {
-    dev_virtio_req_complete_all(rx->req, rx->n, bytes);
+    int irq = dev_virtio_req_complete_all(rx->req, rx->n, bytes);
+
     DEV_ATOMIC_SUB(&net->held, 1);
     if (net->dev.status == 0)
         lkl_host_wake(&net->held);
+    return irq;
+}
+
+int
+dev_net_tx_done(struct dev_vreq *req)
+{
+    return dev_virtio_req_complete_all(&req, 1, 0);
 }
 
 void
-dev_net_tx_done(struct dev_vreq *req)
+dev_net_irq(int here)
 {
-    dev_virtio_req_complete(req, 0);
+    dev_virtio_interrupt(&net->dev, here);
 }
 
 static int

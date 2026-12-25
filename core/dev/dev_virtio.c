@@ -205,7 +205,7 @@ irq_site(const struct dev_vdev *dev)
 }
 
 static void
-deliver_irq_bits(struct dev_vdev *dev, u32 bits)
+latch_irq_bits(struct dev_vdev *dev, u32 bits)
 {
 #ifdef LKL_SMP
     dev_ops->mutex_lock(dev->irq_lock);
@@ -232,6 +232,12 @@ deliver_irq_bits(struct dev_vdev *dev, u32 bits)
     dev_ops->mutex_unlock(dev->irq_lock);
 #endif
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+static void
+deliver_irq_bits(struct dev_vdev *dev, u32 bits)
+{
+    latch_irq_bits(dev, bits);
     lkl_host_irq_raise(dev->irq_src);
 }
 
@@ -415,7 +421,7 @@ dev_virtio_req_complete(struct dev_vreq *req, u32 len)
 }
 
 /* One frame spread over several requests of an asynchronous queue: the driver sees all of them or none.  Each is filled to the end, but for the last. */
-void
+int
 dev_virtio_req_complete_all(struct dev_vreq *const *reqs, u32 n, u32 bytes)
 {
     struct dev_vreq_item *item = DEV_CONTAINER_OF(reqs[0], struct dev_vreq_item, req);
@@ -439,7 +445,19 @@ dev_virtio_req_complete_all(struct dev_vreq *const *reqs, u32 n, u32 bytes)
     send_irq = need_event(get_used_event(q), used_idx, old);
     dev_ops->mutex_unlock(q->used_lock);
     if (send_irq)
-        deliver_irq(dev);
+        latch_irq_bits(dev, MMIO_INT_VRING);
+    return send_irq;
+}
+
+void
+dev_virtio_interrupt(struct dev_vdev *dev, int here)
+{
+    if (DEV_ATOMIC_LOAD(&dev->int_status) == 0)
+        return;                         /* acknowledged since: the driver looks at its rings after that, so it finds what was completed */
+    if (here)
+        lkl_host_irq_run(dev->irq_src);
+    else
+        lkl_host_irq_raise(dev->irq_src);
 }
 
 int

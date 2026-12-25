@@ -558,9 +558,9 @@ struct lkl_boot_disk {
     lkl_u32 stripe_set_count;         /* zero for a single file */
 };
 #define LKL_BOOT_NETDEV_IPV4 1    /* lkl_ctl_boot_args.netdev_ipv4 exists */
-#define LKL_BOOT_SND_F_REQUIRE_SERVER 0x1u   /* BOOT fails when the PulseAudio server is absent (default: the connection is made at the first PCM prepare) */
 #define LKL_BOOT_NETDEV_ON             0x1u  /* a network card, behind a router to the host's network (core/net) */
 #define LKL_BOOT_NETDEV_MERGE_LOOPBACK 0x2u  /* with it: the host's 127.0.0.1 and ::1 answer the guest's connections to its own that nothing in the guest listens for */
+#define LKL_BOOT_SND_F_REQUIRE_SERVER 0x1u   /* BOOT fails when the PulseAudio server is absent (default: the connection is made at the first PCM prepare) */
 #define LKL_BOOT_GPU_F_REQUIRE_SERVER 0x1u   /* BOOT fails when the vtest server is absent or incompatible (default: the capset is read on first need) */
 #define LKL_BOOT_GPU_F_SCANOUT_CRC    0x2u   /* with a scanout: crc64 every presented frame (lkl_gpu_stats.sc_crc; tests) */
 #define LKL_BOOT_GPU_F_VIRGL          0x4u   /* opt in to host vrend GL capsets 1/2; Venus capset 4 remains available by default */
@@ -762,7 +762,7 @@ struct lkl_snap_usbip {
 #define LKL_SNAP_NET_VERSION 2u
 /* LKL_SNAP_NET: only counters; zeros while the net layer is not up.  Read-only, never calls into Linux. */
 struct lkl_snap_net {
-    lkl_u32 size, version;          /* version 1 */
+    lkl_u32 size, version;          /* version 2 */
     lkl_u32 state;                  /* enum lkl_state */
     lkl_u32 flags;                  /* 0 */
     lkl_u64 created, accepted, closed;      /* host sockets */
@@ -776,7 +776,7 @@ struct lkl_snap_net {
 /* LKL_SNAP_BUILD: filled from the blob's own header (lkl_blob_header), readable in any state after INIT.  build_id is the
  * packer's identity (SHA-256 of the canonical manifest, see core/build/pack.py); the blob file hash is verified separately. */
 struct lkl_snap_build {
-    lkl_u32 size, version;          /* version 2 */
+    lkl_u32 size, version;          /* version 1 */
     lkl_u32 state;                  /* enum lkl_state */
     lkl_u32 flags;                  /* 0 */
     lkl_u64 build_id[4];            /* lkl_blob_header.build_id */

@@ -185,6 +185,15 @@ slot_put(struct irq_slot *s)
         rel(arg);
 }
 
+static void
+irq_dispatch_one(void *p)
+{
+    struct irq_slot *s = p;
+
+    if (H_LOAD(&s->live))
+        s->fn(s->arg);
+}
+
 void
 lkl_host_irq_src_free(int src)
 {
@@ -207,6 +216,25 @@ lkl_host_irq_raise(int src)
         H_STORE(&irq_stamp[src], host_op_time());
     H_OR(&irq_pending[irq_slots[src].pump], 1ull << src);
     host_wake_all(&irq_pending[irq_slots[src].pump]);
+}
+
+/* One source's dispatch, in an entry frame of its own; the caller's reference goes with it. */
+static void
+irq_dispatch(struct irq_slot *s)
+{
+    struct lkl_host_entry e;
+    lkl_u64 ft0 = lkl_ft_tsc();
+
+    (void)lkl_host_entry_run(&e, irq_dispatch_one, s);
+    LKL_FT_END("irq.dispatch", ft0);     /* function timers: entry frame included (irq.<src> sites carry the per-source split) */
+    slot_put(s);
+}
+
+void
+lkl_host_irq_run(int src)
+{
+    if (src >= 0 && (u32)src < IRQ_NSLOTS && slot_get(&irq_slots[src]))
+        irq_dispatch(&irq_slots[src]);
 }
 
 void
@@ -235,15 +263,6 @@ host_irq_init(void)
 void
 host_irq_fini(void)
 {
-}
-
-static void
-irq_dispatch_one(void *p)
-{
-    struct irq_slot *s = p;
-
-    if (H_LOAD(&s->live))
-        s->fn(s->arg);
 }
 
 /* lkl-irq kthread body: also the anchor that keeps kproc "lkl" alive.  It
@@ -293,7 +312,6 @@ host_irq_main(void *unused)
         while (w != 0) {
             unsigned int b = (unsigned int)__builtin_ctzll(w);
             struct irq_slot *s = &irq_slots[b];
-            struct lkl_host_entry e;
 
             w &= w - 1;
             if (!slot_get(s))
@@ -305,13 +323,7 @@ host_irq_main(void *unused)
                     lkl_pf_rec(PF_IRQ_PUMP, lkl_pf_btid(), raised, now,
                                b, now - raised, pump);
             }
-            {
-                lkl_u64 ft0 = lkl_ft_tsc();
-
-                (void)lkl_host_entry_run(&e, irq_dispatch_one, s);
-                LKL_FT_END("irq.dispatch", ft0);     /* function timers: one source's dispatch on the lkl-irq thread, entry frame included (irq.<src> sites carry the per-source split) */
-            }
-            slot_put(s);
+            irq_dispatch(s);
             if (host_is_dead())
                 break;
         }

@@ -213,6 +213,9 @@ int  lkl_host_irq_src_alloc(void (*fn)(void *), void *arg, void (*release)(void 
 void lkl_host_irq_src_set_class(int src, int source_class);
 void lkl_host_irq_src_free(int src);
 void lkl_host_irq_raise(int src);
+/* The source's callback on this thread instead of the pump's, which saves waking it.  For a device model's own thread (lkl_host_device_thread_create) that holds no lock and has nothing else to
+ * do: the guest's handler and its soft interrupts run before this returns.  Never waits for a guest CPU: with none free the guest's holder of one takes the interrupt. */
+void lkl_host_irq_run(int src);
 
 /* ---- wait / wake on a 32-bit word (any core module) ----------------------------------- */
 

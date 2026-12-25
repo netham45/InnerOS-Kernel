@@ -180,7 +180,7 @@ udp_output(struct nat_worker *w, struct nat_flow *f)
                 queued = 65535;
         }
         if (!dev_net_rx_have(head + queued)) {   /* the datagram waits in the socket */
-            ST(&w->starved, 1);
+            ST(&w->starved, head + queued);
             if (!dev_net_rx_have(head + queued))
                 return 1;
             ST(&w->starved, 0);
@@ -212,7 +212,7 @@ udp_output(struct nat_worker *w, struct nat_flow *f)
                 for (m = chain; m != NULL; m = MB_NEXT(m))
                     if (MB_LEN(m) != 0)
                         frame_put(&o, MB_DATA(m), MB_LEN(m));
-                dev_net_rx_put(&w->rx, head + got);
+                w->irq |= dev_net_rx_put(&w->rx, head + got);
                 STAT(received_bytes, got);
             }
         }

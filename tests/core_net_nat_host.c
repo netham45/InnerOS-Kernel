@@ -5,7 +5,9 @@
  * segmentation offload), and FreeBSD's socket calls are made of Linux sockets of the namespace it runs in.  tests/core_net_nat_host.py sets both sides up
  * and does the talking.
  *
- *   core_net_nat_host TAP_FD [merge=1] [drop=N]       drop: every Nth frame to the guest that carries TCP payload is lost
+ *   core_net_nat_host TAP_FD [merge=1] [drop=N] [pump=1]
+ *       drop: every Nth frame to the guest that carries TCP payload is lost
+ *       pump: every completion interrupts the guest on a thread of its own, however the router asks for it (what its wakes are measured against)
  *
  * Commands on stdin: "open udp|tcp PORT", "close udp|tcp PORT" (what the guest's kernel reports), "stats", "reset", "quit".
  */
@@ -46,7 +48,9 @@ struct lkl_host_operations lkl_core_host_ops;
 
 /* ---- the host layer ---- */
 
-static long futex(void *w, int op, unsigned v, const struct timespec *t) { return syscall(SYS_futex, w, op, v, t, NULL, 0); }
+static unsigned long worker_wakes, pump_wakes;    /* sleeps that a wake ended */
+enum { X86_64_FUTEX = 202 };     /* SYS_futex is the number of the guest's own system call table here: the kernel/arch/lkl headers come first */
+static long futex(void *w, int op, unsigned v, const struct timespec *t) { return syscall(X86_64_FUTEX, w, op, v, t, NULL, 0); }
 void lkl_host_wake(const void *w) { futex((void *)w, FUTEX_WAKE_PRIVATE, INT_MAX, NULL); }
 int lkl_host_wait_ms_teardown(lkl_u32 *w, lkl_u32 v, lkl_u32 ms)
 {
@@ -55,14 +59,25 @@ int lkl_host_wait_ms_teardown(lkl_u32 *w, lkl_u32 v, lkl_u32 ms)
     futex(w, FUTEX_WAIT_PRIVATE, v, &t);
     return __atomic_load_n(w, __ATOMIC_SEQ_CST) != v ? 0 : 2;
 }
-int lkl_mw_wait_ms(struct lkl_mw_w *m, lkl_u32 *w, lkl_u32 v, lkl_u32 ms) { (void)m; return lkl_host_wait_ms_teardown(w, v, ms); }
+int lkl_mw_wait_ms(struct lkl_mw_w *m, lkl_u32 *w, lkl_u32 v, lkl_u32 ms)       /* the workers' sleep */
+{
+    struct timespec t = { ms / 1000, (long)(ms % 1000) * 1000000 };
+
+    (void)m;
+    if (futex(w, FUTEX_WAIT_PRIVATE, v, &t) == 0) __atomic_add_fetch(&worker_wakes, 1, __ATOMIC_RELAXED);
+    return __atomic_load_n(w, __ATOMIC_SEQ_CST) != v ? 0 : 2;
+}
 unsigned lkl_mw_site(const char *n) { (void)n; return 0; }
 int lkl_host_is_dead(void) { return 0; }
 lkl_u32 lkl_host_irq_pump_count(void) { return 4; }
 void *lkl_host_hlock_alloc(void) { pthread_mutex_t *m = malloc(sizeof(*m)); pthread_mutex_init(m, NULL); return m; }
 void lkl_host_hlock_free(void *l) { free(l); }
-void lkl_host_hlock_lock(void *l) { pthread_mutex_lock(l); }
-void lkl_host_hlock_unlock(void *l) { pthread_mutex_unlock(l); }
+static __thread int hlocks;
+void lkl_host_hlock_lock(void *l) { pthread_mutex_lock(l); hlocks++; }
+void lkl_host_hlock_unlock(void *l) { hlocks--; pthread_mutex_unlock(l); }
+static void may_sleep(const char *what) { if (hlocks != 0) { fprintf(stderr, "%s with a lock held that forbids sleeping\n", what); abort(); } }
+void *dev_blk_alloc(unsigned long n) { return calloc(1, n); }
+void dev_blk_free(void *p) { free(p); }
 static __thread struct { long retval[2]; } td;
 void *lkl_host_curthread(void) { return &td; }
 struct start { void (*fn)(void *); void *arg; };
@@ -405,7 +420,7 @@ static void *events(void *unused)
 
 /* ---- the card, over the tap ---- */
 
-static int tap, drop_every;
+static int tap, drop_every, always_pump;
 static unsigned posted = 256;
 static pthread_mutex_t card = PTHREAD_MUTEX_INITIALIZER;
 static const lkl_u8 mac[6] = { 0x02, 0x4c, 0x4b, 0x4c, 0x00, 0x01 };
@@ -443,13 +458,68 @@ static void *repost(void *n)                /* the guest takes a moment to post 
     lkl_nat_rx_ready();
     return NULL;
 }
-void dev_net_rx_put(struct nat_rx *rx, lkl_u32 bytes)
+
+/* The guest's side of the interrupt: the frames completed since the last one go up its stack. */
+struct done { struct done *next; struct iovec v[NAT_RX_BUFS]; unsigned n; int lose; };
+static struct done *done_head, **done_tail = &done_head;
+static pthread_mutex_t napi = PTHREAD_MUTEX_INITIALIZER;
+static unsigned pump_word;
+static void guest_irq(void)
 {
-    struct iovec v[NAT_RX_BUFS];
+    struct done *d, *next;
+    unsigned i;
+
+    pthread_mutex_lock(&napi);
+    pthread_mutex_lock(&card);
+    d = done_head;
+    done_head = NULL;
+    done_tail = &done_head;
+    pthread_mutex_unlock(&card);
+    for (; d != NULL; d = next) {
+        next = d->next;
+        if (!d->lose && writev(tap, d->v, (int)d->n) < 0 && errno != EIO)
+            fprintf(stderr, "tap write: %s\n", strerror(errno));
+        for (i = 0; i < d->n; i++) free(d->v[i].iov_base);
+        repost((void *)(unsigned long)d->n);
+        free(d);
+    }
+    pthread_mutex_unlock(&napi);
+}
+static void *pump(void *unused)
+{
+    unsigned seen = 0, now;
+
+    (void)unused;
+    for (;;) {
+        while ((now = __atomic_load_n(&pump_word, __ATOMIC_SEQ_CST)) == seen)
+            if (futex(&pump_word, FUTEX_WAIT_PRIVATE, seen, NULL) == 0) __atomic_add_fetch(&pump_wakes, 1, __ATOMIC_RELAXED);
+        seen = now;
+        guest_irq();
+    }
+    return NULL;
+}
+void dev_net_irq(int here)
+{
+    may_sleep("interrupt");
+    if (here && !always_pump) { guest_irq(); return; }
+    __atomic_add_fetch(&pump_word, 1, __ATOMIC_SEQ_CST);
+    futex(&pump_word, FUTEX_WAKE_PRIVATE, 1, NULL);
+}
+static int owed(int irq)
+{
+    if (!always_pump) return irq;
+    if (irq) dev_net_irq(0);
+    return 0;
+}
+int dev_net_rx_put(struct nat_rx *rx, lkl_u32 bytes)
+{
+    struct done *d = calloc(1, sizeof(*d));
+    struct iovec *v = d->v;
     lkl_u8 *h = rx->req[0]->buf[0].iov_base;
     unsigned i;
-    int lose = 0;
+    int lose = 0, irq;
 
+    may_sleep("frame");
     if (*(lkl_u16 *)(h + 10) != rx->n) { fprintf(stderr, "num_buffers %u of %u\n", *(lkl_u16 *)(h + 10), rx->n); abort(); }
     for (i = 0; i < rx->n; i++) {
         v[i].iov_base = rx->req[i]->buf[0].iov_base;
@@ -462,16 +532,23 @@ void dev_net_rx_put(struct nat_rx *rx, lkl_u32 bytes)
         lose = drop_every != 0 && __atomic_add_fetch(&tcp_frames, 1, __ATOMIC_RELAXED) % (unsigned)drop_every == 0;
         if (lose) __atomic_add_fetch(&dropped, 1, __ATOMIC_RELAXED);
     }
-    if (!lose && writev(tap, v, (int)rx->n) < 0 && errno != EIO)
-        fprintf(stderr, "tap write: %s\n", strerror(errno));
-    for (i = 0; i < rx->n; i++) { free(rx->req[i]->buf[0].iov_base); free(rx->req[i]); }
-    repost((void *)(unsigned long)rx->n);
+    for (i = 0; i < rx->n; i++) free(rx->req[i]);
+    d->n = rx->n;
+    d->lose = lose;
+    pthread_mutex_lock(&card);
+    irq = done_head == NULL;                /* the driver asks once until it has looked */
+    *done_tail = d;
+    done_tail = &d->next;
+    pthread_mutex_unlock(&card);
+    return owed(irq);
 }
-void dev_net_tx_done(struct dev_vreq *r)
+int dev_net_tx_done(struct dev_vreq *r)
 {
+    may_sleep("transmit completion");
     __atomic_sub_fetch(&tx_live, 1, __ATOMIC_SEQ_CST);
     free(r->buf[0].iov_base);
     free(r);
+    return owed(1);                         /* virtio_net's napi_tx arms it for every frame of a quiet queue */
 }
 u32 dev_virtio_req_chain(struct dev_vreq *r, struct dev_iovec *iov, u8 *w, u32 max)
 {
@@ -519,6 +596,7 @@ int main(int argc, char **argv)
     for (i = 2; i < argc; i++) {
         sscanf(argv[i], "merge=%d", &merge);
         sscanf(argv[i], "drop=%d", &drop_every);
+        sscanf(argv[i], "pump=%d", &always_pump);
     }
     i = 12;
     if (ioctl(tap, TUNSETVNETHDRSZ, &i) || ioctl(tap, TUNSETOFFLOAD, TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6)) DIE("tap");
@@ -538,6 +616,7 @@ int main(int argc, char **argv)
     lkl_core_kabi.mbuf_m_next = offsetof(struct mb, next); lkl_core_kabi.mbuf_m_data = offsetof(struct mb, data); lkl_core_kabi.mbuf_m_len = offsetof(struct mb, len);
     lkl_core_host_ops.mem_alloc = (void *)malloc; lkl_core_host_ops.mem_free = free; lkl_core_host_ops.time = host_time;
     pthread_create(&t, NULL, events, NULL);
+    pthread_create(&t, NULL, pump, NULL);
     if (lkl_net_init(NULL, merge) != 0) DIE("lkl_net_init");
     pthread_create(&t, NULL, reader, NULL);
     printf("up\n");
@@ -553,9 +632,10 @@ int main(int argc, char **argv)
             struct lkl_net_stats st;
 
             lkl_net_stats(&st);
-            printf("{\"live\": %u, \"upcalls\": %u, \"created\": %llu, \"mbufs\": %ld, \"tx_live\": %lu, \"posted\": %u, \"dropped\": %lu}\n",
+            printf("{\"live\": %u, \"upcalls\": %u, \"created\": %llu, \"mbufs\": %ld, \"tx_live\": %lu, \"posted\": %u, \"dropped\": %lu, \"worker_wakes\": %lu, \"pump_wakes\": %lu}\n",
                    st.sockets_live, st.upcalls_armed, st.created, __atomic_load_n(&mbufs, __ATOMIC_SEQ_CST), __atomic_load_n(&tx_live, __ATOMIC_SEQ_CST),
-                   __atomic_load_n(&posted, __ATOMIC_SEQ_CST), __atomic_load_n(&dropped, __ATOMIC_SEQ_CST));
+                   __atomic_load_n(&posted, __ATOMIC_SEQ_CST), __atomic_load_n(&dropped, __ATOMIC_SEQ_CST),
+                   __atomic_load_n(&worker_wakes, __ATOMIC_SEQ_CST), __atomic_load_n(&pump_wakes, __ATOMIC_SEQ_CST));
             fflush(stdout);
             continue;
         } else if (!strncmp(line, "quit", 4)) {

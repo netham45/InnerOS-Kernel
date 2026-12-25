@@ -1309,7 +1309,8 @@ card (checksum offload, TSO, mergeable receive buffers), and the core is the rou
 - **Loopback** is the guest's own.  With BOOT `LKL_BOOT_NETDEV_MERGE_LOOPBACK` (recipe `net.merge_loopback=1`, `lklctl boot --merge-loopback`) a guest `connect()` to 127.0.0.1 or ::1 that nothing
   in the guest answers goes to the host's loopback; without it the router refuses every address that would lead there.
 
-Up to four worker threads, each with its own flows (by guest port); a worker never waits for a socket, so one slow peer holds up nobody.  Bounds: 4,096 flows in one table made at BOOT, 512 KiB
+Up to four worker threads, each with its own flows (by guest port); a worker never waits for a socket, so one slow peer holds up nobody.  A worker with nothing else to do takes the card's
+interrupt itself (`lkl_host_irq_run()`): a question and its answer wake it twice and no interrupt thread; under load the interrupts go to the interrupt thread and both work side by side.  Bounds: 4,096 flows in one table made at BOOT, 512 KiB
 held per connection, 64 KiB each once 16 MiB are held in all.  Tests: `tests/core_net_nat_host.py` (the router against a real Linux stack, ASAN and TSAN), `tests/core_net_nic_host.py`.
 
 ## Matrix operations tooling (`scripts/matrix-ops/`; born after the kvmhost outage wiped the /tmp copies)

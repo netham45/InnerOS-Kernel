@@ -4,6 +4,8 @@
  * A transmitted frame is the request that carries it (struct dev_vreq: virtio header + Ethernet frame in guest memory).  It stays the gateway's until
  * dev_net_tx_done().  A frame for the guest is written into buffers the guest posted: dev_net_rx_get() takes enough of them for one frame,
  * dev_net_rx_put() hands them over filled.  Nothing here allocates.
+ *
+ * Both hand-overs return whether the guest wants to be interrupted for it.  The caller then owes one dev_net_irq() for all it has handed over.
  */
 #ifndef LKL_NET_NAT_H
 #define LKL_NET_NAT_H
@@ -27,8 +29,11 @@ int  dev_net_rx_get(struct nat_rx *rx, lkl_u32 bytes);
 /* The guest has posted room for `bytes` now (another thread may take it first). */
 int  dev_net_rx_have(lkl_u32 bytes);
 /* The frame in rx, `bytes` long in all. */
-void dev_net_rx_put(struct nat_rx *rx, lkl_u32 bytes);
-void dev_net_tx_done(struct dev_vreq *req);
+int  dev_net_rx_put(struct nat_rx *rx, lkl_u32 bytes);
+int  dev_net_tx_done(struct dev_vreq *req);
+/* `here`: the guest's handler and its network stack run on the calling thread, which must be a gateway thread without a lock or a frame in hand; else
+ * another thread is woken for it. */
+void dev_net_irq(int here);
 const lkl_u8 *dev_net_mac(void);
 
 /* ---- the gateway, called by the card on a guest thread; none of these sleeps ---- */

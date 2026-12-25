@@ -219,6 +219,7 @@ void lkl_host_irq_raise(int src)
     atomic_store(&g_irq[src].pending, 1);
     pthread_mutex_lock(&g_irq_m); pthread_cond_signal(&g_irq_c); pthread_mutex_unlock(&g_irq_m);
 }
+void lkl_host_irq_run(int src) { g_irq[src].fn(g_irq[src].arg); }
 int lkl_trigger_irq(int irq) { (void)irq; atomic_fetch_add(&g_trigger_count, 1); return 0; }
 
 static int g_irq_free_next = 1, g_running;
@@ -2397,7 +2398,7 @@ static void t_net_card(void)
     for (i = 0; i < 2000 && atomic_load(&g_nat_ntx) < 3; i++) usleep(1000);
     CHECK_EQ(atomic_load(&g_nat_ntx), 3);
     CHECK_EQ(*(volatile uint16_t *)&n.q[1].used->idx, 0);
-    dev_net_tx_done(g_nat_tx[2]); dev_net_tx_done(g_nat_tx[0]); dev_net_tx_done(g_nat_tx[1]);
+    CHECK(dev_net_tx_done(g_nat_tx[2])); (void)dev_net_tx_done(g_nat_tx[0]); (void)dev_net_tx_done(g_nat_tx[1]);
     CHECK(drv_wait_used(&n, 1, 3, 2000));
     struct lkl_dev_stats st; lkl_dev_stats(&st);
     CHECK_EQ(st.net_tx_packets, 3); CHECK_EQ(st.net_tx_bytes, 3 * 60);
@@ -2413,11 +2414,19 @@ static void t_net_card(void)
     CHECK(dev_net_rx_have(3 * 2048) && atomic_load(&g_nat_ready) > 0);
     CHECK_EQ(dev_net_rx_get(&rx, 3000), 1); CHECK_EQ(rx.n, 2);
     CHECK_EQ(*(volatile uint16_t *)&n.q[0].used->idx, 0);
-    dev_net_rx_put(&rx, 3000);
+    CHECK(dev_net_rx_put(&rx, 3000));
     CHECK(drv_wait_used(&n, 0, 2, 2000));
     CHECK_EQ(n.q[0].used->ring[0].len, 2048); CHECK_EQ(n.q[0].used->ring[1].len, 952);
     CHECK(n.q[0].used->ring[0].id != n.q[0].used->ring[1].id);
-    CHECK(wait_triggers(1));
+    /* one interrupt for all of it, when the router says so, on its own thread or the interrupt thread; none once the driver has acknowledged */
+    CHECK_EQ(atomic_load(&g_trigger_count), 0);
+    dev_net_irq(1);
+    CHECK_EQ(atomic_load(&g_trigger_count), 1);
+    dev_net_irq(0);
+    CHECK(wait_triggers(2));
+    mmio_w(&n, 0x064, 1);
+    dev_net_irq(1);
+    CHECK_EQ(atomic_load(&g_trigger_count), 2);
 
     /* the driver starts over while the last buffer is posted: it is void */
     CHECK(dev_net_rx_have(2048));

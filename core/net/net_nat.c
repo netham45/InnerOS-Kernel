@@ -6,6 +6,10 @@
  * frames the guest sent (tx list, appended on the guest's thread), sockets whose state changed (the ready stack, pushed by socket upcalls), and room for
  * frames to the guest.  Every producer moves the worker's word before it wakes it.
  *
+ * Wakes.  Each one is a context switch in the guest's round trip, tens of times what the work itself takes when it ends a CPU's idle sleep.  A worker
+ * that is about to sleep therefore takes the guest's interrupt itself (dev_net_irq(1)), for everything it handed over since the last one: frames,
+ * acknowledgements and used transmit requests.  Only a worker with more to do wakes the interrupt thread, and both go on side by side.
+ *
  * Memory.  The flow table is allocated once.  Data to the guest stays in the mbufs the host's stack received it in: the worker takes them out of the
  * socket (soreceive with an mbuf pointer), copies them into the guest's buffers, and frees them when the guest has acknowledged the bytes.  It takes no
  * more than the guest's window allows, so a slow guest leaves the data in the socket and closes the peer's window.  Data from the guest is copied once,
@@ -183,7 +187,8 @@ struct nat_pkt {
 
 struct nat_worker {
     /* the producers' side */
-    lkl_u32 word, asleep, starved, ports_dirty, groups_dirty;
+    lkl_u32 word, asleep, ports_dirty, groups_dirty;
+    lkl_u32 starved;                             /* bytes of guest buffers the next frame waits for */
     lkl_u32 ready;
     void *lock;                                  /* the tx list */
     struct dev_vreq *tx_head, *tx_tail;
@@ -191,6 +196,7 @@ struct nat_worker {
     lkl_thread_t tid;
     /* the thread's own */
     lkl_u32 index;
+    int irq;                                     /* the guest is owed an interrupt */
     lkl_u64 now, due;
     lkl_u16 bucket[NAT_BUCKETS];
     lkl_u16 touch_head, touch_tail;
@@ -537,7 +543,7 @@ static int
 frame_begin(struct nat_worker *w, struct frame_out *o, lkl_u32 bytes)
 {
     if (!dev_net_rx_get(&w->rx, bytes)) {
-        ST(&w->starved, 1);
+        ST(&w->starved, bytes);
         if (!dev_net_rx_get(&w->rx, bytes))      /* posted between the first look and the flag */
             return 0;
         ST(&w->starved, 0);
@@ -635,7 +641,7 @@ frame_small(struct nat_worker *w, const lkl_u8 *frame, lkl_u32 len)
     *(lkl_u16 *)(h + 10) = (lkl_u16)w->rx.n;
     frame_put(&o, h, sizeof(h));
     frame_put(&o, frame, len);
-    dev_net_rx_put(&w->rx, NAT_VNET_HDR + len);
+    w->irq |= dev_net_rx_put(&w->rx, NAT_VNET_HDR + len);
 }
 
 /* ---- the flow table ------------------------------------------------------------------------------------------ */
@@ -930,23 +936,38 @@ parse_ip(const lkl_u8 *h, lkl_u32 n, lkl_u32 total, struct where *o)
     return 0;
 }
 
-static void
-frag_release(struct nat_frag *g)
+/* Requests nobody needs any more, linked through `next`: back to the guest.  May sleep, unlike the holder of frag_lock.  Returns whether an interrupt is owed. */
+static int
+tx_give_back(struct dev_vreq *r)
 {
-    struct dev_vreq *r, *next;
+    struct dev_vreq *next;
+    int irq = 0;
 
-    for (r = g->head; r != NULL; r = next) {
-        next = r->priv;
-        dev_net_tx_done(r);
+    for (; r != NULL; r = next) {
+        next = r->next;
+        irq |= dev_net_tx_done(r);
+    }
+    return irq;
+}
+
+/* frag_lock held: the fragments go to the list the caller gives back once it has let go of the lock. */
+static void
+frag_release(struct nat_frag *g, struct dev_vreq **drop)
+{
+    struct dev_vreq *r;
+
+    for (r = g->head; r != NULL; r = r->priv) {
+        r->next = *drop;
+        *drop = r;
     }
     g->head = NULL;
     __atomic_sub_fetch(&N.frags, 1, __ATOMIC_RELAXED);
 }
 
 /* A fragment (frag_lock held): it waits in the card's own request until the datagram is whole.  The fragments of one datagram come in order from one
- * sender; anything else is dropped.  Returns the first request of a complete datagram. */
+ * sender; anything else goes to `drop`.  Returns the first request of a complete datagram. */
 static struct dev_vreq *
-frag_add(struct dev_vreq *req, const lkl_u8 *h, const struct where *o)
+frag_add(struct dev_vreq *req, const lkl_u8 *h, const struct where *o, struct dev_vreq **drop)
 {
     const lkl_u8 *key = h + 14 + (o->v6 ? 8 : 12);
     lkl_u32 i, klen = o->v6 ? 32 : 8;
@@ -961,12 +982,10 @@ frag_add(struct dev_vreq *req, const lkl_u8 *h, const struct where *o)
             old = c;
     }
     if (o->frag == 0) {
-        if (g != NULL)
-            frag_release(g);
-        else
+        if (g == NULL)
             g = old;
         if (g->head != NULL)
-            frag_release(g);
+            frag_release(g, drop);
         g->id = o->id;
         g->v6 = (lkl_u8)o->v6;
         g->proto = (lkl_u8)o->proto;
@@ -980,8 +999,9 @@ frag_add(struct dev_vreq *req, const lkl_u8 *h, const struct where *o)
     }
     if (g == NULL || o->frag != g->end || g->end + o->len > 65535 || g->count >= 60) {
         if (g != NULL)
-            frag_release(g);
-        dev_net_tx_done(req);
+            frag_release(g, drop);
+        req->next = *drop;
+        *drop = req;
         return NULL;
     }
     g->tail->priv = req;
@@ -997,15 +1017,19 @@ frag_add(struct dev_vreq *req, const lkl_u8 *h, const struct where *o)
 }
 
 static void
-frag_expire(lkl_u64 now)
+frag_expire(struct nat_worker *w)
 {
+    struct dev_vreq *drop = NULL;
     lkl_u32 i;
 
     lkl_host_hlock_lock(N.frag_lock);
     for (i = 0; i < NAT_FRAGS; i++)
-        if (N.frag[i].head != NULL && N.frag[i].due <= now)
-            frag_release(&N.frag[i]);
+        if (N.frag[i].head != NULL && N.frag[i].due <= w->now)
+            frag_release(&N.frag[i], &drop);
+    ST(&w->busy, drop != NULL);                  /* a reset of the driver waits for them */
     lkl_host_hlock_unlock(N.frag_lock);
+    w->irq |= tx_give_back(drop);
+    ST(&w->busy, 0);
 }
 
 static int
@@ -1025,15 +1049,20 @@ lkl_nat_tx(struct dev_vreq *req)
     req->next = NULL;
     req->priv = NULL;
     if (!LD(&N.up) || LD(&N.stop)) {
-        dev_net_tx_done(req);
+        if (dev_net_tx_done(req))
+            dev_net_irq(0);
         return;
     }
     n = peek(req, h, sizeof(h));
     if (req->total_len > NAT_VNET_HDR && parse_ip(h, n, req->total_len - NAT_VNET_HDR, &o)) {
         if (o.frag != 0 || o.more) {
+            struct dev_vreq *drop = NULL;
+
             lkl_host_hlock_lock(N.frag_lock);
-            req = frag_add(req, h, &o);
+            req = frag_add(req, h, &o, &drop);
             lkl_host_hlock_unlock(N.frag_lock);
+            if (tx_give_back(drop))
+                dev_net_irq(0);
             if (req == NULL) {
                 if (o.frag == 0)
                     kick(w);                     /* worker 0 gives up what is never completed */
@@ -1058,15 +1087,16 @@ lkl_nat_tx(struct dev_vreq *req)
 void
 lkl_nat_rx_ready(void)
 {
-    lkl_u32 i;
+    lkl_u32 i, need;
 
+    /* called for every buffer: a worker is woken once, when there are enough */
     for (i = 0; i < N.nworkers; i++)
-        if (LD(&N.w[i].starved) && __atomic_exchange_n(&N.w[i].starved, 0, __ATOMIC_SEQ_CST))
+        if ((need = LD(&N.w[i].starved)) != 0 && dev_net_rx_have(need) && __atomic_exchange_n(&N.w[i].starved, 0, __ATOMIC_SEQ_CST) != 0)
             kick(&N.w[i]);
 }
 
 /* The driver's rings are about to go: forget the frames nobody has looked at, and wait for the workers to be done with the ones they hold.  They
- * finish within one non-blocking native call. */
+ * finish within one non-blocking native call, and wake nobody for it. */
 void
 lkl_nat_reset(void)
 {
@@ -1218,7 +1248,7 @@ pkt_input(struct nat_worker *w, struct dev_vreq *req)
         router_input(w, req);
     for (; req != NULL; req = next) {
         next = req->priv;
-        dev_net_tx_done(req);
+        w->irq |= dev_net_tx_done(req);
     }
 }
 
@@ -1258,6 +1288,16 @@ run_timers(struct nat_worker *w)
         router_timer(w);
 }
 
+/* There is more to do first: the interrupt the guest is owed goes to the interrupt thread. */
+static void
+irq_hand_over(struct nat_worker *w)
+{
+    if (w->irq) {
+        w->irq = 0;
+        dev_net_irq(0);
+    }
+}
+
 /* Everything at hand, once.  Returns whether there was anything. */
 static int
 worker_pass(struct nat_worker *w)
@@ -1279,9 +1319,10 @@ worker_pass(struct nat_worker *w)
         for (; req != NULL; req = next) {
             next = req->next;
             pkt_input(w, req);
+            if (next != NULL)
+                irq_hand_over(w);
         }
         ST(&w->busy, 0);
-        lkl_host_wake(&w->busy);
     }
     ready = __atomic_exchange_n(&w->ready, 0, __ATOMIC_ACQ_REL);
     while (ready != 0) {
@@ -1307,6 +1348,7 @@ worker_pass(struct nat_worker *w)
     }
     if (LD(&w->ports_dirty) == 1) {
         ST(&w->ports_dirty, 0);
+        irq_hand_over(w);
         ports_sync(w);
         work = 1;
     }
@@ -1320,6 +1362,9 @@ worker_pass(struct nat_worker *w)
         struct nat_flow *f = flow_at(w->touch_head);
         int more = 0;
 
+        if (work > 1)
+            irq_hand_over(w);
+        work = 2;
         w->touch_head = f->touch_next;
         if (w->touch_head == 0)
             w->touch_tail = 0;
@@ -1334,7 +1379,6 @@ worker_pass(struct nat_worker *w)
         } else if (f->kind == F_RAW) {
             more = raw_output(w, f);
         }
-        work = 1;
         if (more)
             flow_touch(w, f);
         if (flow_index(f) == last)
@@ -1352,8 +1396,16 @@ nat_main(void *arg)
 
     while (!lkl_host_is_dead() && !LD(&N.stop)) {
         lkl_u32 seen = LD(&w->word), ms = NAT_FOREVER;
+        int work = worker_pass(w);
 
-        if (worker_pass(w))
+        if (w->index == 0 && !work && LD(&N.frags) != 0)
+            frag_expire(w);
+        if (w->irq) {
+            w->irq = 0;
+            dev_net_irq(LD(&w->word) == seen && (w->touch_head == 0 || LD(&w->starved) != 0));
+            continue;
+        }
+        if (work)
             continue;
         if (w->due != ~0ull) {
             lkl_u64 now = OPS->time();
@@ -1362,16 +1414,13 @@ nat_main(void *arg)
             if (ms == 0)
                 continue;
         }
-        if (w->index == 0 && LD(&N.frags) != 0) {
-            frag_expire(w->now);
+        if (w->index == 0 && LD(&N.frags) != 0)
             ms = min32(ms, 1000);
-        }
         ST(&w->asleep, 1);
         (void)lkl_mw_wait_ms(&mw, &w->word, seen, ms);
         ST(&w->asleep, 0);
     }
     ST(&w->busy, 0);
-    lkl_host_wake(&w->busy);
     for (b = 0; b < NAT_BUCKETS; b++)
         while (w->bucket[b] != 0)
             flow_drop(w, flow_at(w->bucket[b]), 0);
@@ -1429,7 +1478,7 @@ net_free(void)
     if (N.lock != NULL)
         lkl_host_hlock_free(N.lock);
     if (N.flow != NULL)
-        OPS->mem_free(N.flow);
+        dev_blk_free(N.flow);
     bytes_zero(&N, sizeof(N));
 }
 
@@ -1462,12 +1511,11 @@ lkl_net_init(const lkl_u8 guest_ipv4[4], int merge_loopback)
         N.nworkers = 1;
     if (N.nworkers > NAT_WORKERS)
         N.nworkers = NAT_WORKERS;
-    N.flow = OPS->mem_alloc(sizeof(*N.flow) * NAT_FLOWS);
+    N.flow = dev_blk_alloc(sizeof(*N.flow) * NAT_FLOWS);     /* zeroed; donated memory, not VM domain 0, while there is some */
     N.lock = lkl_host_hlock_alloc();
     N.frag_lock = lkl_host_hlock_alloc();
     if (N.flow == NULL || N.lock == NULL || N.frag_lock == NULL)
         goto nomem;
-    bytes_zero(N.flow, sizeof(*N.flow) * NAT_FLOWS);
     for (i = NAT_FLOWS; i-- != 0; ) {
         N.flow[i].hash_next = N.free;
         N.free = (lkl_u16)(i + 1);
