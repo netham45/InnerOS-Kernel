@@ -48,6 +48,7 @@ def main():
     for name in ('static void lkl_ext_user_window_cache_store(', 'static void *lkl_ext_user_window_cache_load(',
                  'static bool lkl_ext_user_window_resolve('):
         sources.append(function(UA, name))
+    sources.append(function(UA, 'static struct page *lkl_ext_user_ram_page('))
     walk_src = function(UA, 'static struct page *lkl_ext_user_walk_page(')
     sources.append(walk_src)
     map_page = function(UA, 'static int __lkl_ext_user_map_page(')

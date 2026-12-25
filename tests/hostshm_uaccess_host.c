@@ -130,10 +130,16 @@ static pte_t *pte_offset_map_lock(struct mm_struct *mm, pmd_t *pmd,
 #define ptep_set_access_flags(vma, addr, ptep, pte, write) 0
 #define update_mmu_cache(vma, addr, ptep) ((void)0)
 #define pte_unmap_unlock(p, lock) pthread_mutex_unlock(lock)
+#define RAM_PFN 17
 static struct page ram_page;
-static bool pfn_valid(unsigned long pfn) { return pfn == 17; }
+static bool pfn_valid(unsigned long pfn) { return pfn == RAM_PFN; }
+static bool host_phys;		/* the RAM_PFN page is the /proc/host/phys alias */
+static bool lkl_host_phys_pfn(unsigned long pfn) { return host_phys && pfn == RAM_PFN; }
+static bool lkl_hostshm_pfn_window(unsigned long pfn) { return pfn != RAM_PFN; }
 static struct page *pte_page(pte_t pte) { (void)pte; return &ram_page; }
 static void get_page(struct page *p) { p->refs++; }
+#define page_folio(p) (p)
+static bool folio_try_get(struct page *p) { return p->refs && p->refs++; }
 /* current->thread: the real per-task window table (processor.h) */
 typedef uint64_t u64;
 static struct task { struct {
@@ -430,6 +436,34 @@ static void test_blob(void)
     /* a RAM-less hostshm walk still resolves as before (resolve is a no-op for it) */
     for (int i = 0; i < 4; i++) free(backing[i]);
 }
+/* A GPU buffer over guest pages: the DRM shmem helper maps it VM_PFNMAP without VM_IO or VM_MIXEDMAP, its PTEs name ordinary RAM.  A system call's copy gets the page,
+ * with a reference and without a window pin, sleepable or atomic alike (the walk does not know), also for the first write to a page only read before. */
+static void test_gpu_pages(void)
+{
+    static const struct vm_operations_struct drm_gem_shmem_vm_ops;
+    struct vm_area_struct gpu = {.vm_flags = VM_PFNMAP, .vm_ops = &drm_gem_shmem_vm_ops};
+    struct lkl_ext_user_page m = {0};
+    bool blocked;
+
+    mm.entries[40] = (pte_t){true, true, true, RAM_PFN};
+    ram_page.refs = 1;
+    for (int write = 0; write < 2; write++) {
+        CHECK(walk(40, write, true, &m, &gpu, &blocked));
+        CHECK(!blocked && !m.pin.owner && ram_page.refs == 2);
+        ram_page.refs = 1;
+    }
+    mm.entries[40].write = false;
+    CHECK(!walk(40, true, true, &m, &gpu, &blocked) && ram_page.refs == 1);
+    CHECK(walk(40, false, true, &m, &gpu, &blocked) && ram_page.refs == 2);
+    /* a page nobody holds is never given a first reference: dropping it would free the page under its owner */
+    ram_page.refs = 0;
+    CHECK(!walk(40, false, true, &m, &gpu, &blocked) && ram_page.refs == 0);
+    /* host physical memory has no page of the guest's */
+    ram_page.refs = 1;
+    host_phys = true;
+    CHECK(!walk(40, false, true, &m, &gpu, &blocked) && ram_page.refs == 1);
+    host_phys = false;
+}
 int main(void)
 {
     struct lkl_ext_user_page m = {0};
@@ -490,6 +524,7 @@ int main(void)
     pthread_join(waiter_thread, NULL);
     CHECK(atomic_load(&waiter_done) && hs.pins == 0);
     test_blob();
+    test_gpu_pages();
     for (int i = 0; i < 4; i++) free(chunk[i]);
     printf("{\"test\":\"hostshm_uaccess_host\",\"checks\":%d,\"failures\":%d}\n", checks, failures);
     return failures != 0;

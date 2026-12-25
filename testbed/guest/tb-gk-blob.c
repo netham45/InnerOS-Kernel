@@ -14,6 +14,9 @@
  * 5. churn-cost: 16 threads, each with its own Venus context, keep 32 MiB of guest-page blobs (4 KiB .. 4 MiB, log-uniform) live and free a random one to
  *    make room, for 20 s (the R8 mix, raw ioctls).  The guest CPU one CREATE_BLOB costs (the thread's CPU time across the call: allocating, clearing and
  *    describing the pages; not the wait for the device) must stay under 200 us on average; the wall time is reported beside it.
+ * 6. syscall-copy: system calls whose buffer is a mapped guest-page blob: a file read into pages the CPU never touched, into pages it only read and into pages it
+ *    wrote, and written out of the blob again; the same through a pipe.  Every byte must arrive.  (A game reads its files straight into mapped Vulkan memory; without
+ *    this the read fails with EFAULT and the write to a file never returns.)
  * One JSON object per check on stdout; exit 0 when all pass. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -330,6 +333,82 @@ static int churn_cost(void)
     return ok;
 }
 
+/* read or write all of @n bytes at @p, in calls of at most @step; the errno of the first call that moved nothing, or 0 */
+static int move_all(int fd, uint8_t *p, size_t n, size_t step, int out)
+{
+    while (n) {
+        const size_t want = n < step ? n : step;
+        const ssize_t got = out ? write(fd, p, want) : read(fd, p, want);
+
+        if (got <= 0)
+            return got ? errno : EPIPE;
+        p += got;
+        n -= (size_t)got;
+    }
+    return 0;
+}
+
+static int syscall_copy(void)
+{
+    enum { PAGES = 48 };
+    const size_t page = 4096, bytes = PAGES * page, third = bytes / 3;
+    struct drm_virtgpu_resource_create_blob cb = { .blob_mem = VIRTGPU_BLOB_MEM_HOST3D, .blob_flags = VIRTGPU_BLOB_FLAG_USE_MAPPABLE, .size = bytes };
+    struct drm_virtgpu_map map = { 0 };
+    uint8_t *ref = malloc(bytes), *got = malloc(bytes), *p = MAP_FAILED;
+    int fd = open_venus(160), file = memfd_create("tb-copy", MFD_CLOEXEC), pf[2] = { -1, -1 };
+    int e_in = -1, e_out = -1, e_pipe_out = -1, e_pipe_in = -1, ok = 0;
+    size_t i, bad_in = 0, bad_out = 0, bad_pipe = 0;
+    volatile uint8_t sink;
+
+    for (i = 0; ref && i < bytes; i++)
+        ref[i] = (uint8_t)(i * 131 + (i >> 12) + 7);
+    if (fd >= 0 && !ioctl(fd, DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB, &cb)) {
+        map.handle = cb.bo_handle;
+        if (!ioctl(fd, DRM_IOCTL_VIRTGPU_MAP, &map))
+            p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, map.offset);
+    }
+    if (p != MAP_FAILED && ref && got && file >= 0 && !pipe(pf) && !move_all(file, ref, bytes, bytes, 1)) {
+        alarm(60);                      /* a write that never returns ends the program: exit by signal */
+        for (i = third; i < 2 * third; i += page)
+            sink = p[i];                /* the second third is only read before the copy, the last one written, the first untouched */
+        (void)sink;
+        memset(p + 2 * third, 0x5a, bytes - 2 * third);
+        lseek(file, 0, SEEK_SET);
+        e_in = move_all(file, p, bytes, 5 * page + 100, 0);
+        for (i = 0; i < bytes; i++)
+            bad_in += p[i] != ref[i];
+        if (!ftruncate(file, 0) && !lseek(file, 0, SEEK_SET))
+            e_out = move_all(file, p, bytes, 5 * page + 100, 1);
+        memset(got, 0, bytes);
+        if (pread(file, got, bytes, 0) != (ssize_t)bytes)
+            bad_out = bytes;
+        for (i = 0; i < bytes; i++)
+            bad_out += got[i] != ref[i];
+        /* a pipe holds 64 KiB: 9 pages and a bit at a time */
+        e_pipe_out = move_all(pf[1], p + 50, 9 * page + 100, bytes, 1);
+        if (!e_pipe_out)
+            e_pipe_in = move_all(pf[0], p + 20 * page + 30, 9 * page + 100, bytes, 0);
+        bad_pipe = (size_t)!!memcmp(p + 20 * page + 30, ref + 50, 9 * page + 100);
+        alarm(0);
+        ok = !e_in && !e_out && !e_pipe_out && !e_pipe_in && !bad_in && !bad_out && !bad_pipe;
+    }
+    printf("{\"check\":\"syscall-copy\",\"mapped\":%s,\"read_errno\":%d,\"write_errno\":%d,\"pipe_write_errno\":%d,\"pipe_read_errno\":%d,\"bad_read\":%zu,"
+           "\"bad_write\":%zu,\"bad_pipe\":%zu,\"pass\":%s}\n", p != MAP_FAILED ? "true" : "false", e_in, e_out, e_pipe_out, e_pipe_in, bad_in, bad_out, bad_pipe,
+           ok ? "true" : "false");
+    fflush(stdout);
+    if (p != MAP_FAILED)
+        munmap(p, bytes);
+    if (pf[0] >= 0) {
+        close(pf[0]);
+        close(pf[1]);
+    }
+    close(file);
+    close(fd);                          /* the blob goes with it */
+    free(ref);
+    free(got);
+    return ok;
+}
+
 int main(int argc, char **argv)
 {
     uint64_t mib = 64;
@@ -340,6 +419,7 @@ int main(int argc, char **argv)
     ok = venus_gate();
     ok &= cpu_touch(mib);
     ok &= reuse_zero();
+    ok &= syscall_copy();
     ok &= memcg(mib);
     ok &= churn_cost();
     return ok ? 0 : 1;

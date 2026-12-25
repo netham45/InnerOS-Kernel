@@ -8,7 +8,8 @@ struct dma_buf;
 
 /*
  * S2 (docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 3.11): a dma-buf that the virtio-gpu driver exported is the guest face of a host-3D blob: host memory, or guest pages the driver gave the
- * device (a Venus guest-page blob, virtgpu_gtt.c).  The core exports either from its blob table; the bridge uses this to send such a dma-buf to a Wayland server as that object.
+ * device (a Venus guest-page blob, virtgpu_gtt.c).  The bridge sends such a dma-buf to a Wayland server as that object.  Only host memory has a descriptor behind it for that:
+ * the core refuses (ENOENT) a blob that is guest pages, which reaches the screen through KMS or the guest's own compositor instead.
  *
  * True iff `buf` is a dma-buf exported by virtio-gpu for a HOST-3D blob (not a dumb / 2D / guest blob: those have no host object); *hw_res_handle = its virtio resource id (the
  * id of every virtio command, which is what the core's blob table is keyed by).  The caller holds a reference on `buf`.

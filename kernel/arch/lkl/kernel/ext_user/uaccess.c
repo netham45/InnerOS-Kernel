@@ -190,6 +190,22 @@ static bool lkl_ext_user_vma_allows(const struct vm_area_struct *vma,
 		       vma->vm_flags & (VM_READ | VM_WRITE | VM_EXEC);	/* x86: any accessible page is readable */
 }
 
+/*
+ * The page of guest RAM behind a present PTE, held for the copy; NULL for an invalid, window or host-physical PFN.  Also behind a driver's VM_PFNMAP mapping: GPU buffers
+ * are guest pages (drivers/gpu/drm/virtio/virtgpu_gtt.c), which the DRM shmem helper maps by PFN, and a system call reads and writes them like any memory of the program
+ * (a game reads its files straight into mapped Vulkan memory).  A page that nobody holds a reference on (part of an allocation that is not compound) cannot be held here.
+ */
+static struct page *lkl_ext_user_ram_page(pte_t pte)
+{
+	unsigned long pfn = pte_pfn(pte);
+	struct page *page;
+
+	if (!pfn_valid(pfn) || lkl_hostshm_pfn_window(pfn) || lkl_host_phys_pfn(pfn))
+		return NULL;
+	page = pte_page(pte);
+	return folio_try_get(page_folio(page)) ? page : NULL;
+}
+
 #ifdef CONFIG_LKL_SMP
 static pmd_t *lkl_ext_user_find_pmd(struct mm_struct *mm, unsigned long address)
 {
@@ -302,10 +318,11 @@ static bool lkl_ext_user_map_lockless(struct mm_struct *mm, unsigned long addres
 	if (!ptep)
 		return false;
 	pte = ptep_get(ptep);
-	if (!pte_present(pte) || !pte_read(pte) ||
-	    (write && !(pte_write(pte) && pte_dirty(pte))) ||
-	    !pfn_valid(pte_pfn(pte)) || lkl_hostshm_pfn_window(pte_pfn(pte)) ||
-	    lkl_host_phys_pfn(pte_pfn(pte))) {
+	page = NULL;
+	if (pte_present(pte) && pte_read(pte) &&
+	    (!write || (pte_write(pte) && pte_dirty(pte))))
+		page = lkl_ext_user_ram_page(pte);
+	if (!page) {
 		pte_unmap_unlock(ptep, ptl);
 		return false;
 	}
@@ -313,8 +330,6 @@ static bool lkl_ext_user_map_lockless(struct mm_struct *mm, unsigned long addres
 	 * pgtable-mmu-3level.h), so nothing is queued and no cached translation goes stale. */
 	if (!pte_young(pte))
 		WRITE_ONCE(*ptep, pte_mkyoung(pte));
-	page = pte_page(pte);
-	get_page(page);
 	lkl_ext_user_walk_unlock(mapped, ptep, ptl, true);
 	mapped->mm = mm;
 	mapped->page = page;
@@ -420,6 +435,9 @@ static struct page *lkl_ext_user_walk_page(struct mm_struct *mm,
 		    pfn_valid(pte_pfn(pte))) {
 			page = pte_page(pte);
 			get_page(page);
+		} else if (copy && !execute && (vma->vm_flags & VM_PFNMAP) &&
+			   (page = lkl_ext_user_ram_page(pte))) {
+			/* an ordinary page from here on */
 		} else if (copy && !execute && (vma->vm_flags & VM_PFNMAP) &&
 			   !(vma->vm_flags & VM_MIXEDMAP)) {
 			/* PTL protects the exact PFN until the non-sleeping pin is taken. */
