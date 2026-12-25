@@ -365,6 +365,7 @@ void virtio_gpu_driver_postclose(struct drm_device *dev, struct drm_file *file)
 
 	ida_free(&vgdev->ctx_id_ida, vfpriv->ctx_id - 1);
 	mutex_destroy(&vfpriv->context_lock);
+	virtio_gpu_gtt_postclose(vfpriv);
 	kfree(vfpriv);
 	file->driver_priv = NULL;
 }

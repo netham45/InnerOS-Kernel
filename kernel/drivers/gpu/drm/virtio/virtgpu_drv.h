@@ -351,6 +351,7 @@ struct virtio_gpu_fpriv {
 	uint32_t context_init;
 	bool context_created;
 	bool guest_vram;	/* asked GET_CAPS for a Venus capset that covers use_guest_vram: its HOST3D blobs get guest pages (virtgpu_gtt.c) */
+	struct vgtt_owner *gtt_owner;	/* a Venus context's: the process, for as long as what it was told holds (virtgpu_gtt.c) */
 	uint32_t num_rings;
 	uint64_t base_fence_ctx;
 	uint64_t exec_fence_ctx;	/* LKL: the dma-fence context of this file's fences without a ring (execbuffer, 3D transfers): virtio_gpu_file_fence_ctx (docs/PS5_FENCE_TIMELINES.md "Per-file render timelines") */
@@ -665,6 +666,7 @@ void virtio_gpu_gtt_fini(struct virtio_gpu_device *vgdev);
 void virtio_gpu_gtt_event(struct virtio_gpu_device *vgdev, u32 events);
 void virtio_gpu_gtt_caps_asked(struct virtio_gpu_fpriv *vfpriv, u32 cap_set_id, u32 size);
 bool virtio_gpu_gtt_venus_allowed(struct virtio_gpu_device *vgdev, struct virtio_gpu_fpriv *vfpriv);
+void virtio_gpu_gtt_postclose(struct virtio_gpu_fpriv *vfpriv);
 bool virtio_gpu_gtt_blob_wanted(struct virtio_gpu_device *vgdev, struct virtio_gpu_fpriv *vfpriv,
 				const struct virtio_gpu_object_params *params);
 int virtio_gpu_gtt_blob_create(struct virtio_gpu_device *vgdev, struct virtio_gpu_fpriv *vfpriv,

@@ -223,7 +223,7 @@ long vgtt_normal_spare(void)
 	return idle_spare_pages(max(get_nr_swap_pages(), 0L)) / (long)(SZ_2M >> PAGE_SHIFT);
 }
 
-u64 vgtt_idle(enum vgtt_class cls)
+u64 vgtt_idle(enum vgtt_class cls, bool told)
 {
 	struct zone *zone = idle_zone(ZONE_MOVABLE);
 	long swap = max(get_nr_swap_pages(), 0L), stolen, slab, low = 0;
@@ -239,8 +239,8 @@ u64 vgtt_idle(enum vgtt_class cls)
 
 	stolen = idle_events(PGSTEAL_ANON) - c.stolen;
 	m.file = vgtt_idle_cache(c.file_used[age - 1], global_node_page_state(NR_ACTIVE_FILE) + global_node_page_state(NR_INACTIVE_FILE));
-	m.anon = vgtt_idle_left(c.anon[age - 1], c.lru, idle_lru_anon(), stolen);
-	m.owed = c.owed + max(stolen - c.anon[0], 0L);
+	m.anon = told ? idle_lru_anon() : vgtt_idle_left(c.anon[age - 1], c.lru, idle_lru_anon(), stolen);
+	m.owed = told ? 0 : c.owed + max(stolen - c.anon[0], 0L);
 	m.free = global_zone_page_state(NR_FREE_PAGES);
 	m.reserve = totalreserve_pages;
 	for_each_zone(z)

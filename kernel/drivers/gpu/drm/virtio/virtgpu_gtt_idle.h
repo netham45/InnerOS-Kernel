@@ -107,8 +107,11 @@ static inline long vgtt_spare_pages(long free, long file, long anon, long swap, 
 }
 
 #ifdef __KERNEL__
-/* Bytes a buffer of @cls may take now, without the driver's ready blocks and without what was promised to others.  Never sleeps; reads counters only. */
-u64 vgtt_idle(enum vgtt_class cls);
+/*
+ * Bytes a buffer of @cls may take now, without the driver's ready blocks and without what was promised to others.  @told: its program was told that it can have them
+ * and others grew since: whatever can be swapped out counts, used lately or not.  Never sleeps; reads counters only.
+ */
+u64 vgtt_idle(enum vgtt_class cls, bool told);
 /* 2 MiB blocks buffers may still take from the normal zone; 0 or less: none. */
 long vgtt_normal_spare(void);
 /* The looks at the sample; until the first two are over nothing in use counts as idle. */
