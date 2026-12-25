@@ -739,6 +739,9 @@ int lkl_external_task_clone(struct lkl_external_task *parent, u64 flags,
 		ret = -ENOMEM;
 		goto out;
 	}
+	ret = lkl_task_stack_get(&handle->stack);
+	if (ret)
+		goto out_free_handle;
 	if (flags & CLONE_VM) {
 		domain = parent->futex_domain;
 		refcount_inc(&domain->references);
@@ -814,6 +817,7 @@ out_free_domain:
 	if (refcount_dec_and_test(&domain->references))
 		kfree(domain);
 out_free_handle:
+	lkl_task_stack_put(handle->stack);
 	kfree(handle);
 out:
 	lkl_cpu_put();

@@ -165,7 +165,7 @@ extern unsigned long lkl_vmalloc_start;		/* bootmem.c: memory_end + 8 MiB unless
 /*
  * Hosted kernel aliases (vmalloc, init_mm) must fit in the KVA that the
  * target's host_mem reserves (CONFIG_LKL_VMALLOC_WINDOW_MB: 4 GiB on FreeBSD,
- * 256 MiB on the PS5).
+ * 576 MiB on the PS5: 2,500 task stacks and 256 MiB for the rest).
  */
 #define LKL_VMALLOC_WINDOW	((unsigned long)CONFIG_LKL_VMALLOC_WINDOW_MB << 20)
 #define VMALLOC_END	(VMALLOC_START + LKL_VMALLOC_WINDOW)

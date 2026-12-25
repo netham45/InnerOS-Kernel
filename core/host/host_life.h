@@ -10,7 +10,7 @@
  *
  * lkl_host_life_line: one self-contained body (no prefix, no newline) that the trail prints as `ps5: trail <body>` (11 + body + newline <= 199 characters):
  *   host thr=<live>/<created>/<failed> stk=<live>/<created> tmr=<live>/<created>/<failed> sem=<live>/<created> mtx=<live>/<created> tls=<live>/<created> mem=<live>/<created> thr_retry=<n> sp=<hit>/<miss> rs=<hit>/<miss>
- *     sp = lease-side thread_create calls served by a parked spare kthread / launched the slow way (host_thread.c), rs = lease-side semaphore / mutex allocations served by the reserve / by malloc(M_WAITOK) (host_obj.c)
+ *     sp = lease-side thread_create_on calls served by a parked spare kthread / launched the slow way (host_thread.c), rs = lease-side semaphore / mutex allocations served by the reserve / by malloc(M_WAITOK) (host_obj.c)
  */
 #ifndef LKL_HOST_LIFE_H
 #define LKL_HOST_LIFE_H

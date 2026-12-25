@@ -140,9 +140,9 @@ def main():
     config = args.config.read_text().splitlines()
     flags = args.flags.read_text()
     is_ps5 = contract['LKL_TARGET_BLOB_ALIGN'][0] == 4096
-    # LKL_TARGET_VMALLOC_RESERVE (core/include/lkl_target.h, both targets) is the 256 MiB window of the console's kernel fragment (config/lkl-ps5.config).
-    if 'CONFIG_LKL_VMALLOC_WINDOW_MB=256' not in config:
-        raise SystemExit('kernel/blob mismatch: the blob needs CONFIG_LKL_VMALLOC_WINDOW_MB=256 in the kernel build; build the kernel with CORE_PS5_KERNEL=1')
+    # LKL_TARGET_VMALLOC_RESERVE (core/include/lkl_target.h, both targets) is the 576 MiB window of the console's kernel fragment (config/lkl-ps5.config).
+    if 'CONFIG_LKL_VMALLOC_WINDOW_MB=576' not in config:
+        raise SystemExit('kernel/blob mismatch: the blob needs CONFIG_LKL_VMALLOC_WINDOW_MB=576 in the kernel build; build the kernel with CORE_PS5_KERNEL=1')
     # The 2 MiB leaf capability (-DLKL_PS5_MAP2M=1, make CORE_THP=1) and the guest THP kernel (CONFIG_LKL_EXT_USER_THP=y) go together: an old kernel rejects the core's granule word, a THP kernel needs the leaf.
     thp_kernel = 'CONFIG_LKL_EXT_USER_THP=y' in config
     thp_core = '-DLKL_PS5_MAP2M=1' in flags

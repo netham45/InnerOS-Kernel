@@ -474,22 +474,25 @@ test_misc(void)
 
 /* ---- task stacks -------------------------------------------------------------- */
 
+static u32 st_given;
+static void st_stack_put(struct lkl_task_stack *s) { (void)s; H_ADD(&st_given, 1); }
+
 static void
 test_task_stack(void)
 {
-    struct lkl_host_stack a;
+    struct lkl_task_stack a = { 0, LKL_TASK_STACK_SIZE, st_stack_put, NULL };
     unsigned long total = 0, hw;
-    unsigned char *p;
-    unsigned long i;
+    lkl_thread_t t;
 
-    CHECK(lkl_host_stack_alloc(&a) == 0);
-    if (a.priv == NULL)
+    a.base = (unsigned long)OPS->mem_alloc(a.size);  /* Linux is not up: what it would allocate */
+    CHECK(a.base != 0);
+    if (a.base == 0)
         return;
-    CHECK(a.size == (u64)LKL_HOST_TASK_STACK_PAGES * 4096 && (a.base & 4095) == 0);
-    p = (unsigned char *)(unsigned long)a.base;
-    for (i = 0; i < a.size; i += 4096)               /* every page is mapped and writable */
-        p[i] = 0xA5;                                 /* same value as the paint: touches without changing it */
-    memset_pattern_top(p, a.size);
+    H_STORE(&st_given, 0);
+    lkl_host_stack_take(&a);
+    CHECK(host_stack_busy());
+    lkl_host_stack_paint((void *)a.base, a.size);
+    memset_pattern_top((unsigned char *)a.base, a.size);
     lkl_host_stack_note(&a);
     hw = lkl_host_task_stack_high_water(&total);
 #ifndef LKL_HOST_TEST
@@ -498,7 +501,17 @@ test_task_stack(void)
     (void)hw;
 #endif
     lkl_host_stack_free(&a);
-    CHECK(a.priv == NULL);
+    CHECK(H_LOAD(&st_given) == 1 && !host_stack_busy());
+
+    t = OPS->thread_create_on(t_self, &tc, &a);
+    CHECK(t != 0);
+    CHECK(OPS->thread_join(t) == 0);
+#ifndef LKL_HOST_TEST
+    CHECK(tc.stack_ok && st_kstack_bytes == a.size);
+#endif
+    CHECK(H_LOAD(&st_given) == 2 && !host_stack_busy());
+    wait_idle();
+    OPS->mem_free((void *)a.base);
 }
 
 /* ---- DEAD -------------------------------------------------------------------- */

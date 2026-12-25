@@ -704,7 +704,7 @@ static void *watchdog_fn(void *unused)
 
 int main(void)
 {
-    struct lkl_host_cfg cfg = { 0, 0, 0, 0 };
+    struct lkl_host_cfg cfg = { 0, 0, 0 };
     pthread_t wd;
     int rc;
 

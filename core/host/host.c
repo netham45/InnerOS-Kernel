@@ -555,7 +555,6 @@ lkl_host_init(const struct lkl_kimports *ki, const struct lkl_kabi *kabi,
     }
     host_cfg.kthread_pages = cfg != NULL ? cfg->kthread_pages : 0;
     host_cfg.flags = cfg != NULL ? cfg->flags : 0;
-    host_cfg.task_stack_pages = cfg != NULL ? cfg->task_stack_pages : 0;
     host_cfg.one_cpu_plus1 = cfg != NULL ? cfg->one_cpu_plus1 : 0;
 #ifndef LKL_HOST_TEST
     host_pc_curthread_off = kabi->pcpu_pc_curthread;
@@ -572,12 +571,9 @@ lkl_host_init(const struct lkl_kimports *ki, const struct lkl_kabi *kabi,
     err = host_irq_init();
     if (err != 0)
         goto out_wait;
-    err = host_stack_init();
-    if (err != 0)
-        goto out_wait;
+    host_stack_init();
     err = host_thread_init();
     if (err != 0) {
-        host_stack_fini();
         if (err == LKL_EBUSY) {
             host_pinned = 1;                    /* the launched anchor has not run yet: keep the layer it will exit through */
             return err;
@@ -608,7 +604,6 @@ lkl_host_fini(void)
     err = host_thread_fini();
     if (err != 0)
         return err;
-    host_stack_fini();
     host_obj_reclaim();                 /* objects LKL abandoned (DEAD): free what is still registered */
     host_irq_fini();
     host_dead_fini();

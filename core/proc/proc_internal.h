@@ -94,11 +94,10 @@ struct lkl_endpoint {
     lkl_u32 spawn_failed;               /* spawn_fail ran (fork1 never succeeded): no child exists and the creator owns pr.  Lives in the endpoint, which the creator still references: pr may already be reaped and freed once a child existed */
     int     action;                     /* lifecycle action committed at start */
     int     is_thread;                  /* NEW_THREAD: joins an existing process */
-    int     stack_valid;
     char    comm[20];
     struct lkl_vec_regs regs;           /* start registers */
     struct lkl_ktask kt;                /* td->td_emuldata */
-    struct lkl_host_stack stack;
+    struct lkl_task_stack *stack;       /* kt's, Linux's memory; NULL once given back */
     void   *done;                       /* host sem: creator sleeps until started/failed */
 };
 

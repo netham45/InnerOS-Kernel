@@ -169,7 +169,7 @@ static void *hammer(void *arg)           /* an LKL kthread / Linux task still wr
 
 int main(void)
 {
-    struct lkl_host_cfg cfg = { 0, 0, 0, 0 };
+    struct lkl_host_cfg cfg = { 0, 0, 0 };
     struct lkl_console_stats st;
     char buf[70000], big[65536 + 100];
     unsigned out = 0, i;

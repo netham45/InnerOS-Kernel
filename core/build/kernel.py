@@ -237,7 +237,7 @@ def main():
         if args.host_mode == 'kernel':
             required += '\nCONFIG_FTRACE_SYSCALLS=y\nCONFIG_STACKTRACE=y\nCONFIG_ARCH_STACKWALK=y\n'
         if args.ps5_kernel:
-            required += '\nCONFIG_LKL_VMALLOC_WINDOW_MB=256\nCONFIG_LKL_EXT_USER_STATS=y\nCONFIG_LKL_PS5_SCANOUT_CONTIG=y\nCONFIG_INPUT_JOYDEV=y\n'      # the PS5 guest's gamepad needs a /dev/input/js* node (Chromium/CEF, Firefox, GLFW enumerate joydev)
+            required += '\nCONFIG_LKL_VMALLOC_WINDOW_MB=576\nCONFIG_LKL_EXT_USER_STATS=y\nCONFIG_LKL_PS5_SCANOUT_CONTIG=y\nCONFIG_INPUT_JOYDEV=y\n'      # the PS5 guest's gamepad needs a /dev/input/js* node (Chromium/CEF, Firefox, GLFW enumerate joydev)
         if args.thp:
             required += '\nCONFIG_LKL_EXT_USER_THP=y\nCONFIG_TRANSPARENT_HUGEPAGE=y\n'
         if args.smp:

@@ -34,6 +34,7 @@ M = [
      "        for (;;) {\n            host_rec_for_each(reap_one, (void *)0);\n            lkl_host_stats(&hs);\n            if (hs.nkthread <= lkl_host_irq_pump_count()) /* the IRQ pumps remain until host_thread_fini */\n                break;\n            if (!teardown_left(start_ns, timeout_ms)) {\n                TEARDOWN_BUSY(\"kthreads\", hs.nkthread, hs.nparked);\n                lkl_host_spare_stop();\n"),
     (STK, HOSTOPS, "abandon does not release the accounting (host_fini still refuses)", "    H_STORE(&abandoned, 1);\n    return n;", "    (void)abandoned;\n    return n;"),
     (STK, HOSTOPS, "abandon flag survives the next init (clean accounting lost)", "    H_STORE(&abandoned, 0);\n    H_STORE(&hw_task_max, 0);", "    H_STORE(&hw_task_max, 0);"),
+    (STK, HOSTOPS, "the guest's RAM is released under a kernel thread's stack", "    return H_LOAD(&nkthread) != 0 || host_stack_live() != 0;", "    return host_stack_live() != 0;"),
 ]
 
 

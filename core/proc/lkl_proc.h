@@ -11,7 +11,7 @@
  *   creator thread (BOOT / SPAWN controller, later an endpoint)      lkl-spawn kthread           child process
  *   ------------------------------------------------------------      ------------------          ------------------------------
  *   task = Linux task (exec done), regs = start registers
- *   lkl_host_stack_alloc, enqueue request, sleep on ep->done  ---->   fork1(RFPROC|RFCFDG|RFSTOPPED)
+ *   take the stack, enqueue request, sleep on ep->done  ---->   fork1(RFPROC|RFCFDG|RFSTOPPED)
  *                                                                      p_sysent = linux64 vec
  *                                                                      td_emuldata/p_emuldata
  *                                                                      cpu_fork_kthread_handler(start)

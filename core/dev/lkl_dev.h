@@ -45,7 +45,7 @@ extern char lkl_dev_virtio_devs[LKL_DEV_VIRTIO_DEVS_SIZE];
 int  lkl_dev_init(const struct lkl_kimports *ki, const struct lkl_kabi *kabi,
                   struct lkl_host_operations *ops);
 
-/* How the device models create their worker threads (default: host_operations.thread_create).  The core passes lkl_host_device_thread_create, so the workers keep native kernel stacks.
+/* How the device models create their worker threads (default: host_operations.thread_create).  The core passes lkl_host_device_thread_create: native kernel stacks.
  * A setter and not a second ops table: lkl_dev_init() installs ioremap, iomem_access, virtio_devices and pci_ops INTO the table Linux runs on. */
 void lkl_dev_set_worker_create(lkl_thread_t (*create)(void (*f)(void *), void *arg));
 

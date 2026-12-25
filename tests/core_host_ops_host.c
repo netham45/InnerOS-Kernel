@@ -978,7 +978,7 @@ static void cpu_hook_body(void *p) { (void)p; if (__atomic_load_n(&cpu_hook_n, _
 
 static void test_cpu_hook(void)
 {
-    struct lkl_host_cfg off = { 0, 0, 0, 0 };
+    struct lkl_host_cfg off = { 0, 0, 0 };
     lkl_thread_t t[3];
     int i, j;
 
@@ -1010,7 +1010,7 @@ static unsigned int pri_apply_calls;
 static unsigned int pri_apply_fake(void *td, lkl_u32 tid, lkl_s32 pid, struct lkl_host_priority *p) { (void)td; (void)tid; (void)pid; (void)p; pri_apply_calls++; return 1; }
 static void test_pri_remote(void)
 {
-    struct lkl_host_cfg off = { 0, 0, 0, 0 };
+    struct lkl_host_cfg off = { 0, 0, 0 };
     struct lkl_kimports with_apply = ki;
 
     CHECK(lkl_host_pri_apply == NULL && lkl_host_pri_remote == 0);
@@ -1038,7 +1038,7 @@ static int spin_wait_unsafe(void) { return 0; }
 static int spin_wait_safe(void) { return 1; }
 static void test_spin_wait_sleeps(void)
 {
-    struct lkl_host_cfg off = { 0, 0, 0, 0 };
+    struct lkl_host_cfg off = { 0, 0, 0 };
     struct lkl_kimports with_safe = ki;
     struct timespec a, b;
     unsigned long long cycles;
@@ -1073,7 +1073,7 @@ static unsigned long press_cap(unsigned int free_pages, unsigned int cached, uns
 }
 static void test_dirty_cap(void)
 {
-    struct lkl_host_cfg off = { 0, 0, 0, 0 };
+    struct lkl_host_cfg off = { 0, 0, 0 };
     const unsigned long mib = 1ul << 20;
 
     CHECK(lkl_host_init(&ki, &kabi, &off) == 0);
@@ -1091,7 +1091,31 @@ static void test_dirty_cap(void)
     CHECK(lkl_host_fini() == 0);
 }
 
-/* Spare kthreads and the host-object reserve (host_thread.c / host_obj.c): thread_create and sem/mutex alloc are called by Linux with the CPU lease held and must not wait for the host's
+/* A stack as Linux hands one over (kernel/arch/lkl/kernel/task_stack.c), with the unmapped page below it. */
+struct test_stack {
+    struct lkl_task_stack s;
+    int given;                          /* put() calls */
+};
+static void test_stack_put(struct lkl_task_stack *s) { __atomic_add_fetch(&((struct test_stack *)s)->given, 1, __ATOMIC_SEQ_CST); }
+static struct test_stack *test_stack_new(void)
+{
+    struct test_stack *t = calloc(1, sizeof(*t));
+    unsigned char *p = mmap(NULL, 4096 + LKL_TASK_STACK_SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    if (t == NULL || p == MAP_FAILED || mprotect(p + 4096, LKL_TASK_STACK_SIZE, PROT_READ | PROT_WRITE) != 0)
+        abort();
+    t->s.base = (unsigned long)p + 4096;
+    t->s.size = LKL_TASK_STACK_SIZE;
+    t->s.put = test_stack_put;
+    return t;
+}
+static void test_stack_drop(struct test_stack *t)
+{
+    munmap((void *)(t->s.base - 4096), 4096 + LKL_TASK_STACK_SIZE);
+    free(t);
+}
+
+/* Spare kthreads and the host-object reserve (host_thread.c / host_obj.c): thread_create_on and sem/mutex alloc are called by Linux with the CPU lease held and must not wait for the host's
  * allocator.  The pool is off in every other test (host_test_spare_target / host_test_obj_reserve are 0) so their thread counts stay exact; here it keeps 4 parked kthreads. */
 extern lkl_u32 host_test_spare_target, host_test_obj_reserve;
 void host_spare_stats(lkl_u64 *hits, lkl_u64 *misses);
@@ -1114,12 +1138,15 @@ static int pred_spare_ran(void *p) { return __atomic_load_n(&spare_ran, __ATOMIC
 static int pred_nkthread_4_to_6(void *p) { struct lkl_host_stats st; (void)p; lkl_host_stats(&st); return st.nkthread >= 4 && st.nkthread <= 6; }
 static void test_spare_pool(void)
 {
-    struct lkl_host_cfg off = { 0, 0, 0, 0 };
+    struct lkl_host_cfg off = { 0, 0, 0 };
+    struct test_stack *stk[16];
     lkl_thread_t t[16];
     struct lkl_sem *sems[40];
     lkl_u64 h0, m0, h1, m1, rh0, rm0, rh1, rm1;
     int i, tries;
 
+    for (i = 0; i < 16; i++)
+        stk[i] = test_stack_new();
     spare_ran = 0;
     spare_hold = 0;
     host_test_spare_target = 4;
@@ -1129,7 +1156,7 @@ static void test_spare_pool(void)
     host_spare_stats(&h0, &m0);
 
     /* three creations are answered by parked spares: the handle is the thread's own pointer, the body runs, join works, and the pool refills */
-    for (i = 0; i < 3; i++) { t[i] = ops->thread_create(spare_body, (void *)(long)i); CHECK(t[i] != 0); }
+    for (i = 0; i < 3; i++) { t[i] = ops->thread_create_on(spare_body, (void *)(long)i, &stk[i]->s); CHECK(t[i] != 0); }
     host_spare_stats(&h1, &m1);
     CHECK(h1 - h0 == 3 && m1 == m0);
     for (i = 0; i < 3; i++) CHECK(ops->thread_join(t[i]) == 0);
@@ -1139,7 +1166,7 @@ static void test_spare_pool(void)
 
     /* a burst beyond the parked spares: the surplus is launched the old way, everything runs and joins, handles are unique */
     spare_hold = 1;
-    for (i = 0; i < 12; i++) { t[i] = ops->thread_create(spare_body, (void *)(long)(3 + i)); CHECK(t[i] != 0); }
+    for (i = 0; i < 12; i++) { t[i] = ops->thread_create_on(spare_body, (void *)(long)(3 + i), &stk[3 + i]->s); CHECK(t[i] != 0); }
     for (i = 0; i < 12; i++) { int j; for (j = 0; j < i; j++) CHECK(t[i] != t[j]); }
     CHECK(wait_for(pred_spare_ran, (void *)15, 5000));
     __atomic_store_n(&spare_hold, 0, __ATOMIC_SEQ_CST);
@@ -1173,12 +1200,16 @@ static void test_spare_pool(void)
     /* the teardown's kthread wait (nkthread <= the IRQ pumps) runs before lkl_host_fini: the stop alone must make the refill thread and every parked spare leave, with the core not DEAD */
     lkl_host_spare_stop();
     CHECK(wait_for(pred_nkthread_n, (void *)1, 5000));          /* only the anchor (the one IRQ pump) is left */
-    t[0] = ops->thread_create(spare_body, (void *)0);            /* creation still works, the slow way */
+    t[0] = ops->thread_create_on(spare_body, (void *)0, &stk[15]->s);    /* creation still works, the slow way */
     CHECK(t[0] != 0);
     CHECK(ops->thread_join(t[0]) == 0);
     CHECK(wait_for(pred_nkthread_n, (void *)1, 5000));
     CHECK(lkl_host_fini() == 0);
     CHECK(host_nkthread() == 0);
+    for (i = 0; i < 16; i++) {
+        CHECK(stk[i]->given == 1);
+        test_stack_drop(stk[i]);
+    }
     host_test_spare_target = 0;
     host_test_obj_reserve = 0;
 }
@@ -1190,7 +1221,7 @@ static int pred_nkthread_0(void *p) { (void)p; return host_nkthread() == 0; }
 
 static void test_one_host_cpu(void)
 {
-    struct lkl_host_cfg off = { 0, 0, 0, 0 }, on = { 0, 0, 0, 3 }, bad = { 0, 0, 0, 5 };   /* on: host CPU 2; bad: CPU 4 of a 4-CPU machine */
+    struct lkl_host_cfg off = { 0, 0, 0 }, on = { 0, 0, 3 }, bad = { 0, 0, 5 };   /* on: host CPU 2; bad: CPU 4 of a 4-CPU machine */
     struct lkl_kimports noimp = ki;
     lkl_thread_t t[3];
     int i, j;
@@ -1266,7 +1297,7 @@ extern unsigned host_test_rec_reuse_leak(void);
 static void nothing_body(void *p) { (void)p; }
 static void test_dead_does_not_survive_reinit(void)
 {
-    struct lkl_host_cfg off = { 0, 0, 0, 0 };
+    struct lkl_host_cfg off = { 0, 0, 0 };
     lkl_thread_t t;
 
     CHECK(lkl_host_init(&ki, &kabi, &off) == 0);
@@ -2676,6 +2707,7 @@ static void test_create_dead_late_start(void)
 extern unsigned host_test_create_bound_ms;
 static void test_create_bound_cancel(void)
 {
+    struct test_stack *stk = test_stack_new();
     long m0 = __atomic_load_n(&mock_malloc_live, __ATOMIC_SEQ_CST);
     lkl_thread_t t;
     long long t0;
@@ -2684,14 +2716,17 @@ static void test_create_bound_cancel(void)
     host_test_create_bound_ms = 300;
     __atomic_store_n(&mock_hold_threads, 1, __ATOMIC_SEQ_CST);
     t0 = now_ns();
-    t = ops->thread_create(late_body, NULL);
+    t = ops->thread_create_on(late_body, NULL, &stk->s);
     CHECK(t == 0);                                          /* the bound expired: failure */
     CHECK(now_ns() - t0 >= 250 * 1000000ll);
+    CHECK(stk->given == 0 && lkl_host_mem_release() == LKL_EBUSY);  /* the late thread still has its stack */
     __atomic_store_n(&mock_hold_threads, 0, __ATOMIC_SEQ_CST);   /* now the thread starts, late */
     CHECK(wait_for(pred_nkthread_1, NULL, 3000));           /* it left ... */
     sleep_ms(50);
     CHECK(__atomic_load_n(&late_ran, __ATOMIC_SEQ_CST) == 0);    /* ... without running fn */
     CHECK(__atomic_load_n(&mock_malloc_live, __ATOMIC_SEQ_CST) == m0);   /* the launch record was freed exactly once */
+    CHECK(__atomic_load_n(&stk->given, __ATOMIC_SEQ_CST) == 1);
+    test_stack_drop(stk);
     /* a thread that starts within the bound is not cancelled */
     host_test_create_bound_ms = 5000;
     __atomic_store_n(&mock_hold_threads, 1, __ATOMIC_SEQ_CST);
@@ -2763,264 +2798,195 @@ static void test_dead_parked_last(void)
 
 
 /* --- task stacks --- */
-/* Is the byte at p mapped and readable?  Probed without a fault: the kernel copies it into a pipe and reports EFAULT for an unmapped or PROT_NONE address.
- * (A SIGSEGV handler that siglongjmp()s out leaves ThreadSanitizer believing the thread is still inside a signal handler, which made it flag every later
- * malloc as signal-unsafe.) */
-static int readable(const volatile unsigned char *p)
-{
-    static int fds[2] = { -1, -1 };
-    char sink[4];
-    ssize_t n;
-
-    if (fds[0] < 0 && pipe(fds) != 0)
-        return -1;
-    n = write(fds[1], (const void *)p, 1);
-    if (n == 1) {
-        (void)!read(fds[0], sink, 1);
-        return 1;
-    }
-    return 0;
-}
-
 #if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
-/* Task stacks from donated RAM (host_stack.c): 900 guest threads take no page from the page allocator, every slot has its guard, a full arena and a partly mapped one fall back to the allocator, and the
- * window is unmapped before the donation would go back. */
-void host_stack_arena_init(unsigned long long keep);
-int host_stack_arena_release(void);
-extern unsigned long long stub_stack_pa, stub_stack_bytes, stub_stack_mapped, stub_stack_fail_after;
+/* A donated guest: the disk's and the GPU's buffers come from the memory behind its RAM, nothing else does, and they go before the donation goes back. */
+extern unsigned long long stub_spare_pa, stub_spare_bytes, stub_spare_mapped;
 extern int stub_donated;
-
-/* A kernel thread of Linux runs its function on a window stack: thread_stack() names it, the native stack is small, the window cannot be released under it, and the slot comes back.  A device
- * worker stays on its native stack. */
-static struct { unsigned long base, size, sp; unsigned in, go; } win_probe;
-static void win_thread(void *unused)
+static void test_spare_buffers(void)
 {
-    (void)unused;
-    win_probe.base = (unsigned long)ops->thread_stack(&win_probe.size);
-    win_probe.sp = (unsigned long)__builtin_frame_address(0);       /* not a local's address: ASan may move locals off the stack */
-    __atomic_store_n(&win_probe.in, 1, __ATOMIC_SEQ_CST);
-    while (!__atomic_load_n(&win_probe.go, __ATOMIC_SEQ_CST))
-        sleep_ms(1);
-    ops->thread_exit();                                 /* unwinds from the window back to the native stack */
-}
+    struct lkl_host_cfg cfg = { 0, 0, 0 };
+    unsigned long long bufs = 0;
+    unsigned char *p;
+    int roomy;
 
-static void test_stack_arena(void)
-{
-    enum { SLOTS = 900 };
-    struct lkl_host_cfg cfg = { 0, 0, 32, 0 };          /* 128 KiB stacks, as on the console */
-    static struct lkl_host_stack s[SLOTS], extra;
-    const unsigned long size = 32ul * 4096;
-    long calls0, kva0;
-    int i, ok = 1;
-
-    CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
-    stub_stack_pa = 1ull << 32;
-    stub_stack_bytes = SLOTS * (unsigned long long)size + 4096 + 3 * (unsigned long long)size;   /* a tail smaller than a stack is left unused; the last 3 stacks' worth is kept for the caller */
-    host_stack_arena_init(3 * (unsigned long long)size);
-    CHECK(stub_stack_mapped == SLOTS * (unsigned long long)size);
-    calls0 = page_block_calls;
-    kva0 = kva_live;
-    for (i = 0; i < SLOTS; i++)
-        ok &= lkl_host_stack_alloc(&s[i]) == 0 && s[i].size == size && (s[i].base & (LKL_TARGET_PMAP_GRANULE - 1)) == 0 && (i == 0 || s[i].base != s[i - 1].base);
-    CHECK(ok);
-    CHECK(page_block_calls == calls0 && kva_live == kva0);
-    lkl_host_stack_free(&s[SLOTS - 1]);                 /* one slot free for a kernel thread */
-    for (i = 0; i < 2; i++) {
-        const int device = i;
-        lkl_thread_t t;
-
-        memset(&win_probe, 0, sizeof(win_probe));
-        t = device ? lkl_host_device_thread_create(win_thread, NULL) : ops->thread_create(win_thread, NULL);
-        CHECK(t != 0);
-        while (!__atomic_load_n(&win_probe.in, __ATOMIC_SEQ_CST))
-            sleep_ms(1);
-        if (device) {
-            CHECK(mock_kthread_pages == LKL_HOST_KTHREAD_PAGES && win_probe.base != s[SLOTS - 1].base);
-        } else {
-            CHECK(mock_kthread_pages == (int)LKL_HOST_NATIVE_PAGES && win_probe.size == size);
-            CHECK(win_probe.sp > win_probe.base && win_probe.sp < win_probe.base + win_probe.size);
-            CHECK(lkl_host_stack_alloc(&extra) == 0 && extra.base != win_probe.base);
-            lkl_host_stack_free(&extra);
-        }
-        __atomic_store_n(&win_probe.go, 1, __ATOMIC_SEQ_CST);
-        CHECK(ops->thread_join(t) == 0);
-    }
-    CHECK(lkl_host_stack_alloc(&s[SLOTS - 1]) == 0);     /* the thread's slot came back */
-    for (i = 0; i < SLOTS; i++) {
-        unsigned char *p = (unsigned char *)(uintptr_t)s[i].base;
-
-        ok &= readable(p - 1) == 0 && readable(p) == 1 && readable(p + size - 1) == 1;
-        p[0] = (unsigned char)i;
-        p[size - 1] = (unsigned char)i;
-    }
-    CHECK(ok);
-    CHECK(lkl_host_stack_alloc(&extra) == 0 && page_block_calls > calls0);       /* full: the page allocator, as before */
-    CHECK(host_stack_arena_release() == LKL_EBUSY);
-    lkl_host_stack_free(&extra);
-    {
-        const unsigned long long base = s[7].base;
-
-        lkl_host_stack_free(&s[7]);
-        CHECK(lkl_host_stack_alloc(&s[7]) == 0 && s[7].base == base);             /* a freed slot is handed out again, before the pooled allocator stack */
-    }
-    for (i = 0; i < SLOTS; i++)
-        lkl_host_stack_free(&s[i]);
-    CHECK(host_stack_arena_release() == 0 && stub_stack_mapped == 0);
-    stub_stack_fail_after = 3 * (unsigned long long)size;                          /* the fourth slot cannot be mapped: three slots */
-    host_stack_arena_init(0);
-    CHECK(stub_stack_mapped == 3 * (unsigned long long)size);
-    calls0 = page_block_calls;
-    for (i = 0; i < 5; i++)
-        CHECK(lkl_host_stack_alloc(&s[i]) == 0);
-    CHECK(page_block_calls > calls0);                                              /* the fourth came from the kept allocator stack or the allocator */
-    for (i = 0; i < 5; i++)
-        lkl_host_stack_free(&s[i]);
-    CHECK(lkl_host_fini() == 0);
-    CHECK(blocks_live == 0 && kva_live == 0 && pages_live == 0 && stub_stack_mapped == 0);
-    stub_stack_fail_after = ~0ull;
-
-    /* A donated guest: its frame table moves out of the heap into the tail of the spare, the stacks take what is left in front of it, and the release unmaps both. */
-    CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
     stub_donated = 1;
-    stub_stack_bytes = 2 * (unsigned long long)size;                               /* the table of 64 MiB (16384 frames, 256 KiB) leaves no whole stack in front of 2 slots' worth ... */
-    ops->shmem_init(64ul << 20);
-    CHECK(lkl_ram_nframes == 16384 && lkl_ram_frame != NULL);
-    CHECK(stub_stack_mapped == 256ull << 10);                                      /* ... the table alone */
-    CHECK(lkl_ram_frame[16383].pa == 16383ull * 4096 && lkl_ram_frame[1].pa == 4096);
-    lkl_host_mem_release();
-    CHECK(kva_live == 0 && stub_stack_mapped == 0 && lkl_ram_frame == NULL);
-    CHECK(lkl_host_fini() == 0);
+    stub_spare_pa = 1ull << 32;
+    for (roomy = 0; roomy < 2; roomy++) {
+        CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
+        stub_spare_bytes = roomy ? 256ull << 20 : 1ull << 20;
+        ops->shmem_init(64ul << 20);
+        CHECK(lkl_ram_nframes == 16384);
+        p = lkl_host_devbuf_alloc(4096);
+        if (roomy) {
+            bufs = stub_spare_mapped;
+            CHECK(bufs > LKL_HOST_GPU_XFER_BYTES && bufs < 128ull << 20);
+            CHECK(p != NULL && lkl_host_devbuf_owns(p) && lkl_host_gpu_xferbuf() != NULL);
+            p[0] = p[4095] = 1;
+        } else {
+            CHECK(stub_spare_mapped == 0 && p == NULL);
+        }
+        lkl_host_mem_release();
+        CHECK(kva_live == 0 && stub_spare_mapped == 0 && lkl_ram_frame == NULL);
+        CHECK(lkl_host_fini() == 0);
+    }
     stub_donated = 0;
-    stub_stack_bytes = 0;
+    stub_spare_bytes = 0;
 }
 #endif
 
+/* A kernel thread of Linux runs its function on the stack Linux gave it, launched for it or parked before: thread_stack() names it, the native stack is small, the guest's RAM cannot go while it
+ * is in use, and it goes back exactly once, before a join returns, also when DEAD ends the thread.  A thread of the core stays on its native stack. */
+struct on_stack {
+    unsigned long base, size, sp;
+    unsigned in, go;
+    struct lkl_sem *forever;
+};
+static void on_stack_body(void *arg)
+{
+    struct on_stack *c = arg;
+
+    c->base = (unsigned long)ops->thread_stack(&c->size);
+    c->sp = (unsigned long)__builtin_frame_address(0);              /* not a local's address: ASan may move locals off the stack */
+    __atomic_store_n(&c->in, 1, __ATOMIC_SEQ_CST);
+    if (c->forever != NULL)
+        ops->sem_down(c->forever);
+    while (!__atomic_load_n(&c->go, __ATOMIC_SEQ_CST))
+        sleep_ms(1);
+    ops->thread_exit();                                 /* unwinds from this stack back to the native one */
+}
+static int pred_on_stack_in(void *p) { return __atomic_load_n(&((struct on_stack *)p)->in, __ATOMIC_SEQ_CST); }
+
+static void test_thread_on_stack(void)
+{
+#ifdef __SANITIZE_THREAD__
+    enum { DEAD_N = 8, BATCH = 100, ROUNDS = 2 };       /* ThreadSanitizer keeps memory for every thread that ever ran */
+#else
+    enum { DEAD_N = 8, BATCH = 100, ROUNDS = 25 };      /* 2,500 threads */
+#endif
+    struct lkl_host_cfg cfg = { 0, 0, 0 };
+    struct test_stack *stk[BATCH];
+    static struct on_stack c[BATCH];
+    lkl_thread_t t[BATCH];
+    unsigned spares;
+    int i, round, ok = 1;
+
+    for (i = 0; i < BATCH; i++)
+        stk[i] = test_stack_new();
+    for (spares = 0; spares <= 4; spares += 4) {
+        host_test_spare_target = spares;
+        CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
+        if (spares)
+            CHECK(wait_for(pred_nkthread_n, (void *)6, 5000));
+        stk[0]->given = 0;
+        memset(c, 0, sizeof(c));
+        t[0] = ops->thread_create_on(on_stack_body, &c[0], &stk[0]->s);
+        CHECK(t[0] != 0 && wait_for(pred_on_stack_in, &c[0], 3000));
+        CHECK(c[0].base == stk[0]->s.base && c[0].size == LKL_TASK_STACK_SIZE);
+        CHECK(c[0].sp > c[0].base && c[0].sp < c[0].base + c[0].size);
+        if (!spares)
+            CHECK(mock_kthread_pages == (int)LKL_HOST_NATIVE_PAGES);
+        CHECK(stk[0]->given == 0 && lkl_host_mem_release() == LKL_EBUSY);
+        __atomic_store_n(&c[0].go, 1, __ATOMIC_SEQ_CST);
+        CHECK(ops->thread_join(t[0]) == 0);
+        CHECK(stk[0]->given == 1 && lkl_host_mem_release() == 0);
+
+        c[1].go = 1;
+        t[1] = ops->thread_create(on_stack_body, &c[1]);
+        CHECK(t[1] != 0 && ops->thread_join(t[1]) == 0);
+        if (!spares)
+            CHECK(mock_kthread_pages == (int)LKL_HOST_KTHREAD_PAGES);
+        for (i = 0; i < BATCH; i++)
+            ok &= c[1].base != stk[i]->s.base;
+        CHECK(ok);
+
+        for (i = 0; i < BATCH; i++)
+            stk[i]->given = 0;
+        for (round = 0; round < ROUNDS; round++) {
+            memset(c, 0, sizeof(c));
+            for (i = 0; i < BATCH; i++)
+                ok &= (t[i] = ops->thread_create_on(on_stack_body, &c[i], &stk[i]->s)) != 0;
+            for (i = 0; i < BATCH; i++) {
+                ok &= wait_for(pred_on_stack_in, &c[i], 3000) && c[i].base == stk[i]->s.base;
+                __atomic_store_n(&c[i].go, 1, __ATOMIC_SEQ_CST);
+            }
+            for (i = 0; i < BATCH; i++)
+                ok &= ops->thread_join(t[i]) == 0 && stk[i]->given == round + 1;
+        }
+        CHECK(ok && lkl_host_mem_release() == 0);
+
+        memset(c, 0, sizeof(c));
+        for (i = 0; i < DEAD_N; i++) {
+            stk[i]->given = 0;
+            c[i].forever = ops->sem_alloc(0);
+            t[i] = ops->thread_create_on(on_stack_body, &c[i], &stk[i]->s);
+            CHECK(t[i] != 0 && wait_for(pred_on_stack_in, &c[i], 3000));
+        }
+        lkl_host_dead_nounwind(LKL_HOST_DEAD_HALT);
+        CHECK(wait_for(pred_nkthread_1, NULL, 5000));
+        for (i = 0; i < DEAD_N; i++) {
+            CHECK(stk[i]->given == 1);
+            ops->sem_free(c[i].forever);
+        }
+        CHECK(lkl_host_mem_release() == 0);
+        lkl_host_dead_clear();
+        CHECK(lkl_host_fini() == 0);
+    }
+    host_test_spare_target = 0;
+    for (i = 0; i < BATCH; i++)
+        test_stack_drop(stk[i]);
+}
+
+/* The stack of a user task: counted while an endpoint has it, painted and measured on request. */
 static void test_stacks(void)
 {
-    struct lkl_host_cfg cfg = { 0, LKL_HOST_CFG_STACK_PAINT, 8, 0 };
-    struct lkl_host_stack a, b;
+    struct lkl_host_cfg cfg = { 0, LKL_HOST_CFG_STACK_PAINT, 0 };
+    struct test_stack *a = test_stack_new();
     struct lkl_host_stats st;
-    unsigned long total = 0, hw;
-    unsigned char *p;
-    long blocks0;
+    unsigned char *p = (unsigned char *)a->s.base;
+    unsigned long total = 0;
 
     CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
-    blocks0 = blocks_live;
-    mock_pmap_misaligned = 0;                          /* RAM tests before this point map sub-granule ranges on purpose */
-    CHECK(lkl_host_stack_alloc(&a) == 0);
-    CHECK(a.size == 8 * 4096 && (a.base & 4095) == 0 && a.priv != NULL);
-    CHECK((a.base & (LKL_TARGET_PMAP_GRANULE - 1)) == 0);          /* every group VA is native-pmap granule aligned on this target */
-    CHECK(mock_pmap_misaligned == 0);
-    p = (unsigned char *)(uintptr_t)a.base;
-    CHECK(blocks_live == blocks0 + 2);                 /* 8 pages = two 16 KiB blocks */
-    CHECK(readable(p - 1) == 0);                       /* guard page below the base is unmapped */
-    CHECK(readable(p) == 1 && readable(p + a.size - 1) == 1);
-    p[0] = 0xA5;
-    memset(p, 0xA5, a.size);
-    memset(p + a.size - 6000, 0, 6000);                /* "use" the top 6000 bytes */
+    lkl_host_stack_take(&a->s);
+    CHECK(p[0] == 0xA5 && p[a->s.size - 1] == 0xA5);
+    memset(p + a->s.size - 6000, 0, 6000);             /* "use" the top 6000 bytes */
     lkl_host_stats(&st);
     CHECK(st.ntask_stack == 1);
-    CHECK(lkl_host_fini() == LKL_EBUSY);               /* a live task stack blocks fini */
-    lkl_host_stack_note(&a);
-    hw = lkl_host_task_stack_high_water(&total);
-    CHECK(hw == 6000 && total == 8 * 4096);
-    {
-        unsigned long old_base = a.base;
-
-        lkl_host_stack_free(&a);
-        CHECK(a.priv == NULL);
-        CHECK(blocks_live == blocks0 + 2);             /* pooled, not released */
-        CHECK(lkl_host_stack_alloc(&b) == 0 && b.base == old_base);   /* recycled */
-        CHECK(((unsigned char *)(uintptr_t)b.base)[0] == 0xA5);        /* repainted */
-        lkl_host_stack_free(&b);
-    }
-    block_limit = blocks_allocated + 1;                /* second block fails (and so do single pages): no leak */
-    page_limit = pages_allocated + 4;                  /* ... but the first block of the new stack and ONE single page succeed: the group is rolled back */
-    {
-        struct lkl_host_stack c, d, many[40];
-        long live = blocks_live, plive;
-        int i;
-
-        CHECK(lkl_host_stack_alloc(&c) == 0);          /* the pooled one */
-        plive = pages_live;
-        page_limit = pages_allocated;                  /* no single page either */
-        CHECK(lkl_host_stack_alloc(&d) == LKL_ENOMEM);
-        CHECK(blocks_live == live && pages_live == plive && mock_double_free == 0);
-        block_limit = -1;
-        page_limit = -1;
-        CHECK(lkl_host_stack_alloc(&d) == 0);
-        lkl_host_stack_free(&c);
-        lkl_host_stack_free(&d);
-        for (i = 0; i < 40; i++)
-            CHECK(lkl_host_stack_alloc(&many[i]) == 0);
-        for (i = 0; i < 40; i++)                       /* 32 get pooled, 8 are released at once */
-            lkl_host_stack_free(&many[i]);
-        CHECK(blocks_live == blocks0 + 32 * 2);
-    }
-    /* Fragmented host: no contiguous block at all.  A stack is built from single pages (and the 16 KiB request is not retried for every group), reads/writes
-     * through its KVA window, and gives every page back exactly once. */
-    {
-        struct lkl_host_stack f, g;
-        long calls0, pl0 = pages_live;
-        unsigned char *q;
-        unsigned long k;
-
-        CHECK(lkl_host_fini() == 0);                   /* empty the pool: the stacks below must really allocate */
-        CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
-        pl0 = pages_live;
-        mock_refuse_contig = 1;
-        calls0 = page_block_calls = 0;
-        single_calls = 0;
-        CHECK(lkl_host_stack_alloc(&f) == 0);          /* 8 pages: 2 groups; the first group's block fails once, then 8 singles */
-        CHECK(single_calls == 8 && page_block_calls == 1 + 8 && pages_live == pl0 + 8);
-        q = (unsigned char *)(uintptr_t)f.base;
-        for (k = 0; k < f.size; k += 4096)
-            q[k] = (unsigned char)(k / 4096 + 1);
-        for (k = 0; k < f.size; k += 4096)
-            if (q[k] != (unsigned char)(k / 4096 + 1))
-                break;
-        CHECK(k == f.size);
-        page_block_calls = 0;
-        CHECK(lkl_host_stack_alloc(&g) == 0);          /* the failed block request is not repeated: singles only */
-        CHECK(page_block_calls == 8 && pages_live == pl0 + 16);
-        lkl_host_stack_free(&g);
-        lkl_host_stack_free(&f);
-        mock_refuse_contig = 0;
-        (void)calls0;
-        CHECK(lkl_host_fini() == 0);                   /* pool drained: every single page released exactly once */
-        CHECK(pages_live == pl0 && mock_double_free == 0);
-    }
-    CHECK(blocks_live == 0 && kva_live == 0 && pages_live == 0);   /* pool drained at fini */
+    CHECK(lkl_host_fini() == LKL_EBUSY && lkl_host_mem_release() == LKL_EBUSY);    /* a live task stack blocks both */
+    lkl_host_stack_note(&a->s);
+    CHECK(lkl_host_task_stack_high_water(&total) == 6000 && total == LKL_TASK_STACK_SIZE);
+    CHECK(a->given == 0);
+    lkl_host_stack_free(&a->s);
+    CHECK(a->given == 1);
+    lkl_host_stats(&st);
+    CHECK(st.ntask_stack == 0);
+    CHECK(lkl_host_mem_release() == 0 && lkl_host_fini() == 0);
+    test_stack_drop(a);
 }
 
 /* HALT after the proc layer was stopped while a task stack is still counted as handed out (the R39/R43t refusal: guest RAM released, then lkl_host_fini refused at once on every
- * retry).  lkl_host_stack_abandon forgets the accounting so lkl_host_fini completes; the next host layer starts with clean accounting.  The abandoned stack's pages stay allocated by
- * design: the mock's counters are restored by hand so the later leak assertions of this file still hold. */
+ * retry).  lkl_host_stack_abandon forgets the accounting so the RAM goes and lkl_host_fini completes; the next host layer starts with clean accounting. */
 static void test_stack_abandon(void)
 {
-    struct lkl_host_cfg cfg = { 0, 0, 8, 0 };
-    struct lkl_host_stack a, b;
+    struct lkl_host_cfg cfg = { 0, 0, 0 };
+    struct test_stack *a = test_stack_new();
     struct lkl_host_stats st;
-    long bl0, kl0, pl0;
 
     CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
-    bl0 = blocks_live; kl0 = kva_live; pl0 = pages_live;
-    CHECK(lkl_host_stack_alloc(&a) == 0);
+    lkl_host_stack_take(&a->s);
     CHECK(lkl_host_fini() == LKL_EBUSY);                       /* without the abandon: refused at once, for ever */
     CHECK(lkl_host_stack_abandon() == 1);
     lkl_host_stats(&st);
     CHECK(st.ntask_stack == 0);
-    CHECK(lkl_host_fini() == 0);
-    blocks_live = bl0; kva_live = kl0; pages_live = pl0;       /* the leaked stack's pages: allocated by design, not counted against the later tests */
+    CHECK(lkl_host_mem_release() == 0 && lkl_host_fini() == 0);
     CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
     lkl_host_stats(&st);
     CHECK(st.ntask_stack == 0);
-    CHECK(lkl_host_stack_alloc(&b) == 0);
+    lkl_host_stack_take(&a->s);
     lkl_host_stats(&st);
     CHECK(st.ntask_stack == 1);                                /* accounting is live again after the next init */
-    lkl_host_stack_free(&b);
+    lkl_host_stack_free(&a->s);
     CHECK(lkl_host_fini() == 0);
-    CHECK(blocks_live == 0 && kva_live == 0 && pages_live == 0);
+    test_stack_drop(a);
 }
 
 /* --- interruptible sleeps of endpoint threads (core/vec policy hook) --- */
@@ -3054,48 +3020,7 @@ static void test_interruptible(void)
     (void)intr_mtx_sem;
 }
 
-/* DEAD raised while a stack free is contended on the pool lock.  The pool lock guards three instructions and must never unwind its caller: an unwound
- * free loses the caller's teardown accounting (the stack stays live, the unload then refuses).  Same for the object registry lock. */
-extern unsigned host_stack_live(void);
-#define lkl_host_stack_live host_stack_live
-extern void host_test_pool_lock(void);
-extern void host_test_pool_unlock(void);
-static struct lkl_host_stack dead_free_stack;
-static volatile int dead_free_done;
-static void dead_free_body(void *p) { (void)p; lkl_host_stack_free(&dead_free_stack); __atomic_store_n(&dead_free_done, 1, __ATOMIC_SEQ_CST); }
-static void *dead_free_thread(void *p)
-{
-    struct lkl_host_entry e;
-
-    *(int *)p = lkl_host_entry_run(&e, dead_free_body, NULL);
-    return NULL;
-}
-static void test_stack_free_contended_dead(void)
-{
-    struct lkl_host_stack b;
-    pthread_t th;
-    int rc = -99;
-    unsigned live0 = (unsigned)lkl_host_stack_live();
-
-    CHECK(lkl_host_stack_alloc(&dead_free_stack) == 0);
-    CHECK(lkl_host_stack_alloc(&b) == 0);
-    CHECK((unsigned)lkl_host_stack_live() == live0 + 2);
-    __atomic_store_n(&dead_free_done, 0, __ATOMIC_SEQ_CST);
-    host_test_pool_lock();                                   /* the next free contends */
-    lkl_host_dead_nounwind(LKL_HOST_DEAD_HALT);
-    pthread_create(&th, NULL, dead_free_thread, &rc);
-    sleep_ms(100);                                           /* it is blocked on the pool lock (the old mutex unwound it right here) */
-    host_test_pool_unlock();
-    pthread_join(th, NULL);
-    CHECK(rc == 0);                          /* the entry returned normally: not unwound */
-    CHECK(__atomic_load_n(&dead_free_done, __ATOMIC_SEQ_CST) == 1);
-    CHECK((unsigned)lkl_host_stack_live() == live0 + 1);                   /* the free completed its accounting */
-    lkl_host_stack_free(&b);
-    CHECK((unsigned)lkl_host_stack_live() == live0);
-    lkl_host_dead_clear();
-}
-
-/* The primitive itself (console rings and the object registry use it too): contended under DEAD, it waits for the holder and never unwinds. */
+/* The host layer's own lock (console rings, the object registry): contended under DEAD, it waits for the holder and never unwinds. */
 static void *hl_lock;
 static volatile int hl_in;
 static void hl_body(void *p) { (void)p; lkl_host_hlock_lock(hl_lock); __atomic_store_n(&hl_in, 1, __ATOMIC_SEQ_CST); lkl_host_hlock_unlock(hl_lock); }
@@ -3505,7 +3430,7 @@ static void test_mw_irq_pump(void)
 /* --- abandoned objects are reclaimed at fini (DEAD: Linux never runs its cleanup) --- */
 static void test_reclaim(void)
 {
-    struct lkl_host_cfg cfg = { 0, LKL_HOST_CFG_ALLOC_AUDIT, 0, 0 };
+    struct lkl_host_cfg cfg = { 0, LKL_HOST_CFG_ALLOC_AUDIT, 0 };
     struct lkl_host_stats st;
     long baseline = MOCK_LIVE();
     struct lkl_sem *s1, *s2, *s3;
@@ -3515,7 +3440,7 @@ static void test_reclaim(void)
 
     CHECK(lkl_host_init(&ki, &kabi, &cfg) == 0);
     lkl_host_stats(&st);
-    CHECK(st.nobject == 0);                     /* the host's own locks (task-stack pool, object registry) are not registered objects */
+    CHECK(st.nobject == 0);                     /* the host's own lock (object registry) is not registered objects */
     s1 = ops->sem_alloc(0); s2 = ops->sem_alloc(1); s3 = ops->sem_alloc(2);
     m1 = ops->mutex_alloc(0); m2 = ops->mutex_alloc(1);
     k1 = ops->tls_alloc(NULL); k2 = ops->tls_alloc(NULL);
@@ -3589,7 +3514,6 @@ static void test_cold_surface(const char *when)
     static lkl_u32 word, word2;
     struct lkl_host_stats st;
     struct lkl_host_ram_stats rs;
-    struct lkl_host_stack stk;
     lkl_u64 cursor = 0, a = 1, b = 1;
     lkl_u32 lost = 0;
     char buf[256];
@@ -3633,10 +3557,6 @@ static void test_cold_surface(const char *when)
     while (lkl_host_log_read(&cursor, buf, sizeof(buf), &lost) != 0)
         ;
     lkl_host_log_write("cold", 4);
-    CHECK(lkl_host_stack_alloc(&stk) != 0);
-    stk.priv = NULL; stk.base = stk.size = 0;
-    lkl_host_stack_free(&stk);
-    lkl_host_stack_note(&stk);
     hw = lkl_host_stack_high_water(&sb);
     CHECK(hw == 0);
     hw = lkl_host_task_stack_high_water(&sb);
@@ -4276,7 +4196,7 @@ static void test_mutex_spin_bench(void)
 
 int main(void)
 {
-    struct lkl_host_cfg cfg = { 0, LKL_HOST_CFG_ALLOC_AUDIT, 0, 0 };
+    struct lkl_host_cfg cfg = { 0, LKL_HOST_CFG_ALLOC_AUDIT, 0 };
     struct lkl_host_stats st;
     pthread_t wd;
     int rc;
@@ -4363,7 +4283,6 @@ int main(void)
     test_dead_owner_unwind();
     test_create_dead_late_start();
     test_create_bound_cancel();
-    test_stack_free_contended_dead();
     test_hlock_dead();
     test_hlock_unwind_release();
     test_entry_drain();
@@ -4448,9 +4367,10 @@ int main(void)
     test_dirty_cap();
     test_spare_pool();
     test_dead_does_not_survive_reinit();
+    test_thread_on_stack();
     test_stacks();
 #if defined(LKL_TARGET_PS5) && LKL_TARGET_PS5
-    test_stack_arena();
+    test_spare_buffers();
 #endif
     test_stack_abandon();
 

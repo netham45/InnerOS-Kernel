@@ -1,22 +1,22 @@
 /* core_gpu_host_donation.inc - the PS5's guest RAM, modelled for the GPU host test built with LKL_TARGET_RAM_DONATION=1 / LKL_TARGET_KMAP=1 (tests/core_gpu_host.py --donation): the lkl_target_ram_*,
- * lkl_target_stack_* and lkl_target_kmap_* hooks of core/target/ps5/ps5_ram.c over a donation of the mock's physical memory (memfd offsets from TD_BASE), and the page-ownership ledger (core/mm/pgown.c)
+ * lkl_target_spare_* and lkl_target_kmap_* hooks of core/target/ps5/ps5_ram.c over a donation of the mock's physical memory (memfd offsets from TD_BASE), and the page-ownership ledger (core/mm/pgown.c)
  * armed over it exactly as the PS5 arms it: every guest page the GPU server may map must move GUEST -> GPU and back, and a frame the core names wrongly is a ledger violation.
  *
  * Two views, chosen by the environment (one per run: the RAM is reserved once):
- *   default            the DMAP view: one contiguous run, the guest's RAM is linear (no frame table), task stacks and the GPU transfer buffer in the run's tail;
+ *   default            the DMAP view: one contiguous run, the guest's RAM is linear (no frame table), the GPU transfer buffer in the run's tail;
  *   LKL_GPU_TEST_ARENA the arena view: two runs with a hole between them, so consecutive frames are NOT physically consecutive at the seam (the frame table in the kernel heap, RAM mapped by
  *                      lkl_target_ram_map).
  * A piece of tests/core_gpu_host.c (#included in place, after tests/core_host_mock.h). */
 
 #define TD_BASE  (1ull << 32)                     /* far above the mock page allocator's frames */
 #define TD_HOLE  (64ull << 10)
-#define TD_SPARE (8ull << 20)                     /* behind the guest in the DMAP view: the transfer buffer and task stacks */
+#define TD_SPARE (8ull << 20)                     /* behind the guest in the DMAP view: the transfer buffer */
 
 static struct {
     struct lkl_pgown_run run[2];
     unsigned nruns;
     int arena;
-    unsigned long long taken, stack_pa, stack_bytes;
+    unsigned long long taken, spare_pa, spare_bytes;
     void *ledger;
 } TD;
 
@@ -127,8 +127,8 @@ int lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva)
         return -1;
     *kva = ((unsigned long long)(uintptr_t)p + (8ull << 20) - 1) & ~((8ull << 20) - 1);
     td_map(*kva, TD.run[0].pa, bytes);
-    TD.stack_pa = TD.run[0].pa + bytes;
-    TD.stack_bytes = TD.run[0].bytes - bytes;
+    TD.spare_pa = TD.run[0].pa + bytes;
+    TD.spare_bytes = TD.run[0].bytes - bytes;
     return 0;
 }
 
@@ -151,27 +151,27 @@ int lkl_target_ram_give_back(void)
     if (__atomic_load_n(&lkl_host_gpu_guest_bytes, __ATOMIC_ACQUIRE) != 0)
         return 16;                                /* EBUSY: the GPU server may still map guest pages */
     TD.taken = 0;
-    TD.stack_bytes = 0;
+    TD.spare_bytes = 0;
     lkl_pgown_disarm();
     return 0;
 }
 
-int lkl_target_stack_region(unsigned long long *pa, unsigned long long *bytes)
+int lkl_target_spare_region(unsigned long long *pa, unsigned long long *bytes)
 {
-    if (TD.taken == 0 || TD.stack_bytes == 0)
+    if (TD.taken == 0 || TD.spare_bytes == 0)
         return 0;
-    *pa = TD.stack_pa;
-    *bytes = TD.stack_bytes;
+    *pa = TD.spare_pa;
+    *bytes = TD.spare_bytes;
     return 1;
 }
 
-int lkl_target_stack_map(unsigned long long kva, unsigned long long pa, unsigned long long bytes)
+int lkl_target_spare_map(unsigned long long kva, unsigned long long pa, unsigned long long bytes)
 {
     td_map(kva, pa, bytes);
     return 0;
 }
 
-void lkl_target_stack_unmap(unsigned long long kva, unsigned long long bytes) { td_unmap(kva, bytes); }
+void lkl_target_spare_unmap(unsigned long long kva, unsigned long long bytes) { td_unmap(kva, bytes); }
 
 int lkl_target_kmap_frames(unsigned long long kva, unsigned long first, unsigned long n)
 {

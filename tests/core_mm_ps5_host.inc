@@ -3483,7 +3483,7 @@ static void test_dmap_wb(void)
     CHECK(lkl_target_ram_ctl(&td, &a) == 0);
     CHECK(lkl_target_ram_direct(G - (16ull << 20), &kva) == -12 && *slot_lvl(pm, dva, 1) == e0 && k_cache_flushes == fl0);
     CHECK(ps5_ram_return() == 0);
-    /* a run bigger than BOOT's RAM: what is left after the guest and its page tables becomes task stacks, inside the same switch */
+    /* a run bigger than BOOT's RAM: what is left after the guest and its page tables is for buffers, inside the same switch */
     a.ext[0].va = v;
     a.ext[0].len = 2 * G;
     CHECK(lkl_target_ram_ctl(&td, &a) == 0);
@@ -3665,15 +3665,15 @@ static void test_host_mem_dmap(void)
     lkl_pgown_disarm();                                                            /* an earlier fixture's ledger (it never gave its RAM back) */
     CHECK(lkl_host_ram_reserve(SZ) == 0);
     CHECK(lkl_ram_nframes == SZ / 4096 && lkl_ram_frame == NULL && lkl_ram_linear_pa == PA && lkl_ram_frame_pa(0) == PA && lkl_ram_frame_pa(SZ / 4096 - 1) == PA + SZ - 4096);   /* one run: no frame table */
-    {   /* the page ledger is donated memory: the last 128 KiB of the write-back range (4 bytes per 4 KiB of the 114 MiB, 16 KiB pages), out of the task stacks, never the kernel heap */
+    {   /* the page ledger is donated memory: the last 128 KiB of the write-back range (4 bytes per 4 KiB of the 114 MiB, 16 KiB pages), out of the spare region, never the kernel heap */
         unsigned long long spa = 0, sb = 0;
         const unsigned long long led = 128ull << 10;
 
         CHECK(lkl_pgown_armed() && lkl_pgown_class_of(PA + DON_SIZE - 4096) == PGO_META && lkl_pgown_class_of(PA + DON_SIZE - led) == PGO_META);
         CHECK(lkl_pgown_class_of(PA + DON_SIZE - led - 4096) == PGO_FREE && lkl_pgown_class_of(PA) == PGO_GUEST);
-        CHECK(lkl_target_stack_region(&spa, &sb) && spa == PA + SZ + (96ull << 20) && spa + sb == PA + DON_SIZE - led);
+        CHECK(lkl_target_spare_region(&spa, &sb) && spa == PA + SZ + (96ull << 20) && spa + sb == PA + DON_SIZE - led);
     }
-    CHECK(kva_live == kv0 + 2);                                                    /* the vmalloc window and the task stacks' window were reserved (no RAM-sized KVA) */
+    CHECK(kva_live == kv0 + 1);                                                    /* the vmalloc window alone was reserved (no RAM-sized KVA) */
     lkl_core_host_ops.shmem_init(SZ);
     ram = lkl_core_host_ops.shmem_mmap((void *)0x50000000, 0, SZ, LKL_PROT_READ | LKL_PROT_WRITE);
     CHECK((unsigned long long)(uintptr_t)ram == dva);                               /* RAM is the DMAP address: nothing was mapped (no RAM-sized KVA above) */
@@ -3738,7 +3738,7 @@ static void test_host_mem_dmap(void)
     CHECK(ram == (void *)(uintptr_t)dva && lkl_ram_present());                      /* still alive after Linux's own halt-time free */
     {
         __atomic_store_n(&lkl_host_gpu_guest_bytes, 65536, __ATOMIC_RELEASE);    /* the GPU server may still map guest pages (gpud lost before it proved the release) */
-        CHECK(lkl_host_mem_release() == 16 && lkl_ram_present() && kva_live == kv0 + 2);
+        CHECK(lkl_host_mem_release() == 16 && lkl_ram_present() && kva_live == kv0 + 1);
         ps5_ram_stats_get(&rs);
         CHECK(rs.taken == SZ);
         ps5_kmap_stats_get(&ks1);
@@ -4363,7 +4363,7 @@ static void test_leaf_projection(void)
 }
 
 
-/* The 12 GiB desktop step: 12 whole 1 GiB-aligned GiB donated with DMAP, BOOT 12096 MiB: the page-table reserve (96 MiB) and the task stacks (the rest) lie inside the same write-back switch of all 12 leaves. */
+/* The 12 GiB desktop step: 12 whole 1 GiB-aligned GiB donated with DMAP, BOOT 12096 MiB: the page-table reserve (96 MiB) and the spare region (the rest) lie inside the same write-back switch of all 12 leaves. */
 static void test_dmap_12g(void)
 {
     struct mvm *vm = new_vm();
@@ -5602,7 +5602,7 @@ static void test_rammap_all(void)
 
 int main(int argc, char **argv)
 {
-    struct lkl_host_cfg cfg = { 0, 0, 0, 0 };
+    struct lkl_host_cfg cfg = { 0, 0, 0 };
     pthread_t wd;
     unsigned i;
     int rc;

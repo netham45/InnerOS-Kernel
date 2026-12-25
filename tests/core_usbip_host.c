@@ -945,7 +945,7 @@ fd_count(void)
 int
 main(void)
 {
-    struct lkl_host_cfg cfg = { 0, 0, 0, 0 };
+    struct lkl_host_cfg cfg = { 0, 0, 0 };
     struct lkl_host_usb_request r = { 0 };
     int fds0;
 

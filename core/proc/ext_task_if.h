@@ -69,6 +69,7 @@ int  lkl_external_task_rollback(void *task);
 int  lkl_external_task_exit_commit(void *task, int wait_status);
 int  lkl_external_task_wait4(void *parent, int pid, int options, struct lkl_et_wait_result *result);
 int  lkl_external_task_release(void *task);
+struct lkl_task_stack *lkl_external_task_take_stack(void *task);   /* the stack Linux allocated with the task, for the thread that will run it: once, by the thread's creator; NULL = already taken.  No lease */
 int  lkl_external_task_set_signal_notifier(void *task, void (*notifier)(void *opaque), void *opaque);
 
 int  lkl_external_task_exec_detach(void *task);

@@ -74,7 +74,7 @@ static struct {
     int (*probe)(void *pmap, ps5_u64 va);
     void (*donor_free)(void);
     void *dproc;                             /* the process whose DMAP-mode donation this is: its process_exit handler must be bound (see donor_bound) */
-    ps5_u64 stack_pa, stack_bytes;           /* DMAP mode: donated memory behind the guest and its page tables, for task stacks (lkl_target_stack_region) */
+    ps5_u64 spare_pa, spare_bytes;           /* DMAP mode: donated memory behind the guest and its page tables, for the disk and transfer buffers (lkl_target_spare_region) */
     ps5_u64 led_pa, led_bytes;               /* DMAP mode: the page ledger (pgown.h) at the end of the write-back range, below the 2 MiB boundary the range ends on; 0 = in the kernel heap */
 } S;
 /* RAMMAP gauges (metrics R1): the ctl path only, relaxed adds.  Refusals by errno class, high-water marks and window open/close counts survive until the core is unloaded. */
@@ -667,7 +667,7 @@ int lkl_target_ram_take(unsigned long bytes, struct lkl_ram_frame *f, unsigned l
         }
         for (r = 0; r < S.n && S.runs[r].pa == S.runs[0].pa + span; r++)
             span += S.runs[r].bytes;     /* the contiguous span from the first run: what the DMAP view uses */
-        /* The DMAP view: the ledger is donated memory too, the last pages of the range the write-back switch covers (lkl_target_ram_direct keeps it out of the task stacks), never the
+        /* The DMAP view: the ledger is donated memory too, the last pages of the range the write-back switch covers (lkl_target_ram_direct keeps it out of the buffers behind the guest), never the
          * kernel heap of the whole OS (4 bytes per 4 KiB: 11 MiB for 11 GiB). */
         led = (lkl_pgown_bytes(pr, S.n) + PS5_GROUP_BYTES - 1) & ~(PS5_GROUP_BYTES - 1);
         span &= ~(LEAF_2M - 1);
@@ -981,7 +981,7 @@ static int dmap_cover(ps5_u64 pa, ps5_u64 bytes, unsigned *why, ps5_u64 *where)
 
 /*
  * DMAP-WB: the DMAP of direct memory is a set of 1 GiB PDPE leaves with PWT|PCD (UNCACHED; console g20 `leaf shift 30`).  RAM through the DMAP needs write-back, so the 2 MiB-rounded range the guest uses
- * (its RAM, the page-table reserve, the task stacks) is switched with Sony's own pmap_change_attr (mode 6, write-back), the call Sony's direct-memory code makes on DMAP ranges at run time: under the
+ * (its RAM, the page-table reserve, the disk and transfer buffers) is switched with Sony's own pmap_change_attr (mode 6, write-back), the call Sony's direct-memory code makes on DMAP ranges at run time: under the
  * kernel pmap lock it demotes a 1 GiB leaf the range only partly covers into 512 2 MiB leaves (one page of domain 0's pool, the rest of that GiB keeps its UC bits exactly), rewrites the bits and drops
  * the translations; the core then flushes every cache itself (0x8e3140: Sony skips that with CPU self-snoop) and reads the entries back.  When the guest's RAM is released (lkl_target_ram_revoke:
  * HALT, failed BOOT, process exit, crash) the same call with mode 0 (uncached) puts it back, then the flush.  A split GiB is never re-promoted (Sony leaves the same state behind).  The donor's own
@@ -1085,7 +1085,7 @@ static int dmap_wb_switch(ps5_u64 pa, ps5_u64 bytes)
  * negative = the DMAP view was asked for but cannot be honoured: BOOT must fail (ENOMEM when the mandatory page-table reserve is unavailable). */
 int lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva)
 {
-    ps5_u64 need = ((ps5_u64)bytes + PS5_GROUP_BYTES - 1) & ~(PS5_GROUP_BYTES - 1), have = 0, expect, res_bytes, res_pa, cover, stack_bytes;
+    ps5_u64 need = ((ps5_u64)bytes + PS5_GROUP_BYTES - 1) & ~(PS5_GROUP_BYTES - 1), have = 0, expect, res_bytes, res_pa, cover, spare_bytes;
     unsigned i, why = 0;
     ps5_u64 where = 0;
     int ok;
@@ -1114,7 +1114,7 @@ int lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva)
     /* The private page-table reserve follows the guest RAM in the contiguous donation.
      * It must be write-back through the DMAP before its pages become hardware tables. */
     res_bytes = PS5_PTRES_BYTES;
-    /* The switched range is the guest, its page tables and, up to the last 2 MiB boundary inside the contiguous donation, the task stacks (host_stack.c). */
+    /* The switched range is the guest, its page tables and, up to the last 2 MiB boundary inside the contiguous donation, the disk and transfer buffers (host_mem.c). */
     cover = have & ~(LEAF_2M - 1);
     if (cover < need || cover - need < res_bytes + S.led_bytes || ps5_ptres_active()) {
         lkl_printf("ps5: ram direct: mandatory page-table reserve unavailable (slack %llx, need %llx, active %d)\n",
@@ -1122,13 +1122,13 @@ int lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva)
         return -12;
     }
     res_pa = S.runs[0].pa + need;
-    stack_bytes = cover - need - res_bytes - S.led_bytes;     /* the page ledger is the range's last pages */
+    spare_bytes = cover - need - res_bytes - S.led_bytes;     /* the page ledger is the range's last pages */
     if ((S.runs[0].pa & (LEAF_2M - 1)) != 0) {
         lkl_printf("ps5: ram direct: the donated run is not 2 MiB aligned\n");
         return -1;
     }
     ok = dmap_cover(S.runs[0].pa, cover, &why, &where);
-    lkl_printf("ps5: ram direct: %llx bytes at pa %llx (+%llx bytes page-table reserve, +%llx task stacks): DMAP %s (why %u at %llx)\n", need, S.runs[0].pa, res_bytes, stack_bytes, ok ? "covers it" : "DOES NOT cover it", why, where);
+    lkl_printf("ps5: ram direct: %llx bytes at pa %llx (+%llx bytes page-table reserve, +%llx for buffers): DMAP %s (why %u at %llx)\n", need, S.runs[0].pa, res_bytes, spare_bytes, ok ? "covers it" : "DOES NOT cover it", why, where);
     if (!ok && (why != PS5_RAM_WHY_CACHE || dmap_wb_switch(S.runs[0].pa, cover) != 0)) {
         lkl_printf("ps5: ram direct: no write-back switch possible\n");
         return -1;
@@ -1146,28 +1146,28 @@ int lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva)
         }
     }
     lock();
-    S.stack_pa = res_pa + res_bytes;
-    S.stack_bytes = stack_bytes;
+    S.spare_pa = res_pa + res_bytes;
+    S.spare_bytes = spare_bytes;
     unlock();
     *kva = (ps5_u64)(unsigned long)ps5_mm_raw_get()->dmap(S.runs[0].pa);
     return 0;
 }
 
-int lkl_target_stack_region(unsigned long long *pa, unsigned long long *bytes)
+int lkl_target_spare_region(unsigned long long *pa, unsigned long long *bytes)
 {
     int have;
 
     lock();
-    have = S.taken != 0 && S.stack_bytes != 0;
+    have = S.taken != 0 && S.spare_bytes != 0;
     if (have) {
-        *pa = S.stack_pa;
-        *bytes = S.stack_bytes;
+        *pa = S.spare_pa;
+        *bytes = S.spare_bytes;
     }
     unlock();
     return have;
 }
 
-int lkl_target_stack_map(unsigned long long kva, unsigned long long pa, unsigned long long bytes)
+int lkl_target_spare_map(unsigned long long kva, unsigned long long pa, unsigned long long bytes)
 {
     ps5_u64 frame[32], off;
     unsigned i, n;
@@ -1184,7 +1184,7 @@ int lkl_target_stack_map(unsigned long long kva, unsigned long long pa, unsigned
     return 0;
 }
 
-void lkl_target_stack_unmap(unsigned long long kva, unsigned long long bytes)
+void lkl_target_spare_unmap(unsigned long long kva, unsigned long long bytes)
 {
     (void)ps5_kmap_unmap(kva, bytes);
 }
@@ -1195,7 +1195,7 @@ int lkl_target_ram_give_back(void)
         return E_BUSY;                       /* the GPU server may still map guest pages */
     lock();
     S.taken = 0;
-    S.stack_bytes = 0;
+    S.spare_bytes = 0;
     unlock();
     lkl_pgown_disarm();
     S.led_pa = S.led_bytes = 0;

@@ -12,18 +12,16 @@
  *                          (PS5BLB1 v1, docs/PS5_PORT_PLAN.md 3.1), so only 4 KiB is guaranteed; LKL RAM blocks are
  *                          allocated separately and keep their own 16 KiB alignment.  The native kmod loader refuses a
  *                          blob whose header.align differs from LKL_BLOB_ALIGN, so a PS5 blob can never be kldloaded.
- *   LKL_TARGET_PMAP_GRANULE  the unit of the Sony-managed mappings the core still makes through the native pmap (pmap_qenter of kernel-stack windows and shared-memory object pages, the endpoint vm_map placeholder bounds,
+ *   LKL_TARGET_PMAP_GRANULE  the unit of the Sony-managed mappings the core still makes through the native pmap (pmap_qenter of shared-memory object pages, the endpoint vm_map placeholder bounds,
  *                          the SDK scanout views): 4 KiB on FreeBSD, 16 KiB on the PS5 (docs/PS5_RESEARCH_ANSWERS.md 2: Sony's pmap_qenter rounds a VA down to 0x4000).  NOT the projection granule (always 4 KiB) and not the unit of guest RAM.
  *   LKL_TARGET_KMAP          1 = the target maps kernel aliases of guest RAM frames (hosted vmalloc, the donated arena) with 4 KiB PTEs it writes itself (core/target/ps5/ps5_kmap.c): host_mem uses lkl_target_kmap_frames /
  *                          lkl_target_kmap_unmap instead of pmap_qenter / pmap_qremove.  0 = the native pmap.
- *   LKL_TARGET_STACK_GUARD   bytes of unmapped guard in front of each LKL task stack (core/host/host_stack.c).  Equal to the granule so
- *                          the first stack group stays granule-aligned: FreeBSD 4096 (codegen unchanged), PS5 16384.
  *   LKL_TARGET_KSTACK_UNIT   bytes of one `pages` unit of a kernel thread's stack (kproc_create/kproc_kthread_add `pages`, td_kstack_pages): 4 KiB on
  *                          FreeBSD, 16 KiB on the PS5 (vm_thread_new 0x560810: kva_alloc((pages << 14) + 0x4000)).
  *   LKL_TARGET_KTHREAD_PAGES `pages` of every LKL kthread: 32 x 4 KiB = 128 KiB on FreeBSD, 8 x 16 KiB = 128 KiB on the PS5 (the PS5 clamps `pages` to 32).
  *   LKL_TARGET_PCB_RSP_OFF / LKL_TARGET_TDS_RUNNING  saved PCB stack-pointer offset and running-thread state used by the host stack sampler.
  *                          Native FreeBSD keeps its existing values; PS5 resolves both from the bound firmware table (C use only).
- *   LKL_TARGET_VMALLOC_RESERVE bytes of KVA host_mem reserves behind the RAM for Linux's hosted vmalloc window: FreeBSD 4 GiB; PS5 256 MiB.
+ *   LKL_TARGET_VMALLOC_RESERVE bytes of KVA host_mem reserves behind the RAM for Linux's hosted vmalloc window: 576 MiB: the stacks of 2,500 tasks (132 KiB each) and 256 MiB for the rest.
  *                          These sizes must match the target's LKL_VMALLOC_WINDOW: percpu areas are allocated from the TOP of Linux's window,
  *                          so a larger kernel range fails to map immediately even if ordinary bottom-up vmalloc appears to work. PS5 limits
  *                          the reservation because each 2 MiB of new kernel KVA costs a page-table page from the OS-wide pool.
@@ -56,7 +54,6 @@
 #define LKL_TARGET_ID          2
 #define LKL_TARGET_BLOB_ALIGN  4096
 #define LKL_TARGET_PMAP_GRANULE 16384
-#define LKL_TARGET_STACK_GUARD  16384
 #define LKL_TARGET_KSTACK_UNIT  16384
 #define LKL_TARGET_PCB_RSP_OFF ps5_fw(PS5_FW_PS5_OFF_HOST_PCB_RSP)
 #define LKL_TARGET_TDS_RUNNING ps5_fw(PS5_FW_HELPERS_THREAD_RUNNING_STATE)
@@ -132,7 +129,6 @@
 #define LKL_TARGET_KMAP 0
 #endif
 #define LKL_TARGET_PMAP_GRANULE 4096
-#define LKL_TARGET_STACK_GUARD  4096
 #define LKL_TARGET_KSTACK_UNIT  4096
 #define LKL_TARGET_PCB_RSP_OFF 0x28
 #define LKL_TARGET_TDS_RUNNING 4
@@ -159,7 +155,7 @@
  * make CORE_CFLAGS_EXTRA=...) and says why there.
  */
 #ifndef LKL_TARGET_VMALLOC_RESERVE
-#define LKL_TARGET_VMALLOC_RESERVE (256ull << 20)   /* PS5: every 2 MiB of new kernel KVA costs the kernel one page-table page from a ~8000-page pool for the whole OS (ps5_ptpool.h): 128 pages, not 256 */
+#define LKL_TARGET_VMALLOC_RESERVE (576ull << 20)   /* PS5: every 2 MiB of new kernel KVA costs the kernel one page-table page from a ~8000-page pool for the whole OS (ps5_ptpool.h): 288 pages */
 #endif
 #ifndef LKL_TARGET_TRACK_LEAVERS
 #define LKL_TARGET_TRACK_LEAVERS 1

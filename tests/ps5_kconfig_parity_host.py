@@ -30,7 +30,7 @@ def parse(path):
 class KconfigParity(unittest.TestCase):
     def test_ps5_fragment_never_disables_the_vt_fb_or_drm_options(self):
         ps5 = parse(ROOT / 'config/lkl-ps5.config')
-        self.assertEqual(ps5.get('CONFIG_LKL_VMALLOC_WINDOW_MB'), '256')
+        self.assertEqual(ps5.get('CONFIG_LKL_VMALLOC_WINDOW_MB'), '576')
         self.assertEqual(ps5.get('CONFIG_LKL_PS5_SCANOUT_CONTIG'), 'y')
         self.assertNotIn('CONFIG_LKL_EXT_USER_QUARTET', ps5)
         for option, value in ps5.items():

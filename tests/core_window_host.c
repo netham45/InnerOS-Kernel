@@ -507,7 +507,7 @@ static int t_phys_hook(unsigned long long addr, unsigned prot, unsigned long lon
 
 int main(void)
 {
-    struct lkl_host_cfg cfg = { 0, 0, 0, 0 };
+    struct lkl_host_cfg cfg = { 0, 0, 0 };
     struct lkl_win_info a, b, c;
     struct lkl_win_stats st;
     void *page = NULL;

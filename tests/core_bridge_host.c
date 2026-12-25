@@ -2513,7 +2513,7 @@ static void *exit_probe(void *unused) { (void)unused; pthread_exit(NULL); }
 
 int main(void)
 {
-    struct lkl_host_cfg cfg = { 0, 0, 0, 0 };
+    struct lkl_host_cfg cfg = { 0, 0, 0 };
     unsigned wl, pa;
     long live_before;
     int fds0, e;

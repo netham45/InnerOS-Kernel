@@ -120,6 +120,7 @@ int lkl_external_task_queue_signal_checked(struct lkl_external_task *handle, u64
 					  const struct lkl_external_siginfo *external);
 struct task_struct *lkl_ext_user_get_prepared_task(struct lkl_external_task *handle);
 #endif
+struct lkl_task_stack *lkl_external_task_take_stack(struct lkl_external_task *handle);
 struct task_struct *lkl_external_syscall_task(bool new_process, int *error);
 void lkl_external_signal_wake(struct task_struct *task);
 int lkl_external_signal_group_stop(int sig);

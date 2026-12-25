@@ -100,7 +100,7 @@ config LKL_VMALLOC_WINDOW_MB
 	help
 	  The KVA the target's host_mem reserves behind RAM for Linux's vmalloc
 	  window (core LKL_TARGET_VMALLOC_RESERVE; the blob packer checks the pair).
-	  FreeBSD reserves 4 GiB; the PS5 reserves 256 MiB because every 2 MiB of
+	  FreeBSD reserves 4 GiB; the PS5 reserves 576 MiB because every 2 MiB of
 	  new kernel KVA costs a page-table page from the OS-wide pool.
 
 config LKL_EXT_USER_STATS

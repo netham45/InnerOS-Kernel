@@ -16,6 +16,7 @@
 #include <asm/cpu.h>
 #include <asm/sched.h>
 #include <asm/switch_to.h>
+#include <asm/task_stack.h>
 #include "ext_user/xstate.h"
 
 #if defined(LKL_PF) && LKL_PF
@@ -1620,6 +1621,7 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 	unsigned long esp = (unsigned long)args->fn;
 	struct thread_info *ti = task_thread_info(p);
 	struct thread_bootstrap_arg *tba;
+	struct lkl_task_stack *stack;
 
 	if (lkl_xstate_alloc(p))
 		return -ENOMEM;
@@ -1690,6 +1692,10 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 	tba = kmalloc(sizeof(*tba), GFP_KERNEL);
 	if (!tba)
 		return -ENOMEM;
+	if (lkl_task_stack_get(&stack)) {
+		kfree(tba);
+		return -ENOMEM;
+	}
 
 	tba->f = (int (*)(void *))esp;
 	tba->arg = (void *)args->fn_arg;
@@ -1700,7 +1706,8 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 
 
 
-	ti->tid = lkl_ops->thread_create(thread_bootstrap, tba);
+	ti->tid = stack ? lkl_ops->thread_create_on(thread_bootstrap, tba, stack) :
+			  lkl_ops->thread_create(thread_bootstrap, tba);
 	if (!ti->tid) {
 #ifdef CONFIG_LKL_SMP
 		ti->bootstrap_arg = NULL;

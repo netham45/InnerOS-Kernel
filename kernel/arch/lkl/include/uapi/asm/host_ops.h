@@ -376,6 +376,19 @@ struct lkl_host_usb_request {
  *
  * @pci_ops - pointer to PCI host operations
  */
+/*
+ * The memory a host thread runs its Linux code on: [base, base + size), nothing
+ * mapped right below it.  The guest allocates it and hands it over with the
+ * thread; the host calls put() once, when no thread runs on it any more.  put()
+ * needs no CPU lease and never sleeps.
+ */
+#define LKL_TASK_STACK_SIZE 0x20000UL
+struct lkl_task_stack {
+	unsigned long base, size;
+	void (*put)(struct lkl_task_stack *stack);
+	struct lkl_task_stack *next;	/* the guest's, while no thread has it */
+};
+
 /* Scheduling counters of one host thread (see thread_rusage). */
 struct lkl_thread_rusage {
 	unsigned long long nvcsw, nivcsw, minflt, majflt, blocks;
@@ -615,6 +628,14 @@ struct lkl_host_operations {
 	 * keeps the host's 127.0.0.1 and ::1, for connections to the guest's loopback that no guest socket answers.
 	 */
 	unsigned int net_loopback[2];
+
+	/*
+	 * Optional: thread_create, with f running on @stack.  The stack is the
+	 * host's from the call on, also when it fails.  NULL: the host's threads
+	 * run on their own stacks.
+	 */
+	lkl_thread_t (*thread_create_on)(void (*f)(void *), void *arg,
+					 struct lkl_task_stack *stack);
 };
 
 #define LKL_SMP_HOST_OPS_VERSION 11U

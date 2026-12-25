@@ -105,7 +105,7 @@ static void *m_cap_rights_init(int v, void *r, ...) { (void)v; return r; }
 
 int main(int argc, char **argv)
 {
-    struct lkl_host_cfg cfg = { 0, 0, 0, 0 };
+    struct lkl_host_cfg cfg = { 0, 0, 0 };
     struct rlimit rl;
     char tmpl[] = "/tmp/lklsndXXXXXX";
     const char *only = argc > 1 ? argv[1] : NULL;

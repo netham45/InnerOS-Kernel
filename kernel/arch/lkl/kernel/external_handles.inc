@@ -338,7 +338,8 @@ static struct lkl_external_task *alloc_handle(struct task_struct *task,
 	if (!handle)
 		return NULL;
 	domain = kzalloc(sizeof(*domain), GFP_KERNEL);
-	if (!domain) {
+	if (!domain || lkl_task_stack_get(&handle->stack)) {
+		kfree(domain);
 		kfree(handle);
 		return NULL;
 	}
@@ -499,12 +500,17 @@ int lkl_ext_user_adopt_task(struct lkl_external_task *parent,
 	child = kzalloc(sizeof(*child), GFP_KERNEL);
 	if (!child)
 		return -ENOMEM;
+	if (lkl_task_stack_get(&child->stack)) {
+		kfree(child);
+		return -ENOMEM;
+	}
 	if (clone_flags & CLONE_VM) {
 		domain = parent->futex_domain;
 		refcount_inc(&domain->references);
 	} else {
 		domain = kzalloc(sizeof(*domain), GFP_KERNEL);
 		if (!domain) {
+			lkl_task_stack_put(child->stack);
 			kfree(child);
 			return -ENOMEM;
 		}
@@ -699,6 +705,7 @@ static void free_handle_memory(struct lkl_external_task *handle)
 	    refcount_dec_and_test(&handle->futex_domain->references))
 		kfree(handle->futex_domain);
 	kfree(handle->mapping_storage);
+	lkl_task_stack_put(handle->stack);
 	handle->magic = 0;
 	kfree(handle);
 }
@@ -1696,6 +1703,15 @@ void lkl_ident_publish_final(void)
 		return;
 	lkl_ident_publish(&handle->ident, lkl_ident_gate_stamp(&lkl_ident_gate), v);
 #endif
+}
+
+/*
+ * The stack of the thread that will run the task: once, for the one that creates
+ * the thread and so holds the handle.  Needs no lease.  NULL: already taken.
+ */
+struct lkl_task_stack *lkl_external_task_take_stack(struct lkl_external_task *handle)
+{
+	return __atomic_exchange_n(&handle->stack, NULL, __ATOMIC_ACQ_REL);
 }
 
 int lkl_external_task_acct_stamps(struct lkl_external_task *handle,

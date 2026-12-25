@@ -75,6 +75,7 @@
 #include <linux/llist.h>
 #include <asm/ext_user_mm.h>
 #include <asm/host_ops.h>
+#include <asm/task_stack.h>
 #include <asm/sched.h>
 #include "../../../kernel/futex/futex.h"
 #include "../../../kernel/exit.h"
@@ -267,6 +268,7 @@ struct lkl_external_task {
 	enum lkl_external_task_state state;
 	struct task_struct *task;
 	struct task_struct *parent;
+	struct lkl_task_stack *stack;	/* for the thread that will run the task, until the host takes it */
 	lkl_thread_t owner;
 	lkl_external_signal_notifier notifier;
 	void *notifier_opaque;

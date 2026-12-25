@@ -98,9 +98,8 @@ struct lkl_ktask {
 #endif
     struct lkl_native_thread native;
     void   *handle;             /* struct lkl_external_task *: bound retained Linux task */
-    lkl_u64 stack_base;         /* LKL stack (guard page below the base), 16-byte aligned top = base + size */
+    lkl_u64 stack_base;         /* LKL stack (unmapped page below the base), 16-byte aligned top = base + size */
     lkl_u64 stack_size;
-    void   *stack_priv;         /* struct lkl_host_stack bookkeeping of the allocator (endpoint slice frees it) */
     /* Signal state (plan 3.4), all accessed atomically:
      *   in_entry      1 while the thread executes inside an entry frame (Linux code on the LKL stack)
      *   kick_pending  a Linux signal wake arrived (the kick); cleared when the kick signal is delivered

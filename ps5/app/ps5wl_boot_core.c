@@ -617,12 +617,8 @@ int ps5wl_session_virgl_enabled(void)
 
 /* The core's page-table reserve, in MiB: PS5_PTRES_BYTES in core/target/ps5/ps5_ptpool.h (keep in step). */
 #define PS5WL_PT_RESERVE_MIB 96u
-/* Set aside beside the page-table reserve for what the core would otherwise keep in Sony's VM domain 0 (the donation holds it beyond the guest and its page tables): the guest's task and
- * kernel thread stacks (core/host/host_stack.c; 2432 of 128 KiB, the peaks measured on the console are 1961 guest threads and 403 kernel threads).  The guest's RAM is the DMAP of one
- * contiguous run, so the core keeps no frame table (core/host/host_mem.c lkl_ram_linear_pa). */
-#define PS5WL_TASK_STACK_MIB 304u
-/* And for the disk device's rings, block cache, request records and swap page map: DEVBUF_BYTES in core/host/host_mem.c (keep in step). */
-#define PS5WL_DISK_BUF_MIB 112u
+/* Set aside beside the page-table reserve for what the core would otherwise keep in Sony's VM domain 0 (the donation holds it beyond the guest and its page tables): the disk device's rings, block cache, request records and swap page map: DEVBUF_BYTES in core/host/host_mem.c (keep in step). */
+#define PS5WL_DISK_BUF_MIB 48u
 /* And the GPU device's transfer buffer: LKL_HOST_GPU_XFER_BYTES in core/host/lkl_host.h (keep in step). */
 #define PS5WL_GPU_XFER_MIB 4u
 
@@ -639,9 +635,9 @@ static int guest_ram_bytes(unsigned donated_mib, uint64_t *ram_bytes)
         0;
 #endif
     if (reserve_mib && donated_mib) {
-        /* The core's page-table reserve (96 MiB whatever the RAM, a user decision: core/target/ps5/ps5_ptpool.h PS5_PTRES_BYTES), the task stacks, the disk buffers, the GPU transfer buffer and the page ledger
+        /* The core's page-table reserve (96 MiB whatever the RAM, a user decision: core/target/ps5/ps5_ptpool.h PS5_PTRES_BYTES), the disk buffers, the GPU transfer buffer and the page ledger
          * (4 bytes per 4 KiB of the donation, core/mm/pgown.h).  The build's reserve only says that there is one. */
-        reserve_mib = PS5WL_PT_RESERVE_MIB + PS5WL_TASK_STACK_MIB + PS5WL_DISK_BUF_MIB + PS5WL_GPU_XFER_MIB + (donated_mib + 1023) / 1024;
+        reserve_mib = PS5WL_PT_RESERVE_MIB + PS5WL_DISK_BUF_MIB + PS5WL_GPU_XFER_MIB + (donated_mib + 1023) / 1024;
     }
     if (donated_mib != 0 && (reserve_mib >= donated_mib || donated_mib - reserve_mib <= 16))
         return -ENOMEM;

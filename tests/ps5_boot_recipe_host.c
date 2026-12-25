@@ -416,11 +416,11 @@ static void test_striped_part_layouts(const char *dir)
     free(absolute);
 }
 
-/* The BOOT reserve of a donation (ps5wl_boot_core.c guest_ram_bytes): page tables (96 MiB), the task stacks, the disk buffers, the GPU transfer buffer and the page ledger (1/1024); none without a build reserve. */
+/* The BOOT reserve of a donation (ps5wl_boot_core.c guest_ram_bytes): page tables (96 MiB), the disk buffers, the GPU transfer buffer and the page ledger (1/1024); none without a build reserve. */
 static unsigned sized_reserve(unsigned donated_mib)
 {
 #if defined(PS5WL_BOOT_RESERVE_MIB)
-    return PS5WL_PT_RESERVE_MIB + PS5WL_TASK_STACK_MIB + PS5WL_DISK_BUF_MIB + PS5WL_GPU_XFER_MIB + (donated_mib + 1023) / 1024;
+    return PS5WL_PT_RESERVE_MIB + PS5WL_DISK_BUF_MIB + PS5WL_GPU_XFER_MIB + (donated_mib + 1023) / 1024;
 #else
     (void)donated_mib;
     return 0;
@@ -485,10 +485,10 @@ int main(void)
     assert(boot_seen.ram_bytes == ((lkl_u64)PS5WL_BOOT_DEFAULT_RAM_MIB << 20));
     nops = 0;
     assert(ps5wl_session_boot_core(PS5WL_BOOT_DEFAULT_RAM_MIB + 192) == 0 && nops == 2);
-    /* The reserve is the core's need (page tables, stacks, disk buffers, GPU transfer buffer, page ledger), whatever the build's says. */
+    /* The reserve is the core's need (page tables, disk buffers, GPU transfer buffer, page ledger), whatever the build's says. */
     assert(boot_seen.ram_bytes == ((lkl_u64)(PS5WL_BOOT_DEFAULT_RAM_MIB + 192 - sized_reserve(PS5WL_BOOT_DEFAULT_RAM_MIB + 192)) << 20));
     nops = 0;
-    assert(ps5wl_session_boot_core(sized_reserve(4096) ? 416 : 16) == -ENOMEM && nops == 0);   /* less than the reserve: nothing would be left for the guest */
+    assert(ps5wl_session_boot_core(sized_reserve(4096) ? PS5WL_PT_RESERVE_MIB : 16) == -ENOMEM && nops == 0);   /* less than the reserve: nothing would be left for the guest */
     assert(setenv("PS5WL_LKL_RAM_MIB", "4097", 1) == 0);
     assert(ps5wl_session_boot_core(sized_reserve(4096) + 4096) == -EINVAL && nops == 0);
     assert(setenv("PS5WL_LKL_RAM_MIB", "128", 1) == 0);

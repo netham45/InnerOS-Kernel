@@ -161,7 +161,7 @@ void host_obj_reserve_fill(void);                           /* host_obj.c: top i
 void host_obj_reserve_stats(u64 *hits, u64 *misses);        /* lease-side allocations answered from the reserve / by the allocator */
 void host_spare_kick(void);                                 /* host_thread.c: wake the refill thread (spare kthreads and the object reserve) */
 int  host_spare_stopping(void);                             /* the pool is being stopped or the core is DEAD */
-void host_spare_stats(u64 *hits, u64 *misses);              /* thread_create answered from a spare kthread / launched the slow way */
+void host_spare_stats(u64 *hits, u64 *misses);              /* thread_create_on answered from a spare kthread / launched the slow way */
 u32  host_obj_live(void);
 u32  host_obj_reclaimed_last(void);
 void host_obj_reclaim(void);
@@ -211,7 +211,8 @@ struct host_rec {
     u32 pf_target;                      /* waiter's own target decision, under its semaphore bucket */
 #endif
     unsigned long stack_base, stack_size;   /* thread_stack() override */
-    unsigned long home_base, home_size;     /* a kernel thread that runs on a window stack: what the override goes back to (0: its native stack) */
+    struct lkl_task_stack *task_stack;      /* a kernel thread of Linux: the stack its work runs on (NULL: its native one) */
+    unsigned long home_base, home_size;     /* that stack: what the override goes back to (0: the native stack) */
     unsigned long paint_base, paint_size;   /* painted kernel stack (KTHREAD, STACK_PAINT) */
     u32 flags;                           /* HOST_REC_* (atomic) */
     u32 unwind_inhibit;                  /* owner thread only: >0 while it holds a sleepable BSD lock / host state across code that may run Linux (lkl_host_unwind_inhibit): DEAD must not abandon it there */
@@ -313,17 +314,13 @@ void host_timers_dump(void);                       /* one ring line: armed timer
 
 /* ---- host_mem.c ----------------------------------------------------------------- */
 void host_mem_fini(void);
-void host_stack_arena_init(unsigned long long keep); /* host_stack.c, LKL_TARGET_RAM_DONATION: task stacks from the donation's spare minus its last `keep` bytes, once the guest's RAM is taken */
-int host_stack_arena_release(void);                 /* before the donation goes back: 0, or LKL_EBUSY while a slot is handed out */
-int host_group_alloc(lki_ptr pg[4], int *single);   /* one 16 KiB group of 4 KiB pages for a kernel stack: contiguous block, else four single pages */
-void host_group_free(lki_ptr pg[4], int single);
 
 /* ---- host_stack.c ------------------------------------------------------------------ */
-int  host_stack_init(void);
-void host_stack_fini(void);
+void host_stack_init(void);
 u32  host_stack_live(void);
-int  host_stack_window_take(struct lkl_host_stack *s);
-void host_stack_window_give(struct lkl_host_stack *s);
+int  host_stack_busy(void);                         /* a thread may still run on guest memory */
+void host_stack_kthread_take(void);
+void host_stack_kthread_give(struct lkl_task_stack *s);
 int  lkl_call_on_stack(void *top, int (*fn)(void *), void *arg);
 
 /* ---- host_log.c ----------------------------------------------------------------- */

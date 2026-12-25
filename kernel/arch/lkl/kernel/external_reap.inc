@@ -278,6 +278,7 @@ int lkl_external_task_set_kthread(struct lkl_external_task *handle)
 	/* This operation is on the launcher itself, before its first exec. */
 	WRITE_ONCE(task->flags, READ_ONCE(task->flags) | PF_KTHREAD);
 	external_snapshot_task_put(task);
+	lkl_task_stack_put(lkl_external_task_take_stack(handle));	/* it never runs user code */
 #else
 	int ret = validate_handle(handle);
 
@@ -287,6 +288,7 @@ int lkl_external_task_set_kthread(struct lkl_external_task *handle)
 	if (ret < 0)
 		return ret;
 	handle->task->flags |= PF_KTHREAD;
+	lkl_task_stack_put(lkl_external_task_take_stack(handle));
 #endif
 	lkl_cpu_put();
 	return 0;

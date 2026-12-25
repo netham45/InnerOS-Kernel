@@ -23,15 +23,13 @@
 struct lkl_host_cfg {
     lkl_u32 kthread_pages;      /* kernel stack pages of every LKL kthread; 0 = LKL_HOST_KTHREAD_PAGES */
     lkl_u32 flags;              /* LKL_HOST_CFG_* */
-    lkl_u32 task_stack_pages;   /* 4 KiB pages of each external-task LKL stack (rounded up to 4); 0 = LKL_HOST_TASK_STACK_PAGES */
     lkl_u32 one_cpu_plus1;      /* 0 = no confinement (default); n = every LKL kthread restricts itself to host CPU n-1 at its start (imports->cpuset_setthread) */
 };
 #define LKL_HOST_CFG_ALLOC_AUDIT 0x2u   /* remember every host-layer M_LKL allocation; fini logs the survivors ("core: LEAK", default off) */
 #define LKL_HOST_CFG_STACK_PAINT 0x1u   /* paint each LKL kthread stack at start (stack watermark, K1 measurement) */
-#define LKL_HOST_NATIVE_PAGES  ((lkl_u32)LKL_TARGET_WINDOW_NATIVE_PAGES)     /* the native stack of a thread whose work runs on a window stack: entry, exit and the join wait */
+#define LKL_HOST_NATIVE_PAGES  ((lkl_u32)LKL_TARGET_WINDOW_NATIVE_PAGES)     /* the native stack of a thread whose work runs on a stack of Linux's: entry, exit and the join wait */
 #define LKL_HOST_KTHREAD_PAGES ((lkl_u32)LKL_TARGET_KTHREAD_PAGES)   /* 128 KiB on both targets (32 x 4 KiB, 8 x 16 KiB); K1 measures the real need (plan 4.4) */
 #define LKL_HOST_KSTACK_UNIT   ((unsigned long)LKL_TARGET_KSTACK_UNIT)
-#define LKL_HOST_TASK_STACK_PAGES 32u   /* 128 KiB + guard page per external task; K1 measures */
 
 /* Install imports, build the wait buckets, create kproc "lkl" with its anchor
  * kthread "lkl-irq".  imports/kabi must outlive the host (the core keeps its
@@ -163,8 +161,8 @@ void lkl_host_thread_forget_dead(void *td, lkl_u32 tid);
  * base == 0 clears the override. */
 void lkl_host_stack_set(unsigned long base, unsigned long size);
 
-/* thread_create for the device models' workers (boot.c puts it in their ops table): they keep their native kernel stack, unlike Linux's threads, which run on stacks in donated RAM where
- * there is some.  A device worker issues host disk I/O, and Sony's GEOM dispatches a request directly only for a caller whose stack pointer is inside its own td_kstack. */
+/* thread_create for the device models' workers (boot.c puts it in their ops table): they keep their native kernel stack, unlike Linux's threads, which run on stacks in the guest's RAM.
+ * A device worker issues host disk I/O, and Sony's GEOM dispatches a request directly only for a caller whose stack pointer is inside its own td_kstack. */
 lkl_thread_t lkl_host_device_thread_create(void (*f)(void *), void *arg);
 
 /* The calling thread (struct thread *), for core code that passes td to kern_* imports. */
@@ -287,10 +285,10 @@ int  lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva);       
 int lkl_target_ram_quiesce(void);                                                                      /* 0 = the guest's RAM may be released; EBUSY = an app that holds mappings of it has not quiesced yet (HALT waits, bounded, then returns EBUSY) */
 void lkl_target_ram_revoke(void);                                                                       /* the guest's RAM is about to be released: remove every mapping of it outside the core (exports into the app's pmap) */
 int lkl_target_ram_give_back(void);                                                                     /* 0 only once the GPU server maps no guest page (lkl_host_gpu_guest_bytes); EBUSY keeps RAM claimed */
-/* Donated, write-back memory the guest's RAM does not use, for the guest's task stacks (host_stack.c): 1 and its physical range, 0 = none.  map/unmap: read/write kernel mappings of it (0 or nonzero). */
-int  lkl_target_stack_region(unsigned long long *pa, unsigned long long *bytes);
-int  lkl_target_stack_map(unsigned long long kva, unsigned long long pa, unsigned long long bytes);
-void lkl_target_stack_unmap(unsigned long long kva, unsigned long long bytes);
+/* Donated, write-back memory the guest's RAM does not use, for the disk and transfer buffers (host_mem.c): 1 and its physical range, 0 = none.  map/unmap: read/write kernel mappings of it (0 or nonzero). */
+int  lkl_target_spare_region(unsigned long long *pa, unsigned long long *bytes);
+int  lkl_target_spare_map(unsigned long long kva, unsigned long long pa, unsigned long long bytes);
+void lkl_target_spare_unmap(unsigned long long kva, unsigned long long bytes);
 void lkl_target_ram_unmap_done(void);                                                                  /* after the last lkl_target_ram_unmap of a release (every 2 MiB leaf is back to the kernel's own page-table page), before kva_free: drops the saved PDEs */
 
 /* Base KVA of LKL RAM (0 before shmem_init/shmem_mmap) and KVA window size. */
@@ -542,25 +540,19 @@ unsigned long lkl_host_stack_high_water(unsigned long *stack_bytes);
 /* ---- per-external-task LKL stacks (plan 4.4) ------------------------------------
  *
  * Each external task runs its LKL calls on a dedicated stack: Linux depth plus
- * IRQ work on the lease holder's stack exceeds a 16 KiB kstack.  The stack is
- * kernel virtual memory (kva_alloc) backed by wired 16 KiB blocks
- * (page_block_alloc, the same unit as LKL RAM); the page below `base` is a
- * guard page that stays UNMAPPED, so running off the bottom faults instead of
+ * IRQ work on the lease holder's stack exceeds a 16 KiB kstack.  Linux
+ * allocates it in its own memory with the task (lkl_external_task_take_stack);
+ * the page below `base` is UNMAPPED, so running off the bottom faults instead of
  * silently corrupting a neighbour.  (A kernel-mode overflow fault pushes onto the
  * overflowed stack and ends in a double fault: not containable, plan 5 item 3 -
  * the guard turns silent corruption into a loud panic.)  The usable range is
  * [base, base+size); the top is base+size (16-byte aligned) for
- * lkl_call_on_stack().  A small pool recycles freed stacks.  Sleepable context. */
-struct lkl_host_stack {
-    lkl_u64 base;               /* lowest usable address; guard page is [base-4096, base) */
-    lkl_u64 size;               /* usable bytes (multiple of 16 KiB) */
-    void   *priv;               /* host bookkeeping, opaque */
-};
-int  lkl_host_stack_alloc(struct lkl_host_stack *s);      /* 0 or LKL_ENOMEM */
-void lkl_host_stack_free(struct lkl_host_stack *s);       /* records the high-water, then pools/frees */
+ * lkl_call_on_stack().  Neither call sleeps or unwinds. */
+void lkl_host_stack_take(const struct lkl_task_stack *s); /* it is an endpoint's from now on: counted (the guest's RAM stays), painted */
+void lkl_host_stack_free(struct lkl_task_stack *s);       /* no thread runs on it any more: records the high-water, then back to Linux */
 lkl_u32 lkl_host_stack_abandon(void);                    /* HALT only, after the proc layer is stopped: stacks still counted as handed out are leaked accounting; forget them (returns the count) so lkl_host_fini can complete */
 /* Fold the current use of a live task stack into the task-stack high water. */
-void lkl_host_stack_note(const struct lkl_host_stack *s);
+void lkl_host_stack_note(const struct lkl_task_stack *s);
 /* Deepest task-stack use in bytes since lkl_host_init (needs LKL_HOST_CFG_STACK_PAINT);
  * *stack_bytes = usable size of one task stack. */
 unsigned long lkl_host_task_stack_high_water(unsigned long *stack_bytes);

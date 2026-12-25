@@ -15,6 +15,7 @@
 #include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <asm/host_ops.h>
+#include <asm/task_stack.h>
 
 #include "xstate.h"
 
@@ -59,4 +60,5 @@ int lkl_xstate_alloc(struct task_struct *task)
 void arch_release_task_struct(struct task_struct *task)
 {
 	kvfree(task->thread.xstate);
+	lkl_task_stack_trim();
 }

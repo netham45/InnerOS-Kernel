@@ -44,7 +44,7 @@ lkl_u64 lkl_ram_linear_pa;
 #define RAM_SLOW_NS    10000000ull      /* an allocation call slower than this counts as slow (reclaim scan) */
 
 static u64 ram_size;
-static u32 chunk_failed, block_failed;       /* block_failed: shared with host_group_alloc (kernel stacks) via H_LOAD/H_STORE */
+static u32 chunk_failed, block_failed;
 static unsigned long *grp_single;          /* 1 bit per 16 KiB group of frames: built from four independent 4 KiB pages */
 /* Last shmem_init: time spent in page_block_alloc, for diagnosing a slow BOOT without a memory dump (SNAPSHOT core). */
 static struct lkl_host_ram_stats ram_st;
@@ -247,8 +247,7 @@ static void
 ram_stat_reset(void)
 {
     ram_st.alloc_ns = ram_st.max_ns = ram_st.calls = ram_st.slow = ram_st.single_groups = 0;
-    chunk_failed = 0;
-    H_STORE(&block_failed, 0);
+    chunk_failed = block_failed = 0;
 }
 
 static void
@@ -348,7 +347,7 @@ ram_headroom_probe(void)
 #if LKL_TARGET_RAM_DONATION
 /* The disk device's buffers (core/dev/dev_blk.c), mapped at the tail of the donation's spare: PS5WL_DISK_BUF_MIB of the launcher.  Handed out from the
  * front and never returned one by one: the whole region goes with the guest's RAM. */
-#define DEVBUF_BYTES (112ull << 20)
+#define DEVBUF_BYTES (48ull << 20)
 static u64 devbuf_kva, devbuf_used;
 
 /* `keep` = the bytes at the tail already taken.  Returns the tail bytes taken with the region. */
@@ -359,9 +358,9 @@ devbuf_from_spare(u64 keep)
     u64 kva;
 
     devbuf_used = 0;
-    if (!lkl_target_stack_region(&pa, &bytes) || bytes < keep + DEVBUF_BYTES || (kva = HK(kva_alloc)(DEVBUF_BYTES)) == 0)
+    if (!lkl_target_spare_region(&pa, &bytes) || bytes < keep + DEVBUF_BYTES || (kva = HK(kva_alloc)(DEVBUF_BYTES)) == 0)
         return keep;
-    if (lkl_target_stack_map(kva, pa + bytes - keep - DEVBUF_BYTES, DEVBUF_BYTES) != 0) {
+    if (lkl_target_spare_map(kva, pa + bytes - keep - DEVBUF_BYTES, DEVBUF_BYTES) != 0) {
         HK(kva_free)(kva, DEVBUF_BYTES);
         return keep;
     }
@@ -391,9 +390,9 @@ xferbuf_from_spare(u64 keep)
     unsigned long long pa = 0, bytes = 0;
     u64 kva;
 
-    if (!lkl_target_stack_region(&pa, &bytes) || bytes < keep + LKL_HOST_GPU_XFER_BYTES || (kva = HK(kva_alloc)(LKL_HOST_GPU_XFER_BYTES)) == 0)
+    if (!lkl_target_spare_region(&pa, &bytes) || bytes < keep + LKL_HOST_GPU_XFER_BYTES || (kva = HK(kva_alloc)(LKL_HOST_GPU_XFER_BYTES)) == 0)
         return keep;
-    if (lkl_target_stack_map(kva, pa + bytes - keep - LKL_HOST_GPU_XFER_BYTES, LKL_HOST_GPU_XFER_BYTES) != 0) {
+    if (lkl_target_spare_map(kva, pa + bytes - keep - LKL_HOST_GPU_XFER_BYTES, LKL_HOST_GPU_XFER_BYTES) != 0) {
         HK(kva_free)(kva, LKL_HOST_GPU_XFER_BYTES);
         return keep;
     }
@@ -503,7 +502,7 @@ ram_alloc(unsigned long size, int probe_headroom)
             }
         }
 #if LKL_TARGET_RAM_DONATION
-        host_stack_arena_init(xferbuf_from_spare(devbuf_from_spare(0)));
+        (void)xferbuf_from_spare(devbuf_from_spare(0));
         xferbuf = (void *)(unsigned long)xferbuf_kva;
 #endif
     }
@@ -521,7 +520,6 @@ ram_alloc(unsigned long size, int probe_headroom)
             want_single = 0;
             if (ram_single_group(b) == 0) {
                 single_mode = 1;
-                H_STORE(&block_failed, 1);                  /* stacks follow: no more failing/slow block requests this BOOT */
                 diag_blocks_done = ++b;
                 continue;
             }
@@ -546,13 +544,13 @@ ram_alloc(unsigned long size, int probe_headroom)
             else
                 chunk_failed = 1;
         }
-        if (m == NULL && !H_LOAD(&block_failed)) {
+        if (m == NULL && !block_failed) {
             t0 = host_op_time();
             m = HK(page_block_alloc)(BLOCK_SZ / PAGE_SZ, BLOCK_SZ);
             dt = host_op_time() - t0;
             ram_stat_note(dt);
             if (m == NULL)
-                H_STORE(&block_failed, 1);
+                block_failed = 1;
         }
         if (m == NULL) {
             if (ram_single_group(b) != 0) {
@@ -583,7 +581,7 @@ ram_alloc(unsigned long size, int probe_headroom)
     /* One ring line per BOOT: where a slow BOOT's RAM allocation time went (details in SNAPSHOT core ram_alloc_*). */
     host_log_printf("lkl-host: shmem_init ok blocks=%lu calls=%lu slow=%lu alloc_ms=%lu max_ms=%lu chunk_failed=%u block_failed=%u single_groups=%lu\n",
         (unsigned long)nblocks, (unsigned long)ram_st.calls, (unsigned long)ram_st.slow,
-        (unsigned long)(ram_st.alloc_ns / 1000000ull), (unsigned long)(ram_st.max_ns / 1000000ull), chunk_failed, H_LOAD(&block_failed),
+        (unsigned long)(ram_st.alloc_ns / 1000000ull), (unsigned long)(ram_st.max_ns / 1000000ull), chunk_failed, block_failed,
         (unsigned long)ram_st.single_groups);
     /* Before the KVA window: a first-time kernel KVA import makes the kernel grow its page tables from the same pool (a failure there is a kernel panic on the
      * PS5, not an errno), so the headroom must be known to exist first. */
@@ -765,12 +763,10 @@ lkl_host_mem_release(void)
         if (lkl_target_ram_quiesce() != 0)
             return LKL_EBUSY; /* retain every mapping, KVA and frame record */
     }
+    if (host_stack_busy())
+        return LKL_EBUSY;     /* a thread may still run on a stack in the guest's RAM */
     if (LKL_TARGET_RAM_DONATION)
         lkl_target_ram_revoke();
-#if LKL_TARGET_RAM_DONATION
-    if (ram_donated && host_stack_arena_release() != 0)
-        return LKL_EBUSY;
-#endif
     if (ram_donated && lkl_target_ram_give_back() != 0)
         return LKL_EBUSY;
 
@@ -800,7 +796,7 @@ lkl_host_mem_release(void)
         lkl_target_ram_unmap_done();                           /* only now: lkl_target_ram_unmap restored each leaf's saved PDE; kva_free below hands the range to Sony */
 #if LKL_TARGET_RAM_DONATION
     if (devbuf_kva != 0) {      /* the devices are gone: their teardown precedes this */
-        lkl_target_stack_unmap(devbuf_kva, DEVBUF_BYTES);
+        lkl_target_spare_unmap(devbuf_kva, DEVBUF_BYTES);
         HK(kva_free)(devbuf_kva, DEVBUF_BYTES);
         devbuf_kva = devbuf_used = 0;
     }
@@ -808,7 +804,7 @@ lkl_host_mem_release(void)
     if (xferbuf != NULL) {      /* the GPU device is gone too */
 #if LKL_TARGET_RAM_DONATION
         if (xferbuf_kva != 0) {
-            lkl_target_stack_unmap(xferbuf_kva, LKL_HOST_GPU_XFER_BYTES);
+            lkl_target_spare_unmap(xferbuf_kva, LKL_HOST_GPU_XFER_BYTES);
             HK(kva_free)(xferbuf_kva, LKL_HOST_GPU_XFER_BYTES);
             xferbuf_kva = 0;
         } else
@@ -861,56 +857,6 @@ lkl_host_mem_release(void)
     ram_mapped = 0;
     ram_failed = 0;
     return 0;
-}
-
-/*
- * One 16 KiB group of four 4 KiB pages for the kernel stacks (host_stack.c): the same fallback ladder as RAM, without the 1 MiB step.  A contiguous,
- * aligned 16 KiB block when the native allocator has one; else (fragmented memory, or after a block request failed and singles worked once in this BOOT)
- * four independent 4 KiB pages.  A stack is mapped into one KVA window page by page, so it never needs physical contiguity.  pg[i] = vm_page of page i; *single = 1 when
- * the pages are independent (host_group_free then releases them one by one).  0, or -1 with nothing allocated.
- */
-int
-host_group_alloc(lki_ptr pg[4], int *single)
-{
-    u32 i;
-
-    if (!H_LOAD(&block_failed)) {
-        lki_ptr m = HK(page_block_alloc)(BLOCK_SZ / PAGE_SZ, BLOCK_SZ);
-
-        if (m != NULL) {
-            u64 pa = *(u64 *)((char *)m + host_kabi->vm_page_phys_addr);
-
-            pg[0] = m;
-            for (i = 1; i < BLOCK_SZ / PAGE_SZ; i++)
-                pg[i] = HK(PHYS_TO_VM_PAGE)(pa + (u64)i * PAGE_SZ);
-            *single = 0;
-            return 0;
-        }
-    }
-    for (i = 0; i < BLOCK_SZ / PAGE_SZ; i++) {
-        pg[i] = HK(page_block_alloc)(1, PAGE_SZ);
-        if (pg[i] == NULL) {
-            while (i-- != 0)
-                HK(page_block_free)(pg[i], 1);
-            return -1;                              /* (a host that refuses single pages keeps trying blocks: no sticky flag) */
-        }
-    }
-    H_STORE(&block_failed, 1);                      /* singles work here and no block was to be had: stop paying for failing block requests this BOOT */
-    *single = 1;
-    return 0;
-}
-
-void
-host_group_free(lki_ptr pg[4], int single)
-{
-    u32 i;
-
-    if (!single) {
-        HK(page_block_free)(pg[0], BLOCK_SZ / PAGE_SZ);
-        return;
-    }
-    for (i = 0; i < BLOCK_SZ / PAGE_SZ; i++)
-        HK(page_block_free)(pg[i], 1);
 }
 
 int

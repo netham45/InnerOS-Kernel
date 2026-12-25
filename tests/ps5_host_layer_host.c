@@ -184,8 +184,7 @@ static struct lkl_host_operations *ops = &lkl_core_host_ops;
 
 int main(void)
 {
-    struct lkl_host_cfg cfg = { 0, 0, 0, 0 };
-    struct lkl_host_stack st;
+    struct lkl_host_cfg cfg = { 0, 0, 0 };
     const unsigned long ram = 64ul << 20;
     long live0;
     void *base;
@@ -256,22 +255,7 @@ int main(void)
     lkl_host_mem_release();
     CHECK(s_live == live0 && s_violations == 0);
 
-    /* kernel stacks of external tasks: 128 KiB behind a 16 KiB guard, mapped by whole groups at 16 KiB-aligned VAs */
-    CHECK(lkl_host_stack_alloc(&st) == 0);
-    CHECK((st.base & (SG - 1)) == 0 && st.size == LKL_HOST_TASK_STACK_PAGES * 4096ul);
-    {
-        unsigned char *q = (unsigned char *)(uintptr_t)st.base;
-
-        for (i = 0; i < st.size; i += 4096)
-            q[i] = (unsigned char)(i / 4096 + 1);
-        for (i = 0; i < st.size; i += 4096)
-            if (q[i] != (unsigned char)(i / 4096 + 1))
-                break;
-        CHECK(i == st.size);
-    }
-    CHECK(s_live == live0 + (long)(st.size / SG));
-    lkl_host_stack_free(&st);
-    CHECK(lkl_host_fini() == 0);                        /* the pool is drained at fini */
+    CHECK(lkl_host_fini() == 0);
     CHECK(s_live == live0 && s_mapped_groups == 0 && s_violations == 0);
     CHECK(s_free_calls == s_allocated - s_live);
 
@@ -294,9 +278,9 @@ int lkl_target_ram_map(unsigned long long kva, unsigned long long off, unsigned 
 void lkl_target_ram_unmap(unsigned long long kva, unsigned long long bytes) { (void)kva; (void)bytes; }
 void lkl_target_stats_line(void) {}
 int lkl_target_ram_direct(unsigned long bytes, unsigned long long *kva) { (void)bytes; (void)kva; return 1; }
-int lkl_target_stack_region(unsigned long long *pa, unsigned long long *bytes) { (void)pa; (void)bytes; return 0; }
-int lkl_target_stack_map(unsigned long long kva, unsigned long long pa, unsigned long long bytes) { (void)kva; (void)pa; (void)bytes; return -1; }
-void lkl_target_stack_unmap(unsigned long long kva, unsigned long long bytes) { (void)kva; (void)bytes; }
+int lkl_target_spare_region(unsigned long long *pa, unsigned long long *bytes) { (void)pa; (void)bytes; return 0; }
+int lkl_target_spare_map(unsigned long long kva, unsigned long long pa, unsigned long long bytes) { (void)kva; (void)pa; (void)bytes; return -1; }
+void lkl_target_spare_unmap(unsigned long long kva, unsigned long long bytes) { (void)kva; (void)bytes; }
 void lkl_target_ram_revoke(void) {}
 int lkl_target_ram_give_back(void) { return 0; }
 void lkl_target_ram_unmap_done(void) {}

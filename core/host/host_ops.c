@@ -123,6 +123,16 @@ ft_op_thread_create(void (*f)(void *), void *arg)
     return t;
 }
 
+static lkl_thread_t
+ft_op_thread_create_on(void (*f)(void *), void *arg, struct lkl_task_stack *stack)
+{
+    lkl_u64 t0 = lkl_ft_tsc();
+    lkl_thread_t t = host_op_thread_create_on(f, arg, stack);
+
+    LKL_FT_END("host.thread_create", t0);
+    return t;
+}
+
 static void
 ft_op_shmem_init(unsigned long size)
 {
@@ -260,6 +270,7 @@ struct lkl_host_operations lkl_core_host_ops = {
     .mutex_unlock = host_op_mutex_unlock,
 
     .thread_create = ft_op_thread_create,
+    .thread_create_on = ft_op_thread_create_on,
     .thread_detach = host_op_thread_detach,
     .thread_exit = host_op_thread_exit,
     .thread_join = host_op_thread_join,

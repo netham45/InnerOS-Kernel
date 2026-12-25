@@ -672,8 +672,21 @@ void *lkl_host_kproc(void) { return g_kproc_override ? g_kproc_override : (void 
 void *lkl_host_anchor_td(void) { return &g_anchor_td; }
 void *lkl_host_curthread(void) { return &g_anchor_td; }
 static atomic_int t_fail_stack;                            /* LKL_PROC_STEPS test: the next task stack allocation fails */
-int lkl_host_stack_alloc(struct lkl_host_stack *s)
-{ if (atomic_exchange(&t_fail_stack, 0)) return LKL_ENOMEM; void *p = arena_add(aligned_alloc(4096, 131072)); if (!p) return LKL_ENOMEM; s->base = (lkl_u64)(unsigned long)p; s->size = 131072; s->priv = p; atomic_fetch_add(&c_stack_alloc, 1); return 0; }
+static void mock_stack_put(struct lkl_task_stack *s) { arena_free_one((void *)s->base); }
+struct lkl_task_stack *lkl_external_task_take_stack(void *task)     /* the stack, its record above it */
+{
+    unsigned char *p;
+    struct lkl_task_stack *s;
+
+    CHECK(task != NULL);
+    if (atomic_exchange(&t_fail_stack, 0)) return NULL;
+    p = arena_add(aligned_alloc(4096, LKL_TASK_STACK_SIZE + 4096));
+    if (!p) return NULL;
+    s = (void *)(p + LKL_TASK_STACK_SIZE); s->base = (unsigned long)p; s->size = LKL_TASK_STACK_SIZE; s->put = mock_stack_put;
+    return s;
+}
+void lkl_host_stack_take(const struct lkl_task_stack *s) { CHECK(s->size == LKL_TASK_STACK_SIZE); atomic_fetch_add(&c_stack_alloc, 1); }
+void lkl_host_stack_free(struct lkl_task_stack *s) { atomic_fetch_add(&c_stack_free, 1); s->put(s); }
 void lkl_host_stats(struct lkl_host_stats *o)            /* what proc_step_note snapshots (LKL_PROC_STEPS only): the stacks this test handed out */
 { memset(o, 0, sizeof(*o)); o->ntask_stack = (lkl_u32)(atomic_load(&c_stack_alloc) - atomic_load(&c_stack_free)); o->nkthread = 7; o->nobject = 11; }
 static _Thread_local int t_is_kthread;
@@ -798,20 +811,6 @@ static void op_mutex_free(struct lkl_mutex *m) { live_del(m); pthread_mutex_dest
 /* g_lock_unwind_n > 0: under DEAD a kthread's contended host mutex_lock unwinds (the real host: host_mutex.c mutex_wait2) WITHOUT taking the lock:
  * to its innermost entry frame, or - a kthread with no frame - out of the thread.  Counted down per unwind. */
 static _Atomic int g_lock_unwind_n; static atomic_int c_lock_unwinds;
-/* g_stack_free_unwind_n > 0: under DEAD a kthread's stack free unwinds INSIDE the pool lock (the real host: host_op_mutex_lock contended -> host_dead_unwind):
- * the stack is dropped from the live accounting (priv cleared first, as the real one) and the thread unwinds to its entry frame / out of the thread. */
-static _Atomic int g_stack_free_unwind_n; static atomic_int c_stack_unwinds;
-void lkl_host_stack_free(struct lkl_host_stack *s)
-{
-    void *p = s->priv;
-    s->priv = NULL; atomic_fetch_add(&c_stack_free, 1);
-    if (g_dead && t_is_kthread && atomic_load(&g_stack_free_unwind_n) > 0 && atomic_fetch_sub(&g_stack_free_unwind_n, 1) > 0) {
-        atomic_fetch_add(&c_stack_unwinds, 1);
-        if (t_dead_jb) longjmp(*t_dead_jb, 1);
-        pthread_exit(NULL);
-    }
-    arena_free_one(p);
-}
 static void op_mutex_lock(struct lkl_mutex *m)
 {
     if (g_dead && t_is_kthread && atomic_load(&g_lock_unwind_n) > 0 && atomic_fetch_sub(&g_lock_unwind_n, 1) > 0) {
@@ -2979,17 +2978,13 @@ static void t_reaper_frames(void)
     atomic_store(&g_dead, 0);
 }
 
-/* v15.2: DEAD during orphan_drive, and DEAD unwinding the stack pool lock inside the dead sweep.  (a) a process FreeBSD killed in user mode leaves
- * an orphan endpoint; the lkl-orphan kthread adopts its Linux task outside any entry frame and DEAD arrives inside that call: the unwind used to
- * end the kthread without orphan_complete (orphans=1 for ever, fini EBUSY).  (b) under DEAD every endpoint release goes through the stack pool lock;
- * a contended host mutex unwinds the releaser (the reaper, the orphan thread) and its remaining accounting was lost with it. */
-static void t_dead_orphan_and_sweep(void)
+/* v15.2: DEAD during orphan_drive.  A process FreeBSD killed in user mode leaves an orphan endpoint; the lkl-orphan kthread adopts its Linux task outside
+ * any entry frame and DEAD arrives inside that call: the unwind used to end the kthread without orphan_complete (orphans=1 for ever, fini EBUSY). */
+static void t_dead_orphan(void)
 {
     struct mproc *init = start_init();
     unsigned long long r = 0;
-    int unw0 = atomic_load(&c_stack_unwinds);
 
-    /* (a) */
     user_cmd(init, 56, 0, &r);
     struct mproc *c = mp_by_lpid_wait((int)r);
     CHECK(c != NULL);
@@ -3002,21 +2997,6 @@ static void t_dead_orphan_and_sweep(void)
     CHECK_EQ(g_kthreads_live, 0);
     for (struct mproc *q = g_mprocs; q; q = q->next) if (!q->is_thread) CHECK(q->reaped && q->freed);
     CHECK_EQ(g_mem_out, 0);
-    atomic_store(&g_dead, 0);
-
-    /* (b) */
-    init = start_init();
-    for (int i = 0; i < 5; i++) { user_cmd(init, 56, 0, &r); (void)mp_by_lpid_wait((int)r); }
-    atomic_store(&g_stack_free_unwind_n, 3);                  /* the first three stack frees under DEAD unwind inside the pool lock */
-    atomic_store(&g_dead, 1);
-    CHECK_EQ(drain_dead_until_fini(8000), 0);
-    for (int i = 0; i < 3000 && atomic_load(&g_kthreads_live) != 0; i++) usleep(1000);
-    CHECK_EQ(g_kthreads_live, 0);
-    CHECK(atomic_load(&c_stack_unwinds) > unw0);              /* the injection really hit a releaser */
-    CHECK_EQ(c_parked, 0);
-    for (struct mproc *q = g_mprocs; q; q = q->next) if (!q->is_thread) CHECK(q->reaped && q->freed);
-    CHECK_EQ(g_mem_out, 0);
-    atomic_store(&g_stack_free_unwind_n, 0);
     atomic_store(&g_dead, 0);
 }
 
@@ -4303,7 +4283,7 @@ int main(void)
     t_thread_start_dead();
     t_thread_start_dead_in_body();
     t_reaper_frames();
-    t_dead_orphan_and_sweep();
+    t_dead_orphan();
     t_thread_detach_dead();
     t_dead_sweep_signals_the_process_thread();
     t_kthread_cleanup_dead();

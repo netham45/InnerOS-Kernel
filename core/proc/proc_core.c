@@ -581,22 +581,12 @@ proc_call_nounwind(void (*fn)(void *), void *arg)
     return 0;
 }
 
-static void
-stack_free_body(void *a)
-{
-    struct lkl_endpoint *ep = a;
-
-    lkl_host_stack_free(&ep->stack);
-}
-
 void
 proc_ep_release_resources(struct lkl_endpoint *ep)
 {
-    if (ep->stack_valid) {
-        /* Unwound inside the pool lock (HALT with many endpoints leaving at once): the stack is lost to the pool, not to the accounting - the
-         * host layer already dropped it from its live count and RESET unmaps the RAM.  What must not be lost is the caller's remaining work. */
-        (void)proc_call_nounwind(stack_free_body, ep);
-        ep->stack_valid = 0;
+    if (ep->stack != NULL) {
+        lkl_host_stack_free(ep->stack);
+        ep->stack = NULL;
     }
 }
 
@@ -782,19 +772,20 @@ proc_ep_new(void *handle, void *owner, int action, const struct lkl_vec_regs *re
 #if defined(LKL_PF) && LKL_PF
     ep->kt.pf_global_tgid = ep->linux_pid != 0 ? (u32)id.thread_group_id : 0;
 #endif
-    if (lkl_host_stack_alloc(&ep->stack) != 0) {
+    ep->stack = lkl_external_task_take_stack(handle);
+    if (ep->stack == NULL) {
         proc_step_note(PS_EP_STACK, LKL_ENOMEM);
         PHOST->sem_free(ep->done);
         proc_free(ep);
         return NULL;
     }
-    ep->stack_valid = 1;
+    lkl_host_stack_take(ep->stack);
     ep->kt.handle = handle;
-    ep->kt.stack_base = ep->stack.base;
-    ep->kt.stack_size = ep->stack.size;
+    ep->kt.stack_base = ep->stack->base;
+    ep->kt.stack_size = ep->stack->size;
     if (lkl_vec_ktask_register(&ep->kt) != 0) {
         proc_step_note(PS_EP_KTASK, LKL_ENOMEM);
-        lkl_host_stack_free(&ep->stack);
+        lkl_host_stack_free(ep->stack);
         PHOST->sem_free(ep->done);
         proc_free(ep);
         return NULL;

@@ -20,7 +20,7 @@ CORE_LKL_SOURCE ?= vendor/lkl
 CORE_JOBS ?= 2
 CORE_KERNEL_CACHE ?= $(HOME)/.cache/lkl-core/kernel-v1
 CORE_KERNEL_CACHE_GB ?= 12
-# The console's kernel fragment (config/lkl-ps5.config: 256 MiB vmalloc window, /proc counters, scanout contiguity), also the FreeBSD test build's: the kernel is stock 4 KiB either way.
+# The console's kernel fragment (config/lkl-ps5.config: 576 MiB vmalloc window, /proc counters, scanout contiguity), also the FreeBSD test build's: the kernel is stock 4 KiB either way.
 CORE_PS5_KERNEL ?= 1
 # Opt-in PS5 guest THP (docs/PS5_PT_CAPACITY_DESIGN.md L1): the kernel gets config/lkl-ps5-thp.config AND the core defines LKL_PS5_MAP2M (2 MiB leaf capability); both or neither (pack.py enforces it). Default OFF.
 CORE_THP ?= 0
