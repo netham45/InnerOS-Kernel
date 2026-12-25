@@ -64,7 +64,7 @@ static_assert(VGTT_BUDDY_UNITS == VGTT_BLOCK / VGTT_UNIT);
 #define VGTT_OOM_HOLD		(5 * HZ)			/* the OOM killer waits this long for a killed process's GPU pages */
 #define VGTT_BLOCK_PATIENCE	(2 * HZ)			/* a buffer makes room for its blocks while it got one within this long ... */
 #define VGTT_BLOCK_DEADLINE	(15 * HZ)			/* ... and for this long in all; then it takes only what is free */
-#define VGTT_SHORT_HOLD		(2 * HZ)			/* games' buffers larger than what was found then are refused at once for this long, or until GPU memory is freed */
+#define VGTT_SHORT_HOLD		(2 * HZ)			/* games' buffers larger than what was found then wait for no blocks for this long, or until GPU memory is freed */
 #define VGTT_PENDING_YOUNG	(3 * HZ)			/* a freed buffer is "about to come back" this long */
 #define VGTT_PENDING_WAIT	(2 * HZ)			/* longest an allocation waits for it */
 #define VGTT_OOM_WAIT		HZ				/* longest the OOM killer waits for it */
@@ -360,12 +360,17 @@ static bool vgtt_fits(enum vgtt_class cls, u64 bytes)
 }
 
 /*
- * A game that is refused a buffer tries smaller ones, dozens in a row and under a lock of its own (DXVK).  Only the first of them waits for blocks that do not
- * come.  vgtt.lock held.
+ * A game that is refused a buffer tries smaller ones, dozens in a row and under a lock of its own (DXVK).  Only the first of them waits for blocks that do not come;
+ * for a while the next ones take what is free.
  */
 static bool vgtt_short_of(u64 bytes)
 {
-	return bytes > vgtt.short_of.found && vgtt.freed_pages == vgtt.short_of.freed_pages && time_before(jiffies, vgtt.short_of.until);
+	bool is_short;
+
+	spin_lock(&vgtt.lock);
+	is_short = bytes > vgtt.short_of.found && vgtt.freed_pages == vgtt.short_of.freed_pages && time_before(jiffies, vgtt.short_of.until);
+	spin_unlock(&vgtt.lock);
+	return is_short;
 }
 
 static void vgtt_came_short(u64 found)
@@ -391,10 +396,6 @@ static int vgtt_charge(enum vgtt_class cls, u64 bytes)
 		long left;
 
 		spin_lock(&vgtt.lock);
-		if (cls == VGTT_GAME && vgtt_short_of(bytes)) {
-			spin_unlock(&vgtt.lock);
-			return -ENOMEM;
-		}
 		available = vgtt_available(cls);
 		if (vgtt_ledger_fits(&vgtt.led, cls, bytes, available)) {
 			vgtt.led.promised += bytes;
@@ -719,6 +720,8 @@ static int vgtt_alloc_scattered(struct virtio_gpu_gtt *g)
 	struct vgtt_clock clock;
 
 	vgtt_clock_start(&clock);
+	if (g->cls == VGTT_GAME && vgtt_short_of(g->bytes))
+		clock.start -= VGTT_BLOCK_DEADLINE;
 	while (g->bytes - g->filled >= VGTT_BLOCK) {
 		struct page *page;
 
@@ -898,7 +901,7 @@ static int vgtt_alloc(u64 bytes, enum vgtt_class cls, enum vgtt_screen screen, s
 		vgtt_blk_add(g, pfn, npages, VGTT_CONTIG, NULL);
 	} else {
 		ret = vgtt_alloc_scattered(g);
-		if (ret == -ENOMEM && cls == VGTT_GAME && !fatal_signal_pending(current))
+		if (ret == -ENOMEM && cls == VGTT_GAME && !vgtt_short_of(bytes) && !fatal_signal_pending(current))
 			vgtt_came_short(g->filled);
 	}
 	if (!ret)
