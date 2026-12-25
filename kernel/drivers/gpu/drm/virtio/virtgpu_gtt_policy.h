@@ -67,9 +67,13 @@ static inline bool vgtt_ledger_fits(const struct vgtt_ledger *l, enum vgtt_class
 	return cls == VGTT_SCREENS || bytes <= vgtt_ledger_room(l, cls, available);
 }
 
-/* The Vulkan heap a program that could hold @room bytes now is told, and OpenGL's video memory. */
+/*
+ * The Vulkan heap a program that could hold @room bytes now is told.  Its driver takes a thirteenth more for itself, in pool chunks out of
+ * the same room (Shadow of the Tomb Raider: 479 MiB beside 6225).
+ */
 static inline u64 vgtt_heap(u64 room)
 {
+	room -= room / 14;
 	return room < VGTT_HEAP_MIN ? VGTT_HEAP_MIN : room / VGTT_HEAP_UNIT * VGTT_HEAP_UNIT;
 }
 

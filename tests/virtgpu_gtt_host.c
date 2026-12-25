@@ -85,13 +85,14 @@ static void test_console(void)
 
     assert(get(&g, VGTT_DESKTOP, 1200 * MiB) && get(&g, VGTT_SCREENS, 96 * MiB));
     told = heap(&g);
-    assert(told == 7296 * MiB);
+    assert(told == 6784 * MiB);
     /* Shadow of the Tomb Raider: five sixths of that, its driver's memory, and a desktop that grows to its measured peak meanwhile */
     assert(get(&g, VGTT_GAME, told / 6 * 5) && get(&g, VGTT_POOL, 479 * MiB) && get(&g, VGTT_DESKTOP, 401 * MiB));
     g.gpu[VGTT_GAME] = g.gpu[VGTT_POOL] = 0;
     g.gpu[VGTT_DESKTOP] = 1200 * MiB;
     /* nothing is kept from anyone but the floor: a greedy game gets all it was told */
-    assert(fill(&g, VGTT_GAME, U) >= told);
+    assert(get(&g, VGTT_GAME, told) && get(&g, VGTT_POOL, told / 13));
+    fill(&g, VGTT_GAME, U);
     assert(g.ram - g.kernel - gpu(&g) - (VGTT_KEEP + VGTT_KEEP_DESKTOP) < U);
     /* a second program still gets a device; KWin still gets its buffers, the screen always does, and programs keep the floor */
     assert(heap(&g) == VGTT_HEAP_MIN);
@@ -99,7 +100,7 @@ static void test_console(void)
     assert(g.ram - g.kernel - gpu(&g) >= VGTT_KEEP);
     assert(get(&g, VGTT_SCREENS, 32 * MiB));
     /* the game ends: programs, the desktop or the next game may have all of it */
-    g.gpu[VGTT_GAME] = 0;
+    g.gpu[VGTT_GAME] = g.gpu[VGTT_POOL] = 0;
     assert(fill(&g, VGTT_DESKTOP, 64 * MiB) > 7000 * MiB);
 }
 
@@ -111,7 +112,7 @@ static void test_small_guest(void)
 
     assert(get(&g, VGTT_DESKTOP, 600 * MiB));
     told = heap(&g);
-    assert(told == 1536 * MiB && fill(&g, VGTT_GAME, MiB) >= told);
+    assert(told == 1408 * MiB && fill(&g, VGTT_GAME, MiB) >= told);
     assert(g.ram - g.kernel - gpu(&g) >= g.l.total / 4);
 }
 

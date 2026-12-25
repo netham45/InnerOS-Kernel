@@ -4737,7 +4737,7 @@ do_lkl_set_limits(struct gpu_dev *g, struct gpu_job *j)
     again = g->game_heap != 0 && g->pool_sub.fd >= 0;
     g->game_heap = cmd.game_heap;
     g->gl_vram = cmd.gl_vram;
-    if (again) {                                    /* what the next program is told: the capsets do not depend on it */
+    if (again) {                                    /* what the next Vulkan program is told: no capset depends on it (gl_vram does not change) */
         job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
         return;
     }

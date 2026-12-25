@@ -209,7 +209,7 @@ static struct {
 	struct shrinker *shrinker;	/* what the desktop's stock has too much of */
 
 	struct mutex told_lock;
-	u64 told;			/* what the server last told programs they can get */
+	u64 told, gl_vram;		/* what the server last told Vulkan programs, and what it tells OpenGL ones for good */
 
 	struct mutex pool_lock;
 	struct virtio_gpu_gtt **chunks;	/* chunks[i]: index i held (or pended) */
@@ -910,7 +910,7 @@ static int vgtt_alloc(u64 bytes, enum vgtt_class cls, enum vgtt_screen screen, s
 		vgtt_blk_add(g, pfn, npages, VGTT_CONTIG, NULL);
 	} else {
 		ret = vgtt_alloc_scattered(g);
-		if (ret == -ENOMEM && cls == VGTT_GAME)
+		if (ret == -ENOMEM && cls == VGTT_GAME && !fatal_signal_pending(current))
 			vgtt_came_short(g->filled);
 	}
 	if (!ret)
@@ -1200,7 +1200,10 @@ static void vgtt_refill_work(struct work_struct *work)
 
 /* ---- Venus guest-page blobs ---- */
 
-/* Tells the server how much the calling process could hold as a game, for the heaps it reports to the next Vulkan program and OpenGL's video memory. */
+/*
+ * Tells the server how much the calling process could hold as a game, for the heaps it reports to the next Vulkan program.  OpenGL's video memory is in the virgl
+ * capset, which must not change once programs read it: it stays what was free at boot.
+ */
 static int vgtt_set_limits(struct virtio_gpu_device *vgdev)
 {
 	struct vgtt_cmd_set_limits cmd = { 0 };
@@ -1217,7 +1220,10 @@ static int vgtt_set_limits(struct virtio_gpu_device *vgdev)
 		return 0;
 	}
 	cmd.hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_LKL_SET_LIMITS);
-	cmd.game_heap_bytes = cmd.gl_vram_bytes = cpu_to_le64(heap);
+	if (!vgtt.gl_vram)
+		vgtt.gl_vram = heap;
+	cmd.game_heap_bytes = cpu_to_le64(heap);
+	cmd.gl_vram_bytes = cpu_to_le64(vgtt.gl_vram);
 	ret = virtio_gpu_cmd_sync(vgdev, &cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp), NULL);
 	if (!ret && resp.type != cpu_to_le32(VIRTIO_GPU_RESP_OK_NODATA))
 		ret = -ENODEV;
