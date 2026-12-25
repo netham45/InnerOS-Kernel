@@ -80,6 +80,7 @@ RULES = {
     'steam': 'Steam opens and downloads',
     'game_gpu': 'a game gets the real GPU, on the desktop and in Steam\'s container',
     'vulkan_windows': 'a Vulkan window shows its picture',
+    'killed_program': 'a program killed with waiting GPU work leaves nothing behind',
     'game_window': "the game's picture is on the television",
     'no_copy': 'the fullscreen game goes to the display without a copy',
     'game_level': 'a game loads a level as fast as before',
@@ -107,7 +108,7 @@ RULES = {
     'crashes': 'no program crashed or was killed',
     'kernel_quiet': 'the kernel stays quiet',
 }
-PARTS = ('relaunch', 'steam', 'windows', 'game', 'desktop', 'devices', 'close')
+PARTS = ('relaunch', 'steam', 'windows', 'killed', 'game', 'desktop', 'devices', 'close')
 
 
 
@@ -427,7 +428,7 @@ def session(core, frontend, usbipd, a, parts):
     remote = f'{TB}/runs/session'
     vm(f'rm -rf {remote} && mkdir -p {remote} && cat > {remote}/config.json', input=json.dumps(config))
     kvm(f'{HOST_TO_VM} root@127.0.0.1 "umask 077; cat > /root/guest_key" < {STORE}/image/guest_key')
-    for program in ('gpu_pick', 'game_load'):               # Linux programs for the guest: built on kvmhost
+    for program in ('gpu_pick', 'gpu_killed', 'game_load'):         # Linux programs for the guest: built on kvmhost
         tool = f'{STORE}/{program}-slot{SLOT}'
         kvm(f'gcc -O2 -x c -o {tool} - -ldl -lpthread && {HOST_TO_VM} root@127.0.0.1 "cat > /root/{program}" < {tool}; r=$?; rm -f {tool}; exit $r',
             input=(HERE / f'vm/{program}.c').read_text())

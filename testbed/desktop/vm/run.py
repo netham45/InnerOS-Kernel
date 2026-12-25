@@ -6,7 +6,7 @@ load runs with its window on the television while the desktop is used around it,
 bigger program takes everything, the desktop's programs come back, and the session is closed while the disk is busy. Then the disk is compared.
 
 rows.json has one entry per rule: passed or not, and what was seen. A rule whose part didn't run is missing there, and check.py calls it "none".
-CONFIG["parts"] says which parts run: relaunch, steam, windows, game, desktop, devices, close."""
+CONFIG["parts"] says which parts run: relaunch, steam, windows, killed, game, desktop, devices, close."""
 import array
 import hashlib
 import json
@@ -407,6 +407,25 @@ def windows():
     return good, seen
 
 
+def killed_waiting():
+    """gpu_killed: a program is killed while its GPU work waits for a signal only it could give. Its memory and its context are gone within a second, and
+    another program's work goes on."""
+    program = subprocess.Popen([*SSH, 'cd game && timeout 120 ./gpu_killed 1024; echo "exit $?"'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    live = lambda: (drive.gpu_stats() or {'ctx_live': float('nan')})['ctx_live']
+    seen, contexts, held = [], [], 0
+    for line in program.stdout:
+        if '"waits"' in line:
+            held = live()
+        elif '"kill"' in line:
+            start = time.monotonic()
+            while not (gone := live()) < held and time.monotonic() - start < 5:
+                time.sleep(0.02)
+            contexts.append(round(time.monotonic() - start, 2) if gone < held else 'never')
+        seen.append(line.strip())
+    passed = seen[-1:] == ['exit 0'] and len(contexts) == 2 and all(s != 'never' and s <= 1 for s in contexts)
+    return passed, f'the context was gone after {contexts} s; ' + ' '.join(s for s in seen if '"kill"' not in s)
+
+
 class Game:
     """game_load play: it reports every level and shows a picture all the time."""
 
@@ -572,7 +591,7 @@ def main():
         outcome['ssh_s'] = seen['desktop_s']
         step('desktop at rest', lambda: None, changes=False)
         others = []
-        for tool in ('gpu_pick', 'game_load'):
+        for tool in ('gpu_pick', 'gpu_killed', 'game_load'):
             with open(f'/root/{tool}', 'rb') as f:
                 subprocess.run([*SSH, f'mkdir -p game game-files && cat > game/{tool} && chmod +x game/{tool}'], stdin=f, timeout=60, check=True)
         root('mount -o ro /dev/vdc /home/bazzite/game-files')
@@ -583,6 +602,8 @@ def main():
             others.append(beside('game_gpu', game_gpu))
         if 'windows' in PARTS:
             row('vulkan_windows', *windows())
+        if 'killed' in PARTS:
+            row('killed_program', *killed_waiting())
         step('open Konsole', app('konsole', "konsole -e bash -c 'while :; do date +%T.%N; ls -la --color /usr/bin | head -40; sleep 0.3; done'"), settle=2)
         step('open Dolphin', app('dolphin', 'dolphin /usr/share'), settle=2)
         if 'game' in PARTS:

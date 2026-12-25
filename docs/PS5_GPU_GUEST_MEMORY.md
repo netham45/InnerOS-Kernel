@@ -36,7 +36,7 @@ Every entry is a `struct virtio_gpu_mem_entry`; addresses are multiples of 16 Ki
 | `0x0f04 LKL_POOL_TAKE` | `chunk_index` | OK_NODATA = the pages are the guest's again; ERR_UNSPEC = still in use, retry at the next pool event |
 | `0x0f05 LKL_BACKING_NONE` | `resource_id` | OK_NODATA: no CPU backing will come for it (see BACKING hold) |
 | `0x0f06 LKL_PROOFS` | - | `0x1181 LKL_RESP_PROOFS {le32 count, pad; le32 resource_ids[count <= 64]}`: resources whose pages the server proved unmapped since the last read |
-| `0x0f07 LKL_CTX_CLOSING` | hdr.ctx_id | OK_NODATA: the guest's DRM file is closing; the server drops that context's devices at once (before CTX_DESTROY, which may wait for proofs), once their work has run, and still answers the fences of that work; CTX_DESTROY is answered at once and the connection closes after the last of them |
+| `0x0f07 LKL_CTX_CLOSING` | hdr.ctx_id | OK_NODATA: the guest's DRM file is closing; the server drops that context's devices at once (before CTX_DESTROY, which may wait for proofs), once their work has run (work that waits for a semaphore or an event only that program would have signalled is ended: vkr 0231), and still answers the fences of that work; CTX_DESTROY is answered at once and the connection closes after the last of them |
 
 **Errors of a create that gives pages** (CREATE_3D_STORAGE, guest-page blob, POOL_GIVE):
 
