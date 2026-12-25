@@ -44,7 +44,7 @@ HOST = 'kvmhost'
 STORE = '/root/dgate'                       # on kvmhost: the installed Bazzite disk, the FreeBSD base, built pieces
 TB = '/home/builder/tb'                     # in the VM
 SLOT = int(os.environ.get('TB_SLOT') or 2)  # kvm-kmod.py's VM slot
-BUILD_SLOT, BUILD_VM_MIB, BUILD_ROOM_MIB, BUILD_CPUS, VM_CPUS = 6, 4096, 6144, 4, 6
+BUILD_SLOT, BUILD_VM_MIB, BUILD_ROOM_MIB, BUILD_CPUS, VM_CPUS = 6, 4096, 8192, 4, 6
 GUEST_MIB, HOST_MIB = int(os.environ.get('TB_GUEST_MIB') or 10240), 736     # the guest's memory as on the console, GPU memory included; the host's own GPU memory
 VM_MIB = GUEST_MIB + 2560
 OTHER_LIMIT = 'systemd-run --scope -q -p MemoryMax=2G'
@@ -201,9 +201,7 @@ def prepare(core_rev, frontend_rev, usbipd_rev):
         return pieces
     lock, slot = lane('build'), SLOT
     try:
-        while int(kvm("awk '/MemAvailable/ { print $2 }' /proc/meminfo").stdout) >> 10 < BUILD_ROOM_MIB:         # a session's VM may be growing
-            log(f'waiting until {HOST} has {BUILD_ROOM_MIB} MiB free')
-            time.sleep(30)
+        room(BUILD_ROOM_MIB)                                # a session's swap disk may still be growing
         use_slot(BUILD_SLOT)
         build_pieces(core_rev, frontend_rev, usbipd_rev, options, pieces, [n for n in pieces if not have(n)])      # someone else may have built them meanwhile
     finally:
@@ -297,7 +295,7 @@ def vm_up(mib, cpus=VM_CPUS, disks=True):
         kvm(f'cp --sparse=always /root/klkl/slot{SLOT}/disk.qcow2 {base}.new && chmod 444 {base}.new && mv {base}.new {base}', timeout=600)
     harness('reset', timeout=300)
     log(f'starting the VM: slot {SLOT}, {mib} MiB, {cpus} CPUs')
-    data = ('--data-disk', f'{STORE}/image/bazzite.raw', '--data-disk', game_disk(), '--usb-stick', f'{STORE}/stick{SLOT}.img') if disks else ()
+    data = ('--data-disk', f'{STORE}/image/bazzite.raw', *fast_disks(mib), '--usb-stick', f'{STORE}/stick{SLOT}.img') if disks else ()
     for attempt in range(60):
         try:
             return harness('up', '--tier', '14', '--mem-mib', str(mib), '--smp', str(cpus), '--timeout', '300', '--base-image', base, *data)
@@ -317,6 +315,28 @@ def game_disk():
             f'gcc -O2 -x c -o game_load.once - -ldl -lpthread; ./game_load.once files game-files 2048; mke2fs -q -t ext4 -d game-files {disk}.new 2304M; '
             f'chmod 444 {disk}.new; mv {disk}.new {disk}; rm -rf game-files game_load.once', input=(HERE / 'vm/game_load.c').read_text(), timeout=900)
     return disk
+
+
+def fast_disks(vm_mib):
+    """Disks nearer to the console's: kvmhost's own turn, so a page took milliseconds that the console's drive has in 0.1 ms. The game's files and the
+    swap disk are in memory (only what is written: 4 GiB of swap in this run); what the guest writes to its root goes to a file, and an fsync waits for
+    no disk."""
+    ram, files = f'/dev/shm/dgate-slot{SLOT}', game_disk()
+    kvm(f'rm -rf {ram}')
+    room(vm_mib + 7168)
+    kvm(f'mkdir {ram} && cp {files} {ram}/game-files.raw && truncate -s 8G {ram}/swap.raw && rm -f {STORE}/upper{SLOT}.raw && '
+        f'truncate -s $(stat -c %s {STORE}/image/bazzite.raw) {STORE}/upper{SLOT}.raw', timeout=300)
+    return '--data-disk', f'{ram}/game-files.raw', '--scratch-disk', f'{ram}/swap.raw', '--scratch-disk', f'{STORE}/upper{SLOT}.raw'
+
+
+def room(mib):
+    """Waits until kvmhost has this much memory free."""
+    noted = False
+    while int(kvm("awk '/MemAvailable/ { print $2 }' /proc/meminfo").stdout) >> 10 < mib:
+        if not noted:
+            log(f'waiting until {HOST} has {mib} MiB free')
+        noted = True
+        time.sleep(15)
 
 
 def lane(name):
@@ -378,7 +398,7 @@ def session(core, frontend, usbipd, a, parts):
     deployment = json.loads(kvm(f'cat {STORE}/image/deployment.json').stdout)
     ostree, mounts = bazzite_boot(deployment)
     config = {'core': core, 'frontend': frontend, 'usbipd': usbipd, 'parts': list(parts), 'game': {}, 'pads': '"--pad-input"' in git(ROOT, 'show', f'{a.core}:tools/lklctl/lklctl.c'), 'guest_mib': GUEST_MIB, 'host_mib': HOST_MIB, 'guest_cpus': VM_CPUS,
-              'swap_mib': 8192, 'display': a.display, 'small': a.small, 'mounts': mounts, 'baseline': json.loads((HERE / 'game-baseline.json').read_text()),
+              'display': a.display, 'small': a.small, 'mounts': mounts, 'baseline': json.loads((HERE / 'game-baseline.json').read_text()),
               'stick_sha256': kvm(f'sha256sum < {STORE}/stick{SLOT}.img').stdout.split()[0], 'home_on_disk': deployment['root'].split('/deploy/')[0] + '/deploy/' +
               deployment['root'].split('/deploy/')[1].split('/')[0] + '/var/home/bazzite',
               'cmdline': f'loglevel=7 printk.devkmsg=on console=ttyLKL0 {ostree} zswap.enabled=0'}
@@ -469,11 +489,18 @@ def judge(out):
     recorded = sorted((float(t.split('\n', 1)[0]), t) for t in (f.read_text(errors='replace') for f in out.glob('standstill-*.txt')))
     long = [(a, b) for a, b in still if b - a >= 3]            # samples come every second
     looks = [[(at, text) for at, text in recorded if a <= at <= b + 1] for a, b in long]       # until its end, and every one says so
-    excused = [n for (_, end), n in zip(long, looks) if n and n[-1][0] >= end - 3 and all(software_driver_compiles(text) for _, text in n)]
+    excused = [(a, b) for (a, b), n in zip(long, looks) if n and n[-1][0] >= b - 3 and all(software_driver_compiles(text) for _, text in n)]
     check('queue_moves', len(excused) < len(long),
           f'longest standstill with requests waiting {max((b - a for a, b in still), default=0):.0f} s, most requests waiting '
           f'{max((behind(r["gpu"]) for r in gpu), default=None)}; {len(long)} of 3 s or more, {len(excused)} of them the software driver compiling a '
           f'shader (its stacks say so)')
+    if 'game_changes' in checks:            # a late frame is ours unless it lies in such a compile (the samples are a second apart, the clocks agree: `clock`)
+        end = next((r for r in jsonl(out / 'play.jsonl') if 'end' in r), {})
+        ours = [[at, ms] for at, ms in end.get('late', []) if not any(a - 1.5 <= at and at + ms / 1000 <= b + 1.5 for a, b in excused)]
+        count = end.get('late_frames', 1) - len(end.get('late', [])) + len(ours)
+        row = checks['game_changes']
+        row['passed'] = row['passed'] and count == 0
+        row['seen'] += f'; late frames of ours: {count} of {end.get("late_frames")}, the longest [at, ms]: {sorted(ours, key=lambda f: -f[1])[:5]}'
     # A freed resource's proofs are asked one at a time per connection, so a burst of frees queues for 5 to 15 s on this slow GPU (measured: up to
     # 13 s in the queue, under 1 s for one proof); the code has no limit of its own. What is held longer, or at the end, isn't in that queue.
     longest = {}
@@ -581,6 +608,7 @@ def main():
         finally:
             if not a.keep:
                 harness('reset', timeout=300)
+                kvm(f'rm -rf /dev/shm/dgate-slot{SLOT} {STORE}/upper{SLOT}.raw')
             desk.terminate()
         print(f'the run with its VM: {(time.monotonic() - started) / 60:.1f} min')
         return write_result(a.result or ROOT / f'testbed/artifacts/desktop/release-check-{a.label}.json', a, checks, evidence, broken)

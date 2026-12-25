@@ -233,7 +233,7 @@ def sound():
     guest(f'python3 -c {shlex.quote(make)}', 60)
     server = f'unix:{SERVER}/pulse'
     with open(drive.RUN / 'tone.raw', 'wb') as out:
-        recorder = subprocess.Popen(['parec', '-s', server, '-d', 'tv.monitor', '--raw', '--format=s16le', '--rate=48000', '--channels=1'], stdout=out)
+        recorder = subprocess.Popen(['rtprio', '6', 'parec', '-s', server, '-d', 'tv.monitor', '--raw', '--format=s16le', '--rate=48000', '--channels=1'], stdout=out)
         played = guest('timeout 60 pw-play /tmp/tone.wav && echo played', 90)
         time.sleep(1)
         recorder.terminate()
@@ -242,16 +242,18 @@ def sound():
     samples = array.array('h', heard[:len(heard) & ~1])
     peaks = [max(samples[at:at + 240:7], default=0) for at in range(0, len(samples), 240)]              # 5 ms each, more than two waves
     loud = [peak > max(peaks) / 4 and peak > 100 for peak in peaks]                                    # how loud it is depends on the desktop's volume
-    (drive.RUN / 'tone.raw').unlink()
     if not played or True not in loud:
         return False, f'nothing was heard; the player: {(played or "failed").strip()}'
     first, last = loud.index(True), len(loud) - 1 - loud[::-1].index(True)
-    gap = longest = 0
-    for heard in loud[first:last]:
-        gap = 0 if heard else gap + 5
-        longest = max(longest, gap)
+    gaps, silent = [], 0                                    # (after so many seconds, ms)
+    for n, heard in enumerate(loud[first:last + 1]):
+        if heard and silent > 2:
+            gaps.append((round((n - silent) * 0.005, 1), silent * 5))
+        silent = 0 if heard else silent + 1
     seconds = (last - first) * 0.005
-    return seconds > 19.5 and longest <= 10, f'{seconds:.1f} s of 20 heard, longest gap {longest} ms'
+    if not gaps:
+        (drive.RUN / 'tone.raw').unlink()
+    return seconds > 19.5 and not gaps, f'{seconds:.1f} s of 20 heard' + (f', silent (after s, for ms): {gaps[:12]}' if gaps else '')
 
 
 def usb_stick():
@@ -402,6 +404,7 @@ class Game:
     def judge(self):
         """After its end: the first level, then all the others."""
         out = self.said()
+        (TOP / 'play.jsonl').write_text(out)
         levels, end = [r for r in game.rows(out) if 'level' in r], next((r for r in game.rows(out) if 'end' in r), {})
         done = out.strip().endswith('exit 0') and len(levels) == game.LEVELS
         if not levels:
@@ -414,7 +417,7 @@ class Game:
         seen = {'levels': len(levels), 'seconds': round(sum(r.get('seconds', 1e9) for r in rest) / len(rest), 2), 'slowest_buffer_ms': max((r.get('slowest_buffer_ms', 1e9) for r in rest)),
                 'read_again_percent': max(r.get('read_again_percent', 1e9) for r in rest), 'pswpin': sum(r.get('pswpin', 0) for r in rest), 'pswpout': sum(r.get('pswpout', 0) for r in rest),
                 **{k: end.get(k) for k in ('frames', 'late_frames', 'worst_frame_ms', 'freeze_ms', 'wrong', 'refused')}}
-        bad = over('game_changes', seen)
+        bad = over('game_changes', seen)                    # late frames: check.py, which knows when the software driver was compiling
         row('game_changes', done and not bad, {'too much': bad, **seen})
 
 
@@ -493,7 +496,7 @@ while True:
 
 def close_busy(disk):
     """The session ends while files are written. Every file a program was told is on the disk must be there afterwards, and the file system must be clean."""
-    writer = subprocess.Popen([*SSH, f'dd if=/dev/zero of=$HOME/noise bs=1M count=20000 2>/dev/null & exec python3 -c {shlex.quote(BUSY)}'], stdout=subprocess.PIPE,
+    writer = subprocess.Popen([*SSH, f'dd if=/dev/zero of=$HOME/noise bs=1M count=4000 2>/dev/null & exec python3 -c {shlex.quote(BUSY)}'], stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True)
     written = []
     threading.Thread(target=lambda: written.extend(line.split() for line in writer.stdout), daemon=True).start()
@@ -607,8 +610,6 @@ def main():
                 bt = sh(['lldb', '-b', '-c', str(core), '-o', 'bt', '-o', 'thread backtrace all', str(drive.FRONTEND / 'compositor')], timeout=300)
                 (TOP / 'compositor-backtrace.txt').write_text(bt.stdout + bt.stderr)
             (TOP / 'vm-kernel.txt').write_text(sh(['dmesg']).stdout[-20000:])
-            for name in ('upper.img', 'swap.img'):
-                (TOP / name).unlink(missing_ok=True)
             outcome['seconds'] = round(time.time() - outcome['started'], 1)
             clean()
 

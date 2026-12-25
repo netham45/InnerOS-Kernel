@@ -159,8 +159,6 @@ def main():
         ring = (RUN / 'core-ring.log').read_text(errors='replace') if (RUN / 'core-ring.log').exists() else ''
         outcome['killed'] = re.findall(r'[^\n]*(?:Out of memory: Killed|oom-kill:)[^\n]*', ring)
         outcome['blocked'] = re.findall(r'[^\n]*blocked for more than (?:[3-9]\d|\d{3,}) seconds[^\n]*', ring)[:5]
-        for name in ('upper.img', 'swap.img'):
-            (RUN / name).unlink(missing_ok=True)
         outcome['seconds'] = round(time.time() - outcome['started'], 1)
         (RUN / 'outcome.json').write_text(json.dumps(outcome, indent=1))
 

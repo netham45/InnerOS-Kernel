@@ -9,7 +9,6 @@
   "seconds": 4,
   "read_again_percent": 5,
   "slowest_buffer_ms": 250,
-  "late_frames": 0,
   "freeze_ms": 100
  },
  "game_memory": {

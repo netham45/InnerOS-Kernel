@@ -373,17 +373,10 @@ def room_for_guest(mib):
 
 
 def disks():
-    # The installed Bazzite disk stays as it is: writes go to a sparse file over it.
-    size = int(sh(['diskinfo', '/dev/vtbd2'], check=True).stdout.split()[2])
-    with open(RUN / 'upper.img', 'wb') as f:
-        f.truncate(size)
-    with open(RUN / 'swap.img', 'wb') as f:
-        f.truncate(CONFIG['swap_mib'] << 20)
-    os.chmod(RUN / 'swap.img', 0o600)
+    # The installed Bazzite disk stays as it is: writes go to a disk over it. check.py's fast_disks() makes that one and the swap disk.
     sh(['kldload', '-n', 'geom_union'], check=True)
-    md = sh(['mdconfig', '-a', '-t', 'vnode', '-f', str(RUN / 'upper.img')], check=True).stdout.strip()
-    sh(['gunion', 'create', f'/dev/{md}', '/dev/vtbd2'], check=True)
-    return f'/dev/{md}-vtbd2.union', RUN / 'swap.img'
+    sh(['gunion', 'create', '/dev/vtbd5', '/dev/vtbd2'], check=True)
+    return '/dev/vtbd5-vtbd2.union', '/dev/vtbd4'
 
 
 def boot(disk, load=True):
@@ -392,8 +385,9 @@ def boot(disk, load=True):
     SERVER.mkdir(parents=True)
     (RUN / 'shots').mkdir(parents=True, exist_ok=True)
     sh(['sysctl', f'kern.corefile={RUN}/%N.core'], check=True)
-    # The television's loudspeaker: the core plays into a PulseAudio server, on the console our compositor's own, here FreeBSD's.
-    spawn('pulse', ['pulseaudio', '-n', '--daemonize=no', '--use-pid-file=no', '--exit-idle-time=-1', '-L', 'module-null-sink sink_name=tv rate=48000',
+    # The television's loudspeaker: the core plays into a PulseAudio server, on the console our compositor's own, here FreeBSD's. It has a CPU
+    # whenever it needs one, whatever draws: on the console the GPU does that.
+    spawn('pulse', ['rtprio', '5', 'pulseaudio', '-n', '--daemonize=no', '--use-pid-file=no', '--exit-idle-time=-1', '-L', 'module-null-sink sink_name=tv rate=48000',
                     '-L', f'module-native-protocol-unix socket={SERVER}/pulse auth-anonymous=1'], 'pulse.log')
     mesa = FRONTEND / 'mesa'
     # As on the console: one process shows the picture and serves the guest's GPU.
