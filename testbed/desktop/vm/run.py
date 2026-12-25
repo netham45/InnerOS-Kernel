@@ -198,6 +198,23 @@ def killed_session(disk):
     return seen
 
 
+# ---- Steam ----------------------------------------------------------------------------------------------------------------
+def steam_opens():
+    """Steam installs its update at every login here, because the installed disk stays as it is, and then starts itself again. It gives its update window 250 ms
+    to go (steam_window.py), and the window goes when its last frame is shown. On a desktop at rest that takes 20 ms, but seconds while the software driver
+    compiles a shader or draws the whole desktop anew; the console has a GPU for that. So nothing else is opened until Steam is there.
+    Returns how long the update window needs to go."""
+    with open(TB / 'testbed/desktop/vm/steam_window.py', 'rb') as f:
+        out = sh([*SSH, drive.ENV + 'python3 -'], stdin=f, timeout=120)
+    end = time.monotonic() + 240
+    while time.monotonic() < end and guest('pgrep -x steamwebhelper', 20) is None:
+        time.sleep(1)
+    try:
+        return sorted(json.loads(out.stdout))[1]
+    except ValueError:
+        return (out.stdout + out.stderr).strip()[-200:] or 'no answer'
+
+
 # ---- beside the game ------------------------------------------------------------------------------------------------------
 def steam_downloads():
     """Steam's own downloader takes a free server program while everything else happens."""
@@ -205,14 +222,15 @@ def steam_downloads():
           "--collect --unit=dg-download --working-directory=$HOME/sc sh -c 'for i in 1 2 3; do ./steamcmd.sh +force_install_dir $HOME/sc/app +login anonymous +app_update 896660 +quit > log 2>&1; grep -q Success log && break; done'", 120)
 
 
-def steam_state():
-    """Steam's window is there, and its downloader took 200 MiB in the time of this run, or in the minute after the rest."""
+def steam_state(closes):
+    """Steam's window is there, its downloader took 200 MiB in the time of this run, or in the minute after the rest, and its update window went in time."""
     end = time.monotonic() + 60
     while time.monotonic() < end and guest('test "$(du -sm sc/app | cut -f1)" -ge 200', 30) is None:
         time.sleep(3)
     out = guest('echo "mib $(du -sm sc/app 2>/dev/null | cut -f1)"; echo "window $(pgrep -x steamwebhelper | wc -l)"; grep -a "ERROR!" sc/log | head -3; tail -n 1 sc/log', 60) or 'no answer'
     mib, window = (int((re.search(rf'^{key} (\d+)', out, re.M) or [0, 0])[1]) for key in ('mib', 'window'))
-    return mib >= 200 and window > 0 and 'ERROR!' not in out, f'{mib} MiB downloaded, {window} processes of the Steam window; {" ".join(out.splitlines()[2:])[:200]}'
+    return (mib >= 200 and window > 0 and 'ERROR!' not in out and isinstance(closes, int) and closes <= 250,
+            f'{mib} MiB downloaded, {window} processes of the Steam window, its update window goes after {closes} ms; {" ".join(out.splitlines()[2:])[:200]}')
 
 
 def game_gpu():
@@ -560,6 +578,7 @@ def main():
         root('mount -o ro /dev/vdc /home/bazzite/game-files')
         if 'steam' in PARTS:
             step('start Steam', app('steam', 'steam'), changes=False)
+            closes = steam_opens()
             threading.Thread(target=steam_downloads, daemon=True).start()
             others.append(beside('game_gpu', game_gpu))
         if 'windows' in PARTS:
@@ -590,7 +609,7 @@ def main():
         for other in others:
             other.join(300)
         if 'steam' in PARTS:
-            row('steam', *steam_state())
+            row('steam', *steam_state(closes))
         step('desktop at the end', lambda: None, changes=False)
     except (Dead, KeyboardInterrupt) as error:
         outcome['dead'] = str(error) or 'it took too long'

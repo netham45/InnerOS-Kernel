@@ -26,7 +26,9 @@ Only the parts a change touches (no release result, exit status 2):
 
 1. The first session is frozen as the user's were: freed textures stay in use for good and the GPU queue stops (`vm/freeze.c`). It's killed, the core
    stops, and the next session starts over the same core and disk.
-2. Steam opens and downloads a free server program, a container is fetched, and vkcube shows its picture as X11 and Wayland program (`vm/run.py`).
+2. Steam installs its update, starts itself again and opens, with nothing else going on: its update window has 250 ms to close, or Steam says it is already
+   running and quits (`vm/steam_window.py` measures it). Then it downloads a free server program, a container is fetched, and vkcube shows its picture as X11
+   and Wayland program (`vm/run.py`).
 3. The game's load starts (`vm/game_load.c`): its window is looked at, windowed and fullscreen, while a USB stick is copied and a tone plays. It goes on with
    20 level changes while the desktop around it is used: menu, resolutions, zoom, 120 Hz, overview.
 4. The game quits. A bigger program takes everything, then the desktop's programs come back.

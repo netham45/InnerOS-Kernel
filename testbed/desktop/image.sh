@@ -110,7 +110,7 @@ first_boot() {
         break
     done
     guest true
-    # A login of its own, then Steam's first start: it downloads itself once, here, and never during a check.
+    # A login of its own, then Steam's first start: it downloads itself once, here. A check only installs what was downloaded.
     root 'systemctl restart display-manager'
     for _ in $(seq 1 60); do guest 'pgrep -u 1000 -x plasmashell' >/dev/null && break; sleep 5; done
     guest 'pgrep -u 1000 -x plasmashell' >/dev/null
