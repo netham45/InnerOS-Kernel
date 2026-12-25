@@ -315,6 +315,18 @@ static void test_virgl_dual(void)
      * failed: dropping the socket frees that ID server-side before retry. */
     __atomic_store_n(&srv_virgl_fail_rearm, 1, __ATOMIC_SEQ_CST);
     CHECK(virgl_create(43, SF_XRGB, SC_W, SC_H) == VR_UNSPEC);
+    {
+        int present = 1;
+
+        for (int i = 0; i < 400 && present; i++) {                      /* the server's thread sees the closed socket in its own time */
+            pthread_mutex_lock(&S.mu);
+            present = srv_virgl_find_locked(43) != NULL;
+            pthread_mutex_unlock(&S.mu);
+            if (present)
+                sleep_ms(5);
+        }
+        CHECK(!present);
+    }
     CHECK(virgl_create(43, SF_XRGB, SC_W, SC_H) == VR_OK);
     CHECK(c_res(VC_UNREF, 0, 43) == VR_OK);
     CHECK(c_ctx_destroy(15) == VR_OK && c_ctx_destroy(12) == VR_OK && c_res(VC_UNREF, 0, 70) == VR_OK);

@@ -12,6 +12,11 @@
  * framebuffers of its own, draws, hands a buffer over and frees the old ones; it stops at its first failure, as Chromium's GPU process does.
  * Effects: every few frames the compositor makes a burst of textures, a full-screen one among them, uploads into them, samples each on a
  * second texture unit and frees it at once (KWin's window switcher and zoom-out, pf296).  Nothing else uses that unit.
+ * The compositor never goes idle, and has more contexts than the one it paints with, as KWin does (its Qt Quick scenes): a mode's burst of
+ * effect textures is also made in one of QUICK_CONTEXTS, which is then left alone until its turn comes again, several modes later.
+ * Idle contexts: over its first rounds each client makes IDLE_CONTEXTS more OpenGL contexts on the same connection (as Chromium's and Qt's
+ * threads have).  Each samples a texture on the second unit, frees it, draws once more without it and is not used again until the end:
+ * the texture's memory must come back although only the client's first context goes on.  At the end each must still draw what it had bound.
  * One more program keeps the GPU busy for the whole run, and one texture of HELD_W x HELD_H is freed at the start: the test bed's Vulkan
  * layer never lets go of it (TB_HOLD_BYTES), and nothing else may notice.
  * The screen switches N times between the display's size and 1920x1080; F frames each. One JSON line per mode with what the scanout buffer
@@ -45,6 +50,10 @@
 #define MAX_CLIENTS 8
 #define PANEL_HEIGHT 62
 #define EFFECT_EVERY 5
+#define QUICK_CONTEXTS 3
+#define IDLE_CONTEXTS 8
+#define IDLE_EVERY 5
+#define IDLE_SIZE 1536
 #define HELD_W 1024
 #define HELD_H 704
 
@@ -53,6 +62,8 @@ static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_texture;
 static PFNEGLCREATEIMAGEKHRPROC create_image;
 static PFNEGLDESTROYIMAGEKHRPROC destroy_image;
 static EGLDisplay display;
+static EGLConfig egl_config;
+static EGLContext egl_context;
 static struct gbm_device *gbm;
 static unsigned failures;
 
@@ -286,12 +297,82 @@ static void egl_setup(int fd)
     if (!eglInitialize(display, NULL, NULL) || !eglBindAPI(EGL_OPENGL_ES_API) || !eglChooseConfig(display, config_attributes, &config, 1, &n) || !n)
         die("egl");
     const EGLContext context = eglCreateContext(display, config, EGL_NO_CONTEXT, context_attributes);
+    egl_config = config;
+    egl_context = context;
     if (!context || !eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, context)) die("context");
     image_texture = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
     create_image = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
     destroy_image = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
     if (!image_texture || !create_image || !destroy_image) die("no EGL images");
     shader_setup();
+}
+
+/* ---- the compositor's other contexts ---- */
+static void quick_burst(int n, GLuint under, int w, int h)
+{
+    static struct { EGLContext context; struct target into; } quick[QUICK_CONTEXTS];
+    static const EGLint attributes[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE };
+    const int k = n % QUICK_CONTEXTS;
+    const bool made = quick[k].context;
+    if (!made) quick[k].context = eglCreateContext(display, egl_config, egl_context, attributes);
+    if (!quick[k].context || !eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, quick[k].context)) die("quick context");
+    if (!made) target_make(&quick[k].into, 64, 64, "quick target");
+    effect_burst(&quick[k].into, under, w, h, true);
+    draw(quick[k].into.fbo, 64, 64, under, -1.0f, -1.0f, 2.0f, 2.0f, 1.0f);      /* the guest's driver lets go of the last effect texture */
+    glFlush();
+    if (!eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, egl_context)) die("context");
+}
+
+/* ---- idle contexts of a client ---- */
+struct idle { EGLContext context; struct target into; GLuint mark; uint32_t color; };
+
+static GLuint plain_texture(int size, uint32_t color)
+{
+    GLuint t;
+    const int part = size < 1024 ? size : 1024;
+    for (int k = 0; k < part * part; k++) effect_pixels[k] = color;
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D, t);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, part, part, GL_RGBA, GL_UNSIGNED_BYTE, effect_pixels);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    return t;
+}
+
+static void idle_make(struct idle *c, unsigned n)
+{
+    static const EGLint attributes[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE };
+    c->context = eglCreateContext(display, egl_config, egl_context, attributes);
+    if (!c->context || !eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, c->context)) die("idle context");
+    c->color = 0xff000000u | (n * 0x1d0b13u + 0x204060u);
+    target_make(&c->into, 64, 64, "idle target");
+    c->mark = plain_texture(64, c->color);
+    glActiveTexture(GL_TEXTURE1);
+    GLuint gone = plain_texture(IDLE_SIZE, 0xff00ff00u);
+    glActiveTexture(GL_TEXTURE0);
+    glViewport(0, 0, 64, 64);
+    glUseProgram(effect_program);
+    glBindTexture(GL_TEXTURE_2D, c->mark);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDeleteTextures(1, &gone);
+    draw(c->into.fbo, 64, 64, c->mark, -1.0f, -1.0f, 2.0f, 2.0f, 1.0f);      /* one texture: the guest's driver lets go of the other */
+    if (glGetError()) fail("idle context", 0);
+    glFlush();
+    if (!eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, egl_context)) die("context");
+}
+
+/* Nothing is bound again: the context must have kept its framebuffer, program and texture. */
+static void idle_check(struct idle *c)
+{
+    uint32_t got = 0;
+    if (!eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, c->context)) die("idle context");
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glReadPixels(32, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &got);
+    if (got != c->color) fail("an idle context draws the wrong colour", got ^ c->color);
 }
 
 /* ---- a client ---- */
@@ -307,6 +388,9 @@ static void client(int id, int sock)
     const int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
     if (fd < 0) die("render node");
     egl_setup(fd);
+    effect_setup();
+    static struct idle idle[IDLE_CONTEXTS];
+    unsigned nidle = 0;
     srand((unsigned)id + 1);
     char go;
     while (read(sock, &go, 1) == 1) {                    /* one round per compositor frame, as wl_surface.frame paces a program */
@@ -340,9 +424,13 @@ static void client(int id, int sock)
         memcpy(CMSG_DATA(c), &dmabuf, sizeof(int));
         if (sendmsg(sock, &msg, MSG_NOSIGNAL) < 0) break;
         close(dmabuf);
-        round++;
+        if (++round % IDLE_EVERY == 0 && nidle < IDLE_CONTEXTS) {
+            idle_make(&idle[nidle], nidle);
+            nidle++;
+        }
     }
-    printf("{\"t\":%.3f,\"name\":\"%s\",\"event\":\"client-done\",\"rounds\":%u,\"failures\":%u}\n", now_s(), who, round, failures);
+    for (unsigned i = 0; i < nidle; i++) idle_check(&idle[i]);
+    printf("{\"t\":%.3f,\"name\":\"%s\",\"event\":\"client-done\",\"rounds\":%u,\"idle_contexts\":%u,\"failures\":%u}\n", now_s(), who, round, nidle, failures);
     fflush(stdout);
     _exit(failures ? 1 : 0);
 }
@@ -564,6 +652,7 @@ int main(int argc, char **argv)
             bool pending = true;
             for (int i = 0; i < clients; i++) surface_update(&surfaces[i]);
             if (f % EFFECT_EVERY == EFFECT_EVERY - 1) effect_burst(&output.thumbnail, output.panel.texture, output.w, output.h, f + EFFECT_EVERY >= frames);
+            if (f == EFFECT_EVERY) quick_burst(n, output.panel.texture, output.w, output.h);
             output_paint(&output, back);
             glFlush();
             if (drmModePageFlip(fd, res->crtcs[0], back->fb, DRM_MODE_PAGE_FLIP_EVENT, &pending)) die("flip");

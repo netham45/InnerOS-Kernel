@@ -57,8 +57,8 @@ HOST_MIN_MIB = 736 // 2                     # compositor + display (224) and gpu
 # old: the guest donation of the console session each scenario comes from, halved (R1 26,914 s 10 GiB; R2 27,273 s 6 GiB; pf282/pf276 3 GiB;
 # BL4 6 GiB; pf286 6 GiB); acceptance runs the no-split sizing on both sides.
 OLD_GUEST_MIB = {'s1': 5120, 's2': 3072, 's3': 1536, 'r3': 1536, 'r4': 1536, 'r5': 3072, 'r6': 3072, 'r7': 3072, 'r8': 3072, 'oom': 3072, 'zink': 3072,
-                 'readback': 3072, 'killwait': 3072, 'modeswitch': 3072, 'acceptance': POOL_TOTAL_MIB - HOST_MIN_MIB}
-SCENARIOS = ('s1', 's2', 's3', 'acceptance', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'oom', 'zink', 'readback', 'killwait', 'modeswitch')
+                 'readback': 3072, 'killwait': 3072, 'modeswitch': 3072, 'vkwindow': 3072, 'acceptance': POOL_TOTAL_MIB - HOST_MIN_MIB}
+SCENARIOS = ('s1', 's2', 's3', 'acceptance', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'oom', 'zink', 'readback', 'killwait', 'modeswitch', 'vkwindow')
 SCENARIO_SECONDS = {'r7': 600, 'oom': 900, 'modeswitch': 1300}            # longest a scenario may run before it counts as hung (default 1500 s)
 SCANOUT = {'modeswitch': '3840x2160'}     # the guest gets a display of this size
 # tb-modeswitch's HELD_W x HELD_H texture: the layer never lets go of it (TB_HOLD=0 in the environment: it does, like any other)
@@ -815,13 +815,30 @@ def evaluate(out):
                        'slowest_mode_s': max((r['seconds'] for r in modes), default=None), 'failures': len(bad), 'first_failures': bad[:8],
                        'core_gpu_errors': [line[-60:] for line in re.findall(r'.*gpu io_error #.*', ring)][:8],
                        'freed_buffers': sum(n for n, _, _ in owner), 'freed_buffer_wait_ms_max': max((m for _, _, m in owner), default=None),
-                       'held_texture': held, 'pages_waited_over_5_s': waiting, 'available_mib': level, 'done': done}
+                       'held_texture': held, 'idle_contexts': sum(r.get('idle_contexts', 0) for r in rows if r['event'] == 'client-done'), 'pages_waited_over_5_s': waiting, 'available_mib': level, 'done': done}
         v['passed'] = (bool(done) and not done['black'] and not done['failures'] and len(waiting) == held and not v['checks']['core_gpu_errors'] and
-                       len(level) > 2 and level[0] - level[-1] < 64)
+                       len(level) > 2 and v['checks']['idle_contexts'] == 16 and level[0] - level[-1] < 64)
         v['failure_shown'] = bool(modes) and not v['passed']
         v['summary'] = (f"{len(v['checks']['black'])} of {len(modes)} modes ended with a black screen; {len(bad)} buffers, textures or framebuffers failed; "
                         f"{len(waiting)} freed textures waited over 5 s for their pages ({int(held)} held on purpose); free memory {level[:1]} -> {level[-1:]} MiB" if modes else
                         f'no mode shown: {bad[:1]}')
+    elif name == 'vkwindow':
+        gl = gl_results(g, '')
+        wsi = {path.stem[6:]: {'done': next((r for r in jsonl(path) if r['event'] == 'done'), None),
+                               'exit': int(path.with_suffix('.exit').read_text()) if path.with_suffix('.exit').exists() else None}
+               for path in sorted(g.glob('vkwsi-*.jsonl'))}
+        ring = out / 'host' / 'core-ring.log'
+        ring = ring.read_text(errors='replace') if ring.exists() else gzip.decompress((out / 'host' / 'core-ring.log.gz').read_bytes()).decode(errors='replace')
+        waiting = {}
+        for kind, res, ms in re.findall(r'gpu retire proof still waiting kind=(\d+) res=(\d+) waited_ms=(\d+)', ring):
+            waiting[f'{kind}/{res}'] = max(waiting.get(f'{kind}/{res}', 0), int(ms))
+        held = {k: ms for k, ms in waiting.items() if ms >= 30000}       # on a loaded software GPU a proof can take seconds
+        v['checks'] = {'programs': {k: {'clean': r['clean'], 'exit': r['exit']} for k, r in gl.items()}, 'vulkan_windows': wsi,
+                       'waited_over_5_s': len(waiting), 'waited_over_30_s': held}
+        v['passed'] = len(gl) == 20 and all(r['clean'] for r in gl.values()) and len(wsi) == 4 and all(w['exit'] == 0 for w in wsi.values()) and not held
+        v['failure_shown'] = not v['passed']
+        v['summary'] = (f"{sum(r['clean'] for r in gl.values())} of 20 GL programs and {sum(w['exit'] == 0 for w in wsi.values())} of 4 Vulkan windows clean; "
+                        f"{len(waiting)} frees waited over 5 s, {len(held)} over 30 s")
     elif name == 'readback':
         gl = gl_results(g, 'a')
         winlat_done = next((r for r in jsonl(g / 'winlat-control.jsonl') if r['event'] == 'done'), None)

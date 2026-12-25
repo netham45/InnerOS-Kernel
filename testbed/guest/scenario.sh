@@ -277,6 +277,19 @@ modeswitch) # the compositor changes modes while two programs make, share and fr
     timeout 900 sudo -n "$tb/tb-modeswitch" --switches 20 --frames 30 --clients 2 > modeswitch.jsonl 2> modeswitch.err
     ev modeswitch-done "\"exit\":$?"
     ;;
+vkwindow)   # a Vulkan window under X11 beside programs that make and free GL textures, on a busy CPU: the GPU command queue once stopped for good here
+    desktop
+    burn=; for i in 1 2 3 4 5 6; do sh -c 'while :; do :; done' & burn="$burn $!"; done
+    for n in 1 2 3 4; do
+        ev round "\"n\":$n"
+        for i in 1 2 3 4 5; do gl "$n$i" 8 512 80; done
+        vkwsi "$n" 256 80
+        gl_wait
+    done
+    kill $burn
+    ev rounds-done
+    sleep 10
+    ;;
 readback)   # window read-backs while another window keeps resizing over them (r3's control phase, no game): every read must be the frame just drawn
     desktop
     gl a1 16 512 75; gl a2 16 512 75
