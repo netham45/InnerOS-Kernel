@@ -2,7 +2,7 @@ name: Apply the dispatcher's uncommitted changes
 description: Apply a base64 xz git diff over the checked-out head (tools/ci-test.py makes it) and commit it locally.
 inputs:
   patch:
-    description: base64 of an xz compressed `git diff --binary`; empty does nothing
+    description: 'COMMIT:DIFF, the diff as base64 of an xz compressed `git diff --binary` against COMMIT; empty does nothing'
     required: false
   directory:
     description: Checkout to patch
@@ -16,6 +16,10 @@ runs:
         PATCH: ${{ inputs.patch }}
         DIRECTORY: ${{ inputs.directory }}
       run: |
-        printf %s "$PATCH" | base64 -d | xz -d | git -C "$DIRECTORY" apply --index --whitespace=nowarn
-        git -C "$DIRECTORY" -c user.name=ci -c user.email=ci@localhost commit -qm 'dispatched patch'
+        # "COMMIT:DIFF": the commit the diff was made against, which the branch may have left behind since
+        base=${PATCH%%:*}
+        git -C "$DIRECTORY" cat-file -e "$base^{commit}" 2>/dev/null || git -C "$DIRECTORY" fetch -q --depth=1 origin "$base"
+        git -C "$DIRECTORY" checkout -q "$base"
+        printf %s "${PATCH#*:}" | base64 -d | xz -d | git -C "$DIRECTORY" apply --index --allow-empty --whitespace=nowarn
+        git -C "$DIRECTORY" -c user.name=ci -c user.email=ci@localhost commit -q --allow-empty -m 'dispatched patch'
         git -C "$DIRECTORY" show --stat --format= HEAD

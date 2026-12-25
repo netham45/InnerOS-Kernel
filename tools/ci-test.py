@@ -57,7 +57,7 @@ def patch(name, paths):
             git(repo, 'add', '-A', '--', *paths, env=env)
         tree = git(repo, 'write-tree', env=env).strip()
     diff = git(repo, 'diff', '--binary', '--full-index', remote, tree, text=False)
-    return base64.b64encode(lzma.compress(diff, preset=9 | lzma.PRESET_EXTREME)).decode() if diff else ''
+    return f'{remote}:' + base64.b64encode(lzma.compress(diff, preset=9 | lzma.PRESET_EXTREME)).decode()
 
 
 def main():
