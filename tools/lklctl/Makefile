@@ -2,7 +2,7 @@
 CC ?= cc
 CFLAGS ?= -O2 -g
 INCLUDES = -I../../core/include -I../../core/host -I../../core/net -I../../core/mm \
-	-I../../include -I../../host/freebsd -I../../src/lkl
+	-I../../core/target/ps5 -I../../include -I../../host/freebsd -I../../src/lkl
 CPPFLAGS += $(INCLUDES)
 CFLAGS += -std=gnu11 -Wall -Wextra -Werror -pthread
 
