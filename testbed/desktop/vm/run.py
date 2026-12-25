@@ -228,14 +228,15 @@ def container():
 
 def sound():
     """20 s of a tone from a program in the guest, recorded where the television's loudspeaker would be: no gap in it. The user's systemd starts the player, as
-    the desktop starts its programs: one started over ssh isn't in the active session, and rtkit refuses it the priority that every sound program asks for."""
-    make = ("import math,struct,sys,wave; w=wave.open('/tmp/tone.wav','wb'); w.setparams((2,2,48000,0,'NONE','')); "
-            "one=b''.join(struct.pack('<hh',*(int(12000*math.sin(2*math.pi*440*i/48000)),)*2) for i in range(4800)); w.writeframes(one*200)")
-    guest(f'python3 -c {shlex.quote(make)}', 60)
+    the desktop starts its programs: each in a memory group of its own, not in the one of everything this check starts over ssh. It has no real-time priority.
+    pw-cat reads a file at the moment it is due. Music players read seconds ahead, as this does through a pipe of 1 MiB, 5 s."""
+    make = ("import fcntl,math,struct,sys; fcntl.fcntl(1,fcntl.F_SETPIPE_SZ,1<<20); "
+            "one=b''.join(struct.pack('<hh',*(int(12000*math.sin(2*math.pi*440*i/48000)),)*2) for i in range(4800)); sys.stdout.buffer.write(one*200)")
+    play = f'python3 -c {shlex.quote(make)} | pw-cat -p --raw --format s16 --rate 48000 --channels 2 -'
     server = f'unix:{SERVER}/pulse'
     with open(drive.RUN / 'tone.raw', 'wb') as out:
         recorder = subprocess.Popen(['rtprio', '6', 'parec', '-s', server, '-d', 'tv.monitor', '--raw', '--format=s16le', '--rate=48000', '--channels=1'], stdout=out)
-        played = guest('systemd-run --user --quiet --wait --collect -p RuntimeMaxSec=60 pw-play /tmp/tone.wav && echo played', 90)
+        played = guest(f'systemd-run --user --quiet --wait --collect -p RuntimeMaxSec=60 bash -o pipefail -c {shlex.quote(play)} && echo played', 90)
         time.sleep(1)
         recorder.terminate()
         recorder.wait(10)
