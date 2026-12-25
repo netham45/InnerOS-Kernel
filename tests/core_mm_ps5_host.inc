@@ -3579,48 +3579,51 @@ static void test_dmap_wb(void)
     free_vm(vm);
 }
 
-/* LKL_RAM_MAP_ROOM (the GPU server asks before it maps guest pages): room = domain 0's pool keeps PS5_PTPOOL_FLOOR free pages after one table page per 2 MiB (+1); an unreadable pool is ENXIO. */
+/* LKL_RAM_MAP_ROOM (the GPU server asks before it maps guest pages): the pool of the caller's title (pmap+0x280) has a page left for each 2 MiB (+1), whatever domain 0 has; a caller outside a
+ * title is held to domain 0's floor; an unreadable pool is ENXIO. */
 static void test_map_room(void)
 {
+    struct mvm *vm = new_vm();
+    struct mproc pr = { 0 };
     struct lkl_ctl_ram_args a;
     struct { char pad[8]; void *proc; char pad2[0x400]; } td;
-    unsigned acq, i;
+    unsigned *const quota = (unsigned *)(fake_text + 0x39afd90ull + 0x68 + 0x58);   /* record 1: quota, reserved */
 
+    pr.vm = vm;
     memset(&td, 0, sizeof(td));
+    td.proc = &pr;
     memset(&a, 0, sizeof(a));
     a.size = sizeof(a);
     a.cmd = LKL_RAM_MAP_ROOM;
-    pool_setup(4096, PS5_PTPOOL_FLOOR + 76);
-    ps5_ptpool_refresh();
+    vm->pmap.domain = 1;
+    pool_setup(4096, PS5_PTPOOL_FLOOR - 1);                                      /* domain 0 is short: not this title's pool */
+    quota[0] = 16384;
+    quota[1] = 16384 - 76;
     a.donated = 64ull << 20;                                                     /* 32 + 1 pages */
     CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 1);
     a.donated = 150ull << 20;                                                    /* 75 + 1: exactly the room */
     CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 1);
-    a.donated = 152ull << 20;                                                    /* 76 + 1: one page into the floor */
+    a.donated = (150ull << 20) + 1;                                              /* one page short */
     CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 0);
-    pool_setup(4096, PS5_PTPOOL_FLOOR - 1);
-    a.donated = 2ull << 20;
-    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 0);
-
-    /* Far from the floor the last refresh answers without a walk, less what was promised since; what it leaves unsure is counted under the mutex. */
-    pool_setup(4096, 2 * PS5_PTPOOL_FLOOR + 100);
-    ps5_ptpool_refresh();
-    acq = n_poolacq;
-    for (i = 0; i < 50; i++)                                                     /* 2 pages each */
-        CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 1);
-    CHECK(n_poolacq == acq);
-    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 1 && n_poolacq == acq + 1);
-    pool_setup(4096, 2 * PS5_PTPOOL_FLOOR + 1);                                  /* one page short of the margin: counted, and there is room */
-    ps5_ptpool_refresh();
-    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 1 && n_poolacq == acq + 2);
-    pool_setup(4096, PS5_PTPOOL_FLOOR + 1);
-    ps5_ptpool_refresh();
-    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 0 && n_poolacq == acq + 3);
     a.donated = ~0ull;
     CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 0);
+    a.donated = 0;
+    quota[1] = 16384;                                                            /* all of it reserved */
+    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 0);
+    quota[0] = quota[1] = 0;
+
+    vm->pmap.domain = 0;                                                         /* no title: the shared pool, down to the floor */
+    pool_setup(4096, PS5_PTPOOL_FLOOR + 76);
+    a.donated = 150ull << 20;
+    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 1);
+    a.donated = 152ull << 20;
+    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 0);
     pool_setup(0, 0);
-    a.donated = 2ull << 20;
     CHECK(lkl_target_ram_ctl(&td, &a) == 6);
+    vm->pmap.domain = 9;                                                         /* the guest's own tables */
+    CHECK(lkl_target_ram_ctl(&td, &a) == 6);
+    vm->pmap.domain = 0;
+    free_vm(vm);
 }
 
 /* host_mem.c end to end with RAM = the DMAP: BOOT's reserve, shmem_init/mmap, Linux's vmalloc window as its own reservation, an alias in the window, release */

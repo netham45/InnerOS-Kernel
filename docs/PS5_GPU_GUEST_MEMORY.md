@@ -81,7 +81,7 @@ Runs are `[offset lo, offset hi, length]` in chunks of `VT_RUNS_CHUNK` (128), an
 | RESOURCE_RETIRE `[7 PAGES, resource id, nonce]`, after the id's OWNER was DONE | - | the retire answer; DONE = every page of that 3D resource's storage unmapped |
 | RESOURCE_IMPORT `[srv_id, size lo, size hi, 1]`, no fd | - | the server's guest-page resource imported into another virgl context |
 
-The server checks with `LKL_CTL_RAM` `LKL_RAM_MAP_ROOM` (bytes in `donated`, answer in `taken`) that Sony's page-table pool keeps its floor before it maps guest pages; no room = ENOMEM for that create.
+The server checks with `LKL_CTL_RAM` `LKL_RAM_MAP_ROOM` (bytes in `donated`, answer in `taken`) that the page-table pool of its title has a page for every 2 MiB before it maps guest pages; no room = ENOMEM for that create.
 
 ## The record and teardown
 

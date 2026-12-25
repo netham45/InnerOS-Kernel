@@ -2,7 +2,7 @@
  * ps5_ptpool.h - Sony's page-table-page pool (docs/PS5_FULL_SYSTEM_RAM_DESIGN.md 8) and the core's private page-table reserve.  Owner: Ps5Mem.  Position independent, no libc.
  *
  * Proven facts (kernel_1060.bin, raw image offsets; read from instructions, console survey `vm pt pool` of artifacts/ps5-loader-review/core8-a-ring.txt):
- *   - every page-table page of every pmap comes from `0x8f7460(domain, zero)`: a per-domain pool struct at 0x39afd90 + domain*0x68 whose sleep mutex word is at +0x18 (`mtx_lock 0x4eec40`) and
+ *   - every page-table page of every pmap comes from `0x8f7460(domain, zero)`, a title's from its own domain (ps5_ptpool_room): a per-domain pool struct at 0x39afd90 + domain*0x68 whose sleep mutex word is at +0x18 (`mtx_lock 0x4eec40`) and
  *     whose free list head is at +0x20: a singly linked list of 0x30-byte nodes (`next` = first qword).  An EMPTY list is not an error: it is `panic("page table memory exhausted %td")`
  *     (0x8f7579-0x8f75a3).  There is no free counter; the pool never grows after boot.
  *   - nodes live in an array: first node +0x28, 0x30 bytes each, `s32 count` at +0x50 (domain 0: 0x2031 = 8241 nodes; the head at the first console survey pointed 3164 nodes into the array,
@@ -29,7 +29,7 @@ extern ps5_u32 ps5_pt_pool_lock, ps5_pt_pool_head, ps5_pt_pool_nodes, ps5_pt_poo
 #define PS5_PT_POOL_COUNT ps5_pt_pool_count
 #define PS5_PT_NODE_BYTES ps5_pt_node_bytes
 
-/* Pages of domain 0's pool the core never takes the last of: a DMAP leaf split (pmap_change_attr) and a mapping by the GPU server (LKL_RAM_MAP_ROOM) are refused when they would leave fewer free
+/* Pages of domain 0's pool the core never takes the last of: a DMAP leaf split (pmap_change_attr) and a mapping by a GPU server outside a title (LKL_RAM_MAP_ROOM) are refused when they would leave fewer free
  * (an empty pool is Sony's panic "page table memory exhausted", see above). */
 #define PS5_PTPOOL_FLOOR       1024u
 
@@ -118,9 +118,11 @@ void ps5_ptres_stats_get(struct ps5_ptres_stats *out);
 void ps5_ptpool_bind(ps5_u64 text_base);
 /* 0, or 6 (ENXIO: unbound or no pool struct). */
 int ps5_ptpool_read(struct ps5_ptpool *out);
-/* May a mapping take `need` table pages of domain 0's pool and leave PS5_PTPOOL_FLOOR free?  1 = yes, 0 = no, -1 = the pool cannot be read.  A program that loads asks thousands of times, and a walk reads
- * every free node under the mutex all of Sony's page tables share: the pool is walked only when the last refresh, less what was promised since, leaves no wide margin. */
-int ps5_ptpool_room(ps5_u32 need);
+/* May the process that owns `pmap` map `need` more 2 MiB windows?  1 = yes, 0 = no, -1 = its pool cannot be read.  A title's page tables come from a pool of its own: exec writes the title's
+ * container number into pmap+0x280 (10.60 0xa0284e, 13.60 0xa0122e), and that record's quota is param.json's cpuPageTableSize (64 MiB unless it says otherwise: 16384 pages, 0x9fc60c).  Each map
+ * entry, direct memory too (0x40bf2c -> 0x314670), reserves a page there for every 2 MiB window it is the first to touch, whether a table or a large leaf ends up in it, and is refused with
+ * ENOMEM when that does not fit.  A process outside a container uses domain 0's pool, whose floor this keeps. */
+int ps5_ptpool_room(const void *pmap, ps5_u32 need);
 /* The once-a-second gauge refresh (called by the trail carrier): the same walk without the pool's mutex, feeding last_free/min_free only.  Never refuses anything. */
 void ps5_ptpool_refresh(void);
 

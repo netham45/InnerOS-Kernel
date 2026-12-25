@@ -1409,9 +1409,14 @@ int lkl_target_ram_ctl(void *td, struct lkl_ctl_ram_args *a)
         e = ram_arena_step(a->count);
         break;
     case LKL_RAM_MAP_ROOM: {
-        const ps5_u64 need = a->donated / LEAF_2M + (a->donated % LEAF_2M != 0) + 1;   /* one table page per 2 MiB the mapping touches, and one more */
-        const int room = need > 0xffffull ? 0 : ps5_ptpool_room((ps5_u32)need);         /* the pool has some 8000 pages in all */
+        const ps5_u64 need = a->donated / LEAF_2M + (a->donated % LEAF_2M != 0) + 1;   /* one page per 2 MiB window the mapping touches, and one more */
+        void *vm = lkl_core_imports.vmspace_acquire_ref(*(void *const *)((char *)td + ps5_fw(PS5_FW_KABI_OFFSET_THREAD_TD_PROC)));
+        int room;
 
+        if (vm == 0)
+            return 6;
+        room = need > 0xffffull ? 0 : ps5_ptpool_room((char *)vm + lkl_core_kabi.vmspace_vm_pmap, (ps5_u32)need);
+        lkl_core_imports.vmspace_free(vm);
         if (room < 0)
             return 6;                                /* ENXIO: unreadable, the caller refuses */
         a->taken = (ps5_u32)room;

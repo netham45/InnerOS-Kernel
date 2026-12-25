@@ -24,7 +24,6 @@ ps5_u32 ps5_pt_ext_domain, ps5_pmap_domain, ps5_pt_pool_enabled, ps5_pt_pool_quo
 static ps5_u32 pt_node_domain_off;
 static ps5_u32 X_pages(void);
 static struct ps5_ptpool_stats st = { .min_free = 0xffffffffu };
-static ps5_u32 promised;                /* pages ps5_ptpool_room said yes to since last_free was counted */
 static struct ptpool_walk_slot {
     ps5_u32 walks;
     char pad[64];
@@ -111,7 +110,6 @@ static int pool_walk(struct ps5_ptpool *out, int locked)
         return 0;                                                /* a racing walk that met a stray pointer is a lower bound at best: the gauges keep their last good value */
     POOL_ADD(walks, 1);
     __atomic_store_n(&st.last_free, n, __ATOMIC_RELAXED);
-    __atomic_store_n(&promised, 0, __ATOMIC_RELEASE);
 #ifdef LKL_SMP
     ps5_u32 old = __atomic_load_n(&st.min_free, __ATOMIC_RELAXED);
 
@@ -129,20 +127,25 @@ int ps5_ptpool_read(struct ps5_ptpool *out)
     return pool_walk(out, 1);
 }
 
-int ps5_ptpool_room(ps5_u32 need)
+int ps5_ptpool_room(const void *pmap, ps5_u32 need)
 {
-    const ps5_u64 spent = __atomic_add_fetch(&promised, need, __ATOMIC_ACQUIRE);
-    struct ps5_ptpool p;
+    const int domain = *(const volatile signed char *)((const char *)pmap + PS5_PMAP_DOMAIN);
+    ps5_u32 quota, reserved;
+    ps5_u64 rec;
 
-    /* Twice the floor beyond everything promised since the last count: that count is up to a second old, and the second floor is for what the rest of the system takes meanwhile. */
-    if (__atomic_load_n(&st.last_free, __ATOMIC_RELAXED) >= spent + 2u * PS5_PTPOOL_FLOOR)
-        return 1;
-    if (ps5_ptpool_read(&p) != 0 || p.unsure)
+    if (text == 0 || domain < 0 || (ps5_u32)domain >= PS5_PT_EXT_DOMAIN)             /* that one is the guest's */
         return -1;
-    if (p.free < PS5_PTPOOL_FLOOR || p.free - PS5_PTPOOL_FLOOR < need)
-        return 0;
-    __atomic_add_fetch(&promised, need, __ATOMIC_RELAXED);
-    return 1;
+    if (domain == 0) {
+        struct ps5_ptpool p;
+
+        if (ps5_ptpool_read(&p) != 0 || p.unsure)
+            return -1;
+        return p.free >= PS5_PTPOOL_FLOOR && p.free - PS5_PTPOOL_FLOOR >= need;
+    }
+    rec = text + PS5_RAW_PT_POOL + (ps5_u64)domain * PS5_PT_POOL_STRIDE;
+    quota = __atomic_load_n((const volatile ps5_u32 *)(rec + PS5_PT_POOL_QUOTA), __ATOMIC_RELAXED);
+    reserved = __atomic_load_n((const volatile ps5_u32 *)(rec + PS5_PT_POOL_RESERVED), __ATOMIC_RELAXED);
+    return reserved <= quota && quota - reserved >= need;
 }
 
 /* The once-a-second gauge refresh (ps5_trail.c, the watchdog's carrier): the same walk WITHOUT the pool's mutex (the carrier never blocks: a held mutex is what it is there to notice).  It only feeds the pool gauges;

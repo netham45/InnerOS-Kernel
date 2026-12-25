@@ -287,8 +287,8 @@ struct lkl_ctl_prepare_args {
 #define LKL_RAM_ARENA_UNMAP   4u   /* remove the mapping and free the window */
 #define LKL_RAM_ARENA_DMAPWALK 5u  /* READ-ONLY: walk the kernel page tables for the DMAP address of every donated run and report whether it is covered (present, writable, write-back, linear); never dereferences the DMAP, cannot fault */
 #define LKL_RAM_PROBE         5u   /* READ-ONLY: for each of `count` (<= 8) 16 KiB-aligned VAs of the CALLER'S own address space, report how it is mapped: lvl[i] = 12 (4 KiB PTEs), 21 (2 MiB leaf), 30 (1 GiB leaf), 0 (not mapped); pte[i] = the raw entry (PTE0 of the group / the leaf PDE: V, RW, cache bits PWT/PCD/PAT, managed bit 0x400, NX ...); ext[i].len = the physical address it maps (0 when not mapped).  Never changes anything; usable before BOOT. Answers "what does the SDK's view of direct memory look like" (leaf or 4 KiB, write-back or not) */
-#define LKL_RAM_MAP_ROOM      6u   /* READ-ONLY, any time: may a mapping of `donated` bytes be made in the caller's process (the GPU server placing guest pages)?  `taken` = 1 when domain 0's page-table pool keeps
-                                    * PS5_PTPOOL_FLOOR pages free after one table page per 2 MiB of it (+1), 0 = refuse the mapping (ENOMEM); returns ENXIO when the pool cannot be read (refuse too), ENOSYS off the PS5 */
+#define LKL_RAM_MAP_ROOM      6u   /* READ-ONLY, any time: may a mapping of `donated` bytes be made in the caller's process (the GPU server placing guest pages)?  `taken` = 1 when the page-table pool of the
+                                    * caller's title has a page for every 2 MiB of it (+1), 0 = refuse the mapping (ENOMEM); returns ENXIO when the pool cannot be read (refuse too), ENOSYS off the PS5 */
 #define LKL_RAM_MAX_EXTENTS   16u
 struct lkl_ram_extent {
     lkl_u64 va;
