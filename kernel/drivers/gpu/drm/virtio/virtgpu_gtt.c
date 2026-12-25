@@ -87,7 +87,7 @@ struct vgtt_owner {
 	struct hlist_node node;
 	struct pid *pid;	/* the allocating process (thread group) */
 	unsigned long pages;
-	unsigned long told;	/* the pages its last Vulkan start was told it can have; 0: it was told nothing */
+	unsigned long told;	/* the pages it could have had when Vulkan last started in it, its driver's included; 0: it did not */
 	unsigned int refs;
 	unsigned long oom_since;	/* jiffies when the OOM killer first waited for it (0: never) */
 };
@@ -1287,14 +1287,15 @@ static int vgtt_set_limits(struct virtio_gpu_device *vgdev, struct vgtt_owner *o
 {
 	struct vgtt_cmd_set_limits cmd = { 0 };
 	struct virtio_gpu_ctrl_hdr resp;
-	u64 heap = (u64)lkl_virtgpu_task_gpu_pages(current) << PAGE_SHIFT;
+	u64 heap, room = (u64)lkl_virtgpu_task_gpu_pages(current) << PAGE_SHIFT;
 	int ret;
 
 	spin_lock(&vgtt.lock);
-	heap = vgtt_heap(heap + vgtt_ledger_room(&vgtt.led, vgtt_available(VGTT_GAME, false)));
+	room += vgtt_ledger_room(&vgtt.led, vgtt_available(VGTT_GAME, false));
 	spin_unlock(&vgtt.lock);
+	heap = vgtt_heap(room);
 	if (owner)
-		vgtt_owner_tell(owner, heap >> PAGE_SHIFT);
+		vgtt_owner_tell(owner, max(room, heap) >> PAGE_SHIFT);	/* a heap is no limit in Vulkan: a program that takes some more gets what its driver leaves */
 	mutex_lock(&vgtt.told_lock);
 	if (heap == vgtt.told) {
 		mutex_unlock(&vgtt.told_lock);
