@@ -11,6 +11,9 @@
  * connection is this thread's to close; from then on it is the guest's until CLOSED, which this thread carries out, as it does whatever is left when it
  * ends.  The guest polls events from the table, so a glue that starts late, or a device that left before anyone asked, need no replay queue.
  *
+ * A core that would not stop can still run beside a newer one, and asks for the devices as well.  Each request carries `term`, the PS5's uptime when this
+ * core's thread started: usbipd gives the devices to the core with the highest one, whoever held them.
+ *
  * Nothing here prints: failures are counters (LKL_SNAP_USBIP).
  */
 #include <stddef.h>
@@ -126,6 +129,7 @@ static struct {
     lkl_u32 up, stop, kick, inflight;
     lkl_u32 events, traffic;                     /* what the guest's interrupt is for: LKL_HOST_USB_READY */
     unsigned long handles;
+    lkl_u32 term;                                /* in the request's status field, which is unused there */
     struct lkl_snap_usbip st;
 } U;
 
@@ -362,7 +366,8 @@ link_connect(struct link *l)
 static int
 link_ask(struct link *l, unsigned code, unsigned answer, const void *body, unsigned long length)
 {
-    lkl_u8 op[8] = { USBIP_VERSION >> 8, USBIP_VERSION & 0xff, (lkl_u8)(code >> 8), (lkl_u8)code, 0, 0, 0, 0 };
+    lkl_u8 op[8] = { USBIP_VERSION >> 8, USBIP_VERSION & 0xff, (lkl_u8)(code >> 8), (lkl_u8)code,
+                    (lkl_u8)(U.term >> 24), (lkl_u8)(U.term >> 16), (lkl_u8)(U.term >> 8), (lkl_u8)U.term };
     int e = send_all(l->fd, op, sizeof(op));
 
     if (e == 0 && length != 0)
@@ -833,6 +838,7 @@ lkl_usbip_init(void)
     if (__atomic_load_n(&U.up, __ATOMIC_ACQUIRE))
         return LKL_EALREADY;
     zero(&U, sizeof(U));
+    U.term = (lkl_u32)(OPS->time() / 1000000000ull) + 1;      /* cores from before this send 0 */
     U.lock = lkl_host_hlock_alloc();
     if (U.lock == NULL)
         return LKL_ENOMEM;

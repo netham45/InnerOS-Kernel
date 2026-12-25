@@ -322,6 +322,8 @@ sconn_close(struct sconn *c)
     c->fd = -1;
 }
 
+static lkl_u32 srv_term;                             /* the last request's */
+
 static void
 serve(struct sconn *c)                               /* srv_mu held */
 {
@@ -330,6 +332,12 @@ serve(struct sconn *c)                               /* srv_mu held */
 
     if (srv_mute)
         return;
+    {   /* which core asks: how long the machine had been up when its thread started */
+        const lkl_u32 term = (lkl_u32)c->in[4] << 24 | (lkl_u32)c->in[5] << 16 | (lkl_u32)c->in[6] << 8 | c->in[7];
+
+        CHECK(term != 0 && term >= srv_term && term <= (lkl_u32)(now_ns() / 1000000000ll) + 1);
+        srv_term = term;
+    }
     memcpy(out, (const unsigned char[]){ 1, 0x11, 0, 0, 0, 0, 0, 0 }, 8);
     if (code == 0x8005) {
         out[3] = 5;
