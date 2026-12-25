@@ -1,12 +1,12 @@
 {
  "game_level": {
-  "seconds": 60,
-  "slowest_buffer_ms": 1000,
-  "freeze_ms": 1000
+  "seconds": 10,
+  "slowest_buffer_ms": 250,
+  "freeze_ms": 100
  },
  "game_changes": {
-  "seconds": 20,
-  "slowest_buffer_ms": 1000,
+  "seconds": 4,
+  "slowest_buffer_ms": 250,
   "late_frames": 0,
   "freeze_ms": 100
  },
