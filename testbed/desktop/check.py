@@ -14,7 +14,7 @@ gpud runs inside our compositor, built as for the PS5, and the screenshots are w
 Stand-ins: bed/sony.c for Sony's libraries (video output, direct memory), bed/session.c for the core's loader and BOOT, layer/ for RADV's
 memory rules (freed buffers, image sizes). So this can't see: RADV itself (its compiler, formats, tiling, lost GPU, long waits), the arena
 its memory comes from, screen buffers shown directly or in one physical piece, Sony's kernel, scheduler and memory limits, sound,
-controllers and USB, sleep, a guest with more than 3.5 GiB, and real speed: the picture is drawn by the CPU, so slowness is no failure.
+controllers and USB, sleep, a guest with more than 6 GiB, and real speed: the picture is drawn by the CPU, so slowness is no failure.
 
 The first run of a version builds it (on kvmhost and in the VM); later runs reuse it. Evidence: testbed/artifacts/desktop/RUN/.
 Exit status 0: PASS, 1: FAIL, 2: the check itself didn't work."""
@@ -41,7 +41,7 @@ from vm_key import resolve_ssh_key  # noqa: E402
 HOST = 'kvmhost'
 STORE = '/root/dgate'                       # on kvmhost: the installed Bazzite disk, the FreeBSD base, built pieces
 TB = '/home/builder/tb'                     # in the VM
-SLOT = 2
+SLOT = int(os.environ.get('TB_SLOT') or 2)  # kvm-kmod.py's VM slot
 PORT = 2300 + SLOT * 10
 VM_MIB, BUILD_VM_MIB, VM_CPUS = 6144, 4096, 6
 GUEST_MIB, HOST_MIB = 3584, 736             # the guest's memory, GPU memory included; the host's own GPU memory, as on the console
@@ -58,6 +58,30 @@ SHARED_BLOCK = 'tests/console_options_host.py'          # the header names its c
 OLD_OPTIONS = ('-DLKL_TARGET_GPU_CTX_TRACE=1 -DLKL_GPU_RES_TRACE=1 -DLKL_GPU_BLOB_TRACE=1 '
                '-DLKL_GPU_ZC_PRESENT=1 -DLKL_TARGET_GUEST_POINTER=1 -DLKL_GPU_STAGING=0 -DLKL_GPU_ASYNC_STATUS=1 -DLKL_GPU_COALESCE=8 '
                '-DLKL_GPU_SETTLE_TARGETED=1 -DLKL_GPU_CURSOR_LANE=1 -DLKL_GPU_EDID=1')
+
+
+# The rules, by the ids that release-check.json uses (the publishing script reads them), and in words.
+RULES = {
+    'buffers_refused': 'no GPU buffer refused',
+    'gl_commands': 'gpud runs every GL command',
+    'games_gpu': 'a game gets the real GPU',
+    'vulkan_windows': 'a Vulkan window shows its picture',
+    'framebuffers': 'no broken framebuffer',
+    'queue_moves': 'the GPU command queue keeps moving',
+    'memory_freed': 'freed memory comes back',
+    'queue_empty': 'nothing waits at the end',
+    'picture': 'the picture follows every step',
+    'cursor': 'the cursor is on the picture',
+    'programs_start': 'every program and resolution starts',
+    'black_screen': 'no black screen',
+    'crashes': 'no program crashed',
+    'guest_memory': 'memory comes back',
+    'halt': 'clean halt',
+    'compositor': 'the compositor stays up and ends cleanly',
+    'kernel_quiet': 'the kernel stays quiet',
+    'logins': 'the desktop comes up',
+    'relaunch': 'the next launch works after a frozen session',
+}
 
 
 class Broken(Exception):
@@ -148,8 +172,6 @@ def prepare(core_rev, frontend_rev):
         vm_up(BUILD_VM_MIB)
         load([n for n in (core, mesa, frontend) if n not in missing])
         build(core, mesa, frontend, frontend_rev, missing)
-    vm_up(VM_MIB)
-    load((core, mesa, frontend))
     return core, mesa, frontend
 
 
@@ -283,13 +305,16 @@ def session(core, frontend, a, label, login=False):
     with subprocess.Popen([*VM_SSH, 'root@127.0.0.1', f'python3 {TB}/testbed/desktop/vm/drive.py {remote}/config.json {remote}'],
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
         # SIGINT: it saves the evidence and halts the guest
-        overrun = threading.Timer(a.limit, vm, ('pkill -INT -f vm/drive.py',), {'check': False})
+        overrun = threading.Timer(a.limit, vm, ('pkill -INT -f desktop/vm/',), {'check': False})
         overrun.start()
         with open(out / 'drive.log', 'w') as log_file:
             for line in proc.stdout:
                 log_file.write(line)
                 if line.startswith('{'):
                     row = json.loads(line)
+                    if 'bad' in row:
+                        log('  launch', json.dumps(row))
+                        continue
                     log(f"  {row['n']:3} {row['step']}: " + ('NO CHANGE' if row.get('stopped') else f"{row.get('changed_s', '-')} s") +
                         f", lit {row.get('lit')}")
                 elif line.startswith(('DEAD', 'Traceback')):
@@ -324,10 +349,21 @@ def logins(core, frontend, pieces, a):
             shutil.rmtree(out)
         if len(bad) == 3:
             break
-    print(f'\n{"FAIL" if bad else "ok  "} the desktop comes up: {len(bad)} of {n} logins failed' +
-          ('' if a.unforced else f' ({programs} runs of the query program, {held} replies held for the order)'))
-    print(''.join(f'       {line}\n' for line in bad), end='')
-    return 1 if bad else 0
+    seen = f'{len(bad)} of {n} logins failed' + ('' if a.unforced else f' ({programs} runs of the query program, {held} replies held for the order)')
+    return {'passed': not bad, 'seen': '; '.join([seen, *bad])}
+
+
+def relaunch(core, frontend, pieces, a):
+    """Launch, freeze, kill, stop the core, launch again over it (vm/relaunch.py)."""
+    vm_up(VM_MIB)
+    load(pieces)
+    out = session(core, frontend, a, f'{a.label}-relaunch', login=True, launches=a.launches)
+    outcome = json.loads((out / 'outcome.json').read_text()) if (out / 'outcome.json').exists() else {'broken': 'no outcome'}
+    if outcome.get('broken'):
+        raise Broken(f'{outcome["broken"]}; see {out}')
+    bad = [f'launch {row["n"]}: {why}' for row in outcome['launches'] for why in row['bad']]
+    return {'passed': not bad and len(outcome['launches']) == a.launches,
+            'seen': '; '.join([f'{len(outcome["launches"])} of {a.launches} launches', *bad, f'evidence in {out}'])}
 
 
 # ---- the verdict: only from what the product and the desktop already print ---------------------------------------------------
@@ -367,11 +403,19 @@ def judge(out):
     for cmd, count in re.findall(r'gpu err window ms=\d+ cmd=(0x[0-9a-f]+) count=(\d+)', ring):
         refused[cmd] += int(count)
     creates = {c: n for c, n in refused.items() if c in ('0x101', '0x10c', '0x204', '0xf02', '0xf03')}
-    check('no GPU buffer refused', creates, f'refused creates {creates or 0}; other failed commands { {c: n for c, n in refused.items() if c not in creates} or 0}')
+    check('buffers_refused', creates, f'refused creates {creates or 0}; other failed commands { {c: n for c, n in refused.items() if c not in creates} or 0}')
     skipped = re.findall(r'context error reported[^\n]*|context \d+: \w+ at dword \d+ of \d+ failed[^\n]*', gpud)
-    check('gpud runs every GL command', skipped, f'{len(skipped)} errors' + (f', first: {skipped[0][:120]}' if skipped else ''))
+    check('gl_commands', skipped, f'{len(skipped)} errors' + (f', first: {skipped[0][:120]}' if skipped else ''))
+    games = json.loads(text('games-gpu.json') or '{}')
+    if games or any(s['step'] == 'start Steam' for s in steps):
+        wrong = [f'{place}: {str(g["said"])[:300]}' for place, g in games.items() if not g['passed']]
+        check('games_gpu', wrong or not games, '; '.join(wrong) or (', '.join(f'{place}: {"NOT TESTED, no room for it" if g.get("untested") else "Venus"}' for place, g in games.items()) if games else 'the session ended before it was asked'))
+    windows = json.loads(text('vulkan-windows.json') or '{}')
+    if windows or any(s['step'] == 'open Konsole' for s in steps):
+        wrong = [f'{name}: {str(w["said"])[:200]}' for name, w in windows.items() if not w['passed']]
+        check('vulkan_windows', wrong or not windows, '; '.join(wrong) or ', '.join(windows) or 'never looked at')
     fb = re.findall(r'Invalid framebuffer status[^\n]*|Framebuffer incomplete[^\n]*|GL_FRAMEBUFFER_UNSUPPORTED|GL_OUT_OF_MEMORY[^\n]*', journal)
-    check('no broken framebuffer', fb, f'{len(fb)} lines' + (f', first: {fb[0][:120]}' if fb else ''))
+    check('framebuffers', fb, f'{len(fb)} lines' + (f', first: {fb[0][:120]}' if fb else ''))
 
     # cursor commands are answered without the response counters (do_cursor in core/dev/dev_gpu_scanout.c)
     behind = lambda g: g['requests'] - g['resp_ok'] - g['resp_err'] - g['cursor_requests']
@@ -389,7 +433,7 @@ def judge(out):
     long = [(a, b) for a, b in still if b - a >= 10]
     # lldb needs a few seconds before the driver stamps the file
     excused = [(a, b) for a, b in long if any(a <= at <= b + 10 and software_driver_compiles(text) for at, text in recorded)]
-    check('the GPU command queue keeps moving', len(excused) < len(long),
+    check('queue_moves', len(excused) < len(long),
           f'longest standstill with requests waiting {max((b - a for a, b in still), default=0):.0f} s, most requests waiting '
           f'{max((behind(r["gpu"]) for r in gpu), default=None)}; {len(long)} of 10 s or more, {len(excused)} of them the software driver compiling a '
           f'shader (its stacks say so)')
@@ -405,35 +449,35 @@ def judge(out):
     shape = {m[0]: int(m[2]) * (1 if m[1] == '0' else 4 * int(m[3])) for m in
              re.findall(r'res create id=(\d+) serial=\d+ target=(\d+) fmt=\d+ (\d+)x(\d+)', gpud)}
     known = [shape[r] for r in longest if r in shape]
-    check('freed memory comes back', leaked or at_end, f'{leaked} held for 30 s or more, {at_end} at the end; slow (5 s or more): {len(longest)}, '
+    check('memory_freed', leaked or at_end, f'{leaked} held for 30 s or more, {at_end} at the end; slow (5 s or more): {len(longest)}, '
           f'longest {max(longest.values(), default=0) / 1000:.0f} s, {sum(known) >> 20} MiB in the {len(known)} of known size')
     end = outcome.get('gpu_end')
-    check('nothing waits at the end', end is None or behind(end) > 0, f'{behind(end) if end else "no answer"} requests unanswered')
+    check('queue_empty', end is None or behind(end) > 0, f'{behind(end) if end else "no answer"} requests unanswered')
 
     stopped = [f"{s['n']} {s['step']}" for s in steps if s.get('stopped')]
-    check('the picture follows every step', stopped or outcome.get('dead'), f'{len(stopped)} of {len(steps)} steps without a change: {stopped[:6]}'
+    check('picture', stopped or outcome.get('dead'), f'{len(stopped)} of {len(steps)} steps without a change: {stopped[:6]}'
           + (f"; the session died: {outcome['dead']}" if outcome.get('dead') else ''))
     hidden = [f"{s['n']} {s['step']}" for s in steps if s['step'].startswith('cursor') and s.get('result') != 'cursor shown']
-    check('the cursor is on the picture', hidden, f'missing in {len(hidden)} of {sum(s["step"].startswith("cursor") for s in steps)} looks: {hidden[:6]}')
+    check('cursor', hidden, f'missing in {len(hidden)} of {sum(s["step"].startswith("cursor") for s in steps)} looks: {hidden[:6]}')
     failed = [f"{s['n']} {s['step']}: {s['result']}" for s in steps if s.get('result', '').startswith(('NOT STARTED', 'no mode'))]
-    check('every program and resolution starts', failed, f'{len(failed)} did not: {failed[:4]}')
+    check('programs_start', failed, f'{len(failed)} did not: {failed[:4]}')
     black = [f"{s['n']} {s['step']}" for s in steps if s.get('lit', 1) < 0.05]
-    check('no black screen', black, f'{len(black)} steps ended black: {black[:6]}')
+    check('black_screen', black, f'{len(black)} steps ended black: {black[:6]}')
     dumps = [line for line in text('guest-coredumps.txt').splitlines() if re.search(r'SIG[A-Z]+', line)]
     crashes = re.findall(r'GPU process exited unexpectedly[^\n]*|context lost via Skia OOM|Renderer process crashed[^\n]*', journal)
     restarted = {name for a, b in zip(steps, steps[1:]) for name in a['pids'] if b['pids'] and b['pids'].get(name) != a['pids'][name]
                  and name != 'Xwayland'}
-    check('no program crashed', dumps or crashes or restarted, f'{len(dumps)} core dumps, {len(crashes)} browser GPU failures, restarted: {sorted(restarted) or "none"}'
+    check('crashes', dumps or crashes or restarted, f'{len(dumps)} core dumps, {len(crashes)} browser GPU failures, restarted: {sorted(restarted) or "none"}'
           + (f'; first: {(dumps + crashes)[0][:140]}' if dumps or crashes else ''))
     before, after = outcome.get('memory_before') or {}, outcome.get('memory_after') or {}
     lost = (before['MemAvailable'] - after['MemAvailable']) >> 10 if before and after else None
-    check('memory comes back', lost is None or lost > 400, f'{lost} MiB less available than before the first program')
+    check('guest_memory', lost is None or lost > 400, f'{lost} MiB less available than before the first program')
     halted = outcome.get('halt') or {}
-    check('clean halt', not halted or halted.get('poweroff_s') is None or any(halted.get(k) != 0 for k in ('halt', 'reset', 'unload')), json.dumps(halted))
+    check('halt', not halted or halted.get('poweroff_s') is None or any(halted.get(k) != 0 for k in ('halt', 'reset', 'unload')), json.dumps(halted))
     alive, left = outcome.get('alive', {}), outcome.get('compositor_exit')
-    check('the compositor stays up and ends cleanly', not alive.get('compositor') or left != 0,
+    check('compositor', not alive.get('compositor') or left != 0,
           f'running after the guest\'s end: {alive.get("compositor")}, exit status {left}')
-    check('the kernel stays quiet', (bad := re.findall(r'BUG: [^\n]*|Oops[^\n]*|blocked for more than (?:[3-9]\d|\d{3,}) seconds[^\n]*|Kernel panic[^\n]*|core DEAD[^\n]*', ring)),
+    check('kernel_quiet', (bad := re.findall(r'BUG: [^\n]*|Oops[^\n]*|blocked for more than (?:[3-9]\d|\d{3,}) seconds[^\n]*|Kernel panic[^\n]*|core DEAD[^\n]*', ring)),
           f'{len(bad)} lines' + (f', first: {bad[0][:140]}' if bad else ''))
     # what the compositor with gpud in it holds, from its own log: at rest, halfway, and with everything closed
     rss = [int(kb) >> 10 for kb in re.findall(r'fe: beacon seq=\d+ up_ms=\d+ rss_kb=(\d+)', gpud)]
@@ -446,7 +490,7 @@ def judge(out):
 
 def show(verdict, out):
     for name, c in verdict['checks'].items():
-        print(f"{'ok  ' if c['passed'] else 'FAIL'} {name}: {c['seen']}")
+        print(f"{'ok  ' if c['passed'] else 'FAIL'} {RULES[name]}: {c['seen']}")
     print(f"     compositor with gpud: {' MiB, '.join(map(str, verdict['compositor_mib']))} MiB resident at rest, halfway and at the end")
     print(f"\n{'PASS' if verdict['passed'] else 'FAIL'}: {verdict['steps']} steps in {verdict['seconds']} s; evidence in {out}")
     host = Path(out) / 'host.json'
@@ -455,17 +499,32 @@ def show(verdict, out):
     return 0 if verdict['passed'] else 1
 
 
+def write_result(path, a, checks, evidence, broken):
+    """release-check.json. A rule nobody could judge is "none"; "pass" needs every rule."""
+    said = {name: 'none' if name not in checks else 'pass' if checks[name]['passed'] else 'fail' for name in RULES}
+    result = 'fail' if 'fail' in said.values() else 'none' if 'none' in said.values() else 'pass'
+    Path(path).write_text(json.dumps({
+        'format': 1, 'kernel': a.core, 'frontend': a.frontend, 'launcher': a.launcher, 'date': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'result': result,
+        'checks': said, 'seen': {name: str(c['seen']) for name, c in checks.items()} | ({'broken': broken} if broken else {}), 'evidence': [str(e) for e in evidence],
+    }, indent=1) + '\n')
+    print(f'\n{"NO RESULT" if result == "none" else result.upper()}: ' + (', '.join(f'{n} {v}' for n, v in said.items() if v != 'pass') or 'every rule') +
+          (f'\nTHE CHECK DID NOT WORK: {broken}' if broken else '') + f'\n{path}')
+    return {'pass': 0, 'fail': 1, 'none': 2}[result]
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('action', nargs='?', choices=('run', 'judge', 'image'), default='run')
     p.add_argument('path', nargs='?', help='judge: the evidence directory; image: makes the Bazzite disk, once')
     p.add_argument('--frontend', default='HEAD', help='commit or tag of ps5_wayland')
     p.add_argument('--core', default='HEAD', help='commit or tag of lkl-freebsd')
+    p.add_argument('--launcher', help='commit or tag of InnerOS-Launcher this check is meant for: only written into the result, not tested')
     p.add_argument('--rounds', type=int, default=3)
     p.add_argument('--contexts', type=int, default=0, metavar='N', help='instead of the desktop script: N rounds of tiling and zoom while GL contexts come and go')
     p.add_argument('--logins', type=int, default=3, metavar='N', help='after the session: N logins, each in a new VM, with the order forced that froze KWin (vm/hold_order.c)')
     p.add_argument('--only-logins', action='store_true', help='no desktop session')
     p.add_argument('--unforced', action='store_true', help='the logins without the forced order')
+    p.add_argument('--launches', type=int, default=3, metavar='N', help='N launches over the same core and disk; each but the last is frozen and killed (vm/relaunch.py)')
     p.add_argument('--display', default='3840x2160')
     p.add_argument('--small', default='1920x1080')
     p.add_argument('--limit', type=int, default=1500, help='seconds after which the session counts as hung')
@@ -482,7 +541,6 @@ def main():
         a.frontend, a.core = git(FRONTEND, 'rev-parse', a.frontend + '^{commit}'), git(ROOT, 'rev-parse', a.core + '^{commit}')
         started = time.monotonic()
         pieces = core, _, frontend = prepare(a.core, a.frontend)
-        code = 0
         try:
             if not a.only_logins:
                 wait_for_cpus()
@@ -493,9 +551,8 @@ def main():
         finally:
             if not a.keep:
                 harness('reset', timeout=300)
-        print('\n' + ('FAIL' if code else 'PASS'))
         print(f'whole run: {(time.monotonic() - started) / 60:.1f} min')
-        return code
+        return write_result(a.result or ROOT / f'testbed/artifacts/desktop/release-check-{a.label}.json', a, checks, evidence, broken)
     except (Broken, subprocess.TimeoutExpired) as error:
         print(f'THE CHECK DID NOT WORK (no verdict): {error}', file=sys.stderr)
         return 2

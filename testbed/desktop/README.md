@@ -4,13 +4,14 @@ Runs the real Bazzite desktop (KWin, Plasma, Steam) on our whole stack in a VM o
 
 ## Run it
 
-    testbed/desktop/check.py --frontend v0.1.67-pf355 --core v0.1.72-pf210
+    testbed/desktop/check.py --frontend v0.1.67-pf355 --core v0.1.72-pf210 --launcher REV
 
 `--frontend` is a commit or tag of `~/ps5_wayland`, `--core` one of `~/lkl-freebsd`. Uncommitted changes are not in it.
+`--launcher`, a commit of `~/inneros/InnerOS-Launcher`, isn't tested: it only goes into the result, and publishing needs it.
 
 - It runs one desktop session (8 to 10 minutes) and then three logins, each in a new VM (about 4 minutes each).
 - The first run of a version also builds it, which takes 3 to 10 minutes. Later runs reuse what was built.
-- It uses VM slot 2. It needs 8 GiB available and 6 idle CPUs on kvmhost, waits a while for both, and stops without a verdict if it doesn't get them.
+- It uses VM slot 2. It needs 11 GiB available and 6 idle CPUs on kvmhost, waits a while for both, and stops without a verdict if it doesn't get them.
 - Only once, on a kvmhost that has no Bazzite disk yet: `testbed/desktop/check.py image` (about 35 minutes).
 
 Other uses:
@@ -29,7 +30,7 @@ One line per rule, `ok` or `FAIL`, then PASS or FAIL. The exit status says the s
 |---|---|
 | 0 | PASS |
 | 1 | FAIL: at least one rule failed |
-| 2 | no verdict: the check itself didn't work, or the software Vulkan driver crashed. Run it again |
+| 2 | no result: the check itself didn't work, the software Vulkan driver crashed, or `--only` left a part out |
 
 | Rule | What a failure means |
 |---|---|
@@ -45,6 +46,7 @@ One line per rule, `ok` or `FAIL`, then PASS or FAIL. The exit status says the s
 | memory comes back | the guest has 400 MiB less available than at the start, with everything closed |
 | clean halt | the guest didn't power off, or the core couldn't be unloaded |
 | the kernel stays quiet | the guest kernel reported a bug, or a task blocked for 30 s or longer |
+| the next launch works after a frozen session | see below |
 | the desktop comes up | one of the logins had no desktop, froze, skipped a GL command, lost a query result or didn't halt cleanly |
 
 A standstill of the command queue is excused only if its own recording (`standstill-N.txt`) shows the software Vulkan driver compiling a shader
@@ -57,10 +59,18 @@ microseconds of bad luck: 2 of 6 sessions froze, then 22 logins in a row didn't.
 three of gpud's replies in the order that opens the gap, and `vm/gl_queries.py` does in the guest what KWin does with its query buffers. On pf209
 every session in which that program ran showed the error, so three logins are enough for this bug. They say little about other rare ones.
 
+## Launching again after a frozen session
+
+    testbed/desktop/check.py --only relaunch --frontend REV --core REV --launches 5
+
+Every launch but the last is frozen and killed: gpud keeps freed textures "in use" for good, then answers no new texture (`vm/freeze.c`), so the desktop stands still, and the
+compositor with gpud in it gets a kill -9. The core must stop within 60 s with everything given back, and the next desktop must come up over the
+same core and the same disk. RESET and a new load of the module take turns. The PS5's own loader isn't part of it: FreeBSD's `kldload` stands in.
+
 ## Known failure
 
 KWin usually logs `Framebuffer incomplete: 0x8cd6` once at an overview (still so with pf355 and pf210). The guest kernel gives up when it has no
-free 2 MiB block left, and the VM's guest is small (3.5 GiB). `guest-blocks.txt` shows the free blocks: in the `Movable` line the last two numbers
+free 2 MiB block left; it was found with a guest of 3.5 GiB, and the check now uses 6. The rule makes no exception for it. `guest-blocks.txt` shows the free blocks: in the `Movable` line the last two numbers
 are the free 2 MiB and 4 MiB blocks. A full-screen texture needs about 32 MiB of them. If fewer were free before the overview, it's this one. If
 not, it's a new failure.
 

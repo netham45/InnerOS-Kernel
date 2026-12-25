@@ -334,7 +334,12 @@ def guest_blocks(round_number, when):
 
 def desktop(round_number, big, small):
     first = round_number == 1
+    if round_number == 2:                            # Steam runs since the first round
+        step('a game takes all GPU memory', hold_heap, changes=False)
     step(f'cursor, {big}', cursor, changes=False)
+    if first:
+        step('Vulkan windows', vulkan_windows, changes=False)
+        step('a program fills the GPU memory', full_heap, changes=False)
     step('open Konsole', app('konsole', "konsole -e bash -c 'while :; do date +%T.%N; ls -la --color /usr/bin | head -40; sleep 0.3; done'"), settle=3)
     step('open Dolphin', app('dolphin', 'dolphin /usr/share'), settle=3)
     step('tile the window', resize_windows)
@@ -345,6 +350,8 @@ def desktop(round_number, big, small):
     step('overview', lambda: keys(META, W), settle=2)
     guest_blocks(round_number, 'after')
     step('close the overview', lambda: keys(ESC), settle=1)
+    if round_number == 2:
+        step('the game gives it back', heap_held, changes=False)
     step('System Settings', app('settings', 'systemsettings kcm_kscreen'), settle=6)
     step(f'resolution {small}', mode(small), settle=6)
     step(f'cursor, {small}', cursor, changes=False)
@@ -356,10 +363,63 @@ def desktop(round_number, big, small):
     step(f'resolution {big}', mode(big), settle=6)
     if first:
         step('start Steam', app('steam', 'steam'), settle=20, seconds=120)
+        step('a game asks for a GPU', games_gpu, changes=False)
     step('close System Settings and Spectacle', close('settings', 'spectacle'), settle=2)
     step('application menu', lambda: keys(META), settle=2)
     step('close the menu', lambda: keys(ESC), settle=1)
     step('close Dolphin and Konsole', close('dolphin', 'konsole'), settle=2)
+
+
+def full_heap():
+    """Before Steam takes its share: a program allocates until Venus refuses, and the device must work after that (gpu_pick.c --fill)."""
+    with open('/root/gpu_pick', 'rb') as program:
+        subprocess.run([*SSH, 'cat > gpu_pick && chmod +x gpu_pick'], stdin=program, timeout=30)
+    out = (guest('timeout 120 ./gpu_pick --fill 2>/dev/null; echo "exit $?"', 150) or 'no answer').strip()
+    untested = '"allocated_mib": 0,' in out         # no room for the first piece in this small VM: says nothing about the driver
+    games['a full heap'] = {'passed': out.endswith('exit 0') or untested, 'untested': untested, 'said': out}
+    return 'NOT TESTED, no room' if untested else out[-200:]
+
+
+def vulkan_windows():
+    """vkcube on Venus, X11 and Wayland, in a window and fullscreen: is the cube on the television (vulkan_windows.py)?"""
+    from vulkan_windows import windows          # it uses this module's functions
+    seen = windows()
+    (RUN / 'vulkan-windows.json').write_text(json.dumps(seen, indent=1))
+    return ', '.join(f'{name}: {"ok" if w["passed"] else "FAILED"}' for name, w in seen.items())
+
+
+HOLD_S = 60
+
+
+def hold_heap():
+    """A game that takes all the GPU memory it gets and keeps it for HOLD_S seconds, while the desktop and Steam go on."""
+    return guest("rm -f fill.json; systemd-run --user --quiet --collect --unit=dg-fill bash -c "
+                 f"'./gpu_pick --fill {HOLD_S} > fill.new 2>/dev/null; echo exit $? >> fill.new; mv fill.new fill.json' && sleep 5 && pgrep -c gpu_pick", 60) or 'NOT STARTED'
+
+
+def heap_held():
+    out = (guest(f'for i in $(seq {HOLD_S + 60}); do [ -e fill.json ] && break; sleep 1; done; cat fill.json', HOLD_S + 90) or 'no answer').strip()
+    games['a full heap while the desktop works'] = {'passed': out.endswith('exit 0'), 'said': out}
+    (RUN / 'games-gpu.json').write_text(json.dumps(games, indent=1))
+    return out[-300:]
+
+
+def games_gpu():
+    """Which Vulkan device a program gets, as Shadow of the Tomb Raider chooses (gpu_pick.c): on the desktop and in Steam's container, with Steam
+    running; for 32-bit programs what Steam's own tool lists there."""
+    container = '~/.local/share/Steam/steamrt64/pv-run.sh -- '
+    for place, command in (('the desktop', './gpu_pick'), ("Steam's container", f'{container}./gpu_pick')):
+        out = (guest(f'timeout 300 {command} 2>/dev/null; echo "exit $?"', 330) or 'no answer').strip()
+        games[place] = {'passed': out.endswith('exit 0'), 'said': out}
+    out = guest(f'timeout 300 {container}steam-runtime-system-info 2>/dev/null', 330) or '{}'
+    try:
+        details = json.loads(out)['architectures']['i386-linux-gnu']['graphics-details']['x11/vulkan']
+        names = [d.get('name', '') for d in details.get('devices', [])]
+    except (json.JSONDecodeError, KeyError) as error:
+        names = [repr(error)]
+    games["Steam's container, 32 bit"] = {'passed': bool(names) and 'Venus' in names[0], 'said': names}
+    (RUN / 'games-gpu.json').write_text(json.dumps(games, indent=1))
+    return ', '.join(f'{place}: {"ok" if g["passed"] else "FAILED"}' for place, g in games.items())
 
 
 def follow_log():
@@ -469,24 +529,26 @@ def room_for_guest(mib):
     raise Dead(f'no room for {mib} MiB of guest memory in whole 16 KiB pieces')
 
 
-def boot():
-    c = CONFIG
-    shutil.rmtree(SERVER, ignore_errors=True)
-    SERVER.mkdir(parents=True)
-    (RUN / 'shots').mkdir(parents=True, exist_ok=True)
+def disks():
     # The installed Bazzite disk stays as it is: writes go to a sparse file over it.
     size = int(sh(['diskinfo', '/dev/vtbd2'], check=True).stdout.split()[2])
     with open(RUN / 'upper.img', 'wb') as f:
         f.truncate(size)
     with open(RUN / 'swap.img', 'wb') as f:
-        f.truncate(c['swap_mib'] << 20)
+        f.truncate(CONFIG['swap_mib'] << 20)
     os.chmod(RUN / 'swap.img', 0o600)
-    sh(['sysctl', f'kern.corefile={RUN}/%N.core'], check=True)
     sh(['kldload', '-n', 'geom_union'], check=True)
     md = sh(['mdconfig', '-a', '-t', 'vnode', '-f', str(RUN / 'upper.img')], check=True).stdout.strip()
     sh(['gunion', 'create', f'/dev/{md}', '/dev/vtbd2'], check=True)
-    root = f'/dev/{md}-vtbd2.union'
+    return f'/dev/{md}-vtbd2.union', RUN / 'swap.img'
 
+
+def boot(disk, load=True):
+    c, (root, swap) = CONFIG, disk
+    shutil.rmtree(SERVER, ignore_errors=True)
+    SERVER.mkdir(parents=True)
+    (RUN / 'shots').mkdir(parents=True, exist_ok=True)
+    sh(['sysctl', f'kern.corefile={RUN}/%N.core'], check=True)
     mesa = FRONTEND / 'mesa'
     # As on the console: one process shows the picture and serves the guest's GPU.
     shutil.rmtree(FRONTEND / 'data', ignore_errors=True)       # the shader cache: the first login after an update has none
@@ -497,10 +559,14 @@ def boot():
     if c['force_order']:
         sh(['cc', '-O2', '-shared', '-fPIC', '-o', str(RUN / 'hold_order.so'), str(Path(__file__).with_name('hold_order.c'))], check=True, timeout=60)
         preload = f'{layer}:{RUN}/hold_order.so'
+    if c.get('launches'):
+        sh(['cc', '-O2', '-shared', '-fPIC', '-o', str(RUN / 'freeze.so'), str(Path(__file__).with_name('freeze.c'))], check=True, timeout=60)
+        preload = f'{layer}:{RUN}/freeze.so'
     spawn('compositor', [FRONTEND / 'compositor'], 'compositor-stderr.log', {
         'LD_LIBRARY_PATH': str(mesa / 'lib'), 'EGL_PLATFORM': 'surfaceless', 'MESA_LOADER_DRIVER_OVERRIDE': 'zink', 'GALLIUM_DRIVER': 'zink',
         'LIBGL_ALWAYS_SOFTWARE': 'true', 'VK_DRIVER_FILES': str(mesa / 'share/vulkan/icd.d/lvp_icd.x86_64.json'),
-        'VK_ADD_LAYER_PATH': str(FRONTEND / 'layer'), 'VK_INSTANCE_LAYERS': 'VK_LAYER_TESTBED_pool', 'PS5WL_VULKAN_LIBRARY': layer, 'LD_PRELOAD': preload, 'TB_HOLD_LOG': str(RUN / 'hold.log'),
+        'VK_ADD_LAYER_PATH': str(FRONTEND / 'layer'), 'VK_INSTANCE_LAYERS': 'VK_LAYER_TESTBED_pool', 'PS5WL_VULKAN_LIBRARY': layer, 'LD_PRELOAD': preload,
+        'TB_HOLD_LOG': str(RUN / 'hold.log'), 'TB_FREEZE': str(SERVER / 'freeze'),
         'TB_POOL_CAP_MIB': str(c['host_mib']), 'TB_POOL_STAT': str(SERVER / 'pool.stat'), 'PS5WL_GPUD_TEST_VIRGL': '1',
         'VTEST_SOCKET_NAME': str(SERVER / 'gpu-0'), 'PS5WL_SESSION_CONFIG': str(SERVER / 'session.conf'), 'BED_DISPLAY': c['display'],
         'BED_SCREEN': str(SERVER / 'screen'), 'BED_READY': str(SERVER / 'ready'), 'BED_HALTED': str(SERVER / 'halted')})
@@ -512,11 +578,12 @@ def boot():
         subprocess.run([sys.executable, str(TB / 'testbed/vm/preflight.py'), str(SERVER / 'gpu-0')], stdout=log, stderr=log, check=True, timeout=120)
 
     sh(['install', '-m', '600', str(CORE / 'lkl-core.bin'), '/boot/modules/lkl-core.bin'], check=True)
-    sh(['kldload', str(CORE / 'lkl_loader.ko')], check=True, timeout=60)
+    if load:
+        sh(['kldload', str(CORE / 'lkl_loader.ko')], check=True, timeout=60)
     sh([CTL, 'init'], check=True, timeout=60)
     spawn('ring', [CTL, 'logs', '--follow', '--output', RUN / 'core-ring.log'], 'follower.log')
     argv = [CTL, 'boot', '--ram-mib', c['guest_mib'], '--ncpus', c['guest_cpus'], '--cmdline', c['cmdline'], '--disk-rw', root,
-            '--disk-rw', RUN / 'swap.img', '--disk-swap', '--mount-root', '--root-disk', '0', '--root-fstype', 'ext4', '--early-mounts',
+            '--disk-rw', swap, '--disk-swap', '--mount-root', '--root-disk', '0', '--root-fstype', 'ext4', '--early-mounts',
             '--newroot', '/newroot', '--init', '/sbin/init', '--init-env', 'SYSTEMD_LOG_TARGET=kmsg', '--netdev', '--net-address', '10.0.2.15',
             '--lease-watchdog-ms', '1500', '--fastcall', '--no-oracle', '--gpu', SERVER, 'gpu-0', '--gpu-virgl', '--gpu-require-server',
             '--gpu-region-mib', c['guest_mib'] + c['host_mib'], '--gpu-scanout', c['display'], '--gpu-display', SERVER, 'wayland-0']
@@ -578,7 +645,7 @@ def main():
     outcome = {'started': time.time()}
     threading.Thread(target=sampler, daemon=True).start()
     try:
-        boot()
+        boot(disks())
         wait_for('guest ssh', lambda: guest('true', 15) is not None, 240, 2)
         outcome['ssh_s'] = round(time.time() - outcome['started'], 1)
         if CONFIG['login']:
@@ -640,7 +707,7 @@ def main():
         print('OUTCOME', json.dumps(outcome), flush=True)
 
 
-children, stats, stopping = {}, [], threading.Event()
+children, games, stats, stopping = {}, {}, [], threading.Event()
 count, still, last_shot, pointer = 0, 0, None, (0.5, 0.5)
 if __name__ == '__main__':
     main()
