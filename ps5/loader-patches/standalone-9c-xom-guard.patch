@@ -1,7 +1,7 @@
 diff -urN a/loader_xom_guard1060.inc b/loader_xom_guard1060.inc
 --- a/loader_xom_guard1060.inc	1970-01-01 00:00:00.000000000 +0000
 +++ b/loader_xom_guard1060.inc	2026-12-13 22:32:33.977697519 +0000
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,130 @@
 +/* XOM guard (patch 9c-xom-guard): stop BEFORE the first kernel-text read when kernel text is still execute-only.
 + *
 + * Without the hypervisor defeat (byepervisor carrier + rest/resume), a kernel_copyout of a text address is a data read of an execute-only page: the hypervisor cannot handle it, injects #SX and the
@@ -65,6 +65,8 @@ diff -urN a/loader_xom_guard1060.inc b/loader_xom_guard1060.inc
 +  return complete&&state==0;
 +}
 +
++/* The user ordered this stop.  Never remove or weaken it, and never turn it into a warning: it is not a demand to reboot.
++ * His words, 2026-12-25, after it had been removed: "telling the user to bypervise is not telling them to reboot and is not covered by that rule and you just removed something I directly ordered be in place" */
 +/* Run once, before any kernel_copyout of an address inside kernel text.  0 = text is readable; LOADER_XOM_STATUS_* otherwise (the caller reports and exits without touching text). */
 +static int loader_xom_guard(int client)
 +{
@@ -94,7 +96,7 @@ diff -urN a/loader_xom_guard1060.inc b/loader_xom_guard1060.inc
 +  if(loader_xom_pmap(&pmap)){
 +    loader_xom_report("xom-guard-unreadable",0,text);
 +    fprintf(stderr,"module-loader: cannot walk the kernel page tables; not touching kernel text\n");
-+    notifyf("InnerOS loader: cannot check kernel text protection\nNothing was touched. Hypervisor defeat (byepervisor) not verified.");
++    notifyf("InnerOS loader: cannot check kernel text protection\nNothing was touched. Hypervisor defeat (byepervisor) not verified.\nRun byepervisor, rest and resume the console, then start the loader again.");
 +    return LOADER_XOM_STATUS_UNKNOWN;
 +  }
 +  for(i=0;i<n;++i){
@@ -109,7 +111,7 @@ diff -urN a/loader_xom_guard1060.inc b/loader_xom_guard1060.inc
 +  if(state<0){
 +    loader_xom_report("xom-guard-unreadable",leaf,bad);
 +    fprintf(stderr,"module-loader: kernel text leaf at %llx is not readable through the page tables; not touching kernel text\n",(unsigned long long)bad);
-+    notifyf("InnerOS loader: cannot check kernel text protection\nNothing was touched. Hypervisor defeat (byepervisor) not verified.");
++    notifyf("InnerOS loader: cannot check kernel text protection\nNothing was touched. Hypervisor defeat (byepervisor) not verified.\nRun byepervisor, rest and resume the console, then start the loader again.");
 +    return LOADER_XOM_STATUS_UNKNOWN;
 +  }
 +  loader_xom_report("xom-guard-fail",leaf,bad);

@@ -1,12 +1,11 @@
-/* Host test of the loader's XOM guard (patch 9c, loader_xom_guard1060.inc) on a fake kernel: the guard must report the PTE value when a text leaf still has XOTEXT set, tell the user, and
- * return so the launch goes on; stay quiet when every checked leaf is readable; and NEVER issue a kernel_copyout whose source lies inside kernel text. */
+/* Host test of the loader's XOM guard (patch 9c, loader_xom_guard1060.inc) on a fake kernel: the guard must refuse with the PTE value when a text leaf still has XOTEXT set, pass when every checked leaf is
+ * readable, fail closed when a leaf cannot be walked, and NEVER issue a kernel_copyout whose source lies inside kernel text. */
 #include <assert.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 #include <ps5/kernel.h>
 #include "firmware_profile1060.h"
 #include "kdlsym.h"
@@ -22,22 +21,14 @@ const off_t KERNEL_OFFSET_VMSPACE_VM_PMAP = 0x1d8;
 static const uint64_t PROC = UINT64_C(0xffff800000010000), VM = UINT64_C(0xffff800000020000), PMAP = UINT64_C(0xffff800000030000);
 
 static unsigned text_reads, flights, marks, notifies, walks;
-static char last_mark[64], last_hv[64], last_notice[256];
+static char last_mark[64], last_flight[64], last_notice[256];
 static uint64_t mark_a, mark_b;
 static int xo_all, walk_fail, nonpresent, vmspace_fail, hv_state;  /* hv_state: 0 defeat completed, 1 oracle absent, 2 armed (no resume), 3 AP failed, 4 DONE but armed, 5 r[5]!=0, 6 r[6]!=16, 7 r[7]!=16, 8 DONE with state garbage */
 static uint64_t xo_only_va;                      /* when non-zero: only the leaf of this page is execute-only */
 
-static int went_on;                              /* the "launch anyway" marker, always the last one */
-static void mark(const char *name, uint64_t a, uint64_t b)
-{
-    assert(!went_on);
-    ++marks;
-    if (!strcmp(name, "xom-guard-launch-anyway")) { went_on = 1; return; }
-    if (!strncmp(name, "xom-guard-hv-", 13)) { snprintf(last_hv, sizeof(last_hv), "%s", name); return; }
-    snprintf(last_mark, sizeof(last_mark), "%s", name); mark_a = a; mark_b = b;
-}
+static void mark(const char *name, uint64_t a, uint64_t b) { snprintf(last_mark, sizeof(last_mark), "%s", name); mark_a = a; mark_b = b; ++marks; }
 #define LOADER_MARK(name, a, b) mark((name), (uint64_t)(a), (uint64_t)(b))
-void loader_preblob_flight(const char *stage, uint64_t detail) { (void)stage; (void)detail; ++flights; }
+void loader_preblob_flight(const char *stage, uint64_t detail) { (void)detail; snprintf(last_flight, sizeof(last_flight), "%s", stage); ++flights; }
 void notifyf(const char *fmt, ...)
 {
     va_list ap;
@@ -98,14 +89,12 @@ int find_mapping_leaf(uint64_t pmap, uint64_t address, uint64_t *leaf_address, u
     return 0;
 }
 
-#define LOADER_XOM_FLUSH_SECONDS 0u
 #include "loader_xom_guard1060.inc"
 
 static void reset(void)
 {
     text_reads = flights = marks = notifies = walks = 0;
-    last_mark[0] = last_hv[0] = last_notice[0] = 0;
-    went_on = 0;
+    last_mark[0] = last_flight[0] = last_notice[0] = 0;
     mark_a = mark_b = 0;
     xo_all = walk_fail = nonpresent = vmspace_fail = hv_state = 0;
     xo_only_va = 0;
@@ -125,32 +114,33 @@ int main(void)
     assert(fw1060_profile_bind(table, TEXT, (uint64_t)KERNEL_ADDRESS_DATA_BASE) == 0);
     assert(p3_fw_value(PS5_FW_PS5_CONST_KERNEL_TEXT_BYTES) == TEXT_BYTES);
 
-    /* 1. XOM still active: report the PTE, tell the user, go on; the guard itself never reads text */
+    /* The user ordered this stop.  2026-12-25: "telling the user to bypervise is not telling them to reboot and is not covered by that rule and you just removed something I directly ordered be in place"
+     * 1. XOM still active: refuse with the PTE, never read text, say so to the user */
     reset(); xo_all = 1;
-    loader_xom_guard();
+    assert(loader_xom_guard(-1) == LOADER_XOM_STATUS_ACTIVE);
     assert(!strcmp(last_mark, "xom-guard-fail") && (mark_a & FW1060_PAGE_XOTEXT) && mark_b == TEXT);
-    assert(went_on && notifies == 1 && strstr(last_notice, "Starting Linux anyway") && text_reads == 0);
+    assert(!strcmp(last_flight, "xom-guard-fail") && notifies == 1 && strstr(last_notice, "hypervisor defeat (byepervisor) not run this boot"));
+    assert(text_reads == 0);
 
-    /* 2. text readable: quiet, the ack carries the first leaf */
+    /* 2. text readable: pass, ack carries the first leaf, still no text read */
     reset();
-    loader_xom_guard();
+    assert(loader_xom_guard(-1) == 0);
     assert(!strcmp(last_mark, "xom-guard-ok") && !(mark_a & FW1060_PAGE_XOTEXT) && (mark_a & FW1060_PAGE_PRESENT) && mark_b >= 3);
-    assert(!went_on && !last_hv[0] && notifies == 0 && text_reads == 0);
+    assert(notifies == 0 && text_reads == 0);
 
-    /* 3. a single stale page is enough: the last text page, and the CFI thunk page */
+    /* 3. a single stale page is enough to refuse: the last text page, and the CFI thunk page */
     reset(); xo_only_va = TEXT + TEXT_BYTES - 0x1000;
-    loader_xom_guard();
-    assert(went_on && mark_b == TEXT + TEXT_BYTES - 0x1000 && text_reads == 0);
+    assert(loader_xom_guard(-1) == LOADER_XOM_STATUS_ACTIVE && mark_b == TEXT + TEXT_BYTES - 0x1000 && text_reads == 0);
     reset(); xo_only_va = TEXT + g_fw1060_profile.cfi_pairs[0].thunk_offset;
-    loader_xom_guard();
-    assert(went_on && text_reads == 0);
+    assert(loader_xom_guard(-1) == LOADER_XOM_STATUS_ACTIVE && text_reads == 0);
 
-    /* 4. page tables that cannot be read: the jailbreak's own result decides, nothing to tell */
-    for (int c = 0; c < 3; ++c) {
-        reset(); walk_fail = c == 0; nonpresent = c == 1; vmspace_fail = c == 2;
-        loader_xom_guard();
-        assert(!strcmp(last_mark, "xom-guard-unreadable") && !went_on && notifies == 0 && text_reads == 0);
-    }
+    /* 4. fail closed: a leaf that cannot be walked, is not present, or a pmap that cannot be found */
+    reset(); walk_fail = 1;
+    assert(loader_xom_guard(-1) == LOADER_XOM_STATUS_UNKNOWN && !strcmp(last_mark, "xom-guard-unreadable") && text_reads == 0);
+    reset(); nonpresent = 1;
+    assert(loader_xom_guard(-1) == LOADER_XOM_STATUS_UNKNOWN && !strcmp(last_mark, "xom-guard-unreadable") && text_reads == 0);
+    reset(); vmspace_fail = 1;
+    assert(loader_xom_guard(-1) == LOADER_XOM_STATUS_UNKNOWN && walks == 0 && text_reads == 0 && notifies == 1 && strstr(last_notice, "Run byepervisor, rest and resume"));
 
     /* 5. the diagnostic read of one address: readable page passes, execute-only or unreadable refuses (and marks) */
     reset();
@@ -161,13 +151,24 @@ int main(void)
     assert(loader_xom_text_ok(TEXT + 0x2b6a38) == 0);
 
     /* 5b. readable-looking PTEs are not enough: byepervisor must have completed its post-resume check (oracle DONE, 16/16 VMCBs, armed state cleared) */
-    for (int c = 1; c <= 8; ++c) {
-        reset(); hv_state = c;
-        loader_xom_guard();
-        assert(!strcmp(last_hv, c == 4 ? "xom-guard-hv-cleanup-pending" : "xom-guard-hv-not-defeated") && !strcmp(last_mark, "xom-guard-ok"));
-        assert(went_on && text_reads == 0 && notifies == 1 && !strstr(last_notice, "rest mode") == (c == 4));
+    for (int s = 1; s <= 3; ++s) {
+        reset(); hv_state = s;
+        assert(loader_xom_guard(-1) == LOADER_XOM_STATUS_ACTIVE && !strcmp(last_mark, "xom-guard-hv-not-defeated"));
+        assert(walks == 0 && text_reads == 0 && notifies == 1 && strstr(last_notice, "not completed this boot"));
     }
 
+    /* 5c. DONE but state still ARMED: its own reason (run byepervisor again, no rest); other incomplete oracles keep the rest-and-resume text */
+    reset(); hv_state = 4;
+    assert(loader_xom_guard(-1) == LOADER_XOM_STATUS_ACTIVE && !strcmp(last_mark, "xom-guard-hv-cleanup-pending") && !strcmp(last_flight, "xom-guard-hv-cleanup-pending"));
+    assert(walks == 0 && text_reads == 0 && notifies == 1 && strstr(last_notice, "Run byepervisor again (no rest needed)") && !strstr(last_notice, "rest and resume"));
+    for (int s = 5; s <= 8; ++s) {
+        reset(); hv_state = s;
+        assert(loader_xom_guard(-1) == LOADER_XOM_STATUS_ACTIVE && !strcmp(last_mark, "xom-guard-hv-not-defeated"));
+        assert(walks == 0 && text_reads == 0 && notifies == 1 && strstr(last_notice, "rest and resume") && !strstr(last_notice, "no rest needed"));
+    }
+
+    /* 6. the statuses cannot collide with the loader's existing ones */
+    assert(LOADER_XOM_STATUS_ACTIVE == 75 && LOADER_XOM_STATUS_UNKNOWN == 76);
     puts("ps5-loader-xom-guard-host: PASS");
     return 0;
 }

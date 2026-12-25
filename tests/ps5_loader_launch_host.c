@@ -699,11 +699,17 @@ static void tests(void)
   launch("again");
   assert(!saw("old-core-disk-taken") && disk_flag(2) == 3);
 
-  scenario("the jailbreak did not finish: said before the first read of kernel text, and Linux starts");
+  /* The user ordered this stop (his words are at the check, loader_xom_guard1060.inc). */
+  scenario("the jailbreak did not finish: the loader stops before it touches anything");
   blob("new");
-  wr(TEXT + 0x2AE3000 + 0x458, 0);
-  launch("anyway");
-  assert(saw("xom-guard-hv-not-defeated") && saw("xom-guard-launch-anyway"));
+  {
+    const unsigned allocs = S->nallocs;
+    wr(TEXT + 0x2AE3000 + 0x458, 0);
+    expect("locked", step(loader_main, 0), 75);
+    assert(saw("xom-guard-hv-not-defeated") && !saw("stock-preflight-begin") && S->nallocs == allocs + 1);      /* its own process */
+    wr(TEXT + 0x2AE3000 + 0x458, 0x444f4e452d415031ULL);
+  }
+  launch("after the jailbreak");
 
   scenario("the old core needs a while to stop");
   old_session();

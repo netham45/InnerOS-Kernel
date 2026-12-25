@@ -563,121 +563,6 @@
    status = reinit_run(&ops, &env);
  #ifdef PHASE3_LOCAL_SYNC
    local_sync_unpin(client);
---- a/loader_xom_guard1060.inc
-+++ b/loader_xom_guard1060.inc
-@@ -1,14 +1,15 @@
--/* XOM guard (patch 9c-xom-guard): stop BEFORE the first kernel-text read when kernel text is still execute-only.
-+/* XOM guard (patch 9c-xom-guard): say, BEFORE the first kernel-text read, whether kernel text is still execute-only.
-  *
-  * Without the hypervisor defeat (byepervisor carrier + rest/resume), a kernel_copyout of a text address is a data read of an execute-only page: the hypervisor cannot handle it, injects #SX and the
-- * kernel panics at once (docs: local://xom-guard-review.md).  Nothing can catch that fault, so it is never provoked: the loader reads only the page-table LEAF of a few text pages (data: page tables are guest
-- * RAM) and requires XOTEXT (bit 58) to be clear.  The carrier clears that bit on every text page before rest mode (byepervisor hv_1060.c enable_kernel_text_writes), a console that skipped it keeps it set.
-- * The check is fail-closed: a leaf that cannot be read is treated like a set bit.  Only data addresses are read here. */
-+ * kernel panics at once.  Nothing can catch that fault.  The guard never stops a launch: it sends what it found, tells the user, gives the log time to leave the console, and the launch goes on.
-+ * It reads the carrier's own result and the page-table LEAF of a few text pages (data: page tables are guest RAM), whose XOTEXT (bit 58) must be clear.  The carrier clears that bit on every text page
-+ * before rest mode (byepervisor hv_1060.c enable_kernel_text_writes), a console that skipped it keeps it set. */
- #ifndef LOADER_XOM_GUARD1060_INC
- #define LOADER_XOM_GUARD1060_INC
- 
--#define LOADER_XOM_STATUS_ACTIVE  75   /* text is still execute-only: the hypervisor defeat was not run this boot */
--#define LOADER_XOM_STATUS_UNKNOWN 76   /* the page-table walk itself failed: readability cannot be established */
-+#ifndef LOADER_XOM_FLUSH_SECONDS
-+#define LOADER_XOM_FLUSH_SECONDS 2u     /* for the last lines to reach the PC collector before a read that may end the console */
-+#endif
- 
- /* The kernel pmap, with the direct map set for find_mapping_leaf (the same reads loader_fw_table.c does for its identity scan).  0 = ok. */
- static int loader_xom_pmap(uint64_t *pmap_out)
-@@ -56,63 +57,45 @@
-   *why=r[3];
-   complete=r[0]==0x454e544552454431ULL&&r[1]==0x31454b4952545356ULL&&r[3]==0x444f4e452d415031ULL&&
-            !r[5]&&r[6]==16&&r[7]==16&&!d[0]&&d[2]==1&&d[3]==16&&d[5]==16&&d[6]==16;
--  /* The defeat succeeded but the carrier's cleanup (restore_ists, state back to 0) has not run: still refused, but byepervisor must just be run again (its ARMED branch cleans up, no rest). */
-+  /* The defeat succeeded but the carrier's cleanup (restore_ists, state back to 0) has not run: byepervisor's ARMED branch does it, without another rest. */
-   if(complete&&state==0x493950524f444152ULL)*armed=1;
-   return complete&&state==0;
- }
- 
--/* Run once, before any kernel_copyout of an address inside kernel text.  0 = text is readable; LOADER_XOM_STATUS_* otherwise (the caller reports and exits without touching text). */
--static int loader_xom_guard(int client)
-+static void loader_xom_go_on(const char *text)
- {
-+  fprintf(stderr,"module-loader: %s\n",text);
-+  notifyf("%s",text);
-+  LOADER_MARK("xom-guard-launch-anyway",LOADER_XOM_FLUSH_SECONDS,0);
-+  sleep(LOADER_XOM_FLUSH_SECONDS);
-+}
-+
-+/* Run once, before any kernel_copyout of an address inside kernel text. */
-+static void loader_xom_guard(void)
-+{
-+  static const char locked[]="The jailbreak doesn't look finished: the PS5's kernel may still be locked.\nStarting Linux anyway. If the PS5 crashes now, run the jailbreak again, "
-+                             "including its rest mode step, before you start Linux.";
-   const uint64_t text=(uint64_t)KERNEL_ADDRESS_TEXT_BASE,bytes=p3_fw_value(PS5_FW_PS5_CONST_KERNEL_TEXT_BYTES);
--  uint64_t probe[4],pmap=0,leaf=0,first=0,bad=0;
-+  uint64_t probe[4],pmap=0,leaf=0,first=0,bad=text,why=0;
-   unsigned n=0,i;
--  int state=0;
--  (void)client;
--  uint64_t why=0;
--  int armed=0;
--  if(!loader_xom_hv_done(&why,&armed)){
--    if(armed){
--      loader_xom_report("xom-guard-hv-cleanup-pending",why,text+LOADER_XOM_CAVE_OFFSET);
--      fprintf(stderr,"module-loader: byepervisor defeated the hypervisor but its cleanup has not run yet (state still armed); run byepervisor again, no rest needed; not touching kernel text\n");
--      notifyf("InnerOS loader: byepervisor cleanup not finished\nThe hypervisor defeat worked, but byepervisor has not restored its hooks yet. Nothing was touched.\nRun byepervisor again (no rest needed), then start the loader again.");
--      return LOADER_XOM_STATUS_ACTIVE;
--    }
--    loader_xom_report("xom-guard-hv-not-defeated",why,text+LOADER_XOM_CAVE_OFFSET);
--    fprintf(stderr,"module-loader: byepervisor did not complete its post-resume check this boot (oracle %016llx); not touching kernel text\n",(unsigned long long)why);
--    notifyf("InnerOS loader: hypervisor defeat (byepervisor) not completed this boot\nKernel text is still execute-only. Nothing was touched.\nRun byepervisor, let the console rest and resume, then start the loader again.");
--    return LOADER_XOM_STATUS_ACTIVE;
--  }
-+  int state=-1,armed=0;
-+  const int done=loader_xom_hv_done(&why,&armed);
-+  if(!done)loader_xom_report(armed?"xom-guard-hv-cleanup-pending":"xom-guard-hv-not-defeated",why,text+LOADER_XOM_CAVE_OFFSET);
-   probe[n++]=text;                                                          /* first text page */
-   if(bytes>=0x2000)probe[n++]=(text+bytes-1)&~0xfffULL;                     /* last text page */
-   probe[n++]=text+g_fw1060_profile.cfi_pairs[0].thunk_offset;               /* the thunks and landings the bootstrap reads */
-   probe[n++]=text+g_fw1060_profile.temporary_thunk_offset;
--  if(loader_xom_pmap(&pmap)){
--    loader_xom_report("xom-guard-unreadable",0,text);
--    fprintf(stderr,"module-loader: cannot walk the kernel page tables; not touching kernel text\n");
--    notifyf("InnerOS loader: cannot check kernel text protection\nNothing was touched. Hypervisor defeat (byepervisor) not verified.");
--    return LOADER_XOM_STATUS_UNKNOWN;
--  }
--  for(i=0;i<n;++i){
--    state=loader_xom_leaf_state(pmap,probe[i],&leaf);
--    if(i==0)first=leaf;
--    if(state){bad=probe[i];break;}
--  }
--  if(!state){
--    loader_xom_report("xom-guard-ok",first,n);
--    return 0;
--  }
--  if(state<0){
--    loader_xom_report("xom-guard-unreadable",leaf,bad);
--    fprintf(stderr,"module-loader: kernel text leaf at %llx is not readable through the page tables; not touching kernel text\n",(unsigned long long)bad);
--    notifyf("InnerOS loader: cannot check kernel text protection\nNothing was touched. Hypervisor defeat (byepervisor) not verified.");
--    return LOADER_XOM_STATUS_UNKNOWN;
-+  if(!loader_xom_pmap(&pmap)){
-+    for(i=0;i<n;++i){
-+      state=loader_xom_leaf_state(pmap,probe[i],&leaf);
-+      if(i==0)first=leaf;
-+      if(state){bad=probe[i];break;}
-+    }
-   }
--  loader_xom_report("xom-guard-fail",leaf,bad);
--  fprintf(stderr,"module-loader: hypervisor defeat (byepervisor) not run this boot: kernel text is still execute-only (leaf %016llx at %llx); nothing was touched\n",
--          (unsigned long long)leaf,(unsigned long long)bad);
--  notifyf("InnerOS loader: hypervisor defeat (byepervisor) not run this boot\nKernel text is still execute-only. Nothing was touched.\nRun byepervisor, rest and resume the console, then start the loader again.");
--  return LOADER_XOM_STATUS_ACTIVE;
-+  if(!state)loader_xom_report("xom-guard-ok",first,n);
-+  else loader_xom_report(state<0?"xom-guard-unreadable":"xom-guard-fail",leaf,bad);
-+  if(armed)loader_xom_go_on("The jailbreak worked but hasn't cleaned up after itself.\nStarting Linux anyway. If that fails, run the jailbreak again.");
-+  else if(!done||state>0)loader_xom_go_on(locked);
- }
- 
- /* The same test for one address that is about to be read (the diagnostic read of the getpid function).  1 = readable. */
 --- a/phase3_runtime1060.c
 +++ b/phase3_runtime1060.c
 @@ -739,14 +739,15 @@
@@ -776,21 +661,7 @@
  #ifdef PHASE3_SESSION_LOOP
  /* One bootstrap per boot: this process stays alive between modules (see loader_reinit1060.inc / ps5/iface/reinit-bootstrap-analysis.md). */
  static int loader_run_once(void){
-@@ -947,11 +1014,8 @@
-   }
-   loader_preblob_flight("profile-preflight-end", 0);
-   LOADER_MARK("profile-preflight-end", 0, 0);
--  {
--    /* Patch 9c: BEFORE the first kernel-text read (the stock preflight and everything after it may read thunks, landings and the getpid function). */
--    const int xom=loader_xom_guard(client);
--    if(xom){status=xom;goto report;}
--  }
-+  /* Patch 9c: BEFORE the first kernel-text read (the stock preflight and everything after it may read thunks, landings and the getpid function). */
-+  loader_xom_guard();
-   loader_preblob_flight("stock-preflight-begin", 0);
-   LOADER_MARK("stock-preflight-begin", 0, 0);
-   if(p3_stock_preflight(client)){status=13;goto report;}
-@@ -1001,14 +1065,28 @@
+@@ -1001,14 +1068,28 @@
  #endif
    {
      int found = loader_fw_locator_read(&cave,&locator);
@@ -825,7 +696,7 @@
      loader_bootstrap_t boot;
      phase3_blob_view_t parsed;
      LOADER_MARK("fresh-path-begin",cave,flat_size);
-@@ -1070,20 +1148,6 @@
+@@ -1070,20 +1151,6 @@
  #else
      if(boot.exec_pipe_read>=0)close(boot.exec_pipe_read);
  #endif

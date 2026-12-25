@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -32,11 +33,13 @@ def main():
         source, _ = module.stage_source(loader_source, tmp, names)
         module.apply_patches(source, names)
         main_c = (source / 'phase3_runtime1060.c').read_text()
-        guard = main_c.index('  loader_xom_guard();')
+        guard = main_c.index('loader_xom_guard(client)')
         assert main_c.index('profile-preflight-end') < guard < main_c.index('stock-preflight-begin')
         assert 'if(!diag_rc&&fn&&loader_xom_text_ok(fn)){' in main_c
         first_text_read = min(i for i in (main_c.index('diag-getpid-text-read-begin'), main_c.index('p3_stock_preflight(client)')) if i)
         assert guard < first_text_read
+        assert len(re.findall(r'status=xom', main_c)) == 1
+        assert not re.search(r'status=7[56]\b', main_c.replace('status=xom', ''))      # 75 and 76 are produced only by the guard
         golden = tmp / 'golden.bin'
         run(sys.executable, ROOT / 'tools/ps5-fw-table-gen.py', '--check', '--golden-table', golden)
         binary = tmp / 'xom-guard-host'
