@@ -44,9 +44,9 @@ STORE = '/root/dgate'                       # on kvmhost: the installed Bazzite 
 TB = '/home/builder/tb'                     # in the VM
 SLOT = int(os.environ.get('TB_SLOT') or 2)  # kvm-kmod.py's VM slot
 PORT = 2300 + SLOT * 10
-VM_MIB, BUILD_VM_MIB, VM_CPUS = 6144, 4096, 6
-GUEST_MIB, HOST_MIB = 3584, 736             # the guest's memory, GPU memory included; the host's own GPU memory, as on the console
+BUILD_VM_MIB, VM_CPUS = 4096, 6
 GUEST_MIB, HOST_MIB = int(os.environ.get('TB_GUEST_MIB') or 10240), 736     # the guest's memory as on the console, GPU memory included; the host's own GPU memory
+VM_MIB = GUEST_MIB + 2560
 OTHER_LIMIT = 'systemd-run --scope -q -p MemoryMax=2G'
 SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
             '-o', 'LogLevel=ERROR', '-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=8']
@@ -96,6 +96,8 @@ RULES = {
     'kernel_quiet': 'the kernel stays quiet',
 }
 PARTS = ('relaunch', 'steam', 'windows', 'game', 'desktop', 'devices', 'close')
+
+
 
 
 class Broken(Exception):
@@ -200,6 +202,9 @@ def load(pieces):
     vm(f'mkdir -p {TB}/src {TB}/runs {TB}/testbed')
     run(['rsync', '-a', '--delete', '--exclude=__pycache__', '--exclude=artifacts', '--exclude=archives', '-e', shlex.join(VM_SSH), f'{HERE.parent}/',
          f'root@127.0.0.1:{TB}/testbed/'], timeout=300)
+    # what is compiled into the frontend comes from the head commit, as the frontend does: someone may be editing it
+    archive = subprocess.Popen(['git', '-C', str(ROOT), 'archive', 'HEAD', *BED], stdout=subprocess.PIPE)
+    run([*VM_SSH, 'root@127.0.0.1', f'cd {TB} && rm -rf testbed/desktop/bed testbed/desktop/layer && tar -xf -'], stdin=archive.stdout, timeout=300)
     for name in pieces:
         kvm(f'{HOST_TO_VM} root@127.0.0.1 tar -C {TB} -xf - < {STORE}/pieces/{name}.tar', timeout=1200)
 
@@ -232,10 +237,12 @@ def digest(*texts):
     return hashlib.sha256('\0'.join(texts).encode()).hexdigest()[:8]
 
 
+BED = ('testbed/desktop/bed', 'testbed/desktop/layer')
+
+
 def bed_id():
     """The test bed's own code that is compiled into the frontend's pieces."""
-    return digest(*(p.read_text() for d in ('layer', 'bed') for p in sorted((HERE / d).rglob('*')) if p.is_file()), (HERE / 'vm/compositor.py').read_text(),
-                  (HERE / 'vm/pieces.sh').read_text())
+    return digest(*(git(ROOT, 'rev-parse', f'HEAD:{path}') for path in BED), (HERE / 'vm/compositor.py').read_text(), (HERE / 'vm/pieces.sh').read_text())
 
 
 PACKAGES = ('ca_root_nss meson ninja pkgconf python3 py312-pyyaml vulkan-headers vulkan-loader libdrm libepoxy libepoll-shim mesa-libs mesa-dri git gmake '
@@ -333,11 +340,13 @@ def make_image():
 
 
 # ---- one session --------------------------------------------------------------------------------------------------------
-def session(core, frontend, a, label, login=False):
-    ostree, mounts = bazzite_boot(json.loads(kvm(f'cat {STORE}/image/deployment.json').stdout))
-    config = {'core': core, 'frontend': frontend, 'guest_mib': GUEST_MIB, 'host_mib': HOST_MIB, 'guest_cpus': VM_CPUS, 'swap_mib': 4096,
-              'display': a.display, 'small': a.small, 'rounds': a.rounds, 'settle_s': 12, 'contexts': a.contexts, 'login': login,
-              'force_order': login and not a.unforced, 'mounts': mounts,
+def session(core, frontend, usbipd, a, parts):
+    deployment = json.loads(kvm(f'cat {STORE}/image/deployment.json').stdout)
+    ostree, mounts = bazzite_boot(deployment)
+    config = {'core': core, 'frontend': frontend, 'usbipd': usbipd, 'parts': list(parts), 'guest_mib': GUEST_MIB, 'host_mib': HOST_MIB, 'guest_cpus': VM_CPUS,
+              'swap_mib': 8192, 'display': a.display, 'small': a.small, 'mounts': mounts, 'baseline': json.loads((HERE / 'game-baseline.json').read_text()),
+              'stick_sha256': kvm(f'sha256sum < {STORE}/stick{SLOT}.img').stdout.split()[0], 'home_on_disk': deployment['root'].split('/deploy/')[0] + '/deploy/' +
+              deployment['root'].split('/deploy/')[1].split('/')[0] + '/var/home/bazzite',
               'cmdline': f'loglevel=7 printk.devkmsg=on console=ttyLKL0 {ostree} zswap.enabled=0'}
     out = ROOT / 'testbed/artifacts/desktop' / f'{time.strftime("%Y%m%dT%H%M%S")}-{a.label}'
     out.mkdir(parents=True)
@@ -345,9 +354,12 @@ def session(core, frontend, a, label, login=False):
     remote = f'{TB}/runs/session'
     vm(f'rm -rf {remote} && mkdir -p {remote} && cat > {remote}/config.json', input=json.dumps(config))
     kvm(f'{HOST_TO_VM} root@127.0.0.1 "umask 077; cat > /root/guest_key" < {STORE}/image/guest_key')
-    if not login:
-        log('session: boot, drive, halt')
-    with subprocess.Popen([*VM_SSH, 'root@127.0.0.1', f'python3 {TB}/testbed/desktop/vm/drive.py {remote}/config.json {remote}'],
+    for program in ('gpu_pick', 'game_load'):               # Linux programs for the guest: built on kvmhost
+        tool = f'{STORE}/{program}-slot{SLOT}'
+        kvm(f'gcc -O2 -x c -o {tool} - -ldl -lpthread && {HOST_TO_VM} root@127.0.0.1 "cat > /root/{program}" < {tool}; r=$?; rm -f {tool}; exit $r',
+            input=(HERE / f'vm/{program}.c').read_text())
+    log(f'the run: {", ".join(parts)}')
+    with subprocess.Popen([*VM_SSH, 'root@127.0.0.1', f'python3 {TB}/testbed/desktop/vm/run.py {remote}/config.json {remote}'],
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
         # SIGINT: it saves the evidence and stops the guest
         overrun = threading.Timer(a.limit, vm, ('pkill -INT -f desktop/vm/run.py',), {'check': False})
@@ -357,11 +369,10 @@ def session(core, frontend, a, label, login=False):
                 log_file.write(line)
                 if line.startswith('{"row"'):
                     row = json.loads(line)
-                    if 'bad' in row:
-                        log('  launch', json.dumps(row))
-                        continue
-                    log(f"  {row['n']:3} {row['step']}: " + ('NO CHANGE' if row.get('stopped') else f"{row.get('changed_s', '-')} s") +
-                        f", lit {row.get('lit')}")
+                    log(f"{'ok  ' if row['passed'] else 'FAIL'} {RULES[row['row']]}: {row['seen'][:300]}")
+                elif line.startswith('{'):
+                    row = json.loads(line)
+                    log(f"     {row['n']:3} {row['step']}: " + ('NO CHANGE' if row.get('stopped') else f"{row.get('changed_s', '-')} s"))
                 elif line.startswith(('DEAD', 'Traceback')):
                     log(' ', line.strip())
         overrun.cancel()
@@ -501,16 +512,12 @@ def write_result(path, a, checks, evidence, broken):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('action', nargs='?', choices=('run', 'judge', 'image'), default='run')
-    p.add_argument('path', nargs='?', help='judge: the evidence directory; image: makes the Bazzite disk, once')
-    p.add_argument('--frontend', default='HEAD', help='commit or tag of ps5_wayland')
-    p.add_argument('--core', default='HEAD', help='commit or tag of lkl-freebsd')
-    p.add_argument('--launcher', help='commit or tag of InnerOS-Launcher this check is meant for: only written into the result, not tested')
-    p.add_argument('--rounds', type=int, default=3)
-    p.add_argument('--contexts', type=int, default=0, metavar='N', help='instead of the desktop script: N rounds of tiling and zoom while GL contexts come and go')
-    p.add_argument('--logins', type=int, default=3, metavar='N', help='after the session: N logins, each in a new VM, with the order forced that froze KWin (vm/hold_order.c)')
-    p.add_argument('--only-logins', action='store_true', help='no desktop session')
-    p.add_argument('--unforced', action='store_true', help='the logins without the forced order')
-    p.add_argument('--launches', type=int, default=3, metavar='N', help='N launches over the same core and disk; each but the last is frozen and killed (vm/relaunch.py)')
+    p.add_argument('path', nargs='?', help='judge: the evidence directory')
+    for repo, what in (('frontend', 'ps5_wayland'), ('core', 'lkl-freebsd'), ('usbipd', 'inneros-usbipd'), ('launcher', 'InnerOS-Launcher (only written into the result, not tested)')):
+        p.add_argument(f'--{repo}', default='HEAD', help=f'commit or tag of {what}')
+    p.add_argument('--only', action='append', choices=(*PARTS, 'session'), help='only this part, can be given more than once: no release result. '
+                   'session: windows and desktop, with Steam')
+    p.add_argument('--result', help='where release-check.json goes (default: beside the evidence)')
     p.add_argument('--display', default='3840x2160')
     p.add_argument('--small', default='1920x1080')
     p.add_argument('--limit', type=int, default=1500, help='seconds after which the run counts as hung')
@@ -524,16 +531,24 @@ def main():
             make_image()
             return 0
         a.label = a.label or re.sub(r'[^A-Za-z0-9.-]+', '-', a.frontend)
-        a.frontend, a.core = git(FRONTEND, 'rev-parse', a.frontend + '^{commit}'), git(ROOT, 'rev-parse', a.core + '^{commit}')
-        started = time.monotonic()
-        pieces = core, _, frontend = prepare(a.core, a.frontend)
+        for name, repo in (('frontend', FRONTEND), ('core', ROOT), ('usbipd', USBIPD), ('launcher', LAUNCHER)):
+            setattr(a, name, git(repo, 'rev-parse', getattr(a, name) + '^{commit}'))
+        only = set(a.only or PARTS)
+        only |= {'steam', 'windows', 'desktop'} if 'session' in only else set()
+        parts = [part for part in PARTS if part in only]
+        started, checks, evidence, broken = time.monotonic(), {}, [], ''
+        desk = lane('desk')
         try:
-            if not a.only_logins:
-                wait_for_cpus()
-                out = session(core, frontend, a, a.label)
-                code = show(judge(out), out)
-            if a.logins:
-                code |= logins(core, frontend, pieces, a)
+            pieces = core, _, frontend, usbipd = prepare(a.core, a.frontend, a.usbipd)
+            vm_up(VM_MIB)
+            wait_for_cpus()
+            load(pieces)
+            evidence.append(session(core, frontend, usbipd, a, parts))
+            verdict = judge(evidence[0])
+            show(verdict, evidence[0])
+            checks = verdict['checks']
+        except (Broken, subprocess.TimeoutExpired) as error:
+            broken = str(error)
         finally:
             if not a.keep:
                 harness('reset', timeout=300)
