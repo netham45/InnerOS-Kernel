@@ -419,7 +419,7 @@ def jsonl(path):
 def software_driver_compiles(stacks):
     """The one standstill that is the test bed's own: LLVM compiles a shader inside a submission to lavapipe, for up to 10 s, and what was submitted and
     everything that needs the queue's lock waits. The console has no lavapipe."""
-    return any(all(f in thread for f in ('lvp_queue_submit', 'gallivm_jit_function', 'llvm::')) for thread in re.split(r'\n(?=\s*\*? ?thread #\d+)', stacks))
+    return any('lvp_queue_submit' in thread and 'libLLVM' in thread and re.search(r'gallivm_|_compile_cb', thread) for thread in re.split(r'\n(?=\s*\*? ?thread #\d+)', stacks))
 
 
 def judge(out):
