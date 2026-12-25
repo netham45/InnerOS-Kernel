@@ -233,7 +233,7 @@ def sound():
     guest(f'python3 -c {shlex.quote(make)}', 60)
     server = f'unix:{SERVER}/pulse'
     with open(drive.RUN / 'tone.raw', 'wb') as out:
-        recorder = subprocess.Popen(['rtprio', '6', 'parec', '-s', server, '-d', 'tv.monitor', '--raw', '--format=s16le', '--rate=48000', '--channels=1'], stdout=out)
+        recorder = subprocess.Popen(['parec', '-s', server, '-d', 'tv.monitor', '--raw', '--format=s16le', '--rate=48000', '--channels=1'], stdout=out)
         played = guest('timeout 60 pw-play /tmp/tone.wav && echo played', 90)
         time.sleep(1)
         recorder.terminate()
@@ -246,13 +246,12 @@ def sound():
     if not played or True not in loud:
         return False, f'nothing was heard; the player: {(played or "failed").strip()}'
     first, last = loud.index(True), len(loud) - 1 - loud[::-1].index(True)
-    gaps, silent = [], 0                                    # (after so many seconds, ms)
-    for n, heard in enumerate(loud[first:last + 1]):
-        if heard and silent > 2:
-            gaps.append((round((n - silent) * 0.005, 1), silent * 5))
-        silent = 0 if heard else silent + 1
+    gap = longest = 0
+    for heard in loud[first:last]:
+        gap = 0 if heard else gap + 5
+        longest = max(longest, gap)
     seconds = (last - first) * 0.005
-    return seconds > 19.5 and not gaps, f'{seconds:.1f} s of 20 heard' + (f', silent (after s, for ms): {gaps[:12]}' if gaps else '')
+    return seconds > 19.5 and longest <= 10, f'{seconds:.1f} s of 20 heard, longest gap {longest} ms'
 
 
 def usb_stick():
@@ -403,7 +402,6 @@ class Game:
     def judge(self):
         """After its end: the first level, then all the others."""
         out = self.said()
-        (TOP / 'play.jsonl').write_text(out)
         levels, end = [r for r in game.rows(out) if 'level' in r], next((r for r in game.rows(out) if 'end' in r), {})
         done = out.strip().endswith('exit 0') and len(levels) == game.LEVELS
         if not levels:
@@ -416,7 +414,7 @@ class Game:
         seen = {'levels': len(levels), 'seconds': round(sum(r.get('seconds', 1e9) for r in rest) / len(rest), 2), 'slowest_buffer_ms': max((r.get('slowest_buffer_ms', 1e9) for r in rest)),
                 'read_again_percent': max(r.get('read_again_percent', 1e9) for r in rest), 'pswpin': sum(r.get('pswpin', 0) for r in rest), 'pswpout': sum(r.get('pswpout', 0) for r in rest),
                 **{k: end.get(k) for k in ('frames', 'late_frames', 'worst_frame_ms', 'freeze_ms', 'wrong', 'refused')}}
-        bad = over('game_changes', seen)                    # late frames: check.py, which knows when the software driver was compiling
+        bad = over('game_changes', seen)
         row('game_changes', done and not bad, {'too much': bad, **seen})
 
 
