@@ -4459,6 +4459,78 @@ static void test_retire_snapshot_many_while_submitting(void)
     check_baseline("retire-snapshot-many");
 }
 
+/* Many detaches wait for the renderer once, not one after the other: their proofs go out together (at most 64 at a time), one that stays pending keeps back no other, and the stream's submits are answered
+ * meanwhile.  The context's destroy still follows them all. */
+static void test_retire_detach_list(void)
+{
+    enum { N = 100, W = 16, H = 8, STUCK = 7, BASE = 7850 };                              /* BASE + N: one more, detached later */
+    struct gcfg gc = GC_DEFAULT;
+    struct vreq sub, un[N], gone;
+    const struct srv_log *at;
+    struct vh h;
+    u32 used, nop = 0, most = 0, i;
+    int conn, ms, k;
+
+    gc.flags = LKL_GPU_F_VIRGL;
+    srv_reset();
+    __atomic_store_n(&gpu_staging, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.fence_auto, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.retire_lists, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.list_stuck, BASE + STUCK, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(c_ctx_create(41, 2) == VR_OK);
+    for (i = 0; i < N; i++)
+        CHECK(virgl_create(BASE + i, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 41, BASE + i) == VR_OK);
+    CHECK(virgl_create(BASE + N, SF_XRGB, W, H) == VR_OK);
+    at = srv_nth(-1, 0x101, 0);
+    conn = at != NULL ? at->conn : -1;
+    srv_gpu_hold(conn);
+    sub = c_submit_post(41, 0, VF_FENCE | VF_RING, 421, &nop, 4, 4, 1);
+    CHECK(vg_wait(&sub, &used, 2000) == 0 && resp_type(&sub) == VR_OK);
+    for (i = 0; i < N; i++)
+        CHECK(c_res(VC_DETACH, 41, BASE + i) == VR_OK);
+    for (ms = 0; ms < 2000 && most < VT_RETIRE_LIST_MAX; ms++) {                               /* the first 64 have been asked for */
+        for (k = 0; (at = srv_nth(conn, 0x129, k)) != NULL; k++)
+            if (at->w[0] > most)
+                most = at->w[0];
+        sleep_ms(1);
+    }
+    CHECK(most == VT_RETIRE_LIST_MAX);
+    CHECK(srv_wait_count(conn, 0x129, srv_count(conn, 0x129) + 2, 2000));                /* the last detach has its place in the stream */
+    sub = c_submit_post(41, 0, VF_FENCE | VF_RING, 422, &nop, 4, 4, 1);                   /* the stream goes on */
+    CHECK(vg_wait(&sub, &used, 2000) == 0 && resp_type(&sub) == VR_OK);
+    for (i = 0; i < N; i++)
+        un[i] = c_res_post(VC_UNREF, 0, BASE + i);
+    sleep_ms(50);
+    for (i = 0; i < N; i++)
+        CHECK(!vq_done(0, un[i].head));                                                      /* nothing is proved before the renderer is done */
+    srv_gpu_retire_upto(conn, 1);                                                         /* the work before the detaches: all come back, also those the first list had no room for, but the stuck one */
+    for (i = 0; i < N; i++)
+        if (i != STUCK)
+            CHECK(vg_wait(&un[i], &used, 3000) == 0 && resp_type(&un[i]) == VR_OK);
+    CHECK(!vq_done(0, un[STUCK].head));
+    CHECK(c_res(VC_ATTACH, 41, BASE + N) == VR_OK && c_res(VC_DETACH, 41, BASE + N) == VR_OK);     /* a detach after the second submit waits for that one */
+    un[0] = c_res_post(VC_UNREF, 0, BASE + N);
+    sleep_ms(50);
+    CHECK(!vq_done(0, un[0].head));
+    srv_gpu_retire_upto(conn, 2);
+    CHECK(vg_wait(&un[0], &used, 3000) == 0 && resp_type(&un[0]) == VR_OK);
+    mkh(&h, VC_CTX_DESTROY, 0, 0, 41, 0);
+    gone = vg_post(&h, sizeof(h), NULL, 0, 24);
+    sleep_ms(50);
+    CHECK(!vq_done(0, un[STUCK].head) && !vq_done(0, gone.head));
+    __atomic_store_n(&S.list_stuck, 0, __ATOMIC_SEQ_CST);
+    CHECK(vg_wait(&un[STUCK], &used, 3000) == 0 && resp_type(&un[STUCK]) == VR_OK);
+    CHECK(vg_wait(&gone, &used, 3000) == 0 && resp_type(&gone) == VR_OK);
+    for (k = 0; (at = srv_nth(conn, 0x110, k)) != NULL; k++)
+        CHECK(at->w[0] != VT_RET_REF);                                                      /* none was asked for by itself */
+    srv_gpu_release();
+    gpu_down();
+    check_baseline("retire-detach-list");
+}
+
 static void test_retirement_independent(void)
 {
     enum { W = 64, H = 48, OLD = 7710, DISPLAY = 7711 };

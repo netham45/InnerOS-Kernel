@@ -4,6 +4,7 @@ tests of tests/core_gpu_host.py MUST then fail on a check (a build error or a ti
 
   submits_parked       the context's later submits park behind a pending detach proof again (the old order: a context that detaches and submits never overlaps)
   pending_as_done      a PENDING proof reply is taken for the proof: the guest is answered while the renderer still has work that reads the resource
+  list_pending_as_done the same for an entry of a detach list
   importer_skipped     the owner's final release does not ask an importing context for its reference before it goes ahead
 
 Usage: tests/core_gpu_retire_mutants.py [-j N] [name ...]"""
@@ -11,11 +12,12 @@ import argparse, concurrent.futures, json, os, shutil, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VIRGL = "core/dev/dev_gpu_virgl.inc"
-TESTS = ["retire_snapshot_later_submits", "retire_snapshot_unref_in_place", "retire_snapshot_many_while_submitting", "retire_stage_timers"]
+TESTS = ["retire_snapshot_later_submits", "retire_snapshot_unref_in_place", "retire_snapshot_many_while_submitting", "retire_detach_list", "retire_stage_timers"]
 
 MUTANTS = {
     "submits_parked": [(VIRGL, "           qr != NULL && qr->kind == GRK_3D && !qr->virgl_blob;\n}", "           0 && qr != NULL && qr->kind == GRK_3D && !qr->virgl_blob;\n}")],
     "pending_as_done": [(VIRGL, "        if (status == VT_PROOF_PENDING) {\n            u32 shift", "        if (status == VT_PROOF_PENDING && 0) {\n            u32 shift")],
+    "list_pending_as_done": [(VIRGL, "const u64 done = r[4] | (u64)r[5] << 32, refused = r[6]", "const u64 done = ~0ull, refused = r[6]")],
     "importer_skipped": [(VIRGL, "                have_import = 1;\n                retire_send(g, j, c, VT_RET_REF, r->srv_id != 0 ? r->srv_id : r->id, now, budget);",
                           "                (void)budget;")],
 }

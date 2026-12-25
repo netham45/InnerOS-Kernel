@@ -193,13 +193,44 @@ static void srv_guest_hide(struct srv_conn *c)
     pthread_mutex_unlock(&S.mu);
 }
 
+/* GUEST_BLOB (6) or PAGES (7) of one id: 0 = unmapped, 1 = not yet, 2 = refused. */
+static u32 srv_guest_pages_locked(u32 kind, u32 id)
+{
+    u32 k;
+
+    if (kind == 7) {                             /* PAGES: a texture's pages, after its OWNER */
+        if (G.held_id != 0 && G.pages_hold != G.held_id) {
+            G.mapped -= G.held_bytes;
+            G.held_id = 0;
+        }
+        return G.held_id == id;
+    }
+    for (k = 0; k < 256 && G.blobs[k].id != id; k++)
+        ;
+    if (k == 256 || G.proof_refuse) {
+        G.proof_refuse = 0;
+        return 2;                                /* unknown, already reported, or the unmap failed */
+    }
+    if (G.proof_pending != 0) {
+        if (G.proof_pending > 0)
+            G.proof_pending--;
+        return 1;
+    }
+    if (!G.blobs[k].gone || srv_guest_blob_imported_locked(id))
+        return 1;                                /* still mapped (its owner's UNREF did not come yet, or an import holds it) */
+    G.blobs[k].id = 0;                           /* reported DONE once: forgotten */
+    G.blobs[k].gone = 0;
+    return 0;
+}
+
 /* -1: not a guest-memory command; else 1 = handled, 0 = invalid (the connection closes). */
 static int srv_guest_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
 {
     u32 r[4] = { 0, 0, 0, 0 }, st = 0;
     int last = 0;
 
-    if (cmd == 0x120 || cmd == 0x121 || cmd == 0x124 || cmd == 0x125 || cmd == 0x127 || (cmd == 0x110 && n == 4 && (p[0] == 6 || p[0] == 7)))
+    if (cmd == 0x120 || cmd == 0x121 || cmd == 0x124 || cmd == 0x125 || cmd == 0x127 || (cmd == 0x110 && n == 4 && (p[0] == 6 || p[0] == 7)) ||
+        (cmd == 0x129 && n >= 5 && (p[2] == 6 || p[2] == 7)))
         srv_guest_hide(c);
 
     switch (cmd) {
@@ -372,40 +403,35 @@ static int srv_guest_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
         srv_reply(c, cmd, r, 3);
         return 1;
     case 0x110: {                                /* RESOURCE_RETIRE kinds GUEST_BLOB (6) and PAGES (7), any connection: every page of that Venus guest-page blob unmapped? */
-        u32 rep[5], k;
+        u32 rep[5];
 
         if (n != 4 || (p[0] != 6 && p[0] != 7))
             return -1;                           /* the other kinds: the connection's renderer (core_gpu_host_virgl_server.inc) */
         memcpy(rep + 1, p, 4 * sizeof(*p));
         pthread_mutex_lock(&S.mu);
-        if (p[0] == 7) {                         /* PAGES: a texture's pages, after its OWNER */
-            if (G.held_id != 0 && G.pages_hold != G.held_id) {
-                G.mapped -= G.held_bytes;
-                G.held_id = 0;
-            }
-            rep[0] = G.held_id == p[1];
-            pthread_mutex_unlock(&S.mu);
-            srv_reply(c, cmd, rep, 5);
-            return 1;
-        }
-        for (k = 0; k < 256 && G.blobs[k].id != p[1]; k++)
-            ;
-        if (k == 256 || G.proof_refuse) {
-            G.proof_refuse = 0;
-            rep[0] = 2;                          /* unknown, already reported, or the unmap failed */
-        } else if (G.proof_pending != 0) {
-            if (G.proof_pending > 0)
-                G.proof_pending--;
-            rep[0] = 1;
-        } else if (!G.blobs[k].gone || srv_guest_blob_imported_locked(p[1])) {
-            rep[0] = 1;                          /* still mapped (its owner's UNREF did not come yet, or an import holds it) */
-        } else {
-            rep[0] = 0;
-            G.blobs[k].id = 0;                   /* reported DONE once: forgotten */
-            G.blobs[k].gone = 0;
-        }
+        rep[0] = srv_guest_pages_locked(p[0], p[1]);
         pthread_mutex_unlock(&S.mu);
         srv_reply(c, cmd, rep, 5);
+        return 1;
+    }
+    case 0x129: {                                /* RETIRE_LIST of those two kinds */
+        u32 rep[6] = { 0 };
+
+        if (n < 5 || (p[2] != 6 && p[2] != 7))
+            return -1;
+        if (!__atomic_load_n(&S.retire_lists, __ATOMIC_RELAXED) || p[0] == 0 || p[0] > 64 || n != 3 + 3 * p[0])
+            return 0;
+        rep[0] = p[0];
+        rep[1] = p[1];
+        pthread_mutex_lock(&S.mu);
+        for (u32 i = 0; i < p[0]; i++) {
+            const u32 s = srv_guest_pages_locked(p[2], p[3 + 3 * i]);
+
+            if (s != 1)
+                rep[2 + s + i / 32] |= 1u << (i % 32);           /* s 0: done, 2: refused */
+        }
+        pthread_mutex_unlock(&S.mu);
+        srv_reply(c, cmd, rep, 6);
         return 1;
     }
     case 0x128: {                                /* CONTEXT_CLOSING on a Venus connection, no reply: the context's devices go, its blobs' pages are unmapped */

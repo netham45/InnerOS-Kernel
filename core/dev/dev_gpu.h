@@ -411,6 +411,13 @@ enum { RET_ABANDON_NONE = 0, RET_ABANDON_QUARANTINED, RET_ABANDON_OWNER_LOST, RE
 enum { VT_RET_REF = 1, VT_RET_BACKING, VT_RET_OWNER, VT_RET_CLOSE, VT_RET_DUMB, VT_RET_GUEST_BLOB, VT_RET_PAGES };   /* GUEST_BLOB [6, server blob id], PAGES [7, resource id, after its OWNER]: any
                                                                                                                       * connection, answered at once; DONE = every page of that Venus guest-page blob / texture unmapped */
 enum { VT_PROOF_DONE = 0, VT_PROOF_PENDING, VT_PROOF_REFUSED };
+/* Optional (GET_PARAM(0x10A8) = [1, 64]; without it every proof is a RESOURCE_RETIRE of its own, one at a time per connection): up to 64 proofs of one kind in one exchange,
+ * RETIRE_LIST [n, frame, kind, (id, number, after) * n] -> [n, frame, done lo/hi, refused lo/hi], bit i for entry i, neither = pending.  REF and OWNER: the connection's stream; frames count from 1, a number
+ * names one proof, rises and is never used again on the connection, and the proof waits for the work the stream had started when frame `after` arrived (the next frame when the proof was first wanted: one
+ * that found no room in the lists since does not wait for the work started meanwhile).  GUEST_BLOB and PAGES: any connection, nothing is remembered between two frames, `after` is 0. */
+#define VT_PARAM_RETIRE_LIST 0x10A8u
+#define VT_CMD_RETIRE_LIST 0x129u
+#define VT_RETIRE_LIST_MAX 64u
 #define VT_RUNS_RETAINED 4095u      /* failed attach may still own a native RAMMAP alias */
 #define VT_BLOB_TYPE_HOST3D       2u
 /* Guest memory (docs/PS5_GPU_GUEST_MEMORY.md).  Runs on the wire are three words [offset lo, offset hi, length] (gpu_guest_runs), at most VT_RUNS_CHUNK per request, chunks in index order.
@@ -471,8 +478,8 @@ struct gpu_dev;
  * the guest job and retains the expected context/resource generations. */
 struct vt_fixed {
     u64 deadline_ms;
-    u32 tx[13], rx[10];              /* SIZE_3D sends 11 words; blob receives header, id, kind record and fd byte */
-    u8 len, sent, received, rx_len;  /* byte cursors; len == 0 means idle */
+    u32 tx[5 + 3 * VT_RETIRE_LIST_MAX], rx[10];   /* the longest: RETIRE_LIST; blob receives header, id, kind record and fd byte */
+    u16 len, sent, received, rx_len; /* byte cursors; len == 0 means idle */
     int fd1;                         /* a descriptor + 1 still to be sent behind the request bytes (SCM_RIGHTS), 0 = none */
 #if LKL_TARGET_GPU_CTX_TRACE
     u32 stall_stage;
@@ -511,8 +518,9 @@ struct vt_conn {
 static inline int vt_fixed_active(const struct vt_conn *c) { return c->fixed.len != 0; }
 /* The wire is taken: a fixed exchange is in flight, or a thread that gave up the device is in a call on it. */
 static inline int vt_busy(const struct vt_conn *c) { return c->fixed.len != 0 || c->held; }
-/* The ordered exchange in flight is a RESOURCE_RETIRE frame (a proof poll), not a submit status, sync wait or blob reply.  A pending proof between two polls owns nothing of the wire. */
-static inline int vt_fixed_retire(const struct vt_conn *c) { return c->fixed.len != 0 && c->fixed.tx[1] == VT_CMD_RESOURCE_RETIRE; }
+static inline int vt_fixed_retire_list(const struct vt_conn *c) { return c->fixed.len != 0 && c->fixed.tx[1] == VT_CMD_RETIRE_LIST; }
+/* The ordered exchange in flight is a RESOURCE_RETIRE or RETIRE_LIST frame (a proof poll), not a submit status, sync wait or blob reply.  A pending proof between two polls owns nothing of the wire. */
+static inline int vt_fixed_retire(const struct vt_conn *c) { return c->fixed.len != 0 && (c->fixed.tx[1] == VT_CMD_RESOURCE_RETIRE || c->fixed.tx[1] == VT_CMD_RETIRE_LIST); }
 static inline int vt_fixed_writing(const struct vt_conn *c) { return c->fixed.len != 0 && (c->fixed.sent < c->fixed.len || c->fixed.fd1 != 0); }
 #if LKL_TARGET_GPU_CTX_TRACE
 #define VT_CTX_TRACE_CMD(c, op) do { (c)->trace_cmd = (op); (c)->trace_error = 0; (c)->trace_phase = NULL; (c)->tx_cmds++; } while (0)
@@ -610,6 +618,10 @@ int  vt_virgl_stage_release(struct gpu_dev *g, struct vt_conn *c, u32 id, u64 of
 int  vt_virgl_submit_status(struct gpu_dev *g, struct vt_conn *c, u32 *status);
 int  vt_fixed_start(struct gpu_dev *g, struct vt_conn *c, u32 op, const u32 *arg);
 int  vt_probe_retirement(struct gpu_dev *g, struct vt_conn *c);
+struct gpu_retire_list;
+int  vt_probe_retire_list(struct gpu_dev *g, struct vt_conn *c, int *ok);
+int  vt_retire_list_start(struct gpu_dev *g, struct vt_conn *c, u32 kind, const struct gpu_retire_list *d);
+int  vt_pages_list(struct gpu_dev *g, struct vt_conn *c, u32 kind, u32 frame, const u32 *ids, u32 n, u64 *done, u64 *refused);   /* the same as vt_pages_proof for up to VT_RETIRE_LIST_MAX ids */
 int  vt_retire_start(struct gpu_dev *g, struct vt_conn *c, u32 kind, u32 id, u64 nonce, u64 deadline_ms);
 int  vt_fixed_send_step(struct gpu_dev *g, struct vt_conn *c, int block);
 int  vt_fixed_step(struct gpu_dev *g, struct vt_conn *c, int block, u32 *status);
@@ -717,6 +729,7 @@ struct gpu_job {
     int ret_abandon;                /* RET_ABANDON_*: the proof cannot come (quarantined / lost context): answer the guest, keep the host object pinned */
     int ret_orphan;                 /* a pinned resource's own proof job: heap allocated, no guest request, never returned to the job pool */
     int ret_ask;                    /* GUEST_BLOB / PAGES is to be asked (retire_proofs_ask) */
+    u32 ret_after;                  /* the RETIRE_LIST frame its own proof counts from, 0 = not wanted yet */
     int ret_dropped;                /* (with ret_guest) a texture's OWNER proof is done: only its pages are waited for (PAGES) */
     int ret_answered;               /* a detach's proof (VT_RET_REF) on a heap job of its own: the guest was answered at once */
     int ret_guest;                  /* (with ret_orphan) a guest-page resource's proof: its UNREF was answered at once, the proved id goes to LKL_PROOFS; no deadline */
@@ -879,6 +892,20 @@ struct gpu_retire_lane {
     u32 kind, id;
 };
 
+/* The proofs a connection is asked for together (RETIRE_LIST), each independent of the others: a context's REFs, the anchor's OWNERs.  An entry counts in its job's ret_ops until it is answered. */
+struct gpu_retire_list {
+    u32 n;                          /* entries in use */
+    u32 sent;                       /* the first `sent` are in the frame in flight; 0 = none is */
+    u32 polled;                     /* the first `polled` were pending in the last answer; the rest have not been asked for yet */
+    u32 frame, number;              /* the newest frame's and entry's number */
+    u32 pending_replies;            /* answers in a row that proved nothing */
+    u64 retry;                      /* gpu_now_ms() of the next poll when no new entry waits */
+    struct {
+        struct gpu_job *job;
+        u32 id, number, after;
+    } e[VT_RETIRE_LIST_MAX];
+};
+
 enum { GC_FREE = 0, GC_LIVE = 1, GC_LOST = 2, GC_CREATING = 3 };
 struct gpu_ctx {
     u32 state, id, gen;             /* generation of this context slot */
@@ -894,6 +921,7 @@ struct gpu_ctx {
     int watch_armed;                 /* zero, LKL_KQ_ADD_READ_ONESHOT, or LKL_KQ_ADD_WRITE_ONESHOT */
     u32 watch_gen;
     struct gpu_retire_lane retire;
+    struct gpu_retire_list *rlist;     /* made with the first detach, goes with the connection */
     struct gpu_vsub vs;             /* the virgl SUBMIT_3D whose status is pending (vs.job != NULL), see above */
     u32 pending_wait_ring;          /* ring + 1 while SYNC_WAIT's doorbell descriptor is pending */
     struct {
@@ -1172,6 +1200,9 @@ struct gpu_dev {
     struct gpu_job *anchor_head, *anchor_tail;  /* jobs waiting for the in-flight fixed anchor wire slot */
     u64 retire_due, retire_nonce;
     struct gpu_retire_lane anchor_retire;
+    int retire_lists;               /* the server takes RETIRE_LIST */
+    u64 retire_list_ctx[GPU_CTX_TABLE / 64u];   /* the contexts whose list has entries */
+    struct gpu_retire_list *anchor_rlist;
     struct { u64 handle; u32 slot, gen; } scanout_releases[2u * GPU_ZC_CACHE]; /* sent by the worker loop when the owning wire is idle */
     u32 nscanout_releases;
     struct gpu_evt *evq;

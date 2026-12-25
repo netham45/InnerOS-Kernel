@@ -342,6 +342,8 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "retire_snapshot_later_submits") == 0) RUN(test_retire_snapshot_later_submits);
     if (only == NULL || strcmp(only, "retire_snapshot_unref_in_place") == 0) RUN(test_retire_snapshot_unref_in_place);
     if (only == NULL || strcmp(only, "retire_snapshot_many_while_submitting") == 0) RUN(test_retire_snapshot_many_while_submitting);
+    if (only == NULL || strcmp(only, "retire_detach_list") == 0) RUN(test_retire_detach_list);
+    if (only == NULL || strcmp(only, "retire_lists_rerun") == 0) RUN(test_retire_lists_rerun);
     if (only == NULL || strcmp(only, "unref_destroy_create_overtake") == 0) RUN(test_unref_destroy_create_overtake);
     if (only == NULL || strcmp(only, "retirement_independent") == 0) RUN(test_retirement_independent);
     if (only != NULL && strcmp(only, "ctx_destroy_burst") == 0) RUN(test_ctx_destroy_burst);

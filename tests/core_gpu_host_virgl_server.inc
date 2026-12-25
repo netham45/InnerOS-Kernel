@@ -412,6 +412,65 @@ static int srv_virgl_retire(struct srv_conn *c, const u32 *p, u32 n)
     return 1;
 }
 
+/* RETIRE_LIST of REF or OWNER proofs: each entry waits for the work the stream had started when the frame it names arrived, and is answered by itself. */
+static int srv_retire_list(struct srv_conn *c, const u32 *p, u32 n)
+{
+    const unsigned count = sizeof(c->res) / sizeof(c->res[0]);
+    const u64 work = __atomic_load_n(&c->work_seq, __ATOMIC_SEQ_CST);
+    u64 bits[3] = {0};
+    u32 reply[6];
+    __typeof__(c->rlist[0]) list[VT_RETIRE_LIST_MAX];
+
+    if (!__atomic_load_n(&S.retire_lists, __ATOMIC_RELAXED) || n < 5 || p[0] == 0 || p[0] > VT_RETIRE_LIST_MAX || n != 3 + 3 * p[0] || (p[2] != VT_RET_REF && p[2] != VT_RET_OWNER))
+        return 0;
+    pthread_mutex_lock(&S.mu);
+    if (c->nrseq == 0 || c->rseq[(c->nrseq - 1) % 64].work != work) {
+        c->rseq[c->nrseq % 64].frame = p[1];
+        c->rseq[c->nrseq++ % 64].work = work;
+    }
+    if (S.gpu_hold != c->id + 1)
+        c->retired_seq = work;
+    for (u32 i = 0; i < p[0]; i++) {
+        unsigned k;
+
+        list[i].id = p[3 + 3 * i];
+        list[i].number = p[4 + 3 * i];
+        list[i].status = VT_PROOF_PENDING;
+        for (k = c->nrseq; k > 1 && c->nrseq - k < 63 && c->rseq[(k - 1) % 64].frame > p[5 + 3 * i]; k--)
+            ;
+        list[i].snap = c->rseq[(k - 1) % 64].work;
+        for (k = 0; k < c->nrlist; k++)
+            if (c->rlist[k].number == list[i].number && c->rlist[k].id == list[i].id)
+                list[i] = c->rlist[k];
+        if (list[i].status == VT_PROOF_PENDING && c->retired_seq >= list[i].snap && __atomic_load_n(&S.list_stuck, __ATOMIC_RELAXED) != list[i].id) {
+            const struct srv_virgl_res *r = srv_virgl_find_locked(list[i].id);
+
+            for (k = 0; k < count && (!c->res[k].used || c->res[k].id != list[i].id); k++)
+                ;
+            if (k == count) {
+                list[i].status = VT_PROOF_REFUSED;
+            } else if (p[2] == VT_RET_REF || r == NULL || r->refs == 1) {      /* the owner's release waits for the importers */
+                list[i].status = VT_PROOF_DONE;
+                if (p[2] == VT_RET_OWNER)
+                    srv_scanout_drop_locked(c, list[i].id, 0, 0);
+                srv_retire_ref_locked(&c->res[k]);
+            }
+        }
+        bits[list[i].status] |= 1ull << i;
+    }
+    memcpy(c->rlist, list, p[0] * sizeof(list[0]));
+    c->nrlist = p[0];
+    pthread_mutex_unlock(&S.mu);
+    reply[0] = p[0];
+    reply[1] = p[1];
+    reply[2] = (u32)bits[VT_PROOF_DONE];
+    reply[3] = (u32)(bits[VT_PROOF_DONE] >> 32);
+    reply[4] = (u32)bits[VT_PROOF_REFUSED];
+    reply[5] = (u32)(bits[VT_PROOF_REFUSED] >> 32);
+    srv_reply(c, 0x129, reply, 6);
+    return 1;
+}
+
 /* Returns 0 only for an invalid command (server closes the connection). */
 static int srv_virgl_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
 {
@@ -421,6 +480,8 @@ static int srv_virgl_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
         return 0;
     if (cmd == 0x110)
         return srv_virgl_retire(c, p, n);
+    if (cmd == 0x129)
+        return srv_retire_list(c, p, n);
     if (cmd == 0x102) {                     /* CREATE_GLOBAL, on the device anchor */
         struct srv_virgl_res *r = NULL;
         u64 bytes;

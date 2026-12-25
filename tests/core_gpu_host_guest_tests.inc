@@ -712,6 +712,59 @@ static void test_guest_blob_proof_beside_gl(void)
 }
 
 /* virgl storage in guest pages: SIZE_3D asks the server, CREATE_3D_STORAGE binds the resource to the pages (the server reads what the guest wrote), UNREF answers after the OWNER proof. */
+static void test_guest_storage_3d(void);
+static void test_guest_storage_held(void);
+static void test_guest_storage_detach_busy(void);
+static void test_guest_blob_virgl_import(void);
+
+/* A program frees many buffers at once: their proofs are pending together, more than one list holds, and every page is the guest's again within a second. */
+static void test_guest_blobs_freed_together(void)
+{
+    enum { MANY = 100 };
+    struct gcfg gc = GC_DEFAULT;
+    struct ment e = { .len = GUEST_UNIT };
+    u32 ids[MANY + 64], n = 0;
+    u8 *buf;
+
+    gc.flags = LKL_GPU_F_VIRGL;                                                      /* the core asks for lists with the virgl proofs */
+    srv_reset();
+    __atomic_store_n(&gpu_staging, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(c_ctx_create(1, 4) == VR_OK);
+    buf = ram_alloc(MANY * GUEST_UNIT, GUEST_UNIT);
+    for (u32 i = 0; i < MANY; i++) {
+        e.addr = (u64)(unsigned long)buf + i * GUEST_UNIT;
+        CHECK(c_blob_pages(1, 100 + i, 0, 9, GUEST_UNIT, &e, 1, NULL) == VR_OK);
+    }
+    GSET(proof_pending, -1);                                                         /* the GPU still uses them all */
+    for (u32 i = 0; i < MANY; i++)
+        CHECK(c_res(VC_UNREF, 0, 100 + i) == VR_OK);
+    CHECK(guest_bytes() == MANY * GUEST_UNIT);
+    GSET(proof_pending, 0);
+    proofs_wait(ids, &n, MANY, 1000);
+    CHECK(n == MANY && guest_bytes() == 0 && srv_mapped() == 0 && srv_count(-1, 0x129) > 0);
+    CHECK(c_ctx_destroy(1) == VR_OK);
+    gpu_down();
+    check_baseline("guest-blobs-freed-together");
+}
+
+/* The same with a server that takes proof lists (gpud since RETIRE_LIST); everywhere else the mock server is an older one. */
+static void test_retire_lists_rerun(void)
+{
+    g_srv_lists = 1;
+    test_coalesce();
+    test_attach_between_storage_chunks();
+    test_guest_venus_blob();
+    test_guest_storage_3d();
+    test_guest_storage_held();
+    test_guest_storage_detach_busy();
+    test_guest_blob_virgl_import();
+    test_guest_blobs_freed_together();
+    g_srv_lists = 0;
+}
+
 static void test_guest_storage_3d(void)
 {
     struct gcfg gc = GC_DEFAULT;
@@ -837,6 +890,7 @@ static void test_guest_storage_detach_busy(void)
             break;
     }
     CHECK(n == 3 && guest_bytes() == 0 && srv_mapped() == 0);
+    CHECK(SS_LOAD(retire_held_total) == 0);                /* a detach and the UNREF ask for the same reference: neither is taken for refused */
     CHECK(c_ctx_destroy(31) == VR_OK && c_ctx_destroy(32) == VR_OK);
     gpu_down();
     check_baseline("guest-storage-detach-busy");

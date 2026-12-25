@@ -2175,8 +2175,11 @@ capset_fetch(struct gpu_dev *g, int refresh)
             break;
         }
     }
-    if (e == 0 && vl[0] >= 300 && vl[1] >= vl[0])
+    if (e == 0 && vl[0] >= 300 && vl[1] >= vl[0]) {
         e = vt_probe_retirement(g, &c);          /* refuse an unprovable VirGL peer before publishing its capsets */
+        if (e == 0)
+            e = vt_probe_retire_list(g, &c, &g->retire_lists);
+    }
     if (e == 0 && vl[0] >= 300 && vl[1] >= vl[0] && !__atomic_load_n(&gpu_staging, __ATOMIC_RELAXED)) {
         /* Zero-copy target: virgl is offered to the guest only when the server can map guest RAM in place (and, with zero-copy presentation, export its scanout image).  The server's answer
          * becomes valid only after its own start-up checks: wait here (bounded) so the guest never meets a server that says no later (no silent llvmpipe guest). */
@@ -6279,6 +6282,8 @@ do_teardown(struct gpu_dev *g)
         dev_free(g->pool[i].ents);                  /* proved and taken, or still in the record */
         g->pool[i].ents = NULL;
     }
+    dev_free(g->anchor_rlist);                      /* the contexts' went with ctx_free */
+    g->anchor_rlist = NULL;
     while (g->retire_head != NULL) {
         struct gpu_job *j = g->retire_head;
 

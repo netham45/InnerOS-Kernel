@@ -54,6 +54,10 @@ struct srv_conn {
     u32 next_res;
     u32 draw_id, draw_color;                     /* test-only fake vrend draw, made visible at the writer's fence */
     u64 work_seq, retired_seq;                   /* native work the stream has started / the renderer has retired (a proof waits for the work started before its request) */
+    struct { u32 id, number; int status; u64 snap; } rlist[VT_RETIRE_LIST_MAX];   /* RETIRE_LIST: the entries of the last frame */
+    u32 nrlist;
+    struct { u32 frame; u64 work; } rseq[64];    /* work_seq when a RETIRE_LIST frame arrived, one entry per change, the newest at nrseq - 1 */
+    u32 nrseq;
     u64 ret_nonce, ret_snap;                     /* the proof in progress and the work_seq when its request arrived */
     u32 jit;                                     /* S.proof_jitter: this connection's own pseudo-random state */
     u32 reply_as;                                /* nonzero: srv_reply answers under this command (a request served by another command's handler) */
@@ -91,6 +95,8 @@ static struct {
     int scanout_live;                            /* exported images not yet released */
     struct { int conn; u32 id, handle; } scanout_alias[32];
     int retire_missing, retire_hold_kind, retire_hold_conn, retire_fault;
+    int retire_lists;                            /* GET_PARAM(0x10A8) answers [1, 64] and RETIRE_LIST (0x129) works; 0 = a server that knows neither */
+    u32 list_stuck;                              /* the RETIRE_LIST entry of this resource id stays pending */
     int gpu_hold;                                /* conn id + 1: that stream's renderer retires nothing by itself (srv_gpu_retire_upto); 0 = it keeps up */
     int proof_jitter;                            /* percent of proof polls (REF / BACKING / OWNER) answered PENDING although the renderer has retired the work: a slow renderer */
     int submit_status_support;                   /* GET_PARAM(0x10A2) valid=1 value=1; old servers answer invalid */
@@ -467,6 +473,9 @@ static void *srv_conn_main(void *arg)
                     } else if (p[0] == 0x10A5 && !__atomic_load_n(&S.retire_missing, __ATOMIC_RELAXED)) {
                         r[0] = 1;
                         r[1] = 3;
+                    } else if (p[0] == 0x10A8 && __atomic_load_n(&S.retire_lists, __ATOMIC_RELAXED)) {
+                        r[0] = 1;
+                        r[1] = VT_RETIRE_LIST_MAX;
                     } else {
                         r[0] = p[0] == 1 && __atomic_load_n(&S.timelines, __ATOMIC_RELAXED) != 0;
                         r[1] = r[0] ? __atomic_load_n(&S.timelines, __ATOMIC_RELAXED) : 0;

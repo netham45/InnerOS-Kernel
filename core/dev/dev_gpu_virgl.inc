@@ -537,6 +537,33 @@ retire_ctx_quiet(struct gpu_ctx *c)
 }
 
 static void retire_release_parked(struct gpu_dev *g, struct gpu_job *j);
+static int retire_snapshot_job(const struct gpu_job *q);
+static void rlist_io(struct gpu_dev *g, struct gpu_ctx *c, int e);
+
+/* The context's connection is gone, and with it every proof its list waited for (as with its lane below). */
+static void
+rlist_lost(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    struct gpu_retire_list **at = c != NULL ? &c->rlist : &g->anchor_rlist, *d = *at;
+
+    if (d == NULL)
+        return;
+    *at = NULL;
+    if (c != NULL)
+        g->retire_list_ctx[ctx_slot(g, c) / 64u] &= ~(1ull << (ctx_slot(g, c) % 64u));
+    for (u32 i = 0; i < d->n; i++) {
+        struct gpu_job *j = d->e[i].job;
+
+        --j->ret_ops;
+        if (c == NULL || j->ret_kind == VT_RET_REF)
+            RETIRE_HOLD(j, 1, "renderer stream lost");
+        if (j->ret_guest && c != NULL)
+            retire_release_parked(g, j);
+    }
+    if (d->n != 0)
+        retire_resume(g);
+    dev_free(d);
+}
 
 static void
 retire_connection_lost(struct gpu_dev *g, struct gpu_ctx *c)
@@ -544,6 +571,7 @@ retire_connection_lost(struct gpu_dev *g, struct gpu_ctx *c)
     struct gpu_retire_lane *lane = c != NULL ? &c->retire : &g->anchor_retire;
     struct gpu_job *j = lane->job;
 
+    rlist_lost(g, c);
     if (j != NULL) {
         lane->job = NULL;
         --j->ret_ops;
@@ -607,7 +635,7 @@ retire_detach(struct gpu_dev *g, struct gpu_job *j, struct gpu_res *r, struct gp
 {
     struct gpu_job *o;
 
-    for (o = g->retire_head; o != NULL; o = o->ret_next)
+    for (o = r->retiring != NULL ? g->retire_head : NULL; o != NULL; o = o->ret_next)
         if (o->ret_answered && o->ret_res == r && o->ret_slot == ctx_slot(g, c) && o->ret_gen == c->gen)
             break;                               /* already on its way */
     if (o == NULL) {
@@ -648,6 +676,33 @@ virgl_alias_proved(struct gpu_res *r)
     r->alias_bytes = 0;
 }
 
+/* The final owner's release is proved on the anchor. */
+static void
+retire_owner_gone(struct gpu_job *j)
+{
+    if (j->ret_res != NULL) {
+        j->ret_res->alias_gen = 0;
+        virgl_alias_proved(j->ret_res);
+    }
+    if (j->ret_guest)
+        j->ret_dropped = 1;                          /* a texture on guest pages: PAGES comes next, on the server-global connection */
+    else
+        j->ret_done = 1;
+}
+
+/* An importer's reference is gone. */
+static void
+retire_import_gone(struct gpu_dev *g, struct gpu_ctx *c, struct gpu_job *j)
+{
+    struct gpu_res *r = j->ret_res;
+
+    GPU_RT('D', c->id, r->id, 0);
+    res_clear_import(r, ctx_slot(g, c));
+    if (r->kind == GRK_BLOB)
+        GST_SUB(g, imports_live, 1);
+    j->ret_done = j->ret_kind == VT_RET_REF;
+}
+
 static void
 retire_io(struct gpu_dev *g, struct gpu_ctx *c, int e)
 {
@@ -658,6 +713,10 @@ retire_io(struct gpu_dev *g, struct gpu_ctx *c, int e)
 
     GPU_TEST_HOOK(GTH_RETIRE_IO);
 
+    if (vt_fixed_retire_list(vc)) {
+        rlist_io(g, c, e);
+        return;
+    }
     if (e == 0)
         e = vt_fixed_step(g, vc, 0, &status);
     if (e == 0) {
@@ -680,25 +739,13 @@ retire_io(struct gpu_dev *g, struct gpu_ctx *c, int e)
                     j->ret_refused = 1;          /* guest-page storage the server cannot prove unmapped: never reused */
                 RETIRE_HOLD(j, 2, "renderer refused proof");
             } else if (lane->kind == VT_RET_REF || (lane->kind == VT_RET_OWNER && r != NULL && r->kind == GRK_BLOB && r->gents != NULL)) {
-                /* An importer's reference is gone (a virgl importer of guest pages proves it with OWNER: its GL work finished, the alias dropped) */
-                GPU_RT('D', c->id, r->id, 0);
-                res_clear_import(r, ctx_slot(g, c));
-                if (r->kind == GRK_BLOB)
-                    GST_SUB(g, imports_live, 1);
-                j->ret_done = j->ret_kind == VT_RET_REF;
+                retire_import_gone(g, c, j);         /* (a virgl importer of guest pages proves it with OWNER: its GL work finished, the alias dropped) */
             } else if (lane->kind == VT_RET_DUMB) {
                 r->alias_gen = 0;
                 virgl_alias_proved(r);
                 j->ret_done = j->ret_kind == VT_RET_DUMB;
             } else {
-                if (r != NULL) {
-                    r->alias_gen = 0;
-                    virgl_alias_proved(r);
-                }
-                if (j->ret_guest && lane->kind == VT_RET_OWNER)
-                    j->ret_dropped = 1;          /* a texture on guest pages: PAGES comes next, on the server-global connection */
-                else
-                    j->ret_done = 1;
+                retire_owner_gone(j);                /* (also BACKING and CLOSE, which have no guest pages to wait for) */
             }
             lane->job = NULL;
             --j->ret_ops;
@@ -726,6 +773,182 @@ retire_io(struct gpu_dev *g, struct gpu_ctx *c, int e)
     }
 }
 
+/* The proofs of plain 3D resources go out as lists (the server permitting), the REFs on each context's stream and the OWNERs on the anchor (c NULL): a program that closes many textures at once waits for its
+ * GPU work once, not once for each.  A proof that stays pending keeps one entry; the others are answered, leave the list and make room.  The frame takes the wire like a RESOURCE_RETIRE frame does, for one
+ * round trip that waits for nothing. */
+
+/* j's proof on c joins the list, unless it is on it.  0: no memory, ask for it by itself. */
+static int
+rlist_add(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c, u32 id, u64 now)
+{
+    struct gpu_retire_list **at = c != NULL ? &c->rlist : &g->anchor_rlist, *d = *at;
+    const int own = c == NULL || j->ret_kind == VT_RET_REF;      /* the job's own proof, on the one connection that can give it */
+
+    if (d == NULL) {
+        d = dev_alloc(sizeof(*d));
+        if (d == NULL)
+            return 0;
+        dev_memset(d, 0, sizeof(*d));
+        *at = d;
+    }
+    if (own && j->ret_after == 0) {
+        j->ret_after = d->frame + 1u;
+        d->polled = 0;                              /* that frame goes out now, also when it has no room for j: it marks the stream's position */
+    }
+    if (d->n == VT_RETIRE_LIST_MAX)
+        return 1;                                   /* on it already, or the next tick finds room */
+    for (u32 i = 0; j->ret_ops != 0 && i < d->n; i++)
+        if (d->e[i].job == j)
+            return 1;
+    d->e[d->n].job = j;
+    d->e[d->n].id = id;
+    d->e[d->n].number = ++d->number;
+    d->e[d->n].after = own ? j->ret_after : d->frame + 1u;
+    ++d->n;
+    ++j->ret_ops;
+    if (j->ret_lane_ms == 0)
+        j->ret_lane_ms = now;
+    if (c != NULL)
+        g->retire_list_ctx[ctx_slot(g, c) / 64u] |= 1ull << (ctx_slot(g, c) % 64u);
+    return 1;
+}
+
+static void
+rlist_send(struct gpu_dev *g, struct gpu_ctx *c, u64 now, u32 *budget)
+{
+    struct gpu_retire_list *d = c != NULL ? c->rlist : g->anchor_rlist;
+    struct vt_conn *vc = c != NULL ? &c->c : &g->virgl_anchor;
+    int e;
+
+    if (d == NULL || d->n == 0 || vt_busy(vc) || (c != NULL && (c->nunref != 0 || (c->retire.job != NULL && c->retire.kind == VT_RET_CLOSE))))
+        return;                                     /* the wire's next idle moment asks again (retire_poke, retire_resume) */
+    if (d->n == d->polled && now < d->retry) {
+        retire_wake_before(g, d->retry);
+        return;
+    }
+    if (*budget == 0) {
+        retire_wake_before(g, now + 1u);
+        return;
+    }
+    --*budget;
+    ++d->frame;
+    d->sent = d->n;
+    for (u32 i = 0; i < d->n; i++)
+        ++d->e[i].job->ret_sends;
+    if (c != NULL)
+        watch_pause(g, c);
+    else
+        virgl_anchor_pause(g);
+    GPU_TEST_HOOK(GTH_RETIRE_SEND);
+    e = vt_retire_list_start(g, vc, c != NULL ? VT_RET_REF : VT_RET_OWNER, d);
+    if (e == 0 && c != NULL && vt_fixed_active(vc))
+        vs_pending_set(g, c);
+    rlist_io(g, c, e);
+}
+
+/* The lists of all connections, after the walk that filled them. */
+static void
+rlist_send_all(struct gpu_dev *g, u64 now)
+{
+    u32 budget = 8;
+
+    for (u32 word = 0; word < GPU_CTX_TABLE / 64u; word++)
+        for (u64 bits = g->retire_list_ctx[word]; bits != 0; bits &= bits - 1)
+            rlist_send(g, &g->ctx[word * 64u + (u32)__builtin_ctzll(bits)], now, &budget);
+    budget = 1;
+    rlist_send(g, NULL, now, &budget);
+}
+
+static void
+rlist_io(struct gpu_dev *g, struct gpu_ctx *c, int e)
+{
+    struct vt_conn *vc = c != NULL ? &c->c : &g->virgl_anchor;
+    u32 status;
+
+    if (e == 0)
+        e = vt_fixed_step(g, vc, 0, &status);
+    if (e == 0) {
+        struct gpu_retire_list *d = c != NULL ? c->rlist : g->anchor_rlist;
+        const u32 *r = vc->fixed.rx;
+        const u64 done = r[4] | (u64)r[5] << 32, refused = r[6] | (u64)r[7] << 32;
+        struct gpu_job *answered[VT_RETIRE_LIST_MAX];
+        u64 bad = 0;
+        u32 nanswered = 0, keep = 0, polled = 0;
+
+        if (c != NULL)
+            vs_pending_clear(g, c);
+        else
+            vc->fixed.len = 0;
+        for (u32 i = 0; i < d->n; i++) {
+            struct gpu_job *j = d->e[i].job;
+
+            if (i < d->sent && ((done | refused) >> i & 1u) != 0) {
+                bad |= (refused >> i & 1u) << nanswered;
+                answered[nanswered++] = j;
+                continue;
+            }
+            if (i < d->sent) {
+                ++j->ret_pends;
+                ++polled;
+            }
+            d->e[keep++] = d->e[i];
+        }
+        d->n = keep;
+        d->sent = 0;
+        d->polled = polled;
+        if (nanswered != 0)
+            d->pending_replies = 0;
+        d->retry = gpu_now_ms() + (1u << d->pending_replies);
+        if (d->pending_replies < 3)
+            ++d->pending_replies;
+        if (keep == 0 && c != NULL)
+            g->retire_list_ctx[ctx_slot(g, c) / 64u] &= ~(1ull << (ctx_slot(g, c) % 64u));
+        /* A context's detach and the final release of the same texture can both be on the list: the reference goes once, and the other entry is refused.  So the proofs count first, and a refusal of a
+         * reference that is gone is none. */
+        for (u32 i = 0; i < nanswered; i++) {
+            if ((bad >> i & 1u) != 0)
+                continue;
+            if (c != NULL)
+                retire_import_gone(g, c, answered[i]);
+            else
+                retire_owner_gone(answered[i]);
+        }
+        for (u32 i = 0; i < nanswered; i++) {
+            struct gpu_job *j = answered[i];
+
+            --j->ret_ops;
+            if ((bad >> i & 1u) != 0 && c != NULL && !res_has_import(j->ret_res, ctx_slot(g, c))) {
+                j->ret_done = j->ret_kind == VT_RET_REF;
+            } else if ((bad >> i & 1u) != 0) {
+                if (c == NULL && j->ret_guest)
+                    j->ret_refused = 1;              /* as in retire_io */
+                if (c == NULL || !c->renderer_error || j->ret_kind != VT_RET_OWNER)      /* a dead vrend context refuses by design: the next advance pins the resource on it (retire_io) */
+                    RETIRE_HOLD(j, 2, "renderer refused proof");
+            }
+            if (j->ret_guest && c != NULL)
+                retire_release_parked(g, j);
+        }
+    }
+    if (e == 0 || e == GB_EAGAIN)
+        e = c != NULL ? watch_arm(g, c) : virgl_anchor_arm(g);
+    if (e != 0) {
+        VT_TRACE_FAIL(vc, "event/retirement-list", e);
+        GPU_IO_ERR(g);
+        if (c != NULL) {
+            vs_pending_clear(g, c);
+            ctx_lose(g, c, GL_RETIRE_PROOF);
+        } else {
+            virgl_anchor_drop(g);
+        }
+    } else if (!vt_busy(vc)) {                      /* the wire is free again: the jobs that wait for it run */
+        if (c != NULL)
+            ctx_reply_resumed(g, c);
+        else
+            retire_replay_anchor(g);
+        retire_resume(g);
+    }
+}
+
 static void
 retire_send(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c,
             u32 kind, u32 id, u64 now, u32 *budget)
@@ -734,6 +957,8 @@ retire_send(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c,
     struct gpu_retire_lane *lane = c != NULL ? &c->retire : &g->anchor_retire;
     int e;
 
+    if (g->retire_lists && kind == (c != NULL ? VT_RET_REF : VT_RET_OWNER) && lane->job != j && retire_snapshot_job(j) && rlist_add(g, j, c, id, now))
+        return;
     if (*budget == 0 || vt_busy(vc) || (c != NULL && c->nunref != 0) || (lane->job != NULL && lane->job != j))
         return;                                     /* a posted UNREF goes out before a proof that depends on it */
     if (lane->job != NULL && now < lane->retry) {
@@ -772,9 +997,12 @@ retire_poke(struct gpu_dev *g, struct gpu_ctx *c)
     struct gpu_retire_lane *lane = &c->retire;
     u32 budget = 1;
 
-    if (c->state != GC_LIVE || lane->job == NULL || lane->kind == VT_RET_CLOSE || vt_busy(&c->c))
+    if (c->state != GC_LIVE || vt_busy(&c->c))
         return;
-    retire_send(g, lane->job, c, lane->kind, lane->id, gpu_now_ms(), &budget);
+    if (lane->job != NULL && lane->kind != VT_RET_CLOSE)
+        retire_send(g, lane->job, c, lane->kind, lane->id, gpu_now_ms(), &budget);
+    if (budget != 0)
+        rlist_send(g, c, gpu_now_ms(), &budget);
 }
 
 static void
@@ -842,65 +1070,86 @@ retire_finish(struct gpu_dev *g, struct gpu_job *j)
         job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
 }
 
-/* One GUEST_BLOB or PAGES poll on the server-global connection (the server answers at once).  A wire error closes that connection; the next tick asks again on a new one. */
+/* retire_advance wants j's GUEST_BLOB or PAGES asked. */
 static void
-retire_guest_blob(struct gpu_dev *g, struct gpu_job *j, struct gpu_res *r, u64 now)
+retire_want_pages(struct gpu_dev *g, struct gpu_job *j, u32 *budget)
 {
-    u32 st = VT_PROOF_PENDING;
-    int e;
-
-    if (g->mq.job != NULL) {                     /* the wire carries a SIZE_3D / POOL_GIVE: ask when it is free (mem_end resumes the retirements) */
-        j->ret_retry_at = now + GPU_RETIRE_RETRY_MS;
-        retire_wake_before(g, j->ret_retry_at);
-        return;
+    if (!g->retire_lists) {                      /* each is a round trip of its own */
+        if (*budget == 0)
+            return;
+        --*budget;
     }
-    e = mem_conn_get(g);
-
-    if (e == 0)
-        e = j->ret_dropped ? vt_pages_proof(g, &g->mem_conn, VT_RET_PAGES, r->id, ++g->retire_nonce, &st)
-                           : vt_pages_proof(g, &g->mem_conn, VT_RET_GUEST_BLOB, r->srv_id, ++g->retire_nonce, &st);
-    if (e != 0)
-        vt_close(g, &g->mem_conn);
-    ++j->ret_sends;
-    if (e == 0 && st == VT_PROOF_DONE) {
-        j->ret_done = 1;
-        return;
-    }
-    if (e == 0 && st == VT_PROOF_REFUSED) {
-        j->ret_refused = 1;                      /* never reuse: the pages stay in the record */
-        RETIRE_HOLD(j, 8, "guest-page proof refused");
-        return;
-    }
-    {
-        const u32 shift = j->ret_pends < 6 ? j->ret_pends : 6;   /* 8 ms doubling to 512 ms: a long-pending proof costs one round trip now and then */
-
-        ++j->ret_pends;
-        j->ret_retry_at = now + ((u64)GPU_RETIRE_RETRY_MS << shift);
-        retire_wake_before(g, j->ret_retry_at);
-    }
+    j->ret_ask = 1;
 }
 
-/* The GUEST_BLOB polls retire_advance asked for, outside its walk (each waits for the server, so it may give the device away). */
+/* One GUEST_BLOB or PAGES poll of n jobs of one kind on the server-global connection (the server answers at once).  A wire error closes that connection; the next tick asks again on a new one. */
+static void
+retire_pages_poll(struct gpu_dev *g, struct gpu_job *const *js, u32 n, u32 kind)
+{
+    const u64 now = gpu_now_ms();
+    u64 done = 0, refused = 0;
+    int e = mem_conn_get(g);
+
+    if (e == 0 && g->retire_lists) {
+        u32 ids[VT_RETIRE_LIST_MAX];
+
+        for (u32 i = 0; i < n; i++)
+            ids[i] = kind == VT_RET_PAGES ? js[i]->ret_res->id : js[i]->ret_res->srv_id;
+        e = vt_pages_list(g, &g->mem_conn, kind, (u32)++g->retire_nonce, ids, n, &done, &refused);
+    } else if (e == 0) {
+        u32 st = VT_PROOF_PENDING;
+
+        e = vt_pages_proof(g, &g->mem_conn, kind, kind == VT_RET_PAGES ? js[0]->ret_res->id : js[0]->ret_res->srv_id, ++g->retire_nonce, &st);
+        done = st == VT_PROOF_DONE;
+        refused = st == VT_PROOF_REFUSED;
+    }
+    if (e != 0) {
+        vt_close(g, &g->mem_conn);
+        done = refused = 0;
+    }
+    for (u32 i = 0; i < n; i++) {
+        struct gpu_job *j = js[i];
+
+        ++j->ret_sends;
+        j->ret_ask = 0;
+        if ((done >> i & 1u) != 0) {
+            j->ret_done = 1;
+        } else if ((refused >> i & 1u) != 0) {
+            j->ret_refused = 1;                  /* never reuse: the pages stay in the record */
+            RETIRE_HOLD(j, 8, "guest-page proof refused");
+        } else {
+            const u32 most = g->retire_lists && now - j->ret_since < 2000u ? 2u : 6u;
+            const u32 shift = j->ret_pends < most ? j->ret_pends : most;   /* 8 ms doubling to 512 ms: a long-pending proof costs one round trip now and then; to 32 ms at first when one asks for all */
+
+            ++j->ret_pends;
+            j->ret_retry_at = now + ((u64)GPU_RETIRE_RETRY_MS << shift);
+            retire_wake_before(g, j->ret_retry_at);
+        }
+    }
+    if ((done | refused) != 0)
+        retire_wake_before(g, now);
+}
+
+/* The GUEST_BLOB and PAGES polls retire_advance asked for, outside its walk (each waits for the server, so it may give the device away: a job asked for stays on the list, only its answer ends it). */
 static void
 retire_proofs_ask(struct gpu_dev *g)
 {
     const u64 gen = g->lead_gen;
-    struct gpu_job *j = g->retire_head;
+    const u32 most = g->retire_lists ? VT_RETIRE_LIST_MAX : 1u;
 
-    while (j != NULL && g->lead_gen == gen) {
+    while (g->lead_gen == gen && g->mq.job == NULL && g->mem_conn.hold == NULL) {      /* (the wire carries a SIZE_3D / POOL_GIVE: mem_end resumes the retirements) */
+        struct gpu_job *js[VT_RETIRE_LIST_MAX];
         struct gpu_hold h;
+        u32 n = 0;
 
-        if (!j->ret_ask || j->ret_done || g->mq.job != NULL || g->mem_conn.hold != NULL) {
-            j = j->ret_next;
-            continue;
-        }
+        for (struct gpu_job *j = g->retire_head; j != NULL && n < most; j = j->ret_next)
+            if (j->ret_ask && !j->ret_done && (n == 0 || j->ret_dropped == js[0]->ret_dropped))
+                js[n++] = j;
+        if (n == 0)
+            return;
         gpu_hold_begin(g, &h, &g->mem_conn, NULL, NULL);
-        retire_guest_blob(g, j, j->ret_res, gpu_now_ms());
-        j->ret_ask = 0;
-        if (j->ret_done || j->ret_refused)
-            retire_wake_before(g, gpu_now_ms());
+        retire_pages_poll(g, js, n, js[0]->ret_dropped ? VT_RET_PAGES : VT_RET_GUEST_BLOB);
         gpu_hold_end(g, &h);
-        j = g->retire_head;                      /* the list may have changed meanwhile */
     }
 }
 
@@ -959,17 +1208,12 @@ retire_advance(struct gpu_dev *g, struct gpu_job *j, u64 now, u32 *budget)
             have_import = 1;
             retire_send(g, j, c, VT_RET_OWNER, r->srv_id, now, budget);
         }
-        if (have_import || j->ret_failed || *budget == 0)
-            return;
-        --*budget;
-        j->ret_ask = 1;                          /* asked by the worker loop: the answer is waited for, and this walk of the list must not be */
+        if (!have_import && !j->ret_failed)
+            retire_want_pages(g, j, budget);     /* asked by the worker loop: the answer is waited for, and this walk of the list must not be */
         return;
     }
     if (j->ret_dropped) {                        /* only the pages are left: each texture's are asked for by id, whatever happened to the anchor since */
-        if (*budget != 0) {
-            --*budget;
-            j->ret_ask = 1;
-        }
+        retire_want_pages(g, j, budget);
         return;
     }
     if (g->sc.rb_res == r->id && __atomic_load_n(&g->sc.rb_state, __ATOMIC_ACQUIRE) != 0) {
@@ -1281,6 +1525,7 @@ retire_tick(struct gpu_dev *g)
             at = &j->ret_next;
         }
     }
+    rlist_send_all(g, now);
     {
         /* At most GPU_RETIRE_HELD_MAX retirements stay unanswered (each is one of the 128 commands a 256-descriptor control queue holds): the oldest of the rest that can be pinned are answered. */
         u32 held = 0;

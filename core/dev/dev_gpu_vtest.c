@@ -1179,6 +1179,44 @@ vt_guest_pages_release(struct gpu_dev *g, struct vt_conn *c, u32 *status, u64 *b
     return e;
 }
 
+/* A RETIRE_LIST answer: no entry both done and refused, none that was not asked for. */
+static int
+vt_list_answer_ok(u32 n, u64 done, u64 refused)
+{
+    return (done & refused) == 0 && (n == 64u || ((done | refused) >> n) == 0);
+}
+
+int
+vt_pages_list(struct gpu_dev *g, struct vt_conn *c, u32 kind, u32 frame, const u32 *ids, u32 n, u64 *done, u64 *refused)
+{
+    u32 req[5 + 3 * VT_RETIRE_LIST_MAX], words = 0, r[6];       /* longer than vt_send_cmd takes */
+    int e;
+
+    req[0] = 3 + 3 * n;
+    req[1] = VT_CMD_RETIRE_LIST;
+    req[2] = n;
+    req[3] = frame;
+    req[4] = kind;
+    for (u32 i = 0; i < n; i++) {
+        req[5 + 3 * i] = ids[i];
+        req[6 + 3 * i] = i + 1u;
+        req[7 + 3 * i] = 0;
+    }
+    VT_TRACE_CMD(c, VT_CMD_RETIRE_LIST);
+    e = vt_send(g, c, req, (2u + req[0]) * 4u);
+    if (e == 0)
+        e = vt_reply(g, c, VT_CMD_RETIRE_LIST, 6, &words);
+    if (e == 0 && words != 6)
+        e = GB_EPROTO;
+    if (e == 0)
+        e = vt_recv(g, c, r, sizeof(r));
+    if (e != 0)
+        return e;
+    *done = r[2] | (u64)r[3] << 32;
+    *refused = r[4] | (u64)r[5] << 32;
+    return r[0] == n && r[1] == frame && vt_list_answer_ok(n, *done, *refused) ? 0 : GB_EPROTO;
+}
+
 /* RESOURCE_RETIRE [GUEST_BLOB, blob id, nonce] on the server-global connection: *status = VT_PROOF_DONE / PENDING / REFUSED (the server answers at once). */
 int
 vt_pages_proof(struct gpu_dev *g, struct vt_conn *c, u32 kind, u32 id, u64 nonce, u32 *status)
@@ -1292,6 +1330,24 @@ vt_probe_retirement(struct gpu_dev *g, struct vt_conn *c)
     if (e != GB_ECANCELED)
         lkl_printf("ps5: gpu BOOT VirGL retirement proof capability 0x10a5 missing or not version 3 (err=%d); matched gpud required\n", e);
     return e == GB_ECANCELED ? e : GB_EPROTO;
+}
+
+int
+vt_probe_retire_list(struct gpu_dev *g, struct vt_conn *c, int *ok)
+{
+    u32 param = VT_PARAM_RETIRE_LIST, words = 0, r[2];
+    int e = vt_send_cmd(g, c, VT_CMD_GET_PARAM, &param, 1);
+
+    *ok = 0;
+    if (e == 0)
+        e = vt_reply(g, c, VT_CMD_GET_PARAM, 2, &words);
+    if (e == 0 && words != 2)
+        e = GB_EPROTO;
+    if (e == 0)
+        e = vt_recv(g, c, r, sizeof(r));
+    if (e == 0)
+        *ok = r[0] == 1 && r[1] >= VT_RETIRE_LIST_MAX;
+    return e;
 }
 
 int
@@ -1601,8 +1657,8 @@ vt_fixed_request(struct gpu_dev *g, struct vt_conn *c, u32 op, const u32 *args,
     x->tx[1] = op;
     for (u32 i = 0; i < nargs; i++)
         x->tx[2 + i] = args[i];
-    x->len = (u8)((2u + nargs) * sizeof(u32));
-    x->rx_len = (u8)((2u + nreply) * sizeof(u32));
+    x->len = (u16)((2u + nargs) * sizeof(u32));
+    x->rx_len = (u16)((2u + nreply) * sizeof(u32));
     x->sent = x->received = 0;
     x->fd1 = fd + 1;
     x->deadline_ms = deadline_ms;
@@ -1819,6 +1875,23 @@ vt_retire_start(struct gpu_dev *g, struct vt_conn *c, u32 kind, u32 id, u64 nonc
     return vt_fixed_request(g, c, VT_CMD_RESOURCE_RETIRE, args, 4, 5, deadline_ms, -1);
 }
 
+/* Asks for every entry of d.  No deadline, like a RESOURCE_RETIRE: a proof takes as long as the GPU does, and a dead server ends the connection. */
+int
+vt_retire_list_start(struct gpu_dev *g, struct vt_conn *c, u32 kind, const struct gpu_retire_list *d)
+{
+    u32 args[3 + 3 * VT_RETIRE_LIST_MAX];
+
+    args[0] = d->n;
+    args[1] = d->frame;
+    args[2] = kind;
+    for (u32 i = 0; i < d->n; i++) {
+        args[3 + 3 * i] = d->e[i].id;
+        args[4 + 3 * i] = d->e[i].number;
+        args[5 + 3 * i] = d->e[i].after;
+    }
+    return vt_fixed_request(g, c, VT_CMD_RETIRE_LIST, args, 3 + 3 * d->n, 6, ~(u64)0, -1);
+}
+
 int
 vt_fixed_step(struct gpu_dev *g, struct vt_conn *c, int block, u32 *status)
 {
@@ -1853,6 +1926,12 @@ vt_fixed_step(struct gpu_dev *g, struct vt_conn *c, int block, u32 *status)
                     for (u32 i = 0; i < 4; i++)
                         if (x->rx[3 + i] != x->tx[2 + i])
                             return GB_EPROTO;
+                } else if (x->tx[1] == VT_CMD_RETIRE_LIST) {
+                    const u32 n = x->tx[2];
+                    const u64 done = x->rx[4] | (u64)x->rx[5] << 32, refused = x->rx[6] | (u64)x->rx[7] << 32;
+
+                    if (x->rx[2] != n || x->rx[3] != x->tx[3] || !vt_list_answer_ok(n, done, refused))
+                        return GB_EPROTO;
                 } else if (x->rx[2] > 4095u) {
                     return GB_EPROTO;
                 }
