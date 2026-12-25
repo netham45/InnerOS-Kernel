@@ -116,7 +116,18 @@ static int virtio_gpu_plane_atomic_check(struct drm_plane *plane,
 						  DRM_PLANE_NO_SCALING,
 						  DRM_PLANE_NO_SCALING,
 						  is_cursor, true);
-	return ret;
+	if (ret || is_cursor || !new_plane_state->visible)
+		return ret;
+	/*
+	 * LKL: a Vulkan program's image is in the display's tiled layout on the host, whatever stride the guest was told: it is shown whole or not at all.
+	 * Refused here, the compositor draws it instead; refused by the host later, the screen would stay as it was.
+	 */
+	if (gem_to_virtio_gpu_obj(new_plane_state->fb->obj[0])->host3d_blob &&
+	    (new_plane_state->src_x || new_plane_state->src_y ||
+	     new_plane_state->src_w != new_plane_state->fb->width << 16 || new_plane_state->src_h != new_plane_state->fb->height << 16 ||
+	     new_plane_state->fb->offsets[0]))
+		return -EINVAL;
+	return 0;
 }
 
 static void virtio_gpu_update_dumb_bo(struct virtio_gpu_device *vgdev,

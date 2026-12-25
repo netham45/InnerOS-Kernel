@@ -20,6 +20,12 @@ this pinned host window as a linear sampled Vulkan image; a nonzero crop
 offset uses an explicit linear DRM modifier layout and is refused if RADV
 cannot import that exact layout. No staging upload or CPU repacking is allowed.
 
+Shared 8-bit RGBA/BGRA images of Vulkan windows are not linear on the host, whatever the guest is told: VideoOut shows only its own tiled
+layout, and the guest's drivers can name no layout but LINEAR. gpud makes them in the display's layout and calls them LINEAR (virglrenderer
+patch 0215), notes that with their pages, and exports them like an OpenGL screen buffer: by physical extent when the memory is one piece
+(VideoOut flips it, no copy), else by address (one composite). The guest kernel puts such a blob on the primary plane only whole
+(`virtio_gpu_plane_atomic_check`). 10-bit images stay linear and are composited.
+
 
 ## Objects and lifetime
 * **Scanout image** = a pinned gpud GPU image (VirGL), guest backing window (dumb), or Venus host-allocated SHM blob view. The core holds a generation-bound ticket, never a CPU pixel mapping.
