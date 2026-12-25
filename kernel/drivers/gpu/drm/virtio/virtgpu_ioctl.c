@@ -29,6 +29,7 @@
 #include <linux/sync_file.h>
 #include <linux/uaccess.h>
 
+#include <drm/drm_auth.h>
 #include <drm/drm_file.h>
 #include <drm/virtgpu_drm.h>
 
@@ -161,6 +162,24 @@ static int virtio_gpu_getparam_ioctl(struct drm_device *dev, void *data,
 	return 0;
 }
 
+/*
+ * The display server: an open file of the primary node that whoever controls the display now has authenticated, or its own.  Not drm_is_current_master: KWin
+ * allocates on a second file.  Programs come through the render node.
+ */
+static bool virtio_gpu_display_server(struct drm_file *file)
+{
+	struct drm_master *master;
+	bool current_one;
+
+	if (!drm_is_primary_client(file) || !file->authenticated)
+		return false;
+	master = drm_file_get_master(file);
+	current_one = master && master == READ_ONCE(file->minor->dev->master);
+	if (master)
+		drm_master_put(&master);
+	return current_one;
+}
+
 static int virtio_gpu_resource_create_ioctl(struct drm_device *dev, void *data,
 					    struct drm_file *file)
 {
@@ -179,6 +198,7 @@ static int virtio_gpu_resource_create_ioctl(struct drm_device *dev, void *data,
 		params.venus = file->driver_priv &&
 			(((struct virtio_gpu_fpriv *)file->driver_priv)->context_init & VIRTIO_GPU_CONTEXT_INIT_CAPSET_ID_MASK) == VIRTIO_GPU_CAPSET_VENUS;
 		params.virgl = true;
+		params.display_server = virtio_gpu_display_server(file);
 		params.target = rc->target;
 		params.bind = rc->bind;
 		params.depth = rc->depth;

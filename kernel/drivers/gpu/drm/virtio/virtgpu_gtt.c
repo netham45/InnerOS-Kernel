@@ -7,7 +7,7 @@
  * - Venus guest-page blobs: RESOURCE_CREATE_BLOB (HOST3D) with entries.  Only clients that read use_guest_vram from the Venus capset get a Venus context.
  *   The CPU view is the same pages, mapped write-back through the shmem helpers.
  * - virgl textures and buffers of 64 KiB or more: LKL_SIZE_3D (cached per shape), then LKL_CREATE_3D_STORAGE with the pages.  Screen-sized scanout
- *   buffers get one physically contiguous piece of the screen's CMA area, 2 MiB aligned and sized, when one can be had (virtgpu_contig.c).
+ *   buffers get one physically contiguous piece, a CMA area of its own, 2 MiB aligned and sized, when one can be had (virtgpu_contig.c).
  * - Pool chunks of 64 MiB the device asks for in config space (its driver-internal arena), and the CPU backing of shared window textures on first use.
  *
  * Other pages come from Linux only as whole 2 MiB blocks of the movable zone outside CMA; a buffer takes whole blocks, and its tail (and every buffer under 2 MiB) is cut from
@@ -72,6 +72,7 @@ static_assert(VGTT_BUDDY_UNITS == VGTT_BLOCK / VGTT_UNIT);
 #define VGTT_VENUS_CAPSET_GUEST_VRAM_END	160
 
 #define VIRGL_BIND_SCANOUT	(1u << 18)
+#define VIRGL_BIND_SHARED	(1u << 20)
 #define PIPE_BUFFER		0
 #define PIPE_TEXTURE_2D		2
 
@@ -403,7 +404,7 @@ static struct page *vgtt_block_get(enum vgtt_class cls, bool zero, struct vgtt_c
 	struct page *page = NULL;
 
 	if (cls != VGTT_POOL)
-		page = vgtt_ready_take(cls == VGTT_DESKTOP ? 0 : 1);
+		page = vgtt_ready_take(cls == VGTT_GAME ? 1 : 0);
 	if (page)
 		return page;
 	gfp |= vgtt_clock_patient(clock) ? __GFP_RETRY_MAYFAIL : __GFP_NORETRY | __GFP_NOMEMALLOC;
@@ -540,18 +541,6 @@ static void vgtt_blk_add(struct virtio_gpu_gtt *g, unsigned long pfn, unsigned l
 	b->kind = kind;
 	b->sblk = s;
 	g->filled += npages << PAGE_SHIFT;
-}
-
-/* One contiguous piece for a screen buffer. */
-static bool vgtt_alloc_contig(struct virtio_gpu_gtt *g)
-{
-	unsigned long n = g->bytes >> PAGE_SHIFT, pfn = virtio_gpu_contig_get(n);
-
-	if (!pfn)
-		return false;
-	vgtt_clear(pfn, n);
-	vgtt_blk_add(g, pfn, n, VGTT_CONTIG, NULL);
-	return true;
 }
 
 /*
@@ -719,19 +708,30 @@ static int vgtt_finish(struct virtio_gpu_gtt *g)
 }
 
 /*
- * @bytes (a multiple of 16 KiB) of cleared guest pages for class @cls.  @contig: one physically contiguous piece if one can be had (@bytes is then a multiple of
- * 2 MiB), the usual pieces otherwise.
+ * @bytes (a multiple of 16 KiB) of cleared guest pages for class @cls.  A buffer for @screen (@bytes is then a multiple of 2 MiB) is one physically contiguous piece
+ * of its own areas if one can be had, and like any other otherwise.
  */
-static int vgtt_alloc(u64 bytes, enum vgtt_class cls, bool contig, struct virtio_gpu_gtt **out)
+static int vgtt_alloc(u64 bytes, enum vgtt_class cls, enum vgtt_screen screen, struct virtio_gpu_gtt **out)
 {
+	unsigned long npages = bytes >> PAGE_SHIFT, pfn = virtio_gpu_contig_get(screen, npages);
 	struct virtio_gpu_gtt *g;
 	int ret;
 
+	/* the compositor's never fail for the GPU limit: what is not in the areas leaves as much of them to Linux */
+	if (pfn || screen == VGTT_SCREEN_COMPOSITOR)
+		cls = VGTT_SCREENS;
 	ret = vgtt_begin(bytes, cls, &g);
-	if (ret)
+	if (ret) {
+		if (pfn)
+			virtio_gpu_contig_put(pfn, npages);
 		return ret;
-	if (!contig || !vgtt_alloc_contig(g))
+	}
+	if (pfn) {
+		vgtt_clear(pfn, npages);
+		vgtt_blk_add(g, pfn, npages, VGTT_CONTIG, NULL);
+	} else {
 		ret = vgtt_alloc_scattered(g);
+	}
 	if (!ret)
 		ret = vgtt_finish(g);
 	if (ret) {
@@ -983,7 +983,7 @@ int virtio_gpu_gtt_blob_create(struct virtio_gpu_device *vgdev, struct virtio_gp
 	if (params->size > vgtt.led.gpu_total)
 		return -ENOMEM;
 	size = round_up(params->size, VGTT_UNIT);
-	ret = vgtt_alloc(size, cls, false, &g);
+	ret = vgtt_alloc(size, cls, VGTT_SCREEN_NONE, &g);
 	if (ret)
 		return ret;
 	g->cpu_view = true;
@@ -1142,18 +1142,22 @@ static int vgtt_size_3d(struct virtio_gpu_device *vgdev, const struct virtio_gpu
 	return 0;
 }
 
-/* A scanout buffer of at least the screen's size: the display shows it in place when it is one piece. */
-static bool vgtt_screen_sized(struct virtio_gpu_device *vgdev, const struct virtio_gpu_object_params *p)
+/* Whose buffer of exactly the display's size this is: the display shows that in place when it is one piece.  The compositor puts a fullscreen program's on it. */
+static enum vgtt_screen vgtt_screen_user(struct virtio_gpu_device *vgdev, const struct virtio_gpu_object_params *p)
 {
 	u32 w, h;
 
-	if (p->target != PIPE_TEXTURE_2D || !(p->bind & VIRGL_BIND_SCANOUT) || !vgdev->num_scanouts)
-		return false;
+	if (p->target != PIPE_TEXTURE_2D || !(p->bind & (VIRGL_BIND_SCANOUT | VIRGL_BIND_SHARED)) || p->venus || !vgdev->num_scanouts)
+		return VGTT_SCREEN_NONE;
 	spin_lock(&vgdev->display_info_lock);
 	w = le32_to_cpu(vgdev->outputs[0].info.r.width);
 	h = le32_to_cpu(vgdev->outputs[0].info.r.height);
 	spin_unlock(&vgdev->display_info_lock);
-	return w && h && (u64)p->width * p->height >= (u64)w * h;
+	if (p->width != w || p->height != h)
+		return VGTT_SCREEN_NONE;
+	if (!(p->bind & VIRGL_BIND_SCANOUT))
+		return p->display_server ? VGTT_SCREEN_NONE : VGTT_SCREEN_SHARED;
+	return p->display_server ? VGTT_SCREEN_COMPOSITOR : VGTT_SCREEN_PROGRAM;
 }
 
 /* The guest storage of a virgl resource, or *gtt_ptr = NULL when it gets none (under 64 KiB, or the host wants none). */
@@ -1161,8 +1165,8 @@ int virtio_gpu_gtt_storage_3d(struct virtio_gpu_device *vgdev, struct virtio_gpu
 			      struct virtio_gpu_gtt **gtt_ptr)
 {
 	u64 bytes, piece = SZ_64K;
+	enum vgtt_screen screen;
 	u32 alignment;
-	bool contig;
 	int ret;
 
 	*gtt_ptr = NULL;
@@ -1177,10 +1181,10 @@ int virtio_gpu_gtt_storage_3d(struct virtio_gpu_device *vgdev, struct virtio_gpu
 		return -ENOMEM;
 	if (alignment > SZ_64K)
 		piece = min_t(u64, VGTT_BLOCK, roundup_pow_of_two(alignment));
-	contig = vgtt_screen_sized(vgdev, params);
-	if (contig)
+	screen = vgtt_screen_user(vgdev, params);
+	if (screen)
 		piece = VGTT_BLOCK;		/* VideoOut shows it in place: 2 MiB aligned and sized */
-	return vgtt_alloc(round_up(bytes, piece), params->venus ? VGTT_GAME : VGTT_DESKTOP, contig, gtt_ptr);
+	return vgtt_alloc(round_up(bytes, piece), params->venus ? VGTT_GAME : VGTT_DESKTOP, screen, gtt_ptr);
 }
 
 /*
@@ -1434,7 +1438,7 @@ int virtio_gpu_gtt_init(struct virtio_gpu_device *vgdev)
 	vgtt.proofs_wq = alloc_workqueue("virtio_gpu_proofs", WQ_MEM_RECLAIM | WQ_UNBOUND, 1);
 	if (!vgtt.proofs_wq)
 		return -ENOMEM;
-	vgtt_ledger_init(&vgtt.led, (u64)zone_managed_pages(mz) << PAGE_SHIFT);
+	vgtt_ledger_init(&vgtt.led, ((u64)zone_managed_pages(mz) << PAGE_SHIFT) - virtio_gpu_contig_bytes());
 	vgtt.max_chunks = div64_u64(vgtt.led.gpu_total, VGTT_POOL_CHUNK);
 	vgtt.chunks = kvcalloc(max(vgtt.max_chunks, 1u), sizeof(*vgtt.chunks), GFP_KERNEL);
 	if (!vgtt.chunks)

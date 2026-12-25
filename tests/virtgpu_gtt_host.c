@@ -24,14 +24,16 @@ typedef uint64_t u64;
 #define U (16 * 1024ULL)
 #define R VGTT_RESERVE
 
-/* The core's movable zone (core/entry/boot.c): programs keep min(2560 MiB, T/2), at least 1 GiB; the GPU total is the rest. */
+#define AREAS (10 * 32 * MiB)	/* the screen buffers' CMA areas with a 3840x2160 display (virtgpu_contig.c), in a zone at least four times as large */
+
+/* The core's movable zone (core/entry/boot.c): programs keep min(2560 MiB, T/2), at least 1 GiB; the GPU total is the rest less the screen buffers' areas. */
 static u64 gpu_total(u64 t)
 {
     u64 floor = t / 2 < 2560 * MiB ? t / 2 : 2560 * MiB;
 
     if (floor < GiB)
         floor = GiB;
-    return t - floor;
+    return t - floor - (t - floor >= 4 * AREAS ? AREAS : 0);
 }
 
 /* A probe: the limits, then the pool chunks the device wants. */
@@ -48,19 +50,23 @@ static void test_console_limits(void)
     struct vgtt_ledger l;
 
     probe(&l, 9736 * MiB, 4);
-    assert(R == 2592 * MiB && VGTT_DESKTOP_GL == 1600 * MiB);
-    assert(l.gpu_total == 7176 * MiB);
-    assert(l.game_heap == 4584 * MiB);
+    assert(R == 2464 * MiB && VGTT_DESKTOP_GL == 1472 * MiB);
+    assert(l.gpu_total == 7176 * MiB - AREAS);
+    assert(l.game_heap == 7176 * MiB - AREAS - R);
 
     /* a game up to exactly its heap, not one unit more, although the GPU total has room */
     assert(vgtt_ledger_charge(&l, VGTT_GAME, l.game_heap - U));
     assert(vgtt_ledger_charge(&l, VGTT_GAME, U));
     assert(!vgtt_ledger_charge(&l, VGTT_GAME, U));
     /* the desktop and the driver share the whole reserve (4 chunks given at probe), and nothing beyond the total */
-    assert(vgtt_ledger_charge(&l, VGTT_DESKTOP, 1600 * MiB));
-    assert(vgtt_ledger_charge(&l, VGTT_POOL, R - 1600 * MiB - 256 * MiB));
+    assert(vgtt_ledger_charge(&l, VGTT_DESKTOP, 1472 * MiB));
+    assert(vgtt_ledger_charge(&l, VGTT_POOL, R - 1472 * MiB - 256 * MiB));
     assert(!vgtt_ledger_charge(&l, VGTT_DESKTOP, U));
     assert(!vgtt_ledger_charge(&l, VGTT_POOL, 64 * MiB));
+    /* screen buffers in their own areas are not counted against any of it */
+    assert(vgtt_ledger_charge(&l, VGTT_SCREENS, 32 * MiB));
+    assert(!vgtt_ledger_charge(&l, VGTT_DESKTOP, U));
+    vgtt_ledger_uncharge(&l, VGTT_SCREENS, 32 * MiB, 0);
     /* freeing returns exactly what was charged */
     vgtt_ledger_uncharge(&l, VGTT_GAME, U, 0);
     assert(vgtt_ledger_charge(&l, VGTT_POOL, U));
@@ -74,7 +80,7 @@ static void test_game_first(void)
 
     probe(&l, 9736 * MiB, 0);
     assert(vgtt_ledger_charge(&l, VGTT_GAME, l.game_heap));
-    assert(vgtt_ledger_charge(&l, VGTT_DESKTOP, 1600 * MiB));
+    assert(vgtt_ledger_charge(&l, VGTT_DESKTOP, 1472 * MiB));
     for (int i = 0; i < 15; i++)
         assert(vgtt_ledger_charge(&l, VGTT_POOL, 64 * MiB));
     assert(!vgtt_ledger_charge(&l, VGTT_POOL, 64 * MiB));
@@ -111,9 +117,9 @@ static void test_small_guest(void)
     assert(l.reserve == R && l.gl_vram == VGTT_DESKTOP_GL);
 
     probe(&l, 5488 * MiB, 1);						/* the test bed's guest */
-    assert(l.gpu_total == 2928 * MiB);
-    assert(l.reserve == 1464 * MiB && l.game_heap == 1464 * MiB);
-    assert(l.gl_vram == 903 * MiB);					/* the desktop's share of the smaller reserve */
+    assert(l.gpu_total == 2928 * MiB - AREAS);
+    assert(l.reserve == 1304 * MiB && l.game_heap == 1304 * MiB);
+    assert(l.gl_vram == 779 * MiB);					/* the desktop's share of the smaller reserve */
     assert(vgtt_ledger_charge(&l, VGTT_GAME, 64 * MiB));
     assert(vgtt_ledger_charge(&l, VGTT_GAME, l.game_heap - 64 * MiB));
     assert(!vgtt_ledger_charge(&l, VGTT_GAME, U));

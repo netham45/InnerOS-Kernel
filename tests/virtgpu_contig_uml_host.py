@@ -4,7 +4,7 @@ PF_MEMALLOC_NOCMA, and tests/virtgpu_contig_uml/test.c, whose movable zone is fu
 
 Usage: tests/virtgpu_contig_uml_host.py --source LINUX_TREE --work DIR [--jobs N]
   LINUX_TREE  an extracted copy of the pinned upstream commit (kernel/.upstream), e.g. `git -C vendor/lkl archive <pin> | tar x -C DIR`; files are added to it.
-Exit status 0 = every check passed.  Run on kvmhost (1.5 GiB of memory, no VM).
+Exit status 0 = every check passed.  Run on kvmhost (2 GiB of memory, no VM).
 """
 import argparse, os, re, subprocess, sys
 from pathlib import Path
@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FILES = {'virtgpu_contig.c': 'kernel/drivers/gpu/drm/virtio/virtgpu_contig.c', 'virtgpu_contig.h': 'kernel/drivers/gpu/drm/virtio/virtgpu_contig.h',
          'test.c': 'tests/virtgpu_contig_uml/test.c'}
 CONFIG = ['CONFIG_64BIT=y', 'CONFIG_PRINTK=y', 'CONFIG_TTY=y', 'CONFIG_STDERR_CONSOLE=y', 'CONFIG_NULL_CHAN=y', 'CONFIG_BLOCK=y', 'CONFIG_SHMEM=y', 'CONFIG_TMPFS=y',
-          'CONFIG_COMPACTION=y', 'CONFIG_MIGRATION=y', 'CONFIG_CMA=y', 'CONFIG_DEBUG_LIST=y', 'CONFIG_DEBUG_VM=y', 'CONFIG_DEBUG_ATOMIC_SLEEP=y', 'CONFIG_DEBUG_KERNEL=y']
+          'CONFIG_COMPACTION=y', 'CONFIG_MIGRATION=y', 'CONFIG_CMA=y', 'CONFIG_CMA_AREAS=16', 'CONFIG_DEBUG_LIST=y', 'CONFIG_DEBUG_VM=y', 'CONFIG_DEBUG_ATOMIC_SLEEP=y', 'CONFIG_DEBUG_KERNEL=y']
 
 
 def put(path, text):
@@ -81,7 +81,7 @@ def main():
         sys.stderr.write(build.stderr[-4000:])
         return 1
 
-    p = subprocess.run(['timeout', '200', str(out / 'linux'), 'mem=1408M', 'movablecore=1024M', 'lkl_screen=3840x2160', 'con=null', 'con0=null,fd:1', 'console=tty0', 'loglevel=5', 'panic=-1'],
+    p = subprocess.run(['timeout', '200', str(out / 'linux'), 'mem=1920M', 'movablecore=1536M', 'lkl_screen=3840x2160', 'con=null', 'con0=null,fd:1', 'console=tty0', 'loglevel=5', 'panic=-1'],
                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, TMPDIR=str(work)), text=True, errors='replace')
     print(p.stdout)
     bad = 'BUG' in p.stdout or 'WARNING' in p.stdout or 'FAIL' in p.stdout

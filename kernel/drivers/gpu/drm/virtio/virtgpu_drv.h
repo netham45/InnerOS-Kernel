@@ -89,6 +89,8 @@ struct virtio_gpu_object_params {
 
 	/* the creating context is a Venus context (virtgpu_gtt.c: game class) */
 	bool venus;
+	/* the creator is the display server, whose scanout buffers go before those of programs (virtgpu_contig.c) */
+	bool display_server;
 
 	/* blob resources only */
 	uint32_t ctx_id;

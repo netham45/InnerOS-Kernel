@@ -9,10 +9,10 @@
  */
 
 /*
- * What virgl contexts and the device's pool chunks are guaranteed (user decision): desktop GL measured peak 1569 MiB, kept at 1600 with its ready blocks and
- * the screen's CMA area, plus the game's driver internals (pool chunks: gpud's game driver objects, 479 MiB measured, and the 416 MiB its host heap gave up), kept at 992.
+ * What virgl contexts and the device's pool chunks are guaranteed (user decision): desktop GL measured peak 1569 MiB, 96 of it the compositor's screen buffers,
+ * which have areas of their own now (virtgpu_contig.c): kept at 1472 with its ready blocks, plus the game's driver internals (pool chunks: gpud's game driver objects, 479 MiB measured, and the 416 MiB its host heap gave up), kept at 992.
  */
-#define VGTT_DESKTOP_GL		(1600ULL << 20)
+#define VGTT_DESKTOP_GL		(1472ULL << 20)
 #define VGTT_RESERVE		(VGTT_DESKTOP_GL + (992ULL << 20))
 #define VGTT_MAX_PIECES		24576
 #define VGTT_DESKTOP_PIECES	2048		/* of those, kept for virgl contexts and pool chunks */
@@ -22,11 +22,12 @@ enum vgtt_class {
 	VGTT_GAME,	/* Venus device memory: inside the game heap */
 	VGTT_DESKTOP,	/* virgl contexts and Venus rings / reply memory: inside the reserve, beyond it whatever of the GPU total is free */
 	VGTT_POOL,	/* the device's pool chunks: the same */
+	VGTT_SCREENS,	/* screen buffers in their own areas, which are not part of the GPU total, and the compositor's wherever they are */
 	VGTT_CLASSES
 };
 
 /*
- * The GPU total is the movable zone the core sized (programs keep min(2560 MiB, T/2)).  The reserve is VGTT_RESERVE, or half the GPU total on a guest too
+ * The GPU total is the movable zone the core sized (programs keep min(2560 MiB, T/2)) less the screen buffers' areas.  The reserve is VGTT_RESERVE, or half the GPU total on a guest too
  * small for it (the game keeps the other half); OpenGL is told the desktop's share of it.  The game heap is the GPU total less the reserve, fixed at probe.  Venus
  * memory stays inside the game heap and never takes the unused part of the reserve (max(0, reserve - virgl - pool)); virgl contexts and pool chunks may use
  * whatever of the total is free.
@@ -51,6 +52,8 @@ static inline bool vgtt_ledger_fits_less(const struct vgtt_ledger *l, enum vgtt_
 	u64 game = l->used[VGTT_GAME] - (less ? less[VGTT_GAME] : 0);
 	u64 rest = l->used[VGTT_DESKTOP] + l->used[VGTT_POOL] - (less ? less[VGTT_DESKTOP] + less[VGTT_POOL] : 0);
 
+	if (cls == VGTT_SCREENS)
+		return true;
 	if (cls == VGTT_GAME)
 		game += bytes;
 	else
