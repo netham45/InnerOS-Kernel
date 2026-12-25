@@ -625,6 +625,9 @@ static void test_state_machine(void)
     CHECK_EQ(ctl(LKL_CTL_SPAWN, &r), LKL_ENXIO);                 /* no endpoints without an init path */
     CHECK_EQ(ctl(LKL_CTL_LOG_READ, &r), LKL_EINVAL);
     CHECK_EQ(ctl(LKL_CTL_HALT, &h), 0);
+    CHECK_EQ(state_of(), LKL_STATE_BOOTING);                    /* never booted: it stays ready for the next controller */
+    h.flags = LKL_HALT_F_FINALISE;
+    CHECK_EQ(ctl(LKL_CTL_HALT, &h), 0);
     CHECK_EQ(state_of(), LKL_STATE_HALTED);
     CHECK_EQ(ctl(LKL_CTL_HALT, &h), 0);                         /* idempotent */
     CHECK_EQ(state_of(), LKL_STATE_HALTED);

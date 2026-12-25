@@ -275,13 +275,6 @@ static int op_storage(void *arg, unsigned cf)
     return e ? e : lkl_core_storage(a.cmd, a.timeout_ms);
 }
 
-#if LKL_CORE_TEST
-int lkl_test_halt_unbooted_ready = -1;  /* host tests: -1 = the target's constant, 0/1 forces the policy */
-#define HALT_UNBOOTED_READY() (lkl_test_halt_unbooted_ready >= 0 ? lkl_test_halt_unbooted_ready : LKL_TARGET_HALT_UNBOOTED_READY)
-#else
-#define HALT_UNBOOTED_READY() LKL_TARGET_HALT_UNBOOTED_READY
-#endif
-
 static int halt_state_machine(void *td, const struct lkl_ctl_halt_args *a)
 {
     lkl_u32 s = lkl_ld32(&lkl_keep.state);
@@ -296,7 +289,7 @@ static int halt_state_machine(void *td, const struct lkl_ctl_halt_args *a)
         return lkl_core_halt_boot(a->timeout_ms);    /* a BOOT is in progress (maybe for ever): abort it through DEAD and drain */
     if (s != LKL_STATE_BOOTING)
         return LKL_EBUSY;               /* HALTING elsewhere */
-    if (HALT_UNBOOTED_READY() && !(a->flags & LKL_HALT_F_FINALISE))
+    if (LKL_TARGET_HALT_UNBOOTED_READY && !(a->flags & LKL_HALT_F_FINALISE))
         return 0;                       /* never booted (this arm is BOOTING without a BOOT in progress): nothing of LKL runs and the host layer stays PREPAREd, so the next controller can BIND/BOOT without a re-prepare (an app whose donation failed halts its core on the way out) */
     if (!lkl_state_cas(s, LKL_STATE_HALTING))
         return LKL_EBUSY;

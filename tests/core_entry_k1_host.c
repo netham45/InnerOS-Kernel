@@ -1072,8 +1072,9 @@ static void test_prepare(void)
     m_host_init_err = 0;
     CHECK_EQ(ctlk(LKL_CTL_PREPARE, &pa), 0);
 
-    /* HALT of the prepared, unbooted core: the host layer is finalised, HALTED */
+    /* FINI's HALT of the prepared, unbooted core: the host layer is finalised, HALTED */
     m_nkthread = 0;
+    h.flags = LKL_HALT_F_FINALISE;
     CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
     CHECK_EQ(state_now(), LKL_STATE_HALTED);
     CHECK_EQ(lkl_keep.host_up, 0);
@@ -1097,10 +1098,9 @@ static void test_prepare(void)
     lkl_test_boot_needs_prepare = -1;
 }
 
-extern int lkl_test_halt_unbooted_ready;
 static int t_boot_blocked;                                      /* the target's BOOT veto (PS5: a half-finalized core after a FINI that removed its routes and did not seal) */
 int lkl_target_boot_blocked(void) { return t_boot_blocked; }
-/* The PS5 policy: a controller that never booted (donation / attach failed) halts the core on its way out; the core stays prepared and bootable (FreeBSD: HALTED, host layer finalised: test_prepare). */
+/* A controller that never booted (donation / attach failed) halts the core on its way out; the core stays prepared and bootable (FINI finalises it: test_prepare). */
 static void test_halt_unbooted_ready(void)
 {
     struct lkl_ctl_prepare_args pa = { .size = sizeof(pa) };
@@ -1108,7 +1108,6 @@ static void test_halt_unbooted_ready(void)
     struct lkl_ctl_halt_args h = { sizeof(h), 0, 50, 0 };
 
     k1_fresh(); mocks_reset();
-    lkl_test_halt_unbooted_ready = 1;
     lkl_test_boot_needs_prepare = 1;
     CHECK_EQ(ctlk(LKL_CTL_PREPARE, &pa), 0);
     trace[0] = 0;
@@ -1130,9 +1129,8 @@ static void test_halt_unbooted_ready(void)
     CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);                         /* (the refused HALT already declared the core dead: it stays DEAD until RESET) */
     CHECK_EQ(state_now(), LKL_STATE_DEAD);
 
-    /* FINI (LKL_HALT_F_FINALISE) finalises a prepared, never-booted core even under that policy: the host layer goes, HALTED */
+    /* FINI (LKL_HALT_F_FINALISE) finalises a prepared, never-booted core: the host layer goes, HALTED */
     k1_fresh(); mocks_reset();
-    lkl_test_halt_unbooted_ready = 1;
     lkl_test_boot_needs_prepare = 1;
     CHECK_EQ(ctlk(LKL_CTL_PREPARE, &pa), 0);
     {
@@ -1147,7 +1145,6 @@ static void test_halt_unbooted_ready(void)
     /* ... with the host layer's parked spare kthreads still there (the anchor + the refill thread + 12 spares): the teardown stops the pool before its kthread
      * wait, so the FINI of a never-booted core does not refuse after the whole bound (collector pf95b: `teardown refused kthreads a=14`, FINI EBUSY after 3.07 s) */
     k1_fresh(); mocks_reset();
-    lkl_test_halt_unbooted_ready = 1;
     lkl_test_boot_needs_prepare = 1;
     CHECK_EQ(ctlk(LKL_CTL_PREPARE, &pa), 0);
     {
@@ -1179,10 +1176,6 @@ static void test_halt_unbooted_ready(void)
     k1_fresh(); mocks_reset();
     CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
     CHECK_EQ(state_now(), LKL_STATE_BOOTING);
-    lkl_test_halt_unbooted_ready = 0;                            /* FreeBSD policy: HALTED */
-    CHECK_EQ(ctlk(LKL_CTL_HALT, &h), 0);
-    CHECK_EQ(state_now(), LKL_STATE_HALTED);
-    lkl_test_halt_unbooted_ready = -1;
     lkl_test_boot_needs_prepare = -1;
 }
 
