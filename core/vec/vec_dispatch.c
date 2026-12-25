@@ -57,6 +57,8 @@ extern long lkl_ext_user_page_fault_pf(void *task, u64 address, u32 error_code,
 int lkl_call_on_stack(void *top, int (*fn)(void *), void *arg);      /* core/entry/fault.c */
 
 struct lkl_vec_stats vec_stats;
+/* vec_stats.syscalls, per host CPU: the one counter every call adds to. */
+static struct { u64 n; } __attribute__((aligned(64))) vec_syscalls[VEC_CPU_SLOTS];
 
 /* ---- LKL_BOOT_F_PERF: phase timing (counters only) ------------------------------------------------ */
 static inline u64 perf_tsc(void)
@@ -304,6 +306,8 @@ lkl_vec_stats_get(struct lkl_vec_stats *out)
 
     for (i = 0; i < sizeof(*out) / sizeof(u64); i++)
         dst[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
+    for (i = 0; i < VEC_CPU_SLOTS; i++)
+        out->syscalls += __atomic_load_n(&vec_syscalls[i].n, __ATOMIC_RELAXED);
 }
 
 /* ---- running the ext_user call ----------------------------------------------------------------- */
@@ -1650,7 +1654,7 @@ lkl_dispatch(void *td, void *uap)
 #endif
 
     (void)uap;
-    VEC_STAT(syscalls);
+    __atomic_add_fetch(&vec_syscalls[vec_cpu_slot(td)].n, 1, __ATOMIC_RELAXED);
     if (!vec_usable(kt)) {
         VEC_STAT(no_task);
         TF64(tf, tf_rax) = (u64)(-(long long)LKL_VEC_ENOSYS_LINUX);

@@ -33,16 +33,12 @@ int lkl_printf(const char *fmt, ...)
         output_len += (size_t)n;
     return n;
 }
-ps5_u64 ps5_fw(enum ps5_fw_id id)
-{
-    switch (id) {
-    case PS5_FW_HELPERS_THREAD_RUNNING_STATE: return 4;
-    case PS5_FW_PS5_CONST_RUNSTATE_INHIB: return 1;
-    case PS5_FW_PS5_CONST_RUNSTATE_CAN_RUN: return 2;
-    case PS5_FW_PS5_CONST_RUNSTATE_RUNQ: return 3;
-    default: return 0;
-    }
-}
+ps5_u64 ps5_fw_scalars[PS5_FW_COUNT] = {
+    [PS5_FW_HELPERS_THREAD_RUNNING_STATE] = 4,
+    [PS5_FW_PS5_CONST_RUNSTATE_INHIB] = 1,
+    [PS5_FW_PS5_CONST_RUNSTATE_CAN_RUN] = 2,
+    [PS5_FW_PS5_CONST_RUNSTATE_RUNQ] = 3,
+};
 lkl_u64 lkl_cpu_carrier_passes(unsigned int cpu) { (void)cpu; return passes; }
 int lkl_host_thread_runstate(void *td) { (void)td; return native_state; }
 static int probe_gone;

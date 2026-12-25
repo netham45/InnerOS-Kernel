@@ -92,17 +92,16 @@ static int reaches(const unsigned *p, unsigned want)
     return read_locked(p) == want;
 }
 
-ps5_u64 ps5_fw(enum ps5_fw_id id)
+ps5_u64 ps5_fw_scalars[PS5_FW_COUNT];
+
+__attribute__((constructor)) static void fw_facts(void)
 {
-    switch (id) {
-    case PS5_FW_PS5_DATA_VM_COUNTERS: return (ps5_u64)(uintptr_t)counters - TEXT;
-    case PS5_FW_PS5_OFF_VM_COUNTERS_RESERVE: return RESERVE * 4;
-    case PS5_FW_PS5_OFF_VM_COUNTERS_FREE: return FREE * 4;
-    case PS5_FW_PS5_OFF_VM_COUNTERS_PLUS94: return CACHED * 4;
-    case PS5_FW_PS5_OFF_VM_COUNTERS_THRESH: return 0x9c / 4 * 4;
-    case PS5_FW_KIMPORTS_WAKEUP: return (ps5_u64)(uintptr_t)model_wakeup - TEXT;
-    default: return 0;
-    }
+    ps5_fw_scalars[PS5_FW_PS5_DATA_VM_COUNTERS] = (ps5_u64)(uintptr_t)counters - TEXT;
+    ps5_fw_scalars[PS5_FW_PS5_OFF_VM_COUNTERS_RESERVE] = RESERVE * 4;
+    ps5_fw_scalars[PS5_FW_PS5_OFF_VM_COUNTERS_FREE] = FREE * 4;
+    ps5_fw_scalars[PS5_FW_PS5_OFF_VM_COUNTERS_PLUS94] = CACHED * 4;
+    ps5_fw_scalars[PS5_FW_PS5_OFF_VM_COUNTERS_THRESH] = 0x9c / 4 * 4;
+    ps5_fw_scalars[PS5_FW_KIMPORTS_WAKEUP] = (ps5_u64)(uintptr_t)model_wakeup - TEXT;
 }
 
 /* ---- what the sampler needs of the core: a real thread, a timed wait, idle CPUs ---- */

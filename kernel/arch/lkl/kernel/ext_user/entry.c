@@ -647,11 +647,11 @@ void lkl_ext_user_end(struct lkl_external_task *handle)
  * done; the committer adds [6], the lease release.  [1] also arms the
  * record by clearing [4], so a hold whose body never returned commits nothing.
  */
-static __always_inline void lkl_ext_acct_step_begin(u64 *step)
+static __always_inline void lkl_ext_acct_step_begin(u64 *step, u64 bound)
 {
 	if (step) {
 		step[0] = lkl_cpu_acct_acquired_tsc();
-		step[1] = lkl_cpu_acct_tsc();
+		step[1] = bound;
 #if defined(LKL_PF) && LKL_PF
 		step[3] = 0;
 #endif
@@ -673,7 +673,7 @@ int lkl_ext_user_begin_acct(struct lkl_external_task *handle,
 {
 	struct lkl_ext_acct_stamps *stamps;
 	u64 enter = lkl_cpu_acct_tsc();
-	u64 acquired;
+	u64 acquired, bound;
 	int ret;
 
 	/* Lease-free phase marker for the core's endpoint probe (lkl_external_task_phase_set; ps5: ept stuck): 1 = waiting in lkl_cpu_get(), 2 = lease held, binding, 3 = in the body, 4 = done. */
@@ -699,12 +699,12 @@ int lkl_ext_user_begin_acct(struct lkl_external_task *handle,
 		lkl_cpu_put();
 		return ret;
 	}
-	lkl_external_task_phase_set(handle, 3, lkl_cpu_acct_tsc());
+	bound = lkl_cpu_acct_tsc();
+	lkl_external_task_phase_set(handle, 3, bound);
 	if (kind == LKL_CPU_ACCT_HOLD_SYSCALL)
-		lkl_ext_acct_step_begin(lkl_external_task_acct_steps_slot(handle));
+		lkl_ext_acct_step_begin(lkl_external_task_acct_steps_slot(handle), bound);
 	else if (kind == LKL_CPU_ACCT_HOLD_FAULT)
-		lkl_cpu_acct_stage(current, LKL_CPU_ACCT_KEY_FAULT,
-				   lkl_cpu_acct_tsc());
+		lkl_cpu_acct_stage(current, LKL_CPU_ACCT_KEY_FAULT, bound);
 	stamps = lkl_external_task_acct_slot(handle);
 	if (stamps) {
 		stamps->enter_tsc = enter;
@@ -1822,7 +1822,7 @@ long lkl_ext_user_stop_cpu_held_mode(struct lkl_external_task *handle,
 		return ret;
 	task = lkl_ext_user_task_struct(handle);
 	step = fault ? NULL : lkl_external_task_acct_steps_slot(handle);
-	lkl_ext_acct_step_begin(step);
+	lkl_ext_acct_step_begin(step, lkl_cpu_acct_tsc());
 	if (fault)
 		lkl_cpu_acct_stage(task, LKL_CPU_ACCT_KEY_FAULT,
 				   lkl_cpu_acct_tsc());

@@ -47,10 +47,10 @@ class CeilingEarly(unittest.TestCase):
     def test_mutants(self):
         src = (ROOT / 'core/target/ps5/ps5_pri.c').read_text()
         cases = [
-            ('early-out removed (a better endpoint takes its thread lock)', '    if (*(const volatile unsigned short *)((const volatile char *)td + PS5_TD_PRIORITY) <= (unsigned short)LKL_PRI_CEILING) {\n        __atomic_fetch_add(&ce.better',
-             '    if (0) {\n        __atomic_fetch_add(&ce.better'),
-            ('lock cycles not counted', '        __atomic_fetch_add(&cec.lock_n, 1, __ATOMIC_RELAXED);\n', ''),
-            ('end cycles not counted', '            __atomic_fetch_add(&cec.end_n, 1, __ATOMIC_RELAXED);\n', ''),
+            ('early-out removed (a better endpoint takes its thread lock)', '    if (*(const volatile unsigned short *)((const volatile char *)td + PS5_TD_PRIORITY) <= (unsigned short)LKL_PRI_CEILING) {\n        PRI_ADD(ce.better',
+             '    if (0) {\n        PRI_ADD(ce.better'),
+            ('lock cycles not counted', '        PRI_ADD(cec.lock_n, 1);\n', ''),
+            ('end cycles not counted', '            PRI_ADD(cec.end_n, 1);\n', ''),
             ('re-acquire inside a covered hold locks again', '        if (__atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED)) {\n            if (!(__atomic_load_n', '        if (0) {\n            if (!(__atomic_load_n'),
         ]
         with tempfile.TemporaryDirectory(dir=ROOT / 'build') as tmp:

@@ -183,6 +183,13 @@ extern void (*vec_test_base_stored)(void *pcb);
 #define VEC_BASE_STORED(pcb) do { } while (0)
 #endif
 
+/* Which of the per-CPU counters the calling thread `td` uses: its host CPU.  Only a choice of cache line: a thread that moves meanwhile still adds atomically. */
+#define VEC_CPU_SLOTS 16u
+static inline u32 vec_cpu_slot(void *td)
+{
+    return __atomic_load_n(&FLD32(td, VK->thread_td_oncpu), __ATOMIC_RELAXED) % VEC_CPU_SLOTS;
+}
+
 extern struct lkl_vec_stats vec_stats VEC_HIDDEN;
 #define VEC_STAT(f) __atomic_add_fetch(&vec_stats.f, 1, __ATOMIC_RELAXED)
 extern const struct lkl_vec_ops *vec_ops VEC_HIDDEN;

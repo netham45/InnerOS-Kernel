@@ -20,6 +20,7 @@ static void rq_fence(void);
 #define PS5_RQ_STORE16(p, v) rq_store((void *)(p), (v), 2)
 #define PS5_RQ_LOAD64(p)     rq_load64((const void *)(p))
 #define PS5_RQ_FENCE()       rq_fence()
+#define PS5_RQ_WAIT          2u                /* every look at the lock word is a point where the other CPU may move */
 #include "ps5_pri.c"                           /* the file under test, statics included */
 
 int (*lkl_host_pri_hook)(void *td, int role);
@@ -356,8 +357,8 @@ static void run(unsigned mode)
     CHECK(U.locked == 0);
 }
 
-static unsigned long long stock_classes(void) { return ucs.fb_stopped + ucs.fb_state + ucs.fb_smt + ucs.fb_stats + ucs.fb_capped + ucs.fb_band + ucs.plain; }
-static unsigned long long cheap_classes(void) { return ucs.hit + ucs.queued + ucs.fb_locked + ucs.fb_better + ucs.fb_admit; }
+static unsigned long long stock_classes(void) { return PRI_SUM(ucs.fb_stopped) + PRI_SUM(ucs.fb_state) + PRI_SUM(ucs.fb_smt) + PRI_SUM(ucs.fb_stats) + PRI_SUM(ucs.fb_capped) + PRI_SUM(ucs.fb_band) + PRI_SUM(ucs.plain); }
+static unsigned long long cheap_classes(void) { return PRI_SUM(ucs.hit) + PRI_SUM(ucs.queued) + PRI_SUM(ucs.fb_locked) + PRI_SUM(ucs.fb_better) + PRI_SUM(ucs.fb_admit); }
 
 static void equivalence(void)
 {
@@ -372,18 +373,18 @@ static void equivalence(void)
         scenario();
         save = U;
         pending = nr_bit(save.td) != 0;
-        calls0 = ucs.calls;
+        calls0 = PRI_SUM(ucs.calls);
         run(0);
         ref = U;
-        CHECK(ucs.calls == calls0);                             /* the kill switch: the cheap path is not even counted */
+        CHECK(PRI_SUM(ucs.calls) == calls0);                             /* the kill switch: the cheap path is not even counted */
         U = save;
-        calls0 = ucs.calls; stock0 = stock_classes(); cheap0 = cheap_classes(); yield0 = ucs.yield;
-        locked0 = ucs.fb_locked; better0 = ucs.fb_better; admit0 = ucs.fb_admit; hit0 = ucs.hit; queued0 = ucs.queued;
+        calls0 = PRI_SUM(ucs.calls); stock0 = stock_classes(); cheap0 = cheap_classes(); yield0 = PRI_SUM(ucs.yield);
+        locked0 = PRI_SUM(ucs.fb_locked); better0 = PRI_SUM(ucs.fb_better); admit0 = PRI_SUM(ucs.fb_admit); hit0 = PRI_SUM(ucs.hit); queued0 = PRI_SUM(ucs.queued);
         run(1);
         got = U;
-        CHECK(ucs.calls == calls0 + 1);
+        CHECK(PRI_SUM(ucs.calls) == calls0 + 1);
         CHECK(stock_classes() + cheap_classes() == stock0 + cheap0 + 1);   /* classified exactly once */
-        CHECK(ucs.yield == yield0 + (nr_bit(got.td) != 0));
+        CHECK(PRI_SUM(ucs.yield) == yield0 + (nr_bit(got.td) != 0));
         np = rd16(ref.td, PS5_TD_PRIORITY);
         if (cheap_classes() != cheap0) {
             const int owned = save.lock != MTX_FREE;
@@ -394,11 +395,11 @@ static void equivalence(void)
             equal = queued_at(np);
             any = cpu_block(U.cpu)[0] != 0;
             U = got;
-            CHECK(ucs.fb_locked - locked0 == (unsigned)owned);
-            CHECK(ucs.fb_better - better0 == (unsigned)(!owned && better));
-            CHECK(ucs.fb_admit - admit0 == (unsigned)(!owned && !better && !save.admit_ok));
-            CHECK(ucs.queued - queued0 == (unsigned)(!owned && !better && save.admit_ok && any));
-            CHECK(ucs.hit - hit0 == (unsigned)(!owned && !better && save.admit_ok && !any));
+            CHECK(PRI_SUM(ucs.fb_locked) - locked0 == (unsigned)owned);
+            CHECK(PRI_SUM(ucs.fb_better) - better0 == (unsigned)(!owned && better));
+            CHECK(PRI_SUM(ucs.fb_admit) - admit0 == (unsigned)(!owned && !better && !save.admit_ok));
+            CHECK(PRI_SUM(ucs.queued) - queued0 == (unsigned)(!owned && !better && save.admit_ok && any));
+            CHECK(PRI_SUM(ucs.hit) - hit0 == (unsigned)(!owned && !better && save.admit_ok && !any));
             CHECK(got.tails == (unsigned)(owned || better || !save.admit_ok));     /* the kernel's tail only when it can decide to switch */
             want_nr = (got.switches ? 0 : (int)pending) || ((rd16(save.td, PS5_TD_PRI_CLASS) & 8u) && equal);
             CHECK((nr_bit(got.td) != 0) == want_nr);
@@ -418,10 +419,10 @@ static void equivalence(void)
             return;
     }
     /* every outcome was exercised */
-    CHECK(ucs.hit > 1000 && ucs.queued > 1000 && ucs.plain > 0 && kept_clear > 1000 && fifo_kept > 100 && barred_skips > 10);
-    CHECK(ucs.fb_stopped > 0 && ucs.fb_state > 0 && ucs.fb_smt > 0 && ucs.fb_stats > 0 && ucs.fb_capped > 0 && ucs.fb_locked > 1000 && ucs.fb_better > 1000 && ucs.fb_admit > 0);
-    fprintf(stderr, "calls=%llu hit=%llu queued=%llu plain=%llu yield=%llu fb stopped=%llu state=%llu smt=%llu stats=%llu capped=%llu band=%llu locked=%llu better=%llu admit=%llu\n", ucs.calls, ucs.hit,
-            ucs.queued, ucs.plain, ucs.yield, ucs.fb_stopped, ucs.fb_state, ucs.fb_smt, ucs.fb_stats, ucs.fb_capped, ucs.fb_band, ucs.fb_locked, ucs.fb_better, ucs.fb_admit);
+    CHECK(PRI_SUM(ucs.hit) > 1000 && PRI_SUM(ucs.queued) > 1000 && PRI_SUM(ucs.plain) > 0 && kept_clear > 1000 && fifo_kept > 100 && barred_skips > 10);
+    CHECK(PRI_SUM(ucs.fb_stopped) > 0 && PRI_SUM(ucs.fb_state) > 0 && PRI_SUM(ucs.fb_smt) > 0 && PRI_SUM(ucs.fb_stats) > 0 && PRI_SUM(ucs.fb_capped) > 0 && PRI_SUM(ucs.fb_locked) > 1000 && PRI_SUM(ucs.fb_better) > 1000 && PRI_SUM(ucs.fb_admit) > 0);
+    fprintf(stderr, "calls=%llu hit=%llu queued=%llu plain=%llu yield=%llu fb stopped=%llu state=%llu smt=%llu stats=%llu capped=%llu band=%llu locked=%llu better=%llu admit=%llu\n", PRI_SUM(ucs.calls), PRI_SUM(ucs.hit),
+            PRI_SUM(ucs.queued), PRI_SUM(ucs.plain), PRI_SUM(ucs.yield), PRI_SUM(ucs.fb_stopped), PRI_SUM(ucs.fb_state), PRI_SUM(ucs.fb_smt), PRI_SUM(ucs.fb_stats), PRI_SUM(ucs.fb_capped), PRI_SUM(ucs.fb_band), PRI_SUM(ucs.fb_locked), PRI_SUM(ucs.fb_better), PRI_SUM(ucs.fb_admit));
 }
 
 /* A thread at the ceiling (default priority 740, RR) releases while another CPU enqueues `pri` for its CPU; `equal` = a 740 thread was queued already. */

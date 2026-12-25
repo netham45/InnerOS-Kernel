@@ -11,6 +11,9 @@
 
 static ps5_u8 fw_storage[PS5_FW_TABLE_MAX] __attribute__((aligned(8)));
 static int fw_bound;
+#if defined(LKL_TARGET_PS5) && !defined(PS5_HOST_TEST)
+ps5_u64 ps5_fw_scalars[PS5_FW_COUNT];
+#endif
 
 int ps5_fw_validate(const void *table, ps5_u64 size)
 {
@@ -29,10 +32,15 @@ int ps5_fw_bind(const void *table, ps5_u64 size)
     fw_bound = 0;
     for (ps5_u64 i = 0; i < size; i++)
         fw_storage[i] = src[i];
+#if defined(LKL_TARGET_PS5) && !defined(PS5_HOST_TEST)
+    for (unsigned i = 0; i < PS5_FW_COUNT; i++)
+        ps5_fw_scalars[i] = ps5_fw_table_scalar(fw_storage, (enum ps5_fw_id)i);
+#endif
     fw_bound = 1;
     return 0;
 }
 
+#if !defined(LKL_TARGET_PS5) || defined(PS5_HOST_TEST)
 ps5_u64 ps5_fw(enum ps5_fw_id id)
 {
     FW_ASSERT(fw_bound);
@@ -40,6 +48,7 @@ ps5_u64 ps5_fw(enum ps5_fw_id id)
               ps5_fw_kinds[id] != PS5_FW_KIND_CFI_ROUTE);
     return ps5_fw_table_scalar(fw_storage, id);
 }
+#endif
 
 int ps5_fw_has(enum ps5_fw_id id)
 {

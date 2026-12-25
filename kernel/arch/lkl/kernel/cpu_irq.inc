@@ -894,7 +894,8 @@ int lkl_cpu_quiesce_confirm(void)
 	lkl_ops->mutex_unlock(lock);
 	lkl_cpu_post_cancelled(&cancelled);
 	/* Includes releases after owner clear, admission and cancelled sleepers. */
-	if (__sync_fetch_and_add(&cpu_shutdown_gate, 0) != 1)
+	if (__sync_fetch_and_add(&cpu_shutdown_gate, 0) != 1 ||
+	    lkl_cpu_any_active())
 		ret = -EBUSY;
 unpin:
 	__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
@@ -952,7 +953,8 @@ static void lkl_cpu_cleanup(bool shutdown)
 {
 	unsigned int nr;
 
-	while (__sync_fetch_and_add(&cpu_shutdown_gate, 0) > MAX_THREADS)
+	while (__sync_fetch_and_add(&cpu_shutdown_gate, 0) > MAX_THREADS ||
+	       lkl_cpu_any_active())
 		cpu_relax();
 
 	if (shutdown)
@@ -1124,7 +1126,7 @@ void lkl_cpu_idle_release(int nr)
 		lkl_sched_carrier_sleep();
 	}
 	lkl_cpu_acct_hold_end(cpu);
-	lkl_thread_token_leave();
+	lkl_thread_token_leave(false);
 	lkl_ops->mutex_lock(cpu_lock);
 	cpu->count = 0;
 	__atomic_fetch_or(&cpu->carrier_wake, LKL_IDLE_WAITING, __ATOMIC_RELEASE);

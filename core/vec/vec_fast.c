@@ -56,11 +56,31 @@ void lkl_external_futex_fast_enable(int on);                                  /*
 #define FA_IDENT 2u             /* the identity table is on (LKL_BOOT_F_FASTIDENT) */
 #define FA_FUTEX 4u             /* the private futex-wake table is on (LKL_BOOT_F_FASTFUTEX) */
 static u32 fast_alive;          /* FA_* mask; 0 = no attempt is admitted */
-static u32 fast_inflight;
-static struct lkl_vec_fast_stats fst;
-static struct lkl_vec_fastfutex_stats ffx;
+/* Per host CPU: the calls of a busy game come from every CPU at once, and a line they all write costs each of them more than the call does. */
+static struct fast_cpu {
+    u32 inflight;               /* attempts that entered on this CPU and have not left */
+    struct lkl_vec_fast_stats fst;
+    struct lkl_vec_fastfutex_stats ffx;
+} __attribute__((aligned(64))) fast_cpus[VEC_CPU_SLOTS];
 
-#define FST(f) __atomic_add_fetch(&fst.f, 1, __ATOMIC_RELAXED)
+#define FST(f) __atomic_add_fetch(&fast_cpus[vec_cpu_slot(td)].fst.f, 1, __ATOMIC_RELAXED)
+
+/* Before the check of fast_alive (seq_cst both: an attempt that saw the table on is in the sum the teardown takes after switching it off).  The attempt leaves
+ * through the counter it entered, wherever it has moved to. */
+static u32 *
+fast_enter(void *td)
+{
+    u32 *inflight = &fast_cpus[vec_cpu_slot(td)].inflight;
+
+    __atomic_add_fetch(inflight, 1, __ATOMIC_SEQ_CST);
+    return inflight;
+}
+
+static void
+fast_leave(u32 *inflight)
+{
+    __atomic_sub_fetch(inflight, 1, __ATOMIC_SEQ_CST);
+}
 
 void
 lkl_vec_fast_enable(void)
@@ -103,8 +123,13 @@ lkl_vec_fastident_enabled(void)
 int
 lkl_vec_fast_drained(void)
 {
+    unsigned i;
+
     __atomic_store_n(&fast_alive, 0, __ATOMIC_SEQ_CST);
-    return __atomic_load_n(&fast_inflight, __ATOMIC_SEQ_CST) == 0;
+    for (i = 0; i < VEC_CPU_SLOTS; i++)
+        if (__atomic_load_n(&fast_cpus[i].inflight, __ATOMIC_SEQ_CST) != 0)
+            return 0;
+    return 1;
 }
 
 int
@@ -123,26 +148,28 @@ lkl_vec_fast_quiesce(lkl_u32 timeout_ms)
     return 0;
 }
 
+static void
+fast_stats_sum(u64 *dst, const u64 *first, unsigned n)
+{
+    unsigned i, cpu;
+
+    for (i = 0; i < n; i++) {
+        dst[i] = 0;
+        for (cpu = 0; cpu < VEC_CPU_SLOTS; cpu++)
+            dst[i] += __atomic_load_n(first + cpu * (sizeof(struct fast_cpu) / sizeof(u64)) + i, __ATOMIC_RELAXED);
+    }
+}
+
 void
 lkl_vec_fast_stats_get(struct lkl_vec_fast_stats *out)
 {
-    const u64 *src = (const u64 *)&fst;
-    u64 *dst = (u64 *)out;
-    unsigned i;
-
-    for (i = 0; i < sizeof(*out) / sizeof(u64); i++)
-        dst[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
+    fast_stats_sum((u64 *)out, (const u64 *)&fast_cpus[0].fst, sizeof(*out) / sizeof(u64));
 }
 
 void
 lkl_vec_fastfutex_stats_get(struct lkl_vec_fastfutex_stats *out)
 {
-    const u64 *src = (const u64 *)&ffx;
-    u64 *dst = (u64 *)out;
-    unsigned i;
-
-    for (i = 0; i < sizeof(*out) / sizeof(u64); i++)
-        dst[i] = __atomic_load_n(&src[i], __ATOMIC_RELAXED);
+    fast_stats_sum((u64 *)out, (const u64 *)&fast_cpus[0].ffx, sizeof(*out) / sizeof(u64));
 }
 
 /* The ktask is quiet: nothing is pending that the ordinary entry would have to look at first. */
@@ -338,6 +365,7 @@ fast_ident(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ii, u3
 {
     struct lkl_host_entry e;
     struct ident_ctx c;
+    u32 *inflight;
     int r;
 
     if (ii < 0 || !(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_IDENT))
@@ -346,14 +374,14 @@ fast_ident(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ii, u3
         return VF_NORMAL;
     if (kt == NULL || kt->handle == NULL)
         return VF_NORMAL;
-    __atomic_add_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+    inflight = fast_enter(td);
     if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_IDENT) || !fast_quiet(td, kt)) {  /* Dekker with quiesce, as above */
-        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+        fast_leave(inflight);
         FST(ident_refused);
         return VF_NORMAL;
     }
     if (vec_user_time_due(td, kt)) {
-        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+        fast_leave(inflight);
         FST(ident_refused);
         FST(ident_acct);
         return VF_NORMAL;
@@ -363,7 +391,7 @@ fast_ident(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ii, u3
     c.rc = FI_POLICY;
     c.ret = 0;
     r = lkl_host_entry_run(&e, ident_frame, &c);
-    __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);    /* the kernel structures are not touched again */
+    fast_leave(inflight);    /* the kernel structures are not touched again */
     if (r != LKL_HOST_ENTRY_NORMAL) {
         FST(ident_refused);
         return r == LKL_HOST_ENTRY_DEAD ? VF_DEAD : VF_NORMAL;
@@ -383,7 +411,7 @@ fast_ident(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ii, u3
         return VF_NORMAL;
     }
     regs->rax = c.ret;
-    __atomic_add_fetch(&fst.ident_per_call[ii], 1, __ATOMIC_RELAXED);
+    FST(ident_per_call[ii]);
     return VF_DONE;
 }
 
@@ -407,7 +435,7 @@ futex_frame(void *arg)
         c->rc = lkl_external_task_fast_futex_wake(c->task, c->uaddr, &c->ret);
 }
 
-#define FFXS(f) __atomic_add_fetch(&ffx.f, 1, __ATOMIC_RELAXED)
+#define FFXS(f) __atomic_add_fetch(&fast_cpus[vec_cpu_slot(td)].ffx.f, 1, __ATOMIC_RELAXED)
 
 #if defined(LKL_PF) && LKL_PF
 #define PF_FAST_FUTEX(outcome) vec_pf_fast_futex_outcome(kt, outcome)
@@ -426,6 +454,7 @@ fast_futex(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32)
 {
     struct lkl_host_entry e;
     struct futex_ctx c;
+    u32 *inflight;
     int r;
     u64 op = ia32 ? (u32)regs->rcx : regs->rsi;
     u32 bitset = ia32 ? (u32)regs->rbp : (u32)regs->r9;
@@ -439,15 +468,15 @@ fast_futex(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32)
     if (!(op == 0x81 || (op == 0x8a && bitset != 0)))
         return VF_NORMAL;
     FFXS(attempts);
-    __atomic_add_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+    inflight = fast_enter(td);
     if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_FUTEX) || !fast_quiet(td, kt)) {     /* Dekker with quiesce, as above */
-        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+        fast_leave(inflight);
         FFXS(refused);
         PF_FAST_FUTEX(5);
         return VF_NORMAL;
     }
     if (vec_user_time_due(td, kt)) {
-        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+        fast_leave(inflight);
         FFXS(refused);
         FFXS(acct);
         PF_FAST_FUTEX(3);
@@ -459,7 +488,7 @@ fast_futex(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32)
     c.wait = 0;
     c.ret = 0;
     r = lkl_host_entry_run(&e, futex_frame, &c);
-    __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);    /* the kernel structures are not touched again */
+    fast_leave(inflight);    /* the kernel structures are not touched again */
     if (r != LKL_HOST_ENTRY_NORMAL) {
         FFXS(refused);
         PF_FAST_FUTEX(6);
@@ -508,19 +537,19 @@ fast_futex_wait(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int i
 {
     struct lkl_host_entry e;
     struct futex_ctx c;
-    u32 word;
+    u32 word, *inflight;
     int r;
     const u32 expect = (u32)regs->rdx;
 
     FFXS(wait_attempts);
-    __atomic_add_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+    inflight = fast_enter(td);
     if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_FUTEX) || !fast_quiet(td, kt)) {     /* Dekker with quiesce, as above */
-        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+        fast_leave(inflight);
         FFXS(wait_refused);
         return VF_NORMAL;
     }
     if (vec_user_time_due(td, kt)) {
-        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+        fast_leave(inflight);
         FFXS(wait_refused);
         return VF_NORMAL;
     }
@@ -530,7 +559,7 @@ fast_futex_wait(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int i
     c.wait = 1;
     c.ret = 0;
     r = lkl_host_entry_run(&e, futex_frame, &c);
-    __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);    /* the kernel structures are not touched again */
+    fast_leave(inflight);    /* the kernel structures are not touched again */
     if (r != LKL_HOST_ENTRY_NORMAL) {
         FFXS(wait_refused);
         return r == LKL_HOST_ENTRY_DEAD ? VF_DEAD : VF_NORMAL;
@@ -580,6 +609,7 @@ fast_yield(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32)
 {
     struct lkl_host_entry e;
     struct yield_ctx c;
+    u32 *inflight;
     int r;
 
     if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_FUTEX))
@@ -587,21 +617,21 @@ fast_yield(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32)
     if (kt == NULL || kt->handle == NULL || (!ia32 && (regs->orig_rax >> 32 || kt->ia32_process)))
         return VF_NORMAL;
     FFXS(yield_attempts);
-    __atomic_add_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+    inflight = fast_enter(td);
     if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_FUTEX) || !fast_quiet(td, kt)) {     /* Dekker with quiesce, as above */
-        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+        fast_leave(inflight);
         FFXS(yield_refused);
         return VF_NORMAL;
     }
     if (vec_user_time_due(td, kt)) {
-        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+        fast_leave(inflight);
         FFXS(yield_refused);
         return VF_NORMAL;
     }
     c.task = kt->handle;
     c.rc = FFX_POLICY;
     r = lkl_host_entry_run(&e, yield_frame, &c);
-    __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);    /* the kernel structures are not touched again */
+    fast_leave(inflight);    /* the kernel structures are not touched again */
     if (r != LKL_HOST_ENTRY_NORMAL) {
         FFXS(yield_refused);
         return r == LKL_HOST_ENTRY_DEAD ? VF_DEAD : VF_NORMAL;
@@ -632,6 +662,7 @@ fast_try_abi(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs,
     struct lkl_host_entry e;
     struct fast_ctx c;
     int idx = call_index(nr), i, r;
+    u32 *inflight;
 
     if (idx < 0) {
         if (nr == LKL_NR_FUTEX)
@@ -646,9 +677,9 @@ fast_try_abi(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs,
         return VF_NORMAL;
     if (kt == NULL || kt->handle == NULL)
         return VF_NORMAL;
-    __atomic_add_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+    inflight = fast_enter(td);
     if (!(__atomic_load_n(&fast_alive, __ATOMIC_SEQ_CST) & FA_TIME) || !fast_quiet(td, kt)) {
-        __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+        fast_leave(inflight);
         FST(refused);
         return VF_NORMAL;
     }
@@ -666,7 +697,7 @@ fast_try_abi(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs,
         c.out[i].len = 0;
     }
     r = lkl_host_entry_run(&e, fast_frame, &c);
-    __atomic_sub_fetch(&fast_inflight, 1, __ATOMIC_SEQ_CST);
+    fast_leave(inflight);
     if (r != LKL_HOST_ENTRY_NORMAL) {
         FST(refused);
         return r == LKL_HOST_ENTRY_DEAD ? VF_DEAD : VF_NORMAL;
@@ -691,7 +722,7 @@ fast_try_abi(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs,
     vec_note_user_time(td, kt);
     regs->rax = (u64)c.ret;
     FST(hits);
-    __atomic_add_fetch(&fst.per_call[idx], 1, __ATOMIC_RELAXED);
+    FST(per_call[idx]);
     return VF_DONE;
 }
 

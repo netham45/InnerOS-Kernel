@@ -184,6 +184,7 @@ struct host_rec {
 #endif
 #endif
     struct lkl_host_entry *entry;        /* innermost unwind target (owner thread only) */
+    u32 open_entries;                    /* this thread's counted entry frames (host_dead.c); written by the owner, summed by a drain */
     const void *waiting;                 /* chan this thread sleeps on (atomic) */
     const void *wchan;                   /* channel the sleep really waits on when it is not `waiting` (sem FIFO: this record's own `granted`); read and written under the wait bucket of `waiting` */
     struct host_rec *wnext, *wprev;      /* sem FIFO queue links (under the sem's wait bucket) */

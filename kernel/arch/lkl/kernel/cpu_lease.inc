@@ -234,6 +234,7 @@ static void lkl_cpu_commit_hold(struct lkl_cpu *cpu, lkl_thread_t self,
 				bool woken)
 {
 	if (!cpu->count) {
+		lkl_thread_set_outside(false);
 #if LKL_CPU_OWNER_TRACE
 		if (lkl_ops->cpu_lease_trace)
 			lkl_cpu_record_owner_task(cpu);
@@ -301,8 +302,10 @@ static void lkl_cpu_note_owner(struct lkl_cpu *cpu, struct task_struct *task)
 	WRITE_ONCE(cpu->owner_pid, READ_ONCE(task->pid));
 	WRITE_ONCE(cpu->owner_state, READ_ONCE(task->__state));
 	WRITE_ONCE(cpu->owner_key, READ_ONCE(task->thread.acct_key));
-	for (i = 0; i < sizeof(cpu->owner_comm); i++)
-		WRITE_ONCE(cpu->owner_comm[i], READ_ONCE(task->comm[i]));
+	BUILD_BUG_ON(sizeof(cpu->owner_comm) != sizeof(task->comm));
+	for (i = 0; i < sizeof(cpu->owner_comm); i += sizeof(u64))
+		WRITE_ONCE(*(u64 *)&cpu->owner_comm[i],
+			   get_unaligned((const u64 *)&task->comm[i]));
 }
 
 /* Kill switch of the redundant second lend (lkl_lend_once=0 on the guest command line, or /sys/module/kernel/parameters/lkl_lend_once): a get that made the real-time lend before its attempt and never
@@ -334,8 +337,11 @@ static bool lkl_cpu_deadline_expired(u64 deadline)
 	return unlikely(deadline) && lkl_ops->time() >= deadline;
 }
 
-/* With the lifetime gate pinned, reserve an untagged FREE slot. No
- * owner-local state may be touched until closure, online and rq validate.
+/* Reserve an untagged FREE slot. No owner-local state may be touched until
+ * closure, online and rq validate. The reservation itself holds off the
+ * teardown: either the shutdown's owner scan sees it, or this sees the
+ * sentinel. With the primitives gone nobody can tag the slot any more, so
+ * giving it back takes no lock.
  */
 static bool lkl_cpu_try_fast_slot(int nr, lkl_thread_t self)
 {
@@ -483,31 +489,38 @@ static int lkl_cpu_get_locked(enum lkl_cpu_wake wake, int requested, bool nowait
 }
 
 /*
- * 2 is a fast acquisition. -2, -EAGAIN and -EBUSY don't hold cpu_lock.
- * All results own the requested gate references.
+ * 2 is a fast acquisition: neither cpu_lock nor a gate reference is held.
+ * -2, -EAGAIN and -EBUSY don't hold cpu_lock. All results but 2 own the
+ * requested gate references.
  */
 static int __cpu_try_get_lock(int n, enum lkl_cpu_wake wake, int requested,
 			      bool nowait, u64 deadline, struct lkl_cpu **acquired)
 {
 	struct lkl_mutex *lock;
-	lkl_thread_t self;
+	lkl_thread_t self = lkl_ops->thread_self();
 
+	/* Without a deadline the attempt only takes or leaves the token. */
+	if (wake == LKL_CPU_PROBE && !nowait && !deadline &&
+	    !lkl_cpu_stopping() &&
+	    lkl_cpu_try_fast(requested, self, 0, acquired) == 2)
+		return 2;
 	if (__sync_fetch_and_add(&cpu_shutdown_gate, n) >= MAX_THREADS)
 		return -2;
 	lock = READ_ONCE(cpu_lock);
 	if (!lock)
 		return -2;
-	self = lkl_ops->thread_self();
 	if (nowait) {
 		if (!lkl_smp_ops.mutex_trylock(lock))
 			return -EAGAIN;
 	} else {
-		if (wake == LKL_CPU_PROBE && !lkl_cpu_stopping()) {
+		if (wake == LKL_CPU_PROBE && deadline && !lkl_cpu_stopping()) {
 			int ret;
 
 			if (unlikely(lkl_cpu_deadline_expired(deadline)))
 				return lkl_cpu_stopping() ? -2 : -EBUSY;
 			ret = lkl_cpu_try_fast(requested, self, deadline, acquired);
+			if (ret == 2)
+				__sync_fetch_and_sub(&cpu_shutdown_gate, n);
 			if (ret)
 				return ret;
 		}
@@ -518,7 +531,9 @@ static int __cpu_try_get_lock(int n, enum lkl_cpu_wake wake, int requested,
 
 static void __cpu_try_get_unlock(int lock_ret, int n)
 {
-	if (lock_ret >= -1 && lock_ret != 2)
+	if (lock_ret == 2)
+		return;
+	if (lock_ret >= -1)
 		lkl_ops->mutex_unlock(cpu_lock);
 	__sync_fetch_and_sub(&cpu_shutdown_gate, n);
 }
@@ -1220,9 +1235,32 @@ notify:
 	lkl_cpu_release_notify(cpu, posts);
 }
 
+/* Still the owner on entry: the count is up before the owner is cleared. */
+static void lkl_cpu_clear_owner(struct lkl_cpu *cpu, lkl_thread_t self,
+				bool reservation)
+{
+	__sync_fetch_and_add(&cpu->releasing, 1);
+	lkl_cpu_clear_owner_pinned(cpu, self, reservation);
+	__sync_fetch_and_sub(&cpu->releasing, 1);
+}
+
 static void lkl_cpu_abort_reservation(struct lkl_cpu *cpu, lkl_thread_t self)
 {
-	lkl_cpu_clear_owner_pinned(cpu, self, true);
+	lkl_cpu_clear_owner(cpu, self, true);
+}
+
+/* Owners first: an owner raises `releasing` before it clears itself. */
+static bool lkl_cpu_any_active(void)
+{
+	unsigned int nr;
+
+	if (lkl_cpu_any_owned())
+		return true;
+	smp_rmb();
+	for (nr = 0; nr < lkl_ncpus(); nr++)
+		if (READ_ONCE(lkl_cpus[nr].releasing))
+			return true;
+	return false;
 }
 
 static void lkl_cpu_trace_release(struct lkl_cpu *cpu, lkl_thread_t self)
@@ -1256,9 +1294,7 @@ static void lkl_cpu_release(struct lkl_cpu *cpu, struct task_struct *detached, b
 	/* The next holder may immediately set on_cpu=1 again. */
 	if (detached)
 		smp_store_release(&detached->on_cpu, 0);
-	__sync_fetch_and_add(&cpu_shutdown_gate, 1);
-	lkl_cpu_clear_owner_pinned(cpu, self, false);
-	__sync_fetch_and_sub(&cpu_shutdown_gate, 1);
+	lkl_cpu_clear_owner(cpu, self, false);
 	/* The token is released (every lkl_cpu_put, put_for_bind, put_blocked, hostop_release): the thread returns to the priority its own mapping gives it.  The host
 	 * op ends the self-lend made at the acquisition or at a lease sleep (sleep_pri sites 1-3, 6); a thread that is not lent returns at once.
 	 * Not around a host operation: that call still holds what it took (a socket, a kernel lock), so it finishes at the raised priority. */
@@ -1327,8 +1363,12 @@ static void lkl_cpu_put_internal(bool release_control, unsigned int reason)
 	lkl_cpu_check_carrier(cpu);
 	lkl_cpu_acct_hold_end(cpu);
 	pf_token_release(cpu->id, reason);
-	lkl_thread_token_leave();
+	lkl_thread_token_leave(detached && !lkl_cpu_stopping());
 	lkl_cpu_release(cpu, detached, reason == 3 /* hostop_release */);
+	/* A detached task is on no runqueue: nothing can hand this thread a
+	 * token before it asks for one. */
+	if (detached)
+		lkl_thread_set_outside(true);
 	if (drop_control)
 		lkl_cpu_release_control();
 }
@@ -1363,6 +1403,9 @@ void lkl_cpu_put_blocked(void)
 	lkl_thread_set_current(NULL);
 
 	lkl_cpu_release(cpu, NULL, false);
+	/* A direct sleeper's wake only posts its semaphore: it is parked, not
+	 * queued, and takes a token itself. */
+	lkl_thread_set_outside(true);
 }
 
 int lkl_cpu_resume_detached(struct task_struct *p, int pinned_cpu)

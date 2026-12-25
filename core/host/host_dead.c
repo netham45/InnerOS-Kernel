@@ -30,8 +30,8 @@ static u32 nparked;
 #ifndef LKL_SMP
 static u32 linux_stopped;               /* the sole token holder unwound (see dead_wait_linux_quiet) */
 #endif
-static u32 nentry;                       /* non-kthread entry frames currently open (endpoint / ctl threads inside LKL) */
 static u32 draining;                     /* a lkl_host_entry_drain is waiting: every leaving entry wakes it */
+static u32 drain_gen;                    /* the word it sleeps on: moves with every entry that leaves while `draining` is set */
 
 int
 host_dead_init(void)
@@ -295,15 +295,35 @@ lkl_host_dead(lkl_u32 reason)
     __builtin_unreachable();
 }
 
+/* The non-kthread entry frames currently open (endpoint / ctl threads inside LKL) are counted per thread: every system call opens and closes one, and one count
+ * for all threads would bounce between the CPUs twice per call. */
 static void
-entry_left(int counted)
+entries_add(struct host_rec *r, void *sum)
 {
-    /* The drainer re-tests `nentry > keep` on every wake, so a leaving entry wakes it whatever the count falls to (waking only the last one out left a drain with
-     * keep > 0, the caller inside its own entry, asleep until its 100 ms timed slice every time another entry left).  draining is set before the drainer's first read. */
+    *(u32 *)sum += H_LOAD(&r->open_entries);
+}
+
+lkl_u32
+lkl_host_entries_open(void)
+{
+    u32 n = 0;
+
+    host_rec_for_each(entries_add, &n);
+    return n;
+}
+
+static void
+entry_left(struct host_rec *r, int counted)
+{
+    /* The drainer counts the open entries again on every wake, so a leaving entry wakes it whatever the count falls to (waking only the last one out left a drain
+     * with keep > 0, the caller inside its own entry, asleep until its 100 ms timed slice every time another entry left).  draining is set, and drain_gen read,
+     * before the drainer counts: either it counts this decrement, or this entry sees the flag and moves the word it is about to sleep on. */
     if (counted) {
-        (void)H_SUB(&nentry, 1);
-        if (H_LOAD(&draining))
-            host_wake_all(&nentry);
+        (void)H_SUB(&r->open_entries, 1);
+        if (H_LOAD(&draining)) {
+            H_ADD(&drain_gen, 1);
+            host_wake_all(&drain_gen);
+        }
     }
 }
 
@@ -326,7 +346,7 @@ lkl_host_entry_run(struct lkl_host_entry *e, void (*fn)(void *), void *arg)
      * teardown can wait for the last of them to leave LKL before it frees host objects (lkl_host_entry_drain). */
     counted = (H_LOAD(&r->flags) & HOST_REC_KTHREAD) == 0;
     if (counted)
-        H_ADD(&nentry, 1);
+        H_ADD(&r->open_entries, 1);
     e->prev = r->entry;
 #ifdef LKL_SMP
     scoped = counted && e->prev == NULL && r->endpoint_current == NULL;
@@ -352,7 +372,7 @@ lkl_host_entry_run(struct lkl_host_entry *e, void (*fn)(void *), void *arg)
         host_current_shadow_set(r, NULL);
     }
 #endif
-    entry_left(counted);
+    entry_left(r, counted);
     return val == 0 ? LKL_HOST_ENTRY_NORMAL : val;
 }
 
@@ -363,17 +383,17 @@ lkl_host_entry_drain(lkl_u32 keep, lkl_u32 timeout_ms)
 {
     struct lkl_mw_w mw = LKL_MW_W(LKL_MW_SITE("host.entry_drain"));
     lkl_u64 deadline;
-    lkl_u32 n;
+    lkl_u32 gen;
     int rc = 0;
 
     /* INIT/PREPARE can drain before the host imports (including the clock)
      * exist. No entry may be open while the host layer is cold. */
     if (host_cold())
-        return H_LOAD(&nentry) <= keep ? 0 : LKL_EBUSY;
+        return lkl_host_entries_open() <= keep ? 0 : LKL_EBUSY;
     deadline = lkl_core_host_ops.time() + (lkl_u64)timeout_ms * 1000000ull;
 
-    H_STORE(&draining, 1);                      /* before the first read of nentry: either this read sees a leaver's decrement or its entry_left sees the flag */
-    while ((n = H_LOAD(&nentry)) > keep) {
+    H_STORE(&draining, 1);                      /* before the first count: either it has a leaver's decrement or its entry_left sees the flag */
+    while (gen = H_LOAD(&drain_gen), lkl_host_entries_open() > keep) {
         lkl_u64 now = lkl_core_host_ops.time();
         lkl_u32 left = now < deadline ?
             (lkl_u32)((deadline - now + 999999ull) / 1000000ull) : 0;
@@ -382,15 +402,9 @@ lkl_host_entry_drain(lkl_u32 keep, lkl_u32 timeout_ms)
             rc = LKL_EBUSY;
             break;
         }
-        (void)lkl_mw_wait_ms_teardown(&mw, &nentry, n,
+        (void)lkl_mw_wait_ms_teardown(&mw, &drain_gen, gen,
                                       left < 100 ? left : 100);
     }
     H_STORE(&draining, 0);
     return rc;
-}
-
-lkl_u32
-lkl_host_entries_open(void)
-{
-    return H_LOAD(&nentry);
 }

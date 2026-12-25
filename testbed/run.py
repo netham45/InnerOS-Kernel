@@ -178,7 +178,7 @@ def harness(*argv, timeout=900):
     return r
 
 
-def vm_up():
+def vm_up(packages=True):
     harness('up', '--tier', '14', '--mem-mib', str(VM_MEM_MIB), '--smp', str(VM_SMP), '--forward', f'{GUEST_PORT}:22', '--timeout', '300')
     if vm('test -f /home/builder/lkl-inputs/rootfs.base.ext4 && test -x /usr/local/bin/meson', check=False).returncode:
         inputs = os.environ.get('TB_INPUTS')   # a folder with rootfs.base.ext4 and cidata.img, instead of the host's shared pinned ones
@@ -187,6 +187,8 @@ def vm_up():
             run(['rsync', '-aS', '-e', shlex.join(VM_SSH[:-1]), f'{inputs}/', 'root@127.0.0.1:/home/builder/lkl-inputs/'], timeout=900)
         else:
             harness('stage-inputs', '--timeout', '900')
+        if not packages:
+            return
         vm('env ASSUME_ALWAYS_YES=yes pkg install -y ca_root_nss meson ninja pkgconf python3 py312-pyyaml vulkan-headers '
            'vulkan-loader libdrm libepoxy libepoll-shim mesa-libs mesa-dri git gmake', timeout=1800)
 
@@ -402,16 +404,19 @@ def scenario(side, name, side_dir):
 
 # ---- evidence -------------------------------------------------------------------------------------------------------
 
-def jsonl(path):
+def jsonl_text(text):
     rows = []
-    if path.exists():
-        for line in path.read_text(errors='replace').splitlines():
-            if line.startswith('{'):
-                try:
-                    rows.append(json.loads(line))
-                except json.JSONDecodeError:
-                    pass
+    for line in text.splitlines():
+        if line.startswith('{'):
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
     return rows
+
+
+def jsonl(path):
+    return jsonl_text(path.read_text(errors='replace')) if path.exists() else []
 
 
 def guest_samples(path):
@@ -896,10 +901,13 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('side', choices=('old', 'new', 'evaluate', 'down', 'vm', 'guest'))
     p.add_argument('path', nargs='?', help='evaluate: the scenario evidence directory; vm/guest: the command')
-    p.add_argument('--scenario', action='append', choices=SCENARIOS, help='default: all')
+    p.add_argument('--scenario', action='append', choices=(*SCENARIOS, 'calls'), help='default: all; calls: testbed/calls.py, on its own')
     p.add_argument('--skip-build', action='store_true', help='reuse the blob and the VM build already staged for this side')
     p.add_argument('--ktrace-gpud', action='store_true', help="trace gpud's system calls; the run gets host/gpud-munmap.txt (unmaps and replies)")
     a = p.parse_args()
+    if a.scenario == ['calls']:
+        import calls
+        return calls.main()
     global KTRACE_GPUD
     KTRACE_GPUD = '1' if a.ktrace_gpud else ''
     if a.side == 'evaluate':

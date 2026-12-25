@@ -1,6 +1,7 @@
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/hash.h>
+#include <linux/unaligned.h>
 #include <linux/kasan.h>
 #include <linux/memblock.h>
 #include <linux/sched/stat.h>
@@ -84,10 +85,13 @@ struct lkl_cpu {
 	unsigned int handoff_barges;
 	/* no of times the current thread got the CPU */
 	unsigned int count;
+	/* Releasers between their owner clear and their last wake-up: they
+	 * hold off the teardown of the primitives, as cpu_shutdown_gate does. */
+	unsigned int releasing;
 	/* Native TD plus LKL_OWNER_SLOW; zero TD means unowned. */
 	unsigned long owner_word;
 	int owner_pid;
-	char owner_comm[16];
+	char owner_comm[16] __aligned(8);
 	unsigned long owner_work_func;
 	/*
 	 * Always-on lease accounting (see lkl_cpu_acct_hold_begin()): TSC of
@@ -130,9 +134,13 @@ static unsigned int cpu_max_waiters;
  * Keep host primitives alive while accessors run or sleep. Shutdown adds a
  * sentinel to the reference count to reject new acquirers; actual destruction
  * waits for pre-existing references (including grants and posts) to drain.
+ *
+ * Every CPU shares this count, so a call without contention doesn't touch it:
+ * an acquisition that takes a free token is covered by the ownership itself
+ * (claim, then look for the sentinel), a release by its token's `releasing`.
  */
 #define MAX_THREADS 1000000U
-static unsigned int cpu_shutdown_gate;
+static unsigned int cpu_shutdown_gate ____cacheline_aligned_in_smp;
 
 static unsigned int lkl_cpu_count __read_mostly = 1;
 
@@ -228,6 +236,10 @@ static int lkl_cpu_find(lkl_thread_t self)
 			if (owner && lkl_cpu_thread_equal(owner, self))
 				return nr;
 		}
+	} else if (lkl_thread_outside()) {
+		/* Every call from user code asks here first: without this it
+		 * reads the owner words all other CPUs keep writing. */
+		return -1;
 	}
 	/* Only the unusual handoff/unknown-slot path scans other CPUs. */
 	return lkl_cpu_scan_owner(self);

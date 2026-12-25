@@ -176,8 +176,21 @@ static inline void lkl_thread_set_current(struct thread_info *ti)
 	WRITE_ONCE(lkl_current_record()->ti, ti);
 }
 
+/* Written and read only by the thread itself. */
+static inline void lkl_thread_set_outside(bool outside)
+{
+	WRITE_ONCE(lkl_current_record()->outside, outside);
+}
+
+static inline bool lkl_thread_outside(void)
+{
+	struct lkl_td_rec *rec = lkl_current_record();
+
+	return rec && READ_ONCE(rec->outside);
+}
+
 void lkl_thread_token_enter(int cpu);
-void lkl_thread_token_leave(void);
+void lkl_thread_token_leave(bool charged);
 bool lkl_thread_schedule_allowed(struct task_struct *prev, unsigned long site);
 u64 lkl_thread_borrowed_schedule_refusals(void);
 int lkl_thread_borrowed_schedule_site(unsigned int cpu, unsigned int recent,

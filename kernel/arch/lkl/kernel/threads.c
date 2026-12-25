@@ -317,12 +317,16 @@ bool lkl_thread_enter_detached(struct task_struct *p)
 	return true;
 }
 
-void lkl_thread_token_leave(void)
+/* @charged: the caller has just charged the detached interval. */
+void lkl_thread_token_leave(bool charged)
 {
 	struct thread_info *ti = current_thread_info();
 
 	if (ti && lkl_thread_detached_task(ti->cpu) == ti->task) {
-		lkl_thread_clear_detached(ti->cpu);
+		if (charged)
+			WRITE_ONCE(switch_state[ti->cpu].detached, NULL);
+		else
+			lkl_thread_clear_detached(ti->cpu);
 		lkl_thread_set_current(NULL);
 		return;
 	}

@@ -1,6 +1,7 @@
 #include <linux/clocksource.h>
 #include <linux/clockchips.h>
 #include <linux/jiffies.h>
+#include <linux/hash.h>
 #include <linux/ktime.h>
 #include <linux/atomic.h>
 #include <linux/module.h>
@@ -312,7 +313,18 @@ late_initcall(host_clock_init);
 static struct lkl_cpu_acct_clock acct_clock = { .version = 1 };
 
 #ifdef CONFIG_LKL_SMP
-#define clock_count(field) __atomic_fetch_add(&acct_clock.field, 1, __ATOMIC_RELAXED)
+/*
+ * Each system call reads the clock several times: spread by the caller's
+ * stack, the only thing every caller has, so that threads on different CPUs
+ * don't write the same line.
+ */
+#define CLOCK_COUNT_BITS 5
+static struct {
+	u64 sched_clock_calls, clock_read_calls;
+} ____cacheline_aligned_in_smp clock_counts[1 << CLOCK_COUNT_BITS];
+#define clock_count(field) __atomic_fetch_add( \
+	&clock_counts[hash_long((unsigned long)__builtin_frame_address(0) >> 14, \
+				CLOCK_COUNT_BITS)].field, 1, __ATOMIC_RELAXED)
 #else
 #define clock_count(field) (acct_clock.field++)
 #endif
@@ -365,6 +377,12 @@ int lkl_cpu_acct_clock_snapshot(struct lkl_cpu_acct_clock *out)
 		return -EINVAL;
 	for (i = 0; i < sizeof(*out) / sizeof(u64); i++)
 		dst[i] = READ_ONCE(src[i]);
+#ifdef CONFIG_LKL_SMP
+	for (i = 0; i < ARRAY_SIZE(clock_counts); i++) {
+		out->sched_clock_calls += READ_ONCE(clock_counts[i].sched_clock_calls);
+		out->clock_read_calls += READ_ONCE(clock_counts[i].clock_read_calls);
+	}
+#endif
 	return 0;
 }
 

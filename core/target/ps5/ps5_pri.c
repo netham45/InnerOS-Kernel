@@ -291,10 +291,45 @@ static struct { unsigned long long lent, ended, better, refused, borrowed, runni
 #define PS5_PRI_SITE_ACQUIRED 6
 #define PS5_PRI_SITE_RELEASED 7         /* the token was just RELEASED (kernel lkl_cpu_release: every put and blocked put): the thread's own lend ends and its priority is the one its mapping gives it */
 static void ceiling_end(void *td, int leaked);
-static struct { unsigned long long sleeps, acquired, lent, ended, leaked, better, refused, borrowed, foreign, over, relent, leak_site[4]; } ce;
 /* Always on (two rdtsc per locked decision, nothing on the lock-free exits): TSC cycles of the thread-locked part of every acquire / sleep decision (`lock`: lock, read, lend or not, unlock) and of every lend's end (`end`:
  * lock, unlend, unlock), count / sum / max.  `ps5: pri ceiling cycles` prices the per-syscall lend churn (the lend and its end are one pair per syscall entry of a guest endpoint). */
-static struct { unsigned long long lock_n, lock_cyc, lock_max, end_n, end_cyc, end_max; } cec;
+/* All counters are per host CPU: every call into Linux adds to about ten of them, from every CPU at once, and lines they share would cost the calls more than the lend does. */
+static struct pri_counts {
+    struct { unsigned long long sleeps, acquired, lent, ended, leaked, better, refused, borrowed, foreign, over, relent, leak_site[4]; } ce;
+    struct { unsigned long long lock_n, lock_cyc, lock_max, end_n, end_cyc, end_max; } cec;
+    /* the unlend.  hit / queued: the cheap path kept the thread, with nothing / only equal or worse priorities queued for the CPU.  yield: releases (cheap or stock) that left the
+     * reschedule flag set.  gyield: guest sched_yield calls that gave the CPU away. */
+    struct { unsigned long long calls, hit, queued, plain, yield, gyield, fb_stopped, fb_state, fb_smt, fb_stats, fb_capped, fb_band, fb_locked, fb_better, fb_admit; } ucs;
+} __attribute__((aligned(64))) pri_counts[LKL_BOOT_MAX_CPUS];
+
+static int
+pri_curcpu(void)
+{
+    unsigned cpu;
+
+#ifdef PS5_PRI_HOST
+    return ps5_pri_curcpu_override != NULL ? ps5_pri_curcpu_override() : 0;
+#endif
+    __asm__ volatile("movl %%gs:(%1), %0" : "=r"(cpu) : "r"((unsigned long)ps5_fw(PS5_FW_KABI_OFFSET_PCPU_PC_CPUID)));
+    return (int)cpu;
+}
+#define PRI_COUNT(f) pri_counts[(unsigned)pri_curcpu() % LKL_BOOT_MAX_CPUS].f
+#define PRI_ADD(f, v) __atomic_fetch_add(&PRI_COUNT(f), (v), __ATOMIC_RELAXED)
+
+static unsigned long long
+pri_count_all(unsigned long off, int max)
+{
+    unsigned long long all = 0, v;
+    unsigned cpu;
+
+    for (cpu = 0; cpu < LKL_BOOT_MAX_CPUS; cpu++) {
+        v = __atomic_load_n((const unsigned long long *)((const char *)&pri_counts[cpu] + off), __ATOMIC_RELAXED);
+        all = max ? (v > all ? v : all) : all + v;
+    }
+    return all;
+}
+#define PRI_SUM(f) pri_count_all(__builtin_offsetof(struct pri_counts, f), 0)
+#define PRI_MAX(f) pri_count_all(__builtin_offsetof(struct pri_counts, f), 1)
 /* The first leaks, WHO they were (tid + comm + site): the next entry of a thread found its own lend still set.  Written by the leaking thread (slot claimed with an atomic add), printed by the stats snapshot. */
 #define CE_LEAKS 6
 static struct { int tid; unsigned char site, ok; char name[16]; } ce_leak[CE_LEAKS];
@@ -334,20 +369,20 @@ ceiling_sleep(int site)
                 return;
             relent = 1;
         } else {
-            __atomic_fetch_add(&ce.acquired, 1, __ATOMIC_RELAXED);
+            PRI_ADD(ce.acquired, 1);
         }
     } else {
-        __atomic_fetch_add(&ce.sleeps, 1, __ATOMIC_RELAXED);
+        PRI_ADD(ce.sleeps, 1);
         if (td == NULL)
             return;
         kt = vec_ktask_of(td);
         if (kt == NULL) {
-            __atomic_fetch_add(&ce.foreign, 1, __ATOMIC_RELAXED);
+            PRI_ADD(ce.foreign, 1);
             return;
         }
     }
 #else
-    __atomic_fetch_add(&ce.sleeps, 1, __ATOMIC_RELAXED);
+    PRI_ADD(ce.sleeps, 1);
     if (td == NULL)
         return;
 #endif
@@ -359,7 +394,7 @@ ceiling_sleep(int site)
     if (!relent)
 #endif
     if (*(const volatile unsigned short *)((const volatile char *)td + PS5_TD_PRIORITY) <= (unsigned short)LKL_PRI_CEILING) {
-        __atomic_fetch_add(&ce.better, 1, __ATOMIC_RELAXED);
+        PRI_ADD(ce.better, 1);
         return;
     }
 #endif
@@ -371,7 +406,7 @@ ceiling_sleep(int site)
 #endif
 #if defined(LKL_SMP) && LKL_PRI_RESCUE != 0
     if (rescue_slot(td) >= 0) {
-        __atomic_fetch_add(&ce.borrowed, 1, __ATOMIC_RELAXED);
+        PRI_ADD(ce.borrowed, 1);
         goto unlock;
     }
 #endif
@@ -380,17 +415,17 @@ ceiling_sleep(int site)
     if (relent) {
         if (__atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED) && !((unsigned)p.flag >> 31) && p.pri > (unsigned)LKL_PRI_CEILING) {
             sched_lend_fn(td, (unsigned)LKL_PRI_CEILING);            /* kt->pri_slept is already set: the one LEAVE / release still ends exactly one lend */
-            __atomic_fetch_add(&ce.relent, 1, __ATOMIC_RELAXED);
+            PRI_ADD(ce.relent, 1);
         }
         goto unlock;
     }
     if (__atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED)) {
-        __atomic_fetch_add(&ce.better, 1, __ATOMIC_RELAXED);
+        PRI_ADD(ce.better, 1);
         goto unlock;
     }
 #endif
     if ((unsigned)p.flag >> 31) {                           /* sched_lend_prio would cap it at 255: never over-boost */
-        __atomic_fetch_add(&ce.refused, 1, __ATOMIC_RELAXED);
+        PRI_ADD(ce.refused, 1);
 #ifdef LKL_SMP
         goto unlock;
 #else
@@ -398,7 +433,7 @@ ceiling_sleep(int site)
 #endif
     }
     if (p.pri <= (unsigned)LKL_PRI_CEILING) {               /* already as good (a kthread at 68, a thread the rescue lent): nothing to end later */
-        __atomic_fetch_add(&ce.better, 1, __ATOMIC_RELAXED);
+        PRI_ADD(ce.better, 1);
 #ifdef LKL_SMP
         goto unlock;
 #else
@@ -408,12 +443,12 @@ ceiling_sleep(int site)
     if (*(const volatile unsigned *)((const volatile unsigned char *)td + PS5_TD_FLAGS) & ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT)) {
         /* The kernel lends to it right now, but a priority worse than the ceiling (a 740 waiter on a kernel mutex it owns: sched_lend_prio gave it 740).  The kernel's lend ends when it releases that mutex and
          * the thread falls back to base (759 for nice 19) while it still holds the token, so this is NOT a reason to skip: the ceiling is strictly better and replaces it; the entry's end ends it. */
-        __atomic_fetch_add(&ce.over, 1, __ATOMIC_RELAXED);
+        PRI_ADD(ce.over, 1);
     }
 #ifndef LKL_SMP
     kt = vec_ktask_of(td);
     if (kt == NULL) {                                       /* not an endpoint thread: no LEAVE would ever end a lend */
-        __atomic_fetch_add(&ce.foreign, 1, __ATOMIC_RELAXED);
+        PRI_ADD(ce.foreign, 1);
         return;
     }
     ki->thread_lock_flags_(td, 0, "lkl", 0);
@@ -423,16 +458,16 @@ ceiling_sleep(int site)
     ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
 #endif
     __atomic_store_n(&kt->pri_slept, (unsigned)(site >= 1 && site <= 3 ? site : 0) | 4u, __ATOMIC_RELEASE);   /* bit 2 = lent; low bits = the sleep site (1 cpu.sem, 2 switch, 3 bind) */
-    __atomic_fetch_add(&ce.lent, 1, __ATOMIC_RELAXED);
+    PRI_ADD(ce.lent, 1);
 #ifdef LKL_SMP
 unlock:
     ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
     {
         const unsigned long long dt = (unsigned long long)__builtin_ia32_rdtsc() - t0;
 
-        __atomic_fetch_add(&cec.lock_n, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&cec.lock_cyc, dt, __ATOMIC_RELAXED);
-        max_cyc(&cec.lock_max, dt);
+        PRI_ADD(cec.lock_n, 1);
+        PRI_ADD(cec.lock_cyc, dt);
+        max_cyc(&PRI_COUNT(cec.lock_max), dt);
     }
 #endif
 }
@@ -473,23 +508,7 @@ static int (*sched_admit_fn)(void *td, int cpu, unsigned cpu_byte, int *flag);
 static unsigned char *runq_base;
 static const volatile unsigned long long *runq_lock;       /* the lock word of the global run queue mutex */
 static const volatile int *stats_flag;
-/* hit / queued: the cheap path kept the thread, with nothing / only equal or worse priorities queued for the CPU.  yield: releases (cheap or stock) that left the reschedule flag set.
- * gyield: guest sched_yield calls that gave the CPU away. */
-static struct { unsigned long long calls, hit, queued, plain, yield, gyield, fb_stopped, fb_state, fb_smt, fb_stats, fb_capped, fb_band, fb_locked, fb_better, fb_admit; } ucs;
 static void (*kern_yield_fn)(int prio);
-
-static int
-unlend_curcpu(void)
-{
-    unsigned cpu;
-
-#ifdef PS5_PRI_HOST
-    if (ps5_pri_curcpu_override != NULL)
-        return ps5_pri_curcpu_override();
-#endif
-    __asm__ volatile("movl %%gs:(%1), %0" : "=r"(cpu) : "r"((unsigned long)ps5_fw(PS5_FW_KABI_OFFSET_PCPU_PC_CPUID)));
-    return (int)cpu;
-}
 
 /* The word of the CPU's run queue bitmap (`blk`: its summary word) that holds priority `pri`: one bit per priority queued for that CPU. */
 static unsigned long long
@@ -503,6 +522,29 @@ static unsigned long long
 runq_bit(unsigned pri)
 {
     return 1ull << (pri & ((1u << ps5_fw(PS5_FW_PS5_CONST_RUNQ_BITS_SHIFT)) - 1u));
+}
+
+/* After the fence: every enqueue that had the run queue lock before it is in the bitmaps, or not when its holder is still at it.  The kernel's own tail would take the lock, so wait for the
+ * holder as it does, but without joining the queue for the lock: free, or in other hands (that enqueue started after our fence and sees the new priority), is enough.  The holder never waits
+ * for a thread lock (the kernel takes the two in our order).  0: the same holder for the whole wait. */
+#ifndef PS5_RQ_WAIT
+#define PS5_RQ_WAIT 32u
+#endif
+static int
+runq_settled(void)
+{
+    const unsigned long long owner = ~(unsigned long long)ps5_fw(PS5_FW_PS5_CONST_MTX_FLAGMASK);
+    const unsigned long long first = PS5_RQ_LOAD64(runq_lock) & owner;
+    unsigned n;
+
+    if (first == 0)
+        return 1;
+    for (n = 0; n < PS5_RQ_WAIT; n++) {
+        __builtin_ia32_pause();
+        if ((PS5_RQ_LOAD64(runq_lock) & owner) != first)
+            return 1;
+    }
+    return 0;
 }
 
 /* td is the current thread with its thread lock held.  Returns 1 when the unlend is done, 0 when nothing was changed and the caller must call sched_unlend_fn. */
@@ -522,25 +564,25 @@ unlend_cheap(void *td)
     }
     if (mode == 0 || sched_resched_fn == NULL || runq_base == NULL)
         return 0;
-    __atomic_fetch_add(&ucs.calls, 1, __ATOMIC_RELAXED);
+    PRI_ADD(ucs.calls, 1);
     if (sched_stopped_fn()) {
-        __atomic_fetch_add(&ucs.fb_stopped, 1, __ATOMIC_RELAXED);
+        PRI_ADD(ucs.fb_stopped, 1);
         return 0;
     }
     if (*(const volatile unsigned *)(t + PS5_TD_STATE) != ps5_fw(PS5_FW_HELPERS_THREAD_RUNNING_STATE)) {
-        __atomic_fetch_add(&ucs.fb_state, 1, __ATOMIC_RELAXED);
+        PRI_ADD(ucs.fb_state, 1);
         return 0;
     }
     if (t[ps5_fw(PS5_FW_PS5_OFF_TD_SMT_BYTE)] & ps5_fw(PS5_FW_PS5_CONST_TD_SMT_BIT)) {
-        __atomic_fetch_add(&ucs.fb_smt, 1, __ATOMIC_RELAXED);
+        PRI_ADD(ucs.fb_smt, 1);
         return 0;
     }
     if (*stats_flag != 0) {
-        __atomic_fetch_add(&ucs.fb_stats, 1, __ATOMIC_RELAXED);
+        PRI_ADD(ucs.fb_stats, 1);
         return 0;
     }
     if (*(const volatile int *)(t + PS5_TD_FLAG5A8) < 0) {          /* a capped thread: sched_unlend_prio clamps its priority */
-        __atomic_fetch_add(&ucs.fb_capped, 1, __ATOMIC_RELAXED);
+        PRI_ADD(ucs.fb_capped, 1);
         return 0;
     }
     /* sched_unlend_prio(td, NONE): the unlend target is td_user_pri in the timeshare band, td_base_pri otherwise */
@@ -549,7 +591,7 @@ unlend_cheap(void *td)
         base = *(const volatile unsigned short *)(t + PS5_TD_USER_PRI);
     np = base;
     if (np >= (unsigned short)PS5_PRI_UNLEND_NONE) {               /* the lend branch of sched_unlend_prio, never ours */
-        __atomic_fetch_add(&ucs.fb_band, 1, __ATOMIC_RELAXED);
+        PRI_ADD(ucs.fb_band, 1);
         return 0;
     }
     flags = *(const volatile unsigned *)(t + PS5_TD_FLAGS);
@@ -559,30 +601,30 @@ unlend_cheap(void *td)
     if (pri == np || pri > np) {                                    /* equal: nothing; numerically lower: a raise is the plain store */
         if (pri != np)
             *(volatile unsigned short *)(t + PS5_TD_PRIORITY) = np;
-        __atomic_fetch_add(&ucs.plain, 1, __ATOMIC_RELAXED);
+        PRI_ADD(ucs.plain, 1);
         return 1;
     }
     *(volatile unsigned short *)(t + PS5_TD_PRIORITY) = np;
     /* sched_resched(td) for the current thread: its stores, then its decision */
-    cpu = unlend_curcpu();
+    cpu = pri_curcpu();
     PS5_RQ_STORE8(runq_base + ps5_fw(PS5_FW_PS5_OFF_RUNQ_PENDING) + (unsigned)cpu, 0);
     PS5_RQ_STORE16(runq_base + ps5_fw(PS5_FW_PS5_OFF_RUNQ_CACHED_PRIO) + (unsigned long)cpu * ps5_fw(PS5_FW_PS5_SIZE_RUNQ_CACHED_STRIDE), np);
     PS5_RQ_FENCE();
     blk = runq_base + (unsigned long)cpu * ps5_fw(PS5_FW_PS5_SIZE_RUNQ_CPU_STRIDE);
-    if ((PS5_RQ_LOAD64(runq_lock) & ~(unsigned long long)ps5_fw(PS5_FW_PS5_CONST_MTX_FLAGMASK)) != 0) {    /* owned: an enqueue may be half done */
-        __atomic_fetch_add(&ucs.fb_locked, 1, __ATOMIC_RELAXED);
+    if (!runq_settled()) {                                          /* an enqueue may be half done */
+        PRI_ADD(ucs.fb_locked, 1);
         sched_resched_fn(td);
     } else if ((summary = PS5_RQ_LOAD64(blk)) != 0 &&
                ((summary & ((1ull << (np >> ps5_fw(PS5_FW_PS5_CONST_RUNQ_BITS_SHIFT))) - 1u)) != 0 || (runq_word(blk, np) & (runq_bit(np) - 1u)) != 0)) {
-        __atomic_fetch_add(&ucs.fb_better, 1, __ATOMIC_RELAXED);
+        PRI_ADD(ucs.fb_better, 1);
         sched_resched_fn(td);                                   /* something better is queued: the kernel preempts, if it may run here */
     } else if (!sched_admit_fn(td, cpu, t[ps5_fw(PS5_FW_PS5_OFF_TD_RUNQ_CPU)], &flag)) {
-        __atomic_fetch_add(&ucs.fb_admit, 1, __ATOMIC_RELAXED);
+        PRI_ADD(ucs.fb_admit, 1);
         sched_resched_fn(td);                                   /* the admission check says this CPU may not keep the thread: the tail switches away */
     } else {
         t[ps5_fw(PS5_FW_PS5_OFF_TD_SCHED_BITS)] = (unsigned char)((t[ps5_fw(PS5_FW_PS5_OFF_TD_SCHED_BITS)] & ps5_fw(PS5_FW_PS5_CONST_TD_SCHED_BITS_KEEP)) |
                                                                    ((flag != 0) << ps5_fw(PS5_FW_PS5_CONST_TD_SCHED_BITS_SHIFT)));
-        __atomic_fetch_add(summary != 0 ? &ucs.queued : &ucs.hit, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(summary != 0 ? &PRI_COUNT(ucs.queued) : &PRI_COUNT(ucs.hit), 1, __ATOMIC_RELAXED);
     }
     /* A FIFO thread (no slice) with an equal queued: the yield at the return to user mode is its only rotation. */
     if ((*(const volatile unsigned short *)(t + PS5_TD_PRI_CLASS) & (PS5_CLASS_RT_FIFO ^ PS5_CLASS_RT_RR)) != 0 && (runq_word(blk, np) & runq_bit(np)) != 0)
@@ -601,14 +643,14 @@ guest_yield(void *td)
 
     if (runq_base == NULL || kern_yield_fn == NULL)
         return;
-    blk = runq_base + (unsigned long)unlend_curcpu() * ps5_fw(PS5_FW_PS5_SIZE_RUNQ_CPU_STRIDE);
+    blk = runq_base + (unsigned long)pri_curcpu() * ps5_fw(PS5_FW_PS5_SIZE_RUNQ_CPU_STRIDE);
     summary = PS5_RQ_LOAD64(blk);
     if (summary == 0)
         return;
     pri = *(const volatile unsigned short *)((const volatile unsigned char *)td + PS5_TD_PRIORITY);
     if ((summary & ((1ull << (pri >> ps5_fw(PS5_FW_PS5_CONST_RUNQ_BITS_SHIFT))) - 1u)) == 0 && (runq_word(blk, pri) & ((runq_bit(pri) << 1) - 1u)) == 0)
         return;
-    __atomic_fetch_add(&ucs.gyield, 1, __ATOMIC_RELAXED);
+    PRI_ADD(ucs.gyield, 1);
     kern_yield_fn(PS5_PRI_UNCHANGED);                       /* mi_switch(SW_VOL): to the tail of its priority */
 }
 #include "ps5_rqprobe.inc"                      /* lkl_host_td_sched_read / lkl_host_rq_cpu_read for the stranded-endpoint watch (installed by ps5_pri_bind) */
@@ -640,26 +682,26 @@ ceiling_end(void *td, int leaked)
         /* The flag the release leaves (ours, the stock path's, or the clock's): the return to user mode switches the thread out on it.  The entry's last release decides (vec_handle counts it). */
         kt->pri_yield = (((const volatile unsigned char *)td)[ps5_fw(PS5_FW_PS5_OFF_TD_NR_BYTE)] & ps5_fw(PS5_FW_PS5_CONST_TD_NR_BIT)) != 0;
         if (kt->pri_yield)
-            __atomic_fetch_add(&ucs.yield, 1, __ATOMIC_RELAXED);
+            PRI_ADD(ucs.yield, 1);
         __atomic_store_n(&kt->pri_slept, 0u, __ATOMIC_RELEASE);
         ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
         {
             const unsigned long long dt = (unsigned long long)__builtin_ia32_rdtsc() - t0;
 
-            __atomic_fetch_add(&cec.end_n, 1, __ATOMIC_RELAXED);
-            __atomic_fetch_add(&cec.end_cyc, dt, __ATOMIC_RELAXED);
-            max_cyc(&cec.end_max, dt);
+            PRI_ADD(cec.end_n, 1);
+            PRI_ADD(cec.end_cyc, dt);
+            max_cyc(&PRI_COUNT(cec.end_max), dt);
         }
 #else
         sched_unlend_fn(td, (unsigned)PS5_PRI_UNLEND_NONE);
         ki->mtx_unlock_spin_flags_(td_lockword(td), 0, "lkl", 0);
         __atomic_store_n(&kt->pri_slept, 0u, __ATOMIC_RELEASE);
 #endif
-        __atomic_fetch_add(leaked ? &ce.leaked : &ce.ended, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(leaked ? &PRI_COUNT(ce.leaked) : &PRI_COUNT(ce.ended), 1, __ATOMIC_RELAXED);
         if (leaked) {
             unsigned long long slot = __atomic_fetch_add(&ce_leak_n, 1, __ATOMIC_RELAXED);
 
-            __atomic_fetch_add(&ce.leak_site[site], 1, __ATOMIC_RELAXED);
+            PRI_ADD(ce.leak_site[site], 1);
             if (slot < CE_LEAKS) {
                 const volatile char *nm = (const volatile char *)td + PS5_TD_NAME;
                 unsigned k;
@@ -689,22 +731,22 @@ ceiling_leaks_print(const char *tag)
 static void
 ceiling_cycles_print(const char *tag)
 {
-    const unsigned long long ln = __atomic_load_n(&cec.lock_n, __ATOMIC_RELAXED), en = __atomic_load_n(&cec.end_n, __ATOMIC_RELAXED);
+    const unsigned long long ln = PRI_SUM(cec.lock_n), en = PRI_SUM(cec.end_n);
 
-    lkl_printf("ps5: pri %sceiling cycles lock_n=%llu lock_avg=%llu lock_max=%llu end_n=%llu end_avg=%llu end_max=%llu\n", tag, LU(ln), LU(ln ? __atomic_load_n(&cec.lock_cyc, __ATOMIC_RELAXED) / ln : 0),
-               LU(__atomic_load_n(&cec.lock_max, __ATOMIC_RELAXED)), LU(en), LU(en ? __atomic_load_n(&cec.end_cyc, __ATOMIC_RELAXED) / en : 0), LU(__atomic_load_n(&cec.end_max, __ATOMIC_RELAXED)));
+    lkl_printf("ps5: pri %sceiling cycles lock_n=%llu lock_avg=%llu lock_max=%llu end_n=%llu end_avg=%llu end_max=%llu\n", tag, LU(ln), LU(ln ? PRI_SUM(cec.lock_cyc) / ln : 0),
+               LU(PRI_MAX(cec.lock_max)), LU(en), LU(en ? PRI_SUM(cec.end_cyc) / en : 0), LU(PRI_MAX(cec.end_max)));
 #ifdef LKL_SMP
     {
-        const unsigned long long queued = __atomic_load_n(&ucs.queued, __ATOMIC_RELAXED);
+        const unsigned long long queued = PRI_SUM(ucs.queued);
 
         lkl_printf("ps5: pri %sunlend mode=%u calls=%llu hit=%llu queued=%llu plain=%llu yield=%llu gyield=%llu\n", tag, __atomic_load_n(&unlend_mode, __ATOMIC_RELAXED),
-                   LU(__atomic_load_n(&ucs.calls, __ATOMIC_RELAXED)), LU(__atomic_load_n(&ucs.hit, __ATOMIC_RELAXED) + queued), LU(queued), LU(__atomic_load_n(&ucs.plain, __ATOMIC_RELAXED)),
-                   LU(__atomic_load_n(&ucs.yield, __ATOMIC_RELAXED)), LU(__atomic_load_n(&ucs.gyield, __ATOMIC_RELAXED)));
+                   LU(PRI_SUM(ucs.calls)), LU(PRI_SUM(ucs.hit) + queued), LU(queued), LU(PRI_SUM(ucs.plain)),
+                   LU(PRI_SUM(ucs.yield)), LU(PRI_SUM(ucs.gyield)));
     }
-    lkl_printf("ps5: pri %sunlend fallback stopped=%llu state=%llu smt=%llu stats=%llu capped=%llu band=%llu locked=%llu better=%llu admit=%llu\n", tag, LU(__atomic_load_n(&ucs.fb_stopped, __ATOMIC_RELAXED)),
-               LU(__atomic_load_n(&ucs.fb_state, __ATOMIC_RELAXED)), LU(__atomic_load_n(&ucs.fb_smt, __ATOMIC_RELAXED)), LU(__atomic_load_n(&ucs.fb_stats, __ATOMIC_RELAXED)),
-               LU(__atomic_load_n(&ucs.fb_capped, __ATOMIC_RELAXED)), LU(__atomic_load_n(&ucs.fb_band, __ATOMIC_RELAXED)), LU(__atomic_load_n(&ucs.fb_locked, __ATOMIC_RELAXED)),
-               LU(__atomic_load_n(&ucs.fb_better, __ATOMIC_RELAXED)), LU(__atomic_load_n(&ucs.fb_admit, __ATOMIC_RELAXED)));
+    lkl_printf("ps5: pri %sunlend fallback stopped=%llu state=%llu smt=%llu stats=%llu capped=%llu band=%llu locked=%llu better=%llu admit=%llu\n", tag, LU(PRI_SUM(ucs.fb_stopped)),
+               LU(PRI_SUM(ucs.fb_state)), LU(PRI_SUM(ucs.fb_smt)), LU(PRI_SUM(ucs.fb_stats)),
+               LU(PRI_SUM(ucs.fb_capped)), LU(PRI_SUM(ucs.fb_band)), LU(PRI_SUM(ucs.fb_locked)),
+               LU(PRI_SUM(ucs.fb_better)), LU(PRI_SUM(ucs.fb_admit)));
 #endif
 }
 #endif
@@ -1488,8 +1530,8 @@ ps5_pri_exit_dump(void)
                LU(hb.refused), LU(hb.borrowed), LU(hb.bounded));
 #endif
 #if LKL_PRI_CEILING != 0
-    lkl_printf("ps5: pri exit ceiling to=%d sleeps=%llu lent=%llu ended=%llu leaked=%llu leak_by_site=%llu/%llu/%llu/%llu\n", (int)LKL_PRI_CEILING, LU(ce.sleeps), LU(ce.lent), LU(ce.ended), LU(ce.leaked),
-               LU(ce.leak_site[0]), LU(ce.leak_site[1]), LU(ce.leak_site[2]), LU(ce.leak_site[3]));
+    lkl_printf("ps5: pri exit ceiling to=%d sleeps=%llu lent=%llu ended=%llu leaked=%llu leak_by_site=%llu/%llu/%llu/%llu\n", (int)LKL_PRI_CEILING, LU(PRI_SUM(ce.sleeps)), LU(PRI_SUM(ce.lent)), LU(PRI_SUM(ce.ended)), LU(PRI_SUM(ce.leaked)),
+               LU(PRI_SUM(ce.leak_site[0])), LU(PRI_SUM(ce.leak_site[1])), LU(PRI_SUM(ce.leak_site[2])), LU(PRI_SUM(ce.leak_site[3])));
     ceiling_leaks_print("exit ");
     ceiling_cycles_print("exit ");
 #endif
@@ -1523,9 +1565,9 @@ ps5_pri_dump(void)
                LU(rs.refused), LU(rs.borrowed), LU(rs.busy), LU(rs.stale));
 #endif
 #if LKL_PRI_CEILING != 0
-    lkl_printf("ps5: pri ceiling to=%d sleeps=%llu lent=%llu ended=%llu leaked=%llu better=%llu refused=%llu borrowed=%llu foreign=%llu leak_by_site=%llu/%llu/%llu/%llu\n", (int)LKL_PRI_CEILING, LU(ce.sleeps), LU(ce.lent), LU(ce.ended),
-               LU(ce.leaked), LU(ce.better), LU(ce.refused), LU(ce.borrowed), LU(ce.foreign), LU(ce.leak_site[0]), LU(ce.leak_site[1]), LU(ce.leak_site[2]), LU(ce.leak_site[3]));
-    lkl_printf("ps5: pri ceiling acquired=%llu over=%llu relent=%llu\n", LU(ce.acquired), LU(ce.over), LU(ce.relent));   /* acquisitions that lent (site 6); of the lends, `over` replaced a kernel lend worse than the ceiling, `relent` re-lent a holder whose lend the kernel had undone (not counted in lent/ended) */
+    lkl_printf("ps5: pri ceiling to=%d sleeps=%llu lent=%llu ended=%llu leaked=%llu better=%llu refused=%llu borrowed=%llu foreign=%llu leak_by_site=%llu/%llu/%llu/%llu\n", (int)LKL_PRI_CEILING, LU(PRI_SUM(ce.sleeps)), LU(PRI_SUM(ce.lent)), LU(PRI_SUM(ce.ended)),
+               LU(PRI_SUM(ce.leaked)), LU(PRI_SUM(ce.better)), LU(PRI_SUM(ce.refused)), LU(PRI_SUM(ce.borrowed)), LU(PRI_SUM(ce.foreign)), LU(PRI_SUM(ce.leak_site[0])), LU(PRI_SUM(ce.leak_site[1])), LU(PRI_SUM(ce.leak_site[2])), LU(PRI_SUM(ce.leak_site[3])));
+    lkl_printf("ps5: pri ceiling acquired=%llu over=%llu relent=%llu\n", LU(PRI_SUM(ce.acquired)), LU(PRI_SUM(ce.over)), LU(PRI_SUM(ce.relent)));   /* acquisitions that lent (site 6); of the lends, `over` replaced a kernel lend worse than the ceiling, `relent` re-lent a holder whose lend the kernel had undone (not counted in lent/ended) */
     ceiling_cycles_print("");
     ceiling_leaks_print("");
 #endif

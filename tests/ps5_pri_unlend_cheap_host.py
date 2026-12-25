@@ -25,12 +25,12 @@ def golden(tmp):
 
 
 def mutants(src):
-    lock = '    if ((PS5_RQ_LOAD64(runq_lock) & ~(unsigned long long)ps5_fw(PS5_FW_PS5_CONST_MTX_FLAGMASK)) != 0) {    /* owned: an enqueue may be half done */'
+    lock = '    if (!runq_settled()) {                                          /* an enqueue may be half done */'
     cached = '    PS5_RQ_STORE16(runq_base + ps5_fw(PS5_FW_PS5_OFF_RUNQ_CACHED_PRIO) + (unsigned long)cpu * ps5_fw(PS5_FW_PS5_SIZE_RUNQ_CACHED_STRIDE), np);\n'
     fifo = '    if ((*(const volatile unsigned short *)(t + PS5_TD_PRI_CLASS) & (PS5_CLASS_RT_FIFO ^ PS5_CLASS_RT_RR)) != 0 && (runq_word(blk, np) & runq_bit(np)) != 0)'
     nr = '        t[ps5_fw(PS5_FW_PS5_OFF_TD_NR_BYTE)] |= (unsigned char)ps5_fw(PS5_FW_PS5_CONST_TD_NR_BIT);\n    return 1;'
     # the decision from the lock check to the bitmap reads, and the same with the reads moved before the lock check
-    chain = src[src.index(lock):src.index('        __atomic_fetch_add(&ucs.fb_better')]
+    chain = src[src.index(lock):src.index('        PRI_ADD(ucs.fb_better')]
     early = ('    summary = PS5_RQ_LOAD64(blk);\n    const unsigned long long word = runq_word(blk, np);\n' +
              chain.replace('(summary = PS5_RQ_LOAD64(blk)) != 0 &&', 'summary != 0 &&').replace('(runq_word(blk, np) & (runq_bit(np) - 1u))', '(word & (runq_bit(np) - 1u))'))
     return [
@@ -49,8 +49,9 @@ def mutants(src):
         ('no fence', '    PS5_RQ_FENCE();\n', ''),
         ('priority stored after the fence', cached + '    PS5_RQ_FENCE();\n', '    PS5_RQ_FENCE();\n' + cached),
         ('run queue lock ignored', lock, '    if (0) {'),
+        ('the holder taken for gone', '    return 0;\n}\n\n/* td is the current thread with its thread lock held.', '    return 1;\n}\n\n/* td is the current thread with its thread lock held.'),
         ('bitmaps read before the lock word', chain, early),
-        ('lock held does not call the kernel tail', '        __atomic_fetch_add(&ucs.fb_locked, 1, __ATOMIC_RELAXED);\n        sched_resched_fn(td);', '        __atomic_fetch_add(&ucs.fb_locked, 1, __ATOMIC_RELAXED);'),
+        ('lock held does not call the kernel tail', '        PRI_ADD(ucs.fb_locked, 1);\n        sched_resched_fn(td);', '        PRI_ADD(ucs.fb_locked, 1);'),
         ('better groups ignored', '((summary & ((1ull << (np >> ps5_fw(PS5_FW_PS5_CONST_RUNQ_BITS_SHIFT))) - 1u)) != 0 ||', '(0 ||'),
         ('better priorities in the group ignored', '|| (runq_word(blk, np) & (runq_bit(np) - 1u)) != 0)) {', '|| 0)) {'),
         ('an equal priority counted as better', '(runq_word(blk, np) & (runq_bit(np) - 1u)) != 0)) {', '(runq_word(blk, np) & ((runq_bit(np) << 1) - 1u)) != 0)) {'),
@@ -66,8 +67,8 @@ def mutants(src):
         ('kill switch ignored', '    if (mode == 0 || sched_resched_fn == NULL || runq_base == NULL)', '    if (sched_resched_fn == NULL || runq_base == NULL)'),
         ('better fallback does not call the kernel tail', '        sched_resched_fn(td);                                   /* something better is queued', '        (void)td;                                               /* something better is queued'),
         ('admission fallback does not call the kernel tail', '        sched_resched_fn(td);                                   /* the admission check says', '        (void)td;                                               /* the admission check says'),
-        ('hit not counted', '        __atomic_fetch_add(summary != 0 ? &ucs.queued : &ucs.hit, 1, __ATOMIC_RELAXED);\n', ''),
-        ('plain not counted', '        __atomic_fetch_add(&ucs.plain, 1, __ATOMIC_RELAXED);\n', ''),
+        ('hit not counted', '        __atomic_fetch_add(summary != 0 ? &PRI_COUNT(ucs.queued) : &PRI_COUNT(ucs.hit), 1, __ATOMIC_RELAXED);\n', ''),
+        ('plain not counted', '        PRI_ADD(ucs.plain, 1);\n', ''),
         ('lend branch not refused', '    if (np >= (unsigned short)PS5_PRI_UNLEND_NONE) {', '    if (0) {'),
     ]
 

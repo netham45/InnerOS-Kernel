@@ -110,43 +110,43 @@ int main(void)
     reset();
     g_cur = a;
     lkl_core_host_ops.sleep_pri(PS5_PRI_SITE_ACQUIRED);
-    CHECK(strcmp(order, "LlU") == 0 && pri_of(a) == 680 && ce.lent == 1 && ce.acquired == 1);
-    CHECK(cec.lock_n == 1);
+    CHECK(strcmp(order, "LlU") == 0 && pri_of(a) == 680 && PRI_SUM(ce.lent) == 1 && PRI_SUM(ce.acquired) == 1);
+    CHECK(PRI_SUM(cec.lock_n) == 1);
 
     /* a re-acquire inside the same hold: no lock, no second lend */
     reset();
     lkl_core_host_ops.sleep_pri(PS5_PRI_SITE_ACQUIRED);
-    CHECK(order[0] == 0 && ce.lent == 1 && cec.lock_n == 1);
+    CHECK(order[0] == 0 && PRI_SUM(ce.lent) == 1 && PRI_SUM(cec.lock_n) == 1);
 
     /* the release ends the lend under the lock, once */
     reset();
     lkl_core_host_ops.sleep_pri(PS5_PRI_SITE_RELEASED);
-    CHECK(strcmp(order, "LnU") == 0 && pri_of(a) == 740 && ce.ended == 1 && cec.end_n == 1);
+    CHECK(strcmp(order, "LnU") == 0 && pri_of(a) == 740 && PRI_SUM(ce.ended) == 1 && PRI_SUM(cec.end_n) == 1);
     reset();
     lkl_core_host_ops.sleep_pri(PS5_PRI_SITE_RELEASED);                     /* a release with nothing lent: no lock */
-    CHECK(order[0] == 0 && cec.end_n == 1);
+    CHECK(order[0] == 0 && PRI_SUM(cec.end_n) == 1);
 
     /* an endpoint already at the ceiling: no lock, no lend, nothing to end, counted better */
     reset();
     g_cur = b;
     lkl_core_host_ops.sleep_pri(PS5_PRI_SITE_ACQUIRED);
     lkl_core_host_ops.sleep_pri(1);                                         /* a sleep site too */
-    CHECK(order[0] == 0 && ce.lent == 1 && ce.better == 2 && cec.lock_n == 1);
+    CHECK(order[0] == 0 && PRI_SUM(ce.lent) == 1 && PRI_SUM(ce.better) == 2 && PRI_SUM(cec.lock_n) == 1);
     lkl_core_host_ops.sleep_pri(PS5_PRI_SITE_RELEASED);
-    CHECK(order[0] == 0 && cec.end_n == 1 && pri_of(b) == 680);
+    CHECK(order[0] == 0 && PRI_SUM(cec.end_n) == 1 && pri_of(b) == 680);
     *(unsigned short *)(b->b + PS5_TD_PRIORITY) = 100;                      /* better than the ceiling */
     lkl_core_host_ops.sleep_pri(PS5_PRI_SITE_ACQUIRED);
-    CHECK(order[0] == 0 && ce.lent == 1 && ce.better == 3 && pri_of(b) == 100);
+    CHECK(order[0] == 0 && PRI_SUM(ce.lent) == 1 && PRI_SUM(ce.better) == 3 && pri_of(b) == 100);
 
     /* a thread that is not an endpoint: no lock (the acquisition path returns before any decision) */
     reset();
     g_cur = k;
     lkl_core_host_ops.sleep_pri(PS5_PRI_SITE_ACQUIRED);
     lkl_core_host_ops.sleep_pri(PS5_PRI_SITE_RELEASED);
-    CHECK(order[0] == 0 && cec.lock_n == 1 && cec.end_n == 1);
+    CHECK(order[0] == 0 && PRI_SUM(cec.lock_n) == 1 && PRI_SUM(cec.end_n) == 1);
 
     /* the cycle counters: counts match the locked decisions / ends exactly, sums only grow, the line is printed */
-    CHECK(cec.lock_max <= cec.lock_cyc && cec.end_max <= cec.end_cyc);
+    CHECK(PRI_SUM(cec.lock_max) <= PRI_SUM(cec.lock_cyc) && PRI_SUM(cec.end_max) <= PRI_SUM(cec.end_cyc));
     ring[0] = 0;
     ps5_pri_dump();
     CHECK(strstr(ring, "ps5: pri ceiling cycles lock_n=1 lock_avg=") != NULL && strstr(ring, " end_n=1 end_avg=") != NULL);

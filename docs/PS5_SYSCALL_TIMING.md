@@ -320,4 +320,18 @@ Each can be turned off without a rebuild (guest command line, i.e. the recipe's 
 | **one lend per acquisition** | `lkl_cpu_enter` skips its second `sleep_pri(6)` when the same get made the lend before its attempt and never slept (the host op's thread lookup and priority test, ~100 cycles) | `lkl_lend_once=0` | `ps5: sysprof bind ... beg=` / `pre=` |
 
 VM check (kvmhost slot 4, SMP guest, 4 vCPUs, `scripts/core-vmastorm.py` gate `vs-knobs`, `fixtures/vma_fault_storm.c sys`: 8 threads of getpgid / times / getrusage / sched_yield, 6 s runs, knob off / on / off / on, `artifacts/vmastorm-14-4d.jsonl`): the whole suite (the fault storm matrix, the 24 s soak, the knobs) qualified with the new park and lend code on, no kernel splat, the knobs flip.  Throughput: `lkl_park_fast` off 2.05 / 2.09 M ops/s, on 2.10 / 2.06 M; `lkl_lend_once` off 2.10 / 2.13 M, on 2.13 / 2.22 M (the VM has no `sleep_pri` host op, so `lkl_lend_once` can only be a no-op there).  **No measurable difference in the VM**: its syscalls do not pay the console's per-entry costs; this run proves the code is correct and switchable, not that it is faster.  The console verdict is the sysprof split above.
-Looked at and NOT done: the lifetime gate `cpu_shutdown_gate` (four contended atomic RMWs per syscall: add / sub in `__cpu_try_get_lock` / `__cpu_try_get_unlock`, add / sub in `lkl_cpu_release`) shares one cache line between all endpoints.  Sharding it needs a Dekker-ordered close (per-thread counters, a `closing` flag, the shutdown waiting for the sum to drain) at ~15 sites, including HALT; that is not something to ship blind.  The sysprof `get=` / `put=` split of the first pf118 console log says whether it matters (`get=` minus the lend cost, `put=` minus park).
+
+### 13.3 A call without contention writes no line another CPU writes
+
+Before, every call wrote about a dozen cache lines shared by all CPUs, and each such write waits for the line to come from the CPU that wrote it last.  Who may run when is unchanged.
+
+| line | now |
+|---|---|
+| the lifetime gate `cpu_shutdown_gate` (four atomic writes per call) | taking a free token does not touch it: owning a token already holds off the teardown.  A release marks its own `cpu->releasing` before it clears the owner, and the teardown waits for owners first, then releasers (`lkl_cpu_any_active`).  Only the paths that may sleep still count in the gate |
+| the owner words of all CPUs, read to find "my token" | a thread that left Linux says so (`lkl_td_rec.outside`), and the next entry asks nobody |
+| `nentry` of the core's entry frames | counted in the thread's own record; the drain adds the records up |
+| the counters of the lease-free table, `syscalls`, the clock read counters, the priority policy's cycle counters | one set per CPU, added up by the reader |
+| firmware facts (`ps5_fw()`) | a load in place of a call that looks up the kind first; one release reads about thirty |
+| the scheduler's run queue lock at a release | see "A held run queue lock" in PS5_UNLEND_CHEAP.md |
+
+`testbed/run.py --scenario calls` (GitHub's KVM, 4 CPUs, both cores in the same VM): `getppid` p50 1,272 -> 1,132 ns from one thread and 1,998 -> 1,685 ns with one thread on every CPU; `lease_fairness` with 16 threads made 21.2 M calls instead of 18.1 M in the same time.  The VM has no priority lend, so the last two rows of the table are not in these numbers; on the console they are UNPROVEN (`ps5: pri ceiling cycles end_avg=`, `ps5: pri unlend ... locked=`).

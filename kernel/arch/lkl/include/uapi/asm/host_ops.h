@@ -623,6 +623,9 @@ struct lkl_host_operations {
 struct thread_info;
 struct lkl_td_rec {
 	struct thread_info *ti;
+	/* The thread gave its CPU token back to run user code: no scheduler
+	 * hand-off can name it until it takes one itself. */
+	unsigned int outside;
 #if defined(LKL_CURRENT_DIAG) && LKL_CURRENT_DIAG
 	unsigned int lookups;
 #endif
