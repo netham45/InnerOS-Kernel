@@ -18,8 +18,8 @@
  * Freeing: the device answers UNREF of guest-page storage at once; the pages stay the device's until their id comes back in LKL_PROOFS (the GPU can no longer
  * reach them).  An uncertain create (ERR_UNSPEC, no answer) is kept the same way.  Until then the id stays reserved and the bytes stay charged.
  *
- * Limits (virtgpu_gtt_policy.h): the GPU total is the movable zone the core sized (programs keep the rest).  A reserve covers virgl contexts (with the
- * desktop's ready blocks and screen pieces) and the device's pool chunks; the game heap is the rest, fixed at probe.  Over the limit is ENOMEM, after a
+ * Limits (virtgpu_gtt_policy.h): the GPU total is the movable zone the core sized (programs keep the rest), shared by games, virgl contexts (with the desktop's
+ * ready blocks and screen pieces) and the device's pool chunks; 512 MiB stay free for the last two.  Over the limit is ENOMEM, after a
  * bounded wait only when memory freed moments ago would make it fit.  A GPU allocation never invokes the OOM killer, and the OOM killer waits briefly for a
  * killed process's GPU pages before it picks another victim.  The allocating process's memory cgroup is charged a buffer's bytes until they are free.
  */
@@ -943,7 +943,7 @@ static void vgtt_refill_work(struct work_struct *work)
 
 	/* near its limit a game takes the stock's last blocks, and none are put aside for it again */
 	spin_lock(&vgtt.lock);
-	want[1] = vgtt.led.game_heap >= vgtt.led.used[VGTT_GAME] + VGTT_GAME_STOCK_ROOM;
+	want[1] = vgtt_ledger_fits(&vgtt.led, VGTT_GAME, VGTT_GAME_STOCK_ROOM);
 	spin_unlock(&vgtt.lock);
 	for (stock = 0; stock < 2 && !failed; stock++)
 		while (want[stock] && READ_ONCE(vgtt.running) && READ_ONCE(vgtt.nready[stock]) < VGTT_READY_BLOCKS && done < VGTT_REFILL_BATCH) {

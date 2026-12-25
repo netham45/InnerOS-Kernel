@@ -10,9 +10,9 @@ For guest RAM `T`:
 
 - the floor kept for programs and the kernel's own memory is `min(2560 MiB, T/2)`;
 - `gpu_total = T - floor`, at most `T - 1 GiB`.  BOOT puts exactly that into a movable zone (`movablecore=` on the guest command line, `core/entry/boot.c`, the only place it is computed); the guest driver takes the zone's managed size as its GPU total.  GPU pages come from that zone, so whole 2 MiB blocks can still be made after hours of use;
-- the desktop and driver reserve is 2,592 MiB (1,600 MiB desktop GL + 992 MiB game driver internals: the server's pool chunks), or `gpu_total / 2` when `gpu_total` is less than twice that;
-- `game_heap = gpu_total - reserve`: the most one game may allocate;
-- the desktop's GL video memory is `reserve x 1600 / 2592` (1,600 MiB on the console; 903 MiB with the test bed's 5,488 MiB guest: `gpu_total` 2,928, reserve 1,464, `game_heap` 1,464).
+- games, desktop GL and the server's pool chunks share `gpu_total`. `kept` is 512 MiB, or `gpu_total / 8` if that is less: the desktop and the pool chunks may go `kept` beyond `gpu_total`, into the programs' share, so a game that holds all it may never stops them;
+- `game_heap = gpu_total - 2 x kept`: what a game is told, and the most one game may allocate (6,873 MiB on the console, whose zone is 7,897 MiB). It gets less when the desktop and the driver hold more than `2 x kept`; the allocation that does not fit any more is refused;
+- the desktop's GL video memory is `gpu_total / 3`, at most 1,600 MiB.
 
 The guest sends `game_heap` and the desktop's GL video memory size with `LKL_SET_LIMITS`; the server advertises them to its drivers.
 

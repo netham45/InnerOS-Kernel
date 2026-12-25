@@ -9,40 +9,39 @@
  */
 
 /*
- * What virgl contexts and the device's pool chunks are guaranteed (user decision): desktop GL measured peak 1569 MiB, kept at 1600 with its ready blocks and
- * screen pieces, plus the game's driver internals (pool chunks: gpud's game driver objects, 479 MiB measured, and the 416 MiB its host heap gave up), kept at 992.
+ * What is always kept free for virgl contexts and the device's pool chunks while a game holds all it may.  The rest of the GPU total goes to whoever asks: desktop
+ * GL measured a peak of 1569 MiB, the game's driver internals (pool chunks) 479 MiB.
  */
-#define VGTT_DESKTOP_GL		(1600ULL << 20)
-#define VGTT_RESERVE		(VGTT_DESKTOP_GL + (992ULL << 20))
+#define VGTT_KEPT		(512ULL << 20)
+#define VGTT_DESKTOP_GL		(1600ULL << 20)	/* the video memory OpenGL is told */
 #define VGTT_MAX_PIECES		24576
 #define VGTT_DESKTOP_PIECES	2048		/* of those, kept for virgl contexts and pool chunks */
 #define VGTT_ENTRY_MAX		(1ULL << 30)	/* the longest run one mem entry carries */
 
 enum vgtt_class {
-	VGTT_GAME,	/* Venus device memory: inside the game heap */
-	VGTT_DESKTOP,	/* virgl contexts and Venus rings / reply memory: inside the reserve, beyond it whatever of the GPU total is free */
-	VGTT_POOL,	/* the device's pool chunks: the same */
+	VGTT_GAME,	/* Venus device memory */
+	VGTT_DESKTOP,	/* virgl contexts and Venus rings / reply memory */
+	VGTT_POOL,	/* the device's pool chunks */
 	VGTT_CLASSES
 };
 
 /*
- * The GPU total is the movable zone the core sized (programs keep min(2560 MiB, T/2)).  The reserve is VGTT_RESERVE, or half the GPU total on a guest too
- * small for it (the game keeps the other half); OpenGL is told the desktop's share of it.  The game heap is the GPU total less the reserve, fixed at probe.  Venus
- * memory stays inside the game heap and never takes the unused part of the reserve (max(0, reserve - virgl - pool)); virgl contexts and pool chunks may use
- * whatever of the total is free.
+ * The GPU total is the movable zone the core sized (programs keep min(2560 MiB, T/2)).  Everyone allocates from it as long as there is room.  Desktop and driver
+ * may go @kept beyond it, into the programs' share (GPU blocks then come from the normal zone), so a full game never stops them.  A game is told, and may have, the
+ * total less twice @kept: what the desktop and the driver hold when a game starts, and what they may still need.  A small guest keeps an eighth.
  */
 struct vgtt_ledger {
-	u64 gpu_total, reserve, game_heap, gl_vram;
+	u64 gpu_total, kept, game_heap, gl_vram;
 	u64 used[VGTT_CLASSES];
 	u32 pieces;
 };
 
 static inline void vgtt_ledger_init(struct vgtt_ledger *l, u64 gpu_total)
 {
-	u64 reserve = gpu_total / 2 < VGTT_RESERVE ? gpu_total / 2 : VGTT_RESERVE;
+	u64 kept = gpu_total / 8 < VGTT_KEPT ? gpu_total / 8 : VGTT_KEPT;
 
-	*l = (struct vgtt_ledger){ .gpu_total = gpu_total, .reserve = reserve, .game_heap = gpu_total - reserve,
-				   .gl_vram = ((reserve >> 20) * (VGTT_DESKTOP_GL >> 20) / (VGTT_RESERVE >> 20)) << 20 };
+	*l = (struct vgtt_ledger){ .gpu_total = gpu_total, .kept = kept, .game_heap = gpu_total - 2 * kept,
+				   .gl_vram = gpu_total / 3 < VGTT_DESKTOP_GL ? gpu_total / 3 : VGTT_DESKTOP_GL };
 }
 
 /* Would @bytes more of class @cls fit if @less[class] bytes were given back first (NULL: as things are)? */
@@ -52,13 +51,8 @@ static inline bool vgtt_ledger_fits_less(const struct vgtt_ledger *l, enum vgtt_
 	u64 rest = l->used[VGTT_DESKTOP] + l->used[VGTT_POOL] - (less ? less[VGTT_DESKTOP] + less[VGTT_POOL] : 0);
 
 	if (cls == VGTT_GAME)
-		game += bytes;
-	else
-		rest += bytes;
-	if (game + rest > l->gpu_total)
-		return false;
-	/* game <= game_heap = total - reserve, with game + rest <= total, is game + max(rest, reserve) <= total: the unused reserve stays withheld */
-	return cls != VGTT_GAME || game <= l->game_heap;
+		return game + bytes <= l->game_heap && game + rest + bytes <= l->gpu_total;
+	return game + rest + bytes <= l->gpu_total + l->kept;
 }
 
 static inline bool vgtt_ledger_fits(const struct vgtt_ledger *l, enum vgtt_class cls, u64 bytes)
