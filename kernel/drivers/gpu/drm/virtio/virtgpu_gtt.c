@@ -62,8 +62,7 @@ static_assert(VGTT_BUDDY_UNITS == VGTT_BLOCK / VGTT_UNIT);
 #define VGTT_REFILL_BATCH	8				/* blocks per refill run */
 #define VGTT_GAME_STOCK_ROOM	(128ULL << 20)			/* the games' stock is not refilled while games may take less than this */
 #define VGTT_OOM_HOLD		(5 * HZ)			/* the OOM killer waits this long for a killed process's GPU pages */
-#define VGTT_BLOCK_PATIENCE	(2 * HZ)			/* a buffer makes room for its blocks while it got one within this long ... */
-#define VGTT_BLOCK_DEADLINE	(15 * HZ)			/* ... and for this long in all; then it takes only what is free */
+#define VGTT_BLOCK_DEADLINE	(15 * HZ)			/* a buffer makes room for its blocks this long; then it takes only what is free */
 #define VGTT_SHORT_HOLD		(2 * HZ)			/* games' buffers larger than what was found then wait for no blocks for this long, or until GPU memory is freed */
 #define VGTT_PENDING_YOUNG	(3 * HZ)			/* a freed buffer is "about to come back" this long */
 #define VGTT_RETURN_WAIT	(HZ / 10)			/* ... and nothing is swapped out for a game while some of it did within this long */
@@ -87,7 +86,7 @@ struct vgtt_owner {
 	struct hlist_node node;
 	struct pid *pid;	/* the allocating process (thread group) */
 	unsigned long pages;
-	unsigned long told;	/* the most pages it could have had when Vulkan started in it, its driver's included; 0: it did not */
+	unsigned long told;	/* the most pages it could have had when Vulkan started in it, its driver's included, or since */
 	unsigned int refs;
 	unsigned long oom_since;	/* jiffies when the OOM killer first waited for it (0: never) */
 };
@@ -109,7 +108,6 @@ struct virtio_gpu_gtt {
 	bool cpu_view;		/* the pages are also the object's shmem pages (Venus blob) */
 	bool pended;		/* waiting for its id in LKL_PROOFS */
 	bool refused;		/* the device answered that it did not map the pages (a create with a ticket): they need no proof */
-	bool told;		/* its program was told that it can have it (vgtt_owner_add) */
 	struct vgtt_owner *owner;
 	struct obj_cgroup *objcg;	/* the memory cgroup charged its bytes until they are free (NULL: none) */
 	u32 npieces;		/* mem entries: physically adjacent blocks merged */
@@ -134,23 +132,15 @@ struct vgtt_size {
 };
 
 /*
- * How long a buffer may reclaim for its blocks: while it got one within VGTT_BLOCK_PATIENCE, at most VGTT_BLOCK_DEADLINE in all.  One its program was told it can have
- * may take all of that: a game that waits for a slow disk goes on, one that is refused ends.
+ * How long a buffer that was granted may make room for its blocks: a game that waits for a slow disk goes on, one that is refused ends.
  */
 struct vgtt_clock {
-	unsigned long start, last;
-	bool told;			/* vgtt_idle's */
+	unsigned long start;
 };
-
-static void vgtt_clock_start(struct vgtt_clock *c, bool told)
-{
-	c->start = c->last = jiffies;
-	c->told = told;
-}
 
 static bool vgtt_clock_patient(const struct vgtt_clock *c)
 {
-	return (c->told || time_before(jiffies, c->last + VGTT_BLOCK_PATIENCE)) && time_before(jiffies, c->start + VGTT_BLOCK_DEADLINE);
+	return time_before(jiffies, c->start + VGTT_BLOCK_DEADLINE);
 }
 
 struct vgtt_resp_size {
@@ -279,17 +269,25 @@ static void vgtt_owner_tell(struct vgtt_owner *o, unsigned long pages)
 	spin_unlock(&vgtt_owner_lock);
 }
 
+/* @pages more for the process, from the moment they are granted; vgtt_owner_put takes them off again. */
+static void vgtt_owner_add(struct vgtt_owner *o, unsigned long pages)
+{
+	spin_lock(&vgtt_owner_lock);
+	o->pages += pages;
+	spin_unlock(&vgtt_owner_lock);
+}
+
 /*
- * @pages more for the process, from the moment it asks for them; vgtt_owner_put takes them off again.  True: it was told that it can have them.  A program believes
- * what it was told when it started and fails when it gets less: up to that others that grew since have to give way.
+ * May a program have @asked more pages although others use the memory?  Up to what it was told when it started, or could have had at any
+ * moment since, @room now: it believes that and mostly ends when it gets less, so others that grew since have to give way.
  */
-static bool vgtt_owner_add(struct vgtt_owner *o, unsigned long pages)
+static bool vgtt_owner_told(struct vgtt_owner *o, unsigned long asked, unsigned long room)
 {
 	bool told;
 
 	spin_lock(&vgtt_owner_lock);
-	o->pages += pages;
-	told = o->pages <= o->told;
+	o->told = max(o->told, o->pages + room);
+	told = o->pages + asked <= o->told;
 	spin_unlock(&vgtt_owner_lock);
 	return told;
 }
@@ -416,21 +414,27 @@ static void vgtt_came_short(u64 found)
 
 /*
  * Promise @bytes to a buffer of @cls out of what Linux has or can free: at once, or, when memory freed moments ago would make it fit, after a bounded wait for it.
- * ENOMEM when there is not enough.  @told: vgtt_idle's.  The promise ends as its pages are taken (vgtt_blk_add).
+ * ENOMEM when there is not enough: for a game what nobody used lately and what its program was told (@owner), for all others whatever can be swapped out.  The promise
+ * ends as its pages are taken (vgtt_blk_add).
  */
-static int vgtt_charge(enum vgtt_class cls, u64 bytes, bool told)
+static int vgtt_charge(enum vgtt_class cls, u64 bytes, struct vgtt_owner *owner)
 {
 	unsigned long deadline = jiffies + VGTT_PENDING_WAIT;
 
 	for (;;) {
 		u64 seq, available;
-		bool helps;
+		bool helps, told;
 		long left;
 
 		spin_lock(&vgtt.lock);
-		available = vgtt_available(cls, told);
+		available = vgtt_available(cls, cls != VGTT_GAME);
+		told = cls != VGTT_GAME || vgtt_owner_told(owner, bytes >> PAGE_SHIFT, vgtt_ledger_room(&vgtt.led, available) >> PAGE_SHIFT);
+		if (cls == VGTT_GAME && told)
+			available = vgtt_available(cls, true);
 		if (vgtt_ledger_fits(&vgtt.led, cls, bytes, available)) {
 			vgtt.led.promised += bytes;
+			if (owner)
+				vgtt_owner_add(owner, bytes >> PAGE_SHIFT);	/* before the next request of the same program is looked at */
 			spin_unlock(&vgtt.lock);
 			return 0;
 		}
@@ -659,7 +663,7 @@ static struct page *vgtt_block_get(enum vgtt_class cls, bool zero, struct vgtt_c
 		if (page)
 			break;
 		if (!freed) {			/* other threads are at the same pages, or they are still being written out */
-			if (vgtt_idle(cls, clock->told) < VGTT_BLOCK)
+			if (vgtt_idle(cls, true) < VGTT_BLOCK)
 				return NULL;
 			lru_add_drain_all();	/* a page a CPU has yet to put on the lists does not move */
 			schedule_timeout_killable(msecs_to_jiffies(10));
@@ -668,7 +672,6 @@ static struct page *vgtt_block_get(enum vgtt_class cls, bool zero, struct vgtt_c
 	if (zero)
 		vgtt_clear(page_to_pfn(page), VGTT_BLOCK_PAGES);
 cleared:
-	clock->last = jiffies;
 	return page;
 }
 
@@ -792,9 +795,8 @@ static void vgtt_blk_add(struct virtio_gpu_gtt *g, unsigned long pfn, unsigned l
  */
 static int vgtt_alloc_scattered(struct virtio_gpu_gtt *g)
 {
-	struct vgtt_clock clock;
+	struct vgtt_clock clock = { .start = jiffies };
 
-	vgtt_clock_start(&clock, g->told);
 	if (g->cls == VGTT_GAME && vgtt_short_of(g->bytes))
 		clock.start -= VGTT_BLOCK_DEADLINE;
 	while (g->bytes - g->filled >= VGTT_BLOCK) {
@@ -875,20 +877,19 @@ static int vgtt_begin(u64 bytes, enum vgtt_class cls, struct virtio_gpu_gtt **ou
 	struct obj_cgroup *objcg = NULL;
 	struct vgtt_owner *owner = NULL;
 	struct virtio_gpu_gtt *g;
-	bool told = false;
 	int ret;
 
 	if (cls != VGTT_POOL) {
 		owner = vgtt_owner_get();
 		if (!owner)
 			return -ENOMEM;
-		told = vgtt_owner_add(owner, bytes >> PAGE_SHIFT);
-		if (cls != VGTT_GAME)
-			told = cls == VGTT_WINDOWS;
 	}
-	ret = vgtt_charge(cls, bytes, told);
-	if (ret)
-		goto err_owner;
+	ret = vgtt_charge(cls, bytes, owner);
+	if (ret) {
+		if (owner)
+			vgtt_owner_put(owner, 0);
+		return ret;
+	}
 	if (owner) {
 		objcg = get_obj_cgroup_from_current();
 		if (objcg && vgtt_memcg_charge(objcg, bytes)) {
@@ -902,7 +903,6 @@ static int vgtt_begin(u64 bytes, enum vgtt_class cls, struct virtio_gpu_gtt **ou
 		goto err_memcg;
 	g->bytes = bytes;
 	g->cls = cls;
-	g->told = told;
 	g->owner = owner;
 	g->objcg = objcg;
 	INIT_LIST_HEAD(&g->pend);
@@ -916,11 +916,9 @@ err_memcg:
 	}
 err_uncharge:
 	vgtt_uncharge(bytes, 0);
-	ret = -ENOMEM;
-err_owner:
 	if (owner)
 		vgtt_owner_put(owner, bytes >> PAGE_SHIFT);
-	return ret;
+	return -ENOMEM;
 }
 
 static void vgtt_memcg_put(struct virtio_gpu_gtt *g)
@@ -1406,10 +1404,10 @@ int virtio_gpu_gtt_blob_create(struct virtio_gpu_device *vgdev, struct virtio_gp
 {
 	struct virtio_gpu_tickets *tickets = vgtt_tickets(vfpriv);
 	/*
-	 * Device memory is the game's; the context's rings and reply memory (blob_id 0) are its means of talking, kept with the desktop's.  What it shares are its
-	 * window's images: a game that goes fullscreen makes new ones while its memory is full, and ends if it gets none.
+	 * Device memory is the game's; the context's rings and reply memory (blob_id 0) are its means of talking, kept with the desktop's.  So
+	 * is what it shares, its window's images: a game that goes fullscreen makes new ones while its memory is full, and ends if it gets none.
 	 */
-	enum vgtt_class cls = !params->blob_id ? VGTT_DESKTOP : params->blob_flags & VIRTGPU_BLOB_FLAG_USE_SHAREABLE ? VGTT_WINDOWS : VGTT_GAME;
+	enum vgtt_class cls = params->blob_id && !(params->blob_flags & VIRTGPU_BLOB_FLAG_USE_SHAREABLE) ? VGTT_GAME : VGTT_DESKTOP;
 	struct virtio_gpu_sync_late late;
 	struct drm_gem_shmem_object *shmem;
 	struct virtio_gpu_mem_entry *ents;
