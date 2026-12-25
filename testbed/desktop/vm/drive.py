@@ -369,13 +369,14 @@ def boot(disk, load=True):
     (RUN / 'shots').mkdir(parents=True, exist_ok=True)
     sh(['sysctl', f'kern.corefile={RUN}/%N.core'], check=True)
     # The television's loudspeaker: the core plays into a PulseAudio server, on the console our compositor's own, here FreeBSD's.
-    spawn('pulse', ['pulseaudio', '-n', '--daemonize=no', '--exit-idle-time=-1', '-L', 'module-null-sink sink_name=tv rate=48000',
+    spawn('pulse', ['pulseaudio', '-n', '--daemonize=no', '--use-pid-file=no', '--exit-idle-time=-1', '-L', 'module-null-sink sink_name=tv rate=48000',
                     '-L', f'module-native-protocol-unix socket={SERVER}/pulse auth-anonymous=1'], 'pulse.log')
     mesa = FRONTEND / 'mesa'
     # As on the console: one process shows the picture and serves the guest's GPU.
     shutil.rmtree(FRONTEND / 'data', ignore_errors=True)       # the shader cache: the first login after an update has none
     (FRONTEND / 'data').mkdir()
     (SERVER / 'session.conf').write_text(f'sock.dir={SERVER}\nresult.path={RUN}/session-result.json\n')
+    (SERVER / 'pad').write_bytes(bytes(16))                 # no controller plugged in (bed/sony.c)
     layer = str(FRONTEND / 'layer/libtb_pool_layer.so')
     preload = layer
     if 'relaunch' in c['parts']:
@@ -388,7 +389,7 @@ def boot(disk, load=True):
         'TB_FREEZE': str(SERVER / 'freeze'),
         'TB_POOL_CAP_MIB': str(c['host_mib']), 'TB_POOL_STAT': str(SERVER / 'pool.stat'), 'PS5WL_GPUD_TEST_VIRGL': '1',
         'VTEST_SOCKET_NAME': str(SERVER / 'gpu-0'), 'PS5WL_SESSION_CONFIG': str(SERVER / 'session.conf'), 'BED_DISPLAY': c['display'],
-        'BED_SCREEN': str(SERVER / 'screen'), 'BED_READY': str(SERVER / 'ready'), 'BED_HALTED': str(SERVER / 'halted')})
+        'BED_SCREEN': str(SERVER / 'screen'), 'BED_READY': str(SERVER / 'ready'), 'BED_HALTED': str(SERVER / 'halted'), 'BED_PAD': str(SERVER / 'pad'), 'BED_BRIDGE': str(SERVER / 'bridge')})
     threading.Thread(target=follow_log, daemon=True).start()
     wait_for('the compositor', (SERVER / 'ready').exists, 60)
     wait_for('its GPU server', (SERVER / 'gpu-0').exists, 20)
@@ -401,6 +402,9 @@ def boot(disk, load=True):
         sh(['kldload', str(CORE / 'lkl_loader.ko')], check=True, timeout=60)
     sh([CTL, 'init'], check=True, timeout=60)
     spawn('ring', [CTL, 'logs', '--follow', '--output', RUN / 'core-ring.log'], 'follower.log')
+    if c['pads']:
+        sh(['cc', '-O2', '-w', f'-I{CORE}/include', f'-I{TB}/testbed/desktop/bed', '-o', str(RUN / 'pads'), str(Path(__file__).with_name('pads.c'))], check=True, timeout=60)
+        spawn('pads', [RUN / 'pads', SERVER / 'bridge'], 'pads.log')
     wait_for('the sound server', (SERVER / 'pulse').exists, 20)
     argv = [CTL, 'boot', '--ram-mib', c['guest_mib'], '--ncpus', c['guest_cpus'], '--cmdline', c['cmdline'], '--disk-rw', root,
             '--disk-rw', swap, '--disk-swap', '--disk-ro', '/dev/vtbd3', '--mount-root', '--root-disk', '0', '--root-fstype', 'ext4', '--early-mounts',
@@ -409,6 +413,8 @@ def boot(disk, load=True):
             '--gpu-region-mib', c['guest_mib'] + c['host_mib'], '--gpu-scanout', c['display'], '--gpu-display', SERVER, 'wayland-0']
     for mount in c['mounts']:
         argv += ['--xmount', mount]
+    if c['pads']:
+        argv.append('--pad-input')
     room_for_guest(c['guest_mib'])
     r = sh(list(map(str, argv)), timeout=600)
     with open(RUN / 'boot.log', 'a') as log:

@@ -12,8 +12,8 @@ from drive import differs, guest, picture, save
 PLACE = (160, 120, 800, 600)            # x, y, width, height of the window without its frame, in screen pixels
 SCRIPT = '''cat > /tmp/dg-cube.js <<'J'
 for (const w of workspace.windowList()) if (/cube/i.test(w.caption + w.resourceClass)) { w.fullScreen = FULL;
-  const f = w.frameGeometry, c = w.clientGeometry;       // only the frame can be set
-  if (!FULL) w.frameGeometry = {x: X0 + f.x - c.x, y: Y0 + f.y - c.y, width: W0 + f.width - c.width, height: H0 + f.height - c.height}; workspace.activeWindow = w; print("dg-cube"); }
+  const f = w.frameGeometry, c = w.clientGeometry, s = w.output.devicePixelRatio;       // only the frame can be set, in the desktop's scaled pixels
+  if (!FULL) w.frameGeometry = {x: X0 / s + f.x - c.x, y: Y0 / s + f.y - c.y, width: W0 / s + f.width - c.width, height: H0 / s + f.height - c.height}; workspace.activeWindow = w; print("dg-cube"); }
 J
 n=dg$RANDOM; q=$(command -v qdbus6 || command -v qdbus-qt6 || command -v qdbus)
 $q org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript /tmp/dg-cube.js $n >/dev/null && $q org.kde.KWin /Scripting org.kde.kwin.Scripting.start

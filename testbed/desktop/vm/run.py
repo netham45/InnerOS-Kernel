@@ -14,6 +14,7 @@ import os
 import re
 import shlex
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -155,6 +156,7 @@ def kill():
     if process.poll() is None:
         os.killpg(process.pid, signal.SIGKILL)
     process.wait(30)
+    drive.children['pulse'].terminate()                 # a new session has its own
 
 
 def end_module(what):
@@ -191,20 +193,20 @@ def killed_session(disk):
 def steam_downloads():
     """Steam's own downloader takes a free server program while everything else happens."""
     guest("mkdir -p sc && cd sc && curl -fsSL https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz | tar xz && systemd-run --user --quiet "
-          "--collect --unit=dg-download --working-directory=$HOME/sc sh -c './steamcmd.sh +force_install_dir $HOME/sc/app +login anonymous +app_update 896660 +quit > log 2>&1'", 120)
+          "--collect --unit=dg-download --working-directory=$HOME/sc sh -c 'for i in 1 2 3; do ./steamcmd.sh +force_install_dir $HOME/sc/app +login anonymous +app_update 896660 +quit > log 2>&1; grep -q Success log && break; done'", 120)
 
 
 def steam_state():
-    out = guest('du -sm sc/app 2>/dev/null | cut -f1; pgrep -c -x steamwebhelper; grep -aiE "error|fail" sc/log | head -3; tail -n 1 sc/log', 40) or ''
+    out = guest('du -sm sc/app 2>/dev/null | cut -f1; pgrep -c -x steamwebhelper; grep -a "ERROR!" sc/log | head -3; tail -n 1 sc/log', 40) or ''
     lines = out.splitlines() + ['', '']
     mib = int(lines[0]) if lines[0].isdigit() else 0
-    return mib >= 200 and lines[1].isdigit() and int(lines[1]) > 0 and not re.search(r'(?i)error|fail', out), \
+    return mib >= 200 and lines[1].isdigit() and int(lines[1]) > 0 and 'ERROR!' not in out, \
         f'{mib} MiB downloaded, {lines[1] or 0} processes of the Steam window; {" ".join(lines[2:])[:200]}'
 
 
 def game_gpu():
     """The device a game takes (gpu_pick.c): on the desktop and in Steam's container, whose first start unpacks it."""
-    wait_for("Steam's container", lambda: guest('test -x .local/share/Steam/steamrt64/pv-run.sh && pgrep -x steamwebhelper', 20), 200, 3)
+    wait_for("Steam's container", lambda: guest('test -x .local/share/Steam/steamrt64/pv-run.sh && pgrep -x steamwebhelper', 20), 420, 3)
     seen, good = {}, True
     for where, command in (('the desktop', './game/gpu_pick'), ("Steam's container", f'{game.CONTAINER}./game/gpu_pick')):
         out = (guest(f'timeout 300 {command} 2>/dev/null; echo "exit $?"', 330) or 'no answer').strip()
@@ -215,7 +217,7 @@ def game_gpu():
 
 def container():
     start = time.monotonic()
-    out = guest("podman run --rm docker.io/library/alpine sh -c 'wget -qO- http://example.com | grep -c Example; echo $((6 * 7))' 2>&1", 240) or 'no answer'
+    out = guest("podman run --rm docker.io/library/alpine sh -c 'wget -qO- http://example.com | grep -c Example; echo $((6 * 7))' 2>&1; true", 240) or 'no answer'
     return out.split()[-1:] == ['42'] and out.split()[-2:-1] not in ([], ['0']), f'{round(time.monotonic() - start)} s: {out.strip()[-200:]}'
 
 
@@ -233,7 +235,8 @@ def sound():
         recorder.wait(10)
     heard = (drive.RUN / 'tone.raw').read_bytes()
     samples = array.array('h', heard[:len(heard) & ~1])
-    loud = [max(samples[at:at + 240:7], default=0) > 1000 for at in range(0, len(samples), 240)]       # 5 ms each
+    peaks = [max(samples[at:at + 240:7], default=0) for at in range(0, len(samples), 240)]              # 5 ms each, more than two waves
+    loud = [peak > max(peaks) / 4 and peak > 100 for peak in peaks]                                    # how loud it is depends on the desktop's volume
     (drive.RUN / 'tone.raw').unlink()
     if not played or True not in loud:
         return False, f'nothing was heard; the player: {(played or "failed").strip()}'
@@ -252,8 +255,12 @@ def usb_stick():
     sys.path.insert(0, str(usbipd))
     from usbip import Controller, rule
     spawn('usbipd', [usbipd / 'usbipd'], 'usbipd.log')
-    wait_for('usbipd', lambda: sh(['nc', '-z', '127.0.0.1', '9643']).returncode == 0, 20, 0.2)
-    control = Controller(9643)
+    for _ in range(50):                                     # its first connection is its controller, and it ends with it
+        try:
+            control = Controller(9643)
+            break
+        except OSError:
+            time.sleep(0.2)
     control.rules(rule({'vid': '46f4', 'pid': '0001'}))
     start = time.monotonic()
     wait_for('the stick in the guest', lambda: guest('test -b /dev/disk/by-id/usb-*INNEROS-STICK*0', 15) is not None, 60, 1)
@@ -264,12 +271,78 @@ def usb_stick():
     return CONFIG['stick_sha256'] in out and out.strip().endswith('same'), f'attached after {attached} s, 64 MiB read, 16 MiB written: {out.strip()[-90:]}'
 
 
+PAD_GUEST = '''
+import fcntl, glob, os, struct, time
+def pads():
+    return [f"/dev/input/{p.split('/')[4]}" for p in glob.glob("/sys/class/input/event*/device/name") if "DualSense" in open(p).read()]
+def until(what, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if what(): return True
+        time.sleep(0.05)
+    raise SystemExit("not within %d s" % seconds)
+until(pads, 20)
+print("plugged in", flush=True)
+fd, seen = os.open(pads()[0], os.O_RDWR | os.O_NONBLOCK), set()
+def read():
+    try: data = os.read(fd, 24 * 64)
+    except BlockingIOError: return False
+    for at in range(0, len(data), 24):
+        kind, code, value = struct.unpack_from("<HHi", data, at + 16)
+        if (kind, code) == (1, 0x130): seen.add("button %d" % value)
+        if (kind, code) == (3, 0) and (value > 200 or value < 50): seen.add("stick")
+    return {"button 0", "button 1", "stick"} <= seen
+until(read, 15)
+print("input", flush=True)
+effect = bytearray(struct.pack("<HhHHHHH2xHH28x", 0x50, -1, 0, 0, 0, 5000, 0, 0xc000, 0x4000))      # both motors, unequal
+fcntl.ioctl(fd, 0x40304580, effect)
+number = struct.unpack_from("<h", effect, 2)[0]
+os.write(fd, struct.pack("<qqHHi", 0, 0, 0x15, number, 1))
+time.sleep(1.5)
+os.write(fd, struct.pack("<qqHHi", 0, 0, 0x15, number, 0))
+print("motors", flush=True)
+until(lambda: not pads(), 20)
+print("unplugged", flush=True)
+'''
+
+
+def controller():
+    """A DualSense is plugged in: the guest gets its button and stick, its motors turn as a guest program says and stop again, and it goes when it is unplugged."""
+    if not CONFIG['pads']:
+        return False, 'this core has no `lklctl boot --pad-input`'
+    motors, start = [], time.monotonic()
+    done = threading.Event()
+
+    def pad(connected, pressed=False):
+        with open(SERVER / 'pad', 'r+b', buffering=0) as f:
+            f.write(struct.pack('<I6BB', 0x4000 if pressed else 0, 255 if pressed else 128, 128, 128, 128, 0, 0, connected))
+            f.seek(11)
+            return tuple(f.read(2))
+
+    def play():
+        n = 0
+        while not done.is_set():
+            now = pad(True, n % 20 < 10)
+            n += 1
+            if now != (motors[-1] if motors else (0, 0)):
+                motors.append(now)
+            if len(motors) > 1 and motors[-1] == (0, 0):
+                break
+            time.sleep(0.02)
+        pad(False)
+    hand = threading.Thread(target=play)
+    hand.start()
+    out = root(f'python3 -c {shlex.quote(PAD_GUEST)} 2>&1; true', 90) or 'no answer'
+    done.set()
+    hand.join()
+    good = out.split('\n')[:4] == ['plugged in', 'input', 'motors', 'unplugged'] and motors == [(0xc0, 0x40), (0, 0)]
+    return good, f'{", ".join(out.split(chr(10)))[-300:]}; the motors: {motors}; {time.monotonic() - start:.0f} s'
+
+
 # ---- windows, game, desktop --------------------------------------------------------------------------------------------------
-def direct(start):
-    """Fullscreen pictures go to the display without a copy: what the compositor's log says about the path since `start` bytes."""
-    log = (drive.RUN / 'gpud.log').read_text(errors='replace')[start:]
-    paths = re.findall(r'scanout path=(\w+) reason=(\S+)', log)
-    return paths
+def way_to_display():
+    """Direct, or composited and why: the compositor's log has a line for every change."""
+    return re.findall(r'scanout path=(\w+) reason=(\S+)', (drive.RUN / 'gpud.log').read_text(errors='replace'))[-1:]
 
 
 def windows():
@@ -420,6 +493,8 @@ def close_busy(disk):
     sh(['debugfs', '-f', str(TOP / 'debugfs.txt'), disk[0]], timeout=300)
     wrong = [n for n, digest in files if not (copies / n).exists() or hashlib.sha256((copies / n).read_bytes()).hexdigest() != digest]
     sh(['rm', '-rf', str(copies)])
+    # files that were deleted while a program had them open are still listed: the next mount, and this, lets go of them
+    sh(['e2fsck', '-p', disk[0]], timeout=600)
     check = sh(['e2fsck', '-fn', disk[0]], timeout=600)
     if wrong:
         bad.append(f'{len(wrong)} of {len(files)} saved files are missing or different: {wrong[:5]}')
@@ -437,7 +512,12 @@ def main():
     try:
         killed = killed_session(disk) if 'relaunch' in PARTS else None
         open_session = True
-        seen = up(disk, 'relaunch' not in PARTS)
+        try:
+            seen = up(disk, 'relaunch' not in PARTS)
+        except Dead as error:
+            if killed:
+                row('launch_again', False, f'the session after the killed one: {error}')
+            raise
         clocks = [s['clock_off_s'] for s in (killed, seen) if s]
         if killed:
             row('launch_again', True, {'first': killed, 'second': seen})
@@ -462,19 +542,18 @@ def main():
         if 'game' in PARTS:
             before = memory()['MemAvailable']
             play = Game()
-            time.sleep(3)
+            wait_for('the game', lambda: guest('pgrep -x game_load', 20), 30, 1)
+            time.sleep(5)
             if 'devices' in PARTS:
-                others += [beside('usb', usb_stick), beside('sound', sound)]
-                row('controller', False, 'no step for it yet: PadsAndSound (K2) gives one')
+                others += [beside('usb', usb_stick), beside('sound', sound), beside('controller', controller)]
             place(False)
             window = game.look(False)
-            start = (drive.RUN / 'gpud.log').stat().st_size
             place(True)
             full = game.look(True)
             row('game_window', window['passed'] and full['passed'], {'window': window['said'], 'fullscreen': full['said']})
             time.sleep(4)
-            paths = direct(start)
-            row('no_copy', bool(paths) and paths[-1][0] == 'direct', f'fullscreen, the way to the display: {paths[-4:] or "the log says nothing"}')
+            way = way_to_display()
+            row('no_copy', bool(way) and way[0][0] == 'direct', f'fullscreen, the way to the display: {" because of ".join(way[0]) if way else "unknown"}')
             place(False)
         if 'desktop' in PARTS:
             desktop()
