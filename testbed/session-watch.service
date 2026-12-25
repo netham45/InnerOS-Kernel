@@ -1,0 +1,14 @@
+[Unit]
+Description=Report the faults of every console session from the collector's logs
+After=sottr-collector.service
+
+[Service]
+ExecStart=/usr/bin/python3 /root/session-watch/session_watch.py follow /root/.local/state/sottr/runs/collect-pf95b-20261214T222032Z /root/session-watch/out
+Restart=always
+RestartSec=5
+Nice=10
+MemoryMax=200M
+MemorySwapMax=0
+
+[Install]
+WantedBy=multi-user.target
