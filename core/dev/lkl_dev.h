@@ -132,6 +132,14 @@ void lkl_dev_gpu_pipe_dump(lkl_u64 tsc_khz);             /* 15 s profile sampler
  * errno (ENXIO no GPU, EINVAL no scanout / a bad mode).  The change happens on the GPU worker, asynchronously. */
 int  lkl_dev_gpu_display(int connected, lkl_u32 w, lkl_u32 h);
 
+/* Stop the guest's drawing before the GPU server goes (LKL_STORAGE_FREEZE).  FINISH: the guest's new requests wait, unanswered, and those the device took before are finished; the call never waits,
+ * 1 = some are not answered yet.  STILL, after FINISH: the device does nothing more, so a server that ends fails nothing.  GO: everything goes on, the waiting requests in their order.
+ * Without a GPU device nothing happens.  Any thread. */
+#define LKL_GPU_GO     0u
+#define LKL_GPU_FINISH 1u
+#define LKL_GPU_STILL  2u
+int  lkl_dev_gpu_hold(lkl_u32 how);
+
 /* ---- virtio-input (dev_input.c; plan 3.20): a keyboard and an absolute-pointer tablet, virtio-mmio devices (the PCI layer has one function: the GPU's).  BOOT only (like every
  * device): lkl_dev_input_add(LKL_INPUT_*, &id) once per kind; returns 0 or a FreeBSD errno (EINVAL bad kind, EBUSY exists already / the kernel runs, ENOMEM).  Events flow
  * host -> guest only: lkl_dev_input_post() queues struct virtio_input_event triples (type, code, value) for the guest's evdev node, in order, as a batch that is never split

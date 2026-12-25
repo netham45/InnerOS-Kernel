@@ -178,6 +178,7 @@ int lkl_core_storage(lkl_u32 cmd, lkl_u32 timeout_ms)
     fake_storage_dead = lkl_keep.dead_reason;
     return fake_storage_err;
 }
+int lkl_core_storage_ctl(lkl_u32 cmd, lkl_u32 timeout_ms) { (void)cmd; (void)timeout_ms; return 0; }
 int lkl_core_teardown(lkl_u32 timeout_ms)
 {
     stub_called++; fake_teardown_calls++; ORDER(O_TEARDOWN);

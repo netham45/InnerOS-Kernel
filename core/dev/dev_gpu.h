@@ -1215,6 +1215,11 @@ struct gpu_dev {
     u32 evq_dropped;                /* events that did not fit the queue (cannot happen by construction) */
     u32 cookie_seq;                 /* worker-only: generation source of the cookies */
     struct gpu_job *in_head, *in_tail, *free_jobs, *jobs;
+    u32 hold;                       /* LKL_GPU_*: lkl_dev_gpu_hold (under lock; the worker reads it without) */
+    struct gpu_job *held_head, *held_tail;  /* the requests that came during a hold, in their order */
+    u32 njobs, nheld;               /* requests that are not answered yet / those of them in the held list */
+    u64 parked_at;                  /* gpu_now_ms() when the worker was told to stand still */
+    u64 parked_ms;                  /* it stood still this long: its deadlines are later by that (parked_shift) */
     u64 next_order;                 /* assigned under lock at enqueue */
 #if LKL_PF
     u32 pf_inbox_depth;             /* g->lock */

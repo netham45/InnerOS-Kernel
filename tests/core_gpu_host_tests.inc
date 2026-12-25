@@ -967,6 +967,69 @@ static void test_destroy_pending(void)
     check_baseline("destroy-pending");
 }
 
+/* The app with the GPU server in it is suspended and killed while the desktop draws (LKL_STORAGE_FREEZE comes first): what the server has is finished, what comes after that waits, and nothing is
+ * refused when the server is gone.  If it was not killed, everything goes on in its order. */
+static void test_server_ends(void)
+{
+    struct vreq a[4];
+    u32 used;
+    int i, n, again;
+
+    for (again = 0; again < 2; again++) {
+        srv_reset();
+        CHECK(gpu_up(&GC_DEFAULT) == 0);
+        CHECK(lkl_dev_gpu_hold(LKL_GPU_STILL) == 0 && c_ctx_create(1, 4) == VR_OK);                 /* STILL without FINISH holds nothing */
+        CHECK(fenced_post(1, 0, 10, &a[0]) >= 0);
+        CHECK(WAIT_STAT32(fences_pending, 1, 3000));
+        CHECK(lkl_dev_gpu_hold(LKL_GPU_FINISH) == 1);
+        n = srv_count(1, 24);
+        CHECK(fenced_post(1, 0, 11, &a[1]) >= 0);
+        usleep(50000);
+        CHECK(!vq_done(0, a[0].head) && !vq_done(0, a[1].head) && gs().fences_pending == 1);        /* the new one is not taken */
+        srv_signal(1, 1, 1);
+        CHECK(vg_wait(&a[0], &used, 4000) == 0 && expect_fence(&a[0], VR_OK, 10, 1, 0));
+        for (i = 0; i < 1000 && lkl_dev_gpu_hold(LKL_GPU_FINISH) != 0; i++)
+            usleep(1000);
+        CHECK(i < 1000 && lkl_dev_gpu_hold(LKL_GPU_STILL) == 0);
+        CHECK(fenced_post(1, 0, 12, &a[2]) >= 0);
+        if (!again) {
+            srv_kill_all();
+            srv_stop();
+        }
+        usleep(100000);
+        CHECK(!vq_done(0, a[1].head) && !vq_done(0, a[2].head));
+        CHECK(gs().ctx_lost == 0 && gs().fences_failed == 0 && gs().resp_err == 0);
+        if (again) {
+            CHECK(lkl_dev_gpu_hold(LKL_GPU_GO) == 0);
+            CHECK(fenced_post(1, 0, 13, &a[3]) >= 0);
+            CHECK(WAIT_STAT32(fences_pending, 3, 3000));
+            for (i = 1; i < 4; i++) {
+                srv_signal(1, 1, (u64)i + 1);
+                CHECK(vg_wait(&a[i], &used, 4000) == 0 && expect_fence(&a[i], VR_OK, 10u + (u32)i, 1, 0));
+                CHECK(i == 3 || !vq_done(0, a[i + 1].head));
+            }
+            CHECK(c_submit(1, 0, 0, "abcd", 4) == VR_OK && gs().ctx_lost == 0);
+        }
+        CHECK(again || srv_count(1, 24) == n);
+        gpu_down();
+        check_baseline("server-ends");
+    }
+    /* work that never ends, as of a program that waits for itself: the server goes under it, and its fence is not failed either */
+    srv_reset();
+    CHECK(gpu_up(&GC_DEFAULT) == 0);
+    CHECK(c_ctx_create(1, 4) == VR_OK && fenced_post(1, 0, 20, &a[0]) >= 0);
+    CHECK(WAIT_STAT32(fences_pending, 1, 3000));
+    CHECK(lkl_dev_gpu_hold(LKL_GPU_FINISH) == 1);
+    (void)lkl_dev_gpu_hold(LKL_GPU_STILL);
+    usleep(20000);
+    srv_kill_all();
+    srv_stop();
+    usleep(100000);
+    CHECK(!vq_done(0, a[0].head) && gs().ctx_lost == 0 && gs().fences_failed == 0 && gs().fences_pending == 1);
+    gpu_down();
+    check_baseline("server-ends-unfinished");
+}
+
 /* The lines the device printed (lkl_printf): how many carry `needle`. */
 static int why_log_count(const char *needle)
 {

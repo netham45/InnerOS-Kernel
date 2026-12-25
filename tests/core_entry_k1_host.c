@@ -576,6 +576,19 @@ int lkl_dev_pad_rumble(struct lkl_input_rumble out[LKL_INPUT_GAMEPADS])
     return 0;
 }
 int lkl_dev_gpu_display(int connected, lkl_u32 w, lkl_u32 h) { (void)connected; (void)w; (void)h; return 0; }
+static char m_gpu_hold_log[32];         /* one letter per change: F finish, S still, G go; behind each the disks (0 thawed, 1 frozen, - neither) */
+static int m_gpu_open;                  /* so many looks until the GPU's requests are answered */
+static int m_storage_freeze;
+int lkl_dev_gpu_hold(lkl_u32 how)
+{
+    const size_t n = strlen(m_gpu_hold_log);
+
+    if ((n < 2 || m_gpu_hold_log[n - 2] != "GFS"[how]) && n + 3 < sizeof(m_gpu_hold_log)) {
+        m_gpu_hold_log[n] = "GFS"[how];
+        m_gpu_hold_log[n + 1] = m_storage_freeze < 0 ? '-' : (char)('0' + m_storage_freeze);
+    }
+    return how == LKL_GPU_FINISH && m_gpu_open-- > 0;
+}
 lkl_u64 lkl_dev_gpu_handshake_refused(void) { return 0; }
 void lkl_dev_snd_stats(struct lkl_snd_stats *out) { unsigned char *p = (unsigned char *)out; unsigned i; for (i = 0; i < sizeof(*out); i++) p[i] = 0; }
 void lkl_dev_gpu_wl_cursor_counts(lkl_u64 out[9]) { unsigned i; for (i = 0; i < 9; i++) out[i] = 0; }
@@ -740,7 +753,8 @@ static void sclog(const char *fmt, const char *a, const char *b)
     snprintf(sc_log + n, sizeof(sc_log) - n, fmt, a ? a : "", b ? b : "");
 }
 /* kernel/arch/lkl/kernel/storage.c: a ticket is answered after m_storage_polls looks */
-static int m_storage_freeze = -1, m_storage_polls, m_storage_err;
+static int m_storage_freeze = -1;
+static int m_storage_polls, m_storage_err;
 static char m_storage_log[64];          /* the unmounts seen when the last request came */
 static lkl_u32 m_storage_want, m_storage_ticket, m_storage_kicked;
 lkl_u32 lkl_storage_want(int freeze) { m_storage_want = (lkl_u32)freeze; return ++m_storage_ticket; }
@@ -1309,13 +1323,21 @@ static void test_storage(void)
     CHECK_EQ(ctlk(LKL_CTL_STORAGE, &s), 0);
     CHECK_EQ(m_storage_freeze, 0);
     CHECK(m_storage_polls < 0);                                         /* waited for the answer */
-    s.cmd = LKL_STORAGE_FREEZE;
+    s.cmd = LKL_STORAGE_FREEZE; m_gpu_open = 3; memset(m_gpu_hold_log, 0, sizeof(m_gpu_hold_log));
     CHECK_EQ(ctlk(LKL_CTL_STORAGE, &s), 0);
     CHECK_EQ(m_storage_freeze, 1);
+    CHECK(strcmp(m_gpu_hold_log, "F1S1") == 0 && m_gpu_open < 0);       /* the drawing ends after the disks, and its work is waited for */
+    s.cmd = LKL_STORAGE_SYNC;
+    CHECK_EQ(ctlk(LKL_CTL_STORAGE, &s), 0);
+    CHECK(strcmp(m_gpu_hold_log, "F1S1G1") == 0);                       /* it goes on before the disks do */
+    s.cmd = LKL_STORAGE_FREEZE; memset(m_gpu_hold_log, 0, sizeof(m_gpu_hold_log));
     s.timeout_ms = 0; m_storage_polls = 1000;                           /* only started */
     CHECK_EQ(ctlk(LKL_CTL_STORAGE, &s), LKL_EBUSY);
-    s.timeout_ms = 1000; m_storage_polls = 0; m_storage_err = -5;
+    CHECK(m_gpu_hold_log[0] == 0);                                      /* the disks still need the guest: nothing is held */
+    s.timeout_ms = 60; m_storage_polls = 0; m_storage_err = -5; m_gpu_open = 1 << 30;
     CHECK_EQ(ctlk(LKL_CTL_STORAGE, &s), LKL_EIO);
+    CHECK(strcmp(m_gpu_hold_log, "F1S1") == 0 && m_gpu_open > 0);  /* work that does not end keeps nobody longer than the caller's time */
+    m_gpu_open = 0; s.timeout_ms = 1000;
     m_storage_err = 0; s.cmd = 3;
     CHECK_EQ(ctlk(LKL_CTL_STORAGE, &s), LKL_EINVAL);
 

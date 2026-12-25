@@ -272,7 +272,7 @@ static int op_storage(void *arg, unsigned cf)
     struct lkl_ctl_storage_args a;
     int e = get_args(cf, arg, &a, sizeof(a));
 
-    return e ? e : lkl_core_storage(a.cmd, a.timeout_ms);
+    return e ? e : lkl_core_storage_ctl(a.cmd, a.timeout_ms);
 }
 
 static int halt_state_machine(void *td, const struct lkl_ctl_halt_args *a)

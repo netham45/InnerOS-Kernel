@@ -3,17 +3,22 @@
  *
  * Linux does the work on kworkers (kernel/arch/lkl/kernel/storage.c).  Waking them needs the launcher's binding and a CPU lease,
  * which have no bound of their own, so a kernel thread does it and the caller only waits for the answer.
+ *
+ * The controller is also the GPU server: a guest that draws on without it gets errors for everything it asks.  So a freeze ends with the
+ * drawing: what the server has is finished, the rest waits.  The disks come first: writing them can need memory that only the server gives back.
  */
 #include "lkl_keep.h"
 #include "lkl_host.h"
 #include "lkl_proc.h"
 #include "lkl_kimports.h"
+#include "lkl_dev.h"
 
 extern lkl_u32 lkl_storage_want(int freeze);
 extern long lkl_storage_kick(void);
 extern int lkl_storage_answer(lkl_u32 ticket);
 
 #define POLL_MS 5u
+#define GPU_FINISH_MS 1000u             /* longer only when the work waits for the guest */
 #define START_MS 1000u                  /* for a caller that does not wait: the thread starts at once unless every guest CPU is busy */
 
 static lkl_u32 worker_done = 1;
@@ -80,6 +85,30 @@ int lkl_core_storage(lkl_u32 cmd, lkl_u32 timeout_ms)
         (void)lkl_host_wait_ms_teardown(&worker_done, lkl_ld32(&worker_done), POLL_MS);
     }
     return r ? LKL_EIO : 0;
+}
+
+int lkl_core_storage_ctl(lkl_u32 cmd, lkl_u32 timeout_ms)
+{
+    lkl_u64 start, now;
+    lkl_u32 never = 0;
+    int e;
+
+    if (lkl_ld32(&lkl_keep.state) != LKL_STATE_RUNNING)
+        return LKL_ENXIO;
+    start = lkl_core_host_ops.time();
+    if (cmd == LKL_STORAGE_SYNC)
+        (void)lkl_dev_gpu_hold(LKL_GPU_GO);
+    e = lkl_core_storage(cmd, timeout_ms);
+    if (cmd != LKL_STORAGE_FREEZE || (e && e != LKL_EIO))
+        return e;
+    now = lkl_core_host_ops.time();
+    start += (lkl_u64)timeout_ms * 1000000ull;      /* the end of the caller's time */
+    if (start > now + GPU_FINISH_MS * 1000000ull)
+        start = now + GPU_FINISH_MS * 1000000ull;
+    while (lkl_dev_gpu_hold(LKL_GPU_FINISH) && lkl_ld32(&lkl_keep.state) == LKL_STATE_RUNNING && lkl_core_host_ops.time() < start)
+        (void)lkl_host_wait_ms_teardown(&never, 0, POLL_MS);
+    (void)lkl_dev_gpu_hold(LKL_GPU_STILL);
+    return e;
 }
 
 long lkl_core_storage_freeze_bound(void)

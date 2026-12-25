@@ -548,7 +548,7 @@ def close_busy(disk):
     written = []
     threading.Thread(target=lambda: written.extend(line.split() for line in writer.stdout), daemon=True).start()
     time.sleep(8)
-    frozen = sh([CTL, 'storage', 'freeze'], timeout=60)     # the console's exit handler does the same, for at most 30 s
+    frozen = sh([CTL, 'storage', 'freeze'], timeout=60)     # the console warns the compositor before it kills it, and the compositor asks for the same
     kill()
     bad, took = stop()
     writer.kill()

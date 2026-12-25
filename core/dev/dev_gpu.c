@@ -855,8 +855,10 @@ job_get(struct gpu_dev *g)
 
     lkl_host_hlock_lock(g->lock);
     j = g->free_jobs;
-    if (j != NULL)
+    if (j != NULL) {
         g->free_jobs = j->next;
+        g->njobs++;
+    }
     lkl_host_hlock_unlock(g->lock);
     if (j != NULL)
         dev_memset(j, 0, sizeof(*j));
@@ -888,6 +890,7 @@ job_put(struct gpu_dev *g, struct gpu_job *j)
     lkl_host_hlock_lock(g->lock);
     j->next = g->free_jobs;
     g->free_jobs = j;
+    g->njobs--;
     lkl_host_hlock_unlock(g->lock);
 }
 
@@ -1329,7 +1332,7 @@ gft_watch(struct gpu_dev *g, u64 now)
     return guest;
 }
 
-/* The sampler thread's entry: it may only touch the device between gpu_ft_users++ and --, and teardown unpublishes gpu_dev0 and waits for the users to leave before it frees the device. */
+/* The sampler thread's entry: it (like lkl_dev_gpu_hold) may only touch the device between gpu_ft_users++ and --, and teardown unpublishes gpu_dev0 and waits for the users to leave before it frees the device. */
 static unsigned gpu_ft_users;
 
 int
@@ -6608,8 +6611,29 @@ do_teardown(struct gpu_dev *g)
     GPU_EXIT_TRACE(PS5_EX_GPU_TEARDOWN_END, 0);
 }
 
-/* The worker's idle wait is DEAD-agnostic (HALT flags the core DEAD before the devices go): under DEAD it takes no more guest work (completing a request would run
- * Linux) and only serves the stop, whose teardown closes the kproc descriptors that nobody else can. */
+/* The worker stood still, and perhaps the server with it: what was under way gets the time it had left. */
+static void
+parked_shift(struct gpu_dev *g)
+{
+    const u64 ms = __atomic_exchange_n(&g->parked_ms, 0, __ATOMIC_ACQ_REL);
+    u32 i;
+
+    for (i = 0; ms != 0 && i < GPU_CTX_TABLE; i++) {
+        struct gpu_ctx *c = &g->ctx[i];
+
+        if (c->state != GC_LIVE)
+            continue;
+        if (vt_fixed_active(&c->c))
+            c->c.fixed.deadline_ms += ms;
+        if (c->vs.hold_end != 0) {
+            c->vs.hold_until += ms;
+            c->vs.hold_end += ms;
+        }
+    }
+}
+
+/* The worker's idle wait is DEAD-agnostic (HALT flags the core DEAD before the devices go): under DEAD, and while lkl_dev_gpu_hold has it STILL, it takes no more guest work (under DEAD completing
+ * a request would run Linux) and only serves the stop, whose teardown closes the kproc descriptors that nobody else can. */
 /* The worker role.  Returns 0 after the teardown (the device stops), 1 when a job of this thread gave the role away. */
 static int
 gpu_lead(struct gpu_dev *g)
@@ -6624,7 +6648,7 @@ gpu_lead(struct gpu_dev *g)
         __atomic_store_n(&g->hb_ns, lkl_mw_now(), __ATOMIC_RELAXED);
         struct gpu_evt ev;
         struct gpu_job *j;
-        int stop, open;
+        int stop, open, idle;
 
         if (__atomic_load_n(&g->resume_wait, __ATOMIC_SEQ_CST) != 0) {       /* a thread whose call returned finishes its job first */
             gpu_run_drop(g);
@@ -6632,9 +6656,12 @@ gpu_lead(struct gpu_dev *g)
                 gpu_run_sleep(g, __atomic_load_n(&g->run_seq, __ATOMIC_SEQ_CST));
             gpu_run_take(g);
         }
-        if (g->lose_pending)
+        idle = __atomic_load_n(&g->hold, __ATOMIC_ACQUIRE) == LKL_GPU_STILL;
+        if (!idle && __atomic_load_n(&g->parked_ms, __ATOMIC_RELAXED) != 0)
+            parked_shift(g);
+        if (g->lose_pending && !idle)
             gpu_apply_lost(g);
-        if (g->ctx_ending != 0)
+        if (g->ctx_ending != 0 && !idle)
             ctx_endings(g);
         lkl_host_hlock_lock(g->lock);
         open = g->open_req == 1;
@@ -6654,7 +6681,8 @@ gpu_lead(struct gpu_dev *g)
         if (stop)
             break;
         gpu_live_tick(g);
-        if (!lkl_host_is_dead()) {
+        idle |= lkl_host_is_dead();
+        if (!idle) {
             gpu_trace_window(g);
             retire_stat_window();
             vs_deadline_scan(g);
@@ -6705,12 +6733,12 @@ gpu_lead(struct gpu_dev *g)
             event_burst = 0;
         }
         {
-            u64 dl = sc_deadline_ms(g);
+            u64 dl = idle ? 0 : sc_deadline_ms(g);
             u32 ms = GPU_IDLE_MS;
 
-            if (g->vs_deadline_ms != 0 && (dl == 0 || g->vs_deadline_ms < dl) && !lkl_host_is_dead())
+            if (g->vs_deadline_ms != 0 && (dl == 0 || g->vs_deadline_ms < dl) && !idle)
                 dl = g->vs_deadline_ms;
-            if (g->retire_due != 0 && (dl == 0 || g->retire_due < dl) && !lkl_host_is_dead())
+            if (g->retire_due != 0 && (dl == 0 || g->retire_due < dl) && !idle)
                 dl = g->retire_due;
 
             if (dl != 0) {                          /* the presenter's frame timer */
@@ -6789,7 +6817,7 @@ static int
 gpu_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
 {
     struct gpu_dev *g = (struct gpu_dev *)dev;
-    struct gpu_job *j;
+    struct gpu_job *j, **head = &g->in_head, **tail = &g->in_tail;
 
     if (q != 0 && g->sc.cfg_w == 0) {               /* cursorq without a scanout: no cursors exist; nothing to answer */
         GST_ADD(g, cursor_requests, 1);
@@ -6820,11 +6848,16 @@ gpu_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
 #endif
     lkl_host_hlock_lock(g->lock);
     j->order = ++g->next_order;
-    if (g->in_tail != NULL)
-        g->in_tail->next = j;
+    if (g->hold != LKL_GPU_GO) {
+        head = &g->held_head;
+        tail = &g->held_tail;
+        g->nheld++;
+    }
+    if (*tail != NULL)
+        (*tail)->next = j;
     else
-        g->in_head = j;
-    g->in_tail = j;
+        *head = j;
+    *tail = j;
     GPU_PF_DO(++g->pf_inbox_depth);
     GPU_PF_DO(if (pf_inbox_at) GPU_PF_REC(GPU_JOB_ENQUEUE, pf_inbox_at,
                   j->pf_id, j->pf_vq, g->pf_inbox_depth));
@@ -6866,6 +6899,21 @@ gpu_shm_region(struct dev_vdev *dev, u32 id, u64 *base, u64 *len)
     return 0;
 }
 
+/* The requests that came during a hold are the newest: behind everything in the inbox.  Under g->lock. */
+static void
+held_to_inbox(struct gpu_dev *g)
+{
+    if (g->held_head == NULL)
+        return;
+    if (g->in_tail != NULL)
+        g->in_tail->next = g->held_head;
+    else
+        g->in_head = g->held_head;
+    g->in_tail = g->held_tail;
+    g->held_head = g->held_tail = NULL;
+    g->nheld = 0;
+}
+
 static void
 gpu_shutdown(struct dev_vdev *dev)
 {
@@ -6878,6 +6926,7 @@ gpu_shutdown(struct dev_vdev *dev)
 #endif
     lkl_host_hlock_lock(g->lock);
     __atomic_store_n(&g->stopping, 1, __ATOMIC_RELEASE);
+    held_to_inbox(g);
     while ((j = g->in_head) != NULL) {              /* queued work is dropped: the guest is gone */
         g->in_head = j->next;
         GPU_PF_UNWAIT(j);
@@ -7159,6 +7208,35 @@ lkl_dev_gpu_display(int connected, lkl_u32 w, lkl_u32 h)
     evq_push(g, GPU_CK_MAKE(GPU_CK_DISPLAY, 0, 0, 0), (lkl_s64)((u64)w | ((u64)h << 32)), connected ? 1u : 0u, 0);
     gpu_kick(g);
     return 0;
+}
+
+int
+lkl_dev_gpu_hold(lkl_u32 how)
+{
+    struct gpu_dev *g;
+    int open = 0;
+
+    __atomic_add_fetch(&gpu_ft_users, 1, __ATOMIC_SEQ_CST);
+    g = __atomic_load_n(&gpu_dev0, __ATOMIC_SEQ_CST);
+    if (g != NULL) {
+        const u64 now = gpu_now_ms();
+
+        lkl_host_hlock_lock(g->lock);
+        if (how == LKL_GPU_GO) {
+            if (g->hold == LKL_GPU_STILL)
+                __atomic_add_fetch(&g->parked_ms, now - g->parked_at, __ATOMIC_ACQ_REL);
+            held_to_inbox(g);
+            __atomic_store_n(&g->hold, LKL_GPU_GO, __ATOMIC_RELEASE);
+        } else if (g->hold == how - 1u) {           /* STILL only follows FINISH: a GO in between has ended the hold */
+            g->parked_at = now;
+            __atomic_store_n(&g->hold, how, __ATOMIC_RELEASE);
+        }
+        open = g->hold == LKL_GPU_FINISH && g->njobs != g->nheld;
+        lkl_host_hlock_unlock(g->lock);
+        gpu_kick(g);
+    }
+    __atomic_sub_fetch(&gpu_ft_users, 1, __ATOMIC_SEQ_CST);
+    return open;
 }
 
 void

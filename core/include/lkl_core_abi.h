@@ -644,7 +644,9 @@ struct lkl_ctl_halt_args {
  * Make a guest that can be cut off, for a controller that is about to be suspended or killed.
  * SYNC:   everything the guest has written so far is on its disks; the guest goes on.
  * FREEZE: the same, then every filesystem on a disk is frozen: its journal is empty, it is marked clean, writers wait.
- *         Cut off now, the guest needs no recovery at its next mount.  SYNC thaws it.
+ *         Cut off now, the guest needs no recovery at its next mount.  Then the guest's drawing stops: what the GPU server has is
+ *         finished (at most 1 s of the time that is left), new GPU requests wait, and a server that ends fails nothing.
+ *         SYNC thaws both.
  * The work goes on when the call returns EBUSY (not finished within timeout_ms; 0 = only start it), also while the controller is
  * suspended.  ENXIO: no running guest.  EIO: Linux reported an error on a filesystem; the others are done.
  * A filesystem that hangs keeps the call waiting, but holds up neither the others nor a later SYNC's thaw. */

@@ -158,7 +158,8 @@ struct lkl_net_stats;
 struct lkl_rootfs_cfg;
 int lkl_core_shutdown_cleanup(const struct lkl_rootfs_cfg *cfg) LKL_HIDDEN;
 /* storage.c: LKL_CTL_STORAGE (lkl_core_abi.h). */
-int lkl_core_storage(lkl_u32 cmd, lkl_u32 timeout_ms) LKL_HIDDEN;
+int lkl_core_storage_ctl(lkl_u32 cmd, lkl_u32 timeout_ms) LKL_HIDDEN;
+int lkl_core_storage(lkl_u32 cmd, lkl_u32 timeout_ms) LKL_HIDDEN;       /* only the disks: for a controller whose GPU server does not run any more */
 int lkl_core_storage_busy(void) LKL_HIDDEN;      /* its thread has not left Linux yet */
 long lkl_core_storage_freeze_bound(void) LKL_HIDDEN;       /* freeze and wait, on a thread that is bound to the launcher already */
 struct lkl_lease_brief;

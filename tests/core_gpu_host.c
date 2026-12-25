@@ -237,6 +237,7 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "fence_bell_catch_up") == 0) RUN(test_fence_bell_catch_up);
     if (only == NULL || strcmp(only, "lost") == 0) RUN(test_lost);
     if (only == NULL || strcmp(only, "destroy_pending") == 0) RUN(test_destroy_pending);
+    if (only == NULL || strcmp(only, "server_ends") == 0) RUN(test_server_ends);
     if (only == NULL || strcmp(only, "why") == 0) RUN(test_why);
     if (only == NULL || strcmp(only, "why_storm") == 0) RUN(test_why_storm);
     if (only == NULL || strcmp(only, "bell_data_eof") == 0) RUN(test_bell_data_eof);
