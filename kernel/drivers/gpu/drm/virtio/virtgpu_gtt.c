@@ -65,7 +65,7 @@ static_assert(VGTT_BUDDY_UNITS == VGTT_BLOCK / VGTT_UNIT);
 #define VGTT_BLOCK_DEADLINE	(15 * HZ)			/* a buffer makes room for its blocks this long; then it takes only what is free */
 #define VGTT_SHORT_HOLD		(2 * HZ)			/* games' buffers larger than what was found then wait for no blocks for this long, or until GPU memory is freed */
 #define VGTT_PENDING_YOUNG	(3 * HZ)			/* a freed buffer is "about to come back" this long */
-#define VGTT_RETURN_WAIT	(HZ / 10)			/* ... and nothing is swapped out for a game while some of it did within this long */
+#define VGTT_RETURN_WAIT	(HZ / 10)			/* ... and for this long a game's buffer waits for it before others are swapped out */
 #define VGTT_PENDING_WAIT	(2 * HZ)			/* longest an allocation waits for it */
 #define VGTT_OOM_WAIT		HZ				/* longest the OOM killer waits for it */
 #define VGTT_RETRY_MIN		(HZ / 10)			/* failed refill / pool give: retry after this, doubling ... */
@@ -557,7 +557,7 @@ static enum vgtt_vacated vgtt_block_vacate(unsigned int cost, struct page **page
 
 /*
  * A 2 MiB block of the normal zone, not cleared.  It is the only zone that has room for the kernel's own memory, and GPU buffers neither move nor can be swapped: the
- * last resort, and only while the kernel can still grow there (vgtt_normal_spare).  *@room: VGTT_VACATE_NOMEM if there is one, once something is reclaimed.
+ * last resort, and only while the kernel can still grow there (vgtt_normal_spare).  *@room: VGTT_VACATE_NOMEM if there is one, once something is reclaimed; VGTT_VACATE_BUSY: another place may do.
  */
 static struct page *vgtt_block_normal(enum vgtt_vacated *room)
 {
@@ -568,10 +568,10 @@ static struct page *vgtt_block_normal(enum vgtt_vacated *room)
 	if (vgtt_normal_spare() <= 0)
 		return NULL;
 	page = vgtt_block_alloc((GFP_HIGHUSER & ~__GFP_RECLAIM) | __GFP_NOMEMALLOC);
-	if (page)
+	if (page || *room == VGTT_VACATE_NOMEM)
 		return page;
 	here = virtio_gpu_vacate(ZONE_NORMAL, VGTT_VACATE_ANY, blocks);
-	if (here == VGTT_VACATE_NOMEM)
+	if (here == VGTT_VACATE_NOMEM || here == VGTT_VACATE_BUSY)
 		*room = here;
 	if (here == VGTT_VACATED) {
 		page = blocks[0];
@@ -589,15 +589,19 @@ static bool vgtt_reclaim(void)
 
 /*
  * A game that starts a new level has just freed the old one: its memory is on the way back (vgtt.pending), and nobody has to be swapped out for it.  True: some
- * came.  When none does for VGTT_RETURN_WAIT, the next buffers do not wait for it either, until some comes.
+ * came.  When none does for VGTT_RETURN_WAIT, the next buffers do not wait for it either, until some comes.  A buffer waits that long in all, not for each of its blocks:
+ * others may take what comes.
  */
-static bool vgtt_wait_returning(void)
+static bool vgtt_wait_returning(const struct vgtt_clock *clock)
 {
+	const long whole = (long)(clock->start + VGTT_RETURN_WAIT - jiffies);
 	struct virtio_gpu_gtt *g;
 	bool soon;
 	long left;
 	u64 seq;
 
+	if (whole <= 0)
+		return false;
 	spin_lock(&vgtt.lock);
 	seq = vgtt.freed_pages;
 	g = list_empty(&vgtt.pending) ? NULL : list_last_entry(&vgtt.pending, struct virtio_gpu_gtt, pend);
@@ -605,8 +609,8 @@ static bool vgtt_wait_returning(void)
 	spin_unlock(&vgtt.lock);
 	if (!soon)
 		return false;
-	left = wait_event_killable_timeout(vgtt.free_wq, READ_ONCE(vgtt.freed_pages) != seq, VGTT_RETURN_WAIT);
-	if (!left) {
+	left = wait_event_killable_timeout(vgtt.free_wq, READ_ONCE(vgtt.freed_pages) != seq, whole);
+	if (!left && whole > VGTT_RETURN_WAIT / 2) {
 		spin_lock(&vgtt.lock);
 		vgtt.stuck.freed_pages = seq;
 		vgtt.stuck.until = jiffies + VGTT_PENDING_YOUNG;
@@ -624,7 +628,7 @@ static bool vgtt_wait_returning(void)
  */
 static struct page *vgtt_block_get(enum vgtt_class cls, bool zero, struct vgtt_clock *clock)
 {
-	unsigned int dry = 0, busy = 0;
+	unsigned int dry = 0;
 	struct page *page;
 
 	for (;;) {
@@ -645,16 +649,19 @@ static struct page *vgtt_block_get(enum vgtt_class cls, bool zero, struct vgtt_c
 			goto cleared;
 		if (!vgtt_clock_patient(clock) || fatal_signal_pending(current))
 			return NULL;
-		if (cls == VGTT_GAME && vgtt_wait_returning())
+		if (cls == VGTT_GAME && vgtt_wait_returning(clock))
 			continue;
 		room = vgtt_block_vacate(VGTT_VACATE_ANY, &page);
 		if (page)
 			break;
-		if (room == VGTT_VACATE_BUSY && ++busy % 4)
-			continue;
-		page = vgtt_block_normal(&room);
+		if (room != VGTT_VACATE_BUSY)
+			page = vgtt_block_normal(&room);
 		if (page)
 			break;
+		if (room == VGTT_VACATE_BUSY) {		/* there are places not tried yet */
+			cond_resched();
+			continue;
+		}
 		freed = room == VGTT_VACATE_NOMEM && vgtt_reclaim();
 		if (freed && ++dry % 4)
 			continue;

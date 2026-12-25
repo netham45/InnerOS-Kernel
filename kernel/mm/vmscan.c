@@ -6623,7 +6623,7 @@ static bool allow_direct_reclaim(pg_data_t *pgdat)
 		if (!zone_reclaimable_pages(zone))
 			continue;
 
-		pfmemalloc_reserve += min_wmark_pages(zone);
+		pfmemalloc_reserve += zone->_watermark[WMARK_MIN];	/* LKL: without watermark_boost, which kswapd works off: everybody would wait for that */
 		free_pages += zone_page_state_snapshot(zone, NR_FREE_PAGES);
 	}
 

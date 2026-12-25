@@ -514,6 +514,17 @@ void virtio_gpu_contig_fini(void)
 
 #define VACATE_WINDOW	64	/* pageblocks looked at for the cheapest one: about a millisecond */
 
+#define VACATE_FAILED	8192	/* pageblocks: 16 GiB */
+
+/*
+ * The places of each zone that did not empty in the last tenth of a second: the others get their turn first.  A place with a page that does not move now may stay the cheapest
+ * of its window for seconds, and everybody would try it over and over.
+ */
+static struct {
+	DECLARE_BITMAP(map, VACATE_FAILED);
+	unsigned long since;
+} vacate_failed[MAX_NR_ZONES];
+
 /*
  * The cheapest pageblock of @zone to empty: of the next VACATE_WINDOW from *@cursor on, or of the first window that has one that costs no more than *@cost, which
  * is then what it costs.  0: none in the whole zone.
@@ -522,6 +533,7 @@ static unsigned long vacate_find(struct zone *zone, atomic_t *cursor, unsigned i
 {
 	unsigned long start = pageblock_align(zone->zone_start_pfn), blocks, i, at, best = 0;
 	unsigned int least = UINT_MAX;
+	const unsigned long *failed = vacate_failed[zone_idx(zone)].map;
 
 	if (!populated_zone(zone) || zone_end_pfn(zone) < start + pageblock_nr_pages)
 		return 0;
@@ -530,7 +542,8 @@ static unsigned long vacate_find(struct zone *zone, atomic_t *cursor, unsigned i
 	for (i = 1; i <= blocks && least; i++) {
 		unsigned long pfn = start + at * pageblock_nr_pages;
 		bool used = false;
-		unsigned int c = get_pageblock_migratetype(pfn_to_page(pfn)) == MIGRATE_MOVABLE ? vacate_cost(pfn, &used) : UINT_MAX;
+		unsigned int c = !test_bit(pfn / pageblock_nr_pages % VACATE_FAILED, failed) &&
+				 get_pageblock_migratetype(pfn_to_page(pfn)) == MIGRATE_MOVABLE ? vacate_cost(pfn, &used) : UINT_MAX;
 
 		at = (at + 1) % blocks;
 		if (used && c < least) {	/* not the screen's, not the kernel's, and not free already */
@@ -549,6 +562,21 @@ static unsigned long vacate_find(struct zone *zone, atomic_t *cursor, unsigned i
 	return best;
 }
 
+/* The free pages alloc_migration_target finds without reclaim. */
+static long vacate_room(void)
+{
+	long room = 0;
+	int i;
+
+	for (i = 0; i <= ZONE_MOVABLE; i++) {
+		struct zone *zone = &NODE_DATA(0)->node_zones[i];
+
+		if (populated_zone(zone))
+			room += max((long)zone_page_state(zone, NR_FREE_PAGES) - (long)min_wmark_pages(zone) - zone->lowmem_reserve[ZONE_MOVABLE], 0L);
+	}
+	return room;
+}
+
 /*
  * Empties one pageblock of zone @idx, the cheapest there is, if it costs no more than @cost, and hands it over as VGTT_VACATE_BLOCKS blocks of 2 MiB, not cleared.
  * Compaction gathers free pages and backs off after failures; this makes room out of page cache, at once, and nobody else can take it.  Cache is dropped only from a
@@ -556,17 +584,34 @@ static unsigned long vacate_find(struct zone *zone, atomic_t *cursor, unsigned i
  */
 enum vgtt_vacated virtio_gpu_vacate(enum zone_type idx, unsigned int cost, struct page **blocks)
 {
+	static atomic_long_t moving;	/* pages the callers are moving at most */
 	static atomic_t cursor[MAX_NR_ZONES];
-	unsigned long pfn = vacate_find(&NODE_DATA(0)->node_zones[idx], &cursor[idx], &cost);
-	gfp_t gfp = cost ? GFP_KERNEL & ~__GFP_DIRECT_RECLAIM : GFP_KERNEL;
+	unsigned long pfn, npages;
 	unsigned int i;
+	gfp_t gfp;
 	int ret;
 
+	if (time_after(jiffies, READ_ONCE(vacate_failed[idx].since) + HZ / 10)) {
+		WRITE_ONCE(vacate_failed[idx].since, jiffies);
+		bitmap_zero(vacate_failed[idx].map, VACATE_FAILED);
+	}
+	pfn = vacate_find(&NODE_DATA(0)->node_zones[idx], &cursor[idx], &cost);
 	if (!pfn)
 		return VGTT_VACATE_NONE;
-	ret = lkl_alloc_pageblock(pfn, VGTT_VACATE_ORDER, gfp | __GFP_NORETRY | __GFP_NOWARN);
-	if (ret)
-		return ret == -ENOMEM ? VGTT_VACATE_NOMEM : VGTT_VACATE_BUSY;
+	gfp = cost ? GFP_KERNEL & ~__GFP_DIRECT_RECLAIM : GFP_KERNEL;
+	/* a place that can only be emptied halfway is not begun: what was moved would have been moved for nothing */
+	npages = min_t(unsigned long, cost, pageblock_nr_pages);
+	if (atomic_long_add_return(npages, &moving) > vacate_room() && npages)
+		ret = -ENOMEM;
+	else
+		ret = lkl_alloc_pageblock(pfn, VGTT_VACATE_ORDER, gfp | __GFP_NORETRY | __GFP_NOWARN);
+	atomic_long_sub(npages, &moving);
+	if (ret == -ENOMEM)
+		return VGTT_VACATE_NOMEM;
+	if (ret) {
+		set_bit(pfn / pageblock_nr_pages % VACATE_FAILED, vacate_failed[idx].map);
+		return VGTT_VACATE_BUSY;
+	}
 	for (i = 0; i < VGTT_VACATE_BLOCKS; i++)
 		blocks[i] = pfn_to_page(pfn + ((unsigned long)i << VGTT_VACATE_ORDER));
 	return VGTT_VACATED;
