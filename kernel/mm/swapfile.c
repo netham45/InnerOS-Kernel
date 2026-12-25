@@ -1356,6 +1356,27 @@ struct block_device *swap_disk_sector(swp_entry_t slot, sector_t *sector)
 }
 EXPORT_SYMBOL_GPL(swap_disk_sector);
 
+static const struct block_device_operations *zram_fops;
+static int (*zram_neighbours)(struct block_device *bdev, pgoff_t offset, pgoff_t *offsets);
+
+void swap_disk_set_neighbours(const struct block_device_operations *fops,
+			      int (*neighbours)(struct block_device *bdev, pgoff_t offset, pgoff_t *offsets))
+{
+	zram_neighbours = neighbours;
+	smp_store_release(&zram_fops, fops);
+}
+EXPORT_SYMBOL_GPL(swap_disk_set_neighbours);
+
+int swap_disk_neighbours(swp_entry_t entry, pgoff_t offsets[SWAP_DISK_CHUNK])
+{
+	struct swap_info_struct *si = swp_swap_info(entry);
+
+	if ((data_race(si->flags) & (SWP_BLKDEV | SWP_SYNCHRONOUS_IO)) != (SWP_BLKDEV | SWP_SYNCHRONOUS_IO) ||
+	    si->bdev->bd_disk->fops != smp_load_acquire(&zram_fops))
+		return 0;
+	return zram_neighbours(si->bdev, swp_offset(entry), offsets);
+}
+
 static BLOCKING_NOTIFIER_HEAD(swap_disk_off);
 
 int swap_disk_off_register(struct notifier_block *nb)

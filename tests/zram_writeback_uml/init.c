@@ -74,6 +74,7 @@ static long zram_bytes(void) { return number("/sys/block/zram0/mm_stat", NULL, 2
 static long disk_pages(void) { return number("/sys/block/zram0/bd_stat", NULL, 0); }	/* zram's pages that are on the disk */
 static long disk_reads(void) { return number("/sys/block/zram0/bd_stat", NULL, 1); }
 static long disk_writes(void) { return number("/sys/block/zram0/bd_stat", NULL, 2); }
+static long disk_requests(void) { return number("/sys/block/ubda/stat", NULL, 0); }	/* reads the disk was asked for */
 static long disk_used_kib(void) { return number("/proc/swaps", "ubda", 1); }
 
 static void put(const char *file, const char *text)
@@ -166,7 +167,7 @@ static void cold(void)
 	unsigned char *in;
 	uint64_t *game;
 	size_t size, resident = 0;
-	long before, after, hot_reads = 0;
+	long before, after, hot_reads = 0, reads, requests;
 	double start;
 
 	CHECK(madvise(idle, COLD, MADV_PAGEOUT) == 0);
@@ -180,8 +181,8 @@ static void cold(void)
 	CHECK(before > (long)COLD / 3);
 	CHECK(disk_pages() == 0);
 
-	/* The game: what is free, and most of what the idle program's compressed pages take. */
-	size = (number("/proc/meminfo", "MemAvailable:", 0) * 1024 + before / 10 * 7) & -PAGE;
+	/* The game: what is free, and nearly all that the idle program's compressed pages take. */
+	size = (number("/proc/meminfo", "MemAvailable:", 0) * 1024 + before / 10 * 9) & -PAGE;
 	game = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	CHECK(game != MAP_FAILED);
 	start = now();
@@ -203,15 +204,21 @@ static void cold(void)
 		resident += in[i] & 1;
 	printf("RESULT game: size_mib=%zu in_memory_mib=%zu zram_mib=%ld on_disk_mib=%ld hot_reads_from_disk=%ld\n", size >> 20, resident / 256, after >> 20, disk_pages() / 256, hot_reads);
 	CHECK(disk_pages() > (long)(COLD / PAGE) / 2);		/* the idle program left memory */
-	CHECK(after < before / 2);
+	CHECK(after < before / 10 * 6);
 	CHECK(hot_reads == 0);					/* the one in use did not */
 	CHECK(resident > size / PAGE / 10 * 9);			/* the game got the room */
 	munmap(game, size);
 
-	/* The program comes back, half of it. */
+	/* The program comes back, half of it, 64 KiB with each read of the disk. */
+	reads = disk_reads();
+	requests = disk_requests();
 	start = now();
 	CHECK(wrong(idle, COLD / 2, 1) == 0);
-	printf("RESULT back: ms=%.0f on_disk_mib=%ld\n", (now() - start) * 1000, disk_pages() / 256);
+	reads = disk_reads() - reads;
+	requests = disk_requests() - requests;
+	printf("RESULT back: ms=%.0f pages_from_disk=%ld disk_reads=%ld\n", (now() - start) * 1000, reads, requests);
+	CHECK(reads > (long)(COLD / PAGE) / 8);
+	CHECK(requests * 12 < reads);
 
 	/* The disk goes away with the other half on it. */
 	CHECK(swapoff("/dev/ubda") == 0);

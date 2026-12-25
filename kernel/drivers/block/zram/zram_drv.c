@@ -579,12 +579,13 @@ retry:
  * spinlocks, where no other swap slot may be freed: the worker gives them back.
  */
 #define ZRAM_IDLE_SEC	30
-#define ZRAM_CHUNK	16
+#define ZRAM_CHUNK	SWAP_DISK_CHUNK
 
 struct zram_chunk {
 	struct list_head node;		/* on zram->wb_dead */
 	unsigned long live;		/* a bit per page still kept here */
 	swp_entry_t slot[ZRAM_CHUNK];	/* 0: given back */
+	u32 index[ZRAM_CHUNK];		/* the page's place on the zram device */
 };
 
 static struct kmem_cache *zram_chunk_cache;
@@ -611,6 +612,32 @@ static void zram_chunk_put(struct zram *zram, unsigned long element)
 	spin_unlock(&zram->wb_dead_lock);
 	atomic64_dec(&zram->stats.bd_count);
 	queue_work(zram_wb_wq, &zram->wb_work);
+}
+
+/* linux/swap_disk.h: what swap reads along with this page */
+static int zram_chunk_pages(struct block_device *bdev, pgoff_t index, pgoff_t *offsets)
+{
+	struct zram *zram = bdev->bd_disk->private_data;
+	struct zram_chunk *chunk;
+	unsigned int i;
+	int n = 0;
+
+	if (!zram_test_flag(zram, index, ZRAM_WB) || zram->backing_dev)
+		return 0;
+	if (!offsets)
+		return 1;
+
+	zram_slot_lock(zram, index);
+	if (zram_test_flag(zram, index, ZRAM_WB)) {
+		chunk = zram_chunk_of(zram_get_element(zram, index));
+		spin_lock(&zram->wb_dead_lock);
+		for (i = 0; i < ZRAM_CHUNK; i++)
+			if (chunk->live & BIT(i))
+				offsets[n++] = chunk->index[i];
+		spin_unlock(&zram->wb_dead_lock);
+	}
+	zram_slot_unlock(zram, index);
+	return n;
 }
 
 static void zram_free_dead_slots(struct zram *zram)
@@ -1874,6 +1901,7 @@ static bool zram_write_idle_chunk(struct zram *zram, struct page **pages)
 	}
 	INIT_LIST_HEAD(&chunk->node);
 	chunk->live = GENMASK(nr - 1, 0);
+	memcpy(chunk->index, index, nr * sizeof(index[0]));
 	atomic64_add(nr, &zram->stats.bd_count);
 
 	for (i = 0; i < nr; i++) {
@@ -2115,11 +2143,13 @@ static int __init zram_wb_init(void)
 		kmem_cache_destroy(zram_chunk_cache);
 		return -ENOMEM;
 	}
+	swap_disk_set_neighbours(&zram_devops, zram_chunk_pages);
 	return 0;
 }
 
 static void zram_wb_exit(void)
 {
+	swap_disk_set_neighbours(NULL, NULL);
 	destroy_workqueue(zram_wb_wq);
 	kmem_cache_destroy(zram_chunk_cache);
 }

@@ -11,11 +11,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ZRAM = 'drivers/block/zram/zram_drv.c'
-FILES = ['mm/page_io.c', 'mm/swap.h', 'mm/swap_slots.c', 'mm/swap_state.c', 'mm/swapfile.c', 'include/linux/swap_disk.h',
-         'drivers/block/zram/Kconfig', 'drivers/block/zram/zram_drv.h', ZRAM]
+FILES = ['mm/' + n for n in ('memory.c', 'page_alloc.c', 'page_io.c', 'swap.h', 'swap_state.c', 'swapfile.c', 'swap_slots.c', 'vmscan.c')] + \
+        ['include/linux/' + n for n in ('mm.h', 'mmu_notifier.h', 'sched.h', 'swap_disk.h')] + \
+        ['drivers/block/zram/Kconfig', 'drivers/block/zram/zram_drv.h', ZRAM]
 IDLE = '#define ZRAM_IDLE_SEC\t30\n'
 CONFIG = ['CONFIG_64BIT=y', 'CONFIG_PRINTK=y', 'CONFIG_BUG=y', 'CONFIG_TTY=y', 'CONFIG_STDERR_CONSOLE=y', 'CONFIG_NULL_CHAN=y', 'CONFIG_BINFMT_ELF=y', 'CONFIG_PROC_FS=y',
-          'CONFIG_SYSFS=y', 'CONFIG_BLK_DEV_INITRD=y', 'CONFIG_FUTEX=y', 'CONFIG_POSIX_TIMERS=y', 'CONFIG_MULTIUSER=y', 'CONFIG_DEVTMPFS=y', 'CONFIG_SHMEM=y',
+          'CONFIG_SYSFS=y', 'CONFIG_BLK_DEV_INITRD=y', 'CONFIG_FUTEX=y', 'CONFIG_POSIX_TIMERS=y', 'CONFIG_HIGH_RES_TIMERS=y', 'CONFIG_MULTIUSER=y', 'CONFIG_DEVTMPFS=y', 'CONFIG_SHMEM=y',
           'CONFIG_TMPFS=y', 'CONFIG_BLOCK=y', 'CONFIG_BLK_DEV=y', 'CONFIG_BLK_DEV_UBD=y', 'CONFIG_SWAP=y', 'CONFIG_COMPACTION=y', 'CONFIG_MIGRATION=y',
           'CONFIG_ADVISE_SYSCALLS=y', 'CONFIG_VM_EVENT_COUNTERS=y', 'CONFIG_ZRAM=y', 'CONFIG_ZRAM_BACKEND_ZSTD=y', 'CONFIG_ZRAM_DEF_COMP_ZSTD=y', 'CONFIG_ZRAM_WRITEBACK=y',
           'CONFIG_ZRAM_WRITEBACK_SWAP=y', 'CONFIG_DEBUG_KERNEL=y', 'CONFIG_PROVE_LOCKING=y', 'CONFIG_DEBUG_ATOMIC_SLEEP=y', 'CONFIG_DEBUG_LIST=y',
@@ -40,7 +41,7 @@ def main():
 
     for name in FILES:
         put(src / name, (ROOT / 'kernel' / name).read_text())
-    for shim in (test / 'asm').iterdir():
+    for shim in (ROOT / 'tests/swap_reclaim_uml/asm').iterdir():
         put(src / 'arch/um/include/asm' / shim.name, shim.read_text())
 
     init = work / 'init'

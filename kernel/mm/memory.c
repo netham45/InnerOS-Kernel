@@ -50,6 +50,7 @@
 #include <linux/hugetlb.h>
 #include <linux/mman.h>
 #include <linux/swap.h>
+#include <linux/swap_disk.h>
 #include <linux/highmem.h>
 #include <linux/pagemap.h>
 #include <linux/printk.h>
@@ -4406,8 +4407,9 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 		ret = vmf_make_room(vmf);
 		if (ret)
 			goto out;
+		/* InnerOS: a page zram moved to the disk is read as from a disk, with its neighbours. */
 		if (data_race(si->flags & SWP_SYNCHRONOUS_IO) &&
-		    __swap_count(entry) == 1) {
+		    __swap_count(entry) == 1 && !swap_disk_neighbours(entry, NULL)) {
 			/* skip swapcache */
 			folio = alloc_swap_folio(vmf);
 			if (folio) {

@@ -12,6 +12,7 @@
 #include <linux/kernel_stat.h>
 #include <linux/mempolicy.h>
 #include <linux/swap.h>
+#include <linux/swap_disk.h>
 #include <linux/swapops.h>
 #include <linux/init.h>
 #include <linux/pagemap.h>
@@ -666,10 +667,35 @@ struct folio *swap_cluster_readahead(swp_entry_t entry, gfp_t gfp_mask,
 	struct blk_plug plug;
 	struct swap_iocb *splug = NULL;
 	bool page_allocated;
+	pgoff_t moved[SWAP_DISK_CHUNK];
+	int i, nr_moved;
 
 	/* InnerOS: a zero page is filled without a read (si->zeromap); its neighbours would be the only I/O. */
 	if (test_bit(offset, si->zeromap))
 		goto skip;
+
+	/* InnerOS: zram moved it to the disk with others, in one block: that is read whole, whatever vm.page-cluster says for pages in memory. */
+	nr_moved = swap_disk_neighbours(entry, moved);
+	if (nr_moved) {
+		blk_start_plug(&plug);
+		for (i = 0; i < nr_moved; i++) {
+			folio = __read_swap_cache_async(swp_entry(swp_type(entry), moved[i]),
+							gfp_mask, mpol, ilx, &page_allocated, false);
+			if (!folio)
+				continue;
+			if (page_allocated) {
+				swap_read_folio(folio, NULL);
+				if (moved[i] != entry_offset) {
+					folio_set_readahead(folio);
+					count_vm_event(SWAP_RA);
+				}
+			}
+			folio_put(folio);
+		}
+		blk_finish_plug(&plug);
+		lru_add_drain();
+		goto skip;
+	}
 
 	mask = swapin_nr_pages(offset) - 1;
 	/* InnerOS: vm.page-cluster is raised for the disk's 64 KiB blocks.  A device in memory has none: keep it at the stock 8 pages. */

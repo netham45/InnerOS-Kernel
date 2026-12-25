@@ -16,6 +16,7 @@
 #include <linux/gfp.h>
 #include <linux/pagemap.h>
 #include <linux/swap.h>
+#include <linux/swap_disk.h>
 #include <linux/bio.h>
 #include <linux/swapops.h>
 #include <linux/writeback.h>
@@ -746,7 +747,7 @@ void swap_read_folio(struct folio *folio, struct swap_iocb **plug)
 	if (data_race(sis->flags & SWP_FS_OPS)) {
 		LKL_PF_SWAP_SUBMIT(MEM_SWAP_READ, folio, LKL_PF_SWAP_FS,
 			file_inode(sis->swap_file)->i_sb->s_dev, swap_read_folio_fs(folio, plug));
-	} else if (synchronous) {
+	} else if (synchronous && (!folio_test_swapcache(folio) || !swap_disk_neighbours(folio->swap, NULL))) {
 		swap_read_folio_bdev_sync(folio, sis);
 	} else {
 		swap_read_folio_bdev_async(folio, sis);
