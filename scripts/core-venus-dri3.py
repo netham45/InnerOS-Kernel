@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Run the Venus DRI3 fixture on the canonical Ubuntu guest and matched native gpud.
 
+Build the blob with CORE_CFLAGS_EXTRA='-DLKL_GPU_STAGING=1 -DLKL_GPU_ZC_PRESENT=0': the host gpud maps no guest pages and has no presenter, so the console's
+values (core/include/lkl_target.h) refuse virgl here.
+
 Use an owned, resettable FreeBSD 14 slot. --blob is the sealed kernel/core
 under test; --frontend-ref identifies the exact ps5_wayland commit. The
 runner installs the native GPU build prerequisites into the disposable

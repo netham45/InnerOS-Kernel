@@ -91,7 +91,7 @@ Which resource decides: for TRANSFER3D it is the resource itself (`v[0]`); for C
 `dev_gpu_virgl.inc` (probe at anchor open, attach via runs with per-resource fallback to staging, in-place TRANSFER3D path with no push/pull/release), tests: the fake server implements
 0x10A/0x10A1 with the test guest RAM as its iov; `test_virgl_inplace_backing` covers a four-run resource (TO then FROM host, no 0x106/0x107/0x108), 300 runs = three chunks with a full-frame
 round trip, a refused chunk (zero-copy target: that resource alone gets OUT_OF_MEMORY with no 0x104/0x106/0x107, the next attach is in place), delayed in-place transfers (fence after the transfer) and a DETACH right behind one.
-The staging tests (`use_staging()`, FreeBSD value `LKL_GPU_STAGING=1`, `core_gpu_host.py --staging/--freebsd`) cover the old-server fallback; `test_inplace_orphan_hold` covers the EOF hold; `test_rammap_many` (core_mm_host --ps5) 64 segments per call, 300 live calls and the 1 GiB cap; `tests/ps5_rammap_host` the packed arena.
+The staging tests (`use_staging()`, `LKL_GPU_STAGING=1`, `core_gpu_host.py --staging`) cover the old-server fallback; `test_inplace_orphan_hold` covers the EOF hold; `test_rammap_many` (core_mm_host --ps5) 64 segments per call, 300 live calls and the 1 GiB cap; `tests/ps5_rammap_host` the packed arena.
 
 ## Residual risk
 A server holding a read-write window of guest RAM can write any guest page in it (RAMMAP is per process and gpud is trusted host code like the other bridges); the window is only the runs of attached

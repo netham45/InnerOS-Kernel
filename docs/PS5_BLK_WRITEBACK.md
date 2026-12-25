@@ -1,6 +1,6 @@
 # virtio-blk write-back cache (PS5)
 
-The host tests (`core/dev/test/run.sh`) exercise write-back and write-through. The PS5 root ring is 4 MiB (prior console drain proof below). A swap disk has no such ring: the core places its pages itself, from 8 MiB of 64 KiB segment buffers (see "Swap layout"). FreeBSD builds leave `LKL_TARGET_BLK_WB_BYTES=0`, so both disks are write-through there.
+The host tests (`core/dev/test/run.sh`) exercise write-back and write-through. The PS5 root ring is 4 MiB (prior console drain proof below). A swap disk has no such ring: the core places its pages itself, from 8 MiB of 64 KiB segment buffers (see "Swap layout"). The FreeBSD test build takes the same value (core/include/lkl_target.h).
 
 ## Why
 

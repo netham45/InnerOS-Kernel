@@ -10,7 +10,7 @@ ifneq ($(filter $(LKL_TARGET),freebsd ps5),$(LKL_TARGET))
 $(error LKL_TARGET must be freebsd or ps5)
 endif
 CORE_BUILD ?= $(if $(strip $(CORE_VERSION)),build/core-$(CORE_VERSION)$(if $(filter 1,$(LKL_CORE_TEST)),-test),$(if $(filter 1,$(LKL_CORE_TEST)),build/core-test,build/core))$(if $(filter ps5,$(LKL_TARGET)),-ps5)$(if $(filter 1,$(CORE_SMP)),-smp)
-CORE_KERNEL_BUILD ?= $(if $(strip $(CORE_VERSION)),build/core-kernel-$(CORE_VERSION),build/core)$(if $(filter 1,$(CORE_PS5_KERNEL)),-ps5)$(if $(filter 1,$(CORE_THP)),-thp)$(if $(filter 1,$(CORE_SMP)),-smp)
+CORE_KERNEL_BUILD ?= $(if $(strip $(CORE_VERSION)),build/core-kernel-$(CORE_VERSION),build/core)$(if $(filter ps5,$(LKL_TARGET)),-ps5)$(if $(filter 1,$(CORE_THP)),-thp)$(if $(filter 1,$(CORE_SMP)),-smp)
 CORE_CONTAINER_IMAGE ?= localhost/lklfb-ps5-build:latest
 CORE_CC ?= gcc
 CORE_LD ?= ld
@@ -20,8 +20,8 @@ CORE_LKL_SOURCE ?= vendor/lkl
 CORE_JOBS ?= 2
 CORE_KERNEL_CACHE ?= $(HOME)/.cache/lkl-core/kernel-v1
 CORE_KERNEL_CACHE_GB ?= 12
-# PS5 kernel (config/lkl-ps5.config: 256 MiB vmalloc window, /proc counters, scanout contiguity).  Implied by LKL_TARGET=ps5; the kernel is stock 4 KiB either way.
-CORE_PS5_KERNEL ?= $(if $(filter ps5,$(LKL_TARGET)),1,0)
+# The console's kernel fragment (config/lkl-ps5.config: 256 MiB vmalloc window, /proc counters, scanout contiguity), also the FreeBSD test build's: the kernel is stock 4 KiB either way.
+CORE_PS5_KERNEL ?= 1
 # Opt-in PS5 guest THP (docs/PS5_PT_CAPACITY_DESIGN.md L1): the kernel gets config/lkl-ps5-thp.config AND the core defines LKL_PS5_MAP2M (2 MiB leaf capability); both or neither (pack.py enforces it). Default OFF.
 CORE_THP ?= 0
 ifeq ($(CORE_THP),1)
@@ -29,16 +29,20 @@ ifneq ($(CORE_PS5_KERNEL),1)
 $(error CORE_THP=1 needs the PS5 kernel (LKL_TARGET=ps5))
 endif
 endif
-CORE_CONTAINERS ?= 0              # 1: kernel gets config/lkl-containers.fragment (container runtimes, guest firewalls, VPNs; the PS5 release has it)
+# The release recipe (ps5/release/core.env) has both; the FreeBSD build is its test build and has them too.
+# 1: kernel gets config/lkl-containers.fragment (container runtimes, guest firewalls, VPNs).
+CORE_CONTAINERS ?= $(if $(filter freebsd,$(LKL_TARGET)),1,0)
 # 1: host USB devices over USB/IP: the guest kernel gets config/lkl-usb.fragment (vhci_hcd and the class drivers).
-CORE_USBIP ?= 0
+CORE_USBIP ?= $(if $(filter freebsd,$(LKL_TARGET)),1,0)
 # 1: SMP kernel fragment and core-side multi-token support (default off).
 CORE_SMP ?= 0
 # Opt-in release diagnostic kernel: hung-task reports, paired with LKL_SLEEP_DIAG in ps5/release/core.env.
 CORE_DIAG ?= 0
 # The PS5 profiler requests and drains stack samples for each CPU;
 # keep FreeBSD's SMP polling path and unused diagnostic ABI unchanged.
-CORE_KCFLAGS = $(KCFLAGS)$(if $(and $(filter ps5,$(LKL_TARGET)),$(filter 1,$(CORE_SMP))), -DLKL_PS5_TOKEN_SAMPLER=1)$(if $(and $(filter 1,$(CORE_SMP)),$(filter 1,$(CORE_DIAG))), -DLKL_CURRENT_DIAG=1)
+# What the release recipe's KCFLAGS adds to the console's kernel.
+CONSOLE_KCFLAGS = -DLKL_FAULT_SPLIT=1 -DLKL_FUTEX_WORD_PROBE=1
+CORE_KCFLAGS = $(KCFLAGS)$(if $(filter freebsd,$(LKL_TARGET)), $(CONSOLE_KCFLAGS))$(if $(and $(filter ps5,$(LKL_TARGET)),$(filter 1,$(CORE_SMP))), -DLKL_PS5_TOKEN_SAMPLER=1)$(if $(and $(filter 1,$(CORE_SMP)),$(filter 1,$(CORE_DIAG))), -DLKL_CURRENT_DIAG=1)
 LKL_CORE_TEST ?= 0
 # Keep debug symbols and assertions in test/diagnostic builds only.
 CORE_DEBUG_CFLAGS = $(if $(filter 1,$(LKL_CORE_TEST) $(CORE_DIAG)),-g,-g0 -DNDEBUG)
@@ -122,7 +126,14 @@ CORE_SOURCES += core/target/ps5/ps5_hwdiag.c core/target/ps5/ps5_hwdiag_fmt.c   
 CORE_SOURCES += core/target/ps5/ps5_hwdecomp.c core/target/ps5_hwdecomp/ps5_hwdecomp_lib.c   # opt-in hardware decompression experiment (ps5_hwdecomp=1; docs/PS5_HWDECOMP.md); the library has no firmware fact in it, so it lives outside the literal-lint tree core/target/ps5
 CORE_PS5_PACK = --ps5-container $(CORE_BUILD)/lkl-core-ps5.blob
 CORE_LDS = core/build/blob-ps5.lds
+else
+# The console's size-dispatched memcpy/memset/memmove (nothing of Sony's in it); the rest of the console's options are in core/include/lkl_target.h.
+CORE_CFLAGS += -DLKL_TARGET_MEM_FAST=1
+CORE_SOURCES += core/target/ps5/ps5_mem.c
 endif
+# A test's own -D for an option whose console value it cannot run (say why where it is passed).
+CORE_CFLAGS_EXTRA ?=
+CORE_CFLAGS += $(CORE_CFLAGS_EXTRA)
 CORE_LDS ?= core/build/blob.lds
 CORE_OBJECTS = $(addprefix $(CORE_BUILD)/obj/,$(addsuffix .o,$(basename $(CORE_SOURCES))))
 

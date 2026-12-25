@@ -74,6 +74,7 @@ def main():
                'CORE_THP=' + args.thp,
                'CORE_SMP=' + args.smp, 'CORE_DIAG=' + args.diag, 'CORE_USBIP=' + args.usbip,
                'LKL_TARGET=' + args.lkl_target, 'PS5_CORE_STAGES=' + args.ps5_stages,
+               'CORE_CFLAGS_EXTRA=' + os.environ.get('CORE_CFLAGS_EXTRA', ''),
                'PS5_EXTRA_CFLAGS=' + args.ps5_extra_cflags]
     required = [make, args.cc, args.ld, args.objcopy, args.objdump, 'as', 'ar', 'nm',
                 'flex', 'bison', 'm4', 'bc', 'perl', 'git', 'depmod']

@@ -155,7 +155,9 @@ def build_blob(side, out):
         log('old blob already built')
     else:
         log(f'building the {side} core test blob on kvmhost')
-        r = kvm(f'cd {tree} && make core-blob PRIVATE=tb-{side} LKL_CORE_TEST=1 CORE_JOBS=12 '
+        # The core takes the console's options (core/include/lkl_target.h) except two this bed cannot run: its gpud is the host build, which maps no guest
+        # pages (RESOURCE_ATTACH_RUNS is compiled into the PS5 build only), and it has no presenter to export a scanout image to.
+        r = kvm(f"cd {tree} && CORE_CFLAGS_EXTRA='-DLKL_GPU_STAGING=1 -DLKL_GPU_ZC_PRESENT=0' make core-blob PRIVATE=tb-{side} LKL_CORE_TEST=1 CORE_SMP=1 CORE_JOBS=12 "
                 f'CORE_LKL_SOURCE={KVM}/src/lkl.git > {KVM}/{side}-blob-build.log 2>&1; echo EXIT=$?; tail -5 {KVM}/{side}-blob-build.log',
                 timeout=3600)
         (out / 'blob-build.txt').write_text(r.stdout)

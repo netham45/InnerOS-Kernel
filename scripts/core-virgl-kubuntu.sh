@@ -3,6 +3,8 @@
 # Usage: LKL_BLOB=build/.../lkl-core.bin sh scripts/core-virgl-kubuntu.sh up
 #        sh scripts/core-virgl-kubuntu.sh down
 # The guest image is never changed in place; slot down/reset discards its overlay.
+# Build the blob with CORE_CFLAGS_EXTRA='-DLKL_GPU_STAGING=1 -DLKL_GPU_ZC_PRESENT=0': this host server maps no guest pages and has no presenter, so
+# the console's values (core/include/lkl_target.h) refuse virgl here.
 set -eu
 cd /home/netham45/lkl-kernel
 export KVM_KMOD_KEY=/home/netham45/lkl-freebsd/vm/id_ed25519

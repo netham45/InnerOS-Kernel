@@ -674,9 +674,6 @@ gpu_live_tick(struct gpu_dev *g)
 #ifndef LKL_GPU_SLOW_JOB
 #define LKL_GPU_SLOW_JOB 0
 #endif
-#ifndef LKL_GPU_SLOW_JOB_MS
-#define LKL_GPU_SLOW_JOB_MS 2000u
-#endif
 #if LKL_GPU_SLOW_JOB
 static lkl_u32 sj_n, sj_cur_type, sj_cur_ctx;
 static lkl_u64 sj_cur_start;

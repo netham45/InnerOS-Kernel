@@ -18,6 +18,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "lkl_core_abi.h"
+#include "lkl_target.h"
 #include "iso_boot.h"
 #include "hostfs_cmd.h"
 #include "lkl_core_test_abi.h"
@@ -524,6 +525,13 @@ static int boot(int argc, char **argv)
             a.disks[a.ndisks++].flags = ro ? LKL_BOOT_F_DISK_RO : 0;
         } else usage();
     }
+#ifdef LKL_BOOT_MAX_CPUS
+    if (!a.ncpus) {             /* the console's Game CPU set (core/include/lkl_target.h), as far as this host has that many; --ncpus 1 for a test that needs one */
+        const long online = sysconf(_SC_NPROCESSORS_ONLN);
+        const unsigned console = LKL_TARGET_PS5_CPU_COUNT(0);
+        a.ncpus = online > 0 && (unsigned long)online < console ? (lkl_u32)online : console;
+    }
+#endif
     if (iso && iso_boot_prepare(iso, &a, &initrd, iso_cmdline, sizeof(iso_cmdline))) goto out;
     if (no_oracle) {                    /* L5: VKMS gets vkms.disable=1 (kernel patch), snd-aloop its stock enable=0: only the virtio-gpu card and the virtio-snd card remain */
         static char oracle[512];

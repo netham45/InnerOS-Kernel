@@ -82,6 +82,8 @@
  */
 #ifndef LKL_DEV_GPU_H
 #define LKL_DEV_GPU_H
+#include "lkl_target.h"     /* first: the build's trace options must be known before the defaults below */
+
 /* -DLKL_GPU_FENCE_TRACE=1 (default off, needs the context trace): the fence trace of dev_gpu.c; here because struct gpu_job carries a receive stamp under it. */
 #ifndef LKL_GPU_FENCE_TRACE
 #define LKL_GPU_FENCE_TRACE 0
@@ -89,10 +91,13 @@
 #if LKL_GPU_FENCE_TRACE && !LKL_TARGET_GPU_CTX_TRACE
 #error "LKL_GPU_FENCE_TRACE needs LKL_TARGET_GPU_CTX_TRACE"
 #endif
+/* -DLKL_GPU_SLOW_JOB=1: a job that starts this long after it was queued is reported (dev_gpu.c); here because the host test delays the server past it. */
+#ifndef LKL_GPU_SLOW_JOB_MS
+#define LKL_GPU_SLOW_JOB_MS 2000u
+#endif
 
 #include "dev_internal.h"
 #include "lkl_dev.h"
-#include "lkl_target.h"
 #include "dev_gpu_pipe.h"
 #include "gpu_frame_gap.h"
 

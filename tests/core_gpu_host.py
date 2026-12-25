@@ -24,10 +24,9 @@ def main():
     ap.add_argument("--blob-trace", action="store_true", help="build with LKL_GPU_BLOB_TRACE=1 (the refused-blob ring lines)")
     ap.add_argument("--region-stats", action="store_true", help="build with LKL_GPU_REGION_STATS=1 (the host-visible region occupancy ring lines)")
     ap.add_argument("--slow-job", action="store_true", help="build with LKL_GPU_SLOW_JOB=1 LKL_GPU_SLOW_JOB_MS=100 (the queued-job wait ring lines)")
-    ap.add_argument("--freebsd", action="store_true", help="build with the FreeBSD values of LKL_GPU_ASYNC_STATUS, LKL_GPU_STAGING and LKL_GPU_EDID")
-    ap.add_argument("--staging", action="store_true", help="build with LKL_GPU_STAGING=1 (the FreeBSD value: a resource whose server cannot map it in place is copied through staging)")
-    ap.add_argument("--no-edid", action="store_true", help="build with LKL_GPU_EDID=0 (the FreeBSD value: no VIRTIO_GPU_F_EDID, GET_EDID is ERR_UNSPEC)")
-    ap.add_argument("--legacy-status", action="store_true", help="build with LKL_GPU_ASYNC_STATUS=0 (the FreeBSD value: a virgl submit blocks the worker in the ordered SUBMIT_STATUS reply)")
+    ap.add_argument("--staging", action="store_true", help="build with LKL_GPU_STAGING=1 (not the console's value: a resource whose server cannot map it in place is copied through staging)")
+    ap.add_argument("--no-edid", action="store_true", help="build with LKL_GPU_EDID=0 (not the console's value: no VIRTIO_GPU_F_EDID, GET_EDID is ERR_UNSPEC)")
+    ap.add_argument("--legacy-status", action="store_true", help="build with LKL_GPU_ASYNC_STATUS=0 (not the console's value: a virgl submit blocks the worker in the ordered SUBMIT_STATUS reply)")
     ap.add_argument("--ctx-trace", action="store_true", help="compile the opt-in PS5 context diagnostics into the host gate")
     ap.add_argument("--res-trace", action="store_true", help="compile -DLKL_GPU_RES_TRACE=1 (the resource create/attach/detach/unref ring, dumped at a context's first refused stream)")
     ap.add_argument("--fence-trace", action="store_true", help="compile -DLKL_TARGET_GPU_CTX_TRACE=1 -DLKL_GPU_FENCE_TRACE=1 (the per-window fence ledger and the receive -> answered latency histogram)")
@@ -39,15 +38,20 @@ def main():
     a = ap.parse_args()
     os.makedirs(OUT, exist_ok=True)
     exe = os.path.join(OUT, "core_gpu_host" + ("_tsan" if a.tsan else "") + ("_asan" if a.asan else "") + ("_ctx_trace" if a.ctx_trace else ""))
-    cc = ["gcc", "-O1", "-g", "-pthread", "-Wall", "-Wextra", "-DLKL_HOST_TEST", "-DLKL_DEV_TEST", "-DLKL_CORE_TEST=1", "-DLKL_TARGET_GUEST_POINTER=1", "-std=gnu11",
+    cc = ["gcc", "-O1", "-g", "-pthread", "-Wall", "-Wextra", "-DLKL_HOST_TEST", "-DLKL_DEV_TEST", "-DLKL_CORE_TEST=1", "-std=gnu11",
           "-I" + os.path.join(ROOT, "core", "bridge"), "-I" + DEV, "-I" + HOST, "-I" + os.path.join(ROOT, "core", "include"),
           "-I" + os.path.join(ROOT, "kernel", "arch", "lkl", "include")]
-    cc.append("-DLKL_GPU_ASYNC_STATUS=0" if (a.freebsd or a.legacy_status) else "-DLKL_GPU_ASYNC_STATUS=1")   # the PS5 value by default (the asynchronous SUBMIT_STATUS); the FreeBSD value with --freebsd or --legacy-status
-    cc.append("-DLKL_GPU_STAGING=1" if (a.freebsd or a.staging) else "-DLKL_GPU_STAGING=0")   # the PS5 value by default (zero-copy only); the FreeBSD value with --freebsd or --staging
-    cc.append("-DLKL_GPU_EDID=0" if (a.freebsd or a.no_edid) else "-DLKL_GPU_EDID=1")   # the PS5 value by default (VIRTIO_GPU_F_EDID + a generated EDID); the FreeBSD value with --freebsd or --no-edid
-    if a.freebsd:
-        exe += "_freebsd"
+    # The build takes the console's options (core/include/lkl_target.h) except zero-copy presentation: the mock server exports no scanout image, so virgl would be
+    # refused (the zc tests turn gpu_zc_present on themselves).
+    cc.append("-DLKL_GPU_ZC_PRESENT=0")
+    # Each flag below replaces a console value, to test the path the console does not run.
+    if a.legacy_status:
+        cc.append("-DLKL_GPU_ASYNC_STATUS=0")           # the blocking SUBMIT_STATUS wait, for a server without the ordered reply
+    if a.staging:
+        cc.append("-DLKL_GPU_STAGING=1")                # the staging copy, for a server without RESOURCE_ATTACH_RUNS
+        exe += "_staging"
     if a.no_edid:
+        cc.append("-DLKL_GPU_EDID=0")
         exe += "_noedid"
     if a.legacy_status:
         exe += "_legacystatus"

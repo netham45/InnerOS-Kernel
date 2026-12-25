@@ -5,6 +5,14 @@
   "output_policy": "Use a new output directory per invocation. Preserve/bank existing cited build outputs before a full suite reuses them. Direct vec/proc/dev runners receive invocation-unique output paths.",
   "tasks": [
     {
+      "name": "console_options_host",
+      "command": [
+        "{python}",
+        "tests/console_options_host.py"
+      ],
+      "scope": "The FreeBSD test build takes every console option that is not Sony-only"
+    },
+    {
       "name": "test_setup_transport",
       "command": [
         "{python}",
