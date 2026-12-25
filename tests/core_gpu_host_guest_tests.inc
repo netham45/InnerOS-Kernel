@@ -153,6 +153,25 @@ static void test_guest_venus_blob(void)
     CHECK(c_blob_pages(1, 51, 0, 9, 2 * 65536, &e, 1, NULL) == VR_BAD_PARAM && guest_bytes() == 0);
     CHECK(c_blob_pages(1, 51, 0, 9, 65536, &e, 1, NULL) == VR_OK);
     CHECK(c_blob_pages(1, 51, 0, 9, 65536, &e, 1, NULL) == VR_BAD_RES && guest_bytes() == 65536);
+#if !LKL_TARGET_RAM_DONATION
+    /* a game's allocation of more than 1 GiB.  The test guest has 16 MiB: the same 4 MiB again and again (with the donation the ownership ledger would refuse that) */
+    {
+        const u64 big = 257ull << 22;
+        struct ment *many = calloc(257, sizeof(*many));
+        u8 *piece = ram_alloc(4u << 20, GUEST_UNIT);
+
+        for (u32 i = 0; i < 257; i++) {
+            many[i].addr = (u64)(unsigned long)piece;
+            many[i].len = 4u << 20;
+        }
+        CHECK(c_blob_pages(1, 56, 0, 9, big, many, 257, NULL) == VR_OK && guest_bytes() == big + 65536 && srv_mapped() == big + 65536);
+        n = 0;
+        CHECK(c_res(VC_UNREF, 0, 56) == VR_OK);
+        proofs_wait(ids, &n, 1, 3000);
+        CHECK(n == 1 && ids[0] == 56 && guest_bytes() == 65536 && srv_mapped() == 65536);
+        free(many);
+    }
+#endif
     /* a late proof: nothing for longer than any old deadline, then the server proves it and the pages still come back */
     GSET(proof_pending, -1);
     n = 0;
