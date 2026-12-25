@@ -78,7 +78,6 @@ static struct {
     int keepalive;                               /* doorbell write ends stay open after the connection dies (eventfd semantics) */
     int fence_auto;                              /* retire every submitted sync point at once */
     int slow_ms;                                 /* delay before every reply */
-    int delay_ms;                                /* MB_DELAY's delay (0 = 300 ms) */
     int stream_delay_ms;                         /* execute a submitted vrend command stream this many ms after receiving it (the transfer then runs late) */
     int stream_exec;                             /* command streams executed so far */
     int runs_support;                            /* GET_PARAM(0x10A1) answers 1 and RESOURCE_ATTACH_RUNS (0x10A) works: the fake renderer's iov is the test guest RAM itself */
@@ -402,11 +401,8 @@ static void *srv_conn_main(void *arg)
             free(p);
             break;
         }
-        if (srv_mb(MB_DELAY, (int)cmd)) {
-            const int ms = __atomic_load_n(&S.delay_ms, __ATOMIC_SEQ_CST);
-
-            usleep((ms != 0 ? ms : 300) * 1000u);
-        }
+        if (srv_mb(MB_DELAY, (int)cmd))
+            usleep(300000);
         if (srv_mb(MB_STALL, (int)cmd)) {
             struct pollfd pf = { .fd = c->fd, .events = POLLRDHUP };
 

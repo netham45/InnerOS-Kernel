@@ -5072,7 +5072,8 @@ static void deferred_order(u32 maxn)
     __atomic_store_n(&S.status_gate, 0, __ATOMIC_SEQ_CST);
     for (i = 0; i < 4; i++)
         CHECK(vg_wait(&q[i], &used, 5000) == 0 && resp_type(&q[i]) == VR_OK);
-    CHECK(gpu_as.deferred >= 2 && gpu_as.started == submits && gpu_as.completed == submits);
+    CHECK(gpu_as.deferred >= 1 && gpu_as.deferred + gpu_as.fifo_followed >= 3);        /* all three waited, behind each other */
+    CHECK(gpu_as.started == submits && gpu_as.completed == submits);
     for (i = 0; i < submits; i++) {
         const struct srv_log *l = srv_nth(-1, 24, (int)i);                       /* SUBMIT_CMD2: [count][batch: flags, cmd_offset, cmd_size, ...][command words] */
 
@@ -5511,8 +5512,13 @@ static void test_trace_budget_classes(void)
 }
 #endif
 #if LKL_GPU_SLOW_JOB
-/* A new client's delayed handshake is reported as the job that held the
- * worker; blob replies no longer hold it. */
+/* A job that starts late is reported with the job that had the worker.  No server delay keeps the worker (waits are handed to another thread), so the test hook does. */
+static u32 g_sj_dispatches;
+static void slow_first_dispatch(unsigned point)
+{
+    if (point == GTH_DISPATCH && __atomic_add_fetch(&g_sj_dispatches, 1, __ATOMIC_SEQ_CST) == 1)
+        usleep((LKL_GPU_SLOW_JOB_MS + 100) * 1000u);
+}
 static void test_slow_job(void)
 {
     struct gcfg gc = GC_DEFAULT;
@@ -5528,11 +5534,12 @@ static void test_slow_job(void)
     create.init = 4;
     mkh(&blob.h, VC_BLOB, 0, 0, 1, 0);
     blob.res = 200; blob.mem = 2; blob.flags = 1; blob.nr = 0; blob.blob_id = 2000; blob.size = 0x4000;
-    srv_misbehave(MB_DELAY, 11, 1);
-    __atomic_store_n(&S.delay_ms, LKL_GPU_SLOW_JOB_MS + 100, __ATOMIC_SEQ_CST);       /* past the build's own threshold */
+    g_sj_dispatches = 0;
+    __atomic_store_n(&gpu_test_hook, slow_first_dispatch, __ATOMIC_SEQ_CST);
     r1 = vg_post(&create, sizeof(create), NULL, 0, 24);
     r2 = vg_post(&blob, sizeof(blob), NULL, 0, 24);
     CHECK(vg_wait(&r1, NULL, 5000) == 0 && vg_wait(&r2, NULL, 5000) == 0);
+    __atomic_store_n(&gpu_test_hook, NULL, __ATOMIC_SEQ_CST);
     CHECK(blob_log_has("ps5: gpu slow job type=0x10c ctx=1 age="));
     CHECK(blob_log_has("blocked_by type=0x200 ctx=2 for="));
     CHECK(c_res(VC_UNREF, 0, 200) == VR_OK);
