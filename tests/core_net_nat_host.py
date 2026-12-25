@@ -407,6 +407,56 @@ class Router(unittest.TestCase):
         fragment(6, 0, 1)                               # begun again
         # tearDown: every request goes back to the guest, the last ones after a second
 
+    def test_a_window_shut_over_lost_data(self):
+        """A guest that says "window 0" because it had to drop data, and keeps silent about an empty probe, as Linux 6.12 does."""
+        me, port = '10.0.2.16', 4321                    # not the namespace's own address, or its stack would answer too
+        with self.net.inside():
+            raw = self.keep(socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x800)))
+            raw.bind(('eth0', 0x800))
+        l = self.keep(listener(HOST))
+        data = random.randbytes(200_000)
+
+        def tell(flags, seq, ack, window, options=b''):
+            tcp = struct.pack('!HHIIBBHHH', port, l.getsockname()[1], seq, ack, (20 + len(options)) << 2, flags, window, 0, 0) + options
+            ip = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(tcp), 1, 0, 64, 6, 0, socket.inet_aton(me), socket.inet_aton(HOST))
+            raw.send(bytes.fromhex('52550a000202') + bytes.fromhex('024c4b4c0001') + b'\x08\x00' + ip + tcp)
+
+        def hear(seconds=5):
+            deadline = time.time() + seconds
+            while time.time() < deadline:
+                raw.settimeout(max(deadline - time.time(), .001))
+                try:
+                    f = raw.recv(70000)
+                except TimeoutError:
+                    break
+                if f[30:34] == socket.inet_aton(me) and f[23] == 6:
+                    return struct.unpack_from('!I', f, 38)[0], f[34 + (f[46] >> 4) * 4:14 + struct.unpack_from('!H', f, 16)[0]]
+            self.fail('silence')
+        tell(2, 1000, 0, 30000, struct.pack('!BBH', 2, 4, 1460))
+        first = hear()[0] + 1
+        tell(16, 1001, first, 30000)
+        s = self.keep(l.accept()[0])
+        s.sendall(data)
+        got = b''
+        while len(got) < 5000:
+            seq, part = hear()
+            got += part if seq == first + len(got) & 0xffffffff else b''
+        got = got[:3000]                                # the rest was dropped
+        tell(16, 1001, first + len(got) & 0xffffffff, 0)
+        while True:
+            seq, part = hear()
+            if part and seq == first + len(got) & 0xffffffff and len(part) <= 1460:
+                break                                   # data, for which it has room by now
+        while True:
+            if seq == first + len(got) & 0xffffffff:
+                got += part
+            tell(16, 1001, first + len(got) & 0xffffffff, 30000)
+            if len(got) >= len(data):
+                break
+            seq, part = hear()
+        self.assertEqual(got, data)
+        tell(4, 1001, 0, 0)
+
     def test_one_host_port_per_guest_port(self):
         a, b = (self.keep(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) for _ in range(2))
         a.bind((HOST, 0)), b.bind((HOST, 0))

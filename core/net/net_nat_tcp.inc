@@ -4,6 +4,9 @@
  * Guest to host: bytes are acknowledged once the host socket has them, and the window is the room in its send buffer, so the guest never sends what the
  * socket would refuse.  Host to guest: see "Memory" in net_nat.c.  The link to the guest loses nothing, but the guest's own forwarding path can (a full
  * queue, a filter), so unacknowledged bytes are kept and sent again, from the first missing one, after three duplicate acknowledgements or a timeout.
+ *
+ * A shut window is probed with the first missing data, as other stacks do.  Linux 6.12 drops a segment its receive buffer has no room for and says "window 0"
+ * without noting it: it never tells that the window is open again, and takes an empty probe for an old acknowledgement it need not answer.
  */
 #define TH_FIN 1u
 #define TH_SYN 2u
@@ -337,7 +340,7 @@ tcp_input(struct nat_worker *w, struct nat_pkt *p)
         }
         break;
     }
-    f->t.tries = f->t.probe = 0;
+    f->t.tries = 0;
     if (flags & TH_ACK) {
         lkl_u32 wnd = get16(th + 14) << f->t.guest_scale;
 
@@ -350,6 +353,8 @@ tcp_input(struct nat_worker *w, struct nat_pkt *p)
                 tcp_rewind(f);
             }
             f->t.snd_wnd = wnd;
+            if (wnd != 0)
+                f->t.probe = 0;
             flow_touch(w, f);
         }
     }
@@ -434,6 +439,20 @@ tcp_event(struct nat_worker *w, struct nat_flow *f, lkl_u32 ev)
     }
     if (f->state == T_OPEN)
         flow_touch(w, f);
+}
+
+/* How long the guest may take to answer. */
+static lkl_u64
+tcp_patience(const struct nat_flow *f)
+{
+    lkl_u64 wait;
+
+    if (f->state != T_OPEN || f->t.snd_wnd != 0) {
+        wait = NAT_RTO_NS << f->t.tries;
+        return wait > NAT_RTO_MAX_NS ? NAT_RTO_MAX_NS : wait;
+    }
+    wait = NAT_PROBE_NS << f->t.probe;
+    return f->t.held == 0 || wait > NAT_PERSIST_NS ? NAT_PERSIST_NS : wait;
 }
 
 /* What there is to tell the guest.  Returns whether the flow wants another turn. */
@@ -546,7 +565,7 @@ tcp_output(struct nat_worker *w, struct nat_flow *f)
     }
     if (f->t.snd_nxt != f->t.snd_una || (f->t.snd_wnd == 0 && !f->t.fin_acked)) {
         /* a shut window opens with a segment of its own; asking is for the one that got lost */
-        lkl_u64 rto = f->t.snd_wnd == 0 ? NAT_PERSIST_NS : NAT_RTO_NS << f->t.tries;
+        lkl_u64 rto = tcp_patience(f);
 
         if (moved != 0 || f->due == ~0ull || f->due > w->now + rto)
             flow_due(w, f, w->now + rto);
@@ -561,8 +580,6 @@ tcp_output(struct nat_worker *w, struct nat_flow *f)
 static void
 tcp_timer(struct nat_worker *w, struct nat_flow *f)
 {
-    lkl_u64 wait;
-
     if (f->state == T_CONNECTING) {
         f->due = ~0ull;
         return;
@@ -572,13 +589,23 @@ tcp_timer(struct nat_worker *w, struct nat_flow *f)
         return;
     }
     f->t.tries++;
-    wait = NAT_RTO_NS << f->t.tries;
-    flow_due(w, f, w->now + (wait > NAT_RTO_MAX_NS ? NAT_RTO_MAX_NS : wait));
+    if (f->t.probe < 8)
+        f->t.probe++;
+    flow_due(w, f, w->now + tcp_patience(f));
     if (f->state != T_OPEN) {
         (void)tcp_emit(w, f, f->t.snd_una, f->state == T_SYN_RCVD ? TH_SYN | TH_ACK : TH_SYN, 0);
         return;
     }
-    if (f->t.snd_nxt != f->t.snd_una && f->t.snd_wnd != 0) {
+    if (f->t.held != 0 && f->t.snd_wnd == 0) {
+        lkl_u32 n = min32(f->t.held, f->t.mss);
+
+        tcp_rewind(f);
+        if (!tcp_emit(w, f, f->t.snd_nxt, TH_ACK, n))
+            return;
+        f->t.snd_nxt += n;
+        if ((int)(f->t.snd_nxt - f->t.snd_max) > 0)
+            f->t.snd_max = f->t.snd_nxt;
+    } else if (f->t.snd_nxt != f->t.snd_una) {
         tcp_rewind(f);
         flow_touch(w, f);
     } else {

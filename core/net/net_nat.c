@@ -113,6 +113,7 @@ extern struct lkl_kabi lkl_core_kabi __attribute__((visibility("hidden")));
 #define SEC 1000000000ull
 #define NAT_RTO_NS 200000000ull
 #define NAT_RTO_MAX_NS (10 * SEC)
+#define NAT_PROBE_NS 25000000ull                 /* first wait before data goes into a shut window, doubled each time up to NAT_PERSIST_NS */
 #define NAT_PERSIST_NS (5 * SEC)
 #define NAT_TRIES 10u                            /* unanswered retransmissions, or probes, before a connection is given up */
 #define NAT_IDLE_NS (600 * SEC)                  /* a silent connection's guest side is asked whether it still exists */
