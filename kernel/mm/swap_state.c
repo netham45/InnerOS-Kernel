@@ -956,7 +956,7 @@ static void swap_bring_back(struct vm_fault *vmf, swp_entry_t target, struct mem
 
 			if (!chunk[i] || chunk[i] >= si->max)	/* 0 is the swap header */
 				continue;
-			folio = __read_swap_cache_async(swp_entry(swp_type(target), chunk[i]), gfp, mpol, ilx, &new, false);
+			folio = __read_swap_cache_async(swp_entry(swp_type(target), chunk[i]), gfp, mpol, ilx, &new, true);
 			if (!folio)
 				continue;
 			if (new) {
