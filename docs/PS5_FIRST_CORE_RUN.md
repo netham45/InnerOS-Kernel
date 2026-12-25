@@ -855,14 +855,13 @@ State after the g25 core16-fresh run on hwgl12 (artifacts/ps5/20261122T083935696
 
 The pinned PS5 release recipe (`ps5/release/build-core.sh`) builds SMP by default.
 Keep the sealed container (`lkl-core-ps5.blob`), manifest, ELF, and full
-SHA-256. **Cold boot before switching to or from a blob with a different
-RX/RW boundary.** UP ends at 12 MiB (`0xC00000`); older SMP blobs end at
-13 MiB (`0xD00000`); current SMP blobs (normal and diag) end at 16 MiB
-(`0x1000000`). This is a 4 KiB-aligned W^X split inside the existing
+SHA-256. UP code ends at 12 MiB (`0xC00000`); older SMP blobs end at 13 MiB
+(`0xD00000`) or 16 MiB (`0x1000000`); current SMP blobs (normal and diag) end
+at 20 MiB (`0x1400000`). This is a 4 KiB-aligned W^X split inside the existing
 64 MiB image reservation, not a PS5 executable-memory limit. The packer
 derives segment sizes from `__core_code_end`, and the loader uses those
-segments to install page permissions. Re-arm cannot safely promote NX
-pages while other CPUs may retain their old translations.
+segments to install page permissions. A launch over a blob with another split
+flushes every page whose role changes on all CPUs (loader patch 99zzzz).
 
 1. On an independently authorized cold console, use the updated release
    loader with `core:3:mib=64:cpus=game` (also the default when omitted).

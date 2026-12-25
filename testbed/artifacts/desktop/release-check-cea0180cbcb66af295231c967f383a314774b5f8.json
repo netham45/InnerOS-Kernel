@@ -1,0 +1,43 @@
+{
+ "format": 1,
+ "kernel": "ab183231309df33a3c93707fb639da932f2c9361",
+ "frontend": "cea0180cbcb66af295231c967f383a314774b5f8",
+ "usbipd": "dc5ef6470a828dfc4b3c76a993c3bf60a5d0be76",
+ "launcher": "d2c78d80f98cf3209d3ffc83d1174f2f7b1622f9",
+ "date": "2026-12-25T05:04:26Z",
+ "result": "none",
+ "checks": {
+  "launch_again": "none",
+  "clock": "none",
+  "steam": "none",
+  "game_gpu": "none",
+  "vulkan_windows": "none",
+  "game_window": "none",
+  "no_copy": "none",
+  "game_level": "none",
+  "game_changes": "none",
+  "desktop": "none",
+  "refresh_120": "none",
+  "controller": "none",
+  "sound": "none",
+  "container": "none",
+  "usb": "none",
+  "memory_back": "none",
+  "game_memory": "none",
+  "programs_back": "none",
+  "close": "none",
+  "buffers_refused": "none",
+  "gl_commands": "none",
+  "framebuffers": "none",
+  "queue_moves": "none",
+  "memory_freed": "none",
+  "picture": "none",
+  "cursor": "none",
+  "crashes": "none",
+  "kernel_quiet": "none"
+ },
+ "seen": {
+  "broken": "the core did not build:\nEXIT=2\npython3 core/build/private.py --name 'dgate' --source '/root/testbed/src/lkl.git' --jobs '8' --cc 'gcc' --ld 'ld' --objcopy 'objcopy' --objdump 'objdump' --image 'localhost/lklfb-ps5-build:latest' --kcflags='' --smp '1' --containers --usbip '1' --cache '/root/.cache/lkl-core/kernel-v1' --cache-gb '12' --core-test '1'\nTraceback (most recent call last):\n  File \"/root/dgate/src/core-ab183231309d-f9bb0666/core/build/private.py\", line 191, in <module>\n    sys.exit(main())\n             ^^^^^^\n  File \"/root/dgate/src/core-ab183231309d-f9bb0666/core/build/private.py\", line 146, in main\n    record = snapshot(destination)\n             ^^^^^^^^^^^^^^^^^^^^^\n  File \"/root/dgate/src/core-ab183231309d-f9bb0666/core/build/private.py\", line 69, in snapshot\n    scopes = source_scopes(ROOT)\n             ^^^^^^^^^^^^^^^^^^^\n  File \"/root/dgate/src/core-ab183231309d-f9bb0666/core/build/private.py\", line 30, in source_scopes\n    selected, _ = closure(root, controller_inputs(root), controller_roots(root))\n                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/root/dgate/src/core-ab183231309d-f9bb0666/core/build/includes.py\", line 115, in closure\n    raise ValueError('unresolved bundled include: ' + str(relative) + ': ' + name)\nValueError: unresolved bundled include: core/include/lkl_target.h: ps5_fw.h\nmake: *** [core/build/core.mk:160: core-blob] Error 1\n"
+ },
+ "evidence": []
+}

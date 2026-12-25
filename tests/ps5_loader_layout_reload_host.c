@@ -183,8 +183,8 @@ static void transition(reinit_prod_t *rp, phase3_blob_view_t *v, uint64_t old, u
 int main(void)
 {
   bind_golden();
-  const uint64_t m13 = 13ULL << 20, m16 = 16ULL << 20;
-  phase3_blob_view_t a = layout(m13), b = layout(m16), c = layout(m13 + 0x3000), d = layout(m16 + 0x7000);
+  const uint64_t m13 = 13ULL << 20, m16 = 16ULL << 20, m20 = 20ULL << 20;
+  phase3_blob_view_t a = layout(m13), b = layout(m16), c = layout(m13 + 0x3000), d = layout(m16 + 0x7000), e = layout(m20);
   phase3_blob_view_t ro = layout(m13), ro16 = layout(m16);
   ro.segments[1].permissions = ro16.segments[1].permissions = PHASE3_SEG_R;
   reinit_prod_t rp = {.pmap = (uint64_t)(uintptr_t)0x12345000ULL,
@@ -192,6 +192,8 @@ int main(void)
   init_journal(&a);
   transition(&rp, &b, m13, m16, 0);
   transition(&rp, &b, m16, m16, 0);
+  transition(&rp, &e, m16, m20, 0);
+  transition(&rp, &b, m20, m16, 0);
   transition(&rp, &a, m16, m13, 0);
   transition(&rp, &a, m13, m13, 0);
   transition(&rp, &c, m13, m13 + 0x3000, 0);
@@ -217,7 +219,7 @@ int main(void)
     assert(entries[PAGES - 1].final & NX);
   }
   free((void *)a.bytes); free((void *)b.bytes); free((void *)c.bytes);
-  free((void *)d.bytes); free((void *)ro.bytes); free((void *)ro16.bytes);
-  puts("layout-reload-host: PASS (13->16, 16->13, same->same, rodata, W-only, arbitrary pages, finalized recovery)");
+  free((void *)d.bytes); free((void *)e.bytes); free((void *)ro.bytes); free((void *)ro16.bytes);
+  puts("layout-reload-host: PASS (13->16, 16->13, 16->20, 20->16, same->same, rodata, W-only, arbitrary pages, finalized recovery)");
   return 0;
 }
