@@ -286,7 +286,7 @@ static struct {
     PFN_vkCreateXcbSurfaceKHR surface_make;
 } win;
 static volatile sig_atomic_t told_to_quit;
-static struct { atomic_bool stop; double worst; unsigned frames, late; } show;     /* late: more than 100 ms after the frame before */
+static struct { atomic_bool stop; double worst; unsigned frames, late; struct { double at, ms; } lates[200]; } show;     /* late: more than 100 ms after the frame before; at: when that one was shown (CLOCK_REALTIME) */
 
 static void window_open(void)
 {
@@ -415,7 +415,15 @@ static void *render(void *unused)
         VK(r);
         const double shown = now();
         if (last && shown - last > show.worst) show.worst = shown - last;
-        if (last && shown - last > 0.1) show.late++;
+        if (last && shown - last > 0.1) {
+            if (show.late < sizeof show.lates / sizeof *show.lates) {
+                struct timespec wall;
+                clock_gettime(CLOCK_REALTIME, &wall);
+                show.lates[show.late].at = wall.tv_sec + wall.tv_nsec / 1e9 - (now() - last);
+                show.lates[show.late].ms = (shown - last) * 1000;
+            }
+            show.late++;
+        }
         last = shown;
         show.frames++;
     }
@@ -605,7 +613,10 @@ static int play(const char *dir, uint64_t gpu_mib, uint64_t own_mib, uint64_t re
     pthread_join(picture, NULL);
     good = good && !wrong && !refused && game.level == levels;
     printf("{\"end\": true, \"levels\": %u, \"frames\": %u, \"late_frames\": %u, \"worst_frame_ms\": %.0f, \"freeze_ms\": %.0f, \"wrong\": %d, "
-           "\"refused\": %d}\n", game.level, show.frames, show.late, show.worst * 1000, worst_beat * 1000, wrong, refused);
+           "\"refused\": %d, \"late\": [", game.level, show.frames, show.late, show.worst * 1000, worst_beat * 1000, wrong, refused);
+    for (unsigned i = 0; i < show.late && i < sizeof show.lates / sizeof *show.lates; i++)
+        printf("%s[%.1f, %.0f]", i ? ", " : "", show.lates[i].at, show.lates[i].ms);
+    printf("]}\n");
     fflush(stdout);
     _exit(good ? 0 : 1);                                /* as a game that is closed: nothing is freed first */
 }
