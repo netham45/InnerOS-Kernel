@@ -19,6 +19,8 @@ struct task_struct;
 
 /* Free pages of swap devices that keep what they hold in memory, compressed (mm/swapfile.c): for what GPU buffers could get. */
 unsigned long lkl_swap_free_in_ram(void);
+/* Frees @nr pages if there are any to free, page cache nobody uses before programs' pages (mm/vmscan.c). */
+unsigned long lkl_reclaim_pages(unsigned long nr);
 
 #if IS_ENABLED(CONFIG_DRM_VIRTIO_GPU)
 /* Boot: the CMA area for the screen's buffers, at the start of the movable zone (virtgpu_contig.c). */

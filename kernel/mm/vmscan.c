@@ -59,6 +59,7 @@
 #include <linux/mmu_notifier.h>
 
 #include <asm/tlbflush.h>
+#include <asm/virtgpu_export.h>
 #include <asm/div64.h>
 
 #include <linux/swapops.h>
@@ -7395,6 +7396,41 @@ void wakeup_kswapd(struct zone *zone, gfp_t gfp_flags, int order,
 	trace_mm_vmscan_wakeup_kswapd(pgdat->node_id, highest_zoneidx, order,
 				      gfp_flags);
 	wake_up_interruptible(&pgdat->kswapd_wait);
+}
+
+/*
+ * LKL: room for a GPU buffer (drivers/gpu/drm/virtio/virtgpu_gtt.c), @nr pages and no more.  Whatever the swappiness, clean page cache that nobody maps or read
+ * twice goes first, as long as a sixteenth of the lists has enough of it; only then are programs' pages swapped out.  Pages on their way to the disk count, and are
+ * waited for: do_try_to_free_pages would swap out more and more until the first of them are written.
+ */
+unsigned long lkl_reclaim_pages(unsigned long nr)
+{
+	struct scan_control sc = {
+		.nr_to_reclaim = nr,
+		.gfp_mask = GFP_HIGHUSER_MOVABLE,
+		.reclaim_idx = MAX_NR_ZONES - 1,
+		.priority = DEF_PRIORITY,
+	};
+	pg_data_t *pgdat = NODE_DATA(numa_node_id());
+	unsigned int flags = memalloc_noreclaim_save();
+	long before = 0, written = 0;
+
+	set_task_reclaim_state(current, &sc.reclaim_state);
+	for (; sc.priority >= DEF_PRIORITY - 8 && sc.nr_reclaimed < nr; sc.priority--)
+		shrink_node(pgdat, &sc);
+	if (sc.nr_reclaimed < nr) {
+		sc.may_writepage = sc.may_unmap = sc.may_swap = 1;
+		before = node_page_state(pgdat, NR_WRITEBACK);
+		for (sc.priority = DEF_PRIORITY; sc.priority >= 0 && sc.nr_reclaimed + written < nr; sc.priority--) {
+			shrink_node(pgdat, &sc);
+			written = max(node_page_state(pgdat, NR_WRITEBACK) - before, 0L);
+		}
+	}
+	set_task_reclaim_state(current, NULL);
+	memalloc_noreclaim_restore(flags);
+	if (sc.nr_reclaimed < nr && written)
+		reclaim_throttle(pgdat, VMSCAN_THROTTLE_WRITEBACK);
+	return sc.nr_reclaimed + written;
 }
 
 #ifdef CONFIG_HIBERNATION

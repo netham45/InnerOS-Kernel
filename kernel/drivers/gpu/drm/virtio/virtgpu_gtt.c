@@ -66,6 +66,7 @@ static_assert(VGTT_BUDDY_UNITS == VGTT_BLOCK / VGTT_UNIT);
 #define VGTT_BLOCK_DEADLINE	(15 * HZ)			/* ... and for this long in all; then it takes only what is free */
 #define VGTT_SHORT_HOLD		(2 * HZ)			/* games' buffers larger than what was found then wait for no blocks for this long, or until GPU memory is freed */
 #define VGTT_PENDING_YOUNG	(3 * HZ)			/* a freed buffer is "about to come back" this long */
+#define VGTT_RETURN_WAIT	(HZ / 10)			/* ... and nothing is swapped out for a game while some of it did within this long */
 #define VGTT_PENDING_WAIT	(2 * HZ)			/* longest an allocation waits for it */
 #define VGTT_OOM_WAIT		HZ				/* longest the OOM killer waits for it */
 #define VGTT_RETRY_MIN		(HZ / 10)			/* failed refill / pool give: retry after this, doubling ... */
@@ -195,6 +196,10 @@ static struct {
 		u64 found, freed_pages;
 		unsigned long until;
 	} short_of;
+	struct {			/* freed GPU memory did not come back within VGTT_RETURN_WAIT */
+		u64 freed_pages;
+		unsigned long until;
+	} stuck;
 
 	spinlock_t sub_lock;
 	struct rb_root_cached runs[VGTT_BUDDY_ORDERS - 1];	/* shared blocks with a free run of order o, lowest address first */
@@ -488,9 +493,9 @@ static struct page *vgtt_block_free(void)
 	if (!populated_zone(zone))
 		return NULL;
 	if (zone_watermark_ok(zone, VGTT_BLOCK_ORDER, low_wmark_pages(zone), ZONE_MOVABLE, 0))	/* or Linux goes on to the normal zone */
-		page = vgtt_block_alloc((GFP_HIGHUSER_MOVABLE & ~__GFP_DIRECT_RECLAIM) | __GFP_NOMEMALLOC);
+		page = vgtt_block_alloc((GFP_HIGHUSER_MOVABLE & ~__GFP_RECLAIM) | __GFP_NOMEMALLOC);
 	else
-		wakeup_kswapd(zone, GFP_HIGHUSER_MOVABLE, VGTT_BLOCK_ORDER, ZONE_MOVABLE);
+		wakeup_kswapd(zone, GFP_HIGHUSER_MOVABLE, 0, ZONE_MOVABLE);	/* asked for free 2 MiB blocks it would swap on and on: they are made (vgtt_block_vacate) */
 	if (page && page_zonenum(page) != ZONE_MOVABLE) {	/* another thread was faster */
 		__free_pages(page, VGTT_BLOCK_ORDER);
 		page = NULL;
@@ -528,34 +533,58 @@ static struct page *vgtt_block_normal(void)
 
 	if (vgtt_normal_spare() <= 0)
 		return NULL;
-	page = vgtt_block_alloc((GFP_HIGHUSER & ~__GFP_DIRECT_RECLAIM) | __GFP_NOMEMALLOC);
+	page = vgtt_block_alloc((GFP_HIGHUSER & ~__GFP_RECLAIM) | __GFP_NOMEMALLOC);
 	if (!page && virtio_gpu_vacate(ZONE_NORMAL, VGTT_VACATE_ANY, blocks) == VGTT_VACATED) {
 		page = blocks[0];
 		for (i = 1; i < VGTT_VACATE_BLOCKS; i++)
 			__free_pages(blocks[i], VGTT_BLOCK_ORDER);
 	}
-	return page ?: vgtt_block_alloc(GFP_HIGHUSER | __GFP_RETRY_MAYFAIL);
+	return page;
 }
 
-/* Linux drops page cache and swaps programs out until enough is free to gather blocks from.  False: there was nothing to free. */
+/* Linux makes room for one place to be emptied into.  False: there was nothing to free. */
 static bool vgtt_reclaim(void)
 {
-	unsigned int flags = memalloc_noreclaim_save();
-	unsigned long freed = try_to_free_pages(node_zonelist(numa_node_id(), GFP_HIGHUSER_MOVABLE), VGTT_BLOCK_ORDER, GFP_HIGHUSER_MOVABLE, NULL);
-
-	memalloc_noreclaim_restore(flags);
-	return freed;
+	return lkl_reclaim_pages(pageblock_nr_pages);
 }
 
 /*
- * A 2 MiB block for class @cls: its stock, what is free, and for a window the games' stock.  Then, while @clock allows it, this thread makes room in the movable
- * zone: it empties the cheapest place (virtio_gpu_vacate: page cache is dropped, programs' pages move, also to the normal zone), and has programs swapped out when
- * there is nowhere to move them.  Last the normal zone, and for a game the screen areas nobody uses.  NULL: there is nothing left that Linux can free.  Compound: the CPU mapping's fault path may take and drop
- * references on any of its pages.
+ * A game that starts a new level has just freed the old one: its memory is on the way back (vgtt.pending), and nobody has to be swapped out for it.  True: some
+ * came.  When none does for VGTT_RETURN_WAIT, the next buffers do not wait for it either, until some comes.
+ */
+static bool vgtt_wait_returning(void)
+{
+	struct virtio_gpu_gtt *g;
+	bool soon;
+	long left;
+	u64 seq;
+
+	spin_lock(&vgtt.lock);
+	seq = vgtt.freed_pages;
+	g = list_empty(&vgtt.pending) ? NULL : list_last_entry(&vgtt.pending, struct virtio_gpu_gtt, pend);
+	soon = g && time_before(jiffies, g->since + VGTT_PENDING_YOUNG) && (seq != vgtt.stuck.freed_pages || !time_before(jiffies, vgtt.stuck.until));
+	spin_unlock(&vgtt.lock);
+	if (!soon)
+		return false;
+	left = wait_event_killable_timeout(vgtt.free_wq, READ_ONCE(vgtt.freed_pages) != seq, VGTT_RETURN_WAIT);
+	if (!left) {
+		spin_lock(&vgtt.lock);
+		vgtt.stuck.freed_pages = seq;
+		vgtt.stuck.until = jiffies + VGTT_PENDING_YOUNG;
+		spin_unlock(&vgtt.lock);
+	}
+	return left > 0;
+}
+
+/*
+ * A 2 MiB block for class @cls: its stock, what is free, for a window the games' stock, and for a game what games just freed.  Then, while @clock allows it, this
+ * thread makes room in the movable zone: it empties the cheapest place (virtio_gpu_vacate: page cache is dropped, programs' pages move, also to the normal zone),
+ * and Linux frees some page cache or swaps programs out when there is nowhere to move them.  Last the normal zone, and for a game the screen areas nobody uses.
+ * NULL: everything left is in use, or @clock is out.  Compound: the CPU mapping's fault path may take and drop references on any of its pages.
  */
 static struct page *vgtt_block_get(enum vgtt_class cls, bool zero, struct vgtt_clock *clock)
 {
-	unsigned int dry = 0, idle = 0;
+	unsigned int dry = 0;
 	struct page *page;
 
 	for (;;) {
@@ -576,10 +605,12 @@ static struct page *vgtt_block_get(enum vgtt_class cls, bool zero, struct vgtt_c
 			goto cleared;
 		if (!vgtt_clock_patient(clock) || fatal_signal_pending(current))
 			return NULL;
+		if (cls == VGTT_GAME && vgtt_wait_returning())
+			continue;
 		room = vgtt_block_vacate(VGTT_VACATE_ANY, &page);
 		if (page)
 			break;
-		freed = room != VGTT_VACATE_NONE && vgtt_reclaim();
+		freed = (room != VGTT_VACATE_NONE || vgtt_normal_spare() > 0) && vgtt_reclaim();
 		if (freed && ++dry % 4)
 			continue;
 		page = vgtt_block_normal();
@@ -587,8 +618,11 @@ static struct page *vgtt_block_get(enum vgtt_class cls, bool zero, struct vgtt_c
 			page = virtio_gpu_contig_lend();
 		if (page)
 			break;
-		if (!freed && ++idle == 2)
-			return NULL;
+		if (!freed) {			/* other threads are at the same pages, or they are still being written out */
+			if (vgtt_idle(cls) < VGTT_BLOCK)
+				return NULL;
+			schedule_timeout_killable(msecs_to_jiffies(10));
+		}
 	}
 	if (zero)
 		vgtt_clear(page_to_pfn(page), VGTT_BLOCK_PAGES);
