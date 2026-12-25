@@ -56,6 +56,8 @@ after a crash.
 
 # Tests on GitHub
 
+Only TreeKeeper pushes and starts runs, in batches for everyone (too many runs were started). A lane's own short test runs on kvmhost under its lock.
+
 `tools/ci-test.py core/dev/dev_blk.c tests/storage_host.py` runs the kernel's jobs on GitHub with your files on top of the pushed head: no branch, tag or commit.
 `--jobs 'core loader uml asan vm'` and `--tests tests/x_host.py` narrow or widen the run; `vm` is `testbed/run.py new` in a FreeBSD VM on the runner.
 `--frontend` does the same for InnerOS-Frontend: jobs `compositor gpud asan`, `--tests` names meson tests of gpud.
