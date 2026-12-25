@@ -451,7 +451,8 @@ extern int (*lkl_host_rq_cpu_read)(unsigned cpu, unsigned pri, struct lkl_host_r
 /* CPU placement policy (PS5 Game CPU set; NULL = none): the host layer calls it once for every LKL kthread, first thing it runs on the
  * thread itself (LKL_CPU_ROLE_KTHREAD, `name` = the kthread's name: "lkl-irq" the anchor, "lkl-task" every other kernel task), and the proc layer once for every new endpoint thread, after the
  * scheduler was told and just before the thread is made runnable (LKL_CPU_ROLE_FORK1 the main thread of a new process, LKL_CPU_ROLE_THREAD a clone thread; `td` = the NEW thread, name NULL): a
- * native thread inherits its creator's cpuset (sched_fork_thread), so endpoint calls only verify/count and must not sleep: they run under the child's native process and scheduler locks.
+ * native thread inherits its creator's cpuset (sched_fork_thread), so endpoint calls make no kernel call (they count the set and mark the thread as a title's) and must not sleep: they run under
+ * the child's native process and scheduler locks.
  * The kthread call has no locks held and may sleep. No call fails thread creation or enters Linux. */
 #define LKL_CPU_ROLE_KTHREAD 0
 #define LKL_CPU_ROLE_FORK1 1

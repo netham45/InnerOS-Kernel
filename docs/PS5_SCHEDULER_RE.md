@@ -29,7 +29,23 @@ The queue array ends at `0x3798bd7`. Queue links in a thread are `td+0x20` (8-by
 
 ## 2. Choosing, idle and CPU eligibility
 
-`0x6d1fc0` is the choose wrapper; its worker `0x6d2110(cpu, ..., ...)` does the bitmap/list search. `0x6d2121-0x6d213d` indexes the CPU's `0x88`-byte bitmap; `0x6d2163-0x6d2199` uses `bsf` twice to form the *exact* best queue index. Within the queue `0x6d21d8-0x6d21eb` compares pinned thread's `td+0x602` against the picker CPU; `0x6d2200-0x6d2207` tests that CPU's bit in the `u64` mask at `*(td+0x60)` for unpinned threads; and `0x6d2209-0x6d2226` calls the separate Sony admission predicate `0x712ee0(td, cpu, prior_cpu, optional_result)` and rejects a false result. `0x712ee0-0x712fe5` checks `td+0x384` CPU-mode/class bits `0x30/0x40`, `td+0xee` bit `0x20`, mode-dependent globals and three signed u16 overrides at `td+0x10a/+0x10c/+0x10e`; it is a **real extra eligibility filter** beyond cpuset. Its runtime mode and its mapping to any particular app class have not been measured here.
+`0x6d1fc0` is the choose wrapper; its worker `0x6d2110(cpu, ..., ...)` does the bitmap/list search. `0x6d2121-0x6d213d` indexes the CPU's `0x88`-byte bitmap; `0x6d2163-0x6d2199` uses `bsf` twice to form the *exact* best queue index. Within the queue `0x6d21d8-0x6d21eb` compares pinned thread's `td+0x602` against the picker CPU; `0x6d2200-0x6d2207` tests that CPU's bit in the `u64` mask at `*(td+0x60)` for unpinned threads; and `0x6d2209-0x6d2226` calls the separate Sony admission predicate `0x712ee0(td, cpu, prior_cpu, optional_result)` and rejects a false result. `0x712ee0-0x712fe5` checks `td+0x384` CPU-mode/class bits `0x30/0x40`, `td+0xee` bit `0x20`, mode-dependent globals and three signed u16 overrides at `td+0x10a/+0x10c/+0x10e`; it is a **real extra eligibility filter** beyond cpuset. Its runtime mode has not been measured directly.
+
+**Who may run on internal CPUs 4 and 6** (10.60; 13.60 has the same code at `0x6f7dd0`, with the pair read from a table). `td+0x384` is the thread's CPU-mode class: 0 for system processes, 2 for a title's threads (written by the exec hook, `0x714f01`; inherited in `sched_fork_thread`, `0x6d0198-0x6d01a9`). `0x20d4d14` says whether a title owns the pair, `0x20d4d18` whose time slice it is:
+
+| `0x20d4d14` | `0x20d4d18` | class 0 | class 2 |
+|---|---|---|---|
+| not 0: the title owns the pair | any | refused | admitted |
+| 0: shared by time slices | 1 (0.53 ms) | refused | admitted |
+| 0 | 0 (4.8 ms) | admitted | refused |
+
+The slice timer is `0x713920`; at each change it reschedules CPUs 4 and 6 (mask `0x50`) in the shared mode only (`0x714099-0x7140b0`).
+
+**Always admitted, whatever the class:** kernel threads (`td+0xee` bit `0x20` is `TDP_KTHREAD`) and threads that hold a lock (`td+0x10a/+0x10c/+0x10e` are the lock counts; `mtx_lock` increments the first, `0x4eec66`). Neither may be written to get a thread in: the first is also read by `kern_yield`, `thread_free` and the FPU code, the second would leave a lock count that never returns to 0.
+
+**What class 2 on guest threads changes for the PS5's own threads: nothing they had.** The guest does not write the mode, the slice or any other thread. While a title owns the pair, class 0 threads were already refused there; they keep CPUs 0, 1 and 2, which no guest thread's cpuset contains. Kernel threads and lock holders are still admitted, and Sony's default priority (700) is better than a guest thread's (740). When Sony puts the pair in shared mode, the system gets it for 90 % of the time and class 2 is refused; the guest still has CPUs 5 and 7 to 15, which admit every class.
+
+**A killed class 2 thread:** SIGKILL walks the process's threads (`0x586f95`) and `0x7143a0` stores `0xfff8` into the thread's cpuset object in place (`0x847730`). The object is shared by reference with the creator, so class 2 is only for threads whose mask already is `0xfff8`.
 
 `0x6d2012-0x6d2042` chooses a real thread and removes it from the shared list via `0x6d1c60`; `0x6d205e-0x6d2071` records it in the current-CPU slot. When none exists, `0x6d20bd-0x6d20e2` loads **`gs:[8]`**, that CPU's idle thread, and records its priority; it does not take the idle thread from a normal priority queue. `0x6d1c60-0x6d1e16` unlinks a thread and recomputes affected CPU bitmap bits by ORing remaining threads' masks (`0x6d1d30-0x6d1d3d`) or including a pinned thread's selected CPU (`0x6d1d40-0x6d1d52`). This is why an ineligible head does not block an eligible equal-priority successor.
 

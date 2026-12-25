@@ -215,14 +215,30 @@ int main(void)
         lkl_target_ps5_cpu_policy(1);
     }
 
-    /* the endpoint hooks only read: inherited inside / outside, never a kernel call */
+    /* the endpoint hooks never make a kernel call: they count the inherited set, and give a guest thread that holds the Game set the class of a title's thread, so that the gate admits it on all
+     * 13 CPUs.  Never one whose set is wider or narrower: Sony writes the Game mask into a class 2 thread's cpuset object when it is killed. */
     {
         const int before = calls;
 
         t = mk(200, 0xfff8);
+        CHECK((mask_of(t) & cpu_gate_eligible(t)) == 0xffa8ull);                /* 11 CPUs before */
         CHECK(lkl_host_cpu_hook(LKL_CPU_ROLE_FORK1, t, NULL) == 0 && cpu_c[CC_FORK1].inside == 1);
+        CHECK(*(unsigned *)(t->b + 0x384) == 2u && (mask_of(t) & cpu_gate_eligible(t)) == 0xfff8ull);
+        CHECK(cpu_c[CC_FORK1].eligible_and == 0xfff8ull && mask_of(t) == 0xfff8ull);
+        CHECK(cpu_mask_popcount16(mask_of(t) & cpu_gate_eligible(t)) == LKL_TARGET_PS5_CPU_COUNT(0));      /* what the guest is told */
+        t = mk(202, 0xfff8);
+        CHECK(lkl_host_cpu_hook(LKL_CPU_ROLE_THREAD, t, NULL) == 0 && *(unsigned *)(t->b + 0x384) == 2u && cpu_c[CC_THREAD].inside == 1);
+        t = mk(203, 0xff00);
+        CHECK(lkl_host_cpu_hook(LKL_CPU_ROLE_THREAD, t, NULL) == 0 && *(unsigned *)(t->b + 0x384) == 0u && cpu_c[CC_THREAD].inside == 2);
+        t = mk(204, 0xfff8);                                    /* one of our kernel threads: its class is not ours to set */
+        CHECK(lkl_host_cpu_hook(LKL_CPU_ROLE_KTHREAD, t, "lkl-task") == 0 && *(unsigned *)(t->b + 0x384) == 0u);
+        lkl_target_ps5_cpu_policy(0);
+        t = mk(205, 0xfff8);
+        CHECK(lkl_host_cpu_hook(LKL_CPU_ROLE_THREAD, t, NULL) == 0 && *(unsigned *)(t->b + 0x384) == 0u);
+        lkl_target_ps5_cpu_policy(1);
         t = mk(201, 0xffff);
-        CHECK(lkl_host_cpu_hook(LKL_CPU_ROLE_THREAD, t, NULL) == 0 && cpu_c[CC_THREAD].outside == 1 && cpu_c[CC_THREAD].inside == 0);
+        CHECK(lkl_host_cpu_hook(LKL_CPU_ROLE_THREAD, t, NULL) == 0 && cpu_c[CC_THREAD].outside == 1 && cpu_c[CC_THREAD].inside == 2);
+        CHECK(*(unsigned *)(t->b + 0x384) == 0u);
         CHECK(calls == before && mask_of(t) == 0xffffull);
     }
 
@@ -231,7 +247,7 @@ int main(void)
     cpu_dump();
     CHECK(strstr(ring, "ps5: stats: cpu-game state=game mask=fff8 user=1fff min=2") != NULL);
     CHECK(strstr(ring, "cpu-game kthread-task seen=") != NULL && strstr(ring, "refused=1") != NULL && strstr(ring, "errno=11") != NULL && strstr(ring, "toofew=3") != NULL && strstr(ring, "gate=1") != NULL && strstr(ring, "class=1") != NULL);
-    CHECK(strstr(ring, "cpu-game kthread-irq seen=1") != NULL && strstr(ring, "cpu-game fork1 seen=1") != NULL && strstr(ring, "cpu-game thread seen=1") != NULL);
+    CHECK(strstr(ring, "cpu-game kthread-irq seen=1") != NULL && strstr(ring, "cpu-game fork1 seen=1") != NULL && strstr(ring, "cpu-game thread seen=3") != NULL);
     CHECK(strstr(ring, "outside=1") != NULL);
     {   /* every line fits the 199-byte lkl_printf buffer */
         char *l = ring;

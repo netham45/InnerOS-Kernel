@@ -9,8 +9,9 @@
  *    with  request = current & game.  The current set is read from the thread's own td (td+0x60 -> mask; the saved set at td+0x608 while sched_bind has it bound, docs/PS5_SCHEDULER_RE.md
  *    section 5): a thread only ever asks for a SUBSET of what it already has, so the request can never name a bit outside the parent.
  *  - every native endpoint process / thread is created from a restricted creator (fork1 from the lkl-spawn kthread, a clone thread from the creating thread) and the kernel's sched_fork_thread
- *    (0x6d0140) hands the child the creator's cpuset: the endpoint hooks (LKL_CPU_ROLE_FORK1 / THREAD, called by the proc layer after the scheduler was told) only READ the child's set and
- *    count it (`inside` / `outside`).  No kernel call is made on a thread that is not running (the target thread's lock, the scheduler's reconsideration of an INACTIVE thread: unproven).
+ *    (0x6d0140) hands the child the creator's cpuset: the endpoint hooks (LKL_CPU_ROLE_FORK1 / THREAD, called by the proc layer after the scheduler was told) READ the child's set, count it
+ *    (`inside` / `outside`) and give it a title's CPU-mode class (cpu_title_class).  No kernel call is made on a thread that is not running (the target thread's lock, the scheduler's
+ *    reconsideration of an INACTIVE thread: unproven).
  *
  * Fail soft, never a retry: no set readable (nomask), fewer than LKL_TARGET_GAME_CORES_MIN CPUs left (toofew), a refused call (refused + the errno); the thread keeps its old set and runs on.
  * The mask is one constant (core/include/lkl_target.h: LKL_TARGET_GAME_CORES_USER_MASK, the kernel's reversed numbering derived from it).  Counters only (never printed from a fork / mm / thread
@@ -94,6 +95,18 @@ cpu_gate_eligible(void *td)
     return 0;                                    /* 0x40 and any other class: no model */
 }
 
+/* A new guest thread gets the CPU-mode class Sony's own exec hook gives every thread of a title (10.60 0x714f01, 13.60 0x6f9ef3): with class 0 the scheduler's admission predicate refuses it
+ * internal CPUs 4 and 6 while a title has them, and the guest has 11 of its 13 CPUs.  The mode itself is Sony's and stays untouched: when Sony gives the pair back to the system, class 2 is the
+ * one it takes the pair from (docs/PS5_SCHEDULER_RE.md section 2).
+ * Only a thread whose set is exactly the Game CPUs: a native SIGKILL writes the Game mask into the cpuset object of a class 2 thread IN PLACE (0x7143a0 -> 0x847730), and that object is shared
+ * with the creator.  Here the write changes nothing; on a wider set (the root set, PS5WL_CPUS=all) it would take the system CPUs from every thread that shares it.
+ * The caller holds the thread's lock and has not queued it yet, so the scheduler has not judged it. */
+static void
+cpu_title_class(void *td)
+{
+    __atomic_store_n((unsigned *)(void *)((unsigned char *)td + PS5_TD_CPUMODE_CLASS), (unsigned)PS5_CPUMODE_CLASS_2, __ATOMIC_RELAXED);
+}
+
 static int
 cpu_hook(int role, void *td, const char *name)
 {
@@ -116,6 +129,8 @@ cpu_hook(int role, void *td, const char *name)
     CPU_ST(k->last_cur, cur);
     (void)__atomic_fetch_or(&k->cur_or, cur, __ATOMIC_RELAXED);
     (void)__atomic_fetch_and(&k->cur_and, cur, __ATOMIC_RELAXED);
+    if (role != LKL_CPU_ROLE_KTHREAD && cur == (unsigned long long)LKL_TARGET_GAME_CORES_MASK)
+        cpu_title_class(td);
     elig = cpu_gate_eligible(td);
     if (elig) {
         const unsigned long long effective = cur & elig & LKL_TARGET_GAME_CORES_MASK;
@@ -125,7 +140,7 @@ cpu_hook(int role, void *td, const char *name)
     } else {
         CPU_ADD(k->eligible_unknown);
     }
-    if (role != LKL_CPU_ROLE_KTHREAD) {          /* an endpoint: the set it inherited from its creator, read only */
+    if (role != LKL_CPU_ROLE_KTHREAD) {          /* an endpoint: the set it inherited from its creator is only counted */
         if ((cur & ~(unsigned long long)LKL_TARGET_GAME_CORES_MASK) == 0)
             CPU_ADD(k->inside);
         else

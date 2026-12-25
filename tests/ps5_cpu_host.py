@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise BOOT-time Game/all affinity and kill eleven native policy mutants."""
+"""Exercise BOOT-time Game/all affinity and a guest thread's CPU-mode class, and kill the native policy mutants."""
 import os
 from pathlib import Path
 import subprocess
@@ -73,6 +73,15 @@ class GameCores(unittest.TestCase):
 
     def test_mutant_endpoint_calls_kernel(self):    # the endpoint hooks restrict instead of reading
         self.killed(mutated('if (role != LKL_CPU_ROLE_KTHREAD) {', 'if (role == 99) {'))
+
+    def test_mutant_guest_not_a_title(self):        # a guest thread stays class 0: 11 of 13 CPUs
+        self.killed(mutated('        cpu_title_class(td);', '        (void)0;'))
+
+    def test_mutant_title_class_on_any_set(self):   # a killed class 2 thread would write the Game mask into a shared wider set
+        self.killed(mutated('role != LKL_CPU_ROLE_KTHREAD && cur == (unsigned long long)LKL_TARGET_GAME_CORES_MASK', 'role != LKL_CPU_ROLE_KTHREAD'))
+
+    def test_mutant_title_class_on_kthread(self):
+        self.killed(mutated('role != LKL_CPU_ROLE_KTHREAD && cur == (unsigned long long)LKL_TARGET_GAME_CORES_MASK', 'cur == (unsigned long long)LKL_TARGET_GAME_CORES_MASK'))
 
     def test_mutant_retry_refused(self):            # a retry storm
         self.killed(mutated('    if (rc == 0) {\n        CPU_ADD(k->applied);', '    if (rc != 0)\n        rc = cpuset_set_fn(*(const int *)(const void *)((const unsigned char *)td + PS5_TD_TID), mask);\n    if (rc == 0) {\n        CPU_ADD(k->applied);'))
