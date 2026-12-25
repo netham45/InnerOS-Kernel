@@ -186,11 +186,15 @@ def prepare(core_rev, frontend_rev, usbipd_rev):
     options = '' if SHARED_BLOCK in git(ROOT, 'show', f'{core_rev}:core/include/lkl_target.h') else OLD_OPTIONS
     if kvm(f'test -f {STORE}/image/deployment.json', check=False).returncode:
         raise Broken('there is no Bazzite disk on kvmhost yet: run `testbed/desktop/check.py image` once')
-    core = f'core-{core_rev[:12]}-{digest(options, CORE_EDIT, 'usbip')}'
+    # named after what goes into them, so a commit that changes only tests, docs or this check builds nothing
+    entries = lambda repo, rev, *paths: [line for line in git(repo, 'ls-tree', rev, *paths).splitlines() if line.split('\t')[1].split('/')[-1] not in NOT_BUILT]
+    core = f'core-{digest(*entries(ROOT, core_rev), options, CORE_EDIT, 'usbip')}'
     mesa = 'mesa-' + digest(*(git(FRONTEND, 'rev-parse', f'{frontend_rev}:{p}') for p in ('deps/mesa/patches', 'deps/versions.lock.json')),
                             (HERE.parent / 'vm/mesa.sh').read_text(), (HERE / 'vm/pieces.sh').read_text(), (HERE / 'layer/radv_retire.py').read_text(),
                             *(p.read_text() for p in sorted((HERE.parent / 'vm/mesa-patches').glob('*.patch'))))
-    frontend = f'frontend-{frontend_rev[:12]}-{digest(bed_id(), mesa)}'          # it is linked to that Mesa by its path
+    # the frontend is linked to that Mesa by its path, and compiled with the core's headers
+    frontend = 'frontend-' + digest(*entries(FRONTEND, frontend_rev, 'deps', 'common/', 'env', 'gpu-server/', 'compositor/'),
+                                    git(ROOT, 'rev-parse', f'{core_rev}:core/include'), bed_id(), mesa)
     usbipd = f'usbipd-{usbipd_rev[:12]}'
     pieces = (core, mesa, frontend, usbipd)
     if all(map(have, pieces)):
@@ -266,6 +270,7 @@ def digest(*texts):
 
 
 BED = ('testbed/desktop/bed', 'testbed/desktop/layer')
+NOT_BUILT = ('testbed', 'docs', 'tests', '.github', '.gitignore', 'AGENTS.md', 'README.md', 'PLAN.md')
 TESTBED = 'HEAD'                            # the revision they come from: nobody's half-done edit gets into a build
 
 
