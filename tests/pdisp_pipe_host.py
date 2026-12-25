@@ -6,7 +6,7 @@
   tests/pdisp_pipe_host.py --mutant NAME    build with -DPDISP_MUTANT_<NAME>=1 (a failing mutant of one fix: the test that guards the fix must fail)
   tests/pdisp_pipe_host.py --no-pipe        build the default (knob off) device and run the same selection: the knob-off build must still pass the functional tests
 
-The device build flags are the PS5 values (zero-copy present, in-place backing, async status, coalescing, lanes, EDID), as in tests/core_gpu_host.py."""
+The device build flags are the PS5 values (zero-copy present in the cases that switch it on, in-place backing, async status, coalescing, lanes, EDID), as in tests/core_gpu_host.py."""
 import argparse, json, os, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -65,7 +65,7 @@ def main():
             open(fp, "w").write(src.replace(old, new))
     cc = ["gcc", "-O1", "-g", "-pthread", "-Wall", "-Wextra", "-DLKL_HOST_TEST", "-DLKL_DEV_TEST", "-DLKL_CORE_TEST=1", "-DLKL_TARGET_GUEST_POINTER=1", "-std=gnu11",
           "-I" + os.path.join(ROOT, "core", "bridge"), "-I" + dev, "-I" + HOST, "-I" + os.path.join(ROOT, "core", "include"), "-I" + os.path.join(ROOT, "kernel", "arch", "lkl", "include"),
-          "-DLKL_GPU_ASYNC_STATUS=1", "-DLKL_GPU_STAGING=0", "-DLKL_GPU_EDID=1", "-DLKL_PDISP_TESTS=1", "-DRAM_BYTES=(96ul<<20)"]
+          "-DLKL_GPU_ASYNC_STATUS=1", "-DLKL_GPU_STAGING=0", "-DLKL_GPU_EDID=1", "-DLKL_GPU_ZC_PRESENT=0", "-DLKL_PDISP_TESTS=1", "-DRAM_BYTES=(96ul<<20)"]
     if not a.no_pipe:
         cc.append("-DLKL_GPU_PIPE=1")
     if a.mutant:
