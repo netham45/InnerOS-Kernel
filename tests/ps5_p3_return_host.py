@@ -20,7 +20,8 @@ IMAGE = Path(args[0]) if args else Path.home() / 'ps5_kernel' / 'kernel_1060.bin
 MUTATION = '--no-mutation' not in sys.argv
 
 INC = ['-I' + str(ROOT / d) for d in ('tests', 'core/target/ps5', 'core/include', 'core/host', 'core/vec', 'core/mm', 'core/dev', 'core/proc', 'kernel/arch/lkl/include')]
-FLAGS = ['-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-DLKL_VEC_TEST', '-DLKL_PROC_TEST', '-DLKL_CORE_TEST=1']
+FLAGS = ['-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-DLKL_VEC_TEST', '-DLKL_PROC_TEST', '-DLKL_CORE_TEST=1',
+         '-DLKL_PROC_STEPS=0']    # the failure counters live in files this frame-only test doesn't link
 failures = []
 
 
