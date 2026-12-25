@@ -777,6 +777,8 @@ retire_io(struct gpu_dev *g, struct gpu_ctx *c, int e)
     } else if (!vt_busy(vc)) {
         if (c != NULL && lane->kind != VT_RET_CLOSE)         /* the wire is free again, also between two polls of a pending proof: the deferred jobs of the context run */
             ctx_reply_resumed(g, c);
+        else if (c != NULL)
+            ctx_replay_all(g, c);                            /* nothing but the proof may go out on a closing context's wire, but jobs of others wait in its queue for this poll: left there, their contexts' later jobs pass them */
         if (c == NULL)
             retire_replay_anchor(g);
         retire_resume(g);

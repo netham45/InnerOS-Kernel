@@ -368,6 +368,7 @@ int main(int argc, char **argv)
 #endif
     if (only == NULL || strcmp(only, "fence_stress") == 0) RUN(test_fence_completion_stress);
     if (only == NULL || strcmp(only, "async_status_deferred_order") == 0) RUN(test_async_status_deferred_order);
+    if (only == NULL || strcmp(only, "retirement_close_order") == 0) RUN(test_retirement_close_order);
     if (only == NULL || strcmp(only, "async_status_failures") == 0) RUN(test_async_status_failures);
     if (only == NULL || strcmp(only, "async_status_attach_order") == 0) RUN(test_async_status_attach_order);
     if (only == NULL || strcmp(only, "async_status_unref_order") == 0) RUN(test_async_status_unref_order);

@@ -5147,6 +5147,58 @@ static void test_resource_order_model(void)
     check_baseline("resource-order-model");
 }
 
+/* A program's window closes: its context is destroyed, and the compositor, which has the window's image too, sends a stream while the server works on a poll of the CLOSE proof.  The stream waits for that poll,
+ * not for the end of the close, and the compositor's next streams stay behind it: they delete what it creates and uses. */
+static void test_retirement_close_order(void)
+{
+    enum { N = 8, KWIN = 71, PROG = 72 };
+    struct gcfg gc = GC_DEFAULT;
+    u32 m[N], used, i;
+    struct vreq q[N], closing;
+    struct vh d;
+
+    virgl_up(&gc);
+    __atomic_store_n(&gpu_async_status, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gpu_coalesce_max, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0 && c_ctx_create(KWIN, 2) == VR_OK && c_ctx_create(PROG, 2) == VR_OK);
+    CHECK(virgl_create(990, SF_XRGB, 16, 8) == VR_OK && virgl_attach_runs_n(990, ram_alloc(4096, 4096), 1, 16 * 8 * 4) == VR_OK);
+    CHECK(c_res(VC_ATTACH, KWIN, 990) == VR_OK && c_res(VC_ATTACH, PROG, 990) == VR_OK);
+    __atomic_store_n(&S.retire_hold_conn, -1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.retire_hold_kind, VT_RET_CLOSE, __ATOMIC_SEQ_CST);             /* the program's last GPU work goes on */
+    __atomic_store_n(&S.gate_cmd, 0x110, __ATOMIC_SEQ_CST);
+    mkh(&d, VC_CTX_DESTROY, 0, 0, PROG, 0);
+    closing = vg_post(&d, sizeof(d), NULL, 0, 24);
+    CHECK(srv_wait_count(-1, 0x110, 1, 3000));
+    m[0] = as_stream_marker(0);
+    q[0] = c_submit_post(KWIN, 0, 0, 0, &m[0], 4, 4, 1);
+    for (i = 0; i < 300 && __atomic_load_n(&gpu_as.peer_deferred, __ATOMIC_RELAXED) == 0; i++)
+        sleep_ms(10);
+    CHECK(i < 300 && srv_count(-1, 24) == 0);                                          /* it waits for the poll */
+    __atomic_store_n(&S.gate_cmd, 0, __ATOMIC_SEQ_CST);                                /* answered: still pending */
+    for (i = 1; i < N; i++) {
+        sleep_ms(3);                                                                   /* between two polls and during one */
+        m[i] = as_stream_marker(i);
+        q[i] = c_submit_post(KWIN, 0, 0, 0, &m[i], 4, 4, 1);
+    }
+    for (i = 0; i < N; i++)
+        CHECK(vg_wait(&q[i], &used, 1000) == 0 && resp_type(&q[i]) == VR_OK);
+    CHECK(vg_wait(&closing, &used, 0) != 0);                                           /* nobody waited for the end of the close */
+    CHECK(srv_count(-1, 24) == N);
+    for (i = 0; i < N; i++) {
+        const struct srv_log *l = srv_nth(-1, 24, (int)i);
+
+        CHECK(l != NULL && l->len > 9 && l->w[9] == m[i]);                             /* the order the guest posted them */
+    }
+    __atomic_store_n(&S.retire_hold_kind, 0, __ATOMIC_SEQ_CST);
+    CHECK(vg_wait(&closing, &used, 3000) == 0 && resp_type(&closing) == VR_OK && gs().ctx_lost == 0);
+    CHECK(c_ctx_destroy(KWIN) == VR_OK);
+    __atomic_store_n(&gpu_async_status, LKL_GPU_ASYNC_STATUS, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gpu_coalesce_max, LKL_GPU_COALESCE, __ATOMIC_SEQ_CST);
+    gpu_down();
+    check_baseline("retirement-close-order");
+}
+
 /* `maxn` 0: each stream is a submit of its own; 8 (the console's value): the three that waited together go out as one. */
 static void deferred_order(u32 maxn)
 {
