@@ -39,6 +39,7 @@ static struct {
     u32 conf_w, conf_h;
     int frame_delay_ms, swallow_frames, split_writes, omit_wm_base, refuse_conn, vptr_mgr;   /* vptr_mgr: advertise zwlr_virtual_pointer_manager_v1 (global 6) */
     const char *out_desc;               /* wl_output 4 description, NULL = none */
+    u32 out_mhz;                        /* wl_output's refresh rate, 0 = 60 Hz */
     /* the connection's state */
     u8 okind[512];
     u32 compositor_id, shm_id, wm_id, seat_id, output_id;
@@ -318,7 +319,7 @@ static void wm_handle(u32 obj, u32 op, const u8 *a, u32 n)
             }
             if (name == 5) {
                 WM.output_id = id;
-                wm_ev(id, 1, 4, 1, 1920, 1080, 60000);   /* mode: current, 1920x1080 */
+                wm_ev(id, 1, 4, 1, 1920, 1080, WM.out_mhz ? WM.out_mhz : 60000);   /* mode: current, 1920x1080 */
                 if (WM.out_desc != NULL && ver >= 4) {
                     struct wm_msg m;
 
@@ -1010,6 +1011,7 @@ static void in_clear(void) { pthread_mutex_lock(&g_inmu); g_inn = 0; pthread_mut
 #define WM_WAIT(expr, ms) ({ int _ok = 0; long long _d = now_ns() + (long long)(ms) * 1000000ll; \
     while (now_ns() < _d) { if (expr) { _ok = 1; break; } usleep(500); } if (!_ok && (expr)) _ok = 1; _ok; })
 
+static u32 cfg_word(u32 off);       /* core_gpu_host_virgl_tests.inc */
 struct wl_di { u32 w, h, enabled; };
 static struct wl_di wl_display_info(void)
 {
@@ -1074,6 +1076,7 @@ static void test_wl_basic(void)
     CHECK(wm_start() == 0);
     gc.sc_w = 640; gc.sc_h = 480;
     WM.out_desc = "monitor:SNY:82d9:SONY TV";
+    WM.out_mhz = 119880;
     CHECK(wl_up(&gc) == 0);
     CHECK(WM_WAIT(wl_connected(1024, 768), 5000));
     if (LKL_GPU_EDID) {   /* the guest's EDID names the display the compositor reports */
@@ -1081,8 +1084,18 @@ static void test_wl_basic(void)
         u32 size = 0;
 
         CHECK(edid_fetch(0, e, &size) == VR_EDID && e[8] == 0x4d && e[9] == 0xd9 && e[10] == 1 && e[11] == 0 && memcmp(&e[108 + 5], "SONY TV\n", 8) == 0);
+        /* a 120 Hz display: its rate is in the EDID's extension and its period in the config; it goes to 60 Hz while we show on it */
+        CHECK(size == 256 && e[126] == 1 && cfg_word(40) == 8341675u);
+        CHECK(mmio_rc(R_CONFIG + 4, &(u32){ 1 }, 4, 1) == 0);
+        pthread_mutex_lock(&WM.mu);
+        wm_ev(WM.output_id, 1, 4, 1, 1920, 1080, 59940);
+        pthread_mutex_unlock(&WM.mu);
+        CHECK(WM_WAIT((cfg_word(0) & 1u) != 0, 2000));                             /* the DISPLAY event */
+        CHECK(edid_fetch(0, e, &size) == VR_EDID && size == 128 && e[126] == 0 && cfg_word(40) == 16683350u);
+        CHECK(wl_connected(1024, 768));
     }
     WM.out_desc = NULL;
+    WM.out_mhz = 0;
     CHECK(wm_count(WMK_DISPLAY, 1) == 1 && wm_count(WMK_DISPLAY, 0) == 1);
     CHECK(wm_get(WMK_REGISTRY, 0, 0, &r) && r.a[0] == 1 && !strcmp(r.str, "wl_compositor"));
     CHECK(wm_count(WMK_COMPOSITOR, 0) == 1 && wm_count(WMK_WMBASE, 2) == 1);

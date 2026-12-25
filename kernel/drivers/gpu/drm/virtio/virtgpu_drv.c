@@ -72,15 +72,16 @@ static void virtio_gpu_vblank_phase_work(struct work_struct *work)
 {
 	struct virtio_gpu_device *vgdev =
 		container_of(work, struct virtio_gpu_device, vblank_phase_work);
-	u32 abi, before, after;
+	u32 abi, before, after, display_period;
 	__le64 stamp;
 	int retry;
 
 	virtio_cread_le(vgdev->vdev, struct virtio_gpu_lkl_config, abi, &abi);
 	if (abi != 1) {
-		virtio_gpu_vblank_phase_update(vgdev, 0);
+		virtio_gpu_vblank_phase_update(vgdev, 0, 0);
 		return;
 	}
+	virtio_cread_le(vgdev->vdev, struct virtio_gpu_lkl_config, lkl_display_period_ns, &display_period);
 	for (retry = 0; retry < 4; retry++) {
 		virtio_cread_le(vgdev->vdev, struct virtio_gpu_lkl_config,
 				sequence, &before);
@@ -90,7 +91,7 @@ static void virtio_gpu_vblank_phase_work(struct work_struct *work)
 		virtio_cread_le(vgdev->vdev, struct virtio_gpu_lkl_config,
 				sequence, &after);
 		if (before == after && !(after & 1)) {
-			virtio_gpu_vblank_phase_update(vgdev, le64_to_cpu(stamp));
+			virtio_gpu_vblank_phase_update(vgdev, le64_to_cpu(stamp), display_period);
 			return;
 		}
 	}

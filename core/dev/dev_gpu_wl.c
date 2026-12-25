@@ -157,7 +157,7 @@ struct wl_pres {
     int gpos_known;
     u32 gname[GL_N], gver[GL_N];
     u32 conf_w, conf_h;             /* the toplevel's last configure */
-    u32 out_w, out_h;
+    u32 out_w, out_h, out_mhz;
     u32 seat_caps;
     u32 mode_w, mode_h;             /* the mode reported through gpu_sc_connection */
     int bound_once;
@@ -668,7 +668,7 @@ wl_forget_objects(struct wl_pres *w)
     w->id_viewporter = w->cview_id = 0;
     dev_memset(w->gname, 0, sizeof(w->gname));
     dev_memset(w->gver, 0, sizeof(w->gver));
-    w->conf_w = w->conf_h = w->out_w = w->out_h = 0;
+    w->conf_w = w->conf_h = w->out_w = w->out_h = w->out_mhz = 0;
     w->seat_caps = 0;
     w->ptr_inside = 0;
     w->cur_dirty = w->cur_known;                    /* the guest's cursor image survives a reconnect; the compositor's copy does not */
@@ -1006,6 +1006,7 @@ set_mode(struct gpu_dev *g, struct wl_pres *w)
     }
     w->mode_w = mw;
     w->mode_h = mh;
+    gpu_sc_refresh(g, w->out_mhz);
     gpu_sc_connection(g, 1, mw, mh);
 }
 
@@ -1132,13 +1133,16 @@ wl_event(struct gpu_dev *g, struct wl_pres *w, u32 obj, u32 op, struct wl_rd *r)
             return 0;
         }
         if (op == 1) {                              /* mode(flags, width, height, refresh) */
-            u32 fl = rd32(r), mw = rd32(r), mh = rd32(r);
+            u32 fl = rd32(r), mw = rd32(r), mh = rd32(r), mhz = rd32(r);
 
             if (r->err)
                 return GB_EPROTO;
             if ((fl & 1u) != 0 && mw != 0 && mh != 0) {
                 w->out_w = mw;
                 w->out_h = mh;
+                w->out_mhz = mhz;
+                if (w->state == WS_READY)
+                    set_mode(g, w);                 /* the display changed its rate while we show on it */
             }
         }
         return 0;

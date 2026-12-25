@@ -96,7 +96,8 @@ static void test_identity(void)
     CHECK(mmio_rc(R_CONFIG + 28, &v, 4, 0) == 0 && v == 0);
     CHECK(mmio_rc(R_CONFIG + 32, &v, 4, 0) == 0 && v == 0);                       /* lkl_pool_chunks_wanted (the mock server wants none) */
     CHECK(mmio_rc(R_CONFIG + 36, &v, 4, 0) == 0 && v == 0);                       /* lkl_backing_wanted_res */
-    CHECK(mmio_rc(R_CONFIG + 40, &v, 4, 0) != 0);
+    CHECK(mmio_rc(R_CONFIG + 40, &v, 4, 0) == 0 && v == 0);                       /* lkl_display_period_ns: no display */
+    CHECK(mmio_rc(R_CONFIG + 48, &v, 4, 0) != 0);
     CHECK(mmio_rc(R_CONFIG + 4, &v, 4, 1) == 0);                                    /* events_clear */
     /* the shared memory regions: id 1 = the host-visible blob window, everything else absent (length ~0) */
     mmio_w(R_SHM_SEL, 1);

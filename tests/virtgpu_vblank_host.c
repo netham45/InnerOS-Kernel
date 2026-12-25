@@ -1,4 +1,4 @@
-/* Host-only test of the guest's VideoOut phase arithmetic.
+/* Host-only test of the guest's VideoOut phase arithmetic; run by tests/gpu_display_host.py.
  * cc -std=c11 -Wall -Wextra -Werror tests/virtgpu_vblank_host.c -o /tmp/virtgpu-vblank && /tmp/virtgpu-vblank */
 #include <assert.h>
 #include <stdint.h>
@@ -101,6 +101,48 @@ static void test_grid_follows_videoout(u64 anchor)
     assert(fired_total >= 2338 && fired_total <= 2341);
 }
 
+/* A guest mode on a 119.88 Hz display that flips at any refresh.  At half its rate each guest vblank falls on every second refresh, always the same ones, however the flips lie; at its rate on
+ * every one; at a rate the display has no multiple for (75 Hz) the guest's own timer runs undisturbed. */
+static void test_fast_display(u64 anchor, u64 guest, unsigned refreshes)
+{
+    const u64 display = 8341675, latency = 300000;
+    u64 expiry = anchor + guest, counted = anchor, last = 0;
+    unsigned slot, fired = 0, state = 1;
+
+    for (slot = 1; slot <= 4800; ++slot) {
+        const u64 flip = anchor + slot * display, now = flip + latency;
+        u64 grid, proposed;
+
+        while (expiry <= now) {
+            if (virtio_gpu_vblank_should_count(expiry, counted, guest)) {
+                counted = expiry;
+                if (slot > 60) {
+                    const u64 step = counted - last, want = refreshes ? refreshes * display : guest;
+                    const u64 off = (counted - anchor) % (refreshes * display + !refreshes);
+
+                    assert(!last || (step > want - 300000 && step < want + 300000));
+                    assert(!refreshes || off < 300000 || refreshes * display - off < 300000);
+                    ++fired;
+                    last = counted;
+                } else {
+                    last = counted;
+                }
+            }
+            expiry += guest;
+        }
+        state = state * 1103515245u + 12345u;
+        if (state >> 16 & 1)
+            continue;                                       /* nothing new was shown at this refresh */
+        grid = virtio_gpu_vblank_on_grid(flip, counted, guest, display);
+        proposed = virtio_gpu_vblank_rearm(virtio_gpu_vblank_last(grid, now, guest), counted, guest);
+        expiry = virtio_gpu_vblank_advance(expiry, proposed, guest);
+    }
+    {
+        const u64 want = 4740 * display / (refreshes ? refreshes * display : guest);
+        assert(fired >= want - 2 && fired <= want + 2);
+    }
+}
+
 int main(void)
 {
     const u64 v = 16666667;
@@ -124,6 +166,17 @@ int main(void)
     assert(virtio_gpu_vblank_advance(anchor + v, anchor + 2 * v, v) == anchor + v);
     assert(virtio_gpu_vblank_advance(anchor + 2 * v, anchor + v, v) == anchor + v);
     test_grid_follows_videoout(anchor);
+    test_fast_display(anchor, 8341640, 1);
+    test_fast_display(anchor, 16683350, 2);
+    test_fast_display(anchor, 16666667, 2);
+    test_fast_display(anchor, 13333333, 0);
+    /* a display at the mode's rate, or an unknown one: the stamp is the grid, as before */
+    assert(virtio_gpu_vblank_on_grid(anchor + 5, anchor - v / 2, v, 16683350) == anchor + 5);
+    assert(virtio_gpu_vblank_on_grid(anchor + 5, anchor - v / 2, 13333333, 16683350) == anchor + 5);
+    assert(virtio_gpu_vblank_on_grid(anchor + 5, anchor - v / 2, v, 0) == anchor + 5);
+    assert(virtio_gpu_vblank_on_grid(0, anchor, v, 8341675) == 0);
+    /* a stamp older than the counted slot, by one refresh: the slot before it */
+    assert(virtio_gpu_vblank_on_grid(anchor - 8341675, anchor, v, 8341675) == anchor - 2 * 8341675);
     {
         u64 expiry = anchor + v;
         for (u64 slot = 1; slot < 120; ++slot) {

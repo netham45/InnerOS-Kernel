@@ -566,7 +566,7 @@ virtio_gpu_cmd_set_scanout_blob(struct virtio_gpu_device *vgdev,
 /* virtgpu_display.c */
 int virtio_gpu_modeset_init(struct virtio_gpu_device *vgdev);
 void virtio_gpu_modeset_fini(struct virtio_gpu_device *vgdev);
-void virtio_gpu_vblank_phase_update(struct virtio_gpu_device *vgdev, u64 stamp);
+void virtio_gpu_vblank_phase_update(struct virtio_gpu_device *vgdev, u64 stamp, u32 display_period);
 
 /* virtgpu_plane.c */
 uint32_t virtio_gpu_translate_format(uint32_t drm_fourcc);
@@ -657,6 +657,7 @@ struct virtio_gpu_lkl_config {
 	__le64 timestamp_ns;
 	__le32 lkl_pool_chunks_wanted;
 	__le32 lkl_backing_wanted_res;
+	__le32 lkl_display_period_ns;
 };
 
 int virtio_gpu_gtt_init(struct virtio_gpu_device *vgdev);

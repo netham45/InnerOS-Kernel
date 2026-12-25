@@ -35,6 +35,14 @@
       "scope": "The guest's disks are frozen and thawed as asked; one that hangs holds up neither the others nor a later request"
     },
     {
+      "name": "gpu_display_host",
+      "command": [
+        "{python}",
+        "tests/gpu_display_host.py"
+      ],
+      "scope": "The display's EDID and the guest's vblank grid, at 60 and 120 Hz"
+    },
+    {
       "name": "bsd_iface_drain_host",
       "command": [
         "{python}",

@@ -1648,6 +1648,19 @@ gpu_sc_buf_release(struct gpu_dev *g, u32 idx)
 }
 
 void
+gpu_sc_refresh(struct gpu_dev *g, u32 mhz)
+{
+    struct gpu_scanout *sc = &g->sc;
+
+    if (mhz == sc->cfg_mhz)
+        return;
+    sc->cfg_mhz = mhz;
+    __atomic_store_n((u32 *)&g->config[GPU_CFG_DISPLAY_PERIOD], mhz >= 1000u ? (u32)(1000000000000ull / mhz) : 0u, __ATOMIC_RELEASE);
+    if (sc->connected)
+        gpu_cfg_event(g, VGPU_EVENT_DISPLAY);       /* else the connection raises it */
+}
+
+void
 gpu_sc_connection(struct gpu_dev *g, int connected, u32 w, u32 h)
 {
     struct gpu_scanout *sc = &g->sc;

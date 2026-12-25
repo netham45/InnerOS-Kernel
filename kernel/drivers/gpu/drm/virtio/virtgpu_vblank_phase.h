@@ -10,6 +10,28 @@ static inline u64 virtio_gpu_vblank_last(u64 anchor, u64 now, u64 period)
 		return 0;
 	return anchor + (now - anchor) / period * period;
 }
+/* A VideoOut stamp on the grid of the guest's mode.  A mode at a fraction of the display's rate (59.94 of 119.88 Hz) has a slot
+ * at every second refresh only: a flip at the refresh between two slots is moved back to the slot before it, or the grid would
+ * jump half a period each time.  A mode whose rate the display's is no multiple of (75 of 119.88 Hz) keeps its own grid,
+ * `counted`.  Unknown display rate, or a mode as fast as the display: the stamp itself. */
+static inline u64 virtio_gpu_vblank_on_grid(u64 stamp, u64 counted, u64 period, u64 display)
+{
+	u64 slots, off, ahead;
+
+	if (!stamp || !display || period < display + display / 4)
+		return stamp;
+	slots = (period + display / 2) / display;
+	off = slots * display > period ? slots * display - period : period - slots * display;
+	if (off > display / 8)
+		return counted;
+	if (stamp >= counted) {
+		ahead = (stamp - counted + display / 2) / display % slots;
+	} else {
+		ahead = (counted - stamp + display / 2) / display % slots;
+		ahead = ahead ? slots - ahead : 0;
+	}
+	return stamp - ahead * display;
+}
 /* The real flip and software timer can report the same vblank with sub-ms
  * jitter. Count it once, but still accept a genuinely later grid slot. */
 static inline int virtio_gpu_vblank_should_count(u64 phase, u64 last_counted, u64 period)

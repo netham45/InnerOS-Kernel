@@ -155,7 +155,7 @@ static void virtio_gpu_disable_vblank(struct drm_crtc *crtc)
 			output->index, ktime_get_ns());
 }
 
-void virtio_gpu_vblank_phase_update(struct virtio_gpu_device *vgdev, u64 stamp)
+void virtio_gpu_vblank_phase_update(struct virtio_gpu_device *vgdev, u64 stamp, u32 display_period)
 {
 	u64 now_ns = ktime_get_ns();
 	int i;
@@ -164,7 +164,7 @@ void virtio_gpu_vblank_phase_update(struct virtio_gpu_device *vgdev, u64 stamp)
 	for (i = 0; i < vgdev->num_scanouts; i++) {
 		struct virtio_gpu_output *output = &vgdev->outputs[i];
 		unsigned long flags;
-		u64 period, phase;
+		u64 period, phase, anchor;
 
 		spin_lock_irqsave(&output->vblank_phase_lock, flags);
 		if (!READ_ONCE(output->vblank_timer_on)) {
@@ -172,7 +172,10 @@ void virtio_gpu_vblank_phase_update(struct virtio_gpu_device *vgdev, u64 stamp)
 			continue;
 		}
 		period = ktime_to_ns(output->vblank_period);
-		phase = virtio_gpu_vblank_last(stamp, now_ns, period);
+		anchor = virtio_gpu_vblank_on_grid(stamp, output->vblank_counted_ns, period, display_period);
+		if (anchor != stamp)
+			atomic64_set(&vgdev->vblank_phase_ns, anchor);
+		phase = virtio_gpu_vblank_last(anchor, now_ns, period);
 		if (!phase) {
 			spin_unlock_irqrestore(&output->vblank_phase_lock, flags);
 			continue;
