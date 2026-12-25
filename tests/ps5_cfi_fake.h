@@ -54,9 +54,26 @@ static unsigned writes, syncs;
 static uint64_t observed_landing;
 static uint8_t observed_stub[PS5_CFI_GATED_BYTES];
 static unsigned observed_tail, observed_activation, observed_deactivation;
+/* A stub another core still uses: after every write the code at live_entry leads whole to the old (0x11..) or the new (0x22..) handler. */
+static uint64_t live_landing;
+static unsigned live_entry, live_seen;
+static uint64_t pa_of(uint64_t offset);
+static void live_check(void) {
+    const uint8_t *ld;
+    uint64_t handler;
+    unsigned pc = live_entry;
+    if (!live_landing) return;
+    ld = phys + pa_of(live_landing - TEXT);
+    if (ld[pc] == 0xeb) pc += 2 + ld[pc + 1];
+    assert(ld[pc] == 0x48 && ld[pc + 1] == 0xb8 && ld[pc + 10] == 0xff && ld[pc + 11] == 0xe0);
+    memcpy(&handler, ld + pc + 2, 8);
+    assert(handler == 0x1111111111111111ULL || handler == 0x2222222222222222ULL);
+    ++live_seen;
+}
 static void wr8(uint64_t va, uint8_t v) {
     *at(va, 1) = v;
     ++writes;
+    live_check();
     if (observed_landing && va >= observed_landing && va < observed_landing + PS5_CFI_GATED_BYTES) {
         uint8_t *landing = at(observed_landing, 0);
         if (va == observed_landing) {
@@ -73,7 +90,11 @@ static void wr8(uint64_t va, uint8_t v) {
         assert(landing[0] == 0xcc || memcmp(landing, observed_stub, PS5_CFI_GATED_BYTES) == 0);
     }
 }
-static void wr64(uint64_t va, uint64_t v) { memcpy(at(va, 1), &v, 8); }
+static void wr64(uint64_t va, uint64_t v) {
+    if (live_landing && va >= live_landing && va < live_landing + PS5_CFI_GATED_BYTES) assert((va & 63) <= 56);      /* one cache line: never seen half written */
+    memcpy(at(va, 1), &v, 8);
+    live_check();
+}
 static void sync_(uint64_t t) { (void)t; ++syncs; }
 static const struct ps5_route_env env = {rd64, rd32, rd8, wr8, wr64, sync_};
 static struct ps5_bases bases = { 0xffffffff82000000ULL, 0xffffffff82000000ULL };

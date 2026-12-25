@@ -668,6 +668,7 @@ static void disks_open(void)
 static uint32_t disk_flag(unsigned i) { return rd32(disk_files + 0x100 * i + F(PS5_OFF_FILE_F_FLAG)); }
 
 static void before_relaunch(void);
+static void before_relaunch_resident(void) { blob("new"); launch("first"); session_killed(); }
 static void tests(void)
 {
   scenario("the console of 2026-12-25: the last release's loader gives the old core the new table, twice");
@@ -729,6 +730,14 @@ static void tests(void)
   launch("the fresh core is used again");
   assert(kept_blocks() == 2);
 
+  scenario("the old core never stops, and the loader that started it is still there");
+  before_relaunch_resident();
+  disks_open();
+  wr32(disk_files + 0x200 + F(PS5_OFF_FILE_F_COUNT), 2);      /* a write that never ends does not keep the next disk writable */
+  S->busy = STUCK;
+  launch("beside it");
+  assert(saw("old-core-aside-done") && kept_blocks() == 2 && disk_flag(2) == 1 && disk_flag(3) == 0x40001);
+
   scenario("a thread never leaves the old core");
   old_session();
   { phase3_module_state_t m = M(); m.inflight = 1; assert(!copy(G().state_address + MODULE_OFFSET, &m, sizeof(m), 1)); }
@@ -771,6 +780,8 @@ static void sweep(const char *name, void (*before)(void), unsigned stride)
 static void before_first(void) { blob("new"); }
 static void before_relaunch(void) { blob("new"); launch("first"); session_killed(); end_loader(); }
 static void before_update(void) { old_session(); }
+static void before_stuck(void) { old_session(); disks_open(); S->busy = STUCK; }
+static void before_stuck_resident(void) { before_relaunch_resident(); disks_open(); S->busy = STUCK; }
 static void before_quarantined(void) { old_session(); expect("the failure", step(old_loader_main, 0), 62); }
 
 int main(int argc, char **argv)
@@ -790,6 +801,8 @@ int main(int argc, char **argv)
   sweep("relaunch", before_relaunch, (unsigned)atoi(argv[2]));
   sweep("update", before_update, (unsigned)atoi(argv[2]));
   sweep("launch after the failure", before_quarantined, (unsigned)atoi(argv[2]));
+  sweep("launch beside a core that never stops", before_stuck, (unsigned)atoi(argv[2]));
+  sweep("the same, in the loader that started it", before_stuck_resident, (unsigned)atoi(argv[2]));
   end_loader();
   printf("loader-launch-host: PASS\n");
   return 0;

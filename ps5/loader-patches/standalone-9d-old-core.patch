@@ -588,7 +588,7 @@
      if(kernel_copyout(g.cfi[i].thunk,g.cfi[i].saved_thunk,sizeof(g.cfi[i].saved_thunk))||kernel_copyout(g.cfi[i].landing,g.cfi[i].saved_landing,sizeof(g.cfi[i].saved_landing))||fw1060_verify_cfi_pair(pair,g.cfi[i].saved_thunk,g.cfi[i].saved_landing)){
        uint64_t seen_thunk,seen_landing,want_thunk,want_landing;
        memcpy(&seen_thunk,g.cfi[i].saved_thunk,8);memcpy(&seen_landing,g.cfi[i].saved_landing,8);
-@@ -896,6 +897,72 @@
+@@ -896,6 +897,81 @@
    return 0;
  }
  
@@ -601,12 +601,15 @@
 +/* The Linux disks belong to the new core.  An old core that is still there writes them through the descriptors of its kernel process "lkl", and the kernel looks at the file's
 + * FWRITE flag on every write (kern_pwritev -> fget_write; EBADF without it): with the flag gone nothing it still has to write reaches a disk, as after a power cut.  A write already past
 + * that check holds a reference to the file and is waited for.  The app of the new session opens the disks itself and gets files of its own.  Nothing is freed or closed here. */
-+#define DISK_WAIT_MS 30000u
++#define DISK_WAIT_MS 30000u              /* for all of them together */
++#define DISK_FILES 64u
 +static void p3_take_disks(void){
 +#define V(id) p3_fw_value(PS5_FW_##id)
 +  const uint32_t fwrite_flag=(uint32_t)V(PS5_CONST_FWRITE);
-+  uint64_t walk=0;
++  uint64_t walk=0,taken[DISK_FILES];
++  uint32_t n=0,waited=0;
 +  if(kernel_copyout(KERNEL_ADDRESS_ALLPROC,&walk,8)){LOADER_MARK("old-core-disks-unreadable",0,0);return;}
++  /* every flag first: no disk goes on being written while another one is waited for */
 +  for(unsigned hops=0;walk&&hops<8192;++hops){
 +    uint64_t fdp=0,fdt=0;uint32_t flag=0,files=0;char comm[4]={0};
 +    if(!kernel_copyout(walk+V(KABI_OFFSET_PROC_P_COMM),comm,4)&&!memcmp(comm,"lkl",4)&&
@@ -616,16 +619,22 @@
 +        LOADER_MARK("old-core-disks-unreadable",walk,fdp);
 +      for(uint32_t fd=0;fd<files&&fd<4096;++fd){
 +        const uint64_t slot=fdt+8+fd*V(PS5_SIZE_NP_FDT_STRIDE);
-+        uint64_t file=0;uint16_t type=0;uint32_t mode=0,refs=0,waited=0;
++        uint64_t file=0;uint16_t type=0;uint32_t mode=0;
 +        if(kernel_copyout(slot,&file,8)||!file||kernel_copyout(file+V(PS5_OFF_FILE_F_TYPE),&type,2)||type!=1/* DTYPE_VNODE */||
 +           kernel_copyout(file+V(PS5_OFF_FILE_F_FLAG),&mode,4)||!(mode&fwrite_flag))continue;
 +        mode&=~fwrite_flag;
 +        if(kernel_copyin(&mode,file+V(PS5_OFF_FILE_F_FLAG),4)){LOADER_MARK("old-core-disk-not-taken",fd,file);continue;}
-+        while(!kernel_copyout(file+V(PS5_OFF_FILE_F_COUNT),&refs,4)&&refs>1&&waited<DISK_WAIT_MS){usleep(50000);waited+=50;}
-+        LOADER_MARK("old-core-disk-taken",((uint64_t)refs<<32)|fd,waited);
++        if(n<DISK_FILES)taken[n]=file;
++        ++n;
 +      }
 +    }
-+    if(kernel_copyout(walk,&walk,8)){LOADER_MARK("old-core-disks-unreadable",walk,1);return;}
++    if(kernel_copyout(walk,&walk,8)){LOADER_MARK("old-core-disks-unreadable",walk,1);break;}
++  }
++  /* an app that is still exiting holds its own reference, so the wait cannot tell it from a write: it ends after DISK_WAIT_MS either way */
++  for(uint32_t i=0;i<n&&i<DISK_FILES;++i){
++    uint32_t refs=0;
++    while(!kernel_copyout(taken[i]+V(PS5_OFF_FILE_F_COUNT),&refs,4)&&refs>1&&waited<DISK_WAIT_MS){const struct timespec delay={0,50000000};nanosleep(&delay, NULL);waited+=50;}
++    LOADER_MARK("old-core-disk-taken",((uint64_t)refs<<32)|i,waited);
 +  }
 +#undef V
 +}
@@ -661,7 +670,7 @@
  #ifdef PHASE3_SESSION_LOOP
  /* One bootstrap per boot: this process stays alive between modules (see loader_reinit1060.inc / ps5/iface/reinit-bootstrap-analysis.md). */
  static int loader_run_once(void){
-@@ -1001,14 +1068,28 @@
+@@ -1001,14 +1077,28 @@
  #endif
    {
      int found = loader_fw_locator_read(&cave,&locator);
@@ -696,7 +705,7 @@
      loader_bootstrap_t boot;
      phase3_blob_view_t parsed;
      LOADER_MARK("fresh-path-begin",cave,flat_size);
-@@ -1070,20 +1151,6 @@
+@@ -1070,20 +1160,6 @@
  #else
      if(boot.exec_pipe_read>=0)close(boot.exec_pipe_read);
  #endif

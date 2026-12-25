@@ -102,6 +102,25 @@ int main(void) {
         assert(ld[19] == (uint8_t)(prior[19] ^ 1) && ps5_cfi_routed() == 0);
         memset(ld, 0xcc, sizeof(prior));
     }
+    /* a core left running beside this one still comes through the stubs it installed: at every write each leads to the old or the new handler */
+    for (id = 0; id < PS5_ROUTE_COUNT; id++) {
+        const unsigned size = id == PS5_ROUTE_SENDSIG ? PS5_CFI_GATED_BYTES : 32;
+        uint8_t *ld = phys + pa_of(ps5_cfi_route_specs[id].landing_offset), before[PS5_CFI_GATED_BYTES], after[PS5_CFI_GATED_BYTES];
+        const uint64_t old = 0x1111111111111111ULL, new = 0x2222222222222222ULL;
+        assert(ps5_cfi_route(&bases, id, new) == 0);
+        memcpy(after, ld, size);
+        assert(ps5_cfi_remove_all(&bases) == 0 && ps5_cfi_route(&bases, id, old) == 0);
+        memcpy(before, ld, size);
+        assert(ps5_cfi_remove_all(&bases) == 0);
+        memcpy(ld, before, size);
+        live_landing = TEXT + ps5_cfi_route_specs[id].landing_offset;
+        live_entry = id == PS5_ROUTE_SENDSIG ? 28 : 0;
+        live_seen = 0;
+        assert(ps5_cfi_route(&bases, id, new) == 0);
+        live_landing = 0;
+        assert(live_seen && !memcmp(ld, after, size));
+        assert(ps5_cfi_remove_all(&bases) == 0);
+    }
     /* refusals leave nothing routed and the mapping untouched */
     {
         uint8_t *th = phys + pa_of(ps5_cfi_route_specs[PS5_ROUTE_SYSCALL].thunk_offset);

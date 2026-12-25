@@ -153,6 +153,34 @@ static inline void ps5_route_restore_mapping(const struct ps5_route_env *env, ui
     env->sync(text_base);
 }
 
+/* Give a stub in use another handler (its 8 bytes at landing + at).  Inside one cache line one store does it.  The gate's address
+ * can lie across two (10.60: landing 0xec420): its movabs then first becomes a jump over it, to the same code with the new address in
+ * the unused bytes 44-55, and comes back when the address is whole.  landing is 16-byte aligned, so each switch is one aligned store. */
+static inline void ps5_route_swap_handler(const struct ps5_route_env *env, uint64_t text_base, uint64_t landing, unsigned at, uint64_t handler)
+{
+    static const uint8_t code[4] = {0x48, 0xb8, 0xff, 0xe0};               /* movabs rax, ..; jmp rax */
+    uint64_t word;
+    unsigned i;
+    if (((landing + at) & 63) <= 56) {
+        env->wr64(landing + at, handler);
+        return;
+    }
+    for (i = 0; i < 12; ++i)
+        env->wr8(landing + 44 + i, i < 2 ? code[i] : i < 10 ? (uint8_t)(handler >> (8 * (i - 2))) : code[i - 8]);
+    env->sync(text_base);
+    word = env->rd64(landing + 24);
+    env->wr64(landing + 24, (word & ~0xffff00000000ULL) | 0x0eeb00000000ULL);      /* bytes 28-29: jmp to 44 */
+    env->sync(text_base);
+    for (i = 0; i < 8; ++i)
+        env->wr8(landing + 30 + i, (uint8_t)(handler >> (8 * i)));
+    env->sync(text_base);
+    word = env->rd64(landing + 24);
+    env->wr64(landing + 24, (word & ~0xffff00000000ULL) | 0xb84800000000ULL);      /* movabs again */
+    env->sync(text_base);
+    for (i = 0; i < 12; ++i)
+        env->wr8(landing + 44 + i, 0xcc);
+}
+
 #if 1   /* the blob always routes for real (the host test replaces the environment, not the sequence) */
 /* Open the landing mapping using the loader's permission/synchronization sequence.
  * Verify the thunk and all 32/64 stock int3 bytes (or our exact prior stub)
@@ -167,6 +195,7 @@ static inline int ps5_cfi_route_install(const struct ps5_route_env *env, uint64_
     ps5_u32 thunk_len, landing_len;
     unsigned i, levels, bytes;
     int gated = spec_index == PS5_ROUTE_SENDSIG, own = 0;
+    const unsigned handler_at = gated ? 30 : 2;
     if (!route)
         return 1;
     route->installed = route->mapping_changed = 0;
@@ -231,10 +260,14 @@ static inline int ps5_cfi_route_install(const struct ps5_route_env *env, uint64_
             }
     if (!gated)
         ps5_route_landing_bytes(want, handler);
-    if (own)
-        env->wr8(landing, 0xcc);
-    for (i = 1; i < bytes; ++i)
-        env->wr8(landing + i, want[i]);
+    /* An own stub may belong to a core that was left running beside this one, whose processes still come through it: it must be
+     * whole at every moment.  Only the handler address differs, so replace just that. */
+    if (own) {
+        ps5_route_swap_handler(env, text_base, landing, handler_at, handler);
+    } else {
+        for (i = 1; i < bytes; ++i)
+            env->wr8(landing + i, want[i]);
+    }
     for (i = 1; i < bytes; ++i)
         if (env->rd8(landing + i) != want[i])
             break;
@@ -293,7 +326,8 @@ static inline uint64_t ps5_route_k_rd64(uint64_t a) { return *(volatile uint64_t
 static inline uint32_t ps5_route_k_rd32(uint64_t a) { return *(volatile uint32_t *)(uintptr_t)a; }
 static inline uint8_t ps5_route_k_rd8(uint64_t a) { return *(volatile uint8_t *)(uintptr_t)a; }
 static inline void ps5_route_k_wr8(uint64_t a, uint8_t v) { *(volatile uint8_t *)(uintptr_t)a = v; }
-static inline void ps5_route_k_wr64(uint64_t a, uint64_t v) { *(volatile uint64_t *)(uintptr_t)a = v; }
+/* xchg is locked: a handler address in the middle of a stub is never seen half written */
+static inline void ps5_route_k_wr64(uint64_t a, uint64_t v) { __asm__ __volatile__("xchgq %0, %1" : "+r"(v), "+m"(*(volatile uint64_t *)(uintptr_t)a)); }
 static inline void ps5_route_k_sync(uint64_t text)
 {
     ((void (*)(void *))(uintptr_t)(text + PS5_ROUTE_PMAP_INVALIDATE_ALL))((void *)(uintptr_t)(text + PS5_ROUTE_KERNEL_PMAP_OFFSET));
