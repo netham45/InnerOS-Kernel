@@ -44,6 +44,8 @@ def program(name, command, seconds):
 
 
 def wanted():
+    if CONFIG['game'].get('want'):                          # by hand: the same amounts on builds that split the memory differently
+        return CONFIG['game']['want']
     total = drive.memory()['MemTotal'] >> 10
     return {'gpu': int(total * GPU), 'own': int(total * OWN), 'read': int(total * READ), 'files': -(-int(total * READ) // 256) * 256}
 
