@@ -498,7 +498,7 @@ void virtio_gpu_contig_fini(void)
  * The cheapest pageblock of @zone to empty: of the next VACATE_WINDOW from *@cursor on, or of the first window that has one that costs no more than @cost.  0: none
  * in the whole zone.
  */
-static unsigned long vacate_find(struct zone *zone, unsigned long *cursor, unsigned int cost)
+static unsigned long vacate_find(struct zone *zone, atomic_t *cursor, unsigned int cost)
 {
 	unsigned long start = pageblock_align(zone->zone_start_pfn), blocks, i, at, best = 0;
 	unsigned int least = UINT_MAX;
@@ -506,7 +506,7 @@ static unsigned long vacate_find(struct zone *zone, unsigned long *cursor, unsig
 	if (!populated_zone(zone) || zone_end_pfn(zone) < start + pageblock_nr_pages)
 		return 0;
 	blocks = (zone_end_pfn(zone) - start) / pageblock_nr_pages;
-	at = READ_ONCE(*cursor) % blocks;
+	at = (unsigned int)atomic_fetch_add(VACATE_WINDOW, cursor) % blocks;	/* threads that load at once must not all try the same place */
 	for (i = 1; i <= blocks && least; i++) {
 		unsigned long pfn = start + at * pageblock_nr_pages;
 		bool used = false;
@@ -523,7 +523,6 @@ static unsigned long vacate_find(struct zone *zone, unsigned long *cursor, unsig
 			cond_resched();
 		}
 	}
-	WRITE_ONCE(*cursor, at);
 	return least <= cost ? best : 0;
 }
 
@@ -533,7 +532,7 @@ static unsigned long vacate_find(struct zone *zone, unsigned long *cursor, unsig
  */
 enum vgtt_vacated virtio_gpu_vacate(enum zone_type idx, unsigned int cost, struct page **blocks)
 {
-	static unsigned long cursor[MAX_NR_ZONES];
+	static atomic_t cursor[MAX_NR_ZONES];
 	unsigned long pfn = vacate_find(&NODE_DATA(0)->node_zones[idx], &cursor[idx], cost);
 	unsigned int i;
 	int ret;
