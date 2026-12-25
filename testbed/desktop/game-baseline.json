@@ -1,0 +1,18 @@
+{
+ "game_level": {
+  "seconds": 60,
+  "slowest_buffer_ms": 1000,
+  "freeze_ms": 1000
+ },
+ "game_changes": {
+  "seconds": 20,
+  "slowest_buffer_ms": 1000,
+  "late_frames": 0,
+  "freeze_ms": 100
+ },
+ "game_memory": {
+  "slowest_piece_ms": 1000,
+  "not_back_mib": 128,
+  "freeze_ms": 1000
+ }
+}
