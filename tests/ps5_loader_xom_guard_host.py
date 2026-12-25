@@ -39,7 +39,7 @@ def main():
         first_text_read = min(i for i in (main_c.index('diag-getpid-text-read-begin'), main_c.index('p3_stock_preflight(client)')) if i)
         assert guard < first_text_read
         assert len(re.findall(r'status=xom', main_c)) == 1
-        assert not re.search(r'status=7[56]\b', main_c.replace('status=xom', ''))      # 75 and 76 are produced only by the guard
+        assert not re.search(r'status=75\b', main_c.replace('status=xom', ''))      # produced only by the guard
         golden = tmp / 'golden.bin'
         run(sys.executable, ROOT / 'tools/ps5-fw-table-gen.py', '--check', '--golden-table', golden)
         binary = tmp / 'xom-guard-host'

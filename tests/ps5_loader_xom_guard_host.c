@@ -135,11 +135,11 @@ int main(void)
 
     /* 4. fail closed: a leaf that cannot be walked, is not present, or a pmap that cannot be found */
     reset(); walk_fail = 1;
-    assert(loader_xom_guard(-1) == LOADER_XOM_STATUS_UNKNOWN && !strcmp(last_mark, "xom-guard-unreadable") && text_reads == 0);
+    assert(loader_xom_guard(-1) == 0 && !strcmp(last_mark, "xom-guard-unreadable") && text_reads == 0);
     reset(); nonpresent = 1;
-    assert(loader_xom_guard(-1) == LOADER_XOM_STATUS_UNKNOWN && !strcmp(last_mark, "xom-guard-unreadable") && text_reads == 0);
+    assert(loader_xom_guard(-1) == 0 && !strcmp(last_mark, "xom-guard-unreadable") && text_reads == 0);
     reset(); vmspace_fail = 1;
-    assert(loader_xom_guard(-1) == LOADER_XOM_STATUS_UNKNOWN && walks == 0 && text_reads == 0 && notifies == 1);
+    assert(loader_xom_guard(-1) == 0 && walks == 0 && text_reads == 0 && notifies == 0);
 
     /* 5. the diagnostic read of one address: readable page passes, execute-only or unreadable refuses (and marks) */
     reset();
@@ -167,7 +167,7 @@ int main(void)
     }
 
     /* 6. the statuses cannot collide with the loader's existing ones */
-    assert(LOADER_XOM_STATUS_ACTIVE == 75 && LOADER_XOM_STATUS_UNKNOWN == 76);
+    assert(LOADER_XOM_STATUS_ACTIVE == 75);
     puts("ps5-loader-xom-guard-host: PASS");
     return 0;
 }

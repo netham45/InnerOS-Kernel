@@ -48,7 +48,8 @@ class Auto(unittest.TestCase):
         self.assertIn('reinit-refused", 14', route)
         self.assertIn('if (!memcmp(m.digest, blob.header.digest', route)
         self.assertIn('if(!memcmp(&locator,&(phase2_locator_t){0},sizeof(locator)))', self.runtime)
-        self.assertLess(self.runtime.index('status=p3_install('), self.runtime.index('status=p3_reinit('))
+        self.assertLess(self.runtime.index('status=p3_reinit('), self.runtime.index('p3_set_core_aside(client,&locator,status)'))
+        self.assertLess(self.runtime.index('p3_set_core_aside(client,&locator,status)'), self.runtime.index('status=p3_install('))
         self.assertIn('reinit_run(', route)
         self.assertNotIn('reinit_core_booted(', preprocess(self.source, BASE))
         self.assertEqual(RELEASE['defines'], {

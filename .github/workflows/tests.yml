@@ -117,7 +117,7 @@ jobs:
           mkdir -p "$HOME/inneros"
           ln -s "$GITHUB_WORKSPACE/loader-source" "$HOME/inneros/InnerOS-Loader"
           mkdir -p build
-          for name in auto hold localsync pad soft layout_reload; do
+          for name in auto hold localsync pad soft layout_reload fini_retry xom_guard launch; do
             python3 "tests/ps5_loader_${name}_host.py"
           done
           python3 tests/ps5_loader_deploy_host.py LoaderRunHost

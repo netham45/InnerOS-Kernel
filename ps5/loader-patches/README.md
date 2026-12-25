@@ -27,6 +27,7 @@ match its listed hash, recorded in the lock). If the user changes the loader the
 | `standalone-9a-drop-dead-kdlsym.patch` | none | Removes the unused 10.60 kdlsym symbol slots and gadget table/lookup helpers, plus the uncalled legacy `pmap_kextract`/`get_proc_pmap` paging functions. The following patch removes the remaining fixed DATA_CAVE use. Applied after all other release patches. |
 | `standalone-9b-fw-table.patch` | none | Refuses before kernel mutation unless a verified firmware/SoC/build/ID-set cache entry matches the live kernel, builds the shared wire table, binds all loader offsets/bytes through registry IDs, and passes a pinned table at 504 `uap[3]`. Replaces the DATA_CAVE with a mapped pipe bootstrap buffer, kernel-malloc scratch passed via module context ABI 2, and an atomically persisted, boot-keyed locator. Copies an interface wire table into the module image's declared reserved RX slot before changing page permissions. |
 | `standalone-9c-xom-guard.patch` | none (needs 9b and 99z) | Before the first kernel-text read (it runs between `profile-preflight-end` and `stock-preflight-begin`, and gates the `diag-getpid` text read), reads the page-table LEAF of the first and last text pages and the CFI thunk pages with data-only reads. A leaf with `XOTEXT` (bit 58) set means kernel text is still execute-only, i.e. the hypervisor defeat (byepervisor + rest/resume) was not run this boot: the loader acks `xom-guard-fail` (a = the PTE, b = the address), logs to stderr and the pre-blob flight, sends a notification (`hypervisor defeat (byepervisor) not run this boot`) and exits with `PHASE3_RESULT status=75` WITHOUT touching text. A leaf that cannot be read is status 76 (`xom-guard-unreadable`, fail closed). On pass it acks `xom-guard-ok` (a = the first text leaf, b = pages checked). Review: `local://xom-guard-review.md`. |
+| `standalone-9d-old-core.patch` | none (needs 60, 95, 96, 99zs, 99zsr, 99zz, 9b, 9c; applies last) | A launch over an old core ends with a running core. (1) A core up to v0.1.72-pf210 answers FINI with 32 when the table is not of its own ID set, as after an update: FINI is asked again with the core's own table, found in its image (`reinit-fini-core-table`). (2) A quarantined, attached or half-finished module is put back to a state the re-init starts from as soon as nothing is inside it (`unquarantine-*`); an app that is still exiting is waited for, up to 60 s. (3) The quick same-blob path is taken only when the landings are installed: a re-arm that stopped in between (64-68) is done in full. (4) When the old core still cannot be used, its state and log are sent (`old-core-*`, `ring`), it is left alone with its memory (about 65 MiB, plus what it holds), and the fresh path installs a new one. (5) Landings with an earlier core's stub are reset instead of refused (`cfi-landing-heal`, `temp-landing-heal`), and an unreadable page-table walk in the XOM guard is reported and passed. Test: `tests/ps5_loader_launch_host.py`, the whole loader on a simulated kernel, killed at every marker. |
 
 ### Firmware cutover and offline gate
 
@@ -136,8 +137,8 @@ A run on a boot that already has a module: **FINI** (504 op 3, only while the mo
 landings back to int3, all-core sync) -> grace pause and the router/global in-flight counters read zero twice -> restore the journal's
 original leaves -> zero the whole image -> copy the new blob (same `image_size`; with segment permissions the same per-page leaves) ->
 rebuild routers/landings -> publish leaves -> install landings -> state PREPARED -> the normal attach, init (500) and the mode call.
-FINI success = errno 0 AND `td_retval[0] == 0x0301060a1f`; EBUSY or a call that could not be issued restores ACTIVE and refuses; anything
-else quarantines (pinned forever, never overwritten). FINALIZED is resumable after a failed or killed run. The blob container is
+FINI success = errno 0 AND `td_retval[0] == 0x0301060a1f`; after any other answer the module is ACTIVE again and the old core is left aside for a new one
+(patch 9d). FINALIZED is resumable after a failed or killed run. The blob container is
 unchanged (v1, `fini_offset` 0, two syscall records): FINI is the existing 504 dispatch with op 3. Host-tested: router machine code
 executed on the host (`tests/ps5_loader_router_host.c`), the orchestration against a fake kernel with failure injection at every
 operation and mutation checks (`tests/ps5_loader_reinit_host.c`). NOT tested offline: the live bindings in `loader_reinit1060.inc`
@@ -151,7 +152,7 @@ Run 1 installs (first run of the boot: iface module), every later run re-inits (
 
 `PHASE3_RESULT status=` of the patched loader: 0 ok; 10 profile; 11 locator unreadable; 13 stock preflight; 14 blob open; 15 blob invalid;
 16 exec page (also re-init); 17 allocation/journal; 20 no collector connected (nothing touched); 40-49 install; 46 attach/run (also the interface
-mode's pinned-callback end); 51/52/53 stock resume (REINIT builds do not use resume); re-init (patch 60): 60 refused before touching
-anything, 61 FINI refused (module keeps running), 62 FINI ambiguous (quarantined), 63 drain failed (quarantined), 64 leaf restore failed,
-65 image write failed, 66 publish failed, 67 landing install failed, 68 state write failed (session mode: 69 session config missing/invalid/for another blob, nothing touched) (64-68 leave the module FINALIZED = resumable,
-except 67 when the landings could not be restored: quarantined).
+mode's pinned-callback end); 51/52/53 stock resume (REINIT builds do not use resume); 69 session config missing/invalid/for another blob;
+71 no firmware table; 75 kernel text still execute-only. Re-init (patch 60) failures 60-68 and 74 (its firmware table is unreadable) do not
+end the run: the loader goes on with a new core (patch 9d), so they appear as the `a` of `old-core-aside`, and as a status only when this process
+could not leave the old core's vector (62): the next loader process continues.
