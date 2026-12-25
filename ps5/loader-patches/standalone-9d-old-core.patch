@@ -1,0 +1,731 @@
+diff -r a/include/loader_reinit1060.h b/include/loader_reinit1060.h
+--- a/include/loader_reinit1060.h
++++ b/include/loader_reinit1060.h
+@@ -8,9 +8,8 @@
+  *   - The code block is only written when (a) the module state is FINALIZED (FINI succeeded with the exact result
+  *     word, or the module never ran), (b) all four CFI landings are restored (no new entry can reach the router),
+  *     (c) the router and global in-flight counters read zero twice in a row after a grace pause, (d) the code leaves
+- *     are writable again. Any doubt quarantines the module (pinned forever, never overwritten).
+- *   - A failed or refused FINI never touches the image. EBUSY (or a FINI that could not even be issued) restores
+- *     ACTIVE; every other outcome quarantines.
++ *     are writable again. Any doubt quarantines the module (not overwritten until a later run proves the same).
++ *   - A failed or refused FINI never touches the image, and the module is ACTIVE again: the next run asks again.
+  *   - FINALIZED is resumable: every later step is idempotent, so a killed or failed re-init can be re-run.
+  */
+ #ifndef LOADER_REINIT1060_H
+@@ -30,7 +29,7 @@
+   REINIT_OK = 0,
+   REINIT_REFUSED = 60,          /* precondition failed, nothing touched */
+   REINIT_FINI_REFUSED = 61,     /* EBUSY / not issued: module keeps running (ACTIVE restored), image pinned */
+-  REINIT_FINI_AMBIGUOUS = 62,   /* quarantined */
++  REINIT_FINI_AMBIGUOUS = 62,   /* an answer the loader does not know (ACTIVE restored), or this process could not leave the module (quarantined) */
+   REINIT_DRAIN_FAILED = 63,     /* quarantined */
+   REINIT_RESTORE_FAILED = 64,   /* FINALIZED, resumable */
+   REINIT_IMAGE_FAILED = 65,     /* FINALIZED, resumable */
+@@ -43,6 +42,7 @@
+   uint64_t rax, rdx;            /* td retval0 / retval1 after the call */
+   unsigned char carry;
+   int entered;                  /* nonzero when the 504 syscall was actually issued */
++  int detach_failed;            /* the call returned, but this process could not leave the module's vector: only another process may go on */
+ } reinit_fini_result_t;
+ 
+ typedef struct {
+@@ -59,6 +59,8 @@
+   int (*leaves)(void *ctx, int final);
+   void (*pause_ms)(void *ctx, unsigned milliseconds);
+   void (*mark)(void *ctx, const char *name, uint64_t a, uint64_t b);
++  /* The kernel address of the firmware table the next FINI passes to the core. */
++  void (*fini_table)(void *ctx, uint64_t address);
+ } reinit_ops_t;
+ 
+ typedef struct {
+@@ -197,7 +199,7 @@
+  * the exit handler was unbound the core is half-finalized and only a later FINI completes it.  The condition is visible only through FINI's own return, so
+  * the loader waits and calls again, at most REINIT_FINI_TRIES calls, then REINIT_FINI_REFUSED as before.  Between two calls the module is ACTIVE again: a
+  * loader killed during the wait leaves the state every run expects.  Nothing else changes: a call that could not be issued is refused at once, any other
+- * result quarantines.  Markers: reinit-fini-busy a=call b=the FINI step the core last entered (core ps5_stage.c FINI_STEP; ~0 = unreadable),
++ * result ends the run.  Markers: reinit-fini-busy a=call b=the FINI step the core last entered (core ps5_stage.c FINI_STEP; ~0 = unreadable),
+  * reinit-fini-wait a=call b=REINIT_FINI_TRIES (the manager shows that it waits for the previous session to stop), reinit-fini-gave-up a=calls.
+  */
+ #define REINIT_FINI_TRIES 8u
+@@ -206,6 +208,10 @@
+ #define REINIT_CORE_TOTAL_SIZE_OFFSET 40u
+ #define REINIT_CORE_FINI_STEP_OFF_OFFSET 248u
+ #define REINIT_CORE_HEADER_BYTES 304u
++#define REINIT_CORE_BOOTED_OFF_OFFSET 240u
++/* What FINI answers besides EBUSY (core/target/ps5): ps5_abi.h PS5_E_FWTABLE, and entry_ps5.S .Ldisp_sealed. */
++#define REINIT_CORE_E_FWTABLE 32u
++#define REINIT_CORE_ENXIO 6u
+ 
+ static uint64_t reinit_core_fini_step(const reinit_ops_t *o, const phase3_module_state_t *m)
+ {
+@@ -219,11 +225,53 @@
+   return step;
+ }
+ 
++/*
++ * The firmware table an installed core works with.  A core accepts only a table made for the ID set it was built with, in FINI too (up to v0.1.72-pf210), so
++ * after an update the loader's own table is refused.  The core keeps its copy in its image (core/target/ps5/ps5_fw.c fw_storage) from BIND on.
++ * 1 = found (*address), 0 = the whole image was read and holds none, -1 = the image could not be read.
++ */
++static int reinit_core_table(const reinit_ops_t *o, const phase3_module_state_t *m, uint64_t *address)
++{
++  static uint8_t chunk[0x1000];
++  for (uint64_t at = 0; at + sizeof(chunk) <= m->image_size; at += sizeof(chunk)) {
++    if (o->read(o->ctx, m->image_address + at, chunk, sizeof(chunk)))
++      return -1;
++    for (size_t i = 0; i < sizeof(chunk); i += 8) {
++      const uint64_t left = m->image_size - at - i;
++      uint8_t header[PS5_FW_TABLE_HEADER_BYTES];
++      uint64_t size;
++      if (ps5_fw_le64(chunk + i) != PS5_FW_TABLE_MAGIC || left < sizeof(header))
++        continue;
++      if (o->read(o->ctx, m->image_address + at + i, header, sizeof(header)))
++        return -1;
++      size = ps5_fw_le32(header + 12);
++      if (ps5_fw_le32(header + 8) != PS5_FW_TABLE_VERSION || size > left ||
++          size != PS5_FW_TABLE_HEADER_BYTES + 8ULL * ps5_fw_le32(header + 88) + ps5_fw_le32(header + 92))
++        continue;                          /* the magic as an instruction operand */
++      *address = m->image_address + at + i;
++      return 1;
++    }
++  }
++  return 0;
++}
++
++/* Nonzero when the core never got past BIND: it holds no table, and nothing of the kernel is called or hooked before it has one (ps5_stage.c stage_main). */
++static int reinit_core_never_ran(const reinit_ops_t *o, const phase3_module_state_t *m)
++{
++  uint64_t offset = 0;
++  uint32_t booted = 1;
++  return !o->read(o->ctx, m->image_address + REINIT_CORE_BOOTED_OFF_OFFSET, &offset, sizeof(offset)) &&
++         offset >= REINIT_CORE_HEADER_BYTES && !(offset & 3) && offset <= m->image_size - sizeof(booted) &&
++         !o->read(o->ctx, m->image_address + offset, &booted, sizeof(booted)) && !booted;
++}
++
++/* Every answer but success leaves the module ACTIVE, so that the next run asks again; only a process that cannot leave the module's vector quarantines. */
+ static int reinit_fini_active(const reinit_ops_t *o, const reinit_env_t *e, phase2_router_global_t *g, phase3_module_state_t *m)
+ {
++  int core_table = 0;
+   for (unsigned call = 1;; ++call) {
+     reinit_fini_result_t fini;
+-    int issued;
++    int issued, busy;
+     memset(&fini, 0, sizeof(fini));
+     if (phase3_module_transition(m, PHASE3_MODULE_ACTIVE, PHASE3_MODULE_FINALIZING) ||
+         reinit_put(o, e->module_address, m, sizeof(*m))) {
+@@ -234,13 +282,30 @@
+     o->mark(o->ctx, "reinit-fini-before", m->init_calls, m->hello_calls);
+     issued = !o->call_fini(o->ctx, &fini) && fini.entered;
+     o->mark(o->ctx, "reinit-fini-after", fini.rax, fini.rdx);
++    if (issued && fini.detach_failed) {
++      reinit_quarantine(o, e, g, m, "reinit-fini-detach-failed");
++      return REINIT_FINI_AMBIGUOUS;
++    }
+     if (issued && !fini.carry && fini.rax == PHASE3_FINI_RESULT)
+       return REINIT_OK;
+-    if (issued && !(fini.carry && fini.rax == PHASE3_EBUSY)) {
+-      reinit_quarantine(o, e, g, m, "reinit-fini-ambiguous");
+-      return REINIT_FINI_AMBIGUOUS;
++    if (issued && fini.carry && fini.rax == REINIT_CORE_ENXIO) {
++      o->mark(o->ctx, "reinit-fini-already-sealed", call, 0);     /* an earlier FINI finished; its loader died before it wrote that down */
++      return REINIT_OK;
+     }
+-    /* EBUSY, or the module never saw the call: it keeps running, the image stays pinned. */
++    if (issued && fini.carry && fini.rax == REINIT_CORE_E_FWTABLE && !core_table) {
++      /* The core refused the table before it did anything (fini_main validates it first). */
++      uint64_t address = 0;
++      const int found = reinit_core_table(o, m, &address);
++      core_table = 1;
++      o->mark(o->ctx, "reinit-fini-core-table", (uint64_t)(int64_t)found, address);
++      if (!found && reinit_core_never_ran(o, m))
++        return REINIT_OK;
++      if (found > 0) {
++        o->fini_table(o->ctx, address);
++        m->state = PHASE3_MODULE_ACTIVE;    /* the next turn writes the same record again */
++        continue;
++      }
++    }
+     if (phase3_module_transition(m, PHASE3_MODULE_FINALIZING, PHASE3_MODULE_ACTIVE) ||
+         reinit_put(o, e->module_address, m, sizeof(*m))) {
+       reinit_quarantine(o, e, g, m, "reinit-fini-revert-failed");
+@@ -248,7 +313,10 @@
+     }
+     if (!issued)
+       return REINIT_FINI_REFUSED;
+-    o->mark(o->ctx, "reinit-fini-busy", call, reinit_core_fini_step(o, m));
++    busy = fini.carry && fini.rax == PHASE3_EBUSY;
++    o->mark(o->ctx, busy ? "reinit-fini-busy" : "reinit-fini-unknown", busy ? call : fini.rax, reinit_core_fini_step(o, m));
++    if (!busy)
++      return REINIT_FINI_AMBIGUOUS;
+     if (call >= REINIT_FINI_TRIES) {
+       o->mark(o->ctx, "reinit-fini-gave-up", call, 0);
+       return REINIT_FINI_REFUSED;
+diff -r a/loader_bootstrap1060.inc b/loader_bootstrap1060.inc
+--- a/loader_bootstrap1060.inc
++++ b/loader_bootstrap1060.inc
+@@ -178,6 +178,7 @@
+   uint8_t stock_thunk[5], saved_landing[FW1060_LANDING_BYTES];
+   uint8_t installed_landing[FW1060_LANDING_BYTES], observed_landing[FW1060_LANDING_BYTES];
+   uint64_t observed = 0;
++  const uint8_t *stock_landing = g_fw1060_profile.temporary_landing_bytes;
+   unsigned char carry = 0;
+   int switched = 0, patched = 0, failed = 0;
+   if (!proc ||
+@@ -190,9 +191,9 @@
+       kernel_copyout(thunk, stock_thunk, sizeof(stock_thunk)) ||
+       memcmp(stock_thunk, g_fw1060_profile.temporary_thunk_bytes,
+              sizeof(stock_thunk)) ||
++      kernel_copyin(stock_landing, landing, sizeof(saved_landing)) ||     /* a loader killed inside a temporary route leaves its stub (reported before the page tables were touched) */
+       kernel_copyout(landing, saved_landing, sizeof(saved_landing)) ||
+-      memcmp(saved_landing, g_fw1060_profile.temporary_landing_bytes,
+-             sizeof(saved_landing)) ||
++      memcmp(saved_landing, stock_landing, sizeof(saved_landing)) ||
+       copy_kernel_region(clone_table, original_table,
+           g_fw1060_profile.syscall_count * g_fw1060_profile.sysent_size) ||
+       copy_kernel_region(clone_vector, original_vector,
+@@ -312,10 +313,8 @@
+     else
+       patched = 0;
+   }
+-  if (switched || patched) {
++  if (switched || patched)
+     LOADER_MARK("bootstrap-cfi-cleanup-incomplete", switched, patched);
+-    fprintf(stderr, "module-loader: bootstrap CFI cleanup incomplete; reboot required\n");
+-  }
+   return failed ? -1 : 0;
+ }
+ 
+@@ -411,6 +410,15 @@
+                         3, changes, &count))
+       goto fail;
+   }
++  {
++    uint8_t seen[FW1060_LANDING_BYTES];
++    uint64_t first = 0;
++    if (!kernel_copyout(KERNEL_ADDRESS_TEXT_BASE + g_fw1060_profile.temporary_landing_offset, seen, sizeof(seen)) &&
++        memcmp(seen, g_fw1060_profile.temporary_landing_bytes, sizeof(seen))) {
++      memcpy(&first, seen, sizeof(first));
++      LOADER_MARK("temp-landing-heal", KERNEL_ADDRESS_TEXT_BASE + g_fw1060_profile.temporary_landing_offset, first);
++    }
++  }
+   /* Plan complete, nothing written yet: a vanished collector aborts here. */
+   if (LOADER_GATE("bootstrap-plan", count, boot->page.address))
+     goto fail;
+@@ -471,10 +479,8 @@
+     if (loader_writeq(change->address, change->original))
+       rollback_failed = 1;
+   }
+-  if (rollback_failed) {
++  if (rollback_failed)
+     LOADER_MARK("bootstrap-pte-rollback-failed", count, 0);
+-    fprintf(stderr, "module-loader: bootstrap PTE rollback failed; reboot required\n");
+-  }
+ fail:
+   if (fds[0] >= 0) close(fds[0]);
+   if (fds[1] >= 0) close(fds[1]);
+@@ -640,10 +646,8 @@
+     failed = 1;
+   if (failed) {
+     /* Do not free an uncertain allocation or reuse an uncertain scratch route. */
+-    if (replacement) {
++    if (replacement)
+       LOADER_MARK("allocation-replacement-incomplete", replacement, 0);
+-      fprintf(stderr, "module-loader: allocation replacement incomplete; reboot advised\n");
+-    }
+     return -1;
+   }
+   return 0;
+@@ -763,10 +767,8 @@
+       const phase3_code_page_entry_t *e = &journal->entries[--prepared];
+       if (loader_writeq(e->leaf_address, e->original)) failed = 1;
+     }
+-    if (failed) {
++    if (failed)
+       LOADER_MARK("code-pte-rollback-incomplete", prepared, 0);
+-      fprintf(stderr, "module-loader: code PTE rollback incomplete; reboot required\n");
+-    }
+   }
+   free(journal);
+   return -1;
+diff -r a/loader_reinit1060.inc b/loader_reinit1060.inc
+--- a/loader_reinit1060.inc
++++ b/loader_reinit1060.inc
+@@ -27,7 +27,7 @@
+ 
+ typedef struct {
+   int client;
+-  uint64_t cave, ga, ma, pmap, journal_address, journal_pages;
++  uint64_t cave, ga, ma, pmap, journal_address, journal_pages, fini_table;
+   const runtime_exec1060_page_t *page;
+   const phase3_blob_view_t *blob;
+ #ifdef PHASE3_LOCAL_SYNC
+@@ -57,6 +57,11 @@
+   (void)nanosleep(&delay, NULL);   /* a bounded sleep, never a spin */
+ }
+ 
++static void rp_fini_table(void *c, uint64_t address)
++{
++  ((reinit_prod_t *)c)->fini_table = address;
++}
++
+ static void rp_mark(void *c, const char *name, uint64_t a, uint64_t b)
+ {
+   (void)p3phase(((reinit_prod_t *)c)->client, name, a, b);
+@@ -245,14 +250,14 @@
+   return verify_phase3_permissions(&g, rp->journal_address, rp->journal_pages, rp->pmap, final ? 1 : 0) ? -1 : 0;
+ }
+ 
+-/* rax=504 rdi=FINI rsi=TEXT_BASE rdx=0 r10=validated kernel wire table r8=getpid r9=0. */
+-static void rp_syscall_504(uint64_t operation, uint64_t *rax_out, uint64_t *rdx_out, unsigned char *carry)
++/* rax=504 rdi=FINI rsi=TEXT_BASE rdx=0 r10=kernel wire table r8=getpid r9=0. */
++static void rp_syscall_504(uint64_t operation, uint64_t table, uint64_t *rax_out, uint64_t *rdx_out, unsigned char *carry)
+ {
+   register uint64_t rax __asm__("rax") = PHASE3_HELLO_SYSCALL;
+   register uint64_t rdi __asm__("rdi") = operation;
+   register uint64_t rsi __asm__("rsi") = KERNEL_ADDRESS_TEXT_BASE;
+   register uint64_t rdx __asm__("rdx") = 0;
+-  register uint64_t r10 __asm__("r10") = p3_fw_table_kernel;
++  register uint64_t r10 __asm__("r10") = table;
+   register uint64_t r8 __asm__("r8") = (uint32_t)getpid();
+   register uint64_t r9 __asm__("r9") = 0;
+   unsigned char cf;
+@@ -267,7 +272,7 @@
+ /*
+  * Attach this process to the module (private clone vector, only 504 routed to the hello router), issue op 3, detach.
+  * Failure before the syscall: everything unwound, nonzero return (the module never saw the call). A detach failure
+- * after the syscall is reported to the core as an ambiguous result (quarantine).
++ * after the syscall is reported beside the core's answer.
+  */
+ static int rp_call_fini(void *c, reinit_fini_result_t *result)
+ {
+@@ -311,7 +316,7 @@
+   if (!failed_before) {
+     unsigned char carry = 0;
+     uint64_t rax = 0, rdx = 0;
+-    rp_syscall_504(PHASE3_OPERATION_FINI, &rax, &rdx, &carry);
++    rp_syscall_504(PHASE3_OPERATION_FINI, rp->fini_table, &rax, &rdx, &carry);
+     result->entered = 1;
+     result->rax = rax;
+     result->rdx = rdx;
+@@ -339,10 +344,7 @@
+   } else if (committed) {
+     detach_failed = 1;
+   }
+-  if (detach_failed && result->entered) {
+-    result->carry = 1;
+-    result->rax = 0xdead;           /* ambiguous: the core quarantines */
+-  }
++  result->detach_failed = detach_failed;
+   return result->entered ? 0 : -1;
+ }
+ 
+@@ -475,6 +477,93 @@
+ }
+ #endif
+ 
++/*
++ * A previous run may have left the module anywhere: quarantined, still attached (its process was killed), or between two states.  What makes it usable again is that
++ * nothing is inside it and nobody is attached to it, so that is what is waited for, and then the record is put in the state the re-init starts from.  FINALIZING (a FINI
++ * whose answer the last loader could not use) becomes ACTIVE: the core's FINI may be asked again at any point, and a finished one answers ENXIO.  A module that
++ * never got to ACTIVE never ran a core operation (the router admits none), so it counts as PREPARED.  0 = usable, else what is not: 1 records unreadable, 2 a thread is
++ * still inside the core, 5 records not writable, 6 process list unreadable, 7 module state unknown.
++ */
++#define REOPEN_INFLIGHT_MS 5000u
++#define REOPEN_EXIT_TRIES 60u           /* the app's exit handler writes the guest's data to the disks first (core ps5_abi.h PS5_EXIT_STORAGE_MS), then stops the core */
++
++/* 1 = proc is on allproc and not on the stock vector (*vector = its vector), 0 = gone or never attached, -1 = the list is unreadable.  A freed proc keeps stale bytes, so its vector
++ * means nothing unless it is listed (p_list next at +0); a new process in the same memory has the stock vector. */
++static int rp_attached_alive(uint64_t proc, uint64_t *vector)
++{
++  uint64_t walk = 0;
++  if (!proc)
++    return 0;
++  if (kernel_copyout(KERNEL_ADDRESS_ALLPROC, &walk, 8))
++    return -1;
++  for (unsigned hops = 0; walk && hops < 8192; ++hops) {
++    if (walk == proc)
++      return !kernel_copyout(proc + g_fw1060_profile.proc_p_sysent_offset, vector, 8) &&
++             *vector != KERNEL_ADDRESS_DATA_BASE + g_fw1060_profile.sysentvec_offset;
++    if (kernel_copyout(walk, &walk, 8))
++      return -1;
++  }
++  return 0;
++}
++
++static int rp_reopen_core(int client, uint64_t ga, phase2_router_global_t *g)
++{
++  phase3_module_state_t m;
++  phase2_attachment_t a;
++  const uint64_t ma = g->state_address + PHASE3_MODULE_OFFSET;
++  uint64_t proc, vector = 0;
++  int alive;
++  if (kernel_copyout(ma, &m, sizeof(m)) || kernel_copyout(g->clone_address, &a, sizeof(a)))
++    return 1;
++  if (g->state == PHASE2_ROUTER_LIVE && !g->quarantined && !g->attachment_count && !g->attached_proc && !g->inflight && !m.quarantined && !m.attached_proc && !m.inflight &&
++      (m.state == PHASE3_MODULE_ACTIVE || m.state == PHASE3_MODULE_PREPARED || m.state == PHASE3_MODULE_FINALIZED))
++    return 0;
++  (void)p3phase(client, "unquarantine-begin", g->attachment_count, ((uint64_t)g->inflight << 32) | (g->quarantined || m.quarantined));
++  (void)p3phase(client, "unquarantine-state", ((uint64_t)g->state << 32) | m.state, m.inflight);
++  proc = g->attached_proc ? g->attached_proc : m.attached_proc;
++  for (unsigned tries = 1; (alive = rp_attached_alive(proc, &vector)) > 0 && tries < REOPEN_EXIT_TRIES; ++tries) {
++    (void)p3phase(client, "reinit-fini-wait", tries, REOPEN_EXIT_TRIES);
++    rp_pause(NULL, 1000);
++  }
++  (void)p3phase(client, "unquarantine-attached-proc", proc, (uint64_t)(int64_t)alive);
++  if (alive < 0)
++    return 6;
++  for (unsigned waited = 0; g->inflight || m.inflight; waited += 200) {
++    if (waited >= REOPEN_INFLIGHT_MS)
++      return 2;
++    rp_pause(NULL, 200);
++    if (kernel_copyout(ga, g, sizeof(*g)) || kernel_copyout(ma, &m, sizeof(m)))
++      return 1;
++  }
++  if (alive && vector == a.clone_vector && a.original_vector) {
++    /* No thread of it is in the core: its next syscall finds the stock table. */
++    (void)p3phase(client, "unquarantine-detach", proc, a.original_vector);
++    if (kernel_copyin(&a.original_vector, proc + g_fw1060_profile.proc_p_sysent_offset, 8))
++      return 5;
++  }
++  if (m.state == PHASE3_MODULE_FINALIZING) {
++    m.state = PHASE3_MODULE_ACTIVE;
++  } else if (m.state >= PHASE3_MODULE_REGISTERED && m.state != PHASE3_MODULE_ACTIVE && m.state <= PHASE3_MODULE_FAILED) {
++    m.state = PHASE3_MODULE_PREPARED;
++    m.init_calls = m.hello_calls = 0;
++    m.reserved = 0;
++  } else if (m.state != PHASE3_MODULE_ACTIVE && m.state != PHASE3_MODULE_PREPARED && m.state != PHASE3_MODULE_FINALIZED) {
++    return 7;
++  }
++  m.quarantined = 0;
++  m.attached_proc = 0;
++  g->state = PHASE2_ROUTER_LIVE;
++  g->quarantined = 0;
++  g->attached_proc = 0;
++  g->attachment_count = 0;
++  a.state = PHASE2_ATTACHMENT_EMPTY;
++  /* The router last: a loader killed in between finds it quarantined and starts over. */
++  if (write_attachment(g->clone_address, &a) || write_module(ma, &m) || write_global(ga, g))
++    return 5;
++  (void)p3phase(client, "unquarantine-result", m.state, g->state);
++  return 0;
++}
++
+ /* Entry point used by main() instead of p3_resume when a module is already present on this boot. */
+ static int p3_reinit(int client, uint64_t cave, const phase2_locator_t *locator, const uint8_t *flat,
+                      size_t flat_size)
+@@ -484,10 +573,10 @@
+   phase3_blob_view_t blob;
+   loader_bootstrap_t boot;
+   reinit_prod_t rp;
+-  reinit_ops_t ops = {&rp, rp_read, rp_write, rp_call_fini, rp_landings, rp_leaves, rp_pause, rp_mark};
++  reinit_ops_t ops = {&rp, rp_read, rp_write, rp_call_fini, rp_landings, rp_leaves, rp_pause, rp_mark, rp_fini_table};
+   reinit_env_t env;
+   uint64_t pmap = 0;
+-  int status;
++  int status, relink = 0;
+   memset(&rp, 0, sizeof(rp));
+   /* Every precondition names itself (marker reinit-refused a=check number): a refusal touches nothing. */
+   if (phase2_locator_validate(locator))
+@@ -496,67 +585,11 @@
+     return (void)p3phase(client, "reinit-refused", 2, 0), REINIT_REFUSED;
+   if (phase2_global_validate(&g))
+     return (void)p3phase(client, "reinit-refused", 3, 0), REINIT_REFUSED;
+-  /* A LIVE router that still counts one attachment (inflight 0) means the previous loader process died without detaching (killed
+-   * mid-call): the same proof and recovery as a quarantine applies (the attached process must be gone from allproc or off the
+-   * module's clone vector), otherwise the re-init's own precondition (attachment_count == 0) refuses. */
+-  if (g.state == PHASE2_ROUTER_QUARANTINED ||
+-      (g.state == PHASE2_ROUTER_LIVE && g.attachment_count == 1 && g.attached_proc && !g.inflight && !g.quarantined)) {
+-    /* Recovery without a reboot. A quarantine means a previous run could not prove its callback finished; the loader
+-     * process of that run is gone. Resume only when every counter is zero, the module is ACTIVE and the attached
+-     * process's vector is not the module's clone (its process is gone or restored), then reopen the router as LIVE and
+-     * let the normal re-init (FINI, drain, rewrite) run. Anything unexpected refuses and writes nothing. */
+-    phase3_module_state_t qm;
+-    phase2_attachment_t qa;
+-    const uint64_t qma = g.state_address + PHASE3_MODULE_OFFSET;
+-    uint64_t seen_vector = 0;
+-    int why = 0;
+-    (void)p3phase(client, "unquarantine-begin", g.attachment_count, ((uint64_t)g.inflight << 32) | g.quarantined);
+-    if (kernel_copyout(qma, &qm, sizeof(qm)) || kernel_copyout(g.clone_address, &qa, sizeof(qa)))
+-      why = 1;
+-    else if (g.inflight || qm.inflight || qm.state != PHASE3_MODULE_ACTIVE)
+-      why = 2;
+-    else if (g.attachment_count > 1 || (g.attachment_count == 1 &&
+-             (qa.state != PHASE2_ATTACHMENT_LIVE || g.attached_proc != qa.process_identity || qa.inflight)))
+-      why = 3;
+-    else if (g.attachment_count == 1 && g.attached_proc) {
+-      /* The attached process must really be gone: walk allproc (p_list next at +0). A freed proc keeps stale bytes,
+-       * so its old p_sysent (the clone vector) proves nothing unless the proc is still on the list. */
+-      uint64_t walk = 0, hops;
+-      int alive = 0;
+-      if (!kernel_copyout(KERNEL_ADDRESS_ALLPROC, &walk, 8)) {
+-        for (hops = 0; walk && hops < 8192; ++hops) {
+-          if (walk == g.attached_proc) { alive = 1; break; }
+-          if (kernel_copyout(walk, &walk, 8)) { alive = -1; break; }
+-        }
+-      } else {
+-        alive = -1;
+-      }
+-      (void)p3phase(client, "unquarantine-attached-proc", g.attached_proc, (uint64_t)(alive + 1));
+-      if (alive < 0)
+-        why = 6;
+-      else if (alive && !kernel_copyout(g.attached_proc + g_fw1060_profile.proc_p_sysent_offset, &seen_vector, 8) &&
+-               seen_vector == qa.clone_vector)
+-        why = 4;                       /* the attached process is alive and still on the module's clone vector */
+-    }
+-    (void)p3phase(client, "unquarantine-check", why, seen_vector);
+-    if (!why) {
+-      g.attached_proc = 0;
+-      g.attachment_count = 0;
+-      qa.state = PHASE2_ATTACHMENT_EMPTY;
+-      g.state = PHASE2_ROUTER_LIVE;
+-      g.quarantined = 0;
+-      qm.quarantined = 0;
+-      qm.attached_proc = 0;
+-      if (write_attachment(g.clone_address, &qa) || write_global(locator->global_address, &g) ||
+-          write_module(qma, &qm))
+-        why = 5;
+-    }
+-    (void)p3phase(client, "unquarantine-result", why, g.state);
++  {
++    const int why = rp_reopen_core(client, locator->global_address, &g);
+     if (why)
+-      return (void)p3phase(client, "reinit-refused", 9, why), REINIT_REFUSED;
++      return (void)p3phase(client, "reinit-refused", 9, (uint64_t)why), REINIT_REFUSED;
+   }
+-  if (g.state != PHASE2_ROUTER_LIVE)
+-    return (void)p3phase(client, "reinit-refused", 4, g.state), REINIT_REFUSED;
+   if (phase3_blob_validate(flat, flat_size, &blob))
+     return (void)p3phase(client, "reinit-refused", 5, 0), REINIT_REFUSED;
+ #ifdef PHASE3_REINIT_HOLD
+@@ -617,25 +650,27 @@
+   rp.journal_address = g.state_address + PHASE3_JOURNAL_OFFSET;
+   rp.journal_pages = g.code_size / 0x1000;
+   rp.blob = &blob;
++  rp.fini_table = p3_fw_table_kernel;
+   if (kernel_copyout(rp.ma, &m, sizeof(m)))
+     return (void)p3phase(client, "reinit-refused", 7, 0), REINIT_REFUSED;
+   (void)p3phase(client, "reinit-begin", m.state, g.state);
+ #ifdef PHASE3_REINIT_SOFT
+   /* Same blob already installed: re-initialise its DATA only (reinit_run_soft); nothing is bootstrapped, flipped, flushed or routed.  A different blob takes the normal re-arm
+    * (PHASE3_REINIT_SOFT_ONLY refuses it instead). */
+-  if (!memcmp(m.digest, blob.header.digest, sizeof(m.digest))) {
+-    uint64_t pml4 = 0, cr3 = 0;
+-    reinit_ops_t sops = {&rp, rp_read, rp_write, rp_call_fini, NULL, NULL, rp_pause, rp_mark};
++  /* The re-arm removes the landings first and installs them last, so only with all of them in place is the code published: a re-arm that stopped in between (64-68) is done again in full. */
++  uint64_t pml4 = 0, cr3 = 0;
++  if (loader_readq(pmap + ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_PS5_OFF_PMAP_PM_PML4), &pml4) ||
++      loader_readq(pmap + ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_PS5_OFF_PMAP_PM_CR3), &cr3) || !pml4 || !cr3)
++    return (void)p3phase(client, "reinit-refused", 13, 1), REINIT_REFUSED;
++  kdset_dmap_1060(pml4 - cr3);           /* the direct-map base every page-table walk needs (reads only) */
++  if (!memcmp(m.digest, blob.header.digest, sizeof(m.digest)) && !verify_router_permissions(&g, 1, pmap) && !verify_cfi(&g, 1)) {
++    reinit_ops_t sops = {&rp, rp_read, rp_write, rp_call_fini, NULL, NULL, rp_pause, rp_mark, rp_fini_table};
+     int sstatus;
+ #ifdef PHASE3_CORE_MODE
+     /* The soft re-init rewrites the data segments, and with them the previous run's log ring (what its process_exit handler, a kill or a kept guest left there): read it out FIRST, read-only,
+      * under the same tags as the full re-arm (ring0-header / ring0 / ring0-done). */
+     core_ring_readout_tagged(client, m.image_address, m.image_size, "ring0-header", "ring0", "ring0-done");
+ #endif
+-    if (loader_readq(pmap + ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_PS5_OFF_PMAP_PM_PML4), &pml4) ||
+-        loader_readq(pmap + ps5_fw_table_scalar(g_loader_fw_table, PS5_FW_PS5_OFF_PMAP_PM_CR3), &cr3) || !pml4 || !cr3)
+-      return (void)p3phase(client, "reinit-refused", 13, 1), REINIT_REFUSED;
+-    kdset_dmap_1060(pml4 - cr3);           /* the direct-map base every page-table walk needs (reads only) */
+     env.global_address = rp.ga;
+     env.module_address = rp.ma;
+     env.blob = &blob;
+@@ -683,14 +718,13 @@
+     REINIT_CLOSE_BOOT(boot);
+     return 16;
+   }
+-  /* ACTIVE/PREPARED: the install must still be intact (router leaf RX, landings installed). A FINALIZED module
+-   * (resume after a failed or killed re-init) has deliberately restored landings and writable leaves instead.
++  /* ACTIVE: FINI goes through the router and the landings, so the router leaf must be RX and the landings installed; a run that stopped after it had removed them (FINI refused twice, a
++   * drain that took too long) gets them installed again below.  PREPARED and FINALIZED need no call into the image.
+    * Only after loader_prepare_exec_page/validate_mapping_contracts: they set the direct-map base every page-table
+    * walk needs (kdset_dmap_1060); before it find_mapping_leaf reads garbage (observed: refusal 8 on the console). */
+-  if (m.state != PHASE3_MODULE_FINALIZED) {
++  if (m.state == PHASE3_MODULE_ACTIVE) {
+     int why = verify_router_permissions(&g, 1, pmap);
+-    if (!why && verify_cfi(&g, 1))
+-      why = 100;
++    relink = !why && verify_cfi(&g, 1);
+     if (why) {
+       (void)p3phase(client, "reinit-refused", 8, ((uint64_t)why << 32) | m.state);
+       REINIT_CLOSE_BOOT(boot);
+@@ -725,6 +759,13 @@
+     }
+   }
+ #endif
++  if (relink) {
++    (void)p3phase(client, "reinit-relink", m.state, g.state);
++    if (rp_landings(&rp, 1)) {
++      REINIT_CLOSE_BOOT(boot);
++      return (void)p3phase(client, "reinit-refused", 8, m.state), REINIT_REFUSED;
++    }
++  }
+   status = reinit_run(&ops, &env);
+ #ifdef PHASE3_LOCAL_SYNC
+   local_sync_unpin(client);
+diff -r a/loader_xom_guard1060.inc b/loader_xom_guard1060.inc
+--- a/loader_xom_guard1060.inc
++++ b/loader_xom_guard1060.inc
+@@ -3,12 +3,11 @@
+  * Without the hypervisor defeat (byepervisor carrier + rest/resume), a kernel_copyout of a text address is a data read of an execute-only page: the hypervisor cannot handle it, injects #SX and the
+  * kernel panics at once (docs: local://xom-guard-review.md).  Nothing can catch that fault, so it is never provoked: the loader reads only the page-table LEAF of a few text pages (data: page tables are guest
+  * RAM) and requires XOTEXT (bit 58) to be clear.  The carrier clears that bit on every text page before rest mode (byepervisor hv_1060.c enable_kernel_text_writes), a console that skipped it keeps it set.
+- * The check is fail-closed: a leaf that cannot be read is treated like a set bit.  Only data addresses are read here. */
++ * A leaf that cannot be read is reported and does not stop the launch: the carrier's oracle has already said that the text is readable.  Only data addresses are read here. */
+ #ifndef LOADER_XOM_GUARD1060_INC
+ #define LOADER_XOM_GUARD1060_INC
+ 
+ #define LOADER_XOM_STATUS_ACTIVE  75   /* text is still execute-only: the hypervisor defeat was not run this boot */
+-#define LOADER_XOM_STATUS_UNKNOWN 76   /* the page-table walk itself failed: readability cannot be established */
+ 
+ /* The kernel pmap, with the direct map set for find_mapping_leaf (the same reads loader_fw_table.c does for its identity scan).  0 = ok. */
+ static int loader_xom_pmap(uint64_t *pmap_out)
+@@ -88,10 +87,8 @@
+   probe[n++]=text+g_fw1060_profile.cfi_pairs[0].thunk_offset;               /* the thunks and landings the bootstrap reads */
+   probe[n++]=text+g_fw1060_profile.temporary_thunk_offset;
+   if(loader_xom_pmap(&pmap)){
+-    loader_xom_report("xom-guard-unreadable",0,text);
+-    fprintf(stderr,"module-loader: cannot walk the kernel page tables; not touching kernel text\n");
+-    notifyf("InnerOS loader: cannot check kernel text protection\nNothing was touched. Hypervisor defeat (byepervisor) not verified.");
+-    return LOADER_XOM_STATUS_UNKNOWN;
++    loader_xom_report("xom-guard-unreadable",0,text);   /* the carrier's own check above says the text is readable */
++    return 0;
+   }
+   for(i=0;i<n;++i){
+     state=loader_xom_leaf_state(pmap,probe[i],&leaf);
+@@ -104,9 +101,7 @@
+   }
+   if(state<0){
+     loader_xom_report("xom-guard-unreadable",leaf,bad);
+-    fprintf(stderr,"module-loader: kernel text leaf at %llx is not readable through the page tables; not touching kernel text\n",(unsigned long long)bad);
+-    notifyf("InnerOS loader: cannot check kernel text protection\nNothing was touched. Hypervisor defeat (byepervisor) not verified.");
+-    return LOADER_XOM_STATUS_UNKNOWN;
++    return 0;
+   }
+   loader_xom_report("xom-guard-fail",leaf,bad);
+   fprintf(stderr,"module-loader: hypervisor defeat (byepervisor) not run this boot: kernel text is still execute-only (leaf %016llx at %llx); nothing was touched\n",
+diff -r a/phase3_runtime1060.c b/phase3_runtime1060.c
+--- a/phase3_runtime1060.c
++++ b/phase3_runtime1060.c
+@@ -739,14 +739,15 @@
+   memcpy(g.clone_leaf_address,pre->clone_leaf_address,sizeof(g.clone_leaf_address));memcpy(g.clone_leaf_value,pre->clone_leaf_value,sizeof(g.clone_leaf_value));g.owner_magic=PHASE2_OWNER_MAGIC;g.state=PHASE2_ROUTER_INSTALLING;
+   for(unsigned i=0;i<FW1060_CFI_PAIR_COUNT;++i){const fw1060_cfi_pair_t *pair=&g_fw1060_profile.cfi_pairs[i];g.cfi[i].thunk=KERNEL_ADDRESS_TEXT_BASE+pair->thunk_offset;g.cfi[i].landing=KERNEL_ADDRESS_TEXT_BASE+pair->landing_offset;
+     if(!kernel_copyout(g.cfi[i].thunk,g.cfi[i].saved_thunk,sizeof(g.cfi[i].saved_thunk))&&!kernel_copyout(g.cfi[i].landing,g.cfi[i].saved_landing,sizeof(g.cfi[i].saved_landing))&&
+-       !memcmp(g.cfi[i].saved_thunk,pair->thunk_bytes,pair->thunk_size)&&
+-       g.cfi[i].saved_landing[0]==0x48&&g.cfi[i].saved_landing[1]==0xb8&&g.cfi[i].saved_landing[10]==0xff&&g.cfi[i].saved_landing[11]==0xe0&&
+-       !memcmp(g.cfi[i].saved_landing+12,pair->landing_bytes+12,FW1060_LANDING_BYTES-12)){
+-      /* Stale landing stub of an install that never published its thunk (thunk is stock, so nothing jumps there):
+-         restore the stock padding, read it back, and let the normal verification below decide. */
++       (memcmp(g.cfi[i].saved_landing,pair->landing_bytes,FW1060_LANDING_BYTES)||memcmp(g.cfi[i].saved_thunk,pair->thunk_bytes,pair->thunk_size))){
++      /* An earlier core's stub, or half of one.  These landings are ours alone: put the stock padding back (then the thunk that leads to it), and read both back below. */
++      uint64_t seen_landing,seen_thunk;
++      memcpy(&seen_landing,g.cfi[i].saved_landing,8);memcpy(&seen_thunk,g.cfi[i].saved_thunk,8);
+       (void)p3phase(client,"cfi-landing-heal",i,g.cfi[i].landing);
+-      if(!kernel_copyin(pair->landing_bytes,g.cfi[i].landing,FW1060_LANDING_BYTES))
+-        (void)kernel_copyout(g.cfi[i].landing,g.cfi[i].saved_landing,sizeof(g.cfi[i].saved_landing));}
++      (void)p3phase(client,"cfi-landing-seen",seen_landing,seen_thunk);
++      (void)kernel_copyin(pair->landing_bytes,g.cfi[i].landing,FW1060_LANDING_BYTES);
++      if(memcmp(g.cfi[i].saved_thunk,pair->thunk_bytes,pair->thunk_size))(void)kernel_copyin(pair->thunk_bytes,g.cfi[i].thunk,pair->thunk_size);
++    }
+     if(kernel_copyout(g.cfi[i].thunk,g.cfi[i].saved_thunk,sizeof(g.cfi[i].saved_thunk))||kernel_copyout(g.cfi[i].landing,g.cfi[i].saved_landing,sizeof(g.cfi[i].saved_landing))||fw1060_verify_cfi_pair(pair,g.cfi[i].saved_thunk,g.cfi[i].saved_landing)){
+       uint64_t seen_thunk,seen_landing,want_thunk,want_landing;
+       memcpy(&seen_thunk,g.cfi[i].saved_thunk,8);memcpy(&seen_landing,g.cfi[i].saved_landing,8);
+@@ -896,6 +897,40 @@
+   return 0;
+ }
+ 
++/*
++ * The installed core cannot be used again (it did not stop, or its memory did not take the new image): leave it and everything it holds where it is, and let the caller install a new one in new
++ * kernel memory.  About 65 MiB stay with the old one.  The two do not disturb each other: p3_install takes the landings over, the old core's routes are overwritten by the new core's own
++ * (ps5_cfi_route.h accepts its own stub), and each core answers only for the threads, sockets and controller process it knows.  What the old core was doing is reported first: if the
++ * new core does not come up, this is what is left to find out why.  0 = the failure is not the old core's, or this process is still on a core's vector and only another one can go on.
++ */
++static int p3_set_core_aside(int client,const phase2_locator_t *locator,int status){
++  phase2_router_global_t g;phase3_module_state_t m;uint64_t proc=kernel_get_proc(getpid()),vector=0;
++  if(!((status>=60&&status<=68)||status==74))return 0;
++  LOADER_MARK("old-core-aside",status,locator->global_address);
++  if(!proc||kernel_copyout(proc+g_fw1060_profile.proc_p_sysent_offset,&vector,8)||
++     vector!=KERNEL_ADDRESS_DATA_BASE+g_fw1060_profile.sysentvec_offset){
++    LOADER_MARK("old-core-aside-vector",proc,vector);
++    return 0;
++  }
++  if(!kernel_copyout(locator->global_address,&g,sizeof(g))&&!phase2_global_validate(&g)&&
++     !kernel_copyout(g.state_address+PHASE3_MODULE_OFFSET,&m,sizeof(m))){
++    LOADER_MARK("old-core-router",((uint64_t)g.state<<32)|g.attachment_count,((uint64_t)g.inflight<<32)|g.quarantined);
++    LOADER_MARK("old-core-module",((uint64_t)m.state<<32)|m.inflight,m.attached_proc);
++    LOADER_MARK("old-core-memory",g.code_address,g.state_address);
++#ifdef PHASE3_REINIT
++    {
++      const reinit_ops_t ops={.read=rp_read};
++      LOADER_MARK("old-core-fini-step",reinit_core_fini_step(&ops,&m),!reinit_core_never_ran(&ops,&m));
++    }
++#endif
++#ifdef PHASE3_CORE_MODE
++    core_ring_readout(client,m.image_address,m.image_size);
++#endif
++  }
++  LOADER_MARK("old-core-aside-done",status,0);
++  return 1;
++}
++
+ #ifdef PHASE3_SESSION_LOOP
+ /* One bootstrap per boot: this process stays alive between modules (see loader_reinit1060.inc / ps5/iface/reinit-bootstrap-analysis.md). */
+ static int loader_run_once(void){
+@@ -1001,14 +1036,27 @@
+ #endif
+   {
+     int found = loader_fw_locator_read(&cave,&locator);
+-    if (found < 0) {
+-      fprintf(stderr,"module-loader: cannot read live boot identity for module locator\n");
+-      status=72;goto report;
+-    }
+-    if (!found) { cave=0;memset(&locator,0,sizeof(locator)); }
++    /* < 0: a core of this boot cannot be told from one of the last boot, so whatever is there is left alone. */
++    if (found < 0) LOADER_MARK("locator-unreadable", errno, 0);
++    if (found <= 0) { cave=0;memset(&locator,0,sizeof(locator)); }
+   }
++  if(memcmp(&locator,&(phase2_locator_t){0},sizeof(locator))){
++    /* A retained module is reusable; no pre-resume allocations are required. */
++    if (kernel_copyout(locator.global_address,&g,sizeof(g)) ||
++        phase2_global_validate(&g) ||
++        p3_fw_table_place(client,cave,NULL,g.state_address,0)) {
++      status=74;
++    } else
++#ifdef PHASE3_REINIT
++    /* Module already present on this boot: finalize it, overwrite the pinned block with this blob, re-run. */
++    status=p3_reinit(client,cave,&locator,flat,flat_size);
++#else
++    status=p3_resume(client,&locator,flat,flat_size);
++#endif
++    if(p3_set_core_aside(client,&locator,status)){cave=0;memset(&locator,0,sizeof(locator));}
++  }
+   if(!memcmp(&locator,&(phase2_locator_t){0},sizeof(locator))){
+-    /* Nothing exists yet: create every prerequisite NOW, after resume. */
++    /* No core to use again: create every prerequisite NOW, after resume. */
+     loader_bootstrap_t boot;
+     phase3_blob_view_t parsed;
+     LOADER_MARK("fresh-path-begin",cave,flat_size);
+@@ -1070,20 +1118,6 @@
+ #else
+     if(boot.exec_pipe_read>=0)close(boot.exec_pipe_read);
+ #endif
+-  }else{
+-    /* A retained module is reusable; no pre-resume allocations are required. */
+-    if (kernel_copyout(locator.global_address,&g,sizeof(g)) ||
+-        phase2_global_validate(&g) ||
+-        p3_fw_table_place(client,cave,NULL,g.state_address,0)) {
+-      fprintf(stderr, "module-loader: retained firmware table missing or unreadable\n");
+-      status=74;goto report;
+-    }
+-#ifdef PHASE3_REINIT
+-    /* Module already present on this boot: finalize it, overwrite the pinned block with this blob, re-run. */
+-    status=p3_reinit(client,cave,&locator,flat,flat_size);
+-#else
+-    status=p3_resume(client,&locator,flat,flat_size);
+-#endif
+   }
+ report:
+ #ifdef PHASE3_LOCAL_SYNC

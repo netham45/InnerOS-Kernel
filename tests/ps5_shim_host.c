@@ -683,7 +683,15 @@ static void test_fini(void)
     }
     lkl_keep.life[LKL_LIFE_KTHREAD] = 0;
     memset(td, 0xA5, sizeof(td));
-    CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_FINI, td, uap), 0);
+    {
+        /* after an update the loader's table is for another ID set: a core that has its own finishes all the same */
+        unsigned char newer[PS5_FW_TABLE_MAX];
+        memcpy(newer, ps5_fw_golden_table(), (size_t)ps5_fw_golden_size());
+        newer[16] ^= 1;
+        uap[PS5_UAP_FWTABLE] = (unsigned long long)(unsigned long)newer;
+        CHECK_EQ(ps5_dispatch(&ctx, PS5_OP_FINI, td, uap), 0);
+        uap[PS5_UAP_FWTABLE] = (unsigned long long)(unsigned long)ps5_fw_golden_table();
+    }
     CHECK_EQ(retval0(), PS5_FINI_RESULT);
     CHECK_EQ(retval1(), ST(0, 0, PS5_E_OK));
     CHECK_EQ(ps5_sealed, 1);

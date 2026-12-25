@@ -1138,17 +1138,15 @@ static int fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, co
     struct lkl_ctl_state_args st;
     int e;
     const ps5_u8 *wire;
-    ps5_u32 wire_size;
+    const int bound = lkl_ld32(&lkl_keep.reloc_state) != 0 && ps5_saved_bases.text != 0;
 
     (void)op;
-    /* The loader supplies the same wire pointer on HELLO and FINI. */
     if (!kptr((ps5_u64)(unsigned long)td) || !kptr((ps5_u64)(unsigned long)ctx) || uap[PS5_UAP_OP] != PS5_OP_FINI)
         return 22;
-    if (!kptr(uap[PS5_UAP_FWTABLE]))
-        return PS5_E_FWTABLE;
+    /* Only a core that never got to BIND needs the loader's table, for td_retval.  Any other core uses its own: after an update the
+     * loader's table is made for the new core's ID set, and refusing it left the old core unstoppable (console, 2026-12-25). */
     wire = (const ps5_u8 *)(unsigned long)uap[PS5_UAP_FWTABLE];
-    wire_size = ps5_fw_le32(wire + 12);
-    if (ps5_fw_validate(wire, wire_size))
+    if (!bound && (!kptr(uap[PS5_UAP_FWTABLE]) || ps5_fw_validate(wire, ps5_fw_le32(wire + 12))))
         return PS5_E_FWTABLE;
     /* Refuse before census/HALT: the loader may re-arm from a different
      * process while the foreground app still owns this core. */
@@ -1158,7 +1156,7 @@ static int fini_main(const struct ps5_module_ctx *ctx, unsigned op, void *td, co
         return LKL_EBUSY;
     }
     FINI_STEP(1);
-    if (lkl_ld32(&lkl_keep.reloc_state) == 0 || !ps5_saved_bases.text) {
+    if (!bound) {
         /* The core never ran (ARGS-only run, or a run that stopped before BIND): there is nothing to quiesce. */
 #ifdef LKL_SMP
         __atomic_store_n(&ps5_sealed, 1, __ATOMIC_RELEASE);
