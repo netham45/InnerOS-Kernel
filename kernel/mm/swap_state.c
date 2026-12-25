@@ -680,7 +680,8 @@ struct folio *swap_cluster_readahead(swp_entry_t entry, gfp_t gfp_mask,
 		blk_start_plug(&plug);
 		for (i = 0; i < nr_moved; i++) {
 			folio = __read_swap_cache_async(swp_entry(swp_type(entry), moved[i]),
-							gfp_mask, mpol, ilx, &page_allocated, false);
+							moved[i] == entry_offset ? gfp_mask : (gfp_mask & ~__GFP_DIRECT_RECLAIM) | __GFP_NOWARN,
+							mpol, ilx, &page_allocated, false);
 			if (!folio)
 				continue;
 			if (page_allocated) {
@@ -697,10 +698,15 @@ struct folio *swap_cluster_readahead(swp_entry_t entry, gfp_t gfp_mask,
 		goto skip;
 	}
 
-	mask = swapin_nr_pages(offset) - 1;
-	/* InnerOS: vm.page-cluster is raised for the disk's 64 KiB blocks.  A device in memory has none: keep it at the stock 8 pages. */
+	/*
+	 * InnerOS: a disk is always read by whole 64 KiB blocks, which cost what a page costs: they were written together, so nobody had used them for as long, and a
+	 * program that is used again needs most of them.  The stock window shrinks to the one page when a program comes back to its memory in no order.  A device in
+	 * memory has no blocks: it keeps that window, of the stock 8 pages at most.
+	 */
 	if (data_race(si->flags & SWP_SYNCHRONOUS_IO))
-		mask &= 7;
+		mask = (swapin_nr_pages(offset) - 1) & 7;
+	else
+		mask = max(1UL << READ_ONCE(page_cluster), (unsigned long)SWAP_DISK_CHUNK) - 1;
 	if (!mask)
 		goto skip;
 
@@ -714,10 +720,11 @@ struct folio *swap_cluster_readahead(swp_entry_t entry, gfp_t gfp_mask,
 
 	blk_start_plug(&plug);
 	for (offset = start_offset; offset <= end_offset ; offset++) {
-		/* Ok, do the async read-ahead now */
+		/* Ok, do the async read-ahead now.  InnerOS: the fault does not reclaim for pages nobody asked for yet. */
 		folio = __read_swap_cache_async(
 				swp_entry(swp_type(entry), offset),
-				gfp_mask, mpol, ilx, &page_allocated, false);
+				offset == entry_offset ? gfp_mask : (gfp_mask & ~__GFP_DIRECT_RECLAIM) | __GFP_NOWARN,
+				mpol, ilx, &page_allocated, false);
 		if (!folio)
 			continue;
 		if (page_allocated) {

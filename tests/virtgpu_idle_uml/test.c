@@ -3,6 +3,7 @@
  * The game's side of tests/virtgpu_idle_uml_host.py: takes pages as GPU buffers do (they never move and are not swapped) as long as virtgpu_gtt_idle.c allows, and
  * lets the kernel's own memory grow.  Commands are written to /proc/gpu, the last one's numbers are read from it.
  *   fill          buffers of 4 MiB while vgtt_idle() has room for a game's
+ *   take MIB      MIB of them, room made as the driver makes it (lkl_reclaim_pages)
  *   normal ROOM   buffers in the normal zone until ROOM MiB for the kernel are left there; -1: until vgtt_normal_spare() says no
  *   kernel MIB    the kernel takes MIB, a third of it in 16 KiB pieces as thread stacks are; stops when Linux would kill a program
  *   free          all of it goes back
@@ -27,12 +28,6 @@ static LIST_HEAD(gpu);
 static LIST_HEAD(own);
 static long ngpu, nown;
 static bool oom;
-
-/* mm/swapfile.c of this repo has it; there is no zram here */
-unsigned long lkl_swap_free_in_ram(void)
-{
-	return 0;
-}
 
 static void give(struct list_head *list)
 {
@@ -81,7 +76,7 @@ static struct zone *normal(void)
 }
 
 /* One page for a buffer: the movable zone's, then the normal zone's as far as the rule goes. */
-static bool take_gpu(void)
+static bool take_gpu(bool as_driver)
 {
 	int i;
 
@@ -98,7 +93,10 @@ static bool take_gpu(void)
 			ngpu++;
 			return true;
 		}
-		reclaim();
+		if (as_driver)
+			lkl_reclaim_pages(STEP);
+		else
+			reclaim();
 		cond_resched();
 	}
 	return false;
@@ -123,8 +121,12 @@ static ssize_t gpu_write(struct file *file, const char __user *buf, size_t len, 
 	if (!strncmp(cmd, "fill", 4)) {
 		while (vgtt_idle(VGTT_GAME, false) >> PAGE_SHIFT >= STEP)
 			for (i = 0; i < STEP; i++)
-				if (!take_gpu())
+				if (!take_gpu(false))
 					return -ENOMEM;
+	} else if (sscanf(cmd, "take %ld", &n) == 1) {
+		for (n = PAGES(n); n > 0; n--)
+			if (!take_gpu(true))
+				return -ENOMEM;
 	} else if (sscanf(cmd, "normal %ld", &n) == 1) {
 		while (n < 0 ? vgtt_normal_spare() > 0 : spare_with(n) > 0) {
 			if (!take(GFP_HIGHUSER | __GFP_NORETRY, &gpu, 0)) {

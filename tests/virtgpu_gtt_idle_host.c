@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <linux/virtio_gpu.h>
 
+typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 #define PAGE_SHIFT 12
@@ -124,11 +125,39 @@ static void test_age(void)
 {
     unsigned a = 0;
 
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 300; i++) {
         a = vgtt_idle_age(a, true);
-    assert(a == VGTT_IDLE_GAME && a >= vgtt_idle_min_age(VGTT_GAME));
+        assert(i < 1 || a >= vgtt_idle_min_age(VGTT_GAME));
+    }
+    assert(a == VGTT_IDLE_AGES - 1);
     a = vgtt_idle_age(vgtt_idle_age(a, false), true);
     assert(a < vgtt_idle_min_age(VGTT_GAME) && a >= vgtt_idle_min_age(VGTT_DESKTOP) && vgtt_idle_age(a, false) == 0);
+}
+
+/* Whose pages go: 1,600 sampled program pages, 80 of them KWin's, used all the time; the menu's part of plasmashell and most of an old program were not. */
+static void test_cold(void)
+{
+    u16 ages[VGTT_IDLE_AGES] = { 0 };
+    unsigned from;
+
+    assert(vgtt_cold_age(ages) == 0);                           /* nothing measured: everything is as cold */
+    assert(vgtt_cold_weight(0, 0, 0, 0, 256) == 256);
+    ages[0] = 1600;                                             /* all of it in use: nobody is spared */
+    assert(vgtt_cold_age(ages) == 0 && vgtt_cold_weight(80, 80, 1600, 1600, 256) == 256);
+    ages[0] = 800;
+    ages[3] = 300;                                              /* a level's data, just read */
+    ages[100] = 500;
+    from = vgtt_cold_age(ages);
+    assert(from > 3 && from <= 100);
+    assert(vgtt_cold_weight(0, 80, 500, 1600, 256) < 256 / 64);  /* KWin */
+    assert(vgtt_cold_weight(100, 200, 500, 1600, 256) > 256);    /* half of it cold: more than its size says */
+    assert(vgtt_cold_weight(400, 420, 500, 1600, 256) > 2 * vgtt_cold_weight(100, 250, 500, 1600, 256));
+    assert(vgtt_cold_weight(0, 0, 500, 1600, 256) == 256);       /* too small to be sampled */
+    ages[0] = 1500;                                             /* few are old: still only those */
+    ages[3] = 0;
+    ages[100] = 100;
+    assert(vgtt_cold_age(ages) == VGTT_IDLE_GAME);
+    assert(vgtt_cold_weight(1, 1, 1, 1600, 256) == 16 * 256);
 }
 
 int main(void)
@@ -141,6 +170,7 @@ int main(void)
     test_streaming();
     test_owed();
     test_age();
+    test_cold();
     puts("virtgpu_gtt_idle: ok");
     return 0;
 }

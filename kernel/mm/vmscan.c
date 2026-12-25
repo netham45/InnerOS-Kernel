@@ -2419,6 +2419,22 @@ static void prepare_scan_control(pg_data_t *pgdat, struct scan_control *sc)
 }
 
 /*
+ * LKL: each memory cgroup has lists of its own, and they say nothing about each other: upstream takes the same share of all of them, so the desktop loses pages it used
+ * seconds ago while another program keeps some nobody touched for minutes.  Here a group is looked at as much as it has of the pages that went unused longest
+ * (virtgpu_gtt_idle.c measures it).  When that does not free enough (a priority below DEF_PRIORITY - 8), the size alone counts, as upstream.
+ */
+u16 lkl_cold_weight[2][LKL_COLD_GROUPS] = { [0 ... 1] = { [0 ... LKL_COLD_GROUPS - 1] = LKL_COLD_EVEN } };
+
+static unsigned long lkl_scan_by_age(unsigned long scan, struct mem_cgroup *memcg, bool file, struct scan_control *sc)
+{
+	unsigned int id = memcg ? mem_cgroup_id(memcg) : 0;
+
+	if (cgroup_reclaim(sc) || sc->priority < DEF_PRIORITY - 8)
+		return scan;
+	return scan * READ_ONCE(lkl_cold_weight[file][id < LKL_COLD_GROUPS ? id : 0]) / LKL_COLD_EVEN;
+}
+
+/*
  * Determine how aggressively the anon and file LRU lists should be
  * scanned.
  *
@@ -2581,7 +2597,7 @@ out:
 			scan = lruvec_size;
 		}
 
-		scan >>= sc->priority;
+		scan = lkl_scan_by_age(scan, memcg, file, sc) >> sc->priority;
 
 		/*
 		 * If the cgroup's already been deleted, make sure to
@@ -5975,8 +5991,10 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
 
 		shrink_lruvec(lruvec, sc);
 
-		shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
-			    sc->priority);
+		/* LKL: not in lkl_reclaim_pages's first pass: it runs for every GPU block and would take all names and inodes, which are read back one by one */
+		if (!sc->inactive_only)
+			shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
+				    sc->priority);
 
 		/* Record the group's reclaim efficiency */
 		if (!sc->proactive)

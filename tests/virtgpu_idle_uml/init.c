@@ -5,6 +5,9 @@
  *  3. When a program stops using its memory the game may take it seconds later; when it ends, at once.
  *  4. A game that reads files at RATE while it takes its buffers gets the memory they were read into.
  *  5. The normal zone: with how little room left there the kernel survives growing by GROWTH.
+ *  6. Whose pages go: a desktop comes back to each of its pages every SLOW seconds, another program never does.  Buffers that need less than that one has take it from
+ *     that one, although the desktop's memory cgroup is as large.
+ *  7. What went to swap comes back 64 KiB per read, in whatever order it is used.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -17,6 +20,7 @@
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/swap.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -29,6 +33,7 @@
 #define COLD 320l	/* never touched again */
 #define RATE 150l	/* MiB/s of files read once, as a level loads */
 #define ROOM 128l	/* VGTT_KERNEL_GROWTH: a full game's last pages are here, where the kernel has to grow */
+#define SLOW 8		/* seconds */
 #define SLACK 40l	/* a sample of 4096 pages, and the programs of the test itself */
 /*
  * What the kernel grows by after a game has taken everything, in MiB: from 300 on the desktop to the measured peak of 350, and 300 more threads of 128 KiB, whose
@@ -159,6 +164,121 @@ static void end(pid_t pid)
 	waitpid(pid, NULL, 0);
 }
 
+static void put(const char *file, const char *fmt, long n)
+{
+	char buf[32];
+	int fd = open(file, O_WRONLY), len = snprintf(buf, sizeof(buf), fmt, n);
+
+	CHECK(fd >= 0 && write(fd, buf, len) == len, "%s", file);
+	close(fd);
+}
+
+/* The nth number after @key in @file. */
+static long number(const char *file, const char *key, int nth)
+{
+	static char buf[32768];
+	int fd = open(file, O_RDONLY);
+	ssize_t n = read(fd, buf, sizeof(buf) - 1);
+	char *p;
+	long v = -1;
+
+	CHECK(n > 0, "%s", file);
+	close(fd);
+	buf[n > 0 ? n : 0] = 0;
+	p = strstr(buf, key);
+	for (p = p ? p + strlen(key) : NULL; p && nth >= 0; nth--)
+		v = strtol(p, &p, 10);
+	return v;
+}
+
+static long swapped_mib(pid_t pid)
+{
+	char file[32];
+
+	snprintf(file, sizeof(file), "/proc/%d/status", pid);
+	return number(file, "VmSwap:", 0) / 1024;
+}
+
+/* MIB of memory in the memory cgroup @group.  Every page is used each @every seconds, a bit of it all the time; 0: when it gets a signal, all of them in no order. */
+static volatile sig_atomic_t go;
+static void on_go(int sig) { (void)sig; go = 1; }
+
+static pid_t grouped(const char *group, long mib, int every)
+{
+	char procs[64];
+	int p[2];
+	char c;
+	pid_t pid;
+
+	CHECK(mkdir(group, 0755) == 0 && pipe(p) == 0, "%s", group);
+	pid = fork();
+	if (pid == 0) {
+		const long pages = mib * 256, part = every ? pages / (every * 20) + 1 : 0;
+		uint64_t *m;
+
+		signal(SIGUSR1, on_go);
+		snprintf(procs, sizeof(procs), "%s/cgroup.procs", group);
+		put(procs, "%ld", getpid());
+		m = mmap(NULL, mib * MIB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		for (long i = 0; i < pages; i++)
+			m[i * 512] = i ^ mib;
+		if (write(p[1], "x", 1) != 1)
+			_exit(1);
+		for (long at = 0; every; usleep(50000))
+			for (long n = 0; n < part; n++, at = (at + 1) % pages)
+				sh->bad += m[at * 512] != (uint64_t)(at ^ mib);
+		while (!go)
+			usleep(10000);
+		for (long i = 0, at = 0; i < pages; i++, at = (at + 40503) % pages)		/* a prime: every page once */
+			sh->bad += m[at * 512] != (uint64_t)(at ^ mib);
+		sh->read = -1;
+		pause();
+	}
+	CHECK(read(p[0], &c, 1) == 1, "a program did not start");
+	close(p[0]);
+	close(p[1]);
+	return pid;
+}
+
+static void choice(void)
+{
+	pid_t desktop, other;
+	long took, reads, pages;
+
+	mkdir("/cg", 0755);
+	mkdir("/sys", 0755);
+	CHECK(mount("sys", "/sys", "sysfs", 0, NULL) == 0, "sysfs");
+	CHECK(mount("cg", "/cg", "cgroup2", 0, NULL) == 0, "cgroup2");
+	put("/cg/cgroup.subtree_control", "+memory", 0);
+	other = grouped("/cg/other", COLD, 0);
+	desktop = grouped("/cg/desktop", COLD, SLOW);
+	sleep(4 * SLOW);
+
+	/* in two parts: the first look at any page finds it used */
+	took = meminfo("MemFree:") + COLD / 4;
+	CHECK(command("take %ld", took) == 0, "no room");
+	sleep(SLOW / 2);
+	CHECK(command("take %ld", COLD / 4) == 0, "no room");
+	printf("RESULT whose pages went: the desktop's %ld MiB, the other program's %ld MiB, of %ld each\n", swapped_mib(desktop), swapped_mib(other), COLD);
+	CHECK(swapped_mib(other) >= COLD / 2, "%ld", swapped_mib(other));
+	CHECK(swapped_mib(desktop) <= COLD / 20, "%ld", swapped_mib(desktop));
+	command("free", 0);
+	end(desktop);
+
+	reads = number("/sys/block/ubda/stat", "", 0);
+	pages = number("/proc/vmstat", "\npswpin ", 0);
+	sh->read = 0;
+	kill(other, SIGUSR1);
+	while (sh->read != -1)
+		usleep(10000);
+	reads = number("/sys/block/ubda/stat", "", 0) - reads;
+	pages = number("/proc/vmstat", "\npswpin ", 0) - pages;
+	printf("RESULT back from swap in no order: pages=%ld reads=%ld\n", pages, reads);
+	CHECK(pages >= COLD * 256 / 2 && reads * 8 < pages, "%ld pages, %ld reads", pages, reads);
+	CHECK(sh->bad == 0, "%ld pages wrong", sh->bad);
+	end(other);
+}
+
 static void swap_on(const char *dev)
 {
 	static char page[PAGE];
@@ -287,6 +407,8 @@ int main(void)
 	CHECK(sh->bad == 0, "%ld pages wrong", sh->bad);
 	end(used);
 	end(more);
+
+	choice();
 	printf("DONE %d\n", fails);
 	reboot(RB_POWER_OFF);
 	return 0;

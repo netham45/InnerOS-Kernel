@@ -10,6 +10,8 @@
  * 3 s: was it touched since the last time (page tables' accessed bits, read(), a new page)?  The share of untouched ones is the share of memory that is idle.
  * Page cache that was read once and is mapped nowhere is idle at once: a game streams gigabytes of files through it in the very seconds in which it takes its buffers.
  * What was read ahead for it is in use until it is read.
+ *
+ * The same looks say which programs' pages go when room is made: those that went unused longest (vgtt_cold_weight, mm/vmscan.c).
  */
 #ifdef __KERNEL__
 #include <linux/errno.h>
@@ -28,6 +30,7 @@
  */
 #define VGTT_IDLE_GAME		2u
 #define VGTT_IDLE_DESKTOP	1u
+#define VGTT_IDLE_AGES		256u	/* looks are counted up to here: 13 minutes */
 
 /*
  * What the kernel can still grow by in the normal zone, the only one its memory can live in, once GPU buffers have taken what they may there: they neither move nor
@@ -48,7 +51,33 @@ struct vgtt_mem {
 /* How often in a row a page was found untouched, now that it was looked at again. */
 static inline unsigned int vgtt_idle_age(unsigned int age, bool untouched)
 {
-	return !untouched ? 0 : age < VGTT_IDLE_GAME ? age + 1 : age;
+	return !untouched ? 0 : age < VGTT_IDLE_AGES - 1 ? age + 1 : age;
+}
+
+/*
+ * The age from which on pages count as cold: the quarter of the sample that went unused longest is, or what is idle for a game, if that is less.  0, all of them, if
+ * nothing is idle.  @ages: how many pages there are of each.
+ */
+static inline unsigned int vgtt_cold_age(const u16 ages[VGTT_IDLE_AGES])
+{
+	unsigned int age = VGTT_IDLE_AGES, all = 0, cold = 0, i;
+
+	for (i = 0; i < VGTT_IDLE_AGES; i++)
+		all += ages[i];
+	while (age > (cold ? VGTT_IDLE_GAME : 0) && cold * 4 <= all)
+		cold += ages[--age];
+	return age;
+}
+
+/*
+ * How much a group with @n sampled pages, @cold of them cold, gives compared to what its size says (@even), when all groups have @all and @all_cold.  A small group is
+ * hardly in the sample: the fewer pages, the more it counts as the average.  At most 16 times, so that a 16th of the lists (mm/vmscan.c) is never more than all.
+ */
+static inline unsigned int vgtt_cold_weight(unsigned int cold, unsigned int n, unsigned int all_cold, unsigned int all, unsigned int even)
+{
+	u64 weight = all_cold ? (u64)even * ((u64)cold * all + all_cold) / ((u64)all_cold * (n + 1)) : even;
+
+	return weight < 16 * even ? weight : 16 * even;
 }
 
 static inline unsigned int vgtt_idle_min_age(enum vgtt_class cls)

@@ -3,7 +3,10 @@
  * Which of Linux's pages nobody uses (virtgpu_gtt_idle.h).  Each look at a sampled page is what mm/page_idle.c does for /sys/kernel/mm/page_idle: its accessed bits are
  * cleared and kept as PG_young for reclaim, which so decides as if nobody had looked, and PG_idle is set; any use clears it.  A page that was freed, or whose place
  * another one took, has no PG_idle.
+ *
+ * Each count also tells reclaim how much every memory cgroup has of the pages that went unused longest (lkl_cold_weight).
  */
+#include <linux/memcontrol.h>
 #include <linux/mm.h>
 #include <linux/mmu_notifier.h>
 #include <linux/mmzone.h>
@@ -26,6 +29,16 @@ struct vgtt_idle_count {
 	long lru, stolen, back;			/* program pages on the lists; reclaimed and swapped in again since boot, at that moment */
 	long owed;				/* vgtt_idle_owed */
 };
+
+/* Whose the sampled pages are and how long nobody used them: program pages [0], page cache [1].  For idle_recount only. */
+struct vgtt_cold_count {
+	u16 group[VGTT_IDLE_SLOTS];		/* a memory cgroup's place in lkl_cold_weight */
+	u8 kind[VGTT_IDLE_SLOTS], age[VGTT_IDLE_SLOTS];
+	unsigned int n;
+	u16 ages[2][VGTT_IDLE_AGES];
+	u16 all[2][LKL_COLD_GROUPS], cold[2][LKL_COLD_GROUPS];
+};
+static struct vgtt_cold_count cold;
 
 static struct {
 	u32 at[VGTT_IDLE_SLOTS];		/* the pages, from the first of memory: their numbers do not fit, memory is anywhere in the address space */
@@ -133,6 +146,40 @@ static long idle_events(enum vm_event_item item)
 	return n;
 }
 
+static void cold_add(struct folio *folio, bool file, unsigned int age)
+{
+	struct mem_cgroup *memcg;
+	unsigned int id;
+
+	rcu_read_lock();
+	memcg = folio_memcg_check(folio);
+	id = memcg ? mem_cgroup_id(memcg) : 0;
+	rcu_read_unlock();
+	cold.group[cold.n] = id < LKL_COLD_GROUPS ? id : 0;
+	cold.kind[cold.n] = file;
+	cold.age[cold.n++] = age;
+	cold.ages[file][age]++;
+}
+
+static void cold_publish(void)
+{
+	unsigned int from[2] = { vgtt_cold_age(cold.ages[0]), vgtt_cold_age(cold.ages[1]) }, all[2] = { }, all_cold[2] = { };
+	unsigned int i, file;
+
+	for (i = 0; i < cold.n; i++) {
+		bool is = cold.age[i] >= from[cold.kind[i]];
+
+		file = cold.kind[i];
+		all[file]++;
+		all_cold[file] += is;
+		cold.all[file][cold.group[i]]++;
+		cold.cold[file][cold.group[i]] += is;
+	}
+	for (file = 0; file < 2; file++)
+		for (i = 0; i < LKL_COLD_GROUPS; i++)
+			WRITE_ONCE(lkl_cold_weight[file][i], vgtt_cold_weight(cold.cold[file][i], cold.all[file][i], all_cold[file], all[file], LKL_COLD_EVEN));
+}
+
 /* The sample's idle program pages that are still there and its page cache in use, scaled to all memory.  The counters are read first: what goes meanwhile is subtracted, not granted twice. */
 static void idle_recount(void)
 {
@@ -141,8 +188,9 @@ static void idle_recount(void)
 	long gone = 0;				/* idle pages that are not there any more */
 	unsigned int i, a;
 
+	memset(&cold, 0, sizeof(cold));
 	for (i = 0; i < VGTT_IDLE_SLOTS; i++) {
-		bool was = idle.was_idle[i];
+		bool was = idle.was_idle[i], once;
 		struct folio *folio;
 		unsigned int age;
 
@@ -154,12 +202,16 @@ static void idle_recount(void)
 		gone += was && !idle.was_idle[i];
 		if (!folio_test_lru(folio) || folio_test_unevictable(folio))
 			continue;
+		/* page cache that was read once: not read again (active), not mapped, and not read ahead and still to be read */
+		once = !folio_test_swapbacked(folio) && !folio_mapped(folio) && !folio_test_active(folio) && folio_test_referenced(folio);
 		for (a = 0; a < VGTT_IDLE_GAME; a++)
 			if (folio_test_swapbacked(folio))
 				c.anon[a] += age > a;
-			else				/* read again (active), mapped, or read ahead and still to be read, and lately */
-				c.file_used[a] += age <= a && (folio_mapped(folio) || folio_test_active(folio) || !folio_test_referenced(folio));
+			else
+				c.file_used[a] += age <= a && !once;
+		cold_add(folio, !folio_test_swapbacked(folio), once ? VGTT_IDLE_AGES - 1 : age);
 	}
+	cold_publish();
 	for (a = 0; a < VGTT_IDLE_GAME; a++) {
 		c.anon[a] = (u64)c.anon[a] * span / VGTT_IDLE_SLOTS;
 		c.file_used[a] = (u64)c.file_used[a] * span / VGTT_IDLE_SLOTS;
@@ -185,6 +237,7 @@ void vgtt_idle_start(void)
 	const u64 span = node_spanned_pages(numa_node_id());
 	unsigned int i;
 
+	BUILD_BUG_ON(VGTT_IDLE_AGES - 1 > U8_MAX);
 	for (i = 0; i < VGTT_IDLE_SLOTS; i++) {
 		u64 at = i * span / VGTT_IDLE_SLOTS, end = (i + 1) * span / VGTT_IDLE_SLOTS;
 
@@ -200,7 +253,11 @@ void vgtt_idle_start(void)
 
 void vgtt_idle_stop(void)
 {
+	unsigned int i;
+
 	cancel_delayed_work_sync(&idle.work);
+	for (i = 0; i < LKL_COLD_GROUPS; i++)			/* nobody looks any more */
+		lkl_cold_weight[0][i] = lkl_cold_weight[1][i] = LKL_COLD_EVEN;
 }
 
 static struct zone *idle_zone(enum zone_type idx)
