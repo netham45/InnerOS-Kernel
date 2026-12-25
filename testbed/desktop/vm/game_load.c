@@ -4,7 +4,8 @@
  *                                an X11 program with a window, as Shadow of the Tomb Raider is. It takes the device that game would take, shows a
  *                                frame at every refresh and loads LEVELS levels, each time giving back all its buffers and making BUFFERS new ones of
  *                                4 KiB to 32 MiB, GPU_MIB together: 8 threads read resources, unpack them into the program's own OWN_MIB and copy
- *                                them to the GPU. The first level reads READ_MIB, the others a tenth. One line of JSON per level. After the last one
+ *                                them to the GPU. The first level reads READ_MIB, the others a tenth, each place in the files once, and says how much
+ *                                of it had been thrown out of memory in the meantime ("read_again"). One line of JSON per level. After the last one
  *                                it goes on showing frames until SIGTERM, then says how even they were ("end") and quits without freeing anything.
  *   game_load big MIB GROW_MIB HOLD_S
  *                                takes MIB of GPU memory (0: all that Venus reports) from every heap that has a type, while 4 other programs grow by
@@ -27,6 +28,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -453,7 +455,10 @@ static struct {
     unsigned nfiles, nbuffers, level;
     uint64_t *own, own_bytes;
     struct buffer *buffers, staging[THREADS];
-    uint64_t *bytes, *source, load;           /* per buffer: its size, the first word of its resource; of every MiB, load bytes come from the disk */
+    uint64_t *bytes, *place, load;            /* per buffer: its size, where in the files its resource starts; of every MiB, load bytes come from the disk */
+    uint64_t *gone;                           /* per buffer: pages of its resource that had been thrown out before the level began */
+    uint64_t files, next_place;               /* bytes of all files; where the next level starts to read */
+    atomic_ullong again;                      /* pages thrown out in this level and read from the disk for a second time */
     struct commands commands[THREADS];
     atomic_uint next;
     unsigned refused;                         /* before this level */
@@ -478,6 +483,45 @@ static void sizes(uint64_t gpu_mib)
     }
 }
 
+/* What buffer @i's resource has on the disk. */
+static uint64_t resource(unsigned i)
+{
+    const uint64_t size = game.bytes[i], bytes = (size * game.load / MIB + 4095) & ~4095ull;
+    return bytes > SLOT ? SLOT : bytes > size ? size : bytes;
+}
+
+/* The part of @bytes at @at that lies in one file. */
+static uint64_t in_file(uint64_t at, uint64_t bytes)
+{
+    const uint64_t left = FILE_MIB * MIB - at % (FILE_MIB * MIB);
+    return bytes < left ? bytes : left;
+}
+
+/* Pages of a resource that were in memory once and were thrown out: cachestat(2). */
+static uint64_t thrown_out(uint64_t at, uint64_t bytes)
+{
+    uint64_t pages = 0;
+    for (uint64_t n; bytes; at = (at + n) % game.files, bytes -= n) {
+        struct { uint64_t off, len; } range = { at % (FILE_MIB * MIB), n = in_file(at, bytes) };
+        struct { uint64_t cached, dirty, writeback, evicted, recently; } seen;
+        if (syscall(451, game.fd[at / (FILE_MIB * MIB)], &range, &seen, 0)) die("cachestat", errno);
+        pages += seen.evicted;
+    }
+    return pages;
+}
+
+/* The level's resources: one after the other in the files, in another order than the buffers', from where the last level stopped. */
+static void places(void)
+{
+    const unsigned step = 1777;                                               /* a prime: every buffer comes up once */
+    if (game.nbuffers % step == 0) die("buffers", game.nbuffers);
+    for (unsigned n = 0, i = 0; n < game.nbuffers; n++, i = (i + step) % game.nbuffers) {
+        game.place[i] = game.next_place;
+        game.gone[i] = thrown_out(game.place[i], resource(i));
+        game.next_place = (game.next_place + resource(i)) % game.files;
+    }
+}
+
 /* Makes buffers until the level has them all. What it reads from the disk goes through its own memory to the GPU, as a game unpacks it. */
 static void *loader(void *arg)
 {
@@ -487,28 +531,28 @@ static void *loader(void *arg)
     for (;;) {
         pthread_barrier_wait(&game.begin);
         for (unsigned i; (i = atomic_fetch_add(&game.next, 1)) < game.nbuffers; ) {
-            const uint64_t dice = word(i * 3 + game.level * 1000003ull), size = game.bytes[i];
-            uint64_t bytes = (size * game.load / MIB + 4095) & ~4095ull;
-            bytes = bytes > SLOT ? SLOT : bytes > size ? size : bytes;
+            const uint64_t dice = word(i * 3 + game.level * 1000003ull), size = game.bytes[i], bytes = resource(i), place = game.place[i];
             const double t = now();
             const VkResult r = buffer_make(&game.buffers[i], size, -1, false);
             if (now() - t > game.slowest[me]) game.slowest[me] = now() - t;
             if (r != VK_SUCCESS) { atomic_fetch_add(&refused, 1); atomic_store(&why, r); continue; }
-            const unsigned file = dice % game.nfiles;
-            const uint64_t offset = (dice >> 20) % ((FILE_MIB * MIB - bytes) / 65536) * 65536;
-            for (uint64_t at = 0; at < bytes; at += MIB) {
-                const size_t step = bytes - at < MIB ? bytes - at : MIB;
-                if (pread(game.fd[file], raw + at, step, offset + at) != (ssize_t)step) die("read", errno);
+            uint64_t again = 0;
+            for (uint64_t at = 0, step; at < bytes; at += step) {
+                const uint64_t from = (place + at) % game.files;
+                step = in_file(from, bytes - at < MIB ? bytes - at : MIB);
+                again += thrown_out(from, step);
+                if (pread(game.fd[from / (FILE_MIB * MIB)], raw + at, step, from % (FILE_MIB * MIB)) != (ssize_t)step) die("read", errno);
             }
             atomic_fetch_add(&game.read, bytes);
-            const uint64_t first = file * WORDS(FILE_MIB * MIB) + WORDS(offset), *in = (uint64_t *)raw;
+            if (again > game.gone[i]) atomic_fetch_add(&game.again, again - game.gone[i]);
+            const uint64_t *in = (uint64_t *)raw;
             uint64_t *own = game.own + WORDS((dice % (game.own_bytes - SLOT)) & ~4095ull), *stage = game.staging[me].map;
-            for (uint64_t w = 0; w < WORDS(bytes); w++) {
-                if (in[w] != word(first + w)) { atomic_fetch_add(&wrong, 1); break; }
+            for (uint64_t w = 0, from = WORDS(place); w < WORDS(bytes); w++, from++) {
+                if (from == WORDS(game.files)) from = 0;
+                if (in[w] != word(from)) { atomic_fetch_add(&wrong, 1); break; }
                 own[w] = in[w] ^ i;
                 stage[w] = in[w];
             }
-            game.source[i] = first;
             commands_begin(c);
             vkCmdCopyBuffer(c->buffer, game.staging[me].handle, game.buffers[i].handle, 1, &(VkBufferCopy){ .size = bytes });
             if (size > bytes) vkCmdFillBuffer(c->buffer, game.buffers[i].handle, size - 4096 < bytes ? bytes : size - 4096, VK_WHOLE_SIZE, i);
@@ -526,13 +570,13 @@ static void check_buffers(void)
     for (unsigned i = game.level % 16; i < game.nbuffers; i += 16) {
         const VkBuffer b = game.buffers[i].handle;
         if (!b) continue;
-        const uint64_t size = game.bytes[i], bytes = (size * game.load / MIB + 4095) & ~4095ull;
+        const uint64_t size = game.bytes[i], bytes = resource(i);
         commands_begin(c);
         vkCmdCopyBuffer(c->buffer, b, game.staging[0].handle, 1, &(VkBufferCopy){ .size = 4096 });
         vkCmdCopyBuffer(c->buffer, b, game.staging[0].handle, 1, &(VkBufferCopy){ .srcOffset = size - 4, .dstOffset = 4096, .size = 4 });
         commands_run(c);
         bool good = bytes >= size || bytes >= SLOT || *(uint32_t *)(seen + 512) == i;
-        for (unsigned w = 0; w < 512 && good; w++) good = seen[w] == word(game.source[i] + w);
+        for (unsigned w = 0; w < 512 && good; w++) good = seen[w] == word(WORDS(game.place[i]) + w);
         if (!good) atomic_fetch_add(&wrong, 1);
     }
 }
@@ -552,6 +596,7 @@ static int play(const char *dir, uint64_t gpu_mib, uint64_t own_mib, uint64_t re
         posix_fadvise(game.fd[game.nfiles], 0, 0, POSIX_FADV_DONTNEED);
     }
     if (!game.nfiles) die("no files", errno);
+    game.files = game.nfiles * FILE_MIB * MIB;
     signal(SIGTERM, quit);
     open_device(true);
     window_open();
@@ -565,7 +610,8 @@ static int play(const char *dir, uint64_t gpu_mib, uint64_t own_mib, uint64_t re
     game.nbuffers = nbuffers;
     game.buffers = calloc(nbuffers, sizeof *game.buffers);
     game.bytes = calloc(nbuffers, sizeof *game.bytes);
-    game.source = calloc(nbuffers, sizeof *game.source);
+    game.place = calloc(nbuffers, sizeof *game.place);
+    game.gone = calloc(nbuffers, sizeof *game.gone);
     sizes(gpu_mib);
     pthread_barrier_init(&game.begin, NULL, THREADS + 1);
     pthread_barrier_init(&game.end, NULL, THREADS + 1);
@@ -583,7 +629,8 @@ static int play(const char *dir, uint64_t gpu_mib, uint64_t own_mib, uint64_t re
         for (unsigned i = 0; i < nbuffers; i++) buffer_free(&game.buffers[i]);
         const double freed = now();
         game.load = read_mib * MIB / gpu_mib / (game.level ? 10 : 1);
-        game.next = game.read = 0;
+        game.next = game.read = game.again = 0;
+        places();
         memset(game.slowest, 0, sizeof game.slowest);
         pthread_barrier_wait(&game.begin);
         for (uint64_t at = 0; !game.level && at < game.own_bytes; at += 4096) game.own[WORDS(at)] = word(at);     /* its own data */
@@ -595,9 +642,9 @@ static int play(const char *dir, uint64_t gpu_mib, uint64_t own_mib, uint64_t re
         for (unsigned i = 0; i < THREADS; i++) if (game.slowest[i] > slowest) slowest = game.slowest[i];
         for (unsigned i = 0; i < nbuffers; i++) if (game.buffers[i].handle) got += game.bytes[i];
         const long long own = proc("/proc/self/status", "RssAnon") + proc("/proc/self/status", "VmSwap");
-        printf("{\"level\": %u, \"seconds\": %.2f, \"free_s\": %.2f, \"read_mib\": %llu, \"gpu_mib\": %llu, \"asked_mib\": %llu, \"slowest_buffer_ms\": %.0f, "
+        printf("{\"level\": %u, \"seconds\": %.2f, \"free_s\": %.2f, \"read_mib\": %llu, \"read_again_percent\": %.2f, \"gpu_mib\": %llu, \"asked_mib\": %llu, \"slowest_buffer_ms\": %.0f, "
                "\"own_mib\": %lld, \"frames\": %u, \"late_frames\": %u, \"worst_frame_ms\": %.0f, \"freeze_ms\": %.0f, \"freeze_no_cpu_ms\": %.0f, \"freeze_page_reads\": %ld, \"wrong\": %d, \"refused\": %d, \"why\": %d",
-               game.level, loaded - start, freed - start, game.read / MIB, (unsigned long long)(got / MIB), (unsigned long long)gpu_mib, slowest * 1000,
+               game.level, loaded - start, freed - start, game.read / MIB, game.read ? 100.0 * 4096 * game.again / game.read : 0.0, (unsigned long long)(got / MIB), (unsigned long long)gpu_mib, slowest * 1000,
                own >> 10, show.frames, show.late, show.worst * 1000, worst_beat * 1000, worst_no_cpu * 1000, worst_reads, wrong, refused - game.refused, why);
         game.refused = refused;
         for (int i = 0; i < 4; i++) {
