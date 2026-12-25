@@ -246,13 +246,22 @@ static void radv_ps5_device_lost_mark(void *ws) { (void)ws; abort(); }
 EXPORT void ps5wl_radv_reap_retired(void);
 #include "radv_retire.inc"
 
-/* The physical extent behind an allocation, for Zink's scanout export: none here, so every screen buffer is exported by its address, as one
- * in several pieces is on the console (Mesa patch 0205). A program finds this only with the layer preloaded. */
+/* The physical extent behind an allocation, for the export of screen images: as on the console when Linux gave the image one piece of memory.
+ * Here a guest's piece is scattered over the VM's memory, so its extent is its address in this process, and bed/sony.c maps that. Whether
+ * Linux really gave one piece is tests/virtgpu_contig_uml_host.py's to find out. A program finds this only with the layer preloaded. */
 EXPORT int ps5wl_radv_memory_direct(VkDeviceMemory memory, uint64_t *physical, uint64_t *size);
 EXPORT int ps5wl_radv_memory_direct(VkDeviceMemory memory, uint64_t *physical, uint64_t *size)
 {
-    (void)memory; (void)physical; (void)size;
-    return -1;
+    int rc = -1;
+    pthread_mutex_lock(&lock);
+    for (size_t i = 0; i < mem_count && rc; i++) {
+        if (mems[i].handle != (uint64_t)(uintptr_t)memory || !mems[i].pointer) continue;
+        *physical = (uint64_t)(uintptr_t)mems[i].pointer;
+        *size = mems[i].imported;
+        rc = 0;
+    }
+    pthread_mutex_unlock(&lock);
+    return rc;
 }
 
 /* The marker behind a submission just made; the caller holds the queue's submit lock, as the driver does around a submission. */

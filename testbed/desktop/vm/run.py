@@ -347,8 +347,20 @@ def controller():
 
 # ---- windows, game, desktop --------------------------------------------------------------------------------------------------
 def way_to_display():
-    """Direct, or composited and why: the compositor's log has a line for every change."""
-    return re.findall(r'scanout path=(\w+) reason=(\S+)', (drive.RUN / 'gpud.log').read_text(errors='replace'))[-1:]
+    """Whether the fullscreen game's pictures go to the display themselves within 15 s, and go on doing so for 3 s: the compositor's log has a line
+    for every change, composited and why. A new image is registered with the display first, so its first frames are composited."""
+    end, since, way = time.monotonic() + 15, None, 'unknown'
+    while time.monotonic() < end:
+        lines = re.findall(r'scanout path=([^\n]*) commit=(\d+)', (drive.RUN / 'gpud.log').read_text(errors='replace'))[-1:]
+        way, commit = lines[0] if lines else ('unknown', None)
+        if way != 'direct':
+            since = None
+        elif not since or since[0] != commit:
+            since = commit, time.monotonic()
+        elif time.monotonic() - since[1] >= 3:
+            return True, 'direct'
+        time.sleep(0.2)
+    return False, f'{way}, or not for 3 s'
 
 
 def windows():
@@ -555,9 +567,7 @@ def main():
             place(True)
             full = game.look(True)
             row('game_window', window['passed'] and full['passed'], {'window': window['said'], 'fullscreen': full['said']})
-            time.sleep(4)
-            way = way_to_display()
-            row('no_copy', bool(way) and way[0][0] == 'direct', f'fullscreen, the way to the display: {" because of ".join(way[0]) if way else "unknown"}')
+            row('no_copy', *way_to_display())
             place(False)
         if 'desktop' in PARTS:
             desktop()

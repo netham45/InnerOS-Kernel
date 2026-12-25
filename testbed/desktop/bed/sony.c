@@ -18,6 +18,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
+#include <sys/ioctl.h>
+#include <sys/memrange.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -142,9 +144,33 @@ static int place(void **address, size_t bytes, int prot, int flags, int fd, off_
     return 0;
 }
 
+/* A guest image in one piece is named by its address in this process (layer/tb_pool_layer.c): the same pages once more, at a place of their own. */
+static int map_guest_again(void **address, size_t bytes, const char *from, size_t align)
+{
+    int rc = place(address, bytes, PROT_NONE, 0, -1, 0, align);
+    const int memory = rc ? -1 : open("/dev/mem", O_RDWR | O_CLOEXEC);
+    for (size_t at = 0, run; !rc && at < bytes; at += run) {
+        uint64_t start = 0;
+        for (run = 0; at + run < bytes; run += 4096) {
+            struct mem_extract page = {.me_vaddr = (uintptr_t)from + at + run};
+            (void)*(volatile const char *)(from + at + run);    /* the kernel knows only pages that were touched */
+            if (ioctl(memory, MEM_EXTRACT_PADDR, &page) || page.me_state != ME_STATE_MAPPED) {
+                fprintf(stderr, "bed: a page of a guest image has no address: %s\n", strerror(errno));
+                abort();
+            }
+            if (!run) start = page.me_paddr;
+            else if (page.me_paddr != start + run) break;
+        }
+        if (mmap((char *)*address + at, run, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, memory, (off_t)start) == MAP_FAILED) rc = ERROR_NO_MEMORY;
+    }
+    if (memory >= 0) close(memory);
+    return rc;
+}
+
 int sceKernelMapDirectMemory(void **address, size_t bytes, int prot, int flags, intptr_t physical, size_t align)
 {
     (void)prot;                                 /* CPU and GPU, read and write: every caller's */
+    if ((uint64_t)physical >= POOL_BYTES) return map_guest_again(address, bytes, (const char *)physical, align);
     pthread_once(&pool_once, pool_open);
     return place(address, bytes, PROT_READ | PROT_WRITE, flags, pool_fd, physical, align);
 }
