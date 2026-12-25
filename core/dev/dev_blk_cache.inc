@@ -266,6 +266,7 @@ blkc_put(const void *owner)
 
 #define BLKC_READ_BLOCKS 24u            /* eight reads of up to three blocks each: as many as a disk's workers have in the host (BLK_READ_MISS_MAX) */
 #define BLKC_AHEAD_BLOCKS 3u            /* BFS starts 2-4 more block reads behind a read that crosses a block or continues the file's last one, O_DIRECT or not */
+#define BLKC_BUSY_BLOCKS 3u             /* this many blocks of reads under way keep the disk busy: from here on what Sony reads ahead for nothing costs other reads */
 #define BLKC_CALL_BLOCKS 8u             /* the most one host read call asks for */
 #define BLKC_WRITE_BLOCKS 24u
 #define BLKC_WRITE_RESERVE 8u           /* blocks each of swap and non-swap writes can always use */

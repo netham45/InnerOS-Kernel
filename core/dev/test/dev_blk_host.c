@@ -3857,6 +3857,7 @@ int main(void)
     t_fx_disk_read_reserve();
     t_fx_write_class_reserve();
     t_fx_read_ahead_once();
+    t_fx_busy_reads_backwards();
     t_fx_calls_cut();
     t_fx_reads_wait_for_busy_file();
     t_fx_fsync_counted();

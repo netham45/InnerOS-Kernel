@@ -245,6 +245,32 @@ static void t_fx_read_ahead_once(void)
     dev_blk_file_test_no_cap = 1;
 }
 
+/* While other reads keep the disk busy, a read over three blocks goes to the host as single blocks, the last one first: Sony then reads nothing ahead of it. */
+static void t_fx_busy_reads_backwards(void)
+{
+    struct drv d;
+    void *p[2];
+
+    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
+    dev_blk_file_test_no_read_cache = 0;
+    const unsigned used = fx_used(&d);
+
+    atomic_store(&g_read_gate_off, 10 * 65536);
+    (void)fx_req(&d, 0, 10 * 128, 3 * 65536, &p[0]);
+    for (long until = now_ms() + 1000; atomic_load(&g_read_calls) < 1 && now_ms() < until;)
+        usleep(500);
+    atomic_store(&g_max_read_len, 0);
+    struct blkreq r = fx_req(&d, 0, 2 * 128 + 80, 118784, &p[1]);     /* the end of block 2, block 3, the start of block 4 */
+    CHECK(drv_wait_used(&d, 0, used + 1, 2000));
+    CHECK_EQ(*r.status, 0);
+    CHECK(is_pat(p[1], 2 * 65536 + 40960, 118784));
+    CHECK_EQ(g_read_calls, 4);
+    CHECK_EQ(g_max_read_len, 65536);
+    atomic_store(&g_read_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, used + 2, 5000));
+    end();
+}
+
 /* No host call asks for more than the budget allows: reads eight blocks, writes four. */
 static void t_fx_calls_cut(void)
 {

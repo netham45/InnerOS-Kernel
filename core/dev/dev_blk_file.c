@@ -1261,19 +1261,16 @@ file_read_run(struct file_ctx *c, const struct dev_blk_req *r, u32 part, u64 lef
     return 1;
 }
 
-/* The guest read path, inside one part file. */
+/* `length` bytes at `offset` of the part into the request from byte `skip` on. */
 static int
-file_read(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 offset, unsigned flags)
+file_read_span(struct file_ctx *c, const struct dev_blk_req *r, u32 part, u64 length, u64 offset, u64 skip, unsigned flags)
 {
     u64 done = 0;
 
-#ifdef LKL_DEV_TEST
-    if (dev_blk_file_test_no_read_cache)
-        return length == 0 ? 0 : file_read_host(c, r, part, length, offset, 0, flags);
-#endif
     while (done < length) {
         u64 n;
-        const int error = file_read_run(c, r, part, length - done, offset + done, done, flags, &n) ? 0 : file_read_host(c, r, part, n, offset + done, done, flags);
+        const int error = file_read_run(c, r, part, length - done, offset + done, skip + done, flags, &n) ? 0 :
+                          file_read_host(c, r, part, n, offset + done, skip + done, flags);
 
         if (error != 0)
             return error;
@@ -1281,6 +1278,34 @@ file_read(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 o
         done += n;
     }
     return 0;
+}
+
+/* The guest read path, inside one part file.  A read over two or three blocks makes Sony read three more, most of them for nothing when the guest's run is short.  While the
+ * disk has enough to do, its blocks are read one by one from the last to the first: Sony takes neither for a sequential read. */
+static int
+file_read(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 offset, unsigned flags)
+{
+#ifdef LKL_DEV_TEST
+    if (dev_blk_file_test_no_read_cache)
+        return length == 0 ? 0 : file_read_host(c, r, part, length, offset, 0, flags);
+#endif
+    if (length != 0) {
+        const u64 first = offset / FILE_BLOCK_BYTES, last = (offset + length - 1) / FILE_BLOCK_BYTES;
+
+        if (last != first && last - first < BLKC_AHEAD_BLOCKS && __atomic_load_n(&gate.blocks, __ATOMIC_RELAXED) >= BLKC_BUSY_BLOCKS) {
+            for (u64 end = offset + length; end != offset;) {
+                const u64 bs = (end - 1) / FILE_BLOCK_BYTES * FILE_BLOCK_BYTES, at = bs > offset ? bs : offset;
+                const int error = file_read_span(c, r, part, end - at, at, at - offset, flags);
+
+                if (error != 0)
+                    return error;
+                flags &= ~FX_FIRST_READ;
+                end = at;
+            }
+            return 0;
+        }
+    }
+    return file_read_span(c, r, part, length, offset, 0, flags);
 }
 
 /* Read a whole block into its cache slot for a partial write.  The end of the file is not an error here: the bytes past it are zeros. */
