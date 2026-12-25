@@ -61,11 +61,18 @@ def main():
             assert n == 1, (name, old)
             put(src / name, text)
     text = (src / 'mm/page_alloc.c').read_text()
-    ours = re.search(r'\n/\* LKL: alloc_contig_range for one movable pageblock.*?\n}\n', (ROOT / 'kernel/mm/page_alloc.c').read_text(), re.S).group(0)
+    # what __GFP_NORETRY means for it
+    for part in (r'\nint __alloc_contig_migrate_range\(.*?\n}\n', r'\nint alloc_contig_range_noprof\(.*?\n}\n'):
+        ours = re.findall(part, (ROOT / 'kernel/mm/page_alloc.c').read_text(), re.S)
+        assert len(ours) == 1, part
+        text, n = re.subn(part, lambda _: ours[0], text, flags=re.S)
+        assert n == 1, part
+    put(src / 'mm/page_alloc.c', text)
+    ours = re.search(r'\n/\*\n \* LKL: alloc_contig_range for one movable pageblock.*?\n}\n', (ROOT / 'kernel/mm/page_alloc.c').read_text(), re.S).group(0)
     after = 'EXPORT_SYMBOL(alloc_contig_range_noprof);\n'
     assert text.count(after) == 1
     if ours not in text:
-        text = re.sub(r'\n/\* LKL: alloc_contig_range for one movable pageblock.*?\n}\n', '', text, flags=re.S)
+        text = re.sub(r'\n/\*(?:\n \*)? LKL: alloc_contig_range for one movable pageblock.*?\n}\n', '', text, flags=re.S)
         put(src / 'mm/page_alloc.c', text.replace(after, after + ours + '\n', 1))
     mem = (src / 'arch/um/kernel/mem.c').read_text()
     if 'virtio_gpu_contig_reserve' not in mem:

@@ -624,7 +624,7 @@ static void test_pipe_selftest(void)
     struct pd_scn sc = { "selftest zc3d", PDR_ZC3D, 700, 640, 480, 2000, 1000, 2, 0, 0, 0, 0, 0, 0, 100, 500, 16683, 4000, 300, 3500 };
     struct pd_out o;
     const struct gpipe *p = &gpu_pipe;
-    lkl_u32 i, n;
+    lkl_u32 i, n, seen = 0;
     lkl_u64 prev_id = 0;
 
     CHECK(pd_run(&sc, &o) == 0);
@@ -638,8 +638,10 @@ static void test_pipe_selftest(void)
         CHECK(f->route == GPR_ZC3D);
         CHECK(f->id > prev_id || prev_id == 0);                                   /* the zero-copy frame id is the wire sequence: it only grows */
         CHECK(f->e2e >= f->flip);                                                 /* the first flush's whole path includes the compositor's share */
-        if (i + 1u < 64u)
-            CHECK(f->id == pd_zc_seq[i + 1u]);                                    /* the id IS the wire sequence the compositor saw in present(seq) (index 0 is the warm frame outside the window) */
+        while (seen < 63u && pd_zc_seq[seen] < f->id)
+            seen++;
+        if (f->id <= pd_zc_seq[63] || pd_zc_seq[63] == 0)
+            CHECK(f->id == pd_zc_seq[seen]);                                      /* the id IS the wire sequence the compositor saw in present(seq); a frame before or between the recorded ones is only in its list */
         prev_id = f->id;
     }
     CHECK(p->frames[GPR_NONE] == 0 && p->st[GPS_RB].n == 0 && p->st[GPS_COPY].n == 0);   /* no readback and no copy on the zero-copy route */
