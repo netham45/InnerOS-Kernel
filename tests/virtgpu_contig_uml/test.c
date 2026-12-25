@@ -4,13 +4,18 @@
  * The movable zone (1.5 GiB, with the CMA areas of a 3840x2160 display at its start) is filled the way a used guest's is: page cache with holes (shmem: it
  * migrates), 2 MiB GPU blocks that never move, long-term pins, and pages somebody holds for a while.
  */
+#include <linux/blkdev.h>
 #include <linux/cma.h>
 #include <linux/delay.h>
 #include <linux/file.h>
 #include <linux/gfp.h>
 #include <linux/init.h>
+#include <linux/kthread.h>
 #include <linux/ktime.h>
+#include <linux/major.h>
 #include <linux/mm.h>
+#include <linux/mman.h>
+#include <linux/mmu_context.h>
 #include <linux/mmzone.h>
 #include <linux/pagemap.h>
 #include <linux/prandom.h>
@@ -114,8 +119,97 @@ static void expire(void)
 	virtio_gpu_contig_fini();
 }
 
+/*
+ * Page cache of a disk's files, by turns: mapped by a program (its code), read again and again, read once.  Every place it lies in is emptied for GPU blocks: what is
+ * in use is still there afterwards, without the disk, and what was read once is gone.  A thread of its own: it has the program's address space.
+ */
+#define FILE_PAGES	(64 * SLOT)
+#define FILE_USE(i)	((i) / 16 % 4)			/* 0 mapped, 1 read again, else read once; a page fault maps its neighbours in 64 KiB too */
+
+static int file_cache_test(void *arg)
+{
+	struct mm_struct *mm = mm_alloc();
+	struct file *disk = bdev_file_open_by_dev(MKDEV(RAMDISK_MAJOR, 0), BLK_OPEN_READ, NULL, NULL);
+	unsigned long at, i, emptied = 0, lost[3] = { }, unmapped = 0;
+	struct address_space *mapping;
+	struct folio *folio;
+
+	CHECK(mm && !IS_ERR(disk), "setup");
+	if (!mm || IS_ERR(disk))
+		goto out;
+	mapping = disk->f_mapping;
+	mapping_set_gfp_mask(mapping, GFP_HIGHUSER_MOVABLE);	/* as a file system's; a disk's own cache is the kernel's */
+	kthread_use_mm(mm);
+	at = vm_mmap(disk, SZ_256M, FILE_PAGES * PAGE_SIZE, PROT_READ, MAP_SHARED | MAP_FIXED, 0);
+	CHECK(at == SZ_256M, "mmap: %ld", (long)at);
+	for (i = 0; i < FILE_PAGES; i++) {
+		folio = read_mapping_folio(mapping, i, NULL);
+		CHECK(!IS_ERR(folio), "read");
+		if (IS_ERR(folio))
+			goto unuse;
+		folio_put(folio);
+	}
+	lru_add_drain_all();
+	for (i = 0; i < FILE_PAGES; i++) {
+		if (FILE_USE(i) == 0) {
+			mmap_read_lock(mm);
+			CHECK(!fixup_user_fault(mm, at + i * PAGE_SIZE, 0, NULL), "fault");
+			mmap_read_unlock(mm);
+		} else if (FILE_USE(i) == 1) {
+			folio = filemap_get_folio(mapping, i);
+			folio_mark_accessed(folio);
+			folio_mark_accessed(folio);
+			folio_put(folio);
+		}
+	}
+	lru_add_drain_all();
+	for (i = 0; i < FILE_PAGES; i++) {
+		unsigned long pfn;
+
+		if (FILE_USE(i) < 2)
+			continue;
+		folio = filemap_get_folio(mapping, i);
+		if (IS_ERR(folio))
+			continue;	/* its place was emptied already */
+		pfn = pageblock_start_pfn(folio_pfn(folio));
+		folio_put(folio);
+		if (page_zone(pfn_to_page(pfn)) != mz || in_area(pfn) || lkl_alloc_pageblock(pfn, VGTT_VACATE_ORDER, GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN))
+			continue;
+		emptied++;
+		for (unsigned long b = 0; b < VGTT_VACATE_BLOCKS; b++)
+			__free_pages(pfn_to_page(pfn + (b << VGTT_VACATE_ORDER)), VGTT_VACATE_ORDER);
+	}
+	for (i = 0; i < FILE_PAGES; i++) {
+		folio = filemap_get_folio(mapping, i);
+		if (IS_ERR(folio)) {
+			lost[min(FILE_USE(i), 2UL)]++;
+			continue;
+		}
+		unmapped += FILE_USE(i) == 0 && !folio_mapped(folio);
+		folio_put(folio);
+	}
+	pr_emerg("%lu places of page cache emptied: dropped %lu of %lu mapped pages, %lu of %lu read again, %lu of %lu read once\n", emptied, lost[0], FILE_PAGES / 4,
+		 lost[1], FILE_PAGES / 4, lost[2], FILE_PAGES / 2);
+	CHECK(emptied >= FILE_PAGES / pageblock_nr_pages / 2, "%lu", emptied);
+	CHECK(!lost[0] && !unmapped, "code in use went back to the disk: %lu, %lu unmapped", lost[0], unmapped);
+	CHECK(!lost[1], "%lu", lost[1]);
+	CHECK(lost[2] > FILE_PAGES / 4, "cache nobody uses was copied instead: %lu", lost[2]);
+	vm_munmap(at, FILE_PAGES * PAGE_SIZE);
+unuse:
+	kthread_unuse_mm(mm);
+	invalidate_mapping_pages(mapping, 0, -1);
+out:
+	if (!IS_ERR(disk))
+		fput(disk);
+	if (mm)
+		mmput(mm);
+	complete(arg);
+	return 0;
+}
+
 static int __init contig_test(void)
 {
+	DECLARE_COMPLETION_ONSTACK(file_cache_done);
 	unsigned long chain[VGTT_CONTIG_CHAIN], next[VGTT_CONTIG_CHAIN], program[VGTT_CONTIG_PROGRAMS + 1], extra, before, i, r, got, asked, stray = 0;
 	struct page *gpu[64], **held;
 	struct folio **pins;
@@ -334,7 +428,12 @@ static int __init contig_test(void)
 		}
 	}
 
-	/* 7. another size drops the ready pieces; everything comes back at the end */
+	/* 7. page cache in use stays in memory when its place is emptied */
+	shmem_truncate_range(file_inode(cache), 0, (loff_t)cache_pages / 2 * PAGE_SIZE - 1);
+	CHECK(!IS_ERR(kthread_run(file_cache_test, &file_cache_done, "file-cache")), "thread");
+	wait_for_completion(&file_cache_done);
+
+	/* 8. another size drops the ready pieces; everything comes back at the end */
 	msleep(1000);	/* the worker is through with what step 5 left it */
 	extra = virtio_gpu_contig_get(VGTT_SCREEN_COMPOSITOR, 5 * SLOT);
 	CHECK(extra && in_area(extra), "a piece of another size");

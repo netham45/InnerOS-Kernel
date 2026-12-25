@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FILES = {'virtgpu_contig.c': 'kernel/drivers/gpu/drm/virtio/virtgpu_contig.c', 'virtgpu_contig.h': 'kernel/drivers/gpu/drm/virtio/virtgpu_contig.h',
          'test.c': 'tests/virtgpu_contig_uml/test.c'}
 CONFIG = ['CONFIG_64BIT=y', 'CONFIG_PRINTK=y', 'CONFIG_TTY=y', 'CONFIG_STDERR_CONSOLE=y', 'CONFIG_NULL_CHAN=y', 'CONFIG_BLOCK=y', 'CONFIG_SHMEM=y', 'CONFIG_TMPFS=y',
-          'CONFIG_COMPACTION=y', 'CONFIG_MIGRATION=y', 'CONFIG_CMA=y', 'CONFIG_CMA_AREAS=16', 'CONFIG_DEBUG_LIST=y', 'CONFIG_DEBUG_VM=y', 'CONFIG_DEBUG_ATOMIC_SLEEP=y', 'CONFIG_DEBUG_KERNEL=y']
+          'CONFIG_BLK_DEV=y', 'CONFIG_BLK_DEV_RAM=y', 'CONFIG_BLK_DEV_RAM_COUNT=1', 'CONFIG_BLK_DEV_RAM_SIZE=262144', 'CONFIG_COMPACTION=y', 'CONFIG_MIGRATION=y', 'CONFIG_CMA=y', 'CONFIG_CMA_AREAS=16', 'CONFIG_DEBUG_LIST=y', 'CONFIG_DEBUG_VM=y', 'CONFIG_DEBUG_ATOMIC_SLEEP=y', 'CONFIG_DEBUG_KERNEL=y']
 
 
 def put(path, text):
@@ -68,6 +68,13 @@ def main():
         text, n = re.subn(part, lambda _: ours[0], text, flags=re.S)
         assert n == 1, part
     put(src / 'mm/page_alloc.c', text)
+    # what it drops and what it copies
+    part = r'\n(?:/\*\n \* LKL: page cache in use stays(?:(?!\*/).)*\*/\n)?unsigned int reclaim_clean_pages_from_list\(.*?\n}\n'
+    ours = re.findall(part, (ROOT / 'kernel/mm/vmscan.c').read_text(), re.S)
+    assert len(ours) == 1, part
+    vmscan, n = re.subn(part, lambda _: ours[0], (src / 'mm/vmscan.c').read_text(), flags=re.S)
+    assert n == 1, part
+    put(src / 'mm/vmscan.c', vmscan)
     ours = re.search(r'\n/\*\n \* LKL: alloc_contig_range for one movable pageblock.*?\n}\n', (ROOT / 'kernel/mm/page_alloc.c').read_text(), re.S).group(0)
     after = 'EXPORT_SYMBOL(alloc_contig_range_noprof);\n'
     assert text.count(after) == 1
