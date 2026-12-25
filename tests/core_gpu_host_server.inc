@@ -44,6 +44,7 @@ struct srv_conn {
     u32 capset_id, last_submit_status;
     u64 pending_bytes;                           /* its chunked runs request in progress */
     u32 pending_have;
+    u32 tickets[64], ntickets;                   /* the ids of blobs to come it was given (0x12A) */
     int transfer_status_enabled;                 /* GET_PARAM(0x10A6): raw status precedes every GET/PUT result */
     int renderer_in_error;                       /* vrend marks its own GL context sticky on decode error */
     pthread_t th;
@@ -477,6 +478,9 @@ static void *srv_conn_main(void *arg)
                     } else if (p[0] == 0x10A8 && __atomic_load_n(&S.retire_lists, __ATOMIC_RELAXED)) {
                         r[0] = 1;
                         r[1] = VT_RETIRE_LIST_MAX;
+                    } else if (p[0] == 0x10AA && __atomic_load_n(&G.tickets, __ATOMIC_RELAXED)) {
+                        r[0] = 1;
+                        r[1] = 64;
                     } else if (p[0] == 0x10A9 && __atomic_load_n(&S.retire_lost, __ATOMIC_RELAXED)) {
                         r[0] = 1;
                         r[1] = 1;

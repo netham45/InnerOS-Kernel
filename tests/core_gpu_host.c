@@ -395,6 +395,9 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "guest_teardown_late") == 0) RUN(test_guest_teardown_late);
     if (only == NULL || strcmp(only, "venus_order_model") == 0) RUN(test_venus_order_model);
     if (only == NULL || strcmp(only, "guest_ctx_closing") == 0) RUN(test_guest_ctx_closing);
+    if (only == NULL || strcmp(only, "blob_tickets_order") == 0) RUN(test_blob_tickets_order);
+    if (only == NULL || strcmp(only, "blob_tickets_refused") == 0) RUN(test_blob_tickets_refused);
+    if (only == NULL || strcmp(only, "blob_tickets_time") == 0) RUN(test_blob_tickets_time);
     if (only == NULL || strcmp(only, "guest_free_idle_ring") == 0) RUN(test_guest_free_idle_ring);
     if (only == NULL || strcmp(only, "guest_unref_beside_create") == 0) RUN(test_guest_unref_beside_create);
     if (only == NULL || strcmp(only, "guest_blob_proof_burst") == 0) RUN(test_guest_blob_proof_burst);

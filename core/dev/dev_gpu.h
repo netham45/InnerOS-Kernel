@@ -4,7 +4,7 @@
  * Plan: docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 3.6, 3.7, 3.9, 3.14, 3.16, 3.17.
  *
  * IDENTITY.  A modern virtio-PCI function 1af4:1050 (virtio device id 16, subsystem 1af4:1100, class 0x0380) on the dev_vpci.c transport, so libdrm reports
- * DRM_BUS_PCI (the kernel command line carries " lkl_pci=gpu"; blk/net/snd stay on virtio-mmio); queues controlq (0) and cursorq (1), 256 entries each; features VERSION_1 | EVENT_IDX (transport)
+ * DRM_BUS_PCI (the kernel command line carries " lkl_pci=gpu"; blk/net/snd stay on virtio-mmio); queues controlq (0) and cursorq (1), 1024 entries each; features VERSION_1 | EVENT_IDX (transport)
  * | VIRGL (0) | RESOURCE_BLOB (3) | CONTEXT_INIT (4); config space {events_read, events_clear, num_scanouts = 0 (default) or 1, num_capsets = 1 by default or 3 with opt-in virgl and both server capsets}. No EDID, no resource UUIDs, no
  * indirect descriptors.  The transport hands over request chains of ANY length up to the queue size (dev->bufs_lazy), parsed here with scatter/gather over the
  * device-readable then device-writable descriptors; a response is written into the writable descriptors and the used length is the bytes written.
@@ -251,7 +251,8 @@ u64 dev_virtio_pf_job(const struct dev_vreq *req, u64 *vq_key, u64 *metadata_win
 #define VGPU_BLOB_FLAG_MAPPABLE      1u
 #define VGPU_BLOB_FLAG_SHAREABLE     2u
 #define VGPU_BLOB_FLAG_CROSS_DEVICE  4u
-#define VGPU_BLOB_FLAG_LKL_REPORT_ID 0x80000000u  /* LKL private (patch L3): the reply carries the server's resource id in the two words after the header */
+#define VGPU_BLOB_FLAG_LKL_REPORT_ID 0x80000000u  /* LKL private (patch L3): the reply carries the server's resource id in the word after the header, a guest-page blob's also {tickets, first, units} */
+#define VGPU_BLOB_FLAG_LKL_TICKET    0x40000000u  /* LKL private: hdr.fence_id (no VGPU_FLAG_FENCE) is the ticket this guest-page blob is made with: its id at the server */
 #define VGPU_MAP_CACHE_CACHED        1u
 #define VGPU_MAX_SCANOUTS            16
 #define VGPU_FMT_B8G8R8A8_UNORM      1u
@@ -376,7 +377,7 @@ _Static_assert(sizeof(struct vgpu_hdr) == 24 && sizeof(struct vgpu_ctx_create) =
 #define VT_RUNS_CHUNK             128u
 #define GPU_LAYOUT_CACHE          64u    /* entries of the transfer-layout cache (direct mapped) */
 #define GPU_RETIRE_RETRY_MS 8u
-/* Retirements that can never be proved (the importing context is quarantined or lost) must not pin a control-queue slot for ever: the guest's 256-descriptor control queue holds 128 two-descriptor commands, so every unanswered
+/* Retirements that can never be proved (the importing context is quarantined or lost) must not pin a control-queue slot for ever: the guest's 1024-descriptor control queue holds 512 two-descriptor commands, so every unanswered
  * retirement is one of them.  At most GPU_RETIRE_HELD_MAX stay unanswered; the rest are answered and their host objects stay pinned in an orphan (GPU_RETIRE_ORPHAN_MAX of them, asked again every GPU_RETIRE_ORPHAN_RETRY_MS). */
 #define GPU_RETIRE_HELD_MAX 32u
 #define GPU_RETIRE_ORPHAN_MAX 1024u
@@ -431,6 +432,11 @@ enum { VT_PROOF_DONE = 0, VT_PROOF_PENDING, VT_PROOF_REFUSED };
 #define VT_CMD_SIZE_3D            0x121u  /* the 11 words of RESOURCE_CREATE_GLOBAL with id 0 -> [errno, bytes lo, hi, alignment] */
 #define VT_CMD_CREATE_GLOBAL_STORAGE 0x122u /* the 11 words of RESOURCE_CREATE_GLOBAL, total runs, start, n, runs -> [errno] per chunk */
 #define VT_CMD_RESOURCE_CREATE_BLOB_PAGES 0x123u /* on the context's connection: [type, flags, size lo, hi, blob_id lo, hi, total runs, start, n, runs] -> [errno] per chunk, the last [errno, res id] */
+/* Optional (GET_PARAM(0x10AA) = [1, 64]): the same request with a seventh head word, a ticket or 0; the last answer is then [errno, res id, n, first, units].  A ticket is the resource id of one blob to come
+ * on this connection, and the server keeps room for it: n new ones from `first` on, for blobs of units * 64 KiB more in all.  The guest's program does not wait for the answer of a create with a ticket. */
+#define VT_PARAM_BLOB_TICKETS     0x10AAu
+#define VT_CMD_RESOURCE_CREATE_BLOB_TICKET 0x12Au
+#define VT_BLOB_TICKETS_MAX       64u
 #define VT_CMD_POOL_GIVE          0x124u  /* [index, total runs, start, n, runs] -> [errno] per chunk */
 #define VT_CMD_POOL_TAKE          0x125u  /* [index] -> [errno] (EBUSY: still in use) */
 #define VT_CMD_POOL_SUBSCRIBE     0x126u  /* a connection of its own: [wanted chunks] now, then one unsolicited [wanted] reply per change */
@@ -588,8 +594,8 @@ int  vt_import_start(struct gpu_dev *g, struct vt_conn *c, u32 res_id, u64 size,
 /* Guest memory (docs/PS5_GPU_GUEST_MEMORY.md); `runs` are wire runs (gpu_guest_runs).  A nonzero return means the connection broke; *status = the server's errno. */
 int  vt_probe_guest_gpu(struct gpu_dev *g, struct vt_conn *c);              /* GET_PARAM(VT_PARAM_GUEST_GPU): 0 only for [1, 1], else GB_EPROTO (or the wire error) */
 int  vt_set_limits(struct gpu_dev *g, struct vt_conn *c, u64 heap, u64 gl_vram, u32 *status);
-/* One chunk of a runs request (runs [start, start + VT_RUNS_CHUNK) of n after the nhead head words): sent at once, its answer then awaited with vt_fixed_step (status = its errno; with final_words 2 the
- * final chunk's second word, RESOURCE_CREATE_BLOB_PAGES' resource id, in c->fixed.rx[3]).  Returns the first run of the next chunk through *next (n after the final one). */
+/* One chunk of a runs request (runs [start, start + VT_RUNS_CHUNK) of n after the nhead head words): sent at once, its answer then awaited with vt_fixed_step (status = its errno; the final chunk answers
+ * final_words words: RESOURCE_CREATE_BLOB_PAGES' resource id, and a ticket create's new tickets, in c->fixed.rx[3..]).  Returns the first run of the next chunk through *next (n after the final one). */
 int  vt_runs_chunk_start(struct gpu_dev *g, struct vt_conn *c, u32 cmd, const u32 *head, u32 nhead, const struct vgpu_mem_entry *runs, u32 n, u32 start, u32 *next, u32 final_words);
 /* SIZE_3D as a fixed transaction: its answer [errno, bytes lo, bytes hi, alignment] then in c->fixed.rx[2..5] (vt_fixed_step). */
 int  vt_size_3d_start(struct gpu_dev *g, struct vt_conn *c, const struct vgpu_res_create_3d *cmd);
@@ -625,6 +631,7 @@ int  vt_probe_retirement(struct gpu_dev *g, struct vt_conn *c);
 struct gpu_retire_list;
 int  vt_probe_retire_list(struct gpu_dev *g, struct vt_conn *c, int *ok);
 int  vt_probe_retire_lost(struct gpu_dev *g, struct vt_conn *c, int *ok);
+int  vt_probe_blob_tickets(struct gpu_dev *g, struct vt_conn *c, int *ok);
 int  vt_retire_list_start(struct gpu_dev *g, struct vt_conn *c, u32 kind, const struct gpu_retire_list *d);
 int  vt_pages_list(struct gpu_dev *g, struct vt_conn *c, u32 kind, u32 frame, const u32 *ids, u32 n, u64 *done, u64 *refused);   /* the same as vt_pages_proof for up to VT_RETIRE_LIST_MAX ids */
 int  vt_retire_start(struct gpu_dev *g, struct vt_conn *c, u32 kind, u32 id, u64 nonce, u64 deadline_ms);
@@ -633,7 +640,7 @@ int  vt_fixed_step(struct gpu_dev *g, struct vt_conn *c, int block, u32 *status)
 void vt_fd_close(struct gpu_dev *g, int fd);                                /* kern_close on the worker thread */
 
 /* ---- device state ------------------------------------------------------------------------------------------------------------------------------- */
-#define GPU_QUEUE_NUM    256u
+#define GPU_QUEUE_NUM    1024u      /* a program that loads has up to 64 buffers on their way (tickets), 8 descriptors each with their attach and notify: that leaves half to the others */
 #define GPU_CTX_TABLE    128u       /* LIVE + LOST contexts together; failed creates retain their ids until DESTROY */
 #define GPU_RING_MAX     64u        /* ps5wl serves 64 timelines; a server's MAX_TIMELINE_COUNT is clamped to this */
 #define GPU_RES_MAX      32768u     /* live resources (blobs + 2D): every VkDeviceMemory a Venus client makes is one blob (a D3D12 title through vkd3d-proton makes thousands) */
@@ -941,8 +948,10 @@ struct gpu_ctx {
         struct vgpu_mem_entry *ents, *runs;
         u32 nents, nruns, next;     /* next = the first run of the chunk whose answer is awaited */
         u64 gbytes;
-        u32 head[6];                /* the request's head words (type, flags, size, blob id) */
+        u32 head[7];                /* the request's head words (type, flags, size, blob id, and with nhead 7 the ticket) */
+        u32 nhead;
     } blob;
+    u32 tickets;                    /* blobs the guest may still make without waiting for the answer: each has a slot of g->res (res_promised) */
     u32 *unref_ids;                 /* server ids of its guest-page blobs the guest unreffed while this connection owed a reply: their RESOURCE_UNREF goes out once it is free (ctx_unref_flush; 0 = CONTEXT_CLOSING) */
     u32 nunref, unref_cap;
     struct gpu_job *attach_job;      /* outstanding RESOURCE_ATTACH_GLOBAL reply */
@@ -954,6 +963,7 @@ struct gpu_ctx {
 #if LKL_TARGET_GPU_CTX_TRACE
     u32 trace_stream_invalid;
 #endif
+    u8 dq_rest;                     /* a Venus context's queue still holds what comes behind the blob create that is about to run (ctx_replay) */
     u8 renders;                     /* it sent a command stream: its attaches of dumb resources get the renderer texture at once */
     u8 wants2d;                     /* before that: dumb resources are attached whose texture is not made yet (gpu_res.wants) */
     u8 lose_later;                  /* GL_* + 1: a loss that arrived while another thread held the connection; applied once it let go */
@@ -1231,6 +1241,7 @@ struct gpu_dev {
     struct gpu_retire_lane anchor_retire;
     int retire_lists;               /* the server takes RETIRE_LIST */
     int retire_lost;                /* ... and answers LOST */
+    int blob_tickets;               /* the server gives tickets for guest-page blobs */
     u64 retire_list_ctx[GPU_CTX_TABLE / 64u];   /* the contexts whose list has entries */
     struct gpu_retire_list *anchor_rlist;
     struct { u64 handle; u32 slot, gen; } scanout_releases[2u * GPU_ZC_CACHE]; /* sent by the worker loop when the owning wire is idle */
@@ -1240,6 +1251,8 @@ struct gpu_dev {
     /* worker-only state from here on */
     u32 parked_lifetimes;           /* lifetime barriers currently in context FIFOs */
     u32 parked_binds;               /* SET_SCANOUT_BLOBs in them (scanout_blob_dependency) */
+    u32 parked_creates;             /* RESOURCE_CREATE_BLOBs in them (parked_create_dependency) */
+    u32 dq_rests;                   /* contexts with dq_rest */
     u32 pending_attaches;           /* worker-owned count of outstanding attach replies */
     u32 pending_blobs;              /* skip resource-order scans when no blob replies are pending */
     u32 pending_sync_waits;         /* outstanding doorbell-descriptor replies */
@@ -1316,7 +1329,7 @@ struct gpu_dev {
     int virgl_runs;                 /* the anchor's server takes guest RAM runs in place (GET_PARAM GUEST_RAM_RUNS) */
     u64 virgl_mirror_fallbacks;     /* virgl-only 2D ATTACH without a usable server mirror */
     u32 *res_free;                  /* [GPU_RES_MAX]: stack of free resource indices */
-    u32 res_nfree;
+    u32 res_nfree, res_promised;    /* free ones; as many of them are kept for blobs the guest announced (gpu_ctx.tickets) */
     u32 trace_wlines, trace_xlines; /* K3: window-class and exempt-class (ctx LOST / destroy / refuse) line budgets; trace_lines is the general class */
     u64 why_win_ms;                 /* the context-loss / refused-submit log budget: 8 lines per 10 s window, the rest counted into why_supp and printed with the next line */
     u32 why_win_n, why_supp;

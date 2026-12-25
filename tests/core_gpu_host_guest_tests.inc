@@ -534,7 +534,7 @@ static void test_venus_order_model(void)
         const struct srv_log *L = &S.log[l];
         u32 m = 0;
 
-        if (L->cmd == 0x123 && L->w[7] + L->w[8] == L->w[6])
+        if ((L->cmd == 0x123 && L->w[7] + L->w[8] == L->w[6]) || (L->cmd == 0x12A && L->w[8] + L->w[9] == L->w[7]))
             m = L->w[4];
         else if (L->cmd == 24)
             for (i = 0; i < L->len && m == 0; i++)
@@ -1195,4 +1195,255 @@ static void test_guest_teardown_late(void)
     pthread_join(th, NULL);
     CHECK(now_ns() - t0 >= 500ll * 1000000 && G.releases >= 2 && guest_bytes() == 0 && srv_mapped() == 0);   /* asked again until the server proved it */
     check_baseline("guest-teardown-late");
+}
+
+/* ---- tickets: blobs whose program does not wait for the answer (kernel/drivers/gpu/drm/virtio/virtgpu_tickets.c) ---- */
+struct tk { u32 ids[64], n, units; };
+
+static struct vreq tk_create(u32 ctx, u32 res, u32 flags, u32 blob_id, const struct ment *e, u32 ticket)
+{
+    struct { struct vh h; u32 res, mem, flags, nr; u64 blob_id, size; } c;
+
+    mkh(&c.h, VC_BLOB, 0, ticket, ctx, 0);
+    c.res = res; c.mem = 2; c.flags = flags | 0x80000000u | (ticket != 0 ? 0x40000000u : 0); c.nr = 1; c.blob_id = blob_id; c.size = e->len;
+    return vg_post(&c, sizeof(c), e, sizeof(*e), 40);
+}
+
+/* The answer of a create: {server id, n, first, units}; its new tickets go to t.  The id, 0 = refused. */
+static u32 tk_answer(struct tk *t, const struct vreq *r)
+{
+    u32 a[4];
+
+    if (resp_type(r) != VR_OK)
+        return 0;
+    memcpy(a, r->resp + sizeof(struct vh), sizeof(a));
+    CHECK(t->n + a[1] <= 64);
+    for (u32 i = 0; i < a[1] && t->n < 64; i++)
+        t->ids[t->n++] = a[2] + i;
+    t->units += a[3];
+    return a[0];
+}
+
+static u32 tk_take(struct tk *t, u32 units)
+{
+    if (t->n == 0 || t->units < units)
+        return 0;
+    t->units -= units;
+    return t->ids[--t->n];
+}
+
+static void tk_up(struct gcfg *gc)
+{
+    g_srv_tickets = 1;
+    virgl_up(gc);
+    g_srv_tickets = 0;
+    __atomic_store_n(&gpu_staging, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.import_support, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(gc) == 0);
+    CHECK(c_ctx_create(1, 4) == VR_OK);
+}
+
+/* A program sends eight buffers, each with the stream that follows it, without an answer to any of them, and a desktop program uses the last one at once.  The server gets every stream after the buffer
+ * before it and before the next one, and the desktop program's attach after the buffer was made, its frame after that.  Others are served meanwhile.  Then the order model with such a server. */
+static void test_blob_tickets_order(void)
+{
+    enum { N = 8 };
+    struct gcfg gc = GC_DEFAULT;
+    struct tk t = { .n = 0 };
+    struct vreq c[N], a[N], s[N], ga, gs_;
+    struct ment e = { .len = 65536 };
+    static u32 gl[14];
+    u32 ids[N + 1], id[N], srv, n = 0, used, stage = 0, made = 0, imported = 0, drawn = 0;
+    int glconn = -1;
+    long long t0;
+    u8 *buf;
+
+    tk_up(&gc);
+    CHECK(c_ctx_create(31, 2) == VR_OK);
+    CHECK(virgl_create(90, SF_XRGB, 16, 8) == VR_OK && virgl_attach_runs_n(90, ram_alloc(4096, 4096), 1, 16 * 8 * 4) == VR_OK && c_res(VC_ATTACH, 31, 90) == VR_OK);
+    virgl_stream_cmd(gl, 90, 0, 0, 16, 8, 16 * 4, 0, 1);
+    buf = ram_alloc((N + 1) * 65536, GUEST_UNIT);
+    e.addr = (u64)(unsigned long)buf;
+    c[0] = tk_create(1, 200, 0, 0x5c0000ff, &e, 0);
+    CHECK(vg_wait(&c[0], &used, 8000) == 0 && tk_answer(&t, &c[0]) != 0 && t.n == 64 && t.units == 4096);
+
+    GSET(pages_delay_ms, 40);
+    for (u32 k = 0; k < N; k++) {
+        const u32 w = 0x5d000000u | k;
+
+        e.addr += 65536;
+        id[k] = tk_take(&t, 1);
+        c[k] = tk_create(1, 201 + k, 2 /* SHAREABLE */, 0x5c000000u | k, &e, id[k]);
+        a[k] = c_res_post(VC_ATTACH, 1, 201 + k);
+        s[k] = c_submit_post(1, 0, 0, 0, &w, 4, 4, 1);
+    }
+    ga = c_res_post(VC_ATTACH, 31, 200 + N);
+    gs_ = c_submit_post(31, 0, 0, 0, gl, sizeof(gl), sizeof(gl), 1);
+    t0 = now_ns();
+    CHECK(c_ctx_create(5, 4) == VR_OK && now_ns() - t0 < 160000000ll && !vq_done(0, c[N - 1].head));
+    for (u32 k = 0; k < N; k++) {
+        CHECK(model_answer(&c[k]) == VR_OK && (srv = tk_answer(&t, &c[k])) == id[k]);
+        CHECK(model_answer(&a[k]) == VR_OK && model_answer(&s[k]) == VR_OK);
+    }
+    CHECK(model_answer(&ga) == VR_OK && model_answer(&gs_) == VR_OK && t.n == 64 && t.units == 4096);
+    CHECK(gs().ctx_lost == 0 && guest_bytes() == (N + 1) * 65536 && srv_mapped() == (N + 1) * 65536);
+    pthread_mutex_lock(&S.mu);
+    for (int l = 0; l < S.nlog; l++) {
+        const struct srv_log *L = &S.log[l];
+
+        if (L->cmd == 0x12A && L->w[4] >> 8 == 0x5c0000u && (L->w[4] & 0xffu) < N) {
+            CHECK(L->w[4] == (0x5c000000u | stage / 2) && stage % 2 == 0 && L->w[6] == id[stage / 2]);
+            stage++;
+            made += L->w[4] == (0x5c000000u | (N - 1));
+        } else if (L->cmd == 0x100) {
+            CHECK(made == 1 && L->w[0] == id[N - 1]);
+            imported++;
+            glconn = L->conn;
+        } else if (L->cmd == 24 && L->conn == glconn) {
+            drawn++;
+        } else if (L->cmd == 24) {
+            for (u32 i = 0; i < L->len; i++)
+                if (L->w[i] >> 24 == 0x5du) {
+                    CHECK((L->w[i] & 0xffu) == stage / 2 && stage % 2 == 1);
+                    stage++;
+                }
+        }
+    }
+    pthread_mutex_unlock(&S.mu);
+    CHECK(stage == 2 * N && imported == 1 && drawn == 1);
+    GSET(pages_delay_ms, 0);
+    CHECK(c_res(VC_DETACH, 31, 200 + N) == VR_OK);
+    for (u32 k = 0; k <= N; k++)
+        CHECK(c_res(VC_UNREF, 0, 200 + k) == VR_OK);
+    proofs_wait(ids, &n, N + 1, 3000);
+    CHECK(n == N + 1 && guest_bytes() == 0 && srv_mapped() == 0);
+    CHECK(c_ctx_destroy(1) == VR_OK && c_ctx_destroy(5) == VR_OK && c_ctx_destroy(31) == VR_OK);
+    gpu_down();
+    check_baseline("blob-tickets-order");
+
+    g_srv_tickets = 1;
+    test_venus_order_model();
+    g_srv_tickets = 0;
+}
+
+/* A refusal: without a ticket it is that create's answer and the program goes on; with one the program may use the buffer already, so its context ends, and what it sent behind it fails without reaching the
+ * server.  Pages the server did not map are the guest's in every case.  A ticket nobody gave is refused. */
+static void test_blob_tickets_refused(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    struct tk t = { .n = 0 };
+    struct vreq q[4];
+    struct ment e = { .len = 65536 };
+    const u32 w = 0x5d000001u;
+    u32 used;
+    u8 *buf;
+
+    tk_up(&gc);
+    buf = ram_alloc(4 * 65536, GUEST_UNIT);
+    e.addr = (u64)(unsigned long)buf;
+    GSET(create_status, ENOMEM);
+    q[0] = tk_create(1, 300, 0, 9, &e, 0);
+    CHECK(vg_wait(&q[0], &used, 8000) == 0 && resp_type(&q[0]) == VR_OOM && gs().ctx_lost == 0 && guest_bytes() == 0);
+    q[0] = tk_create(1, 301, 0, 9, &e, 0);
+    CHECK(vg_wait(&q[0], &used, 8000) == 0 && tk_answer(&t, &q[0]) != 0 && t.n == 64);
+    GSET(pages_delay_ms, 50);
+    GSET(create_status, ENOMEM);
+    e.addr += 65536;
+    q[0] = tk_create(1, 302, 0, 0x5c0002, &e, tk_take(&t, 1));
+    e.addr += 65536;
+    q[1] = tk_create(1, 303, 0, 0x5c0003, &e, tk_take(&t, 1));
+    q[2] = c_submit_post(1, 0, 0, 0, &w, 4, 4, 1);
+    CHECK(model_answer(&q[0]) == VR_OOM && model_answer(&q[1]) == VR_BAD_CTX && model_answer(&q[2]) != VR_OK);
+    GSET(pages_delay_ms, 0);
+    CHECK(gs().ctx_lost == 1 && guest_bytes() == 65536 && srv_count(-1, 0x12A) == 3);
+    q[0] = tk_create(1, 304, 0, 9, &e, 0);
+    CHECK(vg_wait(&q[0], &used, 8000) == 0 && resp_type(&q[0]) == VR_BAD_CTX);
+    CHECK(c_ctx_destroy(1) == VR_OK && c_ctx_create(2, 4) == VR_OK);
+    q[0] = tk_create(2, 305, 0, 9, &e, 0x80001234u);
+    CHECK(vg_wait(&q[0], &used, 8000) == 0 && resp_type(&q[0]) == VR_BAD_PARAM && guest_bytes() == 65536);
+    CHECK(c_ctx_destroy(2) == VR_OK);
+    gpu_down();
+    CHECK(guest_bytes() == 0);
+    check_baseline("blob-tickets-refused");
+}
+
+static int tk_answered(const struct vreq *r)
+{
+    vq_reap(0);
+    return g_vq[0].turn[r->head] != r->turn;
+}
+
+/* A level of a game: 4,400 buffers, each followed by its attach and a stream, `work_us` of the program's own work between two of them, at a server that takes 150 us or more for each.  The time the program
+ * spends per create, in us: with `ahead` as virtgpu_tickets.c does it, else waiting for each answer.  *worst: the longest. */
+static double tk_level(int ahead, int work_us, double *worst)
+{
+    enum { N = 4400, WIN = 64 };
+    static struct { struct vreq create, attach, stream; } slot[WIN];
+    static u32 ids[N + 64];
+    struct gcfg gc = GC_DEFAULT;
+    struct tk t = { .n = 0 };
+    struct ment e = { .len = 65536 };
+    const u32 w = 0x5d000000u;
+    long long total = 0, most = 0;
+    u32 n = 0, seen = 0, bad = 0;                        /* seen: the creates whose answers were read */
+
+    tk_up(&gc);
+    e.addr = (u64)(unsigned long)ram_alloc(65536, GUEST_UNIT);
+    GSET(pages_delay_us, 150);
+    for (u32 i = 0; i < N + WIN; i++) {
+        const u32 k = i % WIN;
+        u32 ticket = 0;
+        long long t0, dt;
+
+        if (i >= WIN) {                                  /* the buffer of WIN creates ago is freed */
+            for (; seen <= i - WIN; seen++)
+                bad += model_answer(&slot[seen % WIN].create) != VR_OK || tk_answer(&t, &slot[seen % WIN].create) == 0;
+            bad += model_answer(&slot[k].attach) != VR_OK || model_answer(&slot[k].stream) != VR_OK || c_res(VC_UNREF, 0, 1000 + i - WIN) != VR_OK;
+        }
+        if (i >= N)
+            continue;
+        t0 = now_ns();
+        while (ahead) {
+            for (; seen < i && tk_answered(&slot[seen % WIN].create); seen++)
+                bad += tk_answer(&t, &slot[seen % WIN].create) == 0;
+            if ((ticket = tk_take(&t, 1)) != 0 || seen == i)
+                break;                                   /* (no ticket and no answer to come: this one waits) */
+            sched_yield();
+        }
+        slot[k].create = tk_create(1, 1000 + i, 0, 9, &e, ticket);
+        if (ticket == 0) {
+            while (!tk_answered(&slot[k].create))
+                sched_yield();
+            bad += tk_answer(&t, &slot[k].create) == 0;
+            seen = i + 1;
+            if (!ahead)
+                t.n = 0;
+        }
+        dt = now_ns() - t0;
+        total += dt;
+        most = dt > most ? dt : most;
+        slot[k].attach = c_res_post(VC_ATTACH, 1, 1000 + i);
+        slot[k].stream = c_submit_post(1, 0, 0, 0, &w, 4, 4, 1);
+        for (t0 = now_ns() + work_us * 1000ll; now_ns() < t0;)
+            sched_yield();
+    }
+    CHECK(bad == 0 && gs().ctx_lost == 0);
+    proofs_wait(ids, &n, N, 5000);
+    CHECK(n == N && guest_bytes() == 0 && srv_mapped() == 0);
+    CHECK(c_ctx_destroy(1) == VR_OK);
+    gpu_down();
+    check_baseline("blob-tickets-time");
+    *worst = (double)most / 1000.0;
+    return (double)total / N / 1000.0;
+}
+
+static void test_blob_tickets_time(void)
+{
+    double w0, w1, w2, w3;
+    const double wait = tk_level(0, 400, &w0), ahead = tk_level(1, 400, &w1), burst0 = tk_level(0, 0, &w2), burst1 = tk_level(1, 0, &w3);
+
+    fprintf(stderr, "4400 creates, us per create (longest): waiting for the answer %.1f (%.0f), with tickets %.1f (%.0f); without work between them %.1f (%.0f) and %.1f (%.0f)\n",
+            wait, w0, ahead, w1, burst0, w2, burst1, w3);
+    CHECK(ahead * 4 < wait);
 }

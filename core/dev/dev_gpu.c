@@ -1759,6 +1759,7 @@ static void vs_pending_set(struct gpu_dev *g, struct gpu_ctx *c);
 static void blob_pages_end(struct gpu_ctx *c, int uncertain);
 static void vs_pending_clear(struct gpu_dev *g, struct gpu_ctx *c);
 static void ctx_replay_deferred(struct gpu_dev *g, struct gpu_ctx *c);
+static void ctx_replay_all(struct gpu_dev *g, struct gpu_ctx *c);
 static int lifetime_job(const struct gpu_job *j);
 static struct gpu_res *res_find(struct gpu_dev *g, u32 id);
 static void virgl_attach_finish(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c, struct gpu_res *r, int e, u32 status);
@@ -1811,7 +1812,7 @@ ctx_busy(const struct gpu_ctx *c)
 static u32
 gpu_vs_busy(struct gpu_dev *g)
 {
-    return __atomic_load_n(&g->vs_pending, __ATOMIC_ACQUIRE) | g->vs_held | g->vs_staged | (g->holds != NULL);
+    return __atomic_load_n(&g->vs_pending, __ATOMIC_ACQUIRE) | g->vs_held | g->vs_staged | g->dq_rests | (g->holds != NULL);
 }
 
 /* The context's queue counts for the jobs that come later: it is busy, or jobs wait in the queue.  (A context that is not busy with jobs in its queue is between two steps of the transaction they wait for,
@@ -1837,6 +1838,8 @@ ctx_release(struct gpu_dev *g, struct gpu_ctx *c)
     dev_free(c->unref_ids);                     /* the server drops the connection's resources with it */
     c->unref_ids = NULL;
     c->nunref = c->unref_cap = 0;
+    g->res_promised -= c->tickets;              /* what it announced fails from now on */
+    c->tickets = 0;
     if (c->vs.hold_res != 0) {                  /* held for CPU backing: no longer */
         c->vs.hold_res = 0;
         g->vs_held--;
@@ -1906,11 +1909,14 @@ ctx_release(struct gpu_dev *g, struct gpu_ctx *c)
                 c->dq_head = dj->next;
                 g->parked_lifetimes -= lifetime_job(dj);
                 g->parked_binds -= dj->hdr.type == VGPU_CMD_SET_SCANOUT_BLOB;
+                g->parked_creates -= dj->hdr.type == VGPU_CMD_RESOURCE_CREATE_BLOB;
                 job_put(g, dj);
             }
             c->dq_tail = NULL;
+            g->dq_rests -= c->dq_rest;
+            c->dq_rest = 0;
         } else {
-            ctx_replay_deferred(g, c);
+            ctx_replay_all(g, c);
         }
     }
     for (i = 0; c->rings != NULL && i < c->max_rings; i++) {
@@ -2199,6 +2205,13 @@ capset_fetch(struct gpu_dev *g, int refresh)
 #define c (*cp)
     if (e == 0)
         e = vt_probe_guest_gpu(g, &c);             /* no server without guest memory */
+    if (e == 0 && refresh) {                       /* a Vulkan server's ability: virgl or not */
+        int tickets;
+
+        e = vt_probe_blob_tickets(g, &c, &tickets);
+        if (e == 0)
+            g->blob_tickets = tickets;
+    }
     if (e == 0) {
         e = vt_get_capset_id(g, &c, GPU_CAPSET_ID, buf, sizeof(buf), &len);
         if (e == GB_ENOENT)
@@ -2751,19 +2764,58 @@ replay_jobs(struct gpu_dev *g, struct gpu_job *h, struct gpu_job *t)
     gpu_kick(g);
 }
 
+/* The jobs parked behind c run again.  With `split`, a Venus context's own jobs only up to its next blob create, which takes the connection again: a program that loads has dozens of creates in the queue, and each
+ * answer would otherwise take all of them out and park them again.  The rest stays (dq_rest) until that create is answered, or did not get as far as the server (handle_job). */
 static void
-ctx_replay_deferred(struct gpu_dev *g, struct gpu_ctx *c)
+ctx_replay(struct gpu_dev *g, struct gpu_ctx *c, int split)
 {
-    struct gpu_job *h = c->dq_head, *t = c->dq_tail;
+    struct gpu_job *h = NULL, *t = NULL, *n, *j = c->dq_head;
+    int create = 0;
 
     c->dq_head = c->dq_tail = NULL;
-    for (const struct gpu_job *j = h; g->parked_lifetimes != 0 && j != NULL; j = j->next)
+    for (; j != NULL; j = n) {
+        const int own = split && j->hdr.ctx_id == c->id;
+
+        n = j->next;
+        j->next = NULL;
+        if (own && create) {
+            if (c->dq_tail != NULL)
+                c->dq_tail->next = j;
+            else
+                c->dq_head = j;
+            c->dq_tail = j;
+            continue;
+        }
+        if (j->hdr.type == VGPU_CMD_RESOURCE_CREATE_BLOB) {
+            g->parked_creates--;
+            create |= own;
+        }
         g->parked_lifetimes -= lifetime_job(j);
-    for (const struct gpu_job *j = h; g->parked_binds != 0 && j != NULL; j = j->next)
         g->parked_binds -= j->hdr.type == VGPU_CMD_SET_SCANOUT_BLOB;
+        if (t != NULL)
+            t->next = j;
+        else
+            h = j;
+        t = j;
+    }
+    g->dq_rests -= c->dq_rest;
+    c->dq_rest = c->dq_head != NULL;
+    g->dq_rests += c->dq_rest;
     if (h != NULL)
         replay_jobs(g, h, t);
     retire_resume(g);
+}
+
+static void
+ctx_replay_deferred(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    ctx_replay(g, c, c->state == GC_LIVE && c->capset_id == GPU_CAPSET_ID);
+}
+
+static void
+ctx_replay_all(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    ctx_replay(g, c, 0);
 }
 
 /* The queue that holds an earlier job of context `id` (a parked job waits in its own context's queue or in a PEER's: handle_job), NULL when none of its jobs is parked. */
@@ -2791,6 +2843,7 @@ ctx_park_job(struct gpu_dev *g, struct gpu_ctx *q, struct gpu_job *j)
     j->deferred = 1;
     g->parked_lifetimes += lifetime_job(j);
     g->parked_binds += j->hdr.type == VGPU_CMD_SET_SCANOUT_BLOB;
+    g->parked_creates += j->hdr.type == VGPU_CMD_RESOURCE_CREATE_BLOB;
     if (q->dq_tail == NULL || q->dq_tail->order < j->order) {
         j->next = NULL;
         if (q->dq_tail != NULL)
@@ -3257,6 +3310,25 @@ fixed_resource_dependency(struct gpu_dev *g, const struct gpu_job *j)
              r != NULL && r->kind == GRK_BLOB &&
              ((r->ctx_slot == i && r->ctx_gen == q->gen && r->gents == NULL) || res_has_import(r, i))))
             return q;
+    }
+    return NULL;
+}
+
+/* The guest does not wait for a blob's create (tickets): another program's attach, or the scanout, can name the blob while the create is still parked behind its own program's earlier ones. */
+static struct gpu_ctx *
+parked_create_dependency(struct gpu_dev *g, const struct gpu_job *j)
+{
+    const u32 rid = job_resource(j);
+    u32 i;
+
+    if (rid == 0 || gpu_res_find(g, rid) != NULL)
+        return NULL;
+    for (i = 0; i < GPU_CTX_TABLE; i++) {
+        const struct gpu_job *dj;
+
+        for (dj = g->ctx[i].dq_head; dj != NULL && dj->order < j->order; dj = dj->next)
+            if (dj->hdr.type == VGPU_CMD_RESOURCE_CREATE_BLOB && job_resource(dj) == rid)
+                return &g->ctx[i];
     }
     return NULL;
 }
@@ -3806,7 +3878,7 @@ gpu_res_get(struct gpu_dev *g)
 {
     struct gpu_res *r;
 
-    if (g->res_nfree == 0)
+    if (g->res_nfree <= g->res_promised)            /* the rest are for blobs the guest announced (blob_create_pages takes its own back first) */
         return NULL;
     r = &g->res[g->res_free[--g->res_nfree]];
     dev_memset(r, 0, sizeof(*r));
@@ -4134,8 +4206,44 @@ blob_pages_end(struct gpu_ctx *c, int uncertain)
     c->blob.ents = c->blob.runs = NULL;
 }
 
+/* A guest-page blob is not made; nothing of it is mapped.  Its program did not wait for the answer of a create with a ticket and may use the blob in what it sent since: there the context ends. */
 static void
-blob_create_pages(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c, const struct vgpu_res_create_blob *cmd, int report)
+blob_pages_refuse(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c, u32 ticket, u32 type)
+{
+    GST_ADD(g, blob_errors, 1);
+    job_err(g, j, type);
+    if (ticket != 0)
+        ctx_lose(g, c, GL_BLOB);
+}
+
+/* The new tickets of an answer, in the form the guest gets them: [n, first, units].  Each takes a resource slot now, so that the core cannot be the one that refuses the blob; without slots to spare the guest
+ * waits for its next answers. */
+static void
+blob_tickets_take(struct gpu_dev *g, struct gpu_ctx *c, const u32 *grant, u32 *out)
+{
+    u32 n = grant[0];
+
+    if (n > VT_BLOB_TICKETS_MAX || c->tickets + n > VT_BLOB_TICKETS_MAX || g->res_nfree < g->res_promised + n)
+        n = 0;
+    c->tickets += n;
+    g->res_promised += n;
+    out[0] = n;
+    out[1] = grant[1];
+    out[2] = grant[2];
+}
+
+/* The chunk of the pending blob's runs that begins at `start`. */
+static int
+blob_chunk_start(struct gpu_dev *g, struct gpu_ctx *c, u32 start)
+{
+    const int tickets = c->blob.nhead == 7;
+
+    return vt_runs_chunk_start(g, &c->c, tickets ? VT_CMD_RESOURCE_CREATE_BLOB_TICKET : VT_CMD_RESOURCE_CREATE_BLOB_PAGES, c->blob.head, c->blob.nhead, c->blob.runs, c->blob.nruns, start,
+                               &c->blob.next, tickets ? 5 : 2);
+}
+
+static void
+blob_create_pages(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c, const struct vgpu_res_create_blob *cmd, int report, u32 ticket)
 {
     struct vgpu_mem_entry *ents, *runs;
     struct gpu_res *r;
@@ -4143,8 +4251,17 @@ blob_create_pages(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c, const
     u64 bytes = 0;
     int e;
 
-    if (cmd->blob_mem != VGPU_BLOB_MEM_HOST3D || cmd->resource_id == 0 || gpu_res_id_taken(g, cmd->resource_id)) {
-        job_err(g, j, cmd->blob_mem != VGPU_BLOB_MEM_HOST3D ? VGPU_RESP_ERR_INVALID_PARAMETER : VGPU_RESP_ERR_INVALID_RESOURCE_ID);
+    if (ticket != 0) {
+        if (c->tickets == 0) {
+            GST_ADD(g, malformed, 1);
+            blob_pages_refuse(g, j, c, ticket, VGPU_RESP_ERR_INVALID_PARAMETER);
+            return;
+        }
+        c->tickets--;
+        g->res_promised--;
+    }
+    if (cmd->resource_id == 0 || gpu_res_id_taken(g, cmd->resource_id)) {
+        blob_pages_refuse(g, j, c, ticket, VGPU_RESP_ERR_INVALID_RESOURCE_ID);
         return;
     }
     err = gpu_guest_entries(g, j, sizeof(*cmd), cmd->nr_entries, &ents, &runs, &nruns, &bytes);
@@ -4155,16 +4272,14 @@ blob_create_pages(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c, const
         err = VGPU_RESP_ERR_INVALID_PARAMETER;
     }
     if (err != 0) {
-        GST_ADD(g, blob_errors, 1);
-        job_err(g, j, err);
+        blob_pages_refuse(g, j, c, ticket, err);
         return;
     }
     r = gpu_res_get(g);
     if (r == NULL) {
         dev_free(ents);
         dev_free(runs);
-        GST_ADD(g, blob_errors, 1);
-        job_err(g, j, VGPU_RESP_ERR_OUT_OF_MEMORY);
+        blob_pages_refuse(g, j, c, ticket, VGPU_RESP_ERR_OUT_OF_MEMORY);
         return;
     }
     r->id = cmd->resource_id;
@@ -4184,6 +4299,8 @@ blob_create_pages(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c, const
     c->blob.head[3] = (u32)(cmd->size >> 32);
     c->blob.head[4] = (u32)cmd->blob_id;
     c->blob.head[5] = (u32)(cmd->blob_id >> 32);
+    c->blob.head[6] = ticket;
+    c->blob.nhead = g->blob_tickets || ticket != 0 ? 7 : 6;
     g->pending_blobs++;
     watch_pause(g, c);
     GPU_PF_WAIT(j, GPF_WAIT_BLOB_REPLY, cmd->resource_id);
@@ -4191,7 +4308,7 @@ blob_create_pages(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c, const
         struct gpu_hold h;
 
         gpu_hold_begin(g, &h, &c->c, c, j);
-        e = vt_runs_chunk_start(g, &c->c, VT_CMD_RESOURCE_CREATE_BLOB_PAGES, c->blob.head, 6, runs, nruns, 0, &c->blob.next, 2);
+        e = blob_chunk_start(g, c, 0);
         gpu_hold_end(g, &h);
     }
     if (e != 0) {
@@ -4207,6 +4324,7 @@ blob_pages_step(struct gpu_dev *g, struct gpu_ctx *c)
 {
     struct gpu_job *j = c->blob.job;
     struct gpu_res *r = c->blob.res;
+    const u32 ticket = c->blob.head[6];
     u32 st = 0, srv;
     int e;
 
@@ -4231,7 +4349,7 @@ blob_pages_step(struct gpu_dev *g, struct gpu_ctx *c)
             struct gpu_hold h;
 
             gpu_hold_begin(g, &h, &c->c, c, j);
-            e = vt_runs_chunk_start(g, &c->c, VT_CMD_RESOURCE_CREATE_BLOB_PAGES, c->blob.head, 6, c->blob.runs, c->blob.nruns, c->blob.next, &c->blob.next, 2);
+            e = blob_chunk_start(g, c, c->blob.next);
             gpu_hold_end(g, &h);
         }
         if (e != 0) {
@@ -4239,7 +4357,7 @@ blob_pages_step(struct gpu_dev *g, struct gpu_ctx *c)
             return;
         }
     }
-    if (st == 0 && srv == 0) {
+    if (st == 0 && (srv == 0 || (ticket != 0 && srv != ticket))) {
         vs_status_fail(g, c, "blob-pages/id", GB_EPROTO);
         return;
     }
@@ -4249,11 +4367,10 @@ blob_pages_step(struct gpu_dev *g, struct gpu_ctx *c)
     g->pending_blobs--;
     if (st != 0) {
         gpu_res_put(g, r);
-        GST_ADD(g, blob_errors, 1);
         blob_pages_end(c, st == GB_EIO);         /* EIO: the server could not unmap what it placed */
-        if (watch_arm(g, c) != 0)
+        blob_pages_refuse(g, j, c, ticket, st == GB_EIO ? VGPU_RESP_ERR_UNSPEC : VGPU_RESP_ERR_OUT_OF_MEMORY);
+        if (c->state == GC_LIVE && watch_arm(g, c) != 0)
             ctx_lose(g, c, GL_WATCH_ARM);
-        job_err(g, j, st == GB_EIO ? VGPU_RESP_ERR_UNSPEC : VGPU_RESP_ERR_OUT_OF_MEMORY);
         ctx_reply_resumed(g, c);
         return;
     }
@@ -4275,25 +4392,26 @@ blob_pages_step(struct gpu_dev *g, struct gpu_ctx *c)
     GST_ADD(g, blob_bytes_live, r->size);
     gpu_pk32(&gpu_gx.pk_blobs, GST_GET(g, blobs_live));
     gpu_pk64(&gpu_gx.pk_bytes, GST_GET(g, blob_bytes_live));
-    if (watch_arm(g, c) != 0)
-        ctx_lose(g, c, GL_WATCH_ARM);
     if (c->blob.report) {
-        u32 ids[2] = { srv, 0 };
+        u32 out[4] = { srv, 0, 0, 0 };
 
-        job_reply(g, j, VGPU_RESP_OK_NODATA, ids, sizeof(ids));
+        if (c->blob.nhead == 7)
+            blob_tickets_take(g, c, &c->c.fixed.rx[4], out + 1);
+        job_reply(g, j, VGPU_RESP_OK_NODATA, out, sizeof(out));
     } else {
         job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
     }
+    if (watch_arm(g, c) != 0)
+        ctx_lose(g, c, GL_WATCH_ARM);
     ctx_reply_resumed(g, c);
 }
 
-static void blob_create_pages(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c, const struct vgpu_res_create_blob *cmd, int report);
 static void
 do_blob_create(struct gpu_dev *g, struct gpu_job *j)
 {
     struct vgpu_res_create_blob cmd;
     struct gpu_ctx *c;
-    u32 virgl_id;
+    u32 virgl_id, ticket = 0;
     int e, report;
 
     LKL_FT_SPAN("gpu.blob_wait", j->ft_enq, lkl_ft_tsc());     /* the guest's synchronous CREATE_BLOB wait (10 s in virtgpu_vq.c) includes this queue time */
@@ -4303,6 +4421,8 @@ do_blob_create(struct gpu_dev *g, struct gpu_job *j)
     } else {
         report = (cmd.blob_flags & VGPU_BLOB_FLAG_LKL_REPORT_ID) != 0;
         cmd.blob_flags &= ~VGPU_BLOB_FLAG_LKL_REPORT_ID;
+        if ((cmd.blob_flags & VGPU_BLOB_FLAG_LKL_TICKET) != 0 && cmd.nr_entries != 0 && (j->hdr.flags & VGPU_FLAG_FENCE) == 0 && (ticket = (u32)j->hdr.fence_id) != 0)
+            cmd.blob_flags &= ~VGPU_BLOB_FLAG_LKL_TICKET;
     }
     /* a blob over the guest's pages is as big as those pages: the driver offers games allocations of up to 4 GiB */
     if (cmd.size == 0 || (cmd.nr_entries == 0 && cmd.size > GPU_BLOB_MAX) ||
@@ -4334,7 +4454,7 @@ do_blob_create(struct gpu_dev *g, struct gpu_job *j)
             job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
             return;
         }
-        blob_create_pages(g, j, c, &cmd, report);
+        blob_create_pages(g, j, c, &cmd, report, ticket);
         return;
     }
     /* vrend's GL command stream names the Linux resource id verbatim.  A
@@ -5610,6 +5730,17 @@ job_waits(struct gpu_dev *g, struct gpu_job *j)
             return 1;
         }
     }
+    if (g->parked_creates != 0) {
+        struct gpu_ctx *q = parked_create_dependency(g, j);
+
+        if (q != NULL) {
+            if (j->hdr.type == VGPU_CMD_RESOURCE_FLUSH)
+                sc_flush_enter_tl0(g, j);
+            GPU_PF_WAIT(j, GPF_WAIT_BLOB, q->id);
+            ctx_park_job(g, q, j);
+            return 1;
+        }
+    }
     if (g->parked_lifetimes != 0) {
         struct gpu_ctx *q = parked_lifetime_dependency(g, j);
 
@@ -5841,7 +5972,16 @@ recheck:
         else virgl_transfer(g, j, 1);
         break;
     case VGPU_CMD_SUBMIT_3D:          do_submit(g, j); break;
-    case VGPU_CMD_RESOURCE_CREATE_BLOB: do_blob_create(g, j); break;
+    case VGPU_CMD_RESOURCE_CREATE_BLOB: {
+        const u32 id = j->hdr.ctx_id;
+        struct gpu_ctx *c;
+
+        do_blob_create(g, j);
+        c = ctx_find(g, id);
+        if (c != NULL && c->dq_rest && c->state == GC_LIVE && !vt_busy(&c->c) && !ctx_busy(c))
+            ctx_replay_deferred(g, c);              /* it took no answer to wait for: the jobs that stayed behind it go on */
+        break;
+    }
     case VGPU_CMD_RESOURCE_MAP_BLOB:  do_blob_map(g, j); break;
     case VGPU_CMD_RESOURCE_UNMAP_BLOB: do_blob_unmap(g, j); break;
     case VGPU_CMD_RESOURCE_UNREF:     do_res_unref(g, j); break;

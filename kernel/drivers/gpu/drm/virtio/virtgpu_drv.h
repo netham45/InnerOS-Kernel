@@ -359,6 +359,7 @@ struct virtio_gpu_fpriv {
 	struct mutex context_lock;
 	char debug_name[DEBUG_NAME_MAX_LEN];
 	bool explicit_debug_name;
+	struct virtio_gpu_tickets *tickets;	/* a Venus context's, from its first guest-page blob on (under context_lock; virtgpu_tickets.c) */
 };
 
 /* virtgpu_ioctl.c */
@@ -539,13 +540,31 @@ static inline bool virtio_gpu_sync_left(int ret)
 {
 	return ret == -EINTR || ret == -ETIMEDOUT;
 }
+/* The answer to a create with VIRTIO_GPU_BLOB_FLAG_LKL_REPORT_ID.  With guest pages it brings @tickets new tickets, from @first on, for blobs of @units * 64 KiB more. */
+struct virtio_gpu_resp_blob_id {
+	struct virtio_gpu_ctrl_hdr hdr;
+	__le32 resource_id;
+	__le32 tickets;
+	__le32 first;
+	__le32 units;
+};
 /* -EINTR / -ETIMEDOUT = no answer yet (with @late: @late owns the id and pages); -EIO = the device may have created it (ERR_UNSPEC); -ENOMEM = the host could not
  * map / no memory; other errors = refused or never sent */
 int virtio_gpu_cmd_resource_create_blob_sync(struct virtio_gpu_device *vgdev,
 					     struct virtio_gpu_object *bo,
 					     struct virtio_gpu_object_params *params,
 					     struct virtio_gpu_mem_entry *ents, u32 nents,
-					     const struct virtio_gpu_sync_late *late);
+					     const struct virtio_gpu_sync_late *late,
+					     struct virtio_gpu_tickets *tickets);
+/*
+ * The same without waiting: the blob gets @ticket as its id at the server.  @cb runs with the answer (struct virtio_gpu_resp_blob_id), @cb_data in
+ * resp_cb_data and @bo in objs, which holds a reference until then.  An error: never sent, @cb does not run; @ents is freed either way.
+ */
+int virtio_gpu_cmd_resource_create_blob_ticket(struct virtio_gpu_device *vgdev,
+					       struct virtio_gpu_object *bo,
+					       struct virtio_gpu_object_params *params,
+					       struct virtio_gpu_mem_entry *ents, u32 nents,
+					       u32 ticket, virtio_gpu_resp_cb cb, void *cb_data);
 static inline uint32_t virtio_gpu_user_res_handle(const struct virtio_gpu_object *bo)
 {
 	return bo->srv_res_handle ? bo->srv_res_handle : bo->hw_res_handle;
@@ -633,6 +652,16 @@ struct sg_table *virtio_gpu_vram_map_dma_buf(struct virtio_gpu_object *bo,
 void virtio_gpu_vram_unmap_dma_buf(struct device *dev,
 				   struct sg_table *sgt,
 				   enum dma_data_direction dir);
+
+/* virtgpu_tickets.c */
+#define VIRTIO_GPU_TICKETS_MAX		64	/* of a context, at the server (gpud BLOB_TICKETS) */
+#define VIRTIO_GPU_TICKET_UNITS_MAX	4096	/* no blob over 256 MiB gets one */
+struct virtio_gpu_tickets *virtio_gpu_tickets_alloc(void);
+void virtio_gpu_tickets_put(struct virtio_gpu_tickets *t);
+int virtio_gpu_ticket_take(struct virtio_gpu_tickets *t, u64 units, u32 *id);
+void virtio_gpu_tickets_add(struct virtio_gpu_tickets *t, u32 n, u32 first, u32 units);
+void virtio_gpu_tickets_void(struct virtio_gpu_tickets *t);
+void virtio_gpu_ticket_done(struct virtio_gpu_tickets *t);
 
 /* virtgpu_gtt.c: GPU memory is guest Linux pages (docs: the memory contract, section A) */
 #define VIRTIO_GPU_CMD_LKL_SET_LIMITS		0x0f00

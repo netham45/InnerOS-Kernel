@@ -108,6 +108,7 @@ struct virtio_gpu_gtt {
 	enum vgtt_class cls;
 	bool cpu_view;		/* the pages are also the object's shmem pages (Venus blob) */
 	bool pended;		/* waiting for its id in LKL_PROOFS */
+	bool refused;		/* the device answered that it did not map the pages (a create with a ticket): they need no proof */
 	bool told;		/* its program was told that it can have it (vgtt_owner_told) */
 	struct vgtt_owner *owner;
 	struct obj_cgroup *objcg;	/* the memory cgroup charged its bytes until they are free (NULL: none) */
@@ -1100,6 +1101,10 @@ void virtio_gpu_gtt_release(struct virtio_gpu_object *bo)
 		shmem->pages_use_count = 0;
 		dma_resv_unlock(shmem->base.resv);
 	}
+	if (g->refused) {
+		virtio_gpu_gtt_free(g);
+		return;
+	}
 	bo->id_reserved = true;
 	vgtt_pend(g, bo->hw_res_handle);
 }
@@ -1359,9 +1364,41 @@ static enum vgtt_screen vgtt_screen_blob(struct virtio_gpu_device *vgdev, const 
 		VGTT_SCREEN_PROGRAM : VGTT_SCREEN_NONE;
 }
 
+/*
+ * The answer to a blob create nobody waited for.  The server keeps room for every ticket, so a refusal means that the context is lost: its program gets
+ * VK_ERROR_DEVICE_LOST, and an error from every further create.
+ */
+static void vgtt_blob_answered(struct virtio_gpu_device *vgdev, struct virtio_gpu_vbuffer *vbuf)
+{
+	const struct virtio_gpu_resp_blob_id *resp = (const struct virtio_gpu_resp_blob_id *)vbuf->resp_buf;
+	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(vbuf->objs->objs[0]);
+	struct virtio_gpu_tickets *tickets = vbuf->resp_cb_data;
+	int ret = vgtt_answer_errno(le32_to_cpu(resp->hdr.type));
+
+	if (!ret) {
+		virtio_gpu_tickets_add(tickets, le32_to_cpu(resp->tickets), le32_to_cpu(resp->first), le32_to_cpu(resp->units));
+	} else {
+		bo->created = false;	/* no UNREF: the device has no such resource */
+		bo->gtt->refused = !vgtt_failure_keeps_pages(ret);
+		virtio_gpu_tickets_void(tickets);
+	}
+	virtio_gpu_ticket_done(tickets);
+}
+
+/* The context's tickets, made with its first guest-page blob; NULL: no memory. */
+static struct virtio_gpu_tickets *vgtt_tickets(struct virtio_gpu_fpriv *vfpriv)
+{
+	mutex_lock(&vfpriv->context_lock);
+	if (!vfpriv->tickets)
+		vfpriv->tickets = virtio_gpu_tickets_alloc();
+	mutex_unlock(&vfpriv->context_lock);
+	return vfpriv->tickets;
+}
+
 int virtio_gpu_gtt_blob_create(struct virtio_gpu_device *vgdev, struct virtio_gpu_fpriv *vfpriv,
 			       struct virtio_gpu_object_params *params, struct virtio_gpu_object **bo_ptr)
 {
+	struct virtio_gpu_tickets *tickets = vgtt_tickets(vfpriv);
 	/* Device memory is the game's; the context's rings and reply memory (blob_id 0) are its means of talking, kept with the desktop's */
 	enum vgtt_class cls = params->blob_id ? VGTT_GAME : VGTT_DESKTOP;
 	struct virtio_gpu_sync_late late;
@@ -1370,12 +1407,15 @@ int virtio_gpu_gtt_blob_create(struct virtio_gpu_device *vgdev, struct virtio_gp
 	struct virtio_gpu_object *bo;
 	struct virtio_gpu_gtt *g;
 	struct page **pages;
+	u32 ticket;
 	u64 size;
 	int ret;
 
 	*bo_ptr = NULL;
 	if (!params->size)
 		return -EINVAL;
+	if (!tickets)
+		return -ENOMEM;
 	if (params->size > vgtt.led.total)
 		return -ENOMEM;
 	size = round_up(params->size, VGTT_UNIT);
@@ -1403,15 +1443,23 @@ int virtio_gpu_gtt_blob_create(struct virtio_gpu_device *vgdev, struct virtio_gp
 		goto err_put_id;
 	}
 	params->size = size;
-	late = (struct virtio_gpu_sync_late){ .fn = vgtt_create_late, .ptr = g, .id = bo->hw_res_handle };
-	ret = virtio_gpu_cmd_resource_create_blob_sync(vgdev, bo, params, ents, g->npieces, &late);
+	ret = virtio_gpu_ticket_take(tickets, DIV_ROUND_UP_ULL(size, SZ_64K), &ticket);
 	if (ret) {
 		kvfree(pages);
-		/* the waiter left: @g and the id are vgtt_create_late's */
-		if (!virtio_gpu_sync_left(ret) && !vgtt_settle_failed(g, ret, bo->hw_res_handle))
-			virtio_gpu_resource_id_put(vgdev, bo->hw_res_handle);
-		drm_gem_shmem_free(shmem);
-		return ret == -EIO ? -ENODEV : ret;
+		kvfree(ents);
+		goto err_put_id;
+	}
+	if (!ticket) {
+		late = (struct virtio_gpu_sync_late){ .fn = vgtt_create_late, .ptr = g, .id = bo->hw_res_handle };
+		ret = virtio_gpu_cmd_resource_create_blob_sync(vgdev, bo, params, ents, g->npieces, &late, tickets);
+		if (ret) {
+			kvfree(pages);
+			/* the waiter left: @g and the id are vgtt_create_late's */
+			if (!virtio_gpu_sync_left(ret) && !vgtt_settle_failed(g, ret, bo->hw_res_handle))
+				virtio_gpu_resource_id_put(vgdev, bo->hw_res_handle);
+			drm_gem_shmem_free(shmem);
+			return ret == -EIO ? -ENODEV : ret;
+		}
 	}
 	/* the CPU view: the shmem helpers map, vmap and export these pages; the base reference keeps them until virtio_gpu_gtt_release */
 	shmem->pages = pages;
@@ -1423,6 +1471,17 @@ int virtio_gpu_gtt_blob_create(struct virtio_gpu_device *vgdev, struct virtio_gp
 	atomic64_inc(&virtio_gpu_diag.gem_created);
 	bo->gk_kind = virtio_gpu_gem_kind_of(true, false, false);
 	virtio_gpu_gem_kind_add(&virtio_gpu_diag.kinds, bo->gk_kind, size, &bo->gk_flags);
+	if (ticket) {
+		/* from here on the answer may come at any time */
+		ret = virtio_gpu_cmd_resource_create_blob_ticket(vgdev, bo, params, ents, g->npieces, ticket, vgtt_blob_answered, tickets);
+		if (ret) {
+			g->refused = true;
+			virtio_gpu_tickets_add(tickets, 1, ticket, DIV_ROUND_UP_ULL(size, SZ_64K));	/* not used: it was never sent */
+			virtio_gpu_ticket_done(tickets);
+			drm_gem_object_put(&bo->base.base);
+			return ret;
+		}
+	}
 	*bo_ptr = bo;
 	return 0;
 

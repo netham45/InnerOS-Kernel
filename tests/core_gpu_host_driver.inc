@@ -170,7 +170,7 @@ static void mmio_w(u32 off, u32 v)
 }
 
 struct vdesc { u64 addr; u32 len; u16 flags, next; };
-#define VQ_NUM 256
+#define VQ_NUM 1024
 struct vq {
     struct vdesc *desc;
     u16 *avail;                                   /* flags, idx, ring[], used_event */

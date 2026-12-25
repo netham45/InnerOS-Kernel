@@ -278,7 +278,7 @@ int virtio_gpu_vram_create(struct virtio_gpu_device *vgdev,
 
 	/* LKL L3: wait for the device's answer, which carries the renderer's id of the blob */
 	late = (struct virtio_gpu_sync_late){ .fn = virtio_gpu_vram_create_late, .id = vram->base.hw_res_handle };
-	ret = virtio_gpu_cmd_resource_create_blob_sync(vgdev, &vram->base, params, NULL, 0, &late);
+	ret = virtio_gpu_cmd_resource_create_blob_sync(vgdev, &vram->base, params, NULL, 0, &late, NULL);
 	if (ret) {
 		/* nothing exists on the device, or (the waiter left) the id is virtio_gpu_vram_create_late's */
 		vram->base.id_reserved = virtio_gpu_sync_left(ret);

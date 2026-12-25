@@ -3,6 +3,7 @@
  * The wire runs carry PHYSICAL addresses on the FreeBSD-tier build (offsets into the guest's RAM with --donation, the PS5's): the test guest RAM's frames are pages of the mock page allocator (memfd offsets, tests/core_host_mock.h).  The mock maps a run
  * back to the test guest RAM through the frame table and checks every byte it is given against what the guest kernel wrote there. */
 
+#define SRV_BLOBS 1024
 static struct {
     int missing;                                 /* GET_PARAM(0x10A7) answers [0, 0] */
     int venus_after_limits;                      /* the PS5's gpud: GET_CAPSET(4) is valid = 0 until SET_LIMITS */
@@ -22,12 +23,14 @@ static struct {
     int release_stuck;                           /* GUEST_PAGES_RELEASE unmaps nothing (a server that never proves) */
     int hidden;                                  /* connections moved out of the numbering (srv_guest_hide) */
     u32 last_first;                              /* the first byte of the first run of the last completed request (what the guest wrote there) */
-    struct { u32 id; u64 bytes; int gone; } blobs[256];   /* BLOB_PAGES resources the server knows (server-wide ids): mapped, or unmapped (gone) until GUEST_BLOB answered DONE once */
+    struct { u32 id; u64 bytes; int gone; } blobs[SRV_BLOBS];   /* BLOB_PAGES resources the server knows (server-wide ids): mapped, or unmapped (gone) until GUEST_BLOB answered DONE once */
     u32 pages_hold;                              /* something keeps using the pages of this texture after its last reference went: PAGES stays PENDING */
     u32 held_id;                                 /* (it went; held_bytes are still mapped) */
     u64 held_bytes;
     int closing;                                 /* CONTEXT_CLOSING received */
     int pages_delay_ms;                          /* every BLOB_PAGES chunk is answered this late (the server mapping its pages): only that connection waits */
+    int pages_delay_us;                          /* the same in microseconds */
+    int tickets;                                 /* GET_PARAM(0x10AA) answers [1, 64] and BLOB_TICKET (0x12A) works; 0 = a server without tickets */
     int mem_delay_ms;                            /* every SIZE_3D, CREATE_GLOBAL_STORAGE chunk and POOL_GIVE chunk is answered this late (the renderer lock, the mapping) */
 } G;
 static u32 *g_pa2frame;                          /* frame index + 1 by physical page */
@@ -150,7 +153,7 @@ static void srv_guest_storage_gone_locked(u32 id, u64 bytes)
 /* A connection's resource goes (UNREF, the connection closes): a guest-page blob is unmapped with it. */
 static void srv_guest_res_gone_locked(u32 id)
 {
-    for (u32 i = 0; i < 256; i++)
+    for (u32 i = 0; i < SRV_BLOBS; i++)
         if (G.blobs[i].id == id && !G.blobs[i].gone) {
             G.mapped -= G.blobs[i].bytes;
             G.blobs[i].bytes = 0;
@@ -160,7 +163,7 @@ static void srv_guest_res_gone_locked(u32 id)
 
 static int srv_guest_blob_live_locked(u32 id)
 {
-    for (u32 i = 0; i < 256; i++)
+    for (u32 i = 0; i < SRV_BLOBS; i++)
         if (G.blobs[i].id == id && !G.blobs[i].gone)
             return 1;
     return 0;
@@ -207,9 +210,9 @@ static u32 srv_guest_pages_locked(u32 kind, u32 id)
         }
         return G.held_id == id;
     }
-    for (k = 0; k < 256 && G.blobs[k].id != id; k++)
+    for (k = 0; k < SRV_BLOBS && G.blobs[k].id != id; k++)
         ;
-    if (k == 256 || G.proof_refuse) {
+    if (k == SRV_BLOBS || G.proof_refuse) {
         G.proof_refuse = 0;
         return 2;                                /* unknown, already reported, or the unmap failed */
     }
@@ -293,20 +296,31 @@ static int srv_guest_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
         }
         pthread_mutex_unlock(&S.mu);
         return 1;
+    case 0x12A:                                  /* BLOB_TICKET: a ticket (or 0) after the blob id -> [errno] / last [errno, id, n, first, units] */
     case 0x123: {                                /* BLOB_PAGES [type, flags, size lo/hi, blob_id lo/hi, total, start, k, runs] -> [errno] / last [errno, id] */
+        const u32 lead = cmd == 0x12A ? 7 : 6;
+        u32 out[5] = { 0 }, t;
         u64 size;
         int delay;
 
-        if (!c->ctx_inited || c->capset_id != 4 || n < 9 || p[0] != 2)
+        if (!c->ctx_inited || c->capset_id != 4 || n < lead + 3 || p[0] != 2 || (cmd == 0x12A && !__atomic_load_n(&G.tickets, __ATOMIC_RELAXED)))
             return 0;
         pthread_mutex_lock(&S.mu);
-        delay = G.pages_delay_ms;
+        delay = G.pages_delay_ms * 1000 + G.pages_delay_us;
         pthread_mutex_unlock(&S.mu);
         if (delay != 0)
-            usleep((useconds_t)delay * 1000u);
+            usleep((useconds_t)delay);
         size = p[2] | ((u64)p[3] << 32);
         pthread_mutex_lock(&S.mu);
-        st = srv_runs_chunk(c, p, n, 6, &last);
+        st = srv_runs_chunk(c, p, n, lead, &last);
+        if (st == 0 && last && lead == 7 && p[6] != 0) {        /* a ticket is good for one blob of the connection that got it */
+            for (t = 0; t < c->ntickets && c->tickets[t] != p[6]; t++)
+                ;
+            if (t == c->ntickets)
+                st = EINVAL;
+            else
+                c->tickets[t] = c->tickets[--c->ntickets];
+        }
         if (st == 0 && last && c->pending_bytes < size)
             st = EINVAL;
         if (st == 0 && last && G.create_status != 0) {
@@ -316,12 +330,12 @@ static int srv_guest_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
         if (st == 0 && last) {
             u32 i, k;
 
-            r[1] = ++g_global_res;
+            r[1] = lead == 7 && p[6] != 0 ? p[6] : ++g_global_res;
             for (i = 0; i < SRV_MAXRES && c->res[i].used; i++)
                 ;
-            for (k = 0; k < 256 && G.blobs[k].id != 0; k++)
+            for (k = 0; k < SRV_BLOBS && G.blobs[k].id != 0; k++)
                 ;
-            if (i == SRV_MAXRES || k == 256) {
+            if (i == SRV_MAXRES || k == SRV_BLOBS) {
                 st = ENOMEM;
             } else {
                 c->res[i].used = 1;
@@ -335,9 +349,19 @@ static int srv_guest_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
                 G.mapped += c->pending_bytes;
             }
         }
+        if (st == 0 && last && lead == 7) {
+            out[4] = c->ntickets == 0 && p[6] == 0 ? 4096 : p[6] != 0 ? (u32)((c->pending_bytes + 65535) / 65536) : 0;
+            out[3] = g_global_res + 1;
+            for (; c->ntickets < 64; out[2]++)
+                c->tickets[c->ntickets++] = ++g_global_res;
+        }
         pthread_mutex_unlock(&S.mu);
-        r[0] = st;
-        srv_reply(c, cmd, r, st == 0 && last ? 2 : 1);
+        out[0] = r[0] = st;
+        out[1] = r[1];
+        if (last && lead == 7)
+            srv_reply(c, cmd, out, 5);
+        else
+            srv_reply(c, cmd, r, st == 0 && last ? 2 : 1);
         return 1;
     }
     case 0x124: {                                /* POOL_GIVE [index, total, start, k, runs] -> [errno] per chunk */
@@ -394,7 +418,7 @@ static int srv_guest_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
             G.mapped = 0;
             for (u32 i = 0; i < 512; i++)
                 G.mapped += G.pool[i];
-            for (u32 i = 0; i < 256; i++)
+            for (u32 i = 0; i < SRV_BLOBS; i++)
                 G.blobs[i].id = 0, G.blobs[i].bytes = 0, G.blobs[i].gone = 0;
             for (u32 i = 0; i < SRV_VIRGL_MAX; i++)
                 srv_virgl_res[i].storage = 0;

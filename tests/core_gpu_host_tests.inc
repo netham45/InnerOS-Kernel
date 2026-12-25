@@ -4,6 +4,7 @@
  * ============================================================================================================================================================ */
 
 static int g_srv_lists;                              /* what srv_reset() sets S.retire_lists to */
+static int g_srv_tickets;                            /* and G.tickets */
 static void srv_reset(void)
 {
     srv_stop();
@@ -12,6 +13,7 @@ static void srv_reset(void)
     srv_release_keepalive();
     srv_free_log();
     srv_guest_reset();
+    __atomic_store_n(&G.tickets, g_srv_tickets, __ATOMIC_SEQ_CST);
     pthread_mutex_lock(&S.mu);
     S.nconns = 0;
     S.rb_arrived = S.rb_released = 0;

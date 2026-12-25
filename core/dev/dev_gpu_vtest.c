@@ -1364,6 +1364,12 @@ vt_probe_retire_lost(struct gpu_dev *g, struct vt_conn *c, int *ok)
 }
 
 int
+vt_probe_blob_tickets(struct gpu_dev *g, struct vt_conn *c, int *ok)
+{
+    return vt_probe_optional(g, c, VT_PARAM_BLOB_TICKETS, 1, ok);
+}
+
+int
 vt_scanout_export(struct gpu_dev *g, struct vt_conn *c, u32 id, u32 *desc, u32 *ndesc, u32 *status)
 {
     u32 words = 0, r[2 + VT_SCANOUT_DESC_MAX];
@@ -1927,7 +1933,8 @@ vt_fixed_step(struct gpu_dev *g, struct vt_conn *c, int block, u32 *status)
         if (e == 0) {
             x->received += got;
             if (x->received >= 2u * sizeof(u32) && x->rx[0] == 1u &&
-                ((x->tx[1] == VT_CMD_RESOURCE_CREATE_BLOB_PAGES && x->rx_len == 4u * sizeof(u32)) || (x->tx[1] == VT_CMD_SIZE_3D && x->rx_len == 6u * sizeof(u32))))
+                ((x->tx[1] == VT_CMD_RESOURCE_CREATE_BLOB_PAGES && x->rx_len == 4u * sizeof(u32)) || (x->tx[1] == VT_CMD_RESOURCE_CREATE_BLOB_TICKET && x->rx_len == 7u * sizeof(u32)) ||
+                 (x->tx[1] == VT_CMD_SIZE_3D && x->rx_len == 6u * sizeof(u32))))
                 x->rx_len = 3u * sizeof(u32);       /* a refusal may carry the errno only (a final chunk refused before the server knew it was the last, a SIZE_3D refused) */
             if (x->received >= 2u * sizeof(u32) &&
                 (x->rx[0] != x->rx_len / sizeof(u32) - 2u || x->rx[1] != x->tx[1]))

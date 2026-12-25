@@ -1781,35 +1781,79 @@ virtio_gpu_cmd_resource_create_blob(struct virtio_gpu_device *vgdev,
 /*
  * LKL L3: create a host-3D blob and learn the id the renderer gave it.  The Venus command streams embed the renderer's resource id (vkCreateRingMESA, memory
  * import) and the renderer numbers resources per connection, so user space must be shown that number.  The request carries LKL_REPORT_ID in its blob flags; the
- * reply then holds the id in the two words after the header.  The caller is an ioctl, so the driver waits for the reply.
+ * reply then holds the id after the header.  The caller is an ioctl, so the driver waits for the reply, unless it has a ticket (virtgpu_tickets.c): the id is then
+ * known before, and goes along in the header's fence_id (LKL_TICKET; the command has no fence).
  */
 #define VIRTIO_GPU_BLOB_FLAG_LKL_REPORT_ID	0x80000000u
+#define VIRTIO_GPU_BLOB_FLAG_LKL_TICKET		0x40000000u
 
-struct virtio_gpu_resp_blob_id {
-	struct virtio_gpu_ctrl_hdr hdr;
-	__le32 resource_id;
-	__le32 padding;
-};
+static void virtio_gpu_fill_create_blob(struct virtio_gpu_resource_create_blob *cmd, const struct virtio_gpu_object *bo,
+					const struct virtio_gpu_object_params *params, u32 nents)
+{
+	cmd->hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB);
+	cmd->hdr.ctx_id = cpu_to_le32(params->ctx_id);
+	cmd->resource_id = cpu_to_le32(bo->hw_res_handle);
+	cmd->blob_mem = cpu_to_le32(params->blob_mem);
+	cmd->blob_flags = cpu_to_le32(params->blob_flags | VIRTIO_GPU_BLOB_FLAG_LKL_REPORT_ID);
+	cmd->blob_id = cpu_to_le64(params->blob_id);
+	cmd->size = cpu_to_le64(params->size);
+	cmd->nr_entries = cpu_to_le32(nents);
+}
 
-/* @ents: the guest pages of a Venus guest-page blob (virtgpu_gtt.c), NULL for a host-memory blob; @late: who owns the id (and pages) if the waiter leaves */
+int virtio_gpu_cmd_resource_create_blob_ticket(struct virtio_gpu_device *vgdev,
+					       struct virtio_gpu_object *bo,
+					       struct virtio_gpu_object_params *params,
+					       struct virtio_gpu_mem_entry *ents, u32 nents,
+					       u32 ticket, virtio_gpu_resp_cb cb, void *cb_data)
+{
+	struct virtio_gpu_resp_blob_id *resp = kzalloc(sizeof(*resp), GFP_KERNEL);	/* the vbuf frees it */
+	struct virtio_gpu_object_array *objs = virtio_gpu_array_alloc(1);
+	struct virtio_gpu_resource_create_blob *cmd_p;
+	struct virtio_gpu_vbuffer *vbuf;
+	int ret;
+
+	if (!resp || !objs) {
+		kfree(resp);
+		kfree(objs);
+		kvfree(ents);
+		return -ENOMEM;
+	}
+	virtio_gpu_array_add_obj(objs, &bo->base.base);
+	cmd_p = virtio_gpu_alloc_cmd_resp(vgdev, cb, &vbuf, sizeof(*cmd_p), sizeof(*resp), resp);
+	memset(cmd_p, 0, sizeof(*cmd_p));
+	virtio_gpu_fill_create_blob(cmd_p, bo, params, nents);
+	cmd_p->blob_flags |= cpu_to_le32(VIRTIO_GPU_BLOB_FLAG_LKL_TICKET);
+	cmd_p->hdr.fence_id = cpu_to_le64(ticket);
+	vbuf->data_buf = ents;
+	vbuf->data_size = sizeof(*ents) * nents;
+	vbuf->objs = objs;
+	vbuf->resp_cb_data = cb_data;
+	bo->srv_res_handle = ticket;
+	bo->created = true;
+	ret = virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
+	if (ret) {
+		bo->created = false;
+		virtio_gpu_array_put_free(objs);
+		return ret;
+	}
+	virtio_gpu_notify(vgdev);
+	return 0;
+}
+
+/* @ents: the guest pages of a Venus guest-page blob (virtgpu_gtt.c), NULL for a host-memory blob; @late: who owns the id (and pages) if the waiter leaves;
+ * @tickets: takes what the answer brings, NULL for a host-memory blob */
 int virtio_gpu_cmd_resource_create_blob_sync(struct virtio_gpu_device *vgdev,
 					     struct virtio_gpu_object *bo,
 					     struct virtio_gpu_object_params *params,
 					     struct virtio_gpu_mem_entry *ents, u32 nents,
-					     const struct virtio_gpu_sync_late *late)
+					     const struct virtio_gpu_sync_late *late,
+					     struct virtio_gpu_tickets *tickets)
 {
 	struct virtio_gpu_resource_create_blob cmd = { 0 };
 	struct virtio_gpu_resp_blob_id resp;
 	int ret;
 
-	cmd.hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB);
-	cmd.hdr.ctx_id = cpu_to_le32(params->ctx_id);
-	cmd.resource_id = cpu_to_le32(bo->hw_res_handle);
-	cmd.blob_mem = cpu_to_le32(params->blob_mem);
-	cmd.blob_flags = cpu_to_le32(params->blob_flags | VIRTIO_GPU_BLOB_FLAG_LKL_REPORT_ID);
-	cmd.blob_id = cpu_to_le64(params->blob_id);
-	cmd.size = cpu_to_le64(params->size);
-	cmd.nr_entries = cpu_to_le32(nents);
+	virtio_gpu_fill_create_blob(&cmd, bo, params, nents);
 	ret = virtio_gpu_cmd_sync(vgdev, &cmd, sizeof(cmd), ents, nents, &resp, sizeof(resp), late);
 	if (ret)
 		return ret;
@@ -1819,6 +1863,8 @@ int virtio_gpu_cmd_resource_create_blob_sync(struct virtio_gpu_device *vgdev,
 			return -EIO;
 		bo->srv_res_handle = le32_to_cpu(resp.resource_id);
 		bo->created = true;
+		if (tickets)
+			virtio_gpu_tickets_add(tickets, le32_to_cpu(resp.tickets), le32_to_cpu(resp.first), le32_to_cpu(resp.units));
 		return 0;
 	case VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY:
 		return -ENOMEM;

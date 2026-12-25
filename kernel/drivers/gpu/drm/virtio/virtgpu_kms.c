@@ -358,6 +358,7 @@ void virtio_gpu_driver_postclose(struct drm_device *dev, struct drm_file *file)
 	if (!vgdev->has_virgl_3d)
 		return;
 
+	virtio_gpu_tickets_put(vfpriv->tickets);
 	if (vfpriv->context_created) {
 		virtio_gpu_cmd_context_destroy(vgdev, vfpriv->ctx_id);
 		virtio_gpu_notify(vgdev);
