@@ -16,6 +16,11 @@
 #include <sys/pcpu.h>
 #include <sys/smp.h>
 #include <sys/uio.h>
+#include <sys/bio.h>
+#include <sys/buf.h>
+#include <sys/conf.h>
+#include <sys/fcntl.h>
+#include <sys/vnode.h>
 #include <sys/malloc.h>
 #include <sys/capsicum.h>
 #include <sys/file.h>
@@ -28,6 +33,7 @@
 #include <sys/mman.h>
 #include <sys/event.h>
 #include <netinet/in.h>
+#include <geom/geom.h>
 #include <vm/vm.h>
 #include <vm/pmap.h>
 #include <vm/vm_page.h>
@@ -554,6 +560,126 @@ native_pmap_remove_ranges(void *pmapp, const struct lkl_pmap_range *range, unsig
 			pmap_remove(pmap, range[i].start, range[i].end);
 }
 #undef NATIVE_PT_INDEX
+
+#if __FreeBSD_version >= 1400000
+/*
+ * kern_preadv and kern_pwritev of a raw disk (kvmhost's virtio disks).  physio() sends one request per element of the scatter list and waits for it before it sends the next: a
+ * read of 1 MiB into single pages from all over the guest's memory made 256 round trips, where the console's disk, a file, takes one call.  Here everything that lies on whole
+ * pages is one request.  A disk itself gets the list of pages; what lies on disks (gunion, which splits a list of pages wrongly) gets them mapped in one piece.
+ */
+static int
+native_disk_rw(struct thread *td, int fd, struct uio *uio, off_t offset, bool write)
+{
+	struct cdevsw *csw = NULL;
+	struct cdev *dev = NULL;
+	struct file *fp;
+	struct iovec *iov = uio->uio_iov;
+	vm_page_t *pages;
+	vm_offset_t map = 0;
+	size_t max, done = 0;
+	struct bio *bp;
+	bool listed;
+	int error, ref = 0, i;
+
+	error = fget(td, fd, write ? &cap_pwrite_rights : &cap_pread_rights, &fp);
+	if (error != 0)
+		return (error);
+	if (uio->uio_iovcnt > 1 && uio->uio_segflg == UIO_SYSSPACE && fp->f_type == DTYPE_VNODE && fp->f_vnode->v_type == VCHR &&
+	    (fp->f_flag & (write ? FWRITE : FREAD)) != 0)
+		csw = devvn_refthread(fp->f_vnode, &dev, &ref);
+	for (i = 0; csw != NULL && i < uio->uio_iovcnt; i++)
+		if ((iov[i].iov_len & (DEV_BSIZE - 1)) != 0)
+			break;
+	if (csw == NULL || i < uio->uio_iovcnt || (csw->d_flags & D_DISK) == 0 || dev->si_iosize_max < PAGE_SIZE) {
+		if (csw != NULL)
+			dev_relthread(dev, ref);
+		fdrop(fp, td);
+		return (write ? kern_pwritev(td, fd, uio, offset) : kern_preadv(td, fd, uio, offset));
+	}
+	max = trunc_page(MIN((size_t)dev->si_iosize_max, (size_t)maxphys));
+	pages = malloc((atop(max) + 1) * sizeof(*pages), M_TEMP, M_WAITOK);
+	bp = g_alloc_bio();
+	listed = (dev->si_flags & SI_UNMAPPED) != 0 && strcmp(((struct g_consumer *)dev->si_drv2)->provider->geom->class->name, "DISK") == 0;
+	while (error == 0 && uio->uio_resid > 0) {
+		size_t len = 0, moved;
+		int npages = 0, first;
+
+		for (i = 0; i < uio->uio_iovcnt && iov[i].iov_len == 0; i++)
+			;
+		first = i;
+		for (; i < uio->uio_iovcnt && len < max; i++) {
+			vm_offset_t va = (vm_offset_t)iov[i].iov_base, end = va + MIN(iov[i].iov_len, max - len);
+
+			if (iov[i].iov_len == 0)
+				continue;
+			if (len != 0 && ((va & PAGE_MASK) != 0 || (((vm_offset_t)iov[first].iov_base + len) & PAGE_MASK) != 0))
+				break;
+			len += end - va;
+			for (va = trunc_page(va); va < end; va += PAGE_SIZE)
+				pages[npages++] = PHYS_TO_VM_PAGE(pmap_kextract(va));
+		}
+		g_reset_bio(bp);
+		bp->bio_cmd = write ? BIO_WRITE : BIO_READ;
+		bp->bio_dev = dev;
+		bp->bio_offset = offset + done;
+		bp->bio_length = bp->bio_bcount = len;
+		if (len <= iov[first].iov_len) {
+			bp->bio_data = iov[first].iov_base;
+		} else if (listed) {
+			bp->bio_data = unmapped_buf;
+			bp->bio_ma = pages;
+			bp->bio_ma_n = npages;
+			bp->bio_ma_offset = (vm_offset_t)iov[first].iov_base & PAGE_MASK;
+			bp->bio_flags |= BIO_UNMAPPED;
+		} else {
+			while (map == 0 && (map = kva_alloc(max + PAGE_SIZE)) == 0)
+				pause("lklkva", 1);
+			pmap_qenter(map, pages, npages);
+			bp->bio_data = (caddr_t)map + ((vm_offset_t)iov[first].iov_base & PAGE_MASK);
+		}
+		csw->d_strategy(bp);
+		error = biowait(bp, write ? "lklwr" : "lklrd");
+		if (len > iov[first].iov_len && !listed)
+			pmap_qremove(map, npages);
+		moved = len - bp->bio_resid;
+		done += moved;
+		uio->uio_resid -= moved;
+		uio->uio_offset += moved;
+		if (moved == 0)
+			break;					/* the end of the disk, or an error */
+		for (i = first; moved != 0; i++) {
+			size_t n = MIN(moved, iov[i].iov_len);
+
+			iov[i].iov_base = (char *)iov[i].iov_base + n;
+			iov[i].iov_len -= n;
+			moved -= n;
+		}
+	}
+	if (map != 0)
+		kva_free(map, max + PAGE_SIZE);
+	g_destroy_bio(bp);
+	free(pages, M_TEMP);
+	dev_relthread(dev, ref);
+	fdrop(fp, td);
+	td->td_retval[0] = done;
+	return (error);
+}
+
+static int
+native_preadv(struct thread *td, int fd, struct uio *uio, off_t offset)
+{
+	return (native_disk_rw(td, fd, uio, offset, false));
+}
+
+static int
+native_pwritev(struct thread *td, int fd, struct uio *uio, off_t offset)
+{
+	return (native_disk_rw(td, fd, uio, offset, true));
+}
+#else
+#define native_preadv kern_preadv
+#define native_pwritev kern_pwritev
+#endif
 
 /* 14's plain malloc rejects M_EXEC and small UMA objects remain NX. */
 void *
@@ -1149,8 +1275,8 @@ lkl_native_tables(struct lkl_kimports *i, struct lkl_kabi *k)
 	/* BOOT's vnode-backed disk worker uses kernel-space uios, not user I/O. */
 	BIND(kern_openat, kern_openat);
 	BIND(kern_close, kern_close);
-	BIND(kern_preadv, kern_preadv);
-	BIND(kern_pwritev, kern_pwritev);
+	BIND(kern_preadv, native_preadv);
+	BIND(kern_pwritev, native_pwritev);
 	BIND(kern_fsync, kern_fsync);
 	i->fget = native_fget;
 	BIND(finstall, finstall);
