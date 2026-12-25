@@ -134,6 +134,7 @@ jobs:
       - name: Run snapshot-compatible host tests
         env:
           LKL_KERNEL_SRC: ${{ runner.temp }}/lkl-upstream
+          LKL_SOURCE: ${{ runner.temp }}/lkl-upstream
           TESTS: ${{ inputs.tests }}
           SHARD: ${{ matrix.shard }}
         run: |
