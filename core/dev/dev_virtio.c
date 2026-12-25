@@ -452,7 +452,7 @@ dev_virtio_queue_peek(struct dev_vdev *dev, u32 qidx, struct dev_vq_peek *out)
         return -1;
     q = &dev->queue[qidx];
     dev_memset(out, 0, sizeof(*out));
-    if (!q->ready || q->avail == NULL || q->used == NULL)
+    if (!__atomic_load_n(&q->ready, __ATOMIC_ACQUIRE) || q->avail == NULL || q->used == NULL)     /* no lock: any thread, beside a reset */
         return -1;
     out->used_idx = get_used_idx(q);
     out->used_event = get_used_event(q);
@@ -826,7 +826,7 @@ set_status(struct dev_vdev *dev, u32 val)
         if (dev->ops->reset != NULL)
             dev->ops->reset(dev);
         for (i = 0; i < dev->nqueues; i++)
-            dev->queue[i].ready = 0;
+            __atomic_store_n(&dev->queue[i].ready, 0, __ATOMIC_RELAXED);
         for (i = dev->nqueues; i != 0; i--)
             dev_ops->mutex_unlock(dev->queue[i - 1].process_lock);
     }
@@ -964,7 +964,7 @@ virtio_write_unlocked(void *data, int offset, void *res, int size)
         if (val && q->ready)
             break;
 #endif
-        q->ready = val ? (u32)queue_enable(q) : 0;
+        __atomic_store_n(&q->ready, val ? (u32)queue_enable(q) : 0, __ATOMIC_RELEASE);
         break;
     case MMIO_QUEUE_DESC_LOW:   set_low(&q->desc_addr, val); break;
     case MMIO_QUEUE_DESC_HIGH:  set_high(&q->desc_addr, val); break;
@@ -1058,7 +1058,7 @@ dev_virtio_reset(struct dev_vdev *dev)
     dev_ops->mutex_unlock(dev->irq_lock);
 #endif
     for (i = 0; i < dev->nqueues; i++)
-        dev->queue[i].ready = 0;
+        __atomic_store_n(&dev->queue[i].ready, 0, __ATOMIC_RELAXED);
 #ifdef LKL_SMP
     for (i = dev->nqueues; i != 0; i--)
         dev_ops->mutex_unlock(dev->queue[i - 1].process_lock);
@@ -1094,7 +1094,7 @@ queue_set_unlocked(struct dev_vdev *dev, u32 qidx, int field, u64 val)
     if (field == DEV_VQ_READY) {
         if (val && q->ready)
             return 0;                   /* already enabled: re-running the enable would restart the indices under live requests */
-        q->ready = val ? (u32)queue_enable(q) : 0;
+        __atomic_store_n(&q->ready, val ? (u32)queue_enable(q) : 0, __ATOMIC_RELEASE);
         return 0;
     }
     if (q->ready)
