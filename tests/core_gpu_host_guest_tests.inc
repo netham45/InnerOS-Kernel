@@ -1057,6 +1057,53 @@ static void test_guest_blob_importer_goes_on(void)
     check_baseline("guest-blob-importer-goes-on");
 }
 
+/* A Vulkan window gets new images: the X server still has to prove that it is done with an old one, so its attach of a new image waits, and with it the compositor's attach of the same image.  What the
+ * compositor sends next names that image: it waits too. */
+static void test_guest_blob_attach_order(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    static u32 gl[14];
+    struct vreq q[3];
+    const struct srv_log *l;
+    struct ment e;
+    u32 ids[4], n = 0, used, i;
+    u8 *buf;
+
+    virgl_up(&gc);
+    __atomic_store_n(&gpu_staging, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.import_support, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(c_ctx_create(1, 4) == VR_OK && c_ctx_create(31, 2) == VR_OK && c_ctx_create(32, 2) == VR_OK);
+    CHECK(virgl_create(90, SF_XRGB, 16, 8) == VR_OK && virgl_attach_runs_n(90, ram_alloc(4096, 4096), 1, 16 * 8 * 4) == VR_OK && c_res(VC_ATTACH, 32, 90) == VR_OK);
+    buf = ram_alloc(2 * 65536, GUEST_UNIT);
+    e.addr = (u64)(unsigned long)buf;
+    e.len = 65536;
+    e.pad = 0;
+    CHECK(c_blob_pages(1, 50, 2 /* SHAREABLE */, 9, 65536, &e, 1, NULL) == VR_OK && c_res(VC_ATTACH, 31, 50) == VR_OK);
+    l = srv_nth(-1, 0x100, 0);
+    CHECK(l != NULL);
+    __atomic_store_n(&S.retire_hold_conn, l != NULL ? l->conn : -1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.retire_hold_kind, VT_RET_OWNER, __ATOMIC_SEQ_CST);            /* the X server's GL work with the old image goes on */
+    CHECK(c_res(VC_UNREF, 0, 50) == VR_OK && srv_wait_count(-1, 0x110, 1, 3000));
+    e.addr += 65536;
+    CHECK(c_blob_pages(1, 51, 2, 10, 65536, &e, 1, NULL) == VR_OK);
+    virgl_stream_cmd(gl, 90, 0, 0, 16, 8, 16 * 4, 0, 1);
+    q[0] = c_res_post(VC_ATTACH, 31, 51);
+    q[1] = c_res_post(VC_ATTACH, 32, 51);
+    q[2] = c_submit_post(32, 0, 0, 0, gl, sizeof(gl), sizeof(gl), 1);
+    CHECK(vg_wait(&q[2], &used, 300) != 0 && srv_count(-1, 0x100) == 1);              /* not before the attach in front of it */
+    __atomic_store_n(&S.retire_hold_kind, 0, __ATOMIC_SEQ_CST);
+    for (i = 0; i < 3; i++)
+        CHECK(vg_wait(&q[i], &used, 3000) == 0 && resp_type(&q[i]) == VR_OK);
+    CHECK(srv_count(-1, 0x100) == 3 && gs().resp_err == 0 && gs().ctx_lost == 0);
+    proofs_wait(ids, &n, 1, 3000);
+    CHECK(n == 1 && ids[0] == 50);
+    CHECK(c_ctx_destroy(31) == VR_OK && c_ctx_destroy(32) == VR_OK && c_ctx_destroy(1) == VR_OK);
+    gpu_down();
+    check_baseline("guest-blob-attach-order");
+}
+
 /* A server that proves the release only later: the device teardown asks again (with every HALT waiting meanwhile) until it does; the record is then empty. */
 static void *release_unstick(void *arg)
 {

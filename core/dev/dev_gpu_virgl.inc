@@ -1682,6 +1682,10 @@ retire_depends(struct gpu_dev *g, struct gpu_job *j)
             if ((j->hdr.type == VGPU_CMD_CTX_DESTROY && c != NULL && qr != NULL && res_has_import(qr, ctx_slot(g, c))) ||
                 (rid != 0 && r != qr && retire_queue_uses(g, q->ret_head, j, rid, r)))
                 dep = q;
+            /* An attach waits there behind another program's attach of the same new image: what its context sends next names the image and must not overtake it. */
+            for (const struct gpu_job *p = q->ret_head; c != NULL && dep == NULL && p != NULL && p->order < j->order; p = p->next)
+                if (p->hdr.ctx_id == c->id)
+                    dep = q;
             continue;
         }
         int hit;

@@ -392,6 +392,7 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "guest_storage_detach_busy") == 0) RUN(test_guest_storage_detach_busy);
     if (only == NULL || strcmp(only, "guest_blob_virgl_import") == 0) RUN(test_guest_blob_virgl_import);
     if (only == NULL || strcmp(only, "guest_blob_importer_goes_on") == 0) RUN(test_guest_blob_importer_goes_on);
+    if (only == NULL || strcmp(only, "guest_blob_attach_order") == 0) RUN(test_guest_blob_attach_order);
     if (only == NULL || strcmp(only, "guest_teardown_late") == 0) RUN(test_guest_teardown_late);
     if (only == NULL || strcmp(only, "venus_order_model") == 0) RUN(test_venus_order_model);
     if (only == NULL || strcmp(only, "guest_ctx_closing") == 0) RUN(test_guest_ctx_closing);
