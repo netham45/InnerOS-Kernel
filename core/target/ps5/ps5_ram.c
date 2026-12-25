@@ -1409,12 +1409,12 @@ int lkl_target_ram_ctl(void *td, struct lkl_ctl_ram_args *a)
         e = ram_arena_step(a->count);
         break;
     case LKL_RAM_MAP_ROOM: {
-        struct ps5_ptpool pool;
-        const ps5_u64 need = (a->donated + LEAF_2M - 1) / LEAF_2M + 1;   /* one table page per 2 MiB the mapping touches, and one more */
+        const ps5_u64 need = a->donated / LEAF_2M + (a->donated % LEAF_2M != 0) + 1;   /* one table page per 2 MiB the mapping touches, and one more */
+        const int room = need > 0xffffull ? 0 : ps5_ptpool_room((ps5_u32)need);         /* the pool has some 8000 pages in all */
 
-        if (ps5_ptpool_read(&pool) != 0 || pool.unsure)
+        if (room < 0)
             return 6;                                /* ENXIO: unreadable, the caller refuses */
-        a->taken = pool.free >= PS5_PTPOOL_FLOOR && pool.free - PS5_PTPOOL_FLOOR >= need;
+        a->taken = (ps5_u32)room;
         return 0;                                    /* the other outputs stay what the caller passed */
     }
     case LKL_RAM_PROBE: {

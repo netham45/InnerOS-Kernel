@@ -3584,12 +3584,14 @@ static void test_map_room(void)
 {
     struct lkl_ctl_ram_args a;
     struct { char pad[8]; void *proc; char pad2[0x400]; } td;
+    unsigned acq, i;
 
     memset(&td, 0, sizeof(td));
     memset(&a, 0, sizeof(a));
     a.size = sizeof(a);
     a.cmd = LKL_RAM_MAP_ROOM;
     pool_setup(4096, PS5_PTPOOL_FLOOR + 76);
+    ps5_ptpool_refresh();
     a.donated = 64ull << 20;                                                     /* 32 + 1 pages */
     CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 1);
     a.donated = 150ull << 20;                                                    /* 75 + 1: exactly the room */
@@ -3599,7 +3601,26 @@ static void test_map_room(void)
     pool_setup(4096, PS5_PTPOOL_FLOOR - 1);
     a.donated = 2ull << 20;
     CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 0);
+
+    /* Far from the floor the last refresh answers without a walk, less what was promised since; what it leaves unsure is counted under the mutex. */
+    pool_setup(4096, 2 * PS5_PTPOOL_FLOOR + 100);
+    ps5_ptpool_refresh();
+    acq = n_poolacq;
+    for (i = 0; i < 50; i++)                                                     /* 2 pages each */
+        CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 1);
+    CHECK(n_poolacq == acq);
+    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 1 && n_poolacq == acq + 1);
+    pool_setup(4096, 2 * PS5_PTPOOL_FLOOR + 1);                                  /* one page short of the margin: counted, and there is room */
+    ps5_ptpool_refresh();
+    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 1 && n_poolacq == acq + 2);
+    pool_setup(4096, PS5_PTPOOL_FLOOR + 1);
+    ps5_ptpool_refresh();
+    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 0 && n_poolacq == acq + 3);
+    a.donated = ~0ull;
+    CHECK(lkl_target_ram_ctl(&td, &a) == 0 && a.taken == 0);
     pool_setup(0, 0);
+    a.donated = 2ull << 20;
+    CHECK(lkl_target_ram_ctl(&td, &a) == 6);
 }
 
 /* host_mem.c end to end with RAM = the DMAP: BOOT's reserve, shmem_init/mmap, Linux's vmalloc window as its own reservation, an alias in the window, release */

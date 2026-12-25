@@ -118,6 +118,9 @@ void ps5_ptres_stats_get(struct ps5_ptres_stats *out);
 void ps5_ptpool_bind(ps5_u64 text_base);
 /* 0, or 6 (ENXIO: unbound or no pool struct). */
 int ps5_ptpool_read(struct ps5_ptpool *out);
+/* May a mapping take `need` table pages of domain 0's pool and leave PS5_PTPOOL_FLOOR free?  1 = yes, 0 = no, -1 = the pool cannot be read.  A program that loads asks thousands of times, and a walk reads
+ * every free node under the mutex all of Sony's page tables share: the pool is walked only when the last refresh, less what was promised since, leaves no wide margin. */
+int ps5_ptpool_room(ps5_u32 need);
 /* The once-a-second gauge refresh (called by the trail carrier): the same walk without the pool's mutex, feeding last_free/min_free only.  Never refuses anything. */
 void ps5_ptpool_refresh(void);
 
