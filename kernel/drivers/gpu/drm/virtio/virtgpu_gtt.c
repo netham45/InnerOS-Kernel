@@ -18,9 +18,9 @@
  * Freeing: the device answers UNREF of guest-page storage at once; the pages stay the device's until their id comes back in LKL_PROOFS (the GPU can no longer
  * reach them).  An uncertain create (ERR_UNSPEC, no answer) is kept the same way.  Until then the id stays reserved and the pages stay taken.
  *
- * Limits (virtgpu_gtt_policy.h): there is no GPU memory of its own.  A buffer is granted from what Linux has or can free when it is asked for, by dropping page
- * cache and by swapping programs, down to a floor that keeps the system alive (for games a little earlier than for the desktop); a freed one is ordinary memory
- * again.  What does not fit is ENOMEM, after a bounded wait only when memory freed moments ago would make it fit.  A GPU allocation never invokes the OOM killer, and the OOM killer waits briefly for a
+ * Limits (virtgpu_gtt_idle.h): there is no GPU memory of its own, and none that is kept for programs.  A buffer is granted from what is free when it is asked for and
+ * from what nobody used in the last seconds: page cache is dropped, programs' pages are swapped out.  A freed buffer is ordinary memory again.  What does not fit is
+ * ENOMEM, after a bounded wait only when memory freed moments ago would make it fit.  A GPU allocation never invokes the OOM killer, and the OOM killer waits briefly for a
  * killed process's GPU pages before it picks another victim.  The allocating process's memory cgroup is charged a buffer's bytes until they are free.
  */
 #include <linux/dma-mapping.h>
@@ -47,6 +47,7 @@
 
 #include "virtgpu_contig.h"
 #include "virtgpu_drv.h"
+#include "virtgpu_gtt_idle.h"
 #include "virtgpu_gtt_policy.h"
 
 #define VGTT_BLOCK		SZ_2M
@@ -56,7 +57,6 @@
 #define VGTT_UNIT_PAGES		(VGTT_UNIT >> PAGE_SHIFT)
 static_assert(VGTT_BUDDY_UNITS == VGTT_BLOCK / VGTT_UNIT);
 #define VGTT_READY_BLOCKS	32				/* the games' stock: 64 MiB of cleared 2 MiB blocks (the desktop's: vgtt_stock_blocks) */
-#define VGTT_KERNEL_ROOM	(768ULL << 20)			/* of the normal zone, never for GPU buffers: the kernel's own memory (350 MiB at its peak on the console) */
 #define VGTT_LOOK_AGAIN		HZ				/* after no unused page cache was found for the stocks */
 #define VGTT_SPARE		2
 #define VGTT_REFILL_BATCH	8				/* blocks per refill run */
@@ -199,8 +199,6 @@ static struct {
 	spinlock_t sub_lock;
 	struct rb_root_cached runs[VGTT_BUDDY_ORDERS - 1];	/* shared blocks with a free run of order o, lowest address first */
 
-	atomic_t nnormal;		/* blocks taken from the normal zone */
-
 	spinlock_t ready_lock;		/* the stocks */
 	struct list_head ready[3];	/* 2 MiB blocks by page->lru: [0] desktop, [1] game, both cleared, [VGTT_SPARE] what emptying a place gave beside the block asked for */
 	unsigned int nready[3];
@@ -324,21 +322,14 @@ bool lkl_virtgpu_oom_victim_holds(struct task_struct *p)
 
 /* ---- what there is ---- */
 
-/*
- * What buffers of class @cls could get at this moment: free memory and page cache (Linux moves programs' pages into the screen's areas, so what is free there
- * counts), the ready blocks it may take, and the programs' pages that swap has room for.  A page swapped to zram stays in memory, compressed: two thirds of it come free.
- * Never sleeps: the counters are read as they are.
- */
+/* What buffers of class @cls could get at this moment: what nobody uses (virtgpu_gtt_idle.h) and the ready blocks it may take.  Never sleeps. */
 static u64 vgtt_available(enum vgtt_class cls)
 {
-	unsigned long anon = global_node_page_state(NR_ACTIVE_ANON) + global_node_page_state(NR_INACTIVE_ANON);
-	unsigned long swap = max(get_nr_swap_pages(), 0L), in_ram = min(lkl_swap_free_in_ram(), swap);
-	unsigned long zram = min(anon, in_ram), disk = min(anon - zram, swap - in_ram);
 	unsigned int ready = READ_ONCE(vgtt.nready[VGTT_SPARE]);
 
 	if (cls != VGTT_POOL)
 		ready += READ_ONCE(vgtt.nready[1]) + (cls == VGTT_GAME ? 0 : READ_ONCE(vgtt.nready[0]));
-	return ((u64)(max(si_mem_available(), 0L) + zram / 3 * 2 + disk) << PAGE_SHIFT) + (u64)ready * VGTT_BLOCK;
+	return vgtt_idle(cls) + (u64)ready * VGTT_BLOCK;
 }
 
 /* ---- limits ---- */
@@ -473,8 +464,6 @@ static void vgtt_block_put(struct page *page)
 {
 	if (virtio_gpu_contig_unlend(page))
 		return;
-	if (page_zonenum(page) == ZONE_NORMAL)
-		atomic_dec(&vgtt.nnormal);
 	__free_pages(page, VGTT_BLOCK_ORDER);
 }
 
@@ -528,28 +517,23 @@ static enum vgtt_vacated vgtt_block_vacate(unsigned int cost, struct page **page
 }
 
 /*
- * A 2 MiB block of the normal zone, not cleared.  It is the only zone that has room for the kernel's own memory: the last resort, and only while VGTT_KERNEL_ROOM
- * of it stays clear of GPU buffers, which neither move nor can be swapped.
+ * A 2 MiB block of the normal zone, not cleared.  It is the only zone that has room for the kernel's own memory, and GPU buffers neither move nor can be swapped: the
+ * last resort, and only while the kernel can still grow there (vgtt_normal_spare).
  */
 static struct page *vgtt_block_normal(void)
 {
-	const int most = ((long)zone_managed_pages(vgtt_zone(ZONE_NORMAL)) - (long)(VGTT_KERNEL_ROOM >> PAGE_SHIFT)) / (long)VGTT_BLOCK_PAGES;
-	struct page *blocks[VGTT_VACATE_BLOCKS], *page = NULL;
+	struct page *blocks[VGTT_VACATE_BLOCKS], *page;
 	unsigned int i;
 
-	if (atomic_inc_return(&vgtt.nnormal) <= most) {
-		page = vgtt_block_alloc((GFP_HIGHUSER & ~__GFP_DIRECT_RECLAIM) | __GFP_NOMEMALLOC);
-		if (!page && virtio_gpu_vacate(ZONE_NORMAL, VGTT_VACATE_ANY, blocks) == VGTT_VACATED) {
-			page = blocks[0];
-			for (i = 1; i < VGTT_VACATE_BLOCKS; i++)
-				__free_pages(blocks[i], VGTT_BLOCK_ORDER);
-		}
-		if (!page)
-			page = vgtt_block_alloc(GFP_HIGHUSER | __GFP_RETRY_MAYFAIL);
+	if (vgtt_normal_spare() <= 0)
+		return NULL;
+	page = vgtt_block_alloc((GFP_HIGHUSER & ~__GFP_DIRECT_RECLAIM) | __GFP_NOMEMALLOC);
+	if (!page && virtio_gpu_vacate(ZONE_NORMAL, VGTT_VACATE_ANY, blocks) == VGTT_VACATED) {
+		page = blocks[0];
+		for (i = 1; i < VGTT_VACATE_BLOCKS; i++)
+			__free_pages(blocks[i], VGTT_BLOCK_ORDER);
 	}
-	if (!page)
-		atomic_dec(&vgtt.nnormal);
-	return page;
+	return page ?: vgtt_block_alloc(GFP_HIGHUSER | __GFP_RETRY_MAYFAIL);
 }
 
 /* Linux drops page cache and swaps programs out until enough is free to gather blocks from.  False: there was nothing to free. */
@@ -1216,7 +1200,7 @@ static int vgtt_set_limits(struct virtio_gpu_device *vgdev)
 	int ret;
 
 	spin_lock(&vgtt.lock);
-	heap = vgtt_heap(heap + vgtt_ledger_room(&vgtt.led, VGTT_GAME, vgtt_available(VGTT_GAME)));
+	heap = vgtt_heap(heap + vgtt_ledger_room(&vgtt.led, vgtt_available(VGTT_GAME)));
 	spin_unlock(&vgtt.lock);
 	mutex_lock(&vgtt.told_lock);
 	if (heap == vgtt.told) {
@@ -1763,6 +1747,7 @@ int virtio_gpu_gtt_init(struct virtio_gpu_device *vgdev)
 	shrinker_register(vgtt.shrinker);
 	vgtt.oom_nb.notifier_call = vgtt_oom_notify;
 	register_oom_notifier(&vgtt.oom_nb);
+	vgtt_idle_start();
 	WRITE_ONCE(vgtt.running, true);
 	queue_delayed_work(system_unbound_wq, &vgtt.refill_work, 0);
 	queue_delayed_work(system_unbound_wq, &vgtt.pool_work, 0);	/* a change of the wanted count during probe */
@@ -1773,6 +1758,7 @@ int virtio_gpu_gtt_init(struct virtio_gpu_device *vgdev)
 void virtio_gpu_gtt_fini(struct virtio_gpu_device *vgdev)
 {
 	WRITE_ONCE(vgtt.running, false);
+	vgtt_idle_stop();
 	unregister_oom_notifier(&vgtt.oom_nb);
 	shrinker_free(vgtt.shrinker);
 	cancel_delayed_work_sync(&vgtt.refill_work);

@@ -9,11 +9,9 @@
  */
 
 /*
- * All memory is Linux's; programs and GPU buffers share it.  A buffer is granted from what Linux has or can free at that moment (vgtt_available) as long as this
- * much of it is left: what the desktop and a game's own code need in memory to stay alive while the rest of the programs is swapped out.  A small guest keeps a quarter.
+ * All memory is Linux's; programs and GPU buffers share it.  A buffer is granted from what is free or was not used lately at that moment (virtgpu_gtt_idle.h).  No
+ * amount is set aside for anyone.
  */
-#define VGTT_KEEP		(1024ULL << 20)
-#define VGTT_KEEP_DESKTOP	(256ULL << 20)	/* and this much from games: a KWin overview takes 150 to 200 MiB while a game holds all it can get */
 #define VGTT_HEAP_UNIT		(64ULL << 20)	/* what games are told is a multiple of this */
 #define VGTT_HEAP_MIN		(256ULL << 20)	/* and at least this: a program that starts beside a full game still gets the GPU, not the CPU renderer */
 #define VGTT_MAX_PIECES		24576
@@ -34,13 +32,6 @@ struct vgtt_ledger {
 	u32 pieces;
 };
 
-static inline u64 vgtt_keep(u64 total, enum vgtt_class cls)
-{
-	u64 keep = total / 4 < VGTT_KEEP ? total / 4 : VGTT_KEEP;
-
-	return cls == VGTT_GAME ? keep + VGTT_KEEP_DESKTOP : keep;
-}
-
 /*
  * The desktop's ready blocks with @available bytes of memory free or reclaimable (MemAvailable): an eighth of it, 64 to 256 MiB.  A KWin overview takes 150 to
  * 200 MiB of textures in 0.2 s; a guest short of memory keeps it for programs, and buffers then make their own room (virtio_gpu_vacate).
@@ -54,17 +45,15 @@ static inline unsigned int vgtt_stock_blocks(u64 available)
 	return n < VGTT_STOCK_MIN ? VGTT_STOCK_MIN : n > VGTT_STOCK_MAX ? VGTT_STOCK_MAX : (unsigned int)n;
 }
 
-/* How much a class may have of the @available bytes Linux has or can free now. */
-static inline u64 vgtt_ledger_room(const struct vgtt_ledger *l, enum vgtt_class cls, u64 available)
+/* How much of the @available bytes is not promised to others. */
+static inline u64 vgtt_ledger_room(const struct vgtt_ledger *l, u64 available)
 {
-	u64 not = l->promised + vgtt_keep(l->total, cls);
-
-	return available > not ? available - not : 0;
+	return available > l->promised ? available - l->promised : 0;
 }
 
 static inline bool vgtt_ledger_fits(const struct vgtt_ledger *l, enum vgtt_class cls, u64 bytes, u64 available)
 {
-	return cls == VGTT_SCREENS || bytes <= vgtt_ledger_room(l, cls, available);
+	return cls == VGTT_SCREENS || bytes <= vgtt_ledger_room(l, available);
 }
 
 /*
