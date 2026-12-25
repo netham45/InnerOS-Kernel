@@ -536,11 +536,13 @@ enum vgtt_vacated virtio_gpu_vacate(enum zone_type idx, unsigned int cost, struc
 	static unsigned long cursor[MAX_NR_ZONES];
 	unsigned long pfn = vacate_find(&NODE_DATA(0)->node_zones[idx], &cursor[idx], cost);
 	unsigned int i;
+	int ret;
 
 	if (!pfn)
 		return VGTT_VACATE_NONE;
-	if (lkl_alloc_pageblock(pfn, VGTT_VACATE_ORDER, GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN))
-		return VGTT_VACATE_BUSY;
+	ret = lkl_alloc_pageblock(pfn, VGTT_VACATE_ORDER, GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
+	if (ret)
+		return ret == -ENOMEM ? VGTT_VACATE_NOMEM : VGTT_VACATE_BUSY;
 	for (i = 0; i < VGTT_VACATE_BLOCKS; i++)
 		blocks[i] = pfn_to_page(pfn + ((unsigned long)i << VGTT_VACATE_ORDER));
 	return VGTT_VACATED;

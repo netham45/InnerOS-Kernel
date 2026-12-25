@@ -28,7 +28,7 @@ struct vgtt_idle_count {
 };
 
 static struct {
-	u32 pfn[VGTT_IDLE_SLOTS];
+	u32 at[VGTT_IDLE_SLOTS];		/* the pages, from the first of memory: their numbers do not fit, memory is anywhere in the address space */
 	u8 age[VGTT_IDLE_SLOTS];
 	bool was_idle[VGTT_IDLE_SLOTS];		/* a program page that was idle at the last count */
 	unsigned int next;			/* the batch whose turn it is */
@@ -90,13 +90,18 @@ static struct folio *idle_folio(unsigned long pfn)
 	return folio;
 }
 
+static unsigned long idle_pfn(unsigned int i)
+{
+	return node_start_pfn(numa_node_id()) + idle.at[i];
+}
+
 static void idle_look(unsigned int first, unsigned int end)
 {
 	struct folio *last = NULL;
 	unsigned int i;
 
 	for (i = first; i < end; i++, cond_resched()) {
-		struct folio *folio = idle_folio(idle.pfn[i]);
+		struct folio *folio = idle_folio(idle_pfn(i));
 
 		if (!folio) {
 			idle.age[i] = 0;
@@ -141,9 +146,9 @@ static void idle_recount(void)
 		struct folio *folio;
 		unsigned int age;
 
-		if (!pfn_valid(idle.pfn[i]))
+		if (!pfn_valid(idle_pfn(i)))
 			continue;
-		folio = page_folio(pfn_to_page(idle.pfn[i]));
+		folio = page_folio(pfn_to_page(idle_pfn(i)));
 		age = folio_test_idle(folio) ? idle.age[i] : 0;
 		idle.was_idle[i] = age && folio_test_swapbacked(folio);
 		gone += was && !idle.was_idle[i];
@@ -177,13 +182,13 @@ static void idle_work(struct work_struct *work)
 
 void vgtt_idle_start(void)
 {
-	const u64 start = node_start_pfn(numa_node_id()), span = node_spanned_pages(numa_node_id());
+	const u64 span = node_spanned_pages(numa_node_id());
 	unsigned int i;
 
 	for (i = 0; i < VGTT_IDLE_SLOTS; i++) {
 		u64 at = i * span / VGTT_IDLE_SLOTS, end = (i + 1) * span / VGTT_IDLE_SLOTS;
 
-		idle.pfn[i] = start + at + (end > at ? get_random_u32_below(end - at) : 0);
+		idle.at[i] = at + (end > at ? get_random_u32_below(end - at) : 0);
 		idle.age[i] = 0;
 		idle.was_idle[i] = false;
 	}

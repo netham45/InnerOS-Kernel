@@ -42,6 +42,7 @@ void virtio_gpu_contig_fini(void);
 enum vgtt_vacated {
 	VGTT_VACATED,		/* the blocks are the caller's */
 	VGTT_VACATE_BUSY,	/* what was tried did not empty: another place may */
+	VGTT_VACATE_NOMEM,	/* nowhere is a free page to move what was in it to */
 	VGTT_VACATE_NONE	/* no place in the whole zone is worth trying */
 };
 #define VGTT_VACATE_ORDER	(21 - PAGE_SHIFT)				/* compound pages of 2 MiB ... */
