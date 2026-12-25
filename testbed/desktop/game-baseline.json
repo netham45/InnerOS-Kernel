@@ -1,6 +1,6 @@
 {
  "game_level": {
-  "seconds": 10,
+  "seconds": 15,
   "read_again_percent": 5,
   "slowest_buffer_ms": 250,
   "freeze_ms": 100
