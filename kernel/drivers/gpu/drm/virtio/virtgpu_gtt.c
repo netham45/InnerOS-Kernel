@@ -87,7 +87,7 @@ struct vgtt_owner {
 	struct hlist_node node;
 	struct pid *pid;	/* the allocating process (thread group) */
 	unsigned long pages;
-	unsigned long told;	/* the pages it could have had when Vulkan last started in it, its driver's included; 0: it did not */
+	unsigned long told;	/* the most pages it could have had when Vulkan started in it, its driver's included; 0: it did not */
 	unsigned int refs;
 	unsigned long oom_since;	/* jiffies when the OOM killer first waited for it (0: never) */
 };
@@ -109,7 +109,7 @@ struct virtio_gpu_gtt {
 	bool cpu_view;		/* the pages are also the object's shmem pages (Venus blob) */
 	bool pended;		/* waiting for its id in LKL_PROOFS */
 	bool refused;		/* the device answered that it did not map the pages (a create with a ticket): they need no proof */
-	bool told;		/* its program was told that it can have it (vgtt_owner_told) */
+	bool told;		/* its program was told that it can have it (vgtt_owner_add) */
 	struct vgtt_owner *owner;
 	struct obj_cgroup *objcg;	/* the memory cgroup charged its bytes until they are free (NULL: none) */
 	u32 npieces;		/* mem entries: physically adjacent blocks merged */
@@ -271,27 +271,25 @@ found:
 	return o;
 }
 
-static void vgtt_owner_add(struct vgtt_owner *o, unsigned long pages)
-{
-	spin_lock(&vgtt_owner_lock);
-	o->pages += pages;
-	spin_unlock(&vgtt_owner_lock);
-}
-
+/* Vulkan may start several times in a process (an overlay, DXVK beside Zink), and the first start goes on believing its number: the largest counts. */
 static void vgtt_owner_tell(struct vgtt_owner *o, unsigned long pages)
 {
 	spin_lock(&vgtt_owner_lock);
-	o->told = pages;
+	o->told = max(o->told, pages);
 	spin_unlock(&vgtt_owner_lock);
 }
 
-/* A program believes what it was told when it started and fails when it gets less: up to that others that grew since have to give way. */
-static bool vgtt_owner_told(struct vgtt_owner *o, u64 bytes)
+/*
+ * @pages more for the process, from the moment it asks for them; vgtt_owner_put takes them off again.  True: it was told that it can have them.  A program believes
+ * what it was told when it started and fails when it gets less: up to that others that grew since have to give way.
+ */
+static bool vgtt_owner_add(struct vgtt_owner *o, unsigned long pages)
 {
 	bool told;
 
 	spin_lock(&vgtt_owner_lock);
-	told = o->pages + (bytes >> PAGE_SHIFT) <= o->told;
+	o->pages += pages;
+	told = o->pages <= o->told;
 	spin_unlock(&vgtt_owner_lock);
 	return told;
 }
@@ -882,7 +880,7 @@ static int vgtt_begin(u64 bytes, enum vgtt_class cls, struct virtio_gpu_gtt **ou
 		owner = vgtt_owner_get();
 		if (!owner)
 			return -ENOMEM;
-		told = cls == VGTT_GAME && vgtt_owner_told(owner, bytes);
+		told = vgtt_owner_add(owner, bytes >> PAGE_SHIFT) && cls == VGTT_GAME;
 	}
 	ret = vgtt_charge(cls, bytes, told);
 	if (ret)
@@ -917,7 +915,7 @@ err_uncharge:
 	ret = -ENOMEM;
 err_owner:
 	if (owner)
-		vgtt_owner_put(owner, 0);
+		vgtt_owner_put(owner, bytes >> PAGE_SHIFT);
 	return ret;
 }
 
@@ -935,12 +933,12 @@ static void vgtt_abort(struct virtio_gpu_gtt *g)
 	vgtt_uncharge(g->bytes - g->filled, 0);
 	vgtt_free_blocks(g);
 	if (g->owner)
-		vgtt_owner_put(g->owner, 0);
+		vgtt_owner_put(g->owner, g->bytes >> PAGE_SHIFT);
 	vgtt_memcg_put(g);
 	kvfree(g);
 }
 
-/* A filled buffer takes its pieces and counts for its process. */
+/* A filled buffer takes its pieces. */
 static int vgtt_finish(struct virtio_gpu_gtt *g)
 {
 	bool fits;
@@ -953,8 +951,6 @@ static int vgtt_finish(struct virtio_gpu_gtt *g)
 		g->npieces = 0;
 		return -ENOMEM;
 	}
-	if (g->owner)
-		vgtt_owner_add(g->owner, g->bytes >> PAGE_SHIFT);
 	return 0;
 }
 

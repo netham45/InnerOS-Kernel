@@ -445,7 +445,7 @@ struct page *virtio_gpu_contig_lend(void)
 			for (i = 0, k = 1; k < VGTT_CONTIG_PIECES; k++)
 				if (cost[k] < cost[i])
 					i = k;
-			if (cost[i] == U64_MAX)
+			if (cost[i] >= UINT_MAX)	/* tried, or a page in it is under I/O: cma_alloc would wait for that */
 				break;
 			cost[i] = U64_MAX;
 			p = &contig.piece[i];
