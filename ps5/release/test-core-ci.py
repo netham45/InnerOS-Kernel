@@ -76,6 +76,9 @@ def main():
         if name in SKIP:
             print(f'SKIP {test}: {SKIP[name]}', flush=True)
             continue
+        if name.endswith('_uml_host'):
+            print(f'SKIP {test}: boots a User-Mode Linux build; run by the tests.yml uml job', flush=True)
+            continue
         if name in ('core_blob_closure_host', 'ps5_blob_pack_host'):
             print(f'DEFER {test}: run on the newly built blob', flush=True)
             continue
