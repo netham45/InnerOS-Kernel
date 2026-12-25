@@ -438,8 +438,10 @@ static int vgtt_charge(enum vgtt_class cls, u64 bytes, bool told)
 		seq = vgtt.freed_pages;
 		spin_unlock(&vgtt.lock);
 		left = (long)(deadline - jiffies);
-		if (!helps || left <= 0)
+		if ((!helps && !told) || left <= 0)
 			return -ENOMEM;
+		if (!helps)			/* others were promised the last of it: look again soon, swapping goes on */
+			left = min(left, (long)HZ / 10);
 		if (wait_event_killable_timeout(vgtt.free_wq, READ_ONCE(vgtt.freed_pages) != seq, left) < 0)
 			return -EINTR;
 	}
@@ -633,7 +635,7 @@ static struct page *vgtt_block_get(enum vgtt_class cls, bool zero, struct vgtt_c
 			page = vgtt_block_free();
 		if (page)
 			break;
-		if (cls == VGTT_DESKTOP || cls == VGTT_SCREENS)
+		if (cls != VGTT_GAME && cls != VGTT_POOL)
 			page = vgtt_ready_take(1);
 		if (page)
 			goto cleared;
@@ -880,7 +882,9 @@ static int vgtt_begin(u64 bytes, enum vgtt_class cls, struct virtio_gpu_gtt **ou
 		owner = vgtt_owner_get();
 		if (!owner)
 			return -ENOMEM;
-		told = vgtt_owner_add(owner, bytes >> PAGE_SHIFT) && cls == VGTT_GAME;
+		told = vgtt_owner_add(owner, bytes >> PAGE_SHIFT);
+		if (cls != VGTT_GAME)
+			told = cls == VGTT_WINDOWS;
 	}
 	ret = vgtt_charge(cls, bytes, told);
 	if (ret)
@@ -1287,7 +1291,8 @@ static int vgtt_set_limits(struct virtio_gpu_device *vgdev, struct vgtt_owner *o
 	int ret;
 
 	spin_lock(&vgtt.lock);
-	room += vgtt_ledger_room(&vgtt.led, vgtt_available(VGTT_GAME, false));
+	/* a few seconds unused are enough here (VGTT_POOL): beside a program that just started, half of memory is new and still counts as used for a game's buffer */
+	room += vgtt_ledger_room(&vgtt.led, vgtt_available(VGTT_POOL, false));
 	spin_unlock(&vgtt.lock);
 	heap = vgtt_heap(room);
 	if (owner)
@@ -1400,8 +1405,11 @@ int virtio_gpu_gtt_blob_create(struct virtio_gpu_device *vgdev, struct virtio_gp
 			       struct virtio_gpu_object_params *params, struct virtio_gpu_object **bo_ptr)
 {
 	struct virtio_gpu_tickets *tickets = vgtt_tickets(vfpriv);
-	/* Device memory is the game's; the context's rings and reply memory (blob_id 0) are its means of talking, kept with the desktop's */
-	enum vgtt_class cls = params->blob_id ? VGTT_GAME : VGTT_DESKTOP;
+	/*
+	 * Device memory is the game's; the context's rings and reply memory (blob_id 0) are its means of talking, kept with the desktop's.  What it shares are its
+	 * window's images: a game that goes fullscreen makes new ones while its memory is full, and ends if it gets none.
+	 */
+	enum vgtt_class cls = !params->blob_id ? VGTT_DESKTOP : params->blob_flags & VIRTGPU_BLOB_FLAG_USE_SHAREABLE ? VGTT_WINDOWS : VGTT_GAME;
 	struct virtio_gpu_sync_late late;
 	struct drm_gem_shmem_object *shmem;
 	struct virtio_gpu_mem_entry *ents;

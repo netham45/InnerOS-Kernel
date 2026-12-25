@@ -21,6 +21,7 @@
 enum vgtt_class {
 	VGTT_GAME,	/* Venus device memory */
 	VGTT_DESKTOP,	/* virgl contexts and Venus rings / reply memory */
+	VGTT_WINDOWS,	/* a Vulkan program's window images: refused only when nothing is left to swap out */
 	VGTT_POOL,	/* the device's pool chunks: its driver-internal memory */
 	VGTT_SCREENS,	/* screen buffers in their own areas, and the compositor's wherever they are: never refused */
 	VGTT_CLASSES
