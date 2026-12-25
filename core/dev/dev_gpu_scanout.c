@@ -13,7 +13,7 @@
  *                                 rewrites the backing between its transfer and its flush shows the newer pixels: stock drivers wait for the flip event first.)
  *   SET_SCANOUT                   scanout_id 0; resource 0 unbinds; otherwise the rect inside the resource becomes the surface size, regardless of the advertised
  *                                 mode or the resource's full size; a size change resizes the presenter's buffers (every held flush completes first).
- *   SET_SCANOUT_BLOB              scanout 0; a host Venus SHM blob is exported as a pinned sampled image; any failed export refuses the bind, and no path copies blob rows.
+ *   SET_SCANOUT_BLOB              scanout 0; a Venus blob (guest pages, or a host SHM object) is exported as a pinned sampled image; any failed export refuses the bind, and no path copies blob rows.
  *   RESOURCE_FLUSH                a flush of the bound resource that intersects the scanout rect queues behind the frame in flight: all queued flushes merge into ONE frame (damage = their
  *                                 union) that is presented when the previous frame's callback arrived and a buffer is free; every merged flush completes at that frame's callback (fenced
  *                                 flushes: the fence signals then; the driver's page-flip event follows, kernel patch L4). A presenter that misses the callback cannot hold a flush beyond
@@ -2109,8 +2109,8 @@ do_set_scanout_blob(struct gpu_dev *g, struct gpu_job *j)
         reply(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
         return;
     }
-    if (r->fd < 0) {
-        lkl_printf("ps5: gpu Venus blob scanout res=%u refused: no shareable fd backing (never copied)\n", r->id);
+    if (r->fd < 0 && r->gents == NULL) {
+        lkl_printf("ps5: gpu Venus blob scanout res=%u refused: neither guest pages nor a shareable fd behind it (never copied)\n", r->id);
         gpu_trace_sc_bind(g, GPU_SC_KIND_BLOB, r->id, c.format, c.r.w, c.r.h, GPU_SC_BIND_IO);
         GPU_IO_ERR(g);
         reply(g, j, VGPU_RESP_ERR_UNSPEC);

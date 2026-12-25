@@ -1147,6 +1147,9 @@ static void test_wl_zc_venus_blob(void)
     struct wm_req r;
     const struct srv_log *l;
     struct lkl_gpu_stats s0;
+    struct ment e;
+    u32 srv = 0;
+    int n;
 
     srv_reset();
     __atomic_store_n(&gpu_zc_present, 1, __ATOMIC_SEQ_CST);
@@ -1183,6 +1186,17 @@ static void test_wl_zc_venus_blob(void)
     CHECK(gs().ctx_lost == s0.ctx_lost && gs().ctx_live == s0.ctx_live);
     /* the context still serves another blob afterwards */
     CHECK(sc_set_blob(21, full, W, H, 2, 4 * W, 0) == VR_OK);
+    CHECK(gs().ctx_lost == s0.ctx_lost);
+    /* a blob over the guest's own pages, as every Venus allocation of a guest is now: it has no descriptor, and is shown the same way */
+    e.addr = (u64)(unsigned long)ram_alloc(4u << 20, 65536);
+    e.len = 4u << 20;
+    e.pad = 0;
+    CHECK(c_blob_pages(12, 22, 3, 0x00c0ffee1234567aull, 4u << 20, &e, 1, &srv) == VR_OK && srv != 0);
+    n = srv_count(-1, 0x111);
+    CHECK(sc_set_blob(22, full, W, H, 2, 4 * W, 0) == VR_OK);
+    l = srv_nth(-1, 0x111, n);
+    CHECK(l != NULL && l->len == 10 && l->w[0] == srv && l->w[1] == W && l->w[2] == H);
+    CHECK(WM_WAIT(wm_count(WMK_ZCMGR, 0) == 3, 2000));
     CHECK(gs().ctx_lost == s0.ctx_lost);
     CHECK(c_ctx_destroy(12) == VR_OK);
     wl_down_all();
