@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -114,20 +115,42 @@ static uint64_t word(uint64_t index)
     return x ^ x >> 31;
 }
 
-/* ---- the longest time a thread that only sleeps 10 ms was late: a freeze of the guest ---- */
+/* ---- the longest time a thread that only sleeps 10 ms was late: a freeze of the guest, and how much of it the thread was ready and had no CPU, or read a page ---- */
 static atomic_bool stop_beat;
-static double worst_beat;
+static double worst_beat, worst_no_cpu;
+static long worst_reads;
 static atomic_int why;                        /* the last refusal */
+
+static double no_cpu(int stat)
+{
+    char text[96] = "";
+    unsigned long long ran, queued = 0;
+    if (pread(stat, text, sizeof text - 1, 0) <= 0 || sscanf(text, "%llu %llu", &ran, &queued) != 2) return -1e-3;
+    return queued / 1e9;
+}
 
 static void *beat(void *unused)
 {
     (void)unused;
+    const int stat = open("/proc/thread-self/schedstat", O_RDONLY);
+    struct rusage use;
+    double queued = no_cpu(stat);
+    getrusage(RUSAGE_THREAD, &use);
+    long reads = use.ru_majflt;
     for (double last = now(); !stop_beat; ) {
         usleep(10000);
-        const double t = now();
-        if (t - last > worst_beat) worst_beat = t - last;
+        const double t = now(), q = no_cpu(stat);
+        getrusage(RUSAGE_THREAD, &use);
+        if (t - last > worst_beat) {
+            worst_beat = t - last;
+            worst_no_cpu = q < 0 ? q : q - queued;
+            worst_reads = use.ru_majflt - reads;
+        }
         last = t;
+        queued = q;
+        reads = use.ru_majflt;
     }
+    close(stat);
     return NULL;
 }
 
@@ -565,9 +588,9 @@ static int play(const char *dir, uint64_t gpu_mib, uint64_t own_mib, uint64_t re
         for (unsigned i = 0; i < nbuffers; i++) if (game.buffers[i].handle) got += game.bytes[i];
         const long long own = proc("/proc/self/status", "RssAnon") + proc("/proc/self/status", "VmSwap");
         printf("{\"level\": %u, \"seconds\": %.2f, \"free_s\": %.2f, \"read_mib\": %llu, \"gpu_mib\": %llu, \"asked_mib\": %llu, \"slowest_buffer_ms\": %.0f, "
-               "\"own_mib\": %lld, \"frames\": %u, \"late_frames\": %u, \"worst_frame_ms\": %.0f, \"freeze_ms\": %.0f, \"wrong\": %d, \"refused\": %d, \"why\": %d",
+               "\"own_mib\": %lld, \"frames\": %u, \"late_frames\": %u, \"worst_frame_ms\": %.0f, \"freeze_ms\": %.0f, \"freeze_no_cpu_ms\": %.0f, \"freeze_page_reads\": %ld, \"wrong\": %d, \"refused\": %d, \"why\": %d",
                game.level, loaded - start, freed - start, game.read / MIB, (unsigned long long)(got / MIB), (unsigned long long)gpu_mib, slowest * 1000,
-               own >> 10, show.frames, show.late, show.worst * 1000, worst_beat * 1000, wrong, refused - game.refused, why);
+               own >> 10, show.frames, show.late, show.worst * 1000, worst_beat * 1000, worst_no_cpu * 1000, worst_reads, wrong, refused - game.refused, why);
         game.refused = refused;
         for (int i = 0; i < 4; i++) {
             const long long d = proc("/proc/vmstat", names[i]) - before[i];
