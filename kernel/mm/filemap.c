@@ -42,6 +42,8 @@
 #include <linux/psi.h>
 #include <linux/ramfs.h>
 #include <linux/page_idle.h>
+#include <linux/blkdev.h>
+#include <linux/swap_disk.h>
 #include <linux/migrate.h>
 #include <linux/pipe_fs_i.h>
 #include <linux/splice.h>
@@ -3134,6 +3136,51 @@ static int lock_folio_maybe_drop_mmap(struct vm_fault *vmf, struct folio *folio,
 	return 1;
 }
 
+/* InnerOS: was one of these pages in memory before, and thrown out?  (It left its shadow.) */
+static bool filemap_was_here(struct address_space *mapping, pgoff_t first, unsigned long nr)
+{
+	XA_STATE(xas, &mapping->i_pages, first);
+	bool was = false;
+	void *entry;
+
+	rcu_read_lock();
+	xas_for_each(&xas, entry, first + nr - 1) {
+		if (xas_retry(&xas, entry))
+			continue;
+		was = xa_is_value(entry);
+		if (was)
+			break;
+	}
+	rcu_read_unlock();
+	return was;
+}
+
+/*
+ * InnerOS: a program that comes back to code and data that were thrown out faults on them one after the other, and waits for a disk read each time: opening the menu beside
+ * a big program took a second of that.  The disk serves several reads in the time of one.  So the host blocks nearby that were in memory before come along with the first
+ * (up to swap's number, swap_state.c), as long as there is free memory for them.
+ */
+static void filemap_bring_back(struct file *file, struct address_space *mapping, pgoff_t index)
+{
+	const long block = SZ_64K / PAGE_SIZE, at = round_down(index, block);
+	unsigned int n = 0;
+	struct blk_plug plug;
+	long d;
+
+	blk_start_plug(&plug);
+	for (d = block; d <= SWAP_BACK_SPAN && n < SWAP_BACK_BLOCKS; d = d > 0 ? -d : -d + block) {
+		DEFINE_READAHEAD(ractl, file, &file->f_ra, mapping, at + d);
+
+		if (at + d < 0 || !filemap_was_here(mapping, at + d, block))
+			continue;
+		if (!user_pages_above(WMARK_LOW))
+			break;
+		force_page_cache_ra(&ractl, block);
+		n++;
+	}
+	blk_finish_plug(&plug);
+}
+
 /*
  * Synchronous readahead happens when we don't even find a page in the page
  * cache at all.  We don't want to perform IO under the mmap sem, so if we have
@@ -3150,6 +3197,7 @@ static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
 	struct file *fpin = NULL;
 	unsigned long vm_flags = vmf->vma->vm_flags;
 	unsigned int mmap_miss;
+	bool back;
 
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
 	/* Use the readahead code, even if readahead is disabled */
@@ -3189,8 +3237,10 @@ static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
 	/*
 	 * Do we miss much more than hit in this file? If so,
 	 * stop bothering with read-ahead. It will only hurt.
+	 * InnerOS: not when what was in memory comes back.
 	 */
-	if (mmap_miss > MMAP_LOTSAMISS)
+	back = filemap_was_here(mapping, vmf->pgoff, 1);
+	if (mmap_miss > MMAP_LOTSAMISS && !back)
 		return fpin;
 
 	/*
@@ -3207,6 +3257,8 @@ static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
 	ra->async_size = ra->ra_pages / 4;
 	ractl._index = ra->start;
 	page_cache_ra_order(&ractl, ra, 0);
+	if (back)
+		filemap_bring_back(file, mapping, vmf->pgoff);
 	return fpin;
 }
 

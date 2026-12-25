@@ -6424,6 +6424,19 @@ static bool wait_for_swap_out(struct scan_control *sc, bool *enough)
 }
 
 /*
+ * LKL: nothing could go, and some folios only because they were looked at a moment ago: wait once until a second look tells, instead of taking more and more from every
+ * program whatever its age (lkl_by_age ends below this priority).  For kswapd and GPU buffers: a program's page fault does not wait here.
+ */
+static void wait_to_look_again(struct scan_control *sc)
+{
+	if (sc->priority != DEF_PRIORITY - 8 || sc->nr_reclaimed || !sc->too_soon || sc->waited)
+		return;
+	sc->waited = 1;
+	schedule_timeout_idle(LKL_LOOK_AGAIN);
+	sc->priority = DEF_PRIORITY - 4;
+}
+
+/*
  * This is the main entry point to direct page reclaim.
  *
  * If a full scan of the inactive list fails to free enough memory then we
@@ -7266,6 +7279,7 @@ restart:
 		if (nr_boost_reclaim && !nr_reclaimed)
 			break;
 
+		wait_to_look_again(&sc);
 		if (raise_priority || !nr_reclaimed)
 			sc.priority--;
 	} while (sc.priority >= 1);
@@ -7600,12 +7614,8 @@ unsigned long lkl_reclaim_pages(unsigned long nr)
 		for (sc.priority = DEF_PRIORITY; sc.priority >= 0 && sc.nr_reclaimed + written < nr; sc.priority--) {
 			shrink_node(pgdat, &sc);
 			written = max(node_page_state(pgdat, NR_WRITEBACK) - before, 0L);
-			/* nothing could go before a second look tells: wait for it, instead of taking more and more from every program whatever its age (lkl_by_age ends here) */
-			if (sc.priority == DEF_PRIORITY - 8 && !sc.nr_reclaimed && !written && sc.too_soon && !sc.waited) {
-				sc.waited = 1;
-				schedule_timeout_idle(LKL_LOOK_AGAIN);
-				sc.priority = DEF_PRIORITY - 4;
-			}
+			if (!written)
+				wait_to_look_again(&sc);
 		}
 	}
 	set_task_reclaim_state(current, NULL);

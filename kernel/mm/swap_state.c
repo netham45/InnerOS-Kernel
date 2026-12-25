@@ -898,6 +898,80 @@ skip:
 	return folio;
 }
 
+/*
+ * InnerOS: the pages of the same program around a page that is being read from the disk went to the disk as well, and the program needs them next (filemap_bring_back() says
+ * what that costs).  Their host blocks are read beside it, up to SWAP_BACK_BLOCKS, the nearest first, as long as there is free memory for them.
+ */
+static void swap_bring_back(struct vm_fault *vmf, swp_entry_t target, struct mempolicy *mpol, pgoff_t ilx)
+{
+	const gfp_t gfp = (GFP_HIGHUSER_MOVABLE & ~__GFP_DIRECT_RECLAIM) | __GFP_NOWARN;
+	const unsigned long start = max(vmf->vma->vm_start, vmf->address & PMD_MASK);
+	const unsigned long end = min(vmf->vma->vm_end, (vmf->address & PMD_MASK) + PMD_SIZE);
+	struct swap_info_struct *si = swp_swap_info(target);
+	const bool in_ram = data_race(si->flags) & SWP_SYNCHRONOUS_IO;
+	pgoff_t seen[SWAP_BACK_BLOCKS + 1], chunk[SWAP_DISK_CHUNK];
+	unsigned int n = 0, k;
+	struct blk_plug plug;
+	long d;
+
+	if (in_ram && !swap_disk_neighbours(target, chunk))
+		return;
+	seen[n++] = in_ram ? chunk[0] : round_down(swp_offset(target), SWAP_DISK_CHUNK);
+	blk_start_plug(&plug);
+	for (d = 1; d <= SWAP_BACK_SPAN && n <= SWAP_BACK_BLOCKS; d = d > 0 ? -d : -d + 1) {
+		const unsigned long addr = (vmf->address & PAGE_MASK) + d * PAGE_SIZE;
+		int nr = SWAP_DISK_CHUNK, i;
+		swp_entry_t entry;
+		pte_t *ptep, pte;
+
+		if (addr < start || addr >= end)
+			continue;
+		ptep = pte_offset_map(vmf->pmd, addr);
+		if (!ptep)
+			break;
+		pte = ptep_get_lockless(ptep);
+		pte_unmap(ptep);
+		if (!is_swap_pte(pte))
+			continue;
+		entry = pte_to_swp_entry(pte);
+		if (non_swap_entry(entry) || swp_type(entry) != swp_type(target) || test_bit(swp_offset(entry), si->zeromap))
+			continue;
+		if (in_ram)
+			nr = swap_disk_neighbours(entry, chunk);
+		else
+			for (i = 0; i < nr; i++)
+				chunk[i] = round_down(swp_offset(entry), SWAP_DISK_CHUNK) + i;
+		if (!nr)
+			continue;
+		for (k = 0; k < n && seen[k] != chunk[0]; k++)
+			;
+		if (k < n)
+			continue;
+		if (!user_pages_above(WMARK_LOW))
+			break;
+		seen[n++] = chunk[0];
+		for (i = 0; i < nr; i++) {
+			struct folio *folio;
+			bool new;
+
+			if (!chunk[i] || chunk[i] >= si->max)	/* 0 is the swap header */
+				continue;
+			folio = __read_swap_cache_async(swp_entry(swp_type(target), chunk[i]), gfp, mpol, ilx, &new, false);
+			if (!folio)
+				continue;
+			if (new) {
+				swap_read_folio(folio, NULL);
+				folio_set_readahead(folio);
+				count_vm_event(SWAP_RA);
+			}
+			folio_put(folio);
+		}
+	}
+	blk_finish_plug(&plug);
+	if (n > 1)
+		lru_add_drain();
+}
+
 /**
  * swapin_readahead - swap in pages in hope we need them soon
  * @entry: swap entry of this memory
@@ -921,6 +995,8 @@ struct folio *swapin_readahead(swp_entry_t entry, gfp_t gfp_mask,
 	folio = swap_use_vma_readahead() ?
 		swap_vma_readahead(entry, gfp_mask, mpol, ilx, vmf) :
 		swap_cluster_readahead(entry, gfp_mask, mpol, ilx);
+	if (folio && !folio_test_uptodate(folio))
+		swap_bring_back(vmf, entry, mpol, ilx);
 	mpol_cond_put(mpol);
 
 	return folio;

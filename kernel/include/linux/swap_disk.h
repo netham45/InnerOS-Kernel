@@ -27,6 +27,11 @@ int swap_disk_off_unregister(struct notifier_block *nb);
  * included; @offsets gets their places on the swap device, unless it is NULL.
  */
 #define SWAP_DISK_CHUNK	16
+
+/* What comes back with a page a program waits for: so many more host blocks, that are at most so many pages away.  With its own as many as the core reads at once. */
+#define SWAP_BACK_BLOCKS	7
+#define SWAP_BACK_SPAN		256
+
 #ifdef CONFIG_SWAP
 int swap_disk_neighbours(swp_entry_t entry, pgoff_t offsets[SWAP_DISK_CHUNK]);
 #else
