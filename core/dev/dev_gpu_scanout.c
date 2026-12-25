@@ -1429,10 +1429,8 @@ sc_pump(struct gpu_dev *g)
         if (r != NULL && r->kind != GRK_3D)
             r = NULL;
     }
-    src_ok = sc->src_blob ?
-        (r != NULL && r->ctx_slot < GPU_CTX_TABLE &&
-         g->ctx[r->ctx_slot].state == GC_LIVE &&
-         g->ctx[r->ctx_slot].gen == r->ctx_gen) :
+    /* A program's image stays on the display after the program: the presenter holds it, and the guest its resource. */
+    src_ok = sc->src_blob ? r != NULL :
         (r != NULL && (r->kind == GRK_3D ?
          (g->virgl_anchor.fd >= 0 && r->ctx_gen == g->virgl_anchor_gen) :
          (r->nents != 0 || (g->virgl_anchor.fd >= 0 &&
@@ -1594,6 +1592,13 @@ sc_pump(struct gpu_dev *g)
     }
     LKL_FT_SPAN("gpu.fbcopy", ft0, lkl_ft_tsc());
     sc_present(g, idx, &dmg, &copy, 0);
+}
+
+void
+gpu_sc_writer_done(struct gpu_dev *g, u32 slot, u32 gen)
+{
+    if (g->sc.wait_writer_gen[slot] == gen)
+        g->sc.wait_writer_seq[slot] = 0;
 }
 
 void

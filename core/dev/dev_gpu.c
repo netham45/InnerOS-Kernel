@@ -1447,7 +1447,7 @@ ctx_find(struct gpu_dev *g, u32 id)
     if (id == 0)
         return NULL;
     for (i = 0; i < GPU_CTX_TABLE; i++)
-        if (g->ctx[i].state != GC_FREE && g->ctx[i].id == id)
+        if (g->ctx[i].state != GC_FREE && g->ctx[i].id == id && !g->ctx[i].ending)
             return &g->ctx[i];
     return NULL;
 }
@@ -1667,7 +1667,29 @@ ring_complete_upto(struct gpu_dev *g, struct gpu_ctx *c, struct gpu_ring *r, u64
     gpu_sc_fence_done(g);                         /* a pending scanout can now read the completed writer */
 }
 
-/* Complete every pending fence of every ring with ERR_UNSPEC (the context is lost or destroyed): Linux's fences signal, nothing hangs. */
+static int
+ctx_fences_pending(const struct gpu_ctx *c)
+{
+    u32 i;
+
+    for (i = 0; c->rings != NULL && i < c->max_rings; i++)
+        if (c->rings[i].head != NULL)
+            return 1;
+    return 0;
+}
+
+/* The server proved that everything the context submitted has run: its pending fences are answered without their doorbells. */
+static void
+ctx_fences_done(struct gpu_dev *g, struct gpu_ctx *c)
+{
+    u32 i;
+
+    for (i = 0; c->rings != NULL && i < c->max_rings; i++)
+        if (c->rings[i].head != NULL)
+            ring_complete_upto(g, c, &c->rings[i], ~0ull, 0);
+}
+
+/* Complete every pending fence of every ring with ERR_UNSPEC (the context is lost): Linux's fences signal, nothing hangs. */
 static void
 ctx_fail_fences(struct gpu_dev *g, struct gpu_ctx *c)
 {
@@ -1685,6 +1707,7 @@ ctx_fail_fences(struct gpu_dev *g, struct gpu_ctx *c)
             GST_ADD(g, fences_failed, 1);
             GPIPE_FENCE_FAIL(j);
             j->why = GW_FENCE_LOST;
+            j->why_lost = c->lost_why;                   /* an ending context is not found by its id */
             job_resp(g, j, VGPU_RESP_ERR_UNSPEC, NULL, 0);
         }
     }
@@ -2006,8 +2029,11 @@ ctx_lose_at(struct gpu_dev *g, struct gpu_ctx *c, unsigned why, const char *func
 static void
 ctx_free(struct gpu_dev *g, struct gpu_ctx *c)
 {
+    g->ctx_ending -= c->ending;
     if (c->state == GC_LIVE) {
         GST_SUB(g, ctx_live, 1);
+        if (!ctx_fences_pending(c))
+            gpu_sc_writer_done(g, ctx_slot(g, c), c->gen);
         c->lost_why = GL_DESTROYED;                 /* the commands still waiting fail with this reason */
         ctx_release(g, c);
     } else if (c->state == GC_LOST) {
@@ -2023,6 +2049,23 @@ ctx_free(struct gpu_dev *g, struct gpu_ctx *c)
     dev_memset(c, 0, sizeof(*c));
     c->c.fd = -1;
     c->state = GC_FREE;
+}
+
+/* Destroyed contexts whose last fence has been answered, or whose server is gone (their fences failed with that loss), are freed.  Freeing one earlier would fail fences whose work the
+ * server still runs: the program's last frame, which the desktop is about to show. */
+static void
+ctx_endings(struct gpu_dev *g)
+{
+    u32 i;
+
+    for (i = 0; g->ctx_ending != 0 && i < GPU_CTX_TABLE; i++) {
+        struct gpu_ctx *c = &g->ctx[i];
+
+        if (!c->ending || (c->state == GC_LIVE && (vt_busy(&c->c) || ctx_fences_pending(c))))
+            continue;
+        ctx_free(g, c);
+        GST_ADD(g, ctx_destroyed, 1);
+    }
 }
 
 #if LKL_PF
@@ -2677,8 +2720,9 @@ do_ctx_destroy(struct gpu_dev *g, struct gpu_job *j)
         retire_start_job(g, j, NULL, c, VT_RET_CLOSE);
         return;
     }
-    ctx_free(g, c);                                 /* its guest-page blobs are proved by id on the server-global connection (GUEST_BLOB), not through this one */
-    GST_ADD(g, ctx_destroyed, 1);
+    c->ending = 1;                                  /* its guest-page blobs are proved by id on the server-global connection (GUEST_BLOB), not through this one */
+    g->ctx_ending++;
+    ctx_endings(g);
     job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
 }
 
@@ -6592,6 +6636,8 @@ gpu_lead(struct gpu_dev *g)
         }
         if (g->lose_pending)
             gpu_apply_lost(g);
+        if (g->ctx_ending != 0)
+            ctx_endings(g);
         lkl_host_hlock_lock(g->lock);
         open = g->open_req == 1;
         if (open)

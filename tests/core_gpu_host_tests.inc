@@ -888,7 +888,7 @@ static void test_lost(void)
 
     for (ph = 0; ph < 3; ph++) {
         /* ph 0: pipe doorbells (EOF on the doorbell and on the socket); ph 1: eventfd-like doorbells that never EOF (the socket EOF detects the loss);
-         * ph 2: CTX_DESTROY with fences pending */
+         * ph 2: CTX_DESTROY with fences pending, then the server goes: the fences fail with that reason */
         srv_reset();
         __atomic_store_n(&S.keepalive, ph == 1, __ATOMIC_SEQ_CST);
         CHECK(gpu_up(&GC_DEFAULT) == 0);
@@ -900,15 +900,16 @@ static void test_lost(void)
         CHECK(fenced_post(2, 0, 90, &a[5]) >= 0);
         CHECK(WAIT_STAT32(fences_pending, 6, 3000));
         CHECK(WAIT_STAT(waits_armed, 3, 3000));
-        if (ph < 2)
-            srv_kill_conn(1);                                                             /* the server drops context 1's connection */
-        else
+        if (ph == 2) {
             CHECK(c_ctx_destroy(1) == VR_OK);
+            CHECK(!vq_done(0, a[0].head) && !vq_done(0, a[3].head) && gs().fences_failed == 0 && gs().ctx_destroyed == 0);
+        }
+        srv_kill_conn(1);                                                                 /* the server drops context 1's connection */
         for (i = 0; i < 5; i++) {
             CHECK(vg_wait(&a[i], &used, 5000) == 0);
             CHECK(expect_fence(&a[i], VR_UNSPEC, 10 + (u64)i, 1, (u32)(i < 3 ? 0 : 1)));     /* pending fences complete with ERR_UNSPEC, fence echoed */
             resp_hdr(&a[i], &h);
-            CHECK(h.pad[0] == 12 && (ph == 2 ? h.pad[1] == 17 : (h.pad[1] == 8 || h.pad[1] == 9)));  /* GW_FENCE_LOST; the context was destroyed (GL_DESTROYED) / the doorbell or the socket hit EOF */
+            CHECK(h.pad[0] == 12 && (h.pad[1] == 8 || h.pad[1] == 9));                       /* GW_FENCE_LOST; the doorbell or the socket hit EOF */
         }
         CHECK(!vq_done(0, a[5].head));                                                    /* context 2 is unaffected */
         st = gs();
@@ -922,7 +923,8 @@ static void test_lost(void)
             CHECK(c_ctx_destroy(1) == VR_OK);
             CHECK(c_submit(1, 0, 0, "abcd", 4) == VR_BAD_CTX && g_last_hdr.pad[0] == 2 && g_last_hdr.pad[1] == 0);    /* GW_CTX_UNKNOWN */
         } else {
-            CHECK(st.ctx_lost == 0 && st.ctx_destroyed == 1);
+            CHECK(st.ctx_lost == 1);
+            CHECK(WAIT_STAT(ctx_destroyed, 1, 3000));
             CHECK(c_submit(1, 0, 0, "abcd", 4) == VR_BAD_CTX && g_last_hdr.pad[0] == 2 && g_last_hdr.pad[1] == 0);
         }
         CHECK(WAIT_STAT32(native_fds, 5, 3000));                                          /* dir, kq, the pool subscription, context 2's socket and doorbell: context 1's are closed */
@@ -934,6 +936,35 @@ static void test_lost(void)
         gpu_down();
         check_baseline("lost");
     }
+}
+
+/* A program ends while the server still draws its last frame: the frame's fences are answered when it is drawn, not failed, and neither the guest's CTX_DESTROY nor a new program that gets
+ * the same context id waits for it. */
+static void test_destroy_pending(void)
+{
+    struct vreq a[3];
+    u32 used;
+
+    srv_reset();
+    CHECK(gpu_up(&GC_DEFAULT) == 0);
+    CHECK(c_ctx_create(1, 4) == VR_OK);
+    CHECK(fenced_post(1, 0, 10, &a[0]) >= 0 && fenced_post(1, 1, 11, &a[1]) >= 0 && fenced_post(1, 1, 12, &a[2]) >= 0);
+    CHECK(WAIT_STAT32(fences_pending, 3, 3000));
+    CHECK(c_ctx_destroy(1) == VR_OK);
+    CHECK(c_submit(1, 0, 0, "abcd", 4) == VR_BAD_CTX);
+    CHECK(c_ctx_create(1, 4) == VR_OK && c_submit(1, 0, 0, "abcd", 4) == VR_OK);              /* the id is free at once */
+    CHECK(!vq_done(0, a[0].head) && !vq_done(0, a[1].head) && gs().fences_failed == 0 && gs().ctx_live == 2);
+    srv_signal(1, 1, 1);
+    CHECK(vg_wait(&a[0], &used, 4000) == 0 && expect_fence(&a[0], VR_OK, 10, 1, 0));
+    CHECK(!vq_done(0, a[1].head) && gs().ctx_live == 2);
+    srv_signal(1, 2, 2);
+    CHECK(vg_wait(&a[1], &used, 4000) == 0 && expect_fence(&a[1], VR_OK, 11, 1, 1));
+    CHECK(vg_wait(&a[2], &used, 4000) == 0 && expect_fence(&a[2], VR_OK, 12, 1, 1));
+    CHECK(WAIT_STAT32(ctx_live, 1, 3000));
+    CHECK(c_submit(1, 0, 0, "abcd", 4) == VR_OK && c_ctx_destroy(1) == VR_OK);
+    CHECK(gs().ctx_destroyed == 2 && gs().ctx_lost == 0 && gs().fences_failed == 0 && gs().ctx_live == 0);
+    gpu_down();
+    check_baseline("destroy-pending");
 }
 
 /* The lines the device printed (lkl_printf): how many carry `needle`. */

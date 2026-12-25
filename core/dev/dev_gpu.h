@@ -25,7 +25,8 @@
  *                               GET_CAPSET (compare) -> GET_PARAM(MAX_TIMELINE_COUNT) -> CONTEXT_INIT(id) -> OK_NODATA. Virgl contexts use one ring; Venus
  *                               uses the server's bounded ring count. Connection loss, incompatible capset or max live contexts -> a LOST entry with failing
  *                               fences, until CTX_DESTROY. Duplicate id -> ERR_INVALID_CONTEXT_ID; a full context table -> ERR_OUT_OF_MEMORY.
- *   CTX_DESTROY                 closes the connection; pending fences complete with ERR_UNSPEC; unknown id -> ERR_INVALID_CONTEXT_ID.
+ *   CTX_DESTROY                 answered at once, the id is free again; the connection closes when the server has answered the context's pending fences (their work still runs: the program that
+ *                               asked for it is gone, its last frame is not); unknown id -> ERR_INVALID_CONTEXT_ID.
  *   SUBMIT_3D(size, bytes)      size a multiple of 4, <= 16 MiB, inside the request. Venus submits one opaque vtest SUBMIT_CMD2 batch on its selected ring.
  *                               Virgl splits command streams at TRANSFER3D (43) / COPY_TRANSFER3D (45), validates resource/backing geometry from the renderer,
  *                               mirrors guest bytes through bounded staging PUSH/PULL (0x106/0x107), and submits every other command byte unchanged.
@@ -968,6 +969,7 @@ struct gpu_ctx {
     u8 wants2d;                     /* before that: dumb resources are attached whose texture is not made yet (gpu_res.wants) */
     u8 lose_later;                  /* GL_* + 1: a loss that arrived while another thread held the connection; applied once it let go */
     u8 lost_why;                    /* GL_*: why the context is not LIVE (GC_LOST), or GL_DESTROYED while it is being destroyed */
+    u8 ending;                      /* CTX_DESTROY was answered, fences are still pending: no command finds it any more (ctx_find), ctx_endings frees it */
     u32 lost_line;                  /* the ctx_lose() call site that took it (with lost_func): the cause the GL_* class does not tell */
     const char *lost_func;
     u32 refused;                    /* SUBMIT_3D refused because the context is not live */
@@ -1269,6 +1271,7 @@ struct gpu_dev {
     struct gpu_job *hq_head, *hq_tail;  /* jobs waiting for a region to end, in arrival order */
     struct gpu_hold *xfer_owner;    /* the region using lkl_host_gpu_xferbuf() */
     u32 ctx_creating;
+    u32 ctx_ending;                 /* contexts with `ending` */
     u8 lose_pending, anchor_lose;   /* losses deferred by a held connection */
     u8 capset[GPU_CAPSET_MAX];
     u32 capset_len;                 /* 0 = not read yet (atomic: the stats reader looks at it) */
@@ -1407,6 +1410,7 @@ struct gpu_ctx *sc_blob_exporter(struct gpu_dev *g, struct gpu_job *j);  /* the 
 void sc_flush_enter_tl0(struct gpu_dev *g, struct gpu_job *j);   /* a flush that is parked behind its writers takes its place in the device-wide fence order NOW (later fenced answers wait for it) */
 void sc_tl0_forget(struct gpu_dev *g, struct gpu_job *j);          /* a job dropped without an answer (the device stops) leaves the fence-order list */
 void gpu_sc_fence_done(struct gpu_dev *g);                     /* a writer fence retired or its context went away */
+void gpu_sc_writer_done(struct gpu_dev *g, u32 slot, u32 gen); /* a context goes with every fence answered: no flush waits for it any more */
 void sc_free_res(struct gpu_dev *g, struct gpu_res *r);             /* a GRK_2D resource goes (unbinds the scanout when bound) */
 void sc_res_gone(struct gpu_dev *g, struct gpu_res *r);             /* a blob resource goes: unbind the scanout when it is the bound one and drop its mapping (before the descriptor is closed) */
 /* Sequential guest-RAM backing cursor, shared by 2D scanout and virgl GET.

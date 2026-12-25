@@ -1053,6 +1053,7 @@ retire_finish(struct gpu_dev *g, struct gpu_job *j)
                 owned->ctx_slot == j->ret_slot && owned->ctx_gen == j->ret_gen)
                 owned->owner_closed = 1;
         }
+        ctx_fences_done(g, &g->ctx[j->ret_slot]);
         ctx_free(g, &g->ctx[j->ret_slot]);
         GST_ADD(g, ctx_destroyed, 1);
     } else {

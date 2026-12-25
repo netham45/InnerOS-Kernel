@@ -1219,7 +1219,29 @@ static void test_wl_zc_venus_blob(void)
     CHECK(l != NULL && l->len == 10 && l->w[0] == srv && l->w[1] == W && l->w[2] == H);
     CHECK(WM_WAIT(wm_count(WMK_ZCMGR, 0) == 3, 2000));
     CHECK(gs().ctx_lost == s0.ctx_lost);
-    CHECK(c_ctx_destroy(12) == VR_OK);
+    /* the program ends while its last frame is drawn, and the desktop shows that image once more afterwards: both frames are shown */
+    {
+        const struct srv_log *bind;
+        struct vreq qs, qf;
+        struct vh h;
+        u64 frames;
+
+        CHECK(sc_set_blob(22, full, W, H, 2, 4 * W, 0) == VR_OK);
+        bind = srv_nth(-1, 0x111, 0);
+        frames = gs().sc_frames;
+        qs = c_submit_post(12, 0, VF_FENCE | VF_RING, 70, "abcd", 4, 4, 1);
+        CHECK(WAIT_STAT32(fences_pending, 1, 3000));
+        qf = sc_flush_post(22, full, 0, 0);
+        CHECK(c_ctx_destroy(12) == VR_OK);
+        CHECK(vg_wait(&qs, NULL, 0) != 0 && vg_wait(&qf, NULL, 0) != 0);
+        srv_signal(bind->conn, 1, 1);
+        CHECK(sc_wait(&qs, &h, NULL, 4000) == VR_OK);
+        CHECK(sc_wait(&qf, &h, NULL, 4000) == VR_OK);
+        CHECK(WAIT_STAT(ctx_destroyed, s0.ctx_destroyed + 1, 3000));
+        qf = sc_flush_post(22, full, 0, 0);
+        CHECK(sc_wait(&qf, &h, NULL, 4000) == VR_OK);
+        CHECK(gs().sc_frames == frames + 2 && gs().ctx_lost == s0.ctx_lost);
+    }
     wl_down_all();
     wm_stop();
     check_baseline("wl-zc-venus-blob");
@@ -4037,7 +4059,8 @@ static void test_unref_destroy_create_overtake(void)
 
 /* Six Venus contexts are destroyed together while two live VirGL peers
  * submit and hold imported resources. The peer CLOSEs join the back of the
- * burst; after every response all eight slots are reused with new IDs.
+ * burst; the server finishes the Venus work after the destroys are answered,
+ * and then all eight slots are reused with new IDs.
  * Thousands of real socket handshakes make this an opt-in stress gate. */
 static void test_ctx_destroy_burst(void)
 {
@@ -4111,11 +4134,20 @@ static void test_ctx_destroy_burst(void)
             destroys[i] = vg_post(&h, sizeof(h), NULL, 0, sizeof(h));
             CHECK(destroys[i].head >= 0);
         }
-        for (i = 0; i < N; i++) {
-            CHECK(vg_wait(&submits[i], &used, 8000) == 0);
-            CHECK(resp_type(&submits[i]) == VR_UNSPEC || resp_type(&submits[i]) == VR_OK);
+        for (i = 0; i < N; i++)
             CHECK(vg_wait(&destroys[i], &used, 8000) == 0 && resp_type(&destroys[i]) == VR_OK);
+        for (i = 0; i < SRV_MAXCONN; i++) {
+            int conn;
+
+            pthread_mutex_lock(&S.mu);
+            conn = S.conns[i].used && S.conns[i].alive && S.conns[i].capset_id == 4 ? S.conns[i].id : -1;
+            pthread_mutex_unlock(&S.mu);
+            if (conn >= 0)
+                srv_signal(conn, 1, 1);
         }
+        for (i = 0; i < N; i++)
+            CHECK(vg_wait(&submits[i], &used, 8000) == 0 && resp_type(&submits[i]) == VR_OK);
+        CHECK(WAIT_STAT32(ctx_live, 0, 2000));
         if (round % 256u == 0)
             CHECK(vg_wait(&early_unref, &used, 8000) == 0 && resp_type(&early_unref) == VR_OK);
         stale_bell = __atomic_load_n(&kq_ctx_stale_bell, __ATOMIC_ACQUIRE);
