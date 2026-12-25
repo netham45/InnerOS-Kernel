@@ -18,9 +18,11 @@
  * Freed memory goes the way it goes on the console: the functions that hold it back until the GPU has passed the work before its free, and
  * then tell gpud ("retired", Mesa patches 0060 and 0199), are the PS5 RADV's own, compiled from the Mesa tree under test (radv_retire.inc,
  * made by radv_retire.py). The layer supplies what they stand on: the one queue the console has for the whole process, and how far it is,
- * read from a fence behind every submission. Simpler than the console: lavapipe's own pages of a freed allocation go at once, only its
+ * read from a fence behind every submission. As there, work is on that queue only once its semaphores are signalled: until then the Vulkan
+ * runtime keeps it, and no other program waits for it. Simpler than the console: lavapipe's own pages of a freed allocation go at once, only its
  * bytes stay counted here; the GPU's progress is lavapipe's; a queue is never lost.
  * PS5WL_VULKAN_LIBRARY names this file, so that gpud finds ps5wl_radv_reap_retired (it links the loader for the rest).
+ * Its test is tests/pool_layer_host.py.
  *
  * TB_POOL_STAT names a file rewritten at every change:
  *   used_bytes cap_bytes peak_bytes failed_allocs live_allocs host_pointer_imports host_pointer_import_bytes
@@ -60,8 +62,8 @@ struct dev {
 /* fd/map: the shared-memory object and its mapping behind a raw (direct) allocation or an fd import of one. */
 struct mem { uint64_t handle; VkDevice device; uint64_t size; uint64_t imported; int fd; void *map; uint64_t map_bytes; dev_t st_dev; ino_t st_ino;
              const void *pointer; };
-/* A submission's marker (a fence of its own behind it; null once it was seen signalled), oldest first. */
-struct marker { struct marker *next; VkDevice device; uint64_t seq; VkFence fence; };
+/* A submission's marker: a fence of its own behind it (null once it was seen signalled), and one behind its waits if it has any. */
+struct marker { struct marker *next; VkDevice device; VkQueue vk_queue; uint64_t seq; VkFence waited, fence; };
 
 /* gpud's (gpu-server/include/ps5wl_gpu_guest.h); weak: other programs load this layer too. */
 extern void ps5wl_host_pointer_imported(const void *pointer, uint64_t bytes) __attribute__((weak));
@@ -75,7 +77,8 @@ static size_t mem_count, mem_cap;
 static uint64_t used, peak, cap_bytes = UINT64_MAX, failed, host_imports, imported_bytes;
 static int stat_fd = -1;
 static int configured;
-static struct marker *markers, **markers_tail = &markers;
+static struct marker *markers, **markers_tail = &markers;      /* on the console's queue, oldest first */
+static struct marker *waiting, **waiting_tail = &waiting;      /* not on it yet, oldest first */
 
 static void *key_of(const void *handle) { return *(void *const *)handle; }
 static uint64_t page_round(uint64_t bytes) { return (bytes + 4095) & ~(uint64_t)4095; }
@@ -197,9 +200,55 @@ static uint64_t os_time_get_nano(void)
     return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
 }
 
+/* A submission is on the console's queue from now on; both locks are held. */
+static void enqueue(struct marker *m)
+{
+    m->next = NULL;
+    m->seq = ++queue.submitted_seq;
+    *markers_tail = m;
+    markers_tail = &m->next;
+}
+
+static bool waits_in(const struct marker *end, VkQueue vk_queue)
+{
+    for (const struct marker *m = waiting; m != end; m = m->next)
+        if (m->vk_queue == vk_queue)
+            return true;
+    return false;
+}
+
+/* The submissions whose waits are over, and those behind them in their Vulkan queue; both locks are held. */
+static void enqueue_ready(void)
+{
+    for (struct marker **at = &waiting; *at;) {
+        struct marker *m = *at;
+        struct dev *d = find_dev(key_of(m->device));
+        if (waits_in(m, m->vk_queue) || (m->waited && d->fence_status(m->device, m->waited) != VK_SUCCESS)) {
+            at = &m->next;
+            continue;
+        }
+        d->destroy_fence(m->device, m->waited, NULL);
+        *at = m->next;
+        if (!*at)
+            waiting_tail = at;
+        enqueue(m);
+    }
+}
+
+/* Before a buffer is given to radv_ps5_queue_defer_bo: what runs by now is before its free. */
+static void see_ready(void)
+{
+    pthread_mutex_lock(&queue.submit_lock);
+    pthread_mutex_lock(&lock);
+    enqueue_ready();
+    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&queue.submit_lock);
+}
+
 /* The newest submission before which every one has finished. */
 static uint64_t radv_ps5_queue_poll(struct radv_ps5_queue *q)
 {
+    see_ready();
     pthread_mutex_lock(&lock);
     for (struct marker *m = markers; m; m = m->next) {
         struct dev *d = m->fence ? find_dev(key_of(m->device)) : NULL;
@@ -264,20 +313,36 @@ EXPORT int ps5wl_radv_memory_direct(VkDeviceMemory memory, uint64_t *physical, u
     return rc;
 }
 
-/* The marker behind a submission just made; the caller holds the queue's submit lock, as the driver does around a submission. */
-static void mark_submission(struct dev *d, VkQueue vk_queue)
+static VkFence new_fence(struct dev *d)
 {
     const VkFenceCreateInfo info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    VkFence fence;
+    if (d->create_fence(d->handle, &info, NULL, &fence) != VK_SUCCESS) {
+        fprintf(stderr, "tbpool: no fence for a submission\n");
+        abort();
+    }
+    return fence;
+}
+
+/* The marker behind a submission just made (waited: the fence behind its waits); the caller holds the queue's submit lock, as the driver does
+ * around a submission. */
+static void mark_submission(struct dev *d, VkQueue vk_queue, VkFence waited)
+{
     struct marker *m = calloc(1, sizeof(*m));
-    if (!m || d->create_fence(d->handle, &info, NULL, &m->fence) != VK_SUCCESS || d->submit(vk_queue, 0, NULL, m->fence) != VK_SUCCESS) {
+    if (!m)
+        abort();
+    *m = (struct marker){ .device = d->handle, .vk_queue = vk_queue, .waited = waited, .fence = new_fence(d) };
+    if (d->submit(vk_queue, 0, NULL, m->fence) != VK_SUCCESS) {
         fprintf(stderr, "tbpool: no marker for a submission\n");
         abort();
     }
-    m->device = d->handle;
     pthread_mutex_lock(&lock);
-    m->seq = ++queue.submitted_seq;
-    *markers_tail = m;
-    markers_tail = &m->next;
+    if (waited || waits_in(NULL, vk_queue)) {
+        *waiting_tail = m;
+        waiting_tail = &m->next;
+    } else {
+        enqueue(m);
+    }
     pthread_mutex_unlock(&lock);
 }
 
@@ -368,13 +433,30 @@ static VKAPI_ATTR void VKAPI_CALL tb_GetDeviceImageMemoryRequirements(VkDevice d
         tiled_needs(&needs->memoryRequirements);
 }
 
+/* Each part goes on its own, its waits in front of it with a fence behind them: that tells when the part reaches the console's queue. */
 static VKAPI_ATTR VkResult VKAPI_CALL tb_QueueSubmit(VkQueue vk_queue, uint32_t count, const VkSubmitInfo *infos, VkFence fence)
 {
     struct dev *d = dev_of(vk_queue);
+    VkResult result = VK_SUCCESS;
     pthread_mutex_lock(&queue.submit_lock);
-    const VkResult result = d->submit(vk_queue, count, infos, fence);
-    if (result == VK_SUCCESS)
-        mark_submission(d, vk_queue);
+    for (uint32_t i = 0; result == VK_SUCCESS && (i < count || !i); i++) {
+        VkSubmitInfo work = count ? infos[i] : (VkSubmitInfo){ .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        VkFence waited = VK_NULL_HANDLE;
+        if (work.waitSemaphoreCount) {
+            const VkSubmitInfo waits = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = work.pNext /* the values */,
+                                         .waitSemaphoreCount = work.waitSemaphoreCount, .pWaitSemaphores = work.pWaitSemaphores, .pWaitDstStageMask = work.pWaitDstStageMask };
+            waited = new_fence(d);
+            result = d->submit(vk_queue, 1, &waits, waited);
+            work.waitSemaphoreCount = 0;
+            if (result != VK_SUCCESS) {
+                d->destroy_fence(d->handle, waited, NULL);
+                break;
+            }
+        }
+        result = d->submit(vk_queue, count ? 1 : 0, &work, i + 1 >= count ? fence : VK_NULL_HANDLE);
+        if (result == VK_SUCCESS || waited)
+            mark_submission(d, vk_queue, waited);
+    }
     pthread_mutex_unlock(&queue.submit_lock);
     return result;
 }
@@ -382,10 +464,26 @@ static VKAPI_ATTR VkResult VKAPI_CALL tb_QueueSubmit(VkQueue vk_queue, uint32_t 
 static VKAPI_ATTR VkResult VKAPI_CALL tb_QueueSubmit2(VkQueue vk_queue, uint32_t count, const VkSubmitInfo2 *infos, VkFence fence)
 {
     struct dev *d = dev_of(vk_queue);
+    VkResult result = VK_SUCCESS;
     pthread_mutex_lock(&queue.submit_lock);
-    const VkResult result = d->submit2(vk_queue, count, infos, fence);
-    if (result == VK_SUCCESS)
-        mark_submission(d, vk_queue);
+    for (uint32_t i = 0; result == VK_SUCCESS && (i < count || !i); i++) {
+        VkSubmitInfo2 work = count ? infos[i] : (VkSubmitInfo2){ .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
+        VkFence waited = VK_NULL_HANDLE;
+        if (work.waitSemaphoreInfoCount) {
+            const VkSubmitInfo2 waits = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .waitSemaphoreInfoCount = work.waitSemaphoreInfoCount,
+                                          .pWaitSemaphoreInfos = work.pWaitSemaphoreInfos };
+            waited = new_fence(d);
+            result = d->submit2(vk_queue, 1, &waits, waited);
+            work.waitSemaphoreInfoCount = 0;
+            if (result != VK_SUCCESS) {
+                d->destroy_fence(d->handle, waited, NULL);
+                break;
+            }
+        }
+        result = d->submit2(vk_queue, count ? 1 : 0, &work, i + 1 >= count ? fence : VK_NULL_HANDLE);
+        if (result == VK_SUCCESS || waited)
+            mark_submission(d, vk_queue, waited);
+    }
     pthread_mutex_unlock(&queue.submit_lock);
     return result;
 }
@@ -601,8 +699,10 @@ static VKAPI_ATTR void VKAPI_CALL tb_FreeMemory(VkDevice device, VkDeviceMemory 
     publish();
     pthread_mutex_unlock(&lock);
     next(device, memory, callbacks);
-    if (bo)
+    if (bo) {
+        see_ready();
         radv_ps5_queue_defer_bo(&queue, bo);
+    }
 }
 
 static VKAPI_ATTR void VKAPI_CALL tb_DestroyDevice(VkDevice device, const VkAllocationCallbacks *callbacks)
@@ -621,6 +721,7 @@ static VKAPI_ATTR void VKAPI_CALL tb_DestroyDevice(VkDevice device, const VkAllo
             }
         }
     pthread_mutex_unlock(&lock);
+    see_ready();
     while (left) {
         struct radv_ps5_bo *bo = left;
         left = bo->retire_next;
