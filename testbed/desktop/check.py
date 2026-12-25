@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
-"""The desktop release check: the user's Bazzite desktop on the whole stack, on kvmhost. One command, one result, about 25 minutes.
+"""The release check: one short run of the user's Bazzite desktop on the whole stack, on kvmhost. One command, one result, about 10 minutes.
 
-    testbed/desktop/check.py --frontend v0.1.67-pf355 --core v0.1.72-pf210
-    testbed/desktop/check.py --frontend REV --core REV --keep        # leaves the VM up afterwards
+    testbed/desktop/check.py --frontend REV --core REV --usbipd REV --launcher REV
+    testbed/desktop/check.py --only windows ...                      # only the parts a change touches; that gives no release result
     testbed/desktop/check.py image                                   # once: installs Bazzite on kvmhost, about 35 minutes
     testbed/desktop/check.py judge testbed/artifacts/desktop/RUN      # judges saved evidence again
 
-REV is a commit or tag of ~/ps5_wayland and ~/lkl-freebsd (default: HEAD of both). What runs, all of it the real thing unless said:
+REV is a commit or tag (default: HEAD) of ~/ps5_wayland, ~/lkl-freebsd, ~/inneros/inneros-usbipd and ~/inneros/InnerOS-Launcher. The run itself is
+vm/run.py. It takes the lock /root/lanes/desk.lock. What runs, all of it the real thing unless said:
 Bazzite with KWin, Plasma and Steam, installed by the InnerOS installer -> the guest's Mesa -> our guest kernel (SMP) -> our core ->
 gpud with our virglrenderer patches -> Zink with our Mesa patches -> a Vulkan layer with RADV's own code for freed buffers -> lavapipe.
-gpud runs inside our compositor, built as for the PS5, and the screenshots are what that compositor puts out, the pointer included.
+gpud runs inside our compositor, built as for the PS5, and the pictures are what that compositor puts out, the pointer included.
 
 Stand-ins: bed/sony.c for Sony's libraries (video output, direct memory), bed/session.c for the core's loader and BOOT, layer/ for RADV's
-memory rules (freed buffers, image sizes). So this can't see: RADV itself (its compiler, formats, tiling, lost GPU, long waits), the arena
-its memory comes from, screen buffers shown directly or in one physical piece, Sony's kernel, scheduler and memory limits, sound,
-controllers and USB, sleep, a guest with more than 6 GiB, and real speed: the picture is drawn by the CPU, so slowness is no failure.
+memory rules (freed buffers, image sizes), FreeBSD's PulseAudio for ours, vm/game_load.c for the game. So this can't see: RADV itself (its compiler,
+formats, tiling, lost GPU, long waits), Sony's kernel, scheduler and memory limits, our PS5 loader, sleep, and real speed: the CPU draws the picture.
 
 The first run of a version builds it (on kvmhost and in the VM); later runs reuse it. Evidence: testbed/artifacts/desktop/RUN/.
-Exit status 0: PASS, 1: FAIL, 2: the check itself didn't work."""
+Exit status 0: PASS, 1: FAIL, 2: no result (a part was left out, or the check itself didn't work)."""
 import argparse
 import hashlib
 import importlib.util
@@ -35,6 +35,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 FRONTEND = Path(os.environ.get('TB_FRONTEND') or Path.home() / 'ps5_wayland')
+USBIPD, LAUNCHER = Path.home() / 'inneros/inneros-usbipd', Path.home() / 'inneros/InnerOS-Launcher'
 sys.path[:0] = [str(ROOT / 'scripts/kvm-kmod')]
 from vm_key import resolve_ssh_key  # noqa: E402
 
@@ -45,6 +46,7 @@ SLOT = int(os.environ.get('TB_SLOT') or 2)  # kvm-kmod.py's VM slot
 PORT = 2300 + SLOT * 10
 VM_MIB, BUILD_VM_MIB, VM_CPUS = 6144, 4096, 6
 GUEST_MIB, HOST_MIB = 3584, 736             # the guest's memory, GPU memory included; the host's own GPU memory, as on the console
+GUEST_MIB, HOST_MIB = int(os.environ.get('TB_GUEST_MIB') or 10240), 736     # the guest's memory as on the console, GPU memory included; the host's own GPU memory
 OTHER_LIMIT = 'systemd-run --scope -q -p MemoryMax=2G'
 SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',
             '-o', 'LogLevel=ERROR', '-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=8']
@@ -60,28 +62,40 @@ OLD_OPTIONS = ('-DLKL_TARGET_GPU_CTX_TRACE=1 -DLKL_GPU_RES_TRACE=1 -DLKL_GPU_BLO
                '-DLKL_GPU_SETTLE_TARGETED=1 -DLKL_GPU_CURSOR_LANE=1 -DLKL_GPU_EDID=1')
 
 
-# The rules, by the ids that release-check.json uses (the publishing script reads them), and in words.
+# What must hold, by the ids that release-check.json uses (the publishing script reads them). The first ones are found by vm/run.py, those after "from the
+# logs" by judge().
 RULES = {
+    'launch_again': 'a launch over a killed, frozen session',
+    'clock': 'the clock is right at the start',
+    'steam': 'Steam opens and downloads',
+    'game_gpu': 'a game gets the real GPU, on the desktop and in Steam\'s container',
+    'vulkan_windows': 'a Vulkan window shows its picture',
+    'game_window': "the game's picture is on the television",
+    'no_copy': 'the fullscreen game goes to the display without a copy',
+    'game_level': 'a game loads a level as fast as before',
+    'game_changes': 'level changes leave no late frames',
+    'desktop': 'never black, and the pointer is where it clicks',
+    'refresh_120': '120 Hz',
+    'controller': 'a controller plugged in during the game works',
+    'sound': 'sound plays without a gap during the game',
+    'container': 'a container runs during the game',
+    'usb': 'a USB stick copies during the game',
+    'memory_back': "the game's memory is back a second after it quits",
+    'game_memory': 'a bigger program gets everything, the desktop stays smooth',
+    'programs_back': 'the desktop\'s programs are usable at once afterwards',
+    'close': 'closing while the disk is busy loses nothing',
+    # from the logs
     'buffers_refused': 'no GPU buffer refused',
     'gl_commands': 'gpud runs every GL command',
-    'games_gpu': 'a game gets the real GPU',
-    'vulkan_windows': 'a Vulkan window shows its picture',
     'framebuffers': 'no broken framebuffer',
     'queue_moves': 'the GPU command queue keeps moving',
     'memory_freed': 'freed memory comes back',
-    'queue_empty': 'nothing waits at the end',
     'picture': 'the picture follows every step',
     'cursor': 'the cursor is on the picture',
-    'programs_start': 'every program and resolution starts',
-    'black_screen': 'no black screen',
-    'crashes': 'no program crashed',
-    'guest_memory': 'memory comes back',
-    'halt': 'clean halt',
-    'compositor': 'the compositor stays up and ends cleanly',
+    'crashes': 'no program crashed or was killed',
     'kernel_quiet': 'the kernel stays quiet',
-    'logins': 'the desktop comes up',
-    'relaunch': 'the next launch works after a frozen session',
 }
+PARTS = ('relaunch', 'steam', 'windows', 'game', 'desktop', 'devices', 'close')
 
 
 class Broken(Exception):
@@ -136,7 +150,7 @@ def core_blob(rev, name, options):
     stage_sources(ROOT, rev, src)
     kvm(f"cd {src} && {CORE_EDIT} && printf '\\nCORE_CFLAGS += {options}\\n' >> core/build/core.mk && git init -q && git add -A && "
         f"git -c user.name=testbed -c user.email=testbed@localhost commit -q -m '{rev}'")
-    r = kvm(f'cd {src} && {OTHER_LIMIT} make core-blob PRIVATE=dgate LKL_CORE_TEST=1 CORE_SMP=1 CORE_JOBS=8 '
+    r = kvm(f'cd {src} && {OTHER_LIMIT} make core-blob PRIVATE=dgate LKL_CORE_TEST=1 CORE_SMP=1 CORE_USBIP=1 CORE_JOBS=8 '
             f'CORE_LKL_SOURCE=/root/testbed/src/lkl.git > {STORE}/{name}.log 2>&1; echo EXIT=$?; tail -20 {STORE}/{name}.log', timeout=3000)
     if 'EXIT=0' not in r.stdout:
         raise Broken(f'the core did not build:\n{r.stdout[-3000:]}')
@@ -155,24 +169,31 @@ def piece(kind, name, *argv):
         f'mv {STORE}/pieces/{name}.tar.new {STORE}/pieces/{name}.tar', timeout=1200)
 
 
-def prepare(core_rev, frontend_rev):
+def prepare(core_rev, frontend_rev, usbipd_rev):
     options = '' if SHARED_BLOCK in git(ROOT, 'show', f'{core_rev}:core/include/lkl_target.h') else OLD_OPTIONS
     if kvm(f'test -f {STORE}/image/deployment.json', check=False).returncode:
         raise Broken('there is no Bazzite disk on kvmhost yet: run `testbed/desktop/check.py image` once')
-    core = f'core-{core_rev[:12]}-{digest(options, CORE_EDIT)}'
+    core = f'core-{core_rev[:12]}-{digest(options, CORE_EDIT, 'usbip')}'
     mesa = 'mesa-' + digest(*(git(FRONTEND, 'rev-parse', f'{frontend_rev}:{p}') for p in ('deps/mesa/patches', 'deps/versions.lock.json')),
                             (HERE.parent / 'vm/mesa.sh').read_text(), (HERE / 'vm/pieces.sh').read_text(), (HERE / 'layer/radv_retire.py').read_text(),
                             *(p.read_text() for p in sorted((HERE.parent / 'vm/mesa-patches').glob('*.patch'))))
     frontend = f'frontend-{frontend_rev[:12]}-{digest(bed_id(), mesa)}'          # it is linked to that Mesa by its path
-    missing = [n for n in (core, mesa, frontend) if not have(n)]
+    usbipd = f'usbipd-{usbipd_rev[:12]}'
+    pieces = (core, mesa, frontend, usbipd)
+    missing = [n for n in pieces if not have(n)]
     if core in missing:
         log(f'building the core {core_rev[:12]}')
         core_blob(core_rev, core, options)
     if missing:
         vm_up(BUILD_VM_MIB)
-        load([n for n in (core, mesa, frontend) if n not in missing])
+        load([n for n in pieces if n not in missing])
         build(core, mesa, frontend, frontend_rev, missing)
-    return core, mesa, frontend
+        if usbipd in missing:
+            stage_sources(USBIPD, usbipd_rev, f'{STORE}/src/{usbipd}')
+            kvm(f'tar -C {STORE}/src -cf - {usbipd} | {HOST_TO_VM} root@127.0.0.1 "tar -C {TB} -xf - && cd {TB}/{usbipd} && gmake freebsd && cp build/freebsd/usbipd tests/usbip.py ." && '
+                f'{HOST_TO_VM} root@127.0.0.1 tar -C {TB} -cf - {usbipd} > {STORE}/pieces/{usbipd}.new && mv {STORE}/pieces/{usbipd}.new {STORE}/pieces/{usbipd}.tar '
+                f'&& rm -rf {STORE}/src/{usbipd}')
+    return pieces
 
 
 def load(pieces):
@@ -217,33 +238,57 @@ def bed_id():
                   (HERE / 'vm/pieces.sh').read_text())
 
 
+PACKAGES = ('ca_root_nss meson ninja pkgconf python3 py312-pyyaml vulkan-headers vulkan-loader libdrm libepoxy libepoll-shim mesa-libs mesa-dri git gmake '
+            'llvm19 py312-mako py312-packaging glslang bison libelf libX11 libxcb libXext libXfixes libXxf86vm libxshmfence libXrandr libXdamage xorgproto '
+            'wayland wayland-protocols libxkbcommon pixman xkeyboard-config evdev-proto pulseaudio e2fsprogs')
+
+
 def vm_up(mib):
-    base = f'{STORE}/freebsd.qcow2'
+    base = f'{STORE}/freebsd-{digest(PACKAGES)}.qcow2'
     if kvm(f'test -f {base}', check=False).returncode:
         log('making the FreeBSD base with its packages (once)')
         harness('reset', timeout=300)
         harness('up', '--tier', '14', '--mem-mib', '4096', '--smp', str(VM_CPUS), '--timeout', '300')
-        vm('env ASSUME_ALWAYS_YES=yes pkg install -y ca_root_nss meson ninja pkgconf python3 py312-pyyaml vulkan-headers vulkan-loader libdrm '
-           'libepoxy libepoll-shim mesa-libs mesa-dri git gmake llvm19 py312-mako py312-packaging glslang bison libelf libX11 libxcb libXext '
-           'libXfixes libXxf86vm libxshmfence libXrandr libXdamage xorgproto wayland wayland-protocols libxkbcommon pixman xkeyboard-config '
-           'evdev-proto && '
-           'pkg clean -ay && sync', timeout=3000)
+        vm(f'env ASSUME_ALWAYS_YES=yes pkg install -y {PACKAGES} && pkg clean -ay && sync', timeout=3000)
         vm('shutdown -p now', check=False)          # the harness's `down` pulls the plug
         kvm(f'for i in $(seq 60); do kill -0 $(cat /root/klkl/slot{SLOT}/qemu.pid) 2>/dev/null || exit 0; sleep 1; done; exit 1')
         harness('down', timeout=300)
-        kvm(f'cp --sparse=always /root/klkl/slot{SLOT}/disk.qcow2 {base} && chmod 444 {base}', timeout=600)
+        kvm(f'cp --sparse=always /root/klkl/slot{SLOT}/disk.qcow2 {base}.new && chmod 444 {base}.new && mv {base}.new {base}', timeout=600)
     harness('reset', timeout=300)
     log(f'starting the VM: slot {SLOT}, {mib} MiB, {VM_CPUS} CPUs')
     for attempt in range(60):
         try:
             return harness('up', '--tier', '14', '--mem-mib', str(mib), '--smp', str(VM_CPUS), '--timeout', '300', '--base-image', base,
-                           '--data-disk', f'{STORE}/image/bazzite.raw')
+                           '--data-disk', f'{STORE}/image/bazzite.raw', '--data-disk', game_disk(), '--usb-stick', f'{STORE}/stick{SLOT}.img')
         except Broken as error:
-            if 'insufficient free memory' not in str(error) or attempt == 59:
+            if not re.search('insufficient free memory|another big VM', str(error)) or attempt == 59:
                 raise
             if not attempt:
-                log(f'waiting for memory on {HOST}: {error}')
+                log(f'waiting for room on {HOST}: {error}')
             time.sleep(30)
+
+
+def game_disk():
+    """The game's files on a disk of their own (vm/game_load.c files), and a USB stick with something on it: made once."""
+    disk = f'{STORE}/image/game-files.raw'
+    if kvm(f'test -f {disk} && test -f {STORE}/stick{SLOT}.img', check=False).returncode:
+        kvm(f'set -e; cd {STORE}; test -f stick{SLOT}.img || head -c 64M /dev/urandom > stick{SLOT}.img; test -f {disk} && exit 0; rm -rf game-files; mkdir game-files; '
+            f'gcc -O2 -x c -o game_load.once - -ldl -lpthread; ./game_load.once files game-files 2048; mke2fs -q -t ext4 -d game-files {disk}.new 2304M; '
+            f'chmod 444 {disk}.new; mv {disk}.new {disk}; rm -rf game-files game_load.once', input=(HERE / 'vm/game_load.c').read_text(), timeout=900)
+    return disk
+
+
+def lane(name):
+    """Holds /root/lanes/NAME.lock on kvmhost until the returned process ends."""
+    holder = subprocess.Popen(['ssh', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', HOST, f"flock /root/lanes/{name}.lock sh -c 'echo got; cat > /dev/null'"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    note = threading.Timer(3, log, (f'waiting for the lock {name} on {HOST}',))
+    note.start()
+    got = holder.stdout.readline().strip()
+    note.cancel()
+    if got != 'got':
+        raise Broken(f'no lock {name} on {HOST}')
+    return holder
 
 
 def idle_cpus():
@@ -255,14 +300,14 @@ def idle_cpus():
 
 def wait_for_cpus():
     """A session that shares its CPUs is slow enough to look broken: it starts when they are free."""
-    for attempt in range(20):
+    for attempt in range(6):
         idle = idle_cpus()
         if idle >= VM_CPUS:
             return
         if not attempt:
             log(f'waiting for {VM_CPUS} idle CPUs on {HOST}, {idle:.1f} now')
         time.sleep(30)
-    raise Broken(f'{HOST} is too busy for a verdict: {idle:.1f} idle CPUs, a session needs {VM_CPUS}')
+    log(f'going on with {idle:.1f} idle CPUs: a FAIL for slowness may be the host')
 
 
 def bazzite_boot(deployment):
@@ -294,9 +339,9 @@ def session(core, frontend, a, label, login=False):
               'display': a.display, 'small': a.small, 'rounds': a.rounds, 'settle_s': 12, 'contexts': a.contexts, 'login': login,
               'force_order': login and not a.unforced, 'mounts': mounts,
               'cmdline': f'loglevel=7 printk.devkmsg=on console=ttyLKL0 {ostree} zswap.enabled=0'}
-    out = ROOT / 'testbed/artifacts/desktop' / f'{time.strftime("%Y%m%dT%H%M%S")}-{label}'
+    out = ROOT / 'testbed/artifacts/desktop' / f'{time.strftime("%Y%m%dT%H%M%S")}-{a.label}'
     out.mkdir(parents=True)
-    (out / 'config.json').write_text(json.dumps({**config, 'frontend_rev': a.frontend, 'core_rev': a.core}, indent=1))
+    (out / 'config.json').write_text(json.dumps({**config, 'frontend_rev': a.frontend, 'core_rev': a.core, 'usbipd_rev': a.usbipd}, indent=1))
     remote = f'{TB}/runs/session'
     vm(f'rm -rf {remote} && mkdir -p {remote} && cat > {remote}/config.json', input=json.dumps(config))
     kvm(f'{HOST_TO_VM} root@127.0.0.1 "umask 077; cat > /root/guest_key" < {STORE}/image/guest_key')
@@ -304,13 +349,13 @@ def session(core, frontend, a, label, login=False):
         log('session: boot, drive, halt')
     with subprocess.Popen([*VM_SSH, 'root@127.0.0.1', f'python3 {TB}/testbed/desktop/vm/drive.py {remote}/config.json {remote}'],
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
-        # SIGINT: it saves the evidence and halts the guest
-        overrun = threading.Timer(a.limit, vm, ('pkill -INT -f desktop/vm/',), {'check': False})
+        # SIGINT: it saves the evidence and stops the guest
+        overrun = threading.Timer(a.limit, vm, ('pkill -INT -f desktop/vm/run.py',), {'check': False})
         overrun.start()
         with open(out / 'drive.log', 'w') as log_file:
             for line in proc.stdout:
                 log_file.write(line)
-                if line.startswith('{'):
+                if line.startswith('{"row"'):
                     row = json.loads(line)
                     if 'bad' in row:
                         log('  launch', json.dumps(row))
@@ -324,46 +369,6 @@ def session(core, frontend, a, label, login=False):
     (out / 'host.json').write_text(json.dumps({'cpu_pressure_300s': float(pressure)}))
     run(['rsync', '-a', '--exclude=*.img', '--exclude=*.core', '-e', shlex.join(VM_SSH), f'root@127.0.0.1:{remote}/', f'{out}/'], timeout=600)
     return out
-
-
-def logins(core, frontend, pieces, a):
-    """Boot, log in, halt, each time in a new VM: does the desktop come up, and does the core keep the order of a program's commands? Ends at the
-    third failure."""
-    bad, held, programs = [], 0, 0
-    for n in range(1, a.logins + 1):
-        vm_up(VM_MIB)
-        load(pieces)
-        out = session(core, frontend, a, f'{a.label}-login{n:02}', login=True)
-        text = lambda name: (out / name).read_text(errors='replace') if (out / name).exists() else ''
-        outcome = json.loads(text('outcome.json') or '{"dead": "it was cut off"}')
-        if outcome.get('broken'):
-            raise Broken(f'{outcome["broken"]}; see {out}')
-        held += text('hold.log').count('\n')
-        programs += len(json.loads(text('queries.json') or '{"lost": []}')['lost'])
-        halted = [k for k in ('halt', 'reset', 'unload') if (outcome.get('halt') or {}).get(k) != 0]
-        why = outcome.get('dead') or (halted and f'no clean halt: {outcome.get("halt")}')
-        log(f'  login {n}: {why or "ok"}, {outcome.get("seconds")} s')
-        if why:
-            bad.append(f'login {n}: {why}; {out}')
-        else:
-            shutil.rmtree(out)
-        if len(bad) == 3:
-            break
-    seen = f'{len(bad)} of {n} logins failed' + ('' if a.unforced else f' ({programs} runs of the query program, {held} replies held for the order)')
-    return {'passed': not bad, 'seen': '; '.join([seen, *bad])}
-
-
-def relaunch(core, frontend, pieces, a):
-    """Launch, freeze, kill, stop the core, launch again over it (vm/relaunch.py)."""
-    vm_up(VM_MIB)
-    load(pieces)
-    out = session(core, frontend, a, f'{a.label}-relaunch', login=True, launches=a.launches)
-    outcome = json.loads((out / 'outcome.json').read_text()) if (out / 'outcome.json').exists() else {'broken': 'no outcome'}
-    if outcome.get('broken'):
-        raise Broken(f'{outcome["broken"]}; see {out}')
-    bad = [f'launch {row["n"]}: {why}' for row in outcome['launches'] for why in row['bad']]
-    return {'passed': not bad and len(outcome['launches']) == a.launches,
-            'seen': '; '.join([f'{len(outcome["launches"])} of {a.launches} launches', *bad, f'evidence in {out}'])}
 
 
 # ---- the verdict: only from what the product and the desktop already print ---------------------------------------------------
@@ -385,7 +390,7 @@ def judge(out):
     text = lambda name: (out / name).read_text(errors='replace') if (out / name).exists() else ''
     outcome, steps, stats = json.loads(text('outcome.json') or '{}'), jsonl(out / 'steps.jsonl'), jsonl(out / 'stats.jsonl')
     ring, gpud, journal = text('core-ring.log'), text('gpud.log'), text('guest-journal.txt')
-    if not steps and not outcome.get('ssh_s'):
+    if not steps and not text('rows.json'):
         raise Broken(f'the guest never came up: {outcome.get("dead", "no outcome")}; see {out}')
     if outcome.get('broken'):
         raise Broken(f'{outcome["broken"]}; see {out}')
@@ -393,7 +398,7 @@ def judge(out):
         outcome = {'dead': 'it was cut off'}
     if 'llvmpipe_clear_sample_functions_cache' in text('compositor-backtrace.txt').split('thread backtrace all')[0]:
         raise Broken(f'the software Vulkan driver crashed (a lock missing in llvmpipe, which the console does not use): run it again; see {out}')
-    checks = {}
+    checks = json.loads(text('rows.json') or '{}')
 
     def check(name, bad, seen):
         checks[name] = {'passed': not bad, 'seen': seen}
@@ -406,14 +411,6 @@ def judge(out):
     check('buffers_refused', creates, f'refused creates {creates or 0}; other failed commands { {c: n for c, n in refused.items() if c not in creates} or 0}')
     skipped = re.findall(r'context error reported[^\n]*|context \d+: \w+ at dword \d+ of \d+ failed[^\n]*', gpud)
     check('gl_commands', skipped, f'{len(skipped)} errors' + (f', first: {skipped[0][:120]}' if skipped else ''))
-    games = json.loads(text('games-gpu.json') or '{}')
-    if games or any(s['step'] == 'start Steam' for s in steps):
-        wrong = [f'{place}: {str(g["said"])[:300]}' for place, g in games.items() if not g['passed']]
-        check('games_gpu', wrong or not games, '; '.join(wrong) or (', '.join(f'{place}: {"NOT TESTED, no room for it" if g.get("untested") else "Venus"}' for place, g in games.items()) if games else 'the session ended before it was asked'))
-    windows = json.loads(text('vulkan-windows.json') or '{}')
-    if windows or any(s['step'] == 'open Konsole' for s in steps):
-        wrong = [f'{name}: {str(w["said"])[:200]}' for name, w in windows.items() if not w['passed']]
-        check('vulkan_windows', wrong or not windows, '; '.join(wrong) or ', '.join(windows) or 'never looked at')
     fb = re.findall(r'Invalid framebuffer status[^\n]*|Framebuffer incomplete[^\n]*|GL_FRAMEBUFFER_UNSUPPORTED|GL_OUT_OF_MEMORY[^\n]*', journal)
     check('framebuffers', fb, f'{len(fb)} lines' + (f', first: {fb[0][:120]}' if fb else ''))
 
@@ -430,12 +427,12 @@ def judge(out):
         else:
             begin = None
     recorded = [(float(t.split('\n', 1)[0]), t) for t in (f.read_text(errors='replace') for f in out.glob('standstill-*.txt'))]
-    long = [(a, b) for a, b in still if b - a >= 10]
+    long = [(a, b) for a, b in still if b - a >= 3]            # samples come every 2 s
     # lldb needs a few seconds before the driver stamps the file
     excused = [(a, b) for a, b in long if any(a <= at <= b + 10 and software_driver_compiles(text) for at, text in recorded)]
     check('queue_moves', len(excused) < len(long),
           f'longest standstill with requests waiting {max((b - a for a, b in still), default=0):.0f} s, most requests waiting '
-          f'{max((behind(r["gpu"]) for r in gpu), default=None)}; {len(long)} of 10 s or more, {len(excused)} of them the software driver compiling a '
+          f'{max((behind(r["gpu"]) for r in gpu), default=None)}; {len(long)} longer than two samples, {len(excused)} of them the software driver compiling a '
           f'shader (its stacks say so)')
     # A freed resource's proofs are asked one at a time per connection, so a burst of frees queues for 5 to 15 s on this slow GPU (measured: up to
     # 13 s in the queue, under 1 s for one proof); the code has no limit of its own. What is held longer, or at the end, isn't in that queue.
@@ -451,39 +448,28 @@ def judge(out):
     known = [shape[r] for r in longest if r in shape]
     check('memory_freed', leaked or at_end, f'{leaked} held for 30 s or more, {at_end} at the end; slow (5 s or more): {len(longest)}, '
           f'longest {max(longest.values(), default=0) / 1000:.0f} s, {sum(known) >> 20} MiB in the {len(known)} of known size')
-    end = outcome.get('gpu_end')
-    check('queue_empty', end is None or behind(end) > 0, f'{behind(end) if end else "no answer"} requests unanswered')
-
     stopped = [f"{s['n']} {s['step']}" for s in steps if s.get('stopped')]
-    check('picture', stopped or outcome.get('dead'), f'{len(stopped)} of {len(steps)} steps without a change: {stopped[:6]}'
+    failed = [f"{s['n']} {s['step']}: {s['result']}" for s in steps if s.get('result', '').startswith('NOT STARTED')]
+    check('picture', stopped or failed or outcome.get('dead'), f'{len(stopped)} of {len(steps)} steps without a change: {stopped[:6]}, not started: {failed[:4]}'
           + (f"; the session died: {outcome['dead']}" if outcome.get('dead') else ''))
     hidden = [f"{s['n']} {s['step']}" for s in steps if s['step'].startswith('cursor') and s.get('result') != 'cursor shown']
     check('cursor', hidden, f'missing in {len(hidden)} of {sum(s["step"].startswith("cursor") for s in steps)} looks: {hidden[:6]}')
-    failed = [f"{s['n']} {s['step']}: {s['result']}" for s in steps if s.get('result', '').startswith(('NOT STARTED', 'no mode'))]
-    check('programs_start', failed, f'{len(failed)} did not: {failed[:4]}')
-    black = [f"{s['n']} {s['step']}" for s in steps if s.get('lit', 1) < 0.05]
-    check('black_screen', black, f'{len(black)} steps ended black: {black[:6]}')
     dumps = [line for line in text('guest-coredumps.txt').splitlines() if re.search(r'SIG[A-Z]+', line)]
     crashes = re.findall(r'GPU process exited unexpectedly[^\n]*|context lost via Skia OOM|Renderer process crashed[^\n]*', journal)
     restarted = {name for a, b in zip(steps, steps[1:]) for name in a['pids'] if b['pids'] and b['pids'].get(name) != a['pids'][name]
                  and name != 'Xwayland'}
-    check('crashes', dumps or crashes or restarted, f'{len(dumps)} core dumps, {len(crashes)} browser GPU failures, restarted: {sorted(restarted) or "none"}'
+    killed = re.findall(r'[^\n]*(?:Out of memory: Killed|oom-kill:)[^\n]*', ring)
+    gone = outcome.get('compositor_alive') is False
+    check('crashes', dumps or crashes or restarted or killed or gone, f'{len(killed)} killed for memory, compositor {"GONE" if gone else "alive"}, {len(dumps)} core dumps, {len(crashes)} browser GPU failures, restarted: {sorted(restarted) or "none"}'
           + (f'; first: {(dumps + crashes)[0][:140]}' if dumps or crashes else ''))
-    before, after = outcome.get('memory_before') or {}, outcome.get('memory_after') or {}
-    lost = (before['MemAvailable'] - after['MemAvailable']) >> 10 if before and after else None
-    check('guest_memory', lost is None or lost > 400, f'{lost} MiB less available than before the first program')
-    halted = outcome.get('halt') or {}
-    check('halt', not halted or halted.get('poweroff_s') is None or any(halted.get(k) != 0 for k in ('halt', 'reset', 'unload')), json.dumps(halted))
-    alive, left = outcome.get('alive', {}), outcome.get('compositor_exit')
-    check('compositor', not alive.get('compositor') or left != 0,
-          f'running after the guest\'s end: {alive.get("compositor")}, exit status {left}')
     check('kernel_quiet', (bad := re.findall(r'BUG: [^\n]*|Oops[^\n]*|blocked for more than (?:[3-9]\d|\d{3,}) seconds[^\n]*|Kernel panic[^\n]*|core DEAD[^\n]*', ring)),
           f'{len(bad)} lines' + (f', first: {bad[0][:140]}' if bad else ''))
     # what the compositor with gpud in it holds, from its own log: at rest, halfway, and with everything closed
     rss = [int(kb) >> 10 for kb in re.findall(r'fe: beacon seq=\d+ up_ms=\d+ rss_kb=(\d+)', gpud)]
     first, last = (next((i for i, r in enumerate(stats) if r['t'] >= s['t']), 0) / max(len(stats), 1) for s in ((steps[0], steps[-1]) if steps else ({'t': 0}, {'t': 0})))
     memory = [rss[min(int(len(rss) * at), len(rss) - 1)] for at in (first, (first + last) / 2, last)] if rss else []
-    verdict = {'compositor_mib': memory, 'passed': all(c['passed'] for c in checks.values()), 'steps': len(steps), 'seconds': outcome.get('seconds'), 'checks': checks}
+    verdict = {'compositor_mib': memory, 'passed': all(c['passed'] for c in checks.values()), 'steps': len(steps), 'seconds': outcome.get('seconds'),
+               'checks': {name: checks[name] for name in RULES if name in checks}}
     (out / 'verdict.json').write_text(json.dumps(verdict, indent=1))
     return verdict
 
@@ -504,7 +490,7 @@ def write_result(path, a, checks, evidence, broken):
     said = {name: 'none' if name not in checks else 'pass' if checks[name]['passed'] else 'fail' for name in RULES}
     result = 'fail' if 'fail' in said.values() else 'none' if 'none' in said.values() else 'pass'
     Path(path).write_text(json.dumps({
-        'format': 1, 'kernel': a.core, 'frontend': a.frontend, 'launcher': a.launcher, 'date': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'result': result,
+        'format': 1, 'kernel': a.core, 'frontend': a.frontend, 'usbipd': a.usbipd, 'launcher': a.launcher, 'date': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'result': result,
         'checks': said, 'seen': {name: str(c['seen']) for name, c in checks.items()} | ({'broken': broken} if broken else {}), 'evidence': [str(e) for e in evidence],
     }, indent=1) + '\n')
     print(f'\n{"NO RESULT" if result == "none" else result.upper()}: ' + (', '.join(f'{n} {v}' for n, v in said.items() if v != 'pass') or 'every rule') +
@@ -527,7 +513,7 @@ def main():
     p.add_argument('--launches', type=int, default=3, metavar='N', help='N launches over the same core and disk; each but the last is frozen and killed (vm/relaunch.py)')
     p.add_argument('--display', default='3840x2160')
     p.add_argument('--small', default='1920x1080')
-    p.add_argument('--limit', type=int, default=1500, help='seconds after which the session counts as hung')
+    p.add_argument('--limit', type=int, default=1500, help='seconds after which the run counts as hung')
     p.add_argument('--label', default='')
     p.add_argument('--keep', action='store_true', help='leave the VM running')
     a = p.parse_args()
@@ -551,7 +537,8 @@ def main():
         finally:
             if not a.keep:
                 harness('reset', timeout=300)
-        print(f'whole run: {(time.monotonic() - started) / 60:.1f} min')
+            desk.terminate()
+        print(f'all of it: {(time.monotonic() - started) / 60:.1f} min')
         return write_result(a.result or ROOT / f'testbed/artifacts/desktop/release-check-{a.label}.json', a, checks, evidence, broken)
     except (Broken, subprocess.TimeoutExpired) as error:
         print(f'THE CHECK DID NOT WORK (no verdict): {error}', file=sys.stderr)

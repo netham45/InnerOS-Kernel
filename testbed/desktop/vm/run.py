@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+"""Runs in the FreeBSD VM as root, started by check.py: run.py CONFIG RUN. The short run: one evening with the console, packed into minutes.
+
+A session is frozen and killed, and the next one starts over the same core and disk. Steam opens and downloads, Vulkan windows are looked at, a game's
+load runs with its window on the television while the desktop is used around it, sound plays, a container runs and a USB stick is read. The game quits, a
+bigger program takes everything, the desktop's programs come back, and the session is closed while the disk is busy. Then the disk is compared.
+
+rows.json has one entry per rule: passed or not, and what was seen. A rule whose part didn't run is missing there, and check.py calls it "none".
+CONFIG["parts"] says which parts run: relaunch, steam, windows, game, desktop, devices, close."""
+import array
+import hashlib
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+
+import drive
+import game
+from drive import (ALT, CONFIG, CTL, ESC, META, SERVER, SSH, TAB, USER, W, Dead, app, cursor, differs, guest, keys, lit, memory, mode, picture, sh, spawn, step,
+                   wait_for, waiting, zoom_in, zoom_out)
+from vulkan_windows import PLACE, cube, look, place
+
+TOP, PARTS, BASELINE = drive.RUN, set(CONFIG['parts']), CONFIG['baseline']
+TB = drive.TB
+rows, lock = {}, threading.Lock()
+
+
+def row(name, passed, seen):
+    with lock:
+        rows[name] = {'passed': bool(passed), 'seen': seen if isinstance(seen, str) else json.dumps(seen)}
+        (TOP / 'rows.json').write_text(json.dumps(rows, indent=1))
+        print(json.dumps({'row': name, **rows[name]}), flush=True)
+
+
+def beside(name, work):
+    """A part that runs beside the others. Whatever goes wrong in it fails its rule, not the run."""
+    def body():
+        try:
+            row(name, *work())
+        except Exception:
+            row(name, False, traceback.format_exc()[-600:])
+    thread = threading.Thread(target=body, daemon=True)
+    thread.start()
+    return thread
+
+
+def root(command, timeout=60):
+    return guest(f"echo {USER} | sudo -S -p '' sh -c {shlex.quote(command)}", timeout)
+
+
+def over(rule, seen):
+    """The numbers of this rule that are worse than game-baseline.json allows. A missing number is worse."""
+    return [f'{key} is {seen.get(key)}, at most {most}' for key, most in BASELINE[rule].items() if not isinstance(seen.get(key), (int, float)) or seen[key] > most]
+
+
+# ---- the picture, all the time ------------------------------------------------------------------------------------------
+class Watch(threading.Thread):
+    """How long the television is black, looked at four times a second."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.black, self.since, self.on = [], None, True
+        self.start()
+
+    def run(self):
+        while self.on:
+            shot, now = picture(), time.monotonic()
+            if shot and lit(shot) < 0.02:
+                self.since = self.since or now
+            else:
+                self.black += [now - self.since] if self.since else []
+                self.since = None
+            time.sleep(0.25)
+
+    def end(self):
+        self.on = False
+        self.join(30)
+        return round(max(self.black + [time.monotonic() - self.since if self.since else 0], default=0), 1)
+
+
+def answers(action, seconds=20):
+    """How long after `action` the picture changes."""
+    before, start = picture(), time.monotonic()
+    action()
+    while time.monotonic() - start < seconds:
+        shot = picture()
+        if shot and before and differs(before, shot) > 0.002:
+            return round(time.monotonic() - start, 1)
+        time.sleep(0.1)
+    return None
+
+
+# ---- launching ------------------------------------------------------------------------------------------------------------
+def up(disk, load):
+    """Until the desktop is there. The clock is asked with the first answer of the guest."""
+    drive.stats.clear()
+    drive.stopping = threading.Event()
+    threading.Thread(target=drive.sampler, daemon=True).start()
+    start = time.monotonic()
+    drive.boot(disk, load)
+    wait_for('guest ssh', lambda: guest('true', 15) is not None, 240, 1)
+    asked = time.time()
+    guest_time = float(sh([*SSH, 'date +%s.%N'], timeout=20, check=True).stdout)
+    wait_for('the desktop', lambda: (shot := picture()) and lit(shot) > 0.8, 240, 1)
+    return {'desktop_s': round(time.monotonic() - start, 1), 'clock_off_s': round(max(asked - guest_time, guest_time - time.time(), 0), 2)}
+
+
+def freeze():
+    """What the user's frozen sessions were like: freed textures stay in use for ever, then the desktop stands still with requests in the queue."""
+    (SERVER / 'freeze.pages').touch()
+    for command in ('konsole', 'dolphin /usr/share'):
+        guest(f'systemd-run --user --quiet --collect --unit=dg-{command.split()[0]} {command}', 20)
+        time.sleep(3)
+    guest('systemctl --user stop dg-konsole; true', 20)
+    (SERVER / 'freeze.queue').touch()
+    guest('systemd-run --user --quiet --collect --unit=dg-konsole konsole', 20)
+
+    def stands():
+        recent = [r['gpu'] for r in drive.stats[-4:] if r['gpu']]
+        return len(recent) == 4 and len({g['sc_frames'] for g in recent}) == 1 and all(waiting(g) > 0 for g in recent)
+    wait_for('the frozen desktop', stands, 60)
+
+
+def stop():
+    """The compositor with gpud in it is gone; the core has to stop and give everything back. Returns what isn't right."""
+    bad, start, tries = [], time.monotonic(), 0
+    while (r := sh([CTL, 'halt'], timeout=300)).returncode and time.monotonic() - start < 60:
+        tries += 1
+        time.sleep(0.2)
+    took = round(time.monotonic() - start, 1)
+    if r.returncode or took > 60:
+        bad.append(f'HALT: {r.returncode} after {took} s: {(r.stdout + r.stderr).strip()[-200:]}')
+    if sh([CTL, 'halt'], timeout=60).returncode:
+        bad.append('a second HALT is refused')
+    drive.stopping.set()
+    time.sleep(1.5)
+    (SERVER / 'halted').touch()
+    ring = (drive.RUN / 'core-ring.log').read_text(errors='replace')
+    if refused := re.findall(r'[^\n]*gpu-guest-pages[^\n]*', ring):
+        bad.append(f'pages the GPU server kept: {refused[-1][:200]}')
+    if (leak := re.findall(r'core: LEAK total=(\d+)', ring)) != ['0']:
+        bad.append(f'the core still has memory, or did not say: LEAK total={leak}')
+    return bad, took
+
+
+def kill():
+    process = drive.children['compositor']
+    if process.poll() is None:
+        os.killpg(process.pid, signal.SIGKILL)
+    process.wait(30)
+
+
+def end_module(what):
+    r = sh([CTL, 'reset'], timeout=120) if what == 'reset' else None
+    drive.children['ring'].terminate()                  # it holds the device open
+    drive.children['ring'].wait(20)
+    r = r or sh(['kldunload', 'lkl_loader'], timeout=120)
+    return [f'{what}: {(r.stdout + r.stderr).strip()[-200:]}'] if r.returncode else []
+
+
+def killed_session(disk):
+    drive.RUN = TOP / 'launch-1'
+    drive.RUN.mkdir()
+    try:
+        seen = up(disk, True)
+        freeze()
+        kill()
+        bad, seen['halt_s'] = stop()
+        bad += end_module('reset')
+    except Dead as error:
+        drive.save('dead')
+        drive.collect()
+        row('launch_again', False, f'the first session: {error}; see launch-1')
+        raise
+    finally:
+        drive.RUN = TOP
+    if bad:
+        row('launch_again', False, '; '.join(bad))
+        raise Dead('the core did not stop')
+    return seen
+
+
+# ---- beside the game ------------------------------------------------------------------------------------------------------
+def steam_downloads():
+    """Steam's own downloader takes a free server program while everything else happens."""
+    guest("mkdir -p sc && cd sc && curl -fsSL https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz | tar xz && systemd-run --user --quiet "
+          "--collect --unit=dg-download --working-directory=$HOME/sc sh -c './steamcmd.sh +force_install_dir $HOME/sc/app +login anonymous +app_update 896660 +quit > log 2>&1'", 120)
+
+
+def steam_state():
+    out = guest('du -sm sc/app 2>/dev/null | cut -f1; pgrep -c -x steamwebhelper; grep -aiE "error|fail" sc/log | head -3; tail -n 1 sc/log', 40) or ''
+    lines = out.splitlines() + ['', '']
+    mib = int(lines[0]) if lines[0].isdigit() else 0
+    return mib >= 200 and lines[1].isdigit() and int(lines[1]) > 0 and not re.search(r'(?i)error|fail', out), \
+        f'{mib} MiB downloaded, {lines[1] or 0} processes of the Steam window; {" ".join(lines[2:])[:200]}'
+
+
+def game_gpu():
+    """The device a game takes (gpu_pick.c): on the desktop and in Steam's container, whose first start unpacks it."""
+    wait_for("Steam's container", lambda: guest('test -x .local/share/Steam/steamrt64/pv-run.sh && pgrep -x steamwebhelper', 20), 200, 3)
+    seen, good = {}, True
+    for where, command in (('the desktop', './game/gpu_pick'), ("Steam's container", f'{game.CONTAINER}./game/gpu_pick')):
+        out = (guest(f'timeout 300 {command} 2>/dev/null; echo "exit $?"', 330) or 'no answer').strip()
+        good = good and out.endswith('exit 0')
+        seen[where] = (game.rows(out) or [{}])[-1].get('takes') or out[-200:]
+    return good, seen
+
+
+def container():
+    start = time.monotonic()
+    out = guest("podman run --rm docker.io/library/alpine sh -c 'wget -qO- http://example.com | grep -c Example; echo $((6 * 7))' 2>&1", 240) or 'no answer'
+    return out.split()[-1:] == ['42'] and out.split()[-2:-1] not in ([], ['0']), f'{round(time.monotonic() - start)} s: {out.strip()[-200:]}'
+
+
+def sound():
+    """20 s of a tone from a program in the guest, recorded where the television's loudspeaker would be: no gap in it."""
+    make = ("import math,struct,sys,wave; w=wave.open('/tmp/tone.wav','wb'); w.setparams((2,2,48000,0,'NONE','')); "
+            "one=b''.join(struct.pack('<hh',*(int(12000*math.sin(2*math.pi*440*i/48000)),)*2) for i in range(4800)); w.writeframes(one*200)")
+    guest(f'python3 -c {shlex.quote(make)}', 60)
+    server = f'unix:{SERVER}/pulse'
+    with open(drive.RUN / 'tone.raw', 'wb') as out:
+        recorder = subprocess.Popen(['parec', '-s', server, '-d', 'tv.monitor', '--raw', '--format=s16le', '--rate=48000', '--channels=1'], stdout=out)
+        played = guest('timeout 60 pw-play /tmp/tone.wav && echo played', 90)
+        time.sleep(1)
+        recorder.terminate()
+        recorder.wait(10)
+    heard = (drive.RUN / 'tone.raw').read_bytes()
+    samples = array.array('h', heard[:len(heard) & ~1])
+    loud = [max(samples[at:at + 240:7], default=0) > 1000 for at in range(0, len(samples), 240)]       # 5 ms each
+    (drive.RUN / 'tone.raw').unlink()
+    if not played or True not in loud:
+        return False, f'nothing was heard; the player: {(played or "failed").strip()}'
+    first, last = loud.index(True), len(loud) - 1 - loud[::-1].index(True)
+    gap = longest = 0
+    for heard in loud[first:last]:
+        gap = 0 if heard else gap + 5
+        longest = max(longest, gap)
+    seconds = (last - first) * 0.005
+    return seconds > 19.5 and longest <= 10, f'{seconds:.1f} s of 20 heard, longest gap {longest} ms'
+
+
+def usb_stick():
+    """The stick goes from FreeBSD through usbipd to the guest; it is read whole and compared, and 16 MiB are written and read back."""
+    usbipd = TB / CONFIG['usbipd']
+    sys.path.insert(0, str(usbipd))
+    from usbip import Controller, rule
+    spawn('usbipd', [usbipd / 'usbipd'], 'usbipd.log')
+    wait_for('usbipd', lambda: sh(['nc', '-z', '127.0.0.1', '9643']).returncode == 0, 20, 0.2)
+    control = Controller(9643)
+    control.rules(rule({'vid': '46f4', 'pid': '0001'}))
+    start = time.monotonic()
+    wait_for('the stick in the guest', lambda: guest('test -b /dev/disk/by-id/usb-*INNEROS-STICK*0', 15) is not None, 60, 1)
+    attached = round(time.monotonic() - start, 1)
+    out = root('D=$(ls /dev/disk/by-id/usb-*INNEROS-STICK*0); dd if=$D bs=1M iflag=direct 2>/dev/null | sha256sum; head -c 16M /dev/urandom > /tmp/s; '
+               'dd if=/tmp/s of=$D bs=1M oflag=direct conv=fsync 2>/dev/null; dd if=$D bs=1M count=16 iflag=direct 2>/dev/null | cmp - /tmp/s && echo same', 240) or 'no answer'
+    drive.usb = control                                     # the server ends when this connection closes
+    return CONFIG['stick_sha256'] in out and out.strip().endswith('same'), f'attached after {attached} s, 64 MiB read, 16 MiB written: {out.strip()[-90:]}'
+
+
+# ---- windows, game, desktop --------------------------------------------------------------------------------------------------
+def direct(start):
+    """Fullscreen pictures go to the display without a copy: what the compositor's log says about the path since `start` bytes."""
+    log = (drive.RUN / 'gpud.log').read_text(errors='replace')[start:]
+    paths = re.findall(r'scanout path=(\w+) reason=(\S+)', log)
+    return paths
+
+
+def windows():
+    """vkcube as X11 and Wayland program, windowed and fullscreen."""
+    good, seen = True, {}
+    for kind, wsi in (('Wayland', 'wayland'), ('X11', 'xcb')):
+        cube(wsi)
+        for full in (False, True):
+            place(full)
+            passed, found = look(full, 20)
+            drive.save(f'vulkan-{wsi}-{"full" if full else "window"}')
+            good, seen[f'{kind} {"fullscreen" if full else "window"}'] = good and passed, found
+        log = guest('journalctl --user -u dg-cube -n 20 --no-pager -o cat; systemctl --user stop dg-cube', 40) or ''
+        if 'Selected GPU 0: Virtio-GPU Venus' not in log:
+            good, seen[kind] = False, f'not on Venus: {log.strip()[-200:]}'
+    return good, seen
+
+
+class Game:
+    """game_load play: it reports every level and shows a picture all the time."""
+
+    def __init__(self):
+        want = game.wanted()
+        guest('rm -f game/play.jsonl; systemd-run --user --quiet --collect --unit=dg-game --working-directory=$HOME/game -E WAYLAND_DISPLAY -E DISPLAY -E XAUTHORITY '
+              f'sh -c "./game_load play $HOME/game-files {want["gpu"]} {want["own"]} {want["read"]} {game.LEVELS} {game.BUFFERS} > play.jsonl; echo exit \\$? >> play.jsonl"')
+        self.own = want['own']
+
+    def said(self):
+        return guest('cat game/play.jsonl', 30) or ''
+
+    def wait_level(self, n, seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            out = self.said()
+            if f'"level": {n},' in out or 'exit ' in out or '"error"' in out:
+                return
+            time.sleep(1)
+
+    def judge(self):
+        """After its end: the first level, then all the others."""
+        out = self.said()
+        levels, end = [r for r in game.rows(out) if 'level' in r], next((r for r in game.rows(out) if 'end' in r), {})
+        done = out.strip().endswith('exit 0') and len(levels) == game.LEVELS
+        if not levels:
+            for name in ('game_level', 'game_changes'):
+                row(name, False, f'no level was loaded: {out.strip()[-300:]}')
+            return
+        first, rest = levels[0], levels[1:] or [{}]
+        bad = over('game_level', first)
+        row('game_level', done and not bad, {'too much': bad, **first})
+        seen = {'levels': len(levels), 'seconds': max((r.get('seconds', 1e9) for r in rest)), 'slowest_buffer_ms': max((r.get('slowest_buffer_ms', 1e9) for r in rest)),
+                'pswpin': sum(r.get('pswpin', 0) for r in rest), 'pswpout': sum(r.get('pswpout', 0) for r in rest),
+                **{k: end.get(k) for k in ('frames', 'late_frames', 'worst_frame_ms', 'freeze_ms', 'wrong', 'refused')}}
+        bad = over('game_changes', seen)
+        row('game_changes', done and not bad, {'too much': bad, **seen})
+
+
+def refresh(hz):
+    """Sets the mode of the current size with the wanted refresh rate, as the settings page does."""
+    outputs = json.loads(guest('kscreen-doctor -j', 30) or '{"outputs": []}')['outputs']
+    output = next((o for o in outputs if o.get('connected')), None)
+    if not output:
+        return 'NOT STARTED: no display'
+    now = next(m for m in output['modes'] if m['id'] == output['currentModeId'])
+    found = next((m for m in output['modes'] if m['size'] == now['size'] and abs(m['refreshRate'] - hz) < 1), None)
+    if not found:
+        return f'no mode with {hz} Hz: {sorted({round(m["refreshRate"], 2) for m in output["modes"]})}'
+    guest(f'kscreen-doctor output.{output["name"]}.mode.{found["id"]}', 60)
+    return f'{hz} Hz'
+
+
+def desktop():
+    """Around the running game, in a window of its own."""
+    big, small = CONFIG['display'], CONFIG['small']
+    watch, slow = Watch(), []
+    step('cursor', cursor, changes=False)
+    menu = answers(lambda: drive.click(0.0085, 0.977))      # the menu's button in the corner: only a pointer that points right opens it
+    drive.save('menu')
+    keys(ESC)
+    step(f'resolution {small}', mode(small), settle=3)
+    step('zoom in', zoom_in)
+    step('zoom out', zoom_out)
+    step(f'resolution {big}', mode(big), settle=3)
+    fast = step('120 Hz', lambda: refresh(120), changes=False, settle=3)
+    step('cursor at 120 Hz', cursor, changes=False)
+    step('60 Hz', lambda: refresh(60), changes=False, settle=2)
+    step('overview', lambda: keys(META, W), settle=1.5)
+    step('close the overview', lambda: keys(ESC))
+    black = watch.end()
+    row('desktop', black <= 1 and menu is not None, f'black for at most {black} s; the menu opens {menu} s after the click' if menu else 'the click did not open the menu')
+    row('refresh_120', fast == '120 Hz', str(fast))
+
+
+def after_game(play, before):
+    """The game quits: its memory is there within a second, a bigger program gets all of it, and the desktop's programs come back."""
+    start = time.monotonic()
+    guest('pkill -TERM -x game_load; while pgrep -x game_load >/dev/null; do sleep 0.05; done; true', 60)
+    ended = time.monotonic()
+    lost = before
+    while time.monotonic() - ended < 1.0:
+        lost = (before - memory().get('MemAvailable', 0)) >> 10
+        if lost < 128:
+            break
+    row('memory_back', lost < 128, f'{lost} MiB missing 1 s after the game ended (it took {ended - start:.1f} s to quit)')
+    play.judge()
+
+    holder = {}
+    thread = threading.Thread(target=lambda: holder.update(out=guest(f'cd game && timeout 200 ./game_load big 0 {play.own} 15; echo "exit $?"', 230) or 'no answer'))
+    thread.start()
+    time.sleep(12)
+    smooth = answers(lambda: keys(META))                    # KWin and the panel go on while everything is taken
+    keys(ESC)
+    thread.join()
+    out = holder['out'].strip()
+    seen = (game.rows(out) or [{}])[-1]
+    bad = over('game_memory', seen) + ([] if smooth is not None and smooth <= 2 else [f'the menu opened after {smooth} s'])
+    row('game_memory', out.endswith('exit 0') and not bad, {'too much': bad, **seen} if seen else out[-300:])
+    back = [answers(lambda: keys(ALT, TAB)) for _ in range(2)]
+    row('programs_back', None not in back and max(back) <= 2, f'switching to them took {back} s')
+
+
+# ---- closing ------------------------------------------------------------------------------------------------------------------
+BUSY = '''import hashlib, os
+d = os.path.expanduser("~/busy"); os.makedirs(d, exist_ok=True); at = os.open(d, os.O_RDONLY); n = 0
+while True:
+    data = os.urandom(4 << 20); f = os.open(f"{d}/{n:04d}", os.O_CREAT | os.O_WRONLY); os.write(f, data); os.fsync(f); os.close(f); os.fsync(at)
+    print(n, hashlib.sha256(data).hexdigest(), flush=True); n += 1
+'''
+
+
+def close_busy(disk):
+    """The session ends while files are written. Every file a program was told is on the disk must be there afterwards, and the file system must be clean."""
+    writer = subprocess.Popen([*SSH, f'dd if=/dev/zero of=$HOME/noise bs=1M count=20000 2>/dev/null & exec python3 -c {shlex.quote(BUSY)}'], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True)
+    written = []
+    threading.Thread(target=lambda: written.extend(line.split() for line in writer.stdout), daemon=True).start()
+    time.sleep(8)
+    frozen = sh([CTL, 'storage', 'freeze'], timeout=60)     # the console's exit handler does the same, for at most 30 s
+    kill()
+    bad, took = stop()
+    writer.kill()
+    bad += [f'freezing the disks: {(frozen.stdout + frozen.stderr).strip()[-200:]}'] if frozen.returncode else []
+    bad += end_module('unload')
+    files = [w for w in list(written) if len(w) == 2 and len(w[1]) == 64]
+    copies = TOP / 'busy'
+    copies.mkdir()
+    (TOP / 'debugfs.txt').write_text(''.join(f'dump "{CONFIG["home_on_disk"]}/busy/{int(n):04d}" {copies}/{n}\n' for n, _ in files))
+    sh(['debugfs', '-f', str(TOP / 'debugfs.txt'), disk[0]], timeout=300)
+    wrong = [n for n, digest in files if not (copies / n).exists() or hashlib.sha256((copies / n).read_bytes()).hexdigest() != digest]
+    sh(['rm', '-rf', str(copies)])
+    check = sh(['e2fsck', '-fn', disk[0]], timeout=600)
+    if wrong:
+        bad.append(f'{len(wrong)} of {len(files)} saved files are missing or different: {wrong[:5]}')
+    if check.returncode:
+        bad.append(f'the file system is not clean: {check.stdout.strip()[-300:]}')
+    row('close', files and not bad, '; '.join(bad) or f'{len(files)} saved files are the same, file system clean, stopped in {took} s')
+
+
+# ---- the run --------------------------------------------------------------------------------------------------------------------
+def main():
+    outcome = {'started': time.time()}
+    clean = lambda: (TOP / 'outcome.json').write_text(json.dumps(outcome, indent=1))
+    disk, open_session = drive.disks(), False
+    (TOP / 'shots').mkdir(exist_ok=True)
+    try:
+        killed = killed_session(disk) if 'relaunch' in PARTS else None
+        open_session = True
+        seen = up(disk, 'relaunch' not in PARTS)
+        clocks = [s['clock_off_s'] for s in (killed, seen) if s]
+        if killed:
+            row('launch_again', True, {'first': killed, 'second': seen})
+        row('clock', max(clocks) <= 1, f'{clocks} s off when the guest first answered')
+        outcome['ssh_s'] = seen['desktop_s']
+        step('desktop at rest', lambda: None, changes=False)
+        others = []
+        for tool in ('gpu_pick', 'game_load'):
+            with open(f'/root/{tool}', 'rb') as f:
+                subprocess.run([*SSH, f'mkdir -p game game-files && cat > game/{tool} && chmod +x game/{tool}'], stdin=f, timeout=60, check=True)
+        root('mount -o ro /dev/vdc /home/bazzite/game-files')
+        if 'steam' in PARTS:
+            step('start Steam', app('steam', 'steam'), changes=False)
+            threading.Thread(target=steam_downloads, daemon=True).start()
+            others.append(beside('game_gpu', game_gpu))
+        if 'devices' in PARTS:
+            others.append(beside('container', container))
+        if 'windows' in PARTS:
+            row('vulkan_windows', *windows())
+        step('open Konsole', app('konsole', "konsole -e bash -c 'while :; do date +%T.%N; ls -la --color /usr/bin | head -40; sleep 0.3; done'"), settle=2)
+        step('open Dolphin', app('dolphin', 'dolphin /usr/share'), settle=2)
+        if 'game' in PARTS:
+            before = memory()['MemAvailable']
+            play = Game()
+            time.sleep(3)
+            if 'devices' in PARTS:
+                others += [beside('usb', usb_stick), beside('sound', sound)]
+                row('controller', False, 'no step for it yet: PadsAndSound (K2) gives one')
+            place(False)
+            window = game.look(False)
+            start = (drive.RUN / 'gpud.log').stat().st_size
+            place(True)
+            full = game.look(True)
+            row('game_window', window['passed'] and full['passed'], {'window': window['said'], 'fullscreen': full['said']})
+            time.sleep(4)
+            paths = direct(start)
+            row('no_copy', bool(paths) and paths[-1][0] == 'direct', f'fullscreen, the way to the display: {paths[-4:] or "the log says nothing"}')
+            place(False)
+        if 'desktop' in PARTS:
+            desktop()
+        if 'game' in PARTS:
+            play.wait_level(game.LEVELS - 1, 240)
+            for other in others:
+                other.join(300)
+            after_game(play, before)
+        for other in others:
+            other.join(300)
+        if 'steam' in PARTS:
+            row('steam', *steam_state())
+        step('desktop at the end', lambda: None, changes=False)
+    except (Dead, KeyboardInterrupt) as error:
+        outcome['dead'] = str(error) or 'it took too long'
+        drive.save('dead')
+        print('DEAD:', error, flush=True)
+    except BaseException:
+        outcome['broken'] = traceback.format_exc()[-1500:]
+        raise
+    finally:
+        clean()
+        try:
+            if open_session and 'compositor' in drive.children:
+                drive.collect()
+                outcome['gpu_end'], outcome['compositor_alive'] = drive.gpu_stats(), drive.children['compositor'].poll() is None
+                if 'close' in PARTS and not outcome.get('dead'):
+                    close_busy(disk)
+        finally:
+            drive.stopping.set()
+            for child in drive.children.values():
+                if child.poll() is None:
+                    os.killpg(child.pid, signal.SIGKILL)
+            sh([CTL, 'halt'], timeout=300)
+            sh(['kldunload', 'lkl_loader'], timeout=120)
+            for core in TOP.glob('**/*.core'):              # the compositor crashed: where, in every thread
+                bt = sh(['lldb', '-b', '-c', str(core), '-o', 'bt', '-o', 'thread backtrace all', str(drive.FRONTEND / 'compositor')], timeout=300)
+                (TOP / 'compositor-backtrace.txt').write_text(bt.stdout + bt.stderr)
+            (TOP / 'vm-kernel.txt').write_text(sh(['dmesg']).stdout[-20000:])
+            for name in ('upper.img', 'swap.img'):
+                (TOP / name).unlink(missing_ok=True)
+            outcome['seconds'] = round(time.time() - outcome['started'], 1)
+            clean()
+
+
+if __name__ == '__main__':
+    main()

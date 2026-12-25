@@ -511,7 +511,7 @@ def require_memory(mem_mib):
                            f"not yet faulted in by other klkl VMs - {MEM_HEADROOM_MIB} MiB headroom = {free} MiB{where}")
 
 
-def start(tier, timeout, forwards, cpu_model, mem_mib=DEFAULT_MEM_MIB, smp=DEFAULT_SMP, base_image=None, data_disk=None):
+def start(tier, timeout, forwards, cpu_model, mem_mib=DEFAULT_MEM_MIB, smp=DEFAULT_SMP, base_image=None, data_disk=(), usb_stick=None):
     cpu_model = validate_cpu_model(cpu_model)
     mem_mib = validate_mem_mib(mem_mib)
     smp = validate_smp(smp)
@@ -569,8 +569,11 @@ def start(tier, timeout, forwards, cpu_model, mem_mib=DEFAULT_MEM_MIB, smp=DEFAU
                "-chardev", f"socket,id=ser0,path={DIRECTORY}/serial.sock,server=on,wait=off,logfile={SERIAL}",
                "-drive", f"file={dump_disk},format=raw,if=virtio",
                "-serial", "chardev:ser0", "-pidfile", str(DIRECTORY / "qemu.pid"), "-daemonize"]
-    if data_disk:                       # the third disk (vtbd2 in FreeBSD), never written
-        command += ["-drive", f"file={data_disk},format=raw,if=virtio,readonly=on"]
+    for path in data_disk:              # the third disk (vtbd2 in FreeBSD) and those after it, never written
+        command += ["-drive", f"file={path},format=raw,if=virtio,readonly=on"]
+    if usb_stick:
+        command += ["-device", "qemu-xhci,id=xhci", "-blockdev", f"driver=file,filename={usb_stick},node-name=stick",
+                    "-device", "usb-storage,bus=xhci.0,drive=stick,serial=INNEROS-STICK"]
     result = invoke(command)
     if result.returncode:
         raise RuntimeError(result.stderr)
@@ -799,7 +802,7 @@ def main():
             raise ValueError("forward host ports must be unique")
         created = start(REQUEST["tier"], timeout, forwards, REQUEST.get("cpu_model", "host"),
                         REQUEST.get("mem_mib", DEFAULT_MEM_MIB), REQUEST.get("smp", DEFAULT_SMP),
-                        REQUEST.get("base_image"), REQUEST.get("data_disk"))
+                        REQUEST.get("base_image"), REQUEST.get("data_disk") or (), REQUEST.get("usb_stick"))
         state = json.loads(STATE.read_text())
         record = {"command": "up", "tier": REQUEST["tier"], "forwards": forwards,
                   "cpu_model": configured_cpu_model(state), "mem_mib": configured_mem_mib(state),

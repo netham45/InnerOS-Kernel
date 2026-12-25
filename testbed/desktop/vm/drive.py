@@ -1,15 +1,6 @@
 #!/usr/bin/env python3
-"""FreeBSD slot VM, as root: one desktop session on the full stack, from boot to halt (testbed/desktop/check.py runs it).
-
-    drive.py CONFIG.json RUN
-
-CONFIG names the built pieces, the sizes and the guest's boot recipe. RUN collects what check.py judges:
-  steps.jsonl      every step: when, what, how long until the picture changed (or that it did not), which programs died
-  stats.jsonl      every 2 s: the core's GPU counters (lklctl gpu stats), the pool layer's, guest MemAvailable
-  shots/NNN-*.png  what the television shows after each step, the cursor included (quarter size)
-  guest-blocks.txt the guest's free 2 MiB blocks and memory pressure around the overview
-  core-ring.log gpud.log boot.log halt.json guest-journal.txt guest-coredumps.txt
-Input goes through the core's virtio-input devices, as the console's keyboard and mouse do. Nothing in the guest is replaced."""
+"""What run.py and game.py do in the FreeBSD VM: the compositor, the core and the guest's boot, keys and pointer, the picture on the television, commands in
+the guest, samples of the GPU queue. sys.argv: CONFIG RUN."""
 import json
 import os
 import re
@@ -245,6 +236,7 @@ def step(name, action, changes=True, settle=1.0, seconds=25):
         still = still + 1 if row.get('stopped') else 0
         if still == 3:
             raise Dead('the picture has not changed in three steps')
+    return value
 
 
 def app(name, command):
@@ -324,104 +316,6 @@ def resize_windows():
         time.sleep(0.8)
 
 
-def guest_blocks(round_number, when):
-    text = guest("grep Movable /proc/buddyinfo; grep -E '^(allocstall_movable|compact_stall|compact_fail|compact_success|pgmigrate_fail) ' /proc/vmstat; "
-                 "grep -E '^(MemFree|Cached|AnonPages|SwapFree):' /proc/meminfo; c=/sys/fs/cgroup$(cut -d: -f3- /proc/$(pgrep -x kwin_wayland)/cgroup); "
-                 "echo memory.max $(cat $c/memory.max); cat $c/memory.events", 20)
-    with open(RUN / 'guest-blocks.txt', 'a') as out:
-        out.write(f'== round {round_number}, {when} the overview\n{text}\n')
-
-
-def desktop(round_number, big, small):
-    first = round_number == 1
-    if round_number == 2:                            # Steam runs since the first round
-        step('a game takes all GPU memory', hold_heap, changes=False)
-    step(f'cursor, {big}', cursor, changes=False)
-    if first:
-        step('Vulkan windows', vulkan_windows, changes=False)
-        step('a program fills the GPU memory', full_heap, changes=False)
-    step('open Konsole', app('konsole', "konsole -e bash -c 'while :; do date +%T.%N; ls -la --color /usr/bin | head -40; sleep 0.3; done'"), settle=3)
-    step('open Dolphin', app('dolphin', 'dolphin /usr/share'), settle=3)
-    step('tile the window', resize_windows)
-    step('window switcher', switcher)
-    step('zoom in', zoom_in, settle=2)
-    step('zoom out', zoom_out, settle=2)
-    guest_blocks(round_number, 'before')            # KWin makes its largest render targets here; the guest's GPU memory comes in 2 MiB blocks
-    step('overview', lambda: keys(META, W), settle=2)
-    guest_blocks(round_number, 'after')
-    step('close the overview', lambda: keys(ESC), settle=1)
-    if round_number == 2:
-        step('the game gives it back', heap_held, changes=False)
-    step('System Settings', app('settings', 'systemsettings kcm_kscreen'), settle=6)
-    step(f'resolution {small}', mode(small), settle=6)
-    step(f'cursor, {small}', cursor, changes=False)
-    step('zoom in, small mode', zoom_in, settle=2)
-    step('zoom out, small mode', zoom_out, settle=2)
-    step('Spectacle', app('spectacle', 'spectacle --launchonly'), settle=5)
-    step('screenshot', lambda: guest('spectacle --background --nonotify --fullscreen --output /tmp/dg.png && stat -c %s /tmp/dg.png', 60),
-         changes=False)
-    step(f'resolution {big}', mode(big), settle=6)
-    if first:
-        step('start Steam', app('steam', 'steam'), settle=20, seconds=120)
-        step('a game asks for a GPU', games_gpu, changes=False)
-    step('close System Settings and Spectacle', close('settings', 'spectacle'), settle=2)
-    step('application menu', lambda: keys(META), settle=2)
-    step('close the menu', lambda: keys(ESC), settle=1)
-    step('close Dolphin and Konsole', close('dolphin', 'konsole'), settle=2)
-
-
-def full_heap():
-    """Before Steam takes its share: a program allocates until Venus refuses, and the device must work after that (gpu_pick.c --fill)."""
-    with open('/root/gpu_pick', 'rb') as program:
-        subprocess.run([*SSH, 'cat > gpu_pick && chmod +x gpu_pick'], stdin=program, timeout=30)
-    out = (guest('timeout 120 ./gpu_pick --fill 2>/dev/null; echo "exit $?"', 150) or 'no answer').strip()
-    untested = '"allocated_mib": 0,' in out         # no room for the first piece in this small VM: says nothing about the driver
-    games['a full heap'] = {'passed': out.endswith('exit 0') or untested, 'untested': untested, 'said': out}
-    return 'NOT TESTED, no room' if untested else out[-200:]
-
-
-def vulkan_windows():
-    """vkcube on Venus, X11 and Wayland, in a window and fullscreen: is the cube on the television (vulkan_windows.py)?"""
-    from vulkan_windows import windows          # it uses this module's functions
-    seen = windows()
-    (RUN / 'vulkan-windows.json').write_text(json.dumps(seen, indent=1))
-    return ', '.join(f'{name}: {"ok" if w["passed"] else "FAILED"}' for name, w in seen.items())
-
-
-HOLD_S = 60
-
-
-def hold_heap():
-    """A game that takes all the GPU memory it gets and keeps it for HOLD_S seconds, while the desktop and Steam go on."""
-    return guest("rm -f fill.json; systemd-run --user --quiet --collect --unit=dg-fill bash -c "
-                 f"'./gpu_pick --fill {HOLD_S} > fill.new 2>/dev/null; echo exit $? >> fill.new; mv fill.new fill.json' && sleep 5 && pgrep -c gpu_pick", 60) or 'NOT STARTED'
-
-
-def heap_held():
-    out = (guest(f'for i in $(seq {HOLD_S + 60}); do [ -e fill.json ] && break; sleep 1; done; cat fill.json', HOLD_S + 90) or 'no answer').strip()
-    games['a full heap while the desktop works'] = {'passed': out.endswith('exit 0'), 'said': out}
-    (RUN / 'games-gpu.json').write_text(json.dumps(games, indent=1))
-    return out[-300:]
-
-
-def games_gpu():
-    """Which Vulkan device a program gets, as Shadow of the Tomb Raider chooses (gpu_pick.c): on the desktop and in Steam's container, with Steam
-    running; for 32-bit programs what Steam's own tool lists there."""
-    container = '~/.local/share/Steam/steamrt64/pv-run.sh -- '
-    for place, command in (('the desktop', './gpu_pick'), ("Steam's container", f'{container}./gpu_pick')):
-        out = (guest(f'timeout 300 {command} 2>/dev/null; echo "exit $?"', 330) or 'no answer').strip()
-        games[place] = {'passed': out.endswith('exit 0'), 'said': out}
-    out = guest(f'timeout 300 {container}steam-runtime-system-info 2>/dev/null', 330) or '{}'
-    try:
-        details = json.loads(out)['architectures']['i386-linux-gnu']['graphics-details']['x11/vulkan']
-        names = [d.get('name', '') for d in details.get('devices', [])]
-    except (json.JSONDecodeError, KeyError) as error:
-        names = [repr(error)]
-    games["Steam's container, 32 bit"] = {'passed': bool(names) and 'Venus' in names[0], 'said': names}
-    (RUN / 'games-gpu.json').write_text(json.dumps(games, indent=1))
-    return ', '.join(f'{place}: {"ok" if g["passed"] else "FAILED"}' for place, g in games.items())
-
-
 def follow_log():
     """The compositor's log, which it serves on port 9530 as on the console."""
     while not stopping.is_set():
@@ -434,81 +328,6 @@ def follow_log():
             return
         except OSError:
             time.sleep(0.2)
-
-
-def spins():
-    """Requests come and go by the thousand while no new frame appears: a program in the guest asks for something that never comes."""
-    recent = [r for r in stats[-4:] if r['gpu']]
-    if len(recent) < 4:
-        return False
-    a, b = recent[0], recent[-1]
-    return b['gpu']['sc_frames'] == a['gpu']['sc_frames'] and b['gpu']['requests'] - a['gpu']['requests'] > 3000 * (b['t'] - a['t'])
-
-
-def spin_evidence():
-    """What KWin and gpud are doing, with what the guest's image has."""
-    stacks()
-    root = lambda command, seconds: guest(f"echo {USER} | sudo -S -p '' sh -c {shlex.quote(command)} 2>&1", seconds) or 'no answer'
-    pid = (guest('pgrep -x kwin_wayland') or '').strip()
-    (RUN / 'kwin-stacks.txt').write_text(
-        root(f'command -v gdb eu-stack; for t in /proc/{pid}/task/*; do echo "== $t $(cat $t/comm) $(cat $t/syscall)"; cat $t/stack; done; top -H -b -n 1 -p {pid} | head -20', 40)
-        + '\n' + root(f'if command -v gdb >/dev/null; then gdb -p {pid} -batch -ex "thread apply all bt"; else eu-stack -p {pid}; fi', 150))
-
-
-def login():
-    """Only the login: is the picture there and does it stay alive?"""
-    end = time.monotonic() + (300 if CONFIG['force_order'] else 150)
-    quiet = 0
-    while time.monotonic() < end:
-        time.sleep(2)
-        if spins() or 'Illegal resource' in (RUN / 'gpud.log').read_text(errors='replace'):
-            time.sleep(6)
-            spin_evidence()
-            raise Dead('KWin spins at login' if spins() else 'gpud skipped a command, KWin does not spin')
-        shot = picture()
-        quiet = quiet + 1 if shot and lit(shot) > 0.8 else 0
-        if quiet >= 8:
-            break
-    else:
-        raise Dead('no desktop, and nothing spins')
-    if CONFIG['force_order']:
-        queries(2, 60)
-
-
-def queries(programs, seconds):
-    """Programs in the guest that repeat KWin's order of commands (gl_queries.py), one after the other in each of `programs` loops."""
-    guest_file = '/tmp/gl_queries.py'
-    sh([*SSH, f'cat > {guest_file}'], input=Path(__file__).with_name('gl_queries.py').read_text(), check=True)
-    loop = f'while [ $SECONDS -lt {seconds} ]; do python3 {guest_file} 2>&1 || break; done'
-    running = [subprocess.Popen([*SSH, f'{ENV} {loop}'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-               for _ in range(programs)]
-    said = []
-    for program in running:
-        try:
-            said += program.communicate(timeout=seconds + 240)[0].splitlines()
-        except subprocess.TimeoutExpired:
-            program.kill()
-            said.append('no end')
-    lost = [int(line.split()[1]) for line in said if line.startswith('lost ')]
-    illegal = (RUN / 'gpud.log').read_text(errors='replace').count('Illegal resource')
-    (RUN / 'queries.json').write_text(json.dumps({'lost': lost, 'illegal': illegal, 'said': said}))
-    print('queries lost by each program:', lost, 'illegal:', illegal, flush=True)
-    if illegal or any(lost):
-        raise Dead(f'{illegal} streams overtook the attach of their buffer (Illegal resource); {sum(lost)} of {64 * len(lost)} queries never got a result')
-    if len(lost) != len(said) or not lost:
-        raise Dead(f'the GL programs did not run: {said[-4:]}')
-
-
-def contexts(rounds):
-    """Zoom and tiling while a program makes and drops GL contexts without a pause."""
-    step('open Konsole', app('konsole', "konsole -e bash -c 'while :; do date +%T.%N; ls -la --color /usr/bin | head -40; sleep 0.3; done'"), settle=3)
-    step('open Dolphin', app('dolphin', 'dolphin /usr/share'), settle=3)
-    step('contexts', app('contexts', "bash -c 'while :; do glxinfo -B; done'"), changes=False)
-    for _ in range(rounds):
-        step('tile the window', resize_windows)
-        step('zoom in', zoom_in)
-        step('zoom out', zoom_out)
-    step('close everything', close('contexts', 'dolphin', 'konsole'), settle=2)
 
 
 # ---- the machine ----------------------------------------------------------------------------------------------------
@@ -549,6 +368,9 @@ def boot(disk, load=True):
     SERVER.mkdir(parents=True)
     (RUN / 'shots').mkdir(parents=True, exist_ok=True)
     sh(['sysctl', f'kern.corefile={RUN}/%N.core'], check=True)
+    # The television's loudspeaker: the core plays into a PulseAudio server, on the console our compositor's own, here FreeBSD's.
+    spawn('pulse', ['pulseaudio', '-n', '--daemonize=no', '--exit-idle-time=-1', '-L', 'module-null-sink sink_name=tv rate=48000',
+                    '-L', f'module-native-protocol-unix socket={SERVER}/pulse auth-anonymous=1'], 'pulse.log')
     mesa = FRONTEND / 'mesa'
     # As on the console: one process shows the picture and serves the guest's GPU.
     shutil.rmtree(FRONTEND / 'data', ignore_errors=True)       # the shader cache: the first login after an update has none
@@ -556,17 +378,14 @@ def boot(disk, load=True):
     (SERVER / 'session.conf').write_text(f'sock.dir={SERVER}\nresult.path={RUN}/session-result.json\n')
     layer = str(FRONTEND / 'layer/libtb_pool_layer.so')
     preload = layer
-    if c['force_order']:
-        sh(['cc', '-O2', '-shared', '-fPIC', '-o', str(RUN / 'hold_order.so'), str(Path(__file__).with_name('hold_order.c'))], check=True, timeout=60)
-        preload = f'{layer}:{RUN}/hold_order.so'
-    if c.get('launches'):
+    if 'relaunch' in c['parts']:
         sh(['cc', '-O2', '-shared', '-fPIC', '-o', str(RUN / 'freeze.so'), str(Path(__file__).with_name('freeze.c'))], check=True, timeout=60)
         preload = f'{layer}:{RUN}/freeze.so'
     spawn('compositor', [FRONTEND / 'compositor'], 'compositor-stderr.log', {
         'LD_LIBRARY_PATH': str(mesa / 'lib'), 'EGL_PLATFORM': 'surfaceless', 'MESA_LOADER_DRIVER_OVERRIDE': 'zink', 'GALLIUM_DRIVER': 'zink',
         'LIBGL_ALWAYS_SOFTWARE': 'true', 'VK_DRIVER_FILES': str(mesa / 'share/vulkan/icd.d/lvp_icd.x86_64.json'),
         'VK_ADD_LAYER_PATH': str(FRONTEND / 'layer'), 'VK_INSTANCE_LAYERS': 'VK_LAYER_TESTBED_pool', 'PS5WL_VULKAN_LIBRARY': layer, 'LD_PRELOAD': preload,
-        'TB_HOLD_LOG': str(RUN / 'hold.log'), 'TB_FREEZE': str(SERVER / 'freeze'),
+        'TB_FREEZE': str(SERVER / 'freeze'),
         'TB_POOL_CAP_MIB': str(c['host_mib']), 'TB_POOL_STAT': str(SERVER / 'pool.stat'), 'PS5WL_GPUD_TEST_VIRGL': '1',
         'VTEST_SOCKET_NAME': str(SERVER / 'gpu-0'), 'PS5WL_SESSION_CONFIG': str(SERVER / 'session.conf'), 'BED_DISPLAY': c['display'],
         'BED_SCREEN': str(SERVER / 'screen'), 'BED_READY': str(SERVER / 'ready'), 'BED_HALTED': str(SERVER / 'halted')})
@@ -582,9 +401,10 @@ def boot(disk, load=True):
         sh(['kldload', str(CORE / 'lkl_loader.ko')], check=True, timeout=60)
     sh([CTL, 'init'], check=True, timeout=60)
     spawn('ring', [CTL, 'logs', '--follow', '--output', RUN / 'core-ring.log'], 'follower.log')
+    wait_for('the sound server', (SERVER / 'pulse').exists, 20)
     argv = [CTL, 'boot', '--ram-mib', c['guest_mib'], '--ncpus', c['guest_cpus'], '--cmdline', c['cmdline'], '--disk-rw', root,
-            '--disk-rw', swap, '--disk-swap', '--mount-root', '--root-disk', '0', '--root-fstype', 'ext4', '--early-mounts',
-            '--newroot', '/newroot', '--init', '/sbin/init', '--init-env', 'SYSTEMD_LOG_TARGET=kmsg', '--netdev', '--net-address', '10.0.2.15',
+            '--disk-rw', swap, '--disk-swap', '--disk-ro', '/dev/vtbd3', '--mount-root', '--root-disk', '0', '--root-fstype', 'ext4', '--early-mounts',
+            '--newroot', '/newroot', '--init', '/sbin/init', '--init-env', 'SYSTEMD_LOG_TARGET=kmsg', '--netdev', '--net-address', '10.0.2.15', '--snd', SERVER, 'pulse',
             '--lease-watchdog-ms', '1500', '--fastcall', '--no-oracle', '--gpu', SERVER, 'gpu-0', '--gpu-virgl', '--gpu-require-server',
             '--gpu-region-mib', c['guest_mib'] + c['host_mib'], '--gpu-scanout', c['display'], '--gpu-display', SERVER, 'wayland-0']
     for mount in c['mounts']:
@@ -641,73 +461,5 @@ def memory():
     return dict((k.rstrip(':'), int(v)) for k, v in (line.split() for line in (text or '').splitlines()))
 
 
-def main():
-    outcome = {'started': time.time()}
-    threading.Thread(target=sampler, daemon=True).start()
-    try:
-        boot(disks())
-        wait_for('guest ssh', lambda: guest('true', 15) is not None, 240, 2)
-        outcome['ssh_s'] = round(time.time() - outcome['started'], 1)
-        if CONFIG['login']:
-            login()
-            step('desktop at rest', lambda: None, changes=False)
-            return
-        wait_for('the Plasma session', lambda: guest('pgrep -u 1000 -x plasmashell && pgrep -u 1000 -x kwin_wayland', 20), 240, 2)
-        wait_for('a picture', lambda: (shot := picture()) and lit(shot) > 0.2, 120, 2)
-        outcome['desktop_s'] = round(time.time() - outcome['started'], 1)
-        time.sleep(CONFIG['settle_s'])
-        step('desktop at rest', lambda: None, changes=False)
-        outcome['memory_before'] = memory()
-        big, small = CONFIG['display'], CONFIG['small']
-        if CONFIG['contexts']:
-            contexts(CONFIG['contexts'])
-        else:
-            for n in range(1, CONFIG['rounds'] + 1):
-                desktop(n, big, small)
-        step('close Steam', lambda: guest('steam -shutdown; sleep 8; systemctl --user stop dg-steam.service; pkill -u 1000 steam; true', 60) and None,
-             changes=False)
-        time.sleep(CONFIG['settle_s'])
-        step('desktop at the end', lambda: None, changes=False)
-        outcome['memory_after'] = memory()
-    except (Dead, KeyboardInterrupt) as error:
-        outcome['dead'] = str(error) or 'it took too long'
-        save('dead')
-        print('DEAD:', error, flush=True)
-        # what it looks like a little later: does the queue come back by itself?
-        time.sleep(20)
-    except Exception as error:
-        outcome['broken'] = repr(error)             # the check's own fault: no verdict
-        raise
-    finally:
-        collect()
-        outcome['gpu_end'] = gpu_stats()
-        stopping.set()
-        if sh(['kldstat', '-q', '-m', 'lkl_loader']).returncode == 0:
-            outcome['halt'] = halt()
-        outcome['alive'] = {name: p.poll() is None for name, p in children.items()}
-        # The guest is gone: the compositor takes its session down and leaves by itself.
-        (SERVER / 'halted').touch()
-        if 'compositor' in children:
-            try:
-                outcome['compositor_exit'] = children['compositor'].wait(30)
-            except subprocess.TimeoutExpired:
-                outcome['compositor_exit'] = None
-        for name in ('ring', 'compositor'):
-            if name in children and children[name].poll() is None:
-                os.killpg(children[name].pid, signal.SIGTERM)
-        (RUN / 'vm-kernel.txt').write_text(sh(['dmesg']).stdout[-20000:])
-        for core in RUN.glob('*.core'):         # the compositor crashed: where, in every thread
-            bt = sh(['lldb', '-b', '-c', str(core), '-o', 'bt', '-o', 'thread backtrace all', str(FRONTEND / 'compositor')], timeout=300)
-            (RUN / 'compositor-backtrace.txt').write_text(bt.stdout + bt.stderr)
-        sh(['gunion', 'destroy', '-f', 'md0-vtbd2.union'])          # so that another session can follow in this VM
-        sh(['mdconfig', '-d', '-u', 'md0'])
-        (RUN / 'upper.img').unlink(missing_ok=True)
-        outcome['seconds'] = round(time.time() - outcome['started'], 1)
-        (RUN / 'outcome.json').write_text(json.dumps(outcome, indent=1))
-        print('OUTCOME', json.dumps(outcome), flush=True)
-
-
-children, games, stats, stopping = {}, {}, [], threading.Event()
+children, stats, stopping = {}, [], threading.Event()
 count, still, last_shot, pointer = 0, 0, None, (0.5, 0.5)
-if __name__ == '__main__':
-    main()

@@ -76,7 +76,8 @@ def main() -> int:
             cmd.add_argument("--mem-mib", type=mem_mib, default=4096,
                              help="guest RAM in MiB, a multiple of 256 in 1024..16384 (default 4096); above the default kvmhost's free RAM is checked first and the run is refused if it does not fit")
             cmd.add_argument("--base-image", help="absolute path on kvmhost of a prepared FreeBSD qcow2 to overlay instead of the tier's own")
-            cmd.add_argument("--data-disk", help="absolute path on kvmhost of a raw disk attached read-only as the VM's third disk")
+            cmd.add_argument("--data-disk", action="append", default=[], help="absolute path on kvmhost of a raw disk attached read-only, from the VM's third disk on; repeatable")
+            cmd.add_argument("--usb-stick", help="absolute path on kvmhost of a raw file plugged in as a USB stick")
             cmd.add_argument("--forward", dest="forwards", action="append",
                              type=forward_ports, default=[], metavar="HOST_PORT:GUEST_PORT",
                              help="extra TCP forward bound only to 127.0.0.1 on kvmhost; repeatable")
