@@ -611,17 +611,16 @@ static u32 cfg_word(u32 off)
 static u32 g_want_res;
 static int wf_backing_wanted(void) { return cfg_word(36) == g_want_res && (cfg_word(0) & (1u << 9)) != 0; }
 
-/* No backing will come: the guest answers BACKING_NONE (or its answer is lost and the hold's time limit passes); only the held transfer is left out, the stream goes on, and later transfers of a
+/* No backing will come: the guest answers BACKING_NONE (or its answer is lost and the hold's time limit passes); only the held transfer is left out, the stream goes on, its submit is answered OUT_OF_MEMORY, and later transfers of a
  * resource whose backing was refused are left out at once (no new hold) until an ATTACH_BACKING succeeds. */
 static void test_virgl_backing_none(void)
 {
     enum { W = 16, H = 8, BYTES = W * H * 4 };
     struct gcfg gc = GC_DEFAULT;
-    u32 words[3 + 14 * 3], t1[14], t2[14], t3[14], used = 0;
-    struct vreq q;
+    u32 words[3 + 14 * 3], t1[14], t2[14], t3[14], used = 0, i;
+    struct vreq q, behind;
     u8 *backing;
     int exec0;
-    long long t0;
 
     gc.flags = LKL_GPU_F_VIRGL;
     srv_reset();
@@ -631,7 +630,7 @@ static void test_virgl_backing_none(void)
     __atomic_store_n(&S.fence_auto, 1, __ATOMIC_SEQ_CST);
     CHECK(gpu_up(&gc) == 0);
     CHECK(c_ctx_create(31, 2) == VR_OK);
-    backing = ram_alloc(2 * BYTES, 4096);
+    backing = ram_alloc(3 * BYTES, 4096);
     CHECK(virgl_create(90, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 31, 90) == VR_OK);
     CHECK(virgl_attach_runs_n(90, backing, 1, BYTES) == VR_OK);
     CHECK(virgl_create(91, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 31, 91) == VR_OK);
@@ -649,28 +648,50 @@ static void test_virgl_backing_none(void)
     g_want_res = 91;
     CHECK(wait_for(wf_backing_wanted, 4000));
     CHECK(c_backing_none(91) == VR_OK);                                              /* never parked behind the held stream */
-    CHECK(vg_wait(&q, &used, 4000) == 0 && resp_type(&q) == VR_OK);
+    CHECK(vg_wait(&q, &used, 4000) == 0 && resp_type(&q) == VR_OOM);               /* the guest learns that a transfer was not done */
     CHECK(__atomic_load_n(&S.stream_exec, __ATOMIC_SEQ_CST) == exec0 + 2);       /* the transfers before and after it ran, it did not */
     CHECK(cfg_word(36) == 0 && gs().ctx_lost == 0 && gs().malformed == 0);
-    CHECK(c_submit(31, 0, 0, words, sizeof(words)) == VR_OK);                      /* left out at once, no new hold */
+    CHECK(c_submit(31, 0, 0, words, sizeof(words)) == VR_OOM);                     /* left out at once, no new hold */
     CHECK(__atomic_load_n(&S.stream_exec, __ATOMIC_SEQ_CST) == exec0 + 4 && cfg_word(36) == 0);
     CHECK(virgl_attach_runs_n(91, backing + BYTES, 1, BYTES) == VR_OK);            /* backing after all: its transfers run again */
     CHECK(c_submit(31, 0, 0, words, sizeof(words)) == VR_OK);
     CHECK(__atomic_load_n(&S.stream_exec, __ATOMIC_SEQ_CST) == exec0 + 7);
     /* the answer never comes: the hold's time limit leaves the transfer out */
     CHECK(virgl_create(92, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 31, 92) == VR_OK);
+    CHECK(virgl_create(93, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 31, 93) == VR_OK);
     virgl_stream_cmd(t2, 92, 0, 0, W, H, W * 4, 0, 1);
-    t0 = now_ns();
-    q = c_submit_post(31, 0, 0, 0, t2, sizeof(t2), sizeof(t2), 1);
+    memcpy(words + 3, t2, sizeof(t2));
+    virgl_stream_cmd(words + 3 + 14, 93, 0, 0, W, H, W * 4, 0, 1);                  /* two buffers without backing: one time limit for the submit, not one each */
+    exec0 = __atomic_load_n(&S.stream_exec, __ATOMIC_SEQ_CST);
+    q = c_submit_post(31, 0, 0, 0, words, sizeof(words), sizeof(words), 1);
+    behind = c_submit_post(31, 0, 0, 0, words + 3 + 14, 14 * 4, 14 * 4, 1);           /* it waits behind the first and needs the second buffer: the same 5 s for both */
     g_want_res = 92;
     CHECK(wait_for(wf_backing_wanted, 4000));
-    CHECK(vg_wait(&q, &used, 8000) == 0 && resp_type(&q) == VR_OK);
-    CHECK(now_ns() - t0 >= 4500ll * 1000000 && cfg_word(36) == 0 && gs().ctx_lost == 0);
+    CHECK(vg_wait(&q, &used, 300) != 0);
+    __atomic_store_n(&gpu_test_clock_offset_s, GPU_BACKING_HOLD_MS / 1000, __ATOMIC_RELAXED);
+    CHECK(c_backing_none(4242) == VR_OK);                                           /* the sleeping worker looks at the clock again */
+    CHECK(vg_wait(&q, &used, 2000) == 0 && resp_type(&q) == VR_OOM);
+    CHECK(vg_wait(&behind, &used, 2000) == 0 && resp_type(&behind) == VR_OOM);
+    CHECK(__atomic_load_n(&S.stream_exec, __ATOMIC_SEQ_CST) == exec0 + 1);        /* the transfer behind them ran */
+    CHECK(cfg_word(36) == 0 && gs().ctx_lost == 0);
+    /* still no backing: the next submits ask for it again but wait only shortly, until it is there */
+    for (i = 0; i < 3; i++) {
+        q = c_submit_post(31, 0, 0, 0, t2, sizeof(t2), sizeof(t2), 1);
+        CHECK(vg_wait(&q, &used, 2000) == 0 && resp_type(&q) == VR_OOM);
+    }
+    q = c_submit_post(31, 0, 0, 0, t2, sizeof(t2), sizeof(t2), 1);
+    CHECK(wait_for(wf_backing_wanted, 4000));
+    CHECK(vg_wait(&q, &used, 2000) == 0 && resp_type(&q) == VR_OOM);
+    CHECK(virgl_attach_runs_n(92, backing + 2 * BYTES, 1, BYTES) == VR_OK);
+    CHECK(c_submit(31, 0, 0, t2, sizeof(t2)) == VR_OK);
+    CHECK(__atomic_load_n(&S.stream_exec, __ATOMIC_SEQ_CST) == exec0 + 2);
+    c_res(VC_UNREF, 0, 93);
     c_res(VC_UNREF, 0, 92);
     c_res(VC_UNREF, 0, 91);
     c_res(VC_UNREF, 0, 90);
     c_ctx_destroy(31);
     gpu_down();
+    __atomic_store_n(&gpu_test_clock_offset_s, 0, __ATOMIC_RELAXED);
     check_baseline("virgl-backing-none");
 }
 
@@ -727,7 +748,7 @@ static void test_virgl_hold_unbacked_transfer(void)
     g_want_res = 92;
     CHECK(wait_for(wf_backing_wanted, 4000));
     CHECK(c_res(VC_UNREF, 0, 92) == VR_OK);
-    CHECK(vg_wait(&q, &used, 4000) == 0 && resp_type(&q) == VR_OK);
+    CHECK(vg_wait(&q, &used, 4000) == 0 && resp_type(&q) == VR_OOM);
     CHECK(__atomic_load_n(&S.stream_exec, __ATOMIC_SEQ_CST) == exec0 + 1);        /* the transfer after it ran */
     CHECK(cfg_word(36) == 0 && gs().ctx_lost == 0);
     CHECK(c_submit(31, 0, 0, t1, sizeof(t1)) == VR_OK);                            /* the context goes on */
@@ -2010,7 +2031,7 @@ static void test_virgl_backing_server_oom(void)
     CHECK(virgl_attach_alias(3302, ram, 1, 8u << 20) == VR_OOM);
     CHECK(gs().backing_oom_server == 1 && gs().backing_oom_quota == 0);
     virgl_copy_cmd(words, 3301, 3302, 11, 0);
-    CHECK(c_submit(61, 0, 0, words, sizeof(words)) == VR_OK);                      /* the copy whose staging was refused is left out, the stream goes on */
+    CHECK(c_submit(61, 0, 0, words, sizeof(words)) == VR_OOM);                     /* the copy whose staging was refused is left out, the stream goes on */
     srv_misbehave(MB_RENDERER_REJECT, 24, 1); /* later opaque DRAW_VBO trips vrend */
     CHECK(c_submit(61, 0, 0, &noop, sizeof(noop)) == VR_BAD_PARAM);
     CHECK(c_submit(61, 0, 0, &noop, sizeof(noop)) == VR_BAD_PARAM &&
@@ -6685,6 +6706,183 @@ static void test_attach_between_storage_chunks(void)
     CHECK(gs().ctx_lost == 0 && c_ctx_destroy(71) == VR_OK);
     gpu_down();
     check_baseline("attach-between-storage-chunks");
+}
+
+/* A transfer of a buffer two programs share arrives while the server still maps the buffer's CPU backing (the other program asked for it): it waits for that answer, other programs do not, and it runs.
+ * The guest's answer to the hold (BACKING_NONE, it had nothing new to give) does not end the wait, the time limit does.  When the server refuses the backing, the submit says so: in a run of merged
+ * submits only the one with the transfer fails. */
+static void test_virgl_backing_in_flight(void)
+{
+    enum { W = 16, H = 8, BYTES = W * H * 4 };
+    struct gcfg gc = GC_DEFAULT;
+    u32 t1[14], t2[14], both[29], used, k, mk = as_stream_marker(5);
+    struct vreq b, d, q, o[4];
+    struct vh h;
+    u8 *ram;
+    int exec0;
+
+    virgl_up(&gc);
+    __atomic_store_n(&gpu_async_status, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gpu_staging, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    CHECK(c_ctx_create(71, 2) == VR_OK && c_ctx_create(72, 2) == VR_OK && c_ctx_create(73, 2) == VR_OK);
+    ram = ram_alloc(7 * BYTES, 4096);
+    CHECK(virgl_create(90, SF_XRGB, W, H) == VR_OK && virgl_attach_runs_n(90, ram, 1, BYTES) == VR_OK && c_res(VC_ATTACH, 71, 90) == VR_OK);
+    CHECK(virgl_create(91, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 71, 91) == VR_OK && c_res(VC_ATTACH, 73, 91) == VR_OK);     /* no backing yet */
+    virgl_stream_cmd(t1, 90, 0, 0, W, H, W * 4, 0, 1);
+    virgl_stream_cmd(t2, 91, 0, 0, W, H, W * 4, 0, 1);
+    memcpy(both, t2, sizeof(t2));
+    memcpy(both + 14, t1, sizeof(t1));
+    gate_until_read(0x10A);
+    b = coal_backing_post(91, ram + BYTES, BYTES);
+    CHECK(srv_wait_count(-1, 0x10A, g_gate_count, 3000));
+    exec0 = __atomic_load_n(&S.stream_exec, __ATOMIC_SEQ_CST);
+    q = c_submit_post(71, 0, VF_FENCE, 501, both, 28 * 4, 28 * 4, 1);
+    others_run();
+    CHECK(vg_wait(&q, &used, 200) != 0 && __atomic_load_n(&S.stream_exec, __ATOMIC_SEQ_CST) == exec0);
+    __atomic_store_n(&gpu_test_clock_offset_s, GPU_BACKING_HOLD_MS / 1000 - 2, __ATOMIC_RELAXED);
+    CHECK(c_backing_none(91) == VR_OK);
+    CHECK(vg_wait(&q, &used, 300) != 0 && __atomic_load_n(&S.stream_exec, __ATOMIC_SEQ_CST) == exec0);
+    __atomic_store_n(&S.gate_cmd, 0, __ATOMIC_SEQ_CST);
+    CHECK(vg_wait(&b, &used, 4000) == 0 && resp_type(&b) == VR_OK);
+    CHECK(vg_wait(&q, &used, 4000) == 0 && resp_type(&q) == VR_OK);
+    CHECK(__atomic_load_n(&S.stream_exec, __ATOMIC_SEQ_CST) == exec0 + 2 && cfg_word(36) == 0);
+    __atomic_store_n(&gpu_test_clock_offset_s, 0, __ATOMIC_RELAXED);
+
+    /* the backing comes while an earlier part of the stream is at the server, and parks behind that stream: once the stream reaches the transfer, the backing goes first */
+    CHECK(virgl_create(93, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 71, 93) == VR_OK);
+    both[0] = mk;
+    virgl_stream_cmd(both + 1, 93, 0, 0, W, H, W * 4, 0, 1);
+    exec0 = __atomic_load_n(&S.stream_exec, __ATOMIC_SEQ_CST);
+    used = (u32)srv_count(-1, 0x109);
+    __atomic_store_n(&S.status_gate, 1, __ATOMIC_SEQ_CST);
+    q = c_submit_post(71, 0, 0, 0, both, 15 * 4, 15 * 4, 1);
+    CHECK(srv_wait_count(-1, 0x109, (int)used + 1, 3000));
+    b = coal_backing_post(93, ram + 2 * BYTES, BYTES);
+    usleep(100000);
+    __atomic_store_n(&S.status_gate, 0, __ATOMIC_SEQ_CST);
+    CHECK(vg_wait(&b, &used, 2000) == 0 && resp_type(&b) == VR_OK);
+    CHECK(vg_wait(&q, &used, 2000) == 0 && resp_type(&q) == VR_OK);
+    CHECK(__atomic_load_n(&S.stream_exec, __ATOMIC_SEQ_CST) == exec0 + 1);
+
+    /* the same with a detach in front of the backing: both run, in their order */
+    CHECK(virgl_create(98, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 71, 98) == VR_OK);
+    virgl_stream_cmd(both + 1, 98, 0, 0, W, H, W * 4, 0, 1);
+    exec0 = __atomic_load_n(&S.stream_exec, __ATOMIC_SEQ_CST);
+    used = (u32)srv_count(-1, 0x109);
+    __atomic_store_n(&S.status_gate, 1, __ATOMIC_SEQ_CST);
+    q = c_submit_post(71, 0, 0, 0, both, 15 * 4, 15 * 4, 1);
+    CHECK(srv_wait_count(-1, 0x109, (int)used + 1, 3000));
+    d = c_res_post(VC_DETACH_BACKING, 0, 98);
+    b = coal_backing_post(98, ram + 5 * BYTES, BYTES);
+    usleep(100000);
+    __atomic_store_n(&S.status_gate, 0, __ATOMIC_SEQ_CST);
+    CHECK(vg_wait(&d, &used, 2000) == 0 && resp_type(&d) == VR_OK);
+    CHECK(vg_wait(&b, &used, 2000) == 0 && resp_type(&b) == VR_OK);
+    CHECK(vg_wait(&q, &used, 2000) == 0 && resp_type(&q) == VR_OK);
+    CHECK(__atomic_load_n(&S.stream_exec, __ATOMIC_SEQ_CST) == exec0 + 1);
+    CHECK(c_submit(71, 0, 0, both + 1, 14 * 4) == VR_OK);                            /* the detach did not take the new backing away */
+
+    /* no backing at first, then the guest gives one after all: a transfer that comes while the server maps it waits for it */
+    CHECK(virgl_create(99, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 71, 99) == VR_OK && c_backing_none(99) == VR_OK);
+    virgl_stream_cmd(t2, 99, 0, 0, W, H, W * 4, 0, 1);
+    exec0 = __atomic_load_n(&S.stream_exec, __ATOMIC_SEQ_CST);
+    gate_until_read(0x10A);
+    b = coal_backing_post(99, ram + 6 * BYTES, BYTES);
+    CHECK(srv_wait_count(-1, 0x10A, g_gate_count, 3000));
+    q = c_submit_post(71, 0, 0, 0, t2, sizeof(t2), sizeof(t2), 1);
+    CHECK(vg_wait(&q, &used, 200) != 0);
+    __atomic_store_n(&S.gate_cmd, 0, __ATOMIC_SEQ_CST);
+    CHECK(vg_wait(&b, &used, 2000) == 0 && resp_type(&b) == VR_OK);
+    CHECK(vg_wait(&q, &used, 2000) == 0 && resp_type(&q) == VR_OK);
+    CHECK(__atomic_load_n(&S.stream_exec, __ATOMIC_SEQ_CST) == exec0 + 1);
+
+    /* the same with the buffer's UNREF: no backing comes, the submit says so (once, for both of its transfers) */
+    CHECK(virgl_create(94, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 71, 94) == VR_OK);
+    virgl_stream_cmd(both + 1, 94, 0, 0, W, H, W * 4, 0, 1);
+    memcpy(both + 15, both + 1, 14 * 4);
+    used = (u32)srv_count(-1, 0x109);
+    __atomic_store_n(&S.status_gate, 1, __ATOMIC_SEQ_CST);
+    q = c_submit_post(71, 0, 0, 0, both, sizeof(both), sizeof(both), 1);
+    CHECK(srv_wait_count(-1, 0x109, (int)used + 1, 3000));
+    b = c_res_post(VC_UNREF, 0, 94);
+    usleep(100000);
+    __atomic_store_n(&S.status_gate, 0, __ATOMIC_SEQ_CST);
+    CHECK(vg_wait(&q, &used, 2000) == 0 && resp_type(&q) == VR_OOM);
+    CHECK(vg_wait(&b, &used, 2000) == 0 && resp_type(&b) == VR_OK);
+
+    /* the same UNREF with a second program's stream queued behind the first (they share the buffer): the UNREF is answered after both */
+    CHECK(virgl_create(97, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 71, 97) == VR_OK && c_res(VC_ATTACH, 73, 97) == VR_OK);
+    virgl_stream_cmd(both + 1, 97, 0, 0, W, H, W * 4, 0, 1);
+    used = (u32)srv_count(-1, 0x109);
+    __atomic_store_n(&S.status_gate, 1, __ATOMIC_SEQ_CST);
+    q = c_submit_post(71, 0, 0, 0, both, 15 * 4, 15 * 4, 1);
+    d = c_submit_post(73, 0, 0, 0, both, 15 * 4, 15 * 4, 1);
+    CHECK(srv_wait_count(-1, 0x109, (int)used + 1, 3000));
+    b = c_res_post(VC_UNREF, 0, 97);
+    usleep(100000);
+    __atomic_store_n(&S.status_gate, 0, __ATOMIC_SEQ_CST);
+    CHECK(vg_wait(&b, &used, 2000) == 0 && resp_type(&b) == VR_OK);
+    CHECK(vg_wait(&q, &used, 0) == 0 && resp_type(&q) == VR_OOM && vg_wait(&d, &used, 0) == 0 && resp_type(&d) == VR_OOM);
+
+    /* the backing waits for another program's detach of the buffer, which ends before the time limit */
+    CHECK(virgl_create(95, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 71, 95) == VR_OK && c_res(VC_ATTACH, 73, 95) == VR_OK);
+    virgl_stream_cmd(t2, 95, 0, 0, W, H, W * 4, 0, 1);
+    exec0 = __atomic_load_n(&S.stream_exec, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.retire_hold_conn, -1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.retire_hold_kind, 1, __ATOMIC_SEQ_CST);
+    d = c_res_post(VC_DETACH, 73, 95);
+    usleep(50000);
+    b = coal_backing_post(95, ram + 3 * BYTES, BYTES);
+    q = c_submit_post(71, 0, 0, 0, t2, sizeof(t2), sizeof(t2), 1);
+    CHECK(vg_wait(&q, &used, 200) != 0 && vg_wait(&b, &used, 0) != 0);
+    __atomic_store_n(&S.retire_hold_kind, 0, __ATOMIC_SEQ_CST);
+    CHECK(vg_wait(&d, &used, 2000) == 0 && resp_type(&d) == VR_OK);
+    CHECK(vg_wait(&b, &used, 2000) == 0 && resp_type(&b) == VR_OK);
+    CHECK(vg_wait(&q, &used, 2000) == 0 && resp_type(&q) == VR_OK);
+    CHECK(__atomic_load_n(&S.stream_exec, __ATOMIC_SEQ_CST) == exec0 + 1);
+    __atomic_store_n(&gpu_test_clock_offset_s, 0, __ATOMIC_RELAXED);
+
+    /* the server does not answer the backing: the program goes on without it after the limit, and the backing counts when it comes */
+    CHECK(virgl_create(96, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 71, 96) == VR_OK);
+    virgl_stream_cmd(t2, 96, 0, 0, W, H, W * 4, 0, 1);
+    gate_until_read(0x10A);
+    b = coal_backing_post(96, ram + 4 * BYTES, BYTES);
+    CHECK(srv_wait_count(-1, 0x10A, g_gate_count, 3000));
+    q = c_submit_post(71, 0, 0, 0, t2, sizeof(t2), sizeof(t2), 1);
+    CHECK(vg_wait(&q, &used, 200) != 0);
+    __atomic_store_n(&gpu_test_clock_offset_s, GPU_BACKING_HOLD_MS / 1000, __ATOMIC_RELAXED);
+    CHECK(c_backing_none(4242) == VR_OK);
+    CHECK(vg_wait(&q, &used, 2000) == 0 && resp_type(&q) == VR_OOM);
+    CHECK(c_submit(71, 0, 0, t2, sizeof(t2)) == VR_OOM);                             /* (shortly) */
+    __atomic_store_n(&S.gate_cmd, 0, __ATOMIC_SEQ_CST);
+    CHECK(vg_wait(&b, &used, 4000) == 0 && resp_type(&b) == VR_OK);
+    CHECK(c_submit(71, 0, 0, t2, sizeof(t2)) == VR_OK && gs().ctx_lost == 0);
+    __atomic_store_n(&gpu_test_clock_offset_s, 0, __ATOMIC_RELAXED);
+
+    /* no backing for 92: of four submits that go out as one, the third has its transfer */
+    CHECK(virgl_create(92, SF_XRGB, W, H) == VR_OK && c_res(VC_ATTACH, 71, 92) == VR_OK && c_backing_none(92) == VR_OK);
+    virgl_stream_cmd(t2, 92, 0, 0, W, H, W * 4, 0, 1);
+    __atomic_store_n(&gpu_coalesce_max, 8, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.status_gate, 1, __ATOMIC_SEQ_CST);
+    q = c_submit_post(71, 0, 0, 0, &mk, 4, 4, 1);
+    for (k = 0; k < 4; k++)
+        o[k] = k == 2 ? c_submit_post(71, 0, VF_FENCE, 600 + k, t2, sizeof(t2), sizeof(t2), 1) :
+               k == 3 ? c_submit_post(71, 0, 0, 0, t1, sizeof(t1), sizeof(t1), 1) : c_submit_post(71, 0, VF_FENCE, 600 + k, t1, sizeof(t1), sizeof(t1), 1);
+    usleep(100000);
+    exec0 = __atomic_load_n(&S.stream_exec, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.status_gate, 0, __ATOMIC_SEQ_CST);
+    CHECK(vg_wait(&q, &used, 4000) == 0 && resp_type(&q) == VR_OK);
+    for (k = 0; k < 4; k++)
+        CHECK(vg_wait(&o[k], &used, 4000) == 0 && resp_type(&o[k]) == (k == 2 ? VR_OOM : VR_OK));
+    resp_hdr(&o[2], &h);
+    CHECK((h.flags & VF_FENCE) != 0 && h.fence == 602);                             /* its fence signals all the same */
+    CHECK(__atomic_load_n(&S.stream_exec, __ATOMIC_SEQ_CST) == exec0 + 3 && gpu_as.coalesced == 3);
+    CHECK(gs().ctx_lost == 0 && gs().malformed == 0);
+    __atomic_store_n(&gpu_coalesce_max, LKL_GPU_COALESCE, __ATOMIC_SEQ_CST);
+    gpu_down();
+    check_baseline("virgl-backing-in-flight");
 }
 
 static void test_coalesce(void)

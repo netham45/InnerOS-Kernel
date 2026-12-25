@@ -692,10 +692,8 @@ sj_note(struct gpu_job *j)
     sj_cur_start = now;
 }
 #define SJ_NOTE(j) sj_note(j)
-#define SJ_ENQ(j) ((j)->enq_ms = gpu_now_ms())
 #else
 #define SJ_NOTE(j) ((void)0)
-#define SJ_ENQ(j) ((void)0)
 #endif
 
 static lkl_u64 gpu_handshake_refused;
@@ -2779,6 +2777,7 @@ submit_finish_inner(struct gpu_dev *g, struct gpu_ctx *c, int e)
     u8 queued[GPU_COALESCE_CAP];
     int invalid_stream;
     const u8 submit_why = vs->why != GW_NONE ? vs->why : GW_SUBMIT_FAILED;
+    const u32 left_out = vs->left_out;
 
     jobs[0] = vs->job;
     for (k = 1; k < n; k++)
@@ -2827,7 +2826,9 @@ submit_finish_inner(struct gpu_dev *g, struct gpu_ctx *c, int e)
                 if ((jobs[k]->hdr.flags & VGPU_FLAG_FENCE) != 0) {
                     GPIPE_FENCE_ARM(jobs[k]);
                     GPU_PF_WAIT(jobs[k], GPF_WAIT_GPU, base + nf + 1u);
-                    ring_append(g, r, jobs[k], base + ++nf, VGPU_RESP_OK_NODATA, NULL, 0);    /* in arrival order: the ring answers them in order when the one sync of the submit signals */
+                    if ((left_out >> k & 1u) != 0)
+                        jobs[k]->why = GW_NO_MEMORY;
+                    ring_append(g, r, jobs[k], base + ++nf, (left_out >> k & 1u) != 0 ? VGPU_RESP_ERR_OUT_OF_MEMORY : VGPU_RESP_OK_NODATA, NULL, 0);    /* in arrival order: the ring answers them in order when the one sync of the submit signals */
                     queued[k] = 1;
                     GST_ADD(g, fences_submitted, 1);
                 }
@@ -2851,9 +2852,14 @@ submit_finish_inner(struct gpu_dev *g, struct gpu_ctx *c, int e)
                 job_fail(g, jobs[k], VGPU_RESP_ERR_UNSPEC, GW_SUBMIT_FAILED);
         return;
     }
-    for (k = 0; k < n; k++)
-        if (!queued[k])
+    for (k = 0; k < n; k++) {
+        if (queued[k])
+            continue;
+        if ((left_out >> k & 1u) != 0)
+            job_fail(g, jobs[k], VGPU_RESP_ERR_OUT_OF_MEMORY, GW_NO_MEMORY);
+        else
             job_reply(g, jobs[k], VGPU_RESP_OK_NODATA, NULL, 0);
+    }
 }
 
 static void
@@ -5032,7 +5038,7 @@ do_lkl_proofs(struct gpu_dev *g, struct gpu_job *j)
     job_reply(g, j, VGPU_RESP_LKL_PROOFS, &out, 8u + n * 4u);
 }
 
-/* LKL_BACKING_NONE: no CPU backing will come for this resource (the guest could not allocate it, or its ATTACH was refused): the transfers held for it are left out, the streams go on. */
+/* LKL_BACKING_NONE: no CPU backing will come for this resource (the guest could not allocate it, or its ATTACH was refused): the transfers held for it are left out (their submits are answered OUT_OF_MEMORY), the streams go on. */
 static void
 do_lkl_backing_none(struct gpu_dev *g, struct gpu_job *j)
 {
@@ -5045,9 +5051,11 @@ do_lkl_backing_none(struct gpu_dev *g, struct gpu_job *j)
         return;
     }
     r = res_find(g, cmd.id);
-    if (r != NULL && r->kind == GRK_3D && r->nents == 0)
-        r->backing_refused = 1;                     /* later transfers of it are left out too, until an ATTACH_BACKING succeeds */
-    virgl_backing_arrived(g, cmd.id, 0);
+    if (!virgl_backing_coming(g, cmd.id)) {         /* a newer ATTACH_BACKING decides by its own answer */
+        if (r != NULL && r->kind == GRK_3D && r->nents == 0)
+            r->backing_refused = 1;                 /* later transfers of it are left out too, until an ATTACH_BACKING succeeds */
+        virgl_backing_arrived(g, cmd.id, 0);
+    }
     job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
 }
 
@@ -5536,13 +5544,14 @@ job_waits(struct gpu_dev *g, struct gpu_job *j)
         return 1;
     if (j->hdr.type == VGPU_CMD_LKL_BACKING_NONE)
         return 0;                                   /* the answer to a held stream's request never waits behind it */
-    if (g->vs_held != 0 && (j->hdr.type == VGPU_CMD_ATTACH_BACKING || j->hdr.type == VGPU_CMD_RESOURCE_UNREF)) {
-        const u32 rid = job_resource(j);
+    if (g->vs_held != 0 && backing_job(j) && virgl_held_on(g, job_resource(j))) {
+        struct gpu_res *r = res_find(g, job_resource(j));
 
-        if (j->hdr.type == VGPU_CMD_ATTACH_BACKING && virgl_held_on(g, rid))
-            return 0;                               /* the backing a held stream waits for never waits behind that stream */
-        if (j->hdr.type == VGPU_CMD_RESOURCE_UNREF)
-            virgl_backing_arrived(g, rid, 0);       /* the guest dropped a resource a stream is held for: that backing never comes, the held transfers are left out */
+        if (j->hdr.type != VGPU_CMD_RESOURCE_UNREF)
+            return 0;                               /* the backing a held stream waits for never waits behind that stream (a detach before it has nothing to detach) */
+        if (r != NULL)
+            r->backing_refused = 1;                 /* the guest dropped a resource a stream is held for: that backing never comes, every transfer of it is left out */
+        virgl_backing_arrived(g, job_resource(j), 0);
     }
     if (g->pending_blobs != 0 || g->pending_sync_waits != 0) {
         struct gpu_ctx *q = fixed_resource_dependency(g, j);
@@ -5818,15 +5827,24 @@ recheck:
         }
         if (j->hdr.type == VGPU_CMD_ATTACH_BACKING || j->hdr.type == VGPU_CMD_DETACH_BACKING) {
             const u32 rid = job_resource(j), attach = j->hdr.type == VGPU_CMD_ATTACH_BACKING;
+            struct gpu_res *br = attach ? res_find(g, rid) : NULL;
 
+            if (br != NULL)
+                br->backing_busy = 1;
             if (virgl_backing(g, j, (int)attach)) {           /* j may be answered (recycled) now */
-                if (attach && g->vs_held != 0) {
-                    const struct gpu_res *br = res_find(g, rid);
+                if (attach) {
+                    const int ok = br->nents != 0 && br->retiring == NULL;
 
-                    virgl_backing_arrived(g, rid, br != NULL && br->nents != 0 && br->retiring == NULL);
+                    br->backing_busy = 0;
+                    if (!ok)
+                        br->backing_refused = 1;    /* its transfers fail until an attach succeeds */
+                    if (g->vs_held != 0)
+                        virgl_backing_arrived(g, rid, ok);
                 }
                 break;
             }
+            if (br != NULL)
+                br->backing_busy = 0;
         }
         if (!sc_handle(g, j))
             job_err(g, j, VGPU_RESP_ERR_UNSPEC);    /* EDID, UUID ... */
@@ -6566,7 +6584,7 @@ gpu_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
     j->ft_enq = lkl_ft_tsc();
     GPIPE_ENQ(j);
     GPU_PF_DO(j->pf_inbox_at = pf_inbox_at);
-    SJ_ENQ(j);
+    j->enq_ms = gpu_now_ms();
 #if LKL_GPU_FENCE_TRACE
     j->rx_ns = gpu_now_ns();
 #endif

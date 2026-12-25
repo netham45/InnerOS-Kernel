@@ -350,7 +350,8 @@ _Static_assert(sizeof(struct vgpu_hdr) == 24 && sizeof(struct vgpu_ctx_create) =
 #define VT_PARAM_TRANSFER_STATUS 0x10A6u /* GET_PARAM opts this connection into one status word after each GET/PUT; GET bytes follow only on success */
 #define GPU_VIRGL_SUBMIT_REJECTED 0x10000 /* local per-command renderer error, never a wire errno */
 #define GPU_VIRGL_SUBMIT_PENDING  0x10001 /* local: the stream is sent up to a point and waits for its SUBMIT_STATUS reply (async status); never a wire errno */
-#define GPU_BACKING_HOLD_MS       5000u   /* a held transfer whose backing has not come by then is left out (the guest answers every request; this bounds a lost answer) */
+#define GPU_BACKING_HOLD_MS       5000u   /* a submit waits this long in all for the backings its transfers need; after that they are left out and the submit fails: a program never hangs longer */
+#define GPU_BACKING_LATE_MS       100u    /* the same for a resource that ran out of that time before and still has no backing, and for a submit that used the time up behind another one's hold */
 #define GPU_VIRGL_SUBMIT_HELD     0x10002 /* local: the stream waits for the guest's CPU backing of vs.hold_res (LKL_EVENT_BACKING); never a wire errno */
 #define VT_PARAM_MAX_TIMELINE_COUNT 1u
 /* S1 (dma-buf over SHM; ps5-wayland gpud, docs/PS5_WAYLAND_VENUS_PULSE_PLAN.md 3.11), private numbers outside virglrenderer's vtest_protocol.h:
@@ -710,7 +711,7 @@ struct gpu_job {
     int tl0_ready;                  /* tl0 list: may complete once everything before it did */
     int tl0_in;                     /* a flush without ring info is already in the tl0 list (entered when it was parked behind its writers, before do_flush ran) */
     u64 ft_enq;                     /* TSC when the lease holder queued it (function timers, docs/PS5_FN_TIMERS.md) */
-    u64 enq_ms;                     /* LKL_GPU_SLOW_JOB: gpu_now_ms() when it was queued */
+    u64 enq_ms;                     /* gpu_now_ms() when it was queued */
     u64 fence_ms;                   /* GP1: gpu_now_ms() when it was appended to its ring's fence FIFO (age of the oldest pending fence) */
 #if LKL_GPU_FENCE_TRACE
     u64 rx_ns;                      /* LKL_GPU_FENCE_TRACE: gpu_now_ns() when the core received it (the fence latency histogram, receive -> answered) */
@@ -868,8 +869,11 @@ struct gpu_vsub {
     u32 pos, sent_bytes;
     u32 resume;                     /* VSR_*: where the stream goes on after the pending status */
     u32 hold_res;                   /* the stream is held: a transfer at `pos` needs CPU backing of this resource first (LKL_EVENT_BACKING), 0 = not held */
-    u64 hold_until;                 /* gpu_now_ms() after which a held transfer is left out (GPU_BACKING_HOLD_MS): a stream never waits for ever */
+    u64 hold_until;                 /* gpu_now_ms() after which the held transfer is left out: a stream never waits for ever */
+    u64 hold_end;                   /* the same for all holds of this submit (GPU_BACKING_HOLD_MS from the first one), 0 = none yet */
+    u32 hold_over;                  /* hold_end has passed: the submit's other transfers without backing are left out at once */
     u32 hold_skip;                  /* the next transfer (the held one) is left out: no backing will come (BACKING_NONE, its UNREF, the hold's time limit) */
+    u32 left_out;                   /* bit k: a transfer of the submit's k-th job was left out: that job is answered OUT_OF_MEMORY, not OK */
     u32 skip_bytes;                 /* VSR_AFTER_SKIP: the left-out transfer's bytes, stepped over once the bytes before it went out */
     u32 stage;                      /* VS_STAGE_*: where the staged transfer's fence wait is (not NONE = the context is busy; counted in gpu_dev.vs_staged) */
     u32 stage_gen, stage_res, stage_dir;    /* the doorbell's cookie generation; the transfer's resource (the guest side) and direction */
@@ -967,6 +971,8 @@ struct gpu_res {
     u64 backing_bytes;
     u32 inplace;                    /* the server's backing is the guest pages themselves (ATTACH_RUNS): no staging copies */
     u32 backing_refused;            /* the guest's last ATTACH_BACKING was refused: a transfer of it fails (no BACKING hold: the guest has its answer) */
+    u32 backing_busy;               /* its ATTACH_BACKING is at the server: transfers of it wait for the answer */
+    u64 backing_late;               /* order of the last submit whose hold for this backing ran out of time (GPU_BACKING_LATE_MS), 0 = none */
     u32 id, srv_id, flags;
     u32 hnext;
     u32 ctx_slot, ctx_gen;          /* 3D owner or 2D host-mirror generation on the device anchor */
@@ -1192,6 +1198,7 @@ struct gpu_dev {
     u32 lane_skips;                 /* worker only: cursor requests served in a row before the head job (GPU_LANE_MAX_SKIP) */
     u32 vs_pending;                 /* contexts with pending VirGL replies (worker deadline scan and idle cap) */
     u32 vs_held;                    /* contexts whose stream is held for CPU backing (gpu_vsub.hold_res) */
+    u64 hold_late_order;            /* the newest job when a submit last ran out of time for its backings: the jobs up to it may have waited behind that one */
     u32 vs_staged;                  /* contexts whose stream waits for a staged transfer to run (gpu_vsub.stage) */
     u64 vs_deadline_ms;              /* earliest pending fixed transaction deadline; removal can leave an earlier wake */
     int no_write_watch;              /* old loader/adapter rejected the additive write-watch opcode */

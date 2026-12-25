@@ -22,7 +22,7 @@ enum gpu_why {
     GW_CTX_NOT_LIVE = 3,        /* the context was lost earlier; padding[1] says why (UNSPEC) */
     GW_BAD_RING = 4,            /* ring index beyond the context's rings (INVALID_PARAMETER) */
     GW_QUARANTINED = 5,         /* the virgl renderer context is in a sticky error state until CTX_DESTROY (INVALID_PARAMETER) */
-    GW_NO_MEMORY = 6,           /* the segment list could not be allocated (OUT_OF_MEMORY) */
+    GW_NO_MEMORY = 6,           /* the segment list could not be allocated, or a transfer of the stream was left out for want of CPU backing (OUT_OF_MEMORY) */
     GW_STREAM_REJECTED = 7,     /* the renderer refused the command stream; the context lives (INVALID_PARAMETER) */
     GW_STREAM_INVALID = 8,      /* malformed virgl stream; the context lives (INVALID_PARAMETER) */
     GW_SYNC_CREATE = 9,         /* the fence sync of a Venus ring could not be created: the submit failed and the context is lost (UNSPEC) */

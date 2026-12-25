@@ -2056,14 +2056,13 @@ virgl_backing(struct gpu_dev *g, struct gpu_job *j, int attach)
         return 0;
     if (!attach) {
         r->backing_refused = 0;
+        r->backing_late = 0;
         if (r->nents != 0)
             retire_start_job(g, j, r, NULL, VT_RET_BACKING);
         else
             job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
         return 1;
     }
-    if (r->nents == 0)
-        r->backing_refused = 1;                    /* until this attach succeeds */
     bytes = (u64)cmd.nr_entries * sizeof(*ents);
     if (r->nents != 0 || cmd.nr_entries == 0 || cmd.nr_entries > GPU_BACKING_MAX ||
         cmd.nr_entries > GPU_VIRGL_BACKING_ENTRIES_MAX - g->virgl_backing_entries ||
@@ -2873,23 +2872,23 @@ virgl_stream_take(const struct dev_iovec *seg, u32 nseg, struct vt_seg_cursor *c
     return bytes == 0 ? 0 : GB_EINVAL;
 }
 
-/* The (3D) resource whose CPU backing this TRANSFER3D / COPY_TRANSFER3D reads or writes, when it exists but has no backing yet (and the guest was not refused one); 0 otherwise.  (TRANSFER3D: v[0]; COPY_TRANSFER3D: the guest side is its
+/* The (3D) resource whose CPU backing this TRANSFER3D / COPY_TRANSFER3D reads or writes, when it exists but has no backing; NULL otherwise.  (TRANSFER3D: v[0]; COPY_TRANSFER3D: the guest side is its
  * staging buffer v[11], v[0] is the host resource.) */
-static int
-virgl_transfer_refused(struct gpu_dev *g, u32 opcode, const u32 v[14])
-{
-    const struct gpu_res *r = res_find(g, opcode == VIRGL_STREAM_COPY_TRANSFER3D ? v[11] : v[0]);
-
-    return r != NULL && r->kind == GRK_3D && r->nents == 0 && r->backing_refused;
-}
-
-static u32
+static struct gpu_res *
 virgl_transfer_unbacked(struct gpu_dev *g, u32 opcode, const u32 v[14])
 {
-    const u32 id = opcode == VIRGL_STREAM_COPY_TRANSFER3D ? v[11] : v[0];
-    const struct gpu_res *r = res_find(g, id);
+    struct gpu_res *r = res_find(g, opcode == VIRGL_STREAM_COPY_TRANSFER3D ? v[11] : v[0]);
 
-    return r != NULL && r->kind == GRK_3D && r->nents == 0 && !r->backing_refused ? id : 0;
+    return r != NULL && r->kind == GRK_3D && r->nents == 0 ? r : NULL;
+}
+
+static int virgl_backing_coming(struct gpu_dev *g, u32 id);
+
+/* 1 = the submit does not wait for this resource's backing: the guest was refused it (and has not asked again), or the time for it is used up. */
+static int
+virgl_backing_given_up(struct gpu_dev *g, const struct gpu_vsub *vs, const struct gpu_res *r)
+{
+    return vs->hold_over || r->backing_late == vs->job->order || (r->backing_refused && !virgl_backing_coming(g, r->id));
 }
 
 /* ---- CPU backing on first use (docs/PS5_GPU_GUEST_MEMORY.md, LKL_EVENT_BACKING) ----
@@ -2922,15 +2921,57 @@ backing_want_next(struct gpu_dev *g)
         backing_want_set(g, next);
 }
 
+/* A job that gives, takes away or ends a resource's backing. */
 static int
-virgl_hold(struct gpu_dev *g, struct gpu_ctx *c, u32 id)
+backing_job(const struct gpu_job *j)
 {
-    c->vs.hold_res = id;
-    c->vs.hold_until = gpu_now_ms() + GPU_BACKING_HOLD_MS;
-    retire_wake_before(g, c->vs.hold_until);
+    return j->hdr.type == VGPU_CMD_ATTACH_BACKING || j->hdr.type == VGPU_CMD_DETACH_BACKING || j->hdr.type == VGPU_CMD_RESOURCE_UNREF;
+}
+
+/* The backing jobs of `id` that parked behind a context's stream before a stream was held for the backing: they run now, in their order, or the stream and they would wait for each other. */
+static void
+backing_unpark(struct gpu_dev *g, u32 id)
+{
+    u32 i;
+
+    for (i = 0; g->parked_lifetimes != 0 && i < GPU_CTX_TABLE; i++) {
+        struct gpu_ctx *q = &g->ctx[i];
+        struct gpu_job **at = &q->dq_head, *prev = NULL, *j;
+
+        while ((j = *at) != NULL) {
+            if (!backing_job(j) || job_resource(j) != id) {
+                prev = j;
+                at = &j->next;
+                continue;
+            }
+            *at = j->next;
+            if (q->dq_tail == j)
+                q->dq_tail = prev;
+            j->next = NULL;
+            g->parked_lifetimes--;
+            replay_jobs(g, j, j);
+        }
+    }
+}
+
+static int
+virgl_hold(struct gpu_dev *g, struct gpu_ctx *c, struct gpu_res *r)
+{
+    struct gpu_vsub *vs = &c->vs;
+    const u64 now = gpu_now_ms();
+
+    if (vs->hold_end == 0) {
+        const u64 waited = vs->job->order <= g->hold_late_order ? now - vs->job->enq_ms : 0;
+
+        vs->hold_end = now + (waited < GPU_BACKING_HOLD_MS - GPU_BACKING_LATE_MS ? GPU_BACKING_HOLD_MS - waited : GPU_BACKING_LATE_MS);
+    }
+    vs->hold_until = r->backing_late != 0 && now + GPU_BACKING_LATE_MS < vs->hold_end ? now + GPU_BACKING_LATE_MS : vs->hold_end;
+    vs->hold_res = r->id;
+    retire_wake_before(g, vs->hold_until);
     g->vs_held++;
+    backing_unpark(g, r->id);
     if (g->backing_want == 0)
-        backing_want_set(g, id);
+        backing_want_set(g, r->id);
     return GPU_VIRGL_SUBMIT_HELD;
 }
 
@@ -2974,6 +3015,38 @@ virgl_held_on(const struct gpu_dev *g, u32 id)
     return 0;
 }
 
+static int
+backing_queued(const struct gpu_job *j, u32 id)
+{
+    for (; j != NULL; j = j->next)
+        if (j->deferred && j->hdr.type == VGPU_CMD_ATTACH_BACKING && job_resource(j) == id)     /* (a new job in the inbox is not parsed yet) */
+            return 1;
+    return 0;
+}
+
+/* 1 = an ATTACH_BACKING of this resource is at the server, or waits for its turn: its answer decides. */
+static int
+virgl_backing_coming(struct gpu_dev *g, u32 id)
+{
+    const struct gpu_res *r = res_find(g, id);
+    const struct gpu_job *q;
+    int queued;
+    u32 i;
+
+    if ((r != NULL && r->backing_busy) || backing_queued(g->hq_head, id) || backing_queued(g->anchor_head, id))
+        return 1;
+    for (i = 0; g->parked_lifetimes != 0 && i < GPU_CTX_TABLE; i++)
+        if (backing_queued(g->ctx[i].dq_head, id))
+            return 1;
+    for (q = g->retire_head; q != NULL; q = q->ret_next)
+        if (backing_queued(q->ret_head, id))
+            return 1;
+    lkl_host_hlock_lock(g->lock);
+    queued = backing_queued(g->in_head, id);        /* a job that waited comes back through the inbox */
+    lkl_host_hlock_unlock(g->lock);
+    return queued;
+}
+
 /* The worker's tick: a hold past its time limit leaves its transfer out. */
 static void
 virgl_hold_tick(struct gpu_dev *g, u64 now)
@@ -2982,13 +3055,22 @@ virgl_hold_tick(struct gpu_dev *g, u64 now)
 
     for (i = 0; g->vs_held != 0 && i < GPU_CTX_TABLE; i++) {
         struct gpu_ctx *c = &g->ctx[i];
+        struct gpu_res *r;
 
         if (c->state != GC_LIVE || c->vs.hold_res == 0)
             continue;
-        if (now >= c->vs.hold_until)
-            virgl_hold_release(g, c, 0);
-        else
+        if (now < c->vs.hold_until) {
             retire_wake_before(g, c->vs.hold_until);
+            continue;
+        }
+        r = res_find(g, c->vs.hold_res);
+        if (r != NULL)
+            r->backing_late = c->vs.job->order;
+        if (now >= c->vs.hold_end) {
+            c->vs.hold_over = 1;
+            g->hold_late_order = __atomic_load_n(&g->next_order, __ATOMIC_RELAXED);
+        }
+        virgl_hold_release(g, c, 0);
     }
     backing_want_next(g);
 }
@@ -3262,6 +3344,23 @@ virgl_submit_next(struct gpu_dev *g, struct gpu_ctx *c,
  * (virgl_stage_wait: VSR_AFTER_STAGE). */
 static int virgl_submit_stream(struct gpu_dev *g, struct gpu_ctx *c);
 
+/* The transfer that ends at vs->pos is not done: the job of the submit it belongs to. */
+static void
+submit_left_out(struct gpu_vsub *vs)
+{
+    u32 k, end = 0;
+
+    for (k = 0; k <= vs->nmore; k++) {
+        struct vgpu_cmd_submit sc;
+
+        if (jr(k == 0 ? vs->job : vs->more[k - 1], 0, &sc, sizeof(sc)) == sizeof(sc))
+            end += sc.size;
+        if (vs->pos <= end)
+            break;
+    }
+    vs->left_out |= 1u << k;
+}
+
 /* A socket that does not take the stream (or a staging answer that is not there yet) holds back this context only. */
 static int
 virgl_submit_run(struct gpu_dev *g, struct gpu_ctx *c)
@@ -3282,6 +3381,7 @@ virgl_submit_stream(struct gpu_dev *g, struct gpu_ctx *c)
     const struct dev_iovec *seg = vs->seg;
     const u32 nseg = vs->nseg, cmd_bytes = vs->cmd_bytes;
     u32 header, v[14], status;
+    struct gpu_res *want;
     int e, pend;
 
     if (vs->resume == VSR_AFTER_FINAL) {
@@ -3319,7 +3419,7 @@ virgl_submit_stream(struct gpu_dev *g, struct gpu_ctx *c)
     }
     while (vs->pos < cmd_bytes) {
         const struct vt_seg_cursor at = vs->parse;
-        u32 n, i, before, opcode, direction, want;
+        u32 n, i, before, opcode, direction;
 
         e = virgl_stream_take(seg, nseg, &vs->parse, &header, 4);
         if (e != 0)
@@ -3350,12 +3450,14 @@ virgl_submit_stream(struct gpu_dev *g, struct gpu_ctx *c)
                 return e;
         }
         vs->pos += n * 4u;
-        if (vs->hold_skip || virgl_transfer_refused(g, opcode, v)) {
+        want = virgl_transfer_unbacked(g, opcode, v);
+        if (vs->hold_skip || (want != NULL && virgl_backing_given_up(g, vs, want))) {
             /* No backing will come for this transfer's resource: only this one command is left out (never sent: the commands before and after it go out unchanged and in order; failing the
-             * whole stream would drop the object creations around it, and vrend latches the first context error for the session). */
+             * whole stream would drop the object creations around it, and vrend latches the first context error for the session).  Its submit is answered OUT_OF_MEMORY. */
             const u32 skip = (n + 1u) * 4u, before2 = vs->pos - vs->sent_bytes - skip;
 
             vs->hold_skip = 0;
+            submit_left_out(vs);
             if (before2 != 0) {
                 e = virgl_submit_next_d(g, c, seg, nseg, &vs->sent, before2, 0, 0, &pend);
                 if (e != 0)
@@ -3372,8 +3474,7 @@ virgl_submit_stream(struct gpu_dev *g, struct gpu_ctx *c)
             vs->sent_bytes = vs->pos;
             continue;
         }
-        want = virgl_transfer_unbacked(g, opcode, v);
-        if (want != 0) {
+        if (want != NULL) {
             /* The resource has no CPU backing yet (the guest gives it on first use): the commands before the transfer go out, the stream is held at the transfer (never dropped). */
             const u32 before2 = vs->pos - (n + 1u) * 4u - vs->sent_bytes;
 
@@ -3388,6 +3489,7 @@ virgl_submit_stream(struct gpu_dev *g, struct gpu_ctx *c)
                     vs->resume = VSR_HOLD;
                     return GPU_VIRGL_SUBMIT_PENDING;
                 }
+                continue;                                   /* the send may have given the device away: the transfer is parsed again (its backing may be there now) */
             }
             return virgl_hold(g, c, want);
         }

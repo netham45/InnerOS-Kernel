@@ -1870,7 +1870,7 @@ static void test_wl_split(void)
     CHECK(WM_WAIT(wl_connected(1024, 768), 20000));
     (void)wl_scanout(1, 1024, 768, 3);
     CHECK(sc_flush(1, full) == VR_OK);
-    CHECK(wm_get(WMK_XDG, 4, 0, &c) && c.a[0] == 101);    /* split configure was parsed and acknowledged */
+    CHECK(WM_WAIT(wm_get(WMK_XDG, 4, 0, &c), 2000) && c.a[0] == 101);    /* split configure was parsed and acknowledged (the compositor, still writing its events byte by byte, reads the answer later) */
     CHECK(wm_count(WMK_SURFACE, 6) == 1 && wm_count(WMK_SHM, 0) == 0);
     wl_down_all();
     wm_stop();
