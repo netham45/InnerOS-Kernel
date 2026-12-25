@@ -23,11 +23,17 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+          fetch-depth: 0 # the update test builds the released loaders from their own files
       - uses: ./.github/actions/loader-source
         id: loader-source
         with:
           repository: ${{ vars.INNEROS_MODULE_LOADER_REPOSITORY }}
           token: ${{ secrets.INNEROS_MODULE_LOADER_TOKEN }}
+      - name: Updating over every released kernel launches
+        run: |
+          mkdir -p "$HOME/inneros"
+          ln -s "$GITHUB_WORKSPACE/loader-source" "$HOME/inneros/InnerOS-Loader"
+          python3 tests/ps5_loader_update_host.py
       - name: Build and stage the loader release files
         env:
           LOADER_REPO: ${{ steps.loader-source.outputs.repository }}
