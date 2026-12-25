@@ -494,13 +494,20 @@ def judge(out):
           f'longest standstill with requests waiting {max((b - a for a, b in still), default=0):.0f} s, most requests waiting '
           f'{max((behind(r["gpu"]) for r in gpu), default=None)}; {len(long)} of 3 s or more, {len(excused)} of them the software driver compiling a '
           f'shader (its stacks say so)')
-    if 'game_changes' in checks:            # a late frame is ours unless it lies in such a compile (the samples are a second apart, the clocks agree: `clock`)
+    if 'game_changes' in checks:
+        # The CPU draws the desktop here. With a game that takes next to no memory (300 MiB, run 20261225T070030-control-nomem) 101 frames came more than
+        # 100 ms after the one before: up to 2.2 s while KWin zooms, changes the mode or shows the overview, up to 245 ms otherwise. So nothing can be said
+        # about frames during those steps, and what counts as ours otherwise is twice the 245 ms.
         end = next((r for r in jsonl(out / 'play.jsonl') if 'end' in r), {})
-        ours = [[at, ms] for at, ms in end.get('late', []) if not any(a - 1.5 <= at and at + ms / 1000 <= b + 1.5 for a, b in excused)]
-        count = end.get('late_frames', 1) - len(end.get('late', [])) + len(ours)
+        at_step = {s['step']: s['t'] for s in steps}
+        drawn = (at_step.get('cursor', float('inf')), at_step.get('close the overview', 0) + 3)
+        late = [[at, ms] for at, ms in end.get('late', [])]
+        apart = [f for f in late if not (f[0] + f[1] / 1000 > drawn[0] and f[0] < drawn[1]) and not any(a - 1.5 <= f[0] and f[0] + f[1] / 1000 <= b + 1.5 for a, b in excused)]
+        ours = [f for f in apart if f[1] > 500]
         row = checks['game_changes']
-        row['passed'] = row['passed'] and count == 0
-        row['seen'] += f'; late frames of ours: {count} of {end.get("late_frames")}, the longest [at, ms]: {sorted(ours, key=lambda f: -f[1])[:5]}'
+        row['passed'] = row['passed'] and 'late' in end and not ours
+        row['seen'] += (f'; frames over 500 ms late outside the desktop steps: {len(ours)} {ours[:6]}; over 100 ms: {len(apart)}, during the steps: {len(late) - len(apart)}, '
+                        f'more than the list has: {end.get("late_frames", 0) - len(late)}')
     # A freed resource's proofs are asked one at a time per connection, so a burst of frees queues for 5 to 15 s on this slow GPU (measured: up to
     # 13 s in the queue, under 1 s for one proof); the code has no limit of its own. What is held longer, or at the end, isn't in that queue.
     longest = {}
