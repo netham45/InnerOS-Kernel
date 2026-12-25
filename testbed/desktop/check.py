@@ -464,12 +464,11 @@ def judge(out):
         else:
             begin = None
     recorded = [(float(t.split('\n', 1)[0]), t) for t in (f.read_text(errors='replace') for f in out.glob('standstill-*.txt'))]
-    long = [(a, b) for a, b in still if b - a >= 3]            # samples come every 2 s
-    # lldb needs a few seconds before the driver stamps the file
-    excused = [(a, b) for a, b in long if any(a <= at <= b + 10 and software_driver_compiles(text) for at, text in recorded)]
+    long = [(a, b) for a, b in still if b - a >= 3]            # samples come every second
+    excused = [(a, b) for a, b in long if any(a <= at <= b + 1 and software_driver_compiles(text) for at, text in recorded)]
     check('queue_moves', len(excused) < len(long),
           f'longest standstill with requests waiting {max((b - a for a, b in still), default=0):.0f} s, most requests waiting '
-          f'{max((behind(r["gpu"]) for r in gpu), default=None)}; {len(long)} longer than two samples, {len(excused)} of them the software driver compiling a '
+          f'{max((behind(r["gpu"]) for r in gpu), default=None)}; {len(long)} of 3 s or more, {len(excused)} of them the software driver compiling a '
           f'shader (its stacks say so)')
     # A freed resource's proofs are asked one at a time per connection, so a burst of frees queues for 5 to 15 s on this slow GPU (measured: up to
     # 13 s in the queue, under 1 s for one proof); the code has no limit of its own. What is held longer, or at the end, isn't in that queue.

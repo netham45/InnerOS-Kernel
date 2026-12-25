@@ -78,6 +78,8 @@ def look(full, seconds=30):
             black += 1
         for n, colour in enumerate(COLOURS):
             if sum(all(abs(a - b) < 40 for a, b in zip(p, colour)) for p in pixels) > len(pixels) * 0.9:
+                if not seen:                                # the next comes half a second later; placing the window may have used up the time
+                    end = max(end, time.monotonic() + 5)
                 seen.add(n)
     drive.save(f'game-{"full" if full else "window"}')
     return {'passed': len(seen) >= 2 and not black, 'said': {'colours': len(seen), 'black': black}}

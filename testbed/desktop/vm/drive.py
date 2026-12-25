@@ -153,18 +153,42 @@ def gpu_stats():
         return None
 
 
+def debugger():
+    """One lldb for the session. Its first look reads the symbols, which takes seconds; the later ones are over in a moment."""
+    children['lldb'] = subprocess.Popen(['lldb', '--no-use-colors', str(FRONTEND / 'compositor')], stdin=subprocess.PIPE, stdout=open(RUN / 'lldb.log', 'wb'),
+                                        stderr=subprocess.STDOUT, start_new_session=True)
+    look_inside(120)
+
+
+def look_inside(seconds):
+    """When the compositor with gpud stood, and what each of its threads was doing."""
+    log, lldb = RUN / 'lldb.log', children['lldb']
+    start, stopped, end = log.stat().st_size, None, time.monotonic() + seconds
+    lldb.stdin.write(f'process attach --pid {children["compositor"].pid}\nthread backtrace all\ndetach\n'.encode())
+    lldb.stdin.flush()
+    while time.monotonic() < end:
+        said = log.read_bytes()[start:].decode(errors='replace')
+        if not stopped and re.search(r'Process \d+ stopped', said):
+            stopped = time.time()
+        if re.search(r'Process \d+ detached', said):
+            return stopped, said
+        time.sleep(0.05)
+    return None, ''
+
+
 def stacks():
-    """No GPU request came back for 4 s: what every thread of the compositor with gpud waits for (at most 5 times in a session)."""
+    """No GPU request came back for 2 s: what every thread of the compositor with gpud does (at most 5 times in a session)."""
     n = len(list(RUN.glob('standstill-*.txt')))
     if n < 5 and children['compositor'].poll() is None:
-        r = sh(['lldb', '-b', '-p', str(children['compositor'].pid), '-o', 'thread backtrace all', '-o', 'detach'], timeout=180)
-        (RUN / f'standstill-{n + 1}.txt').write_text(f'{time.time():.1f}\n{r.stdout}{r.stderr}')
+        stopped, said = look_inside(60)
+        if stopped:
+            (RUN / f'standstill-{n + 1}.txt').write_text(f'{stopped:.1f}\nthread backtrace all\n{said}')
 
 
 def sampler():
     recording = threading.Thread()
     with open(RUN / 'stats.jsonl', 'a') as out:
-        while not stopping.wait(2):
+        while not stopping.wait(1):
             row = {'t': round(time.time(), 2), 'gpu': gpu_stats()}
             try:
                 row['pool'] = (SERVER / 'pool.stat').read_text().split()
@@ -175,7 +199,7 @@ def sampler():
             stats.append(row)
             standing = [r['gpu'] for r in stats[-3:] if r['gpu']]
             if len(standing) == 3 and len({g['resp_ok'] + g['resp_err'] for g in standing}) == 1 and all(waiting(g) > 0 for g in standing):
-                if not recording.is_alive():        # beside the samples: attaching takes seconds
+                if not recording.is_alive():
                     recording = threading.Thread(target=stacks, daemon=True)
                     recording.start()
 
@@ -187,8 +211,8 @@ def waiting(g):
 
 def jammed():
     """Requests the guest's GPU queue has waited on for 30 s without a single one coming back."""
-    recent = [r for r in stats[-16:] if r['gpu']]
-    if len(recent) < 15:
+    recent = [r for r in stats[-31:] if r['gpu']]
+    if len(recent) < 25 or recent[-1]['t'] - recent[0]['t'] < 28:
         return False
     answered = {r['gpu']['resp_ok'] + r['gpu']['resp_err'] for r in recent}
     return len(answered) == 1 and all(waiting(r['gpu']) > 0 for r in recent)
@@ -392,6 +416,7 @@ def boot(disk, load=True):
         'BED_SCREEN': str(SERVER / 'screen'), 'BED_READY': str(SERVER / 'ready'), 'BED_HALTED': str(SERVER / 'halted'), 'BED_PAD': str(SERVER / 'pad'), 'BED_BRIDGE': str(SERVER / 'bridge')})
     threading.Thread(target=follow_log, daemon=True).start()
     wait_for('the compositor', (SERVER / 'ready').exists, 60)
+    debugger()
     wait_for('its GPU server', (SERVER / 'gpu-0').exists, 20)
     wait_for('its display', (SERVER / 'wayland-0').exists, 20)
     with open(RUN / 'boot.log', 'a') as log:

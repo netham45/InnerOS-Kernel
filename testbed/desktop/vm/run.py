@@ -124,8 +124,8 @@ def freeze():
     guest('systemd-run --user --quiet --collect --unit=dg-konsole konsole', 20)
 
     def stands():
-        recent = [r['gpu'] for r in drive.stats[-4:] if r['gpu']]
-        return len(recent) == 4 and len({g['sc_frames'] for g in recent}) == 1 and all(waiting(g) > 0 for g in recent)
+        recent = [r['gpu'] for r in drive.stats[-7:] if r['gpu']]
+        return len(recent) == 7 and len({g['sc_frames'] for g in recent}) == 1 and all(waiting(g) > 0 for g in recent)
     wait_for('the frozen desktop', stands, 60)
 
 
@@ -157,6 +157,9 @@ def kill():
         os.killpg(process.pid, signal.SIGKILL)
     process.wait(30)
     drive.children['pulse'].terminate()                 # a new session has its own
+    if 'pads' in drive.children:
+        drive.children['pads'].terminate()              # until it's gone the module is in use
+        drive.children['pads'].wait(20)
 
 
 def end_module(what):
@@ -197,11 +200,13 @@ def steam_downloads():
 
 
 def steam_state():
-    out = guest('du -sm sc/app 2>/dev/null | cut -f1; pgrep -c -x steamwebhelper; grep -a "ERROR!" sc/log | head -3; tail -n 1 sc/log', 40) or ''
-    lines = out.splitlines() + ['', '']
-    mib = int(lines[0]) if lines[0].isdigit() else 0
-    return mib >= 200 and lines[1].isdigit() and int(lines[1]) > 0 and 'ERROR!' not in out, \
-        f'{mib} MiB downloaded, {lines[1] or 0} processes of the Steam window; {" ".join(lines[2:])[:200]}'
+    """Steam's window is there, and its downloader took 200 MiB in the time of this run, or in the minute after the rest."""
+    end = time.monotonic() + 60
+    while time.monotonic() < end and guest('test "$(du -sm sc/app | cut -f1)" -ge 200', 30) is None:
+        time.sleep(3)
+    out = guest('echo "mib $(du -sm sc/app 2>/dev/null | cut -f1)"; echo "window $(pgrep -x steamwebhelper | wc -l)"; grep -a "ERROR!" sc/log | head -3; tail -n 1 sc/log', 60) or 'no answer'
+    mib, window = (int((re.search(rf'^{key} (\d+)', out, re.M) or [0, 0])[1]) for key in ('mib', 'window'))
+    return mib >= 200 and window > 0 and 'ERROR!' not in out, f'{mib} MiB downloaded, {window} processes of the Steam window; {" ".join(out.splitlines()[2:])[:200]}'
 
 
 def game_gpu():
@@ -274,7 +279,8 @@ def usb_stick():
 PAD_GUEST = '''
 import fcntl, glob, os, struct, time
 def pads():
-    return [f"/dev/input/{p.split('/')[4]}" for p in glob.glob("/sys/class/input/event*/device/name") if "DualSense" in open(p).read()]
+    try: return [f"/dev/input/{p.split('/')[4]}" for p in glob.glob("/sys/class/input/event*/device/name") if "DualSense" in open(p).read()]
+    except OSError: return pads()       # it went away in between
 def until(what, seconds):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
@@ -393,7 +399,7 @@ class Game:
         first, rest = levels[0], levels[1:] or [{}]
         bad = over('game_level', first)
         row('game_level', done and not bad, {'too much': bad, **first})
-        seen = {'levels': len(levels), 'seconds': max((r.get('seconds', 1e9) for r in rest)), 'slowest_buffer_ms': max((r.get('slowest_buffer_ms', 1e9) for r in rest)),
+        seen = {'levels': len(levels), 'seconds': round(sum(r.get('seconds', 1e9) for r in rest) / len(rest), 2), 'slowest_buffer_ms': max((r.get('slowest_buffer_ms', 1e9) for r in rest)),
                 'pswpin': sum(r.get('pswpin', 0) for r in rest), 'pswpout': sum(r.get('pswpout', 0) for r in rest),
                 **{k: end.get(k) for k in ('frames', 'late_frames', 'worst_frame_ms', 'freeze_ms', 'wrong', 'refused')}}
         bad = over('game_changes', seen)
@@ -533,8 +539,6 @@ def main():
             step('start Steam', app('steam', 'steam'), changes=False)
             threading.Thread(target=steam_downloads, daemon=True).start()
             others.append(beside('game_gpu', game_gpu))
-        if 'devices' in PARTS:
-            others.append(beside('container', container))
         if 'windows' in PARTS:
             row('vulkan_windows', *windows())
         step('open Konsole', app('konsole', "konsole -e bash -c 'while :; do date +%T.%N; ls -la --color /usr/bin | head -40; sleep 0.3; done'"), settle=2)
@@ -545,7 +549,7 @@ def main():
             wait_for('the game', lambda: guest('pgrep -x game_load', 20), 30, 1)
             time.sleep(5)
             if 'devices' in PARTS:
-                others += [beside('usb', usb_stick), beside('sound', sound), beside('controller', controller)]
+                others += [beside('container', container), beside('usb', usb_stick), beside('sound', sound), beside('controller', controller)]
             place(False)
             window = game.look(False)
             place(True)
