@@ -12,7 +12,8 @@ from drive import differs, guest, picture, save
 PLACE = (160, 120, 800, 600)            # x, y, width, height of the window without its frame, in screen pixels
 SCRIPT = '''cat > /tmp/dg-cube.js <<'J'
 for (const w of workspace.windowList()) if (/cube/i.test(w.caption + w.resourceClass)) { w.fullScreen = FULL;
-  if (!FULL) w.clientGeometry = {x: X, y: Y, width: W, height: H}; workspace.activeWindow = w; print("dg-cube"); }
+  const f = w.frameGeometry, c = w.clientGeometry;       // only the frame can be set
+  if (!FULL) w.frameGeometry = {x: X0 + f.x - c.x, y: Y0 + f.y - c.y, width: W0 + f.width - c.width, height: H0 + f.height - c.height}; workspace.activeWindow = w; print("dg-cube"); }
 J
 n=dg$RANDOM; q=$(command -v qdbus6 || command -v qdbus-qt6 || command -v qdbus)
 $q org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript /tmp/dg-cube.js $n >/dev/null && $q org.kde.KWin /Scripting org.kde.kwin.Scripting.start
@@ -21,9 +22,8 @@ sleep 1; $q org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript $n >/dev
 
 def place(full):
     script = SCRIPT.replace('FULL', 'true' if full else 'false')
-    for name, value in zip('XYWH', PLACE):
-        script = script.replace(f'{name.lower()}: {name}' if name in 'XY' else f'{"width" if name == "W" else "height"}: {name}',
-                                f'{name.lower() if name in "XY" else "width" if name == "W" else "height"}: {value}')
+    for name, value in zip(('X0', 'Y0', 'W0', 'H0'), PLACE):
+        script = script.replace(name, str(value))
     return guest(script, 40)
 
 
