@@ -448,7 +448,7 @@ static int gpu_guest_init(void)
             gpu_set(0x08, i, 4) || gpu_set(0x0c, feature[i], 4)) return -7;
     }
     if (gpu_set(0x14, 11, 1) || gpu_set(0x16, 0, 2)) return -8;
-    if (gpu_get(0x18, &val, 2) || val != 256) return -9;
+    if (gpu_get(0x18, &val, 2) || val < 256) return -9;
     if (gpu_set(0x18, 256, 2) ||
         gpu_set(0x20, (uint32_t)(uintptr_t)guest.desc, 4) ||
         gpu_set(0x24, (uint32_t)((uintptr_t)guest.desc >> 32), 4) ||

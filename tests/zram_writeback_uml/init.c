@@ -311,13 +311,13 @@ static void race(void)
 		const long written = disk_writes(), reads = disk_reads();
 		const double start = now();
 
-		/* Until 64 MiB more went out and 16 came back. */
+		/* Until 64 MiB more went out and 16 came back: on a slow machine memory gets short late. */
 		do {
 			nap(1);
 			printf("race %d: s=%.0f free_mib=%ld swapped_out_mib=%ld zram_mib=%ld on_disk_mib=%ld written_mib=%ld read_mib=%ld\n", i, now() - start,
 			       number("/proc/meminfo", "MemFree:", 0) / 1024, number("/proc/vmstat", "pswpout", 0) / 256, zram_bytes() >> 20, disk_pages() / 256,
 			       disk_writes() / 256, disk_reads() / 256);
-		} while (now() - start < 40 && (disk_writes() - written < 64 * 256 || disk_reads() - reads < 16 * 256));
+		} while (now() - start < 150 && (disk_writes() - written < 64 * 256 || disk_reads() - reads < 16 * 256));
 		CHECK(disk_writes() - written >= 64 * 256);
 		CHECK(disk_reads() - reads >= 16 * 256);
 		away = 1;

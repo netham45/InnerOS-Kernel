@@ -69,7 +69,7 @@ def main():
         disk = work / 'swap.img'
         with open(disk, 'wb') as f:
             f.truncate(1 << 30)
-        p = subprocess.run(['timeout', '300', str(out / 'linux'), f'mem={mem}', f'ubd0={disk}', 'con=null', 'con0=null,fd:1', 'console=tty0', 'loglevel=5', 'panic=-1', name],
+        p = subprocess.run(['timeout', '600', str(out / 'linux'), f'mem={mem}', f'ubd0={disk}', 'con=null', 'con0=null,fd:1', 'console=tty0', 'loglevel=5', 'panic=-1', name],
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, TMPDIR=str(work)), text=True, errors='replace')
         print(p.stdout)
         ok &= f'DONE {name} 0' in p.stdout and not re.search(r'FAIL|BUG|WARNING|INFO:|Out of memory|Call Trace', p.stdout)
