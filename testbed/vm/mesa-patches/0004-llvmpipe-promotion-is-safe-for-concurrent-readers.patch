@@ -1,0 +1,197 @@
+From 663762346ce874694592a26b73eb38f4d4967595 Mon Sep 17 00:00:00 2001
+From: Christian Gmeiner <cgmeiner@igalia.com>
+Date: Wed, 15 Jul 2026 21:20:52 +0200
+Subject: [PATCH] llvmpipe: Make sample function promotion safe for concurrent
+ readers
+
+llvmpipe_clear_sample_functions_cache() waits on the flush fence so no
+JIT code runs while it moves lazily compiled functions from the caches
+into the texture tables and frees retired memory. That only covers the
+flushing context. Once the matrix is shared between contexts the others
+keep running JIT code, and there is no cheap point where the whole
+screen is idle.
+
+Make the promotion safe against concurrent JIT readers. Every table
+update is a valid publish: new arrays are filled completely before
+their pointer is installed and a table slot flips with a single atomic
+store from the generic jit function to the specialized one, both valid
+targets for a reader. Replaced memory stays alive. The emptied caches
+are retired to the trash like any other clone and the keys are freed
+when the matrix is destroyed.
+
+The wait no longer protects anything, so drop it.
+
+Signed-off-by: Christian Gmeiner <cgmeiner@igalia.com>
+Reviewed-by: Konstantin Seurer <konstantin.seurer@gmail.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/42839>
+---
+ src/gallium/drivers/llvmpipe/lp_flush.c       |  2 +-
+ .../drivers/llvmpipe/lp_texture_handle.c      | 81 ++++++++++++-------
+ .../drivers/llvmpipe/lp_texture_handle.h      |  7 +-
+ 3 files changed, 57 insertions(+), 33 deletions(-)
+
+diff --git a/src/gallium/drivers/llvmpipe/lp_flush.c b/src/gallium/drivers/llvmpipe/lp_flush.c
+index 425c9ddb7691..ba79848cacd6 100644
+--- a/src/gallium/drivers/llvmpipe/lp_flush.c
++++ b/src/gallium/drivers/llvmpipe/lp_flush.c
+@@ -66,7 +66,7 @@ llvmpipe_flush(struct pipe_context *pipe,
+    if (fence && (!*fence))
+       *fence = (struct pipe_fence_handle *)lp_fence_create(0);
+ 
+-   llvmpipe_clear_sample_functions_cache(llvmpipe, fence);
++   llvmpipe_clear_sample_functions_cache(llvmpipe);
+ 
+    /* Enable to dump BMPs of the color/depth buffers each frame */
+    if (0) {
+diff --git a/src/gallium/drivers/llvmpipe/lp_texture_handle.c b/src/gallium/drivers/llvmpipe/lp_texture_handle.c
+index abdadcefa108..7d097d770bc3 100644
+--- a/src/gallium/drivers/llvmpipe/lp_texture_handle.c
++++ b/src/gallium/drivers/llvmpipe/lp_texture_handle.c
+@@ -262,7 +262,16 @@ llvmpipe_sampler_matrix_destroy(struct llvmpipe_context *ctx)
+    simple_mtx_destroy(&matrix->lock);
+ 
+    for (uint32_t i = 0; i < ARRAY_SIZE(matrix->caches); i++) {
+-      _mesa_hash_table_destroy(acquire_latest_function_cache(&matrix->caches[i]), NULL);
++      /* The latest cache holds the keys that were not yet moved into the
++       * tables; moved keys sit in the matrix trash. The trash tables are
++       * older clones that only share key pointers.
++       */
++      struct hash_table *cache = acquire_latest_function_cache(&matrix->caches[i]);
++
++      hash_table_foreach (cache, entry)
++         free((void *)entry->key);
++      _mesa_hash_table_destroy(cache, NULL);
++
+       util_dynarray_foreach (&matrix->caches[i].trash_caches, struct hash_table *, trash)
+          _mesa_hash_table_destroy(*trash, NULL);
+       util_dynarray_fini(&matrix->caches[i].trash_caches);
+@@ -1476,13 +1485,10 @@ llvmpipe_register_shader(struct pipe_context *ctx, const struct pipe_shader_stat
+ }
+ 
+ void
+-llvmpipe_clear_sample_functions_cache(struct llvmpipe_context *ctx, struct pipe_fence_handle **fence)
++llvmpipe_clear_sample_functions_cache(struct llvmpipe_context *ctx)
+ {
+    struct lp_sampler_matrix *matrix = &ctx->sampler_matrix;
+ 
+-   if (!fence)
+-      return;
+-
+    /* If the cache is empty, there is nothing to do. */
+    bool has_cache_entry = false;
+    for (uint32_t i = 0; i < ARRAY_SIZE(matrix->caches); i++) {
+@@ -1494,46 +1500,63 @@ llvmpipe_clear_sample_functions_cache(struct llvmpipe_context *ctx, struct pipe_
+    if (!has_cache_entry)
+       return;
+ 
+-   ctx->pipe.screen->fence_finish(ctx->pipe.screen, NULL, *fence, OS_TIMEOUT_INFINITE);
++   simple_mtx_lock(&matrix->lock);
+ 
+-   /* All work is finished, it's safe to move cache entries into the table. */
+-   hash_table_foreach_remove(acquire_latest_function_cache(&matrix->caches[LP_FUNCTION_CACHE_SAMPLE]), entry) {
++   /* JIT code may search the caches and load from the tables at any time, so
++    * every table update has to be a valid publish: new arrays are filled
++    * completely before their pointer is installed and replaced memory stays
++    * alive until the matrix is destroyed. The keys cannot be freed either
++    * because the retired cache clones share them.
++    */
++   hash_table_foreach (acquire_latest_function_cache(&matrix->caches[LP_FUNCTION_CACHE_SAMPLE]), entry) {
+       struct sample_function_cache_key *key = (void *)entry->key;
++      struct lp_texture_functions *texture = key->texture_functions;
+ 
+-      if (key->texture_functions->sample_functions[key->sampler_index] == matrix->jit_sample_functions) {
+-         key->texture_functions->sample_functions[key->sampler_index] = malloc(LP_SAMPLE_KEY_COUNT * sizeof(void *));
+-         memcpy(key->texture_functions->sample_functions[key->sampler_index], matrix->jit_sample_functions,
+-                LP_SAMPLE_KEY_COUNT * sizeof(void *));
++      if (texture->sample_functions[key->sampler_index] == matrix->jit_sample_functions) {
++         void **functions = malloc(LP_SAMPLE_KEY_COUNT * sizeof(void *));
++         memcpy(functions, matrix->jit_sample_functions, LP_SAMPLE_KEY_COUNT * sizeof(void *));
++         functions[key->sample_key] = entry->data;
++         p_atomic_set(&texture->sample_functions[key->sampler_index], functions);
++      } else {
++         p_atomic_set(&texture->sample_functions[key->sampler_index][key->sample_key], entry->data);
+       }
+ 
+-      key->texture_functions->sample_functions[key->sampler_index][key->sample_key] = entry->data;
+-      free(key);
++      util_dynarray_append(&matrix->trash, (void *)key);
+    }
+ 
+-   hash_table_foreach_remove(acquire_latest_function_cache(&matrix->caches[LP_FUNCTION_CACHE_FETCH]), entry) {
++   hash_table_foreach (acquire_latest_function_cache(&matrix->caches[LP_FUNCTION_CACHE_FETCH]), entry) {
+       struct sample_function_cache_key *key = (void *)entry->key;
++      struct lp_texture_functions *texture = key->texture_functions;
+ 
+-      if (key->texture_functions->fetch_functions == matrix->jit_fetch_functions) {
+-         key->texture_functions->fetch_functions = malloc(LP_SAMPLE_KEY_COUNT * sizeof(void *));
+-         memcpy(key->texture_functions->fetch_functions, matrix->jit_fetch_functions, LP_SAMPLE_KEY_COUNT * sizeof(void *));
++      if (texture->fetch_functions == matrix->jit_fetch_functions) {
++         void **functions = malloc(LP_SAMPLE_KEY_COUNT * sizeof(void *));
++         memcpy(functions, matrix->jit_fetch_functions, LP_SAMPLE_KEY_COUNT * sizeof(void *));
++         functions[key->sample_key] = entry->data;
++         p_atomic_set(&texture->fetch_functions, functions);
++      } else {
++         p_atomic_set(&texture->fetch_functions[key->sample_key], entry->data);
+       }
+ 
+-      key->texture_functions->fetch_functions[key->sample_key] = entry->data;
+-      free(key);
++      util_dynarray_append(&matrix->trash, (void *)key);
+    }
+ 
+-   hash_table_foreach_remove(acquire_latest_function_cache(&matrix->caches[LP_FUNCTION_CACHE_SIZE]), entry) {
++   hash_table_foreach (acquire_latest_function_cache(&matrix->caches[LP_FUNCTION_CACHE_SIZE]), entry) {
+       struct size_function_cache_key *key = (void *)entry->key;
++
+       if (key->samples)
+-         key->texture_functions->samples_function = entry->data;
++         p_atomic_set(&key->texture_functions->samples_function, entry->data);
+       else
+-         key->texture_functions->size_function = entry->data;
+-      free(key);
+-   }
++         p_atomic_set(&key->texture_functions->size_function, entry->data);
+ 
+-   for (uint32_t i = 0; i < ARRAY_SIZE(matrix->caches); i++) {
+-      util_dynarray_foreach (&matrix->caches[i].trash_caches, struct hash_table *, trash)
+-         _mesa_hash_table_destroy(*trash, NULL);
+-      util_dynarray_clear(&matrix->caches[i].trash_caches);
++      util_dynarray_append(&matrix->trash, (void *)key);
+    }
++
++   /* Readers may still search the emptied caches, so retire them to the
++    * trash instead of destroying them.
++    */
++   replace_function_cache_locked(&matrix->caches[LP_FUNCTION_CACHE_SAMPLE], sample_function_cache_key_table_create(NULL));
++   replace_function_cache_locked(&matrix->caches[LP_FUNCTION_CACHE_FETCH], sample_function_cache_key_table_create(NULL));
++   replace_function_cache_locked(&matrix->caches[LP_FUNCTION_CACHE_SIZE], size_function_cache_key_table_create(NULL));
++
++   simple_mtx_unlock(&matrix->lock);
+ }
+diff --git a/src/gallium/drivers/llvmpipe/lp_texture_handle.h b/src/gallium/drivers/llvmpipe/lp_texture_handle.h
+index 54eb35fa3568..9e624d00c2e3 100644
+--- a/src/gallium/drivers/llvmpipe/lp_texture_handle.h
++++ b/src/gallium/drivers/llvmpipe/lp_texture_handle.h
+@@ -75,8 +75,9 @@ struct lp_sampler_matrix {
+ 
+    struct util_dynarray gallivms;
+ 
+-   /* Old per-texture sample_functions arrays. Replaced arrays are kept
+-    * alive here because JIT code may still load from them. */
++   /* Memory that lock-free readers may still access: replaced per-texture
++    * sample_functions arrays and promoted cache keys. Freed when the
++    * matrix is destroyed. */
+    struct util_dynarray trash;
+ };
+ 
+@@ -86,6 +87,6 @@ void llvmpipe_sampler_matrix_destroy(struct llvmpipe_context *ctx);
+ 
+ void llvmpipe_register_shader(struct pipe_context *ctx, const struct pipe_shader_state *shader);
+ 
+-void llvmpipe_clear_sample_functions_cache(struct llvmpipe_context *ctx, struct pipe_fence_handle **fence);
++void llvmpipe_clear_sample_functions_cache(struct llvmpipe_context *ctx);
+ 
+ #endif /* LP_SAMPLER_MATRIX */
+-- 
+GitLab
+

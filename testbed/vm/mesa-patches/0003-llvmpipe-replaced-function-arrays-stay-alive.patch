@@ -1,0 +1,95 @@
+From 4b77e30964fa4268ebd8390e6c3362cb33edb92f Mon Sep 17 00:00:00 2001
+From: Christian Gmeiner <cgmeiner@igalia.com>
+Date: Wed, 15 Jul 2026 20:57:41 +0200
+Subject: [PATCH] llvmpipe: Keep replaced sample_functions arrays alive
+
+The sample_functions array of a texture is read by JIT code without
+the lock, so it cannot be reallocated in place. Publish a grown copy
+instead and keep the old array until the matrix is destroyed.
+
+Signed-off-by: Christian Gmeiner <cgmeiner@igalia.com>
+Reviewed-by: Konstantin Seurer <konstantin.seurer@gmail.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/42839>
+---
+ .../drivers/llvmpipe/lp_texture_handle.c      | 28 ++++++++++++++-----
+ .../drivers/llvmpipe/lp_texture_handle.h      |  4 +++
+ 2 files changed, 25 insertions(+), 7 deletions(-)
+
+diff --git a/src/gallium/drivers/llvmpipe/lp_texture_handle.c b/src/gallium/drivers/llvmpipe/lp_texture_handle.c
+index b93099efd11d..abdadcefa108 100644
+--- a/src/gallium/drivers/llvmpipe/lp_texture_handle.c
++++ b/src/gallium/drivers/llvmpipe/lp_texture_handle.c
+@@ -236,6 +236,7 @@ llvmpipe_init_sampler_matrix(struct llvmpipe_context *ctx)
+    struct lp_sampler_matrix *matrix = &ctx->sampler_matrix;
+ 
+    matrix->gallivms = UTIL_DYNARRAY_INIT;
++   matrix->trash = UTIL_DYNARRAY_INIT;
+ 
+    matrix->screen = llvmpipe_screen(ctx->pipe.screen);
+ 
+@@ -295,6 +296,11 @@ llvmpipe_sampler_matrix_destroy(struct llvmpipe_context *ctx)
+ 
+    util_dynarray_fini(&matrix->gallivms);
+ 
++   util_dynarray_foreach (&matrix->trash, void *, mem)
++      free(*mem);
++
++   util_dynarray_fini(&matrix->trash);
++
+    if (matrix->context.ref)
+       lp_context_destroy(&matrix->context);
+ }
+@@ -1349,20 +1355,28 @@ llvmpipe_register_sampler(struct lp_sampler_matrix *matrix, struct lp_static_sam
+       if (!texture->sampled)
+          continue;
+ 
+-      texture->sampler_count = matrix->sampler_count;
+-      texture->sample_functions = realloc(texture->sample_functions, matrix->sampler_count * sizeof(void **));
++      /* JIT code loads from sample_functions without taking the lock, so the
++       * old array has to stay valid; publish a grown copy and keep the old
++       * one in the trash. */
++      void ***functions = malloc(matrix->sampler_count * sizeof(void **));
++      if (texture->sample_functions)
++         memcpy(functions, texture->sample_functions, texture->sampler_count * sizeof(void **));
+ 
+       if (texture->state.static_state.format == PIPE_FORMAT_NONE)  {
+          if (matrix->sampler_count == 1) {
+-            texture->sample_functions[0] = calloc(LP_SAMPLE_KEY_COUNT, sizeof(void *));
+-            compile_sample_functions(matrix, &texture->state, NULL, texture->sample_functions[0]);
++            functions[0] = calloc(LP_SAMPLE_KEY_COUNT, sizeof(void *));
++            compile_sample_functions(matrix, &texture->state, NULL, functions[0]);
+          } else {
+-            texture->sample_functions[matrix->sampler_count - 1] = texture->sample_functions[0];
++            functions[matrix->sampler_count - 1] = functions[0];
+          }
+-         continue;
++      } else {
++         functions[matrix->sampler_count - 1] = matrix->jit_sample_functions;
+       }
+ 
+-      texture->sample_functions[matrix->sampler_count - 1] = matrix->jit_sample_functions;
++      if (texture->sample_functions)
++         util_dynarray_append(&matrix->trash, (void *)texture->sample_functions);
++      texture->sample_functions = functions;
++      texture->sampler_count = matrix->sampler_count;
+    }
+ }
+ 
+diff --git a/src/gallium/drivers/llvmpipe/lp_texture_handle.h b/src/gallium/drivers/llvmpipe/lp_texture_handle.h
+index c66632f27eae..54eb35fa3568 100644
+--- a/src/gallium/drivers/llvmpipe/lp_texture_handle.h
++++ b/src/gallium/drivers/llvmpipe/lp_texture_handle.h
+@@ -74,6 +74,10 @@ struct lp_sampler_matrix {
+    lp_context_ref context;
+ 
+    struct util_dynarray gallivms;
++
++   /* Old per-texture sample_functions arrays. Replaced arrays are kept
++    * alive here because JIT code may still load from them. */
++   struct util_dynarray trash;
+ };
+ 
+ void llvmpipe_init_sampler_matrix(struct llvmpipe_context *ctx);
+-- 
+GitLab
+

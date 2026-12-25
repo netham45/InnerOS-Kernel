@@ -1,7 +1,8 @@
 #!/bin/sh
 # FreeBSD slot VM, as root: the new side's Mesa for gpud: Zink (OpenGL on Vulkan) + lavapipe, from the pinned
 # (GLX is built too: gpud's libepoxy asks libGL for glXGetCurrentContext before it settles on EGL.)
-# Mesa archive with the pacbrew recipe and the deps/mesa patch series applied in deps/mesa/build.py's order.
+# Mesa archive with the pacbrew recipe and the deps/mesa patch series applied in deps/mesa/build.py's order, then mesa-patches/: upstream's fixes for
+# lavapipe alone (11c038d6400f, 62ff591f62f4, 4b77e30964fa, 663762346ce8: it crashed when several programs started at once), which the PS5 has no use for.
 #   mesa.sh BASE      (BASE = /home/builder/tb/new; installs into BASE/mesa/install)
 # TB_MESA_ARGS (environment): more meson options.
 set -eu
@@ -17,7 +18,8 @@ from sources import PINS, fetch
 print(fetch(PINS['mesa']), fetch(PINS['pacbrew-mesa']), PINS['mesa']['source_dir'], PINS['pacbrew-mesa']['source_dir'])")
 set -- $archives
 mesa_tar=$1 recipe_tar=$2 mesa_dir=$3 recipe_dir=$4
-digest=$(cat "$mesa_tar" "$recipe_tar" "$pw"/deps/mesa/patches/*.patch | sha256 -q)
+own=$(cd "$(dirname "$0")" && pwd)/mesa-patches
+digest=$(cat "$mesa_tar" "$recipe_tar" "$pw"/deps/mesa/patches/*.patch "$own"/*.patch | sha256 -q)
 if [ ! -f "$m/src/.tb-digest" ] || [ "$(cat "$m/src/.tb-digest")" != "$digest" ]; then
     rm -rf "$m/src" "$m/recipe" "$m/build" "$m/install"
     mkdir -p "$m/unpack" "$m/recipe"
@@ -25,7 +27,7 @@ if [ ! -f "$m/src/.tb-digest" ] || [ "$(cat "$m/src/.tb-digest")" != "$digest" ]
     mv "$m/unpack/$mesa_dir" "$m/src"
     rmdir "$m/unpack"
     tar -xf "$recipe_tar" -C "$m/recipe"
-    for patch in "$m/recipe/$recipe_dir"/mesa/*.patch "$pw"/deps/mesa/patches/*.patch; do
+    for patch in "$m/recipe/$recipe_dir"/mesa/*.patch "$pw"/deps/mesa/patches/*.patch "$own"/*.patch; do
         patch -d "$m/src" --batch -p1 -i "$patch" >/dev/null
     done
     echo "$digest" > "$m/src/.tb-digest"
