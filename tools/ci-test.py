@@ -32,6 +32,18 @@ def git(repo, *args, env=None, text=True):
     return subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True, text=text, env=env).stdout
 
 
+def gh(*args, input=None):
+    """gh's output.  The account's request limit (5000 an hour) is shared by everyone: a refusal for it, or GitHub failing, is waited out."""
+    while True:
+        r = subprocess.run(['gh', *args], input=input, capture_output=True, text=True, errors='replace')
+        if not r.returncode:
+            return r.stdout
+        if not any(s in r.stderr for s in ('rate limit', 'HTTP 429', 'HTTP 500', 'HTTP 502', 'HTTP 503', 'HTTP 504', 'timeout', 'connection reset')):
+            sys.exit(f'gh {args[0]} {args[1]}: {r.stderr.strip()}')
+        print(f'GitHub refused for now, asking again in 2 minutes: {r.stderr.strip().splitlines()[-1]}', file=sys.stderr, flush=True)
+        time.sleep(120)
+
+
 def patch(name, paths):
     repo, slug, branch = REPOS[name]
     url = f'https://github.com/{slug}.git'
@@ -70,11 +82,10 @@ def main():
     size = sum(map(len, inputs.values()))
     if size > 65000:
         sys.exit(f'{size} bytes of inputs, GitHub takes 65535: commit in smaller pieces and push, or name fewer files')
-    subprocess.run(['gh', 'workflow', 'run', 'tests.yml', '-R', slug, '--ref', branch, '--json'], input=json.dumps(inputs), text=True, check=True)
-    for _ in range(60):
-        time.sleep(3)
-        runs = json.loads(subprocess.run(['gh', 'run', 'list', '-R', slug, '--workflow', 'tests.yml', '--limit', '30', '--json', 'databaseId,displayTitle,url'],
-                                         capture_output=True, text=True, check=True).stdout)
+    gh('workflow', 'run', 'tests.yml', '-R', slug, '--ref', branch, '--json', input=json.dumps(inputs))
+    for _ in range(12):
+        time.sleep(10)
+        runs = json.loads(gh('run', 'list', '-R', slug, '--workflow', 'tests.yml', '--limit', '30', '--json', 'databaseId,displayTitle,url'))
         found = [r for r in runs if r['displayTitle'] == f'Tests {label}']
         if found:
             break
@@ -84,9 +95,14 @@ def main():
     print(found[0]['url'], flush=True)
     if a.no_wait:
         return 0
-    status = subprocess.run(['gh', 'run', 'watch', run, '-R', slug, '--exit-status', '--interval', '30'], stdout=subprocess.DEVNULL).returncode
+    while True:
+        time.sleep(60)
+        state = json.loads(gh('api', f'repos/{slug}/actions/runs/{run}'))     # one request; `gh run watch` makes several each time
+        if state['status'] == 'completed':
+            break
+    status = int(state['conclusion'] != 'success')
     if status:
-        subprocess.run(['gh', 'run', 'view', run, '-R', slug, '--log-failed'])
+        print(gh('run', 'view', run, '-R', slug, '--log-failed'))
     print('PASS' if not status else 'FAIL', found[0]['url'])
     return status
 
