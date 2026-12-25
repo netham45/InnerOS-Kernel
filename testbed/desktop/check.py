@@ -488,7 +488,7 @@ def judge(out):
             begin = None
     recorded = sorted((float(t.split('\n', 1)[0]), t) for t in (f.read_text(errors='replace') for f in out.glob('standstill-*.txt')))
     long = [(a, b) for a, b in still if b - a >= 3]            # samples come every second
-    looks = [[(at, text) for at, text in recorded if a <= at <= b + 1] for a, b in long]       # until its end, and every one says so
+    looks = [[(at, text) for at, text in recorded if a <= at <= b] for a, b in long]           # until its end, and every one says so
     excused = [(a, b) for (a, b), n in zip(long, looks) if n and n[-1][0] >= b - 3 and all(software_driver_compiles(text) for _, text in n)]
     check('queue_moves', len(excused) < len(long),
           f'longest standstill with requests waiting {max((b - a for a, b in still), default=0):.0f} s, most requests waiting '
