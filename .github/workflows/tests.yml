@@ -214,6 +214,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bc bison flex
       - uses: ./.github/actions/lkl-source
+      - name: Make room for the FPU state of CPUs with AMX
+        run: |
+          # some of the runners' CPUs have 11,008 bytes of it, not 2,696, and UML keeps them on its kernel stacks
+          cd "$RUNNER_TEMP/lkl-upstream"
+          sed -i 's/DEFINE_LONGS(HOST_FP_SIZE, 2696);/DEFINE_LONGS(HOST_FP_SIZE, 11008);/' arch/x86/um/user-offsets.c
+          sed -i '/^config KERNEL_STACK_ORDER$/,/range/ s/default 2 if 64BIT/default 4 if 64BIT/' arch/um/Kconfig
       - name: Boot the User-Mode Linux test
         env:
           TEST: ${{ matrix.test }}
