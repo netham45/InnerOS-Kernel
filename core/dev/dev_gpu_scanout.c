@@ -2081,6 +2081,20 @@ sc_prepare_size(struct gpu_dev *g, u32 w, u32 h)
     return 0;
 }
 
+struct gpu_ctx *
+sc_blob_exporter(struct gpu_dev *g, struct gpu_job *j)
+{
+    struct vgpu_set_scanout_blob c;
+    struct gpu_res *r;
+
+    if (jr(j, 0, &c, sizeof(c)) < sizeof(c) || (r = sc_blob_res(g, c.resource_id)) == NULL || r->virgl_blob || r->ctx_slot >= GPU_CTX_TABLE ||
+        g->ctx[r->ctx_slot].state != GC_LIVE || g->ctx[r->ctx_slot].gen != r->ctx_gen)
+        return NULL;
+    const struct gpu_sc_view view = { c.width, c.height, c.strides[0], c.offsets[0], c.format, c.r };
+
+    return sc_zc_find(&g->sc, r, &view) >= 0 ? NULL : &g->ctx[r->ctx_slot];
+}
+
 /* SET_SCANOUT_BLOB: validate the guest's plane and crop, then obtain a
  * generation-bound gpud ticket. The core neither maps nor reads blob pages.
  * A refused image is an error, never a SHM-upload fallback. */

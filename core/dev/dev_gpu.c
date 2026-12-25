@@ -1863,6 +1863,7 @@ ctx_release(struct gpu_dev *g, struct gpu_ctx *c)
             while ((dj = c->dq_head) != NULL) {
                 c->dq_head = dj->next;
                 g->parked_lifetimes -= lifetime_job(dj);
+                g->parked_binds -= dj->hdr.type == VGPU_CMD_SET_SCANOUT_BLOB;
                 job_put(g, dj);
             }
             c->dq_tail = NULL;
@@ -2714,6 +2715,8 @@ ctx_replay_deferred(struct gpu_dev *g, struct gpu_ctx *c)
     c->dq_head = c->dq_tail = NULL;
     for (const struct gpu_job *j = h; g->parked_lifetimes != 0 && j != NULL; j = j->next)
         g->parked_lifetimes -= lifetime_job(j);
+    for (const struct gpu_job *j = h; g->parked_binds != 0 && j != NULL; j = j->next)
+        g->parked_binds -= j->hdr.type == VGPU_CMD_SET_SCANOUT_BLOB;
     if (h != NULL)
         replay_jobs(g, h, t);
     retire_resume(g);
@@ -2743,6 +2746,7 @@ ctx_park_job(struct gpu_dev *g, struct gpu_ctx *q, struct gpu_job *j)
 {
     j->deferred = 1;
     g->parked_lifetimes += lifetime_job(j);
+    g->parked_binds += j->hdr.type == VGPU_CMD_SET_SCANOUT_BLOB;
     if (q->dq_tail == NULL || q->dq_tail->order < j->order) {
         j->next = NULL;
         if (q->dq_tail != NULL)
@@ -5491,6 +5495,27 @@ gpu_hold_park(struct gpu_dev *g, struct gpu_job *j)
         g->hq_tail = j;
 }
 
+/* A Vulkan program's image goes on the display with an export on that program's own connection, and the connection may owe the reply of an earlier command (a game that loads makes one
+ * allocation after the other): the bind waits in the program's queue, and what changes or flushes the scanout after it waits behind it. */
+static struct gpu_ctx *
+scanout_blob_dependency(struct gpu_dev *g, struct gpu_job *j)
+{
+    const u32 type = j->hdr.type;
+    struct gpu_ctx *c;
+    u32 i;
+
+    if (type != VGPU_CMD_SET_SCANOUT_BLOB && type != VGPU_CMD_SET_SCANOUT && type != VGPU_CMD_RESOURCE_FLUSH)
+        return NULL;
+    for (i = 0; g->parked_binds != 0 && i < GPU_CTX_TABLE; i++) {
+        const struct gpu_job *dj;
+
+        for (dj = g->ctx[i].dq_head; dj != NULL && dj->order < j->order; dj = dj->next)
+            if (dj->hdr.type == VGPU_CMD_SET_SCANOUT_BLOB)
+                return &g->ctx[i];
+    }
+    return type == VGPU_CMD_SET_SCANOUT_BLOB && (c = sc_blob_exporter(g, j)) != NULL && ctx_wire_taken(c) ? c : NULL;
+}
+
 /* Must `j` wait for something in front of it?  1 = it is parked there and comes back through the inbox.  Every job passes here right before it runs, the streams do_submit merges into one submit included. */
 static int
 job_waits(struct gpu_dev *g, struct gpu_job *j)
@@ -5537,6 +5562,17 @@ job_waits(struct gpu_dev *g, struct gpu_job *j)
             if (j->hdr.type == VGPU_CMD_RESOURCE_FLUSH)
                 sc_flush_enter_tl0(g, j);
             GPU_PF_WAIT(j, GPF_WAIT_LIFETIME_ORDER, q->id);
+            ctx_park_job(g, q, j);
+            return 1;
+        }
+    }
+    {
+        struct gpu_ctx *q = scanout_blob_dependency(g, j);
+
+        if (q != NULL) {
+            if (j->hdr.type == VGPU_CMD_RESOURCE_FLUSH)
+                sc_flush_enter_tl0(g, j);
+            GPU_PF_WAIT(j, gpu_pf_fixed_reason(q, GPF_WAIT_CTX_STATUS), q->id);
             ctx_park_job(g, q, j);
             return 1;
         }

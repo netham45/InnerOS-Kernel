@@ -1209,6 +1209,7 @@ struct gpu_dev {
     u32 evq_head, evq_tail, evq_cap;    /* indices count up; entries = tail - head */
     /* worker-only state from here on */
     u32 parked_lifetimes;           /* lifetime barriers currently in context FIFOs */
+    u32 parked_binds;               /* SET_SCANOUT_BLOBs in them (scanout_blob_dependency) */
     u32 pending_attaches;           /* worker-owned count of outstanding attach replies */
     u32 pending_blobs;              /* skip resource-order scans when no blob replies are pending */
     u32 pending_sync_waits;         /* outstanding doorbell-descriptor replies */
@@ -1359,6 +1360,7 @@ void sc_rb_retire(struct gpu_dev *g);                               /* worker: t
 void sc_stop(struct gpu_dev *g);                                    /* on the worker (teardown): completes every held flush, frees the presenter */
 int  sc_handle(struct gpu_dev *g, struct gpu_job *j);               /* a 2D / scanout / cursor command: 1 = handled (the job is consumed), 0 = not ours */
 int  sc_defer_fenced(struct gpu_dev *g, struct gpu_job *j, u32 type, const void *payload, u32 plen);   /* 1: j was queued behind earlier fenced flushes */
+struct gpu_ctx *sc_blob_exporter(struct gpu_dev *g, struct gpu_job *j);  /* the context whose connection must export the image this SET_SCANOUT_BLOB shows; NULL: exported already, or refused anyway */
 void sc_flush_enter_tl0(struct gpu_dev *g, struct gpu_job *j);   /* a flush that is parked behind its writers takes its place in the device-wide fence order NOW (later fenced answers wait for it) */
 void sc_tl0_forget(struct gpu_dev *g, struct gpu_job *j);          /* a job dropped without an answer (the device stops) leaves the fence-order list */
 void gpu_sc_fence_done(struct gpu_dev *g);                     /* a writer fence retired or its context went away */
