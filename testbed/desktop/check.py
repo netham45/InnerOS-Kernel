@@ -416,12 +416,9 @@ def jsonl(path):
 
 
 def software_driver_compiles(stacks):
-    """The one standstill that is the test bed's own: lavapipe holds its queue lock while LLVM compiles a shader inside a submission, and another
-    thread waits for that lock to create an object. The console has no lavapipe. Both threads must be in the recording."""
-    threads = re.split(r'\n(?=\s*\*? ?thread #\d+)', stacks[stacks.find('thread backtrace all'):])
-    busy = [t for t in threads if all(f in t for f in ('lvp_queue_submit', 'gallivm_jit_function', 'llvm::'))]
-    waiting = [t for t in threads if re.search(r'futex_wait.*\n.*lvp_\w*init.*\n.*lvp_Create|futex_wait.*\n.*lvp_Create', t)]
-    return bool(busy and waiting)
+    """The one standstill that is the test bed's own: LLVM compiles a shader inside a submission to lavapipe, for up to 10 s, and what was submitted and
+    everything that needs the queue's lock waits. The console has no lavapipe."""
+    return any(all(f in thread for f in ('lvp_queue_submit', 'gallivm_jit_function', 'llvm::')) for thread in re.split(r'\n(?=\s*\*? ?thread #\d+)', stacks))
 
 
 def judge(out):
@@ -463,9 +460,10 @@ def judge(out):
                 still.append([begin, after['t']])
         else:
             begin = None
-    recorded = [(float(t.split('\n', 1)[0]), t) for t in (f.read_text(errors='replace') for f in out.glob('standstill-*.txt'))]
+    recorded = sorted((float(t.split('\n', 1)[0]), t) for t in (f.read_text(errors='replace') for f in out.glob('standstill-*.txt')))
     long = [(a, b) for a, b in still if b - a >= 3]            # samples come every second
-    excused = [(a, b) for a, b in long if any(a <= at <= b + 1 and software_driver_compiles(text) for at, text in recorded)]
+    looks = [[(at, text) for at, text in recorded if a <= at <= b + 1] for a, b in long]       # until its end, and every one says so
+    excused = [n for (_, end), n in zip(long, looks) if n and n[-1][0] >= end - 3 and all(software_driver_compiles(text) for _, text in n)]
     check('queue_moves', len(excused) < len(long),
           f'longest standstill with requests waiting {max((b - a for a, b in still), default=0):.0f} s, most requests waiting '
           f'{max((behind(r["gpu"]) for r in gpu), default=None)}; {len(long)} of 3 s or more, {len(excused)} of them the software driver compiling a '

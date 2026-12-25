@@ -177,9 +177,9 @@ def look_inside(seconds):
 
 
 def stacks():
-    """No GPU request came back for 2 s: what every thread of the compositor with gpud does (at most 5 times in a session)."""
+    """No GPU request came back for 2 s: what every thread of the compositor with gpud does (at most 20 times in a session)."""
     n = len(list(RUN.glob('standstill-*.txt')))
-    if n < 5 and children['compositor'].poll() is None:
+    if n < 20 and children['compositor'].poll() is None:
         stopped, said = look_inside(60)
         if stopped:
             (RUN / f'standstill-{n + 1}.txt').write_text(f'{stopped:.1f}\nthread backtrace all\n{said}')
