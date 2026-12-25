@@ -227,14 +227,15 @@ def container():
 
 
 def sound():
-    """20 s of a tone from a program in the guest, recorded where the television's loudspeaker would be: no gap in it."""
+    """20 s of a tone from a program in the guest, recorded where the television's loudspeaker would be: no gap in it. The user's systemd starts the player, as
+    the desktop starts its programs: one started over ssh isn't in the active session, and rtkit refuses it the priority that every sound program asks for."""
     make = ("import math,struct,sys,wave; w=wave.open('/tmp/tone.wav','wb'); w.setparams((2,2,48000,0,'NONE','')); "
             "one=b''.join(struct.pack('<hh',*(int(12000*math.sin(2*math.pi*440*i/48000)),)*2) for i in range(4800)); w.writeframes(one*200)")
     guest(f'python3 -c {shlex.quote(make)}', 60)
     server = f'unix:{SERVER}/pulse'
     with open(drive.RUN / 'tone.raw', 'wb') as out:
         recorder = subprocess.Popen(['rtprio', '6', 'parec', '-s', server, '-d', 'tv.monitor', '--raw', '--format=s16le', '--rate=48000', '--channels=1'], stdout=out)
-        played = guest('timeout 60 pw-play /tmp/tone.wav && echo played', 90)
+        played = guest('systemd-run --user --quiet --wait --collect -p RuntimeMaxSec=60 pw-play /tmp/tone.wav && echo played', 90)
         time.sleep(1)
         recorder.terminate()
         recorder.wait(10)
