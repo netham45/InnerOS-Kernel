@@ -644,6 +644,30 @@ static void old_session(void)
   blob("new");
 }
 
+/* The kernel process of the old core and its open files: a socket, a disk opened to read, two disks opened to write. */
+static uint64_t disk_files;
+static void disks_open(void)
+{
+  static const struct { uint16_t type; uint32_t flag; } f[4] = {{2, 2}, {1, 1}, {1, 3}, {1, 0x40003}};
+  const uint64_t proc = proc_new(4242), fdp = kalloc(0x1000, 1), table = kalloc(0x1000, 1);
+  disk_files = kalloc(0x1000, 1);
+  assert(!copy(proc + F(KABI_OFFSET_PROC_P_COMM), "lkl", 4, 1));
+  wr32(proc + F(KABI_OFFSET_PROC_P_FLAG), 0x204);
+  wr(proc + F(PS5_OFF_NP_PROC_P_FD), fdp);
+  wr(fdp, table);
+  wr32(table, 6);
+  for (unsigned i = 0; i < 4; ++i) {
+    const uint64_t file = disk_files + 0x100 * i;
+    uint16_t type = f[i].type;
+    wr(table + 8 + (i + 1) * F(PS5_SIZE_NP_FDT_STRIDE), file);
+    assert(!copy(file + F(PS5_OFF_FILE_F_TYPE), &type, 2, 1));
+    wr32(file + F(PS5_OFF_FILE_F_FLAG), f[i].flag);
+    wr32(file + F(PS5_OFF_FILE_F_COUNT), 1);
+  }
+}
+static uint32_t disk_flag(unsigned i) { return rd32(disk_files + 0x100 * i + F(PS5_OFF_FILE_F_FLAG)); }
+
+static void before_relaunch(void);
 static void tests(void)
 {
   scenario("the console of 2026-12-25: the last release's loader gives the old core the new table, twice");
@@ -669,6 +693,18 @@ static void tests(void)
   launch("second");
   assert(saw("reinit-soft-prepared") && kept_blocks() == 1);
 
+  scenario("a normal relaunch leaves every open file alone");
+  before_relaunch();
+  disks_open();
+  launch("again");
+  assert(!saw("old-core-disk-taken") && disk_flag(2) == 3);
+
+  scenario("the jailbreak did not finish: said before the first read of kernel text, and Linux starts");
+  blob("new");
+  wr(TEXT + 0x2AE3000 + 0x458, 0);
+  launch("anyway");
+  assert(saw("xom-guard-hv-not-defeated") && saw("xom-guard-launch-anyway"));
+
   scenario("the old core needs a while to stop");
   old_session();
   S->busy = 5;
@@ -677,9 +713,11 @@ static void tests(void)
 
   scenario("the old core never stops: a fresh one beside it, then a normal life");
   old_session();
+  disks_open();
   S->busy = STUCK;
   launch("beside it");
   assert(saw("old-core-aside-done") && saw("ring") && kept_blocks() == 2);
+  assert(saw("old-core-disk-taken") && disk_flag(0) == 2 && disk_flag(1) == 1 && disk_flag(2) == 1 && disk_flag(3) == 0x40001);
   S->busy = 0;
   session_killed();
   launch("the fresh core is used again");
