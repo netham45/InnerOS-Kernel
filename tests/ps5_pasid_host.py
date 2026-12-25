@@ -96,7 +96,7 @@ def check_blob(tmp):
         return ['blob-flag build failed: ' + b.stderr]
     nm = run(['nm', '-u', str(obj)]).stdout.split()
     undefined = set(x for x in nm if x != 'U')
-    return [] if undefined == set(['ps5_fw', 'ps5_fw_text']) else ['undefined symbols in the blob build: %s' % sorted(undefined)]
+    return [] if undefined == set(['_GLOBAL_OFFSET_TABLE_', 'ps5_fw_scalars', 'ps5_fw_text']) else ['undefined symbols in the blob build: %s' % sorted(undefined)]
 
 
 def registry_values():

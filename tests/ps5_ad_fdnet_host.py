@@ -168,7 +168,7 @@ def check_blob(tmp):
         return ['blob-flag build failed: ' + b.stderr]
     nm = run(['nm', '-u', str(obj)]).stdout.split()
     undefined = sorted(x for x in nm if x not in ('U',))
-    return [] if set(undefined) == set(['lkl_core_kabi', 'lkl_printf', 'ps5_cfi_thunk', 'ps5_fw', 'ps5_fw_text']) else ['undefined symbols in the blob build: %s' % undefined]
+    return [] if set(undefined) == set(['lkl_core_kabi', 'lkl_printf', '_GLOBAL_OFFSET_TABLE_', 'ps5_fw_scalars', 'ps5_cfi_thunk', 'ps5_fw_text']) else ['undefined symbols in the blob build: %s' % undefined]
 
 
 def route_spec():

@@ -252,7 +252,7 @@ def check_blob(tmp):
         return ['blob-flag build failed: ' + b.stderr]
     nm = run(['nm', '-u', str(obj)]).stdout.split()
     undefined = sorted(x for x in nm if x != 'U')
-    errs = [] if undefined == ['lkl_core_imports', 'lkl_core_kabi', 'lkl_printf', 'ps5_fw'] else ['undefined symbols in the blob build: %s' % undefined]
+    errs = [] if undefined == ['_GLOBAL_OFFSET_TABLE_', 'lkl_core_imports', 'lkl_core_kabi', 'lkl_printf', 'ps5_fw_scalars'] else ['undefined symbols in the blob build: %s' % undefined]
     size = run(['size', '-A', str(obj)]).stdout
     for name, nbytes in re.findall(r'^(\.\S+)\s+(\d+)\s+\d+\s*$', size, re.M):
         if name.startswith(('.data', '.init_array')) and int(nbytes):

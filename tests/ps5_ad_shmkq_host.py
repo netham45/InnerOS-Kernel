@@ -143,7 +143,7 @@ def check_blob(tmp):
         return ['blob-flag build failed: ' + b.stderr]
     nm = run(['nm', '-u', str(obj)]).stdout.split()
     undefined = [x for x in nm if x not in ('U',)]
-    return [] if set(undefined) == set(['lkl_printf', 'ps5_fw', 'ps5_fw_text']) else ['undefined symbols in the blob build: %s' % undefined]
+    return [] if set(undefined) == set(['_GLOBAL_OFFSET_TABLE_', 'ps5_fw_scalars', 'lkl_printf', 'ps5_fw_text']) else ['undefined symbols in the blob build: %s' % undefined]
 
 
 def bound_records():

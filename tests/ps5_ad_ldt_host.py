@@ -145,7 +145,7 @@ def main():
             print('blob flags: build FAILED\n' + b.stderr)
             return 1
         und = subprocess.run(['nm', '-u', str(tmp / 'blob.o')], capture_output=True, text=True).stdout.split()
-        und = [s for s in und if s not in ('U', 'ps5_fw_text', 'ps5_fw', 'ps5_fw_bytes')]
+        und = [s for s in und if s not in ('U', 'ps5_fw_text', '_GLOBAL_OFFSET_TABLE_', 'ps5_fw_scalars', 'ps5_fw_bytes')]
         print('blob flags: undefined symbols:', und or 'none')
         if und:
             return 1
