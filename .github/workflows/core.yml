@@ -2,7 +2,6 @@ name: InnerOS core
 
 on:
   push:
-    branches: ['ci/release-v0.1.72-high-donor-kernel']
     tags: ['v*']
   workflow_dispatch:
 
