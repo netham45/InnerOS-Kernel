@@ -511,7 +511,7 @@ def require_memory(mem_mib):
                            f"not yet faulted in by other klkl VMs - {MEM_HEADROOM_MIB} MiB headroom = {free} MiB{where}")
 
 
-def start(tier, timeout, forwards, cpu_model, mem_mib=DEFAULT_MEM_MIB, smp=DEFAULT_SMP):
+def start(tier, timeout, forwards, cpu_model, mem_mib=DEFAULT_MEM_MIB, smp=DEFAULT_SMP, base_image=None, data_disk=None):
     cpu_model = validate_cpu_model(cpu_model)
     mem_mib = validate_mem_mib(mem_mib)
     smp = validate_smp(smp)
@@ -539,7 +539,7 @@ def start(tier, timeout, forwards, cpu_model, mem_mib=DEFAULT_MEM_MIB, smp=DEFAU
     image_info = json.loads((BASE / "images/SHA256.json").read_text()).get(tier, {})
     if image_info.get("management_port") != 2200:
         raise RuntimeError(f"tier {tier} needs a prepared FreeBSD image with management SSH on port 2200")
-    image = Path(image_info["prepared_image"])
+    image = Path(base_image or image_info["prepared_image"])
     if not image.is_file():
         raise RuntimeError(f"provisioned tier is missing: {image}")
     disk = DIRECTORY / "disk.qcow2"
@@ -569,6 +569,8 @@ def start(tier, timeout, forwards, cpu_model, mem_mib=DEFAULT_MEM_MIB, smp=DEFAU
                "-chardev", f"socket,id=ser0,path={DIRECTORY}/serial.sock,server=on,wait=off,logfile={SERIAL}",
                "-drive", f"file={dump_disk},format=raw,if=virtio",
                "-serial", "chardev:ser0", "-pidfile", str(DIRECTORY / "qemu.pid"), "-daemonize"]
+    if data_disk:                       # the third disk (vtbd2 in FreeBSD), never written
+        command += ["-drive", f"file={data_disk},format=raw,if=virtio,readonly=on"]
     result = invoke(command)
     if result.returncode:
         raise RuntimeError(result.stderr)
@@ -796,7 +798,8 @@ def main():
         if len({pair[0] for pair in forwards}) != len(forwards):
             raise ValueError("forward host ports must be unique")
         created = start(REQUEST["tier"], timeout, forwards, REQUEST.get("cpu_model", "host"),
-                        REQUEST.get("mem_mib", DEFAULT_MEM_MIB), REQUEST.get("smp", DEFAULT_SMP))
+                        REQUEST.get("mem_mib", DEFAULT_MEM_MIB), REQUEST.get("smp", DEFAULT_SMP),
+                        REQUEST.get("base_image"), REQUEST.get("data_disk"))
         state = json.loads(STATE.read_text())
         record = {"command": "up", "tier": REQUEST["tier"], "forwards": forwards,
                   "cpu_model": configured_cpu_model(state), "mem_mib": configured_mem_mib(state),

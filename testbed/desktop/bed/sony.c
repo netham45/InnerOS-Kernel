@@ -1,0 +1,415 @@
+/* The console's system libraries for the test bed: enough of them that the PS5 build of the compositor, with gpud inside it, runs as a
+ * FreeBSD process. The compositor and gpud are the shipped sources; only what Sony's libraries answer is written here.
+ *
+ *   VideoOut      one display of $BED_DISPLAY (WIDTHxHEIGHT), 60 Hz, one flip in flight. It keeps the SDK's rules that matter: a set is
+ *                 registered once with at least two buffers, a flip names a registered buffer, a buffer on screen can't be unregistered.
+ *                 What it shows is read from the buffer that is on screen: a connection to $BED_SCREEN gets that picture, every fourth pixel
+ *                 both ways, as "WIDTH HEIGHT FLIPS\n" and RGB bytes.
+ *   direct memory one shared-memory object; a physical address is an offset into it.
+ *   input         no keyboard, mouse or controller: the check posts input into the core's own devices.
+ * Not modelled: tiling (lavapipe's images are linear), HDR, the system's own events, memory types, page-table and flexible-memory limits. */
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <pthread_np.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/event.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+#include "ps5.h"
+#include "video_mode.h"
+#include "direct_scanout.h"
+
+#define ERROR_INVALID ((int)0x80020016)
+#define ERROR_NO_MEMORY ((int)0x8002000c)
+#define VO_ERROR ((int)0x80290001)
+
+/* ---- direct memory ---- */
+#define POOL_BYTES (UINT64_C(4) << 30)          /* sparse: only what is touched costs memory */
+#define PAGE UINT64_C(0x4000)
+#define MAP_FIXED_FLAG 0x10
+struct extent { uint64_t start, end; struct extent *next; };
+static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t pool_once = PTHREAD_ONCE_INIT;
+static struct extent *taken;                    /* sorted */
+static int pool_fd = -1;
+
+static void pool_open(void)
+{
+    pool_fd = shm_open(SHM_ANON, O_RDWR | O_CLOEXEC, 0600);
+    if (pool_fd < 0 || ftruncate(pool_fd, (off_t)POOL_BYTES)) {
+        perror("bed: direct memory");
+        abort();
+    }
+}
+
+int64_t sceKernelGetDirectMemorySize(void) { return (int64_t)POOL_BYTES; }
+
+/* The first free place of `bytes` in [from, to), and the link it goes behind; UINT64_MAX without one. */
+static uint64_t pool_find(uint64_t from, uint64_t to, uint64_t bytes, uint64_t align, struct extent ***link)
+{
+    uint64_t at = (from + align - 1) & ~(align - 1);
+    struct extent **p = &taken;
+    for (; *p; p = &(*p)->next) {
+        if (at + bytes <= (*p)->start) break;
+        if ((*p)->end > at) at = ((*p)->end + align - 1) & ~(align - 1);
+    }
+    *link = p;
+    return at + bytes <= to ? at : UINT64_MAX;
+}
+
+int sceKernelAllocateDirectMemory(int64_t from, int64_t to, size_t bytes, size_t align, int type, int64_t *physical)
+{
+    (void)type;
+    if (!bytes || bytes % PAGE) return ERROR_INVALID;
+    if (align < PAGE) align = PAGE;
+    struct extent *e = malloc(sizeof(*e)), **link;
+    pthread_mutex_lock(&pool_lock);
+    const uint64_t at = pool_find((uint64_t)from, (uint64_t)to < POOL_BYTES ? (uint64_t)to : POOL_BYTES, bytes, align, &link);
+    if (at != UINT64_MAX) {
+        *e = (struct extent){at, at + bytes, *link};
+        *link = e;
+    }
+    pthread_mutex_unlock(&pool_lock);
+    if (at == UINT64_MAX) {
+        free(e);
+        return ERROR_NO_MEMORY;
+    }
+    *physical = (int64_t)at;
+    return 0;
+}
+
+int sceKernelReleaseDirectMemory(intptr_t start, size_t bytes)
+{
+    pthread_once(&pool_once, pool_open);
+    int rc = ERROR_INVALID;
+    pthread_mutex_lock(&pool_lock);
+    for (struct extent **p = &taken; *p; p = &(*p)->next)
+        if ((*p)->start == (uint64_t)start && (*p)->end == (uint64_t)start + bytes) {
+            struct extent *e = *p;
+            *p = e->next;
+            free(e);
+            (void)fspacectl(pool_fd, SPACECTL_DEALLOC, &(struct spacectl_range){start, (off_t)bytes}, 0, NULL);
+            rc = 0;
+            break;
+        }
+    pthread_mutex_unlock(&pool_lock);
+    return rc;
+}
+
+int sceKernelAvailableDirectMemorySize(int64_t from, int64_t to, size_t align, int64_t *start, size_t *bytes)
+{
+    (void)align;
+    uint64_t at = (uint64_t)from, best = 0, best_at = 0;
+    const uint64_t end = (uint64_t)to < POOL_BYTES ? (uint64_t)to : POOL_BYTES;
+    pthread_mutex_lock(&pool_lock);
+    for (struct extent *e = taken;; e = e->next) {
+        const uint64_t limit = e && e->start < end ? e->start : end;
+        if (limit > at && limit - at > best) { best = limit - at; best_at = at; }
+        if (!e) break;
+        if (e->end > at) at = e->end;
+    }
+    pthread_mutex_unlock(&pool_lock);
+    *start = (int64_t)best_at;
+    *bytes = best;
+    return best ? 0 : ERROR_NO_MEMORY;
+}
+
+/* A range of `bytes` at `*address`: fixed there, or the first free place above it, aligned. */
+static int place(void **address, size_t bytes, int prot, int flags, int fd, off_t offset, size_t align)
+{
+    const int share = fd < 0 ? MAP_PRIVATE | MAP_ANON : MAP_SHARED;
+    if (flags & MAP_FIXED_FLAG)
+        return mmap(*address, bytes, prot, share | MAP_FIXED, fd, offset) == *address ? 0 : ERROR_NO_MEMORY;
+    if (align < PAGE) align = PAGE;
+    char *raw = mmap(*address, bytes + align, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (raw == MAP_FAILED) return ERROR_NO_MEMORY;
+    char *at = (char *)(((uintptr_t)raw + align - 1) & ~(uintptr_t)(align - 1));
+    if (at > raw) munmap(raw, (size_t)(at - raw));
+    munmap(at + bytes, (size_t)(raw + bytes + align - (at + bytes)));
+    if ((fd >= 0 || prot != PROT_NONE) && mmap(at, bytes, prot, share | MAP_FIXED, fd, offset) != at) {
+        munmap(at, bytes);
+        return ERROR_NO_MEMORY;
+    }
+    *address = at;
+    return 0;
+}
+
+int sceKernelMapDirectMemory(void **address, size_t bytes, int prot, int flags, intptr_t physical, size_t align)
+{
+    (void)prot;                                 /* CPU and GPU, read and write: every caller's */
+    pthread_once(&pool_once, pool_open);
+    return place(address, bytes, PROT_READ | PROT_WRITE, flags, pool_fd, physical, align);
+}
+int32_t sceKernelReserveVirtualRange(void **address, size_t bytes, int flags, size_t align) { return place(address, bytes, PROT_NONE, flags, -1, 0, align); }
+int32_t sceKernelMapFlexibleMemory(void **address, size_t bytes, int prot, int flags) { (void)prot; return place(address, bytes, PROT_READ | PROT_WRITE, flags, -1, 0, PAGE); }
+int32_t sceKernelReleaseFlexibleMemory(void *address, size_t bytes) { return munmap(address, bytes) ? ERROR_INVALID : 0; }
+int sceKernelMunmap(void *address, size_t bytes) { return munmap(address, bytes) ? ERROR_INVALID : 0; }
+int sceKernelMprotect(const void *address, size_t bytes, int prot) { return mprotect((void *)(uintptr_t)address, bytes, prot & 3) ? ERROR_INVALID : 0; }
+int sceKernelConfiguredFlexibleMemorySize(size_t *bytes) { *bytes = (size_t)1 << 30; return 0; }
+int sceKernelAvailableFlexibleMemorySize(size_t *bytes) { *bytes = (size_t)768 << 20; return 0; }
+
+/* ---- the display ---- */
+#define SLOTS 16
+#define SETS 16
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t flipped;
+    bool open, started;
+    unsigned width, height;
+    void *slot[SLOTS];
+    int set_of[SLOTS];
+    bool set[SETS];
+    uint64_t format[SETS];
+    int pending, shown;                         /* slots; -1: none */
+    int64_t pending_arg, shown_arg;
+    unsigned events;                            /* completed flips not taken yet */
+    uint64_t flips;
+    unsigned shots;                             /* pictures being read: their buffer stays registered and mapped */
+} vo = {.lock = PTHREAD_MUTEX_INITIALIZER, .flipped = PTHREAD_COND_INITIALIZER, .pending = -1, .shown = -1};
+
+static void *vblank_main(void *unused)
+{
+    (void)unused;
+    pthread_set_name_np(pthread_self(), "bed-vblank");
+    struct timespec next;
+    clock_gettime(CLOCK_MONOTONIC, &next);
+    for (;;) {
+        next.tv_nsec += 16666667;
+        if (next.tv_nsec >= 1000000000) { next.tv_nsec -= 1000000000; next.tv_sec++; }
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
+        pthread_mutex_lock(&vo.lock);
+        if (vo.pending >= 0) {
+            vo.shown = vo.pending;
+            vo.shown_arg = vo.pending_arg;
+            vo.pending = -1;
+            vo.flips++;
+            vo.events++;
+            pthread_cond_broadcast(&vo.flipped);
+        }
+        pthread_mutex_unlock(&vo.lock);
+    }
+    return NULL;
+}
+
+/* What the television shows, every fourth pixel both ways. */
+static void send_picture(int client)
+{
+    pthread_mutex_lock(&vo.lock);
+    const unsigned w = vo.width / 4, h = vo.height / 4;
+    const uint32_t *pixels = vo.shown >= 0 ? vo.slot[vo.shown] : NULL;
+    const bool bgra = pixels && vo.format[vo.set_of[vo.shown]] == ps5_vo_pixel_format(PS5_VO_BGRA8);
+    unsigned char *rgb = calloc((size_t)w * h, 3);
+    for (unsigned y = 0; pixels && y < h; y++)
+        for (unsigned x = 0; x < w; x++) {
+            const uint32_t p = pixels[(size_t)y * 4 * vo.width + x * 4];
+            unsigned char *out = rgb + ((size_t)y * w + x) * 3;
+            out[0] = bgra ? p >> 16 : p;
+            out[1] = p >> 8;
+            out[2] = bgra ? p : p >> 16;
+        }
+    char head[64];
+    const int n = snprintf(head, sizeof(head), "%u %u %llu\n", w, h, (unsigned long long)vo.flips);
+    pthread_mutex_unlock(&vo.lock);
+    if (write(client, head, (size_t)n) == n)
+        for (size_t at = 0, bytes = (size_t)w * h * 3; at < bytes;) {
+            const ssize_t sent = write(client, rgb + at, bytes - at);
+            if (sent <= 0) break;
+            at += (size_t)sent;
+        }
+    free(rgb);
+}
+
+static void *screen_main(void *path)
+{
+    pthread_set_name_np(pthread_self(), "bed-screen");
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    snprintf(address.sun_path, sizeof(address.sun_path), "%s", (const char *)path);
+    unlink(address.sun_path);
+    const int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) || listen(listener, 4)) {
+        perror("bed: screen socket");
+        abort();
+    }
+    for (;;) {
+        const int client = accept(listener, NULL, NULL);
+        if (client < 0) continue;
+        send_picture(client);
+        close(client);
+    }
+    return NULL;
+}
+
+int sceVideoOutOpen(int user, int type, int index, const void *option)
+{
+    (void)user; (void)type; (void)index; (void)option;
+    const char *size = getenv("BED_DISPLAY"), *screen = getenv("BED_SCREEN");
+    pthread_mutex_lock(&vo.lock);
+    int rc = vo.open ? VO_ERROR : 1;
+    if (!vo.open) {
+        if (!size || sscanf(size, "%ux%u", &vo.width, &vo.height) != 2) { vo.width = 1920; vo.height = 1080; }
+        vo.open = true;
+    }
+    if (!vo.started) {
+        pthread_t thread;
+        vo.started = true;
+        if (pthread_create(&thread, NULL, vblank_main, NULL) || (screen && pthread_create(&thread, NULL, screen_main, (void *)(uintptr_t)screen))) abort();
+    }
+    pthread_mutex_unlock(&vo.lock);
+    return rc;
+}
+
+int sceVideoOutClose(int handle)
+{
+    (void)handle;
+    pthread_mutex_lock(&vo.lock);
+    memset(vo.slot, 0, sizeof(vo.slot));
+    memset(vo.set, 0, sizeof(vo.set));
+    vo.pending = vo.shown = -1;
+    vo.open = false;
+    pthread_mutex_unlock(&vo.lock);
+    return 0;
+}
+
+int sceVideoOutGetResolutionStatus(int handle, struct ps5_video_resolution_status *status)
+{
+    (void)handle;
+    *status = (struct ps5_video_resolution_status){.full_width = vo.width, .full_height = vo.height, .pane_width = vo.width, .pane_height = vo.height,
+                                                   .refresh_rate = 3};
+    return 0;
+}
+int sceVideoOutAddFlipEvent(struct kevent *queue, int handle, void *data) { (void)queue; (void)handle; (void)data; return 0; }
+int sceVideoOutSetFlipRate(int handle, int rate) { (void)handle; (void)rate; return 0; }
+int sceVideoOutGetHdmiRawEdid_(void *edid, size_t bytes) { (void)edid; (void)bytes; return VO_ERROR; }
+
+int sceVideoOutGetFlipStatus(int handle, void *status)
+{
+    (void)handle;
+    uint64_t *words = status;
+    pthread_mutex_lock(&vo.lock);
+    memset(words, 0, 16 * sizeof(*words));
+    words[0] = vo.flips;
+    words[3] = (uint64_t)vo.shown_arg;
+    pthread_mutex_unlock(&vo.lock);
+    return 0;
+}
+
+void sceVideoOutSetBufferAttribute2(struct ps5_video_attr *attr, uint64_t format, uint32_t tiling, uint32_t width, uint32_t height, uint64_t option,
+                                    uint32_t dcc, uint64_t clear)
+{
+    (void)tiling; (void)width; (void)height; (void)option; (void)dcc; (void)clear;
+    memset(attr, 0, sizeof(*attr));
+    memcpy(attr->reserved, &format, sizeof(format));
+}
+
+int sceVideoOutRegisterBuffers2(int handle, int set, int first, struct ps5_video_buffer *buffers, int n, struct ps5_video_attr *attr, int category,
+                                void *option)
+{
+    (void)handle; (void)category; (void)option;
+    int rc = VO_ERROR;
+    pthread_mutex_lock(&vo.lock);
+    bool ok = set >= 0 && set < SETS && !vo.set[set] && first >= 0 && n >= 2 && first + n <= SLOTS;
+    for (int i = 0; ok && i < n; i++)
+        ok = !vo.slot[first + i] && buffers[i].data && !((uintptr_t)buffers[i].data & 0xffff);
+    if (ok) {
+        for (int i = 0; i < n; i++) {
+            vo.slot[first + i] = buffers[i].data;
+            vo.set_of[first + i] = set;
+        }
+        memcpy(&vo.format[set], attr->reserved, sizeof(uint64_t));
+        vo.set[set] = true;
+        rc = 0;
+    }
+    pthread_mutex_unlock(&vo.lock);
+    return rc;
+}
+
+int sceVideoOutUnregisterBuffers(int handle, int set)
+{
+    (void)handle;
+    int rc = VO_ERROR;
+    pthread_mutex_lock(&vo.lock);
+    if (set >= 0 && set < SETS && vo.set[set]) {
+        rc = 0;
+        for (int s = 0; s < SLOTS; s++)
+            if (vo.slot[s] && vo.set_of[s] == set && (s == vo.shown || s == vo.pending)) rc = VO_ERROR;
+        for (int s = 0; !rc && s < SLOTS; s++)
+            if (vo.slot[s] && vo.set_of[s] == set) vo.slot[s] = NULL;
+        if (!rc) vo.set[set] = false;
+    }
+    pthread_mutex_unlock(&vo.lock);
+    if (rc) fprintf(stderr, "bed: VideoOut refused to unregister set %d\n", set);
+    return rc;
+}
+
+int sceVideoOutSubmitFlip(int handle, int slot, uint32_t mode, int64_t arg)
+{
+    (void)handle; (void)mode;
+    int rc = VO_ERROR;
+    pthread_mutex_lock(&vo.lock);
+    if (slot >= 0 && slot < SLOTS && vo.slot[slot] && vo.pending < 0) {
+        vo.pending = slot;
+        vo.pending_arg = arg;
+        rc = 0;
+    }
+    pthread_mutex_unlock(&vo.lock);
+    return rc;
+}
+
+int sceKernelCreateEqueue(struct kevent **queue, const char *name) { (void)name; *queue = (struct kevent *)&vo; return 0; }
+int sceKernelDeleteEqueue(struct kevent *queue) { (void)queue; return 0; }
+int sceKernelWaitEqueue(struct kevent *queue, struct kevent *events, int n, int *count, unsigned *timeout_us)
+{
+    (void)queue; (void)n;
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_nsec += (long)(*timeout_us % 1000000) * 1000;
+    until.tv_sec += *timeout_us / 1000000 + until.tv_nsec / 1000000000;
+    until.tv_nsec %= 1000000000;
+    memset(events, 0, sizeof(*events));
+    pthread_mutex_lock(&vo.lock);
+    while (!vo.events && !pthread_cond_timedwait(&vo.flipped, &vo.lock, &until)) {}
+    *count = vo.events ? 1 : 0;
+    if (vo.events) vo.events--;
+    pthread_mutex_unlock(&vo.lock);
+    return *count ? 0 : (int)0x8002003c;
+}
+
+/* ---- the foreground app, its user, and no input devices ---- */
+int sceSystemServiceGetAppIdOfRunningBigApp(void) { return 7; }
+int sceKernelGetAppInfo(pid_t pid, struct ps5_app_info *info) { (void)pid; memset(info, 0, sizeof(*info)); info->app_id = 7; return 0; }
+int sceSystemServiceHideSplashScreen(void) { return 0; }
+int sceSystemServiceGetStatus(void *status) { (void)status; return VO_ERROR; }
+int sceSystemServiceReceiveEvent(void *event) { (void)event; return VO_ERROR; }
+int sceSystemServiceEnableSuspendNotification(void) { return 0; }
+int sceSystemServiceDisableSuspendNotification(void) { return 0; }
+int sceSystemServiceDeclareReadyForSuspend(void) { return 0; }
+int sceSystemServiceLoadExec(const char *path, const char **argv) { (void)path; (void)argv; _exit(0); }
+int sceUserServiceInitialize(void *option) { (void)option; return 0; }
+int sceUserServiceGetForegroundUser(int *user) { *user = 1; return 0; }
+int sceUserServiceGetLoginUserIdList(int users[4]) { users[0] = 1; users[1] = users[2] = users[3] = -1; return 0; }
+int sceKeyboardInit(void) { return 0; }
+int sceKeyboardOpen(int user, int type, int index, void *option) { (void)user; (void)type; (void)index; (void)option; return VO_ERROR; }
+int sceKeyboardClose(int handle) { (void)handle; return 0; }
+int sceKeyboardReadState(int handle, void *state) { (void)handle; (void)state; return VO_ERROR; }
+int sceMouseInit(void) { return 0; }
+int sceMouseOpen(int user, int type, int index, void *option) { (void)user; (void)type; (void)index; (void)option; return VO_ERROR; }
+int sceMouseRead(int handle, void *data, int n) { (void)handle; (void)data; (void)n; return VO_ERROR; }
+int sceMouseClose(int handle) { (void)handle; return 0; }
+int scePadInit(void) { return 0; }
+int sceMbusSetHidPermittedUsableMode(int mode) { (void)mode; return 0; }
+int scePadOpen(int user, int type, int index, void *option) { (void)user; (void)type; (void)index; (void)option; return VO_ERROR; }
+int scePadClose(int handle) { (void)handle; return 0; }
+int scePadReadState(int handle, struct ps5_pad_data *data) { (void)handle; (void)data; return VO_ERROR; }
+int scePadGetDeviceId(int handle, int *id) { (void)handle; (void)id; return VO_ERROR; }
+int scePadGetDeviceInfo(int handle, void *info) { (void)handle; (void)info; return VO_ERROR; }
+int scePadSetLightBar(int handle, const struct ps5_pad_color *color) { (void)handle; (void)color; return 0; }
+int scePadSetVibrationMode(int handle, int mode) { (void)handle; (void)mode; return 0; }
+int scePadSetVibration(int handle, const struct ps5_pad_vibration *vibration) { (void)handle; (void)vibration; return 0; }

@@ -3,6 +3,7 @@
 # (GLX is built too: gpud's libepoxy asks libGL for glXGetCurrentContext before it settles on EGL.)
 # Mesa archive with the pacbrew recipe and the deps/mesa patch series applied in deps/mesa/build.py's order.
 #   mesa.sh BASE      (BASE = /home/builder/tb/new; installs into BASE/mesa/install)
+# TB_MESA_ARGS (environment): more meson options.
 set -eu
 base=$1
 pw=$base/ps5_wayland
@@ -33,7 +34,7 @@ cat > "$m/native.ini" <<EOF
 [binaries]
 llvm-config = '/usr/local/bin/llvm-config19'
 EOF
-options_digest=$(sed -n '/^    meson setup/,/^fi/p' "$0" | sha256 -q)
+options_digest=$( { sed -n '/^    meson setup/,/^fi/p' "$0"; echo "${TB_MESA_ARGS:-}"; } | sha256 -q)
 if [ ! -f "$m/build/.tb-options" ] || [ "$(cat "$m/build/.tb-options")" != "$options_digest" ]; then rm -rf "$m/build" "$m/install"; fi
 if [ ! -f "$m/build/build.ninja" ]; then
     meson setup "$m/build" "$m/src" --native-file "$m/native.ini" --prefix="$m/install" --libdir=lib \
@@ -42,7 +43,7 @@ if [ ! -f "$m/build/build.ninja" ]; then
         -Degl=enabled -Dgbm=disabled -Dglx=dri -Dopengl=true -Dgles1=disabled -Dgles2=enabled \
         -Dllvm=enabled -Dshared-llvm=enabled -Dzlib=enabled -Dshader-cache=disabled -Dexpat=disabled \
         -Dxmlconfig=disabled -Dbuild-tests=false -Dvulkan-layers= -Dvideo-codecs= -Dlibunwind=disabled \
-        -Dzstd=disabled -Dvalgrind=disabled
+        -Dzstd=disabled -Dvalgrind=disabled ${TB_MESA_ARGS:-}
 fi
 echo "$options_digest" > "$m/build/.tb-options"
 meson compile -C "$m/build" -j "$(sysctl -n hw.ncpu)"

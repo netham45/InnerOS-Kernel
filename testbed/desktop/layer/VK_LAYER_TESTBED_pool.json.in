@@ -1,0 +1,16 @@
+{
+    "file_format_version": "1.2.0",
+    "layer": {
+        "name": "VK_LAYER_TESTBED_pool",
+        "type": "GLOBAL",
+        "library_path": "@LIBRARY@",
+        "api_version": "1.4.0",
+        "implementation_version": "1",
+        "description": "test bed: the console direct pool, capped at TB_POOL_CAP_MIB",
+        "functions": {
+            "vkNegotiateLoaderLayerInterfaceVersion": "tb_NegotiateLoaderLayerInterfaceVersion",
+            "vkGetInstanceProcAddr": "tb_GetInstanceProcAddr",
+            "vkGetDeviceProcAddr": "tb_GetDeviceProcAddr"
+        }
+    }
+}
