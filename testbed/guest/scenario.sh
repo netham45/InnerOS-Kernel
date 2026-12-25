@@ -290,6 +290,33 @@ vkwindow)   # a Vulkan window under X11 beside programs that make and free GL te
     ev rounds-done
     sleep 10
     ;;
+threads)    # 2,500 threads at once, twice; a stack is 128 KiB of vmalloc with its unmapped page
+    stacks() { sudo -n awk '$2 == 135168 { n++ } END { print n + 0 }' /proc/vmallocinfo; }
+    ev threads "\"stacks\":$(stacks)"
+    pids=
+    for n in 1 2 3 4 5; do "$tb/threads_many" 500 2 15000 > "threads-$n.jsonl" 2> "threads-$n.err" & pids="$pids $!"; done
+    peak=0
+    while sleep 0.5; pgrep -x threads_many > /dev/null; do
+        now=$(stacks); [ "$now" -gt "$peak" ] && peak=$now
+    done
+    wait $pids
+    ev threads-peak "\"stacks\":$peak"
+    for n in $(seq 1 20); do [ "$(stacks)" -le 400 ] && break; sleep 1; done
+    sleep 3
+    ev threads-ended "\"stacks\":$(stacks)"
+    ;;
+load)       # a game's loading time by part, each alone and then all at once (tb-load.c), from a cold page cache; nothing compiled before
+    mkdir -p "$HOME/tb-load"
+    "$tb/tb-load" files "$HOME/tb-load" 1024 || exit 1
+    set -- $TB_LOAD
+    for part in cpu uploads shaders disk load; do
+        sudo -n sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'
+        sleep 2
+        ev "$part"
+        MESA_SHADER_CACHE_DISABLE=true "$tb/tb-load" "$part" "$HOME/tb-load" Venus "$1" "$2" "$3" "$(date +%s)" >> load.jsonl 2>> load.err
+    done
+    ev load-done
+    ;;
 readback)   # window read-backs while another window keeps resizing over them (r3's control phase, no game): every read must be the frame just drawn
     desktop
     gl a1 16 512 75; gl a2 16 512 75

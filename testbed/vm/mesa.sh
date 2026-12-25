@@ -12,10 +12,13 @@ m=$base/mesa
 mkdir -p "$m"
 env ASSUME_ALWAYS_YES=yes pkg install -y llvm19 py312-mako py312-packaging glslang bison libdrm libelf libX11 libxcb libXext \
     libXfixes libXxf86vm libxshmfence libXrandr libXdamage xorgproto >/dev/null
+for try in 1 2 3 4 5; do            # a download that hangs is not a result
 archives=$(cd "$pw" && python3 -c "
 import sys; sys.path.insert(0, 'deps')
 from sources import PINS, fetch
-print(fetch(PINS['mesa']), fetch(PINS['pacbrew-mesa']), PINS['mesa']['source_dir'], PINS['pacbrew-mesa']['source_dir'])")
+print(fetch(PINS['mesa']), fetch(PINS['pacbrew-mesa']), PINS['mesa']['source_dir'], PINS['pacbrew-mesa']['source_dir'])") && break
+sleep 20
+done
 set -- $archives
 mesa_tar=$1 recipe_tar=$2 mesa_dir=$3 recipe_dir=$4
 own=$(cd "$(dirname "$0")" && pwd)/mesa-patches

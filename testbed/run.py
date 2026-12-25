@@ -21,6 +21,9 @@ Scenarios (local://memory-design.md 5.1, profiling review 1.0/H0). `old` uses th
   s3  desktop GL programs lose their graphics under a filled pool (pf282 728 s: 3 GiB guest)
   acceptance  A1 GPU allocations come from guest memory with no host waits, A2 memory flows back on free,
               A3 GL renders pixel-correct (uploads, window and texture read-backs), A4 a killed process returns everything
+  threads     2,500 threads at once, twice: the stacks their system calls run on are guest memory while they exist, and come back when they end
+  load        a game's loading time: disk, shaders, uploads and its own work, each alone and all at once, on the console's disk model. The limits are
+              the same program beside the core on the same machine and driver, and for the disk its 64 KiB blocks one after the other
   modeswitch  the screen stays black after a mode change (pf295 20,532 s): a compositor that draws through one offscreen texture, as
               KWin does with its zoom effect, changes modes while programs make, share and free many buffers
 Evidence goes to testbed/artifacts/SIDE/SCENARIO-STAMP/ (guest/, host/, verdict.json); summary.json per side.
@@ -57,13 +60,15 @@ HOST_MIN_MIB = 736 // 2                     # compositor + display (224) and gpu
 # old: the guest donation of the console session each scenario comes from, halved (R1 26,914 s 10 GiB; R2 27,273 s 6 GiB; pf282/pf276 3 GiB;
 # BL4 6 GiB; pf286 6 GiB); acceptance runs the no-split sizing on both sides.
 OLD_GUEST_MIB = {'s1': 5120, 's2': 3072, 's3': 1536, 'r3': 1536, 'r4': 1536, 'r5': 3072, 'r6': 3072, 'r7': 3072, 'r8': 3072, 'oom': 3072, 'zink': 3072,
-                 'readback': 3072, 'killwait': 3072, 'modeswitch': 3072, 'vkwindow': 3072, 'acceptance': POOL_TOTAL_MIB - HOST_MIN_MIB}
-SCENARIOS = ('s1', 's2', 's3', 'acceptance', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'oom', 'zink', 'readback', 'killwait', 'modeswitch', 'vkwindow')
+                 'readback': 3072, 'killwait': 3072, 'modeswitch': 3072, 'vkwindow': 3072, 'threads': 3072, 'load': 3072, 'acceptance': POOL_TOTAL_MIB - HOST_MIN_MIB}
+SCENARIOS = ('s1', 's2', 's3', 'acceptance', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'oom', 'zink', 'readback', 'killwait', 'modeswitch', 'vkwindow', 'threads', 'load')
 SCENARIO_SECONDS = {'r7': 600, 'oom': 900, 'modeswitch': 1300}            # longest a scenario may run before it counts as hung (default 1500 s)
 SCANOUT = {'modeswitch': '3840x2160'}     # the guest gets a display of this size
 # tb-modeswitch's HELD_W x HELD_H texture: the layer never lets go of it (TB_HOLD=0 in the environment: it does, like any other)
 HOLD_BYTES = {'modeswitch': 1024 * 704 * 4} if os.environ.get('TB_HOLD') != '0' else {}
-CMDLINE_EXTRA = {'r4': 'blk_bfs=1'}       # the console's disk: 64 KiB blocks through one serial stage (core/dev/dev_blk_model.inc)
+CMDLINE_EXTRA = {'r4': 'blk_bfs=1', 'load': 'blk_bfs=1'}       # the console's disk: 64 KiB blocks through one serial stage (core/dev/dev_blk_model.inc)
+LOAD_THREADS, LOAD_MIB, LOAD_PIPELINES = 4, 768, 600       # tb-load.c
+BLOCK_US = 300                            # what the disk model takes for a 64 KiB block (blk_bfs_block_us in core/dev/dev_blk_model.inc)
 
 sys.path.insert(0, str(ROOT / 'scripts/kvm-kmod'))
 from vm_key import resolve_ssh_key  # noqa: E402
@@ -158,7 +163,7 @@ def build_blob(side, out):
         # The core takes the console's options (core/include/lkl_target.h) except two this bed cannot run: its gpud is the host build, which maps no guest
         # pages (RESOURCE_ATTACH_RUNS is compiled into the PS5 build only), and it has no presenter to export a scanout image to.
         r = kvm(f"cd {tree} && CORE_CFLAGS_EXTRA='-DLKL_GPU_STAGING=1 -DLKL_GPU_ZC_PRESENT=0' make core-blob PRIVATE=tb-{side} LKL_CORE_TEST=1 CORE_SMP=1 CORE_JOBS=12 "
-                f'CORE_LKL_SOURCE={KVM}/src/lkl.git > {KVM}/{side}-blob-build.log 2>&1; echo EXIT=$?; tail -5 {KVM}/{side}-blob-build.log',
+                f'CORE_LKL_SOURCE={KVM}/src/lkl.git > {KVM}/{side}-blob-build.log 2>&1; echo EXIT=$?; grep -m 20 -E "error:|undefined reference|will not fit" {KVM}/{side}-blob-build.log; tail -5 {KVM}/{side}-blob-build.log',
                 timeout=3600)
         (out / 'blob-build.txt').write_text(r.stdout)
         if 'EXIT=0' not in r.stdout:
@@ -225,7 +230,7 @@ def wait_guest(deadline_s=900):
 def push_guest_sources():
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode='w') as tar:
-        for path in sorted((TESTBED / 'guest').iterdir()):
+        for path in (*sorted((TESTBED / 'guest').iterdir()), ROOT / 'fixtures/threads_many.c'):
             tar.add(path, arcname=path.name)
     guest('sudo -n mkdir -p /opt/tb/src && sudo -n tar -xf - -C /opt/tb/src', input=data.getvalue())
 
@@ -277,6 +282,15 @@ def golden(side):
     vm(f'mv {run_dir}/root.ext4 {VM_TB}/golden.ext4')
 
 
+def load_limits(side):
+    """tb-load in the FreeBSD VM itself, on gpud's Vulkan driver, before a core is there: what the parts cost without our layers."""
+    mesa = f'{VM_TB}/{side}/mesa/install' if side == 'new' else '/usr/local'
+    r = vm(f'cd {VM_TB} && cc -O2 -I/usr/local/include -o tb-load testbed/guest/tb-load.c -L/usr/local/lib -lvulkan -lpthread && '
+           f'export LD_LIBRARY_PATH={mesa}/lib VK_DRIVER_FILES={mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json MESA_SHADER_CACHE_DISABLE=true && '
+           f'for part in cpu uploads shaders; do ./tb-load $part . llvmpipe {LOAD_THREADS} {LOAD_MIB} {LOAD_PIPELINES} $(date +%s) || exit 1; done', timeout=900)
+    return r.stdout
+
+
 def scenario(side, name, side_dir):
     ram, cap = sizes(side, name)
     stamp = time.strftime('%Y%m%dT%H%M%S')
@@ -286,6 +300,8 @@ def scenario(side, name, side_dir):
     (out / 'parameters.json').write_text(json.dumps({'side': side, 'scenario': name, 'guest_mib': ram, 'host_pool_cap_mib': cap,
                                                      'pool_total_mib': POOL_TOTAL_MIB, 'host_min_mib': HOST_MIN_MIB,
                                                      'vm_mem_mib': VM_MEM_MIB}, indent=1))
+    if name == 'load':
+        (out / 'limits.jsonl').write_text(load_limits(side))
     boot(side, run_dir, ram, cap, f'{VM_TB}/golden.ext4', cmdline=CMDLINE_EXTRA.get(name, ''), name=name)
     if name == 'r4':
         # The VM's free memory held in its page daemon's band, as domain 0 is on the console under load.
@@ -301,7 +317,10 @@ def scenario(side, name, side_dir):
               'sudo -n cc -O2 -Wall -Wextra -Werror -o /opt/tb/tb-winlat tb-winlat.c -lGL -lX11 && '
               'sudo -n cc -O2 -Wall -Wextra -Werror -o /opt/tb/tb-vkchurn tb-vkchurn.c -lvulkan -lpthread -lm && '
               'sudo -n cc -O2 -Wall -Wextra -Werror -o /opt/tb/tb-diskread tb-diskread.c && '
+              'sudo -n cc -O2 -Wall -Wextra -Werror -o /opt/tb/threads_many threads_many.c -lpthread && '
               'sudo -n cc -O2 -Wall -Wextra -Werror -o /opt/tb/tb-glstream tb-glstream.c -lGL -lX11')
+        if name == 'load':
+            guest('cd /opt/tb/src && sudo -n cc -O2 -Wall -Wextra -Werror -o /opt/tb/tb-load tb-load.c -lvulkan -lpthread')
         if name == 'modeswitch':
             guest('dpkg -s libgbm-dev libegl-dev libgles-dev libdrm-dev >/dev/null 2>&1 || { sudo -n apt-get update && '
                   'sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libgbm-dev libegl-dev libgles-dev '
@@ -309,7 +328,7 @@ def scenario(side, name, side_dir):
                   'tb-modeswitch.c -lgbm -lEGL -lGLESv2 -ldrm', timeout=1200)
         log(f'{side} {name}: running')
         game_mib = cap - 192 if side == 'old' else 16384
-        command = [*GUEST_SSH, f'rm -rf ~/tb-run && TB_GAME_MIB={game_mib} bash /opt/tb/src/scenario.sh {name} ~/tb-run']
+        command = [*GUEST_SSH, f'rm -rf ~/tb-run && TB_GAME_MIB={game_mib} TB_LOAD="{LOAD_THREADS} {LOAD_MIB} {LOAD_PIPELINES}" bash /opt/tb/src/scenario.sh {name} ~/tb-run']
         with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
             started = time.monotonic()
             gpud_killed = False
@@ -851,6 +870,36 @@ def evaluate(out):
         v['failure_shown'] = not v['passed']
         v['summary'] = (f"{sum(r['clean'] for r in gl.values())} of 20 GL programs and {sum(w['exit'] == 0 for w in wsi.values())} of 4 Vulkan windows clean; "
                         f"{len(waiting)} frees waited over 5 s, {len(held)} over 30 s")
+    elif name == 'threads':
+        rounds = [r for path in sorted(g.glob('threads-*.jsonl')) for r in jsonl(path)]
+        stacks = {e['event']: e['stacks'] for e in events if 'stacks' in e}
+        checks = {'threads_created': sum(r['created'] for r in rounds if r['round'] == 2), 'stacks': stacks,
+                  'create_ms_max': max((r['create_ms'] for r in rounds), default=None)}
+        v['checks'] = checks
+        # the kernel keeps 32 stacks of ended threads for the next ones
+        v['passed'] = (len(rounds) == 10 and all(r['created'] == 500 for r in rounds) and stacks.get('threads-peak', 0) - stacks.get('threads', 0) >= 2400
+                       and stacks.get('threads-ended', 1 << 30) - stacks['threads'] <= 40)
+        v['failure_shown'] = not v['passed']
+        v['summary'] = (f"{checks['threads_created']} threads at once, twice: {stacks.get('threads')} stacks before, {stacks.get('threads-peak')} at the peak, "
+                        f"{stacks.get('threads-ended')} after they ended")
+    elif name == 'load':
+        ours, limits = ({r['part']: r for r in jsonl(path) if 'part' in r} for path in (g / 'load.jsonl', out / 'limits.jsonl'))
+        checks = {'load': ours.get('load')}
+        for part in ('disk', 'shaders', 'uploads', 'cpu'):
+            alone = ours.get(part)
+            limit = alone and alone['blocks'] * BLOCK_US / 1e6 if part == 'disk' else (limits.get(part) or {}).get('seconds')
+            checks[part] = {'seconds': alone and alone['seconds'], 'limit': limit and round(limit, 3),
+                            'passed': bool(alone and limit) and not alone['wrong'] and alone['seconds'] * 0.8 <= limit}
+        whole = ours.get('load')
+        checks['disk']['blocks'] = ours.get('disk') and ours['disk']['blocks']
+        v['checks'] = checks
+        v['passed'] = bool(whole) and not whole['wrong'] and all(checks[part]['passed'] for part in ('disk', 'shaders', 'uploads', 'cpu'))
+        v['failure_shown'] = not v['passed']
+        v['summary'] = 'alone/limit s: ' + ', '.join(f"{part} {checks[part]['seconds']}/{checks[part]['limit']}" for part in ('disk', 'shaders', 'uploads', 'cpu'))
+        if whole:
+            busy = sum(whole[f'{part}_s'] for part in ('disk', 'shaders', 'uploads', 'cpu'))
+            v['summary'] += f"; all at once {whole['seconds']} s: " + ', '.join(
+                f"{part} {100 * whole[f'{part}_s'] / busy:.0f} %" for part in ('disk', 'shaders', 'uploads', 'cpu'))
     elif name == 'readback':
         gl = gl_results(g, 'a')
         winlat_done = next((r for r in jsonl(g / 'winlat-control.jsonl') if r['event'] == 'done'), None)
