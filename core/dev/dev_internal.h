@@ -439,7 +439,7 @@ struct dev_blk_backend {
  * what was measured. */
 #define DEV_BLK_STRIPE_HOST_CALLS 8u
 /* Extra read-only workers per disk (on top of the 5 legacy / up to 8 striped ones; the 32-bit idle word caps a disk at 32 threads).  Never a writer: the write caps above are unchanged.  They serve
- * cache hits and wait for the gate's turn (dev_blk_cache.inc: 6 blocks of host reads over all disks), so there are as many as the gate lets through.  `blk_read_lanes=N` on the guest command
+ * cache hits and wait for the gate's turn (dev_blk_cache.inc: 24 blocks of host reads over all disks); more reads than that in the host only wait there.  `blk_read_lanes=N` on the guest command
  * line overrides it. */
 #define DEV_BLK_READ_LANES 6u
 #ifdef LKL_DEV_TEST
@@ -457,9 +457,8 @@ struct dev_blk_backend {
  * workers were running and the core is not DEAD). */
 int  dev_blk_add(const struct dev_blk_backend *be, u32 nqueues, int *id_out);
 void dev_blk_fini(void);
-/* Zeroed memory for the disk device's buffers: from the donated RAM's device region (core/host/host_mem.c) where there is one, else from the host heap.  dev_blk_donated
- * returns NULL instead of using the heap.  dev_blk_free takes either. */
-void *dev_blk_donated(unsigned long size);
+/* Zeroed memory for the disk device's buffers: from the donated RAM's device region (core/host/host_mem.c) where there is one, else from the host heap.  dev_blk_free
+ * takes either. */
 void *dev_blk_alloc(unsigned long size);
 void dev_blk_free(void *p);
 #if LKL_CORE_TEST

@@ -55,21 +55,14 @@ __attribute__((weak)) void *lkl_host_devbuf_alloc(unsigned long size) { (void)si
 __attribute__((weak)) int lkl_host_devbuf_owns(const void *p) { (void)p; return 0; }
 
 void *
-dev_blk_donated(unsigned long size)
+dev_blk_alloc(unsigned long size)
 {
     void *p = lkl_host_devbuf_alloc(size);
 
-    if (p != NULL)
-        dev_memset(p, 0, size);
+    if (p == NULL)
+        return dev_alloc(size);
+    dev_memset(p, 0, size);
     return p;
-}
-
-void *
-dev_blk_alloc(unsigned long size)
-{
-    void *p = dev_blk_donated(size);
-
-    return p != NULL ? p : dev_alloc(size);
 }
 
 void
@@ -149,7 +142,7 @@ struct blk_job {
 #define BLK_COALESCE_PASSES 8u          /* a taken write can make another adjacent; bounded so the pick stays short */
 #define BLK_WRITE_TRIES 3u              /* host writes of data the guest was already told about, before it is given up */
 #define BLK_RETRY_MS 10u
-#define BLK_READ_MISS_MAX 8u            /* reads of a disk waiting for or in host calls; past it only reads the cache holds are picked (the gate admits fewer anyway) */
+#define BLK_READ_MISS_MAX 8u            /* reads of a disk waiting for or in host calls; past it only reads the cache holds are picked */
 #define BLK_IDLE_MS 5000u               /* safety bound of an idle wait; every producer wakes a worker, so this is not a poll */
 
 struct swl;                             /* a swap disk's layout, dev_blk_swap.inc */

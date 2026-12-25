@@ -1397,7 +1397,6 @@ void dev_memcpy(void *d, const void *s, unsigned long n) { memcpy(d, s, n); }
 /* the disk buffer region: plain heap, counted with the rest; nothing is donated, and the model has no domain 0 */
 void *dev_blk_alloc(unsigned long n) { return dev_alloc(n); }
 void dev_blk_free(void *p) { dev_free(p); }
-void *dev_blk_donated(unsigned long n) { (void)n; return NULL; }
 int lkl_target_host_d0(unsigned int v[4]) { (void)v; return 0; }
 /* the block writer's image table lock: this harness runs one thread */
 void *lkl_host_hlock_alloc(void) { return calloc(1, 1); }

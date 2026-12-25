@@ -1,5 +1,5 @@
 /*
- * dev_blk_readcache_host.inc - the sub-block read cache of the file backend (core/dev/dev_blk_file.c file_cache_read), included by dev_blk_host.c after the BFS batch tests.
+ * dev_blk_readcache_host.inc - the sub-block read cache of the file backend (core/dev/dev_blk_file.c file_read_run), included by dev_blk_host.c after the BFS batch tests.
  */
 
 static int rd_at(struct drv *d, uint64_t byte, uint32_t n, uint8_t *out)
@@ -61,4 +61,62 @@ static void t_read_cache(void)
     CHECK(g_read_calls >= 4);                                          /* the failed block read, its host-error probe reads, and the plain read */
     end();
     free(buf);
+}
+
+/* A read that starts and ends inside blocks is one host call of whole blocks, and what it did not ask for is in the cache afterwards.  Then reads and writes of any shape
+ * against a copy, with a cache of a few blocks. */
+static void t_read_spans_blocks(void)
+{
+    enum { DISK = CAP_SECTORS * 512, MOST = 200 << 10 };
+    struct drv d;
+    uint8_t *buf = malloc(MOST), *model = malloc(DISK);
+    uint32_t rng = 12345;
+    int bad = 0;
+
+    CHECK_EQ(begin(0, DISK, &d), 0);
+    dev_blk_file_test_no_read_cache = 0;
+    CHECK_EQ(rd_at(&d, 2 * 65536 + 40960, 118784, buf), 0);            /* 116 KiB: the end of block 2, block 3, the start of block 4 */
+    CHECK(is_pat(buf, 2 * 65536 + 40960, 118784));
+    CHECK_EQ(g_read_calls, 1);
+    CHECK_EQ(g_max_read_len, 3 * 65536);
+    CHECK_EQ(rd_at(&d, 2 * 65536, 40960, buf), 0);
+    CHECK(is_pat(buf, 2 * 65536, 40960));
+    CHECK_EQ(rd_at(&d, 4 * 65536 + 28672, 36864, buf), 0);
+    CHECK(is_pat(buf, 4 * 65536 + 28672, 36864));
+    CHECK_EQ(g_read_calls, 1);
+    CHECK_EQ(rd_at(&d, 4 * 65536 + 28672, 65536, buf), 0);             /* the first block from the cache, only the next from the host */
+    CHECK(is_pat(buf, 4 * 65536 + 28672, 65536));
+    CHECK_EQ(g_read_calls, 2);
+    CHECK_EQ(rd_at(&d, 5 * 65536 - 4096, 3 * 65536, buf), 0);
+    CHECK(is_pat(buf, 5 * 65536 - 4096, 3 * 65536));
+    CHECK_EQ(g_read_calls, 3);
+    g_inj_read.err = 5; g_inj_read.skip = 0; g_inj_read.count = 1;     /* the call fails: the bytes asked for are read on their own */
+    CHECK_EQ(rd_at(&d, 9 * 65536 + 4096, 118784, buf), 0);
+    CHECK(is_pat(buf, 9 * 65536 + 4096, 118784));
+    end();
+
+    dev_blk_file_test_cache_blocks = 4;
+    CHECK_EQ(begin(0, DISK, &d), 0);
+    dev_blk_file_test_no_read_cache = 0;
+    for (size_t i = 0; i < DISK; i++) model[i] = pat(i);
+    for (int i = 0; i < 1500; i++) {
+        const unsigned long mark = g_arena_off;
+        uint32_t at, n;
+
+        rng = rng * 1103515245u + 12345u; n = (1 + (rng >> 8) % (MOST / 4096)) * 4096;
+        rng = rng * 1103515245u + 12345u; at = (rng >> 8) % ((DISK - n) / 4096 + 1) * 4096;
+        if (i % 3 == 0) {
+            CHECK_EQ(wr_at(&d, at, n, i & 0xff), 0);
+            memset(model + at, i & 0xff, n);
+        } else {
+            CHECK_EQ(rd_at(&d, at, n, buf), 0);
+            bad += memcmp(buf, model + at, n) != 0;
+        }
+        g_arena_off = mark;
+    }
+    CHECK_EQ(bad, 0);
+    end();
+    dev_blk_file_test_cache_blocks = 64;
+    free(buf);
+    free(model);
 }

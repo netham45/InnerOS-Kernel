@@ -74,7 +74,8 @@ struct file_bsync {
 /* A call is written by one thread at a time and the scheduler lets at most FILE_CALLS threads write at once (the writer lanes and the fan-out borrowers; a read lane or a
  * read parent never runs a write piece, dev_blk.c blk_piece_take). */
 #define FILE_CALLS DEV_BLK_STRIPE_HOST_CALLS      /* the host-call cap of a disk: every thread that may write at once owns one work area */
-#define FILE_CHUNK_IOVS (DEV_BLK_MAX_SEGMENTS + 4 + 2)     /* 4 = the assembled images of one call (BLKC_WRITE_CALL_BLOCKS) */
+#define BLKC_WRITE_CALL_BLOCKS 4u                 /* the most 64 KiB blocks one host write call carries */
+#define FILE_CHUNK_IOVS (DEV_BLK_MAX_SEGMENTS + BLKC_WRITE_CALL_BLOCKS + 2)     /* the assembled images of one call */
 /* Sony's BFS holds block maps for at most 128 files on the whole console.  Past that, loading a map evicts the oldest file's while holding the volume's one map buffer,
  * and two such loads deadlock every map load on the volume for good.  The part files of the disks alone may be 120, so the limit is raised to 256 while a disk exists
  * (each further file costs at most two 64 KiB maps: 16 MiB of console memory). */
@@ -1126,8 +1127,9 @@ file_slice(const struct dev_iovec *src, int cnt, u64 skip, u64 n, struct dev_iov
     return m;
 }
 
-/* One gated host read of `n` bytes at `offset` of the part into the slice [skip, skip + n) of the request. */
-static int
+/* One gated host read of `n` bytes at `offset` of the part into the slice [skip, skip + n) of the request.  Not inlined, like file_read_run: each has a vector of 4 KiB,
+ * and only one of them may be on the worker's stack. */
+static __attribute__((noinline)) int
 file_read_host(struct file_ctx *c, const struct dev_blk_req *r, u32 part, u64 n, u64 offset, u64 skip, unsigned flags)
 {
     struct dev_iovec iov[DEV_BLK_MAX_SEGMENTS];
@@ -1144,17 +1146,21 @@ file_read_host(struct file_ctx *c, const struct dev_blk_req *r, u32 part, u64 n,
     return error;
 }
 
-/* `n` bytes at `offset`, inside one block, through the cache into the slice at `skip` of the request.  A miss reads the whole block once; a read of a block that is being
- * read waits for it.  Returns 1 if served; 0 = read the bytes from the host (no free block, or the block read failed: the plain read then reports the error for the bytes
- * asked for). */
-static int
-file_cache_read(struct file_ctx *c, const struct dev_blk_req *r, u32 part, u64 n, u64 offset, u64 skip)
+/* Read on from `offset`, at most `left` bytes, into the request from byte `skip` on; *did says how many bytes that was.  A block the cache holds (or another read is
+ * loading) is copied from it.  Otherwise one host call covers the blocks up to the next cached one, at most BLKC_CALL_BLOCKS: whole ones go straight into the guest's
+ * buffers; the first and the last, if the guest wants only part of them, are read whole into the cache, since Sony's filesystem reads them whole anyway.  Returns 1 if the
+ * bytes were delivered; 0 = the caller reads those *did bytes with file_read_host (nothing to cache, no free slot, or the read failed: the plain read then reports the error
+ * for the bytes asked for). */
+static __attribute__((noinline)) int
+file_read_run(struct file_ctx *c, const struct dev_blk_req *r, u32 part, u64 left, u64 offset, u64 skip, unsigned flags, u64 *did)
 {
-    const u64 blk = offset / FILE_BLOCK_BYTES, bs = blk * FILE_BLOCK_BYTES, plen = c->part[part].size;
-    const u64 be = bs + FILE_BLOCK_BYTES < plen ? bs + FILE_BLOCK_BYTES : plen;
-    struct dev_iovec iov[DEV_BLK_MAX_SEGMENTS];
-    struct blkc_slot *s;
-    int boosted = 0;
+    const u64 blk = offset / FILE_BLOCK_BYTES, bs = blk * FILE_BLOCK_BYTES, plen = c->part[part].size, end = offset + left;
+    struct dev_iovec iov[DEV_BLK_MAX_SEGMENTS + 2];
+    struct blkc_slot *s, *head = NULL, *tail = NULL;
+    struct dev_blk_req t = *r;
+    struct blkc_ticket k;
+    u64 to = bs + FILE_BLOCK_BYTES, from, stop;
+    int boosted = 0, error;
 
     lkl_host_hlock_lock(blkc.lock);
     for (;;) {
@@ -1176,59 +1182,86 @@ file_cache_read(struct file_ctx *c, const struct dev_blk_req *r, u32 part, u64 n
         blkc_lru_front(s);
         lkl_host_hlock_unlock(blkc.lock);
         file_stat_add(&c->stats.rd_hits, 1);
-    } else {
-        struct dev_iovec one;
-        struct dev_blk_req t = *r;
-        struct blkc_ticket k;
-        u64 got = 0;
-        int error;
-
-        s = blkc_claim(c, part, blk);
-        if (s == NULL) {
+        *did = to < end ? to - offset : left;
+        file_scatter(iov, file_slice(r->buf, r->count, skip, *did, iov), s->data + (offset - bs), *did);
+        blkc_unref(s);
+        return 1;
+    }
+    if (offset != bs || end < to) {
+        head = blkc_claim(c, part, blk);
+        if (head == NULL) {
             lkl_host_hlock_unlock(blkc.lock);
             file_stat_add(&c->stats.rd_bypass, 1);
+            *did = to < end ? to - offset : left;
             return 0;
         }
-        s->loading = 1;
-        lkl_host_hlock_unlock(blkc.lock);
-        one.iov_base = s->data;
-        one.iov_len = (unsigned long)(be - bs);
-        t.buf = &one;
-        t.count = 1;
-        t.buf_owned = 1;
-        blkc_read_begin(&k, &c->part[part], &c->gate_reads, bs, 1, 1);
-        error = file_xfer(c, &t, part, be - bs, bs, 0, &got, &k);      /* no FX_EOF_OK: a host file shorter than the geometry is an error here, never zeros */
-        blkc_end(&k);
-        lkl_host_hlock_lock(blkc.lock);
-        s->loading = 0;
-        if (error != 0) {
-            blkc_drop(s);
-            blkc_unlock_wake(s);
-            file_stat_add(&c->stats.rd_bypass, 1);
-            return 0;
-        }
-        s->refs++;
-        blkc_unlock_wake(s);
-        file_stat_add(&c->stats.rd_fills, 1);
+        head->loading = 1;
     }
-    file_scatter(iov, file_slice(r->buf, r->count, skip, n, iov), s->data + (offset - bs), n);
-    blkc_unref(s);
+    for (u32 n = 1; n < BLKC_CALL_BLOCKS && to < end && tail == NULL && blkc_find(c, part, to / FILE_BLOCK_BYTES) == NULL; n++) {
+        if (end - to < FILE_BLOCK_BYTES) {
+            tail = blkc_claim(c, part, to / FILE_BLOCK_BYTES);
+            if (tail == NULL)
+                break;
+            tail->loading = 1;
+        }
+        to += FILE_BLOCK_BYTES;
+    }
+    lkl_host_hlock_unlock(blkc.lock);
+    *did = to < end ? to - offset : left;
+    if (head == NULL && tail == NULL)
+        return 0;
+    if (to > plen)
+        to = plen;                      /* a part file's last block may be short */
+    from = head != NULL ? bs + FILE_BLOCK_BYTES : offset;           /* the whole blocks: [from, stop) */
+    stop = tail != NULL ? tail->block * FILE_BLOCK_BYTES : to;
+    t.buf = iov;
+    t.count = 0;
+    t.buf_owned = 1;
+    if (head != NULL) {
+        iov[0].iov_base = head->data;
+        iov[t.count++].iov_len = (unsigned long)((from < to ? from : to) - bs);
+    }
+    if (from < stop)
+        t.count += file_slice(r->buf, r->count, skip + (from - offset), stop - from, iov + t.count);
+    if (tail != NULL) {
+        iov[t.count].iov_base = tail->data;
+        iov[t.count++].iov_len = (unsigned long)(to - stop);
+    }
+    blkc_read_begin(&k, &c->part[part], &c->gate_reads, bs, (u32)((to - 1) / FILE_BLOCK_BYTES - blk + 1), 1);
+    error = file_xfer(c, &t, part, to - bs, bs, flags, NULL, &k);      /* no FX_EOF_OK: a host file shorter than the geometry is an error here, never zeros */
+    blkc_end(&k);
+    for (u32 i = 0; i < 2; i++) {
+        struct blkc_slot *const q = i == 0 ? head : tail;
+
+        if (q == NULL)
+            continue;
+        lkl_host_hlock_lock(blkc.lock);
+        q->loading = 0;
+        if (error != 0)
+            blkc_drop(q);
+        else
+            q->refs++;
+        blkc_unlock_wake(q);
+        file_stat_add(error != 0 ? &c->stats.rd_bypass : &c->stats.rd_fills, 1);
+    }
+    if (error != 0)
+        return 0;
+    if (head != NULL) {
+        const u64 n = from - offset < *did ? from - offset : *did;
+
+        file_scatter(iov, file_slice(r->buf, r->count, skip, n, iov), head->data + (offset - bs), n);
+        blkc_unref(head);
+    }
+    if (tail != NULL) {
+        const u64 n = offset + *did - stop;
+
+        file_scatter(iov, file_slice(r->buf, r->count, skip + (stop - offset), n, iov), tail->data, n);
+        blkc_unref(tail);
+    }
     return 1;
 }
 
-static int
-file_cached(struct file_ctx *c, u32 part, u64 blk)
-{
-    int have;
-
-    lkl_host_hlock_lock(blkc.lock);
-    have = blkc_find(c, part, blk) != NULL;
-    lkl_host_hlock_unlock(blkc.lock);
-    return have;
-}
-
-/* The guest read path, inside one part file.  Parts of a block go through the cache.  Whole blocks the cache does not hold go straight into the guest's buffers, at most
- * BLKC_CALL_BLOCKS of them per host call. */
+/* The guest read path, inside one part file. */
 static int
 file_read(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 offset, unsigned flags)
 {
@@ -1239,23 +1272,9 @@ file_read(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 o
         return length == 0 ? 0 : file_read_host(c, r, part, length, offset, 0, flags);
 #endif
     while (done < length) {
-        const u64 at = offset + done, blk = at / FILE_BLOCK_BYTES;
-        u64 n = FILE_BLOCK_BYTES - at % FILE_BLOCK_BYTES;
-        int error;
+        u64 n;
+        const int error = file_read_run(c, r, part, length - done, offset + done, done, flags, &n) ? 0 : file_read_host(c, r, part, n, offset + done, done, flags);
 
-        if (n > length - done)
-            n = length - done;
-        if (n == FILE_BLOCK_BYTES && !file_cached(c, part, blk)) {
-            u32 blocks = 1;
-
-            while (blocks < BLKC_CALL_BLOCKS && length - done - n >= FILE_BLOCK_BYTES && !file_cached(c, part, blk + blocks)) {
-                n += FILE_BLOCK_BYTES;
-                blocks++;
-            }
-            error = file_read_host(c, r, part, n, at, done, flags);
-        } else {
-            error = file_cache_read(c, r, part, n, at, done) ? 0 : file_read_host(c, r, part, n, at, done, flags);
-        }
         if (error != 0)
             return error;
         flags &= ~FX_FIRST_READ;

@@ -23,6 +23,7 @@ int lkl_target_host_d0(unsigned int v[4])
 static volatile int g_fx_map_limit = 128;
 volatile int *lkl_target_bfs_map_limit(void) { return &g_fx_map_limit; }
 
+extern unsigned dev_blk_file_test_read_blocks, dev_blk_file_test_write_blocks;
 #define FX_PART_BYTES (256u << 10)
 
 /* Eight part files, 64 KiB stripes: logical block 8*row + part.  Part i is mock file 4 + i. */
@@ -103,7 +104,7 @@ static void fx_read_now(struct drv *d, uint64_t sector, uint32_t bytes)
     CHECK_EQ(*r.status, 0);
 }
 
-/* ---- the gate ------------------------------------------------------------------------------------------------------------------------------------------------ */
+/* ---- the gate (some tests give it a small budget, which a few calls fill) ---------------------------------------------------------------------------------- */
 
 /* Six stuck reads give their share back after about 50 ms: another file of the same disk is read meanwhile. */
 static void t_fx_stuck_reads_age(void)
@@ -112,6 +113,7 @@ static void t_fx_stuck_reads_age(void)
     void *p[7];
 
     dev_blk_file_test_no_cap = 0;
+    dev_blk_file_test_read_blocks = 6;
     fx_striped(&d, 0);
     for (int i = 0; i < 8; i++)
         fx_read_now(&d, (uint64_t)(8 + i) * 128, 4096);         /* each part's map loaded; offset 64 KiB in the part */
@@ -128,6 +130,7 @@ static void t_fx_stuck_reads_age(void)
     atomic_store(&g_read_gate_off, -1);
     CHECK(drv_wait_used(&d, 0, used + 7, 5000));
     end();
+    dev_blk_file_test_read_blocks = 0;
     dev_blk_file_test_no_cap = 1;
 }
 
@@ -166,6 +169,7 @@ static void t_fx_disk_read_reserve(void)
     void *p[6], *p2;
 
     dev_blk_file_test_no_cap = 0;
+    dev_blk_file_test_read_blocks = 6;
     fx_two_disks(&d, &d2, 0);
     fx_read_now(&d, 15 * 128, 4096);
     fx_read_now(&d2, 15 * 128, 4096);
@@ -184,6 +188,7 @@ static void t_fx_disk_read_reserve(void)
     atomic_store(&g_read_gate_min_bytes, 0);
     CHECK(drv_wait_used(&d, 0, used + 6, 5000));
     end();
+    dev_blk_file_test_read_blocks = 0;
     dev_blk_file_test_no_cap = 1;
 }
 
@@ -194,6 +199,7 @@ static void t_fx_write_class_reserve(void)
     void *p[3];
 
     dev_blk_file_test_no_cap = 0;
+    dev_blk_file_test_write_blocks = 16;                    /* eight for a disk that is no swap disk */
     fx_two_disks(&d, &d2, LKL_BOOT_F_DISK_SWAP);
     fx_read_now(&d, 15 * 128, 4096);                            /* the maps are loaded: no write waits for the map buffer */
     fx_read_now(&d2, 15 * 128, 4096);
@@ -212,6 +218,7 @@ static void t_fx_write_class_reserve(void)
     atomic_store(&g_write_gate_off, -1);
     CHECK(drv_wait_used(&d, 0, used + 2, 5000));
     end();
+    dev_blk_file_test_write_blocks = 0;
     dev_blk_file_test_no_cap = 1;
 }
 
@@ -238,7 +245,7 @@ static void t_fx_read_ahead_once(void)
     dev_blk_file_test_no_cap = 1;
 }
 
-/* No host call asks for more than the budget allows: reads three blocks (plus read-ahead), writes four. */
+/* No host call asks for more than the budget allows: reads eight blocks, writes four. */
 static void t_fx_calls_cut(void)
 {
     struct drv d;
@@ -246,8 +253,8 @@ static void t_fx_calls_cut(void)
 
     CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
     dev_blk_file_test_no_read_cache = 0;
-    fx_read_now(&d, 0, 4 * 65536);
-    CHECK(atomic_load(&g_max_read_len) <= 3 * 65536);
+    fx_read_now(&d, 0, 16 * 65536);
+    CHECK_EQ(g_max_read_len, 8 * 65536);
     const unsigned used = fx_used(&d);
     struct blkreq w = fx_req(&d, 1, 8 * 128, 8 * 65536, &p);
 
@@ -309,6 +316,7 @@ static void t_fx_fsync_counted(void)
     void *p[3];
 
     dev_blk_file_test_no_cap = 0;
+    dev_blk_file_test_write_blocks = 16;                    /* eight for a disk that is no swap disk */
     CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
     const unsigned used = fx_used(&d);
 
@@ -325,6 +333,7 @@ static void t_fx_fsync_counted(void)
     CHECK(drv_wait_used(&d, 0, used + 3, 5000));
     atomic_store(&g_fsync_delay_us, 0);
     end();
+    dev_blk_file_test_write_blocks = 0;
     dev_blk_file_test_no_cap = 1;
 }
 
@@ -335,6 +344,7 @@ static void t_fx_token_before_pick(void)
     void *p[4];
 
     dev_blk_file_test_no_cap = 0;
+    dev_blk_file_test_write_blocks = 16;                    /* eight for a disk that is no swap disk */
     CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
     fx_read_now(&d, 15 * 128, 4096);
     const unsigned used = fx_used(&d);
@@ -352,6 +362,7 @@ static void t_fx_token_before_pick(void)
     CHECK(drv_wait_used(&d, 0, used + 4, 5000));
     CHECK_EQ(g_write_calls, 3);
     end();
+    dev_blk_file_test_write_blocks = 0;
     dev_blk_file_test_no_cap = 1;
 }
 
@@ -388,6 +399,7 @@ static void t_fx_readback_boost(void)
     int rb = -1, other = -1;
 
     dev_blk_file_test_no_cap = 0;
+    dev_blk_file_test_read_blocks = 6;
     fx_striped(&d, 0);
     dev_blk_file_test_no_read_cache = 0;
     for (int i = 0; i < 8; i++)
@@ -417,6 +429,7 @@ static void t_fx_readback_boost(void)
     atomic_store(&g_read_gate_off, -1);
     CHECK(drv_wait_used(&d, 0, used + 9, 5000));
     end();
+    dev_blk_file_test_read_blocks = 0;
     dev_blk_file_test_no_cap = 1;
 }
 
@@ -436,7 +449,7 @@ static void t_fx_pool_short_waits(void)
     struct blkreq r = fx_req(&d, 0, 0, 4096, &p);
     usleep(100000);
     CHECK_EQ(g_read_calls, reads);
-    __atomic_store_n(&g_fx_d0[0], 300, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_fx_d0[0], 400, __ATOMIC_SEQ_CST);
     CHECK(drv_wait_used(&d, 0, used + 1, 1000));
     CHECK_EQ(*r.status, 0);
     memset(g_fx_d0, 0, sizeof(g_fx_d0));

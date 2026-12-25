@@ -120,6 +120,58 @@ static void *mock_curthread(void) { return t_td; }
 static int t_td_is_worker(void) { return t_td->is_worker; }
 extern void *(*dev_test_curthread)(void);
 
+/* The load bench's clock: it stands still while any thread runs and jumps to the next deadline when all of them wait, so neither the machine's speed nor its load shows. */
+struct vt_waiter { struct vt_waiter *next; const void *word; uint64_t until; int woken; pthread_cond_t c; };
+static struct { int on, busy; uint64_t now; struct vt_waiter *w; pthread_mutex_t m; } vt = { .m = PTHREAD_MUTEX_INITIALIZER };
+/* Under vt.m: wake the waiters of `word` (NULL: those whose time has come). */
+static void vt_wake_locked(const void *word)
+{
+    for (struct vt_waiter **pp = &vt.w, *w; (w = *pp) != NULL;) {
+        if (word != NULL ? w->word != word : w->until > vt.now) { pp = &w->next; continue; }
+        *pp = w->next;
+        w->woken = word != NULL ? 1 : 2;
+        vt.busy++;
+        pthread_cond_signal(&w->c);
+    }
+}
+static void vt_idle_locked(void)
+{
+    vt.busy--;
+    while (vt.busy == 0 && vt.w != NULL) {
+        uint64_t next = ~0ull;
+
+        for (const struct vt_waiter *w = vt.w; w != NULL; w = w->next)
+            if (w->until < next) next = w->until;
+        if (next > vt.now) vt.now = next;                /* a deadline may have passed already (data Sony had read ahead) */
+        vt_wake_locked(NULL);
+    }
+}
+static void vt_busy(int d)
+{
+    if (!vt.on) return;
+    pthread_mutex_lock(&vt.m);
+    if (d > 0) vt.busy++; else vt_idle_locked();
+    pthread_mutex_unlock(&vt.m);
+}
+static int vt_wait(const uint32_t *word, uint32_t val, uint64_t ns, uint64_t until)
+{
+    struct vt_waiter w = { .word = word };
+
+    pthread_mutex_lock(&vt.m);
+    if (word == NULL || __atomic_load_n(word, __ATOMIC_SEQ_CST) == val) {
+        pthread_cond_init(&w.c, NULL);
+        w.until = until != 0 ? until : vt.now + ns;
+        w.next = vt.w;
+        vt.w = &w;
+        vt_idle_locked();
+        while (!w.woken) pthread_cond_wait(&w.c, &vt.m);
+        pthread_cond_destroy(&w.c);
+    }
+    pthread_mutex_unlock(&vt.m);
+    return w.woken == 2 ? 2 : 0;
+}
+static uint64_t vt_now(void) { uint64_t t; pthread_mutex_lock(&vt.m); t = vt.now; pthread_mutex_unlock(&vt.m); return t; }
+
 struct tramp { void (*f)(void *); void *arg; };
 static void *tramp_main(void *p)
 {
@@ -131,6 +183,7 @@ static void *tramp_main(void *p)
     t.f(t.arg);
     free(td);
     atomic_fetch_sub(&g_threads_live, 1);
+    vt_busy(-1);
     return NULL;
 }
 static lkl_thread_t mock_thread_create(void (*f)(void *), void *arg)
@@ -139,10 +192,11 @@ static lkl_thread_t mock_thread_create(void (*f)(void *), void *arg)
     struct tramp *t = malloc(sizeof(*t));
     t->f = f; t->arg = arg;
     atomic_fetch_add(&g_threads_live, 1);
+    vt_busy(1);
     if (pthread_create(&th, NULL, tramp_main, t) != 0) { atomic_fetch_sub(&g_threads_live, 1); free(t); return 0; }
     return (lkl_thread_t)th;
 }
-static int mock_thread_join(lkl_thread_t t) { return pthread_join((pthread_t)t, NULL); }
+static int mock_thread_join(lkl_thread_t t) { int r; vt_busy(-1); r = pthread_join((pthread_t)t, NULL); vt_busy(1); return r; }
 static void mock_panic(void) { fprintf(stderr, "PANIC host op called\n"); abort(); }
 
 static struct lkl_host_operations g_ops;
@@ -175,6 +229,7 @@ static void *irq_thread(void *a)
                 g_irq_busy = 1;
                 pthread_mutex_unlock(&g_irq_m);
                 fn(arg);
+                vt_busy(-1);
                 pthread_mutex_lock(&g_irq_m);
                 g_irq_busy = 0;
                 any = 1;
@@ -216,7 +271,7 @@ void lkl_host_irq_src_free(int src)
 }
 void lkl_host_irq_raise(int src)
 {
-    atomic_store(&g_irq[src].pending, 1);
+    if (atomic_exchange(&g_irq[src].pending, 1) == 0) vt_busy(1);
     pthread_mutex_lock(&g_irq_m); pthread_cond_signal(&g_irq_c); pthread_mutex_unlock(&g_irq_m);
 }
 void lkl_host_irq_run(int src) { g_irq[src].fn(g_irq[src].arg); }
@@ -240,6 +295,7 @@ int lkl_host_wait_ms_teardown(lkl_u32 *word, lkl_u32 val, lkl_u32 timeout_ms)
     struct timespec ts;
     int r = 0;
 
+    if (vt.on) return vt_wait(word, val, timeout_ms * 1000000ull, 0);
     clock_gettime(CLOCK_REALTIME, &ts);
     ts.tv_sec += timeout_ms / 1000; ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
@@ -249,12 +305,12 @@ int lkl_host_wait_ms_teardown(lkl_u32 *word, lkl_u32 val, lkl_u32 timeout_ms)
     pthread_mutex_unlock(&g_wb_m);
     return r;
 }
-void lkl_host_wake(const void *word) { (void)word; pthread_mutex_lock(&g_wb_m); pthread_cond_broadcast(&g_wb_c); pthread_mutex_unlock(&g_wb_m); }
+void lkl_host_wake(const void *word) { if (vt.on) { pthread_mutex_lock(&vt.m); vt_wake_locked(word); pthread_mutex_unlock(&vt.m); return; } pthread_mutex_lock(&g_wb_m); pthread_cond_broadcast(&g_wb_c); pthread_mutex_unlock(&g_wb_m); }
 /* The missed-wake accounted wait (lkl_mw.h, implemented in core/host/host_wait.c) is the plain wait here; host_mw.c (the counter table) is linked in by run.sh. */
 #include "lkl_mw.h"
 int lkl_mw_wait_ms_teardown(struct lkl_mw_w *w, lkl_u32 *word, lkl_u32 val, lkl_u32 timeout_ms) { (void)w; return lkl_host_wait_ms_teardown(word, val, timeout_ms); }
 static _Atomic uint64_t g_fake_ns;                       /* nonzero: lkl_mw_now() returns it (the write log's and blkdiag dur's clock) */
-lkl_u64 lkl_mw_now(void) { struct timespec ts; uint64_t f = atomic_load(&g_fake_ns); if (f) return f; clock_gettime(CLOCK_MONOTONIC, &ts); return (lkl_u64)ts.tv_sec * 1000000000ull + (lkl_u64)ts.tv_nsec; }
+lkl_u64 lkl_mw_now(void) { struct timespec ts; uint64_t f = atomic_load(&g_fake_ns); if (f) return f; if (vt.on) return vt_now(); clock_gettime(CLOCK_MONOTONIC, &ts); return (lkl_u64)ts.tv_sec * 1000000000ull + (lkl_u64)ts.tv_nsec; }
 /* lkl_host_hlock_*: the non-unwinding short-section lock */
 void *lkl_host_hlock_alloc(void) { pthread_mutex_t *m = mock_mem_alloc(sizeof(*m)); if (m) pthread_mutex_init(m, NULL); return m; }
 void lkl_host_hlock_free(void *l) { if (l) { pthread_mutex_destroy(l); mock_mem_free(l); } }
@@ -275,6 +331,19 @@ static void *arena_alloc(unsigned long n)
     g_arena_off = (g_arena_off + 63) & ~63ul;
     void *p = g_arena + g_arena_off; g_arena_off += n; assert(g_arena_off <= ARENA_BYTES); return p;
 }
+
+/* The donated RAM's device region (core/host/host_mem.c), for the load bench only: elsewhere the buffers come from the heap, whose leaks the tests count. */
+#define DEVBUF_BYTES (48ul << 20)
+static unsigned char *g_devbuf; static unsigned long g_devbuf_off;
+void *lkl_host_devbuf_alloc(unsigned long size)
+{
+    unsigned long at = g_devbuf_off;
+
+    if (g_devbuf == NULL || size > DEVBUF_BYTES - at) return NULL;
+    g_devbuf_off = (at + size + 4095) & ~4095ul;
+    return memset(g_devbuf + at, 0, size);
+}
+int lkl_host_devbuf_owns(const void *p) { return g_devbuf != NULL && (const unsigned char *)p >= g_devbuf && (const unsigned char *)p < g_devbuf + DEVBUF_BYTES; }
 
 /* ---- mock FreeBSD imports ---------------------------------------------------------- */
 struct mock_uio { struct iovec *uio_iov; int uio_iovcnt; off_t uio_offset; ssize_t uio_resid; int uio_segflg; int uio_rw; void *uio_td; };
@@ -302,6 +371,7 @@ static _Atomic int g_write_delay_us;
 static _Atomic int g_write_delay_all_us;                /* every write sleeps this long (concurrency tests) */
 static _Atomic int g_host_writes_active, g_host_writes_peak;
 static _Atomic int g_host_reads_active, g_host_reads_peak;
+static void (*g_io_model)(int file, uint64_t off, uint64_t len, int is_write);   /* the load bench's disk */
 static _Atomic int g_read_delay_all_us;                 /* continuous short-read pressure */
 static _Atomic int g_write_gate_strict, g_write_gate_entered;
 static _Atomic long g_write_gate_off, g_read_gate_off;     /* hold a host call at this offset; -2 holds all, -1 disables */
@@ -463,6 +533,7 @@ static int mock_io_inner(void *td, int fd, struct mock_uio *u, off_t off, int is
                !atomic_compare_exchange_weak(&g_host_reads_peak, &peak, active))
             ;
     }
+    if (g_io_model != NULL) g_io_model((int)(f - g_files), (uint64_t)off, (uint64_t)u->uio_resid, is_write);
     if (is_write) { int d = atomic_exchange(&g_write_delay_us, 0); if (d) usleep(d); d = atomic_load(&g_write_delay_all_us); if (d) usleep(d); }
     else { int d = atomic_load(&g_read_delay_all_us); if (d) usleep(d); }
     for (int i = 0; i < 3000 || (is_write && atomic_load(&g_write_gate_strict)); i++) {
@@ -710,7 +781,7 @@ static int drv_wait_used(struct drv *d, int qi, int count, int timeout_ms)
 {
     for (int i = 0; i < timeout_ms * 10; i++) {
         if (__atomic_load_n(&d->q[qi].used->idx, __ATOMIC_ACQUIRE) >= count) return 1;          /* the device publishes it with release */
-        usleep(100);
+        if (vt.on) vt_wait(NULL, 0, 100000, 0); else usleep(100);
     }
     return 0;
 }
@@ -771,7 +842,7 @@ static void reset_mocks(void)
     memset((void *)g_fsync_by_file, 0, sizeof(g_fsync_by_file)); atomic_store(&g_fsync_delay_us, 0); atomic_store(&g_fsync_active, 0); atomic_store(&g_fsync_peak, 0);
     g_fget_err = g_finstall_err = 0; g_fail_thread_create = 0;
     memset(g_kproc_table, 0, sizeof(g_kproc_table));
-    g_irq_free_next = 1; g_running = 0; g_arena_off = 0;
+    g_irq_free_next = 1; g_running = 0; g_arena_off = 0; g_devbuf_off = 0;
     memset(g_arena, 0, ARENA_BYTES);
 }
 
@@ -1148,13 +1219,14 @@ static void t_short_reads_yield_to_write_and_flush(void)
     CHECK_EQ(begin_queues(LKL_BOOT_F_DISK_SWAP, DISK, DISK, &d, 1), 0);
     source = arena_alloc(small);
     memset(source, 0x5a, small);
-    atomic_store(&g_read_delay_all_us, 50000);              /* long enough that no call of the first batch ends before they are counted */
+    atomic_store(&g_read_delay_all_us, 50000);              /* the reads together take over a second: far longer than the FLUSH's real fsync */
+    atomic_store(&g_read_gate_off, -2);                     /* no read ends before the first batch is counted and the write and the FLUSH are queued */
     for (int i = 0; i < READS; i++) {
         page = arena_alloc(small);
         reads[i] = blk_submit_q(&d, 0, 0, 24 * (1 << 20) / 512, 1, &page, &small, 1);
     }
     drv_notify(&d, 0);
-    long until = now_ms() + 500;
+    long until = now_ms() + 2000;
     while (atomic_load(&g_read_calls) < 5 + DEV_BLK_READ_LANES && now_ms() < until)
         usleep(1000);
     CHECK_EQ(g_read_calls, 5 + DEV_BLK_READ_LANES);        /* the five workers and every read lane run a read; the 256 wait */
@@ -1162,13 +1234,12 @@ static void t_short_reads_yield_to_write_and_flush(void)
     write = blk_submit_q(&d, 0, 1, 12 * (1 << 20) / 512, 1, &page, &small, 0);
     flush = blk_submit_q(&d, 0, 4, 0, 0, NULL, NULL, 0);
     drv_notify(&d, 0);
-    until = now_ms() + 3000;
-    while ((*flush.status == 0xaa || *write.status == 0xaa) && now_ms() < until)     /* a FLUSH may finish before an unanswered write-through write (blk_pick_write): wait for both */
-        usleep(1000);
+    atomic_store(&g_read_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, READS + 2, 10000));
     CHECK_EQ(*write.status, 0);
     CHECK_EQ(*flush.status, 0);
-    CHECK(__atomic_load_n(&d.q[0].used->idx, __ATOMIC_ACQUIRE) < READS - 8);
-    CHECK(drv_wait_used(&d, 0, READS + 2, 5000));
+    for (int i = READS - 8; i < READS + 2; i++)             /* the order they were answered in; when this thread gets to look says nothing */
+        CHECK(d.q[0].desc[d.q[0].used->ring[i].id].addr != (uintptr_t)write.hdr && d.q[0].desc[d.q[0].used->ring[i].id].addr != (uintptr_t)flush.hdr);
     for (int i = 0; i < READS; i++)
         CHECK_EQ(*reads[i].status, 0);
     atomic_store(&g_read_delay_all_us, 0);
@@ -2285,6 +2356,7 @@ extern void dev_blk_wlog_tick(void);
 #include "dev_blk_hostlog_host.inc"                           /* the host write log and `blkdiag dur` */
 
 #include "dev_blk_bfs_sync_host.inc"                        /* BFS batch writes: coalesced holes, the bitmap sync, group commit, failure */
+#include "dev_blk_load_bench.inc"                            /* a game's loading reads against a model of the console's disk (DEV_BLK_LOAD_BENCH) */
 #include "dev_blk_readcache_host.inc"                       /* the sub-block read cache */
 #include "dev_blk_diskpath_host.inc"                        /* joined reads, the gate, the swap page map */
 #include "dev_blk_fixes_host.inc"                          /* the gate, FLUSH, teardown, the swap layout */
@@ -3594,6 +3666,8 @@ static unsigned long long mock_time_ns(void)
 {
     struct timespec t;
 
+    if (vt.on)
+        return vt_now();
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (unsigned long long)t.tv_sec * 1000000000ull + (unsigned long long)t.tv_nsec;
 }
@@ -3629,6 +3703,10 @@ int main(void)
     }
     if (getenv("DEV_BLK_STRIPE_GATE_ONLY")) {
         t_striped_part_writers_and_short_read();
+        goto finish;
+    }
+    if (getenv("DEV_BLK_LOAD_BENCH")) {
+        t_load_bench();
         goto finish;
     }
     if (getenv("DEV_BLK_STRIPE_BENCH")) {
@@ -3772,6 +3850,7 @@ int main(void)
     t_bfs_failed_batch();
     t_bfs_group_commit();
     t_read_cache();
+    t_read_spans_blocks();
     t_cache_join();
     t_fx_stuck_reads_age();
     t_fx_no_wired_levels();

@@ -37,7 +37,7 @@ a cause.  Long lease holds (>= 250 ms, 335 in the log): 163 on a CPU, 61 desched
 * **Swap-out blocking memory allocation in every process.**  Measured in the VM (section 4).
 * **Priority inversion between the I/O threads and the 680/700 threads.**  Ruled out above (0.03 % of samples runnable and off CPU).
 * **A stuck BFS write holding a Sony lock that our other host calls need.**  Visible as every host thread (reads, writes, fsync, the swap-trim fsync) asleep in the same `getblk` / `vmwait`: the host calls
-  that share a part file wait together.  The core cannot release a Sony lock; it keeps the number of host calls in flight bounded (6 blocks of reads and 2 writes over all disks, docs/PS5_BLK_WRITEBACK.md) and the guest's dirty data bounded.  The only
+  that share a part file wait together.  The core cannot release a Sony lock; it keeps the number of host calls in flight bounded (24 blocks of reads and 24 of writes over all disks, docs/PS5_BLK_WRITEBACK.md) and the guest's dirty data bounded.  The only
   thing it can do is not make a second lease-holding or process-creating path wait behind them.
 
 ## 3. What was changed

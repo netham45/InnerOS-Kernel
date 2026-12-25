@@ -13,8 +13,9 @@
 unsigned dev_blk_file_test_cache_blocks;        /* host tests: the cache's size (0 = as shipped) */
 #endif
 
-#define BLKC_BYTES (64u << 20)          /* donated memory */
-#define BLKC_BYTES_HEAP (8u << 20)      /* no donated memory: the cache is host kernel heap */
+/* Linux keeps what is read again; this holds the blocks that requests in flight share.  The load bench (core/dev/test/dev_blk_load_bench.inc) reads as fast with 4 MiB, but
+ * there the eight writing calls of two disks could pin every block (BLKC_WRITE_CALL_BLOCKS each) and wait for one another. */
+#define BLKC_BYTES (8u << 20)
 #define BLKC_HASH 2048u
 
 struct blkc_slot {
@@ -215,11 +216,7 @@ blkc_get(unsigned long cache_bytes)
     if (dev_blk_file_test_cache_blocks != 0)
         n = dev_blk_file_test_cache_blocks;
 #endif
-    blkc.data = dev_blk_donated((unsigned long)n * DEV_BLK_BFS_BLOCK_BYTES);
-    if (blkc.data == NULL) {
-        n = BLKC_BYTES_HEAP / DEV_BLK_BFS_BLOCK_BYTES < n ? BLKC_BYTES_HEAP / DEV_BLK_BFS_BLOCK_BYTES : n;
-        blkc.data = dev_alloc((unsigned long)n * DEV_BLK_BFS_BLOCK_BYTES);
-    }
+    blkc.data = dev_blk_alloc((unsigned long)n * DEV_BLK_BFS_BLOCK_BYTES);
     blkc.slot = blkc.data != NULL ? dev_blk_alloc((unsigned long)n * sizeof(*blkc.slot)) : NULL;
     if (blkc.slot == NULL) {
         dev_blk_free(blkc.data);
@@ -267,17 +264,17 @@ blkc_put(const void *owner)
 
 /* ---- gate ------------------------------------------------------------------------------------------------------------------------------------------------- */
 
-#define BLKC_READ_BLOCKS 6u
+#define BLKC_READ_BLOCKS 24u            /* eight reads of up to three blocks each: as many as a disk's workers have in the host (BLK_READ_MISS_MAX) */
 #define BLKC_AHEAD_BLOCKS 3u            /* BFS starts 2-4 more block reads behind a read that crosses a block or continues the file's last one, O_DIRECT or not */
-#define BLKC_CALL_BLOCKS (BLKC_READ_BLOCKS - BLKC_AHEAD_BLOCKS)     /* the most one host read call asks for */
-#define BLKC_WRITE_BLOCKS 12u
-#define BLKC_WRITE_CALL_BLOCKS 4u       /* the most one host write call carries */
-#define BLKC_WRITE_RESERVE 4u           /* blocks each of swap and non-swap writes can always use */
+#define BLKC_CALL_BLOCKS 8u             /* the most one host read call asks for */
+#define BLKC_WRITE_BLOCKS 24u
+#define BLKC_WRITE_RESERVE 8u           /* blocks each of swap and non-swap writes can always use */
 #define BLKC_AGE_NS 50000000ull
 #define BLKC_AGE_MS 50u
 #define BLKC_SLOW_CALLS 8u              /* calls that may have given their share back at once */
 #define BLKC_MAP_SHIFT 30u              /* BFS keeps two block maps per file, each covering 1 GiB; a call outside them loads one through a single buffer of the whole volume */
-#define BLKC_D0_MARGIN 64u              /* pages above the host's reserve below which no new call starts (it would sleep in Sony's vm_wait until far more are free) */
+/* Pages above the host's reserve below which no new call starts (it would sleep in Sony's vm_wait until far more are free): what a full budget takes, four a block. */
+#define BLKC_D0_MARGIN (4u * (BLKC_READ_BLOCKS + BLKC_WRITE_BLOCKS))
 #define BLKC_PASS_LIMIT 16u             /* urgent reads that may overtake one other waiter */
 
 static u32
@@ -323,6 +320,7 @@ static struct {
 
 #ifdef LKL_DEV_TEST
 int dev_blk_file_test_no_cap;           /* host tests of the scheduler's own concurrency */
+unsigned dev_blk_file_test_read_blocks, dev_blk_file_test_write_blocks;     /* host tests: the read and the write budget (0 = as shipped) */
 #endif
 
 static void
@@ -405,6 +403,10 @@ blkc_grant(u32 **wake, u32 max)
     if (blkc_pool_short())
         return 0;
 #ifdef LKL_DEV_TEST
+    if (dev_blk_file_test_read_blocks != 0)
+        rlimit = dev_blk_file_test_read_blocks;
+    if (dev_blk_file_test_write_blocks != 0)
+        wlimit = dev_blk_file_test_write_blocks;
     if (dev_blk_file_test_no_cap)
         rlimit = wlimit = 1u << 20;
 #endif
