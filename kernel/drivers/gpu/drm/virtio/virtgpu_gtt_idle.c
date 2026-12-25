@@ -1,0 +1,251 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Which of Linux's pages nobody uses (virtgpu_gtt_idle.h).  Each look at a sampled page is what mm/page_idle.c does for /sys/kernel/mm/page_idle: its accessed bits are
+ * cleared and kept as PG_young for reclaim, which so decides as if nobody had looked, and PG_idle is set; any use clears it.  A page that was freed, or whose place
+ * another one took, has no PG_idle.
+ */
+#include <linux/mm.h>
+#include <linux/mmu_notifier.h>
+#include <linux/mmzone.h>
+#include <linux/page_idle.h>
+#include <linux/pagemap.h>
+#include <linux/random.h>
+#include <linux/rmap.h>
+#include <linux/seqlock.h>
+#include <linux/swap.h>
+#include <linux/vmstat.h>
+#include <linux/workqueue.h>
+#include <asm/virtgpu_export.h>
+
+#include "virtgpu_gtt_idle.h"
+
+/* What a count found, by what counts as idle: untouched at 1 look, at 2 in a row. */
+struct vgtt_idle_count {
+	long anon[VGTT_IDLE_GAME];		/* idle program pages and tmpfs */
+	long file_used[VGTT_IDLE_GAME];		/* page cache in use */
+	long lru, stolen, back;			/* program pages on the lists; reclaimed and swapped in again since boot, at that moment */
+	long owed;				/* vgtt_idle_owed */
+};
+
+static struct {
+	u32 pfn[VGTT_IDLE_SLOTS];
+	u8 age[VGTT_IDLE_SLOTS];
+	bool was_idle[VGTT_IDLE_SLOTS];		/* a program page that was idle at the last count */
+	unsigned int next;			/* the batch whose turn it is */
+	seqlock_t lock;				/* count */
+	struct vgtt_idle_count count;
+	struct delayed_work work;
+} idle = { .lock = __SEQLOCK_UNLOCKED(idle.lock) };
+
+static bool idle_one(struct folio *folio, struct vm_area_struct *vma, unsigned long addr, void *arg)
+{
+	DEFINE_FOLIO_VMA_WALK(pvmw, folio, vma, addr, 0);
+	bool used = false;
+
+	while (page_vma_mapped_walk(&pvmw)) {
+		if (pvmw.pte)
+			used |= ptep_clear_young_notify(vma, pvmw.address, pvmw.pte);
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+		else
+			used |= pmdp_clear_young_notify(vma, pvmw.address, pvmw.pmd);
+#endif
+	}
+	if (used) {
+		folio_clear_idle(folio);
+		folio_set_young(folio);
+	}
+	return true;
+}
+
+/* False: somebody holds the page's lock, it could not be looked at. */
+static bool idle_clear_refs(struct folio *folio)
+{
+	struct rmap_walk_control rwc = { .rmap_one = idle_one, .anon_lock = folio_lock_anon_vma_read };
+	bool lock = !folio_test_anon(folio) || folio_test_ksm(folio);
+
+	if (!folio_mapped(folio) || !folio->mapping)
+		return true;
+	if (lock && !folio_trylock(folio))
+		return false;
+	rmap_walk(folio, &rwc);
+	if (lock)
+		folio_unlock(folio);
+	return true;
+}
+
+/* The program page or page cache at @pfn, with a reference. */
+static struct folio *idle_folio(unsigned long pfn)
+{
+	struct folio *folio;
+
+	if (!pfn_valid(pfn))
+		return NULL;
+	folio = page_folio(pfn_to_page(pfn));
+	if (!folio_test_lru(folio) || folio_test_unevictable(folio) || !folio_try_get(folio))
+		return NULL;
+	if (page_folio(pfn_to_page(pfn)) != folio || !folio_test_lru(folio)) {
+		folio_put(folio);
+		return NULL;
+	}
+	return folio;
+}
+
+static void idle_look(unsigned int first, unsigned int end)
+{
+	struct folio *last = NULL;
+	unsigned int i;
+
+	for (i = first; i < end; i++, cond_resched()) {
+		struct folio *folio = idle_folio(idle.pfn[i]);
+
+		if (!folio) {
+			idle.age[i] = 0;
+		} else if (folio == last) {		/* two samples in one large folio: it was marked a moment ago */
+			idle.age[i] = idle.age[i - 1];
+		} else if (idle_clear_refs(folio)) {
+			idle.age[i] = vgtt_idle_age(idle.age[i], folio_test_idle(folio));
+			idle.was_idle[i] &= idle.age[i] > 0;
+			folio_set_idle(folio);
+		}
+		last = folio;
+		if (folio)
+			folio_put(folio);
+	}
+}
+
+static long idle_lru_anon(void)
+{
+	return global_node_page_state(NR_ACTIVE_ANON) + global_node_page_state(NR_INACTIVE_ANON);
+}
+
+static long idle_events(enum vm_event_item item)
+{
+	unsigned long n = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		n += READ_ONCE(per_cpu(vm_event_states, cpu).event[item]);
+	return n;
+}
+
+/* The sample's idle program pages that are still there and its page cache in use, scaled to all memory.  The counters are read first: what goes meanwhile is subtracted, not granted twice. */
+static void idle_recount(void)
+{
+	unsigned long span = node_spanned_pages(numa_node_id());
+	struct vgtt_idle_count c = { .lru = idle_lru_anon(), .stolen = idle_events(PGSTEAL_ANON), .back = idle_events(PSWPIN) };
+	long gone = 0;				/* idle pages that are not there any more */
+	unsigned int i, a;
+
+	for (i = 0; i < VGTT_IDLE_SLOTS; i++) {
+		bool was = idle.was_idle[i];
+		struct folio *folio;
+		unsigned int age;
+
+		if (!pfn_valid(idle.pfn[i]))
+			continue;
+		folio = page_folio(pfn_to_page(idle.pfn[i]));
+		age = folio_test_idle(folio) ? idle.age[i] : 0;
+		idle.was_idle[i] = age && folio_test_swapbacked(folio);
+		gone += was && !idle.was_idle[i];
+		if (!folio_test_lru(folio) || folio_test_unevictable(folio))
+			continue;
+		for (a = 0; a < VGTT_IDLE_GAME; a++)
+			if (folio_test_swapbacked(folio))
+				c.anon[a] += age > a;
+			else				/* read again (active) or mapped, and lately */
+				c.file_used[a] += age <= a && (folio_mapped(folio) || folio_test_active(folio));
+	}
+	for (a = 0; a < VGTT_IDLE_GAME; a++) {
+		c.anon[a] = (u64)c.anon[a] * span / VGTT_IDLE_SLOTS;
+		c.file_used[a] = (u64)c.file_used[a] * span / VGTT_IDLE_SLOTS;
+	}
+	c.owed = vgtt_idle_owed(idle.count.owed, c.stolen - idle.count.stolen, (u64)gone * span / VGTT_IDLE_SLOTS, c.back - idle.count.back);
+	write_seqlock(&idle.lock);
+	idle.count = c;
+	write_sequnlock(&idle.lock);
+}
+
+static void idle_work(struct work_struct *work)
+{
+	unsigned int b = idle.next;
+
+	idle_look(b * VGTT_IDLE_SLOTS / VGTT_IDLE_BATCHES, (b + 1) * VGTT_IDLE_SLOTS / VGTT_IDLE_BATCHES);
+	idle.next = (b + 1) % VGTT_IDLE_BATCHES;
+	idle_recount();
+	queue_delayed_work(system_unbound_wq, &idle.work, VGTT_IDLE_TICK);
+}
+
+void vgtt_idle_start(void)
+{
+	const u64 start = node_start_pfn(numa_node_id()), span = node_spanned_pages(numa_node_id());
+	unsigned int i;
+
+	for (i = 0; i < VGTT_IDLE_SLOTS; i++) {
+		u64 at = i * span / VGTT_IDLE_SLOTS, end = (i + 1) * span / VGTT_IDLE_SLOTS;
+
+		idle.pfn[i] = start + at + (end > at ? get_random_u32_below(end - at) : 0);
+		idle.age[i] = 0;
+		idle.was_idle[i] = false;
+	}
+	idle_recount();
+	idle.count.owed = 0;
+	INIT_DELAYED_WORK(&idle.work, idle_work);
+	queue_delayed_work(system_unbound_wq, &idle.work, 0);
+}
+
+void vgtt_idle_stop(void)
+{
+	cancel_delayed_work_sync(&idle.work);
+}
+
+static struct zone *idle_zone(enum zone_type idx)
+{
+	return &NODE_DATA(numa_node_id())->node_zones[idx];
+}
+
+static long idle_spare_pages(long swap)
+{
+	struct zone *zone = idle_zone(ZONE_NORMAL);
+
+	return vgtt_spare_pages(zone_page_state(zone, NR_FREE_PAGES),
+				zone_page_state(zone, NR_ZONE_ACTIVE_FILE) + zone_page_state(zone, NR_ZONE_INACTIVE_FILE),
+				zone_page_state(zone, NR_ZONE_ACTIVE_ANON) + zone_page_state(zone, NR_ZONE_INACTIVE_ANON),
+				swap, low_wmark_pages(zone), VGTT_KERNEL_GROWTH >> PAGE_SHIFT);
+}
+
+long vgtt_normal_spare(void)
+{
+	return idle_spare_pages(max(get_nr_swap_pages(), 0L)) / (long)(SZ_2M >> PAGE_SHIFT);
+}
+
+u64 vgtt_idle(enum vgtt_class cls)
+{
+	struct zone *zone = idle_zone(ZONE_MOVABLE);
+	long swap = max(get_nr_swap_pages(), 0L), stolen, slab, low = 0;
+	unsigned int age = vgtt_idle_min_age(cls), seq;
+	struct vgtt_idle_count c;
+	struct vgtt_mem m = { };
+	struct zone *z;
+
+	do {
+		seq = read_seqbegin(&idle.lock);
+		c = idle.count;
+	} while (read_seqretry(&idle.lock, seq));
+
+	stolen = idle_events(PGSTEAL_ANON) - c.stolen;
+	m.file = vgtt_idle_cache(c.file_used[age - 1], global_node_page_state(NR_ACTIVE_FILE) + global_node_page_state(NR_INACTIVE_FILE));
+	m.anon = vgtt_idle_left(c.anon[age - 1], c.lru, idle_lru_anon(), stolen);
+	m.owed = c.owed + max(stolen - c.anon[0], 0L);
+	m.free = global_zone_page_state(NR_FREE_PAGES);
+	m.reserve = totalreserve_pages;
+	for_each_zone(z)
+		low += low_wmark_pages(z);
+	slab = global_node_page_state_pages(NR_SLAB_RECLAIMABLE_B) + global_node_page_state(NR_KERNEL_MISC_RECLAIMABLE);
+	m.slab = slab - min(slab / 2, low);		/* as si_mem_available: part of it is in use */
+	m.swap_ram = min_t(long, lkl_swap_free_in_ram(), swap);
+	m.swap_disk = swap - m.swap_ram;
+	m.movable = zone_page_state(zone, NR_FREE_PAGES) + zone_page_state(zone, NR_ZONE_ACTIVE_FILE) + zone_page_state(zone, NR_ZONE_INACTIVE_FILE) +
+		    zone_page_state(zone, NR_ZONE_ACTIVE_ANON) + zone_page_state(zone, NR_ZONE_INACTIVE_ANON) - high_wmark_pages(zone);
+	m.spare = idle_spare_pages(swap);
+	return vgtt_idle_pages(&m) << PAGE_SHIFT;
+}
