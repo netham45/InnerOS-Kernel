@@ -44,7 +44,7 @@ struct lkl_ext_user_page {
 #ifdef CONFIG_LKL_SMP
 	spinlock_t *ptl;
 	pte_t *ptep;	/* NULL when ptl protects a PMD leaf. */
-	bool cached;	/* The cache owns the page reference. */
+	bool cached;	/* no page reference: the PTE keeps the page while its lock is held */
 #endif
 };
 
@@ -253,7 +253,8 @@ static void lkl_ext_user_unlock_ptl(struct lkl_ext_user_page *mapped)
 
 /* Called with mmap_lock read-held. On success, leave PTL held through the
  * access. A zero generation means a freshly resolved PFN window, not a
- * cache hit. Recheck the PFN and permissions even with a matching stamp. */
+ * cache hit. Recheck the PFN and permissions even with a matching stamp; a
+ * cache hit writes only to a dirty PTE, so the page needs no accounting. */
 static bool lkl_ext_user_revalidate(struct mm_struct *mm, unsigned long address,
 				    bool write, unsigned long pfn, u64 generation,
 				    struct lkl_ext_user_page *mapped)
@@ -275,7 +276,7 @@ static bool lkl_ext_user_revalidate(struct mm_struct *mm, unsigned long address,
 		valid = generation && pmd_trans_huge(entry) &&
 			(pmd_val(entry) & _PAGE_PRESENT) &&
 			!(pmd_val(entry) & _PAGE_PMD_INVALID) &&
-			pmd_read(entry) && (!write || pmd_write(entry)) &&
+			pmd_read(entry) && (!write || (pmd_write(entry) && pmd_dirty(entry))) &&
 			pmd_pfn(entry) + ((address & ~PMD_MASK) >> PAGE_SHIFT) == pfn &&
 			lkl_ext_user_uaccess_generation(mm) == generation;
 		lkl_ext_user_walk_unlock(mapped, NULL, ptl, valid);
@@ -288,7 +289,7 @@ static bool lkl_ext_user_revalidate(struct mm_struct *mm, unsigned long address,
 	if (!ptep)
 		return false;
 	pte = ptep_get(ptep);
-	valid = pte_present(pte) && pte_read(pte) && (!write || pte_write(pte)) &&
+	valid = pte_present(pte) && pte_read(pte) && (!write || (pte_write(pte) && (!generation || pte_dirty(pte)))) &&
 		pte_pfn(pte) == pfn &&
 		(!generation || lkl_ext_user_uaccess_generation(mm) == generation);
 	lkl_ext_user_walk_unlock(mapped, ptep, ptl, valid);
@@ -800,22 +801,14 @@ unlock_mmap:
 }
 
 #ifdef CONFIG_LKL_SMP
-/* The reference is task-owned across sleeps. Entry/exit resets bound the
- * cache lifetime while the mm generation invalidates an obsolete mapping. */
+/*
+ * The cache holds no reference on its page: a hit is checked against the PTE and used under its lock, which keeps the page. A thread that sleeps in a
+ * system call has touched some page last; with a reference on it that page could be neither moved nor swapped out, and with a thousand such threads a
+ * GPU buffer found no 2 MiB without one.
+ */
 void lkl_ext_user_uaccess_reset(void)
 {
-	struct lkl_uaccess_cache *cache = &current->thread.ext_user_uaccess_cache;
-	struct page *page = cache->page;
-	bool dirty = cache->dirty;
-
-	if (!page)
-		return;
-	memset(cache, 0, sizeof(*cache));
-	if (dirty)
-		set_page_dirty_lock(page);
-	else
-		mark_page_accessed(page);
-	put_page(page);
+	current->thread.ext_user_uaccess_cache.page = NULL;
 }
 
 static void *lkl_ext_user_cached_address(struct mm_struct *mm,
@@ -843,7 +836,9 @@ static void *lkl_ext_user_cached_address(struct mm_struct *mm,
 		    lkl_ext_user_revalidate(mm, address, write,
 					     page_to_pfn(cache->page), generation,
 					     mapped)) {
-			cache->dirty |= write;
+			/* the scan for idle pages cleared it; in place, as in lkl_ext_user_map_lockless */
+			if (mapped->ptep && !pte_young(ptep_get(mapped->ptep)))
+				WRITE_ONCE(*mapped->ptep, pte_mkyoung(ptep_get(mapped->ptep)));
 			mapped->mm = mm;
 			mapped->page = cache->page;
 			mapped->address = kmap_local_page(cache->page);
@@ -867,13 +862,11 @@ static void *lkl_ext_user_cached_address(struct mm_struct *mm,
 		return (char *)mapped->address + offset_in_page(address);
 	generation = lkl_ext_user_uaccess_generation(mm);
 	cache->mm_id = lkl_ext_user_mm_identity_cpu_held(mm);
-	mapped->cached = true;
 	cache->mm = mm;
 	cache->page = mapped->page;
 	cache->base = address & PAGE_MASK;
 	cache->generation = generation;
 	cache->writable = write;
-	cache->dirty = write;
 	return (char *)mapped->address + offset_in_page(address);
 }
 #else

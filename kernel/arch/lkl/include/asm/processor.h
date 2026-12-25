@@ -184,12 +184,11 @@ struct thread_struct {
 	u64 host_priority_generation;
 	struct lkl_uaccess_cache {
 		struct mm_struct *mm;
-		struct page *page;
+		struct page *page;	/* not held: only good after a check of the PTE (ext_user/uaccess.c) */
 		u64 mm_id;
 		unsigned long base;
 		u64 generation;
 		bool writable;
-		bool dirty;
 	} ext_user_uaccess_cache;
 #endif
 	bool lifecycle_pending;
