@@ -279,6 +279,7 @@ u64 dev_virtio_pf_job(const struct dev_vreq *req, u64 *vq_key, u64 *metadata_win
 #define VGPU_EVENT_LKL_BACKING       (1u << 9) /* config lkl_backing_wanted_res names a resource an in-stream transfer needs CPU backing for */
 #define VGPU_EVENT_LKL_PROOFS        (1u << 10) /* VGPU_CMD_LKL_PROOFS has ids to report */
 #define GPU_CFG_POOL_WANTED          32u       /* config offsets: le32 lkl_pool_chunks_wanted, le32 lkl_backing_wanted_res */
+#define GPU_CFG_DISPLAY_PERIOD       40u       /* le32 lkl_display_period_ns: the display's refresh period, 0 = unknown */
 #define GPU_CFG_BACKING_WANTED       36u
 #define GPU_POOL_CHUNK               (64ull << 20)
 #define GPU_POOL_MAX                 512u      /* chunks: 32 GiB of guest RAM */
@@ -995,6 +996,7 @@ struct gpu_sc_view { u32 src_w, src_h, stride, off, fmt; struct vgpu_rect r; };
 struct gpu_scanout {
     struct gpu_dev *g;
     u32 cfg_w, cfg_h, pace_ms;      /* the advertised mode (num_scanouts == 1 iff cfg_w != 0) and the test presenter's frame interval */
+    u32 cfg_mhz;                    /* the display's refresh rate in mHz as the presenter reports it, 0 = unknown (60 Hz) */
     u32 crc_on;                     /* LKL_GPU_F_SCANOUT_CRC: crc the presented frames */
     int connected;                  /* DISPLAY_INFO enabled */
     char monitor[32];               /* the real display's EDID identity "PPP:XXXX:name" (dev_gpu_edid.inc), "" = unknown; set by the presenter before it connects */
@@ -1130,7 +1132,7 @@ struct gpu_hold {
 
 struct gpu_dev {
     struct dev_vdev dev;            /* first member: dev_virtio's release frees the container */
-    u8 config[40] __attribute__((aligned(8)));   /* virtio_gpu_config (16), private ABI v1 at 16, phase sequence at 20, vblank ns at 24, lkl_pool_chunks_wanted at 32, lkl_backing_wanted_res at 36 */
+    u8 config[48] __attribute__((aligned(8)));   /* virtio_gpu_config (16), private ABI v1 at 16, phase sequence at 20, vblank ns at 24, lkl_pool_chunks_wanted at 32, lkl_backing_wanted_res at 36, lkl_display_period_ns at 40 */
     struct lkl_gpu_cfg cfg;         /* validated copy: max_contexts, region_bytes and io_timeout_ms filled in */
     void *lock;                     /* lkl_host_hlock: inbox, free list, event queue and the flags below; every section is a few instructions */
     u32 kick, done;                 /* bumped (then lkl_host_wake) for every change the worker must look at / when the open request finished */
@@ -1363,6 +1365,7 @@ void gpu_sc_img_lost(struct gpu_dev *g, u64 handle);                 /* zero-cop
 void gpu_sc_frame_done(struct gpu_dev *g);                          /* the frame callback of the newest committed frame */
 void gpu_sc_buf_release(struct gpu_dev *g, u32 idx);                /* the compositor no longer reads buffer idx */
 void gpu_sc_connection(struct gpu_dev *g, int connected, u32 w, u32 h);   /* the outer display appeared / disappeared; raises the DISPLAY event */
+void gpu_sc_refresh(struct gpu_dev *g, u32 mhz);   /* the outer display's refresh rate; a change raises the DISPLAY event */
 /* per-frame tracking (dev_gpu.c): one record per guest flush fence, lossless, carried through every core stage; the stall watchdog is lkl_gpu_frame_watch() */
 int  lkl_gpu_frame_watch(u64 now_ns);                               /* the lease sampler's host thread calls it every tick; nonzero: a stall sits in the guest-side stage (print the guest CPU state) */
 void gpu_ft_recv(struct gpu_dev *g, const struct gpu_job *j);

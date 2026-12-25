@@ -1,7 +1,7 @@
 /* The console's system libraries for the test bed: enough of them that the PS5 build of the compositor, with gpud inside it, runs as a
  * FreeBSD process. The compositor and gpud are the shipped sources; only what Sony's libraries answer is written here.
  *
- *   VideoOut      one display of $BED_DISPLAY (WIDTHxHEIGHT), 60 Hz, one flip in flight. It keeps the SDK's rules that matter: a set is
+ *   VideoOut      one display of $BED_DISPLAY (WIDTHxHEIGHT), 59.94 Hz and 119.88 Hz when asked, one flip in flight. It keeps the SDK's rules that matter: a set is
  *                 registered once with at least two buffers, a flip names a registered buffer, a buffer on screen can't be unregistered.
  *                 What it shows is read from the buffer that is on screen: a connection to $BED_SCREEN gets that picture, every fourth pixel
  *                 both ways, as "WIDTH HEIGHT FLIPS\n" and RGB bytes.
@@ -164,6 +164,8 @@ static struct {
     pthread_cond_t flipped;
     bool open, started;
     unsigned width, height;
+    long period_ns;
+    uint64_t vblanks;
     void *slot[SLOTS];
     int set_of[SLOTS];
     bool set[SETS];
@@ -173,7 +175,7 @@ static struct {
     unsigned events;                            /* completed flips not taken yet */
     uint64_t flips;
     unsigned shots;                             /* pictures being read: their buffer stays registered and mapped */
-} vo = {.lock = PTHREAD_MUTEX_INITIALIZER, .flipped = PTHREAD_COND_INITIALIZER, .pending = -1, .shown = -1};
+} vo = {.lock = PTHREAD_MUTEX_INITIALIZER, .flipped = PTHREAD_COND_INITIALIZER, .pending = -1, .shown = -1, .period_ns = 16683350};
 
 static void *vblank_main(void *unused)
 {
@@ -182,7 +184,9 @@ static void *vblank_main(void *unused)
     struct timespec next;
     clock_gettime(CLOCK_MONOTONIC, &next);
     for (;;) {
-        next.tv_nsec += 16666667;
+        pthread_mutex_lock(&vo.lock);
+        next.tv_nsec += vo.period_ns;
+        pthread_mutex_unlock(&vo.lock);
         if (next.tv_nsec >= 1000000000) { next.tv_nsec -= 1000000000; next.tv_sec++; }
         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
         pthread_mutex_lock(&vo.lock);
@@ -192,8 +196,9 @@ static void *vblank_main(void *unused)
             vo.pending = -1;
             vo.flips++;
             vo.events++;
-            pthread_cond_broadcast(&vo.flipped);
         }
+        vo.vblanks++;
+        pthread_cond_broadcast(&vo.flipped);
         pthread_mutex_unlock(&vo.lock);
     }
     return NULL;
@@ -282,7 +287,37 @@ int sceVideoOutGetResolutionStatus(int handle, struct ps5_video_resolution_statu
 {
     (void)handle;
     *status = (struct ps5_video_resolution_status){.full_width = vo.width, .full_height = vo.height, .pane_width = vo.width, .pane_height = vo.height,
-                                                   .refresh_rate = 3};
+                                                   .refresh_rate = vo.period_ns < 10000000 ? 13 : 3};
+    return 0;
+}
+int sceVideoOutGetOutputStatus(int handle, struct ps5_video_output_status *status)
+{
+    (void)handle;
+    *status = (struct ps5_video_output_status){.resolution = vo.height >= 2160 ? PS5_OUTPUT_2160P : 1, .dynamic_range = 1,
+                                               .refresh_rate = vo.period_ns < 10000000 ? 13 : 3};
+    return 0;
+}
+int sceVideoOutIsOutputSupported(int handle, uint64_t mode, const void *options, void *reserved, uint64_t reserved1)
+{
+    (void)handle;
+    if (options || reserved || reserved1) return VO_ERROR;
+    return mode == PS5_OUTPUT_MODE_DEFAULT || mode == PS5_OUTPUT_MODE_119_88 ? 1 : (int)0x8029001e;
+}
+int sceVideoOutConfigureOutput(int handle, uint64_t mode, const void *options, void *reserved, uint64_t reserved1)
+{
+    const int rc = sceVideoOutIsOutputSupported(handle, mode, options, reserved, reserved1);
+    if (rc != 1) return rc;
+    pthread_mutex_lock(&vo.lock);
+    vo.period_ns = mode == PS5_OUTPUT_MODE_119_88 ? 8341675 : 16683350;
+    pthread_mutex_unlock(&vo.lock);
+    return 0;
+}
+int sceVideoOutWaitVblank(int handle)
+{
+    (void)handle;
+    pthread_mutex_lock(&vo.lock);
+    for (const uint64_t now = vo.vblanks; vo.vblanks == now;) pthread_cond_wait(&vo.flipped, &vo.lock);
+    pthread_mutex_unlock(&vo.lock);
     return 0;
 }
 int sceVideoOutAddFlipEvent(struct kevent *queue, int handle, void *data) { (void)queue; (void)handle; (void)data; return 0; }
