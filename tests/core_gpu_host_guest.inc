@@ -193,12 +193,14 @@ static void srv_guest_hide(struct srv_conn *c)
     pthread_mutex_unlock(&S.mu);
 }
 
-/* GUEST_BLOB (6) or PAGES (7) of one id: 0 = unmapped, 1 = not yet, 2 = refused. */
+/* GUEST_BLOB (6), PAGES (7) or LOST (8) of one id: 0 = unmapped, 1 = not yet, 2 = refused. */
 static u32 srv_guest_pages_locked(u32 kind, u32 id)
 {
     u32 k;
 
-    if (kind == 7) {                             /* PAGES: a texture's pages, after its OWNER */
+    if (kind == 8 && srv_virgl_find_locked(id) != NULL)
+        return 1;                                /* LOST: some connection still has a reference */
+    if (kind >= 7) {                             /* PAGES: a texture's pages, after its OWNER */
         if (G.held_id != 0 && G.pages_hold != G.held_id) {
             G.mapped -= G.held_bytes;
             G.held_id = 0;
@@ -229,8 +231,8 @@ static int srv_guest_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
     u32 r[4] = { 0, 0, 0, 0 }, st = 0;
     int last = 0;
 
-    if (cmd == 0x120 || cmd == 0x121 || cmd == 0x124 || cmd == 0x125 || cmd == 0x127 || (cmd == 0x110 && n == 4 && (p[0] == 6 || p[0] == 7)) ||
-        (cmd == 0x129 && n >= 5 && (p[2] == 6 || p[2] == 7)))
+    if (cmd == 0x120 || cmd == 0x121 || cmd == 0x124 || cmd == 0x125 || cmd == 0x127 || (cmd == 0x110 && n == 4 && p[0] >= 6 && p[0] <= 8) ||
+        (cmd == 0x129 && n >= 5 && p[2] >= 6 && p[2] <= 8))
         srv_guest_hide(c);
 
     switch (cmd) {
@@ -402,11 +404,13 @@ static int srv_guest_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
         pthread_mutex_unlock(&S.mu);
         srv_reply(c, cmd, r, 3);
         return 1;
-    case 0x110: {                                /* RESOURCE_RETIRE kinds GUEST_BLOB (6) and PAGES (7), any connection: every page of that Venus guest-page blob unmapped? */
+    case 0x110: {                                /* RESOURCE_RETIRE kinds GUEST_BLOB (6), PAGES (7) and LOST (8), any connection: every page of that Venus guest-page blob / texture unmapped? */
         u32 rep[5];
 
-        if (n != 4 || (p[0] != 6 && p[0] != 7))
+        if (n != 4 || p[0] < 6 || p[0] > 8)
             return -1;                           /* the other kinds: the connection's renderer (core_gpu_host_virgl_server.inc) */
+        if (p[0] == 8 && !__atomic_load_n(&S.retire_lost, __ATOMIC_RELAXED))
+            return 0;
         memcpy(rep + 1, p, 4 * sizeof(*p));
         pthread_mutex_lock(&S.mu);
         rep[0] = srv_guest_pages_locked(p[0], p[1]);
@@ -414,12 +418,12 @@ static int srv_guest_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
         srv_reply(c, cmd, rep, 5);
         return 1;
     }
-    case 0x129: {                                /* RETIRE_LIST of those two kinds */
+    case 0x129: {                                /* RETIRE_LIST of those kinds */
         u32 rep[6] = { 0 };
 
-        if (n < 5 || (p[2] != 6 && p[2] != 7))
+        if (n < 5 || p[2] < 6 || p[2] > 8)
             return -1;
-        if (!__atomic_load_n(&S.retire_lists, __ATOMIC_RELAXED) || p[0] == 0 || p[0] > 64 || n != 3 + 3 * p[0])
+        if (!__atomic_load_n(&S.retire_lists, __ATOMIC_RELAXED) || (p[2] == 8 && !__atomic_load_n(&S.retire_lost, __ATOMIC_RELAXED)) || p[0] == 0 || p[0] > 64 || n != 3 + 3 * p[0])
             return 0;
         rep[0] = p[0];
         rep[1] = p[1];

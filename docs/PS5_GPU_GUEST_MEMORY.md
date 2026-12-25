@@ -79,7 +79,8 @@ Runs are `[offset lo, offset hi, length]` in chunks of `VT_RUNS_CHUNK` (128), an
 | `0x128 CONTEXT_CLOSING` (the Venus context's connection) | - | none |
 | RESOURCE_RETIRE `[6 GUEST_BLOB, srv_id, nonce]` | - | the retire answer; DONE = every page of that blob unmapped |
 | RESOURCE_RETIRE `[7 PAGES, resource id, nonce]`, after the id's OWNER was DONE | - | the retire answer; DONE = every page of that 3D resource's storage unmapped |
-| `0x129 RETIRE_LIST` `[n, frame, 6 or 7, (id, number, 0) * n]`, n up to 64, when `GET_PARAM(0x10A8)` = `[1, 64]` | - | n, frame, done bits lo/hi, refused bits lo/hi: the two questions above for n ids at once |
+| RESOURCE_RETIRE `[8 LOST, resource id, nonce]`, when `GET_PARAM(0x10A9)` = `[1, 1]`; the connection that created the 3D resource is gone without an OWNER proof | - | the retire answer; DONE = its last reference is gone and no page of its storage or its backing is mapped |
+| `0x129 RETIRE_LIST` `[n, frame, 6, 7 or 8, (id, number, 0) * n]`, n up to 64, when `GET_PARAM(0x10A8)` = `[1, 64]` | - | n, frame, done bits lo/hi, refused bits lo/hi: the questions above for n ids at once |
 | RESOURCE_IMPORT `[srv_id, size lo, size hi, 1]`, no fd | - | the server's guest-page resource imported into another virgl context |
 
 The server checks with `LKL_CTL_RAM` `LKL_RAM_MAP_ROOM` (bytes in `donated`, answer in `taken`) that the page-table pool of its title has a page for every 2 MiB before it maps guest pages; no room = ENOMEM for that create.

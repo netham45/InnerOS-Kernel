@@ -537,6 +537,16 @@ retire_ctx_quiet(struct gpu_ctx *c)
 }
 
 static void retire_release_parked(struct gpu_dev *g, struct gpu_job *j);
+
+/* What j waits for on the anchor can be proved without it: LOST, by id, on the server-global connection.  Not a scanout alias: nothing says the display is done with it. */
+static int
+retire_lost_ok(const struct gpu_dev *g, const struct gpu_job *j)
+{
+    const struct gpu_res *r = j->ret_res;
+
+    return g->retire_lost && r != NULL && r->kind != GRK_BLOB && !r->virgl_blob && r->alias_gen == 0;
+}
+
 static int retire_snapshot_job(const struct gpu_job *q);
 static void rlist_io(struct gpu_dev *g, struct gpu_ctx *c, int e);
 
@@ -555,7 +565,7 @@ rlist_lost(struct gpu_dev *g, struct gpu_ctx *c)
         struct gpu_job *j = d->e[i].job;
 
         --j->ret_ops;
-        if (c == NULL || j->ret_kind == VT_RET_REF)
+        if (c != NULL ? j->ret_kind == VT_RET_REF : !retire_lost_ok(g, j))
             RETIRE_HOLD(j, 1, "renderer stream lost");
         if (j->ret_guest && c != NULL)
             retire_release_parked(g, j);
@@ -577,7 +587,7 @@ retire_connection_lost(struct gpu_dev *g, struct gpu_ctx *c)
         --j->ret_ops;
         /* A lost importer is NOT an unmap or a ref-drop proof. Only the
          * last-owner result can now certify all the refs really went. */
-        if (lane->kind != VT_RET_REF || j->ret_kind == VT_RET_REF)
+        if ((lane->kind != VT_RET_REF || j->ret_kind == VT_RET_REF) && (c != NULL || !retire_lost_ok(g, j)))
             RETIRE_HOLD(j, 1, "renderer stream lost");
         if (j->ret_guest && c != NULL)
             retire_release_parked(g, j);
@@ -1070,7 +1080,14 @@ retire_finish(struct gpu_dev *g, struct gpu_job *j)
         job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
 }
 
-/* retire_advance wants j's GUEST_BLOB or PAGES asked. */
+/* The proof of j's pages that any connection can ask for. */
+static u32
+retire_pages_kind(const struct gpu_job *j)
+{
+    return j->ret_lost ? VT_RET_LOST : j->ret_dropped ? VT_RET_PAGES : VT_RET_GUEST_BLOB;
+}
+
+/* retire_advance wants j's GUEST_BLOB, PAGES or LOST asked. */
 static void
 retire_want_pages(struct gpu_dev *g, struct gpu_job *j, u32 *budget)
 {
@@ -1082,7 +1099,7 @@ retire_want_pages(struct gpu_dev *g, struct gpu_job *j, u32 *budget)
     j->ret_ask = 1;
 }
 
-/* One GUEST_BLOB or PAGES poll of n jobs of one kind on the server-global connection (the server answers at once).  A wire error closes that connection; the next tick asks again on a new one. */
+/* One GUEST_BLOB, PAGES or LOST poll of n jobs of one kind on the server-global connection (the server answers at once).  A wire error closes that connection; the next tick asks again on a new one. */
 static void
 retire_pages_poll(struct gpu_dev *g, struct gpu_job *const *js, u32 n, u32 kind)
 {
@@ -1094,12 +1111,12 @@ retire_pages_poll(struct gpu_dev *g, struct gpu_job *const *js, u32 n, u32 kind)
         u32 ids[VT_RETIRE_LIST_MAX];
 
         for (u32 i = 0; i < n; i++)
-            ids[i] = kind == VT_RET_PAGES ? js[i]->ret_res->id : js[i]->ret_res->srv_id;
+            ids[i] = kind == VT_RET_GUEST_BLOB ? js[i]->ret_res->srv_id : js[i]->ret_res->id;
         e = vt_pages_list(g, &g->mem_conn, kind, (u32)++g->retire_nonce, ids, n, &done, &refused);
     } else if (e == 0) {
         u32 st = VT_PROOF_PENDING;
 
-        e = vt_pages_proof(g, &g->mem_conn, kind, kind == VT_RET_PAGES ? js[0]->ret_res->id : js[0]->ret_res->srv_id, ++g->retire_nonce, &st);
+        e = vt_pages_proof(g, &g->mem_conn, kind, kind == VT_RET_GUEST_BLOB ? js[0]->ret_res->srv_id : js[0]->ret_res->id, ++g->retire_nonce, &st);
         done = st == VT_PROOF_DONE;
         refused = st == VT_PROOF_REFUSED;
     }
@@ -1130,7 +1147,7 @@ retire_pages_poll(struct gpu_dev *g, struct gpu_job *const *js, u32 n, u32 kind)
         retire_wake_before(g, now);
 }
 
-/* The GUEST_BLOB and PAGES polls retire_advance asked for, outside its walk (each waits for the server, so it may give the device away: a job asked for stays on the list, only its answer ends it). */
+/* The GUEST_BLOB, PAGES and LOST polls retire_advance asked for, outside its walk (each waits for the server, so it may give the device away: a job asked for stays on the list, only its answer ends it). */
 static void
 retire_proofs_ask(struct gpu_dev *g)
 {
@@ -1143,12 +1160,12 @@ retire_proofs_ask(struct gpu_dev *g)
         u32 n = 0;
 
         for (struct gpu_job *j = g->retire_head; j != NULL && n < most; j = j->ret_next)
-            if (j->ret_ask && !j->ret_done && (n == 0 || j->ret_dropped == js[0]->ret_dropped))
+            if (j->ret_ask && !j->ret_done && (n == 0 || retire_pages_kind(j) == retire_pages_kind(js[0])))
                 js[n++] = j;
         if (n == 0)
             return;
         gpu_hold_begin(g, &h, &g->mem_conn, NULL, NULL);
-        retire_pages_poll(g, js, n, js[0]->ret_dropped ? VT_RET_PAGES : VT_RET_GUEST_BLOB);
+        retire_pages_poll(g, js, n, retire_pages_kind(js[0]));
         gpu_hold_end(g, &h);
     }
 }
@@ -1245,6 +1262,11 @@ retire_advance(struct gpu_dev *g, struct gpu_job *j, u64 now, u32 *budget)
         if (r->alias_gen != 0) {
             RETIRE_HOLD(j, 7, "scanout alias lost its owner stream");
             return;                              /* export count does not prove presenter sample-done */
+        }
+        if (retire_lost_ok(g, j) && (r->gents != NULL || r->inplace)) {
+            j->ret_lost = 1;                     /* its contexts were lost with it (virgl_anchor_drop): the server drops every reference by itself */
+            retire_want_pages(g, j, budget);
+            return;
         }
         if (r->gents != NULL) {
             RETIRE_HOLD(j, 9, "guest-page storage lost its owner stream");
@@ -1451,8 +1473,8 @@ retire_tick(struct gpu_dev *g)
             dev_free(j);
             continue;
         }
-        if (j->ret_guest && !j->ret_failed && !j->ret_done && j->ret_ops == 0 && now < j->ret_retry_at) {
-            retire_wake_before(g, j->ret_retry_at);   /* its next GUEST_BLOB poll is not due */
+        if ((j->ret_guest || j->ret_lost) && !j->ret_failed && !j->ret_done && j->ret_ops == 0 && now < j->ret_retry_at) {
+            retire_wake_before(g, j->ret_retry_at);   /* its next GUEST_BLOB, PAGES or LOST poll is not due */
             at = &j->ret_next;
             continue;
         }

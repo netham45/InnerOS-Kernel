@@ -96,6 +96,7 @@ static struct {
     struct { int conn; u32 id, handle; } scanout_alias[32];
     int retire_missing, retire_hold_kind, retire_hold_conn, retire_fault;
     int retire_lists;                            /* GET_PARAM(0x10A8) answers [1, 64] and RETIRE_LIST (0x129) works; 0 = a server that knows neither */
+    int retire_lost;                             /* GET_PARAM(0x10A9) answers [1, 1] and the kind LOST (8) works */
     u32 list_stuck;                              /* the RETIRE_LIST entry of this resource id stays pending */
     int gpu_hold;                                /* conn id + 1: that stream's renderer retires nothing by itself (srv_gpu_retire_upto); 0 = it keeps up */
     int proof_jitter;                            /* percent of proof polls (REF / BACKING / OWNER) answered PENDING although the renderer has retired the work: a slow renderer */
@@ -476,6 +477,9 @@ static void *srv_conn_main(void *arg)
                     } else if (p[0] == 0x10A8 && __atomic_load_n(&S.retire_lists, __ATOMIC_RELAXED)) {
                         r[0] = 1;
                         r[1] = VT_RETIRE_LIST_MAX;
+                    } else if (p[0] == 0x10A9 && __atomic_load_n(&S.retire_lost, __ATOMIC_RELAXED)) {
+                        r[0] = 1;
+                        r[1] = 1;
                     } else {
                         r[0] = p[0] == 1 && __atomic_load_n(&S.timelines, __ATOMIC_RELAXED) != 0;
                         r[1] = r[0] ? __atomic_load_n(&S.timelines, __ATOMIC_RELAXED) : 0;

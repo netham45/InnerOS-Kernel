@@ -37,6 +37,7 @@ static void srv_reset(void)
     __atomic_store_n(&S.scanout_live, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.retire_missing, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.retire_lists, g_srv_lists, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.retire_lost, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.list_stuck, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.retire_hold_kind, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.retire_hold_conn, -1, __ATOMIC_SEQ_CST);

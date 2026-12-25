@@ -1332,10 +1332,11 @@ vt_probe_retirement(struct gpu_dev *g, struct vt_conn *c)
     return e == GB_ECANCELED ? e : GB_EPROTO;
 }
 
-int
-vt_probe_retire_list(struct gpu_dev *g, struct vt_conn *c, int *ok)
+/* An optional ability of the server: *ok = GET_PARAM(param) answers [1, at least `least`]. */
+static int
+vt_probe_optional(struct gpu_dev *g, struct vt_conn *c, u32 param, u32 least, int *ok)
 {
-    u32 param = VT_PARAM_RETIRE_LIST, words = 0, r[2];
+    u32 words = 0, r[2];
     int e = vt_send_cmd(g, c, VT_CMD_GET_PARAM, &param, 1);
 
     *ok = 0;
@@ -1346,8 +1347,20 @@ vt_probe_retire_list(struct gpu_dev *g, struct vt_conn *c, int *ok)
     if (e == 0)
         e = vt_recv(g, c, r, sizeof(r));
     if (e == 0)
-        *ok = r[0] == 1 && r[1] >= VT_RETIRE_LIST_MAX;
+        *ok = r[0] == 1 && r[1] >= least;
     return e;
+}
+
+int
+vt_probe_retire_list(struct gpu_dev *g, struct vt_conn *c, int *ok)
+{
+    return vt_probe_optional(g, c, VT_PARAM_RETIRE_LIST, VT_RETIRE_LIST_MAX, ok);
+}
+
+int
+vt_probe_retire_lost(struct gpu_dev *g, struct vt_conn *c, int *ok)
+{
+    return vt_probe_optional(g, c, VT_PARAM_RETIRE_LOST, 1, ok);
 }
 
 int

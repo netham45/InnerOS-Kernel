@@ -409,16 +409,19 @@ enum { RET_ABANDON_NONE = 0, RET_ABANDON_QUARANTINED, RET_ABANDON_OWNER_LOST, RE
  * [proof, kind, id, nonce_lo, nonce_hi]. PENDING is not an acknowledgment. */
 #define VT_PARAM_RETIRE_PROOF 0x10A5u
 #define VT_CMD_RESOURCE_RETIRE 0x110u
-enum { VT_RET_REF = 1, VT_RET_BACKING, VT_RET_OWNER, VT_RET_CLOSE, VT_RET_DUMB, VT_RET_GUEST_BLOB, VT_RET_PAGES };   /* GUEST_BLOB [6, server blob id], PAGES [7, resource id, after its OWNER]: any
+enum { VT_RET_REF = 1, VT_RET_BACKING, VT_RET_OWNER, VT_RET_CLOSE, VT_RET_DUMB, VT_RET_GUEST_BLOB, VT_RET_PAGES, VT_RET_LOST };   /* GUEST_BLOB [6, server blob id], PAGES [7, resource id, after its OWNER]: any
                                                                                                                       * connection, answered at once; DONE = every page of that Venus guest-page blob / texture unmapped */
 enum { VT_PROOF_DONE = 0, VT_PROOF_PENDING, VT_PROOF_REFUSED };
 /* Optional (GET_PARAM(0x10A8) = [1, 64]; without it every proof is a RESOURCE_RETIRE of its own, one at a time per connection): up to 64 proofs of one kind in one exchange,
  * RETIRE_LIST [n, frame, kind, (id, number, after) * n] -> [n, frame, done lo/hi, refused lo/hi], bit i for entry i, neither = pending.  REF and OWNER: the connection's stream; frames count from 1, a number
  * names one proof, rises and is never used again on the connection, and the proof waits for the work the stream had started when frame `after` arrived (the next frame when the proof was first wanted: one
- * that found no room in the lists since does not wait for the work started meanwhile).  GUEST_BLOB and PAGES: any connection, nothing is remembered between two frames, `after` is 0. */
+ * that found no room in the lists since does not wait for the work started meanwhile).  GUEST_BLOB, PAGES and LOST: any connection, nothing is remembered between two frames, `after` is 0. */
 #define VT_PARAM_RETIRE_LIST 0x10A8u
 #define VT_CMD_RETIRE_LIST 0x129u
 #define VT_RETIRE_LIST_MAX 64u
+/* Optional (GET_PARAM(0x10A9) = [1, 1]): the kind LOST [8, resource id], as PAGES, also in a RETIRE_LIST, but for a 3D resource whose creating connection is gone without an OWNER: DONE = its last
+ * reference is gone, and no page of its storage or of its backing is mapped.  Without it such storage never comes back. */
+#define VT_PARAM_RETIRE_LOST 0x10A9u
 #define VT_RUNS_RETAINED 4095u      /* failed attach may still own a native RAMMAP alias */
 #define VT_BLOB_TYPE_HOST3D       2u
 /* Guest memory (docs/PS5_GPU_GUEST_MEMORY.md).  Runs on the wire are three words [offset lo, offset hi, length] (gpu_guest_runs), at most VT_RUNS_CHUNK per request, chunks in index order.
@@ -596,7 +599,7 @@ int  vt_pool_take(struct gpu_dev *g, struct vt_conn *c, u32 index, u32 *status);
 int  vt_pool_subscribe(struct gpu_dev *g, struct vt_conn *c, u32 *wanted);   /* sends POOL_SUBSCRIBE and reads the first answer */
 int  vt_pool_read(struct gpu_dev *g, struct vt_conn *c, u32 *wanted);       /* the subscription is readable: every complete change message, *wanted = the newest (unchanged when none was complete) */
 int  vt_guest_pages_release(struct gpu_dev *g, struct vt_conn *c, u32 *status, u64 *bytes);
-int  vt_pages_proof(struct gpu_dev *g, struct vt_conn *c, u32 kind, u32 id, u64 nonce, u32 *status);   /* VT_RET_GUEST_BLOB or VT_RET_PAGES */
+int  vt_pages_proof(struct gpu_dev *g, struct vt_conn *c, u32 kind, u32 id, u64 nonce, u32 *status);   /* VT_RET_GUEST_BLOB, VT_RET_PAGES or VT_RET_LOST */
 int  vt_context_closing(struct gpu_dev *g, struct vt_conn *c);
 struct vt_virgl_layout {
     u32 status, bytes, row_bytes, rows, stride, layer_stride;
@@ -621,6 +624,7 @@ int  vt_fixed_start(struct gpu_dev *g, struct vt_conn *c, u32 op, const u32 *arg
 int  vt_probe_retirement(struct gpu_dev *g, struct vt_conn *c);
 struct gpu_retire_list;
 int  vt_probe_retire_list(struct gpu_dev *g, struct vt_conn *c, int *ok);
+int  vt_probe_retire_lost(struct gpu_dev *g, struct vt_conn *c, int *ok);
 int  vt_retire_list_start(struct gpu_dev *g, struct vt_conn *c, u32 kind, const struct gpu_retire_list *d);
 int  vt_pages_list(struct gpu_dev *g, struct vt_conn *c, u32 kind, u32 frame, const u32 *ids, u32 n, u64 *done, u64 *refused);   /* the same as vt_pages_proof for up to VT_RETIRE_LIST_MAX ids */
 int  vt_retire_start(struct gpu_dev *g, struct vt_conn *c, u32 kind, u32 id, u64 nonce, u64 deadline_ms);
@@ -729,7 +733,8 @@ struct gpu_job {
     int ret_failed, ret_done;
     int ret_abandon;                /* RET_ABANDON_*: the proof cannot come (quarantined / lost context): answer the guest, keep the host object pinned */
     int ret_orphan;                 /* a pinned resource's own proof job: heap allocated, no guest request, never returned to the job pool */
-    int ret_ask;                    /* GUEST_BLOB / PAGES is to be asked (retire_proofs_ask) */
+    int ret_ask;                    /* GUEST_BLOB / PAGES / LOST is to be asked (retire_proofs_ask) */
+    int ret_lost;                   /* a 3D resource whose creating connection is gone: LOST proves its pages */
     u32 ret_after;                  /* the RETIRE_LIST frame its own proof counts from, 0 = not wanted yet */
     int ret_dropped;                /* (with ret_guest) a texture's OWNER proof is done: only its pages are waited for (PAGES) */
     int ret_answered;               /* a detach's proof (VT_RET_REF) on a heap job of its own: the guest was answered at once */
@@ -1208,6 +1213,7 @@ struct gpu_dev {
     u64 retire_due, retire_nonce;
     struct gpu_retire_lane anchor_retire;
     int retire_lists;               /* the server takes RETIRE_LIST */
+    int retire_lost;                /* ... and answers LOST */
     u64 retire_list_ctx[GPU_CTX_TABLE / 64u];   /* the contexts whose list has entries */
     struct gpu_retire_list *anchor_rlist;
     struct { u64 handle; u32 slot, gen; } scanout_releases[2u * GPU_ZC_CACHE]; /* sent by the worker loop when the owning wire is idle */

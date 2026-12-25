@@ -2178,6 +2178,8 @@ capset_fetch(struct gpu_dev *g, int refresh)
         e = vt_probe_retirement(g, &c);          /* refuse an unprovable VirGL peer before publishing its capsets */
         if (e == 0)
             e = vt_probe_retire_list(g, &c, &g->retire_lists);
+        if (e == 0)
+            e = vt_probe_retire_lost(g, &c, &g->retire_lost);
     }
     if (e == 0 && vl[0] >= 300 && vl[1] >= vl[0] && !__atomic_load_n(&gpu_staging, __ATOMIC_RELAXED)) {
         /* Zero-copy target: virgl is offered to the guest only when the server can map guest RAM in place (and, with zero-copy presentation, export its scanout image).  The server's answer

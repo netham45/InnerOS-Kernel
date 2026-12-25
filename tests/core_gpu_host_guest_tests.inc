@@ -714,6 +714,7 @@ static void test_guest_blob_proof_beside_gl(void)
 /* virgl storage in guest pages: SIZE_3D asks the server, CREATE_3D_STORAGE binds the resource to the pages (the server reads what the guest wrote), UNREF answers after the OWNER proof. */
 static void test_guest_storage_3d(void);
 static void test_guest_storage_held(void);
+static void test_guest_storage_lost(void);
 static void test_guest_storage_detach_busy(void);
 static void test_guest_blob_virgl_import(void);
 
@@ -759,6 +760,7 @@ static void test_retire_lists_rerun(void)
     test_guest_venus_blob();
     test_guest_storage_3d();
     test_guest_storage_held();
+    test_guest_storage_lost();
     test_guest_storage_detach_busy();
     test_guest_blob_virgl_import();
     test_guest_blobs_freed_together();
@@ -845,6 +847,78 @@ static void test_guest_storage_held(void)
     CHECK(c_ctx_destroy(31) == VR_OK);
     gpu_down();
     check_baseline("guest-storage-held");
+}
+
+/* The connection that created the textures is lost.  What the guest frees then, storage and in-place backing alike, comes back once the server has let go of it (LOST), also what it was freeing when the
+ * connection went; other GPU memory the server keeps mapped (every pool chunk and Vulkan buffer) delays none of it. */
+static void test_guest_storage_lost(void)
+{
+    struct gcfg gc = GC_DEFAULT;
+    struct ment e;
+    struct { struct vh h; u32 a, b; } dt;
+    struct vreq q;
+    const struct srv_log *an;
+    u32 ids[4], n = 0, used;
+    u8 *buf, *ram;
+
+    gc.flags = LKL_GPU_F_VIRGL;
+    srv_reset();
+    __atomic_store_n(&gpu_staging, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.virgl_mode, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.runs_support, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.fence_auto, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.retire_lost, 1, __ATOMIC_SEQ_CST);
+    CHECK(gpu_up(&gc) == 0);
+    lkl_host_ram_exports_live = exports_live_hook;
+    __atomic_store_n(&g_exports_live, 7, __ATOMIC_SEQ_CST);                          /* the other GPU memory's windows: they stay */
+    CHECK(c_ctx_create(31, 2) == VR_OK);
+    ram = ram_alloc(64 * 1024, 4096);
+    CHECK(virgl_create(0x7000, SF_XRGB, 16, 8) == VR_OK && virgl_attach_runs_n(0x7000, ram, 2, 4096) == VR_OK);
+    buf = ram_alloc(4 * 65536, GUEST_UNIT);
+    e.len = 65536;
+    e.pad = 0;
+    for (u32 i = 0; i < 3; i++) {
+        e.addr = (u64)(unsigned long)buf + i * 65536;
+        CHECK(c_storage_3d(0x7001 + i, 100, 100, &e, 1) == VR_OK && c_res(VC_ATTACH, 31, 0x7001 + i) == VR_OK);
+    }
+    an = srv_nth(-1, 0x102, 0);
+    CHECK(an != NULL);
+    if (an == NULL)
+        goto out;
+    srv_gpu_hold(an->conn);                                                          /* 0x7001's proof is on the wire when the connection goes */
+    __atomic_store_n(&S.retire_hold_conn, an->conn, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.retire_hold_kind, VT_RET_OWNER, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.list_stuck, 0x7001, __ATOMIC_SEQ_CST);
+    GSET(pages_hold, 0x7002);                                                        /* the driver goes on using 0x7002 for a while */
+    CHECK(c_res(VC_UNREF, 0, 0x7001) == VR_OK);
+    proofs_wait(ids, &n, 1, 100);
+    CHECK(n == 0 && guest_bytes() == 3 * 65536);
+    srv_kill_conn(an->conn);
+    CHECK(WAIT_STAT32(ctx_lost, 1, 3000));
+    CHECK(c_res(VC_UNREF, 0, 0x7002) == VR_OK && c_res(VC_UNREF, 0, 0x7003) == VR_OK);
+    while (n < 2) {
+        const u32 before = n;
+
+        proofs_wait(ids, &n, n + 1, 3000);
+        if (n == before)
+            break;
+    }
+    CHECK(n == 2 && ids[0] + ids[1] == 0x7001 + 0x7003 && guest_bytes() == 65536 && srv_mapped() == 65536);
+    mkh(&dt.h, VC_DETACH_BACKING, 0, 0, 0, 0);
+    dt.a = 0x7000;
+    dt.b = 0;
+    q = vg_post(&dt, sizeof(dt), NULL, 0, 24);
+    CHECK(vg_wait(&q, &used, 3000) == 0 && resp_type(&q) == VR_OK);
+    proofs_wait(ids, &n, 3, 100);
+    CHECK(n == 2);                                                                   /* not before the server lets go */
+    GSET(pages_hold, 0);
+    proofs_wait(ids, &n, 3, 3000);
+    CHECK(n == 3 && ids[2] == 0x7002 && guest_bytes() == 0 && srv_mapped() == 0);
+out:
+    lkl_host_ram_exports_live = NULL;
+    __atomic_store_n(&g_exports_live, 0, __ATOMIC_SEQ_CST);
+    gpu_down();
+    check_baseline("guest-storage-lost");
 }
 
 /* An importer whose GPU work does not end: its detaches and the UNREFs that follow are answered at once, the pages come back only after its proofs. */
