@@ -3404,6 +3404,8 @@ ctx_mirror_wanted(struct gpu_dev *g, struct gpu_ctx *c, const struct gpu_job *j)
     }
 }
 
+static int job_waits(struct gpu_dev *g, struct gpu_job *j);
+
 static void
 do_submit(struct gpu_dev *g, struct gpu_job *j)
 {
@@ -3484,6 +3486,7 @@ do_submit(struct gpu_dev *g, struct gpu_job *j)
             while (1u + vs->nmore < maxn) {
                 struct gpu_job *f = g->in_head;
                 struct vgpu_cmd_submit fc;
+                int waits;
 
                 if (f == NULL || !f->deferred || f->hdr.type != VGPU_CMD_SUBMIT_3D || f->hdr.ctx_id != j->hdr.ctx_id)
                     break;
@@ -3498,6 +3501,11 @@ do_submit(struct gpu_dev *g, struct gpu_job *j)
                 f->next = NULL;
                 f->deferred = 0;
                 GPU_PF_DO(gpu_pf_take(g, f));
+                lkl_host_hlock_unlock(g->lock);
+                waits = job_waits(g, f);            /* e.g. the attach of a resource it names is parked in another queue: it and the ones behind it come later */
+                lkl_host_hlock_lock(g->lock);
+                if (waits)
+                    break;
                 vs->more[vs->nmore++] = f;
                 total += fc.size;
                 niov += f->niov;
@@ -5479,6 +5487,141 @@ gpu_hold_park(struct gpu_dev *g, struct gpu_job *j)
         g->hq_tail = j;
 }
 
+/* Must `j` wait for something in front of it?  1 = it is parked there and comes back through the inbox.  Every job passes here right before it runs, the streams do_submit merges into one submit included. */
+static int
+job_waits(struct gpu_dev *g, struct gpu_job *j)
+{
+    if (g->holds != NULL && (gpu_hold_blocks(g, j) || !gpu_spare_ready(g))) {   /* no thread could take over (no memory for one): it waits its turn, never the device */
+        if (j->hdr.type == VGPU_CMD_RESOURCE_FLUSH)
+            sc_flush_enter_tl0(g, j);
+        GPU_PF_WAIT(j, GPF_WAIT_CTX_ORDER, 0);
+        gpu_hold_park(g, j);
+        return 1;
+    }
+    if (g->retire_head != NULL && retire_depends(g, j))
+        return 1;
+    retire_unpark(j);
+    if ((vt_fixed_active(&g->virgl_anchor) || g->anchor_head != NULL) && retire_anchor_busy(g, j))     /* jobs still wait for the anchor between two chunks of a storage create, too */
+        return 1;
+    if (g->mq.job != NULL && mem_busy_park(g, j))
+        return 1;
+    if (j->hdr.type == VGPU_CMD_LKL_BACKING_NONE)
+        return 0;                                   /* the answer to a held stream's request never waits behind it */
+    if (g->vs_held != 0 && (j->hdr.type == VGPU_CMD_ATTACH_BACKING || j->hdr.type == VGPU_CMD_RESOURCE_UNREF)) {
+        const u32 rid = job_resource(j);
+
+        if (j->hdr.type == VGPU_CMD_ATTACH_BACKING && virgl_held_on(g, rid))
+            return 0;                               /* the backing a held stream waits for never waits behind that stream */
+        if (j->hdr.type == VGPU_CMD_RESOURCE_UNREF)
+            virgl_backing_arrived(g, rid, 0);       /* the guest dropped a resource a stream is held for: that backing never comes, the held transfers are left out */
+    }
+    if (g->pending_blobs != 0 || g->pending_sync_waits != 0) {
+        struct gpu_ctx *q = fixed_resource_dependency(g, j);
+
+        if (q != NULL) {
+            if (j->hdr.type == VGPU_CMD_RESOURCE_FLUSH)
+                sc_flush_enter_tl0(g, j);
+            GPU_PF_WAIT(j, q->blob.job != NULL ? GPF_WAIT_BLOB : GPF_WAIT_SYNC, q->id);
+            ctx_park_job(g, q, j);
+            return 1;
+        }
+    }
+    if (g->parked_lifetimes != 0) {
+        struct gpu_ctx *q = parked_lifetime_dependency(g, j);
+
+        if (q != NULL) {
+            if (j->hdr.type == VGPU_CMD_RESOURCE_FLUSH)
+                sc_flush_enter_tl0(g, j);
+            GPU_PF_WAIT(j, GPF_WAIT_LIFETIME_ORDER, q->id);
+            ctx_park_job(g, q, j);
+            return 1;
+        }
+    }
+    if (lifetime_job(j) && gpu_vs_busy(g) != 0) {
+        struct gpu_ctx *q = lifetime_dependency(g, j);
+
+        if (q != NULL) {
+            GPU_PF_WAIT(j, GPF_WAIT_LIFETIME_WRITER, q->id);
+            ctx_park_job(g, q, j);
+            GPU_AS_NOTE(g, drained);
+            return 1;
+        }
+    }
+    if (gpu_vs_busy(g) != 0 && j->hdr.type == VGPU_CMD_RESOURCE_FLUSH && j->hdr.ctx_id == 0) {
+        struct gpu_ctx *hc = flush_hold_ctx(g, j);
+
+        if (hc != NULL) {
+            sc_flush_enter_tl0(g, j);
+            GPU_PF_WAIT(j, GPF_WAIT_FLUSH_WRITER, hc->id);
+            ctx_park_job(g, hc, j);
+            GPU_AS_NOTE(g, flush_deferred);
+            return 1;
+        }
+    }
+    if (gpu_vs_busy(g) != 0 && j->hdr.ctx_id != 0) {
+        struct gpu_ctx *pc = ctx_find(g, j->hdr.ctx_id);
+
+        if (pc != NULL && pc->state == GC_LIVE) {
+            /* A context's jobs run in the guest's order (R26: `Illegal resource 424`).  An earlier job of this context that is still parked (in its own queue or in a PEER's) must run first, and jobs of one context can
+             * be parked in DIFFERENT queues (the peer search takes the first pending peer; a replayed job parks again behind whichever peer is pending then), which replay in the order the statuses complete, not the
+             * order the jobs arrived (the attach of a resource ran after the stream that names it).  So: a job of a context that has parked jobs goes behind them, in the queue that holds them. */
+            struct gpu_ctx *fq = ctx_parked_queue(g, j);
+
+            if (fq != NULL) {
+                GPU_PF_WAIT(j, GPF_WAIT_CTX_ORDER, fq->id);
+                ctx_park_job(g, fq, j);
+                GPU_AS_NOTE(g, fifo_followed);
+                GPU_RT('F', j->hdr.ctx_id, j->hdr.type & 0xffu, fq->id);     /* behind the same context's parked jobs */
+                return 1;
+            }
+            if (g->pending_attaches != 0 && (fq = pending_import_writer(g, j, pc)) != NULL) {
+                GPU_PF_WAIT(j, GPF_WAIT_PEER_IMPORT, fq->id);
+                ctx_park_job(g, fq, j);
+                GPU_AS_NOTE(g, peer_deferred);
+                return 1;
+            }
+        }
+        if (pc != NULL && pc->state == GC_LIVE && ctx_busy(pc)) {
+            /* This context's connection still owes the reply of its last submit: whatever this job sends would be answered behind it.  It waits in the context's queue (arrival order) and the worker goes on with the
+             * other contexts' jobs, the scanout and the events; vs_status_step replays it when the status is done. */
+            GPU_PF_WAIT(j, gpu_pf_fixed_reason(pc, GPF_WAIT_CTX_STATUS), pc->id);
+            ctx_park_job(g, pc, j);
+            GPU_AS_NOTE(g, deferred);
+            GPU_RT('p', j->hdr.ctx_id, j->hdr.type & 0xffu, pc->id);        /* parked in its own context's queue */
+            return 1;
+        }
+        if (pc != NULL && pc->state == GC_LIVE && pc->capset_id != GPU_CAPSET_ID) {
+            /* (Venus contexts never wait here, nor does anyone wait for a Venus peer: Venus orders its work with explicit fences and rings, the guest does not lean on the control
+             * queue's order between a Venus context and any other.  A Venus stream may even be what the peer's status waits for: the host renderer blocks on a ring until a
+             * notify of ANOTHER context arrives, and that notify would sit here behind the very status that waits for it.)
+             * The context has no status pending itself, but another context that shares a resource with it does: that stream (an earlier job of the guest's control queue) must have executed before anything of this
+             * context is sent (pre-p39 the worker blocked in every status, which gave this order for free).  The job waits in the PEER's queue, behind everything that arrived before it, and the worker goes on with the
+             * unrelated contexts; ctx_replay_deferred puts it back at the front of the inbox when the peer's status is done. */
+            u32 s, w;
+
+            for (w = 0; w < GPU_CTX_TABLE / 64u; w++) {
+                u64 m = pc->share[w];
+
+                while (m != 0) {
+                    struct gpu_ctx *peer;
+
+                    s = w * 64u + (u32)__builtin_ctzll(m);
+                    m &= m - 1;
+                    peer = &g->ctx[s];
+                    if (peer->state != GC_LIVE || !ctx_busy(peer) || peer->capset_id == GPU_CAPSET_ID)
+                        continue;
+                    GPU_PF_WAIT(j, gpu_pf_fixed_reason(peer, GPF_WAIT_PEER_STATUS), peer->id);
+                    ctx_park_job(g, peer, j);
+                    GPU_AS_NOTE(g, peer_deferred);
+                    GPU_RT('q', j->hdr.ctx_id, j->hdr.type & 0xffu, peer->id);     /* parked in a PEER's queue */
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 static void
 handle_job(struct gpu_dev *g, struct gpu_job *j)
 {
@@ -5556,135 +5699,8 @@ recheck:
     pp_ctx = j->hdr.ctx_id;
 #endif
     GPU_TEST_HOOK(GTH_DISPATCH);
-    if (g->holds != NULL && (gpu_hold_blocks(g, j) || !gpu_spare_ready(g))) {   /* no thread could take over (no memory for one): it waits its turn, never the device */
-        if (j->hdr.type == VGPU_CMD_RESOURCE_FLUSH)
-            sc_flush_enter_tl0(g, j);
-        GPU_PF_WAIT(j, GPF_WAIT_CTX_ORDER, 0);
-        gpu_hold_park(g, j);
+    if (job_waits(g, j))
         return;
-    }
-    if (g->retire_head != NULL && retire_depends(g, j))
-        return;
-    retire_unpark(j);
-    if (vt_fixed_active(&g->virgl_anchor) && retire_anchor_busy(g, j))
-        return;
-    if (g->mq.job != NULL && mem_busy_park(g, j))
-        return;
-    if (j->hdr.type == VGPU_CMD_LKL_BACKING_NONE)
-        goto dispatch;                              /* the answer to a held stream's request never waits behind it */
-    if (g->vs_held != 0 && (j->hdr.type == VGPU_CMD_ATTACH_BACKING || j->hdr.type == VGPU_CMD_RESOURCE_UNREF)) {
-        const u32 rid = job_resource(j);
-
-        if (j->hdr.type == VGPU_CMD_ATTACH_BACKING && virgl_held_on(g, rid))
-            goto dispatch;                          /* the backing a held stream waits for never waits behind that stream */
-        if (j->hdr.type == VGPU_CMD_RESOURCE_UNREF)
-            virgl_backing_arrived(g, rid, 0);       /* the guest dropped a resource a stream is held for: that backing never comes, the held transfers are left out */
-    }
-    if (g->pending_blobs != 0 || g->pending_sync_waits != 0) {
-        struct gpu_ctx *q = fixed_resource_dependency(g, j);
-
-        if (q != NULL) {
-            if (j->hdr.type == VGPU_CMD_RESOURCE_FLUSH)
-                sc_flush_enter_tl0(g, j);
-            GPU_PF_WAIT(j, q->blob.job != NULL ? GPF_WAIT_BLOB : GPF_WAIT_SYNC, q->id);
-            ctx_park_job(g, q, j);
-            return;
-        }
-    }
-    if (g->parked_lifetimes != 0) {
-        struct gpu_ctx *q = parked_lifetime_dependency(g, j);
-
-        if (q != NULL) {
-            if (j->hdr.type == VGPU_CMD_RESOURCE_FLUSH)
-                sc_flush_enter_tl0(g, j);
-            GPU_PF_WAIT(j, GPF_WAIT_LIFETIME_ORDER, q->id);
-            ctx_park_job(g, q, j);
-            return;
-        }
-    }
-    if (lifetime_job(j) && gpu_vs_busy(g) != 0) {
-        struct gpu_ctx *q = lifetime_dependency(g, j);
-
-        if (q != NULL) {
-            GPU_PF_WAIT(j, GPF_WAIT_LIFETIME_WRITER, q->id);
-            ctx_park_job(g, q, j);
-            GPU_AS_NOTE(g, drained);
-            return;
-        }
-    }
-    if (gpu_vs_busy(g) != 0 && j->hdr.type == VGPU_CMD_RESOURCE_FLUSH && j->hdr.ctx_id == 0) {
-        struct gpu_ctx *hc = flush_hold_ctx(g, j);
-
-        if (hc != NULL) {
-            sc_flush_enter_tl0(g, j);
-            GPU_PF_WAIT(j, GPF_WAIT_FLUSH_WRITER, hc->id);
-            ctx_park_job(g, hc, j);
-            GPU_AS_NOTE(g, flush_deferred);
-            return;
-        }
-    }
-    if (gpu_vs_busy(g) != 0 && j->hdr.ctx_id != 0) {
-        struct gpu_ctx *pc = ctx_find(g, j->hdr.ctx_id);
-
-        if (pc != NULL && pc->state == GC_LIVE) {
-            /* A context's jobs run in the guest's order (R26: `Illegal resource 424`).  An earlier job of this context that is still parked (in its own queue or in a PEER's) must run first, and jobs of one context can
-             * be parked in DIFFERENT queues (the peer search takes the first pending peer; a replayed job parks again behind whichever peer is pending then), which replay in the order the statuses complete, not the
-             * order the jobs arrived (the attach of a resource ran after the stream that names it).  So: a job of a context that has parked jobs goes behind them, in the queue that holds them. */
-            struct gpu_ctx *fq = ctx_parked_queue(g, j);
-
-            if (fq != NULL) {
-                GPU_PF_WAIT(j, GPF_WAIT_CTX_ORDER, fq->id);
-                ctx_park_job(g, fq, j);
-                GPU_AS_NOTE(g, fifo_followed);
-                GPU_RT('F', j->hdr.ctx_id, j->hdr.type & 0xffu, fq->id);     /* behind the same context's parked jobs */
-                return;
-            }
-            if (g->pending_attaches != 0 && (fq = pending_import_writer(g, j, pc)) != NULL) {
-                GPU_PF_WAIT(j, GPF_WAIT_PEER_IMPORT, fq->id);
-                ctx_park_job(g, fq, j);
-                GPU_AS_NOTE(g, peer_deferred);
-                return;
-            }
-        }
-        if (pc != NULL && pc->state == GC_LIVE && ctx_busy(pc)) {
-            /* This context's connection still owes the reply of its last submit: whatever this job sends would be answered behind it.  It waits in the context's queue (arrival order) and the worker goes on with the
-             * other contexts' jobs, the scanout and the events; vs_status_step replays it when the status is done. */
-            GPU_PF_WAIT(j, gpu_pf_fixed_reason(pc, GPF_WAIT_CTX_STATUS), pc->id);
-            ctx_park_job(g, pc, j);
-            GPU_AS_NOTE(g, deferred);
-            GPU_RT('p', j->hdr.ctx_id, j->hdr.type & 0xffu, pc->id);        /* parked in its own context's queue */
-            return;
-        }
-        if (pc != NULL && pc->state == GC_LIVE && pc->capset_id != GPU_CAPSET_ID) {
-            /* (Venus contexts never wait here, nor does anyone wait for a Venus peer: Venus orders its work with explicit fences and rings, the guest does not lean on the control
-             * queue's order between a Venus context and any other.  A Venus stream may even be what the peer's status waits for: the host renderer blocks on a ring until a
-             * notify of ANOTHER context arrives, and that notify would sit here behind the very status that waits for it.)
-             * The context has no status pending itself, but another context that shares a resource with it does: that stream (an earlier job of the guest's control queue) must have executed before anything of this
-             * context is sent (pre-p39 the worker blocked in every status, which gave this order for free).  The job waits in the PEER's queue, behind everything that arrived before it, and the worker goes on with the
-             * unrelated contexts; ctx_replay_deferred puts it back at the front of the inbox when the peer's status is done. */
-            u32 s, w;
-
-            for (w = 0; w < GPU_CTX_TABLE / 64u; w++) {
-                u64 m = pc->share[w];
-
-                while (m != 0) {
-                    struct gpu_ctx *peer;
-
-                    s = w * 64u + (u32)__builtin_ctzll(m);
-                    m &= m - 1;
-                    peer = &g->ctx[s];
-                    if (peer->state != GC_LIVE || !ctx_busy(peer) || peer->capset_id == GPU_CAPSET_ID)
-                        continue;
-                    GPU_PF_WAIT(j, gpu_pf_fixed_reason(peer, GPF_WAIT_PEER_STATUS), peer->id);
-                    ctx_park_job(g, peer, j);
-                    GPU_AS_NOTE(g, peer_deferred);
-                    GPU_RT('q', j->hdr.ctx_id, j->hdr.type & 0xffu, peer->id);     /* parked in a PEER's queue */
-                    return;
-                }
-            }
-        }
-    }
-dispatch:
     if (g->posts && j->hdr.ctx_id != 0) {
         struct gpu_ctx *pc = ctx_find(g, j->hdr.ctx_id);
 

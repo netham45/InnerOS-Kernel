@@ -103,6 +103,7 @@ static struct {
     int import_support;                          /* S1: GET_PARAM(0x100) answers 1 and RESOURCE_IMPORT works; resource ids are then unique across connections */
     int import_status;                           /* S1: force this status in the RESOURCE_IMPORT reply (0 = the server's own checks) */
     int import_gate;                             /* S1: RESOURCE_IMPORT is not answered while nonzero (the producer's GPU work has not finished) */
+    int status_gate;                             /* SUBMIT_STATUS is not answered while nonzero (gate_cmd can hold another command meanwhile) */
     u32 gate_cmd;                                /* a connection that read this command neither handles it nor reads further while it stays set (0 = none) */
     u32 gate_capset;                             /* gate_cmd holds only connections of this capset (0 = all) */
     int virgl_mode;                              /* fake vrend with global 3D ids and pixel transfers */
@@ -603,6 +604,8 @@ static void *srv_conn_main(void *arg)
                 break;
             }
             case 0x109: { /* gpud reply(c,cmd,r,1): exactly [1, 0x109, status] */
+                while (__atomic_load_n(&S.status_gate, __ATOMIC_SEQ_CST))
+                    usleep(1000);
                 int forced = __atomic_exchange_n(&S.submit_status_reply_errno, -1, __ATOMIC_SEQ_CST);
                 int fault = __atomic_exchange_n(&S.submit_status_reply_fault, 0, __ATOMIC_SEQ_CST);
                 u32 wire[3] = {1, 0x109, forced >= 0 ? (u32)forced : c->last_submit_status};
