@@ -440,11 +440,35 @@ int sceMouseRead(int handle, void *data, int n) { (void)handle; (void)data; (voi
 int sceMouseClose(int handle) { (void)handle; return 0; }
 int scePadInit(void) { return 0; }
 int sceMbusSetHidPermittedUsableMode(int mode) { (void)mode; return 0; }
-int scePadOpen(int user, int type, int index, void *option) { (void)user; (void)type; (void)index; (void)option; return VO_ERROR; }
+/* Player 1's controller, a DualSense, is a file ($BED_PAD): vm/run.py writes what it does and reads what its motors were told. */
+struct bed_pad { uint32_t buttons; uint8_t lx, ly, rx, ry, l2, r2, connected, large, small; };
+static struct bed_pad *bed_pad(void)
+{
+    static struct bed_pad *pad;
+    const char *path = getenv("BED_PAD");
+    if (pad || !path) return pad;
+    const int fd = open(path, O_RDWR | O_CLOEXEC);
+    void *va = fd < 0 ? MAP_FAILED : mmap(NULL, sizeof(*pad), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (fd >= 0) close(fd);
+    return pad = va == MAP_FAILED ? NULL : va;
+}
+int scePadOpen(int user, int type, int index, void *option) { (void)type; (void)index; (void)option; return user == 1 && bed_pad() ? 1 : VO_ERROR; }
 int scePadClose(int handle) { (void)handle; return 0; }
-int scePadReadState(int handle, struct ps5_pad_data *data) { (void)handle; (void)data; return VO_ERROR; }
-int scePadGetDeviceId(int handle, int *id) { (void)handle; (void)id; return VO_ERROR; }
-int scePadGetDeviceInfo(int handle, void *info) { (void)handle; (void)info; return VO_ERROR; }
+int scePadReadState(int handle, struct ps5_pad_data *data)
+{
+    (void)handle;
+    const struct bed_pad pad = *(volatile struct bed_pad *)bed_pad();
+    *data = (struct ps5_pad_data){.buttons = pad.buttons, .lx = pad.lx, .ly = pad.ly, .rx = pad.rx, .ry = pad.ry, .l2 = pad.l2, .r2 = pad.r2, .connected = pad.connected};
+    return 0;
+}
+int scePadGetDeviceId(int handle, int *id) { (void)handle; *id = 1; return 0; }
+int scePadGetDeviceInfo(int device, void *info) { (void)device; memcpy((char *)info + 16, "\x4c\x05\xe6\x0c", 4); return 0; }      /* 054c:0ce6 (pad_model.h) */
 int scePadSetLightBar(int handle, const struct ps5_pad_color *color) { (void)handle; (void)color; return 0; }
 int scePadSetVibrationMode(int handle, int mode) { (void)handle; (void)mode; return 0; }
-int scePadSetVibration(int handle, const struct ps5_pad_vibration *vibration) { (void)handle; (void)vibration; return 0; }
+int scePadSetVibration(int handle, const struct ps5_pad_vibration *vibration)
+{
+    (void)handle;
+    bed_pad()->large = vibration->large_motor;
+    bed_pad()->small = vibration->small_motor;
+    return 0;
+}

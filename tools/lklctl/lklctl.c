@@ -338,6 +338,7 @@ static int boot(int argc, char **argv)
         }
 #ifdef LKL_SNAP_PERF_VERSION
         if (!strcmp(option, "--fastcall")) { a.flags |= LKL_BOOT_F_FASTCALL; continue; }     /* raw time syscalls answered by the core (opt-in until qualified) */
+        if (!strcmp(option, "--pad-input")) { a.flags |= LKL_BOOT_F_PAD_INPUT; continue; }   /* the guest gets controllers, a touchpad and a mouse */
         if (!strcmp(option, "--early-mounts")) { a.flags |= LKL_BOOT_F_EARLY_MOUNTS; continue; }          /* with --mount-root: proc/sys/dev/devpts/cgroup2 mounted in the new root */
         if (!strcmp(option, "--fastident")) { a.flags |= LKL_BOOT_F_FASTIDENT; continue; }   /* raw identity syscalls (getpid/gettid/getppid/get[e]uid/get[e]gid) answered by the core (opt-in until qualified) */
         if (!strcmp(option, "--fastfutex")) { a.flags |= LKL_BOOT_F_FASTFUTEX; continue; }

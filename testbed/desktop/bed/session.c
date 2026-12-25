@@ -3,7 +3,8 @@
  *   - gives gpud the guest's pages, as session_ps5_dumb.c and session_ps5_rammap.c do: the core on FreeBSD names them by physical
  *     address, and /dev/mem maps those;
  *   - says when gpud is ready for the guest ($BED_READY appears) and learns when the guest is gone ($BED_HALTED appears).
- * The rest answers "nothing": no core log, no console input lane, no diagnostics. */
+ *   - hands controllers to the core: on FreeBSD its interface belongs to a process that attached to it, vm/pads.c ($BED_BRIDGE).
+ * The rest answers "nothing": no core log, no diagnostics. */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -11,8 +12,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <wlr/util/log.h>
+#include "bridge.h"
+#include "pad_events.h"
 #include "ps5wl_gpud.h"
 #include "runtime.h"
 #include "session_ops.h"
@@ -146,9 +151,47 @@ void ps5wl_session_diag_cleanup(void) {}
 void ps5wl_session_pre_halt_capture(void) {}
 void ps5wl_session_deep_request(unsigned cls, const char *reason) { (void)cls; (void)reason; }
 int ps5wl_session_halt_boot_once(void) { return 0; }
-int ps5wl_session_post_input(unsigned kind, const struct ps5wl_pad_event *events, unsigned count) { (void)kind; (void)events; (void)count; return 0; }
-int ps5wl_session_pad_present(unsigned slot, bool connected, const char *name) { (void)slot; (void)connected; (void)name; return 0; }
-int ps5wl_session_pad_rumble(struct ps5wl_pad_rumble *rumble) { (void)rumble; return -EAGAIN; }
+
+/* As session_ps5.c fills the core's requests. */
+static int bridge(struct lkl_ctl_bridge_args *args)
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static int fd = -1;
+    struct bed_bridge call = {.args = *args};
+    call.args.size = sizeof(call.args);
+    pthread_mutex_lock(&lock);
+    if (fd < 0) {
+        struct sockaddr_un at = {.sun_family = AF_UNIX};
+        strlcpy(at.sun_path, getenv("BED_BRIDGE") ? getenv("BED_BRIDGE") : "", sizeof(at.sun_path));
+        fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        if (connect(fd, (struct sockaddr *)&at, sizeof(at))) { close(fd); fd = -1; }
+    }
+    const bool answered = fd >= 0 && send(fd, &call, sizeof(call), MSG_NOSIGNAL) == sizeof(call) && recv(fd, &call, sizeof(call), 0) == sizeof(call);
+    pthread_mutex_unlock(&lock);
+    if (!answered) return -ENXIO;
+    *args = call.args;
+    return call.rc;
+}
+int ps5wl_session_post_input(unsigned kind, const struct ps5wl_pad_event *events, unsigned count)
+{
+    struct lkl_ctl_bridge_args args = {.action = LKL_BRIDGE_A_INPUT, .input_kind = kind, .input_n = count};
+    if (!count || count > LKL_INPUT_BATCH_MAX) return -EINVAL;
+    for (unsigned i = 0; i < count; i++) args.input[i] = (struct lkl_input_event){events[i].type, events[i].code, events[i].value};
+    return bridge(&args);
+}
+int ps5wl_session_pad_present(unsigned slot, bool connected, const char *name)
+{
+    struct lkl_ctl_bridge_args args = {.action = LKL_BRIDGE_A_PAD_PRESENT, .input_kind = lkl_input_gamepad_kind(slot), .input_n = connected};
+    if (connected && name) strlcpy(args.pad_name, name, sizeof(args.pad_name));
+    return bridge(&args);
+}
+int ps5wl_session_pad_rumble(struct ps5wl_pad_rumble *rumble)
+{
+    struct lkl_ctl_bridge_args args = {.action = LKL_BRIDGE_A_PAD_RUMBLE};
+    const int rc = bridge(&args);
+    for (unsigned i = 0; !rc && i < LKL_INPUT_GAMEPADS; i++) rumble[i] = (struct ps5wl_pad_rumble){args.rumble[i].strong, args.rumble[i].weak};
+    return rc;
+}
 int ps5wl_session_storage(bool freeze, unsigned timeout_ms) { (void)freeze; (void)timeout_ms; return 0; }
 int ps5wl_session_pad_ds4_rumble(unsigned slot, uint64_t addr, uint8_t strong, uint8_t weak) { (void)slot; (void)addr; (void)strong; (void)weak; return 0; }
 int ps5wl_session_script_submit(const char *data, size_t len) { (void)data; (void)len; return -ENOSYS; }
