@@ -55,7 +55,7 @@ static u32 wl_trace_left = WL_TRACE_MAX;
 #define WL_BACKOFF_MIN_MS   500u
 #define WL_BACKOFF_MAX_MS   5000u
 #define WL_HANDSHAKE_MS     5000u
-#define WL_ZC_TIMEOUT_MS   2000u       /* image retirement, independent of the guest flip fence deadline */
+#define WL_ZC_TIMEOUT_MS   2000u       /* a frame unanswered for this long is given to the compositor again; the guest's flush goes on waiting */
 #define WL_SENDBUF          (256 * 1024)
 #define WL_FMT_ARGB8888     0u
 #define WL_M_WAITOK         0x0002
@@ -1357,7 +1357,7 @@ wl_event(struct gpu_dev *g, struct wl_pres *w, u32 obj, u32 op, struct wl_rd *r)
                 return GB_EPROTO;
             w->kind[obj] = WK_DEAD;                 /* the object is gone either way */
             z->id = 0;
-            if (reason == 35u && z->tries < 8u) {   /* EAGAIN: the compositor holds too many images right now: transient, create_image is retried (same handle) a few ms later, the present with it */
+            if (reason == 35u) {                    /* EAGAIN: the compositor holds too many images until its render ends: create_image is retried (same handle) a few ms later, the present with it */
                 z->tries++;
                 z->retry_at = gpu_now_ms() + 4u;
                 z->deadline = z->retry_at + WL_ZC_TIMEOUT_MS;
@@ -1693,7 +1693,7 @@ wlp_img_release(struct gpu_scanout *sc, u64 handle)
     dev_memset(z, 0, sizeof(*z));
 }
 
-/* The periodic part: re-create an image the compositor refused with EAGAIN (and re-present its pending frame), and give up on a present that never completed. */
+/* The periodic part: re-create an image the compositor refused with EAGAIN or whose present it left unanswered, and present its pending frame again. */
 static void
 wl_zc_tick(struct gpu_dev *g, struct wl_pres *w, u64 now)
 {
@@ -1707,15 +1707,13 @@ wl_zc_tick(struct gpu_dev *g, struct wl_pres *w, u64 now)
         if (z->handle == 0)
             continue;
         if (z->seq != 0 && now >= z->deadline) {
-            u32 seq = z->seq;
-
-            lkl_printf("ps5: gpu scanout: compositor did not complete frame %u within %u ms; retrying on next flush\n",
-                       seq, WL_ZC_TIMEOUT_MS);
+            lkl_printf("ps5: gpu scanout: compositor did not complete frame %u within %u ms; giving it the image again\n",
+                       z->seq, WL_ZC_TIMEOUT_MS);
             GPU_IO_ERR(g);
             GPIPE_NOTE(GPN_ZC_TIMEOUT);
-            GPU_PF_POINT(GPU_FRAME_STAGE, z->pf_frame, GPF_FRAME_TIMEOUT, seq);
-            z->seq = 0;
-            z->retry_at = 0;
+            GPU_PF_POINT(GPU_FRAME_STAGE, z->pf_frame, GPF_FRAME_TIMEOUT, z->seq);
+            z->retry_at = now;
+            z->deadline = now + WL_ZC_TIMEOUT_MS;
             if (z->id != 0) {
                 struct wl_tx *t = w->present_tx;
 
@@ -1729,11 +1727,13 @@ wl_zc_tick(struct gpu_dev *g, struct wl_pres *w, u64 now)
                     return;
                 }
             }
-            gpu_sc_img_timeout(g, z->handle, seq);
-            continue;
         }
         if (z->id == 0 && z->retry_at != 0 && now >= z->retry_at) {
+            const int waited_for = gpu_sc_img_inflight(g, z->handle, z->seq);
+
             z->retry_at = 0;
+            if (!waited_for)
+                z->seq = 0;                         /* another image has replaced this frame: showing it now would go back in time */
             if (gpu_sc_zc_desc(g, z->handle, &desc, &n, &wd, &ht) != 0 || wl_zc_send_create(g, w, z, desc, n, wd, ht) != 0) {
                 u64 h = z->handle;
 
@@ -1741,7 +1741,9 @@ wl_zc_tick(struct gpu_dev *g, struct wl_pres *w, u64 now)
                 gpu_sc_img_lost(g, h);
                 continue;
             }
-            if (z->seq != 0 && wl_zc_send_present(g, w, z) != 0)
+            if (!waited_for)
+                gpu_sc_img_idle(g);
+            else if (wl_zc_send_present(g, w, z) != 0)
                 return;
         }
     }

@@ -97,6 +97,7 @@ RULES = {
     # from the logs
     'buffers_refused': 'no GPU buffer refused',
     'submissions_refused': 'no GPU command submission refused',
+    'pictures_refused': 'no display update refused',
     'gl_commands': 'gpud runs every GL command',
     'framebuffers': 'no broken framebuffer',
     'queue_moves': 'the GPU command queue keeps moving',
@@ -488,8 +489,9 @@ def judge(out):
     creates = {c: n for c, n in refused.items() if c in ('0x101', '0x10c', '0x204', '0xf02', '0xf03')}
     check('buffers_refused', creates, f'refused creates {creates or 0}; other failed commands { {c: n for c, n in refused.items() if c not in creates} or 0}')
     # each refusal has its line in the guest's kernel log with the program and the reason; the core counts them in windows, which also cover a lost line
-    lost = re.findall(r'\*ERROR\* response 0x[0-9a-f]+ \(command 0x207\) from pid \d+ (\([^\n]*)', ring)
-    check('submissions_refused', lost or refused.get('0x207'), f'{max(len(lost), refused.get("0x207", 0))} refused' + (f', first: {lost[0][:120]}' if lost else ''))
+    for name, cmd in ('submissions_refused', '0x207'), ('pictures_refused', '0x104'):
+        lost = re.findall(rf'\[ *([\d.]+)\] \S+ \*ERROR\* response 0x[0-9a-f]+ \(command {cmd}\) from pid \d+ (\([^\n]*)', ring)
+        check(name, lost or refused.get(cmd), f'{max(len(lost), refused.get(cmd, 0))} refused' + (f', first at {lost[0][0]} s: {lost[0][1][:120]}' if lost else ''))
     skipped = re.findall(r'context error reported[^\n]*|context \d+: \w+ at dword \d+ of \d+ failed[^\n]*', gpud)
     check('gl_commands', skipped, f'{len(skipped)} errors' + (f', first: {skipped[0][:120]}' if skipped else ''))
     fb = re.findall(r'Invalid framebuffer status[^\n]*|Framebuffer incomplete[^\n]*|GL_FRAMEBUFFER_UNSUPPORTED|GL_OUT_OF_MEMORY[^\n]*', journal)

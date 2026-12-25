@@ -816,7 +816,6 @@ struct gpu_ring {
 #endif
 #ifdef LKL_DEV_TEST
 extern u32 gpu_test_img_refuse;                  /* host tests: the test presenter refuses the next image imports */
-extern u32 gpu_test_frame_swallow;              /* host tests: omit the headless frame callback */
 #endif
 /* Every io_errors increment names its source (bounded ring lines, PS5 trace builds): "ps5: gpu io_error #n at file:line" so a counter without a ctx_lost can be attributed (g43 io_err=4). */
 #if LKL_TARGET_GPU_CTX_TRACE
@@ -1037,10 +1036,6 @@ struct gpu_pres_ops {
     int img_only; /* this presenter has no SHM scanout buffers or upload route */
 };
 
-/* A missing presenter callback cannot hold a guest flip through DRM's 10 s
- * commit timeout. Both scanout and Wayland use the advertised frame period. */
-#define GPU_SC_FRAME_WAIT_PERIODS 8u
-
 /* What a scanout image shows of a resource: the rectangle, and for a blob the guest's plane layout. */
 struct gpu_sc_view { u32 src_w, src_h, stride, off, fmt; struct vgpu_rect r; };
 
@@ -1096,13 +1091,9 @@ struct gpu_scanout {
     int shown;                      /* buffer the compositor shows now, -1 none */
     struct gpu_job *infl_head, *infl_tail;  /* flushes committed, waiting for their frame callback */
     int infl_idx;
-    u64 infl_due_ms;               /* callback deadline for the committed frame, 0 when none */
-    u8 frame_misses;               /* consecutive missing non-image callbacks */
-    u8 frame_reset_logged;         /* one recovery log until a successful callback */
     struct gpu_job *wait_head, *wait_tail;  /* flushes merged into the next frame */
     struct gpu_frame_gap gap;       /* pauses between presented frames (gpu_frame_gap.h) */
     struct vgpu_rect wait_dmg;
-    u64 wait_due_ms;               /* oldest queued flush's deadline, including a stalled presenter */
     u64 wait_writer_seq[GPU_CTX_TABLE]; /* ring-0 fence submitted BEFORE each merged flush, never later work */
     u32 wait_writer_gen[GPU_CTX_TABLE]; /* a reused context slot cannot hold or release an old frame */
     int wait_writers;
@@ -1179,7 +1170,7 @@ struct gpu_wl_stall {
 struct gpu_stall_state {
     int connected, pending_flush, writers, infl_idx;
     u32 bound;
-    u64 infl_due_ms, wait_due_ms, tl0_fence;
+    u64 tl0_fence;
     struct gpu_wl_stall wl;
 };
 
@@ -1436,7 +1427,7 @@ void sc_readback_done(struct gpu_dev *g);                       /* worker consum
 void sc_tick(struct gpu_dev *g);                                    /* run due timers */
 /* presenter -> core (worker thread only) */
 void gpu_sc_img_done(struct gpu_dev *g, u64 handle, u32 seq);        /* zero-copy: the flip of frame `seq` of image `handle` completed on the display */
-void gpu_sc_img_timeout(struct gpu_dev *g, u64 handle, u32 seq);    /* fail an unanswered flush without unbinding the cached image */
+int  gpu_sc_img_inflight(const struct gpu_dev *g, u64 handle, u32 seq);  /* frame `seq` of image `handle` is the one the guest's flush waits for (no other image has replaced it) */
 void gpu_sc_img_idle(struct gpu_dev *g);                             /* zero-copy: an image's pending present was answered / retried: a held flush may be presented now */
 void gpu_sc_zc_presenter_reset(struct gpu_dev *g);                   /* the presenter's connection was re-made: every cached image must be imported again (lazily; the bound one now) */
 int  gpu_sc_zc_desc(struct gpu_dev *g, u64 handle, const u32 **desc, u32 *n, u32 *w, u32 *h);   /* the cached image's description (the presenter's retry of a transient import refusal) */

@@ -619,8 +619,8 @@ virtio_gpu_user_framebuffer_create(struct drm_device *dev,
  * LKL L4: the stock commit tail without the wait for vblanks, plus a wait for the commit's flip_done: the page-flip event is now sent when the device completes the
  * flush (virtio_gpu_flip_done), i.e. when the outer compositor showed the frame.  A blocking commit (legacy SETCRTC, a blocking atomic ioctl) therefore returns once its frame
  * was shown, like a commit on hardware that waits for a vblank, and a following non-blocking flip is not refused with EBUSY because the previous event is still due.  A
- * non-blocking commit waits in its work item.  The core completes every flush, at the latest when its presenter disconnects; the core's own timeout bounds a presenter that never
- * answers, and drm_atomic_helper_wait_for_flip_done gives up (with an error message) after 10 s.
+ * non-blocking commit waits in its work item.  The core completes every flush when its frame was shown, however late, or when its presenter disconnects;
+ * drm_atomic_helper_wait_for_flip_done gives up (with an error message) after 10 s.
  */
 static void virtio_gpu_commit_tail(struct drm_atomic_state *state)
 {

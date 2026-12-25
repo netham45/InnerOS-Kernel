@@ -275,7 +275,6 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "scanout_large_rect") == 0) RUN(test_scanout_large_rect);
     if (only == NULL || strcmp(only, "scanout_hotplug") == 0) RUN(test_scanout_hotplug);
     if (only == NULL || strcmp(only, "scanout_hostile") == 0) RUN(test_scanout_hostile);
-    if (only == NULL || strcmp(only, "scanout_frame_timeout") == 0) RUN(test_scanout_frame_timeout);
     if (only == NULL || strcmp(only, "scanout_off") == 0) RUN(test_scanout_off);
     if (only == NULL || strcmp(only, "edid") == 0) RUN(test_edid);
     if (only == NULL || strcmp(only, "scanout_blob") == 0) RUN(test_scanout_blob);

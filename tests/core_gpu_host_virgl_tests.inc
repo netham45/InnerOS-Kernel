@@ -1123,19 +1123,18 @@ static void test_wl_zc(void)
     q = sc_flush_post(210, full, VF_FENCE, 10);
     CHECK(sc_wait(&q, &h, NULL, 4000) == VR_OK && h.fence == 10);
     CHECK(wm_get(WMK_ZCIMG, 0, 1, &r) && r.a[0] == 2);                             /* seq 2 */
-    /* A missing done fails the held flush after the watchdog without unbinding
-     * or releasing the server image; the next flush reimports and succeeds. */
+    /* a frame the compositor never answers is given to it again, in a new image object of the same server image, and then shown */
     io0 = (int)gs().io_errors;
     pthread_mutex_lock(&WM.mu);
     WM.zc_swallow = 1;
     pthread_mutex_unlock(&WM.mu);
     q = sc_flush_post(210, full, VF_FENCE, 11);
-    CHECK(sc_wait(&q, &h, &t1, 1000) != VR_OK);                                    /* the guest's flip fence has its own, short deadline */
-    CHECK(WM_WAIT(wm_count(WMK_ZCIMG, 1) == 1, 3000) && (int)gs().io_errors >= io0 + 1 && scanout_live_is(1));
+    CHECK(WM_WAIT(wm_count(WMK_ZCIMG, 0) == 3, 1000));
     pthread_mutex_lock(&WM.mu);
     WM.zc_swallow = 0;
     pthread_mutex_unlock(&WM.mu);
-    CHECK(wm_count(WMK_ZCMGR, 0) == 1);                                            /* no guest rebind and no server re-export */
+    CHECK(sc_wait(&q, &h, NULL, 6000) == VR_OK && h.fence == 11);
+    CHECK(wm_count(WMK_ZCIMG, 1) == 1 && (int)gs().io_errors == io0 + 1 && scanout_live_is(1));
     q = sc_flush_post(210, full, VF_FENCE, 12);
     CHECK(sc_wait(&q, &h, NULL, 4000) == VR_OK && h.fence == 12);
     CHECK(wm_count(WMK_ZCMGR, 0) == 2 && scanout_live_is(1));
@@ -1150,7 +1149,7 @@ static void test_wl_zc(void)
     CHECK(sc_set_scanout(0, 211, full) == VR_OK);
     CHECK(WM_WAIT(__atomic_load_n(&S.scanout_live, __ATOMIC_SEQ_CST) == 0, 2000));
     CHECK(sc_flush(211, full) == VR_OK);
-    CHECK(wm_count(WMK_ZCIMG, 0) == 4);                                            /* no present went out for the refused image */
+    CHECK(wm_count(WMK_ZCIMG, 0) == 5);                                            /* no present went out for the refused image */
     CHECK(c_ctx_destroy(11) == VR_OK);
     wl_down_all();
     wm_stop();
@@ -1242,6 +1241,26 @@ static void test_wl_zc_venus_blob(void)
         CHECK(sc_wait(&qf, &h, NULL, 4000) == VR_OK);
         CHECK(gs().sc_frames == frames + 2 && gs().ctx_lost == s0.ctx_lost);
     }
+    /* the server loses the program while its last frame is drawn: the desktop's flip of that image is shown as it is, not refused */
+    {
+        const struct srv_log *bind;
+        struct vreq qs, qf;
+        struct vh h;
+        u64 frames;
+
+        CHECK(c_ctx_create(13, 4) == VR_OK && c_blob(13, 26, 2, 3, 0x00c0ffee1234567dull, (u64)W * H * 4, 0) == VR_OK);
+        CHECK(sc_set_blob(26, full, W, H, 2, 4 * W, 0) == VR_OK);
+        bind = srv_nth(-1, 0x111, srv_count(-1, 0x111) - 1);
+        frames = gs().sc_frames;
+        qs = c_submit_post(13, 0, VF_FENCE | VF_RING, 71, "abcd", 4, 4, 1);
+        CHECK(WAIT_STAT32(fences_pending, 1, 3000));
+        qf = sc_flush_post(26, full, 0, 0);
+        CHECK(vg_wait(&qf, NULL, 50) != 0);
+        srv_kill_conn(bind->conn);
+        CHECK(sc_wait(&qs, &h, NULL, 4000) == VR_UNSPEC);
+        CHECK(sc_wait(&qf, &h, NULL, 4000) == VR_OK && gs().sc_frames == frames + 1);
+        CHECK(c_ctx_destroy(13) == VR_OK);
+    }
     wl_down_all();
     wm_stop();
     check_baseline("wl-zc-venus-blob");
@@ -1272,7 +1291,7 @@ static void test_frame_stall_watch(void)
     WM.zc_global = 1;
     pthread_mutex_unlock(&WM.mu);
     gc.flags = LKL_GPU_F_VIRGL;
-    gc.sc_w = 640; gc.sc_h = 480; gc.sc_hz = 30;                                   /* the core's own frame timeout is 8 periods: 264 ms, well after the report */
+    gc.sc_w = 640; gc.sc_h = 480;
     CHECK(wl_up(&gc) == 0);
     CHECK(WM_WAIT(wl_connected(W, H), 5000));
     CHECK(c_ctx_create(11, 2) == VR_OK);
@@ -1298,10 +1317,10 @@ static void test_frame_stall_watch(void)
     r0 = gpu_ft_reports;
     (void)lkl_gpu_frame_watch(0);
     CHECK(gpu_ft_reports == r0);                                                   /* once per frame and stage */
-    CHECK(sc_wait(&q, &h, NULL, 6000) == VR_UNSPEC && h.fence == 22);                /* the core's 8-period frame timeout answers the guest with an error, echoing the fence */
     pthread_mutex_lock(&WM.mu);
     WM.zc_swallow = 0;
     pthread_mutex_unlock(&WM.mu);
+    CHECK(sc_wait(&q, &h, NULL, 6000) == VR_OK && h.fence == 22);                    /* late, but shown */
     CHECK(c_ctx_destroy(11) == VR_OK);
     wl_down_all();
     wm_stop();
@@ -1599,9 +1618,10 @@ static void test_wl_zc_cache(void)
     WM.zc_delay_ms = 30;
     pthread_mutex_unlock(&WM.mu);
     CHECK(WM.zc_bad_present == 0);
-    /* F2: the next create_image is refused with EAGAIN twice: the scanout stays bound, the image is created again (same handle), the frame completes through a real done */
+    /* F2: the next create_image is refused with EAGAIN for as long as a slow render holds the compositor's places: the scanout stays bound, the image is created again (same handle),
+     * the frame completes through a real done */
     pthread_mutex_lock(&WM.mu);
-    WM.zc_eagain = 2;
+    WM.zc_eagain = 20;
     pthread_mutex_unlock(&WM.mu);
     {
         int c0 = wm_count(WMK_ZCMGR, 0), io0 = (int)gs().io_errors;
@@ -1609,7 +1629,7 @@ static void test_wl_zc_cache(void)
         CHECK(sc_set_scanout(0, 402, full) == VR_OK);
         q = sc_flush_post(402, full, VF_FENCE, 600);
         CHECK(sc_wait(&q, &h, NULL, 6000) == VR_OK && h.fence == 600);
-        CHECK(wm_count(WMK_ZCMGR, 0) == c0 + 3);                           /* the original create + two retries */
+        CHECK(wm_count(WMK_ZCMGR, 0) == c0 + 21);                          /* the original create + 20 retries */
         CHECK((int)gs().io_errors == io0);                                 /* a transient refusal is not an error */
     }
     CHECK(WM.zc_bad_present == 0);
@@ -1619,7 +1639,7 @@ static void test_wl_zc_cache(void)
     CHECK(sc_set_scanout(0, 401, full) == VR_OK);
     q = sc_flush_post(401, full, VF_FENCE, 601);
     CHECK(sc_wait(&q, &h, NULL, 4000) == VR_OK && h.fence == 601);
-    CHECK(wm_count(WMK_ZCMGR, 0) == 5);                                    /* 401 was still imported: no new create */
+    CHECK(wm_count(WMK_ZCMGR, 0) == 23);                                   /* 401 was still imported: no new create */
     (void)r;
     CHECK(c_ctx_destroy(11) == VR_OK);
     wl_down_all();
@@ -2445,8 +2465,8 @@ static void test_res_trace_dump(void)
 }
 #endif
 
-/* A missing zero-copy done fails the held guest flush without blocking
- * independent VirGL submissions; later page flips reuse the cached images. */
+/* A flip the compositor hasn't answered, on its own timeline as our guest kernel sends it, holds no VirGL submission; later page flips reuse the
+ * cached images. */
 static void test_virgl_scanout_silent_frame(void)
 {
     struct gcfg gc = GC_DEFAULT;
@@ -2475,18 +2495,19 @@ static void test_virgl_scanout_silent_frame(void)
     }
     CHECK(sc_set_scanout(0, 500, full) == VR_OK);
     wm_set(&WM.zc_swallow, 1);
-    flush = sc_flush_post(500, full, VF_FENCE, 51);
+    flush = sc_flush_post(500, full, VF_FENCE | VF_RING, 51);
     submit = c_submit_post(50, 0, VF_FENCE, 52, words, sizeof(words), sizeof(words), 5);
     CHECK(flush.head >= 0 && submit.head >= 0);
     CHECK(sc_wait(&submit, &h, NULL, 4000) == VR_OK && h.fence == 52);
-    CHECK(sc_wait(&flush, &h, NULL, 6000) == VR_UNSPEC && h.fence == 51);
-    CHECK(gs().fences_pending == 0);
+    CHECK(!vq_done(0, flush.head));
     wm_set(&WM.zc_swallow, 0);
     CHECK(sc_set_scanout(0, 501, full) == VR_OK);
+    CHECK(sc_wait(&flush, &h, NULL, 1000) == VR_OK && h.fence == 51);                /* another buffer replaces the frame before it was shown */
+    CHECK(gs().fences_pending == 0);
     exports = srv_count(-1, 0x10B);
     flush = sc_flush_post(501, full, VF_FENCE, 60);                                 /* the other buffer is shown while the silent image is still the compositor's */
     CHECK(sc_wait(&flush, &h, NULL, 4000) == VR_OK && h.fence == 60);
-    CHECK(WM_WAIT(wm_count(WMK_ZCIMG, 1) == 1, 3000));                              /* ... which is destroyed after its own deadline and imported again by the next frame */
+    CHECK(WM_WAIT(wm_count(WMK_ZCMGR, 0) == 3, 3000) && wm_count(WMK_ZCIMG, 1) == 1);  /* ... which is made again after 2 s, without showing the replaced frame */
     for (u32 i = 0; i < 6; i++) {
         u32 id = 500u + (i & 1u);
 

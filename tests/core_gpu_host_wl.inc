@@ -1220,13 +1220,15 @@ static void test_wl_backoff(void)
     check_baseline("wl_backoff");
 }
 
+/* A picture that takes the compositor long is late, never refused: neither it nor the one behind it. One the compositor never answers is given to it again,
+ * with a new image object, and is shown then. */
 static void test_wl_frame_timeout(void)
 {
     struct gcfg gc = GC_DEFAULT;
     const struct srect full = { 0, 0, 1024, 768 };
-    struct vreq q;
+    struct vreq q, behind;
     struct vh h;
-    long long t0, t1;
+    struct wm_req first, again;
     int imports, io0;
 
     srv_reset();
@@ -1247,34 +1249,27 @@ static void test_wl_frame_timeout(void)
     imports = srv_count(-1, 0x10B);
     io0 = (int)gs().io_errors;
     wm_set(&WM.zc_swallow, 1);
-    t0 = now_ns();
     q = sc_flush_post(1, full, VF_FENCE, 3);
-    CHECK(sc_wait(&q, &h, &t1, 6000) == VR_UNSPEC && h.fence == 3);
-    CHECK(t1 - t0 >= 60ll * 1000000ll && t1 - t0 < 1000ll * 1000000ll);
-    CHECK(scanout_live_is(1));
-    /* The guest's fence expires in eight periods; the compositor image is
-     * still alive and can answer late without re-import or an IO error. */
-    CHECK(wm_count(WMK_ZCIMG, 1) == 0 && wm_count(WMK_ZCMGR, 0) == 1);
-    CHECK((int)gs().io_errors == io0);
+    behind = sc_flush_post(1, full, VF_FENCE, 4);
+    sleep_ms(600);
+    CHECK(!vq_done(0, q.head) && !vq_done(0, behind.head));
     wm_set(&WM.zc_swallow, 0);
-    q = sc_flush_post(1, full, VF_FENCE, 4);
     pthread_mutex_lock(&WM.mu);
     for (int i = 0; i < 8; i++)
         if (WM.zci[i].pend != 0)
             WM.zci[i].due = now_ns() + 25ll * 1000000ll;
     pthread_mutex_unlock(&WM.mu);
-    CHECK(sc_wait(&q, &h, NULL, 4000) == VR_OK && h.fence == 4);
-    CHECK(wm_count(WMK_ZCMGR, 0) == 1 && wm_count(WMK_ZCIMG, 1) == 0 &&
+    CHECK(sc_wait(&q, &h, NULL, 4000) == VR_OK && h.fence == 3);
+    CHECK(sc_wait(&behind, &h, NULL, 4000) == VR_OK && h.fence == 4);
+    CHECK(wm_count(WMK_ZCMGR, 0) == 1 && wm_count(WMK_ZCIMG, 1) == 0 && wm_count(WMK_ZCIMG, 0) == 2 &&
           srv_count(-1, 0x10B) == imports && (int)gs().io_errors == io0);
-    /* A genuinely dead compositor image still retires at its separate
-     * long deadline, and the cached export can then be re-imported. */
     wm_set(&WM.zc_swallow, 1);
     q = sc_flush_post(1, full, VF_FENCE, 5);
-    CHECK(sc_wait(&q, &h, NULL, 1000) == VR_UNSPEC && h.fence == 5);
-    CHECK(wm_count(WMK_ZCIMG, 1) == 0);
-    CHECK(WM_WAIT(wm_count(WMK_ZCIMG, 1) == 1, 3000));
-    CHECK((int)gs().io_errors == io0 + 1);
+    CHECK(WM_WAIT(wm_count(WMK_ZCIMG, 0) == 3, 1000));
     wm_set(&WM.zc_swallow, 0);
+    CHECK(sc_wait(&q, &h, NULL, 6000) == VR_OK && h.fence == 5);
+    CHECK(wm_count(WMK_ZCIMG, 1) == 1 && (int)gs().io_errors == io0 + 1 && scanout_live_is(1));
+    CHECK(wm_count(WMK_ZCIMG, 0) == 4 && wm_get(WMK_ZCIMG, 0, 2, &first) && wm_get(WMK_ZCIMG, 0, 3, &again) && first.a[0] == again.a[0]);
     q = sc_flush_post(1, full, VF_FENCE, 6);
     CHECK(sc_wait(&q, &h, NULL, 1000) == VR_OK && h.fence == 6);
     CHECK(wm_count(WMK_ZCMGR, 0) == 2 && srv_count(-1, 0x10B) == imports);

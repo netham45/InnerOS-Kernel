@@ -16,9 +16,8 @@
  *   SET_SCANOUT_BLOB              scanout 0; a Venus blob (guest pages, or a host SHM object) is exported as a pinned sampled image; any failed export refuses the bind, and no path copies blob rows.
  *   RESOURCE_FLUSH                a flush of the bound resource that intersects the scanout rect queues behind the frame in flight: all queued flushes merge into ONE frame (damage = their
  *                                 union) that is presented when the previous frame's callback arrived and a buffer is free; every merged flush completes at that frame's callback (fenced
- *                                 flushes: the fence signals then; the driver's page-flip event follows, kernel patch L4). A presenter that misses the callback cannot hold a flush beyond
- *                                 eight advertised frame periods: it completes with an error, never pretending that an unshown frame was presented. A flush waiting for a GPU writer fence
- *                                 is exempt: the writer, not a missing presenter callback, gates it, so a hung writer can still reach DRM's ten-second commit timeout.
+ *                                 flushes: the fence signals then; the driver's page-flip event follows, kernel patch L4). A picture that takes long is late, never refused: a flush has no
+ *                                 deadline. It fails only when its image is gone (the presenter refused it, or its server connection was lost).
  *                                 A flush of another resource, or one that misses the scanout, completes at once. While the presenter is disconnected nothing is held.
  *   UPDATE_CURSOR / MOVE_CURSOR   cursorq; a 64x64 (or smaller) ARGB image is read from the backing at UPDATE time; nothing is answered.
  *   fenced order                  fences without ring info are one dma-fence timeline: the driver signals every smaller fence when a larger one arrives.  A fenced command that would
@@ -476,8 +475,6 @@ sc_complete_all(struct gpu_dev *g)
     GPIPE_NOTE(GPN_DROPPED);
     sc->rb_epoch++;                             /* invalidate a detached frame without touching its socket/buffer */
     sc->wait_writers = 0;
-    sc->wait_due_ms = 0;
-    sc->infl_due_ms = 0;
     sc->guest_fallback = 0;
 }
 
@@ -506,7 +503,6 @@ sc_reset_buffers(struct gpu_scanout *sc)
         dev_memset(&sc->owed[i], 0, sizeof(sc->owed[i]));
     }
     sc->shown = -1;
-    sc->infl_due_ms = 0;
     sc->infl_idx = -1;
     sc->last_src = 0;
 }
@@ -532,17 +528,11 @@ sc_wait_writers(struct gpu_dev *g)
         if (c->gen != sc->wait_writer_gen[i] || c->state != GC_LIVE ||
             c->rings == NULL) {
             struct gpu_res *r = sc_res(g, sc->bound);
-            struct gpu_job *j;
-            sc->wait_writers = 0;
-            if (r != NULL && r->nents != 0) {
+
+            if (r != NULL && r->nents != 0)
                 sc->guest_fallback = 1;             /* a dumb buffer still has safe CPU pixels */
-                return 0;
-            }
-            for (j = sc->wait_head; j != NULL; j = j->snext)
-                j->resp_type = VGPU_RESP_ERR_UNSPEC;
-            list_complete(g, &sc->wait_head, &sc->wait_tail);
-            dev_memset(&sc->wait_dmg, 0, sizeof(sc->wait_dmg));
-            return 1;
+            sc->wait_writer_seq[i] = 0;             /* a lost context draws nothing more: the picture is shown as it is */
+            continue;
         }
         if (c->vs.job != NULL && c->vs.fenced && c->vs.ring == 0 && c->vs.sync_value <= seq)
             return 1;                                       /* the writer's stream is still in flight (status pending): its fence is not in the ring yet */
@@ -845,8 +835,6 @@ sc_present(struct gpu_dev *g, int idx, const struct vgpu_rect *dmg,
         sc->guest_fallback = 0;
         sc->wait_writers = 0;
     }
-    sc->wait_due_ms = 0;
-    sc->infl_due_ms = gpu_now_ms() + sc->pace_ms * GPU_SC_FRAME_WAIT_PERIODS;
     sc->infl_idx = idx;
     gpu_ft_list(g, sc->infl_head, GFT_PRESENT, 0);
 }
@@ -1316,10 +1304,16 @@ sc_zc_pump(struct gpu_dev *g, struct gpu_res *r, int src_ok)
     sc->infl_tail = sc->wait_tail;
     sc->infl_idx = 0;
     sc->wait_head = sc->wait_tail = NULL;
-    sc->wait_due_ms = 0;
-    sc->infl_due_ms = gpu_now_ms() + sc->pace_ms * GPU_SC_FRAME_WAIT_PERIODS;
     gpu_ft_list(g, sc->infl_head, GFT_PRESENT, sc->img_seq);
     dev_memset(&sc->wait_dmg, 0, sizeof(sc->wait_dmg));
+}
+
+int
+gpu_sc_img_inflight(const struct gpu_dev *g, u64 handle, u32 seq)
+{
+    const struct gpu_scanout *sc = &g->sc;
+
+    return sc->zc && handle == sc->img_handle && seq == sc->img_seq && sc->infl_idx >= 0;
 }
 
 void
@@ -1327,30 +1321,11 @@ gpu_sc_img_done(struct gpu_dev *g, u64 handle, u32 seq)
 {
     struct gpu_scanout *sc = &g->sc;
 
-    if (!sc->zc || handle != sc->img_handle || seq != sc->img_seq || sc->infl_idx < 0)
+    if (!gpu_sc_img_inflight(g, handle, seq))
         return;                                         /* a stale answer (rebound / replaced image) */
-    sc->infl_due_ms = 0;
     GTL(GTL_FRAME_DONE, 0);
     GPU_PF_DO(sc_pf_end(sc, GPF_FRAME_CALLBACK));
     GPIPE_DONE(g);
-    sc->infl_idx = -1;
-    list_complete(g, &sc->infl_head, &sc->infl_tail);
-    sc_pump(g);
-}
-
-void
-gpu_sc_img_timeout(struct gpu_dev *g, u64 handle, u32 seq)
-{
-    struct gpu_scanout *sc = &g->sc;
-    struct gpu_job *j;
-
-    if (!sc->zc || handle != sc->img_handle || seq != sc->img_seq || sc->infl_idx < 0)
-        return;
-    sc->infl_due_ms = 0;
-    GPU_PF_DO(sc_pf_end(sc, GPF_FRAME_DROP));
-    GPIPE_NOTE(GPN_DROPPED);
-    for (j = sc->infl_head; j != NULL; j = j->snext)
-        j->resp_type = VGPU_RESP_ERR_UNSPEC;
     sc->infl_idx = -1;
     list_complete(g, &sc->infl_head, &sc->infl_tail);
     sc_pump(g);
@@ -1618,9 +1593,6 @@ gpu_sc_frame_done(struct gpu_dev *g)
      * guest job, or repeated same-size rebinding leaks every busy buffer. */
     if (sc->infl_idx < 0)
         return;
-    sc->infl_due_ms = 0;
-    sc->frame_misses = 0;
-    sc->frame_reset_logged = 0;
     GTL(GTL_FRAME_DONE, 0);
     GPU_PF_DO(sc_pf_end(sc, GPF_FRAME_CALLBACK));
     GPIPE_DONE(g);
@@ -1682,8 +1654,6 @@ gpu_sc_connection(struct gpu_dev *g, int connected, u32 w, u32 h)
         __atomic_store_n(&sc->connected, 0, __ATOMIC_RELEASE);
         sc_complete_all(g);                         /* nothing waits on a vanished display */
         sc_reset_buffers(sc);
-        sc->frame_misses = 0;
-        sc->frame_reset_logged = 0;
     } else {
         __atomic_store_n(&sc->connected, 1, __ATOMIC_RELEASE);
     }
@@ -2273,10 +2243,8 @@ do_flush(struct gpu_dev *g, struct gpu_job *j)
         (void)gpu_virgl_mirror_create(g, r);
         gpu_hold_end(g, &h);
     }
-    if (sc->wait_head == NULL) {
+    if (sc->wait_head == NULL)
         sc->guest_fallback = 0;
-        sc->wait_due_ms = gpu_now_ms() + sc->pace_ms * GPU_SC_FRAME_WAIT_PERIODS;
-    }
     j->resp_type = VGPU_RESP_OK_NODATA;
     j->plen = 0;
     j->tl0_ready = 0;
@@ -2477,7 +2445,6 @@ tp_present(struct gpu_scanout *sc, u32 idx, const struct vgpu_rect *damage)
 
 #ifdef LKL_DEV_TEST
 u32 gpu_test_img_refuse;
-u32 gpu_test_frame_swallow;
 #endif
 static int
 tp_img_slot(struct gpu_scanout *sc, u64 handle)
@@ -2568,10 +2535,6 @@ tp_tick(struct gpu_scanout *sc, u64 now)
     }
     if (!sc->tp.pending || now < sc->tp.due_ms)
         return;
-#ifdef LKL_DEV_TEST
-    if (__atomic_load_n(&gpu_test_frame_swallow, __ATOMIC_RELAXED))
-        return;
-#endif
     sc->tp.pending = 0;
     if (sc->shown >= 0)
         gpu_sc_buf_release(sc->g, (u32)sc->shown);  /* the compositor released the previous buffer when it took the new one */
@@ -2697,92 +2660,19 @@ u64
 sc_deadline_ms(struct gpu_dev *g)
 {
     struct gpu_scanout *sc = &g->sc;
-    u64 d;
 
-    if (!sc->started || sc->pres == NULL)
-        return 0;
-    d = sc->pres->deadline_ms != NULL ? sc->pres->deadline_ms(sc) : 0;
-    if (sc->infl_idx >= 0 && sc->infl_due_ms &&
-        (d == 0 || sc->infl_due_ms < d))
-        d = sc->infl_due_ms;
-    if (sc->wait_head != NULL && sc->wait_due_ms &&
-        (!sc->wait_writers || (sc->infl_idx >= 0 && !sc->infl_due_ms)) &&
-        (d == 0 || sc->wait_due_ms < d))
-        d = sc->wait_due_ms;
-    return d;
-}
-
-/* The non-image presenter is headless today: clearing its pending synthetic
- * callback invalidates the old frame before the buffer slots are reused.
- * Never reuse a real presenter's buffer without first invalidating its old
- * callback, or a late callback could complete the next guest flip. */
-static void
-sc_frame_missed(struct gpu_dev *g)
-{
-    struct gpu_scanout *sc = &g->sc;
-
-    if (!sc->headless || sc->infl_idx < 0 || ++sc->frame_misses < 2)
-        return;
-    sc->frame_misses = 0;
-    if (!sc->frame_reset_logged) {
-        lkl_printf("ps5: gpu scanout: frame callback missing twice; resetting presenter buffers\n");
-        sc->frame_reset_logged = 1;
-    }
-    sc->tp.pending = 0;
-    sc_reset_buffers(sc);
-    sc_pump(g);
+    return sc->started && sc->pres != NULL ? sc->pres->deadline_ms(sc) : 0;
 }
 
 void
 sc_tick(struct gpu_dev *g)
 {
     struct gpu_scanout *sc = &g->sc;
-    struct gpu_job *j;
-    u64 now, presenter_due;
+    lkl_u64 ft0;
 
-    if (!sc->started || sc->pres == NULL)
+    if (sc_deadline_ms(g) == 0)
         return;
-    presenter_due = sc->pres->deadline_ms != NULL ? sc->pres->deadline_ms(sc) : 0;
-    if (!presenter_due && (!sc->infl_due_ms || sc->infl_idx < 0) &&
-        (!sc->wait_due_ms || sc->wait_head == NULL ||
-         (sc->wait_writers && (sc->infl_idx < 0 || sc->infl_due_ms))))
-        return;
-    now = gpu_now_ms();
-    if (sc->pres->tick != NULL && presenter_due) {
-        lkl_u64 ft0 = lkl_ft_tsc();
-
-        sc->pres->tick(sc, now);
-        LKL_FT_END("gpu.tick", ft0);
-    }
-    /* Give the presenter its due callback first. A missed callback cannot
-     * keep either the committed flush or the next queued flip until DRM's
-     * ten-second commit timeout. Error replies still echo the flip fence. */
-    if (sc->infl_idx >= 0 && sc->infl_due_ms && now >= sc->infl_due_ms) {
-        sc->infl_due_ms = 0;
-        if (sc->zc) {
-            gpu_sc_img_timeout(g, sc->img_handle, sc->img_seq);
-        } else {
-            GPU_PF_DO(sc_pf_end(sc, GPF_FRAME_TIMEOUT));
-            GPIPE_NOTE(GPN_DROPPED);
-            for (j = sc->infl_head; j != NULL; j = j->snext)
-                j->resp_type = VGPU_RESP_ERR_UNSPEC;
-            list_complete(g, &sc->infl_head, &sc->infl_tail);
-            sc_frame_missed(g);
-            /* Leave the old slot reserved until its callback or a bounded
-             * presenter reset invalidates that callback before reuse. */
-        }
-    }
-    if (sc->wait_head != NULL && sc->wait_due_ms &&
-        (!sc->wait_writers || (sc->infl_idx >= 0 && !sc->infl_due_ms)) &&
-        now >= sc->wait_due_ms) {
-        GPU_PF_DO(sc_pf_gates(sc, 0));
-        GPIPE_NOTE(GPN_DROPPED);
-        for (j = sc->wait_head; j != NULL; j = j->snext)
-            j->resp_type = VGPU_RESP_ERR_UNSPEC;
-        list_complete(g, &sc->wait_head, &sc->wait_tail);
-        dev_memset(&sc->wait_dmg, 0, sizeof(sc->wait_dmg));
-        sc->wait_due_ms = 0;
-        sc->wait_writers = 0;
-        sc_frame_missed(g);
-    }
+    ft0 = lkl_ft_tsc();
+    sc->pres->tick(sc, gpu_now_ms());
+    LKL_FT_END("gpu.tick", ft0);
 }

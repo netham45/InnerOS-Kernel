@@ -1226,8 +1226,6 @@ gft_state(struct gpu_dev *g)
         s->pending_flush = sc->wait_head != NULL;
         s->writers = sc->wait_writers;
         s->infl_idx = sc->infl_idx;
-        s->infl_due_ms = sc->infl_due_ms;
-        s->wait_due_ms = sc->wait_due_ms;
         s->tl0_fence = sc->tl0_head != NULL ? sc->tl0_head->hdr.fence_id : 0;
         gpu_wl_stall_state(g, &s->wl);
     }
@@ -1254,9 +1252,9 @@ gft_report(struct gpu_dev *g, u64 fence, u32 img_seq, u32 used_idx, u32 stage, u
     switch (stage) {
     case GFT_RECV:
     case GFT_PRESENT:
-        lkl_printf("ps5: frame-stall fence=%llu blocked: scanout connected=%d bound=%u pending_flush=%d writers=%d infl_idx=%d infl_due_ms=%llu wait_due_ms=%llu rb_state=%u | lkl-gpu worker runstate=%d timed_kick_wait=%u last_pass_ms=%llu in_service=%d\n",
+        lkl_printf("ps5: frame-stall fence=%llu blocked: scanout connected=%d bound=%u pending_flush=%d writers=%d infl_idx=%d rb_state=%u | lkl-gpu worker runstate=%d timed_kick_wait=%u last_pass_ms=%llu in_service=%d\n",
                    (unsigned long long)fence, s->connected, s->bound, s->pending_flush, s->writers, s->infl_idx,
-                   (unsigned long long)s->infl_due_ms, (unsigned long long)s->wait_due_ms, (u32)__atomic_load_n(&g->sc.rb_state, __ATOMIC_RELAXED), rs,
+                   (u32)__atomic_load_n(&g->sc.rb_state, __ATOMIC_RELAXED), rs,
                    __atomic_load_n(&g->worker_wait, __ATOMIC_RELAXED), (unsigned long long)pass_ms, __atomic_load_n(&g->in_service, __ATOMIC_RELAXED));
         if (stage == GFT_PRESENT)
             gpu_wl_stall_print(&s->wl, now);

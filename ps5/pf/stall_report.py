@@ -20,7 +20,7 @@ Emitter formats (literal printf strings; file:line in ~/lkl-freebsd unless noted
   core/dev/dev_gpu.c:987
     "ps5: frame-stall fence=%llu img_seq=%u stage=%s age_ms=%llu total_ms=%llu\\n"
   core/dev/dev_gpu.c:992
-    "ps5: frame-stall fence=%llu blocked: scanout connected=%d bound=%u pending_flush=%d writers=%d infl_idx=%d infl_due_ms=%llu wait_due_ms=%llu rb_state=%u | lkl-gpu worker runstate=%d timed_kick_wait=%u last_pass_ms=%llu in_service=%d\\n"
+    "ps5: frame-stall fence=%llu blocked: scanout connected=%d bound=%u pending_flush=%d writers=%d infl_idx=%d rb_state=%u | lkl-gpu worker runstate=%d timed_kick_wait=%u last_pass_ms=%llu in_service=%d\\n"
   core/dev/dev_gpu.c:1000
     "ps5: frame-stall fence=%llu blocked: completion order tl0_head_fence=%llu (a flush behind an earlier unanswered fenced job of the device-wide timeline)\\n"
   core/dev/dev_gpu.c:1007 (the only emitter with an irq number)
