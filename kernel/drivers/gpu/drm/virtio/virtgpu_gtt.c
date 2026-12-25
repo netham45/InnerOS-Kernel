@@ -471,6 +471,8 @@ static struct page *vgtt_block_alloc(gfp_t gfp)
 
 static void vgtt_block_put(struct page *page)
 {
+	if (virtio_gpu_contig_unlend(page))
+		return;
 	if (page_zonenum(page) == ZONE_NORMAL)
 		atomic_dec(&vgtt.nnormal);
 	__free_pages(page, VGTT_BLOCK_ORDER);
@@ -563,7 +565,7 @@ static bool vgtt_reclaim(void)
 /*
  * A 2 MiB block for class @cls: its stock, what is free, and for a window the games' stock.  Then, while @clock allows it, this thread makes room in the movable
  * zone: it empties the cheapest place (virtio_gpu_vacate: page cache is dropped, programs' pages move, also to the normal zone), and has programs swapped out when
- * there is nowhere to move them.  Last the normal zone.  NULL: there is nothing left that Linux can free.  Compound: the CPU mapping's fault path may take and drop
+ * there is nowhere to move them.  Last the normal zone, and for a game the screen areas nobody uses.  NULL: there is nothing left that Linux can free.  Compound: the CPU mapping's fault path may take and drop
  * references on any of its pages.
  */
 static struct page *vgtt_block_get(enum vgtt_class cls, bool zero, struct vgtt_clock *clock)
@@ -596,6 +598,8 @@ static struct page *vgtt_block_get(enum vgtt_class cls, bool zero, struct vgtt_c
 		if (freed && ++dry % 4)
 			continue;
 		page = vgtt_block_normal();
+		if (!page && cls == VGTT_GAME)
+			page = virtio_gpu_contig_lend();
 		if (page)
 			break;
 		if (!freed && ++idle == 2)

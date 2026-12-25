@@ -15,6 +15,7 @@ enum vgtt_screen {
 	VGTT_SCREEN_COMPOSITOR,		/* the display server's scanout buffer */
 	VGTT_SCREEN_PROGRAM,		/* a program's, marked for scanout: X11 windows (DRI3), Vulkan images */
 	VGTT_SCREEN_SHARED,		/* a program's, only shared: Wayland windows, and Xwayland's own copies beside an X11 program's */
+	VGTT_SCREEN_LENT,		/* not a buffer: a game's memory is made of its blocks (virtio_gpu_contig_lend) */
 	VGTT_SCREEN_USERS
 };
 
@@ -33,6 +34,8 @@ static inline u64 vgtt_screen_bytes(u32 width, u32 height)
 void virtio_gpu_contig_reserve(void);
 unsigned long virtio_gpu_contig_get(enum vgtt_screen user, unsigned long npages);
 void virtio_gpu_contig_put(unsigned long pfn, unsigned long npages);
+struct page *virtio_gpu_contig_lend(void);
+bool virtio_gpu_contig_unlend(struct page *page);
 void virtio_gpu_contig_fini(void);
 
 #define VGTT_VACATE_ANY		UINT_MAX

@@ -207,6 +207,25 @@ static int __init contig_test(void)
 		got += whole(program[i]);
 	}
 	CHECK(got == VGTT_CONTIG_PROGRAMS, "%lu pieces for a program", got);
+	/* the program finds no other memory: the areas nobody uses are its too, and Linux's again afterwards */
+	{
+		struct page *page, *tmp;
+		LIST_HEAD(blocks);
+
+		for (r = stray = 0; (page = virtio_gpu_contig_lend()); r++) {
+			stray += !in_area(page_to_pfn(page)) || page_to_pfn(page) % SLOT;
+			clear_highpage(page + SLOT - 1);
+			list_add_tail(&page->lru, &blocks);
+		}
+		got = area_in_use();
+		list_for_each_entry_safe(page, tmp, &blocks, lru) {
+			list_del(&page->lru);
+			stray += !virtio_gpu_contig_unlend(page);
+		}
+		pr_emerg("lent to a program: %lu of %lu blocks, %lu not of the areas\n", r, VGTT_CONTIG_CHAIN * SCREEN / SLOT, stray);
+		CHECK(r == VGTT_CONTIG_CHAIN * SCREEN / SLOT && !stray && got == AREA, "%lu blocks, %lu, %lu pages in use", r, stray, got);
+		CHECK(!virtio_gpu_contig_unlend(gpu[0]), "a block of Linux taken for an area's");
+	}
 	t0 = ktime_get_ns();
 	for (i = 0; i < 4; i++)
 		CHECK(!virtio_gpu_contig_get(VGTT_SCREEN_PROGRAM, SCREEN), "a program takes the compositor's pieces");
@@ -223,6 +242,7 @@ static int __init contig_test(void)
 	chain_put(next);
 	for (i = 1; i < VGTT_CONTIG_PROGRAMS; i++)
 		virtio_gpu_contig_put(program[i], SCREEN);
+	CHECK(!virtio_gpu_contig_lend(), "areas lent before the program has its screen buffers");
 	CHECK(!virtio_gpu_contig_get(VGTT_SCREEN_SHARED, SCREEN), "a piece for a copy beside a program's own buffer");
 	if (VGTT_CONTIG_PROGRAMS)
 		virtio_gpu_contig_put(program[0], SCREEN);

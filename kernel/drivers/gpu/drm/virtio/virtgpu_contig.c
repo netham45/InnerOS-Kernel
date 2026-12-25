@@ -15,7 +15,10 @@
  * whole swapchain's pieces, so the next buffers find theirs ready.  The buffers of a swapchain together wait VGTT_CONTIG_WAIT at most, then they are made of ordinary GPU
  * blocks, which the host composites.  Pieces nobody took and pieces given back stay ready for VGTT_CONTIG_LINGER (a compositor that takes a mode change back wants them again)
  * and then return to Linux.
+ *
+ * A game that has its own screen buffers and finds no other memory gets the areas nobody uses, as 2 MiB blocks (virtio_gpu_contig_lend).
  */
+#include <linux/bitmap.h>
 #include <linux/cma.h>
 #include <linux/gfp.h>
 #include <linux/init.h>
@@ -45,6 +48,7 @@ struct contig_piece {
 	struct page *page;		/* its first page; NULL: the area is Linux's */
 	unsigned long npages;
 	enum vgtt_screen user;		/* VGTT_SCREEN_NONE: ready for the next buffer of this size */
+	DECLARE_BITMAP(lent, 512);	/* VGTT_SCREEN_LENT: its 2 MiB blocks a game has; 512 are a buffer of 16384x16384 */
 };
 
 static struct {
@@ -354,6 +358,126 @@ void virtio_gpu_contig_put(unsigned long pfn, unsigned long npages)
 	if (!ready)
 		cma_release(areas[i], page, npages);
 	wake_up_all(&contig.wait);
+}
+
+/* A block of an area that is lent already, or NULL.  contig.lock */
+static struct page *contig_lend_locked(void)
+{
+	int i;
+
+	for (i = 0; i < VGTT_CONTIG_PIECES; i++) {
+		struct contig_piece *p = &contig.piece[i];
+		unsigned long blocks = p->npages >> PIECE_ORDER, at;
+
+		if (!p->page || p->user != VGTT_SCREEN_LENT)
+			continue;
+		at = find_first_zero_bit(p->lent, blocks);
+		if (at < blocks) {
+			__set_bit(at, p->lent);
+			return p->page + (at << PIECE_ORDER);
+		}
+	}
+	return NULL;
+}
+
+/*
+ * 2 MiB of an area nobody uses for a game, not cleared, when there is nothing else.  Only while programs have a swapchain's pieces: before that the game's own
+ * screen buffers would find the areas taken.  NULL: all are in use, or do not empty.
+ */
+struct page *virtio_gpu_contig_lend(void)
+{
+	unsigned int flags = memalloc_flags_save(PF_MEMALLOC_NOCMA);	/* what is moved out of one area must not go into the next */
+	u64 cost[VGTT_CONTIG_PIECES];
+	struct page *block = NULL;
+	int i, k;
+
+	if (!areas[0])
+		goto out;
+	for (i = 0; i < VGTT_CONTIG_PIECES; i++)
+		cost[i] = READ_ONCE(contig.piece[i].page) ? U64_MAX : contig_cost(i);
+	spin_lock(&contig.lock);
+	while (contig.used[VGTT_SCREEN_PROGRAM] + contig.used[VGTT_SCREEN_SHARED] >= VGTT_CONTIG_CHAIN) {
+		struct contig_piece *p;
+		struct page *page;
+
+		block = contig_lend_locked();
+		if (block)
+			break;
+		for (i = 0; i < VGTT_CONTIG_PIECES; i++)		/* one that is ready costs nothing */
+			if (contig.piece[i].page && !contig.piece[i].user)
+				break;
+		if (i < VGTT_CONTIG_PIECES) {
+			p = &contig.piece[i];
+			page = p->page;
+			if (p->npages < cma_get_size(areas[i]) >> PAGE_SHIFT) {	/* for a smaller mode: the rest of the area is Linux's */
+				unsigned long npages = p->npages;
+
+				p->page = NULL;
+				spin_unlock(&contig.lock);
+				cma_release(areas[i], page, npages);
+				cost[i] = 0;
+				spin_lock(&contig.lock);
+				continue;
+			}
+		} else {
+			for (i = 0, k = 1; k < VGTT_CONTIG_PIECES; k++)
+				if (cost[k] < cost[i])
+					i = k;
+			if (cost[i] == U64_MAX)
+				break;
+			cost[i] = U64_MAX;
+			p = &contig.piece[i];
+			if (p->page)
+				continue;
+			p->page = pfn_to_page(PHYS_PFN(cma_get_base(areas[i])));	/* taken, and no block to give yet */
+			p->npages = cma_get_size(areas[i]) >> PAGE_SHIFT;
+			p->user = VGTT_SCREEN_LENT;
+			bitmap_fill(p->lent, 512);
+			spin_unlock(&contig.lock);
+			page = cma_alloc(areas[i], p->npages, PIECE_ORDER, true);
+			spin_lock(&contig.lock);
+			if (!page) {
+				p->page = NULL;
+				p->user = VGTT_SCREEN_NONE;
+				continue;
+			}
+		}
+		p->user = VGTT_SCREEN_LENT;
+		bitmap_zero(p->lent, 512);
+	}
+	spin_unlock(&contig.lock);
+out:
+	memalloc_flags_restore(flags);
+	return block;
+}
+
+/* A game gives a block back; false: it is not one of an area.  The last one gives the area back to Linux. */
+bool virtio_gpu_contig_unlend(struct page *page)
+{
+	unsigned long pfn = page_to_pfn(page), base, npages;
+	struct contig_piece *p;
+	bool empty;
+	int i;
+
+	for (i = 0; areas[0] && i < VGTT_CONTIG_PIECES; i++) {
+		base = PHYS_PFN(cma_get_base(areas[i]));
+		npages = cma_get_size(areas[i]) >> PAGE_SHIFT;
+		if (pfn < base || pfn >= base + npages)
+			continue;
+		p = &contig.piece[i];
+		spin_lock(&contig.lock);
+		__clear_bit((pfn - base) >> PIECE_ORDER, p->lent);
+		empty = bitmap_empty(p->lent, 512);
+		if (empty) {
+			p->page = NULL;
+			p->user = VGTT_SCREEN_NONE;
+		}
+		spin_unlock(&contig.lock);
+		if (empty)
+			cma_release(areas[i], pfn_to_page(base), npages);
+		return true;
+	}
+	return false;
 }
 
 /* No buffer is left, and none is asked for. */
