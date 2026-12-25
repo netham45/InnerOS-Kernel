@@ -1176,8 +1176,6 @@ static void alsa_model(u32 period, u32 buffer, u32 rate_bpms, u32 initial_missin
     srv_reset();
     __atomic_store_n(&S.rate_bpms, rate_bpms, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.initial_missing, initial_missing, __ATOMIC_SEQ_CST);
-    /* One-period initial credit is below the full-target prebuf: the server must replenish received bytes while prebuffering, as PulseAudio does, or no stream can start. */
-    __atomic_store_n(&S.req_in_prebuf, initial_missing == period, __ATOMIC_SEQ_CST);
     CHECK(snd_up(&SC_DEFAULT) == 0);
     CHECK(c_params(buffer, period, 1u << 4, 2, 5, 7) == VS_OK && c_prepare() == VS_OK);
     t_start = last_prog = now_ns();
@@ -1234,11 +1232,11 @@ static void alsa_model(u32 period, u32 buffer, u32 rate_bpms, u32 initial_missin
     check_baseline("alsa-model");
 }
 
-/* the guest-ahead cap: the server never holds the whole guest buffer (at least one period of tx buffers stays pending), whatever credit it offers; tlength follows the formula */
+/* the guest-ahead cap: the server never holds the whole guest buffer (at least one period of tx buffers stays pending), whatever credit it offers; tlength follows the formula, at most 16 KiB (85 ms) */
 static void test_ahead_cap(void)
 {
     static const struct { u32 buf, per, want_tl, want_minreq; } c[] = {
-        { 30720, 1920, 15360, 1920 }, { 16384, 4096, 8192, 4096 }, { 8192, 4096, 4096, 2048 }, { 12288, 4096, 8192, 4096 }, { 65536, 4096, 32768, 4096 }, { 4096 * 256, 4096, 4096 * 128, 4096 },
+        { 30720, 1920, 15360, 1920 }, { 16384, 4096, 8192, 4096 }, { 8192, 4096, 4096, 2048 }, { 12288, 4096, 8192, 4096 }, { 65536, 4096, 16384, 4096 }, { 4096 * 256, 4096, 16384, 4096 },
     };
     unsigned long k;
 
@@ -1259,7 +1257,7 @@ static void test_ahead_cap(void)
         si = srv_info(0);
         if (si.tlength != c[k].want_tl || si.minreq != c[k].want_minreq)
             fprintf(stderr, "ahead_cap case %lu: tlength %u (want %u) minreq %u (want %u)\n", k, si.tlength, c[k].want_tl, si.minreq, c[k].want_minreq);
-        CHECK(si.tlength == c[k].want_tl && si.minreq == c[k].want_minreq && si.prebuf == c[k].want_tl && si.maxlength == 2 * c[k].want_tl);
+        CHECK(si.tlength == c[k].want_tl && si.minreq == c[k].want_minreq && si.prebuf == 4 && si.maxlength == 2 * c[k].want_tl);
         for (i = 0; i + 1 < limit && (u64)(i + 1) * c[k].per <= cap; i++)
             CHECK(tx_wait(&r[i], &s, &lat, 3000) == 0 && s == VS_OK);
         sleep_ms(150);
@@ -1347,8 +1345,8 @@ static void test_trace(void)
  * Invariants checked at every observed completion:
  *   EARLY: completed bytes never run ahead of the sound that really played by more than one period (+ the scheduling slack of the test itself);
  *   XRUN:  hw_ptr == appl_ptr never happens while the application is on time and still writing. */
-/* a server like the real PulseAudio: the sink latency, the minreq / tlength / prebuf it raises the request to (0 = as the device asked) */
-static struct { u64 lat_us; u32 minreq_b, tlength_b, prebuf_b; int short_clip; u32 stop_after_ms; u32 pull_ms, pull_bytes, under_delay_ms; } g_pwx;     /* a staircase sink (real ms are the virtual ones / K), a delayed UNDERFLOW */     /* short_clip: the server never plays (less than prebuf is written): the run ends when hw_ptr reached appl_ptr */
+/* a server like the real PulseAudio: the sink latency, the minreq / tlength it raises the request to (0 = as the device asked) */
+static struct { u64 lat_us; u32 minreq_b, tlength_b; u32 stop_after_ms; u32 pull_ms, pull_bytes, under_delay_ms; } g_pwx;     /* a staircase sink (real ms are the virtual ones / K), a delayed UNDERFLOW */
 
 struct pwcfg {
     u32 pf, bf, ahead;           /* period / buffer in frames, periods written before START */
@@ -1356,12 +1354,10 @@ struct pwcfg {
     unsigned K;                  /* clock scale */
     long stop_after;             /* stop writing after this many periods (-1: never): the late application */
     int eager;                   /* the aplay shape: the whole buffer at START, then a period as soon as there is room (no timer) */
-    u32 prebuf_periods;          /* the server grants this prebuf (periods; 0 = what the device asked for) */
-    int req_prebuf;              /* the server REQUESTs for every block received while prebuffering */
-    long pause_at, pause_periods;/* the application stops writing after this many periods for this many period times (an underrun and a re-prebuffer), then resumes with `ahead` periods at once */
+    long pause_at, pause_periods;/* the application stops writing after this many periods for this many period times (an underrun), then resumes with `ahead` periods at once */
 };
 struct pwres {
-    long periods_done, early, xruns, skipped, late_ticks, early_prebuf;
+    long periods_done, early, xruns, skipped, late_ticks;
     long long t_last_post_v, max_drain_gap_v;   /* the last write; the longest silence (no completion) from it on: ALSA's drain gives up after buffer_size * 1.1 / rate of it (EIO) */
     long long t_hw_eq_appl_v, t_srv_empty_v, t0_v;    /* virtual ns; 0 = never */
     long long max_early_bytes;
@@ -1384,10 +1380,6 @@ static void pw_run(const struct pwcfg *c, struct pwres *r, const char *name)
     memset(r, 0, sizeof(*r));
     srv_reset();
     __atomic_store_n(&S.rate_bpms, 192u * c->K, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&S.prebuf_override, c->prebuf_periods * c->pf * 4u, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&S.req_in_prebuf, c->req_prebuf, __ATOMIC_SEQ_CST);
-    if (g_pwx.prebuf_b)
-        __atomic_store_n(&S.prebuf_override, g_pwx.prebuf_b, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.tlength_override, g_pwx.tlength_b, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.minreq_override, g_pwx.minreq_b, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.pull_ms, g_pwx.pull_ms ? (g_pwx.pull_ms / c->K ? g_pwx.pull_ms / c->K : 1) : 0, __ATOMIC_SEQ_CST);
@@ -1415,7 +1407,7 @@ static void pw_run(const struct pwcfg *c, struct pwres *r, const char *name)
     CHECK(c_start() == VS_OK);
     t0v = r->t0_v = vnow_ns();
     deadline_v = t0v + pvns;
-    while ((done < posted || posted < total || !(r->t_hw_eq_appl_v && (r->t_srv_empty_v || g_pwx.short_clip))) && vnow_ns() - t0v < (long long)((c->sim_s + 30.0) * 1e9)) {
+    while ((done < posted || posted < total || !(r->t_hw_eq_appl_v && r->t_srv_empty_v)) && vnow_ns() - t0v < (long long)((c->sim_s + 30.0) * 1e9)) {
         long long nowv = vnow_ns();
         int got = 0;
 
@@ -1437,10 +1429,8 @@ static void pw_run(const struct pwcfg *c, struct pwres *r, const char *name)
             }
             si = srv_info(0);                                               /* read AFTER the completion was observed: the sound can only have played more by now */
             consumed = si.received > si.queue ? si.received - si.queue : 0;
-            if (hw > consumed + P + slack_b && !g_pwx.short_clip) {
+            if (hw > consumed + P + slack_b) {
                 r->early++;
-                if (!si.playing)                                            /* the server is (still / again) prebuffering: nothing plays, so this is a completion on the strength of a REQUEST */
-                    r->early_prebuf++;
                 if ((long long)(hw - consumed - P) > r->max_early_bytes)
                     r->max_early_bytes = (long long)(hw - consumed - P);
             }
@@ -1466,7 +1456,7 @@ static void pw_run(const struct pwcfg *c, struct pwres *r, const char *name)
                 r->t_hw_eq_appl_v = vnow_ns();
             if (!r->t_srv_empty_v && si.received >= appl && si.queue == 0)
                 r->t_srv_empty_v = vnow_ns();
-            if (r->t_hw_eq_appl_v && (r->t_srv_empty_v || g_pwx.short_clip))
+            if (r->t_hw_eq_appl_v && r->t_srv_empty_v)
                 break;
         }
         if (!stopped_writing && posted < total && (c->stop_after >= 0 && posted >= c->stop_after)) {
@@ -1512,8 +1502,8 @@ static void pw_run(const struct pwcfg *c, struct pwres *r, const char *name)
     }
     (void)tick;
     r->periods_done = done;
-    fprintf(stderr, "pw %s: %ld/%ld periods, early %ld (max %lld B), early-in-prebuf %ld, xruns %ld, skipped %ld, late %ld, hw==appl at %.1f ms, server dry at %.1f ms (virtual, from START), drain %.1f ms, longest drain silence %.1f ms\n", name, done, posted,
-            r->early, r->max_early_bytes, r->early_prebuf, r->xruns, r->skipped, r->late_ticks, r->t_hw_eq_appl_v ? (double)(r->t_hw_eq_appl_v - t0v) / 1e6 : -1.0,
+    fprintf(stderr, "pw %s: %ld/%ld periods, early %ld (max %lld B), xruns %ld, skipped %ld, late %ld, hw==appl at %.1f ms, server dry at %.1f ms (virtual, from START), drain %.1f ms, longest drain silence %.1f ms\n", name, done, posted,
+            r->early, r->max_early_bytes, r->xruns, r->skipped, r->late_ticks, r->t_hw_eq_appl_v ? (double)(r->t_hw_eq_appl_v - t0v) / 1e6 : -1.0,
             r->t_srv_empty_v ? (double)(r->t_srv_empty_v - t0v) / 1e6 : -1.0, r->t_hw_eq_appl_v && r->t_last_post_v ? (double)(r->t_hw_eq_appl_v - r->t_last_post_v) / 1e6 : -1.0, (double)r->max_drain_gap_v / 1e6);
     CHECK(c_stop() == VS_OK);
     {
@@ -1532,7 +1522,7 @@ static void pw_run(const struct pwcfg *c, struct pwres *r, const char *name)
 /* (a) PipeWire: 5 periods written at START, then one period per period of (virtual) time: a minute of playback without a single XRUN and with completion bound to the real playback */
 static void test_pw_timed(void)
 {
-    struct pwcfg c = { 512, 8192, 5, 60.0, 4, -1, 0, 0, 0, 0, 0 };
+    struct pwcfg c = { 512, 8192, 5, 60.0, 4, -1, 0, 0, 0 };
     struct pwres r;
 
     pw_run(&c, &r, "512/8192");
@@ -1543,7 +1533,7 @@ static void test_pw_timed(void)
 /* (b) aplay: the whole buffer at START, a period whenever there is room: still never hw_ptr == appl_ptr while data keeps coming, and the completions follow playback */
 static void test_pw_aplay(void)
 {
-    struct pwcfg c = { 512, 8192, 5, 12.0, 4, -1, 1, 0, 0, 0, 0 };
+    struct pwcfg c = { 512, 8192, 5, 12.0, 4, -1, 1, 0, 0 };
     struct pwres r;
 
     pw_run(&c, &r, "aplay 512/8192");
@@ -1556,7 +1546,7 @@ static void test_pw_aplay(void)
 /* (c) the late application: it stops writing; hw_ptr reaches appl_ptr (the XRUN) only when the written sound has really played, within one period */
 static void test_pw_late(void)
 {
-    struct pwcfg c = { 512, 8192, 5, 20.0, 4, 120, 0, 0, 0, 0, 0 };
+    struct pwcfg c = { 512, 8192, 5, 20.0, 4, 120, 0, 0, 0 };
     struct pwres r;
     long long dry_vs_hw;
 
@@ -1579,7 +1569,7 @@ static void test_pw_sizes(void)
     unsigned i;
 
     for (i = 0; i < sizeof(g) / sizeof(g[0]); i++) {
-        struct pwcfg c = { g[i].pf, g[i].bf, g[i].bf / g[i].pf >= 5 ? 4 : 3, 8.0, 2, -1, 0, 0, 0, 0, 0 };
+        struct pwcfg c = { g[i].pf, g[i].bf, g[i].bf / g[i].pf >= 5 ? 4 : 3, 8.0, 2, -1, 0, 0, 0 };
         struct pwres r;
         char nm[64];
 
@@ -1587,37 +1577,6 @@ static void test_pw_sizes(void)
         pw_run(&c, &r, nm);
         CHECK(r.early == 0 && r.xruns == 0 && r.periods_done >= (long)(8.0 * 48000 / g[i].pf) - 1);
     }
-}
-
-/* ---- REQUESTs during PREBUFFERING are credit, not playback ------------------------------------------------------------------------------------------------------------------ */
-/* PulseAudio / pa_peer send REQUESTs while a stream prebuffers (the data it received was replenished); the device must not read them as consumption: nothing is being played yet.  The application
- * prefills LESS than the prebuf the server grants, then writes one period per period. */
-static void test_pw_prebuf(void)
-{
-    struct pwcfg c = { 512, 8192, 5, 8.0, 2, -1, 0, 7, 1, 0, 0 };         /* (1) prebuf 7 periods > 5 prefilled, the server REQUESTs while prebuffering */
-    struct pwres r;
-    const long periods8 = (long)(8.0 * 48000 / 512) - 1;
-
-    /* A server that REQUESTs for what it received while prebuffering (PulseAudio / pa_peer): those REQUESTs are credit, not playback, even those that reach the device after it modelled the start of playback
-     * (the first few ms after the start absorb up to the bytes held then): completions never run ahead of the sound by more than the design's one period, and never before the server starts. */
-    pw_run(&c, &r, "prebuf+requests");
-    CHECK(r.early == 0 && r.early_prebuf == 0 && r.xruns == 0 && r.periods_done >= periods8);
-    c.req_prebuf = 0;                                                        /* (2) the same server that sends no REQUEST while prebuffering: exact */
-    pw_run(&c, &r, "prebuf-silent");
-    CHECK(r.early == 0 && r.early_prebuf == 0 && r.xruns == 0 && r.periods_done >= periods8);
-    c.prebuf_periods = 5;                                                    /* (3) server clamps prebuf down to the five periods already prefilled */
-    c.req_prebuf = 1;
-    pw_run(&c, &r, "prebuf-reached");
-    CHECK(r.early == 0 && r.early_prebuf == 0 && r.xruns == 0 && r.periods_done >= periods8);
-    c.prebuf_periods = 7;                                                    /* (4) an underrun, then prebuffering again, REQUESTs included */
-    c.pause_at = 100;
-    c.pause_periods = 60;
-    c.sim_s = 12.0;
-    pw_run(&c, &r, "underflow+re-prebuf");
-    CHECK(r.early == 0 && r.early_prebuf == 0 && r.xruns == 0 && r.periods_done >= 1000);
-    c.req_prebuf = 0;
-    pw_run(&c, &r, "underflow+re-prebuf-silent");
-    CHECK(r.early == 0 && r.early_prebuf == 0 && r.xruns == 0 && r.periods_done >= 1000);
 }
 
 /* ---- DRAIN: the end of a stream against a server like the real PulseAudio -------------------------------------------------------------------------------------------------- */
@@ -1634,13 +1593,12 @@ static void pw_drain_check(const struct pwres *r, long long limit_v_ns)
 
 static void test_pw_drain(void)
 {
-    struct pwcfg c = { 512, 8192, 5, 6.0, 2, -1, 0, 0, 1, 0, 0 };
+    struct pwcfg c = { 512, 8192, 5, 6.0, 2, -1, 0, 0, 0 };
     struct pwres r;
 
-    g_pwx.lat_us = 50000;                                                    /* real PulseAudio on the null sink: 50 ms of sink latency, minreq 3840, tlength 19200, prebuf 15364 */
+    g_pwx.lat_us = 50000;                                                    /* a sink that can't go below 50 ms: minreq 3840, tlength 19200 */
     g_pwx.minreq_b = 3840;
     g_pwx.tlength_b = 19200;
-    g_pwx.prebuf_b = 15364;
     pw_run(&c, &r, "drain: mmap, 5 periods in flight");                      /* (a) the end of an mmap-timed stream: 5 periods written ahead */
     CHECK(r.xruns == 0 && r.periods_done >= 500);
     pw_drain_check(&r, 120000000ll);
@@ -1656,26 +1614,15 @@ static void test_pw_drain(void)
     pw_run(&c, &r, "drain: after underflow");
     CHECK(r.xruns == 0);
     pw_drain_check(&r, 120000000ll);
-    c.pause_at = 0;                                                          /* (d) the same with the application's own prebuf-sized prefill (the device's prebuf, small server prebuf) */
-    g_pwx.prebuf_b = 0;
-    c.sim_s = 3.0;
-    pw_run(&c, &r, "drain: small prebuf");
-    CHECK(r.xruns == 0);
-    pw_drain_check(&r, 120000000ll);
-    /* (e) the end of a SHORT sound: less than prebuf (15364 B) is ever written, so the server never plays it before the stream is stopped; the application then calls snd_pcm_drain().  The device
-     * is told nothing, so it must presume the drain once the application is silent: the buffers complete at the sound's pace, no silence of ALSA's patience (187 ms) */
-    g_pwx.short_clip = 1;
-    c.pause_at = 0;
-    c.ahead = 5;
-    c.sim_s = 6 * 512 / 48000.0 + 0.001;                                     /* 6 periods = 12288 B */
-    g_pwx.prebuf_b = 15364;
+    c.pause_at = 0;                                                          /* (d) a short sound: 6 periods, less than the server's target */
+    c.sim_s = 6 * 512 / 48000.0 + 0.001;
     pw_run(&c, &r, "drain: short sound");
     CHECK(r.xruns == 0 && r.periods_done == 6);
     pw_drain_check(&r, 150000000ll);
-    c.pause_at = 40;                                                         /* (f) an underflow, then less than prebuf: 5 periods in a burst and 1 more, then the drain */
+    c.pause_at = 40;                                                         /* (e) an underflow, then less than the target: 5 periods in a burst and 1 more, then the drain */
     c.pause_periods = 30;
     c.sim_s = 46 * 512 / 48000.0 + 0.001;
-    pw_run(&c, &r, "drain: sub-prebuf after underflow");
+    pw_run(&c, &r, "drain: a few periods after an underflow");
     CHECK(r.xruns == 0 && r.periods_done == 46);
     pw_drain_check(&r, 150000000ll);
     memset(&g_pwx, 0, sizeof(g_pwx));
@@ -1686,7 +1633,7 @@ static void test_pw_drain(void)
  * and when ALSA gives up on a drain anyway (the guest STOPs) what the guest handed over is not lost. */
 static void test_pw_peer_tail(void)
 {
-    struct pwcfg c = { 512, 8192, 8, 6.0, 2, -1, 0, 0, 0, 0, 0 };
+    struct pwcfg c = { 512, 8192, 8, 6.0, 2, -1, 0, 0, 0 };
     struct pwres r;
 
     g_pwx.lat_us = 50000;

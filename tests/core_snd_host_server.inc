@@ -14,8 +14,6 @@
 #define PA_CMD_AUTH 8u
 #define PA_CMD_NAME 9u
 #define PA_CMD_DRAIN 12u
-#define PA_CMD_FLUSH 42u
-#define PA_CMD_PREBUF 60u
 #define PA_CMD_REQUEST 61u
 #define PA_CMD_OVERFLOW 62u
 #define PA_CMD_UNDERFLOW 63u
@@ -71,6 +69,12 @@ struct srv_conn {
     u64 last_pull, dry_since;
     u32 drain_tag;
     u64 last_tick;
+    /* S.speaker: what comes out of the loudspeaker (srv_speaker) */
+    u64 speaker_ns;                                 /* the end of what the sink has rendered */
+    int in_prebuf;
+    u64 heard, silent, gap_bytes;                   /* bytes of sound so far / of silence since the last of them / of silence between sounds */
+    u32 gaps;
+    u64 heard_ms;                                   /* when the last sound so far ends */
     u8 *rx;
     u64 rx_len, rx_cap;
     u32 frames, max_frame, violations, bad_frames;
@@ -100,7 +104,8 @@ static struct {
     u32 pull_ms, pull_bytes;                         /* a sink that pulls pull_bytes from the stream every pull_ms (pa_peer / PulseAudio's null sink: ~9.8 KB / 51 ms: a staircase, and REQUESTs in those steps); 0 = a continuous sink */
     u32 under_delay_ms;                              /* UNDERFLOW is sent this long after the queue ran empty (pa_peer: 106 ms), not at once */
     u32 tlength_override, minreq_override;           /* the tlength / minreq the CREATE reply grants (0 = as asked): PulseAudio raises both with the sink latency */
-    int req_in_prebuf;                              /* REQUEST for every memblock received while prebuffering (PulseAudio / pa_peer: "or while prebuffering") */
+    int speaker;                                    /* the sink is PulseAudio's null sink (srv_speaker), not the simpler one of rate_bpms */
+    u32 speaker_late_ms;                            /* ... and it begins with a new stream this much later: it had rendered silence ahead while nothing played */
     u64 lat_us;                                     /* the sink latency the CREATE reply reports (0 = 20000): with the minreq it bounds how far playback can run ahead of the REQUESTs */
     int no_replies_after_create;                    /* answer nothing after the CREATE reply (REQUEST flow only) */
     int create_gate;                                 /* CREATE is not answered while nonzero (a stalled server) */
@@ -501,6 +506,65 @@ static void srv_ack_drain(struct srv_conn *c, u32 tag)
     srv_ctl(c, &w);
 }
 
+/* What a sink that can choose its latency renders at once (fix_playback_buffer_attr in protocol-native.c). */
+static u64 srv_block(const struct srv_conn *c)
+{
+    return c->early_requests || c->tlength <= 2 * c->minreq ? c->minreq : c->tlength - 2 * c->minreq;
+}
+
+/* A stream on PulseAudio 17's null sink, at playback speed (module-null-sink.c, protocol-native.c, memblockq.c).  The sink renders one block at a time, always when the last one has been heard.  What the stream does not have then is silence, and the stream prebuffers again; when it goes on, the silence rendered ahead is taken back
+ * (a rewind).  The caller holds S.mu. */
+static void srv_speaker(struct srv_conn *c, u32 *req, int *under, int *ack)
+{
+    const u64 now = (u64)now_ns(), block = srv_block(c);
+
+    if (c->speaker_ns == 0) {
+        c->speaker_ns = now + __atomic_load_n(&S.speaker_late_ms, __ATOMIC_RELAXED) * 1000000ull;
+        c->in_prebuf = 1;
+    }
+    if (c->in_prebuf && c->queue > 0 && (c->queue >= c->prebuf || c->drain_pending)) {
+        c->in_prebuf = 0;
+        if (c->silent > 0 && c->speaker_ns > now) {
+            u64 back = (c->speaker_ns - now) * 192 / 1000000;
+
+            if (back > c->silent)
+                back = c->silent;
+            c->silent -= back;
+            c->speaker_ns -= back * 1000000 / 192;
+        }
+    }
+    while (now >= c->speaker_ns) {
+        const u64 take = c->in_prebuf ? 0 : c->queue < block ? c->queue : block;
+
+        if (take > 0) {
+            if (c->heard > 0 && c->silent > 0) {
+                c->gaps++;
+                c->gap_bytes += c->silent;
+            }
+            c->silent = 0;
+            c->heard += take;
+            c->queue -= take;
+            c->missing_acc += take;
+            c->heard_ms = (c->speaker_ns + take * 1000000 / 192) / 1000000;
+            c->underflow_sent = 0;
+        } else if (c->drain_pending && c->queue == 0) {
+            *ack = 1;
+            c->drain_pending = 0;
+        }
+        if (take < block) {
+            c->silent += block - take;
+            c->in_prebuf = 1;
+            if (!c->underflow_sent && c->heard > 0 && !c->drain_pending)
+                *under = c->underflow_sent = 1;
+        }
+        c->speaker_ns += block * 1000000 / 192;
+    }
+    if (c->missing_acc >= c->minreq || (c->missing_acc > 0 && c->in_prebuf)) {
+        *req = (u32)c->missing_acc;
+        c->missing_acc = 0;
+    }
+}
+
 /* The simulated sink: consumes queued bytes at rate_bpms, requests refills in steps of at least minreq, signals UNDERFLOW, acknowledges DRAIN. */
 static void srv_tick(struct srv_conn *c)
 {
@@ -516,7 +580,10 @@ static void srv_tick(struct srv_conn *c)
         pthread_mutex_unlock(&S.mu);
         return;
     }
-    if (rate) {
+    if (__atomic_load_n(&S.speaker, __ATOMIC_RELAXED)) {
+        dtag = c->drain_tag;
+        srv_speaker(c, &req, &under, &ack);
+    } else if (rate) {
         if (!c->playing && (c->queue >= c->prebuf || c->drain_pending) && c->queue > 0)
             c->playing = 1;
         if (c->playing) {
@@ -681,7 +748,7 @@ static void srv_handle_ctl(struct srv_conn *c, const u8 *pl, u32 len)
         if (t.err || t.pos != t.len || n_formats != 0 || sink_index != 0xffffffffu || !isnull || syncid != 0 || fmt != 3 || ch != 2 || rate != 48000)
             ok = 0;
         for (i = 0; i < 16; i++)
-            if (b[i])
+            if (b[i] && i != 10)
                 ok = 0;
     bad_create:
         if (!ok || t.err) {
@@ -709,6 +776,8 @@ static void srv_handle_ctl(struct srv_conn *c, const u8 *pl, u32 len)
             }
             if (__atomic_load_n(&S.minreq_override, __ATOMIC_RELAXED))
                 mr = __atomic_load_n(&S.minreq_override, __ATOMIC_RELAXED);
+            if (pre > gtl + 4 - mr)
+                pre = gtl + 4 - mr;
             c->maxlength = gmax; c->tlength = gtl; c->prebuf = pre; c->minreq = mr;
             c->corked = corked; c->adjust_latency = b[8]; c->volume_set = b[9]; c->early_requests = b[10];
             snprintf(c->media_name, sizeof(c->media_name), "%s", mn);
@@ -730,7 +799,9 @@ static void srv_handle_ctl(struct srv_conn *c, const u8 *pl, u32 len)
             {
                 u64 lat = __atomic_load_n(&S.lat_us, __ATOMIC_RELAXED);
 
-                if (lat == 0)
+                if (__atomic_load_n(&S.speaker, __ATOMIC_RELAXED))
+                    lat = srv_block(c) * 1000 / 192;
+                else if (lat == 0)
                     lat = 20000;
                 sw_c(&w, 'U'); sw_be(&w, (u32)(lat >> 32)); sw_be(&w, (u32)lat);
             }
@@ -748,7 +819,7 @@ static void srv_handle_ctl(struct srv_conn *c, const u8 *pl, u32 len)
             srv_reply(c, cmd, tag, &w);
             return;
         }
-        if (__atomic_load_n(&S.rate_bpms, __ATOMIC_RELAXED)) {
+        if (__atomic_load_n(&S.rate_bpms, __ATOMIC_RELAXED) || __atomic_load_n(&S.speaker, __ATOMIC_RELAXED)) {
             pthread_mutex_lock(&S.mu);
             c->drain_pending = 1;
             c->drain_tag = tag;
@@ -764,39 +835,6 @@ static void srv_handle_ctl(struct srv_conn *c, const u8 *pl, u32 len)
         }
         return;
     }
-    case PA_CMD_FLUSH:
-    case PA_CMD_PREBUF: {
-        u32 chan = tr_u32(&t);
-        u32 dropped = 0, old_drain = 0;
-
-        if (t.err || t.pos != t.len || chan != c->channel) {
-            sw_hdr(&w, PA_CMD_ERROR, tag);
-            sw_u32(&w, 5);
-            srv_reply(c, cmd, tag, &w);
-            return;
-        }
-        pthread_mutex_lock(&S.mu);
-        if (cmd == PA_CMD_FLUSH) {
-            dropped = (u32)c->queue;
-            c->queue = 0;
-            c->playing = 0;
-            c->last_pull = c->dry_since = 0;
-            c->underflow_sent = 0;
-            if (c->drain_pending) {
-                old_drain = c->drain_tag;
-                c->drain_pending = 0;
-            }
-        }
-        pthread_mutex_unlock(&S.mu);
-        if (dropped)
-            srv_send_request(c, dropped);               /* the queue space made available by FLUSH */
-        if (old_drain)
-            srv_ack_drain(c, old_drain);
-        sw_hdr(&w, PA_CMD_REPLY, tag);
-        srv_ctl(c, &w);
-        return;
-    }
-
     case PA_CMD_DELETE: {
         u32 chan = tr_u32(&t);
         pthread_mutex_lock(&S.mu);
@@ -831,7 +869,7 @@ static void *srv_conn_main(void *arg)
     for (;;) {
         u32 len, chan, fl;
         struct pollfd pf = { c->fd, POLLIN, 0 };
-        int pr = poll(&pf, 1, __atomic_load_n(&S.rate_bpms, __ATOMIC_RELAXED) ? 1 : 20);
+        int pr = poll(&pf, 1, __atomic_load_n(&S.rate_bpms, __ATOMIC_RELAXED) || __atomic_load_n(&S.speaker, __ATOMIC_RELAXED) ? 1 : 20);
 
         if (pr < 0 && errno != EINTR)
             break;
@@ -851,7 +889,7 @@ static void *srv_conn_main(void *arg)
         if (chan == 0xffffffffu) {
             srv_handle_ctl(c, pl, len);
         } else {                                     /* a memblock */
-            int bad = 0, was_prebuf;
+            int bad = 0;
 
             pthread_mutex_lock(&S.mu);
             if (chan != c->channel || fl != 0 || d[8] || d[9] || d[10] || d[11] || d[12] || d[13] || d[14] || d[15] || (len & 3u) != 0 || len == 0)
@@ -881,10 +919,7 @@ static void *srv_conn_main(void *arg)
 
                 l->conn = c->id; l->cmd = PA_CMD_MEMBLOCK; l->tag = 0; l->len = len;
             }
-            was_prebuf = !c->playing && !c->drain_pending;
             pthread_mutex_unlock(&S.mu);
-            if (was_prebuf && __atomic_load_n(&S.req_in_prebuf, __ATOMIC_RELAXED))
-                srv_send_request(c, len);                /* replenish credit for what was received: NOT playback */
         }
         srv_tick(c);
     }
@@ -1088,7 +1123,7 @@ static void srv_kill_conn(int conn)
 }
 
 /* ---- test-side accessors and injectors -------------------------------------------------------------------------------------------------------------------------- */
-struct srv_info { u64 granted, received, queue; u32 frames, max_frame, violations, bad_frames, tlength, maxlength, prebuf, minreq, channel, version; int created, deleted, drain_pending, corked, alive, playing; u64 rx_len; u8 cookie_zero; char media_name[64], app_name[64]; u64 first_ms, last_ms; };
+struct srv_info { u64 granted, received, queue, heard, gap_bytes, heard_ms; u32 gaps, early_requests; u32 frames, max_frame, violations, bad_frames, tlength, maxlength, prebuf, minreq, channel, version; int created, deleted, drain_pending, corked, alive, playing; u64 rx_len; u8 cookie_zero; char media_name[64], app_name[64]; u64 first_ms, last_ms; };
 
 static struct srv_info srv_info(int conn)
 {
@@ -1110,6 +1145,7 @@ static struct srv_info srv_info(int conn)
         r.drain_pending = c->drain_pending; r.corked = c->corked; r.alive = c->alive; r.rx_len = c->rx_len; r.cookie_zero = c->cookie_zero;
         memcpy(r.media_name, c->media_name, sizeof(r.media_name));
         memcpy(r.app_name, c->app_name, sizeof(r.app_name));
+        r.heard = c->heard; r.gaps = c->gaps; r.gap_bytes = c->gap_bytes; r.heard_ms = c->heard_ms; r.early_requests = (u32)c->early_requests;
         r.first_ms = c->first_byte_ms;
         r.last_ms = c->last_byte_ms;
     }

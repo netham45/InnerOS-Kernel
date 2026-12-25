@@ -325,20 +325,17 @@ tx_latency(struct snd_dev *d)
 
 /* ---- the playback model ---------------------------------------------------------------------------------------------------------------------------------------- */
 /* A tx buffer completes (the driver advances hw_ptr by it) when the sound has been PLAYED, not when its bytes were written: ALSA reads hw_ptr == appl_ptr as an underrun, and a client that
- * keeps only a few periods ahead would see every burst of completions as one.  played = the bytes the server has consumed from the stream.  The server tells us coarsely (REQUEST = space that
- * playback freed, in steps of its minreq / the sink's block), so between REQUESTs the model runs on the clock at the stream's byte rate while the server is playing:
- *   played(t) = anchor_bytes + (t - anchor_ms) * 192,  clamped to [consumed_total - window, consumed_total + window]  and  <= written,  never decreasing,
- * where consumed_total (the REQUESTs that arrived while the server was playing) is evidence of CONSUMPTION, which is not the same as sound: a sink that renders ahead (PulseAudio's null sink pulls up to its latency from the
- * stream before it is audible and REQUESTs in steps of that) is up to `window` ahead of the audible sound, so the evidence only bounds the clock to within a window from below, and the bytes consumed but not yet requested are bounded by window = max(minreq, the sink's latency from the CREATE reply)
- * (an upper bound that also stops the clock for a sink that no longer consumes).  The server plays once it holds prebuf bytes (or after DRAIN) and stops when the queue is empty (UNDERFLOW). */
+ * keeps only a few periods ahead would see every burst of completions as one.  The server plays whatever it holds (the stream has no prebuffer to speak of, see stream_attr) and says what it has read
+ * from the stream by its REQUESTs, in steps of its minreq / the sink's block.  Between them the model runs on the clock at the stream's byte rate: pl_bytes, at pl_ms, advances by 192 bytes per ms and
+ * stays within a window of what the server has read, and never beyond what was written:
+ *   from below, because a sink that renders ahead has read up to its latency more than is audible;  from above, because the server may have read up to a minreq more than it said.
+ * A server that starts late or stops reading stops the model a window later, and the model goes on from there: it never jumps over the time that nothing played. */
 
 #ifdef LKL_DEV_TEST
 unsigned snd_test_time_scale = 1;                       /* host tests run a scaled clock (their nanouptime import): waits are in real ms */
 #define SND_WAIT_SCALE(ms) ((ms) / snd_test_time_scale < 1 ? 1 : (ms) / snd_test_time_scale)
-#define SND_PB_ABSORB_MS (8u * snd_test_time_scale)     /* in the (scaled) clock's milliseconds: 8 real ones */
 #else
 #define SND_WAIT_SCALE(ms) (ms)
-#define SND_PB_ABSORB_MS 8u
 #endif
 /* Virtio-snd has no PCM_CLOSE opcode: XRUN hw_free sends RELEASE before
  * SET_PARAMS/PREPARE, just like a real close.  Allow a brief reuse window;
@@ -355,121 +352,30 @@ pl_window(const struct snd_dev *d)
     return lat > p->minreq ? lat : p->minreq;
 }
 
-/* How long the application may stay silent before a server that still prebuffers is presumed to be DRAINing: snd_pcm_drain() gives up after buffer_size * 1.1 / rate (>= 100 ms) without a completion
- * and the driver is told nothing about it, while a stream holding less than prebuf is never played by the server (PulseAudio clamps the requested full-target prebuf below tlength): the end of a
- * short sound or of an application that stopped after an underflow.  2.5 periods (30 .. 100 ms) is longer than any application's write interval and shorter than ALSA's patience. */
+/* The bytes of this run that the server has said it read.  What it still held of the run before comes first. */
 static u64
-pl_idle_ms(const struct snd_dev *d)
+pl_read(const struct snd_pa *p)
 {
-    u64 t = d->period_bytes * 5u / 2u / SND_BYTES_PER_MS;
+    u64 held = spa_queued(p);
 
-    return t < 30 ? 30 : (t > 100 ? 100 : t);
+    return p->written_total > held ? p->written_total - held : 0;
 }
 
-static u64
-pl_played(struct snd_dev *d, u64 now)
-{
-    const struct snd_pa *p = &d->pa;
-    u64 w = p->written_total, req = p->consumed_total, v, lo, hi;
-
-    v = d->pl_anchor_bytes + (d->pl_playing ? (now - d->pl_anchor_ms) * SND_BYTES_PER_MS : 0);
-    lo = req < w ? req : w;
-    lo = lo > pl_window(d) ? lo - pl_window(d) : 0;                 /* consumption leads the audible sound by up to the sink's render-ahead */
-    hi = d->pl_idle || d->pl_drain ? w : req + pl_window(d);      /* a drained / idle stream plays out whatever the evidence says */
-    if (hi > w)
-        hi = w;
-    if (v > hi)
-        v = hi;
-    if (v < lo)
-        v = lo;
-    if (v < d->pl_hi)
-        v = d->pl_hi;
-    d->pl_hi = v;
-    return v;
-}
-
-/* Start / stop the model's clock according to what the server holds. */
 static void
 pl_update(struct snd_dev *d, u64 now)
 {
     const struct snd_pa *p = &d->pa;
-    u64 v = pl_played(d, now), held = p->written_total - v;
+    u64 read = pl_read(p), window = pl_window(d), v = d->pl_bytes + (now - d->pl_ms) * SND_BYTES_PER_MS;
 
-    if (!d->pl_playing && !d->pl_idle && !d->pl_drain && held > 0 && held < (p->prebuf ? p->prebuf : 4u) && now >= d->pl_last_write_ms + pl_idle_ms(d))
-        d->pl_idle = 1;
-    if (!d->pl_playing) {
-        if (held > 0 && (held >= (p->prebuf ? p->prebuf : 4u) || d->pl_drain || d->pl_idle)) {
-            d->pl_playing = 1;
-            d->pl_anchor_ms = now;
-            d->pl_anchor_bytes = v;
-            d->pb_pending = held;                       /* everything the server holds was received while it prebuffered */
-            d->pb_until_ms = now + SND_PB_ABSORB_MS;
-        }
-    } else if (held == 0) {
-        d->pl_playing = 0;                              /* the queue ran dry: the server underflows */
-        d->pl_idle = 0;
-        d->pl_anchor_bytes = v;
-    }
-}
-
-/* REQUEST bytes that arrived since the last call.  While the server PLAYS they are space that playback freed: evidence of consumption.  While it PREBUFFERS (it has not started: it holds less than prebuf and
- * nothing played) a REQUEST only replenishes credit for data it RECEIVED: no evidence (PulseAudio and pa_peer do send them: "or while prebuffering").  The server starts playing between our writes and
- * those REQUESTs: the ones that arrive within a few ms of the start are, up to the bytes it had received by then (pb_pending), still that replenishment (a server that sends none loses nothing: its
- * first consumption REQUEST comes minreq / 192 ms after it started, later than that window).  A REQUEST for data the model already believes played (the clock ran ahead of the evidence, or the
- * queue ran dry) is accepted up to pl_hi, so the server-held estimate never drifts and the guest-ahead cap cannot starve. */
-static void
-pl_classify_requests(struct snd_dev *d, u64 now)
-{
-    struct snd_pa *p = &d->pa;
-    u64 n = p->req_batch, room;
-
-    if (n == 0)
-        return;
-    p->req_batch = 0;
-    pl_update(d, now);
-    if (d->pl_playing && d->pb_pending > 0) {
-        u64 a = now <= d->pb_until_ms && n > 0 ? (n < d->pb_pending ? n : d->pb_pending) : 0;
-
-        d->pb_pending -= a;
-        p->absorbed_total += a;
-        n -= a;
-        if (now > d->pb_until_ms)
-            d->pb_pending = 0;
-    }
-    if (d->pl_playing) {
-        p->consumed_total += n;
-        return;
-    }
-    room = d->pl_hi > p->consumed_total ? d->pl_hi - p->consumed_total : 0;
-    p->consumed_total += n < room ? n : room;
-}
-
-static void
-pl_underflow(struct snd_dev *d, u64 now)
-{
-    struct snd_pa *p = &d->pa;
-
-    p->consumed_total = p->written_total;               /* everything it was given has been consumed (and re-prebuffering begins) */
-    p->req_batch = 0;
-    d->pb_pending = 0;
-    p->absorbed_total = 0;
-    d->pl_idle = 0;
-
-    d->pl_hi = p->written_total;                        /* the server consumed everything it was given */
-    d->pl_anchor_bytes = p->written_total;
-    d->pl_anchor_ms = now;
-    d->pl_playing = 0;
-}
-
-static void
-pl_reset(struct snd_dev *d)
-{
-    d->pl_playing = 0;
-    d->pl_drain = 0;
-    d->pl_idle = 0;
-    d->pl_last_write_ms = 0;
-    d->pb_pending = d->pb_until_ms = d->pa.absorbed_total = 0;
-    d->pl_anchor_ms = d->pl_anchor_bytes = d->pl_hi = 0;
+    if (v > read + window)
+        v = read + window;
+    if (v > p->written_total)
+        v = p->written_total;
+    if (v + window < read)
+        v = read - window;
+    if (v > d->pl_bytes)
+        d->pl_bytes = v;
+    d->pl_ms = now;
 }
 
 static void
@@ -553,12 +459,10 @@ watch_pause(struct snd_dev *d, struct snd_pa *p)
     p->watch_gen = 0;                                   /* an event already queued for the old registration is stale */
 }
 
-/* The draining connection is done: delete its stream (best effort) and close it. */
+/* A draining connection is done: delete its stream (best effort) and close it. */
 static void
-zombie_finish(struct snd_dev *d)
+zombie_finish(struct snd_dev *d, struct snd_pa *z)
 {
-    struct snd_pa *z = &d->zpa;
-
     if (z->fd < 0)
         return;
     watch_pause(d, z);
@@ -596,13 +500,15 @@ stream_lost(struct snd_dev *d, int e)
 }
 
 /* Retire the host PA stream on ordinary RELEASE, changed PCM parameters, or
- * expired XRUN RELEASE grace.  A dirty ordinary stream drains on `zpa`; grace
- * expiry discards its tail so it can close immediately. */
+ * expired XRUN RELEASE grace.  A dirty ordinary stream drains in `zpa`, beside
+ * the ones before it: short sounds end faster than the server plays them.  An
+ * expired one has nothing left and closes immediately. */
 static void
 stream_retire(struct snd_dev *d)
 {
-    struct snd_pa *p = &d->pa;
+    struct snd_pa *p = &d->pa, *z = &d->zpa[0];
     int e = 0;
+    u32 i;
 
     d->lazy_open = 0;
     if (p->fd < 0)
@@ -616,13 +522,16 @@ stream_retire(struct snd_dev *d)
     watch_pause(d, p);
     if (p->dirty)
         e = spa_send_drain(d, p);
-    if (e == 0 && p->ndrain > 0) {
-        zombie_finish(d);                               /* a second stream retires while the first still drains: the first is cut */
-        dev_memcpy(&d->zpa, p, sizeof(*p));
+    if (e == 0 && p->drain_tag != 0) {
+        for (i = 0; i < SND_ZOMBIES && z->fd >= 0; i++)
+            if (d->zpa[i].fd < 0 || d->zpa[i].deadline_ms < z->deadline_ms)
+                z = &d->zpa[i];
+        zombie_finish(d, z);                            /* all of them still play: the oldest is cut */
+        dev_memcpy(z, p, sizeof(*p));
         spa_init(p);
-        d->zpa.deadline_ms = snd_now_ms() + d->zpa.tlength / SND_BYTES_PER_MS + d->cfg.io_timeout_ms;
-        if (watch_arm(d, &d->zpa, SND_CK_ZOMB) != 0)
-            zombie_finish(d);
+        z->deadline_ms = snd_now_ms() + z->tlength / SND_BYTES_PER_MS + d->cfg.io_timeout_ms;
+        if (watch_arm(d, z, SND_CK_ZOMB + (u32)(z - d->zpa)) != 0)
+            zombie_finish(d, z);
         return;
     }
     if (e == 0)
@@ -630,50 +539,27 @@ stream_retire(struct snd_dev *d)
     spa_close(d, p);
 }
 
-/* A new PCM run starts at byte zero even though its PulseAudio connection is
- * retained.  FLUSH drops the previous run's tail and PREBUF restores the
- * server's startup threshold after a normal STOP sent DRAIN.  Credit belongs
- * to the persistent server stream, not to the run, and must not be reset. */
-static int
+/* A new PCM run starts at byte zero, also on a PulseAudio stream that is kept:
+ * what the server still holds of the last run plays first.  Credit belongs to
+ * the server stream, not to the run, and must not be reset. */
+static void
 stream_rewind(struct snd_dev *d)
 {
-    struct snd_pa *p = &d->pa;
-    struct snd_job *j;
-    int e;
-
-    if (p->stream == 0) {
-        d->xrun_pending = 0;
-        pl_reset(d);
-        return 0;
-    }
-    if (p->written_total != 0 || d->pl_drain) {
-        e = spa_send_reset(d, p, d->pl_drain);
-        if (e != 0) {
-            stream_lost(d, e);
-            return e;
-        }
-    }
-    /* The prior run's written-but-uncompleted buffers were discarded, not
-     * played.  STOPPED may also have new unsent tx buffers: leave those for
-     * START rather than failing them with the old run. */
-    while ((j = wbq_pop(d)) != NULL)
-        tx_complete(d, j, VSND_S_IO_ERR);
-    p->written_total = 0;
-    p->requested_total = 0;
-    p->consumed_total = 0;
-    p->req_batch = 0;
-    pl_reset(d);
+    d->pa.written_total = 0;
+    d->pl_bytes = 0;
     d->xrun_pending = 0;
     d->starved = d->capped = 0;
-    return 0;
 }
 
 /* CREATE_PLAYBACK_STREAM's attributes from the SET_PARAMS values. */
 static void
 stream_attr(const struct snd_dev *d, struct spa_attr *a)
 {
-    u32 t = (d->buffer_bytes / 2 / d->period_bytes) * d->period_bytes;      /* half the guest buffer, at least two periods, at most buffer - period */
+    u32 t = d->buffer_bytes / 2;        /* half the guest buffer, but no more than the server needs (it can't be taken back when the guest stops), at least two periods, at most buffer - period */
 
+    if (t > SND_SERVER_BYTES)
+        t = SND_SERVER_BYTES;
+    t = t / d->period_bytes * d->period_bytes;
     if (t < 2 * d->period_bytes)
         t = 2 * d->period_bytes;
     if (t > d->buffer_bytes - d->period_bytes)
@@ -681,8 +567,9 @@ stream_attr(const struct snd_dev *d, struct spa_attr *a)
     a->tlength = t;
     a->maxlength = 2 * t;
     a->minreq = t >= 2 * d->period_bytes ? d->period_bytes : d->period_bytes / 2;
-    /* Fill the target before playback.  PulseAudio clamps 16384 requested bytes to 14340 at the default 48 kHz stream: this costs only START/restart latency, not steady-state latency (tlength/minreq are unchanged). */
-    a->prebuf = a->tlength;
+    /* Every frame plays as soon as the server has it, as on a sound card.  A server that waits for more never plays the end of a sound, or a short one, and after a gap it stays silent until the target
+     * is full again.  How much is kept in reserve is the guest's choice, by when it STARTs and how far it writes ahead. */
+    a->prebuf = 4;
 }
 
 /* connect + AUTH, then the kqueue registration: SET_CLIENT_NAME and CREATE_PLAYBACK_STREAM follow as the replies arrive (stream_opened), without a time limit: a server that stalls delays the
@@ -706,7 +593,6 @@ stream_open(struct snd_dev *d)
         spa_close(d, p);
         return e;
     }
-    pl_reset(d);
     return 0;
 }
 
@@ -722,7 +608,7 @@ stream_opened(struct snd_dev *d)
     e = spa_open_step(d, p, &a);
     if (e == 0 && p->stream != 0) {
         SST_ADD(streams_live, 1);
-        pl_reset(d);
+        stream_rewind(d);
         d->stall_since = snd_now_ms();
     }
     return e;
@@ -788,6 +674,7 @@ tx_pump(struct snd_dev *d)
             tx_complete(d, j, VSND_S_BAD_MSG);
             return 1;
         }
+        pl_update(d, snd_now_ms());                     /* what is written now plays from now on */
 #ifdef LKL_SND_TRACE
         {
             u64 t0 = snd_now_ms();
@@ -805,14 +692,7 @@ tx_pump(struct snd_dev *d)
         }
         j->off += n;
         d->stall_since = snd_now_ms();
-        d->pl_last_write_ms = d->stall_since;
-        {
-            int in_window = d->pl_playing && d->stall_since <= d->pb_until_ms;     /* the server may not have noticed that it started yet: this block is prebuffer too */
-
-            pl_update(d, d->stall_since);
-            if (in_window && d->pl_playing)
-                d->pb_pending += n;
-        }
+        d->xrun_pending = 0;
     }
     if (j->off == j->len) {                             /* fully written: it completes when the sound has played (wb_pump) */
         (void)txq_pop(d);
@@ -828,15 +708,14 @@ static int
 wb_pump(struct snd_dev *d)
 {
     struct snd_job *j;
-    u64 now, v, lead = d->period_bytes;
+    u64 now, lead = d->period_bytes;
     int did = 0;
 
     if (d->wb_head == NULL || d->state != SS_RUNNING || d->pa.stream == 0)
         return 0;
     now = snd_now_ms();
     pl_update(d, now);
-    v = d->pl_hi;
-    while ((j = d->wb_head) != NULL && v + lead >= j->end) {
+    while ((j = d->wb_head) != NULL && d->pl_bytes + lead >= j->end) {
         (void)wbq_pop(d);
         tx_complete(d, j, VSND_S_OK);
         did = 1;
@@ -846,13 +725,13 @@ wb_pump(struct snd_dev *d)
     return did;
 }
 
-/* Milliseconds until the head written buffer becomes due: 0 = due now, UINT64_MAX = no time-based answer (not playing, or the server's evidence must advance first). */
+/* Milliseconds until the head written buffer becomes due: 0 = due now, UINT64_MAX = no time-based answer (not running, or the server must read on first). */
 static u64
 wb_due_in(struct snd_dev *d, u64 now)
 {
     const struct snd_pa *p = &d->pa;
     struct snd_job *j = d->wb_head;
-    u64 need, hi, t;
+    u64 need;
 
     if (j == NULL || d->state != SS_RUNNING || p->stream == 0)
         return ~0ull;
@@ -860,21 +739,11 @@ wb_due_in(struct snd_dev *d, u64 now)
     if (j->end <= d->period_bytes)
         return 0;
     need = j->end - d->period_bytes;
-    if (d->pl_hi >= need)
+    if (d->pl_bytes >= need)
         return 0;
-    hi = p->consumed_total + pl_window(d);
-    if (hi > p->written_total)
-        hi = p->written_total;
-    if (!d->pl_playing && !d->pl_drain && p->written_total > d->pl_hi) {               /* the server prebuffers: the idle presumption is the next event */
-        t = d->pl_last_write_ms + pl_idle_ms(d);
-        return t > now ? t - now : 0;
-    }
-    if (d->pl_idle || d->pl_drain)
-        hi = p->written_total;
-    if (!d->pl_playing || need > hi)
+    if (need > pl_read(p) + pl_window(d))
         return ~0ull;
-    t = d->pl_anchor_ms + (need - d->pl_anchor_bytes + SND_BYTES_PER_MS - 1) / SND_BYTES_PER_MS;
-    return t > now ? t - now : 0;
+    return (need - d->pl_bytes + SND_BYTES_PER_MS - 1) / SND_BYTES_PER_MS;
 }
 
 /* ---- control requests ------------------------------------------------------------------------------------------------------------------------------------------ */
@@ -980,10 +849,8 @@ do_set_params(struct snd_dev *d, struct snd_job *j)
     d->release_deadline_ms = 0;
     if (d->pa.fd >= 0 && (d->buffer_bytes != p.buffer_bytes || d->period_bytes != p.period_bytes))
         stream_retire(d);                               /* only a real PCM configuration change replaces the host stream */
-    else if (stream_rewind(d) != 0) {
-        ctl_reply(d, j, VSND_S_IO_ERR);
-        return;
-    }
+    else
+        stream_rewind(d);
     d->buffer_bytes = p.buffer_bytes;
     d->period_bytes = p.period_bytes;
     d->features = p.features;
@@ -1025,13 +892,9 @@ do_pcm_simple(struct snd_dev *d, struct snd_job *j, u32 code)
             status = VSND_S_BAD_MSG;
             break;
         }
-        tx_fail_all(d, d->pa.stream != 0 && d->pa.written_total > d->pa.consumed_total
-                       ? SND_WHY_LOST : SND_WHY_RELEASED); /* flushed, unplayed buffers cannot complete OK */
+        tx_fail_all(d, SND_WHY_RELEASED);
         d->release_deadline_ms = 0;
-        if (stream_rewind(d) != 0) {
-            status = VSND_S_IO_ERR;
-            break;
-        }
+        stream_rewind(d);
         d->lazy_open = d->pa.fd < 0;                     /* a prepared-but-never-started PCM still opens lazily */
         SND_TR_CODE(3);
         d->state = SS_PREPARED;
@@ -1039,10 +902,6 @@ do_pcm_simple(struct snd_dev *d, struct snd_job *j, u32 code)
     case VSND_R_PCM_START:
         if (d->state != SS_PREPARED && d->state != SS_STOPPED) {
             status = VSND_S_BAD_MSG;
-            break;
-        }
-        if (d->pa.stream != 0 && d->state == SS_STOPPED && stream_rewind(d) != 0) {
-            status = VSND_S_IO_ERR;
             break;
         }
         if (d->pa.fd < 0 && d->lazy_open) {
@@ -1069,17 +928,7 @@ do_pcm_simple(struct snd_dev *d, struct snd_job *j, u32 code)
             break;
         }
         SND_TR_CODE(2);
-        d->state = SS_STOPPED;
-        if (d->pa.stream != 0 && d->pa.dirty && !d->xrun_pending) {
-            int e = spa_send_drain(d, &d->pa);
-
-            if (e != 0)
-                stream_lost(d, e);
-            else {
-                d->pl_drain = 1;                        /* a normal STOP plays out the tail; XRUN recovery need not wait for it */
-                pl_update(d, snd_now_ms());
-            }
-        }
+        d->state = SS_STOPPED;                          /* the server plays on until it has nothing left */
         break;
     default:                                            /* RELEASE */
         if (d->state == SS_UNSET || d->state == SS_RUNNING) {
@@ -1201,25 +1050,28 @@ handle_job(struct snd_dev *d, struct snd_job *j)
 static void
 handle_event(struct snd_dev *d, const struct snd_evt *ev)
 {
-    u32 kind = SND_CK_KIND(ev->cookie), gen = SND_CK_GEN(ev->cookie), events = 0;
+    u32 kind = SND_CK_KIND(ev->cookie), gen = SND_CK_GEN(ev->cookie), events = 0, i;
     struct snd_pa *p;
+    u64 held;
     int e;
 
     if (kind == SND_CK_PUMP) {                          /* the kqueue wait failed for good: no event can be delivered any more */
         __atomic_store_n(&d->kq_broken, 1, __ATOMIC_RELEASE);
         stream_lost(d, SB_ECONNRESET);
-        zombie_finish(d);
+        for (i = 0; i < SND_ZOMBIES; i++)
+            zombie_finish(d, &d->zpa[i]);
         return;
     }
-    if (kind != SND_CK_SOCK && kind != SND_CK_ZOMB)
+    if (kind != SND_CK_SOCK && (kind < SND_CK_ZOMB || kind >= SND_CK_ZOMB + SND_ZOMBIES))
         return;
-    p = kind == SND_CK_SOCK ? &d->pa : &d->zpa;
+    p = kind == SND_CK_SOCK ? &d->pa : &d->zpa[kind - SND_CK_ZOMB];
     if (p->fd < 0 || p->watch_gen == 0 || p->watch_gen != gen) {
         SND_TR_STALE();
         return;                                         /* stale */
     }
     SND_TR_EVENT();
     p->watch_gen = 0;                                   /* one-shot: consumed */
+    held = spa_queued(p);
     if ((ev->flags & LKL_KQ_EV_ERROR) != 0 || ((ev->flags & LKL_KQ_EV_EOF) != 0 && ev->data <= 0))
     {
         e = SB_ECONNRESET;                              /* the server closed its end */
@@ -1230,25 +1082,21 @@ handle_event(struct snd_dev *d, const struct snd_evt *ev)
         e = stream_opened(d);
     if (e == 0 && (events & SPA_EV_DRAIN_ACK) != 0)
         SND_TR_CODE(11);
-    if (e == 0 && kind == SND_CK_ZOMB && (events & SPA_EV_DRAIN_ACK) != 0) {
-        zombie_finish(d);
+    if (e == 0 && kind != SND_CK_SOCK && (events & SPA_EV_DRAIN_ACK) != 0) {
+        zombie_finish(d, p);
         return;
     }
     if (e == 0 && kind == SND_CK_SOCK) {
         if ((events & SPA_EV_REQUEST) != 0) {
-            const u64 now = snd_now_ms(), consumed = p->consumed_total;
-
-            pl_classify_requests(d, now);
             /* A REQUEST is credit, not necessarily playback. Writes and
              * completions refresh the deadline themselves; only evidence of
              * newly consumed PCM can extend it while neither is possible. */
-            if (p->consumed_total > consumed && consumed < p->written_total)
-                d->stall_since = now;
+            if (spa_queued(p) < held)
+                d->stall_since = snd_now_ms();
             SND_TR_CODE(8);
             SND_TR_REQUEST_TIME();
         }
         if ((events & SPA_EV_UNDERFLOW) != 0) {
-            pl_underflow(d, snd_now_ms());
             if (d->state == SS_RUNNING)
                 d->xrun_pending = 1;
             SND_TR_CODE(9);
@@ -1262,7 +1110,7 @@ handle_event(struct snd_dev *d, const struct snd_evt *ev)
         if (kind == SND_CK_SOCK)
             stream_lost(d, e);
         else
-            zombie_finish(d);
+            zombie_finish(d, p);
     }
 }
 
@@ -1279,7 +1127,7 @@ evq_push(struct snd_dev *d, u64 cookie, lkl_s64 data, u32 flags)
         e->flags = flags;
         d->evq_tail++;
     } else {
-        d->evq_dropped++;                               /* cannot happen: at most two armed registrations */
+        d->evq_dropped++;                               /* cannot happen: at most one armed registration per connection */
     }
     lkl_host_hlock_unlock(d->lock);
 }
@@ -1415,6 +1263,7 @@ do_teardown(struct snd_dev *d)
 {
     void *td = dev_curthread();
     struct snd_job *j;
+    u32 i;
 
     while ((j = txq_pop(d)) != NULL)                    /* the guest is gone: nothing is completed */
         job_put(d, j);
@@ -1423,7 +1272,8 @@ do_teardown(struct snd_dev *d)
     if (d->pa.stream != 0)
         SST_SUB(streams_live, 1);
     spa_close(d, &d->pa);
-    spa_close(d, &d->zpa);
+    for (i = 0; i < SND_ZOMBIES; i++)
+        spa_close(d, &d->zpa[i]);
     if (d->pump_up) {
         __atomic_store_n(&d->pump_stop, 1, __ATOMIC_RELEASE);
         lkl_host_wake(&d->pump_stop);
@@ -1452,6 +1302,7 @@ static void
 check_deadlines(struct snd_dev *d)
 {
     u64 now = snd_now_ms(), io = d->cfg.io_timeout_ms;
+    u32 i;
 
     if (d->pa.stream != 0 && d->state == SS_RUNNING && (d->tx_head != NULL || d->wb_head != NULL) && now - d->stall_since >= io) {
         SST_ADD(io_timeouts, 1);
@@ -1461,15 +1312,17 @@ check_deadlines(struct snd_dev *d)
         SST_ADD(io_timeouts, 1);
         stream_lost(d, SB_ETIMEDOUT);
     }
-    if (d->zpa.fd >= 0 && (now >= d->zpa.deadline_ms || (d->zpa.rx_since_ms != 0 && now - d->zpa.rx_since_ms >= io)))
-        zombie_finish(d);
+    for (i = 0; i < SND_ZOMBIES; i++) {
+        struct snd_pa *z = &d->zpa[i];
+
+        if (z->fd >= 0 && (now >= z->deadline_ms || (z->rx_since_ms != 0 && now - z->rx_since_ms >= io)))
+            zombie_finish(d, z);
+    }
     if (d->state == SS_RELEASED && d->release_deadline_ms != 0 && now >= d->release_deadline_ms) {
         d->release_deadline_ms = 0;
-        /* XRUN RELEASE discards old PCM, never drains it after the grace.
-         * Otherwise a dirty tail or old DRAIN ack would turn the expired
-         * stream into a live zombie and keep the sink active for seconds. */
+        /* The server ran dry before the grace began: nothing is left to
+         * drain, and a drain would keep the sink active for longer. */
         d->pa.dirty = 0;
-        d->pa.ndrain = 0;
         stream_retire(d);
     }
 }
@@ -1479,6 +1332,7 @@ static u32
 next_wait_ms(struct snd_dev *d)
 {
     u64 now = snd_now_ms(), io = d->cfg.io_timeout_ms, best = SND_IDLE_MS, t;
+    u32 i;
 
     if (d->pa.stream != 0 && d->state == SS_RUNNING && (d->tx_head != NULL || d->wb_head != NULL)) {
         t = d->stall_since + io;
@@ -1491,10 +1345,14 @@ next_wait_ms(struct snd_dev *d)
         t = d->pa.rx_since_ms + io;
         best = t > now ? (t - now < best ? t - now : best) : 1;
     }
-    if (d->zpa.fd >= 0) {
-        t = d->zpa.deadline_ms;
-        if (d->zpa.rx_since_ms != 0 && d->zpa.rx_since_ms + io < t)
-            t = d->zpa.rx_since_ms + io;
+    for (i = 0; i < SND_ZOMBIES; i++) {
+        const struct snd_pa *z = &d->zpa[i];
+
+        if (z->fd < 0)
+            continue;
+        t = z->deadline_ms;
+        if (z->rx_since_ms != 0 && z->rx_since_ms + io < t)
+            t = z->rx_since_ms + io;
         best = t > now ? (t - now < best ? t - now : best) : 1;
     }
     if (d->state == SS_RELEASED && d->release_deadline_ms != 0) {
@@ -1776,7 +1634,8 @@ lkl_dev_snd_add(const struct lkl_snd_cfg *cfg, int *id_out)
     d->dir_fd = -1;
     d->kq = -1;
     spa_init(&d->pa);
-    spa_init(&d->zpa);
+    for (i = 0; i < SND_ZOMBIES; i++)
+        spa_init(&d->zpa[i]);
     d->state = SS_UNSET;
     d->evq_cap = SND_EVQ;
     d->jobs = dev_alloc(SND_JOBS * sizeof(struct snd_job));

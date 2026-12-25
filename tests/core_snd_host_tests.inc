@@ -22,7 +22,8 @@ static void srv_reset(void)
     __atomic_store_n(&S.slow_ms, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.lat_us, g_lat_default, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.prebuf_override, 0, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&S.req_in_prebuf, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.speaker, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.speaker_late_ms, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.tlength_override, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.pull_ms, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.pull_bytes, 0, __ATOMIC_SEQ_CST);
@@ -388,7 +389,7 @@ static void test_stream_basic(void)
     CHECK(n == 3 && cmds[0] == 8 && cmds[1] == 9 && cmds[2] == 3);                    /* AUTH, SET_CLIENT_NAME, CREATE_PLAYBACK_STREAM */
     si = srv_info(0);
     CHECK(si.version == 35 && si.cookie_zero && si.created && si.bad_frames == 0 && si.violations == 0);
-    CHECK(si.tlength == DEF_BUFFER / 2 && si.maxlength == DEF_BUFFER && si.minreq == DEF_PERIOD && si.prebuf == DEF_BUFFER / 2 && !si.corked);
+    CHECK(si.tlength == DEF_BUFFER / 2 && si.maxlength == DEF_BUFFER && si.minreq == DEF_PERIOD && si.prebuf == 4 && si.early_requests && !si.corked);
     CHECK(strcmp(si.app_name, "InnerOS Audio") == 0 && strcmp(si.media_name, "InnerOS Audio playback") == 0);
     CHECK(si.granted == DEF_BUFFER / 2);                                                  /* the initial REQUEST credit */
     st = gs();
@@ -426,21 +427,20 @@ static void test_stream_basic(void)
     CHECK(srv_rx_equals(0, g_exp, g_exp_len));
     si = srv_info(0);
     CHECK(si.violations == 0 && si.bad_frames == 0 && si.max_frame <= 32768);
-    /* STOP drains once; a second STOP is an illegal transition; START/STOP without new data drains nothing */
+    /* STOP and START leave the server's stream alone; a second STOP is an illegal transition; RELEASE drains once and deletes */
     CHECK(c_stop() == VS_OK);
-    CHECK(WAIT_COND(srv_count(0, 12) == 1, 2000));
     CHECK(c_stop() == VS_BAD);
     CHECK(c_start() == VS_OK && c_stop() == VS_OK);
     sleep_ms(100);
-    CHECK(srv_count(0, 12) == 1 && srv_count(0, 4) == 0);
-    CHECK(srv_count(0, PA_CMD_FLUSH) == 1 && srv_count(0, PA_CMD_PREBUF) == 1);     /* STOP->START keeps the stream, discards the old tail and restores prebuffer */
-    CHECK(c_release() == VS_OK);                                                       /* nothing written since the drain: deleted at once */
+    CHECK(srv_count(0, 12) == 0 && srv_count(0, 4) == 0);
+    CHECK(c_release() == VS_OK);
+    CHECK(WAIT_COND(srv_count(0, 12) == 1, 2000));
     CHECK(WAIT_COND(srv_count(0, 4) == 1 && !srv_conn_alive(0), 2000));
     st = gs();
     CHECK(st.tx_buffers == 7 && st.tx_ok == 7 && st.tx_io_err == 0 && st.tx_bytes == g_exp_len && st.pa_bytes_out == g_exp_len);
-    if (!(st.pa_requests == 5 && st.stops == 3 && st.starts == 2 && st.releases == 1 && st.prepares == 1))
+    if (!(st.pa_requests == 4 && st.stops == 3 && st.starts == 2 && st.releases == 1 && st.prepares == 1))
         fprintf(stderr, "stats: req %llu stops %llu starts %llu rel %llu prep %llu\n", (unsigned long long)st.pa_requests, (unsigned long long)st.stops, (unsigned long long)st.starts, (unsigned long long)st.releases, (unsigned long long)st.prepares);
-    CHECK(st.pa_requests == 5 && st.stops == 3 && st.starts == 2 && st.releases == 1 && st.prepares == 1); /* FLUSH returns the discarded tail as one REQUEST */
+    CHECK(st.pa_requests == 4 && st.stops == 3 && st.starts == 2 && st.releases == 1 && st.prepares == 1);
     CHECK(st.pa_streams_lost == 0 && st.streams_live == 0 && st.native_fds == 2 && st.io_errors == 0 && st.io_timeouts == 0 && st.malformed == 0);
     CHECK(st.ctl_errors == 1);                                                         /* the second STOP */
     snd_down();
@@ -463,7 +463,7 @@ static void test_stream_recovery(void)
     for (i = 0; i < 10; i++) {
         r = tx_post(4096);
         CHECK(tx_wait(&r, &s, &lat, 3000) == 0 && s == VS_OK);
-        CHECK(srv_underflow(0));
+        CHECK(srv_request(0, 4096) && srv_underflow(0));
         CHECK(WAIT_STAT(pa_underflows, (u64)i + 1, 2000));
         CHECK(c_stop() == VS_OK);
         CHECK(srv_count(0, PA_CMD_DRAIN) == 0);         /* XRUN STOP does not wait for a drain */
@@ -472,17 +472,15 @@ static void test_stream_recovery(void)
         CHECK(c_prepare() == VS_OK && c_start() == VS_OK);
         CHECK(srv_total_conns() == 1 && srv_count(0, PA_CMD_CREATE) == 1);
     }
-    CHECK(WAIT_COND(srv_count(0, PA_CMD_FLUSH) == 10, 2000));
     st = gs();
     CHECK(st.pa_connects == 1 && st.pa_streams_created == 1 && st.streams_live == 1 && st.pa_streams_lost == 0);
     r = tx_post(4096);
     CHECK(tx_wait(&r, &s, &lat, 3000) == 0 && s == VS_OK);
-    CHECK(c_stop() == VS_OK);                            /* normal STOP drains the tail */
-    CHECK(WAIT_COND(srv_count(0, PA_CMD_DRAIN) == 1, 2000));
+    CHECK(c_stop() == VS_OK);
     CHECK(c_start() == VS_OK);                           /* no PREPARE needed for STOP->START */
-    CHECK(WAIT_COND(srv_count(0, PA_CMD_PREBUF) == 1, 2000));
     CHECK(srv_total_conns() == 1);
-    CHECK(c_stop() == VS_OK && c_release() == VS_OK);
+    CHECK(c_stop() == VS_OK && c_release() == VS_OK);    /* this one drains the tail: something was written after the last UNDERFLOW */
+    CHECK(WAIT_COND(srv_count(0, PA_CMD_DRAIN) == 1, 2000));
     CHECK(WAIT_COND(srv_count(0, PA_CMD_DELETE) == 1 && !srv_conn_alive(0), 2000));
     CHECK(c_prepare() == VS_OK && c_start() == VS_OK);
     CHECK(srv_total_conns() == 2 && srv_count(1, PA_CMD_CREATE) == 1);
@@ -541,7 +539,6 @@ static void test_xrun_pending(void)
     CHECK(tx_wait(&pending, &status, &latency, 500) == 0 && status == VS_IOERR);
     CHECK(c_prepare() == VS_OK && c_start() == VS_OK);
     CHECK(srv_count(0, PA_CMD_DRAIN) == 0 && srv_total_conns() == 1);
-    CHECK(WAIT_COND(srv_count(0, PA_CMD_FLUSH) == 1, 500));
 
     for (unsigned i = 0; i < 40; ++i) {
         mmio_w(R_INT_ACK, 1);
@@ -736,33 +733,35 @@ static void test_drain(void)
         CHECK(tx_wait(&r[i], &s, &lat, 3000) == 0 && s == VS_OK);
     }
     CHECK(c_stop() == VS_OK);
-    CHECK(WAIT_COND(srv_count(0, 12) == 1, 2000));
     {
         long long t0 = now_ns();
 
         CHECK(c_release() == VS_OK);
         CHECK(now_ns() - t0 < 500000000ll);                                            /* well inside the driver's 1 s control timeout */
     }
+    CHECK(WAIT_COND(srv_count(0, 12) == 1, 2000));
     sleep_ms(150);
     CHECK(srv_conn_alive(0) && srv_count(0, 4) == 0 && gs().streams_live == 0 && gs().native_fds == 3);   /* draining in the background */
     CHECK(srv_drain_ack(0));
     CHECK(WAIT_COND(srv_count(0, 4) == 1 && !srv_conn_alive(0), 3000));
     CHECK(WAIT_COND(gs().native_fds == 2, 2000));
-    /* a new stream while the old one drains: both connections coexist; the old one is deleted on its ack */
-    CHECK(c_prepare() == VS_OK && c_start() == VS_OK);
-    CHECK(srv_total_conns() == 2);
-    r[0] = tx_post(4096);
-    CHECK(tx_wait(&r[0], &s, &lat, 3000) == 0 && s == VS_OK);
-    CHECK(c_stop() == VS_OK && c_release() == VS_OK);                                  /* conn 1 now drains (held) */
-    CHECK(c_prepare() == VS_OK && c_start() == VS_OK);                                 /* conn 2 */
-    CHECK(WAIT_COND(srv_total_conns() == 3, 2000));
-    r[0] = tx_post(4096);
-    CHECK(tx_wait(&r[0], &s, &lat, 3000) == 0 && s == VS_OK);
-    CHECK(c_stop() == VS_OK && c_release() == VS_OK);                                  /* conn 2 drains: conn 1 (still draining) is cut: deleted and closed */
+    /* new streams while the old ones drain: SND_ZOMBIES of them coexist, one more cuts the oldest; each is deleted on its own ack */
+    for (i = 1; i <= (int)SND_ZOMBIES + 1; i++) {
+        CHECK(c_prepare() == VS_OK && c_start() == VS_OK);
+        CHECK(srv_total_conns() == i + 1);
+        r[0] = tx_post(4096);
+        CHECK(tx_wait(&r[0], &s, &lat, 3000) == 0 && s == VS_OK);
+        CHECK(srv_conn_alive(1));
+        CHECK(c_stop() == VS_OK && c_release() == VS_OK);                              /* it drains (held) */
+        CHECK(WAIT_COND(srv_count(i, 12) == 1, 2000));
+        sleep_ms(5);                                                                   /* the oldest is known by its deadline, in ms */
+    }
     CHECK(WAIT_COND(srv_count(1, 4) == 1 && !srv_conn_alive(1), 3000));
-    CHECK(srv_conn_alive(2) && srv_count(2, 4) == 0);
-    CHECK(srv_drain_ack(2));
-    CHECK(WAIT_COND(srv_count(2, 4) == 1 && !srv_conn_alive(2), 3000));
+    for (i = (int)SND_ZOMBIES + 1; i >= 2; i--) {
+        CHECK(srv_conn_alive(i) && srv_count(i, 4) == 0);
+        CHECK(srv_drain_ack(i));
+        CHECK(WAIT_COND(srv_count(i, 4) == 1 && !srv_conn_alive(i), 3000));
+    }
     snd_down();
     check_baseline("drain-held");
 
@@ -980,9 +979,9 @@ static void test_lost(void)
     r[0] = tx_post(4096);
     CHECK(tx_wait(&r[0], &s, &lat, 3000) == 0 && s == VS_OK);
     srv_misbehave(MB_DIE, 12, 1, 0);
-    CHECK(c_stop() == VS_OK);
+    CHECK(c_stop() == VS_OK && c_release() == VS_OK);
     CHECK(WAIT_COND(pa_disconnected(), 3000));
-    CHECK(c_release() == VS_OK && c_prepare() == VS_OK && c_start() == VS_OK);
+    CHECK(c_prepare() == VS_OK && c_start() == VS_OK);
     snd_down();
     check_baseline("lost");
 }
@@ -1334,7 +1333,7 @@ static void test_notifications(void)
     conn = srv_total_conns() - 1;
     CHECK(srv_notify(conn, PA_CMD_REQUEST, 0, (u32[]){ 0 }, 1));
     CHECK(srv_notify(conn, PA_CMD_MOVED, 0, (u32[]){ 1 }, 1));
-    CHECK(srv_notify(conn, PA_CMD_ATTR_CHANGED, 0, (u32[]){ 1, 2, 3 }, 3));
+    CHECK(srv_notify(conn, PA_CMD_ATTR_CHANGED, 0, (u32[]){ DEF_BUFFER, DEF_BUFFER / 2, 4, DEF_PERIOD }, 4));
     CHECK(srv_notify(conn, PA_CMD_STREAM_EVENT, 0, NULL, 0));
     sleep_ms(100);
     CHECK(gs().streams_live == 1 && gs().pa_requests == 2);                            /* the credit flood and the empty REQUEST */

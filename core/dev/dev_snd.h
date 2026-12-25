@@ -13,15 +13,16 @@
  *   SET_PARAMS  UNSET, PARAMS, PREPARED, RELEASED -> PARAMS (a prepared stream is released first); RUNNING, STOPPED -> BAD_MSG.  Validation: stream_id 0 (BAD_MSG); features only EVT_XRUNS (BAD_MSG);
  *               format S16 / rate 48000 / 2 channels (NOT_SUPP); period_bytes a multiple of 4 in [64, 1 MiB], buffer_bytes a multiple of period_bytes with 2 <= buffer/period <= 256 and
  *               buffer <= 1 MiB (BAD_MSG).
- *   PREPARE     PARAMS, PREPARED, RELEASED, STOPPED -> PREPARED: any previous server stream is retired (pending buffers complete IO_ERR); NO server stream is made (see START).  UNSET, RUNNING: BAD_MSG.
+ *   PREPARE     PARAMS, PREPARED, RELEASED, STOPPED -> PREPARED: a new run; buffers that never reached the server complete IO_ERR.  NO server stream is made (see START); one that is still there is used again, and
+ *               what it holds of the last run plays first.  UNSET, RUNNING: BAD_MSG.
  *   START       PREPARED, STOPPED -> RUNNING.  From PREPARED the server stream is created now: a NEW connection and stream (AUTH, SET_CLIENT_NAME, CREATE_PLAYBACK_STREAM); server absent / refusing /
  *               misbehaving: IO_ERR, the state stays PREPARED and the next START tries again.  Why not at PREPARE: the stock driver sends RELEASE only from snd_pcm_sync_stop() and only for a stream that
  *               was stopped, so a PCM that was prepared and never started (WirePlumber / PipeWire device probes: open, hw_params, prepare, close) says nothing when it is closed and its server stream would
  *               outlive it.  A STOPPED stream is released by the driver's RELEASE (hw_free / next open / prepare).  STOPPED whose stream was lost: IO_ERR (PREPARE again).  Other states BAD_MSG.
- *   STOP        RUNNING -> STOPPED; DRAIN_PLAYBACK_STREAM is sent when PCM was written since the last drain; other states BAD_MSG.  Pending buffers stay queued (START resumes).
+ *   STOP        RUNNING -> STOPPED; what the server has plays to its end; other states BAD_MSG.  Pending buffers stay queued, and START goes on after them.
  *   RELEASE     PARAMS, PREPARED, STOPPED, RELEASED -> RELEASED (idempotent): pending buffers complete IO_ERR; the server stream is deleted; when PCM was written and not yet played out it is drained FIRST
  *               in the background (the connection lingers, at most tlength of audio plus io_timeout_ms) and deleted when the server acknowledged the drain, so the tail of a clip is never cut
- *               (RELEASE itself completes at once: the driver's control timeout is 1 s).  UNSET, RUNNING: BAD_MSG.
+ *               (RELEASE itself completes at once: the driver's control timeout is 1 s).  SND_ZOMBIES of them may drain beside the active stream; one more cuts the oldest.  UNSET, RUNNING: BAD_MSG.
  *   Any control request with a stream_id other than 0: BAD_MSG.  Unknown request codes: NOT_SUPP.  JACK_INFO / CHMAP_INFO: count 0 -> OK, count > 0 -> NOT_SUPP (there are none); JACK_REMAP: NOT_SUPP.
  *   A request shorter than its structure: BAD_MSG when there is room for the status, else it is completed with length 0.  Longer requests are accepted (the extra bytes are ignored).
  *   PCM_INFO: BAD_MSG when start_id + count exceeds the one stream, size < 32 or size > 256, or the answer area is shorter than 4 + count * size; otherwise the status word then `count` records of
@@ -33,16 +34,13 @@
  *     in frame aligned memblocks of at most 32 KiB.  COMPLETION FOLLOWS PLAYBACK, not the write: a fully written buffer completes OK (the driver advances hw_ptr by it) when the sound has been played
  *     up to one period (the lead) short of the buffer's end, i.e. played >= end - period_bytes, so hw_ptr never runs more than a period ahead of the sound and an application that keeps more than a
  *     period of data ahead never sees hw_ptr == appl_ptr (an XRUN to ALSA); a really late application still does, when the written sound has been consumed.  `played` is the playback model of
- *     dev_snd.c (the REQUESTs are evidence of consumption, coarse and, for a sink that renders ahead, up to the sink's latency ahead of the audible sound: between them it runs on the clock at 192 bytes/ms while the
- *     server holds >= prebuf bytes, within max(minreq, sink latency) of the evidence either way, reset by UNDERFLOW; see pl_played()).  Only the REQUESTs that arrive while the server PLAYS are consumption: a server that prebuffers (PulseAudio raises
- *     prebuf to nearly tlength) also REQUESTs for what it merely received, which is credit, not sound (pl_classify_requests()).  The device is not told about snd_pcm_drain(): once the application
- *     has been silent for 2.5 periods (30..100 ms) while the server still holds less than prebuf, the rest is presumed drained and plays out on the clock (pl_idle; the next STOP DRAINs it for real);
- *     completions are re-evaluated when the head buffer becomes due (a worker timer, ~1 ms resolution, exact for the
+ *     dev_snd.c: the clock at 192 bytes/ms, within max(minreq, sink latency) of what the server has read either way.  The server says that by its REQUESTs: it holds tlength less the credit it gave
+ *     (spa_queued()).  Completions are re-evaluated when the head buffer becomes due (a worker timer, ~1 ms resolution, exact for the
  *     model) and on every REQUEST/UNDERFLOW, only while RUNNING.  Written buffers still pending when the guest RELEASEs / re-sets parameters / re-PREPAREs complete OK (the server has the data),
- *     when the stream is lost they complete IO_ERR.  The server is never allowed to hold more than buffer_bytes - period_bytes of
- *     the guest's data (written minus everything it requested back): ALSA reads hw_ptr == appl_ptr (every buffer completed) as an underrun, so at least one period of tx buffers stays pending while
- *     the guest has written that much; the stream is created with tlength = half the guest buffer (at least 2 periods, at most buffer - period), minreq = period, prebuf = period.
- *     latency_bytes = the bytes the server still holds (written - consumed). An outstanding buffer with no PCM write, completion, or new playback evidence for io_timeout_ms loses the stream.
+ *     when the stream is lost they complete IO_ERR.  The server is never allowed to hold more than buffer_bytes - period_bytes: ALSA reads hw_ptr == appl_ptr (every buffer completed) as an underrun,
+ *     so at least one period of tx buffers stays pending while the guest has written that much; the stream is created with tlength = half the guest buffer (at most SND_SERVER_BYTES unless two periods
+ *     are more, at most buffer - period), minreq = period, prebuf = one frame: the server plays what it is given at once, so nothing depends on the guest writing more or on a STOP it may never send.
+ *     latency_bytes = the bytes the server still holds. An outstanding buffer with no PCM write, completion, or new playback evidence for io_timeout_ms loses the stream.
  *     Credit-only REQUESTs do not extend that deadline.
  *   - Stream lost (server died, EOF, error, timeout, protocol violation, KILLED) or no live server stream: every pending and every new buffer completes IO_ERR (no timeout); a lost RUNNING stream raises the
  *     eventq XRUN event.  The guest state machine is untouched; the next PREPARE + START reconnects.
@@ -143,16 +141,16 @@ _Static_assert(sizeof(struct vsnd_query) == 16 && sizeof(struct vsnd_set_params)
 #define SND_DEFAULT_IO_MS 5000u
 #define SND_EVQ           64u
 #define SND_BYTES_PER_MS  192u                      /* S16 stereo 48 kHz */
+#define SND_SERVER_BYTES  16384u                    /* the most the server is given ahead: 85 ms.  A guest that stops can't take it back */
+#define SND_ZOMBIES       4u                        /* released streams that still play their end */
 
 /* ---- PulseAudio native protocol (see the top of dev_snd_pa.c) ---------------------------------------------------------------------------------------------------- */
 #define SPA_DESC_LEN      20u
 #define SPA_MAX_PAYLOAD   8192u
-#define SPA_MAX_DRAINS    4u
-#define SPA_MAX_RESETS    16u
 
 #define SPA_EV_REQUEST    0x1u                      /* REQUEST: p->credit grew */
 #define SPA_EV_UNDERFLOW  0x2u
-#define SPA_EV_DRAIN_ACK  0x4u                      /* every outstanding drain was acknowledged */
+#define SPA_EV_DRAIN_ACK  0x4u                      /* the drain was acknowledged: everything has played */
 
 enum { SPA_OPEN_AUTH = 1, SPA_OPEN_NAME, SPA_OPEN_CREATE };
 
@@ -170,29 +168,24 @@ struct snd_pa {
     u32 rx_stage, rx_have;          /* 0 = descriptor, 1 = payload */
     u32 pl_len;
     u64 rx_since_ms;                /* 0 = no partial frame; else when the first byte of the incomplete frame arrived (or the last progress) */
-    u32 channel, sink_input, maxlength, tlength, prebuf, minreq;
+    u32 channel, sink_input, maxlength, tlength, minreq;
     u64 sink_latency_us;            /* what the CREATE reply said about the sink's own latency */
     u64 credit;                     /* bytes the server asked for and we did not write yet */
-    u64 written_total, requested_total;   /* PCM bytes written / bytes of REQUEST received since the stream was created */
-    u64 consumed_total;             /* the part of the REQUESTs that is evidence of PLAYBACK (dev_snd.c classifies them: a REQUEST while the server prebuffers only replenishes credit): written - consumed = what the server still holds */
-    u64 req_batch;                  /* REQUEST bytes parsed and not classified yet */
-    u64 absorbed_total;             /* REQUEST bytes not counted as consumption because they were presumed replenishment (see pl_classify_requests): they were maybe consumption, so the server-held estimate (spa_queued) counts them out (the playback model does not: it would run ahead of a server that really replenished) */
-    u32 ndrain;                     /* outstanding DRAIN requests */
-    u32 drain_tags[SPA_MAX_DRAINS];
-    u32 nreset;                    /* outstanding FLUSH / PREBUF replies on a reused stream */
-    u32 reset_tags[SPA_MAX_RESETS];
-    int dirty;                      /* PCM bytes written since the last DRAIN or FLUSH */
+    u64 full;                       /* the credit of an empty stream: what the server asked for when it was created */
+    u64 written_total;              /* PCM bytes written in this run (dev_snd.c starts it at zero) */
+    u32 drain_tag;                  /* the outstanding DRAIN request (0 = none) */
+    int dirty;                      /* PCM bytes written since the stream was created and not drained */
     u32 watch_gen;                  /* generation of the armed kqueue registration (0 = none) */
     u64 deadline_ms;                /* a draining connection: force-closed at this time */
     u8 desc[SPA_DESC_LEN];
     u8 pl[SPA_MAX_PAYLOAD];
 };
 
-/* The bytes the server still holds for this stream: everything written minus what it has played (REQUESTs received while it was playing, see dev_snd.c). */
+/* The bytes the server still holds for this stream, of every run: it asks again for what it has read, so the credit that is missing is what it has (and up to a minreq that it has read and not asked for yet). */
 static inline u64
 spa_queued(const struct snd_pa *p)
 {
-    return p->written_total > p->consumed_total + p->absorbed_total ? p->written_total - p->consumed_total - p->absorbed_total : 0;
+    return p->full > p->credit ? p->full - p->credit : 0;
 }
 
 /* Attributes of CREATE_PLAYBACK_STREAM (bytes). */
@@ -209,7 +202,6 @@ int  spa_auth_send(struct snd_dev *d, struct snd_pa *p);
 int  spa_open_step(struct snd_dev *d, struct snd_pa *p, const struct spa_attr *a);
 int  spa_send_block(struct snd_dev *d, struct snd_pa *p, u8 *frame, u32 len);            /* frame[0..19] reserved; frame[20..20+len) = PCM (a multiple of 4, <= credit) */
 int  spa_send_drain(struct snd_dev *d, struct snd_pa *p);                                /* fire and forget (the ack is an event) */
-int  spa_send_reset(struct snd_dev *d, struct snd_pa *p, int prebuf); /* FLUSH old PCM; re-enable prebuffering after DRAIN */
 int  spa_send_delete(struct snd_dev *d, struct snd_pa *p);                               /* fire and forget */
 void spa_close(struct snd_dev *d, struct snd_pa *p);                                     /* close the socket, drop the file reference; idempotent; keeps nothing */
 u32  spa_need(const struct snd_pa *p);                                                   /* bytes the parser wants next (>= 1) */
@@ -220,7 +212,7 @@ int  spa_read(struct snd_dev *d, struct snd_pa *p, u32 avail, u32 *events);     
 enum { SS_UNSET = 0, SS_PARAMS, SS_PREPARED, SS_RUNNING, SS_STOPPED, SS_RELEASED };
 
 #define SND_CK_SOCK   1u            /* the active connection */
-#define SND_CK_ZOMB   2u            /* the draining connection */
+#define SND_CK_ZOMB   2u            /* the first draining connection; the others follow */
 #define SND_CK_PUMP   0xffu
 #define SND_CK_MAKE(kind, gen) (((u64)(gen) << 32) | (u64)(kind))
 #define SND_CK_KIND(ck) ((u32)((ck) & 0xffu))
@@ -267,21 +259,16 @@ struct snd_dev {
     struct snd_job *tx_head, *tx_tail;                  /* buffers still being written to the server */
     int lazy_open;                  /* first START creates a server stream; subsequent starts reuse it until the PCM is released */
     u64 release_deadline_ms;        /* RELEASE is also used during recovery: allow an immediate unchanged-params PREPARE to reuse its stream */
-    int xrun_pending;               /* a server UNDERFLOW occurred since the last PREPARE */
+    int xrun_pending;               /* a server UNDERFLOW occurred and nothing was written since: the server has nothing left */
     struct snd_job *wb_head, *wb_tail;                  /* buffers fully written, completion pending until playback has (almost) reached their end */
-    int pl_playing;                 /* the playback model: the server is consuming the stream */
-    int pl_drain;                   /* DRAIN sent: the server plays the rest out whatever prebuf says */
-    int pl_idle;                    /* the application stopped writing while the server still prebuffers (less than prebuf held): the model plays the rest out as if DRAINed (it IS at the next STOP) */
-    u64 pl_last_write_ms;           /* when the last PCM bytes were written to the server */
-    u64 pb_pending, pb_until_ms;    /* the bytes the server received while it still prebuffered (it may REQUEST them back as credit: not consumption) and until when blocks written still count as such */
-    u64 pl_anchor_ms, pl_anchor_bytes, pl_hi;   /* played(t) = anchor_bytes + (t - anchor_ms) * 192 while playing, clamped by the server's REQUEST evidence; pl_hi = the monotonic result */
+    u64 pl_ms, pl_bytes;            /* the playback model: pl_bytes of this run had played at pl_ms */
     u64 stall_since;                /* ms: when the head tx buffer started waiting without progress */
 #if defined(LKL_SMP) && (LKL_CORE_TEST || defined(LKL_PROF_DETAIL))
     u64 traced_stall_since;         /* last no-progress epoch whose TX ring was sampled */
 #endif
     int starved;                    /* the head buffer waits for credit (trace only) */
     int capped;                     /* the head buffer waits because the server holds as much as the guest may be ahead by (trace only) */
-    struct snd_pa pa, zpa;          /* the active connection, the draining one */
+    struct snd_pa pa, zpa[SND_ZOMBIES];     /* the active connection, the draining ones */
     u8 *stage;                      /* SPA_DESC_LEN + SND_CHUNK */
 };
 

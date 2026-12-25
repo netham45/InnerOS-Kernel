@@ -76,6 +76,7 @@ void dev_net_fini(void) { }
 #include "core_snd_host_driver.inc"
 #include "core_snd_host_tests.inc"
 #include "core_snd_host_fuzz.inc"
+#include "core_snd_host_heard.inc"
 #include "core_snd_host_input.inc"
 #include "core_snd_host_rawhid.inc"
 
@@ -230,7 +231,10 @@ int main(int argc, char **argv)
     TEST("pw_aplay", test_pw_aplay);
     TEST("pw_late", test_pw_late);
     TEST("pw_sizes", test_pw_sizes);
-    TEST("pw_prebuf", test_pw_prebuf);
+    TEST("heard_end", test_heard_end);
+    TEST("heard_load", test_heard_load);
+    TEST("heard_runs", test_heard_runs);
+    TEST("heard_pause", test_heard_pause);
     TEST("prepared_no_leak", test_prepared_no_leak);
     TEST("pw_drain", test_pw_drain);
     TEST("pw_peer_tail", test_pw_peer_tail);

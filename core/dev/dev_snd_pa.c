@@ -23,15 +23,14 @@
  *                                'L' maxlength, '0' corked=false, 'L' tlength, 'L' prebuf, 'L' minreq, 'L' syncid 0, 'v' {2, 0x10000, 0x10000},
  *                                then (version >= 12) seven booleans all '0' (no_remap, no_remix, fix_format, fix_rate, fix_channels, no_move, variable_rate),
  *                                (>= 13) '0' muted, '0' adjust_latency, 'P' {media.name = "InnerOS Audio playback", media.role = "music"},
- *                                (>= 14) '0' volume_set, '0' early_requests, (>= 15) '0' muted_set, '0' dont_inhibit_auto_suspend, '0' fail_on_suspend,
+ *                                (>= 14) '0' volume_set, '1' early_requests, (>= 15) '0' muted_set, '0' dont_inhibit_auto_suspend, '0' fail_on_suspend,
  *                                (>= 17) '0' relative_volume, (>= 18) '0' passthrough, (>= 21) 'B' 0 (no formats)
  *      reply:                    'L' REPLY, 'L' tag, 'L' channel (the stream index: the memblock CHANNEL), 'L' sink input index, 'L' missing (the initial REQUEST credit in bytes),
  *                                'L' maxlength, 'L' tlength, 'L' prebuf, 'L' minreq (the granted attributes), 'a' sample spec (must equal the request), 'm' channel map,
  *                                'L' sink index, 't' sink name, bool suspended, 'U' sink latency usec, 'f' format info.  Any item missing, malformed or out of bounds loses the stream.
  *   4. memblock frames (see above), only up to the credit.
- *   5. DRAIN_PLAYBACK_STREAM (12): 'L' 12, 'L' tag, 'L' channel.  Fire and forget; the reply (REPLY or ERROR with that tag) is accepted at any time and clears the drain.
- *   6. FLUSH_PLAYBACK_STREAM (42), optionally PREBUF_PLAYBACK_STREAM (60) after a DRAIN: 'L' command, 'L' tag, 'L' channel.  Replies are tracked without waiting; the stream and connection stay alive across a PCM restart.
- *   7. DELETE_PLAYBACK_STREAM (4): 'L' 4, 'L' tag, 'L' channel.  Fire and forget: the connection is closed right after.
+ *   5. DRAIN_PLAYBACK_STREAM (12): 'L' 12, 'L' tag, 'L' channel.  Once, when nothing more will be written.  Fire and forget; the reply (REPLY or ERROR with that tag) comes when everything has played.
+ *   6. DELETE_PLAYBACK_STREAM (4): 'L' 4, 'L' tag, 'L' channel.  Fire and forget: the connection is closed right after.
  *
  * SERVER -> CLIENT accepted at any time after the AUTH reply (anything else, an unexpected reply tag, a memblock, a descriptor with a non-zero offset/flags, a payload longer than 8192 bytes or
  * shorter than 10 loses the stream):
@@ -39,7 +38,8 @@
  *   UNDERFLOW (63)               'L' 63, 'L' tag, 'L' channel [, 'r' write index]
  *   OVERFLOW (62)                'L' 62, 'L' tag, 'L' channel
  *   PLAYBACK_STREAM_KILLED (64)  'L' 64, 'L' tag, 'L' channel: the stream is lost
- *   STARTED (86), PLAYBACK_STREAM_SUSPENDED (76), PLAYBACK_STREAM_MOVED (78), PLAYBACK_BUFFER_ATTR_CHANGED (94), PLAYBACK_STREAM_EVENT (92): 'L' cmd, 'L' tag, 'L' channel, ...: validated and ignored
+ *   PLAYBACK_BUFFER_ATTR_CHANGED (94)  'L' 94, 'L' tag, 'L' channel, 'L' maxlength, 'L' tlength, 'L' prebuf, 'L' minreq, ...: the server holds up to the new tlength, and requests the difference
+ *   STARTED (86), PLAYBACK_STREAM_SUSPENDED (76), PLAYBACK_STREAM_MOVED (78), PLAYBACK_STREAM_EVENT (92): 'L' cmd, 'L' tag, 'L' channel, ...: validated and ignored
  *   CLIENT_EVENT (91)            'L' 91, 'L' tag, 't' event, 'P': ignored
  * Nothing else: in particular no SHM commands (REGISTER_MEMFD_SHMID 103, ENABLE_SRBCHANNEL 101) and no SUBSCRIBE_EVENT.
  *
@@ -79,8 +79,6 @@ struct fb_timeval { lkl_s64 sec, usec; };
 #define SPA_CMD_AUTH            8u
 #define SPA_CMD_SET_CLIENT_NAME 9u
 #define SPA_CMD_DRAIN_PLAYBACK  12u
-#define SPA_CMD_FLUSH_PLAYBACK  42u
-#define SPA_CMD_PREBUF_PLAYBACK 60u
 #define SPA_CMD_REQUEST         61u
 #define SPA_CMD_OVERFLOW        62u
 #define SPA_CMD_UNDERFLOW       63u
@@ -566,16 +564,14 @@ static int
 spa_dispatch(struct snd_dev *d, struct snd_pa *p, u32 *events)
 {
     struct spa_ts t = { p->pl, p->pl_len, 0 };
-    u32 cmd, tag, chan, n;
+    u32 cmd, tag, chan, n, maxl, pre, minreq;
 
     (void)d;
     if (t_u32(&t, &cmd) != 0 || t_u32(&t, &tag) != 0)
         return SB_EPROTO;
     switch (cmd) {
     case SPA_CMD_REPLY:
-    case SPA_CMD_ERROR: {
-        u32 i;
-
+    case SPA_CMD_ERROR:
         if (p->wait_tag != 0 && tag == p->wait_tag) {
             p->have_reply = 1;
             p->reply_cmd = cmd;
@@ -583,27 +579,17 @@ spa_dispatch(struct snd_dev *d, struct snd_pa *p, u32 *events)
             p->reply_len = p->pl_len;
             return 0;
         }
-        for (i = 0; i < p->ndrain; i++)
-            if (p->drain_tags[i] == tag) {
-                p->drain_tags[i] = p->drain_tags[--p->ndrain];
-                if (p->ndrain == 0)
-                    *events |= SPA_EV_DRAIN_ACK;
-                return 0;
-            }
-        for (i = 0; i < p->nreset; i++)
-            if (p->reset_tags[i] == tag) {
-                p->reset_tags[i] = p->reset_tags[--p->nreset];
-                return cmd == SPA_CMD_REPLY ? 0 : SB_EPROTO;
-            }
+        if (p->drain_tag != 0 && tag == p->drain_tag) {
+            p->drain_tag = 0;
+            *events |= SPA_EV_DRAIN_ACK;
+            return 0;
+        }
         return SB_EPROTO;                                   /* a reply nobody asked for */
-    }
     case SPA_CMD_REQUEST:
         if (t_u32(&t, &chan) != 0 || t_u32(&t, &n) != 0 || t.pos != t.len || !spa_chan_ok(p, chan))
             return SB_EPROTO;
         SST_ADD(pa_requests, 1);
         p->credit += n;
-        p->requested_total += n;
-        p->req_batch += n;
         if (p->credit > spa_credit_cap(p))
             return SB_EPROTO;
         if (n != 0)
@@ -628,10 +614,17 @@ spa_dispatch(struct snd_dev *d, struct snd_pa *p, u32 *events)
     case SPA_CMD_STARTED:
     case SPA_CMD_SUSPENDED:
     case SPA_CMD_MOVED:
-    case SPA_CMD_ATTR_CHANGED:
     case SPA_CMD_STREAM_EVENT:
         if (t_u32(&t, &chan) != 0 || !spa_chan_ok(p, chan))
             return SB_EPROTO;
+        return 0;
+    case SPA_CMD_ATTR_CHANGED:
+        if (t_u32(&t, &chan) != 0 || !spa_chan_ok(p, chan) || t_u32(&t, &maxl) != 0 || t_u32(&t, &n) != 0 || t_u32(&t, &pre) != 0 || t_u32(&t, &minreq) != 0 ||
+            n == 0 || n > maxl)
+            return SB_EPROTO;
+        p->full = p->full + n > p->tlength ? p->full + n - p->tlength : 0;
+        p->tlength = n;
+        p->minreq = minreq;
         return 0;
     case SPA_CMD_CLIENT_EVENT:
         if (t_str(&t, 1024, NULL) != 0)
@@ -870,7 +863,7 @@ spa_create_send(struct snd_dev *d, struct snd_pa *p, const struct spa_attr *a)
     w_prop(&w, "media.role", "music");
     w_str(&w, NULL);
     w_bool(&w, 0);                                                               /* volume_set */
-    w_bool(&w, 0);                                                               /* early_requests */
+    w_bool(&w, 1);                                                               /* early_requests: the sink reads a minreq at a time.  Without it a sink that can choose reads tlength - 2 * minreq at once, all that is there */
     w_bool(&w, 0);                                                               /* muted_set */
     w_bool(&w, 0);                                                               /* dont_inhibit_auto_suspend */
     w_bool(&w, 0);                                                               /* fail_on_suspend */
@@ -927,10 +920,9 @@ spa_open_step(struct snd_dev *d, struct snd_pa *p, const struct spa_attr *a)
     p->sink_input = sink_input;
     p->maxlength = maxl;
     p->tlength = tl;
-    p->prebuf = pre;
     p->minreq = mr;
     p->sink_latency_us = lat_us;
-    p->credit = missing;
+    p->credit = p->full = missing;
     if (p->credit > spa_credit_cap(p))
         return SB_EPROTO;
     p->open_stage = 0;
@@ -994,41 +986,13 @@ spa_send_drain(struct snd_dev *d, struct snd_pa *p)
 
     if (p->stream == 0)
         return SB_EINVAL;
-    if (p->ndrain >= SPA_MAX_DRAINS)
-        return 0;                                       /* four drains are unanswered already: this stop adds nothing */
     tag = spa_tag(p);
     w_command(&w, buf, sizeof(buf), SPA_CMD_DRAIN_PLAYBACK, tag);
     w_u32(&w, p->channel);
     e = spa_send(d, p, buf, w_finish_control(&w));
     if (e != 0)
         return e;
-    p->drain_tags[p->ndrain++] = tag;
-    p->dirty = 0;
-    return 0;
-}
-
-/* Flush the prior PCM run without disconnecting; a preceding DRAIN disables
- * PulseAudio's prebuffer until PREBUF re-enables it.  The socket orders both
- * commands before any memblocks from the next START. */
-int
-spa_send_reset(struct snd_dev *d, struct snd_pa *p, int prebuf)
-{
-    u8 buf[SPA_DESC_LEN + 32];
-    struct spa_w w;
-    u32 tag;
-    int e, i;
-
-    if (p->stream == 0 || p->nreset + 1u + (prebuf != 0) > SPA_MAX_RESETS)
-        return SB_EBUSY;
-    for (i = 0; i < 1 + (prebuf != 0); i++) {
-        tag = spa_tag(p);
-        w_command(&w, buf, sizeof(buf), i == 0 ? SPA_CMD_FLUSH_PLAYBACK : SPA_CMD_PREBUF_PLAYBACK, tag);
-        w_u32(&w, p->channel);
-        e = spa_send(d, p, buf, w_finish_control(&w));
-        if (e != 0)
-            return e;
-        p->reset_tags[p->nreset++] = tag;
-    }
+    p->drain_tag = tag;
     p->dirty = 0;
     return 0;
 }
