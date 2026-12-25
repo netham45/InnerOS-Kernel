@@ -386,15 +386,6 @@ static int pd_run(const struct pd_scn *sc, struct pd_out *out)
         out->cur_max_us = out->cursor_n ? (double)pd_ltmp[out->cursor_n - 1] / 1000.0 : 0;
     }
     pd_srv_bytes(&out->srv_puts, &out->srv_gets, &out->srv_put_bytes_kb);
-    {
-        struct wm_req wr;
-        int k;
-
-        memset(pd_zc_seq, 0, sizeof(pd_zc_seq));
-        for (k = 0; k < 64; k++)
-            if (wm_get(WMK_ZCIMG, 0, k, &wr))
-                pd_zc_seq[k] = wr.a[0];
-    }
     /* drain: every posted request answers before the device goes down */
     {
         long long dl = now_ns() + 3000000000ll;
@@ -408,6 +399,15 @@ static int pd_run(const struct pd_scn *sc, struct pd_out *out)
     }
     sleep_ms(30);
     pd_gpu_stop();
+    {
+        struct wm_req wr;
+        int k;
+
+        memset(pd_zc_seq, 0, sizeof(pd_zc_seq));
+        for (k = 0; k < 64; k++)
+            if (wm_get(WMK_ZCIMG, 0, k, &wr))
+                pd_zc_seq[k] = wr.a[0];
+    }
     wl_down_all();
     wm_stop();
     __atomic_store_n(&S.pd_on, 0, __ATOMIC_SEQ_CST);

@@ -121,7 +121,7 @@ static ssize_t gpu_write(struct file *file, const char __user *buf, size_t len, 
 	if (len >= sizeof(cmd) || copy_from_user(cmd, buf, len))
 		return -EINVAL;
 	if (!strncmp(cmd, "fill", 4)) {
-		while (vgtt_idle(VGTT_GAME) >> PAGE_SHIFT >= STEP)
+		while (vgtt_idle(VGTT_GAME, false) >> PAGE_SHIFT >= STEP)
 			for (i = 0; i < STEP; i++)
 				if (!take_gpu())
 					return -ENOMEM;
@@ -162,7 +162,7 @@ static ssize_t gpu_write(struct file *file, const char __user *buf, size_t len, 
 
 static int gpu_show(struct seq_file *m, void *v)
 {
-	seq_printf(m, "%llu %llu %ld %ld %ld %ld %d\n", vgtt_idle(VGTT_GAME) >> 20, vgtt_idle(VGTT_DESKTOP) >> 20, vgtt_normal_spare() * 2, ngpu >> 8, nown >> 8,
+	seq_printf(m, "%llu %llu %ld %ld %ld %ld %d\n", vgtt_idle(VGTT_GAME, false) >> 20, vgtt_idle(VGTT_DESKTOP, false) >> 20, vgtt_normal_spare() * 2, ngpu >> 8, nown >> 8,
 		   (long)totalreserve_pages >> 8, oom);
 	return 0;
 }
