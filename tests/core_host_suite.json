@@ -105,7 +105,8 @@
         "{python}",
         "tests/core_gpu_host.py",
         "--tsan"
-      ]
+      ],
+      "timeout_seconds": 960
     },
     {
       "name": "core_gpu_host-donation",

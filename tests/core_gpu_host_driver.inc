@@ -641,6 +641,8 @@ static char g_dir[64];
  * g_dev_live, native fds, mappings and final MOCK_LIVE()==0 stay exact. */
 #if defined(__SANITIZE_ADDRESS__)
 #define MOCK_SLACK 1024             /* ASan keeps freed thread objects back, so new threads have new addresses and the core's address index (host_tls.c cur_slot) grows; MOCK_LIVE()==0 at the end is still exact */
+#elif defined(__SANITIZE_THREAD__)
+#define MOCK_SLACK 128              /* the same with the thread checker's own allocator: 40 more over the whole suite, then flat (test_leak_growth stays exact) */
 #else
 #define MOCK_SLACK 32
 #endif

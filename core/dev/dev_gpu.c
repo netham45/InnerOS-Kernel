@@ -1167,13 +1167,12 @@ gpu_ft_recv(struct gpu_dev *g, const struct gpu_job *j)
     t = &g->ft[j->hdr.fence_id % GFT_SLOTS];
     if (t->fence != 0 && t->fence != j->hdr.fence_id && t->stage < GFT_ANSWER)
         gpu_ft_overflows++;                     /* an older frame the core has not answered yet lost its record: >= GFT_SLOTS flush fences in flight */
+    /* the watchdog reads beside this: it drops what it read when the fence id changed meanwhile */
     __atomic_store_n(&t->fence, 0, __ATOMIC_RELEASE);
-    dev_memset(t->t_ns, 0, sizeof(t->t_ns));
-    t->img_seq = 0;
-    t->reported = 0;
-    t->used_idx = 0;
-    t->t_ns[GFT_RECV] = lkl_mw_now();
-    t->stage = GFT_RECV;
+    __atomic_store_n(&t->img_seq, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->used_idx, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->t_ns[GFT_RECV], lkl_mw_now(), __ATOMIC_RELEASE);
+    __atomic_store_n(&t->stage, GFT_RECV, __ATOMIC_RELEASE);
     __atomic_store_n(&t->fence, j->hdr.fence_id, __ATOMIC_RELEASE);
 }
 
@@ -1184,9 +1183,9 @@ gpu_ft_job(struct gpu_dev *g, const struct gpu_job *j, u32 stage, u32 seq)
 
     if (!gft_flush(j) || (t = gft_find(g, j->hdr.fence_id)) == NULL)
         return;
-    t->t_ns[stage] = lkl_mw_now();
+    __atomic_store_n(&t->t_ns[stage], lkl_mw_now(), __ATOMIC_RELEASE);
     if (seq != 0)
-        t->img_seq = seq;
+        __atomic_store_n(&t->img_seq, seq, __ATOMIC_RELEASE);
     __atomic_store_n(&t->stage, stage, __ATOMIC_RELEASE);
 }
 
@@ -1206,39 +1205,72 @@ gft_answered(struct gpu_dev *g, const struct gpu_job *j)
     if (!gft_flush(j) || (t = gft_find(g, j->hdr.fence_id)) == NULL)
         return;
     if (dev_virtio_queue_peek(&g->dev, 0, &pk) == 0)
-        t->used_idx = pk.used_idx;
+        __atomic_store_n(&t->used_idx, pk.used_idx, __ATOMIC_RELEASE);
     gpu_ft_job(g, j, GFT_ANSWER, 0);
 }
 
-static void
-gft_report(struct gpu_dev *g, const struct gpu_ftrack *t, u64 fence, u32 stage, u64 age_ms, u64 now)
+/* The scanout, the presenter and the jobs belong to the thread that has the device (run_word).  While no thread has it, g->lock keeps it that way: copy what a report says into g->stall
+ * (the watchdog's own).  0: a thread has the device. */
+static int
+gft_state(struct gpu_dev *g)
 {
-    struct gpu_scanout *sc = &g->sc;
-    int rs = lkl_host_thread_runstate != NULL && g->worker_td != NULL ? lkl_host_thread_runstate(g->worker_td) : -1;
-    u64 hb = g->hb_ns;
+    const struct gpu_scanout *sc = &g->sc;
+    struct gpu_stall_state *s = &g->stall;
+    int idle;
 
-    lkl_printf("ps5: frame-stall fence=%llu img_seq=%u stage=%s age_ms=%llu total_ms=%llu\n", (unsigned long long)fence, t->img_seq, gft_name[stage],
-               (unsigned long long)age_ms, (unsigned long long)(t->t_ns[GFT_RECV] && now > t->t_ns[GFT_RECV] ? (now - t->t_ns[GFT_RECV]) / 1000000ull : 0));
+    lkl_host_hlock_lock(g->lock);
+    idle = g->run_word == 0;
+    if (idle) {
+        s->connected = sc->connected;
+        s->bound = sc->bound;
+        s->pending_flush = sc->wait_head != NULL;
+        s->writers = sc->wait_writers;
+        s->infl_idx = sc->infl_idx;
+        s->infl_due_ms = sc->infl_due_ms;
+        s->wait_due_ms = sc->wait_due_ms;
+        s->tl0_fence = sc->tl0_head != NULL ? sc->tl0_head->hdr.fence_id : 0;
+        gpu_wl_stall_state(g, &s->wl);
+    }
+    lkl_host_hlock_unlock(g->lock);
+    return idle;
+}
+
+static void
+gft_report(struct gpu_dev *g, u64 fence, u32 img_seq, u32 used_idx, u32 stage, u64 age_ms, u64 total_ms, int state, u64 now)
+{
+    const struct gpu_stall_state *s = &g->stall;
+    void *td = __atomic_load_n(&g->worker_td, __ATOMIC_ACQUIRE);
+    int rs = lkl_host_thread_runstate != NULL && td != NULL ? lkl_host_thread_runstate(td) : -1;
+    u64 hb = __atomic_load_n(&g->hb_ns, __ATOMIC_RELAXED);
+    u64 pass_ms = hb && now > hb ? (now - hb) / 1000000ull : 0;
+
+    lkl_printf("ps5: frame-stall fence=%llu img_seq=%u stage=%s age_ms=%llu total_ms=%llu\n", (unsigned long long)fence, img_seq, gft_name[stage],
+               (unsigned long long)age_ms, (unsigned long long)total_ms);
+    if (stage < GFT_ANSWER && !state) {
+        lkl_printf("ps5: frame-stall fence=%llu blocked: a thread is at work on the device | lkl-gpu worker runstate=%d timed_kick_wait=%u last_pass_ms=%llu in_service=%d\n",
+                   (unsigned long long)fence, rs, __atomic_load_n(&g->worker_wait, __ATOMIC_RELAXED), (unsigned long long)pass_ms, __atomic_load_n(&g->in_service, __ATOMIC_RELAXED));
+        return;
+    }
     switch (stage) {
     case GFT_RECV:
     case GFT_PRESENT:
         lkl_printf("ps5: frame-stall fence=%llu blocked: scanout connected=%d bound=%u pending_flush=%d writers=%d infl_idx=%d infl_due_ms=%llu wait_due_ms=%llu rb_state=%u | lkl-gpu worker runstate=%d timed_kick_wait=%u last_pass_ms=%llu in_service=%d\n",
-                   (unsigned long long)fence, (int)sc->connected, (u32)sc->bound, sc->wait_head != NULL, (int)sc->wait_writers, (int)sc->infl_idx,
-                   (unsigned long long)sc->infl_due_ms, (unsigned long long)sc->wait_due_ms, (u32)__atomic_load_n(&sc->rb_state, __ATOMIC_RELAXED), rs,
-                   __atomic_load_n(&g->worker_wait, __ATOMIC_RELAXED), (unsigned long long)(hb && now > hb ? (now - hb) / 1000000ull : 0), g->in_service);
+                   (unsigned long long)fence, s->connected, s->bound, s->pending_flush, s->writers, s->infl_idx,
+                   (unsigned long long)s->infl_due_ms, (unsigned long long)s->wait_due_ms, (u32)__atomic_load_n(&g->sc.rb_state, __ATOMIC_RELAXED), rs,
+                   __atomic_load_n(&g->worker_wait, __ATOMIC_RELAXED), (unsigned long long)pass_ms, __atomic_load_n(&g->in_service, __ATOMIC_RELAXED));
         if (stage == GFT_PRESENT)
-            gpu_wl_stall_diag(g, now);
+            gpu_wl_stall_print(&s->wl, now);
         break;
     case GFT_DONE:
         lkl_printf("ps5: frame-stall fence=%llu blocked: completion order tl0_head_fence=%llu (a flush behind an earlier unanswered fenced job of the device-wide timeline)\n",
-                   (unsigned long long)fence, (unsigned long long)(sc->tl0_head != NULL ? sc->tl0_head->hdr.fence_id : 0));
+                   (unsigned long long)fence, (unsigned long long)s->tl0_fence);
         break;
     case GFT_ANSWER: {
         struct dev_vq_peek pk;
 
         if (dev_virtio_queue_peek(&g->dev, 0, &pk) == 0)
             lkl_printf("ps5: frame-stall fence=%llu blocked: guest has not finished with the answer: ctrlq used_idx=%u (answer at %u) used_event=%u avail_idx=%u int_status=0x%x irq_unacked_ms=%llu irq=%d\n",
-                       (unsigned long long)fence, pk.used_idx, t->used_idx, pk.used_event, pk.avail_idx, pk.int_status,
+                       (unsigned long long)fence, pk.used_idx, used_idx, pk.used_event, pk.avail_idx, pk.int_status,
                        (unsigned long long)(pk.irq_pend_ns / 1000000ull), __atomic_load_n(&g->dev.irq, __ATOMIC_RELAXED));
         break;
     }
@@ -1257,30 +1289,42 @@ gft_watch(struct gpu_dev *g, u64 now)
         now = lkl_mw_now();
     for (i = 0; i < GFT_SLOTS; i++) {
         struct gpu_ftrack *t = &g->ft[i];
-        u64 fence = __atomic_load_n(&t->fence, __ATOMIC_ACQUIRE), since;
-        u32 stage;
+        u64 fence = __atomic_load_n(&t->fence, __ATOMIC_ACQUIRE), recv, since;
+        u32 stage, img_seq, used_idx;
+        int state = 0;
 
         if (fence == 0)
             continue;
         stage = __atomic_load_n(&t->stage, __ATOMIC_ACQUIRE);
-        if (stage < GFT_RECV || stage >= GFT_FIN)
+        recv = __atomic_load_n(&t->t_ns[GFT_RECV], __ATOMIC_ACQUIRE);
+        since = __atomic_load_n(&t->t_ns[stage], __ATOMIC_ACQUIRE);
+        img_seq = __atomic_load_n(&t->img_seq, __ATOMIC_ACQUIRE);
+        used_idx = __atomic_load_n(&t->used_idx, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&t->fence, __ATOMIC_ACQUIRE) != fence)
+            continue;                                   /* a newer frame took the record */
+        if (t->seen_recv != recv) {
+            t->seen_recv = recv;
+            t->reported = 0;
+        }
+        if (t->reported & (1u << stage | 1u << GFT_FIN))
             continue;
         if (stage == GFT_ANSWER) {
             struct dev_vq_peek pk;
 
-            if (dev_virtio_queue_peek(&g->dev, 0, &pk) == 0 && (u16)(pk.used_event - (u16)t->used_idx) < 0x8000u && pk.int_status == 0) {
-                t->stage = GFT_FIN;
+            if (dev_virtio_queue_peek(&g->dev, 0, &pk) == 0 && (u16)(pk.used_event - (u16)used_idx) < 0x8000u && pk.int_status == 0) {
+                t->reported |= 1u << GFT_FIN;
                 continue;
             }
         }
-        since = t->t_ns[stage];
-        if (since == 0 || now < since || now - since < GFT_STALL_NS || (t->reported & (1u << stage)))
+        if (now < since || now - since < GFT_STALL_NS)
             continue;
+        if (stage < GFT_ANSWER && !(state = gft_state(g)) && now - since < 2u * GFT_STALL_NS)
+            continue;                                   /* a thread has the device right now: ask again at the next tick */
         t->reported |= 1u << stage;
         gpu_ft_reports++;
         gpu_ft_last_stage = stage;
         gpu_ft_last_fence = fence;
-        gft_report(g, t, fence, stage, (now - since) / 1000000ull, now);
+        gft_report(g, fence, img_seq, used_idx, stage, (now - since) / 1000000ull, now > recv ? (now - recv) / 1000000ull : 0, state, now);
         if (stage == GFT_ANSWER)
             guest = 1;
     }
@@ -1305,7 +1349,7 @@ lkl_gpu_frame_watch(u64 now)
 }
 
 /* Unpublish the device, then wait until no sampler call is inside it.  The wait has no bound on purpose: a timeout would let teardown free the device under a user.  The users run a few
- * hundred instructions and take no lock (gft_watch only reads atomics and prints), so they always leave. */
+ * hundred instructions and only g->lock, for a copy (gft_state), so they always leave. */
 static void
 gft_detach(void)
 {
@@ -6177,7 +6221,7 @@ gpu_wait_service(struct gpu_dev *g)
 #endif
     if (g->in_service || dev_curthread() != g->worker_td || gpu_should_abort(g) || g->sc.pres == NULL)
         return;
-    g->in_service = 1;
+    __atomic_store_n(&g->in_service, 1, __ATOMIC_RELAXED);
     while (served < 64u && (j = inbox_pop_cursor(g)) != NULL) {
         GPU_PF_VAR(pf_outer_job, g->pf_worker_job);
 
@@ -6187,7 +6231,7 @@ gpu_wait_service(struct gpu_dev *g)
         served++;
         GPU_AS_NOTE(g, cursor_in_wait);
     }
-    g->in_service = 0;
+    __atomic_store_n(&g->in_service, 0, __ATOMIC_RELAXED);
 }
 
 /* ---- the doorbell pump -------------------------------------------------------------------------------------------------------------------------- */
@@ -6888,8 +6932,8 @@ lkl_dev_gpu_add(const struct lkl_gpu_cfg *cfg, int *id_out)
     err = dev_virtio_setup_pci(&g->dev, 2, GPU_QUEUE_NUM, "gpu");
     if (err != 0)
         goto fail_unregistered;
-    gpu_dev0 = g;
     g->nidle = 1;
+    __atomic_store_n(&gpu_dev0, g, __ATOMIC_SEQ_CST);
     g->worker = dev_thread_create(gpu_worker, g);
     if (g->worker == 0) {
         gft_detach();

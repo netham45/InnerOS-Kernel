@@ -1148,11 +1148,27 @@ enum { GFT_RECV = 1, GFT_PRESENT = 2, GFT_DONE = 3, GFT_ANSWER = 4, GFT_FIN = 5,
 #define GFT_STALL_NS 100000000ull
 struct gpu_ftrack {
     u64 fence;                      /* 0 = free; stored last (release) */
+    u64 seen_recv;                  /* the watchdog's own: the frame (its t_ns[GFT_RECV]) that `reported` is about */
     u32 img_seq;                    /* the presenter's present(seq) this frame rode on (the compositor's COMP_ZC_RECV a=seq) */
     u32 stage;
-    u32 reported;                   /* stage bits already reported by the watchdog */
+    u32 reported;                   /* the watchdog's own: stage bits it already reported, GFT_FIN once the guest is done with the frame */
     u32 used_idx;                   /* ctrlq used index right after the answer */
     u64 t_ns[GFT_NSTAGE];           /* lkl_mw_now() on entry to each stage */
+};
+
+/* What a stall report says about the device: copied while no thread has it (dev_gpu.c gft_state), printed after. */
+struct gpu_wl_stall {
+    u32 up;                         /* 0 = the presenter is not the Wayland one */
+    u32 state, rxlen, id_zc_mgr, n;
+    int fd;
+    u64 since_ms;
+    struct { u64 handle, sent_ns, deadline; u32 seq, id, tries; } p[GPU_ZC_CACHE];     /* the presents without an answer */
+};
+struct gpu_stall_state {
+    int connected, pending_flush, writers, infl_idx;
+    u32 bound;
+    u64 infl_due_ms, wait_due_ms, tl0_fence;
+    struct gpu_wl_stall wl;
 };
 
 /* ---- blocking waits (dev_gpu.c "the device and its threads") ------------------------------------------------------------------------------------------- */
@@ -1176,6 +1192,7 @@ struct gpu_dev {
     void *lock;                     /* lkl_host_hlock: inbox, free list, event queue and the flags below; every section is a few instructions */
     u32 kick, done;                 /* bumped (then lkl_host_wake) for every change the worker must look at / when the open request finished */
     struct gpu_ftrack ft[GFT_SLOTS];    /* per-frame tracking records, slot = fence id % GFT_SLOTS */
+    struct gpu_stall_state stall;   /* the stall watchdog's own */
     u64 hb_ns;                      /* lkl_mw_now() at the top of every worker pass: how long ago the worker last ran */
     u32 worker_wait;                /* 1 while the worker sits in its timed wait on the kick word (host_wait), 0 while it runs */
     int open_req;                   /* 0 none, 1 requested, 2 running, 3 done (BOOT waits for it) */
@@ -1417,7 +1434,8 @@ int  lkl_gpu_frame_watch(u64 now_ns);                               /* the lease
 void gpu_ft_recv(struct gpu_dev *g, const struct gpu_job *j);
 void gpu_ft_job(struct gpu_dev *g, const struct gpu_job *j, u32 stage, u32 seq);
 void gpu_ft_list(struct gpu_dev *g, const struct gpu_job *head, u32 stage, u32 seq);
-void gpu_wl_stall_diag(struct gpu_dev *g, u64 now_ns);              /* dev_gpu_wl.c: the Wayland presenter's unanswered presents and connection state */
+void gpu_wl_stall_state(struct gpu_dev *g, struct gpu_wl_stall *s); /* dev_gpu_wl.c: the Wayland presenter's unanswered presents and connection state (g->lock held, no thread has the device) */
+void gpu_wl_stall_print(const struct gpu_wl_stall *s, u64 now_ns);
 /* the Wayland presenter (dev_gpu_wl.c) */
 extern const struct gpu_pres_ops wl_pres_ops;
 int  wl_attach(struct gpu_dev *g);                                  /* sc_init: allocate; the first tick connects */

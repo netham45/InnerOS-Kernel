@@ -1238,6 +1238,7 @@ static void test_frame_stall_watch(void)
     struct vreq q;
     struct vh h;
     unsigned r0;
+    int i;
 
     srv_reset();
     __atomic_store_n(&gpu_zc_present, 1, __ATOMIC_SEQ_CST);
@@ -1249,7 +1250,7 @@ static void test_frame_stall_watch(void)
     WM.zc_global = 1;
     pthread_mutex_unlock(&WM.mu);
     gc.flags = LKL_GPU_F_VIRGL;
-    gc.sc_w = 640; gc.sc_h = 480;
+    gc.sc_w = 640; gc.sc_h = 480; gc.sc_hz = 30;                                   /* the core's own frame timeout is 8 periods: 264 ms, well after the report */
     CHECK(wl_up(&gc) == 0);
     CHECK(WM_WAIT(wl_connected(W, H), 5000));
     CHECK(c_ctx_create(11, 2) == VR_OK);
@@ -1267,8 +1268,10 @@ static void test_frame_stall_watch(void)
     WM.zc_swallow = 1;
     pthread_mutex_unlock(&WM.mu);
     q = sc_flush_post(210, full, VF_FENCE, 22);
-    usleep(112 * 1000);                                                            /* the core's own frame timeout is 8 periods (128 ms) */
-    (void)lkl_gpu_frame_watch(0);                                                  /* may also report fence 21's ANSWER stage when this mock driver never publishes used_event */
+    for (i = 0; i < 400 && !(gpu_ft_last_fence == 22 && gpu_ft_last_stage == GFT_PRESENT); i++) {
+        usleep(1000);
+        (void)lkl_gpu_frame_watch(0);                                              /* may also report fence 21's ANSWER stage when this mock driver never publishes used_event */
+    }
     CHECK(gpu_ft_reports >= r0 + 1 && gpu_ft_last_fence == 22 && gpu_ft_last_stage == GFT_PRESENT);
     r0 = gpu_ft_reports;
     (void)lkl_gpu_frame_watch(0);

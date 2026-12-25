@@ -6,8 +6,9 @@ struct srv_virgl_res {
     u32 id, width, height, depth, bpp, refs, flags;
     u64 backing_bytes;
     u8 *pixels;
-    u64 pix_bytes;                           /* the mapping's size (pixels come from mmap(MAP_NORESERVE), see srv_pix_alloc) */
+    u64 pix_bytes;                           /* the mapping's size (pixels come from mmap(MAP_NORESERVE), see srv_lazy_alloc) */
     u8 *staging;
+    u64 staging_bytes;                       /* the same for the staging */
     struct { u64 off; u32 len; } *runs;      /* ATTACH_RUNS: offsets into the test guest RAM (the iov IS the guest pages; the wire carries their physical addresses, srv_pa_off) */
     u64 storage;                             /* CREATE_GLOBAL_STORAGE: guest bytes its GPU memory is (core_gpu_host_guest.inc) */
     u32 runs_total, runs_have;
@@ -17,24 +18,24 @@ static void srv_guest_storage_gone_locked(u32 id, u64 bytes);
 static void srv_guest_res_gone_locked(u32 id);
 static long long srv_pa_off(u64 pa, u32 len);
 
-/* The mock renderer's pixels are LAZY zero pages (mmap MAP_NORESERVE), not a committed calloc(): the create-limits test makes a 1 GiB resource whose pixels it never touches, and a real 1 GiB calloc under TSAN /
+/* The mock renderer's pixels and staging are LAZY zero pages (mmap MAP_NORESERVE), not a committed calloc(): the create-limits test makes a 1 GiB resource whose pixels it never touches, and a real 1 GiB calloc under TSAN /
  * a loaded gate returned NULL (ENOMEM) and failed the test for a reason outside the code under test.  A failure is still reported as the server's ENOMEM. */
-static u8 *srv_pix_alloc(struct srv_virgl_res *r, u64 bytes)
+static u8 *srv_lazy_alloc(u64 *size, u64 bytes)
 {
     void *p = mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 
     if (p == MAP_FAILED)
         return NULL;
-    r->pix_bytes = bytes;
+    *size = bytes;
     return p;
 }
 
-static void srv_pix_free(struct srv_virgl_res *r)
+static void srv_lazy_free(u8 **p, u64 *size)
 {
-    if (r->pixels != NULL)
-        munmap(r->pixels, (size_t)r->pix_bytes);
-    r->pixels = NULL;
-    r->pix_bytes = 0;
+    if (*p != NULL)
+        munmap(*p, (size_t)*size);
+    *p = NULL;
+    *size = 0;
 }
 static int srv_virgl_fail_rearm;
 static int srv_virgl_fail_backing;
@@ -57,9 +58,9 @@ static void srv_virgl_unref_locked(u32 id)
     if (r && r->refs && --r->refs == 0) {
         srv_guest_storage_gone_locked(id, r->storage);
         srv_virgl_backing_bytes -= r->backing_bytes;
-        free(r->staging);
+        srv_lazy_free(&r->staging, &r->staging_bytes);
         free(r->runs);
-        srv_pix_free(r);
+        srv_lazy_free(&r->pixels, &r->pix_bytes);
         memset(r, 0, sizeof(*r));
     }
 }
@@ -69,8 +70,8 @@ static void srv_virgl_fini(void)
     int i;
 
     for (i = 0; i < SRV_VIRGL_MAX; i++) {
-        srv_pix_free(&srv_virgl_res[i]);
-        free(srv_virgl_res[i].staging);
+        srv_lazy_free(&srv_virgl_res[i].pixels, &srv_virgl_res[i].pix_bytes);
+        srv_lazy_free(&srv_virgl_res[i].staging, &srv_virgl_res[i].staging_bytes);
         free(srv_virgl_res[i].runs);
         memset(&srv_virgl_res[i], 0, sizeof(srv_virgl_res[i]));
     }
@@ -395,9 +396,8 @@ static int srv_virgl_retire(struct srv_conn *c, const u32 *p, u32 n)
                 srv_scanout_drop_locked(c, p[1], 0, 0);
                 srv_virgl_backing_bytes -= r->backing_bytes;
                 r->backing_bytes = 0;
-                free(r->staging);
+                srv_lazy_free(&r->staging, &r->staging_bytes);
                 free(r->runs);
-                r->staging = NULL;
                 r->runs = NULL;
                 r->runs_total = r->runs_have = 0;
             }
@@ -508,7 +508,7 @@ static int srv_virgl_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
             if (!r)
                 status = ENOMEM;
             else {
-                r->pixels = srv_pix_alloc(r, bytes);
+                r->pixels = srv_lazy_alloc(&r->pix_bytes, bytes);
                 if (!r->pixels)
                     status = ENOMEM;
                 else {
@@ -520,7 +520,7 @@ static int srv_virgl_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
                     r->flags = p[10];
                     status = (u32)srv_virgl_ref_locked(c, r);
                     if (status) {
-                        srv_pix_free(r);
+                        srv_lazy_free(&r->pixels, &r->pix_bytes);
                         memset(r, 0, sizeof(*r));
                     }
                 }
@@ -728,7 +728,7 @@ static int srv_virgl_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
                      bytes > (4ull << 30) - srv_virgl_backing_bytes)
                 status = ENOMEM;
             else {
-                r->staging = calloc(1, (size_t)bytes);
+                r->staging = srv_lazy_alloc(&r->staging_bytes, bytes);
                 if (r->staging != NULL) {
                     r->backing_bytes = bytes;
                     srv_virgl_backing_bytes += bytes;
@@ -738,8 +738,7 @@ static int srv_virgl_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
         } else if (r->backing_bytes != 0) {
             srv_virgl_backing_bytes -= r->backing_bytes;
             r->backing_bytes = 0;
-            free(r->staging);
-            r->staging = NULL;
+            srv_lazy_free(&r->staging, &r->staging_bytes);
             free(r->runs);
             r->runs = NULL;
             r->runs_total = r->runs_have = 0;

@@ -80,7 +80,7 @@ def main():
                                    start_new_session=True)
         timed_out = False
         try:
-            stdout, stderr = process.communicate(timeout=manifest['timeout_seconds'])
+            stdout, stderr = process.communicate(timeout=task.get('timeout_seconds', manifest['timeout_seconds']))
         except subprocess.TimeoutExpired:
             timed_out = True
             os.killpg(process.pid, signal.SIGKILL)

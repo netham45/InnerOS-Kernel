@@ -1458,28 +1458,52 @@ wp(struct gpu_scanout *sc)
     return sc->pres_ctx;
 }
 
-/* The frame watchdog's view of the presenter (any thread, torn values are fine): connection state and every present the compositor has not answered, oldest first by slot. */
+/* The frame watchdog's view of the presenter: connection state and every present the compositor has not answered, by slot. */
 void
-gpu_wl_stall_diag(struct gpu_dev *g, u64 now_ns)
+gpu_wl_stall_state(struct gpu_dev *g, struct gpu_wl_stall *s)
 {
-    struct wl_pres *w;
+    const struct wl_pres *w;
     u32 i;
 
-    if (g->sc.pres != &wl_pres_ops || (w = wp(&g->sc)) == NULL) {
+    s->up = 0;
+    if (g->sc.pres != &wl_pres_ops || (w = wp(&g->sc)) == NULL)
+        return;
+    s->up = 1;
+    s->state = w->state;
+    s->fd = w->c.fd;
+    s->rxlen = w->rxlen;
+    s->since_ms = w->state_since_ms;
+    s->id_zc_mgr = w->id_zc_mgr;
+    s->n = 0;
+    for (i = 0; i < GPU_ZC_CACHE; i++) {
+        const struct wl_zc_slot *z = &w->zc[i];
+
+        if (z->handle == 0 || z->seq == 0)
+            continue;
+        s->p[s->n].handle = z->handle;
+        s->p[s->n].sent_ns = z->sent_ns;
+        s->p[s->n].deadline = z->deadline;
+        s->p[s->n].seq = z->seq;
+        s->p[s->n].id = z->id;
+        s->p[s->n].tries = z->tries;
+        s->n++;
+    }
+}
+
+void
+gpu_wl_stall_print(const struct gpu_wl_stall *s, u64 now_ns)
+{
+    u32 i;
+
+    if (!s->up) {
         lkl_printf("ps5: frame-stall  blocked: presenter is not the wayland one\n");
         return;
     }
     lkl_printf("ps5: frame-stall  blocked: wayland presenter state=%u fd=%d rx_bytes=%u since_ms=%llu id_zc_mgr=%u (unanswered presents follow)\n",
-               w->state, w->c.fd, w->rxlen, (unsigned long long)w->state_since_ms, w->id_zc_mgr);
-    for (i = 0; i < GPU_ZC_CACHE; i++) {
-        const struct wl_zc_slot *z = &w->zc[i];
-        u32 seq = z->seq;
-
-        if (z->handle == 0 || seq == 0)
-            continue;
-        lkl_printf("ps5: frame-stall   present seq=%u handle=%llx object=%u tries=%u sent_ms_ago=%llu deadline_ms=%llu\n", seq, (unsigned long long)z->handle, z->id, z->tries,
-                   (unsigned long long)(z->sent_ns && now_ns > z->sent_ns ? (now_ns - z->sent_ns) / 1000000ull : 0), (unsigned long long)z->deadline);
-    }
+               s->state, s->fd, s->rxlen, (unsigned long long)s->since_ms, s->id_zc_mgr);
+    for (i = 0; i < s->n; i++)
+        lkl_printf("ps5: frame-stall   present seq=%u handle=%llx object=%u tries=%u sent_ms_ago=%llu deadline_ms=%llu\n", s->p[i].seq, (unsigned long long)s->p[i].handle, s->p[i].id, s->p[i].tries,
+                   (unsigned long long)(s->p[i].sent_ns && now_ns > s->p[i].sent_ns ? (now_ns - s->p[i].sent_ns) / 1000000ull : 0), (unsigned long long)s->p[i].deadline);
 }
 
 static void wl_vptr_send(struct gpu_scanout *sc, struct wl_pres *w);

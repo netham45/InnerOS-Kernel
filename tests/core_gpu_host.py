@@ -33,9 +33,11 @@ def main():
     ap.add_argument("--no-lanes", action="store_true", help="build with LKL_GPU_SETTLE_TARGETED=0 LKL_GPU_CURSOR_LANE=0 (the FreeBSD values: today's blanket settle and FIFO inbox)")
     ap.add_argument("--donation", action="store_true", help="build with the PS5 values LKL_TARGET_RAM_DONATION=1 and LKL_TARGET_KMAP=1: the guest's RAM is a donation (tests/core_gpu_host_donation.inc), its pages and their ownership ledger (core/mm/pgown.c) are the PS5's")
     ap.add_argument("--arena", action="store_true", help="with --donation: the donation's arena view (two runs, a frame table) instead of the DMAP view")
-    ap.add_argument("--timeout", type=int, default=280)
+    ap.add_argument("--timeout", type=int, default=None, help="seconds for one run; without it 280, and 900 with --tsan (test_blobs alone fills a table of 32768 resources three times over)")
     ap.add_argument("--only", default=None)
     a = ap.parse_args()
+    if a.timeout is None:
+        a.timeout = 900 if a.tsan else 280
     os.makedirs(OUT, exist_ok=True)
     exe = os.path.join(OUT, "core_gpu_host" + ("_tsan" if a.tsan else "") + ("_asan" if a.asan else "") + ("_ctx_trace" if a.ctx_trace else ""))
     cc = ["gcc", "-O1", "-g", "-pthread", "-Wall", "-Wextra", "-DLKL_HOST_TEST", "-DLKL_DEV_TEST", "-DLKL_CORE_TEST=1", "-std=gnu11",
