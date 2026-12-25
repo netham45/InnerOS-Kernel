@@ -66,7 +66,8 @@ SCENARIO_SECONDS = {'r7': 600, 'oom': 900, 'modeswitch': 1300}            # long
 SCANOUT = {'modeswitch': '3840x2160'}     # the guest gets a display of this size
 # tb-modeswitch's HELD_W x HELD_H texture: the layer never lets go of it (TB_HOLD=0 in the environment: it does, like any other)
 HOLD_BYTES = {'modeswitch': 1024 * 704 * 4} if os.environ.get('TB_HOLD') != '0' else {}
-CMDLINE_EXTRA = {'r4': 'blk_bfs=1', 'load': 'blk_bfs=1'}       # the console's disk: 64 KiB blocks through one serial stage (core/dev/dev_blk_model.inc)
+CMDLINE_EXTRA = {'r4': 'blk_bfs=1', 'load': 'blk_bfs=1 blk_bfs_map_shift=33'}       # the console's disk: 64 KiB blocks through one serial stage (core/dev/dev_blk_model.inc)
+# Sony holds block maps of 2 GiB per file. The console's disk is 16 files or more, so a game's data has its maps; here it is one file, which gets them all (map_shift).
 LOAD_THREADS, LOAD_MIB, LOAD_PIPELINES = 4, 768, 600       # tb-load.c
 BLOCK_US = 300                            # what the disk model takes for a 64 KiB block (blk_bfs_block_us in core/dev/dev_blk_model.inc)
 

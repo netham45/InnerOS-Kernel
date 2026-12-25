@@ -32,6 +32,8 @@
 
 enum { DISK, CPU, UPLOADS, SHADERS, PARTS };
 static const char *const names[PARTS] = { "disk", "cpu", "uploads", "shaders" };
+enum { MAKE, COPY, RUN, FREE, STEPS };          /* of an upload */
+static const char *const step_names[STEPS] = { "make", "copy", "run", "free" };
 
 struct item { uint32_t file, bytes; uint64_t offset; };
 static struct item *items;
@@ -49,7 +51,7 @@ static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
 
 struct worker {
     pthread_t thread;
-    double spent[PARTS];
+    double spent[PARTS], step[STEPS];
     VkCommandPool pool;
     VkCommandBuffer commands;
     VkFence fence;
@@ -296,14 +298,22 @@ static void resource(struct worker *w, const struct item *it, unsigned number)
 
         t = now();
         buffer_make(&b, &m, it->bytes, local_type);
+        const double made = now();
         memcpy(w->map, w->own, it->bytes);
         w->map[0] = number;
+        const double copied = now();
         commands_begin(w);
         vkCmdCopyBuffer(w->commands, w->staging, b, 1, &(VkBufferCopy){ .size = it->bytes });
         commands_run(w);
+        const double done = now();
         vkDestroyBuffer(device, b, NULL);
         vkFreeMemory(device, m, NULL);
-        w->spent[UPLOADS] += now() - t;
+        const double freed = now();
+        w->step[MAKE] += made - t;
+        w->step[COPY] += copied - made;
+        w->step[RUN] += done - copied;
+        w->step[FREE] += freed - done;
+        w->spent[UPLOADS] += freed - t;
     }
 }
 
@@ -414,16 +424,20 @@ int main(int argc, char **argv)
     for (unsigned i = 0; i < threads; i++)
         if (pthread_create(&w[i].thread, NULL, work, &w[i]))
             die("thread", errno);
-    double spent[PARTS] = { 0 };
+    double spent[PARTS] = { 0 }, step[STEPS] = { 0 };
     for (unsigned i = 0; i < threads; i++) {
         pthread_join(w[i].thread, NULL);
         for (int p = 0; p < PARTS; p++)
             spent[p] += w[i].spent[p];
+        for (int k = 0; k < STEPS; k++)
+            step[k] += w[i].step[k];
     }
     printf("{\"part\":\"%s\",\"seconds\":%.3f,\"threads\":%u,\"mib\":%llu,\"resources\":%u,\"pipelines\":%u,\"blocks\":%lu", argv[1], now() - start, threads,
            nitems ? (unsigned long long)(bytes / MIB) : 0, nitems, npipelines, blocks);
     for (int p = 0; p < PARTS; p++)
         printf(",\"%s_s\":%.3f", names[p], spent[p]);
+    for (int k = 0; k < STEPS && want & 1u << UPLOADS; k++)
+        printf(",\"%s_s\":%.3f", step_names[k], step[k]);
     printf(",\"wrong\":%u}\n", wrong);
     return wrong ? 1 : 0;
 }
