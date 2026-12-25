@@ -25,8 +25,7 @@ MUTANTS = {
 
 def run(tree):
     """Returns (verdict, detail) over the retirement tests: pass / fail / build / timeout / error."""
-    detail = []
-    for t in TESTS:
+    for t in TESTS:                  # the first check that fails is enough: a later test may wait for ever on a broken tree
         r = subprocess.run([sys.executable, "tests/core_gpu_host.py", "--only", t, "--timeout", "120"], cwd=tree, capture_output=True, text=True)
         try:
             rec = json.loads(r.stdout.strip().splitlines()[-1])
@@ -38,8 +37,8 @@ def run(tree):
         if run["timed_out"]:
             return "timeout", t
         if run["exit"] != 0:
-            detail.append(t + ": " + "; ".join(x for x in run["stderr_failures"] if x.startswith("FAIL"))[:200])
-    return ("fail", "\n".join(detail)) if detail else ("pass", "")
+            return "fail", t + ": " + "; ".join(x for x in run["stderr_failures"] if x.startswith("FAIL"))[:200]
+    return "pass", ""
 
 
 def one(name):

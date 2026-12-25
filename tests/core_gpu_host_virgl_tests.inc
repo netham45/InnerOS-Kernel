@@ -4490,7 +4490,7 @@ static void test_retire_detach_list(void)
     const struct srv_log *at;
     struct vh h;
     u32 used, nop = 0, most = 0, i;
-    int conn, ms, k;
+    int conn, ms, k, back;
 
     gc.flags = LKL_GPU_F_VIRGL;
     srv_reset();
@@ -4528,9 +4528,10 @@ static void test_retire_detach_list(void)
     for (i = 0; i < N; i++)
         CHECK(!vq_done(0, un[i].head));                                                      /* nothing is proved before the renderer is done */
     srv_gpu_retire_upto(conn, 1);                                                         /* the work before the detaches: all come back, also those the first list had no room for, but the stuck one */
-    for (i = 0; i < N; i++)
+    for (i = 0, back = 1; back && i < N; i++)                                             /* (the first one missing is enough) */
         if (i != STUCK)
-            CHECK(vg_wait(&un[i], &used, 3000) == 0 && resp_type(&un[i]) == VR_OK);
+            back = vg_wait(&un[i], &used, 3000) == 0 && resp_type(&un[i]) == VR_OK;
+    CHECK(back);
     CHECK(!vq_done(0, un[STUCK].head));
     CHECK(c_res(VC_ATTACH, 41, BASE + N) == VR_OK && c_res(VC_DETACH, 41, BASE + N) == VR_OK);     /* a detach after the second submit waits for that one */
     un[0] = c_res_post(VC_UNREF, 0, BASE + N);
