@@ -47,7 +47,7 @@ class ThpOptIn(unittest.TestCase):
         self.assertNotIn('LKL_PS5_MAP2M', off)
 
     def test_thp_needs_the_ps5_kernel(self):
-        done = subprocess.run(['make', '-n', '-C', str(ROOT), 'core-kernel-native', 'LKL_TARGET=freebsd', 'CORE_THP=1'], capture_output=True, text=True)
+        done = make_plan('CORE_PS5_KERNEL=0', 'CORE_THP=1')
         self.assertNotEqual(done.returncode, 0)
         self.assertIn('CORE_THP=1 needs the PS5 kernel', done.stderr + done.stdout)
 
