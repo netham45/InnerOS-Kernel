@@ -9,8 +9,9 @@ the console surveys already in `docs/PS5_GUEST_RAM_SOURCE_NOTE.md` (3c).  Nothin
   (12,096 MiB when the option read through `0x565630(...,0x4f)` is set); PS4 BC 0xf000/0xf100/0x1f000/0x2f000 = 4,800 MiB (+640 MiB hwMode 2, + the title's flexible size, + SISR); 0x10000/0x10100 = 2,304;
   0x10200 = 2,560; 0x20000-0x20200 = 3,584; 0x20f00 = 12,096; mini apps 0x1f100-0x1f500 = 768 MiB + 256 MiB x miniAppDmemSize (< 5).  No category has more than 12 GiB.
 * The size the app gets is `extended DMEM (global 0x3a1c0b8) + category size - diverted` (0xa02c9a-0xa02cd0).  **Diverted (`[app+0x40]`) is the sum of every param.json kernel value above its default**
-  (`0xa03f30`, 0xa04023: `diverted += value - default`; defaults: flexibleMemorySize 448 MiB, textMemorySize, cpuPageTableSize, gpuPageTableSize).  We set `flexibleMemorySize` = 1 GiB: +576 MiB diverted, so
-  **12,288 - 576 = 11,712 MiB, exactly the pool `sceKernelGetDirectMemorySize` reports.  The 576 MiB is not lost: it is our flexible memory, taken from the direct pool 1:1.**  Flexible 448 MiB would give the pool back
+  (`0xa03f30`, 0xa04023: `diverted += value - default`; defaults: flexibleMemorySize 448 MiB, textMemorySize, cpuPageTableSize, gpuPageTableSize).  With `flexibleMemorySize` = 1 GiB (up to frontend v0.1.67-pf360) +576 MiB were diverted, so
+  **12,288 - 576 = 11,712 MiB, exactly the pool `sceKernelGetDirectMemorySize` reported.  The 576 MiB was not lost: it was our flexible memory, taken from the direct pool 1:1.**
+  Now it is 640 MiB (the frontend's `compositor/src/runtime.h`): 12,288 - 192 = a 12,096 MiB pool.  Flexible 448 MiB would give the pool back
   (12,288) and cost the host heap 576 MiB of its cap; values below the default (minimum 2 MiB) would make `diverted` negative and add direct memory instead.
 * Flexible limit (0x9fbedd): range 2 MiB..1 GiB for category 0 (2 GiB when the kit predicate `0xaca8b0` is true), checked at launch; out of range fails app creation.  We are at the retail maximum.
 * SISR (V): "DMEM size is increased to %#lx for SISR DMEM" (0xa02c50) adds **512 MiB** (0x20000000) and only for the PS4 BC categories 0xf000/0xf100 (flag `app+0x141 & 0x20` is set at 0x9fbdfe) that are not replay
@@ -51,7 +52,7 @@ System processes run in vm#0/dmem#0 (kernel EXEC lines: `category=shell_ui [syst
 
 ## 4. Idle or reclaimable
 
-* Our own: the 576 MiB flexible increment (trade 1:1 against the host heap cap), `max_ext` (0 or 220 MiB, free if entry 3), nothing else in our unit.
+* Our own: the 192 MiB flexible increment (trade 1:1 against what the process heap keeps out of guest pages), `max_ext` (0 or 220 MiB, free if entry 3), nothing else in our unit.
 * System dmem#0: about 54 MiB free at idle (survey).  VM domain 0: about 250 MiB free at idle (survey), growing as the page daemon evicts.
 * ShellUI's resident 0.35-0.57 GB and JSCd/Web/NK processes' ~0.3 GB are pageable (SWAPSSD): reclaimable by pressure from a system-budget process (`sys_budget_set(0)`, 8.56 GiB of pageable flexible), at the cost
   of a frozen home screen; it is pageable, not wired, so it cannot be guest RAM or GPU memory, and mapping it into the title is charged to the title's flexible budget again.
