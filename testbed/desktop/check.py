@@ -50,11 +50,13 @@ SSH_OPTS = ['-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHost
             '-o', 'LogLevel=ERROR', '-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=8']
 VM_SSH = ['ssh', '-i', str(resolve_ssh_key(ROOT)), *SSH_OPTS, '-o', f'ProxyCommand=ssh -o BatchMode=yes {HOST} -W %h:%p', '-p', str(PORT)]
 HOST_TO_VM = shlex.join(['ssh', '-i', '/root/klkl/id_ed25519', *SSH_OPTS, '-p', str(PORT)])
-# The console build's own trace options: the GPU lines the verdict reads exist only with them.
-CORE_OPTIONS = '-DLKL_TARGET_GPU_CTX_TRACE=1 -DLKL_GPU_RES_TRACE=1 -DLKL_GPU_BLOB_TRACE=1'
-# The console's GPU device, which the core leaves off for FreeBSD (core/include/lkl_target.h): the compositor shows the guest's own screen
-# buffers and its pointer, textures use guest pages in place, submits are joined and answered later, the cursor has its own lane, EDID.
-CONSOLE_GPU = (' -DLKL_GPU_ZC_PRESENT=1 -DLKL_TARGET_GUEST_POINTER=1 -DLKL_GPU_STAGING=0 -DLKL_GPU_ASYNC_STATUS=1 -DLKL_GPU_COALESCE=8 '
+# A core revision whose core/include/lkl_target.h has the shared console block takes the console's options by itself. Older revisions are given
+# them here: the console's trace options (the GPU lines the verdict reads exist only with them) and its GPU device (the compositor shows the
+# guest's own screen buffers and its pointer, textures use guest pages in place, submits are joined and answered later, the cursor has its own
+# lane, EDID).
+SHARED_BLOCK = 'tests/console_options_host.py'          # the header names its check beside the block
+OLD_OPTIONS = ('-DLKL_TARGET_GPU_CTX_TRACE=1 -DLKL_GPU_RES_TRACE=1 -DLKL_GPU_BLOB_TRACE=1 '
+               '-DLKL_GPU_ZC_PRESENT=1 -DLKL_TARGET_GUEST_POINTER=1 -DLKL_GPU_STAGING=0 -DLKL_GPU_ASYNC_STATUS=1 -DLKL_GPU_COALESCE=8 '
                '-DLKL_GPU_SETTLE_TARGETED=1 -DLKL_GPU_CURSOR_LANE=1 -DLKL_GPU_EDID=1')
 
 
@@ -130,7 +132,7 @@ def piece(kind, name, *argv):
 
 
 def prepare(core_rev, frontend_rev):
-    options = CORE_OPTIONS + CONSOLE_GPU
+    options = '' if SHARED_BLOCK in git(ROOT, 'show', f'{core_rev}:core/include/lkl_target.h') else OLD_OPTIONS
     if kvm(f'test -f {STORE}/image/deployment.json', check=False).returncode:
         raise Broken('there is no Bazzite disk on kvmhost yet: run `testbed/desktop/check.py image` once')
     core = f'core-{core_rev[:12]}-{digest(options, CORE_EDIT)}'

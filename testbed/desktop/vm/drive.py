@@ -518,7 +518,7 @@ def boot():
     argv = [CTL, 'boot', '--ram-mib', c['guest_mib'], '--ncpus', c['guest_cpus'], '--cmdline', c['cmdline'], '--disk-rw', root,
             '--disk-rw', RUN / 'swap.img', '--disk-swap', '--mount-root', '--root-disk', '0', '--root-fstype', 'ext4', '--early-mounts',
             '--newroot', '/newroot', '--init', '/sbin/init', '--init-env', 'SYSTEMD_LOG_TARGET=kmsg', '--netdev', '--net-address', '10.0.2.15',
-            '--lease-watchdog-ms', '1500', '--no-oracle', '--gpu', SERVER, 'gpu-0', '--gpu-virgl', '--gpu-require-server',
+            '--lease-watchdog-ms', '1500', '--fastcall', '--no-oracle', '--gpu', SERVER, 'gpu-0', '--gpu-virgl', '--gpu-require-server',
             '--gpu-region-mib', c['guest_mib'] + c['host_mib'], '--gpu-scanout', c['display'], '--gpu-display', SERVER, 'wayland-0']
     for mount in c['mounts']:
         argv += ['--xmount', mount]
