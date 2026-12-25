@@ -43,6 +43,7 @@
 #include <linux/suspend.h>
 #include <linux/zswap.h>
 #include <linux/plist.h>
+#include <linux/swap_disk.h>
 
 #include <asm/tlbflush.h>
 #include <asm/virtgpu_export.h>
@@ -1278,16 +1279,8 @@ no_page:
 	return n_ret;
 }
 
-/* InnerOS: where the zero-filled pages' next slot is, one cluster per swap device (under si->lock). */
-static unsigned int zero_cluster_next[MAX_SWAPFILES];
-
-/*
- * InnerOS: a slot for an all-zero page.  Such a page is never written (si->zeromap), so it costs a disk nothing, while on zram it would take a slot real pages need.  The slot comes
- * from the best device that is not memory, out of a cluster of its own: between the slots of real pages it would leave holes in the 64 KiB host blocks they are written in.
- * Leaves *entry alone if the folio is not zero-filled or there is no such device; the caller then allocates as usual.  The test is a hint: the page is still mapped and
- * may change before it is unmapped, in which case swap_writepage() writes it to this slot like any other.
- */
-void get_zero_swap_page(struct folio *folio, swp_entry_t *entry)
+/* InnerOS: the best swap device that is not memory, NULL if there is none. */
+static struct swap_info_struct *swap_disk(void)
 {
 	struct swap_info_struct *si, *found = NULL;
 	int node = numa_node_id();
@@ -1300,6 +1293,21 @@ void get_zero_swap_page(struct folio *folio, swp_entry_t *entry)
 		}
 	}
 	spin_unlock(&swap_avail_lock);
+	return found;
+}
+
+/* InnerOS: where the zero-filled pages' next slot is, one cluster per swap device (under si->lock). */
+static unsigned int zero_cluster_next[MAX_SWAPFILES];
+
+/*
+ * InnerOS: a slot for an all-zero page.  Such a page is never written (si->zeromap), so it costs a disk nothing, while on zram it would take a slot real pages need.  The slot comes
+ * from the best device that is not memory, out of a cluster of its own: between the slots of real pages it would leave holes in the 64 KiB host blocks they are written in.
+ * Leaves *entry alone if the folio is not zero-filled or there is no such device; the caller then allocates as usual.  The test is a hint: the page is still mapped and
+ * may change before it is unmapped, in which case swap_writepage() writes it to this slot like any other.
+ */
+void get_zero_swap_page(struct folio *folio, swp_entry_t *entry)
+{
+	struct swap_info_struct *found = swap_disk();
 
 	if (!found || !is_folio_zero_filled(folio))
 		return;
@@ -1312,6 +1320,81 @@ void get_zero_swap_page(struct folio *folio, swp_entry_t *entry)
 			atomic_long_inc(&nr_swap_pages);
 	}
 	spin_unlock(&found->lock);
+}
+
+/* InnerOS: linux/swap_disk.h.  Their slots come out of a cluster of their own too: they are written, and later freed, together. */
+static unsigned int zram_cluster_next[MAX_SWAPFILES];
+static bool zram_kept_off[MAX_SWAPFILES];	/* swapoff() has begun */
+
+int swap_disk_alloc(swp_entry_t slots[], int nr)
+{
+	struct swap_info_struct *si = swap_disk();
+	int n = 0;
+
+	if (!si)
+		return 0;
+
+	spin_lock(&si->lock);
+	if ((si->flags & (SWP_WRITEOK | SWP_FS_OPS)) == SWP_WRITEOK && si->highest_bit &&
+	    !READ_ONCE(zram_kept_off[si->type]) &&
+	    si->inuse_pages + nr <= si->pages / 2) {
+		n = cluster_alloc_swap(si, 1, nr, slots, 0, &zram_cluster_next[si->type]);
+		atomic_long_sub(n, &nr_swap_pages);
+	}
+	spin_unlock(&si->lock);
+	return n;
+}
+EXPORT_SYMBOL_GPL(swap_disk_alloc);
+
+struct block_device *swap_disk_sector(swp_entry_t slot, sector_t *sector)
+{
+	struct swap_info_struct *si = swp_swap_info(slot);
+	struct swap_extent *se = offset_to_swap_extent(si, swp_offset(slot));
+
+	*sector = (se->start_block + (swp_offset(slot) - se->start_page)) << (PAGE_SHIFT - SECTOR_SHIFT);
+	return si->bdev;
+}
+EXPORT_SYMBOL_GPL(swap_disk_sector);
+
+static BLOCKING_NOTIFIER_HEAD(swap_disk_off);
+
+int swap_disk_off_register(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_register(&swap_disk_off, nb);
+}
+EXPORT_SYMBOL_GPL(swap_disk_off_register);
+
+int swap_disk_off_unregister(struct notifier_block *nb)
+{
+	return blocking_notifier_chain_unregister(&swap_disk_off, nb);
+}
+EXPORT_SYMBOL_GPL(swap_disk_off_unregister);
+
+/*
+ * The first step of swapoff(): try_to_unuse() does not know zram's slots.  The device is still in use meanwhile: once it is not, get_nr_swap_pages() is short by every slot
+ * in use on it, though zram's have a place, and programs would be killed for want of swap that is there.
+ */
+static int zram_leave_disk(struct address_space *mapping)
+{
+	struct swap_info_struct *si;
+	int type = -1, err;
+
+	spin_lock(&swap_lock);
+	plist_for_each_entry(si, &swap_active_head, list) {
+		if ((si->flags & SWP_WRITEOK) && si->swap_file->f_mapping == mapping) {
+			type = si->type;
+			WRITE_ONCE(zram_kept_off[type], true);
+			break;
+		}
+	}
+	spin_unlock(&swap_lock);
+	if (type < 0)
+		return 0;	/* swapoff() finds that out itself */
+
+	err = notifier_to_errno(blocking_notifier_call_chain(&swap_disk_off, type, NULL));
+	if (err)
+		WRITE_ONCE(zram_kept_off[type], false);
+	return err;
 }
 
 int get_swap_pages(int n_goal, swp_entry_t swp_entries[], int entry_order)
@@ -2819,6 +2902,9 @@ SYSCALL_DEFINE1(swapoff, const char __user *, specialfile)
 		goto out;
 
 	mapping = victim->f_mapping;
+	err = zram_leave_disk(mapping);
+	if (err)
+		goto out_dput;
 	spin_lock(&swap_lock);
 	plist_for_each_entry(p, &swap_active_head, list) {
 		if (p->flags & SWP_WRITEOK) {
@@ -2837,6 +2923,7 @@ SYSCALL_DEFINE1(swapoff, const char __user *, specialfile)
 		vm_unacct_memory(p->pages);
 	else {
 		err = -ENOMEM;
+		WRITE_ONCE(zram_kept_off[p->type], false);
 		spin_unlock(&swap_lock);
 		goto out_dput;
 	}
@@ -2872,6 +2959,7 @@ SYSCALL_DEFINE1(swapoff, const char __user *, specialfile)
 	if (err) {
 		/* re-insert swap space back into swap_list */
 		reinsert_swap_info(p);
+		WRITE_ONCE(zram_kept_off[p->type], false);
 		reenable_swap_slots_cache_unlock();
 		goto out_dput;
 	}
@@ -3356,6 +3444,8 @@ static struct swap_cluster_info *setup_clusters(struct swap_info_struct *si,
 	if (!si->percpu_cluster)
 		goto err_free;
 	zero_cluster_next[si->type] = SWAP_NEXT_INVALID;
+	zram_cluster_next[si->type] = SWAP_NEXT_INVALID;
+	zram_kept_off[si->type] = false;
 
 	for_each_possible_cpu(cpu) {
 		struct percpu_cluster *cluster;
