@@ -28,7 +28,7 @@ def main():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     release = json.loads((ROOT / 'ps5/release/loader.json').read_text())
-    assert release['patches'][-3:] == ['9b-fw-table', '9c-xom-guard', '9d-old-core']
+    assert release['patches'][-4:] == ['9b-fw-table', '9c-xom-guard', '9d-old-core', '9e-old-core-free']
     loader_source = Path.home() / 'inneros/InnerOS-Loader'
     if not loader_source.is_dir():
         print(f'SKIP loader source unavailable: {loader_source}')
