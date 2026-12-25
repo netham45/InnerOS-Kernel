@@ -1462,7 +1462,11 @@ static void test_timers(void)
     th = ops->thread_create(raise_thread, &src);
     CHECK(wait_for(pred_irq3, NULL, 2000));
     CHECK(ops->thread_join(th) == 0);
+    lkl_host_irq_run(src);                      /* on this thread */
+    CHECK(__atomic_load_n(&irq_hits, __ATOMIC_SEQ_CST) == 4);
     lkl_host_irq_src_free(src);
+    lkl_host_irq_run(src);                      /* freed: nothing */
+    CHECK(__atomic_load_n(&irq_hits, __ATOMIC_SEQ_CST) == 4);
     CHECK(wait_for(pred_irq_rel, NULL, 2000));
     sleep_ms(20);
     CHECK(irq_released == 1);
