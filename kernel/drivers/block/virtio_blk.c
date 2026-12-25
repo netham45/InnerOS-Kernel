@@ -18,6 +18,7 @@
 #include <linux/blk-mq.h>
 #include <linux/blk-mq-virtio.h>
 #include <linux/numa.h>
+#include <linux/sched/rt.h>
 #include <linux/vmalloc.h>
 #include <uapi/linux/virtio_ring.h>
 
@@ -292,6 +293,12 @@ static blk_status_t virtblk_setup_cmd(struct virtio_device *vdev,
 	case REQ_OP_READ:
 		type = VIRTIO_BLK_T_IN;
 		sector = blk_rq_pos(req);
+		/*
+		 * InnerOS overlay: the device serves these first.  The block layer gives a thread its priority class only if the thread has an I/O context, and few do.  Without
+		 * an I/O scheduler the thread that reads is the one that is here.
+		 */
+		if (in_task() && rt_or_dl_task_policy(current))
+			vbr->out_hdr.ioprio = cpu_to_virtio32(vdev, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_RT, 0));
 		break;
 	case REQ_OP_WRITE:
 		type = VIRTIO_BLK_T_OUT;

@@ -2082,6 +2082,9 @@ static bool try_to_migrate_one(struct folio *folio, struct vm_area_struct *vma,
 				LKL_EXT_USER_MIGRATION_INVALIDATION,
 			vma->vm_mm,
 				address, range.end);
+	/* LKL: the revocation takes the native accessed bits along; without them the moved page looks unused */
+	if (!folio_test_hugetlb(folio) && lkl_ext_user_native_young(mm, address, range.end - address))
+		folio_set_young(folio);
 	if (folio_test_hugetlb(folio)) {
 		/*
 		 * If sharing is possible, start and end will be adjusted

@@ -57,7 +57,8 @@
 #include <linux/rculist_nulls.h>
 #include <linux/random.h>
 #include <linux/mmu_notifier.h>
-
+#include <linux/sched/rt.h>
+#include <linux/sched/signal.h>
 #include <asm/tlbflush.h>
 #include <asm/virtgpu_export.h>
 #include <asm/div64.h>
@@ -178,6 +179,11 @@ struct scan_control {
 
 	/* LKL: active folios stay active (lkl_reclaim_pages) */
 	unsigned int inactive_only:1;
+
+	/* LKL: a folio stayed because its last look was a moment ago; that was waited for; any folio may go, the alternative is to kill a program */
+	unsigned int too_soon:1;
+	unsigned int waited:1;
+	unsigned int any_folio:1;
 
 	/*
 	 * Cgroup memory below memory.low is protected as long as we
@@ -905,11 +911,71 @@ enum folio_references {
 	FOLIOREF_ACTIVATE,
 };
 
+/*
+ * LKL: a look clears a folio's accessed bits, so "not used" only means: not since the last look.  Several threads reclaim at once, and each comes past the end of a short
+ * list several times: a second look microseconds after the first finds a page unused that is used every 10 ms.  So this much time has to lie between two looks; it is longer
+ * than a sound server's longest usual period (2048 samples, 43 ms).
+ */
+#define LKL_LOOK_AGAIN	msecs_to_jiffies(60)
+
+/* @arg is set if a program maps the folio that is small (less than a 256th of memory is its own) and has a realtime thread. */
+static bool lkl_realtime_one(struct folio *folio, struct vm_area_struct *vma, unsigned long addr, void *arg)
+{
+#ifdef CONFIG_MEMCG
+	DEFINE_FOLIO_VMA_WALK(pvmw, folio, vma, addr, 0);
+	struct mm_struct *mm = vma->vm_mm;
+	struct task_struct *owner, *t;
+	bool *realtime = arg;
+
+	if (get_mm_counter(mm, MM_ANONPAGES) + get_mm_counter(mm, MM_SWAPENTS) > totalram_pages() / 256)
+		return true;
+	rcu_read_lock();
+	owner = rcu_dereference(mm->owner);
+	if (owner) {
+		for_each_thread(owner, t)
+			*realtime |= rt_or_dl_task_policy(t);
+	}
+	rcu_read_unlock();
+	if (!*realtime)
+		return true;
+	*realtime = page_vma_mapped_walk(&pvmw);	/* a file's page may be in its mapping without being mapped */
+	if (*realtime)
+		page_vma_mapped_walk_done(&pvmw);
+	return !*realtime;
+#else
+	return true;
+#endif
+}
+
+/*
+ * LKL: a program with a realtime thread has to react at once, also with a page it has not used for minutes, and a page fault that waits for the disk is a gap in the sound.
+ * As long as it is small there is nothing to gain from its pages.  A game has realtime threads too, but is not small.  The folio is locked.
+ */
+static bool lkl_folio_realtime(struct folio *folio)
+{
+	bool realtime = false;
+	struct rmap_walk_control rwc = {
+		.rmap_one = lkl_realtime_one,
+		.arg = &realtime,
+		.anon_lock = folio_lock_anon_vma_read,
+		.try_lock = true,
+	};
+
+	if (folio_mapped(folio) && folio_raw_mapping(folio))
+		rmap_walk(folio, &rwc);
+	return realtime;
+}
+
 static enum folio_references folio_check_references(struct folio *folio,
 						  struct scan_control *sc)
 {
 	int referenced_ptes, referenced_folio;
 	unsigned long vm_flags;
+
+	if (!sc->any_folio && folio_mapped(folio) && folio_looked_within(folio, LKL_LOOK_AGAIN)) {
+		sc->too_soon = 1;
+		return FOLIOREF_KEEP;
+	}
 
 	referenced_ptes = folio_referenced(folio, 1, sc->target_mem_cgroup,
 					   &vm_flags);
@@ -947,6 +1013,7 @@ static enum folio_references folio_check_references(struct folio *folio,
 		 * quickly recovered.
 		 */
 		folio_set_referenced(folio);
+		folio_set_looked(folio);
 
 		if (referenced_folio || referenced_ptes > 1)
 			return FOLIOREF_ACTIVATE;
@@ -959,6 +1026,9 @@ static enum folio_references folio_check_references(struct folio *folio,
 
 		return FOLIOREF_KEEP;
 	}
+
+	if (!sc->any_folio && lkl_folio_realtime(folio))
+		return FOLIOREF_ACTIVATE;
 
 	/* Reclaim if clean, defer dirty folios to writeback */
 	if (referenced_folio && folio_is_file_lru(folio))
@@ -2162,6 +2232,7 @@ static void shrink_active_list(unsigned long nr_to_scan,
 		/* Referenced or rmap lock contention: rotate */
 		if (folio_referenced(folio, 0, sc->target_mem_cgroup,
 				     &vm_flags) != 0) {
+			folio_set_looked(folio);
 			/*
 			 * Identify referenced, file-backed active folios and
 			 * give them one more trip around the active list. So
@@ -6502,6 +6573,19 @@ retry:
 		goto retry;
 	}
 
+	/* LKL: a second look at the rest; then better a gap in the sound than a killed program.  Not for an allocation that may fail. */
+	if (!sc->any_folio && !sc->proactive && sc->order <= PAGE_ALLOC_COSTLY_ORDER && !(sc->gfp_mask & (__GFP_NORETRY | __GFP_RETRY_MAYFAIL))) {
+		if (sc->too_soon && !sc->waited) {
+			sc->waited = 1;
+			schedule_timeout_killable(LKL_LOOK_AGAIN);
+		} else {
+			sc->any_folio = 1;
+		}
+		sc->too_soon = 0;
+		sc->priority = initial_priority;
+		goto retry;
+	}
+
 	LKL_PF_RECLAIM_DONE();
 #undef LKL_PF_RECLAIM_DONE
 	return 0;
@@ -7516,6 +7600,12 @@ unsigned long lkl_reclaim_pages(unsigned long nr)
 		for (sc.priority = DEF_PRIORITY; sc.priority >= 0 && sc.nr_reclaimed + written < nr; sc.priority--) {
 			shrink_node(pgdat, &sc);
 			written = max(node_page_state(pgdat, NR_WRITEBACK) - before, 0L);
+			/* nothing could go before a second look tells: wait for it, instead of taking more and more from every program whatever its age (lkl_by_age ends here) */
+			if (sc.priority == DEF_PRIORITY - 8 && !sc.nr_reclaimed && !written && sc.too_soon && !sc.waited) {
+				sc.waited = 1;
+				schedule_timeout_idle(LKL_LOOK_AGAIN);
+				sc.priority = DEF_PRIORITY - 4;
+			}
 		}
 	}
 	set_task_reclaim_state(current, NULL);

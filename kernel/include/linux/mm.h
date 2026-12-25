@@ -1646,6 +1646,33 @@ static inline int folio_nid(const struct folio *folio)
 	return page_to_nid(&folio->page);
 }
 
+/*
+ * LKL: when reclaim last cleared a page's accessed bits and found it used, or the page was moved: the low bits of jiffies, in the unused middle of the flags word.  A second
+ * look says something only once the program had time to use the page again (mm/vmscan.c).  A new page may still have an old page's time: that delays its first look at most.
+ */
+#ifdef CONFIG_64BIT
+#define FOLIO_LOOKED_WIDTH	20
+#define FOLIO_LOOKED_MASK	((1UL << FOLIO_LOOKED_WIDTH) - 1)
+static inline void folio_set_looked(struct folio *folio)
+{
+	unsigned long old = READ_ONCE(folio->flags), new;
+
+	static_assert(NR_PAGEFLAGS + FOLIO_LOOKED_WIDTH <= KASAN_TAG_PGOFF);
+	do {
+		new = old & ~(FOLIO_LOOKED_MASK << NR_PAGEFLAGS);
+		new |= (jiffies & FOLIO_LOOKED_MASK) << NR_PAGEFLAGS;
+	} while (!try_cmpxchg(&folio->flags, &old, new));
+}
+
+static inline bool folio_looked_within(const struct folio *folio, unsigned long time)
+{
+	return ((jiffies - (READ_ONCE(folio->flags) >> NR_PAGEFLAGS)) & FOLIO_LOOKED_MASK) < time;
+}
+#else
+static inline void folio_set_looked(struct folio *folio) { }
+static inline bool folio_looked_within(const struct folio *folio, unsigned long time) { return false; }
+#endif
+
 #ifdef CONFIG_NUMA_BALANCING
 /* page access time bits needs to hold at least 4 seconds */
 #define PAGE_ACCESS_TIME_MIN_BITS	12

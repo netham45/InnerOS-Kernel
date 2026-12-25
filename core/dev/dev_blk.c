@@ -143,6 +143,7 @@ struct blk_job {
 #define BLK_WRITE_TRIES 3u              /* host writes of data the guest was already told about, before it is given up */
 #define BLK_RETRY_MS 10u
 #define BLK_READ_MISS_MAX 8u            /* reads of a disk waiting for or in host calls; past it only reads the cache holds are picked */
+#define BLK_READ_MISS_RT 2u             /* ... and this many more for the guest's realtime threads */
 #define BLK_IDLE_MS 5000u               /* safety bound of an idle wait; every producer wakes a worker, so this is not a poll */
 
 struct swl;                             /* a swap disk's layout, dev_blk_swap.inc */
@@ -930,9 +931,9 @@ blk_pick_read(struct dev_blk *b, int urgent_only)
                 continue;
             }
 #ifdef LKL_DEV_TEST
-            if (b->read_misses >= BLK_READ_MISS_MAX && !dev_blk_file_test_no_cap) {
+            if (b->read_misses >= BLK_READ_MISS_MAX + (dev_blk_prio_rt(j->io.prio) ? BLK_READ_MISS_RT : 0) && !dev_blk_file_test_no_cap) {
 #else
-            if (b->read_misses >= BLK_READ_MISS_MAX) {
+            if (b->read_misses >= BLK_READ_MISS_MAX + (dev_blk_prio_rt(j->io.prio) ? BLK_READ_MISS_RT : 0)) {
 #endif
                 if (!small || !blk_cached(b, j))
                     continue;           /* a read the cache holds need not wait behind reads that need the host */
@@ -2394,11 +2395,22 @@ blk_enqueue(struct dev_vdev *dev, int q, struct dev_vreq *req)
 #endif
     if (pending == &b->writes)
         job->write_prev = pending->last;
-    if (pending->last != NULL)
-        pending->last->next = job;
-    else
-        pending->first = job;
-    pending->last = job;
+    if (pending == &b->small_reads && dev_blk_prio_rt(job->io.prio)) {
+        struct blk_job **pp = &pending->first;  /* a realtime thread waits for it: ahead of all but the older ones of its kind */
+
+        while (*pp != NULL && dev_blk_prio_rt((*pp)->io.prio))
+            pp = &(*pp)->next;
+        job->next = *pp;
+        *pp = job;
+        if (job->next == NULL)
+            pending->last = job;
+    } else {
+        if (pending->last != NULL)
+            pending->last->next = job;
+        else
+            pending->first = job;
+        pending->last = job;
+    }
     if (pending == &b->writes)
         blk_parts_enqueue(b, job);
     if (woff >= 0)

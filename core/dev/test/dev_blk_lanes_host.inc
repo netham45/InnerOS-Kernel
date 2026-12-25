@@ -104,6 +104,43 @@ static void t_read_lanes_plain_disk(void)
     end();
 }
 
+/* A realtime thread's page does not wait for the forty another program asked for first: it is read beside the eight that are in the host already. */
+static void t_realtime_read_first(void)
+{
+    enum { READS = 40, DISK = 32 << 20 };
+    struct drv d;
+    struct blkreq reads[READS], rt;
+    uint32_t small = 4096;
+    void *page;
+    long until;
+    int waiting = 0;
+
+    CHECK_EQ(begin_queues(LKL_BOOT_F_DISK_SWAP, DISK, DISK, &d, 1), 0);
+    dev_blk_file_test_no_cap = 0;
+    atomic_store(&g_read_delay_all_us, 30000);
+    for (int i = 0; i < READS; i++) {
+        page = arena_alloc(small);
+        reads[i] = blk_submit_q(&d, 0, 0, (uint64_t)(i + 1) * 128, 1, &page, &small, 1);
+    }
+    drv_notify(&d, 0);
+    usleep(5000);
+    page = arena_alloc(small);
+    rt = blk_submit_q(&d, 0, 0, (uint64_t)(READS + 1) * 128, 1, &page, &small, 1);
+    rt.hdr->prio = 1u << 13;
+    drv_notify(&d, 0);
+    until = now_ms() + 5000;
+    while (*rt.status == 0xaa && now_ms() < until)
+        usleep(200);
+    for (int i = 0; i < READS; i++)
+        waiting += *reads[i].status == 0xaa;
+    CHECK_EQ(*rt.status, 0);
+    CHECK(waiting >= READS / 2);
+    CHECK(drv_wait_used(&d, 0, READS + 1, 5000));
+    atomic_store(&g_read_delay_all_us, 0);
+    end();
+    dev_blk_file_test_no_cap = 1;
+}
+
 /* A read-lane thread (and the short-read worker) that parents a read crossing a stripe boundary must never run a piece of a WRITE.  Nine part files of 8 GiB (the part count is
  * fixed by the set size; sparse files), 256 KiB stripes.  Six plain writes on parts 3..8 plus one wide write over stripes 0..2 (parts 0..2) fill the seven writer lanes, all held in
  * the host.  Two small reads that cross the stripe 9 / stripe 10 boundary then become fan-out parents: stripe 9 is part 0, whose piece owner is the wide write's first piece, so their

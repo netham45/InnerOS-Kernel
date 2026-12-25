@@ -333,9 +333,16 @@ struct dev_blk_wext {
     u32 count;
 };
 
+/* A request of one of the guest's realtime threads (its virtio_blk.c says so for reads): Linux's IOPRIO_CLASS_RT. */
+static inline int
+dev_blk_prio_rt(u32 ioprio)
+{
+    return ioprio >> 13 == 1u;
+}
+
 struct dev_blk_req {
     u32 type;
-    u32 prio;
+    u32 prio;                    /* the guest's ioprio: class << 13 */
     u64 sector;
     struct dev_iovec *buf;
     int count;

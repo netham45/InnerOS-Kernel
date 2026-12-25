@@ -29,7 +29,7 @@ struct blkc_slot {
     u8 hashed;                          /* findable; a slot dropped while in use stays unhashed until it is free */
     u8 loading;                         /* data is being read or assembled */
     u8 pinned;                          /* a host write call is assembling or writing it */
-    u8 hurry;                           /* an urgent read waits for this block: its read-back goes first */
+    u8 hurry;                           /* the urgency of a read that waits for this block: its read-back gets it too */
     u8 *data;
 };
 
@@ -304,7 +304,7 @@ struct blkc_ticket {
     u32 win;                            /* map window + 1 */
     u32 granted;
     u8 write, cls;                      /* a write ticket; its class (1 = swap) */
-    u8 urgent, passed;
+    u8 urgent, passed;                  /* urgent: 1 = the guest waits for it, 2 = one of its realtime threads does */
     u8 miss;                            /* holds the map slot */
     u8 map;                             /* a write's map load (no blocks) */
     u8 aged;                            /* ran past BLKC_AGE_NS: its share is given back */
@@ -385,8 +385,8 @@ blkc_start(struct blkc_ticket *t, u64 now)
 
 /* Under gate.lock: age the running calls, then grant what fits, in queue order.  Writes: per class, the first that does not fit holds back its class.  Reads: a read
  * whose file is being written or synced (Sony's file lock), or whose file loads a map, or that needs the busy map slot, is stepped over; the first read that does not fit
- * the block budget holds back the ones behind it, except a disk's only read and, up to BLKC_PASS_LIMIT times, urgent one-block reads.  The words to wake go to wake[];
- * returns their number. */
+ * the block budget holds back the ones behind it, except a disk's only read and, up to BLKC_PASS_LIMIT times, urgent one-block reads.  A realtime thread's read (the
+ * scheduler lets BLK_READ_MISS_RT of a disk in) does not wait for the budget.  The words to wake go to wake[]; returns their number. */
 static u32
 blkc_grant(u32 **wake, u32 max)
 {
@@ -439,7 +439,7 @@ blkc_grant(u32 **wake, u32 max)
             pp = &t->next;
             continue;
         }
-        fits = t->map || *t->running == 0 ||
+        fits = t->map || t->urgent == 2 || *t->running == 0 ||
                (gate.blocks + t->cost <= rlimit && (head == NULL || (t->urgent && t->cost == 1 && head->passed < BLKC_PASS_LIMIT)));
         if (!fits) {
             if (head == NULL)
@@ -477,18 +477,18 @@ blkc_unlock_grant(void)
     }
 }
 
-/* Under gate.lock: urgent tickets go ahead of the others, but each of those only BLKC_PASS_LIMIT times. */
+/* Under gate.lock: more urgent tickets go ahead of the others, but each of those only BLKC_PASS_LIMIT times. */
 static void
 blkc_queue(struct blkc_ticket **q, struct blkc_ticket *t)
 {
     struct blkc_ticket **pp;
 
     for (pp = q; *pp != NULL; pp = &(*pp)->next)
-        if (t->urgent && !(*pp)->urgent && (*pp)->passed < BLKC_PASS_LIMIT)
+        if (t->urgent > (*pp)->urgent && (*pp)->passed < BLKC_PASS_LIMIT)
             break;
     t->next = *pp;
     *pp = t;
-    if (t->next != NULL && t->urgent && !t->next->urgent)
+    if (t->next != NULL && t->urgent > t->next->urgent)
         t->next->passed++;
 }
 
@@ -659,18 +659,18 @@ blkc_part_busy(struct file_part *p, int d)
         lkl_host_hlock_unlock(gate.lock);
 }
 
-/* An urgent read waits for the block being read back: that read-back becomes urgent, in the place its age gives it among the urgent ones. */
+/* An urgent read waits for the block being read: that read becomes as urgent, in the place its age gives it among those. */
 static void
-blkc_boost(const struct file_part *p, u64 block)
+blkc_boost(const struct file_part *p, u64 block, int urgent)
 {
     struct blkc_ticket **pp, *t;
 
     lkl_host_hlock_lock(gate.lock);
     for (pp = &gate.rq; (t = *pp) != NULL; pp = &t->next)
-        if (t->part == p && t->block == block && !t->urgent && !t->map) {
+        if (t->part == p && t->block == block && t->urgent < urgent && !t->map) {
             *pp = t->next;
-            t->urgent = 1;
-            for (pp = &gate.rq; *pp != NULL && (*pp)->urgent && (*pp)->t0 <= t->t0; pp = &(*pp)->next)
+            t->urgent = (u8)urgent;
+            for (pp = &gate.rq; *pp != NULL && ((*pp)->urgent > urgent || ((*pp)->urgent == urgent && (*pp)->t0 <= t->t0)); pp = &(*pp)->next)
                 ;
             t->next = *pp;
             *pp = t;

@@ -8,9 +8,12 @@
  *  6. Whose pages go: a desktop comes back to each of its pages and to each page of its code every SLOW seconds, another program never does.  Buffers that need less
  *     than that one has take it from that one, although the desktop's memory cgroup is as large and its code could be dropped without writing it anywhere.
  *  7. What went to swap comes back 64 KiB per read, in whatever order it is used.
+ *  8. Programs use more memory than there is, all the time.  One that wakes every 10 ms never waits for the disk, and a small one with a realtime thread loses nothing,
+ *     although it does not touch its memory at all.
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -19,6 +22,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
+#include <sys/resource.h>
 #include <sys/swap.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -254,11 +258,6 @@ static void choice(void)
 	pid_t desktop, other;
 	long took, reads, pages, file;
 
-	mkdir("/cg", 0755);
-	mkdir("/sys", 0755);
-	CHECK(mount("sys", "/sys", "sysfs", 0, NULL) == 0, "sysfs");
-	CHECK(mount("cg", "/cg", "cgroup2", 0, NULL) == 0, "cgroup2");
-	put("/cg/cgroup.subtree_control", "+memory", 0);
 	other = grouped("/cg/other", COLD, 0);
 	desktop = grouped("/cg/desktop", COLD, SLOW);
 	sleep(4 * SLOW);
@@ -293,6 +292,105 @@ static void choice(void)
 	end(other);
 }
 
+#define TICK 24l	/* MiB of a program that uses a page in 24 every 10 ms: UML needs 0.1 ms for each whose accessed bit was cleared */
+#define QUIET 2l	/* MiB of the realtime program */
+#define CROWD 700l	/* MiB of each of the two programs that push all others out */
+
+/* In the new memory cgroup @group: use(@mib of memory). */
+static pid_t member(const char *group, long mib, void (*use)(uint64_t *m, long pages))
+{
+	char procs[64];
+	pid_t pid;
+
+	CHECK(mkdir(group, 0755) == 0, "%s", group);
+	pid = fork();
+	if (pid == 0) {
+		uint64_t *m;
+
+		snprintf(procs, sizeof(procs), "%s/cgroup.procs", group);
+		put(procs, "%ld", getpid());
+		m = mmap(NULL, mib * MIB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		for (long i = 0; i < mib * 256; i++)
+			m[i * 512] = i;
+		use(m, mib * 256);
+	}
+	return pid;
+}
+
+static void tick(uint64_t *m, long pages)
+{
+	struct sched_param p = { .sched_priority = 5 };		/* it is about its memory, not about the one CPU; it is too large for the rule of quiet() */
+	struct rusage before, after;
+
+	CHECK(sched_setscheduler(0, SCHED_FIFO, &p) == 0, "SCHED_FIFO");
+	for (getrusage(RUSAGE_SELF, &before); ; usleep(10000)) {
+		double t = now();
+
+		for (long i = 0; i < pages; i += 24)
+			sh->bad += m[i * 512] != (uint64_t)i;
+		if ((now() - t) * 1000 > sh->worst_ms)
+			sh->worst_ms = (now() - t) * 1000;
+		getrusage(RUSAGE_SELF, &after);
+		sh->read = after.ru_majflt - before.ru_majflt;
+		sh->rounds++;
+	}
+}
+
+static void quiet(uint64_t *m, long pages)
+{
+	struct sched_param p = { .sched_priority = 10 };
+
+	(void)m, (void)pages;
+	CHECK(sched_setscheduler(0, SCHED_FIFO, &p) == 0, "SCHED_FIFO");
+	pause();
+}
+
+static void crowd(uint64_t *m, long pages)
+{
+	for (;;)
+		for (long i = 0; i < pages; i++)
+			m[i * 512]++;
+}
+
+static void at_once(void)
+{
+	pid_t ticks, still, crowds[2];
+	long out, lost;
+
+	sh->read = sh->rounds = sh->worst_ms = sh->bad = 0;
+	ticks = member("/cg/tick", TICK, tick);
+	still = member("/cg/quiet", QUIET, quiet);
+	sleep(1);
+	out = number("/proc/vmstat", "\npswpout ", 0);
+	crowds[0] = member("/cg/crowd0", CROWD, crowd);
+	crowds[1] = member("/cg/crowd1", CROWD, crowd);
+	sleep(5);
+	for (int i = 0; i < 15; i++) {			/* a game's buffers come and go */
+		command("take %ld", 150);
+		usleep(500000);
+		command("free", 0);
+		usleep(500000);
+	}
+	out = (number("/proc/vmstat", "\npswpout ", 0) - out) / 256;
+	{
+		char file[32];
+
+		snprintf(file, sizeof(file), "/proc/%d/status", still);
+		lost = number(file, "VmSwap:", 0);
+	}
+	printf("RESULT %ld MiB went to the disk meanwhile; the program that wakes every 10 ms: rounds=%ld disk_waits=%ld longest_round_ms=%ld; the realtime one lost %ld KiB\n", out,
+	       sh->rounds, sh->read, sh->worst_ms, lost);
+	CHECK(out >= CROWD / 4, "too little pressure: %ld MiB", out);
+	CHECK(sh->rounds >= 100 && sh->bad == 0, "%ld rounds, %ld pages wrong", sh->rounds, sh->bad);
+	CHECK(sh->read == 0, "%ld pages of a program in use were swapped out", sh->read);
+	CHECK(lost == 0, "%ld KiB", lost);
+	command("free", 0);
+	end(crowds[0]);
+	end(crowds[1]);
+	end(ticks);
+	end(still);
+}
+
 static void swap_on(const char *dev)
 {
 	static char page[PAGE];
@@ -308,7 +406,7 @@ static void swap_on(const char *dev)
 	CHECK(swapon(dev, 0) == 0, "swapon");
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
 	static const long rooms[] = { 0, 32, 64, 80, 96, 112, 128 };
 	struct state s, t;
@@ -321,6 +419,16 @@ int main(void)
 	mlockall(MCL_CURRENT);
 	sh = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
 	swap_on("/dev/ubda");
+	mkdir("/cg", 0755);
+	mkdir("/sys", 0755);
+	CHECK(mount("sys", "/sys", "sysfs", 0, NULL) == 0, "sysfs");
+	CHECK(mount("cg", "/cg", "cgroup2", 0, NULL) == 0, "cgroup2");
+	put("/cg/cgroup.subtree_control", "+memory", 0);
+	if (argc > 1 && !strcmp(argv[1], "at_once")) {		/* the last part alone */
+		at_once();
+		printf("DONE %d\n", fails);
+		reboot(RB_POWER_OFF);
+	}
 	show("nothing runs");
 
 	cold = program(COLD, 0);
@@ -423,6 +531,7 @@ int main(void)
 	end(more);
 
 	choice();
+	at_once();
 	printf("DONE %d\n", fails);
 	reboot(RB_POWER_OFF);
 	return 0;
