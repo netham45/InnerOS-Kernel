@@ -133,7 +133,10 @@ struct vgtt_size {
 	u32 alignment;
 };
 
-/* How long a buffer may reclaim for its blocks: while it got one within VGTT_BLOCK_PATIENCE, at most VGTT_BLOCK_DEADLINE in all. */
+/*
+ * How long a buffer may reclaim for its blocks: while it got one within VGTT_BLOCK_PATIENCE, at most VGTT_BLOCK_DEADLINE in all.  One its program was told it can have
+ * may take all of that: a game that waits for a slow disk goes on, one that is refused ends.
+ */
 struct vgtt_clock {
 	unsigned long start, last;
 	bool told;			/* vgtt_idle's */
@@ -147,7 +150,7 @@ static void vgtt_clock_start(struct vgtt_clock *c, bool told)
 
 static bool vgtt_clock_patient(const struct vgtt_clock *c)
 {
-	return time_before(jiffies, c->last + VGTT_BLOCK_PATIENCE) && time_before(jiffies, c->start + VGTT_BLOCK_DEADLINE);
+	return (c->told || time_before(jiffies, c->last + VGTT_BLOCK_PATIENCE)) && time_before(jiffies, c->start + VGTT_BLOCK_DEADLINE);
 }
 
 struct vgtt_resp_size {
