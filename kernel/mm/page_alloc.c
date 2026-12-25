@@ -6448,7 +6448,11 @@ int __alloc_contig_migrate_range(struct compact_control *cc,
 	unsigned long total_migrated = 0;
 	unsigned long total_reclaimed = 0;
 
-	lru_cache_disable();
+	/* LKL: takes milliseconds and every CPU.  A page on its way to the lists only makes lkl_alloc_pageblock take another block. */
+	if (cc->mode == MIGRATE_SYNC)
+		lru_cache_disable();
+	else
+		mtc.gfp_mask = (mtc.gfp_mask & ~(__GFP_DIRECT_RECLAIM | __GFP_RETRY_MAYFAIL)) | __GFP_NOWARN;
 
 	while (pfn < end || !list_empty(&cc->migratepages)) {
 		if (fatal_signal_pending(current)) {
@@ -6496,7 +6500,8 @@ int __alloc_contig_migrate_range(struct compact_control *cc,
 			break;
 	}
 
-	lru_cache_enable();
+	if (cc->mode == MIGRATE_SYNC)
+		lru_cache_enable();
 	if (ret < 0) {
 		if (!(cc->gfp_mask & __GFP_NOWARN) && ret == -EBUSY)
 			alloc_contig_dump_pages(&cc->migratepages);
@@ -6566,7 +6571,7 @@ int alloc_contig_range_noprof(unsigned long start, unsigned long end,
 		.nr_migratepages = 0,
 		.order = -1,
 		.zone = page_zone(pfn_to_page(start)),
-		.mode = MIGRATE_SYNC,
+		.mode = gfp_mask & __GFP_NORETRY ? MIGRATE_SYNC_LIGHT : MIGRATE_SYNC,
 		.ignore_skip_hint = true,
 		.no_set_skip_hint = true,
 		.gfp_mask = current_gfp_context(gfp_mask),
@@ -6672,7 +6677,10 @@ done:
 }
 EXPORT_SYMBOL(alloc_contig_range_noprof);
 
-/* LKL: alloc_contig_range for one movable pageblock, as compound pages of @order (drivers/gpu/drm/virtio/virtgpu_contig.c). */
+/*
+ * LKL: alloc_contig_range for one movable pageblock, as compound pages of @order (drivers/gpu/drm/virtio/virtgpu_contig.c).  With __GFP_NORETRY it waits for no I/O and
+ * reclaims nothing to move the block's pages to: -EBUSY or -ENOMEM instead.
+ */
 int lkl_alloc_pageblock(unsigned long start, unsigned int order, gfp_t gfp_mask)
 {
 	int ret = alloc_contig_range(start, start + pageblock_nr_pages, MIGRATE_MOVABLE, gfp_mask);

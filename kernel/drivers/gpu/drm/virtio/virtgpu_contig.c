@@ -187,7 +187,7 @@ static void contig_linger(void)
 
 /*
  * What emptying the pageblock at @pfn costs, in pages: free pages and clean page cache nobody maps or used lately cost nothing, the cache is dropped where it is;
- * the rest is copied elsewhere, pages in use by programs or under I/O count more.  UINT_MAX: something in it does not move.  *@used: not all of it is free.  The
+ * the rest is copied elsewhere, pages in use by programs count more.  UINT_MAX: something in it does not move, or not before some I/O is done.  *@used: not all of it is free.  The
  * pages may change meanwhile: a guide only.
  */
 static unsigned int vacate_cost(unsigned long pfn, bool *used)
@@ -210,7 +210,9 @@ static unsigned int vacate_cost(unsigned long pfn, bool *used)
 				return UINT_MAX;	/* a GPU block, or the kernel's */
 			*used = true;
 			n = min(1UL << min_t(unsigned int, folio_order(folio), MAX_PAGE_ORDER), pageblock_nr_pages);
-			if (folio_test_writeback(folio) || folio_mapped(folio))
+			if (folio_test_writeback(folio) || folio_test_locked(folio))
+				return UINT_MAX;	/* it would have to be waited for */
+			if (folio_mapped(folio))
 				cost += 4 * n;
 			else if (__folio_test_movable(folio) || folio_test_swapbacked(folio) || folio_test_dirty(folio) || folio_test_active(folio))
 				cost += n;		/* zram's compressed pages move too, though they are on no list */
@@ -537,7 +539,7 @@ enum vgtt_vacated virtio_gpu_vacate(enum zone_type idx, unsigned int cost, struc
 
 	if (!pfn)
 		return VGTT_VACATE_NONE;
-	if (lkl_alloc_pageblock(pfn, VGTT_VACATE_ORDER, GFP_KERNEL | __GFP_NOWARN))
+	if (lkl_alloc_pageblock(pfn, VGTT_VACATE_ORDER, GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN))
 		return VGTT_VACATE_BUSY;
 	for (i = 0; i < VGTT_VACATE_BLOCKS; i++)
 		blocks[i] = pfn_to_page(pfn + ((unsigned long)i << VGTT_VACATE_ORDER));
