@@ -458,7 +458,8 @@ static void *srv_conn_main(void *arg)
                         r[0] = 1;
                         r[1] = 1;
                     } else if (p[0] == 0x10A7) {
-                        r[0] = r[1] = !__atomic_load_n(&G.missing, __ATOMIC_RELAXED);     /* guest memory (core_gpu_host_guest.inc) */
+                        r[0] = !__atomic_load_n(&G.missing, __ATOMIC_RELAXED);
+                        r[1] = 2 * r[0];                                                  /* guest memory (core_gpu_host_guest.inc) */
                     } else if (p[0] == 0x10A4 && __atomic_load_n(&S.scanout_support, __ATOMIC_RELAXED)) {
                         r[0] = 1;
                         r[1] = (u32)__atomic_load_n(&S.scanout_support, __ATOMIC_RELAXED);    /* 1 = 3D images, 2 = 3D + dumb pages */

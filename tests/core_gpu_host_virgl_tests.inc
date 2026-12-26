@@ -6005,7 +6005,7 @@ static void gate_until_read(u32 cmd)
     g_gate_count = before + 1;
 }
 
-static void gated_check(struct vreq *q)
+static void gated_check(struct vreq *q, u32 answer)
 {
     u32 used;
 
@@ -6013,7 +6013,7 @@ static void gated_check(struct vreq *q)
     others_run();
     CHECK(vg_wait(q, &used, 0) != 0);
     __atomic_store_n(&S.gate_cmd, 0, __ATOMIC_SEQ_CST);
-    CHECK(vg_wait(q, &used, 8000) == 0 && resp_type(q) == VR_OK);
+    CHECK(vg_wait(q, &used, 8000) == 0 && resp_type(q) == answer);
 }
 
 static void test_worker_never_waits(void)
@@ -6044,7 +6044,7 @@ static void test_worker_never_waits(void)
     q = vg_post(&cr, sizeof(cr), NULL, 0, 24);
     CHECK(srv_wait_count(-1, 0x102, g_gate_count, 3000));
     q2 = c_res_post(VC_ATTACH, 71, 91);                 /* names the resource being created: waits, does not fail */
-    gated_check(&q);
+    gated_check(&q, VR_OK);
     CHECK(vg_wait(&q2, &used, 8000) == 0 && resp_type(&q2) == VR_OK);
 
     /* ATTACH_RUNS */
@@ -6053,7 +6053,7 @@ static void test_worker_never_waits(void)
     entry.addr = (u64)(unsigned long)backing; entry.len = BYTES; entry.pad = 0;
     gate_until_read(0x10A);
     q = vg_post(&att, sizeof(att), &entry, sizeof(entry), 24);
-    gated_check(&q);
+    gated_check(&q, VR_OK);
 
     /* TRANSFER_PUT's status and TRANSFER_GET */
     memset(&xf, 0, sizeof(xf));
@@ -6061,11 +6061,11 @@ static void test_worker_never_waits(void)
     mkh(&xf.hd, VC_PUT_3D, 0, 0, 71, 0);
     gate_until_read(5);
     q = vg_post(&xf, sizeof(xf), NULL, 0, 24);
-    gated_check(&q);
+    gated_check(&q, VR_OK);
     mkh(&xf.hd, VC_GET_3D, 0, 0, 71, 0);
     gate_until_read(4);
     q = vg_post(&xf, sizeof(xf), NULL, 0, 24);
-    gated_check(&q);
+    gated_check(&q, VR_OK);
 
     /* a command stream the server does not read: the socket fills, its program waits */
     big = calloc(1, BIG);
@@ -6109,7 +6109,7 @@ static void test_worker_never_waits_server(void)
     const struct srect full = {0, 0, W, H};
     struct { struct vh h; u64 heap, gl; } lim;
     struct { struct vh h; u32 chunk, nr; } pool;
-    struct ment e[64];
+    struct ment e[2];
     struct vreq q, many[MANY];
     u32 used, i;
     u8 *backing, *chunk;
@@ -6129,38 +6129,38 @@ static void test_worker_never_waits_server(void)
     /* the renderer copy of a dumb buffer: made, then uploaded */
     gate_until_read(0x102);
     q = c_res_post(VC_ATTACH, 71, 700);
-    gated_check(&q);
+    gated_check(&q, VR_OK);
     gate_until_read(5);
     q = sc_xfer_post(700, full, 0, 0, 0);
-    gated_check(&q);
+    gated_check(&q, VR_OK);
 
     /* the first frame read back from the renderer: the readback connection is made */
     CHECK(virgl_create_flags(91, SF_XRGB, W, H, 0) == VR_OK && c_res(VC_ATTACH, 71, 91) == VR_OK);
     CHECK(sc_set_scanout(0, 91, full) == VR_OK);
     gate_until_read(VT_CMD_GET_CAPSET);
     q = sc_flush_post(91, full, 0, 0);                  /* unfenced: the program's own fences below must not queue behind it */
-    gated_check(&q);
+    gated_check(&q, VR_OK);
 
     /* the limits */
     mkh(&lim.h, VC_SET_LIMITS, 0, 0, 0, 0);
     lim.heap = 1ull << 30; lim.gl = 1ull << 30;
     gate_until_read(VT_CMD_SET_LIMITS);
     q = vg_post(&lim, sizeof(lim), NULL, 0, 24);
-    gated_check(&q);
+    gated_check(&q, VR_OK);
 
     /* a pool chunk given back */
     chunk = ram_alloc(1u << 20, 16384);
-    for (i = 0; i < 64; i++) {
+    for (i = 0; i < 2; i++) {
         e[i].addr = (u64)(unsigned long)chunk;
         e[i].len = 1u << 20;
         e[i].pad = 0;
     }
-    CHECK(c_pool(VC_POOL_GIVE, 0, e, 64) == VR_OK);
+    CHECK(c_pool(VC_POOL_GIVE, 0, e, 2) == VR_OK);
     mkh(&pool.h, VC_POOL_TAKE, 0, 0, 0, 0);
     pool.chunk = 0; pool.nr = 0;
     gate_until_read(VT_CMD_POOL_TAKE);
-    q = vg_post(&pool, sizeof(pool), NULL, 0, 24);
-    gated_check(&q);
+    q = vg_post(&pool, sizeof(pool), NULL, 0, 32);
+    gated_check(&q, VR_LKL_POOL_CHUNK);
 
     /* every context but the two above waits for the server: a thread each, never more than contexts and shared connections */
     gate_until_read(VT_CMD_GET_CAPSET);
@@ -6239,7 +6239,7 @@ static void test_export_never_waits(void)
     c.res = 500;
     gate_until_read(0x10B);
     q = vg_post(&c, sizeof(c), NULL, 0, 24);
-    gated_check(&q);
+    gated_check(&q, VR_OK);
     CHECK(gs().ctx_lost == 0);
     gpu_down();
     wm_stop();

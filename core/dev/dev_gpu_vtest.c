@@ -1089,7 +1089,7 @@ vt_probe_guest_gpu(struct gpu_dev *g, struct vt_conn *c)
         e = GB_EPROTO;
     if (e == 0)
         e = vt_recv(g, c, r, sizeof(r));
-    if (e == 0 && (r[0] != 1 || r[1] != 1))
+    if (e == 0 && (r[0] != 1 || r[1] != 2))
         e = GB_EPROTO;
     return e;
 }
@@ -1124,11 +1124,23 @@ vt_size_3d_start(struct gpu_dev *g, struct vt_conn *c, const struct vgpu_res_cre
 }
 
 int
-vt_pool_take(struct gpu_dev *g, struct vt_conn *c, u32 index, u32 *status)
+vt_pool_take(struct gpu_dev *g, struct vt_conn *c, u32 *index, u32 spare, u32 *status)
 {
-    int e = vt_send_cmd(g, c, VT_CMD_POOL_TAKE, &index, 1);
+    const u32 req[2] = { *index, spare };
+    u32 words = 0, r[2];
+    int e = vt_send_cmd(g, c, VT_CMD_POOL_TAKE, req, 2);
 
-    return e == 0 ? vt_virgl_status(g, c, VT_CMD_POOL_TAKE, status) : e;
+    if (e == 0)
+        e = vt_reply(g, c, VT_CMD_POOL_TAKE, 2, &words);
+    if (e == 0 && words != 2)
+        e = GB_EPROTO;
+    if (e == 0)
+        e = vt_recv(g, c, r, sizeof(r));
+    if (e == 0) {
+        *status = r[0];
+        *index = r[1];
+    }
+    return e;
 }
 
 int

@@ -58,6 +58,16 @@ static void test_stock(void)
     assert(vgtt_stock_blocks(1 * GiB) == 64);
     assert(vgtt_stock_blocks(480 * MiB) == 32);
     assert(vgtt_stock_blocks(0) == 32);
+    /* the games' goes back to Linux beside a game that swaps (Borderlands 4: 150 to 250 MiB available), the desktop's stays */
+    assert(vgtt_game_stock_blocks(7 * GiB, 32) == 32 && vgtt_game_stock_blocks(200 * MiB, 32) == 12 && vgtt_game_stock_blocks(0, 32) == 0);
+}
+
+/* What the device may keep empty: 192 MiB, and 16 MiB beside a game that swaps.  It is not told again for a small change, but always once there is enough for all of it. */
+static void test_pool_spare(void)
+{
+    assert(vgtt_pool_spare(7 * GiB, 96) == 96 && vgtt_pool_spare(200 * MiB, 96) == 8 && vgtt_pool_spare(0, 96) == 8);
+    assert(vgtt_pool_spare(200 * MiB, 8) == 8 && vgtt_pool_spare(300 * MiB, 8) == 8 && vgtt_pool_spare(600 * MiB, 8) == 18);
+    assert(vgtt_pool_spare(2500 * MiB, 96) == 96 && vgtt_pool_spare(2300 * MiB, 96) == 71 && vgtt_pool_spare(3100 * MiB, 71) == 96);
 }
 
 static void test_piece_cap(void)
@@ -272,6 +282,7 @@ int main(void)
     test_promises();
     test_heap();
     test_stock();
+    test_pool_spare();
     test_piece_cap();
     test_answers();
     test_walk();

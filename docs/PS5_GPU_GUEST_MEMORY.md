@@ -18,7 +18,9 @@ The movable zone (`movablecore=` on the guest command line, computed in `core/en
 
 With a display, the zone starts with eleven CMA areas of one screen buffer each (`lkl_screen=WxH` from BOOT, the size of the display the compositor found: no larger buffer can be in one piece; 11 x 32 MiB at 3840x2160): ordinary movable pages use them until a buffer of exactly the display's size is made to be shown, which then is one physical piece and can go to the display without a copy. The display server (KWin: known by its authenticated file of the display node, not by any flag) always finds two swapchains of three, the old and the new one of a mode change; programs share five more, for a fullscreen OpenGL window, X11 or Wayland (Venus windows are linear, and the host composites those). GPU blocks are never placed there (`PF_MEMALLOC_NOCMA`). A program's buffer whose piece is not empty within 50 ms is made of ordinary blocks and composited by the host; a buffer of the compositor waits up to 1 s, and areas that did not empty are tried again meanwhile (`drivers/gpu/drm/virtio/virtgpu_contig.c`).
 
-GPU buffers are made of 2 MiB blocks. The desktop has cleared blocks ready (an eighth of the available memory, 64 to 256 MiB), games have 64 MiB; a worker refills them from free memory and page cache nobody uses, and Linux takes back what is too much for the memory there is. A buffer that finds none, not even in the games' stock, makes room itself: it empties the cheapest 2 MiB of the movable zone in place (page cache that was read once and that nobody read since the last look at the place is dropped; the rest, also what was read ahead and is still to be read, is moved, also to the normal zone; places with pages under I/O are left out), else it takes a block of the normal zone, has programs swapped out only when there is nowhere to move pages to, and fails only when nothing is left to free or no block came within 15 s (`vgtt_block_get`, `virtio_gpu_vacate`).
+GPU buffers are made of 2 MiB blocks. The desktop has cleared blocks ready (an eighth of the available memory, 64 to 256 MiB), games have an eighth too, at most 64 MiB; a worker refills them from free memory and page cache nobody uses, and Linux takes back what is too much for the memory there is. A buffer that finds none, not even in the games' stock, makes room itself: it empties the cheapest 2 MiB of the movable zone in place (page cache that was read once and that nobody read since the last look at the place is dropped; the rest, also what was read ahead and is still to be read, is moved, also to the normal zone; places with pages under I/O are left out), else it takes a block of the normal zone, has programs swapped out only when there is nowhere to move pages to, and fails only when nothing is left to free or no block came within 15 s (`vgtt_block_get`, `virtio_gpu_vacate`).
+
+The drivers' own memory (command buffers, descriptor pools, the GPU server's large heap blocks) lies in pool chunks of 2 MiB the guest gives the server. The server places each new one as low as it can, asks for more before it runs out, and may keep some empty for the next allocations: a sixteenth of the available memory, 16 to 192 MiB. When the guest gets short of memory it says so and takes the empty chunks beyond that back, whichever they are. With more memory again the server may keep more once it uses those it has.
 
 A program reads its Vulkan heaps once, when it starts. So the guest measures at that moment, when the Venus context is made, what a game could get (the same sum as above plus what the program holds already, less the thirteenth its driver takes for itself, in steps of 64 MiB, at least 256 MiB) and sends it with `LKL_SET_LIMITS`; the server reports it as the heaps. OpenGL's video memory is part of the virgl capset, which programs and the core compare, so it stays at what was free at boot. It is no limit: a game may get more later, or less when swap has no room for what others took.
 
@@ -32,8 +34,8 @@ Every entry is a `struct virtio_gpu_mem_entry`; addresses are multiples of 16 Ki
 | `0x0f01 LKL_SIZE_3D` | the fields of RESOURCE_CREATE_3D (`resource_id` 0) | `0x1180 LKL_RESP_SIZE {le64 bytes; le32 alignment}`; 0 bytes = use the normal create |
 | `0x0f02 LKL_CREATE_3D_STORAGE` | a complete RESOURCE_CREATE_3D (hdr.ctx_id = the creating context), `nr_entries`, entries | the resource's GPU storage IS those pages |
 | RESOURCE_CREATE_BLOB, HOST3D, `nr_entries > 0`, Venus context | entries follow | never MAP_BLOB: the guest maps its own pages.  The core sends the request one chunk at a time and waits for each answer without holding its worker: only that context waits while the server maps the pages |
-| `0x0f03 LKL_POOL_GIVE` | `chunk_index`, `nr_entries`, entries (64 MiB per chunk) | OK_NODATA |
-| `0x0f04 LKL_POOL_TAKE` | `chunk_index` | OK_NODATA = the pages are the guest's again; ERR_UNSPEC = still in use, retry at the next pool event |
+| `0x0f03 LKL_POOL_GIVE` | `chunk_index`, `nr_entries`, entries (2 MiB per chunk) | OK_NODATA |
+| `0x0f04 LKL_POOL_TAKE` | `chunk_index`, or `0xffffffff` for any empty one, and `spare`: how many empty ones the server may keep from now on | `0x1182 LKL_POOL_CHUNK` {`chunk_index`, pad} = its pages are the guest's again; OK_NODATA (any) = no more than `spare` are empty; ERR_UNSPEC = still in use, retry at the next pool event |
 | `0x0f05 LKL_BACKING_NONE` | `resource_id` | OK_NODATA: no CPU backing will come for it (see BACKING hold) |
 | `0x0f06 LKL_PROOFS` | - | `0x1181 LKL_RESP_PROOFS {le32 count, pad; le32 resource_ids[count <= 64]}`: resources whose pages the server proved unmapped since the last read |
 | `0x0f07 LKL_CTX_CLOSING` | hdr.ctx_id | OK_NODATA: the guest's DRM file is closing; the server drops that context's devices at once (before CTX_DESTROY, which may wait for proofs), once their work has run (work that waits for a semaphore or an event only that program would have signalled is ended: vkr 0231), and still answers the fences of that work; CTX_DESTROY is answered at once and the connection closes after the last of them |
@@ -56,7 +58,7 @@ Every entry is a `struct virtio_gpu_mem_entry`; addresses are multiples of 16 Ki
 
 The guest keeps 16 control-queue descriptors for ATTACH_BACKING, UNREF, `LKL_BACKING_NONE`, `LKL_PROOFS` and `LKL_CTX_CLOSING`, so the answers that let a held stream or a proof move on never wait behind the commands they unblock; a command waiting for queue space drops its buffers' reservation locks meanwhile.
 
-Config space is 40 bytes: `le32 lkl_pool_chunks_wanted` at 32, `le32 lkl_backing_wanted_res` at 36.  Events: `1<<8` POOL (the wanted chunk count changed; the guest holds chunks 0..n-1 and moves n towards it, LIFO), `1<<9` BACKING, `1<<10` PROOFS.
+Config space is 40 bytes: `le32 lkl_pool_chunks_wanted` at 32, `le32 lkl_backing_wanted_res` at 36.  Events: `1<<8` POOL (the wanted chunk count changed: the guest gives chunks under free indices, or takes empty ones, until it holds that many), `1<<9` BACKING, `1<<10` PROOFS.
 
 **Old Mesa clients** (Venus HOST3D blobs without entries) still work: the server allocates them from the pool chunks, which are guest pages too.
 
@@ -64,7 +66,7 @@ Config space is 40 bytes: `le32 lkl_pool_chunks_wanted` at 32, `le32 lkl_backing
 
 The server's devices allocate only from guest pages, so nothing virgl runs before the guest gave them:
 
-1. BOOT: the core connects, requires `GET_PARAM(VT_PARAM_GUEST_GPU 0x10A7) = [1,1]` (no server without guest memory: BOOT fails), reads the Venus capset if the server offers it already (the PS5's offers none before SET_LIMITS), then turns that connection into the pool subscription (`POOL_SUBSCRIBE`); its first answer is in the config before the guest's driver probes.  Only the Venus capset is published.
+1. BOOT: the core connects, requires `GET_PARAM(VT_PARAM_GUEST_GPU 0x10A7) = [1,2]` (no server without guest memory: BOOT fails), reads the Venus capset if the server offers it already (the PS5's offers none before SET_LIMITS), then turns that connection into the pool subscription (`POOL_SUBSCRIBE`); its first answer is in the config before the guest's driver probes.  Only the Venus capset is published.
 2. Guest probe: POOL_GIVE chunks 0..wanted-1, then LKL_SET_LIMITS, then capsets.
 3. On SET_LIMITS the core forwards the limits and re-reads the capsets (virgl 1/2, the retire / runs / scanout probes) on its connection for server-global requests; only then are virgl and the scanout gate (0x10A4) available, and `num_capsets` becomes 3.  A lost pool subscription is re-opened on the next SET_LIMITS.
 
@@ -80,7 +82,7 @@ Runs are `[offset lo, offset hi, length]` in chunks of `VT_RUNS_CHUNK` (128), an
 | `0x123 RESOURCE_CREATE_BLOB_PAGES` (the Venus context's connection) | type, flags, size lo/hi, blob id lo/hi, total, start, n, runs | errno per chunk; final: errno, res_id (two words even on error) |
 | `0x12A RESOURCE_CREATE_BLOB_TICKET`, when `GET_PARAM(0x10AA)` = `[1, 64]` | the same with a ticket or 0 after the blob id | errno per chunk; final: errno, res_id, n, first, units |
 | `0x124 POOL_GIVE` | index, total, start, n, runs | errno |
-| `0x125 POOL_TAKE` | index | errno (EBUSY = in use) |
+| `0x125 POOL_TAKE` | index or `0xffffffff`, spare | errno (EBUSY = in use, or nothing to spare), index |
 | `0x126 POOL_SUBSCRIBE` (the BOOT connection) | - | wanted chunks, then one unsolicited word per change |
 | `0x127 GUEST_PAGES_RELEASE` | - | errno (EBUSY = not yet), bytes lo/hi still mapped |
 | `0x128 CONTEXT_CLOSING` (the Venus context's connection) | - | none |

@@ -8,7 +8,8 @@
  *   The CPU view is the same pages, mapped write-back through the shmem helpers.
  * - virgl textures and buffers of 64 KiB or more: LKL_SIZE_3D (cached per shape), then LKL_CREATE_3D_STORAGE with the pages.  Screen-sized scanout
  *   buffers get one physically contiguous piece, a CMA area of its own, 2 MiB aligned and sized, when one can be had (virtgpu_contig.c).
- * - Pool chunks of 64 MiB the device asks for in config space (its driver-internal arena), and the CPU backing of shared window textures on first use.
+ * - Pool chunks of 2 MiB the device asks for in config space (its driver-internal arena), and the CPU backing of shared window textures on first use.  What it
+ *   may keep empty follows the memory there is (vgtt_pool_spare); the rest comes back.
  *
  * Other pages come from Linux only as whole 2 MiB blocks of the movable zone outside CMA; a buffer takes whole blocks, and its tail (and every buffer under 2 MiB) is cut from
  * shared blocks inside the driver, as power-of-two runs of 16 KiB units, each aligned to its size (virtgpu_gtt_policy.h: a buddy system per block).  So every
@@ -70,7 +71,9 @@ static_assert(VGTT_BUDDY_UNITS == VGTT_BLOCK / VGTT_UNIT);
 #define VGTT_OOM_WAIT		HZ				/* longest the OOM killer waits for it */
 #define VGTT_RETRY_MIN		(HZ / 10)			/* failed refill / pool give: retry after this, doubling ... */
 #define VGTT_RETRY_MAX		(2 * HZ)			/* ... up to this, and at once when GPU memory is freed */
-#define VGTT_POOL_CHUNK		(64ULL << 20)			/* LKL_GPU_POOL_CHUNK */
+#define VGTT_POOL_CHUNK		VGTT_BLOCK
+#define VGTT_POOL_MAX		4096u
+#define VGTT_POOL_ANY		0xffffffffu			/* LKL_POOL_TAKE: the chunk the device chooses */
 #define VGTT_POOL_ID		0x80000000u			/* LKL_PROOFS id of pool chunk i: VGTT_POOL_ID | i */
 #define VGTT_PROOF_IDS		64
 #define VGTT_SIZES_MAX		4096				/* LKL_SIZE_3D answers kept */
@@ -172,7 +175,13 @@ struct vgtt_cmd_create_3d_storage {
 struct vgtt_cmd_pool {
 	struct virtio_gpu_ctrl_hdr hdr;
 	__le32 chunk_index;
-	__le32 nr_entries;	/* POOL_TAKE: padding */
+	__le32 nr_entries;	/* POOL_TAKE: how many chunks the device may keep empty */
+};
+
+struct vgtt_resp_pool {
+	struct virtio_gpu_ctrl_hdr hdr;
+	__le32 chunk_index;
+	__le32 padding;
 };
 
 struct vgtt_cmd_res {
@@ -207,15 +216,15 @@ static struct {
 	unsigned int nready[3];
 	struct delayed_work refill_work;
 	unsigned long refill_delay;
-	struct shrinker *shrinker;	/* what the desktop's stock has too much of */
+	struct shrinker *shrinker;	/* what the stocks have too much of */
 
 	struct mutex told_lock;
 	u64 told, gl_vram;		/* what the server last told Vulkan programs, and what it tells OpenGL ones for good */
 
 	struct mutex pool_lock;
 	struct virtio_gpu_gtt **chunks;	/* chunks[i]: index i held (or pended) */
-	struct virtio_gpu_gtt *pool_partial;	/* the blocks found so far for the next chunk */
 	u32 max_chunks, nchunks;
+	u32 pool_spare;			/* how many the device was told it may keep empty */
 	struct delayed_work pool_work;
 	unsigned long pool_delay;
 	bool pool_failed;
@@ -1163,24 +1172,44 @@ static unsigned int vgtt_stock_give(int stock, unsigned int n)
 	return given;
 }
 
-/* The desktop's ready blocks beyond what memory allows now (vgtt_stock_blocks). */
-static unsigned int vgtt_stock_excess(void)
+static u64 vgtt_mem_available(void)
 {
-	unsigned int have = READ_ONCE(vgtt.nready[0]), may = vgtt_stock_blocks((u64)max(si_mem_available(), 0L) << PAGE_SHIFT);
-
-	return have > may ? have - may : 0;
+	return (u64)max(si_mem_available(), 0L) << PAGE_SHIFT;
 }
 
+/* The ready blocks beyond what memory allows now: the desktop's (vgtt_stock_blocks), and the games' (vgtt_game_stock_blocks). */
+static void vgtt_stock_excess(unsigned int *desktop, unsigned int *game)
+{
+	const u64 available = vgtt_mem_available();
+	unsigned int have = READ_ONCE(vgtt.nready[0]), may = vgtt_stock_blocks(available);
+
+	*desktop = have > may ? have - may : 0;
+	have = READ_ONCE(vgtt.nready[1]) + READ_ONCE(vgtt.nready[VGTT_SPARE]);
+	may = vgtt_game_stock_blocks(available, VGTT_READY_BLOCKS);
+	*game = have > may ? have - may : 0;
+}
+
+/* The device's empty pool chunks cannot be had back from in here: the worker gets them. */
 static unsigned long vgtt_shrink_count(struct shrinker *shrinker, struct shrink_control *sc)
 {
-	return vgtt_stock_excess() * VGTT_BLOCK_PAGES ?: SHRINK_EMPTY;
+	const u32 told = READ_ONCE(vgtt.pool_spare);
+	unsigned int desktop, game;
+
+	if (vgtt_pool_spare(vgtt_mem_available(), told) < told)
+		vgtt_kick(&vgtt.pool_work);
+	vgtt_stock_excess(&desktop, &game);
+	return (desktop + game) * VGTT_BLOCK_PAGES ?: SHRINK_EMPTY;
 }
 
 static unsigned long vgtt_shrink_scan(struct shrinker *shrinker, struct shrink_control *sc)
 {
-	unsigned int n = min_t(unsigned long, vgtt_stock_excess(), DIV_ROUND_UP(sc->nr_to_scan, VGTT_BLOCK_PAGES));
+	const unsigned int asked = DIV_ROUND_UP(sc->nr_to_scan, VGTT_BLOCK_PAGES);
+	unsigned int desktop, game, n;
 
-	n = vgtt_stock_give(0, n);
+	vgtt_stock_excess(&desktop, &game);
+	n = vgtt_stock_give(VGTT_SPARE, min(game, asked));
+	n += vgtt_stock_give(1, min(game, asked) - n);
+	n += vgtt_stock_give(0, min(desktop, asked - n));
 	return n ? n * VGTT_BLOCK_PAGES : SHRINK_STOP;
 }
 
@@ -1245,7 +1274,8 @@ static struct page *vgtt_stock_make(bool base)
  */
 static void vgtt_refill_work(struct work_struct *work)
 {
-	unsigned int target[2] = { vgtt_stock_blocks((u64)max(si_mem_available(), 0L) << PAGE_SHIFT), VGTT_READY_BLOCKS };
+	const u64 available = vgtt_mem_available();
+	unsigned int target[2] = { vgtt_stock_blocks(available), vgtt_game_stock_blocks(available, VGTT_READY_BLOCKS) };
 	unsigned int done = 0, stock;
 	bool failed = false, more, low, want[2] = { true, true };
 
@@ -1738,20 +1768,12 @@ static int vgtt_pool_give(u32 index)
 	struct virtio_gpu_gtt *g;
 	int ret;
 
-	/* a chunk whose blocks could not all be found keeps those it has for the next try */
-	g = vgtt.pool_partial;
-	vgtt.pool_partial = NULL;
-	if (!g) {
-		ret = vgtt_begin(VGTT_POOL_CHUNK, VGTT_POOL, &g);
-		if (ret)
-			return ret;
-	}
-	ret = vgtt_alloc_scattered(g);
-	if (ret) {
-		vgtt.pool_partial = g;
+	ret = vgtt_begin(VGTT_POOL_CHUNK, VGTT_POOL, &g);
+	if (ret)
 		return ret;
-	}
-	ret = vgtt_finish(g);
+	ret = vgtt_alloc_scattered(g);
+	if (!ret)
+		ret = vgtt_finish(g);
 	if (ret) {
 		vgtt_abort(g);
 		return ret;
@@ -1777,36 +1799,68 @@ static int vgtt_pool_give(u32 index)
 	return 0;
 }
 
-static int vgtt_pool_take(u32 index)
+/* A chunk the device has empty beyond the @spare it may keep.  EBUSY: there is none. */
+static int vgtt_pool_take(u32 spare)
 {
 	struct vgtt_cmd_pool cmd = { 0 };
-	struct virtio_gpu_ctrl_hdr resp;
+	struct vgtt_resp_pool resp;
+	u32 index;
 	int ret;
 
 	cmd.hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_LKL_POOL_TAKE);
-	cmd.chunk_index = cpu_to_le32(index);
+	cmd.chunk_index = cpu_to_le32(VGTT_POOL_ANY);
+	cmd.nr_entries = cpu_to_le32(spare);
 	ret = virtio_gpu_cmd_sync(vgtt.vgdev, &cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp), NULL);
 	if (ret)
 		return ret;
-	if (resp.type != cpu_to_le32(VIRTIO_GPU_RESP_OK_NODATA))
-		return -EBUSY;		/* still in use: kept, tried again at the next pool event */
+	if (resp.hdr.type == cpu_to_le32(VIRTIO_GPU_RESP_OK_NODATA))
+		return -EBUSY;
+	index = le32_to_cpu(resp.chunk_index);
+	if (resp.hdr.type != cpu_to_le32(VIRTIO_GPU_RESP_LKL_POOL_CHUNK) || index >= vgtt.max_chunks || !vgtt.chunks[index] || vgtt.chunks[index]->pended)
+		return -EIO;
 	virtio_gpu_gtt_free(vgtt.chunks[index]);
 	vgtt.chunks[index] = NULL;
 	return 0;
 }
 
+static u32 vgtt_pool_wanted(void)
+{
+	u32 wanted;
+
+	virtio_cread_le(vgtt.vgdev->vdev, struct virtio_gpu_lkl_config, lkl_pool_chunks_wanted, &wanted);
+	return min(wanted, vgtt.max_chunks);
+}
+
 /*
- * Hold `wanted` chunks (pool_lock held): GIVE into the lowest free index, or TAKE any held chunk the device can let go of (one still in use is skipped),
- * until the count matches.
+ * Hold `wanted` chunks (pool_lock held): GIVE into the lowest free index, or TAKE what the device has empty, until the count matches.  With less memory than before the
+ * device is told to keep fewer empty, with more to keep more, once it uses those it has: then it wants another number, and its next event says which.
  */
 static int vgtt_pool_settle(void)
 {
+	const u32 told = vgtt.pool_spare;
+	u32 spare = READ_ONCE(vgtt.running) ? vgtt_pool_spare(vgtt_mem_available(), told) : told;
+
+	if (spare > told && vgtt_pool_wanted() <= vgtt.nchunks)
+		spare = told;
+	while (spare != told) {
+		int ret = vgtt_pool_take(spare);
+
+		if (!ret) {
+			vgtt.nchunks--;
+			continue;
+		}
+		if (ret != -EBUSY)
+			return ret;
+		WRITE_ONCE(vgtt.pool_spare, spare);
+		if (spare < told)
+			return 0;
+		break;
+	}
 	for (;;) {
-		u32 wanted, i;
+		const u32 wanted = vgtt_pool_wanted();
+		u32 i;
 		int ret;
 
-		virtio_cread_le(vgtt.vgdev->vdev, struct virtio_gpu_lkl_config, lkl_pool_chunks_wanted, &wanted);
-		wanted = min(wanted, vgtt.max_chunks);
 		if (vgtt.nchunks < wanted) {
 			for (i = 0; i < vgtt.max_chunks && vgtt.chunks[i]; i++)
 				;
@@ -1817,10 +1871,7 @@ static int vgtt_pool_settle(void)
 				return ret;
 			vgtt.nchunks++;
 		} else if (vgtt.nchunks > wanted) {
-			ret = -EBUSY;
-			for (i = vgtt.max_chunks; i-- > 0 && ret == -EBUSY;)
-				if (vgtt.chunks[i] && !vgtt.chunks[i]->pended)
-					ret = vgtt_pool_take(i);
+			ret = vgtt_pool_take(spare);
 			if (ret)
 				return ret;
 			vgtt.nchunks--;
@@ -1892,7 +1943,8 @@ int virtio_gpu_gtt_init(struct virtio_gpu_device *vgdev)
 	if (!vgtt.proofs_wq)
 		return -ENOMEM;
 	vgtt.led.total = (u64)totalram_pages() << PAGE_SHIFT;
-	vgtt.max_chunks = div64_u64(vgtt.led.total, VGTT_POOL_CHUNK);
+	vgtt.max_chunks = min_t(u64, div64_u64(vgtt.led.total, VGTT_POOL_CHUNK), VGTT_POOL_MAX);
+	vgtt.pool_spare = VGTT_POOL_SPARE_MAX;
 	vgtt.chunks = kvcalloc(max(vgtt.max_chunks, 1u), sizeof(*vgtt.chunks), GFP_KERNEL);
 	if (!vgtt.chunks)
 		return -ENOMEM;
@@ -1934,10 +1986,6 @@ void virtio_gpu_gtt_fini(struct virtio_gpu_device *vgdev)
 	cancel_work_sync(&vgtt.backing_work);
 	cancel_work_sync(&vgtt.proofs_work);
 	destroy_workqueue(vgtt.proofs_wq);
-	if (vgtt.pool_partial) {
-		vgtt_abort(vgtt.pool_partial);
-		vgtt.pool_partial = NULL;
-	}
 	vgtt_stock_give(0, UINT_MAX);
 	vgtt_stock_give(1, UINT_MAX);
 	vgtt_stock_give(VGTT_SPARE, UINT_MAX);

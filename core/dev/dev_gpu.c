@@ -5199,22 +5199,26 @@ do_lkl_pool_give(struct gpu_dev *g, struct gpu_job *j)
     mem_step(g, e != 0);                            /* a send that failed part-way: uncertain */
 }
 
-/* The server gives a chunk back (it proves nothing of it is mapped any more); EBUSY: still in use, the guest keeps it and asks again at the next pool event. */
+/* The server gives a chunk back (it proves nothing of it is mapped any more), for GPU_POOL_ANY one it chooses: *chunk; EBUSY: still in use, the guest keeps it and asks again at the next pool event. */
 static int
-pool_take(struct gpu_dev *g, u32 chunk)
+pool_take(struct gpu_dev *g, u32 *chunk, u32 spare)
 {
-    struct gpu_pool_chunk *pc = &g->pool[chunk];
+    const u32 asked = *chunk;
+    struct gpu_pool_chunk *pc;
     u32 st = 0;
     int e = mem_conn_get(g);
 
     if (e == 0)
-        e = vt_pool_take(g, &g->mem_conn, chunk, &st);
+        e = vt_pool_take(g, &g->mem_conn, chunk, spare, &st);
+    if (e == 0 && st == 0 && ((asked != GPU_POOL_ANY && *chunk != asked) || *chunk >= GPU_POOL_MAX || g->pool[*chunk].ents == NULL))
+        e = GB_EPROTO;
     if (e != 0) {
         vt_close(g, &g->mem_conn);
         return e;
     }
     if (st != 0)
         return (int)st;
+    pc = &g->pool[*chunk];
     gpu_guest_record(pc->ents, pc->n, pc->bytes, 0);
     dev_free(pc->ents);
     pc->ents = NULL;
@@ -5227,13 +5231,22 @@ static void
 do_lkl_pool_take(struct gpu_dev *g, struct gpu_job *j)
 {
     struct vgpu_lkl_pool cmd;
+    struct { u32 chunk, pad; } out = { 0 };
+    int st;
 
-    if (jr(j, 0, &cmd, sizeof(cmd)) < sizeof(cmd) || cmd.chunk >= GPU_POOL_MAX || g->pool[cmd.chunk].ents == NULL) {
+    if (jr(j, 0, &cmd, sizeof(cmd)) < sizeof(cmd) || (cmd.chunk != GPU_POOL_ANY && (cmd.chunk >= GPU_POOL_MAX || g->pool[cmd.chunk].ents == NULL))) {
         GST_ADD(g, malformed, 1);
         job_err(g, j, VGPU_RESP_ERR_INVALID_PARAMETER);
         return;
     }
-    job_reply(g, j, pool_take(g, cmd.chunk) == 0 ? VGPU_RESP_OK_NODATA : VGPU_RESP_ERR_UNSPEC, NULL, 0);
+    out.chunk = cmd.chunk;
+    st = pool_take(g, &out.chunk, cmd.nr_entries);
+    if (st == 0)
+        job_reply(g, j, VGPU_RESP_LKL_POOL_CHUNK, &out, sizeof(out));
+    else if (st == GB_EBUSY && cmd.chunk == GPU_POOL_ANY)
+        job_reply(g, j, VGPU_RESP_OK_NODATA, NULL, 0);
+    else
+        job_err(g, j, VGPU_RESP_ERR_UNSPEC);
 }
 
 /* LKL_PROOFS: the ids whose guest pages the server proved unmapped since the last read, oldest first; the guest reads again while the answer is full. */
@@ -5318,9 +5331,12 @@ gpu_guest_release_all(struct gpu_dev *g)
             }
             break;
         }
-        for (i = GPU_POOL_MAX; i-- > 0;)
-            if (g->pool[i].ents != NULL && pool_take(g, i) != 0)
+        for (i = GPU_POOL_MAX; i-- > 0;) {
+            u32 chunk = i;
+
+            if (g->pool[i].ents != NULL && pool_take(g, &chunk, 0) != 0)
                 busy = 1;
+        }
         e = mem_conn_get(g);
         if (e == 0)
             e = vt_guest_pages_release(g, &g->mem_conn, &st, &left);

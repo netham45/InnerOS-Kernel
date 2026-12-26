@@ -320,6 +320,7 @@ _Static_assert(sizeof(struct vh) == 24, "vh");
 #define VC_PROOFS 0x0f06
 #define VC_CTX_CLOSING 0x0f07
 #define VR_LKL_SIZE 0x1180
+#define VR_LKL_POOL_CHUNK 0x1182
 #define VR_LKL_PROOFS 0x1181
 #define VR_OK 0x1100
 #define VR_DISPLAY 0x1101
@@ -613,6 +614,21 @@ static u32 c_pool(u32 type, u32 chunk, const struct ment *e, u32 n)
     c.chunk = chunk;
     c.nr = n;
     return vg_sync(&c, sizeof(c), e, n * (u32)sizeof(*e), NULL, NULL);
+}
+/* chunk ~0: one the server has empty beyond `spare`; *given = which came back */
+static u32 c_pool_take(u32 chunk, u32 spare, u32 *given)
+{
+    struct { struct vh h; u32 chunk, spare; } c;
+    struct vreq r;
+    u32 t;
+
+    mkh(&c.h, VC_POOL_TAKE, 0, 0, 0, 0);
+    c.chunk = chunk;
+    c.spare = spare;
+    t = vg_sync(&c, sizeof(c), NULL, 0, NULL, &r);
+    if (t == VR_LKL_POOL_CHUNK)
+        memcpy(given, r.resp + sizeof(struct vh), 4);
+    return t;
 }
 
 static struct lkl_gpu_stats gs(void)

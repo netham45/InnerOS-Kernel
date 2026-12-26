@@ -45,6 +45,28 @@ static inline unsigned int vgtt_stock_blocks(u64 available)
 	return n < VGTT_STOCK_MIN ? VGTT_STOCK_MIN : n > VGTT_STOCK_MAX ? VGTT_STOCK_MAX : (unsigned int)n;
 }
 
+/* The games' ready blocks, those left over from emptied places among them: an eighth too, at most @full, and none has to be kept. */
+static inline unsigned int vgtt_game_stock_blocks(u64 available, unsigned int full)
+{
+	u64 n = available >> (21 + 3);
+
+	return n < full ? (unsigned int)n : full;
+}
+
+/*
+ * How many pool chunks the device may keep empty for its next allocations: a sixteenth of what is available, 16 to 192 MiB.  @told: what it was told last, which
+ * stays unless there is a quarter less, twice as much, or enough for all.
+ */
+#define VGTT_POOL_SPARE_MIN	8u
+#define VGTT_POOL_SPARE_MAX	96u
+static inline u32 vgtt_pool_spare(u64 available, u32 told)
+{
+	u64 n = available >> (21 + 4);
+	u32 may = n < VGTT_POOL_SPARE_MIN ? VGTT_POOL_SPARE_MIN : n > VGTT_POOL_SPARE_MAX ? VGTT_POOL_SPARE_MAX : (u32)n;
+
+	return may * 4 <= told * 3 || may >= told * 2 || may == VGTT_POOL_SPARE_MAX ? may : told;
+}
+
 /* How much of the @available bytes is not promised to others. */
 static inline u64 vgtt_ledger_room(const struct vgtt_ledger *l, u64 available)
 {

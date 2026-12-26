@@ -11,14 +11,14 @@ static u64 srv_mapped(void) { u64 m; pthread_mutex_lock(&S.mu); m = G.mapped; pt
 static u32 g_want_pool;
 static int wf_pool_wanted(void) { return cfg_word(32) == g_want_pool && (cfg_word(0) & (1u << 8)) != 0; }
 
-/* BOOT reads the pool subscription's first answer into the config before the guest's driver probes; a change raises the POOL event; GIVE / TAKE move whole 64 MiB chunks into and out of the
+/* BOOT reads the pool subscription's first answer into the config before the guest's driver probes; a change raises the POOL event; GIVE / TAKE move whole 2 MiB chunks into and out of the
  * record; TAKE of a chunk still in use is refused (the guest keeps it); SET_LIMITS reaches the server. */
 static void test_guest_pool(void)
 {
     struct gcfg gc = GC_DEFAULT;
-    struct ment e[64];
+    struct ment e[2];
     u8 *buf;
-    u32 i, clear = 1u << 8;
+    u32 i, given, clear = 1u << 8;
 
     srv_reset();
     GSET(pool_wanted, 2);
@@ -27,28 +27,32 @@ static void test_guest_pool(void)
     CHECK(G.sub_conn == 1);                                                          /* the connection that read the capset (conn 0) is the subscription */
     buf = ram_alloc(1u << 20, GUEST_UNIT);
     memset(buf, 0x3c, 1u << 20);
-    for (i = 0; i < 64; i++) {                                                       /* a chunk is 64 MiB: the test RAM is smaller, so its entries name one MiB 64 times */
+    for (i = 0; i < 2; i++) {                                                       /* one MiB twice */
         e[i].addr = (u64)(unsigned long)buf;
         e[i].len = 1u << 20;
         e[i].pad = 0;
     }
-    CHECK(c_pool(VC_POOL_GIVE, 0, e, 63) == VR_BAD_PARAM && guest_bytes() == 0);      /* not a whole chunk */
-    e[3].addr += 4096;
-    CHECK(c_pool(VC_POOL_GIVE, 0, e, 64) == VR_BAD_PARAM && guest_bytes() == 0);      /* not 16 KiB aligned */
-    e[3].addr -= 4096;
-    CHECK(c_pool(VC_POOL_GIVE, 0, e, 64) == VR_OK);
-    CHECK(guest_bytes() == 64ull << 20 && srv_mapped() == 64ull << 20 && G.last_first == 0x3c3c3c3cu);
-    CHECK(c_pool(VC_POOL_GIVE, 1, e, 64) == VR_OK && guest_bytes() == 128ull << 20);
+    CHECK(c_pool(VC_POOL_GIVE, 0, e, 1) == VR_BAD_PARAM && guest_bytes() == 0);      /* not a whole chunk */
+    e[1].addr += 4096;
+    CHECK(c_pool(VC_POOL_GIVE, 0, e, 2) == VR_BAD_PARAM && guest_bytes() == 0);      /* not 16 KiB aligned */
+    e[1].addr -= 4096;
+    CHECK(c_pool(VC_POOL_GIVE, 0, e, 2) == VR_OK);
+    CHECK(guest_bytes() == 2ull << 20 && srv_mapped() == 2ull << 20 && G.last_first == 0x3c3c3c3cu);
+    CHECK(c_pool(VC_POOL_GIVE, 1, e, 2) == VR_OK && guest_bytes() == 4ull << 20);
     GSET(create_status, ENOMEM);
-    CHECK(c_pool(VC_POOL_GIVE, 2, e, 64) == VR_OOM && guest_bytes() == 128ull << 20);    /* refused: the pages are the guest's */
+    CHECK(c_pool(VC_POOL_GIVE, 2, e, 2) == VR_OOM && guest_bytes() == 4ull << 20);    /* refused: the pages are the guest's */
     g_want_pool = 1;
     srv_pool_want(1);
     CHECK(wait_for(wf_pool_wanted, 3000));
     CHECK(mmio_rc(R_CONFIG + 4, &clear, 4, 1) == 0 && (cfg_word(0) & (1u << 8)) == 0);
     GSET(pool_busy, 1);
-    CHECK(c_pool(VC_POOL_TAKE, 1, NULL, 0) == VR_UNSPEC && guest_bytes() == 128ull << 20);   /* in use: the guest keeps it and asks again */
-    CHECK(c_pool(VC_POOL_TAKE, 1, NULL, 0) == VR_OK && guest_bytes() == 64ull << 20 && srv_mapped() == 64ull << 20);
-    CHECK(c_pool(VC_POOL_TAKE, 1, NULL, 0) == VR_BAD_PARAM);                          /* not given */
+    CHECK(c_pool_take(1, 0, &given) == VR_UNSPEC && guest_bytes() == 4ull << 20);       /* in use: the guest keeps it and asks again */
+    CHECK(c_pool_take(1, 0, &given) == VR_LKL_POOL_CHUNK && given == 1 && guest_bytes() == 2ull << 20 && srv_mapped() == 2ull << 20);
+    CHECK(c_pool_take(1, 0, &given) == VR_BAD_PARAM);                                /* not given */
+    /* the guest is short of memory: the server chooses what it gives back, and stops at what it may keep */
+    CHECK(c_pool(VC_POOL_GIVE, 4095, e, 2) == VR_OK && c_pool(VC_POOL_GIVE, 4096, e, 2) == VR_BAD_PARAM && guest_bytes() == 4ull << 20);
+    CHECK(c_pool_take(~0u, 1, &given) == VR_LKL_POOL_CHUNK && given == 4095 && guest_bytes() == 2ull << 20);
+    CHECK(c_pool_take(~0u, 1, &given) == VR_OK && guest_bytes() == 2ull << 20 && srv_mapped() == 2ull << 20);
     CHECK(c_set_limits(5ull << 30, 3ull << 30) == VR_OK && G.limits_n == 1 && G.heap == 5ull << 30 && G.glvram == 3ull << 30);
     /* the device teardown takes every chunk back: the record is empty */
     gpu_down();
@@ -56,7 +60,7 @@ static void test_guest_pool(void)
     check_baseline("guest-pool");
 }
 
-/* No server without guest memory: a server that does not answer GET_PARAM(VT_PARAM_GUEST_GPU) = [1, 1] refuses BOOT. */
+/* No server without guest memory: a server that does not answer GET_PARAM(VT_PARAM_GUEST_GPU) = [1, 2] refuses BOOT. */
 static void test_guest_param_required(void)
 {
     srv_reset();
@@ -314,7 +318,7 @@ static void test_guest_mem_async(void)
     struct c3d s1, s2;
     struct { struct c3d c; u32 nr, pad; } st;
     struct { struct vh h; u32 chunk, nr; } pg;
-    struct ment e[64], se;
+    struct ment e[2], se;
     struct vreq q1, q2, q3;
     u32 used = 0, i;
     u64 b = 0;
@@ -359,26 +363,26 @@ static void test_guest_mem_async(void)
     CHECK(c_ctx_create(3, 4) == VR_OK && now_ns() - t0 < 400000000ll);
     CHECK(vg_wait(&q3, &used, 8000) == 0 && resp_type(&q3) == VR_OK && guest_bytes() == 65536 && G.last_first == 0x4d4d4d4du);
     /* a pool chunk */
-    for (i = 0; i < 64; i++) {
+    for (i = 0; i < 2; i++) {
         e[i].addr = (u64)(unsigned long)buf;
         e[i].len = 1u << 20;
         e[i].pad = 0;
     }
     mkh(&pg.h, VC_POOL_GIVE, 0, 0, 0, 0);
     pg.chunk = 0;
-    pg.nr = 64;
+    pg.nr = 2;
     q1 = vg_post(&pg, sizeof(pg), e, sizeof(e), 512);
     usleep(100 * 1000);
     t0 = now_ns();
     CHECK(c_ctx_create(4, 4) == VR_OK && now_ns() - t0 < 400000000ll);
-    CHECK(vg_wait(&q1, &used, 8000) == 0 && resp_type(&q1) == VR_OK && guest_bytes() == 65536 + (64ull << 20));
+    CHECK(vg_wait(&q1, &used, 8000) == 0 && resp_type(&q1) == VR_OK && guest_bytes() == 65536 + (2ull << 20));
     /* the anchor is lost while a storage chunk is being mapped: the create is uncertain (UNSPEC), its pages stay recorded */
     c3d_init(&st.c, VC_STORAGE_3D, 0x7102, 100, 100);
     se.addr += 65536;
     q3 = vg_post(&st, sizeof(st), &se, sizeof(se), 512);
     usleep(100 * 1000);
     srv_kill_conn(srv_nth(-1, 0x122, 0)->conn);
-    CHECK(vg_wait(&q3, &used, 8000) == 0 && resp_type(&q3) == VR_UNSPEC && guest_bytes() == 2 * 65536 + (64ull << 20));
+    CHECK(vg_wait(&q3, &used, 8000) == 0 && resp_type(&q3) == VR_UNSPEC && guest_bytes() == 2 * 65536 + (2ull << 20));
     GSET(mem_delay_ms, 0);
     for (i = 1; i <= 4; i++)
         CHECK(c_ctx_destroy(i) == VR_OK);
@@ -1125,7 +1129,7 @@ static void *server_killed_down(void *done)
  * so the teardown ends and HALT can give the RAM back.  While the process still runs (unreachable, but its mappings may live) nothing is proved. */
 static void test_guest_server_killed(void)
 {
-    struct ment e, pe[64];
+    struct ment e, pe[2];
     pthread_t th;
     int done = 0, i;
     u8 *buf, *pool;
@@ -1139,17 +1143,17 @@ static void test_guest_server_killed(void)
     e.pad = 0;
     CHECK(c_blob_pages(1, 50, 0, 9, 65536, &e, 1, NULL) == VR_OK);
     pool = ram_alloc(1u << 20, GUEST_UNIT);
-    for (i = 0; i < 64; i++) {
+    for (i = 0; i < 2; i++) {
         pe[i].addr = (u64)(unsigned long)pool;
         pe[i].len = 1u << 20;
         pe[i].pad = 0;
     }
-    CHECK(c_pool(VC_POOL_GIVE, 2, pe, 64) == VR_OK && guest_bytes() == 65536 + (64ull << 20));
+    CHECK(c_pool(VC_POOL_GIVE, 2, pe, 2) == VR_OK && guest_bytes() == 65536 + (2ull << 20));
     srv_stop();                                                                         /* SIGKILL: the listener and every connection close */
     srv_kill_all();
     CHECK(pthread_create(&th, NULL, server_killed_down, &done) == 0);
     sleep_ms(1500);
-    CHECK(!__atomic_load_n(&done, __ATOMIC_ACQUIRE) && guest_bytes() == 65536 + (64ull << 20));
+    CHECK(!__atomic_load_n(&done, __ATOMIC_ACQUIRE) && guest_bytes() == 65536 + (2ull << 20));
     __atomic_store_n(&g_srv_exited, 1, __ATOMIC_RELEASE);                               /* the process is gone */
     for (i = 0; i < 500 && !__atomic_load_n(&done, __ATOMIC_ACQUIRE); i++)
         sleep_ms(10);
@@ -1177,7 +1181,7 @@ static int silent_listener(void)
  * (lkl_host_donor_exiting).  A request that already waits for the dead server ends too. */
 static void test_guest_donor_exiting(void)
 {
-    struct ment e, pe[64];
+    struct ment e, pe[2];
     pthread_t th;
     int done = 0, i, ls, mapped;
     u8 *buf, *pool;
@@ -1191,18 +1195,18 @@ static void test_guest_donor_exiting(void)
     e.pad = 0;
     CHECK(c_blob_pages(1, 50, 0, 9, 65536, &e, 1, NULL) == VR_OK);
     pool = ram_alloc(1u << 20, GUEST_UNIT);
-    for (i = 0; i < 64; i++) {
+    for (i = 0; i < 2; i++) {
         pe[i].addr = (u64)(unsigned long)pool;
         pe[i].len = 1u << 20;
         pe[i].pad = 0;
     }
-    CHECK(c_pool(VC_POOL_GIVE, 2, pe, 64) == VR_OK && guest_bytes() == 65536 + (64ull << 20));
+    CHECK(c_pool(VC_POOL_GIVE, 2, pe, 2) == VR_OK && guest_bytes() == 65536 + (2ull << 20));
     srv_stop();
     srv_kill_all();
     ls = silent_listener();
     CHECK(pthread_create(&th, NULL, server_killed_down, &done) == 0);
     sleep_ms(1500);
-    mapped = guest_bytes() == 65536 + (64ull << 20);
+    mapped = guest_bytes() == 65536 + (2ull << 20);
     CHECK(!__atomic_load_n(&done, __ATOMIC_ACQUIRE) && mapped);                          /* silent, but not exiting: nothing is proved */
     __atomic_store_n(&lkl_host_donor_exiting, 1, __ATOMIC_RELEASE);
     for (i = 0; i < 100 && !__atomic_load_n(&done, __ATOMIC_ACQUIRE); i++)
@@ -1220,7 +1224,7 @@ static void test_guest_donor_exiting(void)
 
 static void test_guest_teardown_late(void)
 {
-    struct ment e[64];
+    struct ment e[2];
     pthread_t th;
     long long t0;
     u8 *buf;
@@ -1228,12 +1232,12 @@ static void test_guest_teardown_late(void)
     srv_reset();
     CHECK(gpu_up(&GC_DEFAULT) == 0);
     buf = ram_alloc(1u << 20, GUEST_UNIT);
-    for (u32 i = 0; i < 64; i++) {
+    for (u32 i = 0; i < 2; i++) {
         e[i].addr = (u64)(unsigned long)buf;
         e[i].len = 1u << 20;
         e[i].pad = 0;
     }
-    CHECK(c_pool(VC_POOL_GIVE, 3, e, 64) == VR_OK && guest_bytes() == 64ull << 20);   /* any chunk index, not only the next one */
+    CHECK(c_pool(VC_POOL_GIVE, 3, e, 2) == VR_OK && guest_bytes() == 2ull << 20);   /* any chunk index, not only the next one */
     GSET(release_stuck, 1);
     GSET(pool_busy, -1);                                                                /* the chunk is still in use: TAKE answers EBUSY */
     CHECK(pthread_create(&th, NULL, release_unstick, NULL) == 0);

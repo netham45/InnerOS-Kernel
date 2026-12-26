@@ -270,12 +270,13 @@ u64 dev_virtio_pf_job(const struct dev_vreq *req, u64 *vq_key, u64 *metadata_win
 #define VGPU_CMD_LKL_SIZE_3D         0x0f01u   /* struct vgpu_res_create_3d (resource_id 0) -> VGPU_RESP_LKL_SIZE */
 #define VGPU_CMD_LKL_CREATE_3D_STORAGE 0x0f02u /* struct vgpu_res_create_3d; u32 nr_entries, pad; entries -> OK_NODATA / ERR_OUT_OF_MEMORY */
 #define VGPU_CMD_LKL_POOL_GIVE       0x0f03u   /* {hdr; u32 chunk_index, nr_entries; entries} -> OK_NODATA / ERR_* */
-#define VGPU_CMD_LKL_POOL_TAKE       0x0f04u   /* {hdr; u32 chunk_index, pad} -> OK_NODATA / ERR_UNSPEC (still in use) */
+#define VGPU_CMD_LKL_POOL_TAKE       0x0f04u   /* {hdr; u32 chunk_index or GPU_POOL_ANY, spare} -> VGPU_RESP_LKL_POOL_CHUNK / ERR_UNSPEC (still in use); ANY: OK_NODATA = no more than `spare` are empty, which the server may keep from now on */
 #define VGPU_CMD_LKL_BACKING_NONE    0x0f05u   /* {hdr; u32 resource_id, pad} -> OK_NODATA: no CPU backing will come for it; the held transfers of it are left out */
 #define VGPU_CMD_LKL_PROOFS          0x0f06u   /* {hdr} -> VGPU_RESP_LKL_PROOFS: resource ids whose guest pages the server proved unmapped since the last read */
 #define VGPU_CMD_LKL_CTX_CLOSING     0x0f07u   /* {hdr with ctx_id} -> OK_NODATA: the guest's DRM file is closing; the server drops that context's devices at once */
 #define VGPU_RESP_LKL_SIZE           0x1180u   /* {hdr; u64 bytes; u32 alignment, pad} */
 #define VGPU_RESP_LKL_PROOFS         0x1181u   /* {hdr; u32 count, pad; u32 resource_ids[count <= GPU_PROOFS_PER_READ]} */
+#define VGPU_RESP_LKL_POOL_CHUNK     0x1182u   /* {hdr; u32 chunk_index, pad} */
 #define GPU_PROOFS_PER_READ          64u
 #define VGPU_EVENT_LKL_POOL          (1u << 8) /* config lkl_pool_chunks_wanted changed */
 #define VGPU_EVENT_LKL_BACKING       (1u << 9) /* config lkl_backing_wanted_res names a resource an in-stream transfer needs CPU backing for */
@@ -283,8 +284,9 @@ u64 dev_virtio_pf_job(const struct dev_vreq *req, u64 *vq_key, u64 *metadata_win
 #define GPU_CFG_POOL_WANTED          32u       /* config offsets: le32 lkl_pool_chunks_wanted, le32 lkl_backing_wanted_res */
 #define GPU_CFG_DISPLAY_PERIOD       40u       /* le32 lkl_display_period_ns: the display's refresh period, 0 = unknown */
 #define GPU_CFG_BACKING_WANTED       36u
-#define GPU_POOL_CHUNK               (64ull << 20)
-#define GPU_POOL_MAX                 512u      /* chunks: 32 GiB of guest RAM */
+#define GPU_POOL_CHUNK               (2ull << 20)
+#define GPU_POOL_MAX                 4096u     /* chunks: 8 GiB of guest RAM */
+#define GPU_POOL_ANY                 0xffffffffu
 #define GPU_GUEST_UNIT               16384ull  /* guest pages reach the GPU server in multiples of this (the PS5 mapping unit) */
 #define GPU_GUEST_ENTRIES_MAX        24576u    /* pieces of one storage (the guest's own cap is for all of them together) */
 
@@ -319,7 +321,7 @@ struct vgpu_res_create_3d { struct vgpu_hdr h; u32 resource_id, target, format, 
 struct vgpu_xfer_3d { struct vgpu_hdr h; struct vgpu_box box; u64 offset; u32 resource_id, level, stride, layer_stride; } __attribute__((packed));
 struct vgpu_lkl_set_limits { struct vgpu_hdr h; u64 game_heap, gl_vram; } __attribute__((packed));
 struct vgpu_lkl_resp_size { struct vgpu_hdr h; u64 bytes; u32 alignment, pad; } __attribute__((packed));
-struct vgpu_lkl_pool { struct vgpu_hdr h; u32 chunk, nr_entries; } __attribute__((packed));    /* GIVE (entries follow) and TAKE (nr_entries = pad) */
+struct vgpu_lkl_pool { struct vgpu_hdr h; u32 chunk, nr_entries; } __attribute__((packed));    /* GIVE (entries follow) and TAKE (nr_entries = spare) */
 _Static_assert(sizeof(struct vgpu_hdr) == 24 && sizeof(struct vgpu_ctx_create) == 96 && sizeof(struct vgpu_res_create_blob) == 56 &&
                sizeof(struct vgpu_res_map_blob) == 40 && sizeof(struct vgpu_resp_display_info) == 408 && sizeof(struct vgpu_cmd_submit) == 32 &&
                sizeof(struct vgpu_res_create_3d) == 72 && sizeof(struct vgpu_lkl_set_limits) == 40 && sizeof(struct vgpu_lkl_resp_size) == 40 && sizeof(struct vgpu_lkl_pool) == 32,
@@ -427,7 +429,7 @@ enum { VT_PROOF_DONE = 0, VT_PROOF_PENDING, VT_PROOF_REFUSED };
 #define VT_RUNS_RETAINED 4095u      /* failed attach may still own a native RAMMAP alias */
 #define VT_BLOB_TYPE_HOST3D       2u
 /* Guest memory (docs/PS5_GPU_GUEST_MEMORY.md).  Runs on the wire are three words [offset lo, offset hi, length] (gpu_guest_runs), at most VT_RUNS_CHUNK per request, chunks in index order.
- * GET_PARAM(VT_PARAM_GUEST_GPU) must answer [1, 1]: the core uses no server without it. */
+ * GET_PARAM(VT_PARAM_GUEST_GPU) must answer [1, 2]: the core uses no server without it. */
 #define VT_PARAM_GUEST_GPU        0x10A7u
 #define VT_CMD_SET_LIMITS         0x120u  /* [heap lo, hi, gl vram lo, hi] -> [errno] */
 #define VT_CMD_SIZE_3D            0x121u  /* the 11 words of RESOURCE_CREATE_GLOBAL with id 0 -> [errno, bytes lo, hi, alignment] */
@@ -439,7 +441,7 @@ enum { VT_PROOF_DONE = 0, VT_PROOF_PENDING, VT_PROOF_REFUSED };
 #define VT_CMD_RESOURCE_CREATE_BLOB_TICKET 0x12Au
 #define VT_BLOB_TICKETS_MAX       64u
 #define VT_CMD_POOL_GIVE          0x124u  /* [index, total runs, start, n, runs] -> [errno] per chunk */
-#define VT_CMD_POOL_TAKE          0x125u  /* [index] -> [errno] (EBUSY: still in use) */
+#define VT_CMD_POOL_TAKE          0x125u  /* [index or GPU_POOL_ANY, spare] -> [errno, index] (EBUSY: still in use; ANY: no more than `spare` chunks are empty, which the server may keep from now on) */
 #define VT_CMD_POOL_SUBSCRIBE     0x126u  /* a connection of its own: [wanted chunks] now, then one unsolicited [wanted] reply per change */
 #define VT_CMD_CONTEXT_CLOSING 0x128u  /* [] on a Venus context's connection, no reply: the guest's file is closing, the server drops the context's devices now */
 #define VT_CMD_GUEST_PAGES_RELEASE 0x127u /* [] -> [errno, bytes lo, hi]: destroys every global guest-storage resource, unmaps every guest page except pool chunks; bytes = guest RAM still mapped */
@@ -456,6 +458,7 @@ enum { VT_PROOF_DONE = 0, VT_PROOF_PENDING, VT_PROOF_REFUSED };
 #define GB_E2BIG         0x7f01      /* not a kernel errno: a local argument error: nothing was sent, the connection is untouched (vt_send_cmd) */
 #define GB_ENOMEM        12
 #define GB_EACCES        13
+#define GB_EBUSY         16
 #define GB_EEXIST        17
 #define GB_EINVAL        22
 #define GB_ENOSPC        28
@@ -602,7 +605,7 @@ int  vt_runs_chunk_start(struct gpu_dev *g, struct vt_conn *c, u32 cmd, const u3
 int  vt_size_3d_start(struct gpu_dev *g, struct vt_conn *c, const struct vgpu_res_create_3d *cmd);
 /* The 11 words of RESOURCE_CREATE_GLOBAL from a 3D create. */
 void vt_global_words(u32 *w, const struct vgpu_res_create_3d *cmd);
-int  vt_pool_take(struct gpu_dev *g, struct vt_conn *c, u32 index, u32 *status);
+int  vt_pool_take(struct gpu_dev *g, struct vt_conn *c, u32 *index, u32 spare, u32 *status);
 int  vt_pool_subscribe(struct gpu_dev *g, struct vt_conn *c, u32 *wanted);   /* sends POOL_SUBSCRIBE and reads the first answer */
 int  vt_pool_read(struct gpu_dev *g, struct vt_conn *c, u32 *wanted);       /* the subscription is readable: every complete change message, *wanted = the newest (unchanged when none was complete) */
 int  vt_guest_pages_release(struct gpu_dev *g, struct vt_conn *c, u32 *status, u64 *bytes);

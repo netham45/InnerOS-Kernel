@@ -4,6 +4,7 @@
  * back to the test guest RAM through the frame table and checks every byte it is given against what the guest kernel wrote there. */
 
 #define SRV_BLOBS 1024
+#define SRV_POOL 4096
 static struct {
     int missing;                                 /* GET_PARAM(0x10A7) answers [0, 0] */
     int venus_after_limits;                      /* the PS5's gpud: GET_CAPSET(4) is valid = 0 until SET_LIMITS */
@@ -16,7 +17,7 @@ static struct {
     int proof_refuse;                            /* the next Venus BACKING proof answers REFUSED */
     u32 pool_wanted;
     int sub_conn;                                /* the POOL_SUBSCRIBE connection id + 1 */
-    u64 pool[512];                               /* bytes of each given chunk */
+    u64 pool[SRV_POOL];                              /* bytes of each given chunk */
     int pool_busy;                               /* POOL_TAKE answers EBUSY this many more times (-1: for ever) */
     u64 mapped;                                  /* guest bytes the mock maps now (storage, blobs, chunks) */
     int releases;                                /* GUEST_PAGES_RELEASE received */
@@ -365,7 +366,7 @@ static int srv_guest_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
         return 1;
     }
     case 0x124: {                                /* POOL_GIVE [index, total, start, k, runs] -> [errno] per chunk */
-        if (!c->version_ok || n < 4 || p[0] >= 512)
+        if (!c->version_ok || n < 4 || p[0] >= SRV_POOL)
             return 0;
         srv_mem_delay();
         pthread_mutex_lock(&S.mu);
@@ -383,23 +384,35 @@ static int srv_guest_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
         srv_reply(c, cmd, r, 1);
         return 1;
     }
-    case 0x125:                                  /* POOL_TAKE [index] -> [errno] */
-        if (!c->version_ok || n != 1 || p[0] >= 512)
+    case 0x125: {                                /* POOL_TAKE [index or ANY, spare] -> [errno, index] */
+        u32 at = p[0], given = 0;
+
+        if (!c->version_ok || n != 2 || (at >= SRV_POOL && at != ~0u))
             return 0;
         pthread_mutex_lock(&S.mu);
-        if (G.pool[p[0]] == 0)
+        for (u32 i = 0; at == ~0u && i < SRV_POOL; i++)
+            given += G.pool[i] != 0;
+        for (u32 i = SRV_POOL; at == ~0u && given > p[1] && i-- > 0;)
+            if (G.pool[i] != 0)
+                at = i;                          /* every chunk is empty here: the last one, unless the server may keep them */
+        if (at == ~0u)
+            st = EBUSY;
+        else if (G.pool[at] == 0)
             st = ENOENT;
         else if (G.pool_busy != 0) {
             st = EBUSY;
             if (G.pool_busy > 0)
                 G.pool_busy--;
         } else {
-            G.mapped -= G.pool[p[0]];
-            G.pool[p[0]] = 0;
+            G.mapped -= G.pool[at];
+            G.pool[at] = 0;
         }
         pthread_mutex_unlock(&S.mu);
-        srv_reply(c, cmd, &st, 1);
+        r[0] = st;
+        r[1] = at;
+        srv_reply(c, cmd, r, 2);
         return 1;
+    }
     case 0x126:                                  /* POOL_SUBSCRIBE [] -> [wanted], then one unsolicited [wanted] per change */
         if (!c->version_ok || n != 0)
             return 0;
@@ -416,7 +429,7 @@ static int srv_guest_dispatch(struct srv_conn *c, u32 cmd, const u32 *p, u32 n)
         G.releases++;
         if (G.release_stuck == 0) {              /* gpud: every global storage resource and guest-page blob goes; the given pool chunks stay until POOL_TAKE */
             G.mapped = 0;
-            for (u32 i = 0; i < 512; i++)
+            for (u32 i = 0; i < SRV_POOL; i++)
                 G.mapped += G.pool[i];
             for (u32 i = 0; i < SRV_BLOBS; i++)
                 G.blobs[i].id = 0, G.blobs[i].bytes = 0, G.blobs[i].gone = 0;
