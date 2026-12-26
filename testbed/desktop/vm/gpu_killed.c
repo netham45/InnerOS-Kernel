@@ -1,6 +1,7 @@
 /* Runs in the guest: a program is killed while its GPU work waits for a signal only it could give. What does it leave behind?
  *   gpu_killed MIB
- * Twice, for a timeline semaphore and for an event: a process takes MIB of GPU memory and fills it, submits a fill behind the signal, and gets SIGKILL.
+ * For a timeline semaphore, for an event, and for an event that a command buffer (never submitted) sets too: a process takes MIB of GPU memory and
+ * fills it, submits a fill behind the signal, and gets SIGKILL.
  * Meanwhile another process has the GPU fill a buffer again and again, and looks at every word.
  * Lines of JSON: "waits" once the work waits, half a second later "kill", then what was seen. run.py watches the core's contexts between them.
  * Exit status 0: the memory was back within a second, and the other process never saw a wrong word or an error. check.py builds it on kvmhost. */
@@ -26,7 +27,7 @@
 #define CALLS(X) X(vkCreateInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceMemoryProperties) \
     X(vkCreateDevice) X(vkGetDeviceQueue) X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkAllocateMemory) X(vkMapMemory) X(vkCreateBuffer) \
     X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) X(vkCreateCommandPool) X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) \
-    X(vkEndCommandBuffer) X(vkCmdFillBuffer) X(vkCmdWaitEvents) X(vkCmdPipelineBarrier) X(vkCreateSemaphore) X(vkCreateEvent)
+    X(vkEndCommandBuffer) X(vkCmdFillBuffer) X(vkCmdWaitEvents) X(vkCmdSetEvent) X(vkCmdPipelineBarrier) X(vkCreateSemaphore) X(vkCreateEvent)
 #define DECLARE(name) static PFN_##name name;
 CALLS(DECLARE)
 
@@ -145,7 +146,9 @@ static _Noreturn void other_program(void)
     }
 }
 
-static _Noreturn void waiting_program(unsigned mib, bool event)
+enum behind { SEMAPHORE, EVENT, GPU_EVENT };
+
+static _Noreturn void waiting_program(unsigned mib, enum behind behind)
 {
     static VkBuffer pieces[1024];
     unsigned n = 0;
@@ -155,9 +158,16 @@ static _Noreturn void waiting_program(unsigned mib, bool event)
     VK(vkQueueWaitIdle(queue));
     VkEvent unset = VK_NULL_HANDLE;
     VkSemaphore unsignalled = VK_NULL_HANDLE;
-    if (event) {
+    if (behind != SEMAPHORE) {
         const VkEventCreateInfo info = { .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO };
         VK(vkCreateEvent(device, &info, NULL, &unset));
+        if (behind == GPU_EVENT) {
+            const VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+            const VkCommandBuffer sets = record(VK_NULL_HANDLE, VK_NULL_HANDLE, NULL, 0, 0);
+            VK(vkBeginCommandBuffer(sets, &begin));
+            vkCmdSetEvent(sets, unset, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            VK(vkEndCommandBuffer(sets));
+        }
     } else {
         const VkSemaphoreTypeCreateInfo type = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE };
         const VkSemaphoreCreateInfo info = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type };
@@ -195,12 +205,12 @@ int main(int argc, char **argv)
     const pid_t other = fork();
     if (!other) other_program();
     good = until(&shared->frames, 10, 30);
-    for (int event = 0; good && event < 2; event++) {
-        const char *what = event ? "an event" : "a semaphore";
+    for (enum behind behind = SEMAPHORE; good && behind <= GPU_EVENT; behind++) {
+        const char *const what = (const char *const[]){ "a semaphore", "an event", "an event the GPU could set" }[behind];
         const long before = available_mib();
         shared->waits = 0;
         const pid_t program = fork();
-        if (!program) waiting_program(mib, event);
+        if (!program) waiting_program(mib, behind);
         if (!until(&shared->waits, 1, 60)) good = false;
         usleep(200000);
         const long held = before - available_mib();

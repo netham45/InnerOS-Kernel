@@ -432,7 +432,7 @@ def killed_waiting():
                 time.sleep(0.02)
             contexts.append(round(time.monotonic() - start, 2) if gone < held else 'never')
         seen.append(line.strip())
-    passed = seen[-1:] == ['exit 0'] and len(contexts) == 2 and all(s != 'never' and s <= 1 for s in contexts)
+    passed = seen[-1:] == ['exit 0'] and len(contexts) == 3 and all(s != 'never' and s <= 1 for s in contexts)
     if not passed:
         drive.look_inside(60)                               # what still holds it is in lldb.log
     return passed, f'the context was gone after {contexts} s; ' + ' '.join(s for s in seen if '"kill"' not in s)
