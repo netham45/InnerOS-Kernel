@@ -27,7 +27,7 @@ base, common = th.base, th.common
 
 FIXTURE = '/mnt/fixtures/swap_integrity-linux'
 SECS = int(os.environ.get('SI_SECS', '600'))
-BAD_KERNEL = re.compile(r'(?i)(Out of memory|oom-kill|\bOops\b|BUG:|WARNING: CPU|Kernel panic|Killed process|rcu.*stall|soft lockup|hung task)')
+BAD_KERNEL = re.compile(r'(?i)(Out of memory|oom-kill|\bOops\b|BUG:|WARNING: CPU|Kernel panic|Killed process|rcu.*stall|soft lockup|hung task|blk hosterr|(Read|Write)-error on swap)')
 
 
 class Swap(th.Thrash):

@@ -2,8 +2,9 @@
 """How fast programs are swapped out, and that no page stays mapped after it was given away, in the LKL VM with the real guest kernel, core and page tables of the host kernel.
 
 `fixtures/swapout_probe.c`:
-  so-speed  one program's memory goes to swap from 1 and from 4 threads while other threads keep all CPUs but two in the program: MiB/s, the median of three passes, and the longest wait of a thread that touches fresh pages.
-            The swap disk is memory of the FreeBSD VM, so the time is the unmapping's, not a disk's.
+  so-speed  one program's memory goes to swap from 1 and from 4 threads while other threads keep all CPUs but two in the program: MiB/s, the median of four passes, and the longest wait of a thread that touches fresh pages.
+            The swap disk is memory of the FreeBSD VM, so the time is the unmapping's, not a disk's.  It holds two passes: the third and fourth reuse the slots of the first two, as a game's
+            next levels do.  No pass may take more than twice as long as the first.
   so-stale  threads count in every page while the same pages are swapped out and moved, and a second program takes each freed page at once: no count may be lost, no page of the other
             program may change.
 
@@ -26,7 +27,9 @@ base, common = si.base, si.common
 FLOOR = int(os.environ.get('SWAPOUT_MIN_MIB_S', '0'))
 SECS = int(os.environ.get('SWAPOUT_STALE_SECS', '30'))
 SWAP = '/dev/vdd'
-PASSES = 3
+MIB = 512
+PASSES = 4
+si.th.SWAP_MIB = 2 * MIB
 
 
 class Swapout(si.Swap):
@@ -35,9 +38,16 @@ class Swapout(si.Swap):
     def __init__(self):
         super().__init__()
         common.Qualification.__init__(self, 'swapout')
+        self.bad = {}
+
+    def logs(self, step):
+        """The kernel's log is a ring and a run writes more than it holds: complaints are collected at every look."""
+        text = super().logs(step)
+        self.bad.update(dict.fromkeys(line for line in text.splitlines() if si.BAD_KERNEL.search(line)))
+        return text
 
     def boot_fixture_init(self):
-        self.run('swapout-memory-disk', f'mkdir -p {self.work}/mem && mount -t tmpfs -o size=1000m tmpfs {self.work}/mem', 60)
+        self.run('swapout-memory-disk', f'mkdir -p {self.work}/mem && mount -t tmpfs -o size={si.th.SWAP_MIB + 16}m tmpfs {self.work}/mem', 60)
         super().boot_fixture_init()
 
     def probe(self, label, *argv, seconds=300):
@@ -48,8 +58,8 @@ class Swapout(si.Swap):
 
 
 def clean_log(q, step):
-    bad = [line for line in q.logs(step).splitlines() if si.BAD_KERNEL.search(line)]
-    q.check(step + '-clean', not bad, bad[:12])
+    q.logs(step)
+    q.check(step + '-clean', not q.bad, list(q.bad)[:12])
 
 
 def suite(q):
@@ -57,11 +67,12 @@ def suite(q):
         for threads in (1, 4):
             got = []
             for n in range(PASSES):
-                row, out = q.probe(f'speed-t{threads}-{n}', 'speed', SWAP, '512', str(threads), str(max(q.args.ncpus - 2, 1)), seconds=300)
+                row, out = q.probe(f'speed-t{threads}-{n}', 'speed', SWAP, str(MIB), str(threads), str(max(q.args.ncpus - 2, 1)), seconds=300)
                 res = [r for r in out if r.get('event') == 'result']
                 q.emit(dict(kind='swapout-speed', threads=threads, status=row.get('status'), result=res[-1] if res else None))
                 got += [r['mib_per_s'] for r in res[-1:] if row.get('status') == 0]
             q.check(f'so-speed-t{threads}', len(got) == PASSES and sorted(got)[PASSES // 2] >= FLOOR, dict(mib_per_s=got, floor=FLOOR))
+            q.check(f'so-speed-t{threads}-every-pass', 2 * min(got) >= got[0], dict(mib_per_s=got))
         clean_log(q, 'so-speed-log')
     q.gate('so-speed', speed)
 
