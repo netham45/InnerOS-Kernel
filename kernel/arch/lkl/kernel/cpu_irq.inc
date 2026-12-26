@@ -587,8 +587,6 @@ void lkl_cpu_poll_irqs(void)
 }
 #endif
 
-#define LKL_CPU_COURTESY_TSC 500000ULL		/* ~300 us of lease hold */
-
 #ifndef CONFIG_LKL_SMP
 /*
  * Lease courtesy (patch 0322, extended to every task in process context in v16.2).  The CPU lease is work-conserving: while
@@ -604,6 +602,8 @@ void lkl_cpu_poll_irqs(void)
  * outermost acquisition, so a syscall that merely entered is never parked early.  The sleep is bounded and only paid while a
  * waiter exists.
  */
+#define LKL_CPU_COURTESY_TSC 500000ULL		/* ~300 us of lease hold */
+
 bool lkl_cpu_courtesy_due(void)
 {
 	unsigned int waiters;
@@ -646,8 +646,11 @@ void lkl_cpu_courtesy_sleep(void)
  * Lease courtesy with several CPUs.  A thread that comes from its program into Linux, or that a wakeup only posted, is on no runqueue: it stands in line for any CPU,
  * whatever its priority, and gets one that has nothing else to run.  Loads of a game (its threads reclaim, kswapd and the workers write out) had something to run on every
  * CPU for tens of ms, with up to 24 threads in line, the sound's among them.  At a cond_resched() (see above for what that guarantees) a task that has had its CPU for
- * LKL_CPU_COURTESY_TSC therefore steps aside while threads are in line for which no other CPU is being cleared; what else is queued on its CPU does the same in its turn.
+ * LKL_CPU_COURTESY_NS therefore steps aside while threads are in line for which no other CPU is being cleared; what else is queued on its CPU does the same in its turn.
+ * They are all queued again as soon as one from the line has the CPU, and next when it is done.
  */
+#define LKL_CPU_COURTESY_NS NSEC_PER_MSEC
+
 bool lkl_cpu_courtesy_due(void)
 {
 	struct lkl_cpu *cpu;
@@ -658,26 +661,33 @@ bool lkl_cpu_courtesy_due(void)
 	if (!task_is_running(current) || preempt_count() || irqs_disabled() || is_idle_task(current) || rt_or_dl_task(current) ||
 	    (current->flags & (PF_EXITING | PF_IDLE)) || lkl_cpu_is_idle_host(current))
 		return false;
+	/* on no runqueue, and something is queued here: it is put on the queue first (__cond_resched) */
+	if (READ_ONCE(current->thread.ext_user_parked) && lkl_sched_needs_pass())
+		return false;
 	nr = lkl_cpu_self();
 	if (nr < 0)
 		return false;
 	cpu = &lkl_cpus[nr];
-	return cpu->count == 1 && lkl_cpu_acct_tsc() - cpu->acct_start >= LKL_CPU_COURTESY_TSC &&
+	return cpu->count == 1 && lkl_tsc_cycles_to_ns(lkl_cpu_acct_tsc() - cpu->acct_start) >= LKL_CPU_COURTESY_NS &&
 		lkl_cpu_any_sleepers() + READ_ONCE(cpu->target_sleepers) > hweight_long(READ_ONCE(cpu_courtesy) & ~BIT(nr));
 }
 
 void lkl_cpu_courtesy_sleep(void)
 {
-	unsigned long cpu = BIT(lkl_cpu_self());
+	ktime_t nobody_came = us_to_ktime(200);
+	int nr = lkl_cpu_self();
+	DEFINE_WAIT(wait);
 
 	/* on no runqueue itself: it goes to the end of the line at once */
-	if (READ_ONCE(current->thread.ext_user_parked) && !lkl_sched_needs_pass()) {
+	if (READ_ONCE(current->thread.ext_user_parked)) {
 		lkl_cpu_yield_detached(current);
 		return;
 	}
-	__atomic_fetch_or(&cpu_courtesy, cpu, __ATOMIC_RELAXED);
-	usleep_range(100, 150);
-	__atomic_fetch_and(&cpu_courtesy, ~cpu, __ATOMIC_RELAXED);
+	/* This CPU goes to nobody before the task sleeps. */
+	prepare_to_wait(&lkl_cpus[nr].courtesy_wait, &wait, TASK_UNINTERRUPTIBLE);
+	__atomic_fetch_or(&cpu_courtesy, BIT(nr), __ATOMIC_RELAXED);
+	schedule_hrtimeout(&nobody_came, HRTIMER_MODE_REL);
+	finish_wait(&lkl_cpus[nr].courtesy_wait, &wait);
 }
 #endif
 
@@ -1228,6 +1238,7 @@ int lkl_cpu_init(void)
 		return -EINVAL;
 	for (nr = 0; nr < NR_CPUS; nr++)
 		lkl_cpus[nr].id = nr;
+		init_waitqueue_head(&lkl_cpus[nr].courtesy_wait);
 	cpu_lock = lkl_ops->mutex_alloc(LKL_MUTEX_NOUNWIND);
 	cpu_sem = lkl_ops->sem_alloc(0);
 	cpu_advisory_sem = lkl_ops->sem_alloc(0);

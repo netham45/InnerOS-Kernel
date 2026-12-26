@@ -245,8 +245,6 @@ static void lkl_cpu_commit_hold(struct lkl_cpu *cpu, lkl_thread_t self,
 		lkl_cpu_stats(cpu)->profile.slots[cpu->profile_index].acquisitions++;
 #endif
 		lkl_cpu_acct_hold_begin(cpu, woken ? 0 : 1);
-		if (unlikely(READ_ONCE(cpu_courtesy) & BIT(cpu->id)))
-			__atomic_fetch_and(&cpu_courtesy, ~BIT(cpu->id), __ATOMIC_RELAXED);
 	}
 	if (woken)
 		cpu->handoff_barges = 0;
@@ -847,6 +845,17 @@ static int lkl_cpu_retry_parked(struct task_struct *p)
 #endif
 }
 
+/* A thread from the line has the CPU: those who stepped aside for it are queued behind it. */
+static void lkl_cpu_courtesy_wake(void)
+{
+	struct lkl_cpu *cpu = lkl_cpu_this();
+
+	if (likely(!(READ_ONCE(cpu_courtesy) & BIT(cpu->id))))
+		return;
+	__atomic_fetch_and(&cpu_courtesy, ~BIT(cpu->id), __ATOMIC_RELAXED);
+	wake_up_all(&cpu->courtesy_wait);
+}
+
 static __always_inline int lkl_cpu_get_as(unsigned long caller, bool need_task)
 {
 	struct task_struct *task = NULL, *control = NULL;
@@ -872,6 +881,7 @@ static __always_inline int lkl_cpu_get_as(unsigned long caller, bool need_task)
 		while (!control && READ_ONCE(task->thread.ext_user_parked)) {
 			if (lkl_thread_enter_detached(task)) {
 				lkl_cpu_note_owner(lkl_cpu_this(), task);
+				lkl_cpu_courtesy_wake();
 				return ret;
 			}
 			ret = lkl_cpu_retry_parked(task);
@@ -881,6 +891,7 @@ static __always_inline int lkl_cpu_get_as(unsigned long caller, bool need_task)
 			}
 		}
 		switch_to_host_task(task);
+		lkl_cpu_courtesy_wake();
 		if (control)
 			lkl_host_control_acct_enter();
 	} else if (ret <= 0 && control)
