@@ -1747,7 +1747,9 @@ static int migrate_pages_batch(struct list_head *from,
 			is_thp = is_large && folio_test_pmd_mappable(folio);
 			nr_pages = folio_nr_pages(folio);
 
-			cond_resched();
+			/* LKL: not while programs wait for folios of the batch: it would be for as long as all other programs compute */
+			if (list_empty(&unmap_folios))
+				cond_resched();
 
 			/*
 			 * The rare folio on the deferred split list should
@@ -1904,8 +1906,6 @@ move:
 		list_for_each_entry_safe(folio, folio2, &unmap_folios, lru) {
 			is_thp = folio_test_large(folio) && folio_test_pmd_mappable(folio);
 			nr_pages = folio_nr_pages(folio);
-
-			cond_resched();
 
 			rc = migrate_folio_move(put_new_folio, private,
 						folio, dst, mode,

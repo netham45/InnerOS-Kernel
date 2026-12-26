@@ -80,6 +80,13 @@ def main():
     vmscan, n = re.subn(part, lambda _: ours[0], (src / 'mm/vmscan.c').read_text(), flags=re.S)
     assert n == 1, part
     put(src / 'mm/vmscan.c', vmscan)
+    # how it moves them
+    part = r'\nstatic int migrate_pages_batch\(.*?\n}\n'
+    ours = re.findall(part, (ROOT / 'kernel/mm/migrate.c').read_text(), re.S)
+    assert len(ours) == 1, part
+    migrate, n = re.subn(part, lambda _: ours[0], (src / 'mm/migrate.c').read_text(), flags=re.S)
+    assert n == 1, part
+    put(src / 'mm/migrate.c', migrate)
     ours = re.search(r'\n/\*\n \* LKL: alloc_contig_range for one movable pageblock.*?\n}\n', (ROOT / 'kernel/mm/page_alloc.c').read_text(), re.S).group(0)
     after = 'EXPORT_SYMBOL(alloc_contig_range_noprof);\n'
     assert text.count(after) == 1

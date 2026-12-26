@@ -113,6 +113,47 @@ static void chain_put(unsigned long *chain)
 			virtio_gpu_contig_put(chain[i], SCREEN);
 }
 
+/*
+ * Programs that compute, and one that must react at once: at every tick it looks for a page that is locked because it is being moved, and waits for it as a page fault does.
+ * There is one CPU: whoever is seen moving pages has lost it.
+ */
+static struct {
+	bool stop;
+	atomic_t running;
+	unsigned long waits;
+	u64 worst;
+} beside;
+
+static int computes(void *arg)
+{
+	while (!READ_ONCE(beside.stop))
+		cond_resched();
+	atomic_dec(&beside.running);
+	return 0;
+}
+
+static int reacts(void *arg)
+{
+	unsigned long pfn;
+	u64 t;
+
+	sched_set_fifo(current);
+	while (!READ_ONCE(beside.stop)) {
+		for (pfn = mz->zone_start_pfn; pfn < zone_end_pfn(mz) && !PageLocked(pfn_to_page(pfn)); pfn++)
+			;
+		t = ktime_get_ns();
+		schedule_timeout_uninterruptible(1);
+		if (pfn == zone_end_pfn(mz) || !PageLocked(pfn_to_page(pfn)))
+			continue;
+		while (PageLocked(pfn_to_page(pfn)))
+			schedule_timeout_uninterruptible(1);
+		beside.waits++;
+		beside.worst = max(beside.worst, ktime_get_ns() - t);
+	}
+	atomic_dec(&beside.running);
+	return 0;
+}
+
 /* As after VGTT_CONTIG_LINGER: the ready pieces are Linux's again. */
 static void expire(void)
 {
@@ -455,6 +496,30 @@ static int __init contig_test(void)
 			__free_pages(page, 9);
 		}
 	}
+
+	/* 6b. while places are emptied and other programs compute: no program waits for a page that is being moved until the mover has its next turn */
+	cache_fill(24 << 8);
+	cache_churn(cache_pages / 2);
+	atomic_set(&beside.running, 5);
+	for (i = 0; i < 4; i++)
+		CHECK(!IS_ERR(kthread_run(computes, NULL, "computes")), "thread");
+	CHECK(!IS_ERR(kthread_run(reacts, NULL, "reacts")), "thread");
+	for (r = got = 0; r < 256; r++) {
+		struct page *two[VGTT_VACATE_BLOCKS];
+
+		if (virtio_gpu_vacate(ZONE_MOVABLE, VGTT_VACATE_ANY, two) == VGTT_VACATED) {
+			got++;
+			for (i = 0; i < VGTT_VACATE_BLOCKS; i++)
+				__free_pages(two[i], 9);
+			cache_churn(4 * SLOT);
+		}
+	}
+	WRITE_ONCE(beside.stop, true);
+	while (atomic_read(&beside.running))
+		msleep(10);
+	pr_emerg("beside four programs that compute: %lu places emptied; a page being moved was waited for %lu times, %llu ms the longest\n",
+		 got, beside.waits, beside.worst / NSEC_PER_MSEC);
+	CHECK(got >= 32 && beside.worst < 15 * NSEC_PER_MSEC, "%lu places, %llu ms", got, beside.worst / NSEC_PER_MSEC);
 
 	/* 7. page cache in use stays in memory when its place is emptied */
 	shmem_truncate_range(file_inode(cache), 0, (loff_t)cache_pages / 2 * PAGE_SIZE - 1);

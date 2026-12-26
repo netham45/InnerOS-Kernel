@@ -951,7 +951,7 @@ static bool lkl_small_one(struct folio *folio, struct vm_area_struct *vma, unsig
 #endif
 }
 
-/* The folio is locked, and no program has used it since the last look. */
+/* The folio is locked, and no program has used it since the last look.  One whose programs cannot be looked at just now stays too. */
 static bool lkl_folio_stays(struct folio *folio)
 {
 	struct lkl_small_use use = { .lately = folio_looked_within(folio, HZ) };
@@ -964,7 +964,7 @@ static bool lkl_folio_stays(struct folio *folio)
 
 	if (folio_mapped(folio) && folio_raw_mapping(folio))
 		rmap_walk(folio, &rwc);
-	return use.stays;
+	return use.stays || rwc.contended;
 }
 
 static enum folio_references folio_check_references(struct folio *folio,
@@ -1184,9 +1184,10 @@ retry:
 		unsigned int nr_pages;
 		int removed = 0;
 
-		cond_resched();
+		if (!nr_unmapped)
+			cond_resched();
 
-		/* no more than a batch waits locked: a program may want one of them back */
+		/* no more than a batch waits locked, and never for the CPU: a program may want one of them back */
 		write_unmapped = nr_unmapped && (write_unmapped || nr_unmapped >= SWAP_CLUSTER_MAX || list_empty(folio_list));
 		if (write_unmapped) {
 			folio = lru_to_folio(&unmapped_folios);
