@@ -21,8 +21,6 @@
  * read from a fence behind every submission. As there, work is on that queue only once its semaphores are signalled: until then the Vulkan
  * runtime keeps it, and no other program waits for it. Simpler than the console: lavapipe's own pages of a freed allocation go at once, only its
  * bytes stay counted here; the GPU's progress is lavapipe's; a queue is never lost.
- * The console's GPU draws without the CPUs. Here lavapipe's threads draw, one per CPU of the VM, and the guest's CPUs stood still for up to 75 ms
- * behind them: they get the CPU time that nobody else wants. The guest never has all CPUs of the VM, so some is always left.
  * PS5WL_VULKAN_LIBRARY names this file, so that gpud finds ps5wl_radv_reap_retired (it links the loader for the rest).
  * Its test is tests/pool_layer_host.py.
  *
@@ -46,27 +44,9 @@
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
-#ifdef __FreeBSD__
-#include <dlfcn.h>
-#include <pthread_np.h>
-#include <sys/types.h>
-#include <sys/rtprio.h>
-#endif
 
 #define LAYER_NAME "VK_LAYER_TESTBED_pool"
 #define EXPORT __attribute__((visibility("default")))
-
-#ifdef __FreeBSD__
-/* In place of the C library's (this library is preloaded): a drawing thread gives itself its name when it starts. */
-EXPORT void pthread_set_name_np(pthread_t thread, const char *name)
-{
-    void (*next)(pthread_t, const char *) = (void (*)(pthread_t, const char *))dlsym(RTLD_NEXT, "pthread_set_name_np");
-    if (next)
-        next(thread, name);
-    if (thread == pthread_self() && !strncmp(name, "llvmpipe-", 9) && rtprio_thread(RTP_SET, 0, &(struct rtprio){ .type = RTP_PRIO_IDLE }))
-        perror("tb_pool_layer: a drawing thread keeps its priority");
-}
-#endif
 
 struct inst { void *key; VkInstance handle; PFN_vkGetInstanceProcAddr gipa; PFN_vkDestroyInstance destroy; };
 struct dev {
