@@ -641,60 +641,12 @@ void lkl_cpu_courtesy_sleep(void)
 	finish_wait(&lkl_courtesy_wait, &wait);
 }
 
-#else
-/*
- * Lease courtesy with several CPUs.  A thread that comes from its program into Linux, or that a wakeup only posted, is on no runqueue: it stands in line for any CPU,
- * whatever its priority, and gets one that has nothing else to run.  Loads of a game (its threads reclaim, kswapd and the workers write out) had something to run on every
- * CPU for tens of ms, with up to 34 threads in line, the sound's among them.  At a cond_resched() (see above for what that guarantees) a task that has had its CPU for
- * LKL_CPU_COURTESY_NS therefore steps aside while threads are in line; what else is queued on its CPU does the same at once.  They are queued again when nobody is in line
- * any more, and after as long as they had at the latest; each then has a turn of its own, or it would step aside again right away and never get on.  A program's thread
- * that is in Linux for so long is put on the runqueue for it: only short calls are in line.
- */
-#define LKL_CPU_COURTESY_NS NSEC_PER_MSEC
-
-bool lkl_cpu_courtesy_due(void)
-{
-	struct lkl_cpu *cpu;
-	u64 since;
-	int nr;
-
-	if (likely(!lkl_cpu_waiters()))
-		return false;
-	if (!task_is_running(current) || preempt_count() || irqs_disabled() || is_idle_task(current) || rt_or_dl_task(current) ||
-	    (current->flags & (PF_EXITING | PF_IDLE)) || lkl_cpu_is_idle_host(current))
-		return false;
-	nr = lkl_cpu_self();
-	if (nr < 0)
-		return false;
-	cpu = &lkl_cpus[nr];
-	since = max(cpu->acct_start, current->thread.courtesy_turn);
-	return cpu->count == 1 && lkl_tsc_cycles_to_ns(lkl_cpu_acct_tsc() - since) >= LKL_CPU_COURTESY_NS &&
-		(lkl_cpu_any_sleepers() || READ_ONCE(cpu->target_sleepers));
-}
-
-void lkl_cpu_courtesy_sleep(void)
-{
-	ktime_t at_the_latest = LKL_CPU_COURTESY_NS;
-	struct lkl_cpu *cpu;
-	DEFINE_WAIT(wait);
-
-	if (READ_ONCE(current->thread.ext_user_parked))
-		lkl_thread_attach(LKL_HOST_BIND_KERNEL_WORK);
-	/* This CPU goes to nobody before the task sleeps. */
-	cpu = lkl_cpu_this();
-	prepare_to_wait(&cpu->courtesy_wait, &wait, TASK_UNINTERRUPTIBLE);
-	WRITE_ONCE(cpu->courtesy, true);
-	schedule_hrtimeout(&at_the_latest, HRTIMER_MODE_REL);
-	finish_wait(&cpu->courtesy_wait, &wait);
-	current->thread.courtesy_turn = lkl_cpu_acct_tsc();
-}
-#endif
-
 void lkl_cpu_courtesy_done(u64 slept_tsc, unsigned int waiters)
 {
 	lkl_cpu_acct_ph_add_aux(LKL_CPU_ACCT_PH_KTHREAD_COURTESY, slept_tsc, 0,
 				waiters);
 }
+#endif
 
 #ifdef CONFIG_LKL_SMP
 static unsigned int lkl_cpu_irq_owner_kind(struct lkl_cpu *cpu)
@@ -1167,7 +1119,6 @@ void lkl_cpu_idle_release(int nr)
 
 	if (!lkl_cpu_stopping()) {
 		lkl_cpu_drain(cpu);
-		lkl_cpu_courtesy_wake(cpu);
 		if (!irqs_disabled() && !in_interrupt())
 			lkl_cpu_flush_idle_wakes(nr);
 		if (need_resched() || lkl_sched_needs_pass())
@@ -1236,10 +1187,8 @@ int lkl_cpu_init(void)
 	/* The native TD representation must leave the flag bit available. */
 	if (lkl_ops->thread_self() & LKL_OWNER_SLOW)
 		return -EINVAL;
-	for (nr = 0; nr < NR_CPUS; nr++) {
+	for (nr = 0; nr < NR_CPUS; nr++)
 		lkl_cpus[nr].id = nr;
-		init_waitqueue_head(&lkl_cpus[nr].courtesy_wait);
-	}
 	cpu_lock = lkl_ops->mutex_alloc(LKL_MUTEX_NOUNWIND);
 	cpu_sem = lkl_ops->sem_alloc(0);
 	cpu_advisory_sem = lkl_ops->sem_alloc(0);

@@ -1302,15 +1302,6 @@ static void lkl_cpu_release(struct lkl_cpu *cpu, struct task_struct *detached, b
 		lkl_ops->sleep_pri(7);
 }
 
-/* The caller has the CPU.  Nobody is in line any more: those who stepped aside here are queued again. */
-static void lkl_cpu_courtesy_wake(struct lkl_cpu *cpu)
-{
-	if (likely(!cpu->courtesy) || lkl_cpu_any_sleepers() || READ_ONCE(cpu->target_sleepers))
-		return;
-	cpu->courtesy = false;
-	wake_up_all(&cpu->courtesy_wait);
-}
-
 static void lkl_cpu_put_internal(bool release_control, unsigned int reason)
 {
 	lkl_thread_t self = lkl_ops->thread_self();
@@ -1335,7 +1326,6 @@ static void lkl_cpu_put_internal(bool release_control, unsigned int reason)
 		local_irq_save(flags);
 		rcu_note_context_switch(false);
 		local_irq_restore(flags);
-		lkl_cpu_courtesy_wake(cpu);
 		lkl_thread_charge_detached(detached);
 		if (atomic64_read(&detached->thread.pending_user_ns) +
 		    atomic64_read(&detached->thread.pending_kernel_ns) >= NSEC_PER_MSEC)

@@ -18,7 +18,6 @@
 #include <linux/hrtimer.h>
 #include <linux/wait.h>
 #include <linux/init.h>
-#include <linux/sched/rt.h>
 #include <linux/sched/topology.h>
 #include <linux/sched/task.h>
 #ifdef CONFIG_LKL_SMP
@@ -103,9 +102,6 @@ struct lkl_cpu {
 	unsigned int acct_hint;
 	/* Return addresses of the lkl_cpu_get() that began the current hold. */
 	unsigned long acct_pc, acct_caller_pc;
-	/* Tasks that stepped aside here for the threads in line (lkl_cpu_courtesy_sleep). */
-	bool courtesy;
-	wait_queue_head_t courtesy_wait;
 #if defined(PS5_HOTPATH) && PS5_HOTPATH
 	u64 hold_start_ns;
 	unsigned int profile_index;
