@@ -31,7 +31,8 @@
  * /system_tmp/pulse for sound; PS5WL_GPU_DIR, PS5WL_SND_DIR and PS5WL_WL_DIR
  * override them separately. PS5WL_SOCK_DIR keeps the old shared-directory
  * contract for embedded host fixtures, with PS5WL_{GPU,SND,WL}_NAME overrides.
- * PS5WL_SCANOUT_W/H default to 1920x1080.
+ * PS5WL_SCANOUT_W/H: the display's size, from the compositor (3840x2160, the largest a PS5 has, without it). The guest sets aside its areas for
+ * screen buffers by it at boot: a larger buffer is never in one piece, and every frame in it is composited.
  * PS5WL_CPUS=game (default) or all selects the fixed PS5 CPU set at BOOT.
  * Optional session keys: boot.lease_watchdog_ms (default 0/off); net.merge_loopback=1 lets the guest's connections to 127.0.0.1 and ::1
  * that nothing in the guest listens for reach the PS5's own (default 0: the two loopbacks are separate).
@@ -1102,8 +1103,8 @@ int ps5wl_session_boot_core(unsigned donated_mib)
      * gpud has initialized Zink over PS5 RADV. Venus remains available. */
     if (ps5wl_session_virgl_enabled())
         boot_args.gpu_flags |= LKL_BOOT_GPU_F_VIRGL;
-    boot_args.gpu_scanout_w = env_uint("PS5WL_SCANOUT_W", 1920);
-    boot_args.gpu_scanout_h = env_uint("PS5WL_SCANOUT_H", 1080);
+    boot_args.gpu_scanout_w = env_uint("PS5WL_SCANOUT_W", 3840);
+    boot_args.gpu_scanout_h = env_uint("PS5WL_SCANOUT_H", 2160);
     boot_args.gpu_scanout_hz = 60;
     boot_args.gpu_wl_dirfd = wl_dir;
     if ((e = copy_name(boot_args.gpu_wl_name, sizeof(boot_args.gpu_wl_name), wl_name)) != 0)

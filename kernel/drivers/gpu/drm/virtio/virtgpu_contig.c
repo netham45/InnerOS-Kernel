@@ -12,9 +12,10 @@
  * X11 program, which the display never shows: buffers that are not marked for scanout get none while a program's marked ones have some.
  *
  * Emptying a piece means copying up to 32 MiB elsewhere, and waiting for pages under I/O.  A worker does it, the cheapest first: the first buffer of a swapchain makes it empty a
- * whole swapchain's pieces, so the next buffers find theirs ready.  The buffers of a swapchain together wait VGTT_CONTIG_WAIT at most, then they are made of ordinary GPU
- * blocks, which the host composites.  Pieces nobody took and pieces given back stay ready for VGTT_CONTIG_LINGER (a compositor that takes a mode change back wants them again)
- * and then return to Linux.
+ * whole swapchain's pieces, so the next buffers find theirs ready.  The buffers of a program's swapchain together wait VGTT_CONTIG_WAIT at most, then they are made of
+ * ordinary GPU blocks, which the host composites.  A buffer of the compositor waits on its own and longer (VGTT_CONTIG_SCREEN_WAIT), whoever asked before it: areas that did
+ * not empty, because of a page under I/O, are tried again.  Pieces nobody took and pieces given back stay ready for VGTT_CONTIG_LINGER (a compositor that takes a mode change
+ * back wants them again) and then return to Linux.
  *
  * A game that has its own screen buffers and finds no other memory gets the areas nobody uses, as 2 MiB blocks (virtio_gpu_contig_lend).
  */
@@ -60,7 +61,7 @@ static struct {
 	unsigned int todo;		/* pieces the worker still has to empty */
 	unsigned int asked;		/* counts the requests: the worker looks at every area again for a new one */
 	bool filling;			/* the worker is at it */
-	unsigned long since;		/* the first request of what it is at: the whole swapchain waits VGTT_CONTIG_WAIT from here */
+	unsigned long since;		/* the first request of what it is at: a program's whole swapchain waits VGTT_CONTIG_WAIT from here */
 	unsigned long expires;		/* the ready pieces go back to Linux then */
 	unsigned long full_since;	/* programs have all they may and ask for more: one wait of VGTT_CONTIG_WAIT for all such buffers within a second */
 	wait_queue_head_t wait;
@@ -317,19 +318,28 @@ static void contig_expire_work(struct work_struct *work)
 		contig_drop(0);
 }
 
-/*
- * The first page of @npages (a multiple of 2 MiB) in one piece for @user, 2 MiB aligned and not cleared, or 0 when none can be had soon: the areas are in use, or
- * their pages take too long to move.
- */
-unsigned long virtio_gpu_contig_get(enum vgtt_screen user, unsigned long npages)
+/* A piece may still come for the compositor: an area is not in use, or a swapchain before its last two is on its way back. */
+static bool contig_may_come(void)
+{
+	bool may;
+	int i;
+
+	spin_lock(&contig.lock);
+	may = contig.used[VGTT_SCREEN_COMPOSITOR] >= 2 * VGTT_CONTIG_CHAIN;
+	for (i = 0; i < VGTT_CONTIG_PIECES && !may; i++)
+		may = !contig.piece[i].page || !contig.piece[i].user;
+	spin_unlock(&contig.lock);
+	return may;
+}
+
+/* A piece for @user: a ready one, or one the worker empties now, each area tried once.  The compositor waits for that until @deadline. */
+static struct page *contig_ask(enum vgtt_screen user, unsigned long npages, unsigned long deadline)
 {
 	struct page *page;
 	unsigned int room;
 	long left;
 	bool beside;
 
-	if (!areas[0] || !user || (!VGTT_CONTIG_PROGRAMS && user != VGTT_SCREEN_COMPOSITOR))
-		return 0;
 	spin_lock(&contig.lock);
 	beside = user == VGTT_SCREEN_SHARED && contig.used[VGTT_SCREEN_PROGRAM];
 	room = contig_room(user);
@@ -344,12 +354,12 @@ unsigned long virtio_gpu_contig_get(enum vgtt_screen user, unsigned long npages)
 	}
 	if (!room && time_after(jiffies, contig.full_since + HZ))
 		contig.full_since = jiffies;
-	left = (long)((room ? contig.since : contig.full_since) + VGTT_CONTIG_WAIT - jiffies);
+	if (user != VGTT_SCREEN_COMPOSITOR)
+		deadline = (room ? contig.since : contig.full_since) + VGTT_CONTIG_WAIT;
+	left = (long)(deadline - jiffies);
 	spin_unlock(&contig.lock);
-	if (page)
-		return page_to_pfn(page);
-	if (beside)
-		return 0;
+	if (page || beside)
+		return page;
 	if (room) {
 		contig_drop(npages);
 		queue_work(system_unbound_wq, &contig.fill);
@@ -357,6 +367,28 @@ unsigned long virtio_gpu_contig_get(enum vgtt_screen user, unsigned long npages)
 	wait_event_killable_timeout(contig.wait, (page = contig_take(user, npages)) || contig_over(user), max(left, 0L));
 	if (!page)
 		page = contig_take(user, npages);	/* the worker's last piece may have come after the look and before it was seen to end */
+	return page;
+}
+
+/*
+ * The first page of @npages (a multiple of 2 MiB) in one piece for @user, 2 MiB aligned and not cleared, or 0 when none can be had soon: the areas are in use or too
+ * small, or their pages take too long to move.
+ */
+unsigned long virtio_gpu_contig_get(enum vgtt_screen user, unsigned long npages)
+{
+	const unsigned long deadline = jiffies + VGTT_CONTIG_SCREEN_WAIT;
+	struct page *page;
+
+	if (!areas[0] || !user || (!VGTT_CONTIG_PROGRAMS && user != VGTT_SCREEN_COMPOSITOR) || npages > cma_get_size(areas[0]) >> PAGE_SHIFT)
+		return 0;
+	page = contig_ask(user, npages, deadline);
+	while (!page && user == VGTT_SCREEN_COMPOSITOR && time_before(jiffies, deadline) && contig_may_come()) {
+		/* no area emptied: again in a moment, or as soon as a piece is given back */
+		if (wait_event_killable_timeout(contig.wait, (page = contig_take(user, npages)), max(HZ / 100, 1)) < 0)
+			break;
+		if (!page)
+			page = contig_ask(user, npages, deadline);
+	}
 	return page ? page_to_pfn(page) : 0;
 }
 

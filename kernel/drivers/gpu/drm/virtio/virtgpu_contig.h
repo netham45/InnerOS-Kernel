@@ -22,7 +22,8 @@ enum vgtt_screen {
 #define VGTT_CONTIG_CHAIN	3			/* the buffers of a compositor's swapchain */
 #define VGTT_CONTIG_PROGRAMS	5			/* pieces all programs together may have: the swapchain of the one in fullscreen, five images under Xwayland.  0: none */
 #define VGTT_CONTIG_PIECES	(2 * VGTT_CONTIG_CHAIN + VGTT_CONTIG_PROGRAMS)	/* the compositor's old and new swapchain at a change of mode, and the programs' */
-#define VGTT_CONTIG_WAIT	msecs_to_jiffies(50)	/* longest a swapchain waits for its pieces */
+#define VGTT_CONTIG_WAIT	msecs_to_jiffies(50)	/* longest a program's swapchain waits for its pieces */
+#define VGTT_CONTIG_SCREEN_WAIT	HZ			/* longest a buffer of the compositor does: it keeps the buffer for the session, and one in pieces is never shown without a copy */
 #define VGTT_CONTIG_LINGER	(30 * HZ)		/* unused pieces stay ready this long: KWin takes an unconfirmed mode back after 15 s */
 
 /* The size of a buffer the display can show: 4 bytes a pixel, in the host's 64 KiB tiles of 128x128 pixels, in 2 MiB units. */

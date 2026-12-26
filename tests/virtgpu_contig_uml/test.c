@@ -154,6 +154,35 @@ static int reacts(void *arg)
 	return 0;
 }
 
+/* One page held in every area that is not in use, as while it is under I/O: the area does not empty.  How many areas. */
+static unsigned long held[VGTT_CONTIG_PIECES];
+
+static unsigned long hold_pages(void)
+{
+	unsigned long i, n = 0;
+
+	for (i = 0; i < VGTT_CONTIG_PIECES; i++) {
+		unsigned long pfn = area_pfn + i * SCREEN + SCREEN / 2;
+
+		if (!alloc_contig_range(pfn, pfn + 1, MIGRATE_CMA, GFP_KERNEL)) {
+			held[i] = pfn;
+			n++;
+		}
+	}
+	return n;
+}
+
+static void let_go(struct work_struct *work)
+{
+	int i;
+
+	for (i = 0; i < VGTT_CONTIG_PIECES; i++)
+		if (held[i])
+			free_contig_range(held[i], 1);
+	memset(held, 0, sizeof(held));
+}
+static DECLARE_DELAYED_WORK(let_go_work, let_go);
+
 /* As after VGTT_CONTIG_LINGER: the ready pieces are Linux's again. */
 static void expire(void)
 {
@@ -280,7 +309,7 @@ static int __init contig_test(void)
 {
 	DECLARE_COMPLETION_ONSTACK(file_cache_done);
 	unsigned long chain[VGTT_CONTIG_CHAIN], next[VGTT_CONTIG_CHAIN], program[VGTT_CONTIG_PROGRAMS + 1], extra, before, i, r, got, asked, stray = 0;
-	struct page *gpu[64], **held;
+	struct page *gpu[64];
 	struct folio **pins;
 	u64 worst = 0, t0;
 	long npins = 0;
@@ -297,8 +326,7 @@ static int __init contig_test(void)
 	before = zone_page_state(mz, NR_FREE_PAGES);
 	cache = shmem_file_setup("contig-test", 1LL << 32, VM_NORESERVE);
 	pins = vmalloc(array_size(PINS, sizeof(*pins)));
-	held = vzalloc(array_size(VGTT_CONTIG_PIECES, sizeof(*held)));
-	CHECK(!IS_ERR(cache) && pins && held, "setup");
+	CHECK(!IS_ERR(cache) && pins, "setup");
 
 	/* 1. GPU blocks stay out of the area even when it is all that is free; ordinary pages use it */
 	{
@@ -362,6 +390,44 @@ static int __init contig_test(void)
 	pr_emerg("mode changes: %lu of %lu buffers in one piece, longest wait %llu us\n", got, asked, worst / 1000);
 	CHECK(got * 100 >= asked * 97, "%lu of %lu", got, asked);	/* a busy host makes one late now and then */
 
+	/*
+	 * 3b. a login: KWin makes two buffers and makes the third when it first needs it.  In between the splash screen takes the piece that was ready for it and asks for
+	 * two more, and pages in all other areas are under I/O for 300 ms.  Then the same for a change of mode: a whole swapchain beside the one that is shown.
+	 */
+	expire();
+	cache_churn(cache_pages / 2);
+	for (i = 0; i < 2; i++)
+		chain[i] = virtio_gpu_contig_get(VGTT_SCREEN_COMPOSITOR, SCREEN);
+	msleep(200);
+	program[0] = virtio_gpu_contig_get(VGTT_SCREEN_SHARED, SCREEN);
+	CHECK(whole(chain[0]) && whole(chain[1]) && whole(program[0]), "%lx %lx %lx", chain[0], chain[1], program[0]);
+	r = hold_pages();
+	CHECK(r == VGTT_CONTIG_PIECES - 3, "a page held in every free area: %lu", r);
+	schedule_delayed_work(&let_go_work, msecs_to_jiffies(300));
+	for (i = 1; i < 3; i++)
+		program[i] = virtio_gpu_contig_get(VGTT_SCREEN_SHARED, SCREEN);
+	t0 = ktime_get_ns();
+	chain[2] = virtio_gpu_contig_get(VGTT_SCREEN_COMPOSITOR, SCREEN);
+	t0 = ktime_get_ns() - t0;
+	pr_emerg("login: KWin's third buffer after the splash screen's three %s in one piece, after %llu ms\n", whole(chain[2]) ? "is" : "is NOT", t0 / NSEC_PER_MSEC);
+	CHECK(whole(chain[2]), "KWin's third buffer is in pieces for the whole session");
+	flush_delayed_work(&let_go_work);
+	for (i = 0; i < 3; i++)
+		if (program[i])
+			virtio_gpu_contig_put(program[i], SCREEN);
+	expire();
+	cache_churn(cache_pages / 2);
+	r = hold_pages();
+	schedule_delayed_work(&let_go_work, msecs_to_jiffies(300));
+	got = chain_get(next, &worst);
+	pr_emerg("mode change with a page under I/O in %lu areas: %lu of %d in one piece\n", r, got, VGTT_CONTIG_CHAIN);
+	CHECK(r == VGTT_CONTIG_PIECES - VGTT_CONTIG_CHAIN && got == VGTT_CONTIG_CHAIN, "%lu areas, %lu", r, got);
+	flush_delayed_work(&let_go_work);
+	chain_put(next);
+	chain_put(chain);
+	expire();
+	worst = 0;
+
 	/* 4. a change of mode while the old swapchain is still held and a program in fullscreen has all it may have */
 	expire();
 	CHECK(chain_get(chain, &worst) == VGTT_CONTIG_CHAIN, "swapchain");
@@ -421,27 +487,16 @@ static int __init contig_test(void)
 
 	/* 5. pages in the area held by somebody (I/O under way): the buffer is refused in bounded time and nothing is lost */
 	cache_churn(cache_pages / 2);
-	for (i = r = 0; i < cache_pages && r < VGTT_CONTIG_PIECES; i++) {
-		struct page *page = cache_page(i);
-
-		if (IS_ERR(page))
-			continue;
-		if (in_area(page_to_pfn(page)) && !held[(page_to_pfn(page) - area_pfn) / SCREEN]) {
-			held[(page_to_pfn(page) - area_pfn) / SCREEN] = page;
-			r++;
-		} else {
-			put_page(page);
-		}
-	}
+	r = hold_pages();
 	CHECK(r == VGTT_CONTIG_PIECES, "a page held in every piece: %lu", r);
 	worst = 0;
 	got = chain_get(chain, &worst);
 	pr_emerg("a held page in every piece: %lu buffers in one piece, longest wait %llu us\n", got, worst / 1000);
-	CHECK(!got && worst < 200 * NSEC_PER_MSEC, "%lu, %llu us", got, worst / 1000);
+	CHECK(!got && worst < 1200 * NSEC_PER_MSEC, "%lu, %llu us", got, worst / 1000);
+	t0 = ktime_get_ns();
+	CHECK(!virtio_gpu_contig_get(VGTT_SCREEN_COMPOSITOR, 2 * SCREEN) && ktime_get_ns() - t0 < 50 * NSEC_PER_MSEC, "waited for a buffer no area can hold");
 	chain_put(chain);
-	for (i = 0; i < VGTT_CONTIG_PIECES; i++)
-		if (held[i])
-			put_page(held[i]);
+	let_go(NULL);
 	/* the worker may still be trying pieces of the refused swapchain; soon after, all are whole again */
 	for (r = 0; (got = chain_get(chain, &worst)) != VGTT_CONTIG_CHAIN && r < 20; r++) {
 		chain_put(chain);

@@ -116,6 +116,7 @@ static void test_session_config(const char *dir, const char *img)
     assert(unsetenv("PS5WL_LKL_PART") == 0);
     assert(unsetenv("PS5WL_LKL_RAM_MIB") == 0);
     assert(unsetenv("PS5WL_CPUS") == 0);
+    assert(unsetenv("PS5WL_SCANOUT_W") == 0 && unsetenv("PS5WL_SCANOUT_H") == 0);
 
     /* Independent full wire baseline, ignoring only live FD and string addresses. */
     assert(setenv("PS5WL_RUNTIME_DIR", dir, 1) == 0);
@@ -137,7 +138,7 @@ static void test_session_config(const char *dir, const char *img)
     legacy.netdev = 1;
     legacy.netdev_ipv4[0] = 10; legacy.netdev_ipv4[2] = 2; legacy.netdev_ipv4[3] = 15;
     legacy.gpu_region_mib = 4096;
-    legacy.gpu_scanout_w = 1920; legacy.gpu_scanout_h = 1080; legacy.gpu_scanout_hz = 60;
+    legacy.gpu_scanout_w = 3840; legacy.gpu_scanout_h = 2160; legacy.gpu_scanout_hz = 60;
     legacy.gpu_dirfd = boot_seen.gpu_dirfd;
     legacy.gpu_wl_dirfd = boot_seen.gpu_wl_dirfd;
     legacy.snd_dirfd = boot_seen.snd_dirfd;
@@ -447,6 +448,8 @@ int main(void)
     setenv("PS5WL_LKL_RAM_MIB", "128", 1);
     setenv("PS5WL_LKL_ROOT_OPTS", "subvol=root,compress=zstd:1", 1);
     setenv("PS5WL_LKL_PART", "2", 1);
+    setenv("PS5WL_SCANOUT_W", "1920", 1);       /* the compositor's display, not the default */
+    setenv("PS5WL_SCANOUT_H", "1080", 1);
 
     assert(ps5wl_session_boot_core(0) == 0);
     assert(nops == 2 && ops[0] == LKL_CTL_BOOT && ops[1] == LKL_CTL_BRIDGE);           /* the bridge is added AFTER BOOT */
