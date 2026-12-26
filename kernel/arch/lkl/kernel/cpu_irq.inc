@@ -1236,9 +1236,10 @@ int lkl_cpu_init(void)
 	/* The native TD representation must leave the flag bit available. */
 	if (lkl_ops->thread_self() & LKL_OWNER_SLOW)
 		return -EINVAL;
-	for (nr = 0; nr < NR_CPUS; nr++)
+	for (nr = 0; nr < NR_CPUS; nr++) {
 		lkl_cpus[nr].id = nr;
 		init_waitqueue_head(&lkl_cpus[nr].courtesy_wait);
+	}
 	cpu_lock = lkl_ops->mutex_alloc(LKL_MUTEX_NOUNWIND);
 	cpu_sem = lkl_ops->sem_alloc(0);
 	cpu_advisory_sem = lkl_ops->sem_alloc(0);
