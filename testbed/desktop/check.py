@@ -444,7 +444,7 @@ def session(core, frontend, usbipd, a, parts, beside):
     """beside() is called when others may work beside it again."""
     deployment = json.loads(kvm(f'cat {STORE}/image/deployment.json').stdout)
     ostree, mounts = bazzite_boot(deployment)
-    config = {'core': core, 'frontend': frontend, 'usbipd': usbipd, 'parts': list(parts), 'game': {}, 'pads': '"--pad-input"' in git(ROOT, 'show', f'{a.core}:tools/lklctl/lklctl.c'), 'guest_mib': GUEST_MIB, 'host_mib': HOST_MIB, 'guest_cpus': VM_CPUS,
+    config = {'core': core, 'frontend': frontend, 'usbipd': usbipd, 'parts': list(parts), 'game': json.loads(os.environ.get('TB_GAME') or '{}'), 'pads': '"--pad-input"' in git(ROOT, 'show', f'{a.core}:tools/lklctl/lklctl.c'), 'guest_mib': GUEST_MIB, 'host_mib': HOST_MIB, 'guest_cpus': VM_CPUS,
               'display': a.display, 'small': a.small, 'mounts': mounts, 'baseline': json.loads((HERE / 'game-baseline.json').read_text()),
               'stick_sha256': kvm(f'sha256sum < {STORE}/stick{SLOT}.img').stdout.split()[0], 'home_on_disk': deployment['root'].split('/deploy/')[0] + '/deploy/' +
               deployment['root'].split('/deploy/')[1].split('/')[0] + '/var/home/bazzite',
@@ -555,16 +555,18 @@ def judge(out):
     if 'game_changes' in checks:
         # The CPU draws the desktop here. With a game that takes next to no memory (300 MiB, run 20261225T070030-control-nomem) 101 frames came more than
         # 100 ms after the one before: up to 2.2 s while KWin zooms, changes the mode or shows the overview, up to 245 ms otherwise. So nothing can be said
-        # about frames during those steps, and what counts as ours otherwise is twice the 245 ms.
+        # about frames during those steps, and what counts as ours otherwise is twice the 245 ms. Going fullscreen is drawn by the CPU, too, until the
+        # display takes the game's pictures directly: up to 348 ms with memory to spare (20261225T185336-control-room), so twice that there.
         end = next((r for r in jsonl(out / 'play.jsonl') if 'end' in r), {})
         at_step = {s['step']: s['t'] for s in steps}
         drawn = (at_step.get('cursor', float('inf')), at_step.get('close the overview', 0) + 3)
-        late = [[at, ms] for at, ms in end.get('late', [])]
+        late = end.get('late', [])                  # [when, ms, the part of the frame that took longest, its ms]
         apart = [f for f in late if not (f[0] + f[1] / 1000 > drawn[0] and f[0] < drawn[1]) and not any(a - 1.5 <= f[0] and f[0] + f[1] / 1000 <= b + 1.5 for a, b in excused)]
-        ours = [f for f in apart if f[1] > 500]
+        switched = json.loads(checks.get('game_window', {}).get('seen') or '{}').get('placed_at', [0, 0])[1]
+        ours = [f for f in apart if f[1] > (700 if switched <= f[0] <= switched + 10 else 500)]
         row = checks['game_changes']
         row['passed'] = row['passed'] and 'late' in end and not ours
-        row['seen'] += (f'; frames over 500 ms late outside the desktop steps: {len(ours)} {ours[:6]}; over 100 ms: {len(apart)}, during the steps: {len(late) - len(apart)}, '
+        row['seen'] += (f'; frames over 500 ms late (700 while it goes fullscreen) outside the desktop steps: {len(ours)} {ours[:6]}; over 100 ms: {len(apart)}, during the steps: {len(late) - len(apart)}, '
                         f'more than the list has: {end.get("late_frames", 0) - len(late)}')
     # A freed resource's proofs are asked one at a time per connection, so a burst of frees queues for 5 to 15 s on this slow GPU (measured: up to
     # 13 s in the queue, under 1 s for one proof); the code has no limit of its own. What is held longer, or at the end, isn't in that queue.

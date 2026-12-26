@@ -7,6 +7,7 @@
  *                                them to the GPU. The first level reads READ_MIB, the others a tenth, each place in the files once, and says how much
  *                                of it had been thrown out of memory in the meantime ("read_again"). One line of JSON per level. After the last one
  *                                it goes on showing frames until SIGTERM, then says how even they were ("end") and quits without freeing anything.
+ *                                SIGUSR1: it goes fullscreen, as a game's own setting does. SIGUSR2: back into its window, in front of the others.
  *   game_load big MIB GROW_MIB HOLD_S
  *                                takes MIB of GPU memory (0: all that Venus reports) from every heap that has a type, while 4 other programs grow by
  *                                GROW_MIB in all, and keeps it for HOLD_S seconds
@@ -41,6 +42,8 @@ typedef uint32_t xcb_window_t, xcb_visualid_t;
 typedef struct { unsigned sequence; } xcb_cookie;
 struct xcb_iterator { void *data; int rem, index; };
 struct xcb_screen { uint32_t root, colormap, white, black, masks; uint16_t width, height, width_mm, height_mm, min_maps, max_maps; uint32_t visual; };
+struct xcb_atom { uint8_t type, pad; uint16_t sequence; uint32_t length, atom; };
+struct xcb_message { uint8_t type, format; uint16_t sequence; uint32_t window, kind, data[5]; };
 struct xcb_geometry { uint8_t type, depth; uint16_t sequence; uint32_t length, root; int16_t x, y; uint16_t width, height, border; };
 static struct {
     xcb_connection_t *(*connect)(const char *, int *);
@@ -52,6 +55,9 @@ static struct {
     xcb_cookie (*map_window)(xcb_connection_t *, uint32_t);
     xcb_cookie (*get_geometry)(xcb_connection_t *, uint32_t);
     struct xcb_geometry *(*get_geometry_reply)(xcb_connection_t *, xcb_cookie, void **);
+    xcb_cookie (*intern_atom)(xcb_connection_t *, uint8_t, uint16_t, const char *);
+    struct xcb_atom *(*intern_atom_reply)(xcb_connection_t *, xcb_cookie, void **);
+    xcb_cookie (*send_event)(xcb_connection_t *, uint8_t, uint32_t, uint32_t, const char *);
     void *(*poll_for_event)(xcb_connection_t *);
     int (*flush)(xcb_connection_t *);
 } xcb;
@@ -272,7 +278,7 @@ static void commands_run(struct commands *c)
 /* ---- the window ---- */
 static struct {
     xcb_connection_t *x;
-    uint32_t id, count, width, height;
+    uint32_t id, root, count, width, height;
     VkSurfaceKHR surface;
     VkSwapchainKHR chain;
     VkImage images[8];
@@ -288,7 +294,8 @@ static struct {
     PFN_vkCreateXcbSurfaceKHR surface_make;
 } win;
 static volatile sig_atomic_t told_to_quit;
-static struct { atomic_bool stop; double worst; unsigned frames, late; struct { double at, ms; } lates[200]; } show;     /* late: more than 100 ms after the frame before; at: when that one was shown (CLOCK_REALTIME) */
+static atomic_int told_to_show;                /* a signal: SIGUSR1, SIGUSR2 or none */
+static struct { atomic_bool stop; double worst; unsigned frames, late; struct { double at, ms, part_ms; const char *part; } lates[200]; } show;     /* late: more than 100 ms after the frame before; at: when that one was shown (CLOCK_REALTIME); part: what took longest */
 
 static void window_open(void)
 {
@@ -297,13 +304,16 @@ static void window_open(void)
     if (!lib) die("libxcb.so.1", 0);
 #define XCB(name) if (!(*(void **)&xcb.name = dlsym(lib, "xcb_" #name))) die("xcb_" #name, 0);
     XCB(connect) XCB(get_setup) XCB(setup_roots_iterator) XCB(generate_id) XCB(create_window) XCB(change_property) XCB(map_window) XCB(get_geometry)
-    XCB(get_geometry_reply) XCB(poll_for_event) XCB(flush)
+    XCB(get_geometry_reply) XCB(poll_for_event) XCB(flush) XCB(intern_atom) XCB(intern_atom_reply) XCB(send_event)
     win.x = xcb.connect(NULL, NULL);
     const struct xcb_screen *screen = xcb.setup_roots_iterator(xcb.get_setup(win.x)).data;
     if (!screen) die("no X server", 0);
     win.id = xcb.generate_id(win.x);
+    win.root = screen->root;
     xcb.create_window(win.x, 0, win.id, screen->root, 160, 120, 800, 600, 0, 1, screen->visual, 0, NULL);
     xcb.change_property(win.x, 0, win.id, 39 /* WM_NAME */, 31 /* STRING */, 8, sizeof title - 1, title);
+    const uint32_t hints[18] = { 1 | 2 | 512, 160, 120, 800, 600, [17] = 10 };       /* WM_NORMAL_HINTS: the user's place and size, for the window without its frame */
+    xcb.change_property(win.x, 0, win.id, 40, 41, 32, 18, hints);
     xcb.map_window(win.x, win.id);
     xcb.flush(win.x);
 #define GET(field, name) if (!(win.field = (PFN_##name)vkGetInstanceProcAddr(instance, #name))) die(#name, 0);
@@ -314,6 +324,28 @@ static void window_open(void)
     VK(win.surface_make(instance, &s, NULL, &win.surface));
     VK(buffer_make(&win.square, 64 * 64 * 4, -1, true));
     memset(win.square.map, 0xff, 64 * 64 * 4);
+}
+
+/* Asks the window manager, as programs do. */
+static void ask(const char *what, uint32_t a, const char *b, uint32_t d)
+{
+    const char *names[2] = { what, b };
+    uint32_t atoms[2] = {0};
+    for (int i = 0; i < 2 && names[i]; i++) {
+        struct xcb_atom *r = xcb.intern_atom_reply(win.x, xcb.intern_atom(win.x, 0, (uint16_t)strlen(names[i]), names[i]), NULL);
+        if (!r) die(names[i], 0);
+        atoms[i] = r->atom;
+        free(r);
+    }
+    const struct xcb_message m = { .type = 33 /* ClientMessage */, .format = 32, .window = win.id, .kind = atoms[0], .data = { a, atoms[1], 0, d } };
+    xcb.send_event(win.x, 0, win.root, 0x180000 /* to the window manager */, (const char *)&m);
+}
+
+static void show_as(bool full)
+{
+    ask("_NET_WM_STATE", full, "_NET_WM_STATE_FULLSCREEN", 1);
+    ask("_NET_ACTIVE_WINDOW", 2 /* as a task bar asks */, NULL, 0);
+    xcb.flush(win.x);
 }
 
 static void swapchain_make(void)
@@ -347,6 +379,15 @@ static void image_barrier(VkCommandBuffer c, VkImage image, VkImageLayout from, 
     vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
 }
 
+/* What the frame did last, and the part of it that took longest. */
+static struct { double from, ms; const char *name; } part;
+static void part_end(const char *name)
+{
+    const double t = now(), ms = (t - part.from) * 1000;
+    if (ms > part.ms) part.ms = ms, part.name = name;
+    part.from = t;
+}
+
 /* One frame after the other, as a game's render thread. */
 static void *render(void *unused)
 {
@@ -367,12 +408,16 @@ static void *render(void *unused)
         const unsigned at = n % FRAMES;
         uint32_t image;
         for (void *event; (event = xcb.poll_for_event(win.x)); ) free(event);
+        const int told = atomic_exchange(&told_to_show, 0);
+        if (told) show_as(told == SIGUSR1);
         if (f[at].pending) {
             VK(vkWaitForFences(device, 1, &f[at].c.fence, VK_TRUE, UINT64_MAX));
             VK(vkResetFences(device, 1, &f[at].c.fence));
             f[at].pending = false;
         }
+        part_end("its GPU work");
         VkResult r = win.acquire(device, win.chain, UINT64_MAX, f[at].free, VK_NULL_HANDLE, &image);
+        part_end("a free image");
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
             pthread_mutex_lock(&queue_lock);
             vkDeviceWaitIdle(device);
@@ -398,14 +443,19 @@ static void *render(void *unused)
             .pWaitDstStageMask = &stage, .commandBufferCount = 1, .pCommandBuffers = &c, .signalSemaphoreCount = 1, .pSignalSemaphores = &f[at].done };
         const VkPresentInfoKHR p = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &f[at].done,
             .swapchainCount = 1, .pSwapchains = &win.chain, .pImageIndices = &image };
+        part_end("recording");
         pthread_mutex_lock(&queue_lock);
+        part_end("the loading threads' submits");
         VK(vkQueueSubmit(queue, 1, &submit, f[at].c.fence));
+        part_end("submitting");
         r = win.present(queue, &p);
         pthread_mutex_unlock(&queue_lock);
+        part_end("showing");
         f[at].pending = true;
         struct xcb_geometry *g = xcb.get_geometry_reply(win.x, xcb.get_geometry(win.x, win.id), NULL);
         const bool resized = g && (g->width != win.width || g->height != win.height);
         free(g);
+        part_end("the X server");
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR || resized) {
             pthread_mutex_lock(&queue_lock);
             vkDeviceWaitIdle(device);
@@ -423,10 +473,13 @@ static void *render(void *unused)
                 clock_gettime(CLOCK_REALTIME, &wall);
                 show.lates[show.late].at = wall.tv_sec + wall.tv_nsec / 1e9 - (now() - last);
                 show.lates[show.late].ms = (shown - last) * 1000;
+                show.lates[show.late].part_ms = part.ms;
+                show.lates[show.late].part = part.name;
             }
             show.late++;
         }
         last = shown;
+        part.ms = 0;
         show.frames++;
     }
     return NULL;
@@ -587,9 +640,17 @@ static void quit(int sig)
     told_to_quit = 1;
 }
 
+static void show_later(int sig)
+{
+    told_to_show = sig;
+}
+
 static int play(const char *dir, uint64_t gpu_mib, uint64_t own_mib, uint64_t read_mib, unsigned levels, unsigned nbuffers)
 {
     char path[4096];
+    signal(SIGTERM, quit);
+    signal(SIGUSR1, show_later);
+    signal(SIGUSR2, show_later);
     for (; game.nfiles < 256; game.nfiles++) {
         snprintf(path, sizeof path, "%s/%03u", dir, game.nfiles);
         if ((game.fd[game.nfiles] = open(path, O_RDONLY)) < 0) break;
@@ -597,7 +658,6 @@ static int play(const char *dir, uint64_t gpu_mib, uint64_t own_mib, uint64_t re
     }
     if (!game.nfiles) die("no files", errno);
     game.files = game.nfiles * FILE_MIB * MIB;
-    signal(SIGTERM, quit);
     open_device(true);
     window_open();
     pthread_t threads[THREADS], pulse, picture;
@@ -662,7 +722,7 @@ static int play(const char *dir, uint64_t gpu_mib, uint64_t own_mib, uint64_t re
     printf("{\"end\": true, \"levels\": %u, \"frames\": %u, \"late_frames\": %u, \"worst_frame_ms\": %.0f, \"freeze_ms\": %.0f, \"wrong\": %d, "
            "\"refused\": %d, \"late\": [", game.level, show.frames, show.late, show.worst * 1000, worst_beat * 1000, wrong, refused);
     for (unsigned i = 0; i < show.late && i < sizeof show.lates / sizeof *show.lates; i++)
-        printf("%s[%.1f, %.0f]", i ? ", " : "", show.lates[i].at, show.lates[i].ms);
+        printf("%s[%.1f, %.0f, \"%s\", %.0f]", i ? ", " : "", show.lates[i].at, show.lates[i].ms, show.lates[i].part, show.lates[i].part_ms);
     printf("]}\n");
     fflush(stdout);
     _exit(good ? 0 : 1);                                /* as a game that is closed: nothing is freed first */

@@ -18,7 +18,7 @@ import traceback
 
 import drive
 from drive import CONFIG, RUN, SERVER, SSH, Dead, app, guest, lit, picture, step, wait_for
-from vulkan_windows import cut, place, windows
+from vulkan_windows import cut, windows
 
 CONTAINER = '~/.local/share/Steam/steamrt64/pv-run.sh -- '
 # Shares of the guest's memory, from the console's game: 6.7 GiB of graphics memory, 2 GiB of its own and 1.8 GiB read, with 10 GiB for Linux.
@@ -61,12 +61,17 @@ def running(unit):
     return (guest(f'systemctl --user is-active dg-{unit}; true', 30) or 'no answer').strip() in ('active', 'activating', 'deactivating', 'no answer')
 
 
+def show(full):
+    """The game does it itself, as games do. A script in KWin would first load KWin's script engine from the disk: no window changes for up to a second then."""
+    guest(f'pkill -{"USR1" if full else "USR2"} -x game_load; true', 20)
+
+
 def look(full, seconds=30):
     """The game's picture on the television: whole and in at least two of its three colours. Black in between is a fault."""
     end, seen, black, moved = time.monotonic() + seconds, set(), 0, 0.0
     while time.monotonic() < end and len(seen) < 2:
         if not seen and time.monotonic() - moved > 5:       # the window may not be open yet
-            place(full)
+            show(full)
             moved = time.monotonic()
         time.sleep(0.35)
         shot = picture()

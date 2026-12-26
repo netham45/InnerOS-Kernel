@@ -628,14 +628,14 @@ def main():
             if 'devices' in PARTS:
                 others += [beside('container', container), beside('usb', usb_stick), beside('sound', sound), beside('controller', controller)]
             moved = [time.time()]
-            place(False)
             window = game.look(False)
             moved.append(time.time())
-            place(True)
+            play.wait_level(0, 60)                          # a game goes fullscreen before or after a level, not while it loads one
             full = game.look(True)
             row('game_window', window['passed'] and full['passed'], {'window': window['said'], 'fullscreen': full['said'], 'placed_at': [round(t, 1) for t in moved]})
             row('no_copy', *way_to_display())
-            place(False)
+            game.show(False)
+            time.sleep(1)
         if 'desktop' in PARTS:
             desktop()
         if 'game' in PARTS:
