@@ -11,7 +11,7 @@
  *   game_load big MIB GROW_MIB HOLD_S
  *                                takes MIB of GPU memory (0: all that Venus reports) from every heap that has a type, while 4 other programs grow by
  *                                GROW_MIB in all, and keeps it for HOLD_S seconds
- * Exit status 0: everything arrived, every byte checked is right, and nothing was refused, killed or left behind.
+ * Exit status 0: everything arrived, every byte checked is right, and nothing was refused that the program was told it can have, killed or left behind.
  * The picture is one of three colours, the next every half second, with a white square that moves (vm/game.py looks at it on the screen).
  * What the console's game did (pf276): 1.8 GiB read for the first level, up to 2 GiB of its own memory, 4,400 buffers of 4.9 to 6.7 GiB together. */
 #define _GNU_SOURCE
@@ -84,7 +84,8 @@ static VkDevice device;
 static VkQueue queue;
 static VkPhysicalDeviceMemoryProperties memory;
 static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
-static atomic_int wrong, refused;             /* bytes that were not right; allocations that were refused */
+static atomic_int wrong;                      /* bytes that were not right */
+static atomic_uint refused;                   /* allocations that were refused */
 
 static double now(void)
 {
@@ -515,6 +516,9 @@ static struct {
     struct commands commands[THREADS];
     atomic_uint next;
     unsigned refused;                         /* before this level */
+    uint64_t told;                            /* MiB in all heaps, as the program was told when it started */
+    _Atomic uint64_t held;                    /* bytes in this level's buffers */
+    atomic_uint beyond;                       /* buffers it did not get when it had more than it was told: that is no fault */
     atomic_ullong read;
     pthread_barrier_t begin, end;
     double slowest[THREADS];
@@ -588,7 +592,13 @@ static void *loader(void *arg)
             const double t = now();
             const VkResult r = buffer_make(&game.buffers[i], size, -1, false);
             if (now() - t > game.slowest[me]) game.slowest[me] = now() - t;
-            if (r != VK_SUCCESS) { atomic_fetch_add(&refused, 1); atomic_store(&why, r); continue; }
+            if (r != VK_SUCCESS) {
+                /* beside the buffers: the loaders' staging, and the window's images, fullscreen, too */
+                atomic_fetch_add((game.held + size) / MIB + THREADS * SLOT / MIB + 192 > game.told ? &game.beyond : &refused, 1);
+                atomic_store(&why, r);
+                continue;
+            }
+            atomic_fetch_add(&game.held, size);
             uint64_t again = 0;
             for (uint64_t at = 0, step; at < bytes; at += step) {
                 const uint64_t from = (place + at) % game.files;
@@ -667,6 +677,7 @@ static int play(const char *dir, uint64_t gpu_mib, uint64_t own_mib, uint64_t re
     game.own_bytes = own_mib * MIB;
     game.own = mmap(NULL, 16 * game.own_bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (game.own == MAP_FAILED || mprotect(game.own, game.own_bytes, PROT_READ | PROT_WRITE)) die("reserve", errno);
+    for (uint32_t i = 0; i < memory.memoryHeapCount; i++) game.told += memory.memoryHeaps[i].size / MIB;
     game.nbuffers = nbuffers;
     game.buffers = calloc(nbuffers, sizeof *game.buffers);
     game.bytes = calloc(nbuffers, sizeof *game.bytes);
@@ -689,7 +700,7 @@ static int play(const char *dir, uint64_t gpu_mib, uint64_t own_mib, uint64_t re
         for (unsigned i = 0; i < nbuffers; i++) buffer_free(&game.buffers[i]);
         const double freed = now();
         game.load = read_mib * MIB / gpu_mib / (game.level ? 10 : 1);
-        game.next = game.read = game.again = 0;
+        game.next = game.read = game.again = game.held = game.beyond = 0;
         places();
         memset(game.slowest, 0, sizeof game.slowest);
         pthread_barrier_wait(&game.begin);
@@ -703,9 +714,9 @@ static int play(const char *dir, uint64_t gpu_mib, uint64_t own_mib, uint64_t re
         for (unsigned i = 0; i < nbuffers; i++) if (game.buffers[i].handle) got += game.bytes[i];
         const long long own = proc("/proc/self/status", "RssAnon") + proc("/proc/self/status", "VmSwap");
         printf("{\"level\": %u, \"seconds\": %.2f, \"free_s\": %.2f, \"read_mib\": %llu, \"read_again_percent\": %.2f, \"gpu_mib\": %llu, \"asked_mib\": %llu, \"slowest_buffer_ms\": %.0f, "
-               "\"own_mib\": %lld, \"frames\": %u, \"late_frames\": %u, \"worst_frame_ms\": %.0f, \"freeze_ms\": %.0f, \"freeze_no_cpu_ms\": %.0f, \"freeze_page_reads\": %ld, \"wrong\": %d, \"refused\": %d, \"why\": %d",
+               "\"own_mib\": %lld, \"told_mib\": %llu, \"beyond_told\": %u, \"frames\": %u, \"late_frames\": %u, \"worst_frame_ms\": %.0f, \"freeze_ms\": %.0f, \"freeze_no_cpu_ms\": %.0f, \"freeze_page_reads\": %ld, \"wrong\": %d, \"refused\": %d, \"why\": %d",
                game.level, loaded - start, freed - start, game.read / MIB, game.read ? 100.0 * 4096 * game.again / game.read : 0.0, (unsigned long long)(got / MIB), (unsigned long long)gpu_mib, slowest * 1000,
-               own >> 10, show.frames, show.late, show.worst * 1000, worst_beat * 1000, worst_no_cpu * 1000, worst_reads, wrong, refused - game.refused, why);
+               own >> 10, (unsigned long long)game.told, game.beyond, show.frames, show.late, show.worst * 1000, worst_beat * 1000, worst_no_cpu * 1000, worst_reads, wrong, refused - game.refused, why);
         game.refused = refused;
         for (int i = 0; i < 4; i++) {
             const long long d = proc("/proc/vmstat", names[i]) - before[i];

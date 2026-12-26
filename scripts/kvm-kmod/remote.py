@@ -333,8 +333,8 @@ DEFAULT_SMP = 2
 
 
 def validate_smp(value):
-    if type(value) is not int or not 1 <= value <= 8:
-        raise ValueError("smp must be an integer between 1 and 8")
+    if type(value) is not int or not 1 <= value <= 12:
+        raise ValueError("smp must be an integer between 1 and 12")
     return value
 
 

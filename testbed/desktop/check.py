@@ -44,7 +44,8 @@ HOST = 'kvmhost'
 STORE = '/root/dgate'                       # on kvmhost: the installed Bazzite disk, the FreeBSD base, built pieces
 TB = '/home/builder/tb'                     # in the VM
 SLOT = int(os.environ.get('TB_SLOT') or 2)  # kvm-kmod.py's VM slot
-BUILD_SLOT, BUILD_VM_MIB, BUILD_ROOM_MIB, BUILD_CPUS, VM_CPUS = 4, 4096, 8192, 4, 6
+BUILD_SLOT, BUILD_VM_MIB, BUILD_ROOM_MIB, BUILD_CPUS = 4, 4096, 8192, 4
+GUEST_CPUS, VM_CPUS = 6, 10                 # the CPU draws what the console's GPU does: on CPUs of its own, or the guest's own stand still for up to 0.1 s
 GUEST_MIB, HOST_MIB = int(os.environ.get('TB_GUEST_MIB') or 10240), 736     # the guest's memory as on the console, GPU memory included; the host's own GPU memory
 VM_MIB = GUEST_MIB + 2560
 OTHER_LIMIT = 'systemd-run --scope -q --slice=build.slice -p MemoryMax=2G -p CPUQuota=400%'
@@ -409,10 +410,10 @@ def wait_for_cpus():
     """A session that shares its CPUs is slow enough to look broken: it starts when they are free."""
     for attempt in range(6):
         idle = idle_cpus()
-        if idle >= VM_CPUS:
+        if idle >= GUEST_CPUS:
             return
         if not attempt:
-            log(f'waiting for {VM_CPUS} idle CPUs on {HOST}, {idle:.1f} now')
+            log(f'waiting for {GUEST_CPUS} idle CPUs on {HOST}, {idle:.1f} now')
         time.sleep(30)
     log(f'going on with {idle:.1f} idle CPUs: a FAIL for slowness may be the host')
 
@@ -444,7 +445,7 @@ def session(core, frontend, usbipd, a, parts, beside):
     """beside() is called when others may work beside it again."""
     deployment = json.loads(kvm(f'cat {STORE}/image/deployment.json').stdout)
     ostree, mounts = bazzite_boot(deployment)
-    config = {'core': core, 'frontend': frontend, 'usbipd': usbipd, 'parts': list(parts), 'game': json.loads(os.environ.get('TB_GAME') or '{}'), 'pads': '"--pad-input"' in git(ROOT, 'show', f'{a.core}:tools/lklctl/lklctl.c'), 'guest_mib': GUEST_MIB, 'host_mib': HOST_MIB, 'guest_cpus': VM_CPUS,
+    config = {'core': core, 'frontend': frontend, 'usbipd': usbipd, 'parts': list(parts), 'game': json.loads(os.environ.get('TB_GAME') or '{}'), 'pads': '"--pad-input"' in git(ROOT, 'show', f'{a.core}:tools/lklctl/lklctl.c'), 'guest_mib': GUEST_MIB, 'host_mib': HOST_MIB, 'guest_cpus': GUEST_CPUS,
               'display': a.display, 'small': a.small, 'mounts': mounts, 'baseline': json.loads((HERE / 'game-baseline.json').read_text()),
               'stick_sha256': kvm(f'sha256sum < {STORE}/stick{SLOT}.img').stdout.split()[0], 'home_on_disk': deployment['root'].split('/deploy/')[0] + '/deploy/' +
               deployment['root'].split('/deploy/')[1].split('/')[0] + '/var/home/bazzite',

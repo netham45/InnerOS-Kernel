@@ -445,7 +445,7 @@ class Game:
         want = game.wanted()
         guest('rm -f game/play.jsonl; systemd-run --user --quiet --collect --unit=dg-game --working-directory=$HOME/game -E WAYLAND_DISPLAY -E DISPLAY -E XAUTHORITY '
               f'sh -c "./game_load play $HOME/game-files {want["gpu"]} {want["own"]} {want["read"]} {game.LEVELS} {game.BUFFERS} > play.jsonl; echo exit \\$? >> play.jsonl"')
-        self.own = want['own']
+        self.own, self.want = want['own'], want['gpu']
 
     def said(self):
         return guest('cat game/play.jsonl', 30) or ''
@@ -470,6 +470,8 @@ class Game:
             return
         first, rest = levels[0], levels[1:] or [{}]
         bad = over('game_level', first)
+        if self.want >= 4900 and first['told_mib'] < 4900:                    # what the console's game took at least
+            bad.append(f'the game was told {first["told_mib"]} MiB of graphics memory: too little for it')
         row('game_level', done and not bad, {'too much': bad, **first})
         seen = {'levels': len(levels), 'seconds': round(sum(r.get('seconds', 1e9) for r in rest) / len(rest), 2), 'slowest_buffer_ms': max((r.get('slowest_buffer_ms', 1e9) for r in rest)),
                 'read_again_percent': max(r.get('read_again_percent', 1e9) for r in rest), 'pswpin': sum(r.get('pswpin', 0) for r in rest), 'pswpout': sum(r.get('pswpout', 0) for r in rest),

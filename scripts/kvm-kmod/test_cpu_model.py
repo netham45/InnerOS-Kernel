@@ -154,7 +154,7 @@ class CpuModelTests(unittest.TestCase):
             self.assertEqual(self.frontend_request(["--smp", str(value)])["smp"], value)
 
     def test_frontend_rejects_bad_smp_before_transport(self):
-        for value in ("0", "-1", "9", "2.5", "x", ""):
+        for value in ("0", "-1", "13", "2.5", "x", ""):
             with self.subTest(value=value), mock.patch.object(
                 frontend.sys, "argv", ["kvm-kmod.py", "up", "--slot", "3", "--tier", "14", "--smp=" + value]
             ), mock.patch.object(frontend.subprocess, "run") as ssh, contextlib.redirect_stderr(io.StringIO()):
@@ -169,10 +169,10 @@ class CpuModelTests(unittest.TestCase):
                 self.assert_new_cpu(self.remote({"smp": count}), "host", smp=count)
 
     def test_remote_rejects_bad_smp_before_vm_actions(self):
-        for value in (0, -1, 9, "4", 2.5, None, True):
+        for value in (0, -1, 13, "4", 2.5, None, True):
             with self.subTest(value=value):
                 namespace = self.remote({"smp": value})
-                with self.assertRaisesRegex(ValueError, "smp must be an integer between 1 and 8"):
+                with self.assertRaisesRegex(ValueError, "smp must be an integer between 1 and 12"):
                     namespace["main"]()
                 namespace["running"].assert_not_called()
                 namespace["invoke"].assert_not_called()
