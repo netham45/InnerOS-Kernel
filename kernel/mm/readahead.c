@@ -539,6 +539,26 @@ static unsigned long ractl_max_pages(struct readahead_control *ractl,
 	return max_pages;
 }
 
+/*
+ * InnerOS: a request of more than four windows keeps the disk busy by itself.  What is left of it is read at once, and behind it only to the end of the window
+ * the next request starts in: a program that reads a file in such pieces reads one resource, not the whole file.  Upstream reads half a request further every
+ * time; a game that loads a level had 5 % of it thrown out again before their turn came, and read from the disk twice.  @start: the first page not read yet;
+ * @end: the first one not asked for.  False: nothing to read.
+ */
+static bool ra_rest_of_request(struct file_ra_state *ra, pgoff_t start, pgoff_t end,
+			       unsigned long max_pages)
+{
+	const pgoff_t stop = rounddown(end + ra->ra_pages, ra->ra_pages);
+
+	if (stop <= start)
+		return false;
+	ra->start = start;
+	ra->size = min(stop - start, max_pages);
+	/* the mark: on the first page not asked for, or at once if the request goes on */
+	ra->async_size = start + ra->size > end ? start + ra->size - max(start, end) : ra->size;
+	return true;
+}
+
 void page_cache_sync_ra(struct readahead_control *ractl,
 		unsigned long req_count)
 {
@@ -645,6 +665,11 @@ void page_cache_async_ra(struct readahead_control *ractl,
 	expected = round_down(ra->start + ra->size - ra->async_size,
 			1UL << order);
 	if (index == expected) {
+		if (req_count > 4UL * ra->ra_pages) {
+			if (!ra_rest_of_request(ra, ra->start + ra->size, index + req_count, max_pages))
+				return;
+			goto readit;
+		}
 		ra->start += ra->size;
 		ra->size = get_next_ra_size(ra, max_pages);
 		ra->async_size = ra->size;
@@ -664,6 +689,11 @@ void page_cache_async_ra(struct readahead_control *ractl,
 	if (!start || start - index > max_pages)
 		return;
 
+	if (req_count > 4UL * ra->ra_pages) {
+		if (!ra_rest_of_request(ra, start, index + req_count, max_pages))
+			return;
+		goto readit;
+	}
 	ra->start = start;
 	ra->size = start - index;	/* old async_size */
 	ra->size += req_count;
