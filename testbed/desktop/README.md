@@ -22,6 +22,7 @@ Only the parts a change touches (no release result, exit status 2):
     testbed/desktop/check.py --only windows                         # relaunch, steam, windows, game, desktop, devices, close
     testbed/desktop/check.py --only game --only desktop
     TB_GUEST_MIB=3584 testbed/desktop/check.py --only windows       # a smaller guest
+    TB_GAME='{"want": {"gpu": 3800, "own": 500, "read": 1815, "files": 2048}}' testbed/desktop/check.py --only game      # a smaller game: what is late without a memory shortage?
     testbed/desktop/check.py judge testbed/artifacts/desktop/RUN    # judge a saved run again
 
 ## What happens in the run
