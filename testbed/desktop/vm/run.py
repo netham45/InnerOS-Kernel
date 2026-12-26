@@ -269,7 +269,9 @@ def sound():
     play = f'python3 -c {shlex.quote(make)} | pw-cat -p --raw --format s16 --rate 48000 --channels 2 -'
     server = f'unix:{SERVER}/pulse'
     with open(drive.RUN / 'tone.raw', 'wb') as out:
-        recorder = subprocess.Popen(['rtprio', '6', 'parec', '-s', server, '-d', 'tv.monitor', '--raw', '--format=s16le', '--rate=48000', '--channels=1'], stdout=out)
+        # The null sink renders 2 s of silence at once when no stream wants less, and hands them to a recorder even if a stream comes back a moment later: 2 s that were never on
+        # the air.  No loudspeaker reads that far ahead, and with a recorder that wants 100 ms this one does not either.
+        recorder = subprocess.Popen(['rtprio', '6', 'parec', '-s', server, '-d', 'tv.monitor', '--latency-msec=100', '--raw', '--format=s16le', '--rate=48000', '--channels=1'], stdout=out)
         played = guest(f'systemd-run --user --quiet --wait --collect -p RuntimeMaxSec=60 bash -o pipefail -c {shlex.quote(play)} && echo played', 90)
         time.sleep(1)
         recorder.terminate()
