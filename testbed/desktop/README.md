@@ -9,7 +9,7 @@ One short run of the real Bazzite desktop (KWin, Plasma, Steam) on our whole sta
 Each REV is a commit or tag of `~/ps5_wayland`, `~/lkl-freebsd`, `~/inneros/inneros-usbipd` and `~/inneros/InnerOS-Launcher`; without one it's that
 repo's HEAD. Uncommitted changes are not in it. The launcher isn't tested: its commit only goes into the result, and publishing needs it.
 
-- The run takes about 10 minutes, building a new version before it 3 to 10 more. What was built is used again.
+- The run takes about 12 minutes, building a new version before it 3 to 10 more. What was built is used again.
 - It builds the core in one of kvmhost's three build places (`build-place.sh`: 2 GiB and 4 CPUs each, once 6 GiB are free), everything else in one build VM (4 GiB, once 8 are free, `build-vm.lock`), and holds `desk.lock` only for the run, which needs 20 GiB there. It waits for all of them.
 - From the game's start until the desktop's programs are back it has kvmhost to itself: builds stand still (they go on by themselves), and it holds `build-vm.lock`,
   `game.lock` and `small.lock`. `host.json` says how many CPUs others used all the same: `others_cpus` on kvmhost, `outside_cpus` on the machine around it.
@@ -19,7 +19,7 @@ repo's HEAD. Uncommitted changes are not in it. The launcher isn't tested: its c
 
 Only the parts a change touches (no release result, exit status 2):
 
-    testbed/desktop/check.py --only windows                         # relaunch, steam, windows, game, desktop, devices, close
+    testbed/desktop/check.py --only windows                         # relaunch, steam, windows, game, desktop, devices, close, poweroff
     testbed/desktop/check.py --only game --only desktop
     TB_GUEST_MIB=3584 testbed/desktop/check.py --only windows       # a smaller guest
     TB_GAME='{"want": {"gpu": 3800, "own": 500, "read": 1815, "files": 2048}}' testbed/desktop/check.py --only game      # a smaller game: what is late without a memory shortage?
@@ -36,6 +36,7 @@ Only the parts a change touches (no release result, exit status 2):
    20 level changes while the desktop around it is used: menu, resolutions, zoom, 120 Hz, overview.
 4. The game quits. A bigger program takes everything, the menu is opened beside it (it has to be on the picture within 2 s), then the desktop's programs come back.
 5. Files are written, and the session is closed in the middle of it. Every file a program was told is saved is compared, and the file system is checked.
+6. The next session is powered off with the command of Linux's own menu. The core has to stop beside the compositor, which isn't killed.
 
 ## Read the result
 
@@ -57,7 +58,7 @@ What stands in for the console, and what the check can't see, is at the top of `
 ## The evidence
 
 Each run has a directory in `testbed/artifacts/desktop/`: `verdict.json`, `rows.json`, `shots/` (the picture after every step, the pointer included),
-`steps.jsonl`, `stats.jsonl`, `core-ring.log`, `gpud.log`, `guest-journal.txt`, `launch-1/` (the session that was killed), and `compositor-backtrace.txt`
+`steps.jsonl`, `stats.jsonl`, `core-ring.log`, `gpud.log`, `guest-journal.txt`, `launch-1/` (the session that was killed), `power-off/` (the one that was powered off), and `compositor-backtrace.txt`
 after a crash.
 
 # Tests on GitHub

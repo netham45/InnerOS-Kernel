@@ -96,6 +96,7 @@ RULES = {
     'game_memory': 'a bigger program gets everything, the desktop stays smooth',
     'programs_back': 'the desktop\'s programs are usable at once afterwards',
     'close': 'closing while the disk is busy loses nothing',
+    'power_off': "powering off from Linux's menu ends the session",
     # from the logs
     'buffers_refused': 'no GPU buffer refused',
     'submissions_refused': 'no GPU command submission refused',
@@ -109,7 +110,7 @@ RULES = {
     'crashes': 'no program crashed or was killed',
     'kernel_quiet': 'the kernel stays quiet',
 }
-PARTS = ('relaunch', 'steam', 'windows', 'killed', 'game', 'desktop', 'devices', 'close')
+PARTS = ('relaunch', 'steam', 'windows', 'killed', 'game', 'desktop', 'devices', 'close', 'poweroff')
 
 
 

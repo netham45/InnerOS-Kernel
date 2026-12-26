@@ -3,10 +3,11 @@
 
 A session is frozen and killed, and the next one starts over the same core and disk. Steam opens and downloads, Vulkan windows are looked at, a game's
 load runs with its window on the television while the desktop is used around it, sound plays, a container runs and a USB stick is read. The game quits, a
-bigger program takes everything, the desktop's programs come back, and the session is closed while the disk is busy. Then the disk is compared.
+bigger program takes everything, the desktop's programs come back, and the session is closed while the disk is busy. Then the disk is compared. The
+next session is powered off from Linux's own menu.
 
 rows.json has one entry per rule: passed or not, and what was seen. A rule whose part didn't run is missing there, and check.py calls it "none".
-CONFIG["parts"] says which parts run: relaunch, steam, windows, killed, game, desktop, devices, close."""
+CONFIG["parts"] says which parts run: relaunch, steam, windows, killed, game, desktop, devices, close, poweroff."""
 import array
 import hashlib
 import json
@@ -140,7 +141,7 @@ def freeze():
 
 
 def stop():
-    """The compositor with gpud in it is gone; the core has to stop and give everything back. Returns what isn't right."""
+    """The core has to stop and give everything back: beside the compositor with gpud in it, or after both were killed. Returns what isn't right."""
     bad, start, tries = [], time.monotonic(), 0
     while (r := sh([CTL, 'halt'], timeout=300)).returncode and time.monotonic() - start < 60:
         tries += 1
@@ -587,6 +588,23 @@ def close_busy(disk):
     row('close', files and not bad, '; '.join(bad) or f'{len(files)} saved files are the same, file system clean, stopped in {took} s')
 
 
+def power_off():
+    """Linux is powered off with the desktop's own command, as its menu does. The compositor with gpud in it goes on until the core has stopped, as on the console."""
+    guest('busctl --user call org.kde.Shutdown /Shutdown org.kde.Shutdown logoutAndShutdown', 20)
+    start = time.monotonic()
+    wait_for('the power-off', lambda: re.search(r'"proc_pid1_exits":[1-9]', sh([CTL, 'snapshot', 'core'], timeout=60).stdout), 120, 0.1)
+    off = round(time.monotonic() - start, 1)
+    alive = drive.children['compositor'].poll() is None
+    bad, took = stop()
+    try:
+        drive.children['compositor'].wait(30)
+    except subprocess.TimeoutExpired:
+        bad.append('the compositor did not end')
+    kill()
+    bad += end_module('unload')
+    row('power_off', alive and not bad, '; '.join(bad) or f'Linux was off after {off} s, everything stopped in {took} s' + ('' if alive else ', but the compositor was gone before'))
+
+
 # ---- the run --------------------------------------------------------------------------------------------------------------------
 def main():
     outcome = {'started': time.time()}
@@ -667,6 +685,15 @@ def main():
                 outcome['gpu_end'], outcome['compositor_alive'] = drive.gpu_stats(), drive.children['compositor'].poll() is None
                 if 'close' in PARTS and not outcome.get('dead'):
                     close_busy(disk)
+                    open_session = False
+                if 'poweroff' in PARTS and not outcome.get('dead'):
+                    if not open_session:
+                        drive.RUN = TOP / 'power-off'
+                        drive.RUN.mkdir()
+                        up(disk, True)
+                    power_off()
+        except Dead as error:
+            row('power_off', False, str(error))
         finally:
             drive.stopping.set()
             for child in drive.children.values():
