@@ -18,6 +18,7 @@
 #include <linux/hrtimer.h>
 #include <linux/wait.h>
 #include <linux/init.h>
+#include <linux/sched/rt.h>
 #include <linux/sched/topology.h>
 #include <linux/sched/task.h>
 #ifdef CONFIG_LKL_SMP
@@ -129,6 +130,8 @@ static unsigned int cpu_advisory_notified, cpu_advisory_turn;
 /* All live registrations, including notifications not yet acknowledged. */
 static unsigned int cpu_waiters_total;
 static unsigned int cpu_max_waiters;
+/* The CPUs whose tasks step aside for a thread in line (lkl_cpu_courtesy_sleep), until one has it. */
+static unsigned long cpu_courtesy;
 
 /*
  * Keep host primitives alive while accessors run or sleep. Shutdown adds a

@@ -245,6 +245,8 @@ static void lkl_cpu_commit_hold(struct lkl_cpu *cpu, lkl_thread_t self,
 		lkl_cpu_stats(cpu)->profile.slots[cpu->profile_index].acquisitions++;
 #endif
 		lkl_cpu_acct_hold_begin(cpu, woken ? 0 : 1);
+		if (unlikely(READ_ONCE(cpu_courtesy) & BIT(cpu->id)))
+			__atomic_fetch_and(&cpu_courtesy, ~BIT(cpu->id), __ATOMIC_RELAXED);
 	}
 	if (woken)
 		cpu->handoff_barges = 0;

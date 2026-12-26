@@ -8315,7 +8315,6 @@ int __sched __cond_resched(void)
 {
 	/* A deferred tick must be able to raise need_resched in a long loop. */
 	lkl_cpu_poll_irqs();
-#ifndef CONFIG_LKL_SMP
 	if (unlikely(lkl_cpu_courtesy_due())) {
 		/* Let blocked guest syscalls take the lease (patch 0322). */
 		u64 t0 = lkl_cpu_acct_tsc();
@@ -8324,7 +8323,6 @@ int __sched __cond_resched(void)
 		lkl_cpu_courtesy_done(lkl_cpu_acct_tsc() - t0, 1);
 		return 1;
 	}
-#endif
 #ifdef CONFIG_LKL_SMP
 	if (READ_ONCE(current->thread.ext_user_parked)) {
 		clear_tsk_need_resched(current);
