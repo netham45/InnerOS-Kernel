@@ -646,14 +646,16 @@ void lkl_cpu_courtesy_sleep(void)
  * Lease courtesy with several CPUs.  A thread that comes from its program into Linux, or that a wakeup only posted, is on no runqueue: it stands in line for any CPU,
  * whatever its priority, and gets one that has nothing else to run.  Loads of a game (its threads reclaim, kswapd and the workers write out) had something to run on every
  * CPU for tens of ms, with up to 34 threads in line, the sound's among them.  At a cond_resched() (see above for what that guarantees) a task that has had its CPU for
- * LKL_CPU_COURTESY_NS therefore steps aside while threads are in line; what else is queued on its CPU does the same in its turn.  They are queued again when nobody is in
- * line any more, and after as long as they had at the latest.  A program's thread that is in Linux for so long is put on the runqueue for it: only short calls are in line.
+ * LKL_CPU_COURTESY_NS therefore steps aside while threads are in line; what else is queued on its CPU does the same at once.  They are queued again when nobody is in line
+ * any more, and after as long as they had at the latest; each then has a turn of its own, or it would step aside again right away and never get on.  A program's thread
+ * that is in Linux for so long is put on the runqueue for it: only short calls are in line.
  */
 #define LKL_CPU_COURTESY_NS NSEC_PER_MSEC
 
 bool lkl_cpu_courtesy_due(void)
 {
 	struct lkl_cpu *cpu;
+	u64 since;
 	int nr;
 
 	if (likely(!lkl_cpu_waiters()))
@@ -665,7 +667,8 @@ bool lkl_cpu_courtesy_due(void)
 	if (nr < 0)
 		return false;
 	cpu = &lkl_cpus[nr];
-	return cpu->count == 1 && lkl_tsc_cycles_to_ns(lkl_cpu_acct_tsc() - cpu->acct_start) >= LKL_CPU_COURTESY_NS &&
+	since = max(cpu->acct_start, current->thread.courtesy_turn);
+	return cpu->count == 1 && lkl_tsc_cycles_to_ns(lkl_cpu_acct_tsc() - since) >= LKL_CPU_COURTESY_NS &&
 		(lkl_cpu_any_sleepers() || READ_ONCE(cpu->target_sleepers));
 }
 
@@ -683,6 +686,7 @@ void lkl_cpu_courtesy_sleep(void)
 	WRITE_ONCE(cpu->courtesy, true);
 	schedule_hrtimeout(&at_the_latest, HRTIMER_MODE_REL);
 	finish_wait(&cpu->courtesy_wait, &wait);
+	current->thread.courtesy_turn = lkl_cpu_acct_tsc();
 }
 #endif
 

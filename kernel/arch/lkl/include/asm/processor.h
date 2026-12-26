@@ -177,6 +177,7 @@ struct thread_struct {
 	atomic64_t pending_user_ns;
 	atomic64_t pending_kernel_ns;
 	bool ext_direct_blocked;	/* protected by pi_lock */
+	u64 courtesy_turn;		/* TSC when it had a CPU again after it stepped aside (lkl_cpu_courtesy_sleep) */
 	/* Linux publishes requested under rq/pi_lock; native thread locking
 	 * serializes applied across direct wake and user-return. */
 	struct lkl_host_priority host_priority;
