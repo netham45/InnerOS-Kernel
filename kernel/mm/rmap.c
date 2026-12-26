@@ -2675,7 +2675,6 @@ static void rmap_walk_anon(struct folio *folio,
 				folio_nr_pages(folio));
 
 		VM_BUG_ON_VMA(address == -EFAULT, vma);
-		cond_resched();
 
 		if (rwc->invalid_vma && rwc->invalid_vma(vma, rwc->arg))
 			continue;
@@ -2737,7 +2736,6 @@ lookup:
 			       folio_nr_pages(folio));
 
 		VM_BUG_ON_VMA(address == -EFAULT, vma);
-		cond_resched();
 
 		if (rwc->invalid_vma && rwc->invalid_vma(vma, rwc->arg))
 			continue;
@@ -2753,6 +2751,10 @@ done:
 		i_mmap_unlock_read(mapping);
 }
 
+/*
+ * LKL: a walk has no cond_resched().  It runs with the folio locked, often with a batch of others that no program reaches (migration, reclaim) and always with the lock of all its
+ * mappings: whoever needs one of them would wait until the walker has the CPU again, up to 0.2 s with a game loading.  A walk over 200 mappings takes less than half a ms.
+ */
 void rmap_walk(struct folio *folio, struct rmap_walk_control *rwc)
 {
 	if (unlikely(folio_test_ksm(folio)))
