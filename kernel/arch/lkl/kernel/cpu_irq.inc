@@ -688,6 +688,9 @@ void lkl_cpu_courtesy_sleep(void)
 	__atomic_fetch_or(&cpu_courtesy, BIT(nr), __ATOMIC_RELAXED);
 	schedule_hrtimeout(&nobody_came, HRTIMER_MODE_REL);
 	finish_wait(&lkl_cpus[nr].courtesy_wait, &wait);
+	/* No thread with a task of its own came (a timer's or a device's did): left there, the mark would keep the other CPUs from stepping aside. */
+	if (READ_ONCE(cpu_courtesy) & BIT(nr))
+		__atomic_fetch_and(&cpu_courtesy, ~BIT(nr), __ATOMIC_RELAXED);
 }
 #endif
 
