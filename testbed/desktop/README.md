@@ -11,6 +11,8 @@ repo's HEAD. Uncommitted changes are not in it. The launcher isn't tested: its c
 
 - The run takes about 10 minutes, building a new version before it 3 to 10 more. What was built is used again.
 - It builds the core in one of kvmhost's three build places (`build-place.sh`: 2 GiB and 4 CPUs each, once 6 GiB are free), everything else in one build VM (4 GiB, once 8 are free, `build-vm.lock`), and holds `desk.lock` only for the run, which needs 20 GiB there. It waits for all of them.
+- From the game's start until the desktop's programs are back it has kvmhost to itself: builds stand still (they go on by themselves), and it holds `build-vm.lock`,
+  `game.lock` and `small.lock`. `host.json` says how many CPUs others used all the same: `others_cpus` on kvmhost, `outside_cpus` on the machine around it.
 - Any other build on kvmhost goes through the same places: `ssh kvmhost /root/lanes/build make -j4 ...`.
 - At the end it writes `testbed/artifacts/desktop/release-check-LABEL.json`, or the file `--result` names.
 - Only once, on a kvmhost that has no Bazzite disk yet: `testbed/desktop/check.py image` (about 35 minutes).
@@ -31,7 +33,7 @@ Only the parts a change touches (no release result, exit status 2):
    and Wayland program (`vm/run.py`). Programs are killed while their GPU work waits for them (`vm/gpu_killed.c`).
 3. The game's load starts (`vm/game_load.c`): its window is looked at, windowed and fullscreen, while a USB stick is copied and a tone plays. It goes on with
    20 level changes while the desktop around it is used: menu, resolutions, zoom, 120 Hz, overview.
-4. The game quits. A bigger program takes everything, then the desktop's programs come back.
+4. The game quits. A bigger program takes everything, the menu is opened beside it (it has to be on the picture within 2 s), then the desktop's programs come back.
 5. Files are written, and the session is closed in the middle of it. Every file a program was told is saved is compared, and the file system is checked.
 
 ## Read the result

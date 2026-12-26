@@ -86,16 +86,26 @@ class Watch(threading.Thread):
         return round(max(self.black + [time.monotonic() - self.since if self.since else 0], default=0), 1)
 
 
-def answers(action, seconds=20):
+def answers(action, seconds=20, seen=lambda before, shot: differs(before, shot) > 0.002):
     """How long after `action` the picture changes."""
     before, start = picture(), time.monotonic()
     action()
     while time.monotonic() - start < seconds:
-        shot = picture()
-        if shot and before and differs(before, shot) > 0.002:
-            return round(time.monotonic() - start, 1)
-        time.sleep(0.1)
+        shot, now = picture(), time.monotonic()
+        if shot and before and seen(before, shot):
+            return round(now - start, 1)
+        time.sleep(0.05)
     return None
+
+
+def menu(action):
+    """How long after `action` the menu is there: it covers the lower left corner above the panel, where nothing else of ours is. Any change will not do:
+    the terminal scrolls all the time."""
+    def corner(shot):
+        w, h, data = shot
+        x, wide, rows = w // 100, w // 6, range(h * 6 // 10, h * 9 // 10, 4)
+        return wide, len(rows), b''.join(data[(y * w + x) * 3:(y * w + x + wide) * 3] for y in rows)
+    return answers(action, seen=lambda before, shot: before[:2] == shot[:2] and differs(corner(before), corner(shot)) > 0.5)
 
 
 # ---- launching ------------------------------------------------------------------------------------------------------------
@@ -487,7 +497,7 @@ def desktop():
     big, small = CONFIG['display'], CONFIG['small']
     watch, slow = Watch(), []
     step('cursor', cursor, changes=False)
-    menu = answers(lambda: drive.click(0.0085, 0.977))      # the menu's button in the corner: only a pointer that points right opens it
+    opens = menu(lambda: drive.click(0.0085, 0.977))        # the menu's button in the corner: only a pointer that points right opens it
     drive.save('menu')
     keys(ESC)
     step(f'resolution {small}', mode(small), settle=3)
@@ -500,7 +510,7 @@ def desktop():
     step('overview', lambda: keys(META, W), settle=1.5)
     step('close the overview', lambda: keys(ESC))
     black = watch.end()
-    row('desktop', black <= 1 and menu is not None, f'black for at most {black} s; the menu opens {menu} s after the click' if menu else 'the click did not open the menu')
+    row('desktop', black <= 1 and opens is not None, f'black for at most {black} s; the menu opens {opens} s after the click' if opens else 'the click did not open the menu')
     row('refresh_120', fast == '120 Hz', str(fast))
 
 
@@ -521,13 +531,15 @@ def after_game(play, before):
     thread = threading.Thread(target=lambda: holder.update(out=guest(f'cd game && timeout 200 ./game_load big 0 {play.own} 15; echo "exit $?"', 230) or 'no answer'))
     thread.start()
     time.sleep(12)
-    smooth = answers(lambda: keys(META))                    # KWin and the panel go on while everything is taken
+    pressed = time.time()
+    smooth = menu(lambda: keys(META))                       # KWin and the panel go on while everything is taken
+    drive.save('menu-beside')
     keys(ESC)
     thread.join()
     out = holder['out'].strip()
     seen = (game.rows(out) or [{}])[-1]
     bad = over('game_memory', seen) + ([] if smooth is not None and smooth <= 2 else [f'the menu opened after {smooth} s'])
-    row('game_memory', out.endswith('exit 0') and not bad, {'too much': bad, **seen} if seen else out[-300:])
+    row('game_memory', out.endswith('exit 0') and not bad, {'too much': bad, 'menu_s': smooth, 'menu_at': round(pressed, 1), **seen} if seen else out[-300:])
     back = [answers(lambda: keys(ALT, TAB)) for _ in range(2)]
     row('programs_back', None not in back and max(back) <= 2, f'switching to them took {back} s')
 
@@ -615,11 +627,13 @@ def main():
             time.sleep(5)
             if 'devices' in PARTS:
                 others += [beside('container', container), beside('usb', usb_stick), beside('sound', sound), beside('controller', controller)]
+            moved = [time.time()]
             place(False)
             window = game.look(False)
+            moved.append(time.time())
             place(True)
             full = game.look(True)
-            row('game_window', window['passed'] and full['passed'], {'window': window['said'], 'fullscreen': full['said']})
+            row('game_window', window['passed'] and full['passed'], {'window': window['said'], 'fullscreen': full['said'], 'placed_at': [round(t, 1) for t in moved]})
             row('no_copy', *way_to_display())
             place(False)
         if 'desktop' in PARTS:

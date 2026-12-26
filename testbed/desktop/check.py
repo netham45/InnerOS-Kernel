@@ -372,6 +372,32 @@ def hold(what, command):
     return holder
 
 
+# From the game's start until the desktop's programs are back the session has kvmhost to itself: with builds beside it on the same cores everything in it took
+# twice as long. The builds stand still meanwhile (build-place.sh puts them all in one slice). Whatever happens here, they go on when this ends.
+ALONE = """slice=/sys/fs/cgroup/build.slice/cgroup.freeze
+systemctl start build.slice; trap 'echo 0 > $slice' EXIT; echo 1 > $slice; timeout 1200 "$@\""""
+
+
+class Alone:
+    """Stops the builds, and measures how alone the session was."""
+
+    def __init__(self):
+        self.holder, self.before = hold('the builds to stand still', f'bash -c {shlex.quote(ALONE)} alone'), self.used()
+
+    @staticmethod
+    def used():
+        """Seconds: now, CPU time of the whole machine, of everything on kvmhost (a container on it) and of the session's VM, time in which somebody waited for a CPU."""
+        said = kvm(f"date +%s.%N; grep '^cpu ' /proc/stat; grep usage_usec /sys/fs/cgroup/cpu.stat; cut -d ')' -f 2 /proc/$(cat /root/klkl/slot{SLOT}/qemu.pid)/stat; "
+                   "grep some /proc/pressure/cpu").stdout.splitlines()
+        machine, session = [int(n) for n in said[1].split()[1:9]], [int(n) for n in said[3].split()[11:13]]
+        return float(said[0]), (sum(machine) - machine[3] - machine[4]) / 100, int(said[2].split()[1]) / 1e6, sum(session) / 100, int(said[4].split('total=')[1]) / 1e6
+
+    def end(self):
+        wall, machine, kvmhost, session, waited = (b - a for a, b in zip(self.before, self.used()))
+        self.holder.terminate()
+        return {'seconds': round(wall), 'others_cpus': round((kvmhost - session) / wall, 2), 'outside_cpus': round((machine - kvmhost) / wall, 2), 'waited_percent': round(100 * waited / wall, 2)}
+
+
 def idle_cpus():
     """How many of kvmhost's CPUs did nothing during three seconds, or only builds, which give way (build-place.sh)."""
     a, b = ([int(n) for n in line.split()[1:9]] for line in kvm("grep '^cpu ' /proc/stat; sleep 3; grep '^cpu ' /proc/stat").stdout.splitlines())
@@ -414,7 +440,8 @@ def make_image():
 
 
 # ---- one session --------------------------------------------------------------------------------------------------------
-def session(core, frontend, usbipd, a, parts):
+def session(core, frontend, usbipd, a, parts, beside):
+    """beside() is called when others may work beside it again."""
     deployment = json.loads(kvm(f'cat {STORE}/image/deployment.json').stdout)
     ostree, mounts = bazzite_boot(deployment)
     config = {'core': core, 'frontend': frontend, 'usbipd': usbipd, 'parts': list(parts), 'game': {}, 'pads': '"--pad-input"' in git(ROOT, 'show', f'{a.core}:tools/lklctl/lklctl.c'), 'guest_mib': GUEST_MIB, 'host_mib': HOST_MIB, 'guest_cpus': VM_CPUS,
@@ -433,6 +460,7 @@ def session(core, frontend, usbipd, a, parts):
         kvm(f'gcc -O2 -x c -o {tool} - -ldl -lpthread && {HOST_TO_VM} root@127.0.0.1 "cat > /root/{program}" < {tool}; r=$?; rm -f {tool}; exit $r',
             input=(HERE / f'vm/{program}.c').read_text())
     log(f'the run: {", ".join(parts)}')
+    alone, host = None, {}
     with subprocess.Popen([*VM_SSH, 'root@127.0.0.1', f'python3 {TB}/testbed/desktop/vm/run.py {remote}/config.json {remote}'],
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
         # SIGINT: it saves the evidence and stops the guest
@@ -444,14 +472,20 @@ def session(core, frontend, usbipd, a, parts):
                 if line.startswith('{"row"'):
                     row = json.loads(line)
                     log(f"{'ok  ' if row['passed'] else 'FAIL'} {RULES[row['row']]}: {row['seen'][:300]}")
+                    if alone and row['row'] == 'programs_back':
+                        host, alone = alone.end(), None
+                        beside()
                 elif line.startswith('{'):
                     row = json.loads(line)
                     log(f"     {row['n']:3} {row['step']}: " + ('NO CHANGE' if row.get('stopped') else f"{row.get('changed_s', '-')} s"))
+                    if row['step'] == 'open Konsole' and 'game' in parts:           # the last step but one before the game
+                        alone = Alone()
                 elif line.startswith(('DEAD', 'Traceback')):
                     log(' ', line.strip())
         overrun.cancel()
-    pressure = re.search(r'some .*avg300=([\d.]+)', kvm('cat /proc/pressure/cpu').stdout)[1]
-    (out / 'host.json').write_text(json.dumps({'cpu_pressure_300s': float(pressure)}))
+        if alone:
+            host = alone.end()
+    (out / 'host.json').write_text(json.dumps(host))
     run(['rsync', '-a', '--exclude=*.img', '--exclude=*.core', '-e', shlex.join(VM_SSH), f'root@127.0.0.1:{remote}/', f'{out}/'], timeout=600)
     return out
 
@@ -578,8 +612,8 @@ def show(verdict, out):
     print(f"     compositor with gpud: {' MiB, '.join(map(str, verdict['compositor_mib']))} MiB resident at rest, halfway and at the end")
     print(f"\n{'PASS' if verdict['passed'] else 'FAIL'}: {verdict['steps']} steps in {verdict['seconds']} s; evidence in {out}")
     host = Path(out) / 'host.json'
-    if host.exists() and (pressure := json.loads(host.read_text())['cpu_pressure_300s']) > 15:
-        print(f'{HOST} was overloaded at the end (programs waited for a CPU {pressure:.0f} % of the time): a FAIL for slowness needs a second run')
+    if host.exists() and (others := json.loads(host.read_text()).get('others_cpus', 0)) > 1:
+        print(f'others used {others} CPUs of {HOST} beside the game: a FAIL for slowness needs a second run')
     return 0 if verdict['passed'] else 1
 
 
@@ -625,12 +659,14 @@ def main():
         parts = [part for part in PARTS if part in only]
         checks, evidence, broken = {}, [], ''
         pieces = core, _, frontend, usbipd = prepare(a.core, a.frontend, a.usbipd)
-        desk, started = lane('desk'), time.monotonic()
+        # nobody else's VM or test beside the game either; taken before this VM takes the memory that who holds build-vm may be waiting for
+        desk, others, started = lane('desk'), [lane(name) for name in ('build-vm', 'game', 'small') if 'game' in parts], time.monotonic()
+        beside = lambda: [lock.terminate() for lock in others]
         try:
             vm_up(VM_MIB)
             wait_for_cpus()
             load(pieces)
-            evidence.append(session(core, frontend, usbipd, a, parts))
+            evidence.append(session(core, frontend, usbipd, a, parts, beside))
             verdict = judge(evidence[0])
             show(verdict, evidence[0])
             checks, broken = verdict['checks'], verdict['broken']
@@ -640,6 +676,7 @@ def main():
             if not a.keep:
                 harness('reset', timeout=300)
                 kvm(f'rm -rf /dev/shm/dgate-slot{SLOT} {STORE}/upper{SLOT}.raw')
+            beside()
             desk.terminate()
         print(f'the run with its VM: {(time.monotonic() - started) / 60:.1f} min')
         return write_result(a.result or ROOT / f'testbed/artifacts/desktop/release-check-{a.label}.json', a, checks, evidence, broken)
