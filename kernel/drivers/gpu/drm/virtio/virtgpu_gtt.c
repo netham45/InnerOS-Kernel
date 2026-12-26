@@ -362,10 +362,10 @@ static u64 vgtt_available(enum vgtt_class cls, bool told)
 /* ---- limits ---- */
 
 /*
- * Freed storage younger than VGTT_PENDING_YOUNG is about to come back: its bytes, counted up to @enough (a level is thousands of buffers, and every thread that waits
- * asks again for each that came back).  The pending list is oldest first.  vgtt.lock held.
+ * Freed storage younger than VGTT_PENDING_YOUNG is about to come back: its bytes, or with @blocks those that come as whole 2 MiB blocks, counted up to @enough (a level
+ * is thousands of buffers, and every thread that waits asks again for each that came back).  The pending list is oldest first.  vgtt.lock held.
  */
-static u64 vgtt_young_pending(u64 enough)
+static u64 vgtt_young_pending(u64 enough, bool blocks)
 {
 	struct virtio_gpu_gtt *g;
 	u64 bytes = 0;
@@ -373,7 +373,10 @@ static u64 vgtt_young_pending(u64 enough)
 	list_for_each_entry_reverse(g, &vgtt.pending, pend) {
 		if (bytes >= enough || !time_before(jiffies, g->since + VGTT_PENDING_YOUNG))
 			break;
-		bytes += g->bytes;
+		if (!blocks)
+			bytes += g->bytes;
+		else if (g->blks[0].kind == VGTT_WHOLE)		/* its whole blocks come first; a screen's piece goes back to its area */
+			bytes += round_down(g->bytes, VGTT_BLOCK);
 	}
 	return bytes;
 }
@@ -438,7 +441,7 @@ static int vgtt_charge(enum vgtt_class cls, u64 bytes, struct vgtt_owner *owner)
 			spin_unlock(&vgtt.lock);
 			return 0;
 		}
-		helps = vgtt_ledger_fits(&vgtt.led, cls, bytes, available + vgtt_young_pending(vgtt.led.promised + bytes));
+		helps = vgtt_ledger_fits(&vgtt.led, cls, bytes, available + vgtt_young_pending(vgtt.led.promised + bytes, false));
 		seq = vgtt.freed_pages;
 		spin_unlock(&vgtt.lock);
 		left = (long)(deadline - jiffies);
@@ -589,23 +592,23 @@ static bool vgtt_reclaim(void)
 
 /*
  * A game that starts a new level has just freed the old one: its memory is on the way back (vgtt.pending), and nobody has to be swapped out for it.  True: some
- * came.  When none does for VGTT_RETURN_WAIT, the next buffers do not wait for it either, until some comes.  A buffer waits that long in all, not for each of its blocks:
- * others may take what comes.
+ * came.  Only when that is enough blocks for all that was promised: a desktop frees a window's texture every moment, and all loading threads waited for it, then made
+ * room all the same.  When none comes for VGTT_RETURN_WAIT, the next buffers do not wait for it either, until some does.  A buffer waits that long in all, not for each
+ * of its blocks: others may take what comes.
  */
 static bool vgtt_wait_returning(const struct vgtt_clock *clock)
 {
 	const long whole = (long)(clock->start + VGTT_RETURN_WAIT - jiffies);
-	struct virtio_gpu_gtt *g;
+	u64 seq, need;
 	bool soon;
 	long left;
-	u64 seq;
 
 	if (whole <= 0)
 		return false;
 	spin_lock(&vgtt.lock);
 	seq = vgtt.freed_pages;
-	g = list_empty(&vgtt.pending) ? NULL : list_last_entry(&vgtt.pending, struct virtio_gpu_gtt, pend);
-	soon = g && time_before(jiffies, g->since + VGTT_PENDING_YOUNG) && (seq != vgtt.stuck.freed_pages || !time_before(jiffies, vgtt.stuck.until));
+	need = max_t(u64, round_up(vgtt.led.promised, VGTT_BLOCK), VGTT_BLOCK);
+	soon = (seq != vgtt.stuck.freed_pages || !time_before(jiffies, vgtt.stuck.until)) && vgtt_young_pending(need, true) >= need;
 	spin_unlock(&vgtt.lock);
 	if (!soon)
 		return false;
@@ -1197,7 +1200,7 @@ static int vgtt_oom_notify(struct notifier_block *nb, unsigned long unused, void
 		return NOTIFY_OK;
 	}
 	spin_lock(&vgtt.lock);
-	young = vgtt_young_pending(1);
+	young = vgtt_young_pending(1, false);
 	seq = vgtt.freed_pages;
 	spin_unlock(&vgtt.lock);
 	if (!young)
