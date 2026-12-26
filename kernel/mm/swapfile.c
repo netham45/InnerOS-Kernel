@@ -1326,6 +1326,19 @@ void get_zero_swap_page(struct folio *folio, swp_entry_t *entry)
 static unsigned int zram_cluster_next[MAX_SWAPFILES];
 static bool zram_kept_off[MAX_SWAPFILES];	/* swapoff() has begun */
 
+static unsigned long swap_disk_share(const struct swap_info_struct *si)
+{
+	return si->pages / 4 * 3;
+}
+
+unsigned long swap_disk_slots(void)
+{
+	struct swap_info_struct *si = swap_disk();
+
+	return si ? swap_disk_share(si) : 0;
+}
+EXPORT_SYMBOL_GPL(swap_disk_slots);
+
 int swap_disk_alloc(swp_entry_t slots[], int nr)
 {
 	struct swap_info_struct *si = swap_disk();
@@ -1337,7 +1350,7 @@ int swap_disk_alloc(swp_entry_t slots[], int nr)
 	spin_lock(&si->lock);
 	if ((si->flags & (SWP_WRITEOK | SWP_FS_OPS)) == SWP_WRITEOK && si->highest_bit &&
 	    !READ_ONCE(zram_kept_off[si->type]) &&
-	    si->inuse_pages + nr <= si->pages / 2) {
+	    si->inuse_pages + nr <= swap_disk_share(si)) {
 		n = cluster_alloc_swap(si, 1, nr, slots, 0, &zram_cluster_next[si->type]);
 		atomic_long_sub(n, &nr_swap_pages);
 	}

@@ -3,6 +3,8 @@
  * (zstd, half of memory, priority 100, no backing device).
  *   cold   a program's memory is swapped out and not used again, another's is used every few seconds.  Nothing moves while memory is free.  Then a game wants more than is
  *          free: the first one's pages leave memory for the disk, the second one's stay in zram, the game fits.  All of it comes back as it was, also after swapoff.
+ *   full   idle programs have swapped out more than the size the distribution gave zram, and are on the disk.  Then a game uses more than fits, but would fit compressed: what
+ *          it swaps out stays in memory, and the game reads next to nothing from the disk.
  *   race   programs use their pages while these are on their way to the disk and back, and the disk is taken away and added again meanwhile.
  */
 #define _GNU_SOURCE
@@ -107,14 +109,15 @@ static uint64_t next(uint64_t *s)
 	return *s;
 }
 
-/* Half of a page is random: it compresses to half. */
+static unsigned noise = WORDS / 2;	/* so much of a page is random and does not compress: half */
+
 static void fill(uint64_t *p, uint64_t id)
 {
 	uint64_t s = id * 0x9e3779b97f4a7c15ull | 1;
 
-	for (unsigned i = 0; i < WORDS / 2; i++)
+	for (unsigned i = 0; i < noise; i++)
 		p[i] = next(&s);
-	for (unsigned i = WORDS / 2; i < WORDS; i++)
+	for (unsigned i = noise; i < WORDS; i++)
 		p[i] = id;
 }
 
@@ -122,10 +125,10 @@ static int right(const uint64_t *p, uint64_t id)
 {
 	uint64_t s = id * 0x9e3779b97f4a7c15ull | 1;
 
-	for (unsigned i = 0; i < WORDS / 2; i++)
+	for (unsigned i = 0; i < noise; i++)
 		if (p[i] != next(&s))
 			return 0;
-	for (unsigned i = WORDS / 2; i < WORDS; i++)
+	for (unsigned i = noise; i < WORDS; i++)
 		if (p[i] != id)
 			return 0;
 	return 1;
@@ -227,6 +230,56 @@ static void cold(void)
 	CHECK(wrong(hot, HOT, 1ull << 32) == 0);
 	munmap(idle, COLD);
 	munmap(hot, HOT);
+}
+
+#define FULL_ZRAM (128 * MIB)	/* what the distribution asks for in `full` */
+#define FULL_IDLE (384 * MIB)
+
+static void full(void)
+{
+	uint64_t *idle = program(FULL_IDLE, 1), *game, s = 1;
+	long before, used, reads = 0, read_kib = 0;
+	double start, ms = 0;
+	size_t size, n;
+	const int rounds = 4;
+
+	CHECK(madvise(idle, FULL_IDLE, MADV_PAGEOUT) == 0);
+	nap(31);
+
+	/* A quarter of a page of the game's does not compress.  It uses three halves of the memory there is for it: with a third of it compressed it fits. */
+	before = zram_bytes();
+	noise = WORDS / 4;
+	size = (number("/proc/meminfo", "MemTotal:", 0) * 1024 - 160 * MIB) / 2 * 3 & -PAGE;
+	n = size / PAGE;
+	game = program(size, 1ull << 40);
+	start = now();
+	while (now() - start < 5 || (now() - start < 60 && disk_pages() / 256 < (long)(FULL_IDLE / MIB) / 10 * 9))	/* the idle programs' pages leave memory */
+		CHECK(right(game + next(&s) % n * WORDS, 1) >= 0);
+	for (int round = 0; round < rounds; round++) {
+		const long requests = disk_requests(), kib = number("/sys/block/ubda/stat", NULL, 2) / 2;
+		size_t bad = 0;
+
+		start = now();
+		for (size_t i = 0; i < n; i++) {
+			const size_t at = next(&s) % n;
+
+			bad += !right(game + at * WORDS, (1ull << 40) + at);
+		}
+		CHECK(bad == 0);
+		reads += disk_requests() - requests;
+		read_kib += number("/sys/block/ubda/stat", NULL, 2) / 2 - kib;
+		ms += (now() - start) * 1000;
+	}
+	used = number("/proc/swaps", "zram0", 1);
+	printf("RESULT full: game_mib=%zu zram_before_mib=%ld zram_mib=%ld zram_slots_used_mib=%ld idle_on_disk_mib=%ld; a round of the game: disk_reads=%ld read_mib=%ld ms=%.0f\n", size >> 20,
+	       before >> 20, zram_bytes() >> 20, used >> 10, disk_pages() / 256, reads / rounds, read_kib / rounds / 1024, ms / rounds);
+	CHECK(reads / rounds < (long)n / 200);
+	munmap(game, size);
+
+	/* What the idle programs swapped out is still right, also what found no place on zram. */
+	noise = WORDS / 2;
+	CHECK(wrong(idle, FULL_IDLE, 1) == 0);
+	munmap(idle, FULL_IDLE);
 }
 
 static atomic_int stop, away;	/* away: the disk goes, and there is no room for the hog without it */
@@ -346,28 +399,35 @@ static void race(void)
 int main(int argc, char **argv)
 {
 	const char *name = "cold";
+	unsigned long zram = ZRAM;
 	char size[32];
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	CHECK(mount("proc", "/proc", "proc", 0, NULL) == 0 && mount("dev", "/dev", "devtmpfs", 0, NULL) == 0 && mount("sys", "/sys", "sysfs", 0, NULL) == 0);
 	for (int i = 1; i < argc; i++)
-		if (!strcmp(argv[i], "race"))
-			name = "race";
+		if (!strcmp(argv[i], "race") || !strcmp(argv[i], "full"))
+			name = argv[i];
+	if (!strcmp(name, "full"))
+		zram = FULL_ZRAM;
 	swap_on("/dev/ubda", DISK, -1);
 	put("/sys/block/zram0/comp_algorithm", "zstd");
-	snprintf(size, sizeof(size), "%lu", ZRAM);
+	snprintf(size, sizeof(size), "%lu", zram);
 	put("/sys/block/zram0/disksize", size);
-	swap_on("/dev/zram0", ZRAM, 100);
+	/* mkswap takes the device's own size */
+	swap_on("/dev/zram0", number("/sys/block/zram0/size", NULL, 0) * 512ul, 100);
 
 	if (!strcmp(name, "race"))
 		race();
+	else if (!strcmp(name, "full"))
+		full();
 	else
 		cold();
 
 	/* Nothing is left behind on the disk, and both devices can go. */
 	CHECK(swapoff("/dev/zram0") == 0);
 	nap(0.5);
-	CHECK(disk_pages() == 0);
+	/* but the swap header, which mkswap wrote and nobody reads again */
+	CHECK(disk_pages() <= 1);
 	if (!strcmp(name, "race"))
 		CHECK(disk_used_kib() < 1024);
 	put("/sys/block/zram0/reset", "1");

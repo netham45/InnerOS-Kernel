@@ -3,7 +3,7 @@
 
 Usage: tests/zram_writeback_uml_host.py --source LINUX_TREE --work DIR [--jobs N]
   LINUX_TREE  an extracted copy of the pinned upstream commit (kernel/.upstream), e.g. `git -C vendor/lkl archive <pin> | tar x -C DIR`; files are added to it.
-Two boots: `cold` with the driver as it is; `race` with every page idle at once, so that pages are freed, read and written while they are on their way.
+Three boots: `cold` and `full` with the driver as it is; `race` with every page idle at once, so that pages are freed, read and written while they are on their way.
 Exit status 0 = every check passed.
 """
 import argparse, os, re, subprocess, sys
@@ -22,6 +22,8 @@ CONFIG = ['CONFIG_64BIT=y', 'CONFIG_PRINTK=y', 'CONFIG_BUG=y', 'CONFIG_TTY=y', '
           'CONFIG_ZRAM_WRITEBACK_SWAP=y', 'CONFIG_DEBUG_KERNEL=y', 'CONFIG_PROVE_LOCKING=y', 'CONFIG_DEBUG_ATOMIC_SLEEP=y', 'CONFIG_DEBUG_LIST=y',
           'CONFIG_SLUB_DEBUG=y', 'CONFIG_SLUB_DEBUG_ON=y']
 
+BOOTS = (('cold', '512M'), ('full', '512M'), ('race', '256M'))
+
 
 def put(path, text):
     if not path.exists() or path.read_text() != text:
@@ -34,6 +36,7 @@ def main():
     ap.add_argument('--source', type=Path, required=True)
     ap.add_argument('--work', type=Path, required=True)
     ap.add_argument('--jobs', type=int, default=2)
+    ap.add_argument('--only', choices=[b[0] for b in BOOTS], help='one boot of them')
     a = ap.parse_args()
     src, work = a.source.resolve(), a.work.resolve()
     out, test = work / 'kernel', ROOT / 'tests/zram_writeback_uml'
@@ -59,8 +62,10 @@ def main():
 
     driver, ok = (ROOT / 'kernel' / ZRAM).read_text(), True
     assert driver.count(IDLE) == 1
-    for name, mem in (('cold', '512M'), ('race', '256M')):
-        put(src / ZRAM, driver if name == 'cold' else driver.replace(IDLE, '#define ZRAM_IDLE_SEC\t0\n'))
+    for name, mem in BOOTS:
+        if a.only not in (None, name):
+            continue
+        put(src / ZRAM, driver if name != 'race' else driver.replace(IDLE, '#define ZRAM_IDLE_SEC\t0\n'))
         build = subprocess.run(make + ['linux'], capture_output=True, text=True)
         print(''.join(line + '\n' for line in build.stderr.splitlines() if 'zram' in line or 'swapfile' in line))
         if build.returncode:

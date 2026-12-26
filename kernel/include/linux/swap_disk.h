@@ -10,10 +10,12 @@ struct block_device_operations;
 struct notifier_block;
 
 /*
- * InnerOS: slots of the swap disk for pages that zram moves out of memory (mm/swapfile.c).  The best swap device that is not memory gives them while it is less than half
- * full (vm_swap_full()'s rule): the rest is for pages that have no other place.  A slot has one user and goes back with swap_free().
+ * InnerOS: slots of the swap disk for pages that zram moves out of memory (mm/swapfile.c).  The best swap device that is not memory gives them while it is less than three
+ * quarters full: the rest is for pages that have no other place.  A slot has one user and goes back with swap_free().
  */
 int swap_disk_alloc(swp_entry_t slots[], int nr);
+/* How many slots that are, all in all; 0: there is no swap disk. */
+unsigned long swap_disk_slots(void);
 /* Where a slot is.  The caller holds it. */
 struct block_device *swap_disk_sector(swp_entry_t slot, sector_t *sector);
 

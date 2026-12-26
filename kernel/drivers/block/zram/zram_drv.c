@@ -575,6 +575,9 @@ retry:
  * Reclaim starts it (a shrinker), a worker does it, and it stops when reclaim does.  A page is idle if it was swapped out ZRAM_IDLE_SEC ago and nobody asked for it since;
  * one that is in use is read back, which frees its slot here.
  *
+ * A page that left still has its place on the zram device, where its program's page table points.  So the device is larger than the distribution asked for, by what the swap
+ * disk takes (zram_disk_room): else pages nobody uses fill it, and what programs in use swap out goes to the disk at once, uncompressed, and is read back page by page.
+ *
  * The pages leave in chunks of 64 KiB, the block the host stores.  A page's table element is its chunk's address plus its place in the chunk.  Slots are freed under swap's
  * spinlocks, where no other swap slot may be freed: the worker gives them back.
  */
@@ -590,6 +593,12 @@ struct zram_chunk {
 
 static struct kmem_cache *zram_chunk_cache;
 static struct workqueue_struct *zram_wb_wq;
+
+/* Bytes the device gets beyond its size for the pages that will be on the swap disk.  A device with a backing device of its own has none there. */
+static u64 zram_disk_room(struct zram *zram)
+{
+	return zram->backing_dev ? 0 : (u64)swap_disk_slots() << PAGE_SHIFT;
+}
 
 static struct zram_chunk *zram_chunk_of(unsigned long element)
 {
@@ -673,6 +682,7 @@ static void zram_free_dead_slots(struct zram *zram)
 	}
 }
 #else
+static u64 zram_disk_room(struct zram *zram) { return 0; }
 static void zram_chunk_put(struct zram *zram, unsigned long element) {}
 #endif
 
@@ -940,6 +950,7 @@ static int read_from_bdev(struct zram *zram, struct page *page,
 	return -EIO;
 }
 
+static u64 zram_disk_room(struct zram *zram) { return 0; }
 static void free_block_bdev(struct zram *zram, unsigned long blk_idx) {};
 #endif
 
@@ -2685,7 +2696,7 @@ static ssize_t disksize_store(struct device *dev,
 		goto out_unlock;
 	}
 
-	disksize = PAGE_ALIGN(disksize);
+	disksize = PAGE_ALIGN(disksize) + zram_disk_room(zram);
 	if (!zram_meta_alloc(zram, disksize)) {
 		err = -ENOMEM;
 		goto out_unlock;
