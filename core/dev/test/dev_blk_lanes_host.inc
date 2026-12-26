@@ -143,6 +143,43 @@ static void t_urgent_read_first(uint32_t first_class, uint32_t then_class)
     dev_blk_file_test_no_cap = 1;
 }
 
+/* More short reads than the disk can serve keep coming.  One that nobody waited for when it came, and a long one, still have their turn: another thread waits for them by now
+ * (a page fault that finds its page being read).  Before: neither ran until the others stopped, 1 to 2 s in a game's level. */
+static void t_reads_have_their_turn(void)
+{
+    enum { ROUNDS = 60, EACH = 8, DISK = 40 << 20 };
+    struct drv d;
+    struct blkreq later, wide, last = { 0 };
+    uint32_t small = 4096, big = 256u << 10;
+    void *page;
+
+    CHECK_EQ(begin_queues(LKL_BOOT_F_DISK_SWAP, DISK, DISK, &d, 1), 0);
+    dev_blk_file_test_no_cap = 0;
+    atomic_store(&g_read_delay_all_us, 20000);
+    for (int round = 0; round < ROUNDS; round++) {
+        for (int i = 0; i < EACH; i++) {
+            page = arena_alloc(small);
+            last = blk_submit_q(&d, 0, 0, (uint64_t)(round * EACH + i) * 128, 1, &page, &small, 1);
+        }
+        if (round == 2) {
+            page = arena_alloc(small);
+            later = blk_submit_q(&d, 0, 0, (uint64_t)(ROUNDS * EACH) * 128, 1, &page, &small, 1);
+            later.hdr->prio = 3u << 13;
+            page = arena_alloc(big);
+            wide = blk_submit_q(&d, 0, 0, (uint64_t)(ROUNDS * EACH + 8) * 128, 1, &page, &big, 1);
+        }
+        drv_notify(&d, 0);
+        usleep(5000);
+    }
+    CHECK_EQ(*last.status, 0xaa);           /* the disk is still behind */
+    CHECK_EQ(*later.status, 0);
+    CHECK_EQ(*wide.status, 0);
+    CHECK(drv_wait_used(&d, 0, ROUNDS * EACH + 2, 8000));
+    atomic_store(&g_read_delay_all_us, 0);
+    end();
+    dev_blk_file_test_no_cap = 1;
+}
+
 /* A read-lane thread (and the short-read worker) that parents a read crossing a stripe boundary must never run a piece of a WRITE.  Nine part files of 8 GiB (the part count is
  * fixed by the set size; sparse files), 256 KiB stripes.  Six plain writes on parts 3..8 plus one wide write over stripes 0..2 (parts 0..2) fill the seven writer lanes, all held in
  * the host.  Two small reads that cross the stripe 9 / stripe 10 boundary then become fan-out parents: stripe 9 is part 0, whose piece owner is the wide write's first piece, so their

@@ -145,7 +145,7 @@ struct blk_job {
 #define BLK_RETRY_MS 10u
 #define BLK_READ_MISS_MAX 8u            /* reads of a disk waiting for or in host calls; past it only reads the cache holds are picked */
 #define BLK_READ_MISS_RT 2u             /* ... and this many more for the guest's realtime threads, and this many fewer for what nobody waits for yet */
-#define BLK_READ_PASSES 16u             /* reads that may overtake one that nobody waited for when it came: somebody may by now */
+#define BLK_READ_PASSES 16u             /* reads that may overtake one that nobody waited for when it came, or a long one: somebody waits for it by now */
 #define BLK_IDLE_MS 5000u               /* safety bound of an idle wait; every producer wakes a worker, so this is not a poll */
 
 struct swl;                             /* a swap disk's layout, dev_blk_swap.inc */
@@ -206,6 +206,7 @@ struct dev_blk {
     u32 ready_part_first, ready_part_last, wide_queued;
     u32 active_read_bytes, active_write_bytes;
     u32 read_streak;                     /* priority reads selected while a writer was queued */
+    u32 bulk_passed;                     /* short reads selected since the oldest long one could have been */
     int stopping;
     u32 sync_failed;                    /* parts whose teardown fsync failed (set by the closing worker) */
     int close_req;                      /* 0 none, 1 requested, 2 running, 3 done */
@@ -913,7 +914,11 @@ int dev_blk_test_no_layout;             /* host tests of the scheduler on a swap
 static u32
 blk_miss_max(const struct blk_job *j)
 {
-    return BLK_READ_MISS_MAX + dev_blk_urgency(j->io.prio) * BLK_READ_MISS_RT - BLK_READ_MISS_RT;
+    const u32 urgency = dev_blk_urgency(j->io.prio);
+
+    if (urgency == 0 && j->passed >= BLK_READ_PASSES)
+        return BLK_READ_MISS_MAX;       /* its turn: with fewer calls allowed it would never run while the disk is busy */
+    return BLK_READ_MISS_MAX + urgency * BLK_READ_MISS_RT - BLK_READ_MISS_RT;
 }
 
 /* Under b->lock.  Short reads wait in the order of their urgency, and then of their arrival. */
@@ -937,17 +942,21 @@ blk_small_read_queue(struct blk_queue *q, struct blk_job *job)
 static struct blk_job *
 blk_pick_read(struct dev_blk *b, int urgent_only)
 {
-    struct blk_queue *q = &b->small_reads;
+    const int bulk_turn = b->reads.first != NULL && b->bulk_passed >= BLK_READ_PASSES;
     struct blk_job *prev, *j;
 
     if (b->readers + b->writers >= b->worker_limit + b->read_lanes)
         return NULL;
     /* Avoid a full bulk-queue scan for every page fault while retaining FIFO
-     * within each size class and reserving a worker for short reads. */
-    for (int small = 1; small >= urgent_only; small--, q = &b->reads) {
-        if (!small && (b->bulk_readers + b->writers >= b->worker_limit - 1 ||
+     * within each size class and reserving a worker for short reads. Short
+     * ones go first, but a long one has its turn after BLK_READ_PASSES. */
+    for (int turn = 0; turn < 2; turn++) {
+        const int small = turn != bulk_turn ? 0 : 1;
+        struct blk_queue *q = small ? &b->small_reads : &b->reads;
+
+        if (!small && ((urgent_only && !bulk_turn) || b->bulk_readers + b->writers >= b->worker_limit - 1 ||
                        b->active_read_bytes >= BLK_BULK_READ_BYTES))
-            break;
+            continue;
         prev = NULL;
         for (j = q->first; j != NULL; prev = j, j = j->next) {
             int miss = 1;
@@ -973,6 +982,11 @@ blk_pick_read(struct dev_blk *b, int urgent_only)
             if (!small) {
                 b->bulk_readers++;
                 b->active_read_bytes += j->read_bytes;
+                b->bulk_passed = 0;
+                for (struct blk_job *w = b->small_reads.first; w != NULL; w = w->next)
+                    w->passed += w->passed < BLK_READ_PASSES;
+            } else {
+                b->bulk_passed += b->reads.first != NULL;
             }
             blk_unlink(q, prev, j);
 #if DEV_BLK_PROFILE
