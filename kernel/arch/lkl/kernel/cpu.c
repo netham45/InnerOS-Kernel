@@ -103,7 +103,8 @@ struct lkl_cpu {
 	unsigned int acct_hint;
 	/* Return addresses of the lkl_cpu_get() that began the current hold. */
 	unsigned long acct_pc, acct_caller_pc;
-	/* Tasks that stepped aside here for a thread in line (lkl_cpu_courtesy_sleep). */
+	/* Tasks that stepped aside here for the threads in line (lkl_cpu_courtesy_sleep). */
+	bool courtesy;
 	wait_queue_head_t courtesy_wait;
 #if defined(PS5_HOTPATH) && PS5_HOTPATH
 	u64 hold_start_ns;
@@ -132,8 +133,6 @@ static unsigned int cpu_advisory_notified, cpu_advisory_turn;
 /* All live registrations, including notifications not yet acknowledged. */
 static unsigned int cpu_waiters_total;
 static unsigned int cpu_max_waiters;
-/* The CPUs whose tasks step aside for a thread in line (lkl_cpu_courtesy_sleep), until one has it (lkl_cpu_courtesy_wake). */
-static unsigned long cpu_courtesy;
 
 /*
  * Keep host primitives alive while accessors run or sleep. Shutdown adds a
