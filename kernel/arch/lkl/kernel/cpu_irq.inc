@@ -674,7 +674,7 @@ bool lkl_cpu_courtesy_due(void)
 
 void lkl_cpu_courtesy_sleep(void)
 {
-	ktime_t nobody_came = us_to_ktime(200);
+	ktime_t nobody_came = 200 * NSEC_PER_USEC;
 	int nr = lkl_cpu_self();
 	DEFINE_WAIT(wait);
 
