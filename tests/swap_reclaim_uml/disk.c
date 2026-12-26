@@ -3,6 +3,8 @@
  * The host side of the swap disk for tests/swap_reclaim_uml_host.py: a virtio-blk device with two queues, driven by the repo's own virtio_blk.c.  Its 3.5 GiB live in
  * memory: the test's pages hold one word each, so a page is kept as that word, and whole only if there is more in it.  It answers as core/dev/dev_blk_swap.inc does on the console: a write is done when it is copied into 8 MiB of buffers, which seven writers empty at
  * 64 KiB per 1.9 ms each (230 MB/s), and otherwise waits its turn; a read takes 1.9 ms, twenty at once.  The times are those of the pf297 session.
+ * With disk.root=1 it is the root disk of the desktop check instead: a read takes 0.5 ms, a write is done when it is written, three at once, and every two seconds one of
+ * them takes 0.8 s, as some did there behind a game's reads.
  */
 #include <linux/delay.h>
 #include <linux/hrtimer.h>
@@ -27,6 +29,13 @@
 #define QUEUES		2
 #define RING		1024
 #define T_SWAPMAP	0x20000001U
+#define ROOT_WRITERS	3
+#define ROOT_READ_NS	500000ULL
+#define ROOT_LATE_NS	800000000ULL
+#define ROOT_LATE_EVERY	2000000000ULL
+
+static bool root;
+module_param(root, bool, 0444);
 
 struct disk_req {
 	struct list_head node;
@@ -52,9 +61,9 @@ static struct {
 	struct hrtimer timer;
 	struct disk_queue q[QUEUES];
 	unsigned int nq;
-	struct list_head writes, reads, reading;
-	unsigned int readers;
-	u64 buffered, last;
+	struct list_head writes, writing, reads, reading;
+	unsigned int readers, writers;
+	u64 buffered, last, late;
 	u64 *word;		/* of each page of the disk: what is in it, if that is one word at its start */
 	void **whole;		/* the page itself otherwise */
 } disk;
@@ -165,7 +174,7 @@ static enum hrtimer_restart disk_tick(struct hrtimer *t)
 	out = (now - disk.last) * WRITERS * SZ_64K / HOST_NS;
 	disk.last = now;
 	disk.buffered -= min(out, disk.buffered);
-	while ((r = list_first_entry_or_null(&disk.writes, struct disk_req, node)) && disk.buffered + r->len <= BUFFERS) {
+	while (!root && (r = list_first_entry_or_null(&disk.writes, struct disk_req, node)) && disk.buffered + r->len <= BUFFERS) {
 		list_del(&r->node);
 		disk_copy(r, true);
 		disk.buffered += r->len;
@@ -182,9 +191,26 @@ static enum hrtimer_restart disk_tick(struct hrtimer *t)
 	while (disk.readers < READERS && (r = list_first_entry_or_null(&disk.reads, struct disk_req, node))) {
 		list_move_tail(&r->node, &disk.reading);
 		disk.readers++;
-		r->due = now + HOST_NS;
+		r->due = now + (root ? ROOT_READ_NS : HOST_NS);
 	}
-	busy = !list_empty(&disk.writes) || !list_empty(&disk.reading);
+	list_for_each_entry_safe(r, next, &disk.writing, node) {
+		if (r->due > now)
+			continue;
+		list_del(&r->node);
+		disk.writers--;
+		disk_copy(r, true);
+		disk_answer(r);
+	}
+	while (root && disk.writers < ROOT_WRITERS && (r = list_first_entry_or_null(&disk.writes, struct disk_req, node))) {
+		list_move_tail(&r->node, &disk.writing);
+		disk.writers++;
+		r->due = now + HOST_NS * DIV_ROUND_UP(r->len, SZ_64K);
+		if (now - disk.late > ROOT_LATE_EVERY) {
+			disk.late = now;
+			r->due = now + ROOT_LATE_NS;
+		}
+	}
+	busy = !list_empty(&disk.writes) || !list_empty(&disk.writing) || !list_empty(&disk.reading);
 	for (i = 0; i < disk.nq; i++) {
 		done[i] = disk.q[i].done;
 		disk.q[i].done = false;
@@ -223,7 +249,7 @@ static void disk_reset(struct virtio_device *vdev)
 static u64 disk_features(struct virtio_device *vdev)
 {
 	return BIT_ULL(VIRTIO_F_VERSION_1) | BIT_ULL(VIRTIO_BLK_F_SEG_MAX) | BIT_ULL(VIRTIO_BLK_F_BLK_SIZE) | BIT_ULL(VIRTIO_BLK_F_FLUSH) |
-	       BIT_ULL(VIRTIO_BLK_F_MQ) | BIT_ULL(61) | BIT_ULL(62);	/* the live-page map of a swap disk; solid state */
+	       BIT_ULL(VIRTIO_BLK_F_MQ) | (root ? 0 : BIT_ULL(61)) | BIT_ULL(62);	/* the live-page map of a swap disk; solid state */
 }
 
 static int disk_finalize(struct virtio_device *vdev)
@@ -325,6 +351,7 @@ static int __init disk_init(void)
 		return -ENOMEM;
 	spin_lock_init(&disk.lock);
 	INIT_LIST_HEAD(&disk.writes);
+	INIT_LIST_HEAD(&disk.writing);
 	INIT_LIST_HEAD(&disk.reads);
 	INIT_LIST_HEAD(&disk.reading);
 	hrtimer_init(&disk.timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);

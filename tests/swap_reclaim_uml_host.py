@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Programs swapped out while a game fills memory, in a real kernel: a User-Mode Linux build of the pinned tree with this repo's reclaim, swap and page-fault code
-(mm/) and its virtio_blk.c, on a disk as fast as the console's (tests/swap_reclaim_uml/).
+(mm/) and its virtio_blk.c, on a disk as fast as the console's (tests/swap_reclaim_uml/). Then the same kernel with that disk as the root disk: a program changes pages
+of a mapped file while another writes all it can.
 
 Usage: tests/swap_reclaim_uml_host.py --source LINUX_TREE --work DIR [--jobs N] [--kernel DIR] [--measure]
   LINUX_TREE  an extracted copy of the pinned upstream commit (kernel/.upstream), e.g. `git -C vendor/lkl archive <pin> | tar x -C DIR`; files are added to it.
@@ -13,13 +14,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = ['mm/' + n for n in ('filemap.c', 'memory.c', 'page_alloc.c', 'page_io.c', 'swap.h', 'swap_state.c', 'swapfile.c', 'swap_slots.c', 'vmscan.c')] + \
-        ['include/linux/' + n for n in ('mm.h', 'mmu_notifier.h', 'sched.h', 'swap_disk.h')] + ['drivers/block/virtio_blk.c', 'block/blk-settings.c']
+        ['include/linux/' + n for n in ('mm.h', 'mmu_notifier.h', 'sched.h', 'swap_disk.h')] + ['drivers/block/virtio_blk.c', 'block/blk-settings.c', 'block/blk-wbt.c']
 CONFIG = ['CONFIG_64BIT=y', 'CONFIG_PRINTK=y', 'CONFIG_TTY=y', 'CONFIG_STDERR_CONSOLE=y', 'CONFIG_NULL_CHAN=y', 'CONFIG_BINFMT_ELF=y', 'CONFIG_PROC_FS=y',
           'CONFIG_BLK_DEV_INITRD=y', 'CONFIG_FUTEX=y', 'CONFIG_POSIX_TIMERS=y', 'CONFIG_HIGH_RES_TIMERS=y', 'CONFIG_MULTIUSER=y', 'CONFIG_DEVTMPFS=y', 'CONFIG_SHMEM=y',
           'CONFIG_TMPFS=y', 'CONFIG_BLOCK=y', 'CONFIG_BLK_DEV=y', 'CONFIG_BLK_WBT=y', 'CONFIG_BLK_WBT_MQ=y', 'CONFIG_SWAP=y', 'CONFIG_COMPACTION=y', 'CONFIG_MIGRATION=y',
           'CONFIG_ADVISE_SYSCALLS=y', 'CONFIG_VM_EVENT_COUNTERS=y', 'CONFIG_VIRTIO_UML=y', 'CONFIG_VIRTIO_BLK=y',
-          'CONFIG_SCHEDSTATS=y']
+          'CONFIG_SCHEDSTATS=y', 'CONFIG_PROC_SYSCTL=y']
 LIMIT_US = 100000    # no thread waits longer than this for a lock or a page, whoever else is being swapped out
+MAPPED_US = 400000   # one write of the root disk takes 800 ms: a page fault that waited for it to end took as long
+WRITTEN_MIB = 1000   # and the others go on beside it (1213 MiB; 734 when they all waited)
 LOCK_P99_US = 1000   # and the game's other thread isn't held up at all in 99 of 100 rounds, while six of its threads reclaim (2 to 14 ms when they did it under its locks)
 
 
@@ -79,19 +82,27 @@ def main():
         sys.stderr.write(build.stderr[-6000:])
         return 1
 
-    p = subprocess.run(['timeout', '300', 'setarch', '-R', str(out / 'linux'), 'mem=704M', 'movablecore=528M', 'con=null', 'con0=null,fd:1', 'console=tty0', 'loglevel=5', 'panic=-1'],
-                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, TMPDIR=str(work)), text=True, errors='replace',
-                       start_new_session=True)    # a panicking UML kernel kills its process group
-    print(p.stdout)
-    ok = 'DONE 0' in p.stdout and not re.search(r'FAIL|BUG|WARNING|Out of memory', p.stdout)
+    said = ''
+    for more in ([], ['disk.root=1', '--', 'root']):
+        p = subprocess.run(['timeout', '300', 'setarch', '-R', str(out / 'linux'), 'mem=704M', 'movablecore=528M', 'con=null', 'con0=null,fd:1', 'console=tty0', 'loglevel=5', 'panic=-1', *more],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, TMPDIR=str(work)), text=True, errors='replace',
+                           start_new_session=True)    # a panicking UML kernel kills its process group
+        said += p.stdout
+    print(said)
+    ok = said.count('DONE 0') == 2 and not re.search(r'FAIL|BUG|WARNING|Out of memory', said)
     if not a.measure:
-        waits = re.findall(r'RESULT (\S+ (?:lock|grow|swapin)) .*max_us=(\d+)', p.stdout)
-        ok = ok and len(waits) == 9
+        waits = re.findall(r'RESULT (\S+ (?:lock|grow|swapin|mapped)) .*max_us=(\d+)', said)
+        ok = ok and len(waits) == 10
         for what, us in waits:
-            if int(us) > LIMIT_US:
-                print(f'FAIL {what}: longest wait {us} us, limit {LIMIT_US}')
+            limit = MAPPED_US if what.endswith('mapped') else LIMIT_US
+            if int(us) > limit:
+                print(f'FAIL {what}: longest wait {us} us, limit {limit}')
                 ok = False
-        p99 = re.search(r'RESULT six-threads lock .*p99_us=(\d+)', p.stdout)
+        written = re.search(r'RESULT root written_mib=(\d+)', said)
+        if not written or int(written.group(1)) < WRITTEN_MIB:
+            print(f'FAIL root: writes stand still behind a late one: {written and written.group(1)} MiB, at least {WRITTEN_MIB}')
+            ok = False
+        p99 = re.search(r'RESULT six-threads lock .*p99_us=(\d+)', said)
         if p99 and int(p99.group(1)) > LOCK_P99_US:
             print(f'FAIL six-threads lock: 99 of 100 waits up to {p99.group(1)} us, limit {LOCK_P99_US}')
             ok = False

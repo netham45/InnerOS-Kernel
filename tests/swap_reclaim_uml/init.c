@@ -268,7 +268,77 @@ static void swap_on(const char *dev)
 	CHECK(swapon(dev, 0) == 0);
 }
 
-int main(void)
+/*
+ * With disk.root=1: a program changes a few pages of a file it has mapped, as systemd's journal does, while another writes all it can into the same file and others read.
+ * Writeback comes past those pages with the disk full of the other's writes, and keeps the page it is at locked until it may send it: the program's page fault waits for that.
+ * It may once there is room for a write, not only when the last one is done: one of them is late every two seconds.
+ */
+static void *reader(void *arg)
+{
+	const int fd = open("/dev/vda", O_RDONLY | O_DIRECT);
+	unsigned seed = 1 + (long)arg;
+	void *page = NULL;
+
+	CHECK(posix_memalign(&page, PAGE, PAGE) == 0);
+	while (!game_stop)
+		if (pread(fd, page, PAGE, rand_r(&seed) % (GAME / PAGE) * PAGE) != (ssize_t)PAGE)
+			CHECK(!"read");
+	close(fd);
+	return NULL;
+}
+
+static void *writer(void *arg)
+{
+	const int fd = open("/dev/vda", O_RDWR);
+	uint64_t *data = calloc(1, MIB);
+
+	(void)arg;
+	for (unsigned n = 0; !game_stop; n++) {
+		data[0] = n;
+		if (pwrite(fd, data, MIB, n % 64 * MIB) != (ssize_t)MIB)
+			CHECK(!"write");
+		nap_us(2000);
+	}
+	close(fd);
+	return NULL;
+}
+
+static void put(const char *name, const char *value)
+{
+	const int fd = open(name, O_WRONLY);
+
+	CHECK(fd >= 0 && write(fd, value, strlen(value)) == (ssize_t)strlen(value));
+	close(fd);
+}
+
+static void mapped(void)
+{
+	enum { PAGES = 8, READERS = 12, SECONDS = 15 };
+	const int fd = open("/dev/vda", O_RDWR);
+	uint64_t *m = mmap(NULL, 2 * PAGES * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 65 * MIB), end = now_us() + SECONDS * 1000000ull;
+	pthread_t t[READERS + 1];
+
+	CHECK(m != MAP_FAILED);
+	put("/proc/sys/vm/dirty_bytes", "268435456");		/* no one is made to wait for writing too much: that is not what is timed */
+	put("/proc/sys/vm/dirty_background_bytes", "4194304");
+	for (long i = 0; i <= READERS; i++)
+		CHECK(pthread_create(&t[i], NULL, i ? reader : writer, (void *)i) == 0);
+	first(50);
+	for (unsigned n = 1; now_us() < end; n++) {
+		uint64_t start = now_us();
+
+		m[n % PAGES * 2 * 512] = n;		/* every second page: neighbours would go to the disk together */
+		note(&lock_times, now_us() - start);
+		nap_us(500);
+	}
+	game_stop = 1;
+	for (int i = 0; i <= READERS; i++)
+		pthread_join(t[i], NULL);
+	printf("RESULT root written_mib=%ld\n", vmstat("nr_written") / 256);
+	show("root", "mapped", &lock_times);
+}
+
+int main(int argc, char **argv)
 {
 	int p[2], st;
 	char c;
@@ -282,6 +352,11 @@ int main(void)
 	memset(sh, 0, sizeof(*sh));
 	memset(&lock_times, 0, sizeof(lock_times));
 	CHECK(mlock(sh, sizeof(*sh)) == 0);
+	if (argc > 1 && !strcmp(argv[1], "root")) {
+		mapped();
+		printf("DONE %d\n", fails);
+		reboot(RB_POWER_OFF);
+	}
 	swap_on("/dev/vda");
 	for (int n = 0; n < 3; n++) {
 		const char *name = (const char *[]){ "game-like", "six-threads", "buffers" }[n];
