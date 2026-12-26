@@ -335,8 +335,8 @@ def game_disk():
 
 def fast_disks(vm_mib):
     """Disks nearer to the console's: kvmhost's own turn, so a page took milliseconds that the console's drive has in 0.1 ms. The game's files and the
-    swap disk are in memory (only what is written: 4 GiB of swap in this run); what the guest writes to its root goes to a file, and an fsync waits for
-    no disk."""
+    swap disk are in memory (only what is written: 4 GiB of swap in this run); what the guest writes to its root goes to a file, past kvmhost's memory, and
+    an fsync waits for no disk."""
     ram, files = f'/dev/shm/dgate-slot{SLOT}', game_disk()
     kvm(f'rm -rf {ram}')
     room(vm_mib + 7168)

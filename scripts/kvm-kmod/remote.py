@@ -572,7 +572,8 @@ def start(tier, timeout, forwards, cpu_model, mem_mib=DEFAULT_MEM_MIB, smp=DEFAU
     for path in data_disk:              # the third disk (vtbd2 in FreeBSD) and those after it, never written
         command += ["-drive", f"file={path},format=raw,if=virtio,readonly=on"]
     for path in scratch_disk:
-        command += ["-drive", f"file={path},format=raw,if=virtio,cache=unsafe"]
+        # Not through kvmhost's memory: ZFS lets 860 MB gather there, and then every write waits until they are on its disks, 1 to 7 s
+        command += ["-drive", f"file={path},format=raw,if=virtio,cache.direct=on,cache.no-flush=on"]
     if usb_stick:
         command += ["-device", "qemu-xhci,id=xhci", "-blockdev", f"driver=file,filename={usb_stick},node-name=stick",
                     "-device", "usb-storage,bus=xhci.0,drive=stick,serial=INNEROS-STICK"]
