@@ -3874,6 +3874,7 @@ int main(void)
     t_fx_writes_pass_flush();
     t_fx_join_until_gone();
     t_fx_synced_after_fsync();
+    t_fx_no_bfs_no_file_rules();
     t_fx_sync_locks_nounwind();
     t_fx_bfs_map_limit();
     t_fx_reset_forgets_swapmap();

@@ -335,6 +335,49 @@ static void t_fx_reads_wait_for_busy_file(void)
     dev_blk_file_test_no_cap = 1;
 }
 
+/* Without Sony's file system there are no block maps and no such lock.  One big file, written all the time, is read by many threads all over: before, each read waited until no
+ * write ran, 50 ms at most, and they went to the disk one by one, so in the desktop check a page fault took up to a second behind the others.  Now eight are in the host at
+ * once, beside a write that does not end. */
+static void t_fx_no_bfs_no_file_rules(void)
+{
+    enum { READS = 8 };
+    struct drv d;
+    void *p[1 + READS];
+    long quickest = 1000;
+
+    dev_blk_file_test_no_cap = 0;
+    g_ki.bfs_fbc_sync = NULL;
+    g_fx_map_shift = 16;                                        /* every block its own map window */
+    CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
+    const long reads = atomic_load(&g_read_calls);
+    const unsigned used = fx_used(&d);
+
+    atomic_store(&g_write_gate_off, -2);
+    (void)fx_req(&d, 1, 0, 65536, &p[0]);
+    for (long until = now_ms() + 1000; atomic_load(&g_write_gate_entered) < 1 && now_ms() < until;)
+        usleep(500);
+    atomic_store(&g_read_gate_off, -2);                         /* the reads stay in the host, too */
+    for (int i = 0; i < READS; i++)
+        (void)fx_req(&d, 0, (uint64_t)(2 + i) * 128, 4096, &p[1 + i]);
+    CHECK(fx_until(&g_read_calls, reads + READS, 1000));
+    atomic_store(&g_read_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, used + READS, 1000));
+    for (int i = 0; i < 5; i++) {
+        const long start = now_ms();
+
+        fx_read_now(&d, (uint64_t)(2 + READS + i) * 128, 4096);
+        quickest = now_ms() - start < quickest ? now_ms() - start : quickest;
+    }
+    CHECK(quickest < 40);
+    CHECK_EQ(g_write_gate_entered, 1);
+    atomic_store(&g_write_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, used + READS + 6, 5000));
+    end();
+    g_fx_map_shift = 0;
+    g_ki.bfs_fbc_sync = mock_bfs_sync;
+    dev_blk_file_test_no_cap = 1;
+}
+
 /* An fsync takes a share of the write budget. */
 static void t_fx_fsync_counted(void)
 {

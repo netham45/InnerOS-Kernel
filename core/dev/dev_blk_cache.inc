@@ -315,6 +315,7 @@ static struct {
     void *lock;                         /* allocated once; a few instructions at a time */
     u32 users, ext;                     /* disks / innerhostfs calls using the gate */
     u32 blocks, wblocks[2], maps, slow;
+    u8 bfs;                             /* the files are on Sony's BFS: its block maps, its file lock and its reading ahead cost what is said here; elsewhere there are none */
     u32 ext_running;                    /* charged reads of innerhostfs */
     struct blkc_ticket *rq, *wq, *run;
 } gate;
@@ -384,7 +385,7 @@ blkc_start(struct blkc_ticket *t, u64 now)
 }
 
 /* Under gate.lock: age the running calls, then grant what fits, in queue order.  Writes: per class, the first that does not fit holds back its class.  Reads: a read
- * whose file is being written or synced (Sony's file lock), or whose file loads a map, or that needs the busy map slot, is stepped over; the first read that does not fit
+ * whose file is being written or synced (Sony's file lock), or whose file loads a map, or that needs the busy map slot, is stepped over (gate.bfs); the first read that does not fit
  * the block budget holds back the ones behind it, except a disk's only read and, up to BLKC_PASS_LIMIT times, urgent one-block reads.  A realtime thread's read (the
  * scheduler lets BLK_READ_MISS_RT of a disk in) does not wait for the budget.  The words to wake go to wake[]; returns their number. */
 static u32
@@ -425,8 +426,8 @@ blkc_grant(u32 **wake, u32 max)
         __atomic_store_n(&t->granted, 1, __ATOMIC_RELEASE);
     }
     for (pp = &gate.rq; (t = *pp) != NULL && n < max;) {
-        int miss = t->part == NULL || !blkc_mapped(t->part, t->win);
-        int busy = t->part != NULL && (t->part->loading || (!t->map && t->part->wbusy != 0 && now - t->t0 < BLKC_AGE_NS));
+        int miss = gate.bfs && (t->part == NULL || !blkc_mapped(t->part, t->win));
+        int busy = gate.bfs && t->part != NULL && (t->part->loading || (!t->map && t->part->wbusy != 0 && now - t->t0 < BLKC_AGE_NS));
         int fits;
 
 #ifdef LKL_DEV_TEST
@@ -526,7 +527,7 @@ blkc_read_begin(struct blkc_ticket *t, struct file_part *p, u32 *running, u64 of
     t->win = blkc_window(off);
     lkl_host_hlock_lock(gate.lock);
     t->cost = blocks;
-    if (p != NULL) {
+    if (p != NULL && gate.bfs) {
         const int seq = off == p->ra_next;
 
         if ((seq || blocks > 1) && !(seq && p->ra_on))
@@ -689,6 +690,10 @@ blkc_gate_get(void)
             return -1;
         gate.blocks = gate.wblocks[0] = gate.wblocks[1] = gate.maps = gate.slow = gate.ext_running = 0;
         gate.rq = gate.wq = gate.run = NULL;
+        gate.bfs = dev_ki->bfs_fbc_sync != NULL;
+#if LKL_CORE_TEST
+        gate.bfs |= lkl_core_user_option("blk_bfs", 0) != 0;    /* the disk model has them too */
+#endif
         __atomic_store_n(&gate.lock, lock, __ATOMIC_SEQ_CST);
     }
     gate.users++;
