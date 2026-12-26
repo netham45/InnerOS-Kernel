@@ -2753,7 +2753,7 @@ done:
 
 /*
  * LKL: a walk has no cond_resched().  It runs with the folio locked, often with a batch of others that no program reaches (migration, reclaim) and always with the lock of all its
- * mappings: whoever needs one of them would wait until the walker has the CPU again, up to 0.2 s with a game loading.  A walk over 200 mappings takes less than half a ms.
+ * mappings: whoever needs one of them would wait until the walker has the CPU again, up to 0.2 s with a game loading.
  */
 void rmap_walk(struct folio *folio, struct rmap_walk_control *rwc)
 {
