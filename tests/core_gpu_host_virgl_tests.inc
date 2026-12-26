@@ -1261,6 +1261,33 @@ static void test_wl_zc_venus_blob(void)
         CHECK(sc_wait(&qf, &h, NULL, 4000) == VR_OK && gs().sc_frames == frames + 1);
         CHECK(c_ctx_destroy(13) == VR_OK);
     }
+    /* a game's image leaves the display, and one of its fences is done while the server has not answered that yet: the fence behind it is answered, too */
+    {
+        const struct srv_log *bind;
+        struct vreq qa, qb, qu;
+        struct vh h;
+        int conn;
+
+        CHECK(c_ctx_create(14, 4) == VR_OK && c_blob(14, 27, 2, 3, 0x00c0ffee1234567eull, (u64)W * H * 4, 0) == VR_OK);
+        CHECK(sc_set_blob(27, full, W, H, 2, 4 * W, 0) == VR_OK);
+        bind = srv_nth(-1, 0x111, srv_count(-1, 0x111) - 1);
+        conn = bind->conn;
+        n = srv_count(conn, 0x10C);
+        qa = c_submit_post(14, 0, VF_FENCE | VF_RING, 80, "abcd", 4, 4, 1);
+        qb = c_submit_post(14, 0, VF_FENCE | VF_RING, 81, "abcd", 4, 4, 1);
+        CHECK(WAIT_STAT32(fences_pending, 2, 3000));
+        __atomic_store_n(&S.gate_capset, 4, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&S.gate_cmd, 0x10C, __ATOMIC_SEQ_CST);
+        qu = c_res_post(VC_UNREF, 0, 27);
+        CHECK(srv_wait_count(conn, 0x10C, n + 1, 3000));
+        srv_signal(conn, 1, 1);
+        CHECK(sc_wait(&qa, &h, NULL, 4000) == VR_OK && vg_wait(&qb, NULL, 0) != 0);
+        __atomic_store_n(&S.gate_cmd, 0, __ATOMIC_SEQ_CST);
+        CHECK(sc_wait(&qu, &h, NULL, 4000) == VR_OK);
+        srv_signal(conn, 1, 2);
+        CHECK(sc_wait(&qb, &h, NULL, 4000) == VR_OK);
+        CHECK(c_ctx_destroy(14) == VR_OK && gs().ctx_lost == s0.ctx_lost + 1);
+    }
     wl_down_all();
     wm_stop();
     check_baseline("wl-zc-venus-blob");

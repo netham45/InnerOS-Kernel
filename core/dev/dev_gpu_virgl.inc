@@ -2273,15 +2273,17 @@ virgl_attach(struct gpu_dev *g, struct gpu_job *j, struct gpu_ctx *c,
             return;
         }
     } else {
-        GPU_PF_WAIT(j, GPF_WAIT_IMPORT_REPLY, r->id);
-        {
-            struct gpu_hold h;
+        struct gpu_hold h;
 
-            gpu_hold_begin(g, &h, &c->c, c, j);
-            e = vt_virgl_attach(g, &c->c, r->id, &status);
-            gpu_hold_end(g, &h);
-        }
+        GPU_PF_WAIT(j, GPF_WAIT_IMPORT_REPLY, r->id);
+        gpu_hold_begin(g, &h, &c->c, c, j);
+        e = vt_virgl_attach(g, &c->c, r->id, &status);
+        gpu_hold_end(g, &h);
         GPU_PF_UNWAIT(j);
+        virgl_attach_finish(g, j, c, r, e, status);
+        if (h.yielded)
+            gpu_ctx_resumed(g, c);
+        return;
     }
     virgl_attach_finish(g, j, c, r, e, status);
 }
@@ -2858,6 +2860,8 @@ scanout_releases_send(struct gpu_dev *g, const struct vt_conn *only)
                 e = watch_arm(g, c);
             if (e != 0)
                 ctx_lose(g, c, gpu_lost_from_errno(e, GL_SCANOUT));
+            else if (h.yielded)
+                gpu_ctx_resumed(g, c);              /* a fence that was done meanwhile: the wait for the next one goes out */
         }
         at = 0;
     }

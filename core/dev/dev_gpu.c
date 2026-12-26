@@ -3540,7 +3540,7 @@ ctx_mirror_wanted(struct gpu_dev *g, struct gpu_ctx *c, const struct gpu_job *j)
 {
     const u32 slot = ctx_slot(g, c);
     const u64 bit = 1ull << (slot % 64u);
-    u32 i;
+    u32 i, yielded = 0;
 
     c->wants2d = 0;
     for (i = 0; i < GPU_RES_MAX && c->state == GC_LIVE; i++) {
@@ -3567,6 +3567,7 @@ ctx_mirror_wanted(struct gpu_dev *g, struct gpu_ctx *c, const struct gpu_job *j)
         h.rid = r->id;
         e = vt_virgl_attach(g, &c->c, r->id, &status);
         gpu_hold_end(g, &h);
+        yielded |= h.yielded;
         if (e != 0 || watch_arm(g, c) != 0) {
             GPU_IO_ERR(g);
             ctx_lose(g, c, gpu_lost_from_errno(e, GL_ATTACH));
@@ -3575,6 +3576,8 @@ ctx_mirror_wanted(struct gpu_dev *g, struct gpu_ctx *c, const struct gpu_job *j)
             ctx_share_note(g, r, slot);
         }
     }
+    if (yielded)
+        gpu_ctx_resumed(g, c);
 }
 
 static int job_waits(struct gpu_dev *g, struct gpu_job *j);
