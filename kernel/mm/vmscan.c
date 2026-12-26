@@ -6419,7 +6419,7 @@ static bool wait_for_swap_out(struct scan_control *sc, bool *enough)
 	if (node_page_state(pgdat, NR_WRITEBACK) < 2 * SWAP_CLUSTER_MAX * (atomic_read(&pgdat->nr_writeback_throttled) + 1))
 		return false;
 	reclaim_throttle(pgdat, VMSCAN_THROTTLE_WRITEBACK);
-	*enough = user_pages_above(WMARK_MIN);
+	*enough = user_pages_after_reclaim();
 	return true;
 }
 

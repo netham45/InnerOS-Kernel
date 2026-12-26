@@ -685,6 +685,7 @@ static inline void vma_numab_state_free(struct vm_area_struct *vma) {}
 
 /* InnerOS: mm/page_alloc.c */
 bool user_pages_above(enum zone_watermarks mark);
+bool user_pages_after_reclaim(void);
 
 #ifdef CONFIG_PER_VMA_LOCK
 /*

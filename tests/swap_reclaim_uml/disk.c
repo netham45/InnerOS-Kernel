@@ -4,8 +4,13 @@
  * memory: the test's pages hold one word each, so a page is kept as that word, and whole only if there is more in it.  It answers as core/dev/dev_blk_swap.inc does on the console: a write is done when it is copied into 8 MiB of buffers, which seven writers empty at
  * 64 KiB per 1.9 ms each (230 MB/s), and otherwise waits its turn; a read takes 1.9 ms, twenty at once.  The times are those of the pf297 session.
  */
+#include <linux/delay.h>
 #include <linux/hrtimer.h>
+#include <linux/kthread.h>
+#include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/proc_fs.h>
+#include <linux/sizes.h>
 #include <linux/virtio.h>
 #include <linux/virtio_blk.h>
 #include <linux/virtio_config.h>
@@ -265,8 +270,55 @@ static void disk_release(struct device *dev)
 {
 }
 
+/*
+ * What a game that gets its GPU buffers does to everybody else: the pages that move out of a buffer's way take every free page down to MOVES_LEAVE, far below the min
+ * watermark of the movable zone, MOVES_MOST at most.  Here for MOVES_TIME, then they all come back, and again.  A write to /proc/moves starts and ends it.
+ */
+#define MOVES_LEAVE	1024
+#define MOVES_MOST	(SZ_128M >> PAGE_SHIFT)
+#define MOVES_TIME	msecs_to_jiffies(250)
+
+static int moves(void *unused)
+{
+	struct zone *zone = &NODE_DATA(0)->node_zones[ZONE_MOVABLE];
+	struct page *page, *next;
+	LIST_HEAD(pages);
+
+	while (!kthread_should_stop()) {
+		const unsigned long end = jiffies + MOVES_TIME;
+		unsigned int held = 0;
+
+		while (time_before(jiffies, end)) {
+			while (held < MOVES_MOST && zone_page_state(zone, NR_FREE_PAGES) > MOVES_LEAVE &&
+			       (page = alloc_page((GFP_HIGHUSER_MOVABLE & ~__GFP_RECLAIM) | __GFP_MEMALLOC | __GFP_NOWARN))) {
+				list_add_tail(&page->lru, &pages);
+				held++;
+			}
+			usleep_range(500, 1000);
+		}
+		list_for_each_entry_safe(page, next, &pages, lru)
+			__free_page(page);
+		INIT_LIST_HEAD(&pages);
+		schedule_timeout_idle(MOVES_TIME);
+	}
+	return 0;
+}
+
+static ssize_t moves_write(struct file *file, const char __user *buf, size_t n, loff_t *at)
+{
+	static struct task_struct *task;
+
+	if (task)
+		kthread_stop(task);
+	task = task ? NULL : kthread_run(moves, NULL, "moves");
+	return n;
+}
+
+static const struct proc_ops moves_ops = { .proc_write = moves_write };
+
 static int __init disk_init(void)
 {
+	proc_create("moves", 0200, NULL, &moves_ops);
 	disk.word = vzalloc(array_size(DISK_PAGES, sizeof(*disk.word)));
 	disk.whole = vzalloc(array_size(DISK_PAGES, sizeof(*disk.whole)));
 	if (!disk.word || !disk.whole)

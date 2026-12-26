@@ -1012,6 +1012,8 @@ struct task_struct {
 #endif
 	/* InnerOS: what it reads now nobody waits for yet (mm/filemap.c, mm/swap_state.c); drivers/block/virtio_blk.c passes that on. */
 	unsigned			reads_surroundings:1;
+	/* InnerOS: it has reclaimed pages for the page its fault takes next (mm/memory.c vmf_make_room()); mm/page_alloc.c gives that one out and clears this. */
+	unsigned			made_room:1;
 #ifdef CONFIG_PREEMPT_RT
 	struct netdev_xmit		net_xmit;
 #endif

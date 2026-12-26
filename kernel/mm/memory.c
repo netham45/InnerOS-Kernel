@@ -3399,6 +3399,8 @@ static vm_fault_t vmf_make_room(struct vm_fault *vmf)
 
 	if (likely(user_pages_above(WMARK_MIN)))
 		return 0;
+	if (current->made_room && user_pages_after_reclaim())
+		return 0;
 	if ((vmf->flags & (FAULT_FLAG_ALLOW_RETRY | FAULT_FLAG_RETRY_NOWAIT)) != FAULT_FLAG_ALLOW_RETRY || (current->flags & PF_MEMALLOC) ||
 	    tsk_is_oom_victim(current))
 		return 0;
@@ -3407,8 +3409,10 @@ static vm_fault_t vmf_make_room(struct vm_fault *vmf)
 		return 0;
 	release_fault_lock(vmf);
 	folio = folio_alloc(GFP_HIGHUSER_MOVABLE | __GFP_NOWARN, 0);
-	if (folio)
+	if (folio) {
 		folio_put(folio);
+		current->made_room = 1;
+	}
 	return VM_FAULT_RETRY;
 }
 

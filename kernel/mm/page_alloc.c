@@ -3127,6 +3127,18 @@ static inline long __zone_watermark_unusable_free(struct zone *z,
 }
 
 /*
+ * LKL: of the movable zone's min watermark, what only a page that moves out of a GPU buffer's way may take (lkl_move_target), and an allocation that has reclaimed pages
+ * itself (ALLOC_RECLAIMED): it gave more than the one page it takes.  Held to the whole mark it would have to fill all of this again before it gets its page, while a game
+ * takes from it: every program's page fault stood still, up to 0.2 s, until the game had its buffers.
+ */
+static unsigned long lkl_move_pages(const struct zone *z)
+{
+	return zone_idx(z) == ZONE_MOVABLE ? min_t(unsigned long, SZ_32M >> PAGE_SHIFT, zone_managed_pages(z) / 64) : 0;
+}
+
+#define ALLOC_RECLAIMED		0x1000		/* beside mm/internal.h's; only with ALLOC_WMARK_MIN */
+
+/*
  * Return true if free base pages are above 'mark'. For high-order checks it
  * will return true of the order-0 watermark is reached and there is at least
  * one free page of a suitable size. Checking now avoids taking the zone lock
@@ -3138,6 +3150,9 @@ bool __zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
 {
 	long min = mark;
 	int o;
+
+	if (alloc_flags & ALLOC_RECLAIMED)
+		min -= lkl_move_pages(z);
 
 	/* free_pages may go negative - that's OK */
 	free_pages -= __zone_watermark_unusable_free(z, order, alloc_flags);
@@ -3217,17 +3232,28 @@ bool zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
 					zone_page_state(z, NR_FREE_PAGES));
 }
 
-/* InnerOS: would a page for a program come from above this watermark?  A hint (other CPUs allocate meanwhile).  Below WMARK_MIN the allocation has to reclaim first. */
-bool user_pages_above(enum zone_watermarks mark)
+static bool user_pages_ok(enum zone_watermarks mark, unsigned int alloc_flags)
 {
 	const enum zone_type highest = gfp_zone(GFP_HIGHUSER_MOVABLE);
 	struct zoneref *z;
 	struct zone *zone;
 
 	for_each_zone_zonelist(zone, z, node_zonelist(numa_node_id(), GFP_HIGHUSER_MOVABLE), highest)
-		if (zone_watermark_ok(zone, 0, wmark_pages(zone, mark), highest, ALLOC_CMA))
+		if (zone_watermark_ok(zone, 0, wmark_pages(zone, mark), highest, ALLOC_CMA | alloc_flags))
 			return true;
 	return false;
+}
+
+/* InnerOS: would a page for a program come from above this watermark?  A hint (other CPUs allocate meanwhile).  Below WMARK_MIN the allocation has to reclaim first. */
+bool user_pages_above(enum zone_watermarks mark)
+{
+	return user_pages_ok(mark, 0);
+}
+
+/* InnerOS: is there a page for a program that has just reclaimed some?  A hint, too. */
+bool user_pages_after_reclaim(void)
+{
+	return user_pages_ok(WMARK_MIN, ALLOC_RECLAIMED);
 }
 
 static inline bool zone_watermark_fast(struct zone *z, unsigned int order,
@@ -3974,6 +4000,8 @@ __alloc_pages_direct_reclaim(gfp_t gfp_mask, unsigned int order,
 	*did_some_progress = __perform_reclaim(gfp_mask, order, ac);
 	if (unlikely(!(*did_some_progress)))
 		goto out;
+	if (!order)
+		alloc_flags |= ALLOC_RECLAIMED;
 
 retry:
 	page = get_page_from_freelist(gfp_mask, order, alloc_flags, ac);
@@ -4294,6 +4322,12 @@ restart:
 	 * alloc_flags precisely. So we do that now.
 	 */
 	alloc_flags = gfp_to_alloc_flags(gfp_mask, order);
+
+	/* LKL: this page fault has reclaimed already, before it took its locks again (vmf_make_room) */
+	if (!order && can_direct_reclaim && ac->highest_zoneidx == ZONE_MOVABLE && current->made_room) {
+		current->made_room = 0;
+		alloc_flags |= ALLOC_RECLAIMED;
+	}
 
 	/*
 	 * We need to recalculate the starting point for the zonelist iterator
@@ -6055,8 +6089,6 @@ static void setup_per_zone_lowmem_reserve(void)
 	calculate_totalreserve_pages();
 }
 
-#define LKL_MOVE_PAGES	(SZ_32M >> PAGE_SHIFT)	/* what lkl_move_target has to itself */
-
 static void __setup_per_zone_wmarks(void)
 {
 	unsigned long pages_min = min_free_kbytes >> (PAGE_SHIFT - 10);
@@ -6090,8 +6122,7 @@ static void __setup_per_zone_wmarks(void)
 
 			min_pages = zone_managed_pages(zone) / 1024;
 			min_pages = clamp(min_pages, SWAP_CLUSTER_MAX, 128UL);
-			if (zone_idx(zone) == ZONE_MOVABLE)
-				min_pages += min_t(unsigned long, LKL_MOVE_PAGES, zone_managed_pages(zone) / 64);
+			min_pages += lkl_move_pages(zone);
 			zone->_watermark[WMARK_MIN] = min_pages;
 		} else {
 			/*
@@ -6451,7 +6482,7 @@ static void alloc_contig_dump_pages(struct list_head *page_list)
 }
 
 /*
- * LKL: a page to move @src to, for a place that is emptied for the GPU.  Below the movable zone's low mark (LKL_MOVE_PAGES) only these moves take pages: when memory is short
+ * LKL: a page to move @src to, for a place that is emptied for the GPU.  Below the movable zone's low mark (lkl_move_pages) only these moves take pages: when memory is short
  * every page that is freed is taken at once, and the threads that make room for a game's buffers would free memory for everybody else, over and over.  Reclaim comes last.
  */
 static struct folio *lkl_move_target(struct folio *src, unsigned long private)

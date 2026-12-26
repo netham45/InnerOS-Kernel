@@ -6,7 +6,7 @@ Usage: tests/swap_reclaim_uml_host.py --source LINUX_TREE --work DIR [--jobs N] 
   LINUX_TREE  an extracted copy of the pinned upstream commit (kernel/.upstream), e.g. `git -C vendor/lkl archive <pin> | tar x -C DIR`; files are added to it.
   --kernel    another version of this repo's kernel/ directory, to compare with
   --measure   print the times without judging them
-Exit status 0 = every check passed.  Four minutes with the build, 2 CPUs, 2 GiB of memory.
+Exit status 0 = every check passed.  Five minutes with the build, 2 CPUs, 2 GiB of memory.
 """
 import argparse, os, re, subprocess, sys
 from pathlib import Path
@@ -86,7 +86,7 @@ def main():
     ok = 'DONE 0' in p.stdout and not re.search(r'FAIL|BUG|WARNING|Out of memory', p.stdout)
     if not a.measure:
         waits = re.findall(r'RESULT (\S+ (?:lock|grow|swapin)) .*max_us=(\d+)', p.stdout)
-        ok = ok and len(waits) == 6
+        ok = ok and len(waits) == 9
         for what, us in waits:
             if int(us) > LIMIT_US:
                 print(f'FAIL {what}: longest wait {us} us, limit {LIMIT_US}')

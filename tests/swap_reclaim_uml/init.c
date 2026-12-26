@@ -4,7 +4,8 @@
  *   lock     the game's other thread: an mprotect() and a page fault that needs no memory, every 2 ms.  It only needs the locks of the address space.
  *   swapin   another program: a random page of 64 MiB that were swapped out before, every 5 ms.
  *   grow     the filling threads themselves: every read() of 64 KiB into new memory (a first write by the program costs UML 0.1 ms per page, too slow for a game).
- * The game fills its memory from one thread as fast as a game loads, then from six with no pause.
+ * The game fills its memory from one thread as fast as a game loads, then from six with no pause, then from one again while pages that make way for its GPU buffers take
+ * every free page: what a thread has reclaimed it gets a page of all the same.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -208,6 +209,14 @@ static void desktop(int ready)
 	_exit(0);
 }
 
+static void moves(void)
+{
+	int fd = open("/proc/moves", O_WRONLY);
+
+	CHECK(fd >= 0 && write(fd, "1", 1) == 1);
+	close(fd);
+}
+
 static void load(const char *name, unsigned round, unsigned threads)
 {
 	const long out = vmstat("pswpout"), stall = vmstat("allocstall_movable") + vmstat("allocstall_normal");
@@ -274,8 +283,8 @@ int main(void)
 	memset(&lock_times, 0, sizeof(lock_times));
 	CHECK(mlock(sh, sizeof(*sh)) == 0);
 	swap_on("/dev/vda");
-	for (int full = 0; full < 2; full++) {
-		const char *name = full ? "six-threads" : "game-like";
+	for (int n = 0; n < 3; n++) {
+		const char *name = (const char *[]){ "game-like", "six-threads", "buffers" }[n];
 
 		sh->stop = 0;
 		CHECK(pipe(p) == 0);
@@ -283,7 +292,11 @@ int main(void)
 		if (pid == 0)
 			desktop(p[1]);
 		CHECK(read(p[0], &c, 1) == 1);
-		load(name, full + 1, full ? FILLERS : 1);
+		if (n == 2)
+			moves();
+		load(name, n + 1, n == 1 ? FILLERS : 1);
+		if (n == 2)
+			moves();
 		sh->stop = 1;
 		CHECK(waitpid(pid, &st, 0) == pid && st == 0);
 		show(name, "swapin", &sh->swapin);
