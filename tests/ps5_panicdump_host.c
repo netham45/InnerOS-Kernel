@@ -125,6 +125,8 @@ static int evcount(const char *tok)
 /* torn-write budget: bytes that still reach FCRAM (-1 = unlimited) */
 static int64_t tear = -1;
 static uint64_t written_total;
+static uint64_t commit_at[4];                          /* bytes written when the state word became COMPLETE, one per commit */
+static unsigned ncommit;
 static uint8_t icc_msg[PD_ICC_MSG_BYTES];
 static int icc_sends, icc_crash_calls;
 static int fast_time;
@@ -213,6 +215,8 @@ static void t_uc_store32(ps5_u64 dst, ps5_u32 v)
     }
     memcpy((void *)(uintptr_t)dst, &v, 4);
     written_total += 4;
+    if (off == PDF_OFF_STATE && v == PDF_STATE_COMPLETE && ncommit < 4)
+        commit_at[ncommit++] = written_total;
 }
 static void t_thread_info(ps5_u64 td, struct pd_tinfo *o)
 {
@@ -454,6 +458,7 @@ static void fresh(void)
     syncs = 0;
     tear = -1;
     written_total = 0;
+    ncommit = 0;
     icc_sends = icc_crash_calls = 0;
     hang_step = 99;
     hang_released = 0;
@@ -660,8 +665,9 @@ static void test_stage1_content(void)
 /* torn write at every byte ---------------------------------------------------------------------------------------------------------------------------------------------- */
 static void test_torn(void)
 {
+    const uint64_t header = PDF_OFF_STATE + PDF_HDR_BYTES - PDF_OFF_SECTAB + 4;       /* what a commit writes, the state word last */
     struct pd_frame f = mkframe(1);
-    uint64_t total;
+    uint64_t total, at[3];
     uint32_t reflen;
     int64_t k;
     uint8_t oldimg[PDF_REGION_LEN];
@@ -674,14 +680,22 @@ static void test_torn(void)
     assert(pd_stage1(&f, PDF_ENTRY_VPANIC, PDF_MODE_IMMEDIATE, 0, 3) == 0);
     total = written_total;
     reflen = pdf_ld32(FCRAM, PDF_OFF_TOTAL_LEN);
-    assert(check() == PDF_CHECK_OK);
+    assert(check() == PDF_CHECK_OK && !(pdf_ld32(FCRAM, PDF_OFF_FLAGS) & PDF_F_TRUNCATED));
+    assert(ncommit == 3 && commit_at[2] == total && commit_at[0] < 4096);              /* what names the fault is safe in the first 4 KiB */
+    memcpy(at, commit_at, sizeof(at));
     memcpy(refimg, FCRAM, reflen);
     assert(total > reflen && total < 20000);
     memcpy(oldimg, FCRAM, reflen);                                    /* an older, complete dump (seq 1) for the second sweep */
     oldlen = reflen;
     for (pass = 0; pass < 2; pass++) {
         for (k = 0; k <= (int64_t)total + 8; k++) {
+            unsigned done = 0, in_header = 0, i;
             int r;
+
+            for (i = 0; i < 3; i++) {
+                done += (uint64_t)k >= at[i];
+                in_header |= (uint64_t)k > at[i] - header && (uint64_t)k < at[i];
+            }
 
             memset(fcbuf, 0xa5, sizeof(fcbuf));
             if (pass == 1)
@@ -696,12 +710,16 @@ static void test_torn(void)
                 const uint32_t l = pdf_ld32(FCRAM, PDF_OFF_TOTAL_LEN);
                 const int is_new = pdf_ld32(FCRAM, PDF_OFF_SEQ) == (pass == 1 ? 2u : 1u);
 
-                if (is_new)
-                    assert(k >= (int64_t)total && l == reflen);
-                else
+                if (is_new) {
+                    assert((done || in_header) && !memcmp(FCRAM + PDF_HDR_BYTES, refimg + PDF_HDR_BYTES, l - PDF_HDR_BYTES));
+                    assert(sec(PDF_S_REGS, 0, 0) && sec(PDF_S_PANICTEXT, 0, 0) && sec(PDF_S_SONYREC, 0, 0) && sec(PDF_S_THREAD, 0, 0) && sec(PDF_S_BACKTRACE, 0, 0));
+                    assert(!sec(PDF_S_STACK, 0, 0) == (l < pdf_ld32(refimg, PDF_OFF_SECTAB + 16 * 5 + 8) + pdf_ld32(refimg, PDF_OFF_SECTAB + 16 * 5 + 12)));
+                    assert((l == reflen) == !(pdf_ld32(FCRAM, PDF_OFF_FLAGS) & PDF_F_TRUNCATED));
+                } else {
                     assert(pass == 1 && l == oldlen && !memcmp(FCRAM, oldimg, oldlen));
+                }
             } else {
-                assert(k < (int64_t)total || (pass == 1 && 0));
+                assert(!done || in_header);                           /* once committed, only a cut inside the next header loses a dump */
             }
             if (k >= (int64_t)total) {
                 assert(r == PDF_CHECK_OK && !memcmp(FCRAM + PDF_HDR_BYTES, refimg + PDF_HDR_BYTES, reflen - PDF_HDR_BYTES));

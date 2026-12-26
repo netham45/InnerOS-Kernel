@@ -89,6 +89,21 @@ class PanicDumpHost(unittest.TestCase):
             self.assertIn('backtrace', text)
             self.assertIn('stage 2', text)
             self.assertIn('mode: IMMEDIATE', text)
+            # the same dump cut off before its first header: no magic, state WRITING, the text of the panic still readable
+            cut = bytearray(dump.read_bytes())
+            cut[0:0x100] = bytes(0x100)
+            struct.pack_into('<I', cut, 0x78, 0x54495257)
+            base = 0xffffffffc44e0000
+            struct.pack_into('<Q', cut, 0x200 + 16 * 8, base + 0x7fd951)
+            cut_text = panicdump_decode.decode(bytes(cut), symbols=None)
+            self.assertIn('state: WRITING', cut_text)
+            self.assertIn('NOT VERIFIED', cut_text)
+            self.assertIn(f'text base: {base:#x}', cut_text)
+            self.assertIn('entry: vpanic', cut_text)
+            self.assertIn('Fatal trap 12: page fault', cut_text)
+            self.assertIn('name="lkl-probe"', cut_text)
+            self.assertEqual(cut_text.count('    #'), text.count('    #'))
+            self.assertIn('no usable dump', panicdump_decode.decode(bytes(0x1000), symbols=None))
             out = subprocess.run([sys.executable, str(ROOT / 'ps5/panicdump_decode.py'), str(dump)], check=True, capture_output=True, text=True).stdout
             self.assertIn('state: COMPLETE', out)
             self.assertTrue(re.search(r'text\+0x[0-9a-f]+', out))

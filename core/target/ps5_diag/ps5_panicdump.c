@@ -394,13 +394,14 @@ static int pd_w_begin(ps5_u32 *seq)
     return 0;
 }
 
-/* Commit: sfence, header, read-back, state := COMPLETE.  A partial section still open is closed first (the recursion entry relies on that).  Returns 0 or -1 (read-back mismatch). */
+/* Commit: sfence, header, read-back, state := COMPLETE.  A partial section still open is closed first (the recursion entry relies on that).  Returns 0 or -1 (read-back mismatch).
+ * Sections may follow: the next commit's header takes them in, and until it is written the dump is the one before. */
 static int pd_w_commit(ps5_u64 tsc, ps5_u32 seq, ps5_u32 mode, ps5_u32 entry, ps5_u32 flags, ps5_u32 cpu, ps5_u64 tsc_end)
 {
     ps5_u32 crc;
     ps5_u64 want_lo, want_hi;
 
-    if (!W.base || W.committed)
+    if (!W.base)
         return -1;
     pd_w_close();
     pd_zero(pd_hdr, sizeof(pd_hdr));
@@ -764,7 +765,11 @@ static int pd_stage1(const struct pd_frame *f, ps5_u32 entry, ps5_u32 mode, int 
     pd_sect_sonyrec();
     pd_sect_thread(td, cpu, &ti);
     pd_sect_bt(f, &ti);
+    /* The console goes off within 20 ms of a panic, PARK or not (four of four panics the heartbeat saw), and every byte goes out on its own: what names the fault, the first 3 KiB, is a
+     * whole dump by itself, and so is that with the stack.  The log and the pf rows, up to 1.8 MiB, come after. */
+    (void)pd_w_commit(t0, seq, mode, entry, flags | PDF_F_TRUNCATED, cpu, pd_tsc());
     pd_sect_stack(f, &ti);
+    (void)pd_w_commit(t0, seq, mode, entry, flags | PDF_F_TRUNCATED, cpu, pd_tsc());
     pd_sect_core();
     pd_sect_pf();
     pd_zero(&n, sizeof(n));
@@ -1059,7 +1064,7 @@ void ps5_panicdump_entry_rec(struct pd_frame *f)
         for (;;)
             pd_e.idle();
     }
-    if (d == 2 && W.active && !W.committed && W.base) {                      /* a fault inside stage 1: keep what was written */
+    if (d == 2 && W.active && W.base) {                                      /* a fault inside stage 1: keep what was written */
         (void)pd_w_commit(W.t0, W.seq, W.mode, W.entry, PDF_F_RECURSIVE | W.running, W.cpu, pd_tsc());
         W.active = 0;
     }

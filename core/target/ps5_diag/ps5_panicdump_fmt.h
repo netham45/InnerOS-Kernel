@@ -9,7 +9,9 @@
  * ever mistakes it for a Sony report.  KVA(off) = *(u64*)(*(u64*)(TEXT+0x3c63420)+0x30) + off  (TEXT = kernel text base).
  *
  * Commit protocol (writer):  state := WRITING;  sections;  sfence;  header fields + section table;  read back the last qword written (drains the UC write buffer);  state := COMPLETE.
+ * The header is written again, state staying COMPLETE, each time more sections are out: a dump that was cut off has PDF_F_TRUNCATED and the sections of its last header.
  * A reader accepts a dump only when magic matches, state == COMPLETE, hdr_crc matches and data_crc matches (pdf_check below); anything else is torn/foreign.
+ * The region has no magic before its first commit, so WRITING without one is a dump that was cut off before that.
  * The stage-2 block (0x80..0xff) is NOT covered by any checksum: the rescue kthread updates it AFTER the dump is COMPLETE, one aligned dword/qword store per change, and it tells the
  * next boot how far the graceful shutdown got.
  *

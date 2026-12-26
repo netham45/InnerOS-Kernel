@@ -9,7 +9,8 @@
  *             validates a descriptor in the core image (magic), claims the panic (one CPU), switches to a static panic stack in the core image and calls ps5_panicdump_entry.  When the core
  *             is gone (slot zero or magic mismatch) the pad replays the stock behaviour.  The patches themselves are installed by ps5_panicdiag.c (same verify-then-write machinery);
  *             ps5_panicdiag_install calls ps5_panicdump_arm, ps5_panicdiag_remove calls ps5_panicdump_disarm first.
- *   stage 1   registers, panic text, Sony's records, curthread, backtraces, stack, core header, vitals, log ring, newest pf bank -> FCRAM [0x1fa00000, 0x1fe00000), committed with
+ *   stage 1   registers, panic text, Sony's records, curthread, backtraces, stack, core header, vitals, log ring, newest pf bank -> FCRAM [0x1fa00000, 0x1fe00000), committed after the
+ *             backtraces, after the stack and at the end with
  *             sections, sfence, header, read-back, state=COMPLETE.
  *   modes     PARK       stage 1, then park (interrupts on).  Other CPUs keep running (stop_cpus_hard is patched out).
  *             IMMEDIATE  stage 1, then the ICC Reboot from the panicking CPU.  Other CPUs are stopped by Sony's own stop_cpus_hard (patch removed).  The next boot runs fsck (BFS is dirty).

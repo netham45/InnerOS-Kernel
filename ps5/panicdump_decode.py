@@ -5,7 +5,8 @@
 
 DUMP is the region as read back from FCRAM [0x1fa00000, +total_len) (at least total_len bytes; a longer read is fine).  The output has: header and validity, the panic text and registers,
 the thread, the backtraces as `text+0xOFFSET` (with a symbol where one is known), the stage-2 status of the graceful shutdown, the core's log ring as the text the guest printed, the
-newest pf rows and the path table.  A torn or foreign region is reported, not decoded.
+newest pf rows and the path table.  A torn or foreign region is reported, not decoded, except a dump that was cut off before its first header: its leading sections have fixed places and
+are shown, unverified.
 
 Symbols: the built-in table holds the Sony functions the dump code itself relies on; FILE adds more, one `<hex offset> <name>` per line (offsets are raw kernel_1060.bin offsets; the
 `text` printed in the header is the live base to subtract) or a JSON object {name: offset}.  A symbol is shown as name+0xN when the address is within 0x1000 bytes after a known entry
@@ -32,6 +33,7 @@ S2_STEPS = ['guest', 'hostio', 'bufshutdown', 'unmount', 'nvme', 'icc']
 FALLBACK = {0: 'none', 1: 'deadline passed', 2: 'rescue thread absent or never picked the request up', 3: 'recursion (a fault re-entered the dump path)', 4: 'a step exceeded its watchdog',
             5: 'the rescue thread returned without resetting'}
 TEXT_BYTES = 0xcc0000
+HOOK_RETURNS = ((1, 0x7fd951), (2, 0x42ce4b))   # entry -> the return address in the registers' rip: vpanic's call of the hooked function, the #DF handler's hooked call
 BUILTIN_SYMBOLS = {
     0x7fd810: 'vpanic', 0x7fd7c0: 'panic', 0xc951a0: 'panic', 0x802be0: 'vpanic_dump(P3)', 0x802f70: 'trap_dump_record', 0x802d80: 'save_system_error_info', 0x8017b0: 'systemdump',
     0x42c5e0: 'trap_fatal', 0x42cd70: 'dbl_fault', 0xaff5e0: 'stop_cpus_hard', 0x7fd250: 'kern_reboot', 0xa9bd00: 'bufshutdown', 0x5ff820: 'dounmount', 0x600660: 'unmount_by_dev',
@@ -71,6 +73,30 @@ class Dump:
 
     def u64(self, off):
         return struct.unpack_from('<Q', self.d, off)[0]
+
+
+def cut_off(data):
+    """data with a header for the leading sections of a dump that was cut off before its first commit (state WRITING; the header is none or an older dump's), else None."""
+    if len(data) < 0x1000 or struct.unpack_from('<I', data, 0x78)[0] != 0x54495257:
+        return None
+    rip = struct.unpack_from('<Q', data, HDR + 16 * 8)[0]
+    entry, base = next(((e, rip - ret) for e, ret in HOOK_RETURNS if (rip - ret) & 0xffff == 0), (0, 0))
+    secs, at = [], HDR
+    for typ, ln in ((1, 0x100), (2, 0x110), (3, 0x380), (4, 0x40)):
+        secs.append((typ, 0, at, ln))
+        at += ln
+    end = at
+    for _ in range(2):                                       # the two walks, each as long as it says
+        end += 24 + 8 * min(struct.unpack_from('<I', data, end + 12)[0], 64)
+    secs.append((5, 0, at, end - at))
+    out = bytearray(data)
+    out[0:HDR] = bytes(HDR)
+    struct.pack_into('<QII', out, 0, MAGIC, 1, HDR)
+    struct.pack_into('<QIIIII', out, 0x20, base, 0, 0, end, len(secs), entry)
+    struct.pack_into('<I', out, 0x78, 0x54495257)
+    for i, s in enumerate(secs):
+        struct.pack_into('<IIII', out, 0x100 + 16 * i, *s)
+    return bytes(out)
 
 
 def check(data):
@@ -167,7 +193,11 @@ def decode_stage2(d, lines):
 
 def decode(data, symbols=None, raw_stack=False):
     syms = symbols if isinstance(symbols, dict) else load_symbols(symbols)
-    code, why = check(data)
+    cut = cut_off(data)
+    if cut:
+        data, code, why = cut, 0, 'NOT VERIFIED: cut off while it was written; what follows may be missing or older'
+    else:
+        code, why = check(data)
     lines = []
     if code in (1, 6):
         return f'no usable dump: {why}\n'
