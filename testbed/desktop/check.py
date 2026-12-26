@@ -45,7 +45,7 @@ STORE = '/root/dgate'                       # on kvmhost: the installed Bazzite 
 TB = '/home/builder/tb'                     # in the VM
 SLOT = int(os.environ.get('TB_SLOT') or 2)  # kvm-kmod.py's VM slot
 BUILD_SLOT, BUILD_VM_MIB, BUILD_ROOM_MIB, BUILD_CPUS = 4, 4096, 8192, 4
-GUEST_CPUS, VM_CPUS = 6, 8                  # two more for what the console's GPU does: without them the guest's own stand still for up to 0.1 s, and 10 are more than kvmhost has free
+GUEST_CPUS, VM_CPUS = 6, 8                  # two more for what the console's GPU does (it draws in time that the guest doesn't want, layer/tb_pool_layer.c); 10 are more than kvmhost has free
 GUEST_MIB, HOST_MIB = int(os.environ.get('TB_GUEST_MIB') or 10240), 736     # the guest's memory as on the console, GPU memory included; the host's own GPU memory
 VM_MIB = GUEST_MIB + 2560
 OTHER_LIMIT = 'systemd-run --scope -q --slice=build.slice -p MemoryMax=2G -p CPUQuota=400%'
