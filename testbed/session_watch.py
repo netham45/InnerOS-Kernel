@@ -4,9 +4,12 @@
   session_watch.py follow RUN OUT               the service: follow RUN's logs from where it left off
   session_watch.py replay RUN OUT LOG START [END]
                                                read bytes START..END of logs-9530.log or manager-ws.log
+  session_watch.py replay RUN OUT status [FROM [TO]]
+                                               read the collector's status rows of Unix times FROM..TO
 
 OUT/events.log gets one line per event (time, build, console uptime, fault). OUT/sessions/ holds one summary per session.
 """
+import heapq
 import json
 import lzma
 import os
@@ -16,11 +19,16 @@ import time
 
 CONSOLE = "logs-9530.log"
 MANAGER = "manager-ws.log"
+# The collector's own rows, one every 5 s: bytes of the console log taken, and status datagrams (UDP) taken.
+LOG_STATUS = "status-9530.jsonl"
+GASP_STATUS = "status-9535.jsonl"
 PART = 256 << 20          # uncompressed size of each rotated FILE.partNNNNN.xz
 CHUNK = 4 << 20
 
 HELD_MS = 30_000          # a free, or a queue entry, this old is a fault
 NO_FRAME_MS = 120_000     # an idle desktop still redraws its clock every minute
+SILENT_S = 60             # no log for this long while the datagrams arrive
+DATAGRAM_GAP_S = 15       # a longer pause and the datagrams have not been arriving all along
 UNCLEAN = (b"recovery complete", b"orphan inode", b"uncleanly shut down")
 REFUSED_TEXT = (b"res create REFUSED", b"context lost via", b"host memory allocation has failed",
                 b"EGL client context create failed", b"Framebuffer incomplete", b"eglSwapBuffers failed",
@@ -289,6 +297,45 @@ class Manager:
         self.console.session.event("launch-failed", key, f"at {when}: {detail}", self.console.session.last)
 
 
+class Silence:
+    """A log that stops while the console still sends its status datagrams."""
+
+    def __init__(self, console):
+        self.console = console
+        self.log_bytes = self.datagrams = None
+        self.log_at = 0          # when the log last grew
+        self.arriving = 0        # since when the datagrams arrive without a pause
+        self.arrived = 0         # when they last did
+
+    def feed(self, data):
+        for raw in data.splitlines():
+            try:
+                row = json.loads(raw)
+                at = float(row["utc"])
+            except (ValueError, KeyError, TypeError):
+                continue
+            if row.get("port") == 9530:
+                size = row.get("data_bytes")
+                if size is not None and size != self.log_bytes:
+                    self.log_bytes, self.log_at = size, at
+                continue
+            count = row.get("datagrams")
+            if count is None:
+                continue
+            grew = self.datagrams is not None and count > self.datagrams
+            self.datagrams = count
+            if not grew:
+                continue
+            if at - self.arrived > DATAGRAM_GAP_S:
+                self.arriving = at
+            self.arrived = at
+            if self.log_bytes is not None and at - max(self.log_at, self.arriving) >= SILENT_S:
+                when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.log_at))
+                self.console.session.event("log-silent", self.log_bytes,
+                                           f"no log since {when} while status datagrams still arrive",
+                                           self.console.session.last)
+
+
 def data_start(path):
     """First byte still in the file; rotation punches older data out into the .xz parts."""
     fd = os.open(path, os.O_RDONLY)
@@ -335,12 +382,30 @@ def now():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def replay(run, out, log, start, end=None):
-    path = os.path.join(run, log)
+def replay_status(run, silence, first=0, last=float("inf")):
+    def rows(name):
+        with open(os.path.join(run, name), "rb") as f:
+            for raw in f:
+                try:
+                    at = json.loads(raw)["utc"]
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if first <= at <= last:
+                    yield at, raw
+
+    for _, raw in heapq.merge(rows(LOG_STATUS), rows(GASP_STATUS)):
+        silence.feed(raw)
+
+
+def replay(run, out, log, start=None, end=None):
     console = Console(out, lambda: "-")
-    feed = Manager(console).feed if log == MANAGER else console.feed
-    for data, _ in chunks(path, int(start), os.path.getsize(path) if end is None else int(end)):
-        feed(data)
+    if log == "status":
+        replay_status(run, Silence(console), *(float(t) for t in (start, end) if t is not None))
+    else:
+        path = os.path.join(run, log)
+        feed = Manager(console).feed if log == MANAGER else console.feed
+        for data, _ in chunks(path, int(start), os.path.getsize(path) if end is None else int(end)):
+            feed(data)
     console.session.summary()
 
 
@@ -348,7 +413,8 @@ def follow(run, out):
     state_path = os.path.join(out, "state.json")
     console = Console(out, now)
     manager = Manager(console)
-    feeds = {CONSOLE: console.feed, MANAGER: manager.feed}
+    silence = Silence(console)
+    feeds = {CONSOLE: console.feed, MANAGER: manager.feed, LOG_STATUS: silence.feed, GASP_STATUS: silence.feed}
     try:
         with open(state_path) as f:
             state = json.load(f)
@@ -361,6 +427,9 @@ def follow(run, out):
             for m in IDENTITY.finditer(data):
                 state["build"] = f"{m[1].decode()}/fe-{m[2].decode()}/k-{m[3].decode()}"
     console.session.build, manager.seen = state["build"], state["manager_ms"]
+    for name in feeds:           # a log that was not yet followed: from its end
+        if name not in state:
+            state[name] = os.path.getsize(os.path.join(run, name))
     while True:
         behind = False
         for name, feed in feeds.items():
