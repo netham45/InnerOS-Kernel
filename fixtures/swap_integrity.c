@@ -12,6 +12,7 @@
  *
  * usage: swap_integrity run <seconds> <threads> <anon MiB> <swap dev[,swap dev], e.g. /dev/vdd> <zswap 0|1> [pageout_pct=12]     prints JSON lines, one `result`; exit 0 = no mismatch
  *        swap_integrity game <seconds> 1 <anon MiB> <swap dev[,swap dev]> <zswap 0|1>     what one thread of a game waits for its swapped memory: see game()
+ *        swap_integrity fill <seconds> <threads> <anon MiB> <swap dev[,swap dev]> <zswap 0|1>     a program fills more than memory as fast as it can, again and again: see fill_rounds()
  *        an even number of threads; the first device is used first.  /dev/zram0,/dev/vdd is Bazzite's swap: a zram as big as the region, whose cold pages go on to the disk behind it
  * build: gcc -std=gnu11 -O2 -static -pthread -fno-pie -no-pie -o swap_integrity swap_integrity.c */
 #define _GNU_SOURCE
@@ -26,6 +27,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/wait.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -328,11 +330,8 @@ static int game(int secs, uint64_t mib)
 	if (world == MAP_FAILED)
 		return 2;
 	madvise(world, n * PAGE, MADV_NOHUGEPAGE);
-	for (i = 0; i < n; i++) {
+	for (i = 0; i < n; i++)
 		game_fill(world + i * (PAGE / 8), i);
-		if (i % 256 == 0)
-			usleep(4000);			/* as fast as a game loads, or the guest runs out of memory before it has swapped enough */
-	}
 	for (step = 0; !start || now() - start < secs; step++) {
 		double step_waited = 0, left;
 
@@ -394,6 +393,83 @@ static int game(int secs, uint64_t mib)
 	return bad ? 1 : 0;
 }
 
+/*
+ * A program whose threads fill more than memory as fast as they can, then look at all of it, and the next one: swap has room for each, so Linux may kill none and no page may take long.
+ */
+struct filler {
+	pthread_t th;
+	uint64_t *mem, first, n, bad;
+	double longest;
+};
+
+static void *filler(void *arg)
+{
+	struct filler *f = arg;
+	uint64_t i;
+
+	for (i = 0; i < f->n; i++) {
+		volatile uint64_t *w = f->mem + i * (PAGE / 8);
+		double t = now();
+
+		*w = 1;
+		t = now() - t;
+		if (t > f->longest)
+			f->longest = t;
+		game_fill(f->mem + i * (PAGE / 8), f->first + i);
+	}
+	for (i = 0; i < f->n; i++)
+		f->bad += (f->first + i) % 8 && f->mem[i * (PAGE / 8) + PAGE / 8 - 1] != f->first + i;
+	return NULL;
+}
+
+static int fill_rounds(int secs, int nt, uint64_t mib)
+{
+	const uint64_t n = mib * 1024 * 1024 / PAGE / nt;
+	struct filler *f = mmap(NULL, nt * sizeof(*f), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	const double start = now();
+	double longest = 0;
+	uint64_t bad = 0;
+	int rounds = 0, killed = 0, i, status;
+
+	if (f == MAP_FAILED)
+		return 2;
+	for (; now() - start < secs; rounds++) {
+		pid_t pid;
+
+		memset(f, 0, nt * sizeof(*f));
+		pid = fork();
+		if (pid < 0)
+			return 2;
+		if (!pid) {
+			uint64_t *mem = mmap(NULL, n * nt * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+
+			if (mem == MAP_FAILED)
+				_exit(2);
+			madvise(mem, n * nt * PAGE, MADV_NOHUGEPAGE);
+			for (i = 0; i < nt; i++) {
+				f[i].mem = mem + i * n * (PAGE / 8);
+				f[i].first = i * n;
+				f[i].n = n;
+				if (pthread_create(&f[i].th, NULL, filler, &f[i]))
+					_exit(2);
+			}
+			for (i = 0; i < nt; i++)
+				pthread_join(f[i].th, NULL);
+			_exit(0);
+		}
+		if (waitpid(pid, &status, 0) != pid || (WIFEXITED(status) && WEXITSTATUS(status)))
+			return 2;
+		killed += WIFSIGNALED(status);
+		for (i = 0; i < nt; i++) {
+			bad += f[i].bad;
+			longest = f[i].longest > longest ? f[i].longest : longest;
+		}
+	}
+	printf("{\"fixture\":\"swap_integrity\",\"event\":\"fill\",\"ok\":%s,\"mib\":%llu,\"threads\":%d,\"rounds\":%d,\"seconds\":%.1f,\"killed\":%d,\"bad\":%llu,\"longest_page_ms\":%.1f}\n",
+	       killed || bad ? "false" : "true", (unsigned long long)mib, nt, rounds, now() - start, killed, (unsigned long long)bad, longest * 1e3);
+	return killed || bad ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
 	int secs, nt, i, zswap;
@@ -404,7 +480,7 @@ int main(int argc, char **argv)
 	int rc;
 
 	nt = argc > 3 ? atoi(argv[3]) : 0;
-	if (argc < 7 || (strcmp(argv[1], "game") && (strcmp(argv[1], "run") || nt < 2 || nt % 2))) {
+	if (argc < 7 || (strcmp(argv[1], "game") && (strcmp(argv[1], "fill") || nt < 1) && (strcmp(argv[1], "run") || nt < 2 || nt % 2))) {
 		fprintf(stderr, "usage: swap_integrity run <seconds> <threads, even> <anon MiB> <swap dev[,swap dev]> <zswap 0|1> [pageout_pct]\n");
 		return 2;
 	}
@@ -423,6 +499,8 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(argv[1], "game"))
 		return game(secs, mib);
+	if (!strcmp(argv[1], "fill"))
+		return fill_rounds(secs, nt, mib);
 	g_pages_per_pair = mib * 1024 * 1024 / PAGE / (nt / 2);
 	g_base = mmap(NULL, (size_t)g_pages_per_pair * (nt / 2) * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 	if (g_base == MAP_FAILED) {

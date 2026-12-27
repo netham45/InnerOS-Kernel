@@ -4,7 +4,7 @@
 Usage: tests/zram_writeback_uml_host.py --source LINUX_TREE --work DIR [--jobs N] [--only BOOT] [--kernel DIR]
   LINUX_TREE  an extracted copy of the pinned upstream commit (kernel/.upstream), e.g. `git -C vendor/lkl archive <pin> | tar x -C DIR`; files are added to it.
   --kernel    another version of this repo's kernel/ directory, to compare with (not for `race`)
-Four boots: `cold`, `full` and `game` with the driver as it is; `race` with every page cold at once, so that pages are freed, read and written while they are on their way.
+Five boots: `cold`, `full`, `game` and `fill` with the driver as it is; `race` with every page cold at once, so that pages are freed, read and written while they are on their way.
 Exit status 0 = every check passed.
 """
 import argparse, os, re, subprocess, sys
@@ -18,14 +18,14 @@ FILES = ['mm/' + n for n in ('memory.c', 'page_alloc.c', 'page_io.c', 'swap.h', 
         ['include/linux/' + n for n in ('mm.h', 'mmu_notifier.h', 'sched.h', 'swap_disk.h')] + \
         ['drivers/block/zram/Kconfig', 'drivers/block/zram/zram_drv.h', ZRAM]
 COLD = '#define ZRAM_COLD_SHARE\t1024\n'
-CONFIG = ['CONFIG_64BIT=y', 'CONFIG_PRINTK=y', 'CONFIG_BUG=y', 'CONFIG_TTY=y', 'CONFIG_STDERR_CONSOLE=y', 'CONFIG_NULL_CHAN=y', 'CONFIG_BINFMT_ELF=y', 'CONFIG_PROC_FS=y',
+CONFIG = ['CONFIG_CGROUPS=y', 'CONFIG_MEMCG=y', 'CONFIG_64BIT=y', 'CONFIG_PRINTK=y', 'CONFIG_BUG=y', 'CONFIG_TTY=y', 'CONFIG_STDERR_CONSOLE=y', 'CONFIG_NULL_CHAN=y', 'CONFIG_BINFMT_ELF=y', 'CONFIG_PROC_FS=y',
           'CONFIG_SYSFS=y', 'CONFIG_BLK_DEV_INITRD=y', 'CONFIG_FUTEX=y', 'CONFIG_POSIX_TIMERS=y', 'CONFIG_HIGH_RES_TIMERS=y', 'CONFIG_MULTIUSER=y', 'CONFIG_DEVTMPFS=y', 'CONFIG_SHMEM=y',
-          'CONFIG_TMPFS=y', 'CONFIG_BLOCK=y', 'CONFIG_BLK_DEV=y', 'CONFIG_BLK_DEV_UBD=y', 'CONFIG_SWAP=y', 'CONFIG_COMPACTION=y', 'CONFIG_MIGRATION=y',
+          'CONFIG_TMPFS=y', 'CONFIG_BLOCK=y', 'CONFIG_BLK_DEV=y', 'CONFIG_BLK_DEV_UBD=y', 'CONFIG_MD=y', 'CONFIG_BLK_DEV_DM=y', 'CONFIG_SWAP=y', 'CONFIG_COMPACTION=y', 'CONFIG_MIGRATION=y',
           'CONFIG_ADVISE_SYSCALLS=y', 'CONFIG_VM_EVENT_COUNTERS=y', 'CONFIG_ZRAM=y', 'CONFIG_ZRAM_BACKEND_ZSTD=y', 'CONFIG_ZRAM_DEF_COMP_ZSTD=y', 'CONFIG_ZRAM_WRITEBACK=y',
           'CONFIG_ZRAM_WRITEBACK_SWAP=y', 'CONFIG_DEBUG_KERNEL=y', 'CONFIG_PROVE_LOCKING=y', 'CONFIG_DEBUG_ATOMIC_SLEEP=y', 'CONFIG_DEBUG_LIST=y',
           'CONFIG_SLUB_DEBUG=y', 'CONFIG_SLUB_DEBUG_ON=y']
 
-BOOTS = (('cold', '512M'), ('full', '512M'), ('game', '512M'), ('race', '256M'))
+BOOTS = (('cold', '512M'), ('full', '512M'), ('game', '512M'), ('fill', '512M'), ('race', '256M'))
 
 
 def put(path, text):

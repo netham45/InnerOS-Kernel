@@ -2383,15 +2383,10 @@ static unsigned long shrink_list(enum lru_list lru, unsigned long nr_to_scan,
  *    1TB     101        10GB
  *   10TB     320        32GB
  */
-static bool inactive_is_low(struct lruvec *lruvec, enum lru_list inactive_lru)
+static bool is_low(unsigned long inactive, unsigned long active)
 {
-	enum lru_list active_lru = inactive_lru + LRU_ACTIVE;
-	unsigned long inactive, active;
 	unsigned long inactive_ratio;
 	unsigned long gb;
-
-	inactive = lruvec_page_state(lruvec, NR_LRU_BASE + inactive_lru);
-	active = lruvec_page_state(lruvec, NR_LRU_BASE + active_lru);
 
 	gb = (inactive + active) >> (30 - PAGE_SHIFT);
 	if (gb)
@@ -2400,6 +2395,26 @@ static bool inactive_is_low(struct lruvec *lruvec, enum lru_list inactive_lru)
 		inactive_ratio = 1;
 
 	return inactive * inactive_ratio < active;
+}
+
+/*
+ * InnerOS: the lists as they are, not as the cgroups' statistics had them up to four seconds ago.  A program that fills memory has all its pages on the active list within
+ * milliseconds; going by the old numbers no page was moved back, reclaim had nothing to look at, and Linux killed the program with nearly all of swap free.
+ */
+static bool inactive_is_low(struct lruvec *lruvec, enum lru_list inactive_lru)
+{
+	return is_low(lruvec_lru_size(lruvec, inactive_lru, MAX_NR_ZONES - 1), lruvec_lru_size(lruvec, inactive_lru + LRU_ACTIVE, MAX_NR_ZONES - 1));
+}
+
+/* InnerOS: the same for all that is reclaimed from: the node, or a cgroup and those in it, for which there is only the statistics. */
+static unsigned long target_lru_size(pg_data_t *pgdat, struct mem_cgroup *target, enum lru_list lru)
+{
+	return target ? lruvec_page_state(mem_cgroup_lruvec(target, pgdat), NR_LRU_BASE + lru) : node_page_state(pgdat, NR_LRU_BASE + lru);
+}
+
+static bool target_inactive_is_low(pg_data_t *pgdat, struct mem_cgroup *target, enum lru_list inactive_lru)
+{
+	return is_low(target_lru_size(pgdat, target, inactive_lru), target_lru_size(pgdat, target, inactive_lru + LRU_ACTIVE));
 }
 
 enum scan_balance {
@@ -2449,7 +2464,7 @@ static void prepare_scan_control(pg_data_t *pgdat, struct scan_control *sc)
 		refaults = lruvec_page_state(target_lruvec,
 				WORKINGSET_ACTIVATE_ANON);
 		if (refaults != target_lruvec->refaults[WORKINGSET_ANON] ||
-			inactive_is_low(target_lruvec, LRU_INACTIVE_ANON))
+			target_inactive_is_low(pgdat, sc->target_mem_cgroup, LRU_INACTIVE_ANON))
 			sc->may_deactivate |= DEACTIVATE_ANON;
 		else
 			sc->may_deactivate &= ~DEACTIVATE_ANON;
@@ -2457,7 +2472,7 @@ static void prepare_scan_control(pg_data_t *pgdat, struct scan_control *sc)
 		refaults = lruvec_page_state(target_lruvec,
 				WORKINGSET_ACTIVATE_FILE);
 		if (refaults != target_lruvec->refaults[WORKINGSET_FILE] ||
-		    inactive_is_low(target_lruvec, LRU_INACTIVE_FILE))
+		    target_inactive_is_low(pgdat, sc->target_mem_cgroup, LRU_INACTIVE_FILE))
 			sc->may_deactivate |= DEACTIVATE_FILE;
 		else
 			sc->may_deactivate &= ~DEACTIVATE_FILE;
@@ -2469,7 +2484,7 @@ static void prepare_scan_control(pg_data_t *pgdat, struct scan_control *sc)
 	 * thrashing, try to reclaim those first before touching
 	 * anonymous pages.
 	 */
-	file = lruvec_page_state(target_lruvec, NR_INACTIVE_FILE);
+	file = target_lru_size(pgdat, sc->target_mem_cgroup, LRU_INACTIVE_FILE);
 	if (file >> sc->priority && !(sc->may_deactivate & DEACTIVATE_FILE) &&
 	    !sc->no_cache_trim_mode)
 		sc->cache_trim_mode = 1;
@@ -6908,8 +6923,7 @@ static void kswapd_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 	if (!can_age_anon_pages(pgdat, sc))
 		return;
 
-	lruvec = mem_cgroup_lruvec(NULL, pgdat);
-	if (!inactive_is_low(lruvec, LRU_INACTIVE_ANON))
+	if (!target_inactive_is_low(pgdat, NULL, LRU_INACTIVE_ANON))
 		return;
 
 	memcg = mem_cgroup_iter(NULL, NULL, NULL);

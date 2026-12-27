@@ -33,6 +33,7 @@
 #include <linux/debugfs.h>
 #include <linux/cpuhotplug.h>
 #include <linux/notifier.h>
+#include <linux/oom.h>
 #include <linux/sched/mm.h>
 #include <linux/shrinker.h>
 #include <linux/swap.h>
@@ -578,6 +579,7 @@ retry:
  *    it was unused, and old counts fade as new ones come: a game that returns to its places after five minutes has them here, an idle program's pages do not stay for it.
  *  - Others only while the compressed pages take more memory than programs and files have left, and no more than that excess.  First those that take the most memory for the
  *    longest time: a page that does not compress goes before one a fifth its size.
+ *  - When memory has run out, no matter how much programs and files have: at least an eighth of what is here.  Linux waits for that before it kills a program (zram_wb_oom).
  *
  * A page that left still has its place on the zram device, where its program's page table points.  So the device is larger than the distribution asked for, by what the swap
  * disk takes (zram_disk_room): else pages nobody uses fill it, and what programs in use swap out goes to the disk at once, uncompressed, and is read back page by page.
@@ -1927,11 +1929,11 @@ static u64 zram_excess(struct zram *zram)
 	return here > others ? (u64)(here - others) << PAGE_SHIFT : 0;
 }
 
-/* The pages with at least this many ms times bytes make up the excess.  U64_MAX: there is none. */
-static u64 zram_excess_weight(struct zram *zram)
+/* The pages with at least this many ms times bytes make up the excess, or @at_least so many bytes.  U64_MAX: there is none. */
+static u64 zram_excess_weight(struct zram *zram, u64 at_least)
 {
 	const unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
-	const u64 excess = zram_excess(zram);
+	const u64 excess = max(zram_excess(zram), at_least);
 	unsigned long index;
 	unsigned int step;
 	u64 bytes = 0;
@@ -1983,7 +1985,7 @@ out:
 }
 
 /* Moves up to a chunk of cold pages to the swap disk.  False: the pass is over, or the disk takes no more. */
-static bool zram_write_cold_chunk(struct zram *zram, struct page **pages)
+static bool zram_write_cold_chunk(struct zram *zram, struct page **pages, bool urgent)
 {
 	const unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
 	struct zram_chunk *chunk;
@@ -1992,7 +1994,7 @@ static bool zram_write_cold_chunk(struct zram *zram, struct page **pages)
 	unsigned int i, n = 0;
 	int nr = 0, err;
 
-	while (n < ZRAM_CHUNK && zram->wb_seen < nr_pages) {
+	while (n < ZRAM_CHUNK && pages[n] && zram->wb_seen < nr_pages) {
 		if (zram->wb_pos >= nr_pages)
 			zram->wb_pos = 0;
 		index[n] = zram->wb_pos++;
@@ -2010,7 +2012,7 @@ static bool zram_write_cold_chunk(struct zram *zram, struct page **pages)
 
 	chunk = kmem_cache_zalloc(zram_chunk_cache, GFP_NOIO | __GFP_NOWARN);
 	if (chunk)
-		nr = swap_disk_alloc(chunk->slot, n);
+		nr = swap_disk_alloc(chunk->slot, n, urgent);
 	for (i = nr; i < n; i++)
 		zram_keep_page(zram, index[i]);
 	if (!nr) {
@@ -2072,18 +2074,18 @@ static void zram_free_pages(struct page **pages)
 		__free_page(pages[i]);
 }
 
+/* As many of a chunk's pages as there are: with a single one it still makes room. */
 static bool zram_alloc_pages(struct page **pages)
 {
 	unsigned int i;
 
 	for (i = 0; i < ZRAM_CHUNK; i++) {
-		pages[i] = alloc_page(GFP_NOIO | __GFP_NOWARN);
-		if (!pages[i]) {
-			zram_free_pages(pages);
-			return false;
-		}
+		if (!pages[i])
+			pages[i] = alloc_page(GFP_NOIO | __GFP_NOWARN);
+		if (!pages[i])
+			break;
 	}
-	return true;
+	return i;
 }
 
 /* Reclaim runs, and has not got what it wants (kswapd ends at the same mark). */
@@ -2092,36 +2094,36 @@ static bool zram_memory_wanted(struct zram *zram)
 	return time_before(jiffies, READ_ONCE(zram->wb_wanted) + HZ) && !user_pages_above(WMARK_HIGH);
 }
 
-static void zram_wb_worker(struct work_struct *work)
+static void zram_wb_pass(struct zram *zram, bool urgent)
 {
-	struct zram *zram = container_of(work, struct zram, wb_work);
 	struct page *pages[ZRAM_CHUNK] = { };
 	unsigned int flags;
 	bool more = true;
 
 	zram_free_dead_slots(zram);
-	if (!zram_memory_wanted(zram) || time_before(jiffies, zram->wb_next))
+	if (!zram_memory_wanted(zram) || (!urgent && time_before(jiffies, zram->wb_next)))
 		return;
 
 	/* It frees memory: it may use the reserves for that, and must not wait for reclaim. */
 	flags = memalloc_noreclaim_save();
 	down_read(&zram->init_lock);
-	if (init_done(zram) && !zram->backing_dev && zram_alloc_pages(pages)) {
+	if (init_done(zram) && !zram->backing_dev) {
 		mutex_lock(&zram->wb_lock);
 		/* It looks at every slot, so there is one pass a second at most: one that ended early because there was memory goes on. */
-		if (time_after_eq(jiffies, zram->wb_pass + HZ)) {
+		if (urgent || time_after_eq(jiffies, zram->wb_pass + HZ)) {
 			zram->wb_pass = jiffies;
 			zram->wb_seen = 0;
 			zram->wb_pass_oldest = ktime_get_boottime();
 			zram->wb_cold_ms = zram_cold_ms(zram);
-			zram->wb_weight = zram_excess_weight(zram);
+			zram->wb_weight = zram_excess_weight(zram, urgent ? atomic64_read(&zram->stats.compr_data_size) / 8 : 0);
 		}
-		while (more && zram_memory_wanted(zram) &&
+		while (more && zram_memory_wanted(zram) && zram_alloc_pages(pages) &&
 		       !rwsem_is_contended(&zram->init_lock)) {
-			if (zram->wb_weight != U64_MAX && !zram_excess(zram))
+			if (!urgent && zram->wb_weight != U64_MAX && !zram_excess(zram))
 				zram->wb_weight = U64_MAX;
-			more = zram_write_cold_chunk(zram, pages);
+			more = zram_write_cold_chunk(zram, pages, urgent);
 			zram_free_dead_slots(zram);
+			wake_up_all(&zram->wb_oom_wait);
 			cond_resched();
 		}
 		/* All were looked at: the next pass finds nothing before the oldest that is left is cold. */
@@ -2133,6 +2135,41 @@ static void zram_wb_worker(struct work_struct *work)
 	}
 	up_read(&zram->init_lock);
 	memalloc_noreclaim_restore(flags);
+}
+
+static void zram_wb_worker(struct work_struct *work)
+{
+	struct zram *zram = container_of(work, struct zram, wb_work);
+	const unsigned long asked = READ_ONCE(zram->wb_asked);
+
+	zram_wb_pass(zram, asked != zram->wb_done);
+	WRITE_ONCE(zram->wb_done, asked);
+	wake_up_all(&zram->wb_oom_wait);
+}
+
+/*
+ * Reclaim finds nothing more and Linux is about to kill a program, but there are compressed pages the disk has room for: they go now, and the thread waits until a page is free.
+ * However long the disk takes, the program lives.  It is killed if a whole pass moved nothing.
+ */
+static int zram_wb_oom(struct notifier_block *nb, unsigned long unused, void *freed)
+{
+	struct zram *zram = container_of(nb, struct zram, wb_oom);
+	const u64 before = atomic64_read(&zram->stats.bd_writes);
+	unsigned long asked;
+
+	if (!user_pages_above(WMARK_MIN)) {
+		if (!atomic64_read(&zram->stats.compr_data_size) || !swap_disk_slots())
+			return NOTIFY_OK;
+		asked = zram->wb_asked + 1;	/* under oom_lock */
+		WRITE_ONCE(zram->wb_wanted, jiffies);
+		WRITE_ONCE(zram->wb_asked, asked);
+		queue_work(zram_wb_wq, &zram->wb_work);
+		if (wait_event_timeout(zram->wb_oom_wait, user_pages_above(WMARK_MIN) || READ_ONCE(zram->wb_done) == asked, HZ) &&
+		    !user_pages_above(WMARK_MIN) && atomic64_read(&zram->stats.bd_writes) == before)
+			return NOTIFY_OK;
+	}
+	*(unsigned long *)freed += 1;
+	return NOTIFY_OK;
 }
 
 static unsigned long zram_wb_count(struct shrinker *shrinker, struct shrink_control *sc)
@@ -2229,6 +2266,7 @@ static int zram_wb_add(struct zram *zram, int device_id)
 {
 	INIT_WORK(&zram->wb_work, zram_wb_worker);
 	mutex_init(&zram->wb_lock);
+	init_waitqueue_head(&zram->wb_oom_wait);
 	spin_lock_init(&zram->wb_dead_lock);
 	INIT_LIST_HEAD(&zram->wb_dead);
 	zram->wb_next = jiffies;
@@ -2246,6 +2284,8 @@ static int zram_wb_add(struct zram *zram, int device_id)
 
 	zram->wb_swapoff.notifier_call = zram_wb_swapoff;
 	swap_disk_off_register(&zram->wb_swapoff);
+	zram->wb_oom.notifier_call = zram_wb_oom;
+	register_oom_notifier(&zram->wb_oom);
 	return 0;
 }
 
@@ -2257,6 +2297,7 @@ static void zram_wb_flush(struct zram *zram)
 
 static void zram_wb_remove(struct zram *zram)
 {
+	unregister_oom_notifier(&zram->wb_oom);
 	swap_disk_off_unregister(&zram->wb_swapoff);
 	shrinker_free(zram->wb_shrinker);
 	flush_work(&zram->wb_work);

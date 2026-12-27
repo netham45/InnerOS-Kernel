@@ -2958,7 +2958,11 @@ static int nr_pcp_alloc(struct per_cpu_pages *pcp, struct zone *zone, int order)
 	if (unlikely(high < base_batch))
 		return 1;
 
-	if (order)
+	/*
+	 * InnerOS: with little memory free a CPU takes no more than a batch.  It took up to 8 MiB at once, twice what is kept for reclaim itself: with all of that on the lists
+	 * of CPUs that did not need it, nothing could be swapped out.
+	 */
+	if (order || test_bit(ZONE_BELOW_HIGH, &zone->flags))
 		batch = base_batch;
 	else
 		batch = (base_batch << pcp->alloc_factor);
@@ -3232,6 +3236,15 @@ bool zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
 					zone_page_state(z, NR_FREE_PAGES));
 }
 
+/*
+ * InnerOS: the free pages an allocation leaves alone.  Of the min watermark that is without the boost (up to one and a half times the high watermark, to keep large blocks whole):
+ * kswapd works it off, and does so without swapping.  With it programs' page faults had to swap out all of it themselves, and one was killed with 21 MiB free.
+ */
+static unsigned long alloc_wmark(const struct zone *z, unsigned int mark)
+{
+	return mark == WMARK_MIN ? z->_watermark[WMARK_MIN] : wmark_pages(z, mark);
+}
+
 static bool user_pages_ok(enum zone_watermarks mark, unsigned int alloc_flags)
 {
 	const enum zone_type highest = gfp_zone(GFP_HIGHUSER_MOVABLE);
@@ -3239,7 +3252,7 @@ static bool user_pages_ok(enum zone_watermarks mark, unsigned int alloc_flags)
 	struct zone *zone;
 
 	for_each_zone_zonelist(zone, z, node_zonelist(numa_node_id(), GFP_HIGHUSER_MOVABLE), highest)
-		if (zone_watermark_ok(zone, 0, wmark_pages(zone, mark), highest, ALLOC_CMA | alloc_flags))
+		if (zone_watermark_ok(zone, 0, alloc_wmark(zone, mark), highest, ALLOC_CMA | alloc_flags))
 			return true;
 	return false;
 }
@@ -3282,24 +3295,8 @@ static inline bool zone_watermark_fast(struct zone *z, unsigned int order,
 			return true;
 	}
 
-	if (__zone_watermark_ok(z, order, mark, highest_zoneidx, alloc_flags,
-					free_pages))
-		return true;
-
-	/*
-	 * Ignore watermark boosting for __GFP_HIGH order-0 allocations
-	 * when checking the min watermark. The min watermark is the
-	 * point where boosting is ignored so that kswapd is woken up
-	 * when below the low watermark.
-	 */
-	if (unlikely(!order && (alloc_flags & ALLOC_MIN_RESERVE) && z->watermark_boost
-		&& ((alloc_flags & ALLOC_WMARK_MASK) == WMARK_MIN))) {
-		mark = z->_watermark[WMARK_MIN];
-		return __zone_watermark_ok(z, order, mark, highest_zoneidx,
-					alloc_flags, free_pages);
-	}
-
-	return false;
+	return __zone_watermark_ok(z, order, mark, highest_zoneidx, alloc_flags,
+					free_pages);
 }
 
 bool zone_watermark_ok_safe(struct zone *z, unsigned int order,
@@ -3476,7 +3473,7 @@ retry:
 			set_bit(ZONE_BELOW_HIGH, &zone->flags);
 
 check_alloc_wmark:
-		mark = wmark_pages(zone, alloc_flags & ALLOC_WMARK_MASK);
+		mark = alloc_wmark(zone, alloc_flags & ALLOC_WMARK_MASK);
 		if (!zone_watermark_fast(zone, order, mark,
 				       ac->highest_zoneidx, alloc_flags,
 				       gfp_mask)) {
@@ -3999,9 +3996,7 @@ __alloc_pages_direct_reclaim(gfp_t gfp_mask, unsigned int order,
 
 	psi_memstall_enter(&pflags);
 	*did_some_progress = __perform_reclaim(gfp_mask, order, ac);
-	if (unlikely(!(*did_some_progress)))
-		goto out;
-	if (!order)
+	if (!order && *did_some_progress)
 		alloc_flags |= ALLOC_RECLAIMED;
 
 retry:
@@ -4018,7 +4013,6 @@ retry:
 		drained = true;
 		goto retry;
 	}
-out:
 	psi_memstall_leave(&pflags);
 
 	return page;
@@ -4177,7 +4171,7 @@ should_reclaim_retry(gfp_t gfp_mask, unsigned order,
 				ac->highest_zoneidx, ac->nodemask) {
 		unsigned long available;
 		unsigned long reclaimable;
-		unsigned long min_wmark = min_wmark_pages(zone);
+		unsigned long min_wmark = alloc_wmark(zone, WMARK_MIN);
 		bool wmark;
 
 		if (cpusets_enabled() &&
@@ -4254,6 +4248,26 @@ check_retry_cpuset(int cpuset_mems_cookie, struct alloc_context *ac)
 	return false;
 }
 
+/* InnerOS: pages on their way to a disk.  Exact: with what the CPUs have not added to the node's count yet. */
+static bool pages_written_now(void)
+{
+	pg_data_t *pgdat = NODE_DATA(numa_node_id());
+	long nr = atomic_long_read(&pgdat->vm_stat[NR_WRITEBACK]);
+#ifdef CONFIG_SMP
+	int cpu;
+
+	for_each_online_cpu(cpu)
+		nr += per_cpu_ptr(pgdat->per_cpu_nodestats, cpu)->vm_node_stat_diff[NR_WRITEBACK];
+#endif
+	return nr > 0;
+}
+
+/* InnerOS: may this allocation wait for a disk instead of having a program killed?  What is swapped out is free memory when it is written, however long the disk takes. */
+static bool can_wait_for_swap(gfp_t gfp_mask, unsigned int order)
+{
+	return order <= PAGE_ALLOC_COSTLY_ORDER && (gfp_mask & (__GFP_FS | __GFP_RETRY_MAYFAIL)) == __GFP_FS && get_nr_swap_pages() > 0 && !fatal_signal_pending(current);
+}
+
 /* Time the slow path's compaction and reclaim (patch 0318); aux = order. */
 #define __alloc_pages_direct_compact(gfp, order, ...) ({ \
 	u64 _t0 = lkl_cpu_acct_tsc(); \
@@ -4290,6 +4304,7 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int order,
 	unsigned int cpuset_mems_cookie;
 	unsigned int zonelist_iter_cookie;
 	int reserve_flags;
+	bool drained = false, written;
 
 	if (unlikely(nofail)) {
 		/*
@@ -4451,8 +4466,18 @@ retry:
 		goto nopage;
 
 	/* Avoid recursion of direct reclaim */
-	if (current->flags & PF_MEMALLOC)
+	if (current->flags & PF_MEMALLOC) {
+		/* InnerOS: reclaim needs a page itself to free others (zram's store).  The last ones may be on other CPUs' lists, or kept for larger blocks. */
+		if (!order && reserve_flags && !drained) {
+			drained = true;
+			unreserve_highatomic_pageblock(ac, true);
+			drain_all_pages(NULL);
+			goto retry;
+		}
 		goto nopage;
+	}
+
+	written = pages_written_now();
 
 	/* Try direct reclaim and then allocating */
 	page = __alloc_pages_direct_reclaim(gfp_mask, order, alloc_flags, ac,
@@ -4502,6 +4527,14 @@ retry:
 	if (check_retry_cpuset(cpuset_mems_cookie, ac) ||
 	    check_retry_zonelist(zonelist_iter_cookie))
 		goto restart;
+
+	/* InnerOS: reclaim found nothing because it was being written */
+	if (written && can_wait_for_swap(gfp_mask, order)) {
+		if (pages_written_now())
+			reclaim_throttle(NODE_DATA(numa_node_id()), VMSCAN_THROTTLE_WRITEBACK);
+		no_progress_loops = 0;
+		goto retry;
+	}
 
 	/* Reclaim has failed us, start killing things */
 	page = __alloc_pages_may_oom(gfp_mask, order, ac, &did_some_progress);
@@ -4702,7 +4735,7 @@ unsigned long alloc_pages_bulk_noprof(gfp_t gfp, int preferred_nid,
 
 		cond_accept_memory(zone, 0);
 retry_this_zone:
-		mark = wmark_pages(zone, alloc_flags & ALLOC_WMARK_MASK) + nr_pages;
+		mark = alloc_wmark(zone, alloc_flags & ALLOC_WMARK_MASK) + nr_pages;
 		if (zone_watermark_fast(zone, 0,  mark,
 				zonelist_zone_idx(ac.preferred_zoneref),
 				alloc_flags, gfp)) {

@@ -1339,7 +1339,7 @@ unsigned long swap_disk_slots(void)
 }
 EXPORT_SYMBOL_GPL(swap_disk_slots);
 
-int swap_disk_alloc(swp_entry_t slots[], int nr)
+int swap_disk_alloc(swp_entry_t slots[], int nr, bool all)
 {
 	struct swap_info_struct *si = swap_disk();
 	int n = 0;
@@ -1350,7 +1350,7 @@ int swap_disk_alloc(swp_entry_t slots[], int nr)
 	spin_lock(&si->lock);
 	if ((si->flags & (SWP_WRITEOK | SWP_FS_OPS)) == SWP_WRITEOK && si->highest_bit &&
 	    !READ_ONCE(zram_kept_off[si->type]) &&
-	    si->inuse_pages + nr <= swap_disk_share(si)) {
+	    si->inuse_pages + nr <= (all ? si->pages : swap_disk_share(si))) {
 		n = cluster_alloc_swap(si, 1, nr, slots, 0, &zram_cluster_next[si->type]);
 		atomic_long_sub(n, &nr_swap_pages);
 	}
