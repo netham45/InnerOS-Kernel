@@ -3249,6 +3249,7 @@ bool user_pages_above(enum zone_watermarks mark)
 {
 	return user_pages_ok(mark, 0);
 }
+EXPORT_SYMBOL_GPL(user_pages_above);
 
 /* InnerOS: is there a page for a program that has just reclaimed some?  A hint, too. */
 bool user_pages_after_reclaim(void)

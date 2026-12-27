@@ -79,6 +79,7 @@ struct folio *swap_cluster_readahead(swp_entry_t entry, gfp_t flag,
 		struct mempolicy *mpol, pgoff_t ilx);
 struct folio *swapin_readahead(swp_entry_t entry, gfp_t flag,
 		struct vm_fault *vmf);
+unsigned long swap_drop_readahead(unsigned long nr);
 
 static inline unsigned int folio_swap_flags(struct folio *folio)
 {
@@ -143,6 +144,11 @@ static inline struct folio *swapin_readahead(swp_entry_t swp, gfp_t gfp_mask,
 			struct vm_fault *vmf)
 {
 	return NULL;
+}
+
+static inline unsigned long swap_drop_readahead(unsigned long nr)
+{
+	return 0;
 }
 
 static inline int swap_writepage(struct page *p, struct writeback_control *wbc)

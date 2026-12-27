@@ -41,28 +41,51 @@ static const struct address_space_operations swap_aops = {
 
 struct address_space *swapper_spaces[MAX_SWAPFILES] __read_mostly;
 static unsigned int nr_swapper_spaces[MAX_SWAPFILES] __read_mostly;
-/* InnerOS: off.  Swap read-ahead by virtual address picks slots from several 64 KiB host blocks; the aligned (1 << page_cluster) slots are one block. */
-static bool enable_vma_readahead __read_mostly;
 
-#define SWAP_RA_ORDER_CEILING	5
+/*
+ * InnerOS: how much is read along from the disk is learned for each mapping, and for shared memory as a whole.  The window is as many pages as were used of the last ones:
+ * it doubles while three quarters are, and shrinks to what was useful when less than half are, down to the one page asked for.  From there it starts again where a program
+ * goes through its memory in order.  One long holds all of it (0: nothing learned yet): the window's order + 1 in bits 0-7, pages used in bits 8-31, pages read from bit 32.
+ */
+#define SWAP_RA_USED		(1L << 8)
+#define SWAP_RA_READ		(1L << 32)
+#define SWAP_RA_ORDER_START	2
+#define SWAP_RA_ORDER_MAX	(ilog2(SWAP_DISK_CHUNK * (1 + SWAP_BACK_BLOCKS)))
 
-#define SWAP_RA_WIN_SHIFT	(PAGE_SHIFT / 2)
-#define SWAP_RA_HITS_MASK	((1UL << SWAP_RA_WIN_SHIFT) - 1)
-#define SWAP_RA_HITS_MAX	SWAP_RA_HITS_MASK
-#define SWAP_RA_WIN_MASK	(~PAGE_MASK & ~SWAP_RA_HITS_MASK)
+static atomic_long_t shmem_readahead_info;
 
-#define SWAP_RA_HITS(v)		((v) & SWAP_RA_HITS_MASK)
-#define SWAP_RA_WIN(v)		(((v) & SWAP_RA_WIN_MASK) >> SWAP_RA_WIN_SHIFT)
-#define SWAP_RA_ADDR(v)		((v) & PAGE_MASK)
+static unsigned int swap_ra_order(atomic_long_t *info, bool in_order, unsigned int max)
+{
+	const unsigned long v = atomic_long_read(info);
+	const unsigned int old = v ? (v & 0xff) - 1 : SWAP_RA_ORDER_START;
+	const unsigned int read = v >> 32;
+	const unsigned int used = min((unsigned int)v >> 8, read);
+	unsigned int order = old;
 
-#define SWAP_RA_VAL(addr, win, hits)				\
-	(((addr) & PAGE_MASK) |					\
-	 (((win) << SWAP_RA_WIN_SHIFT) & SWAP_RA_WIN_MASK) |	\
-	 ((hits) & SWAP_RA_HITS_MASK))
+	if (!old)
+		order = in_order;
+	else if (read >= 2 * ((1U << old) - 1))	/* two windows: the last one may still be in use */
+		order = used >= read - read / 4 ? old + 1 : used * 2 < read ? ilog2(1 + ((1U << old) - 1) * used / read) : old;
+	else if (v)
+		return min(old, max);
+	order = min(order, max);
+	if (!v || order != old || read)
+		atomic_long_set(info, order + 1);
+	return order;
+}
 
-/* Initial readahead hits is 4 to start up with a small window */
-#define GET_SWAP_RA_VAL(vma)					\
-	(atomic_long_read(&(vma)->swap_readahead_info) ? : 4)
+/*
+ * InnerOS: what was read along and when, the oldest first.  Reclaim drops what nobody used within a second, a hundred times as long as the read took, before it takes anything
+ * that was in use.  With more than fit here the oldest age on the lists like all others.
+ */
+#define SWAP_RA_KEPT	8192
+
+static struct {
+	swp_entry_t entry;
+	unsigned long when;	/* jiffies */
+} swap_ra_kept[SWAP_RA_KEPT];
+static unsigned int swap_ra_first, swap_ra_next;	/* they only count up */
+static DEFINE_SPINLOCK(swap_ra_lock);
 
 static atomic_t swapin_readahead_hits = ATOMIC_INIT(4);
 
@@ -337,11 +360,6 @@ void free_pages_and_swap_cache(struct encoded_page **pages, int nr)
 		folios_put_refs(&folios, refs);
 }
 
-static inline bool swap_use_vma_readahead(void)
-{
-	return READ_ONCE(enable_vma_readahead) && !atomic_read(&nr_rotate_swap);
-}
-
 /*
  * Lookup a swap entry in the swap cache. A found folio will be returned
  * unlocked and with its refcount incremented - we rely on the kernel
@@ -357,9 +375,6 @@ struct folio *swap_cache_get_folio(swp_entry_t entry,
 
 	folio = filemap_get_folio(swap_address_space(entry), swap_cache_index(entry));
 	if (!IS_ERR(folio)) {
-		bool vma_ra = swap_use_vma_readahead();
-		bool readahead;
-
 		/*
 		 * At the moment, we don't support PG_readahead for anon THP
 		 * so let's bail out rather than confusing the readahead stat.
@@ -367,24 +382,13 @@ struct folio *swap_cache_get_folio(swp_entry_t entry,
 		if (unlikely(folio_test_large(folio)))
 			return folio;
 
-		readahead = folio_test_clear_readahead(folio);
-		if (vma && vma_ra) {
-			unsigned long ra_val;
-			int win, hits;
+		if (folio_test_clear_readahead(folio)) {
+			atomic_long_t *info = vma ? &vma->swap_readahead_info : &shmem_readahead_info;
 
-			ra_val = GET_SWAP_RA_VAL(vma);
-			win = SWAP_RA_WIN(ra_val);
-			hits = SWAP_RA_HITS(ra_val);
-			if (readahead)
-				hits = min_t(int, hits + 1, SWAP_RA_HITS_MAX);
-			atomic_long_set(&vma->swap_readahead_info,
-					SWAP_RA_VAL(addr, win, hits));
-		}
-
-		if (readahead) {
 			count_vm_event(SWAP_RA_HIT);
-			if (!vma || !vma_ra)
-				atomic_inc(&swapin_readahead_hits);
+			atomic_inc(&swapin_readahead_hits);
+			if (atomic_long_read(info))
+				atomic_long_add(SWAP_RA_USED, info);
 		}
 	} else {
 		folio = NULL;
@@ -526,7 +530,8 @@ struct folio *__read_swap_cache_async(swp_entry_t entry, gfp_t gfp_mask,
 
 	mem_cgroup_swapin_uncharge_swap(entry, 1);
 
-	if (shadow)
+	/* InnerOS: not with skip_if_exists: nobody asked for that page yet, it is not in use */
+	if (shadow && !skip_if_exists)
 		workingset_refault(new_folio, shadow);
 
 	/* Caller will initiate read into locked new_folio */
@@ -637,6 +642,126 @@ static unsigned long swapin_nr_pages(unsigned long offset)
 	return pages;
 }
 
+/* InnerOS: is this page read from a disk?  Not one of zeros (si->zeromap), nor one in zram's memory.  The caller holds the device. */
+static bool swap_on_disk(struct swap_info_struct *si, swp_entry_t entry)
+{
+	if (test_bit(swp_offset(entry), si->zeromap))
+		return false;
+	return !(data_race(si->flags) & SWP_SYNCHRONOUS_IO) || swap_disk_neighbours(entry, NULL);
+}
+
+/* InnerOS: reads a page nobody has asked for yet.  The program that waits for another one does not reclaim for it.  Returns whether there was something to read. */
+static bool swap_read_along(swp_entry_t entry, gfp_t gfp, struct mempolicy *mpol, pgoff_t ilx)
+{
+	struct folio *folio;
+	bool new;
+
+	folio = __read_swap_cache_async(entry, (gfp & ~__GFP_DIRECT_RECLAIM) | __GFP_NOWARN, mpol, ilx, &new, true);
+	if (!folio)
+		return false;
+	if (new) {
+		folio_set_readahead(folio);
+		count_vm_event(SWAP_RA);
+		swap_read_folio(folio, NULL);
+
+		spin_lock(&swap_ra_lock);
+		swap_ra_kept[swap_ra_next % SWAP_RA_KEPT].entry = entry;
+		swap_ra_kept[swap_ra_next % SWAP_RA_KEPT].when = jiffies;
+		swap_ra_next++;
+		if (swap_ra_next - swap_ra_first > SWAP_RA_KEPT)
+			swap_ra_first++;
+		spin_unlock(&swap_ra_lock);
+	}
+	folio_put(folio);
+	return new;
+}
+
+/* Drops the page of this slot if it was read along and nobody has used it. */
+static bool swap_drop_unused(swp_entry_t entry)
+{
+	struct swap_info_struct *si = get_swap_device(entry);
+	bool dropped = false;
+	struct folio *folio;
+
+	if (!si)
+		return false;
+	folio = filemap_get_folio(swap_address_space(entry), swap_cache_index(entry));
+	if (IS_ERR(folio))
+		goto out;
+	/* The flag means something else while a page is written. */
+	if (folio_test_readahead(folio) && !folio_test_writeback(folio) && folio_trylock(folio)) {
+		if (folio_test_swapcache(folio) && folio_test_readahead(folio) && folio_test_uptodate(folio) &&
+		    !folio_test_writeback(folio) && !folio_test_dirty(folio) && !folio_mapped(folio))
+			dropped = remove_mapping(folio_mapping(folio), folio);
+		folio_unlock(folio);
+	}
+	folio_put(folio);
+out:
+	put_swap_device(si);
+	return dropped;
+}
+
+/* Reclaim: drops up to @nr pages that were read along and not used.  Returns how many. */
+unsigned long swap_drop_readahead(unsigned long nr)
+{
+	unsigned long dropped = 0;
+
+	while (dropped < nr && READ_ONCE(swap_ra_first) != READ_ONCE(swap_ra_next)) {
+		swp_entry_t entry = { };
+
+		spin_lock(&swap_ra_lock);
+		if (swap_ra_first != swap_ra_next && time_after(jiffies, swap_ra_kept[swap_ra_first % SWAP_RA_KEPT].when + HZ))
+			entry = swap_ra_kept[swap_ra_first++ % SWAP_RA_KEPT].entry;
+		spin_unlock(&swap_ra_lock);
+		if (!entry.val)
+			break;
+		dropped += swap_drop_unused(entry);
+		cond_resched();
+	}
+	return dropped;
+}
+
+/* InnerOS: a page of shared memory on a disk, and as many beside it as proved useful of the 64 KiB block it was written in */
+static struct folio *swap_block_readahead(struct swap_info_struct *si, swp_entry_t entry, gfp_t gfp_mask,
+					  struct mempolicy *mpol, pgoff_t ilx)
+{
+	static unsigned long last;
+	const unsigned long target = swp_offset(entry), before = READ_ONCE(last);
+	const unsigned int win = 1U << swap_ra_order(&shmem_readahead_info, target == before + 1 || target == before - 1, ilog2(SWAP_DISK_CHUNK));
+	pgoff_t block[SWAP_DISK_CHUNK];
+	int nr = swap_disk_neighbours(entry, block), at, i;
+	unsigned int along = 0;
+	struct folio *folio;
+	struct blk_plug plug;
+	bool new;
+
+	WRITE_ONCE(last, target);
+	if (!nr) {
+		for (; nr < SWAP_DISK_CHUNK; nr++)
+			block[nr] = round_down(target, SWAP_DISK_CHUNK) + nr;
+	}
+	for (at = 0; at < nr - 1 && block[at] != target; at++)
+		;
+	at = round_down(at, win);
+
+	blk_start_plug(&plug);
+	folio = __read_swap_cache_async(entry, gfp_mask, mpol, ilx, &new, false);
+	if (new)
+		swap_read_folio(folio, NULL);
+	for (i = at; i < min(nr, at + (int)win); i++) {
+		const swp_entry_t other = swp_entry(swp_type(entry), block[i]);
+
+		if (block[i] && block[i] != target && block[i] < si->max && swap_on_disk(si, other))	/* 0 is the swap header */
+			along += swap_read_along(other, gfp_mask, mpol, ilx);
+	}
+	blk_finish_plug(&plug);
+	if (along) {
+		atomic_long_add(along * SWAP_RA_READ, &shmem_readahead_info);
+		lru_add_drain();
+	}
+	return folio;
+}
+
 /**
  * swap_cluster_readahead - swap in pages in hope we need them soon
  * @entry: swap entry of this memory
@@ -665,48 +790,17 @@ struct folio *swap_cluster_readahead(swp_entry_t entry, gfp_t gfp_mask,
 	unsigned long mask;
 	struct swap_info_struct *si = swp_swap_info(entry);
 	struct blk_plug plug;
-	struct swap_iocb *splug = NULL;
 	bool page_allocated;
-	pgoff_t moved[SWAP_DISK_CHUNK];
-	int i, nr_moved;
 
 	/* InnerOS: a zero page is filled without a read (si->zeromap); its neighbours would be the only I/O. */
 	if (test_bit(offset, si->zeromap))
 		goto skip;
 
-	/* InnerOS: zram moved it to the disk with others, in one block: that is read whole, whatever vm.page-cluster says for pages in memory. */
-	nr_moved = swap_disk_neighbours(entry, moved);
-	if (nr_moved) {
-		blk_start_plug(&plug);
-		for (i = 0; i < nr_moved; i++) {
-			folio = __read_swap_cache_async(swp_entry(swp_type(entry), moved[i]),
-							moved[i] == entry_offset ? gfp_mask : (gfp_mask & ~__GFP_DIRECT_RECLAIM) | __GFP_NOWARN,
-							mpol, ilx, &page_allocated, false);
-			if (!folio)
-				continue;
-			if (page_allocated) {
-				swap_read_folio(folio, NULL);
-				if (moved[i] != entry_offset) {
-					folio_set_readahead(folio);
-					count_vm_event(SWAP_RA);
-				}
-			}
-			folio_put(folio);
-		}
-		blk_finish_plug(&plug);
-		lru_add_drain();
-		goto skip;
-	}
+	if (swap_on_disk(si, entry))
+		return swap_block_readahead(si, entry, gfp_mask, mpol, ilx);
 
-	/*
-	 * InnerOS: a disk is always read by whole 64 KiB blocks, which cost what a page costs: they were written together, so nobody had used them for as long, and a
-	 * program that is used again needs most of them.  The stock window shrinks to the one page when a program comes back to its memory in no order.  A device in
-	 * memory has no blocks: it keeps that window, of the stock 8 pages at most.
-	 */
-	if (data_race(si->flags & SWP_SYNCHRONOUS_IO))
-		mask = (swapin_nr_pages(offset) - 1) & 7;
-	else
-		mask = max(1UL << READ_ONCE(page_cluster), (unsigned long)SWAP_DISK_CHUNK) - 1;
+	/* InnerOS: a device in memory keeps the stock window, of the stock 8 pages at most. */
+	mask = (swapin_nr_pages(offset) - 1) & 7;
 	if (!mask)
 		goto skip;
 
@@ -720,24 +814,19 @@ struct folio *swap_cluster_readahead(swp_entry_t entry, gfp_t gfp_mask,
 
 	blk_start_plug(&plug);
 	for (offset = start_offset; offset <= end_offset ; offset++) {
-		/* Ok, do the async read-ahead now.  InnerOS: the fault does not reclaim for pages nobody asked for yet. */
-		folio = __read_swap_cache_async(
-				swp_entry(swp_type(entry), offset),
-				offset == entry_offset ? gfp_mask : (gfp_mask & ~__GFP_DIRECT_RECLAIM) | __GFP_NOWARN,
-				mpol, ilx, &page_allocated, false);
+		/* Ok, do the async read-ahead now */
+		if (offset != entry_offset) {
+			swap_read_along(swp_entry(swp_type(entry), offset), gfp_mask, mpol, ilx);
+			continue;
+		}
+		folio = __read_swap_cache_async(entry, gfp_mask, mpol, ilx, &page_allocated, false);
 		if (!folio)
 			continue;
-		if (page_allocated) {
-			swap_read_folio(folio, &splug);
-			if (offset != entry_offset) {
-				folio_set_readahead(folio);
-				count_vm_event(SWAP_RA);
-			}
-		}
+		if (page_allocated)
+			swap_read_folio(folio, NULL);
 		folio_put(folio);
 	}
 	blk_finish_plug(&plug);
-	swap_read_unplug(splug);
 	lru_add_drain();	/* Push any new pages onto the LRU now */
 skip:
 	/* The page was likely read above, so no need for plugging here */
@@ -783,195 +872,73 @@ void exit_swap_address_space(unsigned int type)
 	swapper_spaces[type] = NULL;
 }
 
-static int swap_vma_ra_win(struct vm_fault *vmf, unsigned long *start,
-			   unsigned long *end)
+/* InnerOS: the page table entry of the page @d pages from the one of the fault; none outside the mapping and its page table */
+static pte_t swap_ra_pte(struct vm_fault *vmf, long d)
 {
-	struct vm_area_struct *vma = vmf->vma;
-	unsigned long ra_val;
-	unsigned long faddr, prev_faddr, left, right;
-	unsigned int max_win, hits, prev_win, win;
+	const unsigned long addr = (vmf->address & PAGE_MASK) + d * PAGE_SIZE;
+	pte_t *ptep, pte;
 
-	max_win = 1 << min(READ_ONCE(page_cluster), SWAP_RA_ORDER_CEILING);
-	if (max_win == 1)
-		return 1;
-
-	faddr = vmf->address;
-	ra_val = GET_SWAP_RA_VAL(vma);
-	prev_faddr = SWAP_RA_ADDR(ra_val);
-	prev_win = SWAP_RA_WIN(ra_val);
-	hits = SWAP_RA_HITS(ra_val);
-	win = __swapin_nr_pages(PFN_DOWN(prev_faddr), PFN_DOWN(faddr), hits,
-				max_win, prev_win);
-	atomic_long_set(&vma->swap_readahead_info, SWAP_RA_VAL(faddr, win, 0));
-	if (win == 1)
-		return 1;
-
-	if (faddr == prev_faddr + PAGE_SIZE)
-		left = faddr;
-	else if (prev_faddr == faddr + PAGE_SIZE)
-		left = faddr - (win << PAGE_SHIFT) + PAGE_SIZE;
-	else
-		left = faddr - (((win - 1) / 2) << PAGE_SHIFT);
-	right = left + (win << PAGE_SHIFT);
-	if ((long)left < 0)
-		left = 0;
-	*start = max3(left, vma->vm_start, faddr & PMD_MASK);
-	*end = min3(right, vma->vm_end, (faddr & PMD_MASK) + PMD_SIZE);
-
-	return win;
-}
-
-/**
- * swap_vma_readahead - swap in pages in hope we need them soon
- * @targ_entry: swap entry of the targeted memory
- * @gfp_mask: memory allocation flags
- * @mpol: NUMA memory allocation policy to be applied
- * @targ_ilx: NUMA interleave index, for use only when MPOL_INTERLEAVE
- * @vmf: fault information
- *
- * Returns the struct folio for entry and addr, after queueing swapin.
- *
- * Primitive swap readahead code. We simply read in a few pages whose
- * virtual addresses are around the fault address in the same vma.
- *
- * Caller must hold read mmap_lock if vmf->vma is not NULL.
- *
- */
-static struct folio *swap_vma_readahead(swp_entry_t targ_entry, gfp_t gfp_mask,
-		struct mempolicy *mpol, pgoff_t targ_ilx, struct vm_fault *vmf)
-{
-	struct blk_plug plug;
-	struct swap_iocb *splug = NULL;
-	struct folio *folio;
-	pte_t *pte = NULL, pentry;
-	int win;
-	unsigned long start, end, addr;
-	swp_entry_t entry;
-	pgoff_t ilx;
-	bool page_allocated;
-
-	win = swap_vma_ra_win(vmf, &start, &end);
-	if (win == 1)
-		goto skip;
-
-	ilx = targ_ilx - PFN_DOWN(vmf->address - start);
-
-	blk_start_plug(&plug);
-	for (addr = start; addr < end; ilx++, addr += PAGE_SIZE) {
-		if (!pte++) {
-			pte = pte_offset_map(vmf->pmd, addr);
-			if (!pte)
-				break;
-		}
-		pentry = ptep_get_lockless(pte);
-		if (!is_swap_pte(pentry))
-			continue;
-		entry = pte_to_swp_entry(pentry);
-		if (unlikely(non_swap_entry(entry)))
-			continue;
-		pte_unmap(pte);
-		pte = NULL;
-		folio = __read_swap_cache_async(entry, gfp_mask, mpol, ilx,
-						&page_allocated, false);
-		if (!folio)
-			continue;
-		if (page_allocated) {
-			swap_read_folio(folio, &splug);
-			if (addr != vmf->address) {
-				folio_set_readahead(folio);
-				count_vm_event(SWAP_RA);
-			}
-		}
-		folio_put(folio);
-	}
-	if (pte)
-		pte_unmap(pte);
-	blk_finish_plug(&plug);
-	swap_read_unplug(splug);
-	lru_add_drain();
-skip:
-	/* The folio was likely read above, so no need for plugging here */
-	folio = __read_swap_cache_async(targ_entry, gfp_mask, mpol, targ_ilx,
-					&page_allocated, false);
-	if (unlikely(page_allocated))
-		swap_read_folio(folio, NULL);
-	return folio;
+	if (addr < max(vmf->vma->vm_start, vmf->address & PMD_MASK) || addr >= vmf->vma->vm_end ||
+	    (addr & PMD_MASK) != (vmf->address & PMD_MASK))
+		return __pte(0);
+	ptep = pte_offset_map(vmf->pmd, addr);
+	if (!ptep)
+		return __pte(0);
+	pte = ptep_get_lockless(ptep);
+	pte_unmap(ptep);
+	return pte;
 }
 
 /*
- * InnerOS: the pages of the same program around a page that is being read from the disk went to the disk as well, and the program needs them next (filemap_bring_back() says
- * what that costs).  Their host blocks are read beside it, up to SWAP_BACK_BLOCKS, the nearest first, as long as there is free memory for them.
+ * InnerOS: a program's page on a disk, and those its program is likely to need next: a window of addresses, as large as proved useful in this mapping (swap_ra_order()).
+ * It lies in the direction the program goes, seen by the two pages beside this one that are in memory already, else around it.  The disk serves several reads in the time
+ * of one.  What is beyond a host block comes after everything a program waits for, and only while there is free memory for it.
  */
-static void swap_bring_back(struct vm_fault *vmf, swp_entry_t target, struct mempolicy *mpol, pgoff_t ilx)
+static struct folio *swap_vma_readahead(struct vm_fault *vmf, swp_entry_t target, gfp_t gfp_mask, struct mempolicy *mpol, pgoff_t ilx)
 {
-	const gfp_t gfp = (GFP_HIGHUSER_MOVABLE & ~__GFP_DIRECT_RECLAIM) | __GFP_NOWARN;
-	const unsigned long start = max(vmf->vma->vm_start, vmf->address & PMD_MASK);
-	const unsigned long end = min(vmf->vma->vm_end, (vmf->address & PMD_MASK) + PMD_SIZE);
+	const bool up = pte_present(swap_ra_pte(vmf, -1)) && pte_present(swap_ra_pte(vmf, -2));
+	const bool down = pte_present(swap_ra_pte(vmf, 1)) && pte_present(swap_ra_pte(vmf, 2));
+	atomic_long_t *info = &vmf->vma->swap_readahead_info;
+	const long win = 1L << swap_ra_order(info, up != down, SWAP_RA_ORDER_MAX);
 	struct swap_info_struct *si = swp_swap_info(target);
-	const bool in_ram = data_race(si->flags) & SWP_SYNCHRONOUS_IO;
-	pgoff_t seen[SWAP_BACK_BLOCKS + 1], chunk[SWAP_DISK_CHUNK];
-	unsigned int n = 0, k;
+	unsigned int along = 0;
+	struct folio *folio;
 	struct blk_plug plug;
-	long d;
+	bool new;
+	long i;
 
-	if (in_ram && !swap_disk_neighbours(target, chunk))
-		return;
-	seen[n++] = in_ram ? chunk[0] : round_down(swp_offset(target), SWAP_DISK_CHUNK);
-	current->reads_surroundings = 1;
 	blk_start_plug(&plug);
-	for (d = 1; d <= SWAP_BACK_SPAN && n <= SWAP_BACK_BLOCKS; d = d > 0 ? -d : -d + 1) {
-		const unsigned long addr = (vmf->address & PAGE_MASK) + d * PAGE_SIZE;
-		int nr = SWAP_DISK_CHUNK, i;
+	folio = __read_swap_cache_async(target, gfp_mask, mpol, ilx, &new, false);
+	if (new)
+		swap_read_folio(folio, NULL);
+	for (i = 1; i < win; i++) {
+		const long d = up == down ? (i % 2 ? (i + 1) / 2 : -i / 2) : up ? i : -i;
 		swp_entry_t entry;
-		pte_t *ptep, pte;
+		pte_t pte;
 
-		if (addr < start || addr >= end)
-			continue;
-		ptep = pte_offset_map(vmf->pmd, addr);
-		if (!ptep)
-			break;
-		pte = ptep_get_lockless(ptep);
-		pte_unmap(ptep);
+		if (i >= SWAP_DISK_CHUNK) {
+			if (!user_pages_above(WMARK_LOW))
+				break;
+			if (i == SWAP_DISK_CHUNK) {
+				blk_flush_plug(&plug, false);
+				current->reads_surroundings = 1;
+			}
+		}
+		pte = swap_ra_pte(vmf, d);
 		if (!is_swap_pte(pte))
 			continue;
 		entry = pte_to_swp_entry(pte);
-		if (non_swap_entry(entry) || swp_type(entry) != swp_type(target) || test_bit(swp_offset(entry), si->zeromap))
+		if (non_swap_entry(entry) || swp_type(entry) != swp_type(target) || !swap_on_disk(si, entry))
 			continue;
-		if (in_ram)
-			nr = swap_disk_neighbours(entry, chunk);
-		else
-			for (i = 0; i < nr; i++)
-				chunk[i] = round_down(swp_offset(entry), SWAP_DISK_CHUNK) + i;
-		if (!nr)
-			continue;
-		for (k = 0; k < n && seen[k] != chunk[0]; k++)
-			;
-		if (k < n)
-			continue;
-		if (!user_pages_above(WMARK_LOW))
-			break;
-		seen[n++] = chunk[0];
-		for (i = 0; i < nr; i++) {
-			struct folio *folio;
-			bool new;
-
-			if (!chunk[i] || chunk[i] >= si->max)	/* 0 is the swap header */
-				continue;
-			folio = __read_swap_cache_async(swp_entry(swp_type(target), chunk[i]), gfp, mpol, ilx, &new, true);
-			if (!folio)
-				continue;
-			if (new) {
-				swap_read_folio(folio, NULL);
-				folio_set_readahead(folio);
-				count_vm_event(SWAP_RA);
-			}
-			folio_put(folio);
-		}
+		along += swap_read_along(entry, gfp_mask, mpol, ilx);
 	}
 	blk_finish_plug(&plug);
 	current->reads_surroundings = 0;
-	if (n > 1)
+	if (along) {
+		atomic_long_add(along * SWAP_RA_READ, info);
 		lru_add_drain();
+	}
+	return folio;
 }
 
 /**
@@ -982,9 +949,8 @@ static void swap_bring_back(struct vm_fault *vmf, swp_entry_t target, struct mem
  *
  * Returns the struct folio for entry and addr, after queueing swapin.
  *
- * It's a main entry function for swap readahead. By the configuration,
- * it will read ahead blocks by cluster-based(ie, physical disk based)
- * or vma-based(ie, virtual address based on faulty address) readahead.
+ * InnerOS: what is on a disk is read ahead by address, zram's memory by
+ * the stock clusters.
  */
 struct folio *swapin_readahead(swp_entry_t entry, gfp_t gfp_mask,
 				struct vm_fault *vmf)
@@ -994,66 +960,10 @@ struct folio *swapin_readahead(swp_entry_t entry, gfp_t gfp_mask,
 	struct folio *folio;
 
 	mpol = get_vma_policy(vmf->vma, vmf->address, 0, &ilx);
-	folio = swap_use_vma_readahead() ?
-		swap_vma_readahead(entry, gfp_mask, mpol, ilx, vmf) :
+	folio = swap_on_disk(swp_swap_info(entry), entry) ?
+		swap_vma_readahead(vmf, entry, gfp_mask, mpol, ilx) :
 		swap_cluster_readahead(entry, gfp_mask, mpol, ilx);
-	if (folio && !folio_test_uptodate(folio))
-		swap_bring_back(vmf, entry, mpol, ilx);
 	mpol_cond_put(mpol);
 
 	return folio;
 }
-
-#ifdef CONFIG_SYSFS
-static ssize_t vma_ra_enabled_show(struct kobject *kobj,
-				     struct kobj_attribute *attr, char *buf)
-{
-	return sysfs_emit(buf, "%s\n",
-			  enable_vma_readahead ? "true" : "false");
-}
-static ssize_t vma_ra_enabled_store(struct kobject *kobj,
-				      struct kobj_attribute *attr,
-				      const char *buf, size_t count)
-{
-	ssize_t ret;
-
-	ret = kstrtobool(buf, &enable_vma_readahead);
-	if (ret)
-		return ret;
-
-	return count;
-}
-static struct kobj_attribute vma_ra_enabled_attr = __ATTR_RW(vma_ra_enabled);
-
-static struct attribute *swap_attrs[] = {
-	&vma_ra_enabled_attr.attr,
-	NULL,
-};
-
-static const struct attribute_group swap_attr_group = {
-	.attrs = swap_attrs,
-};
-
-static int __init swap_init_sysfs(void)
-{
-	int err;
-	struct kobject *swap_kobj;
-
-	swap_kobj = kobject_create_and_add("swap", mm_kobj);
-	if (!swap_kobj) {
-		pr_err("failed to create swap kobject\n");
-		return -ENOMEM;
-	}
-	err = sysfs_create_group(swap_kobj, &swap_attr_group);
-	if (err) {
-		pr_err("failed to register swap group\n");
-		goto delete_obj;
-	}
-	return 0;
-
-delete_obj:
-	kobject_put(swap_kobj);
-	return err;
-}
-subsys_initcall(swap_init_sysfs);
-#endif

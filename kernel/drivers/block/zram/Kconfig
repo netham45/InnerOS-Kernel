@@ -119,14 +119,14 @@ config ZRAM_WRITEBACK
 
 # InnerOS overlay
 config ZRAM_WRITEBACK_SWAP
-	bool "Write idle pages back to the swap disk"
+	bool "Write cold pages back to the swap disk"
 	depends on ZRAM_WRITEBACK && SWAP
 	select ZRAM_TRACK_ENTRY_ACTIME
 	default y
 	help
-	  A zram device without a backing device of its own keeps its idle
-	  pages in slots of the swap disk instead: while memory is being
-	  reclaimed, pages that nobody asked for in 30 seconds are written
+	  A zram device without a backing device of its own keeps its cold
+	  pages in slots of the swap disk instead: while memory is short,
+	  pages unused for longer than what programs take back are written
 	  there and their memory is freed.  Nothing has to be configured;
 	  a device with a backing_dev works as described above.
 

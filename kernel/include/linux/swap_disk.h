@@ -24,7 +24,7 @@ int swap_disk_off_register(struct notifier_block *nb);
 int swap_disk_off_unregister(struct notifier_block *nb);
 
 /*
- * Reading them back.  A page in zram's memory is read alone and at once; one on the disk costs a disk read, and a host block of 64 KiB costs no more than its 4 KiB.
+ * Reading them back.  A page in zram's memory is read alone and at once; one on the disk costs a disk read, with others that proved useful beside it (mm/swap_state.c).
  * swap_disk_neighbours(): 0 if the page of @entry is in memory (a hint, it may move meanwhile), else how many pages were written with it and are still there, itself
  * included; @offsets gets their places on the swap device, unless it is NULL.
  */

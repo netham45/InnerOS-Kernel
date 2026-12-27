@@ -568,12 +568,16 @@ retry:
 
 #ifdef CONFIG_ZRAM_WRITEBACK_SWAP
 /*
- * InnerOS overlay: idle pages go on to the swap disk.
+ * InnerOS overlay: cold pages go on to the swap disk.
  *
  * Bazzite's zram-generator sets up /dev/zram0 as swap and no backing device, so without this a page swapped out once stays in memory, compressed, until its program ends.
  * Here the kernel does what a backing device and a timer writing to idle and writeback would do.  The store is the swap disk: a page takes a slot there like any swapped page.
- * Reclaim starts it (a shrinker), a worker does it, and it stops when reclaim does.  A page is idle if it was swapped out ZRAM_IDLE_SEC ago and nobody asked for it since;
- * one that is in use is read back, which frees its slot here.
+ * Reclaim starts it (a shrinker), a worker does it, and it stops as soon as there is free memory again.  These pages go:
+ *  - Cold ones: unused for longer than nearly all pages were that programs took back lately.  A read of the disk takes about as long as ZRAM_COLD_SHARE reads from here, so
+ *    where only one page in so many comes back later than that, the disk adds no more to the programs' waiting than zram does.  What programs take back is counted by how long
+ *    it was unused, and old counts fade as new ones come: a game that returns to its places after five minutes has them here, an idle program's pages do not stay for it.
+ *  - Others only while the compressed pages take more memory than programs and files have left, and no more than that excess.  First those that take the most memory for the
+ *    longest time: a page that does not compress goes before one a fifth its size.
  *
  * A page that left still has its place on the zram device, where its program's page table points.  So the device is larger than the distribution asked for, by what the swap
  * disk takes (zram_disk_room): else pages nobody uses fill it, and what programs in use swap out goes to the disk at once, uncompressed, and is read back page by page.
@@ -581,7 +585,7 @@ retry:
  * The pages leave in chunks of 64 KiB, the block the host stores.  A page's table element is its chunk's address plus its place in the chunk.  Slots are freed under swap's
  * spinlocks, where no other swap slot may be freed: the worker gives them back.
  */
-#define ZRAM_IDLE_SEC	30
+#define ZRAM_COLD_SHARE	1024
 #define ZRAM_CHUNK	SWAP_DISK_CHUNK
 
 struct zram_chunk {
@@ -647,6 +651,63 @@ static int zram_chunk_pages(struct block_device *bdev, pgoff_t index, pgoff_t *o
 	}
 	zram_slot_unlock(zram, index);
 	return n;
+}
+
+/* Ages in ms, and ages times sizes, are counted in steps of a quarter of a power of two. */
+static unsigned int zram_step(u64 value)
+{
+	unsigned int bit;
+
+	if (value < 4)
+		return value;
+	bit = fls64(value) - 1;
+	return min(4 * (bit - 1) + ((value >> (bit - 2)) & 3), ZRAM_STEPS - 1);
+}
+
+/* The smallest value of a step */
+static u64 zram_step_start(unsigned int step)
+{
+	return step < 4 ? step : (4ull + step % 4) << (step / 4 - 1);
+}
+
+static u64 zram_unused_ms(ktime_t used)
+{
+	return max_t(s64, ktime_ms_delta(ktime_get_boottime(), used), 0);
+}
+
+/* A program takes a page back. */
+static void zram_count_back(struct zram *zram, ktime_t used)
+{
+	unsigned int i;
+	int faded = 0;
+
+	atomic_inc(&zram->wb_back[zram_step(zram_unused_ms(used))]);
+	if (atomic_inc_return(&zram->wb_backs) != 64 * ZRAM_COLD_SHARE)
+		return;
+	for (i = 0; i < ZRAM_STEPS; i++) {
+		const int half = (atomic_read(&zram->wb_back[i]) + 1) / 2;
+
+		atomic_sub(half, &zram->wb_back[i]);
+		faded += half;
+	}
+	atomic_sub(faded, &zram->wb_backs);
+}
+
+/* Unused for so many ms, a page is cold.  U64_MAX: too few came back to tell. */
+static u64 zram_cold_ms(struct zram *zram)
+{
+	const int all = atomic_read(&zram->wb_backs);
+	unsigned int step;
+	int later = 0;
+
+	if (all < ZRAM_COLD_SHARE)
+		return U64_MAX;
+	for (step = ZRAM_STEPS; step; step--) {
+		later += atomic_read(&zram->wb_back[step - 1]);
+		if (later > all / ZRAM_COLD_SHARE)
+			break;
+	}
+	return zram_step_start(step);
 }
 
 static void zram_free_dead_slots(struct zram *zram)
@@ -1844,39 +1905,83 @@ static void zram_keep_page(struct zram *zram, u32 index)
 	zram_slot_unlock(zram, index);
 }
 
-/* Claims the slot if it holds an idle page. */
-static bool zram_claim_idle(struct zram *zram, u32 index, ktime_t idle_since)
+/* Is there a page in memory here that could go?  Its slot is locked, or the answer is a hint. */
+static bool zram_page_here(struct zram *zram, u32 index)
 {
-	ktime_t used;
-	bool idle = false;
+	return zram_allocated(zram, index) && zram->table[index].ac_time &&
+	       !zram_test_flag(zram, index, ZRAM_WB) && !zram_test_flag(zram, index, ZRAM_SAME);
+}
 
-	if (!zram_allocated(zram, index))	/* a hint, saves the lock */
+/* By how many bytes the compressed pages take more memory than programs and files have */
+static u64 zram_excess(struct zram *zram)
+{
+	const unsigned long here = zs_get_total_pages(zram->mem_pool);
+	unsigned long others = 0;
+	enum lru_list lru;
+
+	for_each_evictable_lru(lru)
+		others += global_node_page_state(NR_LRU_BASE + lru);
+	return here > others ? (u64)(here - others) << PAGE_SHIFT : 0;
+}
+
+/* The pages with at least this many ms times bytes make up the excess.  U64_MAX: there is none. */
+static u64 zram_excess_weight(struct zram *zram)
+{
+	const unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
+	const u64 excess = zram_excess(zram);
+	unsigned long index;
+	unsigned int step;
+	u64 bytes = 0;
+
+	if (!excess)
+		return U64_MAX;
+	memset(zram->wb_bytes, 0, sizeof(zram->wb_bytes));
+	for (index = 0; index < nr_pages; index++) {
+		if (!(index % 1024))
+			cond_resched();
+		if (zram_page_here(zram, index)) {
+			const size_t size = zram_get_obj_size(zram, index);
+
+			zram->wb_bytes[zram_step(zram_unused_ms(zram->table[index].ac_time) * size)] += size;
+		}
+	}
+	for (step = ZRAM_STEPS; step && bytes < excess; step--)
+		bytes += zram->wb_bytes[step - 1];
+	return zram_step_start(step);
+}
+
+/* Claims the slot if its page is to go in this pass. */
+static bool zram_claim_cold(struct zram *zram, u32 index)
+{
+	bool cold = false;
+	ktime_t used;
+	u64 unused;
+
+	if (!zram_page_here(zram, index))	/* saves the lock */
 		return false;
 
 	zram_slot_lock(zram, index);
-	used = zram->table[index].ac_time;
-	if (!zram_allocated(zram, index) || !used ||
-	    zram_test_flag(zram, index, ZRAM_WB) ||
-	    zram_test_flag(zram, index, ZRAM_SAME))
+	if (!zram_page_here(zram, index))
 		goto out;
-	if (ktime_after(used, idle_since)) {
-		if (ktime_before(used, zram->wb_oldest))
-			zram->wb_oldest = used;
+	used = zram->table[index].ac_time;
+	unused = zram_unused_ms(used);
+	if (unused < zram->wb_cold_ms && unused * zram_get_obj_size(zram, index) < zram->wb_weight) {
+		if (ktime_before(used, zram->wb_pass_oldest))
+			zram->wb_pass_oldest = used;
 		goto out;
 	}
 	zram_set_flag(zram, index, ZRAM_UNDER_WB);
 	/* Whoever uses the slot from here on clears this. */
 	zram_set_flag(zram, index, ZRAM_IDLE);
-	idle = true;
+	cold = true;
 out:
 	zram_slot_unlock(zram, index);
-	return idle;
+	return cold;
 }
 
-/* Moves up to a chunk of idle pages to the swap disk.  False: the pass is over, or the disk takes no more. */
-static bool zram_write_idle_chunk(struct zram *zram, struct page **pages)
+/* Moves up to a chunk of cold pages to the swap disk.  False: the pass is over, or the disk takes no more. */
+static bool zram_write_cold_chunk(struct zram *zram, struct page **pages)
 {
-	const ktime_t idle_since = ktime_sub(ktime_get_boottime(), ktime_set(ZRAM_IDLE_SEC, 0));
 	const unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
 	struct zram_chunk *chunk;
 	u32 index[ZRAM_CHUNK];
@@ -1890,7 +1995,7 @@ static bool zram_write_idle_chunk(struct zram *zram, struct page **pages)
 		index[n] = zram->wb_pos++;
 		if (!(++zram->wb_seen % 1024))
 			cond_resched();
-		if (!zram_claim_idle(zram, index[n], idle_since))
+		if (!zram_claim_cold(zram, index[n]))
 			continue;
 		if (zram_read_page(zram, pages[n], index[n], NULL))
 			zram_keep_page(zram, index[n]);
@@ -1931,6 +2036,7 @@ static bool zram_write_idle_chunk(struct zram *zram, struct page **pages)
 
 	for (i = 0; i < nr; i++) {
 		const unsigned long element = (unsigned long)chunk | i;
+		ktime_t used;
 
 		zram_slot_lock(zram, index[i]);
 		/* Freed, read or written since: see writeback_store() */
@@ -1942,7 +2048,9 @@ static bool zram_write_idle_chunk(struct zram *zram, struct page **pages)
 			zram_chunk_put(zram, element);
 			continue;
 		}
+		used = zram->table[index[i]].ac_time;
 		zram_free_page(zram, index[i]);
+		zram->table[index[i]].ac_time = used;	/* zram_count_back() wants it */
 		zram_clear_flag(zram, index[i], ZRAM_UNDER_WB);
 		zram_set_flag(zram, index[i], ZRAM_WB);
 		zram_set_element(zram, index[i], element);
@@ -1950,6 +2058,7 @@ static bool zram_write_idle_chunk(struct zram *zram, struct page **pages)
 		atomic64_inc(&zram->stats.pages_stored);
 		atomic64_inc(&zram->stats.bd_writes);
 	}
+	zram->wb_wrote = true;
 	return !err;
 }
 
@@ -1975,9 +2084,10 @@ static bool zram_alloc_pages(struct page **pages)
 	return true;
 }
 
+/* Reclaim runs, and has not got what it wants (kswapd ends at the same mark). */
 static bool zram_memory_wanted(struct zram *zram)
 {
-	return time_before(jiffies, READ_ONCE(zram->wb_wanted) + HZ);
+	return time_before(jiffies, READ_ONCE(zram->wb_wanted) + HZ) && !user_pages_above(WMARK_HIGH);
 }
 
 static void zram_wb_worker(struct work_struct *work)
@@ -1997,22 +2107,20 @@ static void zram_wb_worker(struct work_struct *work)
 	if (init_done(zram) && !zram->backing_dev && zram_alloc_pages(pages)) {
 		mutex_lock(&zram->wb_lock);
 		zram->wb_seen = 0;
-		zram->wb_oldest = KTIME_MAX;
+		zram->wb_wrote = false;
+		zram->wb_pass_oldest = ktime_get_boottime();
+		zram->wb_cold_ms = zram_cold_ms(zram);
+		zram->wb_weight = zram_excess_weight(zram);
 		while (more && zram_memory_wanted(zram) &&
 		       !rwsem_is_contended(&zram->init_lock)) {
-			more = zram_write_idle_chunk(zram, pages);
+			more = zram_write_cold_chunk(zram, pages);
 			zram_free_dead_slots(zram);
 			cond_resched();
 		}
-		if (!more) {
-			/* The next pass finds something when the oldest page left has become idle. */
-			s64 wait = zram->wb_oldest == KTIME_MAX ? 0 :
-				ktime_ms_delta(ktime_add_ns(zram->wb_oldest, ZRAM_IDLE_SEC * NSEC_PER_SEC),
-					       ktime_get_boottime());
-
-			WRITE_ONCE(zram->wb_next, jiffies +
-				   msecs_to_jiffies(max_t(s64, wait, MSEC_PER_SEC)));
-		}
+		/* All were looked at: the next pass finds nothing before the oldest that is left is cold. */
+		WRITE_ONCE(zram->wb_oldest, zram->wb_seen >= zram->disksize >> PAGE_SHIFT ? zram->wb_pass_oldest : 0);
+		if (!more && !zram->wb_wrote)
+			WRITE_ONCE(zram->wb_next, jiffies + HZ);
 		mutex_unlock(&zram->wb_lock);
 		zram_free_pages(pages);
 	}
@@ -2023,10 +2131,13 @@ static void zram_wb_worker(struct work_struct *work)
 static unsigned long zram_wb_count(struct shrinker *shrinker, struct shrink_control *sc)
 {
 	struct zram *zram = shrinker->private_data;
+	const unsigned long here = atomic64_read(&zram->stats.compr_data_size) >> PAGE_SHIFT;
 
-	if (time_before(jiffies, READ_ONCE(zram->wb_next)))
+	if (!here || time_before(jiffies, READ_ONCE(zram->wb_next)))
 		return 0;
-	return atomic64_read(&zram->stats.compr_data_size) >> PAGE_SHIFT;
+	if (zram_unused_ms(READ_ONCE(zram->wb_oldest)) < zram_cold_ms(zram) && !zram_excess(zram))
+		return 0;
+	return here;
 }
 
 /* Reclaim never waits for the disk here: it swaps to zram because that is fast. */
@@ -2535,9 +2646,16 @@ static void zram_bio_read(struct zram *zram, struct bio *bio)
 		}
 		flush_dcache_page(bv.bv_page);
 
-		zram_slot_lock(zram, index);
-		zram_accessed(zram, index);
-		zram_slot_unlock(zram, index);
+		/* InnerOS overlay: what swap reads along nobody has asked for yet. */
+		if (!(bio->bi_opf & REQ_RAHEAD)) {
+			zram_slot_lock(zram, index);
+#ifdef CONFIG_ZRAM_WRITEBACK_SWAP
+			if (zram->table[index].ac_time)
+				zram_count_back(zram, zram->table[index].ac_time);
+#endif
+			zram_accessed(zram, index);
+			zram_slot_unlock(zram, index);
+		}
 
 		bio_advance_iter_single(bio, &iter, bv.bv_len);
 	} while (iter.bi_size);

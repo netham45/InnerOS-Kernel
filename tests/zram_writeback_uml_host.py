@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Idle memory goes on from zram to the swap disk, in a real kernel: a User-Mode Linux build of the pinned tree with this repo's zram driver and swap code (tests/zram_writeback_uml/).
+"""Cold memory goes on from zram to the swap disk, in a real kernel: a User-Mode Linux build of the pinned tree with this repo's zram driver and swap code (tests/zram_writeback_uml/).
 
-Usage: tests/zram_writeback_uml_host.py --source LINUX_TREE --work DIR [--jobs N]
+Usage: tests/zram_writeback_uml_host.py --source LINUX_TREE --work DIR [--jobs N] [--only BOOT] [--kernel DIR]
   LINUX_TREE  an extracted copy of the pinned upstream commit (kernel/.upstream), e.g. `git -C vendor/lkl archive <pin> | tar x -C DIR`; files are added to it.
-Three boots: `cold` and `full` with the driver as it is; `race` with every page idle at once, so that pages are freed, read and written while they are on their way.
+  --kernel    another version of this repo's kernel/ directory, to compare with (not for `race`)
+Four boots: `cold`, `full` and `game` with the driver as it is; `race` with every page cold at once, so that pages are freed, read and written while they are on their way.
 Exit status 0 = every check passed.
 """
 import argparse, os, re, subprocess, sys
@@ -14,7 +15,7 @@ ZRAM = 'drivers/block/zram/zram_drv.c'
 FILES = ['mm/' + n for n in ('memory.c', 'page_alloc.c', 'page_io.c', 'swap.h', 'swap_state.c', 'swapfile.c', 'swap_slots.c', 'vmscan.c')] + \
         ['include/linux/' + n for n in ('mm.h', 'mmu_notifier.h', 'sched.h', 'swap_disk.h')] + \
         ['drivers/block/zram/Kconfig', 'drivers/block/zram/zram_drv.h', ZRAM]
-IDLE = '#define ZRAM_IDLE_SEC\t30\n'
+COLD = '#define ZRAM_COLD_SHARE\t1024\n'
 CONFIG = ['CONFIG_64BIT=y', 'CONFIG_PRINTK=y', 'CONFIG_BUG=y', 'CONFIG_TTY=y', 'CONFIG_STDERR_CONSOLE=y', 'CONFIG_NULL_CHAN=y', 'CONFIG_BINFMT_ELF=y', 'CONFIG_PROC_FS=y',
           'CONFIG_SYSFS=y', 'CONFIG_BLK_DEV_INITRD=y', 'CONFIG_FUTEX=y', 'CONFIG_POSIX_TIMERS=y', 'CONFIG_HIGH_RES_TIMERS=y', 'CONFIG_MULTIUSER=y', 'CONFIG_DEVTMPFS=y', 'CONFIG_SHMEM=y',
           'CONFIG_TMPFS=y', 'CONFIG_BLOCK=y', 'CONFIG_BLK_DEV=y', 'CONFIG_BLK_DEV_UBD=y', 'CONFIG_SWAP=y', 'CONFIG_COMPACTION=y', 'CONFIG_MIGRATION=y',
@@ -22,7 +23,7 @@ CONFIG = ['CONFIG_64BIT=y', 'CONFIG_PRINTK=y', 'CONFIG_BUG=y', 'CONFIG_TTY=y', '
           'CONFIG_ZRAM_WRITEBACK_SWAP=y', 'CONFIG_DEBUG_KERNEL=y', 'CONFIG_PROVE_LOCKING=y', 'CONFIG_DEBUG_ATOMIC_SLEEP=y', 'CONFIG_DEBUG_LIST=y',
           'CONFIG_SLUB_DEBUG=y', 'CONFIG_SLUB_DEBUG_ON=y']
 
-BOOTS = (('cold', '512M'), ('full', '512M'), ('race', '256M'))
+BOOTS = (('cold', '512M'), ('full', '512M'), ('game', '512M'), ('race', '256M'))
 
 
 def put(path, text):
@@ -37,13 +38,14 @@ def main():
     ap.add_argument('--work', type=Path, required=True)
     ap.add_argument('--jobs', type=int, default=2)
     ap.add_argument('--only', choices=[b[0] for b in BOOTS], help='one boot of them')
+    ap.add_argument('--kernel', type=Path, default=ROOT / 'kernel')
     a = ap.parse_args()
     src, work = a.source.resolve(), a.work.resolve()
     out, test = work / 'kernel', ROOT / 'tests/zram_writeback_uml'
     out.mkdir(parents=True, exist_ok=True)
 
     for name in FILES:
-        put(src / name, (ROOT / 'kernel' / name).read_text())
+        put(src / name, (a.kernel / name).read_text())
     for shim in (ROOT / 'tests/swap_reclaim_uml/asm').iterdir():
         put(src / 'arch/um/include/asm' / shim.name, shim.read_text())
 
@@ -60,12 +62,12 @@ def main():
     if missing:
         sys.exit(f'not in the configuration: {missing}')
 
-    driver, ok = (ROOT / 'kernel' / ZRAM).read_text(), True
-    assert driver.count(IDLE) == 1
+    driver, ok = (a.kernel / ZRAM).read_text(), True
     for name, mem in BOOTS:
         if a.only not in (None, name):
             continue
-        put(src / ZRAM, driver if name != 'race' else driver.replace(IDLE, '#define ZRAM_IDLE_SEC\t0\n'))
+        assert name != 'race' or driver.count(COLD) == 1
+        put(src / ZRAM, driver if name != 'race' else driver.replace(COLD, '#define ZRAM_COLD_SHARE\t1\n'))
         build = subprocess.run(make + ['linux'], capture_output=True, text=True)
         print(''.join(line + '\n' for line in build.stderr.splitlines() if 'zram' in line or 'swapfile' in line))
         if build.returncode:

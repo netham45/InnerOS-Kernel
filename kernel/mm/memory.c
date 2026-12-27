@@ -4049,6 +4049,9 @@ static inline bool should_try_to_free_swap(struct folio *folio,
 	if (mem_cgroup_swap_full(folio) || (vma->vm_flags & VM_LOCKED) ||
 	    folio_test_mlocked(folio))
 		return true;
+	/* InnerOS: zram had moved it to the disk, but it is in use: next time it is swapped out it stays in memory, compressed.  With its slot it would be read from the disk again. */
+	if (swap_disk_neighbours(folio->swap, NULL))
+		return true;
 	/*
 	 * If we want to map a page that's in the swapcache writable, we
 	 * have to detect via the refcount if we're really the exclusive

@@ -58,6 +58,9 @@ enum zram_pageflags {
 	__NR_ZRAM_PAGEFLAGS,
 };
 
+/* InnerOS overlay: steps of zram_step() in zram_drv.c, enough for the ms of a month times the bytes of a page */
+#define ZRAM_STEPS	176
+
 /*-- Data structures */
 
 /* Allocated for each disk page */
@@ -137,16 +140,24 @@ struct zram {
 	unsigned long nr_pages;
 #endif
 #ifdef CONFIG_ZRAM_WRITEBACK_SWAP
-	/* InnerOS overlay: idle pages on the swap disk, see zram_drv.c */
+	/* InnerOS overlay: cold pages on the swap disk, see zram_drv.c */
 	struct shrinker *wb_shrinker;
 	struct notifier_block wb_swapoff;
 	struct work_struct wb_work;
 	struct mutex wb_lock;		/* moving pages out, or back in for swapoff */
 	unsigned long wb_wanted;	/* jiffies: memory was last short */
-	unsigned long wb_next;		/* jiffies: no page is old enough before */
+	atomic_t wb_back[ZRAM_STEPS];	/* pages programs took back, by how long they were unused */
+	atomic_t wb_backs;		/* all of them */
+	unsigned long wb_next;		/* jiffies: the last pass found nothing to do, no other before */
+	ktime_t wb_oldest;		/* last use of the oldest page in memory, 0: unknown */
+	/* This pass: */
 	unsigned long wb_pos;		/* the slot to look at next */
-	unsigned long wb_seen;		/* slots looked at in this pass */
-	ktime_t wb_oldest;		/* last use of the oldest page this pass left in memory */
+	unsigned long wb_seen;		/* slots looked at */
+	u64 wb_cold_ms;			/* pages unused for so long go */
+	u64 wb_weight;			/* and those with so many ms times bytes */
+	ktime_t wb_pass_oldest;		/* last use of the oldest page left in memory */
+	bool wb_wrote;			/* it moved pages */
+	u64 wb_bytes[ZRAM_STEPS];	/* bytes in memory, by ms times bytes */
 	spinlock_t wb_dead_lock;
 	struct list_head wb_dead;	/* chunks with slots to give back */
 	bool wb_dead_wait;		/* some may still be read: swapoff moves pages in use */

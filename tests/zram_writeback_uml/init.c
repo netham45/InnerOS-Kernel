@@ -5,6 +5,8 @@
  *          free: the first one's pages leave memory for the disk, the second one's stay in zram, the game fits.  All of it comes back as it was, also after swapoff.
  *   full   idle programs have swapped out more than the size the distribution gave zram, and are on the disk.  Then a game uses more than fits, but would fit compressed: what
  *          it swaps out stays in memory, and the game reads next to nothing from the disk.
+ *   game   what Borderlands 4 did on the console: a game with half as much memory again as there is, that goes about its world and comes back to places after seconds or
+ *          minutes, while the desktop's programs are idle.  Its pages stay in memory, the idle programs' go; little is read from the disk, and most of what is read along is used.
  *   race   programs use their pages while these are on their way to the disk and back, and the disk is taken away and added again meanwhile.
  */
 #define _GNU_SOURCE
@@ -282,6 +284,91 @@ static void full(void)
 	munmap(idle, FULL_IDLE);
 }
 
+#define WORLD (640 * MIB)
+#define PLACE 256		/* pages: one place of the world */
+#define OBJECT 8		/* pages the game uses one after the other */
+#define ALWAYS (48 * MIB)	/* used all the time */
+#define STEPS 1800
+#define STEP_S 0.05
+
+/* One page in eight does not compress, the others to an eighth. */
+static void game_noise(size_t page)
+{
+	noise = page % 8 ? WORDS / 8 : WORDS;
+}
+
+static void game(void)
+{
+	const size_t n = WORLD / PAGE, places = n / PLACE;
+	uint64_t *idle = program(128 * MIB, 1), *world, *always, s = 1;
+	long requests, kib, along, used, faults, cache = 0;
+	double waited = 0, longest = 0, start;
+	size_t place = 0, bad = 0;
+
+	CHECK(madvise(idle, 128 * MIB, MADV_PAGEOUT) == 0);
+	always = program(ALWAYS, 1ull << 41);
+	world = mmap(NULL, WORLD, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(world != MAP_FAILED);
+	for (size_t i = 0; i < n; i++) {
+		game_noise(i);
+		fill(world + i * WORDS, (1ull << 40) + i);
+	}
+
+	requests = disk_requests();
+	kib = number("/sys/block/ubda/stat", NULL, 2) / 2;
+	along = number("/proc/vmstat", "swap_ra ", 0);
+	used = number("/proc/vmstat", "swap_ra_hit ", 0);
+	faults = number("/proc/vmstat", "pgmajfault ", 0);
+	start = now();
+	for (int step = 0; step < STEPS; step++) {
+		double step_waited = 0;
+
+		for (size_t i = 0; i < ALWAYS / PAGE; i++)
+			always[i * WORDS]++;
+		/* It walks to a place nearby, or travels to any. */
+		place = next(&s) % 20 ? (place + places + next(&s) % 5 - 2) % places : next(&s) % places;
+		for (size_t i = 0; i < PLACE + 32; i++) {
+			/* half of the objects there, always the same ones, and single pages anywhere */
+			const size_t at = i < PLACE ? place * PLACE + i : next(&s) % n;
+			uint64_t object = at / OBJECT * 0x9e3779b97f4a7c15ull;
+			double t;
+
+			if (i < PLACE && object >> 63)
+				continue;
+			t = now();
+			*(volatile uint64_t *)(world + at * WORDS);
+			step_waited += now() - t;
+			game_noise(at);
+			bad += !right(world + at * WORDS, (1ull << 40) + at);
+		}
+		waited += step_waited;
+		if (step_waited > longest)
+			longest = step_waited;
+		if (step % 20 == 0) {
+			const long cached = number("/proc/meminfo", "SwapCached:", 0) / 1024;
+
+			cache = cached > cache ? cached : cache;
+		}
+		if (now() - start < (step + 1) * STEP_S)
+			nap((step + 1) * STEP_S - (now() - start));
+	}
+	CHECK(bad == 0);
+	requests = disk_requests() - requests;
+	kib = number("/sys/block/ubda/stat", NULL, 2) / 2 - kib;
+	along = number("/proc/vmstat", "swap_ra ", 0) - along;
+	used = number("/proc/vmstat", "swap_ra_hit ", 0) - used;
+	faults = number("/proc/vmstat", "pgmajfault ", 0) - faults;
+	printf("RESULT game: s=%.0f waited_ms=%.0f longest_step_ms=%.0f major_faults=%ld disk_reads=%ld read_mib=%ld read_along=%ld used=%ld swap_cached_max_mib=%ld zram_mib=%ld on_disk_mib=%ld\n",
+	       now() - start, waited * 1000, longest * 1000, faults, requests, kib / 1024, along, used, cache, zram_bytes() >> 20, disk_pages() / 256);
+	CHECK(requests < faults / 20);
+	CHECK(along < 1000 || used * 2 > along);
+	noise = WORDS / 2;
+	CHECK(wrong(idle, 128 * MIB, 1) == 0);
+	munmap(idle, 128 * MIB);
+	munmap(always, ALWAYS);
+	munmap(world, WORLD);
+}
+
 static atomic_int stop, away;	/* away: the disk goes, and there is no room for the hog without it */
 #define WORKERS 4
 #define OWN (32 * MIB)
@@ -405,7 +492,7 @@ int main(int argc, char **argv)
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	CHECK(mount("proc", "/proc", "proc", 0, NULL) == 0 && mount("dev", "/dev", "devtmpfs", 0, NULL) == 0 && mount("sys", "/sys", "sysfs", 0, NULL) == 0);
 	for (int i = 1; i < argc; i++)
-		if (!strcmp(argv[i], "race") || !strcmp(argv[i], "full"))
+		if (!strcmp(argv[i], "race") || !strcmp(argv[i], "full") || !strcmp(argv[i], "game"))
 			name = argv[i];
 	if (!strcmp(name, "full"))
 		zram = FULL_ZRAM;
@@ -420,6 +507,8 @@ int main(int argc, char **argv)
 		race();
 	else if (!strcmp(name, "full"))
 		full();
+	else if (!strcmp(name, "game"))
+		game();
 	else
 		cold();
 

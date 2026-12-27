@@ -697,7 +697,8 @@ static void swap_read_folio_bdev_async(struct folio *folio,
 {
 	struct bio *bio;
 
-	bio = bio_alloc(sis->bdev, 1, REQ_OP_READ, GFP_KERNEL);
+	/* InnerOS: zram counts what programs ask for, not what is read along (swap_state.c marks it). */
+	bio = bio_alloc(sis->bdev, 1, REQ_OP_READ | (folio_test_readahead(folio) ? REQ_RAHEAD : 0), GFP_KERNEL);
 	bio->bi_iter.bi_sector = swap_folio_sector(folio);
 	bio->bi_end_io = end_swap_bio_read;
 	bio_add_folio_nofail(bio, folio, folio_size(folio), 0);

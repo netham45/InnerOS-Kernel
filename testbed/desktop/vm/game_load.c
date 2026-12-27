@@ -520,6 +520,7 @@ static struct {
     _Atomic uint64_t held;                    /* bytes in this level's buffers */
     atomic_uint beyond;                       /* buffers it did not get when it had more than it was told: that is no fault */
     atomic_ullong read;
+    atomic_ullong waited_us;                  /* the loaders' first writes to pages of the game's own memory in this level, all threads together: nearly all of it is swap */
     pthread_barrier_t begin, end;
     double slowest[THREADS];
 } game;
@@ -610,6 +611,9 @@ static void *loader(void *arg)
             if (again > game.gone[i]) atomic_fetch_add(&game.again, again - game.gone[i]);
             const uint64_t *in = (uint64_t *)raw;
             uint64_t *own = game.own + WORDS((dice % (game.own_bytes - SLOT)) & ~4095ull), *stage = game.staging[me].map;
+            const double touch = now();
+            for (uint64_t w = 0; w < WORDS(bytes); w += 512) *(volatile uint64_t *)&own[w] = 0;
+            atomic_fetch_add(&game.waited_us, (now() - touch) * 1e6);
             for (uint64_t w = 0, from = WORDS(place); w < WORDS(bytes); w++, from++) {
                 if (from == WORDS(game.files)) from = 0;
                 if (in[w] != word(from)) { atomic_fetch_add(&wrong, 1); break; }
@@ -691,16 +695,17 @@ static int play(const char *dir, uint64_t gpu_mib, uint64_t own_mib, uint64_t re
         commands_make(&game.commands[i]);
         pthread_create(&threads[i], NULL, loader, (void *)i);
     }
-    const char *names[] = { "pswpin", "pswpout", "pgmajfault", "oom_kill" };
+    const char *names[] = { "pswpin", "pswpout", "pgmajfault", "oom_kill", "swap_ra", "swap_ra_hit" };
+    enum { NAMES = sizeof names / sizeof *names };
     bool good = true;
     for (game.level = 0; game.level < levels && !told_to_quit; game.level++) {
-        long long before[4];
-        for (int i = 0; i < 4; i++) before[i] = proc("/proc/vmstat", names[i]);
+        long long before[NAMES];
+        for (int i = 0; i < NAMES; i++) before[i] = proc("/proc/vmstat", names[i]);
         const double start = now();
         for (unsigned i = 0; i < nbuffers; i++) buffer_free(&game.buffers[i]);
         const double freed = now();
         game.load = read_mib * MIB / gpu_mib / (game.level ? 10 : 1);
-        game.next = game.read = game.again = game.held = game.beyond = 0;
+        game.next = game.read = game.again = game.held = game.beyond = game.waited_us = 0;
         places();
         memset(game.slowest, 0, sizeof game.slowest);
         pthread_barrier_wait(&game.begin);
@@ -718,7 +723,8 @@ static int play(const char *dir, uint64_t gpu_mib, uint64_t own_mib, uint64_t re
                game.level, loaded - start, freed - start, game.read / MIB, game.read ? 100.0 * 4096 * game.again / game.read : 0.0, (unsigned long long)(got / MIB), (unsigned long long)gpu_mib, slowest * 1000,
                own >> 10, (unsigned long long)game.told, game.beyond, show.frames, show.late, show.worst * 1000, worst_beat * 1000, worst_no_cpu * 1000, worst_reads, wrong, refused - game.refused, why);
         game.refused = refused;
-        for (int i = 0; i < 4; i++) {
+        printf(", \"own_wait_ms\": %.0f", game.waited_us / 1e3);
+        for (int i = 0; i < NAMES; i++) {
             const long long d = proc("/proc/vmstat", names[i]) - before[i];
             printf(", \"%s\": %lld", names[i], d);
             if (i == 3 && d) good = false;

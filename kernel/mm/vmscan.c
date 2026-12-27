@@ -6118,6 +6118,16 @@ static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 	struct lruvec *target_lruvec;
 	bool reclaimable = false;
 
+	/* InnerOS: first what was read along from swap and nobody used */
+	if (!cgroup_reclaim(sc) && sc->nr_reclaimed < sc->nr_to_reclaim) {
+		const unsigned long dropped = swap_drop_readahead(sc->nr_to_reclaim - sc->nr_reclaimed);
+
+		sc->nr_scanned += dropped;
+		sc->nr_reclaimed += dropped;
+		if (dropped && sc->nr_reclaimed >= sc->nr_to_reclaim)
+			return;
+	}
+
 	if (lru_gen_enabled() && root_reclaim(sc)) {
 		lru_gen_shrink_node(pgdat, sc);
 		return;
