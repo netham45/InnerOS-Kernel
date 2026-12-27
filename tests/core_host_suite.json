@@ -13,6 +13,14 @@
       "scope": "The FreeBSD test build takes every console option that is not Sony-only"
     },
     {
+      "name": "wake_first_sim",
+      "command": [
+        "{python}",
+        "tests/wake_first_sim.py"
+      ],
+      "scope": "On the PS5's scheduler a woken guest thread runs at once, and no computing one starves"
+    },
+    {
       "name": "test_setup_transport",
       "command": [
         "{python}",

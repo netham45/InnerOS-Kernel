@@ -24,7 +24,7 @@
 
 #include "lkl_core_abi.h"
 
-#define LKL_KIMPORTS_VERSION   10u
+#define LKL_KIMPORTS_VERSION   11u
 /* "LKLKIMP\0" little-endian */
 #define LKL_KIMPORTS_MAGIC     0x00504D494B4C4B4CULL
 
@@ -439,6 +439,9 @@ struct lkl_kimports {
      * of the ranges.  FreeBSD interrupts every CPU that runs the pmap once per pmap_remove call, for each of the pages Linux swaps out. */
 #define LKL_PMAP_RANGES 64u
     void  (*pmap_remove_ranges)(lki_ptr pmap, const struct lkl_pmap_range *range, unsigned int count);     /* at most LKL_PMAP_RANGES */
+
+    /* v11, only from a loader built with LKL_CORE_TEST and asked for the console's CPU sharing (kmod/lkl_loader/lkl_tables.c), else NULL: the kernel's host operation of this name. */
+    void  (*sleep_pri)(int site);
 };
 
 #define LKL_KIMPORTS_LEGACY_EMULDATA_EXIT 1u  /* index in reserved[] */
@@ -449,7 +452,7 @@ struct lkl_kimports {
  * 0 (VM panic, K2 slot5).  The lists are checked against the struct by the static asserts below. */
 #define LKL_KIMPORTS_OPTIONAL(X) X(printf) /* test builds only */ X(m_freem) X(thread_unwind_safe) X(ldt_set) X(ia32_syscall) X(arc4rand) X(cpuset_setthread) X(update_gdt_fsbase) X(update_gdt_gsbase) X(shm_map) X(shm_unmap) X(pmap_kextract) X(m_get2) X(shm_file_info) X(smp_rendezvous) X(shm_create) X(kern_ftruncate) X(kq_op) X(kern_socketpair) X(kern_writev) X(kern_readv) X(tdfind) X(bfs_fbc_sync)
 /* The optional fields after the reserved block that the loader itself provides: no kernel symbol and no firmware table entry names them. */
-#define LKL_KIMPORTS_LOADER(X) X(host_backend) X(pmap_young) X(pmap_remove_ranges)
+#define LKL_KIMPORTS_LOADER(X) X(host_backend) X(pmap_young) X(pmap_remove_ranges) X(sleep_pri)
 #define LKL_KIMPORTS_REQUIRED(X) \
     X(copyin) X(copyout) X(copyinstr) X(m_lkl) X(malloc) X(free) X(page_block_alloc) X(page_block_free) \
     X(PHYS_TO_VM_PAGE) X(kva_alloc) X(kva_free) X(pmap_qenter) X(pmap_qremove) X(kmem_malloc) X(kmem_free) \

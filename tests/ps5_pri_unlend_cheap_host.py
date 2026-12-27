@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Host test of the cheap unlend (core/target/ps5/ps5_pri.c, SMP, ceiling 680): a C transcription of the firmware's sched_unlend_prio / sched_thread_priority / sched_resched (read from the 10.60 and 13.60
 images, docs/PS5_UNLEND_CHEAP.md) against the cheap path over 200,000 random scenarios, and every x86-TSO interleaving of the release with another CPU's enqueue.  The same preemptions, the same end
-state, and no reschedule request but a pending one.  Mutants: every guard, store, the fence, the order of the reads and the classification are needed."""
+state, and no reschedule request but a pending one.  And the priority of a thread that sleeps in a call and wakes ahead of the computing ones.  Mutants: every guard, store, the fence, the order of the reads and the classification are needed."""
 import os
 from pathlib import Path
 import subprocess
@@ -12,7 +12,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 INC = ['-Icore/include', '-Icore/dev', '-Icore/host', '-Icore/entry', '-Icore/mm', '-Icore/vec', '-Icore/bridge', '-Icore/target/ps5', '-Ikernel/arch/lkl/include']
 CC = ['gcc', '-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unused-function', '-DLKL_TARGET_PS5=1', '-DPS5_PRI_HOST', '-DLKL_SMP=1', '-DLKL_PRI_CEILING=680',
-      '-DLKL_PRI_KTHREAD=0']
+      '-DLKL_PRI_GUEST=740', '-DLKL_PRI_KTHREAD=0']
 FW = ROOT / 'core/target/ps5/ps5_fw.c'
 GEN = ROOT / 'tools/ps5-fw-table-gen.py'
 
@@ -60,7 +60,7 @@ def mutants(src):
         ('admission result ignored', '    } else if (!sched_admit_fn(td, cpu, t[ps5_fw(PS5_FW_PS5_OFF_TD_RUNQ_CPU)], &flag)) {', '    } else if (!sched_admit_fn(td, cpu, t[ps5_fw(PS5_FW_PS5_OFF_TD_RUNQ_CPU)], &flag) && 0) {'),
         ('admission flag not stored', '        t[ps5_fw(PS5_FW_PS5_OFF_TD_SCHED_BITS)] = (unsigned char)((', '        (void)(unsigned char)(('),
         ('yield not recorded', "kt->pri_yield = (((const volatile unsigned char *)td)[ps5_fw(PS5_FW_PS5_OFF_TD_NR_BYTE)] & ps5_fw(PS5_FW_PS5_CONST_TD_NR_BIT)) != 0;", 'kt->pri_yield = 0;'),
-        ('release outside the thread lock', '        ki->thread_lock_flags_(td, 0, "lkl", 0);\n#ifdef LKL_SMP\n        if (*(const volatile unsigned short *)', '#ifdef LKL_SMP\n        if (*(const volatile unsigned short *)'),
+        ('release outside the thread lock', '        ki->thread_lock_flags_(td, 0, "lkl", 0);\n#ifdef LKL_SMP\n        if (sleeps && ', '#ifdef LKL_SMP\n        if (sleeps && '),
         ('TDF_BORROWING not cleared', '    *(volatile unsigned *)(t + PS5_TD_FLAGS) = flags & ~(unsigned)ps5_fw(PS5_FW_PS5_CONST_TD_FLAGS_LENT);', '    *(volatile unsigned *)(t + PS5_TD_FLAGS) = flags;'),
         ('timeshare band ignored', '    if ((base & ~(ps5_fw(PS5_FW_PS5_CONST_PRI_BAND_SIZE) - 1u)) == ps5_fw(PS5_FW_PS5_CONST_PRI_BAND_BASE))', '    if (0)'),
         ('raise treated as lowering', '    if (pri == np || pri > np) {', '    if (pri == np) {'),
@@ -69,6 +69,14 @@ def mutants(src):
         ('admission fallback does not call the kernel tail', '        sched_resched_fn(td);                                   /* the admission check says', '        (void)td;                                               /* the admission check says'),
         ('hit not counted', '        __atomic_fetch_add(summary != 0 ? &PRI_COUNT(ucs.queued) : &PRI_COUNT(ucs.hit), 1, __ATOMIC_RELAXED);\n', ''),
         ('plain not counted', '        PRI_ADD(ucs.plain, 1);\n', ''),
+        ('a sleeper gives the whole lend back', '        if (sleeps && wake_lend(td)) {', '        if (0 && sleeps && wake_lend(td)) {'),
+        ('every release lowers instead of ending', '        if (sleeps && wake_lend(td)) {', '        if (wake_lend(td)) {'),
+        ('the wake lend not ended', ' || (__atomic_load_n(&kt->pri_slept, __ATOMIC_RELAXED) & PRI_SLEPT_WAKE))', ')'),
+        ('a woken holder still marked as asleep', '                __atomic_store_n(&kt->pri_slept, PRI_SLEPT_LENT, __ATOMIC_RELEASE);', '                (void)0;'),
+        ('a real-time thread sleeps at the wake level', ' || *(const volatile unsigned short *)(t + PS5_TD_BASE_PRI) != LKL_PRI_GUEST)', ')'),
+        ('the wake guard ignored', '    if (!lkl_wake_first(', '    if (0 && !lkl_wake_first('),
+        ('the wake kill switch ignored', '    if (__atomic_load_n(&wake_mode, __ATOMIC_RELAXED) == 0 || runq_base == NULL ||', '    if (runq_base == NULL ||'),
+        ('the line of CPU 0 read', '    blk = runq_base + (unsigned long)pri_curcpu() * ps5_fw(PS5_FW_PS5_SIZE_RUNQ_CPU_STRIDE);\n    if (!lkl_wake_first', '    blk = runq_base;\n    if (!lkl_wake_first'),
         ('lend branch not refused', '    if (np >= (unsigned short)PS5_PRI_UNLEND_NONE) {', '    if (0) {'),
     ]
 
