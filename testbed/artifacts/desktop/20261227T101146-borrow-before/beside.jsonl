@@ -1,0 +1,2 @@
+{"gpu_mib": 2240, "asked_mib": 2300, "heaps": [{"mib": 2220, "local": 1, "got_mib": 2240}, {"mib": 1108, "local": 0, "got_mib": 0}], "refused": 0, "wrong": 0, "slowest_piece_ms": 619, "freeze_ms": 102, "gpu_exit": 0, "programs_died": 0, "oom_kill": 0, "not_back_mib": 0}
+exit 0

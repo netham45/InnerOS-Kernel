@@ -1,0 +1,430 @@
+(lldb) target create "/home/builder/tb/frontend-70ec2ccf/compositor"
+Current executable set to '/home/builder/tb/frontend-70ec2ccf/compositor' (x86_64).
+(lldb) process attach --pid 1016
+Process 1016 stopped
+* thread #1, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f90a libc.so.7`__sys_ppoll at _ppoll.S:4
+  thread #2, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f8ea libc.so.7`__sys_poll at _poll.S:4
+  thread #3, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f86a libc.so.7`__sys_nanosleep at _nanosleep.S:4
+  thread #4, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f96a libc.so.7`__sys_read at _read.S:4
+  thread #5, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f86a libc.so.7`__sys_nanosleep at _nanosleep.S:4
+  thread #6, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #7, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f86a libc.so.7`__sys_nanosleep at _nanosleep.S:4
+  thread #8, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f8ea libc.so.7`__sys_poll at _poll.S:4
+  thread #9, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f8ea libc.so.7`__sys_poll at _poll.S:4
+  thread #10, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f8ea libc.so.7`__sys_poll at _poll.S:4
+  thread #11, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #12, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f8ea libc.so.7`__sys_poll at _poll.S:4
+  thread #13, name = 'bed-vblank', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f74a libc.so.7`__sys_clock_nanosleep at _clock_nanosleep.S:4
+  thread #14, name = 'bed-screen', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f6ea libc.so.7`__sys_accept at _accept.S:4
+  thread #15, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #16, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #17, name = 'llvmpipe-0', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #18, name = 'llvmpipe-1', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #19, name = 'llvmpipe-2', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #20, name = 'llvmpipe-3', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #21, name = 'llvmpipe-4', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #22, name = 'llvmpipe-5', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #23, name = 'llvmpipe-6', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #24, name = 'llvmpipe-7', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #25, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #26, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #27, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #28, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #29, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #30, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #31, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #32, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #33, name = 'composi:disk$0', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #34, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f8ea libc.so.7`__sys_poll at _poll.S:4
+  thread #35, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #36, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f90a libc.so.7`__sys_ppoll at _ppoll.S:4
+  thread #37, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+  thread #38, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f86a libc.so.7`__sys_nanosleep at _nanosleep.S:4
+  thread #39, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f86a libc.so.7`__sys_nanosleep at _nanosleep.S:4
+  thread #40, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f90a libc.so.7`__sys_ppoll at _ppoll.S:4
+  thread #41, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ed3007 libthr.so.3`__Tthr_mutex_lock [inlined] enqueue_mutex(curthread=<unavailable>, m=<unavailable>, error=<unavailable>) at thr_mutex.c:533:2
+(lldb) thread backtrace all
+* thread #1, name = 'compositor', stop reason = signal SIGSTOP
+  * frame #0: 0x000000082a70f90a libc.so.7`__sys_ppoll at _ppoll.S:4
+    frame #1: 0x0000000827edb01c libthr.so.3`__thr_ppoll(pfd=0x00003323be06fca0, nfds=1, timeout=0x0000000000000000, newsigmask=0x0000000000000000) at thr_syscalls.c:355:8
+    frame #2: 0x0000000822f68308 libepoll-shim.so.0`epoll_pwait + 840
+    frame #3: 0x000000082543a009 libwayland-server.so.0`wl_event_loop_dispatch + 265
+    frame #4: 0x00000000002f899a compositor`ps5_loop_run(ops=0x00000008210a57c0, quit=0x000000000080c714) at ps5_loop.c:24:24
+    frame #5: 0x00000000002cc77a compositor`compositor_main [inlined] run_event_loop(display=<unavailable>) at ps5wl.c:488:9
+    frame #6: 0x00000000002cc73a compositor`compositor_main(argc=<unavailable>, argv=<unavailable>) at ps5wl.c:3599:37
+    frame #7: 0x00000000002cb662 compositor`main(argc=1, argv=0x00000008210a58f8) at ps5wl.c:3766:15
+    frame #8: 0x000000082a65b2f0 libc.so.7`__libc_start1(argc=1, argv=0x00000008210a58f8, env=0x00000008210a5908, cleanup=<unavailable>, mainX=(compositor`main at ps5wl.c:3743)) at libc_start1.c:180:7
+    frame #9: 0x00000000002cb4b4 compositor`_start at crt1_s.S:80
+  thread #2, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f8ea libc.so.7`__sys_poll at _poll.S:4
+    frame #1: 0x0000000827eda9a1 libthr.so.3`__thr_poll(fds=0x0000000843418ea0, nfds=1, timeout=10) at thr_syscalls.c:335:8
+    frame #2: 0x00000000002f1ac0 compositor`serve(unused=<unavailable>) at ps5log.c:179:21
+    frame #3: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd55810) at thr_create.c:291:16
+  thread #3, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f86a libc.so.7`__sys_nanosleep at _nanosleep.S:4
+    frame #1: 0x0000000827eda88c libthr.so.3`__thr_nanosleep(time_to_sleep=0x00000008442ebec0, time_remaining=0x00000008442ebec0) at thr_syscalls.c:286:8
+    frame #2: 0x00000000002f0e0b compositor`sample_worker(unused=<unavailable>) at native_cpu.c:252:16
+    frame #3: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd57010) at thr_create.c:291:16
+  thread #4, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f96a libc.so.7`__sys_read at _read.S:4
+    frame #1: 0x0000000827edaa73 libthr.so.3`__thr_read(fd=4, buf=0x0000000844de8c80, nbytes=4096) at thr_syscalls.c:417:8
+    frame #2: 0x00000000002f315f compositor`drain_main(arg=<unavailable>) at ps5log.c:622:21
+    frame #3: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd57810) at thr_create.c:291:16
+  thread #5, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f86a libc.so.7`__sys_nanosleep at _nanosleep.S:4
+    frame #1: 0x0000000827eda88c libthr.so.3`__thr_nanosleep(time_to_sleep=0x0000000845a95f40, time_remaining=0x0000000000000000) at thr_syscalls.c:286:8
+    frame #2: 0x00000000002ef0d5 compositor`watchdog(unused=<unavailable>) at safety.c:292:53
+    frame #3: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd58010) at thr_create.c:291:16
+  thread #6, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827ed0d7b libthr.so.3`join_common(pthread=0x00003323bdd59810, thread_return=0x0000000000000000, abstime=0x0000000000000000, peek=<unavailable>) at thr_join.c:144:9
+    frame #2: 0x0000000000771bc1 compositor`ps5wl_render_server_run + 193
+    frame #3: 0x0000000000352e8b compositor`server_main + 11
+    frame #4: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd58810) at thr_create.c:291:16
+  thread #7, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f86a libc.so.7`__sys_nanosleep at _nanosleep.S:4
+    frame #1: 0x0000000827eda88c libthr.so.3`__thr_nanosleep(time_to_sleep=0x0000000846f13da0, time_remaining=0x0000000000000000) at thr_syscalls.c:286:8
+    frame #2: 0x000000000077778a compositor`venus_pc_calibrate + 954
+    frame #3: 0x0000000000776bea compositor`venus_pc_main + 90
+    frame #4: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd59010) at thr_create.c:291:16
+  thread #8, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f8ea libc.so.7`__sys_poll at _poll.S:4
+    frame #1: 0x0000000827eda9a1 libthr.so.3`__thr_poll(fds=0x0000000847669ed0, nfds=1, timeout=-1) at thr_syscalls.c:335:8
+    frame #2: 0x0000000000771e90 compositor`render_server_main + 544
+    frame #3: 0x0000000000771c57 compositor`run_main + 119
+    frame #4: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd59810) at thr_create.c:291:16
+  thread #9, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f8ea libc.so.7`__sys_poll at _poll.S:4
+    frame #1: 0x0000000827eda9a1 libthr.so.3`__thr_poll(fds=0x00000008485e6f80, nfds=2, timeout=-1) at thr_syscalls.c:335:8
+    frame #2: 0x000000000077cd62 compositor`accept_main + 114
+    frame #3: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd5a810) at thr_create.c:291:16
+  thread #10, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f8ea libc.so.7`__sys_poll at _poll.S:4
+    frame #1: 0x0000000827eda9a1 libthr.so.3`__thr_poll(fds=0x0000000848dfaf80, nfds=2, timeout=20) at thr_syscalls.c:335:8
+    frame #2: 0x000000000077d2c2 compositor`fence_main + 130
+    frame #3: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd5b010) at thr_create.c:291:16
+  thread #11, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323bf600000, mp=0x00003323bdd5c008, abstime=0x0000000849aabe70, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x0000000849aabe70, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x000000000077d852 compositor`gpud_watchdog_main + 530
+    frame #6: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd5b810) at thr_create.c:291:16
+  thread #12, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f8ea libc.so.7`__sys_poll at _poll.S:4
+    frame #1: 0x0000000827eda9a1 libthr.so.3`__thr_poll(fds=0x000000084a6fff50, nfds=2, timeout=-1) at thr_syscalls.c:335:8
+    frame #2: 0x00000000007ea6a0 compositor`accept_run + 128
+    frame #3: 0x00000000007731ed compositor`pooled_main + 77
+    frame #4: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd5d010) at thr_create.c:291:16
+  thread #13, name = 'bed-vblank', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f74a libc.so.7`__sys_clock_nanosleep at _clock_nanosleep.S:4
+    frame #1: 0x0000000827edb0bc libthr.so.3`__thr_clock_nanosleep(clock_id=4, flags=1, time_to_sleep=0x000000084b594f98, time_remaining=0x0000000000000000) at thr_syscalls.c:270:8
+    frame #2: 0x00000000007ec450 compositor`vblank_main(unused=<unavailable>) at sony.c:217:9
+    frame #3: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd5d810) at thr_create.c:291:16
+  thread #14, name = 'bed-screen', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f6ea libc.so.7`__sys_accept at _accept.S:4
+    frame #1: 0x0000000827eda573 libthr.so.3`__thr_accept(s=20, addr=0x0000000000000000, addrlen=0x0000000000000000) at thr_syscalls.c:105:8
+    frame #2: 0x00000000007ec59e compositor`screen_main(path=<unavailable>) at sony.c:273:28
+    frame #3: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd5e010) at thr_create.c:291:16
+  thread #15, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323be10e6a0, mp=0x00003323bdd5c688, abstime=0x0000000000000000, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x0000000000000000, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x00000000002e7941 compositor`worker(arg=0x00003323be010500) at render_wait.c:46:43
+    frame #6: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd5e810) at thr_create.c:291:16
+  thread #16, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323be1dd320, mp=0x00003323bdd5ce88, abstime=0x0000000000000000, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x0000000000000000, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x00000008560ab589 libvulkan_lvp.so`cnd_wait + 9
+    frame #6: 0x0000000855f66b9d libvulkan_lvp.so`vk_queue_submit_thread_func + 109
+    frame #7: 0x00000008560ab72e libvulkan_lvp.so`impl_thrd_routine + 62
+    frame #8: 0x00000000007731ed compositor`pooled_main + 77
+    frame #9: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd5f010) at thr_create.c:291:16
+  thread #17, name = 'llvmpipe-0', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323be1dd3a0, mp=0x00003323bdd60008, abstime=0x0000000000000000, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x0000000000000000, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x00000008560ab589 libvulkan_lvp.so`cnd_wait + 9
+    frame #6: 0x000000085630ffbb libvulkan_lvp.so`thread_function + 203
+    frame #7: 0x00000008560ab72e libvulkan_lvp.so`impl_thrd_routine + 62
+    frame #8: 0x00000000007731ed compositor`pooled_main + 77
+    frame #9: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd5f810) at thr_create.c:291:16
+  thread #18, name = 'llvmpipe-1', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323be1dd400, mp=0x00003323bdd60208, abstime=0x0000000000000000, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x0000000000000000, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x00000008560ab589 libvulkan_lvp.so`cnd_wait + 9
+    frame #6: 0x000000085630ffbb libvulkan_lvp.so`thread_function + 203
+    frame #7: 0x00000008560ab72e libvulkan_lvp.so`impl_thrd_routine + 62
+    frame #8: 0x00000000007731ed compositor`pooled_main + 77
+    frame #9: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd61010) at thr_create.c:291:16
+  thread #19, name = 'llvmpipe-2', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323be1dd460, mp=0x00003323bdd60388, abstime=0x0000000000000000, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x0000000000000000, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x00000008560ab589 libvulkan_lvp.so`cnd_wait + 9
+    frame #6: 0x000000085630ffbb libvulkan_lvp.so`thread_function + 203
+    frame #7: 0x00000008560ab72e libvulkan_lvp.so`impl_thrd_routine + 62
+    frame #8: 0x00000000007731ed compositor`pooled_main + 77
+    frame #9: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd61810) at thr_create.c:291:16
+  thread #20, name = 'llvmpipe-3', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323be1dd4c0, mp=0x00003323bdd60508, abstime=0x0000000000000000, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x0000000000000000, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x00000008560ab589 libvulkan_lvp.so`cnd_wait + 9
+    frame #6: 0x000000085630ffbb libvulkan_lvp.so`thread_function + 203
+    frame #7: 0x00000008560ab72e libvulkan_lvp.so`impl_thrd_routine + 62
+    frame #8: 0x00000000007731ed compositor`pooled_main + 77
+    frame #9: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd62010) at thr_create.c:291:16
+  thread #21, name = 'llvmpipe-4', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323be1dd520, mp=0x00003323bdd60688, abstime=0x0000000000000000, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x0000000000000000, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x00000008560ab589 libvulkan_lvp.so`cnd_wait + 9
+    frame #6: 0x000000085630ffbb libvulkan_lvp.so`thread_function + 203
+    frame #7: 0x00000008560ab72e libvulkan_lvp.so`impl_thrd_routine + 62
+    frame #8: 0x00000000007731ed compositor`pooled_main + 77
+    frame #9: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd62810) at thr_create.c:291:16
+  thread #22, name = 'llvmpipe-5', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323be1dd580, mp=0x00003323bdd60808, abstime=0x0000000000000000, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x0000000000000000, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x00000008560ab589 libvulkan_lvp.so`cnd_wait + 9
+    frame #6: 0x000000085630ffbb libvulkan_lvp.so`thread_function + 203
+    frame #7: 0x00000008560ab72e libvulkan_lvp.so`impl_thrd_routine + 62
+    frame #8: 0x00000000007731ed compositor`pooled_main + 77
+    frame #9: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd63010) at thr_create.c:291:16
+  thread #23, name = 'llvmpipe-6', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323be1dd5e0, mp=0x00003323bdd60988, abstime=0x0000000000000000, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x0000000000000000, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x00000008560ab589 libvulkan_lvp.so`cnd_wait + 9
+    frame #6: 0x000000085630ffbb libvulkan_lvp.so`thread_function + 203
+    frame #7: 0x00000008560ab72e libvulkan_lvp.so`impl_thrd_routine + 62
+    frame #8: 0x00000000007731ed compositor`pooled_main + 77
+    frame #9: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd63810) at thr_create.c:291:16
+  thread #24, name = 'llvmpipe-7', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323be1dd640, mp=0x00003323bdd60b08, abstime=0x0000000000000000, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x0000000000000000, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x00000008560ab589 libvulkan_lvp.so`cnd_wait + 9
+    frame #6: 0x000000085630ffbb libvulkan_lvp.so`thread_function + 203
+    frame #7: 0x00000008560ab72e libvulkan_lvp.so`impl_thrd_routine + 62
+    frame #8: 0x00000000007731ed compositor`pooled_main + 77
+    frame #9: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd64010) at thr_create.c:291:16
+  thread #25, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323be1dd6a0, mp=0x00003323bdd60c88, abstime=0x0000000000000000, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x0000000000000000, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x00000008560ab589 libvulkan_lvp.so`cnd_wait + 9
+    frame #6: 0x00000008563256eb libvulkan_lvp.so`lp_cs_tpool_worker + 171
+    frame #7: 0x00000008560ab72e libvulkan_lvp.so`impl_thrd_routine + 62
+    frame #8: 0x00000000007731ed compositor`pooled_main + 77
+    frame #9: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd64810) at thr_create.c:291:16
+  thread #26, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323be1dd6a0, mp=0x00003323bdd60c88, abstime=0x0000000000000000, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x0000000000000000, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x00000008560ab589 libvulkan_lvp.so`cnd_wait + 9
+    frame #6: 0x00000008563256eb libvulkan_lvp.so`lp_cs_tpool_worker + 171
+    frame #7: 0x00000008560ab72e libvulkan_lvp.so`impl_thrd_routine + 62
+    frame #8: 0x00000000007731ed compositor`pooled_main + 77
+    frame #9: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd65010) at thr_create.c:291:16
+  thread #27, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323be1dd6a0, mp=0x00003323bdd60c88, abstime=0x0000000000000000, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x0000000000000000, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x00000008560ab589 libvulkan_lvp.so`cnd_wait + 9
+    frame #6: 0x00000008563256eb libvulkan_lvp.so`lp_cs_tpool_worker + 171
+    frame #7: 0x00000008560ab72e libvulkan_lvp.so`impl_thrd_routine + 62
+    frame #8: 0x00000000007731ed compositor`pooled_main + 77
+    frame #9: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd65810) at thr_create.c:291:16
+  thread #28, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323be1dd6a0, mp=0x00003323bdd60c88, abstime=0x0000000000000000, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x0000000000000000, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x00000008560ab589 libvulkan_lvp.so`cnd_wait + 9
+    frame #6: 0x00000008563256eb libvulkan_lvp.so`lp_cs_tpool_worker + 171
+    frame #7: 0x00000008560ab72e libvulkan_lvp.so`impl_thrd_routine + 62
+    frame #8: 0x00000000007731ed compositor`pooled_main + 77
+    frame #9: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd66010) at thr_create.c:291:16
+  thread #29, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323be1dd6a0, mp=0x00003323bdd60c88, abstime=0x0000000000000000, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x0000000000000000, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x00000008560ab589 libvulkan_lvp.so`cnd_wait + 9
+    frame #6: 0x00000008563256eb libvulkan_lvp.so`lp_cs_tpool_worker + 171
+    frame #7: 0x00000008560ab72e libvulkan_lvp.so`impl_thrd_routine + 62
+    frame #8: 0x00000000007731ed compositor`pooled_main + 77
+    frame #9: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd66810) at thr_create.c:291:16
+  thread #30, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323be1dd6a0, mp=0x00003323bdd60c88, abstime=0x0000000000000000, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x0000000000000000, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x00000008560ab589 libvulkan_lvp.so`cnd_wait + 9
+    frame #6: 0x00000008563256eb libvulkan_lvp.so`lp_cs_tpool_worker + 171
+    frame #7: 0x00000008560ab72e libvulkan_lvp.so`impl_thrd_routine + 62
+    frame #8: 0x00000000007731ed compositor`pooled_main + 77
+    frame #9: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd67010) at thr_create.c:291:16
+  thread #31, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323be1dd6a0, mp=0x00003323bdd60c88, abstime=0x0000000000000000, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x0000000000000000, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x00000008560ab589 libvulkan_lvp.so`cnd_wait + 9
+    frame #6: 0x00000008563256eb libvulkan_lvp.so`lp_cs_tpool_worker + 171
+    frame #7: 0x00000008560ab72e libvulkan_lvp.so`impl_thrd_routine + 62
+    frame #8: 0x00000000007731ed compositor`pooled_main + 77
+    frame #9: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd67810) at thr_create.c:291:16
+  thread #32, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323be1dd6a0, mp=0x00003323bdd60c88, abstime=0x0000000000000000, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x0000000000000000, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x00000008560ab589 libvulkan_lvp.so`cnd_wait + 9
+    frame #6: 0x00000008563256eb libvulkan_lvp.so`lp_cs_tpool_worker + 171
+    frame #7: 0x00000008560ab72e libvulkan_lvp.so`impl_thrd_routine + 62
+    frame #8: 0x00000000007731ed compositor`pooled_main + 77
+    frame #9: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd69010) at thr_create.c:291:16
+  thread #33, name = 'composi:disk$0', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323be1ddbc0, mp=0x00003323bdd68208, abstime=0x0000000000000000, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x0000000000000000, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x00000008560ab589 libvulkan_lvp.so`cnd_wait + 9
+    frame #6: 0x000000085606995c libvulkan_lvp.so`util_queue_thread_func + 508
+    frame #7: 0x00000008560ab72e libvulkan_lvp.so`impl_thrd_routine + 62
+    frame #8: 0x00000000007731ed compositor`pooled_main + 77
+    frame #9: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd69810) at thr_create.c:291:16
+  thread #34, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f8ea libc.so.7`__sys_poll at _poll.S:4
+    frame #1: 0x0000000827eda9a1 libthr.so.3`__thr_poll(fds=0x00003323c3a80000, nfds=1, timeout=-1) at thr_syscalls.c:335:8
+    frame #2: 0x00000000002ecded compositor`relay(arg=0x00003323be0902c0) at dmabuf_ready.c:124:9
+    frame #3: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd6a010) at thr_create.c:291:16
+  thread #35, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323be1ecf60, mp=0x00003323bdd68808, abstime=0x0000000000000000, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x0000000000000000, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x00000000002ec672 compositor`worker(arg=0x00003323c6eccc00) at import_service.c:47:4
+    frame #6: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd6a810) at thr_create.c:291:16
+  thread #36, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f90a libc.so.7`__sys_ppoll at _ppoll.S:4
+    frame #1: 0x0000000827edb01c libthr.so.3`__thr_ppoll(pfd=0x00003323c5c00008, nfds=1, timeout=0x00000008642cedc0, newsigmask=0x0000000000000000) at thr_syscalls.c:355:8
+    frame #2: 0x0000000822f68308 libepoll-shim.so.0`epoll_pwait + 840
+    frame #3: 0x00000000002ebc55 compositor`thread_main(arg=0x00003323be178000) at display_thread.c:408:17
+    frame #4: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd6b010) at thr_create.c:291:16
+  thread #37, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ecc0ac libthr.so.3`_umtx_op_err at _umtx_op_err.S:38
+    frame #1: 0x0000000827edc092 libthr.so.3`_thr_umtx_timedwait_uint(mtx=<unavailable>, id=<unavailable>, clockid=<unavailable>, abstime=<unavailable>, shared=<unavailable>) at thr_umtx.c:233:10
+    frame #2: 0x0000000827ed2739 libthr.so.3`_thr_sleep(curthread=<unavailable>, clockid=<unavailable>, abstime=<unavailable>) at thr_kern.c:197:9 [artificial]
+    frame #3: 0x0000000827ecdcb1 libthr.so.3`cond_wait_common [inlined] cond_wait_user(cvp=0x00003323be10e640, mp=0x00003323bdd5c288, abstime=0x00000008647abef0, cancel=1) at thr_cond.c:317:11
+    frame #4: 0x0000000827ecdbff libthr.so.3`cond_wait_common(cond=<unavailable>, mutex=<unavailable>, abstime=0x00000008647abef0, cancel=1) at thr_cond.c:377:11
+    frame #5: 0x00000000007ed1ce compositor`sceKernelWaitEqueue(queue=<unavailable>, events=0x00000008647abf38, n=1, count=0x00000008647abf94, timeout_us=0x00000008647abf90) at sony.c:439:27
+    frame #6: 0x00000000002dac4b compositor`flip_thread(data=0x00003323be16ddc0) at backend.c:730:12
+    frame #7: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd6b810) at thr_create.c:291:16
+  thread #38, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f86a libc.so.7`__sys_nanosleep at _nanosleep.S:4
+    frame #1: 0x0000000827eda88c libthr.so.3`__thr_nanosleep(time_to_sleep=0x0000000865298f78, time_remaining=0x0000000000000000) at thr_syscalls.c:286:8
+    frame #2: 0x00000000002e9d84 compositor`monitor_main [inlined] sleep_ms(ms=20) at sysevent.c:125:2
+    frame #3: 0x00000000002e9d67 compositor`monitor_main(data=0x00003323c0ccb000) at sysevent.c:141:4
+    frame #4: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd6c010) at thr_create.c:291:16
+  thread #39, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f86a libc.so.7`__sys_nanosleep at _nanosleep.S:4
+    frame #1: 0x0000000827eda88c libthr.so.3`__thr_nanosleep(time_to_sleep=0x00000008656a3a70, time_remaining=0x0000000000000000) at thr_syscalls.c:286:8
+    frame #2: 0x00000000002e133c compositor`reader_main(arg=0x00003323be19e000) at input.c:887:4
+    frame #3: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd6c810) at thr_create.c:291:16
+  thread #40, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x000000082a70f90a libc.so.7`__sys_ppoll at _ppoll.S:4
+    frame #1: 0x0000000827edb01c libthr.so.3`__thr_ppoll(pfd=0x00003323c656c008, nfds=1, timeout=0x0000000000000000, newsigmask=0x0000000000000000) at thr_syscalls.c:355:8
+    frame #2: 0x0000000822f68308 libepoll-shim.so.0`epoll_pwait + 840
+    frame #3: 0x000000082543a009 libwayland-server.so.0`wl_event_loop_dispatch + 265
+    frame #4: 0x00000000002d3837 compositor`thread_main(arg=0x00003323be132040) at session_thread.c:341:7
+    frame #5: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd6e010) at thr_create.c:291:16
+  thread #41, name = 'compositor', stop reason = signal SIGSTOP
+    frame #0: 0x0000000827ed3007 libthr.so.3`__Tthr_mutex_lock [inlined] enqueue_mutex(curthread=<unavailable>, m=<unavailable>, error=<unavailable>) at thr_mutex.c:533:2
+    frame #1: 0x0000000827ed2fc4 libthr.so.3`__Tthr_mutex_lock [inlined] mutex_lock_common(m=0x00003323bdd6d308, abstime=0x0000000000000000, cvattach=false, rb_onlist=false) at thr_mutex.c:730:3
+    frame #2: 0x0000000827ed2f35 libthr.so.3`__Tthr_mutex_lock(mutex=<unavailable>) at thr_mutex.c:753:9
+    frame #3: 0x0000000000777f58 compositor`venus_pc_calibration_target + 152
+    frame #4: 0x0000000827ecee22 libthr.so.3`thread_start(curthread=0x00003323bdd6f010) at thr_create.c:291:16
+(lldb) detach
+Process 1016 detached

@@ -801,20 +801,23 @@ static void vgtt_move_one(struct work_struct *work)
 
 /*
  * @lent, a block of a place for screen images, is for something that cannot be moved out of there again: a block small buffers share, a virgl resource.  A game's block that can
- * takes it, and this one gets that one's.  NULL: there is none, or the GPU did not stop.
+ * takes it, and this one gets that one's; when that did not work, the GPU was busy, or the program copied from the block: again, while @clock allows it.  NULL: there is none.
  */
-static struct page *vgtt_block_exchange(struct page *lent)
+static struct page *vgtt_block_exchange(struct page *lent, const struct vgtt_clock *clock)
 {
 	struct vgtt_move_work w = { .ret = -ENOENT };
 	struct page *page = NULL;
 
-	if (vgtt_moves_find(0, 0, &w.move, 1)) {
+	while (vgtt_moves_find(0, 0, &w.move, 1)) {
 		w.move.to = page_to_pfn(lent);
 		INIT_WORK_ONSTACK(&w.work, vgtt_move_one);
 		queue_work(system_unbound_wq, &w.work);
 		flush_work(&w.work);
 		destroy_work_on_stack(&w.work);
 		vgtt_moves_put(&w.move, 1);
+		if (!w.ret || vgtt_failure_keeps_pages(w.ret) || !vgtt_clock_patient(clock) || fatal_signal_pending(current))
+			break;
+		schedule_timeout_killable(1);
 	}
 	if (!w.ret)
 		page = pfn_to_page(w.move.from);
@@ -829,7 +832,7 @@ static struct page *vgtt_block_lend(struct vgtt_clock *clock, bool last)
 	struct page *page = virtio_gpu_contig_lend(last);
 
 	if (page && !clock->moves)
-		page = vgtt_block_exchange(page);
+		page = vgtt_block_exchange(page, clock);
 	WRITE_ONCE(clock->lend, page && last);
 	return page;
 }

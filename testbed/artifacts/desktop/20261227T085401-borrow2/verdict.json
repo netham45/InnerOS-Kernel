@@ -1,0 +1,89 @@
+{
+ "broken": "",
+ "compositor_mib": [
+  1333,
+  1863,
+  1396
+ ],
+ "passed": false,
+ "steps": 4,
+ "seconds": 147.6,
+ "checks": {
+  "clock": {
+   "passed": true,
+   "seen": "[0] s off when the guest first answered"
+  },
+  "game_window": {
+   "passed": true,
+   "seen": "{\"window\": {\"colours\": 2, \"black\": 0}, \"fullscreen\": {\"colours\": 2, \"black\": 0}, \"placed_at\": [1798386901.9, 1798386907.0]}"
+  },
+  "no_copy": {
+   "passed": true,
+   "seen": "direct; screen images in one piece: 4 of games, 8 in the areas; the game had borrowed 0 MiB of their memory, now 2"
+  },
+  "game_level": {
+   "passed": false,
+   "seen": "{\"too much\": [\"slowest_buffer_ms is 302, at most 250\"], \"level\": 0, \"seconds\": 10.05, \"free_s\": 0.0, \"read_mib\": 1664, \"read_again_percent\": 0.7, \"gpu_mib\": 6808, \"asked_mib\": 7400, \"slowest_buffer_ms\": 302, \"own_mib\": 1843, \"told_mib\": 6400, \"beyond_told\": 356, \"frames\": 645, \"late_frames\": 5, \"worst_frame_ms\": 215, \"freeze_ms\": 67, \"freeze_no_cpu_ms\": 0, \"freeze_page_reads\": 0, \"wrong\": 0, \"refused\": 0, \"why\": -2, \"own_wait_ms\": 4959, \"pswpin\": 10967, \"pswpout\": 749382, \"pgmajfault\": 11900, \"oom_kill\": 0, \"swap_ra\": 13, \"swap_ra_hit\": 1}"
+  },
+  "game_changes": {
+   "passed": false,
+   "seen": "{\"too much\": [\"slowest_buffer_ms is 821, at most 250\"], \"levels\": 20, \"seconds\": 2.29, \"slowest_buffer_ms\": 821, \"read_again_percent\": 0.73, \"pswpin\": 709325, \"pswpout\": 462108, \"frames\": 5067, \"late_frames\": 16, \"worst_frame_ms\": 272, \"freeze_ms\": 67, \"wrong\": 0, \"refused\": 0}; frames over 500 ms late (700 while it goes fullscreen) outside the desktop steps: 0 []; over 100 ms: 16, during the steps: 0, more than the list has: 0"
+  },
+  "memory_back": {
+   "passed": true,
+   "seen": "-1893 MiB missing 1 s after the game ended (it took 1.1 s to quit)"
+  },
+  "game_memory": {
+   "passed": false,
+   "seen": "{\"too much\": [\"not_back_mib is 264, at most 128\"], \"menu_s\": 1.2, \"menu_at\": 1798386970.1, \"gpu_mib\": 7168, \"asked_mib\": 7168, \"heaps\": [{\"mib\": 4864, \"local\": 1, \"got_mib\": 7168}, {\"mib\": 2432, \"local\": 0, \"got_mib\": 0}], \"refused\": 0, \"wrong\": 0, \"slowest_piece_ms\": 64, \"freeze_ms\": 35, \"gpu_exit\": 0, \"programs_died\": 0, \"oom_kill\": 0, \"not_back_mib\": 264}"
+  },
+  "programs_back": {
+   "passed": true,
+   "seen": "switching to them took [0.8, 0.2] s"
+  },
+  "buffers_refused": {
+   "passed": true,
+   "seen": "refused creates 0; other failed commands 0"
+  },
+  "submissions_refused": {
+   "passed": true,
+   "seen": "0 refused"
+  },
+  "pictures_refused": {
+   "passed": true,
+   "seen": "0 refused"
+  },
+  "gl_commands": {
+   "passed": true,
+   "seen": "0 errors"
+  },
+  "framebuffers": {
+   "passed": true,
+   "seen": "0 lines"
+  },
+  "queue_moves": {
+   "passed": true,
+   "seen": "longest standstill with requests waiting 1 s, most requests waiting 68; 0 of 3 s or more, 0 of them the software driver compiling a shader (its stacks say so)"
+  },
+  "memory_freed": {
+   "passed": true,
+   "seen": "0 held for 30 s or more, 0 at the end; slow (5 s or more): 2, longest 5 s, 0 MiB in the 2 of known size"
+  },
+  "picture": {
+   "passed": true,
+   "seen": "0 of 4 steps without a change: [], not started: []"
+  },
+  "cursor": {
+   "passed": true,
+   "seen": "missing in 0 of 0 looks: []"
+  },
+  "crashes": {
+   "passed": true,
+   "seen": "0 killed for memory, compositor alive, 0 core dumps, 0 browser GPU failures, restarted: none"
+  },
+  "kernel_quiet": {
+   "passed": true,
+   "seen": "0 lines"
+  }
+ }
+}

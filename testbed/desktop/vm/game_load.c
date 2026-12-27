@@ -808,6 +808,7 @@ static int big(uint64_t mib, uint64_t grow_mib, unsigned hold_s)
             }
         char done;
         while (read(ready[0], &done, 1) == 1) ;                               /* until every program has grown (or died) */
+        sleep(hold_s);
         int bad = 0;
         for (unsigned i = 0; i < n; i++) {
             commands_begin(&c);
@@ -816,7 +817,6 @@ static int big(uint64_t mib, uint64_t grow_mib, unsigned hold_s)
             const uint32_t *seen = (const uint32_t *)check.map;
             for (uint64_t w = 0; w < PIECE / 4; w += 1024) if (seen[w] != 0x5a000000u + i) { bad++; break; }
         }
-        sleep(hold_s);
         stop_beat = true;
         pthread_join(pulse, NULL);
         char text[512];
