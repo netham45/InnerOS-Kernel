@@ -642,7 +642,7 @@ static struct radv_ps5_bo *forget(size_t i)
         if (!bo)
             abort();
         bo->imported = mems[i].pointer != NULL;
-        bo->memory = (struct radv_ps5_memory){ (void *)(uintptr_t)mems[i].pointer, bo->imported ? mems[i].imported : mems[i].size };
+        bo->memory = (struct radv_ps5_memory){ (void *)(uintptr_t)mems[i].pointer, bo->imported ? mems[i].imported : mems[i].size, false };
     }
     imported_bytes -= mems[i].imported;
     if (mems[i].map)
