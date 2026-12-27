@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Anonymous memory through swap, exactly: zswap in front of a block swap device under a region several times the guest's RAM, in the LKL VM with the real guest kernel.
+"""Anonymous memory through swap, exactly: zswap in front of a block swap device, or Bazzite's zram with that device behind it, under a region several times the guest's RAM, in the LKL VM with the real guest kernel.
 
-`fixtures/swap_integrity.c`: threads own disjoint pages of an anonymous region (generation number + a half-random, half-zero page pattern that zswap really compresses), verify them at random,
-rewrite them, and a part of the time write a page and ask for its reclaim at once (MADV_PAGEOUT).  A mismatch is classified: a ZERO page where data was, a STALE (older generation) page, or
-other corruption.  Why: Borderlands 4's first fault is a read at -0x18 of a NULL pointer and 12 ms later a call through a NULL function pointer, in a guest that had 5 GB of its memory in swap.
+`fixtures/swap_integrity.c`: every page of an anonymous region belongs to two threads, a half each (generation number + a half-random, half-zero pattern that really compresses).  They verify
+their halves at random, rewrite them, and a part of the time write and ask for the page's reclaim at once (MADV_PAGEOUT), while the other thread uses it.  A mismatch is classified: ZERO where
+data was, STALE (an older generation), or other corruption.  Why: Borderlands 4's first fault is a read at -0x18 of a NULL pointer and 12 ms later a call through a NULL function pointer, in a guest that had 5 GB of its memory in swap.
 
+  si-zram  zram as big as the region (zstd), whose cold pages go on to the swap disk: 8 threads, SI_ZRAM_SECS seconds (default 90); every page right, and pages did go both ways
   si-run   {zswap 1, 0} x {4, 8 threads}; every run must verify (bad == 0), actually swap (pswpout and, with zswap, zswpout > 0) and the guest must not be OOM-killed
   si-soak  one long run (SI_SECS seconds, default 600, zswap 1, 8 threads, pageout 25 %)
 
-NOT console evidence (a VM, a sparse swap disk).  Boots like scripts/core-thrash.py (the same disks: root, scratch, data, swap = /dev/vdd).
+SI_GATES=si-zram[,si-run,si-soak] runs only these.  NOT console evidence (a VM, a sparse swap disk).  Boots like scripts/core-thrash.py (the same disks: root, scratch, data, swap = /dev/vdd).
 
   SI_SECS=N  python3 scripts/core-swapint.py --slot N --tier 14 --blob build/<private>/lkl-core.bin --ram-mib 1024 --smp 4 --ncpus 4 --output artifacts/swapint-<tier>.jsonl
 """
@@ -27,6 +28,8 @@ base, common = th.base, th.common
 
 FIXTURE = '/mnt/fixtures/swap_integrity-linux'
 SECS = int(os.environ.get('SI_SECS', '600'))
+ZRAM_SECS = int(os.environ.get('SI_ZRAM_SECS', '90'))
+GATES = os.environ.get('SI_GATES', 'si-zram,si-run,si-soak').split(',')
 BAD_KERNEL = re.compile(r'(?i)(Out of memory|oom-kill|\bOops\b|BUG:|WARNING: CPU|Kernel panic|Killed process|rcu.*stall|soft lockup|hung task|blk hosterr|(Read|Write)-error on swap)')
 
 
@@ -51,8 +54,8 @@ def events(text, event):
     return [r for r in common.objects(text) if r.get('fixture') == 'swap_integrity' and r.get('event') == event]
 
 
-def run_one(q, label, secs, threads, mib, zswap, pageout):
-    row, out = q.probe(label, 'run', str(secs), str(threads), str(mib), '/dev/vdd', str(zswap), str(pageout), seconds=secs + 300)
+def run_one(q, label, secs, threads, mib, zswap, pageout, swap='/dev/vdd'):
+    row, out = q.probe(label, 'run', str(secs), str(threads), str(mib), swap, str(zswap), str(pageout), seconds=secs + 300)
     res, bad = events(out, 'result'), events(out, 'mismatch')
     r = res[-1] if res else None
     swapped = bool(r) and r.get('pswpout', 0) > 1000 and (not zswap or r.get('zswpout', 0) > 1000)
@@ -73,20 +76,27 @@ def suite(q):
         log = q.logs('si-log')
         bad = [line for line in log.splitlines() if BAD_KERNEL.search(line)]
         q.check('si-kernel-log-clean', not bad, bad[:12])
-    q.gate('si-run', runs)
+
+    def zram():
+        r = run_one(q, 'zram', ZRAM_SECS, 8, mib, 0, 12, '/dev/zram0,/dev/vdd')
+        q.check('si-zram-came-back', bool(r) and r.get('pswpin', 0) > 1000, r)
+        bad = [line for line in q.logs('si-zram-log').splitlines() if BAD_KERNEL.search(line)]
+        q.check('si-zram-kernel-log-clean', not bad, bad[:12])
 
     def soak():
         run_one(q, 'soak', SECS, 8, mib, 1, 25)
         log = q.logs('si-soak-log')
         bad = [line for line in log.splitlines() if BAD_KERNEL.search(line)]
         q.check('si-soak-kernel-log-clean', not bad, bad[:12])
-    q.gate('si-soak', soak)
+    for name, gate in (('si-zram', zram), ('si-run', runs), ('si-soak', soak)):
+        if name in GATES:
+            q.gate(name, gate)
 
 
 def main():
     q = Swap()
     q.args_extra = dict(pagecache_cycles=0, k0_cycles=1)
-    q.planned = ['k0-loader', 'si-run', 'si-soak']
+    q.planned = ['k0-loader', *GATES]
     return base.run_guarded(q, suite)
 
 
