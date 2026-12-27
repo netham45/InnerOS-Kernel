@@ -6,10 +6,11 @@ their halves at random, rewrite them, and a part of the time write and ask for t
 data was, STALE (an older generation), or other corruption.  Why: Borderlands 4's first fault is a read at -0x18 of a NULL pointer and 12 ms later a call through a NULL function pointer, in a guest that had 5 GB of its memory in swap.
 
   si-zram  zram as big as the region (zstd), whose cold pages go on to the swap disk: 8 threads, SI_ZRAM_SECS seconds (default 90); every page right, and pages did go both ways
+  si-game  what one thread of a game waits for its swapped memory: a world of twice the RAM on zram, SI_GAME_SECS seconds (default 60); faults a second and the time they took
   si-run   {zswap 1, 0} x {4, 8 threads}; every run must verify (bad == 0), actually swap (pswpout and, with zswap, zswpout > 0) and the guest must not be OOM-killed
   si-soak  one long run (SI_SECS seconds, default 600, zswap 1, 8 threads, pageout 25 %)
 
-SI_GATES=si-zram[,si-run,si-soak] runs only these.  NOT console evidence (a VM, a sparse swap disk).  Boots like scripts/core-thrash.py (the same disks: root, scratch, data, swap = /dev/vdd).
+SI_GATES=si-zram[,si-game,si-run,si-soak] runs only these.  NOT console evidence (a VM, a sparse swap disk).  Boots like scripts/core-thrash.py (the same disks: root, scratch, data, swap = /dev/vdd).
 
   SI_SECS=N  python3 scripts/core-swapint.py --slot N --tier 14 --blob build/<private>/lkl-core.bin --ram-mib 1024 --smp 4 --ncpus 4 --output artifacts/swapint-<tier>.jsonl
 """
@@ -29,7 +30,8 @@ base, common = th.base, th.common
 FIXTURE = '/mnt/fixtures/swap_integrity-linux'
 SECS = int(os.environ.get('SI_SECS', '600'))
 ZRAM_SECS = int(os.environ.get('SI_ZRAM_SECS', '90'))
-GATES = os.environ.get('SI_GATES', 'si-zram,si-run,si-soak').split(',')
+GAME_SECS = int(os.environ.get('SI_GAME_SECS', '60'))
+GATES = os.environ.get('SI_GATES', 'si-zram,si-game,si-run,si-soak').split(',')
 BAD_KERNEL = re.compile(r'(?i)(Out of memory|oom-kill|\bOops\b|BUG:|WARNING: CPU|Kernel panic|Killed process|rcu.*stall|soft lockup|hung task|blk hosterr|(Read|Write)-error on swap)')
 
 
@@ -83,12 +85,20 @@ def suite(q):
         bad = [line for line in q.logs('si-zram-log').splitlines() if BAD_KERNEL.search(line)]
         q.check('si-zram-kernel-log-clean', not bad, bad[:12])
 
+    def game():
+        row, out = q.probe('game', 'game', str(GAME_SECS), '1', str(q.args.ram_mib * 2), '/dev/zram0,/dev/vdd', '0', seconds=GAME_SECS + 300)
+        r = (events(out, 'game') or [None])[-1]
+        q.emit(dict(kind='swapint-game', status=row.get('status'), result=r))
+        q.check('si-game', row.get('status') == 0 and r is not None and r.get('ok') is True and r.get('pages_back', 0) > 1000, dict(status=row.get('status'), result=r, out=out[-500:]))
+        bad = [line for line in q.logs('si-game-log').splitlines() if BAD_KERNEL.search(line)]
+        q.check('si-game-kernel-log-clean', not bad, bad[:12])
+
     def soak():
         run_one(q, 'soak', SECS, 8, mib, 1, 25)
         log = q.logs('si-soak-log')
         bad = [line for line in log.splitlines() if BAD_KERNEL.search(line)]
         q.check('si-soak-kernel-log-clean', not bad, bad[:12])
-    for name, gate in (('si-zram', zram), ('si-run', runs), ('si-soak', soak)):
+    for name, gate in (('si-zram', zram), ('si-game', game), ('si-run', runs), ('si-soak', soak)):
         if name in GATES:
             q.gate(name, gate)
 

@@ -11,6 +11,7 @@
  * or other (corruption), with the first differing word.
  *
  * usage: swap_integrity run <seconds> <threads> <anon MiB> <swap dev[,swap dev], e.g. /dev/vdd> <zswap 0|1> [pageout_pct=12]     prints JSON lines, one `result`; exit 0 = no mismatch
+ *        swap_integrity game <seconds> 1 <anon MiB> <swap dev[,swap dev]> <zswap 0|1>     what one thread of a game waits for its swapped memory: see game()
  *        an even number of threads; the first device is used first.  /dev/zram0,/dev/vdd is Bazzite's swap: a zram as big as the region, whose cold pages go on to the disk behind it
  * build: gcc -std=gnu11 -O2 -static -pthread -fno-pie -no-pie -o swap_integrity swap_integrity.c */
 #define _GNU_SOURCE
@@ -22,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/syscall.h>
@@ -288,6 +290,110 @@ static uint64_t vm(const char *key)
 	return v;
 }
 
+static double now(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+/* One page in eight does not compress, the others to about an eighth. */
+static void game_fill(uint64_t *w, uint64_t page)
+{
+	uint64_t s = (page + 1) * 0x9e3779b97f4a7c15ull;
+	unsigned i, noise = page % 8 ? PAGE / 64 : PAGE / 8;
+
+	for (i = 0; i < noise; i++)
+		w[i] = rnd(&s);
+	for (; i < PAGE / 8; i++)
+		w[i] = page;
+}
+
+/*
+ * What Borderlands 4 did on the console (as `game` in tests/zram_writeback_uml/init.c): a world larger than memory, in places of 1 MiB.  Twenty times a second the game thread goes to a place
+ * nearby, or travels to any, and uses half of the objects of 32 KiB there, always the same ones, and 32 single pages anywhere; a quarter of the objects it writes.  Timed is its first
+ * access to each page: nearly all of it is the wait for swap.  Two rounds over all places come first, then `secs` seconds count.
+ */
+#define PLACE 256
+#define OBJECT 8
+static int game(int secs, uint64_t mib)
+{
+	const uint64_t n = mib * 1024 * 1024 / PAGE, places = n / PLACE;
+	uint64_t s = 1, place = 0, i, step, steps = 0, faults, major, bad = 0, touched = 0, back = 0, along = 0, used = 0;
+	uint64_t *world = mmap(NULL, n * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	double start = 0, waited = 0, longest = 0, start_run, run, seconds;
+	struct rusage a = { 0 }, b;
+
+	if (world == MAP_FAILED)
+		return 2;
+	madvise(world, n * PAGE, MADV_NOHUGEPAGE);
+	for (i = 0; i < n; i++) {
+		game_fill(world + i * (PAGE / 8), i);
+		if (i % 256 == 0)
+			usleep(4000);			/* as fast as a game loads, or the guest runs out of memory before it has swapped enough */
+	}
+	for (step = 0; !start || now() - start < secs; step++) {
+		double step_waited = 0, left;
+
+		if (!start && step == 2 * places) {
+			start = now();
+			waited = longest = touched = 0;
+			back = vm("pswpin");
+			along = vm("swap_ra");
+			used = vm("swap_ra_hit");
+			getrusage(RUSAGE_THREAD, &a);
+			steps = step;
+		}
+		if (!start)
+			place = step % places;
+		else
+			place = rnd(&s) % 20 ? (place + places + rnd(&s) % 5 - 2) % places : rnd(&s) % places;
+		for (i = 0; i < PLACE + 32; i++) {
+			const uint64_t at = i < PLACE ? place * PLACE + i : rnd(&s) % n;
+			const uint64_t object = at / OBJECT * 0x9e3779b97f4a7c15ull;
+			volatile uint64_t *w = world + at * (PAGE / 8);
+			uint64_t last;
+			double t;
+
+			if (i < PLACE && object >> 63)
+				continue;
+			t = now();
+			if (i < PLACE && (object >> 61 & 3) == 0)
+				w[PAGE / 8 - 1] = at;
+			last = w[PAGE / 8 - 1];
+			step_waited += now() - t;
+			touched++;
+			if (at % 8 && last != at)
+				bad++;
+		}
+		waited += step_waited;
+		if (step_waited > longest)
+			longest = step_waited;
+		left = start + (step + 1 - steps) * 0.05 - now();
+		if (start && left > 0)
+			usleep(left * 1e6);
+	}
+	getrusage(RUSAGE_THREAD, &b);
+	seconds = now() - start;
+	back = vm("pswpin") - back;
+	along = vm("swap_ra") - along;
+	used = vm("swap_ra_hit") - used;
+	/* Then all of it in order, as a level is loaded: a word of each page. */
+	start_run = now();
+	for (i = 0; i < n; i++)
+		bad += i % 8 && world[i * (PAGE / 8) + PAGE / 8 - 1] != i;
+	run = now() - start_run;
+	faults = b.ru_minflt - a.ru_minflt + b.ru_majflt - a.ru_majflt;
+	major = b.ru_majflt - a.ru_majflt;
+	printf("{\"fixture\":\"swap_integrity\",\"event\":\"game\",\"ok\":%s,\"mib\":%llu,\"seconds\":%.1f,\"bad\":%llu,\"waited_ms\":%.0f,\"longest_step_ms\":%.1f,\"touched\":%llu,"
+	       "\"faults\":%llu,\"major\":%llu,\"faults_per_s\":%.0f,\"us_per_fault\":%.1f,\"pages_back\":%llu,\"read_along\":%llu,\"used\":%llu,\"in_order_us_per_page\":%.2f}\n",
+	       bad ? "false" : "true", (unsigned long long)mib, seconds, (unsigned long long)bad, waited * 1e3, longest * 1e3, (unsigned long long)touched, (unsigned long long)faults,
+	       (unsigned long long)major, faults / seconds, waited * 1e6 / (faults ? faults : 1), (unsigned long long)back, (unsigned long long)along,
+	       (unsigned long long)used, run * 1e6 / n);
+	return bad ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
 	int secs, nt, i, zswap;
@@ -298,7 +404,7 @@ int main(int argc, char **argv)
 	int rc;
 
 	nt = argc > 3 ? atoi(argv[3]) : 0;
-	if (argc < 7 || strcmp(argv[1], "run") || nt < 2 || nt % 2) {
+	if (argc < 7 || (strcmp(argv[1], "game") && (strcmp(argv[1], "run") || nt < 2 || nt % 2))) {
 		fprintf(stderr, "usage: swap_integrity run <seconds> <threads, even> <anon MiB> <swap dev[,swap dev]> <zswap 0|1> [pageout_pct]\n");
 		return 2;
 	}
@@ -315,6 +421,8 @@ int main(int argc, char **argv)
 			return 2;
 		}
 	}
+	if (!strcmp(argv[1], "game"))
+		return game(secs, mib);
 	g_pages_per_pair = mib * 1024 * 1024 / PAGE / (nt / 2);
 	g_base = mmap(NULL, (size_t)g_pages_per_pair * (nt / 2) * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 	if (g_base == MAP_FAILED) {
