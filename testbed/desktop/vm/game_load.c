@@ -3,7 +3,8 @@
  *   game_load play DIR GPU_MIB OWN_MIB READ_MIB LEVELS BUFFERS
  *                                an X11 program with a window, as Shadow of the Tomb Raider is. It takes the device that game would take, shows a
  *                                frame at every refresh and loads LEVELS levels, each time giving back all its buffers and making BUFFERS new ones of
- *                                4 KiB to 32 MiB, GPU_MIB together: 8 threads read resources, unpack them into the program's own OWN_MIB and copy
+ *                                4 KiB to 32 MiB, GPU_MIB together (in the first one it stays 10 s, or until its window changes size, and then looks
+ *                                whether everything is still right): 8 threads read resources, unpack them into the program's own OWN_MIB and copy
  *                                them to the GPU. The first level reads READ_MIB, the others a tenth, each place in the files once, and says how much
  *                                of it had been thrown out of memory in the meantime ("read_again"). One line of JSON per level. After the last one
  *                                it goes on showing frames until SIGTERM, then says how even they were ("end") and quits without freeing anything.
@@ -296,6 +297,7 @@ static struct {
 } win;
 static volatile sig_atomic_t told_to_quit;
 static atomic_int told_to_show;                /* a signal: SIGUSR1, SIGUSR2 or none */
+static atomic_bool new_size;                   /* there are swapchain images of another size */
 static struct { atomic_bool stop; double worst; unsigned frames, late; struct { double at, ms, part_ms; const char *part; } lates[200]; } show;     /* late: more than 100 ms after the frame before; at: when that one was shown (CLOCK_REALTIME); part: what took longest */
 
 static void window_open(void)
@@ -365,6 +367,7 @@ static void swapchain_make(void)
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE, .oldSwapchain = old };
     VK(win.create(device, &info, NULL, &win.chain));
     if (old) win.destroy(device, old, NULL);
+    if (win.width != caps.currentExtent.width || win.height != caps.currentExtent.height) new_size = true;
     win.width = caps.currentExtent.width;
     win.height = caps.currentExtent.height;
     win.count = 8;
@@ -629,21 +632,24 @@ static void *loader(void *arg)
     }
 }
 
-/* Every sixteenth buffer: its first 4 KiB are what the disk had, its last word is its number. */
-static void check_buffers(void)
+/* Every sixteenth buffer, or all: its first 4 KiB and a word of every MiB are what the disk had, its last word is its number. */
+static void check_buffers(bool all)
 {
     struct commands *c = &game.commands[0];
     uint64_t *seen = game.staging[0].map;
-    for (unsigned i = game.level % 16; i < game.nbuffers; i += 16) {
+    for (unsigned i = all ? 0 : game.level % 16; i < game.nbuffers; i += all ? 1 : 16) {
         const VkBuffer b = game.buffers[i].handle;
         if (!b) continue;
         const uint64_t size = game.bytes[i], bytes = resource(i);
         commands_begin(c);
         vkCmdCopyBuffer(c->buffer, b, game.staging[0].handle, 1, &(VkBufferCopy){ .size = 4096 });
         vkCmdCopyBuffer(c->buffer, b, game.staging[0].handle, 1, &(VkBufferCopy){ .srcOffset = size - 4, .dstOffset = 4096, .size = 4 });
+        for (uint64_t at = MIB; at < bytes; at += MIB)
+            vkCmdCopyBuffer(c->buffer, b, game.staging[0].handle, 1, &(VkBufferCopy){ .srcOffset = at, .dstOffset = 4096 + 8 * (at / MIB), .size = 8 });
         commands_run(c);
         bool good = bytes >= size || bytes >= SLOT || *(uint32_t *)(seen + 512) == i;
         for (unsigned w = 0; w < 512 && good; w++) good = seen[w] == word(WORDS(game.place[i]) + w);
+        for (uint64_t at = MIB; at < bytes && good; at += MIB) good = seen[512 + at / MIB] == word(WORDS((game.place[i] + at) % game.files));
         if (!good) atomic_fetch_add(&wrong, 1);
     }
 }
@@ -712,7 +718,7 @@ static int play(const char *dir, uint64_t gpu_mib, uint64_t own_mib, uint64_t re
         for (uint64_t at = 0; !game.level && at < game.own_bytes; at += 4096) game.own[WORDS(at)] = word(at);     /* its own data */
         pthread_barrier_wait(&game.end);
         const double loaded = now();
-        check_buffers();
+        check_buffers(false);
         double slowest = 0;
         uint64_t got = 0;
         for (unsigned i = 0; i < THREADS; i++) if (game.slowest[i] > slowest) slowest = game.slowest[i];
@@ -730,7 +736,10 @@ static int play(const char *dir, uint64_t gpu_mib, uint64_t own_mib, uint64_t re
             if (i == 3 && d) good = false;
         }
         printf("}\n");
+        if (!game.level) new_size = false;
         fflush(stdout);
+        for (int i = 0; !game.level && i < 500 && !new_size && !told_to_quit; i++) usleep(20000);
+        if (atomic_exchange(&new_size, false)) check_buffers(true);        /* Linux may have moved them to make room for the images */
     }
     while (!told_to_quit) usleep(20000);
     show.stop = true;

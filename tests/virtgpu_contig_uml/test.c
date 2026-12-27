@@ -413,6 +413,19 @@ static void game_put(unsigned long *image)
 			virtio_gpu_contig_put(image[i], SCREEN);
 }
 
+/* The places of a game that just opened a window are there. */
+static void places_wait(void)
+{
+	unsigned long pfn, n = 0, tries;
+
+	for (tries = 0; tries < 100 && n < (AREA + VGTT_CONTIG_PLACES * SCREEN) / pageblock_nr_pages; tries++) {
+		msleep(100);
+		for (pfn = mz->zone_start_pfn, n = 0; pfn < zone_end_pfn(mz); pfn += pageblock_nr_pages)
+			n += get_pageblock_migratetype(pfn_to_page(pfn)) == MIGRATE_CMA;
+	}
+	CHECK(tries < 100, "%lu pageblocks kept from GPU blocks", n);
+}
+
 /*
  * A desktop whose programs have all the areas they may have, then a Vulkan game: it opens a window, fills memory with GPU blocks that do not move until programs swap, goes
  * fullscreen, and changes its settings again and again, the new swapchain beside the old one.  Then the display's mode changes, and all of it is Linux's again at the end.
@@ -440,7 +453,7 @@ static void game_test(void)
 	CHECK(!virtio_gpu_contig_get(VGTT_SCREEN_PROGRAM, SCREEN), "the desktop has all there is for programs");
 
 	virtio_gpu_contig_window(true);
-	msleep(500);
+	places_wait();
 	/* the game's memory: until 160 MiB of the zone outside areas and places are left to programs */
 	flags = memalloc_flags_save(PF_MEMALLOC_NOCMA);
 	for (r = 0; r < (1536 - 32 * (VGTT_CONTIG_PIECES + VGTT_CONTIG_PLACES) - 128 - 160) / 2; r++) {
@@ -512,6 +525,244 @@ static void game_test(void)
 	for (i = mz->zone_start_pfn, n = 0; i < zone_end_pfn(mz); i += pageblock_nr_pages)
 		n += get_pageblock_migratetype(pfn_to_page(i)) == MIGRATE_CMA;
 	CHECK(n == AREA / pageblock_nr_pages, "%lu pageblocks still kept from GPU blocks", n - AREA / pageblock_nr_pages);
+}
+
+/*
+ * The driver's side (virtgpu_gtt.c): a game's blocks, which it can move.  Each has its number in every word of every page: a block that was moved must still have it, wherever it
+ * is, and nobody else writes there.
+ */
+static struct game_block {
+	struct page *page;
+	bool busy;			/* being made or freed: it cannot be moved now */
+} game[1024];
+static unsigned long game_blocks, game_moved, game_refused;
+static DEFINE_MUTEX(game_lock);
+
+static void block_write(struct page *page, unsigned long value)
+{
+	unsigned long i;
+
+	for (i = 0; i < SLOT; i++)
+		memset64(page_address(page + i), value << 32 | i, PAGE_SIZE / 8);
+}
+
+static bool block_right(struct page *page, unsigned long value)
+{
+	unsigned long i, at;
+
+	for (i = 0; i < SLOT; i++)
+		for (at = 0; at < PAGE_SIZE / 8; at++)
+			if (((u64 *)page_address(page + i))[at] != (value << 32 | i))
+				return false;
+	return true;
+}
+
+static struct page *block_make(void)
+{
+	unsigned int flags = memalloc_flags_save(PF_MEMALLOC_NOCMA), i;
+	struct page *page = alloc_pages(GFP_NOWAIT | __GFP_HIGHMEM | __GFP_MOVABLE | __GFP_COMP | __GFP_NOWARN, 9), *two[VGTT_VACATE_BLOCKS];
+
+	memalloc_flags_restore(flags);
+	for (i = 0; !page && i < 256; i++)
+		switch (virtio_gpu_vacate(ZONE_MOVABLE, VGTT_VACATE_ANY, two)) {
+		case VGTT_VACATED:
+			page = two[0];
+			for (i = 1; i < VGTT_VACATE_BLOCKS; i++)
+				__free_pages(two[i], 9);
+			break;
+		case VGTT_VACATE_NOMEM:		/* programs' memory is swapped out */
+			if (!cache_pages)
+				return NULL;
+			cache_pages -= min(cache_pages, 2 * SLOT);
+			shmem_truncate_range(file_inode(cache), (loff_t)cache_pages * PAGE_SIZE, -1);
+			break;
+		default:
+			cond_resched();
+		}
+	return page;
+}
+
+static void block_put(struct page *page)
+{
+	if (!virtio_gpu_contig_unlend(page))
+		__free_pages(page, 9);
+}
+
+void virtio_gpu_gtt_movable(unsigned long start, unsigned long nblocks, unsigned long *map)
+{
+	unsigned long i, at;
+
+	mutex_lock(&game_lock);
+	for (i = 0; i < game_blocks; i++) {
+		at = game[i].page && !game[i].busy ? (page_to_pfn(game[i].page) - start) / SLOT : nblocks;
+		if (at < nblocks)
+			__set_bit(at, map);
+	}
+	mutex_unlock(&game_lock);
+}
+
+int virtio_gpu_gtt_evacuate(unsigned long pfn, unsigned long npages)
+{
+	unsigned long i, k;
+	int ret = 0;
+
+	mutex_lock(&game_lock);
+	if (game_refused) {		/* the GPU does not come to rest */
+		game_refused--;
+		ret = -ENOMEM;
+	}
+	for (i = 0; i < game_blocks && !ret; i++) {
+		struct page *from = game[i].page, *to;
+
+		if (!from || game[i].busy || page_to_pfn(from) - pfn >= npages)
+			continue;
+		to = block_make();
+		if (!to) {
+			ret = -ENOMEM;
+			break;
+		}
+		CHECK(page_to_pfn(to) - pfn >= npages, "a block for the place that is being emptied comes out of it");
+		for (k = 0; k < SLOT; k++)
+			copy_highpage(to + k, from + k);
+		block_write(from, 0xdead);
+		game[i].page = to;
+		game_moved++;
+		block_put(from);
+	}
+	mutex_unlock(&game_lock);
+	return ret;
+}
+
+static unsigned long game_wrong(void)
+{
+	unsigned long i, wrong = 0;
+
+	for (i = 0; i < game_blocks; i++)
+		wrong += game[i].page && !block_right(game[i].page, i + 1);
+	return wrong;
+}
+
+static void game_end(void)
+{
+	unsigned long i;
+
+	for (i = 0; i < game_blocks; i++)
+		if (game[i].page)
+			block_put(game[i].page);
+	game_blocks = 0;
+}
+
+/* @more blocks for the game: other memory first, then what is kept for screen images.  How many of those. */
+static unsigned long game_grow(unsigned long more)
+{
+	unsigned long lent = 0;
+
+	while (more-- && game_blocks < ARRAY_SIZE(game)) {
+		struct page *page;
+
+		while (!(page = block_make())) {
+			page = virtio_gpu_contig_lend(true);
+			lent += page != NULL;
+			if (page || !cache_pages)
+				break;
+			cache_pages -= min(cache_pages, 2 * SLOT);	/* the pages in the places have nowhere to go: programs' memory is swapped out */
+			shmem_truncate_range(file_inode(cache), (loff_t)cache_pages * PAGE_SIZE, -1);
+		}
+		if (!page)
+			break;
+		block_write(page, game_blocks + 1);
+		game[game_blocks++].page = page;
+	}
+	return lent;
+}
+
+static void free_later(struct work_struct *work)
+{
+	mutex_lock(&game_lock);
+	block_put(game[0].page);
+	game[0].page = NULL;
+	mutex_unlock(&game_lock);
+}
+static DECLARE_DELAYED_WORK(free_later_work, free_later);
+
+/*
+ * A game in a window smaller than the display has all memory, what is kept for screen images included, and goes fullscreen at the display's size: its images get one piece each,
+ * and its memory is somewhere else, unchanged.  One of its blocks is just being freed, and the GPU does not stop at once.  Then a change of the display's mode beside it.
+ */
+static void borrowed_test(void)
+{
+	unsigned long screen[VGTT_CONTIG_CHAIN], next[VGTT_CONTIG_CHAIN], image[GAME_CHAIN], desktop[VGTT_CONTIG_PROGRAMS], lent, free, got, i;
+	u64 worst = 0;
+
+	expire();
+	cache_pages = 0;
+	cache_fill(24 << 8);
+	CHECK(chain_get(screen, &worst) == VGTT_CONTIG_CHAIN, "swapchain");
+	virtio_gpu_contig_window(true);
+	places_wait();
+	lent = game_grow(ARRAY_SIZE(game));
+	CHECK(lent == (VGTT_CONTIG_PIECES + VGTT_CONTIG_PLACES - VGTT_CONTIG_CHAIN) * SCREEN / SLOT, "%lu blocks", lent);
+	/* the images' own memory: the game frees that much before it makes them, or programs are swapped out */
+	free = (GAME_CHAIN + VGTT_CONTIG_CHAIN) * SCREEN / SLOT + 8;
+	for (i = 1; i < game_blocks && free; i++)
+		if (!virtio_gpu_contig_has(page_to_pfn(game[i].page))) {
+			block_put(game[i].page);
+			game[i].page = NULL;
+			free--;
+		}
+	for (i = 0; i < game_blocks; i++)		/* the first of the lent ones becomes number 0 */
+		if (game[i].page && virtio_gpu_contig_has(page_to_pfn(game[i].page)))
+			break;
+	swap(game[0].page, game[i].page);
+	block_write(game[0].page, 1);
+	if (game[i].page)
+		block_write(game[i].page, i + 1);
+	game[0].busy = true;
+	game_refused = 2;
+	schedule_delayed_work(&free_later_work, msecs_to_jiffies(300));
+	worst = 0;
+	got = game_get(image, NULL, &worst);
+	flush_delayed_work(&free_later_work);
+	game[0].busy = false;
+	pr_emerg("a game that borrowed %lu MiB kept for screen images goes fullscreen: %lu of %d images in one piece, longest wait %llu ms; %lu blocks moved, %lu wrong\n", lent * 2, got,
+		 GAME_CHAIN, worst / NSEC_PER_MSEC, game_moved, game_wrong());
+	CHECK(got == GAME_CHAIN && game_moved >= (GAME_CHAIN - 1) * SCREEN / SLOT, "%lu images, %lu moved", got, game_moved);
+	CHECK(!game_wrong(), "%lu blocks lost what was in them", game_wrong());
+	worst = 0;
+	got = chain_get(next, &worst);
+	pr_emerg("a change of mode beside it: %lu of %d in one piece, longest wait %llu ms; %lu blocks moved in all, %lu wrong\n", got, VGTT_CONTIG_CHAIN, worst / NSEC_PER_MSEC,
+		 game_moved, game_wrong());
+	CHECK(got == VGTT_CONTIG_CHAIN && !game_wrong(), "%lu, %lu", got, game_wrong());
+	chain_put(next);
+	game_put(image);
+	game_end();
+	virtio_gpu_contig_window(false);
+
+	/* no place was ever made: the game opened no window before it had all memory.  One is made out of its memory for each image; the desktop's programs have their areas */
+	expire();
+	for (i = 0; i < VGTT_CONTIG_PROGRAMS; i++)
+		desktop[i] = virtio_gpu_contig_get(VGTT_SCREEN_SHARED, SCREEN);
+	game_moved = 0;
+	game_grow(ARRAY_SIZE(game));
+	for (i = 0, free = GAME_CHAIN * SCREEN / SLOT + 32; i < game_blocks && free; i += 3, free--) {
+		block_put(game[i].page);
+		game[i].page = NULL;
+	}
+	virtio_gpu_contig_window(true);
+	worst = 0;
+	got = game_get(image, NULL, &worst);
+	pr_emerg("a game that had all memory before its first window: %lu of %d images in one piece, longest wait %llu ms; %lu blocks moved, %lu wrong\n", got, GAME_CHAIN,
+		 worst / NSEC_PER_MSEC, game_moved, game_wrong());
+	CHECK(got == GAME_CHAIN && game_moved && !game_wrong(), "%lu, %lu moved, %lu wrong", got, game_moved, game_wrong());
+	game_put(image);
+	game_end();
+	for (i = 0; i < VGTT_CONTIG_PROGRAMS; i++)
+		if (desktop[i])
+			virtio_gpu_contig_put(desktop[i], SCREEN);
+	virtio_gpu_contig_window(false);
+	chain_put(screen);
+	expire();
+	shmem_truncate_range(file_inode(cache), 0, -1);
 }
 
 /*
@@ -831,9 +1082,10 @@ static int __init contig_test(void)
 	CHECK(!IS_ERR(kthread_run(file_cache_test, &file_cache_done, "file-cache")), "thread");
 	wait_for_completion(&file_cache_done);
 
-	/* 8. a game on a full desktop, then one in a window */
+	/* 8. a game on a full desktop, then one in a window, then one that goes fullscreen with the images' memory in use */
 	game_test();
 	small_game_test();
+	borrowed_test();
 
 	/* 9. another size drops the ready pieces; everything comes back at the end */
 	msleep(1000);	/* the worker is through with what step 5 left it */

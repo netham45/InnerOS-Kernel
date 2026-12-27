@@ -274,6 +274,7 @@ u64 dev_virtio_pf_job(const struct dev_vreq *req, u64 *vq_key, u64 *metadata_win
 #define VGPU_CMD_LKL_BACKING_NONE    0x0f05u   /* {hdr; u32 resource_id, pad} -> OK_NODATA: no CPU backing will come for it; the held transfers of it are left out */
 #define VGPU_CMD_LKL_PROOFS          0x0f06u   /* {hdr} -> VGPU_RESP_LKL_PROOFS: resource ids whose guest pages the server proved unmapped since the last read */
 #define VGPU_CMD_LKL_CTX_CLOSING     0x0f07u   /* {hdr with ctx_id} -> OK_NODATA: the guest's DRM file is closing; the server drops that context's devices at once */
+#define VGPU_CMD_LKL_MOVE            0x0f08u   /* {hdr; u32 0, nr_entries = 2n; n entries, pad = the guest-page blob they are part of; n entries} -> OK_NODATA: the server copied each of the first n to the one n later and maps that at the same address instead; ERR_OUT_OF_MEMORY: nothing moved; ERR_UNSPEC: either */
 #define VGPU_RESP_LKL_SIZE           0x1180u   /* {hdr; u64 bytes; u32 alignment, pad} */
 #define VGPU_RESP_LKL_PROOFS         0x1181u   /* {hdr; u32 count, pad; u32 resource_ids[count <= GPU_PROOFS_PER_READ]} */
 #define VGPU_RESP_LKL_POOL_CHUNK     0x1182u   /* {hdr; u32 chunk_index, pad} */
@@ -445,6 +446,7 @@ enum { VT_PROOF_DONE = 0, VT_PROOF_PENDING, VT_PROOF_REFUSED };
 #define VT_CMD_POOL_GIVE          0x124u  /* [index, total runs, start, n, runs] -> [errno] per chunk */
 #define VT_CMD_POOL_TAKE          0x125u  /* [index or GPU_POOL_ANY, spare] -> [errno, index] (EBUSY: still in use; ANY: no more than `spare` chunks are empty, which the server may keep from now on) */
 #define VT_CMD_POOL_SUBSCRIBE     0x126u  /* a connection of its own: [wanted chunks] now, then one unsolicited [wanted] reply per change */
+#define VT_CMD_GUEST_PAGES_MOVE   0x12Bu  /* [0, total runs, start, n, runs] -> [errno] per chunk: the first half of the bytes, mapped parts of guest-page blobs, moves to the second half, the GPU standing still meanwhile (EIO: the server may have either) */
 #define VT_CMD_CONTEXT_CLOSING 0x128u  /* [] on a Venus context's connection, no reply: the guest's file is closing, the server drops the context's devices now */
 #define VT_CMD_GUEST_PAGES_RELEASE 0x127u /* [] -> [errno, bytes lo, hi]: destroys every global guest-storage resource, unmaps every guest page except pool chunks; bytes = guest RAM still mapped */
 #define VT_IMPORT_GUEST_PAGES     1u      /* RESOURCE_IMPORT word 3: a guest-page blob, registered at the server under its id; no descriptor message */
@@ -1284,10 +1286,10 @@ struct gpu_dev {
     u32 virgl_capset_len[2];        /* id 1/2, zero when server does not offer virgl */
     struct vt_conn virgl_anchor;    /* device-owned resource namespace, not a guest context */
     struct vt_conn mem_conn;        /* the server-global guest-memory requests (SET_LIMITS, SIZE_3D, POOL_GIVE/TAKE, GUEST_PAGES_RELEASE): opened on first use, closed on any wire error */
-    /* The one asynchronous request on mem_conn (SIZE_3D, POOL_GIVE): the worker goes on with other work while the server answers; the jobs that need mem_conn meanwhile wait in mem_head. */
+    /* The one asynchronous request on mem_conn (SIZE_3D, POOL_GIVE, MOVE): the worker goes on with other work while the server answers; the jobs that need mem_conn meanwhile wait in mem_head. */
     struct {
         struct gpu_job *job;        /* NULL = mem_conn is free */
-        struct vgpu_mem_entry *ents, *runs;   /* POOL_GIVE */
+        struct vgpu_mem_entry *ents, *runs;   /* POOL_GIVE, MOVE */
         u32 nents, nruns, next, chunk;
         u64 bytes;
     } mq;

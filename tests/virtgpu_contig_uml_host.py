@@ -114,7 +114,7 @@ def main():
         sys.stderr.write(build.stderr[-4000:])
         return 1
 
-    p = subprocess.run(['timeout', '200', str(out / 'linux'), 'mem=1920M', 'movablecore=1536M', 'lkl_screen=3840x2160', 'con=null', 'con0=null,fd:1', 'console=tty0', 'loglevel=5', 'panic=-1'],
+    p = subprocess.run(['timeout', '300', str(out / 'linux'), 'mem=1920M', 'movablecore=1536M', 'lkl_screen=3840x2160', 'con=null', 'con0=null,fd:1', 'console=tty0', 'loglevel=5', 'panic=-1'],
                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, TMPDIR=str(work)), text=True, errors='replace')
     print(p.stdout)
     bad = 'BUG' in p.stdout or 'WARNING' in p.stdout or 'FAIL' in p.stdout

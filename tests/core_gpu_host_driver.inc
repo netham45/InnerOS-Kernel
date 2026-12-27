@@ -319,6 +319,7 @@ _Static_assert(sizeof(struct vh) == 24, "vh");
 #define VC_BACKING_NONE 0x0f05
 #define VC_PROOFS 0x0f06
 #define VC_CTX_CLOSING 0x0f07
+#define VC_MOVE 0x0f08
 #define VR_LKL_SIZE 0x1180
 #define VR_LKL_POOL_CHUNK 0x1182
 #define VR_LKL_PROOFS 0x1181
