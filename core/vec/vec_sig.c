@@ -26,6 +26,7 @@
 #define BSD_SIGSEGV  11
 #define VEC_T_BPTFLT 3          /* int3 (machine/trap.h T_BPTFLT) */
 #define VEC_T_PROTFLT 9         /* #GP (machine/trap.h T_PROTFLT on both tiers) */
+#define VEC_T_TRCTRAP 10        /* #DB (T_TRCTRAP) */
 
 static int
 is_hardware(int signo, int code)
@@ -103,6 +104,8 @@ lkl_sv_sendsig(void *catcher, void *ksi, void *mask)
             c.address = 0;
         }
         c.error_code = (u32)TF64(tf, tf_err);
+        if (trapno == VEC_T_TRCTRAP)
+            c.error_code = vec_debug_status(kt);        /* it has none of its own: Linux decides from this what happened (lkl_debugreg_trap) */
         VEC_STAT(exceptions);
     } else {
         forward = 1;

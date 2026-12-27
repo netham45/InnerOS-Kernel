@@ -115,7 +115,7 @@ static inline void mock_fill_kabi(struct lkl_kabi *k)
 #define X(s) k->sizeof_##s = sizeof(struct s);
     LKL_KABI_SIZES(X)
 #undef X
-    k->k_PCB_FULL_IRET = 1; k->k_T_PAGEFLT = 12; k->k_SY_THR_STATIC = 1; k->k_UFSSEL = 0x43; k->k_UGSSEL = 0x4b;
+    k->k_PCB_FULL_IRET = 1; k->k_PCB_DBREGS = 2; k->k_PCB_DBREGS_WORD = offsetof(struct pcb, pcb_flags); k->k_T_PAGEFLT = 12; k->k_SY_THR_STATIC = 1; k->k_UFSSEL = 0x43; k->k_UGSSEL = 0x4b;
     k->k_LDT_MAX = 512; k->k_UCODESEL = 0x43; k->k_UDATASEL = 0x3b; k->k_TF_HASSEGS = 1; k->k_TDS_CAN_RUN = 2; k->k_PS_NOCLDWAIT = 1;
     k->k_SA_NODEFER = 0x10; k->k_P_HADTHREADS = 0x80;
 #ifdef MOCK_14

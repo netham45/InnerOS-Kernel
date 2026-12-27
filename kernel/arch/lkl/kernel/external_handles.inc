@@ -1416,11 +1416,8 @@ unsigned int lkl_external_task_vcpu(struct lkl_external_task *handle)
  * (thread_info flags); a concurrent writer is ordered before or after the syscall, and fast_recheck (after the clock was read)
  * is the point where that order is decided.  Conservative by construction: any flag that makes the ordinary entry do something
  * extra refuses.  The mirror of core/include/lkl_vdso_abi.h is asserted here against the real vvar structures.
+ * Syscall user dispatch and debug registers are not looked at here: the core knows them (struct lkl_native_traps) and does not ask.
  */
-#ifdef CONFIG_GENERIC_ENTRY
-#error "raw time fast path: syscall user dispatch (SUD) is active with GENERIC_ENTRY; fast_task_quiet must refuse when it is enabled"
-#endif
-
 static bool lkl_fast_task_quiet(struct lkl_external_task *handle, struct task_struct *task)
 {
 	const unsigned long work = _TIF_SYSCALL_TRACE | _TIF_SECCOMP | _TIF_SYSCALL_TRACEPOINT | _TIF_SIGPENDING |

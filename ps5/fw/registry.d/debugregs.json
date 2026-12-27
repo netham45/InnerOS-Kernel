@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "area": "debugregs",
+  "records": [
+    {
+      "id": "ps5.off.thread.pcb_dbregs",
+      "kind": "off",
+      "space": "none",
+      "value": "0x110",
+      "struct": "pcb",
+      "consumers": [
+        {
+          "path": "core/target/ps5/ps5_tables.c",
+          "line": 573,
+          "symbol": "PS5_FW_PS5_OFF_THREAD_PCB_DBREGS"
+        }
+      ],
+      "origin": "sony",
+      "boot_variant": false,
+      "notes": "The pcb word whose bit 0x2 (PCB_DBREGS) makes cpu_switch (0x24b3c0) save and load the debug registers; on FreeBSD that bit is in pcb_flags, here it is not (pcb_flags is at 0x100)."
+    }
+  ]
+}

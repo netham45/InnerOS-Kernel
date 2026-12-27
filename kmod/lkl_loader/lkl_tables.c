@@ -1457,6 +1457,7 @@ lkl_native_tables(struct lkl_kimports *i, struct lkl_kabi *k)
 #define UCODESEL _ucodesel
 #define UDATASEL _udatasel
 #define LDT_MAX max_ldt_segment
+#define PCB_DBREGS_WORD offsetof(struct pcb, pcb_flags)
 #if __FreeBSD_version < 1400000
 #define SRQ_HOLDTD 0
 #endif
@@ -1472,6 +1473,7 @@ lkl_native_tables(struct lkl_kimports *i, struct lkl_kabi *k)
 #undef UCODESEL
 #undef UDATASEL
 #undef LDT_MAX
+#undef PCB_DBREGS_WORD
 #if __FreeBSD_version < 1400000
 #undef SRQ_HOLDTD
 #endif

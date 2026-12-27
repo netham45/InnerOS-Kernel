@@ -588,6 +588,12 @@ int lkl_ext_user_exit_to_user(struct lkl_external_task *task,
 #endif
 		}
 	}
+	if (unlikely(current->thread.native_traps_stale) ||
+	    (work & _TIF_SYSCALL_USER_DISPATCH ?
+	     current->thread.native_traps.direct_start != current->syscall_dispatch.offset ||
+	     current->thread.native_traps.direct_len != current->syscall_dispatch.len :
+	     current->thread.native_traps.direct_len != ~0ULL))
+		lkl_ext_user_sync_traps();
 	return 0;
 }
 

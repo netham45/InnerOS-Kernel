@@ -123,6 +123,7 @@ xstate_set(const struct lkl_native_thread *id, const struct lkl_et_xstate *in)
 const struct lkl_et_xstate_ops proc_xstate_ops = {
     .get = xstate_get,
     .set = xstate_set,
+    .set_traps = lkl_vec_set_traps,
 };
 
 /*

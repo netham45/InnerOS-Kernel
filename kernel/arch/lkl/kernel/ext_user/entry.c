@@ -14,6 +14,7 @@
 #include <linux/seccomp.h>
 #include <linux/signal.h>
 #include <linux/syscalls.h>
+#include <linux/syscall_user_dispatch.h>
 #include <linux/spinlock.h>
 #ifdef LKL_FUTEX_WORD_PROBE
 #include <linux/futex.h>
@@ -40,6 +41,7 @@
 #include <asm/syscall.h>
 #include <asm/syscalls.h>
 
+#include "../../../../kernel/entry/common.h"
 #include "layout.h"
 #include "ldt.h"
 #include "xstate.h"
@@ -530,6 +532,21 @@ int lkl_ext_user_push_xstate(struct task_struct *task)
 	return lkl_ext_xstate_result(task, ret);
 }
 
+void lkl_ext_user_sync_traps(void)
+{
+	struct thread_struct *t = &current->thread;
+	struct lkl_native_traps *n = &t->native_traps;
+	const bool dispatch = test_thread_flag(TIF_SYSCALL_USER_DISPATCH);
+
+	memcpy(n->dr, t->debugregs.addr, sizeof(n->dr));
+	n->dr7 = t->debugregs.dr7;
+	n->direct_start = dispatch ? current->syscall_dispatch.offset : 0;
+	n->direct_len = dispatch ? current->syscall_dispatch.len : ~0ULL;
+	t->native_traps_stale = false;
+	if (t->xstate_ops.set_traps)
+		t->xstate_ops.set_traps(&t->xstate_ctx, n);
+}
+
 int lkl_ext_user_register_xstate_ops(struct lkl_external_task *handle,
 	const struct lkl_ext_user_xstate_ops *ops, const struct lkl_native_thread *ctx)
 {
@@ -555,6 +572,7 @@ int lkl_ext_user_register_xstate_ops(struct lkl_external_task *handle,
 		return lkl_ext_xstate_result(task, ret);
 	task->thread.xstate_ops = *ops;
 	task->thread.xstate_ctx = *ctx;
+	task->thread.native_traps_stale = true;
 	ret = lkl_ldt_sync_slow(task);
 	if (ret)
 		return lkl_ext_xstate_result(task, ret);
@@ -835,6 +853,10 @@ static long lkl_ext_ptrace_seccomp_audit_enter(struct pt_regs *regs)
 	unsigned long args[6];
 	long nr = regs->orig_ax;
 
+	/* First, as in kernel/entry/common.c: the call may be another system's, which nothing below can read. */
+	if (unlikely(test_syscall_work(SYSCALL_USER_DISPATCH)) &&
+	    syscall_user_dispatch(regs))
+		return -1;
 	if (test_thread_flag(TIF_SYSCALL_TRACE) &&
 	    ptrace_report_syscall_entry(regs))
 		return -1;
@@ -871,6 +893,11 @@ static long lkl_ext_ptrace_seccomp_audit_enter(struct pt_regs *regs)
 
 static void lkl_ext_ptrace_audit_exit(struct pt_regs *regs)
 {
+	if (unlikely(test_syscall_work(SYSCALL_USER_DISPATCH)) &&
+	    current->syscall_dispatch.on_dispatch) {
+		current->syscall_dispatch.on_dispatch = false;
+		return;
+	}
 	audit_syscall_exit(regs);
 #ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
 	if (unlikely(test_syscall_work(SYSCALL_TRACEPOINT)))
@@ -1792,6 +1819,16 @@ long lkl_ext_user_fault(struct lkl_external_task *handle, int signal, int code,
 	ret = lkl_ext_user_begin_acct(handle, LKL_CPU_ACCT_HOLD_FAULT);
 	if (ret)
 		return ret;
+	if (trap_number == 1 && error_code) {
+		/* The thread has debug registers: the core passes the CPU's DR6 here, the exception itself has no error code. */
+		bool execution;
+
+		code = lkl_debugreg_trap(&lkl_ext_user_task_struct(handle)->thread.debugregs,
+					 error_code, &execution);
+		error_code = 0;
+		if (execution)
+			regs->rflags |= 1UL << 16;	/* RF: past the breakpoint */
+	}
 	/* As lkl_ext_user_page_fault(): the fault report reads these. */
 	memcpy(&lkl_ext_user_task_struct(handle)->thread.regs, regs,
 	       sizeof(struct pt_regs));

@@ -145,4 +145,7 @@ static inline int syscall_get_arch(struct task_struct *task)
 	return task->thread.ia32_syscall ? AUDIT_ARCH_I386 : AUDIT_ARCH_X86_64;
 }
 
+/* The i386 vDSO's sigreturn is the kernel's own code: syscall user dispatch lets it through (arch/x86/entry/vdso/vma.c). */
+bool arch_syscall_is_vdso_sigreturn(struct pt_regs *regs);
+
 #endif /* _ASM_LKL_SYSCALL_H */

@@ -33,8 +33,9 @@
  * `capabilities` (reserved[15] keeps the size), and thread.td_sa and fork_req.fr_flags2 moved from the required to the optional offsets (field names and the
  * generated field set are unchanged; their position in the table moved, so a v10 loader/blob pair is refused as a version mismatch).
  * 11 -> 12: required socket/sockbuf readiness offsets and optional socket.so_rerror (sizeof 760 -> 808).
- * 12 -> 13: required socket.so_oobmark so urgent readiness always reaches native poll (sizeof 808 -> 816). */
-#define LKL_KABI_VERSION       13u
+ * 12 -> 13: required socket.so_oobmark so urgent readiness always reaches native poll (sizeof 808 -> 816).
+ * 13 -> 14: LKL_KABI_CONSTS gained PCB_DBREGS and PCB_DBREGS_WORD: guest threads have debug registers (sizeof 816 -> 824). */
+#define LKL_KABI_VERSION       14u
 /* "LKLKABI\0" little-endian */
 #define LKL_KABI_MAGIC         0x004942414B4C4B4CULL
 #define LKL_KABI_ABSENT        0xffffffffu
@@ -126,6 +127,8 @@
 /* Named constants the loader reads from the kernel headers (field k_<name>). */
 #define LKL_KABI_CONSTS(X) \
     X(PCB_FULL_IRET)       /* pcb_flags bit */ \
+    X(PCB_DBREGS)          /* the bit that makes cpu_switch keep the debug registers with the thread (0x2 on both tiers and the PS5) ... */ \
+    X(PCB_DBREGS_WORD)     /* ... and where in the pcb its word is: pcb_flags, on the PS5 a word of its own */ \
     X(LDT_MAX)             /* the kernel variable max_ldt_segment (machdep.max_ldt_segment, a read-only boot tunable: 512 by default on both tiers), READ at load time: the native LDT size; 0 = unknown */ \
     X(T_PAGEFLT)           /* trap number, 12 on both tiers */ \
     X(M_EXEC)              /* malloc(9) flag; 14.4: 0x4000, 11.4: no such flag -> 0 (11 kernel heap is executable) */ \

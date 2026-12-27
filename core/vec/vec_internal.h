@@ -201,6 +201,8 @@ static inline int vec_usable(const struct lkl_ktask *kt)
     return kt != NULL && kt->handle != NULL && kt->stack_base != 0 && kt->stack_size >= 4096;
 }
 
+u32 vec_debug_status(const struct lkl_ktask *kt) VEC_HIDDEN;
+
 /* A pending entry into Linux (vec_dispatch.c). */
 enum vec_call_kind { VC_SYSCALL = 1, VC_PFAULT, VC_FAULT, VC_RESUME, VC_VFORK, VC_SEGEMU };
 struct vec_call {

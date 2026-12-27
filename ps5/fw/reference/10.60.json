@@ -1079,6 +1079,7 @@
     "ps5.off.th1_proc_numthreads": "0xb40",
     "ps5.off.th1_proc_uidcharge": "0x5c4",
     "ps5.off.thread.frame_below_pcb": "0x110",
+    "ps5.off.thread.pcb_dbregs": "0x110",
     "ps5.off.thread.td_copy_gate_a": "0x13c",
     "ps5.off.thread.td_copy_gate_b": "0x138",
     "ps5.off.thread.td_pending_interrupt": "0x47c",

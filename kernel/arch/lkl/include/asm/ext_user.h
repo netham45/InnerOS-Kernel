@@ -92,13 +92,25 @@ struct lkl_native_thread {
 	const void *cookie;
 };
 
+/*
+ * What the core has to know about a thread's user code besides its registers.  The debug registers go into the CPU.  With syscall user dispatch the core
+ * answers a system call itself (core/vec/vec_fast.c) only when it returns to [direct_start, direct_start + direct_len); Linux gets every other one.
+ */
+struct lkl_native_traps {
+	u64 dr[4], dr7;
+	u64 direct_start, direct_len;	/* 0, ~0: every caller */
+};
+
 /* Registered per endpoint. Signal-free entry never copies the XSAVE image. */
 struct lkl_ext_user_xstate_ops {
 	int (*get)(const struct lkl_native_thread *ctx, struct lkl_ext_user_xstate *out);
 	int (*set)(const struct lkl_native_thread *ctx, const struct lkl_ext_user_xstate *in);
+	void (*set_traps)(const struct lkl_native_thread *ctx, const struct lkl_native_traps *traps);	/* the calling thread's own */
 };
 int lkl_ext_user_register_xstate_ops(struct lkl_external_task *task,
 	const struct lkl_ext_user_xstate_ops *ops, const struct lkl_native_thread *ctx);
+/* Before the current task returns to user mode with other debug registers or another syscall user dispatch. */
+void lkl_ext_user_sync_traps(void);
 /* Native user time since the last sample (ns), with the observed host CPU. */
 void lkl_external_task_note_user_ns(struct lkl_external_task *task, u64 ns, unsigned int cpu);
 u64 lkl_external_task_take_user_ns(struct lkl_external_task *task);

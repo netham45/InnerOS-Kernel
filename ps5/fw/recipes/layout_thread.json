@@ -3,6 +3,23 @@
   "family": "layout_thread",
   "helpers": [
     {
+      "id": "h.layout_thread.check_ps5_off_thread_pcb_dbregs",
+      "deps": [],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "41 f7 80 [u32:d] 02 00 00 00 0f 85 ?? ?? 00 00 41 f7 84 24 ?? ?? 00 00 01 00 00 00",
+          "take": "d"
+        }
+      ],
+      "alternates": [],
+      "validators": [],
+      "why": "cpu_switch tests the same bit of the thread it switches to before it loads that thread's debug registers."
+    },
+    {
       "id": "h.layout_thread.calcru",
       "deps": [
         "h.layout_thread.getrusage"
@@ -1128,6 +1145,34 @@
     }
   ],
   "recipes": [
+    {
+      "id": "ps5.off.thread.pcb_dbregs",
+      "deps": [
+        "h.layout_thread.check_ps5_off_thread_pcb_dbregs"
+      ],
+      "trunk": [
+        {
+          "op": "pattern",
+          "scope": {
+            "in": "text"
+          },
+          "bytes": "41 f7 80 [u32:d] 02 00 00 00 0f 85 ?? ?? 00 00 f7 87 ?? ?? 00 00 05 00 00 00",
+          "take": "d"
+        }
+      ],
+      "alternates": [],
+      "validators": [
+        {
+          "v": "lt",
+          "n": "0x1000"
+        },
+        {
+          "v": "agree",
+          "id": "h.layout_thread.check_ps5_off_thread_pcb_dbregs"
+        }
+      ],
+      "why": "cpu_switch tests PCB_DBREGS (0x2) of the thread it switches away from, in the pcb it has just saved the registers to, and saves the debug registers when it is set; the displacement of the tested word is captured."
+    },
     {"id": "ps5.off.td_runq_cpu", "deps": ["ps5.func.sched_resched"], "trunk": [{"op": "ref", "id": "ps5.func.sched_resched"}, {"op": "pattern", "scope": {"in": "func", "of": "$", "len": 512}, "bytes": "0f b6 93 [u32:cpu] 48 8d 4d cc 48 89 df 44 89 f6 e8", "take": "cpu"}], "alternates": [], "validators": [{"v": "lt", "n": "0x10000"}], "why": "The u8 passed as the third admission-check argument (movzx edx,byte [rbx+x]) in sched_resched."},
     {"id": "ps5.off.td_sched_bits", "deps": ["ps5.func.sched_resched"], "trunk": [{"op": "ref", "id": "ps5.func.sched_resched"}, {"op": "pattern", "scope": {"in": "func", "of": "$", "len": 512}, "bytes": "0f b6 8b [u32:bits] 0f 95 c0 80 e1 fb c0 e0 02 08 c1 88 8b ?? ?? ?? ??", "take": "bits"}], "alternates": [], "validators": [{"v": "lt", "n": "0x10000"}], "why": "sched_resched rewrites bit 2 of this byte from the admission flag (load, and 0xfb, or flag<<2, store)."},
     {"id": "ps5.off.td_smt_byte", "deps": ["h.sync_time.sched_tprio"], "trunk": [{"op": "ref", "id": "h.sync_time.sched_tprio"}, {"op": "pattern", "scope": {"in": "func", "of": "$", "len": 512}, "bytes": "f6 83 [u32:smt] 80 74 ??", "take": "smt"}], "alternates": [], "validators": [{"v": "lt", "n": "0x10000"}], "why": "The RUNNING branch of sched_thread_priority tests bit 7 of this byte (test byte [rbx+x],0x80) before taking the SMT sibling cached-priority path."},

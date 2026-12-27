@@ -199,6 +199,69 @@ lkl_vec_regs_to_tf(void *tf, void *pcb, const struct lkl_vec_regs *in, unsigned 
     return rejected;
 }
 
+/* ---- debug registers ---------------------------------------------------------------------------- */
+
+#define DR7_RESERVED 0xfc00ull          /* kept as cpu_switch keeps them */
+#define DR6_CLEAR    0xffff0ff0ull
+#ifdef LKL_VEC_TEST
+u64 vec_test_dr[8];
+#define READ_DR(n)     vec_test_dr[n]
+#define WRITE_DR(n, v) (vec_test_dr[n] = (v))
+#else
+#define READ_DR(n)     ({ u64 v_; __asm__ volatile("movq %%db" #n ", %0" : "=r"(v_)); v_; })
+#define WRITE_DR(n, v) __asm__ volatile("movq %0, %%db" #n : : "r"((u64)(v)))
+#endif
+
+/*
+ * While PCB_DBREGS is set, cpu_switch keeps the debug registers with the thread: it saves them and switches the breakpoints off when the thread leaves the CPU, and loads them when it
+ * returns.  So the bit is set before the first breakpoint is switched on and cleared after the last one is off, and what is written in between may be interrupted anywhere.
+ */
+void
+lkl_vec_set_traps(const struct lkl_native_thread *id, const struct lkl_vec_traps *traps)
+{
+    void *td = vec_curthread();
+    struct lkl_ktask *kt;
+    u32 *word;
+    u64 off;
+
+    if (!vec_native_is_self(id, td) || (kt = vec_ktask_of(td)) == NULL)
+        return;
+    word = &FLD32(TD_PCB(td), VK->k_PCB_DBREGS_WORD);
+    if (traps->dr7 & 0xff) {
+        __atomic_fetch_or(word, VK->k_PCB_DBREGS, __ATOMIC_SEQ_CST);
+        off = READ_DR(7) & DR7_RESERVED;
+        WRITE_DR(7, off);
+        WRITE_DR(0, traps->dr[0]);
+        WRITE_DR(1, traps->dr[1]);
+        WRITE_DR(2, traps->dr[2]);
+        WRITE_DR(3, traps->dr[3]);
+        WRITE_DR(6, DR6_CLEAR);
+        WRITE_DR(7, off | traps->dr7);
+        kt->debugregs = 1;
+    } else if (kt->debugregs) {
+        WRITE_DR(7, READ_DR(7) & DR7_RESERVED);
+        __atomic_fetch_and(word, ~VK->k_PCB_DBREGS, __ATOMIC_SEQ_CST);
+        kt->debugregs = 0;
+    }
+    /* A call the core answers copies to user memory by its user address, which a breakpoint may be watching: Linux's own copies never do. */
+    kt->direct_only = kt->debugregs || traps->direct_start != 0 || traps->direct_len != ~0ull;
+    kt->direct_start = traps->direct_start;
+    kt->direct_len = kt->debugregs ? 0 : traps->direct_len;
+}
+
+/* The DR6 of the debug exception this thread has just taken (never 0), or 0 when it has no debug registers. */
+u32
+vec_debug_status(const struct lkl_ktask *kt)
+{
+    u32 dr6;
+
+    if (!kt->debugregs)
+        return 0;
+    dr6 = (u32)READ_DR(6);
+    WRITE_DR(6, DR6_CLEAR);             /* the CPU only ever adds bits */
+    return dr6;
+}
+
 /* ---- FreeBSD -> Linux numbers ----------------------------------------------------------------- */
 
 int

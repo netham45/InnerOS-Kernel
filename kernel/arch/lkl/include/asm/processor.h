@@ -1,6 +1,7 @@
 #ifndef _ASM_LKL_PROCESSOR_H
 #define _ASM_LKL_PROCESSOR_H
 
+#include <asm/debugreg.h>
 #include <asm/ext_user.h>
 #ifdef CONFIG_LKL_SMP
 #include <uapi/asm/host_ops.h>
@@ -84,6 +85,9 @@ struct thread_struct {
 	struct lkl_ext_user_xstate_ops xstate_ops;
 	struct lkl_native_thread xstate_ctx;
 	int xstate_error;
+	bool native_traps_stale;	/* debugregs changed, or a new native thread: lkl_ext_user_sync_traps() */
+	struct lkl_native_traps native_traps;	/* what the native thread was given */
+	struct lkl_debugregs debugregs;
 	u64 fs_base;
 	u64 gs_base;
 	u64 wine_read_pos;	/* this thread's last pread(): its file offset and what it returned, until reported to wineserver; asm/wine_post.h */

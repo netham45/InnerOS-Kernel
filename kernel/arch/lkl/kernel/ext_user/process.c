@@ -148,6 +148,8 @@ void start_thread(struct pt_regs *regs, unsigned long entry,
         memset(current->thread.tls, 0, sizeof(current->thread.tls));	/* exec clears the TLS slots (flush_thread) */
         memset(current->thread.tls_alias, 0, sizeof(current->thread.tls_alias));
         current->thread.fault.pending = false;
+        memset(&current->thread.debugregs, 0, sizeof(current->thread.debugregs));
+        lkl_ext_user_sync_traps();
         reset_xstate(current->thread.xstate);
         /* start_thread cannot return errno; preserve it for the entry caller. */
         lkl_ext_user_push_xstate(current);
@@ -200,6 +202,7 @@ int lkl_ext_user_copy_thread(struct task_struct *task,
         memset(&task->thread.xstate_ops, 0, sizeof(task->thread.xstate_ops));
         task->thread.xstate_ctx = (struct lkl_native_thread){};
         task->thread.xstate_error = 0;
+        memset(&task->thread.debugregs, 0, sizeof(task->thread.debugregs));
         ret = lkl_ext_user_pull_xstate(current);
         if (ret)
                 return ret;

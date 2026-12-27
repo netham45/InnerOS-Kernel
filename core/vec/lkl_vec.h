@@ -69,9 +69,9 @@ extern unsigned long long vec_test_kernel_base;          /* the host test uses a
 #else
 #define LKL_VEC_KERNEL_BASE    0xffff800000000000ull
 #endif
-/* User-modifiable rflags bits Linux may hand back: CF PF AF ZF SF TF DF OF AC.  IF is forced on,
- * bit 1 is forced on, everything else (IOPL, NT, RF, VM, VIF, VIP, ID) is dropped. */
-#define LKL_VEC_RFLAGS_USER    0x00040dd5ull
+/* User-modifiable rflags bits Linux may hand back: CF PF AF ZF SF TF DF OF RF AC.  IF is forced on,
+ * bit 1 is forced on, everything else (IOPL, NT, VM, VIF, VIP, ID) is dropped. */
+#define LKL_VEC_RFLAGS_USER    0x00050dd5ull
 #define LKL_VEC_RFLAGS_FIXED   0x00000202ull
 
 /* FreeBSD values the vector code returns / tests (identical on 11.4 and 14.4). */
@@ -131,6 +131,10 @@ struct lkl_ktask {
     lkl_u64 fsbase_exit, fsbase_was, fsbase_now;
     lkl_u32 fsbase_known, fsbase_event;
     lkl_u32 wrec_slot;          /* per-thread wait recorder (vec_wrec.h): 1 + the index of this thread's record, 0 = none yet.  Written only by the task's own thread. */
+    /* struct lkl_native_traps as last given (lkl_vec_set_traps), by the task's own thread: the CPU's debug registers are this thread's, and which system calls the core may answer itself:
+     * all of them, or with `direct_only` those that return to [direct_start, direct_start + direct_len). */
+    lkl_u32 debugregs, direct_only;
+    lkl_u64 direct_start, direct_len;
     #if LKL_CORE_TEST
     lkl_u32 ia32_last_cpu_plus1, ia32_migration;
     #endif
@@ -327,6 +331,13 @@ void lkl_vec_regs_from_tf(const void *tf, const void *pcb, lkl_u64 orig_rax, str
  * ia32_process is the target task's ABI, not its CS width: ELF32 FS0 stays a real null selector,
  * while ELF64/WoW64 retains the existing base-driven native FS. Returns the refused-field count. */
 int  lkl_vec_regs_to_tf(void *tf, void *pcb, const struct lkl_vec_regs *in, unsigned ia32_process);
+
+/* struct lkl_native_traps (kernel/arch/lkl/include/asm/ext_user.h) */
+struct lkl_vec_traps {
+    lkl_u64 dr[4], dr7;
+    lkl_u64 direct_start, direct_len;
+};
+void lkl_vec_set_traps(const struct lkl_native_thread *id, const struct lkl_vec_traps *traps);    /* the calling thread's own */
 
 /* FreeBSD signal / si_code / trap number -> Linux (pure helpers, unit tested). */
 int  lkl_vec_signal_to_linux(int bsd_signo);

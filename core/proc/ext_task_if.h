@@ -50,6 +50,7 @@ _Static_assert(__builtin_offsetof(struct lkl_et_xstate, data) == 64, "xstate dat
 struct lkl_et_xstate_ops {                      /* struct lkl_ext_user_xstate_ops */
     int (*get)(const struct lkl_native_thread *ctx, struct lkl_et_xstate *out);
     int (*set)(const struct lkl_native_thread *ctx, const struct lkl_et_xstate *in);
+    void (*set_traps)(const struct lkl_native_thread *ctx, const struct lkl_vec_traps *traps);
 };
 
 int  lkl_external_task_claim_init(void **task_out);

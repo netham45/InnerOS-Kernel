@@ -65,6 +65,7 @@ bsd_thread_create(void *td, struct lkl_endpoint *ep)
         FLD64(newtd, k->thread_td_rb_inact) = 0;
     VI->thread_cow_get(newtd, td);
     VI->cpu_copy_thread(newtd, td);
+    __atomic_fetch_and(&FLD32(TD_PCB(newtd), k->k_PCB_DBREGS_WORD), ~k->k_PCB_DBREGS, __ATOMIC_RELAXED);    /* the pcb is a copy, and debug registers belong to one thread */
     /* First run: lkl_thread_start(ep, frame), then userret (same trampoline contract as a fork child). */
     VI->cpu_fork_kthread_handler(newtd, (void (*)(void *))(void *)lkl_thread_start, ep);
     lkl_vec_ktask_set_native(&ep->kt, newtd, p);

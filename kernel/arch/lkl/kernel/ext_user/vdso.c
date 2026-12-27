@@ -16,6 +16,7 @@
 #include <asm/host_ops.h>
 #include <asm/lkl_vdso32_bridge.h>
 #include <asm/page.h>
+#include <asm/syscall.h>
 #include <asm/vdso.h>
 #include <asm/vdso/vsyscall.h>
 
@@ -440,6 +441,22 @@ void lkl_vdso32_set_native_cs(unsigned int selector)
 	smp_store_release(&lkl_vdso32_syscall_ready, true);
 }
 #endif
+
+bool arch_syscall_is_vdso_sigreturn(struct pt_regs *regs)
+{
+#ifdef CONFIG_COMPAT
+	const unsigned long ip = instruction_pointer(regs) -
+		(unsigned long)READ_ONCE(current->mm->context.vdso);
+
+	/* Each stub's own `int $0x80`, or the gate every i386 call shares, with a sigreturn's number. */
+	if (current->thread.ia32_process)
+		return ip == vdso_image_32.sym___kernel_sigreturn + LKL_VDSO32_SIGRETURN_INT + 2 ||
+		       ip == vdso_image_32.sym___kernel_rt_sigreturn + LKL_VDSO32_RT_SIGRETURN_INT + 2 ||
+		       (ip == vdso_image_32.sym___kernel_vsyscall + LKL_VDSO32_RETURN &&
+			(regs->orig_ax == 119 || regs->orig_ax == 173));
+#endif
+	return false;
+}
 
 unsigned long lkl_ext_user_vdso32_entry(struct lkl_external_task *handle,
 				      unsigned int *cs32)

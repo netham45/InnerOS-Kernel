@@ -425,9 +425,11 @@ static long lkl_ptrace_peek_user(struct task_struct *child,
 
 		lkl_pt_get_user_regs(child, &regs);
 		value = ((unsigned long *)&regs)[addr / sizeof(long)];
-	} else if (addr < LKL_USER_DEBUGREG_OFFSET ||
-		   addr >= LKL_USER_DEBUGREG_OFFSET +
-		   LKL_USER_DEBUGREG_BYTES) {
+	} else if (addr >= LKL_USER_DEBUGREG_OFFSET &&
+		   addr < LKL_USER_DEBUGREG_OFFSET + LKL_USER_DEBUGREG_BYTES) {
+		value = lkl_debugreg_get(&child->thread.debugregs,
+			(addr - LKL_USER_DEBUGREG_OFFSET) / sizeof(long));
+	} else {
 		return -EIO;
 	}
 	return put_user(value, datap);
@@ -441,8 +443,16 @@ static long lkl_ptrace_poke_user(struct task_struct *child,
 	if (addr & (sizeof(long) - 1))
 		return -EIO;
 	if (addr >= LKL_USER_DEBUGREG_OFFSET &&
-	    addr < LKL_USER_DEBUGREG_OFFSET + LKL_USER_DEBUGREG_BYTES)
-		return 0;	/* no debug registers: accepted and ignored */
+	    addr < LKL_USER_DEBUGREG_OFFSET + LKL_USER_DEBUGREG_BYTES) {
+		/* The child is stopped inside Linux and loads them on its way back to user mode. */
+		const u64 on = child->thread.debugregs.dr7 & LKL_DR7_ENABLED;
+		int ret = lkl_debugreg_set(&child->thread.debugregs,
+			(addr - LKL_USER_DEBUGREG_OFFSET) / sizeof(long), data);
+
+		if (on || child->thread.debugregs.dr7 & LKL_DR7_ENABLED)
+			child->thread.native_traps_stale = true;
+		return ret;
+	}
 	if (addr >= sizeof(struct user_regs_struct))
 		return -EIO;
 	lkl_pt_get_user_regs(child, &regs);

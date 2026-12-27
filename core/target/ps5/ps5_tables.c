@@ -569,6 +569,8 @@ void ps5_tables_build(const struct ps5_bases *b, struct lkl_kimports *imp, struc
 #undef CONST
     abi->k_SYSENT_FLAGS_SIZE = ps5_fw(PS5_FW_PS5_CONST_SYSENT_FLAGS_SIZE);
     abi->k_M_EXEC = ps5_fw(PS5_FW_PS5_CONST_M_EXEC);
+    abi->k_PCB_DBREGS = 0x2u;
+    abi->k_PCB_DBREGS_WORD = ps5_fw(PS5_FW_PS5_OFF_THREAD_PCB_DBREGS);
 #if LKL_PS5_I386
     abi->k_LDT_MAX = (ps5_u32)*(const volatile int *)(b->data + ps5_fw(PS5_FW_PS5_DATA_LDT_MAX_LDT));
 #else

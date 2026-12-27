@@ -759,6 +759,8 @@ fast_try_abi(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs,
     int idx = call_index(nr), i, r;
     u32 *inflight;
 
+    if (kt != NULL && kt->direct_only && regs->rip - kt->direct_start >= kt->direct_len)
+        return VF_NORMAL;                       /* Linux's syscall user dispatch decides */
     if (idx < 0) {
         if (nr == LKL_NR_FUTEX)
             return fast_futex(td, kt, regs, ia32);
