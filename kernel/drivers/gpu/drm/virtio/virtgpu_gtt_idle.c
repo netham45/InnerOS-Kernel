@@ -47,8 +47,10 @@ static struct {
 	unsigned int next;			/* the batch whose turn it is */
 	seqlock_t lock;				/* count */
 	struct vgtt_idle_count count;
+	unsigned long back[2], lately[2];	/* program pages [0] and page cache [1] that came back soon: since boot, lately */
+	unsigned int file_share;		/* vgtt_file_share */
 	struct delayed_work work;
-} idle = { .lock = __SEQLOCK_UNLOCKED(idle.lock) };
+} idle = { .lock = __SEQLOCK_UNLOCKED(idle.lock), .file_share = VGTT_SHARE_EVEN };
 
 static bool idle_one(struct folio *folio, struct vm_area_struct *vma, unsigned long addr, void *arg)
 {
@@ -178,6 +180,25 @@ static void cold_publish(void)
 			WRITE_ONCE(lkl_cold_weight[file][i], vgtt_cold_weight(cold.cold[file][i], cold.all[file][i], all_cold, cold.n, LKL_COLD_EVEN));
 }
 
+static long idle_lru_file(void)
+{
+	return global_node_page_state(NR_ACTIVE_FILE) + global_node_page_state(NR_INACTIVE_FILE);
+}
+
+static void idle_count_back(void)
+{
+	int file;
+
+	for (file = 0; file < 2; file++) {
+		const unsigned long back = global_node_page_state(WORKINGSET_ACTIVATE_BASE + file);
+
+		idle.lately[file] = vgtt_lately(idle.lately[file], back - idle.back[file]);
+		idle.back[file] = back;
+	}
+	idle.file_share = vgtt_file_share(idle.file_share, idle.lately[1], idle_lru_file(), idle.lately[0], idle_lru_anon());
+	WRITE_ONCE(lkl_file_share, idle.file_share * LKL_COLD_EVEN / VGTT_SHARE_EVEN);
+}
+
 /* The sample's idle program pages that are still there and its page cache in use, scaled to all memory.  The counters are read first: what goes meanwhile is subtracted, not granted twice. */
 static void idle_recount(void)
 {
@@ -186,6 +207,7 @@ static void idle_recount(void)
 	long gone = 0;				/* idle pages that are not there any more */
 	unsigned int i, a;
 
+	idle_count_back();
 	memset(&cold, 0, sizeof(cold));
 	for (i = 0; i < VGTT_IDLE_SLOTS; i++) {
 		bool was = idle.was_idle[i], once;
@@ -290,7 +312,7 @@ u64 vgtt_idle(enum vgtt_class cls, bool told)
 	} while (read_seqretry(&idle.lock, seq));
 
 	stolen = idle_events(PGSTEAL_ANON) - c.stolen;
-	m.file = vgtt_idle_cache(c.file_used[age - 1], global_node_page_state(NR_ACTIVE_FILE) + global_node_page_state(NR_INACTIVE_FILE));
+	m.file = vgtt_idle_cache(c.file_used[age - 1], idle_lru_file());
 	m.anon = told ? idle_lru_anon() : vgtt_idle_left(c.anon[age - 1], c.lru, idle_lru_anon(), stolen);
 	m.owed = told ? 0 : c.owed + max(stolen - c.anon[0], 0L);
 	m.free = global_zone_page_state(NR_FREE_PAGES);
