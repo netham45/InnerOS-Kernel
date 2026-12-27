@@ -6,7 +6,7 @@
  *   full   idle programs have swapped out more than the size the distribution gave zram, and are on the disk.  Then a game uses more than fits, but would fit compressed: what
  *          it swaps out stays in memory, and the game reads next to nothing from the disk.
  *   game   what Borderlands 4 did on the console: a game with half as much memory again as there is, that goes about its world and comes back to places after seconds or
- *          minutes, while the desktop's programs are idle.  Its pages stay in memory, the idle programs' go; little is read from the disk, and most of what is read along is used.
+ *          minutes, while the desktop's programs are idle.  Its pages stay in memory: little is read from the disk, and most of what is read along is used.
  *   race   programs use their pages while these are on their way to the disk and back, and the disk is taken away and added again meanwhile.
  */
 #define _GNU_SOURCE

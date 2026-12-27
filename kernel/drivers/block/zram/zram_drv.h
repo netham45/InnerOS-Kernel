@@ -148,15 +148,15 @@ struct zram {
 	unsigned long wb_wanted;	/* jiffies: memory was last short */
 	atomic_t wb_back[ZRAM_STEPS];	/* pages programs took back, by how long they were unused */
 	atomic_t wb_backs;		/* all of them */
-	unsigned long wb_next;		/* jiffies: the last pass found nothing to do, no other before */
+	unsigned long wb_next;		/* jiffies: the last pass is over, no other before */
 	ktime_t wb_oldest;		/* last use of the oldest page in memory, 0: unknown */
 	/* This pass: */
+	unsigned long wb_pass;		/* jiffies: when it began */
 	unsigned long wb_pos;		/* the slot to look at next */
 	unsigned long wb_seen;		/* slots looked at */
 	u64 wb_cold_ms;			/* pages unused for so long go */
 	u64 wb_weight;			/* and those with so many ms times bytes */
 	ktime_t wb_pass_oldest;		/* last use of the oldest page left in memory */
-	bool wb_wrote;			/* it moved pages */
 	u64 wb_bytes[ZRAM_STEPS];	/* bytes in memory, by ms times bytes */
 	spinlock_t wb_dead_lock;
 	struct list_head wb_dead;	/* chunks with slots to give back */

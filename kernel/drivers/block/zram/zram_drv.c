@@ -693,7 +693,10 @@ static void zram_count_back(struct zram *zram, ktime_t used)
 	atomic_sub(faded, &zram->wb_backs);
 }
 
-/* Unused for so many ms, a page is cold.  U64_MAX: too few came back to tell. */
+/*
+ * Unused for so many ms, a page is cold.  U64_MAX: too few came back to tell.  It is twice the age that so few come back after: a use that takes longer than the counting has
+ * gone on is not in the counts yet, and right after a game has filled its memory all its pages are as old as the oldest that came back.
+ */
 static u64 zram_cold_ms(struct zram *zram)
 {
 	const int all = atomic_read(&zram->wb_backs);
@@ -707,7 +710,7 @@ static u64 zram_cold_ms(struct zram *zram)
 		if (later > all / ZRAM_COLD_SHARE)
 			break;
 	}
-	return zram_step_start(step);
+	return 2 * zram_step_start(step);
 }
 
 static void zram_free_dead_slots(struct zram *zram)
@@ -2058,7 +2061,6 @@ static bool zram_write_cold_chunk(struct zram *zram, struct page **pages)
 		atomic64_inc(&zram->stats.pages_stored);
 		atomic64_inc(&zram->stats.bd_writes);
 	}
-	zram->wb_wrote = true;
 	return !err;
 }
 
@@ -2106,21 +2108,26 @@ static void zram_wb_worker(struct work_struct *work)
 	down_read(&zram->init_lock);
 	if (init_done(zram) && !zram->backing_dev && zram_alloc_pages(pages)) {
 		mutex_lock(&zram->wb_lock);
-		zram->wb_seen = 0;
-		zram->wb_wrote = false;
-		zram->wb_pass_oldest = ktime_get_boottime();
-		zram->wb_cold_ms = zram_cold_ms(zram);
-		zram->wb_weight = zram_excess_weight(zram);
+		/* It looks at every slot, so there is one pass a second at most: one that ended early because there was memory goes on. */
+		if (time_after_eq(jiffies, zram->wb_pass + HZ)) {
+			zram->wb_pass = jiffies;
+			zram->wb_seen = 0;
+			zram->wb_pass_oldest = ktime_get_boottime();
+			zram->wb_cold_ms = zram_cold_ms(zram);
+			zram->wb_weight = zram_excess_weight(zram);
+		}
 		while (more && zram_memory_wanted(zram) &&
 		       !rwsem_is_contended(&zram->init_lock)) {
+			if (zram->wb_weight != U64_MAX && !zram_excess(zram))
+				zram->wb_weight = U64_MAX;
 			more = zram_write_cold_chunk(zram, pages);
 			zram_free_dead_slots(zram);
 			cond_resched();
 		}
 		/* All were looked at: the next pass finds nothing before the oldest that is left is cold. */
 		WRITE_ONCE(zram->wb_oldest, zram->wb_seen >= zram->disksize >> PAGE_SHIFT ? zram->wb_pass_oldest : 0);
-		if (!more && !zram->wb_wrote)
-			WRITE_ONCE(zram->wb_next, jiffies + HZ);
+		if (!more)
+			WRITE_ONCE(zram->wb_next, zram->wb_pass + HZ);
 		mutex_unlock(&zram->wb_lock);
 		zram_free_pages(pages);
 	}
@@ -2225,6 +2232,7 @@ static int zram_wb_add(struct zram *zram, int device_id)
 	spin_lock_init(&zram->wb_dead_lock);
 	INIT_LIST_HEAD(&zram->wb_dead);
 	zram->wb_next = jiffies;
+	zram->wb_pass = jiffies - HZ;
 	zram->wb_wanted = jiffies - HZ;
 
 	zram->wb_shrinker = shrinker_alloc(0, "zram-wb:zram%d", device_id);
