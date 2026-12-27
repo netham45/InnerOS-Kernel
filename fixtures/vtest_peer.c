@@ -64,6 +64,10 @@ typedef uint64_t u64;
 #define VCMD_SYNC_WRITE 22u
 #define VCMD_SYNC_WAIT 23u
 #define VCMD_SUBMIT_CMD2 24u
+#define VCMD_SET_LIMITS 0x120u                   /* guest memory (core/dev/dev_gpu.h): what the core asks before it takes a server; no pages are taken */
+#define VCMD_POOL_SUBSCRIBE 0x126u
+#define VCMD_CONTEXT_CLOSING 0x128u
+#define VPARAM_GUEST_GPU 0x10A7u
 #define MAX_RINGS 64u
 #define MAX_CONN 512
 #define MAX_PAYLOAD_BYTES (64u << 20)
@@ -86,6 +90,9 @@ static const char *cmd_name(u32 c)
     case VCMD_SYNC_WRITE: return "SYNC_WRITE";
     case VCMD_SYNC_WAIT: return "SYNC_WAIT";
     case VCMD_SUBMIT_CMD2: return "SUBMIT_CMD2";
+    case VCMD_SET_LIMITS: return "SET_LIMITS";
+    case VCMD_POOL_SUBSCRIBE: return "POOL_SUBSCRIBE";
+    case VCMD_CONTEXT_CLOSING: return "CONTEXT_CLOSING";
     default: return "UNKNOWN";
     }
 }
@@ -572,9 +579,20 @@ static void *conn_main(void *arg)
                 if (p[0] == 1) {                          /* MAX_TIMELINE_COUNT */
                     r[0] = 1;
                     r[1] = G.timelines;
+                } else if (p[0] == VPARAM_GUEST_GPU) {
+                    r[0] = 1;
+                    r[1] = 2;
                 }
                 ok = reply(c, cmd, r, 2) == 0;
             }
+            break;
+        case VCMD_SET_LIMITS:
+        case VCMD_POOL_SUBSCRIBE:                         /* 0: no error; 0 chunks wanted */
+            r[0] = 0;
+            ok = c->protocol >= 3 && n == (cmd == VCMD_SET_LIMITS ? 4u : 0u) && reply(c, cmd, r, 1) == 0;
+            break;
+        case VCMD_CONTEXT_CLOSING:
+            ok = c->ctx_inited && n == 0;
             break;
         case VCMD_GET_CAPSET:
             ok = c->protocol >= 3 && n == 2;

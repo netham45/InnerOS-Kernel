@@ -223,9 +223,14 @@ static int getparam(int fd, u64 param, int *value)
 
 static int ctx_init(int fd, int rings)
 {
+    u8 capset[160];                             /* a program that never read this much of it gets no Venus context (virtgpu_gtt.c) */
+    struct drm_virtgpu_get_caps gc = { .cap_set_id = GP_CAPSET_ID, .addr = (u64)(uintptr_t)capset, .size = sizeof(capset) };
     struct drm_virtgpu_context_set_param p[3];
     struct drm_virtgpu_context_init ci;
+    const int e = ioc(fd, DRM_IOCTL_VIRTGPU_GET_CAPS, &gc);
 
+    if (e)
+        return e;
     memset(p, 0, sizeof(p));
     p[0].param = VIRTGPU_CONTEXT_PARAM_CAPSET_ID;
     p[0].value = GP_CAPSET_ID;
