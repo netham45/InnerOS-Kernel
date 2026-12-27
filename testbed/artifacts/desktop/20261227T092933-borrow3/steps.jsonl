@@ -1,4 +1,0 @@
-{"n": 1, "t": 1798389020.69, "step": "desktop at rest", "ring": 165130, "lit": 0.954, "pids": {"kwin_wayland": "1087", "plasmashell": "1115", "Xwayland": "1177"}}
-{"n": 2, "t": 1798389023.35, "step": "open Konsole", "ring": 185819, "result": "started", "changed_s": 1.5, "lit": 0.954, "pids": {"kwin_wayland": "1087", "plasmashell": "1115", "Xwayland": "1177"}}
-{"n": 3, "t": 1798389027.35, "step": "open Dolphin", "ring": 203208, "result": "started", "changed_s": 1.7, "lit": 0.954, "pids": {"kwin_wayland": "1087", "plasmashell": "1115", "Xwayland": "1177"}}
-{"n": 4, "t": 1798389159.29, "step": "desktop at the end", "ring": 891216, "lit": 0.963, "pids": {"kwin_wayland": "1087", "plasmashell": "1115", "Xwayland": "1177"}}

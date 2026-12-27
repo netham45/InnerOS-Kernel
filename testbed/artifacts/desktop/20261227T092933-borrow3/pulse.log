@@ -1,7 +1,0 @@
-W: [] main.c: This program is not intended to be run as root (unless --system is specified).
-W: [] authkey.c: Failed to open cookie file '/root/.config/pulse/cookie': No such file or directory
-W: [] authkey.c: Failed to load authentication key '/root/.config/pulse/cookie': No such file or directory
-W: [] authkey.c: Failed to open cookie file '/root/.pulse-cookie': No such file or directory
-W: [] authkey.c: Failed to load authentication key '/root/.pulse-cookie': No such file or directory
-W: [] server-lookup.c: Unable to contact D-Bus: org.freedesktop.DBus.Error.NotSupported: Unable to autolaunch a dbus-daemon without a $DISPLAY for X11
-W: [] main.c: Unable to contact D-Bus: org.freedesktop.DBus.Error.NotSupported: Unable to autolaunch a dbus-daemon without a $DISPLAY for X11
