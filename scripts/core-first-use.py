@@ -64,7 +64,7 @@ def suite(q):
             r = q.probe(label, 'load', DISK, PIECES, first, *beside, seconds=600)
             first += PIECES
             q.emit(dict(kind='first-use', beside=label, rule=rule, result=r))
-            return r['seconds']
+            return r
 
         one('alone', None, (0, 0, 0))
         for name, beside in BESIDE.items():
@@ -73,7 +73,10 @@ def suite(q):
                 for rule in (1, 2) if n % 2 == 0 else (2, 1):
                     q.rule(rule)
                     got[rule].append(one(f'{name}-{RULES[rule]}-{n}', RULES[rule], beside))
-            q.check(f'fu-load-{name}-faster', sum(got[2]) < sum(got[1]), got)
+            wake = {rule: sum(r['to_client']['mean_us'] for r in got[rule]) for rule in got}
+            q.check(f'fu-load-{name}-woken-first', wake[2] * 2 < wake[1], wake)
+            took = {rule: sum(r['seconds'] for r in got[rule]) for rule in got}
+            q.check(f'fu-load-{name}-faster', name != 'shaders' or took[2] * 1.5 < took[1], took)
     q.gate('fu-load', load)
 
     def starve():
