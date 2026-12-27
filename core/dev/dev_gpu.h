@@ -334,7 +334,9 @@ _Static_assert(sizeof(struct vgpu_hdr) == 24 && sizeof(struct vgpu_ctx_create) =
 #define VT_CMD_PROTOCOL_VERSION   11u     /* [4] -> reply [version] */
 #define VT_CMD_GET_PARAM          15u     /* [param] -> reply [valid, value] */
 #define VT_CMD_GET_CAPSET         16u     /* [id, version] -> reply [valid, capset...] */
-#define VT_CMD_CONTEXT_INIT       17u     /* [capset id], no reply */
+#define VT_CMD_CONTEXT_INIT       17u     /* [capset id], no reply; Venus, when GET_PARAM(0x10AB) = [1, 1]: [4, program lo, hi] */
+/* The guest process a Venus context is for: a game's DXGI and its Direct3D 12 device are two contexts, and the memory one of them has counts in the other's memory budget. */
+#define VT_PARAM_PROGRAM          0x10ABu
 #define VT_CMD_RESOURCE_CREATE_BLOB 18u   /* Venus: [type, flags, size lo/hi, blob_id lo/hi]; virgl: same + guest resource id. Success [res id] + SHM fd; virgl refusal [0, errno] without fd. */
 #define VT_CMD_SYNC_CREATE        19u     /* [value lo, hi] -> reply [sync id] */
 #define VT_CMD_SYNC_READ          21u     /* [id] -> reply [value lo, hi] */
@@ -568,6 +570,7 @@ int  vt_get_capset_id(struct gpu_dev *g, struct vt_conn *c, u32 id, u8 *buf, u32
 int  vt_get_timelines(struct gpu_dev *g, struct vt_conn *c, u32 *count);   /* GET_PARAM(MAX_TIMELINE_COUNT): 0 when the parameter is not valid */
 int  vt_context_init(struct gpu_dev *g, struct vt_conn *c);                /* CONTEXT_INIT(4) */
 int  vt_context_init_id(struct gpu_dev *g, struct vt_conn *c, u32 id);
+int  vt_context_init_program(struct gpu_dev *g, struct vt_conn *c, u64 program);   /* CONTEXT_INIT(4, program) */
 int  vt_sync_create(struct gpu_dev *g, struct vt_conn *c, u32 *id);
 int  vt_sync_create_start(struct gpu_dev *g, struct vt_conn *c);
 int  vt_sync_create_step(struct gpu_dev *g, struct vt_conn *c, u32 *id);
@@ -636,6 +639,7 @@ struct gpu_retire_list;
 int  vt_probe_retire_list(struct gpu_dev *g, struct vt_conn *c, int *ok);
 int  vt_probe_retire_lost(struct gpu_dev *g, struct vt_conn *c, int *ok);
 int  vt_probe_blob_tickets(struct gpu_dev *g, struct vt_conn *c, int *ok);
+int  vt_probe_program(struct gpu_dev *g, struct vt_conn *c, int *ok);
 int  vt_retire_list_start(struct gpu_dev *g, struct vt_conn *c, u32 kind, const struct gpu_retire_list *d);
 int  vt_pages_list(struct gpu_dev *g, struct vt_conn *c, u32 kind, u32 frame, const u32 *ids, u32 n, u64 *done, u64 *refused);   /* the same as vt_pages_proof for up to VT_RETIRE_LIST_MAX ids */
 int  vt_retire_start(struct gpu_dev *g, struct vt_conn *c, u32 kind, u32 id, u64 nonce, u64 deadline_ms);
@@ -1243,6 +1247,7 @@ struct gpu_dev {
     int retire_lists;               /* the server takes RETIRE_LIST */
     int retire_lost;                /* ... and answers LOST */
     int blob_tickets;               /* the server gives tickets for guest-page blobs */
+    int programs;                   /* the server takes the program of a Venus context */
     u64 retire_list_ctx[GPU_CTX_TABLE / 64u];   /* the contexts whose list has entries */
     struct gpu_retire_list *anchor_rlist;
     struct { u64 handle; u32 slot, gen; } scanout_releases[2u * GPU_ZC_CACHE]; /* sent by the worker loop when the owning wire is idle */

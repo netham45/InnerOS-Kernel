@@ -110,6 +110,36 @@ static void test_guest_capset_after_limits(void)
     check_baseline("guest-capset-refused-at-limits");
 }
 
+/* A game's Vulkan contexts share one memory budget: a server that can do that is told which guest process each is for, another one sees the plain request. */
+static int wf_two_context_inits(void) { return srv_nth(-1, 17, 1) != NULL; }
+static void test_context_program(void)
+{
+    struct { struct vh h; u32 nlen, init; char name[64]; } c = { .nlen = 4, .init = 4, .name = "game" };
+    int offered, conn, named, plain;
+
+    for (offered = 0; offered < 2; offered++) {
+        srv_reset();
+        __atomic_store_n(&S.programs, offered, __ATOMIC_SEQ_CST);
+        CHECK(gpu_up(&GC_DEFAULT) == 0 && c_set_limits(5ull << 30, 3ull << 30) == VR_OK);
+        mkh(&c.h, VC_CTX_CREATE, 0, 4711, 1, 0);
+        CHECK(vg_sync(&c, sizeof(c), NULL, 0, NULL, NULL) == VR_OK);
+        CHECK(c_ctx_create(2, 4) == VR_OK);                                          /* no program */
+        CHECK(wait_for(wf_two_context_inits, 3000));                                 /* it has no answer */
+        for (conn = named = plain = 0; conn < 8; conn++) {
+            const struct srv_log *l = srv_nth(conn, 17, 0);
+
+            if (l != NULL && l->len == 3 && l->w[0] == 4 && l->w[1] == 4711 && l->w[2] == 0)
+                named++;
+            if (l != NULL && l->len == 1 && l->w[0] == 4)
+                plain++;
+        }
+        CHECK(named == offered && plain == 2 - offered);
+        CHECK(c_ctx_destroy(1) == VR_OK && c_ctx_destroy(2) == VR_OK);
+        gpu_down();
+        check_baseline("context-program");
+    }
+}
+
 /* The ids the guest learns through LKL_PROOFS (event 1 << 10) within `ms`, appended to ids[*n]. */
 static void proofs_wait(u32 *ids, u32 *n, u32 want, int ms)
 {

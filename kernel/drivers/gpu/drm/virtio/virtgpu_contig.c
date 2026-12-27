@@ -23,7 +23,8 @@
  * not empty, because of a page under I/O, are tried again.  So does a game's screen image, which the game keeps as long.  Pieces nobody took and pieces given back stay ready for VGTT_CONTIG_LINGER (a compositor that takes a mode change
  * back wants them again) and then return to Linux.
  *
- * A game that has its own screen buffers and finds no other memory gets the areas nobody uses, as 2 MiB blocks (virtio_gpu_contig_lend).
+ * A game that has its own screen buffers and finds no other memory gets the areas and places nobody uses, as 2 MiB blocks (virtio_gpu_contig_lend).  So does one without, and
+ * that is every game in a window or at a smaller size than the display's, when its buffer would be refused otherwise: a game that is refused memory ends.
  */
 #include <linux/bitmap.h>
 #include <linux/cma.h>
@@ -720,10 +721,10 @@ static struct page *contig_lend_locked(void)
 }
 
 /*
- * 2 MiB of an area nobody uses for a game, not cleared, when there is nothing else.  Only while programs have a swapchain's pieces: before that the game's own
- * screen buffers would find the areas taken.  NULL: all are in use, or do not empty.
+ * 2 MiB of an area nobody uses for a game, not cleared, when there is nothing else.  Until programs have a swapchain's pieces only as the @last resort: the game's own
+ * screen buffers would find the areas taken, and be composited.  NULL: all are in use, or do not empty.
  */
-struct page *virtio_gpu_contig_lend(void)
+struct page *virtio_gpu_contig_lend(bool last)
 {
 	unsigned int flags = memalloc_flags_save(PF_MEMALLOC_NOCMA);	/* what is moved out of one area must not go into the next */
 	struct page *block = NULL;
@@ -732,10 +733,15 @@ struct page *virtio_gpu_contig_lend(void)
 
 	if (!areas[0])
 		goto out;
+	spin_lock(&contig.lock);
+	block = contig_lend_locked();
+	spin_unlock(&contig.lock);
+	if (block)
+		goto out;
 	for (i = 0; i < SLOTS; i++)
 		cost[i] = contig_cost(i);
 	spin_lock(&contig.lock);
-	while (contig.used[VGTT_SCREEN_PROGRAM] + contig.used[VGTT_SCREEN_SHARED] + contig.used[VGTT_SCREEN_GAME] >= VGTT_CONTIG_CHAIN) {
+	while (last || contig.used[VGTT_SCREEN_PROGRAM] + contig.used[VGTT_SCREEN_SHARED] + contig.used[VGTT_SCREEN_GAME] >= VGTT_CONTIG_CHAIN) {
 		struct contig_piece *p;
 		struct page *page;
 

@@ -514,6 +514,47 @@ static void game_test(void)
 	CHECK(n == AREA / pageblock_nr_pages, "%lu pageblocks still kept from GPU blocks", n - AREA / pageblock_nr_pages);
 }
 
+/*
+ * A game whose window is smaller than the display never has an image that needs a place.  When memory is full and its next buffer would be refused, it gets the places and the
+ * areas nobody uses; when it ends, the next game finds them again.
+ */
+static void small_game_test(void)
+{
+	const unsigned long unused = VGTT_CONTIG_PIECES + VGTT_CONTIG_PLACES - VGTT_CONTIG_CHAIN;
+	unsigned long screen[VGTT_CONTIG_CHAIN], image[GAME_CHAIN], r, stray = 0, got;
+	struct page *page, *tmp;
+	LIST_HEAD(blocks);
+	u64 worst = 0;
+
+	cache_pages = 0;
+	cache_fill(24 << 8);
+	CHECK(chain_get(screen, &worst) == VGTT_CONTIG_CHAIN, "swapchain");
+	virtio_gpu_contig_window(true);
+	msleep(500);
+	CHECK(!virtio_gpu_contig_lend(false), "places lent while other memory may do");
+	for (r = 0; (page = virtio_gpu_contig_lend(true)); r++) {
+		clear_highpage(page + SLOT - 1);
+		list_add_tail(&page->lru, &blocks);
+	}
+	pr_emerg("a game in a small window got %lu of the %lu MiB kept for screen images\n", r * 2, unused * 32);
+	CHECK(r == unused * SCREEN / SLOT, "%lu blocks", r);
+	list_for_each_entry_safe(page, tmp, &blocks, lru) {
+		list_del(&page->lru);
+		stray += !virtio_gpu_contig_unlend(page);
+	}
+	CHECK(!stray, "%lu blocks of no place", stray);
+	for (r = got = 0; r < GAME_CHAIN; r++) {
+		image[r] = virtio_gpu_contig_get(VGTT_SCREEN_GAME, SCREEN);
+		got += image[r] != 0;
+	}
+	CHECK(got == GAME_CHAIN, "%lu images of the next game in one piece", got);
+	game_put(image);
+	virtio_gpu_contig_window(false);
+	chain_put(screen);
+	expire();
+	shmem_truncate_range(file_inode(cache), 0, -1);
+}
+
 static int __init contig_test(void)
 {
 	DECLARE_COMPLETION_ONSTACK(file_cache_done);
@@ -650,7 +691,7 @@ static int __init contig_test(void)
 		struct page *page, *tmp;
 		LIST_HEAD(blocks);
 
-		for (r = stray = 0; (page = virtio_gpu_contig_lend()); r++) {
+		for (r = stray = 0; (page = virtio_gpu_contig_lend(false)); r++) {
 			stray += !in_area(page_to_pfn(page)) || page_to_pfn(page) % SLOT;
 			clear_highpage(page + SLOT - 1);
 			list_add_tail(&page->lru, &blocks);
@@ -680,7 +721,7 @@ static int __init contig_test(void)
 	chain_put(next);
 	for (i = 1; i < VGTT_CONTIG_PROGRAMS; i++)
 		virtio_gpu_contig_put(program[i], SCREEN);
-	CHECK(!virtio_gpu_contig_lend(), "areas lent before the program has its screen buffers");
+	CHECK(!virtio_gpu_contig_lend(false), "areas lent before the program has its screen buffers");
 	CHECK(!virtio_gpu_contig_get(VGTT_SCREEN_SHARED, SCREEN), "a piece for a copy beside a program's own buffer");
 	if (VGTT_CONTIG_PROGRAMS)
 		virtio_gpu_contig_put(program[0], SCREEN);
@@ -790,8 +831,9 @@ static int __init contig_test(void)
 	CHECK(!IS_ERR(kthread_run(file_cache_test, &file_cache_done, "file-cache")), "thread");
 	wait_for_completion(&file_cache_done);
 
-	/* 8. a game on a full desktop */
+	/* 8. a game on a full desktop, then one in a window */
 	game_test();
+	small_game_test();
 
 	/* 9. another size drops the ready pieces; everything comes back at the end */
 	msleep(1000);	/* the worker is through with what step 5 left it */

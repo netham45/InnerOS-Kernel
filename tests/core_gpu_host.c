@@ -225,6 +225,7 @@ int main(int argc, char **argv)
     if (only == NULL || strcmp(only, "capset_boot") == 0) RUN(test_capset_boot);
     if (only == NULL || strcmp(only, "guest_capset_after_limits") == 0) RUN(test_guest_capset_after_limits);
     if (only == NULL || strcmp(only, "contexts") == 0) RUN(test_contexts);
+    if (only == NULL || strcmp(only, "context_program") == 0) RUN(test_context_program);
     if (only == NULL || strcmp(only, "import_pending") == 0) RUN(test_import_pending);
     if (only == NULL || strcmp(only, "worker_never_waits") == 0) RUN(test_worker_never_waits);
     if (only == NULL || strcmp(only, "export_never_waits") == 0) RUN(test_export_never_waits);

@@ -65,6 +65,8 @@ static_assert(VGTT_BUDDY_UNITS == VGTT_BLOCK / VGTT_UNIT);
 #define VGTT_GAME_STOCK_ROOM	(128ULL << 20)			/* the games' stock is not refilled while games may take less than this */
 #define VGTT_OOM_HOLD		(5 * HZ)			/* the OOM killer waits this long for a killed process's GPU pages */
 #define VGTT_BLOCK_DEADLINE	(15 * HZ)			/* a buffer makes room for its blocks this long; then it takes only what is free */
+#define VGTT_BLOCK_LEND		(HZ / 2)			/* a game's block nobody found room for this long comes out of the places for screen images */
+#define VGTT_BUSY_PLACES	8				/* ... which are looked at after so many other places did not empty */
 #define VGTT_SHORT_HOLD		(2 * HZ)			/* games' buffers larger than what was found then wait for no blocks for this long, or until GPU memory is freed */
 #define VGTT_PENDING_YOUNG	(3 * HZ)			/* a freed buffer is "about to come back" this long */
 #define VGTT_RETURN_WAIT	(HZ / 10)			/* ... and for this long a game's buffer waits for it before others are swapped out */
@@ -141,6 +143,7 @@ struct vgtt_size {
  */
 struct vgtt_clock {
 	unsigned long start;
+	bool lend;		/* its last block came out of the places for screen images: the next one looks there first */
 };
 
 static bool vgtt_clock_patient(const struct vgtt_clock *c)
@@ -632,21 +635,31 @@ static bool vgtt_wait_returning(const struct vgtt_clock *clock)
 	return left > 0;
 }
 
+/* A block of the areas and places kept for screen images (virtio_gpu_contig_lend).  Once one took a search to get there, the rest of its buffer looks there first. */
+static struct page *vgtt_block_lend(struct vgtt_clock *clock, bool last)
+{
+	struct page *page = virtio_gpu_contig_lend(last);
+
+	WRITE_ONCE(clock->lend, page && last);
+	return page;
+}
+
 /*
  * A 2 MiB block for class @cls: its stock, what is free, for a window the games' stock, and for a game what games just freed.  Then, while @clock allows it, this
  * thread makes room in the movable zone: it empties the cheapest place (virtio_gpu_vacate: page cache nobody needs is dropped, the rest moves, also to the normal zone),
  * else in the normal zone.  Only when there is nowhere to move pages Linux frees page cache or swaps programs out: free memory in pieces needs no more of it.  Last,
- * for a game, the screen areas nobody uses.
+ * for a game, the screen areas nobody uses, also when there is always another place to try and none of them empties (VGTT_BLOCK_LEND).
  * NULL: everything left is in use, or @clock is out.  Compound: the CPU mapping's fault path may take and drop references on any of its pages.
  */
 static struct page *vgtt_block_get(enum vgtt_class cls, bool zero, struct vgtt_clock *clock)
 {
-	unsigned int dry = 0;
+	const unsigned long began = jiffies;
+	unsigned int dry = 0, busy = 0;
 	struct page *page;
 
 	for (;;) {
 		enum vgtt_vacated room;
-		bool freed;
+		bool freed, late;
 
 		page = cls == VGTT_POOL ? NULL : vgtt_ready_take(cls == VGTT_GAME ? 1 : 0);
 		if (page)
@@ -664,6 +677,10 @@ static struct page *vgtt_block_get(enum vgtt_class cls, bool zero, struct vgtt_c
 			return NULL;
 		if (cls == VGTT_GAME && vgtt_wait_returning(clock))
 			continue;
+		if (READ_ONCE(clock->lend))
+			page = vgtt_block_lend(clock, true);
+		if (page)
+			break;
 		room = vgtt_block_vacate(VGTT_VACATE_ANY, &page);
 		if (page)
 			break;
@@ -671,7 +688,12 @@ static struct page *vgtt_block_get(enum vgtt_class cls, bool zero, struct vgtt_c
 			page = vgtt_block_normal(&room);
 		if (page)
 			break;
+		late = time_after(jiffies, began + VGTT_BLOCK_LEND);
 		if (room == VGTT_VACATE_BUSY) {		/* there are places not tried yet */
+			if (cls == VGTT_GAME && !(++busy % VGTT_BUSY_PLACES))
+				page = vgtt_block_lend(clock, late);
+			if (page)
+				break;
 			cond_resched();
 			continue;
 		}
@@ -679,7 +701,7 @@ static struct page *vgtt_block_get(enum vgtt_class cls, bool zero, struct vgtt_c
 		if (freed && ++dry % 4)
 			continue;
 		if (cls == VGTT_GAME)
-			page = virtio_gpu_contig_lend();
+			page = vgtt_block_lend(clock, late || !freed);
 		if (page)
 			break;
 		if (!freed) {			/* other threads are at the same pages, or they are still being written out */

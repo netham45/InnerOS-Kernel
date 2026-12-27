@@ -98,6 +98,7 @@ static struct {
     int retire_missing, retire_hold_kind, retire_hold_conn, retire_fault;
     int retire_lists;                            /* GET_PARAM(0x10A8) answers [1, 64] and RETIRE_LIST (0x129) works; 0 = a server that knows neither */
     int retire_lost;                             /* GET_PARAM(0x10A9) answers [1, 1] and the kind LOST (8) works */
+    int programs;                                /* GET_PARAM(0x10AB) answers [1, 1]: CONTEXT_INIT(4) names the program */
     u32 list_stuck;                              /* the RETIRE_LIST entry of this resource id stays pending */
     int gpu_hold;                                /* conn id + 1: that stream's renderer retires nothing by itself (srv_gpu_retire_upto); 0 = it keeps up */
     int proof_jitter;                            /* percent of proof polls (REF / BACKING / OWNER) answered PENDING although the renderer has retired the work: a slow renderer */
@@ -482,6 +483,9 @@ static void *srv_conn_main(void *arg)
                     } else if (p[0] == 0x10AA && __atomic_load_n(&G.tickets, __ATOMIC_RELAXED)) {
                         r[0] = 1;
                         r[1] = 64;
+                    } else if (p[0] == 0x10AB && __atomic_load_n(&S.programs, __ATOMIC_RELAXED)) {
+                        r[0] = 1;
+                        r[1] = 1;
                     } else if (p[0] == 0x10A9 && __atomic_load_n(&S.retire_lost, __ATOMIC_RELAXED)) {
                         r[0] = 1;
                         r[1] = 1;
@@ -547,7 +551,7 @@ static void *srv_conn_main(void *arg)
                 break;
             }
             case 17:
-                ok = c->version_ok && n == 1 && !c->ctx_inited &&
+                ok = c->version_ok && (n == 1 || (n == 3 && p[0] == 4 && __atomic_load_n(&S.programs, __ATOMIC_RELAXED))) && !c->ctx_inited &&
                      (p[0] == 4 || (S.virgl_mode && (p[0] == 1 || p[0] == 2)));
                 if (ok) {
                     c->ctx_inited = 1;

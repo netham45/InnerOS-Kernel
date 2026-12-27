@@ -24,6 +24,7 @@ static void srv_reset(void)
     pthread_mutex_unlock(&S.mu);
     srv_misbehave(0, 0, 0);
     __atomic_store_n(&S.refuse, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&S.programs, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.keepalive, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.fence_auto, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&S.slow_ms, 0, __ATOMIC_SEQ_CST);

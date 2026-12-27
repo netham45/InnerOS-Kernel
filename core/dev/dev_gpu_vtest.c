@@ -731,14 +731,28 @@ vt_get_timelines(struct gpu_dev *g, struct vt_conn *c, u32 *count)
     return e;
 }
 
-int
-vt_context_init_id(struct gpu_dev *g, struct vt_conn *c, u32 id)
+static int
+vt_context_init_words(struct gpu_dev *g, struct vt_conn *c, const u32 *words, u32 n)
 {
-    int e = vt_send_cmd(g, c, VT_CMD_CONTEXT_INIT, &id, 1);
+    int e = vt_send_cmd(g, c, VT_CMD_CONTEXT_INIT, words, n);
 
     if (e == 0)
         c->established = 1;                     /* handshake and probes are over: the rest of this connection's life waits for the server without a deadline */
     return e;
+}
+
+int
+vt_context_init_id(struct gpu_dev *g, struct vt_conn *c, u32 id)
+{
+    return vt_context_init_words(g, c, &id, 1);
+}
+
+int
+vt_context_init_program(struct gpu_dev *g, struct vt_conn *c, u64 program)
+{
+    const u32 words[3] = { GPU_CAPSET_ID, (u32)program, (u32)(program >> 32) };
+
+    return vt_context_init_words(g, c, words, 3);
 }
 
 int
@@ -1379,6 +1393,12 @@ int
 vt_probe_blob_tickets(struct gpu_dev *g, struct vt_conn *c, int *ok)
 {
     return vt_probe_optional(g, c, VT_PARAM_BLOB_TICKETS, 1, ok);
+}
+
+int
+vt_probe_program(struct gpu_dev *g, struct vt_conn *c, int *ok)
+{
+    return vt_probe_optional(g, c, VT_PARAM_PROGRAM, 1, ok);
 }
 
 int

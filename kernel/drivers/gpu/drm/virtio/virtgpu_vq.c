@@ -1367,6 +1367,7 @@ int virtio_gpu_cmd_context_create_wait(struct virtio_gpu_device *vgdev, uint32_t
 
 	cmd.hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_CTX_CREATE);
 	cmd.hdr.ctx_id = cpu_to_le32(id);
+	cmd.hdr.fence_id = cpu_to_le64(task_tgid_nr(current));	/* no fence flag: the program, whose Vulkan contexts share one memory budget */
 	cmd.nlen = cpu_to_le32(nlen);
 	cmd.context_init = cpu_to_le32(context_init);
 	strscpy(cmd.debug_name, name, sizeof(cmd.debug_name));

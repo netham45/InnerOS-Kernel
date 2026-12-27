@@ -2250,11 +2250,15 @@ capset_fetch(struct gpu_dev *g, int refresh)
     if (e == 0)
         e = vt_probe_guest_gpu(g, &c);             /* no server without guest memory */
     if (e == 0 && refresh) {                       /* a Vulkan server's ability: virgl or not */
-        int tickets;
+        int tickets, programs;
 
         e = vt_probe_blob_tickets(g, &c, &tickets);
         if (e == 0)
+            e = vt_probe_program(g, &c, &programs);
+        if (e == 0) {
             g->blob_tickets = tickets;
+            g->programs = programs;
+        }
     }
     if (e == 0) {
         e = vt_get_capset_id(g, &c, GPU_CAPSET_ID, buf, sizeof(buf), &len);
@@ -2632,7 +2636,8 @@ do_ctx_create(struct gpu_dev *g, struct gpu_job *j)
     if (e == 0)
         GPU_CREATE_STAGE(context_init);
     if (e == 0)
-        e = vt_context_init_id(g, &c->c, c->capset_id);
+        e = c->capset_id == GPU_CAPSET_ID && g->programs && cmd.h.fence_id != 0 ?    /* the program: the header's fence id, without the fence flag */
+            vt_context_init_program(g, &c->c, cmd.h.fence_id) : vt_context_init_id(g, &c->c, c->capset_id);
     gpu_hold_end(g, &h);
     g->ctx_creating--;
     if (e == 0)

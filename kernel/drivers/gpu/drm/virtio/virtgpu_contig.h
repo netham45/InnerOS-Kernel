@@ -39,7 +39,7 @@ void virtio_gpu_contig_reserve(void);
 unsigned long virtio_gpu_contig_get(enum vgtt_screen user, unsigned long npages);
 void virtio_gpu_contig_window(bool open);
 void virtio_gpu_contig_put(unsigned long pfn, unsigned long npages);
-struct page *virtio_gpu_contig_lend(void);
+struct page *virtio_gpu_contig_lend(bool last);
 bool virtio_gpu_contig_unlend(struct page *page);
 void virtio_gpu_contig_fini(void);
 
