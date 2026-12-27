@@ -351,10 +351,11 @@ int lkl_target_network_clock_set(const long long ts[2])
     return ((int (*)(int, const long long *))(unsigned long)(hb_text + ps5_fw(PS5_FW_PS5_FUNC_NETWORK_CLOCK_SET)))(0 /* external network */, ts);
 }
 
-/* The word that bounds BFS's list of files holding block maps (dev_blk_file.c raises it while a disk exists). */
-volatile int *lkl_target_bfs_map_limit(void)
+/* BFS's list of files holding block maps: how many there are, and in the word behind it the most there may be (dev_blk_file.c raises that while a disk exists).  The code
+ * that adds a file counts it and compares the two (10.60 0xb392b4, 13.60 0xb40e43; tests/ps5_bfs_map_limit_host.py). */
+volatile int *lkl_target_bfs_map_list(void)
 {
-    return hb_text == 0 ? 0 : (volatile int *)(unsigned long)(hb_text + ps5_fw(PS5_FW_PS5_DATA_BFS_MAP_LIMIT));
+    return hb_text == 0 ? 0 : (volatile int *)(unsigned long)(hb_text + ps5_fw(PS5_FW_PS5_DATA_BFS_MAP_LIMIT)) - 1;
 }
 
 /* Domain 0's whole counter record for the trail (core/entry/trail.c), 0x88 bytes from the reserve word at +0x74: FreeBSD's per-domain vmmeter, where the wire, active, inactive and laundry counts sit

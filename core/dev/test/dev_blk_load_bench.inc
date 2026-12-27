@@ -142,6 +142,13 @@ static const struct lb_case lb_cases[] = {
     { "32 KiB again and again (48 MiB)", { { 0, LB_READ, 4, 32, 32, 256, 48 } } },
     { "41 KiB, 3 threads, beside writes", { { 0, LB_READ, 3, 16, 64, 512, 12288 }, { 0, LB_WRITE, 4, 64, 128, 1024, 12288 } } },
     { "41 KiB, 3 threads, beside swap", { { 0, LB_READ, 3, 16, 64, 512, 12288 }, { 1, LB_WRITE, 6, 32, 64, 4096, 256 }, { 1, LB_READ, 2, 4, 64, 64, 256 } } },
+    /* Borderlands 4 in busy play: few reads of the main disk, dozens of short ones of the swap disk */
+    { "main disk, 16-120 KiB, 2 threads", { { 0, LB_READ, 2, 16, 120, 512, 12288 } } },
+    { "main disk beside swap-in", { { 0, LB_READ, 2, 16, 120, 512, 12288 }, { 1, LB_READ, 28, 4, 32, 64, 256 } } },
+    { "main disk beside wide swap-in", { { 0, LB_READ, 2, 16, 120, 512, 12288 }, { 1, LB_READ, 28, 64, 128, 256, 256 } } },
+    { "main disk beside swap-in and -out", { { 0, LB_READ, 2, 16, 120, 512, 12288 }, { 1, LB_READ, 18, 4, 32, 64, 256 }, { 1, LB_WRITE, 10, 32, 64, 4096, 256 } } },
+    { "swap-in, 4-32 KiB, 8 threads", { { 1, LB_READ, 8, 4, 32, 64, 256 } } },
+    { "swap-in beside the main disk", { { 1, LB_READ, 8, 4, 32, 64, 256 }, { 0, LB_READ, 16, 104, 512, 4096, 12288 } } },
     { "writes alone", { { 0, LB_WRITE, 4, 64, 128, 1024, 12288 } } },
     { "swap-out alone", { { 1, LB_WRITE, 6, 32, 64, 4096, 256 } } },
     { "swap-in alone, 8 threads", { { 1, LB_READ, 8, 64, 64, 64, 256 } } },

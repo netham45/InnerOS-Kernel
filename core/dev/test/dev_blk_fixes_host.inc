@@ -1,5 +1,5 @@
 /*
- * dev_blk_fixes_host.inc - the gate that gives a stuck call's share back and reserves a share per disk and class, the reads held behind a file's write or map load,
+ * dev_blk_fixes_host.inc - the gate each disk has, which gives a stuck call's share back, the reads held behind a file's write or map load,
  * FLUSH without a barrier and syncing only filled holes, the teardown join, the write retry, the raised BFS file limit and the swap layout (dev_blk_swap.inc).
  * Included by dev_blk_host.c after the lanes tests.
  */
@@ -20,8 +20,8 @@ int lkl_target_host_d0(unsigned int v[4])
     return v[2] != 0;
 }
 
-static volatile int g_fx_map_limit = 128;
-volatile int *lkl_target_bfs_map_limit(void) { return &g_fx_map_limit; }
+static volatile int g_fx_map_list[2] = { 3, 128 };      /* files with maps, the most there may be */
+volatile int *lkl_target_bfs_map_list(void) { return g_fx_map_list; }
 
 extern unsigned dev_blk_file_test_read_blocks, dev_blk_file_test_write_blocks;
 #define FX_PART_BYTES (256u << 10)
@@ -192,6 +192,80 @@ static void t_fx_disk_read_reserve(void)
     dev_blk_file_test_no_cap = 1;
 }
 
+/* A disk that has its whole read budget in the host, or loads a block map, takes nothing from another: the other's reads are in the host at once as well, whichever of
+ * the two is the swap disk.  Before, the other had one read at a time, and none that needs a map. */
+static void t_fx_disks_apart(void)
+{
+    enum { READS = 6 };
+    struct drv d[2];
+    void *p[2 * READS];
+
+    dev_blk_file_test_no_cap = 0;
+    dev_blk_file_test_read_blocks = READS;
+    for (int first = 0; first < 2; first++)
+        for (int maps = 0; maps < 2; maps++) {
+            const int n = maps ? 1 : READS;                     /* one map load at a time is a disk's own limit */
+            unsigned used[2];
+
+            g_fx_map_shift = maps ? 16 : 0;                     /* 16: every block its own map window */
+            fx_two_disks(&d[0], &d[1], LKL_BOOT_F_DISK_SWAP);
+            for (int i = 0; i < 2; i++) {
+                fx_read_now(&d[i], 15 * 128, 4096);
+                used[i] = fx_used(&d[i]);
+            }
+            const long reads = atomic_load(&g_read_calls);
+
+            atomic_store(&g_read_gate_off, -2);
+            for (int i = 0; i < n; i++)
+                (void)fx_req(&d[first], 0, (uint64_t)i * 2 * 128, 4096, &p[i]);
+            CHECK(fx_until(&g_read_calls, reads + n, 1000));
+            for (int i = 0; i < n; i++)
+                (void)fx_req(&d[!first], 0, (uint64_t)i * 2 * 128, 4096, &p[READS + i]);
+            CHECK(fx_until(&g_read_calls, reads + 2 * n, 35));  /* before the first ones age */
+            atomic_store(&g_read_gate_off, -1);
+            for (int i = 0; i < 2; i++)
+                CHECK(drv_wait_used(&d[i], 0, used[i] + (unsigned)n, 5000));
+            end();
+        }
+    g_fx_map_shift = 0;
+    dev_blk_file_test_read_blocks = 0;
+    dev_blk_file_test_no_cap = 1;
+}
+
+/* Sony's list of files with block maps is full: a map load may drop another file's maps, and two at once can wait for each other for good.  Then the disks load maps one
+ * at a time, but a stuck load keeps the others only until it ages, and reads whose map is there wait for nothing. */
+static void t_fx_map_list_full(void)
+{
+    struct drv d, d2;
+    void *p[3];
+
+    dev_blk_file_test_no_cap = 0;
+    g_fx_map_shift = 16;
+    fx_two_disks(&d, &d2, LKL_BOOT_F_DISK_SWAP);
+    g_fx_map_list[0] = g_fx_map_list[1];
+    fx_read_now(&d, 15 * 128, 4096);
+    fx_read_now(&d2, 15 * 128, 4096);
+    const long reads = atomic_load(&g_read_calls);
+    const unsigned used = fx_used(&d), used2 = fx_used(&d2);
+
+    atomic_store(&g_read_gate_off, -2);
+    (void)fx_req(&d2, 0, 128, 4096, &p[0]);
+    CHECK(fx_until(&g_read_calls, reads + 1, 1000));
+    (void)fx_req(&d, 0, 15 * 128, 4096, &p[1]);
+    CHECK(fx_until(&g_read_calls, reads + 2, 35));
+    (void)fx_req(&d, 0, 128, 4096, &p[2]);
+    usleep(20000);
+    CHECK_EQ(g_read_calls, reads + 2);
+    CHECK(fx_until(&g_read_calls, reads + 3, 1000));
+    atomic_store(&g_read_gate_off, -1);
+    CHECK(drv_wait_used(&d, 0, used + 2, 5000));
+    CHECK(drv_wait_used(&d2, 0, used2 + 1, 5000));
+    end();
+    g_fx_map_list[0] = 3;
+    g_fx_map_shift = 0;
+    dev_blk_file_test_no_cap = 1;
+}
+
 /* Root's writes, however many, leave swap its write slot. */
 static void t_fx_write_class_reserve(void)
 {
@@ -199,7 +273,7 @@ static void t_fx_write_class_reserve(void)
     void *p[3];
 
     dev_blk_file_test_no_cap = 0;
-    dev_blk_file_test_write_blocks = 16;                    /* eight for a disk that is no swap disk */
+    dev_blk_file_test_write_blocks = 8;
     fx_two_disks(&d, &d2, LKL_BOOT_F_DISK_SWAP);
     fx_read_now(&d, 15 * 128, 4096);                            /* the maps are loaded: no write waits for the map buffer */
     fx_read_now(&d2, 15 * 128, 4096);
@@ -385,7 +459,7 @@ static void t_fx_fsync_counted(void)
     void *p[3];
 
     dev_blk_file_test_no_cap = 0;
-    dev_blk_file_test_write_blocks = 16;                    /* eight for a disk that is no swap disk */
+    dev_blk_file_test_write_blocks = 8;
     CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
     const unsigned used = fx_used(&d);
 
@@ -413,7 +487,7 @@ static void t_fx_token_before_pick(void)
     void *p[4];
 
     dev_blk_file_test_no_cap = 0;
-    dev_blk_file_test_write_blocks = 16;                    /* eight for a disk that is no swap disk */
+    dev_blk_file_test_write_blocks = 8;
     CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
     fx_read_now(&d, 15 * 128, 4096);
     const unsigned used = fx_used(&d);
@@ -676,11 +750,12 @@ static void t_fx_bfs_map_limit(void)
 {
     struct drv d;
 
-    g_fx_map_limit = 128;
+    CHECK_EQ(g_fx_map_list[1], 128);
     CHECK_EQ(begin(0, (size_t)CAP_SECTORS * 512, &d), 0);
-    CHECK_EQ(g_fx_map_limit, 256);
+    CHECK_EQ(g_fx_map_list[1], 256);
     end();
-    CHECK_EQ(g_fx_map_limit, 128);
+    CHECK_EQ(g_fx_map_list[1], 128);
+    CHECK_EQ(g_fx_map_list[0], 3);
 }
 
 /* A reset device forgets the live-page bitmap of the driver that is gone. */

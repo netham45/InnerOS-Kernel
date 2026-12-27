@@ -77,8 +77,8 @@ struct file_bsync {
 #define BLKC_WRITE_CALL_BLOCKS 4u                 /* the most 64 KiB blocks one host write call carries */
 #define FILE_CHUNK_IOVS (DEV_BLK_MAX_SEGMENTS + BLKC_WRITE_CALL_BLOCKS + 2)     /* the assembled images of one call */
 /* Sony's BFS holds block maps for at most 128 files on the whole console.  Past that, loading a map evicts the oldest file's while holding the volume's one map buffer,
- * and two such loads deadlock every map load on the volume for good.  The part files of the disks alone may be 120, so the limit is raised to 256 while a disk exists
- * (each further file costs at most two 64 KiB maps: 16 MiB of console memory). */
+ * and two such loads deadlock every map load on the volume for good (blkc_map_turn_take).  The part files of all disks together may be 120, so the limit is raised to 256
+ * while a disk exists (each further file costs at most two 64 KiB maps: 16 MiB of console memory). */
 #define FILE_BFS_MAP_FILES 128
 #define FILE_BFS_MAP_FILES_RAISED 256
 /* Row neighbours probed after a failed read (file_probe). */
@@ -97,11 +97,11 @@ struct file_part {
     u64 wgen;                    /* bumped after every completed write call that may have filled a hole (including a failed one: bytes may have landed) */
     u64 sgen;                    /* highest wgen observed before a successful fsync started; wgen == sgen means nothing to sync */
     u64 dirty_since_ns;          /* lkl_mw_now() of the oldest such write no successful fsync has covered yet; 0 = none (blkdiag dur) */
-    u64 ra_next;                 /* under gate.lock: where the last read of the part ended (BFS reads ahead past it) */
-    u32 win[2];                  /* under gate.lock: the map windows + 1 BFS holds for the file, most recent first */
-    u32 wbusy;                   /* under gate.lock: writes and fsyncs of the file under way (Sony's file lock: reads of it wait at the gate) */
-    u8 ra_on;                    /* under gate.lock: the current sequential stream has been charged its read-ahead */
-    u8 loading;                  /* under gate.lock: one of its maps is being loaded */
+    u64 ra_next;                 /* under the disk's gate.lock: where the last read of the part ended (BFS reads ahead past it) */
+    u32 win[2];                  /* under the disk's gate.lock: the map windows + 1 BFS holds for the file, most recent first */
+    u32 wbusy;                   /* under the disk's gate.lock: writes and fsyncs of the file under way (Sony's file lock: reads of it wait at the gate) */
+    u8 ra_on;                    /* under the disk's gate.lock: the current sequential stream has been charged its read-ahead */
+    u8 loading;                  /* under the disk's gate.lock: one of its maps is being loaded */
     u64 *alloc;                  /* one bit per 64 KiB block: this device has written it successfully, so the host file has it allocated (see file_chunk_flush); NULL on a read-only disk */
     u64 nblk;                    /* blocks of the part file (bits in alloc) */
     void *smx;                   /* one flush of the part at a time (concurrent flush pieces join the running fsync); NULL when dev_ops has no mutex */
@@ -165,6 +165,25 @@ struct file_wlog {
     u8 raw[FILE_WLOG_RAW];
 };
 
+/* The block cache and the gate of a disk (dev_blk_cache.inc). */
+#define BLKC_HASH 128u
+struct blkc_slot;
+struct blkc_ticket;
+struct blkc_cache {
+    void *lock;                  /* a few instructions at a time: never a copy, a wait or a host call */
+    struct blkc_slot *slot;
+    u8 *data;
+    struct blkc_slot *head, *tail;
+    u32 free_seq, free_waiters;  /* a writer that found every slot busy */
+    struct blkc_slot *hash[BLKC_HASH];
+};
+struct blkc_gate {
+    void *lock;                  /* a few instructions at a time */
+    u32 blocks, wblocks, maps, slow;     /* charged to running calls: blocks of reads, blocks of writes, map loads; calls that gave their share back */
+    u8 bfs;                      /* the files are on Sony's BFS: its block maps, its file lock and its reading ahead cost what dev_blk_cache.inc says; elsewhere there are none */
+    struct blkc_ticket *rq, *wq, *run;
+};
+
 struct file_ctx {
     int read_only;
     struct dev_blk_health *health;   /* owned by the disk; bound before the first request */
@@ -177,9 +196,10 @@ struct file_ctx {
     u32 call_seq, call_waiters;  /* under lock: bumped when a work area is returned while a caller waits for one; the callers waiting (file_call_get) */
     u32 call_waits;              /* atomic: times a write had to wait for a work area (0 unless the scheduler lets more writers in than FILE_CALLS) */
     u64 *written;                /* a swap disk: one bit per 4 KiB page, set = live data (the guest's DEV_BLK_F_SWAPMAP bitmap, or the core's when it places the pages); NULL = unknown */
-    int shared;                  /* holds a reference on the block cache and the gate */
-    u8 swap;                     /* the gate's write class */
-    u32 gate_reads;              /* under gate.lock: reads of this disk holding a share of the read budget */
+    int counted;                 /* one of blkc_disks */
+    u8 swap;
+    struct blkc_cache cache;
+    struct blkc_gate gate;
     u64 wgen;                    /* atomic: completed host write calls of the disk */
     u64 sgen;                    /* atomic: highest wgen observed before a successful fsync of any part started (on an M.2 volume an fsync flushes the drive) */
     struct file_block_stats stats;
@@ -196,17 +216,17 @@ struct file_ctx {
     struct file_bs_stats bsi;
 };
 
-__attribute__((weak)) volatile int *lkl_target_bfs_map_limit(void) { return NULL; }     /* ps5_hostbe.c */
+__attribute__((weak)) volatile int *lkl_target_bfs_map_list(void) { return NULL; }      /* ps5_hostbe.c: { files holding block maps, the most there may be } */
 
 /* Raise (or restore) the word that bounds BFS's list of files holding block maps.  Only Sony's own value is replaced. */
 static void
 file_bfs_map_limit(int raise)
 {
-    volatile int *limit = lkl_target_bfs_map_limit();
+    volatile int *list = lkl_target_bfs_map_list();
     const int from = raise ? FILE_BFS_MAP_FILES : FILE_BFS_MAP_FILES_RAISED;
 
-    if (limit != NULL && *limit == from)
-        *limit = raise ? FILE_BFS_MAP_FILES_RAISED : FILE_BFS_MAP_FILES;
+    if (list != NULL && list[1] == from)
+        list[1] = raise ? FILE_BFS_MAP_FILES_RAISED : FILE_BFS_MAP_FILES;
 }
 
 #include "dev_blk_cache.inc"
@@ -701,8 +721,8 @@ file_sync_part(struct file_ctx *c, u32 part, u64 cover)
             return 0;
         }
     }
-    blkc_write_begin(&tk, c->swap, 1, 1);
-    blkc_part_busy(p, 1);
+    blkc_write_begin(&tk, &c->gate, 1, 1);
+    blkc_part_busy(&c->gate, p, 1);
     gen = __atomic_load_n(&p->wgen, __ATOMIC_SEQ_CST);
     dgen = __atomic_load_n(&c->wgen, __ATOMIC_SEQ_CST);
     t0 = lkl_mw_now();
@@ -721,7 +741,7 @@ file_sync_part(struct file_ctx *c, u32 part, u64 cover)
         }
         LKL_FT_END("blk.host_fsync", ft0);
     } while (error == DEV_B_EINTR || error == DEV_B_ERESTART);
-    blkc_part_busy(p, -1);
+    blkc_part_busy(&c->gate, p, -1);
     blkc_end(&tk);
     t1 = lkl_mw_now();
     lat_us = (t1 - t0) / 1000u;
@@ -796,56 +816,56 @@ file_slot_pin(struct file_ctx *c, u32 part, u64 block, int *hit)
 {
     struct blkc_slot *s;
 
-    lkl_host_hlock_lock(blkc.lock);
+    lkl_host_hlock_lock(c->cache.lock);
     for (;;) {
-        s = blkc_find(c, part, block);
+        s = blkc_find(&c->cache, part, block);
         if (s != NULL && (s->loading || s->pinned)) {
-            blkc_wait(&s->seq, &s->waiters);
+            blkc_wait(&c->cache, &s->seq, &s->waiters);
             continue;
         }
         if (s != NULL) {
-            blkc_lru_front(s);
+            blkc_lru_front(&c->cache, s);
             *hit = 1;
             break;
         }
-        s = blkc_claim(c, part, block);
+        s = blkc_claim(&c->cache, part, block);
         if (s != NULL) {
             s->loading = 1;
             *hit = 0;
             break;
         }
-        blkc_wait(&blkc.free_seq, &blkc.free_waiters);
+        blkc_wait(&c->cache, &c->cache.free_seq, &c->cache.free_waiters);
     }
     s->pinned = 1;
-    lkl_host_hlock_unlock(blkc.lock);
+    lkl_host_hlock_unlock(c->cache.lock);
     return s;
 }
 
 /* The block is assembled: reads may copy the bytes this write does not touch. */
 static void
-file_slot_ready(struct blkc_slot *s)
+file_slot_ready(struct file_ctx *c, struct blkc_slot *s)
 {
     if (!s->loading)
         return;
-    lkl_host_hlock_lock(blkc.lock);
+    lkl_host_hlock_lock(c->cache.lock);
     s->loading = 0;
-    blkc_unlock_wake(s);
+    blkc_unlock_wake(&c->cache, s);
 }
 
 /* Unpin a block: its data is now what the host file holds (`valid`), or unknown (a failed or abandoned write).  A swap disk's written blocks are the first reused: the
  * guest just put those pages out of its memory. */
 static void
-file_slot_unpin(struct blkc_slot *s, int valid)
+file_slot_unpin(struct file_ctx *c, struct blkc_slot *s, int valid)
 {
-    lkl_host_hlock_lock(blkc.lock);
+    lkl_host_hlock_lock(c->cache.lock);
     s->pinned = 0;
     s->loading = 0;
     s->hurry = 0;
     if (!valid)
-        blkc_drop(s);
-    else if (((const struct file_ctx *)s->owner)->swap)
-        blkc_lru_back(s);
-    blkc_unlock_wake(s);
+        blkc_drop(&c->cache, s);
+    else if (c->swap)
+        blkc_lru_back(&c->cache, s);
+    blkc_unlock_wake(&c->cache, s);
 }
 
 /* Take a call work area.  The scheduler never has more write callers than areas, so this does not wait; if a caller ever outnumbers the areas it waits for the one ahead
@@ -1033,11 +1053,11 @@ file_chunk_flush(struct file_ctx *c, struct file_call *call, const struct dev_bl
             if (tk != NULL && tk->granted)          /* not given back by a FUA sync before a retry */
                 blkc_write_call(tk, blocks, last && ch->calls == 0);
             else
-                blkc_write_begin(tk = &own, c->swap, r->fua || !c->swap, blocks);
-            blkc_map_begin(&map, p, ch->off);
-            blkc_part_busy(p, 1);
+                blkc_write_begin(tk = &own, &c->gate, r->fua || !c->swap, blocks);
+            blkc_map_begin(&map, &c->gate, p, ch->off);
+            blkc_part_busy(&c->gate, p, 1);
             error = file_xfer(c, &t, part, ch->len, ch->off, FX_WRITE, NULL, NULL);
-            blkc_part_busy(p, -1);
+            blkc_part_busy(&c->gate, p, -1);
             blkc_end(&map);
             if (tk == &own)
                 blkc_end(tk);
@@ -1046,7 +1066,7 @@ file_chunk_flush(struct file_ctx *c, struct file_call *call, const struct dev_bl
         /* A read that started during the call may have cached the old content of a block written past the cache: forget them only now. */
         for (u64 b = b0; b <= b1; b++)
             if ((ch->direct >> (b - b0) & 1) != 0)
-                blkc_forget(c, part, b);
+                blkc_forget(&c->cache, part, b);
         if (risky) {                       /* success or not: a failed batch has mapped and flushed its holes too */
             const int rc = file_bfs_sync(c);
 
@@ -1068,7 +1088,7 @@ file_chunk_flush(struct file_ctx *c, struct file_call *call, const struct dev_bl
         file_wlog_put(c, done, part, 0, hole, b0, b1 - b0 + 1, error);
     }
     for (u32 i = 0; i < ch->npin; i++)
-        file_slot_unpin(ch->pin[i], error == 0);
+        file_slot_unpin(c, ch->pin[i], error == 0);
     ch->off = ch->len = 0;
     ch->direct = 0;
     ch->npin = ch->niov = 0;
@@ -1077,10 +1097,10 @@ file_chunk_flush(struct file_ctx *c, struct file_call *call, const struct dev_bl
 
 /* Give up on the chunk (an error before its host call): nothing of it was written. */
 static void
-file_chunk_drop(struct file_chunk *ch)
+file_chunk_drop(struct file_ctx *c, struct file_chunk *ch)
 {
     for (u32 i = 0; i < ch->npin; i++)
-        file_slot_unpin(ch->pin[i], 0);
+        file_slot_unpin(c, ch->pin[i], 0);
     ch->off = ch->len = 0;
     ch->direct = 0;
     ch->npin = ch->niov = 0;
@@ -1140,7 +1160,7 @@ file_read_host(struct file_ctx *c, const struct dev_blk_req *r, u32 part, u64 n,
     t.buf = iov;
     t.count = file_slice(r->buf, r->count, skip, n, iov);
     t.buf_owned = 1;
-    blkc_read_begin(&k, &c->part[part], &c->gate_reads, offset, (u32)((offset + n - 1) / FILE_BLOCK_BYTES - offset / FILE_BLOCK_BYTES + 1), (int)dev_blk_urgency(r->prio));
+    blkc_read_begin(&k, &c->gate, &c->part[part], offset, (u32)((offset + n - 1) / FILE_BLOCK_BYTES - offset / FILE_BLOCK_BYTES + 1), (int)dev_blk_urgency(r->prio));
     error = file_xfer(c, &t, part, n, offset, flags, NULL, &k);
     blkc_end(&k);
     return error;
@@ -1162,52 +1182,52 @@ file_read_run(struct file_ctx *c, const struct dev_blk_req *r, u32 part, u64 lef
     u64 to = bs + FILE_BLOCK_BYTES, from, stop;
     int boosted = 0, error;
 
-    lkl_host_hlock_lock(blkc.lock);
+    lkl_host_hlock_lock(c->cache.lock);
     for (;;) {
-        s = blkc_find(c, part, blk);
+        s = blkc_find(&c->cache, part, blk);
         if (s == NULL || !s->loading)
             break;
         if (!boosted) {                 /* a read-back of this block must not wait behind other urgent reads */
             boosted = 1;
             if (s->hurry < dev_blk_urgency(r->prio))
                 s->hurry = (u8)dev_blk_urgency(r->prio);
-            lkl_host_hlock_unlock(blkc.lock);
-            blkc_boost(&c->part[part], blk, (int)dev_blk_urgency(r->prio));
-            lkl_host_hlock_lock(blkc.lock);
+            lkl_host_hlock_unlock(c->cache.lock);
+            blkc_boost(&c->gate, &c->part[part], blk, (int)dev_blk_urgency(r->prio));
+            lkl_host_hlock_lock(c->cache.lock);
             continue;
         }
-        blkc_wait(&s->seq, &s->waiters);
+        blkc_wait(&c->cache, &s->seq, &s->waiters);
     }
     if (s != NULL) {
         s->refs++;
-        blkc_lru_front(s);
-        lkl_host_hlock_unlock(blkc.lock);
+        blkc_lru_front(&c->cache, s);
+        lkl_host_hlock_unlock(c->cache.lock);
         file_stat_add(&c->stats.rd_hits, 1);
         *did = to < end ? to - offset : left;
         file_scatter(iov, file_slice(r->buf, r->count, skip, *did, iov), s->data + (offset - bs), *did);
-        blkc_unref(s);
+        blkc_unref(&c->cache, s);
         return 1;
     }
     if (offset != bs || end < to) {
-        head = blkc_claim(c, part, blk);
+        head = blkc_claim(&c->cache, part, blk);
         if (head == NULL) {
-            lkl_host_hlock_unlock(blkc.lock);
+            lkl_host_hlock_unlock(c->cache.lock);
             file_stat_add(&c->stats.rd_bypass, 1);
             *did = to < end ? to - offset : left;
             return 0;
         }
         head->loading = 1;
     }
-    for (u32 n = 1; n < BLKC_CALL_BLOCKS && to < end && tail == NULL && blkc_find(c, part, to / FILE_BLOCK_BYTES) == NULL; n++) {
+    for (u32 n = 1; n < BLKC_CALL_BLOCKS && to < end && tail == NULL && blkc_find(&c->cache, part, to / FILE_BLOCK_BYTES) == NULL; n++) {
         if (end - to < FILE_BLOCK_BYTES) {
-            tail = blkc_claim(c, part, to / FILE_BLOCK_BYTES);
+            tail = blkc_claim(&c->cache, part, to / FILE_BLOCK_BYTES);
             if (tail == NULL)
                 break;
             tail->loading = 1;
         }
         to += FILE_BLOCK_BYTES;
     }
-    lkl_host_hlock_unlock(blkc.lock);
+    lkl_host_hlock_unlock(c->cache.lock);
     *did = to < end ? to - offset : left;
     if (head == NULL && tail == NULL)
         return 0;
@@ -1228,7 +1248,7 @@ file_read_run(struct file_ctx *c, const struct dev_blk_req *r, u32 part, u64 lef
         iov[t.count].iov_base = tail->data;
         iov[t.count++].iov_len = (unsigned long)(to - stop);
     }
-    blkc_read_begin(&k, &c->part[part], &c->gate_reads, bs, (u32)((to - 1) / FILE_BLOCK_BYTES - blk + 1), (int)dev_blk_urgency(r->prio));
+    blkc_read_begin(&k, &c->gate, &c->part[part], bs, (u32)((to - 1) / FILE_BLOCK_BYTES - blk + 1), (int)dev_blk_urgency(r->prio));
     error = file_xfer(c, &t, part, to - bs, bs, flags, NULL, &k);      /* no FX_EOF_OK: a host file shorter than the geometry is an error here, never zeros */
     blkc_end(&k);
     for (u32 i = 0; i < 2; i++) {
@@ -1236,13 +1256,13 @@ file_read_run(struct file_ctx *c, const struct dev_blk_req *r, u32 part, u64 lef
 
         if (q == NULL)
             continue;
-        lkl_host_hlock_lock(blkc.lock);
+        lkl_host_hlock_lock(c->cache.lock);
         q->loading = 0;
         if (error != 0)
-            blkc_drop(q);
+            blkc_drop(&c->cache, q);
         else
             q->refs++;
-        blkc_unlock_wake(q);
+        blkc_unlock_wake(&c->cache, q);
         file_stat_add(error != 0 ? &c->stats.rd_bypass : &c->stats.rd_fills, 1);
     }
     if (error != 0)
@@ -1251,13 +1271,13 @@ file_read_run(struct file_ctx *c, const struct dev_blk_req *r, u32 part, u64 lef
         const u64 n = from - offset < *did ? from - offset : *did;
 
         file_scatter(iov, file_slice(r->buf, r->count, skip, n, iov), head->data + (offset - bs), n);
-        blkc_unref(head);
+        blkc_unref(&c->cache, head);
     }
     if (tail != NULL) {
         const u64 n = offset + *did - stop;
 
         file_scatter(iov, file_slice(r->buf, r->count, skip + (stop - offset), n, iov), tail->data, n);
-        blkc_unref(tail);
+        blkc_unref(&c->cache, tail);
     }
     return 1;
 }
@@ -1293,7 +1313,7 @@ file_read(struct file_ctx *c, struct dev_blk_req *r, u32 part, u64 length, u64 o
     if (length != 0) {
         const u64 first = offset / FILE_BLOCK_BYTES, last = (offset + length - 1) / FILE_BLOCK_BYTES;
 
-        if (last != first && last - first < BLKC_AHEAD_BLOCKS && __atomic_load_n(&gate.blocks, __ATOMIC_RELAXED) >= BLKC_BUSY_BLOCKS) {
+        if (last != first && last - first < BLKC_AHEAD_BLOCKS && __atomic_load_n(&c->gate.blocks, __ATOMIC_RELAXED) >= BLKC_BUSY_BLOCKS) {
             for (u64 end = offset + length; end != offset;) {
                 const u64 bs = (end - 1) / FILE_BLOCK_BYTES * FILE_BLOCK_BYTES, at = bs > offset ? bs : offset;
                 const int error = file_read_span(c, r, part, end - at, at, at - offset, flags);
@@ -1325,7 +1345,7 @@ file_block_read(struct file_ctx *c, const struct dev_blk_req *r, u32 part, u64 o
     t.buf_owned = 1;
     t.wext = NULL;
     t.nwext = 0;
-    blkc_read_begin(&k, &c->part[part], &c->gate_reads, off, 1, __atomic_load_n(&s->hurry, __ATOMIC_RELAXED));
+    blkc_read_begin(&k, &c->gate, &c->part[part], off, 1, __atomic_load_n(&s->hurry, __ATOMIC_RELAXED));
     error = file_xfer(c, &t, part, len, off, FX_EOF_OK, &got, &k);
     blkc_end(&k);
     if (error == 0 && got < len)
@@ -1482,8 +1502,8 @@ file_write_part(struct file_ctx *c, struct file_call *call, const struct dev_blk
                 } else {
                     error = file_block_read(c, r, part, bs, be - bs, s);
                     if (error != 0) {
-                        file_slot_unpin(s, 0);
-                        file_chunk_drop(&ch);
+                        file_slot_unpin(c, s, 0);
+                        file_chunk_drop(c, &ch);
                         return error;
                     }
                     file_stat_add(&c->stats.rmw_reads, 1);
@@ -1496,7 +1516,7 @@ file_write_part(struct file_ctx *c, struct file_call *call, const struct dev_blk
                 if (x[i].off < be && x[i].off + x[i].len > bs)
                     file_gather(s->data + (a - bs), &x[i], a - x[i].off, b - a);
             }
-            file_slot_ready(s);
+            file_slot_ready(c, s);
             ch.pin[ch.npin++] = s;
             call->iov[ch.niov].iov_base = s->data;
             call->iov[ch.niov++].iov_len = be - bs;
@@ -1685,7 +1705,7 @@ file_probe(struct file_ctx *c, u32 part, u64 off, u32 n)
     }
     struct blkc_ticket k;
 
-    blkc_read_begin(&k, NULL, &c->gate_reads, blk, 1, 0);
+    blkc_read_begin(&k, &c->gate, NULL, blk, 1, 0);
     retry = file_probe_read(c, part, blk);
     for (u32 i = 0; i < 2 * FILE_PROBE_NB; i++) {
         const int d = step[i];
@@ -2028,7 +2048,7 @@ file_read_cached(void *ctx, u64 off, u64 len)
 
     if (off >= c->capacity || len > c->capacity - off)
         return 0;
-    lkl_host_hlock_lock(blkc.lock);
+    lkl_host_hlock_lock(c->cache.lock);
     while (len != 0 && cached) {
         u64 poff, left;
         const u32 part = file_locate(c, off, &poff, &left);
@@ -2036,14 +2056,14 @@ file_read_cached(void *ctx, u64 off, u64 len)
         if (left > len)
             left = len;
         for (u64 b = poff / FILE_BLOCK_BYTES; b <= (poff + left - 1) / FILE_BLOCK_BYTES && cached; b++) {
-            const struct blkc_slot *s = blkc_find(c, part, b);
+            const struct blkc_slot *s = blkc_find(&c->cache, part, b);
 
             cached = s != NULL && !s->loading;
         }
         off += left;
         len -= left;
     }
-    lkl_host_hlock_unlock(blkc.lock);
+    lkl_host_hlock_unlock(c->cache.lock);
     return cached;
 }
 
@@ -2051,17 +2071,17 @@ file_read_cached(void *ctx, u64 off, u64 len)
 static int
 file_write_try(void *ctx, struct dev_blk_wtoken *t, int urgent)
 {
-    const struct file_ctx *c = ctx;
+    struct file_ctx *c = ctx;
 
-    return blkc_write_try((struct blkc_ticket *)(void *)t, c->swap, urgent, BLKC_WRITE_CALL_BLOCKS);
+    return blkc_write_try((struct blkc_ticket *)(void *)t, &c->gate, urgent, BLKC_WRITE_CALL_BLOCKS);
 }
 
 static void
 file_write_wait(void *ctx, struct dev_blk_wtoken *t, int urgent)
 {
-    const struct file_ctx *c = ctx;
+    struct file_ctx *c = ctx;
 
-    blkc_write_begin((struct blkc_ticket *)(void *)t, c->swap, urgent, BLKC_WRITE_CALL_BLOCKS);
+    blkc_write_begin((struct blkc_ticket *)(void *)t, &c->gate, urgent, BLKC_WRITE_CALL_BLOCKS);
 }
 
 static void
@@ -2098,12 +2118,11 @@ file_release(void *ctx)
             (void)DK(fdrop)(c->part[i].fp, dev_curthread());
             DEV_ATOMIC_ADD(&file_fds.unref, 1);
         }
-    if (c->shared) {
-        blkc_put(c);
-        if (gate.users == 1)
-            file_bfs_map_limit(0);
-        blkc_gate_put();
-    }
+    if (c->counted)
+        blkc_disk_put();
+    if (c->gate.lock != NULL)
+        lkl_host_hlock_free(c->gate.lock);
+    blkc_cache_fini(&c->cache);
     for (u32 i = 0; i < c->nparts; i++) {
         dev_free(c->part[i].alloc);
         if (c->part[i].smx != NULL)
@@ -2273,25 +2292,18 @@ lkl_dev_blk_add_file(void *boot_td, const struct lkl_boot_disk *disk, lkl_u32 nq
         }
         first += count;
     }
-    if (blkc_gate_get() != 0) {
-        file_release(c);
-        return LKL_ENOMEM;
-    }
     {
         unsigned long cache_bytes = BLKC_BYTES;
 
 #if LKL_CORE_TEST
         cache_bytes = lkl_core_user_option("blk_cache_mib", BLKC_BYTES >> 20) << 20;
 #endif
-        if (blkc_get(cache_bytes) != 0) {
-            blkc_gate_put();
+        if (blkc_cache_init(&c->cache, cache_bytes) != 0 || blkc_gate_init(&c->gate) != 0 || blkc_disk_get() != 0) {
             file_release(c);
             return LKL_ENOMEM;
         }
     }
-    c->shared = 1;
-    if (gate.users == 1)
-        file_bfs_map_limit(1);
+    c->counted = 1;
     if (!c->read_only) {
         c->lock = lkl_host_hlock_alloc();
         if (c->lock == NULL) {

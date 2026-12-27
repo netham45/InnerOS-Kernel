@@ -3858,6 +3858,8 @@ int main(void)
     t_fx_stuck_reads_age();
     t_fx_no_wired_levels();
     t_fx_disk_read_reserve();
+    t_fx_disks_apart();
+    t_fx_map_list_full();
     t_fx_write_class_reserve();
     t_fx_read_ahead_once();
     t_fx_busy_reads_backwards();

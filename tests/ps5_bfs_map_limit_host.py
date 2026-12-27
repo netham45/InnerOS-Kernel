@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """ps5.data.bfs_map_limit (BFS's bound on files holding block maps, raised from 128 to 256 by core/dev/dev_blk_file.c) resolves in every corpus image, reads 128 there,
 and the raise costs at most 16 MiB of console memory: each listed file holds at most two maps (types 1 and 2), and every call that stores one allocates 64 KiB.
+The word before it is the number of listed files (lkl_target_bfs_map_list): the store function increments it.
 
 The store function allocates `type == 2 ? length >> 12 : length * 4` bytes; every caller passes length 256 MiB with type 2 or 16 KiB with type 1.  A missing image is a
 failure."""
@@ -44,6 +45,11 @@ def main():
         # shr $0xc,%r15 next to cmp $0x2 and cmovne: length >> 12 for type 2, else length * 4
         body = data[store:store + 0x80]
         assert b'\x49\xc1\xef\x0c' in body and b'\x0f\x45\xf8' in body, (image['name'], 'size computation changed')
+        # incl disp32(%rip): the count of listed files, the word before the limit
+        body = data[store:store + 0x400]
+        counts = [store + i + 6 + struct.unpack_from('<i', body, i + 2)[0] for i in range(len(body) - 6) if body[i:i + 2] == b'\xff\x05']
+        assert counts == [int(rec['value'], 16) - 4], (image['name'], 'the count of listed files moved', [hex(c) for c in counts])
+        assert 0 <= struct.unpack_from('<i', data, counts[0])[0] <= limit, (image['name'], 'count out of range')
         callers = 0
         text_end = int(image['text_end'], 16)
         at = data.find(b'\xe8')
