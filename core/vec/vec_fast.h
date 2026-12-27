@@ -100,10 +100,10 @@ struct lkl_vec_fastfutex_stats {
     lkl_u64 acct;               /* uncharged native user time */
     lkl_u64 args;               /* unaligned / out-of-range address: the ordinary entry answers the error */
     lkl_u64 attempts;           /* wake calls that reached the table (right op, table on) */
-    lkl_u64 wait_attempts;      /* private FUTEX_WAIT / WAIT_BITSET without timeout that reached the table */
-    lkl_u64 wait_hits;          /* ... answered -EAGAIN (the word differed) without the lease */
+    lkl_u64 wait_attempts;      /* FUTEX_WAIT / WAIT_BITSET that reached the table */
+    lkl_u64 wait_hits;          /* ... answered -EAGAIN (the word differed, or changed during the bounded spin) without the lease */
     lkl_u64 wait_equal;         /* ... the word equalled the expected value: the caller sleeps, the ordinary entry queues it */
-    lkl_u64 wait_fault;         /* ... the word could not be read: the ordinary entry answers */
+    lkl_u64 wait_fault;         /* ... the word or the timeout could not be read, or the timeout is invalid: the ordinary entry answers */
     lkl_u64 wait_refused;       /* ... any gate refusal (policy, accounting, address, kick, signal, DEAD) */
     lkl_u64 yield_attempts;     /* sched_yield calls that reached the table */
     lkl_u64 yield_hits;         /* ... answered 0 without the lease (nothing else runnable on the runqueue) */

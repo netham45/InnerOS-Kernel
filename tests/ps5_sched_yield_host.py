@@ -24,6 +24,8 @@ MUTANTS = [
     ('core/target/ps5/ps5_pri.c', '((runq_bit(pri) << 1) - 1u)) == 0)', '(runq_bit(pri) - 1u)) == 0)', 'an equal thread is left queued'),
     ('core/target/ps5/ps5_pri.c', '    if ((summary & ((1ull << (pri >> ps5_fw(PS5_FW_PS5_CONST_RUNQ_BITS_SHIFT))) - 1u)) == 0 && ', '    if (', 'a better thread in a lower word is left queued'),
     ('core/target/ps5/ps5_pri.c', ' && (runq_word(blk, pri) & ((runq_bit(pri) << 1) - 1u)) == 0)\n        return;', ' && 0)\n        return;', 'a worse thread in the same word costs a switch'),
+    ('core/target/ps5/ps5_pri.c', '- (1ull << (LKL_PRI_CEILING >> shift));', '- 1ull;', 'a kernel thread in line ends the spin on a guest lock'),
+    ('core/target/ps5/ps5_pri.c', '        return guest_queued();', '        return 0;', 'nobody is ever in line'),
 ]
 
 

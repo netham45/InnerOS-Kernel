@@ -653,6 +653,15 @@ guest_yield(void *td)
     PRI_ADD(ucs.gyield, 1);
     kern_yield_fn(PS5_PRI_UNCHANGED);                       /* mi_switch(SW_VOL): to the tail of its priority */
 }
+/* LKL_PRI_ROLE_QUEUED: is a thread that may hold a guest lock (from a token holder's 680 to the end of the realtime band) in line for this CPU?  A hint, a few loads. */
+static int
+guest_queued(void)
+{
+    const unsigned shift = ps5_fw(PS5_FW_PS5_CONST_RUNQ_BITS_SHIFT);
+    const unsigned long long words = (1ull << (ps5_fw(PS5_FW_PS5_CONST_PRI_BAND_BASE) >> shift)) - (1ull << (LKL_PRI_CEILING >> shift));
+
+    return runq_base != NULL && (PS5_RQ_LOAD64(runq_base + (unsigned long)pri_curcpu() * ps5_fw(PS5_FW_PS5_SIZE_RUNQ_CPU_STRIDE)) & words) != 0;
+}
 #include "ps5_rqprobe.inc"                      /* lkl_host_td_sched_read / lkl_host_rq_cpu_read for the stranded-endpoint watch (installed by ps5_pri_bind) */
 #endif
 
@@ -844,6 +853,11 @@ pri_hook(void *td, int role)
         guest_yield(td);
         return 0;
     }
+    if (role == LKL_PRI_ROLE_QUEUED)
+        return guest_queued();
+#else
+    if (role == LKL_PRI_ROLE_QUEUED)
+        return 0;
 #endif
 #if LKL_PRI_KTHREAD != 0
     if (role == LKL_PRI_ROLE_KTHREAD) {
@@ -1064,7 +1078,7 @@ pri_hook(void *td, int role)
     struct ps5_pri p;
     const unsigned r = role == LKL_PRI_ROLE_ENTRY;
 
-    if (role == LKL_PRI_ROLE_YIELD)             /* the elevate experiment leaves the guest's yield alone (the role below is the kthreads') */
+    if (role == LKL_PRI_ROLE_YIELD || role == LKL_PRI_ROLE_QUEUED)      /* the elevate experiment leaves the guest's yield alone (the role below is the kthreads') */
         return 0;
     if (role == LKL_PRI_ROLE_LEAVE) {
         ki->thread_lock_flags_(td, 0, "lkl", 0);

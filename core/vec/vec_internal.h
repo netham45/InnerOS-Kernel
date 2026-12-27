@@ -96,6 +96,8 @@ static inline void vec_pf_entry(struct lkl_ktask *kt, const void *tf, uint32_t k
 /* Only for curthread or a td already pinned against native exit. Verify
  * the host TID in the registry before dereferencing recycled emuldata. */
 struct lkl_ktask *vec_ktask_of(void *td) VEC_HIDDEN;
+/* Is Linux thread `tid` of the process of `kt` on a host CPU: 1, 0 (asleep or in line for one), or -1 = not known.  A hint, takes no lock. */
+int vec_tid_running(const struct lkl_ktask *kt, u32 tid) VEC_HIDDEN;
 
 /* The thread executing this code: pcpu->pc_curthread via %gs. */
 #ifdef LKL_VEC_TEST

@@ -410,6 +410,7 @@ static struct kt_slot {
     struct lkl_ktask *kt;
     u32 tid;
     u32 wrec;                                           /* 1 + the index of the thread's wait record (vec_wrec.h), 0 = none: lets unregister free it without dereferencing the ktask */
+    u64 id;                                             /* its entry in tid_table (tid_id), 0 = none: likewise */
 #if defined(LKL_PF) && LKL_PF
     /* Only the owning native thread touches these while the endpoint is live. */
     struct vec_pf_call *pf_call;
@@ -420,6 +421,32 @@ static struct kt_slot {
     u32 pf_uticks;
 #endif
 } kt_table[KT_SLOTS];                                   /* pointer and published TID, read atomically */
+
+/* The host thread of a Linux thread, by its tid (vec_tid_running).  One entry per hash value: a later thread takes the place of an earlier one, which is then not known. */
+#define TID_SLOTS 4096u
+static struct tid_slot {
+    u64 id;                                             /* tgid << 32 | tid, 0 = none */
+    void *td;
+} tid_table[TID_SLOTS];
+
+static u64
+tid_id(const struct lkl_ktask *kt, u32 tid)
+{
+    return (u64)(u32)kt->linux_tgid << 32 | tid;
+}
+
+/* The state is read without a lock on the thread: FreeBSD never unmaps a struct thread (its zone is UMA_ZONE_NOFREE, which its own adaptive mutexes rely on), so a thread that has just
+ * exited costs a wrong answer at worst. */
+int
+vec_tid_running(const struct lkl_ktask *kt, u32 tid)
+{
+    const struct tid_slot *s = &tid_table[tid % TID_SLOTS];
+    void *td;
+
+    if (__atomic_load_n(&s->id, __ATOMIC_ACQUIRE) != tid_id(kt, tid) || (td = __atomic_load_n(&s->td, __ATOMIC_RELAXED)) == NULL)
+        return -1;
+    return __atomic_load_n(&FLD32(td, VK->thread_td_state), __ATOMIC_RELAXED) == (u32)LKL_TARGET_TDS_RUNNING;
+}
 
 static unsigned
 kt_hash(const struct lkl_ktask *kt)
@@ -474,6 +501,14 @@ lkl_vec_ktask_set_native(struct lkl_ktask *kt, void *td, void *proc)
     kt->native.tid = FLD32(td, VK->thread_td_tid);
     kt->native.pid = (s32)FLD32(proc, VK->proc_p_pid);
     kt->native.cookie = kt;
+    if (slot != NULL && kt->linux_tid > 0) {
+        struct tid_slot *s = &tid_table[(u32)kt->linux_tid % TID_SLOTS];
+
+        slot->id = tid_id(kt, (u32)kt->linux_tid);
+        __atomic_store_n(&s->id, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&s->td, td, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->id, slot->id, __ATOMIC_RELEASE);
+    }
     if (slot != NULL) {
 #if defined(LKL_PF) && LKL_PF
         slot->pf_call = NULL;
@@ -490,6 +525,12 @@ lkl_vec_ktask_unregister(struct lkl_ktask *kt)
 {
     struct kt_slot *slot = kt == NULL ? NULL : kt_find(kt);
 
+    if (slot != NULL && slot->id != 0) {
+        u64 id = slot->id;
+
+        (void)__atomic_compare_exchange_n(&tid_table[(u32)id % TID_SLOTS].id, &id, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        slot->id = 0;
+    }
     if (slot != NULL && slot->wrec != 0) {
         wrec_release(&wrec_tab, slot->wrec - 1u, (u64)(unsigned long)kt);       /* the thread's wait record is free for the next one */
         slot->wrec = 0;

@@ -443,6 +443,74 @@ futex_frame(void *arg)
 #define PF_FAST_FUTEX(outcome) do { } while (0)
 #endif
 
+/*
+ * The bounded spin of a thread that is about to sleep on a lock word.  Most guest locks are held for about a microsecond, a host sleep and its wake cost hundreds: the caller polls the word first.
+ * It holds no CPU token and runs at the thread's own priority, so the holder can always take a token and be put on a CPU.  The spin ends
+ *   - at once when the holder is known (the PI word names it, and so does a glibc mutex, whose owner is the third word) and is not on a CPU;
+ *   - after SPIN_UNKNOWN polls when the holder is not known and guest threads wait for this CPU: one of them may be the holder;
+ *   - at a kick, a signal or a kill;
+ *   - after SPIN_NS.  A word that outlasts the spin is a long wait (an event, a condition variable): the next 1, 3, 7 ... 63 waits on it sleep at once, until a spin succeeds again.
+ * Returns 1 when the word changed (PI: when the lock is free), 0 when the caller has to sleep.
+ */
+#define SPIN_NS      20000ull
+#define SPIN_PAUSES  8u
+#define SPIN_UNKNOWN 4u                 /* more than one: a glibc mutex names no owner for some instructions after it is taken and before it is released */
+#define SPIN_MISSES  6u                 /* 2^6 - 1 waits without a spin at most */
+#define SPIN_WORDS   1024u
+#define FUTEX_WAITERS_BIT 0x80000000u
+#define FUTEX_TID_BITS    0x3fffffffu
+static struct { u8 misses, skip; } spin_words[SPIN_WORDS];     /* by lock word; a hint, two words may share one */
+
+static int
+fast_futex_spin(void *td, struct lkl_ktask *kt, unsigned long uaddr, u32 expect, int pi)
+{
+    struct { u32 word, count, owner; } m = { 0, 0, 0 };                                       /* the start of a glibc pthread_mutex_t */
+    const unsigned long len = !pi && (uaddr & 4095u) <= 4096u - sizeof(m) ? sizeof(m) : sizeof(m.word);
+    const u32 slot = (u32)((((u64)uaddr ^ ((u64)(u32)kt->linux_tgid << 40)) * 0x9E3779B97F4A7C15ull) >> 54);
+    u8 *misses = &spin_words[slot].misses, *skip = &spin_words[slot].skip;
+    unsigned i, unknown = 0;
+    u8 n = __atomic_load_n(skip, __ATOMIC_RELAXED);
+    u64 start;
+
+    if (n != 0) {
+        __atomic_store_n(skip, (u8)(n - 1u), __ATOMIC_RELAXED);
+        return 0;
+    }
+    start = lkl_core_host_ops.time();
+    for (;;) {
+        int running;
+
+        if (VI->copyin((const void *)uaddr, &m, len) != 0 || !fast_quiet(td, kt))
+            return 0;
+        if (pi ? (m.word & FUTEX_TID_BITS) == 0 : m.word != expect) {
+            if (__atomic_load_n(misses, __ATOMIC_RELAXED) != 0)
+                __atomic_store_n(misses, 0, __ATOMIC_RELAXED);
+            return 1;
+        }
+        if (pi) {
+            if (m.word & FUTEX_WAITERS_BIT)         /* Linux hands the lock to the first of its sleepers: the word is never free */
+                return 0;
+            m.owner = m.word & FUTEX_TID_BITS;
+        }
+        running = m.owner != 0 ? vec_tid_running(kt, m.owner) : -1;
+        if (running == 0)
+            return 0;
+        if (running > 0)
+            unknown = 0;
+        else if (++unknown >= SPIN_UNKNOWN && lkl_host_pri_hook != NULL && lkl_host_pri_hook(td, LKL_PRI_ROLE_QUEUED))
+            return 0;
+        if (lkl_core_host_ops.time() - start >= SPIN_NS)
+            break;
+        for (i = 0; i < SPIN_PAUSES; i++)
+            __builtin_ia32_pause();
+    }
+    n = __atomic_load_n(misses, __ATOMIC_RELAXED);
+    if (n < SPIN_MISSES)
+        __atomic_store_n(misses, ++n, __ATOMIC_RELAXED);
+    __atomic_store_n(skip, (u8)((1u << n) - 1u), __ATOMIC_RELAXED);
+    return 0;
+}
+
 static int fast_futex_wait(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32);
 /*
  * futex(uaddr, op, val, ...) with op exactly FUTEX_WAKE_PRIVATE (0x81) or FUTEX_WAKE_BITSET_PRIVATE (0x8a, val3 != 0; the ordinary entry answers -EINVAL for 0): when the futex's hash
@@ -463,8 +531,13 @@ fast_futex(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32)
         return VF_NORMAL;
     if (kt == NULL || kt->handle == NULL || (!ia32 && (regs->orig_rax >> 32 || kt->ia32_process)))
         return VF_NORMAL;
-    if ((op == 0x80 || (op == 0x89 && bitset != 0)) && (ia32 ? (u32)regs->rsi : regs->r10) == 0)      /* a private wait without a timeout pointer */
+    if ((op & ~0x80ull) == 0 || ((op & ~0x80ull) == 9 && bitset != 0))      /* FUTEX_WAIT, FUTEX_WAIT_BITSET, private or shared */
         return fast_futex_wait(td, kt, regs, ia32);
+    if ((op & ~0x80ull) == 6 || (op & ~0x80ull) == 13) {    /* FUTEX_LOCK_PI, FUTEX_LOCK_PI2: Linux takes the lock, without a sleep when it is free by then */
+        if (fast_quiet(td, kt))
+            (void)fast_futex_spin(td, kt, ia32 ? (unsigned long)(u32)regs->rbx : (unsigned long)regs->rdi, 0, 1);
+        return VF_NORMAL;
+    }
     if (!(op == 0x81 || (op == 0x8a && bitset != 0)))
         return VF_NORMAL;
     FFXS(attempts);
@@ -526,11 +599,30 @@ fast_futex(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32)
 }
 #undef PF_FAST_FUTEX
 
+/* The timeout of a wait, checked as Linux checks it before it looks at the word.  0: Linux answers.  *brief: a relative timeout shorter than the spin. */
+static int
+futex_timeout_ok(unsigned long uptr, int ia32, int relative, int *brief)
+{
+    long long ts[2];
+    s32 ts32[2];
+
+    if (ia32) {
+        if (VI->copyin((const void *)uptr, ts32, sizeof(ts32)) != 0)
+            return 0;
+        ts[0] = ts32[0];
+        ts[1] = ts32[1];
+    } else if (VI->copyin((const void *)uptr, ts, sizeof(ts)) != 0) {
+        return 0;
+    }
+    *brief = relative && ts[0] == 0 && (u64)ts[1] < SPIN_NS;
+    return ts[0] >= 0 && (u64)ts[1] < 1000000000ull;
+}
+
 /*
- * futex(uaddr, op, val, NULL, ...) with op exactly FUTEX_WAIT_PRIVATE (0x80) or FUTEX_WAIT_BITSET_PRIVATE (0x89, val3 != 0) and no timeout: when the aligned word differs from val the answer is -EAGAIN
- * (what futex_wait_setup() returns after queueing and reading the word), given without the lease, the queue or a sleep.  The word is read with the task's own copyin; equal, a fault, a timeout
- * pointer (the ordinary entry validates it first), another op, an unaligned or out-of-range address and every gate refusal are the ordinary entry's.  A wake that follows the change finds no
- * waiter and the caller has been told the word changed, so no wakeup is lost (docs/PS5_FUTEX_WAKE_FAST.md).
+ * futex(uaddr, op, val, timeout, ...) with op FUTEX_WAIT or FUTEX_WAIT_BITSET (val3 != 0), private or shared: when the aligned word differs from val, now or during the bounded spin
+ * (fast_futex_spin), the answer is -EAGAIN (what futex_wait_setup() returns after queueing and reading the word), given without the lease, the queue or a sleep.  The word is read with the
+ * task's own copyin; a word that stays equal, a fault, a bad timeout, another op, an unaligned or out-of-range address and every gate refusal are the ordinary entry's.  A wake that follows the
+ * change finds no waiter and the caller has been told the word changed, so no wakeup is lost (docs/PS5_FUTEX_WAKE_FAST.md).
  */
 static int
 fast_futex_wait(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int ia32)
@@ -538,8 +630,10 @@ fast_futex_wait(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int i
     struct lkl_host_entry e;
     struct futex_ctx c;
     u32 word, *inflight;
-    int r;
+    int r, brief = 0;
     const u32 expect = (u32)regs->rdx;
+    const unsigned long timeout = ia32 ? (unsigned long)(u32)regs->rsi : (unsigned long)regs->r10;
+    const int relative = ((ia32 ? (u32)regs->rcx : (u32)regs->rsi) & 0x7fu) == 0;     /* FUTEX_WAIT; the time of FUTEX_WAIT_BITSET is absolute */
 
     FFXS(wait_attempts);
     inflight = fast_enter(td);
@@ -568,11 +662,12 @@ fast_futex_wait(void *td, struct lkl_ktask *kt, struct lkl_vec_regs *regs, int i
         FFXS(wait_refused);
         return VF_NORMAL;
     }
-    if (VI->copyin((const void *)c.uaddr, &word, sizeof(word)) != 0) {     /* unmapped or unreadable: the ordinary entry answers -EFAULT (or maps the page) */
+    if ((timeout != 0 && !futex_timeout_ok(timeout, ia32, relative, &brief)) ||
+        VI->copyin((const void *)c.uaddr, &word, sizeof(word)) != 0) {     /* unmapped or unreadable: the ordinary entry answers -EFAULT (or maps the page) */
         FFXS(wait_fault);
         return VF_NORMAL;
     }
-    if (word == expect) {                       /* the caller will sleep: the ordinary entry queues it */
+    if (word == expect && (brief || !fast_futex_spin(td, kt, c.uaddr, expect, 0))) {     /* the caller will sleep: the ordinary entry queues it */
         FFXS(wait_equal);
         return VF_NORMAL;
     }

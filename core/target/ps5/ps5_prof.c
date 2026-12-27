@@ -1082,8 +1082,8 @@ static void dump_idle(void)
                LU(hist_pct_us(id.hist[1], id.count[1], 99)), LU(id.barges));
 }
 
-/* The private futex tables (LKL_BOOT_F_FASTFUTEX), cumulative since BOOT.  fastfx: the wake table, hits = answered "0 woken" without the lease, the refusals by class.  fastfx wait: private FUTEX_WAIT
- * without timeout whose word differs = -EAGAIN without the lease (hits); equal = the caller sleeps (ordinary entry); fault / refused = anything else. */
+/* The private futex tables (LKL_BOOT_F_FASTFUTEX), cumulative since BOOT.  fastfx: the wake table, hits = answered "0 woken" without the lease, the refusals by class.  fastfx wait: FUTEX_WAIT
+ * whose word differs, or changes during the bounded spin = -EAGAIN without the lease (hits); equal = the caller sleeps (ordinary entry); fault / refused = anything else. */
 static void dump_fastfutex(void)
 {
     struct lkl_vec_fastfutex_stats f;

@@ -1918,6 +1918,7 @@ static const struct lkl_vec_ops g_vfork_ops = { hook_vfork, NULL, NULL, NULL, NU
 
 
 struct lkl_ktask *vec_ktask_of(void *td);                /* vec_dispatch.c (hidden visibility, same test binary) */
+int vec_tid_running(const struct lkl_ktask *kt, lkl_u32 tid);
 /* td_emuldata is not proof of an endpoint (struct thread is recycled without clearing it): garbage, unregistered, or a ktask of
  * another thread must be rejected without ever being dereferenced (0x10 would fault). */
 /* the endpoint registry holds thousands of tasks (a guest with 4000 threads): every one registers, is found by its td, and unregisters */
@@ -1981,6 +1982,39 @@ static void t_ktask_probes(void)
     for (unsigned i = 0; i < 129; i++)
         lkl_vec_ktask_unregister(keys[i]);
     reset_world();
+}
+
+/* Is a Linux thread on a host CPU: by its tid, within the caller's process only; a thread that is gone or was displaced by one of the same hash is not known */
+static void t_tid_running(void)
+{
+    static struct lkl_ktask a, b, c;
+    static struct thread ta, tb, tc;
+    struct { struct lkl_ktask *kt; struct thread *td; int tgid, tid; } t[] = { { &a, &ta, 500, 501 }, { &b, &tb, 500, 502 }, { &c, &tc, 600, 501 + 4096 } };
+
+    for (unsigned i = 0; i < 3; i++) {
+        t[i].kt->linux_tgid = t[i].tgid; t[i].kt->linux_tid = t[i].tid;
+        t[i].td->td_tid = 90000 + i; t[i].td->td_state = 4;
+        CHECK_EQ(lkl_vec_ktask_register(t[i].kt), 0);
+        if (i < 2)
+            lkl_vec_ktask_set_native(t[i].kt, t[i].td, &g_proc);
+    }
+    CHECK_EQ(vec_tid_running(&a, 502), 1);
+    tb.td_state = 3;                                        /* in line for a CPU */
+    CHECK_EQ(vec_tid_running(&a, 502), 0);
+    tb.td_state = 1;                                        /* asleep */
+    CHECK_EQ(vec_tid_running(&a, 502), 0);
+    CHECK_EQ(vec_tid_running(&a, 503), -1);
+    CHECK_EQ(vec_tid_running(&c, 502), -1);                 /* a thread of another process */
+    CHECK_EQ(vec_tid_running(&b, 501), 1);
+    lkl_vec_ktask_set_native(&c, &tc, &g_proc);             /* takes the place of 501 */
+    CHECK_EQ(vec_tid_running(&b, 501), -1);
+    CHECK_EQ(vec_tid_running(&c, 501 + 4096), 1);
+    lkl_vec_ktask_unregister(&a);                           /* not its place any more: the later thread keeps it */
+    CHECK_EQ(vec_tid_running(&c, 501 + 4096), 1);
+    lkl_vec_ktask_unregister(&c);
+    CHECK_EQ(vec_tid_running(&c, 501 + 4096), -1);
+    lkl_vec_ktask_unregister(&b);
+    CHECK_EQ(vec_tid_running(&a, 502), -1);
 }
 
 static void t_stale_emuldata(void)
@@ -2472,7 +2506,7 @@ int main(void)
     t_vfork();
     t_ktask_capacity();
     t_ktask_probes();
-    t_stale_emuldata();
+    t_tid_running(); t_stale_emuldata();
     t_sleep_and_kill();
     t_orphan_support();
     t_rt_map_and_read0();

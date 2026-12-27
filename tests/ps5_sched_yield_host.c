@@ -107,6 +107,19 @@ int main(void)
         CHECK_EQ(spin(ia32, 0, getpid_nr, 740, 3 * CPU_SLICE_CALLS), CPU_SLICE_CALLS);
         CHECK_EQ(cpu_kern_yields(), 0);
     }
+    /* what a thread that spins on a guest lock asks: is a thread that may hold it (a token holder's 680 to the last guest priority) in line for this CPU? */
+    {
+        static const struct { unsigned pri; int answer; } line[] = { { 0, 0 }, { 680, 1 }, { 700, 1 }, { 740, 1 }, { 767, 1 }, { 768, 0 }, { 900, 0 }, { 68, 0 } };
+        unsigned i;
+
+        for (i = 0; i < sizeof(line) / sizeof(line[0]); i++) {
+            cpu_reset();
+            if (line[i].pri)
+                cpu_queue(line[i].pri);
+            CHECK_EQ(lkl_host_pri_hook(&g_td, LKL_PRI_ROLE_QUEUED), line[i].answer);
+            CHECK_EQ(cpu_kern_yields(), 0);
+        }
+    }
     if (g_failed) {
         printf("ps5_sched_yield_host: %d checks, %d failed\n", g_checks, g_failed);
         return 1;

@@ -77,6 +77,15 @@ static struct {
     int yield_calls;
     int yield_in_frame;
     uint32_t word;                  /* what the task's copyin of the futex word returns */
+    uint32_t word2;                 /* ... from the `change_at`-th read of it on (0 = it never changes) */
+    int change_at, kick_at;         /* the read at which the word changes / a kick arrives */
+    uint32_t owner;                 /* the third word of the mutex */
+    int running;                    /* vec_tid_running(owner): 1, 0, -1 */
+    int queued, queued_calls;       /* what the priority policy says to LKL_PRI_ROLE_QUEUED */
+    int stepped;                    /* the host clock advances 1 us with every look */
+    lkl_u64 stepped_ns;
+    unsigned long ts_uaddr;         /* a timeout's address, and what is there */
+    uint8_t ts[16];
     int copyins, copyin_fail, copyin_in_frame;
     unsigned long ci_uaddr;
     unsigned ci_len;
@@ -95,6 +104,8 @@ static lkl_u64 fake_tsc(void) { return tsc_now; }
 static lkl_u64 host_time_ns(void)
 {
     struct timespec ts;
+    if (W.stepped)
+        return W.stepped_ns += 1000;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (lkl_u64)ts.tv_sec * 1000000000ull + ts.tv_nsec;
 }
@@ -189,8 +200,16 @@ int lkl_external_task_fast_yield(void *task)
         W.time_due = 1;
     return W.yield_rc;
 }
+int vec_tid_running(const struct lkl_ktask *kt, uint32_t tid) { (void)kt; return tid == W.owner ? W.running : -1; }
+static int pri_hook(void *td, int role) { (void)td; CHECK(role == LKL_PRI_ROLE_QUEUED && !W.in_frame); W.queued_calls++; return W.queued; }
 static int mock_copyin(const void *u, void *k, unsigned long len)
 {
+    uint32_t m[3];
+
+    if (W.ts_uaddr != 0 && (unsigned long)(uintptr_t)u == W.ts_uaddr) {
+        memcpy(k, W.ts, len);
+        return 0;
+    }
     W.copyins++;
     W.ci_uaddr = (unsigned long)(uintptr_t)u;
     W.ci_len = (unsigned)len;
@@ -198,7 +217,12 @@ static int mock_copyin(const void *u, void *k, unsigned long len)
         W.copyin_in_frame = 1;
     if (W.copyin_fail)
         return 14;
-    memcpy(k, &W.word, len < 4 ? len : 4);
+    if (W.kick_at != 0 && W.copyins == W.kick_at)
+        __atomic_store_n(&W.kt->kick_pending, 1, __ATOMIC_SEQ_CST);
+    m[0] = W.change_at != 0 && W.copyins >= W.change_at ? W.word2 : W.word;
+    m[1] = 1;
+    m[2] = W.owner;
+    memcpy(k, m, len);
     return 0;
 }
 int vec_user_time_due(void *td, struct lkl_ktask *kt) { (void)td; (void)kt; W.due_calls++; return W.time_due; }
@@ -793,6 +817,7 @@ static void futex_world(void)
     world_reset();
     lkl_vec_fastfutex_enable();
     W.word = 1;                                 /* the futex word equals the expected value (futex_regs: val = 1) unless a test changes it */
+    W.owner = 4711;                             /* a mutex whose holder is off its CPU: the wait does not spin, unless a test changes it */
 }
 
 static struct lkl_vec_regs futex_regs(uint64_t uaddr, uint64_t op, uint64_t val3)
@@ -1078,10 +1103,10 @@ static void test_futex_wait(void)
 
     /* the word still equals the expected value: the caller sleeps, the ordinary entry queues it; the upper 32 bits of val are not part of it */
     W.word = 1;
-    wait_refused(futex_regs(0x7f0012345670ull, OP_WAIT_PRIVATE, 0), 1, 1);
+    wait_refused(futex_regs(0x7f0012345670ull, OP_WAIT_PRIVATE, 0), 1, 2);
     before = futex_regs(0x7f0012345670ull, OP_WAIT_PRIVATE, 0);
     before.rdx = 0xdead000000000001ull;
-    wait_refused(before, 1, 1);
+    wait_refused(before, 1, 2);
     lkl_vec_fastfutex_stats_get(&st);
     CHECK(st.wait_equal - st0.wait_equal == 2);
     /* the word cannot be read: the ordinary entry answers -EFAULT or maps the page */
@@ -1099,18 +1124,15 @@ static void test_futex_wait(void)
       W.wait_rc = 0; }
     lkl_vec_fastfutex_stats_get(&st);
     CHECK(st.wait_refused - st0.wait_refused == 5);
-    /* ops: WAIT_BITSET with bitset 0 is -EINVAL in Linux; a timeout pointer is validated by the ordinary entry first; CLOCK_REALTIME and shared waits are not ours */
+    /* ops: WAIT_BITSET with bitset 0 is -EINVAL in Linux; a timeout that cannot be read is the ordinary entry's; CLOCK_REALTIME waits are not ours */
     wait_refused(futex_regs(0x7f0012345670ull, OP_WAIT_BITSET_PRIVATE, 0), 0, 0);
     wait_refused(futex_regs(0x7f0012345670ull, OP_WAIT_BITSET_PRIVATE, 0x100000000ull), 0, 0);
     before = futex_regs(0x7f0012345670ull, OP_WAIT_PRIVATE, 0);
     before.r10 = 0x7f00aaaa0000ull;
-    wait_refused(before, 0, 0);
-    before = futex_regs(0x7f0012345670ull, OP_WAIT_BITSET_PRIVATE, 0xffffffffull);
-    before.r10 = 1;
-    wait_refused(before, 0, 0);
+    W.copyin_fail = 1;
+    wait_refused(before, 1, 1);
+    W.copyin_fail = 0;
     wait_refused(futex_regs(0x7f0012345670ull, 0x189, 0xffffffffull), 0, 0);       /* WAIT_BITSET|PRIVATE|CLOCK_REALTIME */
-    wait_refused(futex_regs(0x7f0012345670ull, 0x00, 0), 0, 0);                    /* shared FUTEX_WAIT */
-    wait_refused(futex_regs(0x7f0012345670ull, 0x09, 0xffffffffull), 0, 0);        /* shared WAIT_BITSET */
     wait_refused(futex_regs(0x7f0012345670ull, 0x82, 0), 0, 0);                    /* FUTEX_REQUEUE_PRIVATE */
     wait_refused(futex_regs(0x7f0012345670ull, 0x8b, 0), 0, 0);                    /* FUTEX_CMP_REQUEUE_PI|PRIVATE */
     W.kt->ia32_process = 1;
@@ -1165,10 +1187,155 @@ static void test_futex_wait(void)
     CHECK(vec_fast_try_ia32(W.td, W.kt, &r) == VF_DONE && r.rax == 0xfffffff5ull && W.wait_uaddr == 0x712340);
     before.rax = 0xfffffff5ull;
     CHECK(memcmp(&r, &before, sizeof(r)) == 0);
-    r = before; r.rax = r.orig_rax; r.rsi = 0x100100;                      /* a timeout pointer */
-    before = r; W.wait_calls = 0;
-    CHECK(vec_fast_try_ia32(W.td, W.kt, &r) == VF_NORMAL && memcmp(&r, &before, sizeof(r)) == 0 && W.wait_calls == 0);
+    r = before; r.rax = r.orig_rax; r.rsi = W.ts_uaddr = 0x100100;         /* a timeout: two 32-bit words */
+    { static const struct { int32_t t[4]; int ok; } ts32[] = { { { 5, 999999999, -1, -1 }, 1 }, { { 5, 1000000000, 0, 0 }, 0 }, { { -1, 5, 0, 0 }, 0 }, { { 5, -5, 0, 0 }, 0 } };
+      before = r;
+      for (unsigned i = 0; i < 4; i++) {
+          r = before;
+          memcpy(W.ts, ts32[i].t, 16);
+          CHECK(vec_fast_try_ia32(W.td, W.kt, &r) == (ts32[i].ok ? VF_DONE : VF_NORMAL));
+          if (!ts32[i].ok)
+              CHECK(memcmp(&r, &before, sizeof(r)) == 0);
+      } }
     world_free();
+}
+
+/* The bounded spin before the ordinary entry puts the caller to sleep: 1 us per look at the clock, so its length is a number of reads. */
+#define SPIN_READS 21                   /* 20 us: the clock is looked at once before the first read and once after each */
+static uint64_t next_word = 0x7f0100000000ull;
+static uint64_t fresh(void) { return next_word += 64; }         /* a lock no earlier wait has a history on (two of these never share an entry of the table: checked below) */
+
+static int waits(uint64_t uaddr, uint64_t op, uint64_t timeout)      /* the reads of the word that one wait makes, negative: it was answered -EAGAIN */
+{
+    struct lkl_vec_regs r = futex_regs(uaddr, op, 0xffffffffull), before;
+    int rc;
+
+    r.r10 = timeout;
+    before = r;
+    W.copyins = 0; W.queued_calls = 0;
+    rc = vec_fast_try(W.td, W.kt, &r);
+    if (rc == VF_DONE) {
+        before.rax = (uint64_t)-11;
+        CHECK(memcmp(&r, &before, sizeof(r)) == 0);
+        return -W.copyins;
+    }
+    CHECK(rc == VF_NORMAL && memcmp(&r, &before, sizeof(r)) == 0);
+    return W.copyins;
+}
+
+static void spin_world(void)
+{
+    futex_world();
+    W.stepped = 1;
+    W.running = 1;
+    W.word2 = 0;
+    lkl_host_pri_hook = pri_hook;
+}
+
+static void test_futex_spin(void)
+{
+    static const uint64_t ops[] = { OP_WAIT_PRIVATE, OP_WAIT_BITSET_PRIVATE, 0, 9 };
+    static const int64_t good[2] = { 5, 999999999 }, brief[2] = { 0, 19999 }, bad[][2] = { { 0, 1000000000 }, { 0, -1 }, { -1, 0 } };
+    uint64_t a;
+    unsigned i, k;
+
+    /* the lock is released while the caller spins: -EAGAIN at that read, private or shared */
+    spin_world();
+    for (i = 0; i < 4; i++) {
+        W.change_at = 6;
+        CHECK(waits(fresh(), ops[i], 0) == -6);
+        CHECK(W.queued_calls == 0);                             /* the holder is known to run: nobody else matters */
+    }
+    /* ... whatever else waits for the CPU */
+    W.queued = 1;
+    CHECK(waits(fresh(), OP_WAIT_PRIVATE, 0) == -6);
+    world_free();
+
+    /* it stays taken: the spin ends after 20 us, and the next waits on this word sleep at once, 1, 3, 7 ... 63 of them */
+    spin_world();
+    a = fresh();
+    for (k = 1; k <= 8; k++) {
+        const unsigned quiet = (1u << (k < 6 ? k : 6)) - 1u;
+
+        CHECK(waits(a, OP_WAIT_PRIVATE, 0) == 1 + SPIN_READS - 1);
+        for (i = 0; i < quiet; i++)
+            CHECK(waits(a, OP_WAIT_PRIVATE, 0) == 1);
+    }
+    /* one spin that succeeds and the word is an ordinary lock again */
+    W.change_at = 3;
+    CHECK(waits(a, OP_WAIT_PRIVATE, 0) == -3);
+    W.change_at = 0;
+    CHECK(waits(a, OP_WAIT_PRIVATE, 0) == SPIN_READS);
+    CHECK(waits(a, OP_WAIT_PRIVATE, 0) == 1);
+    CHECK(waits(a, OP_WAIT_PRIVATE, 0) == SPIN_READS);
+    world_free();
+
+    /* the holder is not on a CPU: no spin, and that says nothing about the lock */
+    spin_world();
+    a = fresh();
+    W.running = 0;
+    CHECK(waits(a, OP_WAIT_PRIVATE, 0) == 2 && waits(a, OP_WAIT_PRIVATE, 0) == 2);
+    W.running = 1; W.change_at = 6;
+    CHECK(waits(a, OP_WAIT_PRIVATE, 0) == -6);
+    /* the holder is not known (another kind of lock): it may be the one that waits for this CPU ... */
+    a = fresh();
+    W.running = -1; W.change_at = 0; W.queued = 1;
+    CHECK(waits(a, OP_WAIT_PRIVATE, 0) == 5 && W.queued_calls == 1);
+    CHECK(waits(a, OP_WAIT_PRIVATE, 0) == 5);
+    /* ... or nobody waits, then every holder that can run does */
+    W.queued = 0; W.change_at = 10;
+    CHECK(waits(a, OP_WAIT_PRIVATE, 0) == -10);
+    W.owner = 0;                                                /* a word at the end of a page is read alone: nothing beyond it */
+    CHECK(waits(0x7f0200000ffcull, OP_WAIT_PRIVATE, 0) == -10 && W.ci_len == 4);
+    CHECK(waits(0x7f0200000ff4ull, OP_WAIT_PRIVATE, 0) == -10 && W.ci_len == 12);
+    /* no policy (FreeBSD): the same */
+    lkl_host_pri_hook = NULL;
+    CHECK(waits(fresh(), OP_WAIT_PRIVATE, 0) == -10);
+    W.change_at = 0;
+    CHECK(waits(fresh(), OP_WAIT_PRIVATE, 0) == SPIN_READS);
+    world_free();
+
+    /* a kick ends the spin, also when the word changes at the same read */
+    spin_world(); W.kick_at = 4;
+    CHECK(waits(fresh(), OP_WAIT_PRIVATE, 0) == 4);
+    world_free();
+    spin_world(); W.kick_at = W.change_at = 4;
+    CHECK(waits(fresh(), OP_WAIT_PRIVATE, 0) == 4);
+    world_free();
+
+    /* timeouts: a valid one spins too, except one shorter than the spin; an invalid one is Linux's to refuse, before anybody reads the word */
+    spin_world();
+    W.ts_uaddr = 0x7f0300000000ull;
+    W.change_at = 6;
+    memcpy(W.ts, good, 16);
+    CHECK(waits(fresh(), OP_WAIT_PRIVATE, W.ts_uaddr) == -6);
+    CHECK(waits(fresh(), OP_WAIT_BITSET_PRIVATE, W.ts_uaddr) == -6);
+    memcpy(W.ts, brief, 16);
+    CHECK(waits(fresh(), OP_WAIT_PRIVATE, W.ts_uaddr) == 1);
+    CHECK(waits(fresh(), OP_WAIT_BITSET_PRIVATE, W.ts_uaddr) == -6);        /* an absolute time */
+    W.change_at = 1;
+    for (i = 0; i < 3; i++) {
+        memcpy(W.ts, bad[i], 16);
+        CHECK(waits(fresh(), OP_WAIT_PRIVATE, W.ts_uaddr) == 0);
+    }
+    world_free();
+
+    /* FUTEX_LOCK_PI, FUTEX_LOCK_PI2: always the ordinary entry, after a spin while the holder that the word names runs and nobody sleeps on the lock */
+    for (i = 0; i < 4; i++) {
+        static const uint64_t pi[] = { 6, 0x86, 13, 0x8d };
+
+        spin_world();
+        W.owner = W.word = 4711; W.change_at = 6;
+        CHECK(waits(fresh(), pi[i], 0) == 6 && W.wait_calls == 0 && W.ci_len == 4);
+        W.running = 0;
+        CHECK(waits(fresh(), pi[i], 0) == 1);
+        W.running = 1; W.word |= 0x80000000u;
+        CHECK(waits(fresh(), pi[i], 0) == 1);
+        W.word = 4711; __atomic_store_n(&W.kt->kick_pending, 1, __ATOMIC_SEQ_CST);
+        CHECK(waits(fresh(), pi[i], 0) == 0);
+        world_free();
+    }
+    lkl_host_pri_hook = NULL;
 }
 
 #define FFX_OK   0
@@ -1310,6 +1477,7 @@ int main(void)
     test_futex_kernel_refusals();
     test_futex_quiesce();
     test_futex_wait();
+    test_futex_spin();
     test_sched_yield();
     /* quiesce with nothing in flight returns at once, no sleep */
     world_reset(); W.pauses = 0; CHECK(lkl_vec_fast_quiesce(10000) == 0); CHECK(W.pauses == 0); world_free();
