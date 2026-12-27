@@ -911,10 +911,12 @@ cleared:
 }
 
 /*
- * Room for games' blocks is made by a few workers, two for every three CPUs, and the thread that asked sleeps.  A game loads with more threads than there are CPUs: when each
- * made room itself, its other threads' computing and all the others that made room held it up, up to 350 ms for one large buffer.  The buffers take turns, block by block.
+ * Room for games' blocks is made by workers, one for each CPU, and the thread that asked sleeps.  A game loads with more threads than there are CPUs: when each made room itself,
+ * its other threads' computing and all the others that made room held it up, up to 350 ms for one large buffer.  The buffers take turns, block by block.  So many that some may
+ * wait for something and the rest goes on; but a worker weighs as much on its CPU as all programs there together, and one that plays music came 40 ms too late: hence their nice value.
  */
 #define VGTT_CREW	8
+#define VGTT_CREW_NICE	5
 
 struct vgtt_crew {
 	struct vgtt_clock clock;
@@ -932,7 +934,20 @@ struct vgtt_crew {
 
 static unsigned int vgtt_crew_size(void)
 {
-	return clamp(num_online_cpus() * 2 / 3, 2U, (unsigned int)VGTT_CREW);
+	return clamp(num_online_cpus(), 2U, (unsigned int)VGTT_CREW);
+}
+
+static struct workqueue_struct *vgtt_crew_queue(void)
+{
+	struct workqueue_struct *wq = alloc_workqueue("virtio_gpu_room", WQ_UNBOUND, vgtt_crew_size());
+	struct workqueue_attrs *attrs = alloc_workqueue_attrs();
+
+	if (wq && attrs) {
+		attrs->nice = VGTT_CREW_NICE;
+		apply_workqueue_attrs(wq, attrs);	/* without the memory for it they keep the usual value */
+	}
+	free_workqueue_attrs(attrs);
+	return wq;
 }
 
 static void vgtt_crew_work(struct work_struct *work)
@@ -2386,7 +2401,7 @@ int virtio_gpu_gtt_init(struct virtio_gpu_device *vgdev)
 	INIT_WORK(&vgtt.proofs_work, vgtt_proofs_work);
 
 	vgtt.proofs_wq = alloc_workqueue("virtio_gpu_proofs", WQ_MEM_RECLAIM | WQ_UNBOUND, 1);
-	vgtt.room_wq = alloc_workqueue("virtio_gpu_room", WQ_UNBOUND, vgtt_crew_size());
+	vgtt.room_wq = vgtt_crew_queue();
 	if (!vgtt.proofs_wq || !vgtt.room_wq)
 		return -ENOMEM;
 	vgtt.led.total = (u64)totalram_pages() << PAGE_SHIFT;
