@@ -110,6 +110,7 @@ struct virtio_gpu_gtt {
 	enum vgtt_class cls;
 	bool cpu_view;		/* the pages are also the object's shmem pages (Venus blob) */
 	bool pended;		/* waiting for its id in LKL_PROOFS */
+	bool window;		/* an image of a Vulkan program's window (virtio_gpu_contig_window) */
 	bool refused;		/* the device answered that it did not map the pages (a create with a ticket): they need no proof */
 	struct vgtt_owner *owner;
 	struct obj_cgroup *objcg;	/* the memory cgroup charged its bytes until they are free (NULL: none) */
@@ -1016,6 +1017,8 @@ static int vgtt_alloc(u64 bytes, enum vgtt_class cls, enum vgtt_screen screen, s
 void virtio_gpu_gtt_free(struct virtio_gpu_gtt *g)
 {
 	vgtt_free_blocks(g);
+	if (g->window)
+		virtio_gpu_contig_window(false);
 	vgtt_uncharge(0, g->npieces);
 	if (g->owner)
 		vgtt_owner_put(g->owner, g->bytes >> PAGE_SHIFT);
@@ -1399,13 +1402,18 @@ static bool vgtt_display(struct virtio_gpu_device *vgdev, u32 *w, u32 *h)
 	return *w && *h;
 }
 
-/* A Vulkan image a program shares with the compositor, in the display's tiles and size, which the host rounds to whole 2 MiB: a fullscreen window's. */
+/* An image of a Vulkan program's window: the program shares it with the compositor.  Whole 2 MiB or more: cursors and the like are not meant. */
+static bool vgtt_window_blob(const struct virtio_gpu_object_params *p)
+{
+	return p->blob_id && (p->blob_flags & VIRTGPU_BLOB_FLAG_USE_SHAREABLE) && p->size >= SZ_2M;
+}
+
+/* Such an image in the display's tiles and size, which the host rounds to whole 2 MiB: a fullscreen window's. */
 static enum vgtt_screen vgtt_screen_blob(struct virtio_gpu_device *vgdev, const struct virtio_gpu_object_params *p)
 {
 	u32 w, h;
 
-	return p->blob_id && (p->blob_flags & VIRTGPU_BLOB_FLAG_USE_SHAREABLE) && vgtt_display(vgdev, &w, &h) && p->size == vgtt_screen_bytes(w, h) ?
-		VGTT_SCREEN_PROGRAM : VGTT_SCREEN_NONE;
+	return vgtt_window_blob(p) && vgtt_display(vgdev, &w, &h) && p->size == vgtt_screen_bytes(w, h) ? VGTT_SCREEN_GAME : VGTT_SCREEN_NONE;
 }
 
 /*
@@ -1454,6 +1462,7 @@ int virtio_gpu_gtt_blob_create(struct virtio_gpu_device *vgdev, struct virtio_gp
 	struct virtio_gpu_object *bo;
 	struct virtio_gpu_gtt *g;
 	struct page **pages;
+	bool window;
 	u32 ticket;
 	u64 size;
 	int ret;
@@ -1466,9 +1475,16 @@ int virtio_gpu_gtt_blob_create(struct virtio_gpu_device *vgdev, struct virtio_gp
 	if (params->size > vgtt.led.total)
 		return -ENOMEM;
 	size = round_up(params->size, VGTT_UNIT);
+	window = vgtt_window_blob(params);
+	if (window)
+		virtio_gpu_contig_window(true);
 	ret = vgtt_alloc(size, cls, vgtt_screen_blob(vgdev, params), &g);
-	if (ret)
+	if (ret) {
+		if (window)
+			virtio_gpu_contig_window(false);
 		return ret;
+	}
+	g->window = window;
 	g->cpu_view = true;
 
 	shmem = drm_gem_shmem_create(vgdev->ddev, size);

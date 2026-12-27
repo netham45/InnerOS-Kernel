@@ -8,8 +8,11 @@
 #include <linux/cma.h>
 #include <linux/delay.h>
 #include <linux/file.h>
+#include <linux/fs.h>
 #include <linux/gfp.h>
 #include <linux/init.h>
+#include <linux/init_syscalls.h>
+#include <linux/kdev_t.h>
 #include <linux/kthread.h>
 #include <linux/ktime.h>
 #include <linux/major.h>
@@ -22,6 +25,9 @@
 #include <linux/reboot.h>
 #include <linux/sched/mm.h>
 #include <linux/shmem_fs.h>
+#include <linux/swap.h>
+#include <linux/syscalls.h>
+#include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 
 #include "virtgpu_contig.h"
@@ -30,6 +36,7 @@
 #define SCREEN		(16 * SLOT)			/* a 3840x2160 buffer: 32 MiB */
 #define AREA		(VGTT_CONTIG_PIECES * SCREEN)
 #define PINS		2048
+#define GAME_CHAIN	(VGTT_CONTIG_PLACES / 2)	/* a Vulkan game's swapchain */
 
 static int failures;
 #define CHECK(c, fmt, ...) do { if (!(c)) { failures++; pr_emerg("FAIL %d: %s: " fmt "\n", __LINE__, #c, ##__VA_ARGS__); } } while (0)
@@ -303,6 +310,208 @@ out:
 		mmput(mm);
 	complete(arg);
 	return 0;
+}
+
+/* ---- programs that swap ---- */
+
+static struct {
+	bool stop;
+	atomic_t running;
+} swapping;
+
+/* The second RAM disk is the swap device.  A thread of its own: the path has to be in a program's memory. */
+static int swap_on(void *arg)
+{
+	struct file *disk = bdev_file_open_by_dev(MKDEV(RAMDISK_MAJOR, 1), BLK_OPEN_READ | BLK_OPEN_WRITE, NULL, NULL);
+	union swap_header *header = (void *)get_zeroed_page(GFP_KERNEL);
+	struct mm_struct *mm = mm_alloc();
+	unsigned long at;
+	loff_t pos = 0;
+	long ret;
+
+	CHECK(!IS_ERR(disk) && header && mm, "setup");
+	header->info.version = 1;
+	header->info.last_page = (1024 << 8) - 1;
+	memcpy(header->magic.magic, "SWAPSPACE2", 10);
+	CHECK(kernel_write(disk, header, PAGE_SIZE, &pos) == PAGE_SIZE, "swap header");
+	vfs_fsync(disk, 0);
+	fput(disk);
+	kthread_use_mm(mm);
+	at = vm_mmap(NULL, SZ_64M, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, 0);
+	CHECK(at == SZ_64M && !copy_to_user((void __user *)at, "/swap", 6), "path");
+	ret = sys_swapon((const char __user *)at, 0);
+	CHECK(!ret, "swapon: %ld", ret);
+	vm_munmap(at, PAGE_SIZE);
+	kthread_unuse_mm(mm);
+	mmput(mm);
+	free_page((unsigned long)header);
+	complete(arg);
+	return 0;
+}
+
+/* Reads and writes all over more memory than there is.  Every sixteenth page has a number in it and goes to the swap device and back; Linux only notes the empty ones. */
+static int swaps(void *arg)
+{
+	struct rnd_state r;
+
+	prandom_seed_state(&r, 2);
+	while (!READ_ONCE(swapping.stop)) {
+		unsigned long at = prandom_u32_state(&r) % cache_pages, *word;
+		struct page *page = cache_page(at);
+
+		if (!IS_ERR(page)) {
+			word = page_address(page);
+			CHECK(!*word || (*word == at && !(at % 16)), "page %lu has the content of %lu", at, *word);
+			if (!(at % 16))
+				*word = at;
+			put_page(page);
+		}
+		cond_resched();
+	}
+	atomic_dec(&swapping.running);
+	return 0;
+}
+
+static unsigned long swapped(int item)
+{
+	static unsigned long events[NR_VM_EVENT_ITEMS];
+
+	all_vm_events(events);
+	return events[item];
+}
+
+/* The images of a game's swapchain: how many are one piece, outside the areas and in no other one's; the longest wait for one. */
+static unsigned long game_get(unsigned long *image, const unsigned long *other, u64 *worst)
+{
+	unsigned long i, k, n = 0;
+
+	for (i = 0; i < GAME_CHAIN; i++) {
+		u64 t = ktime_get_ns();
+
+		image[i] = virtio_gpu_contig_get(VGTT_SCREEN_GAME, SCREEN);
+		*worst = max(*worst, ktime_get_ns() - t);
+		if (!image[i])
+			continue;
+		CHECK(!(image[i] % SLOT) && !in_area(image[i]) && !in_area(image[i] + SCREEN - 1), "%lx", image[i]);
+		for (k = 0; k < i; k++)
+			CHECK(image[k] != image[i], "one piece twice");
+		for (k = 0; other && k < GAME_CHAIN; k++)
+			CHECK(other[k] != image[i], "one piece twice");
+		clear_highpage(pfn_to_page(image[i]));
+		clear_highpage(pfn_to_page(image[i] + SCREEN - 1));
+		n++;
+	}
+	return n;
+}
+
+static void game_put(unsigned long *image)
+{
+	unsigned long i;
+
+	for (i = 0; i < GAME_CHAIN; i++)
+		if (image[i])
+			virtio_gpu_contig_put(image[i], SCREEN);
+}
+
+/*
+ * A desktop whose programs have all the areas they may have, then a Vulkan game: it opens a window, fills memory with GPU blocks that do not move until programs swap, goes
+ * fullscreen, and changes its settings again and again, the new swapchain beside the old one.  Then the display's mode changes, and all of it is Linux's again at the end.
+ */
+static void game_test(void)
+{
+	DECLARE_COMPLETION_ONSTACK(swap_ready);
+	unsigned long screen[VGTT_CONTIG_CHAIN], next[VGTT_CONTIG_CHAIN], desktop[VGTT_CONTIG_PROGRAMS], image[2][GAME_CHAIN], i, r, n, got, in, out, taken = 0;
+	unsigned int flags;
+	struct page *page, *tmp;
+	LIST_HEAD(blocks);
+	u64 worst = 0, first = 0;
+
+	CHECK(!init_mknod("/swap", S_IFBLK | 0600, new_encode_dev(MKDEV(RAMDISK_MAJOR, 1))), "node");
+	CHECK(!IS_ERR(kthread_run(swap_on, &swap_ready, "swap-on")), "thread");
+	wait_for_completion(&swap_ready);
+
+	expire();
+	CHECK(chain_get(screen, &worst) == VGTT_CONTIG_CHAIN, "swapchain");
+	for (i = got = 0; i < VGTT_CONTIG_PROGRAMS; i++) {
+		desktop[i] = virtio_gpu_contig_get(VGTT_SCREEN_SHARED, SCREEN);
+		got += whole(desktop[i]);
+	}
+	CHECK(got == VGTT_CONTIG_PROGRAMS, "%lu", got);
+	CHECK(!virtio_gpu_contig_get(VGTT_SCREEN_PROGRAM, SCREEN), "the desktop has all there is for programs");
+
+	virtio_gpu_contig_window(true);
+	msleep(500);
+	/* the game's memory: until 160 MiB of the zone outside areas and places are left to programs */
+	flags = memalloc_flags_save(PF_MEMALLOC_NOCMA);
+	for (r = 0; r < (1536 - 32 * (VGTT_CONTIG_PIECES + VGTT_CONTIG_PLACES) - 128 - 160) / 2; r++) {
+		struct page *two[VGTT_VACATE_BLOCKS];
+
+		page = alloc_pages(GFP_NOWAIT | __GFP_HIGHMEM | __GFP_MOVABLE | __GFP_COMP | __GFP_NOWARN, 9);
+		for (i = 0; !page && i < 64; i++) {
+			memalloc_flags_restore(flags);
+			switch (virtio_gpu_vacate(ZONE_MOVABLE, VGTT_VACATE_ANY, two)) {
+			case VGTT_VACATED:
+				page = two[0];
+				for (n = 1; n < VGTT_VACATE_BLOCKS; n++)
+					__free_pages(two[n], 9);
+				break;
+			default:
+				shmem_truncate_range(file_inode(cache), (loff_t)taken * PAGE_SIZE, (loff_t)(taken + SLOT) * PAGE_SIZE - 1);
+				taken += SLOT;
+			}
+			flags = memalloc_flags_save(PF_MEMALLOC_NOCMA);
+		}
+		if (!page)
+			break;
+		list_add_tail(&page->lru, &blocks);
+	}
+	memalloc_flags_restore(flags);
+	cache_pages = 800 << 8;		/* what programs use: more than is left */
+	atomic_set(&swapping.running, 2);
+	CHECK(!IS_ERR(kthread_run(swaps, NULL, "swaps")) && !IS_ERR(kthread_run(swaps, NULL, "swaps")), "thread");
+	msleep(3000);
+	in = swapped(PSWPIN);
+	out = swapped(PSWPOUT);
+
+	first = 0;
+	got = game_get(image[0], NULL, &first);
+	pr_emerg("a game goes fullscreen, %lu MiB of GPU blocks in memory: %lu of %d images in one piece, longest wait %llu ms\n", r * 2, got, GAME_CHAIN, first / NSEC_PER_MSEC);
+	CHECK(got == GAME_CHAIN && r > 100, "%lu, %lu blocks", got, r);
+	for (r = got = 0, worst = 0; r < 10; r++) {
+		got += game_get(image[~r & 1], image[r & 1], &worst);
+		game_put(image[r & 1]);
+		msleep(200);
+	}
+	pr_emerg("ten changes of its settings: %lu of %d images in one piece, longest wait %llu ms; programs swapped %lu MiB in and %lu out meanwhile\n", got, 10 * GAME_CHAIN,
+		 worst / NSEC_PER_MSEC, (swapped(PSWPIN) - in) >> 8, (swapped(PSWPOUT) - out) >> 8);
+	CHECK(got == 10 * GAME_CHAIN, "%lu", got);
+	CHECK(swapped(PSWPIN) - in > 1000 && swapped(PSWPOUT) - out > 1000, "programs did not swap");
+	worst = 0;
+	got = chain_get(next, &worst);
+	pr_emerg("a change of mode beside the game: %lu of %d in one piece, longest wait %llu ms\n", got, VGTT_CONTIG_CHAIN, worst / NSEC_PER_MSEC);
+	CHECK(got == VGTT_CONTIG_CHAIN, "%lu", got);
+	WRITE_ONCE(swapping.stop, true);
+	while (atomic_read(&swapping.running))
+		msleep(10);
+
+	chain_put(next);
+	game_put(image[0]);
+	virtio_gpu_contig_window(false);
+	list_for_each_entry_safe(page, tmp, &blocks, lru) {
+		list_del(&page->lru);
+		__free_pages(page, 9);
+	}
+	for (i = 0; i < VGTT_CONTIG_PROGRAMS; i++)
+		if (desktop[i])
+			virtio_gpu_contig_put(desktop[i], SCREEN);
+	chain_put(screen);
+	expire();
+	shmem_truncate_range(file_inode(cache), 0, -1);
+	lru_add_drain_all();
+	drain_all_pages(mz);
+	for (i = mz->zone_start_pfn, n = 0; i < zone_end_pfn(mz); i += pageblock_nr_pages)
+		n += get_pageblock_migratetype(pfn_to_page(i)) == MIGRATE_CMA;
+	CHECK(n == AREA / pageblock_nr_pages, "%lu pageblocks still kept from GPU blocks", n - AREA / pageblock_nr_pages);
 }
 
 static int __init contig_test(void)
@@ -581,7 +790,10 @@ static int __init contig_test(void)
 	CHECK(!IS_ERR(kthread_run(file_cache_test, &file_cache_done, "file-cache")), "thread");
 	wait_for_completion(&file_cache_done);
 
-	/* 8. another size drops the ready pieces; everything comes back at the end */
+	/* 8. a game on a full desktop */
+	game_test();
+
+	/* 9. another size drops the ready pieces; everything comes back at the end */
 	msleep(1000);	/* the worker is through with what step 5 left it */
 	extra = virtio_gpu_contig_get(VGTT_SCREEN_COMPOSITOR, 5 * SLOT);
 	CHECK(extra && in_area(extra), "a piece of another size");

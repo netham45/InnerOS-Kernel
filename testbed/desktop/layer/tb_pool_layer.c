@@ -300,7 +300,7 @@ EXPORT void ps5wl_radv_reap_retired(void);
 
 /* The physical extent behind an allocation, for the export of screen images: as on the console when Linux gave the image one piece of memory.
  * Here a guest's piece is scattered over the VM's memory, so its extent is its address in this process, and bed/sony.c maps that. Whether
- * Linux really gave one piece is tests/virtgpu_contig_uml_host.py's to find out. A program finds this only with the layer preloaded. */
+ * Linux really gave one piece is seen in the guest (PIECES in vm/run.py). A program finds this only with the layer preloaded. */
 EXPORT int ps5wl_radv_memory_direct(VkDeviceMemory memory, uint64_t *physical, uint64_t *size);
 EXPORT int ps5wl_radv_memory_direct(VkDeviceMemory memory, uint64_t *physical, uint64_t *size)
 {

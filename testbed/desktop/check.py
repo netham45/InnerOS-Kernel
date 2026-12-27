@@ -14,7 +14,7 @@ gpud runs inside our compositor, built as for the PS5, and the pictures are what
 
 Stand-ins: bed/sony.c for Sony's libraries (video output, direct memory), bed/session.c for the core's loader and BOOT, layer/ for RADV's
 memory rules (freed buffers, image sizes), FreeBSD's PulseAudio for ours, vm/game_load.c for the game. So this can't see: RADV itself (its compiler,
-formats, tiling, lost GPU, long waits), whether a screen image's memory is one piece (tests/virtgpu_contig_uml_host.py), Sony's kernel, scheduler and
+formats, tiling, lost GPU, long waits), Sony's kernel, scheduler and
 memory limits, our PS5 loader, sleep, and real speed: the CPU draws the picture.
 
 The first run of a version builds it (on kvmhost and in the VM); later runs reuse it. Evidence: testbed/artifacts/desktop/RUN/.

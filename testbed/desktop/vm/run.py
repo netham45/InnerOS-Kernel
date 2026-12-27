@@ -387,6 +387,27 @@ def controller():
 
 
 # ---- windows, game, desktop --------------------------------------------------------------------------------------------------
+# In the guest, as root: whole screen buffers in one piece, [in the areas set aside at boot, in the places of games].  Their pages are the only ones in use that are
+# neither cache, nor a program's, nor part of a compound page (virtgpu_contig.c).
+PIECES = '''import re, sys
+size = int(sys.argv[1])
+zone = re.split(r"zone +Movable", open("/proc/zoneinfo").read())[1]
+start, pages = int(re.search(r"start_pfn: +(\\d+)", zone)[1]), int(re.search(r"spanned +(\\d+)", zone)[1])
+start, end = -(-start // 512) * 512, start + pages
+flags, count = open("/proc/kpageflags", "rb", 0), open("/proc/kpagecount", "rb", 0)
+found, run, at = [0, 0], 0, start
+while at + 512 <= end:
+    flags.seek(at * 8); count.seek(at * 8)
+    whole = flags.read(4096) == bytes(4096) and count.read(8) != bytes(8)
+    at += 512
+    run = run + 1 if whole else 0
+    if run * 512 == size:
+        found[at - size >= start + 11 * size] += 1
+        run = 0
+print(*found)
+'''
+
+
 def way_to_display():
     """Whether the fullscreen game's pictures go to the display themselves within 15 s, and go on doing so for 3 s: the compositor's log has a line
     for every change, composited and why. A new image is registered with the display first, so its first frames are composited."""
@@ -399,7 +420,12 @@ def way_to_display():
         elif not since or since[0] != commit:
             since = commit, time.monotonic()
         elif time.monotonic() - since[1] >= 3:
-            return True, 'direct'
+            # the test bed maps a scattered image as one, too: the guest says whether it really is one
+            width, height = (int(n) for n in CONFIG['display'].split('x'))
+            size = -(-(-(-width // 128) * -(-height // 128) * 65536) // (2 << 20)) * 512
+            out = root(f'python3 -c {shlex.quote(PIECES)} {size}', 60) or 'no answer'
+            areas, places = (int(n) for n in out.split()) if re.fullmatch(r'\d+ \d+\s*', out) else (0, 0)
+            return places >= 3, f'direct; screen images in one piece: {places} of games, {areas} in the areas' + ('' if places + areas else f' ({out[-200:]})')
         time.sleep(0.2)
     return False, f'{way}, or not for 3 s'
 

@@ -11,10 +11,16 @@
  * Programs share VGTT_CONTIG_PROGRAMS more: a fullscreen GL window goes to the display without a copy too.  Xwayland makes buffers of its own beside those of an
  * X11 program, which the display never shows: buffers that are not marked for scanout get none while a program's marked ones have some.
  *
+ * A desktop has more buffers of the display's size than that: the wallpaper's, Steam's.  They are there before a game starts and stay.  So a Vulkan game's screen images have
+ * places of their own, outside the areas, that exist only while a Vulkan program has a window: VGTT_CONTIG_PLACES of the display's size, anywhere in the movable zone where
+ * nothing lies that cannot move.  Making a place is a change of its pageblocks' type to that of the areas, no page moves: programs go on using it, GPU blocks stay out, and it
+ * can be emptied when the game goes fullscreen, even when the rest of memory is full of the game's GPU blocks by then.  Two swapchains fit, the old and the new one of a change
+ * of the game's settings.  Only without a place does a game take one of the programs' areas.
+ *
  * Emptying a piece means copying up to 32 MiB elsewhere, and waiting for pages under I/O.  A worker does it, the cheapest first: the first buffer of a swapchain makes it empty a
  * whole swapchain's pieces, so the next buffers find theirs ready.  The buffers of a program's swapchain together wait VGTT_CONTIG_WAIT at most, then they are made of
  * ordinary GPU blocks, which the host composites.  A buffer of the compositor waits on its own and longer (VGTT_CONTIG_SCREEN_WAIT), whoever asked before it: areas that did
- * not empty, because of a page under I/O, are tried again.  Pieces nobody took and pieces given back stay ready for VGTT_CONTIG_LINGER (a compositor that takes a mode change
+ * not empty, because of a page under I/O, are tried again.  So does a game's screen image, which the game keeps as long.  Pieces nobody took and pieces given back stay ready for VGTT_CONTIG_LINGER (a compositor that takes a mode change
  * back wants them again) and then return to Linux.
  *
  * A game that has its own screen buffers and finds no other memory gets the areas nobody uses, as 2 MiB blocks (virtio_gpu_contig_lend).
@@ -28,6 +34,7 @@
 #include <linux/memblock.h>
 #include <linux/mm.h>
 #include <linux/mmzone.h>
+#include <linux/page-isolation.h>
 #include <linux/page_idle.h>
 #include <linux/pfn.h>
 #include <linux/sched/mm.h>
@@ -47,23 +54,27 @@ static void contig_fill_work(struct work_struct *work);
 static void contig_expire_work(struct work_struct *work);
 
 struct contig_piece {
-	struct page *page;		/* its first page; NULL: the area is Linux's */
+	struct page *page;		/* its first page; NULL: the area is Linux's, or there is no place */
 	unsigned long npages;
 	enum vgtt_screen user;		/* VGTT_SCREEN_NONE: ready for the next buffer of this size */
 	DECLARE_BITMAP(lent, 512);	/* VGTT_SCREEN_LENT: its 2 MiB blocks a game has; 512 are a buffer of 16384x16384 */
 };
 
+#define SLOTS		(VGTT_CONTIG_PIECES + VGTT_CONTIG_PLACES)
+
 static struct {
 	spinlock_t lock;
-	struct contig_piece piece[VGTT_CONTIG_PIECES];	/* piece[i] is in areas[i] */
+	struct contig_piece piece[SLOTS];	/* piece[i] is in areas[i], then come those in the games' places */
+	unsigned long place[VGTT_CONTIG_PLACES];	/* the first pfn of each, 0: not made */
+	atomic_t windows;		/* images of Vulkan programs' windows: there are places while there are any */
 	unsigned int used[VGTT_SCREEN_USERS];
 	unsigned long npages;		/* the size of the ready pieces */
-	unsigned int todo;		/* pieces the worker still has to empty */
+	unsigned int todo[2];		/* pieces the worker still has to empty; [1]: for games */
 	unsigned int asked;		/* counts the requests: the worker looks at every area again for a new one */
-	bool filling;			/* the worker is at it */
 	unsigned long since;		/* the first request of what it is at: a program's whole swapchain waits VGTT_CONTIG_WAIT from here */
 	unsigned long expires;		/* the ready pieces go back to Linux then */
 	unsigned long full_since;	/* programs have all they may and ask for more: one wait of VGTT_CONTIG_WAIT for all such buffers within a second */
+	unsigned long late;		/* a game's image waited in vain then (0: never): the others of its swapchain do not */
 	wait_queue_head_t wait;
 	struct work_struct fill;
 	struct delayed_work expire;
@@ -103,26 +114,85 @@ void __init virtio_gpu_contig_reserve(void)
 	memcpy(areas, made, sizeof(areas));
 }
 
+/* ---- the areas, and the games' places after them ---- */
+
+static unsigned long area_pages(void)
+{
+	return cma_get_size(areas[0]) >> PAGE_SHIFT;	/* a place has the same */
+}
+
+/* 0: there is no such place. */
+static unsigned long area_pfn(int i)
+{
+	return i < VGTT_CONTIG_PIECES ? PHYS_PFN(cma_get_base(areas[i])) : READ_ONCE(contig.place[i - VGTT_CONTIG_PIECES]);
+}
+
+/* Empties @i, which is claimed.  NULL: a page in it did not move. */
+static struct page *area_alloc(int i, unsigned long npages)
+{
+	unsigned long pfn = area_pfn(i);
+
+	if (i < VGTT_CONTIG_PIECES)
+		return cma_alloc(areas[i], npages, PIECE_ORDER, true);
+	return alloc_contig_range(pfn, pfn + npages, MIGRATE_CMA, GFP_KERNEL | __GFP_NOWARN) ? NULL : pfn_to_page(pfn);
+}
+
+static void area_free(int i, struct page *page, unsigned long npages)
+{
+	if (i < VGTT_CONTIG_PIECES)
+		cma_release(areas[i], page, npages);
+	else
+		free_contig_range(page_to_pfn(page), npages);
+}
+
+/* From now on nobody else empties @i, fills it or gives it up.  contig.lock */
+static void contig_claim(int i)
+{
+	contig.piece[i].page = pfn_to_page(area_pfn(i));
+	contig.piece[i].user = VGTT_SCREEN_MOVING;
+}
+
+/* @i is Linux's.  contig.lock */
+static void contig_unclaim(int i)
+{
+	contig.piece[i].page = NULL;
+	contig.piece[i].user = VGTT_SCREEN_NONE;
+}
+
+/* ---- who has what ---- */
+
+/* The areas programs have, and with @ready those nobody has yet.  contig.lock */
+static unsigned int contig_programs(bool ready)
+{
+	unsigned int n = 0;
+	int i;
+
+	for (i = 0; i < VGTT_CONTIG_PIECES; i++) {
+		const struct contig_piece *p = &contig.piece[i];
+
+		n += p->page && (p->user == VGTT_SCREEN_PROGRAM || p->user == VGTT_SCREEN_SHARED || p->user == VGTT_SCREEN_GAME || (ready && !p->user));
+	}
+	return n;
+}
+
 /* How many more pieces to have ready for @user that finds none; 0: it may not have more.  contig.lock */
 static unsigned int contig_room(enum vgtt_screen user)
 {
-	unsigned int programs = contig.used[VGTT_SCREEN_PROGRAM] + contig.used[VGTT_SCREEN_SHARED];
-
 	if (user == VGTT_SCREEN_COMPOSITOR)
 		return VGTT_CONTIG_CHAIN;
-	if (user == VGTT_SCREEN_SHARED && contig.used[VGTT_SCREEN_PROGRAM])
+	if (user == VGTT_SCREEN_GAME)
+		return min(VGTT_CONTIG_PLACES - min(contig.used[VGTT_SCREEN_GAME], VGTT_CONTIG_PLACES), VGTT_CONTIG_PLACES / 2);
+	if (user == VGTT_SCREEN_SHARED && (contig.used[VGTT_SCREEN_PROGRAM] || contig.used[VGTT_SCREEN_GAME]))
 		return 0;
-	return VGTT_CONTIG_PROGRAMS - programs;
+	return VGTT_CONTIG_PROGRAMS - contig_programs(false);
 }
 
-/* A ready piece for @user, or NULL.  contig.lock */
-static struct page *contig_take_locked(enum vgtt_screen user, unsigned long npages)
+/* A ready piece for @user in [@from, @to), or NULL.  contig.lock */
+static struct page *contig_take_from(enum vgtt_screen user, unsigned long npages, int from, int to)
 {
 	int i;
 
-	if (!contig_room(user))
-		return NULL;
-	for (i = 0; i < VGTT_CONTIG_PIECES; i++) {
+	for (i = from; i < to; i++) {
 		struct contig_piece *p = &contig.piece[i];
 
 		if (p->page && !p->user && p->npages == npages) {
@@ -132,6 +202,21 @@ static struct page *contig_take_locked(enum vgtt_screen user, unsigned long npag
 		}
 	}
 	return NULL;
+}
+
+/* A ready piece for @user, or NULL.  contig.lock */
+static struct page *contig_take_locked(enum vgtt_screen user, unsigned long npages)
+{
+	struct page *page = NULL;
+
+	if (!contig_room(user))
+		return NULL;
+	if (user == VGTT_SCREEN_GAME) {
+		page = contig_take_from(user, npages, VGTT_CONTIG_PIECES, SLOTS);
+		if (page || contig_programs(false) >= VGTT_CONTIG_PROGRAMS)
+			return page;
+	}
+	return contig_take_from(user, npages, 0, VGTT_CONTIG_PIECES);
 }
 
 static struct page *contig_take(enum vgtt_screen user, unsigned long npages)
@@ -150,7 +235,7 @@ static bool contig_over(enum vgtt_screen user)
 	bool over;
 
 	spin_lock(&contig.lock);
-	over = !contig.filling && contig_room(user);
+	over = !contig.todo[user == VGTT_SCREEN_GAME] && contig_room(user);
 	spin_unlock(&contig.lock);
 	return over;
 }
@@ -161,19 +246,22 @@ static void contig_drop(unsigned long keep)
 	struct zone *zone = NULL;
 	int i;
 
-	for (i = 0; i < VGTT_CONTIG_PIECES; i++) {
+	for (i = 0; i < SLOTS; i++) {
 		struct contig_piece *p = &contig.piece[i], old;
 
 		spin_lock(&contig.lock);
 		old = *p;
 		if (old.page && !old.user && old.npages != keep)
-			p->page = NULL;
+			contig_claim(i);
 		else
 			old.page = NULL;
 		spin_unlock(&contig.lock);
 		if (old.page) {
-			cma_release(areas[i], old.page, old.npages);
+			area_free(i, old.page, old.npages);
 			zone = page_zone(old.page);
+			spin_lock(&contig.lock);
+			contig_unclaim(i);
+			spin_unlock(&contig.lock);
 		}
 	}
 	if (zone)
@@ -243,118 +331,310 @@ static unsigned int vacate_cost(unsigned long pfn, bool *used)
 	return cost;
 }
 
-/* What emptying area @i costs; one with a page that does not move now comes last. */
+/* What emptying area or place @i costs; one with a page that does not move now comes last. */
 static u64 contig_cost(int i)
 {
-	unsigned long pfn = PHYS_PFN(cma_get_base(areas[i])), end = pfn + (cma_get_size(areas[i]) >> PAGE_SHIFT);
+	unsigned long pfn = area_pfn(i), end = pfn + area_pages();
 	bool used;
 	u64 cost = 0;
 
+	if (!pfn || READ_ONCE(contig.piece[i].page))
+		return U64_MAX;
 	for (; pfn < end; pfn += pageblock_nr_pages)
 		cost += vacate_cost(pfn, &used);
 	return cost;
 }
 
-static void contig_fill_work(struct work_struct *work)
+/* The cheapest of [@from, @to), -1: none. */
+static int contig_least(const u64 *cost, int from, int to)
 {
-	/* what is moved out of one piece must not go into the next */
-	unsigned int flags = memalloc_flags_save(PF_MEMALLOC_NOCMA), asked;
-	u64 cost[VGTT_CONTIG_PIECES];
-	int i, k;
+	int i, k = -1;
+
+	for (i = from; i < to; i++)
+		if (cost[i] != U64_MAX && (k < 0 || cost[i] < cost[k]))
+			k = i;
+	return k;
+}
+
+/* ---- the games' places ---- */
+
+/*
+ * @npages in one piece in the movable zone where everything moves and that is no area and no place yet: the cheapest to empty, or the first that costs nothing.  Its first pfn;
+ * 0: there is none.
+ */
+static unsigned long place_find(struct zone *zone, unsigned long npages)
+{
+	static unsigned int cost[512];		/* of the last pageblocks, as many as a place has; only the worker is here */
+	const unsigned long blocks = npages / pageblock_nr_pages, end = zone_end_pfn(zone);
+	unsigned long pfn, i, run = 0, best = 0;
+	u64 sum = 0, least = U64_MAX;
+	bool used;
+
+	for (pfn = pageblock_align(zone->zone_start_pfn), i = 0; pfn + pageblock_nr_pages <= end && least; pfn += pageblock_nr_pages, i++) {
+		unsigned int c = get_pageblock_migratetype(pfn_to_page(pfn)) == MIGRATE_MOVABLE ? vacate_cost(pfn, &used) : UINT_MAX;
+
+		if (!(i % 64))
+			cond_resched();
+		if (c == UINT_MAX) {
+			run = sum = 0;
+			continue;
+		}
+		if (run >= blocks)
+			sum -= cost[i % blocks];
+		cost[i % blocks] = c;
+		sum += c;
+		if (++run >= blocks && sum < least) {
+			least = sum;
+			best = pfn + pageblock_nr_pages - npages;
+		}
+	}
+	return best;
+}
+
+/* The pageblocks of a place become @to, from @from; its pages stay where they are.  False: somebody is at one of them. */
+static bool place_mark(unsigned long pfn, unsigned long npages, int from, int to)
+{
+	if (start_isolate_page_range(pfn, pfn + npages, from, 0, GFP_KERNEL | __GFP_NOWARN))
+		return false;
+	undo_isolate_page_range(pfn, pfn + npages, to);
+	return true;
+}
+
+/* As many places as there may be: half of the zone at least stays for everything else.  The worker only. */
+static void places_make(void)
+{
+	struct zone *zone = &NODE_DATA(0)->node_zones[ZONE_MOVABLE];
+	const unsigned long npages = area_pages();
+	unsigned long pfn, at;
+	int i, tries = 0;
+	bool used;
+
+	for (i = VGTT_CONTIG_PIECES; i < SLOTS && 2 * (i + 1) * npages <= zone_managed_pages(zone);) {
+		if (area_pfn(i)) {
+			i++;
+			continue;
+		}
+		pfn = place_find(zone, npages);
+		if (!pfn || ++tries > SLOTS)
+			return;
+		if (!place_mark(pfn, npages, MIGRATE_MOVABLE, MIGRATE_CMA))
+			continue;
+		/* a GPU block may have come before the mark; none does after it */
+		for (at = pfn; at < pfn + npages && vacate_cost(at, &used) != UINT_MAX; at += pageblock_nr_pages)
+			;
+		if (at < pfn + npages) {
+			place_mark(pfn, npages, MIGRATE_CMA, MIGRATE_MOVABLE);
+			continue;
+		}
+		WRITE_ONCE(contig.place[i - VGTT_CONTIG_PIECES], pfn);
+	}
+}
+
+/* The places nobody has become ordinary memory again.  False: some are in use. */
+static bool places_drop(void)
+{
+	bool all = true;
+	int i;
+
+	for (i = VGTT_CONTIG_PIECES; i < SLOTS; i++) {
+		unsigned long pfn;
+		bool mine;
+
+		spin_lock(&contig.lock);
+		pfn = area_pfn(i);
+		mine = pfn && !contig.piece[i].page;
+		if (mine)
+			contig_claim(i);
+		spin_unlock(&contig.lock);
+		if (mine)
+			mine = place_mark(pfn, area_pages(), MIGRATE_CMA, MIGRATE_MOVABLE);
+		else if (!pfn)
+			continue;
+		else
+			pfn = 0;
+		all &= mine;
+		if (!pfn)
+			continue;
+		spin_lock(&contig.lock);
+		contig_unclaim(i);
+		if (mine)
+			contig.place[i - VGTT_CONTIG_PIECES] = 0;
+		spin_unlock(&contig.lock);
+	}
+	return all;
+}
+
+/* An image of a Vulkan program's window is made (@open), whatever its size, or is gone.  Before the first one of the display's size is asked for. */
+void virtio_gpu_contig_window(bool open)
+{
+	if (!areas[0])
+		return;
+	if (open) {
+		if (atomic_inc_return(&contig.windows) == 1)
+			queue_work(system_unbound_wq, &contig.fill);
+	} else if (atomic_dec_and_test(&contig.windows)) {
+		spin_lock(&contig.lock);
+		contig_linger();
+		spin_unlock(&contig.lock);
+	}
+}
+
+/* ---- pieces ---- */
+
+/* The cheapest one to empty that was not tried yet, -1: none is left.  A game has its places first, then what programs may have of the areas.  contig.lock */
+static int contig_next(const u64 *cost, bool game)
+{
+	int i = game ? contig_least(cost, VGTT_CONTIG_PIECES, SLOTS) : -1;
+
+	if (i >= 0 || (game && contig_programs(true) >= VGTT_CONTIG_PROGRAMS))
+		return i;
+	return contig_least(cost, 0, VGTT_CONTIG_PIECES);
+}
+
+/*
+ * Empties @i for the worker.  What is moved out of one piece must not go into the next, but when memory is full of GPU blocks, programs' pages have nowhere else to go
+ * than to the other areas and places: it is better to copy some twice than to wait until as much is swapped out of the little that is left outside.
+ */
+static struct page *contig_empty(int i, unsigned long npages)
+{
+	unsigned int flags = 0;
+	struct page *page;
+	long room = 0;
+	int k;
+
+	for (k = 0; k <= ZONE_MOVABLE; k++) {
+		struct zone *zone = &NODE_DATA(0)->node_zones[k];
+
+		if (populated_zone(zone))
+			room += zone_page_state(zone, NR_FREE_PAGES) - zone_page_state(zone, NR_FREE_CMA_PAGES) - high_wmark_pages(zone);
+	}
+	if (room > (long)npages)
+		flags = memalloc_flags_save(PF_MEMALLOC_NOCMA);
+	page = area_alloc(i, npages);
+	if (room > (long)npages)
+		memalloc_flags_restore(flags);
+	return page;
+}
+
+/* Empties what was asked for: for the compositor and other programs, or for games, until the others ask. */
+static void contig_fill(bool game)
+{
+	u64 cost[SLOTS];
+	unsigned int asked;
+	int i;
 
 again:
-	for (i = 0; i < VGTT_CONTIG_PIECES; i++)
-		cost[i] = READ_ONCE(contig.piece[i].page) ? U64_MAX : contig_cost(i);
+	for (i = 0; i < SLOTS; i++)
+		cost[i] = contig_cost(i);
 	spin_lock(&contig.lock);
 	asked = contig.asked;
-	while (contig.todo) {
+	while (contig.todo[game] && !(game && contig.todo[0])) {
 		struct contig_piece *p;
 		unsigned long npages = contig.npages;
 		struct page *page;
 
-		for (i = 0, k = 1; k < VGTT_CONTIG_PIECES; k++)		/* the cheapest one not tried yet */
-			if (cost[k] < cost[i])
-				i = k;
-		if (cost[i] == U64_MAX)
+		i = contig_next(cost, game);
+		if (i < 0)
 			break;
 		cost[i] = U64_MAX;
 		p = &contig.piece[i];
 		if (p->page)
 			continue;
+		contig_claim(i);
 		spin_unlock(&contig.lock);
-		page = cma_alloc(areas[i], npages, PIECE_ORDER, true);	/* NULL: a page in it did not move, or the buffer is larger than the display */
+		page = contig_empty(i, npages);
+		if (page && READ_ONCE(contig.npages) != npages) {	/* another size is wanted now */
+			area_free(i, page, npages);
+			page = NULL;
+		}
 		spin_lock(&contig.lock);
+		contig_unclaim(i);
 		if (!page)
 			continue;
-		if (contig.npages != npages) {		/* another size is wanted now */
-			spin_unlock(&contig.lock);
-			cma_release(areas[i], page, npages);
-			spin_lock(&contig.lock);
-			continue;
-		}
-		*p = (struct contig_piece){ .page = page, .npages = npages };
-		contig.todo--;
+		p->page = page;
+		p->npages = npages;
+		contig.todo[game]--;
 		contig_linger();
 		wake_up_all(&contig.wait);
 	}
-	if (contig.todo && contig.asked != asked) {
+	if (game && contig.todo[0]) {
+		spin_unlock(&contig.lock);
+		return;
+	}
+	if (contig.todo[game] && contig.asked != asked) {
 		spin_unlock(&contig.lock);
 		goto again;
 	}
-	contig.todo = 0;
-	contig.filling = false;
+	contig.todo[game] = 0;
 	spin_unlock(&contig.lock);
-	memalloc_flags_restore(flags);
 	wake_up_all(&contig.wait);
+}
+
+static void contig_fill_work(struct work_struct *work)
+{
+	do {
+		contig_fill(false);
+		if (atomic_read(&contig.windows))
+			places_make();
+		contig_fill(true);
+	} while (READ_ONCE(contig.todo[0]));
 }
 
 static void contig_expire_work(struct work_struct *work)
 {
 	long left = (long)(READ_ONCE(contig.expires) - jiffies);
 
-	if (left > 0)
-		queue_delayed_work(system_unbound_wq, &contig.expire, left);
-	else
+	if (left <= 0) {
 		contig_drop(0);
+		if (atomic_read(&contig.windows) || places_drop())
+			return;
+		left = VGTT_CONTIG_LINGER;	/* a game that ends gives its last blocks back late */
+	}
+	queue_delayed_work(system_unbound_wq, &contig.expire, left);
 }
 
-/* A piece may still come for the compositor: an area is not in use, or a swapchain before its last two is on its way back. */
-static bool contig_may_come(void)
+/*
+ * A piece may still come: for the compositor while an area is not in use, or a swapchain before its last two is on its way back; for a game while a place is not in use,
+ * or an area programs may have.
+ */
+static bool contig_may_come(enum vgtt_screen user)
 {
+	const bool game = user == VGTT_SCREEN_GAME;
 	bool may;
 	int i;
 
 	spin_lock(&contig.lock);
-	may = contig.used[VGTT_SCREEN_COMPOSITOR] >= 2 * VGTT_CONTIG_CHAIN;
-	for (i = 0; i < VGTT_CONTIG_PIECES && !may; i++)
-		may = !contig.piece[i].page || !contig.piece[i].user;
+	may = game ? contig_programs(false) < VGTT_CONTIG_PROGRAMS : contig.used[VGTT_SCREEN_COMPOSITOR] >= 2 * VGTT_CONTIG_CHAIN;
+	for (i = game ? VGTT_CONTIG_PIECES : 0; i < (game ? SLOTS : VGTT_CONTIG_PIECES) && !may; i++)
+		may = area_pfn(i) && (!contig.piece[i].page || !contig.piece[i].user || contig.piece[i].user == VGTT_SCREEN_MOVING);
+	may &= contig_room(user) > 0;
 	spin_unlock(&contig.lock);
 	return may;
 }
 
-/* A piece for @user: a ready one, or one the worker empties now, each area tried once.  The compositor waits for that until @deadline. */
+/* A piece for @user: a ready one, or one the worker empties now, each area tried once.  The compositor and a game wait for that until @deadline. */
 static struct page *contig_ask(enum vgtt_screen user, unsigned long npages, unsigned long deadline)
 {
+	const bool game = user == VGTT_SCREEN_GAME;
 	struct page *page;
 	unsigned int room;
 	long left;
 	bool beside;
 
 	spin_lock(&contig.lock);
-	beside = user == VGTT_SCREEN_SHARED && contig.used[VGTT_SCREEN_PROGRAM];
+	beside = user == VGTT_SCREEN_SHARED && (contig.used[VGTT_SCREEN_PROGRAM] || contig.used[VGTT_SCREEN_GAME]);
 	room = contig_room(user);
 	page = contig_take_locked(user, npages);
 	if (!page && room) {
 		contig.npages = npages;
-		contig.todo = max(contig.todo, room);
-		if (!contig.filling)
+		if (!contig.todo[game] && !game)
 			contig.since = jiffies;
-		contig.filling = true;
+		contig.todo[game] = max(contig.todo[game], room);
 		contig.asked++;
 	}
 	if (!room && time_after(jiffies, contig.full_since + HZ))
 		contig.full_since = jiffies;
-	if (user != VGTT_SCREEN_COMPOSITOR)
+	if (user != VGTT_SCREEN_COMPOSITOR && !(game && room))
 		deadline = (room ? contig.since : contig.full_since) + VGTT_CONTIG_WAIT;
 	left = (long)(deadline - jiffies);
 	spin_unlock(&contig.lock);
@@ -376,19 +656,24 @@ static struct page *contig_ask(enum vgtt_screen user, unsigned long npages, unsi
  */
 unsigned long virtio_gpu_contig_get(enum vgtt_screen user, unsigned long npages)
 {
-	const unsigned long deadline = jiffies + VGTT_CONTIG_SCREEN_WAIT;
+	const bool game = user == VGTT_SCREEN_GAME, keeps = game || user == VGTT_SCREEN_COMPOSITOR;
+	unsigned long late = READ_ONCE(contig.late), deadline = jiffies + VGTT_CONTIG_SCREEN_WAIT;
 	struct page *page;
 
-	if (!areas[0] || !user || (!VGTT_CONTIG_PROGRAMS && user != VGTT_SCREEN_COMPOSITOR) || npages > cma_get_size(areas[0]) >> PAGE_SHIFT)
+	if (!areas[0] || !user || (!VGTT_CONTIG_PROGRAMS && user != VGTT_SCREEN_COMPOSITOR) || npages > area_pages())
 		return 0;
+	if (game && late && time_before(jiffies, late + HZ))
+		deadline = jiffies;
 	page = contig_ask(user, npages, deadline);
-	while (!page && user == VGTT_SCREEN_COMPOSITOR && time_before(jiffies, deadline) && contig_may_come()) {
+	while (!page && keeps && time_before(jiffies, deadline) && contig_may_come(user)) {
 		/* no area emptied: again in a moment, or as soon as a piece is given back */
-		if (wait_event_killable_timeout(contig.wait, (page = contig_take(user, npages)), max(HZ / 100, 1)) < 0)
+		if (wait_event_killable_timeout(contig.wait, (page = contig_take(user, npages)), max(HZ / (game ? 20 : 100), 1)) < 0)
 			break;
 		if (!page)
 			page = contig_ask(user, npages, deadline);
 	}
+	if (game && !page && !time_before(jiffies, deadline) && !(late && time_before(jiffies, late + HZ)))
+		WRITE_ONCE(contig.late, jiffies | 1);
 	return page ? page_to_pfn(page) : 0;
 }
 
@@ -407,10 +692,10 @@ void virtio_gpu_contig_put(unsigned long pfn, unsigned long npages)
 	if (ready)
 		contig_linger();
 	else
-		contig.piece[i].page = NULL;
+		contig_unclaim(i);
 	spin_unlock(&contig.lock);
 	if (!ready)
-		cma_release(areas[i], page, npages);
+		area_free(i, page, npages);
 	wake_up_all(&contig.wait);
 }
 
@@ -419,7 +704,7 @@ static struct page *contig_lend_locked(void)
 {
 	int i;
 
-	for (i = 0; i < VGTT_CONTIG_PIECES; i++) {
+	for (i = 0; i < SLOTS; i++) {
 		struct contig_piece *p = &contig.piece[i];
 		unsigned long blocks = p->npages >> PIECE_ORDER, at;
 
@@ -441,60 +726,57 @@ static struct page *contig_lend_locked(void)
 struct page *virtio_gpu_contig_lend(void)
 {
 	unsigned int flags = memalloc_flags_save(PF_MEMALLOC_NOCMA);	/* what is moved out of one area must not go into the next */
-	u64 cost[VGTT_CONTIG_PIECES];
 	struct page *block = NULL;
-	int i, k;
+	u64 cost[SLOTS];
+	int i;
 
 	if (!areas[0])
 		goto out;
-	for (i = 0; i < VGTT_CONTIG_PIECES; i++)
-		cost[i] = READ_ONCE(contig.piece[i].page) ? U64_MAX : contig_cost(i);
+	for (i = 0; i < SLOTS; i++)
+		cost[i] = contig_cost(i);
 	spin_lock(&contig.lock);
-	while (contig.used[VGTT_SCREEN_PROGRAM] + contig.used[VGTT_SCREEN_SHARED] >= VGTT_CONTIG_CHAIN) {
+	while (contig.used[VGTT_SCREEN_PROGRAM] + contig.used[VGTT_SCREEN_SHARED] + contig.used[VGTT_SCREEN_GAME] >= VGTT_CONTIG_CHAIN) {
 		struct contig_piece *p;
 		struct page *page;
 
 		block = contig_lend_locked();
 		if (block)
 			break;
-		for (i = 0; i < VGTT_CONTIG_PIECES; i++)		/* one that is ready costs nothing */
+		for (i = SLOTS - 1; i >= 0; i--)		/* one that is ready costs nothing; the game's own places go first */
 			if (contig.piece[i].page && !contig.piece[i].user)
 				break;
-		if (i < VGTT_CONTIG_PIECES) {
+		if (i >= 0) {
 			p = &contig.piece[i];
 			page = p->page;
-			if (p->npages < cma_get_size(areas[i]) >> PAGE_SHIFT) {	/* for a smaller mode: the rest of the area is Linux's */
-				unsigned long npages = p->npages;
-
-				p->page = NULL;
+			if (p->npages < area_pages()) {		/* for a smaller mode: the rest of the area is Linux's */
+				contig_claim(i);
 				spin_unlock(&contig.lock);
-				cma_release(areas[i], page, npages);
+				area_free(i, page, p->npages);
 				cost[i] = 0;
 				spin_lock(&contig.lock);
+				contig_unclaim(i);
 				continue;
 			}
 		} else {
-			for (i = 0, k = 1; k < VGTT_CONTIG_PIECES; k++)
-				if (cost[k] < cost[i])
-					i = k;
-			if (cost[i] >= UINT_MAX)	/* tried, or a page in it is under I/O: cma_alloc would wait for that */
+			i = contig_least(cost, VGTT_CONTIG_PIECES, SLOTS);
+			if (i < 0 || cost[i] >= UINT_MAX)
+				i = contig_least(cost, 0, VGTT_CONTIG_PIECES);
+			if (i < 0 || cost[i] >= UINT_MAX)	/* tried, or a page in it is under I/O: the wait for that is too long */
 				break;
 			cost[i] = U64_MAX;
 			p = &contig.piece[i];
-			if (p->page)
+			if (p->page || !area_pfn(i))
 				continue;
-			p->page = pfn_to_page(PHYS_PFN(cma_get_base(areas[i])));	/* taken, and no block to give yet */
-			p->npages = cma_get_size(areas[i]) >> PAGE_SHIFT;
-			p->user = VGTT_SCREEN_LENT;
-			bitmap_fill(p->lent, 512);
+			contig_claim(i);
 			spin_unlock(&contig.lock);
-			page = cma_alloc(areas[i], p->npages, PIECE_ORDER, true);
+			page = area_alloc(i, area_pages());
 			spin_lock(&contig.lock);
 			if (!page) {
-				p->page = NULL;
-				p->user = VGTT_SCREEN_NONE;
+				contig_unclaim(i);
 				continue;
 			}
+			p->page = page;
+			p->npages = area_pages();
 		}
 		p->user = VGTT_SCREEN_LENT;
 		bitmap_zero(p->lent, 512);
@@ -513,22 +795,20 @@ bool virtio_gpu_contig_unlend(struct page *page)
 	bool empty;
 	int i;
 
-	for (i = 0; areas[0] && i < VGTT_CONTIG_PIECES; i++) {
-		base = PHYS_PFN(cma_get_base(areas[i]));
-		npages = cma_get_size(areas[i]) >> PAGE_SHIFT;
-		if (pfn < base || pfn >= base + npages)
+	for (i = 0; areas[0] && i < SLOTS; i++) {
+		base = area_pfn(i);
+		npages = area_pages();
+		if (!base || pfn < base || pfn >= base + npages)
 			continue;
 		p = &contig.piece[i];
 		spin_lock(&contig.lock);
 		__clear_bit((pfn - base) >> PIECE_ORDER, p->lent);
 		empty = bitmap_empty(p->lent, 512);
-		if (empty) {
-			p->page = NULL;
-			p->user = VGTT_SCREEN_NONE;
-		}
+		if (empty)
+			contig_unclaim(i);
 		spin_unlock(&contig.lock);
 		if (empty)
-			cma_release(areas[i], pfn_to_page(base), npages);
+			area_free(i, pfn_to_page(base), npages);
 		return true;
 	}
 	return false;
@@ -540,6 +820,8 @@ void virtio_gpu_contig_fini(void)
 	cancel_work_sync(&contig.fill);
 	contig_drop(0);
 	cancel_delayed_work_sync(&contig.expire);
+	if (areas[0])
+		places_drop();
 }
 
 /* ---- room for 2 MiB blocks ---- */
