@@ -10,6 +10,8 @@ Exit status 0 = every check passed.
 import argparse, os, re, subprocess, sys
 from pathlib import Path
 
+import swap_reclaim_uml_host
+
 ROOT = Path(__file__).resolve().parents[1]
 ZRAM = 'drivers/block/zram/zram_drv.c'
 FILES = ['mm/' + n for n in ('memory.c', 'page_alloc.c', 'page_io.c', 'swap.h', 'swap_state.c', 'swapfile.c', 'swap_slots.c', 'vmscan.c')] + \
@@ -44,8 +46,7 @@ def main():
     out, test = work / 'kernel', ROOT / 'tests/zram_writeback_uml'
     out.mkdir(parents=True, exist_ok=True)
 
-    for name in FILES:
-        put(src / name, (a.kernel / name).read_text())
+    swap_reclaim_uml_host.put_kernel(src, a.kernel, FILES)
     for shim in (ROOT / 'tests/swap_reclaim_uml/asm').iterdir():
         put(src / 'arch/um/include/asm' / shim.name, shim.read_text())
 

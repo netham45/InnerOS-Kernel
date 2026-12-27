@@ -162,7 +162,7 @@ static void test_cold(void)
     assert(vgtt_cold_weight(0, 4000, 1, 4096, 256) == 1);        /* 0 is for "not measured" */
 }
 
-/* Which kind gives more, by what comes back soon of each, a tick at a time. */
+/* Which kind gives more, by what comes back of each, a tick at a time. */
 static void test_file_share(void)
 {
     unsigned share = VGTT_SHARE_EVEN;
@@ -172,18 +172,21 @@ static void test_file_share(void)
     assert(vgtt_file_share(share, 0, 0, 0, 0) == share);
     assert(vgtt_file_share(share, 0, nfile, 0, nanon) == share);              /* nothing comes back */
     assert(vgtt_file_share(share, 47000, nfile, 167000, nanon) == share);     /* both lose the same */
-    for (int i = 0; i < 40; i++) {                              /* Borderlands 4, 10 s: 7,000 pages/s of files and 1,000 of the game's memory */
-        file = vgtt_lately(file, 1750);
-        anon = vgtt_lately(anon, 250);
+    for (int i = 0; i < 40; i++) {                              /* Borderlands 4, 10 s: 16,000 pages/s of files and 5,500 of the game's memory */
+        file = vgtt_lately(file, 4000);
+        anon = vgtt_lately(anon, 1375);
         share = vgtt_file_share(share, file, nfile, anon, nanon);
     }
     assert(share < VGTT_SHARE_EVEN / 4);
     for (int i = 0; i < 1000; i++)
         share = vgtt_file_share(share, file, nfile, anon, nanon);
     assert(share == VGTT_SHARE_EVEN / 16);
-    for (int i = 0; i < 1000; i++)                              /* files are read once, the game's memory comes back: also from the lowest share */
-        share = vgtt_file_share(share, 0, nfile, 32 * 2000, nanon);
+    for (int i = 0; i < 120; i++)                               /* a level is read once, 12,000 pages/s of the game's memory come back: 30 s later, also from the lowest share */
+        share = vgtt_file_share(share, 0, nfile, 32 * 3000, nanon);
     assert(share == VGTT_SHARE_EVEN * 16);
+    for (int i = 0; i < 1000; i++)                              /* nothing comes back any more */
+        share = vgtt_file_share(share, 0, nfile, 0, nanon);
+    assert(share > VGTT_SHARE_EVEN / 2 && share < VGTT_SHARE_EVEN * 2);
 }
 
 int main(void)
